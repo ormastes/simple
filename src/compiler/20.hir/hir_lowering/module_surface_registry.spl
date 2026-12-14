@@ -432,6 +432,98 @@ impl ModuleSurfaceBuilder:
             self.frozen = true
         result
 
+    # Add every parsed source (and each extra parser-map spelling as an
+    # alias) without freezing, so a caller can append more surfaces (e.g.
+    # TLDR summaries) before finish/finish_into. module_surfaces_from_modules
+    # is this plus finish().
+    me add_parsed_modules(modules: Dict<text, ParserModule>, sources: [SourceFile]) -> Result<(), text>:
+        if self.frozen:
+            return Err("module surface builder is frozen")
+        var source_index = 0
+        while source_index < sources.len():
+            val source: SourceFile = sources[source_index]
+            # Source-map entries cross the parser/driver ownership boundary.  A
+            # native nil must be reported with its stable position, never consumed
+            # by the first `source.module_name` field access below.
+            if source == nil:
+                return Err("invalid source entry at index: {source_index}")
+            if not modules.contains_key(source.module_name):
+                return Err("missing parsed module for source: {source.module_name}")
+            val module: ParserModule = modules[source.module_name]
+            # A parser-map entry is transport data at this boundary.  Never let an
+            # invalid entry become an anonymous native nil-receiver trap during a
+            # self-hosted build: preserve the source identity for the driver error.
+            if module == nil:
+                return Err("invalid parsed module for source: {source.module_name}")
+            # Membership and nil guards establish a concrete ParserModule value.
+            # Optional-pattern unwrapping here can reinterpret the record as i64.
+            val canonical_path = module_surface_canonical_path(source.path)
+            if self.has_canonical_path(canonical_path):
+                val surface = self.surfaces[self.index_by_path_lookup_index(canonical_path)]
+                if not module_surface_declaration_matches(surface, module):
+                    return Err("conflicting declaration metadata for physical source: {canonical_path}")
+                val alias_result = self.add_alias_canonical(source, canonical_path)
+                if alias_result.is_err():
+                    return Err(alias_result.unwrap_err())
+            else:
+                val add_result = self.add_parsed_canonical(
+                    module, source, source_index, canonical_path)
+                if add_result.is_err():
+                    return Err(add_result.unwrap_err())
+            source_index = source_index + 1
+        for alias in modules.keys():
+            if self.index_by_name.contains_key(alias):
+                continue
+            val module: ParserModule = modules[alias]
+            if module == nil:
+                return Err("invalid parsed module alias: {alias}")
+            # The alias dictionary likewise stores concrete ParserModule values.
+            # Parsed aliases retain the physical source path in ParserModule.name.
+            # Resolve that identity before declaration-shape matching: unrelated
+            # physical modules may expose the same API.
+            val parsed_path = module_surface_canonical_path(module.name)
+            val parsed_slot = self.index_by_path_lookup(parsed_path)
+            if parsed_slot >= 0:
+                val physical_index = self.index_by_path_values[parsed_slot]
+                val canonical_result = self.add_indexed_canonical_identity(
+                    alias, physical_index,
+                    self.surfaces[physical_index].canonical_name)
+                if canonical_result.is_err():
+                    return Err(canonical_result.unwrap_err())
+                continue
+            # parse_full_frontend stores the module NAME in ParserModule.name, so
+            # the path lookup above misses for a second spelling of one parsed
+            # module (`std.X` aliasing `lib.X`). When that name is already a
+            # registered source surface with the same declarations, the alias is
+            # that surface; shape matching alone is ambiguous once another
+            # physical module exposes the same API.
+            if module.name != alias and self.index_by_name.contains_key(module.name):
+                val named_index = self.index_by_name[module.name]
+                if named_index >= 0 and named_index < self.surfaces.len() and module_surface_declaration_matches(self.surfaces[named_index], module):
+                    val named_result = self.add_indexed_canonical_identity(
+                        alias, named_index,
+                        self.surfaces[named_index].canonical_name)
+                    if named_result.is_err():
+                        return Err(named_result.unwrap_err())
+                    continue
+            var matching_index: i64 = -1
+            var surface_index = 0
+            while surface_index < self.surfaces.len():
+                if module_surface_declaration_matches(self.surfaces[surface_index], module):
+                    if matching_index >= 0:
+                        return Err("ambiguous parsed module alias: {alias}")
+                    matching_index = surface_index
+                surface_index = surface_index + 1
+            if matching_index < 0:
+                return Err("parsed module has no source surface: {alias}")
+            val alias_result = self.add_indexed_canonical_identity(
+                alias, matching_index,
+                self.surfaces[matching_index].canonical_name)
+            if alias_result.is_err():
+                return Err(alias_result.unwrap_err())
+        Ok(())
+
+
     # Native bootstrap must keep the registry owner in the caller. Returning a
     # class through Result can preserve the Ok tag while losing its payload.
     # Populate and freeze the caller-created owner, and return scalar status.
@@ -500,88 +592,9 @@ pub fn module_surfaces_from_modules(modules: Dict<text, ParserModule>, sources: 
     var builder = ModuleSurfaceBuilder.new(library_mode)
     if builder == nil:
         return Err("unable to allocate module surface builder")
-    var source_index = 0
-    while source_index < sources.len():
-        val source: SourceFile = sources[source_index]
-        # Source-map entries cross the parser/driver ownership boundary.  A
-        # native nil must be reported with its stable position, never consumed
-        # by the first `source.module_name` field access below.
-        if source == nil:
-            return Err("invalid source entry at index: {source_index}")
-        if not modules.contains_key(source.module_name):
-            return Err("missing parsed module for source: {source.module_name}")
-        val module: ParserModule = modules[source.module_name]
-        # A parser-map entry is transport data at this boundary.  Never let an
-        # invalid entry become an anonymous native nil-receiver trap during a
-        # self-hosted build: preserve the source identity for the driver error.
-        if module == nil:
-            return Err("invalid parsed module for source: {source.module_name}")
-        # Membership and nil guards establish a concrete ParserModule value.
-        # Optional-pattern unwrapping here can reinterpret the record as i64.
-        val canonical_path = module_surface_canonical_path(source.path)
-        if builder.has_canonical_path(canonical_path):
-            val surface = builder.surfaces[builder.index_by_path_lookup_index(canonical_path)]
-            if not module_surface_declaration_matches(surface, module):
-                return Err("conflicting declaration metadata for physical source: {canonical_path}")
-            val alias_result = builder.add_alias_canonical(source, canonical_path)
-            if alias_result.is_err():
-                return Err(alias_result.unwrap_err())
-        else:
-            val add_result = builder.add_parsed_canonical(
-                module, source, source_index, canonical_path)
-            if add_result.is_err():
-                return Err(add_result.unwrap_err())
-        source_index = source_index + 1
-    for alias in modules.keys():
-        if builder.index_by_name.contains_key(alias):
-            continue
-        val module: ParserModule = modules[alias]
-        if module == nil:
-            return Err("invalid parsed module alias: {alias}")
-        # The alias dictionary likewise stores concrete ParserModule values.
-        # Parsed aliases retain the physical source path in ParserModule.name.
-        # Resolve that identity before declaration-shape matching: unrelated
-        # physical modules may expose the same API.
-        val parsed_path = module_surface_canonical_path(module.name)
-        val parsed_slot = builder.index_by_path_lookup(parsed_path)
-        if parsed_slot >= 0:
-            val physical_index = builder.index_by_path_values[parsed_slot]
-            val canonical_result = builder.add_indexed_canonical_identity(
-                alias, physical_index,
-                builder.surfaces[physical_index].canonical_name)
-            if canonical_result.is_err():
-                return Err(canonical_result.unwrap_err())
-            continue
-        # parse_full_frontend stores the module NAME in ParserModule.name, so
-        # the path lookup above misses for a second spelling of one parsed
-        # module (`std.X` aliasing `lib.X`). When that name is already a
-        # registered source surface with the same declarations, the alias is
-        # that surface; shape matching alone is ambiguous once another
-        # physical module exposes the same API.
-        if module.name != alias and builder.index_by_name.contains_key(module.name):
-            val named_index = builder.index_by_name[module.name]
-            if named_index >= 0 and named_index < builder.surfaces.len() and module_surface_declaration_matches(builder.surfaces[named_index], module):
-                val named_result = builder.add_indexed_canonical_identity(
-                    alias, named_index,
-                    builder.surfaces[named_index].canonical_name)
-                if named_result.is_err():
-                    return Err(named_result.unwrap_err())
-                continue
-        var matching_index: i64 = -1
-        var surface_index = 0
-        while surface_index < builder.surfaces.len():
-            if module_surface_declaration_matches(builder.surfaces[surface_index], module):
-                if matching_index >= 0:
-                    return Err("ambiguous parsed module alias: {alias}")
-                matching_index = surface_index
-            surface_index = surface_index + 1
-        if matching_index < 0:
-            return Err("parsed module has no source surface: {alias}")
-        val alias_result = builder.add_indexed_canonical_identity(
-            alias, matching_index,
-            builder.surfaces[matching_index].canonical_name)
-        if alias_result.is_err():
-            return Err(alias_result.unwrap_err())
+    val parsed_result = builder.add_parsed_modules(modules, sources)
+    if parsed_result.is_err():
+        return Err(parsed_result.unwrap_err())
     builder.finish()
 
 pub fn module_surface_promote(surface: ModuleSurface) -> bool:

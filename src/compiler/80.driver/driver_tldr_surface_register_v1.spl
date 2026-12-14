@@ -17,12 +17,26 @@ fn _current_surface_registry_v1(driver: CompilerDriver) -> ModuleSurfacesByName:
 pub fn driver_register_tldr_surfaces_v1(driver: CompilerDriver, extras: [ModuleSurface]) -> text:
     if not tldr_guards_active_v1():
         return "TLDR-IMPORTS-E-FLAG-OFF: summary surfaces are only registered with SIMPLE_TLDR_IMPORTS=1 or an active unit-lane TLDR switch"
+    # A driver parsed on the module-committing (non-streaming) lane commits
+    # its parsed modules to ctx.modules but no surface registry. Build their
+    # surfaces beside the summaries, as the retained HIR path does from
+    # ctx.modules, so registering the summaries never drops the picked files'
+    # own surfaces (bug unit_tldr_register_drops_parsed_surfaces_2026-12-14).
+    # They are added unfrozen: a frozen surface cannot be re-registered.
     val current = _current_surface_registry_v1(driver)
-    var builder = ModuleSurfaceBuilder.new(current.library_mode)
-    for existing in current.surfaces:
-        val added = builder.add_surface_canonical_identity(existing, existing.module_name, existing.canonical_path)
-        if added.is_err():
-            return added.unwrap_err()
+    val seeded_from_modules = not driver.streaming_surface_owner_ready and
+        driver.ctx.module_surfaces.is_none() and driver.ctx.sources.len() > 0
+    var builder = ModuleSurfaceBuilder.new(
+        if seeded_from_modules: driver.ctx.options.library_mode else: current.library_mode)
+    if seeded_from_modules:
+        val parsed = builder.add_parsed_modules(driver.ctx.modules, driver.ctx.sources)
+        if parsed.is_err():
+            return "Module surface extraction error: {parsed.unwrap_err()}"
+    else:
+        for existing in current.surfaces:
+            val added = builder.add_surface_canonical_identity(existing, existing.module_name, existing.canonical_path)
+            if added.is_err():
+                return added.unwrap_err()
     for extra in extras:
         val added = builder.add_surface_canonical_identity(extra, extra.module_name, extra.canonical_path)
         if added.is_err():
@@ -32,7 +46,12 @@ pub fn driver_register_tldr_surfaces_v1(driver: CompilerDriver, extras: [ModuleS
     if frozen_error != "":
         return frozen_error
     driver.streaming_module_surfaces_owner = registry
-    driver.streaming_surface_owner_ready = true
+    # A module-committing parse keeps the retained HIR lane: it lowers
+    # ctx.modules against this registry (ctx.module_surfaces is Some). The
+    # readiness flag would route HIR into the streaming lane, which lowers
+    # from streaming source owners this parse never filled.
+    if not seeded_from_modules:
+        driver.streaming_surface_owner_ready = true
     driver.ctx.module_surfaces = Some(registry)
     ""
 
