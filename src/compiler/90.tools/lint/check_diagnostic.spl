@@ -147,3 +147,31 @@ pub fn check_unresolved_import_diagnostics(path: text, source: text, known_roots
                 message: "unresolved import '{entry.1}'", line: entry.0, column: 1,
                 help: "check the module path or add the source root with --source-root"))
     out
+
+# Semantic transport for an unsuccessful compiler result.
+# The slim CLI receives flattened errors from hir_typecheck_consumer_v1.
+# Recognize only its location-bearing mismatch format. Keep the original
+# message, including related locations, for all other driver failures.
+fn _cli_driver_diagnostic(path: text, raw: text) -> CheckDiagnostic:
+    if raw.starts_with("[typecheck] "):
+        val parts = raw.split("|||")[0].split(": ")
+        if parts.len() == 4 and parts[2] == "type mismatch" and parts[3].starts_with("expected "):
+            val loc = parts[1].split(":")
+            val types = parts[3][9:].split(", found ")
+            if loc.len() == 2 and types.len() == 2 and types[0] != "" and types[1] != "":
+                val line = loc[0].to_int() ?? 0
+                val column = loc[1].to_int() ?? 0
+                return CheckDiagnostic(path: path, code: "E1003", message: raw,
+                    line: line, column: column, expected: types[0], found: types[1],
+                    help: "change the annotation or use a value with the declared type")
+    CheckDiagnostic(path: path, code: "semantic", message: raw)
+
+pub fn check_semantic_failure_json(path: text, check_errors: [text], import_json: [text]) -> text:
+    var records: [text] = []
+    for warning in import_json:
+        records.push(warning)
+    if check_errors.len() == 0:
+        records.push(check_diagnostic_json(_cli_driver_diagnostic(path, "{path}: semantic check incomplete")))
+    for diagnostic in check_errors:
+        records.push(check_diagnostic_json(_cli_driver_diagnostic(path, diagnostic)))
+    records.join(",")
