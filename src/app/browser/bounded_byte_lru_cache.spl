@@ -1,0 +1,204 @@
+#![allow(unnamed_duplicate_typed_args)]
+# Bounded-Byte & Bounded-Entry LRU Cache (`REQ-SBVP-018`)
+#
+# Shared Pure-Simple memory-bounded LRU cache enforcing strict entry-count and
+# byte-size caps, tracking peak resident bytes, hit/miss ratios in basis points,
+# evictions, oversize rejections, and canonical SDN telemetry emission.
+
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+
+pub val BOUNDED_CACHE_TELEMETRY_SCHEMA: text = "simple.bounded-byte-lru-cache/v1"
+
+pub enum CachePutOutcome:
+    Inserted
+    Updated
+    RejectedInvalid
+    RejectedOversize
+
+@allow(primitive_api)  # Cache entry holding key, payload, and accounted byte size
+pub struct BoundedCacheEntry:
+    key: text
+    payload: text
+    byte_size: i64
+
+@allow(primitive_api)  # Memory-bounded LRU cache enforcing entry and byte caps with telemetry counters
+pub class BoundedByteLruCache:
+    max_entries: i64
+    max_total_bytes: i64
+    entries: [BoundedCacheEntry]
+    current_bytes: i64
+    peak_bytes: i64
+    hits: i64
+    misses: i64
+    evictions: i64
+    rejected_oversize: i64
+
+    @allow(primitive_api)  # Construct a bounded LRU cache with non-negative entry and byte limits
+    pub static fn create(max_entries: i64, max_total_bytes: i64) -> BoundedByteLruCache:
+        """Create an empty BoundedByteLruCache with explicit entry and total byte caps."""
+        val safe_entries = if max_entries < 0: 0 else: max_entries
+        val safe_bytes = if max_total_bytes < 0: 0 else: max_total_bytes
+        BoundedByteLruCache(
+            max_entries: safe_entries,
+            max_total_bytes: safe_bytes,
+            entries: [],
+            current_bytes: 0,
+            peak_bytes: 0,
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+            rejected_oversize: 0
+        )
+
+    fn _find_index(key: text) -> i64:
+        var i: i64 = 0
+        val n = self.entries.len().to_i64()
+        while i < n:
+            if self.entries[i].key == key:
+                return i
+            i = i + 1
+        -1
+
+    me _remove_at(idx: i64):
+        var next: [BoundedCacheEntry] = []
+        var i: i64 = 0
+        val n = self.entries.len().to_i64()
+        while i < n:
+            if i != idx:
+                next.push(self.entries[i])
+            i = i + 1
+        self.entries = next
+
+    me _promote_to_mru(idx: i64):
+        val n = self.entries.len().to_i64()
+        if idx < 0 or idx >= n - 1:
+            return
+        val target = self.entries[idx]
+        var next: [BoundedCacheEntry] = []
+        var i: i64 = 0
+        while i < n:
+            if i != idx:
+                next.push(self.entries[i])
+            i = i + 1
+        next.push(target)
+        self.entries = next
+
+    me _evict_lru_one():
+        if self.entries.len() == 0:
+            return
+        val victim = self.entries[0]
+        self._remove_at(0)
+        self.current_bytes = self.current_bytes - victim.byte_size
+        if self.current_bytes < 0:
+            self.current_bytes = 0
+        self.evictions = self.evictions + 1
+
+    @allow(primitive_api)  # Insert or update a key with payload and byte accounting under strict bounds
+    pub me put(key: text, payload: text, explicit_bytes: i64) -> CachePutOutcome:
+        """Insert or update an entry, evicting LRU entries to enforce entry and byte caps."""
+        if key == "":
+            return CachePutOutcome.RejectedInvalid
+        val byte_size = if explicit_bytes > 0: explicit_bytes else: payload.byte_len().to_i64()
+        if byte_size > self.max_total_bytes:
+            self.rejected_oversize = self.rejected_oversize + 1
+            return CachePutOutcome.RejectedOversize
+
+        val existing_idx = self._find_index(key)
+        var was_update = false
+        if existing_idx >= 0:
+            was_update = true
+            val old_entry = self.entries[existing_idx]
+            self._remove_at(existing_idx)
+            self.current_bytes = self.current_bytes - old_entry.byte_size
+            if self.current_bytes < 0:
+                self.current_bytes = 0
+
+        self.entries.push(BoundedCacheEntry(
+            key: key,
+            payload: payload,
+            byte_size: byte_size
+        ))
+        self.current_bytes = self.current_bytes + byte_size
+
+        while self.entries.len().to_i64() > self.max_entries or self.current_bytes > self.max_total_bytes:
+            if self.entries.len() == 0:
+                break
+            self._evict_lru_one()
+
+        if self.current_bytes > self.peak_bytes:
+            self.peak_bytes = self.current_bytes
+
+        if was_update:
+            return CachePutOutcome.Updated
+        CachePutOutcome.Inserted
+
+    pub me get(key: text) -> Option<text>:
+        """Look up `key`, promoting matched entry to MRU and updating hit/miss counters."""
+        if key == "":
+            self.misses = self.misses + 1
+            return None
+        val idx = self._find_index(key)
+        if idx < 0:
+            self.misses = self.misses + 1
+            return None
+        val entry = self.entries[idx]
+        self._promote_to_mru(idx)
+        self.hits = self.hits + 1
+        Some(entry.payload)
+
+    @allow(primitive_api)  # Remove a cached entry by key and return whether one was removed
+    pub me remove(key: text) -> bool:
+        """Remove `key` from the cache if present, reclaiming its accounted bytes."""
+        if key == "":
+            return false
+        val idx = self._find_index(key)
+        if idx < 0:
+            return false
+        val entry = self.entries[idx]
+        self._remove_at(idx)
+        self.current_bytes = self.current_bytes - entry.byte_size
+        if self.current_bytes < 0:
+            self.current_bytes = 0
+        true
+
+    pub me clear():
+        """Remove all cached entries and reset current resident byte usage to zero."""
+        self.entries = []
+        self.current_bytes = 0
+
+    @allow(primitive_api)  # Check key membership without altering LRU order or telemetry counters
+    pub fn contains(key: text) -> bool:
+        """Return true when `key` is present without modifying LRU order or hit/miss counts."""
+        if key == "":
+            return false
+        self._find_index(key) >= 0
+
+    @allow(primitive_api)  # Return active entry count
+    pub fn count() -> i64:
+        """Return the number of entries currently stored in the cache."""
+        self.entries.len().to_i64()
+
+    @allow(primitive_api)  # Return cache hit rate in basis points (0..10000)
+    pub fn hit_rate_bps() -> i64:
+        """Return hit rate in basis points (`hits * 10000 / (hits + misses)`), or 0 if empty."""
+        val total = self.hits + self.misses
+        if total <= 0:
+            return 0
+        (self.hits * 10000) / total
+
+    pub fn format_bounded_cache_telemetry_sdn() -> text:
+        """Format cache bounds, resident bytes, and hit/eviction counters as canonical SDN."""
+        var root: Dict<text, SdnValue> = {}
+        root["schema"] = SdnValue.String(BOUNDED_CACHE_TELEMETRY_SCHEMA)
+        root["max_entries"] = SdnValue.Int(self.max_entries)
+        root["max_total_bytes"] = SdnValue.Int(self.max_total_bytes)
+        root["current_bytes"] = SdnValue.Int(self.current_bytes)
+        root["peak_bytes"] = SdnValue.Int(self.peak_bytes)
+        root["entry_count"] = SdnValue.Int(self.count())
+        root["hits"] = SdnValue.Int(self.hits)
+        root["misses"] = SdnValue.Int(self.misses)
+        root["evictions"] = SdnValue.Int(self.evictions)
+        root["rejected_oversize"] = SdnValue.Int(self.rejected_oversize)
+        root["hit_rate_bps"] = SdnValue.Int(self.hit_rate_bps())
+        sdn_encode_canonical(SdnValue.Dict(root)) + "\n"

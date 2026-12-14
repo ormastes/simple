@@ -50,6 +50,13 @@ use app.browser.browser_types.{
     BrowserRenderFrameBuffer, BrowserFrameBindingTuple, BrowserShellConfig
 }
 use app.browser.browser_tabs_and_find.{BrowserTabAndFindState}
+use app.browser.live_runtime_coordinator.{LiveBrowserRuntimeCoordinator}
+use app.browser.browser_shell_panels.{
+    BrowserAddressCompletion, BrowserRecoveryTab, format_tab_recovery_sdn,
+    is_safe_browser_url, parse_tab_recovery_sdn, recovery_tab_from_tab_item,
+    recovery_tab_to_tab_item, suggest_address_completions
+}
+use app.browser.vulkan_delivery_telemetry.{VulkanFrameTelemetryRecord}
 use app.browser.gui_theme_v1.{
     BROWSER_DEFAULT_THEME_ID, BrowserChromePaletteV1, BrowserGuiThemeProfileV1,
     resolve_browser_gui_theme_v1, apply_browser_gui_theme_to_engine_and_wm_v1
@@ -1035,6 +1042,7 @@ pub class BrowserShellSession:
     controller: BrowserNavigationController
     compositor: BrowserShellCompositor
     tabs_find: BrowserTabAndFindState
+    runtime_coord: LiveBrowserRuntimeCoordinator
     scroll_y: BrowserScrollOffset
     max_scroll_y: BrowserScrollOffset
     cursor: BrowserPoint
@@ -1061,10 +1069,15 @@ impl BrowserShellSession:
         var compositor = BrowserShellCompositor.create(extent, config.backend_preference)
         compositor.set_theme(config.theme_id, config.reduced_motion)
         val init_tabs = BrowserTabAndFindState.create_initial(ctrl.session.current_url, ctrl.session.current_title)
+        val runtime_coord = LiveBrowserRuntimeCoordinator.create(
+            extent.width.value.to_i64(),
+            extent.height.value.to_i64()
+        )
         var session = BrowserShellSession(
             controller: ctrl,
             compositor: compositor,
             tabs_find: init_tabs,
+            runtime_coord: runtime_coord,
             scroll_y: BrowserScrollOffset(value: 0),
             max_scroll_y: BrowserScrollOffset(value: 0),
             cursor: BrowserPoint(x: BrowserCoord(value: 0), y: BrowserCoord(value: 0)),
@@ -1093,10 +1106,15 @@ impl BrowserShellSession:
         var compositor = BrowserShellCompositor.create(extent, config.backend_preference)
         compositor.set_theme(config.theme_id, config.reduced_motion)
         val init_tabs = BrowserTabAndFindState.create_initial(ctrl.session.current_url, ctrl.session.current_title)
+        val runtime_coord = LiveBrowserRuntimeCoordinator.create(
+            extent.width.value.to_i64(),
+            extent.height.value.to_i64()
+        )
         var session = BrowserShellSession(
             controller: ctrl,
             compositor: compositor,
             tabs_find: init_tabs,
+            runtime_coord: runtime_coord,
             scroll_y: BrowserScrollOffset(value: 0),
             max_scroll_y: BrowserScrollOffset(value: 0),
             cursor: BrowserPoint(x: BrowserCoord(value: 0), y: BrowserCoord(value: 0)),
@@ -1119,7 +1137,130 @@ impl BrowserShellSession:
         self.scroll_y = BrowserScrollOffset(value: 0)
         self._refresh_page_html()
         self.compositor.mark_page_dirty()
+        self.runtime_coord.damage_grid.mark_all_dirty()
+        if is_safe_browser_url(self.controller.session.current_url) == BrowserFlag.On:
+            val _ = self.runtime_coord.history.record_visit(
+                self.controller.session.current_url,
+                self.controller.session.current_title,
+                0
+            )
         Ok(BrowserFlag.On)
+
+    @allow(primitive_api)  # max_results bounds autocomplete suggestion count
+    pub fn address_completions(max_results: i64) -> [BrowserAddressCompletion]:
+        """Return ranked address bar completions across bookmarks, live history, and search fallback."""
+        suggest_address_completions(
+            self.controller.current_display_address(),
+            self.controller.bookmarks(),
+            self.runtime_coord.history.list_entries(),
+            max_results
+        )
+
+    @allow(primitive_api)  # visited_at_ms uses i64 epoch milliseconds
+    pub me record_current_visit(visited_at_ms: i64) -> BrowserFlag:
+        """Record the active safe page URL and title into the live history ledger."""
+        val cur_url = self.controller.session.current_url.trim()
+        if cur_url == "" or cur_url == "about:blank" or is_safe_browser_url(cur_url) == BrowserFlag.Off:
+            return BrowserFlag.Off
+        self.runtime_coord.history.record_visit(
+            cur_url,
+            self.controller.session.current_title,
+            visited_at_ms
+        )
+
+    pub fn export_crash_recovery_sdn() -> Result<text, text>:
+        """Encode open tabs and scroll offsets into canonical crash-recovery SDN."""
+        var recovery_tabs: [BrowserRecoveryTab] = []
+        val active_idx = self.tabs_find.active_index.value
+        var i: i32 = 0
+        val n = self.tabs_find.tabs.len().to_i32()
+        while i < n:
+            val tab = self.tabs_find.tabs[i]
+            val raw_scroll = if tab.active == BrowserFlag.On or i == active_idx:
+                self.scroll_y
+            elif i < self.tabs_find.tab_scrolls.len().to_i32():
+                self.tabs_find.tab_scrolls[i]
+            else:
+                BrowserScrollOffset(value: 0)
+            val safe_scroll = if raw_scroll.value < 0:
+                BrowserScrollOffset(value: 0)
+            else:
+                raw_scroll
+            recovery_tabs.push(recovery_tab_from_tab_item(tab, safe_scroll))
+            i = i + 1
+        format_tab_recovery_sdn(recovery_tabs)
+
+    @allow(primitive_api)  # Returns Result containing restored tab count
+    pub me restore_crash_recovery_sdn(sdn: text) -> Result<i64, text>:
+        """Parse crash-recovery SDN, rebuild tabs with pinned order, restore active scroll, and mark dirty."""
+        val parsed = parse_tab_recovery_sdn(sdn)?
+        if parsed.len() == 0:
+            return Err("crash recovery SDN contains no tabs")
+        var active_idx: i32 = -1
+        var i: i32 = 0
+        val n = parsed.len().to_i32()
+        while i < n:
+            if parsed[i].active == BrowserFlag.On:
+                active_idx = i
+                break
+            i = i + 1
+        if active_idx < 0:
+            active_idx = 0
+        var restored_tabs: [BrowserTabItem] = []
+        var restored_scrolls: [BrowserScrollOffset] = []
+        var j: i32 = 0
+        while j < n:
+            val rt = parsed[j]
+            val base_item = recovery_tab_to_tab_item(rt)
+            val is_active = j == active_idx
+            val item = BrowserTabItem(
+                tab_id: base_item.tab_id,
+                title: base_item.title,
+                url: base_item.url,
+                pinned: base_item.pinned,
+                active: if is_active: BrowserFlag.On else: BrowserFlag.Off
+            )
+            restored_tabs.push(item)
+            restored_scrolls.push(BrowserScrollOffset(value: rt.scroll_y))
+            j = j + 1
+        self.tabs_find.tabs = restored_tabs
+        self.tabs_find.tab_scrolls = restored_scrolls
+        self.tabs_find.active_index = BrowserTabIndex(value: active_idx)
+        val next_seq = n + 1
+        if self.tabs_find.next_tab_seq.value < next_seq:
+            self.tabs_find.next_tab_seq = BrowserMatchCount(value: next_seq)
+        self.scroll_y = restored_scrolls[active_idx]
+        self.controller.set_scroll_offset(self.scroll_y)
+        self.compositor.mark_chrome_dirty()
+        self.compositor.mark_page_dirty()
+        self.runtime_coord.damage_grid.mark_all_dirty()
+        Ok(restored_tabs.len().to_i64())
+
+    @allow(primitive_api)  # frame_time_us uses i64 microseconds for telemetry
+    pub fn latest_vulkan_telemetry_record(gpu_device_name: text, frame_time_us: i64) -> VulkanFrameTelemetryRecord:
+        """Build a VulkanFrameTelemetryRecord bound to compositor frame epochs and damage grid."""
+        val binding = self.compositor.last_frame_binding
+        val has_frame = binding.gpu_submission_id.value > 0
+        val ir_cmds: i64 = if has_frame: 1 else: 0
+        val doc_draws: i64 = if has_frame and binding.paint_tier != BROWSER_GPU_TIER_SOFTWARE: 1 else: 0
+        val driver = if self.compositor.last_backend_label != "": self.compositor.last_backend_label else: self.compositor.eng_backend_label
+        VulkanFrameTelemetryRecord(
+            gpu_device_name: gpu_device_name,
+            driver_label: driver,
+            paint_tier: binding.paint_tier,
+            draw_ir_commands: ir_cmds,
+            document_gpu_draws: doc_draws,
+            chrome_gpu_draws: ir_cmds,
+            bytes_uploaded: self.runtime_coord.damage_grid.damaged_upload_bytes(),
+            bytes_readback: 0,
+            damaged_tiles: self.runtime_coord.damage_grid.dirty_count,
+            total_tiles: self.runtime_coord.damage_grid.total_tiles,
+            fallback_area_px: 0,
+            frame_time_us: frame_time_us,
+            nav_epoch: binding.navigation_id.value,
+            layout_epoch: binding.layout_epoch.value,
+            gpu_submission_seq: binding.gpu_submission_id.value
+        )
 
     me select_render_backend(pref: BrowserBackendPreference):
         self.compositor.backend_preference = pref
@@ -1628,12 +1769,14 @@ impl BrowserShellSession:
             case BrowserWindowEventKind.Resized:
                 if ev.width.value > 0 and ev.height.value > 0:
                     self.compositor.resize(BrowserViewportExtent(width: ev.width, height: ev.height))
+                    self.runtime_coord.damage_grid.on_resize(ev.width.value.to_i64(), ev.height.value.to_i64())
                     self._refresh_page_html()
                     return BrowserFlag.On
                 BrowserFlag.Off
             case BrowserWindowEventKind.ScaleChanged:
                 if ev.width.value > 0 and ev.height.value > 0:
                     self.compositor.resize(BrowserViewportExtent(width: ev.width, height: ev.height))
+                    self.runtime_coord.damage_grid.on_resize(ev.width.value.to_i64(), ev.height.value.to_i64())
                     self._refresh_page_html()
                     return BrowserFlag.On
                 BrowserFlag.Off

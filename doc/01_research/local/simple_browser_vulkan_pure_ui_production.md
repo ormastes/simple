@@ -26,6 +26,8 @@
 | `src/app/browser_qual/css_layout_invalidation_and_geometry.spl` | W5 CSS Invalidation | Style write batching + observable-read flush (TODO 715), live `render_html_to_pixel_array` parity & negative `z-index` pixels, `<= 1px` box/hit-target gate, and 7-script SFNT widths. |
 | `src/app/browser_qual/js_event_loop_and_input_conformance.spl` | W5 JS Loop & Input | Task/Microtask/MO/rAF/Paint scheduling + starvation guard, transformed hit routing, Shadow DOM dispatch, Hangul IME composition guard, live JS checks, and 5 §5 repo/framework family proofs. |
 | `src/app/browser_qual/aqua_contact_sheet_and_a11y_audit.spl` + `src/app/liquid_showcase/theme_scale_matrix.spl` | W5 Aqua & Showcase | `100/125/150/200%` DPI chrome/hit parity, 8x5 WCAG 2.1 matrix, i18n RTL/CJK/DE checks, 11-scene Engine2D contact sheets, 7-theme showcase cycling, and 46-app/17-action icon catalog audit. |
+| `src/app/browser/interactive_shell.spl` + `src/app/browser/bounded_byte_lru_cache.spl` | W6 Live Wiring & Cache | Embeds `LiveBrowserRuntimeCoordinator` inside `BrowserShellSession` (autocomplete, history visit, crash recovery SDN, Vulkan frame telemetry binding) and shares `BoundedByteLruCache` BMH catalog search with `liquid_showcase`. |
+| `src/app/browser_qual/rendered_theme_and_icon_proof.spl` + `phase_three_backlog_screener.spl` | W6 Visual PNGs & Screener | Renders 5 Pure-Simple PNG proofs (`aqua_light`, `aqua_dark`, `liquid_light`, `liquid_dark` at `640x400`, plus `browser_studio_icons_ladder.png` at `640x240`), surfaces `aqua_*` traffic-light bug in `src/lib/nogc_sync_mut/ui/studio_chrome_primitives.spl`, and codifies the 41+2+47 Phase 3 backlog screener & §9/§10 tracking closure gate. |
 
 ## 2. Boundary Constraints
 

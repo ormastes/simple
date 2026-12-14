@@ -6,8 +6,12 @@
 # `resolve_browser_gui_theme_v1` and `studio_chrome_palette_v2`, plus the
 # 10-point Studio app & action icon catalog verification gate (`REQ-SBVP-016`).
 
+use app.browser.bounded_byte_lru_cache.{BoundedByteLruCache, BoundedCacheEntry}
 use app.browser.browser_types.{BrowserFlag}
 use app.browser.gui_theme_v1.{BrowserGuiThemeProfileV1, resolve_browser_gui_theme_v1}
+use std.common.text_search_bmh.{
+    bmh_search_text, TextSearchCasePolicy, TextSearchLimit
+}
 use common.ui.liquid_glass_optical.{liquid_wcag_contrast_milli}
 use common.ui.app_icon_registry.{
     AppIconSpec, ActionIconSpec,
@@ -432,4 +436,101 @@ pub fn audit_studio_icon_catalog_10pt() -> StudioIconCatalogAuditResult:
         banned_motif_count: banned_count,
         rendered_sample_non_bg: non_bg,
         failures: failures
+    )
+
+@allow(primitive_api)  # Studio catalog search result reporting cache hit state and match count
+pub struct ShowcaseCatalogSearchResult:
+    query: text
+    cache_hit: bool
+    matched_ids: [text]
+    match_count: i64
+
+fn _contains_catalog_id(ids: [text], target: text) -> bool:
+    var i: i64 = 0
+    while i < ids.len():
+        if ids[i] == target:
+            return true
+        i = i + 1
+    false
+
+fn _encode_catalog_matches(ids: [text]) -> text:
+    if ids.len() == 0:
+        return "__EMPTY__"
+    ids.join("\n")
+
+fn _decode_catalog_matches(payload: text) -> [text]:
+    if payload == "" or payload == "__EMPTY__":
+        return []
+    var out: [text] = []
+    for part in payload.split("\n"):
+        if part != "":
+            out.push(part)
+    out
+
+pub fn search_studio_catalog_cached(cache: BoundedByteLruCache, query: text) -> (BoundedByteLruCache, ShowcaseCatalogSearchResult):
+    """Search Studio themes, 46 app icons, and action glyphs via BMH, memoizing in BoundedByteLruCache."""
+    var copied_entries: [BoundedCacheEntry] = []
+    for entry in cache.entries:
+        copied_entries.push(entry)
+    var next_cache = BoundedByteLruCache(
+        max_entries: cache.max_entries,
+        max_total_bytes: cache.max_total_bytes,
+        entries: copied_entries,
+        current_bytes: cache.current_bytes,
+        peak_bytes: cache.peak_bytes,
+        hits: cache.hits,
+        misses: cache.misses,
+        evictions: cache.evictions,
+        rejected_oversize: cache.rejected_oversize
+    )
+    val clean_query = query.trim()
+    val cache_key = "studio_catalog:" + clean_query.lower()
+    val cached_payload = next_cache.get(cache_key)
+    match cached_payload:
+        case Some(payload):
+            val cached_ids = _decode_catalog_matches(payload)
+            return (
+                next_cache,
+                ShowcaseCatalogSearchResult(
+                    query: query,
+                    cache_hit: true,
+                    matched_ids: cached_ids,
+                    match_count: cached_ids.len().to_i64()
+                )
+            )
+        case None:
+            pass_dn
+
+    var matched: [text] = []
+    if clean_query != "":
+        val policy = TextSearchCasePolicy.AsciiCaseFold
+        val limit_one = TextSearchLimit(value: 1)
+
+        for tid in studio_showcase_all_theme_ids():
+            if bmh_search_text(tid, clean_query, policy, limit_one).total_matches.value > 0:
+                if not _contains_catalog_id(matched, tid):
+                    matched.push(tid)
+
+        for sp in app_icon_all_specs():
+            val id_hit = bmh_search_text(sp.app_id, clean_query, policy, limit_one).total_matches.value > 0
+            val name_hit = bmh_search_text(sp.display_name, clean_query, policy, limit_one).total_matches.value > 0
+            if id_hit or name_hit:
+                if not _contains_catalog_id(matched, sp.app_id):
+                    matched.push(sp.app_id)
+
+        for act in app_icon_action_specs():
+            if bmh_search_text(act.action_id, clean_query, policy, limit_one).total_matches.value > 0:
+                if not _contains_catalog_id(matched, act.action_id):
+                    matched.push(act.action_id)
+
+    val encoded = _encode_catalog_matches(matched)
+    val _ = next_cache.put(cache_key, encoded, 0)
+    (
+        next_cache,
+        ShowcaseCatalogSearchResult(
+            query: query,
+            cache_hit: false,
+            matched_ids: matched,
+            match_count: matched.len().to_i64()
+        )
     )
