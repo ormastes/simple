@@ -1,6 +1,6 @@
 # A match expression whose FIRST arm is `panic(...)` yields const 0
 
-**Status:** open
+Status: closed (P2) — verified 2026-12-14 on simple-bootstrap-1.0.0-rc.74-linux-aarch64
 
 ## Open 2026-10-25 — compiler fix in `50.mir/_MirLoweringExpr/switch_operators_calls.spl`; takes effect on the Phase 3 self-rebuild
 
@@ -69,3 +69,13 @@ Source workaround (separate, other agent): reorder arms Ok-first at
 - Native `rc-74` LLVM `--entry-closure` probe (`match_panic_first_probe.spl`): PASS (`exit=0`, stdout `BEGIN\n17\n42\n43\n44\n45\n55\n112\nEND`, build 37.17s / peak RSS 475536 KiB, run 0.00s / peak RSS 1112 KiB).
 - Prevention spec (`test/01_unit/compiler/50.mir/match_diverging_unit_arm_result_type_prevention_spec.spl`, `--mode=interpreter` with `SIMPLE_BIN=$RC74_SIMPLE`): PASS (`5/5`).
 - Reproducer spec (`test/01_unit/compiler/codegen/native_match_panic_first_arm_spec.spl`, `--mode=interpreter` with `SIMPLE_BIN=$RC74_SIMPLE`): FAIL (`0/1`, `BUILD-FAILED` — `test_runner_single.spl` pins `SIMPLE_BINARY` to `/home/yoon/dev/simple/bin/local/simple` while the spec invokes `$RC74_SIMPLE native-build` without overriding `SIMPLE_BINARY`, triggering `error: bootstrap native-build producer mismatch: SIMPLE_BINARY`).
+
+## Verification & Closure 2026-12-14 (Wave 6 Lane 1 — `rc-74` aarch64)
+
+- **Status:** `closed` (updated 2026-12-14)
+- **RC binary:** `simple-bootstrap-1.0.0-rc.74-linux-aarch64` (digest `ffd2e43618884402d13a46895a3d9c4369015f5a6ecba1900bdc92e72235f857`, ancestor `da3618d33f3e1bd44482cfab9abe8398bf0c1505`)
+- **Fix commit:** `55b0dabbb41` is an ancestor of `da3618d33f3e1bd44482cfab9abe8398bf0c1505`.
+- **Workarounds:** zero active `@workaround` / `# WORKAROUND` markers for this bug in `src/`.
+- **Interpreter specs (`--mode=interpreter`, `SIMPLE_BIN=$RC74_SIMPLE`):**
+  - `reproducer=test/01_unit/compiler/codegen/native_match_panic_first_arm_spec.spl`: `1/1` PASS (`exit=0`, builds and runs native `--entry-closure` binary after unsetting inherited `SIMPLE_BINARY`, `SIMPLE_BIN`, `SIMPLE_MCDC_MODE`, `SIMPLE_COVERAGE`).
+  - `prevention=test/01_unit/compiler/50.mir/match_diverging_unit_arm_result_type_prevention_spec.spl`: `5/5` PASS (`exit=0`).
