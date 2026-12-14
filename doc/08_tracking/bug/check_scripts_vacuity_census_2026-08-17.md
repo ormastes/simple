@@ -495,3 +495,7 @@ No VM, real display, notarization or signing service was used.
 The census checked 238 scanning guards with 31 baseline entries remaining and zero new findings. The bootstrap scan covered 17,747 files. The JIT scan covered 154 codegen and 384 runtime files after registering three string exports and checking 11 compiler-owned process bridges separately.
 
 Strict extern registration still reports 1,455 unregistered sites among 15,413 declarations. API review has 110 additions (TODO 1282). Caret traced 1,220 of 1,497 symbols with stale rows (TODO 1283). Full parity needs the missing upstream Claude source checkout. These are outstanding checks.
+
+### 2026-12-14 — Public evidence and native discovery
+
+The public evidence check scanned 125 files. Seven public evidence controls, ten hygiene controls and nine native discovery controls passed. Native builds were outside these fixture checks. The census now lists 27 exceptions across 238 guards. The bootstrap portability entry matches quoted workflow assertions and remains recorded for classifier review.
