@@ -17,9 +17,9 @@ use compiler.backend.backend_types.*
 use compiler.backend.env.{EvalContext, ResolvedBinding}
 use compiler.backend.interpreter.{InterpreterBackendImpl, hir_block_needs_scope, interp_enum_discriminant_raw, interp_hir_expr_unsigned, interp_trace_enabled, resolve_sym_name}
 use compiler.backend.interpreter_binop.{interp_repeat_text}
-use compiler.backend.interpreter_places.{interp_string_segments}
+use compiler.backend.interpreter_places.{interp_string_segments, interp_receiver_write_back_enter, interp_receiver_write_back_exit}
 use std.common.string_core.{char_from_code_inline, text_count_non_overlapping}
-use compiler.backend.interpreter_calls.{interp_fn_has_copyout_param, interp_copyout_pin_candidate}
+use compiler.backend.interpreter_calls.{interp_fn_has_copyout_param, interp_copyout_pin_candidate, interp_copyout_prepin_needed, interp_copyout_index_is_plain}
 use std.common.math.math.{
     math_abs, math_cbrt, math_clamp, math_cos, math_exp, math_hypot,
     math_max, math_min, math_pow, math_round, math_sin, math_sqrt,
@@ -1157,8 +1157,11 @@ impl InterpreterBackendImpl:
             case _: ()
         self.eval_expr(expr, ctx)
 
-    fn eval_builtin_method(receiver: HirExpr, method_name: text, args: [HirCallArg], ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
+    fn eval_builtin_method(receiver_in: HirExpr, method_name: text, args: [HirCallArg], ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
         """Receiver methods the frontend leaves Unresolved: dispatch on the runtime value kind."""
+        # A call-computed receiver index runs once; write-backs (um_pin, the
+        # mutating builtins) reuse its value.
+        val receiver = self.copyout_prepin_expr(receiver_in, ctx)?
         val raw_recv = self.eval_expr(receiver, ctx)?
         val recv = match raw_recv:
             case Value.Ref(_, _): self.deref_value(raw_recv, ctx)
@@ -2007,6 +2010,47 @@ impl InterpreterBackendImpl:
                 None
             case _: None
 
+    fn copyout_prepin_place(e: HirExpr, ctx: EvalContext) -> Result<HirExpr, BackendError>:
+        """`e` with each call-computed index on its Field/Index chain (not a
+        literal, a variable or a range) evaluated ONCE and replaced by its
+        literal value. Only called when interp_copyout_prepin_needed(e) holds:
+        the chain is rooted at a variable, so the base reads it reorders run
+        no user code."""
+        match e.kind:
+            case HirExprKind.Index(ib, ix):
+                val pp_base: HirExpr = ib
+                val pp_ix: HirExpr = ix
+                val nb: HirExpr = self.copyout_prepin_place(pp_base, ctx)?
+                var nix: HirExpr = pp_ix
+                if not interp_copyout_index_is_plain(pp_ix):
+                    val raw_key: Value = self.eval_expr(pp_ix, ctx)?
+                    val key: Value = match raw_key:
+                        case Value.Ref(_, _): self.deref_value(raw_key, ctx)
+                        case _: raw_key
+                    match key:
+                        case Value.Int(iv): nix.kind = HirExprKind.IntLit(iv, None)
+                        case Value.String(sv): nix.kind = HirExprKind.StringLit(sv, None)
+                        # Never a valid array/dict key (eval_index_expr rejects it too).
+                        case _: return Err(BackendError.type_error("index must be text or int", Some(pp_ix.span)))
+                var out: HirExpr = e
+                out.kind = HirExprKind.Index(nb, nix)
+                Ok(out)
+            case HirExprKind.Field(fb, fname, fres):
+                val pf_base: HirExpr = fb
+                val nfb: HirExpr = self.copyout_prepin_place(pf_base, ctx)?
+                var fout: HirExpr = e
+                fout.kind = HirExprKind.Field(nfb, fname, fres)
+                Ok(fout)
+            case _: Ok(e)
+
+    fn copyout_prepin_expr(e: HirExpr, ctx: EvalContext) -> Result<HirExpr, BackendError>:
+        """A receiver place to evaluate in place of `e`: its call-computed
+        indices evaluated once and pinned, so the me-receiver copy-back writes
+        to the element the call selected without re-running it."""
+        if not interp_copyout_prepin_needed(e):
+            return Ok(e)
+        self.copyout_prepin_place(e, ctx)
+
     fn copyout_pin_arg_at(pargs: [HirCallArg], call_args: [HirCallArg], i: i64, ctx: EvalContext) -> [HirCallArg]:
         """Arg-eval loop, right after `call_args[i]` was evaluated: pin the
         module-level indices on its place (copyout_pin_index), so a LATER
@@ -2069,6 +2113,14 @@ impl InterpreterBackendImpl:
 
     fn write_back(target: HirExpr, value: Value, ctx: EvalContext, span: Span) -> Result<(), BackendError>:
         """Store a mutated value back into the variable or place a mutating method was called on."""
+        # Marked as a receiver write-back: in a plain `fn` frame it rebinds the
+        # local `self` copy (store_place) instead of being refused.
+        interp_receiver_write_back_enter()
+        val wb_res = self.write_back_place(target, value, ctx, span)
+        interp_receiver_write_back_exit()
+        wb_res
+
+    fn write_back_place(target: HirExpr, value: Value, ctx: EvalContext, span: Span) -> Result<(), BackendError>:
         val tgt_disc = interp_enum_discriminant_raw(target.kind)
         if tgt_disc == 21232742 or tgt_disc == 14:  # hash("Field") | native index
             return self.store_place(target, value, ctx, span)

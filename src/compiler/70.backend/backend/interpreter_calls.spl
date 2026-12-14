@@ -151,6 +151,40 @@ fn interp_copyout_struct_receiver(mutable_method: bool, name: text, value: Value
         case Value.Struct(_, _): true
         case _: false
 
+fn interp_copyout_index_is_plain(ix: HirExpr) -> bool:
+    """An index copy-out never pins: a literal or a variable (re-read or
+    pinned by copyout_pin_index), or a range (a slice is a copy, never a
+    copy-out place, so its bounds keep their own evaluation)."""
+    match ix.kind:
+        case HirExprKind.NamedVar(_, _) | HirExprKind.Var(_) |
+                HirExprKind.IntLit(_, _) | HirExprKind.StringLit(_, None) |
+                HirExprKind.BoolLit(_) | HirExprKind.CharLit(_) |
+                HirExprKind.Range(_, _, _, _): true
+        case _: false
+
+fn interp_copyout_prepin_needed(e: HirExpr) -> bool:
+    """A Field/Index chain rooted at a variable with an index that is neither
+    a literal nor a variable (e.g. the receiver `ps[pick()]`): copy-out cannot
+    re-evaluate that index, so it must be evaluated once and pinned before the
+    place is read (copyout_prepin_place). A chain rooted elsewhere is never a
+    copy-out place, so its evaluation order is left alone."""
+    var cur = e
+    var impure = false
+    var steps = 0
+    while steps < 64:
+        steps = steps + 1
+        match cur.kind:
+            case HirExprKind.NamedVar(_, _): return impure
+            case HirExprKind.Var(_): return impure
+            case HirExprKind.Field(fb, _, _):
+                cur = fb
+            case HirExprKind.Index(ib, ix):
+                if not interp_copyout_index_is_plain(ix):
+                    impure = true
+                cur = ib
+            case _: return false
+    false
+
 fn interp_fn_has_copyout_param(fn_: HirFunction) -> bool:
     if fn_.is_method and fn_.is_mutable and not fn_.is_static:
         return true
