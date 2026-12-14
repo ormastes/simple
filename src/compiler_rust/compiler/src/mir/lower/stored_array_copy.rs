@@ -103,6 +103,10 @@ pub(super) struct StoredArrayCopyPlanner<'p> {
     pub callee_param: &'p dyn Fn(&str, usize) -> Option<(&'p [HirStmt], usize)>,
     /// `(callee, arg position)` names a `mut` parameter of an in-module function.
     pub mut_param: &'p dyn Fn(&str, usize) -> bool,
+    /// `(receiver type, method, arg position)` of an in-module user method:
+    /// `None` when unresolved, `Some(None)` for a `mut` parameter, else that
+    /// body and the parameter's local index.
+    pub method_param: &'p dyn Fn(TypeId, &str, usize) -> Option<Option<(&'p [HirStmt], usize)>>,
     /// Addresses of the stored value expressions that get `rt_array_copy`.
     pub out: HashSet<usize>,
     /// Store sites per source local (pass 1).
@@ -478,6 +482,19 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         // POSITIVE mutation only: reads, comparisons, captures, returns,
         // stores into other holders and read-only hand-offs are not writes.
         match &e.kind {
+            // A user method writing its by-value parameter writes the
+            // caller's array, exactly like `set_at(a, ..)` below.
+            HirExprKind::MethodCall {
+                receiver, method, args, ..
+            } if args.iter().enumerate().any(|(pos, a)| {
+                arg_reaches(a, r, probe)
+                    && (self.method_param)(receiver.ty, method, pos).is_some_and(|p| {
+                        p.map_or(true, |(body, idx)| self.param_written(body, idx))
+                    })
+            }) =>
+            {
+                true
+            }
             HirExprKind::MethodCall {
                 receiver, method, args, ..
             } if root_local(receiver) == Some(r) => {
@@ -493,10 +510,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
             HirExprKind::Call { func, args }
                 if matches!(&func.kind, HirExprKind::Global(callee)
                 if args.iter().enumerate().any(|(pos, a)| {
-                    root_local(a) == Some(r)
-                            && !is_scalar(a.ty)
-                            && matches!(probe, Probe::Changes(watch, _)
-                                if place_pats(a).is_some_and(|(_, w)| pats_prefix(watch, &w) || pats_prefix(&w, watch)))
+                    arg_reaches(a, r, probe)
                             && ((self.mut_param)(callee, pos)
                                 || (self.callee_param)(callee, pos)
                                     .is_some_and(|(body, idx)| self.param_written(body, idx)))
@@ -608,12 +622,23 @@ impl<'a> MirLowerer<'a> {
                         .is_some_and(|p| p.is_mutable())
                 })
         };
+        let method_param = |recv: TypeId, method: &str, pos: usize| -> Option<Option<(&[HirStmt], usize)>> {
+            let name = format!("{}.{method}", registry.get_type_name(recv)?);
+            if self.private_dup_overloads.contains_key(&name) {
+                // Several bodies share the name: assume one writes.
+                return Some(None);
+            }
+            let f = self.hir_functions_by_name.get(&name)?;
+            let (idx, p) = f.params.iter().enumerate().filter(|(_, p)| p.name != "self").nth(pos)?;
+            Some((!p.is_mutable()).then_some((f.body.as_slice(), idx)))
+        };
         let mut planner = StoredArrayCopyPlanner {
             is_array: &is_array,
             scalar_projection: &|name, literal| self.literal_scalar_projection(name, literal),
             ro: &ro,
             callee_param: &callee_param,
             mut_param: &mut_param,
+            method_param: &method_param,
             out: HashSet::new(),
             stores: Default::default(),
             counting: false,
@@ -662,6 +687,15 @@ fn pats_prefix(watch: &[Pat], path: &[Pat]) -> bool {
             .iter()
             .zip(path)
             .all(|(a, b)| *a == Pat::Any || *b == Pat::Any || a == b)
+}
+
+/// Argument `a` is (inside, or an owner of) the watched place of `r`, so a
+/// callee writing it writes that place.
+fn arg_reaches(a: &HirExpr, r: usize, probe: Probe<'_>) -> bool {
+    root_local(a) == Some(r)
+        && !is_scalar(a.ty)
+        && matches!(probe, Probe::Changes(watch, _)
+            if place_pats(a).is_some_and(|(_, w)| pats_prefix(watch, &w) || pats_prefix(&w, watch)))
 }
 
 fn is_scalar(ty: TypeId) -> bool {

@@ -742,3 +742,55 @@ fn long_holder_paths_copy_the_store() {
     assert_eq!(copies_in(LONG_PATH_NO_Q, "f"), 3);
     assert_eq!(copies_in(DEEP_STORE_SLOT, "f"), 1);
 }
+
+/// A user method writing its by-value array parameter is a write of the
+/// argument, like a free function (`set_at`), on either side of the store.
+#[test]
+fn method_writing_its_parameter_copies_the_store() {
+    let writer = "class Writer:
+    n: i64
+
+    fn put(data: [i64]):
+        data.push(9)
+
+";
+    let source_side = format!(
+        "{writer}fn f() -> i64:
+    var a = [1, 2]
+    val rows = [a]
+    val w = Writer(n: 0)
+    w.put(a)
+    rows[0][0]
+"
+    );
+    let holder_side = format!(
+        "{writer}fn f() -> i64:
+    var a = [1, 2]
+    val rows = [a]
+    val w = Writer(n: 0)
+    w.put(rows[0])
+    a[0]
+"
+    );
+    assert_eq!(copies_in(&source_side, "f"), 1);
+    assert_eq!(copies_in(&holder_side, "f"), 1);
+}
+
+/// A method that only reads its parameter is not a write: no copy.
+#[test]
+fn method_reading_its_parameter_does_not_copy() {
+    let src = "class Reader:
+    n: i64
+
+    fn first(data: [i64]) -> i64:
+        data[0]
+
+fn f() -> i64:
+    var a = [1, 2]
+    val rows = [a]
+    val w = Reader(n: 0)
+    val x = w.first(a)
+    rows[0][0] + x
+";
+    assert_eq!(copies_in(src, "f"), 0);
+}

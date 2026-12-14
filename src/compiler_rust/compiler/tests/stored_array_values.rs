@@ -238,3 +238,54 @@ fn main() -> i64:
 "#;
     assert_eq!(execute(source), 2);
 }
+
+fn execute_lenient(source: &str) -> i64 {
+    let ast = Parser::new(source).parse().expect("parse");
+    let mut lowerer = hir::Lowerer::new();
+    lowerer.set_strict_mode(false);
+    let hir = lowerer.lower_module(&ast).expect("HIR");
+    execute_hir(hir)
+}
+
+/// A user method that writes its by-value array parameter shares the
+/// caller's array (as a free function does), so a container that stored the
+/// source before the call keeps the old value.
+#[test]
+fn method_writing_its_parameter_keeps_a_stored_snapshot() {
+    let source = r#"
+class Writer:
+    n: i64
+
+    fn put(data: [i64]):
+        data[0] = 9
+
+fn main() -> i64:
+    var a = [1, 2]
+    val rows = [a]
+    val w = Writer(n: 0)
+    w.put(a)
+    return rows[0][0] * 10 + a[0]
+"#;
+    assert_eq!(execute_lenient(source), 19);
+}
+
+/// The same write reaching the holder: `w.put(rows[0])` writes the stored
+/// slot, so the source must not see it.
+#[test]
+fn method_writing_the_holder_slot_keeps_the_source() {
+    let source = r#"
+class Writer:
+    n: i64
+
+    fn put(data: [i64]):
+        data[0] = 9
+
+fn main() -> i64:
+    var a = [1, 2]
+    val rows = [a]
+    val w = Writer(n: 0)
+    w.put(rows[0])
+    return a[0] * 10 + rows[0][0]
+"#;
+    assert_eq!(execute_lenient(source), 19);
+}
