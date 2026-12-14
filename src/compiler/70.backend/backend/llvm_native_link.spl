@@ -37,9 +37,9 @@ use std.nogc_sync_mut.io_runtime.{process_run, file_exists, file_read_bytes_resu
 #   legitimately absent at compile time and those links run their own
 #   fabricated-stub ratchet (simpleos_check_no_fabricated_rt_stubs).
 # - MSVC toolchains are skipped rather than misparsed.
-# - If nm cannot be run, fails, or prints nothing for an object, that object
-#   is skipped: fail OPEN, same policy as the seed guard -- never block
-#   targets the fence cannot inspect.
+# - Linux requires a successful fallback scan for existing inputs that the
+#   object readers cannot classify. Empty output on success is legitimate.
+#   Other hosts retain the seed policy for incompatible nm variants.
 # - There is NO env hatch and NO allowlist on this path, by design.
 #
 # Platform blindness, measured 2026-09-18 on macOS: Mach-O `nm -S` reports
@@ -122,7 +122,8 @@ pub fn hosted_check_no_fabricated_extern_definitions(user_objects: [text], entry
     val cc = find_c_compiler()
     if cc != "" and _is_msvc_cc(cc):
         return Ok(true)
-    val sizes_meaningful = not (host_os() == "macos")
+    val platform = host_os()
+    val sizes_meaningful = platform != "macos"
     var nm = ""
     var nm_probed = false
     var fabricated: [text] = []
@@ -156,9 +157,15 @@ pub fn hosted_check_no_fabricated_extern_definitions(user_objects: [text], entry
                     nm = find_nm_portable()
                     nm_probed = true
                 if nm == "":
+                    if platform == "linux":
+                        return Err("native link refused: nm unavailable for uninspected input {obj}")
                     continue
                 val (nm_out, nm_err, nm_code) = process_run(nm, ["--defined-only", "-S", obj])
-                if nm_code != 0 or nm_out.trim() == "":
+                if nm_code != 0:
+                    if platform == "linux":
+                        return Err("native link refused: nm failed for {obj} (exit {nm_code}): {nm_err.trim()}")
+                    continue
+                if nm_out.trim() == "":
                     continue
                 for name in hosted_nm_fabricated_extern_names(nm_out, sizes_meaningful):
                     fabricated.push("{name} (weak empty definition in {obj})")
