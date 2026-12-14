@@ -1,0 +1,58 @@
+#!/bin/sh
+# Validate the direct interpreter's framework tally and ordered case verdicts.
+set -eu
+
+if [ "$#" -ne 3 ]; then
+    echo 'usage: library-activation-cases.shs SPEC LOG RESULT_FILE' >&2
+    exit 2
+fi
+for input in "$@"; do
+    if [ ! -f "$input" ] || [ ! -r "$input" ] || [ ! -s "$input" ]; then
+        echo "library activation: missing or empty input: $input" >&2
+        exit 1
+    fi
+done
+if ! printf 'simple-bdd-v1\n16\n0\n' | cmp -s - "$3"; then
+    echo 'library activation: expected exact simple-bdd-v1 tally of 16 passes and 0 failures' >&2
+    exit 1
+fi
+
+# Both paths are regular files and the spec is nonempty. FNR == NR identifies
+# the first input without interpolating a shell pathname into the AWK program.
+LC_ALL=C awk '
+    function reject(reason) {
+        if (!bad) print "library activation: " reason
+        bad = 1
+    }
+    FNR == NR {
+        if ($0 !~ /^    it "/) next
+        if ($0 !~ /^    it "[^"\\]+":$/) {
+            reject("unsupported example declaration at line " FNR)
+            next
+        }
+        name = substr($0, 9, length($0) - 10)
+        if (name in declared) reject("duplicate example declaration: " name)
+        declared[name] = 1
+        expected[++cases] = name
+        next
+    }
+    /^[ \t]+context skipped:/ { reject("framework reported a skipped context"); next }
+    /^[ \t]+it[ \t]/ {
+        line = $0
+        sub(/^[ \t]+it[ \t]+/, "", line)
+        if (line !~ / \.\.\. ok$/) {
+            reject("framework reported a non-passing or malformed verdict: " line)
+            next
+        }
+        sub(/ \.\.\. ok$/, "", line)
+        if (line != expected[++observed]) {
+            reject("unexpected or out-of-order example: " line)
+        }
+    }
+    END {
+        if (cases != 16 || observed != cases)
+            reject("expected 16 declared and observed examples, found " (cases + 0) " declared and " (observed + 0) " passed")
+        if (bad) exit 1
+    }
+' "$1" "$2" >&2
+printf '%s\n' 'PASS — 16 library activation examples passed in source order'
