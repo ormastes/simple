@@ -122,10 +122,10 @@ fn valid_receipt() -> ExecutionReceipt:
     )
 
 fn matching_image() -> text:
-    "checksum:813248"
+    "u32:2x1:0,4294967295"
 
 fn executed_reference() -> LavapipeReadbackResult:
-    lavapipe_readback_worker("/bin/sh", ["-c", "printf 'backend_name=vulkan\\nrect_readback_source=device_readback\\nrect_actual_checksum=813248\\noverall=pass\\n'"])
+    lavapipe_readback_worker("/bin/sh", ["-c", "printf 'backend_name=vulkan\\nrect_readback_source=device_readback\\nrect_readback_width=2\\nrect_readback_height=1\\nrect_actual_pixels_u32=0,4294967295\\noverall=pass\\n'"])
 
 describe("board vulkan readback boundary — baseline"):
     it("accepts a fully valid receipt with an exact image match"):
@@ -225,7 +225,7 @@ describe("board vulkan readback boundary — sabotage proofs"):
         step("build a valid receipt but diverge the candidate image by one pixel")
         val candidate = readback_candidate_from_counterpart(
             valid_receipt(),
-            "checksum:813249",
+            "u32:2x1:0,4294967294",
             executed_reference()
         )
         step("run the gate")
@@ -275,7 +275,7 @@ describe("board vulkan readback boundary — executed counterpart"):
         assert_false(provider.contains("scripts/check/vulkan_engine2d_readback_evidence.spl"))
         assert_false(provider.contains("simple_binary, \"run\""))
 
-    it("feeds only a successful device-readback worker checksum into the gate"):
+    it("feeds only a successful device-readback worker pixel frame into the gate"):
         val result = executed_reference()
         assert_equal(result.status, ProviderStatus.executed)
         assert_equal(result.reference_image_bytes, matching_image())
@@ -297,3 +297,23 @@ describe("board vulkan readback boundary — executed counterpart"):
 
         assert_false(readback_boundary_accepted(
             readback_candidate_from_counterpart(valid_receipt(), matching_image(), unavailable)))
+
+describe("board vulkan readback boundary — captured lavapipe frame"):
+    it("replays all 256 pixels against an independently constructed rectangle"):
+        # Replay only. The fixture records a compiler-library execution of the
+        # worker on Mesa lavapipe, not evidence that an installed CLI ran here.
+        val result = lavapipe_readback_worker("/bin/cat", ["test/fixtures/os/vulkan/lavapipe_16x16_readback.txt"])
+        assert_equal(result.status, ProviderStatus.executed)
+        var expected: [text] = []
+        for y in 0..16:
+            for x in 0..16:
+                if x >= 2 and x < 8 and y >= 2 and y < 8:
+                    expected.push("4294901760")
+                else:
+                    expected.push("4278190335")
+        val image = "u32:16x16:" + expected.join(",")
+        assert_true(readback_boundary_accepted(
+            readback_candidate_from_counterpart(valid_receipt(), image, result)))
+        expected[34] = "4278190335"
+        assert_false(readback_boundary_accepted(
+            readback_candidate_from_counterpart(valid_receipt(), "u32:16x16:" + expected.join(","), result)))
