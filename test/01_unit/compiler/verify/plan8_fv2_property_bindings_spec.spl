@@ -1,0 +1,184 @@
+"""
+# Plan 8 Wave 6 FV2 Property Bindings & Freshness Gate Specification
+
+Loads `doc/03_plan/release/1.0.0/plan8_fv2_property_bindings_2026-12-14.sdn`,
+verifies every referenced spec file exists, binds representative properties
+into `ScenarioPropertyRegistryV1`, evaluates `evaluate_property_binding_v1`,
+and confirms fail-closed rejection on omitted writers, `sorryAx`,
+`ModelOnly`->`SourceRefined` escalation, and all 8 `VerificationFreshnessInputsV1` mutations.
+"""
+# @req REQ-PLAN8-W6-FV2-BINDINGS
+
+use std.spec.*
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read}
+use std.common.crypto.sha256.{sha256_text}
+use compiler.common.assurance.scenario_property_v1.{
+    PropertyKindV1, ClaimClassV1, FormalOutcomeV1, ScenarioPropertySpecV1
+}
+use std.nogc_sync_mut.spec.property_link.{ScenarioPropertyRegistryV1}
+use compiler.mir.scenario_property_binding_v1.{
+    StateProjectionDescriptorV1, SourceBindingEvidenceV1,
+    evaluate_property_binding_v1
+}
+use compiler.tools.verify.verification_freshness_v1.{
+    VerificationFreshnessInputsV1, compute_freshness_digest_v1, evaluate_receipt_freshness_v1
+}
+
+fn _strip_q(s: text) -> text:
+    val t = s.trim()
+    if t.len() >= 2 and t.starts_with("\"") and t.ends_with("\""):
+        return t.substring(1, t.len() - 1)
+    t
+
+fn _parse_sdn_rows(content: text, table_name: text) -> [[text]]:
+    var rows: [[text]] = []
+    var in_tbl = false
+    for raw in content.split("\n"):
+        val line = raw.trim()
+        if line == "" or line.starts_with("#"):
+            if in_tbl and line == "":
+                in_tbl = false
+            continue
+        if line.starts_with(table_name + " |"):
+            in_tbl = true
+            continue
+        if in_tbl:
+            if not raw.starts_with("    "):
+                in_tbl = false
+                continue
+            var row: [text] = []
+            for c in line.split(","):
+                row.push(_strip_q(c))
+            rows.push(row)
+    rows
+
+describe "Plan 8 Wave 6 FV2 Property Bindings and 8-Input Freshness":
+
+    it "loads plan8_fv2_property_bindings SDN, registers properties, and verifies clean SourceRefined binding":
+        step("Read plan8_fv2_property_bindings_2026-12-14.sdn and check all spec paths exist")
+        val sdn_path = "doc/03_plan/release/1.0.0/plan8_fv2_property_bindings_2026-12-14.sdn"
+        expect(file_exists(sdn_path)).to_equal(true)
+        val rows = _parse_sdn_rows(file_read(sdn_path), "property_bindings")
+        expect(rows.len()).to_equal(8)
+
+        var reg = ScenarioPropertyRegistryV1.new()
+        for r in rows:
+            expect(file_exists(r[2])).to_equal(true)
+            val claim = if r[4] == "SourceRefined": ClaimClassV1.SourceRefined else: ClaimClassV1.ImplementationAssurance
+            val prop = ScenarioPropertySpecV1(
+                property_id: r[0], owner: r[5],
+                kind: PropertyKindV1.Safety, claim_class: claim,
+                statement: r[3], semantic_digest: sha256_text(r[3]),
+                eligible_evidence: ["lean", "guard"],
+                required_callers: r[8].split("+"),
+                required_writers: r[7].split("+"),
+                initializer_symbol: r[6],
+                target_profile: "windows-x86_64-msvc",
+                monitor_required: false, monitor_enabled: true, waiver_authority: ""
+            )
+            reg = reg.bind_case(r[1], r[3], prop, sdn_path)
+
+        expect(reg.properties_for_scenario("BOR-12.move_and_revive").len()).to_equal(1)
+        expect(reg.properties_for_scenario("CACHE-01.freshness_no_stale_hit").len()).to_equal(1)
+
+        step("Evaluate clean SourceRefined binding for CACHE.Freshness -> Verified")
+        val cache_prop = reg.properties_for_scenario("CACHE-01.freshness_no_stale_hit")[0]
+        val phash = sha256_text("CacheIdentity.freshness_sound:v1")
+        val clean_ev = SourceBindingEvidenceV1(
+            property_id: "CACHE.Freshness",
+            owner_symbol_id: "sym:publication",
+            feature_cell: "cache",
+            layer_cell: "verify",
+            source_locator: "src/compiler/90.tools/verify/verification_freshness_v1.spl:43",
+            expected_proposition_hash: phash,
+            actual_proposition_hash: phash,
+            theorem_name: "CacheIdentity.freshness_sound",
+            theorem_present: true,
+            axiom_report: "'CacheIdentity.freshness_sound' depends on axioms: [propext]",
+            state_projection: Some(StateProjectionDescriptorV1(
+                predicate_symbol_id: "sym:fresh_invariant_scan",
+                predicate_name: "fresh_invariant_scan",
+                param_count: 0, return_type_name: "bool",
+                read_only: true, reads_explicit_state: true,
+                owner_state_type: "PublicationCoordinatorV1",
+                predicate_state_type: "PublicationCoordinatorV1"
+            )),
+            bound_callers: ["evaluate_receipt_freshness_v1"],
+            restates_premise_internally: false,
+            initializer_bound: true,
+            bound_writers: ["start_worker", "change_revision", "finish_worker"],
+            observed_writers: ["start_worker", "change_revision", "finish_worker"],
+            monitor_receipt_active: true,
+            comment_waiver_attempted: false,
+            tlc_only_evidence: false
+        )
+        expect(evaluate_property_binding_v1(cache_prop, clean_ev).formal_outcome == FormalOutcomeV1.Verified).to_equal(true)
+
+    it "fails closed on missing writer, sorryAx, TLC-only SourceRefined escalation, and 8 freshness mutations":
+        step("Check missing writer -> Unbound, sorryAx -> ProofAdmitted, TLC-only SourceRefined -> Unsupported")
+        val spec = ScenarioPropertySpecV1(
+            property_id: "BOR.MoveRevive", owner: "sym:borrow_flow",
+            kind: PropertyKindV1.Safety, claim_class: ClaimClassV1.SourceRefined,
+            statement: "OwnershipFlow.move_and_revive_sound",
+            semantic_digest: sha256_text("OwnershipFlow.move_and_revive_sound"),
+            eligible_evidence: ["lean", "guard"],
+            required_callers: ["check_hir_ownership_module_v1"],
+            required_writers: ["hir_ownership_read_v1", "hir_ownership_block_v1"],
+            initializer_symbol: "HirOwnershipFactsV1.create",
+            target_profile: "windows-x86_64-msvc",
+            monitor_required: false, monitor_enabled: true, waiver_authority: ""
+        )
+        val phash = sha256_text("OwnershipFlow.move_and_revive_sound:v1")
+        val base_ev = SourceBindingEvidenceV1(
+            property_id: "BOR.MoveRevive", owner_symbol_id: "sym:borrow_flow",
+            feature_cell: "borrow", layer_cell: "55.borrow",
+            source_locator: "src/compiler/55.borrow/borrow_check/hir_ownership.spl:78",
+            expected_proposition_hash: phash, actual_proposition_hash: phash,
+            theorem_name: "OwnershipFlow.move_and_revive_sound", theorem_present: true,
+            axiom_report: "'OwnershipFlow.move_and_revive_sound' does not depend on any axioms",
+            state_projection: Some(StateProjectionDescriptorV1(
+                predicate_symbol_id: "sym:own_ok", predicate_name: "ownership_state_sound",
+                param_count: 0, return_type_name: "bool",
+                read_only: true, reads_explicit_state: true,
+                owner_state_type: "HirOwnershipFactsV1", predicate_state_type: "HirOwnershipFactsV1"
+            )),
+            bound_callers: ["check_hir_ownership_module_v1"], restates_premise_internally: false,
+            initializer_bound: true,
+            bound_writers: ["hir_ownership_read_v1", "hir_ownership_block_v1"],
+            observed_writers: ["hir_ownership_read_v1", "hir_ownership_block_v1"],
+            monitor_receipt_active: true, comment_waiver_attempted: false, tlc_only_evidence: false
+        )
+        expect(evaluate_property_binding_v1(spec, base_ev).formal_outcome == FormalOutcomeV1.Verified).to_equal(true)
+
+        var missing_w = base_ev
+        missing_w.bound_writers = ["hir_ownership_read_v1"]
+        expect(evaluate_property_binding_v1(spec, missing_w).formal_outcome == FormalOutcomeV1.Unbound).to_equal(true)
+
+        var sorry_ev = base_ev
+        sorry_ev.axiom_report = "'OwnershipFlow.move_and_revive_sound' depends on axioms: [sorryAx]"
+        expect(evaluate_property_binding_v1(spec, sorry_ev).formal_outcome == FormalOutcomeV1.ProofAdmitted).to_equal(true)
+
+        var tlc_ev = base_ev
+        tlc_ev.tlc_only_evidence = true
+        expect(evaluate_property_binding_v1(spec, tlc_ev).formal_outcome == FormalOutcomeV1.Unsupported).to_equal(true)
+
+        step("Verify all 8 VerificationFreshnessInputsV1 fields invalidate stale digests")
+        val f0 = VerificationFreshnessInputsV1(
+            property_digest: "p", implementation_digest: "i", target_profile: "t",
+            model_digest: "m", config_digest: "c", import_digests: ["d"],
+            tool_version: "v", trust_and_mapping_digest: "tm"
+        )
+        val d0 = compute_freshness_digest_v1(f0)
+        expect(evaluate_receipt_freshness_v1(d0, f0).0 == FormalOutcomeV1.Verified).to_equal(true)
+        var muts: [VerificationFreshnessInputsV1] = [
+            VerificationFreshnessInputsV1(property_digest: "p2", implementation_digest: "i", target_profile: "t", model_digest: "m", config_digest: "c", import_digests: ["d"], tool_version: "v", trust_and_mapping_digest: "tm"),
+            VerificationFreshnessInputsV1(property_digest: "p", implementation_digest: "i2", target_profile: "t", model_digest: "m", config_digest: "c", import_digests: ["d"], tool_version: "v", trust_and_mapping_digest: "tm"),
+            VerificationFreshnessInputsV1(property_digest: "p", implementation_digest: "i", target_profile: "t2", model_digest: "m", config_digest: "c", import_digests: ["d"], tool_version: "v", trust_and_mapping_digest: "tm"),
+            VerificationFreshnessInputsV1(property_digest: "p", implementation_digest: "i", target_profile: "t", model_digest: "m2", config_digest: "c", import_digests: ["d"], tool_version: "v", trust_and_mapping_digest: "tm"),
+            VerificationFreshnessInputsV1(property_digest: "p", implementation_digest: "i", target_profile: "t", model_digest: "m", config_digest: "c2", import_digests: ["d"], tool_version: "v", trust_and_mapping_digest: "tm"),
+            VerificationFreshnessInputsV1(property_digest: "p", implementation_digest: "i", target_profile: "t", model_digest: "m", config_digest: "c", import_digests: ["d2"], tool_version: "v", trust_and_mapping_digest: "tm"),
+            VerificationFreshnessInputsV1(property_digest: "p", implementation_digest: "i", target_profile: "t", model_digest: "m", config_digest: "c", import_digests: ["d"], tool_version: "v2", trust_and_mapping_digest: "tm"),
+            VerificationFreshnessInputsV1(property_digest: "p", implementation_digest: "i", target_profile: "t", model_digest: "m", config_digest: "c", import_digests: ["d"], tool_version: "v", trust_and_mapping_digest: "tm2")
+        ]
+        for fm in muts:
+            expect(evaluate_receipt_freshness_v1(d0, fm).0 == FormalOutcomeV1.Stale).to_equal(true)
