@@ -1,0 +1,32 @@
+# Non-consuming read. Only the owner decides when validated evidence is removed.
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_size, file_read_regular_no_follow_bounded}
+use std.common.traceability.case_events.{decode_trace_case_events}
+
+pub fn read_trace_case_event_sidecar(evidence_path: text) -> (text, text, bool):
+    if evidence_path == "": return ("", "", false)
+    val path = evidence_path + ".trace-events.sdnstream"
+    if not file_exists(path): return ("", "", false)
+    val size = file_size(path)
+    if size < 0 or size > 4194304:
+        return ("", "TRACE-CASE-EVENT-CORRUPT: sidecar size is invalid or exceeds 4 MiB; retained at {path}", true)
+    val read = file_read_regular_no_follow_bounded(path, 4194304)
+    match read:
+        case Ok(content):
+            # Joining first would accept multiple events in one frame. Keep
+            # crash prefixes with complete starts, but never repair torn writes.
+            val problem = "TRACE-CASE-EVENT-CORRUPT: invalid event frame; retained at {path}"
+            if not content.ends_with("\n"): return ("", problem, true)
+            var frames: [text] = []
+            for line in content.split("\n"):
+                val frame = line.trim()
+                if frame == "": continue
+                if frames.len() >= 65536: return ("", problem, true)
+                val decoded = decode_trace_case_events("[" + frame + "]")
+                if decoded.is_err(): return ("", problem, true)
+                if decoded.unwrap().len() != 1: return ("", problem, true)
+                frames.push(frame)
+            if frames.len() == 0: return ("", problem, true)
+            val events = "[" + frames.join(", ") + "]"
+            if events.byte_len() > 4194304: return ("", problem, true)
+            (events, "", true)
+        case Err(_): ("", "TRACE-CASE-EVENT-CORRUPT: sidecar could not be read; retained at {path}", true)
