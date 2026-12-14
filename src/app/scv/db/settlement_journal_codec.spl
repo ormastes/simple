@@ -47,6 +47,27 @@ fn db_settlement_files_bytes(files: [DbGitCandidateFile]) -> Result<[u8], text>:
         entries.push(DbCanonicalEntry(key: db_canonical_text(file.path)?, value: db_frame(4u8, bytes)))
     db_canonical_map(entries)
 
+# The journal wire is a canonical map, so decode yields files in canonical key
+# order. A journal built in memory must use that same order or the persisted
+# view and the in-memory view of one queue generation compare unequal.
+fn db_settlement_files_canonical(files: [DbGitCandidateFile]) -> Result<[DbGitCandidateFile], text>:
+    var keys: [[u8]] = []
+    var ordered: [DbGitCandidateFile] = []
+    for file in files:
+        val key = db_canonical_text(file.path)?
+        var cursor = ordered.len()
+        keys.push(key)
+        ordered.push(file)
+        while cursor > 0 and db_bytes_less(keys[cursor], keys[cursor - 1]):
+            val previous_key = keys[cursor - 1]
+            keys[cursor - 1] = keys[cursor]
+            keys[cursor] = previous_key
+            val previous = ordered[cursor - 1]
+            ordered[cursor - 1] = ordered[cursor]
+            ordered[cursor] = previous
+            cursor = cursor - 1
+    Ok(ordered)
+
 fn db_settlement_projection_digest(files: [DbGitCandidateFile]) -> Result<text, text>:
     Ok(sha256_u8_hex(db_domain_bytes("settlement-projection", db_settlement_files_bytes(files)?)?))
 
@@ -115,5 +136,5 @@ fn db_settlement_journal_decode(encoded: text) -> Result<DbSettlementJournal, te
     if _journal_encode_version(journal, legacy)? != encoded: return Err("SCVDB_JOURNAL_NONCANONICAL")
     Ok(journal)
 
-export DbSettlementPhase, DbSettlementJournal, db_settlement_files_bytes, db_settlement_projection_digest, db_settlement_files_count_valid
+export DbSettlementPhase, DbSettlementJournal, db_settlement_files_bytes, db_settlement_projection_digest, db_settlement_files_count_valid, db_settlement_files_canonical
 export db_settlement_journal_encode, db_settlement_journal_decode
