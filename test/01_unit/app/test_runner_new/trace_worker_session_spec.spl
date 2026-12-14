@@ -1,3 +1,5 @@
+use app.test_runner_new.sdn_worker_args.{parse_private_sdn_worker_args, sdn_trace_launch_args, project_sdn_trace_worker_argv}
+use app.test_runner_new.sdn_wrapper.{test_sdn_worker_argv}
 use app.test_runner.nogc_sync_mut.test_db_compat.{RunnerTestDb}
 use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
 use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
@@ -78,3 +80,28 @@ describe "interpreter worker preparation from the actual CLI":
             args: session_args() + ["test/unprepared_spec.spl"], directory: "/work", environment: [])
         val result = plan_trace_worker_single_owner(intent, "0123456789abcdef0123456789abcdef".to_bytes())
         expect(result.unwrap_err()).to_contain("one persisted SSpec path")
+
+    it "binds the same forwarded invocation across public and private SDN arguments":
+        val binary = "/bin/simple"
+        val intent = TraceWorkerSessionIntent(subject_id: "subject", expectation_id: "expected", lane_id: "lane", shard_id: "one", source: session_source(), executable: binary,
+            args: ["test", "--format", "sdn"] + session_args(), directory: "/work", environment: [("LANG", "C")])
+        val planned = plan_trace_worker_single_owner(intent, "0123456789abcdef0123456789abcdef".to_bytes()).unwrap()
+        val argv = test_sdn_worker_argv(binary, "/tmp/owned/result.sdn", session_args()).unwrap()
+        val child = parse_private_sdn_worker_args(argv, true).unwrap()
+        expect(child.worker).to_equal(true)
+        val observed = sdn_trace_launch_args(binary, child)
+        expect(observed).to_equal([binary, "test"] + session_args())
+        val env = test_sdn_worker_environment([("LANG", "C")]).unwrap()
+        val config = planned.capture.configuration_id
+        expect(verify_trace_worker_binding(planned.capture, config, env, "/work", observed).is_ok()).to_equal(true)
+        expect(verify_trace_worker_binding(planned.capture, config, env, "/work", observed + ["--quiet"]).is_err()).to_equal(true)
+
+    it "verifies the reserved private prefix before projecting a standalone worker":
+        val path = "/tmp/owned/result.sdn"
+        val args = test_sdn_worker_argv("runner", path, session_args()).unwrap()
+        val raw = ["runner"] + args
+        expect(project_sdn_trace_worker_argv(raw, path, true).unwrap()).to_equal(["runner", "test"] + session_args())
+        expect(project_sdn_trace_worker_argv(raw, path, false).is_err()).to_equal(true)
+        expect(project_sdn_trace_worker_argv(raw, "/tmp/other", true).is_err()).to_equal(true)
+        expect(project_sdn_trace_worker_argv(["runner"] + args[1:args.len()], path, true).is_err()).to_equal(true)
+        expect(project_sdn_trace_worker_argv(raw + ["--test-sdn-worker"], path, true).is_err()).to_equal(true)
