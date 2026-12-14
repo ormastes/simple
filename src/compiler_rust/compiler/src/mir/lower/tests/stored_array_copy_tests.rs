@@ -939,6 +939,34 @@ fn f() -> i64:
     assert_eq!(copies_in(src, "f"), 1);
 }
 
+/// A stored element used as the UFCS RECEIVER of a user function that writes
+/// it (`rows[0].my_fill(9)` binds `my_fill(xs, v)`) writes the holder's slot,
+/// so the stored source `a` needs a private copy or the write leaks into `a`.
+/// A reader receiver on the same slot keeps no copy (the copy is not blanket).
+#[test]
+fn ufcs_writing_a_stored_element_receiver_copies_the_store() {
+    let writer = "fn my_fill(xs: [i64], v: i64):
+    xs.push(v)
+
+fn f() -> i64:
+    var a = [1, 2]
+    var rows = [a]
+    rows[0].my_fill(9)
+    a[0]
+";
+    let reader = "fn my_first(xs: [i64]) -> i64:
+    xs[0]
+
+fn f() -> i64:
+    var a = [1, 2]
+    var rows = [a]
+    val x = rows[0].my_first()
+    a[0] + x
+";
+    assert_eq!(copies_in(writer, "f"), 1);
+    assert_eq!(copies_in(reader, "f"), 0);
+}
+
 /// A UFCS free function that only reads its receiver is not a write.
 #[test]
 fn ufcs_reading_its_receiver_does_not_copy() {
