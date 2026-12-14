@@ -60,8 +60,8 @@ Cycle prevention happens during insertion:
 
 ## Simple Module Import Graph
 
-The compiler tracks module imports with `ImportGraph` in
-`src/dependency_tracker/src/graph.rs`.
+The Simple compiler import graph resides in
+`src/compiler/00.common/dependency/graph.spl`.
 
 - Regular imports (`use`, `common use`, `export use`) participate in cycle checks.
 - Type-only imports (`use type`) are tracked but excluded from runtime cycle detection.
