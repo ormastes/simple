@@ -33,7 +33,12 @@ On completed execution, stdout contains one canonical SDN document with schema
 `source_head`, `configuration_id`, and `exit_code`. Both a passing run and an
 observed assertion failure produce a receipt. Use the reported run ID to
 read back the exact TestDB run for `--pre-fix-run` or `--post-fix-run` in bug
-closure. The resolver and the read-only closure checker require a failing
+closure. Repeat `--post-fix-run=<run_id>` for the reproducer and prevention
+specs on each required backend. Select runs from the same candidate revision
+with disjoint case and backend pairs in one TestDB snapshot. A single run
+covering all required cases still works.
+
+The resolver and the read-only closure checker require a failing
 run from a strict ancestor of the candidate commit. Supply full commit IDs.
 If a shallow checkout hides the ancestry, fetch the missing history before
 retrying. Both commands ignore replacement refs and reject grafted history.
