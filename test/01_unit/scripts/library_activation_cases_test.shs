@@ -1,0 +1,44 @@
+#!/bin/sh
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+checker="$root/scripts/check/lib/library-activation-cases.shs"
+spec="$root/test/01_unit/compiler/80.driver/library_unit_activation_v1_spec.spl"
+work=$(mktemp -d "${TMPDIR:-/tmp}/library-activation-cases.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+
+expect_refusal() {
+    if sh "$checker" "$1" "$2" "$3" >"$work/stdout" 2>"$work/stderr"; then
+        echo "FAIL: accepted $4" >&2
+        exit 1
+    fi
+    [ ! -s "$work/stdout" ] && [ -s "$work/stderr" ]
+}
+
+sed -n 's/^    it "\(.*\)":$/    it \1 ... ok/p' "$spec" >"$work/log"
+printf 'simple-bdd-v1\n16\n0\n' >"$work/result"
+sh "$checker" "$spec" "$work/log" "$work/result" >"$work/stdout"
+grep -Fxq 'PASS — 16 library activation examples passed in source order' "$work/stdout"
+
+sed '$d' "$work/log" >"$work/missing"
+expect_refusal "$spec" "$work/missing" "$work/result" 'missing case despite a complete tally'
+sed '2p' "$work/log" >"$work/duplicate"
+expect_refusal "$spec" "$work/duplicate" "$work/result" 'duplicate case'
+sed '1{h;d;};2{p;g;}' "$work/log" >"$work/out-of-order"
+expect_refusal "$spec" "$work/out-of-order" "$work/result" 'out-of-order cases'
+for verdict in skipped pending FAILED; do
+    cp "$work/log" "$work/non-passing"
+    printf '    it extra case ... %s\n' "$verdict" >>"$work/non-passing"
+    expect_refusal "$spec" "$work/non-passing" "$work/result" "$verdict example despite 16 passes"
+done
+cp "$work/log" "$work/context-skip"
+printf '  context skipped: fixture\n' >>"$work/context-skip"
+expect_refusal "$spec" "$work/context-skip" "$work/result" 'skipped context despite 16 passes'
+printf 'simple-bdd-v1\n16\n1\n' >"$work/bad-count"
+expect_refusal "$spec" "$work/log" "$work/bad-count" 'failed aggregate tally'
+printf 'simple-bdd-v1\n16\n0' >"$work/truncated"
+expect_refusal "$spec" "$work/log" "$work/truncated" 'unterminated tally'
+cp "$spec" "$work/extra-spec"
+printf '    it "an additional declaration":\n' >>"$work/extra-spec"
+expect_refusal "$work/extra-spec" "$work/log" "$work/result" 'spec with more than 16 declarations'
+printf '%s\n' 'PASS — library activation checker positive and negative controls'

@@ -1408,3 +1408,20 @@ paths to workspace coordinates. Generated lists are usually nearly sorted.
 Insertion sort handles short displacements and switches to canonical heap
 sort after a linear number of shifts, preserving worst-case O(n log n)
 comparison complexity.
+
+### Linux activation memory qualification
+
+From a dedicated clean checkout, run
+`sh scripts/check/check-library-activation-memory.shs ADMISSION_ENV NEW_DIRECTORY`.
+Use the normal host Stage 2 receipt at
+`stage3/<linux-triple>/stage2-admitted/admission.env`. The gate checks the
+producer and its source snapshot before and after the run. The direct
+interpreter must report each of the 16 examples in order and persist a
+matching tally. All examples run together under a fresh 6 GiB cgroup with
+swap disabled. Missing limits, OOM events, and process failures invalidate
+the run.
+
+Keep the complete evidence directory. Only a successful run publishes
+`qualification.sdn`. Its checksum list covers the log, tally, memory peak,
+event counters, fixture hashes and admission evidence. A separate capped
+release bootstrap is still required for TODO 1216.
