@@ -1,4 +1,5 @@
 # @req REQ-SSPEC-INTEGRATION
+use compiler.core.parser.{parse_module, parser_has_errors, parser_set_had_error}
 use compiler.common.source_root_resolution.{SourceRootResolutionV1}
 use compiler.driver.driver_entry_closure_core.{driver_resolve_closure_import_v1}
 use std.spec.{describe, it, expect, fail}
@@ -28,3 +29,25 @@ describe "Selective import spacing in entry closures":
             case SourceRootResolutionV1.Found(path):
                 expect(path).to_end_with("driver_entry_closure_core.spl")
             case _: fail("existing sibling did not resolve")
+
+    it "requires parser-accepted selective lists with separated or absent dots":
+        val source = "use spaced_brace . {{foo}}\nuse spaced_paren. (bar)\npub use dotless_paren (baz)\nuse dotless_brace {{quux}}\n"
+        parser_set_had_error(false)
+        parse_module(source, "entry.spl")
+        expect(parser_has_errors()).to_equal(false)
+
+        val expected = ["spaced_brace", "spaced_paren", "dotless_paren", "dotless_brace"]
+        expect(driver_closure_import_specs_from_source_v1("build/entry.spl", source)).to_equal(expected)
+        val required = driver_required_bare_imports_v1(source)
+        expect(required).to_equal(expected)
+        for name in expected:
+            expect(driver_missing_bare_import_error_v1(required, name, "entry.spl")).to_contain("unresolved import '{name}'")
+        expect(driver_required_bare_imports_v1("use whole_module\nuse wildcard_module . *\nuse dotted.module . {{foo}}\n")).to_equal([])
+
+    it "finds spaced lists after a multibyte comment":
+        val source = "# café\nuse module_a . (first)\nuse module_b {{second}} # éclair\n"
+        expect(driver_required_bare_imports_v1(source)).to_equal(["module_a", "module_b"])
+
+    it "handles attached dots and tab-separated lists at the scan boundary":
+        val source = "use one.\t{{a}}\nuse two\t.\t(b)\nuse three(c)\nuse four.{{d}}\nuse five\t*\n"
+        expect(driver_required_bare_imports_v1(source)).to_equal(["one", "two", "three", "four"])
