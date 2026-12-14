@@ -1,0 +1,275 @@
+use std.spec.{describe, context, it, expect}
+use std.common.crypto.sha256.{sha256_text}
+use app.browser.browser_types.{
+    BrowserBookmarkItem, BrowserFlag, BrowserScrollOffset, BrowserTabItem
+}
+use app.browser.browser_shell_panels.{
+    BrowserAddressCompletion, BrowserCompletionSource,
+    BrowserDownloadItem, BrowserDownloadManager, BrowserDownloadState,
+    BrowserErrorCategory, BrowserErrorSurface,
+    BrowserHistoryEntry, BrowserHistoryLedger,
+    BrowserRecoveryTab,
+    classify_browser_error_surface,
+    format_history_ledger_sdn, format_tab_recovery_sdn,
+    is_safe_browser_url,
+    parse_history_ledger_sdn, parse_tab_recovery_sdn,
+    recovery_tab_from_tab_item, recovery_tab_to_tab_item,
+    sanitize_download_filename,
+    suggest_address_completions
+}
+
+describe "Simple Browser Stream A Shell Panels":
+
+    context "Address Autocomplete (suggest_address_completions)":
+        it "ranks matching bookmarks first, history second, and search fallback third":
+            val bookmarks = [
+                BrowserBookmarkItem(url: "https://docs.simple.local/guide", title: "Simple Guide"),
+                BrowserBookmarkItem(url: "https://other.test/", title: "Unrelated")
+            ]
+            val history = [
+                BrowserHistoryEntry(url: "https://simple.news.test/", title: "Simple News", visited_at_ms: 1000, visit_count: 450),
+                BrowserHistoryEntry(url: "https://docs.simple.local/guide", title: "Simple Guide", visited_at_ms: 2000, visit_count: 999)
+            ]
+            val items = suggest_address_completions("simple", bookmarks, history, 10)
+            expect(items.len()).to_equal(3)
+            expect(items[0].source).to_equal(BrowserCompletionSource.Bookmark)
+            expect(items[0].url).to_equal("https://docs.simple.local/guide")
+            expect(items[1].source).to_equal(BrowserCompletionSource.History)
+            expect(items[1].url).to_equal("https://simple.news.test/")
+            expect(items[2].source).to_equal(BrowserCompletionSource.SearchFallback)
+            expect(items[2].url).to_start_with("https://search.simple.local/?q=")
+            expect(items[2].url).to_contain("simple")
+
+        it "matches UTF-8 Hangul queries across bookmarks, history, and search fallback":
+            val bookmarks = [
+                BrowserBookmarkItem(url: "https://kr.portal.test/home", title: "한국어 포털")
+            ]
+            val history = [
+                BrowserHistoryEntry(url: "https://news.kr.test/topic?q=한국어", title: "뉴스 검색", visited_at_ms: 5000, visit_count: 3)
+            ]
+            val items = suggest_address_completions("한국어", bookmarks, history, 10)
+            expect(items.len()).to_equal(3)
+            expect(items[0].source).to_equal(BrowserCompletionSource.Bookmark)
+            expect(items[0].title).to_equal("한국어 포털")
+            expect(items[1].source).to_equal(BrowserCompletionSource.History)
+            expect(items[1].url).to_contain("한국어")
+            expect(items[2].source).to_equal(BrowserCompletionSource.SearchFallback)
+            expect(items[2].url).to_equal("https://search.simple.local/?q=%ED%95%9C%EA%B5%AD%EC%96%B4")
+            expect(items[2].title).to_contain("한국어")
+
+        it "strictly filters unsafe schemes (javascript, file, data, blob, vbscript) including obfuscated forms":
+            expect(is_safe_browser_url("https://safe.test/")).to_equal(BrowserFlag.On)
+            expect(is_safe_browser_url("http://127.0.0.1:8080/ok")).to_equal(BrowserFlag.On)
+            expect(is_safe_browser_url("simple://home")).to_equal(BrowserFlag.On)
+            expect(is_safe_browser_url("javascript:alert(1)")).to_equal(BrowserFlag.Off)
+            expect(is_safe_browser_url("  JaVa\tScRiPt:alert(1)")).to_equal(BrowserFlag.Off)
+            expect(is_safe_browser_url("file:///etc/passwd")).to_equal(BrowserFlag.Off)
+            expect(is_safe_browser_url("data:text/html,<h1>x</h1>")).to_equal(BrowserFlag.Off)
+            expect(is_safe_browser_url("blob:https://evil.test/123")).to_equal(BrowserFlag.Off)
+            expect(is_safe_browser_url("vbscript:msgbox(1)")).to_equal(BrowserFlag.Off)
+
+            val bookmarks = [
+                BrowserBookmarkItem(url: "javascript:alert('xss')", title: "attack"),
+                BrowserBookmarkItem(url: "file:///etc/passwd", title: "attack file"),
+                BrowserBookmarkItem(url: "https://attack-defense.test/", title: "Safe Attack Defense")
+            ]
+            val history = [
+                BrowserHistoryEntry(url: "data:text/plain,attack", title: "attack data", visited_at_ms: 100, visit_count: 5),
+                BrowserHistoryEntry(url: "blob:https://attack.test/id", title: "attack blob", visited_at_ms: 200, visit_count: 5),
+                BrowserHistoryEntry(url: "vbscript:attack", title: "attack vbs", visited_at_ms: 300, visit_count: 5)
+            ]
+            val items = suggest_address_completions("attack", bookmarks, history, 10)
+            expect(items.len()).to_equal(2)
+            expect(items[0].url).to_equal("https://attack-defense.test/")
+            expect(items[1].source).to_equal(BrowserCompletionSource.SearchFallback)
+
+    context "History Ledger (BrowserHistoryLedger) and SDN round-trip":
+        it "records visits, increments visit_count on revisit, filters by UTF-8 query, and clears ranges":
+            var ledger = BrowserHistoryLedger.empty()
+            expect(ledger.record_visit("javascript:alert(1)", "Blocked", 100)).to_equal(BrowserFlag.Off)
+            expect(ledger.count()).to_equal(0)
+
+            expect(ledger.record_visit("https://alpha.test/", "Alpha", 1000)).to_equal(BrowserFlag.On)
+            expect(ledger.record_visit("https://kr.test/doc", "한국어 문서", 2000)).to_equal(BrowserFlag.On)
+            expect(ledger.record_visit("https://alpha.test/", "Alpha Updated", 3000)).to_equal(BrowserFlag.On)
+            expect(ledger.record_visit("https://omega.test/", "Omega", 4000)).to_equal(BrowserFlag.On)
+
+            expect(ledger.count()).to_equal(3)
+            val entries = ledger.list_entries()
+            expect(entries[0].visit_count).to_equal(2)
+            expect(entries[0].visited_at_ms).to_equal(3000)
+            expect(entries[0].title).to_equal("Alpha Updated")
+
+            val kr_hits = ledger.filter_by_query("한국어")
+            expect(kr_hits.len()).to_equal(1)
+            expect(kr_hits[0].url).to_equal("https://kr.test/doc")
+
+            val removed = ledger.clear_range(1500, 3500)
+            expect(removed).to_equal(2)
+            expect(ledger.count()).to_equal(1)
+            expect(ledger.list_entries()[0].url).to_equal("https://omega.test/")
+
+        it "round-trips history ledger SDN and fails closed on corrupt or unsafe payloads":
+            var ledger = BrowserHistoryLedger.empty()
+            val _ = ledger.record_visit("https://kr.test/?q=한국어", "한국어 기록", 123456)
+            val _ = ledger.record_visit("https://kr.test/?q=한국어", "한국어 기록", 123999)
+            val _ = ledger.record_visit("https://docs.test/", "Docs", 200000)
+
+            val encoded_res = format_history_ledger_sdn(ledger)
+            expect(encoded_res.is_ok()).to_be(true)
+            val decoded_res = parse_history_ledger_sdn(encoded_res.unwrap())
+            expect(decoded_res.is_ok()).to_be(true)
+            val decoded = decoded_res.unwrap()
+            expect(decoded.count()).to_equal(2)
+            val rows = decoded.list_entries()
+            expect(rows[0].url).to_equal("https://kr.test/?q=한국어")
+            expect(rows[0].title).to_equal("한국어 기록")
+            expect(rows[0].visited_at_ms).to_equal(123999)
+            expect(rows[0].visit_count).to_equal(2)
+            expect(rows[1].url).to_equal("https://docs.test/")
+
+            expect(parse_history_ledger_sdn("").is_err()).to_be(true)
+            expect(parse_history_ledger_sdn("schema: \"wrong\", version: 1, entries: []").is_err()).to_be(true)
+            val unsafe_sdn = 'schema: "simple-browser-history-v1", version: 1, entries: [{url: "file:///etc/passwd", title: "bad", visited_at_ms: 1, visit_count: 1}]'
+            expect(parse_history_ledger_sdn(unsafe_sdn).is_err()).to_be(true)
+
+    context "Downloads Manager (BrowserDownloadManager)":
+        it "sanitizes path traversal and unsafe filenames to download.bin while preserving safe UTF-8 names":
+            expect(sanitize_download_filename("")).to_equal("download.bin")
+            expect(sanitize_download_filename("   ")).to_equal("download.bin")
+            expect(sanitize_download_filename(".")).to_equal("download.bin")
+            expect(sanitize_download_filename("..")).to_equal("download.bin")
+            expect(sanitize_download_filename("../../etc/passwd")).to_equal("download.bin")
+            expect(sanitize_download_filename("../secret.txt")).to_equal("download.bin")
+            expect(sanitize_download_filename("dir/sub/file.zip")).to_equal("download.bin")
+            expect(sanitize_download_filename("C:\\temp\\payload.exe")).to_equal("download.bin")
+            expect(sanitize_download_filename("bad\nname.txt")).to_equal("download.bin")
+            expect(sanitize_download_filename("한국어_보고서.pdf")).to_equal("한국어_보고서.pdf")
+
+        it "enforces state transitions, byte progress tracking, and SHA-256 verification":
+            val payload = "hello simple browser download"
+            val good_digest = sha256_text(payload)
+            var mgr = BrowserDownloadManager.empty()
+
+            # Unsafe URL rejected
+            expect(mgr.enqueue("javascript:alert(1)", "x.txt", 10, "").is_err()).to_be(true)
+
+            # Successful verified download
+            val id1 = mgr.enqueue("https://dl.test/file.txt", "../evil/file.txt", 29, good_digest).unwrap()
+            expect(mgr.get(id1).unwrap().filename).to_equal("download.bin")
+            expect(mgr.get(id1).unwrap().state).to_equal(BrowserDownloadState.Queued)
+            expect(mgr.complete_with_text(id1, payload).is_err()).to_be(true)
+
+            val started = mgr.start(id1).unwrap()
+            expect(started.state).to_equal(BrowserDownloadState.InProgress)
+            val mid = mgr.update_progress(id1, 15, 30).unwrap()
+            expect(mid.bytes_received).to_equal(15)
+            expect(mgr.progress_percent(id1)).to_equal(50)
+
+            val done = mgr.complete_with_text(id1, payload).unwrap()
+            expect(done.state).to_equal(BrowserDownloadState.Completed)
+            expect(done.actual_sha256).to_equal(good_digest)
+            expect(mgr.progress_percent(id1)).to_equal(100)
+            # Terminal state rejects further transitions
+            expect(mgr.cancel(id1).is_err()).to_be(true)
+
+            # Mismatched SHA-256 transitions to Failed
+            val wrong_digest = "0000000000000000000000000000000000000000000000000000000000000000"
+            val id2 = mgr.enqueue("https://dl.test/bad.bin", "archive.tar.gz", 12, wrong_digest).unwrap()
+            val _ = mgr.start(id2).unwrap()
+            val failed_dl = mgr.complete_with_text(id2, payload).unwrap()
+            expect(failed_dl.state).to_equal(BrowserDownloadState.Failed)
+            expect(failed_dl.error_reason).to_contain("sha256")
+
+            # Canceled from Queued
+            val id3 = mgr.enqueue("https://dl.test/cancel.bin", "cancel.bin", 100, "").unwrap()
+            val canceled = mgr.cancel(id3).unwrap()
+            expect(canceled.state).to_equal(BrowserDownloadState.Canceled)
+            expect(mgr.start(id3).is_err()).to_be(true)
+
+    context "Error Page Classifier (classify_browser_error_surface)":
+        it "classifies all six network/security error categories and badges untrusted origins safely":
+            val tls_err = classify_browser_error_surface("tls_cert_invalid", "https://user:secret@bad-cert.test:8443/login", "Self-signed <script>alert(1)</script>", 0)
+            expect(tls_err.category).to_equal(BrowserErrorCategory.TlsCertInvalid)
+            expect(tls_err.retry_allowed).to_equal(BrowserFlag.Off)
+            expect(tls_err.origin_label).to_equal("https://bad-cert.test:8443")
+            expect(tls_err.rendered_html).to_contain("data-untrusted-origin=\"true\"")
+            expect(tls_err.rendered_html).to_contain("https://bad-cert.test:8443")
+            expect(tls_err.rendered_html.contains("secret")).to_be(false)
+            expect(tls_err.rendered_html.contains("<script>")).to_be(false)
+            expect(tls_err.rendered_html).to_contain("&lt;script&gt;")
+
+            val dns_err = classify_browser_error_surface("dns_not_found", "https://missing.invalid/path", "NXDOMAIN", 0)
+            expect(dns_err.category).to_equal(BrowserErrorCategory.DnsNotFound)
+            expect(dns_err.retry_allowed).to_equal(BrowserFlag.On)
+            expect(dns_err.origin_label).to_equal("https://missing.invalid")
+
+            val conn_err = classify_browser_error_surface("connection_refused", "http://127.0.0.1:9999/api", "ECONNREFUSED", 0)
+            expect(conn_err.category).to_equal(BrowserErrorCategory.ConnectionRefused)
+            expect(conn_err.retry_allowed).to_equal(BrowserFlag.On)
+            expect(conn_err.origin_label).to_equal("http://127.0.0.1:9999")
+
+            val http_err = classify_browser_error_surface("http_status_error", "https://api.test/v1", "Gateway Timeout", 504)
+            expect(http_err.category).to_equal(BrowserErrorCategory.HttpStatusError)
+            expect(http_err.heading).to_contain("504")
+            expect(http_err.retry_allowed).to_equal(BrowserFlag.On)
+
+            val scheme_err = classify_browser_error_surface("scheme_blocked", "javascript:alert(1)", "Blocked", 0)
+            expect(scheme_err.category).to_equal(BrowserErrorCategory.SchemeBlocked)
+            expect(scheme_err.retry_allowed).to_equal(BrowserFlag.Off)
+            expect(scheme_err.origin_label).to_equal("untrusted-scheme:javascript")
+
+            val offline_err = classify_browser_error_surface("offline_mode", "https://news.test/", "No network", 0)
+            expect(offline_err.category).to_equal(BrowserErrorCategory.OfflineMode)
+            expect(offline_err.retry_allowed).to_equal(BrowserFlag.On)
+
+    context "Session & Crash Tab Recovery SDN":
+        it "round-trips open tabs preserving pinned-first order, active tab, and scroll offsets":
+            val raw_tabs = [
+                BrowserRecoveryTab(tab_id: "tab-1", url: "https://unpinned.test/", title: "Normal First", pinned: BrowserFlag.Off, active: BrowserFlag.Off, scroll_y: 120),
+                BrowserRecoveryTab(tab_id: "tab-2", url: "https://pin-a.test/", title: "Pinned A", pinned: BrowserFlag.On, active: BrowserFlag.Off, scroll_y: 0),
+                BrowserRecoveryTab(tab_id: "tab-3", url: "https://kr.test/?q=한국어", title: "한국어 활성 탭", pinned: BrowserFlag.Off, active: BrowserFlag.On, scroll_y: 640),
+                BrowserRecoveryTab(tab_id: "tab-4", url: "https://pin-b.test/", title: "Pinned B", pinned: BrowserFlag.On, active: BrowserFlag.Off, scroll_y: 48)
+            ]
+            val sdn_res = format_tab_recovery_sdn(raw_tabs)
+            expect(sdn_res.is_ok()).to_be(true)
+            val parsed_res = parse_tab_recovery_sdn(sdn_res.unwrap())
+            expect(parsed_res.is_ok()).to_be(true)
+            val tabs = parsed_res.unwrap()
+
+            expect(tabs.len()).to_equal(4)
+            # Pinned tabs ordered first, preserving relative pinned order
+            expect(tabs[0].tab_id).to_equal("tab-2")
+            expect(tabs[0].pinned).to_equal(BrowserFlag.On)
+            expect(tabs[1].tab_id).to_equal("tab-4")
+            expect(tabs[1].pinned).to_equal(BrowserFlag.On)
+            expect(tabs[1].scroll_y).to_equal(48)
+            # Unpinned tabs follow in relative order, preserving active flag and scroll_y
+            expect(tabs[2].tab_id).to_equal("tab-1")
+            expect(tabs[2].scroll_y).to_equal(120)
+            expect(tabs[3].tab_id).to_equal("tab-3")
+            expect(tabs[3].title).to_equal("한국어 활성 탭")
+            expect(tabs[3].active).to_equal(BrowserFlag.On)
+            expect(tabs[3].scroll_y).to_equal(640)
+
+            # Conversion helpers preserve BrowserTabItem + BrowserScrollOffset
+            val item = recovery_tab_to_tab_item(tabs[3])
+            val back = recovery_tab_from_tab_item(item, BrowserScrollOffset(value: tabs[3].scroll_y))
+            expect(back.tab_id).to_equal("tab-3")
+            expect(back.scroll_y).to_equal(640)
+
+        it "fails closed on corrupt SDN, multiple active tabs, negative scroll_y, or unsafe URLs":
+            expect(parse_tab_recovery_sdn("").is_err()).to_be(true)
+            val multi_active = [
+                BrowserRecoveryTab(tab_id: "t1", url: "https://a.test/", title: "A", pinned: BrowserFlag.Off, active: BrowserFlag.On, scroll_y: 0),
+                BrowserRecoveryTab(tab_id: "t2", url: "https://b.test/", title: "B", pinned: BrowserFlag.Off, active: BrowserFlag.On, scroll_y: 0)
+            ]
+            expect(format_tab_recovery_sdn(multi_active).is_err()).to_be(true)
+
+            val neg_scroll = [
+                BrowserRecoveryTab(tab_id: "t1", url: "https://a.test/", title: "A", pinned: BrowserFlag.Off, active: BrowserFlag.On, scroll_y: -5)
+            ]
+            expect(format_tab_recovery_sdn(neg_scroll).is_err()).to_be(true)
+
+            val bad_url_sdn = 'schema: "simple-browser-tab-recovery-v1", version: 1, tabs: [{tab_id: "t1", url: "javascript:alert(1)", title: "Bad", pinned: false, active: true, scroll_y: 0}]'
+            expect(parse_tab_recovery_sdn(bad_url_sdn).is_err()).to_be(true)

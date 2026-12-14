@@ -1,0 +1,965 @@
+# Browser Shell Panels — Stream A (Dec-14 Plan §2 & §3).
+#
+# Pure-Simple implementation of:
+#   1. Address Autocomplete (`suggest_address_completions`)
+#   2. History Ledger + SDN persistence (`BrowserHistoryLedger`, `format_history_ledger_sdn`, `parse_history_ledger_sdn`)
+#   3. Downloads Manager (`BrowserDownloadManager`, `sanitize_download_filename`)
+#   4. Error Page Classifier (`classify_browser_error_surface`)
+#   5. Session & Crash Tab Recovery SDN (`format_tab_recovery_sdn`, `parse_tab_recovery_sdn`)
+#
+# Zero `rt_env_*` or `rt_process_*` calls; bounded to `std.common.*` and
+# `app.browser.browser_types`.
+
+use std.common.binary_inspect.{percent_hex_encode_byte}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.parser.{parse}
+use std.common.sdn.value.{SdnValue}
+use std.common.text_search_bmh.{
+    TextSearchCasePolicy, TextSearchLimit, bmh_search_text
+}
+use std.common.web.html_escape.{html_escape_core}
+use app.browser.browser_types.{
+    BrowserBookmarkItem, BrowserFlag, BrowserScrollOffset, BrowserTabItem
+}
+
+pub val BROWSER_SEARCH_FALLBACK_PREFIX: text = "https://search.simple.local/?q="
+pub val BROWSER_HISTORY_SCHEMA: text = "simple-browser-history-v1"
+pub val BROWSER_HISTORY_SCHEMA_VERSION: i64 = 1
+pub val BROWSER_TAB_RECOVERY_SCHEMA: text = "simple-browser-tab-recovery-v1"
+pub val BROWSER_TAB_RECOVERY_SCHEMA_VERSION: i64 = 1
+pub val BROWSER_DEFAULT_DOWNLOAD_FILENAME: text = "download.bin"
+
+# =========================================================================
+# Shared URL Safety & UTF-8 Text Helpers
+# =========================================================================
+
+fn _strip_ascii_ctrl_and_space(raw: text) -> text:
+    val n = raw.byte_len()
+    var parts: [text] = []
+    var i: i64 = 0
+    while i < n:
+        val b = raw.byte_at(i)
+        if b > 32 and b != 127:
+            parts.push(raw.slice(i, i + 1))
+        i = i + 1
+    parts.join("")
+
+fn _has_raw_control_chars(raw: text) -> bool:
+    val n = raw.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val b = raw.byte_at(i)
+        if b < 32 or b == 127:
+            return true
+        i = i + 1
+    false
+
+fn _is_safe_url(raw_url: text) -> bool:
+    val trimmed = raw_url.trim()
+    if trimmed == "" or _has_raw_control_chars(trimmed):
+        return false
+    val probe = _strip_ascii_ctrl_and_space(trimmed).lower()
+    if (probe.starts_with("javascript:") or probe.starts_with("file:") or
+        probe.starts_with("data:") or probe.starts_with("blob:") or
+        probe.starts_with("vbscript:")):
+        return false
+    if probe.starts_with("http://") or probe.starts_with("https://") or probe.starts_with("simple://"):
+        return true
+    false
+
+pub fn is_safe_browser_url(raw_url: text) -> BrowserFlag:
+    """Return On only for safe http://, https://, or simple:// navigation URLs."""
+    if _is_safe_url(raw_url):
+        return BrowserFlag.On
+    BrowserFlag.Off
+
+fn _bmh_first_match_offset(haystack: text, needle: text) -> i64:
+    if needle == "":
+        return 0
+    val res = bmh_search_text(
+        haystack,
+        needle,
+        TextSearchCasePolicy.AsciiCaseFold,
+        TextSearchLimit(value: 1)
+    )
+    if res.spans.len() == 0:
+        return -1
+    res.spans[0].byte_start.value
+
+fn _is_unreserved_query_byte(b: i64) -> bool:
+    (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 45 or b == 95 or b == 46 or b == 126
+
+fn _percent_encode_query_utf8(raw: text) -> text:
+    val n = raw.byte_len()
+    var parts: [text] = []
+    var i: i64 = 0
+    while i < n:
+        val b = (raw.byte_at(i) as i64) & 255
+        if _is_unreserved_query_byte(b):
+            parts.push(raw.slice(i, i + 1))
+        elif b == 32:
+            parts.push("+")
+        else:
+            parts.push("%" + percent_hex_encode_byte(b))
+        i = i + 1
+    parts.join("")
+
+fn _strip_url_scheme_and_www(url: text) -> text:
+    val lower = url.lower()
+    var rest = url
+    if lower.starts_with("https://"):
+        rest = url.slice(8, url.byte_len())
+    elif lower.starts_with("http://"):
+        rest = url.slice(7, url.byte_len())
+    elif lower.starts_with("simple://"):
+        rest = url.slice(9, url.byte_len())
+    if rest.lower().starts_with("www."):
+        rest = rest.slice(4, rest.byte_len())
+    rest
+
+# =========================================================================
+# 1. Address Autocomplete
+# =========================================================================
+
+pub enum BrowserCompletionSource:
+    Bookmark
+    History
+    SearchFallback
+
+@allow(primitive_api)  # score uses i64 for autocomplete ranking
+pub struct BrowserAddressCompletion:
+    url: text
+    title: text
+    source: BrowserCompletionSource
+    score: i64
+
+fn _score_completion_match(url: text, title: text, query: text) -> i64:
+    if query == "":
+        return 100
+    val url_off = _bmh_first_match_offset(url, query)
+    val title_off = _bmh_first_match_offset(title, query)
+    if url_off < 0 and title_off < 0:
+        return -1
+    val host_path = _strip_url_scheme_and_www(url)
+    val host_off = _bmh_first_match_offset(host_path, query)
+    if url_off == 0:
+        return 1000
+    if host_off == 0:
+        return 800
+    if title_off == 0:
+        return 600
+    if url_off > 0:
+        return 300
+    200
+
+fn _sort_completions_desc(items: [BrowserAddressCompletion]) -> [BrowserAddressCompletion]:
+    var sorted: [BrowserAddressCompletion] = []
+    for item in items:
+        var inserted = false
+        var next_list: [BrowserAddressCompletion] = []
+        for existing in sorted:
+            if not inserted and item.score > existing.score:
+                next_list.push(item)
+                inserted = true
+            next_list.push(existing)
+        if not inserted:
+            next_list.push(item)
+        sorted = next_list
+    sorted
+
+@allow(primitive_api)  # max_results uses i64 bound for completion results
+pub fn suggest_address_completions(
+    query: text,
+    bookmarks: [BrowserBookmarkItem],
+    history: [BrowserHistoryEntry],
+    max_results: i64
+) -> [BrowserAddressCompletion]:
+    """Rank matching bookmarks first, visited history second, and search fallback third.
+
+    Uses UTF-8 prefix/substring matching (including multi-byte Hangul) and
+    strictly filters out unsafe URL schemes (`javascript:`, `file:`, `data:`,
+    `blob:`, `vbscript:`).
+    """
+    val q = query.trim()
+    val cap = if max_results > 0: max_results else: 10
+    var seen_urls: Dict<text, i64> = {}
+    var ranked: [BrowserAddressCompletion] = []
+
+    for bm in bookmarks:
+        if not _is_safe_url(bm.url):
+            continue
+        if seen_urls.contains_key(bm.url):
+            continue
+        val match_score = _score_completion_match(bm.url, bm.title, q)
+        if match_score >= 0:
+            seen_urls[bm.url] = 1
+            ranked.push(BrowserAddressCompletion(
+                url: bm.url,
+                title: bm.title,
+                source: BrowserCompletionSource.Bookmark,
+                score: 2000000 + match_score
+            ))
+
+    for h in history:
+        if not _is_safe_url(h.url):
+            continue
+        if seen_urls.contains_key(h.url):
+            continue
+        val match_score = _score_completion_match(h.url, h.title, q)
+        if match_score >= 0:
+            seen_urls[h.url] = 1
+            val visit_boost = if h.visit_count > 500: 500 elif h.visit_count > 0: h.visit_count else: 0
+            ranked.push(BrowserAddressCompletion(
+                url: h.url,
+                title: h.title,
+                source: BrowserCompletionSource.History,
+                score: 1000000 + match_score + visit_boost
+            ))
+
+    var ordered = _sort_completions_desc(ranked)
+    if q != "":
+        ordered.push(BrowserAddressCompletion(
+            url: BROWSER_SEARCH_FALLBACK_PREFIX + _percent_encode_query_utf8(q),
+            title: "Search for " + q,
+            source: BrowserCompletionSource.SearchFallback,
+            score: 1
+        ))
+
+    var out: [BrowserAddressCompletion] = []
+    var i: i64 = 0
+    while i < ordered.len().to_i64() and i < cap:
+        out.push(ordered[i])
+        i = i + 1
+    out
+
+# =========================================================================
+# 2. History Ledger + SDN Persistence
+# =========================================================================
+
+@allow(primitive_api)  # visited_at_ms and visit_count use i64 timestamps and counters
+pub struct BrowserHistoryEntry:
+    url: text
+    title: text
+    visited_at_ms: i64
+    visit_count: i64
+
+@allow(primitive_api)  # contains i64 timestamp/counter methods in BrowserHistoryLedger
+pub class BrowserHistoryLedger:
+    entries: [BrowserHistoryEntry]
+
+@allow(primitive_api)  # impl methods expose i64 timestamps and counts
+impl BrowserHistoryLedger:
+    static fn empty() -> BrowserHistoryLedger:
+        BrowserHistoryLedger(entries: [])
+
+    static fn from_entries(entries: [BrowserHistoryEntry]) -> BrowserHistoryLedger:
+        var copied: [BrowserHistoryEntry] = []
+        for entry in entries:
+            if _is_safe_url(entry.url) and entry.visit_count >= 1:
+                copied.push(entry)
+        BrowserHistoryLedger(entries: copied)
+
+    @allow(primitive_api)  # visited_at_ms uses i64 epoch milliseconds
+    me record_visit(url: text, title: text, visited_at_ms: i64) -> BrowserFlag:
+        val clean_url = url.trim()
+        if not _is_safe_url(clean_url):
+            return BrowserFlag.Off
+        val resolved_title = if title.trim() != "": title.trim() else: clean_url
+        var i: i64 = 0
+        val n = self.entries.len().to_i64()
+        while i < n:
+            val existing = self.entries[i]
+            if existing.url == clean_url:
+                val next_ts = if visited_at_ms >= existing.visited_at_ms: visited_at_ms else: existing.visited_at_ms
+                val next_title = if title.trim() != "": title.trim() else: existing.title
+                self.entries[i] = BrowserHistoryEntry(
+                    url: clean_url,
+                    title: next_title,
+                    visited_at_ms: next_ts,
+                    visit_count: existing.visit_count + 1
+                )
+                return BrowserFlag.On
+            i = i + 1
+        self.entries.push(BrowserHistoryEntry(
+            url: clean_url,
+            title: resolved_title,
+            visited_at_ms: visited_at_ms,
+            visit_count: 1
+        ))
+        BrowserFlag.On
+
+    fn filter_by_query(query: text) -> [BrowserHistoryEntry]:
+        val q = query.trim()
+        var out: [BrowserHistoryEntry] = []
+        for entry in self.entries:
+            if q == "":
+                out.push(entry)
+            else:
+                val u_off = _bmh_first_match_offset(entry.url, q)
+                val t_off = _bmh_first_match_offset(entry.title, q)
+                if u_off >= 0 or t_off >= 0:
+                    out.push(entry)
+        out
+
+    @allow(primitive_api)  # start_ms, end_ms and removed count use i64
+    me clear_range(start_ms: i64, end_ms: i64) -> i64:
+        if end_ms < start_ms:
+            return 0
+        var kept: [BrowserHistoryEntry] = []
+        var removed: i64 = 0
+        for entry in self.entries:
+            if entry.visited_at_ms >= start_ms and entry.visited_at_ms <= end_ms:
+                removed = removed + 1
+            else:
+                kept.push(entry)
+        self.entries = kept
+        removed
+
+    @allow(primitive_api)  # entry count uses i64
+    fn count() -> i64:
+        self.entries.len().to_i64()
+
+    fn list_entries() -> [BrowserHistoryEntry]:
+        var out: [BrowserHistoryEntry] = []
+        for entry in self.entries:
+            out.push(entry)
+        out
+
+pub fn format_history_ledger_sdn(ledger: BrowserHistoryLedger) -> Result<text, text>:
+    """Encode a BrowserHistoryLedger into canonical SDN."""
+    var rows: [SdnValue] = []
+    for entry in ledger.entries:
+        if not _is_safe_url(entry.url):
+            return Err("history entry contains unsafe URL: {entry.url}")
+        if entry.visit_count < 1:
+            return Err("history entry visit_count must be >= 1")
+        var row: Dict<text, SdnValue> = {}
+        row["url"] = SdnValue.String(entry.url)
+        row["title"] = SdnValue.String(entry.title)
+        row["visited_at_ms"] = SdnValue.Int(entry.visited_at_ms)
+        row["visit_count"] = SdnValue.Int(entry.visit_count)
+        rows.push(SdnValue.Dict(row))
+    var root: Dict<text, SdnValue> = {}
+    root["schema"] = SdnValue.String(BROWSER_HISTORY_SCHEMA)
+    root["version"] = SdnValue.Int(BROWSER_HISTORY_SCHEMA_VERSION)
+    root["entries"] = SdnValue.Array(rows)
+    Ok(sdn_encode_canonical(SdnValue.Dict(root)) + "\n")
+
+pub fn parse_history_ledger_sdn(source: text) -> Result<BrowserHistoryLedger, text>:
+    """Decode and validate a BrowserHistoryLedger from SDN. Fails closed on corruption."""
+    if source.trim() == "":
+        return Err("corrupt history SDN: empty input")
+    val parsed = match parse(source):
+        Ok(v): v
+        Err(reason): return Err("corrupt history SDN: parse error: {reason}")
+    if not parsed.is_dict():
+        return Err("corrupt history SDN: root must be a dict")
+    val schema_val = parsed.get("schema")
+    if schema_val.is_none():
+        return Err("corrupt history SDN: missing schema")
+    val schema_str = schema_val.unwrap().as_str()
+    if schema_str.is_none() or schema_str.unwrap() != BROWSER_HISTORY_SCHEMA:
+        return Err("corrupt history SDN: unexpected schema")
+    val ver_val = parsed.get("version")
+    if ver_val.is_none():
+        return Err("corrupt history SDN: missing version")
+    val ver_num = ver_val.unwrap().as_i64()
+    if ver_num.is_none() or ver_num.unwrap() != BROWSER_HISTORY_SCHEMA_VERSION:
+        return Err("corrupt history SDN: unsupported version")
+    val arr_val = parsed.get("entries")
+    if arr_val.is_none():
+        return Err("corrupt history SDN: missing entries array")
+    val arr = arr_val.unwrap().as_array()
+    if arr.is_none():
+        return Err("corrupt history SDN: entries must be an array")
+    var out_entries: [BrowserHistoryEntry] = []
+    for item in arr.unwrap():
+        if not item.is_dict():
+            return Err("corrupt history SDN: entry must be a dict")
+        val url_v = item.get("url")
+        val title_v = item.get("title")
+        val ts_v = item.get("visited_at_ms")
+        val vc_v = item.get("visit_count")
+        if url_v.is_none() or title_v.is_none() or ts_v.is_none() or vc_v.is_none():
+            return Err("corrupt history SDN: entry missing required field")
+        val url_s = url_v.unwrap().as_str()
+        val title_s = title_v.unwrap().as_str()
+        val ts_n = ts_v.unwrap().as_i64()
+        val vc_n = vc_v.unwrap().as_i64()
+        if url_s.is_none() or title_s.is_none() or ts_n.is_none() or vc_n.is_none():
+            return Err("corrupt history SDN: entry field type mismatch")
+        val clean_url = url_s.unwrap().trim()
+        if not _is_safe_url(clean_url):
+            return Err("corrupt history SDN: unsafe URL in entry")
+        val vc = vc_n.unwrap()
+        if vc < 1:
+            return Err("corrupt history SDN: visit_count must be >= 1")
+        out_entries.push(BrowserHistoryEntry(
+            url: clean_url,
+            title: title_s.unwrap(),
+            visited_at_ms: ts_n.unwrap(),
+            visit_count: vc
+        ))
+    Ok(BrowserHistoryLedger(entries: out_entries))
+
+# =========================================================================
+# 3. Downloads Manager
+# =========================================================================
+
+pub enum BrowserDownloadState:
+    Queued
+    InProgress
+    Completed
+    Failed
+    Canceled
+
+@allow(primitive_api)  # byte counts use i64
+pub struct BrowserDownloadItem:
+    download_id: text
+    url: text
+    filename: text
+    state: BrowserDownloadState
+    bytes_received: i64
+    total_bytes: i64
+    expected_sha256: text
+    actual_sha256: text
+    error_reason: text
+
+pub fn sanitize_download_filename(raw_name: text) -> text:
+    """Reject path traversal (`../`, `/`, `\\`, empty, `.`, `..`, control chars) -> `download.bin`."""
+    val trimmed = raw_name.trim()
+    if trimmed == "" or trimmed == "." or trimmed == "..":
+        return BROWSER_DEFAULT_DOWNLOAD_FILENAME
+    if _has_raw_control_chars(trimmed):
+        return BROWSER_DEFAULT_DOWNLOAD_FILENAME
+    if trimmed.contains("..") or trimmed.contains("/") or trimmed.contains("\\"):
+        return BROWSER_DEFAULT_DOWNLOAD_FILENAME
+    trimmed
+
+fn _download_is_terminal(state: BrowserDownloadState) -> bool:
+    match state:
+        case BrowserDownloadState.Completed: true
+        case BrowserDownloadState.Failed: true
+        case BrowserDownloadState.Canceled: true
+        case _: false
+
+@allow(primitive_api)  # next_seq uses i64 counter
+pub class BrowserDownloadManager:
+    items: [BrowserDownloadItem]
+    next_seq: i64
+
+@allow(primitive_api)  # impl methods expose i64 byte counts and progress percentage
+impl BrowserDownloadManager:
+    static fn empty() -> BrowserDownloadManager:
+        BrowserDownloadManager(items: [], next_seq: 1)
+
+    fn _find_index(download_id: text) -> i64:
+        var i: i64 = 0
+        val n = self.items.len().to_i64()
+        while i < n:
+            if self.items[i].download_id == download_id:
+                return i
+            i = i + 1
+        -1
+
+    @allow(primitive_api)  # total_bytes uses i64
+    me enqueue(url: text, raw_filename: text, total_bytes: i64, expected_sha256: text) -> Result<text, text>:
+        val clean_url = url.trim()
+        if not _is_safe_url(clean_url):
+            return Err("unsafe download URL scheme rejected")
+        val id = "dl-{self.next_seq}"
+        self.next_seq = self.next_seq + 1
+        val safe_name = sanitize_download_filename(raw_filename)
+        val total = if total_bytes >= 0: total_bytes else: 0
+        val expected = expected_sha256.trim().lower()
+        self.items.push(BrowserDownloadItem(
+            download_id: id,
+            url: clean_url,
+            filename: safe_name,
+            state: BrowserDownloadState.Queued,
+            bytes_received: 0,
+            total_bytes: total,
+            expected_sha256: expected,
+            actual_sha256: "",
+            error_reason: ""
+        ))
+        Ok(id)
+
+    me start(download_id: text) -> Result<BrowserDownloadItem, text>:
+        val idx = self._find_index(download_id)
+        if idx < 0:
+            return Err("unknown download_id: {download_id}")
+        val cur = self.items[idx]
+        if cur.state != BrowserDownloadState.Queued:
+            return Err("cannot start download not in Queued state")
+        val updated = BrowserDownloadItem(
+            download_id: cur.download_id,
+            url: cur.url,
+            filename: cur.filename,
+            state: BrowserDownloadState.InProgress,
+            bytes_received: cur.bytes_received,
+            total_bytes: cur.total_bytes,
+            expected_sha256: cur.expected_sha256,
+            actual_sha256: cur.actual_sha256,
+            error_reason: ""
+        )
+        self.items[idx] = updated
+        Ok(updated)
+
+    @allow(primitive_api)  # bytes_received and total_bytes use i64
+    me update_progress(download_id: text, bytes_received: i64, total_bytes: i64) -> Result<BrowserDownloadItem, text>:
+        if bytes_received < 0:
+            return Err("bytes_received cannot be negative")
+        val idx = self._find_index(download_id)
+        if idx < 0:
+            return Err("unknown download_id: {download_id}")
+        val cur = self.items[idx]
+        if _download_is_terminal(cur.state):
+            return Err("cannot update progress of terminal download")
+        val resolved_total = if total_bytes >= 0: total_bytes else: cur.total_bytes
+        val updated = BrowserDownloadItem(
+            download_id: cur.download_id,
+            url: cur.url,
+            filename: cur.filename,
+            state: BrowserDownloadState.InProgress,
+            bytes_received: bytes_received,
+            total_bytes: resolved_total,
+            expected_sha256: cur.expected_sha256,
+            actual_sha256: cur.actual_sha256,
+            error_reason: ""
+        )
+        self.items[idx] = updated
+        Ok(updated)
+
+    me complete_with_text(download_id: text, payload_text: text) -> Result<BrowserDownloadItem, text>:
+        val idx = self._find_index(download_id)
+        if idx < 0:
+            return Err("unknown download_id: {download_id}")
+        val cur = self.items[idx]
+        if cur.state != BrowserDownloadState.InProgress:
+            return Err("cannot complete download not in InProgress state")
+        val digest = sha256_text(payload_text).lower()
+        val payload_len = payload_text.byte_len().to_i64()
+        val final_total = payload_len
+        if cur.expected_sha256 != "" and digest != cur.expected_sha256:
+            val failed = BrowserDownloadItem(
+                download_id: cur.download_id,
+                url: cur.url,
+                filename: cur.filename,
+                state: BrowserDownloadState.Failed,
+                bytes_received: payload_len,
+                total_bytes: if cur.total_bytes > 0: cur.total_bytes else: payload_len,
+                expected_sha256: cur.expected_sha256,
+                actual_sha256: digest,
+                error_reason: "sha256 digest mismatch"
+            )
+            self.items[idx] = failed
+            return Ok(failed)
+        val completed = BrowserDownloadItem(
+            download_id: cur.download_id,
+            url: cur.url,
+            filename: cur.filename,
+            state: BrowserDownloadState.Completed,
+            bytes_received: payload_len,
+            total_bytes: final_total,
+            expected_sha256: cur.expected_sha256,
+            actual_sha256: digest,
+            error_reason: ""
+        )
+        self.items[idx] = completed
+        Ok(completed)
+
+    me fail(download_id: text, reason: text) -> Result<BrowserDownloadItem, text>:
+        val idx = self._find_index(download_id)
+        if idx < 0:
+            return Err("unknown download_id: {download_id}")
+        val cur = self.items[idx]
+        if _download_is_terminal(cur.state):
+            return Err("cannot fail terminal download")
+        val msg = if reason.trim() != "": reason.trim() else: "download failed"
+        val failed = BrowserDownloadItem(
+            download_id: cur.download_id,
+            url: cur.url,
+            filename: cur.filename,
+            state: BrowserDownloadState.Failed,
+            bytes_received: cur.bytes_received,
+            total_bytes: cur.total_bytes,
+            expected_sha256: cur.expected_sha256,
+            actual_sha256: cur.actual_sha256,
+            error_reason: msg
+        )
+        self.items[idx] = failed
+        Ok(failed)
+
+    me cancel(download_id: text) -> Result<BrowserDownloadItem, text>:
+        val idx = self._find_index(download_id)
+        if idx < 0:
+            return Err("unknown download_id: {download_id}")
+        val cur = self.items[idx]
+        if _download_is_terminal(cur.state):
+            return Err("cannot cancel terminal download")
+        val canceled = BrowserDownloadItem(
+            download_id: cur.download_id,
+            url: cur.url,
+            filename: cur.filename,
+            state: BrowserDownloadState.Canceled,
+            bytes_received: cur.bytes_received,
+            total_bytes: cur.total_bytes,
+            expected_sha256: cur.expected_sha256,
+            actual_sha256: cur.actual_sha256,
+            error_reason: "canceled"
+        )
+        self.items[idx] = canceled
+        Ok(canceled)
+
+    fn get(download_id: text) -> BrowserDownloadItem?:
+        val idx = self._find_index(download_id)
+        if idx < 0:
+            return None
+        Some(self.items[idx])
+
+    @allow(primitive_api)  # progress percentage 0..100 uses i64
+    fn progress_percent(download_id: text) -> i64:
+        val idx = self._find_index(download_id)
+        if idx < 0:
+            return 0
+        val cur = self.items[idx]
+        if cur.state == BrowserDownloadState.Completed:
+            return 100
+        if cur.total_bytes <= 0:
+            return 0
+        val pct = (cur.bytes_received * 100) / cur.total_bytes
+        if pct < 0:
+            return 0
+        if pct > 100:
+            return 100
+        pct
+
+    fn list_items() -> [BrowserDownloadItem]:
+        var out: [BrowserDownloadItem] = []
+        for item in self.items:
+            out.push(item)
+        out
+
+# =========================================================================
+# 4. Error Page Classifier
+# =========================================================================
+
+pub enum BrowserErrorCategory:
+    TlsCertInvalid
+    DnsNotFound
+    ConnectionRefused
+    HttpStatusError
+    SchemeBlocked
+    OfflineMode
+    UnknownError
+
+pub struct BrowserErrorSurface:
+    category: BrowserErrorCategory
+    error_code: text
+    heading: text
+    origin_label: text
+    detail_message: text
+    retry_allowed: BrowserFlag
+    rendered_html: text
+
+fn _sanitize_scheme_tag(raw: text) -> text:
+    val n = raw.byte_len()
+    var parts: [text] = []
+    var i: i64 = 0
+    while i < n and i < 24:
+        val b = raw.byte_at(i)
+        val ok = (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 45 or b == 43 or b == 46
+        if ok:
+            parts.push(raw.slice(i, i + 1).lower())
+        i = i + 1
+    if parts.len() == 0:
+        return "unknown"
+    parts.join("")
+
+fn _find_authority_end(rest: text) -> i64:
+    val n = rest.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val b = rest.byte_at(i)
+        if b == 47 or b == 63 or b == 35:  # '/', '?', '#'
+            return i
+        i = i + 1
+    n
+
+fn _find_last_byte(s: text, target: i64) -> i64:
+    var i = s.byte_len() - 1
+    while i >= 0:
+        if s.byte_at(i) == target:
+            return i
+        i = i - 1
+    -1
+
+fn _find_first_byte(s: text, target: i64) -> i64:
+    val n = s.byte_len()
+    var i: i64 = 0
+    while i < n:
+        if s.byte_at(i) == target:
+            return i
+        i = i + 1
+    -1
+
+fn _extract_error_origin_label(raw_url: text) -> text:
+    val trimmed = raw_url.trim()
+    if trimmed == "":
+        return "unknown-origin"
+    val probe = _strip_ascii_ctrl_and_space(trimmed)
+    val lower = probe.lower()
+    var prefix_len: i64 = 0
+    var scheme_prefix = ""
+    if lower.starts_with("https://"):
+        prefix_len = 8
+        scheme_prefix = "https://"
+    elif lower.starts_with("http://"):
+        prefix_len = 7
+        scheme_prefix = "http://"
+    elif lower.starts_with("simple://"):
+        prefix_len = 9
+        scheme_prefix = "simple://"
+    if prefix_len > 0:
+        val rest = probe.slice(prefix_len, probe.byte_len())
+        val end_idx = _find_authority_end(rest)
+        var authority = rest.slice(0, end_idx)
+        val at_idx = _find_last_byte(authority, 64)  # '@'
+        if at_idx >= 0:
+            authority = authority.slice(at_idx + 1, authority.byte_len())
+        if authority == "":
+            return "unknown-origin"
+        return scheme_prefix + authority
+    val colon_idx = _find_first_byte(probe, 58)  # ':'
+    if colon_idx > 0:
+        val scheme = _sanitize_scheme_tag(probe.slice(0, colon_idx))
+        return "untrusted-scheme:{scheme}"
+    "untrusted-origin"
+
+fn _error_category_tag(cat: BrowserErrorCategory) -> text:
+    match cat:
+        case BrowserErrorCategory.TlsCertInvalid: "tls_cert_invalid"
+        case BrowserErrorCategory.DnsNotFound: "dns_not_found"
+        case BrowserErrorCategory.ConnectionRefused: "connection_refused"
+        case BrowserErrorCategory.HttpStatusError: "http_status_error"
+        case BrowserErrorCategory.SchemeBlocked: "scheme_blocked"
+        case BrowserErrorCategory.OfflineMode: "offline_mode"
+        case BrowserErrorCategory.UnknownError: "unknown_error"
+
+@allow(primitive_api)  # status_code uses i64 HTTP status code (0 when not applicable)
+pub fn classify_browser_error_surface(
+    error_kind: text,
+    raw_url: text,
+    detail: text,
+    status_code: i64
+) -> BrowserErrorSurface:
+    """Classify browser failure into a structured error surface with badged untrusted origin."""
+    val key = error_kind.trim().lower()
+    var category = BrowserErrorCategory.UnknownError
+    var heading = "Page Load Error"
+    var retry_allowed = BrowserFlag.On
+
+    if key == "tls_cert_invalid":
+        category = BrowserErrorCategory.TlsCertInvalid
+        heading = "Certificate Verification Failed"
+        retry_allowed = BrowserFlag.Off
+    elif key == "dns_not_found":
+        category = BrowserErrorCategory.DnsNotFound
+        heading = "Site Cannot Be Reached (DNS Not Found)"
+        retry_allowed = BrowserFlag.On
+    elif key == "connection_refused":
+        category = BrowserErrorCategory.ConnectionRefused
+        heading = "Connection Refused"
+        retry_allowed = BrowserFlag.On
+    elif key == "http_status_error":
+        category = BrowserErrorCategory.HttpStatusError
+        heading = if status_code > 0: "HTTP Error {status_code}" else: "HTTP Status Error"
+        retry_allowed = BrowserFlag.On
+    elif key == "scheme_blocked":
+        category = BrowserErrorCategory.SchemeBlocked
+        heading = "Blocked URL Scheme"
+        retry_allowed = BrowserFlag.Off
+    elif key == "offline_mode":
+        category = BrowserErrorCategory.OfflineMode
+        heading = "Browser Is Offline"
+        retry_allowed = BrowserFlag.On
+
+    val origin_label = _extract_error_origin_label(raw_url)
+    val error_code = _error_category_tag(category)
+    val safe_detail = if detail.trim() != "": detail.trim() else: heading
+    val esc_heading = html_escape_core(heading)
+    val esc_origin = html_escape_core(origin_label)
+    val esc_detail = html_escape_core(safe_detail)
+    val esc_code = html_escape_core(error_code)
+    val action_html = if retry_allowed == BrowserFlag.On:
+        "<button class=\"error-retry\" type=\"button\">Retry</button>"
+    else:
+        "<span class=\"error-blocked-note\">Retry disabled for security</span>"
+    val rendered_html = "<html><head><title>{esc_heading}</title></head><body><main class=\"browser-error-surface\" data-error-category=\"{esc_code}\"><h1>{esc_heading}</h1><div class=\"origin-badge\" data-untrusted-origin=\"true\">Untrusted Origin: {esc_origin}</div><p class=\"error-detail\">{esc_detail}</p>{action_html}</main></body></html>"
+
+    BrowserErrorSurface(
+        category: category,
+        error_code: error_code,
+        heading: heading,
+        origin_label: origin_label,
+        detail_message: safe_detail,
+        retry_allowed: retry_allowed,
+        rendered_html: rendered_html
+    )
+
+# =========================================================================
+# 5. Session & Crash Tab Recovery SDN
+# =========================================================================
+
+@allow(primitive_api)  # scroll_y uses i32 viewport vertical offset
+pub struct BrowserRecoveryTab:
+    tab_id: text
+    url: text
+    title: text
+    pinned: BrowserFlag
+    active: BrowserFlag
+    scroll_y: i32
+
+pub fn recovery_tab_from_tab_item(item: BrowserTabItem, scroll_y: BrowserScrollOffset) -> BrowserRecoveryTab:
+    """Convert a BrowserTabItem + BrowserScrollOffset into a BrowserRecoveryTab."""
+    BrowserRecoveryTab(
+        tab_id: item.tab_id,
+        url: item.url,
+        title: item.title,
+        pinned: item.pinned,
+        active: item.active,
+        scroll_y: scroll_y.value
+    )
+
+pub fn recovery_tab_to_tab_item(tab: BrowserRecoveryTab) -> BrowserTabItem:
+    """Convert a BrowserRecoveryTab back into a BrowserTabItem."""
+    BrowserTabItem(
+        tab_id: tab.tab_id,
+        title: tab.title,
+        url: tab.url,
+        pinned: tab.pinned,
+        active: tab.active
+    )
+
+fn _order_pinned_first(tabs: [BrowserRecoveryTab]) -> [BrowserRecoveryTab]:
+    var pinned_list: [BrowserRecoveryTab] = []
+    var unpinned_list: [BrowserRecoveryTab] = []
+    for t in tabs:
+        if t.pinned == BrowserFlag.On:
+            pinned_list.push(t)
+        else:
+            unpinned_list.push(t)
+    var out: [BrowserRecoveryTab] = []
+    for t in pinned_list:
+        out.push(t)
+    for t in unpinned_list:
+        out.push(t)
+    out
+
+pub fn format_tab_recovery_sdn(tabs: [BrowserRecoveryTab]) -> Result<text, text>:
+    """Encode open tabs into canonical SDN, preserving pinned-first order, active tab, and scroll_y."""
+    var active_count: i64 = 0
+    for t in tabs:
+        if t.tab_id.trim() == "":
+            return Err("recovery tab missing tab_id")
+        if not _is_safe_url(t.url):
+            return Err("recovery tab contains unsafe URL: {t.url}")
+        if t.scroll_y < 0:
+            return Err("recovery tab scroll_y cannot be negative")
+        if t.active == BrowserFlag.On:
+            active_count = active_count + 1
+    if active_count > 1:
+        return Err("recovery snapshot cannot have multiple active tabs")
+
+    val ordered = _order_pinned_first(tabs)
+    var rows: [SdnValue] = []
+    for t in ordered:
+        var row: Dict<text, SdnValue> = {}
+        row["tab_id"] = SdnValue.String(t.tab_id.trim())
+        row["url"] = SdnValue.String(t.url.trim())
+        row["title"] = SdnValue.String(t.title)
+        row["pinned"] = SdnValue.Bool(t.pinned == BrowserFlag.On)
+        row["active"] = SdnValue.Bool(t.active == BrowserFlag.On)
+        row["scroll_y"] = SdnValue.Int(t.scroll_y as i64)
+        rows.push(SdnValue.Dict(row))
+    var root: Dict<text, SdnValue> = {}
+    root["schema"] = SdnValue.String(BROWSER_TAB_RECOVERY_SCHEMA)
+    root["version"] = SdnValue.Int(BROWSER_TAB_RECOVERY_SCHEMA_VERSION)
+    root["tabs"] = SdnValue.Array(rows)
+    Ok(sdn_encode_canonical(SdnValue.Dict(root)) + "\n")
+
+pub fn parse_tab_recovery_sdn(source: text) -> Result<[BrowserRecoveryTab], text>:
+    """Decode and validate crash/session tab recovery SDN. Fails closed on corruption."""
+    if source.trim() == "":
+        return Err("corrupt tab recovery SDN: empty input")
+    val parsed = match parse(source):
+        Ok(v): v
+        Err(reason): return Err("corrupt tab recovery SDN: parse error: {reason}")
+    if not parsed.is_dict():
+        return Err("corrupt tab recovery SDN: root must be a dict")
+    val schema_val = parsed.get("schema")
+    if schema_val.is_none():
+        return Err("corrupt tab recovery SDN: missing schema")
+    val schema_str = schema_val.unwrap().as_str()
+    if schema_str.is_none() or schema_str.unwrap() != BROWSER_TAB_RECOVERY_SCHEMA:
+        return Err("corrupt tab recovery SDN: unexpected schema")
+    val ver_val = parsed.get("version")
+    if ver_val.is_none():
+        return Err("corrupt tab recovery SDN: missing version")
+    val ver_num = ver_val.unwrap().as_i64()
+    if ver_num.is_none() or ver_num.unwrap() != BROWSER_TAB_RECOVERY_SCHEMA_VERSION:
+        return Err("corrupt tab recovery SDN: unsupported version")
+    val arr_val = parsed.get("tabs")
+    if arr_val.is_none():
+        return Err("corrupt tab recovery SDN: missing tabs array")
+    val arr = arr_val.unwrap().as_array()
+    if arr.is_none():
+        return Err("corrupt tab recovery SDN: tabs must be an array")
+
+    var parsed_tabs: [BrowserRecoveryTab] = []
+    var active_count: i64 = 0
+    for item in arr.unwrap():
+        if not item.is_dict():
+            return Err("corrupt tab recovery SDN: tab must be a dict")
+        val id_v = item.get("tab_id")
+        val url_v = item.get("url")
+        val title_v = item.get("title")
+        val pin_v = item.get("pinned")
+        val act_v = item.get("active")
+        val scr_v = item.get("scroll_y")
+        if id_v.is_none() or url_v.is_none() or title_v.is_none() or pin_v.is_none() or act_v.is_none() or scr_v.is_none():
+            return Err("corrupt tab recovery SDN: tab missing required field")
+        val id_s = id_v.unwrap().as_str()
+        val url_s = url_v.unwrap().as_str()
+        val title_s = title_v.unwrap().as_str()
+        val pin_b = pin_v.unwrap().as_bool()
+        val act_b = act_v.unwrap().as_bool()
+        val scr_n = scr_v.unwrap().as_i64()
+        if id_s.is_none() or url_s.is_none() or title_s.is_none() or pin_b.is_none() or act_b.is_none() or scr_n.is_none():
+            return Err("corrupt tab recovery SDN: tab field type mismatch")
+        val clean_id = id_s.unwrap().trim()
+        val clean_url = url_s.unwrap().trim()
+        if clean_id == "":
+            return Err("corrupt tab recovery SDN: empty tab_id")
+        if not _is_safe_url(clean_url):
+            return Err("corrupt tab recovery SDN: unsafe URL in tab")
+        val scr_val = scr_n.unwrap()
+        if scr_val < 0 or scr_val > 2147483647:
+            return Err("corrupt tab recovery SDN: scroll_y out of i32 range")
+        val pin_flag = if pin_b.unwrap(): BrowserFlag.On else: BrowserFlag.Off
+        val act_flag = if act_b.unwrap(): BrowserFlag.On else: BrowserFlag.Off
+        if act_flag == BrowserFlag.On:
+            active_count = active_count + 1
+        parsed_tabs.push(BrowserRecoveryTab(
+            tab_id: clean_id,
+            url: clean_url,
+            title: title_s.unwrap(),
+            pinned: pin_flag,
+            active: act_flag,
+            scroll_y: scr_val as i32
+        ))
+    if active_count > 1:
+        return Err("corrupt tab recovery SDN: multiple active tabs")
+    Ok(_order_pinned_first(parsed_tabs))
