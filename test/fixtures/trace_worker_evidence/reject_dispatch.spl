@@ -1,0 +1,28 @@
+# Isolated process fixture. Launch with SIMPLE_TEST_SDN_WORKER_AUTH=1.
+use app.test_runner_new.trace_worker_dispatch.{dispatch_frozen_worker}
+use app.test_runner_new.trace_worker_observation.{observe_trace_worker_inputs}
+use app.test_runner_new.sdn_worker_args.{parse_private_sdn_worker_args}
+use app.test_runner_new.trace_input_file.{write_trace_input}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.io_runtime.{file_read, file_write, env_get_opt}
+
+fn main() -> i64:
+    if (env_get_opt("SIMPLE_TEST_SDN_WORKER_AUTH") ?? "") != "1": return 10
+    val root = secure_temp_dir(".", "trace-dispatch").unwrap()
+    val path = root + "/result.sdn"
+    if not file_write(path, ""): return 11
+    val digest = write_trace_input(path, "original").unwrap()
+    val argv = ["runner", "test", "--test-sdn-worker", "--test-sdn-result=" + path,
+        "--test-sdn-trace-sha256=" + digest, "ignored_spec.spl"]
+    val controls = [("SIMPLE_TEST_SDN_WORKER_AUTH", "1"), ("SIMPLE_TEST_DEPTH", "1"), ("SIMPLE_TRACE_CASE_EVENTS", "1")]
+    val observed = observe_trace_worker_inputs(argv, ".", controls).unwrap()
+    val parsed = parse_private_sdn_worker_args(observed.raw_args, true).unwrap()
+    if not file_write(path + ".trace-input.sdn", "changed"): return 12
+    val reply = dispatch_frozen_worker(observed, parsed).unwrap()
+    if reply.exit_code != 2 or reply.document != file_read(path): return 13
+    if not reply.document.contains("trace input digest differs from launch binding"): return 14
+    if env_get_opt("SIMPLE_TEST_SDN_WORKER_AUTH").?: return 15
+    if not dir_remove_all(root): return 16
+    print "TRACE_DISPATCH_REJECTION_OK"
+    0

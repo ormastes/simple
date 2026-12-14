@@ -1,0 +1,32 @@
+use app.test_runner_new.trace_worker_input.{decode_trace_worker_input}
+use app.test_runner_new.trace_input_file.{read_trace_input}
+use app.test_runner_new.trace_execution_config.{observed_trace_launch}
+use app.test_runner.nogc_sync_mut.trace_digests.{trace_binary_digest}
+use app.test_runner_new.trace_worker_epoch.{run_trace_worker_with_evidence}
+use app.test_runner_new.trace_worker_observation.{TraceWorkerObservation}
+use app.test_runner_new.trace_worker_reply.{verify_trace_result_slot, publish_trace_reply}
+use app.test_runner_new.sdn_worker_args.{PrivateSdnWorkerArgs}
+use app.test_runner_new.sdn_failure_frame.{TestSdnFrame}
+use std.nogc_sync_mut.test_runner.test_runner_types.{TestRunResult}
+use std.nogc_sync_mut.path.{dirname}
+use std.io_runtime.{env_remove_process}
+
+fn execute_observed_trace(observed: TraceWorkerObservation, parsed: PrivateSdnWorkerArgs) -> Result<TestRunResult, text>:
+    val binary = trace_binary_digest()
+    if not binary.?: return Err("standalone trace worker identity unavailable")
+    val frame = read_trace_input(parsed.result_path, parsed.trace_input_sha256)?
+    val launch = observed_trace_launch(observed)
+    val input = decode_trace_worker_input(frame, launch, "worker-sha256:" + binary.unwrap().value)?
+    # Retained diagnostics must not obstruct cleanup of the launcher's result directory.
+    val scratch = dirname(dirname(parsed.result_path))
+    return run_trace_worker_with_evidence(input, launch, scratch)
+
+# Only the standalone entry can supply the original argv and process snapshot.
+pub fn dispatch_frozen_worker(observed: TraceWorkerObservation, parsed: PrivateSdnWorkerArgs) -> Result<TestSdnFrame, text>:
+    if not parsed.worker or parsed.trace_input_sha256 == "" or observed.result_path != parsed.result_path:
+        return Err("standalone trace worker result binding unavailable")
+    verify_trace_result_slot(parsed.result_path)?
+    if not env_remove_process("SIMPLE_TEST_SDN_WORKER_AUTH"):
+        return Err("cannot consume private trace authorization")
+    val execution = execute_observed_trace(observed, parsed)
+    publish_trace_reply(parsed.result_path, execution)
