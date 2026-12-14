@@ -1,0 +1,151 @@
+"""
+# Simple Studio Geometric Window Capsules & Compare View Typecheck Spec
+
+Verifies REQ-SBVP-021:
+1. `aqua_light` renders geometric window capsules + glyphs with zero traffic-light pixels.
+2. `aqua_dark` emits zero traffic-light pixels and highlights hovered close capsule in semantic red.
+3. `liquid_dark` vs `aqua_dark` window capsule buffers differ (`r=10` glass vs `r=7` + satin border).
+4. `compare_view_plan_diff` and `compare_view_html_diff` execute cleanly with `Length`/`Count`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.color.{rgba}
+use nogc_sync_mut.ui.studio_chrome_primitives.{studio_draw_window_capsules}
+use common.types.{Count, Length}
+use common.ui.compare_view.{compare_view_plan_diff, compare_view_html_diff}
+
+fn _render_capsules(
+    w: i32,
+    h: i32,
+    bg: u32,
+    is_liquid: bool,
+    is_light: bool,
+    fg_col: u32,
+    btn_bg: u32,
+    hover_bg: u32,
+    hovered_idx: i64
+) -> [u32]:
+    var eng = Engine2D.create_with_backend(w, h, "software")
+    eng.clear(bg)
+    studio_draw_window_capsules(
+        eng,
+        12, 8, 36, 28,
+        56, 8, 36, 28,
+        100, 8, 36, 28,
+        is_liquid, is_light, fg_col, btn_bg, hover_bg, hovered_idx
+    )
+    val px = eng.read_pixels()
+    eng.shutdown()
+    px
+
+fn _has_traffic_light_rgb(pixels: [u32]) -> bool:
+    for p in pixels:
+        val rgb_only = p & 0xFFFFFFu32
+        if rgb_only == 0xFEBC2Eu32 or rgb_only == 0x28C840u32 or rgb_only == 0xFF5F57u32:
+            return true
+    false
+
+fn _count_rect_non_bg(pixels: [u32], buf_w: i64, rx: i64, ry: i64, rw: i64, rh: i64, bg: u32) -> i64:
+    var count: i64 = 0
+    var yy: i64 = ry
+    while yy < ry + rh:
+        var xx: i64 = rx
+        while xx < rx + rw:
+            val p = pixels[yy * buf_w + xx]
+            if p != bg:
+                count = count + 1
+            xx = xx + 1
+        yy = yy + 1
+    count
+
+fn _count_rect_glyph_pixels(pixels: [u32], buf_w: i64, rx: i64, ry: i64, rw: i64, rh: i64, bg: u32, btn_bg: u32) -> i64:
+    var count: i64 = 0
+    var yy: i64 = ry + 6
+    while yy < ry + rh - 6:
+        var xx: i64 = rx + 6
+        while xx < rx + rw - 6:
+            val p = pixels[yy * buf_w + xx]
+            if p != bg and p != btn_bg:
+                count = count + 1
+            xx = xx + 1
+        yy = yy + 1
+    count
+
+fn _count_rect_semantic_red(pixels: [u32], buf_w: i64, rx: i64, ry: i64, rw: i64, rh: i64) -> i64:
+    var count: i64 = 0
+    var yy: i64 = ry
+    while yy < ry + rh:
+        var xx: i64 = rx
+        while xx < rx + rw:
+            val p = pixels[yy * buf_w + xx]
+            val r = ((p >> 16) & 255u32).to_i64()
+            val b = (p & 255u32).to_i64()
+            if r > 180 and r > b + 80:
+                count = count + 1
+            xx = xx + 1
+        yy = yy + 1
+    count
+
+describe "Studio geometric window capsules and compare_view diff helpers":
+
+    it "renders aqua_light geometric capsules and glyphs with zero traffic-light dots":
+        val bg = rgba(235, 240, 248, 255)
+        val btn_bg = rgba(215, 222, 234, 255)
+        val hover_bg = rgba(196, 206, 222, 255)
+        val fg_col = rgba(18, 24, 36, 255)
+        val px = _render_capsules(152, 44, bg, false, true, fg_col, btn_bg, hover_bg, -1)
+
+        expect(_has_traffic_light_rgb(px)).to_equal(false)
+        expect(_count_rect_non_bg(px, 152, 12, 8, 36, 28, bg)).to_be_greater_than(100)
+        expect(_count_rect_non_bg(px, 152, 56, 8, 36, 28, bg)).to_be_greater_than(100)
+        expect(_count_rect_non_bg(px, 152, 100, 8, 36, 28, bg)).to_be_greater_than(100)
+        expect(_count_rect_glyph_pixels(px, 152, 12, 8, 36, 28, bg, btn_bg)).to_be_greater_than(4)
+        expect(_count_rect_glyph_pixels(px, 152, 56, 8, 36, 28, bg, btn_bg)).to_be_greater_than(4)
+        expect(_count_rect_glyph_pixels(px, 152, 100, 8, 36, 28, bg, btn_bg)).to_be_greater_than(4)
+
+    it "renders aqua_dark with zero traffic-light dots and semantic close red on hover":
+        val bg = rgba(24, 28, 36, 255)
+        val btn_bg = rgba(42, 48, 60, 255)
+        val hover_bg = rgba(64, 72, 88, 255)
+        val fg_col = rgba(230, 236, 246, 255)
+        val idle_px = _render_capsules(152, 44, bg, false, false, fg_col, btn_bg, hover_bg, -1)
+        expect(_has_traffic_light_rgb(idle_px)).to_equal(false)
+
+        val hover_px = _render_capsules(152, 44, bg, false, false, fg_col, btn_bg, hover_bg, 2)
+        expect(_has_traffic_light_rgb(hover_px)).to_equal(false)
+        expect(_count_rect_semantic_red(hover_px, 152, 100, 8, 36, 28)).to_be_greater_than(100)
+
+    it "renders distinct liquid_dark and aqua_dark window capsule buffers":
+        val bg = rgba(24, 28, 36, 255)
+        val btn_bg = rgba(42, 48, 60, 255)
+        val hover_bg = rgba(64, 72, 88, 255)
+        val fg_col = rgba(230, 236, 246, 255)
+        val aqua_px = _render_capsules(152, 44, bg, false, false, fg_col, btn_bg, hover_bg, -1)
+        val liquid_px = _render_capsules(152, 44, bg, true, false, fg_col, btn_bg, hover_bg, -1)
+
+        var diffs: i64 = 0
+        var i: i64 = 0
+        while i < aqua_px.len():
+            if aqua_px[i] != liquid_px[i]:
+                diffs = diffs + 1
+            i = i + 1
+        expect(diffs).to_be_greater_than(0)
+
+    it "plans side-by-side diff and renders match html cleanly via compare_view":
+        val plan = compare_view_plan_diff(
+            Length(value: 1920), Length(value: 1080),
+            Length(value: 320), Length(value: 240),
+            Length(value: 320), Length(value: 240),
+            Length(value: 320)
+        )
+        expect(plan.side_by_side).to_equal(true)
+        expect(plan.needs_fit).to_equal(false)
+
+        val html = compare_view_html_diff(
+            "Studio Compare",
+            "aqua_dark", "a.png", Length(value: 320), Length(value: 240),
+            "liquid_dark", "b.png", Length(value: 320), Length(value: 240),
+            "diff.png", Count(value: 16)
+        )
+        expect(html).to_contain("match:")
