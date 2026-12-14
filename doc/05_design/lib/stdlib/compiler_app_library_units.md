@@ -654,3 +654,13 @@ alter it).
   measured RSS.
 - **Sub-app assignment.** Sub-apps were assigned by directory name and
   measured edges (§2, grouping notes).
+
+### Release 1.0.0 dependency corrections, 2026-12-14
+
+The optimizer owns the three target capability modules used by both optimization
+and emission. The app I/O unit owns collection profile loading, encoding and
+publication for both run and compile commands. Mold queries startup files through
+the linker’s CRT discovery module, which caches by object, compiler and PATH.
+The compiler/app graph now records 255 backward imports, 118 upward imports,
+1,038 forward dependencies and 101 unresolved imports. Seven prior backward
+import exemptions were removed.
