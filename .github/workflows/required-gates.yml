@@ -747,3 +747,26 @@ jobs:
             echo "fast-gates: one or more background contract gates failed"
             exit 1
           fi
+
+      - name: Exercise concurrent release seal updates
+        shell: sh
+        run: timeout 60 sh test/01_unit/scripts/release_seal_race_test.shs
+
+      - name: Refuse a stale release PR merge candidate
+        if: github.event_name == 'pull_request' && (startsWith(github.base_ref, 'release/') || github.base_ref == 'release_phase3')
+        shell: sh
+        env:
+          RELEASE_REF: ${{ github.base_ref }}
+          EVENT_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -eu
+          # Bind the seal verdict to the merge's first parent, even in a
+          # depth-one checkout. A slow job may have outlived its base.
+          _checked=$(git cat-file -p "$GITHUB_SHA" | sed -n '/^$/q; /^parent /{s/^parent //;p;q;}')
+          git check-ref-format "refs/heads/$RELEASE_REF"
+          _remote=$(git ls-remote --exit-code --refs origin "refs/heads/$RELEASE_REF")
+          _live=$(printf '%s\n' "$_remote" | cut -f1)
+          if [ -z "$_checked" ] || [ "$_checked" != "$EVENT_BASE" ] || [ "$_checked" != "$_live" ]; then
+            echo "Release base changed during validation. Sync the PR and validate the new merge tree."
+            exit 1
+          fi
