@@ -77,6 +77,12 @@ impl HmInferContext:
         val in_fn = if self.current_fn_name != "": " (in `{self.current_fn_name}`)" else: ""
         "E-OPTION-ARG: optional value of type '{found_name}' passed to the non-optional parameter type '{self.nil_compare_type_name(declared)}'{where_}{in_fn} without a presence guard; guard it (`if val v = x`, `if not x.?: return`), supply a default with `??`, or declare the parameter optional"
 
+    fn is_optional_payload_arg(arg: HirExpr) -> bool:
+        match arg.kind:
+            case Var(sym): self.optional_payload_symbols.contains_key(sym.id)
+            case NamedVar(sym, _): self.optional_payload_symbols.contains_key(sym.id)
+            case _: false
+
     me classify_option_arg_error(arg: HirExpr, err: TypeInferError, expected_param: HirType, callee_name: text) -> TypeInferError:
         match err:
             case TypeInferError.Mismatch(declared, found, span):
@@ -91,11 +97,7 @@ impl HmInferContext:
                 # parameter type itself only for a top-level mismatch.
                 if found_is_optional and param_tag != "" and self.option_arg_kind_tag(d) == param_tag:
                     val message = self.option_arg_message(f, p, callee_name)
-                    val id = match arg.kind:
-                        case Var(sym): sym.id
-                        case NamedVar(sym, _): sym.id
-                        case _: -1
-                    if self.optional_payload_symbols.contains_key(id):
+                    if self.is_optional_payload_arg(arg):
                         match f.kind:
                             case Optional(inner):
                                 if self.option_arg_kind_tag(inner) == param_tag:
@@ -105,7 +107,7 @@ impl HmInferContext:
                 err
             case _: err
 
-    me tag_option_arg_scalar_errors(err_mark: i64, arg_span: Span, callee_name: text):
+    me tag_option_arg_scalar_errors(err_mark: i64, arg: HirExpr, callee_name: text):
         """The scalar arm of _subsume_fallback reports `T?` into `i64`/`f64`/
         `bool`/`char` itself and returns Ok. Mark the one reported on THIS
         argument expression (same span) as E-OPTION-ARG; the same message at
@@ -116,10 +118,29 @@ impl HmInferContext:
         while k < self.errors.len():
             match self.errors[k]:
                 case TypeInferError.Other(msg, sp):
-                    if msg.starts_with("optional value of type '") and sp.start == arg_span.start and sp.end == arg_span.end:
+                    if msg.starts_with("optional value of type '") and sp.start == arg.span.start and sp.end == arg.span.end:
+                        if self.is_optional_payload_arg(arg):
+                            self.errors[k] = TypeInferError.Other("[enum payload] E-OPTION-ARG: " + msg + where_ + in_fn, sp)
+                            k = k + 1
+                            continue
                         self.errors[k] = TypeInferError.Other("E-OPTION-ARG{where_}{in_fn}: " + msg, sp)
                 case _: pass
             k = k + 1
+
+    fn named_argument_slot(callee: HirExpr, name: text, fallback: i64, arity: i64) -> i64:
+        # A function type alone has no parameter names. Only use a declaration
+        # when the callee resolves to that exact symbol in this module.
+        val id = match callee.kind:
+            case Var(sym): sym.id
+            case NamedVar(sym, _): sym.id
+            case _: return fallback
+        if val context = self.function_bound_context:
+            if context.signatures.has(id):
+                val names = context.signatures[id].argument_names
+                if names.len() != arity: return fallback
+                for slot in 0..names.len():
+                    if names[slot] == name: return slot
+        fallback
 
     me infer_function_call(callee: HirExpr, args: [HirCallArg], type_args: [HirType], span: Span) -> Result<HirType, TypeInferError>:
         val direct_symbol = self.direct_function_symbol(callee)
@@ -152,15 +173,16 @@ impl HmInferContext:
                 for raw_arg in args:
                     val arg: HirCallArg = raw_arg
                     val arg_result = if has_expected_params and i < expected_params.len():
-                        val expected_param: HirType = expected_params[i]
-                        val arg_span = arg.value.span
+                        val slot = if arg.has_name: self.named_argument_slot(callee, arg.name, i, expected_params.len()) else: i
+                        val expected_param: HirType = expected_params[slot]
                         val classify_option_arg = self.option_arg_shape_is_certain(arg.value)
                         val err_mark = self.errors.len()
                         match self.check_expr(arg.value, expected_param):
                             case Ok(_):
                                 if classify_option_arg:
-                                    self.tag_option_arg_scalar_errors(err_mark, arg_span, callee_name)
-                                Ok(expected_param)
+                                    self.tag_option_arg_scalar_errors(err_mark, arg.value, callee_name)
+                                # The function type unifies in declaration order.
+                                Ok(expected_params[i])
                             case Err(e):
                                 if classify_option_arg:
                                     Err(self.classify_option_arg_error(arg.value, e, expected_param, callee_name))
