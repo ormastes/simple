@@ -9,17 +9,19 @@ self=check-doc06-spec-layout-migration
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
 generator=
 manifest=
+require_migrated=0
 
 die() { echo "$self: ERROR: $*" >&2; exit 2; }
 fail() { echo "$self: FAIL: $*" >&2; exit 1; }
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --require-migrated) require_migrated=1; shift ;;
     --root) [ "$#" -ge 2 ] || die '--root requires a path'; root=$2; shift 2 ;;
     --generate-with) [ "$#" -ge 2 ] || die '--generate-with requires an executable'; generator=$2; shift 2 ;;
     --removal-manifest) [ "$#" -ge 2 ] || die '--removal-manifest requires a path'; manifest=$2; shift 2 ;;
     --help)
-      echo "usage: $self [--root DIR] [--generate-with SIMPLE] [--removal-manifest FILE]"
+      echo "usage: $self [--root DIR] [--require-migrated] [--generate-with SIMPLE] [--removal-manifest FILE]"
       exit 0 ;;
     *) die "unknown argument: $1" ;;
   esac
@@ -36,21 +38,39 @@ inventory=$tmp/inventory
 scan_error() { die "nothing was checked ($*)"; }
 # A migrated tree has manuals but no misplaced specs. Count both kinds
 # during enumeration, keeping only executable specs in the removal list.
-find "$spec_root" -type f \( -name '*_spec.spl' -o -name '*_spec.md' \) -print >"$tmp/raw" ||
-  scan_error 'inventory failed'
-LC_ALL=C sort "$tmp/raw" >"$tmp/files" || scan_error 'inventory sort failed'
+if [ "$require_migrated" = 1 ]; then
+  [ -z "$generator$manifest" ] || die 'verification cannot generate or remove files'
+  # Include links and directories matching the executable name, as the layout rule does.
+  find "$spec_root" \( -name '*_spec.spl' -o \( -type f -name '*_spec.md' \) \) -print >"$tmp/files" ||
+    scan_error 'inventory failed'
+else
+  find "$spec_root" -type f \( -name '*_spec.spl' -o -name '*_spec.md' \) -print >"$tmp/raw" ||
+    scan_error 'inventory failed'
+  LC_ALL=C sort "$tmp/raw" >"$tmp/files" || scan_error 'inventory sort failed'
+fi
 files=0
+misplaced=0
 : >"$inventory"
 while IFS= read -r path; do
-  [ -f "$path" ] && [ -r "$path" ] || scan_error "unreadable entry: $path"
   case "$path" in
-    *_spec.spl) printf '%s\n' "$path" >>"$inventory" || scan_error 'inventory write failed' ;;
-    *_spec.md) ;;
+    *_spec.spl)
+      misplaced=$((misplaced + 1))
+      if [ "$require_migrated" = 0 ]; then
+        [ -f "$path" ] && [ -r "$path" ] || scan_error "unreadable entry: $path"
+        printf '%s\n' "$path" >>"$inventory" || scan_error 'inventory write failed'
+      fi ;;
+    *_spec.md) [ -f "$path" ] && [ -r "$path" ] || scan_error "unreadable entry: $path" ;;
     *) scan_error "invalid entry: $path" ;;
   esac
   files=$((files + 1))
 done <"$tmp/files"
 [ "$files" -gt 0 ] || scan_error 'empty spec inventory'
+if [ "$require_migrated" = 1 ]; then
+  echo "doc06_spec_spl_count=$misplaced"
+  [ "$misplaced" = 0 ] || fail 'executable SSpec found under doc/06_spec'
+  echo "$self: PASS: $files manuals checked"
+  exit 0
+fi
 
 manual_is_safe() {
   candidate=$1
@@ -110,8 +130,8 @@ if [ -n "$manifest" ]; then
     while IFS= read -r misplaced; do
       relative=${misplaced#"$root/"}
       successor=${relative%.spl}.md
-      spec_sha=$(host_sha256_file "$root/$relative" || :)
-      manual_sha=$(host_sha256_file "$root/$successor" || :)
+      spec_sha=$(host_sha256_file "$root/$relative") || scan_error "cannot hash $relative"
+      manual_sha=$(host_sha256_file "$root/$successor") || scan_error "cannot hash $successor"
       printf 'remove=%s|successor=%s|spec_sha256=%s|manual_sha256=%s\n' \
         "$relative" "$successor" "$spec_sha" "$manual_sha"
     done <"$inventory"

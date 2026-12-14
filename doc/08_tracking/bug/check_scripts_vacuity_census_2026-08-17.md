@@ -499,3 +499,18 @@ Strict extern registration still reports 1,455 unregistered sites among 15,413 d
 ### 2026-12-14 — Public evidence and native discovery
 
 The public evidence check scanned 125 files. Seven public evidence controls, ten hygiene controls and nine native discovery controls passed. Native builds were outside these fixture checks. The census now lists 27 exceptions across 238 guards. The bootstrap portability entry matches quoted workflow assertions and remains recorded for classifier review.
+
+### 2026-12-14 — Final scan exceptions
+
+The scan census covered 225 guards with no exceptions. The last ten entries
+covered provider freshness, source manifests, matrix discovery, FPGA inputs,
+manual layout and targeted Chrome and library lookups. Seven regression suites
+passed 78 cases. The hosted WM self-test checked 11,805 sources. The strict
+manual inventory counted 18,545 manuals with zero misplaced executable specs.
+A failed CUDA device probe now fails a required CUDA check even with cached
+libraries present.
+
+The separate silent failure audit at `5ecfeba4186` reported 1,403 findings
+outside its baseline across 12,055 sites. None named a changed script. TODO
+1277 retains that work and the earlier budget, PID and unsafe-call findings.
+These checks do not verify live GUI, board or accelerator execution.
