@@ -609,6 +609,84 @@ struct RcsPos:
     block: i64
     index: i64
 
+# Stage 3: runtime calls returning a fresh text through `text?` (a flat word:
+# the text pointer or nil). `f(..) ?? d` lowers to rt_is_some(t) / If /
+# rt_unwrap_or_self(t) in the Some arm, so the birth is adopted there.
+val RCS_FRESH_OPTION_FNS: [text] = ["rt_bytes_to_text"]
+
+fn rcs_term_targets(term: MirTerminator) -> [i64]:
+    match term:
+        case Goto(t): [t.id]
+        case If(_, a, b): [a.id, b.id]
+        case Switch(_, cases, d):
+            var out: [i64] = [d.id]
+            for c in cases:
+                out.push(c.target.id)
+            out
+        case _: []
+
+fn rcs_option_unwrap_pos(func: MirFunction, bi: i64, ii: i64, d: i64) -> RcsPos:
+    """Position of the one rt_unwrap_or_self(d) when `d` (defined only by the
+    birth at bi:ii) is otherwise read only by rt_is_some(d) in block `bi`
+    after the birth and before the unwrap, and the unwrap is in block `bi` or
+    in a block whose only predecessor is `bi` (ending in If), so it runs at
+    most once per birth. Block -1 when the shape does not match."""
+    var found = RcsPos(block: -1, index: -1)
+    var n = 0
+    var last_probe = -1
+    var b = 0
+    for block in func.blocks:
+        var i = 0
+        for inst in block.instructions:
+            if rcs_inst_shape(inst).def_id == d and not (b == bi and i == ii):
+                return RcsPos(block: -1, index: -1)
+            if rcs_inst_shape(inst).reads.contains(d):
+                var ok = false
+                match inst.kind:
+                    case Call(dest, func_op, args):
+                        val name = rcs_extern_name(func_op)
+                        if args.len() == 1 and rcr_operand_local(args[0]) == d:
+                            if name == "rt_is_some" and b == bi and i > ii:
+                                ok = true
+                                last_probe = i
+                            elif name == "rt_unwrap_or_self" and rcs_opt_dest(dest) >= 0:
+                                ok = true
+                                n = n + 1
+                                found = RcsPos(block: b, index: i)
+                    case _: ()
+                if not ok:
+                    return RcsPos(block: -1, index: -1)
+            i = i + 1
+        val tr = rcs_term_reads(block.terminator) ?? [d]
+        if tr.contains(d):
+            return RcsPos(block: -1, index: -1)
+        b = b + 1
+    if n != 1:
+        return RcsPos(block: -1, index: -1)
+    if found.block == bi:
+        if found.index <= ii or found.index < last_probe:
+            return RcsPos(block: -1, index: -1)
+        return found
+    val is_if = match func.blocks[bi].terminator:
+        case If(_, _, _): true
+        case _: false
+    if not is_if:
+        return RcsPos(block: -1, index: -1)
+    val target_id = func.blocks[found.block].id.id
+    var preds = 0
+    var from_birth = false
+    b = 0
+    for block in func.blocks:
+        for t in rcs_term_targets(block.terminator):
+            if t == target_id:
+                preds = preds + 1
+                if b == bi:
+                    from_birth = true
+        b = b + 1
+    if preds != 1 or not from_birth:
+        return RcsPos(block: -1, index: -1)
+    found
+
 fn rc_text_release_v1(func: MirFunction, level: i64) -> MirFunction:
     """Stage 2 (level 2) and stage 3 (level 3: arrays counted too, fresh
     temporaries released after their last same-block use). Falls back to rc_retain_v1 when
@@ -733,6 +811,9 @@ fn rc_text_release_v1(func: MirFunction, level: i64) -> MirFunction:
     var share_after: Dict<text, i64> = {}
     var adopt_at: Dict<text, i64> = {}
     var store_adopt: Dict<text, i64> = {}
+    # rt_is_some / rt_unwrap_or_self reads of an adopted `text?` birth: they
+    # only borrow it (the unwrap result is adopted), so they do not retain.
+    var opt_borrow: Dict<text, bool> = {}
     # A popped / removed element is boxed by rt_enum_new (an Option), which
     # retains it permanently: rooting the stored copy then only costs an
     # rc-table entry. Store adoption is skipped in such functions.
@@ -785,6 +866,46 @@ fn rc_text_release_v1(func: MirFunction, level: i64) -> MirFunction:
                     if not has_pop and sp.block == bi and sp.index >= 0 and rcs_slot_store_of(func.blocks[sp.block].instructions[sp.index], cur, clean):
                         store_adopt["{sp.block}:{sp.index}"] = cur
                         share_after["{bi}:{ii}"] = start
+            # Stage 3: a fresh `text?` birth adopted by the holder its Some
+            # arm unwraps into (see RCS_FRESH_OPTION_FNS).
+            if level >= 3:
+                match inst.kind:
+                    case Call(odest, ofunc, _):
+                        val od = rcs_opt_dest(odest)
+                        if od >= 0 and RCS_FRESH_OPTION_FNS.contains(rcs_extern_name(ofunc)) and not counted.contains(od) and not freed.contains(od):
+                            val up = rcs_option_unwrap_pos(func, bi, ii, od)
+                            if up.block >= 0 and (up.block != bi or up.index > ii):
+                                var ucur = rcs_inst_shape(func.blocks[up.block].instructions[up.index]).def_id
+                                var utarget = -1
+                                var upos = ""
+                                if ucur >= 0 and counted.contains(ucur):
+                                    utarget = ucur
+                                    upos = "{up.block}:{up.index}"
+                                var uhops = 0
+                                while utarget < 0 and ucur >= 0 and uhops < 6 and (use_count.get(ucur) ?? 0) == 1 and not freed.contains(ucur):
+                                    val q = use_pos[ucur]
+                                    if q.block != up.block or q.index < 0:
+                                        break
+                                    val nx = rcs_chain_step(func.blocks[q.block].instructions[q.index], ucur)
+                                    if nx < 0:
+                                        break
+                                    if counted.contains(nx):
+                                        utarget = nx
+                                        upos = "{q.block}:{q.index}"
+                                    ucur = nx
+                                    uhops = uhops + 1
+                                if utarget >= 0:
+                                    adopt_at[upos] = utarget
+                                    share_after["{bi}:{ii}"] = od
+                                    var rb = 0
+                                    for rblock in func.blocks:
+                                        var ri = 0
+                                        for rinst in rblock.instructions:
+                                            if rcs_inst_shape(rinst).reads.contains(od):
+                                                opt_borrow["{rb}:{ri}"] = true
+                                            ri = ri + 1
+                                        rb = rb + 1
+                    case _: ()
             # A clean array's pop / remove result takes over the slot's count.
             match inst.kind:
                 case Call(dest, func_op, args):
@@ -829,8 +950,9 @@ fn rc_text_release_v1(func: MirFunction, level: i64) -> MirFunction:
                         insts.push(rcs_array_get_inst(displaced, rcs_copy_operand(args[0]), rcs_copy_operand(args[1]), inst.span))
                 case _: ()
             val skip_retain = store_adopt.get("{bi}:{ii}") ?? -1
+            val opt_borrowed = opt_borrow.contains("{bi}:{ii}")
             for v in rcs_escaping_values(inst, level):
-                if v != skip_retain and (text_local.contains(v) or word_local.contains(v)):
+                if v != skip_retain and not opt_borrowed and (text_local.contains(v) or word_local.contains(v)):
                     insts.push(rcr_retain_inst(v, inst.span))
             val key = "{bi}:{ii}"
             val d = rcs_inst_shape(inst).def_id
