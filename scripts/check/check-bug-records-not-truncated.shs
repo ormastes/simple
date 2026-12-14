@@ -16,7 +16,7 @@
 #
 # No guard existed to catch a *committed* mass truncation of bug records, only
 # ones that already ran against working-tree damage. This closes that gap for
-# any future push: it inspects COMMITTED content only (git show), never the
+# any future push: it inspects COMMITTED content only (git cat-file), never the
 # shared working copy, so it works even when the working tree is stale or
 # mid-repair.
 #
@@ -31,8 +31,7 @@
 #     line and the new file's first non-blank line no longer starts with "#"
 #     at all (title/heading was lost, even when size didn't drop 80%)
 #
-# A Deleted record is reported separately as an offender (see --allow-delete
-# escape below) since outright deletion of a bug record is the sibling defect
+# A Deleted record is reported separately as an offender since outright deletion of a bug record is the sibling defect
 # this incident also involved.
 #
 # Verdict is always the last line of stdout:
@@ -59,86 +58,72 @@ SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 DIR_FILTER="doc/08_tracking/bug"
 SHRINK_THRESHOLD_PCT=20  # new size must be > this % of old size, else FAIL
 
-check_range() {
-    base=$1
-    new=$2
+inventory_error() {
+    echo "ERROR — nothing was checked reliably ($1)"
+    exit 2
+}
+
+# Read raw object IDs, so Git's path quoting only affects diagnostics.
+check_range() (
+    base=$(git rev-parse --verify --end-of-options "$1^{commit}") || inventory_error "unknown base"
+    new=$(git rev-parse --verify --end-of-options "$2^{commit}") || inventory_error "unknown head"
+    work=$(mktemp -d) || inventory_error "cannot create scratch directory"
+    trap 'rm -r "$work"' EXIT
+    git diff --raw --no-abbrev --no-renames --diff-filter=MDT "$base" "$new" -- \
+        ":(top,glob)$DIR_FILTER/**/*.md" >"$work/changes" || inventory_error "git diff failed"
     checked=0
-    offenders=""
-
-    changed=$(git diff --no-renames --name-status "$base" "$new" -- "$DIR_FILTER" 2>/dev/null || true)
-
-    if [ -z "$changed" ]; then
-        echo "ERROR — nothing was checked (no changes under $DIR_FILTER in $base..$new)"
-        return 2
-    fi
-
-    echo "$changed" | while IFS= read -r line; do
-        status=$(printf '%s' "$line" | cut -f1)
-        path=$(printf '%s' "$line" | cut -f2)
-        case "$path" in
-            *.md) ;;
-            *) continue ;;
-        esac
-
+    failures=0
+    names=
+    while IFS="$(printf '\t')" read -r meta path; do
+        read -r before after old_oid new_oid status <<EOF
+$meta
+EOF
+        [ -n "$path" ] || inventory_error "missing path"
+        checked=$((checked + 1))
         case "$status" in
+            D) reason="was deleted" ;;
+            T) reason="changed file type" ;;
             M)
-                old_content=$(git show "$base:$path" 2>/dev/null || true)
-                new_content=$(git show "$new:$path" 2>/dev/null || true)
-                old_size=$(printf '%s' "$old_content" | wc -c)
-                new_size=$(printf '%s' "$new_content" | wc -c)
-
-                echo "CHECKED $path"
-
-                if [ "$old_size" -eq 0 ]; then
-                    continue
-                fi
-
-                # percentage new/old *100, integer arithmetic
-                pct=$(( new_size * 100 / old_size ))
-                if [ "$pct" -le "$SHRINK_THRESHOLD_PCT" ]; then
-                    echo "OFFENDER $path shrank ${old_size}->${new_size} bytes (${pct}% of original)"
-                    continue
-                fi
-
-                old_heading=$(printf '%s\n' "$old_content" | grep -m1 -E '^#' || true)
-                new_heading=$(printf '%s\n' "$new_content" | grep -m1 -E '^#' || true)
-                if [ -n "$old_heading" ] && [ -z "$new_heading" ]; then
-                    echo "OFFENDER $path lost its heading (had: ${old_heading})"
-                fi
-                ;;
-            D)
-                echo "CHECKED $path"
-                echo "OFFENDER $path was deleted"
-                ;;
-            *)
-                ;;
+                git cat-file blob "$old_oid" >"$work/old" || inventory_error "cannot read old $path"
+                git cat-file blob "$new_oid" >"$work/new" || inventory_error "cannot read new $path"
+                old_size=$(wc -c <"$work/old") || inventory_error "old size"
+                new_size=$(wc -c <"$work/new") || inventory_error "new size"
+                [ "$old_size" -gt 0 ] || continue
+                if [ "$((new_size * 100))" -le "$((old_size * SHRINK_THRESHOLD_PCT))" ]; then
+                    reason="shrank ${old_size}->${new_size} bytes ($((new_size * 100 / old_size))% of original)"
+                else
+                    # Only the first nonblank line can supply the record title.
+                    old_heading=$(awk 'NF {print substr($0,1,1); exit}' "$work/old") || inventory_error "old title"
+                    new_heading=$(awk 'NF {print substr($0,1,1); exit}' "$work/new") || inventory_error "new title"
+                    [ "$old_heading" = '#' ] && [ "$new_heading" != '#' ] || continue
+                    reason="lost its heading"
+                fi ;;
+            *) inventory_error "unexpected change status $status" ;;
         esac
-    done > /tmp/check-bug-records-not-truncated.$$.out 2>&1 || true
-
-    checked=$(grep -c '^CHECKED ' /tmp/check-bug-records-not-truncated.$$.out || true)
-    offenders=$(grep '^OFFENDER ' /tmp/check-bug-records-not-truncated.$$.out | sed 's/^OFFENDER //' || true)
-    rm -f /tmp/check-bug-records-not-truncated.$$.out
-
-    if [ "$checked" -eq 0 ]; then
-        echo "ERROR — nothing was checked (no .md records changed under $DIR_FILTER in $base..$new)"
-        return 2
+        printf '  - %s %s\n' "$path" "$reason"
+        names="${names}${names:+,}$path"
+        failures=$((failures + 1))
+    done <"$work/changes"
+    [ "$checked" -gt 0 ] || inventory_error "no modified or deleted .md records under $DIR_FILTER"
+    if [ "$failures" -gt 0 ]; then
+        echo "FAIL — $checked record(s) checked, $failures offender(s): $names"
+        exit 1
     fi
-
-    if [ -n "$offenders" ]; then
-        names=$(printf '%s' "$offenders" | awk '{print $1}' | paste -sd, -)
-        printf '%s\n' "$offenders" | sed 's/^/  - /'
-        echo "FAIL — $checked record(s) checked, $(printf '%s\n' "$offenders" | wc -l) offender(s): $names"
-        return 1
-    fi
-
     echo "PASS — $checked record(s) checked, 0 truncated, 0 deleted"
-    return 0
+)
+
+fixture_result() {
+    rc=0
+    out=$(cd "$tmp" && env CHECK_BUG_RECORDS_SKIP_SELFTEST=1 sh "$SCRIPT_DIR/check-bug-records-not-truncated.shs" "$base" "$1" 2>&1) || rc=$?
+    [ "$rc" = "$2" ] || { echo "SELFTEST FAIL: expected exit $2, got $rc: $out"; exit 1; }
+    verdict=$(printf '%s\n' "$out" | tail -1)
 }
 
 run_selftest() {
+    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
-    ( cd "$tmp" && git init -q && git config user.email t@t && git config user.name t )
+    ( cd "$tmp" && git init -q && git config core.hooksPath /dev/null && git config commit.gpgsign false && git config user.email t@t && git config user.name t )
     mkdir -p "$tmp/doc/08_tracking/bug"
 
     # commit 1: base — one healthy record, one to be deleted, one to survive untouched
@@ -154,8 +139,7 @@ run_selftest() {
     ( cd "$tmp" && git add -A && git commit -q -m bad )
     bad=$( cd "$tmp" && git rev-parse HEAD )
 
-    out=$( cd "$tmp" && env CHECK_BUG_RECORDS_SKIP_SELFTEST=1 sh "$SCRIPT_DIR/check-bug-records-not-truncated.shs" "$base" "$bad" 2>&1 ) || true
-    verdict=$(printf '%s\n' "$out" | tail -1)
+    fixture_result "$bad" 1
     case "$verdict" in
         FAIL\ *) ;;
         *) echo "SELFTEST FAIL: bad fixture did not FAIL correctly: $verdict"; echo "$out"; exit 1 ;;
@@ -175,8 +159,7 @@ run_selftest() {
     ( cd "$tmp" && git add -A && git commit -q -m good )
     good=$( cd "$tmp" && git rev-parse HEAD )
 
-    out=$( cd "$tmp" && env CHECK_BUG_RECORDS_SKIP_SELFTEST=1 sh "$SCRIPT_DIR/check-bug-records-not-truncated.shs" "$base" "$good" 2>&1 ) || true
-    verdict=$(printf '%s\n' "$out" | tail -1)
+    fixture_result "$good" 0
     case "$verdict" in
         PASS\ *) ;;
         *) echo "SELFTEST FAIL: good fixture did not PASS: $verdict"; echo "$out"; exit 1 ;;
@@ -188,8 +171,7 @@ run_selftest() {
     ( cd "$tmp" && git add -A && git commit -q -m headingloss )
     hl=$( cd "$tmp" && git rev-parse HEAD )
 
-    out=$( cd "$tmp" && env CHECK_BUG_RECORDS_SKIP_SELFTEST=1 sh "$SCRIPT_DIR/check-bug-records-not-truncated.shs" "$base" "$hl" 2>&1 ) || true
-    verdict=$(printf '%s\n' "$out" | tail -1)
+    fixture_result "$hl" 1
     case "$verdict" in
         FAIL\ *a.md*) ;;
         *) echo "SELFTEST FAIL: heading-loss fixture did not FAIL: $verdict"; echo "$out"; exit 1 ;;
@@ -201,8 +183,7 @@ run_selftest() {
     ( cd "$tmp" && git add -A && git commit -q -m unrelated )
     ur=$( cd "$tmp" && git rev-parse HEAD )
 
-    out=$( cd "$tmp" && env CHECK_BUG_RECORDS_SKIP_SELFTEST=1 sh "$SCRIPT_DIR/check-bug-records-not-truncated.shs" "$base" "$ur" 2>&1 ) || true
-    verdict=$(printf '%s\n' "$out" | tail -1)
+    fixture_result "$ur" 2
     case "$verdict" in
         ERROR\ *) ;;
         *) echo "SELFTEST FAIL: vacuous range did not ERROR: $verdict"; echo "$out"; exit 1 ;;
@@ -217,13 +198,8 @@ if [ "${1:-}" = "--selftest" ]; then
 fi
 
 if [ "${CHECK_BUG_RECORDS_SKIP_SELFTEST:-}" != "1" ]; then
-    if ! CHECK_BUG_RECORDS_SKIP_SELFTEST=1 run_selftest >/tmp/check-bug-records-not-truncated.selftest.$$ 2>&1; then
-        cat /tmp/check-bug-records-not-truncated.selftest.$$
-        rm -f /tmp/check-bug-records-not-truncated.selftest.$$
-        echo "ERROR — nothing was checked (selftest failed, refusing to run)"
-        exit 2
-    fi
-    rm -f /tmp/check-bug-records-not-truncated.selftest.$$
+    sh "$SCRIPT_DIR/check-bug-records-not-truncated.shs" --selftest >/dev/null ||
+        inventory_error "selftest failed, refusing to run"
 fi
 
 BASE=${1:-HEAD~1}

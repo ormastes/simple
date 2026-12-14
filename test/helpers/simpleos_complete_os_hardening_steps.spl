@@ -132,6 +132,16 @@ fn _placeholder_receipt(requirement: text) -> SimpleOsEvidenceReceiptV1:
         signer_key_id: "",
         signature: "")
 
+# Keep the producer's case directory and the diagnostic path in sync.
+# A complete file set still needs signature and policy verification.
+fn _missing_receipt_snapshot(case_dir: text) -> text:
+    for name in ["source.snapshot", "image.snapshot", "binary.snapshot", "config.snapshot",
+                 "artifact-0.snapshot", "artifact-1.snapshot", "artifact-2.snapshot"]:
+        val path = case_dir + "/" + name
+        if not file_exists(path):
+            return path
+    ""
+
 fn _propagate_blocked(helper: text, requirement: text, evidence_case: text):
     if evidence_case != "happy" and evidence_case != "boundary" and
         evidence_case != "rejection" and evidence_case != "fixture":
@@ -144,19 +154,23 @@ fn _propagate_blocked(helper: text, requirement: text, evidence_case: text):
     if binding.helper != helper and evidence_case != "fixture":
         fail("BLOCKED[TRACEABILITY-BINDING] requirement=" + requirement + " helper=" + helper + " expected=" + binding.helper)
         return
-    val evidence_file = "build/test-artifacts/simpleos_complete_os_hardening/" + requirement + "/" + evidence_case + ".receipt.sdn"
+    val case_dir = "build/test-artifacts/simpleos_complete_os_hardening/" + requirement + "/" + evidence_case
+    val evidence_file = case_dir + "/receipt.v1.bin"
     val resume_command = "bin/simple test " + binding.acceptance_owner + " --mode=interpreter"
-    # Consult the real world instead of asserting a fixed verdict: the receipt
-    # either exists on disk or it does not, and the reported blocker differs.
-    # A present receipt still cannot be admitted, because the production
-    # admission path terminates in `cryptographic-verifier-unavailable`
-    # (src/os/services/evidence/capability_ledger.spl) - no trust-root registry
-    # or canonical signature verifier exists yet. That is reported as an
-    # explicit BLOCKED reason, never as a pass.
     if file_exists(evidence_file):
+        val missing = _missing_receipt_snapshot(case_dir)
+        if missing != "":
+            fail("BLOCKED[" + requirement + ":" + evidence_case + "] evidence=" + evidence_file +
+                 " reason=receipt-snapshot-absent missing=" + missing + " resume=" + resume_command)
+            return
         fail("BLOCKED[" + requirement + ":" + evidence_case + "] evidence=" + evidence_file +
              " reason=receipt-present-but-admission-unavailable" +
              " detail=cryptographic-verifier-unavailable resume=" + resume_command)
+        return
+    val legacy_file = case_dir + ".receipt.sdn"
+    if file_exists(legacy_file):
+        fail("BLOCKED[" + requirement + ":" + evidence_case + "] evidence=" + legacy_file +
+             " reason=legacy-receipt-only required=" + evidence_file + " resume=" + resume_command)
         return
     val candidate = SimpleOsCapabilityLedgerCandidateV1(
         row: SimpleOsCapabilityRowV1(
