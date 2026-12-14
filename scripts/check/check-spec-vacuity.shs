@@ -156,7 +156,8 @@ FNR == 1 { pend_reason = 0; pend_skip = 0 }
     }
 }
 
-ENDFILE {
+# scan starts one awk process per spec. END also runs on POSIX awk.
+END {
     if (pend_reason && pend_skip)
         printf "F2_PENDING_STUB\t%s\t0\n", FILENAME
 }
@@ -168,9 +169,9 @@ scan() {
   : > "$_out"
   _n=0
   while IFS= read -r spec; do
-    [ -f "$spec" ] || continue
+    [ -f "$spec" ] || return 2
     _n=$((_n + 1))
-    awk -f "$AWK_SCAN" "$spec" >> "$_out" 2>/dev/null
+    awk -f "$AWK_SCAN" "$spec" >> "$_out" || return 2
   done < "$_list"
   echo "$_n"
 }
@@ -234,11 +235,11 @@ EOF
   echo "$st/fp_bool_expect_spec.spl" > "$st/fp_bool.list"
   echo "$st/fp_chain_next_line_spec.spl" > "$st/fp_chain.list"
 
-  scan "$st/vac_expect.list" "$st/vac_expect.hits" > /dev/null
-  scan "$st/vac_pending.list" "$st/vac_pending.hits" > /dev/null
-  scan "$st/sound.list" "$st/sound.hits" > /dev/null
-  scan "$st/fp_bool.list" "$st/fp_bool.hits" > /dev/null
-  scan "$st/fp_chain.list" "$st/fp_chain.hits" > /dev/null
+  scan "$st/vac_expect.list" "$st/vac_expect.hits" > /dev/null || return 2
+  scan "$st/vac_pending.list" "$st/vac_pending.hits" > /dev/null || return 2
+  scan "$st/sound.list" "$st/sound.hits" > /dev/null || return 2
+  scan "$st/fp_bool.list" "$st/fp_bool.hits" > /dev/null || return 2
+  scan "$st/fp_chain.list" "$st/fp_chain.hits" > /dev/null || return 2
 
   ok=1
   grep -q '^F1_EXPECT_TAIL' "$st/vac_expect.hits" 2>/dev/null || { echo "selftest: FAILED -- bare expect(x) was NOT flagged (F1 is vacuous)"; ok=0; }
@@ -256,51 +257,62 @@ if ! selftest; then
   exit 2
 fi
 
+generate=0
 case "${1:-}" in
   --selftest-only)
     echo "PASS -- selftest only, 5 controls checked"
     exit 0
     ;;
-  --generate-baseline)
-    shift
-    ROOTS="$*"; [ -n "$ROOTS" ] || ROOTS="test"
-    find $ROOTS -name '*_spec.spl' -type f 2>/dev/null | sort > "$WORK/specs.list"
-    N=$(scan "$WORK/specs.list" "$WORK/hits.txt")
-    if [ -z "$N" ] || [ "$N" -eq 0 ] 2>/dev/null; then
-      echo "ERROR -- nothing was checked"
-      exit 2
-    fi
-    awk -F'\t' '{ print $2 "\t" $1 }' "$WORK/hits.txt" | sort -u > "$BASELINE"
-    echo "generated baseline: $(wc -l < "$BASELINE" | tr -d ' ') entries from $N specs"
-    exit 0
-    ;;
+  --generate-baseline) generate=1; shift ;;
 esac
 
-ROOTS="$*"
-[ -n "$ROOTS" ] || ROOTS="test"
-find $ROOTS -name '*_spec.spl' -type f 2>/dev/null | sort > "$WORK/specs.list"
-if [ ! -s "$WORK/specs.list" ]; then
+# Retain root boundaries so deleted specs under a selected directory still
+# count as stale, while unrelated siblings survive a scoped baseline refresh.
+[ "$#" -gt 0 ] || set -- test
+: > "$WORK/roots"
+: > "$WORK/specs.raw"
+for root do
+  root=${root#"$REPO"/}
+  while [ "${root#./}" != "$root" ]; do root=${root#./}; done
+  root=${root%/}
+  [ -n "$root" ] || root=.
+  printf '%s\n' "$root" >> "$WORK/roots" || exit 2
+  find "$root" -name '*_spec.spl' -type f >> "$WORK/specs.raw" || exit 2
+done
+sed 's|^\./||' "$WORK/specs.raw" > "$WORK/paths" || exit 2
+sort -u "$WORK/paths" > "$WORK/specs.list" || exit 2
+N=$(scan "$WORK/specs.list" "$WORK/hits.txt") || exit 2
+if [ -z "$N" ] || [ "$N" -eq 0 ]; then
   echo "ERROR -- nothing was checked"
   exit 2
 fi
 
-N=$(scan "$WORK/specs.list" "$WORK/hits.txt")
-if [ -z "$N" ] || [ "$N" -eq 0 ] 2>/dev/null; then
-  echo "ERROR -- nothing was checked"
-  exit 2
+: > "$WORK/outside"
+awk -F'\t' -v outside="$WORK/outside" '
+    NR == FNR { roots[$0]=1; next }
+    {
+        for (root in roots) {
+            if (root == "." || $1 == root || index($1, root "/") == 1) {
+                print $2 "\t" $1
+                next
+            }
+        }
+        print $0 >> outside
+    }
+' "$WORK/roots" "$BASELINE" > "$WORK/inside" || exit 2
+if [ "$generate" -eq 1 ]; then
+  awk -F'\t' '{ print $2 "\t" $1 }' "$WORK/hits.txt" > "$WORK/updated" || exit 2
+  sort -u "$WORK/outside" "$WORK/updated" > "$WORK/next" || exit 2
+  cp "$WORK/next" "$BASELINE" || exit 2
+  echo "generated baseline: $(wc -l < "$BASELINE" | tr -d ' ') entries after scanning $N specs"
+  exit 0
 fi
-
-# hits.txt: FAMILY \t path \t line   -> current set as (family, path) pairs
-awk -F'\t' '{ print $1 "\t" $2 }' "$WORK/hits.txt" | sort -u > "$WORK/current.txt"
-sort -u "$BASELINE" > "$WORK/baseline.txt"
-
-# NEW findings: in current, not in baseline (note baseline column order is
-# path<TAB>family; current is family<TAB>path -- normalize both to the same
-# order before diffing)
-awk -F'\t' '{ print $2 "\t" $1 }' "$WORK/baseline.txt" | sort -u > "$WORK/baseline_norm.txt"
-comm -23 "$WORK/current.txt" "$WORK/baseline_norm.txt" > "$WORK/new.txt"
+awk -F'\t' '{ print $1 "\t" $2 }' "$WORK/hits.txt" > "$WORK/families" || exit 2
+sort -u "$WORK/families" > "$WORK/current.txt" || exit 2
+sort -u "$WORK/inside" > "$WORK/baseline_norm.txt" || exit 2
+comm -23 "$WORK/current.txt" "$WORK/baseline_norm.txt" > "$WORK/new.txt" || exit 2
 # STALE baseline entries: baselined but no longer reproduced
-comm -13 "$WORK/current.txt" "$WORK/baseline_norm.txt" > "$WORK/stale.txt"
+comm -13 "$WORK/current.txt" "$WORK/baseline_norm.txt" > "$WORK/stale.txt" || exit 2
 
 NEW_N=$(wc -l < "$WORK/new.txt" | tr -d ' ')
 STALE_N=$(wc -l < "$WORK/stale.txt" | tr -d ' ')
