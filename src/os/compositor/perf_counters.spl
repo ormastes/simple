@@ -1,3 +1,4 @@
+#![allow(primitive_api)]
 # perf_counters.spl — WM timing instrumentation
 #
 # WmPerfCounters tracks per-phase wall-clock durations for each frame
@@ -213,3 +214,57 @@ class WmPerfCounters:
             val ph = self.phases[i]
             print("  {ph.name}: mean={ph.mean_ms()}ms  p50={ph.p50_ms()}ms  p95={ph.p95_ms()}ms  calls={ph.total_calls}")
             i = i + 1
+
+class WmExtendedPerfCounters:
+    """Microsecond-resolution long-run counters (>= 660 frames: 60 warmup + 600 measured).
+
+    Separately tracks raster vs present timings, guest live bytes, allocator capacity,
+    host RSS KiB, copied payload bytes, SIMD dispatches, and glyph cache behavior.
+    """
+    capacity: i64
+    raster_us: [i64]
+    present_us: [i64]
+    frame_interval_us: [i64]
+    guest_live_bytes_series: [i64]
+    allocator_capacity_bytes: i64
+    host_rss_kib: i64
+    bytes_copied: i64
+    simd_dispatches: i64
+    glyph_cache_hits: i64
+    glyph_fallback_count: i64
+
+    static fn new(capacity: i64, allocator_capacity_bytes: i64) -> WmExtendedPerfCounters:
+        WmExtendedPerfCounters(
+            capacity: if capacity >= 660: capacity else: 660,
+            raster_us: [],
+            present_us: [],
+            frame_interval_us: [],
+            guest_live_bytes_series: [],
+            allocator_capacity_bytes: allocator_capacity_bytes,
+            host_rss_kib: 0,
+            bytes_copied: 0,
+            simd_dispatches: 0,
+            glyph_cache_hits: 0,
+            glyph_fallback_count: 0
+        )
+
+    me record_frame(raster_us: i64, present_us: i64, interval_us: i64, live_bytes: i64, copied_bytes: i64, simd_ops: i64, glyph_hits: i64, glyph_fallbacks: i64, rss_kib: i64):
+        if self.raster_us.len().to_i64() < self.capacity:
+            self.raster_us.push(raster_us)
+            self.present_us.push(present_us)
+            self.frame_interval_us.push(interval_us)
+            self.guest_live_bytes_series.push(live_bytes)
+        self.bytes_copied = self.bytes_copied + copied_bytes
+        self.simd_dispatches = self.simd_dispatches + simd_ops
+        self.glyph_cache_hits = self.glyph_cache_hits + glyph_hits
+        self.glyph_fallback_count = self.glyph_fallback_count + glyph_fallbacks
+        if rss_kib > self.host_rss_kib:
+            self.host_rss_kib = rss_kib
+
+    fn measured_frame_count(warmup_frames: i64) -> i64:
+        val total = self.raster_us.len().to_i64()
+        if total <= warmup_frames: 0 else: total - warmup_frames
+
+    fn latest_live_bytes() -> i64:
+        val n = self.guest_live_bytes_series.len()
+        if n == 0: 0 else: self.guest_live_bytes_series[n - 1]
