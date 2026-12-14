@@ -20,7 +20,7 @@ use std.common.fs.host_path.{host_is_windows_host}
 use compiler.driver.driver_admitted_epoch.{driver_admitted_epoch_active_v1,
     driver_admitted_epoch_read_v1, driver_admitted_epoch_root_v1, driver_admitted_epoch_retain_failure_v1,
     driver_admitted_epoch_normalize_v1, driver_admitted_epoch_declares_path_v1,
-    driver_admitted_epoch_children_v1}
+    driver_admitted_epoch_children_v1, driver_admitted_epoch_frozen_entry_v1}
 use compiler.driver.driver_tldr_import_route_v1.{tldr_closure_walk_check_v1, tldr_imports_enabled_v1}
 use compiler.driver.driver_entry_closure_attribution_v1.{
     ClosureAttributionActivationV1, ClosureAttributionReasonKindV1,
@@ -208,7 +208,7 @@ pub fn driver_set_spec_prelude_entry(path: text):
     `unresolved name: describe/it/expect`. Only a `*_spec.spl` entry qualifies,
     and only on the in-process run path. Compiled spec wrappers bring their
     own harness."""
-    _g_spec_prelude_entry_key = if path.ends_with("_spec.spl"): _driver_physical_source_key(path) else: ""
+    _g_spec_prelude_entry_key = if path.ends_with("_spec.spl"): _driver_entry_scan_key_v1(path) else: ""
 
 fn _driver_spec_line_imports_spec_module(line: text) -> bool:
     """True for `use std.spec`, `use std.spec.*`, or `use std.spec.{...}`."""
@@ -1203,13 +1203,15 @@ pub fn driver_entry_source_read_v1(path: text) -> Result<text, text>:
         case Ok(content): Ok(content)
         case Err(reason): Err("explicit source read failed path='{path}': {reason}")
 
+fn _driver_entry_scan_key_v1(path: text) -> text:
+    if driver_admitted_epoch_frozen_entry_v1(path): return path
+    if driver_admitted_epoch_active_v1(): return _driver_physical_source_key_strict_v1(path)
+    _driver_physical_source_key(path)
+
 pub fn _driver_cached_entry_source_scan(path: text) -> (text, [text], [text], bool):
     """Read and scan one physical source at most once during build phase 1."""
     driver_closure_scan_phase_trace("cached_scan:start", path)
-    val key = if driver_admitted_epoch_active_v1():
-        _driver_physical_source_key_strict_v1(path)
-    else:
-        _driver_physical_source_key(path)
+    val key = _driver_entry_scan_key_v1(path)
     # An epoch owns membership, not an immutable filesystem. Verify every
     # requested read, including cache hits, and parse the returned buffer.
     # Task scan caches may be reset without discarding the epoch row map.
@@ -2440,7 +2442,7 @@ pub(package) fn driver_file_natively_owns_in_memory_v1(path: text, content: text
 
 fn _driver_epoch_file_natively_owns_v1(path: text, module_name: text) -> bool:
     if not path.ends_with(".spl"): return false
-    val key = _driver_physical_source_key_strict_v1(path)
+    val key = _driver_entry_scan_key_v1(path)
     val loaded = driver_admitted_epoch_read_v1(path, key)
     if loaded.is_err():
         eprint("[epoch-read-fail] path={path} key={key} reason={loaded.unwrap_err()}")
