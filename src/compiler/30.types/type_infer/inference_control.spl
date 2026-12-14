@@ -900,14 +900,44 @@ impl HmInferContext:
                 ))
 
     me bind_payload_binding_fresh(part: HirPattern):
-        """Bind a direct user-enum payload binding in the env under its symbol
-        id, as a fresh type variable. Without it the arm body read fell back
-        to the by-name scheme, so `impl E: fn d(): match self: case A(d): d`
-        typed `d` as the method itself (E-TYPE-FN-VALUE). bind_optional_payload
-        runs after this and refines concrete optional payloads."""
+        """Bind every binding leaf of a user-enum payload part in the env under
+        its symbol id, as a fresh type variable. Without it the arm body read
+        fell back to the by-name scheme, so `impl E: fn d(): match self:
+        case A(d): d` typed `d` as the method itself (E-TYPE-FN-VALUE).
+        Recurses through nested patterns (`case K.Const(V.Str(name), _): name`,
+        tuples, arrays, struct fields, or-alternatives) so nested leaves shadow
+        same-named fns too. bind_optional_payload runs after this and refines
+        concrete direct optional payloads."""
         match part.kind:
             case Binding(symbol, _):
                 self.bind_mono(symbol.id.to_text(), self.fresh_var(part.span))
+            case Tuple(elements):
+                for raw_el in elements:
+                    val el: HirPattern = raw_el
+                    self.bind_payload_binding_fresh(el)
+            case Array(elements, rest):
+                for raw_el in elements:
+                    val el: HirPattern = raw_el
+                    self.bind_payload_binding_fresh(el)
+                if val Some(rest_sym) = rest:
+                    self.bind_mono(rest_sym.id.to_text(), self.fresh_var(part.span))
+            case Struct(_, fields):
+                for pair in fields:
+                    self.bind_payload_binding_fresh(pair.1)
+            case Enum(_, _, payload):
+                if val data = payload:
+                    match data:
+                        case Tuple(parts):
+                            for raw_sub in parts:
+                                val sub: HirPattern = raw_sub
+                                self.bind_payload_binding_fresh(sub)
+                        case Struct(sub_fields):
+                            for sub_pair in sub_fields:
+                                self.bind_payload_binding_fresh(sub_pair.1)
+            case Or(patterns):
+                for raw_alt in patterns:
+                    val alt: HirPattern = raw_alt
+                    self.bind_payload_binding_fresh(alt)
             case _: pass
 
     me bind_optional_payload(part: HirPattern):
