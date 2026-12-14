@@ -5,9 +5,16 @@ use app.test_runner_new.spec_timeout.{SpecTimeoutSecs, spec_timeout_from_source,
 use std.spec.requires_feature.{spec_required_features}
 use std.nogc_sync_mut.test_runner.test_runner_files.{file_get_platform_tags}
 use std.common.crypto.sha256.{sha256_u8_hex}
-use std.common.traceability.execution_config.{TraceExecutionConfiguration}
+use std.common.traceability.execution_config.{TraceExecutionConfiguration, validate_trace_execution_configuration}
+use std.common.process.observation_v4.{ProcessObservationEnvironmentV4}
 use std.common.traceability.execution_config_codec.{trace_execution_configuration_id}
 use std.common.traceability.envelope_types_v1.*
+
+pub struct TraceWorkerLaunch:
+    environment: [ProcessObservationEnvironmentV4]
+    directory: text
+    # argv0 label followed by requested CLI arguments before internal framing.
+    args: [text]
 
 pub struct TraceSpecSource:
     path: text
@@ -32,13 +39,13 @@ fn _trace_cache_policy(options: TestOptions) -> text:
     if options.no_cache: return "disabled"
     "unresolved"
 
-fn _trace_unresolved_fields(options: TestOptions, fixed_timeout: bool, gate_unresolved: bool) -> [text]:
+fn _trace_unresolved_fields(options: TestOptions, fixed_timeout: bool, gate_unresolved: bool, launch_digest: text) -> [text]:
     var fields: [text] = []
     if not fixed_timeout:
         fields.push("effective_timeout_per_file")
         fields.push("slow_file_timeout_adjustment")
         fields.push("spec_timeout_header_directive")
-    fields.push("worker_environment")
+    if launch_digest == "": fields.push("worker_environment")
     if gate_unresolved:
         fields.push("feature_gate_disposition")
     if not options.no_cache:
@@ -105,7 +112,8 @@ pub fn capture_trace_execution_configuration(
     shard_id: text,
     shard_index: i64,
     shard_count: i64,
-    sources: [TraceSpecSource] = []
+    sources: [TraceSpecSource] = [],
+    launch: TraceWorkerLaunch? = None
 ) -> Result<TraceExecutionConfigCapture, text>:
     if selected_paths.len() == 0:
         return Err("trace configuration capture requires selected paths")
@@ -143,6 +151,9 @@ pub fn capture_trace_execution_configuration(
             timeout = effective.value
     val parallel = options.parallel and not options.sequential
     val workers = if parallel and options.max_workers > 0: options.max_workers else: if parallel: 0 else: 1
+    var launch_digest = ""
+    if val snapshot = launch:
+        launch_digest = trace_worker_launch_digest(snapshot)?
     val config = TraceExecutionConfiguration(
         execution_mode: _trace_mode_name(options.mode),
         backend: if options.native_backend == "": "default" else: options.native_backend,
@@ -160,7 +171,47 @@ pub fn capture_trace_execution_configuration(
         shard_index: TraceShardIndexV1(value: shard_index),
         shard_count: TraceShardCountV1(value: shard_count),
         shard_membership: selected_paths,
-        unresolved_fields: _trace_unresolved_fields(options, fixed_timeout, gate_unresolved),
+        unresolved_fields: _trace_unresolved_fields(options, fixed_timeout, gate_unresolved, launch_digest),
+        worker_launch_digest: launch_digest,
         unsupported_fields: unsupported)
     val config_id = trace_execution_configuration_id(config)?
     Ok(TraceExecutionConfigCapture(configuration: config, configuration_id: config_id))
+
+# Only the digest crosses the preparation boundary. Lengths are UTF-8 byte
+# counts so adjacent fields, empty arguments and embedded separators differ.
+fn trace_worker_launch_digest(launch: TraceWorkerLaunch) -> Result<text, text>:
+    if launch.directory == "" or launch.directory.contains("\0") or launch.directory.byte_len() > 4096:
+        return Err("invalid trace worker directory")
+    if launch.args.len() == 0 or launch.args.len() > 4096 or launch.environment.len() > 1024:
+        return Err("invalid trace worker launch size")
+    var parts = ["simple.trace.worker-launch/v1", launch.directory, launch.args.len().to_text()]
+    var remaining = 131072
+    for arg in launch.args:
+        remaining -= arg.byte_len() + 1
+        if remaining < 0 or arg.contains("\0"): return Err("invalid trace worker argument")
+        parts.push(arg)
+    parts.push(launch.environment.len().to_text())
+    remaining = 131072
+    var previous = ""
+    for entry in launch.environment:
+        remaining -= entry.key.byte_len() + entry.value.byte_len() + 2
+        if remaining < 0 or entry.key <= previous or entry.key.contains("=") or entry.key.contains("\0") or entry.value.contains("\0"):
+            return Err("invalid or unsorted trace worker environment")
+        parts.push(entry.key)
+        parts.push(entry.value)
+        previous = entry.key
+    var framed: [text] = []
+    for part in parts:
+        framed.push(part.byte_len().to_text() + ":" + part)
+    Ok("sha256:" + sha256_u8_hex(framed.join("").to_bytes()))
+
+pub fn verify_trace_worker_binding(capture: TraceExecutionConfigCapture, configuration_id: text,
+        environment: [ProcessObservationEnvironmentV4], directory: text, args: [text]) -> Result<(), text>:
+    val config = capture.configuration
+    validate_trace_execution_configuration(config)?
+    if capture.configuration_id != configuration_id or trace_execution_configuration_id(config)? != configuration_id:
+        return Err("trace worker configuration differs from prepared plan")
+    val actual = TraceWorkerLaunch(environment: environment, directory: directory, args: args)
+    if config.worker_launch_digest == "" or trace_worker_launch_digest(actual)? != config.worker_launch_digest:
+        return Err("trace worker launch differs from preparation")
+    Ok(())
