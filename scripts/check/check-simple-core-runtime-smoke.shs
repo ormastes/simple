@@ -143,6 +143,32 @@ scope_reuse_observed() {
     ' "$1"
 }
 
+# A successful compiler exit alone cannot establish that this run linked anything.
+build_smoke_executable() (
+    output=$1
+    shift
+    if [ -e "$output" ] || [ -L "$output" ]; then
+        unlink "$output" || exit 1
+    fi
+    "$SIMPLE_BINARY" native-build "$@" --output "$output" || exit 1
+    if [ ! -f "$output" ] || [ ! -s "$output" ] || [ ! -x "$output" ] || [ -L "$output" ]; then
+        echo "error=missing_fresh_executable output=$output" >&2
+        exit 1
+    fi
+)
+
+scope_reuse_digest() (
+    if command -v sha256sum >/dev/null 2>&1; then
+        result=$(sha256sum <"$2") || exit 1
+    else
+        result=$(shasum -a 256 <"$2") || exit 1
+    fi
+    digest=${result%% *}
+    case "$digest" in *[!0-9a-f]*) exit 1 ;; esac
+    [ "${#digest}" -eq 64 ] || exit 1
+    printf 'simple_core_scope_reuse_%s_sha256=%s\n' "$1" "$digest"
+)
+
 scrs_selftest() {
     st_dir="$(mktemp -d)"
     trap 'rm -rf "$st_dir"' EXIT HUP INT TERM
@@ -244,6 +270,51 @@ scrs_selftest() {
         "$st_cc" -c -o "$st_dir/realdup/$st_p/p.o" "$st_dir/realdup/$st_p/p.c" >/dev/null 2>&1
     done
     st_dup_case "real-leaf-collision-still-fails" dup "$st_dir/realdup"
+
+    st_link_case() {
+        st_checked=$((st_checked + 1))
+        st_out="$st_dir/old smoke $1"
+        cp "$st_dir/producer" "$st_out"
+        if SIMPLE_BINARY="$st_dir/producer" build_smoke_executable "$st_out" "$1" 2>"$st_dir/link.err"; then
+            st_got=pass
+        else
+            st_got=fail
+        fi
+        if [ "$st_got" = "$2" ]; then
+            echo "selftest ok: link-$1"
+        else
+            echo "selftest FAIL: link-$1 expected=$2 got=$st_got"
+            st_fail=$((st_fail + 1))
+        fi
+    }
+    cat >"$st_dir/producer" <<'PRODUCER'
+#!/bin/sh
+set -eu
+[ "$1" = native-build ] && [ "$3" = --output ] || exit 2
+case "$2" in
+    stale) exit 0 ;;
+    empty) : >"$4"; chmod +x "$4" ;;
+    text) echo invalid >"$4" ;;
+    symlink) ln -s "$0" "$4" ;;
+    failed) cp "$0" "$4"; exit 1 ;;
+    fresh) cp "$0" "$4" ;;
+esac
+PRODUCER
+    chmod +x "$st_dir/producer"
+    for st_kind in stale empty text failed symlink fresh; do
+        if [ "$st_kind" = fresh ]; then st_link_case "$st_kind" pass; else st_link_case "$st_kind" fail; fi
+    done
+
+    st_checked=$((st_checked + 1))
+    printf abc >"$st_dir/digest-input"
+    if [ "$(scope_reuse_digest source "$st_dir/digest-input")" = "simple_core_scope_reuse_source_sha256=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" ] &&
+        ! (sha256sum() { echo broken; }; scope_reuse_digest bad "$st_dir/digest-input") &&
+        ! (sha256sum() { echo failed; return 1; }; scope_reuse_digest failed "$st_dir/digest-input"); then
+        echo "selftest ok: scope-reuse-digest"
+    else
+        echo "selftest FAIL: scope-reuse-digest"
+        st_fail=$((st_fail + 1))
+    fi
 
     st_reuse_case() {
         st_checked=$((st_checked + 1))
@@ -464,14 +535,13 @@ fn main() -> i64:
     return run_tui_stub("examples/06_io/ui/minimal.ui.sdn")
 EOF
 
-"$SIMPLE_BINARY" native-build \
+build_smoke_executable "$HELLO_BIN" \
     --backend "$BACKEND" \
     --runtime-bundle simple-core \
     --source examples \
     --entry-closure \
     --entry examples/01_getting_started/hello_native.spl \
     --strip \
-    --output "$HELLO_BIN" \
     --clean >/tmp/simple_core_hello_build.$$ 2>&1
 
 HELLO_OUTPUT="$("$HELLO_BIN")"
@@ -481,37 +551,34 @@ if [ "$HELLO_OUTPUT" != "Hello World" ]; then
     exit 1
 fi
 
-"$SIMPLE_BINARY" native-build \
+build_smoke_executable "$PRINTLN_BIN" \
     --backend "$BACKEND" \
     --runtime-bundle simple-core \
     --source test/04_smoke \
     --entry-closure \
     --entry test/04_smoke/native_simple_core_raw_println.spl \
-    --output "$PRINTLN_BIN" \
     --clean >"$BUILD_DIR/raw_println.log" 2>&1
 "$PRINTLN_BIN" >"$BUILD_DIR/raw_println.out"
 printf 'PA\n\303\251\n\n' >"$BUILD_DIR/raw_println.expected"
 cmp "$BUILD_DIR/raw_println.expected" "$BUILD_DIR/raw_println.out"
 
-"$SIMPLE_BINARY" native-build \
+build_smoke_executable "$STDIN_LINE_BIN" \
     --backend "$BACKEND" \
     --runtime-bundle simple-core \
     --source test/04_smoke \
     --entry-closure \
     --entry test/04_smoke/native_simple_core_stdin_line.spl \
-    --output "$STDIN_LINE_BIN" \
     --clean >"$BUILD_DIR/stdin_line.log" 2>&1
 printf '\nA\000B\r\nlast\r' >"$BUILD_DIR/stdin_line.input"
 "$STDIN_LINE_BIN" <"$BUILD_DIR/stdin_line.input"
 
-"$SIMPLE_BINARY" native-build \
+build_smoke_executable "$CHR_BIN" \
     --backend "$BACKEND" \
     --runtime-bundle simple-core \
     --source test/03_system/native \
     --entry-closure \
     --entry test/03_system/native/c5_char_from_code.spl \
     --strip \
-    --output "$CHR_BIN" \
     --clean >/tmp/simple_core_chr_build.$$ 2>&1
 
 CHR_STATUS=0
@@ -522,13 +589,12 @@ if [ "$CHR_STATUS" -ne 42 ]; then
     exit 1
 fi
 
-if ! "$SIMPLE_BINARY" native-build \
+if ! build_smoke_executable "$STRING_OWNER_BIN" \
     --backend "$BACKEND" \
     --runtime-bundle simple-core \
     --source test/04_smoke \
     --entry-closure \
-    --entry test/04_smoke/native_simple_core_string_fresh_owner.spl \
-    --output "$STRING_OWNER_BIN" >"$BUILD_DIR/string_fresh_owner.log" 2>&1; then
+    --entry test/04_smoke/native_simple_core_string_fresh_owner.spl >"$BUILD_DIR/string_fresh_owner.log" 2>&1; then
     echo "simple_core_string_fresh_owner=false log=$BUILD_DIR/string_fresh_owner.log"
     exit 1
 fi
@@ -540,13 +606,12 @@ if [ "$STRING_OWNER_STATUS" -ne 0 ]; then
 fi
 
 FRESH_SLICE_FIXTURE=test/02_integration/compiler/hosted_simple_core_fresh_slice
-if ! "$SIMPLE_BINARY" native-build \
+if ! build_smoke_executable "$FRESH_SLICE_BIN" \
     --backend "$BACKEND" \
     --runtime-bundle simple-core \
     --source "$FRESH_SLICE_FIXTURE" \
     --entry-closure \
-    --entry "$FRESH_SLICE_FIXTURE/main.spl" \
-    --output "$FRESH_SLICE_BIN" >"$BUILD_DIR/fresh_slice.log" 2>&1; then
+    --entry "$FRESH_SLICE_FIXTURE/main.spl" >"$BUILD_DIR/fresh_slice.log" 2>&1; then
     echo "simple_core_fresh_slice=false log=$BUILD_DIR/fresh_slice.log"
     exit 1
 fi
@@ -557,13 +622,12 @@ if [ "$FRESH_SLICE_STATUS" -ne 0 ]; then
     exit 1
 fi
 
-if ! "$SIMPLE_BINARY" native-build \
+if ! build_smoke_executable "$MUTEX_BIN" \
     --backend "$BACKEND" \
     --runtime-bundle simple-core \
     --source test/04_smoke \
     --entry-closure \
-    --entry test/04_smoke/native_simple_core_mutex_gate.spl \
-    --output "$MUTEX_BIN" >"$BUILD_DIR/mutex_gate.log" 2>&1; then
+    --entry test/04_smoke/native_simple_core_mutex_gate.spl >"$BUILD_DIR/mutex_gate.log" 2>&1; then
     echo "simple_core_mutex_gate=false log=$BUILD_DIR/mutex_gate.log"
     exit 1
 fi
@@ -575,13 +639,12 @@ if [ "$MUTEX_STATUS" -ne 0 ]; then
 fi
 
 MANAGED_CLOSURE_FIXTURE=test/02_integration/compiler/hosted_simple_core_managed_closure
-if ! "$SIMPLE_BINARY" native-build \
+if ! build_smoke_executable "$MANAGED_CLOSURE_BIN" \
     --backend "$BACKEND" \
     --runtime-bundle simple-core \
     --source "$MANAGED_CLOSURE_FIXTURE" \
     --entry-closure \
-    --entry "$MANAGED_CLOSURE_FIXTURE/main.spl" \
-    --output "$MANAGED_CLOSURE_BIN" >"$BUILD_DIR/managed_closure.log" 2>&1; then
+    --entry "$MANAGED_CLOSURE_FIXTURE/main.spl" >"$BUILD_DIR/managed_closure.log" 2>&1; then
     echo "simple_core_managed_closure=false log=$BUILD_DIR/managed_closure.log"
     exit 1
 fi
@@ -593,13 +656,12 @@ if [ "$MANAGED_CLOSURE_STATUS" -ne 0 ]; then
 fi
 
 SCOPE_REUSE_FIXTURE=test/02_integration/compiler/hosted_simple_core_scope_reuse
-if ! "$SIMPLE_BINARY" native-build \
+if ! build_smoke_executable "$SCOPE_REUSE_BIN" \
     --backend "$BACKEND" \
     --runtime-bundle simple-core \
     --source "$SCOPE_REUSE_FIXTURE" \
     --entry-closure \
-    --entry "$SCOPE_REUSE_FIXTURE/main.spl" \
-    --output "$SCOPE_REUSE_BIN" >"$BUILD_DIR/scope_reuse_build.log" 2>&1; then
+    --entry "$SCOPE_REUSE_FIXTURE/main.spl" >"$BUILD_DIR/scope_reuse_build.log" 2>&1; then
     echo "simple_core_scope_reuse=false log=$BUILD_DIR/scope_reuse_build.log"
     exit 1
 fi
@@ -615,14 +677,19 @@ if ! scope_reuse_observed "$BUILD_DIR/scope_reuse_run.log"; then
     exit 1
 fi
 
+scope_reuse_digest source "$SCOPE_REUSE_FIXTURE/main.spl"
+scope_reuse_digest compiler "$(command -v "$SIMPLE_BINARY")"
+scope_reuse_digest archive "$CORE_ARCHIVE"
+scope_reuse_digest binary "$SCOPE_REUSE_BIN"
+scope_reuse_digest stdout "$BUILD_DIR/scope_reuse_run.log"
+
 SNAPSHOT_INTEGERS_FIXTURE=test/02_integration/compiler/hosted_simple_core_snapshot_integers
-if ! "$SIMPLE_BINARY" native-build \
+if ! build_smoke_executable "$SNAPSHOT_INTEGERS_BIN" \
     --backend "$BACKEND" \
     --runtime-bundle simple-core \
     --source "$SNAPSHOT_INTEGERS_FIXTURE" \
     --entry-closure \
-    --entry "$SNAPSHOT_INTEGERS_FIXTURE/main.spl" \
-    --output "$SNAPSHOT_INTEGERS_BIN" >"$BUILD_DIR/snapshot_integers_build.log" 2>&1; then
+    --entry "$SNAPSHOT_INTEGERS_FIXTURE/main.spl" >"$BUILD_DIR/snapshot_integers_build.log" 2>&1; then
     echo "simple_core_snapshot_integers=false log=$BUILD_DIR/snapshot_integers_build.log"
     exit 1
 fi
@@ -634,13 +701,12 @@ if [ "$SNAPSHOT_INTEGERS_STATUS" -ne 0 ]; then
 fi
 
 ARRAY_SNAPSHOT_FIXTURE=test/02_integration/compiler/hosted_simple_core_array_snapshot
-if ! "$SIMPLE_BINARY" native-build \
+if ! build_smoke_executable "$ARRAY_SNAPSHOT_BIN" \
     --backend "$BACKEND" \
     --runtime-bundle simple-core \
     --source "$ARRAY_SNAPSHOT_FIXTURE" \
     --entry-closure \
-    --entry "$ARRAY_SNAPSHOT_FIXTURE/main.spl" \
-    --output "$ARRAY_SNAPSHOT_BIN" >"$BUILD_DIR/array_snapshot_build.log" 2>&1; then
+    --entry "$ARRAY_SNAPSHOT_FIXTURE/main.spl" >"$BUILD_DIR/array_snapshot_build.log" 2>&1; then
     echo "simple_core_array_snapshot=false log=$BUILD_DIR/array_snapshot_build.log"
     exit 1
 fi
@@ -653,13 +719,12 @@ fi
 closure_marker_scan "$ARRAY_SNAPSHOT_BIN" || exit $?
 
 SNAPSHOT_OWNER_FIXTURE=test/02_integration/compiler/hosted_simple_core_snapshot_owner
-if ! "$SIMPLE_BINARY" native-build \
+if ! build_smoke_executable "$SNAPSHOT_OWNER_BIN" \
     --backend "$BACKEND" \
     --runtime-bundle simple-core \
     --source "$SNAPSHOT_OWNER_FIXTURE" \
     --entry-closure \
-    --entry "$SNAPSHOT_OWNER_FIXTURE/main.spl" \
-    --output "$SNAPSHOT_OWNER_BIN" >"$BUILD_DIR/snapshot_owner_build.log" 2>&1; then
+    --entry "$SNAPSHOT_OWNER_FIXTURE/main.spl" >"$BUILD_DIR/snapshot_owner_build.log" 2>&1; then
     echo "simple_core_snapshot_owner=false log=$BUILD_DIR/snapshot_owner_build.log"
     exit 1
 fi
@@ -672,13 +737,12 @@ fi
 closure_marker_scan "$SNAPSHOT_OWNER_BIN" || exit $?
 
 SNAPSHOT_RETURN_FIXTURE=test/02_integration/compiler/hosted_simple_core_snapshot_return
-if ! "$SIMPLE_BINARY" native-build \
+if ! build_smoke_executable "$SNAPSHOT_RETURN_BIN" \
     --backend "$BACKEND" \
     --runtime-bundle simple-core \
     --source "$SNAPSHOT_RETURN_FIXTURE" \
     --entry-closure \
-    --entry "$SNAPSHOT_RETURN_FIXTURE/main.spl" \
-    --output "$SNAPSHOT_RETURN_BIN" >"$BUILD_DIR/snapshot_return_build.log" 2>&1; then
+    --entry "$SNAPSHOT_RETURN_FIXTURE/main.spl" >"$BUILD_DIR/snapshot_return_build.log" 2>&1; then
     echo "simple_core_snapshot_return=false log=$BUILD_DIR/snapshot_return_build.log"
     exit 1
 fi
@@ -691,26 +755,24 @@ fi
 closure_marker_scan "$SNAPSHOT_RETURN_BIN" || exit $?
 
 ARITHMETIC_FIXTURE=test/02_integration/compiler/hosted_simple_core_arithmetic
-if ! "$SIMPLE_BINARY" native-build \
+if ! build_smoke_executable "$ARITHMETIC_BIN" \
     --backend "$BACKEND" \
     --runtime-bundle simple-core \
     --source "$ARITHMETIC_FIXTURE" \
     --entry-closure \
-    --entry "$ARITHMETIC_FIXTURE/main.spl" \
-    --output "$ARITHMETIC_BIN" >"$BUILD_DIR/arithmetic_guard.log" 2>&1; then
+    --entry "$ARITHMETIC_FIXTURE/main.spl" >"$BUILD_DIR/arithmetic_guard.log" 2>&1; then
     echo "simple_core_arithmetic_guard=false log=$BUILD_DIR/arithmetic_guard.log"
     exit 1
 fi
 sh "$ARITHMETIC_FIXTURE/check.shs" "$ARITHMETIC_BIN"
 
 FLOAT_EQUALITY_FIXTURE=test/02_integration/compiler/hosted_simple_core_float_equality
-if ! "$SIMPLE_BINARY" native-build \
+if ! build_smoke_executable "$FLOAT_EQUALITY_BIN" \
     --backend "$BACKEND" \
     --runtime-bundle simple-core \
     --source "$FLOAT_EQUALITY_FIXTURE" \
     --entry-closure \
-    --entry "$FLOAT_EQUALITY_FIXTURE/main.spl" \
-    --output "$FLOAT_EQUALITY_BIN" >"$BUILD_DIR/float_equality.log" 2>&1; then
+    --entry "$FLOAT_EQUALITY_FIXTURE/main.spl" >"$BUILD_DIR/float_equality.log" 2>&1; then
     echo "simple_core_float_equality=false log=$BUILD_DIR/float_equality.log"
     exit 1
 fi
@@ -723,26 +785,24 @@ fi
 
 INTEGER_SLOT_GUARD_FIXTURE=test/02_integration/compiler/hosted_simple_core_integer_slot_guard
 INTEGER_SLOT_GUARD_BIN="$BUILD_DIR/integer_slot_guard_simple_core"
-if ! "$SIMPLE_BINARY" native-build \
+if ! build_smoke_executable "$INTEGER_SLOT_GUARD_BIN" \
     --backend "$BACKEND" \
     --runtime-bundle simple-core \
     --source "$INTEGER_SLOT_GUARD_FIXTURE" \
     --entry-closure \
-    --entry "$INTEGER_SLOT_GUARD_FIXTURE/main.spl" \
-    --output "$INTEGER_SLOT_GUARD_BIN" >"$BUILD_DIR/integer_slot_guard_build.log" 2>&1; then
+    --entry "$INTEGER_SLOT_GUARD_FIXTURE/main.spl" >"$BUILD_DIR/integer_slot_guard_build.log" 2>&1; then
     echo "simple_core_integer_slot_guard=false log=$BUILD_DIR/integer_slot_guard_build.log"
     exit 1
 fi
 sh "$INTEGER_SLOT_GUARD_FIXTURE/check.shs" "$INTEGER_SLOT_GUARD_BIN"
 
-"$SIMPLE_BINARY" native-build \
+build_smoke_executable "$TUI_BIN" \
     --backend "$BACKEND" \
     --runtime-bundle simple-core \
     --source src \
     --entry-closure \
     --entry "$TUI_ENTRY" \
     --strip \
-    --output "$TUI_BIN" \
     --clean >/tmp/simple_core_tui_build.$$ 2>&1
 
 TUI_OUTPUT="$("$TUI_BIN")"
@@ -751,14 +811,13 @@ if ! printf '%s\n' "$TUI_OUTPUT" | rg -q "UI closed."; then
     exit 1
 fi
 
-"$SIMPLE_BINARY" native-build \
+build_smoke_executable "$TUI_APP_BIN" \
     --backend "$BACKEND" \
     --runtime-bundle simple-core \
     --source src \
     --entry-closure \
     --entry "$TUI_APP_ENTRY" \
     --strip \
-    --output "$TUI_APP_BIN" \
     --clean >/tmp/simple_core_tui_app_build.$$ 2>&1
 
 TUI_APP_OUTPUT="$(printf 'quit\n' | "$TUI_APP_BIN")"
