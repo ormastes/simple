@@ -196,3 +196,48 @@ describe "fnself_collect_type_kinds_lines":
         expect(kinds[0]).to_equal("struct::A")
         expect(kinds[1]).to_equal("class::B")
         expect(kinds[2]).to_equal("struct::C")
+
+describe "Reference fields in value receivers":
+    it "recognizes direct class fields across a separate impl and forward declaration":
+        val ws = _fs_check([
+            "struct Bag:", "    pub var count: Counter", "impl Bag:",
+            "    fn record():", "        self.count.set(1)", "        self.count.add(2)",
+            "        self.count.update(3)", "        self.count.merge(other)",
+            "        self.count.put(4)", "        val old = self.count.take()",
+            "        self.count = other", "class Counter:", "    n: i64"
+        ])
+        expect(_fs_count(ws, "W-FN-SELF-MUTATOR")).to_equal(0)
+        expect(_fs_count(ws, "W-FN-SELF-STORE")).to_equal(1)
+
+    it "keeps value, indexed, nested, unknown and unrelated same-name fields visible":
+        val ws = _fs_check([
+            "class Counter:", "    n: i64", "struct Headers:", "    n: i64",
+            "struct A:", "    count: Counter", "    fn change():",
+            "        self.count.set(1)", "        self.count.inner.set(2)",
+            "        self.count[0].set(3)", "        self.count.clear()",
+            "struct B:", "    count: Headers", "    other: External",
+            "    fn change():", "        self.count.set(4)", "        self.other.set(5)"
+        ])
+        expect(_fs_count(ws, "W-FN-SELF-MUTATOR")).to_equal(5)
+
+    it "does not infer class semantics for ambiguous names or generic parameters":
+        val ws = _fs_check([
+            "class T:", "    n: i64", "struct Bag<T>:", "    item: T",
+            "    fn run():", "        self.item.set(1)",
+            "struct Both:", "    n: i64", "class Both:", "    n: i64",
+            "struct Box:", "    value: Both", "    fn run():", "        self.value.set(2)"
+        ])
+        expect(ws.len()).to_equal(2)
+
+    it "allows only the next mutator with a reason and never a direct store":
+        val ws = _fs_check([
+            "struct View:", "    field: External", "    fn reset():",
+            "        # lint:allow(fn_self_mutator) External is an imported class",
+            "        self.field.set(1)", "        self.field.set(2)",
+            "        # lint:allow(fn_self_mutator)", "        self.field.set(3)",
+            "        # lint:allow(fn_self_mutator) reference", "        self.field = other"
+        ])
+        expect(ws.len()).to_equal(3)
+        expect(ws[0].line_num).to_equal(6)
+        expect(ws[1].line_num).to_equal(8)
+        expect(ws[2].code).to_equal("W-FN-SELF-STORE")
