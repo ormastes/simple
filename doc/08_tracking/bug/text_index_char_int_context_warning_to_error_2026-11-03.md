@@ -1,7 +1,7 @@
 # text_index_char_int_context_warning_to_error_2026-11-03
 
 - Severity: P2
-- Status: blocked (default flip gated on ADR-005 Phase 3 receipt)
+- Status: FIXED (2026-12-14 — `ci_default_mode()` flipped `"warn" -> "error"` in PR `#17095` after `BG3` Phase 3 PASS; `P4a` `1,742/1,742` modules compiled with `0` `W/E-CHAR-INT-CONTEXT` hits; see `doc/09_report/release/rel100_carbon_p3_p4_build_2026-12-14.md`)
 - Switch point: `src/compiler/20.hir/exhaustiveness/char_int_context.spl:26` (`ci_default_mode()`)
 - Verify TC: `test/01_unit/compiler/hir/char_int_context_spec.spl` (18/18 passed on bootstrap seed)
 - Acceptance SSpec: `test/03_system/app/compiler/feature/char_int_context_spec.spl` (5/5 passed on bootstrap seed)

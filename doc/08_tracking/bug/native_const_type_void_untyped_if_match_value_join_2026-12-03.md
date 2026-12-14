@@ -1,6 +1,6 @@
 # native_const_type_void_untyped_if_match_value_join_2026-12-03 (P1, verification_pending — compiler fix landed; temporary driver WA kept for Stage III rc.72 -> P3 build)
 
-**Status:** VERIFICATION_PENDING (P1) — Stage I MIR join-slot fix landed 2026-12-13; seed specs pass (`5/5` unit + `4/4` acceptance). Native New P3 verification (`BG3`, tracked by TODO 1227) and temporary driver WA removal (`BG4`, `TODO-F1-WA-REMOVE`) remain pending Stage III build promotion.
+**Status:** FIXED (2026-12-14) — MIR join-slot fix landed in PR `#16734`, temporary driver WA (`TODO-F1-WA-REMOVE`) removed in PR `#17115`, verified natively on `New P3b` (`cf92ec19`) and `P4a` strict `SIMPLE_BOOTSTRAP_STAGE4=1` (`1,742/1,742` modules, `0` `E-BACKEND-LLVM-CONST-TYPE`; see `doc/09_report/release/rel100_carbon_p3_p4_build_2026-12-14.md`).
 
 ## Symptom
 
