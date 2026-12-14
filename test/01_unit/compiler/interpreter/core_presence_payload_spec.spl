@@ -1,0 +1,33 @@
+# Regression coverage for dotq_on_empty_collection_reads_present_2026-09-13
+# and some_empty_text_presence_differs_interp_vs_jit_2026-11-06.
+use std.spec.{describe, it, expect}
+use compiler.core.interpreter.mod.{core_interpret}
+use compiler.core.interpreter.eval.{eval_has_error, eval_get_error}
+use compiler.core.interpreter.value.{val_to_text}
+
+fn presence_guest(body: text) -> text:
+    val prelude = "enum Option<T>:\n    Some(T)\n    None\nenum Result<T, E>:\n    Ok(T)\n    Err(E)\n"
+    val result = core_interpret(prelude + "fn main():\n" + body, "presence_guest.spl")
+    if eval_has_error(): return "error: " + eval_get_error()
+    val_to_text(result)
+
+describe "core interpreter presence checks":
+    it "filters an empty dictionary in a condition":
+        expect(presence_guest("    val d = {{}}\n    if d.?:\n        return 1\n    0\n")).to_equal("0")
+
+    it "keeps a dictionary with a false value present":
+        expect(presence_guest("    val d = {{\"flag\": false}}\n    if d.?:\n        return 1\n    0\n")).to_equal("1")
+
+    it "preserves an explicitly wrapped empty string as a payload":
+        expect(presence_guest("    val x = Option.Some(\"\")\n    x.? ?? \"missing\"\n")).to_equal("")
+
+    it "keeps an explicit nil payload absent":
+        expect(presence_guest("    val x = Option.Some(nil)\n    x.? ?? \"missing\"\n")).to_equal("missing")
+
+    it "still filters bare and result-wrapped empty text":
+        expect(presence_guest("    val x = \"\"\n    x.? ?? \"missing\"\n")).to_equal("missing")
+        expect(presence_guest("    val x = Result.Ok(\"\")\n    x.? ?? \"missing\"\n")).to_equal("missing")
+
+    it "distinguishes bare optional binding from explicit empty-list filtering":
+        val source = "    val values: [i64] = []\n    if values.?:\n        return 1\n    if val xs = values:\n        return xs.len()\n    -1\n"
+        expect(presence_guest(source)).to_equal("0")

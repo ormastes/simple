@@ -1,6 +1,6 @@
 # Frozen execution intent and reconciliation of untrusted framework events.
 # This pure kernel cannot admit evidence or establish qualification.
-use std.common.traceability.case_events.{TraceCaseEvent, TraceCaseFacts}
+use std.common.traceability.case_events.{TraceCaseEvent, TraceCaseFacts, TestDefinitionDigest}
 use std.common.traceability.envelope_types_v1.*
 
 val TRACE_RUN_PLAN_MAX_CASES: i64 = 65536
@@ -146,6 +146,10 @@ pub fn reconcile_trace_case_events(plan: TraceRunPlan, actual_files: [TraceCaseE
         if event_count > plan.cases.len() * 2:
             return Err("trace event count exceeds frozen plan budget")
         check_trace_worker_events(plan.binary_id, file_events.events)?
+        # All starts in one file must describe the same source bytes. A
+        # missing digest is a legacy value, not a wildcard. Finishes are
+        # checked against their own start by _trace_identity_change.
+        var file_definition: TestDefinitionDigest? = None
         # Paths are unique above, so each start index belongs to this file.
         for position in 0..file_events.events.len():
             val event = file_events.events[position]
@@ -160,6 +164,11 @@ pub fn reconcile_trace_case_events(plan: TraceRunPlan, actual_files: [TraceCaseE
                     return Err("started trace event has an invalid outcome")
                 if start_positions[index] >= 0:
                     return Err("duplicate trace case start: " + plan.cases[index].case_id)
+                val facts = event.facts ?? TraceCaseFacts()
+                if position == 0:
+                    file_definition = facts.definition_digest
+                elif facts.definition_digest != file_definition:
+                    return Err("inconsistent definition_digest across trace cases in file: " + file_events.test_path)
                 start_positions[index] = position
             elif event.phase == "finished":
                 if event.outcome != "passed" and event.outcome != "failed" and event.outcome != "pending":

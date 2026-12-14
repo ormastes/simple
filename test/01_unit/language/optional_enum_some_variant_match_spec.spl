@@ -11,7 +11,8 @@
 # engine is checked against the literal expected text, not against the other.
 # Runs through the compiler binary (`SIMPLE_BINARY` or `bin/simple`).
 use std.spec
-use std.io_runtime.{process_run, file_write, dir_create_all, env_get, env_set}
+use std.io_runtime.{dir_create_all, env_get}
+use test.helpers.backend_mode_probe.{run_backend_probe}
 
 fn work_dir() -> text:
     val tmp = env_get("TMPDIR")
@@ -22,17 +23,10 @@ fn work_dir() -> text:
 
 fn run_in(engine: text, name: text, source: text) -> (text, text, i64):
     val path = work_dir() + "/" + name + ".spl"
-    assert_true(file_write(path, source))
-    env_set("SIMPLE_EXECUTION_MODE", engine)
-    env_set("SIMPLE_JIT_STRICT", "1")
-    env_set("SIMPLE_RUST_SEED_WARNING", "0")
-    env_set("SIMPLE_TIMEOUT_SECONDS", "0")
     val configured = env_get("SIMPLE_BINARY")
     val bin = if configured == "": "bin/simple" else: configured
-    val ran = process_run(bin, ["run", path])
-    env_set("SIMPLE_EXECUTION_MODE", "interpret")
-    env_set("SIMPLE_JIT_STRICT", "0")
-    (ran[0].trim(), ran[1], ran[2])
+    val (out, err, rc) = run_backend_probe(bin, path, source, engine)
+    (out.trim(), err, rc)
 
 val DECLS = r"""enum Kind:
     I8
@@ -172,7 +166,7 @@ fn main():
 """
 
 fn expect_both(name: text, body: text, want: text):
-    val (iout, ierr, irc) = run_in("interpret", name + "_interp", DECLS + body)
+    val (iout, ierr, irc) = run_in("interpreter", name + "_interp", DECLS + body)
     assert_equal(irc, 0)
     assert_equal(iout, want)
     val (jout, jerr, jrc) = run_in("jit", name + "_jit", DECLS + body)
@@ -199,7 +193,7 @@ describe "case Some(<variant>) over a Kind? holding a bare enum value":
         expect_both("controls", CONTROLS, "i8 f32 seven wrap8\nseven wrap8 i8 rest none")
 
     it "keeps Some(5) matching an untyped enum that declares its own Some":
-        val (iout, ierr, irc) = run_in("interpret", "own_interp", OWN_SOME)
+        val (iout, ierr, irc) = run_in("interpreter", "own_interp", OWN_SOME)
         assert_equal(irc, 0)
         assert_equal(iout, "55\n1 99")
         val (jout, jerr, jrc) = run_in("jit", "own_jit", OWN_SOME)
