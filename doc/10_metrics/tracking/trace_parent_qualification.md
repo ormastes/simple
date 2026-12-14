@@ -52,6 +52,14 @@ specs on each required backend. Select runs from the same candidate revision
 with disjoint case and backend pairs in one TestDB snapshot. A single run
 covering all required cases still works.
 
+Verified closure requires a completed run with a pinned worker, a frozen
+plan and the prepared SSpec inventory. The stored file count and pass/fail
+totals must match the reconciled events. A timeout or crash invalidates the
+run. A matching Git revision or a digest in the plan alone cannot replace
+the inventory. Historical runs remain queryable. Re-run older tests through
+the prepared worker to obtain eligible evidence. These checks establish
+consistency within TestDB and do not authenticate an arbitrary database.
+
 The resolver and the read-only closure checker require a failing
 run from a strict ancestor of the candidate commit. Supply full commit IDs.
 If a shallow checkout hides the ancestry, fetch the missing history before

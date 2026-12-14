@@ -106,14 +106,16 @@ pub fn bug_test_runs_from_query_rows_v1(rows: [TestQueryRow], phase: BugRunPhase
 fn _closure_source_plan(owner: RunnerTestDb, plan: TraceRunPlan) -> Result<TraceRunPlan, text>:
     if not plan.binary_id.starts_with("worker-sha256:"):
         return Ok(plan)
+    # A digest copied into a plan is not a substitute for the prepared
+    # inventory. The DB checks that its definitions reproduce this plan.
+    val metadata = match owner.db.get_trace_sspec_metadata(plan.run_id)?:
+        case Some(value): value
+        case None: return Err("pinned worker plan has no prepared source digest metadata")
+    val digests = prepared_sspec_digests(metadata)
     for item in plan.cases:
-        if item.source_sha256 == "":
-            val metadata = match owner.db.get_trace_sspec_metadata(plan.run_id)?:
-                case Some(value): value
-                case None: return Err("pinned worker plan has no prepared source digest for " + item.test_path)
-            # The database validates the metadata against this exact plan.
-            return Ok(trace_plan_with_sources(plan, prepared_sspec_digests(metadata)))
-    Ok(plan)
+        if item.source_sha256 != "" and item.source_sha256 != (digests.get(item.test_path) ?? ""):
+            return Err("plan conflicts with prepared source digest for " + item.test_path)
+    Ok(trace_plan_with_sources(plan, digests))
 
 fn _load_one_run(owner: RunnerTestDb, run_id: TestRunId, phase: BugRunPhaseV1, phase_label: text) -> Result<BugTestDbRunLoadV1, TestQueryError>:
     val _known = owner.select_query_run_ids(Some(run_id))?
@@ -130,9 +132,15 @@ fn _load_one_run(owner: RunnerTestDb, run_id: TestRunId, phase: BugRunPhaseV1, p
             # Recording retains partial observations even when completion is
             # refused. They remain queryable as history but cannot close bugs.
             var completed = false
+            var recorded_passed: i64 = 0
+            var recorded_failed: i64 = 0
+            var counts_clean = false
             for run in owner.list_runs("completed"):
                 if run.run_id == run_id.value and run.end_time != "":
                     completed = true
+                    recorded_passed = run.passed.value
+                    recorded_failed = run.failed.value
+                    counts_clean = run.test_count.value == paths.len() and run.crashed.value == 0 and run.timed_out.value == 0
                     break
             if not completed:
                 return Ok(BugTestDbRunLoadV1(runs: [], notes: ["{phase_label} run {run_id.value} has not completed"]))
@@ -147,9 +155,17 @@ fn _load_one_run(owner: RunnerTestDb, run_id: TestRunId, phase: BugRunPhaseV1, p
                 case Ok(completion):
                     if completion.complete != TraceCompletenessV1.Complete:
                         return Ok(BugTestDbRunLoadV1(runs: [], notes: ["{phase_label} run {run_id.value} does not satisfy the plan: {completion.reason}"]))
+                    if not frozen.binary_id.starts_with("worker-sha256:"):
+                        return Ok(BugTestDbRunLoadV1(runs: [], notes: ["{phase_label} run {run_id.value} has no pinned worker"]))
+                    var passed = 0
+                    for attempt in completion.attempts:
+                        if attempt.outcome == "passed": passed += 1
+                    if not counts_clean or recorded_passed != passed or recorded_failed != completion.attempts.len() - passed:
+                        return Ok(BugTestDbRunLoadV1(runs: [], notes: ["{phase_label} run {run_id.value} has inconsistent terminal counts"]))
                 case Err(reason):
                     return Ok(BugTestDbRunLoadV1(runs: [], notes: ["{phase_label} run {run_id.value} does not satisfy the plan: {reason}"]))
-        case None: pass
+        case None:
+            return Ok(BugTestDbRunLoadV1(runs: [], notes: ["{phase_label} run {run_id.value} has no frozen plan"]))
     var rows: [TestQueryRow] = []
     for path_str in paths:
         val path = TestCasePath(value: path_str)

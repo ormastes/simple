@@ -327,9 +327,16 @@ class TestDatabaseExtended:
     fn get_trace_run_plan(run_id: text) -> Result<Option<TraceRunPlan>, text>:
         if run_id == "":
             return Err("trace run plan lookup identity is empty")
+        val selected = self.validated_trace_plans(run_id)?
+        Ok(selected.get(run_id))
+
+    # Validate every row, retaining only the requested plan for single-run
+    # queries. Metadata reconciliation needs all plans from this one scan.
+    fn validated_trace_plans(only: text) -> Result<Dict<text, TraceRunPlan>, text>:
+        var selected: Dict<text, TraceRunPlan> = {}
         val table = match self.db.get_table("trace_run_plans"):
             case Some(existing): existing
-            case None: return Ok(nil)
+            case None: return Ok(selected)
         val columns = ["run_id", "schema", "plan_sdn", "evidence_validity"]
         if table.name != "trace_run_plans" or table.columns.len() != columns.len():
             return Err("incompatible trace run plan table schema")
@@ -337,7 +344,6 @@ class TestDatabaseExtended:
             if table.columns[i] != columns[i]:
                 return Err("incompatible trace run plan table columns")
         var seen: Dict<text, bool> = {}
-        var found: TraceRunPlan? = None
         for row in table.rows:
             if row.fields.len() != columns.len():
                 return Err("unexpected or missing trace run plan row fields")
@@ -353,9 +359,9 @@ class TestDatabaseExtended:
                 return Err("stored trace run plan identity differs from its row")
             if encode_trace_run_plan(plan)? != source:
                 return Err("stored trace run plan is not canonical SDN")
-            if stored_run_id == run_id:
-                found = Some(plan)
-        Ok(found)
+            if only == "" or stored_run_id == only:
+                selected[stored_run_id] = plan
+        Ok(selected)
 
     # Append immutable execution intent before any observations. This method
     # mutates memory only; the existing owner must save successfully before
@@ -403,6 +409,8 @@ class TestDatabaseExtended:
         for i in 0..columns.len():
             if table.columns[i] != columns[i]: return Err("incompatible trace SSpec metadata table columns")
         var seen: Dict<text, bool> = {}
+        if table.rows.len() == 0: return Ok(nil)
+        val plans = self.validated_trace_plans("")?
         var found: TraceSspecPlannedRequest? = None
         for row in table.rows:
             if row.fields.len() != columns.len(): return Err("unexpected trace SSpec metadata row fields")
@@ -415,7 +423,7 @@ class TestDatabaseExtended:
             val metadata = decode_trace_sspec_planned_request(source)?
             if encode_trace_sspec_planned_request(metadata)? != source:
                 return Err("stored trace SSpec metadata is not canonical SDN")
-            val plan = match self.get_trace_run_plan(stored_id)?:
+            val plan = match plans.get(stored_id):
                 case Some(existing): existing
                 case None: return Err("stored trace SSpec metadata has no frozen run plan")
             val projected = materialize_trace_run_plan(metadata.request, stored_id)?
