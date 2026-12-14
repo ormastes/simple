@@ -6,8 +6,8 @@ process exit code and stdout/stderr out -- covering compilation of core
 language constructs, symbol/generic/trait/UFCS resolution, type-inference
 observable effects, parse/compile/runtime error propagation, the module
 system, and process-level failure modes (stack overflow). Each scenario
-invokes the self-hosted compiler selected by SIMPLE_BINARY, SIMPLE_BIN,
-or the current Simple runner. It runs `simple run <file>` as a real subprocess against a small generated fixture program,
+invokes the self-hosted compiler selected by the environment,
+the running compiler or PATH. It runs `simple run <file>` as a real subprocess against a small generated fixture program,
 which is the only way to observe true end-to-end pipeline behavior from a
 spec without embedding the compiler's internals.
 ## Operator workflow
@@ -49,15 +49,25 @@ use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
 
 const FIXTURE_DIR: text = "build/tmp/compiler_interpreter_integration"
 
+fn _compiler_fallback(executable: text) -> text:
+    val path = executable.replace("\\", "/")
+    if path.ends_with("/simple") or path.ends_with("/simple.exe"):
+        return executable
+    "simple"
+
 fn _compiler_binary() -> text:
-    """Use the requested compiler or the Simple runner executing this spec."""
-    val configured = env_get_or("SIMPLE_BINARY", "")
-    if configured != "":
-        return configured
-    val alternate = env_get_or("SIMPLE_BIN", "")
-    if alternate != "":
-        return alternate
-    self_exe_path() ?? "simple"
+    for key in ["SIMPLE_BINARY", "SIMPLE_RUNTIME", "PLAN_ACCEPTANCE_RUNNER", "SIMPLE_BIN", "SIMPLE_TEST_BINARY"]:
+        val configured = env_get_or(key, "")
+        if configured != "":
+            return configured
+    _compiler_fallback(self_exe_path() ?? "")
+
+describe "compiler selection":
+    it "never runs the native spec or standalone test runner as its compiler":
+        expect(_compiler_fallback("/tmp/compiler_spec")).to_equal("simple")
+        expect(_compiler_fallback("/tmp/test-simple.exe")).to_equal("simple")
+        expect(_compiler_fallback("/opt/bin/simple")).to_equal("/opt/bin/simple")
+        expect(_compiler_fallback("C:\\bin\\simple.exe")).to_equal("C:\\bin\\simple.exe")
 
 fn _run_fixture(name: text, source: text) -> (text, text, i32):
     """Write `source` to a per-scenario fixture file under FIXTURE_DIR and
