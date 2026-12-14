@@ -476,6 +476,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_rc_retain", &[I64], &[I8]),
     RuntimeFuncSpec::new("rt_rc_release", &[I64], &[I8]),
     RuntimeFuncSpec::new("rt_rc_count", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_heap_ref_wellformed", &[I64], &[I8]),
     RuntimeFuncSpec::new("rt_heap_graph_bytes", &[I64], &[I64]),
     // Diagnostic heap counters. Compiled code needs these to observe whether a
     // transient scope actually reclaimed: `alloc - free` climbing across a
@@ -3748,6 +3749,15 @@ mod tests {
 
         let rename = spec_for("rt_simpleos_file_rename_bytes").unwrap();
         assert_eq!(rename.params, [I64, I64], "rename must retain both array owners");
+    }
+
+    #[test]
+    fn heap_ref_formation_probe_uses_scalar_boolean_abi() {
+        let mut specs = RUNTIME_FUNCS.iter().filter(|spec| spec.name == "rt_heap_ref_wellformed");
+        let spec = specs.next().expect("heap reference formation probe must be registered");
+        assert_eq!(spec.params, [I64]);
+        assert_eq!(spec.returns, [I8]);
+        assert!(specs.next().is_none());
     }
 
     #[test]
