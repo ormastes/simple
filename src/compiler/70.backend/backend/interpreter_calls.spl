@@ -514,6 +514,39 @@ fn interp_guest_discriminant(args: [Value], ctx: EvalContext) -> Result<Value, B
             return Err(BackendError.runtime_error("missing enum declaration for {type_name}.{variant}", None))
         case _: return Ok(Value.Int(-1))
 
+# Keep guest values in the interpreter. Even when declared as i64, the
+# compiler's multi-field payload is a tuple consumed by rt_tuple_get.
+fn interp_guest_payload(value: Value) -> Result<Value, BackendError>:
+    match value:
+        case Value.Option(inner):
+            if val x = inner: return Ok(x)
+        case Value.Result(ok, err):
+            if val x = ok: return Ok(x)
+            if val y = err: return Ok(y)
+        case Value.Enum(_, _, payload):
+            if val fields = payload:
+                match fields:
+                    case EnumPayloadValue.Tuple(items):
+                        val slots: [Value] = items
+                        if slots.len() == 1: return Ok(slots[0])
+                        if slots.len() > 1: return Ok(backend_value_tuple_v1(slots))
+                    case EnumPayloadValue.Struct(_):
+                        return Err(BackendError.runtime_error("rt_enum_payload requires a positional variant", None))
+        case _: ()
+    Ok(Value.Nil)
+
+fn interp_guest_tuple_get(value: Value, index: Value) -> Result<Value, BackendError>:
+    var slots: [Value] = []
+    match value:
+        case Value.Tuple(items): slots = items
+        case Value.Array(items): slots = items
+        case _: return Ok(Value.Nil)
+    match index:
+        case Value.Int(n):
+            if n >= 0 and n < slots.len(): return Ok(slots[n])
+            Ok(Value.Nil)
+        case _: Err(BackendError.runtime_error("rt_tuple_get expects an integer index", None))
+
 impl InterpreterBackendImpl:
     fn resolve_function_by_name(name: text, ctx: EvalContext) -> HirFunction?:
         val hit: HirFunction? = ctx.fn_by_name.get(name)
@@ -1463,6 +1496,14 @@ impl InterpreterBackendImpl:
                 None
 
     fn try_extern_run_abi(name: text, owner: text, args: [Value], optional_return: bool, ctx: EvalContext) -> Result<Value, BackendError>?:
+        if name == "rt_enum_payload":
+            if args.len() != 1:
+                return Some(Err(BackendError.runtime_error("rt_enum_payload expects one argument", None)))
+            return Some(interp_guest_payload(args[0]))
+        if name == "rt_tuple_get":
+            if args.len() != 2:
+                return Some(Err(BackendError.runtime_error("rt_tuple_get expects two arguments", None)))
+            return Some(interp_guest_tuple_get(args[0], args[1]))
         if name == "rt_enum_discriminant":
             return Some(interp_guest_discriminant(args, ctx))
         self.try_owned_run_abi_typed(name, owner, true, args, optional_return)
