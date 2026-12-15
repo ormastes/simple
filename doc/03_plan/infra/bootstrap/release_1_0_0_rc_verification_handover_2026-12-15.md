@@ -68,7 +68,15 @@ A local Linux x86-64 climb from the rc.76 package did not produce Phase 2.
 - `build-next-phase-ci.shs` then fell back to the Rust seed. About seven hours after the start, `phase-ladder-step.shs` exited 0 with `climbed=true` and handed off a seed-built Phase 1 (sha256 `a7d9b163c068e8665ec96106dca1d2a6204cf00bd75da548fceaac354b7d23e3`). Only the `PHASE` file shows that the climb did not advance. Read `PHASE` and the log line `falling back to the Rust seed`, never the exit status.
 - CI has no Linux x86-64 Phase 2 either. In run 49216841557, rung 1 `linux-x86_64` failed and rung 2 `linux-x86_64` lost its runner.
 
-Next step: link Phase 2 against a runtime built from the release source instead of the rc.76 runtime. The retained objects are in `build/ladder/cache/phase2` of the climb worktree. The manual link precedent is `scripts/bootstrap/p3-manual-link-stage3.shs`. A manually linked compiler is diagnostic only. It is not an admitted rung.
+Relink attempt, same evening:
+
+- Re-ran only the retained Phase 2 link command (1,607 objects) with eight extra objects compiled from the release runtime source: `runtime_core_host_services`, `runtime_core_io_exports`, `runtime_cache_host_authority_v1`, `runtime_cranelift_bridge_stub`, `runtime_package_chmod`, and `platform/async_driver`, `async_linux_uring`, `async_linux_epoll`.
+- The flags were ad hoc: `-O2 -fPIC -std=gnu11 -ffunction-sections -fdata-sections -DSIMPLE_ABI_VERSION=1 -DSIMPLE_ABI_VERSION_DEFERRED=0 -I src/runtime -I src/runtime/platform`, without the owner defines in the `p3-manual-link-stage3.shs` header. Four symbols overlap the rc.76 archive under `--allow-multiple-definition`: `rt_file_stat`, `rt_hostname`, `rt_is_debug_mode_enabled`, `rt_unix_socket_connect`.
+- The link succeeded. The relinked Phase 2 has sha256 `34df484556510cb85c8a5ec68ba1b0bb652b58f2bea1e99b99cadd34ffdc6479`, and its Hello printed `phase-ladder-2-ok` (48 s, 552 MB peak).
+- The Phase 3 build with it failed after 35 minutes. All HIR workers hit SIGSEGV on a null address in `type_infer_types.Substitution.apply` (`src/compiler/30.types/type_infer_types.spl`).
+- A three-import probe (`file_external_compat`, `signal_handlers`, `windows_redirected_process`) reproduces the crash with that binary, exit 139. The seed-built Phase 1 from the same source builds and runs the probe. So the fault belongs to the rc.76-produced Phase 2 (miscompile or runtime mix), not to the release source. Do not use the rc.76 producer for this source.
+
+Current route: Phase 2 is being built by the seed-built Phase 1 (`a7d9b163…`), the ladder's designed fallback input. Its runtime archive has only 1 of the eight files above, so expect the same final-link gap and repeat the eight-object relink on its objects. Before relaunching, move stale `build/bootstrap/stage2` and `stage3` binaries aside: the step prefers them over the in-dir handoff.
 
 RC tools deployed locally under `bin/release/x86_64-unknown-linux-gnu/`, each with a `.sha256` file:
 
