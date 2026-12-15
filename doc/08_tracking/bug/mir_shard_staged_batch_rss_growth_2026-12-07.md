@@ -570,3 +570,57 @@ Nothing in this file is "fixed" until these runs pass on Linux:
    the raw walk is opt-in for the limits listed under "Known limits" (a, b, c).
    Since Follow-up 4 the compiler under test must also be built with
    `SIMPLE_LLVM_STRUCT_PTRMAP=1`, or unmapped raw structs are not reclaimed.
+
+## Follow-up 5 (2026-12-15): provider link tables built on demand
+
+Change (branch `work/rel100-provider-index-demand-20261215`):
+`ensure_provider_session_v1` (`provider_metadata.spl`) no longer builds a
+`mir_provider_function_name` link table (`Dict<i64, text>`, one mangled name
+per function) for every provider of the session. The session keeps only
+`provider_session_links_ready` (which providers pass the
+classes/enums/structs/impls gate). The table of a provider is built by
+`provider_links_for_v1` the first time the module being lowered requests that
+provider (row materialization, layout demand, trait-row relocation, or the
+eager provider loop in `lower_module`), cached per module in
+`provider_links_demand_cache`, and dropped with the other per-module demand
+state before the scope pauses. A provider no module requests never gets a
+table. Entries are the same `mir_provider_function_name` values as before, and
+a provider that fails the gate still yields `{}`.
+
+What stays eager, and why: the row-key index (`provider_method_row_keys`),
+the layout `rows_by_name` index and the trait-impl index. A key lookup needs
+the rows of every provider in the eager registration order, and the
+inherent/trait-ambiguity sets and the `class_type_names` edits are
+cross-provider facts that lookups observe. So this is the "keys eager, values
+lazy" reduction, not a fully demand-driven index.
+
+Trade-off: the per-module cache means a provider requested by many modules
+has its table rebuilt once per module (CPU), instead of once per session.
+This was chosen over a session-lifetime memo because the session carriers
+are promoted once at rebuild and treated as never mutated; writing a
+later-scope table into them would need a promotion protocol change.
+The eager provider loop in `lower_module` (`module_lowering.spl`, the
+non-fast-path `else` branch) requests every ready provider, so on that loop
+each module now builds all P tables where the session built them once
+(N x P CPU). Production lanes reach that loop only for the ambient bootstrap
+ENTRY module (one module); multi-module runs reach it only under the A/B and
+trace knobs `SIMPLE_MIR_EAGER_PROVIDER_METHODS=1`,
+`SIMPLE_MIR_EAGER_PROVIDER_LAYOUT(S)=1`, `SIMPLE_MIR_EAGER_TRAIT_IMPLS=1`,
+`SIMPLE_ENUM_REG_TRACE=1` (`declaration_repository` has no non-`None`
+setter in `src/`). Lifted lambdas share the parent module's cache.
+Not exercised: the natively compiled compiler (all runs below are the Rust
+seed interpreting the tree), including the class-field
+`Dict<i64, Dict<i64, text>>` read.
+
+Measured (exit 0, 4/4, job peak 2177 MB): spec `mir_provider_session_rebuild_count_spec.spl` (new case: no
+table after `ensure`, exactly the requested provider's table after one
+request, same entries as `mir_provider_function_name`), Windows host,
+Dec-10 Rust seed `C:/dev/simple/src/compiler_rust/target/bootstrap/simple.exe`
+(sha256 prefix `f9e2a738355ca9ee`).
+
+**Not measured: the RSS effect.** Nothing shows how much of the 15.4 GiB
+first-claimed-module peak (or the ~22.7 GB single-worker VmHWM) the link
+tables were. The eager loop still walks every provider function to build the
+owner rows. The win is unknown until the Linux full-CLI replay in
+"Verification pending" item 1 runs; it was not run here (the WSL VM was busy
+and was not used).
