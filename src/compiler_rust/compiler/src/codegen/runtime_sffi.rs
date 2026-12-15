@@ -79,6 +79,7 @@ pub fn tier_of(name: &str) -> RuntimeFuncTier {
         || name.starts_with("rt_term_enable_ansi")
         || name.starts_with("rt_term_get_size")
         || name.starts_with("rt_exit")
+        || name == "sys_exit"
         || name.starts_with("rt_file_")
         || name.starts_with("rt_dir_")
         || name.starts_with("rt_path_")
@@ -3863,7 +3864,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_db_accel_bitmap_or_words", &[I64, I64], &[I64]),
     // Debug (`debug.rs`).
     RuntimeFuncSpec::new("rt_debug_list_breakpoints", &[], &[I64]),
-    // Remaining Bucket-6 Rust-only singletons (`sys_exit` skipped: i32 vs rt_exit I64 alias width mismatch).
+    // Remaining Bucket-6 Rust-only singletons (`sys_exit` aligned in Wave 14).
     RuntimeFuncSpec::new("SCOPE_LEVELS_dot_has", &[I64], &[I8]),
     RuntimeFuncSpec::new("rt_browser_http_job_start", &[I64, I64, I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_clear_args", &[], &[]),
@@ -3951,6 +3952,26 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     // Wave 13 Bucket 3: aligned runtime_simd_dispatch.c + text_arg_indices (ptr, len) (2).
     RuntimeFuncSpec::new("rt_opencl_create_program", &[I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_opencl_create_kernel", &[I64, I64, I64], &[I64]),
+    // Wave 14 Bucket 6: aligned env_process.rs sys_exit_alias(code: i32 -> i64)
+    // matching rt_exit (&[I64] -> &[]), runtime.h, and calls.rs alias (1; Bucket 6 exhausted).
+    RuntimeFuncSpec::new("sys_exit", &[I64], &[]),
+    // Wave 14 Bucket 7: baremetal C + Simple + interpreter verified TLS 1.3 HKDF (13)
+    // and X25519 (2) RuntimeValue / i64 helpers (15; Bucket 7 exhausted).
+    RuntimeFuncSpec::new("rt_tls13_hkdf_extract", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_tls13_hkdf_extract_into", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_tls13_hkdf_expand_into", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_tls13_hkdf_expand_label", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_tls13_hkdf_expand_label_into", &[I64, I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_tls13_hkdf_expand_label_derived", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_tls13_hkdf_expand_label_key", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_tls13_hkdf_expand_label_iv", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_tls13_hkdf_expand_label_finished", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_tls13_hkdf_expand_label_client_hs", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_tls13_hkdf_expand_label_server_hs", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_tls13_hkdf_expand_label_client_app", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_tls13_hkdf_expand_label_server_app", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_tls13_x25519_public_key", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_tls13_x25519_shared_secret", &[I64, I64], &[I64]),
 ];
 
 #[cfg(test)]
@@ -5652,6 +5673,42 @@ mod tests {
             ("rt_opencl_create_kernel", &[I64, I64, I64], &[I64], Core),
         ];
         assert_eq!(cases.len(), 19);
+        for &(name, params, returns, expected_tier) in cases {
+            assert!(simple_common::RUNTIME_SYMBOL_NAMES.contains(&name), "{name}");
+            let mut entries = RUNTIME_FUNCS.iter().filter(|spec| spec.name == name);
+            let spec = entries.next().unwrap_or_else(|| panic!("missing {name}"));
+            assert!(entries.next().is_none(), "duplicate {name}");
+            assert_eq!(spec.params, params, "{name}");
+            assert_eq!(spec.returns, returns, "{name}");
+            assert_eq!(spec.tier(), expected_tier, "{name}");
+        }
+    }
+
+    #[test]
+    fn wave14_reconciled_runtime_abis_are_registered_exactly() {
+        use RuntimeFuncTier::*;
+        let cases: &[(&str, &[types::Type], &[types::Type], RuntimeFuncTier)] = &[
+            // Bucket 6: sys_exit aligned to i64 matching rt_exit (1)
+            ("sys_exit", &[I64], &[], Sys),
+            // Bucket 7: TLS 1.3 HKDF helpers (13)
+            ("rt_tls13_hkdf_extract", &[I64, I64], &[I64], Core),
+            ("rt_tls13_hkdf_extract_into", &[I64, I64, I64], &[I64], Core),
+            ("rt_tls13_hkdf_expand_into", &[I64, I64, I64, I64], &[I64], Core),
+            ("rt_tls13_hkdf_expand_label", &[I64, I64, I64, I64], &[I64], Core),
+            ("rt_tls13_hkdf_expand_label_into", &[I64, I64, I64, I64, I64], &[I64], Core),
+            ("rt_tls13_hkdf_expand_label_derived", &[I64, I64], &[I64], Core),
+            ("rt_tls13_hkdf_expand_label_key", &[I64], &[I64], Core),
+            ("rt_tls13_hkdf_expand_label_iv", &[I64], &[I64], Core),
+            ("rt_tls13_hkdf_expand_label_finished", &[I64], &[I64], Core),
+            ("rt_tls13_hkdf_expand_label_client_hs", &[I64, I64], &[I64], Core),
+            ("rt_tls13_hkdf_expand_label_server_hs", &[I64, I64], &[I64], Core),
+            ("rt_tls13_hkdf_expand_label_client_app", &[I64, I64], &[I64], Core),
+            ("rt_tls13_hkdf_expand_label_server_app", &[I64, I64], &[I64], Core),
+            // Bucket 7: TLS 1.3 / SSH X25519 helpers (2)
+            ("rt_tls13_x25519_public_key", &[I64], &[I64], Core),
+            ("rt_tls13_x25519_shared_secret", &[I64, I64], &[I64], Core),
+        ];
+        assert_eq!(cases.len(), 16);
         for &(name, params, returns, expected_tier) in cases {
             assert!(simple_common::RUNTIME_SYMBOL_NAMES.contains(&name), "{name}");
             let mut entries = RUNTIME_FUNCS.iter().filter(|spec| spec.name == name);
