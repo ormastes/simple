@@ -19,6 +19,7 @@ use compiler.backend.env.{
     FnByNameMap,
     ModuleByNameMap
 }
+use compiler.backend.spy_hir_interp_hook_v1.{SpyHirInterpSessionV1}
 use compiler.backend.interpreter_calls.*
 use compiler.backend.interpreter_expr.*
 use compiler.backend.interpreter_binop.*
@@ -162,6 +163,7 @@ fn interp_hir_expr_unsigned(e: HirExpr) -> bool:
 struct InterpreterBackendImpl:
     """Tree-walking interpreter backend (optimized mode only)."""
     program_args: [text] = []
+    spy_session_opt: SpyHirInterpSessionV1? = None
 
 impl InterpreterBackendImpl:
     static fn new() -> InterpreterBackendImpl:
@@ -172,6 +174,9 @@ impl InterpreterBackendImpl:
 
     static fn with_program_args(args: [text]) -> InterpreterBackendImpl:
         InterpreterBackendImpl(program_args: args)
+
+    static fn with_spy_session_v1(sess: SpyHirInterpSessionV1, args: [text] = []) -> InterpreterBackendImpl:
+        InterpreterBackendImpl(program_args: args, spy_session_opt: Some(sess))
 
 # NOTE: Trait implementation syntax not supported by runtime parser
 # impl Backend for InterpreterBackendImpl:
@@ -224,6 +229,29 @@ impl InterpreterBackendImpl:
         self.process_verified_module_with_providers(module, no_providers, false)
 
     fn process_verified_module_with_providers(module: HirModule, providers: Dict<text, HirModule>, has_providers: bool) -> Result<BackendResult, BackendError>:
+        val ctx = self.init_hir_eval_context_and_consts_v1(module, providers, has_providers)?
+        for fn_ in module.functions.values():
+            val f: HirFunction = fn_
+            # Match main by the function's own name. Requiring a duplicate symbol
+            # table entry silently skipped valid single-file modules.
+            if f.name == "main":
+                return Ok(BackendResult.Value(self.call_hir_function(f, [], ctx)?))
+        Err(BackendError.runtime_error("module has no main function", None))
+
+    fn interpret_hir_entry_fn_v1(module: HirModule, entry_fn: text, int_args: [i64]) -> Result<Value, BackendError>:
+        val no_providers: Dict<text, HirModule> = {}
+        val ctx = self.init_hir_eval_context_and_consts_v1(module, no_providers, false)?
+        var boxed_args: [Value] = []
+        for iv in int_args:
+            boxed_args.push(Value.Int(iv))
+        val target_name = if entry_fn != "": entry_fn else: "main"
+        for fn_ in module.functions.values():
+            val f: HirFunction = fn_
+            if f.name == target_name:
+                return self.call_hir_function(f, boxed_args, ctx)
+        Err(BackendError.runtime_error("entry function '{target_name}' not found", None))
+
+    fn init_hir_eval_context_and_consts_v1(module: HirModule, providers: Dict<text, HirModule>, has_providers: bool) -> Result<EvalContext, BackendError>:
         interp_refresh_trace_cache()
         # Create evaluation context and pre-index module symbols/functions/methods once.
         val env = Environment.new()
@@ -303,7 +331,8 @@ impl InterpreterBackendImpl:
             has_fn_owner: has_providers,
             type_owner: type_owner,
             has_type_owner: has_providers,
-            strict_mem: strict_mem_on
+            strict_mem: strict_mem_on,
+            spy_session: self.spy_session_opt
         )
 
         # Locate `main` by symbol name via the symbol table. The cranelift seed
@@ -419,14 +448,7 @@ impl InterpreterBackendImpl:
             val stuck: HirModule = pending[0]
             val sctx = if stuck.name == module.name: ctx else: self.module_context(stuck, ctx)
             self.bind_module_constants_at(stuck, sctx, ctx, pending_left[0][0])?
-
-        for fn_ in module.functions.values():
-            val f: HirFunction = fn_
-            # Match main by the function's own name. Requiring a duplicate symbol
-            # table entry silently skipped valid single-file modules.
-            if f.name == "main":
-                return Ok(BackendResult.Value(self.call_hir_function(f, [], ctx)?))
-        Err(BackendError.runtime_error("module has no main function", None))
+        Ok(ctx)
 
     fn bind_module_constants_pass(m: HirModule, eval_ctx: EvalContext, ctx: EvalContext, left: [i64]) -> [i64]:
         """Try to bind each constant of `m` whose index is in `left`; returns

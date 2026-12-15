@@ -1,0 +1,315 @@
+# Checked MIR & HIR interpreter production source runner (app-compile).
+# Parses .spl source, validates @sanitize / @no_sanitize / @sklee attributes fail-closed,
+# lowers AST -> HIR (-> MIR), attaches Spy checked dispatch / HIR session hooks,
+# executes the target entrypoint, and returns primitive counters + tab-delimited finding records.
+
+#![allow(primitive_api)]
+# reason: app-compile boundary serializing SpyFindingV1 records as text so app-compile needs no std.common.trace.* dependency.
+
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule, ParserFunction}
+use compiler.frontend.sanitize_attrs_v1.{
+    parse_and_validate_sanitize_attrs_v1, parse_and_validate_sklee_attrs_v1
+}
+use compiler.common.config.{Logger}
+use compiler.common.mir_target_context.{mir_target_context_from}
+use compiler.hir.hir_types.{HirModule}
+use compiler.hir.hir_lowering.types.{HirLowering, LoweringError, hirlowering_for_module}
+use compiler.hir.hir_lowering.module_surface.{ModuleSurfacesByName}
+use compiler.mir.mir_data.{MirModule, MirFunction}
+use compiler.mir._MirLowering.module_lowering.{mir_lowering_for_target}
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.interp.mir_interpreter.{MirInterpreter}
+use compiler.interp.spy_checked_dispatch_v1.{
+    SpyInterpPlanSnapshotV1, spy_interp_plan_from_family_names_v1,
+    spy_interp_plan_set_witness_v1, spy_interp_add_suppression_v1,
+    spy_interp_plan_export_records_v1, spy_interp_plan_finding_count_v1,
+    spy_interp_plan_checked_run_count_v1, spy_interp_plan_execir_run_count_v1,
+    spy_interp_plan_exercised_sites_v1, spy_interp_plan_suppressed_hits_v1,
+    spy_interp_plan_dropped_reports_v1
+}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.backend.backend_types.{BackendError, Value}
+use compiler.backend.spy_hir_interp_hook_v1.{
+    SpyHirInterpSessionV1, spy_hir_session_from_family_names_v1,
+    spy_hir_add_suppression_v1, spy_hir_session_export_records_v1,
+    spy_hir_session_finding_count_v1, spy_hir_session_checked_run_count_v1,
+    spy_hir_session_unselected_run_count_v1, spy_hir_session_exercised_sites_v1,
+    spy_hir_session_suppressed_hits_v1, spy_hir_session_dropped_reports_v1
+}
+use std.nogc_sync_mut.io_runtime.{file_read, file_exists}
+
+pub struct SpySourceRunConfigV1:
+    source_path: text
+    source_override: text
+    module_name: text
+    entry_fn: text
+    engine: text
+    run_id: text
+    activation_epoch: u64
+    selected_functions: [text]
+    family_names: [text]
+    int_args: [i64]
+    discover_tags: bool
+    pre_attach_unknown: bool
+    stop_before_effect: bool
+    execir_enabled: bool
+    max_findings: i64
+    witness_id: text
+
+pub struct SpySourceRunResultV1:
+    ok: bool
+    engine_used: text
+    compile_error: text
+    runtime_error: text
+    has_return_int: bool
+    return_int: i64
+    finding_count: i64
+    dropped_reports: i64
+    checked_fn_runs: i64
+    execir_fn_runs: i64
+    exercised_sites: i64
+    suppressed_hits: i64
+    discovered_functions: [text]
+    discovered_families: [text]
+    discovered_sklee_profiles: [text]
+    finding_records: [text]
+
+fn _push_unique_text(mut xs: [text], v: text) -> [text]:
+    for item in xs:
+        if item == v:
+            return xs
+    xs.push(v)
+    xs
+
+fn _empty_source_run_result(engine_used: text) -> SpySourceRunResultV1:
+    SpySourceRunResultV1(
+        ok: false,
+        engine_used: engine_used,
+        compile_error: "",
+        runtime_error: "",
+        has_return_int: false,
+        return_int: 0,
+        finding_count: 0,
+        dropped_reports: 0,
+        checked_fn_runs: 0,
+        execir_fn_runs: 0,
+        exercised_sites: 0,
+        suppressed_hits: 0,
+        discovered_functions: [],
+        discovered_families: [],
+        discovered_sklee_profiles: [],
+        finding_records: []
+    )
+
+pub fn run_source_in_checked_interpreter_v1(cfg: SpySourceRunConfigV1) -> SpySourceRunResultV1:
+    val engine = if cfg.engine == "hir": "hir" else: "mir"
+    val mod_name = if cfg.module_name != "": cfg.module_name else: "spy_target"
+    val entry_name = if cfg.entry_fn != "": cfg.entry_fn else: "main"
+    val src_label = if cfg.source_path != "": cfg.source_path else: "<inline:{mod_name}>"
+
+    var src = cfg.source_override
+    if src == "":
+        if cfg.source_path == "" or not file_exists(cfg.source_path):
+            var missing_res = _empty_source_run_result(engine)
+            missing_res.compile_error = "SPY-E-SOURCE-MISSING: source file not found: {cfg.source_path}"
+            return missing_res
+        src = file_read(cfg.source_path)
+
+    val parsed: ParserModule = parse_full_frontend(src, src_label, mod_name, Logger(level: 0))
+
+    var disc_fns: [text] = []
+    var disc_fams: [text] = []
+    var disc_sklee: [text] = []
+    var sup_fns: [text] = []
+    var sup_fams: [text] = []
+    var sup_reasons: [text] = []
+
+    for pf_ in parsed.functions.values():
+        val pf: ParserFunction = pf_
+        val san_v = parse_and_validate_sanitize_attrs_v1(pf.attributes)
+        if not san_v.ok:
+            var err_parts: [text] = []
+            for d in san_v.diagnostics:
+                if d.severity == "error":
+                    err_parts.push("{d.code}: {d.message}")
+            var bad_san = _empty_source_run_result(engine)
+            bad_san.compile_error = if err_parts.len() > 0: err_parts.join("; ") else: "invalid @sanitize/@no_sanitize attribute on {pf.name}"
+            return bad_san
+        val sk_v = parse_and_validate_sklee_attrs_v1(pf.attributes)
+        if not sk_v.ok:
+            var err_parts2: [text] = []
+            for d in sk_v.diagnostics:
+                if d.severity == "error":
+                    err_parts2.push("{d.code}: {d.message}")
+            var bad_sk = _empty_source_run_result(engine)
+            bad_sk.compile_error = if err_parts2.len() > 0: err_parts2.join("; ") else: "invalid @sklee attribute on {pf.name}"
+            return bad_sk
+        for san in san_v.sanitizers:
+            disc_fns = _push_unique_text(disc_fns, pf.name)
+            for fam in san.families:
+                disc_fams = _push_unique_text(disc_fams, fam)
+        for sup in san_v.suppressions:
+            for fam in sup.families:
+                sup_fns.push(pf.name)
+                sup_fams.push(fam)
+                sup_reasons.push(sup.reason)
+        for skp in sk_v.profiles:
+            disc_sklee = _push_unique_text(disc_sklee, skp.profile_ref)
+
+    var eff_selected: [text] = cfg.selected_functions
+    if cfg.discover_tags and disc_fns.len() > 0:
+        for dfn in disc_fns:
+            eff_selected = _push_unique_text(eff_selected, dfn)
+
+    var eff_fams: [text] = cfg.family_names
+    if cfg.discover_tags or eff_fams.len() == 0:
+        for dfam in disc_fams:
+            eff_fams = _push_unique_text(eff_fams, dfam)
+    if eff_fams.len() == 0:
+        eff_fams = ["address", "undefined", "memory"]
+
+    var hir_low: HirLowering = hirlowering_for_module("", ModuleSurfacesByName.empty())
+    val hir_mod: HirModule = hir_low.lower_parser_module_unstub(parsed, true)
+    if hir_low.errors.len() > 0:
+        var h_errs: [text] = []
+        for he_ in hir_low.errors:
+            val he: LoweringError = he_
+            h_errs.push(he.message)
+        var bad_hir = _empty_source_run_result(engine)
+        bad_hir.compile_error = h_errs.join("; ")
+        bad_hir.discovered_functions = disc_fns
+        bad_hir.discovered_families = disc_fams
+        bad_hir.discovered_sklee_profiles = disc_sklee
+        return bad_hir
+
+    val wid_opt: text? = if cfg.witness_id != "": Some(cfg.witness_id) else: None
+
+    if engine == "hir":
+        val sess: SpyHirInterpSessionV1 = spy_hir_session_from_family_names_v1(
+            cfg.run_id,
+            cfg.activation_epoch,
+            "",
+            eff_selected,
+            eff_fams,
+            cfg.pre_attach_unknown,
+            cfg.stop_before_effect,
+            cfg.max_findings,
+            wid_opt
+        )
+        var si: i64 = 0
+        while si < sup_fns.len():
+            spy_hir_add_suppression_v1(sess, sup_fns[si], sup_fams[si], sup_reasons[si])
+            si = si + 1
+        val backend = InterpreterBackendImpl.with_spy_session_v1(sess, [])
+        val exec_res = backend.interpret_hir_entry_fn_v1(hir_mod, entry_name, cfg.int_args)
+        var run_err = ""
+        var has_ret = false
+        var ret_i: i64 = 0
+        var run_ok = true
+        match exec_res:
+            case Ok(v):
+                match v:
+                    case Value.Int(iv):
+                        has_ret = true
+                        ret_i = iv
+                    case Value.Bool(bv):
+                        has_ret = true
+                        ret_i = if bv: 1 else: 0
+                    case _:
+                        pass
+            case Err(be):
+                run_ok = false
+                run_err = be.message
+        return SpySourceRunResultV1(
+            ok: run_ok,
+            engine_used: "hir_interpreter",
+            compile_error: "",
+            runtime_error: run_err,
+            has_return_int: has_ret,
+            return_int: ret_i,
+            finding_count: spy_hir_session_finding_count_v1(sess),
+            dropped_reports: spy_hir_session_dropped_reports_v1(sess),
+            checked_fn_runs: spy_hir_session_checked_run_count_v1(sess),
+            execir_fn_runs: spy_hir_session_unselected_run_count_v1(sess),
+            exercised_sites: spy_hir_session_exercised_sites_v1(sess),
+            suppressed_hits: spy_hir_session_suppressed_hits_v1(sess),
+            discovered_functions: disc_fns,
+            discovered_families: disc_fams,
+            discovered_sklee_profiles: disc_sklee,
+            finding_records: spy_hir_session_export_records_v1(sess)
+        )
+
+    # Default engine: checked MIR interpreter with selective ExecIR routing (closes Todo 1205).
+    val tgt = mir_target_context_from("host", "aarch64", "linux", "cranelift", 1)
+    var mir_low: MirLowering = mir_lowering_for_target(hir_mod.symbols, tgt)
+    val mir_mod: MirModule = mir_low.lower_module_guarded_v1(hir_mod, [], true, None, None, [])
+
+    val plan: SpyInterpPlanSnapshotV1 = spy_interp_plan_from_family_names_v1(
+        cfg.run_id,
+        cfg.activation_epoch,
+        "",
+        eff_selected,
+        eff_fams,
+        cfg.pre_attach_unknown,
+        cfg.stop_before_effect,
+        cfg.max_findings
+    )
+    spy_interp_plan_set_witness_v1(plan, wid_opt)
+    var si: i64 = 0
+    while si < sup_fns.len():
+        spy_interp_add_suppression_v1(plan, sup_fns[si], sup_fams[si], sup_reasons[si])
+        si = si + 1
+
+    var interp = MirInterpreter.create()
+    interp.execir_enabled = cfg.execir_enabled
+    interp.integer_collection_model = true
+    interp.set_spy_plan_v1(Some(plan), mod_name)
+
+    var entry_mir_opt: MirFunction? = None
+    for mf_ in mir_mod.functions.values():
+        val mf: MirFunction = mf_
+        interp.register_function(mf)
+        if mf.name == entry_name or mf.name.ends_with(".{entry_name}"):
+            if entry_mir_opt.is_none():
+                entry_mir_opt = Some(mf)
+
+    if entry_mir_opt.is_none():
+        var no_entry = _empty_source_run_result("mir_interpreter")
+        no_entry.runtime_error = "entry function '{entry_name}' not found in MIR module"
+        no_entry.discovered_functions = disc_fns
+        no_entry.discovered_families = disc_fams
+        no_entry.discovered_sklee_profiles = disc_sklee
+        return no_entry
+
+    val entry_mir: MirFunction = entry_mir_opt.unwrap()
+    val (ret_opt, err_opt) = interp.execute_function_with_args(entry_mir, cfg.int_args)
+    var run_err = ""
+    var run_ok = true
+    if val err = err_opt:
+        run_ok = false
+        run_err = interp.format_error(err)
+    var has_ret = false
+    var ret_i: i64 = 0
+    if val rv = ret_opt:
+        has_ret = true
+        ret_i = rv
+
+    SpySourceRunResultV1(
+        ok: run_ok,
+        engine_used: "mir_interpreter",
+        compile_error: "",
+        runtime_error: run_err,
+        has_return_int: has_ret,
+        return_int: ret_i,
+        finding_count: spy_interp_plan_finding_count_v1(plan),
+        dropped_reports: spy_interp_plan_dropped_reports_v1(plan),
+        checked_fn_runs: spy_interp_plan_checked_run_count_v1(plan),
+        execir_fn_runs: spy_interp_plan_execir_run_count_v1(plan),
+        exercised_sites: spy_interp_plan_exercised_sites_v1(plan),
+        suppressed_hits: spy_interp_plan_suppressed_hits_v1(plan),
+        discovered_functions: disc_fns,
+        discovered_families: disc_fams,
+        discovered_sklee_profiles: disc_sklee,
+        finding_records: spy_interp_plan_export_records_v1(plan)
+    )

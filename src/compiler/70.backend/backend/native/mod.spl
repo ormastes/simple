@@ -30,6 +30,9 @@ use compiler.backend.native.encode_riscv32.{encode_module_rv32, rv32_elf32_heade
 use compiler.backend.native.elf_writer.{elf_writer_x86_64, elf_add_section, new_text_section, write_elf64}
 use compiler.backend.native.native_layout.{reorder_by_layout}
 use compiler.backend.native.native_elf.{emit_elf_x86_64, emit_elf_x86_64_xray, emit_elf_aarch64, emit_elf_aarch64_xray, emit_elf_riscv64}
+use compiler.backend.native.checked_native_pilot_v1.{verify_mach_function_post_regalloc_v1, encode_x86_64_with_origin_map_v1}
+use std.common.rt_base.codegen_contracts_v1.{LinkedNativeModuleMapV1}
+use std.common.rt_base.semantic_origin_v1.{SemanticBuildIdV1}
 use compiler.backend.native.xray_sled_emit.{XraySledPlan, xray_reject_unsupported_native, xray_instrumented_function_names, xray_insert_sleds_aarch64, xray_insert_sleds_x86_64, xray_locate_sleds, xray_locate_sleds_x86_64}
 @when(os = "macos" or feature = "macho"):
 use compiler.backend.native.native_macho.{compile_native_macho_aarch64, compile_native_macho_x86_64, emit_macho_aarch64, emit_macho_x86_64}
@@ -97,6 +100,25 @@ fn emit_x86_64_allocated(module: MirModule, allocated: MachModule) -> [i64]:
     x86_avx512_report_machine_receipts(module, encoded_funcs)
     # Phase 4: Layout Optimization & ELF Emission
     emit_elf_x86_64(encoded_funcs, allocated, module)
+
+# Checked native pilot: runs post-regalloc machine verification and builds an origin map (SPY-11).
+@allow(primitive_api)
+pub fn compile_native_x86_64_checked_pilot_v1(
+    module: MirModule,
+    build_id: SemanticBuildIdV1,
+    module_instance: u64,
+    code_gen: u64,
+    image_base: u64
+) -> Result<([i64], LinkedNativeModuleMapV1), text>:
+    val mach_module = isel_module(module)
+    val allocated = regalloc_module(mach_module)
+    for mf in allocated.functions:
+        val vr = verify_mach_function_post_regalloc_v1(mf)
+        if not vr.ok:
+            return Err(vr.diagnostic)
+    val (encoded_funcs, origin_map) = encode_x86_64_with_origin_map_v1(allocated, build_id, module_instance, code_gen, image_base)
+    val elf_bytes = emit_elf_x86_64(encoded_funcs, allocated, module)
+    Ok((elf_bytes, origin_map))
 
 # Every function the policy marked must carry at least its entry sled; a
 # marked name the selector never produced is a dropped request.

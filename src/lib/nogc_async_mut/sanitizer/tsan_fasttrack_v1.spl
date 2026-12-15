@@ -75,17 +75,32 @@ fn _clock_get(tc: TsanTaskClockV1, owner_task: u64) -> u64:
             return e.clock
     0
 
+fn _clone_clock_entries_v1(entries: [TsanTaskClockEntryV1]) -> [TsanTaskClockEntryV1]:
+    var cloned: [TsanTaskClockEntryV1] = []
+    for e in entries:
+        cloned.push(TsanTaskClockEntryV1(owner_task: e.owner_task, clock: e.clock))
+    cloned
+
+fn _clone_epoch_pairs_v1(pairs: [TsanEpochPairV1]) -> [TsanEpochPairV1]:
+    var cloned: [TsanEpochPairV1] = []
+    for p in pairs:
+        cloned.push(TsanEpochPairV1(task_gen: p.task_gen, clock: p.clock))
+    cloned
+
 fn _clock_set(tc: TsanTaskClockV1, owner_task: u64, val_c: u64) -> TsanTaskClockV1:
-    var updated = tc
-    var i: i64 = 0
-    while i < updated.entries.len():
-        if updated.entries[i].owner_task == owner_task:
-            if val_c > updated.entries[i].clock:
-                updated.entries[i].clock = val_c
-            return updated
-        i = i + 1
-    updated.entries.push(TsanTaskClockEntryV1(owner_task: owner_task, clock: val_c))
-    updated
+    # Build fresh entry array + fresh entry structs so snapshot aliases in compiled/JIT lanes never see in-place updates (Todo 1208).
+    var next_entries: [TsanTaskClockEntryV1] = []
+    var found = false
+    for e in tc.entries:
+        if e.owner_task == owner_task:
+            val next_c = if val_c > e.clock: val_c else: e.clock
+            next_entries.push(TsanTaskClockEntryV1(owner_task: e.owner_task, clock: next_c))
+            found = true
+        else:
+            next_entries.push(TsanTaskClockEntryV1(owner_task: e.owner_task, clock: e.clock))
+    if not found:
+        next_entries.push(TsanTaskClockEntryV1(owner_task: owner_task, clock: val_c))
+    TsanTaskClockV1(task_gen: tc.task_gen, entries: next_entries, local_tick: tc.local_tick)
 
 fn _happens_before(mut eng: TsanFastTrackEngineV1, earlier: TsanEpochPairV1, current_task: u64) -> bool:
     if earlier.task_gen == 0 or earlier.clock == 0:
@@ -106,7 +121,7 @@ pub fn tsan_ft_task_tick_v1(mut eng: TsanFastTrackEngineV1, task_gen: u64) -> u6
 
 pub fn tsan_ft_release_v1(mut eng: TsanFastTrackEngineV1, task_gen: u64, token_id: u64):
     val ci = _ensure_task_clock_idx(eng, task_gen)
-    val snap = eng.clocks[ci].entries
+    val snap = _clone_clock_entries_v1(eng.clocks[ci].entries)
     _ = tsan_ft_task_tick_v1(eng, task_gen)
     var i: i64 = 0
     while i < eng.sync_tokens.len():
@@ -146,7 +161,7 @@ fn _split_cells_for_range(mut eng: TsanFastTrackEngineV1, object_key: u64, start
                 end_off: start_off,
                 write_epoch: cell.write_epoch,
                 read_epoch: cell.read_epoch,
-                shared_readers: cell.shared_readers
+                shared_readers: _clone_epoch_pairs_v1(cell.shared_readers)
             ))
         val mid_start = if cell.start_off > start_off: cell.start_off else: start_off
         val mid_end = if cell.end_off < end_off: cell.end_off else: end_off
@@ -156,7 +171,7 @@ fn _split_cells_for_range(mut eng: TsanFastTrackEngineV1, object_key: u64, start
             end_off: mid_end,
             write_epoch: cell.write_epoch,
             read_epoch: cell.read_epoch,
-            shared_readers: cell.shared_readers
+            shared_readers: _clone_epoch_pairs_v1(cell.shared_readers)
         ))
         if cell.end_off > end_off:
             next_cells.push(TsanByteRunCellV1(
@@ -165,7 +180,7 @@ fn _split_cells_for_range(mut eng: TsanFastTrackEngineV1, object_key: u64, start
                 end_off: cell.end_off,
                 write_epoch: cell.write_epoch,
                 read_epoch: cell.read_epoch,
-                shared_readers: cell.shared_readers
+                shared_readers: _clone_epoch_pairs_v1(cell.shared_readers)
             ))
     if not existing_any:
         val zero_ep = TsanEpochPairV1(task_gen: 0, clock: 0)
@@ -238,7 +253,7 @@ pub fn tsan_ft_check_access_v1(
                         end_off: cell.end_off,
                         write_epoch: cell.write_epoch,
                         read_epoch: cur_ep,
-                        shared_readers: cell.shared_readers
+                        shared_readers: _clone_epoch_pairs_v1(cell.shared_readers)
                     )
                 else:
                     # Upgrade read_epoch -> shared_readers (S27).
