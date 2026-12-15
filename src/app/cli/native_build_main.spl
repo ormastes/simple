@@ -20,7 +20,7 @@ use app.io.native_build_cache_admission.{native_build_cache_invocation_cwd_v1,
     native_build_cache_admit_at_v1, native_build_cache_admission_apply_v1,
     native_build_cache_admission_restore_v1}
 use app.cli.native_build_env_restore_v1.{native_build_env_saved_v1, native_build_env_restore_v1}
-use app.io.process_ops.{process_run_timeout, process_run_timeout_live, process_spawn_async, process_wait, process_kill}
+use app.io.process_ops.{process_run_timeout, process_run_timeout_live, process_spawn_async, process_wait, process_kill, process_bounded_timed_out}
 use app.io.process_ops.{PROCESS_PARENT_DEATH_UNSUPPORTED, process_arm_parent_death_kill, process_exists}
 use app.io.cli_ops.{_cli_self_exe_via_pid_query, cli_kernel_executable_path}
 use std.common.fs.host_path.{host_is_windows_host}
@@ -3930,7 +3930,7 @@ pub fn native_build_authority_request_v1(args: [text], internal_worker: bool) ->
 pub fn native_build_relaunch_past_ice_crashes(worker_bin: text, relaunch_args: [text], timeout_ms: i64, retries_left: i64, stdout: text, stderr: text, code_raw: i32) -> (text, text, i32):
     val worker_status = native_build_normalize_exit_code(code_raw as i64)
     if not ice_crash_retry_allowed(worker_status, native_build_posix_signal(worker_status),
-            stderr.contains("[TIMEOUT:"), retries_left):
+            native_build_worker_timed_out_v1(worker_status, stderr), retries_left):
         return (stdout, stderr, code_raw)
     # A runtime NAMED TRAP is a producer capability gap: every module that
     # reaches the trapped entrypoint dies the same way, so stepping past the
@@ -4844,6 +4844,17 @@ pub fn native_build_dll_init_recovery_lines_v1(output_path: text) -> [text]:
         "    sh scripts/bootstrap/build-phase3-phase4.shs --phase=p3 --compile-mode=file\n"
     ]
 
+# reason: internal CLI worker-exit classifier over raw exit code + stderr, exported for unit specs
+@allow(primitive_api)
+pub fn native_build_worker_timed_out_v1(code: i64, stderr: text) -> bool:
+    """A -1 worker exit is a deadline kill iff stderr carries a runtime timeout
+    marker: the C runtime's `[TIMEOUT:` or the Rust runtime's trailing
+    `\nTIMEOUT\n` (process_bounded_timed_out). Checking only `[TIMEOUT:` made a
+    14400 s Stage-2 hir worker deadline read as "exited abnormally" (2026-12-16)."""
+    if code != -1:
+        return false
+    stderr.contains("[TIMEOUT:") or process_bounded_timed_out(code, stderr)
+
 pub fn native_build_worker_failure_lines_v1(code: i64, stderr: text, simple_bin: text, timeout_secs: i64) -> [text]:
     """Tail diagnostic lines for a failed (non-zero) worker, by exit-status class."""
     native_build_worker_failure_lines_for_output_v1(code, stderr, simple_bin, timeout_secs, "")
@@ -4891,7 +4902,7 @@ pub fn native_build_worker_failure_lines_for_output_v1(code: i64, stderr: text, 
             lines.push("  A SIGSEGV/SIGABRT is a crash in the compiler itself; take a backtrace from the core (see /var/crash).\n")
         elif signo == 9 or signo == 15:
             lines.push("  hint: check for an out-of-memory reaper (earlyoom/systemd-oomd: 'journalctl -t earlyoom').\n")
-    elif code == -1 and not stderr.contains("[TIMEOUT:"):
+    elif code == -1 and not native_build_worker_timed_out_v1(code, stderr):
         # -1 without the wrapper's [TIMEOUT:] marker is NOT a timeout: the
         # wrapper died by a signal (status.code() is None) or the wait
         # itself failed. Say so instead of blaming --timeout (run6, 2026-08-21:
