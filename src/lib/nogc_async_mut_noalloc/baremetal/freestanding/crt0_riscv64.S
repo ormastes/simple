@@ -36,6 +36,14 @@ bm_store8:
     sb a1, 0(a0)
     ret
 
+    .globl rt_mmio_write8
+rt_mmio_write8:
+    beqz a0, 2f
+    sb a1, 0(a0)
+    ret
+2:  mv a0, a1
+    j bm_putc
+
     .globl bm_halt
 bm_halt:
     csrci sstatus, 2
