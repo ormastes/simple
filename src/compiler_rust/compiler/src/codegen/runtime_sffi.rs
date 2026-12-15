@@ -343,6 +343,9 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_atomic_bool_store", &[I64, I8], &[]),
     RuntimeFuncSpec::new("rt_atomic_bool_swap", &[I64, I8], &[I8]),
     RuntimeFuncSpec::new("rt_atomic_bool_compare_exchange", &[I64, I8, I8], &[I8]),
+    RuntimeFuncSpec::new("rt_atomic_bool_fetch_and", &[I64, I8], &[I8]),
+    RuntimeFuncSpec::new("rt_atomic_bool_fetch_or", &[I64, I8], &[I8]),
+    RuntimeFuncSpec::new("rt_atomic_bool_fetch_not", &[I64], &[I8]),
     RuntimeFuncSpec::new("rt_atomic_bool_free", &[I64], &[]),
     RuntimeFuncSpec::new("rt_atomic_int_new", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_atomic_int_load", &[I64], &[I64]),
@@ -522,6 +525,16 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     // linked into the process image (runtime/src/value/collections.rs); this
     // just declares its signature for JIT/AOT call codegen.
     RuntimeFuncSpec::new("rt_array_copy", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_array_new_with_cap", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_array_concat", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_array_take", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_array_sorted", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_array_sum", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_array_min", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_array_max", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_array_enumerate", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_array_all_truthy", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_array_any_truthy", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_len", &[I64], &[I64]), // Generic length for any collection
     // =========================================================================
     // Tuple operations
@@ -539,6 +552,8 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_dict_len", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_dict_clear", &[I64], &[I8]),
     RuntimeFuncSpec::new("rt_dict_keys", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_dict_entries", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_for_iterable", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_dict_values", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_dict_scope_read_bound_v1", &[], &[I64]),
     RuntimeFuncSpec::new("rt_dict_scope_read_owner_v1", &[I64, I64], &[I64]),
@@ -977,6 +992,10 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_volatile_read_u16", &[I64], &[I16]), // uint16_t
     RuntimeFuncSpec::new("rt_volatile_read_u32", &[I64], &[I32]), // uint32_t
     RuntimeFuncSpec::new("rt_volatile_read_u64", &[I64], &[I64]), // uint64_t
+    RuntimeFuncSpec::new("rt_volatile_write_u8", &[I64, I64], &[]),
+    RuntimeFuncSpec::new("rt_volatile_write_u16", &[I64, I64], &[]),
+    RuntimeFuncSpec::new("rt_volatile_write_u32", &[I64, I64], &[]),
+    RuntimeFuncSpec::new("rt_volatile_write_u64", &[I64, I64], &[]),
     RuntimeFuncSpec::new("rt_mmio_write_u32", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_arm_virtio_blk_mmio_read_u32", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_arm_virtio_blk_mmio_read_u64", &[I64], &[I64]),
@@ -1149,6 +1168,12 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_thread_is_done", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_thread_id", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_thread_free", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_thread_local_new", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_thread_local_get", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_thread_local_set", &[I64, I64], &[]),
+    RuntimeFuncSpec::new("rt_thread_local_get_i64", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_thread_local_set_i64", &[I64, I64], &[]),
+    RuntimeFuncSpec::new("rt_thread_local_free", &[I64], &[]),
     RuntimeFuncSpec::new("rt_pool_submit", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_pool_join", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_pool_is_done", &[I64], &[I64]),
@@ -1532,6 +1557,12 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
         &[I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64],
         &[I64],
     ),
+    RuntimeFuncSpec::new("rt_metal_buffer_upload_raw", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_metal_buffer_download_raw", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_metal_compile_shader_raw", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_metal_load_library_raw", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_metal_create_compute_pipeline_raw", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_metal_set_bytes_raw", &[I64, I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new(
         "rt_directx_execute_readback_checked",
         &[I64, I64, I64, I64, I64, I64],
@@ -1622,6 +1653,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_io_tcp_set_read_timeout", &[I64, I64], &[I8]),
     RuntimeFuncSpec::new("rt_io_tcp_set_write_timeout", &[I64, I64], &[I8]),
     RuntimeFuncSpec::new("rt_io_tcp_shutdown", &[I64, I64], &[I8]),
+    RuntimeFuncSpec::new("rt_io_tcp_probe_peer", &[I64], &[I64]),
     // rt_event_loop_create() -> epfd: i64
     RuntimeFuncSpec::new("rt_event_loop_create", &[], &[I64]),
     // rt_event_loop_register(epfd: i64, fd: i64, interest: i64, token: i64, edge: i64) -> ok: i64
@@ -2851,6 +2883,11 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     // array parameters are tagged RuntimeValues (I64), `bool` is I8, raw pointers are I64.
     RuntimeFuncSpec::new("rt_debug_exit_success", &[], &[]),
     RuntimeFuncSpec::new("rt_fd_stat_snapshot_v1", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_fd_pread", &[I32, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_fd_pwrite", &[I32, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_madvise", &[I64, I64, I64], &[I8]),
+    RuntimeFuncSpec::new("rt_msync", &[I64, I64], &[I8]),
+    RuntimeFuncSpec::new("rt_file_exists_str", &[I64], &[I8]),
     RuntimeFuncSpec::new("rt_file_mode", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_file_modified", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_file_modified_time", &[I64], &[I64]),
@@ -2865,6 +2902,9 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_io_file_write_all", &[I64, I64, I64], &[I8]),
     RuntimeFuncSpec::new("rt_par_atomic_i64_is_lock_free", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_par_atomic_load_i64", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_par_atomic_add_i64", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_par_atomic_xchg_i64", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_par_atomic_cmpxchg_i64", &[I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_path_extension", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_path_filename", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_print_err", &[I64], &[]),
@@ -2887,8 +2927,23 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_pty_resize", &[I64, I32, I32], &[I8]),
     RuntimeFuncSpec::new("rt_pty_write", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_pty_write_bytes_v1", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_pty_open", &[I32, I32], &[I32]),
+    RuntimeFuncSpec::new("rt_pty_spawn", &[I32, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_random_hex", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_random_randint", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_random_uniform", &[F64, F64], &[F64]),
+    RuntimeFuncSpec::new("rt_dns_lookup", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_interp_cstr", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_string_parse_int", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_text_to_bytes", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_pbkdf2_hmac_sha512", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_serial_open", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_serial_close", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_serial_read", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_serial_write", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_serial_set_timeout", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_serial_flush", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_serial_relay", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_shell_exec", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_stdin_read", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_stdin_read_all", &[], &[I64]),
@@ -4055,6 +4110,85 @@ mod tests {
             assert_eq!(spec.params, params, "{name}");
             assert_eq!(spec.returns, returns, "{name}");
             assert_eq!(spec.tier(), RuntimeFuncTier::Core, "{name}");
+        }
+    }
+
+    #[test]
+    fn wave2_reconciled_3way_runtime_abis_are_registered_exactly() {
+        use RuntimeFuncTier::*;
+        let cases: &[(&str, &[types::Type], &[types::Type], RuntimeFuncTier)] = &[
+            // Thread-local handles (6)
+            ("rt_thread_local_new", &[], &[I64], Async),
+            ("rt_thread_local_get", &[I64], &[I64], Async),
+            ("rt_thread_local_set", &[I64, I64], &[], Async),
+            ("rt_thread_local_get_i64", &[I64], &[I64], Async),
+            ("rt_thread_local_set_i64", &[I64, I64], &[], Async),
+            ("rt_thread_local_free", &[I64], &[], Async),
+            // Volatile MMIO writes (4)
+            ("rt_volatile_write_u8", &[I64, I64], &[], Core),
+            ("rt_volatile_write_u16", &[I64, I64], &[], Core),
+            ("rt_volatile_write_u32", &[I64, I64], &[], Core),
+            ("rt_volatile_write_u64", &[I64, I64], &[], Core),
+            // Atomic bool RMW & parallel i64 atomics (6)
+            ("rt_atomic_bool_fetch_and", &[I64, I8], &[I8], Core),
+            ("rt_atomic_bool_fetch_or", &[I64, I8], &[I8], Core),
+            ("rt_atomic_bool_fetch_not", &[I64], &[I8], Core),
+            ("rt_par_atomic_add_i64", &[I64, I64], &[I64], Ext),
+            ("rt_par_atomic_xchg_i64", &[I64, I64], &[I64], Ext),
+            ("rt_par_atomic_cmpxchg_i64", &[I64, I64, I64], &[I64], Ext),
+            // Serial port I/O (7)
+            ("rt_serial_open", &[I64, I64], &[I64], Core),
+            ("rt_serial_close", &[I64], &[I64], Core),
+            ("rt_serial_read", &[I64, I64], &[I64], Core),
+            ("rt_serial_write", &[I64, I64], &[I64], Core),
+            ("rt_serial_set_timeout", &[I64, I64], &[I64], Core),
+            ("rt_serial_flush", &[I64], &[I64], Core),
+            ("rt_serial_relay", &[I64], &[I64], Core),
+            // FD, mmap, PTY, TCP probe, file exists, DNS (9)
+            ("rt_madvise", &[I64, I64, I64], &[I8], Core),
+            ("rt_msync", &[I64, I64], &[I8], Core),
+            ("rt_fd_pread", &[I32, I64, I64, I64], &[I64], Core),
+            ("rt_fd_pwrite", &[I32, I64, I64, I64], &[I64], Core),
+            ("rt_pty_open", &[I32, I32], &[I32], Core),
+            ("rt_pty_spawn", &[I32, I64], &[I64], Core),
+            ("rt_io_tcp_probe_peer", &[I64], &[I64], Sys),
+            ("rt_file_exists_str", &[I64], &[I8], Sys),
+            ("rt_dns_lookup", &[I64], &[I64], Core),
+            // Core array, dict, string, crypto (17)
+            ("rt_array_new_with_cap", &[I64], &[I64], Alloc),
+            ("rt_array_concat", &[I64, I64], &[I64], Alloc),
+            ("rt_array_take", &[I64, I64], &[I64], Alloc),
+            ("rt_array_sorted", &[I64], &[I64], Alloc),
+            ("rt_array_sum", &[I64], &[I64], Alloc),
+            ("rt_array_min", &[I64], &[I64], Alloc),
+            ("rt_array_max", &[I64], &[I64], Alloc),
+            ("rt_array_enumerate", &[I64], &[I64], Alloc),
+            ("rt_array_all_truthy", &[I64], &[I64], Alloc),
+            ("rt_array_any_truthy", &[I64], &[I64], Alloc),
+            ("rt_dict_entries", &[I64], &[I64], Alloc),
+            ("rt_for_iterable", &[I64], &[I64], Core),
+            ("rt_interp_cstr", &[I64], &[I64], Sys),
+            ("rt_string_parse_int", &[I64], &[I64], Alloc),
+            ("rt_text_to_bytes", &[I64], &[I64], Core),
+            ("rt_random_hex", &[I64], &[I64], Core),
+            ("rt_pbkdf2_hmac_sha512", &[I64, I64, I64, I64], &[I64], Core),
+            // Metal raw GPU ops (6)
+            ("rt_metal_buffer_upload_raw", &[I64, I64, I64], &[I64], Ext),
+            ("rt_metal_buffer_download_raw", &[I64, I64, I64], &[I64], Ext),
+            ("rt_metal_compile_shader_raw", &[I64, I64, I64], &[I64], Ext),
+            ("rt_metal_load_library_raw", &[I64, I64, I64], &[I64], Ext),
+            ("rt_metal_create_compute_pipeline_raw", &[I64, I64, I64, I64], &[I64], Ext),
+            ("rt_metal_set_bytes_raw", &[I64, I64, I64, I64], &[I64], Ext),
+        ];
+        assert_eq!(cases.len(), 55);
+        for &(name, params, returns, expected_tier) in cases {
+            assert!(simple_common::RUNTIME_SYMBOL_NAMES.contains(&name), "{name}");
+            let mut entries = RUNTIME_FUNCS.iter().filter(|spec| spec.name == name);
+            let spec = entries.next().unwrap_or_else(|| panic!("missing {name}"));
+            assert!(entries.next().is_none(), "duplicate {name}");
+            assert_eq!(spec.params, params, "{name}");
+            assert_eq!(spec.returns, returns, "{name}");
+            assert_eq!(spec.tier(), expected_tier, "{name}");
         }
     }
 }

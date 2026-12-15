@@ -31,5 +31,12 @@ See the sffi_v2_hardening feature note (#10182; #10345 merged).
 - Runtime contract reconciliation (TODO 1446): verify 3-way ABI parity
   (`src/runtime/` C headers/impl == `src/compiler_rust/compiler/src/codegen/runtime_sffi.rs`
   `RuntimeFuncSpec` == pure-Simple `src/runtime/simple_core/` / `src/lib/` externs) before
-  registering specs, and run `sh scripts/audit/runtime-symbol-contract-coverage.shs` +
+  registering specs, skip any ambiguous or mismatched signatures (`rt_simd_*`,
+  `rt_unix_socket_*`, `rt_mkdir_p`, `rt_event_loop_close`/`deregister`, `rt_file_read_text_at`,
+  `rt_memset`, `rt_stdout_flush`/`rt_stderr_flush`, `rt_log_is_enabled`,
+  `rt_set_args`/`rt_get_argc`/`sys_get_args`) until their ABIs converge, and run
+  `sh scripts/audit/runtime-symbol-contract-coverage.shs` +
   `cargo test -p simple-compiler --lib codegen::runtime_sffi::tests`.
+  Wave 2 reconciled 55 3-way verified contracts across thread-local, volatile MMIO writes,
+  atomic bool RMW & parallel i64 atomics, serial I/O, fd/mmap/PTY/TCP/DNS/file-exists,
+  core array/dict/string/crypto, and Metal raw GPU ops (uncontracted pool 638 -> 583).
