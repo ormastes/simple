@@ -2,9 +2,9 @@
 
 - **Id:** native_module_name_collision_app_package_registry_auth_2026-12-16
 - **Severity:** P2
-- **Status:** open — owner decision needed (which tree owns the package registry API)
+- **Status:** fixed 2026-12-16 — dotted tree kept (Fable ruling), nested twin deleted
 - **Branch:** release/1.0.0 at `0ba59107f31`
-- **Repro:** `test/01_unit/compiler/driver/native_module_name_collision_spec.spl` (4/4 green, pins the collision check) and `test/01_unit/compiler/driver/package_registry_single_owner_spec.spl` (2/2 red, `@tag:in-development`, the real-tree owner invariant)
+- **Repro / guard:** `test/01_unit/compiler/driver/package_registry_single_owner_spec.spl` (0/2 before, 2/2 after) and `test/01_unit/compiler/driver/native_module_name_collision_spec.spl` (4/4, pins the collision check)
 
 ## Symptom
 
@@ -36,7 +36,7 @@ History:
   nested tree (`save_token_to`, `resolve_credentials_from`, public
   `latest_version`/`clear_cache`, `sha256_hex_digest`, ...).
 
-## Which file an import binds to today
+## Which file an import bound to before the fix
 
 Both resolvers probe `app/package/registry/<leaf>.spl` before the dotted
 rewrite, so the effective module set is a per-leaf UNION:
@@ -52,7 +52,7 @@ which the nested `signing.spl` it binds to does not define. The existing
 `driver_source_loading_spec` assertion that `app.package.registry.signing`
 resolves to the dotted tree is stale for the same reason.
 
-## The API is split per file
+## The API was split per file
 
 | leaf | only in nested `package/registry/` | only in dotted `package.registry/` |
 |---|---|---|
@@ -79,34 +79,63 @@ module, the renamed file becomes unreachable, and its own sibling imports
 mangling (`module_logical_name_from_path`, `00.common/module_path_naming.spl`)
 was left untouched, so no module name, symbol, or cache key changes.
 
-## Fix (owner decision)
+## Fix (applied 2026-12-16)
 
-Merge the two trees into one owner and delete the other. Either:
-1. **Dotted tree canonical** (matches the 2026-07-24 decision and the
-   dotted-directory spec): port the nested-only API and hardened credential
-   write into `package.registry/`, choose one `config` index layout and one
-   `types` shape, delete `package/registry/`.
-2. **Nested tree canonical**: move `verify.spl` and the dotted `signing`/`trust`
-   implementation into `package/registry/`, delete `package.registry/`, and
-   repoint `dotted_package_dir_resolution_spec` at another dotted directory.
+Fable ruled that `src/app/package.registry/` survives. The nested copy's newer
+behaviour was merged into it and `src/app/package/registry/` (7 files) was
+deleted; `src/app/package/mobile_cli.spl` stays.
 
-The `config` URL layout must match the registry server
-(`src/os/apps/registry/registry_server.spl`) either way.
+- `auth.spl`: nested body (`save_token`, `save_token_to`,
+  `resolve_credentials_from`, no-follow regular-file read, atomic 0600 write,
+  token validation). `save_credentials` / `parse_token_from_sdn` dropped (no
+  callers; `test/01_unit/app/package/index_spec.spl` uses a local copy).
+- `index.spl`: dotted fetch/parse kept; nested SemVer `latest_version`
+  (stable beats prerelease, `1.10.0` > `1.2.0`) and no-follow `clear_cache`
+  replace the last-wins loop and `rm -rf`.
+- `signing.spl`: `sha256_hex_digest`, `verify_sha256_digest` added;
+  `pkg_hex_*` kept.
+- `config.spl`: dotted sparse layout kept (`/index/aa/bb/name.sdn`,
+  `/index/_listing.sdn`); paths are `~`-relative as in the nested copy, expanded
+  by the new `expand_home_path` (used by auth, index fetch and clear_cache).
+- `types.spl`: stays `struct` with `VersionEntry.signature` /
+  `signer_fingerprint` (`text?`) and `PublishResult.checksum`; no caller mutates
+  a field; a 5-field `VersionEntry(...)` still constructs (`signature` is None).
+- `pub` added to every non-underscore top-level declaration in the dotted
+  tree.
+- Callers: `src/app/search/main.spl` passes `limit`; `stream_archive_spec` uses
+  `pkg_hex_to_bytes` and `std.common.crypto.types.bytes_to_hex`;
+  `august_audit_batch2_restorations_spec` imports `bytes_to_hex` from the same
+  place.
+- `scripts/check/use_target_resolves_baseline.txt`: registry rows only
+  (-50 census rows that no longer occur, +4 for the two new specs). No enforced
+  (MODULE_MISSING / MEMBER_MISSING) row changed.
 
-## Verification
+No compiler change: module names, symbols and cache keys are unchanged.
 
-- Red today (seed `bin/simple`, worktree `src/compiler`, 2026-12-16):
-  `package_registry_single_owner_spec` 0/2 (auth binds `src/app/package/registry`,
-  verify binds `src/app/package.registry`; collision message on the real tree).
-  `native_module_name_collision_spec` 4/4 (collision check behaves as intended).
-  Existing `driver_source_loading_spec` is 6/10 at the release tip; one of the
-  four failures is this bug: `expected src/app/package/registry/signing.spl to
-  equal src/app/package.registry/signing.spl`. Green is expected after the
-  merge, with no compiler change.
-- After the merge, re-run `driver_source_loading_spec` and a native-build with
-  `--source src/app` to confirm the collision is gone end to end.
+## Verification (seed `bin/simple`, worktree `src/compiler`, 2026-12-16)
 
-Related, still open: hyphen/underscore directory twins still exist under
-`src/app/llm_caret/claude_full/components/agents/` (`new-agent-creation` and
-`new_agent_creation`, plus `wizard-steps`; noted in the 2026-07-24 record), which can keep a
-whole-`src/app` native-build red for an unrelated reason.
+- Before (at `e3f386e71a5`): `package_registry_single_owner_spec` 0/2
+  (`expected src/app/package/registry to equal src/app/package.registry`;
+  collision message on the real tree); `driver_source_loading_spec` 6/10 with
+  `expected src/app/package/registry/signing.spl to equal src/app/package.registry/signing.spl`.
+- After: `package_registry_single_owner_spec` 2/2, `native_module_name_collision_spec` 4/4,
+  `durable_store_spec` 6/6, `stream_archive_spec` 6/6,
+  `august_audit_batch2_restorations_spec` 13/13, `info_1_complete_spec` 2/2,
+  `package_cli_spec` 3/3, `search_limit_guard_spec` 1/1,
+  `search_limit_numeric_guard_spec` 1/1, `dotted_package_dir_resolution_spec` 2/2,
+  `dotted_package_dir_convention_prevention_spec` 3/3,
+  `driver_source_loading_spec` 7/10. Its signing case is green. The 3 remaining
+  failures were already red before this change and are unrelated (native-entry
+  filtering, memory-family lib root).
+- `test/03_system/feature/app/publish_spec.spl` 6/10, unrelated and pre-existing:
+  `app.publish.main` no longer defines `parse_manifest`, and the spec shells out to
+  `$REPO/bin/simple`, which a worktree does not have (exit 127).
+- Seed: `use app.package.registry.verify.{verify_checksum}` now resolves and
+  runs (was E1034).
+- Still needed: a native-build with `--source src/app` (Stage 2 compiler) to
+  confirm the source-loading collision is gone end to end.
+
+Filed from this work (not fixed here):
+`registry_server_flat_index_matches_no_client_layout_2026-12-16.md`,
+`seed_driver_dotted_dir_fallback_disagree_2026-12-16.md`,
+`llm_caret_new_agent_creation_hyphen_underscore_split_2026-12-16.md`.
