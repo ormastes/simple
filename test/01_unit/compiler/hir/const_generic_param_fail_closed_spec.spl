@@ -1,0 +1,89 @@
+# Prevention spec for Bug: pure_parser_const_generic_params_no_hir_typecheck_2026_12_11
+# Verifies HirLowering rejects const generic parameters fail-closed across all
+# declaration kinds rather than erasing `const N: usize` to an ordinary type param.
+# @req REQ-SSPEC-COMPILER
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module_checked_reference_v1}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+
+fn lower_errors_for_const_generic_probe(source: text, path: text, mod_name: text) -> [text]:
+    val parsed = parse_and_build_module_checked_reference_v1(source, path).unwrap()
+    val surfaces = module_surfaces_from_modules(
+        {mod_name: parsed},
+        [SourceFile(path: path, content: source, module_name: mod_name)]
+    ).unwrap()
+    var lowering = hirlowering_for_module(path, surfaces)
+    lowering.begin_module(path)
+    val _hir = lowering.lower_module(parsed)
+    var messages: [text] = []
+    for err in lowering.errors:
+        messages.push(err.message)
+    messages
+
+fn messages_contain_text(messages: [text], needle: text) -> bool:
+    for msg in messages:
+        if msg.contains(needle):
+            return true
+    false
+
+describe "HIR fail-closed rejection for const generic parameters":
+    it "rejects const generic params on free functions":
+        step("Lower fn bad<const N: usize>() -> i64 and inspect HIR diagnostics")
+        val errs = lower_errors_for_const_generic_probe(
+            "fn bad<const N: usize>() -> i64:\n    0\n",
+            "pkg/const_fn.spl",
+            "pkg.const_fn"
+        )
+        expect(errs.len()).to_be_greater_than(0)
+        expect(messages_contain_text(errs, "const generic parameters are not supported: `const N`")).to_equal(true)
+
+    it "rejects const generic params on structs classes traits and impls":
+        step("Lower struct, class, trait, and impl headers carrying const N: usize")
+        val struct_errs = lower_errors_for_const_generic_probe(
+            "struct FixedBuf<const N: usize>:\n    tag: i64\n",
+            "pkg/const_struct.spl",
+            "pkg.const_struct"
+        )
+        val class_errs = lower_errors_for_const_generic_probe(
+            "class RingBox<const K: i64>:\n    tag: i64\n",
+            "pkg/const_class.spl",
+            "pkg.const_class"
+        )
+        val trait_errs = lower_errors_for_const_generic_probe(
+            "trait ArrayLike<const M: usize>:\n    fn cap() -> i64\n",
+            "pkg/const_trait.spl",
+            "pkg.const_trait"
+        )
+        val impl_errs = lower_errors_for_const_generic_probe(
+            "struct Target:\n    x: i64\nimpl<const P: usize> Target:\n    fn id() -> i64:\n        0\n",
+            "pkg/const_impl.spl",
+            "pkg.const_impl"
+        )
+        expect(messages_contain_text(struct_errs, "const generic parameters are not supported: `const N`")).to_equal(true)
+        expect(messages_contain_text(class_errs, "const generic parameters are not supported: `const K`")).to_equal(true)
+        expect(messages_contain_text(trait_errs, "const generic parameters are not supported: `const M`")).to_equal(true)
+        expect(messages_contain_text(impl_errs, "const generic parameters are not supported: `const P`")).to_equal(true)
+
+    it "rejects const generic params on type aliases":
+        step("Lower generic type alias carrying const N: usize")
+        val errs = lower_errors_for_const_generic_probe(
+            "type ConstRow<const N: usize> = i64\n",
+            "pkg/const_alias.spl",
+            "pkg.const_alias"
+        )
+        expect(errs.len()).to_be_greater_than(0)
+        expect(messages_contain_text(errs, "const generic parameters are not supported: `const N`")).to_equal(true)
+
+    it "still lowers ordinary type parameters without false positives":
+        step("Lower a clean generic struct Pair<T> and check zero const-generic errors")
+        val errs = lower_errors_for_const_generic_probe(
+            "struct Pair<T>:\n    first: T\n",
+            "pkg/ok_generic.spl",
+            "pkg.ok_generic"
+        )
+        expect(errs.len()).to_equal(0)

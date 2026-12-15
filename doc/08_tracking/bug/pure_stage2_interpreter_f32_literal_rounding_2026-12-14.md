@@ -1,5 +1,7 @@
 # Retained Stage 2 interpreter preserves excess precision in an f32 literal
 
+- Status: open
+
 Save this standalone program as `f32-rounding.spl` and run it with the pure Stage 2 compiler's default `run` command.
 
 ```simple
