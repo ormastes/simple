@@ -65,3 +65,19 @@ the name and remains open under this ruling.
 ## Fix (2026-12-15, `work/selfhost-receiver-diag-20261215`)
 
 fixed in self-hosted source on work/selfhost-receiver-diag-20261215 (stacked on free-me-copyback 697c4e035fc): interpreter_calls.spl interp_copyout_struct_receiver and interp_fn_has_copyout_param select param 0 of a free non-static me by position (methods keep the self/me name test - HIR always puts their receiver at params[0]); MIR function_lowering.spl is_me_receiver, returned_struct_free_v1.spl site_j_keeps_struct_entry_copy_v1 and rsf_bind_param_sid_v1 likewise. Spec interpreter_free_me_receiver_positional_hir_spec red (2 of 3) -> green on the seed; native/direct spec interpreter_free_me_receiver_positional_direct_spec needs a Stage 2 SIMPLE_BIN.
+
+## `@tag:in-development` on the direct spec (red transcript, 2026-12-15)
+
+`test/01_unit/compiler/backend/interpreter_free_me_receiver_positional_direct_spec.spl` is red on
+the binary that runs it today, the deployed seed (`bin/local/simple`, its Ruling A fix not yet
+redeployed):
+
+```
+✗ writes back a receiver named w
+    expected 0 to equal 3
+✗ writes back through an indexed place once
+    expected 0 to equal 5
+SPEC FILE VERDICT: ...positional_direct_spec.spl outcome=ERROR declared>=3 executed=3 passed=1 failed=2
+```
+
+It goes green once the seed is redeployed; under a Stage 2 `SIMPLE_BIN` it tests the self-hosted engine.

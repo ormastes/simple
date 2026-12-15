@@ -2,32 +2,37 @@
 # @cover src/compiler/20.hir/hir_lowering/_Items/declaration_lowering.spl
 """
 A field of the immutable receiver of a plain `fn` method passed as the receiver
-of a free `me` function is a write-back place the caller cannot write: the
-callee's receiver stores were silently dropped (interpreter) or landed in the
-caller's immutable `self` (native). It is a compile error.
+of a free `me` function: the callee's writes stay in the method's local copy of
+`self` and never reach the caller. Fable ruling 2026-12-15 (option B): a
+W_RECEIVER_COPY_WRITE warning, not an error. An element of a `self` array
+field is shared storage, so it is not warned.
 doc/08_tracking/bug/immutable_receiver_field_passed_to_me_param_no_diagnostic_2026-12-15.md
 """
 use std.spec.*
 use compiler.common.config.Logger
 use compiler.frontend.frontend.parse_full_frontend
-use compiler.hir.hir_lowering.types.{HirLowering, LoweringError}
+use compiler.hir.hir_lowering.types.{HirLowering, LoweringError, LoweringErrorKind}
 use compiler.hir.hir_lowering.items.*
 
-fn count_receiver_errors(errors: [LoweringError]) -> i64:
-    var n = 0
+# "<receiver-copy warnings>/<errors>": a warning is a Recovered diagnostic; any
+# non-Recovered entry is an error and must stay zero.
+fn receiver_diagnostics(errors: [LoweringError]) -> text:
+    var warnings = 0
+    var hard = 0
     for e in errors:
-        if e.message.starts_with("E_IMMUTABLE_WRITE") and e.message.contains("immutable receiver"):
-            n = n + 1
-    n
+        if e.kind == LoweringErrorKind.Recovered:
+            if e.message.starts_with("W_RECEIVER_COPY_WRITE"):
+                warnings = warnings + 1
+        else:
+            hard = hard + 1
+    warnings.to_text() + "/" + hard.to_text()
 
-# "<receiver errors>/<all lowering errors>", so an unrelated lowering error
-# (for example a receiver keyed on its name somewhere else) also fails.
 fn lower_receiver_source(src: text, name: text) -> text:
     val path = "testdata/" + name + ".spl"
     val parsed = parse_full_frontend(src, path, name, Logger(level: 0))
     var hir_lowering = HirLowering.with_filename(path)
     val _hir = hir_lowering.lower_module(parsed)
-    count_receiver_errors(hir_lowering.errors).to_text() + "/" + hir_lowering.errors.len().to_text()
+    receiver_diagnostics(hir_lowering.errors)
 
 val RECEIVER_TYPES = "struct Taker:\n" +
     "    n: i64\n" +
@@ -38,31 +43,39 @@ val RECEIVER_TYPES = "struct Taker:\n" +
     "\n" +
     "struct Provider:\n" +
     "    taker: Taker\n" +
+    "    boxes: [Taker]\n" +
     "\n"
 
 describe "field of an immutable receiver passed to a free me function":
-    it "rejects self.field from a plain fn method":
+    it "warns on self.field from a plain fn method":
         val src = RECEIVER_TYPES +
             "impl Provider:\n" +
             "    fn use_taker(v: i64) -> i64:\n" +
             "        take(self.taker, v)\n"
-        expect(lower_receiver_source(src, "imm_recv_field_fn_method")).to_equal("1/1")
+        expect(lower_receiver_source(src, "imm_recv_field_fn_method")).to_equal("1/0")
 
-    it "rejects self.field from a plain fn method with an explicit self":
+    it "warns on self.field from a plain fn method with an explicit self":
         val src = RECEIVER_TYPES +
             "impl Provider:\n" +
             "    fn use_taker(self: Provider, v: i64) -> i64:\n" +
             "        take(self.taker, v)\n"
-        expect(lower_receiver_source(src, "imm_recv_field_explicit_self")).to_equal("1/1")
+        expect(lower_receiver_source(src, "imm_recv_field_explicit_self")).to_equal("1/0")
 
-    it "accepts self.field from a me method":
+    it "does not warn on an element of a self array field (shared storage)":
+        val src = RECEIVER_TYPES +
+            "impl Provider:\n" +
+            "    fn use_box(v: i64) -> i64:\n" +
+            "        take(self.boxes[0], v)\n"
+        expect(lower_receiver_source(src, "imm_recv_field_index")).to_equal("0/0")
+
+    it "does not warn on self.field from a me method":
         val src = RECEIVER_TYPES +
             "impl Provider:\n" +
             "    me use_taker(v: i64) -> i64:\n" +
             "        take(self.taker, v)\n"
         expect(lower_receiver_source(src, "imm_recv_field_me_method")).to_equal("0/0")
 
-    it "accepts a non-receiver argument position and a local variable":
+    it "does not warn on a non-receiver argument position or a local variable":
         val src = RECEIVER_TYPES +
             "impl Provider:\n" +
             "    fn use_taker(v: i64) -> i64:\n" +
