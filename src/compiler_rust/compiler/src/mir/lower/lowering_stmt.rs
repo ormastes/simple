@@ -680,7 +680,18 @@ impl<'a> MirLowerer<'a> {
                     // call arm. See `returned_struct_free`.
                     if vreg == raw_vreg
                         && self.struct_return_releases.release_locals.contains(&local_idx)
-                        && self.is_plain_fresh_struct_call(val, raw_vreg)
+                        && (self.is_plain_fresh_struct_call(val, raw_vreg)
+                            || (self.struct_return_releases.wrapped_locals.contains(&local_idx)
+                                && {
+                                    let plain_call = self.last_plain_call.clone();
+                                    self.confirm_wrapped_expr_for_slot(
+                                        val,
+                                        raw_vreg,
+                                        effective_declared_ty,
+                                        plain_call.as_ref(),
+                                        false,
+                                    )?
+                                }))
                     {
                         self.struct_release_ready.insert(local_idx);
                     }
@@ -761,7 +772,7 @@ impl<'a> MirLowerer<'a> {
                         && super::returned_struct_free::is_direct_scalar_none(val);
                     if vreg == raw_vreg
                         && ((self.struct_return_releases.scalar_option_locals.contains(&local_idx)
-                            && self.is_fresh_option_reg(vreg)?)
+                            && self.confirm_scalar_option_expr_for_slot(val, vreg, false)?)
                             || option_none_init)
                     {
                         self.struct_release_ready.insert(local_idx);
@@ -848,6 +859,21 @@ impl<'a> MirLowerer<'a> {
                 // Todo 878: the plain call (if any) whose result `value` is,
                 // taken before anything else is lowered.
                 let value_plain_call = self.last_plain_call.clone().filter(|(_, reg)| *reg == raw_val_reg);
+                let (value_scalar_option_fresh, value_wrapped_fresh) = match &target.kind {
+                    HirExprKind::Local(local) if self.struct_release_ready.contains(local) => (
+                        self.struct_return_releases.scalar_option_locals.contains(local)
+                            && self.confirm_scalar_option_expr_for_slot(value, raw_val_reg, false)?,
+                        self.struct_return_releases.wrapped_locals.contains(local)
+                            && self.confirm_wrapped_expr_for_slot(
+                                value,
+                                raw_val_reg,
+                                target.ty,
+                                value_plain_call.as_ref(),
+                                false,
+                            )?,
+                    ),
+                    _ => (false, false),
+                };
                 // `z = 4` into an f32/f64 local or field is a float constant.
                 let val_reg = self.float_slot_from_int_literal(target.ty, value, raw_val_reg)?;
                 let ty = if val_reg != raw_val_reg { target.ty } else { value.ty };
@@ -1747,19 +1773,12 @@ impl<'a> MirLowerer<'a> {
                         let option_write = match &target.kind {
                             HirExprKind::Local(local) if self.struct_release_ready.contains(local) => {
                                 if self.struct_return_releases.scalar_option_locals.contains(local) {
-                                    let fresh = store_val == raw_val_reg && self.is_fresh_option_reg(store_val)?;
+                                    let fresh = store_val == raw_val_reg && value_scalar_option_fresh;
                                     let is_none = store_val == raw_val_reg
                                         && super::returned_struct_free::is_direct_scalar_none(value);
                                     Some((*local, fresh, is_none))
                                 } else if self.struct_return_releases.wrapped_locals.contains(local) {
-                                    let fresh = store_val == raw_val_reg
-                                        && super::returned_struct_free::fresh_call_name(
-                                            value,
-                                            &self.fresh_wrapped_returns,
-                                        )
-                                        .is_some_and(|name| {
-                                            value_plain_call.as_ref().is_some_and(|(n, _)| n == name)
-                                        });
+                                    let fresh = store_val == raw_val_reg && value_wrapped_fresh;
                                     let is_none = store_val == raw_val_reg
                                         && super::returned_struct_free::is_direct_scalar_none(value);
                                     Some((*local, fresh, is_none))
@@ -3680,6 +3699,82 @@ impl<'a> MirLowerer<'a> {
                 matches!(block.instructions.last(), Some(MirInst::OptionSome { dest, .. }) if *dest == value)
             })
         })
+    }
+
+    fn is_confirmed_none_option_expr(&mut self, expr: &HirExpr, reg: VReg) -> MirLowerResult<bool> {
+        if !super::returned_struct_free::is_direct_scalar_none(expr) {
+            return Ok(false);
+        }
+        self.with_func(|func, current_block| {
+            func.block_mut(current_block).is_some_and(|block| match block.instructions.last() {
+                Some(MirInst::OptionNone { dest }) => *dest == reg,
+                Some(MirInst::ConstInt { dest, value: 3 }) => *dest == reg,
+                Some(MirInst::EnumUnit {
+                    dest,
+                    enum_name,
+                    variant_name,
+                    ..
+                }) => *dest == reg && enum_name == "Option" && matches!(variant_name.as_str(), "None" | "none"),
+                _ => false,
+            })
+        })
+    }
+
+    /// Confirm at lowering time that `expr` produced a fresh wrapped value
+    /// (`fresh_wrapped_returns` call, or an `If`/`Block` whose every arm
+    /// produced one or, when `allow_none` and `slot_ty` is `Option`, `None`).
+    pub(super) fn confirm_wrapped_expr_for_slot(
+        &mut self,
+        expr: &HirExpr,
+        reg: VReg,
+        slot_ty: TypeId,
+        plain_call: Option<&(String, VReg)>,
+        allow_none: bool,
+    ) -> MirLowerResult<bool> {
+        if super::returned_struct_free::fresh_call_name(expr, &self.fresh_wrapped_returns).is_some_and(|name| {
+            self.same_wrapped_type(slot_ty, expr.ty) && plain_call.is_some_and(|(n, r)| n == name && *r == reg)
+        }) {
+            return Ok(true);
+        }
+        if allow_none
+            && self.wrapped_value_struct(slot_ty).is_some_and(|s| s.is_option)
+            && self.is_confirmed_none_option_expr(expr, reg)?
+        {
+            return Ok(true);
+        }
+        match &expr.kind {
+            HirExprKind::If { .. } => Ok(self
+                .last_fresh_wrapped_if
+                .as_ref()
+                .is_some_and(|(r, t)| *r == reg && self.same_wrapped_type(slot_ty, *t))),
+            HirExprKind::Block(_) => Ok(self
+                .last_fresh_wrapped_block
+                .as_ref()
+                .is_some_and(|(r, t)| *r == reg && self.same_wrapped_type(slot_ty, *t))),
+            _ => Ok(false),
+        }
+    }
+
+    /// Confirm at lowering time that `expr` produced a fresh scalar `Option`
+    /// (`Some(...)`, or an `If`/`Block` choosing between `Some(...)` and
+    /// `None`).
+    pub(super) fn confirm_scalar_option_expr_for_slot(
+        &mut self,
+        expr: &HirExpr,
+        reg: VReg,
+        allow_none: bool,
+    ) -> MirLowerResult<bool> {
+        if super::returned_struct_free::is_direct_scalar_some(expr) {
+            return self.is_fresh_option_reg(reg);
+        }
+        if allow_none && self.is_confirmed_none_option_expr(expr, reg)? {
+            return Ok(true);
+        }
+        match &expr.kind {
+            HirExprKind::If { .. } => Ok(self.last_fresh_scalar_option_if == Some(reg)),
+            HirExprKind::Block(_) => Ok(self.last_fresh_scalar_option_block == Some(reg)),
+            _ => Ok(false),
+        }
     }
 
     /// `value` is defined in the current block by `rt_array_copy`

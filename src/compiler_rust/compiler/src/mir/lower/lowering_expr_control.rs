@@ -75,6 +75,18 @@ impl<'a> MirLowerer<'a> {
                 break;
             }
         }
+        let (tail_wrapped_ok, tail_scalar_ok) = if lowered.is_ok() && self.defer_scope_depth()? == defer_depth {
+            if let (Some(HirStmt::Expr(tail)), Some(result)) = (stmts.last(), self.last_expr_value) {
+                let plain_call = self.last_plain_call.clone();
+                let w = self.confirm_wrapped_expr_for_slot(tail, result, block_ty, plain_call.as_ref(), true)?;
+                let s = self.confirm_scalar_option_expr_for_slot(tail, result, true)?;
+                (w, s)
+            } else {
+                (false, false)
+            }
+        } else {
+            (false, false)
+        };
         if lowered.is_ok() {
             lowered = self.close_defer_scope(defer_depth, None);
         }
@@ -84,6 +96,12 @@ impl<'a> MirLowerer<'a> {
         }
         lowered?;
         let result = if let Some(result) = self.last_expr_value {
+            if tail_wrapped_ok {
+                self.last_fresh_wrapped_block = Some((result, block_ty));
+            }
+            if tail_scalar_ok {
+                self.last_fresh_scalar_option_block = Some(result);
+            }
             result
         } else {
             self.lower_nil_expr()?
@@ -147,11 +165,15 @@ impl<'a> MirLowerer<'a> {
 
         // Lower then branch
         self.set_current_block(then_id)?;
-        let then_value = self.lower_expr(then_branch)?;
+        let then_raw = self.lower_expr(then_branch)?;
+        let then_plain_call = self.last_plain_call.clone();
+        let then_wrapped_ok =
+            self.confirm_wrapped_expr_for_slot(then_branch, then_raw, expr_ty, then_plain_call.as_ref(), true)?;
+        let then_scalar_ok = self.confirm_scalar_option_expr_for_slot(then_branch, then_raw, true)?;
         // A tagged branch value (`if v == nil: false else: v` with `v: any?`)
         // stored into a raw-scalar merge slot must be decoded, exactly like a
         // return/val slot; otherwise a boxed FALSE reads as true under the JIT.
-        let then_value = self.unbox_scalar_for_raw_slot(expr_ty, then_branch.ty, then_value)?;
+        let then_value = self.unbox_scalar_for_raw_slot(expr_ty, then_branch.ty, then_raw)?;
         self.with_func(|func, current_block| {
             let block = func.block_mut(current_block).unwrap();
             block.instructions.push(MirInst::Store {
@@ -164,20 +186,26 @@ impl<'a> MirLowerer<'a> {
 
         // Lower else branch
         self.set_current_block(else_id)?;
-        let else_value = if let Some(else_expr) = else_branch {
-            self.lower_expr(else_expr)?
+        let (else_raw, else_wrapped_ok, else_scalar_ok) = if let Some(else_expr) = else_branch {
+            let ev = self.lower_expr(else_expr)?;
+            let else_plain_call = self.last_plain_call.clone();
+            let ew =
+                self.confirm_wrapped_expr_for_slot(else_expr, ev, expr_ty, else_plain_call.as_ref(), true)?;
+            let es = self.confirm_scalar_option_expr_for_slot(else_expr, ev, true)?;
+            (ev, ew, es)
         } else {
             // No else branch - use nil (0)
-            self.with_func(|func, current_block| {
+            let ev = self.with_func(|func, current_block| {
                 let dest = func.new_vreg();
                 let block = func.block_mut(current_block).unwrap();
                 block.instructions.push(MirInst::ConstInt { dest, value: 0 });
                 dest
-            })?
+            })?;
+            (ev, false, false)
         };
         let else_value = match else_branch {
-            Some(else_expr) => self.unbox_scalar_for_raw_slot(expr_ty, else_expr.ty, else_value)?,
-            None => else_value,
+            Some(else_expr) => self.unbox_scalar_for_raw_slot(expr_ty, else_expr.ty, else_raw)?,
+            None => else_raw,
         };
         self.with_func(|func, current_block| {
             let block = func.block_mut(current_block).unwrap();
@@ -191,7 +219,7 @@ impl<'a> MirLowerer<'a> {
 
         // Load merged value in merge block
         self.set_current_block(merge_id)?;
-        self.with_func(|func, current_block| {
+        let dest = self.with_func(|func, current_block| {
             let dest = func.new_vreg();
             let block = func.block_mut(current_block).unwrap();
             block.instructions.push(MirInst::Load {
@@ -200,7 +228,14 @@ impl<'a> MirLowerer<'a> {
                 ty: expr_ty,
             });
             dest
-        })
+        })?;
+        if then_wrapped_ok && else_wrapped_ok && then_value == then_raw && else_value == else_raw {
+            self.last_fresh_wrapped_if = Some((dest, expr_ty));
+        }
+        if then_scalar_ok && else_scalar_ok && then_value == then_raw && else_value == else_raw {
+            self.last_fresh_scalar_option_if = Some(dest);
+        }
+        Ok(dest)
     }
 
     pub(super) fn lower_let_in_expr(

@@ -2077,6 +2077,11 @@ static only, with no refcount and no struct header:
 - **Mixed inner-field intersection (`wrapped_inner_locals`):** Inner `InnerFree` fields are intersected across all fresh `Some`/`Ok` writes (`intersect_inner`), so mixing a fresh-inner producer with a non-fresh-inner producer safely drops inner frees while still reclaiming the wrapper and outer payload.
 - **Native/JIT symbol parity:** `rt_option_release_local` is registered in `elf_utils.rs` and `common_backend.rs` (`runtime_symbol_is_codegen_root`) and marked unstubbable alongside `rt_enum_box_free` / `rt_enum_release_fresh` in `pipeline/native_project/stubs.rs`.
 
+### Conditional `if`/`else` Option/Result init & reassignment + `Cast` tightening (todo 1384 wave 3, 2026-12-15)
+
+- **P2 `Cast` tightening (`returned_struct_free.rs::wrapped_read_exempt`):** `HirExprKind::Cast` is exempted as a scalar read only when `is_primitive_scalar(expr.ty) && chain_local(expr, l).is_some()`, preventing non-primitive field casts (`r.unwrap().inner as i64`) from bypassing escape rejection.
+- **Conditional `if`/`else` & tail-block sources (`returned_struct_free.rs`, `lowering_expr_control.rs`, `lowering_stmt.rs`):** `wrapped_expr_sources` and `scalar_option_write_kind` recursively admit `HirExprKind::If { else_branch: Some(..), .. }` and tail-expression `HirExprKind::Block` arms whose every leaf is a fresh wrapped call / scalar `Some` / `None` (with at least one fresh write). `lower_if_expr` and `lower_block_expr` confirm arm provenance (`confirm_wrapped_expr_for_slot`, `confirm_scalar_option_expr_for_slot`) without unboxing coercions before setting `last_fresh_wrapped_{if,block}` / `last_fresh_scalar_option_{if,block}`. Creation-token guards (`rt_object_unscoped` / `rt_object_release_ok`) remain active across all reassignments, branch-local exits, and early returns.
+
 ## Pure-Simple MIR Filter/Reduce, Text Accum, & Scope-Token Free Parity (2026-12-15)
 
 - **Filter/reduce `[f64]` & mixed literals (`_MirLoweringExpr/builtin_method_extras.spl`, `method_calls_literals.spl`, `expr_dispatch.spl`, `switch_operators_calls.spl`):** Contextual float lookup and typed `[f64]` filter/reduce predicates preserve native `f64` slots without redundant loop-body boxing (`array_filter_f64_callback_spec.spl`, `hosted_simple_core_packed_f64`, `hosted_simple_core_scalar_reducer`).

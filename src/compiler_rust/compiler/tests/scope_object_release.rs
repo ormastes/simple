@@ -784,3 +784,294 @@ fn main() -> i64:
     assert!(before > 0 && after > 0);
     assert!(after - before < 32 * 1024, "RSS grew from {before} to {after} KiB");
 }
+
+#[test]
+fn conditional_option_init_reassign_and_branch_early_returns_preserve_ownership() {
+    let _guard = SERIAL.lock().unwrap();
+    let source = r#"extern fn rt_transient_array_scope_begin() -> bool
+extern fn rt_transient_array_scope_pause() -> bool
+extern fn rt_transient_array_scope_end() -> bool
+
+struct Inner:
+    v: i64
+
+struct Memo:
+    length: i64
+    inner: Inner
+
+var STASH_COND_OPT: [Option<Memo>] = []
+
+fn make_some(n: i64) -> Option<Memo>:
+    if n < 0:
+        return None
+    Some(Memo(length: n, inner: Inner(v: n + 10)))
+
+fn unknown_opt(n: i64) -> Option<Memo>:
+    if STASH_COND_OPT.len() > 0:
+        return STASH_COND_OPT[0]
+    make_some(n)
+
+fn cond_wrapped_cycle(c: bool, n: i64) -> i64:
+    var r: Option<Memo> = if c:
+        make_some(n)
+    else:
+        None
+    r = if r.is_some():
+        make_some(r.unwrap().length + 5)
+    else:
+        make_some(n + 3)
+    if r.is_some() and n > 10:
+        return r.unwrap().length + r.unwrap().inner.v
+    if r.is_some():
+        return r.unwrap().length
+    0
+
+fn cond_wide_scalar_cycle(c: bool, n: i64) -> i64:
+    var opt: Option<i64> = if c:
+        Some((1 << 62) + n)
+    else:
+        None
+    opt = if opt.is_some():
+        Some((1 << 62) + (opt.unwrap() - (1 << 62)) + 4)
+    else:
+        Some((1 << 62) + n + 2)
+    if not c:
+        opt = if (n % 2) == 0:
+            None
+        else:
+            Some((1 << 62) + 9)
+    if opt.is_some():
+        return opt.unwrap() - (1 << 62)
+    100
+
+fn branch_local_cond_and_loop(n: i64) -> i64:
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < n:
+        if (i % 2) == 0:
+            var r: Option<Memo> = if i == 0:
+                None
+            else:
+                make_some(i)
+            if i == 2:
+                r = if r.is_some():
+                    make_some(r.unwrap().length + 1)
+                else:
+                    None
+                acc = acc + r.unwrap().length
+                i = i + 1
+                continue
+            if i == 4:
+                break
+            if r.is_some():
+                acc = acc + r.unwrap().inner.v
+        i = i + 1
+    acc
+
+fn cond_scope_token_cycle(c: bool) -> i64:
+    var opt: Option<i64> = if c:
+        Some((1 << 62) + 1)
+    else:
+        None
+    if not rt_transient_array_scope_begin():
+        return -1
+    opt = if opt.is_some():
+        Some((1 << 62) + 2)
+    else:
+        Some((1 << 62) + 3)
+    if not rt_transient_array_scope_end():
+        return -2
+    if not rt_transient_array_scope_begin():
+        return -3
+    if not rt_transient_array_scope_pause():
+        return -4
+    opt = if c:
+        Some((1 << 62) + 7)
+    else:
+        None
+    if not rt_transient_array_scope_end():
+        return -5
+    if opt.is_some():
+        return opt.unwrap() - (1 << 62)
+    0
+
+fn neg_cond_alias(c: bool, n: i64) -> i64:
+    var r: Option<Memo> = if c:
+        make_some(n)
+    else:
+        None
+    val old = r
+    r = if not c:
+        make_some(n + 1)
+    else:
+        None
+    (if old.is_some(): old.unwrap().length else: 0) + (if r.is_some(): r.unwrap().length else: 0)
+
+fn neg_cond_stash(c: bool, n: i64) -> i64:
+    val r: Option<Memo> = if c:
+        make_some(n)
+    else:
+        None
+    STASH_COND_OPT.push(r)
+    if STASH_COND_OPT[0].is_some():
+        return STASH_COND_OPT[0].unwrap().length
+    0
+
+fn neg_cond_unknown(c: bool, n: i64) -> i64:
+    val r: Option<Memo> = if c:
+        make_some(n)
+    else:
+        unknown_opt(n)
+    r.unwrap().length
+
+fn neg_cond_wide_alias(c: bool, n: i64) -> i64:
+    var opt: Option<i64> = if c:
+        Some((1 << 62) + n)
+    else:
+        None
+    val old = opt
+    opt = if c:
+        None
+    else:
+        Some((1 << 62) + n + 1)
+    (if old.is_some(): old.unwrap() - (1 << 62) else: 0) + (if opt.is_some(): opt.unwrap() - (1 << 62) else: 0)
+
+fn main() -> i64:
+    val a = cond_wrapped_cycle(true, 4) + cond_wrapped_cycle(false, 4)
+    val b = cond_wide_scalar_cycle(true, 5) + cond_wide_scalar_cycle(false, 4) + cond_wide_scalar_cycle(false, 5)
+    val c = branch_local_cond_and_loop(6)
+    val d = cond_scope_token_cycle(true) + cond_scope_token_cycle(false)
+    val e = neg_cond_alias(true, 3) + neg_cond_stash(true, 2) + neg_cond_unknown(true, 1) + neg_cond_wide_alias(true, 6)
+    a + b + c + d + e
+"#;
+    for jit_lane in [true, false] {
+        let jit = compile(source, jit_lane, |module| {
+            let calls = |fn_name: &str, target_name: &str| {
+                module
+                    .functions
+                    .iter()
+                    .find(|f| f.name == fn_name)
+                    .unwrap()
+                    .blocks
+                    .iter()
+                    .flat_map(|b| &b.instructions)
+                    .filter(|inst| matches!(inst, mir::MirInst::Call { target, .. } if target.name() == target_name))
+                    .count()
+            };
+            assert!(calls("cond_wrapped_cycle", "rt_enum_release_fresh") > 0);
+            assert!(calls("branch_local_cond_and_loop", "rt_enum_release_fresh") > 0);
+            assert_eq!(
+                calls("cond_wide_scalar_cycle", "rt_option_release_local") > 0,
+                jit_lane,
+                "jit_lane={jit_lane}"
+            );
+            assert_eq!(
+                calls("cond_scope_token_cycle", "rt_option_release_local") > 0,
+                jit_lane,
+                "jit_lane={jit_lane}"
+            );
+            assert_eq!(
+                calls("cond_scope_token_cycle", "rt_object_release_ok") > 0,
+                jit_lane,
+                "jit_lane={jit_lane}"
+            );
+            for neg in ["neg_cond_alias", "neg_cond_stash", "neg_cond_unknown"] {
+                assert_eq!(calls(neg, "rt_enum_release_fresh"), 0, "{neg}");
+            }
+            assert_eq!(calls("neg_cond_wide_alias", "rt_option_release_local"), 0);
+        })
+        .unwrap();
+        // a=(9+7)=16, b=(9+100+9)=118, c=3, d=(7+0)=7, e=(3+2+1+6)=12 => 156
+        assert_eq!(unsafe { jit.call_i64_void("main") }.unwrap(), 156, "jit_lane={jit_lane}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cond_reassigned_wrapped_option_resets_bound_memory() {
+    let _guard = SERIAL.lock().unwrap();
+    let source = r#"struct Inner:
+    v: i64
+
+struct Memo:
+    length: i64
+    inner: Inner
+
+fn make_some(n: i64) -> Option<Memo>:
+    Some(Memo(length: n, inner: Inner(v: 1)))
+
+fn main() -> i64:
+    var r: Option<Memo> = None
+    var i: i64 = 0
+    var total: i64 = 0
+    while i < 200000:
+        r = if (i % 2) == 0:
+            make_some(i)
+        else:
+            None
+        if r.is_some():
+            total = total + r.unwrap().inner.v
+        i = i + 1
+    total
+"#;
+    let jit = compile(source, true, |module| {
+        let releases = module
+            .functions
+            .iter()
+            .find(|f| f.name == "main")
+            .unwrap()
+            .blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .filter(|inst| matches!(inst, mir::MirInst::Call { target, .. } if target.name() == "rt_enum_release_fresh"))
+            .count();
+        assert!(releases > 0);
+    })
+    .unwrap();
+    let before = simple_runtime::mem_snapshot::rt_process_rss_kib();
+    let checksum = unsafe { jit.call_i64_void("main") }.unwrap();
+    let after = simple_runtime::mem_snapshot::rt_process_rss_kib();
+    assert_eq!(checksum, 100_000);
+    assert!(before > 0 && after > 0);
+    assert!(after - before < 32 * 1024, "RSS grew from {before} to {after} KiB");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cond_reassigned_wide_scalar_option_bound_memory() {
+    let _guard = SERIAL.lock().unwrap();
+    let source = r#"fn main() -> i64:
+    var opt: Option<i64> = None
+    var i: i64 = 0
+    var total: i64 = 0
+    while i < 1000000:
+        opt = if (i % 2) == 0:
+            Some((1 << 62) + i)
+        else:
+            None
+        if opt.is_some():
+            total = total + 1
+        i = i + 1
+    total
+"#;
+    let jit = compile(source, true, |module| {
+        let releases = module
+            .functions
+            .iter()
+            .find(|f| f.name == "main")
+            .unwrap()
+            .blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .filter(|inst| matches!(inst, mir::MirInst::Call { target, .. } if target.name() == "rt_option_release_local"))
+            .count();
+        assert!(releases > 0);
+    })
+    .unwrap();
+    let before = simple_runtime::mem_snapshot::rt_process_rss_kib();
+    let checksum = unsafe { jit.call_i64_void("main") }.unwrap();
+    let after = simple_runtime::mem_snapshot::rt_process_rss_kib();
+    assert_eq!(checksum, 500_000);
+    assert!(before > 0 && after > 0);
+    assert!(after - before < 32 * 1024, "RSS grew from {before} to {after} KiB");
+}
