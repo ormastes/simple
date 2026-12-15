@@ -58,9 +58,22 @@ if sh "$tmp/fresh" > "$tmp/log" 2>&1; then
     exit 1
 fi
 grep -Fq 'Release base changed' "$tmp/log"
-# Simulate a direct merge bypassing PR checks, then a resealed repair.
+# Anchored seals (seal-of <path>) make concurrent reseals a rename/rename
+# conflict instead of a clean merge that keeps two seals.
 git checkout -q --detach "$first"
-git merge -q --no-edit --no-ff "$second"
+if git merge -q --no-edit --no-ff "$second" > "$tmp/log" 2>&1; then
+    echo 'FAIL concurrent reseals merged without a conflict'
+    exit 1
+fi
+grep -Fq 'CONFLICT (rename/rename)' "$tmp/log" || { tail -5 "$tmp/log"; exit 1; }
+# Simulate a bypass that resolves it by keeping both seals, then a resealed repair.
+for rev in "$first" "$second"; do
+    for s in $(git ls-tree --name-only "$rev" doc/ | grep '[.]csm$'); do
+        git show "$rev:$s" > "$s"
+    done
+done
+git add -A doc
+git commit -q --no-edit
 bad=$(git rev-parse HEAD)
 if audit "$bad" > "$tmp/log" 2>&1; then
     echo 'FAIL concurrent seals accepted'
