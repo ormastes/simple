@@ -124,8 +124,13 @@ sub windows_mapping {
     return ($1, $pgid);
 }
 
+# Set to 1 only when the last windows_native_identity call positively learned
+# (observer exit 3) that the native process does not exist.
+our $windows_identity_absent = 0;
+
 sub windows_native_identity {
     my ($winpid) = @_;
+    $windows_identity_absent = 0;
     return unless defined($winpid) && $winpid =~ /\A[1-9][0-9]*\z/;
     require Cwd;
     require File::Basename;
@@ -158,7 +163,10 @@ sub windows_native_identity {
             length($row) <= 128 or die "Windows identity oversized\n";
         }
         my $closed = close($pipe);
+        my $status = $?;
         $child = undef;
+        $windows_identity_absent = 1
+            if !$closed && $status > 0 && ($status >> 8) == 3 && $row eq '';
         $closed or die "Windows identity exit\n";
         alarm 0;
         1;
@@ -444,8 +452,13 @@ if ($command eq 'claim-state') {
         my $verdict = 'unknown';
         if (($^O eq 'cygwin' || $^O eq 'msys') &&
             $expected_identity =~ /\Awindows:([1-9][0-9]*):[1-9][0-9]*\z/) {
-            my $observed = windows_native_identity($1);
+            my $native_pid = $1;
+            my $observed = windows_native_identity($native_pid);
             $verdict = 'live' if defined($observed) && $observed eq $expected_identity;
+            # The observer positively reported no such native process: the
+            # owner is dead, so the lock is reclaimable. Every other failure
+            # (timeout, crash, unreadable) stays unknown and fail-closed.
+            $verdict = 'dead' if !defined($observed) && $windows_identity_absent;
         }
         # Missing/reused/unreadable native owners do not establish that a
         # foreign group has no surviving children. Such claims stay held.

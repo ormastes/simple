@@ -5,6 +5,30 @@ param(
     [int]$IdentityPid = 0
 )
 
+# Exit status of identity mode when the native owner process does not exist.
+# Distinct from the generic failure status 1 so a lock reclaimer can treat a
+# dead owner as dead while every other failure stays fail-closed.
+$script:OwnerAbsentExitCode = 3
+
+# GetProcessById throws ArgumentException ("Process with an Id of N is not
+# running.") for an absent PID; PowerShell wraps it in MethodInvocationException.
+# Only that exact case is owner-absent; any other exception propagates unchanged.
+function Open-BootstrapNativeProcess {
+    param([int]$NativeProcessId)
+    try {
+        return [Diagnostics.Process]::GetProcessById($NativeProcessId)
+    } catch {
+        $inner = $_.Exception
+        while ($null -ne $inner.InnerException) { $inner = $inner.InnerException }
+        if ($inner -is [ArgumentException]) {
+            $absent = [InvalidOperationException]::new("native process not running: $NativeProcessId")
+            $absent.Data['BootstrapOwnerAbsent'] = $true
+            throw $absent
+        }
+        throw
+    }
+}
+
 # Native creation time is independent of the emulated /proc boot-time origin.
 # Open twice so rapid PID reuse cannot combine two process generations.
 function Get-BootstrapNativeProcessIdentity {
@@ -13,9 +37,9 @@ function Get-BootstrapNativeProcessIdentity {
     $first = $null
     $second = $null
     try {
-        $first = [Diagnostics.Process]::GetProcessById($NativeProcessId)
+        $first = Open-BootstrapNativeProcess $NativeProcessId
         $born = $first.StartTime.ToUniversalTime().ToFileTimeUtc()
-        $second = [Diagnostics.Process]::GetProcessById($NativeProcessId)
+        $second = Open-BootstrapNativeProcess $NativeProcessId
         if ($first.HasExited -or $second.HasExited -or
             $second.StartTime.ToUniversalTime().ToFileTimeUtc() -ne $born) {
             throw 'native process generation changed'
@@ -209,6 +233,7 @@ if ($MyInvocation.InvocationName -ne '.') {
         Get-BootstrapProgressRows $RootPid $ExcludePid $Bridge
     } catch {
         [Console]::Error.WriteLine('windows-process-observer: ' + $_.Exception.Message)
+        if ($_.Exception.Data.Contains('BootstrapOwnerAbsent')) { exit $script:OwnerAbsentExitCode }
         exit 1
     }
 }
