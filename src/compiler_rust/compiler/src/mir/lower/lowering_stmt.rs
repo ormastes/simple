@@ -772,7 +772,7 @@ impl<'a> MirLowerer<'a> {
                         && super::returned_struct_free::is_direct_scalar_none(val);
                     if vreg == raw_vreg
                         && ((self.struct_return_releases.scalar_option_locals.contains(&local_idx)
-                            && self.confirm_scalar_option_expr_for_slot(val, vreg, false)?)
+                            && self.confirm_scalar_option_expr_for_slot(val, vreg, effective_declared_ty, false)?)
                             || option_none_init)
                     {
                         self.struct_release_ready.insert(local_idx);
@@ -862,7 +862,7 @@ impl<'a> MirLowerer<'a> {
                 let (value_scalar_option_fresh, value_wrapped_fresh) = match &target.kind {
                     HirExprKind::Local(local) if self.struct_release_ready.contains(local) => (
                         self.struct_return_releases.scalar_option_locals.contains(local)
-                            && self.confirm_scalar_option_expr_for_slot(value, raw_val_reg, false)?,
+                            && self.confirm_scalar_option_expr_for_slot(value, raw_val_reg, target.ty, false)?,
                         self.struct_return_releases.wrapped_locals.contains(local)
                             && self.confirm_wrapped_expr_for_slot(
                                 value,
@@ -3720,9 +3720,25 @@ impl<'a> MirLowerer<'a> {
         })
     }
 
+    fn is_confirmed_panic_bottom_expr(&mut self, expr: &HirExpr, reg: VReg) -> MirLowerResult<bool> {
+        if !super::returned_struct_free::is_match_exhausted_panic(expr) {
+            return Ok(false);
+        }
+        self.with_func(|func, current_block| {
+            func.block_mut(current_block).is_some_and(|block| {
+                matches!(
+                    block.instructions.last(),
+                    Some(MirInst::Call { dest: Some(dest), target, .. })
+                        if *dest == reg && target.name() == "rt_panic"
+                )
+            })
+        })
+    }
+
     /// Confirm at lowering time that `expr` produced a fresh wrapped value
-    /// (`fresh_wrapped_returns` call, or an `If`/`Block` whose every arm
-    /// produced one or, when `allow_none` and `slot_ty` is `Option`, `None`).
+    /// (`fresh_wrapped_returns` call, or an `If`/`Block`/`LetIn` (`match`) whose
+    /// every arm produced one or, when `allow_none` and `slot_ty` is `Option`,
+    /// `None`).
     pub(super) fn confirm_wrapped_expr_for_slot(
         &mut self,
         expr: &HirExpr,
@@ -3736,43 +3752,81 @@ impl<'a> MirLowerer<'a> {
         }) {
             return Ok(true);
         }
+        let option_slot = self.wrapped_value_struct(slot_ty).is_some_and(|s| s.is_option);
+        let wrapped_slot = slot_ty == TypeId::NIL || self.wrapped_value_struct(slot_ty).is_some();
         if allow_none
-            && self.wrapped_value_struct(slot_ty).is_some_and(|s| s.is_option)
+            && (slot_ty == TypeId::NIL || option_slot)
             && self.is_confirmed_none_option_expr(expr, reg)?
         {
             return Ok(true);
         }
+        if allow_none && wrapped_slot && self.is_confirmed_panic_bottom_expr(expr, reg)? {
+            return Ok(true);
+        }
+        let matches_slot = |t: TypeId| {
+            self.same_wrapped_type(slot_ty, t)
+                || (t == TypeId::NIL && (option_slot || (allow_none && slot_ty == TypeId::NIL)))
+        };
         match &expr.kind {
             HirExprKind::If { .. } => Ok(self
                 .last_fresh_wrapped_if
                 .as_ref()
-                .is_some_and(|(r, t)| *r == reg && self.same_wrapped_type(slot_ty, *t))),
+                .is_some_and(|(r, t)| *r == reg && matches_slot(*t))),
             HirExprKind::Block(_) => Ok(self
                 .last_fresh_wrapped_block
                 .as_ref()
-                .is_some_and(|(r, t)| *r == reg && self.same_wrapped_type(slot_ty, *t))),
+                .is_some_and(|(r, t)| *r == reg && matches_slot(*t))),
+            HirExprKind::LetIn { .. } => Ok(self
+                .last_fresh_wrapped_match
+                .as_ref()
+                .is_some_and(|(r, t)| *r == reg && matches_slot(*t))),
             _ => Ok(false),
         }
     }
 
+    fn scalar_option_slot_matches(&self, slot_ty: TypeId, expr_ty: TypeId, allow_none: bool) -> bool {
+        if slot_ty == TypeId::NIL {
+            allow_none && expr_ty == TypeId::NIL
+        } else {
+            self.same_scalar_option_slot_type(slot_ty, expr_ty)
+        }
+    }
+
     /// Confirm at lowering time that `expr` produced a fresh scalar `Option`
-    /// (`Some(...)`, or an `If`/`Block` choosing between `Some(...)` and
-    /// `None`).
+    /// (`Some(...)`, or an `If`/`Block`/`LetIn` (`match`) choosing between
+    /// `Some(...)` and `None`) compatible with `slot_ty`.
     pub(super) fn confirm_scalar_option_expr_for_slot(
         &mut self,
         expr: &HirExpr,
         reg: VReg,
+        slot_ty: TypeId,
         allow_none: bool,
     ) -> MirLowerResult<bool> {
+        if !self.scalar_option_slot_matches(slot_ty, expr.ty, allow_none) {
+            return Ok(false);
+        }
         if super::returned_struct_free::is_direct_scalar_some(expr) {
             return self.is_fresh_option_reg(reg);
         }
         if allow_none && self.is_confirmed_none_option_expr(expr, reg)? {
             return Ok(true);
         }
+        if allow_none && self.is_confirmed_panic_bottom_expr(expr, reg)? {
+            return Ok(true);
+        }
         match &expr.kind {
-            HirExprKind::If { .. } => Ok(self.last_fresh_scalar_option_if == Some(reg)),
-            HirExprKind::Block(_) => Ok(self.last_fresh_scalar_option_block == Some(reg)),
+            HirExprKind::If { .. } => Ok(self
+                .last_fresh_scalar_option_if
+                .as_ref()
+                .is_some_and(|(r, t)| *r == reg && self.scalar_option_slot_matches(slot_ty, *t, allow_none))),
+            HirExprKind::Block(_) => Ok(self
+                .last_fresh_scalar_option_block
+                .as_ref()
+                .is_some_and(|(r, t)| *r == reg && self.scalar_option_slot_matches(slot_ty, *t, allow_none))),
+            HirExprKind::LetIn { .. } => Ok(self
+                .last_fresh_scalar_option_match
+                .as_ref()
+                .is_some_and(|(r, t)| *r == reg && self.scalar_option_slot_matches(slot_ty, *t, allow_none))),
             _ => Ok(false),
         }
     }

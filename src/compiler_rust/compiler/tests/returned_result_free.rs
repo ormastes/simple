@@ -695,6 +695,139 @@ fn neg_cond_escaped_push(c: bool, n: i64) -> i64:
 fn neg_non_primitive_field_cast(n: i64) -> i64:
     val r: Option<Memo> = make_some(n)
     r.unwrap().inner as i64
+
+fn match_init_wrapped(mode: i64, n: i64) -> i64:
+    val r: Option<Memo> = match mode:
+        case 0: make_some(n)
+        case 1: make_some(n + 1)
+        case _: None
+    if r.is_some():
+        return r.unwrap().length
+    0
+
+fn match_reassign_wrapped(mode: i64, n: i64) -> i64:
+    var r: Option<Memo> = make_some(n)
+    r = match mode:
+        case 0: make_some(r.unwrap().length + 1)
+        case 1: make_some(r.unwrap().length + 2)
+        case _: None
+    if r.is_some():
+        return r.unwrap().length
+    0
+
+fn match_switch_wrapped(mode: i64, n: i64) -> i64:
+    val r: Option<Memo> = match mode:
+        case 0: make_some(n)
+        case 1: make_some(n + 1)
+        case 2: make_some(n + 2)
+        case 3: make_some(n + 3)
+        case _: None
+    if r.is_some():
+        return r.unwrap().length
+    0
+
+fn match_init_result_text(mode: i64, n: i64) -> i64:
+    var r: Result<Memo, text> = match mode:
+        case 0: make_ok_text(n)
+        case _: make_ok_text(n + 1)
+    r = match mode:
+        case 0: make_ok_text(n + 2)
+        case _: make_ok_text(n + 3)
+    if r.is_ok():
+        return r.unwrap().length
+    0
+
+fn match_exhaustive_opt_wrapped(src: Option<i64>, n: i64) -> i64:
+    val r: Option<Memo> = match src:
+        case Some(v): make_some(v + n)
+        case None: None
+    if r.is_some():
+        return r.unwrap().length
+    0
+
+fn match_mixed_inner_ownership(mode: i64, n: i64) -> i64:
+    val r: Option<Memo> = match mode:
+        case 0: make_some(n)
+        case _: make_some_global_inner(n + 1)
+    r.unwrap().length
+
+fn loop_rhs_block_match_exits(n: i64) -> i64:
+    var i: i64 = 0
+    var acc: i64 = 0
+    while i < n:
+        var r: Option<Memo> = make_some(i)
+        i = i + 1
+        var j: i64 = 0
+        while j < 2:
+            j = j + 1
+            if j == 1:
+                continue
+            break
+        val step_match = match i:
+            case 2:
+                continue
+            case 4:
+                break
+            case _:
+                r.unwrap().length
+        val step_block = if step_match > 10:
+            val tmp = step_match + 1
+            continue
+        else:
+            step_match
+        acc = acc + step_block
+    acc
+
+fn neg_match_all_none(mode: i64) -> i64:
+    val r: Option<Memo> = match mode:
+        case 0: None
+        case _: None
+    if r.is_none():
+        return 1
+    0
+
+fn neg_match_wildcard_unknown(mode: i64, n: i64) -> i64:
+    val r: Option<Memo> = match mode:
+        case 0: make_some(n)
+        case _: unknown_opt(n)
+    r.unwrap().length
+
+fn neg_match_reassign_unknown(mode: i64, n: i64) -> i64:
+    var r: Option<Memo> = make_some(n)
+    r = match mode:
+        case 0: make_some(n + 1)
+        case _: unknown_opt(n + 2)
+    r.unwrap().length
+
+fn neg_match_surviving_alias(mode: i64, n: i64) -> i64:
+    var r: Option<Memo> = match mode:
+        case 0: make_some(n)
+        case _: None
+    val old = r
+    r = make_some(n + 1)
+    old.unwrap().length
+
+fn neg_match_captured(mode: i64, n: i64) -> i64:
+    var r: Option<Memo> = match mode:
+        case 0: make_some(n)
+        case _: None
+    val f = \: r.unwrap().length
+    r = make_some(n + 1)
+    f()
+
+fn neg_match_escaped_push(mode: i64, n: i64) -> i64:
+    val r: Option<Memo> = match mode:
+        case 0: make_some(n)
+        case _: None
+    STASH_OPT.push(r)
+    0
+
+fn neg_match_self_subject(n: i64) -> i64:
+    var r: Option<Memo> = make_some(n)
+    r = match r:
+        case Some(m): make_some(m.length + 1)
+        case None: None
+    r.unwrap().length
 "#;
     let hir = parse_and_lower(src);
     let mir = lower_to_mir(&hir, None).expect("MIR lowering failed");
@@ -715,6 +848,14 @@ fn neg_non_primitive_field_cast(n: i64) -> i64:
     assert_eq!(releases(&mir, "cond_init_result_text"), (3, 6));
     assert_eq!(releases(&mir, "cond_mixed_inner_ownership"), (1, 1));
     assert_eq!(releases(&mir, "branch_local_cond_early_return"), (4, 8));
+    // Match-expression conditional init/reassign, switch lowering, exhaustive enum match, mixed inner ownership, and RHS block/match loop exits.
+    assert_eq!(releases(&mir, "match_init_wrapped"), (2, 4));
+    assert_eq!(releases(&mir, "match_reassign_wrapped"), (3, 6));
+    assert_eq!(releases(&mir, "match_switch_wrapped"), (2, 4));
+    assert_eq!(releases(&mir, "match_init_result_text"), (3, 6));
+    assert_eq!(releases(&mir, "match_exhaustive_opt_wrapped"), (2, 4));
+    assert_eq!(releases(&mir, "match_mixed_inner_ownership"), (1, 1));
+    assert_eq!(releases(&mir, "loop_rhs_block_match_exits"), (4, 8));
 
     for name in [
         "neg_pure_none",
@@ -731,6 +872,13 @@ fn neg_non_primitive_field_cast(n: i64) -> i64:
         "neg_cond_surviving_alias",
         "neg_cond_escaped_push",
         "neg_non_primitive_field_cast",
+        "neg_match_all_none",
+        "neg_match_wildcard_unknown",
+        "neg_match_reassign_unknown",
+        "neg_match_surviving_alias",
+        "neg_match_captured",
+        "neg_match_escaped_push",
+        "neg_match_self_subject",
     ] {
         assert_eq!(releases(&mir, name), (0, 0), "{name} must not free wrapper or payload");
     }

@@ -79,7 +79,7 @@ impl<'a> MirLowerer<'a> {
             if let (Some(HirStmt::Expr(tail)), Some(result)) = (stmts.last(), self.last_expr_value) {
                 let plain_call = self.last_plain_call.clone();
                 let w = self.confirm_wrapped_expr_for_slot(tail, result, block_ty, plain_call.as_ref(), true)?;
-                let s = self.confirm_scalar_option_expr_for_slot(tail, result, true)?;
+                let s = self.confirm_scalar_option_expr_for_slot(tail, result, block_ty, true)?;
                 (w, s)
             } else {
                 (false, false)
@@ -100,7 +100,7 @@ impl<'a> MirLowerer<'a> {
                 self.last_fresh_wrapped_block = Some((result, block_ty));
             }
             if tail_scalar_ok {
-                self.last_fresh_scalar_option_block = Some(result);
+                self.last_fresh_scalar_option_block = Some((result, block_ty));
             }
             result
         } else {
@@ -169,7 +169,7 @@ impl<'a> MirLowerer<'a> {
         let then_plain_call = self.last_plain_call.clone();
         let then_wrapped_ok =
             self.confirm_wrapped_expr_for_slot(then_branch, then_raw, expr_ty, then_plain_call.as_ref(), true)?;
-        let then_scalar_ok = self.confirm_scalar_option_expr_for_slot(then_branch, then_raw, true)?;
+        let then_scalar_ok = self.confirm_scalar_option_expr_for_slot(then_branch, then_raw, expr_ty, true)?;
         // A tagged branch value (`if v == nil: false else: v` with `v: any?`)
         // stored into a raw-scalar merge slot must be decoded, exactly like a
         // return/val slot; otherwise a boxed FALSE reads as true under the JIT.
@@ -191,7 +191,7 @@ impl<'a> MirLowerer<'a> {
             let else_plain_call = self.last_plain_call.clone();
             let ew =
                 self.confirm_wrapped_expr_for_slot(else_expr, ev, expr_ty, else_plain_call.as_ref(), true)?;
-            let es = self.confirm_scalar_option_expr_for_slot(else_expr, ev, true)?;
+            let es = self.confirm_scalar_option_expr_for_slot(else_expr, ev, expr_ty, true)?;
             (ev, ew, es)
         } else {
             // No else branch - use nil (0)
@@ -233,7 +233,7 @@ impl<'a> MirLowerer<'a> {
             self.last_fresh_wrapped_if = Some((dest, expr_ty));
         }
         if then_scalar_ok && else_scalar_ok && then_value == then_raw && else_value == else_raw {
-            self.last_fresh_scalar_option_if = Some(dest);
+            self.last_fresh_scalar_option_if = Some((dest, expr_ty));
         }
         Ok(dest)
     }
@@ -243,6 +243,7 @@ impl<'a> MirLowerer<'a> {
         local_idx: usize,
         value: &HirExpr,
         body: &HirExpr,
+        expr_ty: TypeId,
     ) -> MirLowerResult<VReg> {
         // Store the value into the local variable, then evaluate body
         let val_reg = self.lower_expr(value)?;
@@ -271,12 +272,31 @@ impl<'a> MirLowerer<'a> {
                     .fold((i64::MAX, i64::MIN), |(lo, hi), k| (lo.min(k), hi.max(k)));
                 let key_span = span.1.saturating_sub(span.0);
                 if cases.len() >= SWITCH_MIN_ARMS && (0..=SWITCH_MAX_SPAN).contains(&key_span) {
-                    return self.lower_int_switch(val_reg, body.ty, cases, default);
+                    let (dest, all_wrapped_ok, all_scalar_ok) =
+                        self.lower_int_switch(val_reg, expr_ty, cases, default)?;
+                    if all_wrapped_ok {
+                        self.last_fresh_wrapped_match = Some((dest, expr_ty));
+                    }
+                    if all_scalar_ok {
+                        self.last_fresh_scalar_option_match = Some((dest, expr_ty));
+                    }
+                    return Ok(dest);
                 }
             }
         }
 
-        self.lower_expr(body)
+        let body_reg = self.lower_expr(body)?;
+        let body_plain_call = self.last_plain_call.clone();
+        let wrapped_ok =
+            self.confirm_wrapped_expr_for_slot(body, body_reg, expr_ty, body_plain_call.as_ref(), true)?;
+        let scalar_ok = self.confirm_scalar_option_expr_for_slot(body, body_reg, expr_ty, true)?;
+        if wrapped_ok {
+            self.last_fresh_wrapped_match = Some((body_reg, expr_ty));
+        }
+        if scalar_ok {
+            self.last_fresh_scalar_option_match = Some((body_reg, expr_ty));
+        }
+        Ok(body_reg)
     }
 
     /// Lower a dense integer match as a Switch terminator with one block per
@@ -288,7 +308,7 @@ impl<'a> MirLowerer<'a> {
         result_ty: TypeId,
         cases: Vec<(i64, &HirExpr)>,
         default: &HirExpr,
-    ) -> MirLowerResult<VReg> {
+    ) -> MirLowerResult<(VReg, bool, bool)> {
         use crate::mir::effects::LocalKind;
         use crate::mir::function::MirLocal;
 
@@ -330,10 +350,17 @@ impl<'a> MirLowerer<'a> {
             };
         })?;
 
+        let mut all_wrapped_ok = true;
+        let mut all_scalar_ok = true;
+
         // Lower each arm body into its block, store result, jump to merge.
         for ((_, arm_body), (_, arm_block)) in cases.iter().zip(case_blocks.iter()) {
             self.set_current_block(*arm_block)?;
             let v = self.lower_expr(arm_body)?;
+            let arm_plain_call = self.last_plain_call.clone();
+            all_wrapped_ok &=
+                self.confirm_wrapped_expr_for_slot(arm_body, v, result_ty, arm_plain_call.as_ref(), true)?;
+            all_scalar_ok &= self.confirm_scalar_option_expr_for_slot(arm_body, v, result_ty, true)?;
             self.with_func(|func, current_block| {
                 let block = func.block_mut(current_block).unwrap();
                 block.instructions.push(MirInst::Store {
@@ -348,6 +375,10 @@ impl<'a> MirLowerer<'a> {
         // Default arm.
         self.set_current_block(default_id)?;
         let v = self.lower_expr(default)?;
+        let default_plain_call = self.last_plain_call.clone();
+        all_wrapped_ok &=
+            self.confirm_wrapped_expr_for_slot(default, v, result_ty, default_plain_call.as_ref(), true)?;
+        all_scalar_ok &= self.confirm_scalar_option_expr_for_slot(default, v, result_ty, true)?;
         self.with_func(|func, current_block| {
             let block = func.block_mut(current_block).unwrap();
             block.instructions.push(MirInst::Store {
@@ -360,7 +391,7 @@ impl<'a> MirLowerer<'a> {
 
         // Merge block: load the result and return it.
         self.set_current_block(merge_id)?;
-        self.with_func(|func, current_block| {
+        let dest = self.with_func(|func, current_block| {
             let dest = func.new_vreg();
             let block = func.block_mut(current_block).unwrap();
             block.instructions.push(MirInst::Load {
@@ -369,6 +400,7 @@ impl<'a> MirLowerer<'a> {
                 ty: result_ty,
             });
             dest
-        })
+        })?;
+        Ok((dest, all_wrapped_ok, all_scalar_ok))
     }
 }

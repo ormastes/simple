@@ -567,21 +567,53 @@ fn array_read_exempt(body: &[HirStmt], l: usize, local_ty: TypeId, prim_elems: b
 }
 
 /// `break` / `continue` statements in `stmts` that leave the list they sit
-/// in: nested through `if` arms, never through a loop (a loop nested in the
-/// list owns its own `break` / `continue`).
+/// in: nested through `if` statements and inline `Block`/`If`/`LetIn` (`match`)
+/// expressions, never through a loop or deferred body (a nested loop owns its
+/// own `break` / `continue`).
 fn collect_loop_exits(stmts: &[HirStmt], out: &mut Vec<usize>) {
     for s in stmts {
         match s {
             HirStmt::Break | HirStmt::Continue => out.push(s as *const HirStmt as usize),
             HirStmt::If {
-                then_block, else_block, ..
+                condition,
+                then_block,
+                else_block,
+                ..
             } => {
+                collect_loop_exits_expr(condition, out);
                 collect_loop_exits(then_block, out);
                 if let Some(b) = else_block {
                     collect_loop_exits(b, out);
                 }
             }
-            _ => {}
+            HirStmt::For { iterable, .. } => {
+                collect_loop_exits_expr(iterable, out);
+            }
+            HirStmt::While { .. } | HirStmt::Loop { .. } | HirStmt::Defer { .. } => {}
+            _ => {
+                for e in stmt_direct_exprs(s) {
+                    collect_loop_exits_expr(e, out);
+                }
+            }
+        }
+    }
+}
+
+fn collect_loop_exits_expr(e: &HirExpr, out: &mut Vec<usize>) {
+    match &e.kind {
+        HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+            collect_loop_exits(stmts, out);
+        }
+        HirExprKind::Lambda { .. }
+        | HirExprKind::GeneratorCreate { .. }
+        | HirExprKind::FutureCreate { .. }
+        | HirExprKind::ActorSpawn { .. } => {}
+        _ => {
+            let mut children = Vec::new();
+            expr_children(e, &mut children);
+            for c in children {
+                collect_loop_exits_expr(c, out);
+            }
         }
     }
 }
@@ -2149,14 +2181,22 @@ pub(crate) fn compute_leaf_borrow_params(
 /// (`is_ok`/`is_err`/`is_some`/`is_none`).
 pub(crate) const VARIANT_TESTS: &[&str] = &["rt_enum_check_variant", "rt_is_some", "rt_is_none"];
 
+pub(super) fn is_match_exhausted_panic(e: &HirExpr) -> bool {
+    e.ty == TypeId::NIL
+        && matches!(&e.kind, HirExprKind::BuiltinCall { name, .. } if name == "rt_panic")
+}
+
 /// Classify a scalar `Option` RHS as `(some_arms, none_arms)`, recursing
-/// through `if`/`else` conditional and tail-expression block arms.
+/// through `if`/`else`, tail-expression block, and `match` (`LetIn`) arms.
 pub(super) fn scalar_option_write_kind(e: &HirExpr) -> Option<(usize, usize)> {
     if is_direct_scalar_some(e) {
         return Some((1, 0));
     }
     if is_direct_scalar_none(e) {
         return Some((0, 1));
+    }
+    if is_match_exhausted_panic(e) {
+        return Some((0, 0));
     }
     match &e.kind {
         HirExprKind::If {
@@ -2172,6 +2212,7 @@ pub(super) fn scalar_option_write_kind(e: &HirExpr) -> Option<(usize, usize)> {
             Some(HirStmt::Expr(tail)) => scalar_option_write_kind(tail),
             _ => None,
         },
+        HirExprKind::LetIn { body, .. } => scalar_option_write_kind(body),
         _ => None,
     }
 }
@@ -2463,7 +2504,7 @@ struct WrappedPrivacy {
 }
 
 /// Collect fresh wrapped callees across an initializer or reassignment RHS
-/// (`fresh_call(...)`, `None` for `Option`, or `if`/`else` conditional /
+/// (`fresh_call(...)`, `None` for `Option`, or `if`/`else` / `match` (`LetIn`) /
 /// tail-expression block arms whose every leaf is one of those). Returns
 /// `None` if any arm is unproven, missing an `else` arm, or has a mismatched
 /// wrapper type.
@@ -2482,12 +2523,16 @@ fn wrapped_expr_sources(
     if is_option && is_direct_scalar_none(e) {
         return Some(0);
     }
+    if is_match_exhausted_panic(e) {
+        return Some(0);
+    }
+    let ty_ok = same_wrapped_type(local_ty, e.ty) || (is_option && e.ty == TypeId::NIL);
     match &e.kind {
         HirExprKind::If {
             then_branch,
             else_branch: Some(else_branch),
             ..
-        } if same_wrapped_type(local_ty, e.ty) => {
+        } if ty_ok => {
             let saved = callees.len();
             let then_fresh =
                 wrapped_expr_sources(then_branch, local_ty, is_option, wrapped, same_wrapped_type, callees)?;
@@ -2499,11 +2544,14 @@ fn wrapped_expr_sources(
             };
             Some(then_fresh + else_fresh)
         }
-        HirExprKind::Block(stmts) if same_wrapped_type(local_ty, e.ty) => {
+        HirExprKind::Block(stmts) if ty_ok => {
             let Some(HirStmt::Expr(tail)) = stmts.last() else {
                 return None;
             };
             wrapped_expr_sources(tail, local_ty, is_option, wrapped, same_wrapped_type, callees)
+        }
+        HirExprKind::LetIn { body, .. } if ty_ok => {
+            wrapped_expr_sources(body, local_ty, is_option, wrapped, same_wrapped_type, callees)
         }
         _ => None,
     }
