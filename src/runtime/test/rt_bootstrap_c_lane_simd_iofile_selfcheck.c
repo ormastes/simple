@@ -15,19 +15,21 @@
  * comment above the new functions in runtime_simd_dispatch.c for the full
  * derivation.
  *
- * Build (links against the standalone-compiled runtime_native.o and
- * runtime_simd_dispatch.o, i.e. the exact TUs the core-C bootstrap archive
- * is made from -- same recipe as rt_bootstrap_c_lane_atomic_math_time_selfcheck.c
- * beside this file):
- *   cc -c -std=gnu11 -ffunction-sections -DSIMPLE_CORE_C_STANDALONE=1 \
+ * Build (links against the standalone-compiled runtime_native.o,
+ * runtime_simd_dispatch.o and runtime_memory.o (rt_alloc), i.e. TUs the
+ * core-C bootstrap archive is made from; clang only, never GCC):
+ *   clang -c -std=gnu11 -ffunction-sections -DSIMPLE_CORE_C_STANDALONE=1 \
  *      -DSIMPLE_RUNTIME_MEMORY_OWNER=1 -DSIMPLE_RUNTIME_PROCESS_OWNED_STRING_FREE=1 \
  *      -Isrc/runtime -Isrc/runtime/platform -D_GNU_SOURCE \
  *      src/runtime/runtime_native.c -o rn.o
- *   cc -c -std=gnu11 -ffunction-sections -Isrc/runtime -D_GNU_SOURCE \
+ *   clang -c -std=gnu11 -ffunction-sections -Isrc/runtime -D_GNU_SOURCE \
  *      src/runtime/runtime_simd_dispatch.c -o rsd.o
- *   cc -std=gnu11 -Wl,--gc-sections \
+ *   clang -c -std=gnu11 -ffunction-sections -DSIMPLE_CORE_C_STANDALONE=1 \
+ *      -DSIMPLE_RUNTIME_MEMORY_OWNER=1 -Isrc/runtime -Isrc/runtime/platform \
+ *      src/runtime/runtime_memory.c -o runtime_memory.o
+ *   clang -std=gnu11 -Wl,--gc-sections \
  *      src/runtime/test/rt_bootstrap_c_lane_simd_iofile_selfcheck.c \
- *      rn.o rsd.o -lpthread -lm -ldl -o selfcheck && ./selfcheck
+ *      rn.o rsd.o runtime_memory.o -lpthread -lm -ldl -o selfcheck && ./selfcheck
  */
 #include <stdbool.h>
 #include <stdint.h>
@@ -35,6 +37,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+/* runtime_native.o alone does not define spl_panic (the archive takes it from
+ * runtime.c); rt_io_file_* contract violations reference it since
+ * 2026-12-09's raise decision. Same observable contract: print, abort. */
+void spl_panic(const char* msg) {
+    fprintf(stderr, "PANIC: %s\n", msg ? msg : "");
+    abort();
+}
 
 /* ---- rt_simd_* under test ---- */
 extern void* rt_alloc(int64_t size);

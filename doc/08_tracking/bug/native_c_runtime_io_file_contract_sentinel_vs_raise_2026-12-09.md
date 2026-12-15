@@ -2,7 +2,7 @@
 
 - **ID:** `native_c_runtime_io_file_contract_sentinel_vs_raise_2026-12-09`
 - **Severity:** P3
-- **Status:** open
+- **Status:** verification_pending (2026-12-15: option 1 implemented — the C arms panic with the seed texts; see the shard note and `src/runtime/test/rt_io_file_contract_raise_selfcheck.c`. Needs a rebuilt runtime archive for native Simple-level verification.)
 - **Layer:** `src/runtime/runtime_native.c` (`rt_io_file_open`, `rt_io_file_seek`, `rt_io_file_read`, `rt_io_file_read_all*`, `rt_io_file_close`)
 - **Split from:** `selfhosted_interpreter_io_arms_sentinel_vs_seed_raise_2026-12-09` (interpreter lane fixed)
 
