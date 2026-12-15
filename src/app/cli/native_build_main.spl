@@ -4673,7 +4673,15 @@ fn _run_native_build_worker_request_v1(
     # it while the run directory is still ours, then hand the directory back.
     var ice_dead_lines: [text] = []
     var ice_dead_summary = ""
-    if code != 0:
+    # A worker the timeout wrapper killed did not die inside a module: the
+    # module in flight merely held the breadcrumb when the budget ran out
+    # (2026-12-16 macOS Stage 2: a 32-line struct module was blamed as an
+    # attributed hir_lower ICE 3.5 s before the 10800 s kill). Name it as
+    # progress, not as an ICE; the timeout line below reports the failure.
+    if native_build_worker_timed_out_v1(code as i64, stderr):
+        for crumb in ice_boundary_dead_worker_modules():
+            stderr_write("note: native-build worker timed out while {crumb.phase} of module {crumb.module_name} was in flight (not an ICE).\n")
+    elif code != 0:
         ice_dead_lines = ice_boundary_attribute_dead_worker_with_stderr(code as i64, stderr)
     # Merge every writer's rows into ice_receipt.tsv while the directory is ours.
     val ice_merged_summary = ice_boundary_merge_receipt(ice_owned)
@@ -4814,6 +4822,14 @@ pub fn native_build_dll_init_recovery_lines_v1(output_path: text) -> [text]:
 pub fn native_build_worker_failure_lines_v1(code: i64, stderr: text, simple_bin: text, timeout_secs: i64) -> [text]:
     """Tail diagnostic lines for a failed (non-zero) worker, by exit-status class."""
     native_build_worker_failure_lines_for_output_v1(code, stderr, simple_bin, timeout_secs, "")
+
+# reason: raw worker exit status + stderr, same contract as native_build_worker_failure_lines_v1
+@allow(primitive_api)
+pub fn native_build_worker_timed_out_v1(code: i64, stderr: text) -> bool:
+    """The timeout wrapper killed the worker: -1 plus the wrapper's
+    `[TIMEOUT:` marker, and not a core dump (same rule as the failure lines)."""
+    code == -1 and stderr.contains("[TIMEOUT:") and
+        not (stderr.contains("dumped core") or stderr.contains("core dumped"))
 
 # reason: internal CLI DLL-init retry/diagnostic helper exported for unit specs
 @allow(primitive_api)
