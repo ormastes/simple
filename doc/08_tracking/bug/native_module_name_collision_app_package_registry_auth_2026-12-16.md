@@ -4,7 +4,7 @@
 - **Severity:** P2
 - **Status:** open — owner decision needed (which tree owns the package registry API)
 - **Branch:** release/1.0.0 at `0ba59107f31`
-- **Repro:** `test/01_unit/compiler/driver/native_module_name_collision_spec.spl` (4 green, 2 red)
+- **Repro:** `test/01_unit/compiler/driver/native_module_name_collision_spec.spl` (4/4 green, pins the collision check) and `test/01_unit/compiler/driver/package_registry_single_owner_spec.spl` (2/2 red, `@tag:in-development`, the real-tree owner invariant)
 
 ## Symptom
 
@@ -43,7 +43,7 @@ rewrite, so the effective module set is a per-leaf UNION:
 
 | import | pure-Simple driver (`_driver_resolve_entry_import`) | Rust seed |
 |---|---|---|
-| `app.package.registry.auth` | `src/app/package/registry/auth.spl` | nested (`save_token_to` runs) |
+| `app.package.registry.auth` | `src/app/package/registry/auth.spl` | nested (a call to nested-only `save_token_to` runs and returns false) |
 | `app.package.registry.verify` | `src/app/package.registry/verify.spl` | **unresolved** (E1034) |
 
 So the dotted `auth/config/index/oci/signing/trust/types` are shadowed dead
@@ -95,12 +95,18 @@ The `config` URL layout must match the registry server
 
 ## Verification
 
-- Red today (seed, worktree `src/compiler`):
-  `native_module_name_collision_spec`: 4 passed, 2 failed (the two real-tree
-  cases). Green is expected after the merge, with no compiler change.
+- Red today (seed `bin/simple`, worktree `src/compiler`, 2026-12-16):
+  `package_registry_single_owner_spec` 0/2 (auth binds `src/app/package/registry`,
+  verify binds `src/app/package.registry`; collision message on the real tree).
+  `native_module_name_collision_spec` 4/4 (collision check behaves as intended).
+  Existing `driver_source_loading_spec` is 6/10 at the release tip; one of the
+  four failures is this bug: `expected src/app/package/registry/signing.spl to
+  equal src/app/package.registry/signing.spl`. Green is expected after the
+  merge, with no compiler change.
 - After the merge, re-run `driver_source_loading_spec` and a native-build with
   `--source src/app` to confirm the collision is gone end to end.
 
-Related, still open: hyphen/underscore directory collisions under
-`src/app/llm_caret/claude_full/` (noted in the 2026-07-24 record) can keep a
+Related, still open: hyphen/underscore directory twins still exist under
+`src/app/llm_caret/claude_full/components/agents/` (`new-agent-creation` and
+`new_agent_creation`, plus `wizard-steps`; noted in the 2026-07-24 record), which can keep a
 whole-`src/app` native-build red for an unrelated reason.
