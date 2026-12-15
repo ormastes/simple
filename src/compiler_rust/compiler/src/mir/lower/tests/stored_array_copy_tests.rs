@@ -624,6 +624,82 @@ fn f() -> i64:
     assert_eq!(copies_in(src, "f"), 1);
 }
 
+// fresh_seed_prepare_text_copies_atlas_2026-12-15: a `me` call that touches
+// only other fields is no write of the stored one. Every such call after
+// `Batch(pixels: self.live.pixels)` copied the 4 MB font atlas.
+const OWNER_SRC: &str = "class Pixels:
+    data: [i64]
+
+class Batch:
+    pixels: [i64]
+
+class Renderer:
+    live: Pixels
+    count: i64
+    quads: [i64]
+
+    me bump():
+        self.count = self.count + 1
+        self.quads = [self.count]
+
+    me bump_twice():
+        self.bump()
+        self.bump()
+
+    me poke():
+        self.live.data[0] = 9
+
+    me poke_via_helper():
+        self.bump()
+        self.poke()
+
+    me take_off():
+        var a = self.live.data
+        self.live.data = []
+        a[0] = 9
+        self.live.data = a
+
+    me leak_self():
+        keep(self)
+
+";
+
+fn owner_case(call: &str) -> String {
+    format!(
+        "{OWNER_SRC}fn keep(r: Renderer) -> i64:
+    r.count
+
+fn f() -> i64:
+    var r = Renderer(live: Pixels(data: [1, 2]), count: 0, quads: [])
+    val b = Batch(pixels: r.live.data)
+    r.{call}()
+    b.pixels[0]
+"
+    )
+}
+
+#[test]
+fn owner_method_touching_other_fields_keeps_no_copy() {
+    assert_eq!(copies_in(&owner_case("bump"), "f"), 0);
+    assert_eq!(copies_in(&owner_case("bump_twice"), "f"), 0);
+}
+
+#[test]
+fn owner_method_writing_the_stored_field_copies() {
+    assert_eq!(copies_in(&owner_case("poke"), "f"), 1);
+    assert_eq!(copies_in(&owner_case("poke_via_helper"), "f"), 1);
+}
+
+#[test]
+fn owner_method_taking_the_field_off_copies() {
+    assert_eq!(copies_in(&owner_case("take_off"), "f"), 1);
+}
+
+#[test]
+fn owner_method_letting_self_escape_copies() {
+    assert_eq!(copies_in(&owner_case("leak_self"), "f"), 1);
+}
+
 #[test]
 fn self_rebinding_does_not_end_the_mutation_scan() {
     let src = "fn f() -> i64:

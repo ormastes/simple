@@ -122,6 +122,11 @@ pub(super) struct StoredArrayCopyPlanner<'p> {
     /// user function of that name exists, `Some(None)` when it may write the
     /// receiver with no single body to scan, else that body and the index.
     pub ufcs_receiver: &'p dyn Fn(TypeId, &str) -> Option<Option<(&'p [HirStmt], usize)>>,
+    /// `(receiver type, method)`: the single in-module body of that instance
+    /// method and its `self` local index; `None` when there is no single body
+    /// to scan (builtin, trait or type-parameter receiver, another module,
+    /// overloads, a static method).
+    pub method_self: &'p dyn Fn(TypeId, &str) -> Option<(&'p [HirStmt], usize)>,
     /// A callee with no single body in this module (same-named overloads,
     /// imported, `extern` / `rt_*`, a function-value global): it may write a
     /// by-value array argument.
@@ -135,6 +140,9 @@ pub(super) struct StoredArrayCopyPlanner<'p> {
     param_count: usize,
     /// Memoized by stable HIR body address and parameter index for this plan.
     writes: std::cell::RefCell<std::collections::HashMap<(usize, usize), bool>>,
+    /// `owner_method_may_write`, memoized by method body address and the
+    /// watched path below its `self`.
+    owner_writes: std::cell::RefCell<std::collections::HashMap<(usize, Vec<Pat>), bool>>,
     depth: std::cell::Cell<usize>,
 }
 
@@ -402,6 +410,91 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         hit
     }
 
+    /// Method `method` of `recv` may write the place `watch` below its `self`.
+    /// Cleared only when its single in-module body never mentions a `self`
+    /// place overlapping `watch` (a mention, not only a syntactic write: the
+    /// take-off `var a = self.pixels; a[i] = v; self.pixels = a` writes it
+    /// through an alias), never lets bare `self` escape, and every method it
+    /// calls on `self` is cleared the same way. No single body, recursion and
+    /// the depth cap all count as a write.
+    fn owner_method_may_write(&self, recv: TypeId, method: &str, watch: &[Pat]) -> bool {
+        let Some((body, me)) = (self.method_self)(recv, method) else {
+            return true;
+        };
+        let key = (body.as_ptr() as usize, watch.to_vec());
+        if let Some(hit) = self.owner_writes.borrow().get(&key) {
+            return *hit;
+        }
+        let depth = self.depth.get();
+        if depth >= 16 {
+            return true;
+        }
+        self.owner_writes.borrow_mut().insert(key.clone(), true);
+        self.depth.set(depth + 1);
+        let hit = body.iter().any(|s| self.self_stmt_touches(s, me, watch));
+        self.depth.set(depth);
+        self.owner_writes.borrow_mut().insert(key, hit);
+        hit
+    }
+
+    fn self_stmt_touches(&self, stmt: &HirStmt, me: usize, watch: &[Pat]) -> bool {
+        matches!(stmt, HirStmt::Let { local_index, .. } if *local_index == me)
+            || stmt_direct_exprs(stmt)
+                .into_iter()
+                .any(|e| self.self_expr_touches(e, me, watch))
+            || child_stmt_lists(stmt)
+                .into_iter()
+                .any(|l| l.iter().any(|s| self.self_stmt_touches(s, me, watch)))
+    }
+
+    fn self_expr_touches(&self, e: &HirExpr, me: usize, watch: &[Pat]) -> bool {
+        match &e.kind {
+            // Bare `self` anywhere else (an argument, a binding, a return)
+            // escapes to code not scanned here.
+            HirExprKind::Local(x) => *x == me,
+            HirExprKind::MethodCall {
+                receiver, method, args, ..
+            } if is_local(receiver, me) => {
+                args.iter().any(|a| self.self_expr_touches(a, me, watch))
+                    || self.owner_method_may_write(receiver.ty, method, watch)
+            }
+            HirExprKind::FieldAccess { .. } | HirExprKind::Index { .. } if root_local(e) == Some(me) => {
+                let path = place_pats(e).map(|(_, p)| p).unwrap_or_default();
+                if pats_prefix(&path, watch) || pats_prefix(watch, &path) {
+                    return true;
+                }
+                // A disjoint place: only its index expressions can reach `self`.
+                let mut cur = e;
+                loop {
+                    match &cur.kind {
+                        HirExprKind::FieldAccess { receiver, .. } => cur = receiver,
+                        HirExprKind::Index { receiver, index } => {
+                            if self.self_expr_touches(index, me, watch) {
+                                return true;
+                            }
+                            cur = receiver;
+                        }
+                        _ => return false,
+                    }
+                }
+            }
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+                stmts.iter().any(|s| self.self_stmt_touches(s, me, watch))
+            }
+            // A closure body may run later, with its captures numbered apart
+            // from this body's locals.
+            HirExprKind::Lambda { .. }
+            | HirExprKind::GeneratorCreate { .. }
+            | HirExprKind::FutureCreate { .. }
+            | HirExprKind::ActorSpawn { .. } => true,
+            _ => {
+                let mut children = Vec::new();
+                expr_children(e, &mut children);
+                children.into_iter().any(|c| self.self_expr_touches(c, me, watch))
+            }
+        }
+    }
+
     /// An array-typed local, or a field/index place rooted at a local (`st.data`,
     /// `w[0]`): the root local is what later writes are checked against.
     fn array_local(&self, v: &HirExpr) -> Option<usize> {
@@ -542,10 +635,20 @@ impl<'p> StoredArrayCopyPlanner<'p> {
             } if root_local(receiver) == Some(r) => {
                 let deep = matches!(probe, Probe::Changes(watch, _)
                     if place_pats(receiver).is_some_and(|(_, w)| pats_prefix(watch, &w)));
-                // A user method on an enclosing object can write its array field.
+                // A user method on an enclosing object can write its array
+                // field -- unless its body (and every method it calls on
+                // `self`) never touches the watched path below `self`: a
+                // scalar-field setter after `S(buf: self.live.pixels)` copied
+                // the whole buffer per call
+                // (fresh_seed_prepare_text_copies_atlas_2026-12-15).
                 let owner = !(self.is_array)(receiver.ty)
-                    && matches!(probe, Probe::Changes(watch, _)
-                        if place_pats(receiver).is_some_and(|(_, w)| pats_prefix(&w, watch)));
+                    && match probe {
+                        Probe::Changes(watch, _) => place_pats(receiver).is_some_and(|(_, w)| {
+                            pats_prefix(&w, watch)
+                                && self.owner_method_may_write(receiver.ty, method, &watch[w.len()..])
+                        }),
+                        Probe::Mentions => false,
+                    };
                 owner || deep && MUTATING_METHODS.contains(&method.as_str())
                     || args.iter().any(|a| self.expr_hits(a, r, probe))
             }
@@ -744,6 +847,22 @@ impl<'a> MirLowerer<'a> {
             };
             Some((!p.is_mutable()).then_some((f.body.as_slice(), idx)))
         };
+        let method_self = |recv: TypeId, method: &str| -> Option<(&[HirStmt], usize)> {
+            if is_builtin(recv) {
+                return None;
+            }
+            let type_name = registry.get_type_name(recv)?;
+            if self.trait_infos.is_some_and(|t| t.contains_key(type_name)) {
+                return None;
+            }
+            let name = format!("{type_name}.{method}");
+            if self.private_dup_overloads.contains_key(&name) {
+                return None;
+            }
+            let f = self.hir_functions_by_name.get(&name)?;
+            let idx = f.params.iter().position(|p| p.name == "self")?;
+            Some((f.body.as_slice(), idx))
+        };
         let mut planner = StoredArrayCopyPlanner {
             is_array: &is_array,
             scalar_projection: &|name, literal| self.literal_scalar_projection(name, literal),
@@ -752,6 +871,7 @@ impl<'a> MirLowerer<'a> {
             mut_param: &mut_param,
             method_param: &method_param,
             ufcs_receiver: &ufcs_receiver,
+            method_self: &method_self,
             foreign_callee: &|callee| {
                 // Same-named overloads have no single body to scan either.
                 self.private_dup_overloads.contains_key(callee)
@@ -766,6 +886,7 @@ impl<'a> MirLowerer<'a> {
             counting: false,
             param_count,
             writes: Default::default(),
+            owner_writes: Default::default(),
             depth: Default::default(),
         };
         planner.plan(body);
