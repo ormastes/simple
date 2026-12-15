@@ -207,3 +207,63 @@ CODEGEN_X86_NATIVE_PROBE: PASS (host-static/dynload policy + MachVerify + byte-i
 - `sh scripts/audit/direct-env-runtime-guard.shs --working` -> `STATUS: PASS`
 - `sh scripts/audit/compiler-sync-io-audit.shs --check` -> `PASS — 5 pure async/Carbon core(s) clean, 12 compiler/interpreter/CLI layer(s) within sync-IO ratchet (10 improved)`
 - `sh test/01_unit/scripts/build_carbon_libs_test.shs` -> `PASS — all 10 carbon lib pack selftests passed`
+
+## 0d. 2026-12-15 Checked Interpreter Completion (`MirInterpreter` + HIR + `simple spy run`) & Stage-2 Native Qualification
+
+- **Host / Triple:** Linux (`aarch64-unknown-linux-gnu`)
+- **Stage-2 Compiler (`core-host-slim`):** SHA-256 `71b9bc925a1cb8dbf70f866aafa943a79c93f484f0336077496745a10305fd82` (`--backend cranelift --runtime-bundle core-c-bootstrap`)
+- **Spec Seed (`spl_memtrack_*` enabled):** SHA-256 `3eafe20fb05b0cd0b5a05b36e7a1e1f5c8575bd7365cfe7dc8e1cc7cca2f230c`
+- **Plan Reference:** [spy_interpreter_completion_carbon_plan_2026-12-15.md](../../../03_plan/release/1.0.0/spy_interpreter_completion_carbon_plan_2026-12-15.md)
+
+### Native Stage-2 Binaries & Shared-Library Isolation (No LLVM / Clang / Z3)
+
+| Binary | Entrypoint | Closure | SHA-256 Digest | `ldd` Libraries |
+|---|---|---:|---|---|
+| `simple_spy` | `src/app/spy/main.spl` | 661 modules (607 obj + 54 objless) | `6c40fa4500ceef85e345b0a47d2466a286632a2a17d73d8bea166170fa3d54d3` | `linux-vdso.so.1`, `libc.so.6`, `libm.so.6`, `/lib/ld-linux-aarch64.so.1` |
+| `spy_native_qual_probe` | `test/fixtures/spy/native_qual_probe/main.spl` | 195 modules (170 obj) | `3768002d9a9cec0b035e04f9a0f8a318a575534788e313d69441d395fea20f6b` | `linux-vdso.so.1`, `libc.so.6`, `libm.so.6`, `/lib/ld-linux-aarch64.so.1` |
+
+Note: Native link of the 661-module `simple_spy` closure added `SPL_RT_TRAP2(rt_actor_try_send)` in `src/runtime/runtime_native.c` (sibling to `rt_actor_spawn`/`rt_actor_join`/`rt_actor_recv`) and removed `rt_actor_try_send` from `scripts/check/runtime_link_completeness_allow.sdn`.
+
+### `spy_native_qual_probe` Green & Non-Vacuity Red Runs
+
+- Green run (`EXIT=0`):
+  - `VM_RSS_SOAK_AUDIT: warm_kb=8832 end_kb=9432 delta_kb=600` (1,000-cycle soak plateau)
+  - `CODEGEN_AB_BA_PARITY_30: base_med_us=6 cand_med_us=7`
+  - **14 / 14** SPipe specs + `spipe-docgen` manuals: `scan=95..100`, `gate=95..100`, `blockers=0`, `mirror=current` (including `spy_mir_and_hir_interpreter_production_spec.spl` and `spy_checked_interpreter_e2e_spec.spl`)
+  - Includes native compiled Todo 1208 TSan FastTrack snapshot isolation verification (`tsan_native_snapshot_isolation`)
+  - `SPY_SAN_NATIVE_QUAL_PROBE: PASS (Tracks 0-3 + Joint 1 & 2 + TSan native snapshot + zero-leak VmRSS + 30-pair AB/BA + 14 SPipe GATE>=95/SCAN>=95 verified)`
+- Red non-vacuity check (`--deliberate-red`, `EXIT=1`):
+  - `DELIBERATE_RED: stale_check_ok=false payload_exposed=false (exiting 1 as required)`
+
+### Native `simple_spy` End-to-End CLI Matrix (`6c40fa45...`)
+
+1. `capabilities --format sdn` & `--format json`: `provider: "mir_interpreter"`, `sklee_residency: "dynloadable_on_demand"`, `codegen_selected_residency: "host_default_static_resident"`, exit `0`.
+2. `enable --profile profile.sdn --request-id req-1`: `map_epoch: 2`, `code_generation: 1`, `activation_epoch: 1`, `coverage_status: "complete"`, exit `0`.
+3. `enable --request-id req-1` retry: idempotent replay preserving `map_epoch: 2`, exit `0`.
+4. Negative attr gate: `@no_sanitize(undefined)` without `reason` failed closed (`E_NOSAN_REASON_REQUIRED`), exit `1`.
+5. `run --file fixture.spl --engine mir --entry trigger_div_zero --arg 10 --arg 0 --expect-defect --format sdn`: emitted `ARITH-DIV-01` (`undefined.divide_by_zero`, `payload_exposed: false`, `checked_fn_runs: 1`), exit `0`.
+6. `run --file fixture.spl --engine hir --entry trigger_div_zero --arg 10 --arg 0 --expect-defect --format json`: `{"ok":false,"engine":"hir_interpreter","finding_count":1,...}`, exit `0`.
+7. `status` & `findings`: decoded 2 `SPYE` frames (`frames_decoded: 2`, `finding_count: 1`, `terminal_seen: true`, `ARITH-DIV-01`), exit `0`.
+8. `sklee replay --file fixture.spl --entry trigger_div_zero --arg 10 --arg 0 --engine mir --expect-defect`: `finding_status: "confirmed"`, `finding_count: 1`, `witness_id: "wit-cli-replay-01"`, exit `0`.
+9. `demo-joint --out-dir ...`: live `MirInterpreter` Track 1 (`__spy_pool_*`) + Track 2 (`check_masked_lanes_v1`): `pool_stale_caught: true`, `pool_valid_ok: true`, `gather_pass_masks: 8`, `gather_fail_masks: 8`, `cross_track_complete: true`, `findings` decoded 3 frames / 2 `POOL-STALE-HANDLE-01` findings (`expected_generation: 1`, `observed_generation: 2`, `payload_exposed: false`), exit `0`.
+10. `disable --request-id req-off`: `execution_status: "completed"`, `drained: true`, exit `0`.
+
+*(CLI invocation note: standalone `simple_spy` receives `all_args[1] == "run"`, which `std.nogc_sync_mut.sffi.cli_args.get_cli_args()` skips if `all_args[2]` ends with `.spl`; passing `--file <path.spl>` works in both standalone `simple_spy` and `simple spy run`.)*
+
+### Sharded SSpec & MCP Integration Matrix
+
+- **41 / 41** active Spy & sanitizer specs PASS across 4 isolated-cache shards:
+  - Shard 1 (9/9): `checked_ops_arith`, `sanitizer_profile_strict`, `sklee_scalar_and_profile`, `sanitize_attribute_tag`, `highly_dynloadable_codegen_policy`, `resource_interp_drop`, `sanitizer_facade_lease`, `msan_tsan_lsan_engines`, `sanitizer`.
+  - Shard 2 (9/10; 9/9 active Spy/sanitizer): `asan_reuse_and_bounds`, `core_dir_shadow_refund`, `core_dir_shadow_refund_paths`, `tsan_fasttrack_mut_param`, `tsan_release_snapshot_isolation`, `tsan_token_rerelease_snapshot`, `sync_facade_forwarding`, `spy_mem_view`, `spy_profile_v2_report`. (`test/01_unit/memleak/sanitizer_config_spec.spl` is pre-existing `@tag:in-development` targeting removed `src/compiler_cpp/` files.)
+  - Shard 3 (15/15): cooperative `{asan,lsan,msan,tsan,ubsan}_facade_spec.spl` across `nogc_async_mut`, `gc_async_mut`, `gc_sync_mut`.
+  - Shard 4 (8/8): `sklee_dynload_pool_and_replay`, `spy_broker_and_evidence_recovery`, `checked_native_simd_and_gpu_kernel`, `spy_interp_and_loader_switch`, `spy_mir_and_hir_interpreter_production`, `spy_joint_pool_and_gather_e2e`, `spy_checked_interpreter_e2e`, `spy_profile_command`.
+- **MCP Stdio Smoke (`test/02_integration/app/mcp_stdio_integration_spec.spl`):** **16 / 16 PASS** (`Duration: 28832ms`) using wrapper exporting `SIMPLE_MCP_TOOL_SET=all`.
+- **Static & Policy Audits:** `check-lib-unit-graph.shs` PASS, `direct-env-runtime-guard.shs` PASS, `build_carbon_libs_test.shs` PASS, `find doc/06_spec -name '*_spec.spl' | wc -l == 0`.
+
+### Todo 1204–1208 Reconciliation
+
+- **Todo 1205 (Closed):** `MirInterpreter.set_spy_plan_v1` wired into `app.compile.spy_mir_interp_runner_v1` + `app.spy` CLI (`simple spy run` / `sklee replay` / `demo-joint`), verified in integration/E2E specs and native `simple_spy`.
+- **Todo 1206 (Closed):** All 5 modules (`sanitize_attrs_v1`, `spy_broker_endpoint_v1`, `checked_native_pilot_v1`, `spy_variant_switch_v1`, `lsan_reachability_v1`) wired into active compiler/app/sanitizer owners.
+- **Todo 1208 (Closed):** `tsan_fasttrack_v1` deep-copies clock snapshots and `shared_readers` and immutably rebuilds clocks on `_clock_set`; verified in unit specs (`4/4`, `3/3`) AND native machine code inside `spy_native_qual_probe`.
+- **Todo 1204 (Open — Slim-Core Test Runner):** Stage-2 `core-host-slim` probe (`simple_selfhost test ...`) exited 2 with `CORE-E-OPTIONAL-TOOL` (`simple_test_runner` not installed in slim-core binary).
+- **Todo 1207 (Open — Stage-3 Target):** Row 1207 specifies a Stage-3 compiler native build of the 719-module `driver_xray_policy` closure; host compiler here is Stage-2 (`core-host-slim`).

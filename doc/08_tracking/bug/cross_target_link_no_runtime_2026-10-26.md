@@ -31,3 +31,8 @@ was a stale runtime copy. The symbol is defined at
 `src/compiler/70.backend/backend/llvm_native_link_orchestrator.spl` (host C
 runtime/entry compilation gate). Cross targets need a target-triple-driven
 runtime build (clang/lld only; never GCC).
+
+## Verification
+
+Verification: `sh scripts/check/check-cross-target-link.shs --bin build/s2hw/stage2.exe --target i686-w64-mingw32` (substitute the current Stage 2/3 compiler; repeat `--target` for more triples).
+FAILS on `host C runtime/entry compilation unsupported`, a non-zero native-build, or no executable; PASS = every cross target links a hello world. Self-test: `sh scripts/check/check-cross-target-link.shs --selftest`.

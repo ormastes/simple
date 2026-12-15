@@ -12,7 +12,7 @@ use std.common.contracts.distributed_control_v2.distributed_grant_authorize_v2
 use std.common.sdn.value.SdnValue
 use std.common.sdn.encode.sdn_encode_canonical
 use std.nogc_sync_mut.io.file_ops.{file_lock, file_unlock, file_create_exclusive, secure_temp_dir, file_read_regular_no_follow_bounded}
-use std.nogc_sync_mut.file_system.permissions.file_set_mode
+use std.nogc_sync_mut.sosix.secret_file_v1.secret_file_restrict_v1
 use std.nogc_sync_mut.sffi.fs.file_atomic_write_mode
 use std.nogc_sync_mut.sosix.entropy.sosix_random_hex
 use std.nogc_sync_mut.sosix.time.sosix_time_now_unix_micros
@@ -48,6 +48,11 @@ fn host_claim_record_v1(binding: HostEnrollmentBindingV1, operation_id: text,
 
 fn host_claim_publish_v1(path: text, bytes: text) -> Result<bool, text>:
     if not file_atomic_write_mode(path, bytes, 0o600): return Err("host-claim-object-publication-failed:" + path)
+    # Pin the SOSIX owner-only form on the published object: on POSIX a
+    # redundant chmod 0600; on Windows the protected current-user DACL that
+    # secret_file_is_owner_only_v1 checks (whatever ACL the atomic replace's
+    # runtime lane produced; prebuilt seeds may carry none).
+    if not secret_file_restrict_v1(path): return Err("host-claim-object-publication-failed:" + path)
     if file_read_regular_no_follow_bounded(path, 1048576)? != bytes:
         return Err("host-claim-object-readback-mismatch:" + path)
     Ok(true)
@@ -83,7 +88,8 @@ fn host_claim_locked_v1(binding: HostEnrollmentBindingV1, credential: HostEnroll
     if not file_create_exclusive(claim_path, pending): return Err("host-claim-already-present-or-unavailable")
     # No rollback from here: publication failure or unknown state keeps the
     # machine claimed; a later invocation must not allocate a second root.
-    if not file_set_mode(claim_path, 0o600): return Err("host-claim-mode-failed")
+    # SOSIX owner-only: chmod 0600 on POSIX, protected DACL on Windows.
+    if not secret_file_restrict_v1(claim_path): return Err("host-claim-mode-failed")
     if file_read_regular_no_follow_bounded(claim_path, 1048576)? != pending: return Err("host-claim-pending-readback-mismatch")
     val root = secure_temp_dir(binding.machine_parent, "host-root-")?
     # Publish the partial root immediately. A crash/write failure before this

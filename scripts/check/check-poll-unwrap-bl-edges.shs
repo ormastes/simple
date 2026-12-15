@@ -1,0 +1,65 @@
+#!/bin/sh
+# Verification for unwrap_still_rebinds_to_poll_unwrap_at_closure_scale_2026-09-13.
+# Counts call/bl edges to `Poll.unwrap` in a disassembly (Stage 2/3 candidate)
+# made from OUTSIDE the Poll.unwrap function itself. The tree has zero
+# legitimate external Poll.unwrap callers, so any edge is a `.unwrap()` that was
+# rebound to the wrong method (run 17 measured 208). PASS only at 0 edges.
+#
+#   sh scripts/check/check-poll-unwrap-bl-edges.shs --bin <stage-binary>   # needs llvm-objdump (or OBJDUMP=...)
+#   sh scripts/check/check-poll-unwrap-bl-edges.shs --disasm <file.txt>    # pre-made `objdump -d` text
+#   sh scripts/check/check-poll-unwrap-bl-edges.shs --selftest
+# Verdict (last stdout line): PASS|FAIL|ERROR; exit 0|1|2.
+set -u
+verdict() { printf '%s\n' "$1"; exit "$2"; }
+
+count_edges() { # $1 = disassembly file; prints "<functions> <edges> <edge-callers>"
+  awk '
+    /^[0-9a-fA-F]+ <.*>:/ { fn=$0; sub(/^[0-9a-fA-F]+ </,"",fn); sub(/>:.*$/,"",fn); funcs++; next }
+    /(^|[ \t])(bl|call|callq|blr?)[ \t]/ && /Poll[._]*unwrap|Poll__unwrap/ {
+      if (fn !~ /Poll[._]*unwrap|Poll__unwrap/) { edges++; if (!(fn in seen)) { seen[fn]=1; callers++ } }
+    }
+    END { printf "%d %d %d\n", funcs+0, edges+0, callers+0 }' "$1"
+}
+
+check_file() {
+  set -- $(count_edges "$1")
+  funcs=$1 edges=$2 callers=$3
+  [ "$funcs" -gt 0 ] || verdict "ERROR - nothing was checked (no function labels in disassembly)" 2
+  [ "$edges" -eq 0 ] || verdict "FAIL - $funcs function(s) scanned, $edges call edge(s) to Poll.unwrap from $callers other function(s)" 1
+  verdict "PASS - $funcs function(s) scanned, 0 call edges to Poll.unwrap from outside its own frame" 0
+}
+
+if [ "${1:-}" = "--selftest" ]; then
+  tmp=$(mktemp -d) || verdict "ERROR - mktemp failed" 2
+  trap 'rm -rf "$tmp"' EXIT
+  cat >"$tmp/bad.txt" <<'D'
+0000000000001000 <_lib__x__find_linker_path>:
+    1004: 94000010     bl      0x1040 <_lib__nogc_async_mut__async__poll__Poll.unwrap>
+0000000000002000 <_lib__y__other>:
+    2004: 94000010     bl      0x1040 <_lib__nogc_async_mut__async__poll__Poll.unwrap>
+    2008: 94000011     bl      0x1100 <_rt_unwrap_or_trap>
+D
+  cat >"$tmp/good.txt" <<'D'
+0000000000001000 <_lib__x__find_linker_path>:
+    1004: 94000010     bl      0x1100 <_rt_unwrap_or_trap>
+0000000000001040 <_lib__nogc_async_mut__async__poll__Poll.unwrap>:
+    1044: 94000012     bl      0x1040 <_lib__nogc_async_mut__async__poll__Poll.unwrap>
+D
+  : >"$tmp/empty.txt"
+  r=$(sh "$0" --disasm "$tmp/bad.txt" | tail -1);  case "$r" in "FAIL - 2 function(s) scanned, 2 call edge(s)"*) ;; *) verdict "FAIL - selftest bad: $r" 1 ;; esac
+  r=$(sh "$0" --disasm "$tmp/good.txt" | tail -1); case "$r" in PASS*) ;; *) verdict "FAIL - selftest good: $r" 1 ;; esac
+  r=$(sh "$0" --disasm "$tmp/empty.txt" | tail -1); case "$r" in ERROR*) ;; *) verdict "FAIL - selftest empty: $r" 1 ;; esac
+  verdict "PASS - 3 selftest fixture(s) checked" 0
+fi
+
+case "${1:-}" in
+  --disasm) [ -f "${2:-}" ] || verdict "ERROR - nothing was checked (no disassembly file)" 2; check_file "$2" ;;
+  --bin)
+    [ -f "${2:-}" ] || verdict "ERROR - nothing was checked (no binary '${2:-}')" 2
+    od=${OBJDUMP:-llvm-objdump}
+    command -v "$od" >/dev/null 2>&1 || verdict "ERROR - nothing was checked ($od not found; set OBJDUMP)" 2
+    tmp=$(mktemp) || verdict "ERROR - mktemp failed" 2
+    "$od" -d --no-show-raw-insn "$2" >"$tmp" 2>/dev/null || { rm -f "$tmp"; verdict "ERROR - $od failed on $2" 2; }
+    check_file "$tmp" ;;
+  *) verdict "ERROR - usage: --bin <binary> | --disasm <file> | --selftest" 2 ;;
+esac

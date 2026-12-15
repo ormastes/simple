@@ -10,6 +10,8 @@ use compiler.backend.backend_types.{BackendError, Value, backend_value_array_v1,
 use compiler.backend.env.{EvalContext, ResolvedBinding}
 use compiler.backend.objects.{RefRecord}
 use compiler.backend.interpreter_calls.{interp_copyout_pin_candidate}
+use compiler.backend.spy_hir_interp_hook_v1.{spy_hir_family_enabled_v1, spy_hir_record_bounds_fault_v1}
+use std.common.trace.sanitizer_profile_v1.{SanitizerFamilyV1}
 use compiler.backend.interpreter.{
     InterpreterBackendImpl,
     itrace,
@@ -29,6 +31,14 @@ fn interp_receiver_write_back_enter():
 fn interp_receiver_write_back_exit():
     if _interp_receiver_write_back_depth > 0:
         _interp_receiver_write_back_depth = _interp_receiver_write_back_depth - 1
+
+fn _spy_record_oob_if_active_v1(ctx: EvalContext, idx_val: i64, length_val: i64, span: Span):
+    if val sess = ctx.spy_session:
+        if spy_hir_family_enabled_v1(ctx.spy_session, ctx.module.name, ctx.env.spy_active_fn, SanitizerFamilyV1.Address, true):
+            spy_hir_record_bounds_fault_v1(
+                sess, idx_val, length_val,
+                ctx.module.name, ctx.env.spy_active_fn, span.file, span.line, span.col
+            )
 
 fn _interp_index_elems(elems: [Value], i: i64, oob_message: text, span: Span) -> Result<Value, BackendError>:
     """Bounds-checked element read. `elems` is a parameter so the caller's
@@ -160,7 +170,7 @@ impl InterpreterBackendImpl:
                 val key = match raw_key:
                     case Value.Ref(_, _): self.deref_value(raw_key, ctx)
                     case _: raw_key
-                val selected = self.read_index_value(owner, key, e.span)?
+                val selected = self.read_index_value(owner, key, e.span, ctx)?
                 var literal = key_e
                 match key:
                     case Value.Int(i): literal.kind = HirExprKind.IntLit(i, None)
@@ -236,9 +246,9 @@ impl InterpreterBackendImpl:
         val idx_key_v = match raw_key_v:
             case Value.Ref(_, _): self.deref_value(raw_key_v, ctx)
             case _: raw_key_v
-        self.read_index_value(idx_base_v, idx_key_v, span)
+        self.read_index_value(idx_base_v, idx_key_v, span, ctx)
 
-    fn read_index_value(idx_base_v: Value, idx_key_v: Value, span: Span) -> Result<Value, BackendError>:
+    fn read_index_value(idx_base_v: Value, idx_key_v: Value, span: Span, ctx: EvalContext) -> Result<Value, BackendError>:
         match idx_base_v:
             case Value.Array(arr_elems):
                 # Pass the payload to a typed parameter instead of rebinding it
@@ -246,7 +256,10 @@ impl InterpreterBackendImpl:
                 # one leaked copy per element read; parameter binding is not).
                 match idx_key_v:
                     case Value.Int(iv):
-                        _interp_index_elems(arr_elems, iv, "array index out of bounds", span)
+                        val res = _interp_index_elems(arr_elems, iv, "array index out of bounds", span)
+                        if res.is_err():
+                            _spy_record_oob_if_active_v1(ctx, iv, arr_elems.len(), span)
+                        res
                     case _:
                         Err(BackendError.type_error("array index must be an integer", Some(span)))
             case Value.Dict(dict_entries):
@@ -265,7 +278,10 @@ impl InterpreterBackendImpl:
             case Value.Tuple(tup_elems):
                 match idx_key_v:
                     case Value.Int(ti):
-                        _interp_index_elems(tup_elems, ti, "tuple index out of bounds", span)
+                        val res = _interp_index_elems(tup_elems, ti, "tuple index out of bounds", span)
+                        if res.is_err():
+                            _spy_record_oob_if_active_v1(ctx, ti, tup_elems.len(), span)
+                        res
                     case _:
                         Err(BackendError.type_error("tuple index must be an integer", Some(span)))
             case Value.String(str_val):
@@ -274,6 +290,7 @@ impl InterpreterBackendImpl:
                         val n = str_val.len()
                         val idx = if si < 0: n + si else: si
                         if idx < 0 or idx >= n:
+                            _spy_record_oob_if_active_v1(ctx, si, n, span)
                             Err(BackendError.runtime_error("string index out of bounds", Some(span)))
                         else:
                             Ok(backend_value_string_v1(str_val[idx:idx + 1]))

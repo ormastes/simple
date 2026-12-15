@@ -76,3 +76,7 @@ stage3 resume run showing identical `--source` order in digest and worker argv.
 ## Reconciliation (2026-12-07)
 
 - Document header reconciled from `OPEN` to `fix-implemented-verification-pending` to match canonical `doc/08_tracking/bug/bug_db.sdn` (`fix-implemented-verification-pending`). Source repair `5990e2b0eb6` is merged in `scripts/bootstrap/lib/stage3-source-policy.shs` and `scripts/bootstrap/resume-stage3-from-admitted.sh`; native Stage3 resume qualification remains pending.
+
+## Verification
+
+Verification: `sh scripts/check/check-stage3-resume-source-policy.shs` (runs now; no native binary needed for the transfer contract). It runs the real `bootstrap_stage3_source_policy` helper (ordered `--source` roots and `--entry-closure` transferred, malformed/duplicate/sourceless argv rejected with 64) and requires `resume-stage3-from-admitted.sh` to source the helper and forward `--stage3-source-policy-v1` in all four worker branches. Self-test (dropped sources, dropped closure, dropped forwarding must each FAIL): `sh scripts/check/check-stage3-resume-source-policy.shs --selftest`. Native Stage 3 resume qualification remains the separate native gate.
