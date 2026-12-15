@@ -109,6 +109,23 @@ selftest() {
         [ "$_rc" -eq 1 ] && case "$_o" in *"CONFLICT (rename/rename)"*"l.crc32_00000000.csm"*) true ;; *) false ;; esac \
             || _cr_fail "two reseals of a migrated legacy seal did not conflict (rc=$_rc)"
         [ "$(_g show mig:l.crc32_00000000.csm)" = "seal-of l.sdn" ] || _cr_fail "migrated anchor is not repo-relative"
+        # Residual git cannot close: a branch cut BEFORE the anchor migration has an
+        # EMPTY base seal, so its reseal is delete+add, not a rename. Against a line
+        # that migrated and then resealed, the merge is CLEAN with two seals. Pinned
+        # so a change here is noticed; the merged tree must judge MERGED_UNSEALED
+        # (the release gate rejects it; only a raw admin bypass lands it).
+        _g checkout -qb lp legacy && { printf 'bugs |id|\n    0\n'; tail -n +2 "$_t/cr/l.sdn"; } > "$_t/cr/x" && mv "$_t/cr/x" "$_t/cr/l.sdn" \
+            && _cr_seal l.sdn && _g commit -qm lp
+        _mt=$(_g merge-tree --write-tree ml lp 2>/dev/null); _rc=$?
+        if [ "$_rc" -ne 0 ]; then
+            _cr_fail "pre-migration reseal vs migrated reseal no longer merges clean (rc=$_rc): update bug tracking_seal_drift_after_release_merge_2026-12-11"
+        else
+            _g show "$_mt:l.sdn" > "$_t/cr/lm.sdn"
+            case "$(csm_state "$_t/cr/lm.sdn" $(_g ls-tree --name-only "$_mt" | sed -n 's/^l\.\(.*\)\.csm$/\1/p'))" in
+                "MERGED_UNSEALED 2 seals") ;;
+                *) _cr_fail "pre-migration clean merge not judged MERGED_UNSEALED with 2 seals" ;;
+            esac
+        fi
     else
         _cr_fail "cannot create fixture repo"
     fi
