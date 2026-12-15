@@ -142,7 +142,29 @@ See the sffi_v2_hardening feature note (#10182; #10345 merged).
   `rt_barrier_*` (4), `rt_rwlock_unlock_*` (2: `read`, `write`), and `rt_simd_aes_*`
   (2: `round_u8x16_lanes`, `round_last_u8x16_lanes`); uncontracted pool 343 -> 239,
   covered 2091 -> 2195, Bucket-6 209 -> 105.
-  Remaining 239 uncontracted symbols (8-bucket census):
+  Wave 11 reconciled 104 clean Bucket-6 (Rust-only, no C `runtime.h` or Simple
+  `extern fn` twin) symbols across `rt_security_*` (30), `rt_par_*` (12),
+  `__simple_runtime_*` (6: `gemm_add`, `matrix_f64_new/free/rows/cols/get`),
+  `rt_diagram_*` (6: `arch_entity_count`, `clear_context`, `event_count`,
+  `is_architectural`, `set_context`, `trace_call`), `rt_tls_*` (6: `new`, `get`,
+  `set`, `remove`, `clear`, `free`), `rt_vulkan_*` (6: `acquire_next_image`,
+  `create_fence`, `map_memory`, `present`, `reset_fence`, `unmap_memory`),
+  `rt_gpu_backend_*` (5), `rt_sffi_*` (5: `clear_registry`, `is_type`,
+  `object_handle`, `object_is_ffi`, `object_vtable`), `rt_cargo_*` (4),
+  `rt_cli_*` (2: `handle_build`, `run_qualify_ignore`), `rt_db_accel_*` (2:
+  `bitmap_and_words`, `bitmap_or_words`), `rt_debug_list_breakpoints` (1), and
+  19 singletons (`SCOPE_LEVELS_dot_has`, `rt_browser_http_job_start`, `rt_clear_args`,
+  `rt_closure_free`, `rt_concurrent_stack_len`, `rt_dict_free`, `rt_generator_free`,
+  `rt_mutex_id`, `rt_net_free_addr_string`, `rt_object_class_id`,
+  `rt_object_field_count`, `rt_object_free`, `rt_ps_torch_tensor_from_bits_1d`,
+  `rt_range_inclusive`, `rt_read_file_str`, `rt_sha1_finish_base64`, `rt_tuple_free`,
+  `rt_unix_socket_free_buf`, `rt_write_u32s_to_raw_checksum`), and skipped 1
+  ambiguous Bucket-6 symbol (`sys_exit`: Rust `sys_exit_alias(code: i32) -> !` at
+  `env_process.rs:341-342` uses `I32`, whereas its canonical alias target `rt_exit`
+  in `calls.rs:4618` / `llvm/functions/calls.rs:22` / `runtime_sffi.rs:2568` /
+  `runtime.h:546` uses `I64`); uncontracted pool 239 -> 135, covered 2195 -> 2299,
+  specs 2528 -> 2632, Bucket-6 105 -> 1 (all 105 Bucket-6 symbols now audited).
+  Remaining 135 uncontracted symbols (8-bucket census):
   - 50 3-way present with non-trivial ABI/width/arity mismatch (`rt_simd_*` (21),
     `rt_vulkan_*` (12: 10 bool-vs-i64 returns + `compile_glsl`/`create_compute_pipeline`),
     `rt_print`/`rt_println`/`rt_stderr_write`/`rt_stderr_flush`/`rt_stdout_flush` (5),
@@ -161,10 +183,8 @@ See the sffi_v2_hardening feature note (#10182; #10345 merged).
     `rt_concurrent_map_*` (4), `rt_concurrent_queue_*` (3), `rt_concurrent_stack_*` (3),
     `rt_pool_*` (3), `rt_unix_socket_*` (3), `rt_sha1_*` (3), `rt_sha256_*` (3),
     `rt_condvar_*` (2), `rt_xxhash_write` (1)).
-  - 105 Rust-only without C or Simple `extern fn` twin (`rt_security_*` (30),
-    `rt_par_*` (12), `__simple_runtime_*` (6), `rt_diagram_*` (6), `rt_tls_*` (6),
-    `rt_vulkan_*` (6), `rt_gpu_backend_*` (5), `rt_sffi_*` (5), `rt_cargo_*` (4),
-    `rt_cli_*` (2), `rt_db_accel_*` (2), `rt_debug_list_breakpoints` (1), plus 20 singletons).
+  - 1 Rust-only without C or Simple `extern fn` twin, audited & skipped (`sys_exit`:
+    `i32` in `env_process.rs:342` vs `rt_exit` `I64` alias target).
   - 15 Simple-only `rt_tls13_*` helpers (13 HKDF + 2 X25519).
   - 6 compiler/interpreter-only or unimplemented declarations (5 interpreter stubs:
     `rt_simd_copy/fill_row_u32`, `rt_vulkan_query_elapsed_ns/timestamp_period_fnum/timestamp_supported`;
