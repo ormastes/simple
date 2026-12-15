@@ -970,6 +970,25 @@ pub fn shard_host_ram_ceiling_kib_v1(total_kib: i64, host_pct: i64) -> i64:
     val clamped_pct = if host_pct > 90: 90 else: host_pct
     (total_kib / 100) * clamped_pct + ((total_kib % 100) * clamped_pct) / 100
 
+# Small-host MIR single-worker mode (mirrors the shell planner's
+# "SMALL-HOST MODE: 1 worker under host budget", tree-rss-policy.shs). A host
+# whose physical RAM (90%, the small-host max) cannot hold the coordinator plus
+# ONE default-priced MIR worker (SHARD_MIR_WORKER_KB_V1) can never satisfy the
+# free-minus-headroom clamp, so admission returned 0 and explicit sharding was
+# refused outright (24 GiB macOS, 2026-12-15: free 10353376 - headroom 8388608
+# kB left 1964768 kB for a 6291456 kB worker). There, admit exactly one worker;
+# the per-spawn commit gate admits the first worker unconditionally and the
+# RSS guard stays authoritative. Keyed on TOTAL RAM against the DEFAULT price,
+# never on current free memory or an override, so a large host under transient
+# pressure keeps refusing exactly as before. Unknown total (<= 0) never admits.
+# reason: pure KiB admission scalar beside shard_host_ram_ceiling_kib_v1
+@allow(primitive_api)
+pub fn shard_mir_small_host_workers_v1(admitted: i64, parent_peak_kb: i64, total_kib: i64) -> i64:
+    if admitted != 0 or total_kib <= 0: return admitted
+    val parent_kb = if parent_peak_kb > 0: parent_peak_kb else: 0
+    val need_kb = SHARD_MIR_WORKER_KB_V1 + parent_kb
+    if need_kb > shard_host_ram_ceiling_kib_v1(total_kib, 90): 1 else: 0
+
 pub fn shard_tree_headroom_kib_v1() -> i64:
     val field = env_get("SIMPLE_BUILD_MEMORY_RESERVE_BYTES") ?? ""
     val host_kib = host_limit_mem_reserve_free_kib(0)
