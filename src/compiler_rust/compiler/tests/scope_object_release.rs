@@ -2055,3 +2055,403 @@ fn main() -> i64:
         assert_eq!(unsafe { jit.call_i64_void("main") }.unwrap(), 28, "jit_lane={jit_lane}");
     }
 }
+
+#[test]
+fn coalesce_if_val_and_match_option_jit_and_negative_controls() {
+    let _guard = SERIAL.lock().unwrap();
+    let source = r#"extern fn rt_transient_array_scope_begin() -> bool
+extern fn rt_transient_array_scope_end() -> bool
+
+struct Inner:
+    v: i64
+
+struct Memo:
+    length: i64
+    inner: Inner
+
+var STASH_ANY: [any] = []
+var STASH_OPT: [Option<i64>] = []
+var STASH_MEMO: [Memo] = []
+
+fn make_memo(n: i64) -> Memo:
+    Memo(length: n, inner: Inner(v: n + 10))
+
+fn coalesce_option_i64_and_nullable(c: bool, n: i64) -> i64:
+    var opt: Option<i64> = if c:
+        Some((1 << 62) + n)
+    else:
+        None
+    var qopt: i64? = if c:
+        Some((1 << 62) + n + 1)
+    else:
+        nil
+    val a = opt ?? ((1 << 62) + 7)
+    val b: i64 = qopt ?? ((1 << 62) + 9)
+    (a - (1 << 62)) + (b - (1 << 62))
+
+fn coalesce_u64_bool_i32_u32(c: bool, n: i64) -> i64:
+    var uopt: Option<u64> = if c:
+        Some((1u64 << 62) + (n as u64))
+    else:
+        None
+    var quopt: u64? = if c:
+        Some((1u64 << 62) + (n as u64) + 2u64)
+    else:
+        nil
+    var bopt: Option<bool> = if c:
+        Some(false)
+    else:
+        None
+    var i32opt: Option<i32> = if c:
+        Some((n as i32) + 3i32)
+    else:
+        None
+    var u32opt: u32? = if c:
+        Some((n as u32) + 4u32)
+    else:
+        nil
+    val u1 = ((uopt ?? (1u64 << 62)) - (1u64 << 62)) as i64
+    val u2 = ((quopt ?? (1u64 << 62)) - (1u64 << 62)) as i64
+    val bv = if (bopt ?? true): 100 else: 0
+    val i32v = (i32opt ?? 11i32) as i64
+    val u32v = (u32opt ?? 12u32) as i64
+    u1 + u2 + bv + i32v + u32v
+
+fn coalesce_u64_to_any(n: i64) -> any:
+    val opt: Option<u64> = Some((1u64 << 62) + (n as u64))
+    opt ?? 0u64
+
+fn coalesce_stash_and_self_reassign(n: i64) -> i64:
+    var opt: Option<i64> = Some(40 + n)
+    STASH_ANY.push(opt ?? 0)
+    var wide_u: Option<u64> = Some((1u64 << 62) + (n as u64))
+    STASH_ANY.push(wide_u ?? 0u64)
+    var acc_opt: Option<i64> = Some((1 << 62) + n)
+    acc_opt = Some((acc_opt ?? 0) + 5)
+    val res = (acc_opt ?? 0) - (1 << 62)
+    val s0 = STASH_ANY[0] as i64
+    val s1 = ((STASH_ANY[1] as u64) - (1u64 << 62)) as i64
+    res + s0 + s1
+
+fn if_val_and_match_scalar_loop(n: i64) -> i64:
+    if not rt_transient_array_scope_begin():
+        return -1
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < n:
+        var opt: Option<i64> = if (i % 2) == 0:
+            Some((1 << 62) + i)
+        else:
+            None
+        if val v = opt:
+            opt = None
+            acc = acc + (v - (1 << 62))
+        var qopt: i64? = Some((1 << 62) + i + 1)
+        val delta = match qopt:
+            case Some(v) if (v - (1 << 62)) > 2: v - (1 << 62)
+            case Some(v): (v - (1 << 62)) + 10
+            case None: 0
+        acc = acc + delta
+        i = i + 1
+    if not rt_transient_array_scope_end():
+        return -2
+    acc
+
+fn stash_opt_and_zero(item: Option<i64>) -> i64:
+    STASH_OPT.push(item)
+    0
+
+fn wrapped_unwrap_with_scalar_coalesce_jit(c: bool, n: i64) -> i64:
+    val r: Option<Memo> = if c:
+        Some(make_memo(n))
+    else:
+        None
+    var acc: i64 = 0
+    if r.is_some():
+        acc = acc + r.unwrap().inner.v
+    val res: Result<Memo, text> = if c:
+        Result.Ok(Memo(length: n, inner: Inner(v: 7)))
+    else:
+        Result.Err("skip")
+    if res.is_ok():
+        acc = acc + res.unwrap().inner.v
+    else:
+        acc = acc + 1
+    acc
+
+fn neg_untyped_opt_coalesce(n: i64) -> i64:
+    val opt = Some((1 << 62) + n)
+    ((opt ?? 0) as i64) - (1 << 62)
+
+fn neg_any_nullable_coalesce(n: i64) -> i64:
+    val opt: any? = Some((1 << 62) + n)
+    ((opt ?? 0) as i64) - (1 << 62)
+
+fn neg_coalesce_default_escapes_opt(n: i64) -> i64:
+    val opt: Option<i64> = Some((1 << 62) + n)
+    val x = opt ?? stash_opt_and_zero(opt)
+    x - (1 << 62)
+
+fn neg_coalesce_captured_in_lambda(n: i64) -> i64:
+    val opt: Option<i64> = Some((1 << 62) + n)
+    val f = \: (opt ?? 0) - (1 << 62)
+    f()
+
+fn neg_untyped_if_val(n: i64) -> i64:
+    val opt = Some((1 << 62) + n)
+    if val v = opt:
+        return (v as i64) - (1 << 62)
+    0
+
+fn neg_match_bare_ident_binds_opt(n: i64) -> i64:
+    val opt: Option<i64> = Some((1 << 62) + n)
+    match opt:
+        case alias:
+            STASH_ANY.push(alias)
+            0
+
+fn neg_wrapped_if_val_reassigns_outer(n: i64) -> i64:
+    var r: Option<Memo> = Some(make_memo(n))
+    if val v = r:
+        r = None
+        return v.length
+    0
+
+fn neg_wrapped_match_stashes_payload(n: i64) -> i64:
+    val r: Option<Memo> = Some(make_memo(n))
+    match r:
+        case Some(v):
+            STASH_MEMO.push(v)
+            v.length
+        case None:
+            0
+
+fn main() -> i64:
+    val a = coalesce_option_i64_and_nullable(true, 4) + coalesce_option_i64_and_nullable(false, 4)
+    val b = coalesce_u64_bool_i32_u32(true, 5) + coalesce_u64_bool_i32_u32(false, 5)
+    val c = ((coalesce_u64_to_any(9) as u64) - (1u64 << 62)) as i64
+    val d = coalesce_stash_and_self_reassign(3)
+    val e = if_val_and_match_scalar_loop(4)
+    val f = wrapped_unwrap_with_scalar_coalesce_jit(true, 2) + wrapped_unwrap_with_scalar_coalesce_jit(false, 2)
+    val g = neg_untyped_opt_coalesce(6) + neg_any_nullable_coalesce(7)
+    val h = neg_coalesce_default_escapes_opt(8) + neg_coalesce_captured_in_lambda(2)
+    val j = neg_untyped_if_val(4) + neg_match_bare_ident_binds_opt(1)
+    val k = neg_wrapped_if_val_reassigns_outer(5) + neg_wrapped_match_stashes_payload(3)
+    a + b + c + d + e + f + g + h + j + k
+"#;
+    for jit_lane in [true, false] {
+        let jit = compile(source, jit_lane, |module| {
+            let calls = |fn_name: &str, target_name: &str| {
+                module
+                    .functions
+                    .iter()
+                    .find(|f| f.name == fn_name)
+                    .unwrap()
+                    .blocks
+                    .iter()
+                    .flat_map(|b| &b.instructions)
+                    .filter(|inst| matches!(inst, mir::MirInst::Call { target, .. } if target.name() == target_name))
+                    .count()
+            };
+            for pos_scalar in [
+                "coalesce_option_i64_and_nullable",
+                "coalesce_u64_bool_i32_u32",
+                "coalesce_u64_to_any",
+                "coalesce_stash_and_self_reassign",
+                "if_val_and_match_scalar_loop",
+            ] {
+                assert_eq!(
+                    calls(pos_scalar, "rt_option_release_local") > 0,
+                    jit_lane,
+                    "{pos_scalar} jit_lane={jit_lane}"
+                );
+            }
+            assert_eq!(
+                calls("if_val_and_match_scalar_loop", "rt_object_release_ok") > 0,
+                jit_lane,
+                "jit_lane={jit_lane}"
+            );
+            assert!(calls("wrapped_unwrap_with_scalar_coalesce_jit", "rt_enum_release_fresh") > 0);
+            assert!(calls("wrapped_unwrap_with_scalar_coalesce_jit", "rt_free") > 0);
+            for neg_scalar in [
+                "neg_untyped_opt_coalesce",
+                "neg_any_nullable_coalesce",
+                "neg_coalesce_default_escapes_opt",
+                "neg_coalesce_captured_in_lambda",
+                "neg_untyped_if_val",
+                "neg_match_bare_ident_binds_opt",
+            ] {
+                assert_eq!(calls(neg_scalar, "rt_option_release_local"), 0, "{neg_scalar}");
+            }
+            assert_eq!(calls("neg_wrapped_if_val_reassigns_outer", "rt_enum_release_fresh"), 0);
+            assert_eq!(calls("neg_wrapped_match_stashes_payload", "rt_enum_release_fresh"), 0);
+        })
+        .unwrap_or_else(|e| panic!("jit_lane={jit_lane}: {e}"));
+        // a = (4+5) + (7+9) = 25
+        // b = (5+7+0+8+9) + (0+0+100+11+12) = 29 + 123 = 152
+        // c = 9
+        // d = (3+5) + 43 + 3 = 54
+        // e = (0 + 11) + (0 + 12) + (2 + 3) + (0 + 4) = 11 + 12 + 5 + 4 = 32
+        // f = (12 + 7) + (0 + 1) = 20
+        // g = 6 + 7 = 13
+        // h = 8 + 2 = 10
+        // j = 4 + 0 = 4
+        // k = 5 + 3 = 8
+        // total = 25 + 152 + 9 + 54 + 32 + 20 + 13 + 10 + 4 + 8 = 327
+        assert_eq!(unsafe { jit.call_i64_void("main") }.unwrap(), 327, "jit_lane={jit_lane}");
+    }
+}
+
+#[test]
+fn shadowed_unwrap_or_self_and_enum_payload_disable_scalar_option_release() {
+    let _guard = SERIAL.lock().unwrap();
+    let base = r#"fn probe(n: i64) -> i64:
+    val opt: Option<i64> = Some(n)
+    opt ?? 7
+
+fn main() -> i64:
+    probe(11)
+"#;
+    for (shadow, expect_release, expected) in [
+        ("", true, 11),
+        ("fn rt_unwrap_or_self(v: any) -> any:\n    nil\n\n", false, 7),
+        ("fn rt_enum_payload(v: any) -> any:\n    nil\n\n", false, 11),
+    ] {
+        for jit_lane in [true, false] {
+            let jit = compile(&format!("{shadow}{base}"), jit_lane, |module| {
+                let releases = module
+                    .functions
+                    .iter()
+                    .find(|f| f.name == "probe")
+                    .unwrap()
+                    .blocks
+                    .iter()
+                    .flat_map(|b| &b.instructions)
+                    .filter(|inst| matches!(inst, mir::MirInst::Call { target, .. } if target.name() == "rt_option_release_local"))
+                    .count();
+                assert_eq!(releases > 0, jit_lane && expect_release, "jit_lane={jit_lane}");
+            })
+            .unwrap();
+            assert_eq!(unsafe { jit.call_i64_void("main") }.unwrap(), expected);
+        }
+    }
+
+    // Shadowing `rt_enum_id` in a module that matches a wide `Option<i64>` and stashes `v`
+    // inside `rt_enum_id` must disable `scalar_option_releases` so `SHADOW_STASH[0]` remains live.
+    let enum_id_shadow_src = r#"var SHADOW_STASH: [any] = []
+
+fn rt_enum_id(v: any) -> i64:
+    SHADOW_STASH.push(v)
+    0
+
+fn probe_match(n: i64) -> i64:
+    val opt: Option<i64> = Some((1 << 62) + n)
+    match opt:
+        case Some(v): v - (1 << 62)
+        case None: 0
+
+fn main() -> i64:
+    val a = probe_match(17)
+    val b = (SHADOW_STASH[0].unwrap() as i64) - (1 << 62)
+    a + b
+"#;
+    for jit_lane in [true, false] {
+        let jit = compile(enum_id_shadow_src, jit_lane, |module| {
+            let releases = module
+                .functions
+                .iter()
+                .find(|f| f.name == "probe_match")
+                .unwrap()
+                .blocks
+                .iter()
+                .flat_map(|b| &b.instructions)
+                .filter(|inst| matches!(inst, mir::MirInst::Call { target, .. } if target.name() == "rt_option_release_local"))
+                .count();
+            assert_eq!(releases, 0, "shadowed rt_enum_id must emit 0 rt_option_release_local (jit_lane={jit_lane})");
+        })
+        .unwrap();
+        assert_eq!(unsafe { jit.call_i64_void("main") }.unwrap(), 34, "jit_lane={jit_lane}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn coalesce_if_val_and_match_option_bound_memory() {
+    let _guard = SERIAL.lock().unwrap();
+    let source = r#"struct Inner:
+    v: i64
+
+struct Memo:
+    length: i64
+    inner: Inner
+
+fn make_memo(n: i64) -> Memo:
+    Memo(length: n, inner: Inner(v: 1))
+
+fn main() -> i64:
+    var i: i64 = 0
+    var total: i64 = 0
+    while i < 200000:
+        var opt: Option<i64> = if (i % 3) == 0:
+            Some((1 << 62) + 2)
+        else:
+            None
+        var qopt: u64? = Some((1u64 << 62) + 1u64)
+        var wopt: Option<Memo> = match (i % 3):
+            case 0: Option.Some(make_memo(i))
+            case 1: Some(Memo(length: i + 1, inner: Inner(v: 1)))
+            case _: Option.None()
+        var wres: Result<Memo, text> = if (i % 2) == 0:
+            Result.Ok(Memo(length: i, inner: Inner(v: 1)))
+        else:
+            Result.Err("odd")
+        if (i % 5) == 0:
+            val ov = opt ?? ((1 << 62) + 1)
+            if val qv = qopt:
+                total = total + (ov - (1 << 62)) + ((qv - (1u64 << 62)) as i64)
+            i = i + 1
+            continue
+        val ov = opt ?? ((1 << 62) + 1)
+        total = total + (ov - (1 << 62))
+        total = total + match qopt:
+            case Some(qv): (qv - (1u64 << 62)) as i64
+            case None: 0
+        if wopt.is_some():
+            total = total + wopt.unwrap().inner.v
+        if wres.is_ok():
+            total = total + wres.unwrap().inner.v
+        i = i + 1
+    total
+"#;
+    let jit = compile(source, true, |module| {
+        let count_calls = |target_name: &str| {
+            module
+                .functions
+                .iter()
+                .find(|f| f.name == "main")
+                .unwrap()
+                .blocks
+                .iter()
+                .flat_map(|b| &b.instructions)
+                .filter(|inst| matches!(inst, mir::MirInst::Call { target, .. } if target.name() == target_name))
+                .count()
+        };
+        assert!(count_calls("rt_option_release_local") > 0);
+        assert!(count_calls("rt_enum_release_fresh") > 0);
+        assert!(count_calls("rt_free") > 0);
+    })
+    .unwrap();
+    let before = simple_runtime::mem_snapshot::rt_process_rss_kib();
+    let checksum = unsafe { jit.call_i64_void("main") }.unwrap();
+    let after = simple_runtime::mem_snapshot::rt_process_rss_kib();
+    // 200,000 iterations:
+    // - opt ?? ((1<<62)+1): 66,667 * 2 + 133,333 * 1 = 266,667
+    // - qopt (if val / match): 200,000 * 1 = 200,000
+    // - wopt (i%5 != 0 and i%3 != 2): 106,667
+    // - wres (i%5 != 0 and i%2 == 0): 80,000
+    // Total = 653,334
+    assert_eq!(checksum, 653_334);
+    eprintln!("Wave 7 coalesce/if-val/match 200k RSS {before} -> {after} KiB");
+    assert!(before > 0 && after > 0);
+    assert!(after - before < 32 * 1024, "RSS grew from {before} to {after} KiB");
+}
