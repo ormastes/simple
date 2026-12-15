@@ -95,8 +95,14 @@ root that is still compiled (or the legacy tree is deleted); the class flip
   parameters, `xs[0]`, `fn` methods calling `self.<me>()`, and a trait-typed
   parameter, with the trait method declared `fn` or `me`. Cost: interpreter
   microbenchmark (300k calls, alternating order) fn 3.28 s / me 3.39 s
-  (+3%, seed interpreter only); JIT 0.06-0.28 s both, no ordering. The
-  self-hosted MIR has no `me`-specific receiver path (`is_mutable` only
-  changes the ABI interface digest). Scan: src/compiler class_store 47 -> 0
+  (+3%, seed interpreter only); JIT 0.06-0.28 s both, no ordering. Self-hosted
+  cost (Fable review): the interpreter routes every `me` method through the
+  copy-out path (`interpreter_calls.spl:197-200`; write-back only for
+  `Value.Struct` receivers, so classes pay bookkeeping only), and native
+  lowering turns off read-only struct-param copy elision inside `me` methods
+  (`function_lowering.spl:1061`, `returned_struct_free_v1.spl:1574/1595/2103`)
+  -- extra entry copies for value-struct params (`note_await_of(e: HirExpr)`,
+  `add(cls: PrimitiveClassification)`); conservative, not a correctness risk.
+  The ABI interface digest changes once. Scan: src/compiler class_store 47 -> 0
   (lib 343, os 130 unchanged). Three source-text pins updated for
   `me lower_to_hir_impl`. Native lane unverified: Stage 2 at next rebuild.
