@@ -46,7 +46,9 @@
 use std::collections::{HashMap, HashSet};
 
 use super::array_move::{child_stmt_lists, collect_local_mentions_stmt, expr_children, stmt_direct_exprs};
-use crate::hir::{HirExpr, HirExprKind, HirFunction, HirStmt};
+use crate::hir::{HirExpr, HirExprKind, HirFunction, HirStmt, TypeRegistry};
+
+type WriterContext<'a> = (&'a super::array_move::BorrowSummary, &'a TypeRegistry);
 
 /// Builtin array methods that change their receiver in place (the parser's
 /// W-CAPTURE-MUTATION set plus the in-place array methods of array_move.rs).
@@ -93,7 +95,7 @@ pub(super) struct CapturePlan {
 }
 
 impl CapturePlan {
-    pub(super) fn new(func: &HirFunction, summary: Option<&super::array_move::BorrowSummary>) -> Self {
+    pub(super) fn new(func: &HirFunction, summary: Option<WriterContext<'_>>) -> Self {
         let mut w = Walk::new(summary);
         w.only_called = only_called_locals(&func.body);
         w.stmts(&func.body);
@@ -375,7 +377,7 @@ fn only_called_locals(body: &[HirStmt]) -> HashSet<usize> {
 }
 
 struct Walk<'a> {
-    summary: Option<&'a super::array_move::BorrowSummary>,
+    summary: Option<WriterContext<'a>>,
     bad: HashSet<usize>,
     parent_writes: HashMap<usize, Vec<u32>>,
     indexed_writes: HashMap<usize, Vec<u32>>,
@@ -410,7 +412,7 @@ struct Walk<'a> {
 }
 
 impl<'a> Walk<'a> {
-    fn new(summary: Option<&'a super::array_move::BorrowSummary>) -> Self {
+    fn new(summary: Option<WriterContext<'a>>) -> Self {
         Walk {
             summary,
             indexed_writes: HashMap::new(),
@@ -567,11 +569,11 @@ impl<'a> Walk<'a> {
         if let HirExprKind::Call { func, args } = &e.kind {
             // The sole argument is a local load, so no argument effects can
             // reorder this write. Leave nested and opaque calls untouched.
-            if let (0, false, Some(summary), HirExprKind::Global(name), [arg]) =
+            if let (0, false, Some((summary, registry)), HirExprKind::Global(name), [arg]) =
                 (self.lambda_depth, self.in_defer, self.summary, &func.kind, args.as_slice())
             {
                 if let HirExprKind::Local(local) = arg.kind {
-                    if summary.indexed_leaf_writer(name, arg.ty) {
+                    if summary.indexed_leaf_writer(name, arg.ty, registry) {
                         self.indexed_writes.entry(local).or_default().push(self.seq);
                     }
                 }

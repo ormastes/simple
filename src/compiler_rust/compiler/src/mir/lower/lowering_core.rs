@@ -4310,7 +4310,8 @@ impl<'a> MirLowerer<'a> {
         self.capture_plan = if !self.snapshot_captured_arrays || self.array_move_sites.captured_locals.is_empty() {
             Default::default()
         } else {
-            super::capture_copy::CapturePlan::new(func, self.capture_snapshot_release.then_some(&self.borrow_summary))
+            let writers = self.capture_snapshot_release.then_some(&self.borrow_summary).zip(self.type_registry);
+            super::capture_copy::CapturePlan::new(func, writers)
         };
         self.capture_snapshot_frees.clear();
         let lambda_facts = self.block_array_release
