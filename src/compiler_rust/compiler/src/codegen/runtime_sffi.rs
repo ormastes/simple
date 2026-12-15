@@ -3501,6 +3501,73 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
         &[I32],
     ),
     RuntimeFuncSpec::new("rt_hal_process_socket_hot_allocation_count_v4", &[], &[I64]),
+    // Wave 8 (TODO 1446): exact Rust == Simple Bucket-5 contracts (without C twin).
+    // Screenshot SFFI controls (`screenshot_sffi.rs` == `std/src/spec/screenshot.spl`).
+    RuntimeFuncSpec::new("rt_screenshot_enable", &[], &[]),
+    RuntimeFuncSpec::new("rt_screenshot_disable", &[], &[]),
+    RuntimeFuncSpec::new("rt_screenshot_is_enabled", &[], &[I8]),
+    RuntimeFuncSpec::new("rt_screenshot_set_refresh", &[I8], &[]),
+    RuntimeFuncSpec::new("rt_screenshot_is_refresh", &[], &[I8]),
+    RuntimeFuncSpec::new("rt_screenshot_clear_context", &[], &[]),
+    RuntimeFuncSpec::new("rt_screenshot_clear_captures", &[], &[]),
+    // Sandbox SFFI controls (`sffi/sandbox.rs` == `std/src/tooling/sandbox.spl`).
+    RuntimeFuncSpec::new("rt_sandbox_reset", &[], &[]),
+    RuntimeFuncSpec::new("rt_sandbox_set_cpu_time", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_sandbox_set_memory", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_sandbox_set_fd_limit", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_sandbox_set_thread_limit", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_sandbox_disable_network", &[], &[]),
+    RuntimeFuncSpec::new("rt_sandbox_set_network_allowlist", &[], &[]),
+    RuntimeFuncSpec::new("rt_sandbox_set_network_blocklist", &[], &[]),
+    RuntimeFuncSpec::new("rt_sandbox_set_fs_readonly", &[], &[]),
+    RuntimeFuncSpec::new("rt_sandbox_set_fs_restricted", &[], &[]),
+    RuntimeFuncSpec::new("rt_sandbox_apply", &[], &[I8]),
+    // Debugger SFFI hooks (`debug.rs` == `src/lib/nogc_sync_mut/sffi/debug.spl`).
+    RuntimeFuncSpec::new("rt_debug_add_breakpoint", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_debug_continue", &[], &[]),
+    RuntimeFuncSpec::new("rt_debug_current_file", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_debug_current_line", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_debug_is_active", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_debug_locals", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_debug_pause", &[], &[]),
+    RuntimeFuncSpec::new("rt_debug_remove_all_breakpoints", &[], &[]),
+    RuntimeFuncSpec::new("rt_debug_remove_breakpoint", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_debug_set_active", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_debug_set_step_mode", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_debug_stack_depth", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_debug_stack_trace", &[], &[I64]),
+    // Diagram SFFI controls (`diagram_sffi.rs` == `std/src/spec/diagram.spl`).
+    RuntimeFuncSpec::new("rt_diagram_enable", &[], &[]),
+    RuntimeFuncSpec::new("rt_diagram_disable", &[], &[]),
+    RuntimeFuncSpec::new("rt_diagram_clear", &[], &[]),
+    RuntimeFuncSpec::new("rt_diagram_is_enabled", &[], &[I8]),
+    RuntimeFuncSpec::new("rt_diagram_free_string", &[I64], &[]),
+    // Curve25519 DH, sync primitives, hashers, CUDA event ns, WebSocket mask.
+    RuntimeFuncSpec::new("rt_dh_curve25519_keypair", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_dh_curve25519_public_key", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_dh_curve25519_shared_secret", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_dh_curve25519_free", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_once_new", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_once_call", &[I64, I64], &[]),
+    RuntimeFuncSpec::new("rt_once_is_completed", &[I64], &[I8]),
+    RuntimeFuncSpec::new("rt_once_free", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_condvar_new", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_condvar_notify_one", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_condvar_notify_all", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_condvar_free", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_xxhash_new", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_xxhash_new_with_seed", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_xxhash_finish", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_xxhash_reset", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_xxhash_free", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_sha1_new", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_sha1_reset", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_sha1_free", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_sha256_new", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_sha256_reset", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_sha256_free", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_cuda_event_elapsed_ns", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_ws_mask_bytes", &[I64, I64], &[I64]),
 ];
 
 #[cfg(test)]
@@ -4668,6 +4735,84 @@ mod tests {
             ("rt_vulkan_provider_is_available", &[], &[I64], Core),
         ];
         assert_eq!(cases.len(), 22);
+        for &(name, params, returns, expected_tier) in cases {
+            assert!(simple_common::RUNTIME_SYMBOL_NAMES.contains(&name), "{name}");
+            let mut entries = RUNTIME_FUNCS.iter().filter(|spec| spec.name == name);
+            let spec = entries.next().unwrap_or_else(|| panic!("missing {name}"));
+            assert!(entries.next().is_none(), "duplicate {name}");
+            assert_eq!(spec.params, params, "{name}");
+            assert_eq!(spec.returns, returns, "{name}");
+            assert_eq!(spec.tier(), expected_tier, "{name}");
+        }
+    }
+
+    #[test]
+    fn wave8_reconciled_rust_simple_runtime_abis_are_registered_exactly() {
+        use RuntimeFuncTier::*;
+        let cases: &[(&str, &[types::Type], &[types::Type], RuntimeFuncTier)] = &[
+            ("rt_screenshot_enable", &[], &[], Core),
+            ("rt_screenshot_disable", &[], &[], Core),
+            ("rt_screenshot_is_enabled", &[], &[I8], Core),
+            ("rt_screenshot_set_refresh", &[I8], &[], Core),
+            ("rt_screenshot_is_refresh", &[], &[I8], Core),
+            ("rt_screenshot_clear_context", &[], &[], Core),
+            ("rt_screenshot_clear_captures", &[], &[], Core),
+            ("rt_sandbox_reset", &[], &[], Sys),
+            ("rt_sandbox_set_cpu_time", &[I64], &[], Sys),
+            ("rt_sandbox_set_memory", &[I64], &[], Sys),
+            ("rt_sandbox_set_fd_limit", &[I64], &[], Sys),
+            ("rt_sandbox_set_thread_limit", &[I64], &[], Sys),
+            ("rt_sandbox_disable_network", &[], &[], Sys),
+            ("rt_sandbox_set_network_allowlist", &[], &[], Sys),
+            ("rt_sandbox_set_network_blocklist", &[], &[], Sys),
+            ("rt_sandbox_set_fs_readonly", &[], &[], Sys),
+            ("rt_sandbox_set_fs_restricted", &[], &[], Sys),
+            ("rt_sandbox_apply", &[], &[I8], Sys),
+            ("rt_debug_add_breakpoint", &[I64, I64, I64], &[I64], Core),
+            ("rt_debug_continue", &[], &[], Core),
+            ("rt_debug_current_file", &[], &[I64], Core),
+            ("rt_debug_current_line", &[], &[I64], Core),
+            ("rt_debug_is_active", &[], &[I64], Core),
+            ("rt_debug_locals", &[], &[I64], Core),
+            ("rt_debug_pause", &[], &[], Core),
+            ("rt_debug_remove_all_breakpoints", &[], &[], Core),
+            ("rt_debug_remove_breakpoint", &[I64, I64, I64], &[I64], Core),
+            ("rt_debug_set_active", &[I64], &[], Core),
+            ("rt_debug_set_step_mode", &[I64], &[], Core),
+            ("rt_debug_stack_depth", &[], &[I64], Core),
+            ("rt_debug_stack_trace", &[], &[I64], Core),
+            ("rt_diagram_enable", &[], &[], Core),
+            ("rt_diagram_disable", &[], &[], Core),
+            ("rt_diagram_clear", &[], &[], Core),
+            ("rt_diagram_is_enabled", &[], &[I8], Core),
+            ("rt_diagram_free_string", &[I64], &[], Core),
+            ("rt_dh_curve25519_keypair", &[], &[I64], Core),
+            ("rt_dh_curve25519_public_key", &[I64], &[I64], Core),
+            ("rt_dh_curve25519_shared_secret", &[I64, I64], &[I64], Core),
+            ("rt_dh_curve25519_free", &[I64], &[], Core),
+            ("rt_once_new", &[], &[I64], Core),
+            ("rt_once_call", &[I64, I64], &[], Core),
+            ("rt_once_is_completed", &[I64], &[I8], Core),
+            ("rt_once_free", &[I64], &[], Core),
+            ("rt_condvar_new", &[], &[I64], Core),
+            ("rt_condvar_notify_one", &[I64], &[], Core),
+            ("rt_condvar_notify_all", &[I64], &[], Core),
+            ("rt_condvar_free", &[I64], &[], Core),
+            ("rt_xxhash_new", &[], &[I64], Core),
+            ("rt_xxhash_new_with_seed", &[I64], &[I64], Core),
+            ("rt_xxhash_finish", &[I64], &[I64], Core),
+            ("rt_xxhash_reset", &[I64], &[], Core),
+            ("rt_xxhash_free", &[I64], &[], Core),
+            ("rt_sha1_new", &[], &[I64], Core),
+            ("rt_sha1_reset", &[I64], &[], Core),
+            ("rt_sha1_free", &[I64], &[], Core),
+            ("rt_sha256_new", &[], &[I64], Core),
+            ("rt_sha256_reset", &[I64], &[], Core),
+            ("rt_sha256_free", &[I64], &[], Core),
+            ("rt_cuda_event_elapsed_ns", &[I64, I64], &[I64], Core),
+            ("rt_ws_mask_bytes", &[I64, I64], &[I64], Core),
+        ];
+        assert_eq!(cases.len(), 61);
         for &(name, params, returns, expected_tier) in cases {
             assert!(simple_common::RUNTIME_SYMBOL_NAMES.contains(&name), "{name}");
             let mut entries = RUNTIME_FUNCS.iter().filter(|spec| spec.name == name);
