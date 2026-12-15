@@ -35,3 +35,13 @@ that blocks `resume-stage3-from-admitted.sh` until the matrix is re-run.
 - Fail closed only after several consecutive over-budget samples (or an over-budget ratio), not one.
 - Or keep the watchdog process out of the observed tree's `nice` level and cgroup `memory.high`
   throttle, so its own sampling is not starved by the workload it guards.
+
+## Second defect: the failed guard left the build running, orphaned
+
+After the guard exited 89 at 03:23, the full-CLI build it was guarding kept running: at 05:27
+`compiler.snapshot native-build --entry src/app/cli/_CliMain/main_and_help.spl --backend=llvm
+--low-memory ...` (pid 1367606, PPID 1, nice 19, 3.66 GB RSS, 4 h 23 min elapsed) and its two
+children were still alive. That orphan counted as a concurrent native build, so all 40 re-run
+admissions (03:24-05:24) were refused with exit 75 by the lane's own leftover. The lane killed it
+by PID. The guard's `containment_scope=observed-descendants-and-process-groups` did not terminate
+the tree on a measurement failure; a fail-closed exit should stop what it was guarding.
