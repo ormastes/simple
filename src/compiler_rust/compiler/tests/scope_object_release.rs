@@ -2455,3 +2455,399 @@ fn main() -> i64:
     assert!(before > 0 && after > 0);
     assert!(after - before < 32 * 1024, "RSS grew from {before} to {after} KiB");
 }
+
+#[test]
+fn wrapped_if_val_while_val_match_jit_and_negative_controls() {
+    let _guard = SERIAL.lock().unwrap();
+    let source = r#"struct Inner:
+    v: i64
+
+struct Memo:
+    a: i64
+    b: i64
+    inner: Inner
+
+struct Holder:
+    m: Memo
+
+var G_MEMO_SAVE: Memo = Memo(a: 0, b: 0, inner: Inner(v: 0))
+var STASH_MEMO: [Memo] = []
+var STASH_HOLDER: [Holder] = []
+var STASH_INNER: [Inner] = []
+
+fn make_memo(n: i64) -> Memo:
+    Memo(a: n, b: n + 1, inner: Inner(v: n + 2))
+
+fn stash_memo_callee(m: Memo) -> i64:
+    STASH_MEMO.push(m)
+    m.a
+
+fn pos_wrapped_if_val_and_elif(c: bool, n: i64) -> i64:
+    val opt: Option<Memo> = if c:
+        Some(make_memo(n))
+    else:
+        None
+    var total: i64 = 0
+    if val m = opt:
+        total = total + m.a + m.b + m.inner.v
+    elif val Some(m2) = opt:
+        total = total + m2.a
+    else:
+        total = total + 5
+    val res: Result<Memo, i64> = if c:
+        Result.Ok(make_memo(n + 1))
+    else:
+        Result.Err(9)
+    if val Ok(rm) = res:
+        total = total + rm.a + rm.b
+    total
+
+fn pos_wrapped_while_val_drain(n: i64) -> i64:
+    var opt: Option<Memo> = Some(make_memo(n))
+    var total: i64 = 0
+    while val m = opt:
+        total = total + m.a + m.b + m.inner.v
+        if m.a > 0:
+            opt = Some(make_memo(m.a - 1))
+        else:
+            opt = None
+    total
+
+fn pos_wrapped_match_opt_and_res(c: bool, n: i64) -> i64:
+    var opt: Option<Memo> = None
+    opt = if c:
+        Some(make_memo(n))
+    else:
+        None
+    var total: i64 = match opt:
+        case Some(m) if m.a > 1: m.a + m.b + m.inner.v
+        case Some(m): m.a + m.b
+        case None: 4
+    var res: Result<Memo, i64> = Result.Err(3)
+    res = if c:
+        Result.Ok(make_memo(n + 2))
+    else:
+        Result.Err(6)
+    total + match res:
+        case Ok(m): m.a + m.b + m.inner.v
+        case Err(e): e
+
+fn pos_wrapped_reassigned_loop(n: i64) -> i64:
+    var opt: Option<Memo> = None
+    var res: Result<Memo, i64> = Result.Err(0)
+    var i: i64 = 0
+    var acc: i64 = 0
+    while i < n:
+        opt = if (i % 2) == 0:
+            Some(make_memo(i))
+        else:
+            None
+        res = if (i % 2) == 1:
+            Result.Ok(make_memo(i + 1))
+        else:
+            Result.Err(2)
+        if val m = opt:
+            acc = acc + m.a + m.b
+        acc = acc + match res:
+            case Ok(rm): rm.a + rm.b
+            case Err(e): e
+        i = i + 1
+    acc
+
+fn neg_return_p(n: i64) -> Memo:
+    val opt: Option<Memo> = Some(make_memo(n))
+    if val p = opt:
+        return p
+    Memo(a: 0, b: 0, inner: Inner(v: 0))
+
+fn neg_stash_global_p(n: i64) -> i64:
+    val opt: Option<Memo> = Some(make_memo(n))
+    if val p = opt:
+        G_MEMO_SAVE = p
+        return p.a
+    0
+
+fn neg_stash_array_p(n: i64) -> i64:
+    val opt: Option<Memo> = Some(make_memo(n))
+    match opt:
+        case Some(p):
+            STASH_MEMO.push(p)
+            p.a
+        case None:
+            0
+
+fn neg_stash_struct_p(n: i64) -> i64:
+    val opt: Option<Memo> = Some(make_memo(n))
+    match opt:
+        case Some(p):
+            STASH_HOLDER.push(Holder(m: p))
+            p.a
+        case None:
+            0
+
+fn neg_capture_closure_p(n: i64) -> i64:
+    var opt: Option<Memo> = Some(make_memo(n))
+    if val p = opt:
+        val f = \: p.a + p.b + p.inner.v
+        opt = None
+        return f()
+    0
+
+fn neg_alias_q_p(n: i64) -> i64:
+    var opt: Option<Memo> = Some(make_memo(n))
+    match opt:
+        case Some(p):
+            val q = p
+            opt = None
+            q.a + q.b + q.inner.v
+        case None:
+            0
+
+fn neg_pass_unknown_callee_p(n: i64) -> i64:
+    val opt: Option<Memo> = Some(make_memo(n))
+    if val p = opt:
+        return stash_memo_callee(p)
+    0
+
+fn neg_mutate_p(n: i64) -> i64:
+    val opt: Option<Memo> = Some(make_memo(n))
+    if var p = opt:
+        p = make_memo(n + 5)
+        return p.a
+    0
+
+fn neg_non_scalar_inner_p(n: i64) -> i64:
+    val opt: Option<Memo> = Some(make_memo(n))
+    match opt:
+        case Some(p):
+            val inn = p.inner
+            STASH_INNER.push(inn)
+            inn.v
+        case None:
+            0
+
+fn main() -> i64:
+    val a = pos_wrapped_if_val_and_elif(true, 3) + pos_wrapped_if_val_and_elif(false, 3)
+    val b = pos_wrapped_while_val_drain(2)
+    val c = pos_wrapped_match_opt_and_res(true, 4) + pos_wrapped_match_opt_and_res(false, 4)
+    val d = pos_wrapped_reassigned_loop(4)
+    val ret_m = neg_return_p(5)
+    val e = ret_m.a + ret_m.b + ret_m.inner.v
+    val f1 = neg_stash_global_p(6)
+    val f2 = G_MEMO_SAVE.a + G_MEMO_SAVE.b + G_MEMO_SAVE.inner.v
+    val g1 = neg_stash_array_p(7)
+    val g2 = STASH_MEMO[0].a + STASH_MEMO[0].b + STASH_MEMO[0].inner.v
+    val h1 = neg_stash_struct_p(8)
+    val h2 = STASH_HOLDER[0].m.a + STASH_HOLDER[0].m.b + STASH_HOLDER[0].m.inner.v
+    val j = neg_capture_closure_p(2) + neg_alias_q_p(3)
+    val k1 = neg_pass_unknown_callee_p(9)
+    val k2 = STASH_MEMO[1].a + STASH_MEMO[1].b + STASH_MEMO[1].inner.v
+    val l = neg_mutate_p(4)
+    val m1 = neg_non_scalar_inner_p(10)
+    val m2 = STASH_INNER[0].v
+    a + b + c + d + e + f1 + f2 + g1 + g2 + h1 + h2 + j + k1 + k2 + l + m1 + m2
+"#;
+    for jit_lane in [true, false] {
+        let jit = compile(source, jit_lane, |module| {
+            let calls = |fn_name: &str, target_name: &str| {
+                module
+                    .functions
+                    .iter()
+                    .find(|f| f.name == fn_name)
+                    .unwrap()
+                    .blocks
+                    .iter()
+                    .flat_map(|b| &b.instructions)
+                    .filter(|inst| matches!(inst, mir::MirInst::Call { target, .. } if target.name() == target_name))
+                    .count()
+            };
+            for pos in [
+                "pos_wrapped_if_val_and_elif",
+                "pos_wrapped_while_val_drain",
+                "pos_wrapped_match_opt_and_res",
+                "pos_wrapped_reassigned_loop",
+            ] {
+                assert!(
+                    calls(pos, "rt_enum_release_fresh") > 0,
+                    "{pos} must emit rt_enum_release_fresh (jit_lane={jit_lane})"
+                );
+                assert!(
+                    calls(pos, "rt_free") > 0,
+                    "{pos} must emit rt_free (jit_lane={jit_lane})"
+                );
+            }
+            for neg in [
+                "neg_return_p",
+                "neg_stash_global_p",
+                "neg_stash_array_p",
+                "neg_stash_struct_p",
+                "neg_capture_closure_p",
+                "neg_alias_q_p",
+                "neg_pass_unknown_callee_p",
+                "neg_mutate_p",
+                "neg_non_scalar_inner_p",
+            ] {
+                assert_eq!(
+                    calls(neg, "rt_enum_release_fresh"),
+                    0,
+                    "{neg} must emit 0 rt_enum_release_fresh (jit_lane={jit_lane})"
+                );
+                assert_eq!(
+                    calls(neg, "rt_free"),
+                    0,
+                    "{neg} must emit 0 rt_free (jit_lane={jit_lane})"
+                );
+            }
+        })
+        .unwrap_or_else(|e| panic!("jit_lane={jit_lane}: {e}"));
+        // a = (3+4+5 + 4+5) + 5 = 26
+        // b = (2+3+4) + (1+2+3) + (0+1+2) = 9 + 6 + 3 = 18
+        // c = ((4+5+6) + (6+7+8)) + (4 + 6) = 36 + 10 = 46
+        // d = i=0:(0+1+2) + i=1:(2+3) + i=2:(2+3+2) + i=3:(4+5) = 3 + 5 + 7 + 9 = 24
+        // e = 5+6+7 = 18
+        // f1+f2 = 6 + (6+7+8) = 27
+        // g1+g2 = 7 + (7+8+9) = 31
+        // h1+h2 = 8 + (8+9+10) = 35
+        // j = (2+3+4) + (3+4+5) = 9 + 12 = 21
+        // k1+k2 = 9 + (9+10+11) = 39
+        // l = 9
+        // m1+m2 = 12 + 12 = 24
+        // total = 26+18+46+24+18+27+31+35+21+39+9+24 = 318
+        assert_eq!(unsafe { jit.call_i64_void("main") }.unwrap(), 318, "jit_lane={jit_lane}");
+    }
+
+    // Shadowing `rt_enum_id` or `rt_enum_payload` in a module that matches a wrapped
+    // `Option<Memo>` / `Result<Memo, i64>` and stashes `v` inside the shadowed helper
+    // must disable wrapped releases so `SHADOW_W_STASH[0]` remains live and valid.
+    for shadow_fn in [
+        "fn rt_enum_id(v: any) -> i64:\n    SHADOW_W_STASH.push(v)\n    0\n",
+        "fn rt_enum_payload(v: any) -> any:\n    SHADOW_W_STASH.push(v)\n    Memo(a: 100, b: 1, inner: Inner(v: 2))\n",
+    ] {
+        let shadow_src = format!(
+            r#"struct Inner:
+    v: i64
+
+struct Memo:
+    a: i64
+    b: i64
+    inner: Inner
+
+var SHADOW_W_STASH: [any] = []
+
+{shadow_fn}
+fn make_memo(n: i64) -> Memo:
+    Memo(a: n, b: n + 1, inner: Inner(v: n + 2))
+
+fn probe(n: i64) -> i64:
+    val opt: Option<Memo> = Some(make_memo(n))
+    match opt:
+        case Some(m): m.a + m.b + m.inner.v
+        case None: 0
+
+fn main() -> i64:
+    val x = probe(7)
+    val saved = SHADOW_W_STASH[0].unwrap() as Memo
+    x + saved.a + saved.b + saved.inner.v
+"#
+        );
+        for jit_lane in [true, false] {
+            let jit = compile(&shadow_src, jit_lane, |module| {
+                let probe_fn = module.functions.iter().find(|f| f.name == "probe").unwrap();
+                let enum_rels = probe_fn
+                    .blocks
+                    .iter()
+                    .flat_map(|b| &b.instructions)
+                    .filter(|inst| matches!(inst, mir::MirInst::Call { target, .. } if target.name() == "rt_enum_release_fresh"))
+                    .count();
+                let frees = probe_fn
+                    .blocks
+                    .iter()
+                    .flat_map(|b| &b.instructions)
+                    .filter(|inst| matches!(inst, mir::MirInst::Call { target, .. } if target.name() == "rt_free"))
+                    .count();
+                assert_eq!(enum_rels, 0, "shadowed helper must emit 0 rt_enum_release_fresh (jit_lane={jit_lane})");
+                assert_eq!(frees, 0, "shadowed helper must emit 0 rt_free (jit_lane={jit_lane})");
+            })
+            .unwrap();
+            // For rt_enum_id shadow: rt_enum_id returns 0 != OPTION_ENUM_ID so match falls back to rt_unwrap_or_self -> x = 7+8+9 = 24; saved = 24 -> 48.
+            // For rt_enum_payload shadow: rt_enum_payload returns Memo(100,1,2) -> x = 103; saved = 7+8+9 = 24 -> 127.
+            let expected = if shadow_fn.contains("rt_enum_id") { 48 } else { 127 };
+            assert_eq!(unsafe { jit.call_i64_void("main") }.unwrap(), expected, "jit_lane={jit_lane}");
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn wrapped_if_val_while_val_match_200k_bound_memory() {
+    let _guard = SERIAL.lock().unwrap();
+    let source = r#"struct Inner:
+    v: i64
+
+struct Memo:
+    a: i64
+    b: i64
+    inner: Inner
+
+fn make_memo(n: i64) -> Memo:
+    Memo(a: n, b: 1, inner: Inner(v: 2))
+
+fn main() -> i64:
+    var i: i64 = 0
+    var total: i64 = 0
+    var opt: Option<Memo> = None
+    var res: Result<Memo, i64> = Result.Err(0)
+    while i < 200000:
+        opt = if (i % 3) == 0:
+            Some(make_memo(1))
+        else:
+            None
+        if val m = opt:
+            total = total + m.a + m.b + m.inner.v
+        res = if (i % 2) == 0:
+            Result.Ok(make_memo(2))
+        else:
+            Result.Err(1)
+        total = total + match res:
+            case Ok(rm): rm.a + rm.b + rm.inner.v
+            case Err(e): e
+        var drain: Option<Memo> = if (i % 4) == 0:
+            Some(make_memo(1))
+        else:
+            None
+        while val dm = drain:
+            total = total + dm.a + dm.b
+            drain = None
+        i = i + 1
+    total
+"#;
+    let jit = compile(source, true, |module| {
+        let count_calls = |target_name: &str| {
+            module
+                .functions
+                .iter()
+                .find(|f| f.name == "main")
+                .unwrap()
+                .blocks
+                .iter()
+                .flat_map(|b| &b.instructions)
+                .filter(|inst| matches!(inst, mir::MirInst::Call { target, .. } if target.name() == target_name))
+                .count()
+        };
+        assert!(count_calls("rt_enum_release_fresh") > 0);
+        assert!(count_calls("rt_free") > 0);
+    })
+    .unwrap();
+    let before = simple_runtime::mem_snapshot::rt_process_rss_kib();
+    let checksum = unsafe { jit.call_i64_void("main") }.unwrap();
+    let after = simple_runtime::mem_snapshot::rt_process_rss_kib();
+    // 200,000 iterations:
+    // - opt (i % 3 == 0 -> 66,667 times): 66,667 * (1 + 1 + 2) = 266,668
+    // - res (i % 2 == 0 -> 100,000 times * 5; odd -> 100,000 times * 1): 500,000 + 100,000 = 600,000
+    // - drain (i % 4 == 0 -> 50,000 times): 50,000 * (1 + 1) = 100,000
+    // Total = 966,668
+    assert_eq!(checksum, 966_668);
+    eprintln!("Wave 8 wrapped if-val/while-val/match 200k RSS {before} -> {after} KiB");
+    assert!(before > 0 && after > 0);
+    assert!(after - before < 32 * 1024, "RSS grew from {before} to {after} KiB");
+}

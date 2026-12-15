@@ -315,6 +315,8 @@ fn field_read_wrapped_result_is_freed_on_every_exit() {
     assert_eq!(releases(&mir, "read_ok"), (2, 4));
     assert_eq!(releases(&mir, "read_ok_cast"), (2, 4));
     assert_eq!(releases(&mir, "read_some"), (2, 4));
+    // Wave 8: non-escaping scalar-field `match` on wrapped Result also frees cleanly.
+    assert_eq!(releases(&mir, "wrapper_matched"), (1, 2));
 }
 
 #[test]
@@ -332,7 +334,6 @@ fn escaping_wrapped_results_not_freed() {
         "payload_bound",
         "payload_pushed",
         "wrapper_captured",
-        "wrapper_matched",
         "err_payload_reused",
         "err_text_reused",
         "wrapper_stored",
@@ -822,10 +823,19 @@ fn neg_match_escaped_push(mode: i64, n: i64) -> i64:
     STASH_OPT.push(r)
     0
 
-fn neg_match_self_subject(n: i64) -> i64:
+fn match_self_subject(n: i64) -> i64:
     var r: Option<Memo> = make_some(n)
     r = match r:
         case Some(m): make_some(m.length + 1)
+        case None: None
+    r.unwrap().length
+
+fn neg_match_self_subject_escape(n: i64) -> i64:
+    var r: Option<Memo> = make_some(n)
+    r = match r:
+        case Some(m):
+            val alias = m
+            make_some(alias.length + 1)
         case None: None
     r.unwrap().length
 "#;
@@ -856,6 +866,8 @@ fn neg_match_self_subject(n: i64) -> i64:
     assert_eq!(releases(&mir, "match_exhaustive_opt_wrapped"), (2, 4));
     assert_eq!(releases(&mir, "match_mixed_inner_ownership"), (1, 1));
     assert_eq!(releases(&mir, "loop_rhs_block_match_exits"), (4, 8));
+    // Wave 8: `r = match r: case Some(m): make_some(m.length + 1)` evaluates the match before freeing old `r`.
+    assert_eq!(releases(&mir, "match_self_subject"), (2, 4));
 
     for name in [
         "neg_pure_none",
@@ -878,7 +890,7 @@ fn neg_match_self_subject(n: i64) -> i64:
         "neg_match_surviving_alias",
         "neg_match_captured",
         "neg_match_escaped_push",
-        "neg_match_self_subject",
+        "neg_match_self_subject_escape",
     ] {
         assert_eq!(releases(&mir, name), (0, 0), "{name} must not free wrapper or payload");
     }
@@ -1349,13 +1361,13 @@ fn loop_wrapped_unwrap_with_scalar_coalesce(n: i64) -> i64:
         i = i + 1
     acc
 
-fn neg_if_val_wrapped_subject(n: i64) -> i64:
+fn pos_if_val_wrapped_subject(n: i64) -> i64:
     val r: Option<Memo> = Some(make_memo(n))
     if val v = r:
         return v.inner.v
     0
 
-fn neg_match_wrapped_subject(c: bool, n: i64) -> i64:
+fn pos_match_wrapped_subject(c: bool, n: i64) -> i64:
     val r: Result<Memo, text> = if c:
         Ok(make_memo(n))
     else:
@@ -1390,10 +1402,10 @@ fn neg_match_bare_ident_alias(n: i64) -> i64:
     let mir = lower_to_mir(&hir, None).expect("MIR lowering failed");
 
     assert_eq!(releases(&mir, "loop_wrapped_unwrap_with_scalar_coalesce"), (1, 2));
+    assert_eq!(releases(&mir, "pos_if_val_wrapped_subject"), (2, 4));
+    assert_eq!(releases(&mir, "pos_match_wrapped_subject"), (1, 2));
 
     for neg in [
-        "neg_if_val_wrapped_subject",
-        "neg_match_wrapped_subject",
         "neg_if_val_returns_payload",
         "neg_match_stashes_payload",
         "neg_match_bare_ident_alias",

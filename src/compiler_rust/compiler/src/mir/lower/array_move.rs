@@ -5699,6 +5699,10 @@ pub(super) fn local_escapes_except(body: &[HirStmt], p: usize, ex: &EscapeExempt
     body.iter().any(|s| stmt_param_escapes(s, p, ex))
 }
 
+pub(super) fn expr_escapes_except(e: &HirExpr, p: usize, ex: &EscapeExempt) -> bool {
+    expr_param_escapes(e, p, ex)
+}
+
 fn stmt_param_escapes(stmt: &HirStmt, p: usize, ex: &EscapeExempt) -> bool {
     match stmt {
         HirStmt::Let { local_index, value, .. } => {
@@ -5817,7 +5821,7 @@ pub(super) fn stmts_assign_local(stmts: &[HirStmt], p: usize) -> bool {
     })
 }
 
-fn expr_assigns_local(e: &HirExpr, p: usize) -> bool {
+pub(super) fn expr_assigns_local(e: &HirExpr, p: usize) -> bool {
     match &e.kind {
         HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => stmts_assign_local(stmts, p),
         _ => {
