@@ -5,7 +5,7 @@
   `backend_interp_free_me_fn_self_not_copied_back_2026-12-14`)
 - **Component:** `src/compiler/70.backend/backend/interpreter_calls.spl`,
   `src/compiler/50.mir/_MirLowering/function_lowering.spl`
-- **Status:** open
+- **Status:** verification_pending: self-hosted side fixed in source on `work/selfhost-receiver-diag-20261215`; native proof needs Stage 2
 
 ## Reproduction
 
@@ -61,3 +61,7 @@ it is named. Every engine must write it back; no engine may key on the name `sel
 
 The self-hosted side (`interpreter_calls.spl`, `function_lowering.spl:1158`) still keys on
 the name and remains open under this ruling.
+
+## Fix (2026-12-15, `work/selfhost-receiver-diag-20261215`)
+
+fixed in self-hosted source on work/selfhost-receiver-diag-20261215 (stacked on free-me-copyback 697c4e035fc): interpreter_calls.spl interp_copyout_struct_receiver and interp_fn_has_copyout_param select param 0 of a free non-static me by position (methods keep the self/me name test - HIR always puts their receiver at params[0]); MIR function_lowering.spl is_me_receiver, returned_struct_free_v1.spl site_j_keeps_struct_entry_copy_v1 and rsf_bind_param_sid_v1 likewise. Spec interpreter_free_me_receiver_positional_hir_spec red (2 of 3) -> green on the seed; native/direct spec interpreter_free_me_receiver_positional_direct_spec needs a Stage 2 SIMPLE_BIN.

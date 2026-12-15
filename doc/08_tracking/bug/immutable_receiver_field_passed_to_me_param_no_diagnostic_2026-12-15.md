@@ -3,7 +3,7 @@
 - **Severity:** P3
 - **Found:** 2026-12-15, Fable review of `work/free-me-copyback-20261215`
 - **Component:** call-site checking for `me` receivers; sites in `src/compiler/99.loader/`
-- **Status:** open
+- **Status:** verification_pending: diagnostic in source on `work/selfhost-receiver-diag-20261215`; Stage 2 self-compile proof pending
 
 ## Sites
 
@@ -39,3 +39,7 @@ So the three sites behave the same natively and interpreted today.
 Diagnose a field of an immutable receiver (and an rvalue) passed as a `me` receiver, or make
 the callers `me` (ripples to four `val provider` callers in `native_linking.spl` /
 `linker_wrapper_lib_support.spl`).
+
+## Fix (2026-12-15, `work/selfhost-receiver-diag-20261215`)
+
+fixed on work/selfhost-receiver-diag-20261215: HIR lowering raises E_IMMUTABLE_WRITE when a Field/Index chain rooted at the receiver of a plain fn method on a value struct is passed as argument 0 of a free me function (local or imported, free_me_function_symbols). Class receivers and rvalues (module_loader.spl:782) are not diagnosed. object_provider.spl instantiate_symbol (no callers) is now me; :182 was already me. Spec hir/immutable_receiver_field_to_me_param_spec red (2 of 4) -> green on the seed. Not covered: UFCS method-call form self.f.take(), bare self passed from a fn method (19 sites).

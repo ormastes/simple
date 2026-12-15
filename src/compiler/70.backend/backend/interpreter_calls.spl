@@ -158,8 +158,11 @@ fn interp_copyout_is_index(e: HirExpr) -> bool:
         case HirExprKind.Index(_, _): true
         case _: false
 
-fn interp_copyout_struct_receiver(name: text, value: Value) -> bool:
-    if name != "self" and name != "me":
+fn interp_copyout_struct_receiver(is_method: bool, name: text, value: Value) -> bool:
+    # Ruling A (2026-12-15): parameter 0 of a free `me` function is its
+    # receiver by position, whatever its name. A method's receiver is always
+    # params[0] named self/me in HIR, so it keeps the name test.
+    if is_method and name != "self" and name != "me":
         return false
     match value:
         case Value.Struct(_, _): true
@@ -203,10 +206,9 @@ fn interp_fn_has_copyout_param(fn_: HirFunction) -> bool:
     if fn_.is_mutable and not fn_.is_static:
         if fn_.is_method:
             return true
+        # Free `me`: parameter 0 is the receiver by position (Ruling A).
         if fn_.params.len() > 0:
-            val first_name = fn_.params[0].name
-            if first_name == "self" or first_name == "me":
-                return true
+            return true
     for p in fn_.params:
         if interp_copyout_param_eligible(p):
             return true
@@ -985,7 +987,7 @@ impl InterpreterBackendImpl:
             ctx.env.define(param.name, value)
             # HIR carries me on the function for implicit and explicit receivers.
             if i == 0 and i < n_args and fn_.is_mutable and not fn_.is_static:
-                copy_receiver = interp_copyout_struct_receiver(param.name, value)
+                copy_receiver = interp_copyout_struct_receiver(fn_.is_method, param.name, value)
                 if copy_receiver:
                     # A non-source binding scoped to this frame authorizes self stores.
                     ctx.env.define("<me:struct>", Value.Bool(true))

@@ -624,6 +624,45 @@ impl HirLowering:
         if self.symbols.record_instance_method_scalar_raw(owner_raw, method) < 0: return -1
         owner_raw
 
+    me flag_immutable_receiver_field_to_free_me(callee: HirExpr, args: [HirCallArg], span: Span):
+        """`take(self.f)` inside a plain `fn` method: parameter 0 of a free `me`
+        function is a write-back receiver (Ruling A), and a field of an
+        immutable receiver is not a place the caller may write."""
+        if self.immutable_receiver_symbol_id < 0 or args.len() == 0 or args[0].has_name:
+            return
+        val callee_symbol = _hir_expr_symbol_or_invalid(callee.kind)
+        if not callee_symbol.is_valid() or not self.free_me_function_symbols.contains_key(callee_symbol.id):
+            return
+        var cursor = args[0].value
+        var through_member = false
+        var rooted_at_receiver = false
+        var steps = 0
+        while steps < 64 and not rooted_at_receiver:
+            steps = steps + 1
+            match cursor.kind:
+                case HirExprKind.Field(fbase, _, _):
+                    cursor = fbase
+                    through_member = true
+                case HirExprKind.Index(ibase, _):
+                    cursor = ibase
+                    through_member = true
+                case HirExprKind.NamedVar(rsym, _):
+                    if not through_member or rsym.id != self.immutable_receiver_symbol_id:
+                        return
+                    rooted_at_receiver = true
+                case HirExprKind.Var(rsym2):
+                    if not through_member or rsym2.id != self.immutable_receiver_symbol_id:
+                        return
+                    rooted_at_receiver = true
+                case _:
+                    return
+        if not rooted_at_receiver:
+            return
+        var callee_name = "?"
+        if val callee_info = self.symbols.get_symbol_raw(callee_symbol.id):
+            callee_name = callee_info.name
+        self.error("E_IMMUTABLE_WRITE: cannot pass a field of the immutable receiver `self` to the receiver of `me {callee_name}`; declare the enclosing method `me`", span)
+
     me flag_immutable_view_method_call(recv: HirExpr, method_name: text, resolution: MethodResolution, span: Span):
         if self.immutable_view_symbols.len() == 0:
             return
@@ -1418,6 +1457,7 @@ impl HirLowering:
                         return HirExpr(kind: HirExprKind.Error, has_type_: false, type_: HirType(kind: HirTypeKind.Error, span: e.span), span: e.span)
                 self.check_aggregate_constructor_visible(call_callee_t, lowered_call_callee, e.span)
                 self.check_call_arity(lowered_call_callee, hir_args, e.span)
+                self.flag_immutable_receiver_field_to_free_me(lowered_call_callee, hir_args, e.span)
                 return HirExpr(kind: HirExprKind.Call(lowered_call_callee, hir_args, hir_type_args), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: e.span), span: e.span)
             case ExprKind.OptionalChain(oc_base, oc_field):
                 return self.lower_hir_expr(optional_chain_desugar(oc_base, oc_field, false, [], [], e.span, self.optional_chain_receiver_is_result(oc_base)))

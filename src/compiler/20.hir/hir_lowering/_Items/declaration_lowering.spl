@@ -171,6 +171,8 @@ impl HirLowering:
         else:
             fn_symbol_id = self.symbols.define(fn_symbol_name, fn_symbol_kind, fn_fallback_type, fn_.span, fn_.visibility, false, fn_defining_module)
         self.record_call_arity_row(fn_symbol_id.id, fn_, fn_.is_method and not fn_.is_static)
+        if fn_.is_mutable and not fn_.is_method and not fn_.is_static:
+            self.free_me_function_symbols[fn_symbol_id.id] = true
         if fn_.is_mutable and fn_.is_method and not fn_.is_static:
             self.mutable_method_symbols[fn_symbol_id.id] = true
             if val owner_type = self.current_method_self_type:
@@ -479,10 +481,24 @@ impl HirLowering:
         self.contextual_integer_return_type = None
         if fn_.has_return_type and self.admits_contextual_integer_slot(semantic_return_type):
             self.contextual_integer_return_type = Some(semantic_return_type)
+        # The receiver of a plain `fn` method on a value struct is immutable:
+        # its fields are not write-back places for a free `me` callee.
+        val enclosing_immutable_receiver = self.immutable_receiver_symbol_id
+        self.immutable_receiver_symbol_id = -1
+        if fn_.is_method and not fn_.is_static and not fn_.is_mutable and params.len() > 0:
+            val receiver_param: HirParam = params[0]
+            if receiver_param.name == "self" or receiver_param.name == "me":
+                match receiver_param.type_.kind:
+                    case HirTypeKind.Named(receiver_owner, _):
+                        if val receiver_owner_sym = self.symbols.get_symbol_raw(receiver_owner.id):
+                            if receiver_owner_sym.kind == SymbolKind.Struct:
+                                self.immutable_receiver_symbol_id = receiver_param.symbol.id
+                    case _: ()
         val body = if fn_.has_return_type or untyped_value_return:
             self.lower_hir_block(fn_.body)
         else:
             self.lower_hir_block_unit(fn_.body)
+        self.immutable_receiver_symbol_id = enclosing_immutable_receiver
         self.contextual_integer_return_type = enclosing_return_type
         if fn_.has_return_type:
             self.validate_contextual_integer_tail(body, semantic_return_type)

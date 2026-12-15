@@ -1,0 +1,83 @@
+# @cover src/compiler/20.hir/hir_lowering/_Expressions/expression_core.spl
+# @cover src/compiler/20.hir/hir_lowering/_Items/declaration_lowering.spl
+"""
+A field of the immutable receiver of a plain `fn` method passed as the receiver
+of a free `me` function is a write-back place the caller cannot write: the
+callee's receiver stores were silently dropped (interpreter) or landed in the
+caller's immutable `self` (native). It is a compile error.
+doc/08_tracking/bug/immutable_receiver_field_passed_to_me_param_no_diagnostic_2026-12-15.md
+"""
+use std.spec.*
+use compiler.common.config.Logger
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.hir.hir_lowering.types.{HirLowering, LoweringError}
+use compiler.hir.hir_lowering.items.*
+
+fn count_receiver_errors(errors: [LoweringError]) -> i64:
+    var n = 0
+    for e in errors:
+        if e.message.starts_with("E_IMMUTABLE_WRITE") and e.message.contains("immutable receiver"):
+            n = n + 1
+    n
+
+fn lower_receiver_source(src: text, name: text) -> i64:
+    val path = "testdata/" + name + ".spl"
+    val parsed = parse_full_frontend(src, path, name, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(path)
+    val _hir = hir_lowering.lower_module(parsed)
+    count_receiver_errors(hir_lowering.errors)
+
+val RECEIVER_TYPES = "struct Taker:\n" +
+    "    n: i64\n" +
+    "\n" +
+    "me take(t: Taker, v: i64) -> i64:\n" +
+    "    t.n = t.n + v\n" +
+    "    t.n\n" +
+    "\n" +
+    "struct Provider:\n" +
+    "    taker: Taker\n" +
+    "\n"
+
+describe "field of an immutable receiver passed to a free me function":
+    it "rejects self.field from a plain fn method":
+        val src = RECEIVER_TYPES +
+            "impl Provider:\n" +
+            "    fn use_taker(v: i64) -> i64:\n" +
+            "        take(self.taker, v)\n"
+        expect(lower_receiver_source(src, "imm_recv_field_fn_method")).to_equal(1)
+
+    it "rejects self.field from a plain fn method with an explicit self":
+        val src = RECEIVER_TYPES +
+            "impl Provider:\n" +
+            "    fn use_taker(self: Provider, v: i64) -> i64:\n" +
+            "        take(self.taker, v)\n"
+        expect(lower_receiver_source(src, "imm_recv_field_explicit_self")).to_equal(1)
+
+    it "accepts self.field from a me method":
+        val src = RECEIVER_TYPES +
+            "impl Provider:\n" +
+            "    me use_taker(v: i64) -> i64:\n" +
+            "        take(self.taker, v)\n"
+        expect(lower_receiver_source(src, "imm_recv_field_me_method")).to_equal(0)
+
+    it "accepts a non-receiver argument position and a local variable":
+        val src = RECEIVER_TYPES +
+            "impl Provider:\n" +
+            "    fn use_taker(v: i64) -> i64:\n" +
+            "        var t = Taker(n: self.taker.n)\n" +
+            "        take(t, self.taker.n)\n"
+        expect(lower_receiver_source(src, "imm_recv_field_local")).to_equal(0)
+
+    it "leaves a class fn method alone (a class receiver is a shared handle)":
+        val src = "struct Taker:\n" +
+            "    n: i64\n" +
+            "\n" +
+            "me take(t: Taker, v: i64) -> i64:\n" +
+            "    t.n = t.n + v\n" +
+            "    t.n\n" +
+            "\n" +
+            "class Holder:\n" +
+            "    taker: Taker\n" +
+            "    fn use_taker(v: i64) -> i64:\n" +
+            "        take(self.taker, v)\n"
+        expect(lower_receiver_source(src, "imm_recv_field_class")).to_equal(0)
