@@ -21,11 +21,9 @@
 //! A WRITE is the receiver of a builtin array method that changes it in
 //! place (`WRITING_METHODS`, rooted anywhere under the receiver, so
 //! `a[0].push(9)` counts) or an assignment target rooted at the local
-//! (`a[i] = v`). Every other mention keeps sharing the buffer, exactly as
-//! before: reads stay allocation-free. Handing the captured array to user
-//! code that changes it (a function or method that pushes onto its
-//! parameter) is not seen and still aliases -- an open remainder of todo
-//! 1139, chosen over copying (and never freeing) on every opaque call.
+//! (`a[i] = v`). A direct indexed leaf writer in the parent also counts
+//! for a scoped indexed reader. Other calls into user code that changes
+//! the array still alias (todo 1139). Reads stay allocation-free.
 //! The windows are kept tight: an only-called `val f = \..` sees writes only
 //! from its creation to its last call (to its enclosing loop's end when that
 //! call sits in a loop entered after the creation).
@@ -48,7 +46,9 @@
 use std::collections::{HashMap, HashSet};
 
 use super::array_move::{child_stmt_lists, collect_local_mentions_stmt, expr_children, stmt_direct_exprs};
-use crate::hir::{HirExpr, HirExprKind, HirFunction, HirStmt};
+use crate::hir::{HirExpr, HirExprKind, HirFunction, HirStmt, TypeRegistry};
+
+type WriterContext<'a> = (&'a super::array_move::BorrowSummary, &'a TypeRegistry);
 
 /// Builtin array methods that change their receiver in place (the parser's
 /// W-CAPTURE-MUTATION set plus the in-place array methods of array_move.rs).
@@ -75,6 +75,7 @@ pub(super) struct CapturePlan {
     /// Per local: the statement numbers of its writes outside every lambda
     /// body.
     parent_writes: HashMap<usize, Vec<u32>>,
+    indexed_writes: HashMap<usize, Vec<u32>>,
     /// Per lambda at depth 0 (keyed by its body's address): the statement
     /// numbers `[lo, hi]` (`hi` open when `None`) whose writes the closure
     /// can observe.
@@ -94,8 +95,8 @@ pub(super) struct CapturePlan {
 }
 
 impl CapturePlan {
-    pub(super) fn new(func: &HirFunction) -> Self {
-        let mut w = Walk::new();
+    pub(super) fn new(func: &HirFunction, summary: Option<WriterContext<'_>>) -> Self {
+        let mut w = Walk::new(summary);
         w.only_called = only_called_locals(&func.body);
         w.stmts(&func.body);
         // An only-called closure is observable from its creation to its last
@@ -143,6 +144,7 @@ impl CapturePlan {
             exit_bodies,
             scoped_handle_releases,
             parent_writes: w.parent_writes,
+            indexed_writes: w.indexed_writes,
             lambda_window,
             any_unsafe: w.bad,
         }
@@ -172,10 +174,15 @@ impl CapturePlan {
     /// The closure built from `body` must snapshot its capture of `local`.
     pub(super) fn copy_at_creation(&self, body: &HirExpr, local: usize) -> bool {
         match self.lambda_window.get(&(body as *const HirExpr as usize)) {
-            Some(&(lo, hi)) => self
-                .parent_writes
-                .get(&local)
-                .is_some_and(|ws| ws.iter().any(|&m| m >= lo && hi.is_none_or(|h| m <= h))),
+            Some(&(lo, hi)) => {
+                let in_window = |ws: &Vec<u32>| ws.iter().any(|&m| m >= lo && hi.is_none_or(|h| m <= h));
+                self.parent_writes.get(&local).is_some_and(in_window)
+                    || (hi.is_some()
+                        && self.indexed_writes.get(&local).is_some_and(in_window)
+                        && matches!(&body.kind, HirExprKind::Index { receiver, index }
+                            if matches!(receiver.kind, HirExprKind::Local(i) if i == local)
+                            && matches!(index.kind, HirExprKind::Integer(_))))
+            }
             None => self.any_unsafe.contains(&local),
         }
     }
@@ -184,7 +191,7 @@ impl CapturePlan {
 /// Locals with an unsafe mention inside `body` (nested lambdas included):
 /// a lambda whose body may change its capture of one copies it per call.
 pub(super) fn body_unsafe_locals(body: &HirExpr) -> HashSet<usize> {
-    let mut w = Walk::new();
+    let mut w = Walk::new(None);
     w.lambda_depth = 1;
     w.expr(body);
     w.bad
@@ -369,9 +376,11 @@ fn only_called_locals(body: &[HirStmt]) -> HashSet<usize> {
         .collect()
 }
 
-struct Walk {
+struct Walk<'a> {
+    summary: Option<WriterContext<'a>>,
     bad: HashSet<usize>,
     parent_writes: HashMap<usize, Vec<u32>>,
+    indexed_writes: HashMap<usize, Vec<u32>>,
     lambda_window: HashMap<usize, (u32, Option<u32>)>,
     /// Statement number of the statement being walked (pre-order).
     seq: u32,
@@ -402,9 +411,11 @@ struct Walk {
     nested_callers: HashMap<usize, HashSet<Option<usize>>>,
 }
 
-impl Walk {
-    fn new() -> Self {
+impl<'a> Walk<'a> {
+    fn new(summary: Option<WriterContext<'a>>) -> Self {
         Walk {
+            summary,
+            indexed_writes: HashMap::new(),
             bad: HashSet::new(),
             parent_writes: HashMap::new(),
             lambda_window: HashMap::new(),
@@ -555,7 +566,18 @@ impl Walk {
     }
 
     fn expr(&mut self, e: &HirExpr) {
-        if let HirExprKind::Call { func, .. } = &e.kind {
+        if let HirExprKind::Call { func, args } = &e.kind {
+            // The sole argument is a local load, so no argument effects can
+            // reorder this write. Leave nested and opaque calls untouched.
+            if let (0, false, Some((summary, registry)), HirExprKind::Global(name), [arg]) =
+                (self.lambda_depth, self.in_defer, self.summary, &func.kind, args.as_slice())
+            {
+                if let HirExprKind::Local(local) = arg.kind {
+                    if summary.indexed_leaf_writer(name, arg.ty, registry) {
+                        self.indexed_writes.entry(local).or_default().push(self.seq);
+                    }
+                }
+            }
             if let HirExprKind::Local(f) = &func.kind {
                 if self.lambda_depth > 0 {
                     let caller = if self.lambda_depth == 1 { self.outer_caller } else { None };

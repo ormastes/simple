@@ -84,6 +84,51 @@ fn every_call_starts_from_the_snapshot() {
 }
 
 #[test]
+fn indexed_leaf_writer_only_snapshots_a_live_reader() {
+    let source = r#"fn change_first(mut items: [i64]):
+    items[0] = 9
+
+fn main() -> i64:
+    var a: [i64] = [1, 2]
+    val read = \: a[0]
+    change_first(a)
+    read() * 10 + a[0]
+"#;
+    check_both(&[("reader keeps 1 and parent observes 9", source, 19)]);
+    for (label, src, copies) in [
+        ("live", source.to_owned(), 1),
+        ("read only", source.replace("items[0] = 9", "val n = items[0]"), 0),
+        (
+            "after last use",
+            source.replace("change_first(a)\n    read()", "val n = read()\n    change_first(a)\n    n"),
+            0,
+        ),
+        (
+            "before creation",
+            source.replace("val read = \\: a[0]\n    change_first(a)", "change_first(a)\n    val read = \\: a[0]"),
+            0,
+        ),
+        (
+            "forwarding call",
+            source.replace("items[0] = 9", "forward_write(items)\n\nfn forward_write(mut xs: [i64]):\n    xs[0] = 9"),
+            0,
+        ),
+    ] {
+        let ast = Parser::new(&src).parse().expect("parse");
+        let hir = hir::lower(&ast).expect("HIR");
+        let module = mir::lower_to_mir_jit(&hir).expect("JIT MIR");
+        let main = module.functions.iter().find(|f| f.name == "main").expect("main");
+        let actual = main
+            .blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .filter(|i| matches!(i, mir::MirInst::Call { target, .. } if target.name() == "rt_array_copy"))
+            .count();
+        assert_eq!(actual, copies, "{label}");
+    }
+}
+
+#[test]
 fn parent_writes_after_creation_do_not_reach_the_closure() {
     check_both(&[
         (
