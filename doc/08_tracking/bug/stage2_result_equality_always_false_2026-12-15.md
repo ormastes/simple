@@ -47,5 +47,9 @@ after the existing ones, so no existing comparison takes a different path.
 | red | `stage2_6ff098a` (sha `e0db2cc5…`) | `test/01_unit/compiler/backend/interpreter_result_equality_direct_spec.spl` | 1 passed, 2 failed |
 | reference | seed `54d7f96f` | same direct spec | 3 passed |
 
+Timing: an `eval_binop` Eq loop (20000 Int plus 20000 String comparisons) on
+the seed, in 6 alternating pairs, took 1.857 s minimum and 1.88 s median before
+the fix, and 1.858 s minimum and 1.87 s median after. RSS was 340 MB both ways.
+
 **Still open:** the direct spec has to go green on a Stage 2 rebuilt from a tree
 that carries this fix. No bootstrap was run for this change.

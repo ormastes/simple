@@ -55,43 +55,70 @@ above was correct. The Rust seed keeps a top-level `var` as a single global
 
 ## Fix
 
-The fix is in the interpreter backend; the frontend replay is unchanged, so
+The fix is in the interpreter backend. The frontend replay is unchanged, so the
 native lanes are not affected.
 
-- `arm_script_main_v1` (`interpreter.spl`) runs before the entry `main`, and
-  only for the synthetic main (zero span, `make_span`). It records each
-  entry-module constant's declaration span start and the frame base of `main`.
-- In the `Let` arm, a binding in that frame whose name and span start match a
-  constant is the replay, so it writes the module global. A genuine local of the
-  same name has another span, and an explicit `fn main` is never armed. The
-  check costs one integer compare on every other `Let`.
-- Owned in-place array stores and discarded pushes (`env.spl` `owned_arrays`,
-  `eval_discarded_expr`) now also accept the module-global slot (scope index
-  -1). A script's top-level array loops therefore stay in place instead of
-  copying on every store. `define_global` forgets ownership on rebind.
+- **Arming.** `arm_script_main_v1` (`interpreter.spl`) runs before the entry
+  `main` on both entry paths, `process_verified_module_with_providers` (which is
+  what `simple run` reaches through `driver.spl:144`) and
+  `interpret_hir_entry_fn_v1`. It arms only the synthetic main (zero span,
+  `make_span`). It records each entry-module constant's declaration span start
+  and the frame base of `main`.
+- **Replay check.** In the `Let` arm, a binding that meets all three conditions
+  is the replay, and it writes the module global:
+  - it runs in that frame;
+  - it is directly in main's body scope (`scopes.len() == frame_base + 1`);
+  - its name and span start match a constant.
+
+  A nested block's `Let` can carry a zero span, so the scope check is needed. A
+  genuine local has another span or scope, and an explicit `fn main` is never
+  armed. Every other `Let` pays one integer compare.
+- **Owned arrays.** In-place index stores and discarded pushes now also cover
+  module-global arrays (scope index -1), so a script's top-level array loops stay
+  in place instead of copying on every store. Global ownership lives in its own
+  `owned_global_arrays` dict, so scope pops never scan it. Every global read
+  (`lookup`, `resolve_binding`, `read_at_scope`) and `define_global` forgets it.
+- **Semantics now match the seed.** Closures over a script's top-level `var`
+  see the live global instead of a snapshot: three closures over `k` in a loop
+  give 303 on the seed, 2 before this fix, and 303 after.
 
 ## Evidence
 
 | Run | Binary | Spec | Result |
 |---|---|---|---|
-| red | seed `54d7f96f`, fix reverse-applied | `test/01_unit/compiler/backend/interpreter_script_module_global_spec.spl` | 2 passed, 3 failed (`int:0` vs `2`, `int:0` vs `5`, `int:1` vs `66`) |
-| green | seed `54d7f96f`, fix applied | same | 5 passed (both shadowing negatives included) |
+| red | seed `54d7f96f`, fix reverse-applied | `test/01_unit/compiler/backend/interpreter_script_module_global_spec.spl` | 3 passed, 6 failed: `int:0` vs `2`, `int:0` vs `5`, `int:1` vs `66` (same-module block), `int:2` vs `303` (closure capture), `int:1` vs `66` (imported-module block, std.spec shape), `int:22` vs `122` (array alias) |
+| green | seed `54d7f96f`, fix applied | same | 9 passed, including 3 shadowing negatives (function local, explicit `fn main` local, nested-block local) |
 | red | `stage2_6ff098a` (sha `e0db2cc5…`) | `test/01_unit/compiler/backend/interpreter_script_module_global_direct_spec.spl` | 0 passed, 2 failed (`Expected 1, got 0`; `Expected 3, got 1`) |
 | reference | seed `54d7f96f` | same direct spec | 2 passed |
 
-Timing used an in-process script loop on the seed, alternating before and after
-under load 21-40. The ranges overlap. The function-call row has slow outliers
-after the fix, but alternating pairs taken at lower load match, so no
-regression could be told apart from load noise:
+The expected values 303, 1 and 122 were taken from the seed running the same
+source as a script.
 
-| Loop | Before | After |
+Related interpreter specs are green on the seed with the fix: index-store value,
+lexical frame, owned index store, cross-module (28/28), mut copy-out (61/61),
+catch-panic, option, free-me hir, and result.
+
+Timing was taken in-process on the seed, under load 20-40, with 6 alternating
+pairs that flip which side runs first:
+
+| Loop | Before min / median | After min / median |
 |---|---|---|
-| related interpreter specs (index-store value, lexical frame, owned index store, cross-module, mut copy-out, catch-panic, option, free-me hir) | - | all green on the seed with the fix (28/28 cross-module, 61/61 copy-out) |
-| top-level 3000 pushes plus 3000 index stores | 8.0-14.8 s | 8.0-10.3 s |
-| 20000-iteration scalar loop | 0.96-1.34 s | 0.96-1.09 s |
-| 5000 calls of a two-`Let` function | 13.2-15.9 s (6 runs) | 13.3-21.9 s (7 runs); the last two alternating pairs were 14.1 and 14.3 s after vs 15.9 and 13.3 s before |
+| non-script `fn main`: 1 global push, then 5000 calls | 15.00 / 15.5 s | 15.06 / 16.0 s |
+| script top level: 3000 pushes plus 3000 index stores | 7.97 / 8.6 s | 8.08 / 8.6 s |
+| cross-module spec, whole file | 761 s | 765 s |
 
-RSS was the same, about 687 MB.
+An earlier run of 5 pairs on a two-`Let` function loop gave minima of 13.2 s
+before and 13.3 s after, but 4 of those 5 pairs were slower after (up to
+21.9 s), during load spikes. RSS was unchanged, about 687 MB.
 
-**Still open:** the direct spec has to go green on a Stage 2 rebuilt from a tree
-that carries this fix. No bootstrap was run for this change.
+## Still open
+
+- Both direct specs have to go green on a Stage 2 rebuilt from a tree that
+  carries this fix. No bootstrap was run for this change.
+- The RSS of a top-level array loop on the no-free native runtime is unmeasured.
+  Seed RSS says nothing about that runtime.
+- Under strict-mem (`SIMPLE_STRICT_MEM`), a replayed top-level `var x = nil` is
+  no longer marked uninitialized, because the replay writes the global and
+  returns before `mark_uninit`.
+- `JitInterpreterBackend.process_module` (`jit_interpreter.spl`) builds its own
+  context and is not armed. It is not on the `simple run` path checked here.
