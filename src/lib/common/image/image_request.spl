@@ -1,0 +1,305 @@
+# Image decode request, execution policy, alpha association, and bounded LRU lease cache.
+#
+# Pure Simple, zero FFI, zero GC runtime hooks.
+
+# reason: ARGB raster matching existing DecodedImage pixel buffer contract
+@allow(primitive_api)
+pub struct DecodedImage:
+    """Decoded image as a row-major ARGB pixel buffer."""
+    pixels: [u32]
+    width: i32
+    height: i32
+
+pub enum ImageExecutionMode:
+    """Backend execution tier requested or used for image decoding."""
+    PureSimpleScalar
+    PureSimpleSimd
+    HybridGpu
+    FullGpuDecode
+
+pub enum ImagePlaybackPolicy:
+    """Animation playback policy at the decode/lease boundary."""
+    StaticPoster
+    AnimateVisible
+    ReducedMotionPoster
+
+pub enum ImageAlphaAssociation:
+    """Alpha channel premultiplication state of a decoded ARGB buffer."""
+    Straight
+    Premultiplied
+
+# reason: Request metadata carries primitive dimensions, frame index, and pixel/frame limits
+@allow(primitive_api)
+pub struct ImageDecodeRequest:
+    """Bounded decode request and cache-key descriptor."""
+    content_hash: u64
+    format: text
+    target_width: i32
+    target_height: i32
+    frame_index: i32
+    execution_mode: ImageExecutionMode
+    playback_policy: ImagePlaybackPolicy
+    alpha_association: ImageAlphaAssociation
+    theme_gen: i64
+    max_pixels: i64
+    max_frames: i64
+
+# reason: Receipt summarizes decoded dimensions, frame count, and FNV-1a64 identity
+@allow(primitive_api)
+pub struct ImageDecodeReceipt:
+    """Typed summary of a completed image decode or lease lookup."""
+    format: text
+    width: i32
+    height: i32
+    frame_index: i32
+    frame_count: i32
+    execution_mode: ImageExecutionMode
+    alpha_association: ImageAlphaAssociation
+    content_hash: u64
+    cache_hit: bool
+    status: text
+
+# reason: Frame lease tracks cached target dims, frame index, delay ms, and LRU sequence
+@allow(primitive_api)
+pub struct ImageFrameLease:
+    """Leased decoded frame entry held inside ImageLeaseCache."""
+    key: text
+    content_hash: u64
+    format: text
+    target_width: i32
+    target_height: i32
+    frame_index: i32
+    alpha_association: ImageAlphaAssociation
+    theme_gen: i64
+    image: DecodedImage
+    delay_ms: i32
+    last_used_seq: i64
+
+# reason: Cache configuration and occupancy counters use bounded integer capacities
+@allow(primitive_api)
+pub struct ImageLeaseCache:
+    """Bounded LRU cache for decoded image frames."""
+    max_entries: i64
+    max_pixels: i64
+    total_pixels: i64
+    seq_counter: i64
+    entries: [ImageFrameLease]
+
+# reason: Byte-level FNV-1a64 content hash over raw image bytes
+@allow(primitive_api)
+pub fn fnv1a_64_bytes(bytes: [u8]) -> u64:
+    """Compute FNV-1a 64-bit hash over `bytes` for cache keying."""
+    var hash: u64 = 14695981039346656037u64
+    var i: i64 = 0
+    while i < bytes.len():
+        hash = (hash xor (bytes[i] as u64)) * 1099511628211u64
+        i = i + 1
+    hash
+
+fn _alpha_mode_tag(mode: ImageAlphaAssociation) -> text:
+    match mode:
+        case ImageAlphaAssociation.Straight: "straight"
+        case ImageAlphaAssociation.Premultiplied: "premul"
+
+pub fn image_execution_mode_label(mode: ImageExecutionMode) -> text:
+    match mode:
+        case ImageExecutionMode.PureSimpleScalar: "pure_simple_scalar"
+        case ImageExecutionMode.PureSimpleSimd: "pure_simple_simd"
+        case ImageExecutionMode.HybridGpu: "hybrid_gpu"
+        case ImageExecutionMode.FullGpuDecode: "full_gpu_decode"
+
+pub fn image_playback_policy_label(policy: ImagePlaybackPolicy) -> text:
+    match policy:
+        case ImagePlaybackPolicy.StaticPoster: "static_poster"
+        case ImagePlaybackPolicy.AnimateVisible: "animate_visible"
+        case ImagePlaybackPolicy.ReducedMotionPoster: "reduced_motion_poster"
+
+# reason: Premultiply straight 0xAARRGGBB pixel buffer for compositor/GPU upload
+@allow(primitive_api)
+pub fn premultiply_argb_buffer(pixels: [u32]) -> [u32]:
+    """Convert straight ARGB pixels into premultiplied ARGB pixels."""
+    var out: [u32] = []
+    var i: i64 = 0
+    while i < pixels.len():
+        val px = (pixels[i] as i64) & 0xFFFFFFFF
+        val a = (px >> 24) & 0xFF
+        if a == 255:
+            out.push(pixels[i])
+        elif a == 0:
+            out.push(0u32)
+        else:
+            val r = (px >> 16) & 0xFF
+            val g = (px >> 8) & 0xFF
+            val b = px & 0xFF
+            val rp = (r * a + 127) / 255
+            val gp = (g * a + 127) / 255
+            val bp = (b * a + 127) / 255
+            val packed = ((a << 24) | (rp << 16) | (gp << 8) | bp) as u32
+            out.push(packed)
+        i = i + 1
+    out
+
+impl ImageDecodeRequest:
+    # reason: Constructor takes caller-supplied dims, frame index, theme gen, and bounds
+    @allow(primitive_api)
+    pub static fn make(
+        bytes: [u8],
+        format: text,
+        target_width: i32,
+        target_height: i32,
+        frame_index: i32,
+        execution_mode: ImageExecutionMode,
+        playback_policy: ImagePlaybackPolicy,
+        alpha_association: ImageAlphaAssociation,
+        theme_gen: i64,
+        max_pixels: i64,
+        max_frames: i64
+    ) -> ImageDecodeRequest:
+        ImageDecodeRequest(
+            content_hash: fnv1a_64_bytes(bytes),
+            format: format,
+            target_width: target_width,
+            target_height: target_height,
+            frame_index: frame_index,
+            execution_mode: execution_mode,
+            playback_policy: playback_policy,
+            alpha_association: alpha_association,
+            theme_gen: theme_gen,
+            max_pixels: max_pixels,
+            max_frames: max_frames
+        )
+
+    pub fn cache_key() -> text:
+        val h = self.content_hash.to_text()
+        val w = self.target_width.to_text()
+        val hh = self.target_height.to_text()
+        val f = self.frame_index.to_text()
+        val a = _alpha_mode_tag(self.alpha_association)
+        val tg = self.theme_gen.to_text()
+        "{h}:{self.format}:{w}x{hh}:f{f}:{a}:t{tg}"
+
+impl ImageLeaseCache:
+    # reason: Cache capacity is bounded by entry count and total pixel count
+    @allow(primitive_api)
+    pub static fn new(max_entries: i64, max_pixels: i64) -> ImageLeaseCache:
+        ImageLeaseCache(
+            max_entries: max_entries,
+            max_pixels: max_pixels,
+            total_pixels: 0,
+            seq_counter: 0,
+            entries: []
+        )
+
+    # reason: Returns cached frame entry count as integer size
+    @allow(primitive_api)
+    pub fn len() -> i64:
+        self.entries.len()
+
+    # reason: Returns total cached pixel count across stored frame leases
+    @allow(primitive_api)
+    pub fn current_pixels() -> i64:
+        self.total_pixels
+
+    pub me get(req: ImageDecodeRequest) -> Option<ImageFrameLease>:
+        val key = req.cache_key()
+        var i: i64 = 0
+        while i < self.entries.len():
+            if self.entries[i].key == key:
+                self.seq_counter = self.seq_counter + 1
+                var entry = self.entries[i]
+                entry.last_used_seq = self.seq_counter
+                self.entries[i] = entry
+                return Some(entry)
+            i = i + 1
+        None
+
+    me _evict_lru_one() -> bool:
+        if self.entries.len() == 0:
+            return false
+        var min_idx: i64 = 0
+        var min_seq = self.entries[0].last_used_seq
+        var i: i64 = 1
+        while i < self.entries.len():
+            if self.entries[i].last_used_seq < min_seq:
+                min_seq = self.entries[i].last_used_seq
+                min_idx = i
+            i = i + 1
+        val removed = self.entries[min_idx]
+        val removed_px = removed.image.pixels.len()
+        var next_entries: [ImageFrameLease] = []
+        var j: i64 = 0
+        while j < self.entries.len():
+            if j != min_idx:
+                next_entries.push(self.entries[j])
+            j = j + 1
+        self.entries = next_entries
+        self.total_pixels = self.total_pixels - removed_px
+        true
+
+    # reason: Stores decoded frame lease with delay_ms and enforces LRU pixel/entry bounds
+    @allow(primitive_api)
+    pub me put(req: ImageDecodeRequest, image: DecodedImage, delay_ms: i32) -> Result<ImageFrameLease, text>:
+        if self.max_entries <= 0 or self.max_pixels <= 0:
+            return Err("image-lease-cache: invalid cache capacity")
+        val px_count = image.pixels.len()
+        if px_count > self.max_pixels:
+            return Err("image-lease-cache: frame exceeds max_pixels budget")
+        val key = req.cache_key()
+
+        # Replace existing key if present.
+        var existing_idx: i64 = -1
+        var i: i64 = 0
+        while i < self.entries.len():
+            if self.entries[i].key == key:
+                existing_idx = i
+            i = i + 1
+        if existing_idx >= 0:
+            val old_px = self.entries[existing_idx].image.pixels.len()
+            var filtered: [ImageFrameLease] = []
+            var j: i64 = 0
+            while j < self.entries.len():
+                if j != existing_idx:
+                    filtered.push(self.entries[j])
+                j = j + 1
+            self.entries = filtered
+            self.total_pixels = self.total_pixels - old_px
+
+        while self.entries.len() >= self.max_entries or self.total_pixels + px_count > self.max_pixels:
+            if not self._evict_lru_one():
+                return Err("image-lease-cache: unable to evict for new entry")
+
+        self.seq_counter = self.seq_counter + 1
+        val lease = ImageFrameLease(
+            key: key,
+            content_hash: req.content_hash,
+            format: req.format,
+            target_width: req.target_width,
+            target_height: req.target_height,
+            frame_index: req.frame_index,
+            alpha_association: req.alpha_association,
+            theme_gen: req.theme_gen,
+            image: image,
+            delay_ms: delay_ms,
+            last_used_seq: self.seq_counter
+        )
+        self.entries.push(lease)
+        self.total_pixels = self.total_pixels + px_count
+        Ok(lease)
+
+    # reason: Drops cached entries that do not match the active theme_gen
+    @allow(primitive_api)
+    pub me retain_theme_gen(active_theme_gen: i64):
+        var kept: [ImageFrameLease] = []
+        var kept_pixels: i64 = 0
+        var i: i64 = 0
+        while i < self.entries.len():
+            if self.entries[i].theme_gen == active_theme_gen:
+                kept.push(self.entries[i])
+                kept_pixels = kept_pixels + self.entries[i].image.pixels.len()
+            i = i + 1
+        self.entries = kept
+        self.total_pixels = kept_pixels
+
+    pub me clear():
+        self.entries = []
+        self.total_pixels = 0

@@ -1,0 +1,662 @@
+# JPEG XL (ISO/IEC 18181-1) Codestream & Modular 8-bit Decoder — Pure Simple
+#
+# Phase-1 Scalar Lossless Modular 8-bit RGB/Gray/RGBA Slice:
+# - Naked codestream (0xFF 0x0A) & ISOBMFF container (jxlc zero-copy, bounded jxlp)
+# - Little-endian JxlBitReader, SizeHeader, ImageMetadata, FrameHeader parsers
+# - Modular flat zero-tree and MA-tree property splits
+# - Predictors: Zero, Left, Top, Avg0, Select, Gradient
+# - Uncompressed & Canonical Huffman prefix-coded ZigZag residuals
+# - Reversible Color Transforms (None, YCoCg, general RCT 0..41 mod-256)
+# - Single-pass orientation 1..8 normalization to straight 0xAARRGGBB DecodedImage
+
+use std.common.image.image_request.{DecodedImage}
+
+pub val JXL_MAX_PIXELS: i64 = 16777216
+pub val JXL_MAX_CODESTREAM_BYTES: i64 = 33554432
+val JXL_MAX_MA_NODES: i64 = 64
+val JXL_MAX_TRANSFORMS: i64 = 8
+val JXL_MAX_PREFIX_BITS: i64 = 15
+# reason: Byte-level JXL codestream/ISOBMFF signature probe over raw file bytes
+@allow(primitive_api)
+pub fn jxl_signature_valid(bytes: [u8]) -> bool:
+    """Return true for naked JXL codestream (FF 0A) or 12-byte ISOBMFF JXL container."""
+    if bytes.len() >= 2 and bytes[0] == 0xFFu8 and bytes[1] == 0x0Au8:
+        return true
+    bytes.len() >= 12 and
+        bytes[0] == 0x00u8 and bytes[1] == 0x00u8 and bytes[2] == 0x00u8 and bytes[3] == 0x0Cu8 and
+        bytes[4] == 0x4Au8 and bytes[5] == 0x58u8 and bytes[6] == 0x4Cu8 and bytes[7] == 0x20u8 and
+        bytes[8] == 0x0Du8 and bytes[9] == 0x0Au8 and bytes[10] == 0x87u8 and bytes[11] == 0x0Au8
+
+fn _jxl_u32_be(b: [u8], off: i64) -> i64:
+    ((b[off] as i64) << 24) | ((b[off + 1] as i64) << 16) | ((b[off + 2] as i64) << 8) | (b[off + 3] as i64)
+fn _jxl_u64_be(b: [u8], off: i64) -> i64:
+    (_jxl_u32_be(b, off) << 32) | _jxl_u32_be(b, off + 4)
+
+fn _jxl_box_is(b: [u8], off: i64, a: i64, c0: i64, c1: i64, c2: i64) -> bool:
+    (b[off] as i64) == a and (b[off + 1] as i64) == c0 and (b[off + 2] as i64) == c1 and (b[off + 3] as i64) == c2
+# reason: Bounded ISOBMFF container extractor enforcing max_bytes before reassembly
+@allow(primitive_api)
+pub fn extract_jxl_codestream_bounded(bytes: [u8], max_bytes: i64) -> Result<[u8], text>:
+    """Extract JXL codestream from naked bytes or ISOBMFF container (jxlc/jxlp)."""
+    if max_bytes <= 0: return Err("jxl-invalid-codestream-budget")
+    if not jxl_signature_valid(bytes): return Err("invalid JPEG XL signature")
+    if bytes[0] == 0xFFu8 and bytes[1] == 0x0Au8:
+        if bytes.len() > max_bytes: return Err("jxl-codestream-exceeds-budget")
+        return Ok(bytes)
+    var off: i64 = 12
+    var saw_ftyp = false
+    var saw_jxlc = false
+    var saw_jxlp = false
+    var saw_final_jxlp = false
+    var jxlc_start: i64 = 0
+    var jxlc_end: i64 = 0
+    var expected_seq: i64 = 0
+    var partial: [u8] = []
+    while off + 8 <= bytes.len():
+        val box_size = _jxl_u32_be(bytes, off)
+        val type_off = off + 4
+        var payload_off = off + 8
+        var eff_size = box_size
+        if box_size == 1:
+            if off + 16 > bytes.len(): return Err("jxl-large-box-header-truncated")
+            eff_size = _jxl_u64_be(bytes, off + 8)
+            payload_off = off + 16
+            if eff_size < 16: return Err("jxl-invalid-box-size")
+        elif eff_size != 0 and eff_size < 8:
+            return Err("jxl-invalid-box-size")
+        val next_off = if eff_size == 0: bytes.len() else: off + eff_size
+        if next_off > bytes.len() or next_off < payload_off: return Err("jxl-truncated-box")
+        if _jxl_box_is(bytes, type_off, 102, 116, 121, 112):
+            saw_ftyp = true
+        elif _jxl_box_is(bytes, type_off, 106, 120, 108, 99):
+            if saw_jxlc or saw_jxlp: return Err("jxl-duplicate-codestream-box")
+            if next_off - payload_off > max_bytes: return Err("jxl-codestream-exceeds-budget")
+            saw_jxlc = true
+            jxlc_start = payload_off
+            jxlc_end = next_off
+        elif _jxl_box_is(bytes, type_off, 106, 120, 108, 112):
+            if saw_jxlc or saw_final_jxlp: return Err("jxl-invalid-jxlp-sequence")
+            val plen = next_off - payload_off
+            if plen < 4: return Err("jxl-jxlp-box-truncated")
+            val seq_raw = _jxl_u32_be(bytes, payload_off)
+            if (seq_raw & 0x7FFFFFFF) != expected_seq: return Err("jxl-jxlp-sequence-mismatch")
+            expected_seq = expected_seq + 1
+            if partial.len() + (plen - 4) > max_bytes: return Err("jxl-codestream-exceeds-budget")
+            for b in bytes.slice(payload_off + 4, next_off): partial.push(b)
+            saw_jxlp = true
+            if (seq_raw & 0x80000000) != 0: saw_final_jxlp = true
+        off = if box_size == 0: bytes.len() else: next_off
+    if off != bytes.len(): return Err("jxl-truncated-box-header")
+    if not saw_ftyp: return Err("jxl-container-missing-ftyp")
+    val out_cs = if saw_jxlc: bytes.slice(jxlc_start, jxlc_end) elif saw_jxlp: partial else: return Err("jxl-container-missing-codestream")
+    if out_cs.len() < 2 or out_cs[0] != 0xFFu8 or out_cs[1] != 0x0Au8: return Err("jxl-codestream-missing-signature")
+    Ok(out_cs)
+
+# reason: Bitstream reader tracks byte/bit cursor across raw byte slices
+@allow(primitive_api)
+pub struct JxlBitReader:
+    """ISO/IEC 18181-1 little-endian bitstream reader."""
+    data: [u8]
+    byte_pos: i64
+    bit_pos: i64
+# reason: Parsed JXL SizeHeader dimensions
+@allow(primitive_api)
+pub struct JxlSizeHeader:
+    width: i64
+    height: i64
+    small: bool
+# reason: Parsed JXL ImageMetadata fields
+@allow(primitive_api)
+pub struct JxlImageMetadata:
+    bit_depth: i64
+    channels: i64
+    has_alpha: bool
+    alpha_associated: bool
+    xyb_encoded: bool
+    orientation: i64
+fn _jxl_width_from_ratio(height: i64, ratio: i64) -> i64:
+    if ratio == 1: return height
+    if ratio == 2: return (height * 12) / 10
+    if ratio == 3: return (height * 4) / 3
+    if ratio == 4: return (height * 3) / 2
+    if ratio == 5: return (height * 16) / 9
+    if ratio == 6: return (height * 5) / 4
+    if ratio == 7: return height * 2
+    0
+
+impl JxlBitReader:
+    # reason: Initializes reader at byte offset within codestream buffer
+    @allow(primitive_api)
+    pub static fn new(data: [u8], start_offset: i64) -> JxlBitReader:
+        JxlBitReader(data: data, byte_pos: start_offset, bit_pos: 0)
+    # reason: Returns unread bit count in codestream buffer
+    @allow(primitive_api)
+    pub fn bits_remaining() -> i64:
+        if self.byte_pos >= self.data.len(): return 0
+        (self.data.len() - self.byte_pos) * 8 - self.bit_pos
+    # reason: Reads 1 LSB-first bit from codestream
+    @allow(primitive_api)
+    pub me read_bit() -> Result<i64, text>:
+        if self.byte_pos >= self.data.len(): return Err("jxl-bitstream-truncated")
+        val bit = ((self.data[self.byte_pos] as i64) >> self.bit_pos) & 1
+        self.bit_pos = self.bit_pos + 1
+        if self.bit_pos == 8:
+            self.bit_pos = 0
+            self.byte_pos = self.byte_pos + 1
+        Ok(bit)
+    # reason: Reads 1 boolean flag bit from codestream
+    @allow(primitive_api)
+    pub me read_bool() -> Result<bool, text>:
+        Ok(self.read_bit()? == 1)
+    # reason: Reads up to 56 LSB-first bits from codestream
+    @allow(primitive_api)
+    pub me read_bits(count: i64) -> Result<i64, text>:
+        if count < 0 or count > 56: return Err("jxl-invalid-bit-count")
+        var out: i64 = 0
+        var i: i64 = 0
+        while i < count:
+            out = out | (self.read_bit()? << i)
+            i = i + 1
+        Ok(out)
+    # reason: ISO/IEC 18181-1 U32(c0..c3, u0..u3) variable-length integer
+    @allow(primitive_api)
+    pub me read_u32(c0: i64, c1: i64, c2: i64, c3: i64, u0: i64, u1: i64, u2: i64, u3: i64) -> Result<i64, text>:
+        val sel = self.read_bits(2)?
+        val base = if sel == 0: c0 else: (if sel == 1: c1 else: (if sel == 2: c2 else: c3))
+        val extra = if sel == 0: u0 else: (if sel == 1: u1 else: (if sel == 2: u2 else: u3))
+        Ok(base + (if extra > 0: self.read_bits(extra)? else: 0))
+    # reason: ISO/IEC 18181-1 U64 variable-length integer
+    @allow(primitive_api)
+    pub me read_u64() -> Result<i64, text>:
+        val sel = self.read_bits(2)?
+        if sel == 0: return Ok(0)
+        if sel == 1: return Ok(1 + self.read_bits(4)?)
+        if sel == 2: return Ok(17 + self.read_bits(8)?)
+        var out = self.read_bits(12)?
+        var shift: i64 = 12
+        while self.read_bool()?:
+            if shift >= 56: return Err("jxl-u64-overflow")
+            out = out | (self.read_bits(8)? << shift)
+            shift = shift + 8
+        Ok(out)
+    # reason: Validates and skips zero-padding bits to next byte boundary
+    @allow(primitive_api)
+    pub me zero_pad_to_byte() -> Result<bool, text>:
+        if self.bit_pos > 0:
+            if self.read_bits(8 - self.bit_pos)? != 0: return Err("jxl-nonzero-alignment-padding")
+        Ok(true)
+    pub me read_size_header() -> Result<JxlSizeHeader, text>:
+        val small = self.read_bool()?
+        val height = if small: (self.read_bits(5)? + 1) * 8 else: self.read_u32(0, 0, 0, 0, 9, 13, 18, 30)? + 1
+        val ratio = self.read_bits(3)?
+        var width = _jxl_width_from_ratio(height, ratio)
+        if width == 0:
+            width = if small: (self.read_bits(5)? + 1) * 8 else: self.read_u32(0, 0, 0, 0, 9, 13, 18, 30)? + 1
+        Ok(JxlSizeHeader(width: width, height: height, small: small))
+
+    me _skip_u32_19(n: i64) -> Result<bool, text>:
+        var i: i64 = 0
+        while i < n:
+            val _ = self.read_u32(0, 0, 0, 0, 19, 19, 19, 19)?
+            i = i + 1
+        Ok(true)
+    # reason: Skips n raw bytes in JXL codestream bitstream cursor
+    @allow(primitive_api)
+    me skip_bytes(n: i64) -> Result<bool, text>:
+        var i: i64 = 0
+        while i < n:
+            val _ = self.read_bits(8)?
+            i = i + 1
+        Ok(true)
+    pub me read_image_metadata() -> Result<JxlImageMetadata, text>:
+        if self.read_bool()?:
+            return Ok(JxlImageMetadata(bit_depth: 8, channels: 3, has_alpha: false, alpha_associated: false, xyb_encoded: true, orientation: 1))
+        var orientation: i64 = 1
+        val extra_fields = self.read_bool()?
+        if extra_fields:
+            orientation = self.read_bits(3)? + 1
+            if self.read_bool()?:
+                val _ = self.read_size_header()?
+            if self.read_bool()?: return Err("jxl-profile-unsupported: preview-pending")
+            if self.read_bool()?: return Err("jxl-profile-unsupported: animation-pending")
+        if self.read_bool()?: return Err("jxl-profile-unsupported: float-samples")
+        val bps = self.read_u32(8, 10, 12, 1, 0, 0, 0, 6)?
+        if bps != 8: return Err("jxl-profile-unsupported: bit-depth-{bps}")
+        val _ = self.read_bool()?
+        val num_ec = self.read_u32(0, 1, 2, 3, 0, 0, 0, 12)?
+        if num_ec > 1: return Err("jxl-profile-unsupported: multiple-extra-channels")
+        var has_alpha = false
+        var alpha_assoc = false
+        if num_ec == 1:
+            has_alpha = true
+            if not self.read_bool()?:
+                if self.read_u32(0, 1, 2, 16, 0, 0, 2, 6)? != 0: return Err("jxl-profile-unsupported: non-alpha-extra-channel")
+                if self.read_bool()? or self.read_u32(8, 10, 12, 1, 0, 0, 0, 6)? != 8: return Err("jxl-profile-unsupported: alpha-bit-depth")
+                if self.read_u32(0, 3, 4, 1, 0, 0, 0, 3)? != 0: return Err("jxl-profile-unsupported: subsampled-alpha")
+                val name_len = self.read_u32(0, 0, 16, 48, 0, 4, 5, 10)?
+                val _ = self.skip_bytes(name_len)?
+                alpha_assoc = self.read_bool()?
+        val xyb_encoded = self.read_bool()?
+        var channels: i64 = 3
+        if not self.read_bool()?:
+            val want_icc = self.read_bool()?
+            val cs = self.read_u32(0, 1, 2, 16, 0, 0, 2, 6)?
+            if cs == 1: channels = 1
+            elif cs != 0: return Err("jxl-profile-unsupported: color-space-{cs}")
+            if want_icc: return Err("jxl-profile-unsupported: icc-profile-pending")
+            if self.read_u32(0, 1, 2, 16, 0, 0, 2, 6)? == 2:
+                val _ = self._skip_u32_19(2)?
+            if channels == 3 and self.read_u32(0, 1, 2, 16, 0, 0, 2, 6)? == 2:
+                val _ = self._skip_u32_19(6)?
+            if self.read_bool()?:
+                val _ = self.read_bits(24)?
+            else:
+                val _ = self.read_u32(0, 1, 2, 16, 0, 0, 2, 6)?
+            val _ = self.read_u32(0, 1, 2, 16, 0, 0, 2, 6)?
+        if extra_fields and not self.read_bool()?: return Err("jxl-profile-unsupported: tone-mapping-pending")
+        if self.read_u64()? != 0: return Err("jxl-profile-unsupported: metadata-extensions")
+        val _ = self.zero_pad_to_byte()?
+        Ok(JxlImageMetadata(bit_depth: 8, channels: channels, has_alpha: has_alpha, alpha_associated: alpha_assoc, xyb_encoded: xyb_encoded, orientation: orientation))
+
+# reason: Public SizeHeader probe over raw codestream or ISOBMFF JXL bytes
+@allow(primitive_api)
+pub fn jxl_parse_size_header(bytes: [u8]) -> Result<JxlSizeHeader, text>:
+    """Parse ISO/IEC 18181-1 SizeHeader from a JXL codestream or container."""
+    val cs = extract_jxl_codestream_bounded(bytes, JXL_MAX_CODESTREAM_BYTES)?
+    var r = JxlBitReader.new(cs, 2)
+    r.read_size_header()
+# reason: Public ImageMetadata probe over raw codestream or ISOBMFF JXL bytes
+@allow(primitive_api)
+pub fn jxl_parse_image_metadata(bytes: [u8]) -> Result<JxlImageMetadata, text>:
+    """Parse ISO/IEC 18181-1 ImageMetadata from a JXL codestream or container."""
+    val cs = extract_jxl_codestream_bounded(bytes, JXL_MAX_CODESTREAM_BYTES)?
+    var r = JxlBitReader.new(cs, 2)
+    val _ = r.read_size_header()?
+    r.read_image_metadata()
+
+struct _JxlMaNode:
+    is_leaf: bool
+    predictor: i64
+    offset: i64
+    ctx_id: i64
+    property: i64
+    split_val: i64
+    left_idx: i64
+    right_idx: i64
+struct _JxlPrefixTable:
+    max_bits: i64
+    lengths: [i64]
+    codes: [i64]
+fn _jxl_unpack_signed(u: i64) -> i64:
+    if (u & 1) == 0: u >> 1 else: -((u >> 1) + 1)
+fn _jxl_pack_signed(s: i64) -> i64:
+    if s >= 0: s * 2 else: (-s) * 2 - 1
+fn _jxl_read_ma_tree(reader: JxlBitReader, depth: i64, nodes: [_JxlMaNode]) -> Result<(i64, JxlBitReader, [_JxlMaNode]), text>:
+    if nodes.len() >= JXL_MAX_MA_NODES or depth > 16: return Err("jxl-ma-tree-overflow")
+    var r = reader
+    var tree = nodes
+    if not r.read_bool()?:
+        val pred = r.read_bits(3)?
+        if pred > 5: return Err("jxl-profile-unsupported: predictor-{pred}")
+        val offset = _jxl_unpack_signed(r.read_bits(9)?)
+        val ctx_id = r.read_bits(4)?
+        tree.push(_JxlMaNode(is_leaf: true, predictor: pred, offset: offset, ctx_id: ctx_id, property: 0, split_val: 0, left_idx: -1, right_idx: -1))
+        return Ok((tree.len() - 1, r, tree))
+    val prop = r.read_bits(4)?
+    val split_val = _jxl_unpack_signed(r.read_bits(10)?)
+    val my_idx = tree.len()
+    tree.push(_JxlMaNode(is_leaf: false, predictor: 0, offset: 0, ctx_id: 0, property: prop, split_val: split_val, left_idx: -1, right_idx: -1))
+    val (l_idx, r2, tree2) = _jxl_read_ma_tree(r, depth + 1, tree)?
+    val (r_idx, r3, tree3) = _jxl_read_ma_tree(r2, depth + 1, tree2)?
+    var final_tree = tree3
+    var node = final_tree[my_idx]
+    node.left_idx = l_idx
+    node.right_idx = r_idx
+    final_tree[my_idx] = node
+    Ok((my_idx, r3, final_tree))
+
+fn _jxl_read_prefix_table(reader: JxlBitReader) -> Result<(_JxlPrefixTable, JxlBitReader), text>:
+    var r = reader
+    val alpha = r.read_u32(1, 2, 16, 256, 0, 2, 5, 9)?
+    if alpha <= 0 or alpha > 1024: return Err("jxl-invalid-prefix-alphabet")
+    if alpha == 1: return Ok((_JxlPrefixTable(max_bits: 0, lengths: [0], codes: [0]), r))
+    var lengths: [i64] = []
+    var max_len: i64 = 0
+    var bl_count: [i64] = [0; 16]
+    var i: i64 = 0
+    while i < alpha:
+        val l = r.read_bits(4)?
+        if l < 0 or l > JXL_MAX_PREFIX_BITS: return Err("jxl-invalid-prefix-length")
+        if l > max_len: max_len = l
+        if l > 0: bl_count[l] = bl_count[l] + 1
+        lengths.push(l)
+        i = i + 1
+    if max_len == 0: return Err("jxl-empty-prefix-table")
+    var next_code: [i64] = [0; 16]
+    var code: i64 = 0
+    var bits: i64 = 1
+    while bits <= max_len:
+        code = (code + bl_count[bits - 1]) << 1
+        next_code[bits] = code
+        bits = bits + 1
+    var out_codes: [i64] = [0; alpha]
+    i = 0
+    while i < alpha:
+        val l = lengths[i]
+        if l > 0:
+            out_codes[i] = next_code[l]
+            next_code[l] = next_code[l] + 1
+        i = i + 1
+    Ok((_JxlPrefixTable(max_bits: max_len, lengths: lengths, codes: out_codes), r))
+
+fn _jxl_decode_prefix_symbol(reader: JxlBitReader, tbl: _JxlPrefixTable) -> Result<(i64, JxlBitReader), text>:
+    if tbl.max_bits == 0: return Ok((0, reader))
+    var r = reader
+    var code: i64 = 0
+    var len: i64 = 1
+    while len <= tbl.max_bits:
+        code = (code << 1) | r.read_bit()?
+        var i: i64 = 0
+        while i < tbl.lengths.len():
+            if tbl.lengths[i] == len and tbl.codes[i] == code: return Ok((i, r))
+            i = i + 1
+        len = len + 1
+    Err("jxl-prefix-code-invalid")
+
+fn _jxl_predict(pred: i64, plane: [i64], w: i64, x: i64, y: i64) -> i64:
+    val left = if x > 0: plane[y * w + (x - 1)] else: (if y > 0: plane[(y - 1) * w] else: 0)
+    val top = if y > 0: plane[(y - 1) * w + x] else: left
+    val tl = if x > 0 and y > 0: plane[(y - 1) * w + (x - 1)] else: left
+    if pred == 0: return 0
+    if pred == 1: return left
+    if pred == 2: return top
+    if pred == 3: return (left + top) >> 1
+    if pred == 4:
+        val p = left + top - tl
+        val dl = if p - left < 0: left - p else: p - left
+        val dt = if p - top < 0: top - p else: p - top
+        return if dl < dt: left else: top
+    val g = left + top - tl
+    val lo = if left < top: left else: top
+    val hi = if left > top: left else: top
+    if g < lo: return lo
+    if g > hi: return hi
+    g
+
+fn _jxl_eval_ma(nodes: [_JxlMaNode], root: i64, plane: [i64], c: i64, x: i64, y: i64, w: i64) -> _JxlMaNode:
+    var idx = root
+    var steps: i64 = 0
+    while idx >= 0 and idx < nodes.len() and steps < JXL_MAX_MA_NODES:
+        val node = nodes[idx]
+        if node.is_leaf: return node
+        val left = if x > 0: plane[y * w + (x - 1)] else: 0
+        val top = if y > 0: plane[(y - 1) * w + x] else: 0
+        val tl = if x > 0 and y > 0: plane[(y - 1) * w + (x - 1)] else: 0
+        val pv = if node.property == 0: c elif node.property == 1: x elif node.property == 2: y elif node.property == 3: (if left < 0: -left else: left) elif node.property == 4: (if top < 0: -top else: top) elif node.property == 5: left elif node.property == 6: top else: left + top - tl
+        idx = if pv > node.split_val: node.left_idx else: node.right_idx
+        steps = steps + 1
+    nodes[0]
+
+fn _jxl_inverse_rct(v0: i64, v1: i64, v2: i64, rct_type: i64) -> (i64, i64, i64):
+    val op = rct_type % 7
+    val perm = rct_type / 7
+    var a = v0
+    var b = v1
+    var c = v2
+    if op == 6:
+        val t = a - (c >> 1)
+        val g = c + t
+        val blue = t - (b >> 1)
+        a = blue + b
+        b = g
+        c = blue
+    else:
+        if op == 2 or op == 3 or op == 4 or op == 5: b = b + a
+        if op == 1 or op == 3 or op == 5: c = c + a
+        if op == 4: c = c + ((a + b) >> 1)
+        if op == 5: b = b + c
+    val vals = [a, b, c]
+    val p0 = [0, 2, 1, 0, 1, 2][perm]
+    val p1 = [1, 0, 2, 2, 0, 1][perm]
+    val p2 = [2, 1, 0, 1, 2, 0][perm]
+    (vals[p0] & 0xFF, vals[p1] & 0xFF, vals[p2] & 0xFF)
+
+fn _jxl_oriented(sx: i64, sy: i64, w: i64, h: i64, orient: i64) -> (i64, i64):
+    if orient == 2: return (w - 1 - sx, sy)
+    if orient == 3: return (w - 1 - sx, h - 1 - sy)
+    if orient == 4: return (sx, h - 1 - sy)
+    if orient == 5: return (sy, sx)
+    if orient == 6: return (h - 1 - sy, sx)
+    if orient == 7: return (h - 1 - sy, w - 1 - sx)
+    if orient == 8: return (sy, w - 1 - sx)
+    (sx, sy)
+
+fn _jxl_skip_frame_and_toc(reader: JxlBitReader, meta: JxlImageMetadata) -> Result<JxlBitReader, text>:
+    var r = reader
+    if r.read_bool()?: return Err("jxl-profile-unsupported: vardct-pending")
+    if r.read_bits(2)? != 0: return Err("jxl-profile-unsupported: non-regular-frame")
+    if r.read_bits(1)? == 0: return Err("jxl-profile-unsupported: vardct-pending")
+    val _ = r.read_u64()?
+    if not meta.xyb_encoded and r.read_bool()?: return Err("jxl-profile-unsupported: ycbcr-pending")
+    if r.read_u32(1, 2, 4, 8, 0, 0, 0, 0)? != 1: return Err("jxl-profile-unsupported: upsampling-pending")
+    if meta.has_alpha and r.read_u32(1, 2, 4, 8, 0, 0, 0, 0)? != 1: return Err("jxl-profile-unsupported: alpha-upsampling-pending")
+    val _ = r.read_bits(2)?
+    if r.read_u32(1, 2, 3, 4, 0, 0, 0, 2)? != 1: return Err("jxl-profile-unsupported: multipass-pending")
+    if r.read_bool()?: return Err("jxl-profile-unsupported: crop-pending")
+    if r.read_u32(0, 1, 2, 3, 0, 0, 2, 0)? != 0: return Err("jxl-profile-unsupported: blending-pending")
+    if meta.has_alpha and r.read_u32(0, 1, 2, 3, 0, 0, 2, 0)? != 0: return Err("jxl-profile-unsupported: alpha-blending-pending")
+    val is_last = r.read_bool()?
+    if not is_last:
+        val _ = r.read_bits(2)?
+    val name_len = r.read_u32(0, 0, 16, 48, 0, 4, 5, 10)?
+    val _ = r.skip_bytes(name_len)?
+    if not r.read_bool()?: return Err("jxl-profile-unsupported: restoration-filter-pending")
+    if r.read_u64()? != 0: return Err("jxl-profile-unsupported: frame-extensions")
+    val _ = r.zero_pad_to_byte()?
+    if r.read_bool()?: return Err("jxl-profile-unsupported: permutated-toc-pending")
+    val _ = r.read_u32(0, 0, 0, 0, 10, 14, 22, 30)?
+    val _ = r.zero_pad_to_byte()?
+    Ok(r)
+# reason: Bounded JXL decoder entrypoint matching image_decode dispatch contract
+@allow(primitive_api)
+pub fn decode_jxl_to_argb_bounded(bytes: [u8], max_pixels: i64) -> Result<DecodedImage, text>:
+    """Decode a bounded JPEG XL Modular 8-bit RGB/Gray/RGBA stream into straight ARGB."""
+    if max_pixels <= 0: return Err("JPEG XL pixel limit is invalid")
+    val pixel_limit = if max_pixels < JXL_MAX_PIXELS: max_pixels else: JXL_MAX_PIXELS
+    val cs = extract_jxl_codestream_bounded(bytes, JXL_MAX_CODESTREAM_BYTES)?
+    var reader = JxlBitReader.new(cs, 2)
+    val sz = reader.read_size_header()?
+    val w = sz.width
+    val h = sz.height
+    if w <= 0 or h <= 0: return Err("JPEG XL dimensions must be positive")
+    if w > pixel_limit or h > pixel_limit or w > pixel_limit / h: return Err("JPEG XL dimensions exceed decoder pixel budget")
+    val meta = reader.read_image_metadata()?
+    reader = _jxl_skip_frame_and_toc(reader, meta)?
+
+    val _ = reader.read_bool()?
+    if not reader.read_bool()?: return Err("jxl-profile-unsupported: custom-wp-pending")
+    val nb_tr = reader.read_u32(0, 1, 2, 18, 0, 0, 4, 8)?
+    if nb_tr > JXL_MAX_TRANSFORMS: return Err("jxl-profile-unsupported: too-many-transforms")
+    var rct_active = false
+    var rct_type: i64 = 0
+    var ti: i64 = 0
+    while ti < nb_tr:
+        val tr_id = reader.read_bits(2)?
+        if tr_id == 0:
+            val _ = reader.read_u32(0, 1, 2, 10, 0, 0, 3, 10)?
+            val rt = reader.read_u32(0, 1, 2, 6, 0, 0, 2, 6)?
+            if rt < 0 or rt > 41: return Err("jxl-invalid-rct-type")
+            rct_active = true
+            rct_type = rt
+        elif tr_id == 1: return Err("jxl-profile-unsupported: palette-transform-pending")
+        elif tr_id == 2: return Err("jxl-profile-unsupported: squeeze-transform-pending")
+        else: return Err("jxl-invalid-transform-id")
+        ti = ti + 1
+    if reader.read_bool()?: return Err("jxl-profile-unsupported: lz77-pending")
+    if not reader.read_bool()?: return Err("jxl-profile-unsupported: ans-entropy-pending")
+    val coded_prefix = reader.read_bool()?
+    var prefix_tbl = _JxlPrefixTable(max_bits: 0, lengths: [0], codes: [0])
+    if coded_prefix:
+        val (pt, r_pt) = _jxl_read_prefix_table(reader)?
+        prefix_tbl = pt
+        reader = r_pt
+    val (ma_root, r_ma, ma_nodes) = _jxl_read_ma_tree(reader, 0, [])?
+    reader = r_ma
+    val total_ch = meta.channels + (if meta.has_alpha: 1 else: 0)
+    val n_px = w * h
+    var planes: [[i64]] = []
+    var c: i64 = 0
+    while c < total_ch:
+        var plane: [i64] = [0; n_px]
+        var idx: i64 = 0
+        while idx < n_px:
+            val leaf = _jxl_eval_ma(ma_nodes, ma_root, plane, c, idx % w, idx / w, w)
+            val pred = _jxl_predict(leaf.predictor, plane, w, idx % w, idx / w)
+            var token: i64 = 0
+            if coded_prefix:
+                val (sym, r_sym) = _jxl_decode_prefix_symbol(reader, prefix_tbl)?
+                token = sym
+                reader = r_sym
+            else:
+                token = reader.read_bits(10)?
+            plane[idx] = pred + leaf.offset + _jxl_unpack_signed(token)
+            idx = idx + 1
+        planes.push(plane)
+        c = c + 1
+    val ow = if meta.orientation >= 5: h else: w
+    val oh = if meta.orientation >= 5: w else: h
+    var out: [u32] = [0u32; n_px]
+    var idx: i64 = 0
+    while idx < n_px:
+        var r_v = planes[0][idx] & 0xFF
+        var g_v = if meta.channels == 1: r_v else: planes[1][idx] & 0xFF
+        var b_v = if meta.channels == 1: r_v else: planes[2][idx] & 0xFF
+        if meta.channels != 1 and rct_active:
+            val (rr, gg, bb) = _jxl_inverse_rct(planes[0][idx], planes[1][idx], planes[2][idx], rct_type)
+            r_v = rr
+            g_v = gg
+            b_v = bb
+        val a_v = if meta.has_alpha: planes[meta.channels][idx] & 0xFF else: 255
+        val (dx, dy) = _jxl_oriented(idx % w, idx / w, w, h, meta.orientation)
+        out[dy * ow + dx] = ((a_v << 24) | (r_v << 16) | (g_v << 8) | b_v) as u32
+        idx = idx + 1
+    Ok(DecodedImage(pixels: out, width: ow as i32, height: oh as i32))
+
+struct _JxlBitWriter:
+    out: [u8]
+    cur: i64
+    bits: i64
+impl _JxlBitWriter:
+    static fn new() -> _JxlBitWriter: _JxlBitWriter(out: [], cur: 0, bits: 0)
+    me write_bit(b: i64):
+        self.cur = self.cur | ((b & 1) << self.bits)
+        self.bits = self.bits + 1
+        if self.bits == 8:
+            self.out.push(self.cur as u8)
+            self.cur = 0
+            self.bits = 0
+    me write_bits(v: i64, n: i64):
+        var i: i64 = 0
+        while i < n:
+            self.write_bit((v >> i) & 1)
+            i = i + 1
+    me write_pair_seq(pairs: [(i64, i64)]):
+        for p in pairs:
+            self.write_bits(p.0, p.1)
+    me align_byte():
+        while self.bits > 0: self.write_bit(0)
+
+# reason: Test-stream encoder builds valid Modular 8-bit JXL codestreams for round-trip checks
+@allow(primitive_api)
+pub fn encode_jxl_modular_rgba8_uncompressed(
+    pixels: [u32], width: i32, height: i32,
+    orientation: i64, rct_type: i64, predictor: i64, use_ma_split: bool
+) -> Result<[u8], text>:
+    """Build a valid Phase-1 JXL Modular 8-bit RGBA codestream from ARGB pixels."""
+    val w = width as i64
+    val h = height as i64
+    if w <= 0 or h <= 0 or pixels.len() != w * h: return Err("jxl-encode: invalid dimensions")
+    if orientation < 1 or orientation > 8: return Err("jxl-encode: orientation must be 1..8")
+    if predictor < 0 or predictor > 5: return Err("jxl-encode: predictor must be 0..5")
+    var bw = _JxlBitWriter.new()
+    bw.out.push(0xFFu8)
+    bw.out.push(0x0Au8)
+    bw.write_pair_seq([(0, 1), (0, 2), (h - 1, 9), (0, 3), (0, 2), (w - 1, 9)])
+    bw.write_pair_seq([(0, 1), (1, 1), (orientation - 1, 3), (0, 4), (0, 2), (1, 1), (1, 2), (1, 1), (0, 1), (1, 1), (1, 1), (0, 2)])
+    bw.align_byte()
+    bw.write_pair_seq([(0, 1), (0, 2), (1, 1), (0, 2), (0, 1), (0, 2), (0, 2), (1, 2), (0, 2), (0, 1), (0, 2), (0, 2), (1, 1), (0, 2), (1, 1), (0, 2)])
+    bw.align_byte()
+    bw.write_pair_seq([(0, 1), (0, 2), (0, 10)])
+    bw.align_byte()
+    bw.write_pair_seq([(0, 1), (1, 1)])
+    if rct_type == 6: bw.write_pair_seq([(1, 2), (0, 2), (0, 2), (3, 2), (0, 6)])
+    else: bw.write_bits(0, 2)
+    bw.write_pair_seq([(0, 1), (1, 1), (0, 1)])
+    if use_ma_split:
+        bw.write_pair_seq([(1, 1), (0, 4), (_jxl_pack_signed(2), 10), (0, 1), (1, 3), (0, 9), (1, 4), (0, 1), (predictor, 3), (0, 9), (0, 4)])
+    else:
+        bw.write_pair_seq([(0, 1), (predictor, 3), (0, 9), (0, 4)])
+    var planes: [[i64]] = [[], [], [], []]
+    for px_u32 in pixels:
+        val px = (px_u32 as i64) & 0xFFFFFFFF
+        val a = (px >> 24) & 0xFF
+        val r = (px >> 16) & 0xFF
+        val g = (px >> 8) & 0xFF
+        val b = px & 0xFF
+        if rct_type == 6:
+            val co = r - b
+            val t = b + (co >> 1)
+            val cg = g - t
+            planes[0].push(t + (cg >> 1))
+            planes[1].push(co)
+            planes[2].push(cg)
+        else:
+            planes[0].push(r)
+            planes[1].push(g)
+            planes[2].push(b)
+        planes[3].push(a)
+    var ci: i64 = 0
+    while ci < 4:
+        val pl = planes[ci]
+        val ap = if use_ma_split and ci > 2: 1 else: predictor
+        var idx: i64 = 0
+        while idx < w * h:
+            bw.write_bits(_jxl_pack_signed(pl[idx] - _jxl_predict(ap, pl, w, idx % w, idx / w)), 10)
+            idx = idx + 1
+        ci = ci + 1
+    bw.align_byte()
+    Ok(bw.out)
+
+fn _jxl_push_u32_be(out: [u8], v: i64) -> [u8]:
+    var b = out
+    b.push(((v >> 24) & 0xFF) as u8)
+    b.push(((v >> 16) & 0xFF) as u8)
+    b.push(((v >> 8) & 0xFF) as u8)
+    b.push((v & 0xFF) as u8)
+    b
+fn _jxl_push_box(out: [u8], f0: i64, f1: i64, f2: i64, f3: i64, payload: [u8], seq_opt: i64) -> [u8]:
+    var b = _jxl_push_u32_be(out, (if seq_opt >= 0: 12 else: 8) + payload.len())
+    b.push(f0 as u8)
+    b.push(f1 as u8)
+    b.push(f2 as u8)
+    b.push(f3 as u8)
+    if seq_opt >= 0: b = _jxl_push_u32_be(b, seq_opt)
+    for x in payload: b.push(x)
+    b
+# reason: Wraps naked JXL codestream in ISOBMFF container with ftyp + jxlc or split jxlp boxes
+@allow(primitive_api)
+pub fn wrap_jxl_isobmff(codestream: [u8], split_chunk_bytes: i64) -> [u8]:
+    """Wrap a JXL codestream into an ISOBMFF container using jxlc (0) or jxlp chunks."""
+    var out: [u8] = [0x00u8, 0x00u8, 0x00u8, 0x0Cu8, 0x4Au8, 0x58u8, 0x4Cu8, 0x20u8, 0x0Du8, 0x0Au8, 0x87u8, 0x0Au8]
+    out = _jxl_push_box(out, 102, 116, 121, 112, [106u8, 120u8, 108u8, 32u8, 0u8, 0u8, 0u8, 0u8, 106u8, 120u8, 108u8, 32u8], -1)
+    if split_chunk_bytes <= 0 or split_chunk_bytes >= codestream.len():
+        return _jxl_push_box(out, 106, 120, 108, 99, codestream, -1)
+    var pos: i64 = 0
+    var seq: i64 = 0
+    while pos < codestream.len():
+        val end = if pos + split_chunk_bytes < codestream.len(): pos + split_chunk_bytes else: codestream.len()
+        val seq_val = if end == codestream.len(): seq | 0x80000000 else: seq
+        out = _jxl_push_box(out, 106, 120, 108, 112, codestream.slice(pos, end), seq_val)
+        seq = seq + 1
+        pos = end
+    out

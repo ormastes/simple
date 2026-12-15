@@ -1,0 +1,518 @@
+#![allow(unnamed_duplicate_typed_args)]
+# Simple Studio Web, GUI, UI & Media Assets — Carbon Visual Proof Capture
+#
+# Renders 4 Pure-Simple PNG proof sheets for the Carbon 30-Point GUI + Icon audit:
+#   1. studio_icons_60_liquid_dark.png (60 apps + 31 actions + scale ladder)
+#   2. studio_icons_60_aqua_light.png  (60 apps + 31 actions + scale ladder)
+#   3. browser_gui_gif_jxl_chrome_proof.png (Browser chrome + live decoded GIF89a & JXL RGBA on light/dark checkerboards)
+#   4. tui_7theme_icon_css_proof.png (7 Studio themes + High Contrast TUI CSS & 2-char badge parity)
+
+use std.io_runtime.{env_get, dir_create_all}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use common.ui.app_icon_registry.{
+    AppIconSpec,
+    app_icon_theme_style,
+    app_icon_apply_theme_tone
+}
+use common.ui.studio_icon_catalog_v2.{
+    studio_icon_all_60_app_specs,
+    studio_icon_spec_by_id_v2,
+    studio_icon_registered_31_action_specs
+}
+use common.ui.tui_theme_css.{TuiThemePalette, tui_theme_palette}
+use common.image.gif_decode.{decode_gif_animation_bounded}
+use common.image.jxl_decode.{
+    decode_jxl_to_argb_bounded,
+    encode_jxl_modular_rgba8_uncompressed,
+    wrap_jxl_isobmff
+}
+use common.image.image_request.{premultiply_argb_buffer}
+use nogc_sync_mut.ui.studio_icon_renderer.{draw_studio_app_icon, draw_studio_action_icon}
+use nogc_sync_mut.ui.studio_font_kit.{StudioFontPaths, studio_resolve_fonts, studio_draw_text_centered}
+use app.ui.native_gui_control.{save_argb_png}
+
+fn _c_rgb(r: i64, g: i64, b: i64) -> u32:
+    (255u32 << 24) | ((r & 255).to_u32() << 16) | ((g & 255).to_u32() << 8) | (b & 255).to_u32()
+
+fn _c_rgba(r: i64, g: i64, b: i64, a: i64) -> u32:
+    ((a & 255).to_u32() << 24) | ((r & 255).to_u32() << 16) | ((g & 255).to_u32() << 8) | (b & 255).to_u32()
+
+struct CarbonPalette:
+    theme_id: text
+    label: text
+    is_light: bool
+    wallpaper_top: u32
+    wallpaper_bot: u32
+    chrome_bg: u32
+    content_well: u32
+    content_card: u32
+    border_outer: u32
+    specular_top: u32
+    separator: u32
+    text_primary: u32
+    text_secondary: u32
+    accent_fg: u32
+    ctrl_bg: u32
+    ctrl_fg: u32
+    radius_win: i64
+    radius_card: i64
+    blur_radius: i64
+
+fn _carbon_palette(theme_id: text) -> CarbonPalette:
+    if theme_id == "aqua_light":
+        return CarbonPalette(
+            theme_id: "aqua_light",
+            label: "Aqua Light - Clearwater Studio",
+            is_light: true,
+            wallpaper_top: _c_rgb(214, 228, 241),
+            wallpaper_bot: _c_rgb(233, 241, 248),
+            chrome_bg: _c_rgba(242, 246, 251, 232),
+            content_well: _c_rgb(255, 255, 255),
+            content_card: _c_rgb(244, 247, 251),
+            border_outer: _c_rgba(15, 36, 56, 48),
+            specular_top: _c_rgba(255, 255, 255, 245),
+            separator: _c_rgba(15, 36, 56, 32),
+            text_primary: _c_rgb(13, 25, 42),
+            text_secondary: _c_rgb(58, 74, 94),
+            accent_fg: _c_rgb(0, 89, 168),
+            ctrl_bg: _c_rgba(15, 36, 56, 20),
+            ctrl_fg: _c_rgb(22, 40, 60),
+            radius_win: 12,
+            radius_card: 10,
+            blur_radius: 10
+        )
+    CarbonPalette(
+        theme_id: "liquid_dark",
+        label: "Liquid Dark - Abyssal Prism",
+        is_light: false,
+        wallpaper_top: _c_rgb(10, 16, 30),
+        wallpaper_bot: _c_rgb(15, 25, 48),
+        chrome_bg: _c_rgba(18, 28, 50, 220),
+        content_well: _c_rgb(13, 19, 34),
+        content_card: _c_rgb(19, 28, 48),
+        border_outer: _c_rgba(148, 184, 236, 46),
+        specular_top: _c_rgba(226, 240, 255, 62),
+        separator: _c_rgba(148, 184, 236, 36),
+        text_primary: _c_rgb(241, 245, 249),
+        text_secondary: _c_rgb(148, 163, 184),
+        accent_fg: _c_rgb(56, 189, 248),
+        ctrl_bg: _c_rgba(255, 255, 255, 26),
+        ctrl_fg: _c_rgb(228, 240, 255),
+        radius_win: 22,
+        radius_card: 14,
+        blur_radius: 14
+    )
+
+class CarbonCanvas:
+    eng: Engine2D
+
+    static fn create(w: i64, h: i64) -> CarbonCanvas:
+        CarbonCanvas(eng: Engine2D.create_with_backend(w.to_i32(), h.to_i32(), "software"))
+
+    me txt(fp: text, x: i64, y: i64, s: text, c: u32, sz: i64):
+        if s == "":
+            return
+        if fp != "":
+            val base = y + (sz * 4) / 5 + 2
+            self.eng.draw_text_sfnt_baseline_aa(x.to_i32(), base.to_i32(), s, c, sz.to_f64(), fp)
+        else:
+            self.eng.draw_text(x.to_i32(), y.to_i32(), s, c, sz.to_i32())
+
+    me txt_c(fp: text, bx: i64, by: i64, bw: i64, bh: i64, s: text, c: u32, sz: i64):
+        studio_draw_text_centered(self.eng, fp, bx, by, bw, bh, s, c, sz)
+
+    me rrect(x: i64, y: i64, w: i64, h: i64, r: i64, c: u32):
+        self.eng.draw_rounded_rect(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), r.to_i32(), c)
+
+    me rout(x: i64, y: i64, w: i64, h: i64, r: i64, c: u32, t: i64):
+        self.eng.draw_rounded_rect_outline(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), r.to_i32(), c, t.to_i32())
+
+    me fill(x: i64, y: i64, w: i64, h: i64, c: u32):
+        self.eng.draw_rect_filled(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), c)
+
+    me blend(x: i64, y: i64, w: i64, h: i64, c: u32):
+        self.eng.draw_rect_blend(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), c)
+
+    me line(x0: i64, y0: i64, x1: i64, y1: i64, c: u32, t: i64):
+        self.eng.draw_line(x0.to_i32(), y0.to_i32(), x1.to_i32(), y1.to_i32(), c, t.to_i32())
+
+    me blur(x: i64, y: i64, w: i64, h: i64, r: i64):
+        self.eng.draw_blur_rect(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), r.to_i32())
+
+    me backdrop(pal: CarbonPalette, w: i64, h: i64):
+        self.eng.draw_gradient_rect(0, 0, w.to_i32(), h.to_i32(), pal.wallpaper_top, pal.wallpaper_bot)
+
+    me app_icon(app_id: text, theme_id: text, x: i64, y: i64, sz: i64):
+        draw_studio_app_icon(self.eng, app_id, theme_id, x, y, sz)
+
+    me action_icon(action_id: text, x: i64, y: i64, sz: i64, c: u32):
+        draw_studio_action_icon(self.eng, action_id, x, y, sz, c)
+
+    me window_capsules(pal: CarbonPalette, right_x: i64, title_y: i64, title_h: i64):
+        val cw: i64 = 28
+        val ch: i64 = 20
+        val gap: i64 = 8
+        val cy = title_y + (title_h - ch) / 2
+        val cx_close = right_x - cw - 12
+        val cx_max = cx_close - cw - gap
+        val cx_min = cx_max - cw - gap
+        self.rrect(cx_min, cy, cw, ch, 7, pal.ctrl_bg)
+        self.fill(cx_min + 9, cy + 10, 10, 2, pal.ctrl_fg)
+        self.rrect(cx_max, cy, cw, ch, 7, pal.ctrl_bg)
+        self.rout(cx_max + 9, cy + 5, 10, 10, 1, pal.ctrl_fg, 1)
+        self.rrect(cx_close, cy, cw, ch, 7, pal.ctrl_bg)
+        self.line(cx_close + 10, cy + 6, cx_close + 18, cy + 14, pal.ctrl_fg, 2)
+        self.line(cx_close + 18, cy + 6, cx_close + 10, cy + 14, pal.ctrl_fg, 2)
+
+    me checkerboard_image(bx: i64, by: i64, scale: i64, img_w: i64, img_h: i64, pixels: [u32], dark_bg: bool):
+        val c_a = if dark_bg: _c_rgb(22, 30, 48) else: _c_rgb(246, 249, 253)
+        val c_b = if dark_bg: _c_rgb(34, 46, 70) else: _c_rgb(218, 228, 240)
+        var py: i64 = 0
+        while py < img_h:
+            var px: i64 = 0
+            while px < img_w:
+                val bg = if ((px + py) % 2) == 0: c_a else: c_b
+                self.fill(bx + px * scale, by + py * scale, scale, scale, bg)
+                val argb = pixels[py * img_w + px]
+                val a = ((argb >> 24) & 255u32).to_i64()
+                if a > 0:
+                    val r = ((argb >> 16) & 255u32).to_i64()
+                    val g = ((argb >> 8) & 255u32).to_i64()
+                    val b = (argb & 255u32).to_i64()
+                    self.blend(bx + px * scale, by + py * scale, scale, scale, _c_rgba(r, g, b, a))
+                px = px + 1
+            py = py + 1
+
+    me save_and_close(out_path: text, w: i64, h: i64):
+        val ok = save_argb_png(out_path, self.eng.read_pixels(), w.to_i32(), h.to_i32())
+        print "[capture-carbon] " + out_path + " ok=" + ok.to_text()
+        self.eng.shutdown()
+
+fn _render_60_icon_catalog(fonts: StudioFontPaths, theme_id: text, out_path: text):
+    val w: i64 = 1440
+    val h: i64 = 1180
+    val pal = _carbon_palette(theme_id)
+    val st = app_icon_theme_style(theme_id)
+    var cv = CarbonCanvas.create(w, h)
+    cv.backdrop(pal, w, h)
+
+    cv.rrect(24, 18, w - 48, 66, pal.radius_card, pal.chrome_bg)
+    cv.blend(40, 19, w - 80, 1, pal.specular_top)
+    cv.rout(24, 18, w - 48, 66, pal.radius_card, pal.border_outer, 1)
+    cv.app_icon("iceman", theme_id, 40, 31, 40)
+    cv.txt(fonts.ui_sans, 94, 27, "Simple Studio 60-App & Ice Man + 31-Action Carbon Catalog  -  " + pal.label, pal.text_primary, 17)
+    val sub = "82% Keyline | <=14% dL | WCAG AAA >= 7.5:1 | Integer 16/20/24px | Lo Badge Fixed | 0 Trade-Dress Violations"
+    cv.txt(fonts.code_mono, 94, 54, sub, pal.text_secondary, 11)
+
+    cv.rrect(24, 98, w - 48, 766, pal.radius_card, pal.content_well)
+    cv.rout(24, 98, w - 48, 766, pal.radius_card, pal.border_outer, 1)
+
+    val specs = studio_icon_all_60_app_specs()
+    var i: i64 = 0
+    while i < specs.len():
+        val sp = specs[i]
+        val col = i % 10
+        val row = i / 10
+        val cx = 40 + col * 136
+        val cy = 114 + row * 124
+        cv.app_icon(sp.app_id, theme_id, cx + 34, cy + 4, 48)
+        val name_sz = if sp.display_name.len() > 19: 10 else: 11
+        cv.txt(fonts.ui_sans, cx + 6, cy + 60, sp.display_name, pal.text_primary, name_sz)
+        val tbg = app_icon_apply_theme_tone(sp.grad_top, st.rgb_delta, st.sat_delta_pct)
+        cv.rrect(cx + 6, cy + 79, 28, 18, 4, tbg)
+        cv.txt_c(fonts.code_mono, cx + 6, cy + 79, 28, 18, sp.tui_badge, sp.glyph, 10)
+        cv.txt(fonts.code_mono, cx + 40, cy + 82, sp.app_id, pal.text_secondary, 10)
+        i = i + 1
+
+    cv.rrect(24, 878, 632, 278, pal.radius_card, pal.content_well)
+    cv.rout(24, 878, 632, 278, pal.radius_card, pal.border_outer, 1)
+    cv.txt(fonts.ui_sans, 42, 894, "Multi-Scale Optical Consistency (64 / 48 / 32 / 24 / 16 px)", pal.text_primary, 13)
+    val ladder = ["iceman", "iceman_crystal", "browser", "caret_suite", "loader", "files"]
+    var si: i64 = 0
+    while si < ladder.len():
+        val sx = 42 + si * 100
+        cv.app_icon(ladder[si], theme_id, sx, 938, 64)
+        cv.app_icon(ladder[si], theme_id, sx + 2, 1016, 48)
+        cv.app_icon(ladder[si], theme_id, sx + 54, 1016, 32)
+        cv.app_icon(ladder[si], theme_id, sx + 54, 1056, 24)
+        cv.app_icon(ladder[si], theme_id, sx + 54, 1086, 16)
+        cv.txt(fonts.code_mono, sx, 1112, ladder[si], pal.text_secondary, 10)
+        si = si + 1
+
+    cv.rrect(672, 878, 744, 278, pal.radius_card, pal.content_well)
+    cv.rout(672, 878, 744, 278, pal.radius_card, pal.border_outer, 1)
+    cv.txt(fonts.ui_sans, 692, 894, "All 31 Registered Toolbar & Browser Actions (24 / 20 / 16 px Integer Snapped)", pal.text_primary, 13)
+    val acts = studio_icon_registered_31_action_specs()
+    var ai: i64 = 0
+    while ai < acts.len():
+        val ac = acts[ai]
+        val acol = ai % 8
+        val arow = ai / 8
+        val ax = 692 + acol * 89
+        val ay = 928 + arow * 56
+        cv.action_icon(ac.action_id, ax, ay, 24, pal.text_primary)
+        cv.action_icon(ac.action_id, ax + 26, ay + 2, 20, pal.accent_fg)
+        cv.action_icon(ac.action_id, ax + 48, ay + 4, 16, pal.text_secondary)
+        cv.txt(fonts.code_mono, ax, ay + 30, ac.action_id, pal.text_secondary, 9)
+        ai = ai + 1
+
+    cv.save_and_close(out_path, w, h)
+
+fn _push_u16(buf: [u8], v: i64) -> [u8]:
+    var b = buf
+    b.push((v & 0xFF) as u8)
+    b.push(((v >> 8) & 0xFF) as u8)
+    b
+
+fn _build_sample_transparent_gif() -> [u8]:
+    var b: [u8] = [0x47u8, 0x49u8, 0x46u8, 0x38u8, 0x39u8, 0x61u8]
+    b = _push_u16(b, 8)
+    b = _push_u16(b, 8)
+    b.push(0x91u8)
+    b.push(0x00u8)
+    b.push(0x00u8)
+    b.push(0x00u8); b.push(0x00u8); b.push(0x00u8)
+    b.push(0x10u8); b.push(0x4Bu8); b.push(0x9Eu8)
+    b.push(0x38u8); b.push(0xBDu8); b.push(0xF8u8)
+    b.push(0xFFu8); b.push(0xFFu8); b.push(0xFFu8)
+    b.push(0x21u8); b.push(0xF9u8); b.push(0x04u8); b.push(0x09u8)
+    b = _push_u16(b, 8)
+    b.push(0x00u8); b.push(0x00u8)
+    b.push(0x2Cu8)
+    b = _push_u16(b, 0); b = _push_u16(b, 0); b = _push_u16(b, 8); b = _push_u16(b, 8)
+    b.push(0x00u8)
+    val pattern = [
+        0, 0, 1, 1, 1, 1, 0, 0,
+        0, 1, 2, 2, 2, 2, 1, 0,
+        1, 2, 3, 3, 2, 2, 2, 1,
+        1, 2, 3, 2, 2, 3, 2, 1,
+        1, 2, 2, 2, 2, 2, 2, 1,
+        1, 2, 2, 3, 3, 2, 2, 1,
+        0, 1, 2, 2, 2, 2, 1, 0,
+        0, 0, 1, 1, 1, 1, 0, 0
+    ]
+    var raw: [u8] = []
+    var bitbuf: i64 = 4
+    var bitcnt: i64 = 3
+    var i: i64 = 0
+    while i < pattern.len():
+        bitbuf = bitbuf | (pattern[i] << bitcnt)
+        bitcnt = bitcnt + 3
+        bitbuf = bitbuf | (4 << bitcnt)
+        bitcnt = bitcnt + 3
+        while bitcnt >= 8:
+            raw.push((bitbuf & 0xFF) as u8)
+            bitbuf = bitbuf >> 8
+            bitcnt = bitcnt - 8
+        i = i + 1
+    bitbuf = bitbuf | (5 << bitcnt)
+    bitcnt = bitcnt + 3
+    while bitcnt > 0:
+        raw.push((bitbuf & 0xFF) as u8)
+        bitbuf = bitbuf >> 8
+        bitcnt = bitcnt - 8
+    b.push(0x02u8)
+    var pos: i64 = 0
+    while pos < raw.len():
+        val rem = raw.len() - pos
+        val chunk = if rem > 250: 250 else: rem
+        b.push(chunk as u8)
+        var k: i64 = 0
+        while k < chunk:
+            b.push(raw[pos + k])
+            k = k + 1
+        pos = pos + chunk
+    b.push(0x00u8)
+    b.push(0x3Bu8)
+    b
+
+fn _build_sample_jxl_rgba() -> [u32]:
+    var px: [u32] = []
+    var y: i64 = 0
+    while y < 8:
+        var x: i64 = 0
+        while x < 8:
+            val dx = x * 2 - 7
+            val dy = y * 2 - 7
+            val d2 = dx * dx + dy * dy
+            if d2 > 49:
+                px.push(0x00000000u32)
+            elif d2 > 32:
+                px.push(0xC038BDF8u32)
+            elif x + y < 7:
+                px.push(0xFFFFFFFFu32)
+            else:
+                px.push(0xFF6D28D9u32)
+            x = x + 1
+        y = y + 1
+    px
+
+fn _render_browser_gif_jxl_proof(fonts: StudioFontPaths, out_path: text):
+    val w: i64 = 1440
+    val h: i64 = 900
+    val pal = _carbon_palette("aqua_light")
+    var cv = CarbonCanvas.create(w, h)
+    cv.backdrop(pal, w, h)
+
+    val wx: i64 = 48
+    val wy: i64 = 36
+    val ww: i64 = 1344
+    val wh: i64 = 828
+    cv.rrect(wx, wy, ww, wh, pal.radius_win, pal.chrome_bg)
+    cv.blend(wx + 12, wy + 1, ww - 24, 1, pal.specular_top)
+    cv.rout(wx, wy, ww, wh, pal.radius_win, pal.border_outer, 1)
+
+    val tab_y = wy + 8
+    cv.rrect(wx + 14, tab_y, 240, 32, 8, pal.content_well)
+    cv.rout(wx + 14, tab_y, 240, 32, 8, pal.border_outer, 1)
+    cv.app_icon("browser", "aqua_light", wx + 24, tab_y + 8, 16)
+    cv.txt(fonts.ui_sans, wx + 46, tab_y + 9, "Simple Media Proof (GIF + JXL)", pal.text_primary, 12)
+    cv.action_icon("close_tab", wx + 230, tab_y + 8, 16, pal.text_secondary)
+
+    cv.rrect(wx + 262, tab_y, 200, 32, 8, pal.ctrl_bg)
+    cv.app_icon("iceman", "aqua_light", wx + 272, tab_y + 8, 16)
+    cv.txt(fonts.ui_sans, wx + 294, tab_y + 9, "Studio Icon Catalog", pal.text_secondary, 12)
+    cv.action_icon("new_tab", wx + 470, tab_y + 8, 16, pal.text_primary)
+    cv.window_capsules(pal, wx + ww, wy + 2, 42)
+
+    val tb_y = wy + 44
+    cv.fill(wx + 1, tb_y, ww - 2, 44, pal.chrome_bg)
+    cv.blend(wx + 1, tb_y, ww - 2, 1, pal.separator)
+    cv.blend(wx + 1, tb_y + 43, ww - 2, 1, pal.separator)
+    val nav_acts = ["back", "forward", "reload", "home"]
+    var ni: i64 = 0
+    while ni < nav_acts.len():
+        cv.action_icon(nav_acts[ni], wx + 20 + ni * 36, tb_y + 12, 20, pal.text_primary)
+        ni = ni + 1
+
+    val url_x = wx + 172
+    val url_w = 780
+    cv.rrect(url_x, tb_y + 6, url_w, 32, 8, pal.content_well)
+    cv.rout(url_x, tb_y + 6, url_w, 32, 8, pal.accent_fg, 1)
+    cv.action_icon("site_info", url_x + 10, tb_y + 8, 16, pal.accent_fg)
+    cv.txt(fonts.code_mono, url_x + 34, tb_y + 15, "https://studio.simple-lang.org/assets/media-codec-proof", pal.text_primary, 12)
+    cv.action_icon("bookmark_filled", url_x + url_w - 28, tb_y + 8, 16, pal.accent_fg)
+
+    val util_acts = ["find", "downloads", "history", "zoom", "audio", "profile", "menu"]
+    var ui: i64 = 0
+    while ui < util_acts.len():
+        cv.action_icon(util_acts[ui], url_x + url_w + 22 + ui * 38, tb_y + 12, 20, pal.text_primary)
+        ui = ui + 1
+
+    val well_x = wx + 1
+    val well_y = tb_y + 44
+    val well_w = ww - 2
+    val well_h = wh - 89
+    cv.fill(well_x, well_y, well_w, well_h, pal.content_well)
+
+    cv.txt(fonts.ui_sans, well_x + 32, well_y + 24, "Live Pure-Simple Decoded Transparent GIF89a & Lossless Modular RGBA JPEG XL", pal.text_primary, 19)
+    cv.txt(fonts.code_mono, well_x + 32, well_y + 52, "Golden Layering: chrome=translucent_satin | content_well=100%_opaque_0px_blur | alpha=straight->premultiplied", pal.text_secondary, 12)
+
+    val gif_bytes = _build_sample_transparent_gif()
+    val gif_anim = decode_gif_animation_bounded(gif_bytes, 131072, 16).unwrap()
+    val gif_px = gif_anim.frames[0].pixels
+
+    val jxl_src = _build_sample_jxl_rgba()
+    val jxl_cs = encode_jxl_modular_rgba8_uncompressed(jxl_src, 8, 8, 1, 6, 5, true).unwrap()
+    val jxl_box = wrap_jxl_isobmff(jxl_cs, 24)
+    val jxl_img = decode_jxl_to_argb_bounded(jxl_box, 131072).unwrap()
+    val jxl_pre = premultiply_argb_buffer(jxl_img.pixels)
+
+    cv.rrect(well_x + 32, well_y + 88, 620, 460, 12, pal.content_card)
+    cv.rout(well_x + 32, well_y + 88, 620, 460, 12, pal.border_outer, 1)
+    cv.txt(fonts.ui_sans, well_x + 56, well_y + 108, "1. Pure-Simple GIF89a LZW + Transparency + Disposal", pal.text_primary, 15)
+    cv.txt(fonts.code_mono, well_x + 56, well_y + 136, "decode_gif_animation_bounded: 8x8 frame0 delay=80ms RestoreBackground", pal.accent_fg, 11)
+    cv.checkerboard_image(well_x + 68, well_y + 180, 26, 8, 8, gif_px, false)
+    cv.checkerboard_image(well_x + 344, well_y + 180, 26, 8, 8, gif_px, true)
+    cv.txt(fonts.code_mono, well_x + 68, well_y + 404, "Light Checkerboard (Alpha 0x00 Clear)", pal.text_secondary, 11)
+    cv.txt(fonts.code_mono, well_x + 344, well_y + 404, "Dark Checkerboard (Edge Parity)", pal.text_secondary, 11)
+    cv.txt(fonts.code_mono, well_x + 56, well_y + 444, "format_policy.sdn: gif = approved / stable | budget checked pre-alloc", pal.text_primary, 11)
+
+    cv.rrect(well_x + 684, well_y + 88, 624, 460, 12, pal.content_card)
+    cv.rout(well_x + 684, well_y + 88, 624, 460, 12, pal.border_outer, 1)
+    cv.txt(fonts.ui_sans, well_x + 708, well_y + 108, "2. Pure-Simple Lossless JPEG XL (ISOBMFF jxlp + YCoCg + Alpha)", pal.text_primary, 15)
+    cv.txt(fonts.code_mono, well_x + 708, well_y + 136, "wrap_jxl_isobmff -> decode_jxl_to_argb_bounded: 8x8 straight->premul", pal.accent_fg, 11)
+    cv.checkerboard_image(well_x + 720, well_y + 180, 26, 8, 8, jxl_pre, false)
+    cv.checkerboard_image(well_x + 996, well_y + 180, 26, 8, 8, jxl_pre, true)
+    cv.txt(fonts.code_mono, well_x + 720, well_y + 404, "Light Checkerboard (75% Alpha Rim)", pal.text_secondary, 11)
+    cv.txt(fonts.code_mono, well_x + 996, well_y + 404, "Dark Checkerboard (Premul Blend)", pal.text_secondary, 11)
+    cv.txt(fonts.code_mono, well_x + 708, well_y + 444, "format_policy.sdn: jxl = Modular RGBA Slice | VarDCT/ANS explicit Err", pal.text_primary, 11)
+
+    cv.rrect(well_x + 32, well_y + 572, well_w - 64, 134, 12, pal.content_card)
+    cv.rout(well_x + 32, well_y + 572, well_w - 64, 134, 12, pal.border_outer, 1)
+    cv.txt(fonts.ui_sans, well_x + 56, well_y + 590, "Web <picture> Progressive Delivery & ImageLeaseCache Receipt", pal.text_primary, 14)
+    cv.txt(fonts.code_mono, well_x + 56, well_y + 622, "<picture><source media=\"(prefers-reduced-motion: reduce)\" ...><source type=\"image/jxl\"><source type=\"image/svg+xml\"><img ...></picture>", pal.accent_fg, 11)
+    cv.txt(fonts.code_mono, well_x + 56, well_y + 654, "BrowserSession: GIF + JXL wired | ImageLeaseCache keyed by (fnv1a64, fmt, w, h, frame, alpha, theme_gen) | 0 routine readback", pal.text_secondary, 11)
+
+    cv.save_and_close(out_path, w, h)
+
+fn _render_tui_7theme_proof(fonts: StudioFontPaths, out_path: text):
+    val w: i64 = 1440
+    val h: i64 = 960
+    var cv = CarbonCanvas.create(w, h)
+    cv.fill(0, 0, w, h, _c_rgb(10, 14, 24))
+    cv.txt(fonts.ui_sans, 28, 18, "24-Bit TrueColor Studio TUI CSS & Fixed 2-Char Badge Matrix (7 Studio Themes + High Contrast)", _c_rgb(248, 250, 252), 17)
+
+    val tids = [
+        "liquid_dark", "liquid_light", "aqua_light", "aqua_dark",
+        "fluid_light", "fluid_dark", "aetheric_dark", "high_contrast"
+    ]
+    val badge_ids = ["iceman", "browser", "ide", "files", "caret_suite", "loader", "compiler", "debugger"]
+    var ti: i64 = 0
+    while ti < tids.len():
+        val tid = tids[ti]
+        val tp: TuiThemePalette = tui_theme_palette(tid)
+        val st = app_icon_theme_style(tid)
+        val col = ti % 2
+        val row = ti / 2
+        val tx = 24 + col * 704
+        val ty = 56 + row * 222
+        val tw: i64 = 688
+        val th: i64 = 208
+
+        cv.rrect(tx, ty, tw, th, 10, tp.bg_rgb)
+        cv.rout(tx, ty, tw, th, 10, tp.border_rgb, 1)
+        cv.rrect(tx + 1, ty + 1, tw - 2, 30, 8, tp.surface_rgb)
+        cv.fill(tx + 1, ty + 16, tw - 2, 16, tp.surface_rgb)
+        cv.txt(fonts.code_mono, tx + 14, ty + 8, "TUI [" + tp.theme_id + "]  " + tp.display_name + "  anim=false", tp.accent_rgb, 12)
+
+        cv.rrect(tx + 14, ty + 40, tw - 28, 72, 6, tp.surface_rgb)
+        cv.rout(tx + 14, ty + 40, tw - 28, 72, 6, tp.border_rgb, 1)
+        cv.txt(fonts.code_mono, tx + 26, ty + 50, "--tui-bg / --tui-fg / --tui-accent CSS parity | TrueColor + 256 + 16 + Mono", tp.fg_rgb, 11)
+        cv.txt(fonts.code_mono, tx + 26, ty + 76, "> Active Pane: Caret Suite [Cs]   Loader [Lo] (unique, zero Ld clash)", tp.muted_rgb, 11)
+
+        var bi: i64 = 0
+        while bi < badge_ids.len():
+            val sp = studio_icon_spec_by_id_v2(badge_ids[bi])
+            val bx = tx + 16 + (bi % 4) * 166
+            val by = ty + 124 + (bi / 4) * 34
+            val bbg = app_icon_apply_theme_tone(sp.grad_top, st.rgb_delta, st.sat_delta_pct)
+            cv.rrect(bx, by, 32, 22, 4, bbg)
+            cv.txt_c(fonts.code_mono, bx, by, 32, 22, sp.tui_badge, sp.glyph, 11)
+            cv.txt(fonts.code_mono, bx + 38, by + 5, sp.app_id, tp.fg_rgb, 11)
+            bi = bi + 1
+
+        ti = ti + 1
+
+    cv.save_and_close(out_path, w, h)
+
+fn main() -> i64:
+    var out_dir: text = env_get("CAPTURE_OUT_DIR") ?? ""
+    if out_dir == "":
+        out_dir = "doc/06_spec/image/03_system/app/ui/feature/studio_web_gui_media_assets_carbon_spec"
+    var scene: text = env_get("CAPTURE_SCENE") ?? ""
+    if scene == "":
+        scene = "all"
+    val _d = dir_create_all(out_dir)
+    val fonts = studio_resolve_fonts()
+    print "[capture-carbon] scene=" + scene + " fonts ui=" + fonts.ui_sans + " mono=" + fonts.code_mono
+    if scene == "all" or scene == "liquid_dark":
+        _render_60_icon_catalog(fonts, "liquid_dark", out_dir + "/studio_icons_60_liquid_dark.png")
+    if scene == "all" or scene == "aqua_light":
+        _render_60_icon_catalog(fonts, "aqua_light", out_dir + "/studio_icons_60_aqua_light.png")
+    if scene == "all" or scene == "browser":
+        _render_browser_gif_jxl_proof(fonts, out_dir + "/browser_gui_gif_jxl_chrome_proof.png")
+    if scene == "all" or scene == "tui":
+        _render_tui_7theme_proof(fonts, out_dir + "/tui_7theme_icon_css_proof.png")
+    print "[capture-carbon] CARBON_CAPTURES_COMPLETE scene=" + scene
+    0

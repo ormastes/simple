@@ -1,0 +1,202 @@
+#![allow(unnamed_duplicate_typed_args)]
+# Simple Studio Web <picture> Emitter & Golden Layering CSS Helper
+#
+# Pure `common.ui` freestanding HTML/CSS serializer:
+#   - Emits accessible <picture> elements (`image/jxl` + `image/svg+xml` + `image/png`)
+#   - Enforces `prefers-reduced-motion: reduce` static poster override
+#   - Supports accessible `role="img"` / `aria-label` and decorative `aria-hidden="true"`
+#   - Fails closed on held third-party trademark IDs (`studio_icon_is_rights_held`)
+#   - Emits Studio theme CSS tokens + opaque `--app-content-well` (`backdrop-filter: none`)
+
+use common.ui.app_icon_registry.{app_icon_theme_style}
+use common.ui.studio_icon_catalog_v2.{
+    studio_icon_spec_by_id_v2,
+    studio_icon_is_rights_held,
+    studio_icon_resolve_alias
+}
+use common.ui.icon_asset_pack.{
+    IconAssetFormat,
+    IconAssetPackManifest,
+    icon_asset_format_mime,
+    icon_asset_select_variant
+}
+
+struct IconPictureConfig:
+    icon_id: text
+    theme_id: text
+    scale_px: i64
+    alt_label: text
+    decorative: bool
+    jxl_src: text
+    svg_src: text
+    png_src: text
+    static_poster_src: text
+    animated_src: text
+    css_class: text
+
+fn icon_web_escape_attr(raw: text) -> text:
+    var out = ""
+    var i: i64 = 0
+    val n = raw.len()
+    while i < n:
+        val ch = raw.slice(i, i + 1)
+        if ch == "&":
+            out = out + "&amp;"
+        elif ch == "\"":
+            out = out + "&quot;"
+        elif ch == "<":
+            out = out + "&lt;"
+        elif ch == ">":
+            out = out + "&gt;"
+        else:
+            out = out + ch
+        i = i + 1
+    out
+
+fn _poster_mime(path: text) -> text:
+    val lo = path.trim().lower()
+    if lo.ends_with(".svg"):
+        return "image/svg+xml"
+    if lo.ends_with(".jxl"):
+        return "image/jxl"
+    "image/png"
+
+fn icon_web_picture_html(cfg: IconPictureConfig) -> text:
+    val resolved = studio_icon_resolve_alias(cfg.icon_id)
+    if studio_icon_is_rights_held(cfg.icon_id) or studio_icon_is_rights_held(resolved):
+        return "<!-- blocked: rights-held icon {icon_web_escape_attr(resolved)} -->"
+
+    val spec = studio_icon_spec_by_id_v2(resolved)
+    val sz = if cfg.scale_px > 0: cfg.scale_px else: 64
+    val cls_attr = if cfg.css_class != "": " class=\"{icon_web_escape_attr(cfg.css_class)}\"" else: ""
+    var parts: [text] = ["<picture{cls_attr} data-icon-id=\"{icon_web_escape_attr(resolved)}\" data-theme=\"{icon_web_escape_attr(cfg.theme_id)}\">"]
+
+    val poster = if cfg.static_poster_src != "": cfg.static_poster_src elif cfg.svg_src != "": cfg.svg_src else: cfg.png_src
+    if poster != "":
+        parts.push("  <source media=\"(prefers-reduced-motion: reduce)\" srcset=\"{icon_web_escape_attr(poster)}\" type=\"{_poster_mime(poster)}\">")
+    if cfg.animated_src != "":
+        parts.push("  <source media=\"(prefers-reduced-motion: no-preference)\" srcset=\"{icon_web_escape_attr(cfg.animated_src)}\" type=\"{_poster_mime(cfg.animated_src)}\">")
+    if cfg.jxl_src != "":
+        parts.push("  <source srcset=\"{icon_web_escape_attr(cfg.jxl_src)}\" type=\"image/jxl\">")
+    if cfg.svg_src != "":
+        parts.push("  <source srcset=\"{icon_web_escape_attr(cfg.svg_src)}\" type=\"image/svg+xml\">")
+
+    val fallback = if cfg.png_src != "": cfg.png_src elif cfg.svg_src != "": cfg.svg_src else: cfg.jxl_src
+    val aria = if cfg.decorative:
+        "alt=\"\" aria-hidden=\"true\""
+    else:
+        val lbl = icon_web_escape_attr(if cfg.alt_label != "": cfg.alt_label else: spec.display_name)
+        "role=\"img\" aria-label=\"{lbl}\" alt=\"{lbl}\""
+    parts.push("  <img src=\"{icon_web_escape_attr(fallback)}\" width=\"{sz}\" height=\"{sz}\" decoding=\"async\" {aria}>")
+    parts.push("</picture>")
+    parts.join("\n")
+
+fn icon_web_picture_from_manifest(
+    manifest: IconAssetPackManifest,
+    icon_id: text,
+    theme_id: text,
+    scale_px: i64,
+    alt_label: text,
+    decorative: bool
+) -> text:
+    val resolved = studio_icon_resolve_alias(icon_id)
+    if studio_icon_is_rights_held(icon_id) or studio_icon_is_rights_held(resolved):
+        return "<!-- blocked: rights-held icon {icon_web_escape_attr(resolved)} -->"
+    val jxl_res = icon_asset_select_variant(manifest, resolved, theme_id, scale_px, false, true)
+    val static_res = icon_asset_select_variant(manifest, resolved, theme_id, scale_px, true, false)
+    val png_res = icon_asset_select_variant(manifest, resolved, theme_id, scale_px, true, false)
+
+    var jxl_path = ""
+    var anim_path = ""
+    var svg_path = ""
+    var png_path = ""
+    for v in manifest.variants:
+        val vr = studio_icon_resolve_alias(v.icon_id)
+        if vr != resolved and v.icon_id != resolved:
+            continue
+        if v.theme_id != theme_id and v.theme_id != "default":
+            continue
+        if v.scale_px != scale_px:
+            continue
+        match v.format:
+            case IconAssetFormat.Jxl:
+                if v.animated:
+                    anim_path = v.rel_path
+                else:
+                    jxl_path = v.rel_path
+            case IconAssetFormat.Gif:
+                if anim_path == "":
+                    anim_path = v.rel_path
+            case IconAssetFormat.Svg:
+                svg_path = v.rel_path
+            case IconAssetFormat.Png:
+                png_path = v.rel_path
+            case IconAssetFormat.ProceduralBuiltin:
+                pass_dn
+
+    if jxl_path == "" and not jxl_res.fallback_to_procedural and jxl_res.format == IconAssetFormat.Jxl:
+        jxl_path = jxl_res.rel_path
+    val poster = if svg_path != "": svg_path elif static_res.rel_path != "": static_res.rel_path else: png_path
+    val fallback_png = if png_path != "": png_path else: png_res.rel_path
+
+    icon_web_picture_html(IconPictureConfig(
+        icon_id: resolved,
+        theme_id: theme_id,
+        scale_px: scale_px,
+        alt_label: alt_label,
+        decorative: decorative,
+        jxl_src: jxl_path,
+        svg_src: svg_path,
+        png_src: fallback_png,
+        static_poster_src: poster,
+        animated_src: anim_path,
+        css_class: "studio-icon"
+    ))
+
+fn _css_tokens_for_theme(theme_id: text) -> (text, text, text, text, text, text, text):
+    # (well, well_secondary, accent, text_primary, text_secondary, border_outer, specular_inner)
+    if theme_id == "aqua_light":
+        return ("#FFFFFF", "#F5F5F7", "#007AFF", "#1D1D1F", "#4A4A52", "rgba(0, 0, 0, 0.12)", "rgba(255, 255, 255, 0.72)")
+    if theme_id == "aqua_dark":
+        return ("#1E1E20", "#252528", "#0A84FF", "#F5F5F7", "#B8B8C2", "rgba(0, 0, 0, 0.58)", "rgba(255, 255, 255, 0.14)")
+    if theme_id == "liquid_light" or theme_id == "fluid_light" or theme_id == "iceman_cute":
+        return ("#FCFDFE", "#F3F6FA", "#0071E3", "#0F172A", "#475569", "rgba(15, 23, 42, 0.12)", "rgba(255, 255, 255, 0.82)")
+    if theme_id == "high_contrast":
+        return ("#000000", "#111111", "#38BDF8", "#FFFFFF", "#E2E8F0", "rgba(255, 255, 255, 0.85)", "rgba(255, 255, 255, 0.65)")
+    if theme_id == "mono":
+        return ("#121212", "#1C1C1C", "#E5E5E5", "#FAFAFA", "#BDBDBD", "rgba(255, 255, 255, 0.35)", "rgba(255, 255, 255, 0.25)")
+    if theme_id == "aetheric_dark":
+        return ("#111622", "#171D2D", "#818CF8", "#F1F5F9", "#94A3B8", "rgba(148, 163, 184, 0.24)", "rgba(226, 240, 255, 0.22)")
+    ("#0D1322", "#121A2D", "#38BDF8", "#F1F5F9", "#94A3B8", "rgba(2, 6, 23, 0.62)", "rgba(226, 240, 255, 0.24)")
+
+fn icon_web_studio_theme_css(theme_id: text) -> text:
+    val st = app_icon_theme_style(theme_id)
+    val tok = _css_tokens_for_theme(theme_id)
+    val lines: [text] = [
+        ":root[data-studio-theme=\"{icon_web_escape_attr(st.theme_id)}\"] {",
+        "  --app-content-well: {tok.0};",
+        "  --app-content-well-secondary: {tok.1};",
+        "  --color-accent: {tok.2};",
+        "  --color-text-primary: {tok.3};",
+        "  --color-text-secondary: {tok.4};",
+        "  --glass-border-outer: {tok.5};",
+        "  --glass-specular-inner: {tok.6};",
+        "  --icon-corner-ratio-milli: {st.corner_ratio_milli};",
+        "  --icon-meniscus-px-milli: {st.meniscus_px_milli};",
+        "  --icon-rgb-delta: {st.rgb_delta};",
+        "}",
+        ".app-content-well {",
+        "  background-color: var(--app-content-well);",
+        "  color: var(--color-text-primary);",
+        "  backdrop-filter: none;",
+        "  -webkit-backdrop-filter: none;",
+        "}",
+        "@media (prefers-reduced-motion: reduce) {",
+        "  .studio-icon-anim { animation: none !important; transition: none !important; }",
+        "}"
+    ]
+    lines.join("\n")
+
+export IconPictureConfig
+export icon_web_escape_attr, icon_web_picture_html, icon_web_picture_from_manifest
+export icon_web_studio_theme_css

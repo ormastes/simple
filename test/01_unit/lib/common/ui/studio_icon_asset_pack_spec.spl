@@ -1,0 +1,330 @@
+# @cover src/lib/common/ui/app_icon_registry.spl 80%
+# @cover src/lib/common/ui/studio_icon_catalog_v2.spl 80%
+# @cover src/lib/common/ui/icon_asset_pack.spl 80%
+# @cover src/lib/common/ui/icon_web_picture.spl 80%
+# @cover src/lib/common/ui/tui_theme_css.spl 80%
+# @cover src/lib/nogc_sync_mut/ui/studio_icon_renderer.spl 80%
+
+use std.spec.{describe, it, expect, step}
+use common.ui.app_icon_registry.{
+    app_icon_all_specs,
+    app_icon_action_specs,
+    app_icon_theme_style,
+    app_icon_apply_theme_tone
+}
+use common.ui.studio_icon_catalog_v2.{
+    studio_icon_brand_and_launch_specs,
+    studio_icon_all_60_app_specs,
+    studio_icon_spec_by_id_v2,
+    studio_icon_has_id_v2,
+    studio_icon_registered_31_action_specs,
+    studio_icon_all_216_action_ids,
+    studio_icon_batch3_aliases,
+    studio_icon_resolve_alias,
+    studio_icon_rights_held_ids,
+    studio_icon_is_rights_held
+}
+use common.ui.liquid_glass_optical.{liquid_wcag_contrast_milli}
+use common.ui.icon_asset_pack.{
+    ICON_ASSET_MANIFEST_SCHEMA_V1,
+    ICON_MASTER_MAX_PX,
+    STUDIO_ICONS_PACKAGE_NAME,
+    UI_ASSETS_PACKAGE_NAME,
+    IconAssetFormat,
+    icon_asset_compute_sha256_hex,
+    icon_asset_verify_payload_sha256,
+    icon_asset_is_valid_sha256_hex,
+    icon_asset_parse_manifest_sdn,
+    icon_asset_serialize_manifest_sdn,
+    icon_asset_validate_manifest,
+    icon_asset_select_variant,
+    icon_pack_snapshot_store_new,
+    icon_pack_publish_snapshot,
+    icon_pack_resolve_active
+}
+use common.ui.icon_web_picture.{
+    IconPictureConfig,
+    icon_web_picture_html,
+    icon_web_picture_from_manifest,
+    icon_web_studio_theme_css
+}
+use common.ui.tui_theme_css.{
+    TuiColorMode,
+    tui_supported_theme_ids,
+    tui_theme_palette,
+    tui_theme_css,
+    tui_all_themes_css,
+    tui_cell_style,
+    studio_icon_tui_badge_text_v2,
+    studio_icon_tui_badge_v2
+}
+use nogc_sync_mut.ui.studio_icon_renderer.{
+    draw_studio_app_icon,
+    draw_studio_action_icon
+}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.color.{rgb}
+
+fn _hsl_lightness_pct_delta(c_top: u32, c_bot: u32) -> i64:
+    val rt = ((c_top >> 16) & 255u32).to_i64()
+    val gt = ((c_top >> 8) & 255u32).to_i64()
+    val bt = (c_top & 255u32).to_i64()
+    val mxt = if rt >= gt and rt >= bt: rt elif gt >= bt: gt else: bt
+    val mnt = if rt <= gt and rt <= bt: rt elif gt <= bt: gt else: bt
+    val lt = (mxt + mnt) / 2
+    val rb = ((c_bot >> 16) & 255u32).to_i64()
+    val gb = ((c_bot >> 8) & 255u32).to_i64()
+    val bb = (c_bot & 255u32).to_i64()
+    val mxb = if rb >= gb and rb >= bb: rb elif gb >= bb: gb else: bb
+    val mnb = if rb <= gb and rb <= bb: rb elif gb <= bb: gb else: bb
+    val lb = (mxb + mnb) / 2
+    val diff = if lt >= lb: lt - lb else: lb - lt
+    (diff * 100 + 127) / 255
+
+fn _count_non_bg(pixels: [u32], bg: u32) -> i64:
+    var count: i64 = 0
+    for px in pixels:
+        if px != bg:
+            count = count + 1
+    count
+
+describe "Studio 60-Icon Catalog, Engine2D Renderer, Asset Pack, Web Picture & TUI CSS":
+
+    it "keeps 46 core apps + 17 core actions backward-compatible and extends 10 theme styles":
+        expect(app_icon_all_specs().len()).to_equal(46)
+        expect(app_icon_action_specs().len()).to_equal(17)
+
+        val all_themes = [
+            "liquid_dark", "liquid_light", "aqua_light", "aqua_dark",
+            "fluid_light", "fluid_dark", "aetheric_dark", "iceman_cute",
+            "high_contrast", "mono"
+        ]
+        for tid in all_themes:
+            val st = app_icon_theme_style(tid)
+            expect(st.theme_id).to_equal(tid)
+        expect(app_icon_theme_style("mono").sat_delta_pct).to_equal(-100)
+        expect(app_icon_theme_style("high_contrast").rgb_delta).to_equal(-10)
+
+    it "provides 60 collision-free app/brand icons, 31 registered actions, 216 action IDs, 26 aliases & 66 holds":
+        val brand14 = studio_icon_brand_and_launch_specs()
+        val all60 = studio_icon_all_60_app_specs()
+        expect(brand14.len()).to_equal(14)
+        expect(all60.len()).to_equal(60)
+
+        var seen_badges: [text] = []
+        for sp in all60:
+            expect(sp.tui_badge.len()).to_equal(2)
+            expect(seen_badges.contains(sp.tui_badge)).to_equal(false)
+            seen_badges.push(sp.tui_badge)
+
+        expect(studio_icon_spec_by_id_v2("brand.iceman").tui_badge).to_equal("oo")
+        expect(studio_icon_spec_by_id_v2("app.loader").tui_badge).to_equal("Lo")
+        expect(studio_icon_spec_by_id_v2("llm_dashboard").tui_badge).to_equal("Ld")
+        expect(studio_icon_spec_by_id_v2("app.finder").app_id).to_equal("files")
+        expect(studio_icon_has_id_v2("brand.iceman_crystal")).to_equal(true)
+        expect(studio_icon_has_id_v2("nonexistent_app")).to_equal(false)
+
+        expect(studio_icon_registered_31_action_specs().len()).to_equal(31)
+        expect(studio_icon_all_216_action_ids().len()).to_equal(216)
+        expect(studio_icon_batch3_aliases().len()).to_equal(26)
+        expect(studio_icon_resolve_alias("first-brecket")).to_equal("1st-bracket")
+        expect(studio_icon_resolve_alias("three-d-printer")).to_equal("printer-3d")
+        expect(studio_icon_resolve_alias("tropical-storm-tracks")).to_equal("tropical-storm-tracks-02")
+
+        expect(studio_icon_rights_held_ids().len()).to_equal(66)
+        expect(studio_icon_is_rights_held("apple-finder")).to_equal(true)
+        expect(studio_icon_is_rights_held("ref.hugeicons.github")).to_equal(true)
+        expect(studio_icon_is_rights_held("youtube")).to_equal(true)
+        expect(studio_icon_is_rights_held("iceman")).to_equal(false)
+        expect(studio_icon_is_rights_held("loader")).to_equal(false)
+
+    it "verifies WCAG AAA focal >= 7.5:1, AA accent >= 4.85:1, and <= 14% dL on all 14 new brand/launch specs across all themes":
+        val themes = [
+            "liquid_dark", "liquid_light", "aqua_light", "aqua_dark",
+            "fluid_light", "fluid_dark", "aetheric_dark", "iceman_cute",
+            "high_contrast", "mono"
+        ]
+        val brand14 = studio_icon_brand_and_launch_specs()
+        for sp in brand14:
+            for tid in themes:
+                val st = app_icon_theme_style(tid)
+                val p_top = app_icon_apply_theme_tone(sp.grad_top, st.rgb_delta, st.sat_delta_pct)
+                val p_bot = app_icon_apply_theme_tone(sp.grad_bot, st.rgb_delta, st.sat_delta_pct)
+                expect(_hsl_lightness_pct_delta(p_top, p_bot)).to_be_less_than(15)
+                val fg_top = liquid_wcag_contrast_milli(sp.glyph, p_top) as i64
+                val fg_bot = liquid_wcag_contrast_milli(sp.glyph, p_bot) as i64
+                expect(fg_top).to_be_greater_than(7499)
+                expect(fg_bot).to_be_greater_than(7499)
+                val ac_top = liquid_wcag_contrast_milli(sp.accent, p_top) as i64
+                val ac_bot = liquid_wcag_contrast_milli(sp.accent, p_bot) as i64
+                expect(ac_top).to_be_greater_than(4849)
+                expect(ac_bot).to_be_greater_than(4849)
+
+    it "renders all 4 Ice Man mascots, 10 Batch-2 launch apps, and 31 actions in Engine2D":
+        val bg = rgb(13, 19, 34)
+        var eng = Engine2D.create_with_backend(512, 192, "software")
+        eng.clear(bg)
+        val ids14 = [
+            "brand.iceman", "brand.iceman_crystal", "brand.iceman_beanie", "brand.iceman_minimal",
+            "caret_suite", "smux", "compiler", "interpreter", "loader",
+            "scv", "orchestrator", "debugger", "traceability", "notebook"
+        ]
+        var idx: i64 = 0
+        for id in ids14:
+            val col = idx % 7
+            val row = idx / 7
+            draw_studio_app_icon(eng, id, "iceman_cute", 8 + col * 68, 8 + row * 68, 48)
+            idx = idx + 1
+
+        var ax: i64 = 8
+        for act in studio_icon_registered_31_action_specs():
+            draw_studio_action_icon(eng, act.action_id, ax, 152, 16, rgb(248, 250, 252))
+            ax = ax + 16
+        val px = eng.read_pixels()
+        eng.shutdown()
+        expect(_count_non_bg(px, bg)).to_be_greater_than(5000)
+
+        var eng_stop = Engine2D.create_with_backend(32, 32, "software")
+        eng_stop.clear(bg)
+        draw_studio_action_icon(eng_stop, "stop", 4, 4, 24, rgb(255, 255, 255))
+        val px_stop = eng_stop.read_pixels()
+        eng_stop.shutdown()
+
+        var eng_close = Engine2D.create_with_backend(32, 32, "software")
+        eng_close.clear(bg)
+        draw_studio_action_icon(eng_close, "close", 4, 4, 24, rgb(255, 255, 255))
+        val px_close = eng_close.read_pixels()
+        eng_close.shutdown()
+
+        expect(_count_non_bg(px_stop, bg) != _count_non_bg(px_close, bg)).to_equal(true)
+
+    it "parses SDN manifests, validates SHA-256 & 512px budget, blocks holds, selects reduced-motion variants, and resolves atomic snapshots":
+        val jxl_sha = icon_asset_compute_sha256_hex("iceman-jxl-bytes")
+        val svg_sha = icon_asset_compute_sha256_hex("iceman-svg-bytes")
+        val png_sha = icon_asset_compute_sha256_hex("iceman-png-bytes")
+        val snap_sha = icon_asset_compute_sha256_hex("snap-v1")
+        expect(icon_asset_is_valid_sha256_hex(jxl_sha)).to_equal(true)
+        expect(icon_asset_verify_payload_sha256("iceman-jxl-bytes", jxl_sha)).to_equal(true)
+
+        val sdn = [
+            "schema: \"{ICON_ASSET_MANIFEST_SCHEMA_V1}\"",
+            "package: \"{STUDIO_ICONS_PACKAGE_NAME}\"",
+            "version: \"1.0.0\"",
+            "generation: 1",
+            "snapshot_sha256: \"{snap_sha}\"",
+            "variant {{ id: \"brand.iceman\" theme: \"liquid_dark\" scale: 64 format: \"jxl\" path: \"icons/liquid_dark/64/iceman.jxl\" sha256: \"{jxl_sha}\" animated: true master_px: 512 }}",
+            "variant {{ id: \"brand.iceman\" theme: \"liquid_dark\" scale: 64 format: \"svg\" path: \"icons/liquid_dark/64/iceman.svg\" sha256: \"{svg_sha}\" animated: false master_px: 512 }}",
+            "variant {{ id: \"brand.iceman\" theme: \"liquid_dark\" scale: 64 format: \"png\" path: \"icons/liquid_dark/64/iceman.png\" sha256: \"{png_sha}\" animated: false master_px: 64 }}"
+        ].join("\n")
+        val parsed = icon_asset_parse_manifest_sdn(sdn)
+        expect(parsed.ok).to_equal(true)
+        val val_res = icon_asset_validate_manifest(parsed.manifest)
+        expect(val_res.ok).to_equal(true)
+        expect(val_res.digest_count).to_equal(3)
+
+        val rt_sdn = icon_asset_serialize_manifest_sdn(parsed.manifest)
+        expect(icon_asset_parse_manifest_sdn(rt_sdn).manifest.variants.len()).to_equal(3)
+
+        val r_motion = icon_asset_select_variant(parsed.manifest, "brand.iceman", "liquid_dark", 64, false, true)
+        expect(r_motion.ok).to_equal(true)
+        expect(r_motion.format == IconAssetFormat.Jxl).to_equal(true)
+
+        val r_reduced = icon_asset_select_variant(parsed.manifest, "brand.iceman", "liquid_dark", 64, true, true)
+        expect(r_reduced.ok).to_equal(true)
+        expect(r_reduced.format == IconAssetFormat.Svg).to_equal(true)
+
+        val r_held = icon_asset_select_variant(parsed.manifest, "apple-finder", "liquid_dark", 64, false, true)
+        expect(r_held.ok).to_equal(false)
+        expect(r_held.reason).to_equal("rights_held")
+
+        val r_proc = icon_asset_select_variant(parsed.manifest, "loader", "liquid_dark", 64, false, true)
+        expect(r_proc.ok).to_equal(true)
+        expect(r_proc.fallback_to_procedural).to_equal(true)
+
+        val bad_sdn = sdn + "\nvariant {{ id: \"github\" theme: \"liquid_dark\" scale: 64 format: \"png\" path: \"bad.png\" sha256: \"{png_sha}\" animated: false master_px: 1024 }}"
+        val bad_parsed = icon_asset_parse_manifest_sdn(bad_sdn)
+        val bad_val = icon_asset_validate_manifest(bad_parsed.manifest)
+        expect(bad_val.ok).to_equal(false)
+        expect(bad_val.held_count).to_equal(1)
+        expect(bad_val.oversize_count).to_equal(1)
+
+        var store = icon_pack_snapshot_store_new()
+        val pub1 = icon_pack_publish_snapshot(store, parsed.manifest)
+        expect(pub1.ok).to_equal(true)
+        store = pub1.store
+        val pub_bad = icon_pack_publish_snapshot(store, bad_parsed.manifest)
+        expect(pub_bad.ok).to_equal(false)
+        expect(pub_bad.store.active_generation).to_equal(1)
+        val active = icon_pack_resolve_active(store, STUDIO_ICONS_PACKAGE_NAME)
+        expect(active.0).to_equal(true)
+        expect(active.1.generation).to_equal(1)
+
+    it "emits accessible/decorative Web <picture> HTML, reduced-motion poster, and opaque --app-content-well CSS":
+        val html = icon_web_picture_html(IconPictureConfig(
+            icon_id: "brand.iceman",
+            theme_id: "liquid_dark",
+            scale_px: 64,
+            alt_label: "Simple Ice Man",
+            decorative: false,
+            jxl_src: "iceman.jxl",
+            svg_src: "iceman.svg",
+            png_src: "iceman.png",
+            static_poster_src: "iceman-static.svg",
+            animated_src: "iceman-anim.jxl",
+            css_class: "dock-icon"
+        ))
+        expect(html).to_contain("<picture")
+        expect(html).to_contain("image/jxl")
+        expect(html).to_contain("image/svg+xml")
+        expect(html).to_contain("(prefers-reduced-motion: reduce)")
+        expect(html).to_contain("iceman-static.svg")
+        expect(html).to_contain("role=\"img\"")
+        expect(html).to_contain("aria-label=\"Simple Ice Man\"")
+
+        val deco = icon_web_picture_html(IconPictureConfig(
+            icon_id: "loader", theme_id: "aqua_light", scale_px: 24, alt_label: "", decorative: true,
+            jxl_src: "", svg_src: "loader.svg", png_src: "loader.png", static_poster_src: "", animated_src: "", css_class: ""
+        ))
+        expect(deco).to_contain("aria-hidden=\"true\"")
+        expect(deco).to_contain("alt=\"\"")
+        expect(deco.contains("role=\"img\"")).to_equal(false)
+
+        val blocked = icon_web_picture_html(IconPictureConfig(
+            icon_id: "apple-finder", theme_id: "liquid_dark", scale_px: 64, alt_label: "Blocked", decorative: false,
+            jxl_src: "x.jxl", svg_src: "x.svg", png_src: "x.png", static_poster_src: "", animated_src: "", css_class: ""
+        ))
+        expect(blocked).to_contain("blocked: rights-held")
+
+        val css = icon_web_studio_theme_css("liquid_dark")
+        expect(css).to_contain("--app-content-well: #0D1322;")
+        expect(css).to_contain("backdrop-filter: none;")
+
+    it "exports all 9 TUI themes, ANSI TrueColor/256/16/mono cell styles, and 2-cell collision-free badges":
+        val tids = tui_supported_theme_ids()
+        expect(tids.len()).to_equal(9)
+        expect(tids.contains("high_contrast")).to_equal(true)
+        expect(tids.contains("mono")).to_equal(true)
+        for tid in tids:
+            val pal = tui_theme_palette(tid)
+            expect(pal.allow_terminal_animation).to_equal(false)
+            val css = tui_theme_css(tid)
+            expect(css).to_contain("--tui-image-animation: none;")
+
+        val all_css = tui_all_themes_css()
+        expect(all_css).to_contain("[data-tui-theme=\"mono\"]")
+        expect(all_css).to_contain("[data-tui-theme=\"high_contrast\"]")
+
+        expect(studio_icon_tui_badge_text_v2("loader")).to_equal("Lo")
+        expect(studio_icon_tui_badge_text_v2("llm_dashboard")).to_equal("Ld")
+        expect(studio_icon_tui_badge_text_v2("brand.iceman")).to_equal("oo")
+        expect(studio_icon_tui_badge_text_v2("github")).to_equal("!!")
+
+        val b_tc = studio_icon_tui_badge_v2("loader", "liquid_dark", TuiColorMode.TrueColor)
+        val b_256 = studio_icon_tui_badge_v2("loader", "liquid_dark", TuiColorMode.Ansi256)
+        val b_16 = studio_icon_tui_badge_v2("loader", "liquid_dark", TuiColorMode.Ansi16)
+        val b_mono = studio_icon_tui_badge_v2("loader", "mono", TuiColorMode.Mono)
+        expect(b_tc).to_contain("48;2;")
+        expect(b_256).to_contain("48;5;")
+        expect(b_16).to_contain("[")
+        expect(b_mono).to_contain("Lo")
+        expect(tui_cell_style(0xFFFFFFFFu32, 0xFF104B9Eu32, TuiColorMode.TrueColor).cell_width).to_equal(2)

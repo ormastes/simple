@@ -23,6 +23,7 @@ use std.gc_async_mut.web.browser_session_runtime.*
 use std.gc_async_mut.web.browser_session_loading.*
 use std.common.image.image_decode.{image_decoder_format, image_signature_valid, image_format_label, decode_image_to_argb_bounded}
 use std.common.image.jpeg_decode.{decode_jpeg_to_argb}
+use std.common.image.jxl_decode.{encode_jxl_modular_rgba8_uncompressed}
 use std.nogc_sync_mut.io_runtime.{file_read_bytes}
 
 val JPEG_444 = "test/fixtures/image/jpeg/baseline_444/input.jpg"
@@ -64,26 +65,35 @@ describe "image decoder dispatch":
         expect(image_decoder_format("image/jpg")).to_equal("jpeg")
         expect(image_decoder_format("image/webp")).to_equal("webp")
         expect(image_decoder_format("image/svg+xml")).to_equal("svg")
-        expect(image_decoder_format("image/gif")).to_equal("")
+        expect(image_decoder_format("image/gif")).to_equal("gif")
+        expect(image_decoder_format("image/jxl")).to_equal("jxl")
+        expect(image_decoder_format("image/tiff")).to_equal("")
         expect(image_decoder_format("text/html")).to_equal("")
         expect(image_format_label("png")).to_equal("PNG")
         expect(image_format_label("jpeg")).to_equal("JPEG")
         expect(image_format_label("webp")).to_equal("WebP")
         expect(image_format_label("svg")).to_equal("SVG")
+        expect(image_format_label("gif")).to_equal("GIF")
+        expect(image_format_label("jxl")).to_equal("JPEG XL")
 
     it "checks each format's magic bytes and never crosses formats":
         val jpeg = file_read_bytes(JPEG_444)
         assert_true(image_signature_valid("jpeg", jpeg))
         assert_false(image_signature_valid("png", jpeg))
+        assert_false(image_signature_valid("gif", jpeg))
+        assert_false(image_signature_valid("jxl", jpeg))
         assert_false(image_signature_valid("", jpeg))
         assert_true(image_signature_valid("png", [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]))
+        assert_true(image_signature_valid("gif", [71u8, 73u8, 70u8, 56u8, 57u8, 97u8]))
+        assert_true(image_signature_valid("jxl", [0xFFu8, 0x0Au8]))
 
     it "decodes JPEG through the shared entry point and refuses unknown formats":
         val jpeg = file_read_bytes(JPEG_444)
         val image = decode_image_to_argb_bounded("jpeg", jpeg, 131072).unwrap()
         expect(image.width).to_equal(33)
         expect(image.height).to_equal(17)
-        expect(decode_image_to_argb_bounded("gif", jpeg, 131072).unwrap_err()).to_equal("image format is unsupported")
+        expect(decode_image_to_argb_bounded("tiff", jpeg, 131072).unwrap_err()).to_equal("image format is unsupported")
+        expect(decode_image_to_argb_bounded("gif", jpeg, 131072).unwrap_err()).to_equal("invalid GIF signature")
 
 describe "BrowserSession stores decoded images by media type":
     it "stores a fetched JPEG image with the decoder's pixels":
@@ -116,21 +126,59 @@ describe "BrowserSession stores decoded images by media type":
         expect(s.image_resources.len()).to_equal(1)
         expect(s.image_resources[0].width).to_equal(1)
 
-    it "refuses an oversized JPEG from its header with the session budget":
+    it "stores a fetched GIF image with frame 0 pixels":
+        val gif_1x1: [u8] = [
+            71u8, 73u8, 70u8, 56u8, 57u8, 97u8,
+            1u8, 0u8, 1u8, 0u8, 0x80u8, 0u8, 0u8,
+            0x11u8, 0x22u8, 0x33u8, 0u8, 0u8, 0u8,
+            0x2Cu8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8, 0u8,
+            2u8, 2u8, 0x44u8, 0x01u8, 0u8, 0x3Bu8
+        ]
+        val s = fetch_image("image/gif", gif_1x1)
+        expect(s.image_resources.len()).to_equal(1)
+        expect(s.image_resources[0].width).to_equal(1)
+        expect(s.image_resources[0].height).to_equal(1)
+        expect(s.image_resources[0].pixels[0]).to_equal(0xFF112233u32)
+
+    it "stores a fetched JPEG XL Modular image":
+        val jxl_bytes = encode_jxl_modular_rgba8_uncompressed(
+            [0xFF123456u32, 0x80ABCDEFu32], 2i32, 1i32, 1, 6, 5, false
+        ).unwrap()
+        val s = fetch_image("image/jxl", jxl_bytes)
+        expect(s.image_resources.len()).to_equal(1)
+        expect(s.image_resources[0].width).to_equal(2)
+        expect(s.image_resources[0].height).to_equal(1)
+        expect(s.image_resources[0].pixels[0]).to_equal(0xFF123456u32)
+        expect(s.image_resources[0].pixels[1]).to_equal(0x80ABCDEFu32)
+
+    it "refuses an oversized JPEG and oversized GIF from headers with the session budget":
         step("a data: JPEG whose SOF declares 400x400 = 160000 px > 131072")
         val s = open_image("data:image/jpeg;base64,{JPEG_400X400_B64}")
         expect(s.image_resources.len()).to_equal(0)
         expect(s.warnings.join("|")).to_contain("image load error: JPEG dimensions exceed decoder limits")
+        val gif_400x400: [u8] = [
+            71u8, 73u8, 70u8, 56u8, 57u8, 97u8,
+            0x90u8, 0x01u8, 0x90u8, 0x01u8, 0x00u8, 0u8, 0u8
+        ]
+        val sg = fetch_image("image/gif", gif_400x400)
+        expect(sg.image_resources.len()).to_equal(0)
+        expect(sg.warnings.join("|")).to_contain("image load error: GIF dimensions exceed decoder pixel budget")
 
     it "names the format whose signature is wrong":
-        step("PNG bytes declared as image/jpeg, and JPEG bytes declared as image/png")
+        step("PNG bytes declared as image/jpeg, JPEG bytes declared as image/png and image/gif")
         val as_jpeg = open_image("data:image/jpeg;base64,{PNG_1X1_B64}")
         expect(as_jpeg.warnings.join("|")).to_contain("image load error: invalid JPEG signature")
         val as_png = fetch_image("image/png", file_read_bytes(JPEG_444))
         expect(as_png.image_resources.len()).to_equal(0)
         expect(as_png.warnings.join("|")).to_contain("image load error: invalid PNG signature")
+        val as_gif = fetch_image("image/gif", file_read_bytes(JPEG_444))
+        expect(as_gif.image_resources.len()).to_equal(0)
+        expect(as_gif.warnings.join("|")).to_contain("image load error: invalid GIF signature")
 
     it "still rejects image types without a decoder":
-        val s = open_image("data:image/gif;base64,R0lGODlhAQABAAAAACw=")
-        expect(s.image_resources.len()).to_equal(0)
-        expect(s.warnings.join("|")).to_contain("image load error: unsupported content type")
+        val s_tiff = fetch_image("image/tiff", [73u8, 73u8, 42u8, 0u8])
+        expect(s_tiff.image_resources.len()).to_equal(0)
+        expect(s_tiff.warnings.join("|")).to_contain("image load error: unsupported content type")
+        val s_html = fetch_image("text/html", "<html></html>".bytes())
+        expect(s_html.image_resources.len()).to_equal(0)
+        expect(s_html.warnings.join("|")).to_contain("image load error: unsupported content type")

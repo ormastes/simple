@@ -1,0 +1,464 @@
+#![allow(unnamed_duplicate_typed_args)]
+# Simple Studio Offline Icon Asset-Pack Manifest, Digest, Guard & Snapshot Resolver
+#
+# Pure `common.ui` freestanding module:
+#   - SDN-first (`simple.studio-icon-manifest/v1`) offline asset-pack parser & serializer
+#   - FIPS 180-4 SHA-256 hex digest validator (`std.common.crypto.sha256.sha256_text`)
+#   - Fail-closed rights-hold blocker (`studio_icon_is_rights_held`)
+#   - 512px authored-icon master budget guard
+#   - Theme/scale/reduced-motion variant selector (`jxl` -> `gif`/`svg` -> `png` -> `procedural_builtin`)
+#   - Atomic generation snapshot resolver for `@ormastes/studio-icons` & `@ormastes/ui-assets`
+
+use std.common.crypto.sha256.{sha256_text}
+use common.ui.studio_icon_catalog_v2.{
+    studio_icon_resolve_alias,
+    studio_icon_is_rights_held,
+    studio_icon_has_id_v2
+}
+
+pub val ICON_ASSET_MANIFEST_SCHEMA_V1: text = "simple.studio-icon-manifest/v1"
+pub val ICON_MASTER_MAX_PX: i64 = 512
+pub val STUDIO_ICONS_PACKAGE_NAME: text = "@ormastes/studio-icons"
+pub val UI_ASSETS_PACKAGE_NAME: text = "@ormastes/ui-assets"
+
+enum IconAssetFormat:
+    Jxl
+    Gif
+    Svg
+    Png
+    ProceduralBuiltin
+
+struct IconAssetVariant:
+    icon_id: text
+    theme_id: text
+    scale_px: i64
+    format: IconAssetFormat
+    rel_path: text
+    sha256_hex: text
+    animated: bool
+    master_px: i64
+
+struct IconAssetPackManifest:
+    schema: text
+    package_name: text
+    version: text
+    generation: i64
+    snapshot_sha256: text
+    variants: [IconAssetVariant]
+
+struct IconAssetParseResult:
+    ok: bool
+    manifest: IconAssetPackManifest
+    error: text
+
+struct IconAssetPackValidation:
+    ok: bool
+    schema_ok: bool
+    package_ok: bool
+    digest_count: i64
+    held_count: i64
+    oversize_count: i64
+    errors: [text]
+
+struct IconAssetResolution:
+    ok: bool
+    icon_id: text
+    theme_id: text
+    scale_px: i64
+    format: IconAssetFormat
+    mime_type: text
+    rel_path: text
+    sha256_hex: text
+    fallback_to_procedural: bool
+    reason: text
+
+struct IconPackSnapshotStore:
+    active_generation: i64
+    snapshots: [IconAssetPackManifest]
+
+struct IconPackPublishResult:
+    ok: bool
+    store: IconPackSnapshotStore
+    error: text
+
+fn icon_asset_format_name(fmt: IconAssetFormat) -> text:
+    match fmt:
+        case IconAssetFormat.Jxl: "jxl"
+        case IconAssetFormat.Gif: "gif"
+        case IconAssetFormat.Svg: "svg"
+        case IconAssetFormat.Png: "png"
+        case IconAssetFormat.ProceduralBuiltin: "procedural_builtin"
+
+fn icon_asset_format_from_name(raw: text) -> IconAssetFormat:
+    val lo = raw.trim().lower()
+    if lo == "jxl" or lo == "image/jxl":
+        return IconAssetFormat.Jxl
+    if lo == "gif" or lo == "image/gif":
+        return IconAssetFormat.Gif
+    if lo == "svg" or lo == "image/svg+xml":
+        return IconAssetFormat.Svg
+    if lo == "png" or lo == "image/png":
+        return IconAssetFormat.Png
+    IconAssetFormat.ProceduralBuiltin
+
+fn icon_asset_format_mime(fmt: IconAssetFormat) -> text:
+    match fmt:
+        case IconAssetFormat.Jxl: "image/jxl"
+        case IconAssetFormat.Gif: "image/gif"
+        case IconAssetFormat.Svg: "image/svg+xml"
+        case IconAssetFormat.Png: "image/png"
+        case IconAssetFormat.ProceduralBuiltin: "application/x-simple-procedural"
+
+fn icon_asset_is_valid_sha256_hex(hex_str: text) -> bool:
+    val s = hex_str.trim()
+    if s.byte_len() != 64:
+        return false
+    var i: i64 = 0
+    while i < 64:
+        val b = s.byte_at(i) as i64
+        val is_digit = b >= 48 and b <= 57
+        val is_upper = b >= 65 and b <= 70
+        val is_lower = b >= 97 and b <= 102
+        if not is_digit and not is_upper and not is_lower:
+            return false
+        i = i + 1
+    true
+
+fn icon_asset_compute_sha256_hex(payload: text) -> text:
+    sha256_text(payload)
+
+fn icon_asset_verify_payload_sha256(payload: text, expected_hex: text) -> bool:
+    if not icon_asset_is_valid_sha256_hex(expected_hex):
+        return false
+    sha256_text(payload).lower() == expected_hex.trim().lower()
+
+fn icon_asset_is_allowed_package(pkg: text) -> bool:
+    val p = pkg.trim()
+    p == STUDIO_ICONS_PACKAGE_NAME or p == UI_ASSETS_PACKAGE_NAME
+
+fn icon_asset_master_within_budget(master_px: i64) -> bool:
+    master_px > 0 and master_px <= ICON_MASTER_MAX_PX
+
+fn _unquote_sdn(raw: text) -> text:
+    val t = raw.trim()
+    if t.len() >= 2 and t.starts_with("\"") and t.ends_with("\""):
+        return t.slice(1, t.len() - 1)
+    t
+
+fn _strip_sdn_comment(line: text) -> text:
+    var in_q = false
+    var i: i64 = 0
+    val n = line.byte_len()
+    while i < n:
+        val b = line.byte_at(i) as i64
+        if b == 34:
+            in_q = not in_q
+        elif b == 35 and not in_q:
+            return line.slice(0, i).trim()
+        i = i + 1
+    line.trim()
+
+fn _extract_kv(line: text) -> (bool, text, text):
+    val colon = line.index_of(":")
+    if colon > 0:
+        val k = line.slice(0, colon).trim()
+        val v = _unquote_sdn(line.slice(colon + 1, line.len()))
+        return (true, k, v)
+    val sp = line.index_of(" ")
+    if sp > 0:
+        val k = line.slice(0, sp).trim()
+        val v = _unquote_sdn(line.slice(sp + 1, line.len()))
+        return (true, k, v)
+    (false, "", "")
+
+fn _extract_field_from_block(body: text, key: text) -> text:
+    val pat = "{key}:"
+    val idx = body.index_of(pat)
+    if idx < 0:
+        return ""
+    var pos = idx + pat.byte_len()
+    val n = body.byte_len()
+    while pos < n and (body.byte_at(pos) == 32u8 or body.byte_at(pos) == 9u8):
+        pos = pos + 1
+    if pos >= n:
+        return ""
+    if body.byte_at(pos) == 34u8:
+        pos = pos + 1
+        val start = pos
+        while pos < n and body.byte_at(pos) != 34u8:
+            pos = pos + 1
+        return body.slice(start, pos)
+    val start = pos
+    while pos < n and body.byte_at(pos) != 32u8 and body.byte_at(pos) != 9u8 and body.byte_at(pos) != 125u8 and body.byte_at(pos) != 44u8:
+        pos = pos + 1
+    body.slice(start, pos)
+
+fn _parse_variant_line(line: text) -> (bool, IconAssetVariant, text):
+    val open_b = line.index_of("{")
+    val close_b = line.last_index_of("}")
+    if open_b < 0 or close_b <= open_b:
+        return (false, IconAssetVariant(icon_id: "", theme_id: "", scale_px: 0, format: IconAssetFormat.ProceduralBuiltin, rel_path: "", sha256_hex: "", animated: false, master_px: 0), "malformed variant block")
+    val body = line.slice(open_b + 1, close_b)
+    val icon_id = _extract_field_from_block(body, "id")
+    val theme_id = _extract_field_from_block(body, "theme")
+    val scale_raw = _extract_field_from_block(body, "scale")
+    val fmt_raw = _extract_field_from_block(body, "format")
+    val rel_path = _extract_field_from_block(body, "path")
+    val sha_hex = _extract_field_from_block(body, "sha256")
+    val anim_raw = _extract_field_from_block(body, "animated")
+    val master_raw = _extract_field_from_block(body, "master_px")
+    val scale_px = scale_raw.to_i64() ?? 0
+    val master_px = master_raw.to_i64() ?? 0
+    val animated = anim_raw.lower() == "true"
+    if icon_id == "" or scale_px <= 0:
+        return (false, IconAssetVariant(icon_id: "", theme_id: "", scale_px: 0, format: IconAssetFormat.ProceduralBuiltin, rel_path: "", sha256_hex: "", animated: false, master_px: 0), "variant missing id or scale")
+    (true, IconAssetVariant(
+        icon_id: icon_id,
+        theme_id: if theme_id == "": "default" else: theme_id,
+        scale_px: scale_px,
+        format: icon_asset_format_from_name(fmt_raw),
+        rel_path: rel_path,
+        sha256_hex: sha_hex,
+        animated: animated,
+        master_px: if master_px <= 0: scale_px else: master_px
+    ), "")
+
+fn icon_asset_parse_manifest_sdn(sdn_text: text) -> IconAssetParseResult:
+    var schema = ""
+    var pkg = ""
+    var version = ""
+    var gen: i64 = 0
+    var snap_sha = ""
+    var variants: [IconAssetVariant] = []
+    for raw_line in sdn_text.split("\n"):
+        val line = _strip_sdn_comment(raw_line)
+        if line == "":
+            continue
+        if line.starts_with("variant"):
+            val vr = _parse_variant_line(line)
+            if not vr.0:
+                return IconAssetParseResult(
+                    ok: false,
+                    manifest: IconAssetPackManifest(schema: schema, package_name: pkg, version: version, generation: gen, snapshot_sha256: snap_sha, variants: variants),
+                    error: vr.2
+                )
+            variants.push(vr.1)
+            continue
+        val kv = _extract_kv(line)
+        if not kv.0:
+            continue
+        if kv.1 == "schema":
+            schema = kv.2
+        elif kv.1 == "package":
+            pkg = kv.2
+        elif kv.1 == "version":
+            version = kv.2
+        elif kv.1 == "generation":
+            gen = kv.2.to_i64() ?? 0
+        elif kv.1 == "snapshot_sha256":
+            snap_sha = kv.2
+    val manifest = IconAssetPackManifest(
+        schema: schema,
+        package_name: pkg,
+        version: version,
+        generation: gen,
+        snapshot_sha256: snap_sha,
+        variants: variants
+    )
+    if schema != ICON_ASSET_MANIFEST_SCHEMA_V1:
+        return IconAssetParseResult(ok: false, manifest: manifest, error: "unsupported schema: {schema}")
+    IconAssetParseResult(ok: true, manifest: manifest, error: "")
+
+fn icon_asset_serialize_manifest_sdn(manifest: IconAssetPackManifest) -> text:
+    var lines: [text] = [
+        "schema: \"{manifest.schema}\"",
+        "package: \"{manifest.package_name}\"",
+        "version: \"{manifest.version}\"",
+        "generation: {manifest.generation}",
+        "snapshot_sha256: \"{manifest.snapshot_sha256}\""
+    ]
+    for v in manifest.variants:
+        val fmt = icon_asset_format_name(v.format)
+        val anim = if v.animated: "true" else: "false"
+        lines.push("variant {{ id: \"{v.icon_id}\" theme: \"{v.theme_id}\" scale: {v.scale_px} format: \"{fmt}\" path: \"{v.rel_path}\" sha256: \"{v.sha256_hex}\" animated: {anim} master_px: {v.master_px} }}")
+    lines.join("\n")
+
+fn icon_asset_validate_manifest(manifest: IconAssetPackManifest) -> IconAssetPackValidation:
+    var errors: [text] = []
+    val schema_ok = manifest.schema == ICON_ASSET_MANIFEST_SCHEMA_V1
+    if not schema_ok:
+        errors.push("invalid schema: {manifest.schema}")
+    val package_ok = icon_asset_is_allowed_package(manifest.package_name)
+    if not package_ok:
+        errors.push("unrecognized package: {manifest.package_name}")
+    if manifest.generation < 1:
+        errors.push("generation must be >= 1")
+    if not icon_asset_is_valid_sha256_hex(manifest.snapshot_sha256):
+        errors.push("invalid snapshot_sha256 hex digest")
+
+    var digest_count: i64 = 0
+    var held_count: i64 = 0
+    var oversize_count: i64 = 0
+    for v in manifest.variants:
+        if studio_icon_is_rights_held(v.icon_id):
+            held_count = held_count + 1
+            errors.push("rights hold blocked: {v.icon_id}")
+        if not icon_asset_master_within_budget(v.master_px):
+            oversize_count = oversize_count + 1
+            errors.push("master_px exceeds 512px budget for {v.icon_id}: {v.master_px}")
+        if icon_asset_is_valid_sha256_hex(v.sha256_hex):
+            digest_count = digest_count + 1
+        else:
+            errors.push("invalid sha256 digest for {v.icon_id}@{v.scale_px}")
+
+    IconAssetPackValidation(
+        ok: errors.len() == 0,
+        schema_ok: schema_ok,
+        package_ok: package_ok,
+        digest_count: digest_count,
+        held_count: held_count,
+        oversize_count: oversize_count,
+        errors: errors
+    )
+
+fn _variant_valid_for_selection(v: IconAssetVariant) -> bool:
+    if studio_icon_is_rights_held(v.icon_id):
+        return false
+    if not icon_asset_master_within_budget(v.master_px):
+        return false
+    if not icon_asset_is_valid_sha256_hex(v.sha256_hex):
+        return false
+    true
+
+fn _format_priority(fmt: IconAssetFormat, animated: bool, reduced_motion: bool, jxl_supported: bool) -> i64:
+    if reduced_motion and animated:
+        return -1
+    match fmt:
+        case IconAssetFormat.Jxl:
+            if not jxl_supported: -1 else: if reduced_motion: 3 else: 10
+        case IconAssetFormat.Gif:
+            if reduced_motion: -1 else: 8
+        case IconAssetFormat.Svg:
+            if reduced_motion: 10 else: 7
+        case IconAssetFormat.Png:
+            if reduced_motion: 8 else: 5
+        case IconAssetFormat.ProceduralBuiltin:
+            1
+
+fn icon_asset_select_variant(
+    manifest: IconAssetPackManifest,
+    icon_id: text,
+    theme_id: text,
+    scale_px: i64,
+    reduced_motion: bool,
+    jxl_supported: bool
+) -> IconAssetResolution:
+    val resolved = studio_icon_resolve_alias(icon_id)
+    if studio_icon_is_rights_held(icon_id) or studio_icon_is_rights_held(resolved):
+        return IconAssetResolution(
+            ok: false,
+            icon_id: resolved,
+            theme_id: theme_id,
+            scale_px: scale_px,
+            format: IconAssetFormat.ProceduralBuiltin,
+            mime_type: "",
+            rel_path: "",
+            sha256_hex: "",
+            fallback_to_procedural: false,
+            reason: "rights_held"
+        )
+
+    var best_score: i64 = -1
+    var found = false
+    var best = IconAssetVariant(icon_id: resolved, theme_id: theme_id, scale_px: scale_px, format: IconAssetFormat.ProceduralBuiltin, rel_path: "", sha256_hex: "", animated: false, master_px: 64)
+
+    for v in manifest.variants:
+        val v_res = studio_icon_resolve_alias(v.icon_id)
+        if v_res != resolved and v.icon_id != resolved:
+            continue
+        if not _variant_valid_for_selection(v):
+            continue
+        val fmt_prio = _format_priority(v.format, v.animated, reduced_motion, jxl_supported)
+        if fmt_prio < 0:
+            continue
+        val theme_score = if v.theme_id == theme_id: 1000 elif v.theme_id == "default": 200 else: 0
+        if theme_score == 0:
+            continue
+        val scale_diff = if v.scale_px >= scale_px: v.scale_px - scale_px else: (scale_px - v.scale_px) * 2
+        val scale_score = if v.scale_px == scale_px: 500 else: (if 400 - scale_diff > 0: 400 - scale_diff else: 10)
+        val total = theme_score + scale_score + fmt_prio
+        if total > best_score:
+            best_score = total
+            best = v
+            found = true
+
+    if found:
+        return IconAssetResolution(
+            ok: true,
+            icon_id: resolved,
+            theme_id: best.theme_id,
+            scale_px: best.scale_px,
+            format: best.format,
+            mime_type: icon_asset_format_mime(best.format),
+            rel_path: best.rel_path,
+            sha256_hex: best.sha256_hex,
+            fallback_to_procedural: false,
+            reason: "packed_variant"
+        )
+
+    val known = studio_icon_has_id_v2(resolved)
+    IconAssetResolution(
+        ok: known,
+        icon_id: resolved,
+        theme_id: theme_id,
+        scale_px: scale_px,
+        format: IconAssetFormat.ProceduralBuiltin,
+        mime_type: icon_asset_format_mime(IconAssetFormat.ProceduralBuiltin),
+        rel_path: "",
+        sha256_hex: "",
+        fallback_to_procedural: known,
+        reason: if known: "procedural_builtin" else: "not_found"
+    )
+
+fn icon_pack_snapshot_store_new() -> IconPackSnapshotStore:
+    IconPackSnapshotStore(active_generation: 0, snapshots: [])
+
+fn icon_pack_publish_snapshot(store: IconPackSnapshotStore, manifest: IconAssetPackManifest) -> IconPackPublishResult:
+    val val_res = icon_asset_validate_manifest(manifest)
+    if not val_res.ok:
+        return IconPackPublishResult(ok: false, store: store, error: val_res.errors.join("; "))
+    var pkg_max: i64 = 0
+    for s in store.snapshots:
+        if s.package_name == manifest.package_name and s.generation > pkg_max:
+            pkg_max = s.generation
+    if manifest.generation <= pkg_max:
+        return IconPackPublishResult(ok: false, store: store, error: "non-monotonic generation {manifest.generation} <= {pkg_max}")
+    var next_snaps: [IconAssetPackManifest] = []
+    for s in store.snapshots:
+        if s.package_name != manifest.package_name:
+            next_snaps.push(s)
+    next_snaps.push(manifest)
+    val next_gen = if manifest.generation > store.active_generation: manifest.generation else: store.active_generation
+    IconPackPublishResult(
+        ok: true,
+        store: IconPackSnapshotStore(active_generation: next_gen, snapshots: next_snaps),
+        error: ""
+    )
+
+fn icon_pack_resolve_active(store: IconPackSnapshotStore, package_name: text) -> (bool, IconAssetPackManifest):
+    for s in store.snapshots:
+        if s.package_name == package_name:
+            return (true, s)
+    (false, IconAssetPackManifest(schema: "", package_name: "", version: "", generation: 0, snapshot_sha256: "", variants: []))
+
+export ICON_ASSET_MANIFEST_SCHEMA_V1, ICON_MASTER_MAX_PX
+export STUDIO_ICONS_PACKAGE_NAME, UI_ASSETS_PACKAGE_NAME
+export IconAssetFormat, IconAssetVariant, IconAssetPackManifest
+export IconAssetParseResult, IconAssetPackValidation, IconAssetResolution
+export IconPackSnapshotStore, IconPackPublishResult
+export icon_asset_format_name, icon_asset_format_from_name, icon_asset_format_mime
+export icon_asset_is_valid_sha256_hex, icon_asset_compute_sha256_hex, icon_asset_verify_payload_sha256
+export icon_asset_is_allowed_package, icon_asset_master_within_budget
+export icon_asset_parse_manifest_sdn, icon_asset_serialize_manifest_sdn, icon_asset_validate_manifest
+export icon_asset_select_variant
+export icon_pack_snapshot_store_new, icon_pack_publish_snapshot, icon_pack_resolve_active
