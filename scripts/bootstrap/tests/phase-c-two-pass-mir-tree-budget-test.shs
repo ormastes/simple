@@ -29,9 +29,15 @@ bootstrap_product_frontend_fanout_host() { return 1; }
 # Measured on the failing row (2026-12-15): coordinator peak and MIR price.
 coordinator_peak_kib=1117200
 mir_worker_kib=$BOOTSTRAP_TREE_RSS_FLOOR_MIR_WORKER_KB
-run_matrix_task() {
+# Replays the real row owner: bootstrap-phase-verification.shs run_matrix_task
+# re-applies the product frontend policy INSIDE the row (subshell, line ~1163)
+# after bootstrap_phase_c_run_tool_build exported the lifted budget. Stubbing
+# that call away is how the first fix (PR #17594) passed this test while
+# Phase 2 still logged tree budget=3000000 (reopened 2026-12-16).
+run_matrix_task() (
+  bootstrap_phase_c_apply_frontend_policy >/dev/null || exit 88
   sh -c 'printf "%s\n" "$SIMPLE_FILE_WORKERS" "$SIMPLE_MIR_SHARDING" "$SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB"'
-}
+)
 # One-thread admission is shard_threads_guarded_floor_v1 (requested 1, enforcing
 # guard; its Simple twin is pinned in test/01_unit/app/cli/shard_mem_clamp_spec.spl):
 # one worker iff the estimate fits in (tree budget - coordinator peak). The plain
@@ -44,7 +50,7 @@ row() { # cap threads [inherited]
     export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB
     [ -z "${3:-}" ] || { SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=$3; export SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB; }
     pure_tool_threads=$2
-    bootstrap_phase_c_apply_frontend_policy >"$scratch/policy"
+    # No phase-level policy call: the real route applies it only inside the row.
     bootstrap_phase_c_run_tool_build llvm compiler_cli_build producer entry.spl output "$scratch/cache" "$2"
     # The lift is scoped to the row: the phase environment keeps its share.
     printf '%s\n' "after=${SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB-unset}"
@@ -61,7 +67,7 @@ budget=$(sed -n 3p "$scratch/one")
   exit 1
 }
 [ "$budget" = 32505856 ]
-grep -qx 'after=3000000' "$scratch/one"
+grep -qx "after=unset" "$scratch/one"
 # 2. Fail-closed: a cap that cannot fit one MIR worker still admits none.
 row 20000000 1 >"$scratch/small"
 [ "$(mir_workers "$(sed -n 3p "$scratch/small")")" -eq 0 ]
