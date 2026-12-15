@@ -26,14 +26,14 @@ re-encodes every item:
 1. `src/app/scv/db/settlement_queue.spl:14` (`db_settlement_queue_open`) calls
    `db_settlement_queue_decode(stored.state)`.
 2. `src/app/scv/db/settlement_queue_codec.spl:108-137`
-   (`db_settlement_queue_decode`) loops over all items (line 124). Each item
+   (`db_settlement_queue_decode`) loops over all items (line 123). Each item
    does `db_patch_decode` on its wire text (line 134) and, when a journal is
    present, `db_settlement_journal_decode` (line 129).
 3. `settlement_queue_codec.spl:136`: after decoding, the function calls
    `db_settlement_queue_encode(queue)` over the whole queue and compares it with
    the input (the canonical-form check). This encodes every item again, and
    each item re-encodes its patch (`_queue_item_bytes`, line 61) and its journal
-   (line 78).
+   (line 71).
 4. `src/app/scv/db/settlement_journal_codec.spl:136`: the same canonical
    re-encode check runs again inside every journal decode.
    `_journal_encode_version` (lines 74-95) first recomputes the projection
@@ -41,20 +41,20 @@ re-encodes every item:
    pairwise path-collision scan (lines 41-43).
 5. `settlement_queue.spl:21-29` (`db_settlement_queue_commit`) encodes the
    whole queue again (line 22), reads the store again (line 23, a whole-blob
-   read), and writes the whole blob. The encode at line 22 is a third full
-   encode per operation, after the one inside decode.
+   read), and writes the whole blob. The encode at line 22 is a second full
+   encode per operation (the third full pass over the queue, after decode and the canonical re-encode).
 6. `src/app/scv/db/settlement_resume_local.spl:53-57` (`_queue_result`) routes
    every state transition through step 5.
    `_queue_resume` (lines 219-274) calls `db_settlement_queue_open` at line 232
    once per invocation. Its header comment (line 3) says each invocation
    performs ONE persisted transition.
-7. `settlement_queue.spl:31-47` (`db_settlement_enqueue`) does open (line 41),
-   then `db_patch_encode` for every existing item with the same `batch_id`, and
+7. `settlement_queue.spl:31-49` (`db_settlement_enqueue`) does open (line 41),
+   then `db_patch_encode` for the (at most one) existing item with the same `batch_id`, and
    then commit. This is the same open plus commit pair per enqueue.
 
 Resulting shape (inference from the call graph above, not a measurement): one
 operation costs O(N) item decodes plus about 2N item encodes, where N is the
-queue length. A queue that is filled and drained by N operations therefore does
+queue length. A queue that is filled by N enqueues and then advanced by resume transitions therefore does
 O(N^2) decode and encode work. The #17454 commit message estimates about three
 NFC passes per queued item per enqueue, which matches steps 1-5.
 `_queue_resume` also has an O(N^2) loop in memory (lines 246-254, nested
@@ -79,10 +79,10 @@ encode, not O(N).
   the item that changed and splices the cached bytes of the untouched items.
 - Replace the whole-queue `encode(decode(x)) == x` check by a per-item check
   applied to the item that is actually decoded. Whole-blob integrity is already
-  carried by the store transaction id (`settlement_queue.spl:16`). Whether
+  carried by the store transaction id (`settlement_queue.spl:15`). Whether
   per-item checks are enough for the stated security property needs owner
   review. Do not weaken the check without that review.
-- Index by `batch_id`. Enqueue duplicate detection (lines 42-45) and the
+- Index by `batch_id`. Enqueue duplicate detection (`settlement_queue.spl:43-46`) and the
   dependency scan in `_queue_resume` should use a map, not a linear scan.
 - Alternative: one store record per item. This is a larger format change and
   would need a migration. It is listed for completeness, not recommended first.
