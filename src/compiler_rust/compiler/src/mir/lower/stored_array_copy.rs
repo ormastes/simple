@@ -157,11 +157,18 @@ pub(super) struct StoredArrayCopyPlanner<'p> {
     /// Locals bound by a take of a put-back idiom (`put_back`) and the place
     /// they were taken from; their store back is not a store.
     takes: std::collections::HashMap<usize, HirExpr>,
-    /// Every exempted take in the function (pass 1): root local, root type
-    /// and place steps. Writes through the taken local are writes to that
-    /// place, which the `Changes` scans (through the root) cannot see, so any
-    /// other store from an overlapping place is copied (`taken_place_overlaps`).
-    exempt: Vec<(usize, TypeId, Vec<Pat>)>,
+    /// Every exempted take in the function (pass 1), once per object on its
+    /// place: the root (with its local) and each class node below it (no
+    /// local: another name can hold that object), with the steps from it.
+    /// Writes through the taken local are writes to that place, which the
+    /// `Changes` scans cannot see, so any other store from an overlapping
+    /// place is copied (`taken_place_overlaps`).
+    exempt: Vec<(Option<usize>, TypeId, Vec<Pat>)>,
+    /// Declared types of the function's locals (`HirFunction::locals`): the
+    /// type a `Let` copies as (`effective_declared_ty` in lowering_stmt.rs).
+    pub local_tys: &'p [TypeId],
+    /// A module global's type can hold an object of this class (or is erased).
+    pub global_reaches: &'p dyn Fn(TypeId) -> bool,
     /// Store sites per source local (pass 1).
     pub stores: std::collections::HashMap<usize, usize>,
     pub counting: bool,
@@ -251,12 +258,17 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                 self.takes.remove(local_index);
                 // `var v2 = v`: the binding copies the struct block (site G),
                 // as the declared type; `val o: V? = v` copies nothing.
+                // Lowering copies as the local's declared type (`effective_declared_ty`).
+                let copy_ty = local_index
+                    .checked_sub(self.param_count)
+                    .and_then(|i| self.local_tys.get(i).copied())
+                    .unwrap_or(*ty);
                 if let Some((r, paths)) = self
                     .struct_local(value)
-                    .filter(|(_, p)| (self.struct_arrays)(*ty) == *p)
+                    .filter(|(_, p)| (self.struct_arrays)(copy_ty) == *p)
                 {
                     if r == *local_index {
-                    } else if put_back(value, *local_index, rest, self.reaches, self.no_buffer) {
+                    } else if put_back(value, *local_index, rest, self) {
                         self.take(*local_index, value);
                     } else {
                         self.decide_struct(value, r, &paths, Some((*local_index, Vec::new())), rest, frames);
@@ -283,7 +295,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                     // A field store of a value struct copies its block too, so
                     // the target's root is the holder (`w.b = v`).
                     // `b = self.builder` .. `self.builder = b` is a put-back too.
-                    let taken = matches!(target.kind, HirExprKind::Local(b) if put_back(value, b, rest, self.reaches, self.no_buffer));
+                    let taken = matches!(target.kind, HirExprKind::Local(b) if put_back(value, b, rest, self));
                     // The store back `P = b` of a take, with `b` dead after it,
                     // restores the slot `b` was taken from: no second holder.
                     let stored_back = matches!(value.kind, HirExprKind::Local(b)
@@ -543,8 +555,13 @@ impl<'p> StoredArrayCopyPlanner<'p> {
     /// Record the exempted take `b = P` (`put_back`).
     fn take(&mut self, b: usize, place: &HirExpr) {
         if self.counting {
-            if let (Some(root), Some((r, pats))) = (place_root(place), place_pats(place)) {
-                self.exempt.push((r, root.ty, pats));
+            if let (Some((chain, pats)), Some(r)) = (place_chain(place), root_local(place)) {
+                self.exempt.push((Some(r), chain[0].ty, pats.clone()));
+                for i in 1..chain.len() - 1 {
+                    if (self.is_ref)(chain[i].ty) {
+                        self.exempt.push((None, chain[i].ty, pats[i..].to_vec()));
+                    }
+                }
             }
         }
         self.takes.insert(b, place.clone());
@@ -556,7 +573,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
     fn taken_place_overlaps(&self, r: usize, src: &[Pat], alias: Alias<'_>) -> bool {
         let overlap = |a: &[Pat], b: &[Pat]| pats_prefix(a, b) || pats_prefix(b, a);
         self.exempt.iter().any(|(er, ety, ep)| {
-            (*er == r && overlap(ep, src)) || alias.is_some_and(|(c, s)| c == *ety && overlap(ep, s))
+            (*er == Some(r) && overlap(ep, src)) || alias.is_some_and(|(c, s)| c == *ety && overlap(ep, s))
         })
     }
 
@@ -1061,6 +1078,7 @@ impl<'a> MirLowerer<'a> {
         &self,
         body: &[HirStmt],
         param_count: usize,
+        local_tys: &[TypeId],
     ) -> (HashSet<usize>, std::collections::HashMap<usize, Vec<Vec<usize>>>) {
         let Some(registry) = self.type_registry else {
             return Default::default();
@@ -1248,6 +1266,17 @@ impl<'a> MirLowerer<'a> {
             out_struct: Default::default(),
             takes: Default::default(),
             exempt: Vec::new(),
+            local_tys,
+            // `HirModule::globals` also lists functions, externs and type
+            // constructors; only the variables can hold an object.
+            global_reaches: &|c| {
+                self.global_types.iter().any(|(name, t)| {
+                    !self.hir_functions_by_name.contains_key(name)
+                        && !self.extern_fn_name_set.contains(name)
+                        && registry.get_type_name(*t) != Some(name.as_str())
+                        && (*t == TypeId::ANY || *t == c || reaches(*t, c))
+                })
+            },
             stores: Default::default(),
             counting: false,
             param_count,
@@ -1800,20 +1829,27 @@ fn expr_scalar_reads(e: &HirExpr, r: usize) -> bool {
 ///   closure, generator, future, actor or `await`.
 /// The store back itself is planned on its own (`takes`); stores from places
 /// overlapping `P` elsewhere in the function are copied (`exempt`).
-fn put_back(
-    value: &HirExpr,
-    b: usize,
-    rest: &[HirStmt],
-    reaches: &dyn Fn(TypeId, TypeId) -> bool,
-    plain: &dyn Fn(TypeId) -> bool,
-) -> bool {
+fn put_back(value: &HirExpr, b: usize, rest: &[HirStmt], p: &StoredArrayCopyPlanner<'_>) -> bool {
     let Some((chain, pats)) = place_chain(value) else {
         return false;
     };
     let HirExprKind::Local(r) = chain[0].kind else {
         return false;
     };
-    let root_ty = chain[0].ty;
+    // Every object on `P` (the root, and each class node below it, which a
+    // second name such as `c: Ctx` or a global may hold).
+    let mut guards = vec![chain[0].ty];
+    guards.extend(
+        chain
+            .iter()
+            .skip(1)
+            .take(pats.len().saturating_sub(1))
+            .map(|n| n.ty)
+            .filter(|t| (p.is_ref)(*t)),
+    );
+    let shared = (p.is_ref)(chain[0].ty) || guards.len() > 1;
+    // A call in the window can reach a class object on `P` through a global.
+    let calls_ok = !shared || !guards.iter().any(|g| (p.global_reaches)(*g));
     let Some(Pat::Field(f0)) = pats.first().copied() else {
         return false;
     };
@@ -1835,10 +1871,11 @@ fn put_back(
         r,
         b,
         f0,
-        root_ty,
+        guards: &guards,
+        calls_ok,
         fixed: &fixed,
-        reaches,
-        plain,
+        reaches: p.reaches,
+        plain: p.no_buffer,
     };
     for stmt in rest {
         if let HirStmt::Assign { target, value: stored } = stmt {
@@ -1858,7 +1895,12 @@ struct Window<'a> {
     r: usize,
     b: usize,
     f0: usize,
-    root_ty: TypeId,
+    /// The root's type and every class type on `P`: nothing else in the
+    /// window may be of, or reach, one of them.
+    guards: &'a [TypeId],
+    /// Calls other than methods on `b` are allowed (no global can hold a
+    /// class object on `P`).
+    calls_ok: bool,
     /// Locals the window must not rebind: the root, `b` and `P`'s index locals.
     fixed: &'a [usize],
     reaches: &'a dyn Fn(TypeId, TypeId) -> bool,
@@ -1915,11 +1957,15 @@ impl Window<'_> {
         }
     }
 
+    fn guarded(&self, ty: TypeId) -> bool {
+        self.guards.iter().any(|g| ty == *g || (self.reaches)(ty, *g))
+    }
+
     fn expr_ok(&self, e: &HirExpr) -> bool {
         match &e.kind {
             // `self.other` read: a field other than `P`'s that cannot reach the root.
             HirExprKind::FieldAccess { receiver, field_index } if is_local(receiver, self.r) => {
-                *field_index != self.f0 && e.ty != self.root_ty && !(self.reaches)(e.ty, self.root_ty)
+                *field_index != self.f0 && !self.guarded(e.ty)
             }
             HirExprKind::FieldAccess { .. } if self.b_fields(e) => is_scalar(e.ty),
             HirExprKind::MethodCall { receiver, args, .. } if self.b_fields(receiver) => {
@@ -1931,8 +1977,11 @@ impl Window<'_> {
                 stmts.iter().all(|s| self.stmt_ok(s))
             }
             _ => {
-                // A second name for the root object could read or write `P`.
-                if e.ty == self.root_ty || (self.reaches)(e.ty, self.root_ty) {
+                // A second name for an object on `P` could read or write it.
+                if self.guarded(e.ty) {
+                    return false;
+                }
+                if !self.calls_ok && matches!(e.kind, HirExprKind::Call { .. } | HirExprKind::MethodCall { .. }) {
                     return false;
                 }
                 let mut children = Vec::new();
