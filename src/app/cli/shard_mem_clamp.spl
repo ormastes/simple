@@ -601,6 +601,43 @@ pub fn shard_commit_live_per_worker_kib_v1(base_headroom_kib: i64, now_headroom_
     val used = if base_headroom_kib > now_headroom_kib: base_headroom_kib - now_headroom_kib else: 0
     used / live
 
+# Recorded worker peak = max(per-pid peak, host delta), both running maxima
+# over the run, so it can only rise and is never below the pre-2026-12-15
+# value (review of PR #17510: letting a small early-reaped worker's own peak
+# REPLACE the delta dropped the in-run price to the 1 GiB floor while heavy
+# workers were live, and persisted that). Per-pid sources: /proc/<pid>/status
+# VmHWM (Linux probe) and the reaped child's own peak (rt_process_wait: wait4
+# ru_maxrss; Windows PeakWorkingSetSize). On Linux the delta is not sampled,
+# so the per-pid value prices alone (as since 2026-12-02). On Windows the
+# delta stays the effective source: admission is commit-based, and
+# PeakWorkingSetSize is neither commit nor inclusive of the worker's children,
+# so it only acts as a floor; a per-pid PEAK COMMIT (PeakPagefileUsage) is not
+# exposed by the runtime. cgroup memory.current/peak is not used: workers
+# share the coordinator's cgroup, a tree figure with the same flaw as the delta.
+# reason: pure KiB max of per-pid and host-delta peak samples
+@allow(primitive_api)
+pub fn shard_worker_peak_select_kib_v1(pid_peak_kib: i64, delta_peak_kib: i64) -> i64:
+    val best = if pid_peak_kib > delta_peak_kib: pid_peak_kib else: delta_peak_kib
+    if best > 0: best else: 0
+
+# Source label of shard_worker_peak_select_kib_v1, for the peak log line.
+# reason: names the KiB peak source chosen by shard_worker_peak_select_kib_v1
+@allow(primitive_api)
+pub fn shard_worker_peak_source_v1(pid_peak_kib: i64, delta_peak_kib: i64) -> text:
+    if pid_peak_kib > 0 and pid_peak_kib >= delta_peak_kib: return "per-pid"
+    if delta_peak_kib > 0: "host-delta" else: "none"
+
+# One loud line when a SIMPLE_*_SHARD_WORKER_KB override does not set the
+# worker price (a recorded peak x 1.25 or this run's live peak outranks it);
+# "" when the override is honoured or absent. The precedence itself is kept
+# (2026-11-27: a raw 9 GB override ran two workers into the 60 GiB cap).
+# reason: formats the KiB override-outranked warning for the pool log
+@allow(primitive_api)
+pub fn shard_worker_override_warning_v1(knob: text, override_kib: i64, price_kib: i64,
+        recorded_kib: i64, observed_kib: i64, source: text) -> text:
+    if override_kib <= 0 or price_kib <= override_kib: return ""
+    "WARNING: {knob}={override_kib} ignored: worker priced at {price_kib} kB (recorded peak {recorded_kib} kB x 1.25, live peak {observed_kib} kB source={source}); a recorded or live peak above the override wins"
+
 pub fn shard_commit_estimate_kib_v1(static_kib: i64, observed_peak_kib: i64) -> i64:
     if observed_peak_kib > static_kib: observed_peak_kib else: static_kib
 
@@ -876,7 +913,8 @@ pub fn shard_hir_worker_price_note_v1(override_kib: i64, recorded_kib: i64,
         return "{prefix} source=override recorded_kib=0 budget_kib={budget_kib}"
     val measured = shard_measured_estimate_kib_v1(recorded_kib)
     val source = if measured > override_kib: "recorded-peak" else: "override"
-    "{prefix} source={source} recorded_kib={recorded_kib} margin_pct=25 floor_kib={SHARD_MEASURED_FLOOR_KB_V1} measured_kib={measured} budget_kib={budget_kib} record={record_path}"
+    val loud = if measured > override_kib: "WARNING: override ignored, " else: ""
+    "{loud}{prefix} source={source} recorded_kib={recorded_kib} margin_pct=25 floor_kib={SHARD_MEASURED_FLOOR_KB_V1} measured_kib={measured} budget_kib={budget_kib} record={record_path}"
 
 # Built-in default of the free RAM/commit floor (24 GiB); the live value is
 # shard_tree_headroom_kib_v1().
