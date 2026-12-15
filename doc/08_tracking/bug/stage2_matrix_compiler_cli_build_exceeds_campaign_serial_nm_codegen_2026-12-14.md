@@ -1,6 +1,6 @@
 # Stage 2 matrix compiler_cli_build row exceeds the campaign budget: strict nm admission forces serial codegen lane
 
-Status: OPEN. Severity: P2 (Stage 2 matrix cannot finish within the default campaign budget; workaround exists).
+Status: fix-implemented-verification-pending. Severity: P2 (Stage 2 matrix cannot finish within the default campaign budget; workaround exists).
 Reported 2026-12-14, Windows llvm-mingw UCRT Phase 2.
 
 ## Observed
