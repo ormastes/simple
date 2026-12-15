@@ -486,3 +486,146 @@ fn main() -> i64:
     let jit = compile(source, true, |_| {}).unwrap();
     assert_eq!(unsafe { jit.call_i64_void("main") }.unwrap(), 0);
 }
+
+#[test]
+fn none_initialized_and_wide_payload_option_resets() {
+    let _guard = SERIAL.lock().unwrap();
+    let source = r#"fn none_then_wide_i64(i: i64) -> i64:
+    var item: Option<i64> = None
+    item = Some((1 << 62) + i)
+    item = Option.None()
+    item = Some((1 << 62) + i + 3)
+    item.unwrap() - (1 << 62)
+
+fn wide_u64_reset_then_replace(i: i64) -> i64:
+    var item: Option<u64> = Some((i as u64) + 1u64)
+    item = None
+    item = Some((i as u64) + 5u64)
+    item.unwrap() as i64
+
+fn pure_none_only() -> i64:
+    val item: Option<i64> = None
+    if item.is_none():
+        return 1
+    0
+
+fn retained_from_none(i: i64) -> i64:
+    var item: Option<i64> = None
+    item = Some((1 << 62) + i)
+    val old = item
+    item = None
+    old.unwrap() - (1 << 62)
+
+fn main() -> i64:
+    none_then_wide_i64(4) + wide_u64_reset_then_replace(2) + pure_none_only() + retained_from_none(9)
+"#;
+    for jit_lane in [true, false] {
+        let jit = compile(source, jit_lane, |module| {
+            let releases = |name: &str| {
+                module
+                    .functions
+                    .iter()
+                    .find(|f| f.name == name)
+                    .unwrap()
+                    .blocks
+                    .iter()
+                    .flat_map(|b| &b.instructions)
+                    .filter(|inst| matches!(inst, mir::MirInst::Call { target, .. } if target.name() == "rt_option_release_local"))
+                    .count()
+            };
+            assert_eq!(releases("none_then_wide_i64"), if jit_lane { 4 } else { 0 });
+            assert_eq!(releases("wide_u64_reset_then_replace"), if jit_lane { 3 } else { 0 });
+            assert_eq!(releases("pure_none_only"), 0);
+            assert_eq!(releases("retained_from_none"), 0);
+        })
+        .unwrap();
+        assert_eq!(unsafe { jit.call_i64_void("main") }.unwrap(), 24, "jit_lane={jit_lane}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn private_wide_option_resets_reclaim_old_boxes() {
+    let _guard = SERIAL.lock().unwrap();
+    let source = r#"fn reset_wide(i: i64) -> i64:
+    var item: Option<i64> = None
+    item = Some((1 << 62) + i)
+    item = None
+    item = Some((1 << 62) + i + 1)
+    item.unwrap() - (1 << 62) - i
+
+fn main() -> i64:
+    var i: i64 = 0
+    var total: i64 = 0
+    while i < 1000000:
+        total = total + reset_wide(i)
+        i = i + 1
+    total
+"#;
+    let jit = compile(source, true, |_| {}).unwrap();
+    let before = simple_runtime::mem_snapshot::rt_process_rss_kib();
+    let checksum = unsafe { jit.call_i64_void("main") }.unwrap();
+    let after = simple_runtime::mem_snapshot::rt_process_rss_kib();
+    assert_eq!(checksum, 1_000_000);
+    assert!(before > 0 && after > 0);
+    assert!(after - before < 32 * 1024, "RSS grew from {before} to {after} KiB");
+}
+
+#[test]
+fn scope_change_option_reset_respects_creation_token() {
+    let _guard = SERIAL.lock().unwrap();
+    let source = r#"extern fn rt_transient_array_scope_begin() -> bool
+extern fn rt_transient_array_scope_pause() -> bool
+extern fn rt_transient_array_scope_end() -> bool
+
+fn scope_reset_cycle() -> i64:
+    var item: Option<i64> = Some((1 << 62) + 1)
+    if not rt_transient_array_scope_begin():
+        return -1
+    item = Some((1 << 62) + 2)
+    if not rt_transient_array_scope_end():
+        return -2
+    item = None
+    if not rt_transient_array_scope_begin():
+        return -3
+    if not rt_transient_array_scope_pause():
+        return -4
+    item = Some((1 << 62) + 3)
+    if not rt_transient_array_scope_end():
+        return -5
+    val kept = item.unwrap() - (1 << 62)
+    item = None
+    kept
+
+fn main() -> i64:
+    scope_reset_cycle()
+"#;
+    for jit_lane in [true, false] {
+        let jit = compile(source, jit_lane, |module| {
+            let calls = |fn_name: &str, target_name: &str| {
+                module
+                    .functions
+                    .iter()
+                    .find(|f| f.name == fn_name)
+                    .unwrap()
+                    .blocks
+                    .iter()
+                    .flat_map(|b| &b.instructions)
+                    .filter(|inst| matches!(inst, mir::MirInst::Call { target, .. } if target.name() == target_name))
+                    .count()
+            };
+            assert_eq!(
+                calls("scope_reset_cycle", "rt_option_release_local") > 0,
+                jit_lane,
+                "jit_lane={jit_lane}"
+            );
+            assert_eq!(
+                calls("scope_reset_cycle", "rt_object_release_ok") > 0,
+                jit_lane,
+                "jit_lane={jit_lane}"
+            );
+        })
+        .unwrap();
+        assert_eq!(unsafe { jit.call_i64_void("main") }.unwrap(), 3, "jit_lane={jit_lane}");
+    }
+}

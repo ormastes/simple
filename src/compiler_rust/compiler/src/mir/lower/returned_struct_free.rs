@@ -710,8 +710,30 @@ pub(super) fn is_direct_scalar_some(e: &HirExpr) -> bool {
     let HirExprKind::Global(name) = &func.kind else {
         return false;
     };
-    (name == "Some" || MirLowerer::split_enum_qualified_name(name) == Some(("Option", "Some")))
+    (name == "Some" || matches!(MirLowerer::split_enum_qualified_name(name), Some(("Option", "Some" | "some"))))
         && matches!(args.as_slice(), [arg] if is_direct_scalar_option_payload(arg.ty))
+}
+
+pub(super) fn is_direct_scalar_none(e: &HirExpr) -> bool {
+    match &e.kind {
+        HirExprKind::Nil => true,
+        HirExprKind::Global(name) => {
+            name == "None"
+                || matches!(
+                    MirLowerer::split_enum_qualified_name(name),
+                    Some(("Option", "None" | "none"))
+                )
+        }
+        HirExprKind::Call { func, args } if args.is_empty() => {
+            matches!(&func.kind, HirExprKind::Global(name)
+                if name == "None"
+                    || matches!(
+                        MirLowerer::split_enum_qualified_name(name),
+                        Some(("Option", "None" | "none"))
+                    ))
+        }
+        _ => false,
+    }
 }
 
 pub(super) fn is_direct_float_some(e: &HirExpr) -> bool {
@@ -1582,10 +1604,11 @@ pub(crate) fn compute_struct_return_releases(
     // A deferred body runs at function exit, after a list-end release, and a
     // transient-scope reclamation (`transient_scope_end`) batch-frees structs
     // allocated in that scope before function exit (making a later `rt_free`
-    // a double-free).
-    let releases_ok = !func.has_suspension
-        && !has_defer(&func.body)
-        && !has_transient_scope_control(&func.body);
+    // a double-free). Scalar Option releases are individually creation-token
+    // guarded via `rt_object_release_ok`, so they remain safe across
+    // transient-scope calls unless deferred or suspended.
+    let option_releases_ok = !func.has_suspension && !has_defer(&func.body);
+    let releases_ok = option_releases_ok && !has_transient_scope_control(&func.body);
     collect_discarded_calls(
         &func.body,
         func.return_type == TypeId::VOID,
@@ -1747,15 +1770,21 @@ pub(crate) fn compute_struct_return_releases(
                     local_index,
                     ty: let_ty,
                     value: Some(v),
-                } if releases_ok && *local_index >= nparams => {
+                } if (releases_ok || (option_releases_ok && scalar_options)) && *local_index >= nparams => {
                     let l = *local_index;
                     let Some(local) = func.locals.get(l - nparams) else {
                         continue;
                     };
-                    if scalar_options
+                    if option_releases_ok
+                        && scalar_options
                         && !super::array_move::is_module_init_function(&func.name)
-                        && is_direct_scalar_some(v)
-                        && scalar_option_local_is_private(&func.body, &list[i + 1..], l)
+                        && (is_direct_scalar_some(v) || is_direct_scalar_none(v))
+                        && scalar_option_local_is_private(
+                            &func.body,
+                            &list[i + 1..],
+                            l,
+                            !is_direct_scalar_some(v),
+                        )
                     {
                         plan.scalar_option_locals.insert(l);
                         let mut exits = Vec::new();
@@ -1764,6 +1793,9 @@ pub(crate) fn compute_struct_return_releases(
                         for exit in exits {
                             plan.exit_releases.entry(exit).or_default().push(l);
                         }
+                        continue;
+                    }
+                    if !releases_ok {
                         continue;
                     }
                     // A fresh array of structs: a non-empty array literal, or a
@@ -2069,9 +2101,15 @@ pub(crate) const VARIANT_TESTS: &[&str] = &["rt_enum_check_variant", "rt_is_some
 
 /// Count every slot mention, including writes, captures, and bindings.
 /// After the declaring Let, allow direct variant/unwrap reads and writes of
-/// a fresh scalar Some or a literal None (HIR nil). A write through another
-/// place cannot pass this count.
-fn scalar_option_local_is_private(body: &[HirStmt], after_binding: &[HirStmt], local: usize) -> bool {
+/// a fresh scalar Some or a literal None (HIR nil / Option.None). A write
+/// through another place cannot pass this count. When the binding starts as
+/// None (`require_some_write`), require at least one direct Some write.
+fn scalar_option_local_is_private(
+    body: &[HirStmt],
+    after_binding: &[HirStmt],
+    local: usize,
+    require_some_write: bool,
+) -> bool {
     let mut reads = 0;
     visit_exprs(after_binding, &mut |expr| {
         if let HirExprKind::BuiltinCall { name, args } = &expr.kind {
@@ -2085,19 +2123,23 @@ fn scalar_option_local_is_private(body: &[HirStmt], after_binding: &[HirStmt], l
             }
         }
     });
-    let mut writes = 0;
+    let mut some_writes = 0;
+    let mut none_writes = 0;
     visit_lists(after_binding, &mut |list| {
         for stmt in list {
             if let HirStmt::Assign { target, value } = stmt {
-                if matches!(target.kind, HirExprKind::Local(i) if i == local)
-                    && (is_direct_scalar_some(value) || matches!(value.kind, HirExprKind::Nil))
-                {
-                    writes += 1;
+                if matches!(target.kind, HirExprKind::Local(i) if i == local) {
+                    if is_direct_scalar_some(value) {
+                        some_writes += 1;
+                    } else if is_direct_scalar_none(value) {
+                        none_writes += 1;
+                    }
                 }
             }
         }
     });
-    body.iter().map(|stmt| count_mentions_stmt(stmt, local)).sum::<usize>() == reads + writes + 1
+    let total_mentions: usize = body.iter().map(|stmt| count_mentions_stmt(stmt, local)).sum();
+    total_mentions == reads + some_writes + none_writes + 1 && (!require_some_write || some_writes > 0)
 }
 
 /// True when the module defines a BODY for one of [`VARIANT_TESTS`].

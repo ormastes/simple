@@ -15536,6 +15536,7 @@ int64_t rt_option_release_local(int64_t value) {
     RtCoreEnum* e = rt_core_as_enum(value);
     if (!e || e->enum_id != 1 || !(e->discriminant == 0 || e->discriminant == RT_DISC_SOME)) return 0;
     if (__atomic_load_n(&e->reserved2, __ATOMIC_RELAXED) & RT_ENUM_FLAG_RAW_F64_PAYLOAD) {
+        if (core_rc_is_rooted(e)) return 0;
         if (!rt_core_unregister_immortal_ptr(e)) return 0;
         free(e);
         return 1;
