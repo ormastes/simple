@@ -92,6 +92,26 @@ unsafe fn with_fd<T>(_fd: i64, default: T, _f: impl FnOnce(&mut File) -> T) -> T
     default
 }
 
+/// Contract violations RAISE (owner decision 2026-12-09): a bad open mode, a
+/// negative fd, a bad seek whence, a negative SEEK_SET offset or a negative
+/// read size is a caller bug, not an OS failure. The seed interpreter
+/// (`interpreter_extern/io_file.rs`), the self-hosted interpreter
+/// (`interpreter_run_abi.spl`) and the C runtime (`runtime_native.c`) raise
+/// with the texts used below; like `rt_panic` this reports `panic: <text>` and
+/// exits 1. Genuine OS failures keep their -1 / NIL / false results. Bug:
+/// rust_hosted_runtime_io_file_contract_sentinel_vs_raise_2026-12-15.
+fn contract_raise(message: &str) -> ! {
+    eprintln!("panic: {message}");
+    crate::sandbox_exit::before_fatal();
+    std::process::exit(1);
+}
+
+fn require_fd(fd: i64, symbol: &str) {
+    if fd < 0 {
+        contract_raise(&format!("{symbol}: argument 0 must be a valid file descriptor"));
+    }
+}
+
 unsafe fn path_from_raw<'a>(ptr: *const u8, len: u64) -> Option<&'a str> {
     if ptr.is_null() {
         return None;
@@ -151,7 +171,7 @@ pub unsafe extern "C" fn rt_io_file_open(path_ptr: *const u8, path_len: u64, mod
         3 => {
             opts.append(true).create(true);
         }
-        _ => return -1,
+        _ => contract_raise(&format!("rt_io_file_open: invalid mode {mode}")),
     }
 
     match opts.open(path) {
@@ -168,9 +188,10 @@ pub unsafe extern "C" fn rt_io_file_open(path_ptr: *const u8, path_len: u64, mod
 /// Read up to `size` bytes from `fd`. Returns a `[u8]`, empty at EOF.
 #[no_mangle]
 pub unsafe extern "C" fn rt_io_file_read(fd: i64, size: i64) -> RuntimeValue {
+    require_fd(fd, "rt_io_file_read");
     let size = match usize::try_from(size) {
         Ok(size) => size,
-        Err(_) => return RuntimeValue::NIL,
+        Err(_) => contract_raise(&format!("rt_io_file_read: size must be non-negative, got {size}")),
     };
     with_fd(fd, RuntimeValue::NIL, |file| {
         let mut buf = Vec::new();
@@ -191,6 +212,7 @@ pub unsafe extern "C" fn rt_io_file_read(fd: i64, size: i64) -> RuntimeValue {
 /// Read from the current position to EOF. Returns a `[u8]`.
 #[no_mangle]
 pub unsafe extern "C" fn rt_io_file_read_all(fd: i64) -> RuntimeValue {
+    require_fd(fd, "rt_io_file_read_all");
     with_fd(fd, RuntimeValue::NIL, |file| {
         let mut buf = Vec::new();
         match file.read_to_end(&mut buf) {
@@ -270,16 +292,17 @@ pub unsafe extern "C" fn rt_io_file_write_all(fd: i64, data_ptr: *const u8, data
 /// Returns the new absolute position, or `-1` on error.
 #[no_mangle]
 pub unsafe extern "C" fn rt_io_file_seek(fd: i64, offset: i64, whence: i64) -> i64 {
+    require_fd(fd, "rt_io_file_seek");
     let pos = match whence {
         0 => {
             if offset < 0 {
-                return -1;
+                contract_raise("rt_io_file_seek: negative SEEK_SET offset");
             }
             SeekFrom::Start(offset as u64)
         }
         1 => SeekFrom::Current(offset),
         2 => SeekFrom::End(offset),
-        _ => return -1,
+        _ => contract_raise(&format!("rt_io_file_seek: invalid whence {whence}")),
     };
     with_fd(fd, -1i64, |file| match file.seek(pos) {
         Ok(p) => p as i64,
@@ -296,11 +319,9 @@ pub unsafe extern "C" fn rt_io_file_flush(fd: i64) -> bool {
 /// Close `fd`. Unlike the helpers above this genuinely drops the handle.
 #[no_mangle]
 pub unsafe extern "C" fn rt_io_file_close(fd: i64) -> bool {
+    require_fd(fd, "rt_io_file_close");
     #[cfg(unix)]
     {
-        if fd < 0 {
-            return false;
-        }
         let file = File::from_raw_fd(fd as i32);
         // Surface a write-back error rather than losing it in the drop. EINVAL
         // means the descriptor cannot be synchronized (procfs, sysfs, pipes):
@@ -566,5 +587,92 @@ mod tests {
             assert!(rt_io_file_delete(path.as_ptr(), path.len() as u64));
             assert!(!rt_io_file_exists(path.as_ptr(), path.len() as u64));
         }
+    }
+
+    // Contract violations RAISE (owner decision 2026-12-09) with the texts the
+    // seed interpreter, the self-hosted interpreter and the C runtime use:
+    // `panic: <text>` on stderr, exit 1. Bug:
+    // rust_hosted_runtime_io_file_contract_sentinel_vs_raise_2026-12-15.
+    const CONTRACT_CASES: &[(&str, &str)] = &[
+        ("open_mode", "rt_io_file_open: invalid mode 9"),
+        ("read_fd", "rt_io_file_read: argument 0 must be a valid file descriptor"),
+        ("read_size", "rt_io_file_read: size must be non-negative, got -1"),
+        (
+            "read_all_fd",
+            "rt_io_file_read_all: argument 0 must be a valid file descriptor",
+        ),
+        (
+            "read_all_binary_fd",
+            "rt_io_file_read_all: argument 0 must be a valid file descriptor",
+        ),
+        ("seek_fd", "rt_io_file_seek: argument 0 must be a valid file descriptor"),
+        ("seek_offset", "rt_io_file_seek: negative SEEK_SET offset"),
+        ("seek_whence", "rt_io_file_seek: invalid whence 7"),
+        (
+            "close_fd",
+            "rt_io_file_close: argument 0 must be a valid file descriptor",
+        ),
+    ];
+
+    #[test]
+    fn contract_violations_raise_like_the_c_runtime() {
+        let exe = std::env::current_exe().expect("test binary");
+        for (case, text) in CONTRACT_CASES {
+            let output = std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "value::sffi::file_io::io_file::tests::contract_child",
+                    "--nocapture",
+                ])
+                .env("SIMPLE_IO_FILE_CONTRACT_CASE", case)
+                .output()
+                .expect("spawn contract child");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "case {case}: stderr={stderr}");
+            assert!(
+                stderr.contains(&format!("panic: {text}\n")),
+                "case {case}: expected `panic: {text}`, stderr={stderr}"
+            );
+        }
+    }
+
+    #[test]
+    fn contract_child() {
+        let Ok(case) = std::env::var("SIMPLE_IO_FILE_CONTRACT_CASE") else {
+            return;
+        };
+        unsafe {
+            match case.as_str() {
+                "open_mode" => {
+                    rt_io_file_open(b"/nonexistent".as_ptr(), 12, 9);
+                }
+                "read_fd" => {
+                    rt_io_file_read(-1, 4);
+                }
+                "read_size" => {
+                    rt_io_file_read(0, -1);
+                }
+                "read_all_fd" => {
+                    rt_io_file_read_all(-1);
+                }
+                "read_all_binary_fd" => {
+                    rt_io_file_read_all_binary(-1);
+                }
+                "seek_fd" => {
+                    rt_io_file_seek(-1, 0, 0);
+                }
+                "seek_offset" => {
+                    rt_io_file_seek(0, -1, 0);
+                }
+                "seek_whence" => {
+                    rt_io_file_seek(0, 0, 7);
+                }
+                "close_fd" => {
+                    rt_io_file_close(-1);
+                }
+                _ => panic!("unexpected contract case"),
+            }
+        }
+        panic!("contract violation `{case}` returned a sentinel instead of raising");
     }
 }
