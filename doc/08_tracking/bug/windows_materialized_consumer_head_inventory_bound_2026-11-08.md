@@ -36,3 +36,7 @@ regression log is `D:/dev/materialized-consumer-bounds-20261108-validation.txt`.
 Removal check: a newly frozen source including the reviewed repair must pass
 the canonical native materialized consumer and reach the actual MSVC seed
 compiler invocation. A passing focused fixture alone does not close this bug.
+
+## Verification
+
+Verification: `sh scripts/check/check-materialized-consumer-output-bounds-windows.shs` (pure .shs; supersedes `check-materialized-consumer-output-bounds-windows.ps1`, which stays only because sealed bug-DB rows still cite it). It extracts the production C# consumer from `scripts/check/lib/bootstrap-stage3/authority.shs`, compiles it with .NET Framework `csc.exe` and runs the four real-subprocess fixtures (valid >16MiB inventory, ordinary 16MiB bound, 64MiB tree bound, real exit 42). ERROR (not PASS) off Windows. Self-test (also proves a 16MiB tree bound is caught): `sh scripts/check/check-materialized-consumer-output-bounds-windows.shs --selftest`.

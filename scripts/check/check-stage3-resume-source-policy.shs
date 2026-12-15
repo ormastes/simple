@@ -1,0 +1,66 @@
+#!/bin/sh
+# Verification for BUG-STAGE3-RESUME-SOURCE-POLICY-20261011: the Stage 3 resume
+# path must carry the authenticated ordered --source roots and --entry-closure
+# policy from the Stage 2 argv into the Stage 3 worker branches.
+# Fails on the bug (helper drops sources/closure, or the resume script stops
+# forwarding the policy); passes once the transfer is in place.
+# Usage: sh scripts/check/check-stage3-resume-source-policy.shs [--root DIR] | --selftest
+# Verdict (last stdout line): PASS|FAIL|ERROR; exit 0|1|2.
+set -u
+here=$(cd "$(dirname "$0")" && pwd)
+default_root=$(cd "$here/../.." && pwd)
+
+verdict() { printf '%s\n' "$1"; exit "$2"; }
+
+scan() {
+  root=$1
+  helper="$root/scripts/bootstrap/lib/stage3-source-policy.shs"
+  resume="$root/scripts/bootstrap/resume-stage3-from-admitted.sh"
+  [ -f "$helper" ] || verdict "ERROR - nothing was checked (missing $helper)" 2
+  [ -f "$resume" ] || verdict "ERROR - nothing was checked (missing $resume)" 2
+  checked=0 bad=''
+  # shellcheck disable=SC1090
+  . "$helper"
+  out=$(bootstrap_stage3_source_policy stage2 native-build --source rootA --source rootB --entry-closure --threads 4 src/app/cli/main.spl) || bad="$bad helper-rc"
+  want=$(printf '%s\n' --source rootA --source rootB --entry-closure)
+  checked=$((checked + 1))
+  [ "$out" = "$want" ] || bad="$bad ordered-roots-and-closure-transfer"
+  out=$(bootstrap_stage3_source_policy stage2 native-build --source rootA) || bad="$bad helper-rc2"
+  checked=$((checked + 1))
+  [ "$out" = "$(printf '%s\n' --source rootA)" ] || bad="$bad no-closure-stays-all-objects"
+  for case_args in "stage2 native-build" "stage2 native-build --entry-closure" "stage2 native-build --source rootA --entry-closure --entry-closure" "stage2 native-build --source rootA --bogus" "stage2 native-build --source -x"; do
+    checked=$((checked + 1))
+    # shellcheck disable=SC2086
+    if bootstrap_stage3_source_policy $case_args >/dev/null 2>&1; then bad="$bad accepted:[$case_args]"; fi
+  done
+  checked=$((checked + 1))
+  grep -q 'stage3-source-policy.shs' "$resume" || bad="$bad resume-does-not-source-helper"
+  checked=$((checked + 1))
+  n=$(grep -c -e '--stage3-source-policy-v1' "$resume")
+  [ "$n" -ge 4 ] || bad="$bad worker-branches-forwarding($n<4)"
+  if [ -n "$bad" ]; then
+    verdict "FAIL - $checked invariant(s) checked, violated:$bad" 1
+  fi
+  verdict "PASS - $checked invariant(s) checked, source/closure policy transferred in all worker branches" 0
+}
+
+if [ "${1:-}" = "--selftest" ]; then
+  tmp=$(mktemp -d) || verdict "ERROR - mktemp failed" 2
+  trap 'rm -rf "$tmp"' EXIT
+  mk() { mkdir -p "$1/scripts/bootstrap/lib"; cp "$default_root/scripts/bootstrap/lib/stage3-source-policy.shs" "$1/scripts/bootstrap/lib/"; cp "$default_root/scripts/bootstrap/resume-stage3-from-admitted.sh" "$1/scripts/bootstrap/"; }
+  mk "$tmp/good"
+  r=$(sh "$0" --root "$tmp/good" | tail -1); case "$r" in PASS*) ;; *) verdict "FAIL - selftest good fixture: $r" 1 ;; esac
+  mk "$tmp/nosrc"   # bug shape 1: helper drops --source
+  grep -v -e 'printf.*--source "$2"' "$tmp/nosrc/scripts/bootstrap/lib/stage3-source-policy.shs" > "$tmp/x" && mv "$tmp/x" "$tmp/nosrc/scripts/bootstrap/lib/stage3-source-policy.shs"
+  r=$(sh "$0" --root "$tmp/nosrc" | tail -1); case "$r" in FAIL*) ;; *) verdict "FAIL - selftest did not catch dropped sources: $r" 1 ;; esac
+  mk "$tmp/noclosure"   # bug shape 2: helper drops --entry-closure
+  grep -v -e 'printf.*--entry-closure' "$tmp/noclosure/scripts/bootstrap/lib/stage3-source-policy.shs" > "$tmp/x" && mv "$tmp/x" "$tmp/noclosure/scripts/bootstrap/lib/stage3-source-policy.shs"
+  r=$(sh "$0" --root "$tmp/noclosure" | tail -1); case "$r" in FAIL*) ;; *) verdict "FAIL - selftest did not catch dropped closure: $r" 1 ;; esac
+  mk "$tmp/nofwd"       # bug shape 3: resume stops forwarding to workers
+  sed 's/--stage3-source-policy-v1/--dropped/g' "$tmp/nofwd/scripts/bootstrap/resume-stage3-from-admitted.sh" > "$tmp/x" && mv "$tmp/x" "$tmp/nofwd/scripts/bootstrap/resume-stage3-from-admitted.sh"
+  r=$(sh "$0" --root "$tmp/nofwd" | tail -1); case "$r" in FAIL*) ;; *) verdict "FAIL - selftest did not catch dropped forwarding: $r" 1 ;; esac
+  verdict "PASS - 4 selftest fixture(s) checked" 0
+fi
+root=$default_root
+[ "${1:-}" = "--root" ] && [ -n "${2:-}" ] && root=$2
+scan "$root"
