@@ -3,7 +3,7 @@
 - **Severity:** P2 (a 6 GiB Stage 3 dies before compiling anything)
 - **Found:** 2026-12-15, Stage 3 resume of lane `work/free-me-copyback-20261215`
 - **Component:** `scripts/resource/process-tree-rss-watchdog.pl:726` (`install_session_helper`)
-- **Status:** open
+- **Status:** closed (2026-12-15, `work/followup-small-fixes-20261215`)
 
 ## Reproduction
 
@@ -41,3 +41,13 @@ Default the helper compiler to clang with `-fuse-ld=lld` (or the pinned LLVM too
 authority changed since admission". What works: `CC` = the admitted clang path
 (`/home/yoon/dev/llvm/install/bin/clang`) plus `CCC_OVERRIDE_OPTIONS=+-fuse-ld=lld`, which
 links under `ulimit -v 6291456` and leaves the authority unchanged.
+
+## Resolution (2026-12-15)
+
+The POSIX helper is compiled by `$CC` or `clang` (the same `${CC:-clang}` the Stage 3
+tool authority resolves, so the authority is unchanged), a non-clang identity is
+refused, and ELF hosts link with `-fuse-ld=lld`. Under `ulimit -v 6291456` the
+release watchdog fails (`mold: cannot reserve 8589934592 bytes`, exit 89); the
+fixed one completes (3/3). `scripts/bootstrap/tests/posix-session-helper-compiler-test.pl`
+11/11, including a link under `systemd-run --user --scope -p MemoryMax=6G`. Guard
+start: 0.53-0.67 s (gcc + mold) -> 0.37-0.39 s (clang + lld).
