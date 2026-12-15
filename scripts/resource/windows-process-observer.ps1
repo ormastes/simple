@@ -12,7 +12,7 @@ $script:OwnerAbsentExitCode = 3
 
 # GetProcessById throws ArgumentException ("Process with an Id of N is not
 # running.") for an absent PID; PowerShell wraps it in MethodInvocationException.
-# Only that exact case is owner-absent; any other exception propagates unchanged.
+# Only that case is owner-absent; any other exception propagates unchanged.
 function Open-BootstrapNativeProcess {
     param([int]$NativeProcessId)
     try {
@@ -21,6 +21,14 @@ function Open-BootstrapNativeProcess {
         $inner = $_.Exception
         while ($null -ne $inner.InnerException) { $inner = $inner.InnerException }
         if ($inner -is [ArgumentException]) {
+            # A dead owner whose descendants still run has not released the
+            # output directory. Native ParentProcessId survives parent exit, so
+            # any live child keeps the claim unknown; a failed query throws
+            # (fail closed, generic exit 1).
+            $orphans = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$NativeProcessId" -OperationTimeoutSec 5)
+            if ($orphans.Count -gt 0) {
+                throw "native owner $NativeProcessId not running but $($orphans.Count) child process(es) remain"
+            }
             $absent = [InvalidOperationException]::new("native process not running: $NativeProcessId")
             $absent.Data['BootstrapOwnerAbsent'] = $true
             throw $absent

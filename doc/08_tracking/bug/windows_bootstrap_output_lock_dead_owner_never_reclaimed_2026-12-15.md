@@ -20,4 +20,6 @@
   invalid PID not, exit codes 3/0) and `scripts/bootstrap/tests/portable-lock-stale-owner-test.shs`
   (exited native owner now `dead` and reclaimed; previously asserted `unknown`/held,
   which encoded this bug). Both fail without the fix.
+- Orphan guard (Fable review): owner-absent is refused (exit 1, lock stays unknown) while any
+  process still has ParentProcessId == owner PID. A handle-held exited owner stays unknown.
 - Verification pending: a real phase2 run over a stale lock.
