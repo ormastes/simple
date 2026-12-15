@@ -24,12 +24,12 @@ use compiler.frontend.parser_types.{ParserModule}
 use compiler.hir.hir_lowering.types.{hirlowering_for_module}
 use compiler.hir.hir_lowering.items.*
 use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
-use compiler.hir.hir_types.{HirModule}
+use compiler.hir.hir_types.{HirModule, HirFunction, SymbolId}
 use compiler.mir.mir.*
 use compiler.mir._MirLowering.provider_metadata.{mir_provider_session_reuse_reason_v1,
     MIR_PROVIDER_SESSION_HIT_V1, MIR_PROVIDER_SESSION_REBUILD_EMPTY_KEY_V1,
     MIR_PROVIDER_SESSION_REBUILD_KEY_CHANGED_V1, MIR_PROVIDER_SESSION_REBUILD_COUNT_CHANGED_V1,
-    MIR_PROVIDER_SESSION_REBUILD_NAMES_CHANGED_V1}
+    MIR_PROVIDER_SESSION_REBUILD_NAMES_CHANGED_V1, mir_provider_function_name}
 
 fn prc_providers() -> [HirModule]:
     val log = Logger(level: 0)
@@ -44,6 +44,30 @@ fn prc_providers() -> [HirModule]:
     var a_lowering = hirlowering_for_module("prc/a.spl", surfaces)
     var b_lowering = hirlowering_for_module("prc/b.spl", surfaces)
     [a_lowering.lower_module(modules["prc.a"]), b_lowering.lower_module(modules["prc.b"])]
+
+# Two providers that each pass the link gate (a struct) and own a function,
+# so each would carry a non-empty link table if built.
+fn prc_typed_providers() -> [HirModule]:
+    val log = Logger(level: 0)
+    val c_src = "pub struct Cell:\n    v: i64\n\npub fn cell_one() -> i64:\n    1\n"
+    val d_src = "pub struct Disk:\n    v: i64\n\npub fn disk_two() -> i64:\n    2\n"
+    var modules: Dict<text, ParserModule> = {}
+    modules["prc.c"] = parse_full_frontend(c_src, "prc/c.spl", "prc.c", log)
+    modules["prc.d"] = parse_full_frontend(d_src, "prc/d.spl", "prc.d", log)
+    val sources = [SourceFile(path: "prc/c.spl", content: c_src, module_name: "prc.c"),
+        SourceFile(path: "prc/d.spl", content: d_src, module_name: "prc.d")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var c_lowering = hirlowering_for_module("prc/c.spl", surfaces)
+    var d_lowering = hirlowering_for_module("prc/d.spl", surfaces)
+    [c_lowering.lower_module(modules["prc.c"]), d_lowering.lower_module(modules["prc.d"])]
+
+fn prc_expected_links(provider: HirModule) -> Dict<i64, text>:
+    var expected: Dict<i64, text> = {}
+    val keys: [SymbolId] = provider.functions.keys()
+    for key in keys:
+        val func: HirFunction = provider.functions[key]
+        expected[func.symbol.id] = mir_provider_function_name(provider.name, provider.symbols, func)
+    expected
 
 describe "MIR provider session rebuild accounting":
     it "classifies every reuse decision with a named reason":
@@ -74,3 +98,30 @@ describe "MIR provider session rebuild accounting":
         expect(lowering.provider_session_build_count).to_equal(2)
         expect(lowering.provider_session_hit_count).to_equal(0)
         expect(lowering.provider_session_last_reason).to_equal(MIR_PROVIDER_SESSION_REBUILD_EMPTY_KEY_V1)
+
+    it "builds a provider link table only when that provider is requested":
+        val providers = prc_typed_providers()
+        var lowering = MirLowering.new(providers[0].symbols)
+        lowering.provider_session_requested_key = mir_provider_session_content_key_v1(providers)
+        lowering.ensure_provider_session_v1(providers)
+        step("The session index materializes no link table up front")
+        expect(lowering.provider_session_links_ready.len()).to_equal(2)
+        expect(lowering.provider_session_links_ready[0]).to_equal(true)
+        expect(lowering.provider_session_links_ready[1]).to_equal(true)
+        expect(lowering.provider_links_demand_cache.len()).to_equal(0)
+        step("Requesting provider 1 builds exactly its table, with the eager entries")
+        val expected = prc_expected_links(providers[1])
+        expect(expected.len() > 0).to_equal(true)
+        val links = lowering.provider_links_for_v1(1, providers[1])
+        expect(links.len()).to_equal(expected.len())
+        for raw_id in expected.keys():
+            val id: i64 = raw_id
+            expect(links.has(id)).to_equal(true)
+            expect(links[id]).to_equal(expected[id])
+        expect(lowering.provider_links_demand_cache.len()).to_equal(1)
+        expect(lowering.provider_links_demand_cache.has(0)).to_equal(false)
+        step("A repeat request reuses the table; the unrequested provider stays unbuilt")
+        val again = lowering.provider_links_for_v1(1, providers[1])
+        expect(again.len()).to_equal(expected.len())
+        expect(lowering.provider_links_demand_cache.len()).to_equal(1)
+        expect(lowering.provider_links_demand_cache.has(0)).to_equal(false)
