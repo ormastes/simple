@@ -130,3 +130,23 @@ the error unwinds every caller, so no Simple code can read the grown array.
 `test/01_unit/compiler/backend/interpreter_transfer_err_exit_spec.spl` pins
 this behaviour: the error leaves the caller and its caller, and a normal exit
 copies the grown array out. A future catch/defer construct must revisit this.
+
+## Gate at release e4d64318165 (2026-12-15)
+
+Lane Stage 2 ea8161b7 (dfbdbaa41fd) against a release-only Stage 2 at the same
+base (2afb6e20). Each probe ran 60k calls, six times, alternating which binary
+ran first; the table gives medians, with the spread in brackets.
+
+| probe | lane (s) | control (s) | time | RSS per call, warm 10k to 80k (lane / control) |
+|---|---|---|---|---|
+| B array arg, callee reads len | 12.70 [11.77-13.70] | 12.28 [11.58-12.87] | +3.4% | 41.09 / 40.96 KB |
+| C `mut i64` | 12.84 [12.47-13.38] | 12.51 [12.02-13.18] | +2.6% | 42.67 / 42.13 |
+| D `mut [i64]`, no write | 11.15 [10.84-12.53] | 10.67 [10.46-12.02] | +4.5% | 41.02 / 40.27 |
+| F array arg, non-mut | 9.69 [9.53-11.10] | 9.38 [9.18-10.21] | +3.4% | 40.72 / 39.88 |
+| K two plain args | 9.42 [9.20-10.69] | 9.41 [8.96-10.12] | +0.1% | 40.88 / 39.97 |
+| G one scalar arg | 8.40 [8.14-9.39] | 7.96 [7.82-9.98] | +5.5% | 24.91 / 24.41 |
+
+B was +16% in a single control-first run on 23dd474. The fix
+(`4fe8d3c`/`372ad907210`) keeps HirExpr arguments off the per-call path: Stage 2
+deep-copies an aggregate argument on entry to any callee that is not a
+read-only leaf.
