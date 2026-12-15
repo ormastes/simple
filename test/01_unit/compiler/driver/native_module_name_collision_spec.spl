@@ -1,0 +1,56 @@
+use std.spec.*
+use compiler.common.driver_source_file.{SourceFile}
+use compiler.driver.driver_source_loading.{_driver_collect_sources, _driver_module_name_collision, _driver_module_name_from_path, _driver_resolve_entry_import}
+
+# Bug: doc/08_tracking/bug/native_module_name_collision_app_package_registry_auth_2026-12-16.md
+#
+# A dotted directory (`pkg.registry/`) and the equivalent nested directory
+# (`pkg/registry/`) derive ONE logical module name per leaf. That is the
+# import spelling (`use pkg.registry.auth`), so the two files are one module
+# to every resolver. The native-build collision check must keep refusing the
+# pair: renaming one side only hides which file an import binds to.
+
+fn _fixture_source(path: text) -> SourceFile:
+    SourceFile(path: path, content: "", module_name: _driver_module_name_from_path(path))
+
+describe "native module name collision":
+    it "derives one logical name for a dotted directory and its nested twin":
+        expect(_driver_module_name_from_path("src/fx/pkg/registry/auth.spl")).to_equal("fx.pkg.registry.auth")
+        expect(_driver_module_name_from_path("src/fx/pkg.registry/auth.spl")).to_equal("fx.pkg.registry.auth")
+
+    it "keeps non-colliding module names unchanged":
+        expect(_driver_module_name_from_path("src/app/package.registry/verify.spl")).to_equal("app.package.registry.verify")
+        expect(_driver_module_name_from_path("src/app/ui.web/html.spl")).to_equal("app.ui.web.html")
+        expect(_driver_module_name_from_path("src/compiler/80.driver/driver_source_loading.spl")).to_equal("compiler.driver.driver_source_loading")
+
+    it "refuses two physical files that share one logical module name":
+        val sources = [
+            _fixture_source("src/fx/pkg/registry/auth.spl"),
+            _fixture_source("src/fx/pkg.registry/auth.spl")]
+        val message = _driver_module_name_collision(sources)
+        expect(message.contains("native module name collision after path sanitization")).to_equal(true)
+        expect(message.contains("fx.pkg.registry.auth")).to_equal(true)
+
+    it "accepts distinct leaves under the same dotted package":
+        val sources = [
+            _fixture_source("src/fx/pkg.registry/auth.spl"),
+            _fixture_source("src/fx/pkg.registry/verify.spl")]
+        expect(_driver_module_name_collision(sources)).to_equal("")
+
+    it "binds every app.package.registry leaf into one physical directory":
+        # RED until the duplicated tree is merged into one owner (bug record):
+        # the resolver probes `package/registry/<leaf>` first, so `auth` binds
+        # the nested tree while `verify` (dotted tree only) binds the other.
+        val auth = _driver_resolve_entry_import("app.package.registry.auth", "src/app/yank")
+        val verify = _driver_resolve_entry_import("app.package.registry.verify", "src/app/yank")
+        expect(auth.replace("/auth.spl", "")).to_equal(verify.replace("/verify.spl", ""))
+
+    it "has one physical owner for every app.package.registry module":
+        # RED until the duplicated tree is merged into one owner (bug record).
+        var sources: [SourceFile] = []
+        for s in _driver_collect_sources("src/app/package.registry"):
+            sources.push(s)
+        for s in _driver_collect_sources("src/app/package/registry"):
+            sources.push(s)
+        expect(sources.len() > 0).to_equal(true)
+        expect(_driver_module_name_collision(sources)).to_equal("")
