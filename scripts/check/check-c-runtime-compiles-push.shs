@@ -232,22 +232,38 @@ compile_one() {
     # fallback. Check their actual target branches, without a host sysroot.
     case "${_file#"$_root/$CFG_SCAN_DIR/"}" in
         providers/vector/bitmap_neon.c|providers/vector/http_neon.c)
-            "$TARGET_CLANG" --target=aarch64-none-elf -ffreestanding -fsyntax-only "$_file" >"$_diag" 2>&1 || return 1
+            "$TARGET_CLANG" --target=aarch64-none-elf -ffreestanding -fsyntax-only "$_file" >"$_diag" 2>&1 ||
+                { classify_failure "$_root" "$_diag"; return $?; }
             return 0 ;;
         providers/vector/bitmap_rvv.c|providers/vector/http_rvv.c)
-            "$TARGET_CLANG" --target=riscv64-none-elf -march=rv64gcv -ffreestanding -fsyntax-only "$_file" >"$_diag" 2>&1 || return 1
+            # riscv_vector.h is generated into clang's resource dir only when
+            # clang is built with the RISC-V target; without it this is an
+            # unavailable external header (SKIP), never a pass.
+            "$TARGET_CLANG" --target=riscv64-none-elf -march=rv64gcv -ffreestanding -fsyntax-only "$_file" >"$_diag" 2>&1 ||
+                { classify_failure "$_root" "$_diag"; return $?; }
+            return 0 ;;
+        test/simd_x86_qemu_freestanding_test.c)
+            # x86-64 Linux freestanding oracle (syscall asm with x86 register
+            # constraints). Flags kept aligned with the main-object compile in
+            # test/02_integration/runtime/simd_x86_qemu_parity_spec.spl.
+            "$TARGET_CLANG" --target=x86_64-linux-gnu -ffreestanding -std=c11 -march=x86-64 -Wall -Wextra -Werror \
+                -DSIMPLE_SIMD_ENGINE2D_FREESTANDING -fsyntax-only "$_file" >"$_diag" 2>&1 ||
+                { classify_failure "$_root" "$_diag"; return $?; }
             return 0 ;;
         test/rt_freestanding_utf8_raw_index_qemu_probe.c)
             # Keep architecture-specific ABI switches aligned with
             # check-freestanding-utf8-raw-index-qemu.shs.
             set -- -ffreestanding -fsyntax-only "$_file"
             "$TARGET_CLANG" "$@" --target=armv7-none-eabi -mcpu=cortex-a15 -marm \
-                '-DPROBE_LANE_NAME="arm32-baremetal-stubs"' -DPROBE_ARRAY_NEW_TAGGED -DPROBE_SLICE_3ARG >"$_diag" 2>&1 || return 1
+                '-DPROBE_LANE_NAME="arm32-baremetal-stubs"' -DPROBE_ARRAY_NEW_TAGGED -DPROBE_SLICE_3ARG >"$_diag" 2>&1 ||
+                { classify_failure "$_root" "$_diag"; return $?; }
             set -- "$@" -DPROBE_HAS_ARRAY_SET_TEXT -DPROBE_HAS_BYTE_ARRAY_NEW_LEN
             "$TARGET_CLANG" "$@" --target=aarch64-none-elf \
-                '-DPROBE_LANE_NAME="aarch64-freestanding-runtime"' >"$_diag" 2>&1 || return 1
+                '-DPROBE_LANE_NAME="aarch64-freestanding-runtime"' >"$_diag" 2>&1 ||
+                { classify_failure "$_root" "$_diag"; return $?; }
             "$TARGET_CLANG" "$@" --target=riscv64-none-elf -march=rv64gc -mabi=lp64d \
-                '-DPROBE_LANE_NAME="riscv64-freestanding-runtime"' -DPROBE_PUSH_RETURNS_I64_BOOL >"$_diag" 2>&1 || return 1
+                '-DPROBE_LANE_NAME="riscv64-freestanding-runtime"' -DPROBE_PUSH_RETURNS_I64_BOOL >"$_diag" 2>&1 ||
+                { classify_failure "$_root" "$_diag"; return $?; }
             return 0 ;;
     esac
 
@@ -269,6 +285,17 @@ compile_one() {
     if [ "$_rc" -eq 0 ]; then
         return 0
     fi
+    classify_failure "$_root" "$_diag"
+}
+
+# ---------------------------------------------------------------------------
+# classify_failure <root> <diagfile> -- for a compile that already failed.
+# Returns: 1 = FAIL, 2 = SKIP (external dependency unavailable)
+# Shared by the host route and every target-specific arm, so a cross-target
+# compile is held to exactly the same SKIP rule as a host compile.
+# ---------------------------------------------------------------------------
+classify_failure() {
+    _root="$1"; _diag="$2"
 
     # Distinguish "needs an SDK we do not have" from "the code is wrong".
     # A missing header is a SKIP only when EVERY error line is a
@@ -398,6 +425,23 @@ selftest() {
 
     printf 'int spl_fx5(void) { return ; ; ) }\n' >"$_fx/src/runtime/fx_syntax.c"
     _expect fixture6_syntax_error 1 "$_fx/src/runtime/fx_syntax.c"
+
+    # Target-specific arms. A cross-target compile whose only error is a
+    # compiler-shipped header this toolchain lacks (riscv_vector.h on a clang
+    # built without the RISC-V target) is an unavailable external dependency,
+    # exactly like fixture 4 -- SKIP, never PASS. A real error under the
+    # file's own target must still FAIL. The x86 freestanding oracle carries
+    # x86 register constraints and must compile for x86_64 on every host.
+    mkdir -p "$_fx/src/runtime/providers/vector" "$_fx/src/runtime/test"
+    printf '#include <definitely_not_a_real_sdk_header.h>\nint spl_fx_rvv(void){return 0;}\n' \
+        >"$_fx/src/runtime/providers/vector/bitmap_rvv.c"
+    _expect fixture6a_target_arm_external_dep_skip 2 "$_fx/src/runtime/providers/vector/bitmap_rvv.c"
+    printf 'int spl_fx_rvv2(void){return rt_fx_undeclared_rvv();}\n' \
+        >"$_fx/src/runtime/providers/vector/http_rvv.c"
+    _expect fixture6b_target_arm_real_error_fails 1 "$_fx/src/runtime/providers/vector/http_rvv.c"
+    printf 'long spl_fx_x86(long v){long r; __asm__ volatile("" : "=a"(r) : "0"(v)); return r;}\n' \
+        >"$_fx/src/runtime/test/simd_x86_qemu_freestanding_test.c"
+    _expect fixture6c_x86_arm_compiles_for_x86 0 "$_fx/src/runtime/test/simd_x86_qemu_freestanding_test.c"
 
     # Non-vacuity: an empty runtime dir must produce zero compiled files, so
     # the caller is forced into ERROR rather than a vacuous PASS.
