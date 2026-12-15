@@ -43,6 +43,7 @@ use compiler.core.ast_stmt.*
 use compiler.core.ast_stmt.{STMT_GPU_LAUNCH, stmt_get_gpu_grid, stmt_get_gpu_block}
 use compiler.core.ast_coverage_inventory.{compiler_coverage_inventory_record_module}
 use compiler.core.capture_write_check.{capture_write_check_module, capture_write_error_line, capture_write_error_col, capture_write_warnings}
+use compiler.core.capture_write_check.{fn_self_store_check_module, fn_self_store_findings, fn_self_store_error_line, fn_self_store_error_col, fn_self_store_level_of}
 use compiler.frontend.core.static_lock_level.{check_lock_level_order, lock_level_error_line, lock_level_error_col}
 use compiler.frontend.core.static_lock_level_metadata.{flat_lock_level_pools_dump, flat_lock_level_pools_restore}
 use compiler.core.types.{type_pools_promote_hir_owners, TYPE_VOID, TYPE_BOOL, TYPE_I64, TYPE_F64, TYPE_TEXT, TYPE_ARRAY_I64, TYPE_ARRAY_TEXT, TYPE_ARRAY_BOOL, TYPE_ARRAY_ANY, TYPE_ANY, TYPE_NIL}
@@ -170,6 +171,11 @@ fn flat_capture_write_level() -> text:
         _fab_capture_write_level_noted = true
         eprint(note)
     "error"
+
+# SIMPLE_FN_SELF_STORE_CHECK=error|warning|off (default warning): a store
+# through `self` in a plain struct `fn` method (core/capture_write_check.spl).
+fn flat_fn_self_store_level() -> text:
+    fn_self_store_level_of(flat_module_env_get("SIMPLE_FN_SELF_STORE_CHECK"))
 
 fn flat_decl_tag_text(idx: i64) -> text:
     val tag = decl_get_tag(idx)
@@ -1851,6 +1857,9 @@ fn _build_module_from_cache_v1(blob: text, packed: SpabViewV1?, source: text, pa
     if blob_usable and flat_capture_write_level() == "error":
         if capture_write_check_module() != "":
             blob_usable = false
+    if blob_usable and flat_fn_self_store_level() == "error":
+        if fn_self_store_check_module() != "":
+            blob_usable = false
     if blob_usable and check_lock_level_order() != "":
         blob_usable = false
     if not blob_usable:
@@ -1985,6 +1994,22 @@ pub fn parse_and_build_module_with_scope_owner(source: text, path: text,
                 parser_error_at(capture_write_line, capture_write_error_col(), capture_write_diagnostic)
             else:
                 parser_error(capture_write_diagnostic)
+    # A store through `self` in a plain struct `fn` method writes a copy the
+    # caller never sees (seed E1052 shape). Staged: warning unless
+    # SIMPLE_FN_SELF_STORE_CHECK=error (todo 1453 flips the default).
+    val fn_self_store_level = flat_fn_self_store_level()
+    if not reference_checked and fn_self_store_level != "off":
+        val fn_self_store_diagnostic = fn_self_store_check_module()
+        if fn_self_store_diagnostic != "":
+            if fn_self_store_level == "error":
+                val fn_self_store_line = fn_self_store_error_line()
+                if fn_self_store_line > 0:
+                    parser_error_at(fn_self_store_line, fn_self_store_error_col(), fn_self_store_diagnostic)
+                else:
+                    parser_error(fn_self_store_diagnostic)
+            else:
+                for fn_self_store_warning in fn_self_store_findings():
+                    eprint("{path}: warning[W-FN-SELF-STORE]: {fn_self_store_warning}")
     val lock_error = check_lock_level_order()
     if lock_error != "":
         parser_error_at(lock_level_error_line(), lock_level_error_col(), lock_error)

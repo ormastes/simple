@@ -1,0 +1,89 @@
+# @req REQ-SSPEC-COMPILER
+# @bug fn_method_self_mutation_lane_divergence_2026-12-14
+"""
+# Plain-`fn` self store check (self-hosted twin of seed E1052 store shape)
+
+A plain `fn` method of a STRUCT receives `self` as a value copy; only a `me`
+method writes back. A store through `self` (`self.f = v`, `self.f[i] = v`,
+`self.a.b += v`) in such a method is the shape seed HIR lowering refuses as
+`SelfMutationInImmutableMethod` (`check_self_mutation_in_fn_method`) when
+types are strict. The self-hosted frontend had no equivalent: the store was
+reported only by the backend interpreter at run time, never on native lanes.
+
+Staged like W-CAPTURE-MUTATION: `SIMPLE_FN_SELF_STORE_CHECK` is
+`warning` by default and `error` refuses the module. Default stays `warning`
+because landed specs still pin plain-fn stores (`seed_me_writeback_followups`,
+`jit_me_writeback_followups`, `core_array_cow` fixture) and the plan's flip
+(todo 1453) is gated. Mutator calls (`self.xs.push(v)`) and class receivers
+are not stores and are not flagged here.
+"""
+use std.spec.*
+use compiler.core.parser.{parse_module_silent}
+use compiler.core.capture_write_check.{fn_self_store_check_module, fn_self_store_findings, fn_self_store_level_of}
+use compiler.core.interpreter.mod.{core_jit_interpret}
+use compiler.core.interpreter.eval.{eval_has_error, eval_get_error}
+use std.nogc_sync_mut.io_runtime.{env_set}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.core.parser.{parser_has_errors, parser_get_errors}
+
+fn findings_of(src: text) -> [text]:
+    parse_module_silent(src, "fn_self_store_probe.spl")
+    fn_self_store_check_module()
+    fn_self_store_findings()
+
+describe "plain fn self store check":
+    it "flags a direct field store in a struct fn method":
+        val f = findings_of("struct P:\n    x: i64\nimpl P:\n    fn set(v: i64):\n        self.x = v\n")
+        expect(f.len()).to_equal(1)
+        expect(f[0]).to_contain("cannot modify self in immutable fn method 'P.set'")
+        expect(f[0]).to_contain("line 5")
+
+    it "flags index, nested and compound stores, including in nested blocks":
+        val f = findings_of("struct In:\n    n: i64\nstruct Q:\n    xs: [i64]\n    inner: In\n    k: i64\n    fn a(v: i64):\n        self.xs[0] = v\n    fn b(v: i64):\n        if v > 0:\n            self.inner.n = v\n    fn c(v: i64):\n        for i in 0..v:\n            self.k += i\n")
+        expect(f.len()).to_equal(3)
+        expect(f[0]).to_contain("'Q.a'")
+        expect(f[1]).to_contain("'Q.b'")
+        expect(f[2]).to_contain("'Q.c'")
+
+    it "does not flag me methods, mutator calls, locals or class receivers":
+        val f = findings_of("struct P:\n    x: i64\n    xs: [i64]\nimpl P:\n    me set(v: i64):\n        self.x = v\n    fn scratch() -> i64:\n        self.xs.push(1)\n        var c = self\n        c.x = 3\n        c.x\nclass C:\n    n: i64\n    fn bump():\n        self.n = 1\n")
+        expect(f.len()).to_equal(0)
+
+    it "returns the first finding as the diagnostic":
+        parse_module_silent("struct P:\n    x: i64\nimpl P:\n    fn set(v: i64):\n        self.x = v\n", "fn_self_store_probe.spl")
+        val err = fn_self_store_check_module()
+        expect(err).to_contain("Use `me` instead of `fn`")
+
+    it "defaults the level to warning and accepts error and off":
+        expect(fn_self_store_level_of("")).to_equal("warning")
+        expect(fn_self_store_level_of("bogus")).to_equal("warning")
+        expect(fn_self_store_level_of("error")).to_equal("error")
+        expect(fn_self_store_level_of("off")).to_equal("off")
+
+val FS_PROBE = "struct P:\n    x: i64\nimpl P:\n    fn set(v: i64):\n        self.x = v\nfn main() -> i64:\n    var p = P(x: 1)\n    p.set(5)\n    p.x\n"
+
+describe "core interpreter wiring":
+    it "refuses the module when SIMPLE_FN_SELF_STORE_CHECK=error":
+        env_set("SIMPLE_FN_SELF_STORE_CHECK", "error")
+        core_jit_interpret(FS_PROBE, "fn_self_store_guest.spl", 999999)
+        env_set("SIMPLE_FN_SELF_STORE_CHECK", "")
+        expect(eval_has_error()).to_equal(true)
+        expect(eval_get_error()).to_contain("cannot modify self in immutable fn method 'P.set'")
+
+    it "runs at the default warning level":
+        env_set("SIMPLE_FN_SELF_STORE_CHECK", "")
+        core_jit_interpret(FS_PROBE, "fn_self_store_guest.spl", 999999)
+        expect(eval_has_error()).to_equal(false)
+
+fn native_first_error(src: text, level: text) -> text:
+    env_set("SIMPLE_FN_SELF_STORE_CHECK", level)
+    val _module = parse_and_build_module(src, "fn_self_store_native_probe.spl")
+    env_set("SIMPLE_FN_SELF_STORE_CHECK", "")
+    if parser_has_errors(): parser_get_errors()[0] else: ""
+
+describe "native flat AST bridge wiring":
+    it "reports the store as a parse error when SIMPLE_FN_SELF_STORE_CHECK=error":
+        expect(native_first_error(FS_PROBE, "error")).to_contain("cannot modify self in immutable fn method 'P.set'")
+
+    it "builds the module at the default warning level":
+        expect(native_first_error(FS_PROBE, "")).to_equal("")

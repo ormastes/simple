@@ -106,3 +106,11 @@ root that is still compiled (or the legacy tree is deleted); the class flip
   The ABI interface digest changes once. Scan: src/compiler class_store 47 -> 0
   (lib 343, os 130 unchanged). Three source-text pins updated for
   `me lower_to_hir_impl`. Native lane unverified: Stage 2 at next rebuild.
+- 2026-12-16 — Self-hosted frontend twin of the E1052 store shape:
+  `fn_self_store_check_module` (`src/compiler/10.frontend/core/capture_write_check.spl`),
+  wired into the native flat AST bridge and the core interpreter, level
+  `SIMPLE_FN_SELF_STORE_CHECK=error|warning|off`, default `warning`. Step 3's
+  self-hosted half is now the one-line default flip in `fn_self_store_level_of`
+  (todo 1453), blocked on the 29 `test/` plain-fn stores the seed/JIT
+  write-back specs and the `core_array_cow` fixture pin. Spec
+  `test/01_unit/compiler/frontend/fn_self_store_check_spec.spl` 1/4 red -> 9/9 green.

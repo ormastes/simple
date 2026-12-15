@@ -7,7 +7,8 @@
 # body against a by-value snapshot, so the write was silently dropped:
 # doc/08_tracking/bug/stage2_closure_capture_write_silently_dropped_2026-10-11.md
 
-use compiler.core.ast.{DECL_FN, DECL_LAZY_VAL, DECL_VAL, DECL_VAR, decl_count, decl_get, expr_get, stmt_get}
+use compiler.core.ast.{DECL_FN, DECL_LAZY_VAL, DECL_STRUCT, DECL_VAL, DECL_VAR, decl_count, decl_get, expr_get, stmt_get}
+use compiler.core.ast.{decl_get_is_async, decl_get_is_value_type}
 use compiler.core.ast.{arm_get_binding, arm_get_body, arm_get_guard, arm_get_pattern, elif_get_body, elif_get_cond, elif_get_else}
 use compiler.core.ast_expr.{EXPR_ARRAY_LIT, EXPR_ASSIGN, EXPR_BINARY, EXPR_BLOCK, EXPR_CALL}
 use compiler.core.ast_expr.{EXPR_COMPOUND_ASSIGN, EXPR_DO_BLOCK, EXPR_FIELD_ACCESS, EXPR_FOR, EXPR_IDENT}
@@ -399,3 +400,177 @@ pub fn capture_write_check_state_install(s: CaptureWriteCheckState):
     cw_warnings = s.cw_warnings
 
 export CaptureWriteCheckState, capture_write_check_state_take, capture_write_check_state_install
+
+# ===== Plain-`fn` self store check =====
+#
+# Self-hosted twin of the seed's E1052 store shape
+# (src/compiler_rust/compiler/src/hir/lower/memory_check.rs
+# check_self_mutation_in_fn_method / is_self_mutation): an assignment or
+# compound assignment whose target is a `.field` / `[index]` chain rooted at
+# `self`, inside a plain `fn` method (static_flag 0, not `me`, not static) of a
+# STRUCT (value type). Such a method receives `self` as a copy, so the store
+# never reaches the caller (doc/07_guide/quick_reference/syntax_quick_reference.md
+# "Every mutating trait method must be `me`"). A bare `self = v` is not a store
+# here, as in the seed. Mutator calls (`self.xs.push(v)`) and class receivers are
+# out of scope (lint W-FN-SELF-MUTATOR / W-FN-SELF-CLASS-STORE). Lambda bodies are
+# not walked. An `impl X` whose struct is declared in another file is skipped.
+# Level: SIMPLE_FN_SELF_STORE_CHECK=error|warning|off, default warning (staged:
+# the flip to error is todo 1453, plan
+# doc/03_plan/language/memory_safety/fn_self_mutation_migration_plan_2026-12-14.md).
+# Bug: doc/08_tracking/bug/fn_method_self_mutation_lane_divergence_2026-12-14.md
+
+var fs_findings: [text] = []
+var fs_first_line: i64 = 0
+var fs_first_col: i64 = 0
+var fs_method: text = ""
+
+# Index of the first "__" (Owner__method mangling), -1 when absent.
+fn fs_owner_sep(name: text) -> i64:
+    var i: i64 = 1
+    val n = name.len()
+    while i + 1 < n:
+        if name[i:i + 2] == "__":
+            return i
+        i = i + 1
+    -1
+
+fn fs_message(method: text, line: i64) -> text:
+    val at = if line > 0: " at line {line}" else: ""
+    "cannot modify self in immutable fn method '" + method + "'" + at + ". Use `me` instead of `fn` to allow self mutation"
+
+fn fs_target_is_self_chain(eid: i64) -> bool:
+    if eid < 0: return false
+    val t: CoreExpr = expr_get(eid)
+    if t.tag != EXPR_FIELD_ACCESS and t.tag != EXPR_INDEX: return false
+    var cur = t.left
+    while cur >= 0:
+        val c: CoreExpr = expr_get(cur)
+        if c.tag == EXPR_IDENT:
+            return c.s_val == "self"
+        if c.tag != EXPR_FIELD_ACCESS and c.tag != EXPR_INDEX:
+            return false
+        cur = c.left
+    false
+
+fn fs_note_assign(target_eid: i64, span_id: i64):
+    if not fs_target_is_self_chain(target_eid): return
+    val sid = if span_id > 0: span_id else: expr_get(target_eid).span_id
+    val line = if sid > 0: span_line(sid) else: 0
+    if fs_findings.len() == 0:
+        fs_first_line = line
+        fs_first_col = if sid > 0: span_col(sid) else: 0
+    fs_findings.push(fs_message(fs_method, line))
+
+fn fs_walk_arms(arm_ids: [i64]):
+    for arm_id in arm_ids:
+        fs_walk_expr(arm_get_guard(arm_id))
+        val arm_body: [i64] = arm_get_body(arm_id)
+        fs_walk_stmts(arm_body)
+
+fn fs_walk_stmts(stmts: [i64]):
+    for sid in stmts:
+        fs_walk_stmt(sid)
+
+fn fs_walk_stmt(sid: i64):
+    if sid < 0: return
+    val s: CoreStmt = stmt_get(sid)
+    val tag = s.tag
+    if tag == STMT_ASSIGN or tag == STMT_COMPOUND_ASSIGN:
+        for veid in s.body:
+            fs_walk_expr(veid)
+        fs_note_assign(s.expr_idx, s.span_id)
+        return
+    if tag == STMT_VAL_DECL or tag == STMT_VAR_DECL or tag == STMT_LAZY_VAL_DECL or tag == STMT_EXPR or tag == STMT_RETURN:
+        fs_walk_expr(s.expr_idx)
+        return
+    if tag == STMT_FOR:
+        fs_walk_expr(s.expr_idx)
+        fs_walk_stmts(s.body)
+        return
+    if tag == STMT_MATCH:
+        fs_walk_expr(s.expr_idx)
+        fs_walk_arms(s.body)
+        return
+    if tag == STMT_IF and s.type_tag >= 0:
+        fs_walk_expr(elif_get_cond(s.type_tag))
+        fs_walk_stmts(elif_get_body(s.type_tag))
+        fs_walk_stmts(elif_get_else(s.type_tag))
+        return
+    if tag == STMT_IF or tag == STMT_WHILE or tag == STMT_BLOCK:
+        fs_walk_expr(s.expr_idx)
+        fs_walk_stmts(s.body)
+        fs_walk_stmts(s.else_body)
+
+fn fs_walk_expr(eid: i64):
+    if eid < 0: return
+    val e: CoreExpr = expr_get(eid)
+    val tag = e.tag
+    if tag == EXPR_ASSIGN or tag == EXPR_COMPOUND_ASSIGN:
+        fs_walk_expr(e.right)
+        fs_note_assign(e.left, e.span_id)
+        return
+    if tag == EXPR_LAMBDA:
+        return
+    if tag == EXPR_BLOCK or tag == EXPR_DO_BLOCK or tag == EXPR_UNSAFE_BLOCK:
+        fs_walk_stmts(e.stmts)
+        fs_walk_expr(e.left)
+        return
+    if tag == EXPR_FOR or tag == EXPR_WHILE:
+        fs_walk_expr(e.left)
+        fs_walk_stmts(e.stmts)
+        return
+    if tag == EXPR_MATCH:
+        fs_walk_expr(e.left)
+        fs_walk_arms(e.args)
+        return
+    if tag == EXPR_IF:
+        fs_walk_expr(e.left)
+        fs_walk_expr(e.right)
+        fs_walk_expr(e.extra)
+
+# Returns "" when no plain struct `fn` method stores through `self`, else the
+# first diagnostic; every finding is in fn_self_store_findings().
+fn fn_self_store_check_module() -> text:
+    fs_findings = []
+    fs_first_line = 0
+    fs_first_col = 0
+    val total = decl_count()
+    var value_structs: [text] = []
+    var did: i64 = 0
+    while did < total:
+        val d: CoreDecl = decl_get(did)
+        if d.tag == DECL_STRUCT and decl_get_is_value_type(did) == 1:
+            value_structs.push(d.name)
+        did = did + 1
+    if value_structs.len() == 0:
+        return ""
+    did = 0
+    while did < total:
+        val d: CoreDecl = decl_get(did)
+        if d.tag == DECL_FN and decl_get_is_async(did) == 0:
+            val sep = fs_owner_sep(d.name)
+            if sep > 0:
+                val owner = d.name[0:sep]
+                if value_structs.contains(owner):
+                    fs_method = owner + "." + d.name[sep + 2:d.name.len()]
+                    fs_walk_stmts(d.body_stmts)
+        did = did + 1
+    if fs_findings.len() == 0: "" else: fs_findings[0]
+
+fn fn_self_store_findings() -> [text]:
+    fs_findings
+
+fn fn_self_store_error_line() -> i64:
+    fs_first_line
+
+fn fn_self_store_error_col() -> i64:
+    fs_first_col
+
+# SIMPLE_FN_SELF_STORE_CHECK value -> level. Unset or unknown is `warning`
+# until todo 1453 flips the default to `error`.
+fn fn_self_store_level_of(raw: text) -> text:
+    if raw == "error" or raw == "off":
+        return raw
+    "warning"
+
+export fn_self_store_check_module, fn_self_store_findings, fn_self_store_error_line, fn_self_store_error_col, fn_self_store_level_of
