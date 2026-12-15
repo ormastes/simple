@@ -1303,3 +1303,171 @@ fn f() -> i64:
     assert_eq!(copies_in(&direct, "f"), 0);
     assert_eq!(copies_in(&via_trait, "f"), 1);
 }
+
+// stored_array_copy_planner_class_field_aliasing_2026-12-15: two different
+// field paths are disjoint storage only through value steps. Below a class
+// (reference) step they may name the same object, so a write through any
+// place that reaches a `Pixels` object and then `data` may write the stored
+// `r.live.data`.
+const ALIAS_SRC: &str = "class Pixels:
+    data: [i64]
+
+class Other:
+    data: [i64]
+
+struct Batch:
+    pixels: [i64]
+
+class Renderer:
+    live: Pixels
+    shadow: Pixels
+    other: Other
+    count: i64
+
+    me bump():
+        self.count = self.count + 1
+
+    me poke_shadow():
+        self.shadow.data[0] = 9
+
+    me poke_other():
+        self.other.data[0] = 9
+
+    me poke_global():
+        G.data[0] = 9
+
+    me poke_live():
+        self.live.data[0] = 9
+
+var G: Pixels = Pixels(data: [1, 2])
+
+";
+
+fn alias_case(setup: &str, write: &str) -> String {
+    format!(
+        "{ALIAS_SRC}fn poke(mut p: Renderer):
+    p.live.data[0] = 9
+
+fn f() -> i64:
+    var px = Pixels(data: [1, 2])
+    {setup}
+    val b = Batch(pixels: r.live.data)
+    {write}
+    b.pixels[0]
+"
+    )
+}
+
+const SHARED: &str = "var r = Renderer(live: px, shadow: px, other: Other(data: [3]), count: 0)";
+
+#[test]
+fn class_field_alias_written_at_the_call_site_copies() {
+    assert_eq!(copies_in(&alias_case(SHARED, "r.shadow.data[0] = 9"), "f"), 1);
+    assert_eq!(copies_in(&alias_case(SHARED, "r.shadow.data.push(9)"), "f"), 1);
+}
+
+#[test]
+fn class_field_alias_written_by_a_method_copies() {
+    assert_eq!(copies_in(&alias_case(SHARED, "r.poke_shadow()"), "f"), 1);
+}
+
+#[test]
+fn other_local_holding_the_object_written_copies() {
+    assert_eq!(copies_in(&alias_case(SHARED, "px.data[0] = 9"), "f"), 1);
+}
+
+#[test]
+fn global_holding_the_object_written_copies() {
+    let setup = "var r = Renderer(live: G, shadow: px, other: Other(data: [3]), count: 0)";
+    assert_eq!(copies_in(&alias_case(setup, "G.data[0] = 9"), "f"), 1);
+    assert_eq!(copies_in(&alias_case(setup, "r.poke_global()"), "f"), 1);
+}
+
+/// Writes that cannot reach a `Pixels` object's `data` stay precise: a
+/// scalar sibling, an array field of another class, an owner method touching
+/// only those.
+#[test]
+fn class_alias_rule_keeps_unrelated_writes_copy_free() {
+    assert_eq!(copies_in(&alias_case(SHARED, "r.count = 1"), "f"), 0);
+    assert_eq!(copies_in(&alias_case(SHARED, "r.bump()"), "f"), 0);
+    assert_eq!(copies_in(&alias_case(SHARED, "r.other.data[0] = 9"), "f"), 0);
+    assert_eq!(copies_in(&alias_case(SHARED, "r.poke_other()"), "f"), 0);
+    assert_eq!(copies_in(&alias_case(SHARED, "px.data = [7]"), "f"), 0);
+}
+
+/// Another object holding the `Pixels` below its `self` (`r2.live`) writes it
+/// through a method or a callee: the call is a write of the stored array.
+#[test]
+fn holder_of_the_object_written_through_a_call_copies() {
+    let setup = "var r2 = Renderer(live: px, shadow: px, other: Other(data: [3]), count: 0)
+    var r = Renderer(live: px, shadow: px, other: Other(data: [3]), count: 0)";
+    assert_eq!(copies_in(&alias_case(setup, "r2.poke_live()"), "f"), 1);
+    assert_eq!(copies_in(&alias_case(setup, "poke(r2)"), "f"), 1);
+    assert_eq!(copies_in(&alias_case(setup, "r2.bump()"), "f"), 0);
+}
+
+/// Known cost: once a key is set, rebinding the root does not end the scan
+/// (other holders still share the old object), so a write through the
+/// rebound root still copies, although it names a new object.
+#[test]
+fn class_keyed_scan_continues_past_a_root_rebinding() {
+    let src = format!(
+        "{ALIAS_SRC}fn f() -> i64:
+    var px = Pixels(data: [1, 2])
+    val b = Batch(pixels: px.data)
+    px = Pixels(data: [5])
+    px.data[0] = 9
+    b.pixels[0]
+"
+    );
+    assert_eq!(copies_in(&src, "f"), 1);
+}
+
+/// A builtin holder of a `Pixels` object (`Dict<text, Pixels>`,
+/// `Option<Pixels>`) is only read by its non-mutating builtins: no copy.
+#[test]
+fn builtin_holder_reads_keep_no_copy() {
+    let dict = "var r = Renderer(live: px, shadow: px, other: Other(data: [3]), count: 0)
+    var d: Dict<text, Pixels> = {\"k\": px}";
+    let opt = "var r = Renderer(live: px, shadow: px, other: Other(data: [3]), count: 0)
+    val o: Option<Pixels> = Some(px)";
+    assert_eq!(copies_in(&alias_case(dict, "val n = d.len()"), "f"), 0);
+    assert_eq!(copies_in(&alias_case(dict, "val g = d.contains_key(\"k\")"), "f"), 0);
+    assert_eq!(copies_in(&alias_case(opt, "val s = o.is_some()"), "f"), 0);
+}
+
+/// A mutating builtin on a builtin holder of the object stays a write.
+#[test]
+fn builtin_holder_mutation_copies() {
+    let dict = "var r = Renderer(live: px, shadow: px, other: Other(data: [3]), count: 0)
+    var d: Dict<text, Pixels> = {\"k\": px}";
+    assert_eq!(copies_in(&alias_case(dict, "d.remove(\"k\")"), "f"), 1);
+}
+
+// Known gaps of the class-alias rule, recorded in
+// doc/08_tracking/bug/db/stored_array_copy_planner_class_field_aliasing_2026-12-15.sdn.
+const GAP_SRC: &str = "fn poke_g():
+    G.data[0] = 9
+
+fn live_of(r: Renderer) -> Pixels:
+    r.live
+
+fn poke_px(mut p: Pixels):
+    p.data[0] = 9
+
+";
+
+#[test]
+#[ignore = "known gap: a no-argument free function writing the object through a global is not scanned; see stored_array_copy_planner_class_field_aliasing_2026-12-15"]
+fn gap_free_function_writing_a_global_copies() {
+    let setup = "var r = Renderer(live: G, shadow: px, other: Other(data: [3]), count: 0)";
+    let src = format!("{GAP_SRC}{}", alias_case(setup, "poke_g()"));
+    assert_eq!(copies_in(&src, "f"), 1);
+}
+
+#[test]
+#[ignore = "known gap: an object returned by a call (`poke_px(live_of(r))`) has no place root, so the alias it carries is not seen; see stored_array_copy_planner_class_field_aliasing_2026-12-15"]
+fn gap_write_through_a_returned_alias_copies() {
+    let src = format!("{GAP_SRC}{}", alias_case(SHARED, "poke_px(live_of(r))"));
+    assert_eq!(copies_in(&src, "f"), 1);
+}
