@@ -1,0 +1,49 @@
+# A one-dirty-unit native-build whose pool admission already clamped the
+# pool to one worker must take the same in-process route as a build without
+# --threads. Before the fix the raw argv `--threads 2` reached the unified
+# decision as requested_threads=2, which forced a one-worker pool on top of the
+# coordinator: three resident compiler processes for one module, OOM-killed at
+# the 6 GB cap (seed_efa9a1b_native_build_threads2_oom_6gb_2026-12-15).
+use std.spec
+use compiler.driver.driver_build.direct_fast_path_v1.{
+    DIRECT_FAST_PATH_ROUTE_IN_PROCESS_V1, DIRECT_FAST_PATH_ROUTE_WORKER_POOL_V1,
+    DirectFastPathRequestV1,
+    direct_fast_path_admitted_threads_v1,
+    direct_fast_path_policy_for_unified_pool_v1,
+    direct_fast_path_unified_decide_v1}
+
+fn one_dirty_request(threads: i64) -> DirectFastPathRequestV1:
+    DirectFastPathRequestV1(
+        total_modules: 1, reused_modules: 0, dirty_modules: 1, dirty_bytes: 1405,
+        cached_output_present: false, explicit_file_workers_env: "", whole_program_env: "",
+        requested_threads: threads, direct_fast_path_env: "",
+        base_args: ["--entry", "repro.spl", "--threads", "2", "-o", "repro.bin"],
+        output_path: "repro.bin")
+
+describe "direct fast path thread count after pool admission":
+
+    it "clamps the argv thread request to the admitted pool size":
+        expect(direct_fast_path_admitted_threads_v1(2, 1)).to_equal(1)
+        expect(direct_fast_path_admitted_threads_v1(8, 3)).to_equal(3)
+        expect(direct_fast_path_admitted_threads_v1(2, 4)).to_equal(2)
+        # No explicit request stays "no request"; an unknown admission keeps it.
+        expect(direct_fast_path_admitted_threads_v1(0, 1)).to_equal(0)
+        expect(direct_fast_path_admitted_threads_v1(2, 0)).to_equal(2)
+
+    it "routes a forced one-dirty build in process once the pool admits one worker":
+        val pol = direct_fast_path_policy_for_unified_pool_v1()
+        # The seed coordinator cannot inline in process, so the pool is forced.
+        val admitted = direct_fast_path_unified_decide_v1(
+            one_dirty_request(direct_fast_path_admitted_threads_v1(2, 1)), pol, true)
+        expect(admitted.route).to_equal(DIRECT_FAST_PATH_ROUTE_IN_PROCESS_V1)
+        expect(admitted.use_worker_pool).to_equal(false)
+        expect(admitted.launch_workers).to_equal(0)
+        val default_threads = direct_fast_path_unified_decide_v1(one_dirty_request(0), pol, true)
+        expect(default_threads.route).to_equal(admitted.route)
+
+    it "still routes to the pool when two workers are admitted":
+        val pol = direct_fast_path_policy_for_unified_pool_v1()
+        val pooled = direct_fast_path_unified_decide_v1(
+            one_dirty_request(direct_fast_path_admitted_threads_v1(2, 2)), pol, true)
+        expect(pooled.route).to_equal(DIRECT_FAST_PATH_ROUTE_WORKER_POOL_V1)
+        expect(pooled.launch_workers).to_equal(2)

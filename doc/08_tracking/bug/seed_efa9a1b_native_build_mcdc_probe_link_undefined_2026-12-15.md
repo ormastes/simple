@@ -1,7 +1,7 @@
 # seed_efa9a1b_native_build_mcdc_probe_link_undefined_2026-12-15 — seed `native-build` of a plain fixture fails link on `mcdc_static_probe_configure_bytes`
 
 **Severity:** P1 (blocks the seed redeploy; every seed native probe spec fails closed)
-**Status:** open (not fixed in this lane)
+**Status:** open (root-caused 2026-12-16; the walk now refuses up front; making the owner resolve needs a design decision, see Options)
 **Found by:** site-J lane (`work/audit-followups-20261215`), 2026-12-15
 **Related:** `native_entry_closure_preclosed_walk_omits_mcdc_static_probe_owner_2026-11-12` (same undefined symbol under `SIMPLE_MCDC_MODE=on`, fixed in the walker then; here MC/DC was not requested)
 
@@ -63,3 +63,68 @@ reaches the build log, which shows only "failed link inputs retained".
 2. The E-OPTION-ARG / ANY-field HIR errors on `native_build_main.spl` under
    this seed (the module falls back to the interpreter).
 3. Surface the lld error in the build log instead of only "retained for replay".
+
+## Root cause (2026-12-16)
+
+1. **MC/DC was requested.** The command ran through `seed test`, and the test
+   runner publishes `SIMPLE_MCDC_MODE=on` to every child
+   (`apply_mcdc_mode_env`, `test_runner_config.spl`); the spec's
+   `native-build` inherits it. Control on seed d761b50 with the variable
+   unset: the same build links and the binary prints `DONE` (372 s).
+2. **The owner is outside the frozen sources.** The spec passes an explicit
+   `--source <fixture dir>`. `native_build_snapshot_source_roots_v1` keeps
+   explicit roots as given, so the SCV snapshot holds only `build/...` and
+   no `src/lib`. The CLI walk pushes the synthetic
+   `std.nogc_sync_mut.mcdc.static_probe` edge, it resolves to nothing
+   (`SIMPLE_NATIVE_BUILD_TRACE_CLOSURE=1`:
+   `closure import std.nogc_sync_mut.mcdc.static_probe -> `,
+   `[parse-closure] selected=1`), and the walk drops it silently. MIR still
+   emits the entry's configure call, so the link fails.
+3. The gap is general, not MC/DC specific: an authored
+   `use std.nogc_sync_mut.mcdc.static_probe...` in the same out-of-root
+   fixture fails too, earlier and loudly (`PRECLOSED_ALIAS_IMPORT_MISSING`),
+   because authored edges are alias-checked and synthetic ones were not.
+
+The record's HIR E-OPTION-ARG / ANY-field messages on
+`native_build_main.spl` / `native_build_worker.spl` are a separate
+interpreter-demotion issue; they do not cause this link failure.
+
+## Fix in this change (fail closed, not the resolution)
+
+The walk refuses an unresolved MC/DC owner at the entry with
+`MCDC-E-PROBE-OWNER-UNADMITTED: ... not under the admitted source roots [...]`
+(`native_build_mcdc_owner_unadmitted_error_v1`,
+`native_build_mcdc_closure.spl`). Spec case in
+`test/01_unit/compiler/driver/native_build_mcdc_closure_spec.spl`: red
+(helper absent) -> green.
+
+| run (seed d761b50, `SIMPLE_MCDC_MODE=on`, 6 GB scope) | wall | cgroup memory.peak | outcome |
+|---|---|---|---|
+| before (d761b50e50d) | 397 s | tree RSS 6,138,820 kB | `ld.lld: undefined symbol ...mcdc_static_probe_configure_bytes` |
+| after | 225 s | 2,707,368 kB | walk-time `MCDC-E-PROBE-OWNER-UNADMITTED` |
+
+## Options (owner / Fable decision; the site-J spec stays red until one lands)
+
+- A. Admit the stdlib root implicitly: when explicit `--source` roots omit
+  `src/lib`, append it to the SCV inventory roots (always, or only when a
+  synthetic owner such as the MC/DC probe or `rt_hal` is required). Out-of-root
+  fixtures could then also `use std.*`. Cost: a larger SCV snapshot per build;
+  measure before choosing "always".
+- B. Keep explicit roots exact; callers that build out-of-root fixtures under
+  the test runner add `--source src/lib`. **Measured, not viable as is:** with
+  `--source <fixture> --source src/lib` the owner resolves (closure 11 files)
+  but the per-file pool scope becomes every file under the roots
+  (`unit-dispatch total=9507`), the build takes the pool route and is
+  OOM-killed at the 6 GB cap (390 s, rc 143). Dropping `--source` (which
+  admits `src/lib` by default) was not measured.
+- C. Ship the probe owner precompiled with the runtime objects so the hidden
+  edge needs no source root.
+
+## Regression not explained
+
+The record says `seed_rel16705` built this fixture. On today's checkout
+(d761b50e50d + this change) with `SIMPLE_MCDC_MODE=on`, `seed_rel16705`
+(sha256 69c3ee55046b8ddd, src 82093feab040) resolves the owner to nothing and
+refuses exactly like seed d761b50 (221 s, tree RSS 2,634,512 kB). Both causes
+live in checkout `.spl`, so the seed binary is not the difference; the earlier
+green run had a different checkout or environment. Not bisected.
