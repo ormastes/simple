@@ -1,0 +1,67 @@
+# Leak-check closure import hygiene
+#
+# Two defects found while diagnosing leak_check_source_hir_spec (bug
+# leak_check_source_hir_spec_timeout_900s_2026_12_12), each checked cheaply
+# here instead of through the hours-long full closure walk:
+# - external_runner.spl imported private fns from app.io.file_shell
+#   (bug leak_check_external_runner_private_file_shell_imports_2026_12_15)
+# - 30.types/type_infer/* imported bare `type_infer_types`, which does not
+#   resolve from that directory
+#   (bug type_infer_bare_type_infer_types_import_unresolved_2026_12_15)
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io_runtime.{file_read_nullable}
+use compiler.driver.driver_source_loading.{_driver_entry_import_module_paths, _driver_entry_import_dirname, _driver_resolve_entry_import, _driver_module_aliases, _driver_module_name_from_path}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{ModuleSurfacesByName, module_surfaces_from_modules}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.common.config.{Logger}
+
+fn external_runner_private_import_errors() -> i64:
+    val paths = ["src/compiler/90.tools/leak_check/external_runner.spl", "src/app/io/file_shell.spl"]
+    var modules: Dict<text, Module> = {}
+    var sources: [SourceFile] = []
+    for path in paths:
+        val content = file_read_nullable(path) ?? ""
+        assert content.len() > 0, "Missing source"
+        val aliases = _driver_module_aliases(path, content, _driver_module_name_from_path(path))
+        var parsed_module: Module? = nil
+        for source in aliases:
+            if not modules.has(source.module_name):
+                if parsed_module == nil:
+                    parsed_module = Some(parse_full_frontend(source.content, source.path, source.module_name, Logger(level: 0)))
+                modules[source.module_name] = parsed_module.unwrap()
+                sources.push(source)
+    val surfaces = match module_surfaces_from_modules(modules, sources):
+        case Ok(value): value
+        case Err(error):
+            assert false, "Surface generation failed"
+            ModuleSurfacesByName.empty()
+    val owner = "compiler.tools.leak_check.external_runner"
+    var lowering = hirlowering_for_module(owner, surfaces)
+    lowering.lower_module(modules[owner])
+    var private_errors = 0
+    for e in lowering.errors:
+        if e.message.contains("is a private fn of module"):
+            private_errors = private_errors + 1
+    private_errors
+
+describe "leak-check closure import hygiene":
+    it "external_runner imports no private fns":
+        expect(external_runner_private_import_errors()).to_equal(0)
+
+    it "type_infer submodules resolve every import":
+        val names = ["inference_expr_ops", "core", "inference_expr_calls", "inference_expr", "inference_control", "traits", "context", "inference", "generalization"]
+        var unresolved = 0
+        for name in names:
+            val path = "src/compiler/30.types/type_infer/" + name + ".spl"
+            val content = file_read_nullable(path) ?? ""
+            expect(content.len()).to_be_greater_than(0)
+            val dir = _driver_entry_import_dirname(path)
+            for provider in _driver_entry_import_module_paths(content):
+                if _driver_resolve_entry_import(provider, dir) == "":
+                    unresolved = unresolved + 1
+        expect(unresolved).to_equal(0)
