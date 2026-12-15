@@ -8,7 +8,7 @@ Configuration files for build, test, packaging, and tooling.
 |---|---|
 | `api` | API group registry (`api_registry.sdn`) — one schema for every callable API surface; capability-owner registry (`capability_owners.sdn`, WP-00 universal platform plan) |
 | `bootstrap.sdn` | Bootstrap configuration |
-| `ci` | CI registries: `components.sdn` (separately built kernels/plugins/SIMD variants, read by scripts/ci/plan-components.shs) |
+| `ci` | CI registries: `components.sdn` (separately built kernels/plugins/SIMD variants, read by scripts/ci/plan-components.shs); `round_robin.sdn` (branch-tip round-robin CI, read by scripts/ci/rr/rr.shs) |
 | `ci_platform_tiers.sdn` | Whole-platform CI tier classification across GitHub Actions RC, Tools & MCP, and Release workflows |
 | `cef` | CEF (Chromium Embedded Framework) binary-distribution pin (`cef_pin.sdn`) — version + per-platform archive digests for the Chrome render dynlib |
 | `container` | Container images for tooling (`caret_agent.Containerfile`: caret-suite agent image for `cs --container`) |
