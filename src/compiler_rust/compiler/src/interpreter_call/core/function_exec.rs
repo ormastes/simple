@@ -1862,6 +1862,23 @@ fn is_non_writeback_scalar_type(ty: &Type) -> bool {
     }
 }
 
+/// True when parameter `p` of `func` writes its final value back to the
+/// caller's argument place: an explicit `mut` parameter, or the receiver of a
+/// `me` function. The receiver is parameter 0 of a `me` function whose
+/// arguments bind it (`SelfMode::IncludeSelf`: a free `me f(self: T)`, or
+/// `me f(w: T)` — the position decides, not the name). Without this a
+/// value-type struct receiver took the by-value lane and every scalar field
+/// write was dropped (seed_toplevel_me_no_writeback_under_interpreter_2026-12-15,
+/// backend_interp_free_me_receiver_not_named_self_2026-12-15). Under
+/// `SkipSelf` the receiver was bound by the method call, not from the args.
+fn param_writes_back(func: &FunctionDef, p: &simple_parser::ast::Parameter, self_mode: SelfMode) -> bool {
+    p.mutability.is_mutable()
+        || (self_mode == SelfMode::IncludeSelf
+            && func.is_me_method
+            && !func.is_static
+            && func.params.first().is_some_and(|first| std::ptr::eq(first, p)))
+}
+
 /// Fast O(params) predicate returning true when any non-skipped parameter of
 /// `func` can participate in container, object/struct, `mut`, or `me self`
 /// writeback. Scalar-only non-mut functions short-circuit both parking and
@@ -1871,7 +1888,7 @@ fn func_has_writeback_candidates(func: &FunctionDef, self_mode: SelfMode) -> boo
         if self_mode == SelfMode::SkipSelf && p.name == METHOD_SELF {
             return false;
         }
-        if p.mutability.is_mutable() {
+        if param_writes_back(func, p, self_mode) {
             return true;
         }
         if p.name == METHOD_SELF && func.is_me_method {
@@ -2459,7 +2476,7 @@ fn write_back_mutable_arguments(
             let param_is_mut = params_to_bind
                 .iter()
                 .find(|p| p.name == param_name.as_str())
-                .map(|p| p.mutability.is_mutable())
+                .map(|p| param_writes_back(func, p, self_mode))
                 .unwrap_or(false);
             groups
                 .entry(caller_name.clone())
@@ -2616,7 +2633,7 @@ fn write_back_mutable_arguments(
                 let param_is_mut = params_to_bind
                     .iter()
                     .find(|p| p.name == param_name)
-                    .map(|p| p.mutability.is_mutable())
+                    .map(|p| param_writes_back(func, p, self_mode))
                     .unwrap_or(false);
                 // Aliased argument: a non-`mut` parameter must never overwrite a
                 // caller binding that a `mut` parameter has already updated.
@@ -2736,7 +2753,7 @@ fn write_back_mutable_arguments(
                 let field_param_is_mut = params_to_bind
                     .iter()
                     .find(|p| p.name == param_name)
-                    .map(|p| p.mutability.is_mutable())
+                    .map(|p| param_writes_back(func, p, self_mode))
                     .unwrap_or(false);
                 if !path.is_empty() {
                     // Nested receiver (`o.h.items`, `o.items[0].driver`): an
@@ -2805,8 +2822,11 @@ fn write_back_mutable_arguments(
                 }
                 if let Some(callee_val) = local_env.get(&param_name).cloned() {
                     // Value-type structs (task #91) keep VALUE semantics: a
-                    // struct passed as `obj.field` is not mutated back either.
-                    if !is_value_type_struct(&callee_val, classes)
+                    // struct passed as `obj.field` is not mutated back either,
+                    // unless the parameter writes back (`mut`, or a `me`
+                    // receiver: `f(o.inner)` against `me f(self: Inner)`).
+                    // Mirrors the identifier-argument arm above.
+                    if (field_param_is_mut || !is_value_type_struct(&callee_val, classes))
                         && matches!(
                             callee_val,
                             Value::Array(_) | Value::ByteArray(_) | Value::Dict(_) | Value::Object { .. } | Value::Tuple(_)
@@ -2902,7 +2922,7 @@ fn write_back_mutable_arguments(
                 let param_is_mut = params_to_bind
                     .iter()
                     .find(|p| p.name == param_name)
-                    .map(|p| p.mutability.is_mutable())
+                    .map(|p| param_writes_back(func, p, self_mode))
                     .unwrap_or(false);
                 if !param_is_mut
                     && (mut_written.contains(&place.root)
@@ -3490,6 +3510,21 @@ mod tests {
         let skip_self_fn = parse_fn("fn method_add(self: MyObj, x: i64) -> i64:\n    x\n");
         assert!(!func_has_writeback_candidates(&skip_self_fn, SelfMode::SkipSelf));
         assert!(func_has_writeback_candidates(&skip_self_fn, SelfMode::IncludeSelf));
+    }
+
+    #[test]
+    fn free_me_receiver_is_parameter_zero_whatever_its_name() {
+        let named_self = parse_fn("me bump(self: Box, other: Box):\n    0\n");
+        assert!(named_self.is_me_method, "top-level `me` must parse as a me function");
+        assert!(param_writes_back(&named_self, &named_self.params[0], SelfMode::IncludeSelf));
+        assert!(!param_writes_back(&named_self, &named_self.params[1], SelfMode::IncludeSelf));
+        assert!(!param_writes_back(&named_self, &named_self.params[0], SelfMode::SkipSelf));
+
+        let named_w = parse_fn("me bump(w: Box, v: i64):\n    0\n");
+        assert!(param_writes_back(&named_w, &named_w.params[0], SelfMode::IncludeSelf));
+
+        let plain = parse_fn("fn bump(self: Box, v: i64):\n    0\n");
+        assert!(!param_writes_back(&plain, &plain.params[0], SelfMode::IncludeSelf));
     }
 
     #[test]
