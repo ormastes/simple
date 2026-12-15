@@ -164,25 +164,53 @@ See the sffi_v2_hardening feature note (#10182; #10345 merged).
   in `calls.rs:4618` / `llvm/functions/calls.rs:22` / `runtime_sffi.rs:2568` /
   `runtime.h:546` uses `I64`); uncontracted pool 239 -> 135, covered 2195 -> 2299,
   specs 2528 -> 2632, Bucket-6 105 -> 1 (all 105 Bucket-6 symbols now audited).
-  Remaining 135 uncontracted symbols (8-bucket census):
-  - 50 3-way present with non-trivial ABI/width/arity mismatch (`rt_simd_*` (21),
+  Wave 12 reconciled 37 symbols across Bucket 3, Bucket 4, Bucket 1, and Bucket 5:
+  - Bucket 3 (8 reconciled, 4 skipped): `rt_webgpu_*` (5: `is_available`, `init`,
+    `shutdown`, `create_surface`, `destroy_surface`), `rt_simple_sandbox_section_*`
+    (2: `start`, `end`), `rt_process_spawn_session_value` (1; also added to
+    `tagged_text_value_arg_indices` in `text_extern_abi.spl`); skipped
+    `rt_opencl_create_program`/`create_kernel` (`const char*` vs `text`) and
+    `__simple_runtime_init`/`shutdown` (`void` in C/`entry_point.spl` vs `-> i64`
+    in `core_values.spl`/`llvm_native_link_hosted_support.spl`).
+  - Bucket 4 (5 reconciled, 0 skipped; Bucket 4 exhausted):
+    `rt_engine2d_simd_fill_u32`/`copy_u32` (2),
+    `rt_process_owned_cancel`/`cancel_value`/`terminate` (3).
+  - Bucket 1 (2 reconciled): aligned `src/runtime/runtime_native.c`
+    `rt_event_loop_close`/`deregister` return types `int64_t -> bool` (and
+    `rt_kqueue_close`/`deregister` wrappers) to match Rust `net.rs` and Simple
+    `-> bool` declarations (`&[I64] -> &[I8]`, `&[I64, I64] -> &[I8]`).
+  - Bucket 5 (22 reconciled): added `text_arg_indices` (`calls.rs`,
+    `llvm/functions/calls.rs`, `text_extern_abi.spl`) for `rt_sandbox_add_*` (4:
+    `allowed_domain`, `blocked_domain`, `read_path`, `write_path` -> `&[I64, I64] -> &[]`)
+    and `rt_unix_socket_listen`/`send` (2: `&[I64, I64, I32] -> &[I64]` /
+    `&[I64, I64, I64] -> &[I64]`); reconciled ABI-exact `RuntimeValue`/`Any`/`u64`
+    -> `I64` specs for `rt_sha1_write`/`finish`/`finish_bytes` (3),
+    `rt_sha256_write`/`finish`/`finish_bytes` (3), `rt_condvar_wait`/`wait_timeout` (2),
+    `rt_concurrent_map_get`/`remove` (2), `rt_concurrent_queue_push`/`pop` (2),
+    `rt_concurrent_stack_push`/`pop` (2), and `rt_pool_acquire`/`release` (2), while
+    keeping the remaining 23 Bucket-5 signature/sentinel mismatches skipped
+    (`rt_screenshot_*` (9), `rt_diagram_*` (7), `rt_concurrent_map_insert`/`contains` (2),
+    `rt_concurrent_queue_is_empty` (1), `rt_concurrent_stack_is_empty` (1),
+    `rt_pool_new` (1), `rt_unix_socket_recv` (1), `rt_xxhash_write` (1)).
+  Uncontracted pool 135 -> 98, covered 2299 -> 2336, specs 2632 -> 2669.
+  Remaining 98 uncontracted symbols (8-bucket census):
+  - 48 3-way present with non-trivial ABI/width/arity mismatch (`rt_simd_*` (21),
     `rt_vulkan_*` (12: 10 bool-vs-i64 returns + `compile_glsl`/`create_compute_pipeline`),
     `rt_print`/`rt_println`/`rt_stderr_write`/`rt_stderr_flush`/`rt_stdout_flush` (5),
     `rt_engine2d_simd_fill_span_u32` (1, public `u32` callers), `rt_memset`/`rt_realloc` (2),
     `rt_get_argc`/`rt_set_args` (2), `rt_cuda_module_get_function` (1),
-    `rt_event_loop_close`/`deregister` (2), `rt_file_read_text_at` (1),
-    `rt_mkdir_p` (1), `rt_unix_socket_connect` (1), `rt_webgpu_upload_pixels` (1, `usize`)).
+    `rt_file_read_text_at` (1), `rt_mkdir_p` (1), `rt_unix_socket_connect` (1),
+    `rt_webgpu_upload_pixels` (1, `usize`)).
   - 1 C+Rust without Simple `extern fn` twin (`rt_tls_server_create_from_der`:
     also 4-arg C vs 3-arg Rust arity mismatch).
-  - 12 C+Simple without `compiler_rust/runtime` twin (`rt_webgpu_*` (5), `rt_opencl_create_*` (2,
-    also `const char*` vs `text`), `rt_simple_sandbox_section_*` (2), `__simple_runtime_init/shutdown` (2),
-    `rt_process_spawn_session_value` (1)).
-  - 5 C-only (`rt_engine2d_simd_copy_u32/fill_u32`, `rt_process_owned_cancel/cancel_value/terminate`).
-  - 45 Rust+Simple without C twin, all audited & skipped for ABI/width/arity/marshaling
-    mismatches (`rt_screenshot_*` (9), `rt_diagram_*` (7), `rt_sandbox_add_*` (4),
-    `rt_concurrent_map_*` (4), `rt_concurrent_queue_*` (3), `rt_concurrent_stack_*` (3),
-    `rt_pool_*` (3), `rt_unix_socket_*` (3), `rt_sha1_*` (3), `rt_sha256_*` (3),
-    `rt_condvar_*` (2), `rt_xxhash_write` (1)).
+  - 4 C+Simple without `compiler_rust/runtime` twin (`rt_opencl_create_program`/`kernel` (2,
+    `const char*` vs `text`), `__simple_runtime_init`/`shutdown` (2, `void` vs `-> i64`)).
+  - 0 C-only (Bucket 4 exhausted).
+  - 23 Rust+Simple without C twin, all audited & skipped for ABI/width/arity/marshaling
+    mismatches (`rt_screenshot_*` (9), `rt_diagram_*` (7),
+    `rt_concurrent_map_insert`/`contains` (2), `rt_concurrent_queue_is_empty` (1),
+    `rt_concurrent_stack_is_empty` (1), `rt_pool_new` (1),
+    `rt_unix_socket_recv` (1), `rt_xxhash_write` (1)).
   - 1 Rust-only without C or Simple `extern fn` twin, audited & skipped (`sys_exit`:
     `i32` in `env_process.rs:342` vs `rt_exit` `I64` alias target).
   - 15 Simple-only `rt_tls13_*` helpers (13 HKDF + 2 X25519).

@@ -332,6 +332,16 @@ fn text_arg_indices(func_name: &str) -> Option<&'static [usize]> {
         // File stat (path is text, rest are output pointers)
         "rt_file_stat" => Some(&[0]),
 
+        // Sandbox text-to-(ptr, len) setters (runtime/src/value/sffi/sandbox.rs)
+        "rt_sandbox_add_allowed_domain"
+        | "rt_sandbox_add_blocked_domain"
+        | "rt_sandbox_add_read_path"
+        | "rt_sandbox_add_write_path" => Some(&[0]),
+
+        // Unix domain socket listen/send (runtime/src/value/net_uds.rs)
+        "rt_unix_socket_listen" => Some(&[0]),
+        "rt_unix_socket_send" => Some(&[1]),
+
         // Native build (takes args RuntimeValue, not text)
         // rt_native_build does NOT have text args — its single arg is a RuntimeValue array
         _ => None,
