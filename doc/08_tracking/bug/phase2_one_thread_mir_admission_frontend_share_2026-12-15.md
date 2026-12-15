@@ -25,5 +25,8 @@ Enforced tree cap was 32505856 KiB.
 the row on the non-fanout two-pass MIR route only. `--threads 1` still bounds frontend pools to one worker. Compiler
 admission is unchanged and still refuses when one worker does not fit.
 
+## Reopened 2026-12-16
+PR #17594 was not effective: `run_matrix_task` (bootstrap-phase-verification.shs) re-applies the frontend policy inside the row, and the product policy only keeps an inherited budget smaller than the 3000000 KiB share, so the lifted cap was reset. Fix: a row-scoped `BOOTSTRAP_PHASE_C_TWO_PASS_MIR_TREE_BUDGET_KIB` that `bootstrap_phase_c_apply_frontend_policy` substitutes under the same route predicate. The test now replays the in-row call (red on 9ada414eaddb).
+
 ## Evidence
 `sh scripts/bootstrap/tests/phase-c-two-pass-mir-tree-budget-test.shs` -- red before (3000000 KiB, 0 workers), green after.
