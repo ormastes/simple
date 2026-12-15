@@ -1,0 +1,109 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/80.driver/cache/shared_generation_store.spl 80%
+"""
+# Prevention spec for shared_generation_pin_collision_deletes_live_lease_2026_11_15
+
+Verifies across repeated collisions, dead-lease reclamation, strict header/lease
+integer decoding, and quarantine boundaries that:
+- failed exclusive pin creation never deletes another live reader's lease,
+- dead expired leases reclaim cleanly while active owner leases stay intact,
+- non-canonical integer fields in headers/leases fail closed without `.parse_i64()` crashes,
+- active leases protect pinned generations from GC and quarantine until released.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{env_get}
+use std.nogc_sync_mut.io.file_ops.{file_write, file_exists, file_read}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use compiler.driver.cache.shared_generation_store.{
+    shared_generation_publish_v1,
+    shared_generation_pin_current_owned_v1,
+    shared_generation_release_v1,
+    shared_generation_gc_v1,
+    shared_generation_reclaim_dead_leases_v1,
+    shared_generation_quarantine_v2,
+    shared_generation_lease_matches_v2
+}
+
+extern fn rt_dir_remove_all(path: text) -> bool
+extern fn rt_file_delete(path: text) -> bool
+extern fn rt_getpid() -> i64
+extern fn rt_process_start_identity(pid: i64) -> i64
+
+fn _sg_prev_root(name: text) -> text:
+    var root = env_get("TMPDIR").trim()
+    if root == "":
+        root = ".simple/storage"
+    if root.ends_with("/"):
+        root = root.substring(0, root.len() - 1)
+    "{root}/shared_gen_prev/{name}"
+
+describe "shared generation pin collision and lease integrity prevention":
+    it "preserves original owner lease bytes across repeated pin collisions":
+        step("Publish generation, acquire lease-A, collide twice with different owners, check lease intact")
+        val root = _sg_prev_root("multi-collision")
+        val _ = rt_dir_remove_all(root)
+        expect(dir_create_all(root)).to_equal(true)
+        val gen = shared_generation_publish_v1(root, "", 1, "gen-one-payload")
+        expect(gen.len()).to_equal(64)
+
+        val live_read = shared_generation_pin_current_owned_v1(root, "shared-id", "pid:101:boot-live", 9223372036854775807)
+        expect(live_read.valid).to_equal(true)
+        val orig_lease = file_read("{root}/leases/shared-id.lease") ?? ""
+
+        for contender in ["pid:202:intruder", "pid:303:intruder"]:
+            val collided = shared_generation_pin_current_owned_v1(root, "shared-id", contender, 123456)
+            expect(collided.valid).to_equal(false)
+            expect(collided.reason).to_equal("lease-create-failed")
+            expect(shared_generation_lease_matches_v2(root, "shared-id", gen, "pid:101:boot-live")).to_equal(true)
+            expect(file_read("{root}/leases/shared-id.lease") ?? "").to_equal(orig_lease)
+
+        expect(shared_generation_release_v1(root, "shared-id")).to_equal(true)
+
+    it "reclaims expired dead leases while preserving live collision-protected leases":
+        step("Create live self-owned lease plus expired dead lease, run reclaim, verify only dead removed")
+        val root = _sg_prev_root("dead-reclaim")
+        val _ = rt_dir_remove_all(root)
+        expect(dir_create_all(root)).to_equal(true)
+        val gen1 = shared_generation_publish_v1(root, "", 1, "first-gen")
+        val self_pid = rt_getpid()
+        val self_start = rt_process_start_identity(self_pid)
+        val live_owner = "pid:{self_pid}:{self_start}"
+        val pinned = shared_generation_pin_current_owned_v1(root, "live-lease", live_owner, 500)
+        expect(pinned.valid).to_equal(true)
+
+        val gen2 = shared_generation_publish_v1(root, gen1, 2, "second-gen")
+        expect(gen2.len()).to_equal(64)
+        expect(file_write("{root}/leases/dead-lease.lease",
+            "simple-shared-generation-lease-v1\ngeneration={gen1}\nowner=pid:99999999:99999999\nexpires-ns=100")).to_equal(true)
+
+        val reclaimed = shared_generation_reclaim_dead_leases_v1(root, 1000, [live_owner])
+        expect(reclaimed.is_ok()).to_equal(true)
+        expect(reclaimed.unwrap()).to_equal(1)
+        expect(file_exists("{root}/leases/live-lease.lease")).to_equal(true)
+        expect(file_exists("{root}/leases/dead-lease.lease")).to_equal(false)
+
+        val gc = shared_generation_gc_v1(root, 4096, 1)
+        expect(gc.valid).to_equal(true)
+        expect(gc.retained.contains(gen1)).to_equal(true)
+        expect(gc.retained.contains(gen2)).to_equal(true)
+
+        val cur_pin = shared_generation_pin_current_owned_v1(root, "cur-lease", live_owner, 9223372036854775807)
+        expect(cur_pin.valid).to_equal(true)
+        expect(cur_pin.generation).to_equal(gen2)
+        expect(shared_generation_quarantine_v2(root, gen2).is_err()).to_equal(true)
+        expect(shared_generation_release_v1(root, "live-lease")).to_equal(true)
+        expect(shared_generation_release_v1(root, "cur-lease")).to_equal(true)
+        expect(shared_generation_quarantine_v2(root, gen2).is_ok()).to_equal(true)
+
+    it "rejects non-canonical integer fields in lease reclamation and generation decode":
+        step("Write lease with non-canonical leading zero expiry and verify reclaim refuses cleanly")
+        val root = _sg_prev_root("bad-int")
+        val _ = rt_dir_remove_all(root)
+        expect(dir_create_all(root)).to_equal(true)
+        val gen = shared_generation_publish_v1(root, "", 1, "payload")
+        expect(file_write("{root}/leases/bad-int.lease",
+            "simple-shared-generation-lease-v1\ngeneration={gen}\nowner=pid:012:34\nexpires-ns=007")).to_equal(true)
+        val res = shared_generation_reclaim_dead_leases_v1(root, 100, [])
+        expect(res.is_err()).to_equal(true)
+        expect(rt_file_delete("{root}/leases/bad-int.lease")).to_equal(true)

@@ -1,0 +1,43 @@
+# @req REQ-INTERPRET-OUTPUT-001
+# Prevention spec for interpret_compiler_diagnostics_pollute_program_stdout_2026_11_30.
+# Verifies that full-CLI `-c "print 6 * 7"` on an admitted pure-Simple producer
+# emits strictly program output on stdout with diagnostics routed to stderr,
+# and that cached-SMF + Interpret option construction preserve `diagnostics_to_stderr`.
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{env_get, process_run_bounded}
+use std.nogc_sync_mut.spec.{skip}
+use compiler.common.driver_compile_options.{driver_core_compile_options_default}
+use compiler.driver.driver_api_interpret.{driver_interpret_compile_options_v1, driver_interpret_cached_smf_options_v1}
+
+fn _interp_full_cli_skip_reason(binary: text) -> text:
+    if binary == "":
+        return "SIMPLE_BINARY is unset; requires rebuilt Stage-4 full CLI binary"
+    val probe = process_run_bounded(binary, ["-c", "print 6 * 7"], 30000, 262144)
+    val combined = probe.0 + "\n" + probe.1
+    if combined.contains("unknown command '-c'") or combined.contains("requires Stage-4"):
+        return "selected SIMPLE_BINARY lacks full-CLI -c interpreter entrypoint"
+    ""
+
+describe "Interpret program stdout isolation from compiler diagnostics":
+    it "routes driver_interpret_compile_options_v1 and cached-smf diagnostics strictly to stderr":
+        step("Verify Interpret and cached-SMF CompileOptions select stderr while default Aot keeps stdout")
+        val interp_opts = driver_interpret_compile_options_v1("src/sample.spl")
+        val cached_opts = driver_interpret_cached_smf_options_v1("sample.smf")
+        val default_opts = driver_core_compile_options_default()
+        expect(interp_opts.diagnostics_to_stderr).to_equal(true)
+        expect(cached_opts.diagnostics_to_stderr).to_equal(true)
+        expect(default_opts.diagnostics_to_stderr).to_equal(false)
+
+    it "prints only 42 on stdout for simple -c under Stage-4 full CLI":
+        val binary = env_get("SIMPLE_BINARY")
+        val skip_reason = _interp_full_cli_skip_reason(binary)
+        if skip_reason != "":
+            skip("prints only 42 on stdout for simple -c under Stage-4 full CLI", skip_reason)
+            return
+        step("Execute rebuilt full-CLI binary with -c print 6 * 7 and inspect stdout vs stderr")
+        val res = process_run_bounded(binary, ["-c", "print 6 * 7"], 30000, 262144)
+        expect(res.2).to_equal(0)
+        expect(res.0.trim()).to_equal("42")
+        expect(res.0.contains("[build]")).to_equal(false)
+        expect(res.0.contains("[hir-cache]")).to_equal(false)
+        expect(res.0.contains("[WARN]")).to_equal(false)

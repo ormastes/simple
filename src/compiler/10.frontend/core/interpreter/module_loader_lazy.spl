@@ -27,7 +27,7 @@
 use compiler.core.frontend.{core_frontend_parse_append}
 use compiler.core.parser_preprocessor.{_pp_preprocess_conditionals}
 use compiler.core.ast.{decl_get_name, decl_get_ret_type, decl_get_tag, module_get_decls}
-use compiler.core.interpreter.eval_tables.{func_register_return_type, func_table_lookup, func_table_register}
+use compiler.core.interpreter.eval_tables.{decl_owner_file_set, func_register_return_type, func_table_lookup, func_table_lookup_owned, func_table_register, func_table_register_owned}
 use compiler.core.interpreter.module_loader_core.{
     is_deferred_module,
     load_module,
@@ -661,18 +661,20 @@ fn lazy_force_function(module_name: text, fn_name: text) -> i64:
     # Parse and register a single function from its recorded body span.
     # Returns 1 on success, 0 on failure. Falls back to whole-file load if
     # the slice fails to parse.
-    if func_table_lookup(fn_name) >= 0:
-        return 1
     if lazy_module_known(module_name) == 0:
+        if func_table_lookup(fn_name) >= 0:
+            return 1
         return 0
+    val slot = _lazy_path_to_slot[module_name]
+    val file_path = _lazy_slot_files[slot]
+    if func_table_lookup_owned(file_path, fn_name) >= 0:
+        return 1
     val slice = lazy_fn_slice(module_name, fn_name)
     if slice == "":
         return 0
 
-    val slot = _lazy_path_to_slot[module_name]
     val decls_before = module_get_decls()
     val before = decls_before.len()
-    val file_path = _lazy_slot_files[slot]
     if not core_frontend_parse_append(slice, file_path):
         val current_file = _lazy_slot_currents[slot]
         return _lazy_load_whole(module_name, current_file)
@@ -688,12 +690,15 @@ fn lazy_force_function(module_name: text, fn_name: text) -> i64:
             val name = decl_get_name(did)
             val ret_type = decl_get_ret_type(did)
             func_table_register(name, did)
+            func_table_register_owned(file_path, name, did)
             func_register_return_type(name, ret_type)
+            decl_owner_file_set(did, file_path)
             registered = registered + 1
         if tag == LAZY_DECL_EXTERN_FN:
             val ename = decl_get_name(did)
             val eret = decl_get_ret_type(did)
             func_register_return_type(ename, eret)
+            decl_owner_file_set(did, file_path)
             registered = registered + 1
         di = di + 1
     if registered == 0:
