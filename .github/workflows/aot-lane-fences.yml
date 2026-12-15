@@ -156,8 +156,32 @@ jobs:
           sh scripts/check/check-stage2-parse-rss.shs --selftest
           sh scripts/check/check-text-index-of-rss.shs --selftest
 
+      # Resume an interrupted Stage 2 native build / compiler-tools build of
+      # the same commit. Both caches are keyed inside the bootstrap by source
+      # snapshot and admitted-compiler hash, so a restored entry from another
+      # commit is pruned or ignored, never trusted.
+      - name: Restore bootstrap native caches
+        id: bootstrap_native_cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            build/bootstrap/stage3/*/stage2-native-cache
+            build/bootstrap/stage2-compiler-tests/*/cache
+          key: ${{ runner.os }}-${{ runner.arch }}-aot-bootstrap-native-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-aot-bootstrap-native-${{ github.sha }}-
+            ${{ runner.os }}-${{ runner.arch }}-aot-bootstrap-native-
+
+      - name: Make restored caches writable
+        if: steps.bootstrap_native_cache.outputs.cache-matched-key != ''
+        run: |
+          for d in build/bootstrap/stage3/*/stage2-native-cache build/bootstrap/stage2-compiler-tests/*/cache; do
+            [ -d "$d" ] && chmod -R u+w "$d"
+          done
+          du -sh build/bootstrap/stage3/*/stage2-native-cache build/bootstrap/stage2-compiler-tests/*/cache 2>/dev/null || true
       - name: Build self-hosted stage3 compiler (native-build capable)
         id: pure_simple_bootstrap
+        timeout-minutes: 200
         env:
           # This job owns its checkout. Phase verification requires the
           # compiler source and SIMPLE_PROJECT_ROOT to be the same directory.
@@ -214,6 +238,14 @@ jobs:
             --bootstrap-receipt="$bootstrap_receipt" \
             --resume-stage3-from-admitted="$PWD/build/bootstrap"
 
+      - name: Save bootstrap native caches
+        if: always() && steps.pure_simple_bootstrap.outcome != 'skipped'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            build/bootstrap/stage3/*/stage2-native-cache
+            build/bootstrap/stage2-compiler-tests/*/cache
+          key: ${{ runner.os }}-${{ runner.arch }}-aot-bootstrap-native-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Upload bootstrap failure logs
         if: failure() && steps.pure_simple_bootstrap.outcome == 'failure'
         uses: actions/upload-artifact@v4
