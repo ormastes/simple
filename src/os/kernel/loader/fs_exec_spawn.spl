@@ -245,6 +245,15 @@ pub fn fs_exec_adopt_child_caps_v1(caller: i64, caller_caps: CapabilitySet?, rec
     val parent_caps = if caller_caps.is_some(): caller_caps.unwrap() else: _fs_exec_parent_caps(caller, recipe)
     Some(spawn_authority_spawn_caps(caller, recipe, parent_caps))
 
+@allow(primitive_api)  # scalar caller-id/recipe ABI shared with the fs-exec family
+pub fn fs_exec_with_launch_child_caps_v1(caller: i64, caller_caps: CapabilitySet, recipe: i64) -> CapabilitySet?:
+    """Child set for `fs_exec_adopt_authenticated_with_launch_v1`; None refuses.
+
+    Same rule as `fs_exec_adopt_child_caps_v1`: a nonzero caller under an
+    unmigrated recipe is refused instead of taking the ambient path.
+    """
+    fs_exec_adopt_child_caps_v1(caller, Some(caller_caps), recipe)
+
 pub fn fs_exec_adopt_authenticated_v1(
     scheduler: Scheduler,
     mut table: MountTable,
@@ -350,7 +359,10 @@ pub fn fs_exec_adopt_authenticated_with_launch_v1(
     val allowed = spawn_authority_check_spawn(caller, recipe)
     if allowed != 0:
         return FsExecPrepareResult(scheduler: scheduler, pid: allowed as i64, entry: 0)
-    val caps = spawn_authority_spawn_caps(caller, recipe, caller_caps)
+    val child_caps = fs_exec_with_launch_child_caps_v1(caller, caller_caps, recipe)
+    if child_caps.is_none():
+        return FsExecPrepareResult(scheduler: scheduler, pid: -13, entry: 0)
+    val caps = child_caps.unwrap()
     var owner = scheduler
     val adopted: SchedulerExecutableAdoptionResultV1 =
         owner.adopt_authenticated_executable_pid_with_launch_v1(
