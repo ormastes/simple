@@ -1,0 +1,70 @@
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_exists, file_size, file_read_bytes_at}
+use app.browser_qual.carbon_multidpi_contact_sheet_proof.{
+    CARBON_MULTIDPI_CONTACT_SHEET_PNG,
+    CARBON_MULTIDPI_CONTACT_SHEET_SCHEMA,
+    render_carbon_multidpi_contact_sheet_png
+}
+
+fn _be_u32(bytes: [u8], off: i64) -> i64:
+    val b0 = bytes[off].to_i64() & 0xFF
+    val b1 = bytes[off + 1].to_i64() & 0xFF
+    val b2 = bytes[off + 2].to_i64() & 0xFF
+    val b3 = bytes[off + 3].to_i64() & 0xFF
+    (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+
+fn _verify_png_ihdr_800x520(path: text) -> bool:
+    if not file_exists(path):
+        return false
+    match file_read_bytes_at(path, 0, 24):
+        Some(hdr):
+            if hdr.len() < 24:
+                return false
+            val sig_ok = (
+                hdr[0].to_i64() == 0x89 and hdr[1].to_i64() == 0x50 and
+                hdr[2].to_i64() == 0x4E and hdr[3].to_i64() == 0x47 and
+                hdr[4].to_i64() == 0x0D and hdr[5].to_i64() == 0x0A and
+                hdr[6].to_i64() == 0x1A and hdr[7].to_i64() == 0x0A
+            )
+            val ihdr_ok = (
+                hdr[12].to_i64() == 0x49 and hdr[13].to_i64() == 0x48 and
+                hdr[14].to_i64() == 0x44 and hdr[15].to_i64() == 0x52
+            )
+            val w = _be_u32(hdr, 16)
+            val h = _be_u32(hdr, 20)
+            sig_ok and ihdr_ok and w == 800 and h == 520
+        None:
+            false
+
+describe "REQ-SBVP-028 Multi-DPI & International Studio Chrome Contact Sheet PNG Proof":
+
+    it "renders 800x520 2x2 contact sheet PNG with zero traffic lights and distinct non-blank quadrants":
+        step("Render multi-DPI contact sheet PNG")
+        val rep = render_carbon_multidpi_contact_sheet_png(CARBON_MULTIDPI_CONTACT_SHEET_PNG)
+        expect(rep.reason).to_equal("")
+        expect(rep.ok).to_be(true)
+        expect(rep.schema).to_equal(CARBON_MULTIDPI_CONTACT_SHEET_SCHEMA)
+        expect(rep.width).to_equal(800)
+        expect(rep.height).to_equal(520)
+        expect(rep.pixel_count).to_equal(416000)
+        expect(rep.forbidden_traffic_light_pixels).to_equal(0)
+
+        step("Verify all four quadrants are non-blank and pairwise distinct")
+        expect(rep.q1_nonblank_pixels).to_be_greater_than(10000)
+        expect(rep.q2_nonblank_pixels).to_be_greater_than(10000)
+        expect(rep.q3_nonblank_pixels).to_be_greater_than(10000)
+        expect(rep.q4_nonblank_pixels).to_be_greater_than(10000)
+        expect(rep.q1_checksum == rep.q2_checksum).to_be(false)
+        expect(rep.q1_checksum == rep.q3_checksum).to_be(false)
+        expect(rep.q1_checksum == rep.q4_checksum).to_be(false)
+        expect(rep.q2_checksum == rep.q3_checksum).to_be(false)
+        expect(rep.q2_checksum == rep.q4_checksum).to_be(false)
+        expect(rep.q3_checksum == rep.q4_checksum).to_be(false)
+
+        step("Verify output PNG file exists with exact IHDR 800x520 and byte size")
+        expect(rep.png_byte_len).to_be_greater_than(4096)
+        expect(file_exists(CARBON_MULTIDPI_CONTACT_SHEET_PNG)).to_be(true)
+        expect(file_size(CARBON_MULTIDPI_CONTACT_SHEET_PNG)).to_equal(rep.png_byte_len)
+        expect(_verify_png_ihdr_800x520(CARBON_MULTIDPI_CONTACT_SHEET_PNG)).to_be(true)
+        expect(rep.sdn).to_contain("forbidden_traffic_light_pixels: 0")
+        print rep.sdn
