@@ -1,0 +1,141 @@
+# Purpose and audience: dedicated 2nd SPipe reproducer and prevention spec for
+# doc/08_tracking/bug/cross_target_link_no_runtime_2026_10_26.md.
+# Covers cross-target runtime closure planning, ABI/OS normalization, duplicate
+# link policy, and fail-closed cross-target host/entry guards.
+# @req REQ-BACKEND-CROSS-TARGET-RUNTIME
+
+use std.spec.step
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use compiler.backend.runtime_compiler.{
+    RuntimeRtCoreSharedRequestV1, hosted_c_compiler_plan,
+    runtime_plan_rt_core_shared_v1, runtime_rt_core_c_sources_for_target_v1,
+    windows_link_flavor_for_target
+}
+use compiler.backend.llvm_native_link_orchestrator.{
+    llvm_hosted_allow_duplicate_definitions, llvm_hosted_runtime_compile_bundle,
+    llvm_stage4_entry_authority_error_v1
+}
+use compiler.backend.linker.linker_wrapper.{
+    hosted_native_link_arch_supported, native_effective_link_os,
+    native_linker_abi_for_target
+}
+
+describe "Cross-target runtime closure and link entry planning":
+    # @manual scenario evidence
+
+    it "fails closed for unsupported Linux cross-host C runtime plans while admitting supported cross and native hosts":
+        # @req REQ-BACKEND-CROSS-TARGET-RUNTIME
+        step("Verify hosted_c_compiler_plan admits native aarch64 and clang linux->x86_64/mingw while rejecting unsupported cross targets")
+        val native_plan = hosted_c_compiler_plan("aarch64-unknown-linux-gnu", "linux", "aarch64")
+        expect(native_plan.supported).to_equal(true)
+        expect(native_plan.requires_cross).to_equal(false)
+
+        val linux_x86_cross = hosted_c_compiler_plan("x86_64-unknown-linux-gnu", "linux", "aarch64")
+        expect(linux_x86_cross.requires_cross).to_equal(true)
+        expect(linux_x86_cross.supported).to_equal(true)
+        expect(linux_x86_cross.command).to_equal("clang")
+
+        val unsupported_msvc = hosted_c_compiler_plan("x86_64-pc-windows-msvc", "linux", "aarch64")
+        expect(unsupported_msvc.requires_cross).to_equal(true)
+        expect(unsupported_msvc.supported).to_equal(false)
+        expect(unsupported_msvc.command).to_equal("")
+
+        val unsupported_rv32 = hosted_c_compiler_plan("riscv32-unknown-linux-gnu", "linux", "aarch64")
+        expect(unsupported_rv32.supported).to_equal(false)
+        expect(unsupported_rv32.command).to_equal("")
+
+        val mingw_cross = hosted_c_compiler_plan("x86_64-w64-mingw32", "linux", "aarch64")
+        expect(mingw_cross.requires_cross).to_equal(true)
+        expect(mingw_cross.supported).to_equal(true)
+
+    it "normalizes linker ABI and effective link OS across cross targets":
+        # @req REQ-BACKEND-CROSS-TARGET-RUNTIME
+        step("Check native_linker_abi_for_target and native_effective_link_os for GNU/MSVC/ELF/Darwin")
+        expect(native_linker_abi_for_target("x86_64-w64-mingw32")).to_equal("windows-gnu")
+        expect(native_linker_abi_for_target("x86_64-pc-windows-gnu")).to_equal("windows-gnu")
+        expect(native_linker_abi_for_target("x86_64-pc-windows-msvc")).to_equal("windows-msvc")
+        expect(native_linker_abi_for_target("aarch64-apple-darwin")).to_equal("darwin")
+        expect(native_linker_abi_for_target("x86_64-unknown-linux-gnu")).to_equal("elf")
+
+        expect(native_effective_link_os("linux", "x86_64-w64-mingw32", "windows-gnu")).to_equal("windows-mingw")
+        expect(native_effective_link_os("linux", "x86_64-pc-windows-msvc", "windows-msvc")).to_equal("windows-msvc")
+        expect(windows_link_flavor_for_target("x86_64-pc-windows-gnu", "")).to_equal("gnu")
+        expect(windows_link_flavor_for_target("x86_64-pc-windows-msvc", "")).to_equal("msvc")
+
+    it "enforces target architecture matrix and duplicate-free core-c bundle for Windows cross targets":
+        # @req REQ-BACKEND-CROSS-TARGET-RUNTIME
+        step("Verify hosted_native_link_arch_supported and duplicate/bundle selection")
+        expect(hosted_native_link_arch_supported("linux", "aarch64")).to_equal(true)
+        expect(hosted_native_link_arch_supported("linux", "x86_64")).to_equal(true)
+        expect(hosted_native_link_arch_supported("linux", "riscv64")).to_equal(true)
+        expect(hosted_native_link_arch_supported("linux", "i686")).to_equal(false)
+        expect(hosted_native_link_arch_supported("windows-mingw", "x86_64")).to_equal(true)
+        expect(hosted_native_link_arch_supported("windows-mingw", "aarch64")).to_equal(true)
+        expect(hosted_native_link_arch_supported("windows-mingw", "riscv64")).to_equal(false)
+
+        expect(llvm_hosted_allow_duplicate_definitions("linux", "aarch64-unknown-linux-gnu", false)).to_equal(true)
+        expect(llvm_hosted_allow_duplicate_definitions("linux", "x86_64-w64-mingw32", false)).to_equal(false)
+        expect(llvm_hosted_allow_duplicate_definitions("linux", "aarch64-unknown-linux-gnu", true)).to_equal(false)
+
+        expect(llvm_hosted_runtime_compile_bundle("full", "", "linux", "x86_64-w64-mingw32", false)).to_equal("core-c")
+        expect(llvm_hosted_runtime_compile_bundle("full", "", "linux", "aarch64-unknown-linux-gnu", false)).to_equal("full")
+        expect(llvm_hosted_runtime_compile_bundle("full", "libsimple_native_all.a", "linux", "x86_64-w64-mingw32", false)).to_equal("full")
+
+        expect(llvm_stage4_entry_authority_error_v1("src/app/cli/main.spl", "1", "")).to_equal("")
+        expect(llvm_stage4_entry_authority_error_v1("test/other.spl", "1", "")).to_contain("Stage4 strict profile")
+
+    it "selects cross-target rt_core C sources, shared plan metadata, and rejects GC contamination":
+        # @req REQ-BACKEND-CROSS-TARGET-RUNTIME
+        step("Inspect runtime_rt_core_c_sources_for_target_v1 and runtime_plan_rt_core_shared_v1 across OS targets")
+        val win_sources = runtime_rt_core_c_sources_for_target_v1("x86_64-w64-mingw32", true)
+        expect(win_sources.len()).to_be_greater_than(5)
+        expect(win_sources.contains("runtime_dynload")).to_equal(true)
+
+        val win_plan_res = runtime_plan_rt_core_shared_v1(RuntimeRtCoreSharedRequestV1(
+            out_dir: "/tmp/rt_core_cross_plan",
+            target_triple: "x86_64-w64-mingw32",
+            include_dynload: true
+        ))
+        expect(win_plan_res.is_ok()).to_equal(true)
+        val win_plan = win_plan_res.unwrap()
+        expect(win_plan.os_kind).to_equal("windows-mingw")
+        expect(win_plan.dso_filename).to_equal("simple_rt_core-v1.dll")
+        expect(win_plan.import_lib_filename).to_equal("libsimple_rt_core-1.0.0-x86_64-w64-mingw32-generic.dll.a")
+        expect(win_plan.export_file_filename).to_equal("simple_rt_core.def")
+
+        val mac_plan_res = runtime_plan_rt_core_shared_v1(RuntimeRtCoreSharedRequestV1(
+            out_dir: "/tmp/rt_core_cross_plan",
+            target_triple: "aarch64-apple-darwin"
+        ))
+        expect(mac_plan_res.is_ok()).to_equal(true)
+        val mac_plan = mac_plan_res.unwrap()
+        expect(mac_plan.os_kind).to_equal("macos")
+        expect(mac_plan.dso_filename).to_equal("libsimple_rt_core-1.0.0-aarch64-apple-darwin-generic.dylib")
+        expect(mac_plan.export_file_filename).to_equal("libsimple_rt_core.exp")
+
+        val lin_plan_res = runtime_plan_rt_core_shared_v1(RuntimeRtCoreSharedRequestV1(
+            out_dir: "/tmp/rt_core_cross_plan",
+            target_triple: "x86_64-unknown-linux-gnu"
+        ))
+        expect(lin_plan_res.is_ok()).to_equal(true)
+        val lin_plan = lin_plan_res.unwrap()
+        expect(lin_plan.os_kind).to_equal("linux")
+        expect(lin_plan.dso_filename).to_equal("libsimple_rt_core-1.0.0-x86_64-unknown-linux-gnu-generic.so")
+        expect(lin_plan.export_file_filename).to_equal("libsimple_rt_core.ver")
+
+        val gc_bad = runtime_plan_rt_core_shared_v1(RuntimeRtCoreSharedRequestV1(
+            out_dir: "/tmp/rt_core_cross_plan",
+            target_triple: "x86_64-unknown-linux-gnu",
+            extra_packs: ["simple_gc_sync_mut"]
+        ))
+        expect(gc_bad.is_err()).to_equal(true)
+        expect(gc_bad.unwrap_err()).to_contain("excludes GC pack")
+
+    it "keeps entry-point target args wired into cache keys and C compiler arguments":
+        # @req REQ-BACKEND-CROSS-TARGET-RUNTIME
+        step("Verify llvm_native_link_hosted_support passes target flags into entry cache key and comp_args")
+        val src = file_read("src/compiler/70.backend/backend/llvm_native_link_hosted_support.spl")
+        expect(src.len()).to_be_greater_than(5000)
+        expect(src).to_contain("val target_flags = entry_point_c_target_args(target_triple).join(\"|\")")
+        expect(src).to_contain("for target_arg in entry_point_c_target_args(target_triple):")
