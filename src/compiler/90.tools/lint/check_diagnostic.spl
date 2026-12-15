@@ -2,13 +2,14 @@
 use common.text.{escape_json}
 use compiler.hir.hir.{HirType, HirTypeKind}
 use compiler.types.type_infer_types.{TypeInferError}
-use compiler.common.error_codes.{UNDEFINED_VARIABLE, UNDEFINED_FUNCTION, MODULE_NOT_FOUND}
+use compiler.common.error_codes.{UNDEFINED_VARIABLE, UNDEFINED_FUNCTION, MODULE_NOT_FOUND, UNDEFINED_TYPE}
 
 # Help for the registered semantic codes, verbatim from the E10xx_HELP strings
 # in src/i18n/strings_semantic.spl (module-private there, so not importable).
 val _UNDEFINED_VARIABLE_HELP = "check the spelling or declare the variable before use"
 val _UNDEFINED_FUNCTION_HELP = "check if the function is defined and imported correctly"
 val _MODULE_NOT_FOUND_HELP = "check the module path and ensure the file exists"
+val _UNDEFINED_TYPE_HELP = "check that the type is defined or imported in this scope"
 
 pub struct CheckDiagnostic:
     path: text
@@ -172,10 +173,56 @@ fn _check_name_is_called(source: text, line: i64, column: i64, name: text) -> bo
         return false
     tail.substring(name.byte_len(), tail.byte_len()).trim().starts_with("(")
 
+fn _check_is_ident_char(c: text) -> bool:
+    c != "" and "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_".contains(c)
+
+# 1-based (line, column) of the first whole-word `name` in a type position
+# (right after `:`, `->`, `<`, `,` or `[`) of `source`; (0, 0) when none.
+# Lowering reports `unresolved type` with an empty span, so the source is
+# the only location the check can recover.
+fn _check_type_location(source: text, name: text) -> (i64, i64):
+    if name == "":
+        return (0, 0)
+    var line_no = 0
+    for source_line in source.split("\n"):
+        line_no = line_no + 1
+        if source_line.trim().starts_with("#"):
+            continue
+        val line_len = source_line.byte_len()
+        var from = 0
+        var searching = true
+        while searching:
+            val hit = source_line.substring(from, line_len).index_of(name)
+            if hit < 0:
+                searching = false
+            else:
+                val start = from + hit
+                val end = start + name.byte_len()
+                val before = source_line.substring(0, start).trim()
+                val after = if end < line_len: source_line.substring(end, end + 1) else: ""
+                val type_pos = before.ends_with(":") or before.ends_with("->") or before.ends_with("<") or before.ends_with(",") or before.ends_with("[")
+                if type_pos and not _check_is_ident_char(after):
+                    return (line_no, start + 1)
+                from = end
+    (0, 0)
+
+# E1011 form of `... unresolved type: T[ (undeclared import from `m`)]`.
+# The suffix stays in the message; only the bare type name is located.
+fn _check_unresolved_type_diagnostic(path: text, raw: text, source: text) -> CheckDiagnostic:
+    val type_marker = "unresolved type: "
+    val type_at = raw.index_of(type_marker)
+    val shown = raw.substring(type_at + type_marker.byte_len(), raw.byte_len()).trim()
+    val suffix_at = shown.index_of(" (")
+    val type_name = if suffix_at >= 0: shown.substring(0, suffix_at) else: shown
+    val (type_line, type_column) = _check_type_location(source, type_name)
+    CheckDiagnostic(path: path, code: UNDEFINED_TYPE, message: "unresolved type: {shown}",
+        line: type_line, column: type_column, help: _UNDEFINED_TYPE_HELP)
+
 # Registered-code form of an HIR lowering error message. Only the recognised
 # shapes are re-coded: `unresolved name: X at <path>:L:C` (E1001, or E1002
-# when X is called) and `missing module surface for M` (E1010). Anything
-# else keeps code `semantic` and the original `HIR lowering: ...` text.
+# when X is called), `unresolved type: T` (E1011, located in `source`) and
+# `missing module surface for M` (E1010). Anything else keeps code
+# `semantic` and the original `HIR lowering: ...` text.
 pub fn check_lowering_diagnostic(path: text, raw: text, source: text) -> CheckDiagnostic:
     val name_marker = "unresolved name: "
     val name_at = raw.index_of(name_marker)
@@ -201,6 +248,8 @@ pub fn check_lowering_diagnostic(path: text, raw: text, source: text) -> CheckDi
                 line: line, column: column, help: _UNDEFINED_FUNCTION_HELP)
         return CheckDiagnostic(path: path, code: UNDEFINED_VARIABLE, message: "unresolved name: {name}",
             line: line, column: column, help: _UNDEFINED_VARIABLE_HELP)
+    if raw.contains("unresolved type: "):
+        return _check_unresolved_type_diagnostic(path, raw, source)
     val module_marker = "missing module surface for "
     val module_at = raw.index_of(module_marker)
     if module_at >= 0:
@@ -216,9 +265,15 @@ pub fn check_lowering_diagnostic(path: text, raw: text, source: text) -> CheckDi
 
 # Semantic transport for an unsuccessful compiler result.
 # The slim CLI receives flattened errors from hir_typecheck_consumer_v1.
-# Recognize only its location-bearing mismatch format. Keep the original
-# message, including related locations, for all other driver failures.
-fn _cli_driver_diagnostic(path: text, raw: text) -> CheckDiagnostic:
+# Recognize its location-bearing mismatch format and the flattened
+# `HIR lowering error in ...` shapes check_lowering_diagnostic registers.
+# Keep the original message, including related locations, for all other
+# driver failures.
+fn _cli_driver_diagnostic(path: text, raw: text, source: text) -> CheckDiagnostic:
+    if raw.starts_with("HIR lowering error in "):
+        val lowered = check_lowering_diagnostic(path, raw, source)
+        if lowered.code != "semantic":
+            return lowered
     if raw.starts_with("[typecheck] "):
         val parts = raw.split("|||")[0].split(": ")
         if parts.len() == 4 and parts[2] == "type mismatch" and parts[3].starts_with("expected "):
@@ -232,12 +287,12 @@ fn _cli_driver_diagnostic(path: text, raw: text) -> CheckDiagnostic:
                     help: "change the annotation or use a value with the declared type")
     CheckDiagnostic(path: path, code: "semantic", message: raw)
 
-pub fn check_semantic_failure_json(path: text, check_errors: [text], import_json: [text]) -> text:
+pub fn check_semantic_failure_json(path: text, check_errors: [text], import_json: [text], source: text = "") -> text:
     var records: [text] = []
     for warning in import_json:
         records.push(warning)
     if check_errors.len() == 0:
-        records.push(check_diagnostic_json(_cli_driver_diagnostic(path, "{path}: semantic check incomplete")))
+        records.push(check_diagnostic_json(_cli_driver_diagnostic(path, "{path}: semantic check incomplete", source)))
     for diagnostic in check_errors:
-        records.push(check_diagnostic_json(_cli_driver_diagnostic(path, diagnostic)))
+        records.push(check_diagnostic_json(_cli_driver_diagnostic(path, diagnostic, source)))
     records.join(",")
