@@ -1253,8 +1253,17 @@ pub fn shard_tree_budget_kb_for(declared_kb: i64, cgroup_kb: i64) -> i64:
 # spawn (its peak_live_workers line reports what really ran).
 pub const SHARD_FLOOR_UNKNOWN_PARENT_KB_V1: i64 = 4194304
 
+# One build thread (2026-12-15): the same guarded conditions admit the ONE
+# requested worker when coordinator + one estimate fit the enforced cap. The
+# 60/40 reserve alone refused a 26 GiB MIR worker inside a 31 GiB cap (no
+# serial fallback), which made "pin the phase to one build thread" -- the
+# tree RSS policy's own remedy -- refuse every MIR-sharded row. Bug
+# phase2_one_thread_mir_admission_frontend_share_2026-12-15.
+fn shard_floor_target_v1(requested: i64) -> i64:
+    if requested >= 2: 2 else: requested
+
 fn shard_floor_needs_host_measurements_v1(requested: i64, cap: i64, tree_kb: i64, budget_kb: i64) -> bool:
-    requested >= 2 and cap < 2 and tree_kb > 0 and budget_kb > 0
+    requested >= 1 and cap < shard_floor_target_v1(requested) and tree_kb > 0 and budget_kb > 0
 
 pub fn shard_threads_guarded_floor_v1(requested: i64, cap: i64, tree_kb: i64,
         avail_kb: i64, headroom_kb: i64, budget_kb: i64, parent_peak_kb: i64,
@@ -1263,8 +1272,9 @@ pub fn shard_threads_guarded_floor_v1(requested: i64, cap: i64, tree_kb: i64,
     if rss_mode != "enforce": return cap
     if avail_kb <= 0 or headroom_kb < 0 or tree_kb > avail_kb - headroom_kb: return cap
     val parent_kb = if parent_peak_kb >= 0: parent_peak_kb else: SHARD_FLOOR_UNKNOWN_PARENT_KB_V1
-    if budget_kb > (tree_kb - parent_kb) / 2: return cap
-    2
+    val target = shard_floor_target_v1(requested)
+    if budget_kb > (tree_kb - parent_kb) / target: return cap
+    target
 
 # An explicit opt-out disables the host estimate, not a known enclosing cap
 # (declared budget or cgroup memory.max). Host config max_threads

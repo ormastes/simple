@@ -18,7 +18,9 @@ Enforced tree cap was 32505856 KiB.
 3. The row owner sets `SIMPLE_MIR_SHARDING=1`; the compiler's MIR pool admits against the same declared tree budget
    (`shard_tree_budget_kb_for` keeps the smaller of declared and cap) -> 3000000 - 1117200 < one MIR worker -> 0 -> refusal.
 
-## Fix
+## Fix (two parts)
+1. Compiler: `shard_threads_guarded_floor_v1` admits the one requested worker under an enforcing guard when coordinator + estimate fit the cap (the 60/40 reserve alone gave 0 inside a 31 GiB cap).
+2. Shell:
 `bootstrap_phase_c_run_tool_build` scopes the tree budget to the enforced cap (or a stricter inherited budget) for
 the row on the non-fanout two-pass MIR route only. `--threads 1` still bounds frontend pools to one worker. Compiler
 admission is unchanged and still refuses when one worker does not fit.
