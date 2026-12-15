@@ -71,6 +71,8 @@ pub struct LlvmBackend {
     pub(super) use_map: std::collections::HashMap<String, String>,
     /// Return types for functions declared in the current MIR module.
     pub(super) function_return_types: RefCell<std::collections::HashMap<String, crate::hir::TypeId>>,
+    /// Functions that have an actual MIR body in the current module.
+    pub(super) bodied_functions: RefCell<std::collections::HashSet<String>>,
     /// `@abi("system")` externs declared stdcall on Windows x86: name -> return TypeId
     /// (used to pick sext/zext when widening narrow integer returns).
     pub(super) system_abi_rets: RefCell<std::collections::HashMap<String, crate::hir::TypeId>>,
@@ -375,6 +377,7 @@ impl LlvmBackend {
                 runtime_shadow_exports: Default::default(),
                 use_map: std::collections::HashMap::new(),
                 function_return_types: RefCell::new(std::collections::HashMap::new()),
+                bodied_functions: RefCell::new(std::collections::HashSet::new()),
                 system_abi_rets: RefCell::new(std::collections::HashMap::new()),
                 module_prefix: None,
                 vtable_trait_redirects: RefCell::new(std::collections::BTreeMap::new()),
@@ -2311,6 +2314,7 @@ impl NativeBackend for LlvmBackend {
         // First pass: forward-declare all function signatures
         // This is necessary so that functions can call each other regardless of compilation order
         self.function_return_types.borrow_mut().clear();
+        self.bodied_functions.borrow_mut().clear();
         for func in &module.functions {
             let has_body = !func.blocks.is_empty();
             if !has_body && !referenced_function_names.contains(func.name.as_str()) {
@@ -2349,6 +2353,9 @@ impl NativeBackend for LlvmBackend {
             self.function_return_types
                 .borrow_mut()
                 .insert(func.name.clone(), func.return_type);
+            if has_body {
+                self.bodied_functions.borrow_mut().insert(resolved_name.to_string());
+            }
             self.declare_function_with_linkage(resolved_name, &param_types, &func.return_type, has_body)?;
             #[cfg(feature = "llvm")]
             if has_body {
