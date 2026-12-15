@@ -30,11 +30,14 @@ struct CollectionModuleAnalysisV1:
     # Indexes refer to plans in this analysis snapshot.
     declared_u32_ranges: Dict<i64, ProcessingDeclaredU32Range> = {}
     source_field_reads: Dict<i64, CollectionFieldUse> = {}
+    # HIR work-stack pops spent by the whole analysis (AC07 traversal bound).
+    hir_frames_visited: i64 = 0
 
 class CollectionRegionCollectorV1:
     work: [HirChildFrame]
     plans: [CollectionPlan]
     blockers: [text]
+    frames_visited: i64 = 0
 
 impl HirChildFrameSink for CollectionRegionCollectorV1:
     me push_hir_child_frame(frame: HirChildFrame):
@@ -42,7 +45,7 @@ impl HirChildFrameSink for CollectionRegionCollectorV1:
 
 impl CollectionRegionCollectorV1:
     static fn new() -> CollectionRegionCollectorV1:
-        CollectionRegionCollectorV1(work: [], plans: [], blockers: [])
+        CollectionRegionCollectorV1(work: [], plans: [], blockers: [], frames_visited: 0)
 
     me scan(function_symbol_id: i64, registry: CollectionOperationRegistry,
             index: U32DeclarationIndex, symbols: SymbolTable? = None):
@@ -63,6 +66,7 @@ impl CollectionRegionCollectorV1:
             # guard precedes pop without an intervening mutation. Project the
             # present payload before matching or expanding its enum owner.
             val frame: HirChildFrame = self.work.pop().unwrap()
+            self.frames_visited = self.frames_visited + 1
             var expand = true
             match frame:
                 case HirChildFrame.Block(block):
@@ -171,7 +175,8 @@ fn analyze_collection_module_v1(
                 collector.scan(function.symbol.id, registry, index, Some(module.symbols))
     val analysis = CollectionModuleAnalysisV1(facts: facts, findings: findings,
         plans: collector.plans, blockers: collector.blockers,
-        source_field_reads: collection_module_source_reads(collector.plans, module.structs))
+        source_field_reads: collection_module_source_reads(collector.plans, module.structs),
+        hir_frames_visited: facts.frames_visited + collector.frames_visited)
     if body_digest == "": return analysis
     collection_scope_u32_ranges(module, analysis, body_digest)
 
@@ -194,7 +199,8 @@ pub fn collection_scope_u32_ranges(module: HirModule, analysis: CollectionModule
                 case Err(reason): blockers.push(reason)
     CollectionModuleAnalysisV1(facts: analysis.facts, findings: analysis.findings,
         plans: analysis.plans, blockers: blockers, declaration_body_digest: body_digest,
-        declared_u32_ranges: descriptors, source_field_reads: analysis.source_field_reads)
+        declared_u32_ranges: descriptors, source_field_reads: analysis.source_field_reads,
+        hir_frames_visited: analysis.hir_frames_visited)
 
-export CollectionRegionAnalysisV1, CollectionModuleAnalysisV1
+export CollectionRegionAnalysisV1, CollectionModuleAnalysisV1, CollectionRegionCollectorV1
 export collect_collection_expr_plans_v1, analyze_collection_module_v1
