@@ -1,6 +1,6 @@
 # Private Windows gitlink checkout representation
 
-**Status:** FIXING — projected from `bug_db.sdn` status `fixing` on 2026-12-11; this record had no Status line.
+**Status:** fix-implemented-verification-pending — fix landed in a7e75607f405 (`--private-windows-gitlink` pin mode, producer-controller wiring, owner fixture). Not fixed/closed until native verification passes. Native verification command: `python scripts/check/fixtures/private-windows-gitlink-owner.py -v` (needs initialized SPipe objects, bounded Windows Job owner, 900 s ceiling).
 
 Central ID: `msvc_private_pin_gitlink_native_reparse_2026_11_30`.
 
