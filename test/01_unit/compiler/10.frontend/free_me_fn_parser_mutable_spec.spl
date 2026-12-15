@@ -1,0 +1,65 @@
+# @cover src/compiler/10.frontend/core/_ParserDecls/enum_module_body.spl
+# @cover src/compiler/10.frontend/_FlatAstBridge/convert_nodes.spl
+"""
+# A module-level `me` fn reaches the frontend as a mutable fn
+
+The core parser routed a module-level `me name(...)` through `parse_fn_decl(0)`
+with no `me` marker, and `convert_decl_fn` passed `is_mutable: false`, so every
+free `me` fn reached HIR and MIR as a plain fn: native site J copied the
+receiver on entry and its writes were lost (NAMED 1 / SELF 1 on a Stage 2).
+Mode 2 in the decl async slot now marks it, exactly as a `me` method.
+See doc/08_tracking/bug/db/native_free_me_fn_receiver_write_lost_2026-12-16.sdn.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.Logger
+use compiler.frontend.frontend.parse_full_frontend
+
+val FREE_ME_SOURCE = (
+    "struct W:\n" +
+    "    n: i64\n" +
+    "\n" +
+    "me bump_named(w: W, v: i64):\n" +
+    "    w.n = w.n + v\n" +
+    "\n" +
+    "me bump_self(self: W, v: i64):\n" +
+    "    self.n = self.n + v\n" +
+    "\n" +
+    "pub me bump_pub(w: W, v: i64):\n" +
+    "    w.n = w.n + v\n" +
+    "\n" +
+    "static me bump_static(w: W, v: i64):\n" +
+    "    w.n = w.n + v\n" +
+    "\n" +
+    "fn plain(w: W) -> i64:\n" +
+    "    w.n\n" +
+    "\n" +
+    "async fn later(v: i64) -> i64:\n" +
+    "    v\n")
+
+describe "free me fn frontend flags":
+    it "marks free me fns mutable and not async, whatever the receiver name":
+        val parsed = parse_full_frontend(FREE_ME_SOURCE, "testdata/free_me_fn.spl", "free_me_fn", Logger(level: 0))
+        expect(parsed.functions.contains_key("bump_named")).to_equal(true)
+        expect(parsed.functions["bump_named"].is_mutable).to_equal(true)
+        expect(parsed.functions["bump_named"].is_async).to_equal(false)
+        expect(parsed.functions["bump_self"].is_mutable).to_equal(true)
+        expect(parsed.functions["bump_self"].is_async).to_equal(false)
+
+    it "parses pub me and static me as mutable free fns":
+        val parsed = parse_full_frontend(FREE_ME_SOURCE, "testdata/free_me_fn.spl", "free_me_fn", Logger(level: 0))
+        expect(parsed.functions.contains_key("bump_pub")).to_equal(true)
+        expect(parsed.functions["bump_pub"].is_mutable).to_equal(true)
+        expect(parsed.functions["bump_pub"].is_async).to_equal(false)
+        expect(parsed.functions.contains_key("bump_static")).to_equal(true)
+        expect(parsed.functions["bump_static"].is_mutable).to_equal(true)
+        expect(parsed.functions["bump_static"].is_async).to_equal(false)
+
+    it "leaves plain fn and async fn unchanged":
+        val parsed = parse_full_frontend(FREE_ME_SOURCE, "testdata/free_me_fn.spl", "free_me_fn", Logger(level: 0))
+        expect(parsed.functions["plain"].is_mutable).to_equal(false)
+        expect(parsed.functions["plain"].is_async).to_equal(false)
+        # parse_full_frontend runs desugar_async, which clears is_async on the
+        # rewritten fn; mode 1 must still never read as a me fn.
+        expect(parsed.functions.contains_key("later")).to_equal(true)
+        expect(parsed.functions["later"].is_mutable).to_equal(false)
