@@ -102,6 +102,15 @@ struct Frame<'h> {
 
 pub(super) struct StoredArrayCopyPlanner<'p> {
     pub is_array: &'p dyn Fn(TypeId) -> bool,
+    /// A class (reference) type, or a struct whose kind was never recorded:
+    /// two places of this type may name the same object.
+    pub is_ref: &'p dyn Fn(TypeId) -> bool,
+    /// `(ty, c)`: a value of type `ty` can hold an object of class `c` below
+    /// it (through fields, elements, variants), `c` itself excluded.
+    pub reaches: &'p dyn Fn(TypeId, TypeId) -> bool,
+    /// A builtin receiver (array, dict, tuple, `Option`/`Result`, scalar):
+    /// only its `MUTATING_METHODS` write what it holds.
+    pub builtin_receiver: &'p dyn Fn(TypeId) -> bool,
     scalar_projection: &'p dyn Fn(&str, &HirExpr) -> bool,
     /// `reads_param_only(callee, pos, nargs)`.
     pub ro: &'p dyn Fn(&str, usize, usize) -> bool,
@@ -140,9 +149,10 @@ pub(super) struct StoredArrayCopyPlanner<'p> {
     param_count: usize,
     /// Memoized by stable HIR body address and parameter index for this plan.
     writes: std::cell::RefCell<std::collections::HashMap<(usize, usize), bool>>,
-    /// `owner_method_may_write`, memoized by method body address and the
-    /// watched path below its `self`.
-    owner_writes: std::cell::RefCell<std::collections::HashMap<(usize, Vec<Pat>), bool>>,
+    /// `owner_method_may_write`, memoized by method body address, the
+    /// watched path below its `self` and the alias key.
+    owner_writes:
+        std::cell::RefCell<std::collections::HashMap<(usize, Option<Vec<Pat>>, Option<(TypeId, Vec<Pat>)>), bool>>,
     depth: std::cell::Cell<usize>,
 }
 
@@ -153,10 +163,22 @@ enum Probe<'w> {
     /// the stored place (source side) or the store slot (holder side).
     /// The flag marks a holder probe: rebinding statements do not end its
     /// scan, because a holder's aliases (`holder_names`) are bound by them.
-    Changes(&'w [Pat], bool),
+    /// The [`Alias`] key, when set, also matches writes through any other
+    /// place that reaches the same class object.
+    Changes(&'w [Pat], bool, Alias<'w>),
     /// Mentioned at all.
     Mentions,
 }
+
+/// The innermost class-typed object on a watched place and the steps from it
+/// to the stored array (`r.live.data` with `live: Pixels` -> `(Pixels,
+/// [data])`). Field paths below one root are disjoint storage only through
+/// value steps: below a class step another place (`r.shadow`, a local `px`,
+/// a global `G`, `xs[i].live`) may hold the same object, so a write through
+/// any place reaching a `C` object and then the steps `S` may write the
+/// stored array. `None` when the place has no class step.
+/// Bug: doc/08_tracking/bug/db/stored_array_copy_planner_class_field_aliasing_2026-12-15.sdn
+type Alias<'w> = Option<(TypeId, &'w [Pat])>;
 
 /// One step of a watched place path.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -352,8 +374,10 @@ impl<'p> StoredArrayCopyPlanner<'p> {
             return;
         }
         let src = place_pats(v).map(|(_, p)| p).unwrap_or_default();
+        let alias = self.alias_key(v);
+        let alias = alias.as_ref().map(|(c, s)| (*c, s.as_slice()));
         // The cheap liveness test runs before the holder-name fixpoint.
-        let copy = self.after(r, Probe::Changes(&src, false), rest, frames)
+        let copy = self.after(r, Probe::Changes(&src, false, alias), rest, frames)
             || (r < self.param_count
                 || self.after(r, Probe::Mentions, rest, frames)
                 // `val p = P(arr: a); b = a; b[0] = 9`: another container
@@ -367,7 +391,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                         && holder_names(*h, slot, rest, frames).map_or(true, |names| {
                             names
                                 .into_iter()
-                                .any(|(n, s)| self.after(n, Probe::Changes(&s, true), rest, frames))
+                                .any(|(n, s)| self.after(n, Probe::Changes(&s, true, None), rest, frames))
                         })
                 });
         if copy {
@@ -404,7 +428,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         // Treat recursive edges as potential writes until the scan completes.
         self.writes.borrow_mut().insert(key, true);
         self.depth.set(depth + 1);
-        let hit = self.scan_list(body, idx, Probe::Changes(&[], false));
+        let hit = self.scan_list(body, idx, Probe::Changes(&[], false, None));
         self.depth.set(depth);
         self.writes.borrow_mut().insert(key, hit);
         hit
@@ -417,11 +441,17 @@ impl<'p> StoredArrayCopyPlanner<'p> {
     /// through an alias), never lets bare `self` escape, and every method it
     /// calls on `self` is cleared the same way. No single body, recursion and
     /// the depth cap all count as a write.
-    fn owner_method_may_write(&self, recv: TypeId, method: &str, watch: &[Pat]) -> bool {
+    /// `watch` is `None` when `self` is not on the watched path, only a
+    /// holder of an object of the alias class somewhere below it.
+    fn owner_method_may_write(&self, recv: TypeId, method: &str, watch: Option<&[Pat]>, alias: Alias<'_>) -> bool {
         let Some((body, me)) = (self.method_self)(recv, method) else {
             return true;
         };
-        let key = (body.as_ptr() as usize, watch.to_vec());
+        let key = (
+            body.as_ptr() as usize,
+            watch.map(|w| w.to_vec()),
+            alias.map(|(c, s)| (c, s.to_vec())),
+        );
         if let Some(hit) = self.owner_writes.borrow().get(&key) {
             return *hit;
         }
@@ -431,37 +461,53 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         }
         self.owner_writes.borrow_mut().insert(key.clone(), true);
         self.depth.set(depth + 1);
-        let hit = body.iter().any(|s| self.self_stmt_touches(s, me, watch));
+        let hit = body.iter().any(|s| self.self_stmt_touches(s, me, watch, alias));
         self.depth.set(depth);
         self.owner_writes.borrow_mut().insert(key, hit);
         hit
     }
 
-    fn self_stmt_touches(&self, stmt: &HirStmt, me: usize, watch: &[Pat]) -> bool {
+    fn self_stmt_touches(&self, stmt: &HirStmt, me: usize, watch: Option<&[Pat]>, alias: Alias<'_>) -> bool {
         matches!(stmt, HirStmt::Let { local_index, .. } if *local_index == me)
             || stmt_direct_exprs(stmt)
                 .into_iter()
-                .any(|e| self.self_expr_touches(e, me, watch))
+                .any(|e| self.self_expr_touches(e, me, watch, alias))
             || child_stmt_lists(stmt)
                 .into_iter()
-                .any(|l| l.iter().any(|s| self.self_stmt_touches(s, me, watch)))
+                .any(|l| l.iter().any(|s| self.self_stmt_touches(s, me, watch, alias)))
     }
 
-    fn self_expr_touches(&self, e: &HirExpr, me: usize, watch: &[Pat]) -> bool {
+    fn self_expr_touches(&self, e: &HirExpr, me: usize, watch: Option<&[Pat]>, alias: Alias<'_>) -> bool {
+        // A bare object of the alias class (a local, a parameter, a global)
+        // escapes like bare `self`.
+        let alias_object = |e: &HirExpr| alias.is_some_and(|(c, _)| e.ty == c);
         match &e.kind {
             // Bare `self` anywhere else (an argument, a binding, a return)
             // escapes to code not scanned here.
-            HirExprKind::Local(x) => *x == me,
+            HirExprKind::Local(x) => *x == me || alias_object(e),
+            HirExprKind::Global(_) => alias_object(e),
             HirExprKind::MethodCall {
                 receiver, method, args, ..
             } if is_local(receiver, me) => {
-                args.iter().any(|a| self.self_expr_touches(a, me, watch))
-                    || self.owner_method_may_write(receiver.ty, method, watch)
+                args.iter().any(|a| self.self_expr_touches(a, me, watch, alias))
+                    || self.owner_method_may_write(receiver.ty, method, watch, alias)
             }
-            HirExprKind::FieldAccess { .. } | HirExprKind::Index { .. } if root_local(e) == Some(me) => {
-                let path = place_pats(e).map(|(_, p)| p).unwrap_or_default();
-                if pats_prefix(&path, watch) || pats_prefix(watch, &path) {
+            HirExprKind::FieldAccess { .. } | HirExprKind::Index { .. } if place_root(e).is_some() => {
+                // Any place reaching an object of the alias class, then
+                // overlapping the steps to the stored array (`self.shadow.data`
+                // when `self.live` may be the same `Pixels`, `G.data`).
+                if alias.is_some_and(|(c, s)| {
+                    self.alias_rests(e, c)
+                        .iter()
+                        .any(|w| pats_prefix(w, s) || pats_prefix(s, w))
+                }) {
                     return true;
+                }
+                if let (Some(watch), Some(me_root)) = (watch, root_local(e)) {
+                    let path = place_pats(e).map(|(_, p)| p).unwrap_or_default();
+                    if me_root == me && (pats_prefix(&path, watch) || pats_prefix(watch, &path)) {
+                        return true;
+                    }
                 }
                 // A disjoint place: only its index expressions can reach `self`.
                 let mut cur = e;
@@ -469,7 +515,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                     match &cur.kind {
                         HirExprKind::FieldAccess { receiver, .. } => cur = receiver,
                         HirExprKind::Index { receiver, index } => {
-                            if self.self_expr_touches(index, me, watch) {
+                            if self.self_expr_touches(index, me, watch, alias) {
                                 return true;
                             }
                             cur = receiver;
@@ -479,7 +525,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                 }
             }
             HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
-                stmts.iter().any(|s| self.self_stmt_touches(s, me, watch))
+                stmts.iter().any(|s| self.self_stmt_touches(s, me, watch, alias))
             }
             // A closure body may run later, with its captures numbered apart
             // from this body's locals.
@@ -490,7 +536,9 @@ impl<'p> StoredArrayCopyPlanner<'p> {
             _ => {
                 let mut children = Vec::new();
                 expr_children(e, &mut children);
-                children.into_iter().any(|c| self.self_expr_touches(c, me, watch))
+                children
+                    .into_iter()
+                    .any(|c| self.self_expr_touches(c, me, watch, alias))
             }
         }
     }
@@ -506,6 +554,75 @@ impl<'p> StoredArrayCopyPlanner<'p> {
             HirExprKind::FieldAccess { .. } | HirExprKind::Index { .. } => root_local(v),
             _ => None,
         }
+    }
+
+    /// The alias key of stored place `v`: its innermost class-typed object
+    /// (the root included) and the steps from it to `v`.
+    fn alias_key(&self, v: &HirExpr) -> Option<(TypeId, Vec<Pat>)> {
+        let (chain, pats) = place_chain(v)?;
+        // The last node is the stored array itself.
+        (0..chain.len() - 1)
+            .rev()
+            .find(|i| (self.is_ref)(chain[*i].ty))
+            .map(|i| (chain[i].ty, pats[i..].to_vec()))
+    }
+
+    /// For every object of class `c` on place `e` (the root included), the
+    /// steps from it to the end of `e`.
+    fn alias_rests(&self, e: &HirExpr, c: TypeId) -> Vec<Vec<Pat>> {
+        let Some((chain, pats)) = place_chain(e) else {
+            return Vec::new();
+        };
+        chain
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.ty == c)
+            .map(|(i, _)| pats[i..].to_vec())
+            .collect()
+    }
+
+    /// `x.method(..)` writes the stored array through an alias of its class
+    /// object: a mutating builtin on a place at or below the array, or an owner
+    /// method of an object at or above it that may write the rest of the path.
+    fn alias_method_writes(&self, receiver: &HirExpr, method: &str, probe: Probe<'_>) -> bool {
+        let Probe::Changes(_, _, Some((c, s))) = probe else {
+            return false;
+        };
+        self.alias_rests(receiver, c).iter().any(|w| {
+            if (self.is_array)(receiver.ty) {
+                pats_prefix(s, w) && MUTATING_METHODS.contains(&method)
+            } else {
+                pats_prefix(w, s) && self.owner_method_may_write(receiver.ty, method, Some(&s[w.len()..]), Some((c, s)))
+            }
+        }) || !(self.is_array)(receiver.ty)
+            && (self.reaches)(receiver.ty, c)
+            && if (self.builtin_receiver)(receiver.ty) {
+                // `d.get(k)` / `opt.is_some()` on a builtin holder reads it;
+                // only a mutating builtin can store into or take from it.
+                MUTATING_METHODS.contains(&method)
+            } else {
+                // `r2.poke_live()`: a holder of a `C` object below its `self`.
+                self.owner_method_may_write(receiver.ty, method, None, Some((c, s)))
+            }
+    }
+
+    /// Argument `a` is (inside, or an owner of) the watched place of `r`, or
+    /// of an alias of its class object, so a callee writing it writes that place.
+    fn arg_reaches(&self, a: &HirExpr, r: usize, probe: Probe<'_>) -> bool {
+        let Probe::Changes(watch, _, alias) = probe else {
+            return false;
+        };
+        !is_scalar(a.ty)
+            && (root_local(a) == Some(r)
+                && place_pats(a).is_some_and(|(_, w)| pats_prefix(watch, &w) || pats_prefix(&w, watch))
+                || alias.is_some_and(|(c, s)| {
+                    // `poke(r2)` with `r2` holding a `C` object below it.
+                    (self.reaches)(a.ty, c)
+                        || self
+                            .alias_rests(a, c)
+                            .iter()
+                            .any(|w| pats_prefix(s, w) || pats_prefix(w, s))
+                }))
     }
 
     fn after(&self, r: usize, probe: Probe<'_>, rest: &[HirStmt], frames: &[Frame<'_>]) -> bool {
@@ -539,7 +656,9 @@ impl<'p> StoredArrayCopyPlanner<'p> {
             if self.stmt_hits(stmt, r, probe) {
                 return true;
             }
-            if rebinds && !matches!(probe, Probe::Changes(_, true)) {
+            // Rebinding `r` does not end the other holders of an aliased
+            // class object.
+            if rebinds && !matches!(probe, Probe::Changes(_, true, _) | Probe::Changes(_, _, Some(_))) {
                 return false;
             }
         }
@@ -555,10 +674,16 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                 None => false,
             },
             HirStmt::Assign { target, value } => {
-                if let Probe::Changes(watch, _) = probe {
-                    // A write strictly below the watched place writes its buffer.
+                if let Probe::Changes(watch, _, alias) = probe {
+                    // A write strictly below the watched place writes its buffer,
+                    // through `r` or through any place holding its class object.
                     if place_pats(target)
                         .is_some_and(|(t, w)| t == r && w.len() > watch.len() && pats_prefix(watch, &w))
+                        || alias.is_some_and(|(c, s)| {
+                            self.alias_rests(target, c)
+                                .iter()
+                                .any(|w| w.len() > s.len() && pats_prefix(s, w))
+                        })
                     {
                         return true;
                     }
@@ -609,12 +734,15 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         // POSITIVE mutation only: reads, comparisons, captures, returns,
         // stores into other holders and read-only hand-offs are not writes.
         match &e.kind {
+            HirExprKind::MethodCall { receiver, method, .. } if self.alias_method_writes(receiver, method, probe) => {
+                true
+            }
             // A user method writing its by-value parameter writes the
             // caller's array, exactly like `set_at(a, ..)` below.
             HirExprKind::MethodCall {
                 receiver, method, args, ..
             } if args.iter().enumerate().any(|(pos, a)| {
-                arg_reaches(a, r, probe)
+                self.arg_reaches(a, r, probe)
                     && (self.method_param)(receiver.ty, method, pos).is_some_and(|p| {
                         p.map_or(true, |(body, idx)| self.param_written(body, idx))
                     })
@@ -624,7 +752,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
             }
             // UFCS free function writing its first parameter writes the receiver.
             HirExprKind::MethodCall { receiver, method, .. }
-                if arg_reaches(receiver, r, probe)
+                if self.arg_reaches(receiver, r, probe)
                     && (self.ufcs_receiver)(receiver.ty, method)
                         .is_some_and(|p| p.map_or(true, |(body, idx)| self.param_written(body, idx))) =>
             {
@@ -633,7 +761,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
             HirExprKind::MethodCall {
                 receiver, method, args, ..
             } if root_local(receiver) == Some(r) => {
-                let deep = matches!(probe, Probe::Changes(watch, _)
+                let deep = matches!(probe, Probe::Changes(watch, _, _)
                     if place_pats(receiver).is_some_and(|(_, w)| pats_prefix(watch, &w)));
                 // A user method on an enclosing object can write its array
                 // field -- unless its body (and every method it calls on
@@ -643,9 +771,9 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                 // (fresh_seed_prepare_text_copies_atlas_2026-12-15).
                 let owner = !(self.is_array)(receiver.ty)
                     && match probe {
-                        Probe::Changes(watch, _) => place_pats(receiver).is_some_and(|(_, w)| {
+                        Probe::Changes(watch, _, alias) => place_pats(receiver).is_some_and(|(_, w)| {
                             pats_prefix(&w, watch)
-                                && self.owner_method_may_write(receiver.ty, method, &watch[w.len()..])
+                                && self.owner_method_may_write(receiver.ty, method, Some(&watch[w.len()..]), alias)
                         }),
                         Probe::Mentions => false,
                     };
@@ -655,7 +783,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
             HirExprKind::Call { func, args }
                 if matches!(&func.kind, HirExprKind::Global(callee)
                 if args.iter().enumerate().any(|(pos, a)| {
-                    arg_reaches(a, r, probe)
+                    self.arg_reaches(a, r, probe)
                             && ((self.mut_param)(callee, pos)
                                 || (self.foreign_callee)(callee)
                                 || (self.callee_param)(callee, pos)
@@ -667,11 +795,12 @@ impl<'p> StoredArrayCopyPlanner<'p> {
             // A callee with no body to scan -- a function value (`cb(a)`) or a
             // trait static on a type parameter (`T.poke(a)`) -- may write.
             HirExprKind::Call { func, args }
-                if !matches!(func.kind, HirExprKind::Global(_)) && args.iter().any(|a| arg_reaches(a, r, probe)) =>
+                if !matches!(func.kind, HirExprKind::Global(_))
+                    && args.iter().any(|a| self.arg_reaches(a, r, probe)) =>
             {
                 true
             }
-            HirExprKind::TypeParamStaticCall { args, .. } if args.iter().any(|a| arg_reaches(a, r, probe)) => true,
+            HirExprKind::TypeParamStaticCall { args, .. } if args.iter().any(|a| self.arg_reaches(a, r, probe)) => true,
             HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
                 stmts.iter().any(|s| self.stmt_hits(s, r, probe))
             }
@@ -756,6 +885,46 @@ impl<'a> MirLowerer<'a> {
             return HashSet::new();
         };
         let is_array = |ty: TypeId| registry.get_array_element(ty).is_some();
+        // A struct not known to be a value struct may be shared by reference.
+        let is_ref = |ty: TypeId| match registry.get(ty) {
+            Some(HirType::Struct { name, .. }) => self.type_value_kinds.get(name) != Some(&true),
+            Some(HirType::ExternClass { .. }) => true,
+            _ => false,
+        };
+        // Memoized per type registry (cleared where it is set), not per function.
+        let reach_memo = &self.stored_array_reach_memo;
+        let reaches = |ty: TypeId, c: TypeId| -> bool {
+            if let Some(hit) = reach_memo.borrow().get(&(ty, c)) {
+                return *hit;
+            }
+            let mut seen = HashSet::new();
+            let mut stack = vec![ty];
+            let mut hit = false;
+            while let Some(t) = stack.pop() {
+                if !seen.insert(t) {
+                    continue;
+                }
+                let inner: Vec<TypeId> = match registry.get(t) {
+                    Some(HirType::Struct { fields, .. }) => fields.iter().map(|(_, f)| *f).collect(),
+                    Some(HirType::Enum { variants, .. }) => {
+                        variants.iter().flat_map(|(_, v)| v.iter().flatten().copied()).collect()
+                    }
+                    Some(HirType::Array { element, .. }) => vec![*element],
+                    Some(HirType::Dict { key, value }) => vec![*key, *value],
+                    Some(HirType::Tuple(items)) | Some(HirType::Union { variants: items }) => items.clone(),
+                    Some(HirType::LabeledTuple(items)) => items.iter().map(|(_, t)| *t).collect(),
+                    Some(HirType::Pointer { inner, .. }) => vec![*inner],
+                    _ => Vec::new(),
+                };
+                if inner.contains(&c) {
+                    hit = true;
+                    break;
+                }
+                stack.extend(inner);
+            }
+            reach_memo.borrow_mut().insert((ty, c), hit);
+            hit
+        };
         let summary = &self.borrow_summary;
         let ro = |callee: &str, pos: usize, nargs: usize| summary.reads_param_only(callee, pos, nargs);
         let callee_param = |callee: &str, pos: usize| -> Option<(&[HirStmt], usize)> {
@@ -865,6 +1034,13 @@ impl<'a> MirLowerer<'a> {
         };
         let mut planner = StoredArrayCopyPlanner {
             is_array: &is_array,
+            is_ref: &is_ref,
+            reaches: &reaches,
+            builtin_receiver: &|ty| {
+                is_builtin(ty)
+                    || matches!(registry.get(ty), Some(HirType::Enum { name, .. })
+                        if name == "Option" || name == "Result" || name.starts_with("Option<") || name.starts_with("Result<"))
+            },
             scalar_projection: &|name, literal| self.literal_scalar_projection(name, literal),
             ro: &ro,
             callee_param: &callee_param,
@@ -932,13 +1108,35 @@ fn pats_prefix(watch: &[Pat], path: &[Pat]) -> bool {
             .all(|(a, b)| *a == Pat::Any || *b == Pat::Any || a == b)
 }
 
-/// Argument `a` is (inside, or an owner of) the watched place of `r`, so a
-/// callee writing it writes that place.
-fn arg_reaches(a: &HirExpr, r: usize, probe: Probe<'_>) -> bool {
-    root_local(a) == Some(r)
-        && !is_scalar(a.ty)
-        && matches!(probe, Probe::Changes(watch, _)
-            if place_pats(a).is_some_and(|(_, w)| pats_prefix(watch, &w) || pats_prefix(&w, watch)))
+/// The nodes of a place rooted at a local or a global, root first, and its
+/// steps (`steps[i]` leads from `nodes[i]` to `nodes[i + 1]`).
+fn place_chain(e: &HirExpr) -> Option<(Vec<&HirExpr>, Vec<Pat>)> {
+    let mut nodes = vec![e];
+    let mut cur = e;
+    loop {
+        match &cur.kind {
+            HirExprKind::FieldAccess { receiver, .. } | HirExprKind::Index { receiver, .. } => {
+                cur = receiver;
+                nodes.push(cur);
+            }
+            HirExprKind::Local(_) | HirExprKind::Global(_) => break,
+            _ => return None,
+        }
+    }
+    nodes.reverse();
+    let steps = nodes[1..]
+        .iter()
+        .map(|n| match &n.kind {
+            HirExprKind::FieldAccess { field_index, .. } => Pat::Field(*field_index),
+            _ => Pat::Index,
+        })
+        .collect();
+    Some((nodes, steps))
+}
+
+/// The root of a place, when it is a local or a global.
+fn place_root(e: &HirExpr) -> Option<&HirExpr> {
+    place_chain(e).map(|(nodes, _)| nodes[0])
 }
 
 fn is_scalar(ty: TypeId) -> bool {

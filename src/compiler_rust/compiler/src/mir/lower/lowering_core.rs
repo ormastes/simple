@@ -522,6 +522,9 @@ pub struct MirLowerer<'a> {
     /// Stored array-local values (`HirExpr` address) that get a private
     /// `rt_array_copy` (`stored_array_copy.rs`).
     pub(super) stored_array_copies: HashSet<usize>,
+    /// `stored_array_copy.rs` type-reachability memo `(ty, class) -> holds`,
+    /// valid for the current `type_registry` (cleared when it is set).
+    pub(super) stored_array_reach_memo: std::cell::RefCell<HashMap<(TypeId, TypeId), bool>>,
     /// Registers of the planned fresh call-argument temporaries
     /// (`struct_return_releases.arg_temp_sources`), by expression address;
     /// `None` once a node lowered twice or not through the plain call arm.
@@ -779,6 +782,7 @@ impl<'a> MirLowerer<'a> {
             aliased_struct_params: HashSet::new(),
             struct_copy_elided_lets: HashSet::new(),
             stored_array_copies: HashSet::new(),
+            stored_array_reach_memo: Default::default(),
             struct_return_releases: Default::default(),
             struct_release_ready: std::collections::HashSet::new(),
             last_fresh_wrapped_if: None,
@@ -902,6 +906,7 @@ impl<'a> MirLowerer<'a> {
             aliased_struct_params: HashSet::new(),
             struct_copy_elided_lets: HashSet::new(),
             stored_array_copies: HashSet::new(),
+            stored_array_reach_memo: Default::default(),
             struct_return_releases: Default::default(),
             struct_release_ready: std::collections::HashSet::new(),
             last_fresh_wrapped_if: None,
@@ -2568,6 +2573,7 @@ impl<'a> MirLowerer<'a> {
     /// Set type registry reference for looking up unit type constraints
     pub fn with_type_registry(mut self, registry: &'a crate::hir::TypeRegistry) -> Self {
         self.type_registry = Some(registry);
+        self.stored_array_reach_memo.borrow_mut().clear();
         self
     }
 
@@ -3556,6 +3562,7 @@ impl<'a> MirLowerer<'a> {
 
         // Store reference to type registry for unit type bound checks
         self.type_registry = Some(&hir.types);
+        self.stored_array_reach_memo.borrow_mut().clear();
         // F1/S5 — the declaration kind must be available DURING function
         // lowering, not merely copied onto the finished module afterwards.
         self.type_value_kinds = hir.type_value_kinds.clone();
