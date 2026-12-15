@@ -1,6 +1,6 @@
 # Imported callables without `->` carry no param types on their surface symbol
 
-- Status: wait-verify (2026-12-08 ARM64 audit; Stage 2/3 native rebuild verification pending)
+- Status: closed (2026-12-15 rc-1.0.0-rc.74; verified on `bin/release/aarch64-unknown-linux-gnu/simple` `da3618d33f`, PR #17429)
 - Severity: P2
 - Found: 2026-11-12, early Phase 3 census on run 15's Stage 2
 - Component: HIR import surface (`src/compiler/20.hir/hir_lowering/_Items/module_callable_types.spl`

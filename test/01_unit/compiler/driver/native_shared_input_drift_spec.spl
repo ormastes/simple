@@ -1,0 +1,47 @@
+use std.spec.*
+use std.io_runtime.{file_write, file_read, file_exists}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use compiler.backend.linker.native_config.{NativeLinkConfig}
+use compiler.driver.driver_build.native_link_receipt_v1.{native_shared_link_with_runner_v1}
+
+fn changed_during_link(objects: [text], staged: text, config: NativeLinkConfig) -> Result<text, text>:
+    if not file_write(staged, "new library"): return Err("fixture staging failed")
+    if not file_write(objects[0], "changed"): return Err("fixture mutation failed")
+    Ok(staged)
+
+describe "shared library input stability":
+    it "keeps the previous library and receipt when an input changes during linking":
+        val root = secure_temp_dir(get_temp_dir(), "shared-drift-").unwrap()
+        val archive = root + "/input.a"
+        val output = root + "/library.so"
+        val receipt = output + ".link-receipt"
+        # An empty regular archive is a valid input for the hosted scan.
+        file_write(archive, "!<arch>\n")
+        file_write(output, "old library")
+        file_write(receipt, "old receipt")
+        val result = native_shared_link_with_runner_v1([archive], output, NativeLinkConfig.default(), "1", changed_during_link)
+        val after = file_read(output)
+        val ticket = file_read(receipt)
+        val changed = file_read(archive)
+        val _cleanup = dir_remove_all(root)
+        expect(changed).to_equal("changed")
+        expect(after).to_equal("old library")
+        expect(ticket).to_equal("old receipt")
+        match result:
+            case Ok(_): fail("published a link with changed inputs")
+            case Err(reason): expect(reason).to_contain("changed during")
+
+    it "leaves no library or receipt on a first shadow link with changed inputs":
+        val root = secure_temp_dir(get_temp_dir(), "shared-first-").unwrap()
+        val archive = root + "/input.a"
+        val output = root + "/library.so"
+        file_write(archive, "!<arch>\n")
+        val result = native_shared_link_with_runner_v1([archive], output, NativeLinkConfig.default(), "shadow", changed_during_link)
+        val published = file_exists(output) or file_exists(output + ".link-receipt")
+        val _cleanup = dir_remove_all(root)
+        expect(published).to_equal(false)
+        match result:
+            case Ok(_): fail("published a first link with changed inputs")
+            case Err(reason): expect(reason).to_contain("changed during")
