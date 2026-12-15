@@ -96,6 +96,7 @@ pub fn tier_of(name: &str) -> RuntimeFuncTier {
         || name.starts_with("rt_sandbox_")
         || name.starts_with("rt_coverage_")
         || name.starts_with("rt_perf_")
+        || name == "rt_heap_registry_count"
         || name.starts_with("rt_decision_probe")
         || name.starts_with("rt_condition_probe")
         || name.starts_with("rt_path_probe")
@@ -485,6 +486,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_heap_peak_bytes", &[], &[I64]),
     RuntimeFuncSpec::new("rt_heap_alloc_count", &[], &[I64]),
     RuntimeFuncSpec::new("rt_heap_free_count", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_heap_registry_count", &[], &[I64]),
     RuntimeFuncSpec::new("rt_array_extend_i64", &[I64, I64, I64], &[I8]),
     RuntimeFuncSpec::new("rt_array_len", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_array_len_safe", &[I64], &[I64]),
@@ -3749,6 +3751,14 @@ mod tests {
 
         let rename = spec_for("rt_simpleos_file_rename_bytes").unwrap();
         assert_eq!(rename.params, [I64, I64], "rename must retain both array owners");
+    }
+
+    #[test]
+    fn heap_registry_count_uses_hosted_counter_abi() {
+        let spec = spec_for("rt_heap_registry_count").expect("hosted heap counter must be registered");
+        assert!(spec.params.is_empty());
+        assert_eq!(spec.returns, [I64]);
+        assert_eq!(spec.tier(), RuntimeFuncTier::Sys);
     }
 
     #[test]
