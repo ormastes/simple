@@ -1,0 +1,40 @@
+# @req: REQ-BUILD-SRC-001
+# The lazy loader's shared ObjectProvider lives in `provider_cell[0]`, a value
+# struct. A loader path that reads module bytes through a local copy
+# (`var provider = moduleloader_ensure_provider(self)`) must store the copy
+# back, or the provider's SMF cache and its count (the size cap) never reach
+# the loader on the interpreter.
+# An empty file maps to no bytes, so `moduleloader_load` reads it through the
+# provider (host-independent); the empty image is then refused as an SMF.
+use std.spec.*
+use std.nogc_sync_mut.io_runtime.{file_write_bytes, dir_create_all}
+use compiler.loader.module_loader.{LoadResult, lazymoduleloader_with_defaults, moduleloader_load, moduleloader_unload}
+
+describe "Lazy loader shared provider cache":
+    it "keeps the bytes moduleloader_load read through the provider":
+        val _ = dir_create_all("build/test_tmp")
+        val path = "build/test_tmp/provider_cache_empty.smf"
+        expect(file_write_bytes(path, [])).to_equal(true)
+        var loader = lazymoduleloader_with_defaults()
+        val result = moduleloader_load(loader, path)
+        val refused = match result:
+            case LoadResult.Error(_): true
+            case _: false
+        expect(refused).to_equal(true)
+        expect(loader.provider_cell.has(0)).to_equal(true)
+        expect(loader.provider_cell[0].smf_cache_count).to_equal(1)
+        expect(loader.provider_cell[0].smf_cache.contains_key(path)).to_equal(true)
+
+    it "drops the cached bytes on unload so a reload reads the file again":
+        val _ = dir_create_all("build/test_tmp")
+        val path = "build/test_tmp/provider_cache_unload.smf"
+        expect(file_write_bytes(path, [])).to_equal(true)
+        var loader = lazymoduleloader_with_defaults()
+        val _first = moduleloader_load(loader, path)
+        expect(loader.provider_cell[0].smf_cache.contains_key(path)).to_equal(true)
+        moduleloader_unload(loader, path)
+        expect(loader.provider_cell[0].smf_cache.contains_key(path)).to_equal(false)
+        expect(loader.provider_cell[0].smf_cache_count).to_equal(0)
+        val _second = moduleloader_load(loader, path)
+        expect(loader.provider_cell[0].smf_cache.contains_key(path)).to_equal(true)
+        expect(loader.provider_cell[0].smf_cache_count).to_equal(1)
