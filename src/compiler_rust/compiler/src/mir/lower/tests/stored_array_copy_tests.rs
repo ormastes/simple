@@ -1184,3 +1184,122 @@ fn f() -> i64:
 ";
     assert!(copies_in(m9, "f") >= 1);
 }
+
+// Conservative fallbacks of `owner_method_may_write` (review of #17591): a
+// `me` call on the owner of a stored place keeps the copy whenever its body
+// cannot be proven not to reach the stored path. Each case is paired with a
+// sibling that differs only in the construct under test and keeps no copy.
+const FALLBACK_SRC: &str = "class Pixels:
+    data: [i64]
+
+class Batch:
+    pixels: [i64]
+
+trait Toucher:
+    me touch()
+
+class Renderer:
+    live: Pixels
+    count: i64
+
+    me read_count():
+        val g = self.count
+        self.count = g
+
+    me capture_self():
+        val g = \\x: self.count + x
+        self.count = g(1)
+
+    me countdown(n: i64):
+        if n > 0:
+            self.count = n
+
+    me rec_poke(n: i64):
+        if n > 0:
+            self.rec_poke(n - 1)
+            self.live.data[0] = 9
+
+    me rec_count(n: i64):
+        if n > 0:
+            self.rec_count(n - 1)
+            self.count = n
+
+    me alias_write():
+        var o = self
+        o.live.data[0] = 9
+
+    me alias_other_field():
+        var o = self
+        o.count = 1
+
+impl Toucher for Renderer:
+    me touch():
+        self.count = 2
+
+";
+
+fn fallback_case(call: &str) -> String {
+    format!(
+        "{FALLBACK_SRC}fn f() -> i64:
+    var r = Renderer(live: Pixels(data: [1, 2]), count: 0)
+    val b = Batch(pixels: r.live.data)
+    r.{call}
+    b.pixels[0]
+"
+    )
+}
+
+/// A closure in the method body may run later with `self` captured: kept.
+#[test]
+fn owner_method_with_closure_capturing_self_copies() {
+    assert_eq!(copies_in(&fallback_case("read_count()"), "f"), 0);
+    assert_eq!(copies_in(&fallback_case("capture_self()"), "f"), 1);
+}
+
+/// Recursion through `self` is a write until proven otherwise: a recursive
+/// method writing the stored path in its recursive branch keeps the copy,
+/// and so does one touching only `count` (the recursive edge is provisional
+/// `true`). The non-recursive sibling keeps none.
+#[test]
+fn recursive_owner_method_copies() {
+    assert_eq!(copies_in(&fallback_case("countdown(3)"), "f"), 0);
+    assert_eq!(copies_in(&fallback_case("rec_poke(3)"), "f"), 1);
+    assert_eq!(copies_in(&fallback_case("rec_count(3)"), "f"), 1);
+}
+
+/// `var o = self` lets bare `self` escape the path check: kept even when
+/// the alias writes only another field. (`val o = self` with a write
+/// through `o` is rejected before MIR, W1006.)
+#[test]
+fn owner_method_rebinding_self_copies() {
+    assert_eq!(copies_in(&fallback_case("read_count()"), "f"), 0);
+    assert_eq!(copies_in(&fallback_case("alias_write()"), "f"), 1);
+    assert_eq!(copies_in(&fallback_case("alias_other_field()"), "f"), 1);
+}
+
+/// A method reached through a trait-typed receiver has no single body to
+/// scan, so it counts as a write.
+#[test]
+fn trait_typed_owner_receiver_copies() {
+    let direct = format!(
+        "{FALLBACK_SRC}fn f() -> i64:
+    var r = Renderer(live: Pixels(data: [1, 2]), count: 0)
+    val b = Batch(pixels: r.live.data)
+    r.touch()
+    b.pixels[0]
+"
+    );
+    let via_trait = format!(
+        "{FALLBACK_SRC}fn poke(t: Toucher, b: Batch) -> i64:
+    t.touch()
+    b.pixels[0]
+
+fn f() -> i64:
+    var r = Renderer(live: Pixels(data: [1, 2]), count: 0)
+    val b = Batch(pixels: r.live.data)
+    poke(r, b)
+"
+    );
+    assert_eq!(copies_in(&direct, "f"), 0);
+    assert_eq!(copies_in(&via_trait, "f"), 1);
+}
