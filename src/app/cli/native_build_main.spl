@@ -39,7 +39,8 @@ use app.cli.native_build_shard_admission.{native_build_hir_shard_policy_v1,
     native_build_capsule_hir_warmup_selected_v1, native_build_shard_admission_v1,
     native_build_shard_count_for_closure_v1, native_build_small_closure_max_v1}
 use app.cli.native_build_output_plan.{native_build_mir_output_requires_full_set_v1,
-    native_build_emit_entry_object_requested_v1, native_build_whole_source_requested_v1}
+    native_build_emit_entry_object_requested_v1, native_build_whole_source_requested_v1,
+    native_build_parse_sharding_arg_v1}
 use app.cli.native_build_parse_closure_owner.{native_build_publish_parse_closure_v1,
     native_build_parse_closure_reuse_decision_v1, native_build_parse_closure_retire_request_v1,
     native_build_private_closure_parent_v1, native_build_private_closure_finish_v1,
@@ -1127,10 +1128,10 @@ fn native_build_parse_shard_count(args: [text]) -> i64:
         return 0      # already a shard child; never recurse
     if (env_get("SIMPLE_FRONTEND_CACHE") ?? "") == "0":
         return 0      # nothing to warm
-    if (env_get("SIMPLE_PARSE_SHARDING") ?? "") == "0":
-        return 0
     if native_build_streaming_surfaces():
         return 0      # streaming parse has no front-end parse cache to warm
+    if native_build_parse_sharding_arg_v1(args) != "1":
+        return 0      # deprecated parse sharding requires explicit CLI opt-in
     val requested = native_build_shard_threads(args, shard_parse_worker_budget_kb_for_v1(
         env_get("SIMPLE_PARSE_SHARD_WORKER_KB") ?? "", env_get("SIMPLE_HIR_SHARD_WORKER_KB") ?? "",
         shard_host_worker_budget_kb(host_limit_value("worker_mem_mib")), SHARD_PARSE_WORKER_KB_V1,
@@ -1353,7 +1354,7 @@ fn native_build_hir_shard_count(args: [text]) -> i64:
         return 0      # already a shard child; never recurse
     if (env_get("SIMPLE_HIR_CACHE") ?? "") == "0":
         return 0      # nothing to fill
-    if native_build_hir_shard_policy_v1(env_get("SIMPLE_PARSE_SHARDING") ?? "",
+    if native_build_hir_shard_policy_v1(native_build_parse_sharding_arg_v1(args),
             env_get("SIMPLE_HIR_SHARDING") ?? "") == 0:
         return 0
     # Sample after parse/closure preparation, immediately before HIR admission.
@@ -2867,7 +2868,7 @@ pub fn native_build_focused_capsule_shards_v1(base: [text], args: [text], allow_
         native_build_shard_count_for_closure_v1(
             native_build_focused_capsule_parse_shard_count(args),
             capsule_closure_files, capsule_small_closure_max)
-    if parse_count > 1 and (not allow_mir or not native_bootstrap_stage3_per_file_selected_v1(env_get_nullable(NATIVE_FILE_WORKERS_ENV_V1) ?? NATIVE_PER_FILE_PIPELINE_DEFAULT_V1, env_get(NATIVE_BOOTSTRAP_WHOLE_PROGRAM_ENV_V1) ?? "") or (env_get("SIMPLE_MIR_SHARDING") ?? "") == "0" or (env_get("SIMPLE_PARSE_SHARDING") ?? "") == "1"):
+    if parse_count > 1 and (not allow_mir or not native_bootstrap_stage3_per_file_selected_v1(env_get_nullable(NATIVE_FILE_WORKERS_ENV_V1) ?? NATIVE_PER_FILE_PIPELINE_DEFAULT_V1, env_get(NATIVE_BOOTSTRAP_WHOLE_PROGRAM_ENV_V1) ?? "") or (env_get("SIMPLE_MIR_SHARDING") ?? "") == "0" or native_build_parse_sharding_arg_v1(args) == "1"):
         print "[capsule-shard] parse shards={parse_count}"
         var parse_base = ["run", "src/app/cli/parse_shard_main.spl"]
         for i in 2..base.len():
@@ -2888,7 +2889,7 @@ pub fn native_build_focused_capsule_shards_v1(base: [text], args: [text], allow_
         return file_result
     var hir_ok = true
     var hir_module_failures = false
-    val requested_hir_count = if native_build_hir_shard_policy_v1(env_get("SIMPLE_PARSE_SHARDING") ?? "",
+    val requested_hir_count = if native_build_hir_shard_policy_v1(native_build_parse_sharding_arg_v1(args),
             env_get("SIMPLE_HIR_SHARDING") ?? "") != 0: native_build_hir_shard_count(args) else: 0
     # Reuse the ordinary coordinator's published-closure sizing policy after
     # memory admission. Unknown closure size stays unknown; never infer work
@@ -2910,7 +2911,7 @@ pub fn native_build_focused_capsule_shards_v1(base: [text], args: [text], allow_
     if hir_skip_unpublished:
         print "[capsule-shard] no closure requested (--entry-closure absent) and none published; HIR warm-up skipped, HIR lowered in process"
     if hir_warmup_selected and not hir_skip_unpublished:
-        val scv_err = native_build_hir_only_scv_error_v1(env_get("SIMPLE_PARSE_SHARDING") ?? "", hir_sharding)
+        val scv_err = native_build_hir_only_scv_error_v1(native_build_parse_sharding_arg_v1(args), hir_sharding)
         if scv_err != "":
             return native_build_capsule_abort_v1(
                 scv_err, scv_err,
@@ -3047,7 +3048,7 @@ pub fn native_build_hir_disabled_reason_v1(hir_cache_env: text, parse_sharding_e
     if hir_cache_env == "0":
         return "SIMPLE_HIR_CACHE=0"
     if native_build_hir_shard_policy_v1(parse_sharding_env, hir_sharding_env) == 0:
-        return "SIMPLE_PARSE_SHARDING/SIMPLE_HIR_SHARDING"
+        return "--parse-sharding=0/SIMPLE_HIR_SHARDING"
     ""
 
 # Formats per-file pool refusal text, explaining why SIMPLE_HIR_CACHE=0 disables
@@ -3409,7 +3410,7 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
     var parallel = if hir_count < mir_parallel: hir_count else: mir_parallel
     val hir_disabled_by = native_build_hir_disabled_reason_v1(
         env_get("SIMPLE_HIR_CACHE") ?? "",
-        env_get("SIMPLE_PARSE_SHARDING") ?? "",
+        native_build_parse_sharding_arg_v1(admit_args),
         env_get("SIMPLE_HIR_SHARDING") ?? "")
     # Fail closed: a refused pool is an error, never a two-pass or in-process fallback.
     val refusal = file_worker_pool_refusal_v1(hir_count, mir_parallel, admit_avail_kb,
@@ -4439,7 +4440,7 @@ fn _run_native_build_worker_request_v1(
         # but never its immutable source ownership requirement. Inherited
         # environment fields alone are not proof of an admitted generation.
         val hir_sharding = env_get("SIMPLE_HIR_SHARDING") ?? ""
-        val scv_err = native_build_hir_only_scv_error_v1(env_get("SIMPLE_PARSE_SHARDING") ?? "", hir_sharding)
+        val scv_err = native_build_hir_only_scv_error_v1(native_build_parse_sharding_arg_v1(args), hir_sharding)
         if scv_err != "":
             native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_WORKER", old_worker_marker)
             native_build_env_restore_v1(NATIVE_BUILD_WARM_CANDIDATE_ENV, old_warm_candidate)
@@ -4771,7 +4772,7 @@ pub fn native_build_dll_init_recovery_lines_v1(output_path: text) -> [text]:
         "  hint: 0xC0000142 (STATUS_DLL_INIT_FAILED) indicates a transient Windows process/DLL startup failure (desktop-heap, console owner, or memory pressure).\n",
         "  hint: any already-emitted aot-*.o objects remain on disk; check {link_cmd_path} if the link step recorded one.\n",
         "  hint: to recover existing aot-*.o work without rerunning codegen, run:\n",
-        "    sh scripts/bootstrap/p3-manual-link-stage3.shs <obj_dir> <checkout> {target}\n"
+        "    sh scripts/bootstrap/build-phase3-phase4.shs --phase=p3 --compile-mode=file\n"
     ]
 
 pub fn native_build_worker_failure_lines_v1(code: i64, stderr: text, simple_bin: text, timeout_secs: i64) -> [text]:

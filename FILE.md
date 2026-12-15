@@ -217,3 +217,10 @@ FILE.md files) are allowed.
 | `bin/t32_mcp_server.cmd` | T32 MCP |
 | `bin/codex_chrome_devtools_mcp.cmd` | Codex Chrome DevTools MCP |
 | `bin/FILE.md` | Bin manifest |
+
+## .agents/
+
+| Entry | Description |
+|---|---|
+| `.agents/hooks.json` | Antigravity PreToolUse hook configuration |
+| `.agents/skills` | Shared agent skills |
