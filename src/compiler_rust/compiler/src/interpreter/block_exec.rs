@@ -588,6 +588,14 @@ fn exec_block_fn_statements_body(
         // For the last statement, if it's an expression, capture its value
         let is_last = i == len - 1;
         if is_last {
+            if let Some(target_ty) = tail_expected_target
+                .as_ref()
+                .filter(|t| crate::impl_duplicate_check::has_narrow_integer_payload(t))
+            {
+                if let Some(msg) = crate::impl_duplicate_check::stmt_tail_range_mismatch(target_ty, stmt) {
+                    return Err(CompileError::semantic(msg));
+                }
+            }
             // COVERAGE: the tail `match`/`if` below run through
             // exec_match_core / exec_if_core, not exec_node, so the line hit
             // exec_node records was never taken for a function's last

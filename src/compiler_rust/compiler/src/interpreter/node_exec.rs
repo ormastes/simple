@@ -136,7 +136,10 @@ fn record_let_binding(
     let Some(name) = plain_binding_name(&let_stmt.pattern) else {
         // A destructuring Let (`val (q, r) = ..`, `val [q, r] = ..`) rebinds
         // every name it binds without a declared mark of its own: clear them.
-        visit_pattern_binding_names(&let_stmt.pattern, &mut |n| store(env, n, None));
+        visit_pattern_binding_names(&let_stmt.pattern, &mut |n| {
+            store(env, n, None);
+            env.set_declared_slot_type(n, None);
+        });
         return;
     };
     let annotation: Option<&Type> = match &let_stmt.ty {
@@ -166,7 +169,11 @@ fn record_let_binding(
             None => let_stmt.value.as_ref().and_then(|expr| super::numeric_array::static_class(expr, env, functions, classes)),
         }
     };
+    let slot_type = annotation
+        .filter(|ty| crate::impl_duplicate_check::has_narrow_integer_payload(ty))
+        .cloned();
     store(env, name, width);
+    env.set_declared_slot_type(name, slot_type);
     if let Some(class) = nominal { env.record_binding_class(name, &class); }
 }
 
@@ -1145,6 +1152,11 @@ pub(crate) fn exec_node(
         Node::Loop(loop_stmt) => exec_loop(loop_stmt, env, functions, classes, enums, impl_methods),
         Node::For(for_stmt) => exec_for(for_stmt, env, functions, classes, enums, impl_methods),
         Node::Return(ret) => {
+            if let Some(expr) = &ret.value {
+                let fn_ret_ty = super::current_fn_return_type();
+                crate::impl_duplicate_check::check_declared_integer_literal(fn_ret_ty.as_ref(), expr)
+                    .map_err(CompileError::semantic)?;
+            }
             let value = if let Some(expr) = &ret.value {
                 let _expected_guard = super::push_expected_target_type(super::current_fn_return_type());
                 // Handle method calls on objects - need to persist mutations to self
@@ -1226,7 +1238,10 @@ pub(crate) fn exec_node(
                 None => true, // `? else -> result` always matches
             };
             if should_return {
-                let _expected_guard = super::push_expected_target_type(super::current_fn_return_type());
+                let fn_ret_ty = super::current_fn_return_type();
+                crate::impl_duplicate_check::check_declared_integer_literal(fn_ret_ty.as_ref(), &guard_stmt.result)
+                    .map_err(CompileError::semantic)?;
+                let _expected_guard = super::push_expected_target_type(fn_ret_ty);
                 let result = evaluate_expr(&guard_stmt.result, env, functions, classes, enums, impl_methods)?;
                 Ok(Control::Return(result))
             } else {
@@ -1803,6 +1818,89 @@ pub(crate) fn lazy_assign_target(
     }
 }
 
+fn peek_place_value(expr: &Expr, env: &Env) -> Option<Value> {
+    match expr {
+        Expr::Identifier(name) => env
+            .get(name)
+            .cloned()
+            .or_else(|| {
+                (!env.is_local(name))
+                    .then(|| MODULE_GLOBALS.with(|cell| cell.borrow().get(name).cloned()))
+                    .flatten()
+            })
+            .map(Value::into_option_payload),
+        Expr::FieldAccess { receiver, field } => {
+            let base = peek_place_value(receiver, env)?;
+            match base {
+                Value::Object { fields, .. } => fields.get(field).cloned().map(Value::into_option_payload),
+                Value::ClassInstance(inst) => inst.field(field).map(Value::into_option_payload),
+                _ => None,
+            }
+        }
+        Expr::Index { receiver, index } => {
+            let base = peek_place_value(receiver, env)?;
+            let idx = match index.as_ref() {
+                Expr::Integer(i) => *i,
+                _ => return None,
+            };
+            match base {
+                Value::Array(arr) => {
+                    let len = arr.len() as i64;
+                    let i = if idx < 0 { len + idx } else { idx };
+                    (i >= 0 && i < len).then(|| arr.get(i as usize).cloned()).flatten()
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn resolve_place_class_name(expr: &Expr, env: &Env) -> Option<String> {
+    if let Expr::Identifier(name) = expr {
+        if let Some(class_def) = env.declared_binding_class(name) {
+            return Some(class_def.name.clone());
+        }
+    }
+    match peek_place_value(expr, env)? {
+        Value::Object { class, .. } => Some(class),
+        Value::ClassInstance(inst) => Some(inst.class().to_string()),
+        _ => None,
+    }
+}
+
+fn resolve_assign_slot_type(target: &Expr, env: &Env, classes: &HashMap<String, Arc<ClassDef>>) -> Option<Type> {
+    match target {
+        Expr::Identifier(name) => env
+            .declared_slot_type(name)
+            .cloned()
+            .or_else(|| super::global_declared_slot_type(env, name)),
+        Expr::FieldAccess { receiver, field } => {
+            let class_name = resolve_place_class_name(receiver, env)?;
+            let class_def = classes.get(class_name.as_str())?;
+            class_def.fields.iter().find(|f| f.name == *field).map(|f| f.ty.clone())
+        }
+        Expr::Index { receiver, index } => {
+            let base_ty = resolve_assign_slot_type(receiver, env, classes)?;
+            let inner_base = match base_ty {
+                Type::Capability { inner, .. } => *inner,
+                other => other,
+            };
+            match inner_base {
+                Type::Array { element, .. } => {
+                    if matches!(index.as_ref(), Expr::Range { .. }) {
+                        Some(Type::Array { element, size: None })
+                    } else {
+                        Some(*element)
+                    }
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn exec_assignment(
     assign: &simple_parser::ast::AssignmentStmt,
     env: &mut Env,
@@ -1812,6 +1910,12 @@ pub(crate) fn exec_assignment(
     impl_methods: &ImplMethods,
 ) -> Result<Control, CompileError> {
     lazy_assign_target(&assign.target, env, functions, classes)?;
+    if assign.op == AssignOp::Assign {
+        if let Some(slot_ty) = resolve_assign_slot_type(&assign.target, env, classes) {
+            crate::impl_duplicate_check::check_declared_integer_literal(Some(&slot_ty), &assign.value)
+                .map_err(CompileError::semantic)?;
+        }
+    }
     let _array_target = if matches!(&assign.value, Expr::Array(_) | Expr::ArrayRepeat { .. }) {
         super::numeric_array::static_kind(&assign.target, env, functions, classes)
             .and_then(|kind| kind.float_or_erased_array_type())

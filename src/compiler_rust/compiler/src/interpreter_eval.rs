@@ -431,6 +431,8 @@ pub(crate) fn call_value_with_args(
                 if let Some(arg) = args.get(i) {
                     bound_args.insert(param.name.clone(), arg.clone());
                 } else if let Some(default_expr) = &param.default {
+                    crate::impl_duplicate_check::check_declared_integer_literal(param.ty.as_ref(), default_expr)
+                        .map_err(CompileError::semantic)?;
                     let val = evaluate_expr(default_expr, &mut local_env, functions, classes, enums, impl_methods)?;
                     bound_args.insert(param.name.clone(), val);
                 }
@@ -1796,6 +1798,16 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                 // Both mutable (var) and immutable (val) need to be accessible
                 {
                     if let Some(name) = get_pattern_name(&let_stmt.pattern) {
+                        let declared = match (&let_stmt.ty, &let_stmt.pattern) {
+                            (Some(ty), _) => Some(ty),
+                            (None, simple_parser::ast::Pattern::Typed { ty, .. }) => Some(ty),
+                            _ => None,
+                        };
+                        super::record_global_declared_slot_type(
+                            pending_flattened_global_owner.as_deref(),
+                            &name,
+                            declared,
+                        );
                         if let Some(value) = env.get(&name) {
                             if pending_flattened_global_owner.is_some() {
                                 global_views.foreign_written.push(name.clone());
@@ -1835,6 +1847,11 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                     return val.as_int().map(|v| v as i32);
                 }
                 if let Some(value) = env.get(&static_stmt.name) {
+                    super::record_global_declared_slot_type(
+                        pending_flattened_global_owner.as_deref(),
+                        &static_stmt.name,
+                        static_stmt.ty.as_ref(),
+                    );
                     if pending_flattened_global_owner.is_some() {
                         global_views.foreign_written.push(static_stmt.name.clone());
                     }

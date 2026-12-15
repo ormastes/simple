@@ -91,12 +91,145 @@ mod tests {
     }
 }
 
+pub(crate) fn unwrap_optional_type(declared: &simple_parser::ast::Type) -> Option<&simple_parser::ast::Type> {
+    use simple_parser::ast::Type;
+    match declared {
+        Type::Optional(inner) => Some(inner),
+        Type::Generic { name, args } if name == "Option" && args.len() == 1 => Some(&args[0]),
+        Type::Capability { inner, .. } => unwrap_optional_type(inner),
+        _ => None,
+    }
+}
+
+pub(crate) fn unwrap_some_literal_arg(expr: &simple_parser::ast::Expr) -> Option<&simple_parser::ast::Expr> {
+    use simple_parser::ast::Expr;
+    match expr {
+        Expr::Call { callee, args }
+            if args.len() == 1
+                && args[0].name.as_deref().is_none_or(|n| n == "value")
+                && match callee.as_ref() {
+                    Expr::Identifier(n) => n == "Some",
+                    Expr::Path(segs) => segs.last().is_some_and(|s| s == "Some"),
+                    Expr::FieldAccess { receiver, field } => {
+                        field == "Some" && matches!(receiver.as_ref(), Expr::Identifier(r) if r == "Option")
+                    }
+                    _ => false,
+                } =>
+        {
+            Some(&args[0].value)
+        }
+        Expr::MethodCall {
+            receiver, method, args, ..
+        } if method == "Some"
+            && args.len() == 1
+            && args[0].name.as_deref().is_none_or(|n| n == "value")
+            && matches!(receiver.as_ref(), Expr::Identifier(r) if r == "Option") =>
+        {
+            Some(&args[0].value)
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn has_narrow_integer_payload(declared: &simple_parser::ast::Type) -> bool {
     use simple_parser::ast::Type;
     match declared {
-        Type::Optional(inner) | Type::Array { element: inner, .. } => has_narrow_integer_payload(inner),
+        Type::Capability { inner, .. } | Type::Optional(inner) | Type::Array { element: inner, .. } => {
+            has_narrow_integer_payload(inner)
+        }
+        Type::Generic { name, args } if name == "Option" && args.len() == 1 => {
+            has_narrow_integer_payload(&args[0])
+        }
+        Type::Function { ret: Some(ret), .. } => has_narrow_integer_payload(ret),
         Type::Simple(name) => matches!(name.as_str(), "i8" | "i16" | "i32" | "u8" | "u16" | "u32"),
         _ => false,
+    }
+}
+
+pub(crate) fn block_tail_range_mismatch(
+    declared: &simple_parser::ast::Type,
+    block: &simple_parser::ast::Block,
+) -> Option<String> {
+    block
+        .statements
+        .last()
+        .and_then(|stmt| stmt_tail_range_mismatch(declared, stmt))
+}
+
+fn block_return_stmts_range_mismatch(declared: &simple_parser::ast::Type, nodes: &[Node]) -> Option<String> {
+    for node in nodes {
+        match node {
+            Node::Return(ret) => {
+                if let Some(expr) = &ret.value {
+                    if let Some(msg) = integer_literal_range_mismatch(declared, expr) {
+                        return Some(msg);
+                    }
+                }
+            }
+            Node::If(if_stmt) => {
+                if let Some(msg) = block_return_stmts_range_mismatch(declared, &if_stmt.then_block.statements) {
+                    return Some(msg);
+                }
+                for (_, _, elif_block) in &if_stmt.elif_branches {
+                    if let Some(msg) = block_return_stmts_range_mismatch(declared, &elif_block.statements) {
+                        return Some(msg);
+                    }
+                }
+                if let Some(else_block) = &if_stmt.else_block {
+                    if let Some(msg) = block_return_stmts_range_mismatch(declared, &else_block.statements) {
+                        return Some(msg);
+                    }
+                }
+            }
+            Node::Match(match_stmt) => {
+                for arm in &match_stmt.arms {
+                    if let Some(msg) = block_return_stmts_range_mismatch(declared, &arm.body.statements) {
+                        return Some(msg);
+                    }
+                }
+            }
+            Node::While(w) => {
+                if let Some(msg) = block_return_stmts_range_mismatch(declared, &w.body.statements) {
+                    return Some(msg);
+                }
+            }
+            Node::For(f) => {
+                if let Some(msg) = block_return_stmts_range_mismatch(declared, &f.body.statements) {
+                    return Some(msg);
+                }
+            }
+            Node::Loop(l) => {
+                if let Some(msg) = block_return_stmts_range_mismatch(declared, &l.body.statements) {
+                    return Some(msg);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+pub(crate) fn stmt_tail_range_mismatch(declared: &simple_parser::ast::Type, stmt: &Node) -> Option<String> {
+    match stmt {
+        Node::Expression(expr) => integer_literal_range_mismatch(declared, expr),
+        Node::If(if_stmt) => block_tail_range_mismatch(declared, &if_stmt.then_block)
+            .or_else(|| {
+                if_stmt
+                    .elif_branches
+                    .iter()
+                    .find_map(|(_, _, blk)| block_tail_range_mismatch(declared, blk))
+            })
+            .or_else(|| {
+                if_stmt
+                    .else_block
+                    .as_ref()
+                    .and_then(|blk| block_tail_range_mismatch(declared, blk))
+            }),
+        Node::Match(match_stmt) => match_stmt
+            .arms
+            .iter()
+            .find_map(|arm| block_tail_range_mismatch(declared, &arm.body)),
+        _ => None,
     }
 }
 
@@ -105,45 +238,76 @@ pub(crate) fn has_narrow_integer_payload(declared: &simple_parser::ast::Type) ->
 pub(crate) fn integer_literal_range_mismatch(declared: &simple_parser::ast::Type, value: &simple_parser::ast::Expr) -> Option<String> {
     use simple_parser::ast::{Expr, Type, UnaryOp};
     use simple_parser::NumericSuffix;
+    if let Type::Capability { inner, .. } = declared {
+        return integer_literal_range_mismatch(inner, value);
+    }
     match (declared, value) {
         (_, Expr::If { then_branch, else_branch, .. }) => {
             integer_literal_range_mismatch(declared, then_branch)
                 .or_else(|| else_branch.as_deref().and_then(|e| integer_literal_range_mismatch(declared, e)))
         }
-        (_, Expr::Match { arms, .. }) => arms.iter().find_map(|arm| match arm.body.statements.last() {
-            Some(Node::Expression(value)) => integer_literal_range_mismatch(declared, value),
-            _ => None,
-        }),
-        (Type::Optional(inner), _) => integer_literal_range_mismatch(inner, value),
-        (Type::Array { element, .. }, Expr::Array(values)) if has_narrow_integer_payload(element) => {
-            values.iter().find_map(|v| integer_literal_range_mismatch(element, v))
+        (_, Expr::Match { arms, .. }) => arms
+            .iter()
+            .find_map(|arm| block_tail_range_mismatch(declared, &arm.body)),
+        (_, Expr::DoBlock(nodes)) | (_, Expr::UnsafeBlock(nodes, _)) => {
+            nodes.last().and_then(|stmt| stmt_tail_range_mismatch(declared, stmt))
         }
-        (Type::Array { element, .. }, Expr::ArrayRepeat { value, .. }) => integer_literal_range_mismatch(element, value),
-        (Type::Simple(name), _) => {
-            let (negative, atom) = match value {
-                Expr::Unary { op: UnaryOp::Neg, operand } => (true, operand.as_ref()),
-                other => (false, other),
-            };
-            let n = match atom {
-                Expr::Integer(n) => i128::from(*n),
-                Expr::TypedInteger(n, NumericSuffix::U64) => i128::from(*n as u64),
-                Expr::TypedInteger(_, NumericSuffix::Unit(_) | NumericSuffix::F32 | NumericSuffix::F64) => return None,
-                Expr::TypedInteger(n, _) => i128::from(*n),
-                _ => return None,
-            };
-            let n = if negative { -n } else { n };
-            let fits = match name.as_str() {
-                "i8" => i8::try_from(n).is_ok(),
-                "i16" => i16::try_from(n).is_ok(),
-                "i32" => i32::try_from(n).is_ok(),
-                "u8" => u8::try_from(n).is_ok(),
-                "u16" => u16::try_from(n).is_ok(),
-                "u32" => u32::try_from(n).is_ok(),
-                _ => return None,
-            };
-            (!fits).then(|| format!("{} type mismatch: literal {n} is out of range for {name}", crate::hir::LOWERING_TYPE_ERROR_TAG))
+        (Type::Function { ret: Some(ret), .. }, Expr::Lambda { body, .. }) => {
+            if let Expr::DoBlock(nodes) = body.as_ref() {
+                if let Some(msg) = block_return_stmts_range_mismatch(ret, nodes) {
+                    return Some(msg);
+                }
+            }
+            integer_literal_range_mismatch(ret, body)
         }
-        _ => None,
+        _ => {
+            if let Some(inner) = unwrap_optional_type(declared) {
+                let target = unwrap_some_literal_arg(value).unwrap_or(value);
+                return integer_literal_range_mismatch(inner, target);
+            }
+            match (declared, value) {
+                (Type::Array { element, .. }, Expr::Array(values) | Expr::VecLiteral(values))
+                    if has_narrow_integer_payload(element) =>
+                {
+                    values.iter().find_map(|v| integer_literal_range_mismatch(element, v))
+                }
+                (Type::Array { element, .. }, Expr::ArrayRepeat { value, .. }) => {
+                    integer_literal_range_mismatch(element, value)
+                }
+                (Type::Simple(name), _) => {
+                    let (negative, atom) = match value {
+                        Expr::Unary { op: UnaryOp::Neg, operand } => (true, operand.as_ref()),
+                        other => (false, other),
+                    };
+                    let n = match atom {
+                        Expr::Integer(n) => i128::from(*n),
+                        Expr::TypedInteger(n, NumericSuffix::U64) => i128::from(*n as u64),
+                        Expr::TypedInteger(_, NumericSuffix::Unit(_) | NumericSuffix::F32 | NumericSuffix::F64) => {
+                            return None
+                        }
+                        Expr::TypedInteger(n, _) => i128::from(*n),
+                        _ => return None,
+                    };
+                    let n = if negative { -n } else { n };
+                    let fits = match name.as_str() {
+                        "i8" => i8::try_from(n).is_ok(),
+                        "i16" => i16::try_from(n).is_ok(),
+                        "i32" => i32::try_from(n).is_ok(),
+                        "u8" => u8::try_from(n).is_ok(),
+                        "u16" => u16::try_from(n).is_ok(),
+                        "u32" => u32::try_from(n).is_ok(),
+                        _ => return None,
+                    };
+                    (!fits).then(|| {
+                        format!(
+                            "{} type mismatch: literal {n} is out of range for {name}",
+                            crate::hir::LOWERING_TYPE_ERROR_TAG
+                        )
+                    })
+                }
+                _ => None,
+            }
+        }
     }
 }
 
