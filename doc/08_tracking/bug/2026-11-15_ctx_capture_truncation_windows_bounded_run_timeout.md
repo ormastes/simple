@@ -1,7 +1,7 @@
 # `ctx_capture_truncation_spec` fails 2 of 4 on Windows: an over-cap capture comes back as WallTimeout with 0 bytes
 
 Date: 2026-11-15
-Status: OPEN (filed, not fixed; root cause only probable)
+Status: fix-implemented-verification-pending (spec producer fix 4ef3a1c780a1 / PR #16285; native Windows run 2026-12-12: 4 passed 0 failed; verify: `bin/simple test test/01_unit/app/mcp/ctx_capture_truncation_spec.spl`)
 Area: `test/01_unit/app/mcp/ctx_capture_truncation_spec.spl`, `src/app/mcp/main_lazy_ctx_tools.spl`, `src/lib/nogc_sync_mut/io/resource_scope.spl`
 
 ## Symptom
