@@ -1,6 +1,6 @@
 # MSVC retention lost the matrix evidence and compiler candidate
 
-**Status:** OPEN pending native Windows producer evidence.
+**Status:** fix-implemented-verification-pending; OPEN pending native Windows producer evidence.
 
 Bug: `msvc_multidrive_retention_loses_stage2_evidence_2026_11_30` (P1).
 
@@ -59,3 +59,17 @@ that the log survives and the receipt still reports a partial capture.
 The two hidden retention directories have separate upload assertions so an
 unrelated diagnostic upload cannot mask a missing retention setting.
 Native Windows cross-drive upload and matrix execution still need verification.
+
+### 2026-12-15 oversized log keeps its tail
+
+A critical diagnostic larger than the 64 MiB file limit kept only its head, so
+a long matrix log lost the failing task at its end. Critical diagnostics are now
+copied tail-first (`window=tail` in the manifest, state `TRUNCATED`, status
+`PARTIAL`). Focused fixture `test_oversized_log_keeps_failure_tail` failed before
+and passed after (`python -m unittest scripts.check.tests.test_retain_windows_msvc_bootstrap`,
+33 tests, 1 pre-existing skip).
+
+Status: fix-implemented-verification-pending. Native verification: rerun the
+Windows MSVC producer workflow (`.github/workflows/windows-build.yml`) on a
+separate-drive runner and confirm `.msvc-retention/critical` holds the matrix
+log and `retention.sdn` upload succeeds.

@@ -119,7 +119,7 @@ class Collector:
         self.rows += 1
         self.fields.update({prefix + key: value for key, value in values.items()})
 
-    def copy(self, source, relative, ancestry=(), file_limit=None, *, skip_paths=(), file_only=False):
+    def copy(self, source, relative, ancestry=(), file_limit=None, *, skip_paths=(), file_only=False, tail=False):
         written = 0
         digest = None
         dest = None
@@ -195,6 +195,9 @@ class Collector:
                     raise ValueError("opened source identity changed")
                 self.counts["attempts"] += 1
                 remaining = limit
+                if tail and limit < info.st_size:
+                    # A failing task's cause is at the end of a log: keep the tail.
+                    src.seek(info.st_size - limit)
                 while remaining:
                     data = src.read(min(1024 * 1024, remaining))
                     if not data:
@@ -220,7 +223,7 @@ class Collector:
             self.counts["files"] += 1
             if limit != info.st_size:
                 self.counts["omissions"] += 1
-            self.record(state="RETAINED" if limit == info.st_size else "TRUNCATED", logical=str(source), resolved=str(resolved), path=relative.as_posix(), bytes=limit, source_bytes=info.st_size, sha256=sha, hardlinks=info.st_nlink)
+            self.record(state="RETAINED" if limit == info.st_size else "TRUNCATED", logical=str(source), resolved=str(resolved), path=relative.as_posix(), bytes=limit, source_bytes=info.st_size, window="tail" if tail and limit != info.st_size else "head", sha256=sha, hardlinks=info.st_nlink)
             return limit == info.st_size
         except FileNotFoundError:
             self.counts["missing"] += 1
@@ -314,7 +317,7 @@ def collect(args):
                  (Path(desc["build_root"]) / "bootstrap-progress.state", Path("bootstrap-progress.state")),
                  (Path(desc["build_root"]) / "bootstrap-build-progress.events", Path("bootstrap-build-progress.events"))]
         for source, relative in diagnostics:
-            collector.copy(source, relative, file_limit=file_limit, file_only=True)
+            collector.copy(source, relative, file_limit=file_limit, file_only=True, tail=True)
         matrix = Path(desc["matrix_root"])
         summary = Path("verification") / "summary.env"
         priority.append((matrix / summary, Path("matrix") / summary))
