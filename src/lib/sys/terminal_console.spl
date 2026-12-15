@@ -7,6 +7,7 @@ has no provider in this composition and keeps refusing open().
 See doc/08_tracking/bug/terminal_console_no_unix_provider_2026-11-14.md.
 """
 use std.nogc_sync_mut.io_runtime.{platform_name}
+use std.nogc_sync_mut.tui.terminal.{terminal_size_raw}
 
 @unsafe(reason: "raw runtime ABI: stdin termios raw mode", capabilities: [ffi])
 extern fn rt_terminal_enable_raw_mode() -> bool
@@ -14,17 +15,6 @@ extern fn rt_terminal_enable_raw_mode() -> bool
 extern fn rt_terminal_disable_raw_mode() -> bool
 @unsafe(reason: "raw runtime ABI: stdin is a tty", capabilities: [ffi])
 extern fn rt_terminal_is_tty() -> bool
-@unsafe(reason: "raw runtime ABI: terminal size", capabilities: [ffi])
-extern fn rt_terminal_get_size() -> (i64, i64)
-# The result is a registered runtime tuple of tagged ints, not the inline
-# two-word block native code reads for `(i64, i64)` (native destructuring read
-# its header words: 258x2). See std.nogc_sync_mut.tui.terminal.terminal_get_size.
-@unsafe(reason: "validate the runtime-owned terminal-size tuple", capabilities: [ffi])
-extern fn rt_tuple_len(pair: (i64, i64)) -> i64
-@unsafe(reason: "read a validated terminal-size tuple slot word", capabilities: [ffi])
-extern fn rt_tuple_get(pair: (i64, i64), index: i64) -> i64
-@unsafe(reason: "decode a tagged runtime integer word", capabilities: [ffi])
-extern fn rt_value_unbox_int(value: i64) -> i64
 @unsafe(reason: "raw runtime ABI: bounded poll + partial binary stdin read; contract: the result array, empty when the operation failed", capabilities: [ffi])
 extern fn rt_stdin_read_timeout_v1(size: i64, timeout_ms: i64) -> [u8]
 @unsafe(reason: "raw runtime ABI: terminal write", capabilities: [ffi])
@@ -70,15 +60,9 @@ pub fn read_timeout(handle: i64, max_bytes: i64, timeout_ms: i64) -> Result<[u8]
 pub fn size(handle: i64) -> Result<[i64], text>:
     if not owns(handle): return Err("invalid console handle")
     unsafe(capabilities: [ffi]):
-        val pair = rt_terminal_get_size()
-        var cols = pair[0]
-        var rows = pair[1]
-        if rt_tuple_len(pair) == 2:
-            val col_word = rt_tuple_get(pair, 0)
-            val row_word = rt_tuple_get(pair, 1)
-            if col_word != cols or row_word != rows:
-                cols = rt_value_unbox_int(col_word)
-                rows = rt_value_unbox_int(row_word)
+        # Decoded in the allowlisted provider: native reads of the raw tuple
+        # returned its header words (258x2). See terminal_size_raw.
+        val (cols, rows) = terminal_size_raw()
         if cols <= 0 or rows <= 0: return Err("terminal size unavailable")
         return Ok([cols, rows])
 

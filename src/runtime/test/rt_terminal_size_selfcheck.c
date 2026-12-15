@@ -25,6 +25,8 @@
 #include <stdio.h>
 #if defined(_WIN32)
 #include <windows.h>
+#else
+#include <sys/ioctl.h>
 #endif
 
 #include "../runtime.h"
@@ -57,6 +59,12 @@ static void expected_size(int64_t* cols, int64_t* rows) {
         int64_t c = (int64_t)(info.srWindow.Right - info.srWindow.Left + 1);
         int64_t r = (int64_t)(info.srWindow.Bottom - info.srWindow.Top + 1);
         if (c > 0 && r > 0) { *cols = c; *rows = r; }
+    }
+#else
+    struct winsize ws;
+    if (ioctl(1, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0 && ws.ws_row > 0) {
+        *cols = (int64_t)ws.ws_col;
+        *rows = (int64_t)ws.ws_row;
     }
 #endif
 }

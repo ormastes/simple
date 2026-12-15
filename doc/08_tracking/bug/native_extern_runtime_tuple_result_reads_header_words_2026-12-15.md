@@ -15,7 +15,7 @@ On Windows, natively compiled TUI programs reported a **258x2** terminal instead
 - `builtin_method_extras.spl:255` documents the same symptom for `enumerate()` pairs.
 
 ## Workaround in place
-`terminal_get_size` (`std.nogc_sync_mut.tui.terminal`) and `terminal_console.size` (`std.sys`) now validate the result with `rt_tuple_len`. If `rt_tuple_get` disagrees with the language read, they decode the slots with `rt_value_unbox_int`. This is the same pattern used by `system_env_core.env_vars_nilable` and `http_client_core`.
+`terminal_size_raw` (`std.nogc_sync_mut.tui.terminal`, an allowlisted rt provider) validates the result with `rt_tuple_len`; if `rt_tuple_get` disagrees with the language read, it decodes the slots with `rt_value_unbox_int`. `terminal_get_size` and `terminal_console.size` (`std.sys`) both call it. The `rt_tuple_len` validation follows `system_env_core.env_vars_nilable` and `http_client_core`; the disagree comparison is new here. The C selfcheck mirrors this decode in C, so it pins the runtime layout, not the `.spl` code itself.
 - Pinned by `src/runtime/test/rt_terminal_size_selfcheck.c`.
 
 ## Still exposed: same shape, no decode
