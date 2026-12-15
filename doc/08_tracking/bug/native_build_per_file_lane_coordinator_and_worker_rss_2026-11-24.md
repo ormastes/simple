@@ -204,3 +204,25 @@ Change (`work/rel100-shard-peak-per-worker-20261215`, into `release/1.0.0`):
   Existing `hir_worker_price_spec`, `shard_commit_admission_spec`,
   `native_build_shard_admission_spec`, `shard_peak_persistence_spec` still pass
   on the same seed. No native build was rerun to observe the new log line.
+
+Revision after review (same PR, 2026-12-15). This supersedes the "per-pid
+whenever one exists" rule and the "no delta persisted mid-run" bullet above:
+
+- The price and the record are `max(per-pid peak, host delta)`, both running
+  maxima over the run. It can only rise and is never below the earlier value.
+  Letting the first reaped worker's own peak replace the delta let a small,
+  early worker drop the in-run price to the 1 GiB floor while heavy workers
+  were live. That small value was persisted too.
+- Persistence is a monotone max, as before. The record writer never lowers a
+  record, and the in-run threshold starts at the previously recorded peak.
+- **Windows keeps the delta as its effective source.** Admission is
+  commit-based. The reap figure, `PeakWorkingSetSize`, is not commit and does
+  not include the worker's own child processes, so it only acts as a floor.
+  The runtime exposes no per-pid peak commit (`PeakPagefileUsage`/`PrivateUsage`).
+  Adding one means a C runtime and seed extern change. Until then the
+  Windows inflation reported here (`22691716 kB`) is NOT fixed. The worker
+  peak line now says `source=host-delta` for it, and the override WARNING
+  makes the cost visible.
+- On Linux the delta is not sampled, so the per-pid VmHWM / reap
+  `ru_maxrss` prices alone, as it has since 2026-12-02.
+- A `process_wait` of -1 (error) or -2 (timeout) never reads the reap peak.

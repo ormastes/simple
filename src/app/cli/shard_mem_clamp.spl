@@ -601,27 +601,30 @@ pub fn shard_commit_live_per_worker_kib_v1(base_headroom_kib: i64, now_headroom_
     val used = if base_headroom_kib > now_headroom_kib: base_headroom_kib - now_headroom_kib else: 0
     used / live
 
-# Recorded worker peak: the worker's OWN peak, never the host delta above when
-# a per-pid figure exists. The delta charges every other process on the host
-# (a second build, the coordinator) to this pool's workers: a mir-shard worker
-# with ~14-15 GB RSS was logged and persisted as 22,691,716 kB, and the
-# inflated *.peak_kib then refused workers on the next run. Per-pid sources:
-# /proc/<pid>/status VmHWM (Linux probe) and the reaped child's own peak
-# (rt_process_wait: wait4 ru_maxrss / Windows PeakWorkingSetSize). cgroup
-# memory.current/peak is not used: workers share the coordinator's cgroup (often
-# a whole user slice), so it is a tree figure with the same flaw as the delta.
-# The delta is only a fallback when no per-pid sample was readable.
-# reason: pure KiB choice between per-pid and host-delta peak samples
+# Recorded worker peak = max(per-pid peak, host delta), both running maxima
+# over the run, so it can only rise and is never below the pre-2026-12-15
+# value (review of PR #17510: letting a small early-reaped worker's own peak
+# REPLACE the delta dropped the in-run price to the 1 GiB floor while heavy
+# workers were live, and persisted that). Per-pid sources: /proc/<pid>/status
+# VmHWM (Linux probe) and the reaped child's own peak (rt_process_wait: wait4
+# ru_maxrss; Windows PeakWorkingSetSize). On Linux the delta is not sampled,
+# so the per-pid value prices alone (as since 2026-12-02). On Windows the
+# delta stays the effective source: admission is commit-based, and
+# PeakWorkingSetSize is neither commit nor inclusive of the worker's children,
+# so it only acts as a floor; a per-pid PEAK COMMIT (PeakPagefileUsage) is not
+# exposed by the runtime. cgroup memory.current/peak is not used: workers
+# share the coordinator's cgroup, a tree figure with the same flaw as the delta.
+# reason: pure KiB max of per-pid and host-delta peak samples
 @allow(primitive_api)
 pub fn shard_worker_peak_select_kib_v1(pid_peak_kib: i64, delta_peak_kib: i64) -> i64:
-    if pid_peak_kib > 0: return pid_peak_kib
-    if delta_peak_kib > 0: delta_peak_kib else: 0
+    val best = if pid_peak_kib > delta_peak_kib: pid_peak_kib else: delta_peak_kib
+    if best > 0: best else: 0
 
 # Source label of shard_worker_peak_select_kib_v1, for the peak log line.
 # reason: names the KiB peak source chosen by shard_worker_peak_select_kib_v1
 @allow(primitive_api)
 pub fn shard_worker_peak_source_v1(pid_peak_kib: i64, delta_peak_kib: i64) -> text:
-    if pid_peak_kib > 0: return "per-pid"
+    if pid_peak_kib > 0 and pid_peak_kib >= delta_peak_kib: return "per-pid"
     if delta_peak_kib > 0: "host-delta" else: "none"
 
 # One loud line when a SIMPLE_*_SHARD_WORKER_KB override does not set the
