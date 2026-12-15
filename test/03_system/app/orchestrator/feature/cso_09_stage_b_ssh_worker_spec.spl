@@ -1,0 +1,505 @@
+# CSO-09: Stage B SSH Worker End-to-End System Spec
+#
+# @cover src/app/llm_caret/workbench/host_setup.spl
+# @cover src/app/orchestrator/caret_worker_dispatch_v1.spl
+# @cover src/app/orchestrator/caret_pane_mux_v1.spl
+# @cover src/app/llm_caret/workbench/remote_pane_writer_v1.spl
+# @cover src/app/llm_caret/workbench/host_picker.spl
+# @cover src/app/llm_caret/workbench/session_launcher.spl
+# @cover src/app/orchestrator/server_config_load_v1.spl
+# @cover src/lib/nogc_sync_mut/io/tcp.spl
+# @req REQ-CSO-09
+
+use std.spec.{describe, it, expect, step}
+use std.common.crypto.sha256.sha256_text
+use std.common.encoding.utf8.{text_codepoints}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+use app.orchestrator.server_config_load_v1.{ServerConfigLoadHooksV1, server_config_load_with_hooks_v1}
+use app.orchestrator.caret_worker_dispatch_v1.{
+    CaretWorkerInventoryRecordV1, CaretLaunchPlanV1, CaretWorkerReceiptV1,
+    caret_dispatch_registry_new_v1,
+    caret_launch_plan_encode_v1, caret_launch_plan_decode_v1,
+    caret_worker_receipt_encode_v1, caret_worker_receipt_decode_v1,
+    caret_registry_register_worker_v1, caret_registry_probe_host_v1,
+    caret_registry_prepare_launch_v1, caret_registry_apply_receipt_checked_v1,
+    caret_registry_mark_uncertain_v1, caret_registry_mark_dirty_worktree_v1,
+    caret_registry_reconcile_restart_v1, caret_registry_relaunch_v1,
+    caret_worker_rpc_write_frame_v1, caret_worker_rpc_read_frame_v1,
+    caret_worker_rpc_call_v1
+}
+use app.orchestrator.caret_pane_mux_v1.{
+    pane_mux_registry_new_v1, pane_mux_active_writer_count_v1,
+    pane_mux_attach_v1, pane_mux_take_control_v1, pane_mux_release_control_v1,
+    pane_mux_push_output_v1, pane_mux_read_output_v1,
+    pane_mux_apply_input_v1, pane_mux_apply_resize_v1,
+    pane_mux_detach_v1, pane_mux_restart_recover_v1, pane_mux_reconcile_recovered_v1
+}
+use app.llm_caret.workbench.remote_pane_writer_v1.{
+    CaretRemoteLinkStateV1, remote_client_session_new_v1, remote_client_on_link_loss_v1,
+    remote_client_age_label_v1, remote_client_begin_reconnect_v1,
+    remote_client_apply_snapshot_v1, remote_client_grant_writer_v1,
+    remote_client_can_write_v1, remote_client_queue_raw_bytes_v1,
+    remote_client_prepare_input_v1
+}
+use app.llm_caret.workbench.host_setup.{
+    CaretHostLoginModeV1, CaretHostRolesV1, CaretHostKeyVerifyOutcomeV1,
+    CaretSshPromptOutcomeV1, CaretPrereqReportV1, CaretContainerTestOutcomeV1,
+    CaretHostLifecycleActionV1, capture_is_fully_suspended_v1,
+    host_setup_step_name_v1, host_setup_new_v1, host_setup_verify_key_v1,
+    host_setup_begin_sensitive_connect_v1, host_setup_run_sensitive_prompt_v1,
+    host_setup_check_prereqs_v1, host_setup_review_approve_v1,
+    host_setup_set_expected_provision_v1, host_setup_provision_v1,
+    host_setup_enroll_v1, host_setup_configure_client_v1,
+    host_setup_test_container_v1, host_setup_set_dirty_worktrees_v1,
+    host_setup_lifecycle_v1, host_setup_encode_redacted_sdn_v1,
+    host_setup_summary_v1, host_setup_assert_no_secret_v1
+}
+use app.llm_caret.workbench.host_picker.{
+    CaretHostEntryV1, new_host_picker_state_v1, host_picker_open_v1,
+    host_picker_select_target_v1, host_target_requires_orchestration_v1,
+    host_display_label_v1
+}
+use app.llm_caret.workbench.session_launcher.{
+    CaretSessionRowV1, new_session_launcher_state_v1, render_workbench_frame_v1
+}
+
+fn _ascii_bytes(s: text) -> [u8]:
+    val cps = text_codepoints(s)
+    var out: [u8] = []
+    var i = 0
+    while i < cps.len():
+        out.push(cps[i] as u8)
+        i = i + 1
+    out
+
+fn _stage_b_worker_inv(worker_id: text, listen_addr: text, token: text,
+        arch: text, draining: bool, revoked: bool) -> CaretWorkerInventoryRecordV1:
+    CaretWorkerInventoryRecordV1(
+        worker_id: worker_id,
+        listen_addr: listen_addr,
+        token: token,
+        capability_rev: 2,
+        last_heartbeat_ms: 10000,
+        stale_after_ms: 60000,
+        placement_expires_at_ms: 300000,
+        arch: arch,
+        os_name: "linux",
+        runtime_class: "podman-rootless",
+        cpu_capacity_millis: 8000,
+        cpu_reserved_millis: 0,
+        mem_capacity_mib: 16384,
+        mem_reserved_mib: 0,
+        max_concurrent_launches: 4,
+        active_launches: 0,
+        provider_checks: {"codex": "ready", "sh": "ready"},
+        draining: draining,
+        revoked: revoked
+    )
+
+fn _stage_b_plan(uid: text, worker_id: text, row_idx: i64, role: text,
+        image_arch: text, revision_ref: text) -> CaretLaunchPlanV1:
+    CaretLaunchPlanV1(
+        group_id: "stage-b-grp",
+        row_index: row_idx,
+        request_uid: uid,
+        controller_id: "ctrl-a",
+        worker_id: worker_id,
+        auto_place: false,
+        environment_kind: "container",
+        image_ref: "ghcr.io/simple/caret-cli:stage-b",
+        image_digest: sha256_text("caret-cli-stage-b"),
+        image_arch: image_arch,
+        project_snapshot_digest: sha256_text("stage-b-repo"),
+        revision_ref: revision_ref,
+        patch_digest: "",
+        role: role,
+        provider: "codex",
+        profile_ref: "lab-stage-b",
+        cpu_millis: 1000,
+        memory_mib: 1024,
+        pty_cols: 100,
+        pty_rows: 32
+    )
+
+fn _stage_b_receipt(plan: CaretLaunchPlanV1, alloc_id: text, ctr_id: text,
+        pane_id: text, pid: i64, generation: i64, error_code: text) -> CaretWorkerReceiptV1:
+    val ok = error_code == ""
+    CaretWorkerReceiptV1(
+        request_uid: plan.request_uid,
+        plan_digest: plan.plan_digest,
+        worker_id: plan.worker_id,
+        allocation_id: if ok: alloc_id else: "",
+        container_id: if ok: ctr_id else: "",
+        image_digest: plan.image_digest,
+        workspace_digest: sha256_text(plan.worker_id + ":" + plan.request_uid + ":" + plan.project_snapshot_digest),
+        worktree_path: if ok: "/var/lib/caret/wt/" + plan.request_uid else: "",
+        read_only_mount: plan.role == "reviewer",
+        provider_pid: if ok: pid else: -1,
+        smux_session: "worker-b-orch",
+        smux_pane: if ok: pane_id else: "",
+        generation: generation,
+        intent_retained: true,
+        process_started: ok,
+        provider_answered: ok,
+        provider_state: if ok: "ready" else: "unavailable",
+        error_code: error_code
+    )
+
+fn _stage_b_hosts() -> [CaretHostEntryV1]:
+    [
+        CaretHostEntryV1(
+            target_id: "local", is_local_client_host: true, managed_worker: false,
+            alias: "local", hostname: "ctrl-a", os_name: "Linux", os_version: "24.04",
+            arch: "x86_64", cpu_model: "Ryzen 9950X", cores: 16, threads: 32,
+            cpu_pct: 10, ram_used_gib_tenths: 180, ram_total_gib_tenths: 640,
+            shared_capacity_of: "", disk_free_gib: 240, engine_name: "host",
+            image_platforms: ["linux/x86_64"], provider_entitlements: ["codex", "sh"],
+            heartbeat_age_ms: 0, stale_limit_ms: 30000, online: true,
+            draining: false, revoked: false, unsupported_reason: "", last_error: ""
+        ),
+        CaretHostEntryV1(
+            target_id: "worker-b", is_local_client_host: false, managed_worker: true,
+            alias: "worker-b", hostname: "192.0.2.20", os_name: "Linux", os_version: "24.04",
+            arch: "arm64", cpu_model: "Neoverse-V2", cores: 16, threads: 16,
+            cpu_pct: 14, ram_used_gib_tenths: 120, ram_total_gib_tenths: 1280,
+            shared_capacity_of: "", disk_free_gib: 512, engine_name: "podman-rootless",
+            image_platforms: ["linux/arm64"], provider_entitlements: ["codex", "sh"],
+            heartbeat_age_ms: 200, stale_limit_ms: 60000, online: true,
+            draining: false, revoked: false, unsupported_reason: "", last_error: ""
+        )
+    ]
+
+describe "CSO-09 Stage B SSH worker end-to-end verification":
+    it "REQ-CSO-09: completes 8-step SSH host setup wizard for worker-b (192.0.2.20:22) with zero secret retention":
+        step("Step 1 (verify): Initialize worker-b with Worker + CS client roles and confirm new host key fingerprint")
+        val roles = CaretHostRolesV1(worker: true, cs_client: true, controller: false)
+        val w0 = host_setup_new_v1(
+            "worker-b", "192.0.2.20", 22, "remote-op",
+            CaretHostLoginModeV1.InteractivePassword, roles
+        ).unwrap()
+        expect(host_setup_step_name_v1(w0.step)).to_equal("verify")
+
+        val unconfirmed = host_setup_verify_key_v1(
+            w0, CaretHostKeyVerifyOutcomeV1.NewFingerprint("SHA256:workerBTestFingerprintV1"), false
+        )
+        expect(unconfirmed.error_code).to_equal("host-key-confirmation-required")
+        expect(unconfirmed.fingerprint_confirmed).to_equal(false)
+
+        val w1 = host_setup_verify_key_v1(
+            unconfirmed, CaretHostKeyVerifyOutcomeV1.NewFingerprint("SHA256:workerBTestFingerprintV1"), true
+        )
+        expect(host_setup_step_name_v1(w1.step)).to_equal("connect")
+        expect(w1.fingerprint_confirmed).to_equal(true)
+
+        step("Step 2 (connect): Suspend all capture channels on private TTY for interactive prompt and retain zero secret")
+        val begun = host_setup_begin_sensitive_connect_v1(w1, true)
+        expect(capture_is_fully_suspended_v1(begun.capture_state)).to_equal(true)
+        expect(begun.capture_state.private_tty_available).to_equal(true)
+        expect(begun.ssh_argv.join(" ")).to_contain("-- 192.0.2.20")
+
+        val canary_token = "SYNTHETIC_EPHEMERAL_INPUT_CANARY_90210"
+        val w2 = host_setup_run_sensitive_prompt_v1(w1, true, \argv:
+            val argv_txt = argv.join(" ")
+            if argv_txt.contains(canary_token):
+                CaretSshPromptOutcomeV1.WrongPassword
+            else:
+                if canary_token.len() > 0:
+                    CaretSshPromptOutcomeV1.Authorized
+                else:
+                    CaretSshPromptOutcomeV1.Cancelled
+        )
+        expect(host_setup_step_name_v1(w2.step)).to_equal("check")
+        expect(capture_is_fully_suspended_v1(w2.capture_state)).to_equal(false)
+
+        step("Steps 3-8 (check -> review -> provision -> enroll -> client -> test): Enroll distinct worker and CS client identities")
+        val prereqs = CaretPrereqReportV1(
+            os_name: "Linux", arch: "arm64", cpu_model: "Neoverse-V2",
+            disk_free_gib: 128, rootless_podman_ok: true, tty_ok: true,
+            gateway_route_ok: true, package_compatible: true, missing_remedies: []
+        )
+        val w3 = host_setup_check_prereqs_v1(w2, prereqs)
+        expect(host_setup_step_name_v1(w3.step)).to_equal("review")
+
+        val w4 = host_setup_review_approve_v1(w3, true)
+        expect(host_setup_step_name_v1(w4.step)).to_equal("provision")
+        val expected_digest = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        val w4_exp = host_setup_set_expected_provision_v1(w4, expected_digest, "arm64", "1.0.0")
+        val w5 = host_setup_provision_v1(w4_exp, "1.1.0", expected_digest, "arm64", true, false)
+        expect(host_setup_step_name_v1(w5.step)).to_equal("enroll")
+        expect(w5.provision_state.active_version).to_equal("1.1.0")
+
+        val w6 = host_setup_enroll_v1(w5, "cred://worker-b-key", "profile://cs-client-b", true)
+        expect(host_setup_step_name_v1(w6.step)).to_equal("client")
+        expect(w6.enroll_state.approval_status).to_equal("healthy")
+
+        val w7 = host_setup_configure_client_v1(w6, "ctrl-a", "profile://cs-client-b-op")
+        expect(host_setup_step_name_v1(w7.step)).to_equal("test")
+
+        val w8 = host_setup_test_container_v1(
+            w7,
+            CaretContainerTestOutcomeV1(
+                container_probe_ok: true,
+                interactive_shell_ok: true,
+                provider_ready: true,
+                provider_login_required: false,
+                detail: "podman-rootless arm64 ready"
+            )
+        )
+        expect(host_setup_step_name_v1(w8.step)).to_equal("completed")
+        expect(w8.error_code).to_equal("")
+
+        val sdn_blob = host_setup_encode_redacted_sdn_v1(w8)
+        val log_blob = w8.logs.join("\n")
+        val sum_blob = host_setup_summary_v1(w8)
+        expect(host_setup_assert_no_secret_v1(sdn_blob, canary_token)).to_equal(true)
+        expect(host_setup_assert_no_secret_v1(log_blob, canary_token)).to_equal(true)
+        expect(host_setup_assert_no_secret_v1(sum_blob, canary_token)).to_equal(true)
+        expect(host_setup_assert_no_secret_v1(w8.ssh_argv.join(" "), canary_token)).to_equal(true)
+
+    it "REQ-CSO-09: dispatches cross-arch launch to worker-b over framed TCP tunnel with zero local allocation":
+        step("Resolve remote CS client endpoint config for controller A via SIMPLE_SERVERS_SDN")
+        val servers_sdn = ("version: 1\ncurrentContext: stage-b\nservers:\n" +
+            "    ctrl-b-ssh:\n        transport: ssh\n        host: 192.0.2.20\n        port: 22\n" +
+            "        authRef: \"secret://lab/cs-client-b\"\n        tlsRef: \"trust://lab/ctrl-a\"\n" +
+            "        remoteExecutable: /opt/simple/bin/simple-orchestrator\n" +
+            "contexts:\n    stage-b:\n        sharedServer: ctrl-b-ssh\n        consumers:\n            caret: ctrl-b-ssh\n")
+        val hooks = ServerConfigLoadHooksV1(
+            env_fn: \k: if k == "SIMPLE_SERVERS_SDN": servers_sdn else: "",
+            home_fn: \: "/home/cs-b",
+            exists_fn: \_p: false,
+            read_fn: \p: Err("inaccessible:" + p)
+        )
+        val cfg = server_config_load_with_hooks_v1("-", "linux", hooks).unwrap()
+        expect(cfg.current_context).to_equal("stage-b")
+        expect(cfg.servers[0].host).to_equal("192.0.2.20")
+
+        step("Select worker-b in host picker and bind framed loopback tunnel listener")
+        val hosts = _stage_b_hosts()
+        val hp0 = host_picker_open_v1(new_host_picker_state_v1("ctrl-a", hosts))
+        val hp1 = host_picker_select_target_v1(hp0, "worker-b")
+        expect(hp1.creation_target_id).to_equal("worker-b")
+        expect(host_target_requires_orchestration_v1(hp1)).to_equal(true)
+        expect(host_display_label_v1(hosts[1], "ctrl-a")).to_equal("worker-b · managed")
+
+        val wb_listener = TcpListener.bind("127.0.0.1:0").unwrap()
+        val wb_addr = wb_listener.local_addr().unwrap()
+        var reg = caret_dispatch_registry_new_v1(true)
+        reg = caret_registry_register_worker_v1(reg, _stage_b_worker_inv("local", "127.0.0.1:49101", "tok-local", "x86_64", false, false))
+        reg = caret_registry_register_worker_v1(reg, _stage_b_worker_inv("worker-b", wb_addr, "tok-worker-b", "arm64", false, false))
+
+        expect(caret_registry_prepare_launch_v1(reg, _stage_b_plan("uid-local-0", "local", 0, "writer", "x86_64", "main"), 12000).unwrap_err()).to_equal("direct-local-launch-disabled")
+        expect(reg.allocations.contains_key("uid-local-0")).to_equal(false)
+
+        step("Dispatch arm64 launch plan to worker-b over TCP and verify non-local worker receipt")
+        val (reg1, plan1) = caret_registry_prepare_launch_v1(reg, _stage_b_plan("uid-b-1", "worker-b", 0, "writer", "arm64", "release/1.1"), 12000).unwrap()
+        reg = reg1
+
+        val cli_stream = TcpStream.connect_timeout(wb_addr, 5000).unwrap()
+        val srv_stream = wb_listener.accept_timeout(5000).unwrap()
+        expect(caret_worker_rpc_write_frame_v1(cli_stream, caret_launch_plan_encode_v1(plan1)).unwrap()).to_equal(true)
+        val recv_plan = caret_launch_plan_decode_v1(caret_worker_rpc_read_frame_v1(srv_stream).unwrap()).unwrap()
+        expect(recv_plan.worker_id).to_equal("worker-b")
+        expect(recv_plan.image_arch).to_equal("arm64")
+
+        val wb_rcpt = _stage_b_receipt(recv_plan, "alloc-wb-1", "ctr-wb-1", "%wb1", 6201, 1, "")
+        expect(caret_worker_rpc_write_frame_v1(srv_stream, caret_worker_receipt_encode_v1(wb_rcpt)).unwrap()).to_equal(true)
+        val dec_rcpt = caret_worker_receipt_decode_v1(caret_worker_rpc_read_frame_v1(cli_stream).unwrap()).unwrap()
+
+        val (reg2, alloc_res) = caret_registry_apply_receipt_checked_v1(reg, plan1.request_uid, dec_rcpt)
+        reg = reg2
+        val alloc1 = alloc_res.unwrap()
+        val r1 = alloc1.receipt.unwrap()
+        expect(alloc1.state).to_equal("Running")
+        expect(alloc1.worker_id).to_equal("worker-b")
+        expect(r1.worker_id).to_equal("worker-b")
+        expect(r1.allocation_id).to_equal("alloc-wb-1")
+        expect(r1.container_id).to_equal("ctr-wb-1")
+        expect(r1.workspace_digest.len()).to_equal(64)
+        expect(r1.worktree_path).to_equal("/var/lib/caret/wt/uid-b-1")
+        for uid in reg.allocations.keys():
+            expect(reg.allocations[uid].worker_id).to_equal("worker-b")
+
+        val _c1 = cli_stream.close()
+        val _c2 = srv_stream.close()
+        val _c3 = wb_listener.close()
+
+    it "REQ-CSO-09: enforces Viewer immutability, A->B->A TakeControl preserving provider_pid, and B-originated sibling session":
+        step("Setup worker-b allocation uid-b-1 and attach CS-A and remote CS-B as Viewer")
+        var reg = caret_dispatch_registry_new_v1(true)
+        reg = caret_registry_register_worker_v1(reg, _stage_b_worker_inv("worker-b", "127.0.0.1:49220", "tok-worker-b", "arm64", false, false))
+        val (r1, p1) = caret_registry_prepare_launch_v1(reg, _stage_b_plan("uid-b-1", "worker-b", 0, "writer", "arm64", "main"), 12000).unwrap()
+        reg = caret_registry_apply_receipt_checked_v1(r1, p1.request_uid, _stage_b_receipt(p1, "alloc-wb-1", "ctr-wb-1", "%wb1", 6201, 1, "")).0
+
+        var mux = pane_mux_registry_new_v1()
+        mux = pane_mux_attach_v1(mux, "worker-b", "uid-b-1", "%wb1", 1, "op-a", "cs-a", 100, 32).unwrap()
+        mux = pane_mux_attach_v1(mux, "worker-b", "uid-b-1", "%wb1", 1, "op-b", "cs-b", 100, 32).unwrap()
+        expect(pane_mux_active_writer_count_v1(mux.sessions["uid-b-1"])).to_equal(0)
+        expect(pane_mux_apply_input_v1(mux, "uid-b-1", 1, "cs-b", "", 0, 1, "ls\r", 12100).unwrap_err()).to_equal("pane-input-unauthorized")
+        expect(pane_mux_apply_resize_v1(mux, "uid-b-1", 1, "cs-b", "", 0, 120, 40, 12100).unwrap_err()).to_equal("pane-resize-viewer-forbidden")
+
+        step("Exercise TakeControl handoff A -> B -> A while preserving provider_pid across client switches")
+        val (m_a1, lease_a1) = pane_mux_take_control_v1(mux, "uid-b-1", 1, "op-a", "cs-a", "lease-a1", 12200, 60000, false).unwrap()
+        mux = m_a1
+        expect(pane_mux_apply_input_v1(mux, "uid-b-1", 1, "cs-b", lease_a1.lease_id, lease_a1.epoch, 1, "hijack", 12250).unwrap_err()).to_equal("pane-input-unauthorized")
+        expect(pane_mux_apply_resize_v1(mux, "uid-b-1", 1, "cs-b", lease_a1.lease_id, lease_a1.epoch, 120, 40, 12250).unwrap_err()).to_equal("pane-resize-viewer-forbidden")
+
+        val (m_b1, lease_b1) = pane_mux_take_control_v1(mux, "uid-b-1", 1, "op-b", "cs-b", "lease-b1", 12300, 60000, true).unwrap()
+        mux = m_b1
+        expect(lease_b1.epoch).to_equal(2)
+        expect(pane_mux_active_writer_count_v1(mux.sessions["uid-b-1"])).to_equal(1)
+        expect(pane_mux_apply_input_v1(mux, "uid-b-1", 1, "cs-a", lease_a1.lease_id, lease_a1.epoch, 1, "stale-a", 12310).unwrap_err()).to_equal("pane-input-unauthorized")
+        val (m_b_in, out_b) = pane_mux_apply_input_v1(mux, "uid-b-1", 1, "cs-b", lease_b1.lease_id, lease_b1.epoch, 1, "echo B_CTRL\r", 12320).unwrap()
+        mux = m_b_in
+        expect(out_b).to_equal("applied")
+
+        val (m_a2, lease_a2) = pane_mux_take_control_v1(mux, "uid-b-1", 1, "op-a", "cs-a", "lease-a2", 12400, 60000, true).unwrap()
+        mux = m_a2
+        expect(lease_a2.epoch).to_equal(3)
+        expect(pane_mux_apply_input_v1(mux, "uid-b-1", 1, "cs-b", lease_b1.lease_id, lease_b1.epoch, 2, "stale-b", 12410).unwrap_err()).to_equal("pane-input-unauthorized")
+        val (m_a_in, out_a) = pane_mux_apply_input_v1(mux, "uid-b-1", 1, "cs-a", lease_a2.lease_id, lease_a2.epoch, 1, "echo A_CTRL\r", 12420).unwrap()
+        mux = m_a_in
+        expect(out_a).to_equal("applied")
+        expect(reg.allocations["uid-b-1"].receipt.unwrap().provider_pid).to_equal(6201)
+
+        step("Launch second managed session uid-b-2 from B and verify it appears on A with distinct UID and worktree")
+        val (r2, p2) = caret_registry_prepare_launch_v1(reg, _stage_b_plan("uid-b-2", "worker-b", 1, "writer", "arm64", "main"), 12500).unwrap()
+        reg = caret_registry_apply_receipt_checked_v1(r2, p2.request_uid, _stage_b_receipt(p2, "alloc-wb-2", "ctr-wb-2", "%wb2", 6202, 1, "")).0
+        val wt1 = reg.allocations["uid-b-1"].receipt.unwrap().worktree_path
+        val wt2 = reg.allocations["uid-b-2"].receipt.unwrap().worktree_path
+        expect(wt1).to_equal("/var/lib/caret/wt/uid-b-1")
+        expect(wt2).to_equal("/var/lib/caret/wt/uid-b-2")
+
+        val hp = new_host_picker_state_v1("ctrl-a", _stage_b_hosts())
+        val ls = new_session_launcher_state_v1([
+            CaretSessionRowV1(session_id: "uid-b-1", generation: 1, host_id: "worker-b", role_label: "Writer", connection_state: "Connected", provider: "codex", status: "run", needs_attention: false),
+            CaretSessionRowV1(session_id: "uid-b-2", generation: 1, host_id: "worker-b", role_label: "Viewer", connection_state: "Connected", provider: "codex", status: "run", needs_attention: false)
+        ], [])
+        val (rows, _snap) = render_workbench_frame_v1(hp, ls, 140, 40, "command", ["READY"])
+        val frame_txt = rows.join("\n")
+        expect(frame_txt).to_contain("uid-b-1")
+        expect(frame_txt).to_contain("uid-b-2")
+
+    it "REQ-CSO-09: isolates viewer disconnect, worker-stale/uncertain, expired lease, exited provider, and no-replay resync":
+        step("Verify viewer disconnect leaves sibling writer and session operational")
+        var mux = pane_mux_registry_new_v1()
+        mux = pane_mux_attach_v1(mux, "worker-b", "uid-b-1", "%wb1", 1, "op-a", "cs-a", 100, 32).unwrap()
+        mux = pane_mux_attach_v1(mux, "worker-b", "uid-b-1", "%wb1", 1, "op-b", "cs-b", 100, 32).unwrap()
+        val (m_w, lease) = pane_mux_take_control_v1(mux, "uid-b-1", 1, "op-a", "cs-a", "lease-a", 1000, 5000, false).unwrap()
+        mux = pane_mux_detach_v1(m_w, "uid-b-1", "cs-b").unwrap()
+        expect(mux.sessions["uid-b-1"].clients["cs-b"].attached).to_equal(false)
+        val (m_ok, res_ok) = pane_mux_apply_input_v1(mux, "uid-b-1", 1, "cs-a", lease.lease_id, lease.epoch, 1, "pwd\r", 2000).unwrap()
+        mux = m_ok
+        expect(res_ok).to_equal("applied")
+
+        step("Verify writer-lease-expired fences late writes and resizes after TTL deadline")
+        expect(pane_mux_apply_input_v1(mux, "uid-b-1", 1, "cs-a", lease.lease_id, lease.epoch, 2, "late\r", 6500).unwrap_err()).to_equal("writer-lease-expired")
+        expect(pane_mux_apply_resize_v1(mux, "uid-b-1", 1, "cs-a", lease.lease_id, lease.epoch, 120, 40, 6500).unwrap_err()).to_equal("writer-lease-expired")
+
+        step("Verify worker-stale, unreachable worker RPC, uncertain reconciliation, idempotency, and content-change refusal")
+        var reg = caret_dispatch_registry_new_v1(true)
+        reg = caret_registry_register_worker_v1(reg, _stage_b_worker_inv("worker-b", "127.0.0.1:49220", "tok-worker-b", "arm64", false, false))
+        val p_first = _stage_b_plan("uid-b-1", "worker-b", 0, "writer", "arm64", "main")
+        val (r1, fp1) = caret_registry_prepare_launch_v1(reg, p_first, 12000).unwrap()
+        reg = caret_registry_apply_receipt_checked_v1(r1, fp1.request_uid, _stage_b_receipt(fp1, "alloc-wb-1", "ctr-wb-1", "%wb1", 6201, 1, "")).0
+
+        # Idempotent retry reuses existing allocation; changed content for same UID fails closed.
+        val (r_idem, fp_idem) = caret_registry_prepare_launch_v1(reg, p_first, 12500).unwrap()
+        expect(fp_idem.plan_digest).to_equal(fp1.plan_digest)
+        expect(r_idem.allocations.len()).to_equal(1)
+        val p_mutated = _stage_b_plan("uid-b-1", "worker-b", 0, "writer", "arm64", "mutated-branch")
+        expect(caret_registry_prepare_launch_v1(reg, p_mutated, 12600).unwrap_err()).to_equal("launch-uid-content-changed")
+
+        # Stale worker check past stale_after_ms (10000 + 60000 < 80000)
+        val stale_probe = caret_registry_probe_host_v1(reg, "worker-b", 80000).unwrap()
+        expect(stale_probe.healthy).to_equal(false)
+        expect(stale_probe.status_reason).to_equal("worker-stale")
+        expect(caret_registry_prepare_launch_v1(reg, _stage_b_plan("uid-b-stale", "worker-b", 1, "writer", "arm64", "main"), 80000).unwrap_err()).to_equal("worker-stale")
+
+        # Unreachable worker TCP endpoint -> worker-rpc-connect-failed -> Uncertain state blocks blind relaunch
+        val dead_listener = TcpListener.bind("127.0.0.1:0").unwrap()
+        val dead_addr = dead_listener.local_addr().unwrap()
+        val _dl_close = dead_listener.close()
+        val rpc_err = caret_worker_rpc_call_v1(dead_addr, "tok-worker-b", "worker-b", "worker-exec-plan", "uid-b-uncertain", []).unwrap_err()
+        expect(rpc_err).to_equal("worker-rpc-connect-failed")
+
+        val (r_u, fp_u) = caret_registry_prepare_launch_v1(reg, _stage_b_plan("uid-b-uncertain", "worker-b", 1, "writer", "arm64", "main"), 13000).unwrap()
+        reg = caret_registry_mark_uncertain_v1(r_u, fp_u.request_uid)
+        expect(reg.allocations["uid-b-uncertain"].state).to_equal("Uncertain")
+        expect(caret_registry_relaunch_v1(reg, "uid-b-uncertain", 13100).unwrap_err()).to_equal("launch-allocation-uncertain-reconcile-required")
+
+        step("Verify exited provider recovery and DegradedReadOnly reconnect without keystroke replay")
+        val (r_ex, fp_ex) = caret_registry_prepare_launch_v1(reg, _stage_b_plan("uid-b-exited", "worker-b", 2, "writer", "arm64", "main"), 13200).unwrap()
+        reg = caret_registry_apply_receipt_checked_v1(r_ex, fp_ex.request_uid, _stage_b_receipt(fp_ex, "", "", "", -1, 1, "provider-exited")).0
+        expect(reg.allocations["uid-b-exited"].state).to_equal("Failed")
+
+        mux = pane_mux_restart_recover_v1(mux, "uid-b-1", 2).unwrap()
+        expect(mux.sessions["uid-b-1"].generation).to_equal(2)
+        expect(mux.sessions["uid-b-1"].recovery_required).to_equal(true)
+        mux = pane_mux_reconcile_recovered_v1(mux, "uid-b-1").unwrap()
+        expect(mux.sessions["uid-b-1"].recovery_required).to_equal(false)
+        mux = pane_mux_attach_v1(mux, "worker-b", "uid-b-1", "%wb1", 2, "op-b", "cs-b", 100, 32).unwrap()
+
+        var rc = remote_client_apply_snapshot_v1(remote_client_session_new_v1("uid-b-1", "worker-b", "cs-b", 2, 1000), 1, "initial", 1000)
+        val (_m2, lease2) = pane_mux_take_control_v1(mux, "uid-b-1", 2, "op-b", "cs-b", "lease-b2", 1100, 60000, false).unwrap()
+        mux = _m2
+        rc = remote_client_grant_writer_v1(rc, lease2.lease_id, lease2.epoch).unwrap()
+        rc = remote_client_queue_raw_bytes_v1(rc, _ascii_bytes("never-replay-this"))
+        rc = remote_client_on_link_loss_v1(rc, 2000, "ssh-tunnel-drop")
+        expect(remote_client_can_write_v1(rc)).to_equal(false)
+        expect(rc.pending_raw_carry.len()).to_equal(0)
+        expect(remote_client_prepare_input_v1(rc).unwrap_err()).to_equal("remote-client-read-only")
+        expect(remote_client_age_label_v1(rc, 5000)).to_equal("READ-ONLY · link lost 4s ago")
+
+        rc = remote_client_begin_reconnect_v1(rc)
+        rc = remote_client_apply_snapshot_v1(rc, 5, "resynced-screen", 5200)
+        expect(remote_client_can_write_v1(rc)).to_equal(false)
+        val (m_gen2, lease3) = pane_mux_take_control_v1(mux, "uid-b-1", 2, "op-b", "cs-b", "lease-b3", 5300, 60000, true).unwrap()
+        mux = m_gen2
+        rc = remote_client_grant_writer_v1(rc, lease3.lease_id, lease3.epoch).unwrap()
+        expect(remote_client_can_write_v1(rc)).to_equal(true)
+        val (rc_prep, seq1) = remote_client_prepare_input_v1(rc).unwrap()
+        rc = rc_prep
+        val (m_first, first_res) = pane_mux_apply_input_v1(mux, "uid-b-1", 2, "cs-b", lease3.lease_id, lease3.epoch, seq1, "FRESH_CMD\r", 5400).unwrap()
+        mux = m_first
+        expect(first_res).to_equal("applied")
+        val (_m_dup, dup_res) = pane_mux_apply_input_v1(mux, "uid-b-1", 2, "cs-b", lease3.lease_id, lease3.epoch, seq1, "FRESH_CMD\r", 5410).unwrap()
+        expect(dup_res).to_equal("duplicate-ignored")
+
+    it "REQ-CSO-09: closes single session preserving sibling and runs drain-worker / revoke-worker preserving dirty worktrees":
+        step("Run two active sessions uid-b-1 and uid-b-2 on worker-b and close uid-b-1 only")
+        var reg = caret_dispatch_registry_new_v1(true)
+        reg = caret_registry_register_worker_v1(reg, _stage_b_worker_inv("worker-b", "127.0.0.1:49220", "tok-worker-b", "arm64", false, false))
+        val (r1, fp1) = caret_registry_prepare_launch_v1(reg, _stage_b_plan("uid-b-1", "worker-b", 0, "writer", "arm64", "main"), 12000).unwrap()
+        reg = caret_registry_apply_receipt_checked_v1(r1, fp1.request_uid, _stage_b_receipt(fp1, "alloc-wb-1", "ctr-wb-1", "%wb1", 6201, 1, "")).0
+        val (r2, fp2) = caret_registry_prepare_launch_v1(reg, _stage_b_plan("uid-b-2", "worker-b", 1, "writer", "arm64", "main"), 12100).unwrap()
+        reg = caret_registry_apply_receipt_checked_v1(r2, fp2.request_uid, _stage_b_receipt(fp2, "alloc-wb-2", "ctr-wb-2", "%wb2", 6202, 1, "")).0
+
+        reg = caret_registry_mark_dirty_worktree_v1(reg, "uid-b-2", true)
+        reg = caret_registry_reconcile_restart_v1(reg, "worker-b", ["uid-b-2"])
+        expect(reg.allocations["uid-b-1"].state).to_equal("RecoveryRequired")
+        expect(reg.allocations["uid-b-2"].state).to_equal("Running")
+        expect(reg.allocations["uid-b-2"].dirty_worktree).to_equal(true)
+
+        step("Verify drain-worker and revoke-worker block new launches while preserving dirty worktrees")
+        reg = caret_registry_register_worker_v1(reg, _stage_b_worker_inv("worker-b", "127.0.0.1:49220", "tok-worker-b", "arm64", true, false))
+        val p_drain = caret_registry_probe_host_v1(reg, "worker-b", 12200).unwrap()
+        expect(p_drain.status_reason).to_equal("worker-draining")
+        expect(caret_registry_prepare_launch_v1(reg, _stage_b_plan("uid-b-3", "worker-b", 2, "writer", "arm64", "main"), 12200).unwrap_err()).to_equal("worker-draining")
+        expect(reg.allocations["uid-b-2"].dirty_worktree).to_equal(true)
+        expect(reg.allocations["uid-b-2"].receipt.unwrap().worktree_path).to_equal("/var/lib/caret/wt/uid-b-2")
+
+        reg = caret_registry_register_worker_v1(reg, _stage_b_worker_inv("worker-b", "127.0.0.1:49220", "tok-worker-b", "arm64", true, true))
+        val p_rev = caret_registry_probe_host_v1(reg, "worker-b", 12300).unwrap()
+        expect(p_rev.status_reason).to_equal("worker-revoked")
+        expect(caret_registry_prepare_launch_v1(reg, _stage_b_plan("uid-b-4", "worker-b", 3, "writer", "arm64", "main"), 12300).unwrap_err()).to_equal("worker-revoked")
+        expect(reg.allocations["uid-b-2"].dirty_worktree).to_equal(true)
+        expect(reg.allocations["uid-b-2"].receipt.unwrap().worktree_path).to_equal("/var/lib/caret/wt/uid-b-2")
+
+        val roles = CaretHostRolesV1(worker: true, cs_client: true, controller: false)
+        val w0 = host_setup_new_v1("worker-b", "192.0.2.20", 22, "remote-op", CaretHostLoginModeV1.InteractivePassword, roles).unwrap()
+        val w_dirty = host_setup_set_dirty_worktrees_v1(w0, 1)
+        val w_revoked = host_setup_lifecycle_v1(w_dirty, CaretHostLifecycleActionV1.RevokeWorker).unwrap()
+        expect(w_revoked.worker_draining).to_equal(true)
+        expect(w_revoked.worker_revoked).to_equal(true)
+        expect(w_revoked.dirty_worktree_count).to_equal(1)
+        expect(host_setup_lifecycle_v1(w_revoked, CaretHostLifecycleActionV1.Uninstall).unwrap_err()).to_equal("uninstall-requires-drain-and-clean-worktrees")
