@@ -1676,3 +1676,80 @@ fn value_struct_put_back_with_disjoint_field_read_keeps_no_copy() {
     );
     assert_eq!(copies_in(&whole, "f"), 1);
 }
+
+/// `b` used as a value between take and store back keeps a second holder of
+/// the taken buffers, so the take copies (`val snap = b`, `xs.push(b)`,
+/// `O(inner: b, ..)`).
+#[test]
+fn value_struct_put_back_with_taken_local_used_as_value_copies() {
+    for between in [
+        "val snap = b",
+        "var xs = [V(data: [0], n: 0)]\n    xs.push(b)",
+        "val w = O(inner: b, k: 1)",
+    ] {
+        let src = format!(
+            "{VO}fn f() -> i64:\n    var o = O(inner: V(data: [1, 2], n: 0), k: 0)\n    var b = o.inner\n    b.data.push(1)\n    {between}\n    o.inner = b\n    o.inner.data.push(2)\n    0\n"
+        );
+        assert!(copies_in(&src, "f") >= 1, "{between}");
+    }
+}
+
+/// A copy of `P` made before the take is still copied: writes through the
+/// taken local are writes to `P` that the scans through the root miss.
+#[test]
+fn value_struct_copy_before_take_and_put_back_copies() {
+    let src = format!(
+        "{VO}fn f() -> i64:\n    var o = O(inner: V(data: [1, 2], n: 0), k: 0)\n    val snap = o.inner\n    var b = o.inner\n    b.data.push(1)\n    o.inner = b\n    snap.data.len()\n"
+    );
+    assert!(copies_in(&src, "f") >= 1);
+}
+
+/// A second name of a class root used in the window refuses the put-back.
+#[test]
+fn value_struct_put_back_with_class_root_alias_in_window_copies() {
+    let src = format!(
+        "{VO}class C:\n    inner: V\n    k: i64\n\nfn f() -> i64:\n    var c = C(inner: V(data: [1, 2], n: 0), k: 0)\n    var alias = c\n    var b = c.inner\n    b.data.push(1)\n    alias.inner.data.push(5)\n    c.inner = b\n    c.inner.data.len()\n"
+    );
+    assert!(copies_in(&src, "f") >= 1);
+}
+
+const VQ: &str = "struct V:\n    data: [i64]\n    n: i64\n\nstruct Q:\n    blocks: [V]\n    k: i64\n\n";
+
+/// `var blk = q.blocks[i]; ..; q.blocks[i] = blk` with `i` fixed in the
+/// window is a put-back; a rebound index or a different slot is not.
+#[test]
+fn value_struct_indexed_take_and_put_back() {
+    let ok = format!(
+        "{VQ}fn f(i: i64) -> i64:\n    var q = Q(blocks: [V(data: [1], n: 0), V(data: [2], n: 0)], k: 0)\n    var blk = q.blocks[i]\n    blk.data.push(3)\n    q.blocks[i] = blk\n    q.blocks[i].data.len()\n"
+    );
+    assert_eq!(copies_in(&ok, "f"), 0);
+    let rebound = format!(
+        "{VQ}fn f(j: i64) -> i64:\n    var i = j\n    var q = Q(blocks: [V(data: [1], n: 0), V(data: [2], n: 0)], k: 0)\n    var blk = q.blocks[i]\n    blk.data.push(3)\n    i = 1 - i\n    q.blocks[i] = blk\n    q.blocks[0].data.len()\n"
+    );
+    assert!(copies_in(&rebound, "f") >= 1);
+    let other = format!(
+        "{VQ}fn f() -> i64:\n    var q = Q(blocks: [V(data: [1], n: 0), V(data: [2], n: 0)], k: 0)\n    var blk = q.blocks[0]\n    blk.data.push(3)\n    q.blocks[1] = blk\n    q.blocks[0].data.len()\n"
+    );
+    assert!(copies_in(&other, "f") >= 1);
+}
+
+const LW: &str = "struct LocalId:\n    id: i64\n\nstruct Bld:\n    data: [i64]\n\nimpl Bld:\n    me emit_call(op: text, args: [LocalId], ty: text) -> LocalId?:\n        self.data.push(args.len())\n        Some(LocalId(id: self.data.len()))\n\n    me new_temp(ty: text) -> LocalId:\n        self.data.push(0)\n        LocalId(id: self.data.len())\n\nclass Lw:\n    builder: Bld\n    flag: bool\n\n";
+
+/// The compiler's own MirBuilder shape: method results kept in locals
+/// (`LocalId`, `LocalId?`), struct-literal and array arguments, an early
+/// return before the take. Every take is a put-back: no copy.
+#[test]
+fn compiler_builder_take_and_put_back_shapes_keep_no_copy() {
+    let src = format!(
+        "{LW}impl Lw:\n    me ensure(v: LocalId) -> LocalId:\n        if v.id == 3:\n            return v\n        val op = \"rt_x\"\n        var b = self.builder\n        val res = b.emit_call(op, [LocalId(id: v.id)], \"str\")\n        self.builder = b\n        var raw = v\n        if val l = res:\n            raw = l\n        var b2 = self.builder\n        val t = b2.new_temp(if self.flag: \"i64\" else: \"str\")\n        self.builder = b2\n        t\n\nfn main():\n    var l = Lw(builder: Bld(data: []), flag: true)\n    l.ensure(LocalId(id: 1))\n"
+    );
+    assert_eq!(copies_in_prefix(&src, "Lw"), 0);
+}
+
+/// MirBuilder's block update: `var block = self.blocks[i]`, a field rewrite
+/// that returns its own push result to the slot, then `self.blocks[i] = block`.
+#[test]
+fn builder_block_indexed_put_back_keeps_no_copy() {
+    let src = "struct Blk:\n    id: i64\n    insts: [i64]\n\nclass Mb:\n    blocks: [Blk]\n    current: i64\n    pending: [i64]\n\nimpl Mb:\n    me flush(x: i64):\n        for i in 0..self.blocks.len():\n            if self.blocks[i].id == self.current:\n                var block = self.blocks[i]\n                block.insts = block.insts.push(x)\n                self.blocks[i] = block\n                break\n        var entry = self.blocks[0]\n        entry.insts = entry.insts.push(x)\n        self.blocks[0] = entry\n\nfn main():\n    var m = Mb(blocks: [Blk(id: 0, insts: [])], current: 0, pending: [1])\n    m.flush(2)\n";
+    assert_eq!(copies_in_prefix(src, "Mb"), 0);
+}

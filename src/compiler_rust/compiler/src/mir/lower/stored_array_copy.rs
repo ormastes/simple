@@ -146,6 +146,9 @@ pub(super) struct StoredArrayCopyPlanner<'p> {
     pub struct_arrays: &'p dyn Fn(TypeId) -> Vec<Vec<usize>>,
     /// The declared type of field `i` of struct type `ty`.
     pub struct_field_ty: &'p dyn Fn(TypeId, usize) -> Option<TypeId>,
+    /// A value of the type cannot hold an array, dict or object handle
+    /// (scalars, text, and structs / enums / tuples of them: `LocalId?`).
+    pub no_buffer: &'p dyn Fn(TypeId) -> bool,
     /// Addresses of the stored value expressions that get `rt_array_copy`.
     pub out: HashSet<usize>,
     /// Stored value-struct places (expression address) and the array-field
@@ -153,7 +156,12 @@ pub(super) struct StoredArrayCopyPlanner<'p> {
     pub out_struct: std::collections::HashMap<usize, Vec<Vec<usize>>>,
     /// Locals bound by a take of a put-back idiom (`put_back`) and the place
     /// they were taken from; their store back is not a store.
-    takes: std::collections::HashMap<usize, Option<(usize, Vec<Pat>)>>,
+    takes: std::collections::HashMap<usize, HirExpr>,
+    /// Every exempted take in the function (pass 1): root local, root type
+    /// and place steps. Writes through the taken local are writes to that
+    /// place, which the `Changes` scans (through the root) cannot see, so any
+    /// other store from an overlapping place is copied (`taken_place_overlaps`).
+    exempt: Vec<(usize, TypeId, Vec<Pat>)>,
     /// Store sites per source local (pass 1).
     pub stores: std::collections::HashMap<usize, usize>,
     pub counting: bool,
@@ -243,10 +251,13 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                 self.takes.remove(local_index);
                 // `var v2 = v`: the binding copies the struct block (site G),
                 // as the declared type; `val o: V? = v` copies nothing.
-                if let Some((r, paths)) = self.struct_local(value).filter(|_| *ty == value.ty) {
+                if let Some((r, paths)) = self
+                    .struct_local(value)
+                    .filter(|(_, p)| (self.struct_arrays)(*ty) == *p)
+                {
                     if r == *local_index {
-                    } else if put_back(value, *local_index, rest, self.reaches) {
-                        self.takes.insert(*local_index, place_pats(value));
+                    } else if put_back(value, *local_index, rest, self.reaches, self.no_buffer) {
+                        self.take(*local_index, value);
                     } else {
                         self.decide_struct(value, r, &paths, Some((*local_index, Vec::new())), rest, frames);
                     }
@@ -263,18 +274,20 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                 if let Some(b) = rebound {
                     self.takes.remove(&b);
                 }
+                // Lowering copies as the target's type (the value's when `ANY`).
+                let copy_ty = if target.ty == TypeId::ANY { value.ty } else { target.ty };
                 if let Some((r, paths)) = self
                     .struct_local(value)
-                    .filter(|_| target.ty == value.ty || target.ty == TypeId::ANY)
+                    .filter(|(_, p)| (self.struct_arrays)(copy_ty) == *p)
                 {
                     // A field store of a value struct copies its block too, so
                     // the target's root is the holder (`w.b = v`).
                     // `b = self.builder` .. `self.builder = b` is a put-back too.
-                    let taken = matches!(target.kind, HirExprKind::Local(b) if put_back(value, b, rest, self.reaches));
+                    let taken = matches!(target.kind, HirExprKind::Local(b) if put_back(value, b, rest, self.reaches, self.no_buffer));
                     // The store back `P = b` of a take, with `b` dead after it,
                     // restores the slot `b` was taken from: no second holder.
                     let stored_back = matches!(value.kind, HirExprKind::Local(b)
-                        if self.takes.get(&b).is_some_and(|p| p.is_some() && *p == place_pats(target))
+                        if self.takes.get(&b).is_some_and(|p| p == target)
                             && !self.after(b, Probe::Mentions, rest, frames));
                     if !is_local(target, r) && !taken && !stored_back {
                         if let Some((h, slot)) = place_pats(target) {
@@ -282,7 +295,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                         }
                     }
                     if let (Some(b), true) = (rebound, taken) {
-                        self.takes.insert(b, place_pats(value));
+                        self.take(b, value);
                     }
                 } else if let Some(r) = self.array_local(value) {
                     // `x = x` creates no second holder.
@@ -354,7 +367,8 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         // A struct-literal field copies as its DECLARED type (`P(o: v)` with
         // `o: V?` copies nothing).
         let struct_copied = |i: usize| match &e.kind {
-            HirExprKind::StructInit { ty, fields } => (self.struct_field_ty)(*ty, i) == Some(fields[i].ty),
+            HirExprKind::StructInit { ty, fields } => (self.struct_field_ty)(*ty, i)
+                .is_some_and(|d| (self.struct_arrays)(d) == (self.struct_arrays)(fields[i].ty)),
             HirExprKind::Array(items) => super::returned_struct_free::array_literal_dup_place(items, i),
             _ => false,
         };
@@ -506,7 +520,8 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         frames: &[Frame<'_>],
     ) -> bool {
         // The cheap liveness test runs before the holder-name fixpoint.
-        self.after(r, Probe::Changes(src, false, alias), rest, frames)
+        self.taken_place_overlaps(r, src, alias)
+            || self.after(r, Probe::Changes(src, false, alias), rest, frames)
             || (r < self.param_count
                 || self.after(r, Probe::Mentions, rest, frames)
                 // `val p = P(arr: a); b = a; b[0] = 9`: another container
@@ -523,6 +538,26 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                                 .any(|(n, s)| self.after(n, Probe::Changes(&s, true, None), rest, frames))
                         })
                 })
+    }
+
+    /// Record the exempted take `b = P` (`put_back`).
+    fn take(&mut self, b: usize, place: &HirExpr) {
+        if self.counting {
+            if let (Some(root), Some((r, pats))) = (place_root(place), place_pats(place)) {
+                self.exempt.push((r, root.ty, pats));
+            }
+        }
+        self.takes.insert(b, place.clone());
+    }
+
+    /// The stored place `src` of `r` (alias key `alias`) overlaps a place an
+    /// exempted take writes in place through its taken local: `val snap =
+    /// self.builder; var b = self.builder; b.emit(1); self.builder = b`.
+    fn taken_place_overlaps(&self, r: usize, src: &[Pat], alias: Alias<'_>) -> bool {
+        let overlap = |a: &[Pat], b: &[Pat]| pats_prefix(a, b) || pats_prefix(b, a);
+        self.exempt.iter().any(|(er, ety, ep)| {
+            (*er == r && overlap(ep, src)) || alias.is_some_and(|(c, s)| c == *ety && overlap(ep, s))
+        })
     }
 
     /// The callee keeps its parameter without writing it in place. A callee
@@ -1204,6 +1239,7 @@ impl<'a> MirLowerer<'a> {
                             || callee.starts_with("rt_"))
             },
             struct_arrays: &|ty| self.value_struct_array_paths(ty),
+            no_buffer: &|ty| holds_no_buffer(registry, ty, 0),
             struct_field_ty: &|ty, i| match registry.get(ty) {
                 Some(HirType::Struct { fields, .. }) => fields.get(i).map(|(_, t)| *t),
                 _ => None,
@@ -1211,6 +1247,7 @@ impl<'a> MirLowerer<'a> {
             out: HashSet::new(),
             out_struct: Default::default(),
             takes: Default::default(),
+            exempt: Vec::new(),
             stores: Default::default(),
             counting: false,
             param_count,
@@ -1439,6 +1476,36 @@ fn place_chain(e: &HirExpr) -> Option<(Vec<&HirExpr>, Vec<Pat>)> {
 /// The root of a place, when it is a local or a global.
 fn place_root(e: &HirExpr) -> Option<&HirExpr> {
     place_chain(e).map(|(nodes, _)| nodes[0])
+}
+
+/// A value of `ty` holds no array, dict, object or erased handle: scalars,
+/// text, and structs, enums, tuples and optionals of them (depth-bounded).
+fn holds_no_buffer(registry: &crate::hir::TypeRegistry, ty: TypeId, depth: usize) -> bool {
+    if is_scalar(ty) || ty == TypeId::VOID || ty == TypeId::NIL {
+        return true;
+    }
+    if depth > 8 {
+        return false;
+    }
+    let all = |ts: Vec<TypeId>| ts.into_iter().all(|t| holds_no_buffer(registry, t, depth + 1));
+    match registry.get(ty) {
+        Some(HirType::Struct { fields, .. }) => all(fields.iter().map(|(_, t)| *t).collect()),
+        Some(HirType::Enum { variants, .. }) => {
+            all(variants.iter().flat_map(|(_, p)| p.iter().flatten().copied()).collect())
+        }
+        Some(HirType::Tuple(ts)) => all(ts.clone()),
+        // `T?` is a shared pointer to its payload.
+        Some(HirType::Pointer { inner, .. }) => all(vec![*inner]),
+        Some(
+            HirType::Bool
+            | HirType::Char
+            | HirType::Int { .. }
+            | HirType::Float { .. }
+            | HirType::String
+            | HirType::UnitType { .. },
+        ) => true,
+        _ => false,
+    }
 }
 
 fn is_scalar(ty: TypeId) -> bool {
@@ -1715,17 +1782,31 @@ fn expr_scalar_reads(e: &HirExpr, r: usize) -> bool {
 }
 
 /// The take-and-put-back idiom `var b = P` (or `b = P`); ..b mutated..; `P = b`
-/// (`P` a field path rooted at a local, `var b = self.builder` ..
-/// `self.builder = b`): `P` is overwritten with `b` before anything can read
-/// it, so mutating `b` in place equals mutating `P` in place and the copy is
-/// not a real dup place. Requires, in the statements between the take and the
-/// store back (same list): `P`'s root local is only read through OTHER
-/// fields whose values cannot reach the root's type (no method call on the
-/// root, no use of the root as a value), no exit (`return`, `break`,
-/// `continue`, also inside blocks) and no closure, generator, future, actor
-/// or `await` (which could observe or keep `b`). The store back itself is
-/// planned on its own (`takes`).
-fn put_back(value: &HirExpr, b: usize, rest: &[HirStmt], reaches: &dyn Fn(TypeId, TypeId) -> bool) -> bool {
+/// (`var b = self.builder` .. `self.builder = b`, `var blk = self.blocks[i]`
+/// .. `self.blocks[i] = blk`): `P` is overwritten with `b` before anything
+/// can read it, so mutating `b` in place equals mutating `P` in place and the
+/// copy is not a real dup place. `P` is a place rooted at a local whose first
+/// step is a field; an index step must be a local (not rebound in the window)
+/// or an integer literal. In the statements between the take and the store
+/// back (same list):
+/// - `b` is used only as the receiver of a method call whose result is a
+///   scalar or nothing, as a scalar field read, or as the root of an
+///   assignment target -- never as a value (`val snap = b`, `xs.push(b)`,
+///   `P2(o: b)` would keep a second holder of `P`'s buffers);
+/// - `P`'s root is only read through OTHER fields whose values cannot reach
+///   the root's type, and nothing else has a type that can reach it (a second
+///   name for the root object could read or write `P`);
+/// - no exit (`return`, `break`, `continue`, also inside blocks) and no
+///   closure, generator, future, actor or `await`.
+/// The store back itself is planned on its own (`takes`); stores from places
+/// overlapping `P` elsewhere in the function are copied (`exempt`).
+fn put_back(
+    value: &HirExpr,
+    b: usize,
+    rest: &[HirStmt],
+    reaches: &dyn Fn(TypeId, TypeId) -> bool,
+    plain: &dyn Fn(TypeId) -> bool,
+) -> bool {
     let Some((chain, pats)) = place_chain(value) else {
         return false;
     };
@@ -1736,14 +1817,28 @@ fn put_back(value: &HirExpr, b: usize, rest: &[HirStmt], reaches: &dyn Fn(TypeId
     let Some(Pat::Field(f0)) = pats.first().copied() else {
         return false;
     };
-    if r == b || pats.iter().any(|p| !matches!(p, Pat::Field(_))) {
+    if r == b {
         return false;
     }
-    let other_field = |e: &HirExpr| match &e.kind {
-        HirExprKind::FieldAccess { receiver, field_index } if is_local(receiver, r) => {
-            *field_index != f0 && e.ty != root_ty && !reaches(e.ty, root_ty)
+    // Index locals of `P`; any other index form is refused.
+    let mut fixed = vec![r, b];
+    for node in &chain {
+        if let HirExprKind::Index { index, .. } = &node.kind {
+            match index.kind {
+                HirExprKind::Local(i) if i != b && i != r => fixed.push(i),
+                HirExprKind::Integer(_) => {}
+                _ => return false,
+            }
         }
-        _ => false,
+    }
+    let w = Window {
+        r,
+        b,
+        f0,
+        root_ty,
+        fixed: &fixed,
+        reaches,
+        plain,
     };
     for stmt in rest {
         if let HirStmt::Assign { target, value: stored } = stmt {
@@ -1751,36 +1846,101 @@ fn put_back(value: &HirExpr, b: usize, rest: &[HirStmt], reaches: &dyn Fn(TypeId
                 return true;
             }
         }
-        if !stmt_root_reads_only(stmt, r, &other_field) || stmt_may_exit(stmt) {
+        if !w.stmt_ok(stmt) || stmt_may_exit(stmt) {
             return false;
         }
     }
     false
 }
 
-/// Every mention of local `r` in `stmt` is an `ok` field access of it.
-fn stmt_root_reads_only(stmt: &HirStmt, r: usize, ok: &dyn Fn(&HirExpr) -> bool) -> bool {
-    fn expr_ok(e: &HirExpr, r: usize, ok: &dyn Fn(&HirExpr) -> bool) -> bool {
-        if ok(e) {
-            return true;
-        }
-        match &e.kind {
-            HirExprKind::Local(x) => *x != r,
-            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
-                stmts.iter().all(|s| stmt_root_reads_only(s, r, ok))
+/// The statements between a take and its store back (`put_back`).
+struct Window<'a> {
+    r: usize,
+    b: usize,
+    f0: usize,
+    root_ty: TypeId,
+    /// Locals the window must not rebind: the root, `b` and `P`'s index locals.
+    fixed: &'a [usize],
+    reaches: &'a dyn Fn(TypeId, TypeId) -> bool,
+    /// A method result of this type cannot hold `b`'s buffers (`LocalId?`).
+    plain: &'a dyn Fn(TypeId) -> bool,
+}
+
+impl Window<'_> {
+    fn stmt_ok(&self, stmt: &HirStmt) -> bool {
+        match stmt {
+            HirStmt::Let { local_index, .. } if self.fixed.contains(local_index) => false,
+            HirStmt::Assign { target, .. } if matches!(target.kind, HirExprKind::Local(x) if self.fixed.contains(&x)) => {
+                false
+            }
+            // `b.emit(x)` / `b.data.push(x)` as a statement: its result is dropped.
+            HirStmt::Expr(HirExpr {
+                kind: HirExprKind::MethodCall { receiver, args, .. },
+                ..
+            }) if self.b_fields(receiver) => args.iter().all(|a| self.expr_ok(a)),
+            // A write below `b` (`b.count = n`, `b.m.insts[0] = x`).
+            HirStmt::Assign { target, value } if place_root(target).is_some_and(|t| is_local(t, self.b)) => {
+                self.target_indices_ok(target)
+                    && match &value.kind {
+                        // `b.insts = b.insts.push(x)`: the result returns to its own slot.
+                        HirExprKind::MethodCall { receiver, args, .. } if **receiver == *target => {
+                            args.iter().all(|a| self.expr_ok(a))
+                        }
+                        _ => self.expr_ok(value),
+                    }
             }
             _ => {
-                let mut children = Vec::new();
-                expr_children(e, &mut children);
-                children.into_iter().all(|c| expr_ok(c, r, ok))
+                stmt_direct_exprs(stmt).into_iter().all(|e| self.expr_ok(e))
+                    && child_stmt_lists(stmt)
+                        .into_iter()
+                        .all(|l| l.iter().all(|s| self.stmt_ok(s)))
             }
         }
     }
-    !matches!(stmt, HirStmt::Let { local_index, .. } if *local_index == r)
-        && stmt_direct_exprs(stmt).into_iter().all(|e| expr_ok(e, r, ok))
-        && child_stmt_lists(stmt)
-            .into_iter()
-            .all(|l| l.iter().all(|s| stmt_root_reads_only(s, r, ok)))
+
+    fn target_indices_ok(&self, target: &HirExpr) -> bool {
+        match &target.kind {
+            HirExprKind::FieldAccess { receiver, .. } => self.target_indices_ok(receiver),
+            HirExprKind::Index { receiver, index } => self.expr_ok(index) && self.target_indices_ok(receiver),
+            _ => true,
+        }
+    }
+
+    /// `e` is `b` or a chain of field accesses from it.
+    fn b_fields(&self, e: &HirExpr) -> bool {
+        match &e.kind {
+            HirExprKind::Local(x) => *x == self.b,
+            HirExprKind::FieldAccess { receiver, .. } => self.b_fields(receiver),
+            _ => false,
+        }
+    }
+
+    fn expr_ok(&self, e: &HirExpr) -> bool {
+        match &e.kind {
+            // `self.other` read: a field other than `P`'s that cannot reach the root.
+            HirExprKind::FieldAccess { receiver, field_index } if is_local(receiver, self.r) => {
+                *field_index != self.f0 && e.ty != self.root_ty && !(self.reaches)(e.ty, self.root_ty)
+            }
+            HirExprKind::FieldAccess { .. } if self.b_fields(e) => is_scalar(e.ty),
+            HirExprKind::MethodCall { receiver, args, .. } if self.b_fields(receiver) => {
+                (is_scalar(e.ty) || e.ty == TypeId::VOID || e.ty == TypeId::NIL || (self.plain)(e.ty))
+                    && args.iter().all(|a| self.expr_ok(a))
+            }
+            HirExprKind::Local(x) if *x == self.r || *x == self.b => false,
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+                stmts.iter().all(|s| self.stmt_ok(s))
+            }
+            _ => {
+                // A second name for the root object could read or write `P`.
+                if e.ty == self.root_ty || (self.reaches)(e.ty, self.root_ty) {
+                    return false;
+                }
+                let mut children = Vec::new();
+                expr_children(e, &mut children);
+                children.into_iter().all(|c| self.expr_ok(c))
+            }
+        }
+    }
 }
 
 /// `stmt` may leave the enclosing list early or hand control to code that
