@@ -1,0 +1,77 @@
+# @tag:in-development
+# Tracks: doc/08_tracking/bug/db/interpreter_test_caller_check_uses_absolute_owner_path_2026-12-15.sdn
+# Remove tag after shared seed redeploy containing the fix(seed-interp) statement-owner marker / is_test_file_path commit (branch work/bug-interp-loader-p3s-20261216).
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-UNIT
+
+"""
+## Purpose and audience
+
+Purpose: pin that the interpreter's private-CALL rule decides "written in a
+test file" on the project-relative path, so product code of a checkout that
+itself lives under a directory named `test` gets no test exemption.
+Audience: compiler engineers maintaining `interpreter_module/module_loader.rs`.
+
+## Operator workflow
+
+1. Run `bin/simple test test/01_unit/compiler/interpreter/private_call_test_exemption_project_relative_spec.spl`.
+2. Both scenarios must pass; a failure means a `/test/` directory ABOVE the
+   checkout exempts product code again.
+
+## Compatibility and limitations
+
+Copies `test/fixtures/private_call_checkout_under_test/src` into a scratch
+checkout (`mktemp -d`, its own `.git` directory, removed afterwards) and
+shells out to the seed binary (`SIMPLE_BIN`, default `bin/simple`, made
+absolute against the spec's cwd) under `SIMPLE_EXECUTION_MODE=interpret`.
+"""
+
+# doc-path: doc/08_tracking/bug/db/interpreter_test_caller_check_uses_absolute_owner_path_2026-12-15.sdn
+# @manual: primary
+
+"""
+# Private-call test exemption is project-relative
+
+Bug: doc/08_tracking/bug/db/interpreter_test_caller_check_uses_absolute_owner_path_2026-12-15.sdn
+
+`is_test_caller` matches a `/test/` component anywhere, and the call rule fed
+it the ABSOLUTE owner path, so `<tmp>/test/proj/src/app/main.spl` counted as
+test code and could call a private fn of `src/hlib/hidden.spl`.
+"""
+use std.spec.step
+
+use std.spipe.*
+use std.io_runtime.{env_get, cwd_process}
+use app.io.process_ops.{process_run_timeout}
+
+fn simple_binary() -> text:
+    var configured = env_get("SIMPLE_BIN") ?? ""
+    if configured == "":
+        configured = env_get("SIMPLE_BINARY") ?? ""
+    if configured == "":
+        configured = "bin/simple"
+    if configured.starts_with("/"):
+        return configured
+    cwd_process() + "/" + configured
+
+# Run the fixture's product entry from a scratch checkout `<tmp>/<parent>/proj`.
+fn run_checkout_under(parent: text) -> (text, text, i64):
+    val fixture = cwd_process() + "/test/fixtures/private_call_checkout_under_test/src"
+    val proj = "\"$T\"/" + parent + "/proj"
+    val script = "T=$(mktemp -d) && mkdir -p " + proj + "/.git && cp -r '" + fixture + "' " + proj + "/ && cd " + proj + " && SIMPLE_EXECUTION_MODE=interpret '" + simple_binary() + "' run src/app/main.spl; rc=$?; rm -rf \"$T\"; exit $rc"
+    process_run_timeout("sh", ["-c", script], 300000)
+
+describe "private fn call from product code of a checkout":
+    # @manual scenario evidence
+
+    it "is refused in a checkout under an ordinary directory":
+        # @req: REQ-SSPEC-UNIT
+        val (stdout, stderr, code) = run_checkout_under("ctl")
+        expect((stdout + stderr).contains("is not visible to")).to_equal(true)
+        expect(stdout.contains("priv=42")).to_equal(false)
+
+    it "is refused in a checkout under a directory named test":
+        # @req: REQ-SSPEC-UNIT
+        val (stdout, stderr, code) = run_checkout_under("test")
+        expect((stdout + stderr).contains("is not visible to")).to_equal(true)
+        expect(stdout.contains("priv=42")).to_equal(false)

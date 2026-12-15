@@ -18,6 +18,7 @@ use crate::error::{codes, CompileError, ErrorContext};
 use crate::interpreter::{
     flatten_owner_mangled_name, normalize_path_key, tag_function_module_owner, FLATTEN_GLOBAL_OWNER_MARKER_PREFIX,
     FLATTEN_IMPORT_BINDING_MARKER_PREFIX, FLATTEN_MODULE_NAMESPACE_MARKER_PREFIX, FLATTEN_MODULE_OWNER_ATTR_PREFIX,
+    FLATTEN_STATEMENT_OWNER_MARKER_PREFIX,
 };
 use crate::stdlib_variant::stdlib_root_candidates_present;
 use crate::CompileError as _;
@@ -1121,14 +1122,22 @@ fn strip_flattened_import_nodes(module: Module, module_path: &Path) -> Module {
     let owner_path = normalize_path_key(module_path);
     let owner_name = owner_path.to_string_lossy();
     let owner_marker_name = format!("{FLATTEN_GLOBAL_OWNER_MARKER_PREFIX}{}", owner_path.to_string_lossy());
+    let statement_marker_name = format!("{FLATTEN_STATEMENT_OWNER_MARKER_PREFIX}{}", owner_path.to_string_lossy());
     let mut items = Vec::new();
     let mut next_global_already_tagged = false;
+    // A statement already carrying its (nested) owner's marker keeps it.
+    let mut next_statement_already_tagged = false;
     let bare_export_definers = package_bare_export_definers(module_path, &module.items);
     for mut item in module.items {
         tag_node_function_owners(&mut item, &owner_name);
         if let Node::Const(marker) = &item {
             if marker.name.starts_with(FLATTEN_GLOBAL_OWNER_MARKER_PREFIX) {
                 next_global_already_tagged = true;
+                items.push(item);
+                continue;
+            }
+            if marker.name.starts_with(FLATTEN_STATEMENT_OWNER_MARKER_PREFIX) {
+                next_statement_already_tagged = true;
                 items.push(item);
                 continue;
             }
@@ -1244,15 +1253,51 @@ fn strip_flattened_import_nodes(module: Module, module_path: &Path) -> Module {
                 ) {
                     next_global_already_tagged = false;
                 } else {
+                    // An imported top-level statement runs in the entry's
+                    // item list; tag it with its owner so the interpreter
+                    // does not apply the entry's import view to it
+                    // (interpreter_entry_view_rebind_leaks_into_imported_toplevel_statement_2026-12-15).
+                    // A plain docstring reads nothing and stays untagged.
+                    if is_flattened_owned_statement(&other) && !next_statement_already_tagged {
+                        let span = other.span().unwrap_or(simple_parser::token::Span::new(0, 0, 0, 0));
+                        items.push(Node::Const(ConstStmt {
+                            span,
+                            name: statement_marker_name.clone(),
+                            ty: None,
+                            value: Expr::Nil,
+                            visibility: Visibility::Private,
+                            attributes: vec![],
+                        }));
+                    }
                     items.push(other);
                     next_global_already_tagged = false;
                 }
+                next_statement_already_tagged = false;
             }
         }
     }
     Module {
         name: module.name,
         items,
+    }
+}
+
+/// Executable top-level statements that read or write globals: the items the
+/// interpreter's flattened global views treat as code of their owner.
+fn is_flattened_owned_statement(node: &Node) -> bool {
+    match node {
+        Node::Expression(Expr::String(_)) => false,
+        Node::Assignment(_)
+        | Node::If(_)
+        | Node::For(_)
+        | Node::While(_)
+        | Node::Loop(_)
+        | Node::Match(_)
+        | Node::Context(_)
+        | Node::With(_)
+        | Node::Return(_)
+        | Node::Expression(_) => true,
+        _ => false,
     }
 }
 

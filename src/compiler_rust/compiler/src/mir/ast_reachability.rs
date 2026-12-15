@@ -231,6 +231,7 @@ fn is_import_metadata_node(node: &Node) -> bool {
             c.name.starts_with(crate::interpreter::FLATTEN_IMPORT_BINDING_MARKER_PREFIX)
                 || c.name.starts_with(crate::interpreter::FLATTEN_MODULE_NAMESPACE_MARKER_PREFIX)
                 || c.name.starts_with(crate::interpreter::FLATTEN_GLOBAL_OWNER_MARKER_PREFIX)
+                || c.name.starts_with(crate::interpreter::FLATTEN_STATEMENT_OWNER_MARKER_PREFIX)
         }
         _ => false,
     }

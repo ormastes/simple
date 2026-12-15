@@ -220,6 +220,12 @@ pub struct LiteralFunctionInfo {
 pub(crate) const FLATTEN_MODULE_OWNER_ATTR_PREFIX: &str = "__simple_flatten_module_owner__=";
 pub(crate) const FLATTEN_GLOBAL_OWNER_MARKER_PREFIX: &str = "__simple_flatten_global_owner__=";
 pub(crate) const FLATTEN_IMPORT_BINDING_MARKER_PREFIX: &str = "__simple_flatten_import_binding__=";
+/// Owner of the imported top-level STATEMENT that follows (expression,
+/// assignment, control flow), emitted by the flattener because imported
+/// statements land in the entry's item list next to entry-owned ones. Read
+/// only by the interpreter's flattened global views (`interpreter_eval.rs`),
+/// so the entry's import view is never applied to another module's code.
+pub(crate) const FLATTEN_STATEMENT_OWNER_MARKER_PREFIX: &str = "__simple_flatten_statement_owner__=";
 /// Whole-module import (`use a.b` / `use a.b as m`): importer, local namespace
 /// name, source owner. Kept apart from the import-binding prefix because a
 /// whole-module import binds no symbol and that prefix has several consumers.
