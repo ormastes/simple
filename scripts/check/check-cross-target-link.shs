@@ -1,0 +1,67 @@
+#!/bin/sh
+# Verification for cross_target_link_no_runtime_2026_10_26: a non-host target
+# must link a hello world (runtime + entry provided per target triple, clang/lld
+# only). FAILS on the recorded symptom ("host C runtime/entry compilation
+# unsupported"), on a non-zero native-build, or when no executable is produced.
+# The cross executable is not run (wrong arch); it must exist and be non-empty.
+#
+#   sh scripts/check/check-cross-target-link.shs --bin <simple> [--target i686-w64-mingw32 ...]
+#   sh scripts/check/check-cross-target-link.shs --selftest
+# Default targets: i686-w64-mingw32 (the recorded repro). Verdict last line.
+set -u
+verdict() { printf '%s\n' "$1"; exit "$2"; }
+
+check_targets() {
+  bin=$1; shift
+  [ -f "$bin" ] || verdict "ERROR - nothing was checked (no compiler binary '$bin')" 2
+  bin=$(cd "$(dirname "$bin")" && pwd)/$(basename "$bin")
+  [ "$#" -gt 0 ] || verdict "ERROR - nothing was checked (no targets)" 2
+  work=$(mktemp -d) || verdict "ERROR - mktemp failed" 2
+  mkdir -p "$work/src"
+  printf 'fn main():\n    print "hello cross"\nmain()\n' >"$work/src/hello.spl"
+  checked=0 bad=''
+  for t in "$@"; do
+    checked=$((checked + 1))
+    out="$work/hello-$t"
+    "$bin" native-build --source "$work/src" --entry "$work/src/hello.spl" --target "$t" --output "$out" >"$work/$t.log" 2>&1
+    rc=$?
+    exe=$out; [ -s "$exe" ] || exe="$out.exe"
+    if grep -q "host C runtime/entry compilation unsupported" "$work/$t.log"; then bad="$bad $t:unsupported-host-runtime"
+    elif [ "$rc" -ne 0 ]; then bad="$bad $t:rc=$rc"
+    elif [ ! -s "$exe" ]; then bad="$bad $t:no-executable"; fi
+  done
+  rm -rf "$work"
+  [ -z "$bad" ] || verdict "FAIL - $checked target(s) checked, failed:$bad" 1
+  verdict "PASS - $checked cross target(s) linked an executable" 0
+}
+
+if [ "${1:-}" = "--selftest" ]; then
+  tmp=$(mktemp -d) || verdict "ERROR - mktemp failed" 2
+  trap 'rm -rf "$tmp"' EXIT
+  mk() { cat >"$tmp/$1" <<FAKE
+#!/bin/sh
+while [ "\$#" -gt 0 ]; do [ "\$1" = --output ] && out=\$2; shift; done
+$2
+FAKE
+  chmod +x "$tmp/$1"; }
+  mk good 'echo MZ >"$out.exe"'
+  mk bug 'echo "error: LLVM native linking failed: host C runtime/entry compilation unsupported: target x on host y" >&2; exit 1'
+  mk noexe 'exit 0'
+  r=$(sh "$0" --bin "$tmp/good" --target i686-w64-mingw32 | tail -1); case "$r" in PASS*) ;; *) verdict "FAIL - selftest good: $r" 1 ;; esac
+  r=$(sh "$0" --bin "$tmp/bug" --target i686-w64-mingw32 | tail -1); case "$r" in "FAIL - 1 target(s) checked, failed: i686-w64-mingw32:unsupported-host-runtime") ;; *) verdict "FAIL - selftest bug: $r" 1 ;; esac
+  r=$(sh "$0" --bin "$tmp/noexe" --target t | tail -1); case "$r" in *no-executable) ;; *) verdict "FAIL - selftest noexe: $r" 1 ;; esac
+  r=$(sh "$0" --bin "$tmp/nonexistent" | tail -1); case "$r" in ERROR*) ;; *) verdict "FAIL - selftest missing bin: $r" 1 ;; esac
+  verdict "PASS - 4 selftest fixture(s) checked" 0
+fi
+
+bin='' targets=''
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --bin) bin=$2; shift 2 ;;
+    --target) targets="$targets $2"; shift 2 ;;
+    *) verdict "ERROR - unknown argument $1" 2 ;;
+  esac
+done
+[ -n "$targets" ] || targets=i686-w64-mingw32
+# shellcheck disable=SC2086
+check_targets "$bin" $targets
