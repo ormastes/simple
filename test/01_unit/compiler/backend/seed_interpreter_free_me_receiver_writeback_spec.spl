@@ -1,0 +1,104 @@
+# Rust seed interpreter: a module-level (free) `me` function writes its
+# receiver (parameter 0) back to the caller, whatever the receiver is named.
+# Importing std.spec makes the run use the seed interpreter, where the
+# receiver used to be treated as a by-value struct argument and every
+# scalar field write was dropped.
+# doc/08_tracking/bug/seed_toplevel_me_no_writeback_under_interpreter_2026-12-15.md
+# doc/08_tracking/bug/backend_interp_free_me_receiver_not_named_self_2026-12-15.md
+
+use std.spec.{describe, it, expect}
+
+struct SeedMeBox:
+    n: i64
+    tag: text
+
+fn seed_me_box() -> SeedMeBox:
+    SeedMeBox(n: 0, tag: "a")
+
+me seed_me_bump_self(self: SeedMeBox, v: i64) -> i64:
+    self.n = self.n + v
+    self.tag = "b"
+    self.n
+
+me seed_me_bump_named(w: SeedMeBox, v: i64) -> i64:
+    w.n = w.n + v
+    w.n
+
+me seed_me_bump_second(self: SeedMeBox, other: SeedMeBox) -> i64:
+    other.n = 99
+    self.n = self.n + 1
+    self.n
+
+fn seed_plain_bump(self: SeedMeBox, v: i64) -> i64:
+    self.n = self.n + v
+    self.n
+
+struct SeedMeBag:
+    n: i64
+    items: [i64]
+
+struct SeedMeOuter:
+    inner: SeedMeBag
+
+impl SeedMeOuter:
+    me poke(v: i64) -> i64:
+        seed_me_push(self.inner, v)
+        self.inner.items.len()
+
+me seed_me_push(w: SeedMeBag, v: i64):
+    w.items.push(v)
+    w.n = w.n + v
+
+fn seed_mut_push(mut w: SeedMeBag, v: i64):
+    w.items.push(v)
+    w.n = w.n + v
+
+fn seed_me_outer() -> SeedMeOuter:
+    SeedMeOuter(inner: SeedMeBag(n: 0, items: []))
+
+describe "seed interpreter free me receiver write-back":
+    it "writes back a receiver named self":
+        var b = seed_me_box()
+        expect(seed_me_bump_self(b, 5)).to_equal(5)
+        expect(b.n).to_equal(5)
+        expect(b.tag).to_equal("b")
+
+    it "writes back a receiver not named self":
+        var b = seed_me_box()
+        expect(seed_me_bump_named(b, 3)).to_equal(3)
+        expect(b.n).to_equal(3)
+
+    it "writes back through a computed element place":
+        var boxes = [seed_me_box(), seed_me_box()]
+        expect(seed_me_bump_named(boxes[1], 4)).to_equal(4)
+        expect(boxes[0].n).to_equal(0)
+        expect(boxes[1].n).to_equal(4)
+
+    it "does not write back a non-receiver parameter of a me function":
+        var a = seed_me_box()
+        var c = seed_me_box()
+        expect(seed_me_bump_second(a, c)).to_equal(1)
+        expect(a.n).to_equal(1)
+        expect(c.n).to_equal(0)
+
+    it "does not write back a plain fn self parameter":
+        var b = seed_me_box()
+        expect(seed_plain_bump(b, 7)).to_equal(7)
+        expect(b.n).to_equal(0)
+
+    it "writes back a receiver passed as a one-level field":
+        var o = seed_me_outer()
+        seed_me_push(o.inner, 4)
+        expect(o.inner.items.len()).to_equal(1)
+        expect(o.inner.n).to_equal(4)
+
+    it "writes back a receiver passed as self.field from a me method":
+        var o = seed_me_outer()
+        expect(o.poke(3)).to_equal(1)
+        expect(o.inner.n).to_equal(3)
+
+    it "writes back a mut parameter passed as a one-level field":
+        var o = seed_me_outer()
+        seed_mut_push(o.inner, 5)
+        expect(o.inner.items.len()).to_equal(1)
+        expect(o.inner.n).to_equal(5)
