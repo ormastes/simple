@@ -3,7 +3,7 @@
 - **Severity:** P3
 - **Found:** 2026-12-15, review of `work/seed-toplevel-me-20261215`
 - **Component:** Rust seed interpreter method dispatch (`src/compiler_rust/compiler/src/interpreter_method/`)
-- **Status:** open
+- **Status:** verification_pending: fixed in source on `work/seed-me-followups-20261215`; inert until the seed is redeployed
 
 ## Reproduction (under `use std.spec`)
 
@@ -22,3 +22,35 @@ a.free_bump(4)   # a.n stays 0, expected 4
 The direct call `free_bump(a, 4)` writes back (fixed with
 `seed_toplevel_me_no_writeback_under_interpreter_2026-12-15`); the UFCS form resolves
 through method dispatch, which does not apply `me` receiver write-back to a free function.
+
+## Root cause
+
+- Interpreter: the UFCS fallback `try_exec_ufcs_method`
+  (`src/compiler_rust/compiler/src/interpreter_method/mod.rs:536` before the fix) ran the free
+  function through `exec_function_with_values`, which has no write-back, and the place-aware
+  caller `evaluate_method_call_with_self_update` returned `(result, None)` ("UFCS calls don't
+  mutate self", `mod.rs:2533`), so the receiver's place was never updated.
+- JIT: HIR lowering had no UFCS step. `recv.f(args)` with no method `f` on the receiver's type
+  fell through to a dynamic `MethodCall` (`hir/lower/expr/mod.rs:2201`) that resolves `T.f` at
+  run time and fails (`Function 'PBox.free_bump' not found`) for every free function, `me` or not.
+  The whole JIT spec file died with `reason=unresolved-symbol`.
+
+## Fix (work/seed-me-followups-20261215)
+
+- `exec_ufcs_function_with_values` (`interpreter_call/core/function_exec.rs`) returns the callee's
+  final parameter-0 value when that parameter writes back (`param_writes_back`: free `me` receiver
+  or `mut` first parameter); `evaluate_method_call_with_self_update` publishes it as the updated
+  receiver, so identifier, field and index receivers are written back like `f(recv, args)`.
+  A plain `fn` first parameter still returns `None` (no write-back, same as its direct call).
+- HIR `ufcs_local_free_fn_callee` (`hir/lower/expr/mod.rs`) lowers `recv.f(args)` as the direct
+  call `f(recv, args)` when the receiver is a local or module-variable place of a user struct type
+  that has no method or trait method `f` and `f`'s first parameter/arity accept the call.
+
+Specs (same cases, engine differential): `test/01_unit/compiler/backend/seed_me_writeback_followups_spec.spl` (interpreter) and `test/01_unit/compiler/95.interp/interpreter/jit_me_writeback_followups_spec.spl` (`@jit_spec_entry`, cranelift JIT).
+Red on the base seed (`831dc339f94`, sha256 `4dd1e9dbb9577fc5`): interpreter `a.fu_bump(4)` leaves
+`a.n == 0` (interpreter file 13/24); JIT file `executed=0 reason=unresolved-symbol`. Green on the
+fixed seed: both 24/24.
+
+Limit: the JIT rewrite covers free functions declared in the same module (`local_free_fn_ufcs_sigs`,
+which also needs a declared parameter type). UFCS to an imported free function still reaches the
+runtime `T.f` lookup on the JIT, as before.

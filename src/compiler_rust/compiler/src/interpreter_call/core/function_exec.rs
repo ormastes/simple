@@ -1247,8 +1247,48 @@ pub(crate) fn exec_function_with_values(
     impl_methods: &ImplMethods,
 ) -> Result<Value, CompileError> {
     with_effect_check!(func, {
-        exec_function_with_values_inner(func, args, outer_env, functions, classes, enums, impl_methods)
+        exec_function_with_values_inner(func, args, outer_env, functions, classes, enums, impl_methods, None)
     })
+}
+
+/// `exec_function_with_values` for a UFCS call `recv.f(args)` of a free
+/// function: also returns the callee's final parameter-0 value when that
+/// parameter writes back (`param_writes_back`: the receiver of a free `me`
+/// function, or a `mut` first parameter), so the method-call site can publish
+/// it to the receiver's place exactly as the direct call `f(recv, args)` does.
+/// `None` for a parameter that does not write back.
+/// Bug: doc/08_tracking/bug/seed_ufcs_free_me_receiver_write_dropped_2026-12-15.md
+pub(crate) fn exec_ufcs_function_with_values(
+    func: &FunctionDef,
+    args: &[Value],
+    outer_env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+) -> Result<(Value, Option<Value>), CompileError> {
+    let writes_back = func
+        .params
+        .first()
+        .is_some_and(|p| param_writes_back(func, p, SelfMode::IncludeSelf));
+    if !writes_back {
+        return exec_function_with_values(func, args, outer_env, functions, classes, enums, impl_methods)
+            .map(|v| (v, None));
+    }
+    let mut receiver_out = None;
+    let result = with_effect_check!(func, {
+        exec_function_with_values_inner(
+            func,
+            args,
+            outer_env,
+            functions,
+            classes,
+            enums,
+            impl_methods,
+            Some(&mut receiver_out),
+        )
+    })?;
+    Ok((result, receiver_out))
 }
 
 #[allow(clippy::too_many_arguments)] // reason: mirrors the other function execution entrypoints
@@ -1262,7 +1302,7 @@ pub(crate) fn exec_function_with_bound_args(
     impl_methods: &ImplMethods,
 ) -> Result<Value, CompileError> {
     with_effect_check!(func, {
-        exec_function_with_bound_args_inner(func, bound_args, outer_env, functions, classes, enums, impl_methods)
+        exec_function_with_bound_args_inner(func, bound_args, outer_env, functions, classes, enums, impl_methods, None)
     })
 }
 
@@ -1612,6 +1652,276 @@ pub(crate) fn merge_shared_collection_fields(caller_val: &mut Value, callee_val:
         slots.insert(name, value);
     }
     true
+}
+
+/// Write a method call's non-receiver argument back to the caller's binding
+/// `var_name` (the method-call twin of `write_back_mutable_arguments`'s
+/// identifier arm). A `mut` parameter, or a container that is not a
+/// value-type struct (array, dict, tuple, class object), is written back
+/// whole. A by-value value-type struct keeps VALUE semantics: only its shared
+/// container handles are merged back (`merge_shared_collection_fields`), so
+/// `other.n = 99` inside `me absorb(other: Box)` cannot reach the caller.
+/// Bug: doc/08_tracking/bug/seed_me_method_non_receiver_arg_written_back_2026-12-15.md
+pub(crate) fn write_back_method_identifier_arg(
+    outer_env: &mut Env,
+    var_name: &str,
+    param: &simple_parser::ast::Parameter,
+    callee_val: &Value,
+    classes: &HashMap<String, Arc<ClassDef>>,
+) {
+    if !matches!(
+        callee_val,
+        Value::Array(_) | Value::ByteArray(_) | Value::Dict(_) | Value::Object { .. } | Value::Tuple(_)
+    ) {
+        return;
+    }
+    if param.mutability.is_mutable() || !is_value_type_struct(callee_val, classes) {
+        outer_env.insert(var_name.to_string(), callee_val.clone());
+        return;
+    }
+    if let Some(mut caller_val) = outer_env.get(var_name).cloned() {
+        if merge_shared_collection_fields(&mut caller_val, callee_val) {
+            outer_env.insert(var_name.to_string(), caller_val);
+        }
+    }
+}
+
+/// Receiver snapshot for a plain (non-`me`) method of a value-type struct.
+///
+/// A plain `fn` method's receiver is a VALUE COPY (the JIT's semantics): no
+/// write to it, direct (`self.n = v`) or through a `me`/`mut` callee
+/// (`free_me(self.inner)`, `self.inner.me_method()`), reaches the caller,
+/// except through a shared container handle. The method-call executors used
+/// to publish the callee's final local `self` whatever the method's kind.
+/// Holding this handle for the call makes such a write copy-on-write instead
+/// of mutating the caller's storage, exactly like a by-value struct argument
+/// of a free function; `publish_method_receiver` then carries only container
+/// handles back. A read-only method pays one refcount bump.
+///
+/// No snapshot when `plain_method_self_container_fields` proves every use of
+/// `self` that could write is a container field (Array/Dict/ByteArray at
+/// entry): those writes carry back either way, and a snapshot would make
+/// every in-place `self.items.push(v)` deep-copy the array.
+/// `None` for a `me` method or a reference-type receiver.
+/// Bug: doc/08_tracking/bug/seed_plain_fn_receiver_hop_propagates_to_caller_2026-12-15.md
+pub(crate) fn plain_method_value_receiver(
+    func: &FunctionDef,
+    class_name: &str,
+    fields: &Arc<HashMap<String, Value>>,
+    classes: &HashMap<String, Arc<ClassDef>>,
+) -> Option<Arc<HashMap<String, Value>>> {
+    if func.is_me_method || !classes.get(class_name).is_some_and(|cd| cd.is_value_type) {
+        return None;
+    }
+    let container_only = PLAIN_METHOD_SELF_WRITES.with(|cell| {
+        let key = func as *const FunctionDef as usize;
+        let mut cache = cell.borrow_mut();
+        let entry = cache.entry(key).or_insert_with(|| plain_method_self_container_fields(&func.body));
+        entry.as_ref().is_some_and(|names| {
+            names.iter().all(|name| {
+                matches!(fields.get(name.as_str()), Some(Value::Array(_) | Value::Dict(_) | Value::ByteArray(_)))
+            })
+        })
+    });
+    (!container_only).then(|| Arc::clone(fields))
+}
+
+thread_local! {
+    /// `plain_method_self_container_fields` per method body, keyed by the
+    /// `FunctionDef` address (same keying as `FUNCTION_MODULE_OWNER`).
+    static PLAIN_METHOD_SELF_WRITES: std::cell::RefCell<HashMap<usize, Option<Vec<String>>>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+/// The `self` fields a plain method body may write, when every such write is
+/// rooted at a single field of `self`: a method call on `self.f` (`self.f.push(v)`),
+/// an assignment into `self.f[..]`, or `self.f` passed as an argument. `None`
+/// (snapshot needed) for any other write-capable use -- bare `self` as a value
+/// or receiver, an assignment to `self.f` / `self.a.b`, a deeper receiver
+/// (`self.a.b.m()`) -- and, failing closed, for any construct the scan does not
+/// model or a body over its budget. Reads (`self.a.b`, `self.f[i]`) are free.
+fn plain_method_self_container_fields(body: &Block) -> Option<Vec<String>> {
+    use simple_parser::ast::{Expr, FStringPart, Node};
+    struct Scan {
+        fields: Vec<String>,
+        budget: u32,
+    }
+    /// `self.f` exactly: the field name.
+    fn self_field(e: &Expr) -> Option<&str> {
+        match e {
+            Expr::FieldAccess { receiver, field } if matches!(receiver.as_ref(), Expr::Identifier(n) if n == METHOD_SELF) => {
+                Some(field.as_str())
+            }
+            _ => None,
+        }
+    }
+    fn is_self(e: &Expr) -> bool {
+        matches!(e, Expr::Identifier(n) if n == METHOD_SELF)
+    }
+    fn mentions_self(e: &Expr) -> bool {
+        match e {
+            Expr::Identifier(n) => n == METHOD_SELF,
+            Expr::FieldAccess { receiver, .. } | Expr::Index { receiver, .. } => mentions_self(receiver),
+            _ => false,
+        }
+    }
+    impl Scan {
+        fn note(&mut self, field: &str) {
+            if !self.fields.iter().any(|f| f == field) {
+                self.fields.push(field.to_string());
+            }
+        }
+        /// A value passed where the callee may write it back.
+        fn arg(&mut self, e: &Expr) -> bool {
+            if let Some(f) = self_field(e) {
+                self.note(f);
+                return true;
+            }
+            if is_self(e) {
+                return false;
+            }
+            self.read(e)
+        }
+        fn read(&mut self, e: &Expr) -> bool {
+            if self.budget == 0 {
+                return false;
+            }
+            self.budget -= 1;
+            match e {
+                Expr::Integer(_)
+                | Expr::Float(_)
+                | Expr::TypedInteger(..)
+                | Expr::TypedFloat(..)
+                | Expr::Bool(_)
+                | Expr::String(_)
+                | Expr::Nil
+                | Expr::Path(_) => true,
+                // A bare `self` read as a value may be bound and handed on;
+                // only field chains are plain reads.
+                Expr::Identifier(n) => n != METHOD_SELF,
+                Expr::FieldAccess { receiver, .. } | Expr::Index { receiver, .. } if mentions_self(e) => {
+                    match e {
+                        Expr::Index { index, .. } => self.read(index) && self.read_chain(receiver),
+                        _ => self.read_chain(receiver),
+                    }
+                }
+                Expr::FieldAccess { receiver, .. } => self.read(receiver),
+                Expr::Index { receiver, index } => self.read(receiver) && self.read(index),
+                Expr::Binary { left, right, .. } => self.read(left) && self.read(right),
+                Expr::Unary { operand, .. } => self.read(operand),
+                Expr::Tuple(items) | Expr::Array(items) => items.iter().all(|i| self.read(i)),
+                Expr::FString { parts, .. } => parts.iter().all(|p| match p {
+                    FStringPart::Literal(_) => true,
+                    FStringPart::Expr(x) | FStringPart::ExprWithFormat(x, _) => self.read(x),
+                    #[allow(unreachable_patterns)]
+                    _ => false,
+                }),
+                Expr::Call { callee, args } => {
+                    matches!(callee.as_ref(), Expr::Identifier(n) if n != METHOD_SELF)
+                        && args.iter().all(|a| self.arg(&a.value))
+                }
+                Expr::MethodCall { receiver, args, .. } => {
+                    let recv_ok = if let Some(f) = self_field(receiver) {
+                        self.note(f);
+                        true
+                    } else if mentions_self(receiver) {
+                        false
+                    } else {
+                        self.read(receiver)
+                    };
+                    recv_ok && args.iter().all(|a| self.arg(&a.value))
+                }
+                _ => false,
+            }
+        }
+        /// The receiver part of a `self`-rooted read chain.
+        fn read_chain(&mut self, e: &Expr) -> bool {
+            match e {
+                Expr::Identifier(n) if n == METHOD_SELF => true,
+                Expr::FieldAccess { receiver, .. } => self.read_chain(receiver),
+                Expr::Index { receiver, index } => self.read(index) && self.read_chain(receiver),
+                _ => false,
+            }
+        }
+        /// An assignment target: a local, or an element of a `self` container
+        /// field (`self.f[i]`, `self.f[i][j]`); never `self` or `self.f` itself.
+        fn target(&mut self, e: &Expr) -> bool {
+            match e {
+                Expr::Identifier(n) => n != METHOD_SELF,
+                Expr::Index { receiver, index } => {
+                    if !self.read(index) {
+                        return false;
+                    }
+                    let mut base = receiver.as_ref();
+                    while let Expr::Index { receiver, index } = base {
+                        if !self.read(index) {
+                            return false;
+                        }
+                        base = receiver.as_ref();
+                    }
+                    if let Some(f) = self_field(base) {
+                        self.note(f);
+                        true
+                    } else {
+                        !mentions_self(base) && self.read(base)
+                    }
+                }
+                other => !mentions_self(other) && self.read(other),
+            }
+        }
+        fn block(&mut self, b: &Block) -> bool {
+            b.statements.iter().all(|n| self.node(n))
+        }
+        fn node(&mut self, n: &Node) -> bool {
+            if self.budget == 0 {
+                return false;
+            }
+            self.budget -= 1;
+            match n {
+                Node::Expression(e) => self.read(e),
+                Node::Return(r) => r.value.as_ref().is_none_or(|e| self.read(e)),
+                Node::Let(l) => l.value.as_ref().is_none_or(|e| self.read(e)),
+                Node::Assignment(a) => self.target(&a.target) && self.read(&a.value),
+                Node::If(i) => {
+                    self.read(&i.condition)
+                        && self.block(&i.then_block)
+                        && i.elif_branches.iter().all(|(_, c, b)| self.read(c) && self.block(b))
+                        && i.else_block.as_ref().is_none_or(|b| self.block(b))
+                }
+                Node::While(w) => self.read(&w.condition) && self.block(&w.body),
+                Node::For(f) => self.read(&f.iterable) && self.block(&f.body),
+                Node::Break(_) | Node::Continue(_) | Node::Pass(_) => true,
+                _ => false,
+            }
+        }
+    }
+    let mut scan = Scan { fields: Vec::new(), budget: 512 };
+    scan.block(body).then_some(scan.fields)
+}
+
+/// The receiver a method call publishes to its caller: for a plain method of a
+/// value-type struct (`plain_method_value_receiver` returned a snapshot) the
+/// caller's value with only its shared container handles carried over
+/// (`merge_shared_collection_fields`, the by-value argument lane); otherwise
+/// the callee's final `self`. A snapshot the callee never wrote through (its
+/// final field map is the snapshot's) publishes the callee's value as is.
+pub(crate) fn publish_method_receiver(
+    snapshot: Option<Arc<HashMap<String, Value>>>,
+    class_name: &str,
+    updated_self: Value,
+) -> Value {
+    let Some(fields) = snapshot else {
+        return updated_self;
+    };
+    if matches!(&updated_self, Value::Object { fields: final_fields, .. } if Arc::ptr_eq(final_fields, &fields)) {
+        return updated_self;
+    }
+    let mut caller_val = Value::Object {
+        class: class_name.to_string(),
+        fields,
+    };
+    merge_shared_collection_fields(&mut caller_val, &updated_self);
+    caller_val
 }
 
 /// A caller binding parked for the duration of a call: the caller's variable
@@ -3177,6 +3487,7 @@ fn exec_function_with_values_and_writeback_inner(
     result
 }
 
+#[allow(clippy::too_many_arguments)] // reason: shared core plus the UFCS receiver out-slot
 fn exec_function_with_values_inner(
     func: &FunctionDef,
     args: &[Value],
@@ -3185,6 +3496,7 @@ fn exec_function_with_values_inner(
     classes: &mut HashMap<String, Arc<ClassDef>>,
     enums: &Enums,
     impl_methods: &ImplMethods,
+    receiver_out: Option<&mut Option<Value>>,
 ) -> Result<Value, CompileError> {
     let self_mode = SelfMode::IncludeSelf;
     let bound = bind_args_with_values(
@@ -3197,7 +3509,7 @@ fn exec_function_with_values_inner(
         impl_methods,
         self_mode,
     ).map_err(|e| name_callee(e, func))?;
-    exec_function_with_bound_args_inner(func, bound, outer_env, functions, classes, enums, impl_methods)
+    exec_function_with_bound_args_inner(func, bound, outer_env, functions, classes, enums, impl_methods, receiver_out)
 }
 
 #[allow(clippy::too_many_arguments)] // reason: shared core for already-bound function execution
@@ -3209,6 +3521,7 @@ fn exec_function_with_bound_args_inner(
     classes: &mut HashMap<String, Arc<ClassDef>>,
     enums: &Enums,
     impl_methods: &ImplMethods,
+    receiver_out: Option<&mut Option<Value>>,
 ) -> Result<Value, CompileError> {
     let trace_start = trace_interpreter_call_enter(func);
 
@@ -3245,6 +3558,11 @@ fn exec_function_with_bound_args_inner(
     // writes the store in place instead of copying the owner map.
     local_env.release_scope();
     sync_owned_captured_globals(func, &local_env, outer_env);
+    // UFCS receiver out-slot (`exec_ufcs_function_with_values`): hand the
+    // final parameter-0 value to the method-call site to publish.
+    if let (Some(out), true) = (receiver_out, result.is_ok()) {
+        *out = func.params.first().and_then(|p| local_env.remove(&p.name));
+    }
 
     // Runtime profiler return hook
     if crate::runtime_profile::is_profiling_active() {
@@ -3510,6 +3828,24 @@ mod tests {
         let skip_self_fn = parse_fn("fn method_add(self: MyObj, x: i64) -> i64:\n    x\n");
         assert!(!func_has_writeback_candidates(&skip_self_fn, SelfMode::SkipSelf));
         assert!(func_has_writeback_candidates(&skip_self_fn, SelfMode::IncludeSelf));
+    }
+
+    #[test]
+    fn plain_method_self_scan_admits_only_container_field_writes() {
+        let scan = |src: &str| plain_method_self_container_fields(&parse_fn(src).body);
+        assert_eq!(scan("fn get(k: i64) -> i64:\n    self.n + self.inner.n + k\n"), Some(vec![]));
+        assert_eq!(
+            scan("fn add(v: i64):\n    self.items.push(v)\n    self.items[0] = v\n"),
+            Some(vec!["items".to_string()])
+        );
+        // `f(self.inner)` names the field; the runtime check then requires a container.
+        assert_eq!(scan("fn hop(v: i64):\n    r_push(self.inner, v)\n"), Some(vec!["inner".to_string()]));
+        assert_eq!(scan("fn set(v: i64):\n    self.n = v\n"), None);
+        assert_eq!(scan("fn hop(v: i64):\n    r_push_h(self, v)\n"), None);
+        assert_eq!(scan("fn hop(v: i64):\n    self.other(v)\n"), None);
+        assert_eq!(scan("fn hop(v: i64):\n    self.inner.bump(v)\n"), Some(vec!["inner".to_string()]));
+        assert_eq!(scan("fn hop(v: i64):\n    self.a.b.bump(v)\n"), None);
+        assert_eq!(scan("fn alias(v: i64):\n    val s = self\n"), None);
     }
 
     #[test]
