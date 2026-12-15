@@ -365,3 +365,20 @@ All 28 new bodies passed via the compiler library interpreter, and the
 vacuity detector reported zero findings on the new examples. Removed the
 file from the zero-assertion exemption list. The full SSpec runner was
 unavailable and the wider corpus remains open.
+
+## 2026-12-15 bidir_check_spec placeholders
+
+A static scan for `it` bodies that are only `pass` found 26, matching the
+2026-12-08 `pass_placeholder` count; 24 were in
+`test/01_unit/compiler/type_inference/bidir_check_spec.spl`. 20 now assert
+the returned type or fresh-variable count of the bidirectional
+`TypeInferencer`. 4 were deleted: three describe behaviour the engine lacks
+(no variable environment, no diagnostics) and the lambda-body example cannot
+fail while the bug below exists. The real rule, run through
+`Linter.lint_source`, fired 24 times before and 0 after. The spec passes
+21/21 and a 5-oracle sabotage failed all 5. One product bug surfaced and is filed as
+`bidir_inferencer_discards_failed_subchecks_2026-12-15`. The two
+`cli_args_modspl_spec.spl` placeholders and the other categories remain;
+the `lint` CLI could not run here (seed binary, NOT LINTED). The generated
+mirror `doc/06_spec/01_unit/compiler/type_inference/bidir_check_spec.md`
+still lists the old scenarios.
