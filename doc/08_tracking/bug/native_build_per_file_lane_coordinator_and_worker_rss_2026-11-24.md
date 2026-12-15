@@ -166,3 +166,41 @@ A/B one late unit, same batch, per `doc/05_design/compiler/perf/mir_shard_hir_re
 unset vs `SIMPLE_FILE_WORKER_INTERFACE_HIR=1`; compare `[codegen] ... rss_mib=`
 and the object bytes. To separate the two hypotheses above, log `rss_mib` at
 `[file-worker] mir-child hir closure` time as well as at the end of the unit.
+
+## Follow-up 2026-12-15: worker peak is the per-pid peak
+
+The "`measured worker peak commit` is a host-wide number" section above is
+fixed for the file-worker and mir-shard pools on every OS. Example it covers:
+`[mir-shard] measured worker peak commit=22691716 kB` for a worker at ~14-15 GB RSS.
+
+Change (`work/rel100-shard-peak-per-worker-20261215`, into `release/1.0.0`):
+
+- `run_ledger_shards` (`src/app/cli/native_build_main.spl`) keeps two running
+  maxima: the workers' own peak (`/proc/<pid>/status` VmHWM on Linux, as since
+  `1201af506fa` 2026-12-02, plus the reaped child's own peak from
+  `process_last_child_peak_rss_kib()` right after `process_wait` returns a real
+  reap: wait4 `ru_maxrss` / Windows `PeakWorkingSetSize`) and the host
+  headroom delta (`shard_commit_live_per_worker_kib_v1`, non-Linux only, as
+  before). `shard_worker_peak_select_kib_v1` (`shard_mem_clamp.spl`) prices
+  and records the per-pid value whenever one exists; the delta is the
+  fallback only when none was readable.
+- A delta value is no longer persisted mid-run (only at pool end, and only if
+  no per-pid sample ever arrived), so a pre-reap delta can no longer fix an
+  inflated monotonic `*.peak_kib`.
+- The log line keeps its text and appends the source:
+  `measured worker peak commit=<kB> kB (...) source=per-pid|host-delta|none`.
+- cgroup `memory.current`/`memory.peak` is deliberately not used: workers
+  share the coordinator's cgroup (often a whole user slice), so it is a tree
+  figure with the same flaw as the delta.
+- Not changed: `hir-shard` owners are reaped through `hir_owner.tick`, not this
+  `process_wait`, so that pool keeps its previous source (0 on Linux, delta
+  elsewhere), now labelled.
+- Old inflated records: the record key is the producer identity (hashes the
+  compiler binary), so a rebuilt compiler starts clean; an existing record for
+  the same binary is monotonic and stays until deleted.
+- Spec: `test/01_unit/app/cli/shard_worker_peak_source_spec.spl` (5/5 on the
+  Rust seed, `src/compiler_rust/target/bootstrap/simple.exe` dated 2026-12-10;
+  the older `bin/simple.exe` seed cannot parse `@representation_boundary`).
+  Existing `hir_worker_price_spec`, `shard_commit_admission_spec`,
+  `native_build_shard_admission_spec`, `shard_peak_persistence_spec` still pass
+  on the same seed. No native build was rerun to observe the new log line.
