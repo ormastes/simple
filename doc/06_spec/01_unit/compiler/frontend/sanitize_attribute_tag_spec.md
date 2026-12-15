@@ -103,7 +103,7 @@ Reproduction: this block contains the complete executable scenario source.
 ```simple
 # @req REQ-SAN-023
 step("Validate @no_sanitize(address) missing reason: and unprepared target extension admission")
-val sp = Span(start: 0, end: 10, line: 4, col: 1)
+val sp = Span.new(0, 10, 4, 1)
 val bad_attr = Attribute(name: "no_sanitize", args: [_ident_expr("address")], span: sp)
 val res = parse_and_validate_sanitize_attrs_v1([bad_attr])
 val unprepared = xray_admit_sanitizer_ext_v1(["simple.sanitizer/profile-v1"], false)
@@ -162,7 +162,7 @@ Reproduction: this block contains the complete executable scenario source.
 ```simple
 # @req REQ-SKL-001
 step("Validate @sklee(\"bucket-small\") and empty @sklee() through parse_and_validate_sklee_attrs_v1")
-val sp = Span(start: 0, end: 10, line: 8, col: 1)
+val sp = Span.new(0, 10, 8, 1)
 val ok_sk = Attribute(name: "sklee", args: [_str_expr("bucket-small")], span: sp)
 val bad_sk = Attribute(name: "sklee", args: [], span: sp)
 val ok_res = parse_and_validate_sklee_attrs_v1([ok_sk])
@@ -194,4 +194,4 @@ expect(capture_sklee).to_contain(E_SKLEE_EMPTY_PROFILE)
 
 ## Provenance
 
-Source: `test/01_unit/compiler/frontend/sanitize_attribute_tag_spec.spl`; SHA-256: `f975040bd8cf08c353aa08c6347ddbdcb1305948d4ed9cf44328b10bb2ea36cf`.
+Source: `test/01_unit/compiler/frontend/sanitize_attribute_tag_spec.spl`; SHA-256: `0f06ac3a067e5d20983b2145839904bebe538344a30622a76117111d70d87aa2`.

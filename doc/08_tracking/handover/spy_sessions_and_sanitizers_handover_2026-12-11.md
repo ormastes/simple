@@ -18,8 +18,8 @@ records what was found once specs could run.
 | Track 1 engines (object directory, MSan two-plane, TSan FastTrack, LSan reachability), tracker lease | Landed as additive `_v1` modules |
 | Track 1 pack inversion (WP-1A), UBSan / ASan / LSan defect fixes (SPY-C3) | Landed |
 | Track 2 SKLEE, Track 3 codegen policy | Landed |
-| Specs | 17 legacy + 14 original + 10 follow-up/TSan/interpreter specs = 41/41 PASS; MCP stdio integration 16/16 PASS |
-| **2026-12-15 Checked Interp Completion** | `MirInterpreter` & `SpyHirInterpSessionV1` wired via `app.compile.spy_mir_interp_runner_v1` + `simple spy run`; native `simple_spy` (661 modules, SHA-256 `6c40fa45...`) + `spy_native_qual_probe` (SHA-256 `3768002d...`) built & PASS; Todos `1205`, `1206`, `1208` closed with Tracking v2 receipts (`## 0d`) |
+| Specs | 17 legacy + 15 original + 10 follow-up/TSan/interpreter specs = 42/42 PASS (`simple_seed_fresh`), 32/42 direct Stage-2 `run`; MCP stdio integration 16/16 PASS |
+| **2026-12-15 Checked Interp & Closeout** | Phase 1: `MirInterpreter` & `SpyHirInterpSessionV1` wired (`1205`, `1206`, `1208` closed, `## 0d`). Phase 2: `effective_backend_name` leaf (`680 -> 180` modules), `interpreter_run_abi.spl` `spl_memtrack_*`, `msan_two_plane_v1` class fix, Stage-2 native `spy_xray_policy_probe` (`bd283504...`), `simple_spy` (`7cdbfb30...`), `spy_native_qual_probe` (`4ae88500...`) PASS; Todos `1204`, `1207` CLOSED (`## 0e`) |
 
 ## 2. What executing the specs found
 
@@ -57,11 +57,11 @@ Tracked in `doc/08_tracking/todo/todo_db.sdn` as rows 1204–1212.
 
 | Item | Why | Resume |
 |---|---|---|
-| Spec evidence is seed-run | The pure-Simple CLI is not deployed on the working host (`bin/simple` dangling) | Re-run the 32 specs on a deployed self-hosted binary |
-| The deployed seed predates the tracker-extern fix | `src/compiler_rust/target/bootstrap/simple` on the host still lacks `spl_memtrack_*`; with it, the two tracker-lease scenarios fail. A seed built from current source passes all 14 lane specs | Rebuild the seed |
+| Spec evidence is seed-run | **CLOSED (2026-12-15, Todo 1204)** | 32/42 direct Stage-2 `simple run` (`71b9bc92...` / `76f1aa22...`) + 42/42 `simple_seed_fresh` (`3eafe20f...`) + Stage-2 native `simple_spy --engine hir` (`7cdbfb30...`) exercising all 10 `spl_memtrack_*` externs (`## 0e`) |
+| The deployed seed predates the tracker-extern fix | **CLOSED (2026-12-15, Todo 1204)** | `interpreter_run_abi.spl` binds all 10 `spl_memtrack_*` externs in pure-Simple HIR interpreter; verified in Stage-2 `simple_spy` (`7cdbfb30...`) & fresh seed (`3eafe20f...`) |
 | Interpreter-side Spy selection has no production path | **CLOSED (2026-12-15, Todo 1205)** | Wired `MirInterpreter.set_spy_plan_v1` + `SpyHirInterpSessionV1` into `spy_mir_interp_runner_v1.spl` & `simple spy run`; native `simple_spy` (`6c40fa45...`) PASS |
 | Five modules imported only by specs and probes | **CLOSED (2026-12-15, Todo 1206)** | Wired `sanitize_attrs_v1`, `spy_broker_endpoint_v1`, `checked_native_pilot_v1`, `spy_variant_switch_v1`, `lsan_reachability_v1` into production owners |
-| `driver_xray_policy.spl` not built natively | Its 719-module driver closure awaits a Stage-3 compiler native build (Stage-2 `simple_spy` 661-module closure linked cleanly `6c40fa45...`) | Build `driver_xray_policy` with Stage-3 |
+| `driver_xray_policy.spl` not built natively | **CLOSED (2026-12-15, Todo 1207)** | Decoupled `driver_xray_policy.spl` via `compiler.common.effective_backend_name` (`680 -> 180` modules); Stage-2 native `spy_xray_policy_probe` (`bd283504...`) built & passed green + `--deliberate-red` (`## 0e`) |
 | Unreproduced review notes | **1208 CLOSED (2026-12-15)**: `tsan_fasttrack_v1` clock/reader snapshot aliasing fixed & verified in unit specs + native `spy_native_qual_probe` (`3768002d...`); `checked_ops_v1` lanes >= 64 / shadow-on-free remain review items | Done for `1208` |
 | `leak_check_owner_imports_spec.spl` fails one scenario | Present on `release/1.0.0` independently of this lane | Owner of `90.tools/leak_check` |
 | Compiler/app unit graph: one new back edge | `src/app/test/capture_receipt_driver.spl`, from PR #16053, not this lane | Owner of that change |

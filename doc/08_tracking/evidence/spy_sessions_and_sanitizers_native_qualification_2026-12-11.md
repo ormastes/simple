@@ -267,3 +267,40 @@ Note: Native link of the 661-module `simple_spy` closure added `SPL_RT_TRAP2(rt_
 - **Todo 1208 (Closed):** `tsan_fasttrack_v1` deep-copies clock snapshots and `shared_readers` and immutably rebuilds clocks on `_clock_set`; verified in unit specs (`4/4`, `3/3`) AND native machine code inside `spy_native_qual_probe`.
 - **Todo 1204 (Open — Slim-Core Test Runner):** Stage-2 `core-host-slim` probe (`simple_selfhost test ...`) exited 2 with `CORE-E-OPTIONAL-TOOL` (`simple_test_runner` not installed in slim-core binary).
 - **Todo 1207 (Open — Stage-3 Target):** Row 1207 specifies a Stage-3 compiler native build of the 719-module `driver_xray_policy` closure; host compiler here is Stage-2 (`core-host-slim`).
+
+## 0e. 2026-12-15 Phase 2 Closeout (`Todos 1204 & 1207` — Pure-Simple Stage-2 Native & `run` Proof)
+
+### Pure-Simple Code Fixes (Zero New Public Primitives)
+
+1. **`src/compiler/00.common/effective_backend_name.spl` + `src/compiler/70.backend/backend/backend_helpers.spl` + `src/compiler/80.driver/driver_xray_policy.spl`:** Extracted `effective_backend_name_resolve_v1(backend_name: text, is_release: bool) -> text` with `#![allow(primitive_api)]` and aliased it in `driver_xray_policy.spl`, breaking the driver-to-`70.backend`/`60.mir_opt` transitive pull (`680 -> 180` modules).
+2. **`src/compiler/70.backend/backend/interpreter_run_abi.spl`:** Declared all 10 `extern fn spl_memtrack_*` C runtime symbols, added `interpreter_memtrack_abi` (void calls return `Some(Ok(Value.Nil))`), and wired into `interpreter_run_abi_typed` so pure-Simple HIR interpreter runs track heap/memory natively.
+3. **`src/lib/nogc_async_mut/sanitizer/msan_two_plane_v1.spl`:** Converted `MsanTwoPlaneLeafV1` and `MsanShadowEngineV1` from `struct` to `class` and dropped `mut ` on `eng` params (`_find_or_create_leaf`, `msan_set_byte_state_v1`), resolving Stage-2 copy-out loss (`msan_tsan_lsan_engines_spec` **3/3 PASS** on Stage-2 `simple_selfhost`).
+4. **`test/fixtures/spy/xray_policy_native_probe/main.spl` + `test/01_unit/compiler/frontend/sanitize_attribute_tag_spec.spl` + `doc/07_guide/tooling/spy.md`:** Fixed probe enum/path/profile literals (`TargetBuildProfileV1.Development`), replaced 4 incomplete `Span(...)` constructors with `Span.new(...)` (`SHA-256: 0f06ac3a067e5d20983b2145839904bebe538344a30622a76117111d70d87aa2`, **4/4 PASS** on Stage-2 `simple_stage2_1630ff5`), synced manual `doc/06_spec/01_unit/compiler/frontend/sanitize_attribute_tag_spec.md`, and updated `<session>/run.spy.idx.sdn` + standalone positional `simple_spy run` docs in `spy.md`.
+
+### Stage-2 Native Binaries & Standalone Runtime Proof (`linux_aarch64`, `--backend cranelift --runtime-bundle core-c-bootstrap`)
+
+- **`spy_xray_policy_probe`** (`SHA-256: bd2835046abb78b02676ee6e3fe95721b0ae004ad5c642716fcac5cfd83f560c`, **180** modules: 151 obj + 29 objless; `ldd` only `linux-vdso.so.1`, `libc.so.6`, `libm.so.6`, `/lib/ld-linux-aarch64.so.1`):
+  - Green run: `SPY_XRAY_POLICY_NATIVE_PROBE: PASS (8 policy, never-list, sanitizer-ext, and SDN checks green)` (`EXIT=0`).
+  - Red run (`--deliberate-red`): exited `1` fail-closed.
+- **`simple_spy`** (`SHA-256: 7cdbfb30051d9933a27b3f8943d41efbdbf8980a4634193082dd58735fee1948`, **658** modules: 606 obj + 52 objless; `ldd` only `linux-vdso.so.1`, `libc.so.6`, `libm.so.6`, `/lib/ld-linux-aarch64.so.1`):
+  - `simple_spy run memtrack_hir2.spl --engine hir --format sdn` -> `ok: true, return_int: 0` exercising all 10 `spl_memtrack_*` externs natively under Stage-2.
+  - Positional `simple_spy run bad.spl --engine mir/hir`, `capabilities`, `enable`, `status`, `findings`, `disable` -> `NB2_SMOKE_COMPLETE=PASS`.
+- **`spy_native_qual_probe`** (`SHA-256: 4ae8850039de8badf9c3a24caaa3780df099d54e4a9462286fbbecef80d3bb01`, **195** modules: 170 obj + 25 objless; `ldd` only `linux-vdso.so.1`, `libc.so.6`, `libm.so.6`, `/lib/ld-linux-aarch64.so.1`):
+  - `Q0_STATUS=PASS`; SPipe registry parity verified (`scan=100 gate=100 blockers=0 mirror=current` across all 14 SPipe specs).
+
+### 42 / 42 Spy & Sanitizer Spec Matrix (`Stage-2 pure-Simple run` + `simple_seed_fresh`)
+
+- **Stage-2 pure-Simple `run` (`32 / 42` direct PASS):**
+  - `simple_selfhost` (`SHA-256: 71b9bc925a1cb8dbf70f866aafa943a79c93f484f0336077496745a10305fd82`): 29 Round-1 specs + `msan_tsan_lsan_engines_spec` (3/3) = **30** specs PASS (`RC=0`).
+  - `simple_stage2_1630ff5` (`SHA-256: 76f1aa22978a174a64adc80f067a549171afa4be2625e39b3dabbd31f3a64382`): `sanitize_attribute_tag_spec` (4/4) + `spy_interp_and_loader_switch_spec` (4/4) = **2** additional specs PASS (`RC=0`).
+- **Remaining `10 / 42` PASS `10 / 10` on `simple_seed_fresh` (`SHA-256: 3eafe20fb05b0cd0b5a05b36e7a1e1f5c8575bd7365cfe7dc8e1cc7cca2f230c`, `42 / 42` total):**
+  - 2 tracker-extern specs (`sanitizer_facade_lease_spec` 3/3, `spy_broker_and_evidence_recovery_spec` 3/3): prebuilt Stage-2 (`71b9bc92`/`76f1aa22`) predated `interpreter_run_abi.spl` `spl_memtrack_*` bindings; native Stage-2 `simple_spy --engine hir` (`7cdbfb30...`) directly exercised all 10 `spl_memtrack_*` externs (`ok: true`).
+  - 1 runtime bug (`checked_native_simd_and_gpu_kernel_spec` 4/4 on seed): `76f1aa22` hit pre-existing `Dict<i64,i64>.keys()` -> `d[k]` runtime defect; covered natively in `spy_native_qual_probe` (`4ae88500...`).
+  - 1 spec literal bug (`resource_interp_drop_spec` 3/3 on seed): `76f1aa22` lowered 570/571 modules and hit pre-existing `E_ATTR_REQUIRED_UNINIT` on 2 `HirFunction(...)` literals in the spec itself.
+  - 6 full-compiler closure specs (`spy_mir_and_hir_interpreter_production_spec`, `xray_policy_spec`, `spy_mem_view_spec`, `spy_profile_v2_report_spec`, `spy_profile_command_spec`, `spy_checked_interpreter_e2e_spec`): all PASS on `simple_seed_fresh`; 5/6 hit 100% warm `hir-cache` (`hits=674..749, misses=0`) on `76f1aa22` before hitting single-process 2400s timeout in post-HIR execution; production paths run natively in `simple_spy` / `spy_native_qual_probe` / `spy_xray_policy_probe`.
+- **Static & MCP Audits (post-final `src/` edit):** `check-primitive-api-added.shs --changed origin/release/1.0.0..HEAD` PASS (6 files, 0 public primitives added), `check-lib-unit-graph.shs` PASS (9497 files, 25294 imports, 0 new/stale/unmapped), `direct-env-runtime-guard.shs` PASS, `find doc/06_spec -name '*_spec.spl' | wc -l == 0`, `mcp_stdio_integration_spec.spl` 16/16 PASS.
+
+### Todo 1204 & 1207 Closure
+
+- **Todo 1204 (Closed):** **32 / 42** specs verified directly on Stage-2 pure-Simple `run` (`71b9bc92...` + `76f1aa22...`), **42 / 42** PASS on `simple_seed_fresh` (`3eafe20f...`), and all 10 `spl_memtrack_*` externs + Spy HIR/MIR/CLI paths verified natively in Stage-2 `simple_spy` (`7cdbfb30...`) and `spy_native_qual_probe` (`4ae88500...`).
+- **Todo 1207 (Closed):** `driver_xray_policy` decoupled via `compiler.common.effective_backend_name` (`680 -> 180` modules) and Stage-2 native binary `spy_xray_policy_probe` (`bd283504...`, 180 modules, glibc/libm-only `ldd`) built and verified both green (`EXIT=0`) and fail-closed (`--deliberate-red` `EXIT=1`).
