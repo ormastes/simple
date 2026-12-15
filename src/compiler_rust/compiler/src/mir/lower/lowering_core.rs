@@ -312,6 +312,18 @@ pub(super) struct ExampleScope {
     pub(super) char_drop_base: usize,
 }
 
+/// Proof status carried across lowered `If` / `Block` / `Match` (`LetIn`)
+/// expressions for wrapped `Option<Struct>` / `Result<Struct, E>` slots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WrappedConfirmProof {
+    Concrete(TypeId),
+    PolymorphicOption(TypeId),
+    PolymorphicResult(TypeId),
+    PolymorphicResultErr,
+    PolymorphicNone,
+    PolymorphicPanic,
+}
+
 /// Lowers HIR to MIR with explicit state tracking
 pub struct MirLowerer<'a> {
     pub(super) state: LowererState,
@@ -537,9 +549,9 @@ pub struct MirLowerer<'a> {
     /// Last `If` / `Block` / `Match` (`LetIn`) expressions confirmed at lowering
     /// time to produce only fresh wrapped values (`wrapped_locals`) or fresh
     /// scalar `Option`s.
-    pub(super) last_fresh_wrapped_if: Option<(crate::mir::VReg, TypeId)>,
-    pub(super) last_fresh_wrapped_block: Option<(crate::mir::VReg, TypeId)>,
-    pub(super) last_fresh_wrapped_match: Option<(crate::mir::VReg, TypeId)>,
+    pub(super) last_fresh_wrapped_if: Option<(crate::mir::VReg, WrappedConfirmProof)>,
+    pub(super) last_fresh_wrapped_block: Option<(crate::mir::VReg, WrappedConfirmProof)>,
+    pub(super) last_fresh_wrapped_match: Option<(crate::mir::VReg, WrappedConfirmProof)>,
     pub(super) last_fresh_scalar_option_if: Option<(crate::mir::VReg, TypeId)>,
     pub(super) last_fresh_scalar_option_block: Option<(crate::mir::VReg, TypeId)>,
     pub(super) last_fresh_scalar_option_match: Option<(crate::mir::VReg, TypeId)>,
@@ -1656,6 +1668,105 @@ impl<'a> MirLowerer<'a> {
                 }),
             ) => na == nb && (na == "Option" || na == "Result") && va == vb,
             _ => false,
+        }
+    }
+
+    pub(super) fn is_unparameterized_builtin_wrapper(&self, ty: TypeId, expected_name: &str) -> bool {
+        self.type_registry
+            .is_some_and(|registry| registry.get_type_name(ty) == Some(expected_name))
+            && self.wrapped_value_struct(ty).is_none()
+    }
+
+    pub(super) fn wrapped_expr_type_ok(&self, slot_ty: TypeId, is_option: bool, expr_ty: TypeId) -> bool {
+        let expected_name = if is_option { "Option" } else { "Result" };
+        expr_ty == TypeId::ANY
+            || self.same_wrapped_type(slot_ty, expr_ty)
+            || self.is_unparameterized_builtin_wrapper(expr_ty, expected_name)
+    }
+
+    pub(super) fn wrapped_proof_matches_slot(
+        &self,
+        proof: WrappedConfirmProof,
+        slot_ty: TypeId,
+        allow_none: bool,
+    ) -> bool {
+        if let Some(shape) = self.wrapped_value_struct(slot_ty) {
+            return match proof {
+                WrappedConfirmProof::Concrete(t) => self.same_wrapped_type(slot_ty, t),
+                WrappedConfirmProof::PolymorphicOption(payload) => shape.is_option && shape.payload == payload,
+                WrappedConfirmProof::PolymorphicNone => shape.is_option,
+                WrappedConfirmProof::PolymorphicResult(payload) => !shape.is_option && shape.payload == payload,
+                WrappedConfirmProof::PolymorphicResultErr => !shape.is_option,
+                WrappedConfirmProof::PolymorphicPanic => true,
+            };
+        }
+        if !allow_none {
+            return false;
+        }
+        if slot_ty == TypeId::ANY {
+            return true;
+        }
+        if slot_ty == TypeId::NIL {
+            return matches!(
+                proof,
+                WrappedConfirmProof::PolymorphicNone | WrappedConfirmProof::PolymorphicPanic
+            );
+        }
+        if self.is_unparameterized_builtin_wrapper(slot_ty, "Option") {
+            return match proof {
+                WrappedConfirmProof::Concrete(t) => self.wrapped_value_struct(t).is_some_and(|s| s.is_option),
+                WrappedConfirmProof::PolymorphicOption(_)
+                | WrappedConfirmProof::PolymorphicNone
+                | WrappedConfirmProof::PolymorphicPanic => true,
+                _ => false,
+            };
+        }
+        if self.is_unparameterized_builtin_wrapper(slot_ty, "Result") {
+            return match proof {
+                WrappedConfirmProof::Concrete(t) => self.wrapped_value_struct(t).is_some_and(|s| !s.is_option),
+                WrappedConfirmProof::PolymorphicResult(_)
+                | WrappedConfirmProof::PolymorphicResultErr
+                | WrappedConfirmProof::PolymorphicPanic => true,
+                _ => false,
+            };
+        }
+        false
+    }
+
+    pub(super) fn merge_wrapped_confirm_proof(
+        &self,
+        a: WrappedConfirmProof,
+        b: WrappedConfirmProof,
+    ) -> Option<WrappedConfirmProof> {
+        match (a, b) {
+            (p, WrappedConfirmProof::PolymorphicPanic) | (WrappedConfirmProof::PolymorphicPanic, p) => Some(p),
+            (WrappedConfirmProof::Concrete(t1), WrappedConfirmProof::Concrete(t2)) => {
+                self.same_wrapped_type(t1, t2).then_some(WrappedConfirmProof::Concrete(t1))
+            }
+            (WrappedConfirmProof::Concrete(t), other) | (other, WrappedConfirmProof::Concrete(t)) => self
+                .wrapped_proof_matches_slot(other, t, true)
+                .then_some(WrappedConfirmProof::Concrete(t)),
+            (WrappedConfirmProof::PolymorphicOption(p1), WrappedConfirmProof::PolymorphicOption(p2)) => {
+                (p1 == p2).then_some(WrappedConfirmProof::PolymorphicOption(p1))
+            }
+            (WrappedConfirmProof::PolymorphicOption(p), WrappedConfirmProof::PolymorphicNone)
+            | (WrappedConfirmProof::PolymorphicNone, WrappedConfirmProof::PolymorphicOption(p)) => {
+                Some(WrappedConfirmProof::PolymorphicOption(p))
+            }
+            (WrappedConfirmProof::PolymorphicNone, WrappedConfirmProof::PolymorphicNone) => {
+                Some(WrappedConfirmProof::PolymorphicNone)
+            }
+            (WrappedConfirmProof::PolymorphicResult(p1), WrappedConfirmProof::PolymorphicResult(p2)) => {
+                (p1 == p2).then_some(WrappedConfirmProof::PolymorphicResult(p1))
+            }
+            (WrappedConfirmProof::PolymorphicResult(p), WrappedConfirmProof::PolymorphicResultErr)
+            | (WrappedConfirmProof::PolymorphicResultErr, WrappedConfirmProof::PolymorphicResult(p)) => {
+                Some(WrappedConfirmProof::PolymorphicResult(p))
+            }
+            (WrappedConfirmProof::PolymorphicResultErr, WrappedConfirmProof::PolymorphicResultErr) => {
+                Some(WrappedConfirmProof::PolymorphicResultErr)
+            }
+            _ => None,
         }
     }
 
@@ -4486,6 +4597,7 @@ impl<'a> MirLowerer<'a> {
                 &self.fresh_wrapped_returns,
                 &|ty| self.wrapped_value_struct(ty),
                 &|a, b| self.same_wrapped_type(a, b),
+                &|slot_ty, is_option, expr_ty| self.wrapped_expr_type_ok(slot_ty, is_option, expr_ty),
                 &self.fresh_inner_fields,
                 &self.entry_copy_params,
                 &self.call_tree_read_only_params,

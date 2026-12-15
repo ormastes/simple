@@ -729,15 +729,27 @@ pub(crate) struct WrappedStruct {
     pub err_gated: bool,
 }
 
-/// A builtin wrapper constructor leaf: `Ok(x)`, `Some(x)`, `Err(x)`.
-fn wrapper_ctor(e: &HirExpr) -> Option<(&str, &[HirExpr])> {
+/// A builtin wrapper constructor leaf: `Ok(x)`, `Some(x)`, `Err(x)` (bare or
+/// qualified `Option.Some` / `Result.Ok` / `Result.Err`).
+pub(super) fn wrapper_ctor(e: &HirExpr) -> Option<(&'static str, &[HirExpr])> {
     let HirExprKind::Call { func, args } = &e.kind else {
         return None;
     };
     let HirExprKind::Global(name) = &func.kind else {
         return None;
     };
-    matches!(name.as_str(), "Ok" | "Some" | "Err").then_some((name.as_str(), args.as_slice()))
+    let ctor = match name.as_str() {
+        "Some" => "Some",
+        "Ok" => "Ok",
+        "Err" => "Err",
+        _ => match MirLowerer::split_enum_qualified_name(name) {
+            Some(("Option", "Some" | "some")) => "Some",
+            Some(("Result", "Ok")) => "Ok",
+            Some(("Result", "Err")) => "Err",
+            _ => return None,
+        },
+    };
+    Some((ctor, args.as_slice()))
 }
 
 pub(super) fn is_direct_scalar_some(e: &HirExpr) -> bool {
@@ -981,7 +993,7 @@ fn def_returns_fresh_wrapped(
             Some(("Ok", [x])) if !shape.is_option => payloads.push(x),
             Some(("Some", [x])) if shape.is_option => payloads.push(x),
             Some(("Err", [x])) if !shape.is_option && (shape.err_gated || scalar_payload(x.ty)) => {}
-            None if shape.is_option && matches!(leaf.kind, HirExprKind::Nil) => {}
+            None if shape.is_option && is_direct_scalar_none(leaf) => {}
             _ => return false,
         }
     }
@@ -1041,7 +1053,7 @@ pub(crate) fn compute_fresh_wrapped_array_returns(
                     Some(("Ok", [x])) if !shape.is_option => x,
                     Some(("Some", [x])) if shape.is_option => x,
                     Some(("Err", [x])) if !shape.is_option && (shape.err_gated || scalar_payload(x.ty)) => continue,
-                    None if shape.is_option && matches!(leaf.kind, HirExprKind::Nil) => continue,
+                    None if shape.is_option && is_direct_scalar_none(leaf) => continue,
                     _ => continue 'names,
                 };
                 let HirExprKind::Array(elems) = &payload.kind else {
@@ -1627,6 +1639,7 @@ pub(crate) fn compute_struct_return_releases(
     wrapped: &HashMap<String, TypeId>,
     wrapped_shape: &dyn Fn(TypeId) -> Option<WrappedStruct>,
     same_wrapped_type: &dyn Fn(TypeId, TypeId) -> bool,
+    wrapped_expr_type_ok: &dyn Fn(TypeId, bool, TypeId) -> bool,
     inner: &HashMap<String, Vec<InnerFree>>,
     entry_copy_params: &HashMap<String, Vec<Option<TypeId>>>,
     readonly_borrow_params: &HashMap<String, Vec<Option<TypeId>>>,
@@ -1952,30 +1965,35 @@ pub(crate) fn compute_struct_return_releases(
                         && *let_ty == v.ty
                         && literal_value_struct(v.ty);
                     let wrapped_ty_shape = wrapped_shape(local.ty);
-                    let is_wrapped_option = wrapped_ty_shape.is_some_and(|s| s.is_option);
-                    let mut init_callees = Vec::new();
-                    let wrapped_privacy = if !super::array_move::is_module_init_function(&func.name)
-                        && wrapped_ty_shape.is_some()
-                    {
-                        wrapped_expr_sources(
-                            v,
-                            local.ty,
-                            is_wrapped_option,
-                            wrapped,
-                            same_wrapped_type,
-                            &mut init_callees,
-                        )
-                        .and_then(|init_fresh_writes| {
-                            wrapped_local_privacy(
-                                &list[i + 1..],
-                                l,
+                    let wrapped_privacy = if !super::array_move::is_module_init_function(&func.name) {
+                        wrapped_ty_shape.and_then(|shape| {
+                            let mut init_sources = Vec::new();
+                            wrapped_expr_sources(
+                                v,
                                 local.ty,
-                                is_wrapped_option,
+                                shape,
                                 wrapped,
+                                fresh,
                                 same_wrapped_type,
-                                init_callees,
-                                init_fresh_writes,
+                                wrapped_expr_type_ok,
+                                literal_value_struct,
+                                &mut init_sources,
                             )
+                            .and_then(|init_fresh_writes| {
+                                wrapped_local_privacy(
+                                    &list[i + 1..],
+                                    l,
+                                    local.ty,
+                                    shape,
+                                    wrapped,
+                                    fresh,
+                                    same_wrapped_type,
+                                    wrapped_expr_type_ok,
+                                    literal_value_struct,
+                                    init_sources,
+                                    init_fresh_writes,
+                                )
+                            })
                         })
                     } else {
                         None
@@ -2060,8 +2078,11 @@ pub(crate) fn compute_struct_return_releases(
                     } else if let Some(privacy) = wrapped_privacy {
                         plan.wrapped_locals.insert(l);
                         let mut common_inner: Option<Vec<InnerFree>> = None;
-                        for callee in &privacy.callees {
-                            let here = inner.get(callee).cloned().unwrap_or_default();
+                        for src in &privacy.inner_sources {
+                            let here = match src {
+                                WrappedInnerSource::Callee(callee) => inner.get(callee).cloned().unwrap_or_default(),
+                                WrappedInnerSource::Inline(fields) => fields.clone(),
+                            };
                             common_inner = Some(match common_inner {
                                 None => here,
                                 Some(prev) => intersect_inner(&prev, &here),
@@ -2208,7 +2229,7 @@ pub(super) fn scalar_option_write_kind(e: &HirExpr) -> Option<(usize, usize)> {
             let (es, en) = scalar_option_write_kind(else_branch)?;
             Some((ts + es, tn + en))
         }
-        HirExprKind::Block(stmts) => match stmts.last() {
+        HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => match stmts.last() {
             Some(HirStmt::Expr(tail)) => scalar_option_write_kind(tail),
             _ => None,
         },
@@ -2498,77 +2519,171 @@ pub(crate) fn compute_fresh_inner_fields(
     out
 }
 
-struct WrappedPrivacy {
-    assign_targets: HashSet<*const HirExpr>,
-    callees: Vec<String>,
+#[derive(Debug, Clone)]
+enum WrappedInnerSource {
+    Callee(String),
+    Inline(Vec<InnerFree>),
 }
 
-/// Collect fresh wrapped callees across an initializer or reassignment RHS
-/// (`fresh_call(...)`, `None` for `Option`, or `if`/`else` / `match` (`LetIn`) /
-/// tail-expression block arms whose every leaf is one of those). Returns
-/// `None` if any arm is unproven, missing an `else` arm, or has a mismatched
-/// wrapper type.
+struct WrappedPrivacy {
+    assign_targets: HashSet<*const HirExpr>,
+    inner_sources: Vec<WrappedInnerSource>,
+}
+
+/// Collect fresh wrapped payload sources across an initializer or reassignment RHS
+/// (`fresh_wrapped_call(...)`, direct `Some`/`Option.Some`/`Ok`/`Result.Ok` over a
+/// fresh-struct call or struct literal, `Err`/`Result.Err`, `None` for `Option`,
+/// or `if`/`else` / `match` (`LetIn`) / tail-expression block arms whose every leaf
+/// is one of those). Returns `None` if any arm is unproven, missing an `else` arm,
+/// or has a mismatched wrapper/payload type.
+#[allow(clippy::too_many_arguments)]
 fn wrapped_expr_sources(
     e: &HirExpr,
     local_ty: TypeId,
-    is_option: bool,
+    shape: WrappedStruct,
     wrapped: &HashMap<String, TypeId>,
+    fresh: &HashMap<String, TypeId>,
     same_wrapped_type: &dyn Fn(TypeId, TypeId) -> bool,
-    callees: &mut Vec<String>,
+    wrapped_expr_type_ok: &dyn Fn(TypeId, bool, TypeId) -> bool,
+    literal_value_struct: &dyn Fn(TypeId) -> bool,
+    inner_sources: &mut Vec<WrappedInnerSource>,
 ) -> Option<usize> {
     if let Some(name) = fresh_call_name(e, wrapped).filter(|_| same_wrapped_type(local_ty, e.ty)) {
-        callees.push(name.to_string());
+        inner_sources.push(WrappedInnerSource::Callee(name.to_string()));
         return Some(1);
     }
-    if is_option && is_direct_scalar_none(e) {
+    if shape.is_option && is_direct_scalar_none(e) {
         return Some(0);
     }
     if is_match_exhausted_panic(e) {
         return Some(0);
     }
-    let ty_ok = same_wrapped_type(local_ty, e.ty) || (is_option && e.ty == TypeId::NIL);
+    if let Some((ctor, args)) = wrapper_ctor(e) {
+        if !wrapped_expr_type_ok(local_ty, shape.is_option, e.ty) {
+            return None;
+        }
+        match (ctor, args) {
+            ("Some", [payload]) if shape.is_option && payload.ty == shape.payload => {
+                if let Some(name) = fresh_call_name(payload, fresh) {
+                    inner_sources.push(WrappedInnerSource::Callee(name.to_string()));
+                    return Some(1);
+                }
+                if let HirExprKind::StructInit { ty, fields } = &payload.kind {
+                    if *ty == shape.payload && literal_value_struct(*ty) {
+                        inner_sources.push(WrappedInnerSource::Inline(literal_inner_fields(
+                            fields,
+                            literal_value_struct,
+                        )));
+                        return Some(1);
+                    }
+                }
+                return None;
+            }
+            ("Ok", [payload]) if !shape.is_option && payload.ty == shape.payload => {
+                if let Some(name) = fresh_call_name(payload, fresh) {
+                    inner_sources.push(WrappedInnerSource::Callee(name.to_string()));
+                    return Some(1);
+                }
+                if let HirExprKind::StructInit { ty, fields } = &payload.kind {
+                    if *ty == shape.payload && literal_value_struct(*ty) {
+                        inner_sources.push(WrappedInnerSource::Inline(literal_inner_fields(
+                            fields,
+                            literal_value_struct,
+                        )));
+                        return Some(1);
+                    }
+                }
+                return None;
+            }
+            ("Err", [err_arg]) if !shape.is_option && (shape.err_gated || scalar_payload(err_arg.ty)) => {
+                return Some(0);
+            }
+            _ => return None,
+        }
+    }
+    let ty_ok = wrapped_expr_type_ok(local_ty, shape.is_option, e.ty) || (shape.is_option && e.ty == TypeId::NIL);
     match &e.kind {
         HirExprKind::If {
             then_branch,
             else_branch: Some(else_branch),
             ..
         } if ty_ok => {
-            let saved = callees.len();
-            let then_fresh =
-                wrapped_expr_sources(then_branch, local_ty, is_option, wrapped, same_wrapped_type, callees)?;
-            let Some(else_fresh) =
-                wrapped_expr_sources(else_branch, local_ty, is_option, wrapped, same_wrapped_type, callees)
-            else {
-                callees.truncate(saved);
+            let saved = inner_sources.len();
+            let then_fresh = wrapped_expr_sources(
+                then_branch,
+                local_ty,
+                shape,
+                wrapped,
+                fresh,
+                same_wrapped_type,
+                wrapped_expr_type_ok,
+                literal_value_struct,
+                inner_sources,
+            )?;
+            let Some(else_fresh) = wrapped_expr_sources(
+                else_branch,
+                local_ty,
+                shape,
+                wrapped,
+                fresh,
+                same_wrapped_type,
+                wrapped_expr_type_ok,
+                literal_value_struct,
+                inner_sources,
+            ) else {
+                inner_sources.truncate(saved);
                 return None;
             };
             Some(then_fresh + else_fresh)
         }
-        HirExprKind::Block(stmts) if ty_ok => {
+        HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } if ty_ok => {
             let Some(HirStmt::Expr(tail)) = stmts.last() else {
                 return None;
             };
-            wrapped_expr_sources(tail, local_ty, is_option, wrapped, same_wrapped_type, callees)
+            wrapped_expr_sources(
+                tail,
+                local_ty,
+                shape,
+                wrapped,
+                fresh,
+                same_wrapped_type,
+                wrapped_expr_type_ok,
+                literal_value_struct,
+                inner_sources,
+            )
         }
-        HirExprKind::LetIn { body, .. } if ty_ok => {
-            wrapped_expr_sources(body, local_ty, is_option, wrapped, same_wrapped_type, callees)
-        }
+        HirExprKind::LetIn { body, .. } if ty_ok => wrapped_expr_sources(
+            body,
+            local_ty,
+            shape,
+            wrapped,
+            fresh,
+            same_wrapped_type,
+            wrapped_expr_type_ok,
+            literal_value_struct,
+            inner_sources,
+        ),
         _ => None,
     }
 }
 
 /// Collect direct reassignments to a wrapped local (`r = fresh_call(..)`,
-/// `r = None` for `Option<Struct>`, or an `if`/`else` conditional over those).
-/// Any other assignment shape or a `None`-only wrapper with zero fresh writes
-/// is rejected.
+/// direct `Some`/`Option.Some`/`Ok`/`Result.Ok`/`Err`/`Result.Err`, `r = None`
+/// for `Option<Struct>`, or conditionals/`match` over those).
+/// Any other assignment shape or a `None`/`Err`-only wrapper with zero fresh
+/// writes is rejected.
+#[allow(clippy::too_many_arguments)]
 fn wrapped_local_privacy(
     after_binding: &[HirStmt],
     local: usize,
     local_ty: TypeId,
-    is_option: bool,
+    shape: WrappedStruct,
     wrapped: &HashMap<String, TypeId>,
+    fresh: &HashMap<String, TypeId>,
     same_wrapped_type: &dyn Fn(TypeId, TypeId) -> bool,
-    mut callees: Vec<String>,
+    wrapped_expr_type_ok: &dyn Fn(TypeId, bool, TypeId) -> bool,
+    literal_value_struct: &dyn Fn(TypeId) -> bool,
+    mut inner_sources: Vec<WrappedInnerSource>,
     mut fresh_writes: usize,
 ) -> Option<WrappedPrivacy> {
     let mut assign_targets = HashSet::new();
@@ -2580,10 +2695,13 @@ fn wrapped_local_privacy(
                     if let Some(added_fresh) = wrapped_expr_sources(
                         value,
                         local_ty,
-                        is_option,
+                        shape,
                         wrapped,
+                        fresh,
                         same_wrapped_type,
-                        &mut callees,
+                        wrapped_expr_type_ok,
+                        literal_value_struct,
+                        &mut inner_sources,
                     ) {
                         assign_targets.insert(target as *const HirExpr);
                         fresh_writes += added_fresh;
@@ -2599,7 +2717,7 @@ fn wrapped_local_privacy(
     }
     Some(WrappedPrivacy {
         assign_targets,
-        callees,
+        inner_sources,
     })
 }
 
