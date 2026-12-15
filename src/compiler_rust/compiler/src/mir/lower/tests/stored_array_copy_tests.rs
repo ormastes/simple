@@ -1753,3 +1753,43 @@ fn builder_block_indexed_put_back_keeps_no_copy() {
     let src = "struct Blk:\n    id: i64\n    insts: [i64]\n\nclass Mb:\n    blocks: [Blk]\n    current: i64\n    pending: [i64]\n\nimpl Mb:\n    me flush(x: i64):\n        for i in 0..self.blocks.len():\n            if self.blocks[i].id == self.current:\n                var block = self.blocks[i]\n                block.insts = block.insts.push(x)\n                self.blocks[i] = block\n                break\n        var entry = self.blocks[0]\n        entry.insts = entry.insts.push(x)\n        self.blocks[0] = entry\n\nfn main():\n    var m = Mb(blocks: [Blk(id: 0, insts: [])], current: 0, pending: [1])\n    m.flush(2)\n";
     assert_eq!(copies_in_prefix(src, "Mb"), 0);
 }
+
+const VC: &str = "struct V:\n    data: [i64]\n    n: i64\n\nclass Ctx:\n    builder: V\n\nclass Own:\n    ctx: Ctx\n\nstruct St:\n    obj: Ctx\n    k: i64\n\n";
+
+/// A class node partway down the taken place (`o.ctx.builder`, `st.obj.builder`)
+/// can have another name (`c: Ctx`) that writes the place in the window.
+#[test]
+fn value_struct_put_back_with_inner_class_alias_in_window_copies() {
+    let own = format!(
+        "{VC}fn f() -> i64:\n    var o = Own(ctx: Ctx(builder: V(data: [1], n: 0)))\n    var c = o.ctx\n    var b = o.ctx.builder\n    b.data.push(1)\n    c.builder.data.push(5)\n    o.ctx.builder = b\n    o.ctx.builder.data.len()\n"
+    );
+    assert!(copies_in(&own, "f") >= 1);
+    let st = format!(
+        "{VC}fn f() -> i64:\n    var st = St(obj: Ctx(builder: V(data: [1], n: 0)), k: 0)\n    var c = st.obj\n    var b = st.obj.builder\n    b.data.push(1)\n    c.builder.data.push(5)\n    st.obj.builder = b\n    st.obj.builder.data.len()\n"
+    );
+    assert!(copies_in(&st, "f") >= 1);
+}
+
+/// A copy made before the take through another name of an inner class
+/// object (`val snap = c.builder`) is copied.
+#[test]
+fn value_struct_copy_through_inner_class_alias_before_take_copies() {
+    let src = format!(
+        "{VC}fn f() -> i64:\n    var o = Own(ctx: Ctx(builder: V(data: [1], n: 0)))\n    var c = o.ctx\n    val snap = c.builder\n    var b = o.ctx.builder\n    b.data.push(1)\n    o.ctx.builder = b\n    snap.data.len()\n"
+    );
+    assert!(copies_in(&src, "f") >= 1);
+}
+
+/// With a global that can hold a class object on the taken place, a call in
+/// the window may write the place through it: no put-back.
+#[test]
+fn value_struct_put_back_with_call_and_reaching_global_copies() {
+    let src = format!(
+        "{VC}var G: Ctx? = nil\n\nfn poke():\n    if val g = G:\n        g.builder.data.push(9)\n\nfn f() -> i64:\n    var o = Own(ctx: Ctx(builder: V(data: [1], n: 0)))\n    var b = o.ctx.builder\n    b.data.push(1)\n    poke()\n    o.ctx.builder = b\n    o.ctx.builder.data.len()\n"
+    );
+    assert!(copies_in(&src, "f") >= 1);
+    let no_global = format!(
+        "{VC}fn poke() -> i64:\n    3\n\nfn f() -> i64:\n    var o = Own(ctx: Ctx(builder: V(data: [1], n: 0)))\n    var b = o.ctx.builder\n    b.data.push(poke())\n    o.ctx.builder = b\n    o.ctx.builder.data.len()\n"
+    );
+    assert_eq!(copies_in(&no_global, "f"), 0);
+}

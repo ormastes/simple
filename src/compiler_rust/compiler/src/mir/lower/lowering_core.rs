@@ -4656,8 +4656,11 @@ impl<'a> MirLowerer<'a> {
         // loop pre-header read another function's slot.
         self.len_local_sources.clear();
         self.array_capacity_local_sources.clear();
-        (self.stored_array_copies, self.struct_array_copies) =
-            self.plan_stored_array_copies(&func.body, func.params.len());
+        (self.stored_array_copies, self.struct_array_copies) = self.plan_stored_array_copies(
+            &func.body,
+            func.params.len(),
+            &func.locals.iter().map(|l| l.ty).collect::<Vec<_>>(),
+        );
         self.pending_struct_array_copies.clear();
         self.array_move_sites =
             super::array_move::compute_array_move_sites(
