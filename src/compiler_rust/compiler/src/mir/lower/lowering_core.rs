@@ -4304,14 +4304,14 @@ impl<'a> MirLowerer<'a> {
             );
         // Capture lifetimes are local to a closure and do not require the
         // JIT-only block release pass for ordinary parent array locals.
-        self.capture_plan = if !self.snapshot_captured_arrays || self.array_move_sites.captured_locals.is_empty() {
-            Default::default()
-        } else {
-            super::capture_copy::CapturePlan::new(func)
-        };
         self.capture_snapshot_release = !func.has_suspension
             && !super::returned_struct_free::has_transient_scope_control(&func.body)
             && !super::array_move::stmts_have_bdd_example(&func.body);
+        self.capture_plan = if !self.snapshot_captured_arrays || self.array_move_sites.captured_locals.is_empty() {
+            Default::default()
+        } else {
+            super::capture_copy::CapturePlan::new(func, self.capture_snapshot_release.then_some(&self.borrow_summary))
+        };
         self.capture_snapshot_frees.clear();
         let lambda_facts = self.block_array_release
             .then(|| super::array_move::fresh_text_lambda_locals(func, Some(&self.borrow_summary)))
