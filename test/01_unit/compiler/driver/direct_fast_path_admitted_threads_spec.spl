@@ -9,6 +9,7 @@ use compiler.driver.driver_build.direct_fast_path_v1.{
     DIRECT_FAST_PATH_ROUTE_IN_PROCESS_V1, DIRECT_FAST_PATH_ROUTE_WORKER_POOL_V1,
     DirectFastPathRequestV1,
     direct_fast_path_admitted_threads_v1, direct_fast_path_serial_window_v1,
+    direct_fast_path_serial_policy_v1,
     direct_fast_path_policy_for_unified_pool_v1,
     direct_fast_path_unified_decide_v1}
 
@@ -79,3 +80,17 @@ describe "serial small-closure window for a one-worker pool":
         req.total_modules = 2
         val dec = direct_fast_path_unified_decide_v1(req, direct_fast_path_policy_for_unified_pool_v1(), true)
         expect(dec.route).to_equal(DIRECT_FAST_PATH_ROUTE_IN_PROCESS_V1)
+
+    it "widens the unified policy inside the window for a dirty set above the variant threshold":
+        # MC/DC site-J under the runner: 14 dirty units, one admitted worker.
+        var req = one_dirty_request(direct_fast_path_admitted_threads_v1(0, 1))
+        req.total_modules = 14
+        req.dirty_modules = 14
+        val unified = direct_fast_path_policy_for_unified_pool_v1()
+        expect(direct_fast_path_unified_decide_v1(req, unified, true).route).to_equal(DIRECT_FAST_PATH_ROUTE_WORKER_POOL_V1)
+        val widened = direct_fast_path_serial_policy_v1(unified, 14, 1, 16)
+        expect(widened.small_closure_max_modules).to_equal(16)
+        expect(direct_fast_path_unified_decide_v1(req, widened, true).route).to_equal(DIRECT_FAST_PATH_ROUTE_IN_PROCESS_V1)
+        # Closed window (two workers, or above the bound) keeps the unified policy.
+        expect(direct_fast_path_serial_policy_v1(unified, 14, 2, 16).small_closure_max_modules).to_equal(1)
+        expect(direct_fast_path_serial_policy_v1(unified, 14, 1, 4).small_closure_max_modules).to_equal(1)
