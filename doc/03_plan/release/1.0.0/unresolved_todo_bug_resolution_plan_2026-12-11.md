@@ -497,3 +497,12 @@ has separate acceptance criteria.
 - **Classification ledger:** [plan9_unclassified_records_classification_2026-12-15.sdn](plan9_unclassified_records_classification_2026-12-15.sdn)
 - **Synchronized baseline (`release/1.0.0` @ `4fb0734c2c7acd`):** all 342 previously unclassified records (311 bugs + 31 TODOs) verified unchanged in state and classified via U0–U4 into v2 side tables (310 bug shards resealed; 31 TODO classifications + 25 selectors written), with 1 `valid=false` bug held for owner review and 6 active `fixing` claims preserved.
 - **Next gate:** receiving leads claim by tracker ID from the ledger and run original acceptance on admitted artifacts; no records were closed by triage.
+
+## Plan 10 Reconciliation — Windows Native & Host-Anchored GPU/Vulkan Resolution (2026-12-15)
+
+- **Plan document:** [plan10_windows_native_and_vulkan_resolution_2026-12-15.md](plan10_windows_native_and_vulkan_resolution_2026-12-15.md)
+- **Host Replan:** [plan10_windows_native_host_replan_2026-12-15.md](plan10_windows_native_host_replan_2026-12-15.md)
+- **Machine Inventory:** [plan10_windows_native_inventory_2026-12-15.sdn](plan10_windows_native_inventory_2026-12-15.sdn)
+- **Synchronized baseline (`release/1.0.0` @ `d76bcb30f138`):** 41 records (`26 bugs + 15 todos`) re-anchored from the prior AMD Vulkan Windows plan onto the actual `windows-x86_64` host (`NVIDIA GeForce GT 705` Fermi `GF119`, `0` Vulkan ICDs, `2560x1440@60Hz` display, `llvm-mingw-20260922-ucrt` + VS 2022 + `rc.75` P3 MSVC / `rc.71` P4 MSVC / `plan6` P1 seed) across Waves `P10-W0`–`P10-W5`.
+- **Progress log:**
+  - `2026-12-15` Wave `P10-W0` initialized in isolated worktree `C:\dev\wt\plan10-win-vulkan-20261215` (`work/plan10-w0-host-replan-20261215`); saved Plan 10, Host Replan, sealed SDN inventory, U0–U4 v2 classifications/selectors (zero closures), and SPipe inventory spec + manual.
