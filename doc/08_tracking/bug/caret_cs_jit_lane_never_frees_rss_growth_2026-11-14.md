@@ -636,3 +636,64 @@ reassigned `var` tuple, and an early return inside the loop.
 - Runtime-built tuples (`terminal_get_size`).
 - Cross-module tuple callees: the fresh set is per module, so their results
   still leak.
+
+### 2026-12-15 (later): runtime-built terminal-size tuple no longer allocated per call (C runtime)
+
+Closes the `terminal_get_size` half of the `rt_tuple_new` row of the 2026-12-14
+idle table (one tuple per 50 ms poll) for the C runtime. The other caller named
+in that row, `terminal_read_stdin_timeout`, is not touched here. The fix does not
+depend on `SIMPLE_NATIVE_TEXT_RC` by construction; it was measured only with the
+flag unset, on rc.76. The fresh-text class was already closed at flag 3 (to_string 1M:
+54.9 -> 1.6 MB, 2026-12-13); compiled by-value tuples at flag 3 (above).
+
+- **Cause.** `rt_terminal_get_size` (`runtime_terminal.c`) built a new
+  registered tuple on every call. Its caller is a Foreign-origin `extern fn`,
+  so the stage-3 pass never sees it as a birth (`rcr_callee_name` answers
+  `""` for a non-Runtime origin) and nothing freed it. A free in
+  `terminal.spl` is not possible: the interpreter's `rt_array_free_fn` sends a
+  `Value::Tuple` to `as_int()?` and would fail every interpreted TUI entry.
+- **Fix.** `rt_terminal_size_tuple` keeps the thread's last tuple and returns
+  it again while cols/rows are unchanged. The tuple is never mutated after
+  birth, and a resize births a new one without touching the old. A tuple born
+  under a transient-scope or session owner
+  (`rt_allocation_owner_identity_v1() != 0`) is returned but never cached,
+  because that owner reclaims it.
+- **Selfcheck:** `src/runtime/test/rt_terminal_size_selfcheck.c`. Windows
+  build: llvm-mingw clang 23 (`C:/dev/tool/llvm-mingw-20260908-ucrt-x86_64`),
+  with the 47 runtime sources native-build links plus
+  `-DSIMPLE_RUNTIME_MEMORY_OWNER=1 -DSIMPLE_CORE_C_STANDALONE=1
+  -DSIMPLE_RUNTIME_DYNLOAD_OWNER=1`.
+  - Before the fix: exit 1. 10,000 calls grew the heap registry 1 -> 10001,
+    and every call returned a new handle.
+  - After the fix: exit 0, `SELFCHECK PASSED (0 failures)`, registry 1 -> 1.
+  - Mutation (cache even a scope-owned tuple): exit 1. The first call after
+    the scope gets a reclaimed handle (`rejected invalid array handle`).
+- **End to end** (Windows x86_64; compiler
+  `bin/release/bootstrap-rc-1.0.0-rc.76/simple.exe`, sha256 prefix
+  `63bce82fe6d8de8f`). `native-build --backend llvm` compiles the runtime from the
+  worktree's `src/runtime`, so no compiler redeploy is needed. Probe: 1M
+  `val size = rt_terminal_get_size()` reads in a `while` loop, peak job
+  memory measured by a Job Object:
+
+  | build | peak |
+  |---|---|
+  | before | 117 / 118 MB |
+  | after | `peak_job_mb=0` (Job Object peak, whole MB, rounded down) |
+
+**New finding, not fixed here.** In the same probe the native reads return the
+tuple's HEADER words, not its slots: `size[0]=258 size[1]=2`, and the
+destructure `val (c, r)` gives the same. With stdout piped the expected values
+are 80x24. `rt_terminal_get_size` is still on the unrouted list of
+`runtime_tuple_result_facade`, so MIR reads it with raw `GetField`. This was measured on rc.76 with a probe that declares the extern in its own
+file. The deployed `cs` and the current compiler are unverified, but they
+would see a 258x2 terminal if they lower the same way. See
+`native_tuple_returning_externs_without_facade_2026-11-15.md`. The fix there
+is a facade entry plus a raw-block C owner, and it needs a compiler redeploy.
+
+**Still open.**
+- Rust twin `rt_terminal_get_size` (`env_process.rs`) and the pure-Simple core
+  twin (`src/runtime/simple_core/core_terminal.spl`) still build a tuple per
+  call.
+- The selfcheck is not yet wired into
+  `build-core-c-bootstrap-runtime-capsule.shs`.
+- Struct temporaries and cross-module tuple callees (above).
