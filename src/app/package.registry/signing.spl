@@ -16,6 +16,7 @@ Usage:
 
 use std.crypto.{hash_sha256}
 use std.common.crypto.types.{bytes_to_hex}
+use std.common.crypto.sha256.{sha256_u8_hex}
 use std.fs.{read_file, write_file, is_file, file_exists}
 use std.io.{timestamp_year, timestamp_month, timestamp_day, timestamp_hour, timestamp_minute, timestamp_second}
 use std.io_runtime.{time_now_unix_micros}
@@ -23,11 +24,11 @@ use std.nogc_sync_mut.io.signature_sffi.{ed25519_sign_pkcs8_checked}
 
 # --- Data Types ---
 
-class SigningKey:
+pub class SigningKey:
     """A public key for verifying signatures."""
     public_key: [u8]
 
-class SigningKeyPair:
+pub class SigningKeyPair:
     """An Ed25519 signing key pair.
 
     The private key is stored on disk (not as a class field) and loaded
@@ -111,7 +112,7 @@ class SigningKeyPair:
 
         Ok(())
 
-class PackageSignature:
+pub class PackageSignature:
     """Signature metadata attached to a published package."""
     signature: text
     signer_fingerprint: text
@@ -120,7 +121,7 @@ class PackageSignature:
 
 # --- Public API ---
 
-fn sign_package(package_path: text, key_pair: SigningKeyPair) -> Result<PackageSignature, text>:
+pub fn sign_package(package_path: text, key_pair: SigningKeyPair) -> Result<PackageSignature, text>:
     """Sign a package file and return the signature metadata.
 
     Args:
@@ -154,7 +155,7 @@ fn sign_package(package_path: text, key_pair: SigningKeyPair) -> Result<PackageS
         signed_at: timestamp
     ))
 
-fn sign_data(data: [u8], key_pair: SigningKeyPair) -> Result<text, text>:
+pub fn sign_data(data: [u8], key_pair: SigningKeyPair) -> Result<text, text>:
     """Sign arbitrary data and return the hex-encoded signature.
 
     Args:
@@ -166,7 +167,7 @@ fn sign_data(data: [u8], key_pair: SigningKeyPair) -> Result<text, text>:
     val sig_bytes = key_pair.sign(data)?
     Ok(bytes_to_hex(sig_bytes))
 
-fn fingerprint_key(public_key: [u8]) -> text:
+pub fn fingerprint_key(public_key: [u8]) -> text:
     """Compute the fingerprint (SHA-256 hash) of a public key.
 
     Args:
@@ -179,7 +180,7 @@ fn fingerprint_key(public_key: [u8]) -> text:
 
 # --- Internal Helpers ---
 
-fn parse_private_key_hex(content: text) -> text:
+pub fn parse_private_key_hex(content: text) -> text:
     """Extract the hex-encoded private key from PEM-like content."""
     val lines = content.split("\n")
     for line in lines:
@@ -199,7 +200,7 @@ fn parse_private_key_hex(content: text) -> text:
                 return trimmed
     ""
 
-fn current_iso8601() -> text:
+pub fn current_iso8601() -> text:
     """Return current time in ISO 8601 format."""
     val micros = time_now_unix_micros()
     val year = timestamp_year(micros) as i64
@@ -210,7 +211,7 @@ fn current_iso8601() -> text:
     val second = timestamp_second(micros) as i64
     "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z"
 
-fn pkg_hex_to_bytes(hex: text) -> [u8]:
+pub fn pkg_hex_to_bytes(hex: text) -> [u8]:
     """Convert a hex string to a byte array."""
     var result: [u8] = []
     var i = 0
@@ -222,7 +223,8 @@ fn pkg_hex_to_bytes(hex: text) -> [u8]:
         i = i + 2
     result
 
-fn pkg_hex_digit_value(ch: text) -> i64:
+@allow(primitive_api) # reason: hex digit numeric value
+pub fn pkg_hex_digit_value(ch: text) -> i64:
     """Convert a single hex character to its numeric value."""
     if ch >= "0" and ch <= "9":
         return ch[0:1].ord() - "0".ord()
@@ -231,3 +233,25 @@ fn pkg_hex_digit_value(ch: text) -> i64:
     if ch >= "A" and ch <= "F":
         return ch[0:1].ord() - "A".ord() + 10
     0
+
+pub fn sha256_hex_digest(data: [u8]) -> text:
+    """Compute lowercase 64-char SHA-256 hex digest of payload bytes."""
+    sha256_u8_hex(data)
+
+@allow(primitive_api) # reason: constant-time digest verification predicate
+pub fn verify_sha256_digest(data: [u8], expected_hex: text) -> bool:
+    """Constant-time verification of payload bytes against expected SHA-256 hex (with or without 'sha256:' prefix)."""
+    var normalized = expected_hex.trim().lower()
+    if normalized.starts_with("sha256:"):
+        normalized = normalized.substring(7, normalized.byte_len())
+    if normalized.byte_len() != 64:
+        return false
+    val actual = sha256_u8_hex(data)
+    if actual.byte_len() != 64:
+        return false
+    var diff: i64 = 0
+    var i = 0
+    while i < 64:
+        diff = diff | (actual.byte_at(i) ^ normalized.byte_at(i))
+        i = i + 1
+    diff == 0
