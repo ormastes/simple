@@ -98,7 +98,7 @@ use app.cli.shard_mem_clamp.{shard_default_threads, shard_parse_worker_budget_kb
     shard_live_threads_selected_v1}
 use std.nogc_sync_mut.host_limits.{host_limit_value, host_limit_i64, host_limits_cache_reset_v1, host_limit_mem_reserve_free_kib}
 use app.cli.shard_mem_clamp.{build_memory_reserve_kib, build_memory_start_gate_v1, shard_tree_headroom_kib_v1,
-    build_memory_start_admits_without_total_probe_v1}
+    build_memory_start_admits_without_total_probe_v1, build_host_memory_total_kib, shard_mir_small_host_workers_v1}
 use std.common.crypto.sha256.{sha256_text}
 use app.cli.shard_mem_clamp.{shard_threads_mem_cap, shard_worker_budget_kb,
     shard_mem_available_kb, shard_mem_available_kb_from_field,
@@ -2381,8 +2381,16 @@ fn native_build_mir_admitted_workers_v1(args: [text]) -> i64:
     val parent_peak = process_peak_rss_kb()
     # Passing zero for an unknown peak still checks the enclosing tree cap
     # for a single worker. A negative value bypasses that check.
-    shard_threads_mem_cap(if requested > 0: requested else: 1, budget,
+    val admitted = shard_threads_mem_cap(if requested > 0: requested else: 1, budget,
         if parent_peak > 0: parent_peak else: 0)
+    if admitted != 0: return admitted
+    # Small host: RAM can never fit the coordinator plus one default-priced
+    # MIR worker, so admit one worker (budget = override / host key / default)
+    # instead of refusing explicit sharding (shard_mir_small_host_workers_v1).
+    val small_host = shard_mir_small_host_workers_v1(0, parent_peak, build_host_memory_total_kib())
+    if small_host > 0:
+        print "[mir-shard] SMALL-HOST MODE: 1 worker (host RAM cannot fit the coordinator + one default MIR worker; worker budget {budget} kB; RSS guard authoritative)"
+    small_host
 
 # reason: MIR shard parallelism preflight queried by build coordinator and specs
 @allow(primitive_api)
@@ -4508,7 +4516,7 @@ fn _run_native_build_worker_request_v1(
     if mir_shard_parallel < 0:
         native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_WORKER", old_worker_marker)
         native_build_env_restore_v1(NATIVE_BUILD_WARM_CANDIDATE_ENV, old_warm_candidate)
-        eprint "error: MIR shard admission refused; no serial fallback"
+        eprint "error: MIR shard admission refused (host RAM fits a default MIR worker but free memory does not; retry when idle or set SIMPLE_MIR_SHARDING=0); no serial fallback"
         return 1
     if mir_shard_parallel > 0:
         val (first_outcome, first_ledger) = run_mir_shards(forwarded_args, mir_shard_parallel, simple_bin, native_build_timeout_ms(args))
