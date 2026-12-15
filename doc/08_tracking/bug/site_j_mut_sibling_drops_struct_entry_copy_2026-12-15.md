@@ -146,22 +146,22 @@ old inline form bound directly when
 `is_me_receiver or is_mut_param or is_class_param or is_short_param or is_read_only_leaf`,
 with `is_read_only_leaf` already requiring `not fn_has_mut_param`. The helper
 put `fn_has_mut_param` on the early-return line instead, which turns "a mut
-sibling disables the elision" into "a mut sibling disables the copy". Nothing
-in the commit, its bug-doc delta (`native_struct_arg_per_call_leak_2026-12-01.md`)
-or its spec measured `me`/mut functions; the comment above `fn_has_mut_param`
-in `function_lowering.spl` still states the old meaning. It is an extraction
-slip, not a perf trade-off, so no measured win depends on it.
+sibling disables the elision" into "a mut sibling disables the copy". The
+commit, its bug-doc delta (`native_struct_arg_per_call_leak_2026-12-01.md`)
+and its spec do not mention or measure `me`/mut functions, and the comment
+above `fn_has_mut_param` in `function_lowering.spl` still states the old
+meaning, so the inversion reads as unintended. PR #13447 itself was not read.
+It did buy speed: the A/B below shows `me`/mut-sibling calls with a plain
+struct param running about 0.25 us (~75%) faster without the copy. The fix
+gives that back; the copy was the pre-inversion cost and is the seed's cost.
 
 ## Fix
 
 `site_j_keeps_struct_entry_copy_v1` early-returns only for non-struct, class
 and `mut` params; `me` receiver and strict short params still bind directly;
 the read-only-leaf elision now requires `not fn_has_mut_param`. This is the
-pre-`09760f3f95f` rule and the seed's rule for `mut` siblings. It is stricter
-than the seed for `me`/async functions (the seed's `any_mut_param` counts
-parameters only), matching the old self-hosted comment: a `me` body can store
-into `self` and an async body can suspend, so the leaf proof does not cover
-them. `rsf_param_keeps_entry_copy_v1` reads the same helper, so the
+pre-`09760f3f95f` rule. See "Seed check" below for how it compares with
+the seed. `rsf_param_keeps_entry_copy_v1` reads the same helper, so the
 returned-struct free proofs see the copy exactly where lowering makes it.
 
 Seed check: the seed builds `HirFunction.params` from `ctx.locals`
@@ -230,7 +230,14 @@ because the file is not an entry point; the time is the compile):
 ctl 546 / 483 / 343 s at 3.67-3.79 GB; fix 496 / 401 / 602 s at 3.67 GB.
 No measurable difference; the run-to-run noise is larger than any effect.
 
-Evidence: `~/.claude/handover/sub4-20261213/sj_perf/` (`summary.txt`, `extra/summary.txt`).
+Evidence: `~/.claude/handover/sub4-20261213/sj_perf/` (`summary.txt`,
+`extra/summary.txt`; bench sources in `bench/`, driver `../run_sj_perf.sh`).
+Seed parity was not timed: `seed_rel16705` was OOM-killed at the 6 GB cap
+on all four bench builds against the rebased tree
+(`sj_perf/extra/build.b_*.seed.log`), although it built the repro at 2.6 GB
+earlier the same day on the older base. The `me` read-only-leaf copy
+(`add_read`, +0.24 us/call) cannot escape or alias and is a candidate for
+elision (todo 1477).
 This evidence is for base 85021fae3fd. The branch was later rebased onto
 release `7365e0b8392`, where `returned_struct_free_v1.spl` gained
 nested-field ownership checks (3d0ce048690) in functions this fix does not
