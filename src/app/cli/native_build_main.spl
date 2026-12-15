@@ -132,7 +132,7 @@ use compiler.driver.driver_tldr_import_route_v1.{tldr_imports_enabled_v1, tldr_c
 use app.cli.native_build_hir_warmup_outcome.{mir_shard_pool_parallel_v1, native_build_mir_fork_root_plan_v1}
 use app.cli.native_build_streaming_request_owner.{native_build_streaming_surfaces}
 use compiler.driver.driver_hir_recovery.{hir_shard_recovery_can_replace, hir_shard_recovery_unclaimed_count, hir_shard_aggregate_exit, hir_shard_recovery_seal, hir_shard_reap_state_v1, hir_shard_reap_state_with_block_reason_v1, hir_shard_reap_deadline_hit_v1, hir_shard_reap_deadline_rearm_v1, hir_shard_recovery_owner_tree_progress_v1, hir_shard_recovery_failure_count, hir_shard_recovery_finished, hir_shard_recovery_block, hir_shard_recovery_blocked, hir_shard_recovery_reap_blocks_ledger_v1, hir_shard_recovery_blocked_reason_v1}
-use compiler.driver.driver_hir_recovery.{hir_shard_recovery_worker_tail_drained_v1}
+use compiler.driver.driver_hir_recovery.{hir_shard_recovery_worker_tail_drained_v1, hir_shard_recovery_release_memkill_v1}
 use compiler.driver.driver_hir_recovery.{hir_shard_recovery_close_inventory,
     hir_shard_recovery_failed_rows_v1, hir_shard_recovery_replacements_dispatchable}
 use compiler.driver.driver_build.go_to_end_trial_link_v1.{go_to_end_trial_from_inputs_v1,
@@ -1797,6 +1797,10 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
     while i < spawn_count:
         pending = pending.push(i)
         i = i + 1
+    # Rows released once after a V4 wall-budget slice retirement, across
+    # generations; a second expiry on the same row seals it CRASH
+    # (hir_shard_recovery_release_memkill_v1).
+    var slice_released_rows: [text] = []
     var generation: i64 = 0
     var failed_workers: i64 = 0
     var worker_termination = ""
@@ -2094,6 +2098,7 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
             var batch_codes: [i64] = []
             var batch_deadlines: [bool] = []
             var batch_kills: [bool] = []
+            var batch_slices: [bool] = []
 
             i = 0
             while i < pids.len():
@@ -2102,6 +2107,7 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                     if label == "hir-shard":
                         batch_hir_stopped = batch_hir_stopped.push(hir_owners[i].stopped)
                         batch_hir_reason = batch_hir_reason.push(hir_owners[i].reason)
+                        batch_slices = batch_slices.push(hir_owners[i].budget_slice_expired())
                         if not hir_owners[i].stopped:
                             worker_hir_owner_retain_failure_v1(hir_owners[i])
                             all_stopped = false
@@ -2109,6 +2115,7 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                     else:
                         batch_hir_stopped = batch_hir_stopped.push(false)
                         batch_hir_reason = batch_hir_reason.push("")
+                        batch_slices = batch_slices.push(false)
                     batch_owners = batch_owners.push(owners[i])
                     batch_indices = batch_indices.push(indices[i])
                     batch_codes = batch_codes.push(ready_codes[i])
@@ -2157,6 +2164,24 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                 val progress = hir_shard_recovery_owner_tree_progress_v1(queue_dir, owner)
                 total_claims = if progress < 0 or total_claims < 0: -1 else: total_claims + progress
                 val finished = hir_shard_recovery_finished(queue_dir, owner)
+                # V4 wall-budget slice retirement (worker_hir_budget_slice_expired_v1):
+                # the worker was still lowering, so its in-flight row goes back to the
+                # queue (once per row) and a replacement continues, instead of sealing
+                # it CRASH and failing the aggregate.
+                if label == "hir-shard" and batch_slices[b] and owner_stopped and not finished and
+                        progress > 0 and not fail_fast and not hir_shard_recovery_blocked(queue_dir):
+                    match hir_shard_recovery_release_memkill_v1(queue_dir, owner, slice_released_rows):
+                        case Some(released):
+                            for row in released: slice_released_rows = slice_released_rows.push(row)
+                            val slice_sealed = hir_shard_recovery_seal(queue_dir, owner, "TIMEOUT")
+                            eprint "[{label}] owner={owner} status=SLICE exit={code} claimed={progress} released={released.len()} sealed={slice_sealed} reason: {hir_owner_reason}"
+                            if slice_sealed >= 0:
+                                if hir_shard_recovery_unclaimed_count(queue_dir) > 0:
+                                    replacements = replacements.push(reaped_index)
+                                b = b + 1
+                                continue
+                        case None:
+                            eprint "[{label}] owner={owner} budget-slice row release failed; sealing as CRASH"
                 val blocked_now = hir_shard_recovery_blocked(queue_dir)
                 val block_reason = if blocked_now: hir_shard_recovery_blocked_reason_v1(queue_dir) else: ""
                 val state = hir_shard_reap_state_with_block_reason_v1(blocked_now, block_reason, code, finished, deadline_hit)

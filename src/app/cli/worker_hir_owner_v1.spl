@@ -52,6 +52,20 @@ pub fn worker_hir_reaped_exit_code_v1(cancelled: bool, deadline_expired: bool,
     if cancelled: return -2
     exit_code
 
+# The V4 runtime SIGTERMs a worker at its wall budget, which
+# worker_hir_remaining_budget_v1 clamps to 1 h while the parent deadline
+# runs on (3 h in the Stage 2 matrix). That retirement is a budget SLICE,
+# not a crash: the worker was still lowering, so the coordinator releases
+# its in-flight row for one retry instead of sealing it CRASH. Before this
+# every slow Stage 2 HIR worker died "status=CRASH exit=-1" at ~3600 s
+# (test_runner_build claimed=918/325, compiler_cli_build claimed=1947).
+# reason: pure classifier over V4 receipt failure fields and owner flags
+@allow(primitive_api)
+pub fn worker_hir_budget_slice_expired_v1(cancelled: bool, deadline_expired: bool,
+        execution_deadline: bool, budget_ms: i64, parent_deadline_ms: i64, now: i64) -> bool:
+    execution_deadline and not cancelled and not deadline_expired and
+        budget_ms > 0 and now > 0 and now < parent_deadline_ms
+
 # Launch wall budget for one HIR worker. The ceiling is the named V4 bound
 # (runtime_process_owned.c rejects a larger wall_budget_ns with EINVAL); a
 # worker retired at the clamped budget is reaped and sealed like any other
@@ -148,6 +162,7 @@ pub class WorkerHirOwnerV1:
     var code: i64
     var reason: text
     var budget_ms: i64
+    var _budget_slice_expired: bool
     var _stderr_emitted: bool
     var _owns_exec_pin: bool
 
@@ -184,6 +199,13 @@ pub class WorkerHirOwnerV1:
         if not self.uncertain_launch:
             self.stopped = true
             self.done = true
+
+    # True when the V4 runtime retired this worker at its clamped wall budget
+    # before the parent deadline (worker_hir_budget_slice_expired_v1).
+    # reason: owner flag read by the coordinator reap loop
+    @allow(primitive_api)
+    pub fn budget_slice_expired(self) -> bool:
+        self._budget_slice_expired
 
     pub me fn tick(cancel_requested: bool):
         self.tick_observed_v1(cancel_requested, time_now_monotonic_ms())
@@ -292,6 +314,12 @@ pub class WorkerHirOwnerV1:
                                                         receipt.packet.failure_phase != ProcessObservationFailurePhaseV4.Unknown,
                                                         receipt.packet.signal_number,
                                                         receipt.packet.exit_code)
+                                                    if worker_hir_budget_slice_expired_v1(self.cancelled,
+                                                            self.deadline_expired,
+                                                            receipt.packet.failure_reason == ProcessObservationFailureReasonV4.ExecutionDeadline,
+                                                            self.budget_ms, self.deadline_ms, now):
+                                                        self._budget_slice_expired = true
+                                                        self.reason = "HIR worker V4 wall-budget slice expired after {self.budget_ms / 1000}s before the parent deadline; in-flight row released for retry"
                                                     if not receipt.stdout.is_empty():
                                                         match bytes_to_text_checked(receipt.stdout):
                                                             case Ok(t): print(t)
@@ -370,7 +398,7 @@ fn _worker_hir_owner_start_with_pin_v1(profile: WorkerHirProfileV1, binary: text
     var owner = WorkerHirOwnerV1(executable: [executable], directory: [], reservations: [],
         deadline_ms: profile.deadline_ms, cleanup_deadline_ms: 0, cancelled: false,
         deadline_expired: false, uncertain_launch: false, done: false, stopped: false,
-        code: -1, reason: "", budget_ms: 0, _stderr_emitted: false, _owns_exec_pin: owns_exec_pin)
+        code: -1, reason: "", budget_ms: 0, _budget_slice_expired: false, _stderr_emitted: false, _owns_exec_pin: owns_exec_pin)
     if executable.closed:
         owner.reason = "HIR worker shared launch pin is closed"
         owner.close_pins()
@@ -490,7 +518,7 @@ pub fn worker_hir_owner_start_borrowed_v1(profile: WorkerHirProfileV1, binary: t
     var owner = WorkerHirOwnerV1(executable: [], directory: [], reservations: [],
         deadline_ms: profile.deadline_ms, cleanup_deadline_ms: 0, cancelled: false,
         deadline_expired: false, uncertain_launch: false, done: false, stopped: false,
-        code: -1, reason: "", budget_ms: 0, _stderr_emitted: false, _owns_exec_pin: false)
+        code: -1, reason: "", budget_ms: 0, _budget_slice_expired: false, _stderr_emitted: false, _owns_exec_pin: false)
     if _worker_hir_has_unretired_authority_v1():
         owner.reason = if shared_pin._reason != "": shared_pin._reason else: "an earlier HIR owner still lacks retirement authority"
         owner.uncertain_launch = true
@@ -547,7 +575,7 @@ pub fn worker_hir_owner_start_v1(profile: WorkerHirProfileV1, binary: text,
     var owner = WorkerHirOwnerV1(executable: [], directory: [], reservations: [],
         deadline_ms: profile.deadline_ms, cleanup_deadline_ms: 0, cancelled: false,
         deadline_expired: false, uncertain_launch: false, done: false, stopped: false,
-        code: -1, reason: "", budget_ms: 0, _stderr_emitted: false, _owns_exec_pin: true)
+        code: -1, reason: "", budget_ms: 0, _budget_slice_expired: false, _stderr_emitted: false, _owns_exec_pin: true)
     if _worker_hir_has_unretired_authority_v1():
         owner.reason = "an earlier HIR owner still lacks retirement authority"
         owner.uncertain_launch = true
