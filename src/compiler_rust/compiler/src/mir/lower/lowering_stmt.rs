@@ -3829,18 +3829,24 @@ impl<'a> MirLowerer<'a> {
                     if !ty_ok || !self.confirm_direct_wrapper_payload(reg, payload, false, plain_call)? {
                         return Ok(None);
                     }
-                    let proof = WrappedConfirmProof::PolymorphicResult(payload.ty);
+                    let proof = WrappedConfirmProof::PolymorphicResult {
+                        payload: payload.ty,
+                        requires_err_gated: false,
+                    };
                     return Ok(self.wrapped_proof_matches_slot(proof, slot_ty, allow_none).then_some(proof));
                 }
                 ("Err", [err_arg]) => {
+                    let scalar_err = super::returned_struct_free::scalar_payload(err_arg.ty);
                     let ty_ok = expr.ty == TypeId::ANY
-                        || self.wrapped_value_struct(expr.ty).is_some_and(|s| !s.is_option)
+                        || self
+                            .wrapped_value_struct(expr.ty)
+                            .is_some_and(|s| !s.is_option && (s.err_gated || scalar_err))
                         || self.is_unparameterized_builtin_wrapper(expr.ty, "Result");
                     if !ty_ok {
                         return Ok(None);
                     }
                     if let Some(shape) = self.wrapped_value_struct(slot_ty) {
-                        if shape.is_option || (!shape.err_gated && !super::returned_struct_free::scalar_payload(err_arg.ty)) {
+                        if shape.is_option || (!shape.err_gated && !scalar_err) {
                             return Ok(None);
                         }
                     }
@@ -3852,7 +3858,7 @@ impl<'a> MirLowerer<'a> {
                     if !confirmed {
                         return Ok(None);
                     }
-                    let proof = WrappedConfirmProof::PolymorphicResultErr;
+                    let proof = WrappedConfirmProof::PolymorphicResultErr { scalar_err };
                     return Ok(self.wrapped_proof_matches_slot(proof, slot_ty, allow_none).then_some(proof));
                 }
                 _ => return Ok(None),

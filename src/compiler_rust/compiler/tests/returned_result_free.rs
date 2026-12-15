@@ -1096,3 +1096,218 @@ fn neg_direct_cond_with_alias(c: bool, n: i64) -> i64:
         assert_eq!(releases(&mir, name), (0, 0), "{name} must not free wrapper or payload");
     }
 }
+
+#[test]
+fn while_and_nested_loop_local_option_result_ownership() {
+    let src = r#"
+struct Inner:
+    v: i64
+
+struct Memo:
+    length: i64
+    inner: Inner
+
+val G_MEMO = Memo(length: 5, inner: Inner(v: 9))
+var STASH_W: [Option<Memo>] = []
+
+fn make_memo(n: i64) -> Memo:
+    Memo(length: n, inner: Inner(v: n + 10))
+
+fn while_local_option_and_result_exits(n: i64) -> i64:
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < n:
+        var r: Option<Memo> = if (i % 2) == 0:
+            Option.Some(make_memo(i))
+        else:
+            Option.None()
+        var res: Result<Memo, text> = match (i % 3):
+            case 0: Ok(make_memo(i + 1))
+            case 1: Result.Ok(Memo(length: i + 2, inner: Inner(v: 4)))
+            case _: Result.Err("skip")
+        if i == 1:
+            r = Some(Memo(length: i + 5, inner: Inner(v: 3)))
+            acc = acc + r.unwrap().inner.v
+            i = i + 1
+            continue
+        if i == 3:
+            res = Result.Err("stop")
+            break
+        if i == 4:
+            return acc + (if r.is_some(): r.unwrap().length else: 0)
+        if r.is_some() and res.is_ok():
+            acc = acc + r.unwrap().inner.v + res.unwrap().inner.v
+        i = i + 1
+    acc
+
+fn while_nested_if_local_wrapped(n: i64) -> i64:
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < n:
+        var outer: Option<Memo> = None
+        if (i % 2) == 0:
+            var inner_res: Result<Memo, i64> = Ok(make_memo(i))
+            outer = Some(Memo(length: i + 1, inner: Inner(v: 2)))
+            if i == 4:
+                acc = acc + inner_res.unwrap().length + outer.unwrap().inner.v
+                break
+            acc = acc + inner_res.unwrap().inner.v
+        if outer.is_some():
+            acc = acc + outer.unwrap().length
+        i = i + 1
+    acc
+
+fn neg_while_local_escape_outer(n: i64) -> i64:
+    var outer: Option<Memo> = None
+    var i: i64 = 0
+    while i < n:
+        var r: Option<Memo> = Some(make_memo(i))
+        if i == 2:
+            outer = r
+            break
+        i = i + 1
+    if outer.is_some():
+        return outer.unwrap().length
+    0
+
+fn neg_while_local_captured(n: i64) -> i64:
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < n:
+        val r: Option<Memo> = Some(make_memo(i))
+        val f = \: r.unwrap().length
+        acc = acc + f()
+        i = i + 1
+    acc
+
+fn neg_while_local_unwrap_returned(n: i64) -> Memo:
+    var i: i64 = 0
+    while i < n:
+        val r: Result<Memo, text> = Ok(make_memo(i))
+        if i == 0:
+            return r.unwrap()
+        i = i + 1
+    G_MEMO
+
+fn neg_while_local_self_assign(n: i64) -> i64:
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < n:
+        var r: Option<Memo> = Some(make_memo(i))
+        r = r
+        acc = acc + r.unwrap().length
+        i = i + 1
+    acc
+
+fn neg_while_nested_if_pushed(n: i64) -> i64:
+    var i: i64 = 0
+    while i < n:
+        if (i % 2) == 0:
+            val r: Option<Memo> = Some(make_memo(i))
+            STASH_W.push(r)
+        i = i + 1
+    0
+
+fn neg_non_scalar_err_in_i64_result(c: bool, n: i64) -> i64:
+    val r: Result<Memo, i64> = if c:
+        Result.Err("bad")
+    else:
+        Ok(make_memo(n))
+    if r.is_ok():
+        return r.unwrap().length
+    0
+"#;
+    let hir = parse_and_lower(src);
+    let mir = lower_to_mir(&hir, None).expect("MIR lowering failed");
+
+    // `r` (reassign + continue + break + early return + fallthrough = 5 sites * 2 rt_free)
+    // + `res` (continue + reassign + break + early return + fallthrough = 5 sites * 2 rt_free)
+    // => 10 release sites, 20 guarded rt_free (including inner `Inner`).
+    assert_eq!(releases(&mir, "while_local_option_and_result_exits"), (10, 20));
+    // `outer` (None-init + reassign in `if` + break + fallthrough = 3 sites * 2 rt_free)
+    // + `inner_res` (break + then-block fallthrough = 2 sites * 2 rt_free)
+    // => 5 release sites, 10 guarded rt_free.
+    assert_eq!(releases(&mir, "while_nested_if_local_wrapped"), (5, 10));
+
+    // `outer` in `neg_while_local_escape_outer` receives `r` (a local alias, not fresh/None),
+    // so NEITHER `r` nor `outer` may be released.
+    for name in [
+        "neg_while_local_escape_outer",
+        "neg_while_local_captured",
+        "neg_while_local_unwrap_returned",
+        "neg_while_local_self_assign",
+        "neg_while_nested_if_pushed",
+        "neg_non_scalar_err_in_i64_result",
+    ] {
+        assert_eq!(releases(&mir, name), (0, 0), "{name} must not free wrapper or payload");
+    }
+
+    // Verify `MethodCall` forms of `is_some`/`is_none`/`is_ok`/`is_err` on a wrapped local
+    // are also accepted by `wrapped_read_exempt` and `wrapped_mentions_are_scalar_reads`.
+    let mut hir_mc = parse_and_lower(src);
+    let probe_fn = hir_mc
+        .functions
+        .iter_mut()
+        .find(|f| f.name == "while_nested_if_local_wrapped")
+        .expect("probe fn");
+    fn rewrite_variant_tests_to_method_calls(stmts: &mut [simple_compiler::hir::HirStmt]) {
+        use simple_compiler::hir::{DispatchMode, HirExpr, HirExprKind, HirStmt};
+        fn rewrite_expr(e: &mut HirExpr) {
+            match &mut e.kind {
+                HirExprKind::BuiltinCall { name, args } if name == "rt_is_some" && args.len() == 1 => {
+                    let recv = args.remove(0);
+                    e.kind = HirExprKind::MethodCall {
+                        receiver: Box::new(recv),
+                        method: "is_some".to_string(),
+                        args: Vec::new(),
+                        dispatch: DispatchMode::Dynamic,
+                        generic_args: Vec::new(),
+                    };
+                    return;
+                }
+                HirExprKind::If {
+                    condition,
+                    then_branch,
+                    else_branch,
+                } => {
+                    rewrite_expr(condition);
+                    rewrite_expr(then_branch);
+                    if let Some(eb) = else_branch {
+                        rewrite_expr(eb);
+                    }
+                }
+                HirExprKind::Block(inner) | HirExprKind::UnsafeBlock { statements: inner, .. } => {
+                    rewrite_variant_tests_to_method_calls(inner);
+                }
+                _ => {}
+            }
+        }
+        for s in stmts {
+            match s {
+                HirStmt::If {
+                    condition,
+                    then_block,
+                    else_block,
+                    ..
+                } => {
+                    rewrite_expr(condition);
+                    rewrite_variant_tests_to_method_calls(then_block);
+                    if let Some(eb) = else_block {
+                        rewrite_variant_tests_to_method_calls(eb);
+                    }
+                }
+                HirStmt::While { condition, body, .. } => {
+                    rewrite_expr(condition);
+                    rewrite_variant_tests_to_method_calls(body);
+                }
+                HirStmt::Let { value: Some(v), .. } => rewrite_expr(v),
+                HirStmt::Assign { value, .. } => rewrite_expr(value),
+                HirStmt::Return(Some(v)) | HirStmt::Expr(v) => rewrite_expr(v),
+                _ => {}
+            }
+        }
+    }
+    rewrite_variant_tests_to_method_calls(&mut probe_fn.body);
+    let mir_mc = lower_to_mir(&hir_mc, None).expect("MIR lowering with MethodCall is_some failed");
+    assert_eq!(releases(&mir_mc, "while_nested_if_local_wrapped"), (5, 10));
+}
