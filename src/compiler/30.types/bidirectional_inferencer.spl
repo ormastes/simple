@@ -125,7 +125,8 @@ impl TypeInferencer:
                     case Function(param_tys, ret_ty):
                         for i in 0..args.len():
                             if i < param_tys.len():
-                                self.infer_expr(args[i], BidirInferMode.Check(param_tys[i]))
+                                if not self.check_ok(args[i], param_tys[i]):
+                                    return BidirHirType.Unit
                             else:
                                 self.synthesize_expr(args[i])
                         ret_ty
@@ -134,7 +135,8 @@ impl TypeInferencer:
             case Let(_name, type_ann, value, body):
                 match type_ann:
                     case BidirOption.Some(ann):
-                        self.infer_expr(value, BidirInferMode.Check(ann))
+                        if not self.check_ok(value, ann):
+                            return BidirHirType.Unit
                         self.synthesize_expr(body)
                     case BidirOption.None_:
                         self.synthesize_expr(value)
@@ -160,13 +162,16 @@ impl TypeInferencer:
                 else:
                     val first_ty = self.synthesize_expr(elems[0])
                     for i in 1..elems.len():
-                        self.infer_expr(elems[i], BidirInferMode.Check(first_ty))
+                        if not self.check_ok(elems[i], first_ty):
+                            return BidirHirType.Unit
                     BidirHirType.Array(elem: first_ty)
 
             case If(cond, then_expr, else_expr):
-                self.infer_expr(cond, BidirInferMode.Check(BidirHirType.Bool))
+                if not self.check_ok(cond, BidirHirType.Bool):
+                    return BidirHirType.Unit
                 val then_ty = self.synthesize_expr(then_expr)
-                self.infer_expr(else_expr, BidirInferMode.Check(then_ty))
+                if not self.check_ok(else_expr, then_ty):
+                    return BidirHirType.Unit
                 then_ty
 
     # ========================================================================
@@ -185,7 +190,8 @@ impl TypeInferencer:
                     case Function(param_tys, ret_ty):
                         if params.len() != param_tys.len():
                             return BidirHirType.Unit
-                        self.infer_expr(body, BidirInferMode.Check(ret_ty))
+                        if not self.check_ok(body, ret_ty):
+                            return BidirHirType.Unit
                         expected
                     case _:
                         self.synthesize_and_subsume(expr, expected)
@@ -193,7 +199,8 @@ impl TypeInferencer:
             case Let(_name, type_ann, value, body):
                 match type_ann:
                     case BidirOption.Some(ann):
-                        self.infer_expr(value, BidirInferMode.Check(ann))
+                        if not self.check_ok(value, ann):
+                            return BidirHirType.Unit
                     case BidirOption.None_:
                         self.synthesize_expr(value)
                 self.infer_expr(body, BidirInferMode.Check(expected))
@@ -207,7 +214,8 @@ impl TypeInferencer:
                         if elems.len() != expected_elems.len():
                             return BidirHirType.Unit
                         for i in 0..elems.len():
-                            self.infer_expr(elems[i], BidirInferMode.Check(expected_elems[i]))
+                            if not self.check_ok(elems[i], expected_elems[i]):
+                                return BidirHirType.Unit
                         expected
                     case _:
                         self.synthesize_and_subsume(expr, expected)
@@ -216,19 +224,38 @@ impl TypeInferencer:
                 match expected:
                     case Array(elem_ty):
                         for elem in elems:
-                            self.infer_expr(elem, BidirInferMode.Check(elem_ty))
+                            if not self.check_ok(elem, elem_ty):
+                                return BidirHirType.Unit
                         expected
                     case _:
                         self.synthesize_and_subsume(expr, expected)
 
             case If(cond, then_expr, else_expr):
-                self.infer_expr(cond, BidirInferMode.Check(BidirHirType.Bool))
-                self.infer_expr(then_expr, BidirInferMode.Check(expected))
-                self.infer_expr(else_expr, BidirInferMode.Check(expected))
+                if not self.check_ok(cond, BidirHirType.Bool):
+                    return BidirHirType.Unit
+                if not self.check_ok(then_expr, expected):
+                    return BidirHirType.Unit
+                if not self.check_ok(else_expr, expected):
+                    return BidirHirType.Unit
                 expected
 
             case _:
                 self.synthesize_and_subsume(expr, expected)
+
+    me check_ok(expr: BidirHirExpr, expected: BidirHirType) -> bool:
+        """
+        Run a nested Check-mode sub-check and report whether it succeeded.
+
+        Failure is signalled by the unit type (); a () result only counts as
+        failure when the expected type is not () itself.
+        """
+        val result = self.check_expr(expr, expected)
+        match result:
+            case Unit:
+                match expected:
+                    case Unit: true
+                    case _: false
+            case _: true
 
     # ========================================================================
     # Subsumption (Unification)
