@@ -1671,6 +1671,18 @@ impl<'a> MirLowerer<'a> {
                             store_val
                         };
 
+                        // `w = v` to a `mut` / `me`-receiver value-struct
+                        // parameter: overwrite the caller's storage in place.
+                        // Bug: doc/08_tracking/bug/free_me_receiver_reassignment_propagates_2026-12-15.md
+                        if let HirExprKind::Local(local_idx) = &target.kind {
+                            if self.lambda_frames.is_empty()
+                                && self.aliased_struct_params.contains(local_idx)
+                                && !self.array_move_sites.replaced_snapshots.contains_key(local_idx)
+                                && self.overwrite_aliased_struct_param(*local_idx, target.ty, store_val)?
+                            {
+                                return Ok(());
+                            }
+                        }
                         let store_val = match &target.kind {
                             HirExprKind::Local(local_idx) => self.own_fresh_text_write(*local_idx, value, store_val)?,
                             _ => store_val,

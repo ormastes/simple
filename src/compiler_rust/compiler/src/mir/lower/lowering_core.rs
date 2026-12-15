@@ -506,6 +506,14 @@ pub struct MirLowerer<'a> {
     /// address -> parameter) and those whose lowering emitted the copy.
     pub(super) param_copy_binds: HashMap<usize, usize>,
     pub(super) param_copy_binds_ok: HashSet<usize>,
+    /// Parameters of the function being lowered that ALIAS the caller's
+    /// value-struct storage: a `mut` parameter or a `me` receiver of a declared
+    /// value-type struct (site J makes no entry copy for them). A whole-local
+    /// assignment `w = v` to one of them overwrites that storage in place
+    /// (`overwrite_aliased_struct_param`) instead of rebinding the slot, so the
+    /// reassignment reaches the caller like the interpreter's write-back.
+    /// Bug: doc/08_tracking/bug/free_me_receiver_reassignment_propagates_2026-12-15.md
+    pub(super) aliased_struct_params: HashSet<usize>,
     /// Site-G `Let` statements (`HirStmt` address) whose value-struct place
     /// read skips `AggregateCopy` because the binding is only read through
     /// scalar field chains, never mutated or handed out, and its source
@@ -759,6 +767,7 @@ impl<'a> MirLowerer<'a> {
             param_copy_lend_bad: HashSet::new(),
             param_copy_binds: HashMap::new(),
             param_copy_binds_ok: HashSet::new(),
+            aliased_struct_params: HashSet::new(),
             struct_copy_elided_lets: HashSet::new(),
             stored_array_copies: HashSet::new(),
             struct_return_releases: Default::default(),
@@ -875,6 +884,7 @@ impl<'a> MirLowerer<'a> {
             param_copy_lend_bad: HashSet::new(),
             param_copy_binds: HashMap::new(),
             param_copy_binds_ok: HashSet::new(),
+            aliased_struct_params: HashSet::new(),
             struct_copy_elided_lets: HashSet::new(),
             stored_array_copies: HashSet::new(),
             struct_return_releases: Default::default(),
@@ -1769,6 +1779,58 @@ impl<'a> MirLowerer<'a> {
             });
         })?;
         Ok(Some((vreg, copied)))
+    }
+
+    /// `w = v` where `w` is an aliased value-struct parameter
+    /// (`aliased_struct_params`): copy every field of `value` into the
+    /// caller's storage `w` points at, leaving the slot bound to it. `value`
+    /// is fully evaluated (and, for a place, already snapshotted by
+    /// `copy_if_value_type`), so `w = T(n: w.n + 1, ..)` and `w = other` read
+    /// before anything is written and never alias `other`.
+    pub(super) fn overwrite_aliased_struct_param(
+        &mut self,
+        local_idx: usize,
+        ty: TypeId,
+        value: VReg,
+    ) -> MirLowerResult<bool> {
+        let Some(registry) = self.type_registry else {
+            return Ok(false);
+        };
+        let Some(name) = registry.get_type_name(ty).map(str::to_owned) else {
+            return Ok(false);
+        };
+        let Some(crate::hir::HirType::Struct { fields, .. }) = registry.get(ty) else {
+            return Ok(false);
+        };
+        let field_types: Vec<TypeId> = fields.iter().map(|(_, fty)| *fty).collect();
+        if field_types.is_empty() {
+            return Ok(false);
+        }
+        let storage = self.lower_local_expr(local_idx, ty)?;
+        self.with_func(|func, current_block| {
+            for (i, field_type) in field_types.iter().enumerate() {
+                let byte_offset = (i as u32) * 8;
+                let field = func.new_vreg();
+                let block = func.block_mut(current_block).unwrap();
+                block.instructions.push(MirInst::FieldGet {
+                    dest: field,
+                    object: value,
+                    owner_name: Some(name.clone()),
+                    owner_has_vtable: None,
+                    byte_offset,
+                    field_type: *field_type,
+                });
+                block.instructions.push(MirInst::FieldSet {
+                    object: storage,
+                    owner_name: Some(name.clone()),
+                    owner_has_vtable: None,
+                    byte_offset,
+                    field_type: *field_type,
+                    value: field,
+                });
+            }
+        })?;
+        Ok(true)
     }
 
     /// Site J at the CALL site, for a generic parameter.
@@ -4446,6 +4508,13 @@ impl<'a> MirLowerer<'a> {
         self.param_copy_lend_bad.clear();
         self.param_copy_binds.clear();
         self.param_copy_binds_ok.clear();
+        self.aliased_struct_params = func
+            .params
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.is_mutable() && self.copies_as_value_struct(p.ty))
+            .map(|(i, _)| i)
+            .collect();
         self.struct_copy_elided_lets = self.plan_struct_copy_elided_lets(&func.body);
         for (i, param) in func.params.iter().enumerate() {
             if self.site_j_keeps_entry_copy(func, i) {

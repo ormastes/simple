@@ -1,0 +1,44 @@
+# ObjectProvider cache count and size cap through the read path.
+# get_module_bytes / get_object cache through `me cache_smf` / `me cache_object`;
+# they must be `me` themselves, or the count bump stays in a value copy of
+# the provider and the size cap never fires (a plain `fn` receiver is a value
+# copy: doc/08_tracking/bug/seed_plain_fn_receiver_hop_propagates_to_caller_2026-12-15.md).
+use std.spec.{describe, it, expect}
+use std.io_runtime.{dir_create_all, file_write}
+use compiler.loader.object_provider.{ObjectProvider, ObjectProviderConfig}
+
+fn cap_provider_v1() -> ObjectProvider:
+    ObjectProvider.new(ObjectProviderConfig(
+        search_paths: [],
+        libraries: [],
+        enable_cache: true,
+        verbose: false,
+        prefer_backend: None
+    ))
+
+fn cap_fixture_v1(name: text) -> text:
+    val dir = "build/test_tmp/object_provider_cache_cap"
+    dir_create_all(dir)
+    val path = "{dir}/{name}.smf"
+    file_write(path, "smf-{name}")
+    path
+
+describe "Object provider cache count through the read path":
+    it "counts a module read by get_module_bytes":
+        var provider = cap_provider_v1()
+        val first = provider.get_module_bytes(cap_fixture_v1("a"))
+        expect(first.is_ok()).to_equal(true)
+        expect(provider.smf_cache_count).to_equal(1)
+        val again = provider.get_module_bytes(cap_fixture_v1("a"))
+        expect(again.is_ok()).to_equal(true)
+        expect(provider.smf_cache_count).to_equal(1)
+
+    it "resets the SMF cache when the size cap is reached":
+        var provider = cap_provider_v1()
+        provider.obj_taker.config.max_cache_size = 2
+        provider.get_module_bytes(cap_fixture_v1("c1"))
+        provider.get_module_bytes(cap_fixture_v1("c2"))
+        expect(provider.smf_cache_count).to_equal(2)
+        provider.get_module_bytes(cap_fixture_v1("c3"))
+        expect(provider.smf_cache_count).to_equal(1)
+        expect(provider.smf_cache.len()).to_equal(1)
