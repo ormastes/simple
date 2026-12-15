@@ -1,0 +1,416 @@
+# Tier-4 Direct-Present Vulkan Browser Lane (REQ-SBVP-025)
+#
+# Owns:
+#   - `G2` runtime execution-mode counter (`aot_native` vs `jit` vs `interpreter_demotion`).
+#   - Scrolled DrawIR -> Engine2D Vulkan device-resident direct-present lane using
+#     `finalize_compute_frame_no_readback()` (zero routine readback on smoothness path).
+#   - Multi-frame 60 Hz pacing benchmark with ONE reused Engine2D owner across scrolled
+#     frames + separate out-of-band diagnostic canary frame (`135` FNV-1a tile signatures,
+#     `<= 1080` bytes) + composited animation track promotion.
+
+use std.io_runtime.{env_get, file_exists, time_now_unix_micros}
+use std.nogc_sync_mut.io.process_ops.{process_runtime_is_aot_native_v1}
+use std.common.web.browser_renderer_protocol.{browser_text_input_overlay_empty}
+use std.common.ui.draw_ir.{DrawIrComposition}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
+    simple_web_layout_render_html_draw_ir_result_with_overlay_at_scroll_time
+}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{
+    engine2d_draw_ir_adv_composition_owner_device_resident_with_images
+}
+use app.browser.browser_types.{BrowserFlag}
+use app.browser.render_lane.{
+    BROWSER_GPU_TIER_SOFTWARE, BROWSER_GPU_TIER_GPU_DIRECT,
+    browser_vulkan_is_hardware_device_name, browser_classify_vulkan_tier,
+    browser_render_html_vulkan_gpu_paint_at_scroll
+}
+use app.browser_qual.corpus_cas_v1.{compute_tile_signatures_135_v1, tile_signature_byte_budget_v1}
+use app.browser_qual.composited_motion_oracle_v1.{
+    CompositedLayerCandidateV1, promote_composited_tracks_v1
+}
+
+pub val BROWSER_DIRECT_PRESENT_SCHEMA_V1: text = "simple.browser-vulkan-direct-present/v1"
+pub val BROWSER_EXECUTION_MODE_ENV: text = "SIMPLE_BROWSER_EXECUTION_MODE"
+
+@allow(primitive_api)  # reason: G2 execution-mode counter report exposes primitive status flags and counts
+pub struct BrowserExecutionModeReport:
+    mode: text
+    self_hosted_binary_present: bool
+    interpreter_demoted: bool
+    demotion_count: i64
+    qualifies_for_production_perf: bool
+    sdn: text
+
+@allow(primitive_api)  # reason: Direct-present frame receipt exposes Vulkan device identities, byte counts, and timings
+pub struct BrowserDirectPresentFrameReceipt:
+    ok: bool
+    backend: text
+    tier: text
+    device_name: text
+    present_mode: text
+    scroll_y: i32
+    draw_ir_commands: i64
+    no_readback: bool
+    readback_bytes: i64
+    device_to_present_bytes: i64
+    device_submit_count: i64
+    device_fence_count: i64
+    device_finalize_count: i64
+    device_identity: i64
+    frame_time_us: i64
+    reason: text
+
+@allow(primitive_api)  # reason: Direct-present pacing summary exposes microsecond percentiles, byte budgets, and track counts
+pub struct BrowserDirectPresentPacingSummary:
+    ok: bool
+    schema: text
+    tier: text
+    device_name: text
+    frame_count: i64
+    completed_frames: i64
+    routine_readback_frames: i64
+    total_smoothness_readback_bytes: i64
+    device_finalize_count: i64
+    p50_frame_us: i64
+    p95_frame_us: i64
+    max_frame_us: i64
+    canary_readback_ok: bool
+    canary_backend: text
+    canary_tile_sig_count: i64
+    canary_tile_sig_bytes: i64
+    promoted_track_count: i64
+    reason: text
+    sdn: text
+
+@allow(primitive_api)  # reason: G2 execution-mode detector maps hint/env/runtime to BrowserExecutionModeReport
+pub fn browser_detect_execution_mode(explicit_mode_hint: text) -> BrowserExecutionModeReport:
+    """Detect runtime execution mode and flag any interpreter demotion (G2)."""
+    val binary_present = file_exists("bin/simple") or file_exists("bin/release/simple")
+    val trimmed_hint = explicit_mode_hint.trim().lower()
+    val env_hint = env_get(BROWSER_EXECUTION_MODE_ENV).trim().lower()
+    val raw_hint = if trimmed_hint != "":
+        trimmed_hint
+    elif env_hint != "":
+        env_hint
+    elif process_runtime_is_aot_native_v1():
+        "aot_native"
+    else:
+        "interpreter"
+
+    val normalized_mode = if raw_hint == "aot_native" or raw_hint == "native" or raw_hint == "aot":
+        "aot_native"
+    elif raw_hint == "jit":
+        "jit"
+    else:
+        "interpreter_demotion"
+
+    val demoted = normalized_mode == "interpreter_demotion"
+    val demotion_count: i64 = if demoted: 1 else: 0
+    val qualifies = not demoted
+    val sdn = "schema: \"simple.browser-execution-mode/v1\"\nmode: \"{normalized_mode}\"\nself_hosted_binary_present: {binary_present}\ninterpreter_demoted: {demoted}\ndemotion_count: {demotion_count}\nqualifies_for_production_perf: {qualifies}\n"
+
+    BrowserExecutionModeReport(
+        mode: normalized_mode, self_hosted_binary_present: binary_present,
+        interpreter_demoted: demoted, demotion_count: demotion_count,
+        qualifies_for_production_perf: qualifies, sdn: sdn
+    )
+
+fn _count_draw_ir_commands(composition: DrawIrComposition) -> i64:
+    var total: i64 = 0
+    for batch in composition.batches:
+        total = total + batch.commands.len().to_i64()
+    total
+
+fn _elapsed_us_since(start_us: i64) -> i64:
+    val diff = time_now_unix_micros() - start_us
+    if diff < 0: 0 else: diff
+
+fn _failed_frame_receipt(
+    tier: text, device_name: text, scroll_y: i32,
+    draw_ir_commands: i64, start_us: i64, reason: text
+) -> BrowserDirectPresentFrameReceipt:
+    BrowserDirectPresentFrameReceipt(
+        ok: false, backend: "software", tier: tier, device_name: device_name,
+        present_mode: "none", scroll_y: scroll_y, draw_ir_commands: draw_ir_commands,
+        no_readback: false, readback_bytes: 0, device_to_present_bytes: 0,
+        device_submit_count: 0, device_fence_count: 0, device_finalize_count: 0,
+        device_identity: 0, frame_time_us: _elapsed_us_since(start_us), reason: reason
+    )
+
+@allow(primitive_api)  # reason: Direct-present single-frame entry mirrors scrolled HTML/viewport/device primitive API
+pub fn browser_render_html_vulkan_direct_present_at_scroll(
+    html: text, width: i32, height: i32, scroll_y: i32, device_name: text
+) -> BrowserDirectPresentFrameReceipt:
+    """Render `html` at `scroll_y` via DrawIR + Engine2D Vulkan without host readback."""
+    val start_us = time_now_unix_micros()
+    if browser_vulkan_is_hardware_device_name(device_name) == BrowserFlag.Off:
+        return _failed_frame_receipt(
+            BROWSER_GPU_TIER_SOFTWARE, device_name, scroll_y, 0, start_us,
+            "software or empty vulkan device: {device_name}"
+        )
+    if width <= 0 or height <= 0:
+        return _failed_frame_receipt(
+            BROWSER_GPU_TIER_SOFTWARE, device_name, scroll_y, 0, start_us,
+            "invalid viewport extent: {width}x{height}"
+        )
+
+    val draw_ir = simple_web_layout_render_html_draw_ir_result_with_overlay_at_scroll_time(
+        html, width, height, 0, scroll_y, browser_text_input_overlay_empty()
+    )
+    val cmd_count = _count_draw_ir_commands(draw_ir.composition)
+
+    var eng = match Engine2D.create_requested_backend(width, height, "vulkan"):
+        Ok(created): created
+        Err(err):
+            return _failed_frame_receipt(
+                BROWSER_GPU_TIER_SOFTWARE, device_name, scroll_y, cmd_count, start_us,
+                "vulkan backend unavailable: {err}"
+            )
+
+    eng.clear(0u32)
+    val owned = engine2d_draw_ir_adv_composition_owner_device_resident_with_images(
+        eng, draw_ir.composition, []
+    )
+    eng = owned.engine
+    val rendered = owned.result
+    val finalized = eng.finalize_compute_frame_no_readback()
+    val receipt_opt = eng.latest_vulkan_frame_receipt()
+    val rb_bytes = eng.vulkan_present_readback_bytes()
+    val finalize_count = eng.vulkan_device_finalize_no_readback_count()
+    val eng_backend = eng.backend_name()
+    val font_poisoned = eng.vulkan_font_poisoned()
+    eng.shutdown()
+
+    val r = match receipt_opt:
+        Some(v): v
+        None:
+            return _failed_frame_receipt(
+                BROWSER_GPU_TIER_SOFTWARE, device_name, scroll_y, cmd_count, start_us,
+                "missing vulkan frame receipt after finalize"
+            )
+
+    val no_rb = r.no_readback and r.readback_bytes == 0 and rb_bytes == 0
+    val paint_ok = (
+        eng_backend == "vulkan" and not font_poisoned and finalized and
+        not rendered.fallback_required and
+        rendered.skipped_command_count == rendered.occluded_command_count and
+        r.present_mode == "device-retained" and r.completion_known and
+        not r.cpu_fallback_used and r.backend_handle > 0 and
+        r.device_identity > 0 and finalize_count > 0
+    )
+    val paint_flag = if paint_ok: BrowserFlag.On else: BrowserFlag.Off
+    val present_flag = if eng_backend == "vulkan" and finalized and r.device_identity > 0:
+        BrowserFlag.On
+    else:
+        BrowserFlag.Off
+    val rb_flag = if no_rb: BrowserFlag.Off else: BrowserFlag.On
+    val tier = browser_classify_vulkan_tier(paint_flag, present_flag, rb_flag, device_name)
+    val ok = tier == BROWSER_GPU_TIER_GPU_DIRECT
+
+    val reason = if ok: ""
+    elif not no_rb: "unexpected readback during direct-present (readback_bytes={rb_bytes})"
+    elif rendered.fallback_required:
+        if rendered.fallback_reason != "": rendered.fallback_reason else: "draw_ir fallback required"
+    elif font_poisoned: "vulkan font state poisoned"
+    elif not finalized: "finalize_compute_frame_no_readback failed"
+    else: "direct-present provenance incomplete (backend={eng_backend}, mode={r.present_mode})"
+
+    BrowserDirectPresentFrameReceipt(
+        ok: ok, backend: if ok: "vulkan" else: "software", tier: tier,
+        device_name: device_name, present_mode: r.present_mode, scroll_y: scroll_y,
+        draw_ir_commands: cmd_count, no_readback: no_rb, readback_bytes: rb_bytes,
+        device_to_present_bytes: r.device_to_present_bytes,
+        device_submit_count: r.device_submit_count,
+        device_fence_count: r.device_fence_count,
+        device_finalize_count: finalize_count, device_identity: r.device_identity,
+        frame_time_us: _elapsed_us_since(start_us), reason: reason
+    )
+
+fn _sort_i64(values: [i64]) -> [i64]:
+    var out: [i64] = []
+    for v in values:
+        out.push(v)
+    val n = out.len()
+    var i = 1
+    while i < n:
+        val key = out[i]
+        var j = i - 1
+        while j >= 0 and out[j] > key:
+            out[j + 1] = out[j]
+            j = j - 1
+        out[j + 1] = key
+        i = i + 1
+    out
+
+fn _percentile_sorted(sorted: [i64], pct: i64) -> i64:
+    val n = sorted.len()
+    if n == 0:
+        return 0
+    var idx = if pct >= 95 and n > 1: ((n - 1) * pct + 99) / 100 else: ((n - 1) * pct) / 100
+    if idx < 0: idx = 0
+    if idx >= n: idx = n - 1
+    sorted[idx]
+
+fn _format_direct_present_sdn(
+    ok: bool, tier: text, device_name: text, frame_count: i64, completed_frames: i64,
+    routine_rb: i64, total_rb_bytes: i64, finalize_count: i64,
+    p50_us: i64, p95_us: i64, max_us: i64,
+    canary_ok: bool, canary_backend: text, sig_count: i64, sig_bytes: i64,
+    promoted_count: i64, reason: text
+) -> text:
+    "schema: \"{BROWSER_DIRECT_PRESENT_SCHEMA_V1}\"\nok: {ok}\ntier: \"{tier}\"\ndevice_name: \"{device_name}\"\nframe_count: {frame_count}\ncompleted_frames: {completed_frames}\nroutine_readback_frames: {routine_rb}\ntotal_smoothness_readback_bytes: {total_rb_bytes}\ndevice_finalize_count: {finalize_count}\np50_frame_us: {p50_us}\np95_frame_us: {p95_us}\nmax_frame_us: {max_us}\ncanary_readback_ok: {canary_ok}\ncanary_backend: \"{canary_backend}\"\ncanary_tile_sig_count: {sig_count}\ncanary_tile_sig_bytes: {sig_bytes}\npromoted_track_count: {promoted_count}\nreason: \"{reason}\"\n"
+
+fn _failed_pacing_summary(
+    device_name: text, frame_count: i64, promoted_count: i64, reason: text
+) -> BrowserDirectPresentPacingSummary:
+    val sdn = _format_direct_present_sdn(
+        false, BROWSER_GPU_TIER_SOFTWARE, device_name, frame_count, 0, 0, 0, 0,
+        0, 0, 0, false, "software", 0, 0, promoted_count, reason
+    )
+    BrowserDirectPresentPacingSummary(
+        ok: false, schema: BROWSER_DIRECT_PRESENT_SCHEMA_V1,
+        tier: BROWSER_GPU_TIER_SOFTWARE, device_name: device_name,
+        frame_count: frame_count, completed_frames: 0, routine_readback_frames: 0,
+        total_smoothness_readback_bytes: 0, device_finalize_count: 0,
+        p50_frame_us: 0, p95_frame_us: 0, max_frame_us: 0,
+        canary_readback_ok: false, canary_backend: "software",
+        canary_tile_sig_count: 0, canary_tile_sig_bytes: 0,
+        promoted_track_count: promoted_count, reason: reason, sdn: sdn
+    )
+
+@allow(primitive_api)  # reason: Multi-frame pacing + canary benchmark entry takes HTML, viewport, frame count, and device name
+pub fn browser_benchmark_direct_present_pacing_with_canary(
+    html: text, width: i32, height: i32, frame_count: i64,
+    device_name: text, candidates: [CompositedLayerCandidateV1]
+) -> BrowserDirectPresentPacingSummary:
+    """Benchmark `frame_count` scrolled device-resident Vulkan frames on ONE reused
+    Engine2D owner with zero routine readback, then run 1 separate out-of-band
+    canary readback + 135-tile FNV-1a signature pack + composited track promotion."""
+    val promoted = promote_composited_tracks_v1(candidates)
+    val promoted_count = promoted.node_ids.len().to_i64()
+
+    if browser_vulkan_is_hardware_device_name(device_name) == BrowserFlag.Off:
+        return _failed_pacing_summary(
+            device_name, frame_count, promoted_count,
+            "software or empty vulkan device: {device_name}"
+        )
+    if width <= 0 or height <= 0 or frame_count <= 0:
+        return _failed_pacing_summary(
+            device_name, frame_count, promoted_count,
+            "invalid viewport or frame_count ({width}x{height}, frames={frame_count})"
+        )
+
+    var eng = match Engine2D.create_requested_backend(width, height, "vulkan"):
+        Ok(created): created
+        Err(err):
+            return _failed_pacing_summary(
+                device_name, frame_count, promoted_count,
+                "vulkan backend unavailable: {err}"
+            )
+
+    var frame_times_us: [i64] = []
+    var completed_frames: i64 = 0
+    var routine_rb_frames: i64 = 0
+    var total_rb_bytes: i64 = 0
+    var first_err = ""
+
+    var i: i64 = 0
+    while i < frame_count:
+        val scroll_y = (i * 8).to_i32()
+        val frame_t0 = time_now_unix_micros()
+        val draw_ir = simple_web_layout_render_html_draw_ir_result_with_overlay_at_scroll_time(
+            html, width, height, 0, scroll_y, browser_text_input_overlay_empty()
+        )
+        eng.clear(0u32)
+        val owned = engine2d_draw_ir_adv_composition_owner_device_resident_with_images(
+            eng, draw_ir.composition, []
+        )
+        eng = owned.engine
+        val finalized = eng.finalize_compute_frame_no_readback()
+        frame_times_us.push(_elapsed_us_since(frame_t0))
+
+        val rb_bytes = eng.vulkan_present_readback_bytes()
+        total_rb_bytes = total_rb_bytes + rb_bytes
+        val rendered = owned.result
+        match eng.latest_vulkan_frame_receipt():
+            Some(r):
+                val no_rb = r.no_readback and r.readback_bytes == 0 and rb_bytes == 0
+                if not no_rb:
+                    routine_rb_frames = routine_rb_frames + 1
+                val frame_ok = (
+                    finalized and no_rb and not rendered.fallback_required and
+                    rendered.skipped_command_count == rendered.occluded_command_count and
+                    r.present_mode == "device-retained" and r.completion_known and
+                    not r.cpu_fallback_used and r.backend_handle > 0 and r.device_identity > 0
+                )
+                if frame_ok:
+                    completed_frames = completed_frames + 1
+                elif first_err == "":
+                    first_err = "frame {i} failed direct-present provenance"
+            None:
+                routine_rb_frames = routine_rb_frames + 1
+                if first_err == "":
+                    first_err = "missing vulkan receipt on frame {i}"
+        i = i + 1
+
+    val finalize_count = eng.vulkan_device_finalize_no_readback_count()
+    val eng_backend = eng.backend_name()
+    val font_poisoned = eng.vulkan_font_poisoned()
+    eng.shutdown()
+
+    val sorted = _sort_i64(frame_times_us)
+    val p50_us = _percentile_sorted(sorted, 50)
+    val p95_us = _percentile_sorted(sorted, 95)
+    val max_us = if sorted.len() > 0: sorted[sorted.len() - 1] else: 0
+
+    # Separate out-of-band diagnostic canary frame (never on the smoothness path).
+    val canary_frame = browser_render_html_vulkan_gpu_paint_at_scroll(html, width, height, 0)
+    val expected_px = (width * height).to_i64()
+    val canary_ok = canary_frame.backend == "vulkan" and canary_frame.pixels.len().to_i64() == expected_px
+    val tile_sigs = if canary_ok:
+        compute_tile_signatures_135_v1(canary_frame.pixels, width, height)
+    else:
+        []
+    val tile_sig_count = tile_sigs.len().to_i64()
+    val tile_sig_bytes = tile_signature_byte_budget_v1(tile_sigs).value
+
+    val smoothness_ok = (
+        eng_backend == "vulkan" and not font_poisoned and
+        completed_frames == frame_count and routine_rb_frames == 0 and
+        total_rb_bytes == 0 and finalize_count >= frame_count
+    )
+    val tier = browser_classify_vulkan_tier(
+        if smoothness_ok: BrowserFlag.On else: BrowserFlag.Off,
+        if eng_backend == "vulkan" and completed_frames > 0: BrowserFlag.On else: BrowserFlag.Off,
+        if routine_rb_frames > 0: BrowserFlag.On else: BrowserFlag.Off,
+        device_name
+    )
+    val overall_ok = (
+        smoothness_ok and tier == BROWSER_GPU_TIER_GPU_DIRECT and
+        canary_ok and tile_sig_count == 135 and tile_sig_bytes == 1080
+    )
+    val reason = if overall_ok: ""
+    elif first_err != "": first_err
+    elif not canary_ok:
+        if canary_frame.reason != "": canary_frame.reason else: "canary readback failed"
+    else:
+        "direct-present pacing gate failed (completed={completed_frames}/{frame_count}, sigs={tile_sig_count})"
+
+    val sdn = _format_direct_present_sdn(
+        overall_ok, tier, device_name, frame_count, completed_frames,
+        routine_rb_frames, total_rb_bytes, finalize_count,
+        p50_us, p95_us, max_us, canary_ok, canary_frame.backend,
+        tile_sig_count, tile_sig_bytes, promoted_count, reason
+    )
+
+    BrowserDirectPresentPacingSummary(
+        ok: overall_ok, schema: BROWSER_DIRECT_PRESENT_SCHEMA_V1, tier: tier,
+        device_name: device_name, frame_count: frame_count,
+        completed_frames: completed_frames, routine_readback_frames: routine_rb_frames,
+        total_smoothness_readback_bytes: total_rb_bytes, device_finalize_count: finalize_count,
+        p50_frame_us: p50_us, p95_frame_us: p95_us, max_frame_us: max_us,
+        canary_readback_ok: canary_ok, canary_backend: canary_frame.backend,
+        canary_tile_sig_count: tile_sig_count, canary_tile_sig_bytes: tile_sig_bytes,
+        promoted_track_count: promoted_count, reason: reason, sdn: sdn
+    )

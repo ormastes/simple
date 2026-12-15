@@ -1,7 +1,7 @@
 # Simple Browser Wave 7 Aqua Capsules, Physical Vulkan + Chrome Parity & WPT/ECMA/15-Country Qual — Scenario Manual
 
 **Status:** `AUTHORED` (manual mirror of [simple_browser_physical_vulkan_chrome_wpt_qual_spec.spl](../../../../../test/03_system/app/browser/feature/simple_browser_physical_vulkan_chrome_wpt_qual_spec.spl))
-**Source SHA-256:** `a4095999565774f231d58e78476a6009f070ecf5c4081ea0cc207ac14187f69a`
+**Source SHA-256:** `71107dc46481419a49fb62276e7d182b2d21a0614f857d565a84c81acbe1b442`
 **Requirements Covered:** `REQ-SBVP-021`, `REQ-SBVP-022`, `REQ-SBVP-023`, `REQ-SBVP-024`
 **Screenshots:** [browser_aqua_light_rendered.png](../../../image/03_system/app/browser/feature/simple_browser_final_visual_and_backlog_qual_spec/browser_aqua_light_rendered.png) · [browser_aqua_dark_rendered.png](../../../image/03_system/app/browser/feature/simple_browser_final_visual_and_backlog_qual_spec/browser_aqua_dark_rendered.png) · [browser_liquid_light_rendered.png](../../../image/03_system/app/browser/feature/simple_browser_final_visual_and_backlog_qual_spec/browser_liquid_light_rendered.png) · [browser_liquid_dark_rendered.png](../../../image/03_system/app/browser/feature/simple_browser_final_visual_and_backlog_qual_spec/browser_liquid_dark_rendered.png) · [browser_studio_icons_ladder.png](../../../image/03_system/app/browser/feature/simple_browser_final_visual_and_backlog_qual_spec/browser_studio_icons_ladder.png) · [browser_liquid_dark_vulkan_rendered.png](../../../image/03_system/app/browser/feature/simple_browser_final_visual_and_backlog_qual_spec/browser_liquid_dark_vulkan_rendered.png) · [browser_vulkan_cpu_chrome_compare.png](../../../image/03_system/app/browser/feature/simple_browser_final_visual_and_backlog_qual_spec/browser_vulkan_cpu_chrome_compare.png)
 **Research, Plan, Architecture & Design:** [simple_browser_vulkan_pure_ui_production.md](../../../../01_research/local/simple_browser_vulkan_pure_ui_production.md) · [simple_browser_vulkan_pure_ui_production.md](../../../../03_plan/sys_test/simple_browser_vulkan_pure_ui_production.md) · [simple_browser_vulkan_pure_ui_production.md](../../../../04_architecture/simple_browser_vulkan_pure_ui_production.md) · [simple_browser_vulkan_pure_ui_production.md](../../../../05_design/simple_browser_vulkan_pure_ui_production.md)
@@ -28,19 +28,19 @@ Covers requirements `REQ-SBVP-021` through `REQ-SBVP-024` alongside [simple_web_
 1. Run `SIMPLE_LIB=src bin/simple test test/03_system/app/browser/feature/simple_browser_physical_vulkan_chrome_wpt_qual_spec.spl --mode=interpreter`.
 2. Confirm `studio_draw_window_capsules` renders geometric `─ □ ×` satin capsules on `aqua_light` with zero traffic-light pixels and validates all 7 PNG headers (`verify_w7_aqua_capsules_and_seven_pngs()`).
 3. Run live physical `NVIDIA GB10` Vulkan `device_readback` paired with headless Chrome, `BrowserShellSession` (`bytes_readback == 256000`), and `agent_steps_runner` `--render=vulkan` (`verify_w7_physical_vulkan_and_chrome()`).
-4. Execute the 8 pinned WPT cases (`Worker` honestly reported as `unsupported`) and 8 ECMA/event-loop/IME cases (`verify_w7_wpt_and_ecma_suites()`).
+4. Execute the 10 pinned WPT cases (real `Worker` postMessage + `<iframe srcdoc>` CPU/Vulkan embed passing, `SharedWorker` honestly reported as `unsupported`) and 8 ECMA/event-loop/IME cases (`verify_w7_wpt_and_ecma_suites()`).
 5. Verify the 15-market 25-fixture CAS corpus, 5 §5 repo/framework families, and Korean vertical search + `go_back()` milestone on `BrowserShellSession` (`verify_w7_fifteen_market_and_korean_milestone()`).
 
 ## Unsupported and Limitations
 
-- Web Workers (`Worker`) and `<iframe>` preview embedding remain explicitly classified `unsupported` in `wpt_ecma_and_country_suite.spl` (`1` WPT case + `sandbox_codepen_worker` family metadata) and are never masked or skipped.
+- Shared Web Workers (`SharedWorker`) remain explicitly classified `unsupported` in `wpt_ecma_and_country_suite.spl` (`1` WPT case) and are never masked or skipped.
 - Current Vulkan shell renders use `gpu_paint_diag_readback` (`bytes_readback = width * height * 4`); native `gpu_paint_direct_present` swapchain paths, SimpleOS guest targets, admitted P3 native benchmarks, and live M1–M4 public site crawls remain separate release gates.
 
 ## Scenarios
 
 - **`REQ-SBVP-021` Patent-Clean Aqua Capsules & 7 PNG Proofs:** Verifies 0 traffic-light yellow/green/red dot pixels in `aqua_light` window capsules, validates `compare_view_plan_diff` side-by-side planning, and checks all 7 committed PNG IHDRs.
 - **`REQ-SBVP-022` & `REQ-SBVP-023` Physical `NVIDIA GB10` Vulkan & Live Chrome Parity:** Executes real hardware `device_readback` (`device_identity >= 1`), live headless Chrome `64000`-pixel capture with PSNR/RMSE metrics, `BrowserShellSession` `bytes_readback = 256000`, and `agent_steps_runner` `backend = "vulkan"` (`counts_toward_window_release = false`).
-- **`REQ-SBVP-024` Pinned WPT & ECMA / Event-Loop / IME Release Suites:** Passes `7` WPT layout/DOM/Vulkan cases while honestly reporting `1` unsupported (`Worker`), plus `8/8` ECMA, 5-phase event-loop, and Hangul IME composition cases with `0` failures.
+- **`REQ-SBVP-024` Pinned WPT & ECMA / Event-Loop / IME Release Suites:** Passes `9` WPT layout/DOM/Vulkan/Worker/iframe cases while honestly reporting `1` unsupported (`SharedWorker`), plus `8/8` ECMA, 5-phase event-loop, and Hangul IME composition cases with `0` failures.
 - **`REQ-SBVP-024` 15-Market CAS Corpus, Korean Vertical Milestone & §5 Families:** Qualifies `15` markets (`1,600` core slots), `25` SHA-256 CAS twin fixtures (`20 dev / 5 holdout`), `5/5` §5 repo/framework families, and Korean `"한국어"` search -> `"한국어 검색 결과"` Vulkan frame -> `go_back()` restoration.
 
 ## Evidence Captures
@@ -49,7 +49,7 @@ Covers requirements `REQ-SBVP-021` through `REQ-SBVP-024` alongside [simple_web_
 protocol_text captures verified per scenario:
 - aqua_traffic_light_dots=0, side_by_side=true, png_proofs=7/7
 - gpu=NVIDIA GB10, readback=device_readback, chrome_px=64000, shell_rb=256000B, agent=vulkan
-- wpt=7/8+1_unsupported(Worker), ecma=8/8, failures=0
+- wpt=9/10+1_unsupported(SharedWorker), ecma=8/8, failures=0
 - markets=15, cas_fixtures=25, repo_families=5/5, korean_roundtrip=true, backend=vulkan
 ```
 

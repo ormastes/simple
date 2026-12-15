@@ -1,0 +1,336 @@
+# Per-Origin Jailed Renderer Worker Pool, Lease Supervisor & Form Draft Recovery (`REQ-SBVP-026`).
+#
+# Composes `BrowserRendererSupervisorV1` (`RenderSurfaceLeaseV1`), `BrowserServiceBroker`,
+# and `browser_sandbox_render_pixels` into `OriginJailedWorkerPool`:
+#   - Isolates renderer workers & double-buffered surface leases per `{profile_id}::{site_origin_key}`.
+#   - Tracks trusted broker-side unsaved form drafts independently of renderer processes.
+#   - Recovers from `1500 ms` worker hangs (`CRASH_WORKER_HUNG`) and resize/DPI/device-loss events
+#     while revoking stale leases, keeping sibling origins Ready, and preserving form drafts.
+
+use common.types.{Count, Millis}
+use std.gc_async_mut.web.browser_session_url.{url_origin}
+use app.browser.browser_types.{
+    BrowserFlag, BrowserFrameRevision, BrowserTimeMillis, BrowserViewportExtent
+}
+use app.browser.gui_theme_v1.{resolve_browser_gui_theme_v1}
+use app.browser.render_surface_lease_v1.{
+    RenderSurfaceLeaseV1, BrowserWorkerStatusV1, BrowserWorkerSlotV1,
+    BrowserRendererSupervisorV1, BROWSER_HEARTBEAT_HUNG_MS_V1
+}
+use app.browser.sandbox_render.{browser_sandbox_render_pixels}
+use app.browser.sandbox_routing.{browser_sandbox_worker_executable}
+use app.browser.service.types.{
+    BROWSER_ENGINE_PURE_SIMPLE, BROWSER_ATTACH_PROFILE_TASK_TAB,
+    BROWSER_RETENTION_USER_OWNED
+}
+use app.browser.service.ipc_auth.{
+    IPC_TRANSPORT_POSIX_SOCKET, BrowserIpcEndpointPolicy
+}
+use app.browser.service.broker.{BrowserServiceBroker}
+
+pub struct OriginFormDraftEntry:
+    tab_id: text
+    field_id: text
+    value: text
+
+@allow(primitive_api)  # reason: per-origin binding with DPI percentage metadata
+pub struct OriginTabBinding:
+    origin_key: text
+    profile_id: text
+    site_origin: text
+    tab_id: text
+    dpi_pct: i64
+    theme_id: text
+
+@allow(primitive_api)  # reason: structured crash-recovery receipt with PIDs, counts, and flags
+pub struct OriginHangRecoveryOutcome:
+    tab_id: text
+    hang_verdict: text
+    old_worker_pid: i64
+    new_worker_pid: i64
+    old_lease_revoked: bool
+    restart_count: i64
+    sibling_tabs_ready: i64
+    drafts_preserved: bool
+    outcome: text
+
+@allow(primitive_api)  # reason: structured resize/DPI/device-loss surface recovery receipt
+pub struct OriginSurfaceRecoveryOutcome:
+    tab_id: text
+    old_extent: BrowserViewportExtent
+    new_extent: BrowserViewportExtent
+    old_dpi_pct: i64
+    new_dpi_pct: i64
+    old_lease_revoked: bool
+    new_lease_id: text
+    front_generation: i64
+    pixel_count: i64
+    drafts_preserved: bool
+    outcome: text
+
+@allow(primitive_api)  # reason: per-origin worker pool using i64 timestamps, PIDs, and DPI percentages
+pub class OriginJailedWorkerPool:
+    supervisor: BrowserRendererSupervisorV1
+    broker: BrowserServiceBroker
+    bindings: [OriginTabBinding]
+    form_drafts: [OriginFormDraftEntry]
+    next_seq: i64
+
+fn _normalize_site_origin(url_or_origin: text) -> text:
+    val trimmed = url_or_origin.trim()
+    if trimmed == "":
+        return "null"
+    if trimmed.contains("://"):
+        return url_origin(trimmed)
+    trimmed
+
+@allow(primitive_api)  # reason: class methods expose i64 timestamps, DPI percentages, and u32 pixel buffers
+impl OriginJailedWorkerPool:
+    static fn create() -> OriginJailedWorkerPool:
+        val policy = BrowserIpcEndpointPolicy(
+            transport_kind: IPC_TRANSPORT_POSIX_SOCKET,
+            socket_or_pipe_path: "/tmp/simple-browser-worker-pool.sock",
+            owner_uid_or_sid: "uid:1000",
+            dir_mode_octal: "0700",
+            restrictive_acl: true
+        )
+        OriginJailedWorkerPool(
+            supervisor: BrowserRendererSupervisorV1.create(),
+            broker: BrowserServiceBroker.create(policy),
+            bindings: [],
+            form_drafts: [],
+            next_seq: 1
+        )
+
+    static fn origin_key_for(profile_id: text, url_or_origin: text) -> text:
+        val site_origin = _normalize_site_origin(url_or_origin)
+        "{profile_id}::{site_origin}"
+
+    fn _find_binding_idx_by_key(origin_key: text) -> i64:
+        var i: i64 = 0
+        while i < self.bindings.len():
+            if self.bindings[i].origin_key == origin_key:
+                return i
+            i = i + 1
+        -1
+
+    fn _find_binding_idx_by_tab(tab_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.bindings.len():
+            if self.bindings[i].tab_id == tab_id:
+                return i
+            i = i + 1
+        -1
+
+    fn _find_slot_idx(tab_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.supervisor.slots.len():
+            if self.supervisor.slots[i].tab_id == tab_id:
+                return i
+            i = i + 1
+        -1
+
+    fn _count_drafts_for_tab(tab_id: text) -> i64:
+        var c: i64 = 0
+        for d in self.form_drafts:
+            if d.tab_id == tab_id:
+                c = c + 1
+        c
+
+    me acquire_origin_worker(
+        profile_id: text,
+        url_or_origin: text,
+        title: text,
+        extent: BrowserViewportExtent,
+        now_ms: i64,
+        theme_id: text
+    ) -> Result<OriginTabBinding, text>:
+        if profile_id.trim() == "":
+            return Err("profile_id must not be empty")
+        val site_origin = _normalize_site_origin(url_or_origin)
+        val okey = "{profile_id}::{site_origin}"
+        val existing = self._find_binding_idx_by_key(okey)
+        if existing >= 0:
+            return Ok(self.bindings[existing])
+
+        val _ = self.broker.create_profile(profile_id, profile_id, "part-{profile_id}", false)
+        val tab_res = self.broker.create_tab(
+            profile_id,
+            BROWSER_ENGINE_PURE_SIMPLE,
+            BROWSER_ATTACH_PROFILE_TASK_TAB,
+            BROWSER_RETENTION_USER_OWNED,
+            url_or_origin,
+            site_origin,
+            title,
+            Count(value: extent.width.value.to_i64()),
+            Count(value: extent.height.value.to_i64())
+        )
+        if tab_res.is_err():
+            return Err(tab_res.unwrap_err().message)
+        val tab = tab_res.unwrap()
+        val _ = self.supervisor.spawn_tab_worker(
+            tab.tab_id, extent, BrowserTimeMillis(value: now_ms), theme_id
+        )?
+        val binding = OriginTabBinding(
+            origin_key: okey,
+            profile_id: profile_id,
+            site_origin: site_origin,
+            tab_id: tab.tab_id,
+            dpi_pct: 100,
+            theme_id: theme_id
+        )
+        self.bindings.push(binding)
+        Ok(binding)
+
+    fn get_binding_by_origin(profile_id: text, url_or_origin: text) -> OriginTabBinding?:
+        val okey = OriginJailedWorkerPool.origin_key_for(profile_id, url_or_origin)
+        val idx = self._find_binding_idx_by_key(okey)
+        if idx < 0:
+            return None
+        Some(self.bindings[idx])
+
+    fn get_slot(tab_id: text) -> BrowserWorkerSlotV1?:
+        val idx = self._find_slot_idx(tab_id)
+        if idx < 0:
+            return None
+        Some(self.supervisor.slots[idx])
+
+    me record_worker_heartbeat(tab_id: text, now_ms: i64) -> Result<text, text>:
+        self.supervisor.record_heartbeat(tab_id, BrowserTimeMillis(value: now_ms))
+
+    me render_origin_html_jailed(tab_id: text, html: text, width: i32, height: i32) -> Result<[u32], text>:
+        val sidx = self._find_slot_idx(tab_id)
+        if sidx < 0:
+            return Err("unknown worker tab: {tab_id}")
+        var slot = self.supervisor.slots[sidx]
+        if slot.surface.is_revoked() == BrowserFlag.On or slot.status == BrowserWorkerStatusV1.Revoked:
+            return Err("worker-lease-revoked")
+        val exe = browser_sandbox_worker_executable()
+        val pixels = browser_sandbox_render_pixels(exe, html, width, height)?
+        val lease_gen = slot.surface.acquire_back_lease()?
+        var pi: i64 = 0
+        while pi < pixels.len():
+            val _ = slot.surface.write_back_pixel(lease_gen, pi, pixels[pi])?
+            pi = pi + 1
+        val _ = slot.surface.commit_back_lease(lease_gen)?
+        self.supervisor.slots[sidx] = slot
+        Ok(pixels)
+
+    me set_unsaved_form_edit(tab_id: text, field_id: text, value: text) -> Result<(), text>:
+        if self._find_binding_idx_by_tab(tab_id) < 0:
+            return Err("unknown tab_id: {tab_id}")
+        if field_id.trim() == "":
+            return Err("field_id must not be empty")
+        var updated = false
+        var i: i64 = 0
+        while i < self.form_drafts.len():
+            if self.form_drafts[i].tab_id == tab_id and self.form_drafts[i].field_id == field_id:
+                self.form_drafts[i] = OriginFormDraftEntry(tab_id: tab_id, field_id: field_id, value: value)
+                updated = true
+                break
+            i = i + 1
+        if not updated:
+            self.form_drafts.push(OriginFormDraftEntry(tab_id: tab_id, field_id: field_id, value: value))
+        val _ = self.broker.update_live_state(tab_id, value, Count(value: 0), Count(value: 0))
+        Ok(())
+
+    fn get_unsaved_form_edit(tab_id: text, field_id: text) -> text?:
+        for d in self.form_drafts:
+            if d.tab_id == tab_id and d.field_id == field_id:
+                return Some(d.value)
+        None
+
+    me simulate_worker_hang_and_respawn(tab_id: text, now_ms: i64) -> OriginHangRecoveryOutcome:
+        val sidx = self._find_slot_idx(tab_id)
+        if sidx < 0:
+            return OriginHangRecoveryOutcome(
+                tab_id: tab_id, hang_verdict: "ERR_UNKNOWN_TAB",
+                old_worker_pid: 0, new_worker_pid: 0, old_lease_revoked: false,
+                restart_count: 0, sibling_tabs_ready: 0, drafts_preserved: false,
+                outcome: "FAIL_UNKNOWN_TAB"
+            )
+        val old_pid = self.supervisor.slots[sidx].worker_pid.value
+        val before_drafts = self._count_drafts_for_tab(tab_id)
+        val hang_verdict = self.supervisor.advance_clock_and_check(tab_id, BrowserTimeMillis(value: now_ms))
+        val rec = self.supervisor.kill_and_respawn_tab(tab_id, BrowserTimeMillis(value: now_ms))
+        val _ = self.broker.simulate_renderer_crash(tab_id, Millis(value: now_ms))
+        val after_drafts = self._count_drafts_for_tab(tab_id)
+        val drafts_ok = before_drafts == after_drafts
+        val ok_flag = (
+            hang_verdict == "CRASH_WORKER_HUNG" and
+            rec.outcome == "PASS" and
+            rec.previous_lease_revoked == BrowserFlag.On and
+            rec.new_worker_pid.value != old_pid and
+            drafts_ok
+        )
+        OriginHangRecoveryOutcome(
+            tab_id: tab_id,
+            hang_verdict: hang_verdict,
+            old_worker_pid: old_pid,
+            new_worker_pid: rec.new_worker_pid.value,
+            old_lease_revoked: rec.previous_lease_revoked == BrowserFlag.On,
+            restart_count: rec.restart_count.value,
+            sibling_tabs_ready: rec.sibling_tabs_preserved.value,
+            drafts_preserved: drafts_ok,
+            outcome: if ok_flag: "PASS" else: "FAIL_HANG_RECOVERY"
+        )
+
+    me recover_surface_after_resize_dpi_and_device_loss(
+        tab_id: text,
+        new_extent: BrowserViewportExtent,
+        new_dpi_pct: i64,
+        now_ms: i64
+    ) -> OriginSurfaceRecoveryOutcome:
+        val sidx = self._find_slot_idx(tab_id)
+        val bidx = self._find_binding_idx_by_tab(tab_id)
+        if sidx < 0 or bidx < 0:
+            return OriginSurfaceRecoveryOutcome(
+                tab_id: tab_id, old_extent: new_extent, new_extent: new_extent,
+                old_dpi_pct: 100, new_dpi_pct: new_dpi_pct, old_lease_revoked: false,
+                new_lease_id: "", front_generation: 0, pixel_count: 0,
+                drafts_preserved: false, outcome: "FAIL_UNKNOWN_TAB"
+            )
+        var slot = self.supervisor.slots[sidx]
+        var binding = self.bindings[bidx]
+        val old_extent = slot.surface.extent
+        val old_dpi = binding.dpi_pct
+        val before_drafts = self._count_drafts_for_tab(tab_id)
+
+        var old_surf = slot.surface
+        old_surf.revoke_lease()
+        val old_revoked = old_surf.is_revoked() == BrowserFlag.On
+
+        self.next_seq = self.next_seq + 1
+        val new_lease_id = "lease-{tab_id}-r{self.next_seq}-dpi{new_dpi_pct}"
+        val profile = resolve_browser_gui_theme_v1(slot.theme_id, BrowserFlag.Off)
+        val new_surf = RenderSurfaceLeaseV1.create(
+            new_lease_id, tab_id, new_extent, profile.chrome_palette.content_fallback_bg.value
+        )
+        slot.surface = new_surf
+        slot.last_heartbeat_ms = BrowserTimeMillis(value: now_ms)
+        slot.status = BrowserWorkerStatusV1.Ready
+        self.supervisor.slots[sidx] = slot
+        binding.dpi_pct = new_dpi_pct
+        self.bindings[bidx] = binding
+
+        val after_drafts = self._count_drafts_for_tab(tab_id)
+        val drafts_ok = before_drafts == after_drafts
+        val px_cnt = new_surf.read_front_pixels().len().to_i64()
+        val ok_flag = old_revoked and px_cnt == (new_extent.width.value * new_extent.height.value).to_i64() and drafts_ok
+        OriginSurfaceRecoveryOutcome(
+            tab_id: tab_id,
+            old_extent: old_extent,
+            new_extent: new_extent,
+            old_dpi_pct: old_dpi,
+            new_dpi_pct: new_dpi_pct,
+            old_lease_revoked: old_revoked,
+            new_lease_id: new_lease_id,
+            front_generation: new_surf.front_generation.value,
+            pixel_count: px_cnt,
+            drafts_preserved: drafts_ok,
+            outcome: if ok_flag: "PASS" else: "FAIL_SURFACE_RECOVERY"
+        )
+
+export OriginFormDraftEntry, OriginTabBinding
+export OriginHangRecoveryOutcome, OriginSurfaceRecoveryOutcome
+export OriginJailedWorkerPool
