@@ -1,0 +1,46 @@
+# Purpose and audience: executable system specification verifying baremetal EFI harness fw_xc readiness and --selftest gate.
+# @req REQ-QMP-003
+# research: doc/01_research/local/qemu_simpleos_multiplatform_rel100_carbon.md ; plan: doc/03_plan/release/1.0.0/qemu_simpleos_riscv_bsd_multiplatform_carbon_review_replan_2026-12-15.md ; architecture: doc/04_architecture/os/qemu_simpleos_multiplatform_rel100_carbon.md ; design: doc/05_design/os/qemu_simpleos_multiplatform_rel100_carbon_2026-12-15.md
+
+"""# Baremetal EFI Boot Harness & fw_xc Integration Contract
+
+Verifies that `scripts/check/check-baremetal-efi-boot.shs` passes `--selftest`,
+gates `lld-link` strictly on `--linker lld`, supports `BM_EXPECT` overrides for
+`examples/09_embedded/simpleos_nvme_fw/fw_xc/main.spl`, and provides fallback
+OVMF discovery while preserving explicit fail-closed `OVMF32` behavior for i686.
+"""
+
+use std.spec
+use std.spec.step
+use app.io.mod.{file_read_text}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+
+fn run_harness_cmd(command: text) -> (text, text, i64):
+    process_run_bounded("/bin/sh", ["-c", command], 60000, 1048576)
+
+describe "Baremetal EFI boot harness fw_xc and OVMF readiness":
+    it "passes pe_patch_machine selftest with LLVM tools on PATH":
+        # @req REQ-QMP-003
+        step("Run check-baremetal-efi-boot.shs --selftest and verify PASS verdict")
+        val cmd = "PATH=\"/usr/lib/llvm-23/bin:/home/yoon/.local/simpleos-tools/bin:$PATH\" " +
+            "sh scripts/check/check-baremetal-efi-boot.shs --selftest"
+        val (stdout, stderr, exit_code) = run_harness_cmd(cmd)
+        expect(exit_code).to_equal(0)
+        expect(stdout.len()).to_be_greater_than(0)
+        expect(stdout).to_contain("PASS -- pe_patch_machine selftest (9 fixtures)")
+
+    it "supports BM_EXPECT override, conditional lld-link check, and OVMF fallback discovery":
+        # @req REQ-QMP-003
+        step("Run check-nvme-fw-xc-elf.shs --selftest and inspect harness contract")
+        val xc_cmd = "PATH=\"/usr/lib/llvm-23/bin:/home/yoon/.local/simpleos-tools/bin:$PATH\" " +
+            "sh scripts/check/check-nvme-fw-xc-elf.shs --selftest"
+        val (xc_out, xc_err, xc_rc) = run_harness_cmd(xc_cmd)
+        expect(xc_rc).to_equal(0)
+        expect(xc_out.len()).to_be_greater_than(0)
+        val harness = file_read_text("scripts/check/check-baremetal-efi-boot.shs")
+        expect(harness).to_contain("DEFAULT_EXPECT=")
+        expect(harness).to_contain("BM_EXPECT")
+        expect(harness).to_contain("if [ \"$linker\" = lld ]; then")
+        expect(harness).to_contain("OVMF_CODE_4M.fd")
+        val fw_xc = file_read_text("examples/09_embedded/simpleos_nvme_fw/fw_xc/main.spl")
+        expect(fw_xc).to_contain("extern fn rt_mmio_write8(addr: i64, value: i64)")

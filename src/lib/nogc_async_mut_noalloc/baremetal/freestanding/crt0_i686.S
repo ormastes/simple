@@ -44,6 +44,24 @@ bm_store8:
     mov %dl, (%eax)
     ret
 
+    .globl rt_mmio_write8
+rt_mmio_write8:
+    mov 4(%esp), %eax
+    orl 8(%esp), %eax
+    jnz 2f
+    mov $0x3fd, %dx
+1:  in %dx, %al
+    test $0x20, %al
+    jz 1b
+    mov $0x3f8, %dx
+    mov 12(%esp), %al         /* i64 value lo at 12(%esp) (cdecl) */
+    out %al, %dx
+    ret
+2:  mov 4(%esp), %eax
+    mov 12(%esp), %dl
+    mov %dl, (%eax)
+    ret
+
     .globl bm_halt
 bm_halt:
     cli

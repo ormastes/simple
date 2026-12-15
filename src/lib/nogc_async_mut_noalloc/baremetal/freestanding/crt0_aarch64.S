@@ -33,6 +33,14 @@ bm_store8:
     strb w1, [x0]
     ret
 
+    .globl rt_mmio_write8
+rt_mmio_write8:
+    cbz x0, 2f
+    strb w1, [x0]
+    ret
+2:  mov x0, x1
+    b bm_putc
+
     .globl bm_halt
 bm_halt:
     msr daifset, #0xf

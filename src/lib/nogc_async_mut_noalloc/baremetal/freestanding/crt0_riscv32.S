@@ -38,6 +38,15 @@ bm_store8:
     sb a1, 0(a0)             /* value: 32-bit arg in a1 */
     ret
 
+    .globl rt_mmio_write8
+rt_mmio_write8:
+    or t0, a0, a1            /* i64 addr in a0:a1 (ILP32) */
+    beqz t0, 2f
+    sb a2, 0(a0)             /* i64 value lo in a2 */
+    ret
+2:  mv a0, a2
+    j bm_putc
+
     .globl bm_halt
 bm_halt:
     csrci sstatus, 2
