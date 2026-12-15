@@ -3568,6 +3568,70 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_sha256_free", &[I64], &[]),
     RuntimeFuncSpec::new("rt_cuda_event_elapsed_ns", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_ws_mask_bytes", &[I64, I64], &[I64]),
+    // Wave 9 (TODO 1446): remaining exact Rust == Simple Bucket-5 contracts (without C twin).
+    // Array ops (`value/collections.rs` == `simple_core/core_array_{query,ops}.spl`).
+    RuntimeFuncSpec::new("rt_array_count", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_array_drop", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_array_fill", &[I64, I64], &[I8]),
+    RuntimeFuncSpec::new("rt_array_flatten", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_array_join", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_array_push_grow", &[I64, I64], &[I8]),
+    RuntimeFuncSpec::new("rt_array_push_no_grow", &[I64, I64], &[I8]),
+    RuntimeFuncSpec::new("rt_array_range", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_array_sort_desc", &[I64], &[I8]),
+    RuntimeFuncSpec::new("rt_array_unique", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_array_zip", &[I64, I64], &[I64]),
+    // Resource-limited isolated threads (`executor.rs` == `std/src/concurrency/threads.spl`).
+    RuntimeFuncSpec::new("rt_thread_spawn_limited", &[I64, I64, I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new(
+        "rt_thread_spawn_limited_with_args",
+        &[I64, I64, I64, I64, I64, I64, I64],
+        &[I64],
+    ),
+    RuntimeFuncSpec::new("rt_thread_join_limited", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_thread_was_killed", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_thread_get_violation_type", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_thread_get_violation_value", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_thread_is_done_limited", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_thread_id_limited", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_thread_free_limited", &[I64], &[]),
+    // Concurrent map/queue/stack handles (`sffi/concurrent/{map,queue,stack}.rs` == `std/src/infra/concurrent.spl`).
+    RuntimeFuncSpec::new("rt_concurrent_map_new", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_concurrent_map_len", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_concurrent_map_clear", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_concurrent_map_free", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_concurrent_queue_new", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_concurrent_queue_len", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_concurrent_queue_free", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_concurrent_stack_new", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_concurrent_stack_free", &[I64], &[]),
+    // Browser HTTP jobs (`value/net_http_job.rs` == `os/hosted/*` & `nogc_sync_mut/sffi/host.spl`).
+    RuntimeFuncSpec::new(
+        "rt_browser_http_job_start_public_limited",
+        &[I64, I64, I64, I64, I64, I64],
+        &[I64],
+    ),
+    RuntimeFuncSpec::new("rt_browser_http_job_poll", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_browser_http_job_take_response", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_browser_http_job_take_error", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_browser_http_job_cancel", &[I64], &[I8]),
+    RuntimeFuncSpec::new("rt_browser_http_job_free", &[I64], &[I8]),
+    // Pool handle queries/free (`sffi/concurrent/pool.rs` == `std/src/infra/alloc.spl`).
+    RuntimeFuncSpec::new("rt_pool_available", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_pool_capacity", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_pool_free", &[I64], &[]),
+    // Unix domain sockets (`value/net_uds.rs` == `nogc_sync_mut/service/extern.spl`).
+    RuntimeFuncSpec::new("rt_unix_socket_accept", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_unix_socket_close", &[I64], &[I32]),
+    // CLI dispatch/fix (`value/cli_sffi.rs` == `nogc_sync_mut/sffi/cli.spl`).
+    RuntimeFuncSpec::new("rt_cli_dispatch_rust", &[I64, I64, I8, I8], &[I64]),
+    RuntimeFuncSpec::new("rt_cli_run_fix", &[I64], &[I64]),
+    // Numeric u64 kernels (`value/numeric_kernels.rs` == `simple_core/core_array_ops.spl`).
+    RuntimeFuncSpec::new("rt_numeric_contains_u64", &[I64, I64], &[I8]),
+    RuntimeFuncSpec::new("rt_numeric_xor_sum_u64", &[I64, I64], &[I64]),
+    // Future & mutex destructors (`async_gen.rs` == `core_async.spl`, `sync.rs` == `synchronization.spl`).
+    RuntimeFuncSpec::new("rt_future_free", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_mutex_free", &[I64], &[]),
 ];
 
 #[cfg(test)]
@@ -4813,6 +4877,79 @@ mod tests {
             ("rt_ws_mask_bytes", &[I64, I64], &[I64], Core),
         ];
         assert_eq!(cases.len(), 61);
+        for &(name, params, returns, expected_tier) in cases {
+            assert!(simple_common::RUNTIME_SYMBOL_NAMES.contains(&name), "{name}");
+            let mut entries = RUNTIME_FUNCS.iter().filter(|spec| spec.name == name);
+            let spec = entries.next().unwrap_or_else(|| panic!("missing {name}"));
+            assert!(entries.next().is_none(), "duplicate {name}");
+            assert_eq!(spec.params, params, "{name}");
+            assert_eq!(spec.returns, returns, "{name}");
+            assert_eq!(spec.tier(), expected_tier, "{name}");
+        }
+    }
+
+    #[test]
+    fn wave9_reconciled_rust_simple_runtime_abis_are_registered_exactly() {
+        use RuntimeFuncTier::*;
+        let cases: &[(&str, &[types::Type], &[types::Type], RuntimeFuncTier)] = &[
+            ("rt_array_count", &[I64, I64], &[I64], Alloc),
+            ("rt_array_drop", &[I64, I64], &[I64], Alloc),
+            ("rt_array_fill", &[I64, I64], &[I8], Alloc),
+            ("rt_array_flatten", &[I64], &[I64], Alloc),
+            ("rt_array_join", &[I64, I64], &[I64], Alloc),
+            ("rt_array_push_grow", &[I64, I64], &[I8], Alloc),
+            ("rt_array_push_no_grow", &[I64, I64], &[I8], Alloc),
+            ("rt_array_range", &[I64, I64, I64], &[I64], Alloc),
+            ("rt_array_sort_desc", &[I64], &[I8], Alloc),
+            ("rt_array_unique", &[I64], &[I64], Alloc),
+            ("rt_array_zip", &[I64, I64], &[I64], Alloc),
+            ("rt_thread_spawn_limited", &[I64, I64, I64, I64, I64, I64], &[I64], Async),
+            (
+                "rt_thread_spawn_limited_with_args",
+                &[I64, I64, I64, I64, I64, I64, I64],
+                &[I64],
+                Async,
+            ),
+            ("rt_thread_join_limited", &[I64], &[I64], Async),
+            ("rt_thread_was_killed", &[I64], &[I64], Async),
+            ("rt_thread_get_violation_type", &[I64], &[I64], Async),
+            ("rt_thread_get_violation_value", &[I64], &[I64], Async),
+            ("rt_thread_is_done_limited", &[I64], &[I64], Async),
+            ("rt_thread_id_limited", &[I64], &[I64], Async),
+            ("rt_thread_free_limited", &[I64], &[], Async),
+            ("rt_concurrent_map_new", &[], &[I64], Core),
+            ("rt_concurrent_map_len", &[I64], &[I64], Core),
+            ("rt_concurrent_map_clear", &[I64], &[], Core),
+            ("rt_concurrent_map_free", &[I64], &[], Core),
+            ("rt_concurrent_queue_new", &[], &[I64], Core),
+            ("rt_concurrent_queue_len", &[I64], &[I64], Core),
+            ("rt_concurrent_queue_free", &[I64], &[], Core),
+            ("rt_concurrent_stack_new", &[], &[I64], Core),
+            ("rt_concurrent_stack_free", &[I64], &[], Core),
+            (
+                "rt_browser_http_job_start_public_limited",
+                &[I64, I64, I64, I64, I64, I64],
+                &[I64],
+                Core,
+            ),
+            ("rt_browser_http_job_poll", &[I64], &[I64], Core),
+            ("rt_browser_http_job_take_response", &[I64], &[I64], Core),
+            ("rt_browser_http_job_take_error", &[I64], &[I64], Core),
+            ("rt_browser_http_job_cancel", &[I64], &[I8], Core),
+            ("rt_browser_http_job_free", &[I64], &[I8], Core),
+            ("rt_pool_available", &[I64], &[I64], Async),
+            ("rt_pool_capacity", &[I64], &[I64], Async),
+            ("rt_pool_free", &[I64], &[], Async),
+            ("rt_unix_socket_accept", &[I64], &[I64], Core),
+            ("rt_unix_socket_close", &[I64], &[I32], Core),
+            ("rt_cli_dispatch_rust", &[I64, I64, I8, I8], &[I64], Sys),
+            ("rt_cli_run_fix", &[I64], &[I64], Sys),
+            ("rt_numeric_contains_u64", &[I64, I64], &[I8], Core),
+            ("rt_numeric_xor_sum_u64", &[I64, I64], &[I64], Core),
+            ("rt_future_free", &[I64], &[], Async),
+            ("rt_mutex_free", &[I64], &[], Core),
+        ];
+        assert_eq!(cases.len(), 46);
         for &(name, params, returns, expected_tier) in cases {
             assert!(simple_common::RUNTIME_SYMBOL_NAMES.contains(&name), "{name}");
             let mut entries = RUNTIME_FUNCS.iter().filter(|spec| spec.name == name);
