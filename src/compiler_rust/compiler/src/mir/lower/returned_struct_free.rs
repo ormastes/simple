@@ -473,23 +473,24 @@ fn pushed_leaf_local(
 /// primitive. Those read the buffer or one element block in place and hand
 /// nothing out; any other mention (a bare `l[i]`, another method, a bare `l`)
 /// stays an escape for `local_escapes_except`.
+fn is_primitive_scalar(ty: TypeId) -> bool {
+    matches!(
+        ty,
+        TypeId::BOOL
+            | TypeId::I8
+            | TypeId::I16
+            | TypeId::I32
+            | TypeId::I64
+            | TypeId::U8
+            | TypeId::U16
+            | TypeId::U32
+            | TypeId::U64
+            | TypeId::F32
+            | TypeId::F64
+    )
+}
+
 fn array_read_exempt(body: &[HirStmt], l: usize, local_ty: TypeId, prim_elems: bool) -> HashSet<*const HirExpr> {
-    fn primitive(ty: TypeId) -> bool {
-        matches!(
-            ty,
-            TypeId::BOOL
-                | TypeId::I8
-                | TypeId::I16
-                | TypeId::I32
-                | TypeId::I64
-                | TypeId::U8
-                | TypeId::U16
-                | TypeId::U32
-                | TypeId::U64
-                | TypeId::F32
-                | TypeId::F64
-        )
-    }
     let mut out = HashSet::new();
     visit_exprs(body, &mut |e| match &e.kind {
         HirExprKind::MethodCall {
@@ -501,7 +502,7 @@ fn array_read_exempt(body: &[HirStmt], l: usize, local_ty: TypeId, prim_elems: b
         {
             out.insert(&**receiver as *const HirExpr);
         }
-        HirExprKind::FieldAccess { .. } if primitive(e.ty) => {
+        HirExprKind::FieldAccess { .. } if is_primitive_scalar(e.ty) => {
             let mut base = e;
             while let HirExprKind::FieldAccess { receiver, .. } = &base.kind {
                 base = receiver;
@@ -519,7 +520,7 @@ fn array_read_exempt(body: &[HirStmt], l: usize, local_ty: TypeId, prim_elems: b
         // nothing is handed out.
         HirExprKind::Index { receiver, index }
             if prim_elems
-                && primitive(e.ty)
+                && is_primitive_scalar(e.ty)
                 && receiver.ty == local_ty
                 && matches!(receiver.kind, HirExprKind::Local(i) if i == l)
                 && !super::array_move::expr_mentions_local(index, l) =>
@@ -1784,13 +1785,14 @@ pub(crate) fn compute_struct_return_releases(
                     if option_releases_ok
                         && scalar_options
                         && !super::array_move::is_module_init_function(&func.name)
-                        && (is_direct_scalar_some(v) || is_direct_scalar_none(v))
-                        && scalar_option_local_is_private(
-                            &func.body,
-                            &list[i + 1..],
-                            l,
-                            !is_direct_scalar_some(v),
-                        )
+                        && scalar_option_write_kind(v).is_some_and(|(init_some, _)| {
+                            scalar_option_local_is_private(
+                                &func.body,
+                                &list[i + 1..],
+                                l,
+                                init_some == 0,
+                            )
+                        })
                     {
                         plan.scalar_option_locals.insert(l);
                         let mut exits = Vec::new();
@@ -1917,22 +1919,32 @@ pub(crate) fn compute_struct_return_releases(
                             if idx < nparams && !func.params[idx].is_mutable() && func.params[idx].ty == v.ty)
                         && *let_ty == v.ty
                         && literal_value_struct(v.ty);
-                    let is_wrapped_call =
-                        fresh_call_name(v, wrapped).is_some() && same_wrapped_type(local.ty, v.ty);
                     let wrapped_ty_shape = wrapped_shape(local.ty);
-                    let is_wrapped_none = wrapped_ty_shape.is_some_and(|s| s.is_option) && is_direct_scalar_none(v);
+                    let is_wrapped_option = wrapped_ty_shape.is_some_and(|s| s.is_option);
+                    let mut init_callees = Vec::new();
                     let wrapped_privacy = if !super::array_move::is_module_init_function(&func.name)
-                        && (is_wrapped_call || is_wrapped_none)
+                        && wrapped_ty_shape.is_some()
                     {
-                        wrapped_local_privacy(
-                            &list[i + 1..],
-                            l,
+                        wrapped_expr_sources(
+                            v,
                             local.ty,
-                            wrapped_ty_shape.is_some_and(|s| s.is_option),
+                            is_wrapped_option,
                             wrapped,
                             same_wrapped_type,
-                            fresh_call_name(v, wrapped).filter(|_| same_wrapped_type(local.ty, v.ty)),
+                            &mut init_callees,
                         )
+                        .and_then(|init_fresh_writes| {
+                            wrapped_local_privacy(
+                                &list[i + 1..],
+                                l,
+                                local.ty,
+                                is_wrapped_option,
+                                wrapped,
+                                same_wrapped_type,
+                                init_callees,
+                                init_fresh_writes,
+                            )
+                        })
                     } else {
                         None
                     };
@@ -2137,11 +2149,39 @@ pub(crate) fn compute_leaf_borrow_params(
 /// (`is_ok`/`is_err`/`is_some`/`is_none`).
 pub(crate) const VARIANT_TESTS: &[&str] = &["rt_enum_check_variant", "rt_is_some", "rt_is_none"];
 
+/// Classify a scalar `Option` RHS as `(some_arms, none_arms)`, recursing
+/// through `if`/`else` conditional and tail-expression block arms.
+pub(super) fn scalar_option_write_kind(e: &HirExpr) -> Option<(usize, usize)> {
+    if is_direct_scalar_some(e) {
+        return Some((1, 0));
+    }
+    if is_direct_scalar_none(e) {
+        return Some((0, 1));
+    }
+    match &e.kind {
+        HirExprKind::If {
+            then_branch,
+            else_branch: Some(else_branch),
+            ..
+        } => {
+            let (ts, tn) = scalar_option_write_kind(then_branch)?;
+            let (es, en) = scalar_option_write_kind(else_branch)?;
+            Some((ts + es, tn + en))
+        }
+        HirExprKind::Block(stmts) => match stmts.last() {
+            Some(HirStmt::Expr(tail)) => scalar_option_write_kind(tail),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Count every slot mention, including writes, captures, and bindings.
 /// After the declaring Let, allow direct variant/unwrap reads and writes of
-/// a fresh scalar Some or a literal None (HIR nil / Option.None). A write
-/// through another place cannot pass this count. When the binding starts as
-/// None (`require_some_write`), require at least one direct Some write.
+/// a fresh scalar Some, a literal None (HIR nil / Option.None), or an
+/// `if`/`else` conditional choosing between them. A write through another
+/// place cannot pass this count. When the initialization has no `Some` arm
+/// (`require_some_write`), require at least one `Some` write later.
 fn scalar_option_local_is_private(
     body: &[HirStmt],
     after_binding: &[HirStmt],
@@ -2161,23 +2201,22 @@ fn scalar_option_local_is_private(
             }
         }
     });
+    let mut assign_targets = 0;
     let mut some_writes = 0;
-    let mut none_writes = 0;
     visit_lists(after_binding, &mut |list| {
         for stmt in list {
             if let HirStmt::Assign { target, value } = stmt {
                 if matches!(target.kind, HirExprKind::Local(i) if i == local) {
-                    if is_direct_scalar_some(value) {
-                        some_writes += 1;
-                    } else if is_direct_scalar_none(value) {
-                        none_writes += 1;
+                    if let Some((s, _n)) = scalar_option_write_kind(value) {
+                        assign_targets += 1;
+                        some_writes += s;
                     }
                 }
             }
         }
     });
     let total_mentions: usize = body.iter().map(|stmt| count_mentions_stmt(stmt, local)).sum();
-    total_mentions == reads + some_writes + none_writes + 1 && (!require_some_write || some_writes > 0)
+    total_mentions == reads + assign_targets + 1 && (!require_some_write || some_writes > 0)
 }
 
 /// True when the module defines a BODY for one of [`VARIANT_TESTS`].
@@ -2240,7 +2279,7 @@ fn wrapped_read_exempt(body: &[HirStmt], l: usize) -> HashSet<*const HirExpr> {
                     out.insert(local as *const HirExpr);
                 }
             }
-            HirExprKind::Cast { expr, .. } if chain_local(expr, l).is_some() => {
+            HirExprKind::Cast { expr, .. } if is_primitive_scalar(expr.ty) && chain_local(expr, l).is_some() => {
                 out.insert(e as *const HirExpr);
             }
             // A deferred body may outlive the frame: its mentions stay escapes.
@@ -2423,9 +2462,57 @@ struct WrappedPrivacy {
     callees: Vec<String>,
 }
 
-/// Collect direct reassignments to a wrapped local (`r = fresh_call(..)` or,
-/// for `Option<Struct>`, `r = None`). Any other assignment shape or a
-/// `None`-only wrapper with zero fresh writes is rejected.
+/// Collect fresh wrapped callees across an initializer or reassignment RHS
+/// (`fresh_call(...)`, `None` for `Option`, or `if`/`else` conditional /
+/// tail-expression block arms whose every leaf is one of those). Returns
+/// `None` if any arm is unproven, missing an `else` arm, or has a mismatched
+/// wrapper type.
+fn wrapped_expr_sources(
+    e: &HirExpr,
+    local_ty: TypeId,
+    is_option: bool,
+    wrapped: &HashMap<String, TypeId>,
+    same_wrapped_type: &dyn Fn(TypeId, TypeId) -> bool,
+    callees: &mut Vec<String>,
+) -> Option<usize> {
+    if let Some(name) = fresh_call_name(e, wrapped).filter(|_| same_wrapped_type(local_ty, e.ty)) {
+        callees.push(name.to_string());
+        return Some(1);
+    }
+    if is_option && is_direct_scalar_none(e) {
+        return Some(0);
+    }
+    match &e.kind {
+        HirExprKind::If {
+            then_branch,
+            else_branch: Some(else_branch),
+            ..
+        } if same_wrapped_type(local_ty, e.ty) => {
+            let saved = callees.len();
+            let then_fresh =
+                wrapped_expr_sources(then_branch, local_ty, is_option, wrapped, same_wrapped_type, callees)?;
+            let Some(else_fresh) =
+                wrapped_expr_sources(else_branch, local_ty, is_option, wrapped, same_wrapped_type, callees)
+            else {
+                callees.truncate(saved);
+                return None;
+            };
+            Some(then_fresh + else_fresh)
+        }
+        HirExprKind::Block(stmts) if same_wrapped_type(local_ty, e.ty) => {
+            let Some(HirStmt::Expr(tail)) = stmts.last() else {
+                return None;
+            };
+            wrapped_expr_sources(tail, local_ty, is_option, wrapped, same_wrapped_type, callees)
+        }
+        _ => None,
+    }
+}
+
+/// Collect direct reassignments to a wrapped local (`r = fresh_call(..)`,
+/// `r = None` for `Option<Struct>`, or an `if`/`else` conditional over those).
+/// Any other assignment shape or a `None`-only wrapper with zero fresh writes
+/// is rejected.
 fn wrapped_local_privacy(
     after_binding: &[HirStmt],
     local: usize,
@@ -2433,24 +2520,25 @@ fn wrapped_local_privacy(
     is_option: bool,
     wrapped: &HashMap<String, TypeId>,
     same_wrapped_type: &dyn Fn(TypeId, TypeId) -> bool,
-    init_callee: Option<&str>,
+    mut callees: Vec<String>,
+    mut fresh_writes: usize,
 ) -> Option<WrappedPrivacy> {
     let mut assign_targets = HashSet::new();
-    let mut callees: Vec<String> = init_callee.into_iter().map(str::to_string).collect();
-    let mut fresh_writes = usize::from(init_callee.is_some());
     let mut has_unsupported_assign = false;
     visit_lists(after_binding, &mut |list| {
         for stmt in list {
             if let HirStmt::Assign { target, value } = stmt {
                 if matches!(target.kind, HirExprKind::Local(idx) if idx == local) {
-                    if let Some(name) =
-                        fresh_call_name(value, wrapped).filter(|_| same_wrapped_type(value.ty, local_ty))
-                    {
+                    if let Some(added_fresh) = wrapped_expr_sources(
+                        value,
+                        local_ty,
+                        is_option,
+                        wrapped,
+                        same_wrapped_type,
+                        &mut callees,
+                    ) {
                         assign_targets.insert(target as *const HirExpr);
-                        callees.push(name.to_string());
-                        fresh_writes += 1;
-                    } else if is_option && is_direct_scalar_none(value) {
-                        assign_targets.insert(target as *const HirExpr);
+                        fresh_writes += added_fresh;
                     } else {
                         has_unsupported_assign = true;
                     }
@@ -2476,22 +2564,6 @@ pub(super) fn wrapped_mentions_are_scalar_reads(
     l: usize,
     assign_targets: &HashSet<*const HirExpr>,
 ) -> bool {
-    fn primitive(ty: TypeId) -> bool {
-        matches!(
-            ty,
-            TypeId::BOOL
-                | TypeId::I8
-                | TypeId::I16
-                | TypeId::I32
-                | TypeId::I64
-                | TypeId::U8
-                | TypeId::U16
-                | TypeId::U32
-                | TypeId::U64
-                | TypeId::F32
-                | TypeId::F64
-        )
-    }
     fn is_unwrap(e: &HirExpr, l: usize) -> bool {
         matches!(&e.kind, HirExprKind::BuiltinCall { name, args }
             if name == "rt_unwrap_or_trap" && args.len() == 1 && matches!(args[0].kind, HirExprKind::Local(i) if i == l))
@@ -2513,7 +2585,7 @@ pub(super) fn wrapped_mentions_are_scalar_reads(
                     base = receiver;
                 }
                 if is_unwrap(base, l) {
-                    primitive(e.ty)
+                    is_primitive_scalar(e.ty)
                 } else {
                     let mut children = Vec::new();
                     expr_children(e, &mut children);
@@ -2551,22 +2623,6 @@ pub(super) fn mentions_are_scalar_field_reads(body: &[HirStmt], l: usize) -> boo
 /// [`mentions_are_scalar_field_reads`] with the expressions in `exempt`
 /// (the result leaves handing the block out) not counted as mentions.
 pub(super) fn mentions_scalar_except(body: &[HirStmt], l: usize, exempt: &HashSet<*const HirExpr>) -> bool {
-    fn primitive(ty: TypeId) -> bool {
-        matches!(
-            ty,
-            TypeId::BOOL
-                | TypeId::I8
-                | TypeId::I16
-                | TypeId::I32
-                | TypeId::I64
-                | TypeId::U8
-                | TypeId::U16
-                | TypeId::U32
-                | TypeId::U64
-                | TypeId::F32
-                | TypeId::F64
-        )
-    }
     fn root_is(e: &HirExpr, l: usize) -> bool {
         let mut base = e;
         while let HirExprKind::FieldAccess { receiver, .. } = &base.kind {
@@ -2579,7 +2635,7 @@ pub(super) fn mentions_scalar_except(body: &[HirStmt], l: usize, exempt: &HashSe
             return true;
         }
         match &e.kind {
-            HirExprKind::FieldAccess { .. } if root_is(e, l) => primitive(e.ty),
+            HirExprKind::FieldAccess { .. } if root_is(e, l) => is_primitive_scalar(e.ty),
             HirExprKind::Local(i) if *i == l => false,
             _ => {
                 let mut children = Vec::new();

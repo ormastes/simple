@@ -531,6 +531,12 @@ pub struct MirLowerer<'a> {
     /// `struct_return_releases.release_locals` whose `Let` stored the call's
     /// own result register into the slot.
     pub(super) struct_release_ready: std::collections::HashSet<usize>,
+    /// Last `If` / `Block` expressions confirmed at lowering time to produce
+    /// only fresh wrapped values (`wrapped_locals`) or fresh scalar `Option`s.
+    pub(super) last_fresh_wrapped_if: Option<(crate::mir::VReg, TypeId)>,
+    pub(super) last_fresh_wrapped_block: Option<(crate::mir::VReg, TypeId)>,
+    pub(super) last_fresh_scalar_option_if: Option<crate::mir::VReg>,
+    pub(super) last_fresh_scalar_option_block: Option<crate::mir::VReg>,
     /// Addresses of each object's release-token slot. Assign real slots in
     /// end_function after lowering has discovered all lambda and block locals.
     pub(super) object_token_addresses: std::collections::BTreeMap<usize, Vec<VReg>>,
@@ -772,6 +778,10 @@ impl<'a> MirLowerer<'a> {
             stored_array_copies: HashSet::new(),
             struct_return_releases: Default::default(),
             struct_release_ready: std::collections::HashSet::new(),
+            last_fresh_wrapped_if: None,
+            last_fresh_wrapped_block: None,
+            last_fresh_scalar_option_if: None,
+            last_fresh_scalar_option_block: None,
             object_token_addresses: Default::default(),
             closure_owned_results: HashMap::new(),
             trait_infos: None,
@@ -889,6 +899,10 @@ impl<'a> MirLowerer<'a> {
             stored_array_copies: HashSet::new(),
             struct_return_releases: Default::default(),
             struct_release_ready: std::collections::HashSet::new(),
+            last_fresh_wrapped_if: None,
+            last_fresh_wrapped_block: None,
+            last_fresh_scalar_option_if: None,
+            last_fresh_scalar_option_block: None,
             object_token_addresses: Default::default(),
             closure_owned_results: HashMap::new(),
             trait_infos: None,
@@ -4407,6 +4421,10 @@ impl<'a> MirLowerer<'a> {
         self.slice_lambda_candidates = lambda_facts.slice_candidates;
         self.fresh_text_lambda_borrowed = lambda_facts.borrowed;
         self.struct_release_ready.clear();
+        self.last_fresh_wrapped_if = None;
+        self.last_fresh_wrapped_block = None;
+        self.last_fresh_scalar_option_if = None;
+        self.last_fresh_scalar_option_block = None;
         self.object_token_addresses.clear();
         self.closure_owned_results.clear();
         self.struct_return_releases =

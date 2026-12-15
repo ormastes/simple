@@ -595,6 +595,106 @@ fn neg_escaped_passed(n: i64) -> bool:
     var r: Option<Memo> = None
     r = make_some(n)
     takes_opt(r)
+
+fn cond_init_wrapped(c: bool, n: i64) -> i64:
+    val r: Option<Memo> = if c:
+        make_some(n)
+    else:
+        None
+    if r.is_some():
+        return r.unwrap().length
+    0
+
+fn cond_reassign_wrapped(c: bool, n: i64) -> i64:
+    var r: Option<Memo> = make_some(n)
+    r = if c:
+        make_some(r.unwrap().length + 1)
+    else:
+        None
+    if r.is_some():
+        return r.unwrap().length
+    0
+
+fn cond_init_result_text(c: bool, n: i64) -> i64:
+    var r: Result<Memo, text> = if c:
+        make_ok_text(n)
+    else:
+        make_ok_text(n + 1)
+    r = if not c:
+        make_ok_text(n + 2)
+    else:
+        make_ok_text(n + 3)
+    if r.is_ok():
+        return r.unwrap().length
+    0
+
+fn cond_mixed_inner_ownership(c: bool, n: i64) -> i64:
+    val r: Option<Memo> = if c:
+        make_some(n)
+    else:
+        make_some_global_inner(n + 1)
+    r.unwrap().length
+
+fn branch_local_cond_early_return(c1: bool, c2: bool, n: i64) -> i64:
+    if c1:
+        var r: Option<Memo> = if c2:
+            make_some(n)
+        else:
+            None
+        if n > 10:
+            return r.unwrap().length
+        r = if not c2:
+            make_some(n + 1)
+        else:
+            None
+        if r.is_some():
+            return r.unwrap().length
+    0
+
+fn neg_cond_all_none(c: bool) -> i64:
+    val r: Option<Memo> = if c:
+        None
+    else:
+        None
+    if r.is_none():
+        return 1
+    0
+
+fn neg_cond_mixed_unknown(c: bool, n: i64) -> i64:
+    val r: Option<Memo> = if c:
+        make_some(n)
+    else:
+        unknown_opt(n)
+    r.unwrap().length
+
+fn neg_cond_reassign_unknown(c: bool, n: i64) -> i64:
+    var r: Option<Memo> = make_some(n)
+    r = if c:
+        make_some(n + 1)
+    else:
+        unknown_opt(n + 2)
+    r.unwrap().length
+
+fn neg_cond_surviving_alias(c: bool, n: i64) -> i64:
+    var r: Option<Memo> = if c:
+        make_some(n)
+    else:
+        None
+    val old = r
+    r = make_some(n + 1)
+    old.unwrap().length
+
+fn neg_cond_escaped_push(c: bool, n: i64) -> i64:
+    val r: Option<Memo> = if c:
+        make_some(n)
+    else:
+        None
+    STASH_OPT.push(r)
+    0
+
+fn neg_non_primitive_field_cast(n: i64) -> i64:
+    val r: Option<Memo> = make_some(n)
+    r.unwrap().inner as i64
 "#;
     let hir = parse_and_lower(src);
     let mir = lower_to_mir(&hir, None).expect("MIR lowering failed");
@@ -609,6 +709,12 @@ fn neg_escaped_passed(n: i64) -> bool:
     assert_eq!(releases(&mir, "reassign_result_text"), (3, 6));
     // Mixed inner-field ownership: intersection is empty so ONLY outer Memo (1 rt_free each) is freed, never G_INNER.
     assert_eq!(releases(&mir, "mixed_inner_ownership"), (2, 2));
+    // Conditional init/reassign: each exit + reassign frees outer+inner (or only outer when mixed with global inner).
+    assert_eq!(releases(&mir, "cond_init_wrapped"), (2, 4));
+    assert_eq!(releases(&mir, "cond_reassign_wrapped"), (3, 6));
+    assert_eq!(releases(&mir, "cond_init_result_text"), (3, 6));
+    assert_eq!(releases(&mir, "cond_mixed_inner_ownership"), (1, 1));
+    assert_eq!(releases(&mir, "branch_local_cond_early_return"), (4, 8));
 
     for name in [
         "neg_pure_none",
@@ -619,6 +725,12 @@ fn neg_escaped_passed(n: i64) -> bool:
         "neg_self_assign",
         "neg_escaped_push",
         "neg_escaped_passed",
+        "neg_cond_all_none",
+        "neg_cond_mixed_unknown",
+        "neg_cond_reassign_unknown",
+        "neg_cond_surviving_alias",
+        "neg_cond_escaped_push",
+        "neg_non_primitive_field_cast",
     ] {
         assert_eq!(releases(&mir, name), (0, 0), "{name} must not free wrapper or payload");
     }
