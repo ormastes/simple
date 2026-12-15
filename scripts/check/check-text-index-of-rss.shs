@@ -39,14 +39,24 @@ fi
 compiler=${1:-bin/simple}
 test -x "$compiler" || { echo "Missing self-hosted compiler $compiler" >&2; exit 1; }
 git rev-parse HEAD
-sha256sum "$compiler" "$entry" "$work/lines.txt" >"$work/before"
+. ./scripts/lib/host.shs
+rss_hash_files() {
+    for rss_file do
+        rss_digest=$(host_sha256_file "$rss_file") || return 1
+        printf '%s  %s\n' "$rss_digest" "$rss_file"
+    done
+}
+set -- "$compiler" "$entry" "$work/lines.txt"
+rss_hash_files "$@" >"$work/before"
 cat "$work/before"
 timeout 900 "$compiler" native-build --backend llvm --threads 1 --source src/lib --source test/fixtures/repro/compiler \
     --entry-closure --entry "$entry" --cache-dir "$work/cache" --output "$work/probe"
-sha256sum "$work/probe"
+rss_hash_files "$work/probe"
 # Bound the old per-call-copy failure before it can consume tens of GiB.
 (cd "$work" && ulimit -v 524288 && timeout 60 /usr/bin/time -f '%M' -o peak ./probe >out)
-sha256sum -c "$work/before"
+rss_hash_files "$@" >"$work/after"
+cmp "$work/before" "$work/after"
+printf '%s: OK\n' "$@"
 cat "$work/out"
 printf 'peak_kib=%s limit_bytes=50000000\n' "$(cat "$work/peak")"
 verify_run
