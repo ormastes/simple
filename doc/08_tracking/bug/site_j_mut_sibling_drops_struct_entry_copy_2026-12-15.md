@@ -1,7 +1,7 @@
 # site_j_mut_sibling_drops_struct_entry_copy_2026-12-15 — plain struct param aliases the caller beside a `mut` sibling
 
 **Severity:** P1 (silent value-semantics hole, native/self-hosted lane)
-**Status:** fixed on `work/audit-followups-20261215` (see "Fix" below)
+**Status:** verification_pending -- fixed on `work/audit-followups-20261215` (see "Fix"); red/green proven at base 85021fae3fd, not re-run at the rebased tip
 **Found by:** Fable perf/mem audit follow-up, 2026-12-15
 **Spec:** `test/01_unit/compiler/50.mir/struct_param_mut_sibling_entry_copy_spec.spl` (native-build probe; run with `SIMPLE_BIN=<abs stage2> <stage2> run <spec>`, ~1 min, ~1 GB)
 **Introduced:** `09760f3f95f` (2026-12-02, "perf(mir): free returned structs ... (port #13447)")
@@ -163,3 +163,75 @@ parameters only), matching the old self-hosted comment: a `me` body can store
 into `self` and an async body can suspend, so the leaf proof does not cover
 them. `rsf_param_keeps_entry_copy_v1` reads the same helper, so the
 returned-struct free proofs see the copy exactly where lowering makes it.
+
+Seed check: the seed builds `HirFunction.params` from `ctx.locals`
+(`hir/lower/module_lowering/function.rs:1842`) after adding `self` as a
+mutable local in `me` methods, so its `any_mut_param` is true in every `me`
+method. The rule above therefore matches the seed for `me` and `mut`
+siblings. The only divergence is async: the seed may elide a read-only-leaf
+param there, while this rule keeps the copy (todo 1475).
+
+## Verification (Stage 2 pair at base 85021fae3fd)
+
+Both Stage 2 binaries were built from the same base with
+`bootstrap-from-scratch.sh --full-bootstrap --stop-after-stage2` (aarch64).
+Stage 2 is emitted by the Rust seed (`producer=rust-seed`), so the rule
+changes code that Stage 2 compiles, not Stage 2's own code.
+
+| binary | source | sha256 | build wall / max RSS |
+|---|---|---|---|
+| `stage2_sjctl_85021fa` | release/1.0.0 `85021fae3fd` | `de5f4caa86fb` | 3961 s / 3.99 GB |
+| `stage2_sjfix_92366dd` | `85021fae3fd` + fix `92366dd25b1` | `48f721845070` | 5025 s / 3.96 GB |
+
+The build walls are single runs under different box load, so they are not an A/B.
+
+Spec (`SIMPLE_BIN=<bin> <bin> run <spec>`, MemoryMax=6G, nice 19):
+
+| binary | result | wall / max RSS | output |
+|---|---|---|---|
+| `stage2_relctl_7a44eb2` | red | 60-121 s / 1.04 GB | MUTSIB 99, MEKEEP 99, RET 99, MERET 99 |
+| `stage2_sjctl_85021fa` | red | 60-66 s / 0.93 GB | same |
+| `stage2_sjfix_92366dd` | green | 66-74 s / 0.93-0.98 GB | all 7; MERECV 5, MUTPARAM 101 (write-through kept) |
+
+`seed_rel16705` prints all 7 for the same fixture (343 s, 2.6 GB). The new
+`seed_efa9a1bacafe` cannot build it (bugs `seed_efa9a1b_native_build_*`).
+
+Per-call benches (native-build with each Stage 2; tight loop, `val p = Pt(..)`
+then the call; 3 runs, alternating order; mean wall, max RSS identical on
+both sides):
+
+| bench (calls) | ctl | fix | RSS ctl / fix |
+|---|---|---|---|
+| `me add(p)` storing `p.x` into self, 1M / 4M | 0.33 / 1.41 s | 0.59 / 2.41 s | 72.8 / 289 MB both |
+| `me add_read(p)` read-only leaf, 1M / 4M | 0.34 / 1.30 s | 0.58 / 2.19 s | 72.8 / 289 MB both |
+| `acc_into(p, mut out)`, 1M / 4M | 0.32 / 1.42 s | 0.57 / 1.97 s | 72.8 / 289 MB both |
+| `plain_read(p)` no mut sibling, 1M / 4M | 0.20 / 0.80 s | 0.20 / 0.80 s | 1.1 MB both |
+| stash + stash_and_return + me keep_and_return, 1M / 4M | 0.30 / 1.37 s, BAD=n | 1.15 / 4.99 s, BAD=0 | 92 / 368 vs 306 / 1223 MB |
+
+- The fix adds one copy plus one exit free per call to `me`/`mut`-sibling
+  functions: about +0.25 us per call, with no change in RSS. This is the cost
+  before 09760f3f95f and the cost the seed pays.
+- Allocation counts were not measured directly. "One copy and one free" is
+  inferred from the flat RSS and the lowering.
+- The escaping shapes retain about 214 B more per iteration. These are the
+  three stored copies the semantics require (`sink`, `sink2`, `bag.items`
+  each own one, where the control shares the caller's block), not a leak.
+- Returned params are neither double-allocated nor double-freed: correct
+  values, no crash at 4M iterations.
+- The ~72 B/call growth on the `me`/mut benches is present on the control
+  too (the caller's per-iteration struct is never freed): todo 1476.
+- Async is unmeasured, because a native async bench fails HIR lowering on
+  Stage 2 (`unresolved type: Future`): todo 1475.
+
+Compiler self-hosting proxy (`<stage2> native-build --source src/compiler
+--source src/lib --entry-closure --entry src/compiler/10.frontend/treesitter/outline_lexer.spl`,
+3 alternating runs; every run exits 1 at link with `undefined symbol: __simple_main`
+because the file is not an entry point; the time is the compile):
+ctl 546 / 483 / 343 s at 3.67-3.79 GB; fix 496 / 401 / 602 s at 3.67 GB.
+No measurable difference; the run-to-run noise is larger than any effect.
+
+Evidence: `~/.claude/handover/sub4-20261213/sj_perf/` (`summary.txt`, `extra/summary.txt`).
+This evidence is for base 85021fae3fd. The branch was later rebased onto
+release `7365e0b8392`, where `returned_struct_free_v1.spl` gained
+nested-field ownership checks (3d0ce048690) in functions this fix does not
+touch. Red/green has not been re-run at the new tip.
