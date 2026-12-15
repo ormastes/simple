@@ -168,6 +168,9 @@ bootstrap_phase_c_small_host_single_unit_active() {
 }
 
 bootstrap_phase_c_apply_frontend_policy() {
+  # An enclosing owner's declared tree budget, if any: the two-pass MIR
+  # route in bootstrap_phase_c_run_tool_build keeps it when stricter.
+  pcb_inherited_tree_budget=${SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB:-}
   pcb_single_diagnostic=0
   pcb_small_host_single=0
   if [ "${BOOTSTRAP_PHASE_C_SINGLE_UNIT_DIAGNOSTIC:-0}" = 1 ]; then
@@ -361,9 +364,47 @@ bootstrap_phase_c_run_tool_build() {
   command -v bootstrap_tree_rss_row_cap_enter >/dev/null 2>&1 ||
     . "${source_root:?phase C tool build needs source_root for the tree RSS policy}/scripts/bootstrap/lib/tree-rss-policy.shs" ||
     return 1
+  command -v bootstrap_product_frontend_fanout_host >/dev/null 2>&1 ||
+    . "$source_root/scripts/bootstrap/lib/product-frontend-policy.shs" || return 1
   if bootstrap_tree_rss_row_cap_enter "$pcb_task"; then
+    # Two-pass MIR route on a non-fanout (Windows) host: one build thread
+    # selects SIMPLE_FILE_WORKERS=0, whose product share is the one-frontend
+    # 3000000 KiB. The compiler's MIR pool admits against that same tree
+    # budget, so with MIR sharding on it could never fit one MIR worker
+    # (~26 GiB) beside the coordinator and refused every row -- the remedy
+    # the tree RSS policy itself recommends ("pin the phase to one build
+    # thread"). Frontend pools stay at one worker through --threads 1; hand
+    # the row the enforced tree cap (or a stricter inherited enclosing
+    # budget). The compiler re-admits against it (shard_threads_guarded_floor_v1
+    # admits the one worker only when coordinator + estimate fit the cap
+    # under the enforcing guard) and refuses when one
+    # MIR worker does not fit: no serial fallback, nothing weakened.
+    # Bug phase2_one_thread_mir_admission_frontend_share_2026-12-15.
+    pcb_tb_was_set=${SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB+x}
+    pcb_tb_previous=${SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB-}
+    pcb_tb_cap=${SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB:-}
+    if ! bootstrap_product_frontend_fanout_host &&
+       [ "${SIMPLE_FILE_WORKERS:-0}" = 0 ] && [ "${SIMPLE_MIR_SHARDING:-0}" = 1 ]; then
+      case "$pcb_tb_cap" in
+        ''|0*|*[!0-9]*|??????????????????*) ;;
+        *)
+          pcb_tb_inherited=${pcb_inherited_tree_budget-$pcb_tb_previous}
+          case "$pcb_tb_inherited" in
+            ''|0*|*[!0-9]*|??????????????????*) ;;
+            *) [ "$pcb_tb_inherited" -ge "$pcb_tb_cap" ] || pcb_tb_cap=$pcb_tb_inherited ;;
+          esac
+          SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=$pcb_tb_cap
+          export SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB
+          printf 'verification_two_pass_mir_tree_budget_kib=%s\n' "$pcb_tb_cap" >&2 ;;
+      esac
+    fi
     run_matrix_task "$pcb_task" --verification-expect-executable="$pcb_output" \
       "$@" --threads "$pcb_threads" -o "$pcb_output" || pcb_status=$?
+    if [ -n "$pcb_tb_was_set" ]; then
+      SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=$pcb_tb_previous
+    else
+      unset SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB
+    fi
     bootstrap_tree_rss_row_cap_leave
   else
     printf 'process-timeout-policy-error: %s\n' "$bootstrap_tree_rss_refusal" >&2
