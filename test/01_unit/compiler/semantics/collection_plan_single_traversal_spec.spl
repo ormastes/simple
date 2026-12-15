@@ -19,8 +19,9 @@ spec-local frame counter driven by the generated HIR child expansion.
 The fixtures cover nested, opaque-split and argument-owned method chains,
 chains under for/loop/while/lambda domains, a malformed admitted call, an
 extern function, a canonical loop block, and the invalid-registry,
-empty-registry and invalid-function-symbol gates. Builtin bracket chains over
-declared structs are not built here. This is a visit-count bound, not a
+empty-registry and invalid-function-symbol gates, plus one three-filter builtin
+bracket chain over a declared struct (literal predicates only; no u32 range
+recipe or projected map). This is a visit-count bound, not a
 measured wall-time claim.
 
 ## Verification guidance and troubleshooting
@@ -37,6 +38,7 @@ use std.spec.*
 use compiler.common.diagnostics.span.{Span}
 use compiler.common.dependency.visibility.{Visibility}
 use compiler.common.attributes.{FunctionAttr}
+use compiler.types.type_layout.{layoutattr_default_}
 use compiler.hir.hir_types.*
 use compiler.hir.hir_definitions.*
 use compiler.hir.generated.hir_children.{
@@ -93,15 +95,52 @@ fn ts_function(id: i64, extern_: bool, body: HirBlock) -> HirFunction:
         is_gpu_kernel: false, gpu_target: "", gpu_backend_order: "")
 
 fn ts_module(functions: [HirFunction]) -> HirModule:
+    ts_module_with_structs(functions, {})
+
+fn ts_module_with_structs(functions: [HirFunction], structs: Dict<SymbolId, HirStruct>) -> HirModule:
     var fns: Dict<SymbolId, HirFunction> = {}
     for f in functions:
         fns[f.symbol] = f
     HirModule(
         name: "fixture", path: "", imports: [], exports: [], domain_blocks: [],
         symbols: SymbolTable.new(), functions: fns, gpu_function_targets: {},
-        gpu_function_backend_orders: {}, classes: {}, structs: {}, enums: {},
+        gpu_function_backend_orders: {}, classes: {}, structs: structs, enums: {},
         bitfields: {}, traits: {}, impls: [], constants: {}, static_asserts: [],
         aop_advices: [], di_bindings: [], arch_rules: [], mock_decls: [], types: [])
+
+fn ts_record_type() -> HirType:
+    ts_ty(HirTypeKind.Named(SymbolId(id: 70), []))
+
+fn ts_rows_type() -> HirType:
+    ts_ty(HirTypeKind.Array(ts_record_type(), None))
+
+fn ts_bracket_filter(receiver: HirExpr, row_id: i64, line: i64) -> HirExpr:
+    # `rows[true]`: a builtin filter whose implicit row predicate is a literal.
+    val row = HirParam(symbol: SymbolId(id: row_id), name: ":collection-row:{row_id}",
+        type_: ts_record_type(), has_default: false, default: ts_unit(),
+        span: ts_span(line), is_mutable: false)
+    val predicate = ts_expr(HirExprKind.Lambda([row],
+        ts_expr(HirExprKind.BoolLit(true), ts_ty(HirTypeKind.Bool), line), []),
+        ts_ty(HirTypeKind.Bool), line)
+    ts_expr(HirExprKind.MethodCall(receiver, "filter",
+        [HirCallArg(has_name: false, name: "", value: predicate, span: ts_span(line))],
+        MethodResolution.BuiltinCollection(CollectionBuiltinOperation.ArrayFilter)),
+        ts_rows_type(), line)
+
+fn ts_bracket_module() -> HirModule:
+    val rows = ts_expr(HirExprKind.NamedVar(SymbolId(id: 69), "rows"), ts_rows_type(), 2)
+    val chain = ts_bracket_filter(ts_bracket_filter(ts_bracket_filter(rows, 71, 3), 72, 4), 73, 5)
+    var structs: Dict<SymbolId, HirStruct> = {}
+    structs[SymbolId(id: 70)] = HirStruct(symbol: SymbolId(id: 70), name: "Rec", type_params: [],
+        fields: [], visibility: Visibility.Private, is_public: false,
+        has_doc_comment: false, doc_comment: "", span: ts_span(1),
+        has_layout_attr: false, layout_attr: layoutattr_default_(),
+        has_platform_attr: false, platform_has_error: false,
+        platform_has_warning: false, platform_diagnostic_message: "",
+        platform_diagnostic_line: 0, is_generic_template: false,
+        has_specialization_of: false, specialization_of: "",
+        type_bindings: {})
+    ts_module_with_structs([ts_function(20, false, ts_block([chain]))], structs)
 
 fn ts_summary(symbol_id: i64, stable_name: text, operation: HirPerfOperationKind,
     cost: HirPerfCostClass, cardinality: HirPerfCardinality,
@@ -206,17 +245,42 @@ impl HirChildFrameSink for TsFrameCounter:
     me push_hir_child_frame(frame: HirChildFrame):
         self.work.push(frame)
 
-fn ts_count_frames(module: HirModule) -> i64:
-    var counter = TsFrameCounter(work: [])
+fn ts_count_from(root: HirChildFrame) -> i64:
+    var counter = TsFrameCounter(work: [root])
     var count = 0
+    while counter.work.len() > 0:
+        val frame: HirChildFrame = counter.work.pop().unwrap()
+        count = count + 1
+        hir_expand_child_frames_reverse(frame, counter)
+    count
+
+fn ts_count_frames(module: HirModule) -> i64:
+    var count = 0
+    for function in module.functions.values():
+        if not function.is_extern:
+            count = count + ts_count_from(HirChildFrame.Block(function.body))
+    count
+
+fn ts_loop_result_type_frames(module: HirModule) -> i64:
+    # Frames under the result type of every typed for/loop expression: the only
+    # generic frames the facts walk does not visit.
+    var counter = TsFrameCounter(work: [])
+    var skipped = 0
     for function in module.functions.values():
         if not function.is_extern:
             counter.work.push(HirChildFrame.Block(function.body))
             while counter.work.len() > 0:
                 val frame: HirChildFrame = counter.work.pop().unwrap()
-                count = count + 1
+                match frame:
+                    case HirChildFrame.Expr(expr):
+                        match expr.kind:
+                            case HirExprKind.For(_, _, _, _) | HirExprKind.Loop(_, _):
+                                if expr.has_type_:
+                                    skipped = skipped + ts_count_from(HirChildFrame.Type_(expr.type_))
+                            case _: pass_do_nothing
+                    case _: pass_do_nothing
                 hir_expand_child_frames_reverse(frame, counter)
-    count
+    skipped
 
 fn ts_invalid_registry() -> CollectionOperationRegistry:
     var registry = ts_chain_registry()
@@ -251,6 +315,21 @@ describe "collection module analysis matches its standalone oracles":
         expect(analysis.plans).to_equal(oracle.plans)
         expect(analysis.blockers).to_equal(oracle.blockers)
 
+    it "keeps one maximal bracket chain over a declared struct without suffix plans":
+        # @req REQ-007
+        # @capture(statistics): plan count, node count and plan/facts equality for a three-filter bracket chain
+        step("Analyze rows[true][true][true] over a declared record with an empty registry")
+        val module = ts_bracket_module()
+        val registry = CollectionOperationRegistry.new("bracket-v1")
+        val analysis = analyze_collection_module_v1(module, registry)
+        val oracle = ts_oracle_regions(module, registry)
+        expect(oracle.plans.len()).to_equal(1)  # oracle: one logical bracket region; no suffix plan for the inner two filters
+        expect(oracle.plans[0].nodes.len()).to_equal(4)  # oracle: Source plus three filter nodes
+        expect(oracle.blockers.len()).to_equal(0)  # oracle: bracket admission failures are never blockers, and this chain is admitted
+        expect(analysis.facts).to_equal(collect_hir_perf_facts(module, registry))
+        expect(analysis.plans).to_equal(oracle.plans)
+        expect(analysis.blockers).to_equal(oracle.blockers)
+
     it "keeps facts while the registry and function gates disable regions":
         # @req REQ-007 REQ-009
         # @capture(statistics): plan and blocker equality for invalid registry, empty registry and invalid function symbol
@@ -273,6 +352,7 @@ describe "collection module analysis is one HIR traversal":
         step("Count one generic pass over each non-extern body and compare the analysis visit counter")
         for case_ in [(ts_chain_module(20), ts_chain_registry()),
                       (ts_canonical_loop_module(), ts_append_registry()),
+                      (ts_bracket_module(), CollectionOperationRegistry.new("bracket-v1")),
                       (ts_chain_module(20), ts_invalid_registry()),
                       (ts_chain_module(-5), ts_chain_registry())]:
             val module = case_.0
@@ -282,6 +362,6 @@ describe "collection module analysis is one HIR traversal":
             expect(one_pass > 0).to_equal(true)
             # The facts walk expands for/loop children directly and so skips only
             # their result-type frames, which hold no expression or block frames.
-            expect(one_pass <= generic).to_equal(true)
+            expect(generic - one_pass).to_equal(ts_loop_result_type_frames(module))  # oracle: one generic pass minus exactly the for/loop result-type subtrees
             val analysis = analyze_collection_module_v1(module, registry)
             expect(analysis.hir_frames_visited).to_equal(one_pass)  # oracle: the whole analysis spends exactly one facts pass, not facts plus a second region walk

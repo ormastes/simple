@@ -124,10 +124,11 @@ AVL counters of the selected ordered storage (-1 when ordered is not selected).
 transition replay vs an independent model from every representation, a
 text-map collision promotion, linear <= n comparisons and the ordered-bound
 table at n=16..128 under a no-hash (deterministic worst-case) profile. It runs
-in-process on the interpreter in ~10 s. AC01-05/07/08 stay NOT_IMPLEMENTED
-(need compiled selection, two-workload capture/admit/explain, an atomic
-multi-owner profile publisher, optimizer-to-MIR lowering, HIR/SCC compile
-counters, and Linux/WSL host receipts respectively).
+in-process on the interpreter in ~10 s. The umbrella AC01-05/07/08 examples
+still fail NOT_IMPLEMENTED (need compiled selection, two-workload
+capture/admit/explain, an atomic multi-owner profile publisher,
+optimizer-to-MIR lowering, AC07's remaining counters/cached summaries, and
+Linux/WSL host receipts respectively); the AC07 plan row is PARTIAL.
 
 Added 2026-12-15 (umbrella item 7 AC07, one traversal): `analyze_collection_module_v1`
 no longer runs a second region walk. Region discovery is a `HirPerfFrameObserver`
@@ -135,7 +136,10 @@ no longer runs a second region walk. Region discovery is a `HirPerfFrameObserver
 (`collect_hir_perf_facts_observed` in `perf_facts/collector.spl`); per-frame
 tags reproduce `CollectionRegionCollectorV1.scan` pruning (0 live, -1 no region
 below, n>0 = receiver-spine call of an admitted chain). Counters:
-`HirPerfFacts.frames_visited` and `CollectionModuleAnalysisV1.hir_frames_visited`.
+`HirPerfFacts.frames_visited` and `CollectionModuleAnalysisV1.hir_frames_visited`;
+the counter covers work-stack pops only (it detects a reintroduced second scan,
+not a walk that bypasses both counters).
 Oracle spec: `test/01_unit/compiler/semantics/collection_plan_single_traversal_spec.spl`
-(fused facts/plans/blockers == standalone walkers; visits == one facts pass).
-Not covered there: builtin bracket chains over declared structs.
+checks on fixtures that fused facts/plans/blockers == standalone walkers
+(including a three-filter bracket chain over a declared struct) and that visits
+== one facts pass. Not covered there: u32-range recipes and projected bracket maps.
