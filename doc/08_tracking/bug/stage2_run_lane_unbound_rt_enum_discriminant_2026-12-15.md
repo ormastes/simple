@@ -1,7 +1,7 @@
 # Stage 2 `run` lane has no binding for `rt_enum_discriminant`
 
 **Filed:** 2026-12-15 (lane sub4-call-rss)
-**Status:** open (P2)
+**Status:** verification_pending (P2) — fix landed in d627f885eb6; Stage 2 run blocked by `stage2_run_lane_unbound_rt_dict_contains_2026-12-15`
 
 ## Symptom
 
