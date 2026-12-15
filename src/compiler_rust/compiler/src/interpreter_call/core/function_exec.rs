@@ -2822,8 +2822,11 @@ fn write_back_mutable_arguments(
                 }
                 if let Some(callee_val) = local_env.get(&param_name).cloned() {
                     // Value-type structs (task #91) keep VALUE semantics: a
-                    // struct passed as `obj.field` is not mutated back either.
-                    if !is_value_type_struct(&callee_val, classes)
+                    // struct passed as `obj.field` is not mutated back either,
+                    // unless the parameter writes back (`mut`, or a `me`
+                    // receiver: `f(o.inner)` against `me f(self: Inner)`).
+                    // Mirrors the identifier-argument arm above.
+                    if (field_param_is_mut || !is_value_type_struct(&callee_val, classes))
                         && matches!(
                             callee_val,
                             Value::Array(_) | Value::ByteArray(_) | Value::Dict(_) | Value::Object { .. } | Value::Tuple(_)
