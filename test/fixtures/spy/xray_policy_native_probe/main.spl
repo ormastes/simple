@@ -1,0 +1,123 @@
+# Stage-2 native probe for compiler.driver.driver_xray_policy (Todo 1207).
+# Compiles and runs natively to exercise XRay/Spy policy resolution, never-list
+# filtering, sanitizer extension admission, and SDN trace instrumentation parsing.
+# Supports `--deliberate-red` exiting with status 1 to prove non-vacuous checks.
+
+#![allow(primitive_api)]
+# reason: Standalone native qualification probe returning POSIX exit code 0 or 1.
+
+use std.nogc_sync_mut.sffi.cli_args.{cli_get_args}
+use compiler.common.driver_compile_options.{TargetBuildProfileV1}
+use compiler.driver.driver_xray_policy.{
+    XrayBuildPolicy,
+    xray_policy_resolve,
+    spy_mode_resolve_v1,
+    xray_is_never_instrumented_module_v1,
+    xray_admit_sanitizer_ext_v1,
+    xray_sdn_trace_instrumentation,
+    xray_trace_instrumentation_enabled,
+    xray_option_identity_suffix
+}
+
+fn check(cond: bool, msg: text, failures: [text]) -> [text]:
+    if not cond:
+        var out = failures
+        out.push(msg)
+        return out
+    failures
+
+fn main() -> i64:
+    val args = cli_get_args()
+    var deliberate_red = false
+    for a in args:
+        if a == "--deliberate-red":
+            deliberate_red = true
+
+    var failures: [text] = []
+
+    # 1. xray_policy_resolve: Cranelift rejected, LLVM AOT native admitted
+    match xray_policy_resolve(true, "aot", "cranelift", false, "native"):
+        case Ok(_):
+            failures = check(false, "cranelift should be rejected", failures)
+        case Err(msg):
+            failures = check(msg.contains("XRAY-E-UNSUPPORTED-TARGET"), "cranelift error code", failures)
+
+    match xray_policy_resolve(true, "aot", "llvm", false, "native"):
+        case Ok(pol):
+            failures = check(pol.enabled and pol.include_tail_exit and not pol.balanced, "llvm policy fields", failures)
+        case Err(msg):
+            failures = check(false, "llvm should resolve: {msg}", failures)
+
+    # 2. Release profile forbids XRay/Spy instrumentation
+    match xray_policy_resolve(true, "aot", "native", true, "native"):
+        case Ok(_):
+            failures = check(false, "release should reject xray", failures)
+        case Err(msg):
+            failures = check(msg.contains("TARGET-PROFILE-E-CONFLICT"), "release conflict code", failures)
+
+    # 3. Non-AOT mode & non-native output rejected
+    match xray_policy_resolve(true, "interpreter", "llvm", false, "native"):
+        case Ok(_):
+            failures = check(false, "interpreter mode should reject xray", failures)
+        case Err(msg):
+            failures = check(msg.contains("XRAY-E-UNSUPPORTED-TARGET"), "non-aot code", failures)
+
+    # 4. spy_mode_resolve_v1 balanced vs full_functions vs off
+    match spy_mode_resolve_v1("balanced", "aot", "native", TargetBuildProfileV1.Debug, "native"):
+        case Ok(pol):
+            failures = check(pol.enabled and pol.balanced and not pol.include_tail_exit, "balanced policy", failures)
+        case Err(msg):
+            failures = check(false, "balanced should resolve: {msg}", failures)
+
+    match spy_mode_resolve_v1("full_functions", "aot", "llvm", TargetBuildProfileV1.Debug, "native"):
+        case Ok(pol):
+            failures = check(pol.enabled and not pol.balanced and pol.include_tail_exit, "full_functions policy", failures)
+        case Err(msg):
+            failures = check(false, "full_functions should resolve: {msg}", failures)
+
+    match spy_mode_resolve_v1("off", "aot", "cranelift", TargetBuildProfileV1.Release, "smf"):
+        case Ok(pol):
+            failures = check(not pol.enabled, "off mode resolves disabled", failures)
+        case Err(msg):
+            failures = check(false, "off should always resolve: {msg}", failures)
+
+    # 5. Never-instrumented module filter & sanitizer ext gate
+    failures = check(xray_is_never_instrumented_module_v1("std.nogc_sync_mut.sanitizer.mod"), "sanitizer never-list", failures)
+    failures = check(xray_is_never_instrumented_module_v1("lib.common.trace.observer_v1"), "trace never-list", failures)
+    failures = check(not xray_is_never_instrumented_module_v1("app.demo.worker"), "user module instrumented", failures)
+
+    match xray_admit_sanitizer_ext_v1(["simple.trace/sanitizer-v1"], false):
+        case Ok(_):
+            failures = check(false, "unprepared sanitizer ext must reject", failures)
+        case Err(_):
+            failures = check(true, "unprepared rejected", failures)
+
+    match xray_admit_sanitizer_ext_v1(["simple.trace/sanitizer-v1"], true):
+        case Ok(admitted):
+            failures = check(admitted, "prepared sanitizer ext admitted", failures)
+        case Err(_):
+            failures = check(false, "prepared sanitizer ext should succeed", failures)
+
+    # 6. SDN trace.instrumentation extraction + identity suffix
+    val sdn_val = xray_sdn_trace_instrumentation("name: demo\ntrace:\n  instrumentation: \"dynamic\" # runtime patch\n")
+    failures = check(sdn_val == "dynamic", "sdn extract dynamic (got '{sdn_val}')", failures)
+    match xray_trace_instrumentation_enabled(sdn_val):
+        case Ok(en):
+            failures = check(en, "dynamic enabled", failures)
+        case Err(msg):
+            failures = check(false, "dynamic valid: {msg}", failures)
+
+    failures = check(xray_option_identity_suffix(true).contains("xray=on"), "identity suffix on", failures)
+    failures = check(xray_option_identity_suffix(false) == "", "identity suffix off", failures)
+
+    if deliberate_red:
+        failures = check(false, "deliberate-red assertion tripped", failures)
+
+    if failures.len() > 0:
+        for f in failures:
+            print "FAIL: {f}"
+        print "SPY_XRAY_POLICY_NATIVE_PROBE: FAIL ({failures.len()} failures)"
+        return 1
+
+    print "SPY_XRAY_POLICY_NATIVE_PROBE: PASS (8 policy, never-list, sanitizer-ext, and SDN checks green)"
+    0

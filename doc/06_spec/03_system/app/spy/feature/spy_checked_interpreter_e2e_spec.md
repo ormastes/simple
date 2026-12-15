@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 2 | 2 | 0 | 0 |
+| 3 | 3 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -20,7 +20,7 @@ System end-to-end verification for `simple spy`: stateful session epochs and ide
 | Category | Application |
 | Status | Active |
 | Source | `test/03_system/app/spy/feature/spy_checked_interpreter_e2e_spec.spl` |
-| Updated | 2026-12-14 |
+| Updated | 2026-12-15 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and Audience
@@ -171,12 +171,54 @@ expect(capture_jnt).to_contain("rep=0|jnt=0")
 
 </details>
 
+#### preserves positional run <file.spl> for standalone simple_spy while stripping driver wrappers
+
+- Verify spy_extract_cli_args_v1 handles standalone binary vs simple driver script invocations
+   - Expected: standalone.len() equals `expected_standalone_len`
+   - Expected: standalone[0] equals `run`
+   - Expected: standalone[1] equals `/tmp/target.spl`
+   - Expected: via_run.len() equals `expected_run_len`
+   - Expected: via_run[0] equals `run`
+   - Expected: via_direct.len() equals `expected_direct_len`
+   - Expected: via_direct[0] equals `capabilities`
+   - Expected: empty_args.len() equals `expected_empty_len`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 18 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-SPY-015
+step("Verify spy_extract_cli_args_v1 handles standalone binary vs simple driver script invocations")
+val standalone = spy_extract_cli_args_v1(["/tmp/simple_spy", "run", "/tmp/target.spl", "--engine", "mir"])
+val via_run = spy_extract_cli_args_v1(["bin/simple", "run", "src/app/spy/main.spl", "run", "/tmp/target.spl"])
+val via_direct = spy_extract_cli_args_v1(["bin/simple", "src/app/spy/main.spl", "capabilities"])
+val empty_args = spy_extract_cli_args_v1([])
+val expected_standalone_len: i64 = 4 # explained: ["run", "/tmp/target.spl", "--engine", "mir"]
+val expected_run_len: i64 = 2 # explained: ["run", "/tmp/target.spl"]
+val expected_direct_len: i64 = 1 # explained: ["capabilities"]
+val expected_empty_len: i64 = 0 # explained: empty argv yields empty list
+expect(standalone.len()).to_equal(expected_standalone_len)
+expect(standalone[0]).to_equal("run")
+expect(standalone[1]).to_equal("/tmp/target.spl")
+expect(via_run.len()).to_equal(expected_run_len)
+expect(via_run[0]).to_equal("run")
+expect(via_direct.len()).to_equal(expected_direct_len)
+expect(via_direct[0]).to_equal("capabilities")
+expect(empty_args.len()).to_equal(expected_empty_len)
+```
+
+</details>
+
 ## Scenario Summary
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 2 |
-| Active scenarios | 2 |
+| Total scenarios | 3 |
+| Active scenarios | 3 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
@@ -186,4 +228,4 @@ expect(capture_jnt).to_contain("rep=0|jnt=0")
 
 ## Provenance
 
-Source: `test/03_system/app/spy/feature/spy_checked_interpreter_e2e_spec.spl`; SHA-256: `2dd6bd100d24a7a9c98e53e2cb9fb207cbd99dc9bb3c8f4963422f648ec66de3`.
+Source: `test/03_system/app/spy/feature/spy_checked_interpreter_e2e_spec.spl`; SHA-256: `86e5dbb61ef1a511178bb2ba80600c65dde3f2f985a8311fe1536ac93d8c7f7b`.
