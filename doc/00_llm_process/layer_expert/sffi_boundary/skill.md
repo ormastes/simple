@@ -74,7 +74,18 @@ See the sffi_v2_hardening feature note (#10182; #10345 merged).
   `text_arg_indices`; `rt_vulkan_create_swapchain`: 3-way verified 6x `i64 -> i64`;
   `rt_memcpy`: 3-way verified `(i64, i64, i64) -> i64`; `sys_get_args`: 3-way
   verified `() -> i64` alias of `rt_get_args` + added `runtime.h` forward decl;
-  uncontracted pool 479 -> 472, covered 1955 -> 1962). Remaining 472 uncontracted
+  uncontracted pool 479 -> 472, covered 1955 -> 1962).
+  Wave 7 reconciled 22 exact 2-way (C == Rust) Bucket-2 symbols (`rt_array_all/any`,
+  `rt_closure_retain/release`, `rt_coverage_dump_sdn_cstr`, `rt_dict_get/set_i64_raw`,
+  `rt_dns_lookup_timeout_ms`, `rt_host_gpu_queue_emit_payload`,
+  `rt_numeric_dot_f64/sum_f64`, `rt_par_atomic_max/min/sub_i64`,
+  `rt_pbkdf2_hmac_sha1/256/384`, `rt_range`, `rt_value_print/println`,
+  `rt_vulkan_provider_device_count/is_available`), added missing `runtime.h` forward
+  decls (`rt_value_print/println`, `rt_range`, `rt_dns_lookup_timeout_ms`,
+  `rt_host_gpu_queue_emit_payload`, `rt_coverage_dump_sdn_cstr`), aligned
+  `tier_of("sys_get_args")` to `Sys` alongside `rt_get_args`, and kept
+  `rt_tls_server_create_from_der` skipped (4-arg C vs 3-arg Rust arity mismatch);
+  uncontracted pool 472 -> 450, covered 1962 -> 1984. Remaining 450 uncontracted
   symbols (8-bucket census):
   - 50 3-way present with non-trivial ABI/width/arity mismatch (`rt_simd_*` (21),
     `rt_vulkan_*` (12: 10 bool-vs-i64 returns + `compile_glsl`/`create_compute_pipeline`),
@@ -83,11 +94,8 @@ See the sffi_v2_hardening feature note (#10182; #10345 merged).
     `rt_get_argc`/`rt_set_args` (2), `rt_cuda_module_get_function` (1),
     `rt_event_loop_close`/`deregister` (2), `rt_file_read_text_at` (1),
     `rt_mkdir_p` (1), `rt_unix_socket_connect` (1), `rt_webgpu_upload_pixels` (1, `usize`)).
-  - 23 C+Rust without Simple `extern fn` twin (`rt_array_all/any`, `rt_closure_retain/release`,
-    `rt_coverage_dump_sdn_cstr`, `rt_dict_get/set_i64_raw`, `rt_dns_lookup_timeout_ms`,
-    `rt_host_gpu_queue_emit_payload`, `rt_numeric_dot_f64/sum_f64`, `rt_par_atomic_max/min/sub_i64`,
-    `rt_pbkdf2_hmac_sha1/256/384`, `rt_range`, `rt_tls_server_create_from_der` (also 4-arg vs 3-arg),
-    `rt_value_print/println`, `rt_vulkan_provider_device_count/is_available`).
+  - 1 C+Rust without Simple `extern fn` twin (`rt_tls_server_create_from_der`:
+    also 4-arg C vs 3-arg Rust arity mismatch).
   - 12 C+Simple without `compiler_rust/runtime` twin (`rt_webgpu_*` (5), `rt_opencl_create_*` (2,
     also `const char*` vs `text`), `rt_simple_sandbox_section_*` (2), `__simple_runtime_init/shutdown` (2),
     `rt_process_spawn_session_value` (1)).

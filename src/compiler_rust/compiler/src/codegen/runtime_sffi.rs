@@ -74,6 +74,7 @@ pub fn tier_of(name: &str) -> RuntimeFuncTier {
         || name.starts_with("rt_get_env")
         || name.starts_with("rt_set_env")
         || name.starts_with("rt_get_args")
+        || name == "sys_get_args"
         || name.starts_with("rt_platform_name")
         || name.starts_with("rt_term_enable_ansi")
         || name.starts_with("rt_term_get_size")
@@ -534,9 +535,12 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_array_min", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_array_max", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_array_enumerate", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_array_all", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_array_any", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_array_all_truthy", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_array_any_truthy", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_len", &[I64], &[I64]), // Generic length for any collection
+    RuntimeFuncSpec::new("rt_range", &[I64, I64], &[I64]),
     // =========================================================================
     // Tuple operations
     // =========================================================================
@@ -550,6 +554,8 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_dict_new", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_dict_set", &[I64, I64, I64], &[I8]),
     RuntimeFuncSpec::new("rt_dict_get", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_dict_get_i64_raw", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_dict_set_i64_raw", &[I64, I64, I64], &[I8]),
     RuntimeFuncSpec::new("rt_dict_len", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_dict_clear", &[I64], &[I8]),
     RuntimeFuncSpec::new("rt_dict_keys", &[I64], &[I64]),
@@ -870,6 +876,8 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_closure_release_fresh", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_closure_unscoped", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_closure_boundary_facts", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_closure_retain", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_closure_release", &[I64], &[I64]),
     // =========================================================================
     // Enum operations
     // =========================================================================
@@ -1051,6 +1059,8 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_typed_words_u64_raw_data_at", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_numeric_xor_sum_u64_data", &[I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_numeric_xor_sum_u64_repeated_data", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_numeric_sum_f64", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_numeric_dot_f64", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_typed_words_u64_push", &[I64, I64], &[I8]),
     RuntimeFuncSpec::new("rt_typed_words_u64_push_known_at", &[I64, I64, I64], &[I8]),
     RuntimeFuncSpec::new("rt_typed_words_u64_push_known_data_at", &[I64, I64, I64, I64], &[I8]),
@@ -1320,9 +1330,11 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_eprint_str", &[I64, I64], &[]), // ptr, len
     RuntimeFuncSpec::new("rt_eprintln_str", &[I64, I64], &[]), // ptr, len
     RuntimeFuncSpec::new("rt_print_value", &[I64], &[]),    // RuntimeValue
+    RuntimeFuncSpec::new("rt_value_print", &[I64], &[]),    // RuntimeValue alias
     RuntimeFuncSpec::new("print_raw", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_stdout_write", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_println_value", &[I64], &[]),  // RuntimeValue
+    RuntimeFuncSpec::new("rt_value_println", &[I64], &[]),  // RuntimeValue alias
     RuntimeFuncSpec::new("rt_eprint_value", &[I64], &[]),   // RuntimeValue
     RuntimeFuncSpec::new("rt_eprintln_value", &[I64], &[]), // RuntimeValue
     RuntimeFuncSpec::new("rt_read_stdin_line", &[], &[I64]), // -> RuntimeValue (string)
@@ -1401,6 +1413,11 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_host_gpu_lane_last_phase", &[], &[I64]),
     RuntimeFuncSpec::new("rt_host_gpu_queue_reset", &[], &[]),
     RuntimeFuncSpec::new("rt_host_gpu_queue_emit", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new(
+        "rt_host_gpu_queue_emit_payload",
+        &[I64, I64, I64, I64, I64],
+        &[I64],
+    ),
     // Native Draw IR queue packets carry their serialized payload across the
     // runtime boundary as a text pointer (the C facade owns the storage).
     RuntimeFuncSpec::new(
@@ -1788,6 +1805,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_coverage_path_finalize", &[I32], &[]),
     // rt_coverage_dump_sdn() -> *mut i8
     RuntimeFuncSpec::new("rt_coverage_dump_sdn", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_coverage_dump_sdn_cstr", &[], &[I64]),
     // rt_coverage_free_sdn(ptr: *mut i8) -> ()
     RuntimeFuncSpec::new("rt_coverage_free_sdn", &[I64], &[]),
     // rt_coverage_clear() -> ()
@@ -2211,7 +2229,9 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_cuda_signal_external_semaphore", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_cuda_destroy_external_semaphore", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_is_available", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_provider_is_available", &[], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_device_count", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_provider_device_count", &[], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_async_session_create", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_async_session_supported", &[], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_async_session_create_with_wait", &[I64, I64], &[I64]),
@@ -3060,8 +3080,11 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_par_atomic_i64_is_lock_free", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_par_atomic_load_i64", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_par_atomic_add_i64", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_par_atomic_sub_i64", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_par_atomic_xchg_i64", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_par_atomic_cmpxchg_i64", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_par_atomic_min_i64", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_par_atomic_max_i64", &[I64, I64], &[I64]),
     // Structured logging configuration and emission (runtime_native.c == log_sffi.rs == src/app/io/mod.spl)
     RuntimeFuncSpec::new("rt_log_set_global_level", &[I64], &[]),
     RuntimeFuncSpec::new("rt_log_get_global_level", &[], &[I64]),
@@ -3098,9 +3121,13 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_random_randint", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_random_uniform", &[F64, F64], &[F64]),
     RuntimeFuncSpec::new("rt_dns_lookup", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_dns_lookup_timeout_ms", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_interp_cstr", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_string_parse_int", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_text_to_bytes", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_pbkdf2_hmac_sha1", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_pbkdf2_hmac_sha256", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_pbkdf2_hmac_sha384", &[I64, I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_pbkdf2_hmac_sha512", &[I64, I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_serial_open", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_serial_close", &[I64], &[I64]),
@@ -4593,10 +4620,54 @@ mod tests {
             ("rt_engine2d_simd_fill_row_u32", &[I64, I64], &[I64], Core),
             ("rt_engine2d_simd_fill_rows_u32", &[I64, I64, I64, I64], &[I64], Core),
             ("rt_cuda_module_load", &[I64, I64], &[I64], Core),
-            ("sys_get_args", &[], &[I64], Core),
+            ("sys_get_args", &[], &[I64], Sys),
             ("rt_log_is_enabled", &[I64, I64, I64], &[I64], Core),
         ];
         assert_eq!(cases.len(), 7);
+        for &(name, params, returns, expected_tier) in cases {
+            assert!(simple_common::RUNTIME_SYMBOL_NAMES.contains(&name), "{name}");
+            let mut entries = RUNTIME_FUNCS.iter().filter(|spec| spec.name == name);
+            let spec = entries.next().unwrap_or_else(|| panic!("missing {name}"));
+            assert!(entries.next().is_none(), "duplicate {name}");
+            assert_eq!(spec.params, params, "{name}");
+            assert_eq!(spec.returns, returns, "{name}");
+            assert_eq!(spec.tier(), expected_tier, "{name}");
+        }
+    }
+
+    #[test]
+    fn wave7_reconciled_2way_runtime_abis_are_registered_exactly() {
+        use RuntimeFuncTier::*;
+        let cases: &[(&str, &[types::Type], &[types::Type], RuntimeFuncTier)] = &[
+            ("rt_array_all", &[I64, I64], &[I64], Alloc),
+            ("rt_array_any", &[I64, I64], &[I64], Alloc),
+            ("rt_closure_retain", &[I64], &[I64], Alloc),
+            ("rt_closure_release", &[I64], &[I64], Alloc),
+            ("rt_coverage_dump_sdn_cstr", &[], &[I64], Sys),
+            ("rt_dict_get_i64_raw", &[I64, I64], &[I64], Alloc),
+            ("rt_dict_set_i64_raw", &[I64, I64, I64], &[I8], Alloc),
+            ("rt_dns_lookup_timeout_ms", &[I64, I64], &[I64], Core),
+            (
+                "rt_host_gpu_queue_emit_payload",
+                &[I64, I64, I64, I64, I64],
+                &[I64],
+                Ext,
+            ),
+            ("rt_numeric_dot_f64", &[I64, I64], &[I64], Core),
+            ("rt_numeric_sum_f64", &[I64], &[I64], Core),
+            ("rt_par_atomic_max_i64", &[I64, I64], &[I64], Ext),
+            ("rt_par_atomic_min_i64", &[I64, I64], &[I64], Ext),
+            ("rt_par_atomic_sub_i64", &[I64, I64], &[I64], Ext),
+            ("rt_pbkdf2_hmac_sha1", &[I64, I64, I64, I64], &[I64], Core),
+            ("rt_pbkdf2_hmac_sha256", &[I64, I64, I64, I64], &[I64], Core),
+            ("rt_pbkdf2_hmac_sha384", &[I64, I64, I64, I64], &[I64], Core),
+            ("rt_range", &[I64, I64], &[I64], Core),
+            ("rt_value_print", &[I64], &[], Core),
+            ("rt_value_println", &[I64], &[], Core),
+            ("rt_vulkan_provider_device_count", &[], &[I64], Core),
+            ("rt_vulkan_provider_is_available", &[], &[I64], Core),
+        ];
+        assert_eq!(cases.len(), 22);
         for &(name, params, returns, expected_tier) in cases {
             assert!(simple_common::RUNTIME_SYMBOL_NAMES.contains(&name), "{name}");
             let mut entries = RUNTIME_FUNCS.iter().filter(|spec| spec.name == name);
