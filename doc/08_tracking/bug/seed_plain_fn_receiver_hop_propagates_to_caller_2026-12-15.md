@@ -74,9 +74,10 @@ including a class-typed field of a struct receiver, are unchanged. Inside the pl
 `self` still sees the write (`hop_free_inner` returns 3 while the caller keeps 0, matching the JIT).
 
 Cost control: a body whose only write-capable uses of `self` are rooted at a single container field
-(`self.items.push(v)`, `self.items[i] = v`, `f(self.items)`) takes no snapshot when those fields hold
+(`self.items.push(v)`, `self.items[i] = v`, `f(self.items)`; a deeper argument such as
+`f(self.mid.inner)` or `f(self.boxes[0])` always snapshots) takes no snapshot when those fields hold
 an Array/Dict/ByteArray at entry (`plain_method_self_container_fields`, a budgeted fail-closed AST
-scan cached per method); otherwise a read-only call pays one refcount bump and a pointer compare
+scan cached per method and cleared with `FUNCTION_MODULE_OWNER`); otherwise a read-only call pays one refcount bump and a pointer compare
 (`publish_method_receiver` returns the callee's value untouched when it never wrote). A body that
 mixes an in-place container push with a scalar-capable hop copies the container on write.
 

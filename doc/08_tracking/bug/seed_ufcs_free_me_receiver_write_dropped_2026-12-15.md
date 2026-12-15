@@ -44,12 +44,14 @@ through method dispatch, which does not apply `me` receiver write-back to a free
   A plain `fn` first parameter still returns `None` (no write-back, same as its direct call).
 - HIR `ufcs_local_free_fn_callee` (`hir/lower/expr/mod.rs`) lowers `recv.f(args)` as the direct
   call `f(recv, args)` when the receiver is a local or module-variable place of a user struct type
-  that has no method or trait method `f` and `f`'s first parameter/arity accept the call.
+  that has no method, trait method or field `f` (a callable field `s.cb(v)` stays a field call) and
+  `f`'s first parameter/arity accept the call. An imported struct's own method `m` still wins over a
+  local free `fn m` (probed: 3 on both seeds).
 
 Specs (same cases, engine differential): `test/01_unit/compiler/backend/seed_me_writeback_followups_spec.spl` (interpreter) and `test/01_unit/compiler/95.interp/interpreter/jit_me_writeback_followups_spec.spl` (`@jit_spec_entry`, cranelift JIT).
 Red on the base seed (`831dc339f94`, sha256 `4dd1e9dbb9577fc5`): interpreter `a.fu_bump(4)` leaves
-`a.n == 0` (interpreter file 13/24); JIT file `executed=0 reason=unresolved-symbol`. Green on the
-fixed seed: both 24/24.
+`a.n == 0` (interpreter file 15/27); JIT file `executed=0 reason=unresolved-symbol`. Green on the
+fixed seed: both 27/27.
 
 Limit: the JIT rewrite covers free functions declared in the same module (`local_free_fn_ufcs_sigs`,
 which also needs a declared parameter type). UFCS to an imported free function still reaches the

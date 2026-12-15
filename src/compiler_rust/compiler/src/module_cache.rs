@@ -630,6 +630,7 @@ pub fn clear_module_cache() {
     MODULE_ENV_BY_OWNER.with(|cache| cache.borrow_mut().clear());
     MODULE_GLOBAL_BINDINGS_BY_OWNER.with(|cache| cache.borrow_mut().clear());
     FUNCTION_MODULE_OWNER.with(|cache| cache.borrow_mut().clear());
+    crate::interpreter::interpreter_call::clear_plain_method_self_writes();
     FUNCTION_OVERLOADS.with(|cache| cache.borrow_mut().clear());
     MODULES_LOADING.with(|loading| loading.borrow_mut().clear());
     MODULE_LOAD_DEPTH.with(|depth| *depth.borrow_mut() = 0);

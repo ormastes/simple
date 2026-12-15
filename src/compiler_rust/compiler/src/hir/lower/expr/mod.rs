@@ -2258,7 +2258,7 @@ impl Lowerer {
     /// exactly that guess without also skipping a real `A.join() -> text?`
     /// that shares the declared id.
     /// UFCS to a free function of this module (`recv.f(args)` with no method
-    /// `f` on `recv`'s type): the callee name, when the receiver is a local
+    /// or field `f` on `recv`'s type): the callee name, when the receiver is a local
     /// or module-variable place (`x`, `x.f`, `x[i]`) of a user struct/class type that has no
     /// method or trait method of that name, and `f`'s first parameter and
     /// arity accept the call (`ufcs_free_fn_return_type`). The seed JIT had no
@@ -2287,8 +2287,10 @@ impl Lowerer {
             return None;
         }
         let recv_ty = self.infer_type(receiver, ctx).ok()?;
-        if !matches!(self.module.types.get(recv_ty), Some(HirType::Struct { .. })) {
-            return None;
+        // A field of that name is a callable field (`s.cb(v)`), not UFCS.
+        match self.module.types.get(recv_ty) {
+            Some(HirType::Struct { fields, .. }) if !fields.iter().any(|(name, _)| name == method) => {}
+            _ => return None,
         }
         let type_name = self.module.types.get_type_name(recv_ty)?.to_string();
         if self.method_return_types.contains_key(&format!("{type_name}.{method}"))

@@ -1531,6 +1531,7 @@ pub fn clear_interpreter_state() {
     MODULE_ENV_BY_OWNER.with(|cell| cell.borrow_mut().clear());
     MODULE_GLOBAL_BINDINGS_BY_OWNER.with(|cell| cell.borrow_mut().clear());
     FUNCTION_MODULE_OWNER.with(|cell| cell.borrow_mut().clear());
+    crate::interpreter::interpreter_call::clear_plain_method_self_writes();
     CURRENT_EXEC_MODULE.with(|cell| *cell.borrow_mut() = None);
 
     // Clear DI singletons

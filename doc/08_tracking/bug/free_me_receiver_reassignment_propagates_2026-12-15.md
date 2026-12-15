@@ -50,6 +50,11 @@ the slot bound to it. A place RHS is already snapshotted by `copy_if_value_type`
 w.n = 1` leaves `other` unchanged; `w = T(n: w.n + 10, ..)` reads before writing. Class-typed and
 scalar `mut` reassignments were probed and already agree (0 on both engines); left as is.
 
+Limits: the overwrite is not applied inside a lambda body or to a local the array-release proof
+tracks (`replaced_snapshots`); those keep the slot rebind. `native-build` could not be exercised:
+the seed fails to lower `src/app/cli/native_build_main.spl` identically on the base and fixed seeds
+(E-OPTION-ARG), so only the JIT lane is verified.
+
 Specs (same cases, engine differential): `test/01_unit/compiler/backend/seed_me_writeback_followups_spec.spl` (interpreter) and `test/01_unit/compiler/95.interp/interpreter/jit_me_writeback_followups_spec.spl` (`@jit_spec_entry`, cranelift JIT).
 Red on the base seed (JIT): 77/66/55 shapes all leave `n == 0`. Green: 77, 66, 55, copy 1/5,
 conditional reassignment before an early return 7, on both engines.

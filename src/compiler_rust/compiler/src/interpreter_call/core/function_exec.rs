@@ -1728,9 +1728,17 @@ pub(crate) fn plain_method_value_receiver(
 
 thread_local! {
     /// `plain_method_self_container_fields` per method body, keyed by the
-    /// `FunctionDef` address (same keying as `FUNCTION_MODULE_OWNER`).
+    /// `FunctionDef` address (same keying as `FUNCTION_MODULE_OWNER`, and
+    /// cleared with it by `clear_plain_method_self_writes`, so a reused
+    /// address never inherits another body's verdict).
     static PLAIN_METHOD_SELF_WRITES: std::cell::RefCell<HashMap<usize, Option<Vec<String>>>> =
         std::cell::RefCell::new(HashMap::new());
+}
+
+/// Drop the per-`FunctionDef` scan cache; called wherever
+/// `FUNCTION_MODULE_OWNER` (the other address-keyed side table) is cleared.
+pub(crate) fn clear_plain_method_self_writes() {
+    PLAIN_METHOD_SELF_WRITES.with(|cell| cell.borrow_mut().clear());
 }
 
 /// The `self` fields a plain method body may write, when every such write is
@@ -1771,16 +1779,14 @@ fn plain_method_self_container_fields(body: &Block) -> Option<Vec<String>> {
                 self.fields.push(field.to_string());
             }
         }
-        /// A value passed where the callee may write it back.
+        /// A value passed where the callee may write it back: exactly `self.f`
+        /// (noted), never `self` or a deeper place (`self.a.b`, `self.f[i]`).
         fn arg(&mut self, e: &Expr) -> bool {
             if let Some(f) = self_field(e) {
                 self.note(f);
                 return true;
             }
-            if is_self(e) {
-                return false;
-            }
-            self.read(e)
+            !mentions_self(e) && self.read(e)
         }
         fn read(&mut self, e: &Expr) -> bool {
             if self.budget == 0 {
@@ -3846,6 +3852,8 @@ mod tests {
         assert_eq!(scan("fn hop(v: i64):\n    self.inner.bump(v)\n"), Some(vec!["inner".to_string()]));
         assert_eq!(scan("fn hop(v: i64):\n    self.a.b.bump(v)\n"), None);
         assert_eq!(scan("fn alias(v: i64):\n    val s = self\n"), None);
+        assert_eq!(scan("fn hop(v: i64):\n    d_push(self.mid.inner, v)\n"), None);
+        assert_eq!(scan("fn hop(v: i64):\n    d_mut(self.boxes[0], v)\n"), None);
     }
 
     #[test]
