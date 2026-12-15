@@ -331,3 +331,107 @@ describe "whole-receiver reassignment":
         var b = fu_box(0)
         expect(fu_reassign_if(b, false)).to_equal(0)
         expect(b.n).to_equal(3)
+
+# Plain fn method container REPLACEMENT (not an in-place write).
+# doc/08_tracking/bug/seed_plain_fn_receiver_container_replacement_reaches_caller_2026-12-15.md
+struct FuRepIn:
+    n: i64
+    xs: [i64]
+
+struct FuRep:
+    items: [i64]
+    inner: FuRepIn
+
+fn fu_rep() -> FuRep:
+    FuRep(items: [1, 2], inner: FuRepIn(n: 1, xs: [1, 2]))
+
+impl FuRep:
+    fn clear():
+        self.items = []
+    fn swap():
+        self.inner = FuRepIn(n: 50, xs: [5, 5, 5])
+    fn deep():
+        self.inner.xs = [9, 9, 9]
+    fn push_then_replace(v: i64):
+        self.items.push(v)
+        self.items = [v]
+    fn cond_replace(b: bool):
+        if b:
+            self.items = []
+    fn loop_replace():
+        for i in 0..2:
+            self.items = [i, i, i, i]
+    fn whole():
+        self = FuRep(items: [], inner: FuRepIn(n: 9, xs: []))
+    fn replace_and_read() -> i64:
+        self.items = [7, 7, 7]
+        self.items.len()
+    fn scalar_then_replace():
+        self.inner.n = 5
+        self.inner = FuRepIn(n: 50, xs: [5])
+    fn push_rhs(v: i64):
+        self.items = self.items.push(v)
+    fn append(v: i64):
+        self.items += [v]
+    fn by_match(on: bool):
+        match on:
+            case true:
+                self.items = []
+            case false:
+                pass
+
+describe "plain fn method container replacement":
+    it "does not publish a replaced container field":
+        var r = fu_rep()
+        r.clear()
+        expect(r.items.len()).to_equal(2)
+
+    it "does not publish a replaced nested struct":
+        var r = fu_rep()
+        r.swap()
+        expect(r.inner.n).to_equal(1)
+        expect(r.inner.xs.len()).to_equal(2)
+
+    it "does not publish a container replaced inside a nested struct":
+        var r = fu_rep()
+        r.deep()
+        expect(r.inner.xs.len()).to_equal(2)
+
+    it "carries the in-place push made before the replacement":
+        var r = fu_rep()
+        r.push_then_replace(9)
+        expect(r.items.len()).to_equal(3)
+
+    it "does not publish a conditional or looped replacement":
+        var r = fu_rep()
+        r.cond_replace(true)
+        r.loop_replace()
+        expect(r.items.len()).to_equal(2)
+
+    it "does not publish a whole-receiver reassignment":
+        var r = fu_rep()
+        r.whole()
+        expect(r.items.len()).to_equal(2)
+        expect(r.inner.n).to_equal(1)
+
+    it "sees the replacement inside the method":
+        var r = fu_rep()
+        expect(r.replace_and_read()).to_equal(3)
+        expect(r.items.len()).to_equal(2)
+
+    it "restores a scalar written before its struct was replaced":
+        var r = fu_rep()
+        r.scalar_then_replace()
+        expect(r.inner.n).to_equal(1)
+        expect(r.inner.xs.len()).to_equal(2)
+
+    it "carries an in-place push whose result is stored back":
+        var r = fu_rep()
+        r.push_rhs(3)
+        expect(r.items.len()).to_equal(3)
+
+    it "does not publish a += replacement or a match-arm replacement":
+        var r = fu_rep()
+        r.append(4)
+        r.by_match(true)
+        expect(r.items.len()).to_equal(2)

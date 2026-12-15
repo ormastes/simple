@@ -1764,9 +1764,22 @@ impl Lowerer {
                     }
                 }
             }
+            // The name row above drops a declared `?`; a forward callee's
+            // `x: T?` slot accepts an unguarded `T?` binding.
+            let optional_slots: &[bool] = match (callee, &func_hir.kind) {
+                (Expr::Identifier(_), HirExprKind::Global(symbol))
+                    if !matches!(self.module.types.get(func_hir.ty), Some(HirType::Function { .. })) =>
+                {
+                    self.fn_param_optional_slots.get(symbol).map(Vec::as_slice).unwrap_or(&[])
+                }
+                _ => &[],
+            };
+            let optional_slots = optional_slots.to_vec();
             for (i, (arg, pty)) in args_hir.iter().zip(slot_types.iter()).enumerate() {
                 if let Some(pty) = pty {
-                    self.check_optional_binding_argument(arg, *pty, callee_name, i, ctx)?;
+                    if !optional_slots.get(i).copied().unwrap_or(false) {
+                        self.check_optional_binding_argument(arg, *pty, callee_name, i, ctx)?;
+                    }
                     self.reject_callable_for_enum_slot(*pty, arg, &format!("argument {} of `{callee_name}`", i + 1))?;
                     self.reject_float_for_int_slot(*pty, arg, &format!("argument {} of `{callee_name}`", i + 1))?;
                     self.reject_out_of_range_literal(*pty, arg, &format!("argument {} of `{callee_name}`", i + 1))?;

@@ -96,3 +96,63 @@ fn draw(paint: Paint) -> i64:
         "{err}"
     );
 }
+
+/// Lower `source` as if its functions were spliced in from an imported module
+/// (`module_loader::tag_node_function_owners` tags each one with its owner).
+/// A flatten-owned callee declared after its caller has no HIR function type
+/// yet, so its slots come from the declared parameter type-name row.
+fn lower_flattened(source: &str) -> Result<(), String> {
+    let mut ast = Parser::new(source).parse().expect("parse");
+    for item in &mut ast.items {
+        if let simple_parser::ast::Node::Function(f) = item {
+            f.attributes.push(simple_parser::ast::Attribute {
+                span: f.span,
+                name: "__simple_flatten_module_owner__=dep/m.spl".to_string(),
+                value: None,
+                args: None,
+                named_args: None,
+            });
+        }
+    }
+    hir::lower(&ast).map(|_| ()).map_err(|e| e.to_string())
+}
+
+// doc/08_tracking/bug/seed_option_arg_false_positive_on_optional_param_2026-12-15.md
+#[test]
+fn forward_flattened_optional_slot_accepts_optional_binding() {
+    lower_flattened(
+        r#"
+struct ReadV1:
+    id: i64
+fn caller(
+    root: text, prior_read: ReadV1?
+) -> i64:
+    publish_read_base(
+        root, 1, prior_read)
+fn publish_read_base(
+    root: text, n: i64, prior_read: ReadV1?
+) -> i64:
+    n
+"#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn forward_flattened_required_slot_still_rejects_optional_binding() {
+    let err = lower_flattened(
+        r#"
+struct ReadV1:
+    id: i64
+fn caller(prior_read: ReadV1?) -> i64:
+    take(prior_read)
+fn take(read: ReadV1) -> i64:
+    read.id
+"#,
+    )
+    .expect_err("an unguarded ReadV1? must not reach a ReadV1 slot");
+    assert!(
+        err.contains("argument 1 of `take` expected `ReadV1`, found `ReadV1?`"),
+        "{err}"
+    );
+}

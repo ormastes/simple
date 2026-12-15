@@ -247,6 +247,10 @@ pub struct Lowerer {
     /// Local non-generic free-function signatures for UFCS method-syntax fallback:
     /// fn name -> Some((min_arity, max_arity, first_param_ty, ret_ty)), or None if ambiguous.
     pub(super) local_free_fn_ufcs_sigs: HashMap<String, Option<(usize, usize, TypeId, TypeId)>>,
+    /// Same rows for IMPORTED free functions (declared first parameter that
+    /// resolves here, non-`Any` return), consulted only for a name with no
+    /// same-module row, so a local declaration wins over an import.
+    pub(super) imported_free_fn_ufcs_sigs: HashMap<String, Option<(usize, usize, TypeId, TypeId)>>,
     /// Authored free-function return types, before trait aliases erase to Any.
     pub(super) declared_function_returns: HashMap<String, Option<crate::hir::HirTraitDispatch>>,
     pub(super) trait_declared_owners: HashMap<std::path::PathBuf, HashMap<String, crate::hir::HirTraitDispatch>>,
@@ -283,6 +287,11 @@ pub struct Lowerer {
     /// (`reject_callable_for_enum_slot`) see a callee whose HIR value type is
     /// not yet a `Function` (declared after the caller).
     pub(super) fn_param_type_names: HashMap<String, Vec<Option<String>>>,
+    /// Which declared parameters are `T?`, parallel to `fn_param_type_names`
+    /// (whose row drops the `?`): the E-OPTION-ARG check must not treat a
+    /// forward callee's `x: T?` slot as a required `T`.
+    /// doc/08_tracking/bug/seed_option_arg_false_positive_on_optional_param_2026-12-15.md
+    pub(super) fn_param_optional_slots: HashMap<String, Vec<bool>>,
     /// Same as `fn_param_type_names` for class/struct/impl/trait methods
     /// (including imported ones), keyed `Owner.method`, `self` excluded. The
     /// enum-slot check consumes it only for a receiver declared in the file
@@ -691,6 +700,7 @@ impl Lowerer {
             type_inference_config: TypeInferenceConfig::default(),
             method_return_types: HashMap::new(),
             local_free_fn_ufcs_sigs: HashMap::new(),
+            imported_free_fn_ufcs_sigs: HashMap::new(),
             declared_function_returns: HashMap::new(),
             trait_declared_owners: HashMap::new(),
             fn_param_defaults: HashMap::new(),
@@ -700,6 +710,7 @@ impl Lowerer {
             imported_fn_param_names: HashMap::new(),
             fn_param_bool: HashMap::new(),
             fn_param_type_names: HashMap::new(),
+            fn_param_optional_slots: HashMap::new(),
             method_param_type_names: HashMap::new(),
             method_param_names: HashMap::new(),
             fn_param_array_elems: HashMap::new(),
@@ -832,6 +843,7 @@ impl Lowerer {
             type_inference_config: TypeInferenceConfig::default(),
             method_return_types: HashMap::new(),
             local_free_fn_ufcs_sigs: HashMap::new(),
+            imported_free_fn_ufcs_sigs: HashMap::new(),
             declared_function_returns: HashMap::new(),
             trait_declared_owners: HashMap::new(),
             fn_param_defaults: HashMap::new(),
@@ -841,6 +853,7 @@ impl Lowerer {
             imported_fn_param_names: HashMap::new(),
             fn_param_bool: HashMap::new(),
             fn_param_type_names: HashMap::new(),
+            fn_param_optional_slots: HashMap::new(),
             method_param_type_names: HashMap::new(),
             method_param_names: HashMap::new(),
             fn_param_array_elems: HashMap::new(),
@@ -996,6 +1009,7 @@ impl Lowerer {
             type_inference_config: TypeInferenceConfig::default(),
             method_return_types: HashMap::new(),
             local_free_fn_ufcs_sigs: HashMap::new(),
+            imported_free_fn_ufcs_sigs: HashMap::new(),
             declared_function_returns: HashMap::new(),
             trait_declared_owners: HashMap::new(),
             fn_param_defaults: HashMap::new(),
@@ -1005,6 +1019,7 @@ impl Lowerer {
             imported_fn_param_names: HashMap::new(),
             fn_param_bool: HashMap::new(),
             fn_param_type_names: HashMap::new(),
+            fn_param_optional_slots: HashMap::new(),
             method_param_type_names: HashMap::new(),
             method_param_names: HashMap::new(),
             fn_param_array_elems: HashMap::new(),

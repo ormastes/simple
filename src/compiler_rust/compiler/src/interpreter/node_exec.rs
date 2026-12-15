@@ -1998,6 +1998,11 @@ pub(crate) fn exec_assignment(
             handle_method_call_with_self_update(&assign.value, env, functions, classes, enums, impl_methods)?
         };
         let value = coerce_to_declared_float(value, declared_f32_ty.as_ref());
+        // `self = ..` in a plain method: keep the receiver it replaces
+        // (doc/08_tracking/bug/seed_plain_fn_receiver_container_replacement_reaches_caller_2026-12-15.md).
+        if name == "self" {
+            crate::interpreter::interpreter_call::note_receiver_field_replacement(&assign.target, env, Some(&value));
+        }
         // Apply side effects from 'me' methods to the receiver object
         // But always do the explicit assignment - the user's assignment takes precedence
         if let Some((ref obj_name, ref new_self)) = update {
@@ -2056,6 +2061,10 @@ pub(crate) fn exec_assignment(
     } else if let Expr::FieldAccess { receiver, field } = &assign.target {
         // Handle field assignment: obj.field = value
         let value = evaluate_expr(&assign.value, env, functions, classes, enums, impl_methods)?;
+        // A plain method's value receiver: keep a container / nested struct
+        // this store replaces, so it does not reach the caller (no-op unless
+        // the target is a `self.f...` chain inside such a method frame).
+        crate::interpreter::interpreter_call::note_receiver_field_replacement(&assign.target, env, Some(&value));
         // Get the object name (must be an identifier for now)
         if let Expr::Identifier(obj_name) = receiver.as_ref() {
             if forward_field_setter(obj_name, field, &value, env, functions, classes, enums, impl_methods)? {
@@ -3529,6 +3538,11 @@ pub(crate) fn exec_augmented_assignment(
     impl_methods: &ImplMethods,
 ) -> Result<Control, CompileError> {
     lazy_assign_target(&assign.target, env, functions, classes)?;
+    // `self.items += [v]` in a plain method replaces the container (the JIT
+    // builds a new array): keep the old handle before any in-place append.
+    if matches!(&assign.target, Expr::FieldAccess { .. }) {
+        crate::interpreter::interpreter_call::note_receiver_field_replacement(&assign.target, env, None);
+    }
     // Check if this is a suspension assignment that needs await
     let is_suspend = matches!(
         assign.op,

@@ -253,7 +253,7 @@ pub fn exec_function_with_self_return(
     publish_and_repoint(outer_env);
     let mut local_env = captured_env_with_live_globals(func, &Env::new());
     let receiver_snapshot =
-        crate::interpreter::interpreter_call::plain_method_value_receiver(func, class_name, &fields, classes);
+        crate::interpreter::interpreter_call::plain_method_value_receiver(func, class_name, &fields, classes, &local_env);
 
     // Move fields directly — callers that own the Arc pass refcount 1 (zero-copy mutations)
     local_env.insert(
@@ -436,7 +436,7 @@ pub fn exec_function_with_self_return_values(
     publish_and_repoint(outer_env);
     let mut local_env = captured_env_with_live_globals(func, &Env::new());
     let receiver_snapshot =
-        crate::interpreter::interpreter_call::plain_method_value_receiver(func, class_name, &fields, classes);
+        crate::interpreter::interpreter_call::plain_method_value_receiver(func, class_name, &fields, classes, &local_env);
     // Declare the receiver local BEFORE binding it. `execute_function_body`
     // already marks every declared parameter local ahead of its insert, and
     // for `fn m(self)` it marks this very name a moment later; doing it here

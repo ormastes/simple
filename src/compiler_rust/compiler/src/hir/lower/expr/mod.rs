@@ -2270,8 +2270,9 @@ impl Lowerer {
     /// `suffix_guessed_return_types`. The Option->scalar return rule skips
     /// exactly that guess without also skipping a real `A.join() -> text?`
     /// that shares the declared id.
-    /// UFCS to a free function of this module (`recv.f(args)` with no method
-    /// or field `f` on `recv`'s type): the callee name, when the receiver is a local
+    /// UFCS to a free function of this module or an imported one
+    /// (`recv.f(args)` with no method or field `f` on `recv`'s type; a
+    /// same-module declaration wins over an import): the callee name, when the receiver is a local
     /// or module-variable place (`x`, `x.f`, `x[i]`) of a user struct/class type that has no
     /// method or trait method of that name, and `f`'s first parameter and
     /// arity accept the call (`ufcs_free_fn_return_type`). The seed JIT had no
@@ -2295,9 +2296,11 @@ impl Lowerer {
                 _ => false,
             }
         }
-        if !matches!(self.local_free_fn_ufcs_sigs.get(method), Some(Some(_)))
-            || !rooted_at_local(receiver, ctx, &self.local_globals)
-        {
+        let has_sig = match self.local_free_fn_ufcs_sigs.get(method) {
+            Some(sig) => sig.is_some(),
+            None => matches!(self.imported_free_fn_ufcs_sigs.get(method), Some(Some(_))),
+        };
+        if !has_sig || !rooted_at_local(receiver, ctx, &self.local_globals) {
             return None;
         }
         let recv_ty = self.infer_type(receiver, ctx).ok()?;
@@ -2338,9 +2341,16 @@ impl Lowerer {
                 return None;
             }
         }
-        let Some(Some((min_arity, max_arity, first_param_ty, ret_ty))) =
-            self.local_free_fn_ufcs_sigs.get(method).copied()
-        else {
+        // An imported row only for a user struct receiver (the UFCS rewrite's
+        // own gate): a builtin receiver's method keeps its builtin typing.
+        let sig = match self.local_free_fn_ufcs_sigs.get(method) {
+            Some(sig) => *sig,
+            None if matches!(self.module.types.get(recv_ty), Some(HirType::Struct { .. })) => {
+                self.imported_free_fn_ufcs_sigs.get(method).copied().flatten()
+            }
+            None => None,
+        };
+        let Some((min_arity, max_arity, first_param_ty, ret_ty)) = sig else {
             return None;
         };
         let total_args = 1 + arg_count;
