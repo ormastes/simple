@@ -69,7 +69,8 @@ module rejects unknown names up front rather than letting that happen.
 """
 
 extern fn rt_process_run_bounded(cmd: text, args: [text], timeout_ms: i64, max_output_bytes: i64) -> (text, text, i64)
-use std.io_runtime.{env_get, env_set}
+use std.io_runtime.{env_get, env_set, env_remove_process}
+use std.nogc_sync_mut.io.process_ops.{SIMPLE_TEST_CHILD_ENV_EXPLICIT_ENV}
 use std.io_runtime.{file_exists, getpid, host_os}
 use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
 use std.nogc_sync_mut.sffi.io.{path_absolute}
@@ -138,6 +139,9 @@ pub fn run_under_engine(spl_path: text, engine: text) -> (text, text, i64):
         return ("", "engine_probe: refusing to spawn from inside a probe child ({PROBE_DEPTH_VAR} is set) -- a spec whose /proc/self/exe is itself would fork unboundedly", -1)
 
     val binary = simple_binary()
+    # Snapshot the spec-set pin record: the mode sets below are this helper's
+    # own, and restoring the record hands the pins back to the scrub.
+    val previous_record = env_get(SIMPLE_TEST_CHILD_ENV_EXPLICIT_ENV) ?? ""
     val previous = env_get("SIMPLE_EXECUTION_MODE") ?? ""
     env_set("SIMPLE_EXECUTION_MODE", engine)
     # SIMPLE_RUNTIME_MODE is the older spelling the runner also pins; leaving
@@ -153,6 +157,7 @@ pub fn run_under_engine(spl_path: text, engine: text) -> (text, text, i64):
     env_set(PROBE_DEPTH_VAR, "")
     env_set("SIMPLE_EXECUTION_MODE", previous)
     env_set("SIMPLE_RUNTIME_MODE", previous_runtime)
+    _restore_explicit_record(previous_record)
     result
 
 pub fn engine_max_rss_kb(spl_path: text, engine: text) -> i64:
@@ -169,6 +174,9 @@ pub fn engine_max_rss_kb(spl_path: text, engine: text) -> i64:
         return -1
 
     val binary = simple_binary()
+    # Snapshot the spec-set pin record: the mode sets below are this helper's
+    # own, and restoring the record hands the pins back to the scrub.
+    val previous_record = env_get(SIMPLE_TEST_CHILD_ENV_EXPLICIT_ENV) ?? ""
     val previous = env_get("SIMPLE_EXECUTION_MODE") ?? ""
     env_set("SIMPLE_EXECUTION_MODE", engine)
     val previous_runtime = env_get("SIMPLE_RUNTIME_MODE") ?? ""
@@ -185,6 +193,7 @@ pub fn engine_max_rss_kb(spl_path: text, engine: text) -> i64:
     env_set(PROBE_DEPTH_VAR, "")
     env_set("SIMPLE_EXECUTION_MODE", previous)
     env_set("SIMPLE_RUNTIME_MODE", previous_runtime)
+    _restore_explicit_record(previous_record)
     if os_name == "macos" or os_name == "freebsd":
         for line in err.split("\n"):
             val trimmed = line.trim()
@@ -214,3 +223,9 @@ pub fn engine_verdict_passes(spl_path: text, engine: text, verdict: text) -> boo
     both a wrong answer and a crashed engine — which is what you want.
     """
     engine_stdout(spl_path, engine).contains(verdict)
+
+fn _restore_explicit_record(previous_record: text):
+    if previous_record == "":
+        val _ = env_remove_process(SIMPLE_TEST_CHILD_ENV_EXPLICIT_ENV)
+    else:
+        env_set(SIMPLE_TEST_CHILD_ENV_EXPLICIT_ENV, previous_record)
