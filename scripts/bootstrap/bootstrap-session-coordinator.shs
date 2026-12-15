@@ -1,0 +1,1096 @@
+#!/bin/sh
+# Bootstrap Session Coordinator (POSIX sh, SDN state).
+#
+# Prevents duplicate concurrent bootstraps for the same (phase, target, backend),
+# supports explicit pre-pin commit handoff (propose/accept/reject/poll), allows
+# cross-phase launches under daemon memory admission control, and tracks active
+# build + test reservations in SDN files.
+#
+# Exit codes:
+#   0   success / check-start allowed
+#   2   argument or validation error
+#   10  check-start: same-phase active session accepted/coalesced handoff
+#   11  check-start (or poll-handoff): handoff rejected / duplicate prevented
+#   75  daemon-workload-admit / check-start: memory backpressure (EX_TEMPFAIL)
+set -u
+
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+repo_root=$(CDPATH= cd -- "$script_dir/../.." && pwd -P)
+
+SESSION_DIR=${SIMPLE_BOOTSTRAP_SESSION_DIR:-${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}/simple/bootstrap_sessions}
+LEASES_DIR="$SESSION_DIR/leases"
+HANDOFFS_DIR="$SESSION_DIR/handoffs"
+TEST_RES_DIR="$SESSION_DIR/test_reservations"
+LOCK_DIR="$SESSION_DIR/.lock"
+COORD_LOCK_HELD=0
+
+coord_usage() {
+  cat <<'EOF'
+Usage: sh scripts/bootstrap/bootstrap-session-coordinator.shs <subcommand> [options]
+
+Subcommands:
+  register             Create/update an SDN session lease
+  heartbeat            Update lease updated_epoch_s
+  set-state            Transition lease state (pre_pin|building|verifying|done)
+  close                Mark lease done and stop accepting commits
+  status               Reclaim stale leases and print SDN status summary
+  propose-handoff      Write an SDN handoff proposal for an active session
+  list-handoffs        List handoff proposals and decisions
+  accept-handoff       Accept proposal (pre_pin + matching target/backend/phase) and coalesce commits
+  reject-handoff       Reject proposal with explicit reason
+  poll-handoff         Poll for handoff decision (--wait-sec=N)
+  check-start          Enforce same-phase dedup/handoff & cross-phase daemon admission
+  daemon-workload-admit Evaluate host memory + build/test reservations (0=admit, 75=defer/reject)
+EOF
+}
+
+coord_die() {
+  echo "bootstrap-session-coordinator error: $*" >&2
+  exit 2
+}
+
+is_uint() {
+  case "${1-}" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac
+}
+
+is_safe_id() {
+  case "${1-}" in
+    ''|*[!A-Za-z0-9_.-]*|.|..) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+is_valid_state() {
+  case "${1-}" in
+    pre_pin|building|verifying|done) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+is_valid_bool() {
+  case "${1-}" in
+    true|false) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+is_valid_reject_reason() {
+  case "${1-}" in
+    already_pinned|incompatible_target|incompatible_backend|phase_mismatch|expired|policy_declined) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+now_epoch() {
+  if [ -n "${SIMPLE_BOOTSTRAP_COORD_NOW_EPOCH:-}" ] && is_uint "$SIMPLE_BOOTSTRAP_COORD_NOW_EPOCH"; then
+    printf '%s\n' "$SIMPLE_BOOTSTRAP_COORD_NOW_EPOCH"
+  else
+    date +%s 2>/dev/null || printf '0\n'
+  fi
+}
+
+is_pid_alive() {
+  _ipa_pid=$1
+  is_uint "$_ipa_pid" && [ "$_ipa_pid" -gt 0 ] || return 1
+  kill -0 "$_ipa_pid" 2>/dev/null
+}
+
+sdn_escape() {
+  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr '\n\r' '__'
+}
+
+sdn_format_array() {
+  _sfa_csv=$1
+  _sfa_out=''
+  _sfa_seen='|'
+  _sfa_old_ifs=$IFS
+  IFS=','
+  for _sfa_item in $_sfa_csv; do
+    # trim surrounding spaces
+    _sfa_item=$(printf '%s' "$_sfa_item" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+    [ -n "$_sfa_item" ] || continue
+    case "$_sfa_seen" in
+      *"|$_sfa_item|"*) continue ;;
+    esac
+    _sfa_seen="${_sfa_seen}${_sfa_item}|"
+    _sfa_esc=$(sdn_escape "$_sfa_item")
+    if [ -z "$_sfa_out" ]; then
+      _sfa_out="\"$_sfa_esc\""
+    else
+      _sfa_out="$_sfa_out, \"$_sfa_esc\""
+    fi
+  done
+  IFS=$_sfa_old_ifs
+  printf '[%s]' "$_sfa_out"
+}
+
+merge_csv_unique() {
+  _mcu_a=$1
+  _mcu_b=$2
+  _mcu_out=''
+  _mcu_seen='|'
+  _mcu_old_ifs=$IFS
+  IFS=','
+  for _mcu_item in $_mcu_a $_mcu_b; do
+    _mcu_item=$(printf '%s' "$_mcu_item" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+    [ -n "$_mcu_item" ] || continue
+    case "$_mcu_seen" in
+      *"|$_mcu_item|"*) continue ;;
+    esac
+    _mcu_seen="${_mcu_seen}${_mcu_item}|"
+    if [ -z "$_mcu_out" ]; then
+      _mcu_out="$_mcu_item"
+    else
+      _mcu_out="$_mcu_out,$_mcu_item"
+    fi
+  done
+  IFS=$_mcu_old_ifs
+  printf '%s' "$_mcu_out"
+}
+
+sdn_get_scalar() {
+  _sgs_file=$1
+  _sgs_key=$2
+  [ -f "$_sgs_file" ] || return 1
+  awk -v k="$_sgs_key" '
+    {
+      line = $0
+      sub(/^[ \t]+/, "", line)
+      if (index(line, k ":") == 1) {
+        val = substr(line, length(k) + 2)
+        sub(/^[ \t]+/, "", val)
+        sub(/[ \t\r]+$/, "", val)
+        if (val ~ /^".*"$/) {
+          val = substr(val, 2, length(val) - 2)
+          gsub(/\\"/, "\"", val)
+          gsub(/\\\\/, "\\", val)
+        }
+        print val
+        found = 1
+        exit
+      }
+    }
+    END { exit(found ? 0 : 1) }
+  ' "$_sgs_file"
+}
+
+sdn_get_array_csv() {
+  _sgac_file=$1
+  _sgac_key=$2
+  [ -f "$_sgac_file" ] || return 1
+  awk -v k="$_sgac_key" '
+    {
+      line = $0
+      sub(/^[ \t]+/, "", line)
+      if (index(line, k ":") == 1) {
+        val = substr(line, length(k) + 2)
+        sub(/^[ \t]+/, "", val)
+        sub(/[ \t\r]+$/, "", val)
+        if (val ~ /^\[.*\]$/) {
+          val = substr(val, 2, length(val) - 2)
+        }
+        out = ""
+        n = split(val, parts, ",")
+        for (i = 1; i <= n; i++) {
+          item = parts[i]
+          sub(/^[ \t]+/, "", item)
+          sub(/[ \t]+$/, "", item)
+          if (item == "") continue
+          if (item ~ /^".*"$/) {
+            item = substr(item, 2, length(item) - 2)
+            gsub(/\\"/, "\"", item)
+            gsub(/\\\\/, "\\", item)
+          }
+          if (item == "") continue
+          out = (out == "") ? item : (out "," item)
+        }
+        print out
+        found = 1
+        exit
+      }
+    }
+    END { exit(found ? 0 : 1) }
+  ' "$_sgac_file"
+}
+
+ensure_dirs() {
+  mkdir -p "$LEASES_DIR" "$HANDOFFS_DIR" "$TEST_RES_DIR" || coord_die "cannot create session dir $SESSION_DIR"
+}
+
+coord_release_lock() {
+  if [ "$COORD_LOCK_HELD" -eq 1 ]; then
+    rm -rf "$LOCK_DIR" 2>/dev/null || true
+    COORD_LOCK_HELD=0
+  fi
+}
+
+coord_cleanup() {
+  _cc_rc=$?
+  coord_release_lock
+  return "$_cc_rc"
+}
+trap 'coord_cleanup' EXIT HUP INT TERM
+
+coord_acquire_lock() {
+  ensure_dirs
+  _cal_tries=0
+  while [ "$_cal_tries" -lt 30 ]; do
+    if mkdir "$LOCK_DIR" 2>/dev/null; then
+      printf '%s\n' "$$" > "$LOCK_DIR/pid" 2>/dev/null || true
+      COORD_LOCK_HELD=1
+      return 0
+    fi
+    if [ -f "$LOCK_DIR/pid" ]; then
+      _cal_holder=$(sed -n '1p' "$LOCK_DIR/pid" 2>/dev/null || true)
+      if is_uint "$_cal_holder" && ! is_pid_alive "$_cal_holder"; then
+        rm -rf "$LOCK_DIR" 2>/dev/null || true
+        continue
+      fi
+    fi
+    _cal_tries=$((_cal_tries + 1))
+    sleep 1
+  done
+  echo "bootstrap-session-coordinator error: timed out acquiring lock $LOCK_DIR" >&2
+  return 1
+}
+
+write_lease_sdn() {
+  _wls_path=$1
+  _wls_sid=$2
+  _wls_pid=$3
+  _wls_phase=$4
+  _wls_target=$5
+  _wls_backend=$6
+  _wls_base_sha=$7
+  _wls_commits_csv=$8
+  _wls_accepting=$9
+  shift 9
+  _wls_state=$1
+  _wls_mem_mib=$2
+  _wls_epoch=$3
+
+  _wls_tmp="${_wls_path}.tmp.$$"
+  _wls_arr=$(sdn_format_array "$_wls_commits_csv")
+  {
+    printf 'session_id: "%s"\n' "$(sdn_escape "$_wls_sid")"
+    printf 'pid: %s\n' "$_wls_pid"
+    printf 'phase: "%s"\n' "$(sdn_escape "$_wls_phase")"
+    printf 'target_triple: "%s"\n' "$(sdn_escape "$_wls_target")"
+    printf 'backend: "%s"\n' "$(sdn_escape "$_wls_backend")"
+    printf 'base_sha: "%s"\n' "$(sdn_escape "$_wls_base_sha")"
+    printf 'included_commits: %s\n' "$_wls_arr"
+    printf 'accepting_commits: %s\n' "$_wls_accepting"
+    printf 'state: "%s"\n' "$(sdn_escape "$_wls_state")"
+    printf 'estimated_mem_mib: %s\n' "$_wls_mem_mib"
+    printf 'updated_epoch_s: %s\n' "$_wls_epoch"
+  } > "$_wls_tmp" || { rm -f "$_wls_tmp"; return 1; }
+  mv -f "$_wls_tmp" "$_wls_path"
+}
+
+write_proposal_sdn() {
+  _wps_path=$1
+  _wps_hid=$2
+  _wps_from=$3
+  _wps_to=$4
+  _wps_phase=$5
+  _wps_commits_csv=$6
+  _wps_ref=$7
+  _wps_target=$8
+  _wps_backend=$9
+  shift 9
+  _wps_prop_epoch=$1
+  _wps_exp_epoch=$2
+
+  _wps_tmp="${_wps_path}.tmp.$$"
+  _wps_arr=$(sdn_format_array "$_wps_commits_csv")
+  {
+    printf 'handoff_id: "%s"\n' "$(sdn_escape "$_wps_hid")"
+    printf 'from_session: "%s"\n' "$(sdn_escape "$_wps_from")"
+    printf 'to_session: "%s"\n' "$(sdn_escape "$_wps_to")"
+    printf 'phase: "%s"\n' "$(sdn_escape "$_wps_phase")"
+    printf 'commits: %s\n' "$_wps_arr"
+    printf 'ref_name: "%s"\n' "$(sdn_escape "$_wps_ref")"
+    printf 'target_triple: "%s"\n' "$(sdn_escape "$_wps_target")"
+    printf 'backend: "%s"\n' "$(sdn_escape "$_wps_backend")"
+    printf 'proposed_epoch_s: %s\n' "$_wps_prop_epoch"
+    printf 'expires_epoch_s: %s\n' "$_wps_exp_epoch"
+  } > "$_wps_tmp" || { rm -f "$_wps_tmp"; return 1; }
+  mv -f "$_wps_tmp" "$_wps_path"
+}
+
+write_decision_sdn() {
+  _wds_path=$1
+  _wds_hid=$2
+  _wds_to=$3
+  _wds_dec=$4
+  _wds_reason=$5
+  _wds_commits_csv=$6
+  _wds_epoch=$7
+
+  _wds_tmp="${_wds_path}.tmp.$$"
+  _wds_arr=$(sdn_format_array "$_wds_commits_csv")
+  {
+    printf 'handoff_id: "%s"\n' "$(sdn_escape "$_wds_hid")"
+    printf 'to_session: "%s"\n' "$(sdn_escape "$_wds_to")"
+    printf 'decision: "%s"\n' "$(sdn_escape "$_wds_dec")"
+    printf 'reason: "%s"\n' "$(sdn_escape "$_wds_reason")"
+    printf 'coalesced_commits: %s\n' "$_wds_arr"
+    printf 'decided_epoch_s: %s\n' "$_wds_epoch"
+  } > "$_wds_tmp" || { rm -f "$_wds_tmp"; return 1; }
+  mv -f "$_wds_tmp" "$_wds_path"
+}
+
+reclaim_stale_leases_locked() {
+  _rsl_now=$(now_epoch)
+  for _rsl_f in "$LEASES_DIR"/*.sdn; do
+    [ -f "$_rsl_f" ] || continue
+    _rsl_state=$(sdn_get_scalar "$_rsl_f" state 2>/dev/null || printf 'done')
+    [ "$_rsl_state" != "done" ] || continue
+    _rsl_pid=$(sdn_get_scalar "$_rsl_f" pid 2>/dev/null || printf '0')
+    if ! is_pid_alive "$_rsl_pid"; then
+      _rsl_sid=$(sdn_get_scalar "$_rsl_f" session_id 2>/dev/null || basename "$_rsl_f" .sdn)
+      _rsl_phase=$(sdn_get_scalar "$_rsl_f" phase 2>/dev/null || printf 'unknown')
+      _rsl_target=$(sdn_get_scalar "$_rsl_f" target_triple 2>/dev/null || printf 'unknown')
+      _rsl_backend=$(sdn_get_scalar "$_rsl_f" backend 2>/dev/null || printf 'llvm')
+      _rsl_sha=$(sdn_get_scalar "$_rsl_f" base_sha 2>/dev/null || printf '')
+      _rsl_commits=$(sdn_get_array_csv "$_rsl_f" included_commits 2>/dev/null || printf '')
+      _rsl_mem=$(sdn_get_scalar "$_rsl_f" estimated_mem_mib 2>/dev/null || printf '0')
+      is_uint "$_rsl_pid" || _rsl_pid=0
+      is_uint "$_rsl_mem" || _rsl_mem=0
+      write_lease_sdn "$_rsl_f" "$_rsl_sid" "$_rsl_pid" "$_rsl_phase" "$_rsl_target" \
+        "$_rsl_backend" "$_rsl_sha" "$_rsl_commits" false done "$_rsl_mem" "$_rsl_now" || true
+    fi
+  done
+}
+
+# Normalize `--opt val` into `--opt=val` for known value flags.
+normalize_args() {
+  _na_argc=$#
+  while [ "$_na_argc" -gt 0 ]; do
+    _na_arg=$1
+    shift
+    _na_argc=$((_na_argc - 1))
+    case "$_na_arg" in
+      --session-id|--pid|--phase|--target|--target-triple|--backend|--base-sha|\
+      --commits|--included-commits|--accepting-commits|--state|--estimated-mem-mib|\
+      --handoff-id|--from-session|--to-session|--ref|--ref-name|--ttl|--reason|\
+      --wait-sec|--wait-handoff-sec|--requested-mem-mib|--test-reserved-mib|\
+      --exclude-session|--reserve-mib)
+        [ "$_na_argc" -gt 0 ] || coord_die "$_na_arg requires a value"
+        set -- "$@" "$_na_arg=$1"
+        shift
+        _na_argc=$((_na_argc - 1))
+        ;;
+      *)
+        set -- "$@" "$_na_arg"
+        ;;
+    esac
+  done
+  # Print one arg per line? No, callers source or parse directly in subcommand.
+}
+
+cmd_register() {
+  sid='' pid=$$ phase='' target='' backend='llvm' base_sha=''
+  commits='' accepting='' state='pre_pin' mem_mib='12288'
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --session-id=*) sid=${1#*=} ;;
+      --pid=*) pid=${1#*=} ;;
+      --phase=*) phase=${1#*=} ;;
+      --target=*|--target-triple=*) target=${1#*=} ;;
+      --backend=*) backend=${1#*=} ;;
+      --base-sha=*) base_sha=${1#*=} ;;
+      --commits=*|--included-commits=*) commits=${1#*=} ;;
+      --accepting-commits=*) accepting=${1#*=} ;;
+      --state=*) state=${1#*=} ;;
+      --estimated-mem-mib=*) mem_mib=${1#*=} ;;
+      *) coord_die "register: unknown option $1" ;;
+    esac
+    shift
+  done
+  if [ -z "$sid" ]; then
+    sid="bs-$(now_epoch)-$$"
+  fi
+  is_safe_id "$sid" || coord_die "invalid session-id '$sid'"
+  is_uint "$pid" && [ "$pid" -gt 0 ] || coord_die "invalid pid '$pid'"
+  [ -n "$phase" ] || coord_die "register requires --phase"
+  [ -n "$target" ] || coord_die "register requires --target"
+  [ -n "$backend" ] || coord_die "register requires --backend"
+  is_valid_state "$state" || coord_die "invalid state '$state'"
+  is_uint "$mem_mib" || coord_die "invalid estimated-mem-mib '$mem_mib'"
+  if [ -z "$accepting" ]; then
+    if [ "$state" = "pre_pin" ]; then accepting=true; else accepting=false; fi
+  fi
+  is_valid_bool "$accepting" || coord_die "invalid accepting-commits '$accepting'"
+  _cr_now=$(now_epoch)
+
+  coord_acquire_lock || return 1
+  reclaim_stale_leases_locked
+  write_lease_sdn "$LEASES_DIR/$sid.sdn" "$sid" "$pid" "$phase" "$target" "$backend" \
+    "$base_sha" "$commits" "$accepting" "$state" "$mem_mib" "$_cr_now" || return 1
+  coord_release_lock
+  printf 'session_id=%s\n' "$sid"
+}
+
+cmd_heartbeat() {
+  sid=''
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --session-id=*) sid=${1#*=} ;;
+      *) coord_die "heartbeat: unknown option $1" ;;
+    esac
+    shift
+  done
+  is_safe_id "$sid" || coord_die "heartbeat requires valid --session-id"
+  coord_acquire_lock || return 1
+  _ch_f="$LEASES_DIR/$sid.sdn"
+  [ -f "$_ch_f" ] || { coord_release_lock; coord_die "unknown session '$sid'"; }
+  _ch_pid=$(sdn_get_scalar "$_ch_f" pid)
+  _ch_phase=$(sdn_get_scalar "$_ch_f" phase)
+  _ch_target=$(sdn_get_scalar "$_ch_f" target_triple)
+  _ch_backend=$(sdn_get_scalar "$_ch_f" backend)
+  _ch_sha=$(sdn_get_scalar "$_ch_f" base_sha)
+  _ch_commits=$(sdn_get_array_csv "$_ch_f" included_commits)
+  _ch_acc=$(sdn_get_scalar "$_ch_f" accepting_commits)
+  _ch_state=$(sdn_get_scalar "$_ch_f" state)
+  _ch_mem=$(sdn_get_scalar "$_ch_f" estimated_mem_mib)
+  _ch_now=$(now_epoch)
+  write_lease_sdn "$_ch_f" "$sid" "$_ch_pid" "$_ch_phase" "$_ch_target" "$_ch_backend" \
+    "$_ch_sha" "$_ch_commits" "$_ch_acc" "$_ch_state" "$_ch_mem" "$_ch_now" || return 1
+  coord_release_lock
+  printf 'session_id=%s updated_epoch_s=%s\n' "$sid" "$_ch_now"
+}
+
+cmd_set_state() {
+  sid='' state='' accepting=''
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --session-id=*) sid=${1#*=} ;;
+      --state=*) state=${1#*=} ;;
+      --accepting-commits=*) accepting=${1#*=} ;;
+      *) coord_die "set-state: unknown option $1" ;;
+    esac
+    shift
+  done
+  is_safe_id "$sid" || coord_die "set-state requires valid --session-id"
+  is_valid_state "$state" || coord_die "set-state requires valid --state"
+  if [ -n "$accepting" ]; then
+    is_valid_bool "$accepting" || coord_die "invalid --accepting-commits='$accepting'"
+  elif [ "$state" = "pre_pin" ]; then
+    accepting=true
+  else
+    accepting=false
+  fi
+  coord_acquire_lock || return 1
+  _cs_f="$LEASES_DIR/$sid.sdn"
+  [ -f "$_cs_f" ] || { coord_release_lock; coord_die "unknown session '$sid'"; }
+  _cs_pid=$(sdn_get_scalar "$_cs_f" pid)
+  _cs_phase=$(sdn_get_scalar "$_cs_f" phase)
+  _cs_target=$(sdn_get_scalar "$_cs_f" target_triple)
+  _cs_backend=$(sdn_get_scalar "$_cs_f" backend)
+  _cs_sha=$(sdn_get_scalar "$_cs_f" base_sha)
+  _cs_commits=$(sdn_get_array_csv "$_cs_f" included_commits)
+  _cs_mem=$(sdn_get_scalar "$_cs_f" estimated_mem_mib)
+  _cs_now=$(now_epoch)
+  write_lease_sdn "$_cs_f" "$sid" "$_cs_pid" "$_cs_phase" "$_cs_target" "$_cs_backend" \
+    "$_cs_sha" "$_cs_commits" "$accepting" "$state" "$_cs_mem" "$_cs_now" || return 1
+  coord_release_lock
+  printf 'session_id=%s state=%s accepting_commits=%s\n' "$sid" "$state" "$accepting"
+}
+
+cmd_close() {
+  sid=''
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --session-id=*) sid=${1#*=} ;;
+      *) coord_die "close: unknown option $1" ;;
+    esac
+    shift
+  done
+  is_safe_id "$sid" || coord_die "close requires valid --session-id"
+  coord_acquire_lock || return 1
+  _ccl_f="$LEASES_DIR/$sid.sdn"
+  if [ -f "$_ccl_f" ]; then
+    _ccl_pid=$(sdn_get_scalar "$_ccl_f" pid 2>/dev/null || printf '0')
+    _ccl_phase=$(sdn_get_scalar "$_ccl_f" phase 2>/dev/null || printf 'unknown')
+    _ccl_target=$(sdn_get_scalar "$_ccl_f" target_triple 2>/dev/null || printf 'unknown')
+    _ccl_backend=$(sdn_get_scalar "$_ccl_f" backend 2>/dev/null || printf 'llvm')
+    _ccl_sha=$(sdn_get_scalar "$_ccl_f" base_sha 2>/dev/null || printf '')
+    _ccl_commits=$(sdn_get_array_csv "$_ccl_f" included_commits 2>/dev/null || printf '')
+    _ccl_mem=$(sdn_get_scalar "$_ccl_f" estimated_mem_mib 2>/dev/null || printf '0')
+    _ccl_now=$(now_epoch)
+    write_lease_sdn "$_ccl_f" "$sid" "$_ccl_pid" "$_ccl_phase" "$_ccl_target" "$_ccl_backend" \
+      "$_ccl_sha" "$_ccl_commits" false done "$_ccl_mem" "$_ccl_now" || true
+  fi
+  coord_release_lock
+  printf 'session_id=%s state=done\n' "$sid"
+}
+
+cmd_status() {
+  sid=''
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --session-id=*) sid=${1#*=} ;;
+      *) coord_die "status: unknown option $1" ;;
+    esac
+    shift
+  done
+  coord_acquire_lock || return 1
+  reclaim_stale_leases_locked
+  if [ -n "$sid" ]; then
+    is_safe_id "$sid" || { coord_release_lock; coord_die "invalid session-id '$sid'"; }
+    if [ -f "$LEASES_DIR/$sid.sdn" ]; then
+      cat "$LEASES_DIR/$sid.sdn"
+    else
+      coord_release_lock
+      coord_die "unknown session '$sid'"
+    fi
+  else
+    _st_active=0
+    _st_done=0
+    printf 'leases |session_id, pid, phase, target_triple, backend, state, accepting_commits, estimated_mem_mib, included_commits|\n'
+    for _st_f in "$LEASES_DIR"/*.sdn; do
+      [ -f "$_st_f" ] || continue
+      _st_id=$(sdn_get_scalar "$_st_f" session_id)
+      _st_pid=$(sdn_get_scalar "$_st_f" pid)
+      _st_ph=$(sdn_get_scalar "$_st_f" phase)
+      _st_tg=$(sdn_get_scalar "$_st_f" target_triple)
+      _st_bk=$(sdn_get_scalar "$_st_f" backend)
+      _st_s=$(sdn_get_scalar "$_st_f" state)
+      _st_acc=$(sdn_get_scalar "$_st_f" accepting_commits)
+      _st_mem=$(sdn_get_scalar "$_st_f" estimated_mem_mib)
+      _st_cm=$(sdn_get_array_csv "$_st_f" included_commits)
+      if [ "$_st_s" = "done" ]; then
+        _st_done=$((_st_done + 1))
+      else
+        _st_active=$((_st_active + 1))
+      fi
+      printf '    "%s", %s, "%s", "%s", "%s", "%s", %s, %s, "%s"\n' \
+        "$(sdn_escape "$_st_id")" "$_st_pid" "$(sdn_escape "$_st_ph")" \
+        "$(sdn_escape "$_st_tg")" "$(sdn_escape "$_st_bk")" "$(sdn_escape "$_st_s")" \
+        "$_st_acc" "$_st_mem" "$(sdn_escape "$_st_cm")"
+    done
+    printf 'active_leases: %s\ndone_leases: %s\n' "$_st_active" "$_st_done"
+  fi
+  coord_release_lock
+}
+
+propose_handoff_locked() {
+  _phl_hid=$1
+  _phl_from=$2
+  _phl_to=$3
+  _phl_phase=$4
+  _phl_commits=$5
+  _phl_ref=$6
+  _phl_target=$7
+  _phl_backend=$8
+  _phl_ttl=$9
+  _phl_now=$(now_epoch)
+  _phl_exp=$((_phl_now + _phl_ttl))
+  write_proposal_sdn "$HANDOFFS_DIR/$_phl_hid.proposal.sdn" "$_phl_hid" "$_phl_from" \
+    "$_phl_to" "$_phl_phase" "$_phl_commits" "$_phl_ref" "$_phl_target" "$_phl_backend" \
+    "$_phl_now" "$_phl_exp"
+}
+
+cmd_propose_handoff() {
+  hid='' from_sid='' to_sid='' phase='' commits='' ref_name='' target='' backend='llvm' ttl='60'
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --handoff-id=*) hid=${1#*=} ;;
+      --from-session=*) from_sid=${1#*=} ;;
+      --to-session=*) to_sid=${1#*=} ;;
+      --phase=*) phase=${1#*=} ;;
+      --commits=*) commits=${1#*=} ;;
+      --ref=*|--ref-name=*) ref_name=${1#*=} ;;
+      --target=*|--target-triple=*) target=${1#*=} ;;
+      --backend=*) backend=${1#*=} ;;
+      --ttl=*) ttl=${1#*=} ;;
+      *) coord_die "propose-handoff: unknown option $1" ;;
+    esac
+    shift
+  done
+  if [ -z "$hid" ]; then
+    hid="ho-$(now_epoch)-$$"
+  fi
+  is_safe_id "$hid" || coord_die "invalid handoff-id '$hid'"
+  is_safe_id "$from_sid" || coord_die "propose-handoff requires valid --from-session"
+  is_safe_id "$to_sid" || coord_die "propose-handoff requires valid --to-session"
+  [ -n "$phase" ] || coord_die "propose-handoff requires --phase"
+  [ -n "$target" ] || coord_die "propose-handoff requires --target"
+  [ -n "$backend" ] || coord_die "propose-handoff requires --backend"
+  is_uint "$ttl" || coord_die "invalid --ttl '$ttl'"
+
+  coord_acquire_lock || return 1
+  propose_handoff_locked "$hid" "$from_sid" "$to_sid" "$phase" "$commits" "$ref_name" \
+    "$target" "$backend" "$ttl" || return 1
+  coord_release_lock
+  printf 'handoff_id=%s\n' "$hid"
+}
+
+cmd_list_handoffs() {
+  filter_to='' filter_from='' pending_only=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --to-session=*) filter_to=${1#*=} ;;
+      --from-session=*) filter_from=${1#*=} ;;
+      --pending-only) pending_only=1 ;;
+      *) coord_die "list-handoffs: unknown option $1" ;;
+    esac
+    shift
+  done
+  coord_acquire_lock || return 1
+  printf 'handoffs |handoff_id, from_session, to_session, phase, target_triple, backend, commits, status, reason|\n'
+  for _lh_f in "$HANDOFFS_DIR"/*.proposal.sdn; do
+    [ -f "$_lh_f" ] || continue
+    _lh_hid=$(sdn_get_scalar "$_lh_f" handoff_id)
+    _lh_from=$(sdn_get_scalar "$_lh_f" from_session)
+    _lh_to=$(sdn_get_scalar "$_lh_f" to_session)
+    [ -z "$filter_to" ] || [ "$_lh_to" = "$filter_to" ] || continue
+    [ -z "$filter_from" ] || [ "$_lh_from" = "$filter_from" ] || continue
+    _lh_df="$HANDOFFS_DIR/$_lh_hid.decision.sdn"
+    _lh_status=pending
+    _lh_reason=''
+    if [ -f "$_lh_df" ]; then
+      _lh_status=$(sdn_get_scalar "$_lh_df" decision)
+      _lh_reason=$(sdn_get_scalar "$_lh_df" reason)
+    fi
+    [ "$pending_only" -eq 0 ] || [ "$_lh_status" = "pending" ] || continue
+    _lh_ph=$(sdn_get_scalar "$_lh_f" phase)
+    _lh_tg=$(sdn_get_scalar "$_lh_f" target_triple)
+    _lh_bk=$(sdn_get_scalar "$_lh_f" backend)
+    _lh_cm=$(sdn_get_array_csv "$_lh_f" commits)
+    printf '    "%s", "%s", "%s", "%s", "%s", "%s", "%s", "%s", "%s"\n' \
+      "$(sdn_escape "$_lh_hid")" "$(sdn_escape "$_lh_from")" "$(sdn_escape "$_lh_to")" \
+      "$(sdn_escape "$_lh_ph")" "$(sdn_escape "$_lh_tg")" "$(sdn_escape "$_lh_bk")" \
+      "$(sdn_escape "$_lh_cm")" "$(sdn_escape "$_lh_status")" "$(sdn_escape "$_lh_reason")"
+  done
+  coord_release_lock
+}
+
+cmd_accept_handoff() {
+  hid='' sid=''
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --handoff-id=*) hid=${1#*=} ;;
+      --session-id=*) sid=${1#*=} ;;
+      *) coord_die "accept-handoff: unknown option $1" ;;
+    esac
+    shift
+  done
+  is_safe_id "$hid" || coord_die "accept-handoff requires valid --handoff-id"
+  coord_acquire_lock || return 1
+  reclaim_stale_leases_locked
+  _cah_pf="$HANDOFFS_DIR/$hid.proposal.sdn"
+  [ -f "$_cah_pf" ] || { coord_release_lock; coord_die "unknown handoff '$hid'"; }
+  _cah_to=$(sdn_get_scalar "$_cah_pf" to_session)
+  if [ -n "$sid" ] && [ "$sid" != "$_cah_to" ]; then
+    coord_release_lock
+    coord_die "session mismatch: proposal targets '$_cah_to', caller passed '$sid'"
+  fi
+  [ -n "$sid" ] || sid=$_cah_to
+  _cah_lf="$LEASES_DIR/$sid.sdn"
+  [ -f "$_cah_lf" ] || { coord_release_lock; coord_die "target lease '$sid' missing"; }
+
+  _cah_now=$(now_epoch)
+  _cah_exp=$(sdn_get_scalar "$_cah_pf" expires_epoch_s)
+  _cah_p_phase=$(sdn_get_scalar "$_cah_pf" phase)
+  _cah_p_target=$(sdn_get_scalar "$_cah_pf" target_triple)
+  _cah_p_backend=$(sdn_get_scalar "$_cah_pf" backend)
+  _cah_p_commits=$(sdn_get_array_csv "$_cah_pf" commits)
+
+  _cah_l_pid=$(sdn_get_scalar "$_cah_lf" pid)
+  _cah_l_phase=$(sdn_get_scalar "$_cah_lf" phase)
+  _cah_l_target=$(sdn_get_scalar "$_cah_lf" target_triple)
+  _cah_l_backend=$(sdn_get_scalar "$_cah_lf" backend)
+  _cah_l_sha=$(sdn_get_scalar "$_cah_lf" base_sha)
+  _cah_l_commits=$(sdn_get_array_csv "$_cah_lf" included_commits)
+  _cah_l_acc=$(sdn_get_scalar "$_cah_lf" accepting_commits)
+  _cah_l_state=$(sdn_get_scalar "$_cah_lf" state)
+  _cah_l_mem=$(sdn_get_scalar "$_cah_lf" estimated_mem_mib)
+
+  _cah_rej=''
+  if is_uint "$_cah_exp" && [ "$_cah_exp" -gt 0 ] && [ "$_cah_now" -gt "$_cah_exp" ]; then
+    _cah_rej=expired
+  elif [ "$_cah_p_phase" != "$_cah_l_phase" ]; then
+    _cah_rej=phase_mismatch
+  elif [ "$_cah_p_target" != "$_cah_l_target" ]; then
+    _cah_rej=incompatible_target
+  elif [ "$_cah_p_backend" != "$_cah_l_backend" ]; then
+    _cah_rej=incompatible_backend
+  elif [ "$_cah_l_acc" != "true" ] || [ "$_cah_l_state" != "pre_pin" ]; then
+    _cah_rej=already_pinned
+  fi
+
+  _cah_df="$HANDOFFS_DIR/$hid.decision.sdn"
+  if [ -n "$_cah_rej" ]; then
+    write_decision_sdn "$_cah_df" "$hid" "$sid" reject "$_cah_rej" "" "$_cah_now" || return 1
+    coord_release_lock
+    printf 'handoff_id=%s decision=reject reason=%s\n' "$hid" "$_cah_rej"
+    return 11
+  fi
+
+  _cah_merged=$(merge_csv_unique "$_cah_l_commits" "$_cah_p_commits")
+  write_lease_sdn "$_cah_lf" "$sid" "$_cah_l_pid" "$_cah_l_phase" "$_cah_l_target" "$_cah_l_backend" \
+    "$_cah_l_sha" "$_cah_merged" "$_cah_l_acc" "$_cah_l_state" "$_cah_l_mem" "$_cah_now" || return 1
+  write_decision_sdn "$_cah_df" "$hid" "$sid" accept "" "$_cah_merged" "$_cah_now" || return 1
+  coord_release_lock
+  printf 'handoff_id=%s decision=accept coalesced_commits=%s\n' "$hid" "$_cah_merged"
+  return 0
+}
+
+cmd_reject_handoff() {
+  hid='' sid='' reason='policy_declined'
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --handoff-id=*) hid=${1#*=} ;;
+      --session-id=*) sid=${1#*=} ;;
+      --reason=*) reason=${1#*=} ;;
+      *) coord_die "reject-handoff: unknown option $1" ;;
+    esac
+    shift
+  done
+  is_safe_id "$hid" || coord_die "reject-handoff requires valid --handoff-id"
+  is_valid_reject_reason "$reason" || coord_die "invalid reject reason '$reason'"
+  coord_acquire_lock || return 1
+  _crh_pf="$HANDOFFS_DIR/$hid.proposal.sdn"
+  [ -f "$_crh_pf" ] || { coord_release_lock; coord_die "unknown handoff '$hid'"; }
+  _crh_to=$(sdn_get_scalar "$_crh_pf" to_session)
+  [ -n "$sid" ] || sid=$_crh_to
+  _crh_now=$(now_epoch)
+  write_decision_sdn "$HANDOFFS_DIR/$hid.decision.sdn" "$hid" "$sid" reject "$reason" "" "$_crh_now" || return 1
+  coord_release_lock
+  printf 'handoff_id=%s decision=reject reason=%s\n' "$hid" "$reason"
+}
+
+poll_handoff_wait() {
+  _phw_hid=$1
+  _phw_wait=$2
+  _phw_df="$HANDOFFS_DIR/$_phw_hid.decision.sdn"
+  _phw_elapsed=0
+  while :; do
+    if [ -f "$_phw_df" ]; then
+      _phw_dec=$(sdn_get_scalar "$_phw_df" decision 2>/dev/null || printf '')
+      _phw_reason=$(sdn_get_scalar "$_phw_df" reason 2>/dev/null || printf '')
+      _phw_commits=$(sdn_get_array_csv "$_phw_df" coalesced_commits 2>/dev/null || printf '')
+      if [ "$_phw_dec" = "accept" ]; then
+        printf 'handoff_id=%s decision=accept coalesced_commits=%s\n' "$_phw_hid" "$_phw_commits"
+        return 0
+      elif [ "$_phw_dec" = "reject" ]; then
+        printf 'handoff_id=%s decision=reject reason=%s\n' "$_phw_hid" "$_phw_reason"
+        return 11
+      fi
+    fi
+    if [ "$_phw_elapsed" -ge "$_phw_wait" ]; then
+      printf 'handoff_id=%s decision=pending\n' "$_phw_hid"
+      return 11
+    fi
+    sleep 1
+    _phw_elapsed=$((_phw_elapsed + 1))
+  done
+}
+
+cmd_poll_handoff() {
+  hid='' wait_sec=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --handoff-id=*) hid=${1#*=} ;;
+      --wait-sec=*) wait_sec=${1#*=} ;;
+      *) coord_die "poll-handoff: unknown option $1" ;;
+    esac
+    shift
+  done
+  is_safe_id "$hid" || coord_die "poll-handoff requires valid --handoff-id"
+  is_uint "$wait_sec" || coord_die "invalid --wait-sec '$wait_sec'"
+  poll_handoff_wait "$hid" "$wait_sec"
+}
+
+sample_host_mem_kib() {
+  _shm_total=${SIMPLE_BOOTSTRAP_DAEMON_MEM_TOTAL_KIB:-}
+  _shm_avail=${SIMPLE_BOOTSTRAP_DAEMON_MEM_AVAIL_KIB:-}
+  if [ -z "$_shm_total" ] || [ -z "$_shm_avail" ]; then
+    _shm_meminfo=${SIMPLE_BOOTSTRAP_MEMINFO_PATH:-/proc/meminfo}
+    if [ -r "$_shm_meminfo" ]; then
+      _shm_total=$(awk '/^MemTotal:/ { print $2; exit }' "$_shm_meminfo")
+      _shm_avail=$(awk '/^MemAvailable:/ { print $2; exit }' "$_shm_meminfo")
+    fi
+  fi
+  if ! is_uint "$_shm_total" || ! is_uint "$_shm_avail" || [ "$_shm_total" -le 0 ]; then
+    mem_probe_ok=0
+    host_total_kib=0
+    host_avail_kib=0
+    host_cgroup_spare_kib=-1
+    return 0
+  fi
+  mem_probe_ok=1
+  host_total_kib=$_shm_total
+  host_avail_kib=$_shm_avail
+  host_cgroup_spare_kib=-1
+  _shm_cg_cur=${SIMPLE_BOOTSTRAP_CGROUP_MEMORY_CURRENT_PATH:-/sys/fs/cgroup/memory.current}
+  _shm_cg_max=${SIMPLE_BOOTSTRAP_CGROUP_MEMORY_MAX_PATH:-/sys/fs/cgroup/memory.max}
+  if [ -r "$_shm_cg_cur" ] && [ -r "$_shm_cg_max" ]; then
+    _shm_c=$(sed -n '1p' "$_shm_cg_cur" 2>/dev/null || true)
+    _shm_m=$(sed -n '1p' "$_shm_cg_max" 2>/dev/null || true)
+    if is_uint "$_shm_c" && is_uint "$_shm_m" && [ "$_shm_m" -ge "$_shm_c" ]; then
+      host_cgroup_spare_kib=$(((_shm_m - _shm_c) / 1024))
+    fi
+  fi
+}
+
+daemon_workload_admit_eval() {
+  _dwa_req_mib=$1
+  _dwa_extra_test_mib=$2
+  _dwa_exclude_sid=$3
+  _dwa_reserve_mib=$4
+
+  sample_host_mem_kib
+  if [ "$mem_probe_ok" -eq 0 ]; then
+    printf 'DAEMON_WORKLOAD|decision=admit|admitted=true|probe=unknown|reason=meminfo-unavailable\n'
+    return 0
+  fi
+
+  coord_acquire_lock || return 1
+  reclaim_stale_leases_locked
+  _dwa_build_kib=0
+  _dwa_active_builds=0
+  for _dwa_f in "$LEASES_DIR"/*.sdn; do
+    [ -f "$_dwa_f" ] || continue
+    _dwa_s=$(sdn_get_scalar "$_dwa_f" state 2>/dev/null || printf 'done')
+    [ "$_dwa_s" != "done" ] || continue
+    _dwa_id=$(sdn_get_scalar "$_dwa_f" session_id 2>/dev/null || printf '')
+    if [ -n "$_dwa_exclude_sid" ] && [ "$_dwa_id" = "$_dwa_exclude_sid" ]; then
+      continue
+    fi
+    _dwa_m=$(sdn_get_scalar "$_dwa_f" estimated_mem_mib 2>/dev/null || printf '0')
+    is_uint "$_dwa_m" || _dwa_m=0
+    _dwa_build_kib=$((_dwa_build_kib + _dwa_m * 1024))
+    _dwa_active_builds=$((_dwa_active_builds + 1))
+  done
+
+  _dwa_test_kib=$((_dwa_extra_test_mib * 1024))
+  _dwa_active_tests=0
+  for _dwa_tf in "$TEST_RES_DIR"/*.sdn; do
+    [ -f "$_dwa_tf" ] || continue
+    _dwa_ts=$(sdn_get_scalar "$_dwa_tf" state 2>/dev/null || printf 'active')
+    [ "$_dwa_ts" != "done" ] || continue
+    _dwa_tpid=$(sdn_get_scalar "$_dwa_tf" pid 2>/dev/null || printf '0')
+    if is_uint "$_dwa_tpid" && [ "$_dwa_tpid" -gt 0 ] && ! is_pid_alive "$_dwa_tpid"; then
+      continue
+    fi
+    _dwa_tm=$(sdn_get_scalar "$_dwa_tf" estimated_mem_mib 2>/dev/null || printf '0')
+    is_uint "$_dwa_tm" || _dwa_tm=0
+    _dwa_test_kib=$((_dwa_test_kib + _dwa_tm * 1024))
+    _dwa_active_tests=$((_dwa_active_tests + 1))
+  done
+  coord_release_lock
+
+  if [ -n "$_dwa_reserve_mib" ]; then
+    _dwa_reserve_kib=$((_dwa_reserve_mib * 1024))
+  elif [ -n "${SIMPLE_BOOTSTRAP_DAEMON_RESERVE_KIB:-}" ] && is_uint "$SIMPLE_BOOTSTRAP_DAEMON_RESERVE_KIB"; then
+    _dwa_reserve_kib=$SIMPLE_BOOTSTRAP_DAEMON_RESERVE_KIB
+  elif [ -n "${SIMPLE_BOOTSTRAP_DAEMON_RESERVE_MIB:-}" ] && is_uint "$SIMPLE_BOOTSTRAP_DAEMON_RESERVE_MIB"; then
+    _dwa_reserve_kib=$((SIMPLE_BOOTSTRAP_DAEMON_RESERVE_MIB * 1024))
+  else
+    _dwa_reserve_kib=$((host_total_kib / 4))
+    [ "$_dwa_reserve_kib" -le 25165824 ] || _dwa_reserve_kib=25165824
+  fi
+
+  _dwa_req_kib=$((_dwa_req_mib * 1024))
+  _dwa_usable_total=$((host_total_kib - _dwa_reserve_kib))
+  if [ "$_dwa_req_kib" -gt "$_dwa_usable_total" ]; then
+    printf 'DAEMON_WORKLOAD|decision=reject|admitted=false|requested_kib=%s|usable_total_kib=%s|reason=exceeds_host_capacity\n' \
+      "$_dwa_req_kib" "$_dwa_usable_total"
+    return 75
+  fi
+
+  if [ "$host_avail_kib" -gt "$_dwa_reserve_kib" ]; then
+    _dwa_headroom=$((host_avail_kib - _dwa_reserve_kib))
+  else
+    _dwa_headroom=0
+  fi
+  if [ "$host_cgroup_spare_kib" -ge 0 ] && [ "$host_cgroup_spare_kib" -lt "$_dwa_headroom" ]; then
+    _dwa_raw_spare=$host_cgroup_spare_kib
+  else
+    _dwa_raw_spare=$_dwa_headroom
+  fi
+  _dwa_total_reserved=$((_dwa_build_kib + _dwa_test_kib))
+  _dwa_effective_spare=$((_dwa_raw_spare - _dwa_total_reserved))
+
+  if [ "$_dwa_effective_spare" -lt "$_dwa_req_kib" ]; then
+    printf 'DAEMON_WORKLOAD|decision=defer|admitted=false|effective_spare_kib=%s|requested_kib=%s|build_reserved_kib=%s|test_reserved_kib=%s|active_builds=%s|active_tests=%s|reason=memory_backpressure\n' \
+      "$_dwa_effective_spare" "$_dwa_req_kib" "$_dwa_build_kib" "$_dwa_test_kib" \
+      "$_dwa_active_builds" "$_dwa_active_tests"
+    return 75
+  fi
+
+  printf 'DAEMON_WORKLOAD|decision=admit|admitted=true|effective_spare_kib=%s|requested_kib=%s|build_reserved_kib=%s|test_reserved_kib=%s|active_builds=%s|active_tests=%s|reason=within_budget\n' \
+    "$_dwa_effective_spare" "$_dwa_req_kib" "$_dwa_build_kib" "$_dwa_test_kib" \
+    "$_dwa_active_builds" "$_dwa_active_tests"
+  return 0
+}
+
+cmd_daemon_workload_admit() {
+  req_mib=${SIMPLE_BOOTSTRAP_STAGE3_HEADROOM_MIB:-12288}
+  test_mib=${SIMPLE_BOOTSTRAP_DAEMON_TEST_RESERVED_MIB:-0}
+  exclude_sid=''
+  reserve_mib=''
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --requested-mem-mib=*) req_mib=${1#*=} ;;
+      --test-reserved-mib=*) test_mib=${1#*=} ;;
+      --exclude-session=*) exclude_sid=${1#*=} ;;
+      --reserve-mib=*) reserve_mib=${1#*=} ;;
+      *) coord_die "daemon-workload-admit: unknown option $1" ;;
+    esac
+    shift
+  done
+  is_uint "$req_mib" || coord_die "invalid --requested-mem-mib '$req_mib'"
+  is_uint "$test_mib" || coord_die "invalid --test-reserved-mib '$test_mib'"
+  if [ -n "$reserve_mib" ]; then is_uint "$reserve_mib" || coord_die "invalid --reserve-mib '$reserve_mib'"; fi
+  daemon_workload_admit_eval "$req_mib" "$test_mib" "$exclude_sid" "$reserve_mib"
+}
+
+cmd_check_start() {
+  sid="caller-$$" phase='' target='' backend='llvm' commits='' ref_name=''
+  wait_handoff_sec=0 ttl=60
+  req_mib=${SIMPLE_BOOTSTRAP_STAGE3_HEADROOM_MIB:-12288}
+  test_mib=${SIMPLE_BOOTSTRAP_DAEMON_TEST_RESERVED_MIB:-0}
+  exclude_sid='' reserve_mib=''
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --session-id=*) sid=${1#*=} ;;
+      --phase=*) phase=${1#*=} ;;
+      --target=*|--target-triple=*) target=${1#*=} ;;
+      --backend=*) backend=${1#*=} ;;
+      --commits=*) commits=${1#*=} ;;
+      --ref=*|--ref-name=*) ref_name=${1#*=} ;;
+      --wait-handoff-sec=*) wait_handoff_sec=${1#*=} ;;
+      --ttl=*) ttl=${1#*=} ;;
+      --requested-mem-mib=*) req_mib=${1#*=} ;;
+      --test-reserved-mib=*) test_mib=${1#*=} ;;
+      --exclude-session=*) exclude_sid=${1#*=} ;;
+      --reserve-mib=*) reserve_mib=${1#*=} ;;
+      *) coord_die "check-start: unknown option $1" ;;
+    esac
+    shift
+  done
+  is_safe_id "$sid" || coord_die "invalid --session-id '$sid'"
+  [ -n "$phase" ] || coord_die "check-start requires --phase"
+  [ -n "$target" ] || coord_die "check-start requires --target"
+  [ -n "$backend" ] || coord_die "check-start requires --backend"
+  is_uint "$wait_handoff_sec" || coord_die "invalid --wait-handoff-sec '$wait_handoff_sec'"
+  is_uint "$ttl" || coord_die "invalid --ttl '$ttl'"
+  is_uint "$req_mib" || coord_die "invalid --requested-mem-mib '$req_mib'"
+  is_uint "$test_mib" || coord_die "invalid --test-reserved-mib '$test_mib'"
+
+  coord_acquire_lock || return 1
+  reclaim_stale_leases_locked
+
+  _ccs_dup_sid=''
+  _ccs_dup_state=''
+  _ccs_dup_acc=''
+  _ccs_other=0
+  for _ccs_f in "$LEASES_DIR"/*.sdn; do
+    [ -f "$_ccs_f" ] || continue
+    _ccs_s=$(sdn_get_scalar "$_ccs_f" state 2>/dev/null || printf 'done')
+    [ "$_ccs_s" != "done" ] || continue
+    _ccs_id=$(sdn_get_scalar "$_ccs_f" session_id 2>/dev/null || printf '')
+    if [ -n "$exclude_sid" ] && [ "$_ccs_id" = "$exclude_sid" ]; then
+      continue
+    fi
+    _ccs_ph=$(sdn_get_scalar "$_ccs_f" phase 2>/dev/null || printf '')
+    _ccs_tg=$(sdn_get_scalar "$_ccs_f" target_triple 2>/dev/null || printf '')
+    _ccs_bk=$(sdn_get_scalar "$_ccs_f" backend 2>/dev/null || printf '')
+    if [ "$_ccs_ph" = "$phase" ] && [ "$_ccs_tg" = "$target" ] && [ "$_ccs_bk" = "$backend" ]; then
+      _ccs_dup_sid=$_ccs_id
+      _ccs_dup_state=$_ccs_s
+      _ccs_dup_acc=$(sdn_get_scalar "$_ccs_f" accepting_commits 2>/dev/null || printf 'false')
+      break
+    fi
+    _ccs_other=$((_ccs_other + 1))
+  done
+
+  if [ -n "$_ccs_dup_sid" ]; then
+    _ccs_hid="ho-$(now_epoch)-$$"
+    propose_handoff_locked "$_ccs_hid" "$sid" "$_ccs_dup_sid" "$phase" "$commits" \
+      "$ref_name" "$target" "$backend" "$ttl" || { coord_release_lock; return 1; }
+    if [ "$_ccs_dup_acc" != "true" ] || [ "$_ccs_dup_state" != "pre_pin" ]; then
+      _ccs_now=$(now_epoch)
+      write_decision_sdn "$HANDOFFS_DIR/$_ccs_hid.decision.sdn" "$_ccs_hid" "$_ccs_dup_sid" \
+        reject already_pinned "" "$_ccs_now" || { coord_release_lock; return 1; }
+      coord_release_lock
+      printf 'COORD_START|status=handoff_rejected|action=suggest_handoff|target_session=%s|handoff_id=%s|reason=already_pinned\n' \
+        "$_ccs_dup_sid" "$_ccs_hid"
+      return 11
+    fi
+    coord_release_lock
+    _ccs_poll_rc=0
+    _ccs_poll_out=$(poll_handoff_wait "$_ccs_hid" "$wait_handoff_sec") || _ccs_poll_rc=$?
+    if [ "$_ccs_poll_rc" -eq 0 ]; then
+      printf 'COORD_START|status=handoff_accepted|action=suggest_handoff|target_session=%s|handoff_id=%s|%s\n' \
+        "$_ccs_dup_sid" "$_ccs_hid" "$_ccs_poll_out"
+      return 10
+    fi
+    printf 'COORD_START|status=handoff_rejected|action=suggest_handoff|target_session=%s|handoff_id=%s|%s\n' \
+      "$_ccs_dup_sid" "$_ccs_hid" "$_ccs_poll_out"
+    return 11
+  fi
+
+  coord_release_lock
+
+  _ccs_admit_rc=0
+  _ccs_admit_out=$(daemon_workload_admit_eval "$req_mib" "$test_mib" "$exclude_sid" "$reserve_mib") || _ccs_admit_rc=$?
+  printf '%s\n' "$_ccs_admit_out"
+  if [ "$_ccs_admit_rc" -ne 0 ]; then
+    printf 'COORD_START|status=deferred|action=defer_workload|other_phases=%s|reason=daemon_memory_backpressure\n' "$_ccs_other"
+    return 75
+  fi
+  printf 'COORD_START|status=admitted|action=start_with_daemon|other_phases=%s\n' "$_ccs_other"
+  return 0
+}
+
+[ "$#" -ge 1 ] || { coord_usage >&2; exit 2; }
+subcmd=$1
+shift
+
+case "$subcmd" in
+  --help|-h|help) coord_usage; exit 0 ;;
+esac
+
+# Normalize space-form `--opt val` into `--opt=val`.
+_n_argc=$#
+while [ "$_n_argc" -gt 0 ]; do
+  _n_arg=$1
+  shift
+  _n_argc=$((_n_argc - 1))
+  case "$_n_arg" in
+    --session-id|--pid|--phase|--target|--target-triple|--backend|--base-sha|\
+    --commits|--included-commits|--accepting-commits|--state|--estimated-mem-mib|\
+    --handoff-id|--from-session|--to-session|--ref|--ref-name|--ttl|--reason|\
+    --wait-sec|--wait-handoff-sec|--requested-mem-mib|--test-reserved-mib|\
+    --exclude-session|--reserve-mib)
+      [ "$_n_argc" -gt 0 ] || coord_die "$_n_arg requires a value"
+      set -- "$@" "$_n_arg=$1"
+      shift
+      _n_argc=$((_n_argc - 1))
+      ;;
+    *)
+      set -- "$@" "$_n_arg"
+      ;;
+  esac
+done
+
+case "$subcmd" in
+  register) cmd_register "$@" ;;
+  heartbeat) cmd_heartbeat "$@" ;;
+  set-state) cmd_set_state "$@" ;;
+  close) cmd_close "$@" ;;
+  status) cmd_status "$@" ;;
+  propose-handoff) cmd_propose_handoff "$@" ;;
+  list-handoffs) cmd_list_handoffs "$@" ;;
+  accept-handoff) cmd_accept_handoff "$@" ;;
+  reject-handoff) cmd_reject_handoff "$@" ;;
+  poll-handoff) cmd_poll_handoff "$@" ;;
+  check-start) cmd_check_start "$@" ;;
+  daemon-workload-admit) cmd_daemon_workload_admit "$@" ;;
+  *) coord_die "unknown subcommand '$subcmd'" ;;
+esac
