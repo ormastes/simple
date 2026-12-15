@@ -76,7 +76,14 @@ Relink attempt, same evening:
 - The Phase 3 build with it failed after 35 minutes. All HIR workers hit SIGSEGV on a null address in `type_infer_types.Substitution.apply` (`src/compiler/30.types/type_infer_types.spl`).
 - A three-import probe (`file_external_compat`, `signal_handlers`, `windows_redirected_process`) reproduces the crash with that binary, exit 139. The seed-built Phase 1 from the same source builds and runs the probe. So the fault belongs to the rc.76-produced Phase 2 (miscompile or runtime mix), not to the release source. Do not use the rc.76 producer for this source.
 
-Current route: Phase 2 is being built by the seed-built Phase 1 (`a7d9b163…`), the ladder's designed fallback input. Its runtime archive has only 1 of the eight files above, so expect the same final-link gap and repeat the eight-object relink on its objects. Before relaunching, move stale `build/bootstrap/stage2` and `stage3` binaries aside: the step prefers them over the in-dir handoff.
+Correction, December 16: the paragraph above blamed the rc.76-produced binary. That was wrong. The probe only imported the modules, so it may never have type-checked `signal_handlers`. The defect is in the release source:
+
+- The seed-built Phase 1 at `0c3f0bba993` (`a7d9b163…`) built Phase 2 for about seven hours. It ended at 04:04 KST with 78 failed modules and the link blocked. The first error is `E-TYPE-FN-VALUE` at `src/lib/nogc_sync_mut/io/signal_handlers.spl:287`: expected `Int(64)`, found `Function([], <invalid-heap:…>, [])`, related to line 259. Line 259 is `create_signal_cleanup_handler(...) -> fn()`, which returns `run_created_signal_cleanup` as a value.
+- A seed-built Phase 1 at the release tip `b3ce508ad8c` (`d7d8019397adbb3cf1df6ff8d4dc8185659ce1a8931e1794cac4bdca42316583`, built in about 20 minutes) reproduces the same error about 4.5 minutes into Phase 2. So `45567a867e2` does not fix it.
+- Regression window: `f3089cc6a72` (December 14) wired the `E-TYPE-FN-VALUE` gate (`src/compiler/80.driver/hir_typecheck_consumer_v1.spl`) into default builds. Neither `7f9f9bc1d5a4` (rc.76) nor `13dc780316ec` contains it.
+- A standalone probe that calls `create_signal_cleanup_handler` builds and runs with that Phase 1. The failure needs the full-project context (`register_project_type_methods`). The rc.76 Phase 3 SIGSEGV in `Substitution.apply`'s `Function` arm may be the same unset return slot.
+
+Every Linux Phase 2 from current release source is blocked until this is fixed. A fix is in progress. To reproduce it, run the Phase 2 argv from `build-next-phase-ci.shs` with a seed-built Phase 1. To get Phase 1 from the seed instead of rc.76, prefix `PATH` with a `gh` stub that exits 1. Move stale `build/bootstrap/stage*` and `build/ladder/evidence` aside first: the step prefers stale stage binaries and refuses an existing preflight receipt.
 
 RC tools deployed locally under `bin/release/x86_64-unknown-linux-gnu/`, each with a `.sha256` file:
 
