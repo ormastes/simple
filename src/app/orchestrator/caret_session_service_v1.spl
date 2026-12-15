@@ -316,10 +316,17 @@ fn _orch_caret_execute_worker_plan_v1(info: OrchestratorCaretServerInfoV1, state
         )
         return (cur, arch_bad, "worker-image-arch-mismatch")
     val host_os_now = orchestrator_caret_os_name_v1(sosix_host_os())
-    val plan_sdn = caret_launch_plan_encode_v1(plan)
+    val pod_launch_args = if plan.environment_kind == "container":
+        ["--container", (if plan.image_ref != "": plan.image_ref else: "local/simple-agent:1.0.0")]
+    else:
+        ["--container", "host-process"]
+    val uid_short = sha256_text(plan.request_uid).substring(0, 12)
+    val pod_name = "agent-" + uid_short
+    val pod_task_ref = "task-" + uid_short
+    val pod_sdn = _orch_caret_pod_sdn_v1("caret", pod_name, _orch_caret_provider_v1(plan.provider), pod_task_ref, pod_launch_args)
     val sub_res = orchestrator_reply_cleanup_v2(orchestrator_local_input_command_v1(
-        ["submit", info.state_root, info.controller_id, plan.request_uid, "launch-plan-v1", "caret", plan.request_uid],
-        Some(plan_sdn)))
+        ["submit", info.state_root, info.controller_id, plan.request_uid, "framed-source", "caret", pod_name],
+        Some(pod_sdn)))
     if sub_res.exit_code != 0:
         val sub_err = CaretWorkerReceiptV1(
             request_uid: plan.request_uid, plan_digest: plan.plan_digest,
@@ -351,8 +358,8 @@ fn _orch_caret_execute_worker_plan_v1(info: OrchestratorCaretServerInfoV1, state
         cmd_line = cmd_line + " --container " + cs_quote_word_if_needed(img)
         if plan.role == "reviewer":
             cmd_line = cmd_line + " --container-network none"
-    if plan.role == "writer" and plan.project_snapshot_digest != "":
-        pass
+    if plan.role == "writer":
+        cmd_line = cmd_line + " --worktree"
     val (d1, cs_action) = cs_handle_command(cur.dash, cmd_line)
     if not cs_action.starts_with("launch:"):
         val rej = CaretWorkerReceiptV1(
@@ -417,7 +424,7 @@ fn _orch_caret_execute_worker_plan_v1(info: OrchestratorCaretServerInfoV1, state
         intent_retained: true,
         process_started: pane_id != "",
         provider_answered: false,
-        provider_state: if pane_id != "": "running" else: "intent-retained",
+        provider_state: "unprobed",
         error_code: ""
     )
     (cur, rcpt, outcome)
