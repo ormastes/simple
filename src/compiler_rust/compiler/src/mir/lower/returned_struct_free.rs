@@ -2069,7 +2069,8 @@ pub(crate) const VARIANT_TESTS: &[&str] = &["rt_enum_check_variant", "rt_is_some
 
 /// Count every slot mention, including writes, captures, and bindings.
 /// After the declaring Let, allow direct variant/unwrap reads and writes of
-/// a fresh scalar Some. A write through another place cannot pass this count.
+/// a fresh scalar Some or a literal None (HIR nil). A write through another
+/// place cannot pass this count.
 fn scalar_option_local_is_private(body: &[HirStmt], after_binding: &[HirStmt], local: usize) -> bool {
     let mut reads = 0;
     visit_exprs(after_binding, &mut |expr| {
@@ -2088,7 +2089,9 @@ fn scalar_option_local_is_private(body: &[HirStmt], after_binding: &[HirStmt], l
     visit_lists(after_binding, &mut |list| {
         for stmt in list {
             if let HirStmt::Assign { target, value } = stmt {
-                if matches!(target.kind, HirExprKind::Local(i) if i == local) && is_direct_scalar_some(value) {
+                if matches!(target.kind, HirExprKind::Local(i) if i == local)
+                    && (is_direct_scalar_some(value) || matches!(value.kind, HirExprKind::Nil))
+                {
                     writes += 1;
                 }
             }

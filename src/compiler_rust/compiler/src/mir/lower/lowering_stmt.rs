@@ -1727,10 +1727,12 @@ impl<'a> MirLowerer<'a> {
                             }
                             _ => None,
                         };
-                        // The RHS may read the old payload. Release its shell
-                        // only after a distinct fresh producer is confirmed.
-                        if let Some((local, true)) = option_write {
-                            self.emit_struct_release_of_local(local)?;
+                        // The RHS may read the old payload. Only a fresh Some
+                        // or a direct None reset is known not to alias it.
+                        if let Some((local, fresh)) = option_write {
+                            if fresh || (store_val == raw_val_reg && matches!(value.kind, HirExprKind::Nil)) {
+                                self.emit_struct_release_of_local(local)?;
+                            }
                         }
                         // RHS evaluation is complete. Read the old fields
                         // before the store replaces their only holder.
@@ -1782,8 +1784,8 @@ impl<'a> MirLowerer<'a> {
                             let token = if fresh {
                                 self.emit_object_unscoped_answer(store_val)?
                             } else {
-                                // An unconfirmed producer can still return the
-                                // old shell. The new store carries no proof.
+                                // A literal None owns no box. An unconfirmed
+                                // producer carries no ownership proof either.
                                 self.lower_expr(&HirExpr { kind: HirExprKind::Integer(0), ty: TypeId::I64 })?
                             };
                             self.store_object_owner_token(local, token)?;

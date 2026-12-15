@@ -343,6 +343,36 @@ fn main() -> i64:
     }
 }
 
+/// Observe an unscoped reset before any bulk cleanup could hide leaked boxes.
+#[cfg(target_os = "linux")]
+#[test]
+fn private_scalar_option_resets_reclaim_old_boxes() {
+    let _guard = SERIAL.lock().unwrap();
+    let source = r#"fn reset_one(i: i64) -> i64:
+    var item: Option<i64> = Some(i)
+    item = None
+    if item.is_none():
+        return 1
+    0
+
+fn main() -> i64:
+    var i: i64 = 0
+    var total: i64 = 0
+    while i < 1000000:
+        total = total + reset_one(i)
+        i = i + 1
+    total
+"#;
+    let jit = compile(source, true, |_| {}).unwrap();
+    let before = simple_runtime::mem_snapshot::rt_process_rss_kib();
+    let checksum = unsafe { jit.call_i64_void("main") }.unwrap();
+    let after = simple_runtime::mem_snapshot::rt_process_rss_kib();
+    assert_eq!(checksum, 1_000_000);
+    eprintln!("private Option reset RSS {before} -> {after} KiB");
+    assert!(before > 0 && after > 0);
+    assert!(after - before < 32 * 1024, "RSS grew from {before} to {after} KiB");
+}
+
 #[test]
 fn scalar_option_overwrites_preserve_old_reads_and_exclude_escapes() {
     let _guard = SERIAL.lock().unwrap();
@@ -378,6 +408,20 @@ fn reset(i: i64) -> i64:
         return 1
     0
 
+fn reset_then_replace(i: i64) -> i64:
+    var item: Option<i64> = Some(i)
+    if i > 0:
+        item = None
+        item = None
+        item = Some(i + 1)
+    item.unwrap()
+
+fn retained_reset(i: i64) -> Option<i64>:
+    var item: Option<i64> = Some(i)
+    val old = item
+    item = None
+    old
+
 fn captured(i: i64) -> i64:
     var item: Option<i64> = Some(i)
     val read_old = \: item.unwrap()
@@ -390,6 +434,8 @@ fn flat(i: i64) -> i64:
     item.unwrap()
 
 fn main() -> i64:
+    if reset_then_replace(5) != 6 or reset_then_replace(-1) != -1 or retained_reset(7).unwrap() != 7:
+        return -100
     val c = captured(9)
     val f = flat(1)
     conditional(5) + conditional(-1) + retained(5).unwrap() + assigned_to_self(7) + reset(1) + c + f
@@ -403,7 +449,9 @@ fn main() -> i64:
                     .count()
             };
             assert_eq!(releases("conditional"), if jit_lane { 3 } else { 0 });
-            for name in ["retained", "assigned_to_self", "reset", "captured", "flat"] {
+            assert_eq!(releases("reset"), if jit_lane { 3 } else { 0 });
+            assert_eq!(releases("reset_then_replace"), if jit_lane { 4 } else { 0 });
+            for name in ["retained", "assigned_to_self", "retained_reset", "captured", "flat"] {
                 assert_eq!(releases(name), 0, "{name}");
             }
         })
