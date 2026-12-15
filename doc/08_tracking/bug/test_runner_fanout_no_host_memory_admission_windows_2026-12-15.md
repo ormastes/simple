@@ -5,7 +5,7 @@
 - **Component:** `src/app/test_runner/nogc_sync_mut/resource_governor.spl`,
   `src/app/test_runner_new/test_runner_worker_admission.spl`,
   `src/lib/nogc_sync_mut/io/host_capacity.spl`
-- **Status:** fix-implemented-verification-pending (partial; see Remaining)
+- **Status:** fix-implemented-verification-pending (causes 1-3; see Remaining)
 
 ## Evidence
 
@@ -33,11 +33,11 @@ waited_s=120)`, status 125) and earlier a Stage 2 build died with
    (`resource_governor.spl:143`) passes `avail_mb = -1` and
    `governor_dynamic_worker_limit_v1` skips the `(avail - reserve) / worker_mb` cap
    (`host_spare_mb = -1`). Same in `test_runner_auto_worker_budget_from_host_v1`
-   (`test_runner_worker_admission.spl:82`). Only the coarse `memory_percent` floor remains.
+   (`test_runner_worker_admission.spl:73-92`, the `from_host_v1` wrapper). Only the coarse `memory_percent` floor remains.
 2. **Estimate vs reality.** The per-worker estimate is 512 MiB (`worker_mb` default,
-   `test_runner_worker_admission.spl:77`), measured ~2.2 GB per `simple.exe` here.
-3. **Reserve below policy.** Default reserve is `min(total/8, 8 GiB)`
-   (`resource_governor.spl:137-141`), not the 24 GB free policy, unless host config
+   `test_runner_worker_admission.spl` `per_worker_kib`, and hard-coded `512` in both `test_runner_async.spl` callers), measured ~2.2 GB per `simple.exe` here.
+3. **Reserve below policy.** Default reserve was `min(total/8, 8 GiB)` (4 GiB on Windows, where
+   `mem_total_kib` is -1), not the 24 GB free policy, unless host config
    `mem_reserve_free_mib` is set.
 4. **Floor checked only at spawn.** `governor_can_spawn` samples once per spawn; workers
    that grow after spawn are not accounted for, so the floor is overshot.
@@ -45,16 +45,19 @@ waited_s=120)`, status 125) and earlier a Stage 2 build died with
    (`scripts/bootstrap`), the test runner does not consult other lanes' reservations;
    two runners or a runner plus a bootstrap each admit against the same free memory.
 
-## Fix implemented (this change)
+## Fix implemented
 
-`governor_avail_mb_v1` (`resource_governor.spl`): when the host probe has no
-MemAvailable (non-Linux), derive available MiB from the OS resource snapshot
-(`total * (100 - memory_percent) / 100`) so the reserve/worker-fit cap is live on Windows.
-Spec: `test/01_unit/lib/test_runner/resource_governor_avail_fallback_spec.spl`.
+- `governor_avail_mb_v1` / `governor_avail_kib_v1` (`resource_governor.spl`): when the host
+  probe has no MemAvailable (non-Linux), derive available memory from the OS snapshot
+  (`total * (100 - memory_percent) / 100`). Used by both `governor_effective_max_workers`
+  and `test_runner_auto_worker_budget_from_host_v1` (initial worker count).
+- `governor_default_reserve_kib_v1`: default reserve is the 24 GiB free policy
+  (capped at half of total on small hosts; policy value when total is unknown).
+- Per-worker estimate is `GOVERNOR_WORKER_MB_MEASURED_V1` = 2300 MiB everywhere
+  (governor default, admission, both `test_runner_async.spl` callers).
+- Spec: `test/01_unit/lib/test_runner/resource_governor_avail_fallback_spec.spl`.
 
 ## Remaining (not done here)
 
-- Raise the Windows default reserve to the 24 GB policy (or set `mem_reserve_free_mib`
-  in host config) and use a measured per-worker estimate (`worker_mb` 512 -> ~2300).
-- Apply the same fallback in `test_runner_auto_worker_budget_from_host_v1`.
-- Host-wide admission shared with the bootstrap planner (reservation file/CAS, lockless).
+- Floor checked only at spawn (cause 4) and host-wide admission shared with the bootstrap
+  planner (cause 5; reservation file/CAS, lockless).
