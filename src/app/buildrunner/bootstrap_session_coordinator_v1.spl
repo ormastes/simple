@@ -1,0 +1,525 @@
+# Bootstrap Session Coordinator & Shared Workload Controller (v1)
+#
+# Coordinates concurrent bootstrap runs with SDN-backed session leases,
+# explicit pre-pin commit handoff (accept/reject), cross-phase launch rules,
+# and combined BuildRunner + TestDaemon memory/CPU admission control.
+
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.strict_v1.{sdn_parse_strict_v1}
+use std.common.sdn.strict_types_v1.{sdn_strict_limits_v1}
+
+pub val BOOTSTRAP_SESSION_STATES_V1: [text] = ["pre_pin", "building", "verifying", "done"]
+pub val BOOTSTRAP_HANDOFF_REJECT_REASONS_V1: [text] = [
+    "already_pinned",
+    "incompatible_target",
+    "incompatible_backend",
+    "phase_mismatch",
+    "expired",
+    "policy_declined"
+]
+
+@allow(primitive_api) # reason: SDN-serialized bootstrap lease fields (pid, epoch, MiB, accepting flag)
+pub struct BootstrapSessionLeaseV1:
+    session_id: text
+    pid: i64
+    phase: text
+    target_triple: text
+    backend: text
+    base_sha: text
+    included_commits: [text]
+    accepting_commits: bool
+    state: text
+    estimated_mem_mib: i64
+    updated_epoch_s: i64
+
+@allow(primitive_api) # reason: SDN-serialized handoff proposal fields (epoch timestamps)
+pub struct BootstrapHandoffProposalV1:
+    handoff_id: text
+    from_session: text
+    to_session: text
+    phase: text
+    commits: [text]
+    ref_name: text
+    target_triple: text
+    backend: text
+    proposed_epoch_s: i64
+    expires_epoch_s: i64
+
+@allow(primitive_api) # reason: SDN-serialized handoff decision fields (epoch timestamp)
+pub struct BootstrapHandoffDecisionV1:
+    handoff_id: text
+    to_session: text
+    decision: text
+    reason: text
+    coalesced_commits: [text]
+    decided_epoch_s: i64
+
+@allow(primitive_api) # reason: cross-phase start decision summary count
+pub struct BootstrapStartDecisionV1:
+    action: text
+    target_session_id: text
+    reason: text
+    concurrent_other_phases: i64
+
+@allow(primitive_api) # reason: KiB memory, CPU percent, and active build/test workload metrics
+pub struct HostWorkloadSnapshotV1:
+    mem_available_kib: i64
+    mem_total_kib: i64
+    reserve_kib: i64
+    cgroup_spare_kib: i64
+    cpu_percent: f64
+    build_reserved_kib: i64
+    test_reserved_kib: i64
+    active_builds: i64
+    active_tests: i64
+
+@allow(primitive_api) # reason: daemon resource admission result (admitted flag, worker count, KiB spare/reserved)
+pub struct DaemonResourceControlDecisionV1:
+    action: text
+    admitted: bool
+    allowed_workers: i64
+    effective_spare_kib: i64
+    total_reserved_kib: i64
+    reason: text
+
+@allow(primitive_api) # reason: pure state-name validator returning bool
+pub fn bootstrap_session_state_valid_v1(state: text) -> bool:
+    BOOTSTRAP_SESSION_STATES_V1.contains(state)
+
+@allow(primitive_api) # reason: pure handoff-rejection-reason validator returning bool
+pub fn bootstrap_handoff_reject_reason_valid_v1(reason: text) -> bool:
+    BOOTSTRAP_HANDOFF_REJECT_REASONS_V1.contains(reason)
+
+fn _sdn_parse_dict_v1(source: text, kind: text, required_keys: [text]) -> Result<Dict<text, SdnValue>, text>:
+    var value = SdnValue.Null
+    match sdn_parse_strict_v1(source, sdn_strict_limits_v1()):
+        case Ok(parsed): value = parsed.value
+        case Err(issue): return Err(kind + "-sdn-" + issue.code)
+    match value:
+        case SdnValue.Dict(fields):
+            for key in fields.keys():
+                if not required_keys.contains(key):
+                    return Err(kind + "-unknown-field-" + key)
+            for key in required_keys:
+                if not fields.contains_key(key):
+                    return Err(kind + "-missing-field-" + key)
+            Ok(fields)
+        case _:
+            Err(kind + "-requires-mapping")
+
+fn _sdn_text_v1(fields: Dict<text, SdnValue>, key: text, allow_empty: bool) -> Result<text, text>:
+    match fields[key]:
+        case SdnValue.String(s):
+            if not allow_empty and s == "":
+                return Err("empty-field-" + key)
+            Ok(s)
+        case _:
+            Err("invalid-text-field-" + key)
+
+fn _sdn_int_v1(fields: Dict<text, SdnValue>, key: text, min_val: i64) -> Result<i64, text>:
+    match fields[key]:
+        case SdnValue.Int(v):
+            if v < min_val:
+                return Err("out-of-range-" + key)
+            Ok(v)
+        case _:
+            Err("invalid-int-field-" + key)
+
+fn _sdn_bool_v1(fields: Dict<text, SdnValue>, key: text) -> Result<bool, text>:
+    match fields[key]:
+        case SdnValue.Bool(b): Ok(b)
+        case _: Err("invalid-bool-field-" + key)
+
+fn _sdn_text_list_v1(fields: Dict<text, SdnValue>, key: text) -> Result<[text], text>:
+    match fields[key]:
+        case SdnValue.Array(items):
+            var out: [text] = []
+            for item in items:
+                match item:
+                    case SdnValue.String(s):
+                        if s == "":
+                            return Err("empty-element-" + key)
+                        out.push(s)
+                    case _:
+                        return Err("invalid-array-element-" + key)
+            Ok(out)
+        case _:
+            Err("invalid-array-field-" + key)
+
+fn _to_sdn_text_array_v1(items: [text]) -> SdnValue:
+    var out: [SdnValue] = []
+    for item in items:
+        out.push(SdnValue.String(item))
+    SdnValue.Array(out)
+
+pub fn bootstrap_session_lease_encode_sdn_v1(lease: BootstrapSessionLeaseV1) -> Result<text, text>:
+    if lease.session_id == "" or lease.phase == "" or lease.target_triple == "" or lease.backend == "":
+        return Err("bootstrap-lease-missing-identity")
+    if lease.pid < 0 or lease.estimated_mem_mib < 0 or lease.updated_epoch_s < 0:
+        return Err("bootstrap-lease-negative-metric")
+    if not bootstrap_session_state_valid_v1(lease.state):
+        return Err("bootstrap-lease-invalid-state-" + lease.state)
+    val fields: Dict<text, SdnValue> = {
+        "session_id": SdnValue.String(lease.session_id),
+        "pid": SdnValue.Int(lease.pid),
+        "phase": SdnValue.String(lease.phase),
+        "target_triple": SdnValue.String(lease.target_triple),
+        "backend": SdnValue.String(lease.backend),
+        "base_sha": SdnValue.String(lease.base_sha),
+        "included_commits": _to_sdn_text_array_v1(lease.included_commits),
+        "accepting_commits": SdnValue.Bool(lease.accepting_commits),
+        "state": SdnValue.String(lease.state),
+        "estimated_mem_mib": SdnValue.Int(lease.estimated_mem_mib),
+        "updated_epoch_s": SdnValue.Int(lease.updated_epoch_s)
+    }
+    Ok(sdn_encode_canonical(SdnValue.Dict(fields)) + "\n")
+
+pub fn bootstrap_session_lease_parse_sdn_v1(source: text) -> Result<BootstrapSessionLeaseV1, text>:
+    val keys = [
+        "session_id", "pid", "phase", "target_triple", "backend",
+        "base_sha", "included_commits", "accepting_commits", "state",
+        "estimated_mem_mib", "updated_epoch_s"
+    ]
+    val fields = _sdn_parse_dict_v1(source, "bootstrap-lease", keys)?
+    val state = _sdn_text_v1(fields, "state", false)?
+    if not bootstrap_session_state_valid_v1(state):
+        return Err("bootstrap-lease-invalid-state-" + state)
+    Ok(BootstrapSessionLeaseV1(
+        session_id: _sdn_text_v1(fields, "session_id", false)?,
+        pid: _sdn_int_v1(fields, "pid", 0)?,
+        phase: _sdn_text_v1(fields, "phase", false)?,
+        target_triple: _sdn_text_v1(fields, "target_triple", false)?,
+        backend: _sdn_text_v1(fields, "backend", false)?,
+        base_sha: _sdn_text_v1(fields, "base_sha", true)?,
+        included_commits: _sdn_text_list_v1(fields, "included_commits")?,
+        accepting_commits: _sdn_bool_v1(fields, "accepting_commits")?,
+        state: state,
+        estimated_mem_mib: _sdn_int_v1(fields, "estimated_mem_mib", 0)?,
+        updated_epoch_s: _sdn_int_v1(fields, "updated_epoch_s", 0)?
+    ))
+
+pub fn bootstrap_handoff_proposal_encode_sdn_v1(proposal: BootstrapHandoffProposalV1) -> Result<text, text>:
+    if proposal.handoff_id == "" or proposal.from_session == "" or proposal.to_session == "":
+        return Err("bootstrap-handoff-proposal-missing-session")
+    if proposal.phase == "" or proposal.target_triple == "" or proposal.backend == "":
+        return Err("bootstrap-handoff-proposal-missing-target")
+    if proposal.proposed_epoch_s < 0 or proposal.expires_epoch_s < 0:
+        return Err("bootstrap-handoff-proposal-negative-epoch")
+    val fields: Dict<text, SdnValue> = {
+        "handoff_id": SdnValue.String(proposal.handoff_id),
+        "from_session": SdnValue.String(proposal.from_session),
+        "to_session": SdnValue.String(proposal.to_session),
+        "phase": SdnValue.String(proposal.phase),
+        "commits": _to_sdn_text_array_v1(proposal.commits),
+        "ref_name": SdnValue.String(proposal.ref_name),
+        "target_triple": SdnValue.String(proposal.target_triple),
+        "backend": SdnValue.String(proposal.backend),
+        "proposed_epoch_s": SdnValue.Int(proposal.proposed_epoch_s),
+        "expires_epoch_s": SdnValue.Int(proposal.expires_epoch_s)
+    }
+    Ok(sdn_encode_canonical(SdnValue.Dict(fields)) + "\n")
+
+pub fn bootstrap_handoff_proposal_parse_sdn_v1(source: text) -> Result<BootstrapHandoffProposalV1, text>:
+    val keys = [
+        "handoff_id", "from_session", "to_session", "phase", "commits",
+        "ref_name", "target_triple", "backend", "proposed_epoch_s", "expires_epoch_s"
+    ]
+    val fields = _sdn_parse_dict_v1(source, "bootstrap-handoff-proposal", keys)?
+    Ok(BootstrapHandoffProposalV1(
+        handoff_id: _sdn_text_v1(fields, "handoff_id", false)?,
+        from_session: _sdn_text_v1(fields, "from_session", false)?,
+        to_session: _sdn_text_v1(fields, "to_session", false)?,
+        phase: _sdn_text_v1(fields, "phase", false)?,
+        commits: _sdn_text_list_v1(fields, "commits")?,
+        ref_name: _sdn_text_v1(fields, "ref_name", true)?,
+        target_triple: _sdn_text_v1(fields, "target_triple", false)?,
+        backend: _sdn_text_v1(fields, "backend", false)?,
+        proposed_epoch_s: _sdn_int_v1(fields, "proposed_epoch_s", 0)?,
+        expires_epoch_s: _sdn_int_v1(fields, "expires_epoch_s", 0)?
+    ))
+
+pub fn bootstrap_handoff_decision_encode_sdn_v1(decision: BootstrapHandoffDecisionV1) -> Result<text, text>:
+    if decision.handoff_id == "" or decision.to_session == "":
+        return Err("bootstrap-handoff-decision-missing-id")
+    if decision.decision != "accept" and decision.decision != "reject":
+        return Err("bootstrap-handoff-decision-invalid-" + decision.decision)
+    if decision.decision == "reject" and not bootstrap_handoff_reject_reason_valid_v1(decision.reason):
+        return Err("bootstrap-handoff-decision-invalid-reason-" + decision.reason)
+    if decision.decided_epoch_s < 0:
+        return Err("bootstrap-handoff-decision-negative-epoch")
+    val fields: Dict<text, SdnValue> = {
+        "handoff_id": SdnValue.String(decision.handoff_id),
+        "to_session": SdnValue.String(decision.to_session),
+        "decision": SdnValue.String(decision.decision),
+        "reason": SdnValue.String(decision.reason),
+        "coalesced_commits": _to_sdn_text_array_v1(decision.coalesced_commits),
+        "decided_epoch_s": SdnValue.Int(decision.decided_epoch_s)
+    }
+    Ok(sdn_encode_canonical(SdnValue.Dict(fields)) + "\n")
+
+pub fn bootstrap_handoff_decision_parse_sdn_v1(source: text) -> Result<BootstrapHandoffDecisionV1, text>:
+    val keys = [
+        "handoff_id", "to_session", "decision", "reason",
+        "coalesced_commits", "decided_epoch_s"
+    ]
+    val fields = _sdn_parse_dict_v1(source, "bootstrap-handoff-decision", keys)?
+    val dec = _sdn_text_v1(fields, "decision", false)?
+    if dec != "accept" and dec != "reject":
+        return Err("bootstrap-handoff-decision-invalid-" + dec)
+    val reason = _sdn_text_v1(fields, "reason", true)?
+    if dec == "reject" and not bootstrap_handoff_reject_reason_valid_v1(reason):
+        return Err("bootstrap-handoff-decision-invalid-reason-" + reason)
+    Ok(BootstrapHandoffDecisionV1(
+        handoff_id: _sdn_text_v1(fields, "handoff_id", false)?,
+        to_session: _sdn_text_v1(fields, "to_session", false)?,
+        decision: dec,
+        reason: reason,
+        coalesced_commits: _sdn_text_list_v1(fields, "coalesced_commits")?,
+        decided_epoch_s: _sdn_int_v1(fields, "decided_epoch_s", 0)?
+    ))
+
+fn _reject_handoff_v1(lease: BootstrapSessionLeaseV1, proposal: BootstrapHandoffProposalV1,
+        reason: text, now_epoch_s: i64) -> (BootstrapSessionLeaseV1, BootstrapHandoffDecisionV1):
+    val dec = BootstrapHandoffDecisionV1(
+        handoff_id: proposal.handoff_id,
+        to_session: lease.session_id,
+        decision: "reject",
+        reason: reason,
+        coalesced_commits: [],
+        decided_epoch_s: now_epoch_s
+    )
+    (lease, dec)
+
+@allow(primitive_api) # reason: pure handoff evaluator taking epoch timestamp and policy bool
+pub fn bootstrap_handoff_evaluate_v1(lease: BootstrapSessionLeaseV1,
+        proposal: BootstrapHandoffProposalV1, now_epoch_s: i64,
+        policy_allow: bool = true) -> (BootstrapSessionLeaseV1, BootstrapHandoffDecisionV1):
+    if proposal.expires_epoch_s > 0 and now_epoch_s > proposal.expires_epoch_s:
+        return _reject_handoff_v1(lease, proposal, "expired", now_epoch_s)
+    if proposal.phase != lease.phase:
+        return _reject_handoff_v1(lease, proposal, "phase_mismatch", now_epoch_s)
+    if proposal.target_triple != lease.target_triple:
+        return _reject_handoff_v1(lease, proposal, "incompatible_target", now_epoch_s)
+    if proposal.backend != lease.backend:
+        return _reject_handoff_v1(lease, proposal, "incompatible_backend", now_epoch_s)
+    if not lease.accepting_commits or lease.state != "pre_pin":
+        return _reject_handoff_v1(lease, proposal, "already_pinned", now_epoch_s)
+    if proposal.to_session != "" and proposal.to_session != lease.session_id:
+        return _reject_handoff_v1(lease, proposal, "policy_declined", now_epoch_s)
+    if not policy_allow:
+        return _reject_handoff_v1(lease, proposal, "policy_declined", now_epoch_s)
+
+    var merged: [text] = []
+    for existing in lease.included_commits:
+        if existing != "" and not merged.contains(existing):
+            merged.push(existing)
+    for incoming in proposal.commits:
+        if incoming != "" and not merged.contains(incoming):
+            merged.push(incoming)
+
+    var updated = lease
+    updated.included_commits = merged
+    updated.updated_epoch_s = now_epoch_s
+    val dec = BootstrapHandoffDecisionV1(
+        handoff_id: proposal.handoff_id,
+        to_session: lease.session_id,
+        decision: "accept",
+        reason: "",
+        coalesced_commits: merged,
+        decided_epoch_s: now_epoch_s
+    )
+    (updated, dec)
+
+@allow(primitive_api) # reason: pure handoff acceptor taking epoch timestamp
+pub fn bootstrap_handoff_accept_v1(lease: BootstrapSessionLeaseV1,
+        proposal: BootstrapHandoffProposalV1, now_epoch_s: i64) -> (BootstrapSessionLeaseV1, BootstrapHandoffDecisionV1):
+    bootstrap_handoff_evaluate_v1(lease, proposal, now_epoch_s, true)
+
+@allow(primitive_api) # reason: pure handoff rejector taking epoch timestamp
+pub fn bootstrap_handoff_reject_v1(proposal: BootstrapHandoffProposalV1,
+        reason: text, now_epoch_s: i64) -> Result<BootstrapHandoffDecisionV1, text>:
+    if not bootstrap_handoff_reject_reason_valid_v1(reason):
+        return Err("bootstrap-handoff-invalid-reject-reason-" + reason)
+    Ok(BootstrapHandoffDecisionV1(
+        handoff_id: proposal.handoff_id,
+        to_session: proposal.to_session,
+        decision: "reject",
+        reason: reason,
+        coalesced_commits: [],
+        decided_epoch_s: now_epoch_s
+    ))
+
+pub fn bootstrap_session_start_decision_v1(phase: text, target_triple: text,
+        backend: text, leases: [BootstrapSessionLeaseV1]) -> BootstrapStartDecisionV1:
+    var other_phases: i64 = 0
+    for lease in leases:
+        if lease.state == "done":
+            continue
+        if lease.phase == phase and lease.target_triple == target_triple and lease.backend == backend:
+            return BootstrapStartDecisionV1(
+                action: "suggest_handoff",
+                target_session_id: lease.session_id,
+                reason: "same_phase_target_backend_active",
+                concurrent_other_phases: other_phases
+            )
+        other_phases = other_phases + 1
+    val reason = if other_phases > 0: "cross_phase_daemon_controlled" else: "no_active_same_phase_lease"
+    BootstrapStartDecisionV1(
+        action: "start_with_daemon",
+        target_session_id: "",
+        reason: reason,
+        concurrent_other_phases: other_phases
+    )
+
+@allow(primitive_api) # reason: pure KiB memory and worker count workload admission arithmetic
+pub fn daemon_admit_workload_v1(snap: HostWorkloadSnapshotV1,
+        requested_mem_kib: i64, requested_workers: i64,
+        worker_mem_kib: i64 = 3379200) -> DaemonResourceControlDecisionV1:
+    val eff_build = if snap.build_reserved_kib > 0: snap.build_reserved_kib else: 0
+    val eff_test = if snap.test_reserved_kib > 0: snap.test_reserved_kib else: 0
+    val total_reserved = eff_build + eff_test
+    val eff_reserve = if snap.reserve_kib > 0: snap.reserve_kib else: 0
+    val host_headroom = snap.mem_available_kib - eff_reserve
+    val raw_spare = if snap.cgroup_spare_kib >= 0 and snap.cgroup_spare_kib < host_headroom:
+        snap.cgroup_spare_kib
+    else:
+        host_headroom
+    val effective_spare = raw_spare - total_reserved
+
+    if snap.mem_total_kib <= 0 or snap.mem_available_kib < 0 or requested_mem_kib <= 0 or requested_workers <= 0:
+        return DaemonResourceControlDecisionV1(
+            action: "reject",
+            admitted: false,
+            allowed_workers: 0,
+            effective_spare_kib: effective_spare,
+            total_reserved_kib: total_reserved,
+            reason: "invalid_workload_request"
+        )
+
+    val max_host_usable = snap.mem_total_kib - eff_reserve
+    if requested_mem_kib > max_host_usable:
+        return DaemonResourceControlDecisionV1(
+            action: "reject",
+            admitted: false,
+            allowed_workers: 0,
+            effective_spare_kib: effective_spare,
+            total_reserved_kib: total_reserved,
+            reason: "exceeds_host_capacity"
+        )
+
+    if effective_spare < requested_mem_kib:
+        val defer_reason = if snap.cgroup_spare_kib >= 0 and snap.cgroup_spare_kib < host_headroom:
+            "cgroup_memory_backpressure"
+        else:
+            "memory_backpressure"
+        return DaemonResourceControlDecisionV1(
+            action: "defer",
+            admitted: false,
+            allowed_workers: 0,
+            effective_spare_kib: effective_spare,
+            total_reserved_kib: total_reserved,
+            reason: defer_reason
+        )
+
+    if snap.cpu_percent >= 98.0 and (snap.active_builds + snap.active_tests) > 0:
+        return DaemonResourceControlDecisionV1(
+            action: "defer",
+            admitted: false,
+            allowed_workers: 0,
+            effective_spare_kib: effective_spare,
+            total_reserved_kib: total_reserved,
+            reason: "cpu_saturation_backpressure"
+        )
+
+    var allowed = requested_workers
+    var throttle_reason = ""
+    if worker_mem_kib > 0:
+        val mem_workers = effective_spare / worker_mem_kib
+        val safe_mem_workers = if mem_workers >= 1: mem_workers else: 1
+        if safe_mem_workers < allowed:
+            allowed = safe_mem_workers
+            throttle_reason = "memory_headroom_throttle"
+
+    if snap.cpu_percent >= 80.0:
+        val cpu_cap = if allowed > 1: allowed / 2 else: 1
+        if cpu_cap < allowed:
+            allowed = cpu_cap
+            throttle_reason = if throttle_reason == "": "cpu_pressure_throttle" else: throttle_reason + "+cpu"
+        elif allowed == 1 and requested_workers == 1 and snap.cpu_percent >= 85.0:
+            throttle_reason = if throttle_reason == "": "cpu_pressure_throttle" else: throttle_reason
+
+    if throttle_reason != "":
+        return DaemonResourceControlDecisionV1(
+            action: "throttle",
+            admitted: true,
+            allowed_workers: allowed,
+            effective_spare_kib: effective_spare,
+            total_reserved_kib: total_reserved,
+            reason: throttle_reason
+        )
+
+    DaemonResourceControlDecisionV1(
+        action: "admit",
+        admitted: true,
+        allowed_workers: allowed,
+        effective_spare_kib: effective_spare,
+        total_reserved_kib: total_reserved,
+        reason: "within_budget"
+    )
+
+@allow(primitive_api) # reason: combined session start + KiB/worker daemon admission gate
+pub fn bootstrap_session_admit_start_v1(phase: text, target_triple: text, backend: text,
+        leases: [BootstrapSessionLeaseV1], snap: HostWorkloadSnapshotV1,
+        requested_mem_kib: i64, requested_workers: i64,
+        worker_mem_kib: i64 = 3379200) -> (BootstrapStartDecisionV1, DaemonResourceControlDecisionV1):
+    val start_dec = bootstrap_session_start_decision_v1(phase, target_triple, backend, leases)
+    if start_dec.action == "suggest_handoff":
+        val skipped_workload = DaemonResourceControlDecisionV1(
+            action: "admit",
+            admitted: true,
+            allowed_workers: 0,
+            effective_spare_kib: 0,
+            total_reserved_kib: snap.build_reserved_kib + snap.test_reserved_kib,
+            reason: "handoff_suggested_no_new_build"
+        )
+        return (start_dec, skipped_workload)
+    val workload_dec = daemon_admit_workload_v1(snap, requested_mem_kib, requested_workers, worker_mem_kib)
+    (start_dec, workload_dec)
+
+pub fn host_workload_snapshot_encode_sdn_v1(snap: HostWorkloadSnapshotV1) -> text:
+    val cpu_pct_int = snap.cpu_percent.to_i64()
+    val fields: Dict<text, SdnValue> = {
+        "mem_available_kib": SdnValue.Int(snap.mem_available_kib),
+        "mem_total_kib": SdnValue.Int(snap.mem_total_kib),
+        "reserve_kib": SdnValue.Int(snap.reserve_kib),
+        "cgroup_spare_kib": SdnValue.Int(snap.cgroup_spare_kib),
+        "cpu_percent": SdnValue.Int(cpu_pct_int),
+        "build_reserved_kib": SdnValue.Int(snap.build_reserved_kib),
+        "test_reserved_kib": SdnValue.Int(snap.test_reserved_kib),
+        "active_builds": SdnValue.Int(snap.active_builds),
+        "active_tests": SdnValue.Int(snap.active_tests)
+    }
+    sdn_encode_canonical(SdnValue.Dict(fields)) + "\n"
+
+pub fn daemon_resource_decision_encode_sdn_v1(dec: DaemonResourceControlDecisionV1) -> text:
+    val fields: Dict<text, SdnValue> = {
+        "action": SdnValue.String(dec.action),
+        "admitted": SdnValue.Bool(dec.admitted),
+        "allowed_workers": SdnValue.Int(dec.allowed_workers),
+        "effective_spare_kib": SdnValue.Int(dec.effective_spare_kib),
+        "total_reserved_kib": SdnValue.Int(dec.total_reserved_kib),
+        "reason": SdnValue.String(dec.reason)
+    }
+    sdn_encode_canonical(SdnValue.Dict(fields)) + "\n"
+
+export BOOTSTRAP_SESSION_STATES_V1, BOOTSTRAP_HANDOFF_REJECT_REASONS_V1
+export BootstrapSessionLeaseV1, BootstrapHandoffProposalV1, BootstrapHandoffDecisionV1
+export BootstrapStartDecisionV1, HostWorkloadSnapshotV1, DaemonResourceControlDecisionV1
+export bootstrap_session_state_valid_v1, bootstrap_handoff_reject_reason_valid_v1
+export bootstrap_session_lease_encode_sdn_v1, bootstrap_session_lease_parse_sdn_v1
+export bootstrap_handoff_proposal_encode_sdn_v1, bootstrap_handoff_proposal_parse_sdn_v1
+export bootstrap_handoff_decision_encode_sdn_v1, bootstrap_handoff_decision_parse_sdn_v1
+export bootstrap_handoff_evaluate_v1, bootstrap_handoff_accept_v1, bootstrap_handoff_reject_v1
+export bootstrap_session_start_decision_v1, daemon_admit_workload_v1, bootstrap_session_admit_start_v1
+export host_workload_snapshot_encode_sdn_v1, daemon_resource_decision_encode_sdn_v1
