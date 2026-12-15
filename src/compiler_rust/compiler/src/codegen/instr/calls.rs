@@ -4250,9 +4250,12 @@ pub fn text_arg_indices(func_name: &str) -> Option<&'static [usize]> {
         | "rt_sandbox_add_read_path"
         | "rt_sandbox_add_write_path" => Some(&[0]),
 
-        // Unix domain socket listen/send (runtime/src/value/net_uds.rs)
-        "rt_unix_socket_listen" => Some(&[0]),
+        // Unix domain socket connect/listen/send (runtime/src/value/net_uds.rs)
+        "rt_unix_socket_connect" | "rt_unix_socket_listen" => Some(&[0]),
         "rt_unix_socket_send" => Some(&[1]),
+
+        // OpenCL program/kernel text-to-(ptr, len) creators (runtime_simd_dispatch.c)
+        "rt_opencl_create_program" | "rt_opencl_create_kernel" => Some(&[1]),
 
         _ => None,
     }

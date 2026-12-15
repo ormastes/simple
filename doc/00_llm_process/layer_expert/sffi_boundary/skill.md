@@ -193,18 +193,53 @@ See the sffi_v2_hardening feature note (#10182; #10345 merged).
     `rt_concurrent_queue_is_empty` (1), `rt_concurrent_stack_is_empty` (1),
     `rt_pool_new` (1), `rt_unix_socket_recv` (1), `rt_xxhash_write` (1)).
   Uncontracted pool 135 -> 98, covered 2299 -> 2336, specs 2632 -> 2669.
-  Remaining 98 uncontracted symbols (8-bucket census):
-  - 48 3-way present with non-trivial ABI/width/arity mismatch (`rt_simd_*` (21),
-    `rt_vulkan_*` (12: 10 bool-vs-i64 returns + `compile_glsl`/`create_compute_pipeline`),
+  Wave 13 reconciled 19 symbols across Bucket 1, Bucket 2, and Bucket 3:
+  - Bucket 1 (16 reconciled): aligned `src/runtime/runtime_dynload.c` 10 `rt_vulkan_*`
+    `GPU_CALL*` return types `int8_t -> int64_t` (`bind_buffer`, `bind_descriptors`,
+    `bind_pipeline`, `copy_buffer`, `destroy_descriptor_set`, `destroy_pipeline`,
+    `destroy_swapchain`, `dispatch`, `submit_and_wait`, `wait_idle`) to match
+    `vulkan_runtime_provider_v1.h` / `vulkan_graphics_runtime_*.rs` and registered
+    them plus `rt_vulkan_compile_glsl` (`&[I64] -> &[I64]`) and
+    `rt_vulkan_create_compute_pipeline` (`&[I64, I64, I64] -> &[I64]`); reconciled
+    clean singletons `rt_cuda_module_get_function` (`&[I64, I64] -> &[I64]`),
+    `rt_realloc` (`&[I64, I64] -> &[I64]`), and `rt_webgpu_upload_pixels`
+    (`&[I64, I64, I64, I32, I32] -> &[I8]`); aligned C `rt_unix_socket_connect`
+    (`runtime.h`, `runtime_core_host_services.c`, `platform/unix_common.h`) from
+    `const char*` to `(const uint8_t*, uint64_t)` matching Rust `net_uds.rs` plus
+    `text_arg_indices` (`calls.rs`, `llvm/functions/calls.rs`, `text_extern_abi.spl`)
+    -> `&[I64, I64] -> &[I64]`; while skipping the remaining 32 Bucket-1 conflicts
+    (`rt_simd_*` (21: 2-arg `-> i64` C vs 3..9-arg `-> void` Rust), `rt_print`/`rt_println`
+    (2: `const char*` vs `RuntimeValue`), `rt_stdout_flush`/`rt_stderr_flush` (2: `void`
+    vs `-> i64`), `rt_stderr_write` (1: `-> i64` vs `-> void` `[u8]`/`text`),
+    `rt_engine2d_simd_fill_span_u32` (1: `i64` vs public `u32`), `rt_memset` (1: `i8`/`u8`
+    vs `i64` in `core_memory.spl`), `rt_get_argc`/`rt_set_args` (2: `i32`/`void` vs
+    `core_process.spl` `i64`), `rt_file_read_text_at` (1: `const char*` vs tagged
+    `RuntimeValue`), `rt_mkdir_p` (1: `const char* -> i32` vs `(ptr, len) -> bool` vs
+    `i64 -> i64`)).
+  - Bucket 2 (1 reconciled, Bucket 2 exhausted 1 -> 0): aligned C fail-closed stub
+    `rt_tls_server_create_from_der` in `runtime.h` and `runtime_https_openssl_core.c`
+    from 4 args to 3 args `(port, cert_der, key_der)` matching Rust `net_tls.rs`
+    (`&[I64, I64, I64] -> &[I64]`).
+  - Bucket 3 (2 reconciled): aligned C `rt_opencl_create_program` and
+    `rt_opencl_create_kernel` (`runtime.h`, `runtime_simd_dispatch.c`) from
+    `const char*` to `(const uint8_t*, uint64_t)` with `text_arg_indices` index `1`
+    (`calls.rs`, `llvm/functions/calls.rs`, `text_extern_abi.spl`) ->
+    `&[I64, I64, I64] -> &[I64]`, while keeping `__simple_runtime_init`/`shutdown`
+    skipped (`void` in C/`entry_point.spl` vs `-> i64` in `core_values.spl`).
+  - Bucket 5 (0 reconciled, all 23 remain skipped): `rt_screenshot_*` (9),
+    `rt_diagram_*` (7), `rt_concurrent_map_insert`/`contains` (2),
+    `rt_concurrent_queue_is_empty` (1), `rt_concurrent_stack_is_empty` (1),
+    `rt_pool_new` (1), `rt_unix_socket_recv` (1), `rt_xxhash_write` (1).
+  Uncontracted pool 98 -> 79, covered 2336 -> 2355, specs 2669 -> 2688.
+  Remaining 79 uncontracted symbols (8-bucket census):
+  - 32 3-way present with non-trivial ABI/width/arity mismatch (`rt_simd_*` (21),
     `rt_print`/`rt_println`/`rt_stderr_write`/`rt_stderr_flush`/`rt_stdout_flush` (5),
-    `rt_engine2d_simd_fill_span_u32` (1, public `u32` callers), `rt_memset`/`rt_realloc` (2),
-    `rt_get_argc`/`rt_set_args` (2), `rt_cuda_module_get_function` (1),
-    `rt_file_read_text_at` (1), `rt_mkdir_p` (1), `rt_unix_socket_connect` (1),
-    `rt_webgpu_upload_pixels` (1, `usize`)).
-  - 1 C+Rust without Simple `extern fn` twin (`rt_tls_server_create_from_der`:
-    also 4-arg C vs 3-arg Rust arity mismatch).
-  - 4 C+Simple without `compiler_rust/runtime` twin (`rt_opencl_create_program`/`kernel` (2,
-    `const char*` vs `text`), `__simple_runtime_init`/`shutdown` (2, `void` vs `-> i64`)).
+    `rt_engine2d_simd_fill_span_u32` (1, public `u32` callers), `rt_memset` (1, `i8`/`u8`
+    vs `i64`), `rt_get_argc`/`rt_set_args` (2), `rt_file_read_text_at` (1),
+    `rt_mkdir_p` (1)).
+  - 0 C+Rust without Simple `extern fn` twin (Bucket 2 exhausted).
+  - 2 C+Simple without `compiler_rust/runtime` twin (`__simple_runtime_init`/`shutdown` (2,
+    `void` vs `-> i64`)).
   - 0 C-only (Bucket 4 exhausted).
   - 23 Rust+Simple without C twin, all audited & skipped for ABI/width/arity/marshaling
     mismatches (`rt_screenshot_*` (9), `rt_diagram_*` (7),
