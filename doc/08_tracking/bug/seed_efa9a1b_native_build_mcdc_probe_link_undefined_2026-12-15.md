@@ -160,3 +160,38 @@ explicit `--source <fixture>`, `SIMPLE_MCDC_MODE=on`, 6 GB scope, n=1:
 The 14-unit closure is above the default small-closure bound (4), so the
 serial window does not open and the one-worker pool (coordinator + unit
 worker + compile child) OOMs. The window bound is the open decision.
+
+## Decision (c) with a dedicated serial bound (2026-12-16, Fable)
+
+`DIRECT_FAST_PATH_SERIAL_MAX_MODULES_V1` = 16 applies only when admission
+leaves one worker (`direct_fast_path_window_max_v1`), and feeds the window, the
+policy widening and `native_build_inproc_inline_admitted_v1`.
+`SIMPLE_SHARD_SMALL_CLOSURE_MAX` keeps its default (it also drives shard
+skipping). `native_build_closure_source_roots_v1` now hands off the admitted
+owner files too. Above the window the one-worker pool still OOMs:
+`native_build_one_worker_pool_oom_14_modules_6gb_2026-12-16`.
+
+Gate, seed `1b350d83ff4babb4`, 6 GB scope, nice 19, one run at a time,
+`SIMPLE_SHARD_SMALL_CLOSURE_MAX` unset:
+
+| run | route | wall | tree RSS peak | worker phase peak | result |
+|---|---|---|---|---|---|
+| MC/DC fixture (`SIMPLE_PHASE_RSS=1`) | direct-in-process, dirty 14/14 | 589 s | 5,156,132 kB | 2,670,288 kB (no phase above the startup peak) | links, `DONE`, cache 1,220 kB |
+| site-J spec via `seed test`, MC/DC | direct-in-process, dirty 14/14 | 620 s | 5,720,136 kB (harness incl.) | - | spec FAIL: build killed by the spec's 600 s `process_run_bounded` timeout (exit -1) |
+
+The site-J spec gate is NOT met: over the 5.5 GB tree target with the
+harness, and over the spec's 600 s build timeout.
+
+Paired non-MC/DC build of the same fixture (pinned worktrees release
+bd08580 / lane, same seed, private cache scope per run, order rel, lane,
+lane, rel):
+
+| run | route | wall | tree RSS peak | largest process | cache |
+|---|---|---|---|---|---|
+| release a | direct-in-process, dirty 1/1 | 324 s | 5,231,332 kB | 2,793,420 kB | 60 kB |
+| lane a | direct-in-process, dirty 1/1 | 181 s | 5,177,508 kB | 2,670,328 kB | 60 kB |
+| lane b | direct-in-process, dirty 1/1 | 177 s | 5,203,468 kB | 2,670,440 kB | 60 kB |
+| release b | direct-in-process, dirty 1/1 | 177 s | 5,206,824 kB | 2,705,224 kB | 60 kB |
+
+No regression on this fixture (release a is the first, cold run). It is
+one module, so the pair does not exercise the new 2..16-dirty window.
