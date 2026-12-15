@@ -1005,6 +1005,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_dma_bytes_to_array", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_array_data_ptr", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_ptr_write_bytes_raw", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_memcpy", &[I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_array_data_ptr_text", &[I64], &[I64]),
     // [u8] validation + checked-copy providers (runtime_native.c:9132 and the
     // Rust runtime collections.rs). Without these compiler-owned contracts the
@@ -2380,12 +2381,15 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_vulkan_present_buffer", &[I64, I64, I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_copy_u32_slots", &[I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_readback_u32_checksum", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_create_swapchain", &[I64, I64, I64, I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_webgpu_present", &[I64], &[I8]),
     RuntimeFuncSpec::new(
         "rt_webgpu_compute_draw",
         &[I64, I32, I32, I32, I32, I32, I32],
         &[I8],
     ),
+    RuntimeFuncSpec::new("rt_engine2d_simd_fill_row_u32", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_engine2d_simd_fill_rows_u32", &[I64, I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_engine2d_simd_copy_row_u32", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_engine2d_simd_blend_row_u32", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new(
@@ -2422,6 +2426,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_cuda_stream_create", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_cuda_stream_destroy", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_cuda_stream_synchronize", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_cuda_module_load", &[I64, I64], &[I64]), // path_ptr, path_len -> module
     RuntimeFuncSpec::new("rt_cuda_module_load_data", &[I64, I64], &[I64]), // ptx_ptr, ptx_len -> module
     RuntimeFuncSpec::new("rt_cuda_module_load_data_bytes", &[I64, I64], &[I64]), // ptx_ptr, ptx_len -> module
     RuntimeFuncSpec::new("rt_cuda_module_load_data_array", &[I64], &[I64]),
@@ -2557,6 +2562,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     // message_ptr, message_len (text arg — see extern_text_cchar_abi_family_sweep_2026-07-29.md)
     RuntimeFuncSpec::new("rt_panic", &[I64, I64], &[]),
     RuntimeFuncSpec::new("rt_get_args", &[], &[I64]), // () -> RuntimeValue (array of args)
+    RuntimeFuncSpec::new("sys_get_args", &[], &[I64]), // () -> RuntimeValue (array of args)
     RuntimeFuncSpec::new("rt_platform_name", &[], &[I64]), // () -> RuntimeValue
     RuntimeFuncSpec::new("rt_term_enable_ansi", &[], &[I64]), // () -> RuntimeValue (bool)
     RuntimeFuncSpec::new("rt_term_get_size", &[], &[I64]), // () -> RuntimeValue (tuple of i32, i32)
@@ -3063,6 +3069,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_log_get_scope_level", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_log_clear_scope_levels", &[], &[]),
     RuntimeFuncSpec::new("rt_log_emit", &[I64, I64, I64, I64, I64], &[]),
+    RuntimeFuncSpec::new("rt_log_is_enabled", &[I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_path_extension", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_path_filename", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_print_err", &[I64], &[]),
@@ -4566,6 +4573,30 @@ mod tests {
             ("rt_array_push_i64_raw", &[I64, I64], &[I8], Alloc),
         ];
         assert_eq!(cases.len(), 1);
+        for &(name, params, returns, expected_tier) in cases {
+            assert!(simple_common::RUNTIME_SYMBOL_NAMES.contains(&name), "{name}");
+            let mut entries = RUNTIME_FUNCS.iter().filter(|spec| spec.name == name);
+            let spec = entries.next().unwrap_or_else(|| panic!("missing {name}"));
+            assert!(entries.next().is_none(), "duplicate {name}");
+            assert_eq!(spec.params, params, "{name}");
+            assert_eq!(spec.returns, returns, "{name}");
+            assert_eq!(spec.tier(), expected_tier, "{name}");
+        }
+    }
+
+    #[test]
+    fn wave6_reconciled_3way_runtime_abis_are_registered_exactly() {
+        use RuntimeFuncTier::*;
+        let cases: &[(&str, &[types::Type], &[types::Type], RuntimeFuncTier)] = &[
+            ("rt_memcpy", &[I64, I64, I64], &[I64], Core),
+            ("rt_vulkan_create_swapchain", &[I64, I64, I64, I64, I64, I64], &[I64], Core),
+            ("rt_engine2d_simd_fill_row_u32", &[I64, I64], &[I64], Core),
+            ("rt_engine2d_simd_fill_rows_u32", &[I64, I64, I64, I64], &[I64], Core),
+            ("rt_cuda_module_load", &[I64, I64], &[I64], Core),
+            ("sys_get_args", &[], &[I64], Core),
+            ("rt_log_is_enabled", &[I64, I64, I64], &[I64], Core),
+        ];
+        assert_eq!(cases.len(), 7);
         for &(name, params, returns, expected_tier) in cases {
             assert!(simple_common::RUNTIME_SYMBOL_NAMES.contains(&name), "{name}");
             let mut entries = RUNTIME_FUNCS.iter().filter(|spec| spec.name == name);

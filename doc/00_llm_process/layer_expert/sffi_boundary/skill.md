@@ -66,14 +66,23 @@ See the sffi_v2_hardening feature note (#10182; #10345 merged).
   (`rt_array_push_i64_raw`: `&[I64, I64] -> &[I8]`, `Alloc`; uncontracted pool
   480 -> 479), added the 6 `rt_log_*` forward declarations in `src/runtime/runtime.h`,
   fixed the stale doc comment in `src/compiler_rust/compiler/src/interpreter_extern/gpu.rs:6044`,
-  and categorized all remaining 479 uncontracted symbols:
-  - 57 3-way present with ABI/width/arity mismatch (`rt_simd_*` (21), `rt_vulkan_*`
-    (13: 10 bool-vs-i64 returns + `compile_glsl`/`create_compute_pipeline`/`create_swapchain`),
+  Wave 6 reconciled 7 provably safe Bucket-1 symbols (`rt_log_is_enabled`: aligned
+  Rust `log_sffi.rs` return `u8 -> i64` + added `runtime.h` forward decl;
+  `rt_engine2d_simd_fill_row_u32` and `rt_engine2d_simd_fill_rows_u32`: aligned
+  private `simd_native_rows.spl` `color: u32 -> i64` with `color as i64` at internal
+  call sites; `rt_cuda_module_load`: 3-way verified `(ptr, len) -> i64` via
+  `text_arg_indices`; `rt_vulkan_create_swapchain`: 3-way verified 6x `i64 -> i64`;
+  `rt_memcpy`: 3-way verified `(i64, i64, i64) -> i64`; `sys_get_args`: 3-way
+  verified `() -> i64` alias of `rt_get_args` + added `runtime.h` forward decl;
+  uncontracted pool 479 -> 472, covered 1955 -> 1962). Remaining 472 uncontracted
+  symbols (8-bucket census):
+  - 50 3-way present with non-trivial ABI/width/arity mismatch (`rt_simd_*` (21),
+    `rt_vulkan_*` (12: 10 bool-vs-i64 returns + `compile_glsl`/`create_compute_pipeline`),
     `rt_print`/`rt_println`/`rt_stderr_write`/`rt_stderr_flush`/`rt_stdout_flush` (5),
-    `rt_engine2d_simd_fill_*` (3), `rt_memcpy`/`rt_memset`/`rt_realloc` (3),
-    `rt_get_argc`/`rt_set_args`/`sys_get_args` (3), `rt_cuda_module_load`/`get_function` (2),
-    `rt_event_loop_close`/`deregister` (2), `rt_file_read_text_at` (1), `rt_log_is_enabled` (1),
-    `rt_mkdir_p` (1), `rt_unix_socket_connect` (1), `rt_webgpu_upload_pixels` (1)).
+    `rt_engine2d_simd_fill_span_u32` (1, public `u32` callers), `rt_memset`/`rt_realloc` (2),
+    `rt_get_argc`/`rt_set_args` (2), `rt_cuda_module_get_function` (1),
+    `rt_event_loop_close`/`deregister` (2), `rt_file_read_text_at` (1),
+    `rt_mkdir_p` (1), `rt_unix_socket_connect` (1), `rt_webgpu_upload_pixels` (1, `usize`)).
   - 23 C+Rust without Simple `extern fn` twin (`rt_array_all/any`, `rt_closure_retain/release`,
     `rt_coverage_dump_sdn_cstr`, `rt_dict_get/set_i64_raw`, `rt_dns_lookup_timeout_ms`,
     `rt_host_gpu_queue_emit_payload`, `rt_numeric_dot_f64/sum_f64`, `rt_par_atomic_max/min/sub_i64`,
