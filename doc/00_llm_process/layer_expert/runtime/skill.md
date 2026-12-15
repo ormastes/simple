@@ -200,8 +200,10 @@ and a selfcheck that links one file proves nothing about the other.
 
 `rt_option_release_local` (`src/runtime/runtime_native.c:15535`) checks
 `core_rc_is_rooted(e)` before unregistering/freeing `RT_ENUM_FLAG_RAW_F64_PAYLOAD`
-Option boxes, matching Rust `rt_option_release_local` ownership semantics and
-scope-token checks (`src/runtime/test/rt_option_release_local_selfcheck.c`).
+Option boxes, and both `runtime_native.c` (`!core_rc_is_rooted(wide)`) and
+`src/compiler_rust/runtime/src/value/objects.rs` (`!rc_is_rooted(payload)`)
+preserve RC-rooted `HeapInt`/`HeapUInt` payloads when releasing an unrooted
+outer `Option` box (`src/runtime/test/rt_option_release_local_selfcheck.c`).
 
 ## Pure `simple_core` Allocation Generations, Indexed Invocation Arrays, & Packed `[f64]` (2026-12-15)
 

@@ -754,12 +754,15 @@ impl<'a> MirLowerer<'a> {
                     // emitted (or a literal None owning no box). Observe its
                     // allocation owner after the store.
                     let option_none_init = vreg == raw_vreg
-                        && self.struct_return_releases.scalar_option_locals.contains(&local_idx)
+                        && (self.struct_return_releases.scalar_option_locals.contains(&local_idx)
+                            || self.struct_return_releases.wrapped_locals.contains(&local_idx))
                         && !self.is_fresh_option_reg(vreg)?
+                        && !self.is_plain_fresh_struct_call(val, raw_vreg)
                         && super::returned_struct_free::is_direct_scalar_none(val);
                     if vreg == raw_vreg
-                        && self.struct_return_releases.scalar_option_locals.contains(&local_idx)
-                        && (self.is_fresh_option_reg(vreg)? || option_none_init)
+                        && ((self.struct_return_releases.scalar_option_locals.contains(&local_idx)
+                            && self.is_fresh_option_reg(vreg)?)
+                            || option_none_init)
                     {
                         self.struct_release_ready.insert(local_idx);
                     }
@@ -1742,21 +1745,34 @@ impl<'a> MirLowerer<'a> {
                                 || array_copy_overwrite
                                 || matches!(value.kind, HirExprKind::Array(_) | HirExprKind::ArrayRepeat { .. }));
                         let option_write = match &target.kind {
-                            HirExprKind::Local(local)
-                                if self.struct_release_ready.contains(local)
-                                    && self.struct_return_releases.scalar_option_locals.contains(local) =>
-                            {
-                                Some((*local, store_val == raw_val_reg && self.is_fresh_option_reg(store_val)?))
+                            HirExprKind::Local(local) if self.struct_release_ready.contains(local) => {
+                                if self.struct_return_releases.scalar_option_locals.contains(local) {
+                                    let fresh = store_val == raw_val_reg && self.is_fresh_option_reg(store_val)?;
+                                    let is_none = store_val == raw_val_reg
+                                        && super::returned_struct_free::is_direct_scalar_none(value);
+                                    Some((*local, fresh, is_none))
+                                } else if self.struct_return_releases.wrapped_locals.contains(local) {
+                                    let fresh = store_val == raw_val_reg
+                                        && super::returned_struct_free::fresh_call_name(
+                                            value,
+                                            &self.fresh_wrapped_returns,
+                                        )
+                                        .is_some_and(|name| {
+                                            value_plain_call.as_ref().is_some_and(|(n, _)| n == name)
+                                        });
+                                    let is_none = store_val == raw_val_reg
+                                        && super::returned_struct_free::is_direct_scalar_none(value);
+                                    Some((*local, fresh, is_none))
+                                } else {
+                                    None
+                                }
                             }
                             _ => None,
                         };
-                        // The RHS may read the old payload. Only a fresh Some
+                        // The RHS may read the old payload. Only a fresh Some/Ok
                         // or a direct None reset is known not to alias it.
-                        if let Some((local, fresh)) = option_write {
-                            if fresh
-                                || (store_val == raw_val_reg
-                                    && super::returned_struct_free::is_direct_scalar_none(value))
-                            {
+                        if let Some((local, fresh, is_none)) = option_write {
+                            if fresh || is_none {
                                 self.emit_struct_release_of_local(local)?;
                             }
                         }
@@ -1806,7 +1822,7 @@ impl<'a> MirLowerer<'a> {
                                 }
                             }
                         })?;
-                        if let Some((local, fresh)) = option_write {
+                        if let Some((local, fresh, _)) = option_write {
                             let token = if fresh {
                                 self.emit_object_unscoped_answer(store_val)?
                             } else {
@@ -4821,10 +4837,16 @@ impl<'a> MirLowerer<'a> {
         if self.struct_return_releases.wrapped_locals.contains(&local_index) {
             let inner = self
                 .struct_return_releases
-                .inner_locals
+                .wrapped_inner_locals
                 .get(&local_index)
-                .and_then(|n| self.fresh_inner_fields.get(n))
                 .cloned()
+                .or_else(|| {
+                    self.struct_return_releases
+                        .inner_locals
+                        .get(&local_index)
+                        .and_then(|n| self.fresh_inner_fields.get(n))
+                        .cloned()
+                })
                 .unwrap_or_default();
             let wrapper_ty = self.with_func(|func, _| {
                 let nparams = func.params.len();

@@ -950,6 +950,28 @@ fn option_release_local_reclaims_wide_int_and_uint_payload_boxes() {
     assert_eq!(opt_u.heap_type(), None);
     assert_eq!(wide_u.heap_type(), None);
     assert_eq!(rt_option_release_local(opt_u), 0);
+
+    // Negative UAF control: an RC-rooted wide HeapInt/HeapUInt payload must survive
+    // even when the outer unrooted Option box is released.
+    let rooted_wide_i = RuntimeValue::from_int((1i64 << 62) + 19);
+    assert!(crate::value::rc_graph::rt_rc_share(rooted_wide_i));
+    let opt_rooted_i = rt_option_some(rooted_wide_i);
+    assert_eq!(rt_option_release_local(opt_rooted_i), 1);
+    assert_eq!(opt_rooted_i.heap_type(), None);
+    assert_eq!(rooted_wide_i.heap_type(), Some(HeapObjectType::Int));
+    assert_eq!(rooted_wide_i.as_int(), (1i64 << 62) + 19);
+    crate::value::rc_graph::rt_rc_release(rooted_wide_i);
+    assert_eq!(rooted_wide_i.heap_type(), None);
+
+    let rooted_wide_u = RuntimeValue::from_u64(1337u64);
+    assert!(crate::value::rc_graph::rt_rc_share(rooted_wide_u));
+    let opt_rooted_u = rt_option_some(rooted_wide_u);
+    assert_eq!(rt_option_release_local(opt_rooted_u), 1);
+    assert_eq!(opt_rooted_u.heap_type(), None);
+    assert_eq!(rooted_wide_u.heap_type(), Some(HeapObjectType::UInt));
+    assert_eq!(rooted_wide_u.as_heap_u64(), Some(1337u64));
+    crate::value::rc_graph::rt_rc_release(rooted_wide_u);
+    assert_eq!(rooted_wide_u.heap_type(), None);
 }
 
 #[test]
