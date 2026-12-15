@@ -1318,6 +1318,8 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_eprint_str", &[I64, I64], &[]), // ptr, len
     RuntimeFuncSpec::new("rt_eprintln_str", &[I64, I64], &[]), // ptr, len
     RuntimeFuncSpec::new("rt_print_value", &[I64], &[]),    // RuntimeValue
+    RuntimeFuncSpec::new("print_raw", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_stdout_write", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_println_value", &[I64], &[]),  // RuntimeValue
     RuntimeFuncSpec::new("rt_eprint_value", &[I64], &[]),   // RuntimeValue
     RuntimeFuncSpec::new("rt_eprintln_value", &[I64], &[]), // RuntimeValue
@@ -1654,6 +1656,37 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_io_tcp_set_write_timeout", &[I64, I64], &[I8]),
     RuntimeFuncSpec::new("rt_io_tcp_shutdown", &[I64, I64], &[I8]),
     RuntimeFuncSpec::new("rt_io_tcp_probe_peer", &[I64], &[I64]),
+    // TLS client/server/info (TODO 1446 wave 3; 3-way verified)
+    RuntimeFuncSpec::new("rt_tls_client_connect", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_tls_client_connect_with_sni", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new(
+        "rt_tls_client_connect_address_with_sni_timeout",
+        &[I64, I64, I64, I64],
+        &[I64],
+    ),
+    RuntimeFuncSpec::new("rt_tls_client_upgrade_tcp", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_tls_client_write", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_tls_client_write_timeout", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_tls_client_read_checked", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_tls_client_read_timeout_checked", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new(
+        "rt_tls_client_read_bytes_timeout_checked",
+        &[I64, I64, I64],
+        &[I64],
+    ),
+    RuntimeFuncSpec::new("rt_tls_client_close", &[I64], &[I8]),
+    RuntimeFuncSpec::new("rt_tls_server_create", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_tls_server_accept", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_tls_server_upgrade_tcp", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_tls_server_write", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_tls_server_write_bytes", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_tls_server_read_checked", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_tls_server_close_connection", &[I64], &[I8]),
+    RuntimeFuncSpec::new("rt_tls_server_shutdown", &[I64], &[I8]),
+    RuntimeFuncSpec::new("rt_tls_get_protocol_version", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_tls_get_cipher_suite", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_tls_get_negotiated_alpn", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_tls_is_handshake_complete", &[I64], &[I64]),
     // rt_event_loop_create() -> epfd: i64
     RuntimeFuncSpec::new("rt_event_loop_create", &[], &[I64]),
     // rt_event_loop_register(epfd: i64, fd: i64, interest: i64, token: i64, edge: i64) -> ok: i64
@@ -2191,6 +2224,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_vulkan_async_session_published_sequence", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_dependency_quarantine_lock", &[], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_dependency_quarantine_unlock", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_device_memory", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_device_driver_identity", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_device_name", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_selected_device_name", &[], &[I64]),
@@ -2280,6 +2314,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_vulkan_push_constants", &[I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_push_constants_raw", &[I64, I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_push_constants_array", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_create_compute_pipeline_raw", &[I64, I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_destroy_shader", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_begin_compute", &[], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_begin_graphics", &[], &[I64]),
@@ -2326,6 +2361,40 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_vulkan_set_scissor", &[I64, I64, I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_draw", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_draw_indexed", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_accepted_compute_submit_count", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_init_headless_present", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_init_window_present", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new(
+        "rt_vulkan_init_external_window_present",
+        &[I64, I64, I64, I64, I64, I64],
+        &[I64],
+    ),
+    RuntimeFuncSpec::new("rt_vulkan_present_buffer", &[I64, I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_copy_u32_slots", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_readback_u32_checksum", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_webgpu_present", &[I64], &[I8]),
+    RuntimeFuncSpec::new(
+        "rt_webgpu_compute_draw",
+        &[I64, I32, I32, I32, I32, I32, I32],
+        &[I8],
+    ),
+    RuntimeFuncSpec::new("rt_engine2d_simd_copy_row_u32", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_engine2d_simd_blend_row_u32", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new(
+        "rt_engine2d_simd_copy_span_u32",
+        &[I64, I64, I64, I64, I64],
+        &[I64],
+    ),
+    RuntimeFuncSpec::new(
+        "rt_engine2d_simd_blend_span_u32",
+        &[I64, I64, I64, I64, I64],
+        &[I64],
+    ),
+    RuntimeFuncSpec::new(
+        "rt_engine2d_simd_blend_const_span_u32",
+        &[I64, I64, I64, I64],
+        &[I64],
+    ),
     RuntimeFuncSpec::new("rt_cuda_ctx_create", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_cuda_ctx_set_current", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_cuda_ctx_destroy", &[I64], &[I64]),
@@ -2370,6 +2439,23 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
         &[I64],
     ), // module, name (C string), grid_xyz, block_xyz, shared, stream, args_ptr
     RuntimeFuncSpec::new("rt_cuda_sync", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_cuda_ctx_synchronize", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_cuda_event_create", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_cuda_event_destroy", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_cuda_event_record", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_cuda_event_synchronize", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_cuda_event_elapsed_ms", &[I64, I64], &[F64]),
+    RuntimeFuncSpec::new("rt_cuda_f64_binary_op", &[I64, I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_cuda_f64_sum", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_cuda_f64_minmax", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_cuda_f64_sum_axis", &[I64, I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_cuda_f64_scalar_div", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_cuda_f64_slice_1d", &[I64, I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new(
+        "rt_cuda_f64_slice_2d",
+        &[I64, I64, I64, I64, I64, I64, I64, I64, I64],
+        &[I64],
+    ),
     RuntimeFuncSpec::new("rt_cuda_get_error_string", &[I64], &[I64]),
     // =========================================================================
     // Bootstrap Self-Hosting SFFI
@@ -2571,6 +2657,12 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_hosted_safe_artifact_bundle_n_finish_v1", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_bytes_from_raw", &[I64, I64], &[I64]), // ptr, len -> RuntimeValue (byte array)
     RuntimeFuncSpec::new("rt_u32s_from_raw", &[I64, I64], &[I64]),  // ptr, count -> RuntimeValue (u32 array)
+    RuntimeFuncSpec::new("rt_write_u32s_to_raw", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new(
+        "rt_write_fill_u32s_to_raw_checksum",
+        &[I64, I64, I64, I64],
+        &[I64],
+    ),
     RuntimeFuncSpec::new(
         "rt_write_u32s_strided_to_raw",
         &[I64, I64, I64, I64, I64, I64, I64, I64, I64],
@@ -4179,6 +4271,135 @@ mod tests {
             ("rt_metal_load_library_raw", &[I64, I64, I64], &[I64], Ext),
             ("rt_metal_create_compute_pipeline_raw", &[I64, I64, I64, I64], &[I64], Ext),
             ("rt_metal_set_bytes_raw", &[I64, I64, I64, I64], &[I64], Ext),
+        ];
+        assert_eq!(cases.len(), 55);
+        for &(name, params, returns, expected_tier) in cases {
+            assert!(simple_common::RUNTIME_SYMBOL_NAMES.contains(&name), "{name}");
+            let mut entries = RUNTIME_FUNCS.iter().filter(|spec| spec.name == name);
+            let spec = entries.next().unwrap_or_else(|| panic!("missing {name}"));
+            assert!(entries.next().is_none(), "duplicate {name}");
+            assert_eq!(spec.params, params, "{name}");
+            assert_eq!(spec.returns, returns, "{name}");
+            assert_eq!(spec.tier(), expected_tier, "{name}");
+        }
+    }
+
+    #[test]
+    fn wave3_reconciled_3way_runtime_abis_are_registered_exactly() {
+        use RuntimeFuncTier::*;
+        let cases: &[(&str, &[types::Type], &[types::Type], RuntimeFuncTier)] = &[
+            // TLS client/server/info (22)
+            ("rt_tls_client_connect", &[I64, I64], &[I64], Core),
+            ("rt_tls_client_connect_with_sni", &[I64, I64, I64], &[I64], Core),
+            (
+                "rt_tls_client_connect_address_with_sni_timeout",
+                &[I64, I64, I64, I64],
+                &[I64],
+                Core,
+            ),
+            ("rt_tls_client_upgrade_tcp", &[I64, I64], &[I64], Core),
+            ("rt_tls_client_write", &[I64, I64], &[I64], Core),
+            ("rt_tls_client_write_timeout", &[I64, I64, I64], &[I64], Core),
+            ("rt_tls_client_read_checked", &[I64, I64], &[I64], Core),
+            ("rt_tls_client_read_timeout_checked", &[I64, I64, I64], &[I64], Core),
+            (
+                "rt_tls_client_read_bytes_timeout_checked",
+                &[I64, I64, I64],
+                &[I64],
+                Core,
+            ),
+            ("rt_tls_client_close", &[I64], &[I8], Core),
+            ("rt_tls_server_create", &[I64, I64, I64], &[I64], Core),
+            ("rt_tls_server_accept", &[I64], &[I64], Core),
+            ("rt_tls_server_upgrade_tcp", &[I64, I64], &[I64], Core),
+            ("rt_tls_server_write", &[I64, I64], &[I64], Core),
+            ("rt_tls_server_write_bytes", &[I64, I64], &[I64], Core),
+            ("rt_tls_server_read_checked", &[I64, I64], &[I64], Core),
+            ("rt_tls_server_close_connection", &[I64], &[I8], Core),
+            ("rt_tls_server_shutdown", &[I64], &[I8], Core),
+            ("rt_tls_get_protocol_version", &[I64], &[I64], Core),
+            ("rt_tls_get_cipher_suite", &[I64], &[I64], Core),
+            ("rt_tls_get_negotiated_alpn", &[I64], &[I64], Core),
+            ("rt_tls_is_handshake_complete", &[I64], &[I64], Core),
+            // CUDA compute/event/f64 ops (13)
+            ("rt_cuda_ctx_synchronize", &[], &[I64], Core),
+            ("rt_cuda_event_create", &[I64], &[I64], Core),
+            ("rt_cuda_event_destroy", &[I64], &[I64], Core),
+            ("rt_cuda_event_record", &[I64, I64], &[I64], Core),
+            ("rt_cuda_event_synchronize", &[I64], &[I64], Core),
+            ("rt_cuda_event_elapsed_ms", &[I64, I64], &[F64], Core),
+            ("rt_cuda_f64_binary_op", &[I64, I64, I64, I64, I64], &[I64], Core),
+            ("rt_cuda_f64_sum", &[I64, I64, I64], &[I64], Core),
+            ("rt_cuda_f64_minmax", &[I64, I64, I64, I64], &[I64], Core),
+            ("rt_cuda_f64_sum_axis", &[I64, I64, I64, I64, I64], &[I64], Core),
+            ("rt_cuda_f64_scalar_div", &[I64, I64, I64, I64], &[I64], Core),
+            ("rt_cuda_f64_slice_1d", &[I64, I64, I64, I64, I64], &[I64], Core),
+            (
+                "rt_cuda_f64_slice_2d",
+                &[I64, I64, I64, I64, I64, I64, I64, I64, I64],
+                &[I64],
+                Core,
+            ),
+            // Vulkan compute/swapchain/memory i64 ops (9)
+            ("rt_vulkan_device_memory", &[I64], &[I64], Core),
+            (
+                "rt_vulkan_create_compute_pipeline_raw",
+                &[I64, I64, I64, I64],
+                &[I64],
+                Core,
+            ),
+            ("rt_vulkan_accepted_compute_submit_count", &[], &[I64], Core),
+            ("rt_vulkan_init_headless_present", &[I64, I64, I64], &[I64], Core),
+            ("rt_vulkan_init_window_present", &[I64, I64, I64], &[I64], Core),
+            (
+                "rt_vulkan_init_external_window_present",
+                &[I64, I64, I64, I64, I64, I64],
+                &[I64],
+                Core,
+            ),
+            ("rt_vulkan_present_buffer", &[I64, I64, I64, I64, I64], &[I64], Core),
+            ("rt_vulkan_copy_u32_slots", &[I64, I64, I64], &[I64], Core),
+            ("rt_vulkan_readback_u32_checksum", &[I64, I64, I64, I64], &[I64], Core),
+            // Engine2D SIMD row/span ops (5)
+            ("rt_engine2d_simd_copy_row_u32", &[I64], &[I64], Core),
+            ("rt_engine2d_simd_blend_row_u32", &[I64, I64], &[I64], Core),
+            (
+                "rt_engine2d_simd_copy_span_u32",
+                &[I64, I64, I64, I64, I64],
+                &[I64],
+                Core,
+            ),
+            (
+                "rt_engine2d_simd_blend_span_u32",
+                &[I64, I64, I64, I64, I64],
+                &[I64],
+                Core,
+            ),
+            (
+                "rt_engine2d_simd_blend_const_span_u32",
+                &[I64, I64, I64, I64],
+                &[I64],
+                Core,
+            ),
+            // Raw u32 memory writers (2)
+            ("rt_write_u32s_to_raw", &[I64, I64], &[I64], Core),
+            (
+                "rt_write_fill_u32s_to_raw_checksum",
+                &[I64, I64, I64, I64],
+                &[I64],
+                Core,
+            ),
+            // WebGPU ops (2)
+            ("rt_webgpu_present", &[I64], &[I8], Core),
+            (
+                "rt_webgpu_compute_draw",
+                &[I64, I32, I32, I32, I32, I32, I32],
+                &[I8],
+                Core,
+            ),
+            // Core stdout aliases (2)
+            ("print_raw", &[I64], &[I64], Core),
+            ("rt_stdout_write", &[I64], &[I64], Core),
         ];
         assert_eq!(cases.len(), 55);
         for &(name, params, returns, expected_tier) in cases {
