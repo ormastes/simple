@@ -1,0 +1,79 @@
+# Focused contract and parity spec for decoupling 80.driver HIR lowering and
+# managed runtime selection from 70.backend / 60.mir_opt.
+#
+# @cover src/compiler/00.common/native_runtime_bundle.spl
+# @cover src/compiler/80.driver/cache/driver_hir_managed_runtime_selection_v1.spl
+# @cover src/compiler/80.driver/driver_hir_pipeline_lowering.spl
+
+use std.spec.*
+use std.io_runtime.{file_read, dir_create, dir_remove_all, file_write, getpid}
+use compiler.common.native_runtime_bundle.{
+    native_runtime_bundle_is_known as common_bundle_is_known,
+    native_runtime_archive_names as common_archive_names,
+    native_runtime_archive_names_for_platform as common_archive_names_for_platform,
+    native_runtime_archive_inputs_for_platform as common_archive_inputs_for_platform
+}
+use compiler.backend.linker.linker_wrapper.{
+    native_runtime_bundle_is_known as linker_bundle_is_known,
+    native_runtime_archive_names as linker_archive_names,
+    native_runtime_archive_names_for_platform as linker_archive_names_for_platform,
+    native_runtime_archive_inputs_for_platform as linker_archive_inputs_for_platform
+}
+use compiler.common.effective_backend_name.{effective_backend_name_resolve_v1}
+use compiler.backend.backend_helpers.{get_effective_backend_name}
+
+fn _use_lines(path: text) -> text:
+    val content = file_read(path) ?? ""
+    var lines: [text] = []
+    for line in content.split("\n"):
+        val trimmed = line.trim()
+        if trimmed.starts_with("use ") or trimmed.starts_with("pub use ") or trimmed.starts_with("export use "):
+            lines.push(trimmed)
+    lines.join("\n")
+
+describe "80.driver HIR closure decoupling from 70.backend":
+    it "routes driver_hir_managed_runtime_selection_v1 and driver_hir_pipeline_lowering through 00.common leaves":
+        val sel_uses = _use_lines("src/compiler/80.driver/cache/driver_hir_managed_runtime_selection_v1.spl")
+        expect(sel_uses).to_contain("compiler.common.native_runtime_bundle")
+        expect(sel_uses.contains("compiler.backend.")).to_equal(false)
+
+        val hir_uses = _use_lines("src/compiler/80.driver/driver_hir_pipeline_lowering.spl")
+        expect(hir_uses).to_contain("compiler.common.effective_backend_name")
+        expect(hir_uses.contains("compiler.backend.backend_helpers")).to_equal(false)
+
+    it "keeps 00.common/native_runtime_bundle.spl free of upward compiler or app imports":
+        val bundle_uses = _use_lines("src/compiler/00.common/native_runtime_bundle.spl")
+        expect(bundle_uses.contains("compiler.frontend")).to_equal(false)
+        expect(bundle_uses.contains("compiler.hir")).to_equal(false)
+        expect(bundle_uses.contains("compiler.mir")).to_equal(false)
+        expect(bundle_uses.contains("compiler.mir_opt")).to_equal(false)
+        expect(bundle_uses.contains("compiler.backend")).to_equal(false)
+        expect(bundle_uses.contains("compiler.driver")).to_equal(false)
+        expect(bundle_uses.contains("app.")).to_equal(false)
+
+    it "preserves runtime parity between 00.common leaves and 70.backend re-exports":
+        for bundle in ["", "auto", "simple-core", "simple_core", "host-gpu", "host_gpu",
+                "core-c-bootstrap", "core_c_bootstrap", "core-c", "core_c",
+                "host-gpu-native-all", "host_gpu_native_all", "unknown-bundle"]:
+            expect(common_bundle_is_known(bundle)).to_equal(linker_bundle_is_known(bundle))
+            for msvc in [false, true]:
+                expect(common_archive_names_for_platform(bundle, msvc, true, true, true)).to_equal(
+                    linker_archive_names_for_platform(bundle, msvc, true, true, true))
+                expect(common_archive_names_for_platform(bundle, msvc, false, true, true)).to_equal(
+                    linker_archive_names_for_platform(bundle, msvc, false, true, true))
+        expect(common_archive_names("host-gpu-native-all", true, false, true)).to_equal(
+            linker_archive_names("host-gpu-native-all", true, false, true))
+
+        val tmp_dir = "build/test_native_runtime_bundle_{getpid()}"
+        expect(dir_create(tmp_dir, true)).to_equal(true)
+        expect(file_write(tmp_dir + "/libsimple_compiler_backfill.a", "")).to_equal(true)
+        expect(file_write(tmp_dir + "/libsimple_native_all.a", "")).to_equal(true)
+        expect(common_archive_inputs_for_platform(tmp_dir, "core-c-bootstrap", false)).to_equal(
+            linker_archive_inputs_for_platform(tmp_dir, "core-c-bootstrap", false))
+        expect(common_archive_inputs_for_platform("", "core-c-bootstrap", false)).to_equal(
+            linker_archive_inputs_for_platform("", "core-c-bootstrap", false))
+        val _rm = dir_remove_all(tmp_dir)
+
+        for name in ["", "auto", "llvm", "llvm-lib", "cranelift", "native", "c", "vhdl", "interpreter", "wasm", "other"]:
+            expect(effective_backend_name_resolve_v1(name, false)).to_equal(get_effective_backend_name(name, false))
+            expect(effective_backend_name_resolve_v1(name, true)).to_equal(get_effective_backend_name(name, true))
