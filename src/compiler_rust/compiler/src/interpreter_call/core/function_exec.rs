@@ -1252,12 +1252,18 @@ pub(crate) fn exec_function_with_values(
 }
 
 /// `exec_function_with_values` for a UFCS call `recv.f(args)` of a free
-/// function: also returns the callee's final parameter-0 value when that
-/// parameter writes back (`param_writes_back`: the receiver of a free `me`
-/// function, or a `mut` first parameter), so the method-call site can publish
-/// it to the receiver's place exactly as the direct call `f(recv, args)` does.
-/// `None` for a parameter that does not write back.
-/// Bug: doc/08_tracking/bug/seed_ufcs_free_me_receiver_write_dropped_2026-12-15.md
+/// function, plus the value the method-call site must publish to the
+/// receiver's place so the call matches the direct call `f(recv, args)`
+/// (`write_back_mutable_arguments`' identifier arm):
+/// * parameter 0 writes back (`param_writes_back`: free `me` receiver or
+///   `mut`) -> its final value;
+/// * otherwise a by-value value-type struct or enum receiver -> the caller's
+///   value with the callee's container handles merged in
+///   (`merge_shared_collection_fields`), so `b.items.push(v)` inside
+///   `fn add(b: B, v)` reaches the caller as it does for `add(b, v)`;
+/// * otherwise a reference container (array, dict, class object) -> the
+///   final value; anything else -> `None`.
+/// Bugs: doc/08_tracking/bug/seed_ufcs_free_me_receiver_write_dropped_2026-12-15.md
 pub(crate) fn exec_ufcs_function_with_values(
     func: &FunctionDef,
     args: &[Value],
@@ -1267,14 +1273,11 @@ pub(crate) fn exec_ufcs_function_with_values(
     enums: &Enums,
     impl_methods: &ImplMethods,
 ) -> Result<(Value, Option<Value>), CompileError> {
-    let writes_back = func
-        .params
-        .first()
-        .is_some_and(|p| param_writes_back(func, p, SelfMode::IncludeSelf));
-    if !writes_back {
+    let Some(first) = func.params.first() else {
         return exec_function_with_values(func, args, outer_env, functions, classes, enums, impl_methods)
             .map(|v| (v, None));
-    }
+    };
+    let writes_back = param_writes_back(func, first, SelfMode::IncludeSelf);
     let mut receiver_out = None;
     let result = with_effect_check!(func, {
         exec_function_with_values_inner(
@@ -1288,7 +1291,28 @@ pub(crate) fn exec_ufcs_function_with_values(
             Some(&mut receiver_out),
         )
     })?;
-    Ok((result, receiver_out))
+    let Some(final_recv) = receiver_out else {
+        return Ok((result, None));
+    };
+    if writes_back {
+        return Ok((result, Some(final_recv)));
+    }
+    let publish = match args.first() {
+        Some(caller) if is_value_type_struct(caller, classes) || matches!(caller, Value::Enum { .. }) => {
+            let mut merged = caller.clone();
+            merge_shared_collection_fields(&mut merged, &final_recv).then_some(merged)
+        }
+        Some(_)
+            if matches!(
+                final_recv,
+                Value::Array(_) | Value::ByteArray(_) | Value::Dict(_) | Value::Object { .. } | Value::Tuple(_)
+            ) =>
+        {
+            Some(final_recv)
+        }
+        _ => None,
+    };
+    Ok((result, publish))
 }
 
 #[allow(clippy::too_many_arguments)] // reason: mirrors the other function execution entrypoints
@@ -1686,22 +1710,24 @@ pub(crate) fn write_back_method_identifier_arg(
     }
 }
 
-/// Receiver snapshot for a plain (non-`me`) method of a value-type struct.
+/// Scalar snapshot of a plain (non-`me`) method's value-struct receiver.
 ///
 /// A plain `fn` method's receiver is a VALUE COPY (the JIT's semantics): no
 /// write to it, direct (`self.n = v`) or through a `me`/`mut` callee
 /// (`free_me(self.inner)`, `self.inner.me_method()`), reaches the caller,
 /// except through a shared container handle. The method-call executors used
 /// to publish the callee's final local `self` whatever the method's kind.
-/// Holding this handle for the call makes such a write copy-on-write instead
-/// of mutating the caller's storage, exactly like a by-value struct argument
-/// of a free function; `publish_method_receiver` then carries only container
-/// handles back. A read-only method pays one refcount bump.
 ///
-/// No snapshot when `plain_method_self_container_fields` proves every use of
-/// `self` that could write is a container field (Array/Dict/ByteArray at
-/// entry): those writes carry back either way, and a snapshot would make
-/// every in-place `self.items.push(v)` deep-copy the array.
+/// The snapshot holds only the NON-container fields (recursively through
+/// nested objects); Array/Dict/ByteArray fields are not captured, so it pins
+/// no container and an in-place `self.items.push(v)` never copies the array.
+/// `publish_method_receiver` restores the captured fields into the callee's
+/// final `self`, keeping its containers: the container writes carry, the
+/// scalar writes do not -- the by-value argument lane's result
+/// (`merge_shared_collection_fields`) without holding the caller's map.
+///
+/// No snapshot at all when `plain_method_self_container_fields` proves every
+/// write-capable use of `self` is a container field (getters, pure pushes).
 /// `None` for a `me` method or a reference-type receiver.
 /// Bug: doc/08_tracking/bug/seed_plain_fn_receiver_hop_propagates_to_caller_2026-12-15.md
 pub(crate) fn plain_method_value_receiver(
@@ -1709,7 +1735,7 @@ pub(crate) fn plain_method_value_receiver(
     class_name: &str,
     fields: &Arc<HashMap<String, Value>>,
     classes: &HashMap<String, Arc<ClassDef>>,
-) -> Option<Arc<HashMap<String, Value>>> {
+) -> Option<ReceiverScalars> {
     if func.is_me_method || !classes.get(class_name).is_some_and(|cd| cd.is_value_type) {
         return None;
     }
@@ -1723,7 +1749,73 @@ pub(crate) fn plain_method_value_receiver(
             })
         })
     });
-    (!container_only).then(|| Arc::clone(fields))
+    (!container_only).then(|| receiver_scalars(fields))
+}
+
+/// Non-container fields of a receiver, nested objects recursively.
+pub(crate) type ReceiverScalars = Vec<(String, ReceiverScalar)>;
+
+pub(crate) enum ReceiverScalar {
+    Value(Value),
+    Nested(ReceiverScalars),
+}
+
+fn receiver_scalars(fields: &HashMap<String, Value>) -> ReceiverScalars {
+    fields
+        .iter()
+        .filter_map(|(name, value)| match value {
+            Value::Array(_) | Value::Dict(_) | Value::ByteArray(_) => None,
+            Value::Object { fields, .. } => Some((name.clone(), ReceiverScalar::Nested(receiver_scalars(fields)))),
+            other => Some((name.clone(), ReceiverScalar::Value(other.clone()))),
+        })
+        .collect()
+}
+
+/// Cheap identity: primitives and text by value, class handles by pointer;
+/// anything else counts as changed (restoring it is one clone).
+fn receiver_scalar_unchanged(current: Option<&Value>, saved: &Value) -> bool {
+    match (current, saved) {
+        (Some(Value::ClassInstance(a)), Value::ClassInstance(b)) => Arc::ptr_eq(a, b),
+        (
+            Some(cur @ (Value::Int(_) | Value::UInt { .. } | Value::Float(_) | Value::Float32(_) | Value::Bool(_) | Value::Nil | Value::Str(_) | Value::Symbol(_))),
+            saved,
+        ) => cur == saved,
+        _ => false,
+    }
+}
+
+fn receiver_scalars_changed(fields: &HashMap<String, Value>, saved: &ReceiverScalars) -> bool {
+    saved.iter().any(|(name, scalar)| match scalar {
+        ReceiverScalar::Value(v) => !receiver_scalar_unchanged(fields.get(name), v),
+        ReceiverScalar::Nested(sub) => match fields.get(name) {
+            Some(Value::Object { fields, .. }) => receiver_scalars_changed(fields, sub),
+            _ => false,
+        },
+    })
+}
+
+fn restore_receiver_scalars(value: &mut Value, saved: &ReceiverScalars) {
+    let Value::Object { fields, .. } = value else {
+        return;
+    };
+    if !receiver_scalars_changed(fields, saved) {
+        return;
+    }
+    let slots = Arc::make_mut(fields);
+    for (name, scalar) in saved {
+        match scalar {
+            ReceiverScalar::Value(v) => {
+                if !receiver_scalar_unchanged(slots.get(name), v) {
+                    slots.insert(name.clone(), v.clone());
+                }
+            }
+            ReceiverScalar::Nested(sub) => {
+                if let Some(child) = slots.get_mut(name) {
+                    restore_receiver_scalars(child, sub);
+                }
+            }
+        }
+    }
 }
 
 thread_local! {
@@ -1905,29 +1997,14 @@ fn plain_method_self_container_fields(body: &Block) -> Option<Vec<String>> {
     scan.block(body).then_some(scan.fields)
 }
 
-/// The receiver a method call publishes to its caller: for a plain method of a
-/// value-type struct (`plain_method_value_receiver` returned a snapshot) the
-/// caller's value with only its shared container handles carried over
-/// (`merge_shared_collection_fields`, the by-value argument lane); otherwise
-/// the callee's final `self`. A snapshot the callee never wrote through (its
-/// final field map is the snapshot's) publishes the callee's value as is.
-pub(crate) fn publish_method_receiver(
-    snapshot: Option<Arc<HashMap<String, Value>>>,
-    class_name: &str,
-    updated_self: Value,
-) -> Value {
-    let Some(fields) = snapshot else {
-        return updated_self;
-    };
-    if matches!(&updated_self, Value::Object { fields: final_fields, .. } if Arc::ptr_eq(final_fields, &fields)) {
-        return updated_self;
+/// The receiver a method call publishes to its caller: the callee's final
+/// `self`, with the fields captured by `plain_method_value_receiver` (if any)
+/// restored, so only container writes reach the caller of a plain method.
+pub(crate) fn publish_method_receiver(snapshot: Option<ReceiverScalars>, mut updated_self: Value) -> Value {
+    if let Some(saved) = snapshot {
+        restore_receiver_scalars(&mut updated_self, &saved);
     }
-    let mut caller_val = Value::Object {
-        class: class_name.to_string(),
-        fields,
-    };
-    merge_shared_collection_fields(&mut caller_val, &updated_self);
-    caller_val
+    updated_self
 }
 
 /// A caller binding parked for the duration of a call: the caller's variable

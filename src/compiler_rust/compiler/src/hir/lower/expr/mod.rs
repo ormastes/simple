@@ -1681,7 +1681,7 @@ impl Lowerer {
             }
         }
         if generic_args.is_empty() {
-            if let Some(callee) = self.ufcs_local_free_fn_callee(receiver_base, method, args.len(), ctx) {
+            if let Some(callee) = self.ufcs_local_free_fn_callee(receiver_base, method, args, ctx) {
                 // `recv.f(args)` -> `f(recv, args)`: the ordinary call path
                 // checks the arguments and, for a free `me` / `mut` first
                 // parameter, writes the receiver back through its alias.
@@ -1689,12 +1689,25 @@ impl Lowerer {
                 let mut call_args = Vec::with_capacity(args.len() + 1);
                 call_args.push(ast::Argument::new(None, receiver_base.clone()));
                 call_args.extend(args.iter().cloned());
+                // UFCS names the module function even when a local of the same
+                // name is in scope (the interpreter resolves it from the
+                // function table): hide that binding for the callee only.
+                // `ufcs_local_free_fn_callee` refused the rewrite if any
+                // argument mentions the name.
+                let shadow = ctx.lookup(&callee);
                 let call = Expr::Call {
-                    callee: Box::new(Expr::Identifier(callee)),
+                    callee: Box::new(Expr::Identifier(callee.clone())),
                     args: call_args,
                 };
                 self.expected_target_type = inherited_target_type;
-                return self.lower_expr(&call, ctx);
+                if shadow.is_some() {
+                    ctx.restore_name_binding(&callee, None);
+                }
+                let lowered = self.lower_expr(&call, ctx);
+                if shadow.is_some() {
+                    ctx.restore_name_binding(&callee, shadow);
+                }
+                return lowered;
             }
         }
         // Check for intrinsic calls on special identifiers
@@ -2269,9 +2282,10 @@ impl Lowerer {
         &mut self,
         receiver: &Expr,
         method: &str,
-        arg_count: usize,
+        args: &[ast::Argument],
         ctx: &FunctionContext,
     ) -> Option<String> {
+        let arg_count = args.len();
         fn rooted_at_local(e: &Expr, ctx: &FunctionContext, module_vars: &std::collections::HashSet<String>) -> bool {
             match e {
                 Expr::Identifier(name) => ctx.lookup(name).is_some() || module_vars.contains(name),
@@ -2299,6 +2313,14 @@ impl Lowerer {
             return None;
         }
         self.ufcs_free_fn_return_type(recv_ty, method, arg_count)?;
+        // A local of the method's name is hidden while the callee is lowered;
+        // refuse when an argument or the receiver itself reads that local.
+        if ctx.lookup(method).is_some() {
+            let needle = format!("Identifier({method:?})");
+            if format!("{receiver:?}").contains(&needle) || format!("{args:?}").contains(&needle) {
+                return None;
+            }
+        }
         Some(method.to_string())
     }
 

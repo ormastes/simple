@@ -45,13 +45,20 @@ through method dispatch, which does not apply `me` receiver write-back to a free
 - HIR `ufcs_local_free_fn_callee` (`hir/lower/expr/mod.rs`) lowers `recv.f(args)` as the direct
   call `f(recv, args)` when the receiver is a local or module-variable place of a user struct type
   that has no method, trait method or field `f` (a callable field `s.cb(v)` stays a field call) and
-  `f`'s first parameter/arity accept the call. An imported struct's own method `m` still wins over a
+  `f`'s first parameter/arity accept the call. A local binding of the same name (`fn g(b: Bag, count: fn(Bag) -> i64): b.count()`)
+  is hidden while the callee is lowered, so the JIT calls the module function like the interpreter
+  (which resolves UFCS from the function table); the rewrite is refused if an argument reads that
+  local. Review fix after Fable NO-GO at baa40c2969e (JIT gave 100, interpreter 2).
+- A plain (non-write-back) receiver: `exec_ufcs_function_with_values` publishes the caller's value
+  with the callee's container handles merged (value struct / enum) or the final reference container,
+  exactly like the direct call's identifier write-back. `fn add(b: B, v): b.items.push(v)` called as
+  `a.add(2)` now carries the push in the interpreter as `add(a, 2)` and the JIT already did. An imported struct's own method `m` still wins over a
   local free `fn m` (probed: 3 on both seeds).
 
 Specs (same cases, engine differential): `test/01_unit/compiler/backend/seed_me_writeback_followups_spec.spl` (interpreter) and `test/01_unit/compiler/95.interp/interpreter/jit_me_writeback_followups_spec.spl` (`@jit_spec_entry`, cranelift JIT).
 Red on the base seed (`831dc339f94`, sha256 `4dd1e9dbb9577fc5`): interpreter `a.fu_bump(4)` leaves
-`a.n == 0` (interpreter file 15/27); JIT file `executed=0 reason=unresolved-symbol`. Green on the
-fixed seed: both 27/27.
+`a.n == 0` (interpreter file 16/29); JIT file `executed=0 reason=unresolved-symbol`. Green on the
+fixed seed: both 29/29.
 
 Limit: the JIT rewrite covers free functions declared in the same module (`local_free_fn_ufcs_sigs`,
 which also needs a declared parameter type). UFCS to an imported free function still reaches the

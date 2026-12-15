@@ -66,20 +66,30 @@ which this fix changes too.
 ## Fix (work/seed-me-followups-20261215)
 
 For a plain (non-`me`) method of a value-type struct, `plain_method_value_receiver`
-(`interpreter_call/core/function_exec.rs`) keeps a handle on the caller's fields for the call, so a
-write copy-on-writes instead of mutating the caller's storage (like a by-value struct argument), and
-`publish_method_receiver` publishes the caller's value with only the shared container handles merged
-back (`merge_shared_collection_fields`). `me` methods and reference-type (`class`) receivers,
-including a class-typed field of a struct receiver, are unchanged. Inside the plain method the local
-`self` still sees the write (`hop_free_inner` returns 3 while the caller keeps 0, matching the JIT).
+(`interpreter_call/core/function_exec.rs`) captures the receiver's NON-container fields
+(recursively through nested objects; Array/Dict/ByteArray fields are not captured), and
+`publish_method_receiver` restores them into the callee's final `self`. Container writes carry,
+scalar writes do not, and the snapshot pins no container, so an in-place `self.items.push(v)` never
+copies the array. `me` methods and reference-type (`class`) receivers, including a class-typed field
+of a struct receiver, are unchanged. Inside the plain method the local `self` still sees the write
+(`hop_free_inner` returns 3 while the caller keeps 0, matching the JIT).
 
-Cost control: a body whose only write-capable uses of `self` are rooted at a single container field
-(`self.items.push(v)`, `self.items[i] = v`, `f(self.items)`; a deeper argument such as
-`f(self.mid.inner)` or `f(self.boxes[0])` always snapshots) takes no snapshot when those fields hold
-an Array/Dict/ByteArray at entry (`plain_method_self_container_fields`, a budgeted fail-closed AST
-scan cached per method and cleared with `FUNCTION_MODULE_OWNER`); otherwise a read-only call pays one refcount bump and a pointer compare
-(`publish_method_receiver` returns the callee's value untouched when it never wrote). A body that
-mixes an in-place container push with a scalar-capable hop copies the container on write.
+A cached, budgeted, fail-closed scan of the body (`plain_method_self_container_fields`, cleared with
+`FUNCTION_MODULE_OWNER`) skips the snapshot when every write-capable use of `self` is a container
+field at entry; any other body pays O(non-container fields) per call and no container copy.
+
+Review history: the first version (6df663d) held the caller's whole field map for the call. Any
+body the scan could not clear (`G(name: self.name, tests: self.tests.push(t))`,
+`val k = self.helper()` then `self.items.push(v)`) then copied the array on every call -- quadratic
+(Fable NO-GO at baa40c2969e). Replaced by the scalar snapshot above; probes (startup-subtracted,
+user+sys, release tip 0c2f5bdf9b9 vs fix): builder 10k/20k and helper+push 10k/20k are linear and
+equal to base.
+
+The same rule exposed `compiler/99.loader/loader/object_provider.spl`: plain `fn get_module_bytes` /
+`get_object` / `get_reader` / `get_exported_code` bumped the cache counts through `me cache_smf` /
+`me cache_object`, so the size cap relied on the leak. They are `me` now (callers in
+`module_loader.spl` bind the provider with `var`); `test/01_unit/compiler/loader/object_provider_cache_cap_spec.spl`
+fails 0/2 with the old plain methods on the fixed seed and passes 2/2 with `me`.
 
 Specs (same cases, engine differential): `test/01_unit/compiler/backend/seed_me_writeback_followups_spec.spl` (interpreter) and `test/01_unit/compiler/95.interp/interpreter/jit_me_writeback_followups_spec.spl` (`@jit_spec_entry`, cranelift JIT).
 Red on the base seed: all four shapes publish 3. Green: 0 on both engines, `items` still carries

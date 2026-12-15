@@ -315,7 +315,7 @@ pub fn exec_function_with_self_return(
         fields: Arc::new(HashMap::new()),
     });
     let updated_self =
-        crate::interpreter::interpreter_call::publish_method_receiver(receiver_snapshot, class_name, updated_self);
+        crate::interpreter::interpreter_call::publish_method_receiver(receiver_snapshot, updated_self);
 
     // DEBUG: Check if updated_self is correct type (debug builds only — avoids
     // format!+eprintln overhead on every method return in release builds)
@@ -549,7 +549,7 @@ pub fn exec_function_with_self_return_values(
         fields: Arc::new(HashMap::new()),
     });
     let updated_self =
-        crate::interpreter::interpreter_call::publish_method_receiver(receiver_snapshot, class_name, updated_self);
+        crate::interpreter::interpreter_call::publish_method_receiver(receiver_snapshot, updated_self);
     Ok((result, updated_self))
 }
 
