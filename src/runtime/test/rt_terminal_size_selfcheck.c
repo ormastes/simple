@@ -24,6 +24,8 @@ extern int64_t rt_tuple_len(int64_t tuple);
 extern int64_t rt_heap_registry_count(void);
 extern int8_t rt_transient_array_scope_begin(void);
 extern int8_t rt_transient_array_scope_end(void);
+extern int64_t rt_rc_share_fresh_value(int64_t value);
+extern int64_t rt_rc_release_value(int64_t value);
 
 static int failures = 0;
 
@@ -60,6 +62,25 @@ int main(void) {
     printf("  registry before=%lld after=%lld\n", (long long)before, (long long)after);
     check(same, "an unchanged size returns the same tuple");
     check(after - before < 16, "10000 calls do not grow the heap registry");
+
+    /* An rc share roots the cached tuple: handing it out again would let a
+     * later release free it under the new holder. */
+    int64_t rooted = rt_terminal_get_size();
+    check(rt_rc_share_fresh_value(rooted) == 1, "rc share roots the cached tuple");
+    int64_t while_rooted = rt_terminal_get_size();
+    check(while_rooted != rooted && rt_tuple_len(while_rooted) == 2,
+          "a rooted cached tuple is not handed out again");
+
+    /* Share + release frees the cached tuple: the next call must not return
+     * the dead handle. */
+    check(rt_rc_share_fresh_value(while_rooted) == 1, "rc share roots the new cached tuple");
+    rt_rc_release_value(while_rooted);
+    check(rt_tuple_len(while_rooted) == -1, "the released tuple is freed");
+    int64_t after_free = rt_terminal_get_size();
+    check(rt_tuple_len(after_free) == 2 && rt_tuple_get(after_free, 0) == cols &&
+          rt_tuple_get(after_free, 1) == rows,
+          "after a share + release the next call returns a live tuple");
+    rt_rc_release_value(rooted);
 
     printf("SELFCHECK %s (%d failures)\n", failures ? "FAILED" : "PASSED", failures);
     return failures ? 1 : 0;

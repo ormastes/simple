@@ -658,6 +658,21 @@ flag unset, on rc.76. The fresh-text class was already closed at flag 3 (to_stri
   under a transient-scope or session owner
   (`rt_allocation_owner_identity_v1() != 0`) is returned but never cached,
   because that owner reclaims it.
+- **Liveness guard (review follow-up).** Before reuse, the cached handle must
+  - still be a registered 2-tuple (`rt_tuple_len`, which answers -1 for a freed
+    handle);
+  - not be an rc root (`rt_rc_count` < 0), because after an rc share a later
+    release would free it under the next caller;
+  - still hold this size.
+
+  Otherwise a fresh tuple is born. The selfcheck covers share-then-call and
+  share + release-then-call. With the first two conditions removed it exits 1:
+  the rooted handle is handed out again.
+- `test/05_perf/io/io_runtime_selfcheck_and_bench.c` links
+  `runtime_terminal.c` against hand stubs. It gains stubs for the 4 new
+  undefined symbols (`rt_allocation_owner_identity_v1`, `rt_tuple_len`,
+  `rt_tuple_get`, `rt_rc_count`), the full `llvm-nm -u` delta against
+  `release/1.0.0` apart from the Windows-only `_tls_index`.
 - **Selfcheck:** `src/runtime/test/rt_terminal_size_selfcheck.c`. Windows
   build: llvm-mingw clang 23 (`C:/dev/tool/llvm-mingw-20260908-ucrt-x86_64`),
   with the 47 runtime sources native-build links plus

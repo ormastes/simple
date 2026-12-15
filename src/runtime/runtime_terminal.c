@@ -46,16 +46,29 @@ static size_t rt_stdin_tail = 0;
  * again while the size is unchanged; a resize births a new one and leaves the
  * old one to whoever still holds it. A tuple born under a scope or session
  * owner is reclaimed with that owner, so it is returned but never cached
- * (rt_allocation_owner_identity_v1 is 0 only for a permanent birth). */
+ * (rt_allocation_owner_identity_v1 is 0 only for a permanent birth).
+ * Before reuse the cached handle must still be a registered 2-tuple
+ * (rt_tuple_len answers -1 for a freed handle), not an rc root (an rc share
+ * would let a later release free it under the next caller), and must still
+ * hold this size; otherwise a fresh tuple is born. */
 static _Thread_local int64_t rt_terminal_size_cached = 0;
 static _Thread_local int64_t rt_terminal_size_cached_cols = 0;
 static _Thread_local int64_t rt_terminal_size_cached_rows = 0;
 
+static int rt_terminal_size_cached_live(int64_t cols, int64_t rows) {
+    int64_t cached = rt_terminal_size_cached;
+    return cached && rt_terminal_size_cached_cols == cols &&
+        rt_terminal_size_cached_rows == rows &&
+        rt_tuple_len(cached) == 2 && rt_rc_count(cached) < 0 &&
+        rt_tuple_get(cached, 0) == rt_value_int(cols) &&
+        rt_tuple_get(cached, 1) == rt_value_int(rows);
+}
+
 static int64_t rt_terminal_size_tuple(int64_t cols, int64_t rows) {
-    if (rt_terminal_size_cached && rt_terminal_size_cached_cols == cols &&
-            rt_terminal_size_cached_rows == rows) {
+    if (rt_terminal_size_cached_live(cols, rows)) {
         return rt_terminal_size_cached;
     }
+    rt_terminal_size_cached = 0;
     int permanent = rt_allocation_owner_identity_v1() == 0;
     int64_t tuple = rt_tuple_new(2);
     if (!tuple) return 0;
