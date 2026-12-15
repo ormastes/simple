@@ -4,7 +4,8 @@
 # leak_check_source_hir_spec_timeout_900s_2026_12_12), each checked cheaply
 # here instead of through the hours-long full closure walk:
 # - external_runner.spl imported private fns from app.io.file_shell
-#   (bug leak_check_external_runner_private_file_shell_imports_2026_12_15)
+#   (bug leak_check_external_runner_private_file_shell_imports_2026_12_15);
+#   7 src/app modules carried the same defect and are pinned here too
 # - 30.types/type_infer/* imported bare `type_infer_types`, which does not
 #   resolve from that directory
 #   (bug type_infer_bare_type_infer_types_import_unresolved_2026_12_15)
@@ -20,8 +21,8 @@ use compiler.frontend.parser_types.{Module}
 use compiler.common.driver_core_types.{SourceFile}
 use compiler.common.config.{Logger}
 
-fn external_runner_private_import_errors() -> i64:
-    val paths = ["src/compiler/90.tools/leak_check/external_runner.spl", "src/app/io/file_shell.spl"]
+fn private_file_shell_import_errors(owner_path: text, owner: text) -> i64:
+    val paths = [owner_path, "src/app/io/file_shell.spl"]
     var modules: Dict<text, Module> = {}
     var sources: [SourceFile] = []
     for path in paths:
@@ -40,7 +41,7 @@ fn external_runner_private_import_errors() -> i64:
         case Err(error):
             assert false, "Surface generation failed"
             ModuleSurfacesByName.empty()
-    val owner = "compiler.tools.leak_check.external_runner"
+    assert modules.has(owner), "Owner module not parsed"
     var lowering = hirlowering_for_module(owner, surfaces)
     lowering.lower_module(modules[owner])
     var private_errors = 0
@@ -51,7 +52,15 @@ fn external_runner_private_import_errors() -> i64:
 
 describe "leak-check closure import hygiene":
     it "external_runner imports no private fns":
-        expect(external_runner_private_import_errors()).to_equal(0)
+        expect(private_file_shell_import_errors("src/compiler/90.tools/leak_check/external_runner.spl", "compiler.tools.leak_check.external_runner")).to_equal(0)
+
+    it "src/app modules import no private app.io.file_shell fns":
+        val names = ["compile.llvm_direct", "compile.native", "compile.gen_c_only", "optimize.apply", "optimize.compare", "cli.bootstrap_check", "vm.qemu_manager"]
+        var total = 0
+        for name in names:
+            val path = "src/app/" + name.replace(".", "/") + ".spl"
+            total = total + private_file_shell_import_errors(path, "app." + name)
+        expect(total).to_equal(0)
 
     it "type_infer submodules resolve every import":
         val names = ["inference_expr_ops", "core", "inference_expr_calls", "inference_expr", "inference_control", "traits", "context", "inference", "generalization"]
