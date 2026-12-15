@@ -3,6 +3,7 @@ use app.cli.worker_hir_owner_v1.{
     WorkerHirOwnerV1,
     worker_hir_cleanup_deadline_v1,
     worker_hir_remaining_budget_v1,
+    worker_hir_budget_slice_expired_v1,
     worker_hir_should_emit_stderr_v1,
     worker_hir_tick_steady_gate_v1,
     worker_hir_state_steady_v1,
@@ -16,7 +17,7 @@ use std.common.process.observation_v4.{ProcessObservationPacketKindV4}
 fn unreserved_owner(done: bool, cleanup_deadline_ms: i64) -> WorkerHirOwnerV1:
     WorkerHirOwnerV1(executable: [], directory: [], reservations: [], deadline_ms: 10000,
         cleanup_deadline_ms: cleanup_deadline_ms, cancelled: false, deadline_expired: false,
-        uncertain_launch: false, done: done, stopped: done, code: 0, reason: "", budget_ms: 10000,
+        uncertain_launch: false, done: done, stopped: done, code: 0, reason: "", budget_ms: 10000, _budget_slice_expired: false,
         _stderr_emitted: false, _owns_exec_pin: false)
 
 describe "worker_hir_owner_v1 helpers":
@@ -82,3 +83,22 @@ describe "worker_hir steady tick":
         val owner = unreserved_owner(true, 0)
         expect(owner.tick_is_steady_v1(false, 1000)).to_equal(false)
         expect(owner.done).to_equal(true)
+
+describe "worker_hir_budget_slice_expired_v1":
+    # Stage 2 matrix 2026-12-16: every slow HIR worker was SIGTERMed by the V4
+    # runtime at its 1 h clamped wall budget (failure_reason ExecutionDeadline)
+    # and reported "status=CRASH exit=-1", sealing its in-flight row.
+    it "classifies a V4 execution-deadline retirement before the parent deadline as a slice":
+        expect(worker_hir_budget_slice_expired_v1(false, false, true, 3600000, 10800000, 3600500)).to_equal(true)
+
+    it "is not a slice when the parent deadline itself was reached":
+        expect(worker_hir_budget_slice_expired_v1(false, false, true, 3600000, 3600000, 3600500)).to_equal(false)
+        expect(worker_hir_budget_slice_expired_v1(false, true, true, 3600000, 10800000, 3600500)).to_equal(false)
+
+    it "is not a slice for a cancelled worker or a non-deadline failure":
+        expect(worker_hir_budget_slice_expired_v1(true, false, true, 3600000, 10800000, 3600500)).to_equal(false)
+        expect(worker_hir_budget_slice_expired_v1(false, false, false, 3600000, 10800000, 3600500)).to_equal(false)
+
+    it "needs a launched budget and a readable clock":
+        expect(worker_hir_budget_slice_expired_v1(false, false, true, 0, 10800000, 3600500)).to_equal(false)
+        expect(worker_hir_budget_slice_expired_v1(false, false, true, 3600000, 10800000, 0)).to_equal(false)
