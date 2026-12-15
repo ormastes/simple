@@ -1,0 +1,201 @@
+use std.spec.{describe, context, it, expect}
+use std.io_runtime.{file_exists, file_delete, file_read_result, file_write_exact}
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use app.browser.browser_types.{BrowserCoord, BrowserViewportExtent}
+use app.browser.render_surface_lease_v1.{BrowserWorkerStatusV1, BROWSER_HEARTBEAT_HUNG_MS_V1}
+use app.browser.service.persistent_agent_session.{
+    AGENT_SESSION_SCHEMA, browser_agent_session_run, browser_agent_session_cli
+}
+use app.browser.origin_worker_jail_bridge.{OriginJailedWorkerPool}
+
+describe "REQ-SBVP-026 Persistent Agent Session, Attach-Window, Origin Worker Jail & Web Worker":
+
+    context "Persistent agent session lifecycle, secret redaction, challenge block & attach-window":
+        it "persists SDN state, redacts secrets, bumps epochs on act, hands off to attach-window, and closes fail-closed":
+            val sock = "/tmp/test_simple_browser_agent_session.sdn"
+            if file_exists(sock):
+                val _ = file_delete(sock)
+
+            val start_res = browser_agent_session_run([
+                "session", "start",
+                "--profile", "agent-w8",
+                "--socket", sock,
+                "--page", "https://search.example.test/form?q=korean&token=tok999&auth=a1&key=k2&secret=s3",
+                "--html", "<html><head><title>Search Auth</title></head><body><input id=\"q\" /><input id=\"pw\" type=\"password\" /></body></html>"
+            ])
+            expect(start_res.is_ok()).to_equal(true)
+            val start_sdn = start_res.unwrap()
+            expect(start_sdn).to_contain("verdict: \"PASS\"")
+            expect(start_sdn).to_contain(AGENT_SESSION_SCHEMA)
+            expect(start_sdn).to_contain("trust_domain: \"untrusted_page_content\"")
+            expect(start_sdn).to_contain("token=[REDACTED]")
+            expect(start_sdn).to_contain("auth=[REDACTED]")
+            expect(start_sdn).to_contain("key=[REDACTED]")
+            expect(start_sdn).to_contain("secret=[REDACTED]")
+            expect(start_sdn.contains("tok999")).to_equal(false)
+            expect(start_sdn.contains("s3")).to_equal(false)
+            expect(file_exists(sock)).to_equal(true)
+
+            val act_q = browser_agent_session_run([
+                "session", "act", "--socket", sock,
+                "--action", "type", "--field", "q", "--value", "한국어 검색 초안"
+            ])
+            expect(act_q.is_ok()).to_equal(true)
+            val act_q_sdn = act_q.unwrap()
+            expect(act_q_sdn).to_contain("diff_op: \"update\"")
+            expect(act_q_sdn).to_contain("observed_revision: 2")
+            expect(act_q_sdn).to_contain("frame_generation: 2")
+            expect(act_q_sdn).to_contain("layout_epoch: 2")
+            expect(act_q_sdn).to_contain("한국어 검색 초안")
+
+            val act_pw = browser_agent_session_run([
+                "session", "act", "--socket", sock,
+                "--action", "set_value", "--field", "pw", "--value", "SuperSecretPass!"
+            ])
+            expect(act_pw.is_ok()).to_equal(true)
+            val act_pw_sdn = act_pw.unwrap()
+            expect(act_pw_sdn).to_contain("[REDACTED]")
+            expect(act_pw_sdn.contains("SuperSecretPass!")).to_equal(false)
+
+            val persisted_raw = file_read_result(sock).unwrap()
+            expect(persisted_raw.contains("SuperSecretPass!")).to_equal(false)
+            expect(persisted_raw).to_contain("[REDACTED]")
+
+            val nav_res = browser_agent_session_run([
+                "session", "act", "--socket", sock,
+                "--action", "navigate", "--value", "https://search.example.test/results", "--format=json"
+            ])
+            expect(nav_res.is_ok()).to_equal(true)
+            val nav_json = nav_res.unwrap()
+            expect(nav_json).to_contain("\"observed_revision\":4")
+            expect(nav_json).to_contain("\"diff_op\":\"update\"")
+
+            val back_res = browser_agent_session_run([
+                "session", "act", "--socket", sock, "--action", "back"
+            ])
+            expect(back_res.is_ok()).to_equal(true)
+            expect(back_res.unwrap()).to_contain("https://search.example.test/form")
+
+            val status_res = browser_agent_session_run([
+                "session", "status", "--socket", sock
+            ])
+            expect(status_res.is_ok()).to_equal(true)
+            expect(status_res.unwrap()).to_contain("active: true")
+
+            val attach_res = browser_agent_session_run([
+                "attach-window", "--socket", sock, "--theme", "aqua_dark", "--format=json"
+            ])
+            expect(attach_res.is_ok()).to_equal(true)
+            val attach_json = attach_res.unwrap()
+            expect(attach_json).to_contain("\"handoff_preserved_dom_and_forms\":true")
+            expect(attach_json).to_contain("\"recovery_sdn_valid\":true")
+            expect(attach_json).to_contain("\"restored_draft_count\":1")
+            expect(attach_json).to_contain("\"redacted_draft_count\":1")
+            expect(attach_json).to_contain("한국어 검색 초안")
+            expect(attach_json.contains("SuperSecretPass!")).to_equal(false)
+
+            val close_res = browser_agent_session_run([
+                "session", "close", "--socket", sock
+            ])
+            expect(close_res.is_ok()).to_equal(true)
+            val close_sdn = close_res.unwrap()
+            expect(close_sdn).to_contain("active: false")
+            expect(close_sdn).to_contain("grant_revoked: true")
+
+            val act_after_close = browser_agent_session_run([
+                "session", "act", "--socket", sock, "--action", "click", "--field", "go"
+            ])
+            expect(act_after_close.is_err()).to_equal(true)
+
+            val attach_after_close = browser_agent_session_run([
+                "attach-window", "--socket", sock
+            ])
+            expect(attach_after_close.is_err()).to_equal(true)
+
+            if file_exists(sock):
+                val _ = file_delete(sock)
+
+        it "halts fail-closed with EXTERNAL_BLOCK on challenge DOM and rejects corrupt SDN":
+            val blk_sock = "/tmp/test_simple_browser_agent_block.sdn"
+            if file_exists(blk_sock):
+                val _ = file_delete(blk_sock)
+
+            val blk_code = browser_agent_session_cli([
+                "session", "start", "--socket", blk_sock,
+                "--html", "<html><body><div class=\"cf-turnstile\">Verify you are human</div></body></html>"
+            ])
+            expect(blk_code).to_equal(2)
+            expect(file_exists(blk_sock)).to_equal(false)
+
+            val recaptcha_res = browser_agent_session_run([
+                "session", "start", "--socket", blk_sock,
+                "--html", "<html><body><div class=\"g-recaptcha\"></div></body></html>"
+            ])
+            expect(recaptcha_res.is_ok()).to_equal(true)
+            expect(recaptcha_res.unwrap()).to_contain("EXTERNAL_BLOCK")
+
+            val _ = file_write_exact(blk_sock, r"not valid sdn {{{")
+            val corrupt_res = browser_agent_session_run(["session", "status", "--socket", blk_sock])
+            expect(corrupt_res.is_err()).to_equal(true)
+            if file_exists(blk_sock):
+                val _ = file_delete(blk_sock)
+
+    context "Per-origin jailed worker pool, hang respawn, DPI/device-loss surface & form recovery":
+        it "isolates worker PIDs/surfaces per origin and preserves sibling Ready + drafts across hang and resize/DPI loss":
+            var pool = OriginJailedWorkerPool.create()
+            val ext1 = BrowserViewportExtent(width: BrowserCoord(value: 160), height: BrowserCoord(value: 120))
+            val b_a = pool.acquire_origin_worker("prof-1", "https://a.example/page1", "Origin A", ext1, 1000, "aqua_light").unwrap()
+            val b_a2 = pool.acquire_origin_worker("prof-1", "https://a.example/page2", "Origin A2", ext1, 1100, "aqua_light").unwrap()
+            val b_b = pool.acquire_origin_worker("prof-1", "https://b.example/home", "Origin B", ext1, 1200, "aqua_dark").unwrap()
+
+            expect(b_a.tab_id).to_equal(b_a2.tab_id)
+            expect(b_a.tab_id != b_b.tab_id).to_equal(true)
+
+            val slot_a0 = pool.get_slot(b_a.tab_id).unwrap()
+            val slot_b0 = pool.get_slot(b_b.tab_id).unwrap()
+            expect(slot_a0.worker_pid.value != slot_b0.worker_pid.value).to_equal(true)
+            expect(slot_a0.surface.lease_id != slot_b0.surface.lease_id).to_equal(true)
+
+            # Fail-closed jailed render refuses when no worker binary is configured
+            val jailed_res = pool.render_origin_html_jailed(b_a.tab_id, "<html><body>test</body></html>", 160, 120)
+            expect(jailed_res.is_err()).to_equal(true)
+
+            # Save trusted broker-side Korean form draft
+            expect(pool.set_unsaved_form_edit(b_a.tab_id, "search_input", "한국어 검색 초안").is_ok()).to_equal(true)
+            expect(pool.get_unsaved_form_edit(b_a.tab_id, "search_input")).to_equal(Some("한국어 검색 초안"))
+
+            # Keep origin B healthy, let origin A miss 1500 ms heartbeat
+            expect(pool.record_worker_heartbeat(b_b.tab_id, 2400).is_ok()).to_equal(true)
+            val hang_out = pool.simulate_worker_hang_and_respawn(b_a.tab_id, 1000 + BROWSER_HEARTBEAT_HUNG_MS_V1)
+            expect(hang_out.outcome).to_equal("PASS")
+            expect(hang_out.hang_verdict).to_equal("CRASH_WORKER_HUNG")
+            expect(hang_out.old_lease_revoked).to_equal(true)
+            expect(hang_out.new_worker_pid != hang_out.old_worker_pid).to_equal(true)
+            expect(hang_out.restart_count).to_equal(1)
+            expect(hang_out.sibling_tabs_ready).to_equal(1)
+            expect(hang_out.drafts_preserved).to_equal(true)
+            expect(pool.get_unsaved_form_edit(b_a.tab_id, "search_input")).to_equal(Some("한국어 검색 초안"))
+            expect(pool.get_slot(b_b.tab_id).unwrap().status).to_equal(BrowserWorkerStatusV1.Ready)
+
+            # Resize + DPI + device-loss recovery reallocates surface and keeps draft
+            val ext2 = BrowserViewportExtent(width: BrowserCoord(value: 320), height: BrowserCoord(value: 240))
+            val surf_out = pool.recover_surface_after_resize_dpi_and_device_loss(b_a.tab_id, ext2, 200, 3000)
+            expect(surf_out.outcome).to_equal("PASS")
+            expect(surf_out.old_lease_revoked).to_equal(true)
+            expect(surf_out.new_dpi_pct).to_equal(200)
+            expect(surf_out.pixel_count).to_equal(320 * 240)
+            expect(surf_out.drafts_preserved).to_equal(true)
+            expect(pool.get_unsaved_form_edit(b_a.tab_id, "search_input")).to_equal(Some("한국어 검색 초안"))
+
+    context "BrowserSession Blob, URL, Worker & URLSearchParams compatibility":
+        it "supports data: Worker URLs, addEventListener, structured clone, and URLSearchParams":
+            var sess = BrowserSession.new()
+            val html = r"<html><head><title>Init</title></head><body><script>" +
+                r"var usp = new URLSearchParams('?q=hello&empty='); " +
+                r"var w = new Worker('data:text/javascript,self.addEventListener(%22message%22,function(e){self.postMessage({val:e.data.x+1});});'); " +
+                r"w.addEventListener('message', function(e) { document.title = usp.get('q') + ':' + e.data.val; }); " +
+                r"w.postMessage({ x: 41 });" +
+                r"</script></body></html>"
+            expect(sess.open_html("https://wpt.test/data-worker", html).is_ok()).to_equal(true)
+            val _ = sess.advance_time(5)
+            expect(sess.current_title).to_equal("hello:42")

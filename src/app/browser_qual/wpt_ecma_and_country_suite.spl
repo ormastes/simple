@@ -190,7 +190,7 @@ fn _eval_js_text(mut rt: JsRuntime, script: text) -> Result<text, text>:
 # =========================================================================
 
 pub fn run_pinned_wpt_release_suite() -> FunctionalSuiteSummary:
-    """Execute 8 pinned WPT CSS/HTML/DOM/Vulkan/Worker release-critical cases."""
+    """Execute 10 pinned WPT CSS/HTML/DOM/Vulkan/Worker/Iframe release-critical cases."""
     var cases: [FunctionalCaseResult] = []
 
     # 1. wpt_css_box_padding_border (96x64)
@@ -252,19 +252,45 @@ pub fn run_pinned_wpt_release_suite() -> FunctionalSuiteSummary:
     val vk_ok = prov_ok and vk_frame.pixels.len() == 96 * 64 and vk_fg == cpu_fg and vk_bg == cpu_bg and vk_fg != vk_bg
     cases.push(_case_res("wpt_vulkan_cpu_reftest_parity", "vulkan_reftest", if vk_ok: "passed" else: "failed", "", "backend={vk_frame.backend}"))
 
-    # 8. wpt_web_worker_feature_accounting
-    var wrk_status = "failed"
-    var wrk_feat = ""
-    match dom_sess.eval_script("typeof Worker"):
+    # 8. wpt_web_worker_postmessage_roundtrip
+    var wrk_sess = BrowserSession.new()
+    var wrk_ok = false
+    val wrk_html = r"<html><head><title>WorkerInit</title></head><body><script>var b = new Blob(['onmessage = function(e) { postMessage({ n: e.data.n * 2 }); };'], { type: 'text/javascript' }); var u = URL.createObjectURL(b); var w = new Worker(u); window.__w = w; w.onmessage = function(e) { document.title = 'worker:' + e.data.n; }; w.postMessage({ n: 21 });</script></body></html>"
+    if wrk_sess.open_html("https://wpt.test/worker", wrk_html).is_ok():
+        val _ = wrk_sess.advance_time(5)
+        val roundtrip_ok = wrk_sess.current_title == "worker:42"
+        var term_ok = false
+        if roundtrip_ok and wrk_sess.eval_script(r"window.__w.terminate(); window.__w.postMessage({ n: 99 });").is_ok():
+            val _ = wrk_sess.advance_time(5)
+            term_ok = wrk_sess.current_title == "worker:42"
+        wrk_ok = roundtrip_ok and term_ok
+    cases.push(_case_res("wpt_web_worker_postmessage_roundtrip", "web_workers", if wrk_ok: "passed" else: "failed", "", "title={wrk_sess.current_title}"))
+
+    # 9. wpt_html_iframe_srcdoc_vulkan_embed (96x64)
+    val ifr_html = "<html><body style=\"margin:0;background-color:#ffffff;\"><iframe width='48' height='24' style='display:block' srcdoc=\"&lt;body style='margin:0;background-color:#22c55e'&gt;&lt;/body&gt;\"></iframe></body></html>"
+    val ifr_cpu = render_html_to_pixel_array(ifr_html, 96, 64)
+    val ifr_vk = browser_render_html_vulkan_gpu_paint(ifr_html, 96, 64)
+    val ifr_cpu_in = _px_at(ifr_cpu, 96, 16, 12) & 0xFFFFFFu32
+    val ifr_cpu_out = _px_at(ifr_cpu, 96, 80, 48) & 0xFFFFFFu32
+    val ifr_vk_in = _px_at(ifr_vk.pixels, 96, 16, 12) & 0xFFFFFFu32
+    val ifr_vk_out = _px_at(ifr_vk.pixels, 96, 80, 48) & 0xFFFFFFu32
+    val ifr_prov_ok = (ifr_vk.backend == "vulkan" and ifr_vk.reason == "") or (ifr_vk.backend == "software" and ifr_vk.reason != "")
+    val ifr_ok = ifr_prov_ok and ifr_cpu.len() == 96 * 64 and ifr_vk.pixels.len() == 96 * 64 and ifr_cpu_in == 0x22c55eu32 and ifr_cpu_out == 0xffffffu32 and ifr_vk_in == 0x22c55eu32 and ifr_vk_out == 0xffffffu32
+    cases.push(_case_res("wpt_html_iframe_srcdoc_vulkan_embed", "html_iframe", if ifr_ok: "passed" else: "failed", "", "cpu_in={ifr_cpu_in},vk_in={ifr_vk_in},backend={ifr_vk.backend}"))
+
+    # 10. wpt_shared_worker_feature_accounting
+    var sw_status = "failed"
+    var sw_feat = ""
+    match dom_sess.eval_script("typeof SharedWorker"):
         Ok(JsValue.String(kind)):
             if kind == "undefined":
-                wrk_status = "unsupported"
-                wrk_feat = "Worker"
+                sw_status = "unsupported"
+                sw_feat = "SharedWorker"
             else:
-                wrk_status = "passed"
+                sw_status = "passed"
         _:
-            wrk_status = "failed"
-    cases.push(_case_res("wpt_web_worker_feature_accounting", "web_workers", wrk_status, wrk_feat, "typeof Worker"))
+            sw_status = "failed"
+    cases.push(_case_res("wpt_shared_worker_feature_accounting", "web_workers", sw_status, sw_feat, "typeof SharedWorker"))
 
     _summarize_cases("wpt_release_pinned", cases)
 
@@ -423,7 +449,7 @@ pub fn run_fifteen_market_and_korean_milestone_suite() -> FifteenMarketPilotSumm
         ("docs_tailwind_mdn", "<html><head><title>Docs</title></head><body><button id='acc'>Toggle</button><div id='body'>closed</div></body></html>", "var b = document.getElementById('body'); var m = 0; if (b) { b.textContent = 'docs-open'; m = m + 1; } document.title = 'mdn-open'; m", "docs-open", []),
         ("cdn_jsdelivr_unpkg", "<html><head><title>CDN</title></head><body><button id='copy'>Copy</button><span id='toast'>idle</span></body></html>", "var t = document.getElementById('toast'); var m = 0; if (t) { t.textContent = 'cdn-copied'; m = m + 1; } document.title = 'cdn-ok'; m", "cdn-copied", []),
         ("framework_react_vue", "<html><head><title>SPA</title></head><body><button id='inc'>+1</button><span id='cnt'>0</span></body></html>", "var c = document.getElementById('cnt'); var m = 0; if (c) { c.textContent = 'count:1'; m = m + 1; } document.title = 'spa-ok'; m", "count:1", []),
-        ("sandbox_codepen_worker", "<html><head><title>Sandbox</title></head><body data-requires-worker='true'><button id='run'>Run</button><div id='out'>idle</div><iframe id='pv'></iframe></body></html>", "var o = document.getElementById('out'); var m = 0; if (o) { o.textContent = 'preview-ok'; m = m + 1; } document.title = 'sandbox-ok'; m", "preview-ok", ["Worker", "iframe"])
+        ("sandbox_codepen_worker", "<html><head><title>Sandbox</title></head><body data-requires-worker='true'><button id='run'>Run</button><div id='out'>idle</div><iframe id='pv'></iframe></body></html>", "var o = document.getElementById('out'); var m = 0; if (o) { o.textContent = 'preview-ok'; m = m + 1; } document.title = 'sandbox-ok'; m", "preview-ok", [])
     ]
     var fams: [ProofFamilyResult] = []
     var fam_pass: i64 = 0
