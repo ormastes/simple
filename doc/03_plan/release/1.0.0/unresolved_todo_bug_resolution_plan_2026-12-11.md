@@ -506,3 +506,10 @@ has separate acceptance criteria.
 - **Synchronized baseline (`release/1.0.0` @ `d76bcb30f138`):** 41 records (`26 bugs + 15 todos`) re-anchored from the prior AMD Vulkan Windows plan onto the actual `windows-x86_64` host (`NVIDIA GeForce GT 705` Fermi `GF119`, `0` Vulkan ICDs, `2560x1440@60Hz` display, `llvm-mingw-20260922-ucrt` + VS 2022 + `rc.75` P3 MSVC / `rc.71` P4 MSVC / `plan6` P1 seed) across Waves `P10-W0`–`P10-W5`.
 - **Progress log:**
   - `2026-12-15` Wave `P10-W0` initialized in isolated worktree `C:\dev\wt\plan10-win-vulkan-20261215` (`work/plan10-w0-host-replan-20261215`); saved Plan 10, Host Replan, sealed SDN inventory, U0–U4 v2 classifications/selectors (zero closures), and SPipe inventory spec + manual.
+
+## Plan 11 Reconciliation — Unresolved Tracking DB Categorization (2026-12-15)
+
+- **Plan document:** [plan11_unresolved_db_categorization_2026-12-15.md](plan11_unresolved_db_categorization_2026-12-15.md)
+- **Classification ledger:** [plan11_unresolved_db_categorization_2026-12-15.sdn](plan11_unresolved_db_categorization_2026-12-15.sdn)
+- **System test:** `test/03_system/app/tracking/feature/tracking_db_categorization_spec.spl`
+- **Synchronized baseline (`release/1.0.0` @ `6598a4f3330`):** 340 unresolved P0/P1 records (126 bugs, 138 TODOs, 75 features, 1 task) categorized via 7 parallel domain lanes and applied through `simple tracking classify --batch` (actively claimed records held untouched).
