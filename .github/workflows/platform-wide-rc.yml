@@ -240,6 +240,25 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang lld llvm libunwind-dev file
+      # Stage 4 (cli/main.spl) links a capsule cut from libsimple_compiler_backfill.a;
+      # cross-compile-platform-rc.shs exits 2 without --runtime-path. Never gcc.
+      - name: Install bootstrap Rust toolchain
+        if: (github.event_name == 'schedule' || inputs.build_host_from_commit != false)
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-09-15
+          components: rustfmt, clippy
+      - name: Build compiler backfill archive (aarch64-unknown-linux-gnu)
+        if: (github.event_name == 'schedule' || inputs.build_host_from_commit != false)
+        working-directory: src/compiler_rust
+        env:
+          CC: clang
+          CXX: clang++
+          CFLAGS: -DSIMPLE_ABI_VERSION=1 -DSIMPLE_ABI_VERSION_DEFERRED=0
+        run: |
+          set -euo pipefail
+          cargo build --locked -j 4 --profile bootstrap --target aarch64-unknown-linux-gnu -p simple-compiler-backfill
+          ls -l target/aarch64-unknown-linux-gnu/bootstrap/libsimple_compiler_backfill.a
       - name: Configure swap for self-hosted compiler build
         if: (github.event_name == 'schedule' || inputs.build_host_from_commit != false)
         run: |
@@ -337,6 +356,7 @@ jobs:
             --variant release \
             --skip-dynlibs \
             --threads "${{ inputs.build_threads || '2' }}" \
+            --runtime-path src/compiler_rust/target/aarch64-unknown-linux-gnu/bootstrap \
             --stream-log \
             --verify
           if [ "$FILE_WORKERS" != "auto" ]; then
@@ -546,6 +566,25 @@ jobs:
           if [ -d "build/platform-rc/cache-${{ matrix.platform }}-${{ matrix.variant }}" ]; then
             find "build/platform-rc/cache-${{ matrix.platform }}-${{ matrix.variant }}" -type f -name '*.peak_kib' -print -delete || true
           fi
+      # Only linux-aarch64 is a host-native Stage 4 build on this runner; other
+      # targets are refused by Stage 4 (llvm_native_link_orchestrator.spl) — owner decision.
+      - name: Install bootstrap Rust toolchain
+        if: matrix.platform == 'linux-aarch64'
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-09-15
+          components: rustfmt, clippy
+      - name: Build compiler backfill archive (aarch64-unknown-linux-gnu)
+        if: matrix.platform == 'linux-aarch64'
+        working-directory: src/compiler_rust
+        env:
+          CC: clang
+          CXX: clang++
+          CFLAGS: -DSIMPLE_ABI_VERSION=1 -DSIMPLE_ABI_VERSION_DEFERRED=0
+        run: |
+          set -euo pipefail
+          cargo build --locked -j 4 --profile bootstrap --target aarch64-unknown-linux-gnu -p simple-compiler-backfill
+          ls -l target/aarch64-unknown-linux-gnu/bootstrap/libsimple_compiler_backfill.a
       - name: Cross-compile simple binary (${{ matrix.variant }}) and backend dynlibs
         timeout-minutes: 300
         env:
@@ -586,6 +625,9 @@ jobs:
             set -- "$@" --skip-dynlibs
           fi
           case "$PLATFORM" in
+            linux-aarch64)
+              set -- "$@" --runtime-path src/compiler_rust/target/aarch64-unknown-linux-gnu/bootstrap
+              ;;
             windows-*)
               set -- "$@" --llvm-mingw /tmp/toolchains/llvm-mingw
               ;;
