@@ -3,10 +3,13 @@
 
 use std.spec.*
 use std.io_runtime.{file_read}
+use std.common.crypto.sha256.{sha256_text}
 use app.io.env_ops.{env_get, env_set}
 use compiler.common.driver_compile_options.{driver_core_compile_options_default}
 use compiler.common.driver_compile_result.{CompileResult}
 use compiler.common.driver_core_modes.{CompileMode, OutputFormat}
+use compiler.driver.driver_admitted_epoch.{driver_admitted_epoch_begin_v1, driver_admitted_epoch_end_v1}
+use compiler.driver.driver_build.native_full_inventory_sources.{NativeFullInventorySourcesV1}
 use compiler.driver.driver_admitted_interpret.{
     driver_admitted_epoch_interpret_frozen_v1,
     driver_admitted_epoch_env_guard_v1
@@ -98,6 +101,51 @@ describe "test_runner_new interpret-only closure trim":
                 expect(msg).to_contain("vhdl")
             case _:
                 fail("compile_interpret_only_v1 must reject non-interpreter backend")
+
+        val scv_names = [
+            "SIMPLE_SCV_SNAPSHOT_ROOT", "SIMPLE_SCV_INVENTORY_DIGEST",
+            "SIMPLE_SCV_REVISION_ID", "SIMPLE_SCV_COMMIT_ID", "SIMPLE_SCV_TREE_ID",
+            "SIMPLE_SCV_SOURCE_INVENTORY_DIGEST", "SIMPLE_SCV_INVENTORY_GENERATION",
+            "SIMPLE_SCV_RECEIPT_DIGEST"
+        ]
+        var scv_saved: [text] = []
+        for name in scv_names:
+            scv_saved = scv_saved.push(env_get(name) ?? "")
+        val root = "/tmp/closure-trim-gc-off-root"
+        val identity = "main.spl"
+        val code = "fn main() -> i64: 0\n"
+        val src_digest = sha256_text(code)
+        val snap_digest = sha256_text("snap")
+        val inv_digest = sha256_text("inv")
+        val rec_digest = sha256_text("rec")
+        expect(env_set("SIMPLE_SCV_SNAPSHOT_ROOT", root)).to_equal(true)
+        expect(env_set("SIMPLE_SCV_INVENTORY_DIGEST", snap_digest)).to_equal(true)
+        expect(env_set("SIMPLE_SCV_REVISION_ID", "trim-gc-off")).to_equal(true)
+        expect(env_set("SIMPLE_SCV_COMMIT_ID", "1111111111111111111111111111111111111111")).to_equal(true)
+        expect(env_set("SIMPLE_SCV_TREE_ID", "2222222222222222222222222222222222222222")).to_equal(true)
+        expect(env_set("SIMPLE_SCV_SOURCE_INVENTORY_DIGEST", inv_digest)).to_equal(true)
+        expect(env_set("SIMPLE_SCV_INVENTORY_GENERATION", "0")).to_equal(true)
+        expect(env_set("SIMPLE_SCV_RECEIPT_DIGEST", rec_digest)).to_equal(true)
+        val rows = NativeFullInventorySourcesV1(
+            source_paths: [root + "/" + identity],
+            source_identities: [identity],
+            source_digests: [src_digest],
+            source_byte_counts: [code.byte_len()],
+            source_count: 1,
+            snapshot_inventory_digest: snap_digest,
+            source_inventory_digest: inv_digest,
+            scv_receipt_digest: rec_digest
+        )
+        val owner = driver_admitted_epoch_begin_v1(rows).unwrap()
+        var gc_opts = driver_core_compile_options_default()
+        gc_opts.mode = CompileMode.Interpret
+        gc_opts.cli_mode_text = "interpret"
+        gc_opts.gc_off = true
+        val gc_res = driver_admitted_epoch_interpret_frozen_v1(owner, identity, gc_opts, code)
+        expect(gc_res.unwrap_err()).to_equal("admitted-epoch-interpreter-gc-override-unsupported")
+        expect(driver_admitted_epoch_end_v1(owner).is_ok()).to_equal(true)
+        for idx in 0..scv_names.len():
+            expect(env_set(scv_names[idx], scv_saved[idx])).to_equal(true)
 
     it "rejects bootstrap and shard env overrides in the shared env guard":
         val saved = env_get("SIMPLE_BOOTSTRAP_DIRECT_IR") ?? ""
