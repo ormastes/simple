@@ -43,3 +43,32 @@ pub fn env_get_opt(key: text) -> text?:
 
 export env_get, env_get_opt, time_now_unix_micros, thread_sleep, time_now_monotonic_ms, hash_text
 export rt_env_get, rt_time_now_unix_micros, rt_thread_sleep, rt_hash_text, rt_time_now_monotonic_ms
+
+# rt_terminal_get_size returns a registered RUNTIME tuple (an array-headed
+# heap object holding tagged ints), not the inline two-word block native code
+# reads for a typed `(i64, i64)`: native `size[0]`/`size[1]` read its header
+# words, kind|flags<<8 = 258 and len = 2, so every native TUI saw a 258x2
+# terminal. The interpreter hands over a real tuple. rt_tuple_get reads the
+# real slot in both lanes; when it differs from the language read, the value
+# is a runtime tuple and its tagged slots are decoded.
+# ponytail: stdlib-side decode; upgrade path is listing rt_terminal_get_size in
+# runtime_tuple_result_facade (text_extern_abi.spl) + redeploy, see
+# doc/08_tracking/bug/native_extern_runtime_tuple_result_reads_header_words_2026-12-15.md
+extern fn rt_terminal_get_size() -> (i64, i64)
+extern fn rt_tuple_len(pair: (i64, i64)) -> i64
+extern fn rt_tuple_get(pair: (i64, i64), index: i64) -> i64
+extern fn rt_value_unbox_int(value: i64) -> i64
+
+fn terminal_size_raw() -> (i64, i64):
+    """Raw (cols, rows) from the runtime, decoded; 0 or negative when unavailable."""
+    val size = rt_terminal_get_size()
+    var cols = size[0]
+    var rows = size[1]
+    if rt_tuple_len(size) == 2:
+        val col_word = rt_tuple_get(size, 0)
+        val row_word = rt_tuple_get(size, 1)
+        if col_word != cols or row_word != rows:
+            cols = rt_value_unbox_int(col_word)
+            rows = rt_value_unbox_int(row_word)
+    (cols, rows)
+export terminal_size_raw
