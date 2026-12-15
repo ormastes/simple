@@ -34,6 +34,7 @@ use compiler.mir.mir_instruction_support.{MirBinOp, MirCallOrigin, MirOperand, M
 use compiler.mir.mir_lowering_types.{MirLowering}
 use compiler.mir._MirLowering.provider_metadata.{mir_class_identity_raw}
 use compiler.mir.mir_aop_injection.{aop_advices_requested}
+use std.io_runtime.{env_get_opt}
 use compiler.mir.array_move.mir_array_move.{am_call_name_intercepted}
 use compiler.backend.gpu_intrinsics.{is_gpu_intrinsic}
 use compiler.hir.function_cold_attrs_v1.{cold_has_vhdl_metadata_v1, cold_has_export_attr_v1, cold_has_driver_manifest_attr_v1}
@@ -1771,6 +1772,47 @@ impl MirLowering:
                 types.len()
             case _: 0
 
+    fn rsf_fresh_tuple_literal_arity_v1(fn_def: HirFunction) -> i64:
+        """Arity when every result of `fn_def` is a tuple literal of its declared
+        tuple return type (element types unrestricted), else 0."""
+        match fn_def.return_type.kind:
+            case HirTypeKind.Tuple(types):
+                if types.len() == 0 or not self.rsf_def_shape_eligible_v1(fn_def):
+                    return 0
+                val leaves = rsf_collect_return_leaves_v1(fn_def.body) ?? []
+                if leaves.len() == 0:
+                    return 0
+                for leaf in leaves:
+                    match leaf.kind:
+                        case HirExprKind.TupleLit(elements):
+                            if elements.len() != types.len():
+                                return 0
+                        case _: return 0
+                types.len()
+            case _: 0
+
+    me compute_fresh_rc_tuple_returns_v1(fn_values: [HirFunction]):
+        """Stage 3 native RC: link names whose every result is a fresh tuple
+        literal. A link defined twice with different arities is dropped."""
+        var bad: Dict<text, bool> = {}
+        var found: Dict<text, i64> = {}
+        var fi = 0
+        while fi < fn_values.len():
+            val fn_opt: HirFunction? = fn_values[fi]
+            fi = fi + 1
+            if val fn_def = fn_opt:
+                val link_name = self.provider_callable_symbol_name(fn_def.symbol, fn_def.name)
+                var arity = 0
+                if rsf_name_eligible_v1(fn_def.name) and not self.global_symbol_ids.contains(fn_def.symbol.id):
+                    arity = self.rsf_fresh_tuple_literal_arity_v1(fn_def)
+                if arity == 0 or (found.has(link_name) and found[link_name] != arity):
+                    bad[link_name] = true
+                else:
+                    found[link_name] = arity
+        for link_name in found.keys():
+            if not bad.has(link_name):
+                self.fresh_rc_tuple_returns[link_name] = found[link_name]
+
     fn rsf_leaves_fresh_struct_v1(fn_def: HirFunction, leaves: [HirExpr], ret_layout: text) -> bool:
         """Every leaf is a fresh ctor, a single-bound fresh local, or a param keeping its entry copy,
         and none of those locals/params is mentioned outside the leaves."""
@@ -1818,6 +1860,7 @@ impl MirLowering:
         self.fresh_array_returns = {}
         self.fresh_struct_returns = {}
         self.fresh_scalar_tuple_returns = {}
+        self.fresh_rc_tuple_returns = {}
         self.generic_spec_fresh_ok = false
         self.fresh_inner_fields = {}
         self.fresh_wrapped_returns = {}
@@ -1883,6 +1926,8 @@ impl MirLowering:
                 else:
                     self.fresh_struct_returns[link_name] = candidate_layouts[link_name]
         self.generic_spec_fresh_ok = true
+        if (env_get_opt("SIMPLE_NATIVE_TEXT_RC") ?? "") == "3":
+            self.compute_fresh_rc_tuple_returns_v1(fn_values)
         self.compute_fresh_inner_fields_v1(module)
         self.compute_fresh_wrapped_returns_v1(module)
         self.compute_fresh_wrapped_inner_v1(module)
