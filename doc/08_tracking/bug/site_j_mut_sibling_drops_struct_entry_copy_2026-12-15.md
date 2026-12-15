@@ -3,7 +3,7 @@
 **Severity:** P1 (silent value-semantics hole, native/self-hosted lane)
 **Status:** open (reproduced; not fixed in this lane)
 **Found by:** Fable perf/mem audit follow-up, 2026-12-15
-**Spec (red):** `test/01_unit/compiler/50.mir/struct_param_mut_sibling_entry_copy_spec.spl`
+**Spec:** `test/01_unit/compiler/50.mir/struct_param_mut_sibling_entry_copy_spec.spl` (expected red; UNEXECUTED -- its Stage 2 `run` was OOM-killed at the 6 GB cap in `phase=hir` after ~10 min, see interpreter_copyout_specs_near_6gb_2026-12-15)
 **Introduced:** `09760f3f95f` (2026-12-02, "perf(mir): free returned structs ... (port #13447)")
 
 ## Defect
@@ -103,3 +103,17 @@ This adds an entry copy (and its site-J free) to plain struct params of every
 `me`/`mut`/async function, so it needs the per-call alloc/RSS A/B the
 three-axis rule requires, and a check that `me` receivers (`is_me_receiver`)
 stay uncopied. The returned-struct free proof follows automatically.
+
+## Evidence limits
+
+- The "expect" values come from the documented value semantics
+  (`structs_spec.spl`: structs are copied by default) and the seed's
+  `site_j_keeps_entry_copy`; no seed native-build of the repro was run.
+- Case 2 (`stash`) is the clean evidence: distinct caller variables, the
+  only difference from the correct control is the `mut` sibling. Case 4
+  passes one struct as both the plain and the `mut` argument, which may
+  itself be an exclusivity violation, so it is secondary.
+- The MIR spec counts `structcopy_present*` blocks (same probe as
+  `struct_param_read_only_leaf_elision_spec.spl`); it was not executed (see
+  the header). A `me`-method example (escaping plain struct param pushed into
+  a `self` field) is not pinned yet.

@@ -1,4 +1,4 @@
-# interpreter_copyout_specs_near_6gb_2026-12-15 — two interpreter specs run at 5.75-5.84 GB on release control
+# interpreter_copyout_specs_near_6gb_2026-12-15 — two interpreter specs run at 5.75-5.84 GB on self-hosted Stage 2
 
 **Severity:** P2 (near-miss under the owner's "> 6 GB build RSS is a bug" rule, 2026-12-07)
 **Status:** open
@@ -24,6 +24,11 @@ unbound extern function: rt_dict_contains (no runtime binding) at :12:8
 ```
 
 so they never reach an example. Once that extern is bound, the examples
+
+Same class, 2026-12-15: `test/01_unit/compiler/50.mir/struct_param_mut_sibling_entry_copy_spec.spl`
+(imports frontend + HIR + MIR lowering) run with `stage2_relctl_7a44eb2 run` under
+`systemd-run --user --scope -p MemoryMax=6G` was OOM-killed in `phase=hir` after
+~10 min (3.7 GB at 123/580 modules) -- the class already crosses the cap.
 themselves will run on top of a ~5.8 GB base, likely crossing 6 GB.
 
 ## Why it matters
