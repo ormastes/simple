@@ -2028,9 +2028,17 @@ pub(crate) fn compute_struct_return_releases(
                         continue;
                     }
                     let mut lends = Vec::new();
+                    let mut wrapped_subject_reads = HashSet::new();
                     let ex = EscapeExempt {
                         exprs: if let Some(ref privacy) = wrapped_privacy {
-                            let mut ex = wrapped_read_exempt(&func.body, l);
+                            let (mut ex, subject_reads) = wrapped_read_exempt_with_subjects(
+                                &func.body,
+                                l,
+                                local.ty,
+                                wrapped_ty_shape,
+                                same_wrapped_type,
+                            );
+                            wrapped_subject_reads = subject_reads;
                             ex.extend(privacy.assign_targets.iter().copied());
                             ex
                         } else if literal_fields.is_some() || bind_param {
@@ -2092,7 +2100,12 @@ pub(crate) fn compute_struct_return_releases(
                             });
                         }
                         if let Some(common) = common_inner.filter(|fields| !fields.is_empty()) {
-                            if wrapped_mentions_are_scalar_reads(&func.body, l, &privacy.assign_targets) {
+                            if wrapped_mentions_are_scalar_reads(
+                                &func.body,
+                                l,
+                                &privacy.assign_targets,
+                                &wrapped_subject_reads,
+                            ) {
                                 plan.wrapped_inner_locals.insert(l, common);
                             }
                         }
@@ -2919,12 +2932,536 @@ pub(crate) fn defines_variant_test_body(functions: &[HirFunction]) -> bool {
     })
 }
 
+#[derive(Clone, Copy)]
+enum WrappedArmBody<'a> {
+    Stmts(&'a [HirStmt]),
+    Expr(&'a HirExpr),
+}
+
+struct WrappedPayloadBinding {
+    local_index: usize,
+    let_stmt: *const HirStmt,
+    is_struct_payload: bool,
+}
+
+fn field_chain_root_local(e: &HirExpr) -> Option<usize> {
+    let HirExprKind::FieldAccess { receiver, .. } = &e.kind else {
+        return None;
+    };
+    let mut base: &HirExpr = receiver;
+    while let HirExprKind::FieldAccess { receiver, .. } = &base.kind {
+        base = receiver;
+    }
+    match base.kind {
+        HirExprKind::Local(i) => Some(i),
+        _ => None,
+    }
+}
+
+fn collect_scalar_field_casts(body: WrappedArmBody<'_>, p: usize, out: &mut HashSet<*const HirExpr>) {
+    fn walk(e: &HirExpr, p: usize, out: &mut HashSet<*const HirExpr>, recurse_blocks: bool) {
+        if let HirExprKind::Cast { expr, .. } = &e.kind {
+            if is_primitive_scalar(expr.ty) && is_primitive_scalar(e.ty) && field_chain_root_local(expr) == Some(p) {
+                out.insert(e as *const HirExpr);
+            }
+        }
+        match &e.kind {
+            HirExprKind::Lambda { .. }
+            | HirExprKind::GeneratorCreate { .. }
+            | HirExprKind::FutureCreate { .. }
+            | HirExprKind::ActorSpawn { .. } => return,
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } if recurse_blocks => {
+                visit_lists(stmts, &mut |list| {
+                    for s in list {
+                        for se in stmt_direct_exprs(s) {
+                            walk(se, p, out, false);
+                        }
+                    }
+                });
+                return;
+            }
+            _ => {}
+        }
+        let mut children = Vec::new();
+        expr_children(e, &mut children);
+        for c in children {
+            walk(c, p, out, recurse_blocks);
+        }
+    }
+    match body {
+        WrappedArmBody::Stmts(stmts) => {
+            visit_exprs(stmts, &mut |e| walk(e, p, out, false));
+        }
+        WrappedArmBody::Expr(expr) => walk(expr, p, out, true),
+    }
+}
+
+fn stmts_safe_from_outer_reassign(
+    stmts: &[HirStmt],
+    outer_local: usize,
+    payload_local: usize,
+    in_loop: bool,
+) -> bool {
+    for (idx, stmt) in stmts.iter().enumerate() {
+        if !super::array_move::stmts_assign_local(&stmts[idx..=idx], outer_local) {
+            continue;
+        }
+        if in_loop {
+            return false;
+        }
+        if stmts[idx + 1..]
+            .iter()
+            .any(|s| count_mentions_stmt(s, payload_local) > 0)
+        {
+            return false;
+        }
+        match stmt {
+            HirStmt::Assign { target, value }
+                if matches!(target.kind, HirExprKind::Local(i) if i == outer_local) =>
+            {
+                if super::array_move::expr_assigns_local(value, outer_local) {
+                    return false;
+                }
+            }
+            HirStmt::If {
+                condition,
+                then_block,
+                else_block,
+                ..
+            } => {
+                if super::array_move::expr_assigns_local(condition, outer_local) {
+                    return false;
+                }
+                if !stmts_safe_from_outer_reassign(then_block, outer_local, payload_local, false) {
+                    return false;
+                }
+                if let Some(eb) = else_block {
+                    if !stmts_safe_from_outer_reassign(eb, outer_local, payload_local, false) {
+                        return false;
+                    }
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn expr_safe_from_outer_reassign(expr: &HirExpr, outer_local: usize, payload_local: usize) -> bool {
+    match &expr.kind {
+        HirExprKind::Block(stmts) => stmts_safe_from_outer_reassign(stmts, outer_local, payload_local, false),
+        _ => !super::array_move::expr_assigns_local(expr, outer_local),
+    }
+}
+
+fn validate_wrapped_binding_init(
+    init: &HirExpr,
+    subj: usize,
+    bind_ty: TypeId,
+    local_ty: TypeId,
+    shape: WrappedStruct,
+    same_wrapped_type: &dyn Fn(TypeId, TypeId) -> bool,
+) -> Option<(usize, bool)> {
+    if bind_ty == shape.payload && init.ty == shape.payload {
+        if shape.is_option {
+            let is_unwrap_or_self = matches!(
+                &init.kind,
+                HirExprKind::BuiltinCall { name, args }
+                    if name == "rt_unwrap_or_self"
+                        && args.len() == 1
+                        && same_wrapped_type(local_ty, args[0].ty)
+                        && matches!(args[0].kind, HirExprKind::Local(i) if i == subj)
+            );
+            if is_unwrap_or_self || is_local_builtin(init, "rt_enum_payload", subj) {
+                return Some((1, true));
+            }
+            if is_dual_option_extract(init, subj, shape.payload, &|t| same_wrapped_type(local_ty, t)) {
+                return Some((3, true));
+            }
+            return None;
+        }
+        if is_local_builtin(init, "rt_enum_payload", subj) {
+            return Some((1, true));
+        }
+        return None;
+    }
+    if !shape.is_option
+        && bind_ty == init.ty
+        && is_local_builtin(init, "rt_enum_payload", subj)
+        && (is_primitive_scalar(bind_ty) || (shape.err_gated && bind_ty == TypeId::STRING))
+    {
+        return Some((1, false));
+    }
+    None
+}
+
+fn split_wrapped_leading_bindings(
+    stmts: &[HirStmt],
+    subj: usize,
+    outer_local: usize,
+    local_ty: TypeId,
+    shape: WrappedStruct,
+    same_wrapped_type: &dyn Fn(TypeId, TypeId) -> bool,
+) -> Option<(usize, Vec<WrappedPayloadBinding>)> {
+    let mut consumed = 0usize;
+    let mut bindings = Vec::new();
+    let mut idx = 0usize;
+    while idx < stmts.len() {
+        if let HirStmt::Let {
+            local_index,
+            ty,
+            value: Some(init),
+        } = &stmts[idx]
+        {
+            if count_expr_mentions(init, subj) > 0 {
+                if *local_index == subj
+                    || *local_index == outer_local
+                    || count_expr_mentions(init, *local_index) > 0
+                {
+                    return None;
+                }
+                let (c, is_struct_payload) =
+                    validate_wrapped_binding_init(init, subj, *ty, local_ty, shape, same_wrapped_type)?;
+                consumed += c;
+                bindings.push(WrappedPayloadBinding {
+                    local_index: *local_index,
+                    let_stmt: &stmts[idx] as *const HirStmt,
+                    is_struct_payload,
+                });
+                idx += 1;
+                continue;
+            }
+        }
+        break;
+    }
+    for stmt in &stmts[idx..] {
+        if count_mentions_stmt(stmt, subj) > 0 {
+            return None;
+        }
+    }
+    Some((consumed, bindings))
+}
+
+fn validate_wrapped_payload_binding(
+    func_body: &[HirStmt],
+    guard_stmts: Option<&[HirStmt]>,
+    then_arm: WrappedArmBody<'_>,
+    outer_local: usize,
+    b: &WrappedPayloadBinding,
+) -> bool {
+    let p = b.local_index;
+    let total_p: usize = func_body.iter().map(|s| count_mentions_stmt(s, p)).sum();
+    let guard_p: usize = guard_stmts.map_or(0, |gs| gs.iter().map(|s| count_mentions_stmt(s, p)).sum());
+    let then_p: usize = match then_arm {
+        WrappedArmBody::Stmts(ts) => ts.iter().map(|s| count_mentions_stmt(s, p)).sum(),
+        WrappedArmBody::Expr(te) => count_expr_mentions(te, p),
+    };
+    if total_p != guard_p + then_p {
+        return false;
+    }
+    let mut cast_exempt = HashSet::new();
+    if let Some(gs) = guard_stmts {
+        collect_scalar_field_casts(WrappedArmBody::Stmts(gs), p, &mut cast_exempt);
+        let guard_ex = EscapeExempt {
+            exprs: cast_exempt.clone(),
+            let_stmt: Some(b.let_stmt),
+        };
+        if local_escapes_except(gs, p, &guard_ex)
+            || super::array_move::stmts_assign_local(gs, p)
+            || !mentions_are_scalar_field_reads(gs, p)
+        {
+            return false;
+        }
+    }
+    collect_scalar_field_casts(then_arm, p, &mut cast_exempt);
+    let then_ex = EscapeExempt {
+        exprs: cast_exempt,
+        let_stmt: guard_stmts.is_none().then_some(b.let_stmt),
+    };
+    match then_arm {
+        WrappedArmBody::Stmts(ts) => {
+            !local_escapes_except(ts, p, &then_ex)
+                && !super::array_move::stmts_assign_local(ts, p)
+                && mentions_are_scalar_field_reads(ts, p)
+                && stmts_safe_from_outer_reassign(ts, outer_local, p, false)
+        }
+        WrappedArmBody::Expr(te) => {
+            !super::array_move::expr_escapes_except(te, p, &then_ex)
+                && !super::array_move::expr_assigns_local(te, p)
+                && expr_mentions_scalar_except(te, p, &HashSet::new(), true)
+                && expr_safe_from_outer_reassign(te, outer_local, p)
+        }
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn validate_wrapped_arm_condition<'a>(
+    cond: &'a HirExpr,
+    subj: usize,
+    outer_local: usize,
+    local_ty: TypeId,
+    shape: WrappedStruct,
+    same_wrapped_type: &dyn Fn(TypeId, TypeId) -> bool,
+) -> Option<(usize, Option<(&'a [HirStmt], Vec<WrappedPayloadBinding>)>)> {
+    if let HirExprKind::If {
+        condition: inner_cond,
+        then_branch,
+        else_branch: Some(else_b),
+    } = &cond.kind
+    {
+        if matches!(else_b.kind, HirExprKind::Bool(false)) {
+            if let HirExprKind::Block(guard_stmts) = &then_branch.kind {
+                let mut consumed = validate_subject_condition_only(inner_cond, subj, outer_local, false, &|_| false)?;
+                if super::array_move::stmts_assign_local(guard_stmts, outer_local) {
+                    return None;
+                }
+                let (bind_consumed, bindings) = split_wrapped_leading_bindings(
+                    guard_stmts,
+                    subj,
+                    outer_local,
+                    local_ty,
+                    shape,
+                    same_wrapped_type,
+                )?;
+                consumed += bind_consumed;
+                return Some((consumed, Some((guard_stmts, bindings))));
+            }
+        }
+    }
+    let consumed = validate_subject_condition_only(cond, subj, outer_local, false, &|_| false)?;
+    Some((consumed, None))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_wrapped_if_arm(
+    body: &[HirStmt],
+    condition: &HirExpr,
+    then_arm: WrappedArmBody<'_>,
+    subj: usize,
+    outer_local: usize,
+    local_ty: TypeId,
+    shape: WrappedStruct,
+    same_wrapped_type: &dyn Fn(TypeId, TypeId) -> bool,
+) -> Option<usize> {
+    let (mut consumed, guard) =
+        validate_wrapped_arm_condition(condition, subj, outer_local, local_ty, shape, same_wrapped_type)?;
+    let (guard_stmts, mut all_bindings) = match guard {
+        Some((gs, bs)) => (Some(gs), bs),
+        None => (None, Vec::new()),
+    };
+    let unwrapped_then = match then_arm {
+        WrappedArmBody::Expr(HirExpr {
+            kind: HirExprKind::Block(stmts),
+            ..
+        }) => WrappedArmBody::Stmts(stmts),
+        other => other,
+    };
+    match unwrapped_then {
+        WrappedArmBody::Stmts(ts) => {
+            let (c, bs) =
+                split_wrapped_leading_bindings(ts, subj, outer_local, local_ty, shape, same_wrapped_type)?;
+            consumed += c;
+            all_bindings.extend(bs);
+        }
+        WrappedArmBody::Expr(te) => {
+            if count_expr_mentions(te, subj) != 0 {
+                return None;
+            }
+        }
+    }
+    for b in &all_bindings {
+        if b.is_struct_payload
+            && !validate_wrapped_payload_binding(body, guard_stmts, unwrapped_then, outer_local, b)
+        {
+            return None;
+        }
+    }
+    Some(consumed)
+}
+
+fn validate_wrapped_if_expr(
+    body: &[HirStmt],
+    if_expr: &HirExpr,
+    subj: usize,
+    outer_local: usize,
+    local_ty: TypeId,
+    shape: WrappedStruct,
+    same_wrapped_type: &dyn Fn(TypeId, TypeId) -> bool,
+) -> Option<usize> {
+    let HirExprKind::If {
+        condition,
+        then_branch,
+        else_branch,
+    } = &if_expr.kind
+    else {
+        return None;
+    };
+    let mut consumed = validate_wrapped_if_arm(
+        body,
+        condition,
+        WrappedArmBody::Expr(then_branch),
+        subj,
+        outer_local,
+        local_ty,
+        shape,
+        same_wrapped_type,
+    )?;
+    consumed += match else_branch.as_deref() {
+        Some(eb @ HirExpr { kind: HirExprKind::If { .. }, .. }) => {
+            validate_wrapped_if_expr(body, eb, subj, outer_local, local_ty, shape, same_wrapped_type)?
+        }
+        Some(eb) if count_expr_mentions(eb, subj) == 0 => 0,
+        Some(_) => return None,
+        None => 0,
+    };
+    Some(consumed)
+}
+
+fn validate_wrapped_if_stmt(
+    body: &[HirStmt],
+    if_stmt: &HirStmt,
+    subj: usize,
+    outer_local: usize,
+    local_ty: TypeId,
+    shape: WrappedStruct,
+    same_wrapped_type: &dyn Fn(TypeId, TypeId) -> bool,
+) -> Option<usize> {
+    let HirStmt::If {
+        condition,
+        then_block,
+        else_block,
+        ..
+    } = if_stmt
+    else {
+        return None;
+    };
+    let mut consumed = validate_wrapped_if_arm(
+        body,
+        condition,
+        WrappedArmBody::Stmts(then_block),
+        subj,
+        outer_local,
+        local_ty,
+        shape,
+        same_wrapped_type,
+    )?;
+    consumed += match else_block.as_deref() {
+        Some([next_if @ HirStmt::If { .. }]) => {
+            validate_wrapped_if_stmt(body, next_if, subj, outer_local, local_ty, shape, same_wrapped_type)?
+        }
+        Some(eb) if eb.iter().all(|s| count_mentions_stmt(s, subj) == 0) => 0,
+        Some(_) => return None,
+        None => 0,
+    };
+    Some(consumed)
+}
+
+fn wrapped_subject_reads(
+    body: &[HirStmt],
+    l: usize,
+    local_ty: TypeId,
+    shape: WrappedStruct,
+    same_wrapped_type: &dyn Fn(TypeId, TypeId) -> bool,
+) -> HashSet<*const HirExpr> {
+    let mut out = HashSet::new();
+    visit_exprs(body, &mut |expr| match &expr.kind {
+        HirExprKind::Block(stmts) if stmts.len() == 2 => {
+            let (
+                HirStmt::Let {
+                    local_index: subj,
+                    ty: subj_ty,
+                    value: Some(init),
+                },
+                HirStmt::Expr(if_expr),
+            ) = (&stmts[0], &stmts[1])
+            else {
+                return;
+            };
+            if *subj == l
+                || !matches!(init.kind, HirExprKind::Local(i) if i == l)
+                || !same_wrapped_type(local_ty, *subj_ty)
+                || !same_wrapped_type(local_ty, init.ty)
+            {
+                return;
+            }
+            if let Some(consumed) =
+                validate_wrapped_if_expr(body, if_expr, *subj, l, local_ty, shape, same_wrapped_type)
+            {
+                let total_subj: usize = body.iter().map(|s| count_mentions_stmt(s, *subj)).sum();
+                if total_subj == consumed + 1 {
+                    out.insert(init as *const HirExpr);
+                }
+            }
+        }
+        HirExprKind::LetIn {
+            local_idx: subj,
+            value: init,
+            body: if_expr,
+        } => {
+            if *subj == l
+                || !matches!(init.kind, HirExprKind::Local(i) if i == l)
+                || !same_wrapped_type(local_ty, init.ty)
+            {
+                return;
+            }
+            if let Some(consumed) =
+                validate_wrapped_if_expr(body, if_expr, *subj, l, local_ty, shape, same_wrapped_type)
+            {
+                let total_subj: usize = body.iter().map(|s| count_mentions_stmt(s, *subj)).sum();
+                if total_subj == consumed + 1 {
+                    out.insert(&**init as *const HirExpr);
+                }
+            }
+        }
+        _ => {}
+    });
+    visit_lists(body, &mut |list| {
+        for idx in 0..list.len().saturating_sub(1) {
+            let (
+                HirStmt::Let {
+                    local_index: subj,
+                    ty: subj_ty,
+                    value: Some(init),
+                },
+                if_stmt @ HirStmt::If { .. },
+            ) = (&list[idx], &list[idx + 1])
+            else {
+                continue;
+            };
+            if *subj == l
+                || !matches!(init.kind, HirExprKind::Local(i) if i == l)
+                || !same_wrapped_type(local_ty, *subj_ty)
+                || !same_wrapped_type(local_ty, init.ty)
+            {
+                continue;
+            }
+            if let Some(consumed) =
+                validate_wrapped_if_stmt(body, if_stmt, *subj, l, local_ty, shape, same_wrapped_type)
+            {
+                let total_subj: usize = body.iter().map(|s| count_mentions_stmt(s, *subj)).sum();
+                if total_subj == consumed + 1 {
+                    out.insert(init as *const HirExpr);
+                }
+            }
+        }
+    });
+    out
+}
+
 /// Mentions of the wrapped local `l` that neither keep the wrapper nor hand
 /// out its payload block: the argument of a variant test, the argument of a
-/// `.unwrap()` (`rt_unwrap_or_trap`) that is the root of a field chain, and a
-/// cast of such a field chain (a field VALUE, never the block's address).
+/// `.unwrap()` (`rt_unwrap_or_trap`) that is the root of a field chain, a
+/// cast of such a field chain (a field VALUE, never the block's address), and
+/// validated `if val` / `while val` / `match` subject reads whose payload
+/// binding only performs safe non-escaping scalar field reads.
 /// Every other mention stays an escape for `local_escapes_except`.
-fn wrapped_read_exempt(body: &[HirStmt], l: usize) -> HashSet<*const HirExpr> {
+fn wrapped_read_exempt_with_subjects(
+    body: &[HirStmt],
+    l: usize,
+    local_ty: TypeId,
+    shape: Option<WrappedStruct>,
+    same_wrapped_type: &dyn Fn(TypeId, TypeId) -> bool,
+) -> (HashSet<*const HirExpr>, HashSet<*const HirExpr>) {
     fn unwrap_of_local(e: &HirExpr, l: usize) -> Option<&HirExpr> {
         match &e.kind {
             HirExprKind::BuiltinCall { name, args } if name == "rt_unwrap_or_trap" && args.len() == 1 => {
@@ -2989,7 +3526,12 @@ fn wrapped_read_exempt(body: &[HirStmt], l: usize) -> HashSet<*const HirExpr> {
             }
         }
     });
-    out
+    let subject_reads = match shape {
+        Some(s) => wrapped_subject_reads(body, l, local_ty, s, same_wrapped_type),
+        None => HashSet::new(),
+    };
+    out.extend(subject_reads.iter().copied());
+    (out, subject_reads)
 }
 
 /// An inner value-struct field block freed with the block that holds it:
@@ -3347,19 +3889,26 @@ fn wrapped_local_privacy(
 
 /// Wrapped-local counterpart of [`mentions_are_scalar_field_reads`]: every
 /// mention of `l` is a variant test argument, an admitted reassignment target,
-/// or the root of a `l.unwrap().f1...fn` chain ending in a primitive scalar,
-/// so no mention hands out the payload's inner block.
+/// a validated `if val`/`while val`/`match` subject read, or the root of a
+/// `l.unwrap().f1...fn` chain ending in a primitive scalar, so no mention hands
+/// out the payload's inner block.
 pub(super) fn wrapped_mentions_are_scalar_reads(
     body: &[HirStmt],
     l: usize,
     assign_targets: &HashSet<*const HirExpr>,
+    subject_reads: &HashSet<*const HirExpr>,
 ) -> bool {
     fn is_unwrap(e: &HirExpr, l: usize) -> bool {
         matches!(&e.kind, HirExprKind::BuiltinCall { name, args }
             if name == "rt_unwrap_or_trap" && args.len() == 1 && matches!(args[0].kind, HirExprKind::Local(i) if i == l))
     }
-    fn ok(e: &HirExpr, l: usize, assign_targets: &HashSet<*const HirExpr>) -> bool {
-        if assign_targets.contains(&(e as *const HirExpr)) {
+    fn ok(
+        e: &HirExpr,
+        l: usize,
+        assign_targets: &HashSet<*const HirExpr>,
+        subject_reads: &HashSet<*const HirExpr>,
+    ) -> bool {
+        if assign_targets.contains(&(e as *const HirExpr)) || subject_reads.contains(&(e as *const HirExpr)) {
             return true;
         }
         match &e.kind {
@@ -3367,7 +3916,7 @@ pub(super) fn wrapped_mentions_are_scalar_reads(
                 if VARIANT_TESTS.contains(&name.as_str())
                     && matches!(args.first().map(|a| &a.kind), Some(HirExprKind::Local(i)) if *i == l) =>
             {
-                args[1..].iter().all(|c| ok(c, l, assign_targets))
+                args[1..].iter().all(|c| ok(c, l, assign_targets, subject_reads))
             }
             HirExprKind::MethodCall {
                 receiver, method, args, ..
@@ -3387,14 +3936,18 @@ pub(super) fn wrapped_mentions_are_scalar_reads(
                 } else {
                     let mut children = Vec::new();
                     expr_children(e, &mut children);
-                    children.into_iter().all(|c| ok(c, l, assign_targets))
+                    children
+                        .into_iter()
+                        .all(|c| ok(c, l, assign_targets, subject_reads))
                 }
             }
             HirExprKind::Local(i) if *i == l => false,
             _ => {
                 let mut children = Vec::new();
                 expr_children(e, &mut children);
-                children.into_iter().all(|c| ok(c, l, assign_targets))
+                children
+                    .into_iter()
+                    .all(|c| ok(c, l, assign_targets, subject_reads))
             }
         }
     }
@@ -3402,7 +3955,7 @@ pub(super) fn wrapped_mentions_are_scalar_reads(
     visit_lists(body, &mut |list| {
         for stmt in list {
             for e in stmt_direct_exprs(stmt) {
-                all &= ok(e, l, assign_targets);
+                all &= ok(e, l, assign_targets, subject_reads);
             }
         }
     });
@@ -3418,35 +3971,39 @@ pub(super) fn mentions_are_scalar_field_reads(body: &[HirStmt], l: usize) -> boo
     mentions_scalar_except(body, l, &HashSet::new())
 }
 
+fn expr_mentions_scalar_except(
+    e: &HirExpr,
+    l: usize,
+    exempt: &HashSet<*const HirExpr>,
+    recurse_blocks: bool,
+) -> bool {
+    if exempt.contains(&(e as *const HirExpr)) {
+        return true;
+    }
+    match &e.kind {
+        HirExprKind::FieldAccess { .. } if field_chain_root_local(e) == Some(l) => is_primitive_scalar(e.ty),
+        HirExprKind::Local(i) if *i == l => false,
+        HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } if recurse_blocks => {
+            mentions_scalar_except(stmts, l, exempt)
+        }
+        _ => {
+            let mut children = Vec::new();
+            expr_children(e, &mut children);
+            children
+                .into_iter()
+                .all(|c| expr_mentions_scalar_except(c, l, exempt, recurse_blocks))
+        }
+    }
+}
+
 /// [`mentions_are_scalar_field_reads`] with the expressions in `exempt`
 /// (the result leaves handing the block out) not counted as mentions.
 pub(super) fn mentions_scalar_except(body: &[HirStmt], l: usize, exempt: &HashSet<*const HirExpr>) -> bool {
-    fn root_is(e: &HirExpr, l: usize) -> bool {
-        let mut base = e;
-        while let HirExprKind::FieldAccess { receiver, .. } = &base.kind {
-            base = receiver;
-        }
-        matches!(base.kind, HirExprKind::Local(i) if i == l)
-    }
-    fn ok(e: &HirExpr, l: usize, exempt: &HashSet<*const HirExpr>) -> bool {
-        if exempt.contains(&(e as *const HirExpr)) {
-            return true;
-        }
-        match &e.kind {
-            HirExprKind::FieldAccess { .. } if root_is(e, l) => is_primitive_scalar(e.ty),
-            HirExprKind::Local(i) if *i == l => false,
-            _ => {
-                let mut children = Vec::new();
-                expr_children(e, &mut children);
-                children.into_iter().all(|c| ok(c, l, exempt))
-            }
-        }
-    }
     let mut all = true;
     visit_lists(body, &mut |list| {
         for stmt in list {
             for e in stmt_direct_exprs(stmt) {
-                all &= ok(e, l, exempt);
+                all &= expr_mentions_scalar_except(e, l, exempt, false);
             }
         }
     });

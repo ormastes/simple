@@ -1882,7 +1882,7 @@ impl<'a> MirLowerer<'a> {
     }
 
     pub(super) fn wrapped_value_struct(&self, ty: TypeId) -> Option<super::returned_struct_free::WrappedStruct> {
-        if self.variant_tests_shadowed {
+        if self.variant_tests_shadowed || self.option_payload_helpers_shadowed {
             return None;
         }
         let registry = self.type_registry?;
@@ -4174,6 +4174,7 @@ impl<'a> MirLowerer<'a> {
                     | "rt_enum_payload"
                     | "rt_enum_id"
                     | "rt_option_release_local"
+                    | "rt_enum_release_fresh"
                     | "rt_float_option_release_word"
                     | "rt_object_unscoped"
                     | "rt_object_release_ok"
@@ -4224,7 +4225,7 @@ impl<'a> MirLowerer<'a> {
                 &|def, i| this.site_j_keeps_entry_copy(def, i),
                 !this.array_push_returns_header,
             );
-            let (fresh_wrapped, fresh_wrapped_arrays) = if variant_tests_shadowed {
+            let (fresh_wrapped, fresh_wrapped_arrays) = if variant_tests_shadowed || option_payload_helpers_shadowed {
                 (HashMap::new(), HashMap::new())
             } else {
                 (
