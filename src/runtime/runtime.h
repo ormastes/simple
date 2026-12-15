@@ -2893,6 +2893,15 @@ int64_t  rt_write_u32s_strided_to_raw(int64_t ptr, int64_t capacity_bytes,
                                       int64_t source_stride, int64_t source_x,
                                       int64_t source_y, int64_t width, int64_t height);
 
+/* ===== Structured Logging (runtime_native.c) ===== */
+void     rt_log_set_global_level(int64_t level);
+int64_t  rt_log_get_global_level(void);
+void     rt_log_set_scope_level(const uint8_t* scope_ptr, uint64_t scope_len, int64_t level);
+int64_t  rt_log_get_scope_level(const uint8_t* scope_ptr, uint64_t scope_len);
+void     rt_log_clear_scope_levels(void);
+void     rt_log_emit(int64_t level, const uint8_t* scope_ptr, uint64_t scope_len,
+                     const uint8_t* msg_ptr, uint64_t msg_len);
+
 #ifdef __cplusplus
 }
 #endif
