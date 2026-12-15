@@ -204,6 +204,15 @@ impl<'a> MirLowerer<'a> {
             let reg = self.lower_expr_kind(expr)?;
             return self.copy_stored_array(reg);
         }
+        // A value-struct place stored or rebound, whose array fields the copy
+        // that stores it must give private buffers (`decide_struct`).
+        if !self.struct_array_copies.is_empty() {
+            if let Some(paths) = self.struct_array_copies.get(&key).cloned() {
+                let reg = self.lower_expr_kind(expr)?;
+                self.pending_struct_array_copies.insert(reg, paths);
+                return Ok(reg);
+            }
+        }
         if !pending && !temp && !arg_temp && !text_receiver {
             return self.lower_expr_kind(expr);
         }

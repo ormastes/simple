@@ -1471,3 +1471,73 @@ fn gap_write_through_a_returned_alias_copies() {
     let src = format!("{GAP_SRC}{}", alias_case(SHARED, "poke_px(live_of(r))"));
     assert_eq!(copies_in(&src, "f"), 1);
 }
+
+// Bug value_struct_stored_twice_shares_array_field_2026-12-15: a value-struct
+// local stored or rebound is a store of every array reachable through its
+// value-struct fields. The struct block is already copied (`AggregateCopy`);
+// the array field inside it needs its own buffer when a holder is written.
+const VW: &str = "struct V:\n    data: [i64]\n    n: i64\n\nstruct W:\n    a: V\n    b: V\n\n";
+
+fn with_vw(body: &str) -> String {
+    format!("{VW}{body}")
+}
+
+#[test]
+fn value_struct_stored_twice_with_holder_write_copies_its_array() {
+    let src = with_vw(
+        "fn f() -> i64:\n    val v = V(data: [1, 2], n: 0)\n    var w = W(a: v, b: v)\n    w.b.data[0] = 9\n    w.a.data[0]\n",
+    );
+    // Only the written slot `b` gets a private buffer.
+    assert_eq!(copies_in(&src, "f"), 1);
+}
+
+#[test]
+fn value_struct_rebound_then_written_copies_its_array() {
+    let src = with_vw(
+        "fn f() -> i64:\n    val v = V(data: [1, 2], n: 0)\n    var v2 = v\n    v2.data[0] = 9\n    v.data[0]\n",
+    );
+    assert_eq!(copies_in(&src, "f"), 1);
+}
+
+#[test]
+fn value_struct_repeated_in_array_literal_copies_each_written_slot() {
+    let src = with_vw(
+        "fn f() -> i64:\n    val v = V(data: [1, 2], n: 0)\n    var xs = [v, v]\n    xs[1].data[0] = 9\n    xs[0].data[0]\n",
+    );
+    // Index slots are not told apart, so both elements copy.
+    assert_eq!(copies_in(&src, "f"), 2);
+}
+
+#[test]
+fn value_struct_field_stores_copy_the_written_slot() {
+    let src = with_vw(
+        "fn f() -> i64:\n    val v = V(data: [1, 2], n: 0)\n    var w = W(a: V(data: [0], n: 0), b: V(data: [0], n: 0))\n    w.a = v\n    w.b = v\n    w.b.data[0] = 9\n    w.a.data[0]\n",
+    );
+    assert_eq!(copies_in(&src, "f"), 1);
+}
+
+#[test]
+fn value_struct_stored_twice_never_written_keeps_no_copy() {
+    let src = with_vw(
+        "fn f() -> i64:\n    val v = V(data: [1, 2], n: 0)\n    val w = W(a: v, b: v)\n    var u = v\n    u.n = 3\n    w.a.data[0] + w.b.data[1] + u.n\n",
+    );
+    // A scalar-field write never reaches the shared buffer.
+    assert_eq!(copies_in(&src, "f"), 0);
+}
+
+#[test]
+fn nested_value_struct_rebound_then_written_copies_the_inner_array() {
+    let src = with_vw(
+        "struct O:\n    inner: V\n    k: i64\n\nfn f() -> i64:\n    val o = O(inner: V(data: [1, 2], n: 0), k: 0)\n    var o2 = o\n    o2.inner.data[0] = 9\n    o.inner.data[0]\n",
+    );
+    assert_eq!(copies_in(&src, "f"), 1);
+}
+
+#[test]
+fn value_struct_source_written_after_its_store_copies() {
+    let src = with_vw(
+        "fn f() -> i64:\n    var v = V(data: [1, 2], n: 0)\n    val w = W(a: v, b: v)\n    v.data[0] = 9\n    w.a.data[0] + w.b.data[0]\n",
+    );
+    // Both stored copies must keep the pre-write buffer.
+    assert_eq!(copies_in(&src, "f"), 2);
+}
