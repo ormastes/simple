@@ -531,12 +531,15 @@ pub struct MirLowerer<'a> {
     /// `struct_return_releases.release_locals` whose `Let` stored the call's
     /// own result register into the slot.
     pub(super) struct_release_ready: std::collections::HashSet<usize>,
-    /// Last `If` / `Block` expressions confirmed at lowering time to produce
-    /// only fresh wrapped values (`wrapped_locals`) or fresh scalar `Option`s.
+    /// Last `If` / `Block` / `Match` (`LetIn`) expressions confirmed at lowering
+    /// time to produce only fresh wrapped values (`wrapped_locals`) or fresh
+    /// scalar `Option`s.
     pub(super) last_fresh_wrapped_if: Option<(crate::mir::VReg, TypeId)>,
     pub(super) last_fresh_wrapped_block: Option<(crate::mir::VReg, TypeId)>,
-    pub(super) last_fresh_scalar_option_if: Option<crate::mir::VReg>,
-    pub(super) last_fresh_scalar_option_block: Option<crate::mir::VReg>,
+    pub(super) last_fresh_wrapped_match: Option<(crate::mir::VReg, TypeId)>,
+    pub(super) last_fresh_scalar_option_if: Option<(crate::mir::VReg, TypeId)>,
+    pub(super) last_fresh_scalar_option_block: Option<(crate::mir::VReg, TypeId)>,
+    pub(super) last_fresh_scalar_option_match: Option<(crate::mir::VReg, TypeId)>,
     /// Addresses of each object's release-token slot. Assign real slots in
     /// end_function after lowering has discovered all lambda and block locals.
     pub(super) object_token_addresses: std::collections::BTreeMap<usize, Vec<VReg>>,
@@ -780,8 +783,10 @@ impl<'a> MirLowerer<'a> {
             struct_release_ready: std::collections::HashSet::new(),
             last_fresh_wrapped_if: None,
             last_fresh_wrapped_block: None,
+            last_fresh_wrapped_match: None,
             last_fresh_scalar_option_if: None,
             last_fresh_scalar_option_block: None,
+            last_fresh_scalar_option_match: None,
             object_token_addresses: Default::default(),
             closure_owned_results: HashMap::new(),
             trait_infos: None,
@@ -901,8 +906,10 @@ impl<'a> MirLowerer<'a> {
             struct_release_ready: std::collections::HashSet::new(),
             last_fresh_wrapped_if: None,
             last_fresh_wrapped_block: None,
+            last_fresh_wrapped_match: None,
             last_fresh_scalar_option_if: None,
             last_fresh_scalar_option_block: None,
+            last_fresh_scalar_option_match: None,
             object_token_addresses: Default::default(),
             closure_owned_results: HashMap::new(),
             trait_infos: None,
@@ -1645,6 +1652,42 @@ impl<'a> MirLowerer<'a> {
             ) => na == nb && (na == "Option" || na == "Result") && va == vb,
             _ => false,
         }
+    }
+
+    pub(super) fn scalar_option_payload(&self, ty: TypeId) -> Option<TypeId> {
+        let registry = self.type_registry?;
+        if let Some(inner) = registry.optional_inner(ty) {
+            return super::returned_struct_free::is_direct_scalar_option_payload(inner).then_some(inner);
+        }
+        if registry.get_type_name(ty)? != "Option" {
+            return None;
+        }
+        let Some(crate::hir::HirType::Enum { variants, .. }) = registry.get(ty) else {
+            return None;
+        };
+        variants
+            .iter()
+            .find(|(name, _)| name == "Some")
+            .and_then(|(_, payload)| payload.as_ref())
+            .filter(|fields| fields.len() == 1)
+            .map(|fields| fields[0])
+            .filter(|&p| super::returned_struct_free::is_direct_scalar_option_payload(p))
+    }
+
+    pub(super) fn same_scalar_option_slot_type(&self, slot_ty: TypeId, expr_ty: TypeId) -> bool {
+        if slot_ty == TypeId::ANY {
+            return expr_ty == TypeId::ANY
+                || expr_ty == TypeId::NIL
+                || self.scalar_option_payload(expr_ty).is_some();
+        }
+        let Some(slot_payload) = self.scalar_option_payload(slot_ty) else {
+            return false;
+        };
+        if expr_ty == TypeId::ANY || expr_ty == TypeId::NIL {
+            return true;
+        }
+        self.same_wrapped_type(slot_ty, expr_ty)
+            || self.scalar_option_payload(expr_ty) == Some(slot_payload)
     }
 
     pub(super) fn wrapped_value_struct(&self, ty: TypeId) -> Option<super::returned_struct_free::WrappedStruct> {
@@ -4423,8 +4466,10 @@ impl<'a> MirLowerer<'a> {
         self.struct_release_ready.clear();
         self.last_fresh_wrapped_if = None;
         self.last_fresh_wrapped_block = None;
+        self.last_fresh_wrapped_match = None;
         self.last_fresh_scalar_option_if = None;
         self.last_fresh_scalar_option_block = None;
+        self.last_fresh_scalar_option_match = None;
         self.object_token_addresses.clear();
         self.closure_owned_results.clear();
         self.struct_return_releases =
