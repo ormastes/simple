@@ -1,0 +1,41 @@
+# Field of an immutable receiver passed to a free `me` function: no diagnostic
+
+- **Severity:** P3
+- **Found:** 2026-12-15, Fable review of `work/free-me-copyback-20261215`
+- **Component:** call-site checking for `me` receivers; sites in `src/compiler/99.loader/`
+- **Status:** open
+
+## Sites
+
+| Site | Caller | Receiver argument | Callee |
+|---|---|---|---|
+| `src/compiler/99.loader/loader/object_provider.spl:182` | `fn get_exported_code(self: ObjectProvider, ...)` | `self.obj_taker` | `me objtaker_take_object` |
+| `src/compiler/99.loader/loader/object_provider.spl:203` | `fn instantiate_symbol(self: ObjectProvider, ...)` | `self.obj_taker` | `me objtaker_take_with_types` |
+| `src/compiler/99.loader/loader/module_loader.spl:782` | `ModuleLoader` method | rvalue `moduleloader_ensure_obj_taker(self)` | `me objtaker_take_with_types` |
+
+## Behaviour
+
+Since free `me` functions are `is_mutable`, the receiver is a write-back place:
+
+- self-hosted interpreter: the copy-back into `self.obj_taker` of an immutable receiver fails
+  quietly (`copyout_finish` write-back is best-effort), so **scalar** field stores made by the
+  callee are dropped; `Dict` index stores stay visible (shared storage).
+- native: the receiver binds in place (no entry copy), so every store is kept.
+
+Fable probe `p/recv.spl`: `stage2_freeme_1b42f6d` prints `a=5 b=5 hits=0 cached=true`; the
+release control raised `struct field assignment through self is not written back`.
+
+## Audit of the ObjTaker callees (2026-12-15)
+
+`src/compiler/70.backend/linker/obj_taker.spl:278-492`: the only stores through `self` are
+`self.instance_cache[...] = ...` (`:418`, `:447`) and `self.template_cache[...] = ...` (`:492`),
+both Dict index stores. `objtaker_instantiate` passes `self.port` and
+`self.compiler_ctx.handle` by value to the free fn
+`compiler_instantiation_instantiate_template_v1`; there is no `me` call on a nested field.
+So the three sites behave the same natively and interpreted today.
+
+## Decision needed
+
+Diagnose a field of an immutable receiver (and an rvalue) passed as a `me` receiver, or make
+the callers `me` (ripples to four `val provider` callers in `native_linking.spl` /
+`linker_wrapper_lib_support.spl`).

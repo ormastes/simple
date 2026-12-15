@@ -95,3 +95,22 @@ published linux-aarch64 host, has the HIR shard pool io-write abort fixed in
 which reached 22.7 GB in WSL (row above); sharded MIR workers need about 14 GB
 each plus the coordinator. Cycle A and Cycle B are parked until the build fits
 a hosted runner or a larger runner is provided.
+
+## Data point 2026-12-15: Stage 2 compiler-test matrix refused in a 10 GiB scope
+
+Lane `work/free-me-copyback-20261215` @ `1b42f6d403f`, aarch64 host (121 GiB), Stage 2
+built by `--full-bootstrap --stop-after-stage2` under `systemd-run -p MemoryMax=10G`
+(`--jobs=1`). The Stage 2 native build fit (process-tree RSS peak 1.64 GB, largest single
+process 3.99 GB, cgroup `memory.peak` 8.48 GB incl. page cache, split unmeasured), but the
+compiler-test matrix was refused before any suite ran (status=125):
+
+```
+error: tree RSS policy: whole-build phase runs in cgroup .../sub4-freeme-s2build.scope with
+memory.max 10485760 KiB, below one full-CLI build worker's floor 23068672 KiB (base 4194304 +
+worker floor 18874368) ... Raise the scope limit ... well above 32505856 KiB
+```
+
+The matrix's full-CLI build worker floor (18 GiB, measured 24-26 GiB per MIR worker) is
+far outside the 6 GB rule; no Stage 2 in this lane (release controls used
+`--defer-stage2-compiler-tests`) has ever run the matrix. Fable waived the matrix for this
+lane (decision `fable_decision_2026-12-15.md`).

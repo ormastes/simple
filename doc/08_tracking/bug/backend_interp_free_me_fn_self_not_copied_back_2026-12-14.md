@@ -134,3 +134,15 @@ rebuilt from this fix.
 - Gaps filed separately: `backend_interp_free_me_receiver_not_named_self_2026-12-15`,
   `parser_pub_me_module_level_rejected_2026-12-15`,
   `seed_toplevel_me_no_writeback_under_interpreter_2026-12-15`.
+
+## Fable CONDITIONAL GO round (2026-12-15)
+
+- `interpreter_free_me_receiver_copyback_e2e_spec.spl` is held out of the PR: it cannot be
+  green on any Stage 2 until `hir_symbol_define_option_get_compared_to_nil_2026-12-15` lands.
+  Its seed red->green evidence above stands.
+- Direct spec case 2 now computes the index with a `me` picker instead of a module-level
+  counter (`stage2_spec_closure_module_global_write_lost_2026-12-15`); the hir spec matches on
+  the `Result` instead of `to_equal(Ok(..))` (`stage2_result_equality_always_false_2026-12-15`).
+- Filed: `immutable_receiver_field_passed_to_me_param_no_diagnostic_2026-12-15`,
+  `resume_stage3_ignores_compiler_test_rejection_2026-12-15`; matrix refusal recorded in
+  `bootstrap_full_cli_does_not_fit_6gb_library_units_no_help_2026-12-07.md`.
