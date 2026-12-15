@@ -128,3 +128,14 @@ in-process on the interpreter in ~10 s. AC01-05/07/08 stay NOT_IMPLEMENTED
 (need compiled selection, two-workload capture/admit/explain, an atomic
 multi-owner profile publisher, optimizer-to-MIR lowering, HIR/SCC compile
 counters, and Linux/WSL host receipts respectively).
+
+Added 2026-12-15 (umbrella item 7 AC07, one traversal): `analyze_collection_module_v1`
+no longer runs a second region walk. Region discovery is a `HirPerfFrameObserver`
+(`CollectionRegionObserverV1`) on the facts walk
+(`collect_hir_perf_facts_observed` in `perf_facts/collector.spl`); per-frame
+tags reproduce `CollectionRegionCollectorV1.scan` pruning (0 live, -1 no region
+below, n>0 = receiver-spine call of an admitted chain). Counters:
+`HirPerfFacts.frames_visited` and `CollectionModuleAnalysisV1.hir_frames_visited`.
+Oracle spec: `test/01_unit/compiler/semantics/collection_plan_single_traversal_spec.spl`
+(fused facts/plans/blockers == standalone walkers; visits == one facts pass).
+Not covered there: builtin bracket chains over declared structs.
