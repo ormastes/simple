@@ -490,3 +490,10 @@ has separate acceptance criteria.
 - **Synchronized Baseline (`release/1.0.0` @ `3e5ba646867b`):** +218 commits over draft snapshot `7fdca2b42f13`, re-anchored on `thor` (`aarch64` host: `x86_64` QEMU under TCG, headless TTY, no host Vulkan ICD / QEMU 8.2.2 Venus) across Waves `SOC-W0`–`SOC-W7`.
 - **Progress log:**
   - `2026-12-14` Wave `SOC-W0` initialized in isolated worktree `/home/yoon/dev/simple-wt-simpleos-carbon-20261214` (`work/simpleos-c-w0-carbon-plan-20261214`); Saved Plan, Carbon Replan, Research, Requirements/NFRs, Architecture, GUI/TUI/Detail Design, System Test Plan, Agent Tasks, and M0 Inventory SDN authored.
+
+## Plan 9 Reconciliation — Unclassified Records Classification (2026-12-15)
+
+- **Plan document:** [plan9_unclassified_records_classify_route_resolve_2026-12-15.md](plan9_unclassified_records_classify_route_resolve_2026-12-15.md)
+- **Classification ledger:** [plan9_unclassified_records_classification_2026-12-15.sdn](plan9_unclassified_records_classification_2026-12-15.sdn)
+- **Synchronized baseline (`release/1.0.0` @ `4fb0734c2c7acd`):** all 342 previously unclassified records (311 bugs + 31 TODOs) verified unchanged in state and classified via U0–U4 into v2 side tables (310 bug shards resealed; 31 TODO classifications + 25 selectors written), with 1 `valid=false` bug held for owner review and 6 active `fixing` claims preserved.
+- **Next gate:** receiving leads claim by tracker ID from the ledger and run original acceptance on admitted artifacts; no records were closed by triage.
