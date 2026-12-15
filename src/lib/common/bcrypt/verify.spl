@@ -4,11 +4,14 @@
 # Contains hash string parsing, password verification, cost checking,
 # and rehashing logic.
 #
-# Depends on: types.spl, salt.spl (bcrypt_decode_base64), hash.spl (bcrypt_hash_with_salt, bcrypt_hash)
+# Depends on: types.spl, salt.spl (bcrypt_decode_base64),
+#             hash.spl (bcrypt_hash, bcrypt_hash_internal, format_hash_with_version),
+#             std.common.crypto.constant_time (constant_time_compare)
 
 use std.bcrypt.types.*
 use std.bcrypt.salt.{bcrypt_decode_base64}
-use std.bcrypt.hash.{bcrypt_hash, bcrypt_hash_with_salt}
+use std.bcrypt.hash.{bcrypt_hash, bcrypt_hash_internal, format_hash_with_version}
+use std.common.crypto.constant_time.{constant_time_compare}
 
 # ============================================================================
 # HASH PARSING
@@ -60,25 +63,29 @@ fn parse_hash(hash_str: text) -> [text]:
 
     [version, cost_str, salt_chars.join(""), hash_chars.join("")]
 
-# Get cost factor from hash
-fn get_cost_from_hash(hash_str: text) -> i64:
+# Parse a bcrypt cost field: exactly two ASCII digits in MIN_COST..MAX_COST.
+# Anything else is None -- never a silent default.
+fn parse_cost_field(cost_str: text) -> i64?:
+    if cost_str.length() != 2:
+        return None
+    val hi = cost_str[0:1].ord()
+    val lo = cost_str[1:2].ord()
+    if hi < 48 or hi > 57 or lo < 48 or lo > 57:
+        return None
+    val cost = (hi - 48) * 10 + (lo - 48)
+    if cost < MIN_COST or cost > MAX_COST:
+        return None
+    Some(cost)
+
+# Get cost factor from hash (None for a malformed or out-of-range cost field)
+fn get_cost_from_hash(hash_str: text) -> i64?:
     var parsed = parse_hash(hash_str)
-    var cost_str = parsed[1]
-    # Convert string to int (simplified)
-    var cost = 10  # default
-    if cost_str == "04": cost = 4
-    if cost_str == "05": cost = 5
-    if cost_str == "06": cost = 6
-    if cost_str == "07": cost = 7
-    if cost_str == "08": cost = 8
-    if cost_str == "09": cost = 9
-    if cost_str == "10": cost = 10
-    if cost_str == "11": cost = 11
-    if cost_str == "12": cost = 12
-    if cost_str == "13": cost = 13
-    if cost_str == "14": cost = 14
-    if cost_str == "15": cost = 15
-    cost
+    parse_cost_field(parsed[1])
+
+# bcrypt versions accepted on verify. For UTF-8 passwords of at most 72
+# bytes $2a$, $2b$ and $2y$ run the same algorithm.
+fn is_supported_version(version: text) -> bool:
+    version == "2a" or version == "2b" or version == "2y"
 
 # Extract salt from hash
 fn extract_salt(hash_str: text) -> [i64]:
@@ -90,18 +97,31 @@ fn extract_salt(hash_str: text) -> [i64]:
 # VERIFICATION
 # ============================================================================
 
-# Verify password against hash
+# Verify password against hash.
+# Rejects (false) an unsupported version, a malformed or out-of-range cost,
+# or a malformed salt/hash field before any key schedule runs. The recomputed
+# hash keeps the STORED version prefix and is compared in constant time.
 # reason: positional bcrypt verify API
 fn bcrypt_verify(password: text, hash_str: text) -> bool:
     var parsed = parse_hash(hash_str)
-    var cost = get_cost_from_hash(hash_str)
-    var salt_bytes = extract_salt(hash_str)
+    val version = parsed[0]
+    if not is_supported_version(version):
+        return false
+    val cost = parse_cost_field(parsed[1])
+    if cost.is_none():
+        return false
+    if parsed[2].length() != BCRYPT_SALT_ENCODED_LEN or parsed[3].length() != BCRYPT_HASH_ENCODED_LEN:
+        return false
+    var salt_bytes = bcrypt_decode_base64(parsed[2])
+    if salt_bytes.length() != BCRYPT_SALT_LEN:
+        return false
 
-    var computed_hash = bcrypt_hash_with_salt(password, salt_bytes, cost)
+    val cost_value = cost ?? MIN_COST
+    var hash_bytes = bcrypt_hash_internal(password, salt_bytes, cost_value)
+    var computed_hash = format_hash_with_version(version, salt_bytes, cost_value, hash_bytes)
 
-    # Constant-time comparison
-    var match = (computed_hash == hash_str)
-    match
+    # Constant-time, length-checked comparison of the full hash strings.
+    constant_time_compare(computed_hash, hash_str)
 
 # Alias for verify
 # reason: positional bcrypt verify API
@@ -117,11 +137,10 @@ fn bcrypt_check(password: text, hash_str: text) -> bool:
 fn bcrypt_verify_and_check_cost(password: text, hash_str: text, target_cost: i64) -> bool:
     var is_valid = bcrypt_verify(password, hash_str)
     if not is_valid:
-        false
-    if is_valid:
-        var current_cost = get_cost_from_hash(hash_str)
-        var needs_rehash = (current_cost < target_cost)
-        needs_rehash
+        return false
+    # bcrypt_verify returned true, so the cost field parsed.
+    val current_cost = get_cost_from_hash(hash_str) ?? target_cost
+    current_cost < target_cost
 
 # Rehash if cost is too low
 # reason: positional bcrypt verify API
