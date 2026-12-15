@@ -8,7 +8,9 @@ Snapshot taken on 2026-12-15 against release commit
 The goal is to fix every open bug, add regression tests, track the work in the
 TODO database, and land reviewed changes on `release/1.0.0`. The bug database
 has **233 open items** (10 P1, 75 P2, 148 P3). The open-bug TODO check found no
-missing active TODOs. Bug rows live under `doc/08_tracking/bug/db/` and TODOs
+missing active TODOs. **Recount (release `1756a56d2ed`, 17:30 KST):** 229 open
+(10 P1, 69 P2, 150 P3); 9 bugs filed on 2026-12-15 have no active TODO yet.
+Bug rows live under `doc/08_tracking/bug/db/` and TODOs
 live in `doc/08_tracking/todo/todo_db.sdn`. Run the shard counter and
 `scripts/check/check-open-bug-todos.shs` to refresh those figures on resume.
 
@@ -28,7 +30,13 @@ live in `doc/08_tracking/todo/todo_db.sdn`. Run the shard counter and
    `interpreter_interpreter_tests`, or `loader_interpreter_tests`, on one
    worker in small-host mode, so Stage 3 was never built. The failure logs
    are in the [run artifact](https://github.com/ormastes/simple/actions/runs/49430323030).
-   No compiler-memory artifact was produced.
+   No compiler-memory artifact was produced. Cause: the single-worker
+   `compiler_cli_build` step hit its 7,200 s timeout, and fail-fast skipped
+   the remaining steps. The workflow cached only cargo outputs, so a rerun
+   started cold. [PR #17471](https://github.com/ormastes/simple/pull/17471)
+   (merged) saves the Stage 2 native and compiler-tools caches even on
+   failure or timeout. Run 49460935775 on that branch fills the cache; rerun
+   the same commit to resume from it.
 2. Prioritize the shared blockers and P1 bugs. TODO 1216 needs Stage 2 library
    activation evidence. TODO 1255 tracks the trace-event path needed for bug
    closure. TODOs 1472 and 1473 reconcile historical test records. Keep the
@@ -60,7 +68,7 @@ runner queue time. Once appropriate runners are available, budget **1–2 workin
 days** to collect the first usable native results or diagnose the next
 bootstrap failure. For planning, allow **1–3 weeks for the 10 P1 bugs** with
 three parallel lanes, then re-estimate using actual throughput. The full
-233-item backlog has no reliable completion date. At an illustrative rate of
+229-item backlog has no reliable completion date. At an illustrative rate of
 5–15 verified closures per week across the team, it would take **16–47 weeks**.
 That scenario assumes stable runners, an unchanged backlog, and the same
 closure rate as the mix of bugs changes.
