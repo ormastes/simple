@@ -49,3 +49,16 @@ See the sffi_v2_hardening feature note (#10182; #10345 merged).
   returns and `compile_glsl`/`create_compute_pipeline`/`create_swapchain`/`destroy_swapchain`,
   `rt_engine2d_simd_fill_*`, `rt_webgpu_upload_pixels`, `rt_stderr_write`, `rt_memcpy`,
   `rt_realloc`).
+  Wave 4 reconciled 48 3-way verified contracts across ROCm HIP & Engine2D ROCm (18),
+  OpenCL scalar runtime ops (18), structured logging (6), hosted signal/atexit hooks (4),
+  process parent-death signal `rt_child_set_pdeathsig` (1), and Vulkan
+  `rt_vulkan_create_descriptor_set` (1) (uncontracted pool 528 -> 480), aligned
+  `src/compiler/90.tools/sffi_gen/specs/mmap.spl` `rt_madvise` `advice` from `i32` to
+  `i64`, and skipped mismatched/partial ABIs (`rt_opencl_create_program`/`create_kernel`
+  `const char*` vs `text`, `rt_print`/`rt_println` `const char*` vs `RuntimeValue`,
+  `rt_browser_http_job_*`/`rt_thread_*_limited`/`rt_sha1_*`/`rt_sha256_*`/`rt_xxhash_*`/
+  `rt_dh_curve25519_*`/`rt_ws_mask_bytes`/`rt_condvar_*`/`rt_once_*`/`rt_semaphore_*`/
+  `rt_pool_*`/`rt_barrier_*`/`rt_concurrent_*` without C twin, `rt_webgpu_is_available`/
+  `init`/`shutdown`/`create_surface`/`destroy_surface` without `compiler_rust/runtime` twin,
+  and `rt_par_atomic_sub/min/max_i64`/`rt_pbkdf2_hmac_sha1/256/384`/`rt_numeric_*`/
+  `rt_closure_retain/release`/`rt_array_*`/`rt_dict_*` without Simple `extern fn` twin).

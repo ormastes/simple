@@ -1975,6 +1975,12 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_process_kill_session", &[I64, I32], &[I64]),
     RuntimeFuncSpec::new("rt_process_kill_tree", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_proc_start_time", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_child_set_pdeathsig", &[I32], &[I64]),
+    // Hosted signal/atexit hooks (runtime_hosted_signal.c == simple-runtime == simple_core/lib)
+    RuntimeFuncSpec::new("rt_signal_install", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_signal_check", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_atexit_install", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_atexit_check", &[], &[I64]),
     // rt_getpid() -> process id
     RuntimeFuncSpec::new("rt_getpid", &[], &[I64]),
     // rt_system_cpu_count() -> host logical CPU count (>= 1)
@@ -2315,6 +2321,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_vulkan_push_constants_raw", &[I64, I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_push_constants_array", &[I64, I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_create_compute_pipeline_raw", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_create_descriptor_set", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_destroy_shader", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_begin_compute", &[], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_begin_graphics", &[], &[I64]),
@@ -2457,6 +2464,57 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
         &[I64],
     ),
     RuntimeFuncSpec::new("rt_cuda_get_error_string", &[I64], &[I64]),
+    // OpenCL ICD scalar runtime hooks (runtime_simd_dispatch.c == simple-runtime == sffi_opencl.spl;
+    // skips create_program/create_kernel because C takes const char* vs Simple text)
+    RuntimeFuncSpec::new("rt_opencl_is_available", &[], &[I8]),
+    RuntimeFuncSpec::new("rt_opencl_platform_count", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_opencl_create_context", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_opencl_create_queue", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_opencl_build_program", &[I64], &[I8]),
+    RuntimeFuncSpec::new("rt_opencl_mem_alloc", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_opencl_mem_free", &[I64], &[I8]),
+    RuntimeFuncSpec::new("rt_opencl_write_buffer", &[I64, I64, I64, I64], &[I8]),
+    RuntimeFuncSpec::new(
+        "rt_opencl_write_buffer_at",
+        &[I64, I64, I64, I64, I64],
+        &[I8],
+    ),
+    RuntimeFuncSpec::new("rt_opencl_read_buffer", &[I64, I64, I64, I64], &[I8]),
+    RuntimeFuncSpec::new("rt_opencl_set_kernel_arg_i64", &[I64, I64, I64], &[I8]),
+    RuntimeFuncSpec::new("rt_opencl_set_kernel_arg_buffer", &[I64, I64, I64], &[I8]),
+    RuntimeFuncSpec::new(
+        "rt_opencl_enqueue_ndrange",
+        &[I64, I64, I64, I64, I64, I64, I64, I64],
+        &[I8],
+    ),
+    RuntimeFuncSpec::new("rt_opencl_finish", &[I64], &[I8]),
+    RuntimeFuncSpec::new("rt_opencl_release_kernel", &[I64], &[I8]),
+    RuntimeFuncSpec::new("rt_opencl_release_program", &[I64], &[I8]),
+    RuntimeFuncSpec::new("rt_opencl_release_queue", &[I64], &[I8]),
+    RuntimeFuncSpec::new("rt_opencl_release_context", &[I64], &[I8]),
+    // ROCm HIP & Engine2D ROCm runtime hooks (runtime_rocm.c == simple-runtime == rocm_sffi/sffi_rocm)
+    RuntimeFuncSpec::new("rt_rocm_init", &[], &[I8]),
+    RuntimeFuncSpec::new("rt_rocm_is_available", &[], &[I8]),
+    RuntimeFuncSpec::new("rt_rocm_device_count", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_rocm_device_name", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_rocm_device_memory", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_rocm_device_identity", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_rocm_get_device", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_rocm_malloc", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_rocm_free", &[I64], &[I8]),
+    RuntimeFuncSpec::new("rt_rocm_memset", &[I64, I64, I64], &[I8]),
+    RuntimeFuncSpec::new("rt_rocm_compile_hsaco", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_rocm_get_function", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new(
+        "rt_rocm_launch_kernel",
+        &[I64, I64, I64, I64, I64, I64, I64, I64, I64],
+        &[I8],
+    ),
+    RuntimeFuncSpec::new("rt_rocm_unload_module", &[I64], &[I8]),
+    RuntimeFuncSpec::new("rt_rocm_synchronize", &[], &[I8]),
+    RuntimeFuncSpec::new("rt_engine2d_rocm_upload_pixels", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_engine2d_rocm_download_pixels", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_engine2d_rocm_upload_host_buf", &[I64, I64, I64], &[I64]),
     // =========================================================================
     // Bootstrap Self-Hosting SFFI
     // =========================================================================
@@ -2997,6 +3055,13 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_par_atomic_add_i64", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_par_atomic_xchg_i64", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_par_atomic_cmpxchg_i64", &[I64, I64, I64], &[I64]),
+    // Structured logging configuration and emission (runtime_native.c == log_sffi.rs == src/app/io/mod.spl)
+    RuntimeFuncSpec::new("rt_log_set_global_level", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_log_get_global_level", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_log_set_scope_level", &[I64, I64, I64], &[]),
+    RuntimeFuncSpec::new("rt_log_get_scope_level", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_log_clear_scope_levels", &[], &[]),
+    RuntimeFuncSpec::new("rt_log_emit", &[I64, I64, I64, I64, I64], &[]),
     RuntimeFuncSpec::new("rt_path_extension", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_path_filename", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_print_err", &[I64], &[]),
@@ -4402,6 +4467,86 @@ mod tests {
             ("rt_stdout_write", &[I64], &[I64], Core),
         ];
         assert_eq!(cases.len(), 55);
+        for &(name, params, returns, expected_tier) in cases {
+            assert!(simple_common::RUNTIME_SYMBOL_NAMES.contains(&name), "{name}");
+            let mut entries = RUNTIME_FUNCS.iter().filter(|spec| spec.name == name);
+            let spec = entries.next().unwrap_or_else(|| panic!("missing {name}"));
+            assert!(entries.next().is_none(), "duplicate {name}");
+            assert_eq!(spec.params, params, "{name}");
+            assert_eq!(spec.returns, returns, "{name}");
+            assert_eq!(spec.tier(), expected_tier, "{name}");
+        }
+    }
+
+    #[test]
+    fn wave4_reconciled_3way_runtime_abis_are_registered_exactly() {
+        use RuntimeFuncTier::*;
+        let cases: &[(&str, &[types::Type], &[types::Type], RuntimeFuncTier)] = &[
+            // Process/signal/atexit (5)
+            ("rt_child_set_pdeathsig", &[I32], &[I64], Core),
+            ("rt_signal_install", &[I64], &[I64], Core),
+            ("rt_signal_check", &[I64], &[I64], Core),
+            ("rt_atexit_install", &[], &[I64], Core),
+            ("rt_atexit_check", &[], &[I64], Core),
+            // Vulkan descriptor set handle (1)
+            ("rt_vulkan_create_descriptor_set", &[I64], &[I64], Core),
+            // OpenCL scalar ops (18)
+            ("rt_opencl_is_available", &[], &[I8], Core),
+            ("rt_opencl_platform_count", &[], &[I64], Core),
+            ("rt_opencl_create_context", &[I64], &[I64], Core),
+            ("rt_opencl_create_queue", &[I64], &[I64], Core),
+            ("rt_opencl_build_program", &[I64], &[I8], Core),
+            ("rt_opencl_mem_alloc", &[I64, I64], &[I64], Core),
+            ("rt_opencl_mem_free", &[I64], &[I8], Core),
+            ("rt_opencl_write_buffer", &[I64, I64, I64, I64], &[I8], Core),
+            ("rt_opencl_write_buffer_at", &[I64, I64, I64, I64, I64], &[I8], Core),
+            ("rt_opencl_read_buffer", &[I64, I64, I64, I64], &[I8], Core),
+            ("rt_opencl_set_kernel_arg_i64", &[I64, I64, I64], &[I8], Core),
+            ("rt_opencl_set_kernel_arg_buffer", &[I64, I64, I64], &[I8], Core),
+            (
+                "rt_opencl_enqueue_ndrange",
+                &[I64, I64, I64, I64, I64, I64, I64, I64],
+                &[I8],
+                Core,
+            ),
+            ("rt_opencl_finish", &[I64], &[I8], Core),
+            ("rt_opencl_release_kernel", &[I64], &[I8], Core),
+            ("rt_opencl_release_program", &[I64], &[I8], Core),
+            ("rt_opencl_release_queue", &[I64], &[I8], Core),
+            ("rt_opencl_release_context", &[I64], &[I8], Core),
+            // ROCm HIP & Engine2D ROCm ops (18)
+            ("rt_rocm_init", &[], &[I8], Core),
+            ("rt_rocm_is_available", &[], &[I8], Core),
+            ("rt_rocm_device_count", &[], &[I64], Core),
+            ("rt_rocm_device_name", &[I64], &[I64], Core),
+            ("rt_rocm_device_memory", &[I64], &[I64], Core),
+            ("rt_rocm_device_identity", &[I64], &[I64], Core),
+            ("rt_rocm_get_device", &[], &[I64], Core),
+            ("rt_rocm_malloc", &[I64], &[I64], Core),
+            ("rt_rocm_free", &[I64], &[I8], Core),
+            ("rt_rocm_memset", &[I64, I64, I64], &[I8], Core),
+            ("rt_rocm_compile_hsaco", &[I64], &[I64], Core),
+            ("rt_rocm_get_function", &[I64, I64], &[I64], Core),
+            (
+                "rt_rocm_launch_kernel",
+                &[I64, I64, I64, I64, I64, I64, I64, I64, I64],
+                &[I8],
+                Core,
+            ),
+            ("rt_rocm_unload_module", &[I64], &[I8], Core),
+            ("rt_rocm_synchronize", &[], &[I8], Core),
+            ("rt_engine2d_rocm_upload_pixels", &[I64, I64, I64], &[I64], Core),
+            ("rt_engine2d_rocm_download_pixels", &[I64, I64, I64], &[I64], Core),
+            ("rt_engine2d_rocm_upload_host_buf", &[I64, I64, I64], &[I64], Core),
+            // Logging configuration and emission (6)
+            ("rt_log_set_global_level", &[I64], &[], Core),
+            ("rt_log_get_global_level", &[], &[I64], Core),
+            ("rt_log_set_scope_level", &[I64, I64, I64], &[], Core),
+            ("rt_log_get_scope_level", &[I64, I64], &[I64], Core),
+            ("rt_log_clear_scope_levels", &[], &[], Core),
+            ("rt_log_emit", &[I64, I64, I64, I64, I64], &[], Core),
+        ];
+        assert_eq!(cases.len(), 48);
         for &(name, params, returns, expected_tier) in cases {
             assert!(simple_common::RUNTIME_SYMBOL_NAMES.contains(&name), "{name}");
             let mut entries = RUNTIME_FUNCS.iter().filter(|spec| spec.name == name);
