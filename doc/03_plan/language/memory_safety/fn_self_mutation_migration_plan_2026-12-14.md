@@ -34,7 +34,7 @@ mutators must be `me`. Bug: `doc/08_tracking/bug/fn_self_mutation_migration_2026
 | 2 | src/lib + src/os: 97 stores (todo 1458), 40 mutator calls (todo 1451); includes `ReflinkTable.bump` / `DedupRefcountTable.bump`, pinned by `test/01_unit/os/services/nvfs/reflink_fn_self_ruling_spec.spl` (active, 10 stores and 3 calls migrated in reflink.spl) | **source done** (scan 2026-12-15: store=0 mutator=0 for src/lib and src/os); native runtime / driver verification open | 1458, 1451 |
 | 2b | Legacy `src/compiler_rust/lib/std` (247 stores, 47 mutators, scanned on its own): `interpreter_module/path_resolution.rs:968` still lists it as a fallback — migrate or delete the tree, decide later | open | 1452 |
 | 3 | Give E1052 (`check_self_mutation_in_fn_method`) a receiver-kind test and flip the lenient exemption at `memory_check.rs:327` for STRUCT receivers only, for BOTH lanes (native `pipeline/native_project/compiler.rs:830`, run `pipeline/execution.rs:1221`) in ONE PR, once struct `store=0` for every compiled root. Not gated on the class sites | blocked on 1-2 | 1453 |
-| 3b | Classes (Fable ruling 2026-12-14): a class `fn` store is visible but breaches the "`fn` is non-mutating" contract — no permanent exemption. Add warn-level `W-FN-SELF-CLASS-STORE` (the scan's `class_store` column: lib 343, os 130, compiler 47, legacy 597), migrate classes to `me` mechanically, then flip E1052 for classes in a later PR | **lint done 2026-12-15** (`W-FN-SELF-CLASS-STORE`, warn-level, stores only; class field mutators write through and are not flagged); class migration and flip open | 1456 |
+| 3b | Classes (Fable ruling 2026-12-14): a class `fn` store is visible but breaches the "`fn` is non-mutating" contract — no permanent exemption. Add warn-level `W-FN-SELF-CLASS-STORE` (the scan's `class_store` column: lib 343, os 130, compiler 47, legacy 597), migrate classes to `me` mechanically, then flip E1052 for classes in a later PR | **lint done 2026-12-15** (`W-FN-SELF-CLASS-STORE`, warn-level, stores only; class field mutators write through and are not flagged); **src/compiler migrated 2026-12-15** (class_store 47 -> 0); src/lib, src/os, legacy and the flip open | 1456 |
 | 3c | Direct local class fields and a single-call allowance with a reason. See [lint evidence](../../../10_metrics/tracking/fn_self_reference_fields.md). | done | 1457 |
 | 4 | Seed redeploy carrying the flip | blocked on 3 | 1454 |
 
@@ -80,3 +80,29 @@ root that is still compiled (or the legacy tree is deleted); the class flip
   `char_slice` allows are a review disposition, not a migration.
   Step 3 (struct flip) remains gated on the legacy tree (1452) and Stage 2
   verification (1455).
+- 2026-12-15 — Todo 1456 first slice (src/compiler). `fn_self_scan --list`
+  skipped class stores; it now lists them (per-file `fsscan_file_report`,
+  spec `test/01_unit/app/fn_self_scan_list_spec.spl` red 2/3 -> green 3/3).
+  The 47 src/compiler class stores sat in 16 methods of 9 classes; all 16
+  became `me` (no site in another lane's files): `EffectCache.lookup_function`,
+  `ManifestMetadataCursorV1` (layout/take/string_value/end_value/skip_entry/
+  exposes), `RequiredInitCollectorV1.note_await_of`, `PrimitiveAuditReport.add`,
+  `MatrixRewriteEngine.try_dot/try_outer/try_matvec`,
+  `Arm/X86RegisterAllocator.allocate_any`, `CompilerDriver.lower_to_hir_impl`,
+  and `CacheGatewayAdapterV1.begin_direct_read` together with its trait
+  declaration `CacheGatewayV1.begin_direct_read` (the only impl). Seed probes
+  (`run` and `test`): `me` on a class works through `val` bindings,
+  parameters, `xs[0]`, `fn` methods calling `self.<me>()`, and a trait-typed
+  parameter, with the trait method declared `fn` or `me`. Cost: interpreter
+  microbenchmark (300k calls, alternating order) fn 3.28 s / me 3.39 s
+  (+3%, seed interpreter only); JIT 0.06-0.28 s both, no ordering. Self-hosted
+  cost (Fable review): the interpreter routes every `me` method through the
+  copy-out path (`interpreter_calls.spl:197-200`; write-back only for
+  `Value.Struct` receivers, so classes pay bookkeeping only), and native
+  lowering turns off read-only struct-param copy elision inside `me` methods
+  (`function_lowering.spl:1061`, `returned_struct_free_v1.spl:1574/1595/2103`)
+  -- extra entry copies for value-struct params (`note_await_of(e: HirExpr)`,
+  `add(cls: PrimitiveClassification)`); conservative, not a correctness risk.
+  The ABI interface digest changes once. Scan: src/compiler class_store 47 -> 0
+  (lib 343, os 130 unchanged). Three source-text pins updated for
+  `me lower_to_hir_impl`. Native lane unverified: Stage 2 at next rebuild.
