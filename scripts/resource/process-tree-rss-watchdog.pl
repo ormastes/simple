@@ -724,7 +724,9 @@ sub install_session_helper {
         return;
     }
     $session_helper = "$directory/bootstrap-session-exec";
-    run_compiler($ENV{CC} || 'cc', '-O2', $source, '-o', $session_helper);
+    my $helper_cc = $ENV{CC} || 'clang';
+    run_compiler(posix_helper_compile_command($helper_cc, $^O, compiler_identity($helper_cc)),
+        $source, '-o', $session_helper);
     hash_handle($source_fh) eq $helper_source_sha or die "session helper source changed during compilation";
     close($source_fh);
     chmod(0500, $session_helper) == 1 or die "cannot protect session helper";
@@ -735,6 +737,26 @@ sub install_session_helper {
     # No workload exists yet: allow one bounded warmup, while snapshot() keeps
     # a separate bounded observation deadline after workload creation.
     posix_session_admission();
+}
+
+# Never GCC (toolchain = clang + lld): the POSIX helper is compiled by $CC (the
+# bootstrap's admitted clang path) or `clang`, never a bare `cc`, which is GCC
+# on some hosts. ELF hosts link with lld: mold reserves an 8 GiB address-space
+# arena and fails under a 6 GiB per-process VM cap. Mach-O keeps the system ld.
+# doc/08_tracking/bug/rss_watchdog_session_helper_cc_gcc_mold_vm_cap_2026-12-15.md
+sub posix_helper_compile_command {
+    my ($compiler, $os, $identity) = @_;
+    $identity =~ /clang/i or die "session helper compiler $compiler is not clang: $identity";
+    return ($compiler, '-O2', ($os eq 'darwin' ? () : ('-fuse-ld=lld')));
+}
+
+sub compiler_identity {
+    my ($compiler) = @_;
+    local $/;
+    open(my $version, '-|', $compiler, '--version') or die "cannot query session helper compiler $compiler";
+    my $identity = <$version> // '';
+    close($version) or die "session helper compiler identity query failed: $compiler";
+    return $identity;
 }
 
 sub run_compiler {

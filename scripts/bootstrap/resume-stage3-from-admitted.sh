@@ -439,7 +439,12 @@ admitted_sha=$(bootstrap_stage3_hash_file "$admitted")
 [ "$stage2_sha" = "$admitted_sha" ] || exit 1
 # A Stage 2 built with --defer-stage2-compiler-tests has not passed its
 # compiler-test matrix: refuse until admit-built-stage2-compiler-tests.shs
-# has published the PASS receipt for this exact candidate.
+# has published the PASS receipt for this exact candidate. A matrix that ran
+# and was REJECTED (rejection.env, no deferred.env) is refused as well.
+stage2_tests_rejection="$output/stage2-compiler-tests/$platform/rejection.env"
+if [ -e "$stage2_tests_rejection" ] || [ -L "$stage2_tests_rejection" ]; then
+  bootstrap_stage3_error "Stage 2 compiler-test matrix was REJECTED ($stage2_tests_rejection); do NOT resume Stage 3 from this output until the failure is understood and a Stage 2 passes its matrix"
+fi
 sh "$root/scripts/bootstrap/lib/verify-stage2-compiler-tests.shs" --if-deferred \
   "$output" "$platform" "$admitted" "$admitted_sha" >/dev/null ||
   bootstrap_stage3_error "Stage 2 compiler-test matrix was DEFERRED and is not admitted; run scripts/bootstrap/admit-built-stage2-compiler-tests.shs --output=$output first"
