@@ -47,7 +47,8 @@ use compiler.semantics.perf_facts.types.*
 use compiler.semantics.perf_facts.collector.{collect_hir_perf_facts}
 use compiler.semantics.perf_facts.u32_range_field_identity.{U32DeclarationIndex}
 use compiler.semantics.perf.collection_plan_analysis.{
-    CollectionRegionAnalysisV1, CollectionRegionCollectorV1, analyze_collection_module_v1}
+    CollectionRegionAnalysisV1, CollectionRegionCollectorV1, analyze_collection_module_v1,
+    collection_scope_u32_ranges}
 
 fn ts_span(line: i64) -> Span:
     Span.at(line, line, 1)
@@ -365,3 +366,33 @@ describe "collection module analysis is one HIR traversal":
             expect(generic - one_pass).to_equal(ts_loop_result_type_frames(module))  # oracle: one generic pass minus exactly the for/loop result-type subtrees
             val analysis = analyze_collection_module_v1(module, registry)
             expect(analysis.hir_frames_visited).to_equal(one_pass)  # oracle: the whole analysis spends exactly one facts pass, not facts plus a second region walk
+
+describe "collection module analysis reuses one per-module declaration summary index":
+    it "builds the declaration index once with or without a body digest":
+        # @req REQ-009
+        # @capture(statistics): declaration index constructions and result equality, with and without a body digest
+        step("Analyze the bracket module bare and with a body digest")
+        val module = ts_bracket_module()
+        val registry = CollectionOperationRegistry.new("bracket-v1")
+        val bare = analyze_collection_module_v1(module, registry)
+        val digested = analyze_collection_module_v1(module, registry, "digest-a")
+        expect(bare.declaration_index_builds).to_equal(1)  # oracle: one index per module analysis
+        expect(digested.declaration_index_builds).to_equal(1)  # oracle: descriptor scoping reuses the analysis index
+        expect(digested.plans).to_equal(bare.plans)
+        expect(digested.blockers).to_equal(bare.blockers)
+        expect(digested.hir_frames_visited).to_equal(bare.hir_frames_visited)
+
+    it "counts a second index only when a standalone caller scopes a finished analysis":
+        # @req REQ-009
+        # @capture(statistics): index constructions after a standalone scoping call; equality with the in-analysis result
+        step("Scope a bare analysis through the public standalone function")
+        val module = ts_bracket_module()
+        val registry = CollectionOperationRegistry.new("bracket-v1")
+        val bare = analyze_collection_module_v1(module, registry)
+        val standalone = collection_scope_u32_ranges(module, bare, "digest-a")
+        val inline = analyze_collection_module_v1(module, registry, "digest-a")
+        expect(standalone.declaration_index_builds).to_equal(2)  # negative: no index to reuse, so the counter must not stay at one
+        expect(standalone.declared_u32_ranges).to_equal(inline.declared_u32_ranges)
+        expect(standalone.blockers).to_equal(inline.blockers)
+        expect(standalone.declaration_body_digest).to_equal(inline.declaration_body_digest)
+        expect(inline.declaration_body_digest).to_equal("digest-a")
