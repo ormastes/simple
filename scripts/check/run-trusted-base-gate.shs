@@ -441,6 +441,7 @@ def rows(data):
 
 base_manifest = git("show", base + ":" + manifest)
 base_text, base_rows = rows(base_manifest)
+seal_anchor = ("seal-of " + manifest + "\n").encode("ascii")
 entries = {}
 for record in git("ls-files", "--stage", "-z", "--", stem + "*", *[row[0] for row in base_rows]).split(b"\0"):
     if not record:
@@ -456,7 +457,7 @@ def candidate(path, data=False):
     require(mode in (("100644",) if data else ("100644", "100755")), "protected input is not ordinary regular data: " + path)
     committed = git("ls-tree", "-z", checkout, "--", path).rstrip(b"\0")
     require(committed == (mode + " blob " + oid + "\t" + path).encode(), "protected index differs from checkout ref: " + path)
-    limit = max(4096, 2 * len(base_manifest)) if path == manifest else (0 if data else 16 * 1024 * 1024)
+    limit = max(4096, 2 * len(base_manifest)) if path == manifest else (len(seal_anchor) if data else 16 * 1024 * 1024)
     require(int(git("cat-file", "-s", oid)) <= limit, "protected input exceeds its byte bound: " + path)
     blob = git("cat-file", "blob", oid)
     for root in (repo, tree):
@@ -490,7 +491,8 @@ for root in (repo, tree):
 seals = [name for name in namespace if re.fullmatch(re.escape(stem) + r"\.(?:xxh3_[0-9a-f]{16}|crc32_[0-9a-f]{8}|blake3_[0-9a-f]{64})\.csm", name)]
 require(len(seals) == 1 and set(namespace) == {manifest, seals[0]}, "protected data requires exactly one seal and no extra entries")
 seal = seals[0]
-require(candidate(seal, True) == b"", "protected seal must be empty regular data")
+seal_bytes = candidate(seal, True)
+require(seal_bytes in (b"", seal_anchor), "protected seal must be empty or canonical anchor regular data")
 base_namespace = git("ls-tree", "-rz", "--name-only", base, "--", "config/check/").decode().split("\0")
 base_seals = [name for name in base_namespace if name.startswith(stem + ".") and name.endswith(".csm")]
 require(len(base_seals) == 1, "BASE protected seal is ambiguous")
@@ -507,7 +509,7 @@ output = Path(destination)
 output.mkdir()
 (output / "manifest").write_bytes(candidate_manifest)
 (output / "seal-name").write_text(Path(seal).name, encoding="ascii")
-(output / "seal").write_bytes(b"")
+(output / "seal").write_bytes(seal_bytes)
 print("changed" if changed else "unchanged")
 PY
 ) || die "protected candidate data validation failed"
@@ -544,7 +546,7 @@ mkdir "$scratch/shrink-only"
 # shellcheck disable=SC2086
 overlay_shrink_only_baselines "$REPO_ROOT" "$BASE_SHA" "$TRUSTED_ROOT" "$scratch/shrink-only" $SHRINK_ONLY_BASELINES
 
-# Only the manifest and its one empty seal cross the trust boundary. Everything
+# Only the manifest and its one empty or canonical-anchor seal cross the trust boundary. Everything
 # interpreting them (including permission, seal policy, tools and gate list)
 # has already been restored from BASE. No candidate approval flag is read.
 if [ "$protected_state" = changed ]; then
