@@ -5,7 +5,7 @@ use app.io.cli_ops.{cli_current_exe_path}
 use app.io.process_ops.{process_run_bounded, process_spawn_async, process_wait}
 use std.nogc_sync_mut.io.process_ops.{process_spawn_session, process_kill_tree, process_kill_tree_support}
 use app.test_runner.nogc_async_mut.test_runner_types.{TEST_OUTPUT_CAPTURE_BYTES}
-use app.test_daemon.light_protocol.{light_lock_claim, light_lock_release, light_atomic_publish, LIGHT_REQUEST_ENVIRONMENT_REROUTE_CODE, LIGHT_REQUEST_ENVIRONMENT_REROUTE_MARKER, light_request_deadline, light_request_parse_v2, light_request_matches_daemon_v2, timeout_verdict_line, has_verdict_line, exit_code_reason, light_request_inflight_path, light_request_is_pollable, light_daemon_resolve_worker_limit, light_daemon_collect_claimable}
+use app.test_daemon.light_protocol.{light_lock_claim, light_lock_release, light_atomic_publish, LIGHT_REQUEST_ENVIRONMENT_REROUTE_CODE, LIGHT_REQUEST_ENVIRONMENT_REROUTE_MARKER, light_request_deadline, light_request_parse_v2, light_request_matches_daemon_v2, timeout_verdict_line, has_verdict_line, exit_code_reason, light_request_inflight_path, light_request_is_pollable, light_daemon_resolve_worker_limit, light_daemon_collect_claimable, light_request_client_pid}
 use app.test_daemon.environment_identity.{test_daemon_environment_identity_v1}
 use app.test_daemon.worker_cache.{
     WORKER_CACHE_DIR, WORKER_SOURCE_PATH, WorkerCacheTarget, WorkerExitClass,
@@ -109,6 +109,33 @@ fn restore_daemon_child_env(previous_child_marker: text):
     else:
         env_set("SIMPLE_TEST_DAEMON_CHILD", previous_child_marker)
 
+# Same name as client_death_watch.spl TEST_CLIENT_PID_ENV; kept local so the
+# long-lived daemon does not import that module (and app.io.mod) for one value.
+val TEST_CLIENT_PID_ENV: text = "SIMPLE_TEST_CLIENT_PID"
+
+fn enter_client_watch_env(client_pid: i64) -> text:
+    """Hand the requesting client's pid to the worker about to be spawned.
+
+    The daemon, not the client, is the worker's parent, so the worker's
+    client_death_watch_arm() (test_runner_single.spl) only learns who to watch
+    from SIMPLE_TEST_CLIENT_PID. When that client is killed the watch kills the
+    worker's spec group and TERMs the worker; the daemon then sees an ordinary
+    worker exit and keeps serving. A request with no client pid clears the
+    variable so a stale value can never cancel another client's spec.
+    Bug: doc/08_tracking/bug/db/test_daemon_light_lane_client_kill_orphans_claimed_spec_2026-12-16.sdn"""
+    val previous = env_get(TEST_CLIENT_PID_ENV) ?? ""
+    if client_pid > 1:
+        env_set(TEST_CLIENT_PID_ENV, "{client_pid}")
+    else:
+        env_remove_process(TEST_CLIENT_PID_ENV)
+    previous
+
+fn restore_client_watch_env(previous: text):
+    if previous == "":
+        env_remove_process(TEST_CLIENT_PID_ENV)
+    else:
+        env_set(TEST_CLIENT_PID_ENV, previous)
+
 fn simple_binary() -> text:
     val configured = (env_get("SIMPLE_BINARY") ?? "")
     if configured != "" and file_exists(configured):
@@ -171,6 +198,7 @@ struct LightWorker:
     timeout_secs: i64
     worker_target: WorkerCacheTarget
     retried_source: bool
+    client_pid: i64
 
 var _worker_seq: i64 = 0
 
@@ -184,11 +212,12 @@ fn _cleanup_capture_files(stdout_path: text, stderr_path: text):
     file_delete(stderr_path)
 
 fn _spawn_worker_process(binary: text, launch_args: [text], stdout_path: text,
-        stderr_path: text) -> i64:
+        stderr_path: text, client_pid: i64) -> i64:
     val script = "out=$1; err=$2; shift 2; exec \"$@\" >\"$out\" 2>\"$err\""
     var shell_args = ["-c", script, "light-worker", stdout_path, stderr_path, binary]
     for arg in launch_args:
         shell_args.push(arg)
+    val previous_client_pid = enter_client_watch_env(client_pid)
     val previous_child_marker = enter_daemon_child_env()
     val under_bootstrap_guard = (env_get("SIMPLE_BOOTSTRAP_SESSION_ID") ?? "") != "" or (env_get("SIMPLE_BOOTSTRAP_SESSION_EXEC") ?? "") != ""
     val support: Result<(), text> = if under_bootstrap_guard: Err("bootstrap guard") else: process_kill_tree_support()
@@ -203,6 +232,7 @@ fn _spawn_worker_process(binary: text, launch_args: [text], stdout_path: text,
         case Err(_):
             pid = process_spawn_async("/bin/sh", shell_args)
     restore_daemon_child_env(previous_child_marker)
+    restore_client_watch_env(previous_client_pid)
     pid
 
 fn _source_fallback_args(test_path: text, timeout_secs: i64) -> [text]:
@@ -218,7 +248,7 @@ fn _source_fallback_args(test_path: text, timeout_secs: i64) -> [text]:
 
 fn _publish_worker_outcome(name: text, req_path: text, inflight_path: text,
         test_path: text, timeout_ms: i64, timeout_secs: i64,
-        stdout: text, stderr: text, code: i64, timed_out: bool):
+        stdout: text, stderr: text, code: i64, timed_out: bool, client_pid: i64):
     var body = stdout
     if stderr != "":
         body = body + stderr
@@ -228,7 +258,9 @@ fn _publish_worker_outcome(name: text, req_path: text, inflight_path: text,
         body = body + "\nerror: test-daemon: worker killed at {timeout_secs}s budget: {exit_code_reason(code)}\n" + timeout_verdict_line(test_path, "daemon-worker-timeout", timeout_ms) + "\n"
         if out_code == 0:
             out_code = 1
-    atomic_write_text(response_path(name), "{out_code}\n{body}")
+    # A killed client reads no response; leaving one would only litter the lane.
+    if client_pid <= 1 or pid_is_live("{client_pid}"):
+        atomic_write_text(response_path(name), "{out_code}\n{body}")
     file_delete(inflight_path)
     file_delete(req_path)
 
@@ -273,8 +305,9 @@ fn _launch_request(binary: text, name: text, environment_digest: text,
         worker_cache_default_deps()
     )
     val launch_args = worker_cache_build_args(worker_target, test_path, timeout_secs.to_string())
+    val client_pid = light_request_client_pid(name)
     val (stdout_path, stderr_path) = _worker_capture_paths()
-    val pid = _spawn_worker_process(binary, launch_args, stdout_path, stderr_path)
+    val pid = _spawn_worker_process(binary, launch_args, stdout_path, stderr_path, client_pid)
     if pid > 0:
         return Some(LightWorker(
             name: name,
@@ -288,10 +321,12 @@ fn _launch_request(binary: text, name: text, environment_digest: text,
             timeout_ms: timeout_ms,
             timeout_secs: timeout_secs,
             worker_target: worker_target,
-            retried_source: false
+            retried_source: false,
+            client_pid: client_pid
         ))
     _cleanup_capture_files(stdout_path, stderr_path)
     # Synchronous fallback when async spawn fails so requests are never dropped.
+    val previous_client_pid = enter_client_watch_env(client_pid)
     val previous_child_marker = enter_daemon_child_env()
     var run_res = process_run_bounded(binary, launch_args, timeout_ms, TEST_OUTPUT_CAPTURE_BYTES)
     val exit_class = if run_res.2 == 0: WorkerExitClass.ZeroExit else: WorkerExitClass.NonZeroExit
@@ -305,9 +340,10 @@ fn _launch_request(binary: text, name: text, environment_digest: text,
                     pass
         case WorkerLaunchKind.SourceFallback:
             pass
+    restore_client_watch_env(previous_client_pid)
     restore_daemon_child_env(previous_child_marker)
     _publish_worker_outcome(name, req_path, inflight_path, test_path, timeout_ms, timeout_secs,
-        run_res.0, run_res.1, run_res.2, false)
+        run_res.0, run_res.1, run_res.2, false, client_pid)
     nil
 
 fn _abort_active_workers(workers: [LightWorker]):
@@ -416,7 +452,7 @@ fn main() -> i64:
                                     worker_cache_poison(w.worker_target, "smf-load-or-relocation-failed:{done_code}")
                                     val (fb_out, fb_err) = _worker_capture_paths()
                                     val fb_args = _source_fallback_args(w.test_path, w.timeout_secs)
-                                    val fb_pid = _spawn_worker_process(binary, fb_args, fb_out, fb_err)
+                                    val fb_pid = _spawn_worker_process(binary, fb_args, fb_out, fb_err, w.client_pid)
                                     if fb_pid > 0:
                                         next_workers.push(LightWorker(
                                             name: w.name,
@@ -430,7 +466,8 @@ fn main() -> i64:
                                             timeout_ms: w.timeout_ms,
                                             timeout_secs: w.timeout_secs,
                                             worker_target: w.worker_target,
-                                            retried_source: true
+                                            retried_source: true,
+                                            client_pid: w.client_pid
                                         ))
                                         retry_launched = true
                                     else:
@@ -442,7 +479,7 @@ fn main() -> i64:
                 if not retry_launched:
                     completed_any = true
                     _publish_worker_outcome(w.name, w.req_path, w.inflight_path, w.test_path,
-                        w.timeout_ms, w.timeout_secs, stdout, stderr, done_code, timed_out)
+                        w.timeout_ms, w.timeout_secs, stdout, stderr, done_code, timed_out, w.client_pid)
         active_workers = next_workers
 
         # Fast path: a client bumped the wakeup sequence after publishing its
