@@ -92,7 +92,8 @@ outside_files() {
 
 # reseal_tree <tree> <sealed-list> <workdir> -> prints the new tree: for every
 # sealed data file still present, exactly ONE .csm for the merged content (the
-# driver merges rows only; sidecars are separate files that merge as add/add).
+# driver merges rows only; sidecars are separate files that merge as add/add,
+# or as a rename/rename conflict when both sides wrote an anchored seal).
 reseal_tree() (
     _tr=$1; _sl=$2
     _rs=$(mktemp -d "$3/reseal.XXXXXXXX") || return 1
@@ -186,13 +187,25 @@ reseal_tree() (
         done < "$_rs/ids.$_alg"
         csm_hash_batch "$_alg" "$_rs/hashes" "$@" || return 1
         _width=$(csm_hex_len "$_alg") || return 1
-        awk -v blob="$_empty" -v algo="$_alg" -v width="$_width" '
+        awk -v algo="$_alg" -v width="$_width" '
             FILENAME == ARGV[1] { stem[++n] = $0; next }
             length($0) != width || $0 !~ /^[0-9a-f]+$/ { exit 1 }
-            { print "100644 " blob "\t" stem[++i] "." algo "_" $0 ".csm" }
+            { print stem[++i] "." algo "_" $0 ".csm" }
             END { if (i != n) exit 1 }
-        ' "$_rs/stems.$_alg" "$_rs/hashes" >> "$_rs/updates" || return 1
+        ' "$_rs/stems.$_alg" "$_rs/hashes" >> "$_rs/targets" || return 1
     done
+    # A seal that already exists keeps its bytes; a new one gets the anchor
+    # line (csm_anchor), so a later concurrent reseal still conflicts.
+    : > "$_rs/new"
+    awk -v dir="$_rs" '
+        FILENAME == ARGV[1] { p = substr($0, index($0, "\t") + 1); split($0, f, " "); have[p] = f[2]; next }
+        ($0 in have) { print "100644 " have[$0] "\t" $0 >> (dir "/updates"); next }
+        { print > (dir "/new") }
+    ' "$_rs/index.list" "$_rs/targets" || return 1
+    while IFS= read -r _tp; do
+        _ab=$(csm_anchor_rel "${_tp%.*.csm}.sdn" | git hash-object -w --stdin) || return 1
+        printf '100644 %s\t%s\n' "$_ab" "$_tp" >> "$_rs/updates" || return 1
+    done < "$_rs/new"
     git update-index --index-info < "$_rs/updates" || return 1
     git write-tree
 )
@@ -211,6 +224,14 @@ merge_sync() { # head base workdir -> sets M_TREE, M_CONFLICTS
     _rc=$?
     M_TREE=$(head -1 "$_w/mt.out")
     M_CONFLICTS=$(tail -n +2 "$_w/mt.out" | sed '/^$/d' | sort -u | tr '\n' ' ')
+    # Both sides resealing one file is a rename/rename of its anchored seal
+    # (csm_anchor). reseal_tree replaces every seal of a sealed file, so a
+    # conflict limited to such seals is resolved; any other path stays fatal.
+    if [ "$_rc" -eq 1 ] && [ -n "$M_CONFLICTS" ] && tail -n +2 "$_w/mt.out" | sed '/^$/d' | awk '
+        FILENAME == ARGV[1] { sealed[$0] = 1; next }
+        { o = $0; if (!(sub(/\.[^./]*_[^./]*\.csm$/, ".sdn", o) && o in sealed)) bad = 1 }
+        END { exit bad }
+    ' "$_w/sealed.txt" -; then _rc=0; fi
     if [ "$_rc" -eq 0 ] && [ -s "$_w/sealed.txt" ]; then M_TREE=$(reseal_tree "$M_TREE" "$_w/sealed.txt" "$_w") || return 2; fi
     return $_rc
 }
@@ -325,6 +346,10 @@ selftest() {
         git show "$_C:db.sdn" | grep -q '^    b,' && git show "$_C:db.sdn" | grep -q '^    c,' \
             && case "$_v" in PASS*) true ;; *) false ;; esac \
             || { echo "selftest FAIL: sdn-only merge rows/seal ($_v)"; _fails=$((_fails+1)); }
+        # both sides resealed db.sdn: the new seal carries the anchor line again
+        _sp=$(git ls-tree -r --name-only "$_C" | grep '^db\..*\.csm$')
+        [ "$(git show "$_C:$_sp" 2>/dev/null)" = "seal-of db.sdn" ] \
+            || { echo "selftest FAIL: resealed merge seal lost its anchor ($_sp)"; _fails=$((_fails+1)); }
     else echo "selftest FAIL: sdn-only conflict not resolved ($M_CONFLICTS)"; _fails=$((_fails+1)); fi
 
     # 2 a non-SDN conflict -> rc 1 and the file is named
