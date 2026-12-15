@@ -1,0 +1,71 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+# @cover src/compiler/50.mir/_MirLowering/function_lowering.spl
+"""
+# A plain struct parameter keeps its entry copy beside a `mut` sibling
+
+Site J: a plain (non-`mut`) by-value struct parameter is copied on entry so
+the callee can never alias the caller's storage. The read-only-leaf elision
+may drop that copy only when NO sibling is `mut`, because a `mut` sibling can
+alias the same struct (`f(a, a)`) or carry the parameter out (`sink.push(p)`).
+The seed keeps the copy whenever any parameter is `mut`
+(`site_j_keeps_entry_copy`, lowering_core.rs).
+
+`site_j_keeps_struct_entry_copy_v1` (returned_struct_free_v1.spl, since
+09760f3f95f) returns false as soon as `fn_has_mut_param` holds, so every plain
+struct parameter of a `me`/`mut`-sibling/async function is bound directly.
+Native repro (stage2 relctl 7a44eb2, aarch64): `stash(c, sink); c.x = 99`
+reads back 99 from `sink[0].x` (expect 7), and `read_after_sibling_store(e, e)`
+returns 101 (expect 1). Red until the gate is fixed.
+See doc/08_tracking/bug/site_j_mut_sibling_drops_struct_entry_copy_2026-12-15.md
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+
+val MUT_SIBLING_SOURCE = "struct Pt:\n    x: i64\n    y: i64\n\nfn stash(p: Pt, mut sink: [Pt]):\n    sink.push(p)\n\nfn read_after_sibling_store(p: Pt, mut q: Pt) -> i64:\n    q.x = q.x + 100\n    p.x\n\nfn stash_no_mut(p: Pt) -> [Pt]:\n    var out: [Pt] = []\n    out.push(p)\n    out\n"
+
+fn struct_copy_blocks(mir_function_name: text) -> i64:
+    """Number of `structcopy_present*` blocks in the function; -1 = missing."""
+    val ast = parse_full_frontend(MUT_SIBLING_SOURCE, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, Module> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: MUT_SIBLING_SOURCE, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("app.main", surfaces)
+    val hir = lowering.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.prescan_module_struct_names(providers, "app.main")
+    val mir = mir_lowering.lower_module(hir)
+    var count = -1
+    for function in mir.functions.values():
+        if function.name == mir_function_name or function.name.ends_with(".{mir_function_name}") or function.name.ends_with("__{mir_function_name}"):
+            count = 0
+            for block in function.blocks:
+                if val label = block.label:
+                    if label.starts_with("structcopy_present"):
+                        count = count + 1
+    count
+
+describe "site J entry copy beside a mut sibling":
+    it "keeps the copy of a plain struct param when no sibling is mut (control)":
+        expect(struct_copy_blocks("stash_no_mut")).to_be_greater_than(0)
+
+    it "keeps the copy of a plain struct param that escapes into a mut sibling":
+        expect(struct_copy_blocks("stash")).to_be_greater_than(0)
+
+    it "keeps the copy of a read-only plain struct param beside a mut struct sibling":
+        expect(struct_copy_blocks("read_after_sibling_store")).to_be_greater_than(0)
