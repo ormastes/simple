@@ -441,6 +441,18 @@ fn _parse_csm_token(tok: text) -> (text, text, bool):
         return (algo, hx, true)
     ("", t, false)
 
+# True when `content` is a writer's anchor line for `target_sdn`: `seal-of
+# <repo-relative path>` + LF. The inspected path may be absolute or relative, so
+# the anchor path must equal it or be a whole-component suffix of it.
+fn _csm_is_anchor(content: text, target_sdn: text) -> bool:
+    if not content.starts_with("seal-of ") or not content.ends_with("\n"):
+        return false
+    val ap = content.slice(8, content.byte_len() - 1)
+    if ap == "" or ap.contains("\n") or ap.contains("\r"):
+        return false
+    val norm = target_sdn.replace("\\", "/")
+    ap == norm or norm.ends_with("/" + ap)
+
 fn _inspect_csm(path: text, content: text, seal_policy_sdn: text) -> DomainInspectSummary:
     val cols = ["state", "associated_sdn", "declared_algo", "policy_algo", "hex"]
     val pinfo = _parse_csm_path_info(path)
@@ -449,7 +461,10 @@ fn _inspect_csm(path: text, content: text, seal_policy_sdn: text) -> DomainInspe
     val path_hex = pinfo.2
     val policy_algo = _csm_policy_expected_algo(seal_policy_sdn, target_sdn)
 
-    if _has_malformed_csm_bytes(content):
+    # A writer's anchor line (csm_anchor_text) carries no seal: the name does.
+    # It embeds the path, which may be non-ASCII, so it is matched first.
+    val is_anchor = _csm_is_anchor(content, target_sdn)
+    if not is_anchor and _has_malformed_csm_bytes(content):
         return _summary(true, "CORRUPT", "sdn.seal_sidecar", "csm", cols, [["CORRUPT", target_sdn, path_algo, policy_algo, path_hex]], "malformed bytes in .csm sidecar", [])
 
     if path_algo != "" or path_hex != "":
@@ -458,7 +473,7 @@ fn _inspect_csm(path: text, content: text, seal_policy_sdn: text) -> DomainInspe
             return _summary(true, "CORRUPT", "sdn.seal_sidecar", "csm", cols, [["CORRUPT", target_sdn, path_algo, policy_algo, path_hex]], "malformed algorithm/hex tag in sidecar path", [])
 
     val trimmed = content.trim()
-    if trimmed == "":
+    if trimmed == "" or is_anchor:
         if path_algo != "" and policy_algo != "" and path_algo != policy_algo:
             return _summary(true, "POLICY_MISMATCH", "sdn.seal_sidecar", "csm", cols, [["POLICY_MISMATCH", target_sdn, path_algo, policy_algo, path_hex]], "sidecar algo '" + path_algo + "' disagrees with policy '" + policy_algo + "'", [])
         return _summary(true, "EMPTY_VALID", "sdn.seal_sidecar", "csm", cols, [["EMPTY_VALID", target_sdn, path_algo, policy_algo, path_hex]], "", [])
