@@ -105,3 +105,22 @@ Evidence (Windows, seed interpreter `simple-local-20261205-lazyjit-beta.exe`):
 - Directories created with `rt_mkdir(_, 0o700)` (`directory_create_private`) are
   likely not private on Windows either, and `host_enrollment_claim_spec` still
   asserts `file_mode_bits(root) == 0o700`, which cannot hold on Windows.
+
+### Follow-up (work/win-private-writers-20261216): the eight `file_atomic_write_mode` writers
+
+Each writer now also calls `secret_file_restrict_v1(path)` on the written (or staged)
+file and fails with its existing error code when it returns false (redundant chmod
+0600 on POSIX; protected current-user DACL on Windows). Staged files are restricted
+before the hard link / no-replace publish. Fixed: `app/ci/pipeline_runner.spl`
+(stdout + receipt), `engine_exec_record_v3.spl`, `oci_runtime_v1.spl` (3 sites),
+`controller_dispatch_config_v1.spl`, `desired_input_objects_v1.spl`,
+`host_execution_archive_v3.spl`, `host_execution_intent_v1.spl`,
+`host_execution_observation_v2.spl` (2 sites).
+Spec: `controller_dispatch_config_spec.spl` file-mode assertions now use
+`secret_file_is_owner_only_v1`; new `desired_object_owner_only_spec.spl` (1/1).
+UNVERIFIED: that spec also passes with the fix removed on this seed, i.e. the seed's
+atomic writer was already owner-only; it guards the helper call, not a seed gap.
+Still OPEN: private directories (`file_mode_bits(root) != 0o700` in
+`controller_dispatch_config_v1.spl:46`, `local_authority_policy_v1.spl:126`); the
+dispatch spec still fails 8/9 on Windows with `dispatch-root-not-private` before and
+after this change. Other specs' `file_mode_bits == 0o600` assertions untouched.
