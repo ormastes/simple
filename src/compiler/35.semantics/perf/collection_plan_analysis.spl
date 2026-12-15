@@ -37,6 +37,15 @@ struct CollectionModuleAnalysisV1:
     # spent by the analysis: one per module, reused by descriptor scoping.
     declaration_index_builds: i64 = 0
 
+# The only construction site of a module declaration index in this analysis;
+# `builds` is what `declaration_index_builds` reports.
+class CollectionDeclarationIndexOwnerV1:
+    index: U32DeclarationIndex
+    builds: i64
+
+fn collection_build_declaration_index_v1(structs: Dict<SymbolId, HirStruct>) -> CollectionDeclarationIndexOwnerV1:
+    CollectionDeclarationIndexOwnerV1(index: U32DeclarationIndex.new(structs), builds: 1)
+
 class CollectionRegionCollectorV1:
     work: [HirChildFrame]
     plans: [CollectionPlan]
@@ -225,15 +234,16 @@ fn analyze_collection_module_v1(
     var collector = CollectionRegionCollectorV1.new()
     if not registry.is_structurally_valid():
         collector.blockers.push("collection operation registry is invalid")
+    val owner = collection_build_declaration_index_v1(module.structs)
     var observer = CollectionRegionObserverV1(collector: collector, registry: registry,
-        index: U32DeclarationIndex.new(module.structs), symbols: module.symbols)
+        index: owner.index, symbols: module.symbols)
     val facts = collect_hir_perf_facts_observed(module, registry, observer)
     val findings = typed_coll002_linear_lookup_findings(facts)
     val analysis = CollectionModuleAnalysisV1(facts: facts, findings: findings,
         plans: observer.collector.plans, blockers: observer.collector.blockers,
         source_field_reads: collection_module_source_reads(observer.collector.plans, module.structs),
         hir_frames_visited: facts.frames_visited + observer.collector.frames_visited,
-        declaration_index_builds: 1)
+        declaration_index_builds: owner.builds)
     if body_digest == "": return analysis
     collection_scope_u32_ranges_with(module, analysis, body_digest, observer.index)
 
@@ -246,15 +256,15 @@ pub fn collection_has_declared_u32_ranges(analysis: CollectionModuleAnalysisV1) 
 pub fn collection_scope_u32_ranges(module: HirModule, analysis: CollectionModuleAnalysisV1,
         body_digest: text) -> CollectionModuleAnalysisV1:
     # Standalone caller: no index to reuse, so it pays for one more.
-    val scoped = collection_scope_u32_ranges_with(module, analysis, body_digest,
-        U32DeclarationIndex.new(module.structs))
+    val owner = collection_build_declaration_index_v1(module.structs)
+    val scoped = collection_scope_u32_ranges_with(module, analysis, body_digest, owner.index)
     CollectionModuleAnalysisV1(facts: scoped.facts, findings: scoped.findings,
         plans: scoped.plans, blockers: scoped.blockers,
         declaration_body_digest: scoped.declaration_body_digest,
         declared_u32_ranges: scoped.declared_u32_ranges,
         source_field_reads: scoped.source_field_reads,
         hir_frames_visited: scoped.hir_frames_visited,
-        declaration_index_builds: analysis.declaration_index_builds + 1)
+        declaration_index_builds: analysis.declaration_index_builds + owner.builds)
 
 fn collection_scope_u32_ranges_with(module: HirModule, analysis: CollectionModuleAnalysisV1,
         body_digest: text, declarations: U32DeclarationIndex) -> CollectionModuleAnalysisV1:
