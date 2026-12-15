@@ -1,4 +1,7 @@
 use std.common.mcdc.model.{mcdc_mode_from_text, mcdc_mode_name}
+use compiler.driver.driver_entry_closure_core.{driver_resolve_closure_import_v1,
+    driver_closure_import_specs_v1, _driver_entry_import_dirname, _driver_physical_source_key}
+use compiler.common.source_root_resolution.{SourceRootResolutionV1}
 
 # The MC/DC probe owner is a hidden ABI edge: the program entry calls its
 # configure function (emit_mcdc_runtime_configuration) without an authored
@@ -23,3 +26,49 @@ pub fn native_build_mcdc_closure_spec_v1(mode_text: text) -> text:
 pub fn native_build_mcdc_owner_unadmitted_error_v1(spec: text, resolved: text, roots: [text]) -> text:
     if spec == "" or resolved != "": return ""
     "MCDC-E-PROBE-OWNER-UNADMITTED: MC/DC mode requires '{spec}', which is not under the admitted source roots [{roots.join(", ")}]; the hidden probe edge cannot be compiled from these roots"
+
+# Bound on the owner walk; the static probe closure is ~10 files.
+val NATIVE_BUILD_MCDC_OWNER_MAX_FILES_V1: i64 = 256
+
+# Option A, minimal closure: the owner and its transitive imports, resolved
+# against checkout `lib_root` (src/lib) as a resolution-only root. The caller
+# admits exactly these files into the SCV snapshot, never the root itself.
+# [] when there is no owner, `lib_root` cannot resolve it, or the walk exceeds
+# the bound (the caller then refuses with MCDC-E-PROBE-OWNER-UNADMITTED).
+pub fn native_build_mcdc_owner_closure_v1(spec: text, lib_root: text) -> [text]:
+    if spec == "" or lib_root == "": return []
+    var files: [text] = []
+    match driver_resolve_closure_import_v1(spec, [lib_root], lib_root):
+        case SourceRootResolutionV1.Found(path): files.push(path)
+        case _: return []
+    if not files[0].starts_with(lib_root + "/"): return []
+    var seen: Dict<text, bool> = {}
+    seen[_driver_physical_source_key(files[0])] = true
+    var i = 0
+    while i < files.len():
+        val f = files[i]
+        i = i + 1
+        val importer_dir = _driver_entry_import_dirname(f)
+        for mp in driver_closure_import_specs_v1(f):
+            match driver_resolve_closure_import_v1(mp, [lib_root], importer_dir):
+                case SourceRootResolutionV1.Found(path):
+                    val key = _driver_physical_source_key(path)
+                    if not seen.contains_key(key):
+                        seen[key] = true
+                        files.push(path)
+                        if files.len() > NATIVE_BUILD_MCDC_OWNER_MAX_FILES_V1: return []
+                case _: ()
+    files
+
+# The owner files (checkout-relative) that no explicit root already covers.
+pub fn native_build_mcdc_owner_extra_roots_v1(owner_rel: [text], root_rels: [text]) -> [text]:
+    var extra: [text] = []
+    for rel in owner_rel:
+        var covered = false
+        for raw_root in root_rels:
+            var root = raw_root
+            while root.len() > 1 and root.ends_with("/"):
+                root = root.substring(0, root.byte_len() - 1)
+            if root != "" and (rel == root or rel.starts_with(root + "/")): covered = true
+        if not covered: extra.push(rel)
+    extra

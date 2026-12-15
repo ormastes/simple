@@ -8,7 +8,8 @@ use std.spec
 use compiler.driver.driver_build.direct_fast_path_v1.{
     DIRECT_FAST_PATH_ROUTE_IN_PROCESS_V1, DIRECT_FAST_PATH_ROUTE_WORKER_POOL_V1,
     DirectFastPathRequestV1,
-    direct_fast_path_admitted_threads_v1,
+    direct_fast_path_admitted_threads_v1, direct_fast_path_serial_window_v1,
+    direct_fast_path_serial_policy_v1,
     direct_fast_path_policy_for_unified_pool_v1,
     direct_fast_path_unified_decide_v1}
 
@@ -47,3 +48,33 @@ describe "direct fast path thread count after pool admission":
             one_dirty_request(direct_fast_path_admitted_threads_v1(2, 2)), pol, true)
         expect(pooled.route).to_equal(DIRECT_FAST_PATH_ROUTE_WORKER_POOL_V1)
         expect(pooled.launch_workers).to_equal(2)
+
+describe "serial small-closure window for a one-worker pool":
+
+    it "opens the window only when admission leaves one worker":
+        expect(direct_fast_path_serial_window_v1(1, 3, 4)).to_equal(true)
+        expect(direct_fast_path_serial_window_v1(3, 1, 4)).to_equal(true)
+        expect(direct_fast_path_serial_window_v1(4, 1, 4)).to_equal(true)
+        expect(direct_fast_path_serial_window_v1(5, 1, 4)).to_equal(false)
+        expect(direct_fast_path_serial_window_v1(3, 2, 4)).to_equal(false)
+
+    it "routes a forced three-dirty build in process through the small-closure policy":
+        val pol = direct_fast_path_serial_policy_v1(direct_fast_path_policy_for_unified_pool_v1(), 3, 1, 4)
+        expect(pol.small_closure_max_modules).to_equal(4)
+        var req = one_dirty_request(direct_fast_path_admitted_threads_v1(2, 1))
+        req.total_modules = 3
+        req.dirty_modules = 3
+        val dec = direct_fast_path_unified_decide_v1(req, pol, true)
+        expect(dec.route).to_equal(DIRECT_FAST_PATH_ROUTE_IN_PROCESS_V1)
+        expect(dec.use_worker_pool).to_equal(false)
+        expect(dec.reason_code.starts_with("small-closure")).to_equal(true)
+        # Two admitted workers keep the unified pool policy unchanged.
+        val kept = direct_fast_path_serial_policy_v1(direct_fast_path_policy_for_unified_pool_v1(), 3, 2, 4)
+        expect(kept.small_closure_max_modules).to_equal(1)
+
+    it "clamps --threads 2 to one when only one module of a larger scope is dirty":
+        # admitted = min(parallel, dirty): scope 2, parallel 2, dirty 1.
+        var req = one_dirty_request(direct_fast_path_admitted_threads_v1(2, 1))
+        req.total_modules = 2
+        val dec = direct_fast_path_unified_decide_v1(req, direct_fast_path_policy_for_unified_pool_v1(), true)
+        expect(dec.route).to_equal(DIRECT_FAST_PATH_ROUTE_IN_PROCESS_V1)
