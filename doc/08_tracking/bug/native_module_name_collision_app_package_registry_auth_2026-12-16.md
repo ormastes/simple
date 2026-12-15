@@ -112,6 +112,21 @@ deleted; `src/app/package/mobile_cli.spl` stays.
 
 No compiler change: module names, symbols and cache keys are unchanged.
 
+Security follow-up (Fable review, 2026-12-16):
+- `save_token_to` writes with `file_atomic_write_mode(path, body, 0o600)`, so the
+  mode is set before the rename (the after-the-fact chmod is gone).
+- `expand_home_path` fails closed: "" when HOME is unset or empty and for any
+  `~user/...` form. `fetch_index_entry` and `clear_cache` refuse an empty cache
+  root. Before this, with HOME unset the path became `/.simple/...`, and
+  `~root/...` was written relative to the cwd. The red run of the new spec did
+  exactly that: it created `./~root/.simple/credentials.sdn`.
+- Credentials are read with one `file_read_regular_no_follow_bounded` call
+  (64 KiB cap), not a check followed by a plain read.
+- `test/01_unit/app/package/registry_auth_security_spec.spl`: 2/5 against the
+  pre-fix auth/config/index, 5/5 after.
+- Follow-up filed: `registry_client_status_bools_to_result_2026-12-16.md`.
+
+
 ## Verification (seed `bin/simple`, worktree `src/compiler`, 2026-12-16)
 
 - Before (at `e3f386e71a5`): `package_registry_single_owner_spec` 0/2
@@ -137,5 +152,6 @@ No compiler change: module names, symbols and cache keys are unchanged.
 
 Filed from this work (not fixed here):
 `registry_server_flat_index_matches_no_client_layout_2026-12-16.md`,
+`registry_client_status_bools_to_result_2026-12-16.md`,
 `seed_driver_dotted_dir_fallback_disagree_2026-12-16.md`,
 `llm_caret_new_agent_creation_hyphen_underscore_split_2026-12-16.md`.

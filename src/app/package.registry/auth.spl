@@ -1,14 +1,19 @@
 # Registry Authentication
 # GitHub PAT token management for GHCR access.
-# Credentials are read with a no-follow regular-file check and written
-# atomically with mode 0600.
+# Credentials are read with one bounded no-follow regular-file read and
+# written atomically with mode 0600 set before the rename.
 
 use std.nogc_sync_mut.io.env_ops.{env_get}
-use std.io_runtime.{file_exists, file_read, dir_create_all}
+use std.io_runtime.{dir_create_all}
 use std.nogc_sync_mut.io.dir_ops.{is_dir}
-use std.nogc_sync_mut.io.file_ops.{file_atomic_write, package_chmod, file_is_regular_no_follow}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded}
+use std.nogc_sync_mut.sffi.fs.{file_atomic_write_mode}
+
 use app.package.registry.types (Credentials)
 use app.package.registry.config (default_config, expand_home_path)
+
+# Credentials files are a few lines; anything larger is rejected unread.
+val CREDENTIALS_MAX_BYTES: i64 = 65536
 
 fn _parent_dir(path: text) -> text:
     var last = -1
@@ -52,9 +57,13 @@ pub fn resolve_credentials_from(credentials_path: text) -> Credentials:
     if env_token != "":
         return Credentials(token: env_token, token_type: "Bearer")
     val expanded = expand_home_path(credentials_path)
-    if expanded == "" or not file_exists(expanded) or not file_is_regular_no_follow(expanded):
+    if expanded == "":
         return Credentials(token: "", token_type: "Bearer")
-    val content = file_read(expanded)
+    # One no-follow, regular-file, size-bounded read: no check-then-read race.
+    val read = file_read_regular_no_follow_bounded(expanded, CREDENTIALS_MAX_BYTES)
+    if read.is_err():
+        return Credentials(token: "", token_type: "Bearer")
+    val content = read.unwrap()
     var token = ""
     var token_type = "Bearer"
     for raw_line in content.split("\n"):
@@ -83,10 +92,9 @@ pub fn save_token_to(token: text, credentials_path: text) -> bool:
         if not dir_create_all(parent):
             return false
     val body = "registry:\n  token: {token}\n  type: Bearer\n"
-    if not file_atomic_write(expanded, body):
-        return false
-    val _ = package_chmod(expanded, 0o600)
-    true
+    # Mode 0600 is applied to the temp file before the rename, so the token is
+    # never visible with a wider mode.
+    file_atomic_write_mode(expanded, body, 0o600)
 
 @allow(primitive_api) # reason: boolean credential persistence status matches existing save_token signature
 pub fn save_token(token: text) -> bool:
