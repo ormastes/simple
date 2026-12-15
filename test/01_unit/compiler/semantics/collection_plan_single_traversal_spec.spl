@@ -23,6 +23,11 @@ empty-registry and invalid-function-symbol gates, plus one three-filter builtin
 bracket chain over a declared struct (literal predicates only; no u32 range
 recipe or projected map). This is a visit-count bound, not a
 measured wall-time claim.
+`declaration_index_builds` is only the sum of the `builds` values the helper
+returns and the code keeps. It does not detect an extra index built through the
+helper with its count discarded, any raw `U32DeclarationIndex.new`
+(collection_plan_analysis.spl standalone collector, driver_collection_planner.spl,
+processing_query_expansion.spl), or whether the per-struct cache was hit.
 
 ## Verification guidance and troubleshooting
 An equality failure means the single walk changed a fact, a plan, its order or
@@ -47,7 +52,9 @@ use compiler.semantics.perf_facts.types.*
 use compiler.semantics.perf_facts.collector.{collect_hir_perf_facts}
 use compiler.semantics.perf_facts.u32_range_field_identity.{U32DeclarationIndex}
 use compiler.semantics.perf.collection_plan_analysis.{
-    CollectionRegionAnalysisV1, CollectionRegionCollectorV1, analyze_collection_module_v1}
+    CollectionRegionAnalysisV1, CollectionRegionCollectorV1, analyze_collection_module_v1,
+    collection_scope_u32_ranges}
+use compiler.hir.hir_operators.{HirBinOp}
 
 fn ts_span(line: i64) -> Span:
     Span.at(line, line, 1)
@@ -365,3 +372,115 @@ describe "collection module analysis is one HIR traversal":
             expect(generic - one_pass).to_equal(ts_loop_result_type_frames(module))  # oracle: one generic pass minus exactly the for/loop result-type subtrees
             val analysis = analyze_collection_module_v1(module, registry)
             expect(analysis.hir_frames_visited).to_equal(one_pass)  # oracle: the whole analysis spends exactly one facts pass, not facts plus a second region walk
+
+fn ts_u32_digest() -> text:
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+fn ts_u32_type() -> HirType:
+    ts_ty(HirTypeKind.Int(32, false))
+
+fn ts_u32_literal(value: i64, line: i64) -> HirExpr:
+    ts_expr(HirExprKind.IntLit(value, Some("u32")), ts_u32_type(), line)
+
+fn ts_u32_field(row_id: i64, line: i64) -> HirExpr:
+    val row = ts_expr(HirExprKind.Var(SymbolId(id: row_id)), ts_record_type(), line)
+    ts_expr(HirExprKind.Field(row, "n", Some(SymbolId(id: 80))), ts_u32_type(), line)
+
+fn ts_u32_bound(op: HirBinOp, row_id: i64, value: i64, line: i64) -> HirExpr:
+    ts_expr(HirExprKind.Binary(op, ts_u32_field(row_id, line), ts_u32_literal(value, line)),
+        ts_ty(HirTypeKind.Bool), line)
+
+# `rows.filter(\r: r.n >= 3u32 and r.n <= 9u32)` over record 70 whose member n
+# is declared with `field_type`; `path` is the module path.
+fn ts_u32_range_module(field_type: HirType, path: text) -> HirModule:
+    val row = HirParam(symbol: SymbolId(id: 71), name: "r", type_: ts_record_type(),
+        has_default: false, default: ts_unit(), span: ts_span(3), is_mutable: false)
+    val both = ts_expr(HirExprKind.Binary(HirBinOp.And, ts_u32_bound(HirBinOp.GtEq, 71, 3, 3),
+        ts_u32_bound(HirBinOp.LtEq, 71, 9, 3)), ts_ty(HirTypeKind.Bool), 3)
+    val predicate = ts_expr(HirExprKind.Lambda([row], both, []), ts_ty(HirTypeKind.Bool), 3)
+    val rows = ts_expr(HirExprKind.NamedVar(SymbolId(id: 69), "rows"), ts_rows_type(), 2)
+    val filter = ts_expr(HirExprKind.MethodCall(rows, "filter",
+        [HirCallArg(has_name: false, name: "", value: predicate, span: ts_span(3))],
+        MethodResolution.BuiltinCollection(CollectionBuiltinOperation.ArrayFilter)),
+        ts_rows_type(), 3)
+    val field = HirField(symbol: SymbolId(id: 80), name: "n", type_: field_type,
+        has_default: false, default: ts_unit(), visibility: Visibility.Private, is_public: false,
+        is_volatile: false, has_bits_attr: false, bits_width: 0,
+        has_fixed_address: false, fixed_address: 0, span: ts_span(1))
+    var structs: Dict<SymbolId, HirStruct> = {}
+    structs[SymbolId(id: 70)] = HirStruct(symbol: SymbolId(id: 70), name: "Rec", type_params: [],
+        fields: [field], visibility: Visibility.Private, is_public: false,
+        has_doc_comment: false, doc_comment: "", span: ts_span(1),
+        has_layout_attr: false, layout_attr: layoutattr_default_(),
+        has_platform_attr: false, platform_has_error: false,
+        platform_has_warning: false, platform_diagnostic_message: "",
+        platform_diagnostic_line: 0, is_generic_template: false,
+        has_specialization_of: false, specialization_of: "",
+        type_bindings: {})
+    var module = ts_module_with_structs([ts_function(20, false, ts_block([filter]))], structs)
+    module.path = path
+    module
+
+describe "collection module analysis reports one helper build of the declaration index":
+    it "reports one helper build and scopes one declared U32 range with or without a digest":
+        # @req REQ-009
+        # @capture(statistics): declaration index constructions, plan count and declared range count with and without a body digest
+        step("Analyze a declared u32 range filter bare and with a body digest")
+        val module = ts_u32_range_module(ts_u32_type(), "fixture.spl")
+        val registry = CollectionOperationRegistry.new("bracket-v1")
+        val bare = analyze_collection_module_v1(module, registry)
+        val digested = analyze_collection_module_v1(module, registry, ts_u32_digest())
+        expect(bare.plans.len()).to_equal(1)  # oracle: one two-node range filter plan
+        expect(bare.plans[0].nodes.len()).to_equal(2)  # oracle: Source plus Filter
+        expect(bare.plans[0].nodes[1].u32_range.?).to_equal(true)  # oracle: the filter carries the bound range
+        expect(bare.declared_u32_ranges.len()).to_equal(0)  # oracle: no descriptor without a digest
+        expect(bare.declaration_index_builds).to_equal(1)  # oracle: the analysis reports one helper build
+        expect(digested.declaration_index_builds).to_equal(1)  # oracle: descriptor scoping adds no reported helper build
+        expect(digested.declared_u32_ranges.len()).to_equal(1)  # oracle: the single range plan is scoped
+        expect(digested.blockers.len()).to_equal(0)
+        expect(digested.plans).to_equal(bare.plans)
+        expect(digested.hir_frames_visited).to_equal(bare.hir_frames_visited)
+
+    it "counts a second index only when a standalone caller scopes a finished analysis":
+        # @req REQ-009
+        # @capture(statistics): index constructions after a standalone scoping call; descriptor equality with the in-analysis result
+        step("Scope a bare analysis through the public standalone function")
+        val module = ts_u32_range_module(ts_u32_type(), "fixture.spl")
+        val registry = CollectionOperationRegistry.new("bracket-v1")
+        val bare = analyze_collection_module_v1(module, registry)
+        val standalone = collection_scope_u32_ranges(module, bare, ts_u32_digest())
+        val inline = analyze_collection_module_v1(module, registry, ts_u32_digest())
+        expect(standalone.declaration_index_builds).to_equal(2)  # negative: no index to reuse, so the counter must not stay at one
+        expect(inline.declared_u32_ranges.len()).to_equal(1)
+        expect(standalone.declared_u32_ranges.len()).to_equal(1)
+        expect(standalone.declared_u32_ranges).to_equal(inline.declared_u32_ranges)
+        expect(standalone.blockers).to_equal(inline.blockers)
+        expect(standalone.declaration_body_digest).to_equal(inline.declaration_body_digest)
+
+    it "reports the same non-empty blocker through both scoping paths when the declaration artifact is missing":
+        # @req REQ-009
+        # @capture(statistics): blocker text and descriptor count for a module without a path, inline vs standalone
+        step("Scope a range plan whose module has no path")
+        val module = ts_u32_range_module(ts_u32_type(), "")
+        val registry = CollectionOperationRegistry.new("bracket-v1")
+        val bare = analyze_collection_module_v1(module, registry)
+        val standalone = collection_scope_u32_ranges(module, bare, ts_u32_digest())
+        val inline = analyze_collection_module_v1(module, registry, ts_u32_digest())
+        expect(inline.blockers.len()).to_equal(1)  # oracle: scoping refuses the pathless module once
+        expect(inline.blockers[0]).to_equal("collection-column-missing-declaration-artifact")
+        expect(inline.declared_u32_ranges.len()).to_equal(0)
+        expect(standalone.blockers).to_equal(inline.blockers)
+        expect(standalone.declared_u32_ranges).to_equal(inline.declared_u32_ranges)
+
+    it "admits no range plan when the declared field is not u32":
+        # @req REQ-009
+        # @capture(statistics): plan and descriptor counts for a mismatching declaration
+        step("Analyze the same filter over a record whose member is i64")
+        val module = ts_u32_range_module(ts_ty(HirTypeKind.Int(64, true)), "fixture.spl")
+        val registry = CollectionOperationRegistry.new("bracket-v1")
+        val inline = analyze_collection_module_v1(module, registry, ts_u32_digest())
+        val standalone = collection_scope_u32_ranges(module, analyze_collection_module_v1(module, registry), ts_u32_digest())
+        expect(inline.declared_u32_ranges.len()).to_equal(0)  # negative: the declaration disagrees with the bound field
+        expect(inline.plans.len()).to_equal(0)
+        expect(standalone.declared_u32_ranges).to_equal(inline.declared_u32_ranges)
+        expect(standalone.blockers).to_equal(inline.blockers)
