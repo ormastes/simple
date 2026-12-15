@@ -408,12 +408,16 @@ Change:
 - `file_worker_unit_interface_hir_default_v1(raw_flag, unit_active, unit_tldr_on)`
   names the default: `explicit` (env wins), `default-tldr-unit` (on, unchanged),
   `default-closure-walk` (off), `default-not-unit` (off).
-- Every per-file unit child, and any process that sets
-  `SIMPLE_FILE_WORKER_INTERFACE_HIR`, now prints `[file-worker] hir-residency
+- Every per-file unit child now prints `[file-worker] hir-residency
   armed|refused reason=<r> flag_source=<s> keep_full_rows=<n>`. A unit with no
-  keep-full rows now prints `refused reason=no-targets` instead of nothing. A
-  process that only inherits `SIMPLE_MIR_SHARD_INTERFACE_HIR` decides only when it
-  recorded keep-full rows, as before, so shard children print no extra line.
+  keep-full rows now prints `refused reason=no-targets` instead of nothing; it
+  does not latch the arm (as before). A non-unit process (the parent, MIR shard
+  children) decides only when a flag is set AND it recorded keep-full rows, as
+  before, so a build-wide export of either flag prints no extra line there.
+- The flag value is kept verbatim (`FileWorkerUnitIfaceDefaultV1{flag, source}`),
+  so only an exact `1` arms; `1 ` (cmd.exe `set X=1 && ...`) refuses `flag-off`.
+  Review fix (Fable, PR #17509): the first revision joined flag and source with
+  a space and split it, which armed on `1 `.
 
 Not changed: the closure-walk route (`SIMPLE_UNIT_TLDR_IMPORTS=0`) stays opt-in
 (`SIMPLE_FILE_WORKER_INTERFACE_HIR=1`). Its selection rule and refusals are the
