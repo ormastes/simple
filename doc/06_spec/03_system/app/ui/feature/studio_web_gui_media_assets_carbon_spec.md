@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 4 | 4 | 0 | 0 |
+| 5 | 5 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -267,23 +267,96 @@ assert_true(_has_png_magic(base + "/tui_7theme_icon_css_proof.png"))
 
 </details>
 
+#### validates offline simple-spk-archive/1 atomic rollback, 4-tier JXL GPU/SIMD provenance routing, and SIL OFL theme_html showcase (REQ-SWGM-005, REQ-SWGM-007, REQ-SWGM-009)
+
+- Build and verify simple-spk-archive/1 with --frozen --registry-lock and atomic rollback
+   - Expected: ok_res.store.active_generation equals `1`
+   - Expected: rb_res.store.active_generation equals `1`
+- Verify 4-tier JXL provenance routing and 4-wide SIMD YCoCg equivalence
+   - Expected: jxl_provenance_tier_label(hw.provenance) equals `gpu_paint_direct_present`
+   - Expected: jxl_provenance_tier_label(sw_icd.provenance) equals `cpu_paint_vulkan_present`
+   - Expected: r_s4.len() equals `5`
+   - Expected: r_s4[4] equals `r_sc[4]`
+- Verify clean-room SIL OFL theme_showcase.html and <6KB simple_default.css
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 48 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Build and verify simple-spk-archive/1 with --frozen --registry-lock and atomic rollback")
+val asset_bytes = text_to_utf8_bytes("iceman-spk-jxl-payload")
+val asset_sha = sha256_u8_hex(asset_bytes).lower()
+val snap_sha = sha256_text("spk-snap-v1").lower()
+val man = IconAssetPackManifest(
+    schema: ICON_ASSET_MANIFEST_SCHEMA_V1,
+    package_name: STUDIO_ICONS_PACKAGE_NAME,
+    version: "1.0.0",
+    generation: 1,
+    snapshot_sha256: snap_sha,
+    variants: [
+        IconAssetVariant(icon_id: "brand.iceman", theme_id: "liquid_dark", scale_px: 64, format: IconAssetFormat.Jxl, rel_path: "icons/iceman.jxl", sha256_hex: asset_sha, animated: false, master_px: 128)
+    ]
+)
+val built = icon_spk_build_offline_archive(man, [UstarFile(path: "icons/iceman.jxl", mode: 420, data: asset_bytes)])
+assert_true(built.ok)
+val lock_entries = [IconSpkRegistryLockEntry(package_name: STUDIO_ICONS_PACKAGE_NAME, version: "1.0.0", archive_sha256: built.archive_sha256, snapshot_sha256: snap_sha)]
+val pol = icon_spk_frozen_install_policy()
+val store0 = icon_pack_snapshot_store_new()
+val ok_res = icon_spk_install_offline_atomic(store0, built.spk_bytes, pol, lock_entries)
+assert_true(ok_res.ok)
+expect(ok_res.store.active_generation).to_equal(1)
+
+val rb_res = icon_spk_install_offline_atomic(ok_res.store, built.spk_bytes, pol, [])
+assert_false(rb_res.ok)
+assert_true(rb_res.rolled_back)
+expect(rb_res.store.active_generation).to_equal(1)
+
+step("Verify 4-tier JXL provenance routing and 4-wide SIMD YCoCg equivalence")
+val big_req = ImageDecodeRequest.make([1u8, 2u8], "jxl", 512, 512, 0, ImageExecutionMode.FullGpuDecode, ImagePlaybackPolicy.StaticPoster, ImageAlphaAssociation.Straight, 1, 1000000, 1)
+val hw = jxl_route_execution(big_req, "vulkan", "NVIDIA RTX", true, true, false)
+expect(jxl_provenance_tier_label(hw.provenance)).to_equal("gpu_paint_direct_present")
+assert_true(hw.zero_readback)
+val sw_icd = jxl_route_execution(big_req, "vulkan", "Google SwiftShader", true, true, false)
+expect(jxl_provenance_tier_label(sw_icd.provenance)).to_equal("cpu_paint_vulkan_present")
+assert_false(sw_icd.zero_readback)
+val r_sc = jxl_rct_ycocg_to_argb_row_scalar([120, 40, 200, 10, 250], [8, -12, 4, 0, 16], [10, 6, -8, 12, -4], [255, 200, 128, 64, 255])
+val r_s4 = jxl_rct_ycocg_to_argb_row_simd4([120, 40, 200, 10, 250], [8, -12, 4, 0, 16], [10, 6, -8, 12, -4], [255, 200, 128, 64, 255])
+expect(r_s4.len()).to_equal(5)
+expect(r_s4[4]).to_equal(r_sc[4])
+
+step("Verify clean-room SIL OFL theme_showcase.html and <6KB simple_default.css")
+val html = file_read("src/lib/common/ui/theme_html/theme_showcase.html") ?? ""
+val css = file_read("src/lib/common/ui/theme_html/simple_default.css") ?? ""
+assert_false(html.contains("Steve Jobs"))
+expect(html).to_contain("<picture")
+expect(css).to_contain("--app-content-well")
+expect(css).to_contain("backdrop-filter: none;")
+```
+
+</details>
+
 ## Scenario Summary
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 4 |
-| Active scenarios | 4 |
+| Total scenarios | 5 |
+| Active scenarios | 5 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
+
 
 </details>
 
 ## Carbon Verification & Visual Evidence Gallery
 
 - **Carbon GUI + Icon Audit:** `30 / 30 PASS` (`0` patent/trade-dress violations, `60` apps including `4` Ice Man marks + `10` Batch-2 launch apps, `[Lo]` badge distinct from `[Ld]`, `216` catalog action IDs / `31` registered crisp vector actions snapped on `16/20/24 px`, `66` fail-closed trademark holds).
-- **Pure-Simple Media Pipeline:** Bounded `GIF87a/89a` LZW + `JPEG XL` ISOBMFF/Modular RGBA decode wired into `BrowserSession` and `ImageLeaseCache` with straight-to-premultiplied conversion.
-- **Web & TUI Parity:** `<picture>` progressive fallback emitter, opaque `--app-content-well` CSS (`backdrop-filter: none`), and all `7` Studio themes + `high_contrast` + `mono` 24-bit TrueColor TUI CSS (`anim=false`).
+- **Pure-Simple Media & Execution Router:** Bounded `GIF87a/89a` LZW + `JPEG XL` ISOBMFF/Modular RGBA decode wired into `BrowserSession` and `ImageLeaseCache` (`premultiply_argb_buffer`), plus 4-tier provenance routing (`software`, `cpu_paint_vulkan_present`, `gpu_paint_diag_readback`, `gpu_paint_direct_present`), `<= 64 px` fast-path / software-ICD exclusion, and 4-wide SIMD YCoCg/premultiply row kernels (`jxl_execution_router.spl`).
+- **Offline `.spk` Packaging & Web/TUI Parity:** `simple-spk-archive/1` (`metadata/package.sdn` first entry, `--frozen --registry-lock`, atomic generation rollback in `icon_spk_archive.spl`), `<picture>` progressive fallback + clean-room SIL OFL `theme_showcase.html` & `< 6 KB` `simple_default.css` (`--app-content-well`, `backdrop-filter: none;`), and all `7` Studio themes + `high_contrast` + `mono` 24-bit TrueColor TUI CSS (`anim=false`).
 
 ![Studio 60-App & 31-Action Catalog — Liquid Dark](../../../../image/03_system/app/ui/feature/studio_web_gui_media_assets_carbon_spec/studio_icons_60_liquid_dark.png)
 ![Studio 60-App & 31-Action Catalog — Aqua Light](../../../../image/03_system/app/ui/feature/studio_web_gui_media_assets_carbon_spec/studio_icons_60_aqua_light.png)

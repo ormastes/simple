@@ -7,7 +7,7 @@
 - **Total Features:** 9
 - **Complete Documentation:** 9
 - **Stubs Remaining:** 0
-- **Total Lines:** 782
+- **Total Lines:** 854
 - **Warnings:** 12
 
 ---
@@ -22,7 +22,7 @@
 | [SCV Build Change Feed v1 Specification](03_system/app/buildrunner/feature/scv_build_change_feed_v1_spec.md) | Partial | N/A | 2 | 40% | 52 lines |
 | [BuildRunner Hello World Acceptance Specification](03_system/app/buildrunner/feature/hello_buildrunner_acceptance_spec.md) | Partial | N/A | 5 | 40% | 73 lines |
 | [SCV BuildRunner & Read-Only Gateway Phase 3 Acceptance Specification](03_system/app/buildrunner/feature/scv_buildrunner_gateway_phase3_spec.md) | Partial | N/A | 6 | 40% | 68 lines |
-| [Studio Web, GUI, UI & Media Assets — Carbon System Spec](03_system/app/ui/feature/studio_web_gui_media_assets_carbon_spec.md) | Active | N/A | 4 | 100% | 291 lines |
+| [Studio Web, GUI, UI & Media Assets — Carbon System Spec](03_system/app/ui/feature/studio_web_gui_media_assets_carbon_spec.md) | Active | N/A | 5 | 100% | 363 lines |
 
 ## Other (1 features)
 
