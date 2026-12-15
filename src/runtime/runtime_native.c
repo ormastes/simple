@@ -18479,6 +18479,26 @@ bool rt_file_unlock(int64_t handle) {
 #endif
 }
 
+/* Contract violations in rt_io_file_* RAISE (owner decision 2026-12-09, bug
+ * native_c_runtime_io_file_contract_sentinel_vs_raise_2026-12-09): a bad open
+ * mode, a negative fd, a bad seek whence, a negative SEEK_SET offset or a
+ * negative read size is a caller bug, not an OS failure. The seed interpreter
+ * (interpreter_extern/io_file.rs) and the self-hosted interpreter
+ * (interpreter_run_abi.spl) raise with the texts below; the C runtime has no
+ * catchable raise (rt_exception_throw is declared, never defined), so it
+ * panics. Genuine OS failures keep their -1 / NIL / false results. */
+static void rt_io_file_contract_raise(const char* msg) {
+    spl_panic(msg);
+}
+
+static void rt_io_file_require_fd(int64_t fd, const char* symbol) {
+    if (fd < 0) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "%s: argument 0 must be a valid file descriptor", symbol);
+        rt_io_file_contract_raise(msg);
+    }
+}
+
 /* Canonical descriptor provider for std.nogc_sync_mut.io.FileHandle. Mode
  * encoding matches runtime/src/value/sffi/file_io/io_file.rs exactly:
  * 0 read, 1 write/create/truncate, 2 read/write/create, 3 append/create. */
@@ -18491,7 +18511,12 @@ int64_t rt_io_file_open(const uint8_t* path_ptr, uint64_t path_len, int64_t mode
         case 1: flags = O_WRONLY | O_CREAT | O_TRUNC; break;
         case 2: flags = O_RDWR | O_CREAT; break;
         case 3: flags = O_WRONLY | O_CREAT | O_APPEND; break;
-        default: return -1;
+        default: {
+            char msg[96];
+            snprintf(msg, sizeof(msg), "rt_io_file_open: invalid mode %lld", (long long)mode);
+            rt_io_file_contract_raise(msg);
+            return -1;
+        }
     }
 #if defined(_WIN32)
     flags |= _O_BINARY;
@@ -18519,7 +18544,8 @@ int64_t rt_io_file_open_append(const uint8_t* path_ptr, uint64_t path_len) {
 /* Canonical FileHandle close ABI. The descriptor originates from
  * rt_io_file_open above; invalid descriptors fail closed. */
 bool rt_io_file_close(int64_t fd) {
-    if (fd < 0 || fd > INT_MAX) return false;
+    rt_io_file_require_fd(fd, "rt_io_file_close");
+    if (fd > INT_MAX) return false;
 #if defined(_WIN32)
     return _close((int)fd) == 0;
 #else
@@ -18646,11 +18672,13 @@ static int64_t io_file_read_all_impl(int64_t fd, bool binary_descriptor) {
 }
 
 int64_t rt_io_file_read_all(int64_t fd) {
+    rt_io_file_require_fd(fd, "rt_io_file_read_all");
     return io_file_read_all_impl(fd, false);
 }
 
 /* Only for a descriptor opened explicitly in binary mode by its caller. */
 int64_t rt_io_file_read_all_binary(int64_t fd) {
+    rt_io_file_require_fd(fd, "rt_io_file_read_all");
     return io_file_read_all_impl(fd, true);
 }
 
@@ -18674,8 +18702,13 @@ int64_t rt_io_file_read_all_binary(int64_t fd) {
  * io_file.rs::rt_io_file_read exactly: buffer sized to `size`, truncated to
  * the actual byte count returned. Empty (not NIL) at EOF; NIL on error. */
 int64_t rt_io_file_read(int64_t fd, int64_t size) {
-    if (fd < 0 || fd > INT_MAX) return rt_core_nil();
-    if (size < 0) return rt_core_nil();
+    rt_io_file_require_fd(fd, "rt_io_file_read");
+    if (size < 0) {
+        char msg[96];
+        snprintf(msg, sizeof(msg), "rt_io_file_read: size must be non-negative, got %lld", (long long)size);
+        rt_io_file_contract_raise(msg);
+    }
+    if (fd > INT_MAX) return rt_core_nil();
     uint64_t usize = (uint64_t)size;
     uint8_t* buf = NULL;
     if (usize != 0) {
@@ -18781,17 +18814,23 @@ bool rt_io_file_write_all(int64_t fd, const uint8_t* data_ptr, uint64_t data_len
 /* Seek. `whence`: 0 SEEK_SET, 1 SEEK_CUR, 2 SEEK_END. Returns the new
  * absolute position, or -1 on error. Matches io_file.rs::rt_io_file_seek. */
 int64_t rt_io_file_seek(int64_t fd, int64_t offset, int64_t whence) {
-    if (fd < 0 || fd > INT_MAX) return -1;
+    rt_io_file_require_fd(fd, "rt_io_file_seek");
     int native_whence;
     switch (whence) {
         case 0:
-            if (offset < 0) return -1;
+            if (offset < 0) rt_io_file_contract_raise("rt_io_file_seek: negative SEEK_SET offset");
             native_whence = SEEK_SET;
             break;
         case 1: native_whence = SEEK_CUR; break;
         case 2: native_whence = SEEK_END; break;
-        default: return -1;
+        default: {
+            char msg[96];
+            snprintf(msg, sizeof(msg), "rt_io_file_seek: invalid whence %lld", (long long)whence);
+            rt_io_file_contract_raise(msg);
+            return -1;
+        }
     }
+    if (fd > INT_MAX) return -1;
 #if defined(_WIN32)
     __int64 pos = _lseeki64((int)fd, offset, native_whence);
     return (pos < 0) ? -1 : (int64_t)pos;

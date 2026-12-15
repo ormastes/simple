@@ -42,6 +42,14 @@ int main(void) { puts("SKIP: rt_bootstrap_c_lane_bucket2_misc_selfcheck is POSIX
 #include <signal.h>
 #include <sys/wait.h>
 
+/* runtime_native.o alone does not define spl_panic (the archive takes it from
+ * runtime.c); rt_io_file_* contract violations reference it since
+ * 2026-12-09's raise decision. Same observable contract: print, abort. */
+void spl_panic(const char* msg) {
+    fprintf(stderr, "PANIC: %s\n", msg ? msg : "");
+    abort();
+}
+
 extern int64_t rt_time_now_seconds(void);
 /* rt_remove takes a single boxed RuntimeValue text handle (see the code
  * comment beside its definition for the disassembly evidence), not a raw
