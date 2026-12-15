@@ -919,6 +919,16 @@ fn moduleloader_release_native_group_data(self: LazyModuleLoader,
     self.native_group_data_sections = updated
     all_released
 
+# Drop the shared provider's cached SMF/object bytes for `path` so a later
+# load or pin reads the file again instead of a stale image (the provider is a
+# value copy of provider_cell[0]: store it back). No-op before the provider
+# exists.
+fn moduleloader_invalidate_provider_bytes(self: LazyModuleLoader, path: text):
+    if self.provider_cell.has(0):
+        var provider = self.provider_cell[0]
+        provider.invalidate_module(path)
+        self.provider_cell[0] = provider
+
 fn moduleloader_unload(self: LazyModuleLoader, path: text):
     # Compatibility facade: a refused release preserves every owner resource.
     _ = moduleloader_try_unload_v1(self, path)
@@ -937,9 +947,11 @@ fn moduleloader_try_unload_v1(self: LazyModuleLoader, path: text) -> Result<bool
     7. Module cache entry
     """
     if not self.modules.has(path):
+        moduleloader_invalidate_provider_bytes(self, path)
         return Ok(false)
     if moduleloader_jit_service_created(self) and self.jit_cell[0].exec_mapper.owner_is_retained(path):
         return Err("SMF-E-LIFETIME-UNQUALIFIED: unload requires executable call/export/dependency draining: {path}")
+    moduleloader_invalidate_provider_bytes(self, path)
 
     # A loaded module implies the lifecycle and JIT (exec-mapper host)
     # services already exist; ensure_* here is a cheap fetch.
