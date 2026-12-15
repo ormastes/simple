@@ -544,6 +544,12 @@ pub struct MirLowerer<'a> {
     /// Stored array-local values (`HirExpr` address) that get a private
     /// `rt_array_copy` (`stored_array_copy.rs`).
     pub(super) stored_array_copies: HashSet<usize>,
+    /// Stored value-struct places (`HirExpr` address) whose struct copy gets
+    /// private buffers at these array-field paths (`stored_array_copy.rs`).
+    pub(super) struct_array_copies: HashMap<usize, Vec<Vec<usize>>>,
+    /// Lowered registers of those places, consumed by the `copy_if_value_type`
+    /// that copies them.
+    pub(super) pending_struct_array_copies: HashMap<VReg, Vec<Vec<usize>>>,
     /// `stored_array_copy.rs` type-reachability memo `(ty, class) -> holds`,
     /// valid for the current `type_registry` (cleared when it is set).
     pub(super) stored_array_reach_memo: std::cell::RefCell<HashMap<(TypeId, TypeId), bool>>,
@@ -806,6 +812,8 @@ impl<'a> MirLowerer<'a> {
             aliased_struct_params: HashSet::new(),
             struct_copy_elided_lets: HashSet::new(),
             stored_array_copies: HashSet::new(),
+            struct_array_copies: HashMap::new(),
+            pending_struct_array_copies: HashMap::new(),
             stored_array_reach_memo: Default::default(),
             struct_return_releases: Default::default(),
             struct_release_ready: std::collections::HashSet::new(),
@@ -932,6 +940,8 @@ impl<'a> MirLowerer<'a> {
             aliased_struct_params: HashSet::new(),
             struct_copy_elided_lets: HashSet::new(),
             stored_array_copies: HashSet::new(),
+            struct_array_copies: HashMap::new(),
+            pending_struct_array_copies: HashMap::new(),
             stored_array_reach_memo: Default::default(),
             struct_return_releases: Default::default(),
             struct_release_ready: std::collections::HashSet::new(),
@@ -1543,7 +1553,7 @@ impl<'a> MirLowerer<'a> {
         // writes through the shared inner block (2026-08-10 bug).
         let mut path = vec![name.clone()];
         let deep_fields = Self::struct_deep_fields(registry, &self.type_value_kinds, fields, &mut path);
-        self.with_func(|func, current_block| {
+        let dest = self.with_func(|func, current_block| {
             let dest = func.new_vreg();
             let block = func.block_mut(current_block).unwrap();
             block.instructions.push(MirInst::AggregateCopy {
@@ -1557,7 +1567,12 @@ impl<'a> MirLowerer<'a> {
                 deep_fields,
             });
             dest
-        })
+        })?;
+        // A planned stored value-struct place: its array fields too.
+        if let Some(paths) = self.pending_struct_array_copies.remove(&src) {
+            self.copy_struct_array_fields(dest, ty, &paths)?;
+        }
+        Ok(dest)
     }
 
     /// Field slots of struct `ty` that `copy_if_value_type` deep-copies into
@@ -4641,7 +4656,9 @@ impl<'a> MirLowerer<'a> {
         // loop pre-header read another function's slot.
         self.len_local_sources.clear();
         self.array_capacity_local_sources.clear();
-        self.stored_array_copies = self.plan_stored_array_copies(&func.body, func.params.len());
+        (self.stored_array_copies, self.struct_array_copies) =
+            self.plan_stored_array_copies(&func.body, func.params.len());
+        self.pending_struct_array_copies.clear();
         self.array_move_sites =
             super::array_move::compute_array_move_sites(
                 func,
