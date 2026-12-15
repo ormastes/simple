@@ -214,3 +214,8 @@ the real fix. Verify (needs a rebuilt seed): `bin/simple test
 test/01_unit/compiler/pipeline/cross_module_collision_detection_spec.spl` (first
 example was red because `_shared_helper`/`shared_public` were not named by
 default).
+
+## Wave 10 Lane 2 Lazy-Loader Owner Fix (2026-12-15)
+
+- Fixed `lazy_force_function` in `src/compiler/10.frontend/core/interpreter/module_loader_lazy.spl` to check `lazy_module_known(module_name)` fallback first, query `func_table_lookup_owned(file_path, fn_name)` instead of flat `func_table_lookup(fn_name)`, and call `func_table_register_owned(file_path, name, did)` + `decl_owner_file_set(did, file_path)` on forced `fn` / `extern fn` declarations.
+- Authored 2nd distinct prevention spec `test/01_unit/compiler/interpreter/lazy_loader_owner_collision_prevention_spec.spl`. Parse + HIR lowering of `module_loader_lazy.spl` passed inside a 661-module `rc-74` build; held at `verification_pending` for owner tree-consolidation decision (`src/app/io/**` vs `src/lib/nogc_sync_mut/io/**`) and `P4` `simple test` verification.

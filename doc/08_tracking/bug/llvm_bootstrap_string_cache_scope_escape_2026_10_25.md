@@ -1,6 +1,6 @@
 # LLVM direct translation scratch and bootstrap-cache lifetime
 
-**Status:** open
+**Status:** CLOSED (2026-12-15 rc-1.0.0-rc.74; `fca2b872e52` is ancestor of `da3618d33f`, verified natively on `rc-74` with `SIMPLE_BOOTSTRAP=1 SIMPLE_CODEGEN_MODULE_SCOPE=1`)
 
 The admitted LLVM file-emission path bypassed `compile_module_with_backend_scoped_v1`, so `SIMPLE_CODEGEN_MODULE_SCOPE=1` did not reclaim its translator scratch. The direct route is `compile_owned_aot_into_path_v2` → `BuiltinBackendCompileAdapter.compile_aot_into_path` → `compile_llvm_module_to_object_path` → `llvm_compile_module_direct_to_path`.
 

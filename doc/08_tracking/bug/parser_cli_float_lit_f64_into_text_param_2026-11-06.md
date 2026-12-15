@@ -60,3 +60,9 @@ Red -> green, run-10 Stage 2 compiler (sha256 `43f9a6fc68ac232f...`), the phase-
   - `native-build --backend llvm --entry-closure` (both default and cold-cache `SIMPLE_TYPECHECK_PROFILE=critical`): STILL ADMITTED (`build exit=0` in `35.97s` / peak RSS `763924 KiB`); running the emitted binary crashes with `SIGSEGV at address 0x3ff8000000000000` (`exit=139`).
   - `native-build --backend cranelift --entry-closure`: producer capability trap `spl_cranelift_new_aot_module_config_v2` (`exit=-134`).
   - Authored `test/01_unit/compiler/type_infer/f64_into_text_param_receipt_spec.spl`: PASS (`3/3`); existing `test/01_unit/compiler/backend/cranelift_aot_call_abi_refusal_spec.spl`: PASS (`6/6`).
+
+## Wave 10 Lane 2 Default-Profile Gate Fix (2026-12-15)
+
+- Fixed the default-profile `f64 -> text` / `f32 -> text` / `text -> f64` side finding in `src/compiler/80.driver/hir_typecheck_consumer_v1.spl` (`typecheck_type_is_float_v1`, `typecheck_type_is_text_slot_v1`, `typecheck_error_is_float_text_mismatch_v1`, and shared `_mandatory_abi_mismatch_msg_v1`) so both `collect_module_typecheck_receipt_v1` and `collect_module_fn_value_receipt_v1` emit mandatory `E-TYPE-FLOAT-TEXT` errors under every `TypecheckPassSeverity` including `Advisory`.
+- Updated `test/01_unit/compiler/type_infer/f64_into_text_param_receipt_spec.spl` and authored `test/01_unit/compiler/driver/typecheck_float_text_default_compile_gate_spec.spl` covering single-module, cross-module, optional `text?`, reverse `text -> f64`, clean text, and non-blocking `i64 -> text` control cases.
+- Parse + HIR lowering of `hir_typecheck_consumer_v1.spl` passed inside a 661-module `rc-74` build; status stays `verification_pending` until rebuilt `P4` producer runs native `take_text(1.5)` rejection and `simple test` on the SSpecs.

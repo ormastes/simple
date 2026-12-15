@@ -1,0 +1,246 @@
+# Prevention spec for Bug: riscv_gen2_stateful_retire_lineage_contract_2026-08-12
+# Verifies stateful Gen2 parcel-to-retirement lineage invariants fail closed on
+# reset skew, reset-cycle retirement, double dispatch, uncaptured/stale order
+# retirement, XLEN mismatch, and vacuous trace length, while validating the HWIR
+# retirement composition contract for RV32 and RV64 products.
+# @req REQ-SSPEC-COMPILER
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use hardware.riscv_common.core.gen2_retire_lineage.{
+    RiscvXlen, SignalLevel, ParcelLength, PrivilegeMode, RegWriteEnable,
+    TrapEvent, LineageFaultStatus, LineageVerdictStatus, TraceCoverage,
+    RetireOrder, InstructionParcel, GuestPc, GprIndex, RegValue,
+    TrapCause, TrapValue, Gen2ParcelCapture, Gen2RetireOutput,
+    gen2_lineage_init, gen2_lineage_step, check_gen2_retire_lineage_trace}
+use compiler.mir.hwir.types.{CoreConfig}
+use compiler.mir.hwir.retirement_composition.{
+    strict_zca_single_outstanding_retirement_composition}
+
+fn cap_idle(xlen: RiscvXlen, rst: SignalLevel) -> Gen2ParcelCapture:
+    Gen2ParcelCapture(
+        valid: SignalLevel.Low,
+        xlen: xlen,
+        privilege: PrivilegeMode.Machine,
+        original_parcel: InstructionParcel(value: 0),
+        original_length: ParcelLength.Compressed16,
+        pc_before: GuestPc(value: 0),
+        dispatch_accept: SignalLevel.Low,
+        rst: rst
+    )
+
+fn cap_dispatch(xlen: RiscvXlen, parcel: u32, length: ParcelLength, pc: i64) -> Gen2ParcelCapture:
+    Gen2ParcelCapture(
+        valid: SignalLevel.High,
+        xlen: xlen,
+        privilege: PrivilegeMode.Machine,
+        original_parcel: InstructionParcel(value: parcel),
+        original_length: length,
+        pc_before: GuestPc(value: pc),
+        dispatch_accept: SignalLevel.High,
+        rst: SignalLevel.Low
+    )
+
+fn ret_idle(xlen: RiscvXlen, rst: SignalLevel) -> Gen2RetireOutput:
+    Gen2RetireOutput(
+        valid: SignalLevel.Low,
+        order: RetireOrder(value: 0),
+        xlen: xlen,
+        privilege: PrivilegeMode.Machine,
+        original_instruction: InstructionParcel(value: 0),
+        canonical_instruction: InstructionParcel(value: 0),
+        instruction_length: ParcelLength.Compressed16,
+        pc_before: GuestPc(value: 0),
+        pc_after: GuestPc(value: 0),
+        rd: GprIndex(value: 0),
+        rd_write: RegWriteEnable.Disabled,
+        rd_value: RegValue(value: 0),
+        trap: TrapEvent.None,
+        cause: TrapCause(value: 0),
+        tval: TrapValue(value: 0),
+        protocol_fault: LineageFaultStatus.Clear,
+        rst: rst
+    )
+
+fn ret_commit(xlen: RiscvXlen, order: i64, parcel: u32, canonical: u32, length: ParcelLength, pc_before: i64, pc_after: i64) -> Gen2RetireOutput:
+    Gen2RetireOutput(
+        valid: SignalLevel.High,
+        order: RetireOrder(value: order),
+        xlen: xlen,
+        privilege: PrivilegeMode.Machine,
+        original_instruction: InstructionParcel(value: parcel),
+        canonical_instruction: InstructionParcel(value: canonical),
+        instruction_length: length,
+        pc_before: GuestPc(value: pc_before),
+        pc_after: GuestPc(value: pc_after),
+        rd: GprIndex(value: 1),
+        rd_write: RegWriteEnable.Enabled,
+        rd_value: RegValue(value: 42),
+        trap: TrapEvent.None,
+        cause: TrapCause(value: 0),
+        tval: TrapValue(value: 0),
+        protocol_fault: LineageFaultStatus.Clear,
+        rst: SignalLevel.Low
+    )
+
+describe "RISC-V Gen2 retire lineage contract prevention invariants":
+    it "rejects reset skew and retiring during synchronous reset":
+        step("Detect skewed reset between capture and retire producer")
+        val init_state = gen2_lineage_init(RiscvXlen.Rv32).unwrap()
+        val skew = gen2_lineage_step(
+            init_state,
+            cap_idle(RiscvXlen.Rv32, SignalLevel.High),
+            ret_idle(RiscvXlen.Rv32, SignalLevel.Low)
+        )
+        expect(skew.is_err()).to_equal(true)
+        expect(skew.unwrap_err()).to_contain("RISCV-GEN2-LINEAGE-E-RESET-SYNC")
+
+        step("Reject retire.valid asserted on active synchronous reset")
+        var rst_ret = ret_idle(RiscvXlen.Rv32, SignalLevel.High)
+        rst_ret.valid = SignalLevel.High
+        val rst_fire = gen2_lineage_step(
+            init_state,
+            cap_idle(RiscvXlen.Rv32, SignalLevel.High),
+            rst_ret
+        )
+        expect(rst_fire.is_err()).to_equal(true)
+        expect(rst_fire.unwrap_err()).to_contain("RISCV-GEN2-LINEAGE-E-RESET-RETIRE")
+
+    it "rejects uncaptured retire double dispatch and post-reset stale order leakage":
+        step("Reject retirement when single-outstanding slot is empty")
+        val s0 = gen2_lineage_init(RiscvXlen.Rv64).unwrap()
+        val uncaptured = gen2_lineage_step(
+            s0,
+            cap_idle(RiscvXlen.Rv64, SignalLevel.Low),
+            ret_commit(RiscvXlen.Rv64, 0, 0x0001u32, 0x00000013u32, ParcelLength.Compressed16, 0x1000, 0x1002)
+        )
+        expect(uncaptured.is_err()).to_equal(true)
+        expect(uncaptured.unwrap_err()).to_contain("RISCV-GEN2-LINEAGE-E-UNCAPTURED-RETIRE")
+
+        step("Reject overlapping dispatch while previous parcel has not retired")
+        val s1 = gen2_lineage_step(
+            s0,
+            cap_dispatch(RiscvXlen.Rv64, 0x0001u32, ParcelLength.Compressed16, 0x1000),
+            ret_idle(RiscvXlen.Rv64, SignalLevel.Low)
+        ).unwrap()
+        val double_disp = gen2_lineage_step(
+            s1,
+            cap_dispatch(RiscvXlen.Rv64, 0x4085u32, ParcelLength.Compressed16, 0x1002),
+            ret_idle(RiscvXlen.Rv64, SignalLevel.Low)
+        )
+        expect(double_disp.is_err()).to_equal(true)
+        expect(double_disp.unwrap_err()).to_contain("RISCV-GEN2-LINEAGE-E-DOUBLE-DISPATCH")
+
+        step("Reset clears occupied parcel and rejects pre-reset order/parcel replay")
+        val s_reset = gen2_lineage_step(
+            s1,
+            cap_idle(RiscvXlen.Rv64, SignalLevel.High),
+            ret_idle(RiscvXlen.Rv64, SignalLevel.High)
+        ).unwrap()
+        val s_after_new_disp = gen2_lineage_step(
+            s_reset,
+            cap_dispatch(RiscvXlen.Rv64, 0x4085u32, ParcelLength.Compressed16, 0x2000),
+            ret_idle(RiscvXlen.Rv64, SignalLevel.Low)
+        ).unwrap()
+        val stale_order = gen2_lineage_step(
+            s_after_new_disp,
+            cap_idle(RiscvXlen.Rv64, SignalLevel.Low),
+            ret_commit(RiscvXlen.Rv64, 1, 0x4085u32, 0x00100093u32, ParcelLength.Compressed16, 0x2000, 0x2002)
+        )
+        expect(stale_order.is_err()).to_equal(true)
+        expect(stale_order.unwrap_err()).to_contain("RISCV-GEN2-LINEAGE-E-ORDER")
+
+    it "rejects vacuous traces length skew and XLEN drift while passing non-vacuous reset-bounded traces":
+        step("Reject single-retire trace as vacuous")
+        val vacuous = check_gen2_retire_lineage_trace(
+            RiscvXlen.Rv32,
+            [
+                cap_dispatch(RiscvXlen.Rv32, 0x0001u32, ParcelLength.Compressed16, 0x100),
+                cap_idle(RiscvXlen.Rv32, SignalLevel.Low)
+            ],
+            [
+                ret_idle(RiscvXlen.Rv32, SignalLevel.Low),
+                ret_commit(RiscvXlen.Rv32, 0, 0x0001u32, 0x00000013u32, ParcelLength.Compressed16, 0x100, 0x102)
+            ]
+        )
+        expect(vacuous.status == LineageVerdictStatus.Failed).to_equal(true)
+        expect(vacuous.coverage == TraceCoverage.Vacuous).to_equal(true)
+        expect(vacuous.diagnostic).to_contain("RISCV-GEN2-LINEAGE-E-VACUOUS")
+
+        step("Reject trace length mismatch and XLEN mix")
+        val len_mismatch = check_gen2_retire_lineage_trace(
+            RiscvXlen.Rv32,
+            [cap_idle(RiscvXlen.Rv32, SignalLevel.Low)],
+            []
+        )
+        expect(len_mismatch.diagnostic).to_contain("RISCV-GEN2-LINEAGE-E-TRACE-LEN")
+
+        val xlen_mix = check_gen2_retire_lineage_trace(
+            RiscvXlen.Rv32,
+            [cap_dispatch(RiscvXlen.Rv64, 0x0001u32, ParcelLength.Compressed16, 0x100)],
+            [ret_idle(RiscvXlen.Rv32, SignalLevel.Low)]
+        )
+        expect(xlen_mix.diagnostic).to_contain("RISCV-GEN2-LINEAGE-E-XLEN-MIX")
+
+        step("Accept two clean non-overlapping retires separated by synchronous reset")
+        val passed = check_gen2_retire_lineage_trace(
+            RiscvXlen.Rv64,
+            [
+                cap_idle(RiscvXlen.Rv64, SignalLevel.High),
+                cap_dispatch(RiscvXlen.Rv64, 0x0001u32, ParcelLength.Compressed16, 0x400),
+                cap_idle(RiscvXlen.Rv64, SignalLevel.Low),
+                cap_dispatch(RiscvXlen.Rv64, 0x4085u32, ParcelLength.Compressed16, 0x402),
+                cap_idle(RiscvXlen.Rv64, SignalLevel.Low)
+            ],
+            [
+                ret_idle(RiscvXlen.Rv64, SignalLevel.High),
+                ret_idle(RiscvXlen.Rv64, SignalLevel.Low),
+                ret_commit(RiscvXlen.Rv64, 0, 0x0001u32, 0x00000013u32, ParcelLength.Compressed16, 0x400, 0x402),
+                ret_idle(RiscvXlen.Rv64, SignalLevel.Low),
+                ret_commit(RiscvXlen.Rv64, 1, 0x4085u32, 0x00100093u32, ParcelLength.Compressed16, 0x402, 0x404)
+            ]
+        )
+        expect(passed.status == LineageVerdictStatus.Passed).to_equal(true)
+        expect(passed.checked_retires.value).to_equal(2)
+        expect(passed.reset_count.value).to_equal(1)
+
+    it "validates closed HWIR retirement composition contracts and rejects tampered producers":
+        step("Materialize RV32 and RV64 retirement compositions and reject invalid module/producer identities")
+        val cfg32 = CoreConfig(
+            xlen: 32,
+            physical_address_bits: 32,
+            register_count: 32,
+            profile: "riscv-gen2-rv32-zca-cjal-critical",
+            isa_profile: "rv32i_zca",
+            compressed_decode_profile: "zca-common-critical"
+        )
+        val cfg64 = CoreConfig(
+            xlen: 64,
+            physical_address_bits: 56,
+            register_count: 32,
+            profile: "riscv-gen2-rv64-zca-addiw-critical",
+            isa_profile: "rv64i_zca",
+            compressed_decode_profile: "zca-common-critical"
+        )
+        val non_critical_cfg = CoreConfig(
+            xlen: 32,
+            physical_address_bits: 32,
+            register_count: 32,
+            profile: "riscv-gen2-rv32-zca-cjal-critical",
+            isa_profile: "rv32i_zca",
+            compressed_decode_profile: "zca-integer-rv32"
+        )
+        val ok32 = strict_zca_single_outstanding_retirement_composition("gen2_rv32_comp", cfg32, "arch_retire_rv32")
+        val ok64 = strict_zca_single_outstanding_retirement_composition("gen2_rv64_comp", cfg64, "arch_retire_rv64")
+        val empty_name = strict_zca_single_outstanding_retirement_composition("", cfg32, "arch_retire_rv32")
+        val wrong_profile = strict_zca_single_outstanding_retirement_composition("gen2_wrong_prof", non_critical_cfg, "arch_retire_rv32")
+        val same_entity = strict_zca_single_outstanding_retirement_composition(
+            "gen2_bad_comp",
+            cfg32,
+            "riscv_gen2_zca_rv32_cjal_single_outstanding_frontend"
+        )
+        expect(ok32.is_ok()).to_equal(true)
+        expect(ok64.is_ok()).to_equal(true)
+        expect(empty_name.is_err()).to_equal(true)
+        expect(wrong_profile.is_err()).to_equal(true)
+        expect(same_entity.is_err()).to_equal(true)

@@ -1,0 +1,76 @@
+# @req REQ-SSPEC-UNIT
+"""
+# Prevention spec for duplicate_public_symbols_differing_return_types_jit_misdispatch_2026-08-09
+
+Verifies that lazy span-based materialization (`lazy_force_function` in
+`src/compiler/10.frontend/core/interpreter/module_loader_lazy.spl`) isolates
+co-compiled modules defining the same symbol name (`shared_public`, `shared_arity`)
+by physical file ownership:
+- forcing module B after module A still parses and registers module B's body
+  rather than returning early on flat `func_table_lookup(fn_name)`,
+- `func_table_lookup_owned` and `decl_owner_file_get` keep both owners distinct,
+- `func_resolve_for_caller` resolves each module's own function and
+  `func_flat_lookup_for_caller` returns `FUNC_LOOKUP_AMBIGUOUS` (`-2`) for an
+  unowned caller without an explicit import.
+"""
+
+use std.spec.{describe, it, expect, step}
+use compiler.core.ast.{ast_reset, decl_get_name}
+use compiler.core.interpreter.eval_tables.{
+    FUNC_LOOKUP_AMBIGUOUS,
+    decl_owner_file_get,
+    func_flat_lookup_for_caller,
+    func_resolve_for_caller,
+    func_table_lookup_owned,
+    func_table_reset
+}
+use compiler.core.interpreter.module_loader_core.{module_loader_init}
+use compiler.core.interpreter.module_loader_lazy.{
+    lazy_force_function,
+    lazy_loader_reset,
+    load_module_lazy
+}
+
+val PROBE_FILE: text = "test/01_unit/compiler/pipeline/fixtures/probe_xmod_collision.spl"
+val FILE_A: text = "test/01_unit/compiler/pipeline/fixtures/xmod_collision_a.spl"
+val FILE_B: text = "test/01_unit/compiler/pipeline/fixtures/xmod_collision_b.spl"
+val CALLER_C: text = "test/01_unit/compiler/pipeline/fixtures/unowned_caller.spl"
+
+describe "lazy_force_function owner-scoped collision isolation":
+    it "registers distinct owned declarations when colliding modules are forced":
+        step("Reset interpreter tables and outline-load both colliding fixtures")
+        ast_reset()
+        func_table_reset()
+        module_loader_init()
+        lazy_loader_reset()
+
+        expect(load_module_lazy("xmod_collision_a", PROBE_FILE)).to_equal(1)
+        expect(load_module_lazy("xmod_collision_b", PROBE_FILE)).to_equal(1)
+
+        step("Force shared_public and shared_arity on module A then module B")
+        expect(lazy_force_function("xmod_collision_a", "shared_public")).to_equal(1)
+        expect(lazy_force_function("xmod_collision_a", "shared_arity")).to_equal(1)
+        expect(lazy_force_function("xmod_collision_b", "shared_public")).to_equal(1)
+        expect(lazy_force_function("xmod_collision_b", "shared_arity")).to_equal(1)
+
+        val pub_a = func_table_lookup_owned(FILE_A, "shared_public")
+        val pub_b = func_table_lookup_owned(FILE_B, "shared_public")
+        val arity_a = func_table_lookup_owned(FILE_A, "shared_arity")
+        val arity_b = func_table_lookup_owned(FILE_B, "shared_arity")
+
+        expect(pub_a >= 0).to_equal(true)
+        expect(pub_b >= 0).to_equal(true)
+        expect(pub_a != pub_b).to_equal(true)
+        expect(arity_a >= 0).to_equal(true)
+        expect(arity_b >= 0).to_equal(true)
+        expect(arity_a != arity_b).to_equal(true)
+
+        expect(decl_owner_file_get(pub_a)).to_equal(FILE_A)
+        expect(decl_owner_file_get(pub_b)).to_equal(FILE_B)
+        expect(decl_get_name(pub_b)).to_equal("shared_public")
+
+        expect(func_resolve_for_caller(FILE_A, "shared_public")).to_equal(pub_a)
+        expect(func_resolve_for_caller(FILE_B, "shared_public")).to_equal(pub_b)
+        expect(func_resolve_for_caller(FILE_A, "shared_arity")).to_equal(arity_a)
+        expect(func_resolve_for_caller(FILE_B, "shared_arity")).to_equal(arity_b)
+        expect(func_flat_lookup_for_caller(CALLER_C, "shared_public")).to_equal(FUNC_LOOKUP_AMBIGUOUS)
