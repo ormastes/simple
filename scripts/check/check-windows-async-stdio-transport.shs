@@ -8,7 +8,9 @@
 # itself launch with explicit std handles, a PROC_THREAD_ATTRIBUTE_HANDLE_LIST
 # allowlist and bInheritHandles=TRUE; and the owned launcher must do the same.
 # FAILS while any definition is a bare CreateProcessW(..., FALSE, ...) spawn.
-# Static only: a native Windows run with SIMPLE_HIR_SHARDING=1 and a forced
+# Limits: a delegating definition is accepted without inspecting the delegate's
+# launch code (the owned launcher forwards to win_process_spawn_async_owned_*),
+# and CreateProcess is matched per line. A native Windows run with SIMPLE_HIR_SHARDING=1 and a forced
 # child failure is still needed for end-to-end proof (see the bug record).
 #
 #   sh scripts/check/check-windows-async-stdio-transport.shs [--root DIR]
@@ -28,7 +30,11 @@ body_of() {
 # A body is sound if it delegates to the owned launcher, or carries the full
 # explicit-handle contract.
 body_sound() {
-  case "$1" in *rt_process_spawn_async_owned_windows*) return 0 ;; esac
+  # Delegation is a CALL on a non-header line (the header names the function itself).
+  rest=$(printf '%s
+' "$1" | sed '1d')
+  case "$rest" in *rt_process_spawn_async_owned_windows*) return 0 ;; esac
+  set -- "$rest"
   case "$1" in *STARTF_USESTDHANDLES*) ;; *) return 1 ;; esac
   case "$1" in *PROC_THREAD_ATTRIBUTE_HANDLE_LIST*) ;; *) return 1 ;; esac
   printf '%s\n' "$1" | grep -Eq 'CreateProcess[AW]?\([^;]*(,|[[:space:]])TRUE,' || return 1
@@ -89,14 +95,20 @@ int64_t rt_process_spawn_async(const char* cmd, const char** args, int64_t n) {
     return 1;
 }
 C
+  mk owned_bare <<'C'
+int64_t rt_process_spawn_async_owned_windows(const char* cmd, const char** args, int64_t n) {
+    BOOL started = CreateProcessW(a, l, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+    return 1;
+}
+C
   mkdir -p "$tmp/empty/src/runtime"
-  for c in bare:FAIL deleg:PASS full:PASS handles_no_inherit:FAIL empty:ERROR; do
+  for c in bare:FAIL deleg:PASS full:PASS handles_no_inherit:FAIL owned_bare:FAIL empty:ERROR; do
     n=${c%%:*}; want=${c##*:}
     r=$(sh "$0" --root "$tmp/$n" | tail -1)
     case "$r" in "$want"*) ;; *) rm -rf "$tmp"; verdict "FAIL - selftest $n expected $want got: $r" 1 ;; esac
   done
   rm -rf "$tmp"
-  verdict "PASS - 5 selftest fixture(s) checked" 0
+  verdict "PASS - 6 selftest fixture(s) checked" 0
 fi
 
 root=.
