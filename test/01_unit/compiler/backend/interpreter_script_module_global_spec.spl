@@ -1,0 +1,54 @@
+# @cover src/compiler/70.backend/backend/interpreter.spl
+# @cover src/compiler/70.backend/backend/env.spl
+# doc/08_tracking/bug/stage2_spec_closure_module_global_write_lost_2026-12-15.md
+#
+# A script file (no `fn main`, e.g. every spec file) gets a synthetic main that
+# replays each top-level `var`/`val` as a main local, while the same binding is
+# also a module global. Functions used the global and main (plus every closure,
+# which captures main's locals by value, such as a spec `it` block) used the
+# local, so a write on one side was invisible on the other.
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering, LoweringErrorKind}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn script_run(src: text) -> text:
+    val module = parse_full_frontend(src, "script_main.spl", "script_main", Logger(level: 0))
+    var lowering = HirLowering.with_filename("script_main.spl")
+    val hir = lowering.lower_module(module)
+    # Recovered warnings (W-RET-INFER-001 on the synthetic main) are not errors.
+    var hard_errors = 0
+    for le in lowering.errors:
+        match le.kind:
+            case LoweringErrorKind.Recovered: ()
+            case _: hard_errors = hard_errors + 1
+    expect(hard_errors).to_equal(0)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(BackendResult.Value(v)): "value:" + v.to_text()
+        case Ok(_): "other"
+        case Err(e): "error:" + e.message
+
+describe "script module globals are one cell":
+    it "top-level read sees a write made by a function":
+        expect(script_run("var g = 0\n\nfn bump():\n    g = g + 1\n\nbump()\nbump()\ng\n")).to_equal("int:2")
+
+    it "function read sees a top-level write":
+        expect(script_run("var g = 0\n\nfn rd() -> i64:\n    g\n\ng = 5\nrd()\n")).to_equal("int:5")
+
+    it "block closure write is seen by a function and a function write by the closure":
+        val src = "var g = 0\nvar seen = 0\n\nfn rd() -> i64:\n    g\n\nfn bump():\n    g = g + 1\n\nfn run_block(name: text, f: fn()):\n    f()\n\nrun_block \"w\":\n    g = 5\n    bump()\n    seen = g\n\nseen * 10 + rd()\n"
+        expect(script_run(src)).to_equal("int:66")
+
+describe "genuine locals stay local":
+    it "a function local shadowing a script global":
+        expect(script_run("var g = 1\n\nfn f() -> i64:\n    var g = 9\n    g\n\nf() * 10 + g\n")).to_equal("int:91")
+
+    it "an explicit main local shadowing a module global":
+        expect(script_run("var g = 0\n\nfn rd() -> i64:\n    g\n\nfn main() -> i64:\n    var g = 9\n    g * 10 + rd()\n")).to_equal("int:90")
