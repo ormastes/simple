@@ -23,6 +23,7 @@ sh scripts/ci/rr/rr.shs start                 # background: scheduler + workers 
 sh scripts/ci/rr/rr.shs status                # queues, running jobs, tip result per target/platform
 sh scripts/ci/rr/rr.shs ranges                # BROKEN rows: FIRST BAD <commit> or a good..bad range
 sh scripts/ci/rr/rr.shs bisect -b main -t compiler -p x86_64-unknown-linux-gnu
+sh scripts/ci/rr/rr.shs commit <sha|branch> [-t T] [-p P] [--queue]   # one commit's record
 sh scripts/ci/rr/rr.shs stop [--graceful]
 ```
 
@@ -69,6 +70,35 @@ target and platform is reported one of two ways:
 
 `bisect` queues the middle untested candidate, plus any dependencies it needs,
 at the highest priority. Repeat `ranges` and `bisect` until one commit is left.
+
+## One commit's build/test record
+
+`rr.shs commit <rev>` prints every target and platform result for that commit.
+`<rev>` can be any sha (it is fetched from origin if the mirror doesn't have
+it, even off-branch) or a branch name. It doesn't need the commit to have been
+built itself. A result recorded for another commit with the same content key
+applies, and the row says `via <commit> (same inputs)`. Each row shows the
+status, the time taken, the reason for a failure, and the log path.
+
+- Exit codes: 0 means everything passed or was skipped, 1 means something
+  failed or was blocked, and 3 means some results are still missing.
+- With `--queue`, the missing targets (plus any dependencies that are missing)
+  are queued ahead of the round robin. The command returns immediately; rerun
+  it later to read the result.
+
+## Never slowing PRs
+
+The round-robin is background work, so it gives way to everything else:
+- **GitHub runners.** Before sending any job to GitHub, the poller checks the
+  repo's queued runs. If any `pull_request` run is waiting for a runner, or
+  more than `gh_max_queued` runs (default 0) are queued, it sends nothing that
+  round. The jobs stay in the local queue until GitHub runners are idle.
+  `gh_yield_to_pr: 0` turns this off.
+- **The local host.** Every job runs under `nice -n 19` and `ionice -c 3`
+  (idle I/O class) when those tools exist, so PR authoring, pushes and local
+  checks keep their CPU and disk. `low_priority: 0` turns this off.
+- **No hooks.** Nothing runs on push or on a PR. The service only fetches,
+  and you only call `rr.shs` when you want to.
 
 ## Platforms
 
