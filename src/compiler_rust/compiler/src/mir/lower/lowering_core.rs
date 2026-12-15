@@ -548,8 +548,8 @@ pub struct MirLowerer<'a> {
     /// private buffers at these array-field paths (`stored_array_copy.rs`).
     pub(super) struct_array_copies: HashMap<usize, Vec<Vec<usize>>>,
     /// Lowered registers of those places, consumed by the `copy_if_value_type`
-    /// that copies them.
-    pub(super) pending_struct_array_copies: HashMap<VReg, Vec<Vec<usize>>>,
+    /// that copies them; the string names the place for the leftover check.
+    pub(super) pending_struct_array_copies: HashMap<VReg, (Vec<Vec<usize>>, String)>,
     /// `stored_array_copy.rs` type-reachability memo `(ty, class) -> holds`,
     /// valid for the current `type_registry` (cleared when it is set).
     pub(super) stored_array_reach_memo: std::cell::RefCell<HashMap<(TypeId, TypeId), bool>>,
@@ -1569,7 +1569,7 @@ impl<'a> MirLowerer<'a> {
             dest
         })?;
         // A planned stored value-struct place: its array fields too.
-        if let Some(paths) = self.pending_struct_array_copies.remove(&src) {
+        if let Some((paths, _)) = self.pending_struct_array_copies.remove(&src) {
             self.copy_struct_array_fields(dest, ty, &paths)?;
         }
         Ok(dest)
@@ -4910,6 +4910,7 @@ impl<'a> MirLowerer<'a> {
         for stmt in &func.body {
             self.lower_stmt(stmt, func.contract.as_ref())?;
         }
+        self.check_struct_array_copies_consumed(&func.name)?;
 
         // Deferred calls may still read a closure snapshot.
         self.emit_deferred_blocks(func.contract.as_ref())?;

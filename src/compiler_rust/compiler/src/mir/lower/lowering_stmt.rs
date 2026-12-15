@@ -662,8 +662,11 @@ impl<'a> MirLowerer<'a> {
                     // aliased heap handle during staged bootstrap.
                     let pre_copy_vreg = vreg;
                     let stmt_key = stmt as *const HirStmt as usize;
+                    // A planned value-struct store (`decide_struct`) keeps its
+                    // copy: the copy is where its array fields get private buffers.
                     let elide_place_copy = self.struct_copy_elided_lets.contains(&stmt_key)
-                        && !self.param_copy_binds.contains_key(&stmt_key);
+                        && !self.param_copy_binds.contains_key(&stmt_key)
+                        && !self.struct_array_copies.contains_key(&(val as *const HirExpr as usize));
                     let vreg = if Self::hir_expr_is_place(&val.kind) && !elide_place_copy {
                         self.copy_if_value_type(vreg, effective_declared_ty)?
                     } else {

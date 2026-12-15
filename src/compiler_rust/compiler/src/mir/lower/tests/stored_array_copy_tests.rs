@@ -1541,3 +1541,138 @@ fn value_struct_source_written_after_its_store_copies() {
     // Both stored copies must keep the pre-write buffer.
     assert_eq!(copies_in(&src, "f"), 2);
 }
+
+// Follow-ups: every write form of the holder keeps the copy, and every path
+// that skips the struct copy is either not planned or forced to copy (the
+// lowering fails closed on a planned store that lost its copy).
+
+const VM: &str = "struct V:\n    data: [i64]\n    n: i64\n\nimpl V:\n    me poke():\n        self.data[0] = 9\n\nfn poke_mut(mut x: V):\n    x.data[0] = 9\n\n";
+
+fn with_vm(body: &str) -> String {
+    format!("{VM}{body}")
+}
+
+#[test]
+fn value_struct_rebound_then_me_method_keeps_copy() {
+    let src =
+        with_vm("fn f() -> i64:\n    val v = V(data: [1, 2], n: 0)\n    var v2 = v\n    v2.poke()\n    v.data[0]\n");
+    assert_eq!(copies_in(&src, "f"), 1);
+}
+
+#[test]
+fn value_struct_rebound_then_mut_argument_keeps_copy() {
+    let src =
+        with_vm("fn f() -> i64:\n    val v = V(data: [1, 2], n: 0)\n    var v2 = v\n    poke_mut(v2)\n    v.data[0]\n");
+    assert_eq!(copies_in(&src, "f"), 1);
+}
+
+#[test]
+fn value_struct_rebound_then_field_push_keeps_copy() {
+    let src = with_vm(
+        "fn f() -> i64:\n    val v = V(data: [1, 2], n: 0)\n    var v2 = v\n    v2.data.push(3)\n    v.data.len()\n",
+    );
+    assert_eq!(copies_in(&src, "f"), 1);
+}
+
+#[test]
+fn value_struct_local_reassign_then_written_copies() {
+    let src = with_vw(
+        "fn f() -> i64:\n    val v = V(data: [1, 2], n: 0)\n    var v3 = V(data: [0], n: 0)\n    v3 = v\n    v3.data[0] = 9\n    v.data[0]\n",
+    );
+    assert_eq!(copies_in(&src, "f"), 1);
+}
+
+/// Elided paths lower without tripping the consumed-copy guard: a single
+/// array-literal element and a dict value keep the source block (not planned),
+/// the scalar-read `val s = xs[0]` elides its copy (never written, not planned),
+/// and a returned `[x, x]` moves its last element (nothing runs after it).
+#[test]
+fn value_struct_elided_store_paths_lower_without_guard_error() {
+    let src = with_vw(
+        "fn single() -> i64:\n    val v = V(data: [1, 2], n: 0)\n    var xs = [v]\n    xs[0].data[0] = 9\n    v.data[0]\n\nfn dict() -> i64:\n    val v = V(data: [1, 2], n: 0)\n    var d = {\"x\": v, \"y\": v}\n    d[\"y\"].data[0] = 9\n    d[\"x\"].data[0]\n\nfn scalar_read(xs: [V]) -> i64:\n    val s = xs[0]\n    s.n\n\nfn pair(x: V) -> [V]:\n    [x, x]\n",
+    );
+    assert_eq!(copies_in(&src, "single"), 0);
+    assert_eq!(copies_in(&src, "dict"), 0);
+    assert_eq!(copies_in(&src, "scalar_read"), 0);
+    assert_eq!(copies_in(&src, "pair"), 0);
+}
+
+/// A planned store whose struct copy would be elided keeps it: `[v, v]` in a
+/// literal whose holder is written, with `v` a by-value parameter.
+#[test]
+fn value_struct_planned_param_dup_in_array_literal_copies() {
+    let src = with_vw("fn f(v: V) -> i64:\n    var xs = [v, v]\n    xs[1].data[0] = 9\n    xs[0].data[0]\n");
+    assert_eq!(copies_in(&src, "f"), 2);
+}
+
+const VO: &str = "struct V:\n    data: [i64]\n    n: i64\n\nstruct O:\n    inner: V\n    k: i64\n\n";
+
+/// `var b = o.inner; ..b..; o.inner = b` is a take-and-put-back, not a dup
+/// place (the compiler's own `var b = self.builder` .. `self.builder = b`).
+#[test]
+fn value_struct_take_and_put_back_keeps_no_copy() {
+    let src = format!(
+        "{VO}fn f() -> i64:\n    var o = O(inner: V(data: [1, 2], n: 0), k: 0)\n    var b = o.inner\n    b.data[0] = 9\n    b.data.push(3)\n    o.inner = b\n    o.inner.data[0]\n"
+    );
+    assert_eq!(copies_in(&src, "f"), 0);
+}
+
+#[test]
+fn value_struct_put_back_with_root_read_between_copies() {
+    let src = format!(
+        "{VO}fn f() -> i64:\n    var o = O(inner: V(data: [1, 2], n: 0), k: 0)\n    var b = o.inner\n    b.data[0] = 9\n    val seen = o.inner.data[0]\n    o.inner = b\n    seen\n"
+    );
+    assert_eq!(copies_in(&src, "f"), 1);
+}
+
+#[test]
+fn value_struct_put_back_with_early_return_between_copies() {
+    let src = format!(
+        "{VO}fn f(c: bool) -> i64:\n    var o = O(inner: V(data: [1, 2], n: 0), k: 0)\n    var b = o.inner\n    b.data[0] = 9\n    if c:\n        return 0\n    o.inner = b\n    o.inner.data[0]\n"
+    );
+    assert_eq!(copies_in(&src, "f"), 1);
+}
+
+/// `val e: V? = xs[0]` copies nothing (the binding is an Option), so it is
+/// not planned; planning it left an unconsumed entry in the compiler's own
+/// `MirLowering.lower_module_guarded_v1`.
+#[test]
+fn value_struct_bound_as_option_is_not_planned() {
+    let src = format!(
+        "{VO}fn f() -> i64:\n    var xs = [V(data: [1, 2], n: 0)]\n    val e: V? = xs[0]\n    xs[0].data[0] = 9\n    if val Some(v) = e:\n        return v.data[0]\n    0\n"
+    );
+    assert_eq!(copies_in(&src, "f"), 0);
+}
+
+/// The reassigning form `b = o.inner` .. `o.inner = b` is a put-back too.
+#[test]
+fn value_struct_reassign_take_and_put_back_keeps_no_copy() {
+    let src = format!(
+        "{VO}fn f() -> i64:\n    var o = O(inner: V(data: [1, 2], n: 0), k: 0)\n    var b = o.inner\n    b.data[0] = 9\n    o.inner = b\n    b = o.inner\n    b.data.push(3)\n    o.inner = b\n    o.inner.data[0]\n"
+    );
+    assert_eq!(copies_in(&src, "f"), 0);
+}
+
+/// A store back whose taken local is still written afterwards is a real
+/// store: `o.inner` must not see the later write through `b`.
+#[test]
+fn value_struct_store_back_with_later_write_copies() {
+    let src = format!(
+        "{VO}fn f() -> i64:\n    var o = O(inner: V(data: [1, 2], n: 0), k: 0)\n    var b = o.inner\n    b.data[0] = 9\n    o.inner = b\n    b.data[1] = 7\n    o.inner.data[1]\n"
+    );
+    assert_eq!(copies_in(&src, "f"), 1);
+}
+
+/// Reading another scalar field of the root between take and store back
+/// keeps the put-back; reading the root as a whole does not.
+#[test]
+fn value_struct_put_back_with_disjoint_field_read_keeps_no_copy() {
+    let ok = format!(
+        "{VO}fn f() -> i64:\n    var o = O(inner: V(data: [1, 2], n: 0), k: 4)\n    var b = o.inner\n    b.data.push(o.k)\n    o.inner = b\n    o.inner.data[2]\n"
+    );
+    assert_eq!(copies_in(&ok, "f"), 0);
+    let whole = format!(
+        "{VO}fn g(o: O) -> i64:\n    o.k\n\nfn f() -> i64:\n    var o = O(inner: V(data: [1, 2], n: 0), k: 4)\n    var b = o.inner\n    b.data.push(g(o))\n    o.inner = b\n    o.inner.data[2]\n"
+    );
+    assert_eq!(copies_in(&whole, "f"), 1);
+}
