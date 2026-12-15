@@ -1,0 +1,227 @@
+# @cover scripts/check/check-sdn-crc32-sealed.shs 80%
+# @cover scripts/check/reseal-sdn-crc32.shs 80%
+# @cover scripts/check/sdn-seal-lib.shs 80%
+"""
+## Purpose and audience
+
+Replay real temporary-directory `git` merges of two branches editing the same
+sealed `.sdn` file (both anchored `.csm` rename/rename conflict and legacy
+empty-`.csm` duplicate-seal merge), verify fail-closed rejection by
+`scripts/check/check-sdn-crc32-sealed.shs`, and verify clean reseal recovery via
+`scripts/check/reseal-sdn-crc32.shs` and `scripts/check/sdn-seal-lib.shs`.
+"""
+
+use std.spec.*
+use std.spec.step
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded, resolve_shell_argv, is_posix_shell_argv}
+
+fn run_replay_sh(script: text, tmp_dir: text) -> (text, text, i64):
+    val (sh_bin, _args) = resolve_shell_argv("true")
+    process_run_bounded(sh_bin, ["-c", script, "sdn-seal-merge-replay", tmp_dir], 60000, 1048576)
+
+describe "SDN seal git merge replay":
+
+    it "replays anchored rename/rename conflict, rejects duplicate .csm fail-closed, and passes after reseal":
+        val (sh_bin, _args) = resolve_shell_argv("true")
+        if not is_posix_shell_argv(sh_bin):
+            pending("BLOCKED: POSIX sh not available for git merge replay")
+        else:
+            step("Create isolated tempdir for anchored merge replay")
+            val tmp = secure_temp_dir(get_temp_dir(), "sdn-seal-anchored-replay-").unwrap()
+            val script =
+                "set -eu\n" +
+                "unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES\n" +
+                "export SDN_SEAL_ALGO=crc32\n" +
+                "TMP_ROOT=\"$1\"\n" +
+                "REPO_ROOT=$(pwd -P)\n" +
+                ". \"$REPO_ROOT/scripts/check/sdn-seal-lib.shs\"\n" +
+                "R=\"$TMP_ROOT/repo\"\n" +
+                "git init -q \"$R\"\n" +
+                "cd \"$R\"\n" +
+                "git config user.name fixture\n" +
+                "git config user.email fixture@example.invalid\n" +
+                "git config core.autocrlf false\n" +
+                "git config core.hooksPath /dev/null\n" +
+                "git config commit.gpgsign false\n" +
+                "git config merge.renames true\n" +
+                "git config diff.renames true\n" +
+                "mkdir -p config/check doc\n" +
+                "printf 'seal_policy |glob, algo|\\n    doc/*.sdn, crc32\\n' > config/check/sdn_seal_policy.sdn\n" +
+                "printf 'items |id, status|\\n    1, open\\n    2, open\\n    3, open\\n' > doc/items.sdn\n" +
+                "sh \"$REPO_ROOT/scripts/check/reseal-sdn-crc32.shs\" --no-selftest doc/items.sdn\n" +
+                "git add -A && git commit -qm 'base sealed'\n" +
+                "BASE=$(git rev-parse HEAD)\n" +
+                "sh \"$REPO_ROOT/scripts/check/check-sdn-crc32-sealed.shs\" --no-selftest --rev \"$BASE\" --root \"$R\" >/dev/null\n" +
+                "git checkout -qb branch-a\n" +
+                "sed 's/1, open/1, done/' doc/items.sdn > doc/items.next && mv doc/items.next doc/items.sdn\n" +
+                "sh \"$REPO_ROOT/scripts/check/reseal-sdn-crc32.shs\" --no-selftest doc/items.sdn\n" +
+                "git add -A && git commit -qm 'branch-a row 1'\n" +
+                "A_SHA=$(git rev-parse HEAD)\n" +
+                "git checkout -qb branch-b \"$BASE\"\n" +
+                "sed 's/3, open/3, done/' doc/items.sdn > doc/items.next && mv doc/items.next doc/items.sdn\n" +
+                "sh \"$REPO_ROOT/scripts/check/reseal-sdn-crc32.shs\" --no-selftest doc/items.sdn\n" +
+                "git add -A && git commit -qm 'branch-b row 3'\n" +
+                "B_SHA=$(git rev-parse HEAD)\n" +
+                "set +e\n" +
+                "MT_OUT=$(git merge-tree --write-tree --name-only branch-a branch-b 2>&1)\n" +
+                "MT_RC=$?\n" +
+                "set -e\n" +
+                "echo \"MT_RC=$MT_RC\"\n" +
+                "echo \"$MT_OUT\"\n" +
+                "git checkout -q branch-a\n" +
+                "set +e\n" +
+                "MERGE_OUT=$(git merge --no-edit branch-b 2>&1)\n" +
+                "MERGE_RC=$?\n" +
+                "set -e\n" +
+                "echo \"MERGE_RC=$MERGE_RC\"\n" +
+                "echo \"$MERGE_OUT\"\n" +
+                "DISK_CSM_COUNT=$(csm_fs_tags doc/items.sdn | wc -l | tr -d ' ')\n" +
+                "echo \"DISK_CSM_COUNT=$DISK_CSM_COUNT\"\n" +
+                "cp .git/index \"$TMP_ROOT/dup.idx\"\n" +
+                "GIT_INDEX_FILE=\"$TMP_ROOT/dup.idx\" git add -A doc/\n" +
+                "DUP_TREE=$(GIT_INDEX_FILE=\"$TMP_ROOT/dup.idx\" git write-tree)\n" +
+                "DUP_SHA=$(git commit-tree \"$DUP_TREE\" -p \"$A_SHA\" -p \"$B_SHA\" -m 'unresealed duplicate csm')\n" +
+                "set +e\n" +
+                "DUP_CHK_OUT=$(sh \"$REPO_ROOT/scripts/check/check-sdn-crc32-sealed.shs\" --no-selftest --rev \"$DUP_SHA\" --root \"$R\" 2>&1)\n" +
+                "DUP_CHK_RC=$?\n" +
+                "set -e\n" +
+                "echo \"DUP_CHK_RC=$DUP_CHK_RC\"\n" +
+                "echo \"$DUP_CHK_OUT\"\n" +
+                "RESEAL_OUT=$(sh \"$REPO_ROOT/scripts/check/reseal-sdn-crc32.shs\" --no-selftest doc/items.sdn)\n" +
+                "echo \"$RESEAL_OUT\"\n" +
+                "git add -A doc/\n" +
+                "git commit --no-edit -q\n" +
+                "SOLE_TAG=$(csm_fs_tags doc/items.sdn)\n" +
+                "SOLE_COUNT=$(printf '%s\\n' \"$SOLE_TAG\" | grep -c .)\n" +
+                "WANT_HEX=$(csm_hash_hex crc32 doc/items.sdn)\n" +
+                "echo \"SOLE_COUNT=$SOLE_COUNT\"\n" +
+                "echo \"SOLE_TAG=$SOLE_TAG\"\n" +
+                "echo \"WANT_TAG=crc32_$WANT_HEX\"\n" +
+                "if [ \"$SOLE_TAG\" = \"crc32_$WANT_HEX\" ]; then echo \"SOLE_MATCH=1\"; else echo \"SOLE_MATCH=0\"; fi\n" +
+                "TREE_CSM_COUNT=$(git ls-tree -r --name-only HEAD doc/ | grep -c '\\.csm$')\n" +
+                "echo \"TREE_CSM_COUNT=$TREE_CSM_COUNT\"\n" +
+                "FINAL_CHK_OUT=$(sh \"$REPO_ROOT/scripts/check/check-sdn-crc32-sealed.shs\" --no-selftest --rev HEAD --root \"$R\" 2>&1)\n" +
+                "echo \"FINAL_CHK_RC=$?\"\n" +
+                "echo \"$FINAL_CHK_OUT\"\n" +
+                "cat doc/items.sdn\n"
+            val (stdout, stderr, code) = run_replay_sh(script, tmp)
+            val _ = dir_remove_all(tmp)
+            val combined = stdout + stderr
+            if code != 0:
+                print "anchored merge replay failed (code={code}): {combined}"
+            expect(code).to_equal(0)
+
+            step("Verify rename/rename conflict on merge-tree and git merge")
+            expect(combined).to_contain("MT_RC=1")
+            expect(combined).to_contain("MERGE_RC=1")
+            expect(combined).to_contain("CONFLICT (rename/rename)")
+            expect(combined).to_contain("doc/items.crc32_")
+            expect(combined).to_contain("DISK_CSM_COUNT=2")
+
+            step("Verify fail-closed rejection on duplicate .csm merge state")
+            expect(combined).to_contain("DUP_CHK_RC=1")
+            expect(combined).to_contain("MERGED_UNSEALED doc/items.sdn: 2 seals .csm files")
+            expect(combined).to_contain("1 stale: doc/items.sdn")
+
+            step("Verify clean reseal leaves sole matching .csm and passes seal gate")
+            expect(combined).to_contain("PASS — doc/items.sdn resealed, crc32_")
+            expect(combined).to_contain("SOLE_COUNT=1")
+            expect(combined).to_contain("SOLE_MATCH=1")
+            expect(combined).to_contain("TREE_CSM_COUNT=1")
+            expect(combined).to_contain("FINAL_CHK_RC=0")
+            expect(combined).to_contain("PASS — 1 sealed .sdn file(s) checked at HEAD, 0 stale")
+            expect(combined).to_contain("    1, done")
+            expect(combined).to_contain("    2, open")
+            expect(combined).to_contain("    3, done")
+
+    it "replays legacy empty-csm merge leaving duplicate sidecars, rejects fail-closed, and passes after reseal":
+        val (sh_bin, _args) = resolve_shell_argv("true")
+        if not is_posix_shell_argv(sh_bin):
+            pending("BLOCKED: POSIX sh not available for legacy git merge replay")
+        else:
+            step("Create isolated tempdir for legacy empty-csm merge replay")
+            val tmp = secure_temp_dir(get_temp_dir(), "sdn-seal-legacy-replay-").unwrap()
+            val script =
+                "set -eu\n" +
+                "unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES\n" +
+                "export SDN_SEAL_ALGO=crc32\n" +
+                "TMP_ROOT=\"$1\"\n" +
+                "REPO_ROOT=$(pwd -P)\n" +
+                ". \"$REPO_ROOT/scripts/check/sdn-seal-lib.shs\"\n" +
+                "R=\"$TMP_ROOT/repo\"\n" +
+                "git init -q \"$R\"\n" +
+                "cd \"$R\"\n" +
+                "git config user.name fixture\n" +
+                "git config user.email fixture@example.invalid\n" +
+                "git config core.autocrlf false\n" +
+                "git config core.hooksPath /dev/null\n" +
+                "git config commit.gpgsign false\n" +
+                "mkdir -p config/check doc\n" +
+                "printf 'seal_policy |glob, algo|\\n    doc/*.sdn, crc32\\n' > config/check/sdn_seal_policy.sdn\n" +
+                "printf 'legacy |id, status|\\n    1, open\\n    2, open\\n    3, open\\n' > doc/legacy.sdn\n" +
+                "BASE_HEX=$(csm_hash_hex crc32 doc/legacy.sdn)\n" +
+                ": > \"doc/legacy.crc32_$BASE_HEX.csm\"\n" +
+                "git add -A && git commit -qm 'base legacy empty csm'\n" +
+                "BASE=$(git rev-parse HEAD)\n" +
+                "git checkout -qb branch-a\n" +
+                "rm -f doc/legacy.*.csm\n" +
+                "sed 's/1, open/1, done/' doc/legacy.sdn > doc/legacy.next && mv doc/legacy.next doc/legacy.sdn\n" +
+                "A_HEX=$(csm_hash_hex crc32 doc/legacy.sdn)\n" +
+                ": > \"doc/legacy.crc32_$A_HEX.csm\"\n" +
+                "git add -A && git commit -qm 'branch-a row 1'\n" +
+                "git checkout -qb branch-b \"$BASE\"\n" +
+                "rm -f doc/legacy.*.csm\n" +
+                "sed 's/3, open/3, done/' doc/legacy.sdn > doc/legacy.next && mv doc/legacy.next doc/legacy.sdn\n" +
+                "B_HEX=$(csm_hash_hex crc32 doc/legacy.sdn)\n" +
+                ": > \"doc/legacy.crc32_$B_HEX.csm\"\n" +
+                "git add -A && git commit -qm 'branch-b row 3'\n" +
+                "git checkout -q branch-a\n" +
+                "git merge -q --no-edit --no-ff branch-b\n" +
+                "echo \"LEGACY_MERGE_RC=$?\"\n" +
+                "set +e\n" +
+                "DUP_CHK_OUT=$(sh \"$REPO_ROOT/scripts/check/check-sdn-crc32-sealed.shs\" --no-selftest --rev HEAD --root \"$R\" 2>&1)\n" +
+                "DUP_CHK_RC=$?\n" +
+                "set -e\n" +
+                "echo \"DUP_CHK_RC=$DUP_CHK_RC\"\n" +
+                "echo \"$DUP_CHK_OUT\"\n" +
+                "RESEAL_OUT=$(sh \"$REPO_ROOT/scripts/check/reseal-sdn-crc32.shs\" --no-selftest doc/legacy.sdn)\n" +
+                "echo \"$RESEAL_OUT\"\n" +
+                "git add -A doc/\n" +
+                "git commit -qm 'reseal merged legacy sdn'\n" +
+                "SOLE_COUNT=$(csm_fs_tags doc/legacy.sdn | wc -l | tr -d ' ')\n" +
+                "SOLE_TAG=$(csm_fs_tags doc/legacy.sdn)\n" +
+                "WANT_HEX=$(csm_hash_hex crc32 doc/legacy.sdn)\n" +
+                "if [ \"$SOLE_TAG\" = \"crc32_$WANT_HEX\" ]; then echo \"SOLE_MATCH=1\"; else echo \"SOLE_MATCH=0\"; fi\n" +
+                "TREE_CSM_COUNT=$(git ls-tree -r --name-only HEAD doc/ | grep -c '\\.csm$')\n" +
+                "echo \"SOLE_COUNT=$SOLE_COUNT\"\n" +
+                "echo \"TREE_CSM_COUNT=$TREE_CSM_COUNT\"\n" +
+                "FINAL_CHK_OUT=$(sh \"$REPO_ROOT/scripts/check/check-sdn-crc32-sealed.shs\" --no-selftest --rev HEAD --root \"$R\" 2>&1)\n" +
+                "echo \"FINAL_CHK_RC=$?\"\n" +
+                "echo \"$FINAL_CHK_OUT\"\n" +
+                "cat doc/legacy.sdn\n"
+            val (stdout, stderr, code) = run_replay_sh(script, tmp)
+            val _ = dir_remove_all(tmp)
+            val combined = stdout + stderr
+            if code != 0:
+                print "legacy merge replay failed (code={code}): {combined}"
+            expect(code).to_equal(0)
+
+            step("Verify clean legacy merge produces duplicate .csm rejected fail-closed")
+            expect(combined).to_contain("LEGACY_MERGE_RC=0")
+            expect(combined).to_contain("DUP_CHK_RC=1")
+            expect(combined).to_contain("MERGED_UNSEALED doc/legacy.sdn: 2 seals .csm files")
+            expect(combined).to_contain("1 stale: doc/legacy.sdn")
+
+            step("Verify clean reseal collapses to sole valid .csm and passes seal gate")
+            expect(combined).to_contain("PASS — doc/legacy.sdn resealed, crc32_")
+            expect(combined).to_contain("SOLE_COUNT=1")
+            expect(combined).to_contain("SOLE_MATCH=1")
+            expect(combined).to_contain("TREE_CSM_COUNT=1")
+            expect(combined).to_contain("FINAL_CHK_RC=0")
+            expect(combined).to_contain("PASS — 1 sealed .sdn file(s) checked at HEAD, 0 stale")
+            expect(combined).to_contain("    1, done")
+            expect(combined).to_contain("    2, open")
+            expect(combined).to_contain("    3, done")
