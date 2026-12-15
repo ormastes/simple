@@ -245,4 +245,278 @@ rc=0
 SIMPLE_BOOTSTRAP_DAEMON_CONTROL=1 bootstrap_stage3_memory_admit_cross_phase_workload "$ev" 25165824 25165824 2>/dev/null || rc=$?
 [ "$rc" -eq 75 ] || fail "cross_phase over budget should return 75 (got $rc)"
 
-echo "PASS — bootstrap-session-coordinator-test verified (all 8 scenario groups)"
+# Fail-closed on status=unknown and non-uint sample_3_available_kib
+unknown_ev="$fixture/stage3-unknown.env"
+cat > "$unknown_ev" <<'EOF'
+status=unknown
+provider=linux-proc-meminfo-cgroup-v2
+sample_3_status=ready
+headroom_mib=12288
+EOF
+rc=0
+SIMPLE_BOOTSTRAP_DAEMON_CONTROL=1 bootstrap_stage3_memory_admit_cross_phase_workload "$unknown_ev" 1024 0 2>/dev/null || rc=$?
+[ "$rc" -eq 75 ] || fail "cross_phase status=unknown must fail closed with 75 (got $rc)"
+
+nonuint_ev="$fixture/stage3-nonuint.env"
+cat > "$nonuint_ev" <<'EOF'
+status=ready
+provider=darwin-vm-stat
+sample_3_status=ready
+headroom_mib=12288
+sample_3_available_kib=unavailable
+EOF
+rc=0
+SIMPLE_BOOTSTRAP_DAEMON_CONTROL=1 bootstrap_stage3_memory_admit_cross_phase_workload "$nonuint_ev" 1024 0 2>/dev/null || rc=$?
+[ "$rc" -eq 75 ] || fail "cross_phase non-uint sample_3_available_kib must fail closed with 75 (got $rc)"
+
+# QEMU guest budget accounting in cross-phase mode
+qemu_proc_root="$fixture/qemu-proc"
+mkdir -p "$qemu_proc_root/555"
+printf '%s\n' '555 (qemu-system-aa) S 1 555 555 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 123456' > "$qemu_proc_root/555/stat"
+printf '%s\000' qemu-system-aarch64 -m 16G > "$qemu_proc_root/555/cmdline"
+qemu_id=$(bootstrap_stage3_memory_qemu_identity "$qemu_proc_root" 555)
+qemu_ev="$fixture/stage3-qemu.env"
+cp "$ev" "$qemu_ev"
+sed 's/^concurrent_qemu_count=.*/concurrent_qemu_count=1/; s/^concurrent_process_count=.*/concurrent_process_count=2/' "$qemu_ev" > "$qemu_ev.tmp" && mv -f "$qemu_ev.tmp" "$qemu_ev"
+cat >> "$qemu_ev" <<EOF
+process_2_kind=qemu
+process_2_pid=555
+process_2_qemu_identity=$qemu_id
+EOF
+export SIMPLE_BOOTSTRAP_STAGE3_PROC_ROOT="$qemu_proc_root"
+# reserve=13421772 + headroom=12582912 + active=1048576 + new=8388608 + guest=16777216 = 52219084 < 67108864 -> admit
+SIMPLE_BOOTSTRAP_DAEMON_CONTROL=1 bootstrap_stage3_memory_admit_cross_phase_workload "$qemu_ev" 8388608 1048576 || \
+  fail "cross_phase with QEMU guest within budget should succeed"
+# Increasing active pushes total past 67108864 -> block (rc=75)
+rc=0
+SIMPLE_BOOTSTRAP_DAEMON_CONTROL=1 bootstrap_stage3_memory_admit_cross_phase_workload "$qemu_ev" 16777216 12582912 2>/dev/null || rc=$?
+[ "$rc" -eq 75 ] || fail "cross_phase exceeding QEMU+host budget must return 75 (got $rc)"
+unset SIMPLE_BOOTSTRAP_STAGE3_PROC_ROOT
+
+# 9. Security & fail-closed regression coverage (Carbon P1/P2 fixes)
+# 9a. Fail-closed cross_phase checks: scan unavailable, runaway > 0, unbudgeted peer when active_kib=0, cgroup unavailable, oversized KiB
+bad_scan_ev="$fixture/stage3-bad-scan.env"
+cp "$ev" "$bad_scan_ev"
+sed 's/^process_scan_status=.*/process_scan_status=unavailable/' "$bad_scan_ev" > "$bad_scan_ev.tmp" && mv -f "$bad_scan_ev.tmp" "$bad_scan_ev"
+rc=0
+SIMPLE_BOOTSTRAP_DAEMON_CONTROL=1 bootstrap_stage3_memory_admit_cross_phase_workload "$bad_scan_ev" 1024 1048576 2>/dev/null || rc=$?
+[ "$rc" -eq 75 ] || fail "process_scan_status=unavailable must fail closed with 75 (got $rc)"
+
+runaway_ev="$fixture/stage3-runaway.env"
+cp "$ev" "$runaway_ev"
+sed 's/^runaway_replay_chain_count=.*/runaway_replay_chain_count=1/' "$runaway_ev" > "$runaway_ev.tmp" && mv -f "$runaway_ev.tmp" "$runaway_ev"
+rc=0
+SIMPLE_BOOTSTRAP_DAEMON_CONTROL=1 bootstrap_stage3_memory_admit_cross_phase_workload "$runaway_ev" 1024 1048576 2>/dev/null || rc=$?
+[ "$rc" -eq 75 ] || fail "runaway_replay_chain_count=1 must fail closed with 75 (got $rc)"
+
+rc=0
+SIMPLE_BOOTSTRAP_DAEMON_CONTROL=1 bootstrap_stage3_memory_admit_cross_phase_workload "$ev" 1024 0 2>/dev/null || rc=$?
+[ "$rc" -eq 75 ] || fail "unbudgeted concurrent native-build peer with active_kib=0 must return 75 (got $rc)"
+
+cg_unavail_ev="$fixture/stage3-cg-unavail.env"
+cp "$ev" "$cg_unavail_ev"
+sed 's/^sample_3_cgroup_available_kib=.*/sample_3_cgroup_available_kib=unavailable/' "$cg_unavail_ev" > "$cg_unavail_ev.tmp" && mv -f "$cg_unavail_ev.tmp" "$cg_unavail_ev"
+rc=0
+SIMPLE_BOOTSTRAP_DAEMON_CONTROL=1 bootstrap_stage3_memory_admit_cross_phase_workload "$cg_unavail_ev" 1024 1048576 2>/dev/null || rc=$?
+[ "$rc" -eq 75 ] || fail "sample_3_cgroup_available_kib=unavailable must return 75 (got $rc)"
+
+rc=0
+SIMPLE_BOOTSTRAP_DAEMON_CONTROL=1 bootstrap_stage3_memory_admit_cross_phase_workload "$ev" 9999999999999 0 2>/dev/null || rc=$?
+[ "$rc" -eq 2 ] || fail "oversized KiB must be rejected with rc=2 (got $rc)"
+
+# 9b. Coordinator fail-closed meminfo, cgroup saturation, bounded-uint, inline SDN, overlap/cover, and TERM trap
+rc=0
+out=$(SIMPLE_BOOTSTRAP_MEMINFO_PATH="$fixture/missing-meminfo" sh "$coord" daemon-workload-admit --requested-mem-mib=1024 2>&1) || rc=$?
+[ "$rc" -eq 75 ] || fail "missing meminfo must fail closed with 75 (got $rc: $out)"
+printf '%s\n' "$out" | grep -q 'reason=meminfo-unavailable' || fail "missing meminfo-unavailable reason: $out"
+
+rc=0
+out=$(SIMPLE_BOOTSTRAP_DAEMON_MEM_TOTAL_KIB=bad sh "$coord" daemon-workload-admit --requested-mem-mib=1024 2>&1) || rc=$?
+[ "$rc" -eq 75 ] || fail "invalid env mem total must fail closed with 75 (got $rc: $out)"
+
+cg_cur="$fixture/cg.cur"
+cg_max="$fixture/cg.max"
+printf '2000000000\n' > "$cg_cur"
+printf '1000000000\n' > "$cg_max"
+rc=0
+out=$(SIMPLE_BOOTSTRAP_CGROUP_MEMORY_CURRENT_PATH="$cg_cur" SIMPLE_BOOTSTRAP_CGROUP_MEMORY_MAX_PATH="$cg_max" \
+  sh "$coord" daemon-workload-admit --requested-mem-mib=1024 2>&1) || rc=$?
+[ "$rc" -eq 75 ] || fail "cgroup current > max must report 0 spare and defer with 75 (got $rc: $out)"
+
+rc=0
+sh "$coord" daemon-workload-admit --requested-mem-mib=0 >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 2 ] || fail "requested-mem-mib=0 must be rejected with 2 (got $rc)"
+
+rc=0
+sh "$coord" daemon-workload-admit --requested-mem-mib=08 >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 2 ] || fail "leading-zero requested-mem-mib=08 must be rejected with 2 (got $rc)"
+
+rc=0
+sh "$coord" daemon-workload-admit --requested-mem-mib=9999999999999 >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 2 ] || fail "oversized requested-mem-mib must be rejected with 2 (got $rc)"
+
+# sdn_escape backslash/quote/trailing-backslash fidelity + non-glob CSV merge roundtrip
+sh "$coord" register --session-id=esc-p8 --pid="$sleep_pid1" --phase=p8..8 \
+  --target=x86_64-unknown-linux-gnu --backend=llvm --base-sha='a\nb"c\' \
+  --commits='c*1, c?2, a\b' --state=pre_pin >/dev/null
+grep -F -q 'base_sha: "a\\nb\"c\\"' "$sdir/leases/esc-p8.sdn" || \
+  fail "sdn_escape corrupted base_sha: $(cat "$sdir/leases/esc-p8.sdn")"
+sh "$coord" propose-handoff --handoff-id=ho-esc --from-session=esc-c --to-session=esc-p8 \
+  --phase=p8..8 --target=x86_64-unknown-linux-gnu --backend=llvm --commits='c*3, c?2' >/dev/null
+sh "$coord" accept-handoff --handoff-id=ho-esc --session-id=esc-p8 >/dev/null
+esc_status=$(sh "$coord" status)
+printf '%s\n' "$esc_status" | grep -F -q '"c*1,c?2,a\\b,c*3"' || \
+  fail "non-glob CSV coalescing or status roundtrip failed: $esc_status"
+sh "$coord" close --session-id=esc-p8 >/dev/null
+
+# Inline single-line SDN lease compatibility + phases_overlap + phase_covers + atomic check-start --register
+rm -rf "$sdir/leases" "$sdir/handoffs"
+mkdir -p "$sdir/leases"
+cat > "$sdir/leases/inline-p3to5.sdn" <<EOF
+{session_id: "inline-p3to5", pid: $sleep_pid1, phase: "p3..5", target_triple: "x86_64-unknown-linux-gnu", backend: "llvm", base_sha: "dead", included_commits: ["c1", "c2"], accepting_commits: true, state: "pre_pin", estimated_mem_mib: 4096, updated_epoch_s: 100}
+EOF
+status_out=$(sh "$coord" status)
+printf '%s\n' "$status_out" | grep -q '"inline-p3to5"' || fail "status did not parse inline SDN lease: $status_out"
+printf '%s\n' "$status_out" | grep -q '"c1,c2"' || fail "status did not parse inline SDN array: $status_out"
+
+# Overlapping phase range p4..4 conflicts with inline-p3to5
+rc=0
+out=$(sh "$coord" check-start --session-id=caller-p4only --phase=p4..4 \
+  --target=x86_64-unknown-linux-gnu --backend=llvm --commits=c3 --wait-handoff-sec=0 2>&1) || rc=$?
+[ "$rc" -eq 11 ] || fail "overlapping phase range p4..4 vs p3..5 must trigger handoff (rc=$rc: $out)"
+# phase_covers allows p3..5 owner to accept covered subrange p4..4, and rejects uncovered p2..4
+hid_cov=$(printf '%s\n' "$out" | sed -n 's/.*|handoff_id=\([^|]*\)|.*/\1/p' | head -n 1)
+[ -n "$hid_cov" ] || fail "missing handoff_id from overlap check-start: $out"
+sh "$coord" accept-handoff --handoff-id="$hid_cov" --session-id=inline-p3to5 >/dev/null || fail "phase_covers accept failed"
+sh "$coord" propose-handoff --handoff-id=ho-uncov --from-session=c2 --to-session=inline-p3to5 \
+  --phase=p2..4 --target=x86_64-unknown-linux-gnu --backend=llvm --commits=c4 >/dev/null
+rc=0; out=$(sh "$coord" accept-handoff --handoff-id=ho-uncov) || rc=$?
+[ "$rc" -eq 11 ] && printf '%s\n' "$out" | grep -q 'reason=phase_mismatch' || fail "uncovered p2..4 must fail phase_mismatch: $rc $out"
+
+# Disjoint range p1..2 succeeds with --register atomically
+sh "$coord" check-start --register --pid="$sleep_pid2" --session-id=atomic-p1 --phase=p1..2 \
+  --target=x86_64-unknown-linux-gnu --backend=llvm --estimated-mem-mib=4096 --requested-mem-mib=4096 >/dev/null || \
+  fail "disjoint atomic check-start --register failed"
+[ -f "$sdir/leases/atomic-p1.sdn" ] || fail "atomic check-start --register did not write lease"
+rc=0
+sh "$coord" register --session-id=dup-p1 --pid="$sleep_pid2" --phase=p1..2 \
+  --target=x86_64-unknown-linux-gnu --backend=llvm >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 11 ] || fail "direct register of overlapping phase must fail with 11 (got $rc)"
+
+# Signal trap exits 143 and releases lock
+rm -rf "$sdir/.lock"
+mkdir -p "$sdir/.lock"
+printf '%s\n' "$sleep_pid1" > "$sdir/.lock/pid"
+sh "$coord" status >/dev/null 2>&1 &
+term_pid=$!
+sleep 1
+kill -TERM "$term_pid" 2>/dev/null || true
+rc=0
+wait "$term_pid" || rc=$?
+[ "$rc" -eq 143 ] || fail "TERM trap must exit 143 (got $rc)"
+rm -rf "$sdir/.lock"
+
+# 9c. Real execution of admit-built-stage2-compiler-tests.shs + resume-stage3 coordinator block under DAEMON_CONTROL=1 vs 0
+admit_src="$fixture/admit-src"
+admit_out="$fixture/admit-out"
+mkdir -p "$admit_src/scripts/bootstrap/lib" "$admit_src/scripts/lib" "$admit_src/scripts/check/lib/bootstrap-stage3" \
+  "$admit_out/stage3/x86_64-unknown-linux-gnu/stage2-admitted"
+cp "$repo/scripts/bootstrap/admit-built-stage2-compiler-tests.shs" "$coord" "$admit_src/scripts/bootstrap/"
+cp "$repo/scripts/lib/host.shs" "$admit_src/scripts/lib/"
+cp "$repo/scripts/check/lib/bootstrap-stage3-provenance.shs" "$admit_src/scripts/check/lib/"
+cp "$repo/scripts/check/lib/bootstrap-stage3"/* "$admit_src/scripts/check/lib/bootstrap-stage3/"
+cat > "$admit_src/scripts/bootstrap/lib/admit-stage2-toolchain-env.shs" <<'EOF'
+admit_stage2_toolchain_env() { return 0; }
+EOF
+cat > "$admit_src/scripts/bootstrap/lib/host-bootstrap-settings.shs" <<'EOF'
+bootstrap_host_apply_memory_reserve() { return 0; }
+bootstrap_host_apply_frontend_cache_default() { return 0; }
+bootstrap_host_apply_matrix_settings() { return 0; }
+EOF
+cat > "$admit_src/scripts/bootstrap/lib/tree-rss-policy.shs" <<'EOF'
+bootstrap_tree_rss_whole_build_export() {
+  BOOTSTRAP_VERIFY_BUILD_THREADS=$1
+  SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB=4194304
+  SIMPLE_BOOTSTRAP_TREE_RSS_CLI_ROW_CAP_KIB=4194304
+  export BOOTSTRAP_VERIFY_BUILD_THREADS SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB SIMPLE_BOOTSTRAP_TREE_RSS_CLI_ROW_CAP_KIB
+  bootstrap_tree_rss_plan_summary=mock
+  return 0
+}
+bootstrap_tree_rss_scaled_timeout() {
+  eval "$1=\${2:-60}"
+  BOOTSTRAP_VERIFY_TIMEOUT_SCALE=1
+  BOOTSTRAP_VERIFY_TIMEOUT_SOURCE=mock
+  export BOOTSTRAP_VERIFY_TIMEOUT_SCALE BOOTSTRAP_VERIFY_TIMEOUT_SOURCE
+  return 0
+}
+EOF
+cat > "$admit_src/scripts/bootstrap/bootstrap-phase-verification.shs" <<'EOF'
+#!/bin/sh
+set -eu
+wr=''
+for a in "$@"; do case "$a" in --work-root=*) wr=${a#*=} ;; esac; done
+mkdir -p "$wr"
+printf 'status=ok\n' > "$wr/summary.env"
+exit 0
+EOF
+cat > "$admit_src/scripts/bootstrap/lib/verify-stage2-compiler-tests.shs" <<'EOF'
+#!/bin/sh
+set -eu
+out=$2
+plat=$3
+mkdir -p "$out/stage2-compiler-tests/$plat"
+printf 'status=admitted\n' > "$out/stage2-compiler-tests/$plat/stage2-compiler-tests.env"
+exit 0
+EOF
+printf '#!/bin/sh\nexit 0\n' > "$admit_out/stage3/x86_64-unknown-linux-gnu/stage2-admitted/simple"
+chmod +x "$admit_out/stage3/x86_64-unknown-linux-gnu/stage2-admitted/simple"
+printf 'status=admitted\n' > "$admit_out/stage3/x86_64-unknown-linux-gnu/stage2-admitted/admission.env"
+
+rm -rf "$sdir/leases" "$sdir/handoffs"
+mkdir -p "$sdir/leases"
+sh "$coord" register --session-id=peer-build --pid="$sleep_pid1" --phase=p4..5 \
+  --target=x86_64-unknown-linux-gnu --backend=llvm --estimated-mem-mib=12288 >/dev/null
+
+# DAEMON_CONTROL=0 with peer native-build in proc_fx refuses with 75
+rc=0
+SIMPLE_BOOTSTRAP_DAEMON_CONTROL=0 sh "$admit_src/scripts/bootstrap/admit-built-stage2-compiler-tests.shs" \
+  --source-root="$admit_src" --output="$admit_out" --platform=x86_64-unknown-linux-gnu >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 75 ] || fail "admit-stage2 with DAEMON_CONTROL=0 and active native-build peer must return 75 (got $rc)"
+
+# DAEMON_CONTROL=1 with coordinator active lease within 128GiB total / 64GiB avail headroom succeeds!
+(
+  cat > "$meminfo" <<'EOF'
+MemTotal:       134217728 kB
+MemAvailable:   67108864 kB
+EOF
+  SIMPLE_BOOTSTRAP_DAEMON_CONTROL=1 SIMPLE_BOOTSTRAP_DAEMON_ACTIVE_JOBS_KIB= \
+    sh "$admit_src/scripts/bootstrap/admit-built-stage2-compiler-tests.shs" \
+    --source-root="$admit_src" --output="$admit_out" --platform=x86_64-unknown-linux-gnu >/dev/null
+) || fail "admit-stage2 with DAEMON_CONTROL=1 within budget must succeed"
+[ -f "$admit_out/stage2-compiler-tests/x86_64-unknown-linux-gnu/stage2-compiler-tests.env" ] || \
+  fail "admit-stage2 mock did not publish stage2-compiler-tests.env"
+
+# Verify resume-stage3-from-admitted.sh DAEMON_CONTROL block queries coordinator and honors DAEMON_CONTROL=0 vs 1
+rm -f "$admit_out/stage2-compiler-tests/x86_64-unknown-linux-gnu/stage2-compiler-tests.env"
+(
+  root=$admit_src
+  memory_admission=$ev
+  stage3_process_max_kib=8388608
+  SIMPLE_BOOTSTRAP_STAGE3_PROCESS_MAX_MIB=8192
+  bootstrap_stage3_error() { echo "ERROR: $*" >&2; return 75; }
+  resume_block=$(awk '
+    /^if \[ "\$\{SIMPLE_BOOTSTRAP_DAEMON_CONTROL:-0\}" = "1" \]; then/ { show=1 }
+    show { print }
+    show && /^fi$/ { exit }
+  ' "$repo/scripts/bootstrap/resume-stage3-from-admitted.sh")
+  rc=0
+  ( SIMPLE_BOOTSTRAP_DAEMON_CONTROL=0; eval "$resume_block" ) 2>/dev/null || rc=$?
+  [ "$rc" -eq 75 ] || exit 91
+  ( SIMPLE_BOOTSTRAP_DAEMON_CONTROL=1 SIMPLE_BOOTSTRAP_DAEMON_ACTIVE_JOBS_KIB=; eval "$resume_block" ) || exit 92
+  rc=0
+  ( SIMPLE_BOOTSTRAP_DAEMON_CONTROL=1 SIMPLE_BOOTSTRAP_MEMINFO_PATH="$fixture/missing-meminfo" \
+    SIMPLE_BOOTSTRAP_DAEMON_ACTIVE_JOBS_KIB=; eval "$resume_block" ) 2>/dev/null || rc=$?
+  [ "$rc" -eq 75 ] || exit 93
+) || fail "resume-stage3 DAEMON_CONTROL behavior check failed ($?)"
+
+echo "PASS — bootstrap-session-coordinator-test verified (all 9 scenario groups)"

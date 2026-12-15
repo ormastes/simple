@@ -574,6 +574,15 @@ coord_cleanup_on_exit() {
   fi
   return "$_ccoe_rc"
 }
+coord_cleanup_on_signal() {
+  _ccos_sig=$1
+  trap - HUP INT TERM
+  if [ "$coord_registered" -eq 1 ] && [ -f "$coord_script" ] && [ -n "$coord_session_id" ]; then
+    sh "$coord_script" close --session-id="$coord_session_id" >/dev/null 2>&1 || true
+    coord_registered=0
+  fi
+  exit "$_ccos_sig"
+}
 if [ "$verify_only" -eq 0 ] && [ "$no_session_coord" -eq 0 ] && [ -n "$plan" ] && [ -f "$coord_script" ]; then
   _coord_missing_req=0
   for p in $plan; do
@@ -588,6 +597,8 @@ if [ "$verify_only" -eq 0 ] && [ "$no_session_coord" -eq 0 ] && [ -n "$plan" ] &
     coord_session_id=${session_id:-"bs-p${from}to${to}-$$"}
     _cs_rc=0
     _cs_out=$(sh "$coord_script" check-start \
+      --register \
+      --pid="$$" \
       --session-id="$coord_session_id" \
       --phase="$coord_phase" \
       --target="$hm_target" \
@@ -611,16 +622,11 @@ if [ "$verify_only" -eq 0 ] && [ "$no_session_coord" -eq 0 ] && [ -n "$plan" ] &
       [ -n "$_cs_out" ] && printf '%s\n' "$_cs_out" >&2
       exit "$_cs_rc"
     fi
-    sh "$coord_script" register \
-      --session-id="$coord_session_id" \
-      --pid="$$" \
-      --phase="$coord_phase" \
-      --target="$hm_target" \
-      --backend="$backend" \
-      --commits="$handoff_commits" \
-      --state=pre_pin >/dev/null || exit 1
     coord_registered=1
-    trap 'coord_cleanup_on_exit' EXIT INT TERM
+    trap 'coord_cleanup_on_exit' EXIT
+    trap 'coord_cleanup_on_signal 129' HUP
+    trap 'coord_cleanup_on_signal 130' INT
+    trap 'coord_cleanup_on_signal 143' TERM
     SIMPLE_BOOTSTRAP_COORD_SESSION_ID=$coord_session_id
     export SIMPLE_BOOTSTRAP_COORD_SESSION_ID
     sh "$coord_script" set-state --session-id="$coord_session_id" --state=building >/dev/null || true

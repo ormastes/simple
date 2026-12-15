@@ -1038,6 +1038,13 @@ ${SIMPLE_BOOTSTRAP_STAGE3_PROC_ROOT:-/proc}
     return 0
 }
 
+# Reject oversized integers that could wrap signed 64-bit shell arithmetic.
+# 12 decimal digits in KiB (~931 TiB) exceeds physical host memory while
+# staying several orders of magnitude below INT64_MAX when summed.
+bootstrap_stage3_memory_is_bounded_kib() {
+    bootstrap_stage3_memory_is_uint "${1-}" && [ "${#1}" -le 12 ]
+}
+
 # Cross-phase daemon-controlled memory admission: when
 # SIMPLE_BOOTSTRAP_DAEMON_CONTROL=1, different-phase concurrent builds are
 # admitted if live memory headroom exceeds reserve + headroom + active_jobs +
@@ -1048,9 +1055,9 @@ bootstrap_stage3_memory_admit_cross_phase_workload() {
     bootstrap_stage3_memory_cross_evidence=$1
     bootstrap_stage3_memory_cross_new_kib=$2
     bootstrap_stage3_memory_cross_active_kib=${3:-${SIMPLE_BOOTSTRAP_DAEMON_ACTIVE_JOBS_KIB:-0}}
-    bootstrap_stage3_memory_is_uint "$bootstrap_stage3_memory_cross_new_kib" &&
+    bootstrap_stage3_memory_is_bounded_kib "$bootstrap_stage3_memory_cross_new_kib" &&
         [ "$bootstrap_stage3_memory_cross_new_kib" -gt 0 ] || return 2
-    bootstrap_stage3_memory_is_uint "$bootstrap_stage3_memory_cross_active_kib" || return 2
+    bootstrap_stage3_memory_is_bounded_kib "$bootstrap_stage3_memory_cross_active_kib" || return 2
     if [ "${SIMPLE_BOOTSTRAP_DAEMON_CONTROL:-0}" != "1" ]; then
         bootstrap_stage3_memory_require_exclusive_heavy \
             "$bootstrap_stage3_memory_cross_evidence" \
@@ -1062,7 +1069,7 @@ bootstrap_stage3_memory_admit_cross_phase_workload() {
     bootstrap_stage3_memory_cross_status=$(bootstrap_stage3_manifest_value \
         status "$bootstrap_stage3_memory_cross_evidence") || return 75
     case "$bootstrap_stage3_memory_cross_status" in
-        unknown) return 0 ;;
+        unknown) return 75 ;;
         blocked) return 75 ;;
         ready) ;;
         *) return 75 ;;
@@ -1071,19 +1078,100 @@ bootstrap_stage3_memory_admit_cross_phase_workload() {
         provider "$bootstrap_stage3_memory_cross_evidence") || return 75
     [ "$(bootstrap_stage3_manifest_value sample_3_status \
         "$bootstrap_stage3_memory_cross_evidence")" = ready ] || return 75
+    [ "$(bootstrap_stage3_manifest_value process_scan_status \
+        "$bootstrap_stage3_memory_cross_evidence")" = available ] || return 75
+    bootstrap_stage3_memory_cross_source=$(bootstrap_stage3_manifest_value \
+        process_scan_source "$bootstrap_stage3_memory_cross_evidence") || return 75
+    bootstrap_stage3_memory_cross_native=$(bootstrap_stage3_manifest_value \
+        concurrent_native_build_count "$bootstrap_stage3_memory_cross_evidence") || return 75
+    bootstrap_stage3_memory_cross_bootstrap=$(bootstrap_stage3_manifest_value \
+        concurrent_bootstrap_count "$bootstrap_stage3_memory_cross_evidence") || return 75
+    bootstrap_stage3_memory_cross_replay=$(bootstrap_stage3_manifest_value \
+        runaway_replay_chain_count "$bootstrap_stage3_memory_cross_evidence") || return 75
+    bootstrap_stage3_memory_cross_qemu=$(bootstrap_stage3_manifest_value \
+        concurrent_qemu_count "$bootstrap_stage3_memory_cross_evidence") || return 75
+    for bootstrap_stage3_memory_cross_val in \
+        "$bootstrap_stage3_memory_cross_native" \
+        "$bootstrap_stage3_memory_cross_bootstrap" \
+        "$bootstrap_stage3_memory_cross_replay" \
+        "$bootstrap_stage3_memory_cross_qemu"; do
+        bootstrap_stage3_memory_is_uint "$bootstrap_stage3_memory_cross_val" &&
+            [ "${#bootstrap_stage3_memory_cross_val}" -le 9 ] || return 75
+    done
+    if [ "$bootstrap_stage3_memory_cross_replay" -gt 0 ]; then
+        echo "Stage 3 cross-phase memory admission blocked: runaway_replay_chain_count=$bootstrap_stage3_memory_cross_replay" >&2
+        return 75
+    fi
+    if [ "$bootstrap_stage3_memory_cross_active_kib" -eq 0 ] &&
+       { [ "$bootstrap_stage3_memory_cross_native" -gt 0 ] ||
+         { [ "$bootstrap_stage3_memory_cross_source" != windows-cim ] &&
+           [ "$bootstrap_stage3_memory_cross_bootstrap" -gt 1 ]; } ||
+         { [ "$bootstrap_stage3_memory_cross_source" = windows-cim ] &&
+           [ "$bootstrap_stage3_memory_cross_bootstrap" -gt 2 ]; }; }; then
+        echo "Stage 3 cross-phase memory admission blocked: unbudgeted active peer builds (native=$bootstrap_stage3_memory_cross_native bootstrap=$bootstrap_stage3_memory_cross_bootstrap) with active_kib=0" >&2
+        return 75
+    fi
     bootstrap_stage3_memory_cross_headroom=$(bootstrap_stage3_manifest_value \
         headroom_mib "$bootstrap_stage3_memory_cross_evidence") || return 75
-    bootstrap_stage3_memory_is_uint "$bootstrap_stage3_memory_cross_headroom" || return 75
+    bootstrap_stage3_memory_is_uint "$bootstrap_stage3_memory_cross_headroom" &&
+        [ "${#bootstrap_stage3_memory_cross_headroom}" -le 9 ] || return 75
     bootstrap_stage3_memory_cross_headroom_kib=$((bootstrap_stage3_memory_cross_headroom * 1024))
     bootstrap_stage3_memory_cross_avail=$(bootstrap_stage3_manifest_value \
-        sample_3_available_kib "$bootstrap_stage3_memory_cross_evidence" 2>/dev/null || echo unavailable)
+        sample_3_available_kib "$bootstrap_stage3_memory_cross_evidence") || return 75
+    bootstrap_stage3_memory_is_bounded_kib "$bootstrap_stage3_memory_cross_avail" || return 75
+    bootstrap_stage3_memory_cross_guest_budget_kib=0
+    if [ "$bootstrap_stage3_memory_cross_qemu" -gt 0 ]; then
+        bootstrap_stage3_memory_cross_count=$(bootstrap_stage3_manifest_value \
+            concurrent_process_count "$bootstrap_stage3_memory_cross_evidence") || return 75
+        bootstrap_stage3_memory_is_uint "$bootstrap_stage3_memory_cross_count" &&
+            [ "$bootstrap_stage3_memory_cross_count" -le 1024 ] || return 75
+        bootstrap_stage3_memory_cross_seen=0
+        bootstrap_stage3_memory_cross_index=1
+        while [ "$bootstrap_stage3_memory_cross_index" -le \
+            "$bootstrap_stage3_memory_cross_count" ]; do
+            bootstrap_stage3_memory_cross_kind=$(bootstrap_stage3_manifest_value \
+                "process_${bootstrap_stage3_memory_cross_index}_kind" \
+                "$bootstrap_stage3_memory_cross_evidence") || return 75
+            if [ "$bootstrap_stage3_memory_cross_kind" = qemu ]; then
+                bootstrap_stage3_memory_cross_seen=$((bootstrap_stage3_memory_cross_seen + 1))
+                bootstrap_stage3_memory_cross_pid=$(bootstrap_stage3_manifest_value \
+                    "process_${bootstrap_stage3_memory_cross_index}_pid" \
+                    "$bootstrap_stage3_memory_cross_evidence") || return 75
+                bootstrap_stage3_memory_cross_saved_id=$(bootstrap_stage3_manifest_value \
+                    "process_${bootstrap_stage3_memory_cross_index}_qemu_identity" \
+                    "$bootstrap_stage3_memory_cross_evidence") || return 75
+                bootstrap_stage3_memory_cross_proc_root=/proc
+                if [ "$bootstrap_stage3_memory_cross_source" = fixture ]; then
+                    bootstrap_stage3_memory_cross_proc_root=${SIMPLE_BOOTSTRAP_STAGE3_PROC_ROOT:-/proc}
+                fi
+                bootstrap_stage3_memory_cross_live_id=$( \
+                    bootstrap_stage3_memory_qemu_identity \
+                        "$bootstrap_stage3_memory_cross_proc_root" \
+                        "$bootstrap_stage3_memory_cross_pid" 2>/dev/null) || return 75
+                [ "$bootstrap_stage3_memory_cross_live_id" = \
+                    "$bootstrap_stage3_memory_cross_saved_id" ] || return 75
+                bootstrap_stage3_memory_cross_max_kib=${bootstrap_stage3_memory_cross_live_id#*|}
+                bootstrap_stage3_memory_is_bounded_kib \
+                    "$bootstrap_stage3_memory_cross_max_kib" || return 75
+                bootstrap_stage3_memory_cross_guest_budget_kib=$((
+                    bootstrap_stage3_memory_cross_guest_budget_kib +
+                    bootstrap_stage3_memory_cross_max_kib))
+                bootstrap_stage3_memory_is_bounded_kib \
+                    "$bootstrap_stage3_memory_cross_guest_budget_kib" || return 75
+            fi
+            bootstrap_stage3_memory_cross_index=$((bootstrap_stage3_memory_cross_index + 1))
+        done
+        [ "$bootstrap_stage3_memory_cross_seen" -eq \
+            "$bootstrap_stage3_memory_cross_qemu" ] || return 75
+    fi
     bootstrap_stage3_memory_cross_reserve_kib=0
     if [ "$bootstrap_stage3_memory_cross_provider" = linux-proc-meminfo-cgroup-v2 ]; then
         bootstrap_stage3_memory_cross_total=$(bootstrap_stage3_manifest_value \
             sample_3_total_kib "$bootstrap_stage3_memory_cross_evidence") || return 75
-        bootstrap_stage3_memory_is_uint "$bootstrap_stage3_memory_cross_total" &&
+        bootstrap_stage3_memory_is_bounded_kib "$bootstrap_stage3_memory_cross_total" &&
             [ "$bootstrap_stage3_memory_cross_total" -gt 0 ] || return 75
-        bootstrap_stage3_memory_is_uint "$bootstrap_stage3_memory_cross_avail" || return 75
+        [ "$bootstrap_stage3_memory_cross_guest_budget_kib" -le \
+            "$bootstrap_stage3_memory_cross_total" ] || return 75
         bootstrap_stage3_memory_cross_eo=$(bootstrap_stage3_manifest_value \
             sample_3_earlyoom_status "$bootstrap_stage3_memory_cross_evidence") || return 75
         bootstrap_stage3_memory_cross_eo_pct=$(bootstrap_stage3_manifest_value \
@@ -1103,21 +1191,25 @@ bootstrap_stage3_memory_admit_cross_phase_workload() {
             bootstrap_stage3_memory_cross_reserve_kib +
             bootstrap_stage3_memory_cross_headroom_kib +
             bootstrap_stage3_memory_cross_active_kib +
-            bootstrap_stage3_memory_cross_new_kib))
+            bootstrap_stage3_memory_cross_new_kib +
+            bootstrap_stage3_memory_cross_guest_budget_kib))
         if [ "$bootstrap_stage3_memory_cross_avail" -le \
             "$bootstrap_stage3_memory_cross_req_kib" ]; then
             echo "Stage 3 cross-phase memory admission blocked: needs >${bootstrap_stage3_memory_cross_req_kib}KiB available, measured ${bootstrap_stage3_memory_cross_avail}KiB" >&2
             return 75
         fi
         bootstrap_stage3_memory_cross_cg=$(bootstrap_stage3_manifest_value \
-            sample_3_cgroup_available_kib "$bootstrap_stage3_memory_cross_evidence" 2>/dev/null || echo unlimited)
-        if [ "$bootstrap_stage3_memory_cross_cg" != unlimited ] &&
-            [ "$bootstrap_stage3_memory_cross_cg" != unavailable ]; then
-            bootstrap_stage3_memory_is_uint "$bootstrap_stage3_memory_cross_cg" || return 75
+            sample_3_cgroup_available_kib "$bootstrap_stage3_memory_cross_evidence") || return 75
+        if [ "$bootstrap_stage3_memory_cross_cg" = unavailable ]; then
+            echo "Stage 3 cross-phase cgroup admission blocked: cgroup memory limit unavailable" >&2
+            return 75
+        elif [ "$bootstrap_stage3_memory_cross_cg" != unlimited ]; then
+            bootstrap_stage3_memory_is_bounded_kib "$bootstrap_stage3_memory_cross_cg" || return 75
             bootstrap_stage3_memory_cross_cg_req=$((
                 bootstrap_stage3_memory_cross_headroom_kib +
                 bootstrap_stage3_memory_cross_active_kib +
-                bootstrap_stage3_memory_cross_new_kib))
+                bootstrap_stage3_memory_cross_new_kib +
+                bootstrap_stage3_memory_cross_guest_budget_kib))
             if [ "$bootstrap_stage3_memory_cross_cg" -le \
                 "$bootstrap_stage3_memory_cross_cg_req" ]; then
                 echo "Stage 3 cross-phase cgroup admission blocked: needs >${bootstrap_stage3_memory_cross_cg_req}KiB cgroup available, measured ${bootstrap_stage3_memory_cross_cg}KiB" >&2
@@ -1126,16 +1218,15 @@ bootstrap_stage3_memory_admit_cross_phase_workload() {
         fi
         return 0
     fi
-    if bootstrap_stage3_memory_is_uint "$bootstrap_stage3_memory_cross_avail"; then
-        bootstrap_stage3_memory_cross_req_kib=$((
-            bootstrap_stage3_memory_cross_headroom_kib +
-            bootstrap_stage3_memory_cross_active_kib +
-            bootstrap_stage3_memory_cross_new_kib))
-        if [ "$bootstrap_stage3_memory_cross_avail" -le \
-            "$bootstrap_stage3_memory_cross_req_kib" ]; then
-            echo "Stage 3 cross-phase memory admission blocked: needs >${bootstrap_stage3_memory_cross_req_kib}KiB available, measured ${bootstrap_stage3_memory_cross_avail}KiB" >&2
-            return 75
-        fi
+    bootstrap_stage3_memory_cross_req_kib=$((
+        bootstrap_stage3_memory_cross_headroom_kib +
+        bootstrap_stage3_memory_cross_active_kib +
+        bootstrap_stage3_memory_cross_new_kib +
+        bootstrap_stage3_memory_cross_guest_budget_kib))
+    if [ "$bootstrap_stage3_memory_cross_avail" -le \
+        "$bootstrap_stage3_memory_cross_req_kib" ]; then
+        echo "Stage 3 cross-phase memory admission blocked: needs >${bootstrap_stage3_memory_cross_req_kib}KiB available, measured ${bootstrap_stage3_memory_cross_avail}KiB" >&2
+        return 75
     fi
     return 0
 }

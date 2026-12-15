@@ -119,24 +119,26 @@ export BOOTSTRAP_STAGE3_FACADE_PATH
 . "${BOOTSTRAP_STAGE3_FACADE_PATH%/*}/bootstrap-stage3/memory-admission.shs"
 admit_scan="$root/concurrency-scan.env"
 : >"$admit_scan"
-bootstrap_stage3_memory_append_processes "$admit_scan" ||
-  { echo "admit-stage2: concurrent heavy work scan unavailable; refusing (exit 75); see $admit_scan" >&2; exit 75; }
 admit_refuse_busy() {
   echo "admit-stage2: refused: concurrent heavy work on this host (Stage 3 / native-build / bootstrap peer; same gate as Stage 3 memory admission), status $1; see $admit_scan" >&2
   exit 75
 }
-bootstrap_stage3_memory_require_no_build_peers "$admit_scan" || admit_refuse_busy "$?"
 admit_plan_ready=0
-if [ "$bootstrap_stage3_memory_exclusive_qemu" -gt 0 ]; then
-  (bootstrap_stage3_memory_admission_preflight "$admit_scan") &&
+if [ "${SIMPLE_BOOTSTRAP_DAEMON_CONTROL:-0}" = "1" ]; then
+  bootstrap_stage3_memory_admission_preflight "$admit_scan" ||
+    admit_refuse_busy "$?"
+  admit_cross_qemu=$(bootstrap_stage3_manifest_value concurrent_qemu_count "$admit_scan" 2>/dev/null) || admit_refuse_busy 75
+  bootstrap_stage3_memory_is_uint "$admit_cross_qemu" || admit_refuse_busy 75
+  if [ "$admit_cross_qemu" -gt 0 ]; then
     [ "$(bootstrap_stage3_manifest_value status "$admit_scan")" = ready ] &&
-    [ "$(bootstrap_stage3_manifest_value provider "$admit_scan")" = linux-proc-meminfo-cgroup-v2 ] &&
-    [ "${SIMPLE_BOOTSTRAP_RSS_CAP_MODE:-enforce}" = enforce ] ||
-    { echo "admit-stage2: QEMU overlap memory preflight refused (exit 75); see $admit_scan" >&2; exit 75; }
+      [ "$(bootstrap_stage3_manifest_value provider "$admit_scan")" = linux-proc-meminfo-cgroup-v2 ] &&
+      [ "${SIMPLE_BOOTSTRAP_RSS_CAP_MODE:-enforce}" = enforce ] ||
+      { echo "admit-stage2: QEMU overlap memory preflight refused (exit 75); see $admit_scan" >&2; exit 75; }
+  fi
   admit_caller_dir=$(pwd -P)
   cd "$src"
   admit_plan_build ||
-    { echo "admit-stage2: QEMU overlap could not price the compiler verification (exit 75)" >&2; exit 75; }
+    { echo "admit-stage2: daemon-controlled cross-phase pricing failed (exit 75)" >&2; exit 75; }
   cd "$admit_caller_dir"
   admit_plan_ready=1
   admit_overlap_cap=$SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB
@@ -144,11 +146,55 @@ if [ "$bootstrap_stage3_memory_exclusive_qemu" -gt 0 ]; then
   if [ "$admit_row_cap" -gt "$admit_overlap_cap" ]; then
     admit_overlap_cap=$admit_row_cap
   fi
-  bootstrap_stage3_memory_require_exclusive_heavy "$admit_scan" "$admit_overlap_cap" ||
-    admit_refuse_busy "$?"
+  admit_active_kib=${SIMPLE_BOOTSTRAP_DAEMON_ACTIVE_JOBS_KIB:-}
+  if [ -z "$admit_active_kib" ]; then
+    admit_req_mib=$(((admit_overlap_cap + 1023) / 1024))
+    [ "$admit_req_mib" -ge 1 ] || admit_req_mib=1
+    if [ -f "$admit_dir/bootstrap-session-coordinator.shs" ]; then
+      admit_coord_out=$(sh "$admit_dir/bootstrap-session-coordinator.shs" daemon-workload-admit \
+        --requested-mem-mib="$admit_req_mib" \
+        --exclude-session="${SIMPLE_BOOTSTRAP_COORD_SESSION_ID:-}" 2>/dev/null || true)
+      admit_coord_build=$(printf '%s\n' "$admit_coord_out" | sed -n 's/.*|build_reserved_kib=\([0-9][0-9]*\).*/\1/p' | head -n 1)
+      admit_coord_test=$(printf '%s\n' "$admit_coord_out" | sed -n 's/.*|test_reserved_kib=\([0-9][0-9]*\).*/\1/p' | head -n 1)
+      if bootstrap_stage3_memory_is_bounded_kib "${admit_coord_build:-}" &&
+         bootstrap_stage3_memory_is_bounded_kib "${admit_coord_test:-}"; then
+        admit_active_kib=$((admit_coord_build + admit_coord_test))
+      else
+        admit_refuse_busy 75
+      fi
+    else
+      admit_active_kib=0
+    fi
+  fi
+  bootstrap_stage3_memory_admit_cross_phase_workload "$admit_scan" "$admit_overlap_cap" \
+    "$admit_active_kib" || admit_refuse_busy "$?"
 else
-  bootstrap_stage3_memory_require_exclusive_heavy "$admit_scan" \
-    "${SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB:-62914560}" || admit_refuse_busy "$?"
+  bootstrap_stage3_memory_append_processes "$admit_scan" ||
+    { echo "admit-stage2: concurrent heavy work scan unavailable; refusing (exit 75); see $admit_scan" >&2; exit 75; }
+  bootstrap_stage3_memory_require_no_build_peers "$admit_scan" || admit_refuse_busy "$?"
+  if [ "$bootstrap_stage3_memory_exclusive_qemu" -gt 0 ]; then
+    (bootstrap_stage3_memory_admission_preflight "$admit_scan") &&
+      [ "$(bootstrap_stage3_manifest_value status "$admit_scan")" = ready ] &&
+      [ "$(bootstrap_stage3_manifest_value provider "$admit_scan")" = linux-proc-meminfo-cgroup-v2 ] &&
+      [ "${SIMPLE_BOOTSTRAP_RSS_CAP_MODE:-enforce}" = enforce ] ||
+      { echo "admit-stage2: QEMU overlap memory preflight refused (exit 75); see $admit_scan" >&2; exit 75; }
+    admit_caller_dir=$(pwd -P)
+    cd "$src"
+    admit_plan_build ||
+      { echo "admit-stage2: QEMU overlap could not price the compiler verification (exit 75)" >&2; exit 75; }
+    cd "$admit_caller_dir"
+    admit_plan_ready=1
+    admit_overlap_cap=$SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB
+    admit_row_cap=${SIMPLE_BOOTSTRAP_TREE_RSS_CLI_ROW_CAP_KIB:-0}
+    if [ "$admit_row_cap" -gt "$admit_overlap_cap" ]; then
+      admit_overlap_cap=$admit_row_cap
+    fi
+    bootstrap_stage3_memory_require_exclusive_heavy "$admit_scan" "$admit_overlap_cap" ||
+      admit_refuse_busy "$?"
+  else
+    bootstrap_stage3_memory_require_exclusive_heavy "$admit_scan" \
+      "${SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB:-62914560}" || admit_refuse_busy "$?"
+  fi
 fi
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
 if [ -e "$root/rejection.env" ]; then
