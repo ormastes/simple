@@ -1,0 +1,142 @@
+# @tag:unix
+"""
+Purpose and audience: test-runner and parity-spec maintainers. Inside
+`simple test` the spec child carries SIMPLE_TEST_CHILD_ENV_SCRUB=1, and the
+process facade strips the runner's inherited SIMPLE_EXECUTION_MODE /
+SIMPLE_RUNTIME_MODE pins from processes the spec spawns. A mode the spec sets
+ITSELF (env_set / env_set_process) is an explicit request and must reach the
+spawned child, even when it equals the inherited pin, while the marker itself
+never leaks. A spec that only borrows the pin restores it with
+env_mode_pin_restore, which hands the runner pin back to the scrub. Bug:
+doc/08_tracking/bug/db/spec_child_processes_ignore_execution_mode_parity_specs_compare_jit_to_jit_2026_12_12.sdn
+"""
+# @req REQ-SSPEC-UNIT
+
+use std.spec.*
+use std.nogc_sync_mut.io.process_ops.{SIMPLE_TEST_CHILD_ENV_SCRUB_ENV, SIMPLE_TEST_CHILD_ENV_EXPLICIT_ENV, _test_child_env_scrub_forget_explicit, env_mode_pin_save, env_mode_pin_restore}
+use std.io_runtime.{env_set, env_set_process, env_remove_process, env_get, env_get_nullable, process_run}
+
+fn _child_env_line() -> (text, i64):
+    val (out, _err, code) = process_run("sh", ["-c", "echo MODE=[$SIMPLE_EXECUTION_MODE] RUNTIME=[$SIMPLE_RUNTIME_MODE] MARK=[$SIMPLE_TEST_CHILD_ENV_SCRUB]"])
+    (out, code)
+
+fn _runner_pinned_interpret():
+    # Stand-in for the runner pins with an EMPTY record: whatever this setup
+    # or an earlier example wrote is forgotten, so every example starts from
+    # "inherited pins, nothing requested by the spec".
+    val _ = env_set(SIMPLE_TEST_CHILD_ENV_SCRUB_ENV, "1")
+    val _ = env_set("SIMPLE_EXECUTION_MODE", "interpret")
+    val _ = env_set("SIMPLE_RUNTIME_MODE", "interpreter")
+    _test_child_env_scrub_forget_explicit()
+
+describe "spec-set engine mode reaches spawned children":
+    it "scrubs the inherited runner pin when the spec sets nothing (control)":
+        _runner_pinned_interpret()
+        expect(env_get(SIMPLE_TEST_CHILD_ENV_EXPLICIT_ENV) ?? "").to_equal("")
+        val (out, code) = _child_env_line()
+        expect(code).to_equal(0)
+        expect(out).to_contain("MODE=[]")
+        expect(out).to_contain("RUNTIME=[]")
+
+    it "passes an explicitly set execution mode equal to the runner pin":
+        _runner_pinned_interpret()
+        val _ = env_set("SIMPLE_EXECUTION_MODE", "interpret")
+        val (out, code) = _child_env_line()
+        expect(code).to_equal(0)
+        expect(out).to_contain("MODE=[interpret]")
+        expect(out).to_contain("RUNTIME=[]")
+
+    it "passes an explicitly set runtime mode via env_set_process":
+        _runner_pinned_interpret()
+        val _ = env_set_process("SIMPLE_RUNTIME_MODE", "jit")
+        val (out, code) = _child_env_line()
+        expect(code).to_equal(0)
+        expect(out).to_contain("RUNTIME=[jit]")
+        expect(out).to_contain("MODE=[]")
+
+    it "still never passes the scrub marker and restores it in the caller":
+        _runner_pinned_interpret()
+        val _ = env_set("SIMPLE_EXECUTION_MODE", "jit")
+        val (out, code) = _child_env_line()
+        expect(code).to_equal(0)
+        expect(out).to_contain("MODE=[jit]")
+        expect(out).to_contain("MARK=[]")
+        expect(env_get_nullable(SIMPLE_TEST_CHILD_ENV_SCRUB_ENV) ?? "").to_equal("1")
+
+    it "still scrubs a pin whose explicit record belongs to another process":
+        _runner_pinned_interpret()
+        val _ = env_set("SIMPLE_EXECUTION_MODE", "interpret")
+        # A record inherited from a parent names the parent's pid, not ours.
+        val _ = env_set(SIMPLE_TEST_CHILD_ENV_EXPLICIT_ENV, "1:SIMPLE_EXECUTION_MODE,SIMPLE_RUNTIME_MODE")
+        val (out, code) = _child_env_line()
+        expect(code).to_equal(0)
+        expect(out).to_contain("MODE=[]")
+        expect(out).to_contain("MARK=[]")
+
+    it "does not keep the runner pin after env_mode_pin_restore":
+        _runner_pinned_interpret()
+        val saved = env_mode_pin_save("SIMPLE_EXECUTION_MODE")
+        val _ = env_set("SIMPLE_EXECUTION_MODE", "jit")
+        val (during, code1) = _child_env_line()
+        env_mode_pin_restore(saved)
+        val (after, code2) = _child_env_line()
+        expect(code1).to_equal(0)
+        expect(code2).to_equal(0)
+        expect(during).to_contain("MODE=[jit]")
+        expect(after).to_contain("MODE=[]")
+        expect(env_get_nullable("SIMPLE_EXECUTION_MODE") ?? "").to_equal("interpret")
+
+    it "keeps an explicit request made before a borrowing helper restores":
+        _runner_pinned_interpret()
+        val _ = env_set("SIMPLE_EXECUTION_MODE", "interpret")
+        val saved = env_mode_pin_save("SIMPLE_EXECUTION_MODE")
+        val _ = env_set("SIMPLE_EXECUTION_MODE", "jit")
+        env_mode_pin_restore(saved)
+        val (out, code) = _child_env_line()
+        expect(code).to_equal(0)
+        expect(out).to_contain("MODE=[interpret]")
+
+    it "keeps the runner pin after a plain env_set restore (why the helper exists)":
+        _runner_pinned_interpret()
+        val previous = env_get("SIMPLE_EXECUTION_MODE") ?? ""
+        val _ = env_set("SIMPLE_EXECUTION_MODE", "jit")
+        val _ = env_set("SIMPLE_EXECUTION_MODE", previous)
+        val (out, code) = _child_env_line()
+        expect(code).to_equal(0)
+        expect(out).to_contain("MODE=[interpret]")
+
+    it "treats a set after removing the pin as a new explicit request":
+        _runner_pinned_interpret()
+        val _ = env_set("SIMPLE_EXECUTION_MODE", "jit")
+        val _ = env_remove_process("SIMPLE_EXECUTION_MODE")
+        val (removed, code1) = _child_env_line()
+        val _ = env_set("SIMPLE_EXECUTION_MODE", "interpret")
+        val (out, code2) = _child_env_line()
+        expect(code1).to_equal(0)
+        expect(code2).to_equal(0)
+        expect(removed).to_contain("MODE=[]")
+        expect(out).to_contain("MODE=[interpret]")
+
+    it "keeps a repeated same-value request for every spawn":
+        _runner_pinned_interpret()
+        val _ = env_set("SIMPLE_EXECUTION_MODE", "interpret")
+        val (first, code1) = _child_env_line()
+        val _ = env_set("SIMPLE_EXECUTION_MODE", "interpret")
+        val (second, code2) = _child_env_line()
+        expect(code1).to_equal(0)
+        expect(code2).to_equal(0)
+        expect(first).to_contain("MODE=[interpret]")
+        expect(second).to_contain("MODE=[interpret]")
+
+    it "keeps an interpret, jit, interpret sequence for every spawn":
+        _runner_pinned_interpret()
+        val _ = env_set("SIMPLE_EXECUTION_MODE", "interpret")
+        val (a, code1) = _child_env_line()
+        val _ = env_set("SIMPLE_EXECUTION_MODE", "jit")
+        val (b, code2) = _child_env_line()
+        val _ = env_set("SIMPLE_EXECUTION_MODE", "interpret")
+        val (c, code3) = _child_env_line()
+        expect(code1 + code2 + code3).to_equal(0)
+        expect(a).to_contain("MODE=[interpret]")
+        expect(b).to_contain("MODE=[jit]")
+        expect(c).to_contain("MODE=[interpret]")

@@ -1251,6 +1251,83 @@ pub fn _test_child_env_scrub_empty_save() -> TestChildEnvScrubSave:
 pub fn _test_child_env_scrub_active() -> bool:
     (env_get(SIMPLE_TEST_CHILD_ENV_SCRUB_ENV) ?? "") == "1"
 
+# Only INHERITED pins are scrubbed. A mode pin the spec process sets itself
+# (std io_runtime env_set / env_set_process while the marker is active) is an
+# explicit request for its children -- a parity spec that sets
+# SIMPLE_EXECUTION_MODE=interpret must not have it stripped just because the
+# runner pinned the same value (bug
+# spec_child_processes_ignore_execution_mode_parity_specs_compare_jit_to_jit_2026_12_12).
+# The record is "<pid>:<KEY>[,<KEY>]". A set keeps the key until it is
+# removed (env_remove_process) or the caller hands it back by restoring the
+# record it snapshotted (see spec/engine_probe.spl); a same-value set is never
+# read as a restore, because nothing distinguishes it from a repeat request.
+# The pid prefix makes a record inherited by a child (different pid) inert.
+pub val SIMPLE_TEST_CHILD_ENV_EXPLICIT_ENV: text = "SIMPLE_TEST_CHILD_ENV_EXPLICIT"
+
+fn _test_child_env_is_mode_pin(key: text) -> bool:
+    key == "SIMPLE_EXECUTION_MODE" or key == "SIMPLE_RUNTIME_MODE"
+
+fn _test_child_env_explicit_keys() -> [text]:
+    val prefix = "{getpid()}:"
+    val record = env_get(SIMPLE_TEST_CHILD_ENV_EXPLICIT_ENV) ?? ""
+    if not record.starts_with(prefix):
+        return []
+    val rest = record.substring(prefix.byte_len(), record.byte_len())
+    if rest == "":
+        return []
+    rest.split(",")
+
+fn _test_child_env_write_keys(keys: [text]):
+    # The record key is not a mode pin, so these calls do not re-enter the hooks.
+    if keys.len() == 0:
+        val _ = env_remove_process(SIMPLE_TEST_CHILD_ENV_EXPLICIT_ENV)
+    else:
+        val _ = env_set_process(SIMPLE_TEST_CHILD_ENV_EXPLICIT_ENV, "{getpid()}:" + keys.join(","))
+
+pub fn _test_child_env_note_explicit(key: text):
+    """Called by env_set/env_set_process: record a spec-set mode pin."""
+    if not _test_child_env_is_mode_pin(key) or not _test_child_env_scrub_active():
+        return
+    var keys = _test_child_env_explicit_keys()
+    if keys.contains(key):
+        return
+    keys = keys.push(key)
+    _test_child_env_write_keys(keys)
+
+pub fn _test_child_env_unnote_explicit(key: text):
+    """Called by env_remove_process: a removed pin has nothing to keep."""
+    if not _test_child_env_is_mode_pin(key) or not _test_child_env_scrub_active():
+        return
+    val keys = _test_child_env_explicit_keys()
+    var kept: [text] = []
+    for k in keys:
+        if k != key:
+            kept = kept.push(k)
+    if kept.len() != keys.len():
+        _test_child_env_write_keys(kept)
+
+pub fn _test_child_env_scrub_forget_explicit():
+    """Treat every current mode pin as inherited (runner pins, runner-pin fixtures)."""
+    val _ = env_remove_process(SIMPLE_TEST_CHILD_ENV_EXPLICIT_ENV)
+
+pub struct EnvModePinSave:
+    key: text
+    value: text?
+    record: text?
+
+pub fn env_mode_pin_save(key: text) -> EnvModePinSave:
+    """Snapshot a mode pin AND the spec-set pin record before overriding it.
+
+    Restore with env_mode_pin_restore, never with env_set(key, saved): a plain
+    env_set of the saved runner pin records it as the spec's own request and
+    hands it to every later child of the file."""
+    EnvModePinSave(key: key, value: env_get_nullable(key), record: env_get_nullable(SIMPLE_TEST_CHILD_ENV_EXPLICIT_ENV))
+
+pub fn env_mode_pin_restore(saved: EnvModePinSave):
+    """Put back the pin value and the record exactly as env_mode_pin_save saw them."""
+    _test_child_env_scrub_put_back(saved.key, saved.value)
+    _test_child_env_scrub_put_back(SIMPLE_TEST_CHILD_ENV_EXPLICIT_ENV, saved.record)
+
 pub fn _test_child_env_scrub_take() -> TestChildEnvScrubSave:
     # The restore path matches Some/None. Preserve the optional values,
     # including an absent mode pin, across the child process.
@@ -1258,8 +1335,13 @@ pub fn _test_child_env_scrub_take() -> TestChildEnvScrubSave:
         exec_mode: env_get_nullable("SIMPLE_EXECUTION_MODE"),
         runtime_mode: env_get_nullable("SIMPLE_RUNTIME_MODE"),
         marker: env_get_nullable(SIMPLE_TEST_CHILD_ENV_SCRUB_ENV))
-    val _ = env_remove_process("SIMPLE_EXECUTION_MODE")
-    val _ = env_remove_process("SIMPLE_RUNTIME_MODE")
+    val explicit = _test_child_env_explicit_keys()
+    val keep_exec = explicit.contains("SIMPLE_EXECUTION_MODE")
+    val keep_runtime = explicit.contains("SIMPLE_RUNTIME_MODE")
+    if not keep_exec:
+        val _ = env_remove_process("SIMPLE_EXECUTION_MODE")
+    if not keep_runtime:
+        val _ = env_remove_process("SIMPLE_RUNTIME_MODE")
     val _ = env_remove_process(SIMPLE_TEST_CHILD_ENV_SCRUB_ENV)
     saved
 
@@ -1271,6 +1353,8 @@ fn _test_child_env_scrub_put_back(key: text, saved: text?):
             val _ = env_remove_process(key)
 
 pub fn _test_child_env_scrub_restore(saved: TestChildEnvScrubSave):
+    # Pins go back while the marker is still removed, so env_set_process does
+    # not record the restore as an explicit request; the marker returns last.
     _test_child_env_scrub_put_back("SIMPLE_EXECUTION_MODE", saved.exec_mode)
     _test_child_env_scrub_put_back("SIMPLE_RUNTIME_MODE", saved.runtime_mode)
     _test_child_env_scrub_put_back(SIMPLE_TEST_CHILD_ENV_SCRUB_ENV, saved.marker)
