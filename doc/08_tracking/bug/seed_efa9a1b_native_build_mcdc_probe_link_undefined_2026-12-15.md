@@ -110,8 +110,21 @@ The walk refuses an unresolved MC/DC owner at the entry with
   synthetic owner such as the MC/DC probe or `rt_hal` is required). Out-of-root
   fixtures could then also `use std.*`. Cost: a larger SCV snapshot per build;
   measure before choosing "always".
-- B. Keep explicit roots exact; specs/callers that build out-of-root fixtures
-  under the test runner add `--source src/lib` (or drop `--source`, which
-  already admits `src/lib`).
+- B. Keep explicit roots exact; callers that build out-of-root fixtures under
+  the test runner add `--source src/lib`. **Measured, not viable as is:** with
+  `--source <fixture> --source src/lib` the owner resolves (closure 11 files)
+  but the per-file pool scope becomes every file under the roots
+  (`unit-dispatch total=9507`), the build takes the pool route and is
+  OOM-killed at the 6 GB cap (390 s, rc 143). Dropping `--source` (which
+  admits `src/lib` by default) was not measured.
 - C. Ship the probe owner precompiled with the runtime objects so the hidden
   edge needs no source root.
+
+## Regression not explained
+
+The record says `seed_rel16705` built this fixture. On today's checkout
+(d761b50e50d + this change) with `SIMPLE_MCDC_MODE=on`, `seed_rel16705`
+(sha256 69c3ee55046b8ddd, src 82093feab040) resolves the owner to nothing and
+refuses exactly like seed d761b50 (221 s, tree RSS 2,634,512 kB). Both causes
+live in checkout `.spl`, so the seed binary is not the difference; the earlier
+green run had a different checkout or environment. Not bisected.

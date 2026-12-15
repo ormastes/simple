@@ -96,3 +96,12 @@ fixture, because the coordinator keeps its whole interpreted program
 margin is thin under a 6 GB cap plus a `test` harness. Shrinking it needs a
 design choice (release coordinator state before spawning, run the compile in
 the coordinator for <= 1 dirty unit, or exec the worker in place).
+
+**Coupled to the MC/DC record.** The clamp covers the one-dirty-unit route
+only. Under the test runner (`SIMPLE_MCDC_MODE=on`) the site-J build needs the
+probe owner; once that resolves the closure is multi-module and the build takes
+the per-file pool, which is the 3-process shape. Measured with
+`--source src/lib` added: pool route over 9,507 scope units, OOM-killed at the
+cap (390 s). So the redeploy stays blocked until the MC/DC owner admission is
+decided and that route is measured under 6 GB. Tables above are n=1 per row;
+compare on tree RSS (cgroup `memory.peak` includes reclaimable page cache).
