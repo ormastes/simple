@@ -25419,13 +25419,13 @@ int64_t rt_event_loop_register(int64_t h, int64_t fd, int64_t mode, int64_t toke
     return rc == 0 ? 1 : 0;
 }
 
-int64_t rt_event_loop_deregister(int64_t h, int64_t fd) {
+bool rt_event_loop_deregister(int64_t h, int64_t fd) {
     RtEvLoop* lp = rt_ev_loop(h);
-    if (!lp) return 0;
+    if (!lp) return false;
     if (fd >= 0 && fd < lp->cap) lp->regs[fd].set = 0;
     int rc = epoll_ctl(lp->epfd, EPOLL_CTL_DEL, (int)fd, NULL);
-    if (rc != 0 && errno == ENOENT) return 1;
-    return rc == 0 ? 1 : 0;
+    if (rc != 0 && errno == ENOENT) return true;
+    return rc == 0;
 }
 
 #if defined(_MSC_VER) && !defined(__clang__)
@@ -25456,13 +25456,13 @@ int64_t rt_event_loop_poll(int64_t h, int64_t max_events, int64_t timeout_ms) {
     return (int64_t)n;
 }
 
-int64_t rt_event_loop_close(int64_t h) {
+bool rt_event_loop_close(int64_t h) {
     RtEvLoop* lp = rt_ev_loop(h);
-    if (!lp) return 0;
+    if (!lp) return false;
     int rc = close(lp->epfd);
     free(lp->regs);
     free(lp);
-    return rc == 0 ? 1 : 0; /* bool ABI: Simple declares -> bool */
+    return rc == 0; /* bool ABI: Simple declares -> bool */
 }
 
 #elif defined(__APPLE__) || defined(__FreeBSD__)
@@ -25490,15 +25490,15 @@ int64_t rt_event_loop_register(int64_t kqfd, int64_t fd, int64_t mode, int64_t t
     return rc == 0 ? 1 : 0;
 }
 
-int64_t rt_event_loop_deregister(int64_t kqfd, int64_t fd) {
+bool rt_event_loop_deregister(int64_t kqfd, int64_t fd) {
     /* One change per call: with no event list kevent stops at the first
      * failing change, so a missing READ filter (mode 1) would leave WRITE. */
     static const int16_t filters[2] = { EVFILT_READ, EVFILT_WRITE };
-    int ok = 1;
+    bool ok = true;
     for (int i = 0; i < 2; i++) {
         struct kevent ev;
         EV_SET(&ev, (uintptr_t)fd, filters[i], EV_DELETE, 0, 0, NULL);
-        if (kevent((int)kqfd, &ev, 1, NULL, 0, NULL) != 0 && errno != ENOENT) ok = 0;
+        if (kevent((int)kqfd, &ev, 1, NULL, 0, NULL) != 0 && errno != ENOENT) ok = false;
     }
     return ok;
 }
@@ -25537,15 +25537,15 @@ int64_t rt_event_loop_poll(int64_t kqfd, int64_t max_events, int64_t timeout_ms)
     return (int64_t)out;
 }
 
-int64_t rt_event_loop_close(int64_t kqfd) {
-    return close((int)kqfd) == 0 ? 1 : 0; /* bool ABI */
+bool rt_event_loop_close(int64_t kqfd) {
+    return close((int)kqfd) == 0; /* bool ABI */
 }
 
 #else
 
 int64_t rt_event_loop_create(void) { return -1; }
 int64_t rt_event_loop_register(int64_t h, int64_t fd, int64_t mode, int64_t token, int64_t edge) { (void)h; (void)fd; (void)mode; (void)token; (void)edge; return 0; }
-int64_t rt_event_loop_deregister(int64_t h, int64_t fd) { (void)h; (void)fd; return 0; }
+bool rt_event_loop_deregister(int64_t h, int64_t fd) { (void)h; (void)fd; return false; }
 #if defined(_MSC_VER) && !defined(__clang__)
 static __declspec(thread) int64_t poll_results[256];
 static __declspec(thread) int64_t poll_ready[256];
@@ -25556,7 +25556,7 @@ static _Thread_local int64_t poll_ready[256];
 static _Thread_local int64_t poll_tokens[256];
 #endif
 int64_t rt_event_loop_poll(int64_t h, int64_t max, int64_t ms) { (void)h; (void)max; (void)ms; return 0; }
-int64_t rt_event_loop_close(int64_t h) { (void)h; return 0; } /* bool ABI: false */
+bool rt_event_loop_close(int64_t h) { (void)h; return false; } /* bool ABI: false */
 
 #endif
 
@@ -25577,9 +25577,9 @@ int64_t rt_event_loop_poll_get_token(int64_t index) {
 
 int64_t rt_kqueue_create(void) { return rt_event_loop_create(); }
 int64_t rt_kqueue_register(int64_t h, int64_t fd, int64_t m, int64_t token, int64_t edge) { return rt_event_loop_register(h, fd, m, token, edge); }
-int64_t rt_kqueue_deregister(int64_t h, int64_t fd) { return rt_event_loop_deregister(h, fd); }
+int64_t rt_kqueue_deregister(int64_t h, int64_t fd) { return rt_event_loop_deregister(h, fd) ? 1 : 0; }
 int64_t rt_kqueue_poll(int64_t h, int64_t max, int64_t ms) { return rt_event_loop_poll(h, max, ms); }
-int64_t rt_kqueue_close(int64_t h) { return rt_event_loop_close(h); }
+int64_t rt_kqueue_close(int64_t h) { return rt_event_loop_close(h) ? 1 : 0; }
 
 int64_t rt_iocp_create(void) { return -1; }
 int64_t rt_iocp_register(int64_t h, int64_t fd, int64_t m, int64_t token, int64_t edge) { (void)h; (void)fd; (void)m; (void)token; (void)edge; return -1; }

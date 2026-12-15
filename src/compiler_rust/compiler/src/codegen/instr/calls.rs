@@ -4242,7 +4242,17 @@ pub fn text_arg_indices(func_name: &str) -> Option<&'static [usize]> {
         "rt_cuda_module_load_data" => Some(&[0]),   // ptx
 
         // Profiler (function name as text)
-        "rt_profiler_record_call" => Some(&[0]),    // name
+        "rt_profiler_record_call" => Some(&[0]), // name
+
+        // Sandbox text-to-(ptr, len) setters (runtime/src/value/sffi/sandbox.rs)
+        "rt_sandbox_add_allowed_domain"
+        | "rt_sandbox_add_blocked_domain"
+        | "rt_sandbox_add_read_path"
+        | "rt_sandbox_add_write_path" => Some(&[0]),
+
+        // Unix domain socket listen/send (runtime/src/value/net_uds.rs)
+        "rt_unix_socket_listen" => Some(&[0]),
+        "rt_unix_socket_send" => Some(&[1]),
 
         _ => None,
     }

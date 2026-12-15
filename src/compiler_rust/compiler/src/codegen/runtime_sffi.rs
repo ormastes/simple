@@ -3883,6 +3883,49 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_tuple_free", &[I64], &[]),
     RuntimeFuncSpec::new("rt_unix_socket_free_buf", &[I64, I64], &[]),
     RuntimeFuncSpec::new("rt_write_u32s_to_raw_checksum", &[I64, I64, I64], &[I64]),
+    // Wave 12 Bucket 3: clean C+Simple without compiler_rust/runtime twin (8).
+    // (Skipped: rt_opencl_create_program/kernel const char* vs text;
+    // __simple_runtime_init/shutdown void in C vs -> i64 in core_values.spl.)
+    RuntimeFuncSpec::new("rt_webgpu_is_available", &[], &[I8]),
+    RuntimeFuncSpec::new("rt_webgpu_init", &[], &[I8]),
+    RuntimeFuncSpec::new("rt_webgpu_shutdown", &[], &[I8]),
+    RuntimeFuncSpec::new("rt_webgpu_create_surface", &[I32, I32], &[I64]),
+    RuntimeFuncSpec::new("rt_webgpu_destroy_surface", &[I64], &[I8]),
+    RuntimeFuncSpec::new("rt_simple_sandbox_section_start", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_simple_sandbox_section_end", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_process_spawn_session_value", &[I64, I64], &[I64]),
+    // Wave 12 Bucket 4: clean C-only (5).
+    RuntimeFuncSpec::new("rt_engine2d_simd_fill_u32", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_engine2d_simd_copy_u32", &[I64, I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_process_owned_cancel", &[I64, I64, I64, I64, I64], &[I8]),
+    RuntimeFuncSpec::new("rt_process_owned_cancel_value", &[I64, I64, I64, I64], &[I8]),
+    RuntimeFuncSpec::new("rt_process_owned_terminate", &[I64, I64], &[I8]),
+    // Wave 12 Bucket 1: aligned C runtime_native.c int64_t -> bool matching Rust+Simple (2).
+    RuntimeFuncSpec::new("rt_event_loop_close", &[I64], &[I8]),
+    RuntimeFuncSpec::new("rt_event_loop_deregister", &[I64, I64], &[I8]),
+    // Wave 12 Bucket 5: aligned text_arg_indices & RuntimeValue/I64 ABI parity (22).
+    RuntimeFuncSpec::new("rt_sandbox_add_allowed_domain", &[I64, I64], &[]),
+    RuntimeFuncSpec::new("rt_sandbox_add_blocked_domain", &[I64, I64], &[]),
+    RuntimeFuncSpec::new("rt_sandbox_add_read_path", &[I64, I64], &[]),
+    RuntimeFuncSpec::new("rt_sandbox_add_write_path", &[I64, I64], &[]),
+    RuntimeFuncSpec::new("rt_unix_socket_listen", &[I64, I64, I32], &[I64]),
+    RuntimeFuncSpec::new("rt_unix_socket_send", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_sha1_write", &[I64, I64, I64], &[]),
+    RuntimeFuncSpec::new("rt_sha1_finish", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_sha1_finish_bytes", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_sha256_write", &[I64, I64, I64], &[]),
+    RuntimeFuncSpec::new("rt_sha256_finish", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_sha256_finish_bytes", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_condvar_wait", &[I64, I64], &[]),
+    RuntimeFuncSpec::new("rt_condvar_wait_timeout", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_concurrent_map_get", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_concurrent_map_remove", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_concurrent_queue_push", &[I64, I64], &[]),
+    RuntimeFuncSpec::new("rt_concurrent_queue_pop", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_concurrent_stack_push", &[I64, I64], &[]),
+    RuntimeFuncSpec::new("rt_concurrent_stack_pop", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_pool_acquire", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_pool_release", &[I64, I64], &[]),
 ];
 
 #[cfg(test)]
@@ -5486,6 +5529,64 @@ mod tests {
             ("rt_write_u32s_to_raw_checksum", &[I64, I64, I64], &[I64], Core),
         ];
         assert_eq!(cases.len(), 104);
+        for &(name, params, returns, expected_tier) in cases {
+            assert!(simple_common::RUNTIME_SYMBOL_NAMES.contains(&name), "{name}");
+            let mut entries = RUNTIME_FUNCS.iter().filter(|spec| spec.name == name);
+            let spec = entries.next().unwrap_or_else(|| panic!("missing {name}"));
+            assert!(entries.next().is_none(), "duplicate {name}");
+            assert_eq!(spec.params, params, "{name}");
+            assert_eq!(spec.returns, returns, "{name}");
+            assert_eq!(spec.tier(), expected_tier, "{name}");
+        }
+    }
+
+    #[test]
+    fn wave12_reconciled_runtime_abis_are_registered_exactly() {
+        use RuntimeFuncTier::*;
+        let cases: &[(&str, &[types::Type], &[types::Type], RuntimeFuncTier)] = &[
+            // Bucket 3: clean C+Simple without compiler_rust/runtime twin (8)
+            ("rt_webgpu_is_available", &[], &[I8], Core),
+            ("rt_webgpu_init", &[], &[I8], Core),
+            ("rt_webgpu_shutdown", &[], &[I8], Core),
+            ("rt_webgpu_create_surface", &[I32, I32], &[I64], Core),
+            ("rt_webgpu_destroy_surface", &[I64], &[I8], Core),
+            ("rt_simple_sandbox_section_start", &[], &[I64], Core),
+            ("rt_simple_sandbox_section_end", &[], &[I64], Core),
+            ("rt_process_spawn_session_value", &[I64, I64], &[I64], Sys),
+            // Bucket 4: clean C-only (5)
+            ("rt_engine2d_simd_fill_u32", &[I64, I64, I64, I64], &[I64], Core),
+            ("rt_engine2d_simd_copy_u32", &[I64, I64, I64, I64, I64], &[I64], Core),
+            ("rt_process_owned_cancel", &[I64, I64, I64, I64, I64], &[I8], Sys),
+            ("rt_process_owned_cancel_value", &[I64, I64, I64, I64], &[I8], Sys),
+            ("rt_process_owned_terminate", &[I64, I64], &[I8], Sys),
+            // Bucket 1: aligned event-loop bool return (2)
+            ("rt_event_loop_close", &[I64], &[I8], Core),
+            ("rt_event_loop_deregister", &[I64, I64], &[I8], Core),
+            // Bucket 5: aligned text_arg_indices & RuntimeValue/I64 ABI parity (22)
+            ("rt_sandbox_add_allowed_domain", &[I64, I64], &[], Sys),
+            ("rt_sandbox_add_blocked_domain", &[I64, I64], &[], Sys),
+            ("rt_sandbox_add_read_path", &[I64, I64], &[], Sys),
+            ("rt_sandbox_add_write_path", &[I64, I64], &[], Sys),
+            ("rt_unix_socket_listen", &[I64, I64, I32], &[I64], Core),
+            ("rt_unix_socket_send", &[I64, I64, I64], &[I64], Core),
+            ("rt_sha1_write", &[I64, I64, I64], &[], Core),
+            ("rt_sha1_finish", &[I64], &[I64], Core),
+            ("rt_sha1_finish_bytes", &[I64], &[I64], Core),
+            ("rt_sha256_write", &[I64, I64, I64], &[], Core),
+            ("rt_sha256_finish", &[I64], &[I64], Core),
+            ("rt_sha256_finish_bytes", &[I64], &[I64], Core),
+            ("rt_condvar_wait", &[I64, I64], &[], Core),
+            ("rt_condvar_wait_timeout", &[I64, I64, I64], &[I64], Core),
+            ("rt_concurrent_map_get", &[I64, I64], &[I64], Core),
+            ("rt_concurrent_map_remove", &[I64, I64], &[I64], Core),
+            ("rt_concurrent_queue_push", &[I64, I64], &[], Core),
+            ("rt_concurrent_queue_pop", &[I64], &[I64], Core),
+            ("rt_concurrent_stack_push", &[I64, I64], &[], Core),
+            ("rt_concurrent_stack_pop", &[I64], &[I64], Core),
+            ("rt_pool_acquire", &[I64], &[I64], Async),
+            ("rt_pool_release", &[I64, I64], &[], Async),
+        ];
+        assert_eq!(cases.len(), 37);
         for &(name, params, returns, expected_tier) in cases {
             assert!(simple_common::RUNTIME_SYMBOL_NAMES.contains(&name), "{name}");
             let mut entries = RUNTIME_FUNCS.iter().filter(|spec| spec.name == name);
