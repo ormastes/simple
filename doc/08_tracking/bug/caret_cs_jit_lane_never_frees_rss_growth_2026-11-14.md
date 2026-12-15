@@ -717,8 +717,9 @@ same cache was applied. No twin was built into a binary or measured.
 - Pure-Simple core, `rt_terminal_get_size` (`core_terminal.spl`): a module
   `var` holds the last permanent tuple; reuse needs `rt_array_len == 2` (0 for
   an unregistered handle) and both slots equal. Differences from C, stated:
-  the `var` is process-global, not thread-local (a torn or cross-thread read
-  only fails the slot check and births a fresh tuple), and there is no rc-root
+  the `var` is process-global, not thread-local, so a cross-thread read CAN
+  pass and share the handle between threads (safe only because the cached
+  tuple is permanent and never mutated), and there is no rc-root
   check, because `simple_core` defines no rc-share (`rt_rc_count` exists only
   in `runtime_native.c`). If a hosted lane can rc-share a simple_core tuple,
   that check must be added. Evidence: none (not compiled).
