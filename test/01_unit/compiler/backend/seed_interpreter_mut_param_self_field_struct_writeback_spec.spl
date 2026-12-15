@@ -1,0 +1,93 @@
+# Rust seed interpreter: a value-type struct passed as `self.field` from a
+# class `me` method to a `mut` free-fn parameter is written back, directly
+# and through a nested `mut` free fn. Same shape as the CpuKernelTable
+# registration path in src/lib/gc_async_mut/gpu/engine2d/backend_software.spl,
+# but with a struct (CpuKernelTable is a class and already writes back).
+# RED on seeds built before 186df1ea5c6 (Field arm required a non-value-type
+# struct); GREEN once a seed at or after that commit is deployed.
+# doc/08_tracking/bug/kernel_table_mut_writeback_lost_through_nested_free_fn_2026-08-07.md
+
+use std.spec.{describe, it, expect}
+
+struct MwbTable:
+    slots: [i64]
+    count: i64
+    sealed: bool
+
+fn mwb_table() -> MwbTable:
+    MwbTable(slots: [], count: 0, sealed: false)
+
+fn mwb_register(mut t: MwbTable, v: i64) -> bool:
+    if t.sealed:
+        return false
+    t.slots.push(v)
+    t.count = t.count + 1
+    true
+
+fn mwb_probe(mut t: MwbTable, v: i64) -> bool:
+    mwb_register(t, v)
+
+class MwbHolder:
+    table: MwbTable
+
+    me direct(v: i64) -> bool:
+        mwb_register(self.table, v)
+
+    me nested(v: i64) -> bool:
+        mwb_probe(self.table, v)
+
+    me seal():
+        self.table.sealed = true
+
+struct MwbStructHolder:
+    table: MwbTable
+
+impl MwbStructHolder:
+    me direct(v: i64) -> bool:
+        mwb_register(self.table, v)
+
+    me nested(v: i64) -> bool:
+        mwb_probe(self.table, v)
+
+describe "seed interpreter mut struct param via self.field":
+    it "writes back a local struct through a nested mut free fn":
+        var t = mwb_table()
+        expect(mwb_probe(t, 2)).to_equal(true)
+        expect(t.slots.len()).to_equal(1)
+        expect(t.count).to_equal(1)
+
+    it "writes back a local struct through a one-hop mut free fn":
+        var t = mwb_table()
+        expect(mwb_register(t, 4)).to_equal(true)
+        expect(t.slots.len()).to_equal(1)
+        expect(t.count).to_equal(1)
+
+    it "writes back self.field passed to a mut free fn":
+        var h = MwbHolder(table: mwb_table())
+        expect(h.direct(7)).to_equal(true)
+        expect(h.table.slots.len()).to_equal(1)
+        expect(h.table.count).to_equal(1)
+
+    it "writes back self.field through a nested mut free fn":
+        var h = MwbHolder(table: mwb_table())
+        expect(h.nested(9)).to_equal(true)
+        expect(h.table.slots.len()).to_equal(1)
+        expect(h.table.slots[0]).to_equal(9)
+        expect(h.table.count).to_equal(1)
+
+    it "keeps earlier writes and rejects after sealing":
+        var h = MwbHolder(table: mwb_table())
+        h.direct(1)
+        h.nested(2)
+        h.seal()
+        expect(h.nested(3)).to_equal(false)
+        expect(h.table.slots.len()).to_equal(2)
+        expect(h.table.count).to_equal(2)
+        expect(h.table.sealed).to_equal(true)
+
+    it "writes back self.field of a struct holder through one and two hops":
+        var h = MwbStructHolder(table: mwb_table())
+        expect(h.direct(5)).to_equal(true)
+        expect(h.nested(6)).to_equal(true)
+        expect(h.table.slots.len()).to_equal(2)
+        expect(h.table.count).to_equal(2)

@@ -152,3 +152,31 @@ and the rejection count. This probe used the module loader and interpreter
 directly with cached compiler libraries. The deployed SSpec runner and
 Windows pin remain unverified. Keep the workaround and issue open pending
 those checks.
+
+### 2026-12-15 Linux seed repro: residual is value struct via self.field (verification_pending)
+
+Seed `bin/local/simple` -> `/home/yoon/dev/simple/bin/local/simple` (57,025,416 bytes, 2026-12-12), standalone repro with
+`struct Table { slots: [i64], count: i64, sealed: bool }`:
+
+| shape | run (JIT) | interpret | test |
+|---|---|---|---|
+| local -> `mut` free fn | ok | ok | ok |
+| local -> probe(`mut`) -> register | ok | ok | ok |
+| `self.table` -> `mut` free fn | ok | LOST | LOST |
+| `self.table` -> probe -> register | ok | LOST | LOST |
+
+With `class Table` every shape persists, so the production `CpuKernelTable`
+(a class) shape no longer reproduces; `kernel_table_mut_writeback_spec.spl`
+stays 2/2 green. Root cause: the Field arm of `write_back_mutable_arguments`
+(`src/compiler_rust/compiler/src/interpreter_call/core/function_exec.rs`)
+wrote `obj.field` back only for non-value-type structs. Already fixed in
+source by `186df1ea5c6` (`field_param_is_mut || !is_value_type_struct`), which
+postdates the deployed seed. This is by SOURCE READING only (the Field arm now inserts the whole value for `mut` params into both `Value::Object` and `Value::ClassInstance` holders); no post-fix seed was found by a bounded search, so GREEN is unexecuted. Same seed defect class as
+`seed_toplevel_me_no_writeback_under_interpreter_2026-12-15`; not the
+pure-Simple backend-interpreter lane (todos 1459-1461), which was not run.
+
+Regression spec:
+`test/01_unit/compiler/backend/seed_interpreter_mut_param_self_field_struct_writeback_spec.spl`
+— RED 2/6 passed on the 2026-12-12 seed (both local shapes pass; class-holder and struct-holder self.field shapes fail). Left untagged like its sibling `seed_interpreter_free_me_receiver_writeback_spec.spl`: the code is not missing (in-development does not apply), only the deployed binary is stale. Required check: redeploy a seed built at or
+after `186df1ea5c6`, run that spec (expect 4/4) and the interpret repro. The
+`ensure_kernel_table` local-table workaround may be removed only after that.
