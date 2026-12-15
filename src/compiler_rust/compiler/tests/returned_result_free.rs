@@ -883,3 +883,216 @@ fn neg_match_self_subject(n: i64) -> i64:
         assert_eq!(releases(&mir, name), (0, 0), "{name} must not free wrapper or payload");
     }
 }
+
+#[test]
+fn direct_wrapper_ctor_and_qualified_leaves_preserve_ownership() {
+    let src = r#"
+struct Inner:
+    v: i64
+
+struct Memo:
+    length: i64
+    inner: Inner
+
+class Cell:
+    n: i64
+
+val G_INNER = Inner(v: 77)
+val G_MEMO = Memo(length: 5, inner: G_INNER)
+var STASH_OPT: [Option<Memo>] = []
+
+fn make_memo(n: i64) -> Memo:
+    Memo(length: n, inner: Inner(v: n + 10))
+
+fn make_memo_global_inner(n: i64) -> Memo:
+    Memo(length: n, inner: G_INNER)
+
+fn make_q_some(n: i64) -> Option<Memo>:
+    if n < 0:
+        return Option.None()
+    Option.Some(Memo(length: n, inner: Inner(v: n + 1)))
+
+fn make_q_ok(n: i64) -> Result<Memo, text>:
+    if n < 0:
+        return Result.Err("bad")
+    Result.Ok(Memo(length: n, inner: Inner(v: n + 2)))
+
+fn make_q_some_global() -> Option<Memo>:
+    Option.Some(G_MEMO)
+
+fn drop_q_callees() -> i64:
+    make_q_some(1)
+    make_q_ok(2)
+    make_q_some_global()
+    0
+
+fn direct_some_call_init(n: i64) -> i64:
+    val r: Option<Memo> = Some(make_memo(n))
+    val u = Some(make_memo(n + 1))
+    r.unwrap().length + u.unwrap().inner.v
+
+fn direct_q_some_literal_reassign(n: i64) -> i64:
+    var r: Option<Memo> = Option.Some(Memo(length: n, inner: Inner(v: n + 1)))
+    r = Some(make_memo(r.unwrap().length + 2))
+    val total = r.unwrap().inner.v
+    r = Option.None()
+    total
+
+fn direct_ok_err_i64_cycle(n: i64) -> i64:
+    var r: Result<Memo, i64> = Err(-1)
+    if r.is_err():
+        r = Result.Ok(make_memo(n))
+    r = Ok(Memo(length: r.unwrap().length + 3, inner: Inner(v: n + 4)))
+    if r.is_ok():
+        return r.unwrap().inner.v
+    0
+
+fn direct_result_text_cycle(n: i64) -> i64:
+    var r: Result<Memo, text> = Result.Err("init")
+    if n > 0:
+        r = Ok(make_memo(n))
+    else:
+        r = Result.Err("neg")
+    if r.is_ok():
+        return r.unwrap().length
+    0
+
+fn direct_cond_and_match_mixed(mode: i64, n: i64) -> i64:
+    var r: Option<Memo> = if mode == 0:
+        Option.Some(make_memo(n))
+    else:
+        Option.None()
+    r = match mode:
+        case 0: Some(Memo(length: n + 1, inner: Inner(v: 3)))
+        case 1: Option.Some(make_memo(n + 2))
+        case _: None
+    if r.is_some():
+        return r.unwrap().inner.v
+    0
+
+fn direct_result_cond_and_match(mode: i64, n: i64) -> i64:
+    var r: Result<Memo, i64> = if mode == 0:
+        Ok(make_memo(n))
+    else:
+        Err(-5)
+    r = match mode:
+        case 0: Result.Ok(Memo(length: n + 2, inner: Inner(v: 6)))
+        case 1: Ok(make_memo(n + 3))
+        case _: Result.Err(-9)
+    if r.is_ok():
+        return r.unwrap().inner.v
+    -1
+
+fn direct_mixed_inner_intersection(n: i64) -> i64:
+    var r: Option<Memo> = Some(Memo(length: n, inner: Inner(v: 1)))
+    r = Option.Some(Memo(length: n + 1, inner: G_INNER))
+    r.unwrap().length
+
+fn direct_nested_field_escape_keeps_inner(n: i64) -> Inner:
+    val r: Result<Memo, i64> = Ok(Memo(length: n, inner: Inner(v: n + 5)))
+    r.unwrap().inner
+
+fn direct_for_loop_continue_break(n: i64) -> i64:
+    var acc: i64 = 0
+    for i in 0..n:
+        var r: Option<Memo> = Some(make_memo(i))
+        if i == 1:
+            r = Option.Some(Memo(length: i + 10, inner: Inner(v: 2)))
+            acc = acc + r.unwrap().length
+            continue
+        if i == 3:
+            r = Option.None()
+            break
+        acc = acc + r.unwrap().inner.v
+    acc
+
+fn neg_direct_some_local(n: i64) -> i64:
+    val m = Memo(length: n, inner: Inner(v: 1))
+    val r: Option<Memo> = Some(m)
+    r.unwrap().length + m.length
+
+fn neg_direct_some_param(m: Memo) -> i64:
+    val r: Option<Memo> = Option.Some(m)
+    r.unwrap().length
+
+fn neg_direct_some_global() -> i64:
+    val r: Option<Memo> = Option.Some(G_MEMO)
+    r.unwrap().length
+
+fn neg_direct_ok_local(n: i64) -> i64:
+    val m = make_memo(n)
+    val r: Result<Memo, i64> = Result.Ok(m)
+    r.unwrap().length
+
+fn neg_direct_some_class(n: i64) -> i64:
+    val r: Option<Cell> = Some(Cell(n: n))
+    r.unwrap().n
+
+fn neg_direct_some_returned(n: i64) -> Option<Memo>:
+    val r: Option<Memo> = Some(make_memo(n))
+    r
+
+fn neg_direct_some_unwrap_escape(n: i64) -> Memo:
+    val r: Option<Memo> = Some(Memo(length: n, inner: Inner(v: 1)))
+    r.unwrap()
+
+fn neg_direct_some_stashed(n: i64) -> i64:
+    val r: Option<Memo> = Option.Some(make_memo(n))
+    STASH_OPT.push(r)
+    0
+
+fn neg_direct_some_captured(n: i64) -> i64:
+    var r: Option<Memo> = Some(make_memo(n))
+    val f = \: r.unwrap().length
+    r = Option.Some(make_memo(n + 1))
+    f()
+
+fn neg_direct_err_only() -> i64:
+    val r: Result<Memo, i64> = Err(-1)
+    if r.is_err():
+        return 1
+    0
+
+fn neg_direct_cond_with_alias(c: bool, n: i64) -> i64:
+    val r: Option<Memo> = if c:
+        Some(make_memo(n))
+    else:
+        Some(G_MEMO)
+    r.unwrap().length
+"#;
+    let hir = parse_and_lower(src);
+    let mir = lower_to_mir(&hir, None).expect("MIR lowering failed");
+
+    // 2 fresh qualified callees freed (`make_q_some`, `make_q_ok`); `make_q_some_global` skipped.
+    assert_eq!(releases(&mir, "drop_q_callees"), (2, 4));
+    assert_eq!(releases(&mir, "direct_some_call_init"), (2, 4));
+    assert_eq!(releases(&mir, "direct_q_some_literal_reassign"), (3, 6));
+    // Initial `Err(-1)` + 2 `Ok(...)` reassignments + early return + fallthrough => 4 release sites, 8 guarded rt_free.
+    assert_eq!(releases(&mir, "direct_ok_err_i64_cycle"), (4, 8));
+    // Initial `Result.Err` + conditional `Ok`/`Result.Err` + early return + fallthrough => 4 release sites, 8 rt_free (Ok-gated).
+    assert_eq!(releases(&mir, "direct_result_text_cycle"), (4, 8));
+    assert_eq!(releases(&mir, "direct_cond_and_match_mixed"), (3, 6));
+    assert_eq!(releases(&mir, "direct_result_cond_and_match"), (3, 6));
+    // Mixed inner ownership: frees outer wrapper + outer Memo ONLY (never G_INNER).
+    assert_eq!(releases(&mir, "direct_mixed_inner_intersection"), (2, 2));
+    // Returning `r.unwrap().inner` drops `wrapped_inner_locals`: frees wrapper + outer Memo ONLY (1 rt_free).
+    assert_eq!(releases(&mir, "direct_nested_field_escape_keeps_inner"), (1, 1));
+    // Reassign (`Option.Some`) + continue + reset (`Option.None()`) + break + loop-body fallthrough => 5 release sites, 10 rt_free.
+    assert_eq!(releases(&mir, "direct_for_loop_continue_break"), (5, 10));
+
+    for name in [
+        "neg_direct_some_local",
+        "neg_direct_some_param",
+        "neg_direct_some_global",
+        "neg_direct_ok_local",
+        "neg_direct_some_class",
+        "neg_direct_some_returned",
+        "neg_direct_some_unwrap_escape",
+        "neg_direct_some_stashed",
+        "neg_direct_some_captured",
+        "neg_direct_err_only",
+        "neg_direct_cond_with_alias",
+    ] {
+        assert_eq!(releases(&mir, name), (0, 0), "{name} must not free wrapper or payload");
+    }
+}

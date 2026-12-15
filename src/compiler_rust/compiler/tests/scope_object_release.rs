@@ -1438,3 +1438,225 @@ fn match_reassigned_wide_scalar_option_bound_memory() {
     assert!(before > 0 && after > 0);
     assert!(after - before < 32 * 1024, "RSS grew from {before} to {after} KiB");
 }
+
+#[test]
+fn direct_wrapper_ctor_option_result_jit_and_negative_controls() {
+    let _guard = SERIAL.lock().unwrap();
+    let source = r#"extern fn rt_transient_array_scope_begin() -> bool
+extern fn rt_transient_array_scope_pause() -> bool
+extern fn rt_transient_array_scope_end() -> bool
+
+struct Inner:
+    v: i64
+
+struct Memo:
+    length: i64
+    inner: Inner
+
+val G_INNER = Inner(v: 88)
+val G_MEMO = Memo(length: 5, inner: G_INNER)
+var STASH_DIRECT: [Option<Memo>] = []
+
+fn make_memo(n: i64) -> Memo:
+    Memo(length: n, inner: Inner(v: n + 10))
+
+fn make_q_some(n: i64) -> Option<Memo>:
+    if n < 0:
+        return Option.None()
+    Option.Some(Memo(length: n, inner: Inner(v: n + 3)))
+
+fn direct_some_and_q_some_cycle(c: bool, n: i64) -> i64:
+    var r: Option<Memo> = if c:
+        Option.Some(make_memo(n))
+    else:
+        Option.None()
+    r = match (if r.is_some(): 1 else: 0):
+        case 1: Some(Memo(length: r.unwrap().length + 2, inner: Inner(v: 5)))
+        case _: Option.Some(Memo(length: n + 4, inner: Inner(v: 6)))
+    val keep = make_q_some(n)
+    val klen = if keep.is_some(): keep.unwrap().inner.v else: 0
+    r.unwrap().inner.v + klen
+
+fn direct_result_ok_err_cycle(mode: i64, n: i64) -> i64:
+    var r: Result<Memo, text> = Result.Err("init")
+    r = match mode:
+        case 0: Ok(make_memo(n))
+        case 1: Result.Ok(Memo(length: n + 1, inner: Inner(v: 7)))
+        case _: Result.Err("miss")
+    if r.is_ok():
+        return r.unwrap().inner.v
+    -1
+
+fn direct_for_loop_wrapped(n: i64) -> i64:
+    var acc: i64 = 0
+    for i in 0..n:
+        var r: Option<Memo> = Some(make_memo(i))
+        if i == 1:
+            r = Option.Some(Memo(length: i + 10, inner: Inner(v: 2)))
+            acc = acc + r.unwrap().length
+            continue
+        if i == 3:
+            r = None
+            break
+        acc = acc + r.unwrap().inner.v
+    acc
+
+fn direct_mixed_inner_and_returned_inner(n: i64) -> i64:
+    var r: Option<Memo> = Some(Memo(length: n, inner: Inner(v: 1)))
+    r = Option.Some(Memo(length: n + 1, inner: G_INNER))
+    val kept_inner = r.unwrap().inner
+    r.unwrap().length + kept_inner.v
+
+fn q_wide_scalar_scope_cycle(c: bool) -> i64:
+    var opt: Option<i64> = if c:
+        Option.Some((1 << 62) + 1)
+    else:
+        Option.None()
+    if not rt_transient_array_scope_begin():
+        return -1
+    opt = if opt.is_some():
+        Option.Some((1 << 62) + 2)
+    else:
+        Option.Some((1 << 62) + 3)
+    if not rt_transient_array_scope_end():
+        return -2
+    if not rt_transient_array_scope_begin():
+        return -3
+    if not rt_transient_array_scope_pause():
+        return -4
+    opt = Option.Some((1 << 62) + 7)
+    if not rt_transient_array_scope_end():
+        return -5
+    opt.unwrap() - (1 << 62)
+
+fn neg_direct_local_borrow(n: i64) -> i64:
+    val m = Memo(length: n, inner: Inner(v: 9))
+    val r: Option<Memo> = Some(m)
+    r.unwrap().length + m.inner.v
+
+fn neg_direct_global_and_alias(n: i64) -> i64:
+    var r: Option<Memo> = Option.Some(G_MEMO)
+    val old = r
+    r = Some(make_memo(n))
+    old.unwrap().inner.v + r.unwrap().length
+
+fn neg_direct_stashed_and_captured(n: i64) -> i64:
+    var r: Option<Memo> = Some(make_memo(n))
+    STASH_DIRECT.push(r)
+    val f = \: r.unwrap().length
+    r = Option.Some(make_memo(n + 1))
+    f() + STASH_DIRECT[0].unwrap().length
+
+fn main() -> i64:
+    val a = direct_some_and_q_some_cycle(true, 3) + direct_some_and_q_some_cycle(false, 3)
+    val b = direct_result_ok_err_cycle(0, 4) + direct_result_ok_err_cycle(1, 4) + direct_result_ok_err_cycle(2, 4)
+    val c = direct_for_loop_wrapped(5)
+    val d = direct_mixed_inner_and_returned_inner(2)
+    val e = q_wide_scalar_scope_cycle(true) + q_wide_scalar_scope_cycle(false)
+    val f = neg_direct_local_borrow(4) + neg_direct_global_and_alias(5) + neg_direct_stashed_and_captured(6)
+    a + b + c + d + e + f
+"#;
+    for jit_lane in [true, false] {
+        let jit = compile(source, jit_lane, |module| {
+            let calls = |fn_name: &str, target_name: &str| {
+                module
+                    .functions
+                    .iter()
+                    .find(|f| f.name == fn_name)
+                    .unwrap()
+                    .blocks
+                    .iter()
+                    .flat_map(|b| &b.instructions)
+                    .filter(|inst| matches!(inst, mir::MirInst::Call { target, .. } if target.name() == target_name))
+                    .count()
+            };
+            assert_eq!(calls("direct_some_and_q_some_cycle", "rt_enum_release_fresh"), 3);
+            assert_eq!(calls("direct_result_ok_err_cycle", "rt_enum_release_fresh"), 3);
+            assert_eq!(calls("direct_for_loop_wrapped", "rt_enum_release_fresh"), 5);
+            // Mixed inner + `r.unwrap().inner`: frees only outer wrapper + outer Memo (2 releases * 1 rt_free), never G_INNER.
+            assert_eq!(calls("direct_mixed_inner_and_returned_inner", "rt_enum_release_fresh"), 2);
+            assert_eq!(calls("direct_mixed_inner_and_returned_inner", "rt_free"), 2);
+            assert_eq!(
+                calls("q_wide_scalar_scope_cycle", "rt_option_release_local") > 0,
+                jit_lane,
+                "jit_lane={jit_lane}"
+            );
+            assert_eq!(
+                calls("q_wide_scalar_scope_cycle", "rt_object_release_ok") > 0,
+                jit_lane,
+                "jit_lane={jit_lane}"
+            );
+            for neg in [
+                "neg_direct_local_borrow",
+                "neg_direct_global_and_alias",
+                "neg_direct_stashed_and_captured",
+            ] {
+                assert_eq!(calls(neg, "rt_enum_release_fresh"), 0, "{neg}");
+            }
+        })
+        .unwrap();
+        // a=(11+12)=23, b=(14+7-1)=20, c=(10+11+12)=33, d=(3+88)=91, e=(7+7)=14, f=(13+93+12)=118 => 299
+        assert_eq!(unsafe { jit.call_i64_void("main") }.unwrap(), 299, "jit_lane={jit_lane}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn direct_wrapper_ctor_option_result_bound_memory() {
+    let _guard = SERIAL.lock().unwrap();
+    let source = r#"struct Inner:
+    v: i64
+
+struct Memo:
+    length: i64
+    inner: Inner
+
+fn make_memo(n: i64) -> Memo:
+    Memo(length: n, inner: Inner(v: 1))
+
+fn main() -> i64:
+    var opt: Option<Memo> = None
+    var res: Result<Memo, text> = Result.Err("init")
+    var i: i64 = 0
+    var total: i64 = 0
+    while i < 200000:
+        opt = match (i % 3):
+            case 0: Option.Some(make_memo(i))
+            case 1: Some(Memo(length: i + 1, inner: Inner(v: 1)))
+            case _: Option.None()
+        res = if (i % 2) == 0:
+            Result.Ok(Memo(length: i, inner: Inner(v: 1)))
+        else:
+            Result.Err("odd")
+        if opt.is_some():
+            total = total + opt.unwrap().inner.v
+        if res.is_ok():
+            total = total + res.unwrap().inner.v
+        i = i + 1
+    total
+"#;
+    let jit = compile(source, true, |module| {
+        let count_calls = |target_name: &str| {
+            module
+                .functions
+                .iter()
+                .find(|f| f.name == "main")
+                .unwrap()
+                .blocks
+                .iter()
+                .flat_map(|b| &b.instructions)
+                .filter(|inst| matches!(inst, mir::MirInst::Call { target, .. } if target.name() == target_name))
+                .count()
+        };
+        assert!(count_calls("rt_enum_release_fresh") > 0);
+        assert!(count_calls("rt_free") > 0);
+    })
+    .unwrap();
+    let before = simple_runtime::mem_snapshot::rt_process_rss_kib();
+    let checksum = unsafe { jit.call_i64_void("main") }.unwrap();
+    let after = simple_runtime::mem_snapshot::rt_process_rss_kib();
+    // 133,334 Some hits + 100,000 Ok hits = 233,334
+    assert_eq!(checksum, 233_334);
+    assert!(before > 0 && after > 0);
+    assert!(after - before < 32 * 1024, "RSS grew from {before} to {after} KiB");
+}
