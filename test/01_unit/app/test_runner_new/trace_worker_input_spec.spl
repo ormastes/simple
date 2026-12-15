@@ -58,3 +58,20 @@ describe "Frozen trace input frame":
         expect(decode_trace_worker_input(frame, launch, "other").is_err()).to_equal(true)
         val moved = TraceWorkerLaunch(environment: launch.environment, directory: "/elsewhere", args: launch.args)
         expect(decode_trace_worker_input(frame, moved, plan.binary_id).is_err()).to_equal(true)
+
+    it "refuses a digest-consistent source excluded by its mode directive":
+        val source = session_source()
+        val intent = TraceWorkerSessionIntent(subject_id: "subject", expectation_id: "expected",
+            lane_id: "lane", shard_id: "one", source: source, executable: "/bin/runner",
+            args: session_args(), directory: "/work", environment: [("LANG", "C"), ("SIMPLE_TRACE_CASE_EVENTS", "1")])
+        val prepared = plan_trace_worker_single_owner(intent, "0123456789abcdef0123456789abcdef".to_bytes()).unwrap()
+        val plan = materialize_trace_run_plan(prepared.metadata.request, "run-id").unwrap()
+        val content = "# @skip_mode: interpreter\n" + source.content
+        val digest = sha256_u8_hex(content.to_bytes())
+        var digests: Dict<text, text> = {}
+        digests[source.path] = digest
+        val blocked = TraceSpecSource(path: source.path, content: content, source_sha256: "sha256:" + digest)
+        val input = TraceWorkerInput(plan: trace_plan_with_sources(plan, digests), capture: prepared.capture, source: blocked)
+        match encode_trace_worker_input(input):
+            case Ok(_): fail("encoded a mode-excluded source")
+            case Err(reason): expect(reason).to_contain("mode")
