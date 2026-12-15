@@ -20,6 +20,15 @@ live in `doc/08_tracking/todo/todo_db.sdn`. Run the shard counter and
    a later revision. Download bootstrap failure logs if it fails before the
    tests. On success retain the compiler-memory artifact with the separate
    Stage 2 capped activation and Stage 3 native text-search RSS results.
+   **Outcome (synced 13:58 KST):** the run failed at 03:44 UTC in the step
+   "Build self-hosted stage3 compiler". Stage 2 built cleanly (1,779
+   modules compiled, 0 failed, peak RSS 8,039,150 KiB). The Stage 2
+   verification then recorded no required PASS rows for `compiler_cli_build`,
+   `test_runner_build`, `compiler_bootstrap_tests`,
+   `interpreter_interpreter_tests`, or `loader_interpreter_tests`, on one
+   worker in small-host mode, so Stage 3 was never built. The failure logs
+   are in the [run artifact](https://github.com/ormastes/simple/actions/runs/49430323030).
+   No compiler-memory artifact was produced.
 2. Prioritize the shared blockers and P1 bugs. TODO 1216 needs Stage 2 library
    activation evidence. TODO 1255 tracks the trace-event path needed for bug
    closure. TODOs 1472 and 1473 reconcile historical test records. Keep the
@@ -31,8 +40,8 @@ live in `doc/08_tracking/todo/todo_db.sdn`. Run the shard counter and
    the closure criteria in `doc/04_architecture/tracking_database.md`.
    Merge reviewed PRs into `release/1.0.0`. Verify the merged database seals
    because concurrent PRs can leave multiple seals for one shard.
-4. The local checkout has no deployed self-hosted compiler and roughly
-   100 MiB of free disk. The verified Linux x86_64 RC 76 package is qualified
+4. The local checkout has no deployed self-hosted compiler. Root disk had
+   about 100 MiB free at handover; after a 13:00 KST cleanup it had about 240 GiB free, and a local Phase 2 climb from RC 76 was running (see the RC verification handover). The verified Linux x86_64 RC 76 package is qualified
    for Phase 1 only. Use a qualifying CI artifact or a host with enough space
    for bootstrap when reproducing Stage 2 or Stage 3 bugs.
 
