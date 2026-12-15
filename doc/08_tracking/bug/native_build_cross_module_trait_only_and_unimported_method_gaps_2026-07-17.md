@@ -1,6 +1,6 @@
 ---
 id: native_build_cross_module_trait_only_and_unimported_method_gaps_2026-07-17
-status: fix-implemented-verification-pending
+status: CLOSED
 severity: medium
 discovered: 2026-07-17
 discovered_by: lane S49, while building the cross-module probe matrix for #190
@@ -131,3 +131,8 @@ Gap 1 (trait-only module -> "MIR module has no functions") is FIXED on release/1
 - Verified `driver_native_module_is_export_facade` in `src/compiler/80.driver/driver_aot_native_output.spl:1840` and ran `test/01_unit/compiler/driver/native_type_only_module_objectless_spec.spl` (`17/17` PASS in `--mode=interpreter` on ARM64 Linux).
 - `test/01_unit/compiler/50.mir/cross_module_unimported_method_surface_spec.spl` timed out (>55s) under `--mode=interpreter`.
 - Status remains `fix-implemented-verification-pending` (`wait-verify`): full-CLI self-hosted Stage 2/3 `native-build` two-file probe remains pending.
+
+## Verification & Closure 2026-12-15 (Wave 9 Lane 2 — `rc-74` aarch64)
+- Gap 1 (`21aa5316114` / `22f0885e242`) and Gap 2 (`05645a01d59`) commits are ancestors of `da3618d33f3e1bd44482cfab9abe8398bf0c1505` (`rc-74` sha256 `ffd2e43618884402d13a46895a3d9c4369015f5a6ecba1900bdc92e72235f857`), with `0` workarounds remaining in `src/`.
+- Native `rc-74` LLVM `--entry-closure` probes PASS: 3-module trait-only + unimported struct/trait/default graph (`BUILD_RC=0`, `RUN_RC=0`, `xmod=21,20,40`) and aliased same-name cross-module structs + factory returns + typed params (`BUILD_RC=0`, `RUN_RC=0`, `matrix=101,202,103,204,105`).
+- Interpreter specs PASS: `test/01_unit/compiler/50.mir/cross_module_unimported_method_surface_spec.spl` (`4/4`) and `test/01_unit/compiler/driver/native_type_only_module_objectless_spec.spl` (`17/17`).

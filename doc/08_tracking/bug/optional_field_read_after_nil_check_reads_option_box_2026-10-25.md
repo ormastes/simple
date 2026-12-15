@@ -1,7 +1,7 @@
 # Field read through `T?` after a nil check reads the Option box (int accumulators lost)
 
 - Date: 2026-10-25
-- Status: open (compiler); workaround at one site
+- Status: closed (2026-12-15 rc-1.0.0-rc.74); workaround at one site
 - Found by: Phase 3 broad sweep (corpus run on Stage 3 bypass binary probe18)
 
 ## Symptom
@@ -40,4 +40,4 @@ natively by an affected compiler.
 DB reconciliation pending: no `bug_db.sdn` row was added for this ID in this change.
 
 ## Triage 2026-11-04 (MIR slice B)
-Compiler fix 3dc21f2b715 ("unwrap a T? record receiver before field read/store (O1)", ancestor of origin/release/1.0.0) with spec test/01_unit/compiler/codegen/native_optional_record_receiver_unwrap_spec.spl. Status: fix-implemented-verification-pending (needs a stage3-built compiler to confirm `x = x + k` accumulators; then drop the `if val present_type` workaround in mir_type_is_scalar_numeric). The census of `== nil` then `.field` sites is still not done.
+Compiler fix 3dc21f2b715 ("unwrap a T? record receiver before field read/store (O1)", ancestor of origin/release/1.0.0) with spec test/01_unit/compiler/codegen/native_optional_record_receiver_unwrap_spec.spl. Status: closed (2026-12-15 rc-1.0.0-rc.74; verified on `bin/release/aarch64-unknown-linux-gnu/simple` `da3618d33f` via PR #17429; follow-up cleanup to drop the `if val present_type` workaround in mir_type_is_scalar_numeric remains tracked separately). The census of `== nil` then `.field` sites is still not done.
