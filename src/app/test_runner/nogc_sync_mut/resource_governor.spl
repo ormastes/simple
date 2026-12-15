@@ -113,7 +113,7 @@ pub fn governor_dynamic_worker_limit_v1(base_max: i64, cpus: i64, cpu_quota: i64
         cgroup_spare_mb
     else:
         host_spare_mb
-    val est_mb = if worker_mb > 0: worker_mb else: 512
+    val est_mb = if worker_mb > 0: worker_mb else: GOVERNOR_WORKER_MB_MEASURED_V1
     if live_spare_mb >= 0:
         val mem_fit = live_spare_mb / est_mb
         val clamped_mem = if mem_fit > 0: mem_fit else: 1
@@ -133,11 +133,34 @@ pub fn governor_avail_mb_v1(probed_avail_kib: i64, total_mb: i64, mem_pct: f64) 
     val free_mb = (total_mb as f64) * (100.0 - mem_pct) / 100.0
     free_mb as i64
 
+# KiB form of governor_avail_mb_v1 for callers that work in KiB.
+@allow(primitive_api) # reason: KiB memory headroom scalar for worker admission
+pub fn governor_avail_kib_v1(probed_avail_kib: i64, total_mb: i64, mem_pct: f64) -> i64:
+    if probed_avail_kib > 0:
+        return probed_avail_kib
+    val mb = governor_avail_mb_v1(-1, total_mb, mem_pct)
+    if mb < 0:
+        return -1
+    mb * 1024
+
+# Host policy: keep >= 24 GiB RAM free. On hosts smaller than 48 GiB the reserve
+# is half of total so at least one worker still fits; unknown total uses the policy.
+pub val GOVERNOR_FREE_RESERVE_POLICY_KIB_V1: i64 = 25165824
+# Measured resident size of one test-runner child (`simple.exe`), MiB.
+pub val GOVERNOR_WORKER_MB_MEASURED_V1: i64 = 2300
+
+@allow(primitive_api) # reason: KiB reserve scalar for worker admission
+pub fn governor_default_reserve_kib_v1(total_kib: i64) -> i64:
+    if total_kib <= 0:
+        return GOVERNOR_FREE_RESERVE_POLICY_KIB_V1
+    val half = total_kib / 2
+    if half < GOVERNOR_FREE_RESERVE_POLICY_KIB_V1: half else: GOVERNOR_FREE_RESERVE_POLICY_KIB_V1
+
 # Live dynamic worker limit computed from /proc, cgroups, and host config.
 @allow(primitive_api) # reason: dynamic runtime concurrency probe returning integer worker limit
 pub fn governor_effective_max_workers(gov: ResourceGovernor, base_max: i64,
         cpu_threshold: f64 = 75.0, mem_threshold: f64 = 75.0,
-        throttled_threads: i64 = 1, worker_mb: i64 = 512) -> i64:
+        throttled_threads: i64 = 1, worker_mb: i64 = 2300) -> i64:
     host_limits_cache_reset_v1()
     val cap = host_capacity_probe_v1()
     val res = get_system_resources()
@@ -146,11 +169,8 @@ pub fn governor_effective_max_workers(gov: ResourceGovernor, base_max: i64,
     var ceiling = if base_max > 0: base_max else: gov.max_cpu_cores
     if host_cap > 0 and host_cap < ceiling:
         ceiling = host_cap
-    val default_reserve_kib = if cap.mem_total_kib > 0:
-        val eighth = cap.mem_total_kib / 8
-        if eighth < 8388608: eighth else: 8388608
-    else:
-        4194304
+    val total_kib = if cap.mem_total_kib > 0: cap.mem_total_kib else: res.memory_total_mb * 1024
+    val default_reserve_kib = governor_default_reserve_kib_v1(total_kib)
     val reserve_mb = host_limit_mem_reserve_free_kib(default_reserve_kib) / 1024
     val avail_mb = governor_avail_mb_v1(cap.mem_available_kib, res.memory_total_mb, res.memory_percent)
     val cg_spare_mb = if cap.cgroup_readable and cap.cgroup_headroom_kib >= 0: cap.cgroup_headroom_kib / 1024 else: -1
