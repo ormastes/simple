@@ -153,6 +153,25 @@ pub(super) fn eval_collection_expr(
             // literal doesn't mention them, so later `.field` access fails with
             // "class has no field named X" instead of yielding nil.
             if let Some(class_def) = classes.get(&class_name).cloned() {
+                for (fname, fexpr) in fields {
+                    if let Some(fdef) = class_def.fields.iter().find(|f| &f.name == fname) {
+                        crate::impl_duplicate_check::check_declared_integer_literal(Some(&fdef.ty), fexpr)
+                            .map_err(CompileError::semantic)?;
+                    }
+                }
+                if spread.is_none() {
+                    for field in &class_def.fields {
+                        if !fields.iter().any(|(fname, _)| fname == &field.name) {
+                            if let Some(default_expr) = &field.default {
+                                crate::impl_duplicate_check::check_declared_integer_literal(
+                                    Some(&field.ty),
+                                    default_expr,
+                                )
+                                .map_err(CompileError::semantic)?;
+                            }
+                        }
+                    }
+                }
                 for field in &class_def.fields {
                     let val = if let Some(default_expr) = &field.default {
                         evaluate_expr(default_expr, env, functions, classes, enums, impl_methods)?

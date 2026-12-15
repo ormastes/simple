@@ -1002,7 +1002,13 @@ pub(crate) fn execute_function_body(
         } else {
             Env::declared_scalar_mark_of(param.ty.as_ref())
         }.or(implicit_self_width);
+        let narrow_slot_ty = param
+            .ty
+            .as_ref()
+            .filter(|ty| crate::impl_duplicate_check::has_narrow_integer_payload(ty))
+            .cloned();
         local_env.mark_local_with_width(param.name.as_str(), width);
+        local_env.set_declared_slot_type(param.name.as_str(), narrow_slot_ty);
         if local_env.track_array_provenance && width.is_none() {
             let owner = match param.ty.as_ref() {
                 Some(Type::Simple(name)) => classes.get(name),

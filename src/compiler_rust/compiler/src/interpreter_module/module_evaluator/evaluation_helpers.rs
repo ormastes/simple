@@ -706,6 +706,11 @@ pub(super) fn process_imports_and_assignments(
                             // within this module can read/write them even when called from
                             // other modules (where the function's captured_env may not be used).
                             record_owned_global(module_path, &name, &value);
+                            crate::interpreter::record_global_declared_slot_type(
+                                module_owner(module_path).as_deref(),
+                                &name,
+                                declared,
+                            );
                         }
                     }
                 } else if let (Some(Type::Array { element, size: Some(size_expr) }), Some(name)) = (
@@ -786,10 +791,21 @@ pub(super) fn process_imports_and_assignments(
                 env.insert(stmt.name.clone(), value.clone());
                 exports.insert(stmt.name.clone(), value.clone());
                 record_owned_global(module_path, &stmt.name, &value);
+                crate::interpreter::record_global_declared_slot_type(
+                    module_owner(module_path).as_deref(),
+                    &stmt.name,
+                    stmt.ty.as_ref(),
+                );
             }
             Node::Assignment(stmt) => {
                 // Evaluate module-level assignments
                 if let Expr::Identifier(name) = &stmt.target {
+                    if stmt.op == simple_parser::ast::AssignOp::Assign {
+                        if let Some(slot_ty) = crate::interpreter::global_declared_slot_type(env, name) {
+                            crate::impl_duplicate_check::check_declared_integer_literal(Some(&slot_ty), &stmt.value)
+                                .map_err(CompileError::semantic)?;
+                        }
+                    }
                     let evaluated =
                         evaluate_expr(
                             &stmt.value,

@@ -82,6 +82,7 @@ pub(crate) use interpreter_state::{
     push_method_call_generics, push_method_call_generics_with_method, take_pending_call_generics,
     resolve_generic_type_in_scope, unify_generic_type_value,
     push_expected_target_type, current_expected_target_type, push_current_fn_return_type, current_fn_return_type,
+    record_global_declared_slot_type, global_declared_slot_type,
 };
 
 // Core types and utilities

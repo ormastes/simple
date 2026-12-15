@@ -225,3 +225,45 @@ describe "REQ-1147 pure-Simple HIR interpreter narrow integer range (E1003)":
         val res_d = InterpreterBackendImpl.new().interpret_hir_module(mod_d)
         expect(res_d.is_err()).to_equal(true)
         expect(res_d.unwrap_err().message).to_equal("E1003: literal 256 is out of range for u8")
+
+    it "validates omitted struct and class default narrow-integer fields with E1003":
+        step("Reject omitted overflowing struct/class field defaults while allowing explicit overrides")
+        expect(run_pure_hir_interp("struct BadDefault:\n    n: u8 = 256\nfn main() -> i64:\n    val b = BadDefault()\n    0\n")).to_equal("type-err:E1003: literal 256 is out of range for u8")
+        expect(run_pure_hir_interp("class BadClassDefault:\n    n: u8 = -1\nfn main() -> i64:\n    val b = BadClassDefault()\n    0\n")).to_equal("type-err:E1003: literal -1 is out of range for u8")
+        expect(run_pure_hir_interp("struct BadDefault:\n    n: u8 = 256\nfn main() -> i64:\n    val b = BadDefault(n: 7)\n    b.n as i64\n")).to_equal("ok-int:7")
+
+        # Direct StructLit path (fill_struct_lit_defaults) without HirLowering
+        val lit_parsed = parse_full_frontend("struct BadLit:\n    n: u8 = 256\nfn main() -> i64:\n    0\n", "testdata/direct_struct_lit.spl", "direct_struct_lit", Logger(level: 0))
+        var lit_lowering = HirLowering.with_filename("testdata/direct_struct_lit.spl")
+        val lit_hir = lit_lowering.lower_module(lit_parsed)
+        var s_sym_opt: SymbolId? = None
+        for sk in lit_hir.structs.keys():
+            val sd: HirStruct = lit_hir.structs[sk]
+            if sd.name == "BadLit":
+                s_sym_opt = Some(sd.symbol)
+                break
+        val s_sym = s_sym_opt.unwrap()
+        val sp = Span.default()
+        val i64_ty = HirType(kind: HirTypeKind.Int(64, true), span: sp)
+        val zero_lit = HirExpr(kind: HirExprKind.IntLit(0, None), has_type_: false, type_: i64_ty, span: sp)
+        val s_ty = HirType(kind: HirTypeKind.Named(s_sym, []), span: sp)
+        val s_lit = HirExpr(kind: HirExprKind.StructLit(s_ty, []), has_type_: false, type_: s_ty, span: sp)
+        var main_fn_opt: HirFunction? = None
+        for fk in lit_hir.functions.keys():
+            val fd: HirFunction = lit_hir.functions[fk]
+            if fd.name == "main":
+                main_fn_opt = Some(fd)
+                break
+        var main_fn = main_fn_opt.unwrap()
+        main_fn.body = HirBlock(stmts: [HirStmt(kind: HirStmtKind.Expr(s_lit), span: sp)], has: true, value: zero_lit, span: sp)
+        var fns_map: Dict<SymbolId, HirFunction> = {}
+        fns_map[main_fn.symbol] = main_fn
+        val mod_lit = HirModule(
+            name: lit_hir.name, path: lit_hir.path, imports: [], exports: [], domain_blocks: [],
+            symbols: lit_hir.symbols, functions: fns_map, gpu_function_targets: {}, gpu_function_backend_orders: {},
+            classes: {}, structs: lit_hir.structs, enums: {}, bitfields: {}, traits: {}, impls: [],
+            constants: {}, static_asserts: [], aop_advices: [], di_bindings: [], arch_rules: [], mock_decls: [], types: []
+        )
+        val res_lit = InterpreterBackendImpl.new().interpret_hir_module(mod_lit)
+        expect(res_lit.is_err()).to_equal(true)
+        expect(res_lit.unwrap_err().message).to_equal("E1003: literal 256 is out of range for u8")
