@@ -114,3 +114,29 @@ The matrix's full-CLI build worker floor (18 GiB, measured 24-26 GiB per MIR wor
 far outside the 6 GB rule; no Stage 2 in this lane (release controls used
 `--defer-stage2-compiler-tests`) has ever run the matrix. Fable waived the matrix for this
 lane (decision `fable_decision_2026-12-15.md`).
+
+## Data point 2026-12-15 (later): entry-closure compiles of MIR files exceed a 6G scope
+
+Fable A6 fallback of lane `work/free-me-copyback-20261215` (old base `52333a14594`, labelled
+old-base data, not landing evidence): `<stage2> native-build --source src/compiler --source src/lib
+--entry-closure --entry <file>` under `systemd-run --user --scope -p MemoryMax=6G nice -n 19`, one
+process at a time. Binaries: `stage2_freeme_1b42f6d` (sha256 `d68143be22a82d1c…`) and release
+control `stage2_relctl_3c5bfd1` (sha256 `1a85c2219d96d344…`).
+
+- Files 1-5 (`src/compiler/10.frontend/treesitter/outline*.spl`, closures of ~125-146 modules)
+  fit: both binaries reach the link step, peak RSS 3.63-3.67 GB.
+- MIR-layer files were OOM-killed in the 6G scope on BOTH binaries (journal
+  `run-r*.scope: Failed with result 'oom-kill'`, unit tied to the file by its `Started ... -o
+  .../fallback/<side>.<file>.time` line), shell rc=143, log ends `Terminated`:
+
+| File | Closure | Binary | Unit | Started -> oom-kill | Progress at death |
+|---|---|---|---|---|---|
+| `src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl` | 529 modules | stage2_freeme_1b42f6d | `run-r4f8741c7f96a4089a69d47d704780a04.scope` | 14:46:53 -> 15:01:33 | phase=hir 120/529 |
+| same | 529 modules | stage2_relctl_3c5bfd1 | `run-rf2fcd161e4564c55a8e8a5f90eb0900a.scope` | 15:01:32 -> 15:14:15 | phase=hir 121/529 |
+| `src/compiler/60.mir_opt/mir_opt/collection_opt_patterns.spl` | 387 modules | stage2_freeme_1b42f6d | `run-rb31b6e8eb52d424498217a9447847d59.scope` | 15:14:44 -> 15:23:53 | phase=hir 165/387 |
+
+  The 15:06 `run-r3885627f0ee144c686350775fc0d8085.scope` oom-kill is not tied to a fallback
+  file (its start line names no fallback output); it is not counted here. The release-control run
+  of `collection_opt_patterns.spl` was stopped by the lane (A7), not killed by memory.
+- So a 387-529 module closure does not fit 6 GB in HIR on the release Stage 2 either; the full CLI
+  closure is ~4,100+ modules. Files 8-25 (`70.backend` linker, `99.loader`) were not run (A7 stop).
