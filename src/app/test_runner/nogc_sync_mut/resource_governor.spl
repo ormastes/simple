@@ -121,6 +121,18 @@ pub fn governor_dynamic_worker_limit_v1(base_max: i64, cpus: i64, cpu_quota: i64
             upper = clamped_mem
     if upper < 1: 1 else: upper
 
+# Available MiB for worker admission. Prefer the probed MemAvailable; hosts with
+# no /proc/meminfo (Windows) report -1 there, which silently disabled the
+# (avail - reserve) / worker_mb cap, so derive it from the OS resource snapshot.
+@allow(primitive_api) # reason: MiB memory headroom scalar for worker admission
+pub fn governor_avail_mb_v1(probed_avail_kib: i64, total_mb: i64, mem_pct: f64) -> i64:
+    if probed_avail_kib > 0:
+        return probed_avail_kib / 1024
+    if total_mb <= 0:
+        return -1
+    val free_mb = (total_mb as f64) * (100.0 - mem_pct) / 100.0
+    free_mb as i64
+
 # Live dynamic worker limit computed from /proc, cgroups, and host config.
 @allow(primitive_api) # reason: dynamic runtime concurrency probe returning integer worker limit
 pub fn governor_effective_max_workers(gov: ResourceGovernor, base_max: i64,
@@ -140,7 +152,7 @@ pub fn governor_effective_max_workers(gov: ResourceGovernor, base_max: i64,
     else:
         4194304
     val reserve_mb = host_limit_mem_reserve_free_kib(default_reserve_kib) / 1024
-    val avail_mb = if cap.mem_available_kib > 0: cap.mem_available_kib / 1024 else: -1
+    val avail_mb = governor_avail_mb_v1(cap.mem_available_kib, res.memory_total_mb, res.memory_percent)
     val cg_spare_mb = if cap.cgroup_readable and cap.cgroup_headroom_kib >= 0: cap.cgroup_headroom_kib / 1024 else: -1
     val cpus = if cap.cpus > 0: cap.cpus else: cpu_count()
     governor_dynamic_worker_limit_v1(ceiling, cpus, cap.cpu_quota,
