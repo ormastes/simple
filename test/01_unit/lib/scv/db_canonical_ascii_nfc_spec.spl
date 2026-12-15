@@ -1,0 +1,63 @@
+use std.spec.{describe, it, expect, step}
+use std.common.search.generated.unicode_17_0_0.{unicode_normalize_nfc}
+use std.common.base_encoding.utilities.{base_encoding_text_to_bytes, validated_utf8_bytes_to_text_linear}
+use std.nogc_sync_mut.io.time_ops.{time_sample_unix_micros_or_failure}
+use compiler.driver.scv.db_canonical.*
+
+"""
+# SCVDB canonical text: ASCII is its own NFC form
+
+ASCII text is NFC-stable, so `db_canonical_text` and `db_read_text` frame or
+accept ASCII bytes without walking the Unicode tables. Queue and patch wires are
+long ASCII hex, and normalizing them cost about 1 s per KiB in the interpreter,
+which made a 64-item settlement queue take more than two hours. These examples
+pin that the shortcut is byte-identical to the full normalizer and that
+non-ASCII text is still normalized or rejected exactly as before.
+"""
+
+fn utf8(bytes: [u8]) -> text:
+    validated_utf8_bytes_to_text_linear(bytes).unwrap()
+
+fn ascii_wire(length: i64) -> text:
+    var out = ""
+    while out.len() < length: out = out + "0123456789abcdef"
+    out[0:length]
+
+describe "SCVDB canonical text ASCII identity":
+    it "matches the full NFC normalizer for every ASCII code point":
+        step("frame each single ASCII code point and compare with the Unicode 17 normalizer")
+        for code in 0..128:
+            val bytes = [code as u8]
+            val value = validated_utf8_bytes_to_text_linear(bytes).unwrap()
+            expect(base_encoding_text_to_bytes(unicode_normalize_nfc(value))).to_equal(bytes)
+            expect(db_canonical_text(value)).to_equal(Ok(db_frame(3u8, bytes)))
+            expect(db_read_text(db_read_frame(db_frame(3u8, bytes), 0).unwrap())).to_equal(Ok(value))
+        step("mixed ASCII strings, including controls and the empty string")
+        for value in ["", "SCVDB-PATCH-v1\n", "a\r\nb\tc\0d", ascii_wire(300)]:
+            expect(base_encoding_text_to_bytes(unicode_normalize_nfc(value))).to_equal(base_encoding_text_to_bytes(value))
+            expect(db_canonical_text(value)).to_equal(Ok(db_frame(3u8, base_encoding_text_to_bytes(value))))
+
+    it "still normalizes or rejects non-ASCII text":
+        step("decomposed accent and Hangul jamo are still composed when framed")
+        expect(db_canonical_text("abc" + utf8([101u8, 204u8, 129u8]))).to_equal(Ok([3u8, 5u8, 97u8, 98u8, 99u8, 195u8, 169u8]))
+        expect(db_canonical_text(utf8([225u8, 132u8, 128u8, 225u8, 133u8, 161u8]))).to_equal(Ok([3u8, 3u8, 234u8, 176u8, 128u8]))
+        step("a decoded frame holding non-NFC bytes is still rejected")
+        val decomposed = db_frame(3u8, base_encoding_text_to_bytes("abc" + utf8([101u8, 204u8, 129u8])))
+        expect(db_read_text(db_read_frame(decomposed, 0).unwrap())).to_equal(Err("SCVDB_TEXT_NONCANONICAL"))
+        step("invalid UTF-8 is still rejected before any shortcut")
+        expect(db_read_text(db_read_frame(db_frame(3u8, [192u8, 128u8]), 0).unwrap()).is_err()).to_equal(true)
+
+    it "frames a KiB ASCII wire much faster than equal-length non-ASCII text":
+        step("time ASCII and non-ASCII canonical framing in the same process")
+        val ascii = ascii_wire(1024)
+        var mixed = ""
+        while mixed.len() < 1024: mixed = mixed + "0123456789abcde" + utf8([195u8, 169u8])
+        val a0 = time_sample_unix_micros_or_failure()
+        val framed_ascii = db_canonical_text(ascii).unwrap()
+        val a1 = time_sample_unix_micros_or_failure()
+        val framed_mixed = db_canonical_text(mixed).unwrap()
+        val a2 = time_sample_unix_micros_or_failure()
+        expect(framed_ascii.len() > 1024).to_equal(true)
+        expect(framed_mixed.len() > 1024).to_equal(true)
+        # The ASCII path must skip the Unicode tables: wide 4x margin.
+        expect((a1 - a0) * 4 < (a2 - a1)).to_equal(true)
