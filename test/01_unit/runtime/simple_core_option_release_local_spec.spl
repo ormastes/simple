@@ -1,0 +1,85 @@
+use std.spec.*
+use std.spec.step
+use std.io.{file_read}
+use runtime.simple_core.core_enum.{rt_option_release_local, rt_heap_ref_wellformed}
+use runtime.simple_core.core_values.{core_values_release_wide_int_v1}
+
+val CORE_ENUM = "src/runtime/simple_core/core_enum.spl"
+val CORE_VALUES = "src/runtime/simple_core/core_values.spl"
+val RUNTIME_C = "src/runtime/runtime_native.c"
+val RUST_OBJECTS = "src/compiler_rust/runtime/src/value/objects.rs"
+val RUST_SYMBOLS = "src/compiler_rust/common/src/runtime_symbols.rs"
+val STUBS_RS = "src/compiler_rust/compiler/src/pipeline/native_project/stubs.rs"
+val RC_RETAIN = "src/compiler/50.mir/array_move/rc_retain_v1.spl"
+
+describe "simple_core rt_option_release_local parity":
+    it "refuses nil, tagged immediates, floats, untagged words, and zero-page values":
+        step("verify rt_option_release_local rejects non-heap and zero-page inputs without touching registries")
+        for non_heap in [3, 0, 11, 19, 56, -8, 4098, 1, 2049, 4096]:
+            expect(rt_option_release_local(non_heap)).to_equal(0)
+
+        step("verify core_values_release_wide_int_v1 rejects non-heap and zero-page inputs")
+        for non_wide in [3, 0, 11, 19, 56, -8, 4098, 1, 2049, 4096]:
+            expect(core_values_release_wide_int_v1(non_wide)).to_equal(0)
+
+        step("verify rt_heap_ref_wellformed formation boundary remains intact")
+        expect(rt_heap_ref_wellformed(0)).to_equal(0)
+        expect(rt_heap_ref_wellformed(2049)).to_equal(0)
+        expect(rt_heap_ref_wellformed(4097)).to_equal(1)
+
+    it "defines rt_option_release_local across all target branches in core_enum":
+        val enum_src = file_read(CORE_ENUM)
+        step("check public ABI signature and primitive_api annotation")
+        expect(enum_src).to_contain("@allow(primitive_api)\npub fn rt_option_release_local(value: i64) -> i64:")
+        expect(enum_src).to_contain("@unsafe(reason: \"release an unrooted wide integer box if registered as HeapInt or HeapUInt\", capabilities: [ffi, raw_ptr])\nextern fn core_values_release_wide_int_v1(value: i64) -> i64")
+
+        step("check rt_option_release_local is emitted after the target @when/@else blocks so all targets export it")
+        val last_end = enum_src.last_index_of("@end") ?? -1
+        val fn_pos = enum_src.index_of("pub fn rt_option_release_local(value: i64) -> i64:") ?? -1
+        expect(last_end).to_be_greater_than(-1)
+        expect(fn_pos).to_be_greater_than(last_end)
+
+        step("check enum_release_option_box is implemented in the linux/aarch64 path and both @else fallbacks")
+        expect(enum_src.split("fn enum_release_option_box(ptr: i64) -> bool:").len()).to_equal(4)
+
+    it "enforces Option.Some, raw-f64, unit-singleton, RC-root, and double-free invariants":
+        val enum_src = file_read(CORE_ENUM)
+        val values_src = file_read(CORE_VALUES)
+
+        step("check canonical Option.Some filtering (positional 0 and hashed RT_DISC_SOME)")
+        expect(enum_src).to_contain("val OPTION_ENUM_ID = 1")
+        expect(enum_src).to_contain("val OPTION_DISC_SOME = 0")
+        expect(enum_src).to_contain("val OPTION_DISC_SOME_HASHED = 4053299545")
+        expect(enum_src).to_contain("if load_u32_le(ptr, 4) != OPTION_ENUM_ID:")
+        expect(enum_src).to_contain("if disc != OPTION_DISC_SOME and disc != OPTION_DISC_SOME_HASHED:")
+
+        step("check raw-f64 and RC-rooted header flag guards and unit-singleton preservation")
+        expect(enum_src).to_contain("val ENUM_FLAGS_BYTE = 13")
+        expect(enum_src).to_contain("val ENUM_FLAG_RAW_F64 = 2")
+        expect(enum_src).to_contain("val ENUM_FLAG_RC_ROOTED = 4")
+        expect(enum_src).to_contain("if (flags & ENUM_FLAG_RC_ROOTED) != 0:")
+        expect(enum_src).to_contain("if (flags & ENUM_FLAG_RAW_F64) == 0 and enum_payload_is_unit(_sffi_core_enum_load_i64(ptr, 16)):")
+        expect(enum_src).to_contain("val is_raw_f64 = (_sffi_core_enum_load_u8(current, ENUM_FLAGS_BYTE) & ENUM_FLAG_RAW_F64) != 0")
+        expect(enum_src).to_contain("if not is_raw_f64:\n        val _ = _sffi_core_enum_release_wide_int(payload)")
+
+        step("check wide HeapInt/HeapUInt payload release checks registry, snapshot, RC-root, and kind")
+        expect(values_src).to_contain("val CORE_VALUE_FLAG_SNAPSHOT_OWNER = 4294967296")
+        expect(values_src).to_contain("val CORE_VALUE_FLAG_RC_ROOTED = 8589934592")
+        expect(values_src).to_contain("val entry = core_values_registry_entry_locked(ptr)")
+        expect(values_src).to_contain("if entry == 0 or (entry & 1) != 0:")
+        expect(values_src).to_contain("if (header & (CORE_VALUE_FLAG_SNAPSHOT_OWNER | CORE_VALUE_FLAG_RC_ROOTED)) != 0:")
+        expect(values_src).to_contain("kind == 0x494E5431 or kind == 0x55494E54")
+        expect(values_src).to_contain("@allow(primitive_api)\npub fn core_values_release_wide_int_v1(value: i64) -> i64:")
+
+    it "matches C, Rust, symbol registry, and MIR RC pass contracts":
+        val c_src = file_read(RUNTIME_C)
+        val rust_src = file_read(RUST_OBJECTS)
+        val syms_src = file_read(RUST_SYMBOLS)
+        val stubs_src = file_read(STUBS_RS)
+        val rc_src = file_read(RC_RETAIN)
+
+        expect(c_src).to_contain("int64_t rt_option_release_local(int64_t value)")
+        expect(rust_src).to_contain("pub extern \"C\" fn rt_option_release_local(value: RuntimeValue) -> i64")
+        expect(syms_src).to_contain("\"rt_option_release_local\",")
+        expect(stubs_src).to_contain("| \"rt_option_release_local\"")
+        expect(rc_src).to_contain("\"rt_option_release_local\"")
