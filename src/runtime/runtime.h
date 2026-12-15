@@ -1287,7 +1287,9 @@ void     rt_println_str(const uint8_t* ptr, uint64_t len);
 void     rt_eprint_str(const uint8_t* ptr, uint64_t len);
 void     rt_eprintln_str(const uint8_t* ptr, uint64_t len);
 void     rt_print_value(int64_t value);
+void     rt_value_print(int64_t value);
 void     rt_println_value(int64_t value);
+void     rt_value_println(int64_t value);
 void     serial_println(int64_t value);
 void     rt_eprint_value(int64_t value);
 void     rt_eprintln_value(int64_t value);
@@ -2903,6 +2905,13 @@ void     rt_log_clear_scope_levels(void);
 void     rt_log_emit(int64_t level, const uint8_t* scope_ptr, uint64_t scope_len,
                      const uint8_t* msg_ptr, uint64_t msg_len);
 int64_t  rt_log_is_enabled(int64_t level, const uint8_t* scope_ptr, uint64_t scope_len);
+
+/* ===== Collections / Network / Coverage / Host GPU (runtime_native.c, runtime_coverage_core.c) ===== */
+int64_t  rt_range(int64_t start, int64_t end);
+int64_t  rt_dns_lookup_timeout_ms(int64_t hostname_value, int64_t timeout_ms);
+int64_t  rt_host_gpu_queue_emit_payload(int64_t lane_code, int64_t kind_code, int64_t payload_size,
+                                        int64_t backend_handle, int64_t payload_hash);
+char*    rt_coverage_dump_sdn_cstr(void);
 
 #ifdef __cplusplus
 }
