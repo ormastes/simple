@@ -3,7 +3,7 @@
 - **Severity:** P2 (HIR lowering cannot run interpreted on Stage 2)
 - **Found:** 2026-12-15, lane `work/followup-small-fixes-20261215`
 - **Component:** `src/compiler/20.hir/hir_symbol_table_methods.spl:12` (extern), `:104`, `:402` (calls); binding belongs in the backend interpreter extern dispatch (`src/compiler/70.backend/backend/interpreter_*.spl`)
-- **Status:** open
+- **Status:** verification_pending
 
 ## Symptom
 
@@ -34,3 +34,12 @@ Bind `rt_dict_contains` in the backend interpreter extern dispatch (dict value +
 key -> bool), as d627f885eb6 did for `rt_enum_discriminant`. Not done in the
 filing lane: `70.backend/backend/interpreter_*.spl` is owned by another in-flight lane.
 It blocks Stage 2 verification of `stage2_run_lane_unbound_rt_enum_discriminant_2026-12-15`.
+
+## Fix
+
+Bound `rt_dict_contains` in `src/compiler/70.backend/backend/interpreter_run_abi.spl`
+(`interpreter_run_abi_typed`) using `backend_dict_key_encode_v1` on `Value.Dict`
+entries (and returning `false` for non-dict / unencodable keys, while rejecting wrong
+arity). Covered by `test/01_unit/compiler/backend/interpreter_dict_contains_spec.spl`
+(`5/5` pass in `--mode=interpreter`); status set to `verification_pending` until a
+rebuilt Stage-2 binary runs end-to-end verification.
