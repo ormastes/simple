@@ -629,3 +629,158 @@ fn main() -> i64:
         assert_eq!(unsafe { jit.call_i64_void("main") }.unwrap(), 3, "jit_lane={jit_lane}");
     }
 }
+
+#[test]
+fn reassigned_wrapped_options_and_loop_wide_resets_preserve_surviving_owners() {
+    let _guard = SERIAL.lock().unwrap();
+    let source = r#"struct Inner:
+    v: i64
+
+struct Memo:
+    length: i64
+    inner: Inner
+
+var STASH_OPT: [Option<Memo>] = []
+
+fn make_some(n: i64) -> Option<Memo>:
+    if n < 0:
+        return None
+    Some(Memo(length: n, inner: Inner(v: n + 10)))
+
+fn loop_wrapped_reassign(n: i64) -> i64:
+    var r: Option<Memo> = None
+    var i: i64 = 0
+    while i < n:
+        r = make_some(i)
+        if (i % 3) == 1:
+            r = make_some(r.unwrap().length + 5)
+        if i == 2:
+            r = None
+        i = i + 1
+    r = make_some(7)
+    r.unwrap().length + r.unwrap().inner.v
+
+fn surviving_wrapped_alias(n: i64) -> i64:
+    var r: Option<Memo> = make_some(n)
+    val old = r
+    r = None
+    val a = old.unwrap().length
+    r = make_some(n + 3)
+    val keep = r
+    r = make_some(n + 4)
+    a + keep.unwrap().length + r.unwrap().length
+
+fn loop_local_wide_option_resets(n: i64) -> i64:
+    var outer: Option<i64> = None
+    var total: i64 = 0
+    var i: i64 = 0
+    while i < n:
+        var local_opt: Option<i64> = None
+        local_opt = Some((1 << 62) + i)
+        if i == 1:
+            local_opt = None
+            i = i + 1
+            continue
+        if local_opt.is_some():
+            total = total + (local_opt.unwrap() - (1 << 62))
+        outer = Some((1 << 62) + i + 10)
+        if i == 3:
+            outer = None
+        i = i + 1
+    if outer.is_none():
+        return total + 100
+    total + (outer.unwrap() - (1 << 62))
+
+fn surviving_wide_alias(n: i64) -> i64:
+    var item: Option<i64> = Some((1 << 62) + n)
+    val old = item
+    item = None
+    val a = old.unwrap() - (1 << 62)
+    item = Some((1 << 62) + n + 2)
+    a + (item.unwrap() - (1 << 62))
+
+fn escaped_stash_opt(n: i64) -> i64:
+    var r: Option<Memo> = None
+    r = make_some(n)
+    STASH_OPT.push(r)
+    STASH_OPT[0].unwrap().length
+
+fn main() -> i64:
+    loop_wrapped_reassign(5) + surviving_wrapped_alias(4) + loop_local_wide_option_resets(4) + surviving_wide_alias(6) + escaped_stash_opt(2)
+"#;
+    for jit_lane in [true, false] {
+        let jit = compile(source, jit_lane, |module| {
+            let calls = |fn_name: &str, target_name: &str| {
+                module
+                    .functions
+                    .iter()
+                    .find(|f| f.name == fn_name)
+                    .unwrap()
+                    .blocks
+                    .iter()
+                    .flat_map(|b| &b.instructions)
+                    .filter(|inst| matches!(inst, mir::MirInst::Call { target, .. } if target.name() == target_name))
+                    .count()
+            };
+            assert!(calls("loop_wrapped_reassign", "rt_enum_release_fresh") > 0);
+            assert_eq!(calls("surviving_wrapped_alias", "rt_enum_release_fresh"), 0);
+            assert_eq!(calls("escaped_stash_opt", "rt_enum_release_fresh"), 0);
+            assert_eq!(
+                calls("loop_local_wide_option_resets", "rt_option_release_local") > 0,
+                jit_lane,
+                "jit_lane={jit_lane}"
+            );
+            assert_eq!(calls("surviving_wide_alias", "rt_option_release_local"), 0);
+        })
+        .unwrap();
+        // 24 + 19 + 105 + 14 + 2 = 164
+        assert_eq!(unsafe { jit.call_i64_void("main") }.unwrap(), 164, "jit_lane={jit_lane}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn reassigned_wrapped_option_resets_bound_memory() {
+    let _guard = SERIAL.lock().unwrap();
+    let source = r#"struct Inner:
+    v: i64
+
+struct Memo:
+    length: i64
+    inner: Inner
+
+fn make_some(n: i64) -> Option<Memo>:
+    Some(Memo(length: n, inner: Inner(v: 1)))
+
+fn main() -> i64:
+    var r: Option<Memo> = None
+    var i: i64 = 0
+    var total: i64 = 0
+    while i < 200000:
+        r = make_some(i)
+        total = total + r.unwrap().inner.v
+        r = None
+        i = i + 1
+    total
+"#;
+    let jit = compile(source, true, |module| {
+        let releases = module
+            .functions
+            .iter()
+            .find(|f| f.name == "main")
+            .unwrap()
+            .blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .filter(|inst| matches!(inst, mir::MirInst::Call { target, .. } if target.name() == "rt_enum_release_fresh"))
+            .count();
+        assert!(releases > 0);
+    })
+    .unwrap();
+    let before = simple_runtime::mem_snapshot::rt_process_rss_kib();
+    let checksum = unsafe { jit.call_i64_void("main") }.unwrap();
+    let after = simple_runtime::mem_snapshot::rt_process_rss_kib();
+    assert_eq!(checksum, 200_000);
+    assert!(before > 0 && after > 0);
+    assert!(after - before < 32 * 1024, "RSS grew from {before} to {after} KiB");
+}

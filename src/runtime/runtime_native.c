@@ -15545,7 +15545,7 @@ int64_t rt_option_release_local(int64_t value) {
     if (rt_enum_box_free(value) != 1) return 0;
     void* wide = rt_core_as_heap_int(payload);
     if (!wide) wide = rt_core_as_heap_uint(payload);
-    if (wide && rt_core_unregister_immortal_ptr(wide)) {
+    if (wide && !core_rc_is_rooted(wide) && rt_core_unregister_immortal_ptr(wide)) {
         free(wide);
     }
     return 1;

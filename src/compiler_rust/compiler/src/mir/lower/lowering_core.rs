@@ -1609,6 +1609,30 @@ impl<'a> MirLowerer<'a> {
     /// `ty` is the builtin `Result<S, E>` / `Option<S>` (by name, with its
     /// variants materialized) whose `Ok` / `Some` payload `S` is a value
     /// struct ([`Self::copies_as_value_struct`]).
+    pub(super) fn same_wrapped_type(&self, a: TypeId, b: TypeId) -> bool {
+        if a == b {
+            return true;
+        }
+        let Some(registry) = self.type_registry else {
+            return false;
+        };
+        match (registry.get(a), registry.get(b)) {
+            (
+                Some(crate::hir::HirType::Enum {
+                    name: na,
+                    variants: va,
+                    ..
+                }),
+                Some(crate::hir::HirType::Enum {
+                    name: nb,
+                    variants: vb,
+                    ..
+                }),
+            ) => na == nb && (na == "Option" || na == "Result") && va == vb,
+            _ => false,
+        }
+    }
+
     pub(super) fn wrapped_value_struct(&self, ty: TypeId) -> Option<super::returned_struct_free::WrappedStruct> {
         let registry = self.type_registry?;
         let is_option = match registry.get_type_name(ty)? {
@@ -4390,6 +4414,8 @@ impl<'a> MirLowerer<'a> {
                 func,
                 &self.fresh_struct_returns,
                 &self.fresh_wrapped_returns,
+                &|ty| self.wrapped_value_struct(ty),
+                &|a, b| self.same_wrapped_type(a, b),
                 &self.fresh_inner_fields,
                 &self.entry_copy_params,
                 &self.call_tree_read_only_params,

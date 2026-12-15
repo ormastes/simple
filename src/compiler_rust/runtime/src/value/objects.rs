@@ -878,7 +878,7 @@ pub extern "C" fn rt_option_release_local(value: RuntimeValue) -> i64 {
 }
 
 fn release_owned_wide_int_payload(payload: RuntimeValue) {
-    if !payload.is_heap() {
+    if !payload.is_heap() || super::rc_graph::rc_is_rooted(payload) {
         return;
     }
     let ptr = payload.as_heap_ptr();

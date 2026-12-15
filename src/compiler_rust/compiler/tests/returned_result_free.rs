@@ -472,3 +472,154 @@ fn callee_with_a_try_exit_is_not_released() {
     assert_eq!(releases(&mir, "drop_via_try_text"), (0, 0));
     assert_eq!(releases(&mir, "drop_via_try_i64"), (0, 0));
 }
+
+#[test]
+fn reassigned_and_none_init_wrapped_locals_release_only_private_owners() {
+    let src = r#"
+struct Inner:
+    v: i64
+
+struct Memo:
+    length: i64
+    inner: Inner
+
+val G_INNER = Inner(v: 99)
+var STASH_OPT: [Option<Memo>] = []
+
+fn make_some(n: i64) -> Option<Memo>:
+    if n < 0:
+        return None
+    Some(Memo(length: n, inner: Inner(v: n + 1)))
+
+fn make_some_global_inner(n: i64) -> Option<Memo>:
+    Some(Memo(length: n, inner: G_INNER))
+
+fn make_ok_text(n: i64) -> Result<Memo, text>:
+    if n < 0:
+        return Err("neg")
+    Ok(Memo(length: n, inner: Inner(v: n + 2)))
+
+fn unknown_opt(n: i64) -> Option<Memo>:
+    if STASH_OPT.len() > 0:
+        return STASH_OPT[0]
+    make_some(n)
+
+fn takes_opt(r: Option<Memo>) -> bool:
+    r.is_some()
+
+fn loop_reassign_some(n: i64) -> i64:
+    var r: Option<Memo> = None
+    var i: i64 = 0
+    while i < n:
+        r = make_some(i)
+        i = i + 1
+    if r.is_some():
+        return r.unwrap().length
+    0
+
+fn reassign_and_reset(n: i64) -> i64:
+    var r: Option<Memo> = make_some(n)
+    r = make_some(r.unwrap().length + 1)
+    if n > 0:
+        r = None
+        return 1
+    r.unwrap().length
+
+fn loop_local_continue_break(n: i64) -> i64:
+    var i: i64 = 0
+    var acc: i64 = 0
+    while i < n:
+        var r: Option<Memo> = make_some(i)
+        i = i + 1
+        if i == 2:
+            continue
+        if i == 4:
+            r = None
+            break
+        acc = acc + r.unwrap().length
+    acc
+
+fn reassign_result_text(n: i64) -> i64:
+    var r: Result<Memo, text> = make_ok_text(n)
+    r = make_ok_text(n + 1)
+    if r.is_ok():
+        return r.unwrap().length
+    0
+
+fn mixed_inner_ownership(n: i64) -> i64:
+    var r: Option<Memo> = make_some(n)
+    r = make_some_global_inner(n + 1)
+    r.unwrap().length
+
+fn neg_pure_none() -> i64:
+    val r: Option<Memo> = None
+    if r.is_none():
+        return 1
+    0
+
+fn neg_surviving_alias(n: i64) -> i64:
+    var r: Option<Memo> = make_some(n)
+    val old = r
+    r = make_some(n + 1)
+    old.unwrap().length + r.unwrap().length
+
+fn neg_surviving_alias_reset(n: i64) -> i64:
+    var r: Option<Memo> = make_some(n)
+    val old = r
+    r = None
+    old.unwrap().length
+
+fn neg_captured_reassign(n: i64) -> i64:
+    var r: Option<Memo> = make_some(n)
+    val f = \: r.unwrap().length
+    r = make_some(n + 1)
+    f()
+
+fn neg_unproven_reassign(n: i64) -> i64:
+    var r: Option<Memo> = make_some(n)
+    r = unknown_opt(n + 1)
+    r.unwrap().length
+
+fn neg_self_assign(n: i64) -> i64:
+    var r: Option<Memo> = make_some(n)
+    r = r
+    r.unwrap().length
+
+fn neg_escaped_push(n: i64) -> i64:
+    var r: Option<Memo> = None
+    r = make_some(n)
+    STASH_OPT.push(r)
+    0
+
+fn neg_escaped_passed(n: i64) -> bool:
+    var r: Option<Memo> = None
+    r = make_some(n)
+    takes_opt(r)
+"#;
+    let hir = parse_and_lower(src);
+    let mir = lower_to_mir(&hir, None).expect("MIR lowering failed");
+
+    // 1 assign release + 1 early return + 1 fallthrough; 2 rt_free (outer+inner) each.
+    assert_eq!(releases(&mir, "loop_reassign_some"), (3, 6));
+    // 2 assigns + 1 early return + 1 fallthrough; 2 rt_free each.
+    assert_eq!(releases(&mir, "reassign_and_reset"), (4, 8));
+    // continue + `r = None` assign + break + loop-body fallthrough (inner + outer each).
+    assert_eq!(releases(&mir, "loop_local_continue_break"), (4, 8));
+    // 1 assign + 1 early return + 1 fallthrough; err-gated Ok payload frees outer+inner.
+    assert_eq!(releases(&mir, "reassign_result_text"), (3, 6));
+    // Mixed inner-field ownership: intersection is empty so ONLY outer Memo (1 rt_free each) is freed, never G_INNER.
+    assert_eq!(releases(&mir, "mixed_inner_ownership"), (2, 2));
+
+    for name in [
+        "neg_pure_none",
+        "neg_surviving_alias",
+        "neg_surviving_alias_reset",
+        "neg_captured_reassign",
+        "neg_unproven_reassign",
+        "neg_self_assign",
+        "neg_escaped_push",
+        "neg_escaped_passed",
+    ] {
+        assert_eq!(releases(&mir, name), (0, 0), "{name} must not free wrapper or payload");
+    }
+}

@@ -58,6 +58,14 @@ int main(void) {
     check(rt_option_release_local(rooted_opt) == 0, "rc-rooted wide Some refused");
     check(rt_core_as_enum(rooted_opt) != NULL && rt_core_as_heap_int(rooted_wide) != NULL,
         "rc-rooted wide Some and payload survive");
+    int64_t rc_payload = rt_value_int_wide((1LL << 62) + 19);
+    check(rt_rc_share(rc_payload) == 1, "wide payload can be rc-rooted");
+    int64_t unrooted_wrapper = rt_option_some(rc_payload);
+    check(rt_option_release_local(unrooted_wrapper) == 1, "unrooted wrapper around rc-rooted wide freed");
+    check(rt_core_as_enum(unrooted_wrapper) == NULL && rt_core_as_heap_int(rc_payload) != NULL,
+        "rc-rooted wide payload survives wrapper release");
+    check(rt_rc_release(rc_payload) == 1, "rc-rooted wide payload released by rc");
+    check(rt_core_as_heap_int(rc_payload) == NULL, "rc-released wide payload unregistered");
 
     /* 3. Scope-change creation-token + wide payload reclamation. */
     int64_t outer_wide = rt_value_int_wide((1LL << 62) + 11);

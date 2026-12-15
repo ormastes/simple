@@ -75,8 +75,12 @@ pub(crate) struct StructReturnReleases {
     /// `Let` of each listed local, in that local's declaring list.
     pub exit_releases: HashMap<usize, Vec<usize>>,
     /// The `release_locals` that hold a `Result`/`Option` from a
-    /// `compute_fresh_wrapped_returns` callee (released as a wrapper).
+    /// `compute_fresh_wrapped_returns` callee (or an `Option` wrapper started
+    /// at `None` and reassigned only to fresh wrapped calls / `None`).
     pub wrapped_locals: HashSet<usize>,
+    /// Intersected inner value-struct fields for `wrapped_locals` across all
+    /// fresh `Some`/`Ok` writes (empty unless every write guarantees the field).
+    pub wrapped_inner_locals: HashMap<usize, Vec<InnerFree>>,
     /// Direct Some constructors whose scalar payload is separate from the box.
     pub scalar_option_locals: HashSet<usize>,
     /// `release_locals` whose callee has `fresh_inner_fields` and whose every
@@ -1588,6 +1592,8 @@ pub(crate) fn compute_struct_return_releases(
     func: &HirFunction,
     fresh: &HashMap<String, TypeId>,
     wrapped: &HashMap<String, TypeId>,
+    wrapped_shape: &dyn Fn(TypeId) -> Option<WrappedStruct>,
+    same_wrapped_type: &dyn Fn(TypeId, TypeId) -> bool,
     inner: &HashMap<String, Vec<InnerFree>>,
     entry_copy_params: &HashMap<String, Vec<Option<TypeId>>>,
     readonly_borrow_params: &HashMap<String, Vec<Option<TypeId>>>,
@@ -1911,7 +1917,26 @@ pub(crate) fn compute_struct_return_releases(
                             if idx < nparams && !func.params[idx].is_mutable() && func.params[idx].ty == v.ty)
                         && *let_ty == v.ty
                         && literal_value_struct(v.ty);
-                    let is_wrapped = fresh_call_name(v, wrapped).is_some();
+                    let is_wrapped_call =
+                        fresh_call_name(v, wrapped).is_some() && same_wrapped_type(local.ty, v.ty);
+                    let wrapped_ty_shape = wrapped_shape(local.ty);
+                    let is_wrapped_none = wrapped_ty_shape.is_some_and(|s| s.is_option) && is_direct_scalar_none(v);
+                    let wrapped_privacy = if !super::array_move::is_module_init_function(&func.name)
+                        && (is_wrapped_call || is_wrapped_none)
+                    {
+                        wrapped_local_privacy(
+                            &list[i + 1..],
+                            l,
+                            local.ty,
+                            wrapped_ty_shape.is_some_and(|s| s.is_option),
+                            wrapped,
+                            same_wrapped_type,
+                            fresh_call_name(v, wrapped).filter(|_| same_wrapped_type(local.ty, v.ty)),
+                        )
+                    } else {
+                        None
+                    };
+                    let is_wrapped = wrapped_privacy.is_some();
                     // A struct literal of exactly the slot's value-struct type:
                     // the block its `StructInit` allocates has no other holder
                     // (lowering confirms the stored register is that
@@ -1930,7 +1955,7 @@ pub(crate) fn compute_struct_return_releases(
                         && literal_fields.is_none()
                         && !bind_param
                         && !closure_result)
-                        || local.ty != v.ty
+                        || (!is_wrapped && local.ty != v.ty)
                     {
                         continue;
                     }
@@ -1939,8 +1964,10 @@ pub(crate) fn compute_struct_return_releases(
                     }
                     let mut lends = Vec::new();
                     let ex = EscapeExempt {
-                        exprs: if is_wrapped {
-                            wrapped_read_exempt(&func.body, l)
+                        exprs: if let Some(ref privacy) = wrapped_privacy {
+                            let mut ex = wrapped_read_exempt(&func.body, l);
+                            ex.extend(privacy.assign_targets.iter().copied());
+                            ex
                         } else if literal_fields.is_some() || bind_param {
                             let mut ex = literal_lend_exempt(&func.body, l, v.ty, lend_params, &mut lends);
                             ex.extend(closure_args.iter().copied());
@@ -1986,11 +2013,19 @@ pub(crate) fn compute_struct_return_releases(
                         plan.bind_locals.insert(l, mentions_scalar_except(&func.body, l, &ex.exprs));
                         plan.literal_lends
                             .extend(lends.into_iter().map(|(call, callee, pos)| (call, l, callee, pos)));
-                    } else if is_wrapped {
+                    } else if let Some(privacy) = wrapped_privacy {
                         plan.wrapped_locals.insert(l);
-                        if let Some(name) = fresh_call_name(v, wrapped) {
-                            if inner.contains_key(name) && wrapped_mentions_are_scalar_reads(&func.body, l) {
-                                plan.inner_locals.insert(l, name.to_string());
+                        let mut common_inner: Option<Vec<InnerFree>> = None;
+                        for callee in &privacy.callees {
+                            let here = inner.get(callee).cloned().unwrap_or_default();
+                            common_inner = Some(match common_inner {
+                                None => here,
+                                Some(prev) => intersect_inner(&prev, &here),
+                            });
+                        }
+                        if let Some(common) = common_inner.filter(|fields| !fields.is_empty()) {
+                            if wrapped_mentions_are_scalar_reads(&func.body, l, &privacy.assign_targets) {
+                                plan.wrapped_inner_locals.insert(l, common);
                             }
                         }
                     } else if let Some(name) = fresh_call_name(v, fresh) {
@@ -2000,6 +2035,9 @@ pub(crate) fn compute_struct_return_releases(
                     }
                     let mut rets = Vec::new();
                     collect_returns(&list[i + 1..], &mut rets);
+                    if is_wrapped {
+                        collect_loop_exits(&list[i + 1..], &mut rets);
+                    }
                     for r in rets {
                         plan.exit_releases.entry(r).or_default().push(l);
                     }
@@ -2380,11 +2418,64 @@ pub(crate) fn compute_fresh_inner_fields(
     out
 }
 
+struct WrappedPrivacy {
+    assign_targets: HashSet<*const HirExpr>,
+    callees: Vec<String>,
+}
+
+/// Collect direct reassignments to a wrapped local (`r = fresh_call(..)` or,
+/// for `Option<Struct>`, `r = None`). Any other assignment shape or a
+/// `None`-only wrapper with zero fresh writes is rejected.
+fn wrapped_local_privacy(
+    after_binding: &[HirStmt],
+    local: usize,
+    local_ty: TypeId,
+    is_option: bool,
+    wrapped: &HashMap<String, TypeId>,
+    same_wrapped_type: &dyn Fn(TypeId, TypeId) -> bool,
+    init_callee: Option<&str>,
+) -> Option<WrappedPrivacy> {
+    let mut assign_targets = HashSet::new();
+    let mut callees: Vec<String> = init_callee.into_iter().map(str::to_string).collect();
+    let mut fresh_writes = usize::from(init_callee.is_some());
+    let mut has_unsupported_assign = false;
+    visit_lists(after_binding, &mut |list| {
+        for stmt in list {
+            if let HirStmt::Assign { target, value } = stmt {
+                if matches!(target.kind, HirExprKind::Local(idx) if idx == local) {
+                    if let Some(name) =
+                        fresh_call_name(value, wrapped).filter(|_| same_wrapped_type(value.ty, local_ty))
+                    {
+                        assign_targets.insert(target as *const HirExpr);
+                        callees.push(name.to_string());
+                        fresh_writes += 1;
+                    } else if is_option && is_direct_scalar_none(value) {
+                        assign_targets.insert(target as *const HirExpr);
+                    } else {
+                        has_unsupported_assign = true;
+                    }
+                }
+            }
+        }
+    });
+    if has_unsupported_assign || fresh_writes == 0 {
+        return None;
+    }
+    Some(WrappedPrivacy {
+        assign_targets,
+        callees,
+    })
+}
+
 /// Wrapped-local counterpart of [`mentions_are_scalar_field_reads`]: every
-/// mention of `l` is a variant test argument or the root of a
-/// `l.unwrap().f1...fn` chain ending in a primitive scalar, so no mention
-/// hands out the payload's inner block.
-pub(super) fn wrapped_mentions_are_scalar_reads(body: &[HirStmt], l: usize) -> bool {
+/// mention of `l` is a variant test argument, an admitted reassignment target,
+/// or the root of a `l.unwrap().f1...fn` chain ending in a primitive scalar,
+/// so no mention hands out the payload's inner block.
+pub(super) fn wrapped_mentions_are_scalar_reads(
+    body: &[HirStmt],
+    l: usize,
+    assign_targets: &HashSet<*const HirExpr>,
+) -> bool {
     fn primitive(ty: TypeId) -> bool {
         matches!(
             ty,
@@ -2405,13 +2496,16 @@ pub(super) fn wrapped_mentions_are_scalar_reads(body: &[HirStmt], l: usize) -> b
         matches!(&e.kind, HirExprKind::BuiltinCall { name, args }
             if name == "rt_unwrap_or_trap" && args.len() == 1 && matches!(args[0].kind, HirExprKind::Local(i) if i == l))
     }
-    fn ok(e: &HirExpr, l: usize) -> bool {
+    fn ok(e: &HirExpr, l: usize, assign_targets: &HashSet<*const HirExpr>) -> bool {
+        if assign_targets.contains(&(e as *const HirExpr)) {
+            return true;
+        }
         match &e.kind {
             HirExprKind::BuiltinCall { name, args }
                 if VARIANT_TESTS.contains(&name.as_str())
                     && matches!(args.first().map(|a| &a.kind), Some(HirExprKind::Local(i)) if *i == l) =>
             {
-                args[1..].iter().all(|c| ok(c, l))
+                args[1..].iter().all(|c| ok(c, l, assign_targets))
             }
             HirExprKind::FieldAccess { receiver, .. } => {
                 let mut base: &HirExpr = receiver;
@@ -2423,14 +2517,14 @@ pub(super) fn wrapped_mentions_are_scalar_reads(body: &[HirStmt], l: usize) -> b
                 } else {
                     let mut children = Vec::new();
                     expr_children(e, &mut children);
-                    children.into_iter().all(|c| ok(c, l))
+                    children.into_iter().all(|c| ok(c, l, assign_targets))
                 }
             }
             HirExprKind::Local(i) if *i == l => false,
             _ => {
                 let mut children = Vec::new();
                 expr_children(e, &mut children);
-                children.into_iter().all(|c| ok(c, l))
+                children.into_iter().all(|c| ok(c, l, assign_targets))
             }
         }
     }
@@ -2438,7 +2532,7 @@ pub(super) fn wrapped_mentions_are_scalar_reads(body: &[HirStmt], l: usize) -> b
     visit_lists(body, &mut |list| {
         for stmt in list {
             for e in stmt_direct_exprs(stmt) {
-                all &= ok(e, l);
+                all &= ok(e, l, assign_targets);
             }
         }
     });

@@ -2071,6 +2071,12 @@ static only, with no refcount and no struct header:
   `cargo test -p simple-compiler --test scope_object_release`, and
   `src/runtime/test/rt_option_release_local_selfcheck.c`.
 
+### Reassigned & `None`-init `Option<Struct>` / `Result<Struct, E>` wrappers (todo 1384 wave 2, 2026-12-15)
+
+- **`returned_struct_free.rs` & `lowering_stmt.rs`:** `wrapped_locals` now admits `None`-initialized `Option<Struct>` locals (`is_direct_scalar_none` with `fresh_writes > 0`) and reassignments (`r = fresh_call(..)` / `r = None`), freeing the prior wrapper + payload after RHS evaluation via creation-token-guarded `emit_struct_release_of_local` and collecting loop exits (`collect_loop_exits`).
+- **Mixed inner-field intersection (`wrapped_inner_locals`):** Inner `InnerFree` fields are intersected across all fresh `Some`/`Ok` writes (`intersect_inner`), so mixing a fresh-inner producer with a non-fresh-inner producer safely drops inner frees while still reclaiming the wrapper and outer payload.
+- **Native/JIT symbol parity:** `rt_option_release_local` is registered in `elf_utils.rs` and `common_backend.rs` (`runtime_symbol_is_codegen_root`) and marked unstubbable alongside `rt_enum_box_free` / `rt_enum_release_fresh` in `pipeline/native_project/stubs.rs`.
+
 ## Pure-Simple MIR Filter/Reduce, Text Accum, & Scope-Token Free Parity (2026-12-15)
 
 - **Filter/reduce `[f64]` & mixed literals (`_MirLoweringExpr/builtin_method_extras.spl`, `method_calls_literals.spl`, `expr_dispatch.spl`, `switch_operators_calls.spl`):** Contextual float lookup and typed `[f64]` filter/reduce predicates preserve native `f64` slots without redundant loop-body boxing (`array_filter_f64_callback_spec.spl`, `hosted_simple_core_packed_f64`, `hosted_simple_core_scalar_reducer`).
