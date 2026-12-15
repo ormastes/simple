@@ -77,6 +77,14 @@ jobs:
                   deadline=$(perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e 'printf "%.0f", 1000 * clock_gettime(CLOCK_MONOTONIC) + 342 * 60000')
                   echo "windows_build_deadline_ms=$deadline" >> "$GITHUB_OUTPUT"
                   ;;
+                darwin-*)
+                  # A cold darwin-arm64 phase-2 build (3 vCPU, in-process MIR)
+                  # exceeds one 360-minute job. Without a deadline the job is
+                  # cancelled and saves nothing, so every rung restarted cold.
+                  # Stop at 330 minutes; the rest covers cache prep and save.
+                  deadline=$(perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e 'printf "%.0f", clock_gettime(CLOCK_MONOTONIC) + 330 * 60')
+                  echo "darwin_build_deadline_s=$deadline" >> "$GITHUB_OUTPUT"
+                  ;;
               esac
               ;;
             *) echo "on=false" >> "$GITHUB_OUTPUT" ;;
@@ -518,6 +526,19 @@ jobs:
                   fi
                 fi
                 ;;
+              darwin-*)
+                darwin_receipt=build/ladder/evidence/darwin-rung-rss.env
+                rm -f "$darwin_receipt"
+                darwin_seconds=$(perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e 'printf "%.0f", $ARGV[0] - clock_gettime(CLOCK_MONOTONIC)' "${{ steps.sel.outputs.darwin_build_deadline_s }}")
+                if [ "$darwin_seconds" -lt 60 ]; then
+                  echo 'cache_save_safe=false' >> "$GITHUB_OUTPUT"
+                  echo 'phase-ladder: darwin build deadline elapsed during setup' | tee build/ladder/evidence/step.log
+                  exit 124
+                fi
+                echo "phase-ladder: darwin build has ${darwin_seconds}s before checkpoint"
+                measure=(perl scripts/resource/process-tree-rss-watchdog.pl --rss-cap-mode=monitor --interval-ms=100 --term-grace-seconds=30
+                         "--timeout-seconds=$darwin_seconds" "--receipt=$darwin_receipt" --)
+                ;;
             esac
             "${measure[@]}" sh scripts/bootstrap/phase-ladder-step.shs "${{ matrix.platform }}" build/ladder/in build/ladder/out "${{ steps.build_jobs.outputs.count }}" 2>&1 | tee build/ladder/evidence/step.log || rc=$?
             if [ "$rc" -eq 0 ]; then
@@ -534,6 +555,23 @@ jobs:
                  [ ! -e build/ladder/evidence/seed-argv-display.txt ] &&
                  [ ! -e build/ladder/evidence/seed-native-failure.sdn ] &&
                  [ -s "build/ladder/cache/phase$phase/build_cache.sdn" ]; then
+                echo 'cache_save_safe=true' >> "$GITHUB_OUTPUT"
+              else
+                echo 'cache_save_safe=false' >> "$GITHUB_OUTPUT"
+              fi
+            elif [ "$rc" -eq 124 ] && [[ "${{ matrix.platform }}" == darwin-* ]] &&
+                 grep -Fxq 'status=timeout' build/ladder/evidence/darwin-rung-rss.env &&
+                 grep -Fxq 'exit_status=124' build/ladder/evidence/darwin-rung-rss.env &&
+                 grep -Fxq 'quiescent=1' build/ladder/evidence/darwin-rung-rss.env; then
+              # The watchdog's own deadline stopped a quiescent tree. Bank the
+              # self-hosted phase cache so the next rung resumes, under the
+              # same admission as the Windows checkpoint above.
+              log=build/ladder/evidence/step.log
+              phase=$(sed -nE 's/^Building phase ([234]) with .+ \(phase [1-4]\)\r?$/\1/p' "$log")
+              if [[ $phase =~ ^[234]$ ]] &&
+                 ! grep -Fq 'phase-ladder: no qualified compiler; building phase 1 with the Rust seed' "$log" &&
+                 [ -s "build/ladder/cache/phase$phase/build_cache.sdn" ]; then
+                echo "phase-ladder: darwin phase $phase checkpointed at deadline"
                 echo 'cache_save_safe=true' >> "$GITHUB_OUTPUT"
               else
                 echo 'cache_save_safe=false' >> "$GITHUB_OUTPUT"
