@@ -1865,6 +1865,17 @@ impl Lowerer {
                         f.params.iter().map(|p| Self::simple_param_type_name(p.ty.as_ref())).collect()
                     },
                 );
+                self.fn_param_optional_slots.insert(
+                    symbol.clone(),
+                    if f.params.iter().any(|p| p.variadic) {
+                        Vec::new()
+                    } else {
+                        f.params
+                            .iter()
+                            .map(|p| matches!(p.ty.as_ref(), Some(simple_parser::ast::Type::Optional(_))))
+                            .collect()
+                    },
+                );
                 self.fn_param_bool.insert(
                     symbol,
                     if f.params.iter().any(|p| p.variadic) {

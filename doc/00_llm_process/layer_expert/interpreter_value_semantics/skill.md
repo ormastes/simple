@@ -206,3 +206,20 @@ names the sites; `W-FN-SELF-CLASS-STORE` names class plain-`fn` stores
 (visible to callers, but they breach the `fn` contract; todo 1456); census and migration: bug
 `doc/08_tracking/bug/fn_self_mutation_migration_2026-12-14.md`, plan
 `doc/03_plan/language/memory_safety/fn_self_mutation_migration_plan_2026-12-14.md`.
+
+## 2026-12-15 — plain `fn` container REPLACEMENT is restored (seed interpreter)
+
+A plain struct method that replaces a container or nested struct of `self`
+(`self.items = []`, `self.inner = ..`, `self.inner.xs = ..`, `self = ..`,
+`self.items += [v]`) no longer reaches the caller, matching the JIT.
+Mechanism: `plain_method_value_receiver` opens a frame keyed by the call's
+`local_env` address; `exec_assignment` (after the RHS, before the store) and
+`exec_augmented_assignment` call `note_receiver_field_replacement`, which keeps
+the overwritten handle; `publish_method_receiver` puts it back, then the entry
+scalars. Traps: capture must happen AFTER the RHS (capturing before pins the
+array, so `self.items = self.items.push(v)` copied and lost the push), and the
+kept handles must be restored BEFORE the scalars (`self.inner.n = 5` then
+`self.inner = ..` otherwise published 5). Still divergent (filed
+`seed_by_value_struct_param_container_replacement_reaches_caller_2026-12-15`):
+a replacement inside a `me` callee reached from the plain method, and a plain
+free `fn` replacing a container of its by-value struct parameter.

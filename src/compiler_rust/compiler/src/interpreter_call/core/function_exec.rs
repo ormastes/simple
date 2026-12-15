@@ -1729,13 +1729,24 @@ pub(crate) fn write_back_method_identifier_arg(
 /// No snapshot at all when `plain_method_self_container_fields` proves every
 /// write-capable use of `self` is a container field (getters, pure pushes).
 /// `None` for a `me` method or a reference-type receiver.
-/// Bug: doc/08_tracking/bug/seed_plain_fn_receiver_hop_propagates_to_caller_2026-12-15.md
+///
+/// A container (or nested struct) the body REPLACES (`self.items = []`,
+/// `self.inner = Inner(..)`, `self.inner.xs = [..]`, `self = ..`) is not a
+/// shared-handle write: the snapshot also opens a replacement frame for
+/// `local_env`, and `note_receiver_field_replacement` (called by
+/// `exec_assignment`) keeps the handle each such assignment overwrites, at
+/// the moment it is overwritten -- so nothing is pinned while the body
+/// mutates in place, and an earlier in-place push still carries (the JIT's
+/// shared-handle result). `publish_method_receiver` puts those handles back.
+/// Bugs: doc/08_tracking/bug/seed_plain_fn_receiver_hop_propagates_to_caller_2026-12-15.md,
+/// doc/08_tracking/bug/seed_plain_fn_receiver_container_replacement_reaches_caller_2026-12-15.md
 pub(crate) fn plain_method_value_receiver(
     func: &FunctionDef,
     class_name: &str,
     fields: &Arc<HashMap<String, Value>>,
     classes: &HashMap<String, Arc<ClassDef>>,
-) -> Option<ReceiverScalars> {
+    local_env: &Env,
+) -> Option<ReceiverSnapshot> {
     if func.is_me_method || !classes.get(class_name).is_some_and(|cd| cd.is_value_type) {
         return None;
     }
@@ -1749,7 +1760,161 @@ pub(crate) fn plain_method_value_receiver(
             })
         })
     });
-    (!container_only).then(|| receiver_scalars(fields))
+    if container_only {
+        return None;
+    }
+    let scalars = receiver_scalars(fields);
+    let depth = RECEIVER_REPLACEMENTS.with(|cell| {
+        let mut frames = cell.borrow_mut();
+        frames.push(ReceiverFrame {
+            env: local_env as *const Env as usize,
+            scalars,
+            kept: Vec::new(),
+        });
+        frames.len() - 1
+    });
+    Some(ReceiverSnapshot { depth })
+}
+
+/// A plain method's receiver snapshot: the replacement frame it opened
+/// (closed on drop, so an error path that never publishes cannot leave a
+/// stale frame behind).
+pub(crate) struct ReceiverSnapshot {
+    depth: usize,
+}
+
+impl Drop for ReceiverSnapshot {
+    fn drop(&mut self) {
+        RECEIVER_REPLACEMENTS.with(|cell| cell.borrow_mut().truncate(self.depth));
+    }
+}
+
+/// Field path (from `self`) and the value an assignment overwrote there.
+type ReceiverReplacement = (Vec<String>, Value);
+
+/// One live plain-method call with a receiver snapshot.
+struct ReceiverFrame {
+    /// Address of the call's `local_env`: a nested frame of any other function
+    /// never matches, so its own `self` is not recorded here.
+    env: usize,
+    /// The receiver's non-container fields at entry (restored on publish).
+    scalars: ReceiverScalars,
+    /// Containers / nested structs the body replaced, in replacement order.
+    kept: Vec<ReceiverReplacement>,
+}
+
+thread_local! {
+    static RECEIVER_REPLACEMENTS: std::cell::RefCell<Vec<ReceiverFrame>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Called by `exec_assignment` once the right-hand side is evaluated (`new`),
+/// just before the store, and by `exec_augmented_assignment` before an
+/// in-place `+=` (`new` = `None`): when the target is `self` or a pure field
+/// chain of `self` in the innermost plain-method frame, and the value about to
+/// be overwritten is a container or a nested struct that is not `new` itself
+/// (`self.items = self.items.push(v)` stores the same handle), keep that value
+/// (an `Arc` handle: O(1), taken only now, so in-place writes made before --
+/// including by the right-hand side -- are never copied). The first
+/// replacement of a path wins; a path under an already-kept one is skipped.
+pub(crate) fn note_receiver_field_replacement(target: &simple_parser::ast::Expr, env: &Env, new: Option<&Value>) {
+    use simple_parser::ast::Expr;
+    let mut root = target;
+    while let Expr::FieldAccess { receiver, .. } = root {
+        root = receiver;
+    }
+    if !matches!(root, Expr::Identifier(n) if n == METHOD_SELF) {
+        return;
+    }
+    RECEIVER_REPLACEMENTS.with(|cell| {
+        let mut frames = cell.borrow_mut();
+        let Some(frame) = frames.last_mut() else {
+            return;
+        };
+        if frame.env != env as *const Env as usize {
+            return;
+        }
+        // A field that was a scalar at entry (the common `self.n = v`) is
+        // restored from `scalars`: decided on the snapshot, no env lookup.
+        if matches!(scalar_at(target, &frame.scalars), Some(ReceiverScalar::Value(_))) {
+            return;
+        }
+        let Some(old @ (Value::Array(_) | Value::Dict(_) | Value::ByteArray(_) | Value::Object { .. })) =
+            receiver_value_at(target, env)
+        else {
+            return;
+        };
+        if new.is_some_and(|new| same_handle(old, new)) {
+            return;
+        }
+        let mut path: Vec<String> = Vec::new();
+        let mut e = target;
+        while let Expr::FieldAccess { receiver, field } = e {
+            path.push(field.clone());
+            e = receiver;
+        }
+        path.reverse();
+        if !frame.kept.iter().any(|(p, _)| path.starts_with(p)) {
+            frame.kept.push((path, old.clone()));
+        }
+    });
+}
+
+/// Same container / struct allocation (identity, O(1)).
+fn same_handle(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Array(x), Value::Array(y)) => Arc::ptr_eq(x, y),
+        (Value::Dict(x), Value::Dict(y)) => Arc::ptr_eq(x, y),
+        (Value::ByteArray(x), Value::ByteArray(y)) => Arc::ptr_eq(x, y),
+        (Value::Object { fields: x, .. }, Value::Object { fields: y, .. }) => Arc::ptr_eq(x, y),
+        _ => false,
+    }
+}
+
+/// The entry snapshot entry for a `self` field chain, if it was captured.
+fn scalar_at<'a>(e: &simple_parser::ast::Expr, scalars: &'a ReceiverScalars) -> Option<&'a ReceiverScalar> {
+    use simple_parser::ast::Expr;
+    let Expr::FieldAccess { receiver, field } = e else {
+        return None;
+    };
+    let level = match receiver.as_ref() {
+        Expr::FieldAccess { .. } => match scalar_at(receiver, scalars)? {
+            ReceiverScalar::Nested(sub) => sub,
+            ReceiverScalar::Value(_) => return None,
+        },
+        _ => scalars,
+    };
+    level.iter().find(|(name, _)| name == field).map(|(_, s)| s)
+}
+
+/// The current value at a `self` field chain (`self`, `self.a.b`).
+fn receiver_value_at<'a>(e: &simple_parser::ast::Expr, env: &'a Env) -> Option<&'a Value> {
+    use simple_parser::ast::Expr;
+    match e {
+        Expr::Identifier(_) => env.get(METHOD_SELF),
+        Expr::FieldAccess { receiver, field } => match receiver_value_at(receiver, env)? {
+            Value::Object { fields, .. } => fields.get(field.as_str()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Put `old` back at `path` inside `value` (a missing intermediate is left alone).
+fn restore_receiver_path(value: &mut Value, path: &[String], old: Value) {
+    let Some((first, rest)) = path.split_first() else {
+        *value = old;
+        return;
+    };
+    let Value::Object { fields, .. } = value else {
+        return;
+    };
+    let slots = Arc::make_mut(fields);
+    if rest.is_empty() {
+        slots.insert(first.clone(), old);
+    } else if let Some(child) = slots.get_mut(first.as_str()) {
+        restore_receiver_path(child, rest, old);
+    }
 }
 
 /// Non-container fields of a receiver, nested objects recursively.
@@ -1998,11 +2163,29 @@ fn plain_method_self_container_fields(body: &Block) -> Option<Vec<String>> {
 }
 
 /// The receiver a method call publishes to its caller: the callee's final
-/// `self`, with the fields captured by `plain_method_value_receiver` (if any)
-/// restored, so only container writes reach the caller of a plain method.
-pub(crate) fn publish_method_receiver(snapshot: Option<ReceiverScalars>, mut updated_self: Value) -> Value {
-    if let Some(saved) = snapshot {
-        restore_receiver_scalars(&mut updated_self, &saved);
+/// `self`. For a plain method (`plain_method_value_receiver` opened a frame),
+/// every container / nested struct the body replaced is put back (latest
+/// first, so a replaced parent wins over a path replaced inside it), then the
+/// entry scalars are restored over them, so only in-place container writes
+/// reach the caller.
+pub(crate) fn publish_method_receiver(snapshot: Option<ReceiverSnapshot>, mut updated_self: Value) -> Value {
+    if let Some(snapshot) = snapshot {
+        let frame = RECEIVER_REPLACEMENTS.with(|cell| {
+            let mut frames = cell.borrow_mut();
+            if frames.len() <= snapshot.depth {
+                return None;
+            }
+            frames.truncate(snapshot.depth + 1);
+            frames.pop()
+        });
+        if let Some(frame) = frame {
+            // Replaced handles first (a kept struct may carry a scalar the body
+            // wrote before replacing it), then the entry scalars over them.
+            for (path, old) in frame.kept.into_iter().rev() {
+                restore_receiver_path(&mut updated_self, &path, old);
+            }
+            restore_receiver_scalars(&mut updated_self, &frame.scalars);
+        }
     }
     updated_self
 }
