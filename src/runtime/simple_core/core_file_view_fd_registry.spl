@@ -1,0 +1,95 @@
+# Descriptor slots for the file-view ABI. The owning provider supplies an
+# aligned, zeroed registry buffer and holds its descriptor mutex throughout
+# each operation and while using any borrowed descriptor. If registration
+# fails, the caller still owns the descriptor. On take, the caller unlocks
+# the table before closing the returned descriptor.
+
+@unsafe(reason: "read an aligned field in the caller-owned, locked descriptor table", capabilities: [ffi, raw_ptr])
+extern fn spl_load_i64(address: i64, offset: i64) -> i64
+@unsafe(reason: "write an aligned field in the caller-owned, locked descriptor table", capabilities: [ffi, raw_ptr])
+extern fn spl_store_i64(address: i64, offset: i64, value: i64)
+
+val FILE_VIEW_FD_SLOTS = 1024
+val FILE_VIEW_FD_SLOT_BYTES = 16
+val FILE_VIEW_FD_HANDLE_BASE = 0x4656000000000000
+val FILE_VIEW_FD_PAYLOAD_SIZE = 4398046511104
+val FILE_VIEW_FD_MAX_GENERATION = 4294967295
+
+pub val CORE_FILE_VIEW_FD_REGISTRY_BYTES = FILE_VIEW_FD_SLOTS * FILE_VIEW_FD_SLOT_BYTES
+
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_file_view_fd_registry_bytes_v1() -> i64:
+    CORE_FILE_VIEW_FD_REGISTRY_BYTES
+
+fn file_view_fd_next_generation(previous: i64) -> i64:
+    if previous == FILE_VIEW_FD_MAX_GENERATION:
+        return 1
+    previous + 1
+
+fn file_view_fd_handle(slot: i64, generation: i64) -> i64:
+    FILE_VIEW_FD_HANDLE_BASE + generation * FILE_VIEW_FD_SLOTS + slot
+
+fn file_view_fd_payload(handle: i64) -> i64:
+    if handle < FILE_VIEW_FD_HANDLE_BASE or handle >= FILE_VIEW_FD_HANDLE_BASE + FILE_VIEW_FD_PAYLOAD_SIZE:
+        return -1
+    val payload = handle - FILE_VIEW_FD_HANDLE_BASE
+    if payload < FILE_VIEW_FD_SLOTS:
+        return -1
+    payload
+
+@representation_boundary(kind: "layout", reason: "Publish a descriptor and its generation in the locked, aligned table", reviewers: ["astra_fileview_probe"], capabilities: ["ffi", "raw_ptr"])
+@unsafe(reason: "claim a free descriptor slot while the caller holds the registry mutex", capabilities: [ffi, raw_ptr])
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_file_view_fd_register_locked_v1(registry: i64, fd: i32) -> i64:
+    if registry == 0 or fd < 0:
+        return -1
+    unsafe(capabilities: [ffi, raw_ptr]):
+        var slot = 0
+        while slot < FILE_VIEW_FD_SLOTS:
+            val off = slot * FILE_VIEW_FD_SLOT_BYTES
+            if spl_load_i64(registry, off) == 0:
+                val generation = file_view_fd_next_generation(spl_load_i64(registry, off + 8))
+                spl_store_i64(registry, off + 8, generation)
+                spl_store_i64(registry, off, (fd as i64) + 1)
+                return file_view_fd_handle(slot, generation)
+            slot = slot + 1
+    -1
+
+@representation_boundary(kind: "layout", reason: "Validate the occupied slot and generation before borrowing its aligned descriptor record", reviewers: ["astra_fileview_probe"], capabilities: ["ffi", "raw_ptr"])
+@unsafe(reason: "validate a descriptor slot and its generation while the registry is locked", capabilities: [ffi, raw_ptr])
+fn file_view_fd_offset_locked(registry: i64, handle: i64) -> i64:
+    val payload = file_view_fd_payload(handle)
+    if registry == 0 or payload < 0:
+        return -1
+    val off = (payload % FILE_VIEW_FD_SLOTS) * FILE_VIEW_FD_SLOT_BYTES
+    val generation = payload / FILE_VIEW_FD_SLOTS
+    unsafe(capabilities: [ffi, raw_ptr]):
+        if spl_load_i64(registry, off) == 0 or spl_load_i64(registry, off + 8) != generation:
+            return -1
+    off
+
+@representation_boundary(kind: "layout", reason: "Read the descriptor from its locked record without transferring ownership", reviewers: ["astra_fileview_probe"], capabilities: ["ffi", "raw_ptr"])
+@unsafe(reason: "borrow a descriptor for the duration of the caller's registry lock", capabilities: [ffi, raw_ptr])
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_file_view_fd_lookup_locked_v1(registry: i64, handle: i64) -> i32:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val off = file_view_fd_offset_locked(registry, handle)
+        if off < 0:
+            return -1
+        return (spl_load_i64(registry, off) - 1) as i32
+
+@representation_boundary(kind: "layout", reason: "Clear the occupied field under lock and transfer the raw descriptor", reviewers: ["astra_fileview_probe"], capabilities: ["ffi", "raw_ptr"])
+@unsafe(reason: "remove a descriptor slot and transfer close responsibility to the caller", capabilities: [ffi, raw_ptr])
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_file_view_fd_take_locked_v1(registry: i64, handle: i64) -> i32:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val off = file_view_fd_offset_locked(registry, handle)
+        if off < 0:
+            return -1
+        val fd = (spl_load_i64(registry, off) - 1) as i32
+        spl_store_i64(registry, off, 0)
+        return fd

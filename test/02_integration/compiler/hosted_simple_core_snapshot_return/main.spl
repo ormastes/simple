@@ -8,6 +8,14 @@ extern fn snapshot_owner_mark(owner: i64) -> i64
 extern fn rt_simple_core_snapshot_return_array_v1(child: i64, parent: i64, root: i64, rank: i64, scalar: i64, budget: i64) -> i64
 @unsafe(reason: "allocates an array under the fixture invocation owner", capabilities: [ffi])
 extern fn snapshot_owner_array_new(owner: i64, cap: i64, flags: i64) -> i64
+@unsafe(reason: "queries a fixture handle through the invocation array index", capabilities: [ffi])
+extern fn snapshot_array_owner_indexed(value: i64) -> i64
+@unsafe(reason: "allocates ordinary arrays interleaved with invocation arrays", capabilities: [ffi])
+extern fn rt_array_new(capacity: i64) -> i64
+@unsafe(reason: "allocates raw-word fixture lists to keep retired handles for membership checks", capabilities: [ffi])
+extern fn rt_array_new_with_cap_u64(capacity: i64) -> i64
+@unsafe(reason: "explicitly frees a live fixture array before its owner ends", capabilities: [ffi])
+extern fn rt_array_free(array: i64)
 @unsafe(reason: "constructs an exact numeric word in the fixture's owner", capabilities: [ffi])
 extern fn snapshot_owner_box(owner: i64, kind: i64, bits: i64) -> i64
 @unsafe(reason: "validates an array handle without reading retired storage", capabilities: [ffi])
@@ -75,6 +83,8 @@ fn check_nested_return() -> i64:
             return 14
         if snapshot_owner_mark(child) != -1 or snapshot_owner_mark(parent) != 6:
             return 15
+        if snapshot_array_owner_indexed(returned) != parent or snapshot_array_owner_indexed(child_leaf) != parent:
+            return 30
         if array_is_valid(scratch) != 0 or numeric_box_kind(scratch_box) != 0:
             return 16
         if rt_array_get(returned, 0) != child_leaf or rt_array_get(returned, 1) != child_leaf:
@@ -142,9 +152,75 @@ fn check_growth() -> i64:
             return 44
         0
 
+fn check_index_unlink() -> i64:
+    unsafe(capabilities: [ffi]):
+        val parent = rt_simple_core_snapshot_owner_begin_v1()
+        val anchor = snapshot_owner_array_new(parent, 1, 0)
+        val child = rt_simple_core_snapshot_owner_begin_v1()
+        val owned = rt_array_new_with_cap_u64(256)
+        val ordinary = rt_array_new_with_cap_u64(256)
+        var i = 0
+        while i < 256:
+            val borrowed = snapshot_owner_array_new(child, 1, 0)
+            val regular = rt_array_new(1)
+            if borrowed == 0 or regular == 0 or snapshot_array_owner_indexed(borrowed) != child: return 51
+            if rt_array_push(owned, borrowed) != 1 or rt_array_push(ordinary, regular) != 1: return 52
+            i = i + 1
+        i = 0
+        while i < 256:
+            if i % 3 == 0:
+                rt_array_free(rt_array_get(ordinary, i))
+            elif i % 3 == 1:
+                rt_array_free(rt_array_get(owned, i))
+            i = i + 1
+        i = 0
+        while i < 256:
+            val borrowed = rt_array_get(owned, i)
+            val regular = rt_array_get(ordinary, i)
+            val expected_owner = if i % 3 == 1: 0 else: child
+            val expected_regular = if i % 3 == 0: 0 else: 1
+            if snapshot_array_owner_indexed(borrowed) != expected_owner: return 53
+            if snapshot_array_owner_indexed(regular) != 0: return 54
+            if array_is_valid(regular) != expected_regular: return 55
+            i = i + 1
+        val inner = rt_simple_core_snapshot_owner_begin_v1()
+        # The header is indexed before the ledger refuses this non-top owner.
+        if snapshot_owner_array_new(child, 1, 0) != 0: return 56
+        var representative = 0
+        var reused = 0
+        i = 0
+        while i < 96 and reused == 0:
+            representative = snapshot_owner_array_new(inner, 1, 0)
+            if representative == 0 or snapshot_array_owner_indexed(representative) != inner: return 57
+            var j = 1
+            while j < 256 and reused == 0:
+                if representative == rt_array_get(owned, j): reused = 1
+                j = j + 3
+            i = i + 1
+        if rt_simple_core_snapshot_return_array_v1(inner, child, representative, 1, 1, 5) != 1: return 58
+        if snapshot_array_owner_indexed(representative) != child: return 59
+        if rt_simple_core_snapshot_return_array_v1(child, parent, representative, 1, 1, 5) != 1: return 60
+        i = 0
+        while i < 256:
+            val old = rt_array_get(owned, i)
+            val expected = if old == representative: parent else: 0
+            if snapshot_array_owner_indexed(old) != expected: return 61
+            if i % 3 != 0: rt_array_free(rt_array_get(ordinary, i))
+            i = i + 1
+        rt_array_free(owned)
+        rt_array_free(ordinary)
+        if snapshot_array_owner_indexed(anchor) != parent or snapshot_array_owner_indexed(representative) != parent:
+            return 62
+        if rt_simple_core_snapshot_owner_end_v1(parent) != 1 or snapshot_array_owner_indexed(anchor) != 0 or snapshot_array_owner_indexed(representative) != 0:
+            return 63
+        print "indexed array address reuse={reused}"
+        0
+
 fn main() -> i64:
     val nested = check_nested_return()
     if nested != 0: return nested
     val layouts = check_layouts()
     if layouts != 0: return layouts
-    check_growth()
+    val growth = check_growth()
+    if growth != 0: return growth
+    check_index_unlink()

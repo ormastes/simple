@@ -1,0 +1,212 @@
+# Private Linux AArch64 glibc TLS owner. Startup is single-threaded, before
+# fork or any caller. The key, mutex and live registry last for the process.
+# Each thread owns its own growable table of raw words. No tagged payload
+# is dereferenced, retained or freed by this owner.
+@when(os="linux"):
+@when(arch="aarch64"):
+
+extern fn core_runtime_tls_create_process_owned_v1(context_bytes: i64, destructor: fn(*mut u8)) -> i64
+extern fn core_runtime_tls_peek_v1(descriptor: i64) -> i64
+extern fn core_runtime_tls_acquire_v1(descriptor: i64) -> i64
+extern fn core_runtime_tls_take_v1(descriptor: i64) -> i64
+@unsafe(reason: "allocate zeroed process and caller tables", capabilities: [ffi, raw_ptr])
+extern fn calloc(count: u64, size: u64) -> *mut u8
+@unsafe(reason: "release storage owned by the caller or registry", capabilities: [ffi, raw_ptr])
+extern fn free(storage: *mut u8)
+@unsafe(reason: "copy initialized rows into a larger disjoint allocation", capabilities: [ffi, raw_ptr])
+extern fn memcpy(target: *mut u8, source: *const u8, size: u64) -> *mut u8
+@unsafe(reason: "read aligned words in validated owner storage", capabilities: [ffi, raw_ptr])
+extern fn spl_load_i64(address: i64, offset: i64) -> i64
+@unsafe(reason: "update aligned words under exclusive ownership", capabilities: [ffi, raw_ptr])
+extern fn spl_store_i64(address: i64, offset: i64, value: i64)
+@unsafe(reason: "initialize private aligned glibc mutex storage", capabilities: [ffi, raw_ptr])
+extern fn pthread_mutex_init(lock: *mut u8, attr: *const u8) -> i32
+@unsafe(reason: "roll back a mutex before startup publication", capabilities: [ffi, raw_ptr])
+extern fn pthread_mutex_destroy(lock: *mut u8) -> i32
+@unsafe(reason: "serialize the live handle table", capabilities: [ffi, raw_ptr])
+extern fn pthread_mutex_lock(lock: *mut u8) -> i32
+@unsafe(reason: "release the handle table after the complete operation", capabilities: [ffi, raw_ptr])
+extern fn pthread_mutex_unlock(lock: *mut u8) -> i32
+@unsafe(reason: "check process origin before touching inherited locks", capabilities: [ffi, raw_ptr])
+extern fn getpid() -> i32
+@unsafe(reason: "stop inherited use or failure to release the registry", capabilities: [ffi, raw_ptr])
+extern fn _exit(code: i32)
+
+# Root: 48-byte glibc mutex, table (pointer, capacity), used count,
+# one-based free head and serial. A free row contains minus the next head.
+val LOCAL_TABLE = 48
+val LOCAL_USED = 64
+val LOCAL_HEAD = 72
+val LOCAL_SERIAL = 80
+val LOCAL_LIMIT = 1048576
+val LOCAL_NIL = 3
+var local_root: i64 = 0
+var local_key: i64 = 0
+var local_origin: i32 = 0
+
+fn local_ready() -> bool:
+    if local_root == 0: return false
+    unsafe(capabilities: [ffi, raw_ptr]):
+        if getpid() != local_origin:
+            _exit(125)
+            return false
+    true
+
+fn local_destroy(cell: *mut u8):
+    if not local_ready(): return
+    unsafe(capabilities: [ffi, raw_ptr]):
+        free(spl_load_i64(cell as i64, 0) as *mut u8)
+        free(cell)
+
+@representation_boundary(kind: "ffi", reason: "publish one process-owned descriptor after all fallible initialization", reviewers: ["codex"], capabilities: ["ffi", "raw_ptr"])
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_thread_local_start_v1() -> bool:
+    if local_root != 0: return local_ready()
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val origin = getpid()
+        if origin <= 0: return false
+        val root = calloc(1u64, 88u64)
+        if (root as i64) == 0: return false
+        if pthread_mutex_init(root, 0 as *const u8) != 0:
+            free(root)
+            return false
+        val key = core_runtime_tls_create_process_owned_v1(16, local_destroy)
+        if key == 0:
+            if pthread_mutex_destroy(root) != 0: _exit(125)
+            free(root)
+            return false
+        local_origin = origin
+        local_key = key
+        local_root = root as i64
+        true
+
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_thread_local_drain_v1() -> bool:
+    if not local_ready(): return false
+    if core_runtime_tls_peek_v1(local_key) == 0: return true
+    val cell = core_runtime_tls_take_v1(local_key)
+    if cell == 0: return false
+    unsafe(capabilities: [ffi, raw_ptr]):
+        local_destroy(cell as *mut u8)
+    true
+
+fn local_lock() -> bool:
+    if not local_ready(): return false
+    unsafe(capabilities: [ffi, raw_ptr]):
+        if pthread_mutex_lock(local_root as *mut u8) != 0:
+            _exit(125)
+            return false
+    true
+
+fn local_unlock():
+    unsafe(capabilities: [ffi, raw_ptr]):
+        if pthread_mutex_unlock(local_root as *mut u8) != 0: _exit(125)
+
+# Only called under the registry mutex. Both tables have at most 2^20 rows,
+# of either 8 or 24 bytes. No lookup of an absent caller row allocates.
+fn local_row(table: i64, index: i64, stride: i64, grow: bool) -> i64:
+    if index < 0 or index >= LOCAL_LIMIT: return 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val old = spl_load_i64(table, 0)
+        val count = spl_load_i64(table, 8)
+        if index < count: return old + index * stride
+        if not grow: return 0
+        var capacity: i64 = 16
+        while capacity <= index:
+            capacity = capacity * 2
+        val data = calloc(capacity as u64, stride as u64)
+        if (data as i64) == 0: return 0
+        if old != 0:
+            val _ = memcpy(data, old as *const u8, (count * stride) as u64)
+            free(old as *mut u8)
+        spl_store_i64(table, 0, data as i64)
+        spl_store_i64(table, 8, capacity)
+        (data as i64) + index * stride
+
+fn local_new_locked() -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val head = spl_load_i64(local_root, LOCAL_HEAD)
+        val index = if head == 0: spl_load_i64(local_root, LOCAL_USED) else: head - 1
+        val serial = spl_load_i64(local_root, LOCAL_SERIAL)
+        if serial > (9223372036854775807 - index - 1) / LOCAL_LIMIT: return 0
+        val row = local_row(local_root + LOCAL_TABLE, index, 8, true)
+        if row == 0: return 0
+        if head == 0:
+            spl_store_i64(local_root, LOCAL_USED, index + 1)
+        else:
+            spl_store_i64(local_root, LOCAL_HEAD, 0 - spl_load_i64(row, 0))
+        val handle = serial * LOCAL_LIMIT + index + 1
+        spl_store_i64(local_root, LOCAL_SERIAL, serial + 1)
+        spl_store_i64(row, 0, handle)
+        handle
+
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_thread_local_new_v1() -> i64:
+    if not local_lock(): return 0
+    val handle = local_new_locked()
+    local_unlock()
+    handle
+
+fn local_live(handle: i64, index: i64) -> i64:
+    val row = local_row(local_root + LOCAL_TABLE, index, 8, false)
+    if row == 0: return 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        if spl_load_i64(row, 0) != handle: return 0
+    row
+
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_thread_local_free_v1(handle: i64):
+    if not local_lock(): return
+    if handle > 0:
+        val index = (handle - 1) & (LOCAL_LIMIT - 1)
+        val row = local_live(handle, index)
+        if row != 0:
+            unsafe(capabilities: [ffi, raw_ptr]):
+                spl_store_i64(row, 0, 0 - spl_load_i64(local_root, LOCAL_HEAD))
+                spl_store_i64(local_root, LOCAL_HEAD, index + 1)
+    local_unlock()
+
+# Caller rows carry the full generation. Free never touches another thread's
+# allocation. Reuse clears both value lanes before the first store.
+fn local_access_locked(handle: i64, offset: i64, fallback: i64, write: bool, value: i64) -> i64:
+    if handle <= 0: return fallback
+    val index = (handle - 1) & (LOCAL_LIMIT - 1)
+    if local_live(handle, index) == 0: return fallback
+    val cell = if write: core_runtime_tls_acquire_v1(local_key) else: core_runtime_tls_peek_v1(local_key)
+    if cell == 0: return fallback
+    val row = local_row(cell, index, 24, write)
+    if row == 0: return fallback
+    unsafe(capabilities: [ffi, raw_ptr]):
+        if spl_load_i64(row, 0) != handle:
+            if not write: return fallback
+            spl_store_i64(row, 8, 0)
+            spl_store_i64(row, 16, LOCAL_NIL)
+            spl_store_i64(row, 0, handle)
+        if write: spl_store_i64(row, offset, value)
+        spl_load_i64(row, offset)
+
+fn local_access(handle: i64, tagged: bool, write: bool, value: i64) -> i64:
+    val fallback = if tagged: LOCAL_NIL else: 0
+    if not local_lock(): return fallback
+    val offset = if tagged: 16 else: 8
+    val result = local_access_locked(handle, offset, fallback, write, value)
+    local_unlock()
+    result
+
+pub fn core_thread_local_get_i64_v1(handle: i64) -> i64:
+    local_access(handle, false, false, 0)
+
+pub fn core_thread_local_set_i64_v1(handle: i64, value: i64):
+    val _ = local_access(handle, false, true, value)
+
+pub fn core_thread_local_get_v1(handle: i64) -> i64:
+    local_access(handle, true, false, 0)
+
+pub fn core_thread_local_set_v1(handle: i64, value: i64):
+    val _ = local_access(handle, true, true, value)
+@end
+@end

@@ -15,7 +15,7 @@ use compiler.frontend.parser_types.{ParserFunction, Param, ParserTypeParam}
 use compiler.frontend.parser_types_expr.{Type, parser_type_kind_named_name, parser_type_kind_is_optional}
 use compiler.common.diagnostics.span.{Span}
 use compiler.common.dependency.visibility.{Visibility}
-use compiler.hir.hir_types.{SymbolId}
+use compiler.hir.hir_types.{HirType, HirTypeKind, SymbolId, SymbolKind}
 use compiler.hir.hir_definitions.{HirExpr, HirExprKind, HirCallArg}
 use compiler.hir.hir_lowering.module_surface_types.{cooperative_tile_literal_defaults_separator_v1, ModuleSurfaceCallable, ModuleSurfaceParam}
 use compiler.hir.hir_lowering.types.HirLowering
@@ -154,9 +154,9 @@ impl HirLowering:
             case HirExprKind.NamedVar(sym, _): symbol_id = sym.id
             case HirExprKind.Var(sym): symbol_id = sym.id
             case _: return
-        self.check_call_arity_by_symbol_id(symbol_id, args, span)
+        self.check_call_arity_by_symbol_id(symbol_id, args, span, false)
 
-    me check_call_arity_by_symbol_id(symbol_id: i64, args: [HirCallArg], span: Span):
+    me check_call_arity_by_symbol_id(symbol_id: i64, args: [HirCallArg], span: Span, has_bound_receiver: bool = false):
         if symbol_id < 0:
             return
         var row_index = -1
@@ -213,10 +213,30 @@ impl HirLowering:
                         break
                     next_param = next_param + 1
                 source_index = source_index + 1
+        # A resolved instance method signature can include the leading
+        # receiver, which the arity row omits. Keep the bound user-argument
+        # index in row coordinates and offset only the type lookup.
+        var signature_params: [HirType] = []
+        if val signature = self.symbols.get_symbol_type_raw(symbol_id):
+            match signature.kind:
+                case HirTypeKind.Function(params, _, _):
+                    signature_params = params
+                case _: ()
+        if signature_params.len() == 0:
+            if val callable_sym = self.symbols.get_symbol_raw(symbol_id):
+                if val declared_params = callable_sym.declared_param_types_v1:
+                    signature_params = declared_params
+        var param_offset = 0
+        if has_bound_receiver and signature_params.len() == total + 1:
+            if val callable = self.symbols.get_symbol_raw(symbol_id):
+                if callable.kind == SymbolKind.Method:
+                    param_offset = 1
+        val has_exact_slots = signature_params.len() == total + param_offset
+        val validates_presence = self.unsafe_block_depth == 0
         # Safe code never passes a literal `None` to a parameter that is not
         # declared `T?` (nil only inside unsafe; the empty value is an Option).
         # Same binding walk as above; `!`-marked specs are the non-Option slots.
-        if self.unsafe_block_depth == 0:
+        if validates_presence or has_exact_slots:
             var bind_param = 0
             var arg_pos = 0
             for raw_arg in args:
@@ -235,9 +255,11 @@ impl HirLowering:
                     if bind_param < total:
                         bound = bind_param
                     bind_param = bind_param + 1
-                if bound >= 0 and param_specs[bound].ends_with("!") and hir_arg_is_none_literal(arg.value):
+                if bound >= 0 and validates_presence and param_specs[bound].ends_with("!") and hir_arg_is_none_literal(arg.value):
                     self.error("function '{fn_name}': argument {arg_pos + 1} passes None to parameter {call_arity_spec_name(param_specs[bound])}, which is not declared optional (`T?`); nil/None only inside unsafe", span)
                     return
+                if bound >= 0 and has_exact_slots and misbind == "":
+                    self.validate_contextual_integer_slot(arg.value, signature_params[bound + param_offset])
                 arg_pos = arg_pos + 1
         var missing: [text] = []
         var positional_left = if has_named: positional else: 0

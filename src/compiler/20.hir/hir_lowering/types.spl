@@ -768,6 +768,10 @@ class HirLowering:
     undeclared_import_origins: [text] = []
     # Available only while registering and lowering a trait's methods.
     current_trait_assoc_names: [text] = []
+    # Written destination for an ordinary function's explicit returns.
+    contextual_integer_return_type: HirType? = None
+    # A directly annotated lambda consumes this before lowering its body.
+    staged_lambda_integer_return_type: HirType? = None
 
 struct HirDeclaredPatternEnumSlots:
     # Declaration-only metadata: no field symbols/default expressions.
@@ -799,6 +803,8 @@ enum LoweringErrorKind:
     Recovered
 
 fn lowering_error_kind_for_message(message: text) -> LoweringErrorKind:
+    if message.starts_with("E1003: literal "):
+        return LoweringErrorKind.TypeMismatch
     if message.starts_with("unresolved name:") or message.starts_with("unresolved type:"):
         return LoweringErrorKind.UnresolvedName
     LoweringErrorKind.Other
@@ -1116,6 +1122,94 @@ impl HirLowering:
     me ambient_bootstrap_enabled() -> bool:
         self.allow_ambient_bootstrap_policy and
             (hir_type_env_get("SIMPLE_BOOTSTRAP") ?? "") == "1"
+
+    fn admits_contextual_integer_slot(declared: HirType) -> bool:
+        match declared.kind:
+            case HirTypeKind.Int(bits, _): bits > 0 and bits < 64
+            case HirTypeKind.Optional(inner): self.admits_contextual_integer_slot(inner)
+            case HirTypeKind.Array(inner, _) | HirTypeKind.Slice(inner): self.admits_contextual_integer_slot(inner)
+            case _: false
+
+    me validate_contextual_integer_tail(block: HirBlock, declared: HirType):
+        if block.has:
+            self.validate_contextual_integer_slot(block.value, declared)
+
+    me validate_contextual_integer_return(value: HirExpr):
+        if val declared = self.contextual_integer_return_type:
+            self.validate_contextual_integer_slot(value, declared)
+
+    me lower_hir_contextual_integer_initializer(value: Expr, declared: HirType) -> HirExpr:
+        match value.kind:
+            case ExprKind.Lambda(lambda_params, _):
+                val literal_params: [LambdaParam] = lambda_params
+                match declared.kind:
+                    case HirTypeKind.Function(params, result_type, _):
+                        if literal_params.len() == params.len() and self.admits_contextual_integer_slot(result_type):
+                            val saved = self.staged_lambda_integer_return_type
+                            self.staged_lambda_integer_return_type = Some(result_type)
+                            val lowered = self.lower_hir_expr(value)
+                            self.staged_lambda_integer_return_type = saved
+                            return lowered
+                    case _: ()
+            case _: ()
+        val lowered = self.lower_hir_expr(value)
+        self.validate_contextual_integer_slot(lowered, declared)
+        lowered
+
+    # The destination has already been resolved from a written declaration.
+    # Do not infer a width from the literal or evaluate the expression.
+    me validate_contextual_integer_slot(value: HirExpr, declared: HirType):
+        if not self.admits_contextual_integer_slot(declared):
+            return
+        match value.kind:
+            case HirExprKind.If(_, then_, else_):
+                self.validate_contextual_integer_tail(then_, declared)
+                if val tail = else_:
+                    self.validate_contextual_integer_tail(tail, declared)
+                return
+            case HirExprKind.IfChain(arms, else_):
+                for arm in arms:
+                    self.validate_contextual_integer_tail(arm.then_, declared)
+                if val tail = else_:
+                    self.validate_contextual_integer_tail(tail, declared)
+                return
+            case HirExprKind.MatchCase(_, arms):
+                for arm in arms:
+                    self.validate_contextual_integer_tail(arm.body, declared)
+                return
+            case HirExprKind.Block(block):
+                self.validate_contextual_integer_tail(block, declared)
+                return
+            case _: ()
+        match declared.kind:
+            case HirTypeKind.Optional(inner):
+                match value.kind:
+                    case HirExprKind.Call(callee, args, _):
+                        if args.len() == 1:
+                            val is_some = match callee.kind:
+                                case HirExprKind.NamedVar(_, cname): cname == "Some"
+                                case HirExprKind.Var(csym):
+                                    if val cinfo = self.symbols.get_symbol_raw(csym.id): cinfo.name == "Some" else: false
+                                case _: false
+                            if is_some:
+                                self.validate_contextual_integer_slot(args[0].value, inner)
+                                return
+                    case _: ()
+                self.validate_contextual_integer_slot(value, inner)
+            case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
+                match value.kind:
+                    case HirExprKind.ArrayLit(elements, _):
+                        for item in elements:
+                            self.validate_contextual_integer_slot(item, element)
+                    case HirExprKind.ArrayRepeat(item, _, _):
+                        self.validate_contextual_integer_slot(item, element)
+                    case _: ()
+            case HirTypeKind.Int(bits, signed):
+                if val literal = hir_contextual_integer_literal_value(value.kind):
+                    if not hir_contextual_integer_fits(literal, bits, signed):
+                        val prefix = if signed: "i" else: "u"
+                        self.error("E1003: literal {literal} is out of range for {prefix}{bits}", value.span)
+            case _: ()
 
     me error(message: text, span: Span):
         if span.line > 0:

@@ -1,4 +1,4 @@
-# Private single-thread invocation owners for temporary snapshot restores.
+# Caller-local invocation owners for temporary snapshot restores.
 # Nested invocations close in stack order independently of transient scopes.
 
 @unsafe(reason: "allocates an invocation record and returns zero on failure", capabilities: [ffi, raw_ptr])
@@ -13,8 +13,11 @@ extern fn spl_load_i64(ptr: i64, byte_offset: i64) -> i64
 extern fn spl_store_i64(ptr: i64, byte_offset: i64, value: i64)
 @unsafe(reason: "neutralizes a stale transient row for a newly owned raw address", capabilities: [ffi, raw_ptr])
 extern fn snapshot_note_disjoint(ptr: i64, kind: i64) -> i64
-@unsafe(reason: "publishes transitions between empty and nonempty invocation stacks", capabilities: [ffi])
-extern fn snapshot_set_invocation_active(active: bool)
+extern fn core_memory_snapshot_context_v1(create: bool) -> i64
+extern fn core_memory_snapshot_current_owner_v1(state: i64) -> i64
+extern fn core_memory_snapshot_depth_v1(state: i64) -> i64
+extern fn core_memory_snapshot_set_owner_v1(state: i64, owner: i64, depth: i64)
+extern fn core_memory_snapshot_next_id_v1(state: i64) -> i64
 @unsafe(reason: "releases a registered array only when the owner identity matches", capabilities: [ffi])
 extern fn snapshot_owner_array_reclaim(owner: i64, value: i64)
 @unsafe(reason: "releases a registered numeric box only when the owner identity matches", capabilities: [ffi])
@@ -34,9 +37,6 @@ const OWNER_CAP: i64 = 32
 const OWNER_MAX_DEPTH: i64 = 4096
 const OWNER_MAX_ITEMS: i64 = 16777216
 
-var snapshot_active_owner: i64 = 0
-var snapshot_next_owner_id: i64 = 1
-var snapshot_owner_depth: i64 = 0
 
 @always_inline
 fn owner_read(ptr: i64, offset: i64) -> i64:
@@ -48,8 +48,8 @@ fn owner_write(ptr: i64, offset: i64, value: i64):
     unsafe(capabilities: [ffi, raw_ptr]):
         spl_store_i64(ptr, offset, value)
 
-fn owner_matches(id: i64) -> bool:
-    id > 0 and snapshot_active_owner != 0 and owner_read(snapshot_active_owner, OWNER_ID) == id
+fn owner_matches(owner: i64, id: i64) -> bool:
+    id > 0 and owner != 0 and owner_read(owner, OWNER_ID) == id
 
 fn owner_reserve(owner: i64, count: i64) -> i64:
     if count > OWNER_MAX_ITEMS: return 0
@@ -70,27 +70,29 @@ fn owner_reserve(owner: i64, count: i64) -> i64:
 # reason: internal invocation ABI returns a scalar identity token
 @allow(primitive_api)
 pub fn rt_simple_core_snapshot_owner_begin_v1() -> i64:
-    val id = snapshot_next_owner_id
-    if id == 0 or snapshot_owner_depth >= OWNER_MAX_DEPTH: return 0
+    val state = core_memory_snapshot_context_v1(true)
+    if state == 0: return 0
+    val depth = core_memory_snapshot_depth_v1(state)
+    if depth >= OWNER_MAX_DEPTH: return 0
     var owner = 0
     unsafe(capabilities: [ffi, raw_ptr]):
         owner = calloc(1, 40)
     if owner == 0: return 0
-    snapshot_next_owner_id = if id == 9223372036854775807: 0 else: id + 1
-    owner_write(owner, OWNER_PARENT, snapshot_active_owner)
+    val id = core_memory_snapshot_next_id_v1(state)
+    if id == 0:
+        unsafe(capabilities: [ffi, raw_ptr]): free(owner)
+        return 0
+    owner_write(owner, OWNER_PARENT, core_memory_snapshot_current_owner_v1(state))
     owner_write(owner, OWNER_ID, id)
-    snapshot_active_owner = owner
-    snapshot_owner_depth = snapshot_owner_depth + 1
-    if snapshot_owner_depth == 1:
-        unsafe(capabilities: [ffi]):
-            snapshot_set_invocation_active(true)
+    core_memory_snapshot_set_owner_v1(state, owner, depth + 1)
     id
 
 # reason: allocator handoff supplies a tagged handle and its known object kind
 @allow(primitive_api)
 pub fn snapshot_owner_record(id: i64, value: i64, kind: i64) -> i64:
-    if not owner_matches(id) or (value & 7) != 1: return 0
-    val owner = snapshot_active_owner
+    val state = core_memory_snapshot_context_v1(false)
+    val owner = core_memory_snapshot_current_owner_v1(state)
+    if not owner_matches(owner, id) or (value & 7) != 1: return 0
     val len = owner_read(owner, OWNER_LENGTH)
     if len >= OWNER_MAX_ITEMS: return 0
     unsafe(capabilities: [ffi, raw_ptr]):
@@ -105,12 +107,12 @@ pub fn snapshot_owner_record(id: i64, value: i64, kind: i64) -> i64:
 # reason: internal codec saves a scalar ledger position before restoring
 @allow(primitive_api)
 pub fn snapshot_owner_mark(id: i64) -> i64:
-    if not owner_matches(id): return -1
-    owner_read(snapshot_active_owner, OWNER_LENGTH)
+    val owner = core_memory_snapshot_current_owner_v1(core_memory_snapshot_context_v1(false))
+    if not owner_matches(owner, id): return -1
+    owner_read(owner, OWNER_LENGTH)
 
-fn owner_rewind(id: i64, mark: i64, moved: i64, cap: i64) -> i64:
-    if not owner_matches(id) or mark < 0: return 0
-    val owner = snapshot_active_owner
+fn owner_rewind(owner: i64, id: i64, mark: i64, moved: i64, cap: i64) -> i64:
+    if not owner_matches(owner, id) or mark < 0: return 0
     var len = owner_read(owner, OWNER_LENGTH)
     if mark > len: return 0
     val items = owner_read(owner, OWNER_ITEMS)
@@ -134,16 +136,14 @@ fn owner_rewind(id: i64, mark: i64, moved: i64, cap: i64) -> i64:
 # reason: internal codec rolls back allocations after a validated position
 @allow(primitive_api)
 pub fn snapshot_owner_rewind(id: i64, mark: i64) -> i64:
-    owner_rewind(id, mark, 0, 0)
+    val owner = core_memory_snapshot_current_owner_v1(core_memory_snapshot_context_v1(false))
+    owner_rewind(owner, id, mark, 0, 0)
 
-fn owner_end(id: i64, moved: i64, cap: i64) -> i64:
-    if owner_rewind(id, 0, moved, cap) == 0: return 0
-    val owner = snapshot_active_owner
-    snapshot_active_owner = owner_read(owner, OWNER_PARENT)
-    snapshot_owner_depth = snapshot_owner_depth - 1
-    if snapshot_owner_depth == 0:
-        unsafe(capabilities: [ffi]):
-            snapshot_set_invocation_active(false)
+fn owner_end(state: i64, id: i64, moved: i64, cap: i64) -> i64:
+    val owner = core_memory_snapshot_current_owner_v1(state)
+    if owner_rewind(owner, id, 0, moved, cap) == 0: return 0
+    val depth = core_memory_snapshot_depth_v1(state)
+    core_memory_snapshot_set_owner_v1(state, owner_read(owner, OWNER_PARENT), depth - 1)
     val items = owner_read(owner, OWNER_ITEMS)
     unsafe(capabilities: [ffi, raw_ptr]):
         if items != 0: free(items)
@@ -153,13 +153,14 @@ fn owner_end(id: i64, moved: i64, cap: i64) -> i64:
 # reason: internal invocation ABI closes the matching active identity
 @allow(primitive_api)
 pub fn rt_simple_core_snapshot_owner_end_v1(id: i64) -> i64:
-    owner_end(id, 0, 0)
+    owner_end(core_memory_snapshot_context_v1(false), id, 0, 0)
 
 # reason: internal transfer ABI checks the two active invocation identities
 @allow(primitive_api)
 pub fn snapshot_owner_parent_matches(child: i64, parent: i64) -> bool:
-    if parent <= 0 or not owner_matches(child): return false
-    val active_parent = owner_read(snapshot_active_owner, OWNER_PARENT)
+    val owner = core_memory_snapshot_current_owner_v1(core_memory_snapshot_context_v1(false))
+    if parent <= 0 or not owner_matches(owner, child): return false
+    val active_parent = owner_read(owner, OWNER_PARENT)
     active_parent != 0 and owner_read(active_parent, OWNER_ID) == parent
 
 # Caller supplies a completed, bounded transfer plan. Reserve the parent's
@@ -170,7 +171,9 @@ pub fn snapshot_owner_parent_matches(child: i64, parent: i64) -> bool:
 pub fn snapshot_owner_return_plan(child: i64, parent: i64, rows: i64, cap: i64, len: i64, moves: i64) -> i64:
     if not snapshot_owner_parent_matches(child, parent): return 0
     if rows == 0 or moves < 0 or moves > len or len <= 0 or len > cap: return 0
-    val parent_ptr = owner_read(snapshot_active_owner, OWNER_PARENT)
+    val state = core_memory_snapshot_context_v1(false)
+    val owner = core_memory_snapshot_current_owner_v1(state)
+    val parent_ptr = owner_read(owner, OWNER_PARENT)
     var count = owner_read(parent_ptr, OWNER_LENGTH)
     if moves > OWNER_MAX_ITEMS - count: return 0
     if moves > 0:
@@ -192,4 +195,15 @@ pub fn snapshot_owner_return_plan(child: i64, parent: i64, rows: i64, cap: i64, 
                 count = count + 1
             i = i + 1
         owner_write(parent_ptr, OWNER_LENGTH, count)
-    owner_end(child, rows, cap)
+    owner_end(state, child, rows, cap)
+
+
+# Called with a detached, caller-owned context. Avoid looking up pthread TLS:
+# glibc has already cleared the slot on worker exit, as has an explicit drain.
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn snapshot_owner_dispose_context_v1(state: i64):
+    var owner = core_memory_snapshot_current_owner_v1(state)
+    while owner != 0:
+        if owner_end(state, owner_read(owner, OWNER_ID), 0, 0) == 0: return
+        owner = core_memory_snapshot_current_owner_v1(state)

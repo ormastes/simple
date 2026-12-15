@@ -1045,8 +1045,32 @@ impl HirLowering:
             var trait_method_readiness: Dict<text, [text]> = {}
             var trait_method_params: Dict<text, [text]> = {}
             var trait_schema_ok = true
+            var imp_assoc_names: [text] = []
+            for raw_imp_at in trait_template.assoc_types:
+                val imp_at: AssocTypeDecl = raw_imp_at
+                imp_assoc_names.push(imp_at.name)
             for raw_tm in trait_template.methods:
                 val tm: ModuleSurfaceCallable = raw_tm
+                val tm_symbol_name = self.symbols.method_symbol_name(imported_trait, tm.name)
+                if not self.symbols.lookup_or_invalid(tm_symbol_name).is_valid():
+                    val tm_kind = if tm.is_static: SymbolKind.Function else: SymbolKind.Method
+                    self.materialize_imported_callable_type_dependencies_with_owner(
+                        imported_mod, imported_mod.preferred_registry_name,
+                        tm, import_span, materialize_enum, trait_template.type_params)
+                    val saved_imp_trait_assoc_names = self.current_trait_assoc_names
+                    val saved_imp_trait_self = self.current_method_self_type
+                    self.current_trait_assoc_names = imp_assoc_names
+                    self.current_method_self_type = Some(HirType(kind: HirTypeKind.Named(imported_trait, []), span: import_span))
+                    val tm_type = self.declared_imported_owner_callable_type(
+                        tm, imported_mod.module_name, imported_trait, trait_template.type_params)
+                    val tm_sym = self.symbols.define(tm_symbol_name, tm_kind, tm_type, import_span, Visibility.Public, false, Some(imported_mod.module_name))
+                    self.record_surface_call_arity_row(tm_sym.id, tm, not tm.is_static)
+                    if not tm_type.? and trait_template.type_params.len() == 0:
+                        val tm_declared_params = self.declared_imported_param_types_v1(
+                            tm, imported_mod.module_name, Some(imported_trait))
+                        self.symbols.mark_declared_callable_params_v1(tm_sym, tm_declared_params)
+                    self.current_method_self_type = saved_imp_trait_self
+                    self.current_trait_assoc_names = saved_imp_trait_assoc_names
                 if not tm.schema_facts_present:
                     trait_schema_ok = false
                 if tm.requires_ready_fields.len() > 0:

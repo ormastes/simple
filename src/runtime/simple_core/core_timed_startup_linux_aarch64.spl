@@ -1,0 +1,26 @@
+# Private admission for the timed foreground runner. The hosted owner
+# must initialize the ordinary allocation and environment lifecycle first.
+@when(os="linux"):
+@when(arch="aarch64"):
+
+extern fn core_runtime_allocation_generation_ready_v1() -> bool
+extern fn core_timed_metrics_prepare_v1() -> bool
+extern fn core_timed_metrics_publish_v1() -> bool
+@unsafe(reason: "start the timed collection pool on the original process startup thread", capabilities: [ffi, raw_ptr])
+extern fn core_timed_late_slots_start_v1(capacity: i64) -> bool
+
+# Call only in the original process's single-threaded startup, before
+# admitting foreground calls. A failed collector setup never publishes
+# metrics readiness. The prepared metrics key is available for retry.
+@unsafe(reason: "establish timed capture prerequisites before publishing metrics readiness", capabilities: [ffi, raw_ptr])
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_capture_startup_v1(capacity: i64) -> bool:
+    if capacity <= 0 or not core_runtime_allocation_generation_ready_v1(): return false
+    if not core_timed_metrics_prepare_v1(): return false
+    val slots_ready = unsafe(capabilities: [ffi, raw_ptr]): core_timed_late_slots_start_v1(capacity)
+    if not slots_ready: return false
+    core_timed_metrics_publish_v1()
+
+@end
+@end

@@ -34,6 +34,22 @@ extern fn rt_simple_core_transient_note(ptr: i64, kind: i64) -> i64
 extern fn snapshot_owner_record(id: i64, value: i64, kind: i64) -> i64
 @unsafe(reason: "raw borrowed byte span to owned tagged-string ABI", capabilities: [ffi, raw_ptr])
 extern fn rt_string_new(bytes: i64, len: i64) -> i64
+@unsafe(reason: "preserve the IEEE-754 payload when reading a packed float slot", capabilities: [ffi])
+extern fn spl_bits_to_f64(bits: i64) -> f64
+@unsafe(reason: "preserve the IEEE-754 payload when writing a packed float slot", capabilities: [ffi])
+extern fn spl_f64_to_bits(value: f64) -> i64
+@unsafe(reason: "allocate a registered runtime float for a tagged array slot", capabilities: [ffi])
+extern fn rt_value_float(value: f64) -> i64
+@unsafe(reason: "decode a tagged float with its numeric runtime owner", capabilities: [ffi])
+extern fn rt_value_as_float(value: i64) -> f64
+
+@unsafe(reason: "test registered float ownership before decoding a generic store", capabilities: [ffi])
+extern fn float_is_valid(value: i64) -> i64
+@unsafe(reason: "write the packed-float type diagnostic", capabilities: [ffi])
+extern fn rt_typed_f64_store_type_trap()
+
+@unsafe(reason: "box a raw packed integer word for a tagged result", capabilities: [ffi])
+extern fn rt_value_int_wide(value: i64) -> i64
 @unsafe(reason: "numeric owner membership query before wide integer projection; contract: 1 means the value is a valid signed integer, 0 means otherwise", capabilities: [ffi])
 extern fn signed_integer_is_valid(value: i64) -> i64
 @unsafe(reason: "numeric owner signed integer projection including registered wide boxes; contract: total unbox of a numeric runtime value", capabilities: [ffi])
@@ -44,6 +60,31 @@ extern fn scope_read_numeric_bound_v1() -> i64
 extern fn scope_read_string_bound_v1() -> i64
 @unsafe(reason: "registry-validated borrowed text byte or length projection; contract: bounded scoped read with explicit fuel", capabilities: [ffi])
 extern fn scope_read_string_scalar_v1(value: i64, index: i64, fuel: i64) -> i64
+
+@when(os="linux"):
+@when(arch="aarch64"):
+@unsafe(reason: "query process-lifetime mutex publication before entering the registry", capabilities: [ffi])
+extern fn core_runtime_metadata_lock_ready_v1() -> bool
+@unsafe(reason: "acquire the array registry mutex in the initialized process owner", capabilities: [ffi])
+extern fn core_runtime_metadata_lock_v1(slot: i64) -> bool
+@unsafe(reason: "release the array registry mutex acquired on this thread", capabilities: [ffi, raw_ptr])
+extern fn core_runtime_metadata_unlock_v1(slot: i64) -> bool
+@unsafe(reason: "observe generation publication after all required startup owners are initialized", capabilities: [ffi])
+extern fn core_runtime_allocation_generation_ready_v1() -> bool
+@unsafe(reason: "register the fresh private header before publishing it in the array registry", capabilities: [ffi, raw_ptr])
+extern fn core_runtime_allocation_generation_register_v1(address: i64) -> i64
+@unsafe(reason: "sample the current allocation identity without acquiring ownership", capabilities: [ffi, raw_ptr])
+extern fn core_runtime_allocation_generation_live_v1(address: i64) -> i64
+@unsafe(reason: "claim only the exact observed array identity before unlinking", capabilities: [ffi, raw_ptr])
+extern fn core_runtime_allocation_generation_claim_v1(address: i64, expected: i64) -> i64
+@unsafe(reason: "restore the exact claim if the header remained linked", capabilities: [ffi, raw_ptr])
+extern fn core_runtime_allocation_generation_cancel_v1(address: i64, claimed: i64) -> bool
+@unsafe(reason: "retire the exact claim after releasing both items and header", capabilities: [ffi, raw_ptr])
+extern fn core_runtime_allocation_generation_finish_v1(address: i64, claimed: i64) -> bool
+@unsafe(reason: "stop without running cleanup if registry lock ownership is lost", capabilities: [ffi])
+extern fn _exit(code: i32)
+@end
+@end
 
 @always_inline
 fn _sffi_core_array_transient_note(ptr: i64, kind: i64) -> i64:
@@ -113,6 +154,31 @@ fn _sffi_core_array_rt_string_new(bytes: i64, len: i64) -> i64:
 # Registry links live in the private fifth word of each pure-Simple array.
 var array_registry_head: i64 = 0
 
+# The initial thread publishes the metadata owner before workers or fork.
+# Pre-start use and targets without this owner remain single-threaded.
+# A failed lock operation on an active owner must never allow unlocked access.
+fn array_registry_enter() -> bool:
+    @when(os="linux"):
+    @when(arch="aarch64"):
+    unsafe(capabilities: [ffi]):
+        if core_runtime_metadata_lock_ready_v1():
+            if not core_runtime_metadata_lock_v1(1):
+                _exit(127)
+            return true
+    @end
+    @end
+    false
+
+fn array_registry_leave(locked: bool):
+    if not locked: return
+    @when(os="linux"):
+    @when(arch="aarch64"):
+    unsafe(capabilities: [ffi, raw_ptr]):
+        if not core_runtime_metadata_unlock_v1(1):
+            _exit(127)
+    @end
+    @end
+
 # Dict membership registry, mirroring runtime_native.c's "RtCoreDict
 # membership, mirroring the string/float registries" design: registry links
 # live in the previously unused fourth word (@24) of each dict header, so a
@@ -144,46 +210,250 @@ pub fn array_cap(array: i64) -> i64:
 pub fn array_flags(array: i64) -> i64:
     return _sffi_core_array_load_u8(array_ptr(array), 1)
 
-pub fn array_is_valid(array: i64) -> i64:
-    if array < 4096:
-        return 0
-    val ptr = array_ptr(array)
-    if (ptr & 7) > 0:
-        return 0
-    var current = array_registry_head
-    while current > 0 and current != ptr:
-        current = _sffi_core_array_load_i64(current, 32)
-    if current < 1:
-        return 0
+# Match rt_core_array_capacity_limit. Only packed bytes use a one-byte slot.
+const ARRAY_SLOT_LIMIT: i64 = 100000000
+const PACKED_BYTE_LIMIT: i64 = 1073741824
+
+@always_inline
+fn array_capacity_limit(flags: i64) -> i64:
+    if (flags & 8) != 0: return PACKED_BYTE_LIMIT
+    ARRAY_SLOT_LIMIT
+
+# -1 means absent. Zero denotes the head, which has no predecessor.
+# Indexed invocation headers cache their predecessor at byte 48 under the
+# array registry mutex, so unlinking skips walking ordinary head churn.
+var snapshot_array_index: i64 = 0
+var snapshot_array_index_cap: i64 = 0
+var snapshot_array_index_len: i64 = 0
+
+@always_inline
+fn snapshot_array_hash(ptr: i64) -> i64:
+    (ptr >> 3) ^ (ptr >> 17) ^ (ptr >> 31)
+
+fn snapshot_array_slot(items: i64, cap: i64, ptr: i64) -> i64:
+    val mask = cap - 1
+    var slot = snapshot_array_hash(ptr) & mask
+    var probes = 0
+    while probes < cap:
+        val stored = _sffi_core_array_load_i64(items, slot * 8)
+        if stored == 0 or stored == ptr:
+            return slot
+        slot = (slot + 1) & mask
+        probes = probes + 1
+    -1
+
+fn snapshot_array_find_locked(ptr: i64) -> i64:
+    if snapshot_array_index == 0 or ptr < 4096 or (ptr & 7) != 0: return -1
+    val slot = snapshot_array_slot(snapshot_array_index, snapshot_array_index_cap, ptr)
+    if slot < 0 or _sffi_core_array_load_i64(snapshot_array_index, slot * 8) != ptr:
+        return -1
+    slot
+
+fn snapshot_array_index_grow_locked() -> bool:
+    val old = snapshot_array_index
+    val cap = snapshot_array_index_cap
+    if cap >= 33554432: return false
+    val next_cap = if cap == 0: 16 else: cap * 2
+    val items = _sffi_core_array_calloc(next_cap, 8)
+    if items == 0: return false
+    var i = 0
+    while i < cap:
+        val ptr = _sffi_core_array_load_i64(old, i * 8)
+        if ptr != 0:
+            val slot = snapshot_array_slot(items, next_cap, ptr)
+            if slot < 0:
+                _sffi_core_array_free(items)
+                return false
+            _sffi_core_array_store_i64(items, slot * 8, ptr)
+        i = i + 1
+    snapshot_array_index = items
+    snapshot_array_index_cap = next_cap
+    if old != 0: _sffi_core_array_free(old)
+    true
+
+# The newly allocated head has a zeroed predecessor.
+fn snapshot_array_index_insert_locked(ptr: i64) -> bool:
+    if snapshot_array_index_len >= snapshot_array_index_cap / 2 and not snapshot_array_index_grow_locked():
+        return false
+    val items = snapshot_array_index
+    val slot = snapshot_array_slot(items, snapshot_array_index_cap, ptr)
+    if slot < 0 or _sffi_core_array_load_i64(items, slot * 8) != 0:
+        return false
+    _sffi_core_array_store_i64(items, slot * 8, ptr)
+    snapshot_array_index_len = snapshot_array_index_len + 1
+    true
+
+fn snapshot_array_index_erase_locked(slot: i64):
+    val items = snapshot_array_index
+    if snapshot_array_index_len == 1:
+        snapshot_array_index = 0
+        snapshot_array_index_cap = 0
+        snapshot_array_index_len = 0
+        _sffi_core_array_free(items)
+        return
+    val mask = snapshot_array_index_cap - 1
+    var hole = slot
+    var scan = (slot + 1) & mask
+    var ptr = _sffi_core_array_load_i64(items, scan * 8)
+    # Shift only entries whose probe chains pass through the hole.
+    while ptr != 0:
+        val home = snapshot_array_hash(ptr) & mask
+        if ((hole - home) & mask) < ((scan - home) & mask):
+            _sffi_core_array_store_i64(items, hole * 8, ptr)
+            hole = scan
+        scan = (scan + 1) & mask
+        ptr = _sffi_core_array_load_i64(items, scan * 8)
+    _sffi_core_array_store_i64(items, hole * 8, 0)
+    snapshot_array_index_len = snapshot_array_index_len - 1
+
+@always_inline
+fn snapshot_array_set_previous_locked(current: i64, previous: i64):
+    if current == 0 or _sffi_core_array_load_u8(current, 2) != 1: return
+    _sffi_core_array_store_i64(current, 48, previous)
+
+@always_inline
+fn array_header_bounds_valid_locked(ptr: i64) -> bool:
     if _sffi_core_array_load_u8(ptr, 0) != 2:
-        return 0
+        return false
     val len = _sffi_core_array_load_i64(ptr, 8)
     val cap = _sffi_core_array_load_i64(ptr, 16)
-    if len < 0 or cap < 0:
-        return 0
-    if len > cap:
-        return 0
-    if cap > 100000000:
-        return 0
-    return 1
+    if len < 0 or cap < 0 or len > cap:
+        return false
+    if cap > ARRAY_SLOT_LIMIT:
+        if cap > array_capacity_limit(_sffi_core_array_load_u8(ptr, 1)):
+            return false
+    true
 
-pub fn register_array(array: i64):
-    _sffi_core_array_store_i64(array, 32, array_registry_head)
-    array_registry_head = array
-
-pub fn unregister_array(array: i64):
+fn array_registry_previous_locked(ptr: i64) -> i64:
+    if ptr == array_registry_head and ptr != 0:
+        return 0
+    if snapshot_array_index != 0 and snapshot_array_find_locked(ptr) >= 0:
+        val indexed_prev = _sffi_core_array_load_i64(ptr, 48)
+        if indexed_prev == 0 and array_registry_head == ptr:
+            return 0
+        if indexed_prev > 0 and _sffi_core_array_load_i64(indexed_prev, 32) == ptr:
+            return indexed_prev
+        return -1
     var previous: i64 = 0
     var current = array_registry_head
-    while current > 0:
-        val next = _sffi_core_array_load_i64(current, 32)
-        if current == array:
-            if previous < 1:
-                array_registry_head = next
-            else:
-                _sffi_core_array_store_i64(previous, 32, next)
-            return
+    while current > 0 and current != ptr:
         previous = current
-        current = next
+        current = _sffi_core_array_load_i64(current, 32)
+    if current < 1: return -1
+    previous
+
+# Only registry metadata is safe to inspect before confirming identity.
+# A stale ledger address could now refer to another caller's mutable array.
+fn array_registry_can_claim(ptr: i64, owner: i64) -> bool:
+    val locked = array_registry_enter()
+    var eligible = false
+    if array_registry_previous_locked(ptr) >= 0:
+        if _sffi_core_array_load_u8(ptr, 3) == 1:
+            eligible = owner == 0 or snapshot_array_owner_checked(ptr) == owner
+    array_registry_leave(locked)
+    eligible
+
+fn array_registry_match_locked(ptr: i64, unlink: bool, owner: i64, untracked_only: bool) -> bool:
+    val previous = array_registry_previous_locked(ptr)
+    if previous < 0: return false
+    if not array_header_bounds_valid_locked(ptr):
+        return false
+    # Byte 3 is zero on headers created before generation startup, even
+    # when diagnostics already use the mutexes. An absent or already claimed
+    # generation must never authorize an untracked unlink of a newer array.
+    if untracked_only and _sffi_core_array_load_u8(ptr, 3) != 0:
+        return false
+    if owner != 0 and snapshot_array_owner_checked(ptr) != owner:
+        return false
+    if unlink:
+        val next = _sffi_core_array_load_i64(ptr, 32)
+        if previous < 1:
+            array_registry_head = next
+        else:
+            _sffi_core_array_store_i64(previous, 32, next)
+        if snapshot_array_index != 0:
+            snapshot_array_set_previous_locked(next, previous)
+            val slot = snapshot_array_find_locked(ptr)
+            if slot >= 0:
+                snapshot_array_index_erase_locked(slot)
+    true
+
+fn array_registry_match(array: i64, unlink: bool, owner: i64, untracked_only: bool) -> bool:
+    if array < 4096: return false
+    val ptr = array_ptr(array)
+    if (ptr & 7) != 0: return false
+    val locked = array_registry_enter()
+    val found = array_registry_match_locked(ptr, unlink, owner, untracked_only)
+    array_registry_leave(locked)
+    found
+
+# Membership is a point-in-time observation. The caller must keep the array
+# alive and synchronize any mutation for the entire subsequent payload access.
+pub fn array_is_valid(array: i64) -> i64:
+    if array_registry_match(array, false, 0, false): return 1
+    return 0
+
+# A snapshot-owned array is registered too. Read its distinct ownership tag
+# under the same registry lock as the membership check.
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn array_object_release_candidate_v1(array: i64) -> bool:
+    if array < 4096 or (array & 7) != 1: return false
+    val ptr = array & -8
+    val locked = array_registry_enter()
+    val eligible = array_registry_match_locked(ptr, false, 0, false) and snapshot_array_owner_checked(ptr) == 0
+    array_registry_leave(locked)
+    eligible
+
+# reason: the split constructors own a fresh, zero-initialized header until publication
+@allow(primitive_api)
+pub fn register_array(array: i64) -> bool:
+    var generation: i64 = 0
+    @when(os="linux"):
+    @when(arch="aarch64"):
+    unsafe(capabilities: [ffi, raw_ptr]):
+        if core_runtime_allocation_generation_ready_v1():
+            generation = core_runtime_allocation_generation_register_v1(array)
+            if generation <= 0: return false
+            _sffi_core_array_store_u8(array, 3, 1)
+    @end
+    @end
+    val locked = array_registry_enter()
+    if _sffi_core_array_load_u8(array, 2) == 1 and not snapshot_array_index_insert_locked(array):
+        array_registry_leave(locked)
+        @when(os="linux"):
+        @when(arch="aarch64"):
+        unsafe(capabilities: [ffi, raw_ptr]):
+            if generation > 0:
+                val claimed = core_runtime_allocation_generation_claim_v1(array, generation)
+                if claimed == generation:
+                    val _ = core_runtime_allocation_generation_finish_v1(array, claimed)
+        @end
+        @end
+        return false
+    _sffi_core_array_store_i64(array, 32, array_registry_head)
+    if snapshot_array_index != 0:
+        snapshot_array_set_previous_locked(array_registry_head, array)
+    array_registry_head = array
+    array_registry_leave(locked)
+    true
+
+# This internal operation consumes the claim through physical destruction.
+# reason: the split array operations module passes the normalized header address
+@allow(primitive_api)
+pub fn array_claim_registered_v1(ptr: i64) -> bool:
+    array_discard_allocated(ptr, 0, 0)
+
+# Legacy detach-only callers cannot finish a tracked generation after free.
+pub fn unregister_array(array: i64):
+    val _ = array_registry_match(array, true, 0, true)
+
+# reason: a transient ledger supplies a raw array address and exact positive identity
+@allow(primitive_api)
+pub fn rt_simple_core_array_free_generation_v1(ptr: i64, generation: i64) -> i8:
+    if generation <= 0: return 0
+    if array_discard_allocated(ptr, 0, generation): return 1
+    0
 
 pub fn set_array_items(array: i64, items: i64):
     _sffi_core_array_store_i64(array_ptr(array), 24, items)
@@ -211,12 +481,12 @@ pub fn normalize_index(array: i64, idx: i64) -> i64:
 
 fn array_new_with_flags(cap: i64, flags: i64, elem_size: i64, owner: i64) -> i64:
     # Match the registry's admitted capacity bound before any allocation.
-    if cap > 100000000:
+    if cap > array_capacity_limit(flags):
         return 0
     var actual_cap = cap
     if actual_cap < 4:
         actual_cap = 4
-    val array = _sffi_core_array_calloc(1, if owner == 0: 40 else: 48)
+    val array = _sffi_core_array_calloc(1, if owner == 0: 40 else: 56)
     if array < 1:
         return 0
     val items = _sffi_core_array_calloc(actual_cap, elem_size)
@@ -238,25 +508,68 @@ fn array_new_with_flags(cap: i64, flags: i64, elem_size: i64, owner: i64) -> i64
     set_array_items(array, items)
     set_array_len(array, 0)
     set_array_cap(array, actual_cap)
-    register_array(array)
+    if owner != 0:
+        _sffi_core_array_store_u8(array, 2, 1)
+        _sffi_core_array_store_i64(array, 40, owner)
+    if not register_array(array):
+        _sffi_core_array_free(items)
+        _sffi_core_array_free(array)
+        return 0
     var tracked = false
     if owner == 0:
         tracked = _sffi_core_array_transient_note(array, 2) >= 0
     else:
-        _sffi_core_array_store_u8(array, 2, 1)
-        _sffi_core_array_store_i64(array, 40, owner)
         unsafe(capabilities: [ffi]):
             tracked = snapshot_owner_record(owner, array | 1, 2) != 0
     if not tracked:
-        array_discard_allocated(array)
+        val _ = array_discard_allocated(array, owner, 0)
         return 0
     return array | 1
 
-fn array_discard_allocated(ptr: i64):
+fn array_cancel_claim(ptr: i64, claimed: i64):
+    @when(os="linux"):
+    @when(arch="aarch64"):
+    unsafe(capabilities: [ffi, raw_ptr]):
+        if not core_runtime_allocation_generation_cancel_v1(ptr, claimed): _exit(127)
+    @end
+    @end
+    return
+
+# Slot 0 operations and slot 1 registry visits never overlap. A sampled
+# generation does not pin the header. Confirm membership before claiming
+# so a stale array handle cannot borrow a different family's live claim.
+fn array_discard_allocated(ptr: i64, owner: i64, expected: i64) -> bool:
+    if ptr < 4096 or (ptr & 7) != 0: return false
+    var claimed: i64 = 0
+    @when(os="linux"):
+    @when(arch="aarch64"):
+    unsafe(capabilities: [ffi, raw_ptr]):
+        if core_runtime_allocation_generation_ready_v1():
+            var generation = expected
+            if generation == 0:
+                generation = core_runtime_allocation_generation_live_v1(ptr)
+            if generation > 0:
+                if not array_registry_can_claim(ptr, owner): return false
+                claimed = core_runtime_allocation_generation_claim_v1(ptr, generation)
+                if claimed != generation: return false
+    @end
+    @end
+    if expected > 0 and claimed != expected: return false
+    if not array_registry_match(ptr, true, owner, claimed == 0):
+        if claimed > 0: array_cancel_claim(ptr, claimed)
+        return false
     val items = array_items(ptr)
-    unregister_array(ptr)
-    _sffi_core_array_free(items)
+    if items > 0: _sffi_core_array_free(items)
     _sffi_core_array_free(ptr)
+    @when(os="linux"):
+    @when(arch="aarch64"):
+    unsafe(capabilities: [ffi, raw_ptr]):
+        if claimed > 0:
+            # Reuse may already have replaced the retired generation.
+            val _ = core_runtime_allocation_generation_finish_v1(ptr, claimed)
+    @end
+    @end
+    true
 
 # Byte 2 identifies an extended, explicitly owned header. Using a separate
 # byte keeps the ordinary tag and layout independent of host byte order.
@@ -274,6 +587,18 @@ pub fn snapshot_array_owner_checked(ptr: i64) -> i64:
     if _sffi_core_array_load_u8(ptr, 2) != 1: return 0
     _sffi_core_array_load_i64(ptr, 40)
 
+# reason: transfer validates a tagged handle through the invocation index under registry lock
+@allow(primitive_api)
+pub fn snapshot_array_owner_indexed(value: i64) -> i64:
+    if value < 4096 or (value & 7) != 1: return 0
+    val ptr = value & -8
+    val locked = array_registry_enter()
+    var owner: i64 = 0
+    if snapshot_array_find_locked(ptr) >= 0 and array_header_bounds_valid_locked(ptr):
+        owner = snapshot_array_owner_checked(ptr)
+    array_registry_leave(locked)
+    owner
+
 # reason: transfer commits a previously validated extended array header
 @allow(primitive_api)
 pub fn snapshot_array_transfer_checked(value: i64, parent: i64):
@@ -282,10 +607,12 @@ pub fn snapshot_array_transfer_checked(value: i64, parent: i64):
 # reason: the invocation ledger supplies a tagged array and expected identity
 @allow(primitive_api)
 pub fn snapshot_owner_array_reclaim(owner: i64, value: i64):
-    if owner <= 0 or (value & 7) != 1 or array_is_valid(value) == 0: return
-    val ptr = array_ptr(value)
-    if snapshot_array_owner_checked(ptr) == owner:
-        array_discard_allocated(ptr)
+    if owner <= 0 or (value & 7) != 1: return
+    val _ = array_discard_allocated(array_ptr(value), owner, 0)
+
+# The packed-word bit makes a floating array a leaf for ownership traversal.
+pub fn rt_array_new_with_cap_f64(cap: i64) -> i64:
+    array_new_with_flags(cap, 144, 8, 0)
 
 pub fn rt_array_new(cap: i64) -> i64:
     return array_new_with_flags(cap, 0, 8, 0)
@@ -395,6 +722,44 @@ fn _core_utf8_well_formed(ptr: i64, len: i64) -> bool:
         i = i + need + 1
     true
 
+@when(os="linux"):
+@when(arch="aarch64"):
+# The UTF-8 kernels accept packed u64 in addition to the two byte-array
+# layouts. Reject high-bit words as negative before narrowing to u8.
+fn _core_utf8_copy_u64(items: i64, bytes: i64, len: i64) -> bool:
+    var i = 0
+    while i < len:
+        val word = _sffi_core_array_load_i64(items, i * 8)
+        if word < 0 or word > 255: return false
+        _sffi_core_array_store_u8(bytes, i, word)
+        i = i + 1
+    true
+
+# Borrow an immutable registered array. Do not interpret raw f64 words
+# as tagged integers. The packed byte path needs no temporary allocation.
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn rt_utf8_validate(bytes_value: i64) -> i8:
+    if array_is_valid(bytes_value) < 1: return 0
+    val flags = array_flags(bytes_value)
+    if flags != 0 and flags != 8 and flags != 16: return 0
+    val len = array_len_value(bytes_value)
+    if len == 0: return 1
+    val items = array_items(bytes_value)
+    if items < 1: return 0
+    if flags == 8:
+        if _core_utf8_well_formed(items, len): return 1
+        return 0
+    val bytes = _sffi_core_array_calloc(len, 1)
+    if bytes < 1: return 0
+    val copied = if flags == 16: _core_utf8_copy_u64(items, bytes, len) else: rt_array_bytes_copy_checked(bytes_value, bytes, len) == len
+    val valid = copied and _core_utf8_well_formed(bytes, len)
+    _sffi_core_array_free(bytes)
+    if valid: return 1
+    0
+@end
+@end
+
 pub fn rt_bytes_to_text(value: i64) -> i64:
     # STRICT: invalid UTF-8 -> NIL (3), matching runtime_native.c and the
     # Rust runtime. Exact bytes travel through rt_tls_wire_from_bytes.
@@ -448,7 +813,78 @@ fn array_get_raw(array: i64, idx: i64) -> i64:
         return 3
     if (array_flags(array) & 8) != 0:
         return _sffi_core_array_load_u8(array_items(array), actual_idx)
-    return _sffi_core_array_load_i64(array_items(array), actual_idx * 8)
+    val word = _sffi_core_array_load_i64(array_items(array), actual_idx * 8)
+    if (array_flags(array) & 128) != 0:
+        unsafe(capabilities: [ffi]): return rt_value_float(spl_bits_to_f64(word))
+    return word
+
+# A statically floating receiver can still contain tagged float values.
+fn core_array_typed_f64_at_value(array: i64, index: i64) -> f64:
+    if array_is_valid(array) < 1:
+        return 0.0
+    val len = array_len_value(array)
+    val slot = if index < 0: len + index else: index
+    if slot < 0 or slot >= len:
+        return 0.0
+    unsafe(capabilities: [ffi]):
+        if (array_flags(array) & 128) != 0:
+            return spl_bits_to_f64(_sffi_core_array_load_i64(array_items(array), slot * 8))
+        return rt_value_as_float(array_get_raw(array, slot))
+
+# LLVM passes the tagged handle in a pointer-typed slot on AArch64.
+# Recover its word unchanged before registry validation or element access.
+@when(arch="aarch64"):
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn rt_typed_f64_at(array: *mut u8, index: i64) -> f64:
+    core_array_typed_f64_at_value(array as i64, index)
+@else:
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn rt_typed_f64_at(array: i64, index: i64) -> f64:
+    core_array_typed_f64_at_value(array, index)
+@end
+
+fn store_typed_f64(array: i64, slot: i64, value: f64):
+    val items = array_items(array)
+    unsafe(capabilities: [ffi]):
+        if (array_flags(array) & 128) != 0:
+            _sffi_core_array_store_i64(items, slot * 8, spl_f64_to_bits(value))
+        else:
+            array_store_value(array, items, slot, rt_value_float(value))
+
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn rt_typed_f64_set(array: i64, index: i64, value: f64) -> i8:
+    if array_is_valid(array) < 1:
+        return 0
+    val len = array_len_value(array)
+    val slot = if index < 0: len + index else: index
+    if slot < 0 or slot >= len:
+        return 0
+    store_typed_f64(array, slot, value)
+    return 1
+
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn rt_typed_f64_push(array: i64, value: f64) -> i8:
+    if array_is_valid(array) < 1:
+        return 0
+    val slot = array_len_value(array)
+    if array_reserve_owned(array, slot + 1) < 1:
+        return 0
+    store_typed_f64(array, slot, value)
+    set_array_len(array, slot + 1)
+    return 1
+
+# Convert a packed slot when copying into an erased result. Native array_get
+# keeps the established raw ABI for byte and u64 arrays.
+pub fn array_box_slot(array: i64, index: i64) -> i64:
+    val value = array_get_raw(array, index)
+    val flags = array_flags(array)
+    if (flags & 128) == 0 and (flags & 24) != 0:
+        unsafe(capabilities: [ffi]): return rt_value_int_wide(value)
+    return value
 
 pub fn rt_array_get(array: i64, idx: i64) -> i64:
     array_get_raw(array, idx)
@@ -477,13 +913,22 @@ pub fn rt_arm_array_get_byte_u32(array: i64, idx: i64) -> i64:
 pub fn rt_array_get_text(array: i64, idx: i64) -> i64:
     return rt_array_get(array, idx)
 
+# Structural copies use raw slot words. Only RuntimeValue write paths decode a float.
+pub fn array_prepare_store_value(array: i64, value: i64) -> i64:
+    if (array_flags(array) & 128) == 0:
+        return value
+    unsafe(capabilities: [ffi]):
+        if (value & 7) != 2 and float_is_valid(value) == 0:
+            rt_typed_f64_store_type_trap()
+        return spl_f64_to_bits(rt_value_as_float(value))
+
 fn array_set_raw(array: i64, idx: i64, value: i64) -> i8:
     if array_is_valid(array) < 1:
         return 0
     val actual_idx = if idx < 0: array_len_value(array) + idx else: idx
     if actual_idx < 0 or actual_idx >= array_len_value(array):
         return 0
-    array_store_value(array, array_items(array), actual_idx, value)
+    array_store_value(array, array_items(array), actual_idx, array_prepare_store_value(array, value))
     return 1
 
 pub fn rt_array_set(array: i64, idx: i64, value: i64) -> i8:
@@ -586,6 +1031,43 @@ pub fn rt_tuple_set(tuple: i64, idx: i64, value: i64) -> i8:
 pub fn rt_tuple_get(tuple: i64, idx: i64) -> i64:
     return rt_array_get(tuple, idx)
 
+# The dictionary list shares allocator metadata slot 0. Only list walks,
+# header fields and counters run under this lock. Generation, allocation,
+# transient and child-value operations acquire their own locks separately.
+fn dict_registry_enter() -> bool:
+    @when(os="linux"):
+    @when(arch="aarch64"):
+    unsafe(capabilities: [ffi]):
+        if core_runtime_metadata_lock_ready_v1():
+            if not core_runtime_metadata_lock_v1(0): _exit(127)
+            return true
+    @end
+    @end
+    false
+
+fn dict_registry_leave(held: bool):
+    if not held: return
+    @when(os="linux"):
+    @when(arch="aarch64"):
+    unsafe(capabilities: [ffi, raw_ptr]):
+        if not core_runtime_metadata_unlock_v1(0): _exit(127)
+    @end
+    @end
+
+# Zero identifies a legacy header before generation publication. Negative
+# means registration failed and the private allocation cannot be published.
+fn dict_register_generation(ptr: i64) -> i64:
+    @when(os="linux"):
+    @when(arch="aarch64"):
+    unsafe(capabilities: [ffi, raw_ptr]):
+        if core_runtime_allocation_generation_ready_v1():
+            val generation = core_runtime_allocation_generation_register_v1(ptr)
+            if generation < 1: return -1
+            return generation
+    @end
+    @end
+    0
+
 pub fn rt_dict_new(cap: i64) -> i64:
     val _ = cap
     val actual_cap = 8
@@ -600,13 +1082,15 @@ pub fn rt_dict_new(cap: i64) -> i64:
     _sffi_core_array_store_i64(dict, 8, actual_cap)
     _sffi_core_array_store_i64(dict, 16, 0)
     _sffi_core_array_store_i64(dict, 32, items)
-    _sffi_core_array_store_i64(dict, 24, dict_registry_head)
-    dict_registry_head = dict
-    if _sffi_core_array_transient_note(dict, 3) < 0:
-        dict_registry_head = _sffi_core_array_load_i64(dict, 24)
+    val generation = dict_register_generation(dict)
+    if generation < 0:
         _sffi_core_array_free(items)
         _sffi_core_array_free(dict)
         return 3
+    # Reserved header byte 3 is zero for pre-start and non-target dictionaries.
+    if generation > 0:
+        _sffi_core_array_store_u8(dict, 3, 1)
+    val held = dict_registry_enter()
     if dict_registry_count >= 0 and dict_registry_count < 9223372036854775807:
         dict_registry_count = dict_registry_count + 1
     else:
@@ -616,46 +1100,88 @@ pub fn rt_dict_new(cap: i64) -> i64:
         _sffi_core_array_store_i64(dict, 40, dict_read_owner_counter)
     _sffi_core_array_store_i64(dict, 48, 1)
     _sffi_core_array_store_i64(dict, 56, 1)
+    _sffi_core_array_store_i64(dict, 24, dict_registry_head)
+    dict_registry_head = dict
+    dict_registry_leave(held)
+    if _sffi_core_array_transient_note(dict, 3) < 0:
+        # Another thread may have prepended a dictionary since publication.
+        if generation > 0:
+            val _ = rt_simple_core_dict_free_generation_v1(dict, generation)
+        else:
+            dict_reclaim_transient(dict)
+        return 3
     dict | 1
 
-# Membership test for the transient machinery (core_memory.spl): registry
-# walk BEFORE any dereference of the candidate, then the kind byte.
-pub fn dict_is_valid(dict: i64) -> i64:
-    if dict < 4096 or (dict & 7) != 1:
-        return 0
-    val candidate = dict & -8
-    var current = dict_registry_head
-    while current > 0 and current != candidate:
-        current = _sffi_core_array_load_i64(current, 24)
-    if current < 1:
-        return 0
-    if _sffi_core_array_load_u8(candidate, 0) != 6:
-        return 0
-    return 1
-
-fn dict_unregister(ptr: i64):
+# Never inspect a candidate's header until a live registry link names it.
+# tracked = -1 is a membership query, 0 and 1 select the destruction path.
+fn dict_registry_match_locked(ptr: i64, tracked: i64, unlink: bool) -> bool:
     var previous: i64 = 0
     var current = dict_registry_head
     while current > 0:
         val next = _sffi_core_array_load_i64(current, 24)
         if current == ptr:
+            if _sffi_core_array_load_u8(current, 0) != 6: return false
+            if tracked >= 0 and _sffi_core_array_load_u8(current, 3) != tracked: return false
+            if not unlink: return true
             if dict_registry_count > 0:
                 dict_registry_count = dict_registry_count - 1
             if previous < 1:
                 dict_registry_head = next
             else:
                 _sffi_core_array_store_i64(previous, 24, next)
-            return
+            return true
         previous = current
         current = next
+    false
 
-# Scope-end reclamation of an unpromoted transient dict (raw header ptr).
-pub fn dict_reclaim_transient(ptr: i64):
-    dict_unregister(ptr)
+fn dict_registry_match(ptr: i64, tracked: i64, unlink: bool) -> bool:
+    val held = dict_registry_enter()
+    val matched = dict_registry_match_locked(ptr, tracked, unlink)
+    dict_registry_leave(held)
+    matched
+
+pub fn dict_is_valid(dict: i64) -> i64:
+    if dict < 4096 or (dict & 7) != 1: return 0
+    if dict_registry_match(dict & -8, -1, false): return 1
+    0
+
+# The list owns publication. Once detached, this caller alone owns storage.
+fn dict_destroy_unlinked(ptr: i64):
     val items = _sffi_core_array_load_i64(ptr, 32)
     if items > 0:
         _sffi_core_array_free(items)
     _sffi_core_array_free(ptr)
+
+# A raw legacy callback may only reclaim an untracked dictionary.
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn dict_reclaim_transient(ptr: i64):
+    if ptr < 4096 or (ptr & 7) != 0: return
+    if dict_registry_match(ptr, 0, true):
+        dict_destroy_unlinked(ptr)
+
+# The transient ledger's kind 3 is a dictionary (heap header kind 6).
+# reason: the ledger supplies an untagged address and a positive allocation identity
+@allow(primitive_api)
+pub fn rt_simple_core_dict_free_generation_v1(ptr: i64, generation: i64) -> i8:
+    if ptr < 4096 or (ptr & 7) != 0 or generation <= 0: return 0
+    @when(os="linux"):
+    @when(arch="aarch64"):
+    unsafe(capabilities: [ffi, raw_ptr]):
+        if not core_runtime_allocation_generation_ready_v1(): return 0
+        if not dict_registry_match(ptr, 1, false): return 0
+        val claimed = core_runtime_allocation_generation_claim_v1(ptr, generation)
+        if claimed != generation: return 0
+        if not dict_registry_match(ptr, 1, true):
+            if not core_runtime_allocation_generation_cancel_v1(ptr, claimed): _exit(127)
+            return 0
+        dict_destroy_unlinked(ptr)
+        # A concurrent allocation may already have registered a new generation.
+        val _ = core_runtime_allocation_generation_finish_v1(ptr, claimed)
+        return 1
+    @end
+    @end
+    0
 
 pub fn rt_dict_get(dict: i64, key: i64) -> i64:
     val index = dict_find(dict, key)
@@ -726,8 +1252,8 @@ pub fn rt_collection_remove(receiver: i64, key: i64) -> i64:
                 i = i + 1
             set_array_len(receiver, length - 1)
             return removed
-        if flags == 0:
-            val removed = _sffi_core_array_load_i64(items, index * 8)
+        if flags == 0 or (flags & 128) != 0:
+            val removed = array_get_raw(receiver, index)
             var i = index
             while i + 1 < length:
                 _sffi_core_array_store_i64(items, i * 8,
@@ -756,29 +1282,41 @@ fn dict_read_advance(ptr: i64):
         val next = if epoch == 9223372036854775807: 0 else: epoch + 1
         _sffi_core_array_store_i64(ptr, 48, next)
 
-# Work units are registry probes plus one scalar payload operation. Pure core
-# is single-threaded; the raw readers recheck the current limits on each call.
+# Work units are registry probes plus one scalar payload operation.
 pub fn dict_header_bytes_v1() -> i64:
     64
 
-pub fn rt_dict_scope_read_bound_v1() -> i64:
+# Query other registries before entering the leaf critical section.
+fn dict_scope_child_cost_v1() -> i64:
     var string_cap = 0
     var numeric_cap = 0
     unsafe(capabilities: [ffi]):
         string_cap = scope_read_string_bound_v1()
         numeric_cap = scope_read_numeric_bound_v1()
-    if dict_registry_count < 0 or string_cap < 0 or numeric_cap < 0:
+    if string_cap < 0 or numeric_cap < 0 or string_cap > 9223372036854775806:
         return -1
-    val available = 9223372036854775806 - dict_registry_count
-    if string_cap > available:
+    if numeric_cap > (9223372036854775806 - string_cap) / 2:
         return -1
-    if numeric_cap > (available - string_cap) / 2:
-        return -1
-    dict_registry_count + string_cap + numeric_cap * 2 + 1
+    string_cap + numeric_cap * 2 + 1
 
-fn dict_scope_read_ptr_v1(dict: i64, fuel: i64) -> i64:
-    val bound = rt_dict_scope_read_bound_v1()
-    if bound < 1 or fuel < bound or dict < 4096 or (dict & 7) != 1:
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn rt_dict_scope_read_bound_v1() -> i64:
+    val cost = dict_scope_child_cost_v1()
+    if cost < 1: return -1
+    val held = dict_registry_enter()
+    val count = dict_registry_count
+    dict_registry_leave(held)
+    if count < 0 or count > 9223372036854775807 - cost: return -1
+    count + cost
+
+fn dict_scope_registry_fuel_v1(fuel: i64) -> i64:
+    val cost = dict_scope_child_cost_v1()
+    if cost < 1 or fuel < cost: return -1
+    fuel - cost
+
+fn dict_scope_read_ptr_locked_v1(dict: i64, remaining: i64) -> i64:
+    if dict_registry_count < 0 or remaining < dict_registry_count or dict < 4096 or (dict & 7) != 1:
         return 0
     val candidate = dict & -8
     var current = dict_registry_head
@@ -793,21 +1331,29 @@ fn dict_scope_read_ptr_v1(dict: i64, fuel: i64) -> i64:
     0
 
 pub fn rt_dict_scope_read_owner_v1(dict: i64, fuel: i64) -> i64:
-    val ptr = dict_scope_read_ptr_v1(dict, fuel)
-    if ptr < 1 or _sffi_core_array_load_i64(ptr, 48) < 1:
-        return -1
-    val owner = _sffi_core_array_load_i64(ptr, 40)
+    val remaining = dict_scope_registry_fuel_v1(fuel)
+    val held = dict_registry_enter()
+    val ptr = dict_scope_read_ptr_locked_v1(dict, remaining)
+    var owner: i64 = -1
+    if ptr > 0:
+        if _sffi_core_array_load_i64(ptr, 48) > 0:
+            owner = _sffi_core_array_load_i64(ptr, 40)
+    dict_registry_leave(held)
     if owner > 0: owner else: -1
 
 pub fn rt_dict_scope_read_epoch_v1(dict: i64, owner: i64, fuel: i64) -> i64:
-    val ptr = dict_scope_read_ptr_v1(dict, fuel)
-    if ptr < 1 or owner < 1 or _sffi_core_array_load_i64(ptr, 40) != owner:
-        return -1
-    val epoch = _sffi_core_array_load_i64(ptr, 48)
+    val remaining = dict_scope_registry_fuel_v1(fuel)
+    val held = dict_registry_enter()
+    val ptr = dict_scope_read_ptr_locked_v1(dict, remaining)
+    var epoch: i64 = -1
+    if ptr > 0 and owner > 0:
+        if _sffi_core_array_load_i64(ptr, 40) == owner:
+            epoch = _sffi_core_array_load_i64(ptr, 48)
+    dict_registry_leave(held)
     if epoch > 0: epoch else: -1
 
-fn dict_scope_read_checked_v1(dict: i64, owner: i64, epoch: i64, fuel: i64) -> i64:
-    val ptr = dict_scope_read_ptr_v1(dict, fuel)
+fn dict_scope_read_checked_locked_v1(dict: i64, owner: i64, epoch: i64, remaining: i64) -> i64:
+    val ptr = dict_scope_read_ptr_locked_v1(dict, remaining)
     if ptr < 1 or owner < 1 or epoch < 1:
         return 0
     if _sffi_core_array_load_i64(ptr, 40) != owner or _sffi_core_array_load_i64(ptr, 48) != epoch:
@@ -815,7 +1361,14 @@ fn dict_scope_read_checked_v1(dict: i64, owner: i64, epoch: i64, fuel: i64) -> i
     ptr
 
 pub fn rt_dict_scope_read_meta_v1(dict: i64, owner: i64, epoch: i64, field: i64, fuel: i64) -> i64:
-    val ptr = dict_scope_read_checked_v1(dict, owner, epoch, fuel)
+    val remaining = dict_scope_registry_fuel_v1(fuel)
+    val held = dict_registry_enter()
+    val ptr = dict_scope_read_checked_locked_v1(dict, owner, epoch, remaining)
+    val result = dict_scope_meta_locked_v1(ptr, field)
+    dict_registry_leave(held)
+    result
+
+fn dict_scope_meta_locked_v1(ptr: i64, field: i64) -> i64:
     if ptr < 1:
         return -1
     val cap = _sffi_core_array_load_i64(ptr, 8)
@@ -831,31 +1384,37 @@ pub fn rt_dict_scope_read_meta_v1(dict: i64, owner: i64, epoch: i64, field: i64,
     return -1
 
 pub fn rt_dict_scope_read_slot_v1(dict: i64, owner: i64, epoch: i64, slot: i64, field: i64, byte_index: i64, fuel: i64) -> i64:
-    val ptr = dict_scope_read_checked_v1(dict, owner, epoch, fuel)
-    if ptr < 1:
+    val remaining = dict_scope_registry_fuel_v1(fuel)
+    val held = dict_registry_enter()
+    val ptr = dict_scope_read_checked_locked_v1(dict, owner, epoch, remaining)
+    if ptr < 1 or slot < 0:
+        dict_registry_leave(held)
         return -1
-    val len = _sffi_core_array_load_i64(ptr, 16)
-    if slot < 0 or slot >= len:
+    if slot >= _sffi_core_array_load_i64(ptr, 16):
+        dict_registry_leave(held)
         return -1
-    if field == 0: return 1
+    if field == 0:
+        dict_registry_leave(held)
+        return 1
     val items = _sffi_core_array_load_i64(ptr, 32)
     val key = _sffi_core_array_load_i64(items, slot * 16)
     val value = _sffi_core_array_load_i64(items, slot * 16 + 8)
-    var key_len = -1
+    val child_fuel = fuel - dict_registry_count
+    dict_registry_leave(held)
+    if field == 3 and byte_index < 0: return -1
+    # Fetch length or byte inside the string registry, never via a raw key
+    # pointer after that registry releases its lock. Still one string probe.
+    val index = if field == 3: byte_index else: -1
+    var key_scalar = -1
     var scalar = -1
     unsafe(capabilities: [ffi]):
-        key_len = scope_read_string_scalar_v1(key, -1, fuel - dict_registry_count)
+        key_scalar = scope_read_string_scalar_v1(key, index, child_fuel)
         if signed_integer_is_valid(value) > 0:
             scalar = rt_value_as_int_wide(value)
-    if key_len < 0 or scalar < 0:
+    if key_scalar < 0 or scalar < 0:
         return -1
     if field == 1: return scalar
-    if field == 2: return key_len
-    if field == 3:
-        if byte_index < 0 or byte_index >= key_len: return -1
-        # Reusing the validated string's registered representation avoids a
-        # second registry walk: pure-core string data begins at header +16.
-        return _sffi_core_array_load_u8((key & -8) + 16, byte_index)
+    if field == 2 or field == 3: return key_scalar
     -1
 
 pub fn rt_dict_len(dict: i64) -> i64:
@@ -979,15 +1538,18 @@ pub fn array_reserve(array: i64, needed: i64) -> i8:
     array_reserve_owned(array, needed)
 
 fn array_reserve_owned(array: i64, needed: i64) -> i8:
-    if needed < 0 or needed > 100000000:
+    if needed < 0:
         return 0
     val cap = array_cap(array)
     if needed <= cap:
         return 1
+    val limit = array_capacity_limit(array_flags(array))
+    if needed > limit:
+        return 0
     var new_cap = if cap < 4: 4 else: cap
     while new_cap < needed:
-        if new_cap > 50000000:
-            new_cap = 100000000
+        if new_cap > limit / 2:
+            new_cap = limit
         else:
             new_cap = new_cap * 2
     # Capacity is bounded above before multiplying by the storage width.
@@ -1003,9 +1565,10 @@ fn array_push_owned(array: i64, value: i64) -> i8:
     if array_is_valid(array) < 1:
         return 0
     val len = array_len_value(array)
+    val slot_value = array_prepare_store_value(array, value)
     if array_reserve_owned(array, len + 1) < 1:
         return 0
-    array_store_value(array, array_items(array), len, value)
+    array_store_value(array, array_items(array), len, slot_value)
     set_array_len(array, len + 1)
     return 1
 
@@ -1020,7 +1583,10 @@ pub fn rt_array_reserve(array: i64, additional: i64) -> i8:
         return 0
     if additional <= 0:
         return 1
-    array_reserve_owned(array, array_len_value(array) + additional)
+    val len = array_len_value(array)
+    if additional > 9223372036854775807 - len:
+        return 0
+    array_reserve_owned(array, len + additional)
 
 pub fn rt_simple_core_argv_array_push_owned(array: i64, value: i64) -> i8:
     return array_push_owned(array, value)
@@ -1032,6 +1598,6 @@ pub fn rt_array_pop(array: i64) -> i64:
     if len <= 0:
         return 3
     val new_len = len - 1
-    val value = if (array_flags(array) & 8) != 0: _sffi_core_array_load_u8(array_items(array), new_len) else: _sffi_core_array_load_i64(array_items(array), new_len * 8)
+    val value = array_get_raw(array, new_len)
     set_array_len(array, new_len)
     return value

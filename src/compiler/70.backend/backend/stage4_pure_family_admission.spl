@@ -1,0 +1,157 @@
+# reason: the link boundary compares raw file paths, family identifiers and SHA-256 receipts
+#![allow(primitive_api)]
+#![allow(unnamed_duplicate_typed_args)]
+
+use std.common.rt_hal.migration.owner_policy_v1.{
+    RuntimeFamilyOwnerV1, RuntimeOwnerPolicyV1, parse_runtime_owner_policy_sdn_v1,
+    render_runtime_owner_policy_sdn_v1, runtime_owner_kind_name_v2, runtime_abi_gen_name_v1
+}
+use std.common.crypto.sha256.{sha256_u8_hex}
+use std.nogc_sync_mut.io.file_ops.{file_hash_sha256, file_read_regular_no_follow_bounded_bytes}
+use std.nogc_sync_mut.io.external_text_io.{io_legacy_utf8}
+use std.nogc_sync_mut.io_runtime.{dir_create, dir_exists, dir_remove_all, env_get,
+    file_exists, file_size_raw, file_write_bytes}
+
+val STAGE4_PURE_POLICY_LIMIT = 1048576
+val STAGE4_PURE_ARCHIVE_LIMIT = 268435456
+val STAGE4_PURE_TOTAL_LIMIT = 1073741824
+
+fn stage4_pure_hex(value: text, width: i64) -> bool:
+    if value.byte_len() != width: return false
+    for i in 0..width:
+        val ch = value.byte_at(i)
+        if not ((ch >= 48 and ch <= 57) or (ch >= 97 and ch <= 102)): return false
+    true
+
+# Single ASCII names only. These become archive destinations and profile labels.
+fn stage4_pure_name(value: text) -> bool:
+    if value == "": return false
+    for i in 0..value.byte_len():
+        val ch = value.byte_at(i)
+        if (ch >= 48 and ch <= 57) or (ch >= 97 and ch <= 122) or (ch >= 65 and ch <= 90): continue
+        if i == 0 or (ch != 95 and ch != 45 and ch != 46): return false
+    true
+
+# Canonical SDN. Reconstruct the only acceptable receipt, including the final LF.
+# A migration or benchmark receipt cannot establish archive identity.
+fn stage4_pure_receipt(row: RuntimeFamilyOwnerV1, target: text, revision: text, digest: text) -> text:
+    val lines = [
+        "schema: \"simple-stage4-pure-family/v1\"",
+        "family_id: \"{row.family_id}\"",
+        "owner: \"simple\"",
+        "abi_gen: \"v1-legacy-rt\"",
+        "target: \"{target}\"",
+        "source_revision: \"{revision}\"",
+        "provider_archive: \"{row.provider_archive}\"",
+        "archive_sha256: \"{digest}\"",
+        "provenance: \"pure-simple-source\""
+    ]
+    lines.join("\n") + "\n"
+
+fn stage4_pure_policy(path: text, pin: text) -> Result<RuntimeOwnerPolicyV1, text>:
+    if not stage4_pure_hex(pin, 64):
+        return Err("Stage4 missing or invalid pure policy digest")
+    val bytes = file_read_regular_no_follow_bounded_bytes(path, STAGE4_PURE_POLICY_LIMIT)?
+    if sha256_u8_hex(bytes) != pin:
+        return Err("Stage4 pure policy digest mismatch")
+    val body = io_legacy_utf8(bytes)?
+    val policy = parse_runtime_owner_policy_sdn_v1(body)?
+    val rendered = render_runtime_owner_policy_sdn_v1(policy)
+    if body != rendered and body != rendered + "\n":
+        return Err("Stage4 pure policy requires canonical SDN")
+    if runtime_owner_kind_name_v2(policy.default_owner) != "simple" or runtime_abi_gen_name_v1(policy.abi_gen) != "v1-legacy-rt":
+        return Err("Stage4 pure policy requires the simple owner and v1-legacy-rt ABI")
+    if policy.families.len() == 0:
+        return Err("Stage4 pure policy has no families")
+    Ok(policy)
+
+# Use the measured size as the descriptor read ceiling, including a one-byte
+# oversize probe. A growing input cannot extend the copy to an unbounded EOF.
+fn stage4_snapshot_pure_archive(source: text, snapshot: text, size: i64) -> Result<text, text>:
+    val bytes = file_read_regular_no_follow_bounded_bytes(source, size)?
+    if bytes.len() != size:
+        return Err("Stage4 pure archive changed length")
+    val magic = "!<arch>\n".bytes()
+    for i in 0..8:
+        if bytes[i] != magic[i]:
+            return Err("Stage4 expected a regular ar archive")
+    if not file_write_bytes(snapshot, bytes) or file_size_raw(snapshot) != size:
+        return Err("Stage4 pure archive snapshot failed")
+    # Only a fixed-length copy in the private directory reaches the file hash.
+    val digest = file_hash_sha256(snapshot) ?? ""
+    if not stage4_pure_hex(digest, 64):
+        return Err("Stage4 cannot hash pure archive snapshot")
+    Ok(digest)
+
+fn stage4_copy_pure_families(policy: RuntimeOwnerPolicyV1, target: text, revision: text,
+    archive_dir: text, receipt_dir: text, resolved: [text], destination: text) -> Result<([text], [text]), text>:
+    var labels: [text] = []
+    var snapshots: [text] = []
+    var families: {text: bool} = {}
+    var digests: {text: text} = {}
+    var remaining = STAGE4_PURE_TOTAL_LIMIT
+    for row in policy.families:
+        val family = row.family_id
+        val name = row.provider_archive
+        if not stage4_pure_name(family) or families.has(family):
+            return Err("Stage4 pure family ID is invalid or duplicated")
+        families[family] = true
+        if runtime_owner_kind_name_v2(row.owner) != "simple" or runtime_abi_gen_name_v1(row.abi_gen) != "v1-legacy-rt":
+            return Err("Stage4 non-simple or incompatible family: " + family)
+        val leaf = name.lower()
+        if not stage4_pure_name(name) or not name.ends_with(".a") or leaf.ends_with(".dll.a") or leaf == "libsimple_runtime.a" or leaf == "libsimple_native_all.a":
+            return Err("Stage4 invalid pure archive basename: " + family)
+        if not stage4_pure_hex(row.receipt_sha256, 64):
+            return Err("Stage4 invalid pure receipt hash: " + family)
+        if not digests.has(name):
+            val source = archive_dir + "/" + name
+            val snapshot = destination + "/" + name
+            val position = snapshots.len()
+            if position >= resolved.len() or resolved[position] != source:
+                return Err("Stage4 resolved archive list differs from pinned policy")
+            val size = file_size_raw(source)
+            if size <= 8 or size > STAGE4_PURE_ARCHIVE_LIMIT or size > remaining:
+                return Err("Stage4 pure archive outside admission budget: " + family)
+            val digest = stage4_snapshot_pure_archive(source, snapshot, size)?
+            remaining = remaining - size
+            digests[name] = digest
+            labels.push(family)
+            snapshots.push(snapshot)
+        val expected = stage4_pure_receipt(row, target, revision, digests[name])
+        val receipt = receipt_dir + "/" + row.receipt_sha256 + ".sdn"
+        val actual: [u8] = file_read_regular_no_follow_bounded_bytes(receipt, expected.byte_len())?
+        if actual.len() != expected.byte_len() or sha256_u8_hex(expected.bytes()) != row.receipt_sha256 or sha256_u8_hex(actual) != row.receipt_sha256:
+            return Err("Stage4 pure archive receipt mismatch: " + family)
+    if snapshots.len() != resolved.len():
+        return Err("Stage4 unexpected resolved runtime archive")
+    Ok((labels, snapshots))
+
+# The caller supplies a new directory name under a private build root and owns
+# successful snapshots through projection. Only the trusted launcher can admit
+# the policy digest and revision. This reader does not certify source origin.
+pub fn stage4_admit_pure_families_v1(target: text, resolved_archives: [text], snapshot_dir: text) -> Result<([text], [text], text), text>:
+    if target != "aarch64-unknown-linux-gnu" or (env_get("SIMPLE_RUNTIME_OWNER") ?? "") != "simple":
+        return Err("Stage4 pure admission requires the Linux AArch64 simple owner")
+    val escape = env_get("SIMPLE_RUNTIME_OWNER_ALLOW_MISSING_ARCHIVES") ?? ""
+    if escape != "" and escape != "0":
+        return Err("Stage4 pure admission rejects missing-archive overrides")
+    val revision = env_get("SIMPLE_BOOTSTRAP_SOURCE_REV") ?? ""
+    if not stage4_pure_hex(revision, 40):
+        return Err("Stage4 pure admission requires an exact source revision")
+    val pin = env_get("SIMPLE_STAGE4_PURE_POLICY_SHA256") ?? ""
+    val path = env_get("SIMPLE_RUNTIME_OWNER_POLICY") ?? ""
+    val archives = env_get("SIMPLE_RUNTIME_FAMILY_ARCHIVE_DIR") ?? ""
+    val receipts = env_get("SIMPLE_RUNTIME_OWNER_RECEIPT_DIR") ?? ""
+    if not path.starts_with("/") or not archives.starts_with("/") or not receipts.starts_with("/"):
+        return Err("Stage4 pure admission requires absolute policy, archive and receipt paths")
+    val policy = stage4_pure_policy(path, pin)?
+    if snapshot_dir == "" or dir_exists(snapshot_dir) or file_exists(snapshot_dir) or not dir_create(snapshot_dir, false):
+        return Err("Stage4 pure admission requires a fresh private directory")
+    match stage4_copy_pure_families(policy, target, revision, archives, receipts, resolved_archives, snapshot_dir):
+        case Ok(admitted):
+            val (labels, snapshots) = admitted
+            Ok((labels, snapshots, pin))
+        case Err(reason):
+            if not dir_remove_all(snapshot_dir):
+                return Err(reason + " (snapshot cleanup failed)")
+            Err(reason)

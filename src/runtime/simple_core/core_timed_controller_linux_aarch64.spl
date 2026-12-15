@@ -1,0 +1,660 @@
+# Inactive Linux AArch64 timed capture controller.
+# One sequential controller owns this frame and the readers. A transferred
+# cleanup owner also retains all launch inputs until collection consumes the
+# worker. The worker alone signals and reaps the child.
+@when(os="linux"):
+@when(arch="aarch64"):
+
+@unsafe(reason: "reserve the complete controller before starting the child", capabilities: [ffi, raw_ptr])
+extern fn calloc(count: u64, size: u64) -> *mut u8
+@unsafe(reason: "free the exclusive controller after the worker's borrows end", capabilities: [ffi, raw_ptr])
+extern fn free(storage: *mut u8)
+@unsafe(reason: "close a moved reader that no stream accepted", capabilities: [ffi])
+extern fn close(fd: i32) -> i32
+@unsafe(reason: "reject inherited controller handles before touching their ownership", capabilities: [ffi])
+extern fn getpid() -> i32
+@unsafe(reason: "load a process-local controller or receipt word", capabilities: [ffi, raw_ptr])
+extern fn spl_load_i64(ptr: i64, offset: i64) -> i64
+@unsafe(reason: "record only state owned by the sequential controller", capabilities: [ffi, raw_ptr])
+extern fn spl_store_i64(ptr: i64, offset: i64, value: i64)
+extern fn core_timed_owner_readers_v1(owner: i64, result: i64) -> i64
+extern fn core_timed_owner_notify_v1(owner: i64, cancel: i64) -> i64
+extern fn core_timed_owner_start_capture_owned_v1(path: i64, argv: i64, argc: i64, input: i64, timeout_ms: i64) -> i64
+extern fn core_timed_owner_start_capture_execvp_v1(command: i64, argv: i64, argc: i64, input: i64, timeout_ms: i64) -> i64
+extern fn core_timed_owner_collect_capture_exec_v1(owner: i64, result: i64) -> i64
+extern fn core_timed_owner_deadline_v1(owner: i64) -> i64
+extern fn core_timed_owner_leader_state_v1(owner: i64) -> i64
+extern fn core_timed_owner_now_v1(stamp: i64) -> i64
+extern fn core_timed_owner_stop_state_v1(owner: i64) -> i64
+extern fn core_timed_capture_stream_fd_v1(stream: i64) -> i64
+extern fn core_timed_capture_stream_drain_guarded_v1(stream: i64, owner: i64) -> i64
+extern fn core_timed_capture_stream_note_poll_error_guarded_v1(stream: i64, owner: i64) -> i64
+extern fn core_timed_capture_stream_state_v1(stream: i64) -> i64
+extern fn core_timed_capture_stream_finish_v1(stream: i64, is_stderr: bool, timeout_ms: i64) -> i64
+extern fn core_timed_capture_stream_append_exec_error_v1(stream: i64, error: i64) -> bool
+extern fn core_timed_capture_stream_data_v1(stream: i64) -> i64
+extern fn core_timed_forced_pair_reserve_v1() -> i64
+extern fn core_timed_forced_pair_adopt_v1(pair: i64, stdout_fd: i32, stderr_fd: i32) -> i64
+extern fn core_timed_forced_pair_stream_v1(pair: i64, is_stderr: bool) -> i64
+extern fn core_timed_forced_pair_freeze_v1(pair: i64, reason: i64) -> bool
+extern fn core_timed_forced_pair_settled_v1(pair: i64, timeout_ms: i64, wait_status: i64, wait_valid: bool) -> bool
+extern fn core_timed_forced_pair_tail_deadline_v1(pair: i64) -> i64
+extern fn core_timed_forced_pair_tail_fd_v1(pair: i64, is_stderr: bool) -> i64
+extern fn core_timed_forced_pair_tail_step_v1(pair: i64) -> i64
+extern fn core_timed_forced_pair_tail_polled_v1(pair: i64, out_events: i64, err_events: i64) -> i64
+extern fn core_timed_forced_pair_end_tail_v1(pair: i64) -> i64
+extern fn core_timed_forced_pair_pack_array_v1(pair: i64) -> i64
+extern fn core_timed_forced_pair_pack_tuple_v1(pair: i64) -> *mut u8
+extern fn core_timed_forced_pair_drop_v1(pair: i64) -> bool
+extern fn core_timed_metrics_capture_wait_begin_v1(owner: i64) -> bool
+extern fn core_timed_metrics_capture_wait_finish_v1(owner: i64, usage_valid: bool, rss_kib: i64, user_sec: i64, user_usec: i64, system_sec: i64, system_usec: i64) -> bool
+extern fn core_timed_result_pack_array_v1(stdout: i64, stdout_len: i64, stderr: i64, stderr_len: i64, wait_status: i64, use_exit_status: bool) -> i64
+extern fn core_timed_result_pack_tuple_v1(stdout: i64, stdout_len: i64, stderr: i64, stderr_len: i64, wait_status: i64, use_exit_status: bool) -> *mut u8
+@unsafe(reason: "read fresh result strings before discarding an unpublished tagged array", capabilities: [ffi, raw_ptr])
+extern fn rt_array_get(array: i64, index: i64) -> i64
+@unsafe(reason: "release the unpublished shallow result container", capabilities: [ffi, raw_ptr])
+extern fn rt_array_free(array: i64)
+@unsafe(reason: "release an unpublished lowered tuple allocation", capabilities: [ffi, raw_ptr])
+extern fn rt_free(tuple: i64)
+@unsafe(reason: "release a fresh result string never published to its caller", capabilities: [ffi, raw_ptr])
+extern fn rt_string_free(text_value: i64) -> i64
+
+val CONTROLLER_PID = 0
+val CONTROLLER_WORKER = 8
+val CONTROLLER_PAIR = 16
+val CONTROLLER_STOPPED = 24
+val CONTROLLER_READERS_STATE = 32
+val CONTROLLER_DRAIN_POSTED = 40
+val CONTROLLER_SETTLED = 48
+val CONTROLLER_METRICS_STATE = 56
+val CONTROLLER_RESULT_STATE = 64
+val CONTROLLER_OUT_LEN = 72
+val CONTROLLER_ERR_LEN = 80
+val CONTROLLER_READERS = 88
+val CONTROLLER_RECEIPT = 104
+val CONTROLLER_DEADLINE = 192
+val CONTROLLER_CUTOFF = 200
+val CONTROLLER_CLOCK = 208
+val CONTROLLER_TIMEOUT_MS = 224
+val CONTROLLER_CANCEL_REQUEST = 232
+val CONTROLLER_FORCED_PHASE = 240
+val CONTROLLER_UNBOUNDED = 248
+val CONTROLLER_LEADER_OBSERVED = 256
+val CONTROLLER_BYTES = 264
+
+val RECEIPT_REASON = 0
+val RECEIPT_STATUS = 8
+val RECEIPT_PID = 16
+val RECEIPT_USAGE_VALID = 24
+val RECEIPT_RSS = 32
+val RECEIPT_USER_SEC = 40
+val RECEIPT_USER_USEC = 48
+val RECEIPT_SYS_SEC = 56
+val RECEIPT_SYS_USEC = 64
+val RECEIPT_STOP_POSTED = 72
+val RECEIPT_EXEC_ERRNO = 80
+
+val CONTROLLER_NO_READERS = 0
+val CONTROLLER_READERS_ADOPTED = 1
+val CONTROLLER_READERS_REJECTED = -1
+val CONTROLLER_STREAM_EOF = 2
+val CONTROLLER_STREAM_READ_ERROR = 3
+val CONTROLLER_POLL_FAILURE = 1
+val CONTROLLER_ABANDON = 2
+val CONTROLLER_DESCENDANT_GRACE = 3
+val CONTROLLER_FORCED_FROZEN = 1
+val CONTROLLER_FORCED_SETTLED = 2
+
+@always_inline
+fn controller_get(frame: i64, slot: i64) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]): spl_load_i64(frame, slot)
+
+@always_inline
+fn controller_set(frame: i64, slot: i64, word: i64):
+    unsafe(capabilities: [ffi, raw_ptr]): spl_store_i64(frame, slot, word)
+
+@always_inline
+fn controller_owns(frame: i64) -> bool:
+    if frame <= 0: return false
+    unsafe(capabilities: [ffi]): (getpid() as i64) == controller_get(frame, CONTROLLER_PID)
+
+fn controller_stream(frame: i64, is_stderr: bool) -> i64:
+    core_timed_forced_pair_stream_v1(controller_get(frame, CONTROLLER_PAIR), is_stderr)
+
+@representation_boundary(kind: "ffi", reason: "reserve both exclusive streams and receipt storage before launch", reviewers: ["codex"], capabilities: ["ffi", "raw_ptr"])
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_controller_reserve_v1() -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val pid = getpid()
+        if pid <= 0: return 0
+        val frame = calloc(1u64, CONTROLLER_BYTES as u64) as i64
+        if frame <= 0: return 0
+        controller_set(frame, CONTROLLER_PID, pid as i64)
+        val pair = core_timed_forced_pair_reserve_v1()
+        if pair <= 0:
+            free(frame as *mut u8)
+            return 0
+        controller_set(frame, CONTROLLER_PAIR, pair)
+        frame
+
+# On success the frame owns the worker handle. The launcher still retains
+# the immutable launch-input allocations through a consuming collection.
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_controller_bind_v1(frame: i64, owner: i64) -> bool:
+    controller_bind(frame, owner, 0)
+
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_controller_bind_timed_v1(frame: i64, owner: i64, timeout_ms: i64) -> bool:
+    if timeout_ms <= 0: return false
+    controller_bind(frame, owner, timeout_ms)
+
+fn controller_bind(frame: i64, owner: i64, timeout_ms: i64) -> bool:
+    if owner <= 0 or not controller_bindable(frame):
+        return false
+    val deadline = core_timed_owner_deadline_v1(owner)
+    if deadline <= 0: return false
+    controller_set(frame, CONTROLLER_DEADLINE, deadline)
+    controller_set(frame, CONTROLLER_TIMEOUT_MS, timeout_ms)
+    controller_set(frame, CONTROLLER_WORKER, owner)
+    true
+
+fn controller_bindable(frame: i64) -> bool:
+    controller_owns(frame) and controller_get(frame, CONTROLLER_WORKER) == 0 and
+        controller_get(frame, CONTROLLER_SETTLED) == 0
+
+# The worker copies launch inputs synchronously into its own storage.
+# argc includes argv[0]. On success this frame owns the handle before
+# sampling any worker state.
+# 1 ready, 0 no new owner, -1 active owner with unavailable cutoff and
+# cleanup only. A -1 frame still needs consuming collection or transfer.
+pub fn core_timed_controller_start_owned_v1(frame: i64, path: i64, argv: i64, argc: i64, input: i64, timeout_ms: i64) -> i64:
+    controller_start_capture(frame, path, argv, argc, input, timeout_ms, false)
+
+# Use the owned execvp launch plan, with the same ownership statuses.
+pub fn core_timed_controller_start_execvp_v1(frame: i64, command: i64, argv: i64, argc: i64, input: i64, timeout_ms: i64) -> i64:
+    controller_start_capture(frame, command, argv, argc, input, timeout_ms, true)
+
+fn controller_start_capture(frame: i64, command: i64, argv: i64, argc: i64, input: i64, timeout_ms: i64, search: bool) -> i64:
+    if (timeout_ms <= 0 and not search) or not controller_bindable(frame): return 0
+    val owner = if search:
+        core_timed_owner_start_capture_execvp_v1(command, argv, argc, input, timeout_ms)
+    else:
+        core_timed_owner_start_capture_owned_v1(command, argv, argc, input, timeout_ms)
+    if owner <= 0: return 0
+    controller_set(frame, CONTROLLER_WORKER, owner)
+    controller_set(frame, CONTROLLER_TIMEOUT_MS, if timeout_ms > 0: timeout_ms else: 0)
+    if search and timeout_ms <= 0:
+        controller_set(frame, CONTROLLER_UNBOUNDED, 1)
+    val deadline = core_timed_owner_deadline_v1(owner)
+    if deadline <= 0:
+        controller_set(frame, CONTROLLER_CUTOFF, 1)
+        return -1
+    controller_set(frame, CONTROLLER_DEADLINE, deadline)
+    1
+
+# The frame keeps the worker's exact absolute cutoff after collection.
+# 0 still inside the budget, 2 expired, or -1 if the clock is unavailable.
+fn controller_deadline_status(frame: i64) -> i64:
+    if controller_get(frame, CONTROLLER_CUTOFF) != 0: return 2
+    val deadline = controller_get(frame, CONTROLLER_DEADLINE)
+    if deadline <= 0: return -1
+    val now = core_timed_owner_now_v1(frame + CONTROLLER_CLOCK)
+    if now < 0: return -1
+    if now >= deadline:
+        controller_set(frame, CONTROLLER_CUTOFF, 1)
+        return 2
+    0
+
+# Only a virgin frame proves a declined start. After admission require a
+# consuming receipt. The worker records every successful fork's positive
+# PID before it can return a post-fork failure, including a lost wait.
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_controller_spawn_refused_v1(frame: i64, started: i64) -> bool:
+    if started == 0: return controller_bindable(frame)
+    if started != 1 or not controller_owns(frame): return false
+    if controller_get(frame, CONTROLLER_SETTLED) != 1 or controller_get(frame, CONTROLLER_WORKER) != 0 or
+            controller_get(frame, CONTROLLER_READERS_STATE) != CONTROLLER_NO_READERS or
+            controller_get(frame, CONTROLLER_STOPPED) != 0 or controller_get(frame, CONTROLLER_CANCEL_REQUEST) != 0:
+        return false
+    val receipt = frame + CONTROLLER_RECEIPT
+    if controller_get(receipt, RECEIPT_REASON) != 3 or controller_get(receipt, RECEIPT_PID) != 0 or
+            controller_get(receipt, RECEIPT_USAGE_VALID) != 0 or controller_get(receipt, RECEIPT_STOP_POSTED) != 0:
+        return false
+    controller_deadline_status(frame) == 0
+
+# This is the worker's admitted run deadline, cached before collection can
+# consume that worker. An unavailable deadline is a cleanup-only start.
+pub fn core_timed_controller_run_deadline_v1(frame: i64) -> i64:
+    if not controller_owns(frame): return -1
+    val deadline = controller_get(frame, CONTROLLER_DEADLINE)
+    if deadline > 0: return deadline
+    return -1
+
+fn controller_valid_fd(fd: i64) -> bool:
+    fd >= 0 and fd <= 2147483647
+
+fn controller_close_unattached(fd: i64):
+    if controller_valid_fd(fd):
+        unsafe(capabilities: [ffi]):
+            close(fd as i32)
+
+fn controller_reject_readers(frame: i64, owner: i64):
+    controller_set(frame, CONTROLLER_READERS_STATE, CONTROLLER_READERS_REJECTED)
+    # A worker already joined or racing a signal may refuse the event.
+    # Keep its handle and launch borrows until collect reports consumption.
+    val _ = core_timed_owner_notify_v1(owner, 1)
+
+fn controller_claim_readers(frame: i64, owner: i64) -> i64:
+    val claim = core_timed_owner_readers_v1(owner, frame + CONTROLLER_READERS)
+    if claim != 1: return claim
+    val out_fd = controller_get(frame, CONTROLLER_READERS)
+    val err_fd = controller_get(frame, CONTROLLER_READERS + 8)
+    if not controller_valid_fd(out_fd) or not controller_valid_fd(err_fd) or out_fd == err_fd:
+        controller_close_unattached(out_fd)
+        if err_fd != out_fd: controller_close_unattached(err_fd)
+        controller_reject_readers(frame, owner)
+        return -1
+    val adopted = core_timed_forced_pair_adopt_v1(controller_get(frame, CONTROLLER_PAIR), out_fd as i32, err_fd as i32)
+    if adopted < 0:
+        controller_close_unattached(out_fd)
+        controller_close_unattached(err_fd)
+    if adopted != 1:
+        controller_reject_readers(frame, owner)
+        return -1
+    controller_set(frame, CONTROLLER_READERS_STATE, CONTROLLER_READERS_ADOPTED)
+    1
+
+# -1 invalid, 0 pending, 1 consumed, 2 overdue but still owned, 3 joined
+# with initially unclaimed readers. On 3 claim the pair before the next
+# collection attempt. Only consumption ends the worker's launch borrows.
+pub fn core_timed_controller_collect_v1(frame: i64) -> i64:
+    if not controller_owns(frame): return -1
+    if controller_get(frame, CONTROLLER_SETTLED) != 0: return 1
+    val owner = controller_get(frame, CONTROLLER_WORKER)
+    if owner <= 0: return -1
+    val status = core_timed_owner_collect_capture_exec_v1(owner, frame + CONTROLLER_RECEIPT)
+    if status == 1:
+        controller_set(frame, CONTROLLER_WORKER, 0)
+        controller_set(frame, CONTROLLER_SETTLED, 1)
+    elif status == 2:
+        controller_set(frame, CONTROLLER_CUTOFF, 1)
+    elif status == 3 and controller_get(frame, CONTROLLER_READERS_STATE) == CONTROLLER_NO_READERS:
+        val _ = controller_claim_readers(frame, owner)
+    status
+
+# An abandoning controller can request cancellation, then keep collecting
+# or transfer the frame and launch storage to one sequential cleanup owner.
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_controller_cancel_v1(frame: i64) -> bool:
+    controller_request_cancel(frame, CONTROLLER_ABANDON)
+
+# A failed outer poll requests the C poll/wait-failure path. This records
+# intent, not proof that the worker signaled. The consuming receipt must
+# independently confirm the stop marker and report cancellation.
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_controller_poll_failure_v1(frame: i64) -> bool:
+    if not controller_owns(frame) or controller_get(frame, CONTROLLER_READERS_STATE) != CONTROLLER_READERS_ADOPTED:
+        return false
+    controller_request_cancel(frame, CONTROLLER_POLL_FAILURE)
+
+# The leader remains the worker's unreaped child. Foreground polling
+# may observe its exit without acquiring any signal or wait authority.
+pub fn core_timed_controller_leader_state_v1(frame: i64) -> i64:
+    if not controller_owns(frame): return -1
+    val owner = controller_get(frame, CONTROLLER_WORKER)
+    if owner <= 0: return -1
+    if controller_get(frame, CONTROLLER_LEADER_OBSERVED) != 0: return 1
+    val observed = core_timed_owner_leader_state_v1(owner)
+    if observed == 1: controller_set(frame, CONTROLLER_LEADER_OBSERVED, 1)
+    observed
+
+# Only an unbounded ordinary launch with unfinished adopted readers can
+# accrue a descendant idle interval. No descriptor means no idle credit.
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_controller_reader_grace_v1(frame: i64) -> bool:
+    if not controller_owns(frame) or controller_get(frame, CONTROLLER_WORKER) <= 0 or
+            controller_get(frame, CONTROLLER_UNBOUNDED) != 1 or
+            controller_get(frame, CONTROLLER_READERS_STATE) != CONTROLLER_READERS_ADOPTED or
+            controller_get(frame, CONTROLLER_STOPPED) != 0 or
+            controller_get(frame, CONTROLLER_CANCEL_REQUEST) != 0:
+        return false
+    core_timed_capture_stream_fd_v1(controller_stream(frame, false)) >= 0 or
+        core_timed_capture_stream_fd_v1(controller_stream(frame, true)) >= 0
+
+# The foreground has counted the 40 actual idle polls. Never infer
+# leader exit or idle cleanup from cancellation alone.
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_controller_descendant_grace_v1(frame: i64) -> bool:
+    if not core_timed_controller_reader_grace_v1(frame) or core_timed_controller_leader_state_v1(frame) != 1:
+        return false
+    controller_request_cancel(frame, CONTROLLER_DESCENDANT_GRACE)
+
+fn controller_request_cancel(frame: i64, cause: i64) -> bool:
+    if not controller_owns(frame): return false
+    val owner = controller_get(frame, CONTROLLER_WORKER)
+    if owner <= 0: return false
+    val requested = controller_get(frame, CONTROLLER_CANCEL_REQUEST)
+    if requested != 0: return requested == cause
+    if core_timed_owner_notify_v1(owner, 1) != 0: return false
+    controller_set(frame, CONTROLLER_CANCEL_REQUEST, cause)
+    true
+
+# Return 2 while the live worker has posted a stop. A failed marker probe
+# cannot authorize normal reads or a drain acknowledgement.
+fn controller_observe_stop(frame: i64, owner: i64) -> i64:
+    if controller_get(frame, CONTROLLER_STOPPED) != 0: return 2
+    val state = core_timed_owner_stop_state_v1(owner)
+    if state == 0: return 0
+    if state != 1: return -1
+    controller_set(frame, CONTROLLER_STOPPED, 1)
+    2
+
+fn controller_guard_outcome(frame: i64, status: i64) -> i64:
+    if status >= 0: return 0
+    if status != -2: return -1
+    controller_set(frame, CONTROLLER_STOPPED, 1)
+    2
+
+fn controller_reader_terminal(stream: i64) -> bool:
+    val state = core_timed_capture_stream_state_v1(stream)
+    state == CONTROLLER_STREAM_EOF or state == CONTROLLER_STREAM_READ_ERROR
+
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_controller_reader_fd_v1(frame: i64, is_stderr: bool) -> i64:
+    if not controller_owns(frame) or controller_get(frame, CONTROLLER_WORKER) <= 0 or
+            controller_get(frame, CONTROLLER_READERS_STATE) != CONTROLLER_READERS_ADOPTED or
+            controller_get(frame, CONTROLLER_STOPPED) != 0 or
+            controller_get(frame, CONTROLLER_CANCEL_REQUEST) != 0:
+        return -1
+    if controller_deadline_status(frame) != 0: return -1
+    core_timed_capture_stream_fd_v1(controller_stream(frame, is_stderr))
+
+# Record an individual POLLERR/POLLNVAL only while the worker's live
+# stop guard authenticates the observation. This differs from poll() failure.
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_controller_note_poll_error_v1(frame: i64, is_stderr: bool) -> i64:
+    if not controller_owns(frame) or controller_get(frame, CONTROLLER_READERS_STATE) != CONTROLLER_READERS_ADOPTED:
+        return -1
+    val owner = controller_get(frame, CONTROLLER_WORKER)
+    if owner <= 0: return -1
+    if controller_get(frame, CONTROLLER_CANCEL_REQUEST) != 0 or controller_get(frame, CONTROLLER_STOPPED) != 0:
+        return 2
+    val budget = controller_deadline_status(frame)
+    if budget != 0: return budget
+    controller_guard_outcome(frame, core_timed_capture_stream_note_poll_error_guarded_v1(controller_stream(frame, is_stderr), owner))
+
+# Execute one normal capture turn without waiting. Once the worker has
+# reported deadline, joined, or failed, take no further normal reads. An
+# EOF racing a worker kill cannot produce a public result: only receipt
+# reason 0 can later use the clean packer.
+pub fn core_timed_controller_clean_turn_v1(frame: i64) -> i64:
+    core_timed_controller_clean_turn_polled_v1(frame, 17, 17)
+
+fn controller_read_polled(frame: i64, owner: i64, stream: i64, events: i64) -> i64:
+    # POLLIN/POLLHUP can carry data even when POLLERR was also reported.
+    if (events & 17) != 0 and (events & 32) == 0:
+        val read_status = controller_guard_outcome(frame,
+            core_timed_capture_stream_drain_guarded_v1(stream, owner))
+        if read_status != 0: return read_status
+    if (events & 40) != 0: # POLLERR/POLLNVAL
+        return controller_guard_outcome(frame, core_timed_capture_stream_note_poll_error_guarded_v1(stream, owner))
+    0
+
+pub fn core_timed_controller_clean_turn_polled_v1(frame: i64, out_events: i64, err_events: i64) -> i64:
+    val status = core_timed_controller_collect_v1(frame)
+    if status != 0: return status
+    val before_readers = controller_deadline_status(frame)
+    if before_readers != 0: return before_readers
+    if controller_get(frame, CONTROLLER_STOPPED) != 0 or controller_get(frame, CONTROLLER_CANCEL_REQUEST) != 0:
+        return 2
+    val owner = controller_get(frame, CONTROLLER_WORKER)
+    val readers = controller_get(frame, CONTROLLER_READERS_STATE)
+    if readers == CONTROLLER_READERS_REJECTED: return -1
+    if readers == CONTROLLER_NO_READERS:
+        val claim = controller_claim_readers(frame, owner)
+        if claim != 1: return claim
+        val after_claim = controller_deadline_status(frame)
+        if after_claim != 0: return after_claim
+    val stdout = controller_stream(frame, false)
+    val stderr = controller_stream(frame, true)
+    val out_read = controller_read_polled(frame, owner, stdout, out_events)
+    if out_read != 0: return out_read
+    val before_err = controller_deadline_status(frame)
+    if before_err != 0: return before_err
+    val err_read = controller_read_polled(frame, owner, stderr, err_events)
+    if err_read != 0: return err_read
+    val after_reads = controller_deadline_status(frame)
+    if after_reads != 0: return after_reads
+    # A terminal error ends this reader's normal drain. Keep its marker
+    # and retained fd, and let the worker observe the genuine child exit.
+    if controller_reader_terminal(stdout) and controller_reader_terminal(stderr) and
+            controller_get(frame, CONTROLLER_DRAIN_POSTED) == 0:
+        val before_eof = controller_deadline_status(frame)
+        if before_eof != 0: return before_eof
+        val marker = controller_observe_stop(frame, owner)
+        if marker != 0: return marker
+        if core_timed_owner_notify_v1(owner, 0) != 0: return -1
+        controller_set(frame, CONTROLLER_DRAIN_POSTED, 1)
+    0
+
+# The original caller has already entered its metrics path. Only after a
+# real reader admission do we reset its capture sample. A process-local
+# cleanup owner must never start metrics on a different calling thread.
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_controller_metrics_begin_v1(frame: i64) -> bool:
+    if not controller_owns(frame) or controller_get(frame, CONTROLLER_READERS_STATE) != CONTROLLER_READERS_ADOPTED:
+        return false
+    if controller_get(frame, CONTROLLER_METRICS_STATE) != 0:
+        return false
+    if not core_timed_metrics_capture_wait_begin_v1(frame): return false
+    controller_set(frame, CONTROLLER_METRICS_STATE, 1)
+    true
+
+# A returning caller can retire metrics without a receipt while leaving
+# the worker live. Later cleanup cannot publish into that caller's TLS.
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_controller_metrics_finish_v1(frame: i64, use_receipt: bool) -> bool:
+    if not controller_owns(frame) or controller_get(frame, CONTROLLER_METRICS_STATE) != 1:
+        return false
+    if use_receipt and controller_get(frame, CONTROLLER_SETTLED) == 0:
+        return false
+    val receipt = frame + CONTROLLER_RECEIPT
+    val valid = use_receipt and controller_get(receipt, RECEIPT_USAGE_VALID) == 1
+    if not core_timed_metrics_capture_wait_finish_v1(frame, valid, controller_get(receipt, RECEIPT_RSS),
+        controller_get(receipt, RECEIPT_USER_SEC), controller_get(receipt, RECEIPT_USER_USEC),
+        controller_get(receipt, RECEIPT_SYS_SEC), controller_get(receipt, RECEIPT_SYS_USEC)):
+        return false
+    controller_set(frame, CONTROLLER_METRICS_STATE, 2)
+    true
+
+# Retire on the original caller before handing off a live controller to
+# an independent cleanup owner. No active TLS edge needs no work.
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_controller_retire_late_metrics_v1(frame: i64) -> bool:
+    if not controller_owns(frame): return false
+    if controller_get(frame, CONTROLLER_METRICS_STATE) != 1: return true
+    core_timed_controller_metrics_finish_v1(frame, false)
+
+fn controller_prepare_result(frame: i64) -> bool:
+    if not controller_owns(frame) or controller_get(frame, CONTROLLER_SETTLED) == 0 or
+            controller_get(frame, CONTROLLER_DRAIN_POSTED) == 0 or
+            controller_get(frame, CONTROLLER_RECEIPT + RECEIPT_USAGE_VALID) != 1 or
+            controller_get(frame, CONTROLLER_RECEIPT + RECEIPT_STOP_POSTED) != 0 or
+            controller_get(frame, CONTROLLER_STOPPED) != 0 or
+            controller_get(frame, CONTROLLER_CANCEL_REQUEST) != 0:
+        return false
+    if controller_deadline_status(frame) != 0: return false
+    val rendered = controller_get(frame, CONTROLLER_RESULT_STATE)
+    if rendered != 0: return rendered == 1
+    val stderr = controller_stream(frame, true)
+    val receipt = frame + CONTROLLER_RECEIPT
+    val reason = controller_get(receipt, RECEIPT_REASON)
+    if reason == 5:
+        # Only the consuming receipt from an ordinary exec attempt can
+        # authenticate this diagnostic. Generic setup failure stays absent.
+        val error = controller_get(receipt, RECEIPT_EXEC_ERRNO)
+        if error < 0 or not core_timed_capture_stream_append_exec_error_v1(stderr, error):
+            return false
+    elif reason != 0:
+        return false
+    val out_len = core_timed_capture_stream_finish_v1(controller_stream(frame, false), false, 0)
+    val err_len = core_timed_capture_stream_finish_v1(stderr, true, 0)
+    if out_len < 0 or err_len < 0: return false
+    controller_set(frame, CONTROLLER_OUT_LEN, out_len)
+    controller_set(frame, CONTROLLER_ERR_LEN, err_len)
+    controller_set(frame, CONTROLLER_RESULT_STATE, 1)
+    true
+
+# The capture bytes stay immutable through a failed packing attempt.
+# One successful publication consumes the frame's result eligibility.
+@representation_boundary(kind: "ffi", reason: "release unpublished tagged result ownership if staging crossed the cutoff", reviewers: ["codex"], capabilities: ["ffi", "raw_ptr"])
+pub fn core_timed_controller_pack_clean_array_v1(frame: i64) -> i64:
+    if not controller_prepare_result(frame): return 0
+    val stdout = core_timed_capture_stream_data_v1(controller_stream(frame, false))
+    val stderr = core_timed_capture_stream_data_v1(controller_stream(frame, true))
+    if controller_deadline_status(frame) != 0: return 0
+    val result = core_timed_result_pack_array_v1(stdout, controller_get(frame, CONTROLLER_OUT_LEN),
+        stderr, controller_get(frame, CONTROLLER_ERR_LEN), controller_get(frame, CONTROLLER_RECEIPT + RECEIPT_STATUS), true)
+    if result <= 0: return 0
+    if controller_deadline_status(frame) != 0:
+        unsafe(capabilities: [ffi, raw_ptr]):
+            val out_text = rt_array_get(result, 0)
+            val err_text = rt_array_get(result, 1)
+            rt_array_free(result)
+            rt_string_free(out_text)
+            rt_string_free(err_text)
+        return 0
+    controller_set(frame, CONTROLLER_RESULT_STATE, 2)
+    result
+
+@representation_boundary(kind: "ffi", reason: "release unpublished raw tuple ownership if staging crossed the cutoff", reviewers: ["codex"], capabilities: ["ffi", "raw_ptr"])
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_controller_pack_clean_tuple_v1(frame: i64) -> *mut u8:
+    if not controller_prepare_result(frame): return 0 as *mut u8
+    val stdout = core_timed_capture_stream_data_v1(controller_stream(frame, false))
+    val stderr = core_timed_capture_stream_data_v1(controller_stream(frame, true))
+    if controller_deadline_status(frame) != 0: return 0 as *mut u8
+    val result = core_timed_result_pack_tuple_v1(stdout, controller_get(frame, CONTROLLER_OUT_LEN),
+        stderr, controller_get(frame, CONTROLLER_ERR_LEN), controller_get(frame, CONTROLLER_RECEIPT + RECEIPT_STATUS), true)
+    val tuple = result as i64
+    if tuple <= 0: return 0 as *mut u8
+    if controller_deadline_status(frame) != 0:
+        val out_text = controller_get(tuple, 0)
+        val err_text = controller_get(tuple, 8)
+        unsafe(capabilities: [ffi, raw_ptr]):
+            rt_free(tuple)
+            rt_string_free(out_text)
+            rt_string_free(err_text)
+        return 0 as *mut u8
+    controller_set(frame, CONTROLLER_RESULT_STATE, 2)
+    result
+
+# Only a consuming receipt can authenticate forced output. A marker read
+# while the worker was live stops normal reads but is not a substitute.
+fn controller_prepare_forced(frame: i64) -> bool:
+    if not controller_owns(frame) or controller_get(frame, CONTROLLER_SETTLED) == 0 or
+            controller_get(frame, CONTROLLER_READERS_STATE) != CONTROLLER_READERS_ADOPTED or
+            controller_get(frame, CONTROLLER_DEADLINE) <= 0 or
+            controller_get(frame, CONTROLLER_RECEIPT + RECEIPT_STOP_POSTED) != 1:
+        return false
+    val requested = controller_get(frame, CONTROLLER_CANCEL_REQUEST)
+    if requested == CONTROLLER_ABANDON: return false
+    val receipt = frame + CONTROLLER_RECEIPT
+    val outcome = controller_get(receipt, RECEIPT_REASON)
+    val timeout_ms = controller_get(frame, CONTROLLER_TIMEOUT_MS)
+    var cause = 0
+    if outcome == 1 and timeout_ms > 0:
+        cause = 1
+    elif outcome == 2 and requested == CONTROLLER_POLL_FAILURE:
+        cause = 2
+    elif outcome == 2 and requested == CONTROLLER_DESCENDANT_GRACE and controller_get(frame, CONTROLLER_UNBOUNDED) == 1:
+        cause = 3
+    if cause == 0: return false
+    val pair = controller_get(frame, CONTROLLER_PAIR)
+    val phase = controller_get(frame, CONTROLLER_FORCED_PHASE)
+    if phase == CONTROLLER_FORCED_SETTLED: return true
+    if phase == 0:
+        if not core_timed_forced_pair_freeze_v1(pair, cause): return false
+        controller_set(frame, CONTROLLER_FORCED_PHASE, CONTROLLER_FORCED_FROZEN)
+    if not core_timed_forced_pair_settled_v1(pair, timeout_ms, controller_get(receipt, RECEIPT_STATUS),
+        controller_get(receipt, RECEIPT_USAGE_VALID) == 1):
+        return false
+    controller_set(frame, CONTROLLER_FORCED_PHASE, CONTROLLER_FORCED_SETTLED)
+    true
+
+# After consuming collection, the outer controller can poll both private
+# cleanup readers with the shared deadline returned here.
+pub fn core_timed_controller_forced_turn_v1(frame: i64) -> i64:
+    if not controller_prepare_forced(frame): return -1
+    core_timed_forced_pair_tail_step_v1(controller_get(frame, CONTROLLER_PAIR))
+
+# Initializes forced settlement and its shared tail deadline without
+# performing any reads. The poll driver can then wait for both fds.
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_controller_prepare_forced_poll_v1(frame: i64) -> bool:
+    controller_prepare_forced(frame)
+
+pub fn core_timed_controller_forced_turn_polled_v1(frame: i64, out_events: i64, err_events: i64) -> i64:
+    if not controller_prepare_forced(frame): return -1
+    core_timed_forced_pair_tail_polled_v1(controller_get(frame, CONTROLLER_PAIR), out_events, err_events)
+
+pub fn core_timed_controller_end_forced_poll_v1(frame: i64) -> i64:
+    if not controller_prepare_forced(frame): return -1
+    core_timed_forced_pair_end_tail_v1(controller_get(frame, CONTROLLER_PAIR))
+
+pub fn core_timed_controller_forced_deadline_v1(frame: i64) -> i64:
+    if not controller_owns(frame) or controller_get(frame, CONTROLLER_FORCED_PHASE) != CONTROLLER_FORCED_SETTLED:
+        return -1
+    core_timed_forced_pair_tail_deadline_v1(controller_get(frame, CONTROLLER_PAIR))
+
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_controller_forced_fd_v1(frame: i64, is_stderr: bool) -> i64:
+    if not controller_owns(frame) or controller_get(frame, CONTROLLER_FORCED_PHASE) != CONTROLLER_FORCED_SETTLED:
+        return -1
+    core_timed_forced_pair_tail_fd_v1(controller_get(frame, CONTROLLER_PAIR), is_stderr)
+
+pub fn core_timed_controller_pack_forced_array_v1(frame: i64) -> i64:
+    if not controller_owns(frame) or controller_get(frame, CONTROLLER_FORCED_PHASE) != CONTROLLER_FORCED_SETTLED:
+        return 0
+    val result = core_timed_forced_pair_pack_array_v1(controller_get(frame, CONTROLLER_PAIR))
+    if result > 0: controller_set(frame, CONTROLLER_RESULT_STATE, 2)
+    result
+
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_controller_pack_forced_tuple_v1(frame: i64) -> *mut u8:
+    if not controller_owns(frame) or controller_get(frame, CONTROLLER_FORCED_PHASE) != CONTROLLER_FORCED_SETTLED:
+        return 0 as *mut u8
+    val result = core_timed_forced_pair_pack_tuple_v1(controller_get(frame, CONTROLLER_PAIR))
+    if (result as i64) > 0: controller_set(frame, CONTROLLER_RESULT_STATE, 2)
+    result
+
+@representation_boundary(kind: "ffi", reason: "release readers and frame only after no worker or metrics edge can reference it", reviewers: ["codex"], capabilities: ["ffi", "raw_ptr"])
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_controller_drop_v1(frame: i64) -> bool:
+    if not controller_owns(frame) or controller_get(frame, CONTROLLER_WORKER) != 0 or
+            controller_get(frame, CONTROLLER_METRICS_STATE) == 1:
+        return false
+    if not core_timed_forced_pair_drop_v1(controller_get(frame, CONTROLLER_PAIR)): return false
+    unsafe(capabilities: [ffi, raw_ptr]):
+        free(frame as *mut u8)
+    true
+@end
+@end

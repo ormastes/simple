@@ -197,3 +197,24 @@ value is spawning a real binary as a subprocess and comparing captured output.
 In-process specs cannot reach that, and the `*_gate_spec.spl` pattern only greps
 source text for expected strings, which here would vacuously assert this
 script's own text. The gate script and its fixtures are the test.
+
+## Stage 4 Pure-Simple Family Admission & Native Link Contract (2026-12-15)
+
+For the pure-Simple Stage 4 CLI (`runtime_owner=simple`, `--runtime-bundle=simple-core`
+with `--backend llvm` on `aarch64-unknown-linux-gnu`), link projection is gated by
+[`stage4_pure_family_admission.spl`](../../../src/compiler/70.backend/backend/stage4_pure_family_admission.spl),
+[`llvm_native_link_stage4_projection.spl`](../../../src/compiler/70.backend/backend/llvm_native_link_stage4_projection.spl),
+[`stage4_symbol_closure.spl`](../../../src/compiler/70.backend/backend/stage4_symbol_closure.spl), and
+[`native_link_receipt_v1.spl`](../../../src/compiler/80.driver/driver_build/native_link_receipt_v1.spl):
+
+- Policy (`simple-runtime-owner-policy/v1`, pinned via `SIMPLE_STAGE4_PURE_POLICY_SHA256`) and
+  per-family receipts (`simple-stage4-pure-family/v1`, `provenance: "pure-simple-source"`)
+  bind exact source revision, target triple, and SHA-256 of each selected `libsimple_*.a`
+  archive before Stage 4 link selection.
+- Fallbacks to `c`, `rust`, legacy C archives, or unpinned provider paths are rejected fail-closed
+  by `llvm_stage4_pure_route_v1`, `stage4_admit_pure_families_v1`, and
+  `stage4_resolve_requested_archive_owners`.
+- SPipe behavioral spec:
+  `test/03_system/app/compiler/feature/stage4_pure_runtime_and_slot_guards_spec.spl`
+  (unit specs: `stage4_pure_projection_spec.spl`, `stage4_final_symbol_closure_spec.spl`,
+  `native_link_receipt_v1_spec.spl`).

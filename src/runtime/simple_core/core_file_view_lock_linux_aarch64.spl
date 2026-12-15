@@ -1,0 +1,138 @@
+# Lock owner for Linux AArch64 LP64 glibc file views. Startup calls start once
+# on the initial thread before workers or fork. Successful initialization
+# lives until process exit because libc retains these atfork callbacks.
+@when(os="linux"):
+@when(arch="aarch64"):
+
+@unsafe(reason: "allocate aligned process-lifetime storage for the two glibc locks", capabilities: [ffi, raw_ptr])
+extern fn calloc(count: u64, size: u64) -> *mut u8
+@unsafe(reason: "release unpublished lock storage when initialization fails", capabilities: [ffi, raw_ptr])
+extern fn free(storage: *mut u8)
+@unsafe(reason: "initialize the process-private descriptor mutex", capabilities: [ffi, raw_ptr])
+extern fn pthread_mutex_init(lock: *mut u8, attr: *const u8) -> i32
+@unsafe(reason: "discard an initialized but unpublished descriptor mutex", capabilities: [ffi, raw_ptr])
+extern fn pthread_mutex_destroy(lock: *mut u8) -> i32
+@unsafe(reason: "serialize file-view descriptor registry use", capabilities: [ffi, raw_ptr])
+extern fn pthread_mutex_lock(lock: *mut u8) -> i32
+@unsafe(reason: "release the descriptor mutex owned by this thread", capabilities: [ffi, raw_ptr])
+extern fn pthread_mutex_unlock(lock: *mut u8) -> i32
+@unsafe(reason: "initialize the process-private map registry rwlock", capabilities: [ffi, raw_ptr])
+extern fn pthread_rwlock_init(lock: *mut u8, attr: *const u8) -> i32
+@unsafe(reason: "discard an initialized but unpublished map rwlock", capabilities: [ffi, raw_ptr])
+extern fn pthread_rwlock_destroy(lock: *mut u8) -> i32
+@unsafe(reason: "pin live map registry entries for readers", capabilities: [ffi, raw_ptr])
+extern fn pthread_rwlock_rdlock(lock: *mut u8) -> i32
+@unsafe(reason: "serialize map mutations and prepare for process fork", capabilities: [ffi, raw_ptr])
+extern fn pthread_rwlock_wrlock(lock: *mut u8) -> i32
+@unsafe(reason: "release the map lock held by this thread", capabilities: [ffi, raw_ptr])
+extern fn pthread_rwlock_unlock(lock: *mut u8) -> i32
+@unsafe(reason: "register process-lifetime native callbacks with the glibc fork lifecycle", capabilities: [ffi, raw_ptr])
+extern fn __register_atfork(prepare: fn(), parent: fn(), child: fn(), dso_handle: *mut u8) -> i32
+@unsafe(reason: "terminate without cleanup if a void fork callback cannot preserve lock ownership", capabilities: [ffi])
+extern fn _exit(code: i32)
+
+val FILE_VIEW_GLIBC_MUTEX_BYTES = 48
+val FILE_VIEW_GLIBC_RWLOCK_BYTES = 56
+var file_view_glibc_locks: i64 = 0
+
+@representation_boundary(kind: "ffi", reason: "Acquire descriptor then map lock before cloning the registry state", reviewers: ["astra_fileview_probe"], capabilities: ["ffi", "raw_ptr"])
+fn file_view_lock_prepare_fork():
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val base = file_view_glibc_locks
+        if pthread_mutex_lock(base as *mut u8) != 0:
+            _exit(127)
+        if pthread_rwlock_wrlock((base + FILE_VIEW_GLIBC_MUTEX_BYTES) as *mut u8) != 0:
+            _exit(127)
+
+@representation_boundary(kind: "ffi", reason: "Release map then descriptor lock in the parent after fork", reviewers: ["astra_fileview_probe"], capabilities: ["ffi", "raw_ptr"])
+fn file_view_lock_parent_fork():
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val base = file_view_glibc_locks
+        if pthread_rwlock_unlock((base + FILE_VIEW_GLIBC_MUTEX_BYTES) as *mut u8) != 0:
+            _exit(127)
+        if pthread_mutex_unlock(base as *mut u8) != 0:
+            _exit(127)
+
+@representation_boundary(kind: "ffi", reason: "Reinitialize glibc lock words in the fork child while retaining inherited records", reviewers: ["astra_fileview_probe"], capabilities: ["ffi", "raw_ptr"])
+fn file_view_lock_child_fork():
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val base = file_view_glibc_locks
+        val attr = 0 as *const u8
+        if pthread_rwlock_init((base + FILE_VIEW_GLIBC_MUTEX_BYTES) as *mut u8, attr) != 0:
+            _exit(127)
+        if pthread_mutex_init(base as *mut u8, attr) != 0:
+            _exit(127)
+
+@representation_boundary(kind: "layout", reason: "Publish the two aligned glibc locks during single-thread startup", reviewers: ["astra_fileview_probe"], capabilities: ["ffi", "raw_ptr"])
+@unsafe(reason: "call on the initial thread before starting workers or allowing fork", capabilities: [ffi, raw_ptr])
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_file_view_lock_start_v1() -> bool:
+    if file_view_glibc_locks != 0:
+        return true
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val storage = calloc(1, (FILE_VIEW_GLIBC_MUTEX_BYTES + FILE_VIEW_GLIBC_RWLOCK_BYTES) as u64)
+        val base = storage as i64
+        if base == 0:
+            return false
+        val map_lock = (base + FILE_VIEW_GLIBC_MUTEX_BYTES) as *mut u8
+        val attr = 0 as *const u8
+        if pthread_mutex_init(storage, attr) != 0:
+            free(storage)
+            return false
+        if pthread_rwlock_init(map_lock, attr) != 0:
+            pthread_mutex_destroy(storage)
+            free(storage)
+            return false
+        file_view_glibc_locks = base
+        # The owner lives in the executable and is never unloaded. The glibc
+        # DSO export also works when the linker consumes libc.so.6 directly.
+        if __register_atfork(file_view_lock_prepare_fork, file_view_lock_parent_fork, file_view_lock_child_fork, 0 as *mut u8) != 0:
+            file_view_glibc_locks = 0
+            pthread_rwlock_destroy(map_lock)
+            pthread_mutex_destroy(storage)
+            free(storage)
+            return false
+    true
+
+@representation_boundary(kind: "ffi", reason: "Acquire the initialized process-private descriptor registry mutex", reviewers: ["astra_fileview_probe"], capabilities: ["ffi", "raw_ptr"])
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_file_view_descriptor_lock_v1() -> bool:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val base = file_view_glibc_locks
+        return base != 0 and pthread_mutex_lock(base as *mut u8) == 0
+
+@representation_boundary(kind: "ffi", reason: "Release the descriptor registry mutex previously acquired by this thread", reviewers: ["astra_fileview_probe"], capabilities: ["ffi", "raw_ptr"])
+@unsafe(reason: "the calling thread must hold the descriptor mutex", capabilities: [ffi, raw_ptr])
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_file_view_descriptor_unlock_v1() -> bool:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val base = file_view_glibc_locks
+        return base != 0 and pthread_mutex_unlock(base as *mut u8) == 0
+
+@representation_boundary(kind: "ffi", reason: "Acquire the map registry lock in read or write mode on an initialized owner", reviewers: ["astra_fileview_probe"], capabilities: ["ffi", "raw_ptr"])
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_file_view_map_lock_v1(write_mode: bool) -> bool:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val base = file_view_glibc_locks
+        if base == 0:
+            return false
+        val lock = (base + FILE_VIEW_GLIBC_MUTEX_BYTES) as *mut u8
+        if write_mode:
+            return pthread_rwlock_wrlock(lock) == 0
+        return pthread_rwlock_rdlock(lock) == 0
+
+@representation_boundary(kind: "ffi", reason: "Release this thread's read or write lock on the map registry", reviewers: ["astra_fileview_probe"], capabilities: ["ffi", "raw_ptr"])
+@unsafe(reason: "the calling thread must hold a map registry lock", capabilities: [ffi, raw_ptr])
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_file_view_map_unlock_v1() -> bool:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val base = file_view_glibc_locks
+        return base != 0 and pthread_rwlock_unlock((base + FILE_VIEW_GLIBC_MUTEX_BYTES) as *mut u8) == 0
+
+@end
+@end

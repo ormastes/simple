@@ -2070,3 +2070,8 @@ static only, with no refcount and no struct header:
 - **Verification:** `cargo test -p simple-runtime --lib object_tests`,
   `cargo test -p simple-compiler --test scope_object_release`, and
   `src/runtime/test/rt_option_release_local_selfcheck.c`.
+
+## Pure-Simple MIR Filter/Reduce, Text Accum, & Scope-Token Free Parity (2026-12-15)
+
+- **Filter/reduce `[f64]` & mixed literals (`_MirLoweringExpr/builtin_method_extras.spl`, `method_calls_literals.spl`, `expr_dispatch.spl`, `switch_operators_calls.spl`):** Contextual float lookup and typed `[f64]` filter/reduce predicates preserve native `f64` slots without redundant loop-body boxing (`array_filter_f64_callback_spec.spl`, `hosted_simple_core_packed_f64`, `hosted_simple_core_scalar_reducer`).
+- **Fresh text loop accum & returned-struct wrapper release (`array_move/text_accum_release_v1.spl`, `_MirLowering/returned_struct_free_v1.spl`):** Creation-time ownership tokens guard transient-scope struct/text releases before `mir_lowering_stmts.spl` cleanup.

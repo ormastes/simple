@@ -2663,18 +2663,72 @@ impl MirLowering:
             case _:
                 None
 
+    fn rsf_owner_preserving_field_v1(value: HirExpr, declared: HirType) -> bool:
+        # A scalar result alone says nothing about calls made while computing it.
+        if rsf_type_is_primitive_scalar_v1(declared):
+            match value.kind:
+                case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.BoolLit(_):
+                    return true
+                case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
+                    if val info = self.symbols.get_symbol_raw(symbol.id):
+                        if info.kind == SymbolKind.Parameter or info.kind == SymbolKind.Variable:
+                            if val actual = info.type_:
+                                return rsf_type_is_primitive_scalar_v1(actual)
+                            return value.has_type_ and rsf_type_is_primitive_scalar_v1(value.type_)
+                    return false
+                case _: return false
+        # A later in-place aggregate must preserve the owner through every field.
+        var nested = self.rsf_fresh_ctor_layout_key_v1(value)
+        if nested != "":
+            if nested != self.rsf_value_struct_layout_key_v1(declared):
+                return false
+        else:
+            val symbol_id = self.rsf_object_literal_symbol_v1(value)
+            if symbol_id < 0 or symbol_id != self.rsf_object_type_symbol_v1(declared):
+                return false
+            nested = self.rsf_class_layout_key_v1(symbol_id)
+            if nested == "":
+                return false
+        if val fields = self.rsf_ctor_field_slots_v1(value, nested):
+            return self.rsf_owner_preserved_after_v1(nested, fields, -1)
+        false
+
+    fn rsf_owner_preserved_after_v1(layout: text, slots: [(i64, HirExpr)], child: i64) -> bool:
+        # lower_struct_construct_core evaluates in declaration order, including
+        # named arguments, then allocates the parent. An earlier call cannot
+        # separate this child from the parent. A later omitted default can.
+        if not self.struct_field_hir_type.has(layout):
+            return false
+        val types: [HirType] = self.struct_field_hir_type[layout]
+        if types.len() != self.struct_field_order[layout].len():
+            return false
+        var present: Dict<i64, bool> = {}
+        var later = 0
+        for slot in slots:
+            if present.has(slot.0):
+                return false
+            present[slot.0] = true
+            if slot.0 > child:
+                if not self.rsf_owner_preserving_field_v1(slot.1, types[slot.0]):
+                    return false
+                later = later + 1
+        (child < 0 or present.has(child)) and later == types.len() - child - 1
+
     fn rsf_leaf_inner_indices_v1(leaf: HirExpr, layout: text) -> [i64]:
         """Inner-free tree of `leaf` (seed `literal_inner_fields`): each field written as an inline
         value-struct literal (same gate as the field copy), and below it the same for that literal's own
-        fields, at every level. Each such block is built in place or deep-copied at site F, so only the
-        block that encloses it holds it."""
+        fields, at every level. Keep a child only when its enclosing block is built
+        in the same ownership context. Compiler-generated copies use their own tree."""
         var out: [i64] = []
         val slots_opt = self.rsf_ctor_field_slots_v1(leaf, layout)
         if val slots = slots_opt:
             for slot in slots:
                 val value: HirExpr = slot.1
                 val value_layout = self.rsf_fresh_ctor_layout_key_v1(value)
-                if value_layout != "":
+                if value_layout != "" and self.rsf_owner_preserved_after_v1(layout, slots, slot.0):
+                    val types: [HirType] = self.struct_field_hir_type[layout]
+                    if value_layout != self.rsf_value_struct_layout_key_v1(types[slot.0]):
+                        continue
                     for word in rsf_tree_node_v1(slot.0, self.rsf_leaf_inner_indices_v1(value, value_layout)):
                         out.push(word)
         out
@@ -5951,6 +6005,7 @@ impl MirLowering:
             return []
         val outer_names: [text] = self.struct_field_order[outer_key]
         val outer_types: [HirType] = self.struct_field_hir_type[outer_key]
+        val slots = self.rsf_ctor_field_slots_v1(init_expr, outer_key) ?? []
         var names: [text] = []
         var values: [HirExpr] = []
         match init_expr.kind:
@@ -5976,7 +6031,7 @@ impl MirLowering:
                 val nested_symbol = self.rsf_object_literal_symbol_v1(values[vi])
                 if nested_symbol >= 0 and self.rsf_object_type_symbol_v1(outer_types[fidx]) == nested_symbol:
                     val nested_key = self.rsf_class_layout_key_v1(nested_symbol)
-                    if nested_key != "":
+                    if nested_key != "" and self.rsf_owner_preserved_after_v1(outer_key, slots, fidx):
                         owned.push(names[vi])
                         owned_keys.push(nested_key)
             vi = vi + 1

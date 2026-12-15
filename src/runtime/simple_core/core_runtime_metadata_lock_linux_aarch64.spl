@@ -1,0 +1,172 @@
+# Linux AArch64 LP64 glibc locks for shared runtime ownership metadata.
+# Initialize on the initial thread before creating workers or allowing fork.
+# Call this initializer before file-view registration. Before generation
+# ownership is armed, libc runs the file-view prepare callback first.
+@when(os="linux"):
+@when(arch="aarch64"):
+
+@unsafe(reason: "allocate aligned storage for the process-private glibc mutexes", capabilities: [ffi, raw_ptr])
+extern fn calloc(count: u64, size: u64) -> *mut u8
+@unsafe(reason: "release only unpublished lock storage", capabilities: [ffi, raw_ptr])
+extern fn free(storage: *mut u8)
+@unsafe(reason: "initialize a private metadata mutex", capabilities: [ffi, raw_ptr])
+extern fn pthread_mutex_init(lock: *mut u8, attr: *const u8) -> i32
+@unsafe(reason: "destroy a successfully initialized but unpublished metadata mutex", capabilities: [ffi, raw_ptr])
+extern fn pthread_mutex_destroy(lock: *mut u8) -> i32
+@unsafe(reason: "acquire the selected runtime metadata mutex", capabilities: [ffi, raw_ptr])
+extern fn pthread_mutex_lock(lock: *mut u8) -> i32
+@unsafe(reason: "release this thread's selected runtime metadata mutex", capabilities: [ffi, raw_ptr])
+extern fn pthread_mutex_unlock(lock: *mut u8) -> i32
+@unsafe(reason: "register native callbacks that live in the executable until process exit", capabilities: [ffi, raw_ptr])
+extern fn __register_atfork(prepare: fn(), parent: fn(), child: fn(), dso_handle: *mut u8) -> i32
+@unsafe(reason: "stop without cleanup if a void fork callback cannot preserve lock ownership", capabilities: [ffi])
+extern fn _exit(code: i32)
+@unsafe(reason: "read the current Linux process identity before entering ownership state", capabilities: [ffi])
+extern fn getpid() -> i32
+
+val RUNTIME_METADATA_MUTEX_BYTES = 48
+val RUNTIME_METADATA_MUTEX_COUNT = 4
+var runtime_metadata_locks: i64 = 0
+var runtime_metadata_process_origin: i32 = 0
+
+# Slot order is allocator metadata, array registry, string registry, then
+# libc environment access.
+# Normal operations should hold only one. Release before calling another
+# ownership domain or invoking a user callback.
+@representation_boundary(kind: "layout", reason: "address one of the aligned Linux AArch64 glibc mutex records", reviewers: ["astra_fileview_probe"], capabilities: ["raw_ptr"])
+fn runtime_metadata_address(base: i64, slot: i64) -> *mut u8:
+    (base + slot * RUNTIME_METADATA_MUTEX_BYTES) as *mut u8
+
+@representation_boundary(kind: "ffi", reason: "acquire permanent process locks in the agreed fork order", reviewers: ["astra_fileview_probe"], capabilities: ["ffi", "raw_ptr"])
+fn runtime_metadata_prepare_fork():
+    if runtime_metadata_process_origin != 0:
+        return
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val base = runtime_metadata_locks
+        var slot = 0
+        while slot < RUNTIME_METADATA_MUTEX_COUNT:
+            if pthread_mutex_lock(runtime_metadata_address(base, slot)) != 0:
+                _exit(127)
+            slot = slot + 1
+
+@representation_boundary(kind: "ffi", reason: "release the parent's metadata locks in reverse order", reviewers: ["astra_fileview_probe"], capabilities: ["ffi", "raw_ptr"])
+fn runtime_metadata_parent_fork():
+    if runtime_metadata_process_origin != 0:
+        return
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val base = runtime_metadata_locks
+        var remaining = RUNTIME_METADATA_MUTEX_COUNT
+        while remaining > 0:
+            remaining = remaining - 1
+            if pthread_mutex_unlock(runtime_metadata_address(base, remaining)) != 0:
+                _exit(127)
+
+@representation_boundary(kind: "ffi", reason: "reinitialize the inherited process-private glibc mutex words in the child", reviewers: ["astra_fileview_probe"], capabilities: ["ffi", "raw_ptr"])
+fn runtime_metadata_child_fork():
+    if runtime_metadata_process_origin != 0:
+        # The child may exec or fork again through libc. Inherited ownership
+        # lock and TLS state belongs to the original process only.
+        return
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val base = runtime_metadata_locks
+        val attr = 0 as *const u8
+        var remaining = RUNTIME_METADATA_MUTEX_COUNT
+        while remaining > 0:
+            remaining = remaining - 1
+            if pthread_mutex_init(runtime_metadata_address(base, remaining), attr) != 0:
+                _exit(127)
+
+@representation_boundary(kind: "ffi", reason: "release the initialized prefix in reverse without touching unpublished trailing words", reviewers: ["astra_fileview_probe"], capabilities: ["ffi", "raw_ptr"])
+@unsafe(reason: "discard the initialized prefix before publishing runtime lock storage", capabilities: [ffi, raw_ptr])
+fn runtime_metadata_discard(storage: *mut u8, initialized: i64):
+    unsafe(capabilities: [ffi, raw_ptr]):
+        var remaining = initialized
+        while remaining > 0:
+            remaining = remaining - 1
+            pthread_mutex_destroy(runtime_metadata_address(storage as i64, remaining))
+        free(storage)
+
+@representation_boundary(kind: "layout", reason: "publish the aligned process-wide mutex table during serialized startup", reviewers: ["astra_fileview_probe"], capabilities: ["ffi", "raw_ptr"])
+@unsafe(reason: "publish process-lifetime metadata locks before workers or fork", capabilities: [ffi, raw_ptr])
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_runtime_metadata_lock_start_v1() -> bool:
+    core_runtime_metadata_require_original_process_v1()
+    if runtime_metadata_locks != 0:
+        return true
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val storage = calloc(1, (RUNTIME_METADATA_MUTEX_BYTES * RUNTIME_METADATA_MUTEX_COUNT) as u64)
+        val base = storage as i64
+        if base == 0:
+            return false
+        val attr = 0 as *const u8
+        var initialized = 0
+        while initialized < RUNTIME_METADATA_MUTEX_COUNT:
+            if pthread_mutex_init(runtime_metadata_address(base, initialized), attr) != 0:
+                runtime_metadata_discard(storage, initialized)
+                return false
+            initialized = initialized + 1
+        runtime_metadata_locks = base
+        if __register_atfork(runtime_metadata_prepare_fork, runtime_metadata_parent_fork, runtime_metadata_child_fork, 0 as *mut u8) != 0:
+            runtime_metadata_locks = 0
+            runtime_metadata_discard(storage, initialized)
+            return false
+    true
+
+@representation_boundary(kind: "ffi", reason: "lock a checked domain slot in the initialized process table", reviewers: ["astra_fileview_probe"], capabilities: ["ffi", "raw_ptr"])
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_runtime_metadata_lock_v1(slot: i64) -> bool:
+    core_runtime_metadata_require_original_process_v1()
+    val base = runtime_metadata_locks
+    if base == 0 or slot < 0 or slot >= RUNTIME_METADATA_MUTEX_COUNT:
+        return false
+    unsafe(capabilities: [ffi, raw_ptr]):
+        pthread_mutex_lock(runtime_metadata_address(base, slot)) == 0
+
+# The startup thread publishes readiness before any concurrent consumers.
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_runtime_metadata_lock_ready_v1() -> bool:
+    runtime_metadata_locks != 0
+
+# Called from generation publication on the initial thread. No workers or
+# children may exist while the generation ownership mode is being published.
+@representation_boundary(kind: "ffi", reason: "record the owning process before exposing generation state to callers", reviewers: ["codex"], capabilities: ["ffi"])
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_runtime_metadata_publish_process_origin_v1() -> bool:
+    if runtime_metadata_process_origin != 0:
+        core_runtime_metadata_require_original_process_v1()
+        return true
+    if runtime_metadata_locks == 0:
+        return false
+    unsafe(capabilities: [ffi]):
+        val origin = getpid()
+        if origin <= 0:
+            return false
+        runtime_metadata_process_origin = origin
+    true
+
+@representation_boundary(kind: "ffi", reason: "terminate inherited runtime ownership before using copied TLS or process locks", reviewers: ["codex"], capabilities: ["ffi"])
+pub fn core_runtime_metadata_require_original_process_v1():
+    val origin = runtime_metadata_process_origin
+    if origin != 0:
+        unsafe(capabilities: [ffi]):
+            if getpid() != origin:
+                _exit(125)
+
+@representation_boundary(kind: "ffi", reason: "release a checked domain slot owned by the calling thread", reviewers: ["astra_fileview_probe"], capabilities: ["ffi", "raw_ptr"])
+@unsafe(reason: "the calling thread must previously have acquired this metadata lock", capabilities: [ffi, raw_ptr])
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_runtime_metadata_unlock_v1(slot: i64) -> bool:
+    core_runtime_metadata_require_original_process_v1()
+    val base = runtime_metadata_locks
+    if base == 0 or slot < 0 or slot >= RUNTIME_METADATA_MUTEX_COUNT:
+        return false
+    unsafe(capabilities: [ffi, raw_ptr]):
+        pthread_mutex_unlock(runtime_metadata_address(base, slot)) == 0
+
+@end
+@end

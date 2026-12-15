@@ -40,8 +40,9 @@ use compiler.frontend.frontend.{parse_full_frontend}
 use compiler.hir.hir_lowering.types.{HirLowering}
 use compiler.hir.hir_lowering.items.*
 use compiler.mir.mir.*
+use compiler.mir.mir_types.{MirLocal, LocalId, LocalKind, MirType, MirTypeKind, MirSignature, MirConstValue}
 use compiler.mir.mir_lowering.{MirLowering}
-use compiler.mir.array_move.text_accum_release_v1.{text_loop_char_release_v1}
+use compiler.mir.array_move.text_accum_release_v1.{text_loop_char_release_v1, text_local_release_v1}
 
 # `interpolate` is appended as an escaped ordinary string: its `{{..}}` must reach the compiler under
 # test as `{..}`, which a triple-quoted block would not guarantee.
@@ -166,6 +167,44 @@ fn keep_named_chars(s: text) -> i64:
 fn measure_rendered_integer(n: i64) -> i64:
     val rendered = n.to_string()
     rendered.len()
+
+fn measure_byte_slice(s: text) -> i64:
+    val sliced = s.substring(0)
+    sliced.len()
+
+fn return_byte_slice(s: text) -> text:
+    s.substring(0)
+
+fn next_count_needle(n: i64) -> i64:
+    n + 1
+
+fn count_rendered_integer(s: text, n: i64) -> i64:
+    s.count(text(next_count_needle(n)))
+
+fn count_erased_needle(s: text, needle: any) -> i64:
+    s.count(text(needle))
+
+fn integer_prefix(s: text, n: i64) -> bool:
+    s.starts_with(text(next_count_needle(n)))
+
+fn integer_suffix(s: text, n: i64) -> bool:
+    s.ends_with(text(next_count_needle(n)))
+
+fn erased_prefix(s: text, x: any) -> bool:
+    s.starts_with(text(x))
+
+fn kept_suffix(s: text, n: i64) -> text:
+    val suffix = text(n)
+    val matched = s.ends_with(suffix)
+    suffix
+
+fn replace_rendered_inputs(s: text, n: i64, m: i64) -> text:
+    s.replace(text(n), text(m))
+
+fn replace_with_receiver_alias(n: i64, m: i64) -> text:
+    val rendered = text(n)
+    val alias = rendered
+    rendered.replace(text(m), alias)
 
 fn return_rendered_integer(n: i64) -> text:
     val rendered = n.to_string()
@@ -357,7 +396,284 @@ fn native_text_calls(function: MirFunction) -> [text]:
                 case _: ()
     names
 
+fn check_integer_affix(fixture: text, predicate: text):
+    val mir = text_loop_mir()
+    val function = function_named(mir, fixture).unwrap()
+    val producer = function_named(mir, "next_count_needle").unwrap()
+    var evaluations = 0
+    var events: [text] = []
+    for block in function.blocks:
+        var root = -1
+        var token = -1
+        for inst in block.instructions:
+            match inst.kind:
+                case Call(_, callee, args):
+                    val name = callee_name(callee)
+                    if name == producer.name or name == "next_count_needle":
+                        evaluations = evaluations + 1
+                    if callee.call_origin == MirCallOrigin.Runtime:
+                        if name == "rt_raw_i64_to_string":
+                            root = call_dest_named(inst, name)
+                            expect(root).to_be_greater_than(-1)
+                            events.push(name)
+                        elif name == "rt_string_unscoped":
+                            expect(op_local(args[0])).to_equal(root)
+                            token = call_dest_named(inst, name)
+                            events.push(name)
+                        elif name == predicate:
+                            expect(args.len()).to_equal(2)
+                            expect(op_local(args[1])).to_equal(root)
+                            events.push(name)
+                        elif name == "rt_string_release_fresh":
+                            expect(root).to_be_greater_than(-1)
+                            expect(token).to_be_greater_than(-1)
+                            expect(op_local(args[0])).to_equal(root)
+                            expect(op_local(args[1])).to_equal(token)
+                            events.push(name)
+                case _: ()
+    expect(evaluations).to_equal(1)
+    expect(events).to_equal(["rt_raw_i64_to_string", "rt_string_unscoped", predicate, "rt_string_release_fresh"])
+
+fn changed_prefix_call(function: MirFunction, variant: text) -> MirFunction:
+    var blocks: [MirBlock] = []
+    var changes = 0
+    for block in function.blocks:
+        var insts: [MirInst] = []
+        for inst in block.instructions:
+            var edited = inst
+            match inst.kind:
+                case Call(dest, callee, args):
+                    if callee_name(callee) == "rt_string_starts_with":
+                        var target = callee
+                        var operands = args
+                        if variant == "source":
+                            target = MirOperand(kind: callee.kind, call_origin: MirCallOrigin.Source)
+                        elif variant == "short":
+                            operands = [args[1]]
+                        elif variant == "long":
+                            operands = [args[0], args[1], args[0]]
+                        elif variant == "receiver":
+                            operands = [args[1], args[1]]
+                        edited = MirInst(kind: MirInstKind.Call(dest, target, operands), span: inst.span)
+                        changes = changes + 1
+                case _: ()
+            insts.push(edited)
+        blocks.push(MirBlock(id: block.id, label: block.label, instructions: insts, terminator: block.terminator))
+    expect(changes).to_equal(1)
+    MirFunction(..function, blocks: blocks)
+
+fn prefix_with_indirect_read(function: MirFunction, as_receiver: bool) -> MirFunction:
+    """Copy the render, then move the copy. The original stays live as the prefix."""
+    var locals = function.locals
+    var next_id = 0
+    for local in locals:
+        if local.id.id >= next_id:
+            next_id = local.id.id + 1
+    val copied = LocalId(id: next_id)
+    val moved = LocalId(id: next_id + 1)
+    for temp in [copied, moved]:
+        locals.push(MirLocal(id: temp, name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+    var changes = 0
+    var blocks: [MirBlock] = []
+    for block in function.blocks:
+        var insts: [MirInst] = []
+        for inst in block.instructions:
+            match inst.kind:
+                case Call(dest, callee, args):
+                    if callee_name(callee) == "rt_string_starts_with":
+                        val root = op_local(args[1])
+                        expect(root).to_be_greater_than(-1)
+                        insts.push(MirInst(kind: MirInstKind.Copy(copied, LocalId(id: root)), span: inst.span))
+                        insts.push(MirInst(kind: MirInstKind.Move(moved, copied), span: inst.span))
+                        val alias = MirOperand(kind: MirOperandKind.Copy(moved))
+                        if as_receiver:
+                            insts.push(MirInst(kind: MirInstKind.Call(dest, callee, [alias, args[1]]), span: inst.span))
+                        else:
+                            insts.push(inst)
+                            val sig = MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)
+                            val length = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_string_len"),
+                                MirType(kind: MirTypeKind.FuncPtr(sig))), call_origin: MirCallOrigin.Runtime)
+                            val width = LocalId(id: next_id + 2)
+                            locals.push(MirLocal(id: width, name: None, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false))
+                            insts.push(MirInst(kind: MirInstKind.Call(Some(width), length, [alias]), span: inst.span))
+                        changes = changes + 1
+                        continue
+                case _: ()
+            insts.push(inst)
+        blocks.push(MirBlock(id: block.id, label: block.label, instructions: insts, terminator: block.terminator))
+    expect(changes).to_equal(1)
+    MirFunction(..function, locals: locals, blocks: blocks)
+
 describe "local text ownership":
+    it "uses the fresh byte slice ABI for a local value that is only measured":
+        val function = function_named(text_loop_mir(), "measure_byte_slice").unwrap()
+        val calls = native_text_calls(function)
+        expect(calls).to_equal(["rt_string_slice_fresh", "rt_string_unscoped", "rt_string_char_count", "rt_string_release_fresh"])
+
+    it "keeps the original slice ABI for escaping results and without the opt-in":
+        val returned = function_named(text_loop_mir(), "return_byte_slice").unwrap()
+        val unoptimized = function_named(text_loop_off(), "measure_byte_slice").unwrap()
+        expect(native_text_calls(returned)).to_equal(["rt_slice_text_bytes"])
+        expect(native_text_calls(unoptimized)).to_equal(["rt_slice_text_bytes", "rt_string_char_count"])
+
+    it "releases a once-evaluated numeric needle after both count reads":
+        val mir = text_loop_mir()
+        val function = function_named(mir, "count_rendered_integer").unwrap()
+        val producer = function_named(mir, "next_count_needle").unwrap()
+        expect(native_text_calls(function)).to_equal(["rt_raw_i64_to_string", "rt_string_unscoped", "rt_string_count", "rt_string_len", "rt_string_release_fresh"])
+        var evaluations = 0
+        var releases = 0
+        for block in function.blocks:
+            var needle = -1
+            var last_read = false
+            for inst in block.instructions:
+                match inst.kind:
+                    case Call(_, callee, args):
+                        val name = callee_name(callee)
+                        if name == producer.name or name == "next_count_needle":
+                            evaluations = evaluations + 1
+                        elif name == "rt_raw_i64_to_string":
+                            needle = call_dest_named(inst, name)
+                        elif name == "rt_string_count":
+                            expect(needle).to_be_greater_than(-1)
+                            expect(op_local(args[1])).to_equal(needle)
+                        elif name == "rt_string_len":
+                            expect(op_local(args[0])).to_equal(needle)
+                            last_read = true
+                        elif name == "rt_string_release_fresh":
+                            expect(last_read).to_equal(true)
+                            expect(op_local(args[0])).to_equal(needle)
+                            releases = releases + 1
+                    case _: ()
+        expect(evaluations).to_equal(1)
+        expect(releases).to_equal(1)
+
+    it "keeps an erased conversion that may return the original needle":
+        val function = function_named(text_loop_mir(), "count_erased_needle").unwrap()
+        val calls = native_text_calls(function)
+        expect(calls).to_equal(["rt_value_to_string", "rt_string_count", "rt_string_len"])
+
+    it "releases a fresh integer affix after the predicate reads it":
+        check_integer_affix("integer_prefix", "rt_string_starts_with")
+        check_integer_affix("integer_suffix", "rt_string_ends_with")
+
+    it "keeps erased and escaping affixes and respects the ownership opt-in":
+        val erased = native_text_calls(function_named(text_loop_mir(), "erased_prefix").unwrap())
+        expect(erased.contains("rt_value_to_string")).to_equal(true)
+        expect(erased.contains("rt_string_starts_with")).to_equal(true)
+        expect(erased.contains("rt_string_release_fresh")).to_equal(false)
+        val kept = native_text_calls(function_named(text_loop_mir(), "kept_suffix").unwrap())
+        expect(kept.contains("rt_raw_i64_to_string")).to_equal(true)
+        expect(kept.contains("rt_string_ends_with")).to_equal(true)
+        expect(kept.contains("rt_string_release_fresh")).to_equal(false)
+        val disabled = native_text_calls(function_named(text_loop_off(), "integer_prefix").unwrap())
+        expect(disabled.contains("rt_string_release_fresh")).to_equal(false)
+
+    it "rejects a source-owned lookalike, wrong arity or aliased receiver":
+        val original = function_named(text_loop_off(), "integer_prefix").unwrap()
+        val control = native_text_calls(text_local_release_v1(original))
+        expect(control.contains("rt_string_release_fresh")).to_equal(true)
+        for variant in ["source", "short", "long", "receiver"]:
+            val updated = changed_prefix_call(original, variant)
+            val calls = native_text_calls(text_local_release_v1(updated))
+            expect(calls.contains("rt_raw_i64_to_string")).to_equal(true)
+            expect(calls.contains("rt_string_release_fresh")).to_equal(false)
+
+    it "keeps the prefix when a copy moved to another local is the receiver":
+        val original = function_named(text_loop_off(), "integer_prefix").unwrap()
+        val edited = prefix_with_indirect_read(original, true)
+        val calls = native_text_calls(text_local_release_v1(edited))
+        expect(calls.contains("rt_raw_i64_to_string")).to_equal(true)
+        expect(calls.contains("rt_string_starts_with")).to_equal(true)
+        expect(calls.contains("rt_string_unscoped")).to_equal(false)
+        expect(calls.contains("rt_string_release_fresh")).to_equal(false)
+
+    it "releases the original prefix only after a later length read through the moved copy":
+        val original = function_named(text_loop_off(), "integer_prefix").unwrap()
+        val edited = prefix_with_indirect_read(original, false)
+        val function = text_local_release_v1(edited)
+        var events: [text] = []
+        for block in function.blocks:
+            var root = -1
+            var token = -1
+            var copied = -1
+            var moved = -1
+            for inst in block.instructions:
+                match inst.kind:
+                    case Copy(dest, src):
+                        if src.id == root:
+                            copied = dest.id
+                    case Move(dest, src):
+                        if src.id == copied:
+                            moved = dest.id
+                    case Call(_, callee, args):
+                        val name = callee_name(callee)
+                        if name == "rt_raw_i64_to_string":
+                            root = call_dest_named(inst, name)
+                        elif name == "rt_string_unscoped":
+                            expect(op_local(args[0])).to_equal(root)
+                            token = call_dest_named(inst, name)
+                            events.push(name)
+                        elif name == "rt_string_starts_with":
+                            expect(op_local(args[1])).to_equal(root)
+                            events.push(name)
+                        elif name == "rt_string_len" and root >= 0:
+                            expect(moved).to_be_greater_than(-1)
+                            expect(op_local(args[0])).to_equal(moved)
+                            events.push(name)
+                        elif name == "rt_string_release_fresh":
+                            expect(root).to_be_greater_than(-1)
+                            expect(token).to_be_greater_than(-1)
+                            expect(op_local(args[0])).to_equal(root)
+                            expect(op_local(args[1])).to_equal(token)
+                            events.push(name)
+                    case _: ()
+        expect(events).to_equal(["rt_string_unscoped", "rt_string_starts_with", "rt_string_len", "rt_string_release_fresh"])
+
+    it "releases both fresh arguments after replacement has read them":
+        val function = function_named(text_loop_mir(), "replace_rendered_inputs").unwrap()
+        var released: [i64] = []
+        for block in function.blocks:
+            var rendered: [i64] = []
+            var replaced = false
+            for inst in block.instructions:
+                match inst.kind:
+                    case Call(_, callee, args):
+                        if callee.call_origin == MirCallOrigin.Runtime:
+                            val name = callee_name(callee)
+                            if name == "rt_raw_i64_to_string":
+                                rendered.push(call_dest_named(inst, name))
+                            elif name == "rt_string_replace":
+                                expect(rendered).to_equal([op_local(args[1]), op_local(args[2])])
+                                replaced = true
+                            elif name == "rt_string_release_fresh":
+                                expect(replaced).to_equal(true)
+                                released.push(op_local(args[0]))
+                    case _: ()
+            if replaced:
+                expect(released).to_equal(rendered)
+        expect(released.len()).to_equal(2)
+
+    it "keeps the receiver even when an alias is also a replacement argument":
+        val function = function_named(text_loop_mir(), "replace_with_receiver_alias").unwrap()
+        var receiver_root = -1
+        var replacements = 0
+        for block in function.blocks:
+            for inst in block.instructions:
+                match inst.kind:
+                    case Call(_, callee, args):
+                        if callee.call_origin == MirCallOrigin.Runtime:
+                            val name = callee_name(callee)
+                            if name == "rt_raw_i64_to_string" and receiver_root < 0:
+                                receiver_root = call_dest_named(inst, name)
+                            elif name == "rt_string_replace":
+                                replacements = replacements + 1
+                            elif name == "rt_string_release_fresh":
+                                expect(op_local(args[0]) == receiver_root).to_equal(false)
+                    case _: ()
+        expect(receiver_root).to_be_greater_than(-1)
+        expect(replacements).to_equal(1)
+
     it "checks ownership at creation and releases after measuring the text":
         val function = function_named(text_loop_mir(), "measure_rendered_integer").unwrap()
         var releases = 0

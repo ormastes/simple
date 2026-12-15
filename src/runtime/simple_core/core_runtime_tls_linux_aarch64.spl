@@ -1,0 +1,118 @@
+# Internal process-lifetime TLS for the little-endian Linux AArch64 glibc owner.
+#
+# The runtime startup owner creates one key for a fixed-size context, then
+# publishes its immutable descriptor before starting consumers or allowing
+# fork. A descriptor is never deleted. A pthread key value of zero is valid.
+#
+# glibc clears the slot before invoking the supplied destructor on normal
+# pthread exit. The destructor owns the cell and any nested state, and must
+# not acquire a new cell for this key. The initial thread can take its cell
+# for explicit teardown, applying the same destructor once.
+#
+# The surviving thread keeps its inherited slot after fork. Process-owned
+# descriptors verify their origin before reading that pthread slot. Their
+# destructor must enforce the same policy before touching a detached context
+# that glibc passed to it directly.
+@when(os="linux"):
+@when(arch="aarch64"):
+
+@unsafe(reason: "allocate a zeroed key descriptor or a thread-owned raw context", capabilities: [ffi, raw_ptr])
+extern fn calloc(count: u64, size: u64) -> *mut u8
+@unsafe(reason: "release an unpublished descriptor or unattached context", capabilities: [ffi, raw_ptr])
+extern fn free(storage: *mut u8)
+@unsafe(reason: "allocate a glibc pthread key writing a four-byte unsigned index", capabilities: [ffi, raw_ptr])
+extern fn pthread_key_create(key: *mut u32, destructor: fn(*mut u8)) -> i32
+@unsafe(reason: "borrow the context slot of the calling pthread", capabilities: [ffi, raw_ptr])
+extern fn pthread_getspecific(key: u32) -> *mut u8
+@unsafe(reason: "install or detach a context for only the calling pthread", capabilities: [ffi, raw_ptr])
+extern fn pthread_setspecific(key: u32, context: *const u8) -> i32
+@unsafe(reason: "read the current process identity before using a published descriptor", capabilities: [ffi])
+extern fn getpid() -> i32
+@unsafe(reason: "terminate a child before inherited pthread state or cleanup is touched", capabilities: [ffi])
+extern fn _exit(code: i32)
+@unsafe(reason: "read naturally aligned words of an immutable key descriptor", capabilities: [ffi, raw_ptr])
+extern fn spl_load_i64(address: i64, offset: i64) -> i64
+@unsafe(reason: "record the fixed allocation size before publishing the descriptor", capabilities: [ffi, raw_ptr])
+extern fn spl_store_i64(address: i64, offset: i64, value: i64)
+
+val RUNTIME_TLS_KEY_MASK = 4294967295
+
+@unsafe(reason: "the caller provides a live immutable descriptor to check before consulting pthread TLS", capabilities: [ffi, raw_ptr])
+fn runtime_tls_descriptor_key(descriptor: i64) -> u32:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val key_and_origin = spl_load_i64(descriptor, 0)
+        val origin = (key_and_origin >> 32) as i32
+        if origin != 0 and getpid() != origin:
+            _exit(125)
+        (key_and_origin & RUNTIME_TLS_KEY_MASK) as u32
+
+# The first word holds the little-endian u32 pthread key and an optional i32
+# process origin in the upper half. The second word holds the context size.
+@unsafe(reason: "create the pthread key and store the immutable descriptor before publishing it", capabilities: [ffi, raw_ptr])
+fn runtime_tls_create(context_bytes: i64, destructor: fn(*mut u8), origin: i32) -> i64:
+    if context_bytes <= 0: return 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val storage = calloc(1u64, 16u64)
+        val descriptor = storage as i64
+        if descriptor == 0: return 0
+        if pthread_key_create(descriptor as *mut u32, destructor) != 0:
+            free(storage)
+            return 0
+        if origin != 0:
+            val key = spl_load_i64(descriptor, 0) as u32
+            spl_store_i64(descriptor, 0, ((origin as i64) << 32) + (key as i64))
+        spl_store_i64(descriptor, 8, context_bytes)
+        descriptor
+
+@unsafe(reason: "the startup owner provides a process-lifetime native destructor and publishes the returned descriptor", capabilities: [ffi, raw_ptr])
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_runtime_tls_create_v1(context_bytes: i64, destructor: fn(*mut u8)) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        runtime_tls_create(context_bytes, destructor, 0)
+
+@unsafe(reason: "the startup owner creates a descriptor whose context stays in the originating process", capabilities: [ffi, raw_ptr])
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_runtime_tls_create_process_owned_v1(context_bytes: i64, destructor: fn(*mut u8)) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val origin = getpid()
+        if origin <= 0: return 0
+        runtime_tls_create(context_bytes, destructor, origin)
+
+@unsafe(reason: "borrow a caller-local context without allocation under a live descriptor", capabilities: [ffi, raw_ptr])
+pub fn core_runtime_tls_peek_v1(descriptor: i64) -> i64:
+    if descriptor == 0: return 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val key = runtime_tls_descriptor_key(descriptor)
+        pthread_getspecific(key) as i64
+
+@unsafe(reason: "allocate or borrow the caller-local context without sharing it across threads", capabilities: [ffi, raw_ptr])
+pub fn core_runtime_tls_acquire_v1(descriptor: i64) -> i64:
+    if descriptor == 0: return 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val key = runtime_tls_descriptor_key(descriptor)
+        val present = pthread_getspecific(key) as i64
+        if present != 0: return present
+        val size = spl_load_i64(descriptor, 8)
+        val storage = calloc(1u64, size as u64)
+        if (storage as i64) == 0: return 0
+        if pthread_setspecific(key, storage as *const u8) != 0:
+            free(storage)
+            return 0
+        storage as i64
+
+# Clearing the slot transfers ownership. A failed clear leaves ownership
+# with the key, so its eventual thread-exit destructor can still run.
+@unsafe(reason: "detach a caller-local context for explicit teardown by the owner", capabilities: [ffi, raw_ptr])
+pub fn core_runtime_tls_take_v1(descriptor: i64) -> i64:
+    if descriptor == 0: return 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val key = runtime_tls_descriptor_key(descriptor)
+        val present = pthread_getspecific(key) as i64
+        if present == 0: return 0
+        if pthread_setspecific(key, 0 as *const u8) != 0: return 0
+        present
+
+@end
+@end

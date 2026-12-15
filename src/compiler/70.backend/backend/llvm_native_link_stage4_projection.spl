@@ -18,7 +18,7 @@ use compiler.backend.llvm_capability.{find_archive_portable, find_nm_portable, f
 use compiler.backend.backend.backend_types.{CodegenTarget, OptimizationLevel}
 use compiler.backend.runtime_compiler.{compile_runtime_objects, cleanup_runtime_objects, find_c_compiler, hosted_c_compiler_plan, _get_temp_dir, _obj_ext, _is_windows, _is_mingw, _is_msvc_cc}
 use compiler.backend.linker.linker_wrapper.{link_to_native, NativeLinkConfig, hosted_native_link_arch_supported, hosted_native_link_unsupported_arch_error}
-use compiler.backend.stage4_symbol_closure.{stage4_compiler_backfill_archive_file, stage4_compiler_backfill_object_format, stage4_derive_compiler_backfill_manifest, stage4_compiler_backfill_localization_symbols, stage4_validate_compiler_backfill_symbol_envelope, stage4_compiler_backfill_symbol_table_fingerprint, stage4_validate_compiler_backfill_provider_disjoint, stage4_projection_localization_symbols, stage4_validate_projection_symbol_contract, stage4_runtime_native_archive_file, stage4_runtime_native_object_format, stage4_runtime_native_localization_symbols, stage4_validate_runtime_native_core_symbol_contract, stage4_runtime_legacy_compat_archive_file, stage4_runtime_legacy_compat_object_format, stage4_runtime_legacy_compat_localization_symbols, stage4_validate_runtime_legacy_compat_symbol_contract, stage4_contracts_provider_archive_file, stage4_contracts_provider_object_format, stage4_validate_contracts_provider_symbol_contract, stage4_process_provider_archive_file, stage4_process_provider_object_format, stage4_validate_process_provider_symbol_contract, stage4_dynload_provider_archive_file, stage4_dynload_provider_object_format, stage4_font_provider_archive_file, stage4_font_provider_object_format, stage4_memtrack_provider_archive_file, stage4_memtrack_provider_object_format, stage4_time_provider_archive_file, stage4_time_provider_object_format, stage4_fork_provider_archive_file, stage4_fork_provider_object_format, stage4_windows_c_object_uses_msvc_abi, stage4_runtime_provider_object_matches, stage4_forbidden_archive_sections, stage4_requested_from_nm_output, stage4_resolve_requested_archive_owners, stage4_link_profile_fingerprint_input, stage4_validate_candidate_archive_inputs_for_platform, stage4_validate_dynload_provider_symbol_contract, stage4_validate_font_provider_symbol_contract, stage4_validate_memtrack_provider_symbol_contract, stage4_validate_time_provider_symbol_contract, stage4_validate_fork_provider_symbol_contract}
+use compiler.backend.stage4_symbol_closure.{stage4_compiler_backfill_archive_file, stage4_compiler_backfill_object_format, stage4_derive_compiler_backfill_manifest, stage4_compiler_backfill_localization_symbols, stage4_validate_compiler_backfill_symbol_envelope, stage4_compiler_backfill_symbol_table_fingerprint, stage4_validate_compiler_backfill_provider_disjoint, stage4_projection_localization_symbols, stage4_validate_projection_symbol_contract, stage4_runtime_native_archive_file, stage4_runtime_native_object_format, stage4_runtime_native_localization_symbols, stage4_validate_runtime_native_core_symbol_contract, stage4_runtime_legacy_compat_archive_file, stage4_runtime_legacy_compat_object_format, stage4_runtime_legacy_compat_localization_symbols, stage4_validate_runtime_legacy_compat_symbol_contract, stage4_contracts_provider_archive_file, stage4_contracts_provider_object_format, stage4_validate_contracts_provider_symbol_contract, stage4_process_provider_archive_file, stage4_process_provider_object_format, stage4_validate_process_provider_symbol_contract, stage4_dynload_provider_archive_file, stage4_dynload_provider_object_format, stage4_font_provider_archive_file, stage4_font_provider_object_format, stage4_memtrack_provider_archive_file, stage4_memtrack_provider_object_format, stage4_time_provider_archive_file, stage4_time_provider_object_format, stage4_fork_provider_archive_file, stage4_fork_provider_object_format, stage4_windows_c_object_uses_msvc_abi, stage4_runtime_provider_object_matches, stage4_forbidden_archive_sections, stage4_requested_from_nm_output, stage4_pure_entry_requests_v1, stage4_resolve_requested_archive_owners, stage4_link_profile_fingerprint_input, stage4_validate_candidate_archive_inputs_for_platform, stage4_validate_dynload_provider_symbol_contract, stage4_validate_font_provider_symbol_contract, stage4_validate_memtrack_provider_symbol_contract, stage4_validate_time_provider_symbol_contract, stage4_validate_fork_provider_symbol_contract}
 use std.nogc_async_mut.io.env_ops.{host_arch, host_os}
 use std.common.crypto.sha256.{sha256_u8_hex}
 use compiler.common.assurance.policy.{strictness_for_profile_name}
@@ -27,8 +27,38 @@ use compiler.backend.verify.allocator_symbol_scan.{flight_allocator_scan_for_pro
 # Routed through the canonical std.nogc_sync_mut.io_runtime facade (same
 # facade already used by the sibling llvm_backend_tools.spl for process_run);
 # resolves doc/08_tracking/bug/compiler_native_link_direct_runtime_facade_2026-07-12.md.
-use compiler.backend.llvm_native_link_hosted_support.{cleanup_entry_object_v1}
+use compiler.backend.llvm_native_link_hosted_support.{NativeLinkOptions, cleanup_entry_object_v1}
 use std.nogc_sync_mut.io_runtime.{env_get, file_copy, file_delete, file_exists, file_read, file_write, file_hash_sha256_or_shell, file_size_raw, remove_file_if_exists, process_run, process_run_bounded, dir_create_all, dir_exists, dir_remove_all}
+
+# reason: stage4 native link boundary predicate matches NativeLinkOptions boolean flags
+@allow(primitive_api)
+pub fn llvm_stage4_pure_route_v1(owner: text, policy_pin: text, platform: text, arch: text,
+        options: NativeLinkOptions, runtime_bundle: text, runtime_path: text,
+        standalone_pin: bool, external_objects: text) -> Result<bool, text>:
+    """Select the explicit family route only within an admitted Stage4 link.
+
+    The policy reader verifies the digest and every receipt after the entry
+    object contributes its roots. Refuse incompatible inputs before building
+    an entry for the wrong runtime or starting any legacy provider build.
+    """
+    if owner != "simple":
+        if policy_pin != "":
+            return Err("Stage4 pure policy requires the simple runtime owner")
+        return Ok(false)
+    if policy_pin.byte_len() != 64:
+        return Err("Stage4 simple runtime owner requires a pinned pure policy")
+    if platform != "linux" or mir_target_context_normalize_arch(arch) != "aarch64" or options.target_triple != "aarch64-unknown-linux-gnu":
+        return Err("Stage4 pure families require native Linux AArch64 GNU")
+    if options.stage4_backend != "llvm" or options.stage4_compiler_hash == "":
+        return Err("Stage4 pure families require LLVM and an identified compiler")
+    if runtime_bundle != "simple-core" and runtime_bundle != "simple_core":
+        return Err("Stage4 pure families require the simple-core bundle")
+    if runtime_path != "" or standalone_pin or external_objects != "":
+        return Err("Stage4 pure families reject external runtime paths and link objects")
+    if options.unit_dynlibs.len() > 0 or options.libraries.len() > 0 or options.library_paths.len() > 0 or options.linker_flags.len() > 0 or options.retained_symbols.len() > 0:
+        return Err("Stage4 pure families reject additional link inputs and flags")
+    Ok(true)
+
 fn llvm_link_trace_enabled() -> bool:
     (env_get("SIMPLE_COMPILER_TRACE") ?? "") == "1"
 
@@ -37,7 +67,9 @@ fn llvm_link_trace_enabled() -> bool:
 # bridge used by the production WM). Keep it at the final link boundary: the
 # compiler still owns code generation and unresolved calls remain link errors
 # unless a real, readable provider was explicitly supplied.
-fn llvm_configured_external_link_objects() -> Result<[text], text>:
+fn llvm_configured_external_link_objects(stage4_pure: bool = false) -> Result<[text], text>:
+    if stage4_pure:
+        return Ok([])
     val raw = env_get("SIMPLE_LINK_OBJECTS") ?? ""
     if raw.trim() == "":
         return Ok([])
@@ -82,6 +114,8 @@ fn llvm_external_provider_rpath_flags(providers: [text]) -> [text]:
             flags = flags.push(directory)
     flags
 
+# reason: nm symbol table helper returns boolean strong-definition flag
+@allow(primitive_api)
 pub fn llvm_nm_output_has_strong_definition(nm_output: text, symbol: text) -> bool:
     """Return true only for a concrete global definition in portable nm output."""
     for line in nm_output.split("\n"):
@@ -167,7 +201,7 @@ pub fn llvm_stage4_plan_nm_batches(req: Stage4NmBatchRequest) -> Stage4NmBatchPl
         start = index
     Stage4NmBatchPlan(batches: batches)
 
-fn llvm_stage4_final_requested_symbols(objects: [text]) -> Result<[text], text>:
+fn llvm_stage4_final_requested_symbols(objects: [text], stage4_pure: bool) -> Result<[text], text>:
     if objects.len() == 0:
         return Err("Stage4 final object closure is empty")
     val nm = find_nm_portable()
@@ -191,6 +225,8 @@ fn llvm_stage4_final_requested_symbols(objects: [text]) -> Result<[text], text>:
             return Err("Stage4 final object symbol scan failed: {nm_err}")
         nm_chunks = nm_chunks.push(batch_out)
     val nm_out = nm_chunks.join("\n") + "\n"
+    if stage4_pure:
+        return stage4_pure_entry_requests_v1(nm_out)
     val requested = stage4_requested_from_nm_output(nm_out, (host_os() == "macos"))
     if requested.len() == 0:
         return Err("Stage4 final runtime symbol request closure is empty")

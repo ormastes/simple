@@ -116,3 +116,8 @@ record, nil, scalar and out-of-range outputs using an external oracle.
 The regression fixture is `test/04_smoke/bootstrap_tuple_projection.spl`;
 tracking and exact evidence are in
 `doc/08_tracking/bug/cross_bootstrap_stage2_p2_add_mir_sigbus_20261101.md`.
+
+## Pure-Simple Narrow Integer Slot Enforcement (`E1003`, TODO 1147, 2026-12-15)
+
+- `src/compiler/20.hir/hir_lowering/` (`statements.spl`, `types.spl`, `_Expressions/expression_core.spl`, `_Expressions/call_arity.spl`, `_Items/*.spl`) now enforces contextual integer literal bounds (`u8`, `u16`, `u32`, `u64`, `i8`, `i16`, `i32`, `i64`) across declared module globals, locals (`T?`, `[T]`), plain assignments, indexed writes, positional/named function & method arguments, declared returns, and typed lambdas (`E1003: literal ... is out of range for ...`).
+- Unit & system regression coverage: `test/01_unit/compiler/20.hir/bootstrap_regressions/narrow_integer_slot_validation_spec.spl` and `test/03_system/app/compiler/feature/stage4_pure_runtime_and_slot_guards_spec.spl`.

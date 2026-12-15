@@ -1,13 +1,16 @@
 # Production-owner contract: compile --no-mangle; link the changed pure-Simple
 # core_array/core_array_ops/core_array_query before hosted providers. Link map
-# and disassembly must establish those owners. Wrap libc realloc only.
-# Baseline must fail the first canary assertion before admitting the repair.
+# and disassembly must establish those owners. Link with --wrap=realloc and
+# --wrap=calloc to observe large requests without allocating their backings.
+# The former 100M byte ceiling rejects a legal request before it reaches calloc.
 extern fn rt_byte_array_new(cap: i64) -> i64
 extern fn rt_byte_array_new_len(length: i64) -> i64
 extern fn rt_array_new(cap: i64) -> i64
 extern fn rt_array_new_with_cap_u64(cap: i64) -> i64
 extern fn rt_array_free(array: i64)
 extern fn rt_array_push(array: i64, value: i64) -> i8
+@unsafe(reason: "reserve capacity on a live fixture array", capabilities: [ffi])
+extern fn rt_array_reserve(array: i64, additional: i64) -> i8
 extern fn rt_array_push_no_grow(array: i64, value: i64) -> i8
 extern fn rt_typed_bytes_u8_push(array: i64, value: i64) -> i8
 extern fn rt_array_pop(array: i64) -> i64
@@ -50,6 +53,8 @@ extern fn spl_load_u8(ptr: i64, offset: i64) -> i64
 extern fn calloc(count: i64, size: i64) -> i64
 extern fn free(ptr: i64)
 extern fn __real_realloc(ptr: i64, size: i64) -> i64
+@unsafe(reason: "forward small fixture allocations to libc", capabilities: [ffi, raw_ptr])
+extern fn __real_calloc(count: i64, width: i64) -> i64
 extern fn getpagesize() -> i32
 extern fn mmap(address: i64, length: i64, protection: i32, flags: i32, descriptor: i32, offset: i64) -> i64
 extern fn mprotect(address: i64, length: i64, protection: i32) -> i32
@@ -61,6 +66,17 @@ extern fn rt_array_extend_i64(dst: i64, src: i64, count: i64) -> i8
 
 var packed_test_fail_growth: bool = false
 var packed_test_resize_bytes: i64 = 0
+var packed_test_large_bytes: i64 = 0
+
+# The linker supplies libc's raw count and element width to this wrapper.
+# Record item admission, then simulate allocation failure before any copy.
+@allow(primitive_api)
+pub fn __wrap_calloc(count: i64, width: i64) -> i64:
+    if count >= 100000000:
+        packed_test_large_bytes = count * width
+        return 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        __real_calloc(count, width)
 
 pub fn __wrap_realloc(ptr: i64, size: i64) -> i64:
     packed_test_resize_bytes = size
@@ -156,24 +172,72 @@ fn check_growth_and_failure():
     assert(rt_array_pop(empty) == 3)
     assert(rt_array_push(empty, 8 << 3) == 1)
     rt_array_free(empty)
-    assert(rt_byte_array_new(100000001) == 0)
     assert(rt_byte_array_new(9223372036854775807) == 0)
     assert(rt_array_push(0, 0) == 0)
+
+fn check_capacity_limits():
+    # A legal request reaches calloc. An oversized one must fail before it.
+    packed_test_large_bytes = 0
+    assert(rt_byte_array_new_len(1073741824) == 0)
+    assert(packed_test_large_bytes == 1073741824)
+    packed_test_large_bytes = 0
+    assert(rt_byte_array_new(1073741825) == 0)
+    assert(rt_array_new(100000001) == 0)
+    assert(rt_array_new_with_cap_u64(100000001) == 0)
+    assert(packed_test_large_bytes == 0)
+
+    # Only exercise rejection or simulated allocation failure on these
+    # synthetic lengths. Restore each real header before releasing it.
     val bounded = rt_byte_array_new(4)
+    val one = rt_byte_array_new_len(1)
+    val words = rt_array_new(4)
+    assert(rt_array_push(words, 8) == 1)
     set_array_cap(bounded, 100000000)
     set_array_len(bounded, 100000000)
+    assert(rt_array_concat(bounded, one) == 0)
+    assert(packed_test_large_bytes == 100000001)
+    packed_test_large_bytes = 0
+    assert(rt_array_concat(bounded, words) == 0)
+    assert(packed_test_large_bytes == 0)
+    set_array_cap(bounded, 100000001)
+    set_array_len(bounded, 100000001)
+    assert(rt_array_copy(bounded) == 0)
+    assert(packed_test_large_bytes == 100000001)
+    packed_test_large_bytes = 0
+    set_array_cap(bounded, 1073741825)
+    assert(array_is_valid(bounded) == 0)
+    set_array_cap(bounded, 1073741824)
+    set_array_len(bounded, 1073741824)
+    assert(array_is_valid(bounded) == 1)
+    assert(rt_array_concat(bounded, one) == 0)
+    assert(packed_test_large_bytes == 0)
     assert(rt_array_push(bounded, 0) == 0)
-    assert(array_cap(bounded) == 100000000 and array_len_value(bounded) == 100000000)
+    assert(array_cap(bounded) == 1073741824 and array_len_value(bounded) == 1073741824)
     set_array_len(bounded, 60000000)
     set_array_cap(bounded, 60000000)
     packed_test_fail_growth = true
     val bounded_items = array_items(bounded)
     assert(rt_array_push(bounded, 0) == 0)
-    assert(packed_test_resize_bytes == 100000000)
+    assert(packed_test_resize_bytes == 120000000)
+    packed_test_fail_growth = true
+    unsafe(capabilities: [ffi]):
+        assert(rt_array_reserve(bounded, 1013741824) == 0)
+        assert(packed_test_resize_bytes == 1073741824)
+        assert(rt_array_reserve(bounded, 9223372036854775807) == 0)
     assert(array_items(bounded) == bounded_items)
     assert(array_cap(bounded) == 60000000 and array_len_value(bounded) == 60000000)
     set_array_len(bounded, 0)
     set_array_cap(bounded, 4)
+    set_array_cap(words, 100000001)
+    assert(array_is_valid(words) == 0)
+    set_array_cap(words, 60000000)
+    packed_test_fail_growth = true
+    unsafe(capabilities: [ffi]):
+        assert(rt_array_reserve(words, 60000000) == 0)
+    assert(packed_test_resize_bytes == 800000000)
+    set_array_cap(words, 4)
+    rt_array_free(words)
+    rt_array_free(one)
     rt_array_free(bounded)
 
 fn check_operations_and_queries():
@@ -281,6 +345,7 @@ fn check_word_storage():
 fn main() -> i64:
     check_canary_push_get_set_pop()
     check_growth_and_failure()
+    check_capacity_limits()
     check_operations_and_queries()
     check_word_storage()
     print "PASS pure-Simple packed byte owner: canaries, growth rollback, operations, queries, wide word parity"

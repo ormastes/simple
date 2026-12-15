@@ -269,3 +269,22 @@ describe "HIR interpreter aliases follow SymbolId authority":
         val mid = "use xm_real.\{pick as choose\}\n\npub fn run() -> i64:\n    val h = choose\n    h()\n"
         val got = xm_closure(["xm_decoy", "xm_real", "xm_mid", "xm_main"], [XM_DECOY, XM_REAL, mid, "use xm_mid.\{run\}\n\nfn main() -> i64:\n    run()\n"], "xm_main")
         expect(got).to_equal("int:2")
+
+    it "keeps plain and renamed bodyless runtime function values with their providers":
+        val add = "@extern(\"runtime\", \"rt_atomic_int_fetch_add\")\npub fn change(h: i64, x: i64) -> i64\n"
+        val sub = "@extern(\"runtime\", \"rt_atomic_int_fetch_sub\")\npub fn change(h: i64, x: i64) -> i64\n"
+        val imports = "use xm_add.\{change\}\nuse xm_sub.\{change as subtract\}\n"
+        val run = "@extern(\"runtime\", \"rt_atomic_int_new\")\nfn alloc(x: i64) -> i64\n@extern(\"runtime\", \"rt_atomic_int_load\")\nfn read(h: i64) -> i64\n\npub fn run() -> i64:\n    val h = alloc(10)\n    val minus = subtract\n    val plus = change\n    minus(h, 4)\n    plus(h, 1)\n    read(h)\n"
+        val entry = "fn main() -> i64:\n    run()\n"
+        expect(xm_closure(["xm_add", "xm_sub", "xm_main"], [add, sub, imports + run + entry], "xm_main")).to_equal("int:7")
+        expect(xm_closure(["xm_sub", "xm_add", "xm_mid", "xm_main"], [sub, add, imports + run, "use xm_mid.\{run\}\n" + entry], "xm_main")).to_equal("int:7")
+
+    it "calls the linked runtime symbol when a renamed import has a builtin physical name":
+        val provider = "@extern(\"runtime\", \"rt_atomic_int_load\")\npub fn type_of(h: i64) -> i64\n"
+        val consumer = "use xm_read.\{type_of as read_count\}\n@extern(\"runtime\", \"rt_atomic_int_new\")\nfn alloc(x: i64) -> i64\n\nfn main() -> i64:\n    val h = alloc(17)\n    val read_again = read_count\n    read_count(h) + read_again(h)\n"
+        expect(xm_closure(["xm_read", "xm_main"], [provider, consumer], "xm_main")).to_equal("int:34")
+
+    it "uses the same local linked declaration for a direct call and a saved function value":
+        val declarations = "@extern(\"runtime\", \"rt_atomic_int_load\")\nfn type_of(h: i64) -> i64\n@extern(\"runtime\", \"rt_atomic_int_new\")\nfn alloc(x: i64) -> i64\n"
+        val entry = "fn main() -> i64:\n    val h = alloc(17)\n    val read_again = type_of\n    type_of(h) + read_again(h)\n"
+        expect(xm_closure(["xm_main"], [declarations + entry], "xm_main")).to_equal("int:34")
