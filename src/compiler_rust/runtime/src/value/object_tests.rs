@@ -981,3 +981,64 @@ fn raw_f64_option_flag_formats_and_boxes_for_any() {
     assert_eq!(rt_option_release_local(packed), 1);
     assert_eq!(rt_option_release_local(boxed_for_any), 1);
 }
+
+#[test]
+fn option_release_local_respects_scope_tokens_and_quarantines_retired_scopes() {
+    use super::{rt_option_none, rt_option_release_local, rt_option_some, HeapObjectType};
+    use crate::value::collections::{
+        rt_object_release_ok, rt_object_unscoped, rt_transient_array_scope_begin, rt_transient_array_scope_end,
+        rt_transient_array_scope_pause,
+    };
+
+    // Unscoped wide Some gets token 1 and releases cleanly even after an inner scope closes.
+    let outer_wide = RuntimeValue::from_int((1i64 << 62) + 11);
+    let outer_opt = rt_option_some(outer_wide);
+    let outer_token = rt_object_unscoped(outer_opt);
+    assert_eq!(outer_token, 1);
+
+    // Scope-owned wide Some gets negative scope-id token; early release while live works,
+    // and scope_end does not double-free it.
+    assert!(rt_transient_array_scope_begin());
+    let live_wide = RuntimeValue::from_u64(99u64);
+    let live_opt = rt_option_some(live_wide);
+    let live_token = rt_object_unscoped(live_opt);
+    assert!(live_token < 0);
+    assert_eq!(rt_object_release_ok(live_token), 1);
+    assert_eq!(rt_option_release_local(live_opt), 1);
+    assert_eq!(live_opt.heap_type(), None);
+    assert_eq!(live_wide.heap_type(), None);
+
+    // A second scope-owned wide Some kept until scope_end is reclaimed by scope_end;
+    // its retired token is quarantined (rt_object_release_ok == 0) so no UAF occurs.
+    let scoped_wide = RuntimeValue::from_int((1i64 << 62) + 22);
+    let scoped_opt = rt_option_some(scoped_wide);
+    let retired_token = rt_object_unscoped(scoped_opt);
+    assert_eq!(retired_token, live_token);
+
+    // Paused-born wide Some gets token 1 and survives scope_end.
+    assert!(rt_transient_array_scope_pause());
+    let paused_wide = RuntimeValue::from_u64(123u64);
+    let paused_opt = rt_option_some(paused_wide);
+    let paused_token = rt_object_unscoped(paused_opt);
+    assert_eq!(paused_token, 1);
+
+    assert!(rt_transient_array_scope_end());
+
+    // Negative control: retired scope token must be refused after scope_end.
+    assert_eq!(rt_object_release_ok(retired_token), 0);
+    assert_eq!(rt_object_release_ok(0), 0);
+    assert_eq!(rt_option_release_local(rt_option_none()), 0);
+
+    // Outer and paused-born boxes remain live until released via rt_option_release_local.
+    assert_eq!(rt_object_release_ok(outer_token), 1);
+    assert_eq!(rt_option_release_local(outer_opt), 1);
+    assert_eq!(outer_opt.heap_type(), None);
+    assert_eq!(outer_wide.heap_type(), None);
+
+    assert_eq!(paused_opt.heap_type(), Some(HeapObjectType::Enum));
+    assert_eq!(paused_wide.heap_type(), Some(HeapObjectType::UInt));
+    assert_eq!(rt_object_release_ok(paused_token), 1);
+    assert_eq!(rt_option_release_local(paused_opt), 1);
+    assert_eq!(paused_opt.heap_type(), None);
+    assert_eq!(paused_wide.heap_type(), None);
+}

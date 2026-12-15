@@ -2053,3 +2053,20 @@ static only, with no refcount and no struct header:
 - **Trap:** a test that pins `b = a` as an alias must not write `b` in place
   afterwards. A later write makes the planner snapshot `a`, and then `b` is
   released (A10 in `array_release_tests.rs`).
+
+## Option local ownership: `None`-init, wide resets, and scope-token checks (todo 1384, 2026-12-15)
+
+- **Seed MIR lowering (`returned_struct_free.rs`):** `is_direct_scalar_none` accepts `Nil`,
+  `None`, and `Option.None` variants (`Option.None()` / `Global`). `scalar_option_local_is_private`
+  tracks `some_writes` and `none_writes` separately and admits `None`-initialized private scalar
+  Option locals only when `require_some_write => some_writes > 0`. `option_releases_ok`
+  (`!func.has_suspension && !has_defer`) admits creation-token-guarded `scalar_option_locals`
+  even when `has_transient_scope_control` is true, while non-Option struct/array `Let`s stay
+  gated on `releases_ok`. Direct `Assign` in
+  `lowering_stmt.rs` checks the live creation token (`rt_object_release_ok`) and frees prior
+  private boxes on wide/scalar Option resets without freeing rooted/escaped/retired copies.
+- **C runtime twin (`runtime_native.c`):** `rt_option_release_local` guards raw-f64-payload
+  Option boxes with `core_rc_is_rooted(e)` before unregistering and freeing.
+- **Verification:** `cargo test -p simple-runtime --lib object_tests`,
+  `cargo test -p simple-compiler --test scope_object_release`, and
+  `src/runtime/test/rt_option_release_local_selfcheck.c`.

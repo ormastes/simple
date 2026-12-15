@@ -751,10 +751,15 @@ impl<'a> MirLowerer<'a> {
                     }
 
                     // The proof applies only to the box this constructor
-                    // emitted. Observe its allocation owner after the store.
+                    // emitted (or a literal None owning no box). Observe its
+                    // allocation owner after the store.
+                    let option_none_init = vreg == raw_vreg
+                        && self.struct_return_releases.scalar_option_locals.contains(&local_idx)
+                        && !self.is_fresh_option_reg(vreg)?
+                        && super::returned_struct_free::is_direct_scalar_none(val);
                     if vreg == raw_vreg
                         && self.struct_return_releases.scalar_option_locals.contains(&local_idx)
-                        && self.is_fresh_option_reg(vreg)?
+                        && (self.is_fresh_option_reg(vreg)? || option_none_init)
                     {
                         self.struct_release_ready.insert(local_idx);
                     }
@@ -807,7 +812,13 @@ impl<'a> MirLowerer<'a> {
                             ty: effective_declared_ty,
                         });
                     })?;
-                    if self.array_move_sites.replaced_snapshots.contains_key(&local_idx)
+                    if option_none_init {
+                        let zero = self.lower_expr(&HirExpr {
+                            kind: HirExprKind::Integer(0),
+                            ty: TypeId::I64,
+                        })?;
+                        self.store_object_owner_token(local_idx, zero)?;
+                    } else if self.array_move_sites.replaced_snapshots.contains_key(&local_idx)
                         || self.struct_release_ready.contains(&local_idx)
                         || self
                             .block_release_ready
@@ -1730,7 +1741,10 @@ impl<'a> MirLowerer<'a> {
                         // The RHS may read the old payload. Only a fresh Some
                         // or a direct None reset is known not to alias it.
                         if let Some((local, fresh)) = option_write {
-                            if fresh || (store_val == raw_val_reg && matches!(value.kind, HirExprKind::Nil)) {
+                            if fresh
+                                || (store_val == raw_val_reg
+                                    && super::returned_struct_free::is_direct_scalar_none(value))
+                            {
                                 self.emit_struct_release_of_local(local)?;
                             }
                         }

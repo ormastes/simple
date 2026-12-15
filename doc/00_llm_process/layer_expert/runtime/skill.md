@@ -195,3 +195,10 @@ and a selfcheck that links one file proves nothing about the other.
 - A twin whose owner holds private state gets `SPL_RUNTIME_OWNER_TWIN` (weak on
   ELF too) in `runtime.c`, not a second implementation.
 - Record: `doc/08_tracking/bug/runtime_c_twin_first_definition_wins_linux_divergence_2026-10-20.md`.
+
+## Option local raw-f64 & scope-token reclaim guard (todo 1384, 2026-12-15)
+
+`rt_option_release_local` (`src/runtime/runtime_native.c:15535`) checks
+`core_rc_is_rooted(e)` before unregistering/freeing `RT_ENUM_FLAG_RAW_F64_PAYLOAD`
+Option boxes, matching Rust `rt_option_release_local` ownership semantics and
+scope-token checks (`src/runtime/test/rt_option_release_local_selfcheck.c`).
