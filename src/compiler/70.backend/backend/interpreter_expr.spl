@@ -358,7 +358,7 @@ impl InterpreterBackendImpl:
                 var cp_i = 0
                 # Call ownership transfer: owned plain local arguments are read
                 # without forgetting ownership (interp_xfer_take).
-                val cp_xfer = self.xfer_plan(false, call_callee_t, call_args_t, ctx)
+                val cp_xfer = if ctx.env.has_owned_arrays(): self.xfer_plan(false, call_callee_t, call_args_t, ctx) else: interp_no_plan()
                 for arg in call_args_t:
                     val arg_t: HirCallArg = arg
                     val arg_value_t: HirExpr = arg_t.value
@@ -444,12 +444,14 @@ impl InterpreterBackendImpl:
                                     if val alias_fn = self.resolve_function_by_name(cname_t, alias_ctx):
                                         self.validate_call_args_contextual_integers(alias_fn, cp_args, 0, ctx)?
                                         val alias_depth = self.copyout_begin(ctx)
-                                        interp_call_publish_vals(alias_depth, cp_kept, false, call_callee_t, call_args_t, arg_values)
+                                        if interp_publish_wanted(cp_kept, arg_values):
+                                            interp_call_publish_args(alias_depth, cp_kept, call_args_t, arg_values)
                                         val alias_res = self.dispatch_hir_call(alias_fn, arg_values, alias_ctx)
                                         return self.copyout_finish(alias_res, false, call_callee_t, cp_args, alias_depth, ctx, expr.span)
                             self.validate_call_args_contextual_integers(named_fn, cp_args, 0, ctx)?
                             val named_depth = self.copyout_begin(ctx)
-                            interp_call_publish_vals(named_depth, cp_kept, false, call_callee_t, call_args_t, arg_values)
+                            if interp_publish_wanted(cp_kept, arg_values):
+                                interp_call_publish_args(named_depth, cp_kept, call_args_t, arg_values)
                             val named_res = self.dispatch_hir_call(named_fn, arg_values, ctx)
                             return self.copyout_finish(named_res, false, call_callee_t, cp_args, named_depth, ctx, expr.span)
                         # Struct/class construction (bug doc iteration 21, target
@@ -467,7 +469,8 @@ impl InterpreterBackendImpl:
                 # Owner-module / provider dispatches inside call_function run on
                 # the same Environment, so they publish under this depth too.
                 val cf_depth = self.copyout_begin(ctx)
-                interp_call_publish_vals(cf_depth, cp_kept, false, call_callee_t, call_args_t, arg_values)
+                if interp_publish_wanted(cp_kept, arg_values):
+                    interp_call_publish_args(cf_depth, cp_kept, call_args_t, arg_values)
                 val cf_res = self.call_function_with_hir_args(fn_value, cp_args, true, arg_values, ctx, expr.span)
                 self.copyout_finish(cf_res, false, call_callee_t, cp_args, cf_depth, ctx, expr.span)
 
@@ -502,7 +505,7 @@ impl InterpreterBackendImpl:
                                 Err(BackendError.type_error("builtin collection receiver must be Array", Some(expr.span)))
                     case MethodResolution.StaticMethod(_, method_id):
                         # Static method: ClassName.method(args) - no receiver needed
-                        val sm_xfer = self.xfer_plan(false, expr, args, ctx)
+                        val sm_xfer = if ctx.env.has_owned_arrays(): self.xfer_plan(false, expr, args, ctx) else: interp_no_plan()
                         val sm_shift = 0
                         var arg_values: [Value] = []
                         var sm_pargs: [HirCallArg] = []
@@ -525,7 +528,8 @@ impl InterpreterBackendImpl:
 
                         # Look up method by symbol ID
                         val sm_depth = self.copyout_begin(ctx)
-                        interp_call_publish_vals(sm_depth, sm_kept, false, expr, args, arg_values)
+                        if interp_publish_wanted(sm_kept, arg_values):
+                            interp_call_publish_args(sm_depth, sm_kept, args, arg_values)
                         val sm_res = self.call_function_by_id_with_hir_args(method_id, sm_args, true, 0, arg_values, ctx, expr.span)
                         self.copyout_finish(sm_res, false, expr, sm_args, sm_depth, ctx, expr.span)
 
@@ -535,7 +539,7 @@ impl InterpreterBackendImpl:
                         var im_prec: HirExpr = receiver
                         if interp_copyout_pin_candidate(receiver):
                             im_prec = self.copyout_prepin_expr(receiver, ctx)?
-                        val im_xfer = self.xfer_plan(true, im_prec, args, ctx)
+                        val im_xfer = if ctx.env.has_owned_arrays(): self.xfer_plan(true, im_prec, args, ctx) else: interp_no_plan()
                         val im_shift = 1
                         var raw_receiver: Value = Value.Nil
                         if im_xfer.len() > 0 and im_xfer[0] != "":
@@ -567,7 +571,8 @@ impl InterpreterBackendImpl:
                         val im_args: [HirCallArg] = if im_pargs.len() > 0: im_pargs else: args
                         val im_kept = self.xfer_release(im_xfer, ctx)
                         val im_depth = self.copyout_begin(ctx)
-                        interp_call_publish_vals(im_depth, im_kept, true, receiver, args, arg_values)
+                        if interp_publish_wanted(im_kept, arg_values):
+                            interp_call_publish_vals(im_depth, im_kept, true, receiver, args, arg_values)
                         val im_res = self.call_function_by_id_with_hir_args(method_id, im_args, true, 1, arg_values, ctx, expr.span)
                         self.copyout_finish(im_res, true, im_recv, im_args, im_depth, ctx, expr.span)
 
@@ -576,7 +581,7 @@ impl InterpreterBackendImpl:
                         var ufcs_prec: HirExpr = receiver
                         if interp_copyout_pin_candidate(receiver):
                             ufcs_prec = self.copyout_prepin_expr(receiver, ctx)?
-                        val ufcs_xfer = self.xfer_plan(true, ufcs_prec, args, ctx)
+                        val ufcs_xfer = if ctx.env.has_owned_arrays(): self.xfer_plan(true, ufcs_prec, args, ctx) else: interp_no_plan()
                         val ufcs_shift = 1
                         var receiver_val: Value = Value.Nil
                         if ufcs_xfer.len() > 0 and ufcs_xfer[0] != "":
@@ -609,7 +614,8 @@ impl InterpreterBackendImpl:
                             ufcs_full_args.push(uarg)
                         val ufcs_kept = self.xfer_release(ufcs_xfer, ctx)
                         val ufcs_depth = self.copyout_begin(ctx)
-                        interp_call_publish_vals(ufcs_depth, ufcs_kept, true, receiver, args, arg_values)
+                        if interp_publish_wanted(ufcs_kept, arg_values):
+                            interp_call_publish_vals(ufcs_depth, ufcs_kept, true, receiver, args, arg_values)
                         val ufcs_res = self.call_function_by_id_with_hir_args(func_id, ufcs_full_args, true, 0, arg_values, ctx, expr.span)
                         self.copyout_finish(ufcs_res, true, ufcs_precv, ufcs_args, ufcs_depth, ctx, expr.span)
 
@@ -623,7 +629,7 @@ impl InterpreterBackendImpl:
                 # Static call: Type.method(args) - similar to StaticMethod variant
                 match resolution:
                     case MethodResolution.StaticMethod(_, method_id):
-                        val sc_xfer = self.xfer_plan(false, expr, args, ctx)
+                        val sc_xfer = if ctx.env.has_owned_arrays(): self.xfer_plan(false, expr, args, ctx) else: interp_no_plan()
                         val sc_shift = 0
                         var arg_values: [Value] = []
                         var sc_pargs: [HirCallArg] = []
@@ -645,7 +651,8 @@ impl InterpreterBackendImpl:
                         val sc_kept = self.xfer_release(sc_xfer, ctx)
 
                         val sc_depth = self.copyout_begin(ctx)
-                        interp_call_publish_vals(sc_depth, sc_kept, false, expr, args, arg_values)
+                        if interp_publish_wanted(sc_kept, arg_values):
+                            interp_call_publish_args(sc_depth, sc_kept, args, arg_values)
                         val sc_res = self.call_function_by_id_with_hir_args(method_id, sc_args, true, 0, arg_values, ctx, expr.span)
                         self.copyout_finish(sc_res, false, expr, sc_args, sc_depth, ctx, expr.span)
 
