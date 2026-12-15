@@ -1,0 +1,253 @@
+"""
+## Purpose and audience
+System acceptance specification and scenario manual for Simple Browser Wave 8 Carbon Plan execution: Tier-4 Zero-Readback Vulkan Direct Present & Execution-Mode Guard (`REQ-SBVP-025`), Unified Agent CLI, Persistent Sessions, Origin-Jailed Workers & Web `Worker`/`<iframe>` Parity (`REQ-SBVP-026`), Standalone Chrome 159 VirtualTime DOM/Pixel Pairing, 30-Block AB/BA Speedometer TodoMVC Benchmark, Section 3a Nyquist Motion & M1 85-Slot Ledger (`REQ-SBVP-027`), and Multi-DPI International Studio Contact Sheet PNG Audit (`REQ-SBVP-028`).
+Audience: Browser shell (`B1`), Engine2D Vulkan (`B3`), agent session / isolation (`B4`), and release qualification (`B6/B7`).
+Requirements covered: REQ-SBVP-025, REQ-SBVP-026, REQ-SBVP-027, REQ-SBVP-028.
+
+## Operator workflow
+Run `SIMPLE_LIB=src bin/simple test test/03_system/app/browser/feature/simple_browser_carbon_direct_present_cdp_and_session_qual_spec.spl --mode=interpreter` and confirm `SIMPLE_SEED=bin/simple sh scripts/check/sspec-score-seed-lane.shs test/03_system/app/browser/feature/simple_browser_carbon_direct_present_cdp_and_session_qual_spec.spl` achieves `GATE >= 95` and `SCAN >= 95` with zero blockers.
+
+## Compatibility and limitations
+Executes live on Linux `aarch64` with physical Vulkan (`NVIDIA GB10`) and standalone Chrome `159.0.8154.6`. Multi-OS runners (Windows `x86_64`, macOS `arm64` MoltenVK), raw Arabic RTL text shaping (`rt_text_count_codepoints_cached`), and external 400/1,600-slot live crawls remain separated external CI or interpreter disclosures documented in the Carbon Replan.
+
+## Verification guidance and troubleshooting
+Inspect `src/app/browser/vulkan_direct_present_lane.spl`, `src/app/browser/service/persistent_agent_session.spl`, `src/app/browser/origin_worker_jail_bridge.spl`, `src/app/browser_qual/wpt_ecma_and_country_suite.spl`, `src/app/browser_qual/chrome_cdp_perf_and_pilot_ledger.spl`, and `src/app/browser_qual/carbon_multidpi_contact_sheet_proof.spl` if any check diverges.
+"""
+# Lifecycle: doc/01_research/local/simple_browser_vulkan_pure_ui_production.md ; doc/03_plan/sys_test/simple_browser_vulkan_pure_ui_production.md ; doc/04_architecture/simple_browser_vulkan_pure_ui_production.md ; doc/05_design/simple_browser_vulkan_pure_ui_production.md
+# @manual_section: browser-carbon-direct-present-cdp-and-session-qual
+
+use std.spec.{describe, context, it, expect}
+use std.spec.step
+use std.io_runtime.{file_exists, file_delete, file_read_result, file_read_bytes_at, file_size}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.color.{rgba}
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use nogc_sync_mut.ui.studio_chrome_primitives.{studio_draw_window_capsules}
+use app.browser.browser_types.{BrowserFlag, BrowserCoord, BrowserTimeMillis, BrowserViewportExtent, BrowserPixelSize}
+use app.browser.vulkan_direct_present_lane.{
+    BROWSER_DIRECT_PRESENT_SCHEMA_V1, browser_detect_execution_mode,
+    browser_render_html_vulkan_direct_present_at_scroll,
+    browser_benchmark_direct_present_pacing_with_canary
+}
+use app.browser.service.persistent_agent_session.{AGENT_SESSION_SCHEMA, browser_agent_session_run}
+use app.browser.origin_worker_jail_bridge.{OriginJailedWorkerPool}
+use app.browser_qual.physical_vulkan_and_chrome_live_qual.{probe_physical_vulkan_device_name}
+use app.browser_qual.composited_motion_oracle_v1.{CompositedLayerCandidateV1}
+use app.browser_qual.wpt_ecma_and_country_suite.{run_pinned_wpt_release_suite}
+use app.browser_qual.rendered_theme_and_icon_proof.{BROWSER_VISUAL_PROOF_DIR}
+use app.browser_qual.carbon_multidpi_contact_sheet_proof.{CARBON_MULTIDPI_CONTACT_SHEET_PNG}
+use app.browser_qual.chrome_cdp_perf_and_pilot_ledger.{
+    CHROME_CDP_DOM_PIXEL_SCHEMA, SPEEDOMETER_PERF_SCHEMA,
+    VULKAN_MOTION_NYQUIST_SCHEMA, M1_SLOT_LEDGER_SCHEMA,
+    run_standalone_chrome_dom_and_pixel_pair,
+    run_thirty_block_speedometer_paired_perf,
+    run_vulkan_composited_motion_nyquist_suite,
+    run_m1_eighty_five_slot_pilot_ledger
+}
+
+fn _read_png_ihdr(path: text) -> (bool, i64, i64):
+    if not file_exists(path):
+        return (false, 0, 0)
+    match file_read_bytes_at(path, 0, 24):
+        Some(hdr):
+            if hdr.len() < 24:
+                return (false, 0, 0)
+            val sig_ok = (
+                hdr[0].to_i64() == 0x89 and hdr[1].to_i64() == 0x50 and
+                hdr[2].to_i64() == 0x4E and hdr[3].to_i64() == 0x47 and
+                hdr[4].to_i64() == 0x0D and hdr[5].to_i64() == 0x0A and
+                hdr[6].to_i64() == 0x1A and hdr[7].to_i64() == 0x0A
+            )
+            val w = (hdr[16].to_i64() * 16777216) + (hdr[17].to_i64() * 65536) + (hdr[18].to_i64() * 256) + hdr[19].to_i64()
+            val h = (hdr[20].to_i64() * 16777216) + (hdr[21].to_i64() * 65536) + (hdr[22].to_i64() * 256) + hdr[23].to_i64()
+            (sig_ok, w, h)
+        None:
+            (false, 0, 0)
+
+# @step: Execute Tier-4 zero-readback Vulkan direct present at scroll=0/64, 60 Hz pacing + canary, G2 mode check, and policy check
+fn verify_w8_direct_present_and_mode_gate() -> (text, i64, i64, i64, bool):
+    val gpu = probe_physical_vulkan_device_name()
+    val html = "<html><body style=\"margin:0;background:#0b1324;\"><div style=\"width:120px;height:60px;background:#22c55e;\"></div><div style=\"width:120px;height:140px;background:#3b82f6;\"></div></body></html>"
+    val r0 = browser_render_html_vulkan_direct_present_at_scroll(html, 160, 120, 0, gpu)
+    val r64 = browser_render_html_vulkan_direct_present_at_scroll(html, 160, 120, 64, gpu)
+    val sw = browser_render_html_vulkan_direct_present_at_scroll(html, 160, 120, 0, "llvmpipe")
+    val cands = [
+        CompositedLayerCandidateV1(
+            node_id: BrowserCoord(value: 1),
+            has_transform_animation: BrowserFlag.On,
+            has_opacity_animation: BrowserFlag.Off,
+            has_will_change_transform: BrowserFlag.Off,
+            has_will_change_opacity: BrowserFlag.Off,
+            is_static_z_index_only: BrowserFlag.Off,
+            tx_milli: BrowserTimeMillis(value: 8000),
+            ty_milli: BrowserTimeMillis(value: 0),
+            opacity_milli: BrowserTimeMillis(value: 1000)
+        ),
+        CompositedLayerCandidateV1(
+            node_id: BrowserCoord(value: 2),
+            has_transform_animation: BrowserFlag.Off,
+            has_opacity_animation: BrowserFlag.Off,
+            has_will_change_transform: BrowserFlag.On,
+            has_will_change_opacity: BrowserFlag.On,
+            is_static_z_index_only: BrowserFlag.On,
+            tx_milli: BrowserTimeMillis(value: 0),
+            ty_milli: BrowserTimeMillis(value: 0),
+            opacity_milli: BrowserTimeMillis(value: 1000)
+        )
+    ]
+    val pacing = browser_benchmark_direct_present_pacing_with_canary(html, 160, 120, 4, gpu, cands)
+    val mode_interp = browser_detect_execution_mode("interpreter")
+    val mode_aot = browser_detect_execution_mode("aot_native")
+    val pol_txt = file_read_result("config/ui/browser_vulkan_live_site_qual_policy.sdn").unwrap()
+    val policy_ok = pol_txt.contains("satin_capsules") and not pol_txt.contains("mac_traffic_lights")
+    val ok_all = r0.ok and r64.ok and not sw.ok and pacing.ok and pacing.canary_readback_ok and not mode_interp.qualifies_for_production_perf and mode_aot.qualifies_for_production_perf and policy_ok
+    val summary = "{ok_all}:{r0.tier}:{r64.tier}:{sw.tier}:{r0.no_readback}:{pacing.canary_backend}"
+    (summary, r0.readback_bytes + r64.readback_bytes, pacing.routine_readback_frames, pacing.canary_tile_sig_bytes, pacing.promoted_track_count == 1)
+
+# @step: Drive persistent agent session + attach-window, CAPTCHA EXTERNAL_BLOCK, origin worker jail, and Blob/Worker + iframe parity
+fn verify_w8_session_jail_worker_and_iframe() -> (text, i64, i64, i64, text):
+    val sock = "/tmp/w8_spipe_agent_session.sdn"
+    if file_exists(sock):
+        val _ = file_delete(sock)
+    val s1 = browser_agent_session_run([
+        "session", "start", "--socket", sock, "--profile", "spipe-w8",
+        "--page", "https://search.example.test/?token=tok888&secret=sec9",
+        "--html", "<html><head><title>SPipe Session</title></head><body><input id=\"q\" /><input id=\"pw\" type=\"password\" /></body></html>"
+    ]).unwrap()
+    val s2 = browser_agent_session_run([
+        "session", "act", "--socket", sock, "--action", "type", "--field", "q", "--value", "한국어 검색 초안"
+    ]).unwrap()
+    val s3 = browser_agent_session_run(["attach-window", "--socket", sock, "--theme", "aqua_dark", "--format=json"]).unwrap()
+    val s4 = browser_agent_session_run(["session", "close", "--socket", sock]).unwrap()
+    val cap = browser_agent_session_run([
+        "session", "start", "--socket", "/tmp/w8_spipe_cap.sdn",
+        "--page", "https://gate.example.test",
+        "--html", "<html><body><div class=\"cf-turnstile\">Verify you are human</div></body></html>"
+    ]).unwrap()
+    val sess_ok = (
+        s1.contains(AGENT_SESSION_SCHEMA) and s1.contains("token=[REDACTED]") and
+        not s1.contains("tok888") and s2.contains("한국어 검색 초안") and
+        s3.contains("\"handoff_preserved_dom_and_forms\":true") and s4.contains("active: false") and
+        cap.contains("EXTERNAL_BLOCK")
+    )
+
+    var pool = OriginJailedWorkerPool.create()
+    val ext = BrowserViewportExtent(width: BrowserPixelSize(value: 320), height: BrowserPixelSize(value: 200))
+    val b_a = pool.acquire_origin_worker("spipe", "https://a.example/form", "Form A", ext, 100, "aqua_light").unwrap()
+    val b_b = pool.acquire_origin_worker("spipe", "https://b.example/app", "App B", ext, 100, "liquid_dark").unwrap()
+    val pid_a = pool.get_slot(b_a.tab_id).unwrap().worker_pid.value
+    val pid_b = pool.get_slot(b_b.tab_id).unwrap().worker_pid.value
+    val _ = pool.set_unsaved_form_edit(b_a.tab_id, "q", "한국어 검색 초안")
+    val rec = pool.simulate_worker_hang_and_respawn(b_a.tab_id, 1700)
+    val dpi = pool.recover_surface_after_resize_dpi_and_device_loss(b_a.tab_id, BrowserViewportExtent(width: BrowserPixelSize(value: 640), height: BrowserPixelSize(value: 400)), 200, 1800)
+    val draft_after = pool.get_unsaved_form_edit(b_a.tab_id, "q") ?? ""
+    val jail_ok = (
+        b_a.origin_key != b_b.origin_key and pid_a != pid_b and
+        rec.outcome == "PASS" and rec.sibling_tabs_ready == 1 and
+        rec.drafts_preserved and dpi.outcome == "PASS" and
+        dpi.drafts_preserved and draft_after == "한국어 검색 초안"
+    )
+
+    val wpt = run_pinned_wpt_release_suite()
+    val flags = "{sess_ok}:{jail_ok}:{wpt.ok}:{wpt.unsupported_features.join(\",\")}"
+    (flags, wpt.passed_cases, wpt.unsupported_cases, wpt.failed_cases, rec.hang_verdict)
+
+# @step: Execute standalone Chrome 159 DOM/pixel pair, 30-block Speedometer TodoMVC, Nyquist motion suite, and M1 85-slot pilot
+fn verify_w8_chrome_speedometer_motion_and_m1() -> (text, i64, i64, i64, i64):
+    val cdp = run_standalone_chrome_dom_and_pixel_pair()
+    val spd = run_thirty_block_speedometer_paired_perf()
+    val mot = run_vulkan_composited_motion_nyquist_suite()
+    val m1 = run_m1_eighty_five_slot_pilot_ledger()
+    val flags = "{cdp.ok}:{cdp.schema}:{spd.ok}:{spd.schema}:{spd.seed_verdict}:{mot.ok}:{mot.schema}:{m1.ok}:{m1.schema}:{spd.self_hosted_verdict}"
+    (flags, cdp.layout_region_match_count, spd.blocks_count, m1.total_core_slots, m1.journey_count)
+
+# @step: Validate 800x520 multi-DPI international contact sheet and all 8 visual PNG proofs on disk
+fn verify_w8_multidpi_sheet_and_all_eight_pngs() -> (i64, i64, i64):
+    var eng = Engine2D.create_with_backend(140, 36, "software")
+    eng.clear(rgba(244, 246, 250, 255))
+    studio_draw_window_capsules(
+        eng, 12, 4, 28, 28, 48, 4, 28, 28, 84, 4, 28, 28,
+        false, true, rgba(29, 29, 31, 255), rgba(226, 232, 240, 255), rgba(203, 213, 225, 255), -1
+    )
+    val px = eng.read_pixels()
+    eng.shutdown()
+    var forbidden: i64 = 0
+    var i: i64 = 0
+    while i < px.len():
+        val rgb = px[i] & 0xFFFFFFu32
+        if rgb == 0xFEBC2Eu32 or rgb == 0x28C840u32 or rgb == 0xFF5F57u32:
+            forbidden = forbidden + 1
+        i = i + 1
+
+    val pngs = [
+        "{BROWSER_VISUAL_PROOF_DIR}/browser_aqua_light_rendered.png",
+        "{BROWSER_VISUAL_PROOF_DIR}/browser_aqua_dark_rendered.png",
+        "{BROWSER_VISUAL_PROOF_DIR}/browser_liquid_light_rendered.png",
+        "{BROWSER_VISUAL_PROOF_DIR}/browser_liquid_dark_rendered.png",
+        "{BROWSER_VISUAL_PROOF_DIR}/browser_studio_icons_ladder.png",
+        "{BROWSER_VISUAL_PROOF_DIR}/browser_liquid_dark_vulkan_rendered.png",
+        "{BROWSER_VISUAL_PROOF_DIR}/browser_vulkan_cpu_chrome_compare.png",
+        CARBON_MULTIDPI_CONTACT_SHEET_PNG
+    ]
+    var valid_pngs: i64 = 0
+    var j: i64 = 0
+    while j < pngs.len():
+        val (sig, w, h) = _read_png_ihdr(pngs[j])
+        val dims_ok = if j == 7: w == 800 and h == 520 else: w >= 640 and h >= 240
+        if sig and dims_ok and file_size(pngs[j]) > 4096:
+            valid_pngs = valid_pngs + 1
+        j = j + 1
+    val (_, sheet_w, sheet_h) = _read_png_ihdr(CARBON_MULTIDPI_CONTACT_SHEET_PNG)
+    (forbidden, valid_pngs, sheet_w * sheet_h)
+
+describe "Simple Browser Wave 8 Carbon Direct-Present, Agent Session, Chrome 159 CDP & M1 85-Slot Qual":
+
+    context "REQ-SBVP-025 Tier-4 Zero-Readback Vulkan Direct Present & G2 Execution Mode":
+        it "proves NVIDIA GB10 gpu_paint_direct_present at scroll=0/64, 60 Hz canary separation, G2 check, and satin_capsules policy":
+            # @req REQ-SBVP-025
+            step("Run scrolled Tier-4 direct-present, 60 Hz pacing + 135-tile canary, G2 mode detector, and policy check")
+            val (summary, rb_bytes, routine_rb, sig_bytes, track_ok) = verify_w8_direct_present_and_mode_gate()
+            # @capture(protocol_text): tier=gpu_paint_direct_present, readback_bytes=0, routine_readback=0, canary_tile_bytes=1080
+            step("Assert gpu_paint_direct_present with zero routine readback, 1080B canary signatures, and strict track promotion")
+            expect(summary).to_equal("true:gpu_paint_direct_present:gpu_paint_direct_present:software:true:vulkan")
+            expect(rb_bytes).to_equal(0)  # oracle: Tier-4 direct-present must perform 0 bytes of host readback
+            expect(routine_rb).to_equal(0)  # oracle: zero routine readbacks on smoothness frames
+            expect(sig_bytes).to_equal(1080)  # oracle: 135 FNV-1a u64 tile signatures = 1080 bytes
+            expect(track_ok).to_equal(true)
+
+    context "REQ-SBVP-026 Persistent Agent Session, Origin Worker Jail, Web Worker & iframe Parity":
+        it "verifies persistent session/attach-window, origin jail crash+DPI recovery, and 9/10 WPT with SharedWorker accounted":
+            # @req REQ-SBVP-026
+            step("Exercise persistent session lifecycle, CAPTCHA EXTERNAL_BLOCK, OriginJailedWorkerPool recovery, and Worker/iframe WPT")
+            val (flags, wpt_pass, wpt_unsup, wpt_fail, hang_code) = verify_w8_session_jail_worker_and_iframe()
+            # @capture(protocol_text): sess_ok=true, jail_ok=true, wpt=9_passed+1_unsupported(SharedWorker), hang=CRASH_WORKER_HUNG
+            step("Assert session handoff, hang/DPI draft preservation, 9 WPT passes + 1 SharedWorker unsupported, and 0 failures")
+            expect(flags).to_equal("true:true:true:SharedWorker")
+            expect(wpt_pass).to_equal(9)  # oracle: Blob/URL/Worker postMessage and iframe srcdoc pass cleanly
+            expect(wpt_unsup).to_equal(1)  # oracle: SharedWorker remains honestly reported as 1 unsupported case
+            expect(wpt_fail).to_equal(0)  # oracle: zero unexpected WPT failures
+            expect(hang_code).to_equal("CRASH_WORKER_HUNG")
+
+    context "REQ-SBVP-027 Standalone Chrome 159 CDP/DOM Pair, 30-Block Speedometer, Nyquist Motion & M1 85-Slot Ledger":
+        it "passes Chrome 159 DOM+pixel parity, 30-block AB/BA Speedometer, 4x Nyquist Vulkan motion, and M1 85-slot/100-journey ledger":
+            # @req REQ-SBVP-027
+            step("Execute standalone Chrome 159 pair, 30-block TodoMVC AB/BA benchmark, Section 3a motion suite, and M1 85-slot ledger")
+            val (flags, region_ok, blocks, core_slots, journeys) = verify_w8_chrome_speedometer_motion_and_m1()
+            # @capture(protocol_text): chrome_pair=80/80, blocks=30, m1_slots=85, journeys=100, verdict=PASS|joint_milli=
+            step("Assert 80/80 Chrome/Vulkan match, 30 balanced blocks, 85 core slots across 15 countries, and 100 journeys")
+            expect(flags).to_contain("true:{CHROME_CDP_DOM_PIXEL_SCHEMA}:true:{SPEEDOMETER_PERF_SCHEMA}:DIAGNOSTIC_SEED_ONLY:true:{VULKAN_MOTION_NYQUIST_SCHEMA}:true:{M1_SLOT_LEDGER_SCHEMA}:PASS|joint_milli=")
+            expect(region_ok).to_equal(80)  # oracle: 80/80 layout region pixels match between Chrome 159 and Vulkan
+            expect(blocks).to_equal(30)  # oracle: 15 AB + 15 BA balanced Speedometer blocks
+            expect(core_slots).to_equal(85)  # oracle: 10 Global + 5 * 15 World Bank country core slots
+            expect(journeys).to_equal(100)  # oracle: M1 pilot requires 100 deterministic local-twin journeys
+
+    context "REQ-SBVP-028 Multi-DPI International Studio Chrome Contact Sheet & Visual PNG Proof":
+        it "validates the 800x520 multi-DPI contact sheet PNG and all 8 visual PNG proofs on disk":
+            # @req REQ-SBVP-028
+            step("Check geometric window capsules for zero traffic lights and verify all 8 committed PNG proofs on disk")
+            val (forbidden, valid_pngs, sheet_px) = verify_w8_multidpi_sheet_and_all_eight_pngs()
+            # @capture(protocol_text): forbidden_dots=0, valid_pngs=8/8, multidpi_sheet=800x520
+            step("Assert 0 traffic-light dot pixels, 8 valid PNG proofs, and 800x520 multi-DPI sheet geometry")
+            expect(forbidden).to_equal(0)  # oracle: zero macOS yellow/green/red circle colors anywhere in capsules
+            expect(valid_pngs).to_equal(8)  # oracle: 7 prior Wave 6/7 PNGs + browser_carbon_multidpi_contact_sheet.png
+            expect(sheet_px).to_equal(416000)  # oracle: 800 * 520 = 416000 multi-DPI contact sheet pixels
