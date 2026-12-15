@@ -1311,3 +1311,93 @@ fn neg_non_scalar_err_in_i64_result(c: bool, n: i64) -> i64:
     let mir_mc = lower_to_mir(&hir_mc, None).expect("MIR lowering with MethodCall is_some failed");
     assert_eq!(releases(&mir_mc, "while_nested_if_local_wrapped"), (5, 10));
 }
+
+#[test]
+fn wrapped_if_val_and_match_scalar_payload_negative_and_loop_parity() {
+    let src = r#"
+struct Inner:
+    v: i64
+
+struct Memo:
+    length: i64
+    inner: Inner
+
+val G_MEMO = Memo(length: 5, inner: Inner(v: 9))
+var STASH_MEMO: [Memo] = []
+var STASH_W: [Option<Memo>] = []
+
+fn make_memo(n: i64) -> Memo:
+    Memo(length: n, inner: Inner(v: n + 10))
+
+fn loop_wrapped_unwrap_with_scalar_coalesce(n: i64) -> i64:
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < n:
+        var r: Option<Memo> = if (i % 2) == 0:
+            Option.Some(make_memo(i))
+        else:
+            Option.None()
+        var s: Option<i64> = if (i % 2) == 0:
+            Some(i + 3)
+        else:
+            None
+        val delta = s ?? 1
+        if r.is_some():
+            acc = acc + r.unwrap().inner.v + delta
+        else:
+            acc = acc + delta
+        i = i + 1
+    acc
+
+fn neg_if_val_wrapped_subject(n: i64) -> i64:
+    val r: Option<Memo> = Some(make_memo(n))
+    if val v = r:
+        return v.inner.v
+    0
+
+fn neg_match_wrapped_subject(c: bool, n: i64) -> i64:
+    val r: Result<Memo, text> = if c:
+        Ok(make_memo(n))
+    else:
+        Err("nope")
+    match r:
+        case Ok(v): v.inner.v
+        case Err(_): -1
+
+fn neg_if_val_returns_payload(n: i64) -> Memo:
+    val r: Option<Memo> = Some(make_memo(n))
+    if val v = r:
+        return v
+    G_MEMO
+
+fn neg_match_stashes_payload(n: i64) -> i64:
+    val r: Option<Memo> = Some(make_memo(n))
+    match r:
+        case Some(v):
+            STASH_MEMO.push(v)
+            v.length
+        case None:
+            0
+
+fn neg_match_bare_ident_alias(n: i64) -> i64:
+    val r: Option<Memo> = Some(make_memo(n))
+    match r:
+        case alias:
+            STASH_W.push(alias)
+            0
+"#;
+    let hir = parse_and_lower(src);
+    let mir = lower_to_mir(&hir, None).expect("MIR lowering failed");
+
+    assert_eq!(releases(&mir, "loop_wrapped_unwrap_with_scalar_coalesce"), (1, 2));
+
+    for neg in [
+        "neg_if_val_wrapped_subject",
+        "neg_match_wrapped_subject",
+        "neg_if_val_returns_payload",
+        "neg_match_stashes_payload",
+        "neg_match_bare_ident_alias",
+    ] {
+        assert_eq!(releases(&mir, neg), (0, 0), "{neg} must not free wrapper or payload");
+    }
+}

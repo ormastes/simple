@@ -1091,3 +1091,77 @@ fn wave6_p2_unparameterized_wrapper_err_gating_and_float_some_consistency() {
         assert!(is_direct_float_some(&expr), "{ctor_name} must match is_direct_float_some");
     }
 }
+
+#[test]
+fn wave7_coalesce_if_val_match_and_helper_shadowing_parity() {
+    let source = r#"
+fn pos_coalesce(c: bool, n: i64) -> i64:
+    val opt: Option<i64> = if c:
+        Some((1 << 62) + n)
+    else:
+        None
+    val qopt: i64? = if c:
+        Some((1 << 62) + n + 1)
+    else:
+        nil
+    (opt ?? 0) + (qopt ?? 0)
+
+fn pos_if_val_and_match(c: bool, n: i64) -> i64:
+    var opt: Option<i64> = if c:
+        Some((1 << 62) + n)
+    else:
+        None
+    var total: i64 = 0
+    if val v = opt:
+        opt = None
+        total = total + (v - (1 << 62))
+    match opt:
+        case Some(v):
+            total = total + v
+        case None:
+            total = total + 1
+    total
+
+fn neg_untyped_opt(n: i64) -> i64:
+    val opt = Some((1 << 62) + n)
+    (opt ?? 0) as i64
+"#;
+    let mir = lower(source, true);
+    let count_releases = |mir_mod: &crate::mir::MirModule, name: &str| {
+        mir_mod
+            .functions
+            .iter()
+            .find(|f| f.name == name)
+            .unwrap()
+            .blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .filter(|inst| matches!(inst, MirInst::Call { target, .. } if target.name() == "rt_option_release_local"))
+            .count()
+    };
+    assert!(count_releases(&mir, "pos_coalesce") >= 2);
+    assert!(count_releases(&mir, "pos_if_val_and_match") >= 2);
+    assert_eq!(count_releases(&mir, "neg_untyped_opt"), 0);
+
+    for helper_shadow in [
+        "fn rt_unwrap_or_self(v: any) -> any:\n    v\n",
+        "fn rt_enum_payload(v: any) -> any:\n    v\n",
+        "fn rt_enum_id(v: any) -> i64:\n    0\n",
+        "fn rt_value_as_bool(v: any) -> bool:\n    false\n",
+        "fn rt_value_as_u64(v: any) -> u64:\n    0u64\n",
+        "fn rt_option_float_bits(v: any) -> i64:\n    0\n",
+    ] {
+        let shadowed = format!("{helper_shadow}\n{source}");
+        let mir_shadowed = lower(&shadowed, true);
+        assert_eq!(
+            count_releases(&mir_shadowed, "pos_coalesce"),
+            0,
+            "shadowed helper must disable scalar_option_releases: {helper_shadow}"
+        );
+        assert_eq!(
+            count_releases(&mir_shadowed, "pos_if_val_and_match"),
+            0,
+            "shadowed helper must disable scalar_option_releases: {helper_shadow}"
+        );
+    }
+}

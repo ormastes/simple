@@ -410,6 +410,9 @@ pub struct MirLowerer<'a> {
     pub(super) scalar_option_releases: bool,
     /// True when the module defines a body for a variant-test runtime symbol.
     pub(super) variant_tests_shadowed: bool,
+    /// True when the module defines a body for an Option/Result payload or
+    /// release runtime symbol.
+    pub(super) option_payload_helpers_shadowed: bool,
     /// Locals of the current function whose `Let` stored a fresh array buffer
     /// raw into the slot (literal or emitted `rt_array_copy`), with the slot
     /// type. A release needs this AND `array_move_sites.block_release_locals`.
@@ -765,6 +768,7 @@ impl<'a> MirLowerer<'a> {
             literal_releases: false,
             scalar_option_releases: false,
             variant_tests_shadowed: false,
+            option_payload_helpers_shadowed: false,
             block_release_ready: HashMap::new(),
             borrow_summary: Default::default(),
             last_plain_call: None,
@@ -890,6 +894,7 @@ impl<'a> MirLowerer<'a> {
             literal_releases: false,
             scalar_option_releases: false,
             variant_tests_shadowed: false,
+            option_payload_helpers_shadowed: false,
             block_release_ready: HashMap::new(),
             borrow_summary: Default::default(),
             last_plain_call: None,
@@ -4160,21 +4165,29 @@ impl<'a> MirLowerer<'a> {
         // trust (todo 898 c): it frees no wrapped value.
         let variant_tests_shadowed = super::returned_struct_free::defines_variant_test_body(&hir.functions);
         self.variant_tests_shadowed = variant_tests_shadowed;
+        let option_payload_helpers_shadowed = hir.functions.iter().any(|f| {
+            matches!(
+                f.name.rsplit("__").next().unwrap_or(&f.name),
+                "rt_enum_new"
+                    | "rt_unwrap_or_trap"
+                    | "rt_unwrap_or_self"
+                    | "rt_enum_payload"
+                    | "rt_enum_id"
+                    | "rt_option_release_local"
+                    | "rt_float_option_release_word"
+                    | "rt_object_unscoped"
+                    | "rt_object_release_ok"
+                    | "rt_value_as_bool"
+                    | "rt_value_as_u64"
+                    | "rt_option_float_bits"
+            )
+        });
+        self.option_payload_helpers_shadowed = option_payload_helpers_shadowed;
         self.scalar_option_releases = self.block_array_release
             && self.struct_releases
             && hir.aop_advices.is_empty()
             && !variant_tests_shadowed
-            && !hir.functions.iter().any(|f| {
-                matches!(
-                    f.name.rsplit("__").next().unwrap_or(&f.name),
-                    "rt_enum_new"
-                        | "rt_unwrap_or_trap"
-                        | "rt_option_release_local"
-                        | "rt_float_option_release_word"
-                        | "rt_object_unscoped"
-                        | "rt_object_release_ok"
-                )
-            });
+            && !option_payload_helpers_shadowed;
         // Same exclusions as the S2 summary, plus co-compiled same-name
         // private definitions (`$dupN` dispatch).
         let excluded = |name: &str| {
@@ -4680,6 +4693,7 @@ impl<'a> MirLowerer<'a> {
                 &self.fresh_array_returns,
                 &|ty| if self.literal_releases { self.release_array_elem(ty) } else { None },
                 &self.fresh_wrapped_array_returns,
+                &|ty| ty != TypeId::ANY && self.slot_holds_tagged_optional(ty),
                 !self.array_push_returns_header,
                 self.scalar_option_releases && !super::array_move::stmts_have_bdd_example(&func.body),
             );
