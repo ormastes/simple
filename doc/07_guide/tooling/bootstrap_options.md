@@ -9,10 +9,9 @@ and updated 2026-12-03 for the landed 7-phase bootstrap architecture (`bootstrap
   **`--build-mode=file` is DEFAULT** (one process per file; `--build-mode=phased` maps to
   sharded HIR/MIR). Default range is **P4→P5** (`--from=4 --to=5`); full bootstrap is
   **P1→P5** (`--full`).
-- **Legacy shared Phase 3/4 builder (`scripts/bootstrap/build-phase3-phase4.shs`, `.sh`, `.bat`):**
-  When invoked directly, **`--compile-mode=shard` remains DEFAULT** (`SIMPLE_FILE_WORKERS=0`,
-  `SIMPLE_HIR_SHARDING=1`, `SIMPLE_MIR_SHARDING=1`); **`--compile-mode=file` is optional**
-  (`SIMPLE_FILE_WORKERS=1`). `phase4.shs` delegates to `build-phase3-phase4.shs` with
+- **Shared Phase 3/4 builder (`scripts/bootstrap/build-phase3-phase4.shs`, `.sh`, `.bat`):**
+  **`--compile-mode=file` (`file -> obj` via `simple_build_runner`) is DEFAULT** (`SIMPLE_FILE_WORKERS=1`); **`--compile-mode=shard` is debug-only**
+  (requires `SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1` under CI/agent policy). `phase4.shs` delegates to `build-phase3-phase4.shs` with
   `--compile-mode=file` by default (`--build-mode=file`) or `--compile-mode=shard` under
   `--build-mode=phased`.
 - **Tracked Stage 3 route:** `config/bootstrap.sdn` sets `stage3_file_workers: 1` for the native Stage 3
@@ -110,7 +109,7 @@ the gate (as deleting `rejection.env` does today).
 Key architectural behaviors:
 - **Interactive Phased Build Menu & Non-Interactive Phases:** Run `sh scripts/bootstrap/build-phase3-phase4.sh --menu` (or invoke interactively without `--phase=...`) to open the interactive Phased Build Menu, or pass non-interactive `--phase=p3a|p3|p4|all`.
 - **Default Bootstrap Skips Phase 1 & Phase 2 Once Phase 3+ Exists:** In `scripts/bootstrap/bootstrap-from-scratch.sh`, when a working native pure-Simple Phase 3+ host compiler already exists (`bin/release/<triple>/simple` or `bin/simple` without the Rust-seed banner), **default bootstrap skips Phase 1 (Cargo Rust seed) and Phase 2 (`seed -> stage2`)** and delegates directly to `scripts/bootstrap/build-phase3-phase4.sh` (`P3 -> P4`). Pass `--from-seed` / `--cold-bootstrap` (or `--full-bootstrap` in CI) ONLY when intentionally rebuilding Phase 1 & Phase 2 from the Rust seed; pass `--skip-seed` to require an existing Phase 3+ compiler without seed fallback.
-- **Shard Build Default, File-Based Optional:** `--compile-mode=shard` is **DEFAULT** in `build-phase3-phase4.sh` (phase-based HIR/MIR shard build: `SIMPLE_FILE_WORKERS=0`, `SIMPLE_HIR_SHARDING=1`, `SIMPLE_MIR_SHARDING=1`); `--compile-mode=file` is optional (parallel per-file worker pool: `SIMPLE_FILE_WORKERS=1`).
+- **File-Based Default (`file -> obj`), Phased/Shard Debug-Only:** `--compile-mode=file` is **DEFAULT** across bootstrap and CI scripts (`SIMPLE_FILE_WORKERS=1`); `--compile-mode=shard` / `--build-mode=phased` / `--parse-sharding=1` are debug-only options (guarded by `SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1`).
 - **Platform/CPU Static-Primitive + Dynamic Unit Link (`native_host_match`):** Enforces mandatory **`native_host_match` tag check** (`target (platform, cpu) == host (os, arch)`), minimizing `simple` to link **only** thin entry + `(platform, cpu)` static primitive archive (`libsimple-primitive-<platform>-<cpu>.a`) + dead-stripped primitive C core statically, while linking `lib/libsimple-{std,compiler-common,compiler,app}.dylib` (`.so`) dynamically. **Phase 3 builds ONLY native host targets** — non-native backends (other CPUs, VHDL, GPU/CUDA/Vulkan, Wasm) are NOT built during Phase 3, **but if a `.dylib` already exists on disk, `simple` can load and use it** (`--backend-plugin <existing.dylib>`).
 - **Phase 4 Dual-Mode Build (`--xray` + Optimized Release):** Phase 4 builds **both** the optimized production binary (`simple`: `--profile=prod --release --strip`) AND the XRay-instrumented debug binary (`simple-debug`: `--profile=dev --debug --no-strip --xray`), plus Stage 5 essentials (`simple_test_runner`, `simple_build_runner`, `simple_mcp_server`, `simple_lsp_mcp_server`).
 - **Zero-Compile `--path-check` Alive Verification & Protected Script Guard:** Every core bootstrap script carries a top-of-file `PROTECTED BOOTSTRAP SCRIPT — DO NOT MODIFY UNLESS EXPLICITLY REQUESTED BY USER` banner. Run `sh scripts/check/fast-verify-bootstrap-scripts.shs` for a sub-second check of sealed `.sdn` SHA-256 digests, protected banners, syntax, and `check-bootstrap-path-matrix-all.shs` across Unix/Windows/SimpleOS using extensible `PATH_ACTION|...|status=ALIVE` superset records without running actual compilation (`--path-check`, optionally with `--simulate-host=<platform>-<cpu>`).
@@ -131,9 +130,8 @@ See [phase3_phase4_shared_build.md](phase3_phase4_shared_build.md) for complete 
 - **Opt-outs (explicit, per invocation only):** `SIMPLE_FILE_WORKERS=0`
   (two-pass HIR-shard then MIR-shard route), `SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1`
   (whole-program single-object route), `SIMPLE_MIR_SHARDING=0` (disables the
-  pool and MIR sharding). Related shard knobs: `SIMPLE_PARSE_SHARDING`,
-  `SIMPLE_HIR_SHARDING`, `SIMPLE_MIR_SHARD_COUNT`, `SIMPLE_MIR_SHARD_WORKER_KB`,
-  `SIMPLE_HIR_SHARD_WORKER_KB`, `SIMPLE_FILE_FIBERS`.
+  pool and MIR sharding).
+- **Deprecated `--parse-sharding=1` CLI option:** Replaces the removed `SIMPLE_PARSE_SHARDING` env variable as a debug-only flag (`--parse-sharding=1` / `--no-parse-sharding`). Other shard knobs (`SIMPLE_HIR_SHARDING`, `SIMPLE_MIR_SHARD_COUNT`, `SIMPLE_MIR_SHARD_WORKER_KB`, `SIMPLE_HIR_SHARD_WORKER_KB`, `SIMPLE_FILE_FIBERS`) are internal/debug overrides only.
 - **Rule: never change a shared default to suit one build.** No config file,
   script-global env default, or constant flip. A launcher that needs a
   non-default mode passes the option at its own call site with a comment

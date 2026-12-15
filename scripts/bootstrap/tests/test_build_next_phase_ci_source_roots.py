@@ -41,7 +41,8 @@ class NextPhaseSourceRoots(unittest.TestCase):
                 compiler = root / "fixture-compiler"
                 compiler.write_text(
                     '#!/bin/sh\nprintf "%s\\n" "$@" > captured-argv\n'
-                    'printf "%s\\n" "$SIMPLE_PARSE_SHARDING" > captured-policy\n'
+                    'printf "%s\\n" "${SIMPLE_PARSE_SHARDING-unset}" > captured-policy\n'
+                    'printf "%s\\n" "${SIMPLE_FILE_WORKERS-unset}" > captured-workers\n'
                     'exit 17\n', encoding="utf-8", newline="\n")
                 compiler.chmod(0o755)
                 env = dict(os.environ)
@@ -76,7 +77,8 @@ class NextPhaseSourceRoots(unittest.TestCase):
                 self.assertTrue(cache.endswith("/build/ladder/cache/phase" + str(next_phase)), cache)
                 self.assertIn("--entry-closure", args)
                 self.assertIn("--low-memory", args)
-                self.assertEqual((root / "captured-policy").read_text().strip(), "1")
+                self.assertEqual((root / "captured-policy").read_text().strip(), "unset")
+                self.assertEqual((root / "captured-workers").read_text().strip(), "1")
                 self.assertFalse((root / "github-env").exists())
                 self.assertFalse((root / "github-output").exists())
                 self.assertFalse((root / ("build/bootstrap/stage" + str(next_phase) + "/simple" + suffix)).exists())

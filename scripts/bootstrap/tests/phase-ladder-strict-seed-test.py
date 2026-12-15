@@ -248,16 +248,14 @@ chmod +x "$4"
 def next_phase_sharding_contract(base):
     """Exercise the real CI wrapper with a refusing mock, not a compiler."""
     production = (REPO / "scripts/bootstrap/build-next-phase-ci.shs").read_text()
-    assert production.count("SIMPLE_PARSE_SHARDING=1") == 1
+    assert "SIMPLE_PARSE_SHARDING=" not in production
     ladder = (REPO / "scripts/bootstrap/phase-ladder-step.shs").read_text()
-    assert "SIMPLE_PARSE_SHARDING=0" not in ladder
-    assert ladder.count("SIMPLE_PARSE_SHARDING=1") == 2
+    assert "SIMPLE_PARSE_SHARDING=" not in ladder
     for disabled in (False, True):
-        root = base / ("old-disabled" if disabled else "ordinary-sharding")
+        root = base / ("old-disabled" if disabled else "ordinary-file-mode")
         root.mkdir(parents=True)
         wrapper = root / "scripts/bootstrap/build-next-phase-ci.shs"
-        write_script(wrapper, production.replace("SIMPLE_PARSE_SHARDING=1", "SIMPLE_PARSE_SHARDING=0")
-                     if disabled else production)
+        write_script(wrapper, production)
         write_script(root / "scripts/bootstrap/resolve-bootstrap-compiler.shs", """#!/bin/sh
 printf '%s 1\\n' "$FIXTURE_ROOT/mock-builder"
 """)
@@ -265,9 +263,10 @@ printf '%s 1\\n' "$FIXTURE_ROOT/mock-builder"
 set -eu
 [ "$1" = native-build ]
 printf '%s\\n' "${SIMPLE_PARSE_SHARDING-unset}" > "$FIXTURE_ROOT/parse-policy"
-[ "${SIMPLE_PARSE_SHARDING:-}" = 1 ] && [ "${SIMPLE_HIR_SHARDING:-}" != 0 ] || {
-  echo 'mock pool refusal: HIR disabled' >&2; exit 67;
-}
+printf '%s\\n' "${SIMPLE_FILE_WORKERS-unset}" > "$FIXTURE_ROOT/file-workers"
+if [ "${SIMPLE_FAIL_MOCK:-0}" = 1 ]; then
+  echo 'mock build failure' >&2; exit 67;
+fi
 [ "${SIMPLE_BOOTSTRAP_WHOLE_PROGRAM:-}" != 1 ] || exit 68
 output= requested= cache=
 while [ "$#" -gt 0 ]; do
@@ -289,26 +288,32 @@ chmod +x "$output"
 echo 'mock next phase: contract only'
 """)
         env = os.environ.copy()
-        env.update(FIXTURE_ROOT=str(root), SIMPLE_PARSE_SHARDING="0",
+        env.update(FIXTURE_ROOT=str(root),
                    GITHUB_ENV=str(root / "github-env"), GITHUB_OUTPUT=str(root / "github-output"))
+        env.pop("SIMPLE_PARSE_SHARDING", None)
         env.pop("SIMPLE_BOOTSTRAP_WHOLE_PROGRAM", None)
         env.pop("SIMPLE_HIR_SHARDING", None)
+        if disabled:
+            env["SIMPLE_FAIL_MOCK"] = "1"
+        else:
+            env.pop("SIMPLE_FAIL_MOCK", None)
         result = subprocess.run(["sh", "scripts/bootstrap/build-next-phase-ci.shs", PLATFORM, "4"],
                                 cwd=root, env=env, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, timeout=30)
         if disabled:
-            assert result.returncode == 1 and b"mock pool refusal" in result.stderr, result.stderr
-            assert (root / "parse-policy").read_text().strip() == "0"
+            assert result.returncode == 1 and b"mock build failure" in result.stdout + result.stderr, result.stderr
+            assert (root / "parse-policy").read_text().strip() == "unset"
             assert not (root / "github-output").exists()
             assert not (root / "build/bootstrap/stage2/simple").exists()
         else:
             assert result.returncode == 0, (result.stdout, result.stderr)
-            assert (root / "parse-policy").read_text().strip() == "1"
+            assert (root / "parse-policy").read_text().strip() == "unset"
+            assert (root / "file-workers").read_text().strip() == "1"
             assert (root / "selected-threads").read_text().strip() == "4"
             assert (root / "github-output").read_text().strip() == "built=true"
             assert "BUILT_PHASE=2" in (root / "github-env").read_text()
-    print("PASS: CI wrapper sharding mock contract: disabled policy rejects, ordinary pool "
-          "preserves selected threads and handoff; no compiler qualification", flush=True)
+    print("PASS: CI wrapper file-mode mock contract: SIMPLE_PARSE_SHARDING unset, "
+          "SIMPLE_FILE_WORKERS=1 preserves selected threads and handoff; no compiler qualification", flush=True)
 
 
 def next_phase_os_root_contract(base):
