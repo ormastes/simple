@@ -131,7 +131,18 @@ See the sffi_v2_hardening feature note (#10182; #10345 merged).
   absent from `text_arg_indices`, `rt_unix_socket_recv` 3-arg raw buffer vs 2-arg
   `-> text`); uncontracted pool 389 -> 343, covered 2045 -> 2091, Bucket-5 91 -> 45
   (all 45 remaining Bucket-5 symbols now audited and skipped for ABI mismatches).
-  Remaining 343 uncontracted symbols (8-bucket census):
+  Wave 10 reconciled 104 exact Bucket-6 (Rust-only, no C `runtime.h` or Simple
+  `extern fn` twin) symbols across `rt_btreeset_*` (16), `rt_hashset_*` (14),
+  `rt_btreemap_*` (13), `rt_hashmap_*` (11), `rt_numeric_*` (11: `active_simd_tier`,
+  `add_f32`/`mul_f32`/`fma_f32`/`dot_f32`/`sum_f32`/`min_f32`/`max_f32`,
+  `add_f64`/`mul_f64`/`fma_f64`), `rt_log_*` (9: `emit_rv`, `fatal`, `error`, `warn`,
+  `info`, `debug`, `trace`, `verbose`, `level_name`), `rt_resource_registry_*` (8),
+  `rt_sandbox_*` (7: `set_fs_overlay`, `cleanup`, `is_configured`, `get_cpu_time`,
+  `get_memory`, `get_network_mode`, `get_fs_mode`), `rt_semaphore_*` (7),
+  `rt_barrier_*` (4), `rt_rwlock_unlock_*` (2: `read`, `write`), and `rt_simd_aes_*`
+  (2: `round_u8x16_lanes`, `round_last_u8x16_lanes`); uncontracted pool 343 -> 239,
+  covered 2091 -> 2195, Bucket-6 209 -> 105.
+  Remaining 239 uncontracted symbols (8-bucket census):
   - 50 3-way present with non-trivial ABI/width/arity mismatch (`rt_simd_*` (21),
     `rt_vulkan_*` (12: 10 bool-vs-i64 returns + `compile_glsl`/`create_compute_pipeline`),
     `rt_print`/`rt_println`/`rt_stderr_write`/`rt_stderr_flush`/`rt_stdout_flush` (5),
@@ -150,13 +161,10 @@ See the sffi_v2_hardening feature note (#10182; #10345 merged).
     `rt_concurrent_map_*` (4), `rt_concurrent_queue_*` (3), `rt_concurrent_stack_*` (3),
     `rt_pool_*` (3), `rt_unix_socket_*` (3), `rt_sha1_*` (3), `rt_sha256_*` (3),
     `rt_condvar_*` (2), `rt_xxhash_write` (1)).
-  - 209 Rust-only without C or Simple `extern fn` twin (`rt_security_*` (30), `rt_btreeset_*` (16),
-    `rt_hashset_*` (14), `rt_btreemap_*` (13), `rt_par_*` (12), `rt_hashmap_*` (11),
-    `rt_numeric_*` (11), `rt_log_*` (9), `rt_resource_registry_*` (8), `rt_sandbox_*` (7),
-    `rt_semaphore_*` (7), `__simple_runtime_*` (6), `rt_diagram_*` (6), `rt_tls_*` (6),
-    `rt_vulkan_*` (6), `rt_gpu_backend_*` (5), `rt_sffi_*` (5), `rt_barrier_*` (4),
-    `rt_cargo_*` (4), `rt_cli_*` (2), `rt_db_accel_*` (2), `rt_rwlock_unlock_*` (2),
-    `rt_simd_aes_*` (2), `rt_debug_list_breakpoints` (1), plus 20 singletons).
+  - 105 Rust-only without C or Simple `extern fn` twin (`rt_security_*` (30),
+    `rt_par_*` (12), `__simple_runtime_*` (6), `rt_diagram_*` (6), `rt_tls_*` (6),
+    `rt_vulkan_*` (6), `rt_gpu_backend_*` (5), `rt_sffi_*` (5), `rt_cargo_*` (4),
+    `rt_cli_*` (2), `rt_db_accel_*` (2), `rt_debug_list_breakpoints` (1), plus 20 singletons).
   - 15 Simple-only `rt_tls13_*` helpers (13 HKDF + 2 X25519).
   - 6 compiler/interpreter-only or unimplemented declarations (5 interpreter stubs:
     `rt_simd_copy/fill_row_u32`, `rt_vulkan_query_elapsed_ns/timestamp_period_fnum/timestamp_supported`;

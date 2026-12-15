@@ -3632,6 +3632,139 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     // Future & mutex destructors (`async_gen.rs` == `core_async.spl`, `sync.rs` == `synchronization.spl`).
     RuntimeFuncSpec::new("rt_future_free", &[I64], &[]),
     RuntimeFuncSpec::new("rt_mutex_free", &[I64], &[]),
+    // Wave 10 (TODO 1446): Bucket-6 Rust-only contracts (no C runtime.h or Simple extern fn twin).
+    // BTreeSet SFFI (`value/hpcollections/btreeset.rs`).
+    RuntimeFuncSpec::new("rt_btreeset_new", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_btreeset_insert", &[I64, I64], &[I8]),
+    RuntimeFuncSpec::new("rt_btreeset_contains", &[I64, I64], &[I8]),
+    RuntimeFuncSpec::new("rt_btreeset_remove", &[I64, I64], &[I8]),
+    RuntimeFuncSpec::new("rt_btreeset_len", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_btreeset_clear", &[I64], &[I8]),
+    RuntimeFuncSpec::new("rt_btreeset_to_array", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_btreeset_first", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_btreeset_last", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_btreeset_union", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_btreeset_intersection", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_btreeset_difference", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_btreeset_symmetric_difference", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_btreeset_is_subset", &[I64, I64], &[I8]),
+    RuntimeFuncSpec::new("rt_btreeset_is_superset", &[I64, I64], &[I8]),
+    RuntimeFuncSpec::new("rt_btreeset_drop", &[I64], &[I8]),
+    // HashSet SFFI (`value/hpcollections/hashset.rs`).
+    RuntimeFuncSpec::new("rt_hashset_new", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_hashset_insert", &[I64, I64], &[I8]),
+    RuntimeFuncSpec::new("rt_hashset_contains", &[I64, I64], &[I8]),
+    RuntimeFuncSpec::new("rt_hashset_remove", &[I64, I64], &[I8]),
+    RuntimeFuncSpec::new("rt_hashset_len", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_hashset_clear", &[I64], &[I8]),
+    RuntimeFuncSpec::new("rt_hashset_to_array", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_hashset_union", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_hashset_intersection", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_hashset_difference", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_hashset_symmetric_difference", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_hashset_is_subset", &[I64, I64], &[I8]),
+    RuntimeFuncSpec::new("rt_hashset_is_superset", &[I64, I64], &[I8]),
+    RuntimeFuncSpec::new("rt_hashset_drop", &[I64], &[I8]),
+    // BTreeMap SFFI (`value/hpcollections/btreemap.rs`).
+    RuntimeFuncSpec::new("rt_btreemap_new", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_btreemap_insert", &[I64, I64, I64], &[I8]),
+    RuntimeFuncSpec::new("rt_btreemap_get", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_btreemap_contains_key", &[I64, I64], &[I8]),
+    RuntimeFuncSpec::new("rt_btreemap_remove", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_btreemap_len", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_btreemap_clear", &[I64], &[I8]),
+    RuntimeFuncSpec::new("rt_btreemap_keys", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_btreemap_values", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_btreemap_entries", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_btreemap_first_key", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_btreemap_last_key", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_btreemap_drop", &[I64], &[I8]),
+    // HashMap SFFI (`value/hpcollections/hashmap.rs`).
+    RuntimeFuncSpec::new("rt_hashmap_new", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_hashmap_insert", &[I64, I64, I64], &[I8]),
+    RuntimeFuncSpec::new("rt_hashmap_get", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_hashmap_contains_key", &[I64, I64], &[I8]),
+    RuntimeFuncSpec::new("rt_hashmap_remove", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_hashmap_len", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_hashmap_clear", &[I64], &[I8]),
+    RuntimeFuncSpec::new("rt_hashmap_keys", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_hashmap_values", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_hashmap_entries", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_hashmap_drop", &[I64], &[I8]),
+    // Numeric kernels (`value/numeric_kernels.rs`).
+    RuntimeFuncSpec::new("rt_numeric_active_simd_tier", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_numeric_add_f32", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_numeric_mul_f32", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_numeric_fma_f32", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_numeric_dot_f32", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_numeric_sum_f32", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_numeric_min_f32", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_numeric_max_f32", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_numeric_add_f64", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_numeric_mul_f64", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_numeric_fma_f64", &[I64, I64, I64], &[I64]),
+    // Structured logging convenience & RuntimeValue wrappers (`value/log_sffi.rs`).
+    RuntimeFuncSpec::new("rt_log_emit_rv", &[I64, I64, I64], &[]),
+    RuntimeFuncSpec::new("rt_log_fatal", &[I64, I64, I64, I64], &[]),
+    RuntimeFuncSpec::new("rt_log_error", &[I64, I64, I64, I64], &[]),
+    RuntimeFuncSpec::new("rt_log_warn", &[I64, I64, I64, I64], &[]),
+    RuntimeFuncSpec::new("rt_log_info", &[I64, I64, I64, I64], &[]),
+    RuntimeFuncSpec::new("rt_log_debug", &[I64, I64, I64, I64], &[]),
+    RuntimeFuncSpec::new("rt_log_trace", &[I64, I64, I64, I64], &[]),
+    RuntimeFuncSpec::new("rt_log_verbose", &[I64, I64, I64, I64], &[]),
+    RuntimeFuncSpec::new("rt_log_level_name", &[I64], &[I64]),
+    // Resource leak registry (`value/sffi/resource_registry.rs`).
+    RuntimeFuncSpec::new("rt_resource_registry_register", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_resource_registry_unregister", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_resource_registry_count", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_resource_registry_has_leaks", &[], &[I8]),
+    RuntimeFuncSpec::new("rt_resource_registry_leak_report", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_resource_registry_clear", &[], &[]),
+    RuntimeFuncSpec::new("rt_resource_registry_close_all", &[], &[]),
+    RuntimeFuncSpec::new("rt_resource_registry_free_string", &[I64], &[]),
+    // Sandbox remaining query/cleanup controls (`value/sffi/sandbox.rs`).
+    RuntimeFuncSpec::new("rt_sandbox_set_fs_overlay", &[], &[]),
+    RuntimeFuncSpec::new("rt_sandbox_cleanup", &[], &[]),
+    RuntimeFuncSpec::new("rt_sandbox_is_configured", &[], &[I8]),
+    RuntimeFuncSpec::new("rt_sandbox_get_cpu_time", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_sandbox_get_memory", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_sandbox_get_network_mode", &[], &[I8]),
+    RuntimeFuncSpec::new("rt_sandbox_get_fs_mode", &[], &[I8]),
+    // Semaphore SFFI (`value/sync_semaphore.rs`).
+    RuntimeFuncSpec::new("rt_semaphore_new", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_semaphore_acquire", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_semaphore_try_acquire", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_semaphore_acquire_timeout", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_semaphore_release", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_semaphore_count", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_semaphore_free", &[I64], &[]),
+    // Barrier SFFI (`value/sync_barrier.rs`).
+    RuntimeFuncSpec::new("rt_barrier_new", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_barrier_wait", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_barrier_thread_count", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_barrier_free", &[I64], &[]),
+    // RwLock unlock compatibility no-ops (`value/sffi/sync.rs`).
+    RuntimeFuncSpec::new("rt_rwlock_unlock_read", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_rwlock_unlock_write", &[I64], &[]),
+    // Legacy SIMD AES lane-array ABI (`value/simd_aes_ops.rs`).
+    RuntimeFuncSpec::new(
+        "rt_simd_aes_round_u8x16_lanes",
+        &[
+            I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8,
+            I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8,
+            I64,
+        ],
+        &[],
+    ),
+    RuntimeFuncSpec::new(
+        "rt_simd_aes_round_last_u8x16_lanes",
+        &[
+            I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8,
+            I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8,
+            I64,
+        ],
+        &[],
+    ),
 ];
 
 #[cfg(test)]
@@ -4950,6 +5083,157 @@ mod tests {
             ("rt_mutex_free", &[I64], &[], Core),
         ];
         assert_eq!(cases.len(), 46);
+        for &(name, params, returns, expected_tier) in cases {
+            assert!(simple_common::RUNTIME_SYMBOL_NAMES.contains(&name), "{name}");
+            let mut entries = RUNTIME_FUNCS.iter().filter(|spec| spec.name == name);
+            let spec = entries.next().unwrap_or_else(|| panic!("missing {name}"));
+            assert!(entries.next().is_none(), "duplicate {name}");
+            assert_eq!(spec.params, params, "{name}");
+            assert_eq!(spec.returns, returns, "{name}");
+            assert_eq!(spec.tier(), expected_tier, "{name}");
+        }
+    }
+
+    #[test]
+    fn wave10_reconciled_rust_only_runtime_abis_are_registered_exactly() {
+        use RuntimeFuncTier::*;
+        let cases: &[(&str, &[types::Type], &[types::Type], RuntimeFuncTier)] = &[
+            // BTreeSet (16)
+            ("rt_btreeset_new", &[], &[I64], Alloc),
+            ("rt_btreeset_insert", &[I64, I64], &[I8], Alloc),
+            ("rt_btreeset_contains", &[I64, I64], &[I8], Alloc),
+            ("rt_btreeset_remove", &[I64, I64], &[I8], Alloc),
+            ("rt_btreeset_len", &[I64], &[I64], Alloc),
+            ("rt_btreeset_clear", &[I64], &[I8], Alloc),
+            ("rt_btreeset_to_array", &[I64], &[I64], Alloc),
+            ("rt_btreeset_first", &[I64], &[I64], Alloc),
+            ("rt_btreeset_last", &[I64], &[I64], Alloc),
+            ("rt_btreeset_union", &[I64, I64], &[I64], Alloc),
+            ("rt_btreeset_intersection", &[I64, I64], &[I64], Alloc),
+            ("rt_btreeset_difference", &[I64, I64], &[I64], Alloc),
+            ("rt_btreeset_symmetric_difference", &[I64, I64], &[I64], Alloc),
+            ("rt_btreeset_is_subset", &[I64, I64], &[I8], Alloc),
+            ("rt_btreeset_is_superset", &[I64, I64], &[I8], Alloc),
+            ("rt_btreeset_drop", &[I64], &[I8], Alloc),
+            // HashSet (14)
+            ("rt_hashset_new", &[], &[I64], Alloc),
+            ("rt_hashset_insert", &[I64, I64], &[I8], Alloc),
+            ("rt_hashset_contains", &[I64, I64], &[I8], Alloc),
+            ("rt_hashset_remove", &[I64, I64], &[I8], Alloc),
+            ("rt_hashset_len", &[I64], &[I64], Alloc),
+            ("rt_hashset_clear", &[I64], &[I8], Alloc),
+            ("rt_hashset_to_array", &[I64], &[I64], Alloc),
+            ("rt_hashset_union", &[I64, I64], &[I64], Alloc),
+            ("rt_hashset_intersection", &[I64, I64], &[I64], Alloc),
+            ("rt_hashset_difference", &[I64, I64], &[I64], Alloc),
+            ("rt_hashset_symmetric_difference", &[I64, I64], &[I64], Alloc),
+            ("rt_hashset_is_subset", &[I64, I64], &[I8], Alloc),
+            ("rt_hashset_is_superset", &[I64, I64], &[I8], Alloc),
+            ("rt_hashset_drop", &[I64], &[I8], Alloc),
+            // BTreeMap (13)
+            ("rt_btreemap_new", &[], &[I64], Alloc),
+            ("rt_btreemap_insert", &[I64, I64, I64], &[I8], Alloc),
+            ("rt_btreemap_get", &[I64, I64], &[I64], Alloc),
+            ("rt_btreemap_contains_key", &[I64, I64], &[I8], Alloc),
+            ("rt_btreemap_remove", &[I64, I64], &[I64], Alloc),
+            ("rt_btreemap_len", &[I64], &[I64], Alloc),
+            ("rt_btreemap_clear", &[I64], &[I8], Alloc),
+            ("rt_btreemap_keys", &[I64], &[I64], Alloc),
+            ("rt_btreemap_values", &[I64], &[I64], Alloc),
+            ("rt_btreemap_entries", &[I64], &[I64], Alloc),
+            ("rt_btreemap_first_key", &[I64], &[I64], Alloc),
+            ("rt_btreemap_last_key", &[I64], &[I64], Alloc),
+            ("rt_btreemap_drop", &[I64], &[I8], Alloc),
+            // HashMap (11)
+            ("rt_hashmap_new", &[], &[I64], Alloc),
+            ("rt_hashmap_insert", &[I64, I64, I64], &[I8], Alloc),
+            ("rt_hashmap_get", &[I64, I64], &[I64], Alloc),
+            ("rt_hashmap_contains_key", &[I64, I64], &[I8], Alloc),
+            ("rt_hashmap_remove", &[I64, I64], &[I64], Alloc),
+            ("rt_hashmap_len", &[I64], &[I64], Alloc),
+            ("rt_hashmap_clear", &[I64], &[I8], Alloc),
+            ("rt_hashmap_keys", &[I64], &[I64], Alloc),
+            ("rt_hashmap_values", &[I64], &[I64], Alloc),
+            ("rt_hashmap_entries", &[I64], &[I64], Alloc),
+            ("rt_hashmap_drop", &[I64], &[I8], Alloc),
+            // Numeric kernels (11)
+            ("rt_numeric_active_simd_tier", &[], &[I64], Core),
+            ("rt_numeric_add_f32", &[I64, I64], &[I64], Core),
+            ("rt_numeric_mul_f32", &[I64, I64], &[I64], Core),
+            ("rt_numeric_fma_f32", &[I64, I64, I64], &[I64], Core),
+            ("rt_numeric_dot_f32", &[I64, I64], &[I64], Core),
+            ("rt_numeric_sum_f32", &[I64], &[I64], Core),
+            ("rt_numeric_min_f32", &[I64], &[I64], Core),
+            ("rt_numeric_max_f32", &[I64], &[I64], Core),
+            ("rt_numeric_add_f64", &[I64, I64], &[I64], Core),
+            ("rt_numeric_mul_f64", &[I64, I64], &[I64], Core),
+            ("rt_numeric_fma_f64", &[I64, I64, I64], &[I64], Core),
+            // Log (9)
+            ("rt_log_emit_rv", &[I64, I64, I64], &[], Core),
+            ("rt_log_fatal", &[I64, I64, I64, I64], &[], Core),
+            ("rt_log_error", &[I64, I64, I64, I64], &[], Core),
+            ("rt_log_warn", &[I64, I64, I64, I64], &[], Core),
+            ("rt_log_info", &[I64, I64, I64, I64], &[], Core),
+            ("rt_log_debug", &[I64, I64, I64, I64], &[], Core),
+            ("rt_log_trace", &[I64, I64, I64, I64], &[], Core),
+            ("rt_log_verbose", &[I64, I64, I64, I64], &[], Core),
+            ("rt_log_level_name", &[I64], &[I64], Core),
+            // Resource registry (8)
+            ("rt_resource_registry_register", &[I64, I64], &[I64], Core),
+            ("rt_resource_registry_unregister", &[I64], &[], Core),
+            ("rt_resource_registry_count", &[], &[I64], Core),
+            ("rt_resource_registry_has_leaks", &[], &[I8], Core),
+            ("rt_resource_registry_leak_report", &[], &[I64], Core),
+            ("rt_resource_registry_clear", &[], &[], Core),
+            ("rt_resource_registry_close_all", &[], &[], Core),
+            ("rt_resource_registry_free_string", &[I64], &[], Core),
+            // Sandbox (7)
+            ("rt_sandbox_set_fs_overlay", &[], &[], Sys),
+            ("rt_sandbox_cleanup", &[], &[], Sys),
+            ("rt_sandbox_is_configured", &[], &[I8], Sys),
+            ("rt_sandbox_get_cpu_time", &[], &[I64], Sys),
+            ("rt_sandbox_get_memory", &[], &[I64], Sys),
+            ("rt_sandbox_get_network_mode", &[], &[I8], Sys),
+            ("rt_sandbox_get_fs_mode", &[], &[I8], Sys),
+            // Semaphore (7)
+            ("rt_semaphore_new", &[I64], &[I64], Core),
+            ("rt_semaphore_acquire", &[I64], &[I64], Core),
+            ("rt_semaphore_try_acquire", &[I64], &[I64], Core),
+            ("rt_semaphore_acquire_timeout", &[I64, I64], &[I64], Core),
+            ("rt_semaphore_release", &[I64], &[I64], Core),
+            ("rt_semaphore_count", &[I64], &[I64], Core),
+            ("rt_semaphore_free", &[I64], &[], Core),
+            // Barrier (4)
+            ("rt_barrier_new", &[I64], &[I64], Core),
+            ("rt_barrier_wait", &[I64], &[I64], Core),
+            ("rt_barrier_thread_count", &[I64], &[I64], Core),
+            ("rt_barrier_free", &[I64], &[], Core),
+            // RwLock unlock (2)
+            ("rt_rwlock_unlock_read", &[I64], &[], Core),
+            ("rt_rwlock_unlock_write", &[I64], &[], Core),
+            // SIMD AES lanes (2)
+            (
+                "rt_simd_aes_round_u8x16_lanes",
+                &[
+                    I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8,
+                    I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8,
+                    I64,
+                ],
+                &[],
+                Ext,
+            ),
+            (
+                "rt_simd_aes_round_last_u8x16_lanes",
+                &[
+                    I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8,
+                    I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8,
+                    I64,
+                ],
+                &[],
+                Ext,
+            ),
+        ];
+        assert_eq!(cases.len(), 104);
         for &(name, params, returns, expected_tier) in cases {
             assert!(simple_common::RUNTIME_SYMBOL_NAMES.contains(&name), "{name}");
             let mut entries = RUNTIME_FUNCS.iter().filter(|spec| spec.name == name);
