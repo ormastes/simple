@@ -28,6 +28,12 @@ tracked in `doc/04_architecture/compiler/profile_switchable_container_algorithms
 landed (`97b13f9eb09`, `bb7d5313b2f`); general typed lowering and two-run
 host execution evidence remain OPEN.
 
+2026-12-15: the array-literal consumer also lowers `Ordered` — integer array
+literals of 9..64 elements become a sorted binary search in MIR
+(`lowering=sorted-binary-search`; above 64: `literal-exceeds-64-keys`). Map
+literals stay linear-only at 8 keys. Evidence:
+`test/01_unit/compiler/mir_opt/collection_ordered_literal_membership_spec.spl`.
+
 Superseded 2026-10-25: the BuiltinCollection identity is no longer only an
 in-progress candidate — it is present in `hir_types.spl`, the generated HIR
 codec and type inference on release/1.0.0. MIR now consumes guarded
