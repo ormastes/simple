@@ -12,6 +12,7 @@ certificate fixtures:
 - valid root -> intermediate -> leaf chain
 - missing trust anchor
 - intermediate certificate without CA=true
+- leaf certificate with a tampered signature
 
 tag: slow, system, tls, crypto
 """
@@ -120,3 +121,28 @@ describe "verify_cert_chain":
         val observed = observe_cert_chain(verify_cert_chain([leaf, bad_intermediate], [root]))
         expect(observed.is_ok).to_equal(false)
         expect(observed.err_msg.contains("not a CA") or observed.err_msg.contains("mismatch")).to_equal(true)
+
+    it "rejects the chain when the leaf signature is tampered":
+        # @req REQ-SSPEC-SYSTEM
+        step("rejects the chain when the leaf signature is tampered")
+        val root = hex_to_bytes(ROOT_DER_HEX)
+        val intermediate = hex_to_bytes(INT_DER_HEX)
+        val leaf = hex_to_bytes(LEAF_DER_HEX)
+        # The DER certificate ends with the signatureValue BIT STRING, so the
+        # last byte is a signature byte; flipping it keeps the DER well formed.
+        var bad_leaf: [u8] = []
+        var i: u64 = 0
+        while i < leaf.len():
+            if i + 1 == leaf.len():
+                bad_leaf.push((leaf[i].to_u64() ^ 0xFFu64).to_u8())
+            else:
+                bad_leaf.push(leaf[i])
+            i = i + 1
+        val sig = extract_certificate_signature_bytes(bad_leaf)
+        expect(sig.len() > 0).to_equal(true)
+        expect(rsa_pss_sha256_verify_native(extract_rsa_pubkey_spki_from_cert(intermediate), extract_tbs_certificate_bytes(bad_leaf), sig)).to_equal(false)
+        val observed = observe_cert_chain(verify_cert_chain([bad_leaf, intermediate], [root]))
+        expect(observed.is_ok).to_equal(false)
+        if not observed.err_msg.contains("signature invalid"):
+            print "unexpected tampered-leaf error: {observed.err_msg}"
+        expect(observed.err_msg.contains("signature invalid")).to_equal(true)

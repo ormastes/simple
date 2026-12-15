@@ -18,6 +18,7 @@ Covers:
   3. Malformed PKCS#8 returns empty array
   4. One-bit flip in signature fails verification
   5. (Optional, openssl-gated) Simple sign -> openssl pkeyutl verify
+  6. RFC 8032 §7.1 known-answer vectors: verify, byte-exact sign, wrong key/message
 
 tag: slow, system, crypto
 """
@@ -285,3 +286,71 @@ describe "os_rt_ed25519_sign: openssl cross-check":
             expect(sig.len()).to_equal(64)
             val ok = _openssl_ed25519_verify(spki, msg, sig)
             expect(ok).to_equal(true)
+
+# ============================================================================
+# RFC 8032 §7.1 published test vectors (TEST 1, 2, 3) — verify-only public
+# data. The 32-byte secret seeds are the RFC's published example keys, not keys
+# of any real entity; PKCS#8 = 302e020100300506032b657004220420 || seed.
+# Public keys and TEST 2/3 signatures were re-checked with OpenSSL 3.0.13
+# (`openssl pkey -pubout`, `openssl pkeyutl -sign -rawin`) on 2026-12-15.
+# ============================================================================
+
+val RFC8032_PKCS8_PREFIX_HEX = "302e020100300506032b657004220420"
+
+val RFC8032_T1_SEED_HEX = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+val RFC8032_T1_PUB_HEX  = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+val RFC8032_T1_MSG_HEX  = ""
+val RFC8032_T1_SIG_HEX  = "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+
+val RFC8032_T2_SEED_HEX = "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb"
+val RFC8032_T2_PUB_HEX  = "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
+val RFC8032_T2_MSG_HEX  = "72"
+val RFC8032_T2_SIG_HEX  = "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"
+
+val RFC8032_T3_SEED_HEX = "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7"
+val RFC8032_T3_PUB_HEX  = "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025"
+val RFC8032_T3_MSG_HEX  = "af82"
+val RFC8032_T3_SIG_HEX  = "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a"
+
+describe "os_rt_ed25519_sign: RFC 8032 known-answer vectors":
+    """
+    ## RFC 8032 §7.1 Known-Answer Tests
+
+    Positive proof against independently published vectors (not a
+    self-consistency round-trip): the published signature verifies under the
+    published public key, signing the published seed reproduces the published
+    signature byte-for-byte, and a valid signature fails under a wrong key or
+    a different message.
+    """
+
+    it "verifies RFC 8032 TEST 1 (empty message)":
+        val ok = _verify_ok(hex_to_bytes(RFC8032_T1_PUB_HEX), hex_to_bytes(RFC8032_T1_MSG_HEX), hex_to_bytes(RFC8032_T1_SIG_HEX))
+        expect(ok).to_equal(true)
+
+    it "verifies RFC 8032 TEST 2 (one-byte message)":
+        val ok = _verify_ok(hex_to_bytes(RFC8032_T2_PUB_HEX), hex_to_bytes(RFC8032_T2_MSG_HEX), hex_to_bytes(RFC8032_T2_SIG_HEX))
+        expect(ok).to_equal(true)
+
+    it "verifies RFC 8032 TEST 3 (two-byte message)":
+        val ok = _verify_ok(hex_to_bytes(RFC8032_T3_PUB_HEX), hex_to_bytes(RFC8032_T3_MSG_HEX), hex_to_bytes(RFC8032_T3_SIG_HEX))
+        expect(ok).to_equal(true)
+
+    it "ed25519_sign_pkcs8 reproduces the RFC 8032 TEST 1 signature":
+        val sig = _sign_bytes(hex_to_bytes(RFC8032_PKCS8_PREFIX_HEX + RFC8032_T1_SEED_HEX), hex_to_bytes(RFC8032_T1_MSG_HEX))
+        expect(_bytes_eq(sig, hex_to_bytes(RFC8032_T1_SIG_HEX))).to_equal(true)
+
+    it "ed25519_sign_pkcs8 reproduces the RFC 8032 TEST 2 signature":
+        val sig = _sign_bytes(hex_to_bytes(RFC8032_PKCS8_PREFIX_HEX + RFC8032_T2_SEED_HEX), hex_to_bytes(RFC8032_T2_MSG_HEX))
+        expect(_bytes_eq(sig, hex_to_bytes(RFC8032_T2_SIG_HEX))).to_equal(true)
+
+    it "ed25519_sign_pkcs8 reproduces the RFC 8032 TEST 3 signature":
+        val sig = _sign_bytes(hex_to_bytes(RFC8032_PKCS8_PREFIX_HEX + RFC8032_T3_SEED_HEX), hex_to_bytes(RFC8032_T3_MSG_HEX))
+        expect(_bytes_eq(sig, hex_to_bytes(RFC8032_T3_SIG_HEX))).to_equal(true)
+
+    it "rejects a valid RFC 8032 signature under the wrong public key":
+        val ok = _verify_ok(hex_to_bytes(RFC8032_T3_PUB_HEX), hex_to_bytes(RFC8032_T2_MSG_HEX), hex_to_bytes(RFC8032_T2_SIG_HEX))
+        expect(ok).to_equal(false)
+
+    it "rejects a valid RFC 8032 signature over a different message":
+        val ok = _verify_ok(hex_to_bytes(RFC8032_T2_PUB_HEX), hex_to_bytes(RFC8032_T3_MSG_HEX), hex_to_bytes(RFC8032_T2_SIG_HEX))
+        expect(ok).to_equal(false)
