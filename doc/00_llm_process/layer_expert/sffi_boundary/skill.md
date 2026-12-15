@@ -110,8 +110,28 @@ See the sffi_v2_hardening feature note (#10182; #10345 merged).
   `rt_condvar_wait`/`wait_timeout` (2: `Any`/`u64` vs `i64`), `rt_sha1_write`/`finish`/
   `finish_bytes` (3) & `rt_sha256_write`/`finish`/`finish_bytes` (3: `RuntimeValue` vs
   `i64`/`text?`/`[u8]?`), `rt_xxhash_write` (1: `*const u8` vs tagged `data as i64`));
-  uncontracted pool 450 -> 389, covered 1984 -> 2045. Remaining 389 uncontracted
-  symbols (8-bucket census):
+  uncontracted pool 450 -> 389, covered 1984 -> 2045.
+  Wave 9 reconciled 46 exact 2-way (Rust == Simple) Bucket-5 symbols across
+  `rt_array_*` (11: `count`, `drop`, `fill`, `flatten`, `join`, `push_grow`,
+  `push_no_grow`, `range`, `sort_desc`, `unique`, `zip`), `rt_thread_*` limited/
+  violation (9: `spawn_limited`, `spawn_limited_with_args`, `join_limited`,
+  `was_killed`, `get_violation_type`, `get_violation_value`, `is_done_limited`,
+  `id_limited`, `free_limited`), `rt_concurrent_map_*` (4: `new`, `len`, `clear`,
+  `free`), `rt_browser_http_job_*` (6: `start_public_limited`, `poll`,
+  `take_response`, `take_error`, `cancel`, `free`), `rt_concurrent_queue_*` (3:
+  `new`, `len`, `free`), `rt_pool_*` (3: `available`, `capacity`, `free`),
+  `rt_concurrent_stack_*` (2: `new`, `free`), `rt_unix_socket_*` (2: `accept`,
+  `close`), `rt_cli_*` (2: `dispatch_rust`, `run_fix`), `rt_numeric_contains_u64` /
+  `rt_numeric_xor_sum_u64` (2), `rt_future_free` (1), and `rt_mutex_free` (1);
+  and skipped 16 newly-audited mismatched Bucket-5 signatures (`rt_concurrent_map_insert`
+  `()` vs `-> i64`, `rt_concurrent_map_get`/`remove` & `rt_concurrent_queue_push`/`pop` &
+  `rt_concurrent_stack_push`/`pop` & `rt_pool_acquire`/`release` `RuntimeValue` vs raw
+  `i64`, `rt_concurrent_map_contains`/`queue_is_empty`/`stack_is_empty` `bool` `I8` vs
+  `i64`, `rt_pool_new` 1-arg vs 2-arg arity, `rt_unix_socket_listen`/`send` `(ptr, len)`
+  absent from `text_arg_indices`, `rt_unix_socket_recv` 3-arg raw buffer vs 2-arg
+  `-> text`); uncontracted pool 389 -> 343, covered 2045 -> 2091, Bucket-5 91 -> 45
+  (all 45 remaining Bucket-5 symbols now audited and skipped for ABI mismatches).
+  Remaining 343 uncontracted symbols (8-bucket census):
   - 50 3-way present with non-trivial ABI/width/arity mismatch (`rt_simd_*` (21),
     `rt_vulkan_*` (12: 10 bool-vs-i64 returns + `compile_glsl`/`create_compute_pipeline`),
     `rt_print`/`rt_println`/`rt_stderr_write`/`rt_stderr_flush`/`rt_stdout_flush` (5),
@@ -125,12 +145,11 @@ See the sffi_v2_hardening feature note (#10182; #10345 merged).
     also `const char*` vs `text`), `rt_simple_sandbox_section_*` (2), `__simple_runtime_init/shutdown` (2),
     `rt_process_spawn_session_value` (1)).
   - 5 C-only (`rt_engine2d_simd_copy_u32/fill_u32`, `rt_process_owned_cancel/cancel_value/terminate`).
-  - 91 Rust+Simple without C twin (`rt_array_*` (11), `rt_screenshot_*` (9), `rt_thread_*_limited` (9),
-    `rt_concurrent_map_*` (8), `rt_diagram_*` (7), `rt_browser_http_job_*` (6),
-    `rt_concurrent_queue_*` (6), `rt_pool_*` (6), `rt_concurrent_stack_*` (5),
-    `rt_unix_socket_*` (5), `rt_sandbox_*` (4), `rt_sha1_*` (3), `rt_sha256_*` (3),
-    `rt_cli_*` (2), `rt_condvar_*` (2), `rt_numeric_contains_u64/xor_sum_u64` (2),
-    `rt_future_free` (1), `rt_mutex_free` (1), `rt_xxhash_write` (1)).
+  - 45 Rust+Simple without C twin, all audited & skipped for ABI/width/arity/marshaling
+    mismatches (`rt_screenshot_*` (9), `rt_diagram_*` (7), `rt_sandbox_add_*` (4),
+    `rt_concurrent_map_*` (4), `rt_concurrent_queue_*` (3), `rt_concurrent_stack_*` (3),
+    `rt_pool_*` (3), `rt_unix_socket_*` (3), `rt_sha1_*` (3), `rt_sha256_*` (3),
+    `rt_condvar_*` (2), `rt_xxhash_write` (1)).
   - 209 Rust-only without C or Simple `extern fn` twin (`rt_security_*` (30), `rt_btreeset_*` (16),
     `rt_hashset_*` (14), `rt_btreemap_*` (13), `rt_par_*` (12), `rt_hashmap_*` (11),
     `rt_numeric_*` (11), `rt_log_*` (9), `rt_resource_registry_*` (8), `rt_sandbox_*` (7),
