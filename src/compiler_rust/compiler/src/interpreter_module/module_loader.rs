@@ -1137,11 +1137,23 @@ fn check_private_use_names(
     let (Some(provided), Some(importer)) = (provided.as_ref(), current_file) else {
         return Ok(());
     };
-    if is_test_caller(&importer.to_string_lossy()) {
+    // Decide on the CANONICAL importer path, taken relative to its repository
+    // root: a cwd-relative `main.spl` has no `test/` component and an empty
+    // parent, so the raw path missed both the test exemption and the
+    // same-directory rule, while an absolute path would exempt every file of a
+    // checkout that happens to live under some `/test/` directory
+    // (interpreter_private_fn_test_exemption_relative_importer_2026-12-15).
+    // Outside any repository the raw path keeps its historical meaning.
+    let importer_abs = std::fs::canonicalize(importer).unwrap_or_else(|_| importer.to_path_buf());
+    let importer_in_test = match super::path_resolution::workspace_relative_path(&importer_abs) {
+        Some(relative) => is_test_caller(&relative.to_string_lossy()),
+        None => is_test_caller(&importer.to_string_lossy()),
+    };
+    if importer_in_test {
         return Ok(());
     }
     let dir_of = |p: &Path| p.parent().map(|d| std::fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf()));
-    let same_dir = dir_of(importer) == dir_of(module_path);
+    let same_dir = dir_of(&importer_abs) == dir_of(module_path);
     let Some(requested) = requested_group_import_names(use_stmt) else {
         return Ok(());
     };

@@ -236,6 +236,27 @@ fn is_import_metadata_node(node: &Node) -> bool {
     }
 }
 
+/// Local alias -> source symbols, from every flattened import binding marker
+/// whose local name differs from its source name. Each source is listed by
+/// its bare name and by its owner-unique flattened symbol (a colliding
+/// definition is renamed to the latter by the flattener).
+fn import_alias_targets(items: &[Node]) -> HashMap<String, Vec<String>> {
+    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    for item in items {
+        let Node::Const(c) = item else { continue };
+        let Some((_, local, owner, source)) = crate::interpreter::decode_import_binding_marker(&c.name) else {
+            continue;
+        };
+        if local == source || local == "*" {
+            continue;
+        }
+        let targets = out.entry(local.to_string()).or_default();
+        targets.push(source.to_string());
+        targets.push(crate::interpreter::flatten_owner_mangled_name(owner, source));
+    }
+    out
+}
+
 /// The worklist: which free items and candidate methods (taken out of their
 /// containers and returned) are reachable, and which names in `names` are
 /// referenced by any reachable item other than a `use` statement.
@@ -278,6 +299,8 @@ fn reachable_items(
             by_key.entry(k).or_default().push(n_items + t);
         }
     }
+    let alias_targets = import_alias_targets(items);
+    let mut alias_seen: HashSet<&str> = HashSet::new();
     let mut work: Vec<usize> = (0..keep.len()).filter(|&i| keep[i]).collect();
     let mut seen: HashSet<String> = HashSet::new();
     let mut matched: HashSet<String> = HashSet::new();
@@ -310,6 +333,19 @@ fn reachable_items(
                 seen.insert(word.to_string());
                 let mut keys = keys_of(word);
                 keys.extend(word.split(['.', ':']).filter(|p| !p.is_empty()).flat_map(keys_of));
+                // A body names an aliased import by its LOCAL name; the
+                // flattened definition carries the SOURCE name. Follow
+                // `use m.{f as g}` / `export use m.{f as g}` edges (chains
+                // through facades included) so `g` keeps `f`.
+                let mut alias_queue: Vec<&str> = std::iter::once(word).chain(word.split(['.', ':'])).collect();
+                while let Some(w) = alias_queue.pop() {
+                    for target in alias_targets.get(w).into_iter().flatten() {
+                        if alias_seen.insert(target.as_str()) {
+                            keys.extend(keys_of(target));
+                            alias_queue.push(target.as_str());
+                        }
+                    }
+                }
                 for k in keys {
                     if let Some(idxs) = by_key.get(&k) {
                         for &j in idxs {
@@ -574,5 +610,61 @@ fn dead():
         }
         let mut no_main = simple_parser::Parser::new("fn a():\n    on_path()\n").parse().expect("parse");
         assert!(retain_reachable_ast_functions_naming(&mut no_main.items, entry, &set(&["on_path"])).is_none());
+    }
+
+    fn binding_marker(importer: &str, local: &str, owner: &str, source: &str) -> Node {
+        Node::Const(simple_parser::ast::ConstStmt {
+            span: simple_parser::token::Span::new(0, 0, 0, 0),
+            name: format!(
+                "{}{}:{importer}{}:{local}{}:{owner}{}:{source}",
+                crate::interpreter::FLATTEN_IMPORT_BINDING_MARKER_PREFIX,
+                importer.len(),
+                local.len(),
+                owner.len(),
+                source.len()
+            ),
+            ty: None,
+            value: simple_parser::ast::Expr::Nil,
+            visibility: simple_parser::ast::Visibility::Private,
+            attributes: vec![],
+        })
+    }
+
+    /// `use m.{f as g}` (and a facade's `export use m.{f as g}` chained into
+    /// another alias): the kept body names only the alias, the flattened
+    /// definition carries the source name. Pruning it left `g`/`f` an
+    /// unresolved external symbol and dropped the whole program to the
+    /// interpreter (doc/08_tracking/bug/jit_aliased_import_cross_module_symbol_unresolved_2026-12-15.md).
+    #[test]
+    fn keeps_the_source_of_an_aliased_import() {
+        let src = r#"
+fn main():
+    local_g()
+    via_facade()
+
+fn inner_f():
+    1
+
+fn chained_f():
+    2
+
+fn never_named():
+    3
+"#;
+        let mut module = simple_parser::Parser::new(src).parse().expect("parse");
+        for item in module.items.iter_mut() {
+            if let Node::Function(f) = item {
+                let owner = if f.name == "main" { "/entry.spl" } else { "/lib/x.spl" };
+                crate::interpreter::tag_function_module_owner(f, owner);
+            }
+        }
+        module.items.push(binding_marker("<entry>", "local_g", "/lib/x.spl", "inner_f"));
+        module.items.push(binding_marker("<entry>", "via_facade", "/lib/facade.spl", "facade_g"));
+        module.items.push(binding_marker("/lib/facade.spl", "facade_g", "/lib/x.spl", "chained_f"));
+        retain_reachable_ast_functions(&mut module.items, Path::new("/entry.spl")).expect("has main");
+        let kept = names(&module.items);
+        assert!(kept.contains(&"inner_f".to_string()), "alias source kept: {kept:?}");
+        assert!(kept.contains(&"chained_f".to_string()), "facade alias chain kept: {kept:?}");
+        assert!(!kept.contains(&"never_named".to_string()), "unrelated fn still pruned: {kept:?}");
     }
 }
