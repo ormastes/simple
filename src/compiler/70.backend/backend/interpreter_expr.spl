@@ -398,6 +398,7 @@ impl InterpreterBackendImpl:
                                 # A local name alone cannot distinguish a declaration from a shadow.
                                 if imported.is_some() or (cs_sym.is_valid() and target.symbol.id == cs_sym.id):
                                     val target_ctx = if imported.is_some(): self.module_context(owner, ctx) else: ctx
+                                    self.validate_call_args_contextual_integers(target, cp_args, 0, ctx)?
                                     val depth = self.copyout_begin(ctx)
                                     val result = self.dispatch_hir_call(target, arg_values, target_ctx)
                                     return self.copyout_finish(result, false, call_callee_t, cp_args, depth, ctx, expr.span)
@@ -435,9 +436,11 @@ impl InterpreterBackendImpl:
                                 if val alias_mod = self.alias_target_module(cname_t, cs_sym.id, ctx):
                                     val alias_ctx = self.module_context(alias_mod, ctx)
                                     if val alias_fn = self.resolve_function_by_name(cname_t, alias_ctx):
+                                        self.validate_call_args_contextual_integers(alias_fn, cp_args, 0, ctx)?
                                         val alias_depth = self.copyout_begin(ctx)
                                         val alias_res = self.dispatch_hir_call(alias_fn, arg_values, alias_ctx)
                                         return self.copyout_finish(alias_res, false, call_callee_t, cp_args, alias_depth, ctx, expr.span)
+                            self.validate_call_args_contextual_integers(named_fn, cp_args, 0, ctx)?
                             val named_depth = self.copyout_begin(ctx)
                             val named_res = self.dispatch_hir_call(named_fn, arg_values, ctx)
                             return self.copyout_finish(named_res, false, call_callee_t, cp_args, named_depth, ctx, expr.span)
@@ -456,7 +459,7 @@ impl InterpreterBackendImpl:
                 # Owner-module / provider dispatches inside call_function run on
                 # the same Environment, so they publish under this depth too.
                 val cf_depth = self.copyout_begin(ctx)
-                val cf_res = self.call_function(fn_value, arg_values, ctx, expr.span)
+                val cf_res = self.call_function_with_hir_args(fn_value, cp_args, true, arg_values, ctx, expr.span)
                 self.copyout_finish(cf_res, false, call_callee_t, cp_args, cf_depth, ctx, expr.span)
 
             # Qualified pattern: bare `MethodCall` collides with a global class of
@@ -508,7 +511,7 @@ impl InterpreterBackendImpl:
 
                         # Look up method by symbol ID
                         val sm_depth = self.copyout_begin(ctx)
-                        val sm_res = self.call_function_by_id(method_id, arg_values, ctx, expr.span)
+                        val sm_res = self.call_function_by_id_with_hir_args(method_id, sm_args, true, 0, arg_values, ctx, expr.span)
                         self.copyout_finish(sm_res, false, expr, sm_args, sm_depth, ctx, expr.span)
 
                     case MethodResolution.InstanceMethod(_, method_id):
@@ -540,7 +543,7 @@ impl InterpreterBackendImpl:
                             im_i = im_i + 1
                         val im_args: [HirCallArg] = if im_pargs.len() > 0: im_pargs else: args
                         val im_depth = self.copyout_begin(ctx)
-                        val im_res = self.call_function_by_id(method_id, arg_values, ctx, expr.span)
+                        val im_res = self.call_function_by_id_with_hir_args(method_id, im_args, true, 1, arg_values, ctx, expr.span)
                         self.copyout_finish(im_res, true, im_recv, im_args, im_depth, ctx, expr.span)
 
                     case MethodResolution.FreeFunction(func_id):
@@ -568,8 +571,11 @@ impl InterpreterBackendImpl:
                                     ufcs_pargs = self.copyout_pin_arg_at(ufcs_pargs, args, ufcs_i, ctx)
                             ufcs_i = ufcs_i + 1
                         val ufcs_args: [HirCallArg] = if ufcs_pargs.len() > 0: ufcs_pargs else: args
+                        var ufcs_full_args: [HirCallArg] = [HirCallArg(has_name: false, name: "", value: receiver, span: receiver.span)]
+                        for uarg in ufcs_args:
+                            ufcs_full_args.push(uarg)
                         val ufcs_depth = self.copyout_begin(ctx)
-                        val ufcs_res = self.call_function_by_id(func_id, arg_values, ctx, expr.span)
+                        val ufcs_res = self.call_function_by_id_with_hir_args(func_id, ufcs_full_args, true, 0, arg_values, ctx, expr.span)
                         self.copyout_finish(ufcs_res, true, ufcs_precv, ufcs_args, ufcs_depth, ctx, expr.span)
 
                     case MethodResolution.TraitMethod(_, _):
@@ -599,7 +605,7 @@ impl InterpreterBackendImpl:
                         val sc_args: [HirCallArg] = if sc_pargs.len() > 0: sc_pargs else: args
 
                         val sc_depth = self.copyout_begin(ctx)
-                        val sc_res = self.call_function_by_id(method_id, arg_values, ctx, expr.span)
+                        val sc_res = self.call_function_by_id_with_hir_args(method_id, sc_args, true, 0, arg_values, ctx, expr.span)
                         self.copyout_finish(sc_res, false, expr, sc_args, sc_depth, ctx, expr.span)
 
                     case _:
