@@ -402,6 +402,20 @@ class RetentionTests(unittest.TestCase):
         self.assertEqual(receipt["entry.000000.source_bytes"], 9)
         self.assertEqual(source.read_bytes(), b"123456789")
 
+    def test_oversized_log_keeps_failure_tail(self):
+        source = Path(self.desc["build_root"]) / "stage2-compiler-tests.log"
+        source.write_bytes(b"HEAD-" + b"x" * 20 + b"-FAILING-TAIL")
+        collector = self.collector()
+        collector.copy(source, Path("stage2-compiler-tests.log"), file_limit=13, tail=True)
+        collector.finish()
+        retained = (collector.destination / "stage2-compiler-tests.log").read_bytes()
+        self.assertEqual(retained, b"-FAILING-TAIL")
+        receipt = OWNER.read_sdn(collector.destination / "retention.sdn")
+        self.assertEqual(receipt["entry.000000.state"], "TRUNCATED")
+        self.assertEqual(receipt["entry.000000.window"], "tail")
+        self.assertEqual(receipt["entry.000000.sha256"], hashlib.sha256(retained).hexdigest())
+        self.assertEqual(receipt["status"], "PARTIAL")
+
     def test_cargo_and_failure_workflow_contract(self):
         root = Path(__file__).parents[3]
         workflow = (root / ".github/workflows/windows-build.yml").read_text()
