@@ -21,17 +21,11 @@ pub use compiler.driver.driver_public_compile.{
     aot_file, aot_c_file, aot_cuda_file, aot_opencl_file, aot_vhdl_file, compile_to_smf
 }
 
-use compiler.backend.interpreter.{InterpreterBackendImpl}
-use compiler.hir.hir_types.{HirModule, HirTypeKind}
-use compiler.hir.hir_definitions.{HirFunction}
-use compiler.borrow.borrow_check.hir_ownership.{check_hir_ownership_with_live_providers_v1}
-use compiler.semantics.param_effects.ownership_source_authority.{ownership_provider_index_v1}
+use compiler.driver.driver_interpret_pipeline_v1.*
+pub use compiler.driver.driver_interpret_pipeline_v1.{compiler_driver_create}
 use compiler.backend.sdn.{SdnBackendImpl}
-use lazy compiler.backend.backend_types.{BackendResult, Value}
 use compiler.driver.driver_types.{CompileContext}
-use compiler.hir.hir_lowering.module_surface.{ModuleSurfacesByName}
 pub use compiler.driver.driver_compiler_type.{CompilerDriver}
-use compiler.driver.driver_compiler_type.{compiler_driver_next_identity_v1}
 use compiler.driver.driver_aot_output.*
 # driver_pipeline.spl extends CompilerDriver via `impl CompilerDriver:`
 # (lower_to_mir, jit_compile_and_run, weave_aop, apply_debug_trace, ...). It was
@@ -45,10 +39,9 @@ use compiler.driver.driver_hir_pipeline_impl.*
 use compiler.driver.driver_collection_planner.*
 use compiler.driver.driver_aot_pipeline.*
 use compiler.driver.driver_orchestration.*
-use compiler.common.driver_core_types.{CompileResult, driver_core_compile_options_default}
+use compiler.common.driver_core_types.{CompileResult}
 use compiler.common.driver_compile_options.{CompileOptions}
 use std.nogc_sync_mut.io.process_ops.{eprint}
-use compiler.driver.driver_log_helpers.{log_debug}
 use compiler.common.structural_contracts.environment_variant_policy_collection_v1.{
     EnvironmentVariantPolicyCollectionV1}
 use compiler.common.structural_contracts.environment_variant_policy_v1.{
@@ -90,98 +83,6 @@ impl CompilerDriver:
                     return CompileResult.RuntimeError("SDN error in {name}: {e.message}")
 
         CompileResult.Success(None)
-
-    # --------------------------------------------------------------------------
-    # Mode: Interpret
-    # --------------------------------------------------------------------------
-
-    fn interpret() -> CompileResult:
-        self.interpret_pipeline()
-
-    fn interpret_pipeline() -> CompileResult:
-        val log = self.ctx.logger
-
-        if self.ctx.sources.len() == 0:
-            return CompileResult.RuntimeError("No source file specified for interpret mode")
-
-        if self.ctx.has_errors():
-            return CompileResult.TypeError(self.ctx.errors)
-        # Validate the entire retained closure before any module can execute.
-        # The backend repeats bounded checks for direct callers until immutable
-        # checked-HIR authority can replace this defensive second validation.
-        var ownership_errors: [text] = []
-        var ownership_modules: [HirModule] = []
-        for module_name in self.ctx.hir_modules.keys():
-            ownership_modules.push(self.ctx.hir_modules[module_name])
-        val providers = ownership_provider_index_v1(ownership_modules, self.ctx.nogc_source_authorities, 10000000)
-        if providers.errors.len() != 0: return CompileResult.BorrowError(providers.errors)
-        for module_name in self.ctx.hir_modules.keys():
-            for error in check_hir_ownership_with_live_providers_v1(self.ctx.hir_modules[module_name], 1000000, providers.modules):
-                if ownership_errors.len() < 64: ownership_errors.push(error)
-        if ownership_errors.len() > 0:
-            return CompileResult.BorrowError(ownership_errors)
-
-        log_debug("interpret: running {self.ctx.sources.len()} modules through compiler frontend output")
-
-        # ponytail: bypass the BackendPort.run_fn closure for the interpreter
-        # backend. The cranelift seed miscompiles closure-captured method dispatch
-        # for a closure whose body calls `interp_impl.process_module(m)` returning
-        # `Result<BackendResult, BackendError>` with a large by-value HirModule arg:
-        # `backend_port.run_fn(hir_module)` is invoked but process_module's body is
-        # never entered (silent no-op, main never runs). Constructing a fresh
-        # concrete InterpreterBackendImpl and calling process_module inline enters
-        # the body correctly. See doc/08_tracking/bug/
-        # stage4_codegen_compact_form_hazards_2026-07-02.md (Iteration 13/14).
-        val interp = InterpreterBackendImpl.with_program_args(self.ctx.options.program_args)
-
-        # Only the entry module (sources[0], loaded first) runs; every other
-        # retained module is a provider whose functions the entry calls. Running
-        # each module failed on the first import with "module has no main".
-        val name = self.ctx.sources[0].module_name
-        val hir_module = self.ctx.hir_modules[name]
-        if hir_module == nil:
-            return CompileResult.RuntimeError("Interpret error: entry module {name} has no HIR")
-        match interp.interpret_verified_hir_module_with_live_providers(hir_module, self.ctx.hir_modules):
-            case Ok(execution):
-                if self.ctx.options.capture_interpreter_command_status:
-                    return _interpret_command_completion(execution)
-                if self.ctx.options.capture_interpreter_script_status:
-                    # A unit main can end with an expression whose value the
-                    # interpreter retains. Only an integer main supplies status.
-                    for item in hir_module.functions.values():
-                        val entry: HirFunction = item
-                        if entry.name == "main":
-                            return _interpret_script_completion(entry.return_type.kind, execution)
-            case Err(e):
-                var at = ""
-                if val s = e.span: at = " at {s.file}:{s.line}:{s.col}"
-                return CompileResult.RuntimeError("Interpret error in {name}: {e.message}{at}")
-
-        CompileResult.Success(None)
-
-fn _interpret_script_completion(kind: HirTypeKind, execution: BackendResult) -> CompileResult:
-    match kind:
-        case HirTypeKind.Int(_, _): _interpret_command_completion(execution)
-        case _: CompileResult.Success(None)
-
-# Commands always require a status. Ordinary interpretation and compile
-# output keep their existing ABI.
-fn _interpret_command_completion(execution: BackendResult) -> CompileResult:
-    match execution:
-        case BackendResult.Value(Value.Int(status)):
-            if status >= 0 and status <= 255:
-                return CompileResult.Success(Some(status.to_text()))
-        case _: ()
-    CompileResult.RuntimeError("Command main must return an integer exit status from 0 through 255")
-
-pub fn compiler_driver_create(options: CompileOptions) -> CompilerDriver:
-    val ctx = CompileContext.create(options)
-    CompilerDriver(
-        identity_id: compiler_driver_next_identity_v1(),
-        ctx: ctx,
-        streaming_module_surfaces_owner: ModuleSurfacesByName.empty(),
-        streaming_surface_owner_ready: false,
-        streaming_entry_source_index_owner: -1)
 
 pub fn compiler_driver_apply_environment_variant_policy_v1(
     driver: CompilerDriver, collection: EnvironmentVariantPolicyCollectionV1

@@ -8,7 +8,11 @@ use compiler.driver.driver_source_loading.{driver_entry_scan_cache_reset,
     driver_entry_scan_cache_release}
 use compiler.driver.driver_admitted_epoch.{driver_admitted_epoch_check_v1,
     driver_admitted_epoch_frozen_task_begin_v1, driver_admitted_epoch_task_begin_v1, driver_admitted_epoch_task_finish_v1}
-use std.nogc_async_mut.sosix.environment.{sosix_env_get_nullable}
+pub use compiler.driver.driver_admitted_interpret.{driver_admitted_epoch_interpret_frozen_v1}
+use compiler.driver.driver_admitted_interpret.{
+    driver_admitted_epoch_env_guard_v1,
+    driver_admitted_epoch_task_options_v1
+}
 
 pub fn driver_admitted_epoch_compile_v1(
     owner: i64, entry_identity: text, options: CompileOptions, frozen_source: text? = None
@@ -22,47 +26,11 @@ pub fn driver_admitted_epoch_compile_v1(
         return Err("admitted-epoch-backend-unsupported")
     driver_admitted_epoch_run_v1(owner, entry_identity, options, frozen_source)
 
-# The worker must pass source bytes from its preparation receipt and use the
-# existing SCV authority for the entry and every imported file. This route
-# goes straight through the driver, with no cached SMF execution shortcut.
-# @allow(primitive_api) reason: preserve the epoch handle and logical source ABI at the file worker boundary.
-pub fn driver_admitted_epoch_interpret_frozen_v1(
-    owner: i64, entry_identity: text, options: CompileOptions, frozen_source: text
-) -> Result<CompileResult, text>:
-    val reason = driver_admitted_epoch_check_v1(owner)
-    if reason != "": return Err(reason)
-    if options.mode != CompileMode.Interpret or
-            (options.cli_mode_text != "" and options.cli_mode_text != "interpret") or
-            options.output_file.is_some():
-        return Err("admitted-epoch-requires-frozen-interpreter")
-    if options.gc_off:
-        return Err("admitted-epoch-interpreter-gc-override-unsupported")
-    var task_options = options
-    task_options.cli_mode_text = "interpret"
-    task_options.diagnostics_to_stderr = true
-    task_options.capture_interpreter_script_status = true
-    task_options.capture_interpreter_command_status = false
-    driver_admitted_epoch_run_v1(owner, entry_identity, task_options, Some(frozen_source))
-
 fn driver_admitted_epoch_run_v1(
     owner: i64, entry_identity: text, options: CompileOptions, frozen_source: text?
 ) -> Result<CompileResult, text>:
-    # Native/bootstrap and shard selectors can bypass the per-entry parse/HIR
-    # path. Reject them before entering either admitted compiler route.
-    for name in ["SIMPLE_BOOTSTRAP_DIRECT_IR", "SIMPLE_BOOTSTRAP"]:
-        if (sosix_env_get_nullable(name) ?? "") == "1":
-            return Err("admitted-epoch-native-override:{name}")
-    for name in ["SIMPLE_PARSE_SHARD", "SIMPLE_PARSE_SHARD_QUEUE",
-            "SIMPLE_HIR_SHARD", "SIMPLE_HIR_SHARD_QUEUE", "SIMPLE_HIR_SHARD_OWNER",
-            "SIMPLE_MIR_SHARD", "SIMPLE_MIR_SHARD_QUEUE", "SIMPLE_MIR_SHARD_OWNER",
-            "SIMPLE_MIR_SHARD_LINK", "SIMPLE_MIR_FORK_WORKERS", "SIMPLE_MIR_FORK_BATCH",
-            "SIMPLE_MIR_FORK_CHILD_KB", "SIMPLE_WORKER_MEMORY_RESERVE_KB", "SIMPLE_MIR_FORK_SOLO_ROWS"]:
-        if (sosix_env_get_nullable(name) ?? "") != "":
-            return Err("admitted-epoch-shard-override:{name}")
-    # Source resolution uses the retained epoch root. The process stays in the
-    # manager-owned working directory, so output confinement is unchanged.
-    if (sosix_env_get_nullable("SIMPLE_PACKAGE_INDEX_FULL_INVENTORY") ?? "") == "1":
-        return Err("admitted-epoch-task-inherits-full-inventory-mode")
+    val env_error = driver_admitted_epoch_env_guard_v1()
+    if env_error != "": return Err(env_error)
     val begun = if val source = frozen_source:
         driver_admitted_epoch_frozen_task_begin_v1(owner, entry_identity, source)
     else:
@@ -70,20 +38,7 @@ fn driver_admitted_epoch_run_v1(
     if val Err(error) = begun: return Err(error)
     val entry = begun.unwrap()
     driver_entry_scan_cache_reset()
-    var task_options = options
-    task_options.input_files = [entry]
-    task_options.bootstrap_input_count = 1
-    task_options.bootstrap_input_0 = entry
-    task_options.bootstrap_input_1 = ""
-    task_options.bootstrap_input_2 = ""
-    task_options.bootstrap_input_3 = ""
-    task_options.bootstrap_input_4 = ""
-    task_options.bootstrap_input_5 = ""
-    task_options.bootstrap_input_6 = ""
-    task_options.bootstrap_input_7 = ""
-    task_options.bootstrap_input_8 = ""
-    task_options.bootstrap_input_9 = ""
-    task_options.bootstrap_input_10 = ""
+    val task_options = driver_admitted_epoch_task_options_v1(options, entry)
     var driver = compiler_driver_create(task_options)
     driver.ctx.config["compiler_source_entry"] = entry
     val result = compiler_driver_run_compile(driver)

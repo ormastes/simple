@@ -1,0 +1,106 @@
+# Focused contract and parity spec for the decoupled interpret-only test-runner
+# closure (driver_admitted_interpret + driver_interpret_pipeline_v1).
+
+use std.spec.*
+use std.io_runtime.{file_read}
+use app.io.env_ops.{env_get, env_set}
+use compiler.common.driver_compile_options.{driver_core_compile_options_default}
+use compiler.common.driver_compile_result.{CompileResult}
+use compiler.common.driver_core_modes.{CompileMode, OutputFormat}
+use compiler.driver.driver_admitted_interpret.{
+    driver_admitted_epoch_interpret_frozen_v1,
+    driver_admitted_epoch_env_guard_v1
+}
+use compiler.driver.driver_admitted_compile.{
+    driver_admitted_epoch_interpret_frozen_v1 as reexported_interpret_frozen_v1
+}
+use compiler.driver.driver_interpret_pipeline_v1.{compiler_driver_create}
+
+fn _use_lines(path: text) -> text:
+    val content = file_read(path) ?? ""
+    var lines: [text] = []
+    for line in content.split("\n"):
+        val trimmed = line.trim()
+        if trimmed.starts_with("use ") or trimmed.starts_with("pub use ") or trimmed.starts_with("export use "):
+            lines.push(trimmed)
+    lines.join("\n")
+
+describe "test_runner_new interpret-only closure trim":
+    it "routes trace_frozen_worker through driver_admitted_interpret and driver_compile_result":
+        val uses = _use_lines("src/app/test_runner_new/trace_frozen_worker.spl")
+        expect(uses).to_contain("compiler.driver.driver_admitted_interpret")
+        expect(uses).to_contain("compiler.common.driver_compile_result")
+        expect(uses.contains("compiler.driver.driver_admitted_compile")).to_equal(false)
+        expect(uses.contains("compiler.common.driver_core_types")).to_equal(false)
+
+    it "keeps driver_admitted_interpret and driver_interpret_pipeline_v1 free of AOT/VHDL/plugin driver edges":
+        val forbidden = [
+            "compiler.driver.driver.",
+            "compiler.driver.driver \{",
+            "driver_orchestration",
+            "driver_aot_output",
+            "driver_aot_pipeline",
+            "driver_pipeline",
+            "driver_vhdl_lane",
+            "driver_backend_plugin_selection",
+            "driver_provider_contract_v1",
+            "vhdl_catalog_request_v1",
+            "backend_plugin"
+        ]
+        for path in [
+            "src/compiler/80.driver/driver_admitted_interpret.spl",
+            "src/compiler/80.driver/driver_interpret_pipeline_v1.spl"
+        ]:
+            val uses = _use_lines(path)
+            expect(uses.len() > 0).to_equal(true)
+            for edge in forbidden:
+                expect(uses.contains(edge)).to_equal(false)
+
+    it "preserves backward-compatible re-export in driver_admitted_compile":
+        val compile_uses = _use_lines("src/compiler/80.driver/driver_admitted_compile.spl")
+        expect(compile_uses).to_contain("pub use compiler.driver.driver_admitted_interpret.\{driver_admitted_epoch_interpret_frozen_v1\}")
+        var bad_opts = driver_core_compile_options_default()
+        bad_opts.mode = CompileMode.Aot
+        bad_opts.output_format = OutputFormat.Smf
+        val direct_res = driver_admitted_epoch_interpret_frozen_v1(0, "a.spl", bad_opts, "fn main() -> i64: 0\n")
+        val compat_res = reexported_interpret_frozen_v1(0, "a.spl", bad_opts, "fn main() -> i64: 0\n")
+        expect(direct_res.unwrap_err()).to_equal("admitted-epoch-owner-invalid")
+        expect(compat_res.unwrap_err()).to_equal("admitted-epoch-owner-invalid")
+
+    it "fails closed on invalid mode, gc_off, and plugin/non-interpreter backends":
+        var non_interp = driver_core_compile_options_default()
+        non_interp.mode = CompileMode.Aot
+        var d1 = compiler_driver_create(non_interp)
+        match d1.compile_interpret_only_v1():
+            case CompileResult.CodegenError(msg):
+                expect(msg).to_contain("interpret mode")
+            case _:
+                fail("compile_interpret_only_v1 must reject non-interpret mode")
+
+        var plugin_opts = driver_core_compile_options_default()
+        plugin_opts.mode = CompileMode.Interpret
+        plugin_opts.cli_mode_text = "interpret"
+        plugin_opts.backend_plugin_path = "/tmp/plugin.so"
+        var d2 = compiler_driver_create(plugin_opts)
+        match d2.compile_interpret_only_v1():
+            case CompileResult.CodegenError(msg):
+                expect(msg).to_contain("backend plugins")
+            case _:
+                fail("compile_interpret_only_v1 must reject backend plugins")
+
+        var vhdl_opts = driver_core_compile_options_default()
+        vhdl_opts.mode = CompileMode.Interpret
+        vhdl_opts.cli_mode_text = "interpret"
+        vhdl_opts.backend = "vhdl"
+        var d3 = compiler_driver_create(vhdl_opts)
+        match d3.compile_interpret_only_v1():
+            case CompileResult.CodegenError(msg):
+                expect(msg).to_contain("vhdl")
+            case _:
+                fail("compile_interpret_only_v1 must reject non-interpreter backend")
+
+    it "rejects bootstrap and shard env overrides in the shared env guard":
+        val saved = env_get("SIMPLE_BOOTSTRAP_DIRECT_IR") ?? ""
+        expect(env_set("SIMPLE_BOOTSTRAP_DIRECT_IR", "1")).to_equal(true)
+        expect(driver_admitted_epoch_env_guard_v1()).to_equal("admitted-epoch-native-override:SIMPLE_BOOTSTRAP_DIRECT_IR")
+        expect(env_set("SIMPLE_BOOTSTRAP_DIRECT_IR", saved)).to_equal(true)

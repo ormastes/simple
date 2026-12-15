@@ -7,6 +7,7 @@ use compiler.driver.driver_compiler_type.{CompilerDriver}
 use compiler.driver.driver_vhdl_lane.{driver_vhdl_lane_compile_v1}
 # Split impl provider: stage_lower_hir_{run,failure,done}_v1 + build_trace_first_error.
 use compiler.driver.driver_stage_hir_v1.*
+use compiler.driver.driver_interpret_pipeline_v1.*
 use compiler.driver.driver_build.go_to_end.{go_to_end_enabled_v1}
 use compiler.common.diagnostics.span.{Span}
 use compiler.driver.driver_types.{CompileContext}
@@ -194,24 +195,6 @@ impl CompilerDriver:
         val result = self.compile_in_session_v1()
         val _session_ended = self.ctx.session.end(self.session_kept_values_v1(result))
         result
-
-    # Leaves first (rc_graph.rs: a node already an rc root is not reclaimed
-    # by a parent's share), the CompileResult last. Callers that read ctx
-    # products after compile() set config "build-session-retain-products".
-    fn session_kept_values_v1(result: CompileResult) -> SessionKept:
-        var k = session_kept_begin(self.ctx.session)
-        k = keep(k, self.ctx.errors)
-        k = keep(k, self.ctx.warnings)
-        k = keep(k, self.ctx.visibility_warnings)
-        if (self.ctx.config["build-session-retain-products"] ?? "") == "1":
-            k = keep(k, self.ctx.api_signature_facts)
-            k = keep(k, self.ctx.api_export_route_facts)
-            k = keep(k, self.ctx.api_export_closure_facts)
-            k = keep(k, self.ctx.mir_modules)
-            k = keep(k, self.ctx.cold_hir_typed_receipts)
-            k = keep(k, self.ctx.runtime_std_hir_emissions)
-            k = keep(k, self.ctx.runtime_std_mir_emissions)
-        keep(k, result)
 
     me compile_in_session_v1() -> CompileResult:
         var requested_mode = self.ctx.options.mode.to_text()
@@ -453,12 +436,7 @@ impl CompilerDriver:
     me stage_parse() -> Option<CompileResult>:
         log_phase("phase2:parse:start", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
         log_debug("phase 2: parsing...")
-        val mcdc_mode_text = self.ctx.config["mcdc_mode"] ?? "off"
-        val mcdc_enabled = mcdc_mode_text == "on" or mcdc_mode_text == "dynamic"
-        compiler_coverage_inventory_reset(
-            self.ctx.config.contains_key("coverage") or mcdc_enabled,
-            self.ctx.config["mcdc_include"] ?? "",
-            self.ctx.config["mcdc_exclude"] ?? "")
+        self.stage_parse_coverage_reset_v1()
         val parse_ok = self.parse_all_committing_impl()
         # Progress receipt (stage3_f030_final_parse_marker_rss_growth): splits the
         # silent window after the last parser marker into "inside the parse lane"
@@ -484,48 +462,12 @@ impl CompilerDriver:
                 "failed", 1, 6, 1, 0, "failed", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
             log_build_trace("driver:parse:failed errors={self.ctx.error_count_value} first={self.build_trace_first_error()}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
             return Some(CompileResult.ParseError(self.ctx.errors))
-        if self.ctx.config.contains_key("coverage") or mcdc_enabled:
-            if not compiler_coverage_inventory_valid():
-                self.ctx.add_error(compiler_coverage_inventory_error())
-                return Some(CompileResult.ParseError(self.ctx.errors))
-        if self.ctx.config.contains_key("coverage"):
-            compiler_coverage_inventory_emit()
-        if mcdc_enabled:
-            compiler_mcdc_obligation_manifest_emit()
+        match self.stage_parse_coverage_check_and_emit_v1():
+            case Some(stop): return Some(stop)
+            case None: pass
         if self.ctx.options.backend == "vhdl":
             self.capture_vhdl_metadata()
-        log_phase("phase2:parse:post-checks:done", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
-        log_debug("phase 2 done")
-        # On the streaming path the SURFACES are the module set -- phase 2
-        # empties ctx.modules by design -- so reporting ctx.modules there
-        # prints a bare `n_modules=0` on a fully successful 692-module parse.
-        # That line cost a whole investigation (it reads as catastrophic loss).
-        # Name the carrier that is actually authoritative for the mode.
-        # NAME the carrier only -- do NOT dereference the retained surface
-        # owner here. An earlier version of this line unwrapped
-        # `streaming_module_surfaces_owner` to print a surface count and
-        # SEGV'd at exactly this point (the log then ended at
-        # `surface:file:released seq=692` with no `parse:done` line at all):
-        # the Option compares non-nil while its payload is not safely
-        # dereferenceable at this boundary. A diagnostic must never be able to
-        # crash the compile it is describing.
-        val parse_streaming_carrier = driver_streaming_surface_enabled(self.ctx)
-        val parsed_module_count = self.ctx.modules.keys().len()
-        val parsed_module_carrier = if parse_streaming_carrier: "surfaces" else: "modules"
-        log_phase("phase2:parse:done n_modules={parsed_module_count} carrier={parsed_module_carrier}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
-        if build_trace_enabled():
-            log_build_trace("driver:parse:done n_modules={parsed_module_count} carrier={parsed_module_carrier} modules={build_trace_list(self.ctx.modules.keys())}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
-        log_build_progress("parse", "modules", parsed_module_count,
-            parsed_module_count, "complete", 2, 6, 0, 0, "running", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
-
-        if self.ctx.source_contents_reclaimable() and not driver_streaming_surface_enabled(self.ctx):
-            log_phase("phase2:source_reclaim:start low_memory=true", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
-            log_debug("low-memory: evicting source text")
-            lexer_release_parse_source_globals()
-            val reclaimed_sources = self.ctx.reclaim_source_contents()
-            log_debug("low-memory: reclaimed source buffers={reclaimed_sources}")
-            self.ctx.evict_sources()
-            log_phase("phase2:source_reclaim:done reclaimed={reclaimed_sources}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+        self.stage_parse_finish_v1()
         None
 
     # Phase 3: lower AST to target-neutral typed HIR.
