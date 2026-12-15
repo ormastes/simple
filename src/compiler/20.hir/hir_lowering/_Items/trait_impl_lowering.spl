@@ -198,7 +198,16 @@ impl HirLowering:
             val method_kind = if method.is_static: SymbolKind.Function else: SymbolKind.Method
             val method_type = self.declared_callable_type(method, Some(symbol))
             val method_name = self.symbols.method_symbol_name(symbol, method.name)
-            val trait_method_sym = self.symbols.define(method_name, method_kind, method_type, method.span, method.visibility, false, self.module_filename)
+            val existing_trait_method = self.symbols.lookup_or_invalid(method_name)
+            val trait_method_sym = if existing_trait_method.is_valid():
+                if val updated_method_sym = self.symbols.get_symbol_raw(existing_trait_method.id):
+                    if updated_method_sym.type_.is_none() and method_type.is_some():
+                        var refreshed_sym = updated_method_sym
+                        refreshed_sym.type_ = method_type
+                        self.symbols.symbols[existing_trait_method.id] = refreshed_sym
+                existing_trait_method
+            else:
+                self.symbols.define(method_name, method_kind, method_type, method.span, method.visibility, false, self.module_filename)
             self.record_call_arity_row(trait_method_sym.id, method, not method.is_static)
         # Trait signatures carry the same explicit receiver slot as concrete
         # methods. Retain its declared owner; dynamic lowering must not infer
@@ -904,13 +913,17 @@ impl HirLowering:
             self.lower_type(const_.type_)
         else:
             self.unannotated_const_type(const_.value, const_.span)
-        val value = self.lower_hir_expr(const_.value)
+        val value = if const_.has_type_:
+            self.lower_hir_contextual_integer_initializer(const_.value, shape_type)
+        else:
+            self.lower_hir_expr(const_.value)
         val type_ = match shape_type.kind:
             case HirTypeKind.Infer(_, _):
                 if const_.has_type_: shape_type else: self.lowered_const_value_type(value, const_.span)
             case _: shape_type
 
         self.update_const_symbol_type_if_settled(symbol, type_)
+        self.local_annotation_provenance[symbol.id] = const_.has_type_
 
         HirConst(
             symbol: symbol,

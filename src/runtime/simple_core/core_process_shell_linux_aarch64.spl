@@ -1,0 +1,115 @@
+# Private POSIX command rendering for ordinary untimed capture.
+@when(os="linux"):
+@when(arch="aarch64"):
+
+extern fn rt_array_len(array: i64) -> i64
+@unsafe(reason: "snapshot the counted command and borrowed text argument range", capabilities: [ffi, raw_ptr])
+extern fn core_process_argv_copy_counted_v1(data: i64, cmd_len: i64, args: i64, count: i64) -> i64
+@unsafe(reason: "release an exclusive launch snapshot after rendering", capabilities: [ffi, raw_ptr])
+extern fn core_process_argv_drop_v1(owner: i64)
+@unsafe(reason: "allocate checked command bytes including a trailing zero", capabilities: [ffi, raw_ptr])
+extern fn calloc(count: u64, size: u64) -> *mut u8
+@unsafe(reason: "discard an incomplete command if its input changed", capabilities: [ffi, raw_ptr])
+extern fn free(storage: *mut u8)
+@unsafe(reason: "read a pointer from the initialized launch vector", capabilities: [ffi, raw_ptr])
+extern fn spl_load_i64(address: i64, offset: i64) -> i64
+@unsafe(reason: "read a terminated launch or stderr path byte", capabilities: [ffi, raw_ptr])
+extern fn spl_load_u8(address: i64, offset: i64) -> i64
+@unsafe(reason: "append within the measured command span", capabilities: [ffi, raw_ptr])
+extern fn spl_store_u8(address: i64, offset: i64, value: i64)
+
+# Run the same emitter twice, reserving the last byte for the terminator.
+# Single quotes inside a quoted word close the quote, emit a backslash-
+# escaped apostrophe and reopen the quote (39, 92, 39, 39).
+@representation_boundary(kind: "ffi", reason: "bound all quote expansions by the remaining destination length", reviewers: ["codex"], capabilities: ["ffi", "raw_ptr"])
+@unsafe(reason: "render one zero-terminated word with a checked output cursor", capabilities: [ffi, raw_ptr])
+fn process_shell_quote(word: i64, dst: i64, start: i64, limit: i64) -> i64:
+    if start >= limit: return -7
+    unsafe(capabilities: [ffi, raw_ptr]):
+        if dst != 0: spl_store_u8(dst, start, 39)
+        var pos = start + 1
+        var index: i64 = 0
+        while true:
+            val byte = spl_load_u8(word, index)
+            if byte == 0: break
+            if byte == 39:
+                if limit - pos < 4: return -7
+                if dst != 0:
+                    spl_store_u8(dst, pos, 39)
+                    spl_store_u8(dst, pos + 1, 92)
+                    spl_store_u8(dst, pos + 2, 39)
+                pos = pos + 3
+            if pos >= limit: return -7
+            if dst != 0: spl_store_u8(dst, pos, byte)
+            pos = pos + 1
+            index = index + 1
+        if pos >= limit: return -7
+        if dst != 0: spl_store_u8(dst, pos, 39)
+        pos + 1
+
+@representation_boundary(kind: "ffi", reason: "read the owned launch vector and a stable borrowed stderr path", reviewers: ["codex"], capabilities: ["ffi", "raw_ptr"])
+@unsafe(reason: "visit only the copied command and initialized argument pointers", capabilities: [ffi, raw_ptr])
+fn process_shell_emit(owner: i64, err_path: i64, dst: i64, limit: i64) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val count = spl_load_i64(owner, 0)
+        var pos: i64 = 0
+        var index: i64 = 0
+        while index <= count:
+            if index != 0:
+                if pos >= limit: return -7
+                if dst != 0: spl_store_u8(dst, pos, 32)
+                pos = pos + 1
+            val word = spl_load_i64(owner, 8 + index * 8)
+            pos = process_shell_quote(word, dst, pos, limit)
+            if pos < 0: return pos
+            index = index + 1
+        if limit - pos < 3: return -7
+        if dst != 0:
+            spl_store_u8(dst, pos, 32)
+            spl_store_u8(dst, pos + 1, 50)
+            spl_store_u8(dst, pos + 2, 62)
+        pos = pos + 3
+        if err_path != 0: return process_shell_quote(err_path, dst, pos, limit)
+        # mkstemp failure uses the unquoted /dev/null suffix.
+        if limit - pos < 9: return -7
+        if dst != 0:
+            spl_store_u8(dst, pos, 47)
+            spl_store_u8(dst, pos + 1, 100)
+            spl_store_u8(dst, pos + 2, 101)
+            spl_store_u8(dst, pos + 3, 118)
+            spl_store_u8(dst, pos + 4, 47)
+            spl_store_u8(dst, pos + 5, 110)
+            spl_store_u8(dst, pos + 6, 117)
+            spl_store_u8(dst, pos + 7, 108)
+            spl_store_u8(dst, pos + 8, 108)
+        pos + 9
+
+# Borrow a counted command, runtime [text] and stable terminated stderr path
+# (zero for /dev/null). Caller frees a positive result with libc free.
+# -22 missing command, -7 command too long, -12 process spawn failed.
+@representation_boundary(kind: "ffi", reason: "transfer one terminated libc buffer and retain no input references", reviewers: ["codex"], capabilities: ["ffi", "raw_ptr"])
+@unsafe(reason: "return owned shell bytes after dropping the temporary argument snapshot", capabilities: [ffi, raw_ptr])
+pub fn core_process_shell_build_v1(cmd: i64, cmd_len: i64, args: i64, err_path: i64) -> i64:
+    if cmd == 0 or cmd_len <= 0: return -22
+    val count = if args == 0: 0 else: rt_array_len(args)
+    val argc = if count < 0: 0 else: count
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val owner = core_process_argv_copy_counted_v1(cmd, cmd_len, args, argc)
+        if owner <= 0: return owner
+        val length = process_shell_emit(owner, err_path, 0, 9223372036854775806)
+        if length < 0:
+            core_process_argv_drop_v1(owner)
+            return length
+        val dst = calloc(1u64, (length + 1) as u64) as i64
+        if dst == 0:
+            core_process_argv_drop_v1(owner)
+            return -12
+        val written = process_shell_emit(owner, err_path, dst, length)
+        core_process_argv_drop_v1(owner)
+        if written != length:
+            free(dst as *mut u8)
+            return -7
+        dst
+
+@end
+@end

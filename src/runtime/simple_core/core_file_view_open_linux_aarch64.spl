@@ -1,0 +1,161 @@
+# Linux AArch64 glibc descriptor acquisition for the pure file-view owner.
+# The root argument is trusted as in the C file-view ABI. Every component
+# beneath the opened root is acquired without following symbolic links.
+# A successful result is an owned fd, including zero. The registry caller
+# must either publish it under its lock or close it once on admission failure.
+@when(os="linux"):
+@when(arch="aarch64"):
+
+@unsafe(reason: "allocate private NUL-terminated path storage or aligned stat storage", capabilities: [ffi, raw_ptr])
+extern fn calloc(count: u64, size: u64) -> *mut u8
+@unsafe(reason: "release private path or stat storage", capabilities: [ffi, raw_ptr])
+extern fn free(address: *mut u8)
+@unsafe(reason: "copy the caller's checked pathname bytes into private storage", capabilities: [ffi, raw_ptr])
+extern fn memcpy(destination: i64, source: i64, length: u64) -> i64
+@unsafe(reason: "open a private pathname relative to a retained directory descriptor", capabilities: [ffi, raw_ptr])
+extern fn openat(dirfd: i32, path: *const u8, flags: i32, mode: u32) -> i32
+@unsafe(reason: "release an owned descriptor once", capabilities: [ffi])
+extern fn close(fd: i32) -> i32
+@unsafe(reason: "obtain the caller thread's Linux glibc errno storage", capabilities: [ffi, raw_ptr])
+extern fn __errno_location() -> i64
+@unsafe(reason: "populate aligned AArch64 glibc stat storage for the retained leaf", capabilities: [ffi, raw_ptr])
+extern fn fstat(fd: i32, output: *mut u8) -> i32
+@unsafe(reason: "read a byte of an admitted path or the captured errno", capabilities: [ffi, raw_ptr])
+extern fn spl_load_u8(address: i64, offset: i64) -> i64
+@unsafe(reason: "insert a terminator inside the private operand copy", capabilities: [ffi, raw_ptr])
+extern fn spl_store_u8(address: i64, offset: i64, value: i64)
+@unsafe(reason: "read the aligned stat mode word after successful fstat", capabilities: [ffi, raw_ptr])
+extern fn spl_load_i64(address: i64, offset: i64) -> i64
+
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_file_view_component_valid_v1(length: i64, first: i64, second: i64) -> bool:
+    length > 0 and not (first == 46 and (length == 1 or (length == 2 and second == 46)))
+
+pub fn core_file_view_open_error_v1(error: i64) -> i64:
+    # Linux ENOTDIR or ELOOP marks a path that cannot be traversed safely.
+    if error == 20 or error == 40: return -3
+    return -1
+
+@always_inline
+@unsafe(reason: "read the current thread's errno before any descriptor cleanup", capabilities: [ffi, raw_ptr])
+fn core_file_view_open_errno_v1() -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val address = __errno_location()
+        spl_load_u8(address, 0) | (spl_load_u8(address, 1) << 8) |
+            (spl_load_u8(address, 2) << 16) | (spl_load_u8(address, 3) << 24)
+
+@unsafe(reason: "validate byte length and copy the admitted no-NUL path", capabilities: [ffi, raw_ptr])
+fn core_file_view_copy_path_v1(source: i64, length: i64) -> i64:
+    if length < 0 or length > 32768: return -2
+    if length > 0 and (source <= 0 or source > 9223372036854775807 - length): return -2
+    unsafe(capabilities: [ffi, raw_ptr]):
+        var offset = 0
+        while offset < length:
+            if spl_load_u8(source, offset) == 0: return -2
+            offset = offset + 1
+        val storage = calloc((length + 1) as u64, 1u64) as i64
+        if storage == 0: return -1
+        if length > 0:
+            val ignored = memcpy(storage, source, length as u64)
+        storage
+
+@unsafe(reason: "compute the operand's root-relative start by comparing private path copies", capabilities: [ffi, raw_ptr])
+fn core_file_view_relative_start_v1(root: i64, root_length: i64, path: i64, path_length: i64) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        if root_length == 0 or (root_length > 1 and spl_load_u8(root, root_length - 1) == 47):
+            return -1
+        if path_length == 0 or spl_load_u8(path, 0) != 47: return 0
+        if spl_load_u8(root, 0) != 47: return -1
+        if root_length == 1: return 1
+        if path_length <= root_length or spl_load_u8(path, root_length) != 47: return -1
+        var offset = 0
+        while offset < root_length:
+            if spl_load_u8(root, offset) != spl_load_u8(path, offset): return -1
+            offset = offset + 1
+        root_length + 1
+
+@unsafe(reason: "reject empty, dot, and parent operand components before opening any descriptor", capabilities: [ffi, raw_ptr])
+fn core_file_view_validate_relative_v1(path: i64, first: i64, length: i64) -> bool:
+    if first < 0 or first >= length: return false
+    unsafe(capabilities: [ffi, raw_ptr]):
+        var start = first
+        var end = first
+        while end <= length:
+            if end == length or spl_load_u8(path, end) == 47:
+                val size = end - start
+                if size == 0: return false
+                val second = if size == 2: spl_load_u8(path, start + 1) else: 0
+                if not core_file_view_component_valid_v1(size, spl_load_u8(path, start), second):
+                    return false
+                start = end + 1
+            end = end + 1
+        true
+
+@unsafe(reason: "accept a regular leaf by held descriptor and close any rejected fd", capabilities: [ffi, raw_ptr])
+fn core_file_view_accept_leaf_v1(fd: i32) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val storage = calloc(1u64, 256u64)
+        val address = storage as i64
+        if address == 0:
+            val closed = close(fd)
+            return -1
+        val valid = fstat(fd, storage) == 0 and (spl_load_i64(address, 16) & 61440) == 32768
+        free(storage)
+        if not valid:
+            val closed = close(fd)
+            return -3
+        fd as i64
+
+@unsafe(reason: "walk the validated private operand via nofollow openat and preserve per-attempt errno", capabilities: [ffi, raw_ptr])
+fn core_file_view_open_components_v1(root: i64, path: i64, first: i64, length: i64) -> i64:
+    # Linux AArch64: O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC.
+    val directory_flags: i32 = 573440
+    # Linux AArch64: O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC.
+    val leaf_flags: i32 = 559104
+    unsafe(capabilities: [ffi, raw_ptr]):
+        var current = openat(-100, root as *const u8, directory_flags, 0u32)
+        if current < 0:
+            val failure = core_file_view_open_errno_v1()
+            return core_file_view_open_error_v1(failure)
+        var start = first
+        while start < length:
+            var end = start
+            while end < length and spl_load_u8(path, end) != 47:
+                end = end + 1
+            val leaf = end == length
+            spl_store_u8(path, end, 0)
+            val flags = if leaf: leaf_flags else: directory_flags
+            val opened = openat(current, (path + start) as *const u8, flags, 0u32)
+            val failure = if opened < 0: core_file_view_open_errno_v1() else: 0
+            val closed = close(current)
+            if opened < 0: return core_file_view_open_error_v1(failure)
+            if leaf: return core_file_view_accept_leaf_v1(opened)
+            current = opened
+            start = end + 1
+        val closed = close(current)
+        return -2
+
+# The input byte spans must remain readable and stable until copied.
+# -2 is invalid path syntax, -3 is a rejected traversal/leaf, -1 is another
+# OS or resource failure. This primitive does not publish a registry handle.
+@unsafe(reason: "acquire an owned regular descriptor beneath a caller-trusted root and drop temporary path copies", capabilities: [ffi, raw_ptr])
+pub fn core_file_view_aarch64_glibc_open_beneath_v1(root_source: i64, root_length: i64, path_source: i64, path_length: i64) -> i64:
+    val root = core_file_view_copy_path_v1(root_source, root_length)
+    if root < 0: return root
+    val path = core_file_view_copy_path_v1(path_source, path_length)
+    unsafe(capabilities: [ffi, raw_ptr]):
+        if path < 0:
+            free(root as *mut u8)
+            return path
+        val first = core_file_view_relative_start_v1(root, root_length, path, path_length)
+        val result = if core_file_view_validate_relative_v1(path, first, path_length):
+            core_file_view_open_components_v1(root, path, first, path_length)
+        else:
+            0 - 2
+        free(path as *mut u8)
+        free(root as *mut u8)
+        result
+
+@end
+@end

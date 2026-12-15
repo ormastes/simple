@@ -1,0 +1,133 @@
+# Held-descriptor operations for a Linux AArch64 glibc file-view provider.
+# The caller owns the descriptor and keeps its registry lock through each
+# operation. These functions neither acquire a descriptor nor close one.
+# The provider link must select this module only for the verified libc ABI.
+@when(os="linux"):
+@when(arch="aarch64"):
+
+@unsafe(reason: "allocate aligned private storage for the glibc stat result", capabilities: [ffi, raw_ptr])
+extern fn calloc(count: u64, size: u64) -> *mut u8
+@unsafe(reason: "release this module's private stat allocation", capabilities: [ffi, raw_ptr])
+extern fn free(address: *mut u8)
+@unsafe(reason: "write the AArch64 glibc struct stat of the caller's held descriptor", capabilities: [ffi, raw_ptr])
+extern fn fstat(fd: i32, output: *mut u8) -> i32
+@unsafe(reason: "read bytes positionally into the caller's writable destination", capabilities: [ffi, raw_ptr])
+extern fn pread(fd: i32, output: *mut u8, size: u64, offset: i64) -> i64
+@unsafe(reason: "obtain the calling thread's glibc errno address", capabilities: [ffi, raw_ptr])
+extern fn __errno_location() -> i64
+@unsafe(reason: "load an exact byte from owned glibc errno storage", capabilities: [ffi, raw_ptr])
+extern fn spl_load_u8(address: i64, offset: i64) -> i64
+@unsafe(reason: "load an aligned word from the successful private stat result", capabilities: [ffi, raw_ptr])
+extern fn spl_load_i64(address: i64, offset: i64) -> i64
+@unsafe(reason: "store a word into the caller's aligned identity record", capabilities: [ffi, raw_ptr])
+extern fn spl_store_i64(address: i64, offset: i64, value: i64)
+
+# Subtraction avoids unsigned wrap and also enforces the signed off_t bound
+# when the maximum supported extent is supplied before fstat.
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_file_view_read_fits_v1(offset: u64, length: u64, extent: i64) -> bool:
+    if extent < 0 or offset > (extent as u64): return false
+    length <= (extent as u64) - offset
+
+# Zero means retry after EINTR. A positive value advances by that many bytes.
+# EOF before completion, other errors and an impossible count fail the read.
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_file_view_pread_step_v1(count: i64, error: i64, remaining: u64) -> i64:
+    if count == -1 and error == 4: return 0
+    if count <= 0 or (count as u64) > remaining: return -1
+    count
+
+fn core_file_view_writable_span_v1(address: i64, capacity: u64, length: u64) -> bool:
+    if length > capacity: return false
+    if length == 0: return true
+    address > 0 and core_file_view_read_fits_v1(address as u64, length, 9223372036854775807)
+
+@unsafe(reason: "read the successful private stat layout and accept a regular nonnegative-size descriptor", capabilities: [ffi, raw_ptr])
+fn core_file_view_regular_size_v1(fd: i32, storage: *mut u8) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        if fstat(fd, storage) != 0: return -1
+        val address = storage as i64
+        # The little-endian mode field starts at byte 16. st_size is at 48.
+        if (spl_load_i64(address, 16) & 61440) != 32768: return -1
+        val size = spl_load_i64(address, 48)
+        if size < 0: return -1
+        size
+
+# Writes the three exact signed-carrier words st_dev, st_ino, st_size on
+# success. On failure the caller's aligned identity record is unchanged.
+@unsafe(reason: "write held-fd identity into the caller's aligned 24-byte record", capabilities: [ffi, raw_ptr])
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_file_view_aarch64_glibc_identity_v1(fd: i32, record: i64, capacity: u64) -> bool:
+    if fd < 0 or (record & 7) != 0 or not core_file_view_writable_span_v1(record, capacity, 24u64):
+        return false
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val storage = calloc(1u64, 256u64)
+        val address = storage as i64
+        if address == 0: return false
+        val size = core_file_view_regular_size_v1(fd, storage)
+        if size >= 0:
+            spl_store_i64(record, 0, spl_load_i64(address, 0))
+            spl_store_i64(record, 8, spl_load_i64(address, 8))
+            spl_store_i64(record, 16, size)
+        free(storage)
+        size >= 0
+
+@always_inline
+@unsafe(reason: "snapshot errno immediately after a failed pread on this thread", capabilities: [ffi, raw_ptr])
+fn core_file_view_pread_errno_v1() -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val address = __errno_location()
+        spl_load_u8(address, 0) | (spl_load_u8(address, 1) << 8) |
+            (spl_load_u8(address, 2) << 16) | (spl_load_u8(address, 3) << 24)
+
+# The caller retains the regular descriptor and has checked the requested
+# range against its size. An incomplete prefix must be discarded on failure.
+@unsafe(reason: "perform checked exact pread through the caller's held descriptor into its private buffer", capabilities: [ffi, raw_ptr])
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_file_view_aarch64_glibc_pread_window_v1(fd: i32, buffer: i64, capacity: u64, offset: u64, length: u64) -> bool:
+    if fd < 0 or not core_file_view_writable_span_v1(buffer, capacity, length) or
+            not core_file_view_read_fits_v1(offset, length, 9223372036854775807):
+        return false
+    unsafe(capabilities: [ffi, raw_ptr]):
+        var done: u64 = 0u64
+        while done < length:
+            val remaining = length - done
+            val destination = (buffer + (done as i64)) as *mut u8
+            val count = pread(fd, destination, remaining, (offset + done) as i64)
+            val error = if count < 0: core_file_view_pread_errno_v1() else: 0
+            val step = core_file_view_pread_step_v1(count, error, remaining)
+            if step < 0: return false
+            done = done + (step as u64)
+        true
+
+@unsafe(reason: "query size on the caller's retained descriptor using private glibc stat storage", capabilities: [ffi, raw_ptr])
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_file_view_aarch64_glibc_size_v1(fd: i32) -> i64:
+    if fd < 0: return -1
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val storage = calloc(1u64, 256u64)
+        if (storage as i64) == 0: return -1
+        val size = core_file_view_regular_size_v1(fd, storage)
+        free(storage)
+        return size
+
+@unsafe(reason: "validate a held file range and complete it into a private buffer", capabilities: [ffi, raw_ptr])
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_file_view_aarch64_glibc_pread_exact_v1(fd: i32, buffer: i64, capacity: u64, offset: u64, length: u64) -> bool:
+    if fd < 0 or not core_file_view_writable_span_v1(buffer, capacity, length) or
+            not core_file_view_read_fits_v1(offset, length, 9223372036854775807):
+        return false
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val size = core_file_view_aarch64_glibc_size_v1(fd)
+        if not core_file_view_read_fits_v1(offset, length, size):
+            return false
+        core_file_view_aarch64_glibc_pread_window_v1(fd, buffer, capacity, offset, length)
+
+@end
+@end

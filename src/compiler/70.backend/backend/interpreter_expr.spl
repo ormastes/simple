@@ -49,6 +49,12 @@ impl InterpreterBackendImpl:
     fn interp_lookup_checked(name: text, symbol: SymbolId, allow_fn_fallback: bool, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
         val hit = ctx.env.lookup(name)
         if hit.?:
+            # Entry globals use physical names. A renamed function symbol can
+            # originate in a different module than the global at that name.
+            if allow_fn_fallback and ctx.has_fn_owner:
+                if val owner = self.alias_target_module(name, symbol.id, ctx):
+                    val bound = FunctionValue(symbol: symbol, name: name, owner: Some(owner))
+                    return Ok(Value.Function(bound))
             if ctx.strict_mem and ctx.env.is_uninit(name):
                 return Err(BackendError.runtime_error("strict-mem: read of uninitialized variable '{name}'", Some(span)))
             if allow_fn_fallback and interp_trace_enabled():
@@ -386,6 +392,15 @@ impl InterpreterBackendImpl:
                             itrace("[EE] Call builtin fast-path name={cname_t}")
                         val special_code = lookup_builtin_or_special_code(cname_t)
                         if special_code != 0:
+                            val imported = self.alias_target_module(cname_t, cs_sym.id, ctx)
+                            val owner = imported ?? ctx.module
+                            if val target = self.linked_runtime_alias(cname_t, owner, ctx):
+                                # A local name alone cannot distinguish a declaration from a shadow.
+                                if imported.is_some() or (cs_sym.is_valid() and target.symbol.id == cs_sym.id):
+                                    val target_ctx = if imported.is_some(): self.module_context(owner, ctx) else: ctx
+                                    val depth = self.copyout_begin(ctx)
+                                    val result = self.dispatch_hir_call(target, arg_values, target_ctx)
+                                    return self.copyout_finish(result, false, call_callee_t, cp_args, depth, ctx, expr.span)
                             if special_code == 17:
                                 return self.call_spec_catch_panic(arg_values, ctx, expr.span)
                             elif special_code <= 16:

@@ -8,7 +8,7 @@
 
 use compiler.hir.hir.*
 use compiler.hir.hir_enum_discriminant_v1.{enum_semantic_checked_discriminant_v1}
-use compiler.hir.hir_types.{HirSymbol, HirModule, SymbolId, HirTypeKind}
+use compiler.hir.hir_types.{HirSymbol, HirModule, SymbolId, SymbolKind, HirTypeKind}
 use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
 use compiler.common.diagnostics.span.{Span}
 use compiler.backend.backend_types.*
@@ -464,21 +464,6 @@ fn interp_scope_binding_owner(m: HirModule, name: text) -> text:
         return sym.defining_module ?? ""
     ""
 
-fn interp_alias_is_sole_binding(name: text, owner: HirModule, m: HirModule) -> bool:
-    """True when no other import binding in `m`'s module scope is a symbol
-    named `name` defined outside `owner`, and `m` declares no function of
-    that name (one scan, run on the first alias call only)."""
-    val owner_name = hir_symbol_owner_module(owner.name)
-    for sid_ in m.symbols.root_scope_symbols.values():
-        val sid: i64 = sid_
-        if val sym_ = m.symbols.get_symbol_raw(sid):
-            val sym: HirSymbol = sym_
-            if sym.name == name:
-                val def_raw = sym.defining_module ?? ""
-                if def_raw == "" or hir_symbol_owner_module(def_raw) != owner_name:
-                    return false
-    true
-
 fn interp_cache_scope_owner(cache: ModuleByNameMap, name: text, owner: HirModule):
     """Record `owner` in a module's shared `scope_owner` Dict."""
     cache[name] = owner
@@ -669,7 +654,7 @@ impl InterpreterBackendImpl:
             return None
         if val sym_ = ctx.module.symbols.get_symbol_raw(sid):
             val sym: HirSymbol = sym_
-            if sym.name != name:
+            if sym.name != name or sym.kind != SymbolKind.Function:
                 return None
             val owner_raw = sym.defining_module ?? ""
             if owner_raw == "":
@@ -682,33 +667,15 @@ impl InterpreterBackendImpl:
         None
 
     fn function_value_owner(name: text, sid: i64, ctx: EvalContext) -> HirModule?:
-        """Module a function value named `name` (call-site symbol `sid`) in
-        `ctx` belongs to: the calling module for its own function, else the
-        module its scope binds the name to, else the module its SymbolId says
-        an import alias reaches. None leaves resolution to where the value is
-        invoked."""
-        val own_opt: HirFunction? = ctx.fn_by_name.get(name)
-        if own_opt.is_some():
-            val own_fn: HirFunction = own_opt.unwrap()
-            if own_fn.symbol.id == sid:
-                return Some(ctx.module)
-            if val aliased_own = self.alias_target_module(name, sid, ctx):
-                return Some(aliased_own)
+        """Use the call-site function symbol before resolving its physical name.
+        A plain import and a renamed import can have the same physical name."""
+        if val aliased = self.alias_target_module(name, sid, ctx):
+            return Some(aliased)
+        if ctx.fn_by_name.has(name):
             return Some(ctx.module)
-        if not ctx.has_fn_owner:
-            return None
-        if val scoped = self.scoped_owner_module(name, ctx):
-            return Some(scoped)
-        val aliased = self.alias_target_module(name, sid, ctx)
-        if val aliased_mod = aliased:
-            # An alias of `name` is the only binding for it in this module's
-            # scope: later calls skip the SymbolId walk through the
-            # `scope_owner` cache. Two aliases of one physical name from
-            # different modules stay on the SymbolId path.
-            if interp_alias_is_sole_binding(name, aliased_mod, ctx.module):
-                interp_cache_scope_owner(ctx.scope_owner, name, aliased_mod)
-                ctx.env.cache_scope_binding(ctx.module.name, name, Some(aliased_mod), false)
-        aliased
+        if ctx.has_fn_owner:
+            return self.scoped_owner_module(name, ctx)
+        None
 
     fn scoped_type_owner_module(name: text, ctx: EvalContext) -> HirModule?:
         """`scoped_owner_module` for a struct or class name: the loaded module
@@ -850,6 +817,13 @@ impl InterpreterBackendImpl:
             return Some(Ok(Value.Int(0)))
         None
 
+    fn linked_runtime_alias(name: text, owner: HirModule, ctx: EvalContext) -> HirFunction?:
+        val index = self.ensure_module_index(owner, ctx)
+        if val target = index.fn_by_name.get(name):
+            if target.is_extern and target.extern_link_name != "" and target.extern_link_name != name:
+                return Some(target)
+        None
+
     fn call_function(fn_value: Value, args: [Value], ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
         val tracing = interp_trace_enabled()
         if tracing:
@@ -867,6 +841,9 @@ impl InterpreterBackendImpl:
                 # Check for builtin functions first (single lookup)
                 val bcode = lookup_builtin_or_special_code(f_t.name)
                 if bcode != 0:
+                    if val owner = f_t.owner:
+                        if val target = self.linked_runtime_alias(f_t.name, owner, ctx):
+                            return self.dispatch_hir_call(target, args, self.module_context(owner, ctx))
                     if bcode == 17:
                         return self.call_spec_catch_panic(args, ctx, span)
                     if bcode <= 16:

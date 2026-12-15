@@ -9,27 +9,72 @@ llvm="$root/src/compiler_rust/compiler/src/codegen/llvm/functions/calls.rs"
 llvm_attrs="$root/src/compiler_rust/compiler/src/codegen/llvm/backend_core.rs"
 selfhost_inline="$root/src/compiler/60.mir_opt/mir_opt/_Inline/policy.spl"
 
-raw_symbols="malloc calloc realloc free memcpy spl_load_i64 spl_store_i64 spl_load_u8 spl_store_u8 array_ptr array_items array_len_value array_cap array_flags array_is_valid set_array_items set_array_len set_array_cap normalize_index register_array unregister_array rt_array_new rt_array_push"
-
-for raw in $raw_symbols; do
-    if [ "$(grep -Ec "(^|[^A-Za-z0-9_])${raw}\\(" "$module")" -ne 2 ]; then
-        echo "simple-core array op escaped its mandatory-inline owner: $raw" >&2
-        exit 1
-    fi
-done
+# Check the raw extern set and each actual call site. Counts alone can pass
+# if an inline wrapper is removed and replaced by an unguarded direct call.
+required_symbols="malloc calloc realloc free memcpy spl_load_i64 spl_store_i64 spl_load_u8 spl_store_u8 array_ptr array_items array_len_value array_cap array_flags array_is_valid set_array_items set_array_len set_array_cap normalize_index register_array array_claim_registered_v1 rt_array_new rt_array_push rt_byte_array_new rt_simple_core_transient_note"
+awk -v required="$required_symbols" '
+    FNR == NR {
+        if ($0 ~ /^extern fn [[:alnum:]_]+\(/) {
+            name=$0
+            sub(/^extern fn /, "", name)
+            sub(/\(.*/, "", name)
+            if (name != "numeric_index" && name != "rt_typed_f64_store_type_trap")
+                declared[name]++
+        }
+        next
+    }
+    /^@always_inline$/ { pending_inline=1; next }
+    /^extern fn / { next }
+    /^[^[:space:]@#]/ {
+        inline=pending_inline && $0 ~ /^fn _sffi_core_array_ops_[[:alnum:]_]+\(/
+        pending_inline=0
+        guarded=0
+    }
+    /^    unsafe\(capabilities: \[ffi, raw_ptr\]\):[[:space:]]*$/ { guarded=1; next }
+    /^    [^[:space:]]/ { guarded=0 }
+    {
+        line=$0
+        sub(/#.*/, "", line)
+        for (name in declared) {
+            expr="(^|[^[:alnum:]_])" name "\\("
+            rest=line
+            while (match(rest, expr)) {
+                actual[name]++
+                if (!inline || !guarded || line !~ /^        /)
+                    invalid[name]=1
+                rest=substr(rest, RSTART+RLENGTH)
+            }
+        }
+    }
+    END {
+        required_count=split(required, names, " ")
+        for (i=1; i<=required_count; i++) {
+            if (declared[names[i]] != 1) {
+                print "simple-core array op missing raw declaration: " names[i] > "/dev/stderr"
+                failed=1
+            }
+        }
+        for (name in declared) {
+            count++
+            if (declared[name] != 1 || actual[name] != 1 || invalid[name]) {
+                print "simple-core array op escaped its mandatory-inline owner: " name > "/dev/stderr"
+                failed=1
+            }
+        }
+        if (!count || failed) exit 1
+    }
+' "$module" "$module"
 
 [ "$(grep -Ec '(^|[^A-Za-z0-9_])numeric_index\(' "$module")" -eq 1 ]
-[ "$(grep -c '^@always_inline$' "$module")" -eq 23 ]
-[ "$(grep -c 'unsafe(capabilities: \[ffi, raw_ptr\]):' "$module")" -eq 23 ]
 
 for intrinsic in spl_load_i64 spl_store_i64 spl_load_u8 spl_store_u8; do
     grep -q "\"$intrinsic\"" "$cranelift"
     grep -q "\"$intrinsic\"" "$llvm"
 done
-for helper in array_ptr array_items array_len_value array_cap array_flags array_is_valid set_array_items set_array_len set_array_cap register_array unregister_array; do
+for helper in array_ptr array_items array_len_value array_cap array_flags array_is_valid set_array_items set_array_len set_array_cap register_array array_claim_registered_v1; do
     grep -Eq "^(pub )?fn ${helper}\\(" "$provider"
 done
 grep -q 'attr == "inline" || attr == "always_inline"' "$llvm_attrs"
 grep -q 'func.name.contains("@always_inline")' "$selfhost_inline"
 
-echo "simple-core array-ops authority audit: PASS (23 used raw operations have mandatory-inline minimal owners; intrinsic and archive providers pinned)"
+echo "simple-core array-ops authority audit: PASS (raw calls have guarded mandatory-inline owners; intrinsic and archive providers pinned)"

@@ -1,0 +1,105 @@
+# @req REQ-SSPEC-COMPILER
+use std.spec
+use compiler.common.config.Logger
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+
+struct FilterShape:
+    reads: i64 = 0
+    unboxes: i64 = 0
+    pushes_saved_word: bool = false
+    direct: i64 = 0
+    raw: i64 = 0
+    captured: i64 = 0
+    loop_allocations: i64 = 0
+
+fn filter_f64_predicate_signature(sig: MirSignature, parameters: i64) -> bool:
+    if sig.params.len() != parameters or sig.return_type.kind != MirTypeKind.Bool:
+        return false
+    val element: MirType = sig.params[parameters - 1]
+    if element.kind != MirTypeKind.F64:
+        return false
+    if parameters == 2:
+        val environment: MirType = sig.params[0]
+        return environment.kind == MirTypeKind.I64
+    true
+
+fn filter_shape(function: MirFunction) -> FilterShape:
+    var shape = FilterShape()
+    var original = -1
+    for block in function.blocks:
+        val label = block.label ?? ""
+        for instruction in block.instructions:
+            match instruction.kind:
+                case MirInstKind.Call(dest, target, operands):
+                    match target.kind:
+                        case MirOperandKind.Const(MirConstValue.Str(symbol), target_type):
+                            if symbol == "rt_array_get" or symbol == "rt_typed_f64_at":
+                                shape.reads = shape.reads + 1
+                                if label == "filter_body" and symbol == "rt_array_get":
+                                    if val slot = dest:
+                                        original = slot.id
+                            elif label == "filter_body" and symbol == "rt_value_as_float" and operands.len() == 1:
+                                match operands[0].kind:
+                                    case MirOperandKind.Copy(slot):
+                                        if slot.id == original: shape.unboxes = shape.unboxes + 1
+                                    case _: ()
+                            elif label == "filter_push" and symbol == "rt_array_push" and operands.len() == 2:
+                                match operands[1].kind:
+                                    case MirOperandKind.Copy(slot): shape.pushes_saved_word = slot.id == original
+                                    case _: ()
+                            elif label == "filter_body":
+                                match target_type.kind:
+                                    case MirTypeKind.FuncPtr(signature):
+                                        if filter_f64_predicate_signature(signature, 1): shape.direct = shape.direct + 1
+                                    case _: ()
+                        case _: ()
+                case MirInstKind.CallIndirect(_, _, _, signature):
+                    if filter_f64_predicate_signature(signature, 1): shape.raw = shape.raw + 1
+                    if filter_f64_predicate_signature(signature, 2): shape.captured = shape.captured + 1
+                case MirInstKind.Alloc(_, _):
+                    if label == "filter_body": shape.loop_allocations = shape.loop_allocations + 1
+                case _: ()
+    shape
+
+describe "typed f64 filter predicate lowering":
+    it "passes doubles to literal, captured and helper predicates and pushes the saved tagged word":
+        val source = "fn literal(xs: [f64]) -> [f64]:\n    xs.filter(\\x: x > 1.0)\n\n" +
+            "fn captured(xs: [f64], limit: i64) -> [f64]:\n    xs.filter(\\x: x > limit.to_f64())\n\n" +
+            "fn helper(xs: [f64], predicate: fn(f64) -> bool) -> [f64]:\n    xs.filter(predicate)\n"
+        val file = "testdata/array_filter_f64_callback.spl"
+        val parsed = parse_full_frontend(source, file, "array_filter_f64_callback", Logger(level: 0))
+        var hir_lowering = HirLowering.with_filename(file)
+        val hir = hir_lowering.lower_module(parsed)
+        var lowering = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+        val mir = lowering.lower_module(hir)
+        expect(hir_lowering.errors.len()).to_equal(0)
+        var fatal = 0
+        for error in lowering.errors:
+            if error.fatal: fatal = fatal + 1
+        expect(fatal).to_equal(0)
+        var counted = 0
+        for function in mir.functions.values():
+            val name = function.name
+            val literal = name == "literal" or name.ends_with(".literal")
+            val captured = name == "captured" or name.ends_with(".captured")
+            val helper = name == "helper" or name.ends_with(".helper")
+            if literal or captured or helper:
+                val shape = filter_shape(function)
+                expect(shape.reads).to_equal(1)
+                expect(shape.unboxes).to_equal(1)
+                expect(shape.pushes_saved_word).to_equal(true)
+                expect(shape.loop_allocations).to_equal(0)
+                if literal:
+                    expect(shape.direct).to_equal(1)
+                elif captured:
+                    expect(shape.captured).to_equal(1)
+                else:
+                    expect(shape.raw).to_equal(1)
+                    expect(shape.captured).to_equal(1)
+                counted = counted + 1
+        expect(counted).to_equal(3)

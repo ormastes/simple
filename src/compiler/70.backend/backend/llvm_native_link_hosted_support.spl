@@ -298,11 +298,19 @@ pub fn compile_entry_point_c(user_objects: [text], pid: i64, verbose: bool, opt_
         case Err(message): Err(message)
 
 # @allow(primitive_api) cache-contract predicate/scalar: bool validity verdicts and i64 epochs/limits/pids match the sibling v1 cache API surface
-pub fn compile_entry_point_c_with_receipt_v2(user_objects: [text], pid: i64, verbose: bool, opt_level: i64, compiler: text = "", target_triple: text = "", xray_thread_context_v1: bool = false, xray_startup_consumer_v1: bool = false, extra_init_symbols: [text] = [], startup_extensions: HostedStartupExtensionPolicy = HostedStartupExtensionPolicy.Enabled, hosted_policy_target: text = "", standalone_simple_core: bool = false) -> Result<NativeEntryObjectV2, text>:
+pub fn compile_entry_point_c_with_receipt_v2(user_objects: [text], pid: i64, verbose: bool, opt_level: i64, compiler: text = "", target_triple: text = "", xray_thread_context_v1: bool = false, xray_startup_consumer_v1: bool = false, extra_init_symbols: [text] = [], startup_extensions: HostedStartupExtensionPolicy = HostedStartupExtensionPolicy.Enabled, hosted_policy_target: text = "", standalone_simple_core: bool = false, pure_linux_aarch64_ownership_v1: bool = false) -> Result<NativeEntryObjectV2, text>:
     """Compile entry point as C source (no llc needed)."""
     val policy_error = startup_extensions.admission_error(hosted_policy_target)
     if policy_error != "":
         return Err(policy_error)
+    # The Stage4 orchestrator supplies this flag only for its pure provider
+    # projection. Ordinary standalone archives keep the existing entry ABI.
+    if pure_linux_aarch64_ownership_v1 and (not standalone_simple_core or
+            hosted_policy_target != "aarch64-unknown-linux-gnu" or target_triple != "" or
+            not hosted_c_target_matches_host(hosted_policy_target, host_os(), host_arch()) or
+            startup_extensions != HostedStartupExtensionPolicy.Enabled or
+            xray_thread_context_v1 or xray_startup_consumer_v1):
+        return Err("pure Stage4 ownership requires the native Linux AArch64 simple-core entry")
     if startup_extensions == HostedStartupExtensionPolicy.Disabled and (target_triple != "" or
             not hosted_c_target_matches_host(hosted_policy_target, host_os(), host_arch()) or
             xray_thread_context_v1 or xray_startup_consumer_v1):
@@ -334,7 +342,7 @@ pub fn compile_entry_point_c_with_receipt_v2(user_objects: [text], pid: i64, ver
     # Trace readiness requires successful symbol discovery, including a valid
     # empty result; tool failures must not masquerade as no initializers.
     val strict_extensions = startup_extensions == HostedStartupExtensionPolicy.Disabled
-    val startup_discovery_complete = strict_extensions or xray_thread_context_v1 or native_tool_strict_requested_v1()
+    val startup_discovery_complete = strict_extensions or xray_thread_context_v1 or pure_linux_aarch64_ownership_v1 or native_tool_strict_requested_v1()
     val discovered_init_names = if strict_extensions:
         strict_windows_startup_initializers(user_objects)?
     elif startup_discovery_complete:
@@ -358,7 +366,17 @@ pub fn compile_entry_point_c_with_receipt_v2(user_objects: [text], pid: i64, ver
         if not init_seen.contains_key(disc_init):
             init_seen[disc_init] = true
             init_names.push(disc_init)
-    var c_parts: [text] = ["extern void spl_init_args(int argc, char** argv);\n"]
+    var c_parts: [text] = []
+    if pure_linux_aarch64_ownership_v1:
+        # Pure LLVM lowers bool to i1. Use C _Bool for both strong hooks
+        # and the pure runtime's word ABI for argv and lifecycle calls.
+        c_parts.push("#if !defined(__linux__) || !defined(__aarch64__) || !defined(__ELF__) || !defined(__LP64__)\n#error pure Stage4 entry requires Linux AArch64 LP64\n#endif\n")
+        c_parts.push("#include <stdint.h>\nextern void spl_init_args(int64_t, int64_t);\n")
+        c_parts.push("extern _Bool rt_simple_core_linux_aarch64_ownership_start_v1(void);\n")
+        c_parts.push("extern _Bool rt_simple_core_linux_aarch64_ownership_drain_v1(void);\n")
+        c_parts.push("extern int64_t __simple_runtime_init(void);\nextern int64_t __simple_runtime_shutdown(void);\n")
+    else:
+        c_parts.push("extern void spl_init_args(int argc, char** argv);\n")
     if startup_extensions == HostedStartupExtensionPolicy.Disabled:
         c_parts.push("extern int __simple_check_disabled_startup_extensions_v1(int, char**);\n")
     else:
@@ -381,7 +399,8 @@ pub fn compile_entry_point_c_with_receipt_v2(user_objects: [text], pid: i64, ver
         c_parts.push("#else\n")
         c_parts.push("extern int __simple_startup_before_main(int argc, char** argv) __attribute__((weak));\n")
         c_parts.push("#endif\n")
-    c_parts.push("extern void __simple_runtime_init(void);\n")
+    if not pure_linux_aarch64_ownership_v1:
+        c_parts.push("extern void __simple_runtime_init(void);\n")
     if xray_thread_context_v1:
         c_parts.push("extern void simple_xray_resident_runtime_ready_v1(void);\n")
         c_parts.push("extern void simple_xray_startup_window_seal_v1(void);\n")
@@ -393,7 +412,8 @@ pub fn compile_entry_point_c_with_receipt_v2(user_objects: [text], pid: i64, ver
         c_parts.push("extern int64_t simple_xray_startup_no_owned_threads_begin_v1(void);\n")
         c_parts.push("extern int64_t simple_xray_startup_no_owned_threads_end_v1(void);\n")
     c_parts.push("extern long long __simple_main(void);\n")
-    c_parts.push("extern void __simple_runtime_shutdown(void);\n")
+    if not pure_linux_aarch64_ownership_v1:
+        c_parts.push("extern void __simple_runtime_shutdown(void);\n")
     for name in init_names:
         c_parts.push("extern void {name}(void);\n")
     if standalone_simple_core:
@@ -402,8 +422,9 @@ pub fn compile_entry_point_c_with_receipt_v2(user_objects: [text], pid: i64, ver
         # runs this refusal before ordinary ELF constructors.
         c_parts.push("#include <string.h>\n#if defined(_WIN32)\n#include <process.h>\n#else\n#include <unistd.h>\n#endif\n")
         c_parts.push("static void simple_core_refuse_renderer(int argc, char** argv, char** envp) { (void)envp; if (argc > 0 && argv && argv[0] && strcmp(argv[0], \"simple-browser-renderer\") == 0) _exit(126); }\n")
-        c_parts.push("#if defined(__linux__) && defined(__ELF__)\n")
-        c_parts.push("__attribute__((used, section(\".preinit_array\"))) static void (*const simple_core_renderer_preinit)(int, char**, char**) = simple_core_refuse_renderer;\n#endif\n")
+        if not pure_linux_aarch64_ownership_v1:
+            c_parts.push("#if defined(__linux__) && defined(__ELF__)\n")
+            c_parts.push("__attribute__((used, section(\".preinit_array\"))) static void (*const simple_core_renderer_preinit)(int, char**, char**) = simple_core_refuse_renderer;\n#endif\n")
     c_parts.push("int main(int argc, char** argv) {\n")
     # The renderer worker's jail must be entered before any runtime init,
     # matching the .preinit_array ordering on lanes that keep constructors.
@@ -420,8 +441,18 @@ pub fn compile_entry_point_c_with_receipt_v2(user_objects: [text], pid: i64, ver
         c_parts.push("#if !defined(_WIN32)\n")
         c_parts.push("    { extern char** environ; extern void rt_browser_renderer_preinit_enter(int, char**, char**); rt_browser_renderer_preinit_enter(argc, argv, environ); }\n")
         c_parts.push("#endif\n")
-    c_parts.push("    spl_init_args(argc, argv);\n")
-    if startup_extensions == HostedStartupExtensionPolicy.Disabled:
+    if pure_linux_aarch64_ownership_v1:
+        # Stage4 forbids constructor sections. Renderer refusal above is
+        # the only pre-start action and never enters the Simple runtime.
+        c_parts.push("    if (!rt_simple_core_linux_aarch64_ownership_start_v1()) _exit(125);\n")
+        c_parts.push("    spl_init_args((int64_t)argc, (int64_t)(intptr_t)argv);\n")
+    else:
+        c_parts.push("    spl_init_args(argc, argv);\n")
+    if pure_linux_aarch64_ownership_v1:
+        c_parts.push("    if (__simple_startup_before_main && __simple_startup_before_main(argc, argv) != 0) {\n")
+        c_parts.push("        if (!rt_simple_core_linux_aarch64_ownership_drain_v1()) _exit(125);\n")
+        c_parts.push("        return 125;\n    }\n")
+    elif startup_extensions == HostedStartupExtensionPolicy.Disabled:
         c_parts.push("    if (__simple_check_disabled_startup_extensions_v1(argc, argv)) return 125;\n")
     else:
         c_parts.push("#if defined(__ELF__)\n")
@@ -456,6 +487,10 @@ pub fn compile_entry_point_c_with_receipt_v2(user_objects: [text], pid: i64, ver
     if xray_thread_context_v1:
         c_parts.push("    simple_xray_startup_window_seal_v1();\n")
     c_parts.push("    long long result = __simple_main();\n")
+    if pure_linux_aarch64_ownership_v1:
+        # The program joins its workers before returning. Never tear down
+        # shared runtime state after a refused ownership drain.
+        c_parts.push("    if (!rt_simple_core_linux_aarch64_ownership_drain_v1()) _exit(125);\n")
     c_parts.push("    __simple_runtime_shutdown();\n")
     c_parts.push("    return (int)result;\n")
     c_parts.push("}\n")
@@ -464,7 +499,7 @@ pub fn compile_entry_point_c_with_receipt_v2(user_objects: [text], pid: i64, ver
     val use_msvc = _is_msvc_cc(cc)
     val expected_source_digest = if startup_discovery_complete: sha256_text(c_source) else: ""
     val rt_cache_disabled = (env_get("SIMPLE_RT_OBJ_CACHE") ?? "") == "0"
-    val cacheable_entry = (not xray_thread_context_v1 and
+    val cacheable_entry = (not pure_linux_aarch64_ownership_v1 and not xray_thread_context_v1 and
         not xray_startup_consumer_v1 and not native_tool_strict_requested_v1() and
         not rt_cache_disabled)
     var entry_cache_dir = ""
@@ -548,6 +583,9 @@ pub fn compile_entry_point_c_with_receipt_v2(user_objects: [text], pid: i64, ver
     val startup = native_initializer_startup_observe_v2(startup_discovery_complete,
         entry_source_written, expected_source_digest, written_source_digest ?? "",
         compiled_source_digest ?? "", object_digest, init_names)
+    if pure_linux_aarch64_ownership_v1 and startup.is_none():
+        val _clean_entry = cleanup_entry_object_v1(entry_o)
+        return Err("pure Stage4 entry source or object receipt is incomplete")
     Ok(NativeEntryObjectV2(object_path: entry_o, startup: startup))
 
 @allow(primitive_api)  # matches remove_file_if_exists(path: text) -> bool cleanup helper contract

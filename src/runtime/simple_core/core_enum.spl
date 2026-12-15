@@ -12,11 +12,8 @@ extern fn spl_load_u8(ptr: i64, offset: i64) -> i64
 extern fn spl_store_i64(ptr: i64, offset: i64, value: i64)
 @unsafe(reason: "raw pointer byte store ABI; contract: caller establishes bounds", capabilities: [ffi, raw_ptr])
 extern fn spl_store_u8(ptr: i64, offset: i64, value: i64)
-@unsafe(reason: "raw transient-tracking runtime note ABI; contract: 0 means the operation failed", capabilities: [ffi, raw_ptr])
+@unsafe(reason: "note the initialized enum with the transient owner; negative means registration failed", capabilities: [ffi, raw_ptr])
 extern fn rt_simple_core_transient_note(ptr: i64, kind: i64) -> i64
-extern fn rt_atomic_int_new(initial: i64) -> i64
-extern fn rt_atomic_int_load(handle: i64) -> i64
-extern fn rt_atomic_int_compare_exchange(handle: i64, current: i64, new_value: i64) -> i8
 
 @always_inline
 fn _sffi_core_enum_calloc(count: i64, size: i64) -> i64:
@@ -57,6 +54,148 @@ fn _sffi_core_enum_store_u8(ptr: i64, offset: i64, value: i64):
 # with a hash set only if profiles show enum validation on a hot path.
 var enum_registry_head: i64 = 0
 
+# Byte 12 lies between the 32-bit discriminant at 8 and the payload at 16.
+# 1 means unscoped and releasable at last use. 2 means scope-owned until a
+# successful promotion. Zeroed singletons and pre-startup boxes stay zero.
+val ENUM_FRESH_BYTE = 12
+val ENUM_SCOPE_OWNED = 2
+
+# Slot zero protects only the enum lists and header reads. The allocation
+# and transient owners can take the same slot, so enter them only unlocked.
+@when(os="linux"):
+@when(arch="aarch64"):
+@unsafe(reason: "read immutable metadata startup state", capabilities: [ffi])
+extern fn core_runtime_metadata_lock_ready_v1() -> bool
+@unsafe(reason: "enter the shared metadata slot for enum registry access", capabilities: [ffi])
+extern fn core_runtime_metadata_lock_v1(slot: i64) -> bool
+@unsafe(reason: "leave the shared metadata slot on its owning thread", capabilities: [ffi])
+extern fn core_runtime_metadata_unlock_v1(slot: i64) -> bool
+@unsafe(reason: "read generation readiness after allocation owner startup", capabilities: [ffi])
+extern fn core_runtime_allocation_generation_ready_v1() -> bool
+@unsafe(reason: "register a freshly allocated enum before publishing it", capabilities: [ffi, raw_ptr])
+extern fn core_runtime_allocation_generation_register_v1(address: i64) -> i64
+@unsafe(reason: "capture the live incarnation before testing enum ownership", capabilities: [ffi, raw_ptr])
+extern fn core_runtime_allocation_generation_live_v1(address: i64) -> i64
+@unsafe(reason: "check the exact live allocation under the enum registry lock", capabilities: [ffi, raw_ptr])
+extern fn core_runtime_allocation_generation_matches_locked_v1(address: i64, expected: i64) -> bool
+@unsafe(reason: "claim the exact positive generation before removing a live enum", capabilities: [ffi, raw_ptr])
+extern fn core_runtime_allocation_generation_claim_v1(address: i64, expected: i64) -> i64
+@unsafe(reason: "restore a claim if the enum was not unlinked", capabilities: [ffi, raw_ptr])
+extern fn core_runtime_allocation_generation_cancel_v1(address: i64, claimed: i64) -> bool
+@unsafe(reason: "retire only the generation of the physically released enum", capabilities: [ffi, raw_ptr])
+extern fn core_runtime_allocation_generation_finish_v1(address: i64, claimed: i64) -> bool
+@unsafe(reason: "stop if a shared registry or claim cannot be settled", capabilities: [ffi])
+extern fn _exit(code: i32)
+
+fn enum_registry_lock():
+    unsafe(capabilities: [ffi]):
+        if core_runtime_metadata_lock_ready_v1() and not core_runtime_metadata_lock_v1(0):
+            _exit(127)
+
+fn enum_registry_unlock():
+    unsafe(capabilities: [ffi]):
+        if core_runtime_metadata_lock_ready_v1() and not core_runtime_metadata_unlock_v1(0):
+            _exit(127)
+
+fn enum_generation_active() -> bool:
+    unsafe(capabilities: [ffi]):
+        core_runtime_allocation_generation_ready_v1()
+
+fn enum_generation_register(ptr: i64) -> i64:
+    if not enum_generation_active(): return 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val generation = core_runtime_allocation_generation_register_v1(ptr)
+        if generation > 0: generation else: -1
+
+# reason: a scope ledger presents the raw enum address and the generation it observed
+@allow(primitive_api)
+pub fn rt_simple_core_enum_free_generation_v1(ptr: i64, generation: i64) -> i8:
+    if generation <= 0 or ptr < 4096 or (ptr & 7) != 0 or not enum_generation_active(): return 0
+    # A misrouted claim must not compete with another kind's real owner.
+    if enum_is_valid(ptr | 1) != 1: return 0
+    enum_claim_and_free(ptr, generation)
+
+fn enum_claim_and_free(ptr: i64, generation: i64) -> i8:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        if core_runtime_allocation_generation_claim_v1(ptr, generation) != generation: return 0
+        if not enum_unlink_payload(ptr):
+            if not core_runtime_allocation_generation_cancel_v1(ptr, generation): _exit(127)
+            return 0
+        _sffi_core_enum_free(ptr)
+        # Reuse can replace the claimed row between free and completion.
+        core_runtime_allocation_generation_finish_v1(ptr, generation)
+    1
+
+# Called only by the transient owner after its successful graph commit.
+# The generation table and enum registry share slot zero. Do not release
+# the lock between proving the identity and changing the ownership byte.
+@unsafe(reason: "the caller has cleared ownership for this exact promoted allocation", capabilities: [ffi, raw_ptr])
+pub fn core_enum_publish_promoted_v1(ptr: i64, generation: i64):
+    if generation <= 0 or not enum_generation_active(): return
+    enum_registry_lock()
+    unsafe(capabilities: [ffi, raw_ptr]):
+        if core_runtime_allocation_generation_matches_locked_v1(ptr, generation):
+            if enum_ptr_locked(ptr | 1) == ptr:
+                if _sffi_core_enum_load_u8(ptr, ENUM_FRESH_BYTE) == ENUM_SCOPE_OWNED:
+                    _sffi_core_enum_store_u8(ptr, ENUM_FRESH_BYTE, 1)
+    enum_registry_unlock()
+
+# Compiler-proven last use of the wrapper only. A tagged address alone
+# cannot name an incarnation after reuse, so stale callers are invalid.
+# Snapshot before the locked family check and claim only that generation.
+# Both generation operations take slot zero internally.
+pub fn rt_enum_release_fresh(value: i64) -> i64:
+    if value < 4096 or (value & 7) != 1 or not enum_generation_active(): return 0
+    val ptr = value & -8
+    val generation = unsafe(capabilities: [ffi, raw_ptr]): core_runtime_allocation_generation_live_v1(ptr)
+    if generation <= 0: return 0
+    enum_registry_lock()
+    var eligible = false
+    if enum_ptr_locked(value) == ptr:
+        eligible = _sffi_core_enum_load_u8(ptr, ENUM_FRESH_BYTE) == 1
+    enum_registry_unlock()
+    if not eligible: return 0
+    if enum_claim_and_free(ptr, generation) == 1: return 1
+    return 0
+
+# Failed tracking precedes registry publication. No reader can acquire
+# ownership through the enum registry while we retire this allocation.
+fn enum_abort_publication(ptr: i64, generation: i64):
+    unsafe(capabilities: [ffi, raw_ptr]):
+        if generation > 0:
+            if core_runtime_allocation_generation_claim_v1(ptr, generation) != generation: _exit(127)
+        _sffi_core_enum_free(ptr)
+        if generation > 0:
+            val _ = core_runtime_allocation_generation_finish_v1(ptr, generation)
+@else:
+pub fn rt_enum_release_fresh(value: i64) -> i64:
+    0
+fn enum_registry_lock():
+    return
+fn enum_registry_unlock():
+    return
+fn enum_generation_active() -> bool:
+    false
+fn enum_generation_register(ptr: i64) -> i64:
+    0
+fn enum_abort_publication(ptr: i64, generation: i64):
+    _sffi_core_enum_free(ptr)
+@end
+@else:
+pub fn rt_enum_release_fresh(value: i64) -> i64:
+    0
+fn enum_registry_lock():
+    return
+fn enum_registry_unlock():
+    return
+fn enum_generation_active() -> bool:
+    false
+fn enum_generation_register(ptr: i64) -> i64:
+    0
+fn enum_abort_publication(ptr: i64, generation: i64):
+    _sffi_core_enum_free(ptr)
+@end
+
 fn store_u32_le(ptr: i64, offset: i64, value: i64):
     _sffi_core_enum_store_u8(ptr, offset, value & 255)
     _sffi_core_enum_store_u8(ptr, offset + 1, (value >> 8) & 255)
@@ -66,7 +205,7 @@ fn store_u32_le(ptr: i64, offset: i64, value: i64):
 fn load_u32_le(ptr: i64, offset: i64) -> i64:
     return _sffi_core_enum_load_u8(ptr, offset) | (_sffi_core_enum_load_u8(ptr, offset + 1) << 8) | (_sffi_core_enum_load_u8(ptr, offset + 2) << 16) | (_sffi_core_enum_load_u8(ptr, offset + 3) << 24)
 
-fn enum_ptr(value: i64) -> i64:
+fn enum_ptr_locked(value: i64) -> i64:
     if value < 4096:
         return 0
     if (value & 7) != 1:
@@ -88,45 +227,25 @@ fn enum_ptr(value: i64) -> i64:
 # option_struct_none_box_freed_by_transient_scope_2026_11_09): a None
 # allocated inside a scope and returned past its end must not dangle.
 # Singleton nodes are 40 bytes: the 32-byte enum header plus a link at offset
-# 32 for this list; they are also members of enum_registry_head so enum_ptr
+# 32 for this list; they are also members of enum_registry_head so enum_ptr_locked
 # validates them like any other enum.
-# Handle of the rt_atomic_int cell that holds the list head (0 until created).
 var enum_unit_singleton_head: i64 = 0
 
 fn enum_payload_is_unit(payload: i64) -> bool:
     return payload == 3 or payload == 0 or payload == 11 or payload == 19
 
-# Walk the prepend-only singleton list from `from` up to (not including)
-# `stop`; 0 when no node carries the key. Mirrors enum_unit_singleton_find.
-fn enum_unit_singleton_find(from: i64, stop: i64, enum_id: i32, discriminant: i32, payload: i64) -> i64:
-    var current = from
-    while current > 0 and current != stop:
+fn enum_link_locked(value: i64):
+    _sffi_core_enum_store_i64(value, 24, enum_registry_head)
+    enum_registry_head = value
+
+# Lookup and publication share a single critical section. Singleton storage
+# is permanent and never enters the generation table or transient ledger.
+fn enum_unit_singleton_locked(enum_id: i32, discriminant: i32, payload: i64) -> i64:
+    var current = enum_unit_singleton_head
+    while current > 0:
         if load_u32_le(current, 4) == enum_id and load_u32_le(current, 8) == discriminant and _sffi_core_enum_load_i64(current, 16) == payload:
             return current | 1
         current = _sffi_core_enum_load_i64(current, 32)
-    return 0
-
-# The list head lives in an rt_atomic_int cell (core_atomic.spl) so publish
-# is a real compare-exchange, the twin of the C atomic_compare_exchange on
-# rt_enum_unit_singletons. The cell is created once, before the first unit
-# variant is built (process start, single-threaded), and never freed.
-fn enum_unit_singleton_head_cell() -> i64:
-    if enum_unit_singleton_head == 0:
-        enum_unit_singleton_head = rt_atomic_int_new(0)
-    return enum_unit_singleton_head
-
-fn enum_unit_singleton_head_load() -> i64:
-    return rt_atomic_int_load(enum_unit_singleton_head_cell())
-
-# Publish `node` as the new list head iff the head is still `expected`.
-fn enum_unit_singleton_publish(expected: i64, node: i64) -> bool:
-    return rt_atomic_int_compare_exchange(enum_unit_singleton_head_cell(), expected, node) != 0
-
-fn enum_new_unit_singleton(enum_id: i32, discriminant: i32, payload: i64) -> i64:
-    var head = enum_unit_singleton_head_load()
-    val existing = enum_unit_singleton_find(head, 0, enum_id, discriminant, payload)
-    if existing != 0:
-        return existing
     val value = _sffi_core_enum_calloc(1, 40)
     if value < 1:
         return 3
@@ -134,20 +253,10 @@ fn enum_new_unit_singleton(enum_id: i32, discriminant: i32, payload: i64) -> i64
     store_u32_le(value, 4, enum_id)
     store_u32_le(value, 8, discriminant)
     _sffi_core_enum_store_i64(value, 16, payload)
-    _sffi_core_enum_store_i64(value, 24, enum_registry_head)
-    enum_registry_head = value
-    while true:
-        _sffi_core_enum_store_i64(value, 32, head)
-        if enum_unit_singleton_publish(head, value):
-            return value | 1
-        # Lost the publish race: only nodes prepended since `head` are new.
-        val raced = enum_unit_singleton_find(enum_unit_singleton_head_load(), head, enum_id, discriminant, payload)
-        if raced != 0:
-            enum_unregister(value)
-            _sffi_core_enum_free(value)
-            return raced
-        head = enum_unit_singleton_head_load()
-    return 3
+    enum_link_locked(value)
+    _sffi_core_enum_store_i64(value, 32, enum_unit_singleton_head)
+    enum_unit_singleton_head = value
+    return value | 1
 
 # Twin of rt_enum_new_none in runtime_native.c and the Rust runtime. The core
 # lane keeps no None-variant stamp, so it builds a plain value.
@@ -158,7 +267,10 @@ pub fn rt_enum_new_none(enum_id: i32, discriminant: i32, payload: i64) -> i64:
 
 pub fn rt_enum_new(enum_id: i32, discriminant: i32, payload: i64) -> i64:
     if enum_payload_is_unit(payload):
-        return enum_new_unit_singleton(enum_id, discriminant, payload)
+        enum_registry_lock()
+        val singleton = enum_unit_singleton_locked(enum_id, discriminant, payload)
+        enum_registry_unlock()
+        return singleton
     val value = _sffi_core_enum_calloc(1, 32)
     if value < 1:
         return 3
@@ -166,54 +278,81 @@ pub fn rt_enum_new(enum_id: i32, discriminant: i32, payload: i64) -> i64:
     store_u32_le(value, 4, enum_id)
     store_u32_le(value, 8, discriminant)
     _sffi_core_enum_store_i64(value, 16, payload)
-    _sffi_core_enum_store_i64(value, 24, enum_registry_head)
-    enum_registry_head = value
-    if _sffi_core_enum_transient_note(value, 4) < 0:
-        enum_registry_head = _sffi_core_enum_load_i64(value, 24)
+    val generation = enum_generation_register(value)
+    if generation < 0:
         _sffi_core_enum_free(value)
         return 3
+    # The note is authoritative at creation: zero for paused/persistent,
+    # one for scope-owned. Only the promotion commit can change that state.
+    val tracked = _sffi_core_enum_transient_note(value, 4)
+    if tracked < 0:
+        enum_abort_publication(value, generation)
+        return 3
+    if tracked == 0 and generation > 0:
+        _sffi_core_enum_store_u8(value, ENUM_FRESH_BYTE, 1)
+    elif tracked == 1 and generation > 0:
+        _sffi_core_enum_store_u8(value, ENUM_FRESH_BYTE, ENUM_SCOPE_OWNED)
+    enum_registry_lock()
+    enum_link_locked(value)
+    enum_registry_unlock()
     return value | 1
 
 # Membership test for the transient machinery (core_memory.spl).
 pub fn enum_is_valid(value: i64) -> i64:
-    return if enum_ptr(value) > 0: 1 else: 0
+    enum_registry_lock()
+    val ptr = enum_ptr_locked(value)
+    enum_registry_unlock()
+    return if ptr > 0: 1 else: 0
 
-fn enum_unregister(ptr: i64):
+fn enum_unlink_payload_locked(ptr: i64) -> bool:
     var previous: i64 = 0
     var current = enum_registry_head
     while current > 0:
         val next = _sffi_core_enum_load_i64(current, 24)
         if current == ptr:
+            if _sffi_core_enum_load_u8(current, 0) != 4 or enum_payload_is_unit(_sffi_core_enum_load_i64(current, 16)):
+                return false
             if previous < 1:
                 enum_registry_head = next
             else:
                 _sffi_core_enum_store_i64(previous, 24, next)
-            return
+            return true
         previous = current
         current = next
+    false
+
+fn enum_unlink_payload(ptr: i64) -> bool:
+    enum_registry_lock()
+    val removed = enum_unlink_payload_locked(ptr)
+    enum_registry_unlock()
+    removed
 
 # Scope-end reclamation of an unpromoted transient enum (raw header ptr).
 pub fn enum_reclaim_transient(ptr: i64):
-    enum_unregister(ptr)
-    _sffi_core_enum_free(ptr)
+    if enum_generation_active(): return
+    if enum_unlink_payload(ptr):
+        _sffi_core_enum_free(ptr)
 
 pub fn rt_enum_discriminant(value: i64) -> i64:
-    val ptr = enum_ptr(value)
-    if ptr < 1:
-        return -1
-    return load_u32_le(ptr, 8)
+    enum_registry_lock()
+    val ptr = enum_ptr_locked(value)
+    val result = if ptr < 1: -1 else: load_u32_le(ptr, 8)
+    enum_registry_unlock()
+    result
 
 pub fn rt_enum_id(value: i64) -> i64:
-    val ptr = enum_ptr(value)
-    if ptr < 1:
-        return -1
-    return load_u32_le(ptr, 4)
+    enum_registry_lock()
+    val ptr = enum_ptr_locked(value)
+    val result = if ptr < 1: -1 else: load_u32_le(ptr, 4)
+    enum_registry_unlock()
+    result
 
 pub fn rt_enum_payload(value: i64) -> i64:
-    val ptr = enum_ptr(value)
-    if ptr < 1:
-        return 3
-    return _sffi_core_enum_load_i64(ptr, 16)
+    enum_registry_lock()
+    val ptr = enum_ptr_locked(value)
+    val result = if ptr < 1: 3 else: _sffi_core_enum_load_i64(ptr, 16)
+    enum_registry_unlock()
+    result
 
 # Formation probe for heap-typed enum/Option payloads at fail-closed
 # handoffs. Mirrors runtime_native.c's rt_heap_ref_wellformed: 1 for either a

@@ -150,3 +150,9 @@ real dict key. Both fixed in `src/lib/common/sdn/parser.spl`, pinned by
   defining it only in a late header leaves `FILE_ID_INFO` unavailable under
   MinGW header guards. Verify both production include order and the standalone
   fd-stat selfcheck, without treating either as full runner qualification.
+
+## Pure-Simple `simple_core` Ownership, Indexed Invocation Arrays, & Packed `[f64]` (2026-12-15)
+
+- **Allocation generation & mutex serialization (`src/runtime/simple_core/core_array.spl`, `core_runtime_allocation_generation_linux_aarch64.spl`, `core_runtime_metadata_lock_linux_aarch64.spl`):** Slot-1 `array_registry_enter()`/`array_registry_leave()` serializes all `array_registry_head` and `snapshot_array_index` mutations on Linux AArch64 without overlapping slot-0 generation claim/cancel/finish (`core_runtime_allocation_generation_*`).
+- **O(1) indexed invocation-array unlinking (TODO 1139):** Extended invocation array headers (`owner != 0`) allocate 56 bytes with predecessor pointer at `@48`, indexed by `snapshot_array_index` (`snapshot_array_find_locked` / `snapshot_array_owner_indexed`) inside the registry mutex so `unregister_array` / `array_discard_allocated` skip walking ordinary array churn.
+- **Packed `[f64]` & `snapshot_owner`:** `core_array_ops.spl` / `core_array_query.spl` / `core_array_snapshot.spl` preserve packed float storage and fresh slice/concat ownership while passing `simple-core-array-ops-authority.shs` and `sffi-exact-pointer-write-abi.shs` (101 declarations).

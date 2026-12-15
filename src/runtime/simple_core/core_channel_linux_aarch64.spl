@@ -1,0 +1,333 @@
+# Private POSIX raw-word channels. The sender owns the lifetime of any
+# referenced data. This is not a cross-domain heap transfer protocol.
+# Initialize once on the initial thread, before workers and fork. The
+# mutex and condition variables are process-lifetime objects. Only the
+# queues are reclaimed on drop. Workers use deferred pthread cancellation.
+@when(os="linux"):
+@when(arch="aarch64"):
+
+@unsafe(reason: "allocate aligned glibc synchronization objects and queues", capabilities: [ffi, raw_ptr])
+extern fn calloc(count: u64, size: u64) -> *mut u8
+@unsafe(reason: "release unpublished storage or a detached queue", capabilities: [ffi, raw_ptr])
+extern fn free(storage: *mut u8)
+@unsafe(reason: "read aligned registry and queue words", capabilities: [ffi, raw_ptr])
+extern fn spl_load_i64(address: i64, offset: i64) -> i64
+@unsafe(reason: "write aligned registry, output and queue words", capabilities: [ffi, raw_ptr])
+extern fn spl_store_i64(address: i64, offset: i64, value: i64)
+@unsafe(reason: "initialize process-private glibc lock", capabilities: [ffi, raw_ptr])
+extern fn pthread_mutex_init(lock: *mut u8, attr: *const u8) -> i32
+@unsafe(reason: "release unpublished lock on startup failure", capabilities: [ffi, raw_ptr])
+extern fn pthread_mutex_destroy(lock: *mut u8) -> i32
+@unsafe(reason: "serialize handle lookup and queue access", capabilities: [ffi, raw_ptr])
+extern fn pthread_mutex_lock(lock: *mut u8) -> i32
+@unsafe(reason: "release registry lock", capabilities: [ffi, raw_ptr])
+extern fn pthread_mutex_unlock(lock: *mut u8) -> i32
+@unsafe(reason: "initialize process-private glibc condition", capabilities: [ffi, raw_ptr])
+extern fn pthread_cond_init(cond: *mut u8, attr: *const u8) -> i32
+@unsafe(reason: "rollback initialized conditions before publication", capabilities: [ffi, raw_ptr])
+extern fn pthread_cond_destroy(cond: *mut u8) -> i32
+@unsafe(reason: "wait atomically with the registry mutex", capabilities: [ffi, raw_ptr])
+extern fn pthread_cond_wait(cond: *mut u8, lock: *mut u8) -> i32
+@unsafe(reason: "notify one receiver of a queued word", capabilities: [ffi, raw_ptr])
+extern fn pthread_cond_signal(cond: *mut u8) -> i32
+@unsafe(reason: "wake every receiver after close or drop", capabilities: [ffi, raw_ptr])
+extern fn pthread_cond_broadcast(cond: *mut u8) -> i32
+@unsafe(reason: "avoid cancellation while a waiter owns the registry mutex", capabilities: [ffi, raw_ptr])
+extern fn pthread_setcancelstate(state: i32, old: *mut i32) -> i32
+@unsafe(reason: "reject use after fork before entering inherited locks", capabilities: [ffi])
+extern fn getpid() -> i32
+@unsafe(reason: "terminate on inherited state or lost synchronization", capabilities: [ffi])
+extern fn _exit(code: i32)
+@unsafe(reason: "match hosted send's fatal queue growth failure", capabilities: [ffi])
+extern fn abort()
+
+# LP64 glibc: 48-byte mutex, one zeroed cancellation scratch word, then
+# 64 rows. Each row begins with its own 48-byte condition variable.
+val CH_SLOTS = 64
+val CH_HEADER = 56
+val CH_STRIDE = 112
+val CH_ID = 48
+val CH_QUEUE = 56
+val CH_HEAD = 64
+val CH_COUNT = 72
+val CH_CAP = 80
+val CH_LIMIT = 88
+val CH_CLOSED = 96
+val CH_WAITERS = 104
+var channel_table: i64 = 0
+var channel_origin: i32 = 0
+
+fn channel_ready() -> bool:
+    if channel_table == 0: return false
+    unsafe(capabilities: [ffi]):
+        if getpid() != channel_origin: _exit(125)
+    return true
+
+@representation_boundary(kind: "ffi", reason: "publish a complete fixed registry only after all conditions initialize", reviewers: ["codex"], capabilities: ["ffi", "raw_ptr"])
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_channel_start_v1() -> bool:
+    if channel_table != 0: return channel_ready()
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val origin = getpid()
+        if origin <= 0: return false
+        val base = calloc(1u64, (CH_HEADER + CH_SLOTS * CH_STRIDE) as u64) as i64
+        if base == 0: return false
+        if pthread_mutex_init(base as *mut u8, 0 as *const u8) != 0:
+            free(base as *mut u8)
+            return false
+        var index: i64 = 0
+        while index < CH_SLOTS:
+            val row = base + CH_HEADER + index * CH_STRIDE
+            if pthread_cond_init(row as *mut u8, 0 as *const u8) != 0:
+                while index > 0:
+                    index = index - 1
+                    val prior = base + CH_HEADER + index * CH_STRIDE
+                    if pthread_cond_destroy(prior as *mut u8) != 0: _exit(125)
+                if pthread_mutex_destroy(base as *mut u8) != 0: _exit(125)
+                free(base as *mut u8)
+                return false
+            spl_store_i64(row, CH_ID, index)
+            index = index + 1
+        channel_origin = origin
+        channel_table = base
+        return true
+
+fn channel_lock() -> bool:
+    if not channel_ready(): return false
+    unsafe(capabilities: [ffi, raw_ptr]):
+        if pthread_mutex_lock(channel_table as *mut u8) != 0: _exit(125)
+    return true
+
+fn channel_unlock():
+    unsafe(capabilities: [ffi, raw_ptr]):
+        if pthread_mutex_unlock(channel_table as *mut u8) != 0: _exit(125)
+
+fn channel_lookup(id: i64) -> i64:
+    if id < 0: return 0
+    val row = channel_table + CH_HEADER + (id % CH_SLOTS) * CH_STRIDE
+    unsafe(capabilities: [ffi, raw_ptr]):
+        if spl_load_i64(row, CH_ID) != id or spl_load_i64(row, CH_QUEUE) == 0: return 0
+    return row
+
+fn channel_create_locked(limit: i64) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        var index: i64 = 0
+        while index < CH_SLOTS:
+            val row = channel_table + CH_HEADER + index * CH_STRIDE
+            val id = spl_load_i64(row, CH_ID)
+            if id >= 0 and spl_load_i64(row, CH_QUEUE) == 0 and spl_load_i64(row, CH_WAITERS) == 0:
+                var cap: i64 = 1024
+                if limit > 0 and limit < cap: cap = limit
+                val queue = calloc(cap as u64, 8u64) as i64
+                if queue == 0: return -1
+                spl_store_i64(row, CH_QUEUE, queue)
+                spl_store_i64(row, CH_HEAD, 0)
+                spl_store_i64(row, CH_COUNT, 0)
+                spl_store_i64(row, CH_CAP, cap)
+                spl_store_i64(row, CH_LIMIT, limit)
+                spl_store_i64(row, CH_CLOSED, 0)
+                return id
+            index = index + 1
+    return -1
+
+fn channel_create(limit: i64) -> i64:
+    if not channel_lock(): return -1
+    val id = channel_create_locked(limit)
+    channel_unlock()
+    return id
+
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_channel_new_v1() -> i64:
+    return channel_create(0)
+
+pub fn core_channel_new_bounded_v1(limit: i64) -> i64:
+    if limit <= 0 or limit > 1073741824: return -1
+    return channel_create(limit)
+
+# A private -1 leaves the old ring intact so the caller can unlock before
+# aborting. The checked C ABI has no recoverable allocation-failure status.
+fn channel_send_locked(row: i64, value: i64) -> i64:
+    if row == 0: return 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        if spl_load_i64(row, CH_CLOSED) != 0: return 0
+        val count = spl_load_i64(row, CH_COUNT)
+        val limit = spl_load_i64(row, CH_LIMIT)
+        if limit > 0 and count >= limit: return 2
+        var cap = spl_load_i64(row, CH_CAP)
+        var head = spl_load_i64(row, CH_HEAD)
+        var queue = spl_load_i64(row, CH_QUEUE)
+        if count == cap:
+            if cap > 576460752303423487: return -1
+            var size = cap * 2
+            if limit > 0 and size > limit: size = limit
+            val data = calloc(size as u64, 8u64) as i64
+            if data == 0: return -1
+            var i: i64 = 0
+            while i < count:
+                val item = spl_load_i64(queue, ((head + i) % cap) * 8)
+                spl_store_i64(data, i * 8, item)
+                i = i + 1
+            free(queue as *mut u8)
+            queue = data
+            head = 0
+            cap = size
+            spl_store_i64(row, CH_QUEUE, queue)
+            spl_store_i64(row, CH_HEAD, head)
+            spl_store_i64(row, CH_CAP, cap)
+        spl_store_i64(queue, ((head + count) % cap) * 8, value)
+        spl_store_i64(row, CH_COUNT, count + 1)
+        if pthread_cond_signal(row as *mut u8) != 0: _exit(125)
+        return 1
+
+pub fn core_channel_send_checked_v1(id: i64, value: i64) -> i64:
+    if not channel_lock(): return 0
+    val status = channel_send_locked(channel_lookup(id), value)
+    channel_unlock()
+    if status < 0:
+        unsafe(capabilities: [ffi]):
+            abort()
+    return status
+
+# Output is an aligned, writable caller word. Write only on Present (1).
+# Empty-open (2) and closed/invalid (0) must preserve the previous word.
+fn channel_receive(id: i64, output: i64, blocking: bool, raw_word: bool) -> i64:
+    if not raw_word and (output <= 0 or (output & 7) != 0): return 0
+    var word: i64 = 0
+    if not channel_lock(): return 0
+    val row = channel_lookup(id)
+    var status: i64 = 0
+    var previous: i32 = -1
+    unsafe(capabilities: [ffi, raw_ptr]):
+        if row != 0:
+            if blocking and spl_load_i64(row, CH_COUNT) == 0 and spl_load_i64(row, CH_CLOSED) == 0:
+                # Scratch is protected by the mutex. Keep a private copy
+                # across cond_wait, which releases and reacquires the lock.
+                if pthread_setcancelstate(1, (channel_table + 48) as *mut i32) != 0: _exit(125)
+                previous = spl_load_i64(channel_table, 48) as i32
+                spl_store_i64(row, CH_WAITERS, spl_load_i64(row, CH_WAITERS) + 1)
+                while spl_load_i64(row, CH_COUNT) == 0 and spl_load_i64(row, CH_CLOSED) == 0:
+                    if pthread_cond_wait(row as *mut u8, channel_table as *mut u8) != 0: _exit(125)
+                spl_store_i64(row, CH_WAITERS, spl_load_i64(row, CH_WAITERS) - 1)
+            val count = spl_load_i64(row, CH_COUNT)
+            if count > 0:
+                val head = spl_load_i64(row, CH_HEAD)
+                val queue = spl_load_i64(row, CH_QUEUE)
+                word = spl_load_i64(queue, head * 8)
+                if not raw_word: spl_store_i64(output, 0, word)
+                spl_store_i64(row, CH_HEAD, (head + 1) % spl_load_i64(row, CH_CAP))
+                spl_store_i64(row, CH_COUNT, count - 1)
+                status = 1
+            elif spl_load_i64(row, CH_CLOSED) == 0:
+                status = 2
+        channel_unlock()
+        if previous >= 0:
+            if pthread_setcancelstate(previous, 0 as *mut i32) != 0: _exit(125)
+    if raw_word: return word
+    return status
+
+pub fn core_channel_recv_checked_v1(id: i64, output: i64) -> i64:
+    return channel_receive(id, output, true, false)
+
+pub fn core_channel_try_recv_checked_v1(id: i64, output: i64) -> i64:
+    return channel_receive(id, output, false, false)
+
+pub fn core_channel_is_closed_v1(id: i64) -> i64:
+    if not channel_lock(): return 1
+    val row = channel_lookup(id)
+    var closed: i64 = 1
+    if row != 0:
+        unsafe(capabilities: [ffi, raw_ptr]):
+            closed = spl_load_i64(row, CH_CLOSED)
+    channel_unlock()
+    return closed
+
+# Close preserves pending words. Explicit drop discards them, invalidates
+# the handle and prevents reuse until all waiters have left this generation.
+fn channel_finish(id: i64, discard: bool):
+    if not channel_lock(): return
+    val row = channel_lookup(id)
+    if row != 0:
+        unsafe(capabilities: [ffi, raw_ptr]):
+            spl_store_i64(row, CH_CLOSED, 1)
+            if discard:
+                val queue = spl_load_i64(row, CH_QUEUE)
+                spl_store_i64(row, CH_QUEUE, 0)
+                spl_store_i64(row, CH_COUNT, 0)
+                var next_id: i64 = -1
+                if id <= 9223372036854775807 - CH_SLOTS: next_id = id + CH_SLOTS
+                spl_store_i64(row, CH_ID, next_id)
+                free(queue as *mut u8)
+            if pthread_cond_broadcast(row as *mut u8) != 0: _exit(125)
+    channel_unlock()
+
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_channel_close_v1(id: i64):
+    channel_finish(id, false)
+
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_channel_drop_v1(id: i64):
+    channel_finish(id, true)
+
+# Isolated Linux C-hosted trial. The private drop primitive is never
+# exposed by this facade. Only raw, caller-owned payloads are supported.
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn rt_channel_new() -> i64:
+    return core_channel_new_v1()
+
+pub fn rt_channel_new_bounded(max_capacity: i64) -> i64:
+    return core_channel_new_bounded_v1(max_capacity)
+
+pub fn rt_channel_send_checked(id: i64, value: i64) -> i64:
+    return core_channel_send_checked_v1(id, value)
+
+pub fn rt_channel_send(id: i64, value: i64) -> i64:
+    if core_channel_send_checked_v1(id, value) == 1: return 1
+    return 0
+
+@representation_boundary(kind: "ffi", reason: "borrow one caller output word for checked receive", reviewers: ["codex"], capabilities: ["ffi", "raw_ptr"])
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn rt_channel_recv_checked(id: i64, output: *mut i64) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        return core_channel_recv_checked_v1(id, output as i64)
+
+@representation_boundary(kind: "ffi", reason: "borrow one caller output word for checked try receive", reviewers: ["codex"], capabilities: ["ffi", "raw_ptr"])
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn rt_channel_try_recv_checked(id: i64, output: *mut i64) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        return core_channel_try_recv_checked_v1(id, output as i64)
+
+# Legacy C returns a zero word on absence. Never replace it with tagged NIL.
+pub fn rt_channel_recv(id: i64) -> i64:
+    return channel_receive(id, 0, true, true)
+
+pub fn rt_channel_try_recv(id: i64) -> i64:
+    return channel_receive(id, 0, false, true)
+
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn rt_channel_close(id: i64):
+    core_channel_close_v1(id)
+
+# The original static C table reports an unused in-range slot as open.
+# Only a matching generation may observe its closed bit. A retired ID
+# must not see the state of its replacement, including a new open queue.
+pub fn rt_channel_is_closed(id: i64) -> i64:
+    if id < 0: return 1
+    if not channel_lock(): return 1
+    var closed: i64 = 1
+    val row = channel_table + CH_HEADER + (id % CH_SLOTS) * CH_STRIDE
+    unsafe(capabilities: [ffi, raw_ptr]):
+        if spl_load_i64(row, CH_ID) == id:
+            if id < CH_SLOTS or spl_load_i64(row, CH_QUEUE) != 0:
+                closed = spl_load_i64(row, CH_CLOSED)
+    channel_unlock()
+    return closed
+@end
+@end

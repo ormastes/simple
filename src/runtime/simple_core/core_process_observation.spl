@@ -10,8 +10,8 @@ extern fn calloc(count: i64, size: i64) -> i64
 extern fn malloc(size: i64) -> i64
 @unsafe(reason: "raw libc owned heap release ABI", capabilities: [ffi, raw_ptr])
 extern fn free(ptr: i64)
-@unsafe(reason: "raw libc descriptor open ABI", capabilities: [ffi, raw_ptr])
-extern fn open(path: i64, flags: i64) -> i64
+@unsafe(reason: "read-only Linux openat with a terminated pathname and signed descriptor result", capabilities: [ffi, raw_ptr])
+extern fn openat(dirfd: i32, path: *const u8, flags: i32, mode: u32) -> i32
 @unsafe(reason: "raw libc descriptor close ABI", capabilities: [ffi])
 extern fn close(fd: i64) -> i64
 @unsafe(reason: "raw libc descriptor read ABI", capabilities: [ffi, raw_ptr])
@@ -27,21 +27,21 @@ extern fn stat(path: i64, stat_buffer: i64) -> i64
 @unsafe(reason: "raw libc descriptor mode ABI", capabilities: [ffi])
 extern fn fchmod(fd: i64, mode: i64) -> i64
 @unsafe(reason: "raw Linux anonymous-file ABI", capabilities: [ffi, raw_ptr])
-extern fn memfd_create(name: i64, flags: i64) -> i64
+extern fn memfd_create(name: *const u8, flags: u32) -> i32
 @unsafe(reason: "raw Linux pipe descriptor ABI; contract: 0 means the operation failed", capabilities: [ffi, raw_ptr])
 extern fn pipe2(pipe_fds: i64, flags: i64) -> i64
 @unsafe(reason: "raw libc descriptor control ABI", capabilities: [ffi])
-extern fn fcntl(fd: i64, command: i64, arg: i64) -> i64
+extern fn fcntl(fd: i32, command: i32, argument: i32) -> i32
 @unsafe(reason: "raw libc descriptor duplication ABI; contract: 0 means the operation failed", capabilities: [ffi])
 extern fn dup2(old_fd: i64, new_fd: i64) -> i64
 @unsafe(reason: "raw libc process fork ABI", capabilities: [ffi])
-extern fn fork() -> i64
+extern fn fork() -> i32
 @unsafe(reason: "raw libc child-only immediate exit ABI; contract: total update, no result", capabilities: [ffi])
 extern fn _exit(code: i64)
 @unsafe(reason: "raw libc descriptor-backed exec ABI; contract: 0 means the operation failed", capabilities: [ffi, raw_ptr])
 extern fn fexecve(fd: i64, argv: i64, envp: i64) -> i64
-@unsafe(reason: "raw libc nonblocking child wait/rusage ABI; contract: 0 means the operation failed", capabilities: [ffi, raw_ptr])
-extern fn wait4(pid: i64, status: i64, options: i64, rusage: i64) -> i64
+@unsafe(reason: "Linux wait4 on an owned child with aligned status and rusage buffers returns the PID, zero if pending, or signed -1", capabilities: [ffi, raw_ptr])
+extern fn wait4(pid: i32, status: *mut i32, flags: i32, usage: *mut u8) -> i32
 @unsafe(reason: "raw libc process-group signal ABI; contract: 0 means the operation failed", capabilities: [ffi])
 extern fn kill(pid: i64, signal_number: i64) -> i64
 @unsafe(reason: "raw libc process-group ownership ABI", capabilities: [ffi])
@@ -436,6 +436,30 @@ fn obs_deadline_bounded_hash_available() -> bool:
     # admissible implementation of the single admission deadline.
     false
 
+# The observation slots use i64 words. Reject a failed or out-of-range
+# fork result before narrowing it to a Linux pid_t or publishing a slot.
+fn obs_wait_pid_valid(pid: i64) -> bool:
+    pid > 0 and pid <= 2147483647
+
+# AT_FDCWD with O_RDONLY | O_CLOEXEC preserves relative and absolute paths.
+fn obs_open_readonly(path: i64) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        openat(-100, path as *const u8, 524288, 0u32) as i64
+
+# Keep the MFD_EXEC fallback identical for discovery and executable pins.
+fn obs_snapshot_fd(name: i64) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        var fd = memfd_create(name as *const u8, 19u32)
+        if fd < 0:
+            fd = memfd_create(name as *const u8, 3u32)
+        fd as i64
+
+# Only integer fcntl operations are used by this provider.
+fn obs_fcntl(fd: i64, command: i32, argument: i32) -> i64:
+    if fd < 0 or fd > 2147483647: return -1
+    unsafe(capabilities: [ffi]):
+        fcntl(fd as i32, command, argument) as i64
+
 fn obs_capabilities_available() -> bool:
     if observation_capability_cache >= 0:
         # Internal cleanup ownership is reachable only after admission. A
@@ -471,13 +495,11 @@ fn obs_capabilities_available() -> bool:
     obs_store_byte(name, 1, 98)
     obs_store_byte(name, 2, 115)
     obs_store_byte(name, 3, 0)
-    var memfd = unsafe(capabilities: [ffi, raw_ptr]): memfd_create(name, 19)
-    if memfd < 0:
-        memfd = unsafe(capabilities: [ffi, raw_ptr]): memfd_create(name, 3)
+    val memfd = obs_snapshot_fd(name)
     obs_free(name)
     if memfd < 0:
         return false
-    val sealed = unsafe(capabilities: [ffi]): fcntl(memfd, 1033, 15)
+    val sealed = obs_fcntl(memfd, 1033, 15)
     obs_close(memfd)
     if sealed != 0:
         return false
@@ -488,15 +510,15 @@ fn obs_capabilities_available() -> bool:
         if status > 0: obs_free(status)
         if usage > 0: obs_free(usage)
         return false
-    val probe_pid = unsafe(capabilities: [ffi]): fork()
+    val probe_pid = unsafe(capabilities: [ffi]): fork() as i64
     if probe_pid == 0:
         unsafe(capabilities: [ffi]): _exit(0)
         return false
-    var wait_ok = probe_pid > 0
+    var wait_ok = obs_wait_pid_valid(probe_pid)
     var waited = 0
     while wait_ok and waited != probe_pid:
         waited = unsafe(capabilities: [ffi, raw_ptr]):
-            wait4(probe_pid, status, 0, usage)
+            wait4(probe_pid as i32, status as *mut i32, 0, usage as *mut u8) as i64
         if waited < 0 and obs_errno() != 4:
             wait_ok = false
     obs_free(status)
@@ -584,11 +606,11 @@ fn obs_write_all(fd: i64, buffer: i64, length: i64) -> bool:
     true
 
 fn obs_normalize_fd(fd: i64) -> i64:
-    if fd < 0:
+    if fd < 0 or fd > 2147483647:
         return -1
     if fd >= 3:
         return fd
-    val normalized = unsafe(capabilities: [ffi]): fcntl(fd, 1030, 3)
+    val normalized = obs_fcntl(fd, 1030, 3)
     obs_close(fd)
     normalized
 
@@ -614,7 +636,7 @@ fn obs_finalize_snapshot(snapshot: i64) -> bool:
     val mode_status = unsafe(capabilities: [ffi]): fchmod(snapshot, 448)
     if mode_status != 0:
         return false
-    val seal_status = unsafe(capabilities: [ffi]): fcntl(snapshot, 1033, 15)
+    val seal_status = obs_fcntl(snapshot, 1033, 15)
     if seal_status != 0:
         return false
     val position = unsafe(capabilities: [ffi]): lseek(snapshot, 0, 0)
@@ -637,7 +659,7 @@ fn obs_pin_path(path_ptr: i64, path_len: i64, absolute_deadline: i64) -> i64:
     val path = obs_copy_cstr(path_ptr, path_len)
     if path < 1:
         return -1
-    val source_raw = unsafe(capabilities: [ffi, raw_ptr]): open(path, 524288)
+    val source_raw = obs_open_readonly(path)
     val source = obs_normalize_fd(source_raw)
     if source < 0:
         obs_free(path)
@@ -664,10 +686,7 @@ fn obs_pin_path(path_ptr: i64, path_len: i64, absolute_deadline: i64) -> i64:
     obs_store_byte(name, 1, 98)
     obs_store_byte(name, 2, 115)
     obs_store_byte(name, 3, 0)
-    var snapshot = unsafe(capabilities: [ffi, raw_ptr]): memfd_create(name, 19)
-    if snapshot < 0:
-        snapshot = unsafe(capabilities: [ffi, raw_ptr]): memfd_create(name, 3)
-    snapshot = obs_normalize_fd(snapshot)
+    val snapshot = obs_normalize_fd(obs_snapshot_fd(name))
     obs_free(name)
     if snapshot < 0:
         obs_free(metadata)
@@ -804,10 +823,11 @@ fn obs_pipe_write_fd(pair: i64) -> i64:
     (obs_load(pair, 0) >> 32) & 4294967295
 
 fn obs_make_nonblocking(fd: i64) -> bool:
-    val flags = unsafe(capabilities: [ffi]): fcntl(fd, 3, 0)
+    val flags = obs_fcntl(fd, 3, 0)
     if flags < 0:
         return false
-    val status = unsafe(capabilities: [ffi]): fcntl(fd, 4, flags | 2048)
+    # A nonnegative F_GETFL result and O_NONBLOCK fit the signed int.
+    val status = obs_fcntl(fd, 4, (flags | 2048) as i32)
     status == 0
 
 fn obs_free_argv(argv: i64, argc: i64):
@@ -860,6 +880,7 @@ fn obs_close_pair(pair: i64):
         obs_free(pair)
 
 fn obs_reap_before_publish(slot: i64, pid: i64) -> bool:
+    if not obs_wait_pid_valid(pid): return false
     val status = obs_load(slot, PROC_STATUS_BUFFER)
     val usage = obs_load(slot, PROC_RUSAGE_BUFFER)
     val term_at = obs_slot_now_ms(slot)
@@ -874,7 +895,8 @@ fn obs_reap_before_publish(slot: i64, pid: i64) -> bool:
         return false
     var killed = false
     while true:
-        val waited = unsafe(capabilities: [ffi, raw_ptr]): wait4(pid, status, 1, usage)
+        val waited = unsafe(capabilities: [ffi, raw_ptr]):
+            wait4(pid as i32, status as *mut i32, 1, usage as *mut u8) as i64
         if waited == pid:
             obs_store_reaped(slot)
             return true
@@ -965,10 +987,14 @@ fn obs_store_reaped(slot: i64):
 fn obs_wait_once(slot: i64):
     if obs_load(slot, PROC_REAPED) != 0:
         return
+    val pid = obs_load(slot, PROC_PID)
+    if not obs_wait_pid_valid(pid):
+        obs_store(slot, PROC_FAILURE, FAIL_WAIT)
+        return
     val waited = unsafe(capabilities: [ffi, raw_ptr]):
-        wait4(obs_load(slot, PROC_PID), obs_load(slot, PROC_STATUS_BUFFER), 1,
-              obs_load(slot, PROC_RUSAGE_BUFFER))
-    if waited == obs_load(slot, PROC_PID):
+        wait4(pid as i32, obs_load(slot, PROC_STATUS_BUFFER) as *mut i32, 1,
+            obs_load(slot, PROC_RUSAGE_BUFFER) as *mut u8) as i64
+    if waited == pid:
         obs_store_reaped(slot)
     elif waited < 0:
         val error = obs_errno()
@@ -1147,7 +1173,7 @@ fn obs_start_pinned(pin_handle: i64, args: i64, started_at: i64,
             obs_store_byte(null_path, ni, null_bytes[ni])
             ni = ni + 1
     val null_fd_raw = if null_path > 0:
-        unsafe(capabilities: [ffi, raw_ptr]): open(null_path, 524288)
+        obs_open_readonly(null_path)
     else:
         -1
     val null_fd = obs_normalize_fd(null_fd_raw)
@@ -1193,7 +1219,7 @@ fn obs_start_pinned(pin_handle: i64, args: i64, started_at: i64,
         obs_free_argv(argv, argc)
         if internal_pin: obs_release_pin_slot(pin_slot)
         return obs_start_words(START_EXHAUSTED, 0, 0, 0, FAIL_EXHAUSTED, 0)
-    val pid = unsafe(capabilities: [ffi]): fork()
+    val pid = unsafe(capabilities: [ffi]): fork() as i64
     if pid == 0:
         val target_pin_fd = obs_load(pin_slot, PIN_FD)
         val group_ok = unsafe(capabilities: [ffi]): setpgid(0, 0)
@@ -1226,8 +1252,10 @@ fn obs_start_pinned(pin_handle: i64, args: i64, started_at: i64,
     obs_free(out_pair)
     obs_free(err_pair)
     obs_free(empty_envp)
-    if pid < 1:
-        obs_close_pair(exec_pair)
+    if not obs_wait_pid_valid(pid):
+        # The parent already closed the writer. Its number may be reused.
+        obs_close(exec_read_fd)
+        obs_free(exec_pair)
         obs_free(exec_record)
         obs_free_argv(argv, argc)
         obs_release_process_slot(process_slot)

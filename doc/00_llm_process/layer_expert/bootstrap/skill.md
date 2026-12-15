@@ -1112,3 +1112,8 @@ To check one file's HIR against a seed without a full Stage 2, run the seed's
 optimized (`--profile bootstrap`) seed: about 6 min for the worker entry
 closure; a dev-profile seed needs hours. The Rust seed's `native-build` has no
 `--help`: it starts a build in the current directory.
+
+## Stage 4 Pure-Simple Policy & Family Admission Gate (TODO 1445, 2026-12-15)
+
+- **Policy-pinned Stage 4 link (`src/compiler/70.backend/backend/stage4_pure_family_admission.spl`, `llvm_native_link_stage4_projection.spl`, `stage4_symbol_closure.spl`, `80.driver/driver_build/native_link_receipt_v1.spl`):** When `SIMPLE_RUNTIME_OWNER=simple`, Stage 4 requires matching `SIMPLE_STAGE4_PURE_POLICY_SHA256`, `simple-runtime-owner-policy/v1`, `simple-stage4-pure-family/v1` receipts (`provenance: "pure-simple-source"`), and transitive unique archive ownership, failing closed on `c`/`rust`/legacy fallbacks.
+- **Design & specs:** `doc/05_design/runtime/stage4_pure_family_admission.md`, `test/01_unit/compiler/backend/stage4_pure_projection_spec.spl`, `test/03_system/app/compiler/feature/stage4_pure_runtime_and_slot_guards_spec.spl`.
