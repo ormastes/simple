@@ -475,6 +475,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_char_from_code", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_array_new_with_cap_u64", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_array_push", &[I64, I64], &[I8]),
+    RuntimeFuncSpec::new("rt_array_push_i64_raw", &[I64, I64], &[I8]),
     RuntimeFuncSpec::new("rt_array_get", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_array_get_text", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_array_set", &[I64, I64, I64], &[I8]),
@@ -4547,6 +4548,24 @@ mod tests {
             ("rt_log_emit", &[I64, I64, I64, I64, I64], &[], Core),
         ];
         assert_eq!(cases.len(), 48);
+        for &(name, params, returns, expected_tier) in cases {
+            assert!(simple_common::RUNTIME_SYMBOL_NAMES.contains(&name), "{name}");
+            let mut entries = RUNTIME_FUNCS.iter().filter(|spec| spec.name == name);
+            let spec = entries.next().unwrap_or_else(|| panic!("missing {name}"));
+            assert!(entries.next().is_none(), "duplicate {name}");
+            assert_eq!(spec.params, params, "{name}");
+            assert_eq!(spec.returns, returns, "{name}");
+            assert_eq!(spec.tier(), expected_tier, "{name}");
+        }
+    }
+
+    #[test]
+    fn wave5_reconciled_3way_runtime_abis_are_registered_exactly() {
+        use RuntimeFuncTier::*;
+        let cases: &[(&str, &[types::Type], &[types::Type], RuntimeFuncTier)] = &[
+            ("rt_array_push_i64_raw", &[I64, I64], &[I8], Alloc),
+        ];
+        assert_eq!(cases.len(), 1);
         for &(name, params, returns, expected_tier) in cases {
             assert!(simple_common::RUNTIME_SYMBOL_NAMES.contains(&name), "{name}");
             let mut entries = RUNTIME_FUNCS.iter().filter(|spec| spec.name == name);
