@@ -114,7 +114,7 @@ Rust has **~500-600 error codes** (E0001-E0805+) covering a mature compiler with
 |-----------|------|---------------|--------|
 | E0382 | Use After Move | ❌ Not Applicable | Simple uses GC, no moves |
 | E0383 | Partial Move | ❌ Not Applicable | No moves |
-| E0384 | Reassign Immutable | ✅ Exists | E1011 (Cannot assign to const) |
+| E0384 | Reassign Immutable | ✅ Exists | E1004 (Invalid Assignment; const reassignment is emitted as E1004 — E1011 is Undefined Type) |
 | E0499 | Multiple Mut Borrows | ❌ Not Applicable | GC-based |
 | E0502 | Conflicting Borrows | ❌ Not Applicable | GC-based |
 | E0505 | Move While Borrowed | ❌ Not Applicable | No explicit borrows |
