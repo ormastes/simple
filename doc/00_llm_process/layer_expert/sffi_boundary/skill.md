@@ -252,3 +252,45 @@ See the sffi_v2_hardening feature note (#10182; #10345 merged).
   - 6 compiler/interpreter-only or unimplemented declarations (5 interpreter stubs:
     `rt_simd_copy/fill_row_u32`, `rt_vulkan_query_elapsed_ns/timestamp_period_fnum/timestamp_supported`;
     1 unimplemented `runtime_symbols.rs` entry: `rt_tls13_ed25519_sign`).
+  Wave 14 reconciled 16 symbols across Bucket 6 and Bucket 7 (exhausting both
+  Bucket 6 and Bucket 7):
+  - Bucket 6 (1 reconciled, Bucket 6 exhausted 1 -> 0): aligned
+    `src/compiler_rust/runtime/src/value/sffi/env_process.rs:342` `sys_exit_alias`
+    `code: i32 -> i64` forwarding `rt_exit(code as i32)`, added `sys_exit` to
+    `tier_of` (`Sys` tier alongside `rt_exit` and `sys_get_args`), and registered
+    `RuntimeFuncSpec::new("sys_exit", &[I64], &[])` matching `rt_exit`,
+    `runtime.h:546`, `calls.rs:4631`, and `llvm/functions/calls.rs:22`.
+  - Bucket 7 (15 reconciled, Bucket 7 exhausted 15 -> 0): registered all 13
+    `rt_tls13_hkdf_*` and 2 `rt_tls13_x25519_*` baremetal-backed (`Core` tier,
+    all `I64` `RuntimeValue` / `i64` params & returns) contracts verified across
+    `src/os/tls13/`, `src/lib/nogc_async_mut_noalloc/tls/hkdf.spl`,
+    `src/os/apps/sshd/`, `examples/09_embedded/simple_os/arch/{x86_64,riscv64}/boot/`,
+    and `interpreter_extern/tls13.rs`.
+  - Skipped remaining 63 genuine multi-way conflicts / interpreter-only /
+    unimplemented symbols: Bucket 1 (32: `rt_simd_*` (21: 2-arg `-> i64` C vs
+    3..9-arg `-> void` Rust), `rt_print`/`rt_println` (2: `const char*` vs
+    `RuntimeValue`), `rt_stdout_flush`/`rt_stderr_flush` (2: `void` in C / Simple
+    callers vs `-> i64` in Rust / `core_stdio.spl`), `rt_stderr_write` (1: `i64`
+    vs `[u8]` / `text` / `void`), `rt_engine2d_simd_fill_span_u32` (1: `i64` vs
+    public `u32` callers), `rt_memset` (1: `i8` vs `i64`),
+    `rt_get_argc`/`rt_set_args` (2: `i32`/`void` vs `core_process.spl` `i64`),
+    `rt_file_read_text_at` (1: `const char*` vs `RuntimeValue`), `rt_mkdir_p` (1:
+    `const char* -> i32` vs `(ptr, len) -> bool` vs `i64 -> i64`)), Bucket 3
+    (2: `__simple_runtime_init`/`shutdown` `void` in C/`entry_point.spl` vs
+    `-> i64` in `core_values.spl`), Bucket 5 (23: `rt_screenshot_*` (9),
+    `rt_diagram_*` (7), `rt_concurrent_map_insert`/`contains` (2),
+    `rt_concurrent_queue_is_empty` (1), `rt_concurrent_stack_is_empty` (1),
+    `rt_pool_new` (1), `rt_unix_socket_recv` (1), `rt_xxhash_write` (1)), and
+    Bucket 8 (6: 5 interpreter stubs + 1 unimplemented `rt_tls13_ed25519_sign`).
+  Uncontracted pool 79 -> 63, covered 2355 -> 2371, specs 2688 -> 2704.
+  Remaining 63 uncontracted symbols (8-bucket census):
+  - 32 3-way present with non-trivial ABI/width/arity mismatch (Bucket 1).
+  - 0 C+Rust without Simple `extern fn` twin (Bucket 2 exhausted).
+  - 2 C+Simple without `compiler_rust/runtime` twin (Bucket 3:
+    `__simple_runtime_init`/`shutdown`).
+  - 0 C-only (Bucket 4 exhausted).
+  - 23 Rust+Simple without C twin, all audited & skipped for ABI/width/arity/marshaling
+    mismatches (Bucket 5).
+  - 0 Rust-only without C or Simple `extern fn` twin (Bucket 6 exhausted).
+  - 0 Simple-only `rt_tls13_*` helpers (Bucket 7 exhausted).
+  - 6 compiler/interpreter-only or unimplemented declarations (Bucket 8).
