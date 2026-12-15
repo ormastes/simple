@@ -50,7 +50,32 @@ The local root disk filled to 100%, which also broke `git fetch`. Cleanup freed 
 
 - Stopped the other agent sessions on the host: a second Claude session, the Codex app-server, and `codex --yolo`, together with their MCP servers.
 - Removed 41 worktrees that had no changes, no untracked files, and a `HEAD` already merged into `origin/main`. Worktrees with changes or unmerged commits were kept.
-- Removed `~/.simple/prov/*` and `build/bootstrap/pinned-src/*` entries older than five days. These are earlier build outputs and pinned-source snapshots; no `bin/` link pointed into them.
+- Removed `build/bootstrap/pinned-src/*` entries older than five days, and emptied `~/.simple/prov/` entirely. The latter included the local Phase 3 producers `p3h`, `p3r2` and `p3wp` and their launch scripts, so no local Phase 3 compiler remains. No `bin/` link pointed into either.
 - Kept the evidence directory `/tmp/simple-rel100-rss.8jZA5L/`.
 
 Before the next local bootstrap, check `df -h /` first. A pinned-source build needs tens of GiB.
+
+## Local Phase 2 climb on December 15
+
+A local Linux x86-64 climb from the rc.76 package did not produce Phase 2.
+
+- Source: `release/1.0.0` at `0c3f0bba993`, run with `scripts/bootstrap/phase-ladder-step.shs linux-x86_64 <in> <out> 6` under a 44G memory cap, `in` empty.
+- Producer: rc.76 `simple-runtime`, sha256 `12bc11db493ed6fb9eaeb751da0df9ea994ec810af50982b7389719501e3d3a1`, `PHASE` 1. The package checksum matched.
+- All 1,739 modules compiled (1,607 objects). The final link failed with undefined symbols. The link used the two runtime objects the rc.76 producer supplies, which lack symbols that the current source calls:
+  - all `rt_cranelift_*` and `spl_cranelift_aot_*`;
+  - the `rt_cache_host_*_v1` family;
+  - `rt_package_chmod`, `rt_path_normalize`, `rt_process_exists`.
+- `build-next-phase-ci.shs` then fell back to the Rust seed. About seven hours after the start, `phase-ladder-step.shs` exited 0 with `climbed=true` and handed off a seed-built Phase 1 (sha256 `a7d9b163c068e8665ec96106dca1d2a6204cf00bd75da548fceaac354b7d23e3`). Only the `PHASE` file shows that the climb did not advance. Read `PHASE` and the log line `falling back to the Rust seed`, never the exit status.
+- CI has no Linux x86-64 Phase 2 either. In run 49216841557, rung 1 `linux-x86_64` failed and rung 2 `linux-x86_64` lost its runner.
+
+Next step: link Phase 2 against a runtime built from the release source instead of the rc.76 runtime. The retained objects are in `build/ladder/cache/phase2` of the climb worktree. The manual link precedent is `scripts/bootstrap/p3-manual-link-stage3.shs`. A manually linked compiler is diagnostic only. It is not an admitted rung.
+
+RC tools deployed locally under `bin/release/x86_64-unknown-linux-gnu/`, each with a `.sha256` file:
+
+| binary | from | state |
+|---|---|---|
+| `simple` | rc.76 package | `compile` and `native-build` work; Hello rc=0. No `run` or `test`. |
+| `simple_build_runner` | `release/1.0.0` at `6598a4f` | `--help`, `check` and `rt-map-checks` work. |
+| `simple_test_runner` | `7f9f9bc1d5a4` | starts, but every spec errors: no binary on the host has a `run` command. |
+
+The test runner built from the release tip failed with `MIR lowering error: null coalesce fallback does not match declared record owner` at `src/compiler/50.mir/_MirLoweringExpr/builtin_method_extras.spl:1005`. `simple_interpreter` built from the RC source was killed at the 10G memory cap with MIR at 960/1850. The test runner becomes usable once a Phase 3 climb builds the full CLI.
