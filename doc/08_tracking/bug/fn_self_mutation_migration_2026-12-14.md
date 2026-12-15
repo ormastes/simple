@@ -1,6 +1,7 @@
 # fn_self_mutation_migration_2026-12-14 — plain-`fn` self mutation migration (census)
 
-**Severity:** P2 · **Status:** open (tracked migration) · **Ruling:** Fable, 2026-12-14
+**Severity:** P2 · **Ruling:** Fable, 2026-12-14
+**Status:** open (tracked migration)
 **Plan:** `doc/03_plan/language/memory_safety/fn_self_mutation_migration_plan_2026-12-14.md`
 **Todos:** 1458 (src/lib + src/os stores), 1451 (mutator calls), 1452 (legacy
 `src/compiler_rust/lib/std`), 1453 (lenient-exemption flip, both lanes, one PR),
