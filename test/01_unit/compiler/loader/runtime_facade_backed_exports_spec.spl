@@ -14,7 +14,8 @@
 #      only the first `export` line after a `# Re-exported from X.spl` marker
 #      (and is cleared by an `export use`), so none of them had an owner.
 use std.spec.{describe, it, expect}
-use std.io_runtime.{file_read}
+use std.io_runtime.{file_read, file_exists}
+use compiler.common.module_path_naming.{module_logical_name_from_path}
 use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
 use compiler.hir.hir_lowering.items.*
 use compiler.hir.hir_definitions.*
@@ -95,3 +96,45 @@ describe "curated loader runtime facade backs every exported name":
             if line.contains("JitInstantiatorConfig") or line.contains("SURFACE-ERROR"):
                 relevant = relevant + line + "\n"
         expect(relevant).to_equal("")
+
+fn facade_export_use_keys(body: text) -> [text]:
+    # Module key of every `export use <key>.{...}` line, in file order.
+    var keys: [text] = []
+    for raw in body.split("\n"):
+        val line = raw.trim()
+        if line.starts_with("export use ") and line.contains(".\{"):
+            val key = line.substring(11).split(".\{")[0].trim()
+            if not keys.contains(key):
+                keys.push(key)
+    keys
+
+fn loader_key_is_registered(key: text) -> bool:
+    # A key is registered when a physical 99.loader file gets exactly that
+    # logical module name. Files under loader/ keep the `compiler.loader.loader.`
+    # spelling only when a same-named root twin exists; the rest register as
+    # `compiler.loader.<file>`, so a hand-written key can name no module at all.
+    val prefix = "compiler.loader."
+    if not key.starts_with(prefix):
+        return false
+    val tail = key.substring(prefix.len())
+    val leaf = tail.split(".")[tail.split(".").len() - 1]
+    for path in ["src/compiler/99.loader/" + tail.replace(".", "/") + ".spl",
+                 "src/compiler/99.loader/loader/" + leaf + ".spl"]:
+        if file_exists(path) and module_logical_name_from_path(path) == key:
+            return true
+    false
+
+describe "curated loader runtime facade names registered owner modules":
+    it "every export use module key is the logical name of a 99.loader file":
+        val keys = facade_export_use_keys(file_read(FACADE_PATH))
+        expect(keys.len()).to_be_greater_than(8)
+        var unregistered: [text] = []
+        for key in keys:
+            if not loader_key_is_registered(key):
+                unregistered.push(key)
+        expect(unregistered).to_equal([])
+
+    it "the key check rejects the loader.module_loader spelling and accepts its registered one":
+        expect(loader_key_is_registered("compiler.loader.loader.module_loader")).to_equal(false)
+        expect(loader_key_is_registered("compiler.loader.module_loader")).to_equal(true)
+        expect(loader_key_is_registered("compiler.loader.loader.jit_instantiator")).to_equal(true)
