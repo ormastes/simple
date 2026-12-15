@@ -1,0 +1,33 @@
+"""
+rc_text_release_v1 level 3, by-value tuples (SIMPLE_NATIVE_TEXT_RC=3, AOT
+LLVM): a tuple built by an Aggregate (an rt_alloc block of words) whose
+slots hold one count each. When the block is fresh (a local tuple literal,
+or a same-module callee whose every result is a tuple literal) and only
+read by GetField / single-def copies later in its birth block, the pass
+releases its text slots and frees the block after the last read. The
+fixture also keeps a passthrough (`id(t)`), a tuple returned through two
+calls, a tuple stored in an array and a reassigned `var` tuple alive, and
+runs under MallocScribble / MallocGuardEdges, so a premature free shows up
+as a wrong length or text
+(caret_cs_jit_lane_never_frees_rss_growth_2026-11-14).
+Set SIMPLE_NATIVE_COMPILER to an admitted self-hosted compiler.
+"""
+use std.spec.*
+use std.io_runtime.{env_get, process_run_timeout, dir_create_all, getpid, time_now_unix_micros}
+
+describe "native text RC stage 3 tuple drops":
+    it "frees destructured fresh tuples and keeps shared ones alive":
+        val compiler = env_get("SIMPLE_NATIVE_COMPILER") ?? ""
+        expect(compiler.len()).to_be_greater_than(0)
+        val directory = "build/test/native_rc_level3_tuple_{getpid()}_{time_now_unix_micros()}"
+        val output = directory + "/probe"
+        expect(dir_create_all(directory)).to_equal(true)
+        val (build_out, build_err, build_code) = process_run_timeout("env", ["SIMPLE_NATIVE_TEXT_RC=3", compiler,
+            "native-build", "--backend", "llvm", "--threads", "1",
+            "-o", output,
+            "test/fixtures/native_rc_level3_tuple/main.spl"
+        ], 360000)
+        expect(build_code).to_equal(0)
+        val (native_out, native_err, native_code) = process_run_timeout("env", ["MallocScribble=1", "MallocGuardEdges=1", "./" + output], 120000)
+        expect(native_code).to_equal(0)
+        expect(native_out).to_equal("sum=401277794 bad=0 kept=20 ksum=234 hsum=127 first=bb100\n")

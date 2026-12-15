@@ -570,10 +570,7 @@ struct argument and other struct temporaries. That is source (3) of the idle
 table and is still open.
 
 **Still open.**
-- **Tuples built by value.** `("a{i}", "b{i}")` lowers to an `Aggregate`
-  (by-value struct), not `rt_tuple_new`. Its text slots are retained as
-  escapes and never released: 238 MB per 1M `pair(i)` calls at flag 3. This
-  needs a model in which an aggregate local owns its slots.
+- **Tuples built by value:** fixed 2026-12-15, see below.
 - **Runtime-built tuples** (`terminal_get_size`, `rt_tuple_new` inside C) are
   not compiled births and stay unrooted.
 
@@ -596,3 +593,46 @@ Review fixes (Fable review):
 
 All eight `native_rc_*` fixtures print their spec outputs under
 MallocScribble + MallocGuardEdges.
+
+### 2026-12-15: by-value tuples dropped at stage 3
+
+Fixed at `SIMPLE_NATIVE_TEXT_RC=3`. Levels 0-2 are unchanged.
+
+A by-value tuple is an `Aggregate` lowered to an `rt_alloc` block of words.
+The builder retains each stored slot, so each text slot holds one count that
+nothing released, and the block itself was never freed. The rsf scalar-tuple
+arm did not catch the `val (w, h) = sz(i)` destructure either: 80 B per call.
+
+- `returned_struct_free_v1.spl`: `compute_fresh_rc_tuple_returns_v1` (level 3
+  only) records the same-module functions whose every result is a tuple
+  literal (`fresh_rc_tuple_returns`, link name -> arity).
+- `rc_retain_v1.spl` (`rcs_tuple_drops`): the pass drops a fresh tuple block
+  when it is
+  - a local tuple `Aggregate`, or the result of such a callee;
+  - single-def, and read only by `GetField` and single-def copies, all later
+    in its birth block (never returned, stored, passed or moved elsewhere);
+  - and every `GetField` of a counted slot lands in a counted holder.
+  After the last read it releases each text/array slot and calls `rt_free`.
+  Anything else keeps the old leak rather than risk a dangling slot.
+- The pass stands down (`tuples_ok`) where the rsf pass does: transient-scope
+  control, async, suspension, try/catch, and lifted lambdas.
+
+Peak RSS at flag 3, MallocScribble + MallocGuardEdges, output unchanged:
+
+| probe | before | after |
+|---|---|---|
+| `val (x, y) = pair(i)` (text, text), 1M / 2M | 237.6 MB / - | 1.7 / 1.7 MB |
+| `val (w, h) = sz(i)` (i64, i64), 1M | 80.9 MB | 1.5 MB |
+| fixture `native_rc_level3_tuple` (20k iterations) | 27.8 MB (flag 0) | 20.5 MB |
+
+Spec: `test/01_unit/compiler/mir/native_rc_level3_tuple_spec.spl`. Fixture:
+`test/fixtures/native_rc_level3_tuple/main.spl` covers `(i64, text)`, a slot
+read twice and a slot never read, a local tuple literal, an `id(t)`
+passthrough, a tuple returned through two calls, tuples stored in an array, a
+reassigned `var` tuple, and an early return inside the loop.
+
+**Still open.**
+- Struct temporaries (`Capacity(..)` in `text_byte_buffer`, ~80 B/call).
+- Runtime-built tuples (`terminal_get_size`).
+- Cross-module tuple callees: the fresh set is per module, so their results
+  still leak.
