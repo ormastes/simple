@@ -209,7 +209,11 @@ impl<'a> MirLowerer<'a> {
         if !self.struct_array_copies.is_empty() {
             if let Some(paths) = self.struct_array_copies.get(&key).cloned() {
                 let reg = self.lower_expr_kind(expr)?;
-                self.pending_struct_array_copies.insert(reg, paths);
+                let mut place = format!("{:?}", expr.kind);
+                place.truncate(160);
+                let ty = self.type_registry.and_then(|r| r.get_type_name(expr.ty)).unwrap_or("?").to_owned();
+                self.pending_struct_array_copies
+                    .insert(reg, (paths, format!("{ty} {place}")));
                 return Ok(reg);
             }
         }
