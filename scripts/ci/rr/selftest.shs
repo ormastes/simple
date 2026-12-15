@@ -13,6 +13,8 @@
 # reuse (no rebuild), failure recording, blocked dependents, last-good..first-bad
 # range, bisect to the exact commit, recovery, and background mode with workers.
 #
+# Also: one-commit lookup (`commit`, `--queue`) and yielding GitHub runners to PRs.
+#
 # Usage: sh scripts/ci/rr/selftest.shs [--keep]
 # Exit: 0 all checks passed, 1 a check failed.
 set -u
@@ -218,6 +220,9 @@ case "$1 $2" in
     ) >/dev/null 2>&1 &
     ;;
 "run list")
+    case "$*" in *"--status queued"*)
+        if [ -f "$D.busy" ]; then echo 1; else echo 0; fi; exit 0 ;;
+    esac
     key=$(printf '%s' "$*" | sed -n 's/.*"rr \([0-9a-f]*\)".*/\1/p')
     for r in "$D"/*; do
         [ "$(cat "$r/title")" = "rr $key" ] || continue
@@ -289,7 +294,39 @@ check "test-vm passes at E" test "$(tip_status "$E" test-vm $H)" = pass
 check "the fix reuses the C1 binary bisect built (same inputs => no rebuild)" ledger_has main "$E" minivm $H pass cached
 check "no broken ranges left" sh "$RR" ranges
 
-echo "== 6. background mode: scheduler + 2 build + 2 test workers + gh poller"
+echo "== 6. record of one commit"
+sh "$RR" commit "$C2" -t minivm -p $H >"$T/commit-c2.txt" 2>&1; rc=$?
+check "commit C2: minivm fail, exit 1" sh -c "[ $rc -eq 1 ] && grep -q '^  fail *minivm' '$T/commit-c2.txt'"
+check "commit C2 resolved from same-input tip D" grep -q "via $(git -C "$O" rev-parse --short=10 "$D")" "$T/commit-c2.txt"
+sh "$RR" commit "$A" >"$T/commit-a.txt" 2>&1; rc=$?
+check "commit A: everything recorded, exit 0" test $rc -eq 0
+echo 'unsigned char pad[1];' >> "$O/libs/libcalc/calc.c"; G=$(commit "G: never a tip on its own")
+echo "more docs" >> "$O/README"; G2=$(commit "G2: docs")
+sh "$RR" drain 200 >"$T/drain6.log" 2>&1
+git -C "$O" checkout -q -b scratch "$G"; echo '/* g3 */' >> "$O/apps/calc/main.c"; echo '/* g3 */' >> "$O/tools/minicc/minicc.c"
+G3=$(commit "G3: off-branch commit")
+git -C "$O" checkout -q main
+sh "$RR" commit "$G3" -t calc -p $H >"$T/commit-g3.txt" 2>&1; rc=$?
+check "off-branch commit is fetched and reported untested (exit 3)" sh -c "[ $rc -eq 3 ] && grep -q 'untested calc' '$T/commit-g3.txt'"
+sh "$RR" commit "$G3" -t calc -p $H --queue >/dev/null 2>&1
+check "--queue puts it ahead of the round robin" sh -c "ls '$RR_STATE'/queue/local-build/0*.job"
+sh "$RR" drain 200 >"$T/drain7.log" 2>&1
+sh "$RR" commit "$G3" -t calc -p $H >"$T/commit-g3b.txt" 2>&1; rc=$?
+check "after drain the commit's record is pass" sh -c "[ $rc -eq 0 ] && grep -q '^  pass *calc' '$T/commit-g3b.txt'"
+
+echo "== 7. never slow PRs: no GitHub dispatch while PR runs wait for runners"
+touch "$T/gh.busy"
+sh "$RR" commit "$G3" -t minicc -p $M --queue >/dev/null 2>&1
+before=$(ls "$T/gh" | wc -l)
+sh "$RR" drain 3 >"$T/drain8.log" 2>&1
+check "nothing dispatched while busy" test "$(ls "$T/gh" | wc -l)" -eq "$before"
+check "yield was logged" grep -q 'yield:' "$T/drain8.log"
+rm -f "$T/gh.busy"
+sh "$RR" drain 200 >"$T/drain9.log" 2>&1
+check "dispatched once runners are free" test "$(ls "$T/gh" | wc -l)" -gt "$before"
+check "local jobs ran at low priority" grep -q 'nice -n 19' "$T/drain7.log" "$RR_STATE"/logs/*.log
+
+echo "== 8. background mode: scheduler + 2 build + 2 test workers + gh poller"
 sh "$RR" start >"$T/start.txt" 2>&1
 check "6 background processes started" test "$(ls "$RR_STATE/pids" | wc -l)" -eq 6
 git -C "$O" checkout -q release/1.0

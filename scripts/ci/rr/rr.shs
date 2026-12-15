@@ -13,6 +13,8 @@
 #                       stored result and binaries; nothing is rebuilt.
 #   platforms         : runner `local` -> this host's worker pool;
 #                       runner `gh`    -> .github/workflows/rr-remote-build.yml (MSVC, macOS).
+#   never slows PRs   : no GitHub dispatch while a PR run waits for a runner
+#                       (gh_yield_to_pr); local jobs run under nice 19 / ionice idle.
 #
 # Usage:
 #   sh scripts/ci/rr/rr.shs start            start scheduler + workers + gh poller in background
@@ -24,6 +26,9 @@
 #                                            last-good..first-bad commit ranges
 #   sh scripts/ci/rr/rr.shs bisect [-b BR] [-t TGT] [-p PLAT]
 #                                            queue the middle untested commit of each broken range
+#   sh scripts/ci/rr/rr.shs commit REV [-t TGT] [-p PLAT] [--queue]
+#                                            build/test record of one commit (sha or branch);
+#                                            --queue: put missing results ahead of the round robin
 #   sh scripts/ci/rr/rr.shs retry KEY|--failed   forget a cached result (flaky infra)
 #   sh scripts/ci/rr/rr.shs run-one --target T --platform P --sha S --out DIR [--key K] [--ws DIR]
 #                                            build/test one target in the current checkout
@@ -31,7 +36,8 @@
 #
 # Env: RR_CONFIG (default config/ci/round_robin.sdn), RR_STATE (default ci.state_dir),
 #      RR_GH (gh CLI command, default gh).
-# Exit codes: 0 ok; 1 run-one/ranges found a failure; 2 usage/config error.
+# Exit codes: 0 ok; 1 run-one/ranges/commit found a failure; 2 usage/config error;
+#             3 commit: some results not recorded yet.
 set -u
 
 RR_SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
@@ -67,7 +73,7 @@ rr_workers_total() {
 # Runs one job in an already checked-out workspace; writes results/<key>.status
 # ("status<TAB>secs<TAB>note<TAB>sha") and logs/<key>.log; stores artifacts/<key>/.
 rr_exec() {
-    local kind t p sha key ws log art out start status note rc req d dp dk dst cmd envs tmo bin ct c
+    local kind t p sha key ws log art out start status note rc req d dp dk dst cmd envs tmo bin ct c lowprio
     kind=$1 t=$2 p=$3 sha=$4 key=$5 ws=$6
     log="$RR_STATE/logs/$key.log"
     art="$RR_STATE/artifacts/$key"
@@ -108,11 +114,15 @@ rr_exec() {
         tmo=$(rr_cfg target "$t" timeout "$(rr_ci timeout 14400)")
         printf '== rr %s %s %s @ %s (key %s)\n== cwd %s\n== env %s\n== run %s\n' \
             "$kind" "$t" "$p" "$sha" "$key" "$ws" "$envs" "$cmd" >>"$log"
-        if command -v timeout >/dev/null 2>&1; then
-            (cd "$ws" && eval "env RR_TRIPLE=$p RR_OUT=$out $envs timeout $tmo sh -c \"\$cmd\"") >>"$log" 2>&1
-        else
-            (cd "$ws" && eval "env RR_TRIPLE=$p RR_OUT=$out $envs sh -c \"\$cmd\"") >>"$log" 2>&1
+        # Background CI must never slow interactive work: lowest CPU/IO priority.
+        lowprio=""
+        if [ "$(rr_ci low_priority 1)" = 1 ]; then
+            command -v nice >/dev/null 2>&1 && lowprio="nice -n 19"
+            command -v ionice >/dev/null 2>&1 && lowprio="$lowprio ionice -c 3"
         fi
+        command -v timeout >/dev/null 2>&1 && lowprio="$lowprio timeout $tmo"
+        printf '== prio %s\n' "${lowprio:-normal}" >>"$log"
+        (cd "$ws" && eval "env RR_TRIPLE=$p RR_OUT=$out $envs $lowprio sh -c \"\$cmd\"") >>"$log" 2>&1
         rc=$?
         if [ $rc -ne 0 ]; then
             status=fail note="exit $rc"; [ $rc -eq 124 ] && note="timeout after ${tmo}s"
@@ -316,10 +326,27 @@ rr_gh_dispatch() { # <job>
         -f gh_runner="$(rr_cfg platform "$(rr_job_get "$job" platform)" gh_runner ubuntu-latest)"
 }
 
+# PR checks come first: while any pull_request run is waiting for a GitHub
+# runner (or the queue holds more than gh_max_queued runs), dispatch nothing.
+# Jobs stay queued here and go out once PR runs have their runners.
+rr_gh_runners_busy() {
+    local prq allq
+    [ "$(rr_ci gh_yield_to_pr 1)" = 1 ] || return 1
+    prq=$($RR_GH run list --status queued --limit 100 --json event \
+        --jq '[.[] | select(.event == "pull_request" or .event == "pull_request_target")] | length' 2>/dev/null) || return 0
+    allq=$($RR_GH run list --status queued --limit 100 --json event --jq 'length' 2>/dev/null) || return 0
+    [ "${prq:-0}" -gt 0 ] && { rr_log "yield: $prq PR run(s) waiting for runners; not dispatching"; return 0; }
+    [ "${allq:-0}" -gt "$(rr_ci gh_max_queued 0)" ] && { rr_log "yield: $allq run(s) queued on GitHub; not dispatching"; return 0; }
+    return 1
+}
+
 rr_remote_poll_once() {
     local slots inflight job key info id rs concl d st note
     slots=$(rr_ci remote_slots 4)
     inflight=$(ls "$RR_STATE/running/gh" 2>/dev/null | grep -c '\.job$' || true)
+    if [ -n "$(ls "$RR_STATE/queue/gh" 2>/dev/null)" ] && [ "$inflight" -lt "$slots" ] && rr_gh_runners_busy; then
+        slots=0
+    fi
     while [ "$inflight" -lt "$slots" ]; do
         job=$(rr_claim gh gh) || break
         if rr_gh_dispatch "$job" >>"$RR_STATE/logs/gh-dispatch.log" 2>&1; then
@@ -493,11 +520,34 @@ rr_ranges() {
     [ "$any" = 0 ]
 }
 
+# rr_enqueue_pinned <branch-label> <sha> <target> <platform>
+# Queue one target at one commit ahead of the round robin (priority prefix 0),
+# with any of its dependencies that have no result yet. Never waits.
+# Prints "queued", "pending" (already queued/running) or "known".
+rr_enqueue_pinned() {
+    local b sha t p key kind runner q d dk
+    b=$1 sha=$2 t=$3 p=$4
+    key=$(rr_key "$t" "$p" "$sha")
+    if [ -n "$(rr_result "$key")" ]; then echo known; return 0; fi
+    if [ -e "$RR_STATE/claims/$key" ]; then echo pending; return 0; fi
+    for d in $(rr_dep_closure "$t" "$p"); do
+        dk=$(rr_key "${d%@*}" "${d#*@}" "$sha")
+        [ -n "$(rr_result "$dk")" ] && continue
+        [ -e "$RR_STATE/claims/$dk" ] && continue
+        runner=$(rr_platform_runner "${d#*@}"); q="$runner-build"; [ "$runner" = gh ] && q=gh
+        rr_enqueue "$q" "00$(printf '%07d' 0)" "$dk" build "$b" "$sha" "${d%@*}" "${d#*@}"
+    done
+    kind=$(rr_cfg target "$t" kind build)
+    runner=$(rr_platform_runner "$p"); q="$runner-$kind"; [ "$runner" = gh ] && q=gh
+    rr_enqueue "$q" "01$(printf '%07d' 0)" "$key" "$kind" "$b" "$sha" "$t" "$p"
+    echo queued
+}
+
 # bisect: queue the middle untested commit (pinned, priority 0) of every broken range.
 # Commits whose content key already has a result are never rebuilt, so each bisect
 # step only spends a build on a commit that really changed the target's inputs.
 rr_bisect() {
-    local out b t p good bad c n mid key kind runner q d dk
+    local out b t p good bad c n mid st
     out=$(rr_ranges "$@" 2>/dev/null)
     printf '%s\n' "$out" | awk '$1=="BROKEN" && $5=="range"' | while read -r _ b t p _ rng _; do
         good=$(rr_git rev-parse "${rng%%..*}") bad=$(rr_git rev-parse "${rng#*..}")
@@ -508,21 +558,63 @@ rr_bisect() {
         n=$(grep -c . "$RR_STATE/suspects.tmp" || true)
         [ "$n" -gt 0 ] || continue
         mid=$(sed -n "$(( (n + 1) / 2 ))p" "$RR_STATE/suspects.tmp")
-        key=$(rr_key "$t" "$p" "$mid")
-        if [ -e "$RR_STATE/claims/$key" ]; then echo "already queued: $b $t $p $mid"; continue; fi
-        kind=$(rr_cfg target "$t" kind build)
-        for d in $(rr_dep_closure "$t" "$p"); do
-            dk=$(rr_key "${d%@*}" "${d#*@}" "$mid")
-            [ -n "$(rr_result "$dk")" ] && continue
-            [ -e "$RR_STATE/claims/$dk" ] && continue
-            runner=$(rr_platform_runner "${d#*@}"); q="$runner-build"; [ "$runner" = gh ] && q=gh
-            rr_enqueue "$q" "00$(printf '%07d' 0)" "$dk" build "$b" "$mid" "${d%@*}" "${d#*@}"
-        done
-        runner=$(rr_platform_runner "$p"); q="$runner-$kind"; [ "$runner" = gh ] && q=gh
-        rr_enqueue "$q" "01$(printf '%07d' 0)" "$key" "$kind" "$b" "$mid" "$t" "$p"
+        st=$(rr_enqueue_pinned "$b" "$mid" "$t" "$p")
+        if [ "$st" = pending ]; then echo "already queued: $b $t $p $mid"; continue; fi
         echo "queued bisect: $b $t $p at $(rr_git log -1 --format='%h %s' "$mid") ($n untested candidates)"
     done
     rm -f "$RR_STATE/suspects.tmp"
+}
+
+# commit: build/test record of ONE commit, read from the stored results. A
+# commit that was never built itself still resolves when its content key
+# matches a built commit (same inputs => same result; "via" names that commit).
+# --queue puts every missing (target, platform) ahead of the round robin.
+# Exit: 0 all pass/skip, 1 any fail/blocked, 3 some results still missing.
+rr_commit() {
+    local rev ft fp queue sha t p key st line via secs note qst rc missing bad
+    rev="" ft="" fp="" queue=0
+    while [ $# -gt 0 ]; do
+        case "$1" in -t) ft=$2; shift ;; -p) fp=$2; shift ;; --queue) queue=1 ;;
+            -*) rr_die "commit: unknown option $1" ;; *) rev=$1 ;; esac; shift
+    done
+    [ -n "$rev" ] || rr_die "commit needs a revision (sha, short sha, or branch)"
+    rr_mirror_init
+    sha=$(rr_git rev-parse -q --verify "$rev^{commit}" 2>/dev/null) ||
+        sha=$(rr_git rev-parse -q --verify "refs/rr/heads/$rev^{commit}" 2>/dev/null) || {
+        rr_git fetch -q --no-tags --depth=1 origin "$rev" 2>/dev/null &&
+            sha=$(rr_git rev-parse -q --verify "FETCH_HEAD^{commit}")
+    } || rr_die "commit: cannot resolve '$rev' (not fetched, and origin does not have it)"
+    echo "== $(rr_git log -1 --format='%h %an %cd: %s' --date=short "$sha" 2>/dev/null || echo "$sha")"
+    missing=0 bad=0
+    for t in $(rr_targets build; rr_targets test); do
+        [ -z "$ft" ] || [ "$ft" = "$t" ] || continue
+        for p in $(rr_target_platforms "$t"); do
+            [ -z "$fp" ] || [ "$fp" = "$p" ] || continue
+            key=$(rr_key "$t" "$p" "$sha")
+            line=$(cat "$RR_STATE/results/$key.status" 2>/dev/null || true)
+            if [ -n "$line" ]; then
+                st=$(printf '%s' "$line" | cut -f1); secs=$(printf '%s' "$line" | cut -f2)
+                note=$(printf '%s' "$line" | cut -f3); via=$(printf '%s' "$line" | cut -f4)
+                case "$via" in "$sha"|"") via="" ;; *) via=" via $(printf '%.10s' "$via") (same inputs)" ;; esac
+                case "$st" in fail|blocked) bad=1 ;; esac
+                printf '  %-8s %-14s %-28s %6ss%s%s  log=%s\n' "$st" "$t" "$p" "$secs" "$via" \
+                    "${note:+  [$note]}" "$RR_STATE/logs/$key.log"
+            elif [ "$(rr_platform_runner "$p")" = local ] && [ -n "$(rr_cfg platform "$p" requires)" ] &&
+                 ! (cd "$RR_ROOT" && sh -c "$(rr_cfg platform "$p" requires)") >/dev/null 2>&1; then
+                printf '  %-8s %-14s %-28s [requirement not met on this host]\n' skip "$t" "$p"
+            else
+                missing=1
+                st=untested
+                [ -e "$RR_STATE/claims/$key" ] && st=queued
+                if [ "$queue" = 1 ] && [ "$st" = untested ]; then
+                    qst=$(rr_enqueue_pinned pinned "$sha" "$t" "$p"); [ "$qst" = queued ] && st="queued (now)"
+                fi
+                printf '  %-8s %-14s %-28s key=%s\n' "$st" "$t" "$p" "$key"
+            fi
+        done
+    done
+    rc=0; [ "$missing" = 1 ] && rc=3; [ "$bad" = 1 ] && rc=1
+    return $rc
 }
 
 # ---------------------------------------------------------------- status ----
@@ -636,6 +728,7 @@ case "$cmd" in
     drain) rr_drain "$@" ;;
     ranges) rr_ranges "$@" ;;
     bisect) rr_bisect "$@" ;;
+    commit) rr_commit "$@" ;;
     retry)
         case "${1:-}" in
             --failed) grep -l "^fail" "$RR_STATE"/results/*.status 2>/dev/null | xargs rm -f ;;
