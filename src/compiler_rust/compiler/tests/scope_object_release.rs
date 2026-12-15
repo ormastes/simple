@@ -1660,3 +1660,398 @@ fn main() -> i64:
     assert!(before > 0 && after > 0);
     assert!(after - before < 32 * 1024, "RSS grew from {before} to {after} KiB");
 }
+
+#[test]
+fn scalar_option_read_methods_and_loop_locals_jit_and_negative_controls() {
+    let _guard = SERIAL.lock().unwrap();
+    let source = r#"extern fn rt_transient_array_scope_begin() -> bool
+extern fn rt_transient_array_scope_end() -> bool
+
+struct Inner:
+    v: i64
+
+struct Memo:
+    length: i64
+    inner: Inner
+
+var STASH_ANY: [any] = []
+
+fn make_memo(n: i64) -> Memo:
+    Memo(length: n, inner: Inner(v: n + 10))
+
+fn q_i64_is_some_and_unwrap(n: i64) -> i64:
+    var opt: i64? = if (n % 2) == 0:
+        Some((1 << 62) + n)
+    else:
+        nil
+    if opt.is_none():
+        opt = Some((1 << 62) + n + 1)
+    if opt.is_some():
+        return opt.unwrap() - (1 << 62)
+    0
+
+fn q_u64_is_some_and_unwrap(n: i64) -> i64:
+    var opt: Option<u64> = Some((n as u64) + 5u64)
+    if opt.is_some():
+        return (opt.unwrap() as i64)
+    0
+
+fn q_u64_nullable_is_some_and_unwrap_or(n: i64) -> i64:
+    var opt: u64? = Some((n as u64) + 5u64)
+    if opt.is_some():
+        return opt.unwrap_or(0) as i64
+    0
+
+fn return_unwrap_or(c: bool, n: i64) -> i64:
+    var opt: Option<i64> = if c:
+        Some((1 << 62) + n)
+    else:
+        None
+    opt.unwrap_or((1 << 62) + 7) - (1 << 62)
+
+fn option_unwrap_or_scalar_sinks(c: bool, n: i64) -> i64:
+    var opt: Option<i64> = if c:
+        Some((1 << 62) + n)
+    else:
+        Option.None()
+    var bopt: Option<bool> = if c:
+        Some(true)
+    else:
+        None
+    val a: i64 = opt.unwrap_or((1 << 62) + 4)
+    var b: i64 = 0
+    b = opt.unwrap_or((1 << 62) + 6)
+    val d: i64 = (opt.unwrap_or((1 << 62) + 1) - (1 << 62)) as i64
+    val e: i64 = opt.unwrap_or((1 << 62) + 2) as i64
+    val bonus = if bopt.unwrap_or(false): 1 else: 0
+    (a - (1 << 62)) + (b - (1 << 62)) + d + (e - (1 << 62)) + bonus
+
+fn while_loop_local_wrapped_and_scalar(n: i64) -> i64:
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < n:
+        var opt: Option<i64> = if (i % 2) == 0:
+            Some((1 << 62) + i)
+        else:
+            None
+        var qopt: i64? = Some((1 << 62) + i + 1)
+        var r: Option<Memo> = match (i % 3):
+            case 0: Option.Some(make_memo(i))
+            case 1: Some(Memo(length: i + 2, inner: Inner(v: 3)))
+            case _: Option.None()
+        var res: Result<Memo, text> = if (i % 2) == 0:
+            Result.Ok(Memo(length: i + 1, inner: Inner(v: 4)))
+        else:
+            Result.Err("skip")
+        if i == 1:
+            opt = Some((1 << 62) + 5)
+            val v: i64 = opt.unwrap_or(0)
+            acc = acc + (v - (1 << 62)) + r.unwrap().inner.v
+            i = i + 1
+            continue
+        if i == 3:
+            res = Ok(make_memo(i))
+            acc = acc + (qopt.unwrap() - (1 << 62)) + res.unwrap().inner.v
+            break
+        val ov: i64 = opt.unwrap_or((1 << 62) + 1)
+        acc = acc + (ov - (1 << 62)) + (qopt.unwrap() - (1 << 62))
+        if r.is_some():
+            acc = acc + r.unwrap().inner.v
+        if res.is_ok():
+            acc = acc + res.unwrap().inner.v
+        i = i + 1
+    acc
+
+fn while_scope_token_cleanup(n: i64) -> i64:
+    if not rt_transient_array_scope_begin():
+        return -1
+    var i: i64 = 0
+    var acc: i64 = 0
+    while i < n:
+        var opt: i64? = Some((1 << 62) + i)
+        if opt.is_some():
+            acc = acc + (opt.unwrap() - (1 << 62))
+        i = i + 1
+    if not rt_transient_array_scope_end():
+        return -2
+    acc
+
+fn neg_unwrap_or_untyped_binding(n: i64) -> i64:
+    val opt: Option<i64> = Some((1 << 62) + n)
+    val leaked = opt.unwrap_or(0)
+    (leaked as i64) - (1 << 62)
+
+fn neg_unwrap_or_any_return(n: i64) -> any:
+    val opt: Option<i64> = Some((1 << 62) + n)
+    opt.unwrap_or(0)
+
+fn neg_unwrap_or_stashed(n: i64) -> i64:
+    val opt: Option<i64> = Some((1 << 62) + n)
+    STASH_ANY.push(opt.unwrap_or(0))
+    (STASH_ANY[0] as i64) - (1 << 62)
+
+fn neg_unwrap_or_captured(n: i64) -> i64:
+    val opt: Option<i64> = Some((1 << 62) + n)
+    val f = \: (opt.unwrap_or(0) as i64) - (1 << 62)
+    f()
+
+fn neg_while_local_escape_outer(n: i64) -> i64:
+    var outer: Option<Memo> = None
+    var i: i64 = 0
+    while i < n:
+        val r: Option<Memo> = Some(make_memo(i))
+        if i == 2:
+            outer = r
+            break
+        i = i + 1
+    if outer.is_some():
+        return outer.unwrap().inner.v
+    0
+
+fn main() -> i64:
+    val a = q_i64_is_some_and_unwrap(4) + q_i64_is_some_and_unwrap(5)
+    val b = q_u64_is_some_and_unwrap(3) + q_u64_nullable_is_some_and_unwrap_or(3)
+    val c = return_unwrap_or(true, 9) + return_unwrap_or(false, 9)
+    val d = option_unwrap_or_scalar_sinks(true, 3) + option_unwrap_or_scalar_sinks(false, 3)
+    val e = while_loop_local_wrapped_and_scalar(6)
+    val f = while_scope_token_cleanup(4)
+    val g = neg_unwrap_or_untyped_binding(2)
+    val h = (neg_unwrap_or_any_return(4) as i64) - (1 << 62)
+    val j = neg_unwrap_or_stashed(5) + neg_unwrap_or_captured(6)
+    val k = neg_while_local_escape_outer(5)
+    a + b + c + d + e + f + g + h + j + k
+"#;
+    for jit_lane in [true, false] {
+        let jit = compile(source, jit_lane, |module| {
+            let calls = |fn_name: &str, target_name: &str| {
+                module
+                    .functions
+                    .iter()
+                    .find(|f| f.name == fn_name)
+                    .unwrap()
+                    .blocks
+                    .iter()
+                    .flat_map(|b| &b.instructions)
+                    .filter(|inst| matches!(inst, mir::MirInst::Call { target, .. } if target.name() == target_name))
+                    .count()
+            };
+            assert_eq!(
+                calls("q_i64_is_some_and_unwrap", "rt_option_release_local") > 0,
+                jit_lane,
+                "jit_lane={jit_lane}"
+            );
+            assert_eq!(
+                calls("q_u64_is_some_and_unwrap", "rt_option_release_local") > 0,
+                jit_lane,
+                "jit_lane={jit_lane}"
+            );
+            assert_eq!(
+                calls("q_u64_nullable_is_some_and_unwrap_or", "rt_option_release_local") > 0,
+                jit_lane,
+                "jit_lane={jit_lane}"
+            );
+            assert_eq!(
+                calls("return_unwrap_or", "rt_option_release_local") > 0,
+                jit_lane,
+                "jit_lane={jit_lane}"
+            );
+            assert_eq!(
+                calls("option_unwrap_or_scalar_sinks", "rt_option_release_local") > 0,
+                jit_lane,
+                "jit_lane={jit_lane}"
+            );
+            assert_eq!(
+                calls("while_loop_local_wrapped_and_scalar", "rt_option_release_local") > 0,
+                jit_lane,
+                "jit_lane={jit_lane}"
+            );
+            assert!(calls("while_loop_local_wrapped_and_scalar", "rt_enum_release_fresh") > 0);
+            assert_eq!(
+                calls("while_scope_token_cleanup", "rt_option_release_local") > 0,
+                jit_lane,
+                "jit_lane={jit_lane}"
+            );
+            assert_eq!(
+                calls("while_scope_token_cleanup", "rt_object_release_ok") > 0,
+                jit_lane,
+                "jit_lane={jit_lane}"
+            );
+            for neg in [
+                "neg_unwrap_or_untyped_binding",
+                "neg_unwrap_or_any_return",
+                "neg_unwrap_or_stashed",
+                "neg_unwrap_or_captured",
+            ] {
+                assert_eq!(calls(neg, "rt_option_release_local"), 0, "{neg}");
+            }
+            assert_eq!(calls("neg_while_local_escape_outer", "rt_enum_release_fresh"), 0);
+        })
+        .unwrap_or_else(|e| panic!("jit_lane={jit_lane}: {e}"));
+        // a = 4 + 6 = 10
+        // b = 8 + 8 = 16
+        // c = 9 + 7 = 16
+        // d = (3+3+3+3+1) + (4+6+1+2+0) = 13 + 13 = 26
+        // e = i0:(0+1+10+4) + i1:(5+3) + i2:(2+3+4) + i3:(4+13) = 15 + 8 + 9 + 17 = 49
+        // f = 0+1+2+3 = 6
+        // g = 2
+        // h = 4
+        // j = 5 + 6 = 11
+        // k = 12
+        // sum = 10 + 16 + 16 + 26 + 49 + 6 + 2 + 4 + 11 + 12 = 152
+        assert_eq!(unsafe { jit.call_i64_void("main") }.unwrap(), 152, "jit_lane={jit_lane}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn loop_local_option_result_and_unwrap_or_bound_memory() {
+    let _guard = SERIAL.lock().unwrap();
+    let source = r#"struct Inner:
+    v: i64
+
+struct Memo:
+    length: i64
+    inner: Inner
+
+fn make_memo(n: i64) -> Memo:
+    Memo(length: n, inner: Inner(v: 1))
+
+fn main() -> i64:
+    var i: i64 = 0
+    var total: i64 = 0
+    while i < 200000:
+        var opt: Option<i64> = if (i % 3) == 0:
+            Some((1 << 62) + 2)
+        else:
+            None
+        var qopt: i64? = Some((1 << 62) + 1)
+        var wopt: Option<Memo> = match (i % 3):
+            case 0: Option.Some(make_memo(i))
+            case 1: Some(Memo(length: i + 1, inner: Inner(v: 1)))
+            case _: Option.None()
+        var wres: Result<Memo, text> = if (i % 2) == 0:
+            Result.Ok(Memo(length: i, inner: Inner(v: 1)))
+        else:
+            Result.Err("odd")
+        if (i % 5) == 0:
+            val ov: i64 = opt.unwrap_or((1 << 62) + 1)
+            total = total + (ov - (1 << 62)) + (qopt.unwrap() - (1 << 62))
+            i = i + 1
+            continue
+        val ov: i64 = opt.unwrap_or((1 << 62) + 1)
+        total = total + (ov - (1 << 62))
+        if qopt.is_some():
+            total = total + (qopt.unwrap() - (1 << 62))
+        if wopt.is_some():
+            total = total + wopt.unwrap().inner.v
+        if wres.is_ok():
+            total = total + wres.unwrap().inner.v
+        i = i + 1
+    total
+"#;
+    let jit = compile(source, true, |module| {
+        let count_calls = |target_name: &str| {
+            module
+                .functions
+                .iter()
+                .find(|f| f.name == "main")
+                .unwrap()
+                .blocks
+                .iter()
+                .flat_map(|b| &b.instructions)
+                .filter(|inst| matches!(inst, mir::MirInst::Call { target, .. } if target.name() == target_name))
+                .count()
+        };
+        assert!(count_calls("rt_option_release_local") > 0);
+        assert!(count_calls("rt_enum_release_fresh") > 0);
+        assert!(count_calls("rt_free") > 0);
+    })
+    .unwrap();
+    let before = simple_runtime::mem_snapshot::rt_process_rss_kib();
+    let checksum = unsafe { jit.call_i64_void("main") }.unwrap();
+    let after = simple_runtime::mem_snapshot::rt_process_rss_kib();
+    // 200,000 iterations:
+    // - opt: 66,667 Some(2) + 133,333 None(1) => 266,667
+    // - qopt: 200,000 * 1 => 200,000
+    // - non-skipped (i % 5 != 0 => 160,000 iterations):
+    //   - wopt Some when i % 3 != 2 and i % 5 != 0: total 133,334 minus (i % 15 in {0,1,3,4,6,7,9,10,12,13} -> wait: 0,3,6,9,12 and 1,4,7,10,13 -> skip i % 15 in {0,10} -> 8/15 * 200000 = 106,667)
+    //   - wres Ok when i % 2 == 0 and i % 5 != 0: 4/10 * 200000 = 80,000
+    // Total = 266,667 + 200,000 + 106,667 + 80,000 = 653,334
+    assert_eq!(checksum, 653_334);
+    assert!(before > 0 && after > 0);
+    assert!(after - before < 32 * 1024, "RSS grew from {before} to {after} KiB");
+}
+
+#[test]
+fn suffix_guessed_custom_unwrap_or_rejects_scalar_option_release() {
+    let _guard = SERIAL.lock().unwrap();
+    let source = r#"class CustomWrap:
+    v: i64
+
+    fn unwrap_or(d: i64) -> i64:
+        self.v + d
+
+fn neg_suffix_guessed_unwrap_or(n: i64) -> i64:
+    val opt: Option<i64> = Some((1 << 62) + n)
+    val x = opt.unwrap_or(0)
+    if x == 0:
+        return -1
+    val wrap = CustomWrap(v: 3)
+    wrap.unwrap_or(4) + (opt.unwrap() - (1 << 62))
+
+fn main() -> i64:
+    neg_suffix_guessed_unwrap_or(5) + neg_suffix_guessed_unwrap_or(9)
+"#;
+
+    // Confirm HIR actually suffix-guessed TypeId::I64 on `opt.unwrap_or(0)` so
+    // the negative gate is non-vacuously exercised.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let main_path = dir.path().join("main.spl");
+    fs::write(&main_path, source).unwrap();
+    interpreter::clear_module_cache();
+    interpreter::clear_interpreter_state();
+    let ast_module =
+        simple_compiler::pipeline::module_loader::load_module_with_imports(&main_path, &mut HashSet::new()).unwrap();
+    let hir_module = hir::lower(&ast_module).unwrap();
+    let probe = hir_module
+        .functions
+        .iter()
+        .find(|f| f.name == "neg_suffix_guessed_unwrap_or")
+        .unwrap();
+    let has_i64_guessed_unwrap_or = probe.body.iter().any(|stmt| {
+        matches!(
+            stmt,
+            hir::HirStmt::Let { value: Some(v), .. }
+                if v.ty == hir::TypeId::I64
+                    && matches!(&v.kind, hir::HirExprKind::MethodCall { method, args, .. } if method == "unwrap_or" && args.len() == 1)
+        )
+    });
+    assert!(
+        has_i64_guessed_unwrap_or,
+        "expected HIR to suffix-guess TypeId::I64 on opt.unwrap_or(0)"
+    );
+
+    for jit_lane in [true, false] {
+        let jit = compile(source, jit_lane, |module| {
+            let releases = module
+                .functions
+                .iter()
+                .find(|f| f.name == "neg_suffix_guessed_unwrap_or")
+                .unwrap()
+                .blocks
+                .iter()
+                .flat_map(|b| &b.instructions)
+                .filter(|inst| {
+                    matches!(
+                        inst,
+                        mir::MirInst::Call { target, .. } if target.name() == "rt_option_release_local"
+                    )
+                })
+                .count();
+            assert_eq!(releases, 0, "jit_lane={jit_lane}");
+        })
+        .unwrap_or_else(|e| panic!("jit_lane={jit_lane}: {e}"));
+        // (7 + 5) + (7 + 9) = 12 + 16 = 28
+        assert_eq!(unsafe { jit.call_i64_void("main") }.unwrap(), 28, "jit_lane={jit_lane}");
+    }
+}

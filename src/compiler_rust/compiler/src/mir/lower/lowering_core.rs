@@ -318,8 +318,13 @@ pub(super) struct ExampleScope {
 pub(super) enum WrappedConfirmProof {
     Concrete(TypeId),
     PolymorphicOption(TypeId),
-    PolymorphicResult(TypeId),
-    PolymorphicResultErr,
+    PolymorphicResult {
+        payload: TypeId,
+        requires_err_gated: bool,
+    },
+    PolymorphicResultErr {
+        scalar_err: bool,
+    },
     PolymorphicNone,
     PolymorphicPanic,
 }
@@ -403,6 +408,8 @@ pub struct MirLowerer<'a> {
     pub(super) literal_releases: bool,
     /// Fresh scalar Option locals may use the JIT runtime's enum-box cleanup.
     pub(super) scalar_option_releases: bool,
+    /// True when the module defines a body for a variant-test runtime symbol.
+    pub(super) variant_tests_shadowed: bool,
     /// Locals of the current function whose `Let` stored a fresh array buffer
     /// raw into the slot (literal or emitted `rt_array_copy`), with the slot
     /// type. A release needs this AND `array_move_sites.block_release_locals`.
@@ -763,6 +770,7 @@ impl<'a> MirLowerer<'a> {
             struct_releases: true,
             literal_releases: false,
             scalar_option_releases: false,
+            variant_tests_shadowed: false,
             block_release_ready: HashMap::new(),
             borrow_summary: Default::default(),
             last_plain_call: None,
@@ -889,6 +897,7 @@ impl<'a> MirLowerer<'a> {
             struct_releases: true,
             literal_releases: false,
             scalar_option_releases: false,
+            variant_tests_shadowed: false,
             block_release_ready: HashMap::new(),
             borrow_summary: Default::default(),
             last_plain_call: None,
@@ -1687,9 +1696,41 @@ impl<'a> MirLowerer<'a> {
     }
 
     pub(super) fn is_unparameterized_builtin_wrapper(&self, ty: TypeId, expected_name: &str) -> bool {
-        self.type_registry
-            .is_some_and(|registry| registry.get_type_name(ty) == Some(expected_name))
-            && self.wrapped_value_struct(ty).is_none()
+        let Some(registry) = self.type_registry else {
+            return false;
+        };
+        let Some(crate::hir::HirType::Enum {
+            name,
+            variants,
+            generic_params,
+            is_generic_template,
+            type_bindings,
+        }) = registry.get(ty)
+        else {
+            return false;
+        };
+        if name != expected_name || self.wrapped_value_struct(ty).is_some() {
+            return false;
+        }
+        if *is_generic_template || (!generic_params.is_empty() && type_bindings.is_empty()) {
+            return true;
+        }
+        let has_any_payload = |variant_name: &str| {
+            variants
+                .iter()
+                .find(|(v, _)| v == variant_name)
+                .and_then(|(_, payload)| payload.as_ref())
+                .is_some_and(|fields| fields.len() == 1 && fields[0] == TypeId::ANY)
+        };
+        match expected_name {
+            "Option" => has_any_payload("Some") || type_bindings.get("T") == Some(&TypeId::ANY),
+            "Result" => {
+                (has_any_payload("Ok") && has_any_payload("Err"))
+                    || (type_bindings.get("T") == Some(&TypeId::ANY)
+                        && type_bindings.get("E") == Some(&TypeId::ANY))
+            }
+            _ => false,
+        }
     }
 
     pub(super) fn wrapped_expr_type_ok(&self, slot_ty: TypeId, is_option: bool, expr_ty: TypeId) -> bool {
@@ -1710,8 +1751,13 @@ impl<'a> MirLowerer<'a> {
                 WrappedConfirmProof::Concrete(t) => self.same_wrapped_type(slot_ty, t),
                 WrappedConfirmProof::PolymorphicOption(payload) => shape.is_option && shape.payload == payload,
                 WrappedConfirmProof::PolymorphicNone => shape.is_option,
-                WrappedConfirmProof::PolymorphicResult(payload) => !shape.is_option && shape.payload == payload,
-                WrappedConfirmProof::PolymorphicResultErr => !shape.is_option,
+                WrappedConfirmProof::PolymorphicResult {
+                    payload,
+                    requires_err_gated,
+                } => !shape.is_option && shape.payload == payload && (!requires_err_gated || shape.err_gated),
+                WrappedConfirmProof::PolymorphicResultErr { scalar_err } => {
+                    !shape.is_option && (shape.err_gated || scalar_err)
+                }
                 WrappedConfirmProof::PolymorphicPanic => true,
             };
         }
@@ -1739,8 +1785,8 @@ impl<'a> MirLowerer<'a> {
         if self.is_unparameterized_builtin_wrapper(slot_ty, "Result") {
             return match proof {
                 WrappedConfirmProof::Concrete(t) => self.wrapped_value_struct(t).is_some_and(|s| !s.is_option),
-                WrappedConfirmProof::PolymorphicResult(_)
-                | WrappedConfirmProof::PolymorphicResultErr
+                WrappedConfirmProof::PolymorphicResult { .. }
+                | WrappedConfirmProof::PolymorphicResultErr { .. }
                 | WrappedConfirmProof::PolymorphicPanic => true,
                 _ => false,
             };
@@ -1771,16 +1817,40 @@ impl<'a> MirLowerer<'a> {
             (WrappedConfirmProof::PolymorphicNone, WrappedConfirmProof::PolymorphicNone) => {
                 Some(WrappedConfirmProof::PolymorphicNone)
             }
-            (WrappedConfirmProof::PolymorphicResult(p1), WrappedConfirmProof::PolymorphicResult(p2)) => {
-                (p1 == p2).then_some(WrappedConfirmProof::PolymorphicResult(p1))
-            }
-            (WrappedConfirmProof::PolymorphicResult(p), WrappedConfirmProof::PolymorphicResultErr)
-            | (WrappedConfirmProof::PolymorphicResultErr, WrappedConfirmProof::PolymorphicResult(p)) => {
-                Some(WrappedConfirmProof::PolymorphicResult(p))
-            }
-            (WrappedConfirmProof::PolymorphicResultErr, WrappedConfirmProof::PolymorphicResultErr) => {
-                Some(WrappedConfirmProof::PolymorphicResultErr)
-            }
+            (
+                WrappedConfirmProof::PolymorphicResult {
+                    payload: p1,
+                    requires_err_gated: r1,
+                },
+                WrappedConfirmProof::PolymorphicResult {
+                    payload: p2,
+                    requires_err_gated: r2,
+                },
+            ) => (p1 == p2).then_some(WrappedConfirmProof::PolymorphicResult {
+                payload: p1,
+                requires_err_gated: r1 || r2,
+            }),
+            (
+                WrappedConfirmProof::PolymorphicResult {
+                    payload,
+                    requires_err_gated,
+                },
+                WrappedConfirmProof::PolymorphicResultErr { scalar_err },
+            )
+            | (
+                WrappedConfirmProof::PolymorphicResultErr { scalar_err },
+                WrappedConfirmProof::PolymorphicResult {
+                    payload,
+                    requires_err_gated,
+                },
+            ) => Some(WrappedConfirmProof::PolymorphicResult {
+                payload,
+                requires_err_gated: requires_err_gated || !scalar_err,
+            }),
+            (
+                WrappedConfirmProof::PolymorphicResultErr { scalar_err: s1 },
+                WrappedConfirmProof::PolymorphicResultErr { scalar_err: s2 },
+            ) => Some(WrappedConfirmProof::PolymorphicResultErr { scalar_err: s1 && s2 }),
             _ => None,
         }
     }
@@ -1822,6 +1892,9 @@ impl<'a> MirLowerer<'a> {
     }
 
     pub(super) fn wrapped_value_struct(&self, ty: TypeId) -> Option<super::returned_struct_free::WrappedStruct> {
+        if self.variant_tests_shadowed {
+            return None;
+        }
         let registry = self.type_registry?;
         let is_option = match registry.get_type_name(ty)? {
             "Result" => false,
@@ -4101,6 +4174,7 @@ impl<'a> MirLowerer<'a> {
         // `rt_enum_check_variant` hijacks the variant tests the wrapped lanes
         // trust (todo 898 c): it frees no wrapped value.
         let variant_tests_shadowed = super::returned_struct_free::defines_variant_test_body(&hir.functions);
+        self.variant_tests_shadowed = variant_tests_shadowed;
         self.scalar_option_releases = self.block_array_release
             && self.struct_releases
             && hir.aop_advices.is_empty()

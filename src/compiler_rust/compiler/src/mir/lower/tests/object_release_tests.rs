@@ -949,3 +949,145 @@ fn object_token_slots_follow_lambda_parameter_slots() {
     let last_param = params.into_iter().max().expect("lambda parameter");
     assert!(tokens.into_iter().all(|slot| slot > last_param));
 }
+
+#[test]
+fn wave6_p2_unparameterized_wrapper_err_gating_and_float_some_consistency() {
+    use crate::hir::{HirExpr, HirExprKind, HirType, TypeId, TypeRegistry};
+    use crate::mir::lower::lowering_core::{MirLowerer, WrappedConfirmProof};
+    use crate::mir::lower::returned_struct_free::is_direct_float_some;
+
+    let mut registry = TypeRegistry::new();
+    let memo_ty = registry.register_named(
+        "Memo".to_string(),
+        HirType::Struct {
+            name: "Memo".to_string(),
+            fields: vec![("v".to_string(), TypeId::I64)],
+            has_snapshot: false,
+            generic_params: Vec::new(),
+            is_generic_template: false,
+            type_bindings: Default::default(),
+        },
+    );
+    let opt_unparam = registry.register(HirType::Enum {
+        name: "Option".to_string(),
+        variants: vec![
+            ("Some".to_string(), Some(vec![TypeId::ANY])),
+            ("None".to_string(), None),
+        ],
+        generic_params: vec!["T".to_string()],
+        is_generic_template: false,
+        type_bindings: std::collections::HashMap::from([("T".to_string(), TypeId::ANY)]),
+    });
+    let res_unparam = registry.register(HirType::Enum {
+        name: "Result".to_string(),
+        variants: vec![
+            ("Ok".to_string(), Some(vec![TypeId::ANY])),
+            ("Err".to_string(), Some(vec![TypeId::ANY])),
+        ],
+        generic_params: vec!["T".to_string(), "E".to_string()],
+        is_generic_template: false,
+        type_bindings: std::collections::HashMap::from([
+            ("T".to_string(), TypeId::ANY),
+            ("E".to_string(), TypeId::ANY),
+        ]),
+    });
+    let opt_i64 = registry.register(HirType::Enum {
+        name: "Option".to_string(),
+        variants: vec![
+            ("Some".to_string(), Some(vec![TypeId::I64])),
+            ("None".to_string(), None),
+        ],
+        generic_params: vec!["T".to_string()],
+        is_generic_template: false,
+        type_bindings: std::collections::HashMap::from([("T".to_string(), TypeId::I64)]),
+    });
+    let res_i64_text = registry.register(HirType::Enum {
+        name: "Result".to_string(),
+        variants: vec![
+            ("Ok".to_string(), Some(vec![TypeId::I64])),
+            ("Err".to_string(), Some(vec![TypeId::STRING])),
+        ],
+        generic_params: vec!["T".to_string(), "E".to_string()],
+        is_generic_template: false,
+        type_bindings: std::collections::HashMap::from([
+            ("T".to_string(), TypeId::I64),
+            ("E".to_string(), TypeId::STRING),
+        ]),
+    });
+    let res_memo_i64 = registry.register(HirType::Enum {
+        name: "Result".to_string(),
+        variants: vec![
+            ("Ok".to_string(), Some(vec![memo_ty])),
+            ("Err".to_string(), Some(vec![TypeId::I64])),
+        ],
+        generic_params: vec!["T".to_string(), "E".to_string()],
+        is_generic_template: false,
+        type_bindings: std::collections::HashMap::from([
+            ("T".to_string(), memo_ty),
+            ("E".to_string(), TypeId::I64),
+        ]),
+    });
+    let res_memo_text = registry.register(HirType::Enum {
+        name: "Result".to_string(),
+        variants: vec![
+            ("Ok".to_string(), Some(vec![memo_ty])),
+            ("Err".to_string(), Some(vec![TypeId::STRING])),
+        ],
+        generic_params: vec!["T".to_string(), "E".to_string()],
+        is_generic_template: false,
+        type_bindings: std::collections::HashMap::from([
+            ("T".to_string(), memo_ty),
+            ("E".to_string(), TypeId::STRING),
+        ]),
+    });
+
+    let mut type_value_kinds = std::collections::HashMap::new();
+    type_value_kinds.insert("Memo".to_string(), true);
+
+    let mut lowerer = MirLowerer::new().with_type_registry(&registry);
+    lowerer.type_value_kinds = type_value_kinds;
+
+    assert!(lowerer.is_unparameterized_builtin_wrapper(opt_unparam, "Option"));
+    assert!(lowerer.is_unparameterized_builtin_wrapper(res_unparam, "Result"));
+    assert!(!lowerer.is_unparameterized_builtin_wrapper(opt_i64, "Option"));
+    assert!(!lowerer.is_unparameterized_builtin_wrapper(res_i64_text, "Result"));
+    assert!(!lowerer.is_unparameterized_builtin_wrapper(res_memo_i64, "Result"));
+    assert!(!lowerer.is_unparameterized_builtin_wrapper(res_memo_text, "Result"));
+
+    let ok_proof = WrappedConfirmProof::PolymorphicResult {
+        payload: memo_ty,
+        requires_err_gated: false,
+    };
+    let text_err_proof = WrappedConfirmProof::PolymorphicResultErr { scalar_err: false };
+    let scalar_err_proof = WrappedConfirmProof::PolymorphicResultErr { scalar_err: true };
+
+    let merged_text = lowerer
+        .merge_wrapped_confirm_proof(ok_proof, text_err_proof)
+        .expect("Ok + Err(text) merges");
+    assert!(!lowerer.wrapped_proof_matches_slot(merged_text, res_memo_i64, true));
+    assert!(lowerer.wrapped_proof_matches_slot(merged_text, res_memo_text, true));
+    assert!(!lowerer.wrapped_proof_matches_slot(merged_text, res_i64_text, true));
+
+    let merged_scalar = lowerer
+        .merge_wrapped_confirm_proof(ok_proof, scalar_err_proof)
+        .expect("Ok + Err(i64) merges");
+    assert!(lowerer.wrapped_proof_matches_slot(merged_scalar, res_memo_i64, true));
+    assert!(lowerer.wrapped_proof_matches_slot(merged_scalar, res_memo_text, true));
+
+    for ctor_name in ["Some", "Option.Some", "Option::Some", "Option.some", "Option::some"] {
+        let expr = HirExpr {
+            kind: HirExprKind::Call {
+                func: Box::new(HirExpr {
+                    kind: HirExprKind::Global(ctor_name.to_string()),
+                    ty: TypeId::ANY,
+                }),
+                args: vec![HirExpr {
+                    kind: HirExprKind::Float(1.5),
+                    ty: TypeId::F64,
+                }],
+            },
+            ty: TypeId::ANY,
+        };
+        assert!(is_direct_float_some(&expr), "{ctor_name} must match is_direct_float_some");
+    }
+}

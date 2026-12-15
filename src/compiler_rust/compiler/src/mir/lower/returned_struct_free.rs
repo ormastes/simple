@@ -54,7 +54,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::hir::{HirExpr, HirExprKind, HirFunction, HirStmt, TypeId};
+use crate::hir::{BinOp, HirExpr, HirExprKind, HirFunction, HirStmt, TypeId};
 
 use super::array_move::{
     borrow_summary_def_ok, borrow_summary_def_ok_with, borrow_summary_name_ok, child_stmt_lists, count_mentions_stmt, expr_children,
@@ -792,7 +792,7 @@ pub(super) fn is_direct_float_some(e: &HirExpr) -> bool {
     let HirExprKind::Global(name) = &func.kind else {
         return false;
     };
-    (name == "Some" || MirLowerer::split_enum_qualified_name(name) == Some(("Option", "Some")))
+    (name == "Some" || matches!(MirLowerer::split_enum_qualified_name(name), Some(("Option", "Some" | "some"))))
         && matches!(args.as_slice(), [arg] if matches!(arg.ty, TypeId::F32 | TypeId::F64))
 }
 
@@ -1832,6 +1832,7 @@ pub(crate) fn compute_struct_return_releases(
                         && !super::array_move::is_module_init_function(&func.name)
                         && scalar_option_write_kind(v).is_some_and(|(init_some, _)| {
                             scalar_option_local_is_private(
+                                func.return_type,
                                 &func.body,
                                 &list[i + 1..],
                                 l,
@@ -2238,29 +2239,203 @@ pub(super) fn scalar_option_write_kind(e: &HirExpr) -> Option<(usize, usize)> {
     }
 }
 
+fn is_decoded_scalar_read_ty(ty: TypeId) -> bool {
+    is_direct_scalar_option_payload(ty) || matches!(ty, TypeId::F64 | TypeId::F32)
+}
+
+fn is_numeric_cast_scalar_ty(ty: TypeId) -> bool {
+    matches!(
+        ty,
+        TypeId::I8
+            | TypeId::I16
+            | TypeId::I32
+            | TypeId::I64
+            | TypeId::U8
+            | TypeId::U16
+            | TypeId::U32
+            | TypeId::U64
+            | TypeId::F32
+            | TypeId::F64
+    )
+}
+
+fn is_concrete_binop_scalar_ty(ty: TypeId) -> bool {
+    matches!(
+        ty,
+        TypeId::I8
+            | TypeId::I16
+            | TypeId::I32
+            | TypeId::I64
+            | TypeId::U8
+            | TypeId::U16
+            | TypeId::U32
+            | TypeId::F32
+            | TypeId::F64
+    )
+}
+
+fn collect_safe_scalar_unwrap_or_calls(
+    func_return_type: TypeId,
+    body: &[HirStmt],
+    after_binding: &[HirStmt],
+    local: usize,
+) -> HashSet<*const HirExpr> {
+    let is_local_unwrap_or = |e: &HirExpr| -> bool {
+        e.ty == TypeId::ANY
+            && matches!(
+                &e.kind,
+                HirExprKind::MethodCall { receiver, method, args, .. }
+                    if method == "unwrap_or"
+                        && args.len() == 1
+                        && matches!(receiver.kind, HirExprKind::Local(i) if i == local)
+            )
+    };
+    fn walk_expr(
+        e: &HirExpr,
+        is_local_unwrap_or: &dyn Fn(&HirExpr) -> bool,
+        out: &mut HashSet<*const HirExpr>,
+    ) {
+        match &e.kind {
+            HirExprKind::Block(_)
+            | HirExprKind::UnsafeBlock { .. }
+            | HirExprKind::Lambda { .. }
+            | HirExprKind::GeneratorCreate { .. }
+            | HirExprKind::FutureCreate { .. }
+            | HirExprKind::ActorSpawn { .. } => return,
+            HirExprKind::Cast { expr: inner, .. } if is_numeric_cast_scalar_ty(e.ty) && is_local_unwrap_or(inner) => {
+                out.insert(inner.as_ref() as *const HirExpr);
+            }
+            HirExprKind::Binary { op, left, right }
+                if matches!(
+                    op,
+                    BinOp::Add
+                        | BinOp::Sub
+                        | BinOp::Mul
+                        | BinOp::Div
+                        | BinOp::Mod
+                        | BinOp::Lt
+                        | BinOp::Gt
+                        | BinOp::LtEq
+                        | BinOp::GtEq
+                        | BinOp::BitAnd
+                        | BinOp::BitOr
+                        | BinOp::BitXor
+                        | BinOp::ShiftLeft
+                        | BinOp::ShiftRight
+                ) =>
+            {
+                if is_local_unwrap_or(left) && is_concrete_binop_scalar_ty(right.ty) {
+                    out.insert(left.as_ref() as *const HirExpr);
+                }
+                if is_local_unwrap_or(right) && is_concrete_binop_scalar_ty(left.ty) {
+                    out.insert(right.as_ref() as *const HirExpr);
+                }
+            }
+            HirExprKind::If { condition, .. } if is_local_unwrap_or(condition) => {
+                out.insert(condition.as_ref() as *const HirExpr);
+            }
+            _ => {}
+        }
+        let mut children = Vec::new();
+        expr_children(e, &mut children);
+        for c in children {
+            walk_expr(c, is_local_unwrap_or, out);
+        }
+    }
+    let mut out = HashSet::new();
+    let tail_stmt_ptr = body.last().map(|s| s as *const HirStmt);
+    visit_lists(after_binding, &mut |list| {
+        for stmt in list {
+            match stmt {
+                HirStmt::Let {
+                    ty,
+                    value: Some(v),
+                    ..
+                } if is_decoded_scalar_read_ty(*ty) && is_local_unwrap_or(v) => {
+                    out.insert(v as *const HirExpr);
+                }
+                HirStmt::Assign { target, value }
+                    if matches!(target.kind, HirExprKind::Local(_) | HirExprKind::FieldAccess { .. })
+                        && is_decoded_scalar_read_ty(target.ty)
+                        && is_local_unwrap_or(value) =>
+                {
+                    out.insert(value as *const HirExpr);
+                }
+                HirStmt::Return(Some(v))
+                    if is_decoded_scalar_read_ty(func_return_type) && is_local_unwrap_or(v) =>
+                {
+                    out.insert(v as *const HirExpr);
+                }
+                HirStmt::Expr(v)
+                    if tail_stmt_ptr == Some(stmt as *const HirStmt)
+                        && is_decoded_scalar_read_ty(func_return_type)
+                        && is_local_unwrap_or(v) =>
+                {
+                    out.insert(v as *const HirExpr);
+                }
+                HirStmt::If { condition, .. } | HirStmt::While { condition, .. }
+                    if is_local_unwrap_or(condition) =>
+                {
+                    out.insert(condition as *const HirExpr);
+                }
+                _ => {}
+            }
+            for e in stmt_direct_exprs(stmt) {
+                walk_expr(e, &is_local_unwrap_or, &mut out);
+            }
+        }
+    });
+    out
+}
+
 /// Count every slot mention, including writes, captures, and bindings.
-/// After the declaring Let, allow direct variant/unwrap reads and writes of
-/// a fresh scalar Some, a literal None (HIR nil / Option.None), or an
-/// `if`/`else` conditional choosing between them. A write through another
-/// place cannot pass this count. When the initialization has no `Some` arm
-/// (`require_some_write`), require at least one `Some` write later.
+/// After the declaring Let, allow direct variant/unwrap/scalar-`unwrap_or`
+/// reads and writes of a fresh scalar Some, a literal None (HIR nil /
+/// Option.None), or an `if`/`else`/`match` choosing between them. A write
+/// through another place or an un-unboxed `ANY`-typed `unwrap_or` cannot pass
+/// this count. When the initialization has no `Some` arm (`require_some_write`),
+/// require at least one `Some` write later.
 fn scalar_option_local_is_private(
+    func_return_type: TypeId,
     body: &[HirStmt],
     after_binding: &[HirStmt],
     local: usize,
     require_some_write: bool,
 ) -> bool {
+    let safe_unwrap_or_calls = collect_safe_scalar_unwrap_or_calls(func_return_type, body, after_binding, local);
     let mut reads = 0;
     visit_exprs(after_binding, &mut |expr| {
-        if let HirExprKind::BuiltinCall { name, args } = &expr.kind {
-            let reads_option = VARIANT_TESTS.contains(&name.as_str())
-                || (name == "rt_unwrap_or_trap"
-                    && args.len() == 1
-                    && (is_direct_scalar_option_payload(expr.ty)
-                        || matches!(expr.ty, TypeId::F64 | TypeId::F32)));
-            if reads_option && matches!(args.first().map(|arg| &arg.kind), Some(HirExprKind::Local(i)) if *i == local) {
-                reads += 1;
+        let local_arg = |args: &[HirExpr]| {
+            matches!(args.first().map(|arg| &arg.kind), Some(HirExprKind::Local(i)) if *i == local)
+        };
+        match &expr.kind {
+            HirExprKind::BuiltinCall { name, args } => {
+                let reads_option = VARIANT_TESTS.contains(&name.as_str())
+                    || (name == "rt_unwrap_or_trap"
+                        && args.len() == 1
+                        && is_decoded_scalar_read_ty(expr.ty))
+                    || (name == "rt_unwrap_or_self"
+                        && args.len() == 1
+                        && args[0].ty != TypeId::ANY
+                        && expr.ty != TypeId::CHAR
+                        && is_decoded_scalar_read_ty(expr.ty));
+                if reads_option && local_arg(args) {
+                    reads += 1;
+                }
             }
+            HirExprKind::MethodCall {
+                receiver, method, args, ..
+            } if matches!(receiver.kind, HirExprKind::Local(i) if i == local) => {
+                let reads_option = (args.is_empty()
+                    && matches!(method.as_str(), "is_some" | "is_none"))
+                    || (method == "unwrap_or"
+                        && args.len() == 1
+                        && safe_unwrap_or_calls.contains(&(expr as *const HirExpr)));
+                if reads_option {
+                    reads += 1;
+                }
+            }
+            _ => {}
         }
     });
     let mut assign_targets = 0;
@@ -2335,6 +2510,14 @@ fn wrapped_read_exempt(body: &[HirStmt], l: usize) -> HashSet<*const HirExpr> {
                     && matches!(args.first().map(|a| &a.kind), Some(HirExprKind::Local(i)) if *i == l) =>
             {
                 out.insert(&args[0] as *const HirExpr);
+            }
+            HirExprKind::MethodCall {
+                receiver, method, args, ..
+            } if args.is_empty()
+                && matches!(method.as_str(), "is_some" | "is_none" | "is_ok" | "is_err")
+                && matches!(receiver.kind, HirExprKind::Local(i) if i == l) =>
+            {
+                out.insert(&**receiver as *const HirExpr);
             }
             HirExprKind::FieldAccess { .. } => {
                 if let Some(local) = chain_local(e, l) {
@@ -2744,6 +2927,14 @@ pub(super) fn wrapped_mentions_are_scalar_reads(
                     && matches!(args.first().map(|a| &a.kind), Some(HirExprKind::Local(i)) if *i == l) =>
             {
                 args[1..].iter().all(|c| ok(c, l, assign_targets))
+            }
+            HirExprKind::MethodCall {
+                receiver, method, args, ..
+            } if args.is_empty()
+                && matches!(method.as_str(), "is_some" | "is_none" | "is_ok" | "is_err")
+                && matches!(receiver.kind, HirExprKind::Local(i) if i == l) =>
+            {
+                true
             }
             HirExprKind::FieldAccess { receiver, .. } => {
                 let mut base: &HirExpr = receiver;
