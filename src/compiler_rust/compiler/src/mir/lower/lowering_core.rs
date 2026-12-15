@@ -406,7 +406,7 @@ pub struct MirLowerer<'a> {
     /// `struct_releases` for literal-bound locals in the current module: off
     /// too when the module has AOP advice (advice may wrap a lend's callee).
     pub(super) literal_releases: bool,
-    /// Fresh scalar Option locals may use the JIT runtime's enum-box cleanup.
+    /// Fresh scalar Option locals may use the hosted/JIT runtime's enum-box cleanup.
     pub(super) scalar_option_releases: bool,
     /// True when the module defines a body for a variant-test runtime symbol.
     pub(super) variant_tests_shadowed: bool,
@@ -4184,7 +4184,7 @@ impl<'a> MirLowerer<'a> {
             )
         });
         self.option_payload_helpers_shadowed = option_payload_helpers_shadowed;
-        self.scalar_option_releases = self.block_array_release
+        self.scalar_option_releases = (self.block_array_release || self.snapshot_captured_arrays)
             && self.struct_releases
             && hir.aop_advices.is_empty()
             && !variant_tests_shadowed
