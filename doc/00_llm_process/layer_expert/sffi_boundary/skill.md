@@ -40,3 +40,12 @@ See the sffi_v2_hardening feature note (#10182; #10345 merged).
   Wave 2 reconciled 55 3-way verified contracts across thread-local, volatile MMIO writes,
   atomic bool RMW & parallel i64 atomics, serial I/O, fd/mmap/PTY/TCP/DNS/file-exists,
   core array/dict/string/crypto, and Metal raw GPU ops (uncontracted pool 638 -> 583).
+  Wave 3 reconciled 55 3-way verified contracts across TLS client/server/info (22),
+  CUDA compute/event/f64 kernels (13), Vulkan i64 compute/swapchain/memory ops (9),
+  Engine2D SIMD row/span ops (5), raw u32 memory writers (2), WebGPU ops (2), and
+  core stdout write aliases (2) (uncontracted pool 583 -> 528), while skipping
+  mismatched/partial ABIs (`rt_tls_server_create_from_der`, `rt_tls_new`/`set`/`get`/
+  `remove`/`clear`/`free`, `rt_cuda_module_load`/`get_function`, `rt_vulkan_*` bool-vs-i64
+  returns and `compile_glsl`/`create_compute_pipeline`/`create_swapchain`/`destroy_swapchain`,
+  `rt_engine2d_simd_fill_*`, `rt_webgpu_upload_pixels`, `rt_stderr_write`, `rt_memcpy`,
+  `rt_realloc`).
