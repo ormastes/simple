@@ -1,0 +1,207 @@
+use std.spec.{describe, it, expect, step}
+use app.buildrunner.bootstrap_session_coordinator_v1.{
+    BootstrapSessionLeaseV1, BootstrapHandoffProposalV1, BootstrapHandoffDecisionV1,
+    HostWorkloadSnapshotV1,
+    bootstrap_session_state_valid_v1, bootstrap_handoff_reject_reason_valid_v1,
+    bootstrap_session_lease_encode_sdn_v1, bootstrap_session_lease_parse_sdn_v1,
+    bootstrap_handoff_proposal_encode_sdn_v1, bootstrap_handoff_proposal_parse_sdn_v1,
+    bootstrap_handoff_decision_encode_sdn_v1, bootstrap_handoff_decision_parse_sdn_v1,
+    bootstrap_handoff_evaluate_v1, bootstrap_handoff_accept_v1, bootstrap_handoff_reject_v1,
+    bootstrap_session_start_decision_v1, daemon_admit_workload_v1,
+    bootstrap_session_admit_start_v1, host_workload_snapshot_encode_sdn_v1,
+    daemon_resource_decision_encode_sdn_v1
+}
+use app.buildrunner.host_slots_v1.{
+    build_runner_dynamic_host_slots_v1, build_runner_daemon_admitted_slots_v1
+}
+
+val GIB_KIB: i64 = 1048576
+
+fn sample_lease(session_id: text, phase: text, target: text, backend: text,
+        state: text, accepting: bool) -> BootstrapSessionLeaseV1:
+    BootstrapSessionLeaseV1(
+        session_id: session_id,
+        pid: 4242,
+        phase: phase,
+        target_triple: target,
+        backend: backend,
+        base_sha: "abc1234",
+        included_commits: ["c001"],
+        accepting_commits: accepting,
+        state: state,
+        estimated_mem_mib: 12288,
+        updated_epoch_s: 1700000000
+    )
+
+fn sample_proposal(handoff_id: text, to_session: text, phase: text,
+        target: text, backend: text, expires: i64) -> BootstrapHandoffProposalV1:
+    BootstrapHandoffProposalV1(
+        handoff_id: handoff_id,
+        from_session: "sess-caller",
+        to_session: to_session,
+        phase: phase,
+        commits: ["c002", "c003"],
+        ref_name: "work/feature-a",
+        target_triple: target,
+        backend: backend,
+        proposed_epoch_s: 1700000010,
+        expires_epoch_s: expires
+    )
+
+describe "BootstrapSessionCoordinatorV1 SDN codecs":
+    it "round-trips BootstrapSessionLeaseV1 through SDN and validates state":
+        val lease = sample_lease("sess-p4", "p4..5", "x86_64-unknown-linux-gnu", "llvm", "pre_pin", true)
+        val encoded = bootstrap_session_lease_encode_sdn_v1(lease).unwrap()
+        val parsed = bootstrap_session_lease_parse_sdn_v1(encoded).unwrap()
+        expect(parsed.session_id).to_equal("sess-p4")
+        expect(parsed.pid).to_equal(4242)
+        expect(parsed.phase).to_equal("p4..5")
+        expect(parsed.target_triple).to_equal("x86_64-unknown-linux-gnu")
+        expect(parsed.backend).to_equal("llvm")
+        expect(parsed.included_commits).to_equal(["c001"])
+        expect(parsed.accepting_commits).to_equal(true)
+        expect(parsed.state).to_equal("pre_pin")
+        expect(bootstrap_session_state_valid_v1("verifying")).to_equal(true)
+        expect(bootstrap_session_state_valid_v1("bogus")).to_equal(false)
+
+        var bad = lease
+        bad.state = "invalid_state"
+        expect(bootstrap_session_lease_encode_sdn_v1(bad).is_err()).to_equal(true)
+
+    it "round-trips BootstrapHandoffProposalV1 and BootstrapHandoffDecisionV1 through SDN":
+        val prop = sample_proposal("ho-1", "sess-p4", "p4..5", "x86_64-unknown-linux-gnu", "llvm", 1700000100)
+        val prop_sdn = bootstrap_handoff_proposal_encode_sdn_v1(prop).unwrap()
+        val prop_parsed = bootstrap_handoff_proposal_parse_sdn_v1(prop_sdn).unwrap()
+        expect(prop_parsed.handoff_id).to_equal("ho-1")
+        expect(prop_parsed.commits).to_equal(["c002", "c003"])
+        expect(prop_parsed.ref_name).to_equal("work/feature-a")
+
+        val dec = bootstrap_handoff_reject_v1(prop, "already_pinned", 1700000020).unwrap()
+        val dec_sdn = bootstrap_handoff_decision_encode_sdn_v1(dec).unwrap()
+        val dec_parsed = bootstrap_handoff_decision_parse_sdn_v1(dec_sdn).unwrap()
+        expect(dec_parsed.decision).to_equal("reject")
+        expect(dec_parsed.reason).to_equal("already_pinned")
+        expect(bootstrap_handoff_reject_reason_valid_v1("policy_declined")).to_equal(true)
+        expect(bootstrap_handoff_reject_reason_valid_v1("unknown_reason")).to_equal(false)
+
+describe "BootstrapHandoffProposalV1 accept and reject rules":
+    it "accepts and coalesces unique commits when pre_pin and matching target/backend/phase":
+        val lease = sample_lease("sess-p4", "p4..5", "x86_64-unknown-linux-gnu", "llvm", "pre_pin", true)
+        var prop = sample_proposal("ho-acc", "sess-p4", "p4..5", "x86_64-unknown-linux-gnu", "llvm", 1700000100)
+        prop.commits = ["c001", "c002", "c003"]
+        val res = bootstrap_handoff_accept_v1(lease, prop, 1700000050)
+        val updated = res[0]
+        val dec = res[1]
+        expect(dec.decision).to_equal("accept")
+        expect(dec.reason).to_equal("")
+        expect(dec.coalesced_commits).to_equal(["c001", "c002", "c003"])
+        expect(updated.included_commits).to_equal(["c001", "c002", "c003"])
+
+    it "rejects with explicit reasons for pinned, mismatched, expired, and policy-declined":
+        val pre_pin = sample_lease("sess-p4", "p4..5", "x86_64-unknown-linux-gnu", "llvm", "pre_pin", true)
+        val building = sample_lease("sess-p4", "p4..5", "x86_64-unknown-linux-gnu", "llvm", "building", false)
+        val prop = sample_proposal("ho-rej", "sess-p4", "p4..5", "x86_64-unknown-linux-gnu", "llvm", 1700000100)
+
+        step("Reject already_pinned when building")
+        expect(bootstrap_handoff_evaluate_v1(building, prop, 1700000050, true)[1].reason).to_equal("already_pinned")
+
+        step("Reject incompatible_target")
+        var bad_target = prop
+        bad_target.target_triple = "aarch64-apple-darwin"
+        expect(bootstrap_handoff_evaluate_v1(pre_pin, bad_target, 1700000050, true)[1].reason).to_equal("incompatible_target")
+
+        step("Reject incompatible_backend")
+        var bad_backend = prop
+        bad_backend.backend = "cranelift"
+        expect(bootstrap_handoff_evaluate_v1(pre_pin, bad_backend, 1700000050, true)[1].reason).to_equal("incompatible_backend")
+
+        step("Reject phase_mismatch")
+        var bad_phase = prop
+        bad_phase.phase = "p1..2"
+        expect(bootstrap_handoff_evaluate_v1(pre_pin, bad_phase, 1700000050, true)[1].reason).to_equal("phase_mismatch")
+
+        step("Reject expired")
+        expect(bootstrap_handoff_evaluate_v1(pre_pin, prop, 1700000101, true)[1].reason).to_equal("expired")
+
+        step("Reject policy_declined")
+        expect(bootstrap_handoff_evaluate_v1(pre_pin, prop, 1700000050, false)[1].reason).to_equal("policy_declined")
+
+describe "Cross-phase start and daemon workload admission":
+    it "prevents same-phase duplicate via suggest_handoff and launches different-phase via start_with_daemon":
+        val p1_lease = sample_lease("sess-p1", "p1..2", "x86_64-unknown-linux-gnu", "llvm", "building", false)
+        val done_p4 = sample_lease("sess-p4-old", "p4..5", "x86_64-unknown-linux-gnu", "llvm", "done", false)
+
+        step("Different active phase p1..2 allows p4..5 to start under daemon control")
+        val cross_dec = bootstrap_session_start_decision_v1(
+            "p4..5", "x86_64-unknown-linux-gnu", "llvm", [p1_lease, done_p4])
+        expect(cross_dec.action).to_equal("start_with_daemon")
+        expect(cross_dec.concurrent_other_phases).to_equal(1)
+
+        step("Same active phase+target+backend triggers suggest_handoff")
+        val p4_lease = sample_lease("sess-p4-live", "p4..5", "x86_64-unknown-linux-gnu", "llvm", "pre_pin", true)
+        val same_dec = bootstrap_session_start_decision_v1(
+            "p4..5", "x86_64-unknown-linux-gnu", "llvm", [p1_lease, p4_lease])
+        expect(same_dec.action).to_equal("suggest_handoff")
+        expect(same_dec.target_session_id).to_equal("sess-p4-live")
+
+    it "returns admit, throttle, defer, and reject across HostWorkloadSnapshotV1 scenarios":
+        val roomy = HostWorkloadSnapshotV1(
+            mem_available_kib: 48 * GIB_KIB,
+            mem_total_kib: 64 * GIB_KIB,
+            reserve_kib: 8 * GIB_KIB,
+            cgroup_spare_kib: 32 * GIB_KIB,
+            cpu_percent: 30.0,
+            build_reserved_kib: 8 * GIB_KIB,
+            test_reserved_kib: 4 * GIB_KIB,
+            active_builds: 1,
+            active_tests: 1
+        )
+        val admit_dec = daemon_admit_workload_v1(roomy, 8 * GIB_KIB, 4, 2 * GIB_KIB)
+        expect(admit_dec.action).to_equal("admit")
+        expect(admit_dec.admitted).to_equal(true)
+        expect(admit_dec.allowed_workers).to_equal(4)
+        expect(host_workload_snapshot_encode_sdn_v1(roomy)).to_contain("mem_available_kib")
+        expect(daemon_resource_decision_encode_sdn_v1(admit_dec)).to_contain("admit")
+
+        step("Throttles workers when CPU is high or memory worker fit is tight")
+        var busy_cpu = roomy
+        busy_cpu.cpu_percent = 85.0
+        val throttle_dec = daemon_admit_workload_v1(busy_cpu, 8 * GIB_KIB, 4, 2 * GIB_KIB)
+        expect(throttle_dec.action).to_equal("throttle")
+        expect(throttle_dec.admitted).to_equal(true)
+        expect(throttle_dec.allowed_workers).to_equal(2)
+
+        step("Defers when combined build + test reservations consume headroom before OOM")
+        var combined_pressure = roomy
+        combined_pressure.mem_available_kib = 24 * GIB_KIB
+        combined_pressure.build_reserved_kib = 8 * GIB_KIB
+        combined_pressure.test_reserved_kib = 6 * GIB_KIB
+        val defer_dec = daemon_admit_workload_v1(combined_pressure, 8 * GIB_KIB, 4, 2 * GIB_KIB)
+        expect(defer_dec.action).to_equal("defer")
+        expect(defer_dec.admitted).to_equal(false)
+        expect(defer_dec.allowed_workers).to_equal(0)
+
+        step("Rejects requests exceeding total usable host capacity")
+        val reject_dec = daemon_admit_workload_v1(roomy, 60 * GIB_KIB, 4, 2 * GIB_KIB)
+        expect(reject_dec.action).to_equal("reject")
+        expect(reject_dec.admitted).to_equal(false)
+
+        step("Combines cross-phase start decision with daemon admission")
+        val p1_lease = sample_lease("sess-p1", "p1..2", "x86_64-unknown-linux-gnu", "llvm", "building", false)
+        val combined = bootstrap_session_admit_start_v1(
+            "p4..5", "x86_64-unknown-linux-gnu", "llvm", [p1_lease], roomy, 8 * GIB_KIB, 4, 2 * GIB_KIB)
+        expect(combined[0].action).to_equal("start_with_daemon")
+        expect(combined[1].action).to_equal("admit")
+
+    it "deducts peer reservations in build_runner_daemon_admitted_slots_v1":
+        val base = build_runner_dynamic_host_slots_v1(
+            16, 0, 16, -1, 16, 40 * GIB_KIB, -1, 8 * GIB_KIB, 4 * GIB_KIB, 16)
+        expect(base).to_equal(8)
+
+        val with_peers = build_runner_daemon_admitted_slots_v1(
+            16, 0, 16, -1, 16, 40 * GIB_KIB, -1, 8 * GIB_KIB, 16 * GIB_KIB, 4 * GIB_KIB, 16)
+        expect(with_peers).to_equal(4)
+
+        val exhausted = build_runner_daemon_admitted_slots_v1(
+            16, 0, 16, -1, 16, 20 * GIB_KIB, -1, 8 * GIB_KIB, 10 * GIB_KIB, 4 * GIB_KIB, 16)
+        expect(exhausted).to_equal(0)

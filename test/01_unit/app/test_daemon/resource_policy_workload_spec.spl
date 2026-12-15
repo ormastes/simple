@@ -1,0 +1,73 @@
+use std.spec.{describe, it, expect, step}
+use app.test_daemon.resource_policy.{
+    TestDaemonResourcePolicy, TestDaemonResourceSnapshot,
+    test_daemon_effective_qemu_limit,
+    test_daemon_can_accept_client_with_workload,
+    test_daemon_effective_qemu_limit_with_workload,
+    test_daemon_can_start_qemu_with_workload
+}
+
+fn make_policy() -> TestDaemonResourcePolicy:
+    TestDaemonResourcePolicy(
+        resource_limit_pct: 75,
+        min_free_cpu_pct: 25,
+        min_free_memory_pct: 25,
+        max_clients: 4,
+        max_qemu_sessions: 4,
+        qemu_memory_mb: 2048,
+        qemu_cpu_cores: 1,
+        idle_poll_ms: 1000,
+        busy_poll_ms: 100
+    )
+
+fn make_snap(cpu: f64, mem: f64, clients: i64, qemu: i64, cores: i64, total_mb: i64) -> TestDaemonResourceSnapshot:
+    TestDaemonResourceSnapshot(
+        cpu_percent: cpu,
+        memory_percent: mem,
+        memory_total_mb: total_mb,
+        active_clients: clients,
+        active_qemu_sessions: qemu,
+        idle_qemu_sessions: 0,
+        cpu_count: cores
+    )
+
+describe "TestDaemonResourcePolicy workload awareness":
+    it "accepts clients when concurrent build workload leaves enough projected memory":
+        val p = make_policy()
+        val s = make_snap(20.0, 30.0, 0, 0, 8, 16384)
+        val ok = test_daemon_can_accept_client_with_workload(p, s, 4096, 1)
+        expect(ok[0]).to_equal(true)
+        expect(ok[1]).to_equal("")
+
+    it "defers new test clients when concurrent build reservations would breach memory floor":
+        val p = make_policy()
+        val s = make_snap(20.0, 50.0, 0, 0, 8, 16384)
+        step("50% free = 8192 MiB; 25% floor = 4096 MiB; 5000 MiB build leaves 3192 MiB < 4096 MiB")
+        val denied = test_daemon_can_accept_client_with_workload(p, s, 5000, 1)
+        expect(denied[0]).to_equal(false)
+        expect(denied[1]).to_contain("build workload")
+
+    it "throttles client concurrency when multiple active builds reduce client slots":
+        val p = make_policy()
+        val s = make_snap(10.0, 20.0, 2, 0, 8, 32768)
+        val throttled = test_daemon_can_accept_client_with_workload(p, s, 1024, 2)
+        expect(throttled[0]).to_equal(false)
+        expect(throttled[1]).to_contain("throttled")
+
+    it "reduces and defers QEMU sessions under active build reservations":
+        val p = make_policy()
+        val s = make_snap(10.0, 25.0, 0, 0, 8, 16384)
+        val legacy_limit = test_daemon_effective_qemu_limit(p, s)
+        expect(legacy_limit).to_equal(4)
+        expect(test_daemon_effective_qemu_limit_with_workload(p, s, 0, 0)).to_equal(legacy_limit)
+
+        step("6144 MiB reserved by active build cuts 8192 MiB live spare down to 2048 MiB -> 1 QEMU session")
+        val throttled_qemu = test_daemon_effective_qemu_limit_with_workload(p, s, 6144, 1)
+        expect(throttled_qemu).to_equal(1)
+
+        step("8192 MiB reserved by active builds leaves < 2048 MiB -> 0 QEMU sessions and blocks start")
+        val blocked_qemu = test_daemon_effective_qemu_limit_with_workload(p, s, 8192, 2)
+        expect(blocked_qemu).to_equal(0)
+        val can_start = test_daemon_can_start_qemu_with_workload(p, s, 8192, 2)
+        expect(can_start[0]).to_equal(false)
+        expect(can_start[1]).to_contain("workload")

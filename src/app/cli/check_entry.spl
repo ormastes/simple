@@ -359,6 +359,28 @@ fn check_batch_summary_json(syntax_only: bool, checked: i64, files: i64, errors:
     val semantic_complete = if syntax_only or errors > 0: "false" else: "true"
     "{{\"command\":\"check\",\"status\":\"{status}\",\"coverage\":\"{coverage}\",\"semantic_complete\":{semantic_complete},\"checked\":{checked},\"files\":{files},\"errors\":{errors},\"files_with_errors\":{files_with_errors}}}"
 
+# Drop a worker's own per-invocation summary line (error total or pass
+# line); a multi-file run reports one aggregate instead.
+fn check_strip_worker_summary(stdout: text) -> text:
+    var kept: [text] = []
+    for line in stdout.split("\n"):
+        val trimmed = line.trim()
+        val words = trimmed.split(" ")
+        if words.len() > 1 and (words[0].to_int() ?? -1) >= 0 and trimmed.contains(" error(s) found in ") and trimmed.ends_with(" file(s)"):
+            continue
+        if trimmed.starts_with("Semantic check passed with complete syntax and semantic coverage (") or trimmed.starts_with("Syntax-only check passed ("):
+            continue
+        kept.push(line)
+    kept.join("\n")
+
+# Text form of the batch summary; counts match check_batch_summary_json.
+fn check_batch_summary_text(syntax_only: bool, checked: i64, errors: i64, files_with_errors: i64) -> text:
+    if errors > 0:
+        return "{errors} error(s) found in {files_with_errors} of {checked} file(s)"
+    if syntax_only:
+        return "Syntax-only check passed ({checked} file(s)); semantic coverage was not requested"
+    "Semantic check passed with complete syntax and semantic coverage ({checked} file(s))"
+
 fn run_worker_chunk(
     worker_bin: text,
     args: [text],
@@ -388,7 +410,10 @@ fn run_worker_chunk(
     # are terminal and always print.
     val terminal = code == 0 or chunk.len() == 1
     if terminal and not as_json:
-        print_bounded_stdout(stdout, false)
+        # The parent prints one aggregate summary for the whole run.
+        val body = check_strip_worker_summary(stdout)
+        if body.trim() != "":
+            print_bounded_stdout(body, false)
     if as_json and code == 0:
         print_bounded_stderr(stderr)
     if terminal and code != 0:
@@ -474,6 +499,8 @@ fn main() -> i64:
 
     if as_json:
         print check_summary_with_diagnostics(check_batch_summary_json(args.contains("--syntax-only"), checked, expanded_files.len(), errors, files_with_errors, warned), records)
+    else:
+        print check_batch_summary_text(args.contains("--syntax-only"), checked, errors, files_with_errors)
     if errors == 0:
         return 0
     1

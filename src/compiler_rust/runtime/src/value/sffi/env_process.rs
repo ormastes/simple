@@ -10,7 +10,7 @@
 use crate::coverage::{rt_coverage_condition_probe, rt_coverage_decision_probe, rt_coverage_path_probe};
 use crate::value::collections::{
     rt_array_get, rt_array_len, rt_string_data, rt_string_len, rt_string_new, rt_tuple_free, rt_tuple_get,
-    rt_tuple_new, rt_tuple_set,
+    rt_tuple_len, rt_tuple_new, rt_tuple_set,
 };
 use crate::value::heap::{get_typed_ptr, HeapObjectType};
 use crate::value::{RuntimeString, RuntimeValue};
@@ -2428,12 +2428,33 @@ pub extern "C" fn rt_term_get_size() -> RuntimeValue {
     let mut cols: i32 = 80;
     let mut rows: i32 = 24;
     fill_terminal_size(&mut cols, &mut rows);
-    unsafe {
-        let tuple = super::super::collections::rt_tuple_new(2);
-        super::super::collections::rt_tuple_set(tuple, 0, RuntimeValue::from_int(cols as i64));
-        super::super::collections::rt_tuple_set(tuple, 1, RuntimeValue::from_int(rows as i64));
-        tuple
+    let (c, r) = (RuntimeValue::from_int(cols as i64), RuntimeValue::from_int(rows as i64));
+    // Twin of rt_terminal_size_tuple (runtime_terminal.c): a size poll must not
+    // birth a never-freed tuple per call. The thread's last permanent tuple is
+    // reused while it is still a registered 2-tuple, not an rc root, and holds
+    // this size; a scope/session-owned tuple is reclaimed by its owner, so it
+    // is returned but never cached.
+    let cached = TERMINAL_SIZE_CACHED.with(|slot| slot.get());
+    if cached != 0 {
+        let t = RuntimeValue(cached);
+        if rt_tuple_len(t) == 2
+            && crate::value::rt_rc_count(t) < 0
+            && rt_tuple_get(t, 0).to_raw() == c.to_raw()
+            && rt_tuple_get(t, 1).to_raw() == r.to_raw()
+        {
+            return t;
+        }
     }
+    let permanent = super::super::collections::rt_allocation_owner_identity_v1() == 0;
+    let tuple = rt_tuple_new(2);
+    rt_tuple_set(tuple, 0, c);
+    rt_tuple_set(tuple, 1, r);
+    TERMINAL_SIZE_CACHED.with(|slot| slot.set(if permanent { tuple.to_raw() } else { 0 }));
+    tuple
+}
+
+thread_local! {
+    static TERMINAL_SIZE_CACHED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 #[no_mangle]

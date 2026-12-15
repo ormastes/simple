@@ -72,3 +72,28 @@ three parallel lanes, then re-estimate using actual throughput. The full
 5–15 verified closures per week across the team, it would take **16–47 weeks**.
 That scenario assumes stable runners, an unchanged backlog, and the same
 closure rate as the mix of bugs changes.
+
+## P1 verification queue (added 20:10 KST)
+
+All 10 open P1 bugs already have source fixes on `release/1.0.0`. Each now waits
+for native evidence from a rebuilt compiler, so source work alone cannot close
+them. No Stage 2 or Stage 3 binary survives on this host after the 2026-12-15
+disk cleanup. The local climb `rel100-climb-p2c` (source `0c3f0bba993`, 44 GB
+cap) contains the 2026-12-15 fixes for TODOs 1257 and 1321. When its Stage 2
+lands, run these in a separate capped scope:
+
+| Bug (TODO) | Needs | Check |
+|---|---|---|
+| `release_stage2_parse_rss_jump_7gb` (1464) | Stage 2 | `scripts/check/check-stage2-parse-rss.shs` |
+| `library_unit_activation_spec_exceeds_6gib` (1216) | Stage 2, 6 GiB cap | `test/01_unit/compiler/80.driver/library_unit_activation_v1_spec.spl` |
+| `pure_transient_scope_reused_array_address` (1261) | Stage 2 | `scripts/check/check-simple-core-runtime-smoke.shs`; also blocked by `pure_llvm_archive_provider_redeclares_local_symbols` (P2, fix pending Stage 2) |
+| `stage2_empty_list_read_as_absent_option` (1269) | Stage 2 and 3 | `test/fixtures/aggregate_empty_option/main.spl` via LLVM, stub fallback off |
+| `native_build_fabricates_weak_stub` (1257) | Stage 2 | rebuilt linker matrix |
+| `deployed_selfhost_env_set_miscompile_segv` (1321) | Stage 2, then Phase 4 package | `scripts/check/check-env-runtime-abi.shs` native mode |
+| `native_decoded_hir_functions_dict_listed_key_reads_absent` (1268) | warm Stage 3 rebuild | decoded file-worker body-drop evidence |
+| `trace_case_events_mode_unconditionally_refused` (1255) | deployed CLI | `doc/10_metrics/tracking/trace_parent_qualification.md` |
+| `release_stage2_per_call_rss_slope` (1468) | seed change, then Stage 2 | TODO 1468: escape-aware site-J entry copy in `src/compiler_rust/compiler/src/mir/lower/lowering_core.rs` (not started) |
+| `windows_production_dynamic_backend_provider_incomplete` (1292) | Windows host | cannot run on this Linux host |
+
+Closing a bug also needs a `close_evidence reproducer=<spec> prevention=<spec>`
+log line that passes `scripts/check/check-bug-close-evidence.shs`.

@@ -5,7 +5,11 @@ use compiler.mir.mir_types.{LocalId}
 use compiler.mir.mir_instruction_support.{MirOperand, MirOperandKind, MirTerminator}
 use compiler.mir.mir_instruction_kinds.{MirInstKind}
 use compiler.mir.mir_instructions.{MirInst}
-use compiler.mir_opt.copy_prop.{copypropagation_new, copypropagation_propagate_instruction, copypropagation_propagate_terminator}
+use compiler.mir_opt.copy_prop.{CopyChain, CopyPropagation, copypropagation_new, copypropagation_propagate_instruction, copypropagation_propagate_terminator}
+
+fn copy_prop_with_chain() -> CopyPropagation:
+    # local 7 is a copy of local 3
+    CopyPropagation(copy_chain: CopyChain(copy_map: {7: LocalId(id: 3)}), propagated_uses: 0, eliminated_copies: 0)
 
 describe "copy propagation resolves declared helper names":
     it "preserves a load destination and its uncopied pointer operand":
@@ -23,14 +27,42 @@ describe "copy propagation resolves declared helper names":
                 expect(false).to_equal(true)
 
     it "preserves an uncopied return operand through the named helper":
-        val original = MirTerminator.Ret(MirOperand.copy(LocalId(id: 5)))
+        val original = MirTerminator.Ret(Some(MirOperand.copy(LocalId(id: 5))))
         val rewritten = copypropagation_propagate_terminator(copypropagation_new(), original)
         match rewritten:
             case MirTerminator.Ret(value):
-                match value.kind:
-                    case MirOperandKind.Copy(local):
-                        expect(local.id).to_equal(5)
-                    case _:
-                        expect(false).to_equal(true)
+                if val returned = value:
+                    match returned.kind:
+                        case MirOperandKind.Copy(local):
+                            expect(local.id).to_equal(5)
+                        case _:
+                            expect(false).to_equal(true)
+                else:
+                    expect(false).to_equal(true)
+            case _:
+                expect(false).to_equal(true)
+
+    it "keeps a void return void":
+        val cp = copy_prop_with_chain()
+        val rewritten = copypropagation_propagate_terminator(cp, MirTerminator.Ret(None))
+        match rewritten:
+            case MirTerminator.Ret(value):
+                expect(value.is_some()).to_equal(false)
+            case _:
+                expect(false).to_equal(true)
+
+    it "propagates a present return operand to its copy root":
+        val cp = copy_prop_with_chain()
+        val rewritten = copypropagation_propagate_terminator(cp, MirTerminator.Ret(Some(MirOperand.copy(LocalId(id: 7)))))
+        match rewritten:
+            case MirTerminator.Ret(value):
+                if val returned = value:
+                    match returned.kind:
+                        case MirOperandKind.Copy(local):
+                            expect(local.id).to_equal(3)
+                        case _:
+                            expect(false).to_equal(true)
+                else:
+                    expect(false).to_equal(true)
             case _:
                 expect(false).to_equal(true)

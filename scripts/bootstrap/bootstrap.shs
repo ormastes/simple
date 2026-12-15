@@ -52,6 +52,10 @@ Main:
   --bootstrap-receipt=<path>     typed-reason receipt validated once and forwarded
   --validate-bootstrap-receipt   validate --bootstrap-receipt and exit without building
   --produce-receipt=<reason>     typed reason for P2 (//bootstrap:stage3) or P4 (//bootstrap:stage4)
+  --session-id=<id>              override bootstrap session coordinator lease id
+  --handoff-commits=<csv>        comma-separated commits to hand off if same-phase session exists
+  --handoff-wait=<sec>           seconds to wait for handoff accept/reject (default 0)
+  --no-session-coord             disable bootstrap session coordinator registration/dedup
   --help
 Any other known option is forwarded verbatim to the owning planned phase(s).
 EOF
@@ -64,6 +68,7 @@ bootstrap_receipt='' validate_bootstrap_receipt=0
 produce_receipt='' produce_receipt_seen=0
 produce_stage3_receipt='' produce_managed_receipt=''
 skip_seed_flag=0 full_flag=0 skip_apps_flag=0
+session_id='' handoff_commits='' handoff_wait=0 no_session_coord=0
 win_config=''
 passthrough=''
 p1_only=''
@@ -102,7 +107,7 @@ while [ "$argc" -gt 0 ]; do
     --invalidate-cache|--refresh-source-cache|--refresh-stage2-source-cache|\
     --simulate-host|--only|--resume-stage3-from-admitted|\
     --resume-stage4-from-admitted|--resume-managed-from-admitted|\
-    --verify-runtime)
+    --verify-runtime|--session-id|--handoff-commits|--handoff-wait)
       missing=1
       if [ "$argc" -gt 0 ]; then
         case "$1" in -*) ;; *) missing=0 ;; esac
@@ -169,6 +174,11 @@ while [ "$#" -gt 0 ]; do
     --produce-receipt=*) produce_receipt=${1#*=}; produce_receipt_seen=1 ;;
     --produce-stage3-receipt=*) produce_stage3_receipt=${1#*=} ;;
     --produce-managed-receipt=*) produce_managed_receipt=${1#*=} ;;
+    --session-id=*) session_id=${1#*=} ;;
+    --handoff-commits=*) handoff_commits=${1#*=} ;;
+    --handoff-wait=*) handoff_wait=${1#*=}
+      case "$handoff_wait" in ''|*[!0-9]*) arg_error "--handoff-wait must be a non-negative integer (got '$handoff_wait')" ;; esac ;;
+    --no-session-coord) no_session_coord=1 ;;
     --msvc|/msvc) win_config=msvc; append_pt --msvc ;;
     --mingw|/mingw) win_config=mingw; append_pt --mingw ;;
     --win-config=*)
@@ -553,6 +563,76 @@ if [ -r "$repo_root/scripts/setup/host-env.shs" ]; then
   fi
 fi
 
+coord_script="$script_dir/bootstrap-session-coordinator.shs"
+coord_registered=0
+coord_session_id=''
+coord_cleanup_on_exit() {
+  _ccoe_rc=$?
+  if [ "$coord_registered" -eq 1 ] && [ -f "$coord_script" ] && [ -n "$coord_session_id" ]; then
+    sh "$coord_script" close --session-id="$coord_session_id" >/dev/null 2>&1 || true
+    coord_registered=0
+  fi
+  return "$_ccoe_rc"
+}
+coord_cleanup_on_signal() {
+  _ccos_sig=$1
+  trap - HUP INT TERM
+  if [ "$coord_registered" -eq 1 ] && [ -f "$coord_script" ] && [ -n "$coord_session_id" ]; then
+    sh "$coord_script" close --session-id="$coord_session_id" >/dev/null 2>&1 || true
+    coord_registered=0
+  fi
+  exit "$_ccos_sig"
+}
+if [ "$verify_only" -eq 0 ] && [ "$no_session_coord" -eq 0 ] && [ -n "$plan" ] && [ -f "$coord_script" ]; then
+  _coord_missing_req=0
+  for p in $plan; do
+    if [ ! -f "$script_dir/phase$p.shs" ] && ! phase_optional "$p"; then
+      _coord_missing_req=1
+      break
+    fi
+  done
+  if [ "$_coord_missing_req" -eq 0 ]; then
+    resolve_host_meta
+    coord_phase="p${from}..${to}"
+    coord_session_id=${session_id:-"bs-p${from}to${to}-$$"}
+    _cs_rc=0
+    _cs_out=$(sh "$coord_script" check-start \
+      --register \
+      --pid="$$" \
+      --session-id="$coord_session_id" \
+      --phase="$coord_phase" \
+      --target="$hm_target" \
+      --backend="$backend" \
+      --commits="$handoff_commits" \
+      --wait-handoff-sec="$handoff_wait") || _cs_rc=$?
+    if [ "$_cs_rc" -eq 10 ]; then
+      [ -n "$_cs_out" ] && printf '%s\n' "$_cs_out"
+      printf 'BOOTSTRAP_SESSION|status=handoff_accepted|phase=%s|target=%s|backend=%s\n' \
+        "$coord_phase" "$hm_target" "$backend"
+      exit 0
+    elif [ "$_cs_rc" -eq 11 ]; then
+      [ -n "$_cs_out" ] && printf '%s\n' "$_cs_out" >&2
+      echo "bootstrap-session-coordinator: same-phase duplicate prevented and handoff rejected (phase=$coord_phase target=$hm_target backend=$backend)" >&2
+      exit 11
+    elif [ "$_cs_rc" -eq 75 ]; then
+      [ -n "$_cs_out" ] && printf '%s\n' "$_cs_out" >&2
+      echo "bootstrap-session-coordinator: deferred due to daemon memory backpressure (phase=$coord_phase target=$hm_target backend=$backend)" >&2
+      exit 75
+    elif [ "$_cs_rc" -ne 0 ]; then
+      [ -n "$_cs_out" ] && printf '%s\n' "$_cs_out" >&2
+      exit "$_cs_rc"
+    fi
+    coord_registered=1
+    trap 'coord_cleanup_on_exit' EXIT
+    trap 'coord_cleanup_on_signal 129' HUP
+    trap 'coord_cleanup_on_signal 130' INT
+    trap 'coord_cleanup_on_signal 143' TERM
+    SIMPLE_BOOTSTRAP_COORD_SESSION_ID=$coord_session_id
+    export SIMPLE_BOOTSTRAP_COORD_SESSION_ID
+    sh "$coord_script" set-state --session-id="$coord_session_id" --state=building >/dev/null || true
+  fi
+fi
+
 summary_rows=''
 summary_overall=pass
 summary_rc=0
@@ -808,6 +888,9 @@ run_verify_gate() {
 }
 
 if [ "$verify" -eq 1 ]; then
+  if [ "$coord_registered" -eq 1 ] && [ -f "$coord_script" ]; then
+    sh "$coord_script" set-state --session-id="$coord_session_id" --state=verifying >/dev/null || true
+  fi
   run_verify_gate || {
     write_summary || true
     exit "$summary_rc"

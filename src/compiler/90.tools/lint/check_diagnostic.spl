@@ -2,6 +2,13 @@
 use common.text.{escape_json}
 use compiler.hir.hir.{HirType, HirTypeKind}
 use compiler.types.type_infer_types.{TypeInferError}
+use compiler.common.error_codes.{UNDEFINED_VARIABLE, UNDEFINED_FUNCTION, MODULE_NOT_FOUND}
+
+# Help for the registered semantic codes, verbatim from the E10xx_HELP strings
+# in src/i18n/strings_semantic.spl (module-private there, so not importable).
+val _UNDEFINED_VARIABLE_HELP = "check the spelling or declare the variable before use"
+val _UNDEFINED_FUNCTION_HELP = "check if the function is defined and imported correctly"
+val _MODULE_NOT_FOUND_HELP = "check the module path and ensure the file exists"
 
 pub struct CheckDiagnostic:
     path: text
@@ -147,6 +154,65 @@ pub fn check_unresolved_import_diagnostics(path: text, source: text, known_roots
                 message: "unresolved import '{entry.1}'", line: entry.0, column: 1,
                 help: "check the module path or add the source root with --source-root"))
     out
+
+# True when `name` starts at 1-based (line, column) of `source` and is
+# followed by `(`, i.e. the unresolved name is a callee.
+fn _check_name_is_called(source: text, line: i64, column: i64, name: text) -> bool:
+    if line <= 0 or column <= 0 or name == "":
+        return false
+    val lines = source.split("\n")
+    if line > lines.len():
+        return false
+    val source_line = lines[line - 1]
+    val start = column - 1
+    if start + name.byte_len() > source_line.byte_len():
+        return false
+    val tail = source_line.substring(start, source_line.byte_len())
+    if not tail.starts_with(name):
+        return false
+    tail.substring(name.byte_len(), tail.byte_len()).trim().starts_with("(")
+
+# Registered-code form of an HIR lowering error message. Only the recognised
+# shapes are re-coded: `unresolved name: X at <path>:L:C` (E1001, or E1002
+# when X is called) and `missing module surface for M` (E1010). Anything
+# else keeps code `semantic` and the original `HIR lowering: ...` text.
+pub fn check_lowering_diagnostic(path: text, raw: text, source: text) -> CheckDiagnostic:
+    val name_marker = "unresolved name: "
+    val name_at = raw.index_of(name_marker)
+    if name_at >= 0:
+        var name = raw[name_at + name_marker.byte_len():]
+        var line = 0
+        var column = 0
+        # The location suffix is parsed from the right so a path holding
+        # spaces or a drive colon cannot shift the line/column fields.
+        val at = name.last_index_of(" at ")
+        if at >= 0:
+            val loc = name[at + 4:]
+            val col_sep = loc.last_index_of(":")
+            if col_sep > 0:
+                val line_sep = loc[:col_sep].last_index_of(":")
+                if line_sep >= 0:
+                    line = loc[line_sep + 1:col_sep].to_int() ?? 0
+                    column = loc[col_sep + 1:].to_int() ?? 0
+            if line > 0:
+                name = name[:at]
+        if _check_name_is_called(source, line, column, name):
+            return CheckDiagnostic(path: path, code: UNDEFINED_FUNCTION, message: "unresolved name: {name}",
+                line: line, column: column, help: _UNDEFINED_FUNCTION_HELP)
+        return CheckDiagnostic(path: path, code: UNDEFINED_VARIABLE, message: "unresolved name: {name}",
+            line: line, column: column, help: _UNDEFINED_VARIABLE_HELP)
+    val module_marker = "missing module surface for "
+    val module_at = raw.index_of(module_marker)
+    if module_at >= 0:
+        val module = raw[module_at + module_marker.byte_len():].trim()
+        var line = 0
+        for entry in check_import_roots(source):
+            if line == 0 and entry.1 == module:
+                line = entry.0
+        val column = if line > 0: 1 else: 0
+        return CheckDiagnostic(path: path, code: MODULE_NOT_FOUND, message: "missing module surface for {module}",
+            line: line, column: column, help: _MODULE_NOT_FOUND_HELP)
+    CheckDiagnostic(path: path, code: "semantic", message: "HIR lowering: {raw}")
 
 # Semantic transport for an unsuccessful compiler result.
 # The slim CLI receives flattened errors from hir_typecheck_consumer_v1.

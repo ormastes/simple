@@ -513,3 +513,4 @@ has separate acceptance criteria.
 - **Classification ledger:** [plan11_unresolved_db_categorization_2026-12-15.sdn](plan11_unresolved_db_categorization_2026-12-15.sdn)
 - **System test:** `test/03_system/app/tracking/feature/tracking_db_categorization_spec.spl`
 - **Synchronized baseline (`release/1.0.0` @ `6598a4f3330`):** 340 unresolved P0/P1 records (126 bugs, 138 TODOs, 75 features, 1 task) categorized via 7 parallel domain lanes and applied through `simple tracking classify --batch` (actively claimed records held untouched).
+- **Wave 2 (P2/P3):** [plan11_wave2_p2_p3_db_categorization_2026-12-15.md](plan11_wave2_p2_p3_db_categorization_2026-12-15.md) and [ledger](plan11_wave2_p2_p3_db_categorization_2026-12-15.sdn) — 792 unresolved P2/P3 records (356 bugs, 391 TODOs, 45 features) categorized via 15 parallel domain lanes plus a rebase delta lane at `bf3aa2cbfce` (671 applied, 121 held by active claims).

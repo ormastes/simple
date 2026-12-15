@@ -307,5 +307,71 @@ describe "`simple check` diagnostics":
         expect(json_to_string(json_object_get(summary_obj, "command")) ?? "").to_equal("check")
         expect(json_to_string(json_object_get(summary_obj, "status")) ?? "").to_equal("error")
 
+    it "prints the registered undefined-variable code and help for an unresolved name":
+        val path = get_temp_path("unresolved_name.spl")
+        expect(file_write(path, "fn main():\n    val x = undefined_name_zz\n    print(x)\n")).to_equal(true)
+        val (stdout, stderr, code) = run_check([path])
+        val combined = stdout + stderr
+
+        expect(code).to_equal(1)
+        expect(combined).to_contain("{path}:2:13: error[E1001]: unresolved name: undefined_name_zz")
+        expect(combined).to_contain("= help: check the spelling or declare the variable before use")
+        expect(combined.contains("error[semantic]")).to_equal(false)
+
+    it "serializes the undefined-variable code and help in JSON output":
+        val path = get_temp_path("unresolved_name_json.spl")
+        expect(file_write(path, "fn main():\n    val x = undefined_name_zz\n    print(x)\n")).to_equal(true)
+        val (stdout, stderr, code) = run_check(["--json", path])
+        val combined = stdout + stderr
+
+        expect(code).to_equal(1)
+        expect(combined).to_contain("\"code\": \"E1001\"")
+        expect(combined).to_contain("\"line\": 2, \"column\": 13")
+        expect(combined).to_contain("\"help\": \"check the spelling or declare the variable before use\"")
+
+    it "prints the registered undefined-function code and help for an unresolved callee":
+        val path = get_temp_path("unresolved_fn.spl")
+        expect(file_write(path, "fn main():\n    val r = zz_fn(1)\n    print(r)\n")).to_equal(true)
+        val (stdout, stderr, code) = run_check([path])
+        val combined = stdout + stderr
+
+        expect(code).to_equal(1)
+        expect(combined).to_contain("{path}:2:13: error[E1002]: unresolved name: zz_fn")
+        expect(combined).to_contain("= help: check if the function is defined and imported correctly")
+
+    it "prints the registered module-not-found code and help for a missing module":
+        val path = get_temp_path("missing_module.spl")
+        expect(file_write(path, "use zzmod.sub.\{thing}\nfn main():\n    print(thing)\n")).to_equal(true)
+        val (stdout, stderr, code) = run_check([path])
+        val combined = stdout + stderr
+
+        expect(code).to_equal(1)
+        expect(combined).to_contain("{path}:1:1: error[E1010]: missing module surface for zzmod.sub")
+        expect(combined).to_contain("= help: check the module path and ensure the file exists")
+
+    it "prints one aggregate text summary for a multi-file public check":
+        val first = get_temp_path("multi_a.spl")
+        val second = get_temp_path("multi_b.spl")
+        expect(file_write(first, "fn main():\n    val x: i64 = \"a\"\n")).to_equal(true)
+        expect(file_write(second, "fn main():\n    val y: i64 = \"b\"\n")).to_equal(true)
+        val (stdout, stderr, code) = run_public_check([first, second])
+
+        expect(code).to_equal(1)
+        expect(stdout).to_contain("2 error(s) found in 2 of 2 file(s)")
+        expect(stdout.split("error(s) found in").len()).to_equal(2)
+        expect(stdout.contains("1 of 1 file(s)")).to_equal(false)
+
+    it "prints no per-file pass line inside a failing multi-file public summary":
+        val good = get_temp_path("multi_good.spl")
+        val bad = get_temp_path("multi_bad.spl")
+        expect(file_write(good, "fn main():\n    val x: i64 = 1\n    print(x)\n")).to_equal(true)
+        expect(file_write(bad, "fn main():\n    val y: i64 = \"b\"\n")).to_equal(true)
+        val (stdout, stderr, code) = run_public_check([good, bad])
+
+        expect(code).to_equal(1)
+        expect(stdout).to_contain("1 error(s) found in 1 of 2 file(s)")
+        expect(stdout.contains("Semantic check passed")).to_equal(false)
+        expect(stdout.split("error(s) found in").len()).to_equal(2)
+
     after_each():
         cleanup_temps()
