@@ -323,7 +323,10 @@ fn _native_file_worker_spec_count_v1(spec: text) -> i64:
     if count > 0: count else: 1
 
 # Bounded adaptive unit batch when SIMPLE_FILE_WORKER_BATCH is unset:
-#   * explicit env (> 0) always wins;
+#   * explicit env (> 0) wins, except that a low-memory host (<= 24 GiB) clamps
+#     it to NATIVE_FILE_WORKER_LOW_MEM_BATCH_MAX_V1 too (scripts used to export
+#     64 and defeat the cap -- 7-13+ GB per worker; see
+#     doc/08_tracking/bug/file_worker_batch_setup_dominates_self_build_2026-11-24.md);
 #   * small/unknown closures (<= 32 modules) keep 1 so multi-round overlap specs
 #     and tiny incremental fixtures retain single-module granularity;
 #   * large closures scale to `clamp(closure_modules / (max(workers, 1) * 4), 1, 64)`.
@@ -367,10 +370,11 @@ pub fn native_file_worker_plan_batch_v1(explicit_raw: text, spec: text, closure_
 @allow(primitive_api)
 pub fn native_file_worker_plan_batch_for_host_v1(explicit_raw: text, spec: text, closure_counts: [i64], host_total_kib: i64) -> NativeFileWorkerBatchPlanV1:
     val plan = native_file_worker_plan_batch_v1(explicit_raw, spec, closure_counts)
-    val explicit = explicit_raw.trim().to_i64() ?? 0
-    if explicit > 0:
-        return plan
     val host_cap = native_file_worker_host_batch_cap_v1(host_total_kib)
+    # Large hosts honour an explicit batch verbatim (it may exceed the adaptive 64).
+    val explicit = explicit_raw.trim().to_i64() ?? 0
+    if explicit > 0 and host_cap >= NATIVE_FILE_WORKER_ADAPTIVE_BATCH_MAX_V1:
+        return plan
     val bounded = if plan.batch_size > host_cap: host_cap else: plan.batch_size
     NativeFileWorkerBatchPlanV1(batch_size: bounded, worker_count: plan.worker_count)
 

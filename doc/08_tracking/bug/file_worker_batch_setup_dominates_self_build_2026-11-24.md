@@ -177,3 +177,27 @@ The ~62 s phase-2 floor (present with an 8-module closure) has no inner stamps:
 Everything above is read from existing build logs and source. Nothing was
 built or run. The per-option predictions come from the two-point cost model and
 are not measurements.
+
+## Follow-up 2026-12-15: explicit batch defeated the low-memory host cap
+
+`native_file_worker_plan_batch_for_host_v1`
+(`src/compiler/80.driver/driver_build/native_file_worker_v1.spl`) returned the
+plan unchanged whenever `SIMPLE_FILE_WORKER_BATCH` was set, so the batch-4 cap
+for hosts with <= 24 GiB never applied to an explicit value. Three scripts
+exported `SIMPLE_FILE_WORKER_BATCH=64` by default
+(`scripts/release/cross-compile-platform-rc.shs`,
+`scripts/bootstrap/build-phase3-phase4.shs`, `scripts/bootstrap/phase7.shs`),
+which pushed per-file worker RSS from a ~4.3 GB floor to 7-13+ GB.
+
+Fix:
+- On a low-memory host the cap now clamps an explicit batch too; large hosts
+  still honour an explicit value verbatim. `native_build_main.spl` logs
+  `[file-worker] SIMPLE_FILE_WORKER_BATCH=<n> clamped to <m> by low-memory host cap`.
+- The three scripts no longer default to 64: unset leaves the choice to the
+  planner, and a caller's explicit env / `--file-worker-batch` is still passed through.
+- Spec: `test/01_unit/app/cli/build_parallel_perf_mem_regression_spec.spl`
+  (explicit 64 -> 4 on 14.5 GiB, 64 on 64 GiB).
+
+Not changed: `scripts/release/cross-compile-platform-tools.shs` and
+`scripts/release/native-platform-rc.shs` (MSVC lane) still default to 64; the
+planner clamp now covers them on low-memory hosts.
