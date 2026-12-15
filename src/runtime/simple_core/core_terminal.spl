@@ -41,6 +41,12 @@ extern fn rt_tuple_new(len: i64) -> i64
 extern fn rt_tuple_set(tuple: i64, idx: i64, value: i64) -> i8
 @unsafe(reason: "raw owned tagged-integer value allocation ABI", capabilities: [ffi])
 extern fn rt_value_int(value: i64) -> i64
+@unsafe(reason: "raw tagged-array handle length ABI; 0 for an unregistered handle", capabilities: [ffi])
+extern fn rt_array_len(array: i64) -> i64
+@unsafe(reason: "raw tuple-handle/index value read ABI", capabilities: [ffi])
+extern fn rt_tuple_get(tuple: i64, idx: i64) -> i64
+@unsafe(reason: "reads the caller's current allocator scope token", capabilities: [ffi])
+extern fn rt_allocation_owner_identity_v1() -> i64
 @unsafe(reason: "raw borrowed byte pointer/length and owned tagged-string ABI", capabilities: [ffi, raw_ptr])
 extern fn rt_string_new(bytes: i64, len: i64) -> i64
 
@@ -157,6 +163,21 @@ fn _sffi_core_term_rt_value_int(value: i64) -> i64:
         rt_value_int(value)
 
 @always_inline
+fn _sffi_core_term_rt_array_len(array: i64) -> i64:
+    unsafe(capabilities: [ffi]):
+        rt_array_len(array)
+
+@always_inline
+fn _sffi_core_term_rt_tuple_get(tuple: i64, idx: i64) -> i64:
+    unsafe(capabilities: [ffi]):
+        rt_tuple_get(tuple, idx)
+
+@always_inline
+fn _sffi_core_term_owner_identity() -> i64:
+    unsafe(capabilities: [ffi]):
+        rt_allocation_owner_identity_v1()
+
+@always_inline
 fn _sffi_core_term_rt_string_new(bytes: i64, len: i64) -> i64:
     unsafe(capabilities: [ffi, raw_ptr]):
         rt_string_new(bytes, len)
@@ -217,6 +238,9 @@ fn _core_term_sig_block() -> i64:
 
 var _core_term_saved_ptr: i64 = 0
 var _core_term_raw_active: i64 = 0
+# Twin of rt_terminal_size_tuple (runtime_terminal.c): the last permanent
+# size tuple, reused while it is still a registered 2-tuple holding this size.
+var _core_term_size_cached: i64 = 0
 
 @allow(primitive_api)
 pub fn rt_terminal_is_tty() -> bool:
@@ -294,10 +318,17 @@ pub fn rt_terminal_get_size() -> i64:
                     rows = r
                     cols = c
             _sffi_core_term_free(ws)
+    val tag_cols = _sffi_core_term_rt_value_int(cols)
+    val tag_rows = _sffi_core_term_rt_value_int(rows)
+    val cached = _core_term_size_cached
+    if cached != 0 and _sffi_core_term_rt_array_len(cached) == 2 and _sffi_core_term_rt_tuple_get(cached, 0) == tag_cols and _sffi_core_term_rt_tuple_get(cached, 1) == tag_rows:
+        return cached
+    val permanent = _sffi_core_term_owner_identity() == 0
     val pair = _sffi_core_term_rt_tuple_new(2)
     if pair > 0:
-        _sffi_core_term_rt_tuple_set(pair, 0, _sffi_core_term_rt_value_int(cols))
-        _sffi_core_term_rt_tuple_set(pair, 1, _sffi_core_term_rt_value_int(rows))
+        _sffi_core_term_rt_tuple_set(pair, 0, tag_cols)
+        _sffi_core_term_rt_tuple_set(pair, 1, tag_rows)
+    _core_term_size_cached = if permanent and pair > 0: pair else: 0
     pair
 
 fn _core_term_read_eintr_retry(fd: i64, ptr: i64, count: i64) -> i64:

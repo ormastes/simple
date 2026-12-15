@@ -705,10 +705,29 @@ would see a 258x2 terminal if they lower the same way. See
 `native_tuple_returning_externs_without_facade_2026-11-15.md`. The fix there
 is a facade entry plus a raw-block C owner, and it needs a compiler redeploy.
 
+**Twins (2026-12-15, later still; by construction, unexecuted).** Both twins
+built a permanent tuple per call (no scope/session owner = never freed), so the
+same cache was applied. No twin was built into a binary or measured.
+- Rust seed runtime, `rt_term_get_size` (`env_process.rs`; `rt_terminal_get_size`
+  delegates to it): a `thread_local!` `Cell` holds the last permanent tuple and
+  reuses it under the same guard as C (`rt_tuple_len == 2`, which is -1 for an
+  unregistered handle; `rt_rc_count < 0`; both slots equal this size). Only a
+  birth with `rt_allocation_owner_identity_v1() == 0` is cached. Evidence:
+  `cargo check -p simple-runtime` only.
+- Pure-Simple core, `rt_terminal_get_size` (`core_terminal.spl`): a module
+  `var` holds the last permanent tuple; reuse needs `rt_array_len == 2` (0 for
+  an unregistered handle) and both slots equal. Differences from C, stated:
+  the `var` is process-global, not thread-local, so a cross-thread read CAN
+  pass and share the handle between threads (safe only because the cached
+  tuple is permanent and never mutated), and there is no rc-root
+  check, because `simple_core` defines no rc-share (`rt_rc_count` exists only
+  in `runtime_native.c`). If a hosted lane can rc-share a simple_core tuple,
+  that check must be added. Evidence: none (not compiled).
+- The interpreter's `rt_terminal_get_size` (`interpreter_extern`) returns an
+  owned `Value::Tuple`, managed by the interpreter: no leak, unchanged.
+
 **Still open.**
-- Rust twin `rt_terminal_get_size` (`env_process.rs`) and the pure-Simple core
-  twin (`src/runtime/simple_core/core_terminal.spl`) still build a tuple per
-  call.
+- Executed evidence for both twins (selfcheck or RSS probe).
 - The selfcheck is not yet wired into
   `build-core-c-bootstrap-runtime-capsule.shs`.
 - Struct temporaries and cross-module tuple callees (above).
