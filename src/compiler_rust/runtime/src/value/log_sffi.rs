@@ -252,7 +252,7 @@ pub extern "C" fn rt_log_level_name(level: i64) -> *const u8 {
 
 /// Check if logging is enabled at level for scope
 #[no_mangle]
-pub extern "C" fn rt_log_is_enabled(level: i64, scope_ptr: *const u8, scope_len: u64) -> u8 {
+pub extern "C" fn rt_log_is_enabled(level: i64, scope_ptr: *const u8, scope_len: u64) -> i64 {
     let current_level = rt_log_get_scope_level(scope_ptr, scope_len);
     if level <= current_level {
         1

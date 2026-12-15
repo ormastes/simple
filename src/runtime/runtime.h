@@ -2012,6 +2012,7 @@ void        rt_set_args_wide(int argc, const wchar_t** argv);
 #endif
 int32_t     rt_get_argc(void);
 SplArray*   rt_get_args(void);
+SplArray*   sys_get_args(void);
 bool        rt_math_is_nan(double value);
 bool        rt_math_is_inf(double value);
 bool        rt_math_is_finite(double value);
@@ -2901,6 +2902,7 @@ int64_t  rt_log_get_scope_level(const uint8_t* scope_ptr, uint64_t scope_len);
 void     rt_log_clear_scope_levels(void);
 void     rt_log_emit(int64_t level, const uint8_t* scope_ptr, uint64_t scope_len,
                      const uint8_t* msg_ptr, uint64_t msg_len);
+int64_t  rt_log_is_enabled(int64_t level, const uint8_t* scope_ptr, uint64_t scope_len);
 
 #ifdef __cplusplus
 }
