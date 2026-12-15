@@ -1,0 +1,72 @@
+# Purpose and audience: prevention check that core_codegen.spl avoids non-optional `match span: None:` (MIR B5b).
+# @req REQ-SSPEC-COMPILER
+# Tracks: doc/08_tracking/bug/mir_b5b_span_match_none_catchall_core_codegen_2026_11_11.md
+"""
+# `core_codegen.spl` uses presence check (`span.?`) instead of `match span: None:`
+
+A `match` on a non-optional `Span` with a `None` catch-all arm tripped MIR B5b
+during Stage-3 bootstrap codegen. This spec pins both the safe `if span.?`
+lowering pattern in MIR and the absence of the `match span:` catch-all in
+`core_codegen.spl`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.io_runtime.{file_read}
+use compiler.backend.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.common.config.{Logger}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.{SymbolId}
+use compiler.mir.mir.*
+
+fn span_mir_errors(src: text) -> [text]:
+    val parsed = parse_full_frontend(src, "testdata/span_b5b.spl", "span_b5b", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("testdata/span_b5b.spl")
+    val hir = hir_lowering.lower_module(parsed)
+    val target_context = driver_mir_target_context(driver_core_compile_options_default())
+    var lowering = MirLowering.new_for_target(hir.symbols, target_context)
+    val _mir = lowering.lower_module(hir)
+    var out: [text] = []
+    for err in lowering.errors:
+        if err.fatal:
+            out = out.push(err.message)
+    out
+
+describe "core_codegen span presence guard prevents MIR B5b failure":
+    it "lowers `if span.? and span.line > 0` on non-optional Span without MIR errors":
+        step("Lower a helper matching core_codegen's span guard through HIR and MIR")
+        val src = "struct Sp:\n    line: i64\n\nfn dbg_line_of(span: Sp) -> i64:\n    val dbg_line = if span.? and span.line > 0: span.line else: 1\n    dbg_line\n"
+        expect(span_mir_errors(src).join(" | ")).to_equal("")
+
+    it "keeps core_codegen.spl free of `match span:` and translates debug and non-debug modules cleanly":
+        step("Check core_codegen.spl uses presence guard instead of None catch-all")
+        val src = file_read("src/compiler/70.backend/backend/_MirToLlvm/core_codegen.spl")
+        expect(src).to_contain("val dbg_line = if span.? and span.line > 0: span.line else: 1")
+        expect(src.contains("match span:")).to_equal(false)
+
+        step("Verify MirToLlvm translates non-debug modules without emitting DISubprogram metadata")
+        val f = MirFunction(
+            symbol: SymbolId(id: 3), name: "nodebug_fn",
+            signature: MirSignature(params: [], return_type: MirType.i64(), is_variadic: false),
+            locals: [],
+            blocks: [MirBlock(id: BlockId.entry(), label: Some("entry"),
+                instructions: [],
+                terminator: MirTerminator.Ret(Some(mir_operand_const_int(7))))],
+            entry_block: BlockId.entry(), span: Span.empty(), generic_params: [],
+            is_generic_template: false, specialization_of: nil, type_bindings: {},
+            layout_phase: nil, is_kernel: false, gpu_target: "", gpu_backend_order: "",
+            is_export_c: false, export_name: "", has_fast_math: false,
+            unroll_factor: 0, pipeline_ii: 0, memory_banks: 0)
+        var functions: Dict<SymbolId, MirFunction> = {}
+        functions[f.symbol] = f
+        val module = MirModule(name: "span_prev", functions: functions, statics: {}, constants: {}, types: {})
+        var translator = MirToLlvm.create("span_prev", CodegenTarget.X86_64, nil)
+        val ir = translator.translate_module(module)
+        expect(ir).to_contain("define i64 @nodebug_fn()")
+        expect(ir.contains("!DISubprogram")).to_equal(false)

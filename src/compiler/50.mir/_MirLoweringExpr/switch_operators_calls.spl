@@ -6770,16 +6770,19 @@ impl MirLowering:
                 if self.runtime_elem_value_type.contains(first_arm.id):
                     self.runtime_elem_value_type[result.id] = self.runtime_elem_value_type[first_arm.id]
         var joined_result = result
+        # Enum-slot extraction idiom (HIR match_desugaring enum_payload_extract):
+        # the nil arm is unreachable, the hit arm yields the declared slot
+        # type T. Keep T and all runtime provenance (collection flags, record
+        # owners, element types) instead of joining with dummy nil or dropping
+        # provenance at the merge (bug enum_payload_type_mismatch_tuple_pattern_binders_2026-10-24).
+        if self.enum_slot_extraction_arms(source_arms) and merged_arm_locals.len() > 0:
+            val hit_arm = merged_arm_locals[0]
+            self.copy_enum_slot_extraction_provenance_v1(hit_arm, result)
+            if expected_type == None:
+                if val hit_mir_type = self.local_mir_type_of(hit_arm):
+                    self.retype_join_slot_v1(result, hit_mir_type, result_slot_unit)
+                return result
         if expected_type == None:
-            # Enum-slot extraction idiom (HIR match_desugaring enum_payload_extract):
-            # the nil arm is unreachable, the hit arm yields the declared slot
-            # type T. Keep T instead of joining to T? so a binder in a
-            # tuple-subject pattern stays typed (bug
-            # enum_payload_type_mismatch_tuple_pattern_binders_2026-10-24).
-            if self.enum_slot_extraction_arms(source_arms) and merged_arm_locals.len() > 0:
-                if val hit_type = self.find_local_hir_type(merged_arm_locals[0].id):
-                    self.remember_local_hir_type(result.id, hit_type, 0, 0)
-                    return result
             joined_result = self.join_untyped_optional_arms(result, merged_arm_locals)
         if val found_expected = expected_type:
             self.remember_local_hir_type(result.id, found_expected, 0, 0)
