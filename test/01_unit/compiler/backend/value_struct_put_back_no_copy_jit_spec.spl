@@ -1,0 +1,75 @@
+"""
+# A take-and-put-back of a value-struct field copies nothing under the JIT
+
+The compiler's own MIR lowering writes `var b = self.builder; b.emit(..);
+self.builder = b` hundreds of times. With the value-struct store planner of
+PR #17607 alone every such take copied all of the builder's arrays, so a
+16,000-call loop over a growing array was quadratic: 1.06 s and 2.06 GB peak
+RSS against 0.04 s and 29 MB without the copy. The put-back exemption
+(`put_back` / `takes` in stored_array_copy.rs) treats the take as a move:
+the field is overwritten with `b` before anything can read it.
+Bug: doc/08_tracking/bug/db/value_struct_stored_twice_shares_array_field_2026-12-15.sdn
+
+Bounds: the 16,000 pushes need about 128 KB of i64 capacity (a doubling
+array leaves under 512 KB); one copy per call leaves gigabytes. The loop
+must also finish under 200 ms (the copying loop takes about a second).
+"""
+use std.spec.step
+use std.nogc_sync_mut.io.process_ops.{env_mode_pin_save, env_mode_pin_restore}
+use std.spipe.*
+use std.io.{process_run, env_get, env_set}
+
+fn simple_binary() -> text:
+    var configured = env_get("SIMPLE_BIN") ?? ""
+    if configured == "":
+        configured = env_get("SIMPLE_BINARY") ?? ""
+    if configured.len() > 0:
+        return configured
+    "bin/simple"
+
+val FIXTURE = "test/fixtures/value_struct_put_back/builder_loop.spl"
+val GROWTH_BOUND_BYTES: i64 = 4 * 1024 * 1024
+
+fn run_fixture(mode: text) -> (text, text, i64):
+    val previous = env_mode_pin_save("SIMPLE_EXECUTION_MODE")
+    val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+    env_set("SIMPLE_EXECUTION_MODE", mode)
+    env_set("SIMPLE_RUST_SEED_WARNING", "0")
+    val result = process_run(simple_binary(), ["run", FIXTURE])
+    env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+    env_mode_pin_restore(previous)
+    result
+
+# Value of `key=` on the fixture's report line, or "" when absent.
+fn report_field(stdout: text, key: text) -> text:
+    for line in stdout.split("\n"):
+        if line.starts_with("calls="):
+            for part in line.split(" "):
+                if part.starts_with(key + "="):
+                    return part.substring(key.len() + 1, part.len())
+    ""
+
+describe "value-struct take and put-back copies nothing on the JIT":
+    # @manual scenario evidence
+    it "16,000 builder take/put-back calls leave only the pushed capacity":
+        # @req: REQ-SSPEC-UNIT
+        val (stdout, stderr, code) = run_fixture("jit")
+        expect code == 0
+        expect report_field(stdout, "count") == "16000"
+        expect report_field(stdout, "len") == "16000"
+        val growth = report_field(stdout, "capacity_growth").to_int() ?? -1
+        expect growth >= 0
+        expect growth < GROWTH_BOUND_BYTES
+        val loop_us = report_field(stdout, "loop_us").to_int() ?? -1
+        expect loop_us >= 0
+        expect loop_us < 200000
+
+    it "JIT results equal the interpreter's":
+        # @req: REQ-SSPEC-UNIT
+        val (jit_out, jit_err, jit_code) = run_fixture("jit")
+        val (int_out, int_err, int_code) = run_fixture("interpreter")
+        expect jit_code == 0
+        expect int_code == 0
+        expect report_field(jit_out, "sum") != ""
+        expect report_field(jit_out, "sum") == report_field(int_out, "sum")
+        expect report_field(jit_out, "len") == report_field(int_out, "len")
