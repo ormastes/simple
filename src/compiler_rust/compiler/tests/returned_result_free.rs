@@ -315,6 +315,8 @@ fn field_read_wrapped_result_is_freed_on_every_exit() {
     assert_eq!(releases(&mir, "read_ok"), (2, 4));
     assert_eq!(releases(&mir, "read_ok_cast"), (2, 4));
     assert_eq!(releases(&mir, "read_some"), (2, 4));
+    // Wave 8: non-escaping scalar-field `match` on wrapped Result also frees cleanly.
+    assert_eq!(releases(&mir, "wrapper_matched"), (1, 2));
 }
 
 #[test]
@@ -332,7 +334,6 @@ fn escaping_wrapped_results_not_freed() {
         "payload_bound",
         "payload_pushed",
         "wrapper_captured",
-        "wrapper_matched",
         "err_payload_reused",
         "err_text_reused",
         "wrapper_stored",
@@ -695,6 +696,148 @@ fn neg_cond_escaped_push(c: bool, n: i64) -> i64:
 fn neg_non_primitive_field_cast(n: i64) -> i64:
     val r: Option<Memo> = make_some(n)
     r.unwrap().inner as i64
+
+fn match_init_wrapped(mode: i64, n: i64) -> i64:
+    val r: Option<Memo> = match mode:
+        case 0: make_some(n)
+        case 1: make_some(n + 1)
+        case _: None
+    if r.is_some():
+        return r.unwrap().length
+    0
+
+fn match_reassign_wrapped(mode: i64, n: i64) -> i64:
+    var r: Option<Memo> = make_some(n)
+    r = match mode:
+        case 0: make_some(r.unwrap().length + 1)
+        case 1: make_some(r.unwrap().length + 2)
+        case _: None
+    if r.is_some():
+        return r.unwrap().length
+    0
+
+fn match_switch_wrapped(mode: i64, n: i64) -> i64:
+    val r: Option<Memo> = match mode:
+        case 0: make_some(n)
+        case 1: make_some(n + 1)
+        case 2: make_some(n + 2)
+        case 3: make_some(n + 3)
+        case _: None
+    if r.is_some():
+        return r.unwrap().length
+    0
+
+fn match_init_result_text(mode: i64, n: i64) -> i64:
+    var r: Result<Memo, text> = match mode:
+        case 0: make_ok_text(n)
+        case _: make_ok_text(n + 1)
+    r = match mode:
+        case 0: make_ok_text(n + 2)
+        case _: make_ok_text(n + 3)
+    if r.is_ok():
+        return r.unwrap().length
+    0
+
+fn match_exhaustive_opt_wrapped(src: Option<i64>, n: i64) -> i64:
+    val r: Option<Memo> = match src:
+        case Some(v): make_some(v + n)
+        case None: None
+    if r.is_some():
+        return r.unwrap().length
+    0
+
+fn match_mixed_inner_ownership(mode: i64, n: i64) -> i64:
+    val r: Option<Memo> = match mode:
+        case 0: make_some(n)
+        case _: make_some_global_inner(n + 1)
+    r.unwrap().length
+
+fn loop_rhs_block_match_exits(n: i64) -> i64:
+    var i: i64 = 0
+    var acc: i64 = 0
+    while i < n:
+        var r: Option<Memo> = make_some(i)
+        i = i + 1
+        var j: i64 = 0
+        while j < 2:
+            j = j + 1
+            if j == 1:
+                continue
+            break
+        val step_match = match i:
+            case 2:
+                continue
+            case 4:
+                break
+            case _:
+                r.unwrap().length
+        val step_block = if step_match > 10:
+            val tmp = step_match + 1
+            continue
+        else:
+            step_match
+        acc = acc + step_block
+    acc
+
+fn neg_match_all_none(mode: i64) -> i64:
+    val r: Option<Memo> = match mode:
+        case 0: None
+        case _: None
+    if r.is_none():
+        return 1
+    0
+
+fn neg_match_wildcard_unknown(mode: i64, n: i64) -> i64:
+    val r: Option<Memo> = match mode:
+        case 0: make_some(n)
+        case _: unknown_opt(n)
+    r.unwrap().length
+
+fn neg_match_reassign_unknown(mode: i64, n: i64) -> i64:
+    var r: Option<Memo> = make_some(n)
+    r = match mode:
+        case 0: make_some(n + 1)
+        case _: unknown_opt(n + 2)
+    r.unwrap().length
+
+fn neg_match_surviving_alias(mode: i64, n: i64) -> i64:
+    var r: Option<Memo> = match mode:
+        case 0: make_some(n)
+        case _: None
+    val old = r
+    r = make_some(n + 1)
+    old.unwrap().length
+
+fn neg_match_captured(mode: i64, n: i64) -> i64:
+    var r: Option<Memo> = match mode:
+        case 0: make_some(n)
+        case _: None
+    val f = \: r.unwrap().length
+    r = make_some(n + 1)
+    f()
+
+fn neg_match_escaped_push(mode: i64, n: i64) -> i64:
+    val r: Option<Memo> = match mode:
+        case 0: make_some(n)
+        case _: None
+    STASH_OPT.push(r)
+    0
+
+fn match_self_subject(n: i64) -> i64:
+    var r: Option<Memo> = make_some(n)
+    r = match r:
+        case Some(m): make_some(m.length + 1)
+        case None: None
+    r.unwrap().length
+
+fn neg_match_self_subject_escape(n: i64) -> i64:
+    var r: Option<Memo> = make_some(n)
+    r = match r:
+        case Some(m):
+            val alias = m
+            make_some(alias.length + 1)
+        case None: None
+    r.unwrap().length
 "#;
     let hir = parse_and_lower(src);
     let mir = lower_to_mir(&hir, None).expect("MIR lowering failed");
@@ -715,6 +858,16 @@ fn neg_non_primitive_field_cast(n: i64) -> i64:
     assert_eq!(releases(&mir, "cond_init_result_text"), (3, 6));
     assert_eq!(releases(&mir, "cond_mixed_inner_ownership"), (1, 1));
     assert_eq!(releases(&mir, "branch_local_cond_early_return"), (4, 8));
+    // Match-expression conditional init/reassign, switch lowering, exhaustive enum match, mixed inner ownership, and RHS block/match loop exits.
+    assert_eq!(releases(&mir, "match_init_wrapped"), (2, 4));
+    assert_eq!(releases(&mir, "match_reassign_wrapped"), (3, 6));
+    assert_eq!(releases(&mir, "match_switch_wrapped"), (2, 4));
+    assert_eq!(releases(&mir, "match_init_result_text"), (3, 6));
+    assert_eq!(releases(&mir, "match_exhaustive_opt_wrapped"), (2, 4));
+    assert_eq!(releases(&mir, "match_mixed_inner_ownership"), (1, 1));
+    assert_eq!(releases(&mir, "loop_rhs_block_match_exits"), (4, 8));
+    // Wave 8: `r = match r: case Some(m): make_some(m.length + 1)` evaluates the match before freeing old `r`.
+    assert_eq!(releases(&mir, "match_self_subject"), (2, 4));
 
     for name in [
         "neg_pure_none",
@@ -731,7 +884,532 @@ fn neg_non_primitive_field_cast(n: i64) -> i64:
         "neg_cond_surviving_alias",
         "neg_cond_escaped_push",
         "neg_non_primitive_field_cast",
+        "neg_match_all_none",
+        "neg_match_wildcard_unknown",
+        "neg_match_reassign_unknown",
+        "neg_match_surviving_alias",
+        "neg_match_captured",
+        "neg_match_escaped_push",
+        "neg_match_self_subject_escape",
     ] {
         assert_eq!(releases(&mir, name), (0, 0), "{name} must not free wrapper or payload");
+    }
+}
+
+#[test]
+fn direct_wrapper_ctor_and_qualified_leaves_preserve_ownership() {
+    let src = r#"
+struct Inner:
+    v: i64
+
+struct Memo:
+    length: i64
+    inner: Inner
+
+class Cell:
+    n: i64
+
+val G_INNER = Inner(v: 77)
+val G_MEMO = Memo(length: 5, inner: G_INNER)
+var STASH_OPT: [Option<Memo>] = []
+
+fn make_memo(n: i64) -> Memo:
+    Memo(length: n, inner: Inner(v: n + 10))
+
+fn make_memo_global_inner(n: i64) -> Memo:
+    Memo(length: n, inner: G_INNER)
+
+fn make_q_some(n: i64) -> Option<Memo>:
+    if n < 0:
+        return Option.None()
+    Option.Some(Memo(length: n, inner: Inner(v: n + 1)))
+
+fn make_q_ok(n: i64) -> Result<Memo, text>:
+    if n < 0:
+        return Result.Err("bad")
+    Result.Ok(Memo(length: n, inner: Inner(v: n + 2)))
+
+fn make_q_some_global() -> Option<Memo>:
+    Option.Some(G_MEMO)
+
+fn drop_q_callees() -> i64:
+    make_q_some(1)
+    make_q_ok(2)
+    make_q_some_global()
+    0
+
+fn direct_some_call_init(n: i64) -> i64:
+    val r: Option<Memo> = Some(make_memo(n))
+    val u = Some(make_memo(n + 1))
+    r.unwrap().length + u.unwrap().inner.v
+
+fn direct_q_some_literal_reassign(n: i64) -> i64:
+    var r: Option<Memo> = Option.Some(Memo(length: n, inner: Inner(v: n + 1)))
+    r = Some(make_memo(r.unwrap().length + 2))
+    val total = r.unwrap().inner.v
+    r = Option.None()
+    total
+
+fn direct_ok_err_i64_cycle(n: i64) -> i64:
+    var r: Result<Memo, i64> = Err(-1)
+    if r.is_err():
+        r = Result.Ok(make_memo(n))
+    r = Ok(Memo(length: r.unwrap().length + 3, inner: Inner(v: n + 4)))
+    if r.is_ok():
+        return r.unwrap().inner.v
+    0
+
+fn direct_result_text_cycle(n: i64) -> i64:
+    var r: Result<Memo, text> = Result.Err("init")
+    if n > 0:
+        r = Ok(make_memo(n))
+    else:
+        r = Result.Err("neg")
+    if r.is_ok():
+        return r.unwrap().length
+    0
+
+fn direct_cond_and_match_mixed(mode: i64, n: i64) -> i64:
+    var r: Option<Memo> = if mode == 0:
+        Option.Some(make_memo(n))
+    else:
+        Option.None()
+    r = match mode:
+        case 0: Some(Memo(length: n + 1, inner: Inner(v: 3)))
+        case 1: Option.Some(make_memo(n + 2))
+        case _: None
+    if r.is_some():
+        return r.unwrap().inner.v
+    0
+
+fn direct_result_cond_and_match(mode: i64, n: i64) -> i64:
+    var r: Result<Memo, i64> = if mode == 0:
+        Ok(make_memo(n))
+    else:
+        Err(-5)
+    r = match mode:
+        case 0: Result.Ok(Memo(length: n + 2, inner: Inner(v: 6)))
+        case 1: Ok(make_memo(n + 3))
+        case _: Result.Err(-9)
+    if r.is_ok():
+        return r.unwrap().inner.v
+    -1
+
+fn direct_mixed_inner_intersection(n: i64) -> i64:
+    var r: Option<Memo> = Some(Memo(length: n, inner: Inner(v: 1)))
+    r = Option.Some(Memo(length: n + 1, inner: G_INNER))
+    r.unwrap().length
+
+fn direct_nested_field_escape_keeps_inner(n: i64) -> Inner:
+    val r: Result<Memo, i64> = Ok(Memo(length: n, inner: Inner(v: n + 5)))
+    r.unwrap().inner
+
+fn direct_for_loop_continue_break(n: i64) -> i64:
+    var acc: i64 = 0
+    for i in 0..n:
+        var r: Option<Memo> = Some(make_memo(i))
+        if i == 1:
+            r = Option.Some(Memo(length: i + 10, inner: Inner(v: 2)))
+            acc = acc + r.unwrap().length
+            continue
+        if i == 3:
+            r = Option.None()
+            break
+        acc = acc + r.unwrap().inner.v
+    acc
+
+fn neg_direct_some_local(n: i64) -> i64:
+    val m = Memo(length: n, inner: Inner(v: 1))
+    val r: Option<Memo> = Some(m)
+    r.unwrap().length + m.length
+
+fn neg_direct_some_param(m: Memo) -> i64:
+    val r: Option<Memo> = Option.Some(m)
+    r.unwrap().length
+
+fn neg_direct_some_global() -> i64:
+    val r: Option<Memo> = Option.Some(G_MEMO)
+    r.unwrap().length
+
+fn neg_direct_ok_local(n: i64) -> i64:
+    val m = make_memo(n)
+    val r: Result<Memo, i64> = Result.Ok(m)
+    r.unwrap().length
+
+fn neg_direct_some_class(n: i64) -> i64:
+    val r: Option<Cell> = Some(Cell(n: n))
+    r.unwrap().n
+
+fn neg_direct_some_returned(n: i64) -> Option<Memo>:
+    val r: Option<Memo> = Some(make_memo(n))
+    r
+
+fn neg_direct_some_unwrap_escape(n: i64) -> Memo:
+    val r: Option<Memo> = Some(Memo(length: n, inner: Inner(v: 1)))
+    r.unwrap()
+
+fn neg_direct_some_stashed(n: i64) -> i64:
+    val r: Option<Memo> = Option.Some(make_memo(n))
+    STASH_OPT.push(r)
+    0
+
+fn neg_direct_some_captured(n: i64) -> i64:
+    var r: Option<Memo> = Some(make_memo(n))
+    val f = \: r.unwrap().length
+    r = Option.Some(make_memo(n + 1))
+    f()
+
+fn neg_direct_err_only() -> i64:
+    val r: Result<Memo, i64> = Err(-1)
+    if r.is_err():
+        return 1
+    0
+
+fn neg_direct_cond_with_alias(c: bool, n: i64) -> i64:
+    val r: Option<Memo> = if c:
+        Some(make_memo(n))
+    else:
+        Some(G_MEMO)
+    r.unwrap().length
+"#;
+    let hir = parse_and_lower(src);
+    let mir = lower_to_mir(&hir, None).expect("MIR lowering failed");
+
+    // 2 fresh qualified callees freed (`make_q_some`, `make_q_ok`); `make_q_some_global` skipped.
+    assert_eq!(releases(&mir, "drop_q_callees"), (2, 4));
+    assert_eq!(releases(&mir, "direct_some_call_init"), (2, 4));
+    assert_eq!(releases(&mir, "direct_q_some_literal_reassign"), (3, 6));
+    // Initial `Err(-1)` + 2 `Ok(...)` reassignments + early return + fallthrough => 4 release sites, 8 guarded rt_free.
+    assert_eq!(releases(&mir, "direct_ok_err_i64_cycle"), (4, 8));
+    // Initial `Result.Err` + conditional `Ok`/`Result.Err` + early return + fallthrough => 4 release sites, 8 rt_free (Ok-gated).
+    assert_eq!(releases(&mir, "direct_result_text_cycle"), (4, 8));
+    assert_eq!(releases(&mir, "direct_cond_and_match_mixed"), (3, 6));
+    assert_eq!(releases(&mir, "direct_result_cond_and_match"), (3, 6));
+    // Mixed inner ownership: frees outer wrapper + outer Memo ONLY (never G_INNER).
+    assert_eq!(releases(&mir, "direct_mixed_inner_intersection"), (2, 2));
+    // Returning `r.unwrap().inner` drops `wrapped_inner_locals`: frees wrapper + outer Memo ONLY (1 rt_free).
+    assert_eq!(releases(&mir, "direct_nested_field_escape_keeps_inner"), (1, 1));
+    // Reassign (`Option.Some`) + continue + reset (`Option.None()`) + break + loop-body fallthrough => 5 release sites, 10 rt_free.
+    assert_eq!(releases(&mir, "direct_for_loop_continue_break"), (5, 10));
+
+    for name in [
+        "neg_direct_some_local",
+        "neg_direct_some_param",
+        "neg_direct_some_global",
+        "neg_direct_ok_local",
+        "neg_direct_some_class",
+        "neg_direct_some_returned",
+        "neg_direct_some_unwrap_escape",
+        "neg_direct_some_stashed",
+        "neg_direct_some_captured",
+        "neg_direct_err_only",
+        "neg_direct_cond_with_alias",
+    ] {
+        assert_eq!(releases(&mir, name), (0, 0), "{name} must not free wrapper or payload");
+    }
+}
+
+#[test]
+fn while_and_nested_loop_local_option_result_ownership() {
+    let src = r#"
+struct Inner:
+    v: i64
+
+struct Memo:
+    length: i64
+    inner: Inner
+
+val G_MEMO = Memo(length: 5, inner: Inner(v: 9))
+var STASH_W: [Option<Memo>] = []
+
+fn make_memo(n: i64) -> Memo:
+    Memo(length: n, inner: Inner(v: n + 10))
+
+fn while_local_option_and_result_exits(n: i64) -> i64:
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < n:
+        var r: Option<Memo> = if (i % 2) == 0:
+            Option.Some(make_memo(i))
+        else:
+            Option.None()
+        var res: Result<Memo, text> = match (i % 3):
+            case 0: Ok(make_memo(i + 1))
+            case 1: Result.Ok(Memo(length: i + 2, inner: Inner(v: 4)))
+            case _: Result.Err("skip")
+        if i == 1:
+            r = Some(Memo(length: i + 5, inner: Inner(v: 3)))
+            acc = acc + r.unwrap().inner.v
+            i = i + 1
+            continue
+        if i == 3:
+            res = Result.Err("stop")
+            break
+        if i == 4:
+            return acc + (if r.is_some(): r.unwrap().length else: 0)
+        if r.is_some() and res.is_ok():
+            acc = acc + r.unwrap().inner.v + res.unwrap().inner.v
+        i = i + 1
+    acc
+
+fn while_nested_if_local_wrapped(n: i64) -> i64:
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < n:
+        var outer: Option<Memo> = None
+        if (i % 2) == 0:
+            var inner_res: Result<Memo, i64> = Ok(make_memo(i))
+            outer = Some(Memo(length: i + 1, inner: Inner(v: 2)))
+            if i == 4:
+                acc = acc + inner_res.unwrap().length + outer.unwrap().inner.v
+                break
+            acc = acc + inner_res.unwrap().inner.v
+        if outer.is_some():
+            acc = acc + outer.unwrap().length
+        i = i + 1
+    acc
+
+fn neg_while_local_escape_outer(n: i64) -> i64:
+    var outer: Option<Memo> = None
+    var i: i64 = 0
+    while i < n:
+        var r: Option<Memo> = Some(make_memo(i))
+        if i == 2:
+            outer = r
+            break
+        i = i + 1
+    if outer.is_some():
+        return outer.unwrap().length
+    0
+
+fn neg_while_local_captured(n: i64) -> i64:
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < n:
+        val r: Option<Memo> = Some(make_memo(i))
+        val f = \: r.unwrap().length
+        acc = acc + f()
+        i = i + 1
+    acc
+
+fn neg_while_local_unwrap_returned(n: i64) -> Memo:
+    var i: i64 = 0
+    while i < n:
+        val r: Result<Memo, text> = Ok(make_memo(i))
+        if i == 0:
+            return r.unwrap()
+        i = i + 1
+    G_MEMO
+
+fn neg_while_local_self_assign(n: i64) -> i64:
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < n:
+        var r: Option<Memo> = Some(make_memo(i))
+        r = r
+        acc = acc + r.unwrap().length
+        i = i + 1
+    acc
+
+fn neg_while_nested_if_pushed(n: i64) -> i64:
+    var i: i64 = 0
+    while i < n:
+        if (i % 2) == 0:
+            val r: Option<Memo> = Some(make_memo(i))
+            STASH_W.push(r)
+        i = i + 1
+    0
+
+fn neg_non_scalar_err_in_i64_result(c: bool, n: i64) -> i64:
+    val r: Result<Memo, i64> = if c:
+        Result.Err("bad")
+    else:
+        Ok(make_memo(n))
+    if r.is_ok():
+        return r.unwrap().length
+    0
+"#;
+    let hir = parse_and_lower(src);
+    let mir = lower_to_mir(&hir, None).expect("MIR lowering failed");
+
+    // `r` (reassign + continue + break + early return + fallthrough = 5 sites * 2 rt_free)
+    // + `res` (continue + reassign + break + early return + fallthrough = 5 sites * 2 rt_free)
+    // => 10 release sites, 20 guarded rt_free (including inner `Inner`).
+    assert_eq!(releases(&mir, "while_local_option_and_result_exits"), (10, 20));
+    // `outer` (None-init + reassign in `if` + break + fallthrough = 3 sites * 2 rt_free)
+    // + `inner_res` (break + then-block fallthrough = 2 sites * 2 rt_free)
+    // => 5 release sites, 10 guarded rt_free.
+    assert_eq!(releases(&mir, "while_nested_if_local_wrapped"), (5, 10));
+
+    // `outer` in `neg_while_local_escape_outer` receives `r` (a local alias, not fresh/None),
+    // so NEITHER `r` nor `outer` may be released.
+    for name in [
+        "neg_while_local_escape_outer",
+        "neg_while_local_captured",
+        "neg_while_local_unwrap_returned",
+        "neg_while_local_self_assign",
+        "neg_while_nested_if_pushed",
+        "neg_non_scalar_err_in_i64_result",
+    ] {
+        assert_eq!(releases(&mir, name), (0, 0), "{name} must not free wrapper or payload");
+    }
+
+    // Verify `MethodCall` forms of `is_some`/`is_none`/`is_ok`/`is_err` on a wrapped local
+    // are also accepted by `wrapped_read_exempt` and `wrapped_mentions_are_scalar_reads`.
+    let mut hir_mc = parse_and_lower(src);
+    let probe_fn = hir_mc
+        .functions
+        .iter_mut()
+        .find(|f| f.name == "while_nested_if_local_wrapped")
+        .expect("probe fn");
+    fn rewrite_variant_tests_to_method_calls(stmts: &mut [simple_compiler::hir::HirStmt]) {
+        use simple_compiler::hir::{DispatchMode, HirExpr, HirExprKind, HirStmt};
+        fn rewrite_expr(e: &mut HirExpr) {
+            match &mut e.kind {
+                HirExprKind::BuiltinCall { name, args } if name == "rt_is_some" && args.len() == 1 => {
+                    let recv = args.remove(0);
+                    e.kind = HirExprKind::MethodCall {
+                        receiver: Box::new(recv),
+                        method: "is_some".to_string(),
+                        args: Vec::new(),
+                        dispatch: DispatchMode::Dynamic,
+                        generic_args: Vec::new(),
+                    };
+                    return;
+                }
+                HirExprKind::If {
+                    condition,
+                    then_branch,
+                    else_branch,
+                } => {
+                    rewrite_expr(condition);
+                    rewrite_expr(then_branch);
+                    if let Some(eb) = else_branch {
+                        rewrite_expr(eb);
+                    }
+                }
+                HirExprKind::Block(inner) | HirExprKind::UnsafeBlock { statements: inner, .. } => {
+                    rewrite_variant_tests_to_method_calls(inner);
+                }
+                _ => {}
+            }
+        }
+        for s in stmts {
+            match s {
+                HirStmt::If {
+                    condition,
+                    then_block,
+                    else_block,
+                    ..
+                } => {
+                    rewrite_expr(condition);
+                    rewrite_variant_tests_to_method_calls(then_block);
+                    if let Some(eb) = else_block {
+                        rewrite_variant_tests_to_method_calls(eb);
+                    }
+                }
+                HirStmt::While { condition, body, .. } => {
+                    rewrite_expr(condition);
+                    rewrite_variant_tests_to_method_calls(body);
+                }
+                HirStmt::Let { value: Some(v), .. } => rewrite_expr(v),
+                HirStmt::Assign { value, .. } => rewrite_expr(value),
+                HirStmt::Return(Some(v)) | HirStmt::Expr(v) => rewrite_expr(v),
+                _ => {}
+            }
+        }
+    }
+    rewrite_variant_tests_to_method_calls(&mut probe_fn.body);
+    let mir_mc = lower_to_mir(&hir_mc, None).expect("MIR lowering with MethodCall is_some failed");
+    assert_eq!(releases(&mir_mc, "while_nested_if_local_wrapped"), (5, 10));
+}
+
+#[test]
+fn wrapped_if_val_and_match_scalar_payload_negative_and_loop_parity() {
+    let src = r#"
+struct Inner:
+    v: i64
+
+struct Memo:
+    length: i64
+    inner: Inner
+
+val G_MEMO = Memo(length: 5, inner: Inner(v: 9))
+var STASH_MEMO: [Memo] = []
+var STASH_W: [Option<Memo>] = []
+
+fn make_memo(n: i64) -> Memo:
+    Memo(length: n, inner: Inner(v: n + 10))
+
+fn loop_wrapped_unwrap_with_scalar_coalesce(n: i64) -> i64:
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < n:
+        var r: Option<Memo> = if (i % 2) == 0:
+            Option.Some(make_memo(i))
+        else:
+            Option.None()
+        var s: Option<i64> = if (i % 2) == 0:
+            Some(i + 3)
+        else:
+            None
+        val delta = s ?? 1
+        if r.is_some():
+            acc = acc + r.unwrap().inner.v + delta
+        else:
+            acc = acc + delta
+        i = i + 1
+    acc
+
+fn pos_if_val_wrapped_subject(n: i64) -> i64:
+    val r: Option<Memo> = Some(make_memo(n))
+    if val v = r:
+        return v.inner.v
+    0
+
+fn pos_match_wrapped_subject(c: bool, n: i64) -> i64:
+    val r: Result<Memo, text> = if c:
+        Ok(make_memo(n))
+    else:
+        Err("nope")
+    match r:
+        case Ok(v): v.inner.v
+        case Err(_): -1
+
+fn neg_if_val_returns_payload(n: i64) -> Memo:
+    val r: Option<Memo> = Some(make_memo(n))
+    if val v = r:
+        return v
+    G_MEMO
+
+fn neg_match_stashes_payload(n: i64) -> i64:
+    val r: Option<Memo> = Some(make_memo(n))
+    match r:
+        case Some(v):
+            STASH_MEMO.push(v)
+            v.length
+        case None:
+            0
+
+fn neg_match_bare_ident_alias(n: i64) -> i64:
+    val r: Option<Memo> = Some(make_memo(n))
+    match r:
+        case alias:
+            STASH_W.push(alias)
+            0
+"#;
+    let hir = parse_and_lower(src);
+    let mir = lower_to_mir(&hir, None).expect("MIR lowering failed");
+
+    assert_eq!(releases(&mir, "loop_wrapped_unwrap_with_scalar_coalesce"), (1, 2));
+    assert_eq!(releases(&mir, "pos_if_val_wrapped_subject"), (2, 4));
+    assert_eq!(releases(&mir, "pos_match_wrapped_subject"), (1, 2));
+
+    for neg in [
+        "neg_if_val_returns_payload",
+        "neg_match_stashes_payload",
+        "neg_match_bare_ident_alias",
+    ] {
+        assert_eq!(releases(&mir, neg), (0, 0), "{neg} must not free wrapper or payload");
     }
 }

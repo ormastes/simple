@@ -708,7 +708,7 @@ int8_t   rt_tls_client_close(int64_t handle);
 int64_t  rt_net_https_openssl_local_probe(void);
 int64_t  rt_tls_server_create(int64_t port, int64_t cert_path, int64_t key_path);
 int64_t  rt_tls_server_create_on(int64_t bind_host, int64_t port, int64_t cert_path, int64_t key_path);
-int64_t  rt_tls_server_create_from_der(int64_t bind_host, int64_t port, int64_t cert_der, int64_t key_der);
+int64_t  rt_tls_server_create_from_der(int64_t port, int64_t cert_der, int64_t key_der);
 int64_t  rt_tls_server_accept(int64_t server);
 int64_t  rt_tls_server_upgrade_tcp(int64_t server, int64_t tcp_fd);
 int64_t  rt_tls_server_write(int64_t conn, int64_t data);
@@ -1209,7 +1209,6 @@ double   rt_math_abs(double x);
 int64_t  rt_utf8_count_codepoints(int64_t bytes_value);
 int8_t   rt_utf8_validate(int64_t bytes_value);
 int64_t  rt_utf8_find_invalid(int64_t bytes_value);
-int64_t  rt_numeric_sum_f64(int64_t value);
 int64_t  rt_numeric_dot_f64(int64_t lhs_value, int64_t rhs_value);
 int64_t  rt_numeric_sum_f64(int64_t array_value);
 int64_t  rt_array_sorted(int64_t receiver);
@@ -1287,7 +1286,9 @@ void     rt_println_str(const uint8_t* ptr, uint64_t len);
 void     rt_eprint_str(const uint8_t* ptr, uint64_t len);
 void     rt_eprintln_str(const uint8_t* ptr, uint64_t len);
 void     rt_print_value(int64_t value);
+void     rt_value_print(int64_t value);
 void     rt_println_value(int64_t value);
+void     rt_value_println(int64_t value);
 void     serial_println(int64_t value);
 void     rt_eprint_value(int64_t value);
 void     rt_eprintln_value(int64_t value);
@@ -2012,6 +2013,7 @@ void        rt_set_args_wide(int argc, const wchar_t** argv);
 #endif
 int32_t     rt_get_argc(void);
 SplArray*   rt_get_args(void);
+SplArray*   sys_get_args(void);
 bool        rt_math_is_nan(double value);
 bool        rt_math_is_inf(double value);
 bool        rt_math_is_finite(double value);
@@ -2285,7 +2287,7 @@ bool        rt_driver_supports_zero_copy(int64_t handle);
 
 /* ===== QMP Unix-Socket Primitives ===== */
 
-int64_t     rt_unix_socket_connect(const char* path);
+int64_t     rt_unix_socket_connect(const uint8_t* path_ptr, uint64_t path_len);
 int64_t     rt_unix_socket_connect_timeout(const char* path, int64_t timeout_ms);
 int64_t     rt_fd_write(int64_t fd, const char* data, int64_t len);
 const char* rt_fd_read_until(int64_t fd, uint8_t stop_byte, int64_t max);
@@ -2702,9 +2704,9 @@ bool     rt_opencl_is_available(void);
 int64_t  rt_opencl_platform_count(void);
 int64_t  rt_opencl_create_context(int64_t platform);
 int64_t  rt_opencl_create_queue(int64_t context);
-int64_t  rt_opencl_create_program(int64_t context, const char* source);
+int64_t  rt_opencl_create_program(int64_t context, const uint8_t* source_ptr, uint64_t source_len);
 bool     rt_opencl_build_program(int64_t program);
-int64_t  rt_opencl_create_kernel(int64_t program, const char* name);
+int64_t  rt_opencl_create_kernel(int64_t program, const uint8_t* name_ptr, uint64_t name_len);
 int64_t  rt_opencl_mem_alloc(int64_t context, int64_t size);
 bool     rt_opencl_mem_free(int64_t buffer);
 bool     rt_opencl_write_buffer(int64_t queue, int64_t buffer, int64_t host_ptr, int64_t size);
@@ -2901,6 +2903,14 @@ int64_t  rt_log_get_scope_level(const uint8_t* scope_ptr, uint64_t scope_len);
 void     rt_log_clear_scope_levels(void);
 void     rt_log_emit(int64_t level, const uint8_t* scope_ptr, uint64_t scope_len,
                      const uint8_t* msg_ptr, uint64_t msg_len);
+int64_t  rt_log_is_enabled(int64_t level, const uint8_t* scope_ptr, uint64_t scope_len);
+
+/* ===== Collections / Network / Coverage / Host GPU (runtime_native.c, runtime_coverage_core.c) ===== */
+int64_t  rt_range(int64_t start, int64_t end);
+int64_t  rt_dns_lookup_timeout_ms(int64_t hostname_value, int64_t timeout_ms);
+int64_t  rt_host_gpu_queue_emit_payload(int64_t lane_code, int64_t kind_code, int64_t payload_size,
+                                        int64_t backend_handle, int64_t payload_hash);
+char*    rt_coverage_dump_sdn_cstr(void);
 
 #ifdef __cplusplus
 }

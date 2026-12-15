@@ -332,6 +332,19 @@ fn text_arg_indices(func_name: &str) -> Option<&'static [usize]> {
         // File stat (path is text, rest are output pointers)
         "rt_file_stat" => Some(&[0]),
 
+        // Sandbox text-to-(ptr, len) setters (runtime/src/value/sffi/sandbox.rs)
+        "rt_sandbox_add_allowed_domain"
+        | "rt_sandbox_add_blocked_domain"
+        | "rt_sandbox_add_read_path"
+        | "rt_sandbox_add_write_path" => Some(&[0]),
+
+        // Unix domain socket connect/listen/send (runtime/src/value/net_uds.rs)
+        "rt_unix_socket_connect" | "rt_unix_socket_listen" => Some(&[0]),
+        "rt_unix_socket_send" => Some(&[1]),
+
+        // OpenCL program/kernel text-to-(ptr, len) creators (runtime_simd_dispatch.c)
+        "rt_opencl_create_program" | "rt_opencl_create_kernel" => Some(&[1]),
+
         // Native build (takes args RuntimeValue, not text)
         // rt_native_build does NOT have text args — its single arg is a RuntimeValue array
         _ => None,
@@ -1973,7 +1986,9 @@ impl LlvmBackend {
         // Native import resolution has already selected the Simple provider
         // when its C namesake also exists. Keep that module-qualified symbol
         // through intrinsic dispatch, declaration lookup, and ABI selection.
-        let sffi_name = if self.runtime_shadow_exports.contains(func_name_raw) {
+        let sffi_name = if self.runtime_shadow_exports.contains(func_name_raw)
+            || self.bodied_functions.borrow().contains(func_name_raw)
+        {
             func_name_raw
         } else {
             map_sffi_name(func_name_raw)
@@ -2697,10 +2712,12 @@ impl LlvmBackend {
                 || !module_has_method_leaf(module, func_name_raw)
         };
         let lookup_guarded = |name: &str| module.get_function(name).filter(|f| bare_leaf_arity_ok(f, name));
-        // A variant-test call mangle_mir bound to this unit's OWN body
-        // (`<prefix>__rt_is_some`, todo 927) must reach that body, not the
-        // prefix-stripped runtime symbol an earlier call declared (todo 1112).
-        let own_variant_body = (func_name_raw != sffi_name && crate::mir::VARIANT_TESTS.contains(&sffi_name))
+        // A call mangle_mir bound to this unit's OWN body (`<prefix>__rt_*`,
+        // todo 927 / todo 1112 / TODO 1384) must reach that body, not the
+        // prefix-stripped runtime symbol an earlier call or pre-declaration created.
+        let own_variant_body = (func_name_raw != sffi_name
+            && (crate::mir::VARIANT_TESTS.contains(&sffi_name)
+                || self.bodied_functions.borrow().contains(func_name_raw)))
             .then(|| lookup_guarded(func_name_raw))
             .flatten();
         // Get or declare the called function (with suffix matching safety net)

@@ -43,6 +43,9 @@ use app.test_runner_new.mcdc_gate_seam.{test_runner_mcdc_run_gate}
 use app.test_runner.nogc_sync_mut.test_runner_config.{resolve_effective_profile, report_free_mem, mode_to_str, propagate_env_vars, mcdc_mode_error_message, get_cli_args, get_flag_value, handle_run_management, has_run_management_flag}
 use app.test_runner_new.cover_admission.{cover_admitted_files, cover_append_failures}
 use app.test_runner_new.trace_worker_observation.{TraceWorkerObservation}
+use app.test_runner_new.trace_public_admission.{trace_public_qualification_args}
+use app.test_runner_new.trace_qualification_main.{qualify_trace_parent_in}
+use app.io.env_ops.{env_vars, cwd}
 use app.test_runner_new.sdn_worker_args.{parse_private_sdn_worker_args}
 use app.test_runner_new.test_runner_worker_admission.{test_runner_admitted_worker_count, test_runner_auto_worker_budget_from_host_v1}
 # MEMORY DEBUG: groups 3-9 commented out to isolate memory usage
@@ -1447,6 +1450,19 @@ fn run_test_cli(observation: TraceWorkerObservation? = None) -> i64:
     val args = test_kind_strip_args(parsed.forwarded_args)
     val sdn_worker = parsed.worker
     val sdn_result_path = parsed.result_path
+    # A fully pinned trace request goes to the qualification parent before this
+    # runner sets any variable or starts a helper: the parent re-checks the live
+    # environment against the one it was handed. Workers never delegate.
+    if not sdn_worker and not observation.? and (env_get("SIMPLE_TRACE_CASE_EVENTS") ?? "") == "1":
+        val trace_environment = (unsafe(capabilities: [ffi]): env_vars()) ?? []
+        match trace_public_qualification_args(args, trace_environment):
+            case Ok(qualification_args):
+                match qualify_trace_parent_in(qualification_args, cwd(), trace_environment):
+                    case Ok(code): return code
+                    case Err(reason):
+                        eprint "ERROR: trace qualification refused: {reason}"
+                        return 2
+            case Err(_): pass
     if sdn_worker:
         env_set("SIMPLE_TEST_SDN_WORKER_AUTH", "")
     report_free_mem("START")
@@ -1558,15 +1574,19 @@ fn run_test_cli(observation: TraceWorkerObservation? = None) -> i64:
         print mcdc_mode_error
         return 2
 
-    # Deliberate fail-closed gate: the current runner does not execute the
-    # frozen source bytes or bind all worker options to the preparation receipt.
-    # Do not run candidates in trace mode until that complete input contract is
-    # connected. A post-run warning cannot recover observations never persisted.
+    # Fail-closed gate: this runner never executes trace mode itself, because it
+    # runs live checkout bytes with options not bound to a preparation receipt.
+    # Trace mode is admitted only through the qualification parent above, which
+    # binds the frozen source bytes, pinned worker and DB CLI, worker options,
+    # timeout and transport. Anything reaching here is refused.
     if run_spec and not options.list and (env_get("SIMPLE_TRACE_CASE_EVENTS") ?? "") == "1":
         if options.no_db:
             eprint "ERROR: trace event mode requires database persistence; remove --no-db"
-        else:
-            eprint "ERROR: trace event mode is not admitted: frozen source bytes and effective execution options are not yet bound to preparation"
+            return 2
+        val environment = (unsafe(capabilities: [ffi]): env_vars()) ?? []
+        match trace_public_qualification_args(args, environment):
+            case Err(reason): eprint "ERROR: {reason}"
+            case Ok(_): eprint "ERROR: trace event mode is not admitted for a worker or observed launch"
         return 2
 
     var exit_code = 0

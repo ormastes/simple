@@ -4,6 +4,8 @@
 # Stage3/Stage4 surface bounds.
 
 use compiler.hir.hir.*
+use compiler.hir.hir_types.{HirType, HirTypeKind}
+use compiler.hir.binding_annotation_provenance.{hir_local_annotation_state}
 use compiler.common.diagnostics.span.{Span}
 use compiler.backend.backend_types.*
 use compiler.backend.backend_types.{BackendError, Value, backend_value_array_v1, backend_value_string_v1, backend_dict_key_encode_v1}
@@ -18,6 +20,8 @@ use compiler.backend.interpreter.{
     resolve_sym_name,
     interp_enum_discriminant_raw
 }
+
+extern fn rt_heap_ref_wellformed<T>(value: T) -> bool
 
 # Depth of receiver write-backs in progress (write_back of a mutating method
 # such as `self.f.push(x)`). A plain `fn` frame may then rebind its local
@@ -378,6 +382,13 @@ impl InterpreterBackendImpl:
             else:
                 ""
             if fname != "" and i < n_vals:
+                for df_chk_ in decl_fields:
+                    val df_chk: HirField = df_chk_
+                    if df_chk.name == fname:
+                        match self.validate_contextual_integer_slot(arg_t.value, df_chk.type_, ctx):
+                            case Err(e): return Some(Err(e))
+                            case Ok(_): ()
+                        break
                 fields[fname] = arg_values[i]
             i = i + 1
         # A field the call omits takes its declared default, evaluated in the
@@ -387,6 +398,9 @@ impl InterpreterBackendImpl:
         for df in decl_fields:
             val dfield: HirField = df
             if dfield.has_default and not fields.has(dfield.name):
+                match self.validate_contextual_integer_slot(dfield.default, dfield.type_, ctx):
+                    case Err(e): return Some(Err(e))
+                    case Ok(_): ()
                 match self.eval_expr(dfield.default, ctx):
                     case Ok(dv): fields[dfield.name] = dv
                     case Err(e): return Some(Err(e))
@@ -738,7 +752,147 @@ impl InterpreterBackendImpl:
             ctx.env.clear_uninit(name)
         Ok(())
 
+    fn resolve_decl_fields_for_type(type_name: text, ctx: EvalContext) -> [HirField]:
+        if type_name == "":
+            return []
+        if ctx.has_struct_index:
+            val s_opt: HirStruct? = ctx.struct_by_name.get(type_name)
+            if s_opt.is_some():
+                val s: HirStruct = s_opt.unwrap()
+                return s.fields
+            val c_opt: HirClass? = ctx.class_by_name.get(type_name)
+            if c_opt.is_some():
+                val c: HirClass = c_opt.unwrap()
+                return c.fields
+        else:
+            val idx = self.ensure_module_index(ctx.module, ctx)
+            val s_opt: HirStruct? = idx.struct_by_name.get(type_name)
+            if s_opt.is_some():
+                val s: HirStruct = s_opt.unwrap()
+                return s.fields
+            val c_opt: HirClass? = idx.class_by_name.get(type_name)
+            if c_opt.is_some():
+                val c: HirClass = c_opt.unwrap()
+                return c.fields
+        if not ctx.has_type_owner and not ctx.has_fn_owner:
+            return []
+        if ctx.has_type_owner and not ctx.type_owner.has(type_name):
+            return []
+        if ctx.has_fn_owner:
+            if val scoped = self.scoped_type_owner_module(type_name, ctx):
+                if scoped.name != ctx.module.name:
+                    return self.resolve_decl_fields_for_type(type_name, self.module_context(scoped, ctx))
+        if ctx.has_type_owner:
+            val owner_opt: HirModule? = ctx.type_owner.get(type_name)
+            if owner_opt.is_some():
+                val owner: HirModule = owner_opt.unwrap()
+                if owner.name != ctx.module.name:
+                    return self.resolve_decl_fields_for_type(type_name, self.module_context(owner, ctx))
+        else:
+            val owner_opt: HirModule? = ctx.fn_owner.get(type_name)
+            if owner_opt.is_some():
+                val owner: HirModule = owner_opt.unwrap()
+                if owner.name != ctx.module.name:
+                    return self.resolve_decl_fields_for_type(type_name, self.module_context(owner, ctx))
+        []
+
+    fn resolve_field_declared_type(fbase: HirExpr, ffield: text, ctx: EvalContext) -> HirType?:
+        var owner_name = ""
+        if val base_ty = self.resolve_assign_slot_type(fbase, ctx):
+            match base_ty.kind:
+                case HirTypeKind.Named(tsym, _):
+                    owner_name = resolve_sym_name(tsym, ctx)
+                    if owner_name == "" and rt_heap_ref_wellformed(ctx.module) and rt_heap_ref_wellformed(ctx.module.symbols):
+                        if val sinfo = ctx.module.symbols.get_symbol_raw(tsym.id):
+                            owner_name = sinfo.name
+                case _: ()
+        if owner_name == "" and rt_heap_ref_wellformed(fbase) and fbase.has_type_ and rt_heap_ref_wellformed(fbase.type_):
+            match fbase.type_.kind:
+                case HirTypeKind.Named(tsym, _):
+                    owner_name = resolve_sym_name(tsym, ctx)
+                    if owner_name == "" and rt_heap_ref_wellformed(ctx.module) and rt_heap_ref_wellformed(ctx.module.symbols):
+                        if val sinfo = ctx.module.symbols.get_symbol_raw(tsym.id):
+                            owner_name = sinfo.name
+                case _: ()
+        if owner_name == "":
+            val bname = _interp_plain_var_name(fbase, ctx)
+            if bname != "":
+                if val bval = ctx.env.resolve_binding_peek(bname).value:
+                    match bval:
+                        case Value.Object(objv):
+                            val ov: ObjectValue = objv
+                            val cname = ctx.env.store.class_name_of(ov.handle)
+                            owner_name = if cname != "": cname else: ov.class_name
+                        case Value.Struct(stype, _):
+                            owner_name = stype
+                        case _: ()
+        if owner_name == "":
+            return None
+        val decl_fields = self.resolve_decl_fields_for_type(owner_name, ctx)
+        for df_ in decl_fields:
+            val df: HirField = df_
+            if df.name == ffield:
+                return Some(df.type_)
+        None
+
+    fn resolve_assign_slot_type(target: HirExpr, ctx: EvalContext) -> HirType?:
+        if not rt_heap_ref_wellformed(target):
+            return None
+        val tgt_disc: i64 = interp_enum_discriminant_raw(target.kind)
+        if tgt_disc == 21232742 or tgt_disc == 14:  # hash("Field") | native index
+            match target.kind:
+                case HirExprKind.Field(fbase, ffield, _):
+                    val fb: HirExpr = fbase
+                    val fnm: text = ffield
+                    return self.resolve_field_declared_type(fb, fnm, ctx)
+                case _: ()
+        match target.kind:
+            case HirExprKind.NamedVar(sym, name):
+                val env_ty = ctx.env.lookup_declared_type(name)
+                if env_ty.is_some():
+                    return env_ty
+                if ctx.env.resolve_binding_peek(name).value.is_none():
+                    if rt_heap_ref_wellformed(ctx.module) and rt_heap_ref_wellformed(ctx.module.local_annotation_provenance):
+                        if hir_local_annotation_state(ctx.module, sym) != 0:
+                            if rt_heap_ref_wellformed(ctx.module.symbols):
+                                return ctx.module.symbols.get_symbol_type_raw(sym.id)
+                    elif rt_heap_ref_wellformed(ctx.module) and rt_heap_ref_wellformed(ctx.module.symbols):
+                        return ctx.module.symbols.get_symbol_type_raw(sym.id)
+                None
+            case HirExprKind.Var(sym):
+                val vname = resolve_sym_name(sym, ctx)
+                if vname != "":
+                    val env_ty = ctx.env.lookup_declared_type(vname)
+                    if env_ty.is_some():
+                        return env_ty
+                if vname == "" or ctx.env.resolve_binding_peek(vname).value.is_none():
+                    if rt_heap_ref_wellformed(ctx.module) and rt_heap_ref_wellformed(ctx.module.local_annotation_provenance):
+                        if hir_local_annotation_state(ctx.module, sym) != 0:
+                            if rt_heap_ref_wellformed(ctx.module.symbols):
+                                return ctx.module.symbols.get_symbol_type_raw(sym.id)
+                    elif rt_heap_ref_wellformed(ctx.module) and rt_heap_ref_wellformed(ctx.module.symbols):
+                        return ctx.module.symbols.get_symbol_type_raw(sym.id)
+                None
+            case HirExprKind.Index(ibase, iexpr):
+                val ib: HirExpr = ibase
+                val ix: HirExpr = iexpr
+                if val base_ty = self.resolve_assign_slot_type(ib, ctx):
+                    match base_ty.kind:
+                        case HirTypeKind.Array(elem, _) | HirTypeKind.Slice(elem):
+                            val is_range = match ix.kind:
+                                case HirExprKind.Range(_, _, _, _): true
+                                case _: false
+                            if is_range:
+                                return Some(HirType(kind: HirTypeKind.Slice(elem), span: target.span))
+                            return Some(elem)
+                        case _: ()
+                None
+            case _: None
+
     fn exec_assign_stmt(target: HirExpr, op: HirAssignOp?, value: HirExpr, span: Span, ctx: EvalContext) -> Result<(), BackendError>:
+        if not op.?:
+            if val slot_type = self.resolve_assign_slot_type(target, ctx):
+                self.validate_contextual_integer_slot(value, slot_type, ctx)?
         val new_value = self.eval_expr(value, ctx)?
         # Task #112: field assignment on a CLASS instance (`c.x = v`).
         # `target.kind` may be a struct-shadowed `Field` whose pattern

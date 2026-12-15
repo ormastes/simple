@@ -220,6 +220,12 @@ pub struct LiteralFunctionInfo {
 pub(crate) const FLATTEN_MODULE_OWNER_ATTR_PREFIX: &str = "__simple_flatten_module_owner__=";
 pub(crate) const FLATTEN_GLOBAL_OWNER_MARKER_PREFIX: &str = "__simple_flatten_global_owner__=";
 pub(crate) const FLATTEN_IMPORT_BINDING_MARKER_PREFIX: &str = "__simple_flatten_import_binding__=";
+/// Owner of the imported top-level STATEMENT that follows (expression,
+/// assignment, control flow), emitted by the flattener because imported
+/// statements land in the entry's item list next to entry-owned ones. Read
+/// only by the interpreter's flattened global views (`interpreter_eval.rs`),
+/// so the entry's import view is never applied to another module's code.
+pub(crate) const FLATTEN_STATEMENT_OWNER_MARKER_PREFIX: &str = "__simple_flatten_statement_owner__=";
 /// Whole-module import (`use a.b` / `use a.b as m`): importer, local namespace
 /// name, source owner. Kept apart from the import-binding prefix because a
 /// whole-module import binds no symbol and that prefix has several consumers.
@@ -619,6 +625,44 @@ pub(crate) fn current_fn_return_type() -> Option<Type> {
     CURRENT_FN_RETURN_TYPE.with(|cell| cell.borrow().last().cloned().flatten())
 }
 
+pub(crate) fn record_global_declared_slot_type(owner: Option<&str>, name: &str, ty: Option<&Type>) {
+    let key = (owner.map(str::to_owned), name.to_owned());
+    GLOBAL_DECLARED_SLOT_TYPES.with(|cell| {
+        let mut map = cell.borrow_mut();
+        match ty.filter(|t| crate::impl_duplicate_check::has_narrow_integer_payload(t)) {
+            Some(narrow) => {
+                map.insert(key, narrow.clone());
+            }
+            None => {
+                map.remove(&key);
+            }
+        }
+    });
+}
+
+pub(crate) fn global_declared_slot_type(env: &crate::value::Env, name: &str) -> Option<Type> {
+    if env.is_local(name) {
+        return None;
+    }
+    GLOBAL_DECLARED_SLOT_TYPES.with(|cell| {
+        let map = cell.borrow();
+        if let Some((owner, source_name)) = env.global_binding(name) {
+            if let Some(ty) = map.get(&(Some(owner.to_string()), source_name)) {
+                return Some(ty.clone());
+            }
+        }
+        if let Some(ty) = map.get(&(None, name.to_string())) {
+            return Some(ty.clone());
+        }
+        CURRENT_EXEC_MODULE.with(|mod_cell| {
+            mod_cell
+                .borrow()
+                .as_ref()
+                .and_then(|owner| map.get(&(Some(owner.to_string()), name.to_string())).cloned())
+        })
+    })
+}
+
 pub(crate) struct GenericTypeBindingsGuard {
     prev: Option<HashMap<String, Type>>,
 }
@@ -943,6 +987,10 @@ thread_local! {
     /// When a module declares `let mut x = ...` at top level, x is added here.
     /// Functions can read and write these variables.
     pub(crate) static MODULE_GLOBALS: RefCell<HashMap<String, Value>> = RefCell::new(HashMap::new());
+    /// Declared AST slot types for module-level bindings annotated with narrow
+    /// integer payloads (`i8`/`i16`/`i32`/`u8`/`u16`/`u32`, or `T?`/`[T]`/`fn -> T`).
+    /// Keyed by `(owner_module, source_name)` (`None` for flat/entry globals).
+    pub(crate) static GLOBAL_DECLARED_SLOT_TYPES: RefCell<HashMap<(Option<String>, String), Type>> = RefCell::new(HashMap::new());
     /// Live globals keyed by their defining module.
     pub(crate) static MODULE_GLOBALS_BY_OWNER: RefCell<OwnedGlobals> = RefCell::new(Arc::new(HashMap::new()));
     /// Initial owner-qualified globals retained with the module cache.
@@ -1525,6 +1573,7 @@ pub fn clear_interpreter_state() {
     // (`state`, `bridge`, ...) leak into the next test that reuses the same
     // module names on the same thread (bug: reentrant test order-dependence).
     MODULE_GLOBALS.with(|cell| cell.borrow_mut().clear());
+    GLOBAL_DECLARED_SLOT_TYPES.with(|cell| cell.borrow_mut().clear());
     crate::interpreter::interpreter_module::clear_lazy_imports();
     MODULE_GLOBALS_BY_OWNER.with(|cell| *cell.borrow_mut() = Arc::new(HashMap::new()));
     MODULE_GLOBALS_INITIAL_BY_OWNER.with(|cell| cell.borrow_mut().clear());

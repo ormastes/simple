@@ -74,10 +74,12 @@ pub fn tier_of(name: &str) -> RuntimeFuncTier {
         || name.starts_with("rt_get_env")
         || name.starts_with("rt_set_env")
         || name.starts_with("rt_get_args")
+        || name == "sys_get_args"
         || name.starts_with("rt_platform_name")
         || name.starts_with("rt_term_enable_ansi")
         || name.starts_with("rt_term_get_size")
         || name.starts_with("rt_exit")
+        || name == "sys_exit"
         || name.starts_with("rt_file_")
         || name.starts_with("rt_dir_")
         || name.starts_with("rt_path_")
@@ -534,9 +536,12 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_array_min", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_array_max", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_array_enumerate", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_array_all", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_array_any", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_array_all_truthy", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_array_any_truthy", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_len", &[I64], &[I64]), // Generic length for any collection
+    RuntimeFuncSpec::new("rt_range", &[I64, I64], &[I64]),
     // =========================================================================
     // Tuple operations
     // =========================================================================
@@ -550,6 +555,8 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_dict_new", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_dict_set", &[I64, I64, I64], &[I8]),
     RuntimeFuncSpec::new("rt_dict_get", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_dict_get_i64_raw", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_dict_set_i64_raw", &[I64, I64, I64], &[I8]),
     RuntimeFuncSpec::new("rt_dict_len", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_dict_clear", &[I64], &[I8]),
     RuntimeFuncSpec::new("rt_dict_keys", &[I64], &[I64]),
@@ -870,6 +877,8 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_closure_release_fresh", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_closure_unscoped", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_closure_boundary_facts", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_closure_retain", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_closure_release", &[I64], &[I64]),
     // =========================================================================
     // Enum operations
     // =========================================================================
@@ -1005,6 +1014,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_dma_bytes_to_array", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_array_data_ptr", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_ptr_write_bytes_raw", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_memcpy", &[I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_array_data_ptr_text", &[I64], &[I64]),
     // [u8] validation + checked-copy providers (runtime_native.c:9132 and the
     // Rust runtime collections.rs). Without these compiler-owned contracts the
@@ -1050,6 +1060,8 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_typed_words_u64_raw_data_at", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_numeric_xor_sum_u64_data", &[I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_numeric_xor_sum_u64_repeated_data", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_numeric_sum_f64", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_numeric_dot_f64", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_typed_words_u64_push", &[I64, I64], &[I8]),
     RuntimeFuncSpec::new("rt_typed_words_u64_push_known_at", &[I64, I64, I64], &[I8]),
     RuntimeFuncSpec::new("rt_typed_words_u64_push_known_data_at", &[I64, I64, I64, I64], &[I8]),
@@ -1319,9 +1331,11 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_eprint_str", &[I64, I64], &[]), // ptr, len
     RuntimeFuncSpec::new("rt_eprintln_str", &[I64, I64], &[]), // ptr, len
     RuntimeFuncSpec::new("rt_print_value", &[I64], &[]),    // RuntimeValue
+    RuntimeFuncSpec::new("rt_value_print", &[I64], &[]),    // RuntimeValue alias
     RuntimeFuncSpec::new("print_raw", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_stdout_write", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_println_value", &[I64], &[]),  // RuntimeValue
+    RuntimeFuncSpec::new("rt_value_println", &[I64], &[]),  // RuntimeValue alias
     RuntimeFuncSpec::new("rt_eprint_value", &[I64], &[]),   // RuntimeValue
     RuntimeFuncSpec::new("rt_eprintln_value", &[I64], &[]), // RuntimeValue
     RuntimeFuncSpec::new("rt_read_stdin_line", &[], &[I64]), // -> RuntimeValue (string)
@@ -1400,6 +1414,11 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_host_gpu_lane_last_phase", &[], &[I64]),
     RuntimeFuncSpec::new("rt_host_gpu_queue_reset", &[], &[]),
     RuntimeFuncSpec::new("rt_host_gpu_queue_emit", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new(
+        "rt_host_gpu_queue_emit_payload",
+        &[I64, I64, I64, I64, I64],
+        &[I64],
+    ),
     // Native Draw IR queue packets carry their serialized payload across the
     // runtime boundary as a text pointer (the C facade owns the storage).
     RuntimeFuncSpec::new(
@@ -1787,6 +1806,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_coverage_path_finalize", &[I32], &[]),
     // rt_coverage_dump_sdn() -> *mut i8
     RuntimeFuncSpec::new("rt_coverage_dump_sdn", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_coverage_dump_sdn_cstr", &[], &[I64]),
     // rt_coverage_free_sdn(ptr: *mut i8) -> ()
     RuntimeFuncSpec::new("rt_coverage_free_sdn", &[I64], &[]),
     // rt_coverage_clear() -> ()
@@ -2210,7 +2230,9 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_cuda_signal_external_semaphore", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_cuda_destroy_external_semaphore", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_is_available", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_provider_is_available", &[], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_device_count", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_provider_device_count", &[], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_async_session_create", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_async_session_supported", &[], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_async_session_create_with_wait", &[I64, I64], &[I64]),
@@ -2380,12 +2402,15 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_vulkan_present_buffer", &[I64, I64, I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_copy_u32_slots", &[I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_readback_u32_checksum", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_create_swapchain", &[I64, I64, I64, I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_webgpu_present", &[I64], &[I8]),
     RuntimeFuncSpec::new(
         "rt_webgpu_compute_draw",
         &[I64, I32, I32, I32, I32, I32, I32],
         &[I8],
     ),
+    RuntimeFuncSpec::new("rt_engine2d_simd_fill_row_u32", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_engine2d_simd_fill_rows_u32", &[I64, I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_engine2d_simd_copy_row_u32", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_engine2d_simd_blend_row_u32", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new(
@@ -2422,6 +2447,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_cuda_stream_create", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_cuda_stream_destroy", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_cuda_stream_synchronize", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_cuda_module_load", &[I64, I64], &[I64]), // path_ptr, path_len -> module
     RuntimeFuncSpec::new("rt_cuda_module_load_data", &[I64, I64], &[I64]), // ptx_ptr, ptx_len -> module
     RuntimeFuncSpec::new("rt_cuda_module_load_data_bytes", &[I64, I64], &[I64]), // ptx_ptr, ptx_len -> module
     RuntimeFuncSpec::new("rt_cuda_module_load_data_array", &[I64], &[I64]),
@@ -2557,6 +2583,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     // message_ptr, message_len (text arg — see extern_text_cchar_abi_family_sweep_2026-07-29.md)
     RuntimeFuncSpec::new("rt_panic", &[I64, I64], &[]),
     RuntimeFuncSpec::new("rt_get_args", &[], &[I64]), // () -> RuntimeValue (array of args)
+    RuntimeFuncSpec::new("sys_get_args", &[], &[I64]), // () -> RuntimeValue (array of args)
     RuntimeFuncSpec::new("rt_platform_name", &[], &[I64]), // () -> RuntimeValue
     RuntimeFuncSpec::new("rt_term_enable_ansi", &[], &[I64]), // () -> RuntimeValue (bool)
     RuntimeFuncSpec::new("rt_term_get_size", &[], &[I64]), // () -> RuntimeValue (tuple of i32, i32)
@@ -3054,8 +3081,11 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_par_atomic_i64_is_lock_free", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_par_atomic_load_i64", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_par_atomic_add_i64", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_par_atomic_sub_i64", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_par_atomic_xchg_i64", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_par_atomic_cmpxchg_i64", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_par_atomic_min_i64", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_par_atomic_max_i64", &[I64, I64], &[I64]),
     // Structured logging configuration and emission (runtime_native.c == log_sffi.rs == src/app/io/mod.spl)
     RuntimeFuncSpec::new("rt_log_set_global_level", &[I64], &[]),
     RuntimeFuncSpec::new("rt_log_get_global_level", &[], &[I64]),
@@ -3063,6 +3093,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_log_get_scope_level", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_log_clear_scope_levels", &[], &[]),
     RuntimeFuncSpec::new("rt_log_emit", &[I64, I64, I64, I64, I64], &[]),
+    RuntimeFuncSpec::new("rt_log_is_enabled", &[I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_path_extension", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_path_filename", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_print_err", &[I64], &[]),
@@ -3091,9 +3122,13 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_random_randint", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_random_uniform", &[F64, F64], &[F64]),
     RuntimeFuncSpec::new("rt_dns_lookup", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_dns_lookup_timeout_ms", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_interp_cstr", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_string_parse_int", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_text_to_bytes", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_pbkdf2_hmac_sha1", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_pbkdf2_hmac_sha256", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_pbkdf2_hmac_sha384", &[I64, I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_pbkdf2_hmac_sha512", &[I64, I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_serial_open", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_serial_close", &[I64], &[I64]),
@@ -3467,6 +3502,476 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
         &[I32],
     ),
     RuntimeFuncSpec::new("rt_hal_process_socket_hot_allocation_count_v4", &[], &[I64]),
+    // Wave 8 (TODO 1446): exact Rust == Simple Bucket-5 contracts (without C twin).
+    // Screenshot SFFI controls (`screenshot_sffi.rs` == `std/src/spec/screenshot.spl`).
+    RuntimeFuncSpec::new("rt_screenshot_enable", &[], &[]),
+    RuntimeFuncSpec::new("rt_screenshot_disable", &[], &[]),
+    RuntimeFuncSpec::new("rt_screenshot_is_enabled", &[], &[I8]),
+    RuntimeFuncSpec::new("rt_screenshot_set_refresh", &[I8], &[]),
+    RuntimeFuncSpec::new("rt_screenshot_is_refresh", &[], &[I8]),
+    RuntimeFuncSpec::new("rt_screenshot_clear_context", &[], &[]),
+    RuntimeFuncSpec::new("rt_screenshot_clear_captures", &[], &[]),
+    // Sandbox SFFI controls (`sffi/sandbox.rs` == `std/src/tooling/sandbox.spl`).
+    RuntimeFuncSpec::new("rt_sandbox_reset", &[], &[]),
+    RuntimeFuncSpec::new("rt_sandbox_set_cpu_time", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_sandbox_set_memory", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_sandbox_set_fd_limit", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_sandbox_set_thread_limit", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_sandbox_disable_network", &[], &[]),
+    RuntimeFuncSpec::new("rt_sandbox_set_network_allowlist", &[], &[]),
+    RuntimeFuncSpec::new("rt_sandbox_set_network_blocklist", &[], &[]),
+    RuntimeFuncSpec::new("rt_sandbox_set_fs_readonly", &[], &[]),
+    RuntimeFuncSpec::new("rt_sandbox_set_fs_restricted", &[], &[]),
+    RuntimeFuncSpec::new("rt_sandbox_apply", &[], &[I8]),
+    // Debugger SFFI hooks (`debug.rs` == `src/lib/nogc_sync_mut/sffi/debug.spl`).
+    RuntimeFuncSpec::new("rt_debug_add_breakpoint", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_debug_continue", &[], &[]),
+    RuntimeFuncSpec::new("rt_debug_current_file", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_debug_current_line", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_debug_is_active", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_debug_locals", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_debug_pause", &[], &[]),
+    RuntimeFuncSpec::new("rt_debug_remove_all_breakpoints", &[], &[]),
+    RuntimeFuncSpec::new("rt_debug_remove_breakpoint", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_debug_set_active", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_debug_set_step_mode", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_debug_stack_depth", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_debug_stack_trace", &[], &[I64]),
+    // Diagram SFFI controls (`diagram_sffi.rs` == `std/src/spec/diagram.spl`).
+    RuntimeFuncSpec::new("rt_diagram_enable", &[], &[]),
+    RuntimeFuncSpec::new("rt_diagram_disable", &[], &[]),
+    RuntimeFuncSpec::new("rt_diagram_clear", &[], &[]),
+    RuntimeFuncSpec::new("rt_diagram_is_enabled", &[], &[I8]),
+    RuntimeFuncSpec::new("rt_diagram_free_string", &[I64], &[]),
+    // Curve25519 DH, sync primitives, hashers, CUDA event ns, WebSocket mask.
+    RuntimeFuncSpec::new("rt_dh_curve25519_keypair", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_dh_curve25519_public_key", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_dh_curve25519_shared_secret", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_dh_curve25519_free", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_once_new", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_once_call", &[I64, I64], &[]),
+    RuntimeFuncSpec::new("rt_once_is_completed", &[I64], &[I8]),
+    RuntimeFuncSpec::new("rt_once_free", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_condvar_new", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_condvar_notify_one", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_condvar_notify_all", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_condvar_free", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_xxhash_new", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_xxhash_new_with_seed", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_xxhash_finish", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_xxhash_reset", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_xxhash_free", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_sha1_new", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_sha1_reset", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_sha1_free", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_sha256_new", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_sha256_reset", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_sha256_free", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_cuda_event_elapsed_ns", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_ws_mask_bytes", &[I64, I64], &[I64]),
+    // Wave 9 (TODO 1446): remaining exact Rust == Simple Bucket-5 contracts (without C twin).
+    // Array ops (`value/collections.rs` == `simple_core/core_array_{query,ops}.spl`).
+    RuntimeFuncSpec::new("rt_array_count", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_array_drop", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_array_fill", &[I64, I64], &[I8]),
+    RuntimeFuncSpec::new("rt_array_flatten", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_array_join", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_array_push_grow", &[I64, I64], &[I8]),
+    RuntimeFuncSpec::new("rt_array_push_no_grow", &[I64, I64], &[I8]),
+    RuntimeFuncSpec::new("rt_array_range", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_array_sort_desc", &[I64], &[I8]),
+    RuntimeFuncSpec::new("rt_array_unique", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_array_zip", &[I64, I64], &[I64]),
+    // Resource-limited isolated threads (`executor.rs` == `std/src/concurrency/threads.spl`).
+    RuntimeFuncSpec::new("rt_thread_spawn_limited", &[I64, I64, I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new(
+        "rt_thread_spawn_limited_with_args",
+        &[I64, I64, I64, I64, I64, I64, I64],
+        &[I64],
+    ),
+    RuntimeFuncSpec::new("rt_thread_join_limited", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_thread_was_killed", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_thread_get_violation_type", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_thread_get_violation_value", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_thread_is_done_limited", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_thread_id_limited", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_thread_free_limited", &[I64], &[]),
+    // Concurrent map/queue/stack handles (`sffi/concurrent/{map,queue,stack}.rs` == `std/src/infra/concurrent.spl`).
+    RuntimeFuncSpec::new("rt_concurrent_map_new", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_concurrent_map_len", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_concurrent_map_clear", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_concurrent_map_free", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_concurrent_queue_new", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_concurrent_queue_len", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_concurrent_queue_free", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_concurrent_stack_new", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_concurrent_stack_free", &[I64], &[]),
+    // Browser HTTP jobs (`value/net_http_job.rs` == `os/hosted/*` & `nogc_sync_mut/sffi/host.spl`).
+    RuntimeFuncSpec::new(
+        "rt_browser_http_job_start_public_limited",
+        &[I64, I64, I64, I64, I64, I64],
+        &[I64],
+    ),
+    RuntimeFuncSpec::new("rt_browser_http_job_poll", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_browser_http_job_take_response", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_browser_http_job_take_error", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_browser_http_job_cancel", &[I64], &[I8]),
+    RuntimeFuncSpec::new("rt_browser_http_job_free", &[I64], &[I8]),
+    // Pool handle queries/free (`sffi/concurrent/pool.rs` == `std/src/infra/alloc.spl`).
+    RuntimeFuncSpec::new("rt_pool_available", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_pool_capacity", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_pool_free", &[I64], &[]),
+    // Unix domain sockets (`value/net_uds.rs` == `nogc_sync_mut/service/extern.spl`).
+    RuntimeFuncSpec::new("rt_unix_socket_accept", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_unix_socket_close", &[I64], &[I32]),
+    // CLI dispatch/fix (`value/cli_sffi.rs` == `nogc_sync_mut/sffi/cli.spl`).
+    RuntimeFuncSpec::new("rt_cli_dispatch_rust", &[I64, I64, I8, I8], &[I64]),
+    RuntimeFuncSpec::new("rt_cli_run_fix", &[I64], &[I64]),
+    // Numeric u64 kernels (`value/numeric_kernels.rs` == `simple_core/core_array_ops.spl`).
+    RuntimeFuncSpec::new("rt_numeric_contains_u64", &[I64, I64], &[I8]),
+    RuntimeFuncSpec::new("rt_numeric_xor_sum_u64", &[I64, I64], &[I64]),
+    // Future & mutex destructors (`async_gen.rs` == `core_async.spl`, `sync.rs` == `synchronization.spl`).
+    RuntimeFuncSpec::new("rt_future_free", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_mutex_free", &[I64], &[]),
+    // Wave 10 (TODO 1446): Bucket-6 Rust-only contracts (no C runtime.h or Simple extern fn twin).
+    // BTreeSet SFFI (`value/hpcollections/btreeset.rs`).
+    RuntimeFuncSpec::new("rt_btreeset_new", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_btreeset_insert", &[I64, I64], &[I8]),
+    RuntimeFuncSpec::new("rt_btreeset_contains", &[I64, I64], &[I8]),
+    RuntimeFuncSpec::new("rt_btreeset_remove", &[I64, I64], &[I8]),
+    RuntimeFuncSpec::new("rt_btreeset_len", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_btreeset_clear", &[I64], &[I8]),
+    RuntimeFuncSpec::new("rt_btreeset_to_array", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_btreeset_first", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_btreeset_last", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_btreeset_union", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_btreeset_intersection", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_btreeset_difference", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_btreeset_symmetric_difference", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_btreeset_is_subset", &[I64, I64], &[I8]),
+    RuntimeFuncSpec::new("rt_btreeset_is_superset", &[I64, I64], &[I8]),
+    RuntimeFuncSpec::new("rt_btreeset_drop", &[I64], &[I8]),
+    // HashSet SFFI (`value/hpcollections/hashset.rs`).
+    RuntimeFuncSpec::new("rt_hashset_new", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_hashset_insert", &[I64, I64], &[I8]),
+    RuntimeFuncSpec::new("rt_hashset_contains", &[I64, I64], &[I8]),
+    RuntimeFuncSpec::new("rt_hashset_remove", &[I64, I64], &[I8]),
+    RuntimeFuncSpec::new("rt_hashset_len", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_hashset_clear", &[I64], &[I8]),
+    RuntimeFuncSpec::new("rt_hashset_to_array", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_hashset_union", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_hashset_intersection", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_hashset_difference", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_hashset_symmetric_difference", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_hashset_is_subset", &[I64, I64], &[I8]),
+    RuntimeFuncSpec::new("rt_hashset_is_superset", &[I64, I64], &[I8]),
+    RuntimeFuncSpec::new("rt_hashset_drop", &[I64], &[I8]),
+    // BTreeMap SFFI (`value/hpcollections/btreemap.rs`).
+    RuntimeFuncSpec::new("rt_btreemap_new", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_btreemap_insert", &[I64, I64, I64], &[I8]),
+    RuntimeFuncSpec::new("rt_btreemap_get", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_btreemap_contains_key", &[I64, I64], &[I8]),
+    RuntimeFuncSpec::new("rt_btreemap_remove", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_btreemap_len", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_btreemap_clear", &[I64], &[I8]),
+    RuntimeFuncSpec::new("rt_btreemap_keys", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_btreemap_values", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_btreemap_entries", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_btreemap_first_key", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_btreemap_last_key", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_btreemap_drop", &[I64], &[I8]),
+    // HashMap SFFI (`value/hpcollections/hashmap.rs`).
+    RuntimeFuncSpec::new("rt_hashmap_new", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_hashmap_insert", &[I64, I64, I64], &[I8]),
+    RuntimeFuncSpec::new("rt_hashmap_get", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_hashmap_contains_key", &[I64, I64], &[I8]),
+    RuntimeFuncSpec::new("rt_hashmap_remove", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_hashmap_len", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_hashmap_clear", &[I64], &[I8]),
+    RuntimeFuncSpec::new("rt_hashmap_keys", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_hashmap_values", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_hashmap_entries", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_hashmap_drop", &[I64], &[I8]),
+    // Numeric kernels (`value/numeric_kernels.rs`).
+    RuntimeFuncSpec::new("rt_numeric_active_simd_tier", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_numeric_add_f32", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_numeric_mul_f32", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_numeric_fma_f32", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_numeric_dot_f32", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_numeric_sum_f32", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_numeric_min_f32", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_numeric_max_f32", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_numeric_add_f64", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_numeric_mul_f64", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_numeric_fma_f64", &[I64, I64, I64], &[I64]),
+    // Structured logging convenience & RuntimeValue wrappers (`value/log_sffi.rs`).
+    RuntimeFuncSpec::new("rt_log_emit_rv", &[I64, I64, I64], &[]),
+    RuntimeFuncSpec::new("rt_log_fatal", &[I64, I64, I64, I64], &[]),
+    RuntimeFuncSpec::new("rt_log_error", &[I64, I64, I64, I64], &[]),
+    RuntimeFuncSpec::new("rt_log_warn", &[I64, I64, I64, I64], &[]),
+    RuntimeFuncSpec::new("rt_log_info", &[I64, I64, I64, I64], &[]),
+    RuntimeFuncSpec::new("rt_log_debug", &[I64, I64, I64, I64], &[]),
+    RuntimeFuncSpec::new("rt_log_trace", &[I64, I64, I64, I64], &[]),
+    RuntimeFuncSpec::new("rt_log_verbose", &[I64, I64, I64, I64], &[]),
+    RuntimeFuncSpec::new("rt_log_level_name", &[I64], &[I64]),
+    // Resource leak registry (`value/sffi/resource_registry.rs`).
+    RuntimeFuncSpec::new("rt_resource_registry_register", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_resource_registry_unregister", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_resource_registry_count", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_resource_registry_has_leaks", &[], &[I8]),
+    RuntimeFuncSpec::new("rt_resource_registry_leak_report", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_resource_registry_clear", &[], &[]),
+    RuntimeFuncSpec::new("rt_resource_registry_close_all", &[], &[]),
+    RuntimeFuncSpec::new("rt_resource_registry_free_string", &[I64], &[]),
+    // Sandbox remaining query/cleanup controls (`value/sffi/sandbox.rs`).
+    RuntimeFuncSpec::new("rt_sandbox_set_fs_overlay", &[], &[]),
+    RuntimeFuncSpec::new("rt_sandbox_cleanup", &[], &[]),
+    RuntimeFuncSpec::new("rt_sandbox_is_configured", &[], &[I8]),
+    RuntimeFuncSpec::new("rt_sandbox_get_cpu_time", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_sandbox_get_memory", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_sandbox_get_network_mode", &[], &[I8]),
+    RuntimeFuncSpec::new("rt_sandbox_get_fs_mode", &[], &[I8]),
+    // Semaphore SFFI (`value/sync_semaphore.rs`).
+    RuntimeFuncSpec::new("rt_semaphore_new", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_semaphore_acquire", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_semaphore_try_acquire", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_semaphore_acquire_timeout", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_semaphore_release", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_semaphore_count", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_semaphore_free", &[I64], &[]),
+    // Barrier SFFI (`value/sync_barrier.rs`).
+    RuntimeFuncSpec::new("rt_barrier_new", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_barrier_wait", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_barrier_thread_count", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_barrier_free", &[I64], &[]),
+    // RwLock unlock compatibility no-ops (`value/sffi/sync.rs`).
+    RuntimeFuncSpec::new("rt_rwlock_unlock_read", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_rwlock_unlock_write", &[I64], &[]),
+    // Legacy SIMD AES lane-array ABI (`value/simd_aes_ops.rs`).
+    RuntimeFuncSpec::new(
+        "rt_simd_aes_round_u8x16_lanes",
+        &[
+            I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8,
+            I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8,
+            I64,
+        ],
+        &[],
+    ),
+    RuntimeFuncSpec::new(
+        "rt_simd_aes_round_last_u8x16_lanes",
+        &[
+            I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8,
+            I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8,
+            I64,
+        ],
+        &[],
+    ),
+    // Wave 11 (TODO 1446): Remaining Bucket-6 Rust-only contracts (no C runtime.h or Simple extern fn twin).
+    // Security runtime (`security_runtime.rs`).
+    RuntimeFuncSpec::new("rt_security_audit_events", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_security_audit_failure", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_security_audit_start", &[I64, I64], &[]),
+    RuntimeFuncSpec::new("rt_security_audit_success", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_security_enter_gate", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_security_enter_sandbox", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_security_exit_gate", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_security_exit_sandbox", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_security_gate_depth", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_security_host_import_allowed", &[I64, I64], &[I8]),
+    RuntimeFuncSpec::new("rt_security_host_import_denials", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_security_last_audit_id", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_security_last_gate_id", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_security_last_host_import_allowed", &[], &[I8]),
+    RuntimeFuncSpec::new("rt_security_last_policy_id", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_security_last_sandbox_backend_id", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_security_last_sandbox_capability_allowed", &[], &[I8]),
+    RuntimeFuncSpec::new("rt_security_last_sandbox_capability_handles", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_security_last_sandbox_id", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_security_load_registry_sdn", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_security_loaded_registry_entries", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_security_policy_allowed", &[], &[I8]),
+    RuntimeFuncSpec::new("rt_security_policy_checks", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_security_register_policy", &[I64, I8], &[]),
+    RuntimeFuncSpec::new("rt_security_register_sandbox", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_security_require_policy", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_security_reset_counters", &[], &[]),
+    RuntimeFuncSpec::new("rt_security_sandbox_capability_allowed", &[I64], &[I8]),
+    RuntimeFuncSpec::new("rt_security_sandbox_capability_denials", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_security_sandbox_registered", &[], &[I8]),
+    // Parallel kernel runtime (`parallel.rs`).
+    RuntimeFuncSpec::new("rt_par_barrier", &[], &[]),
+    RuntimeFuncSpec::new("rt_par_global_id", &[I32], &[I64]),
+    RuntimeFuncSpec::new("rt_par_global_size", &[I32], &[I64]),
+    RuntimeFuncSpec::new("rt_par_group_id", &[I32], &[I64]),
+    RuntimeFuncSpec::new("rt_par_launch", &[I64, I64, I64, I64, I64, I64, I64], &[I32]),
+    RuntimeFuncSpec::new("rt_par_launch_1d", &[I64, I64, I64], &[I32]),
+    RuntimeFuncSpec::new("rt_par_local_id", &[I32], &[I64]),
+    RuntimeFuncSpec::new("rt_par_local_size", &[I32], &[I64]),
+    RuntimeFuncSpec::new("rt_par_mem_fence", &[I32], &[]),
+    RuntimeFuncSpec::new("rt_par_num_groups", &[I32], &[I64]),
+    RuntimeFuncSpec::new("rt_par_shared_alloc", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_par_shared_reset", &[], &[]),
+    // GEMM / matrix runtime (`gemm_runtime.rs`).
+    RuntimeFuncSpec::new("__simple_runtime_gemm_add", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("__simple_runtime_matrix_f64_cols", &[I64], &[I64]),
+    RuntimeFuncSpec::new("__simple_runtime_matrix_f64_free", &[I64], &[]),
+    RuntimeFuncSpec::new("__simple_runtime_matrix_f64_get", &[I64, I64, I64], &[F64]),
+    RuntimeFuncSpec::new("__simple_runtime_matrix_f64_new", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("__simple_runtime_matrix_f64_rows", &[I64], &[I64]),
+    // Diagram tracer SFFI (`value/diagram_sffi.rs`).
+    RuntimeFuncSpec::new("rt_diagram_arch_entity_count", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_diagram_clear_context", &[], &[]),
+    RuntimeFuncSpec::new("rt_diagram_event_count", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_diagram_is_architectural", &[I64], &[I8]),
+    RuntimeFuncSpec::new("rt_diagram_set_context", &[I64, I64], &[]),
+    RuntimeFuncSpec::new("rt_diagram_trace_call", &[I64], &[]),
+    // Thread-local storage SFFI (`value/sffi/concurrent/tls.rs`).
+    RuntimeFuncSpec::new("rt_tls_clear", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_tls_free", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_tls_get", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_tls_new", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_tls_remove", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_tls_set", &[I64, I64, I64], &[]),
+    // Vulkan graphics runtime (`vulkan_graphics_runtime_*.rs`).
+    RuntimeFuncSpec::new("rt_vulkan_acquire_next_image", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_create_fence", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_map_memory", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_present", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_reset_fence", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_unmap_memory", &[I64], &[I64]),
+    // GPU backend selector (`value/gpu_backend.rs`).
+    RuntimeFuncSpec::new("rt_gpu_backend_available", &[I64, I32], &[I32]),
+    RuntimeFuncSpec::new("rt_gpu_backend_get", &[], &[I32]),
+    RuntimeFuncSpec::new("rt_gpu_backend_is_available", &[I32], &[I32]),
+    RuntimeFuncSpec::new("rt_gpu_backend_name", &[I32, I64, I32], &[I32]),
+    RuntimeFuncSpec::new("rt_gpu_backend_set", &[I32], &[I32]),
+    // SFFI registry & object introspection (`value/sffi_registry.rs`, `value/sffi_object.rs`).
+    RuntimeFuncSpec::new("rt_sffi_clear_registry", &[], &[]),
+    RuntimeFuncSpec::new("rt_sffi_is_type", &[I64, I32], &[I8]),
+    RuntimeFuncSpec::new("rt_sffi_object_handle", &[I64], &[I32]),
+    RuntimeFuncSpec::new("rt_sffi_object_is_ffi", &[I64], &[I8]),
+    RuntimeFuncSpec::new("rt_sffi_object_vtable", &[I64], &[I64]),
+    // Cargo SFFI (`value/cargo_sffi.rs`).
+    RuntimeFuncSpec::new("rt_cargo_build", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_cargo_check", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_cargo_clean", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_cargo_test", &[I64, I64], &[I64]),
+    // CLI SFFI (`value/cli_sffi.rs`).
+    RuntimeFuncSpec::new("rt_cli_handle_build", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_cli_run_qualify_ignore", &[I64], &[I64]),
+    // DB bitmap ops (`value/db_accel_bitmap_ops.rs`).
+    RuntimeFuncSpec::new("rt_db_accel_bitmap_and_words", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_db_accel_bitmap_or_words", &[I64, I64], &[I64]),
+    // Debug (`debug.rs`).
+    RuntimeFuncSpec::new("rt_debug_list_breakpoints", &[], &[I64]),
+    // Remaining Bucket-6 Rust-only singletons (`sys_exit` aligned in Wave 14).
+    RuntimeFuncSpec::new("SCOPE_LEVELS_dot_has", &[I64], &[I8]),
+    RuntimeFuncSpec::new("rt_browser_http_job_start", &[I64, I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_clear_args", &[], &[]),
+    RuntimeFuncSpec::new("rt_closure_free", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_concurrent_stack_len", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_dict_free", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_generator_free", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_mutex_id", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_net_free_addr_string", &[I64, I64], &[]),
+    RuntimeFuncSpec::new("rt_object_class_id", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_object_field_count", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_object_free", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_ps_torch_tensor_from_bits_1d", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_range_inclusive", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_read_file_str", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_sha1_finish_base64", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_tuple_free", &[I64], &[]),
+    RuntimeFuncSpec::new("rt_unix_socket_free_buf", &[I64, I64], &[]),
+    RuntimeFuncSpec::new("rt_write_u32s_to_raw_checksum", &[I64, I64, I64], &[I64]),
+    // Wave 12 Bucket 3: clean C+Simple without compiler_rust/runtime twin (8).
+    // (Skipped in Wave 12: __simple_runtime_init/shutdown void in C vs -> i64 in core_values.spl;
+    // rt_opencl_create_program/kernel reconciled in Wave 13 via (ptr, len) text_arg_indices.)
+    RuntimeFuncSpec::new("rt_webgpu_is_available", &[], &[I8]),
+    RuntimeFuncSpec::new("rt_webgpu_init", &[], &[I8]),
+    RuntimeFuncSpec::new("rt_webgpu_shutdown", &[], &[I8]),
+    RuntimeFuncSpec::new("rt_webgpu_create_surface", &[I32, I32], &[I64]),
+    RuntimeFuncSpec::new("rt_webgpu_destroy_surface", &[I64], &[I8]),
+    RuntimeFuncSpec::new("rt_simple_sandbox_section_start", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_simple_sandbox_section_end", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_process_spawn_session_value", &[I64, I64], &[I64]),
+    // Wave 12 Bucket 4: clean C-only (5).
+    RuntimeFuncSpec::new("rt_engine2d_simd_fill_u32", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_engine2d_simd_copy_u32", &[I64, I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_process_owned_cancel", &[I64, I64, I64, I64, I64], &[I8]),
+    RuntimeFuncSpec::new("rt_process_owned_cancel_value", &[I64, I64, I64, I64], &[I8]),
+    RuntimeFuncSpec::new("rt_process_owned_terminate", &[I64, I64], &[I8]),
+    // Wave 12 Bucket 1: aligned C runtime_native.c int64_t -> bool matching Rust+Simple (2).
+    RuntimeFuncSpec::new("rt_event_loop_close", &[I64], &[I8]),
+    RuntimeFuncSpec::new("rt_event_loop_deregister", &[I64, I64], &[I8]),
+    // Wave 12 Bucket 5: aligned text_arg_indices & RuntimeValue/I64 ABI parity (22).
+    RuntimeFuncSpec::new("rt_sandbox_add_allowed_domain", &[I64, I64], &[]),
+    RuntimeFuncSpec::new("rt_sandbox_add_blocked_domain", &[I64, I64], &[]),
+    RuntimeFuncSpec::new("rt_sandbox_add_read_path", &[I64, I64], &[]),
+    RuntimeFuncSpec::new("rt_sandbox_add_write_path", &[I64, I64], &[]),
+    RuntimeFuncSpec::new("rt_unix_socket_listen", &[I64, I64, I32], &[I64]),
+    RuntimeFuncSpec::new("rt_unix_socket_send", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_sha1_write", &[I64, I64, I64], &[]),
+    RuntimeFuncSpec::new("rt_sha1_finish", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_sha1_finish_bytes", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_sha256_write", &[I64, I64, I64], &[]),
+    RuntimeFuncSpec::new("rt_sha256_finish", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_sha256_finish_bytes", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_condvar_wait", &[I64, I64], &[]),
+    RuntimeFuncSpec::new("rt_condvar_wait_timeout", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_concurrent_map_get", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_concurrent_map_remove", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_concurrent_queue_push", &[I64, I64], &[]),
+    RuntimeFuncSpec::new("rt_concurrent_queue_pop", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_concurrent_stack_push", &[I64, I64], &[]),
+    RuntimeFuncSpec::new("rt_concurrent_stack_pop", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_pool_acquire", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_pool_release", &[I64, I64], &[]),
+    // Wave 13 Bucket 1: aligned runtime_dynload.c rt_vulkan_* int8_t -> int64_t
+    // matching vulkan_runtime_provider_v1.h / vulkan_graphics_runtime_*.rs (10) +
+    // compile_glsl & create_compute_pipeline (2) + clean singletons (4).
+    RuntimeFuncSpec::new("rt_vulkan_bind_buffer", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_bind_descriptors", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_bind_pipeline", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_compile_glsl", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_copy_buffer", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_create_compute_pipeline", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_destroy_descriptor_set", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_destroy_pipeline", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_destroy_swapchain", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_dispatch", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_submit_and_wait", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_wait_idle", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_cuda_module_get_function", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_realloc", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_unix_socket_connect", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_webgpu_upload_pixels", &[I64, I64, I64, I32, I32], &[I8]),
+    // Wave 13 Bucket 2: aligned runtime_https_openssl_core.c stub 4-arg -> 3-arg
+    // matching Rust net_tls.rs (1; Bucket 2 exhausted).
+    RuntimeFuncSpec::new("rt_tls_server_create_from_der", &[I64, I64, I64], &[I64]),
+    // Wave 13 Bucket 3: aligned runtime_simd_dispatch.c + text_arg_indices (ptr, len) (2).
+    RuntimeFuncSpec::new("rt_opencl_create_program", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_opencl_create_kernel", &[I64, I64, I64], &[I64]),
+    // Wave 14 Bucket 6: aligned env_process.rs sys_exit_alias(code: i32 -> i64)
+    // matching rt_exit (&[I64] -> &[]), runtime.h, and calls.rs alias (1; Bucket 6 exhausted).
+    RuntimeFuncSpec::new("sys_exit", &[I64], &[]),
+    // Wave 14 Bucket 7: baremetal C + Simple + interpreter verified TLS 1.3 HKDF (13)
+    // and X25519 (2) RuntimeValue / i64 helpers (15; Bucket 7 exhausted).
+    RuntimeFuncSpec::new("rt_tls13_hkdf_extract", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_tls13_hkdf_extract_into", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_tls13_hkdf_expand_into", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_tls13_hkdf_expand_label", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_tls13_hkdf_expand_label_into", &[I64, I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_tls13_hkdf_expand_label_derived", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_tls13_hkdf_expand_label_key", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_tls13_hkdf_expand_label_iv", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_tls13_hkdf_expand_label_finished", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_tls13_hkdf_expand_label_client_hs", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_tls13_hkdf_expand_label_server_hs", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_tls13_hkdf_expand_label_client_app", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_tls13_hkdf_expand_label_server_app", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_tls13_x25519_public_key", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_tls13_x25519_shared_secret", &[I64, I64], &[I64]),
 ];
 
 #[cfg(test)]
@@ -4566,6 +5071,644 @@ mod tests {
             ("rt_array_push_i64_raw", &[I64, I64], &[I8], Alloc),
         ];
         assert_eq!(cases.len(), 1);
+        for &(name, params, returns, expected_tier) in cases {
+            assert!(simple_common::RUNTIME_SYMBOL_NAMES.contains(&name), "{name}");
+            let mut entries = RUNTIME_FUNCS.iter().filter(|spec| spec.name == name);
+            let spec = entries.next().unwrap_or_else(|| panic!("missing {name}"));
+            assert!(entries.next().is_none(), "duplicate {name}");
+            assert_eq!(spec.params, params, "{name}");
+            assert_eq!(spec.returns, returns, "{name}");
+            assert_eq!(spec.tier(), expected_tier, "{name}");
+        }
+    }
+
+    #[test]
+    fn wave6_reconciled_3way_runtime_abis_are_registered_exactly() {
+        use RuntimeFuncTier::*;
+        let cases: &[(&str, &[types::Type], &[types::Type], RuntimeFuncTier)] = &[
+            ("rt_memcpy", &[I64, I64, I64], &[I64], Core),
+            ("rt_vulkan_create_swapchain", &[I64, I64, I64, I64, I64, I64], &[I64], Core),
+            ("rt_engine2d_simd_fill_row_u32", &[I64, I64], &[I64], Core),
+            ("rt_engine2d_simd_fill_rows_u32", &[I64, I64, I64, I64], &[I64], Core),
+            ("rt_cuda_module_load", &[I64, I64], &[I64], Core),
+            ("sys_get_args", &[], &[I64], Sys),
+            ("rt_log_is_enabled", &[I64, I64, I64], &[I64], Core),
+        ];
+        assert_eq!(cases.len(), 7);
+        for &(name, params, returns, expected_tier) in cases {
+            assert!(simple_common::RUNTIME_SYMBOL_NAMES.contains(&name), "{name}");
+            let mut entries = RUNTIME_FUNCS.iter().filter(|spec| spec.name == name);
+            let spec = entries.next().unwrap_or_else(|| panic!("missing {name}"));
+            assert!(entries.next().is_none(), "duplicate {name}");
+            assert_eq!(spec.params, params, "{name}");
+            assert_eq!(spec.returns, returns, "{name}");
+            assert_eq!(spec.tier(), expected_tier, "{name}");
+        }
+    }
+
+    #[test]
+    fn wave7_reconciled_2way_runtime_abis_are_registered_exactly() {
+        use RuntimeFuncTier::*;
+        let cases: &[(&str, &[types::Type], &[types::Type], RuntimeFuncTier)] = &[
+            ("rt_array_all", &[I64, I64], &[I64], Alloc),
+            ("rt_array_any", &[I64, I64], &[I64], Alloc),
+            ("rt_closure_retain", &[I64], &[I64], Alloc),
+            ("rt_closure_release", &[I64], &[I64], Alloc),
+            ("rt_coverage_dump_sdn_cstr", &[], &[I64], Sys),
+            ("rt_dict_get_i64_raw", &[I64, I64], &[I64], Alloc),
+            ("rt_dict_set_i64_raw", &[I64, I64, I64], &[I8], Alloc),
+            ("rt_dns_lookup_timeout_ms", &[I64, I64], &[I64], Core),
+            (
+                "rt_host_gpu_queue_emit_payload",
+                &[I64, I64, I64, I64, I64],
+                &[I64],
+                Ext,
+            ),
+            ("rt_numeric_dot_f64", &[I64, I64], &[I64], Core),
+            ("rt_numeric_sum_f64", &[I64], &[I64], Core),
+            ("rt_par_atomic_max_i64", &[I64, I64], &[I64], Ext),
+            ("rt_par_atomic_min_i64", &[I64, I64], &[I64], Ext),
+            ("rt_par_atomic_sub_i64", &[I64, I64], &[I64], Ext),
+            ("rt_pbkdf2_hmac_sha1", &[I64, I64, I64, I64], &[I64], Core),
+            ("rt_pbkdf2_hmac_sha256", &[I64, I64, I64, I64], &[I64], Core),
+            ("rt_pbkdf2_hmac_sha384", &[I64, I64, I64, I64], &[I64], Core),
+            ("rt_range", &[I64, I64], &[I64], Core),
+            ("rt_value_print", &[I64], &[], Core),
+            ("rt_value_println", &[I64], &[], Core),
+            ("rt_vulkan_provider_device_count", &[], &[I64], Core),
+            ("rt_vulkan_provider_is_available", &[], &[I64], Core),
+        ];
+        assert_eq!(cases.len(), 22);
+        for &(name, params, returns, expected_tier) in cases {
+            assert!(simple_common::RUNTIME_SYMBOL_NAMES.contains(&name), "{name}");
+            let mut entries = RUNTIME_FUNCS.iter().filter(|spec| spec.name == name);
+            let spec = entries.next().unwrap_or_else(|| panic!("missing {name}"));
+            assert!(entries.next().is_none(), "duplicate {name}");
+            assert_eq!(spec.params, params, "{name}");
+            assert_eq!(spec.returns, returns, "{name}");
+            assert_eq!(spec.tier(), expected_tier, "{name}");
+        }
+    }
+
+    #[test]
+    fn wave8_reconciled_rust_simple_runtime_abis_are_registered_exactly() {
+        use RuntimeFuncTier::*;
+        let cases: &[(&str, &[types::Type], &[types::Type], RuntimeFuncTier)] = &[
+            ("rt_screenshot_enable", &[], &[], Core),
+            ("rt_screenshot_disable", &[], &[], Core),
+            ("rt_screenshot_is_enabled", &[], &[I8], Core),
+            ("rt_screenshot_set_refresh", &[I8], &[], Core),
+            ("rt_screenshot_is_refresh", &[], &[I8], Core),
+            ("rt_screenshot_clear_context", &[], &[], Core),
+            ("rt_screenshot_clear_captures", &[], &[], Core),
+            ("rt_sandbox_reset", &[], &[], Sys),
+            ("rt_sandbox_set_cpu_time", &[I64], &[], Sys),
+            ("rt_sandbox_set_memory", &[I64], &[], Sys),
+            ("rt_sandbox_set_fd_limit", &[I64], &[], Sys),
+            ("rt_sandbox_set_thread_limit", &[I64], &[], Sys),
+            ("rt_sandbox_disable_network", &[], &[], Sys),
+            ("rt_sandbox_set_network_allowlist", &[], &[], Sys),
+            ("rt_sandbox_set_network_blocklist", &[], &[], Sys),
+            ("rt_sandbox_set_fs_readonly", &[], &[], Sys),
+            ("rt_sandbox_set_fs_restricted", &[], &[], Sys),
+            ("rt_sandbox_apply", &[], &[I8], Sys),
+            ("rt_debug_add_breakpoint", &[I64, I64, I64], &[I64], Core),
+            ("rt_debug_continue", &[], &[], Core),
+            ("rt_debug_current_file", &[], &[I64], Core),
+            ("rt_debug_current_line", &[], &[I64], Core),
+            ("rt_debug_is_active", &[], &[I64], Core),
+            ("rt_debug_locals", &[], &[I64], Core),
+            ("rt_debug_pause", &[], &[], Core),
+            ("rt_debug_remove_all_breakpoints", &[], &[], Core),
+            ("rt_debug_remove_breakpoint", &[I64, I64, I64], &[I64], Core),
+            ("rt_debug_set_active", &[I64], &[], Core),
+            ("rt_debug_set_step_mode", &[I64], &[], Core),
+            ("rt_debug_stack_depth", &[], &[I64], Core),
+            ("rt_debug_stack_trace", &[], &[I64], Core),
+            ("rt_diagram_enable", &[], &[], Core),
+            ("rt_diagram_disable", &[], &[], Core),
+            ("rt_diagram_clear", &[], &[], Core),
+            ("rt_diagram_is_enabled", &[], &[I8], Core),
+            ("rt_diagram_free_string", &[I64], &[], Core),
+            ("rt_dh_curve25519_keypair", &[], &[I64], Core),
+            ("rt_dh_curve25519_public_key", &[I64], &[I64], Core),
+            ("rt_dh_curve25519_shared_secret", &[I64, I64], &[I64], Core),
+            ("rt_dh_curve25519_free", &[I64], &[], Core),
+            ("rt_once_new", &[], &[I64], Core),
+            ("rt_once_call", &[I64, I64], &[], Core),
+            ("rt_once_is_completed", &[I64], &[I8], Core),
+            ("rt_once_free", &[I64], &[], Core),
+            ("rt_condvar_new", &[], &[I64], Core),
+            ("rt_condvar_notify_one", &[I64], &[], Core),
+            ("rt_condvar_notify_all", &[I64], &[], Core),
+            ("rt_condvar_free", &[I64], &[], Core),
+            ("rt_xxhash_new", &[], &[I64], Core),
+            ("rt_xxhash_new_with_seed", &[I64], &[I64], Core),
+            ("rt_xxhash_finish", &[I64], &[I64], Core),
+            ("rt_xxhash_reset", &[I64], &[], Core),
+            ("rt_xxhash_free", &[I64], &[], Core),
+            ("rt_sha1_new", &[], &[I64], Core),
+            ("rt_sha1_reset", &[I64], &[], Core),
+            ("rt_sha1_free", &[I64], &[], Core),
+            ("rt_sha256_new", &[], &[I64], Core),
+            ("rt_sha256_reset", &[I64], &[], Core),
+            ("rt_sha256_free", &[I64], &[], Core),
+            ("rt_cuda_event_elapsed_ns", &[I64, I64], &[I64], Core),
+            ("rt_ws_mask_bytes", &[I64, I64], &[I64], Core),
+        ];
+        assert_eq!(cases.len(), 61);
+        for &(name, params, returns, expected_tier) in cases {
+            assert!(simple_common::RUNTIME_SYMBOL_NAMES.contains(&name), "{name}");
+            let mut entries = RUNTIME_FUNCS.iter().filter(|spec| spec.name == name);
+            let spec = entries.next().unwrap_or_else(|| panic!("missing {name}"));
+            assert!(entries.next().is_none(), "duplicate {name}");
+            assert_eq!(spec.params, params, "{name}");
+            assert_eq!(spec.returns, returns, "{name}");
+            assert_eq!(spec.tier(), expected_tier, "{name}");
+        }
+    }
+
+    #[test]
+    fn wave9_reconciled_rust_simple_runtime_abis_are_registered_exactly() {
+        use RuntimeFuncTier::*;
+        let cases: &[(&str, &[types::Type], &[types::Type], RuntimeFuncTier)] = &[
+            ("rt_array_count", &[I64, I64], &[I64], Alloc),
+            ("rt_array_drop", &[I64, I64], &[I64], Alloc),
+            ("rt_array_fill", &[I64, I64], &[I8], Alloc),
+            ("rt_array_flatten", &[I64], &[I64], Alloc),
+            ("rt_array_join", &[I64, I64], &[I64], Alloc),
+            ("rt_array_push_grow", &[I64, I64], &[I8], Alloc),
+            ("rt_array_push_no_grow", &[I64, I64], &[I8], Alloc),
+            ("rt_array_range", &[I64, I64, I64], &[I64], Alloc),
+            ("rt_array_sort_desc", &[I64], &[I8], Alloc),
+            ("rt_array_unique", &[I64], &[I64], Alloc),
+            ("rt_array_zip", &[I64, I64], &[I64], Alloc),
+            ("rt_thread_spawn_limited", &[I64, I64, I64, I64, I64, I64], &[I64], Async),
+            (
+                "rt_thread_spawn_limited_with_args",
+                &[I64, I64, I64, I64, I64, I64, I64],
+                &[I64],
+                Async,
+            ),
+            ("rt_thread_join_limited", &[I64], &[I64], Async),
+            ("rt_thread_was_killed", &[I64], &[I64], Async),
+            ("rt_thread_get_violation_type", &[I64], &[I64], Async),
+            ("rt_thread_get_violation_value", &[I64], &[I64], Async),
+            ("rt_thread_is_done_limited", &[I64], &[I64], Async),
+            ("rt_thread_id_limited", &[I64], &[I64], Async),
+            ("rt_thread_free_limited", &[I64], &[], Async),
+            ("rt_concurrent_map_new", &[], &[I64], Core),
+            ("rt_concurrent_map_len", &[I64], &[I64], Core),
+            ("rt_concurrent_map_clear", &[I64], &[], Core),
+            ("rt_concurrent_map_free", &[I64], &[], Core),
+            ("rt_concurrent_queue_new", &[], &[I64], Core),
+            ("rt_concurrent_queue_len", &[I64], &[I64], Core),
+            ("rt_concurrent_queue_free", &[I64], &[], Core),
+            ("rt_concurrent_stack_new", &[], &[I64], Core),
+            ("rt_concurrent_stack_free", &[I64], &[], Core),
+            (
+                "rt_browser_http_job_start_public_limited",
+                &[I64, I64, I64, I64, I64, I64],
+                &[I64],
+                Core,
+            ),
+            ("rt_browser_http_job_poll", &[I64], &[I64], Core),
+            ("rt_browser_http_job_take_response", &[I64], &[I64], Core),
+            ("rt_browser_http_job_take_error", &[I64], &[I64], Core),
+            ("rt_browser_http_job_cancel", &[I64], &[I8], Core),
+            ("rt_browser_http_job_free", &[I64], &[I8], Core),
+            ("rt_pool_available", &[I64], &[I64], Async),
+            ("rt_pool_capacity", &[I64], &[I64], Async),
+            ("rt_pool_free", &[I64], &[], Async),
+            ("rt_unix_socket_accept", &[I64], &[I64], Core),
+            ("rt_unix_socket_close", &[I64], &[I32], Core),
+            ("rt_cli_dispatch_rust", &[I64, I64, I8, I8], &[I64], Sys),
+            ("rt_cli_run_fix", &[I64], &[I64], Sys),
+            ("rt_numeric_contains_u64", &[I64, I64], &[I8], Core),
+            ("rt_numeric_xor_sum_u64", &[I64, I64], &[I64], Core),
+            ("rt_future_free", &[I64], &[], Async),
+            ("rt_mutex_free", &[I64], &[], Core),
+        ];
+        assert_eq!(cases.len(), 46);
+        for &(name, params, returns, expected_tier) in cases {
+            assert!(simple_common::RUNTIME_SYMBOL_NAMES.contains(&name), "{name}");
+            let mut entries = RUNTIME_FUNCS.iter().filter(|spec| spec.name == name);
+            let spec = entries.next().unwrap_or_else(|| panic!("missing {name}"));
+            assert!(entries.next().is_none(), "duplicate {name}");
+            assert_eq!(spec.params, params, "{name}");
+            assert_eq!(spec.returns, returns, "{name}");
+            assert_eq!(spec.tier(), expected_tier, "{name}");
+        }
+    }
+
+    #[test]
+    fn wave10_reconciled_rust_only_runtime_abis_are_registered_exactly() {
+        use RuntimeFuncTier::*;
+        let cases: &[(&str, &[types::Type], &[types::Type], RuntimeFuncTier)] = &[
+            // BTreeSet (16)
+            ("rt_btreeset_new", &[], &[I64], Alloc),
+            ("rt_btreeset_insert", &[I64, I64], &[I8], Alloc),
+            ("rt_btreeset_contains", &[I64, I64], &[I8], Alloc),
+            ("rt_btreeset_remove", &[I64, I64], &[I8], Alloc),
+            ("rt_btreeset_len", &[I64], &[I64], Alloc),
+            ("rt_btreeset_clear", &[I64], &[I8], Alloc),
+            ("rt_btreeset_to_array", &[I64], &[I64], Alloc),
+            ("rt_btreeset_first", &[I64], &[I64], Alloc),
+            ("rt_btreeset_last", &[I64], &[I64], Alloc),
+            ("rt_btreeset_union", &[I64, I64], &[I64], Alloc),
+            ("rt_btreeset_intersection", &[I64, I64], &[I64], Alloc),
+            ("rt_btreeset_difference", &[I64, I64], &[I64], Alloc),
+            ("rt_btreeset_symmetric_difference", &[I64, I64], &[I64], Alloc),
+            ("rt_btreeset_is_subset", &[I64, I64], &[I8], Alloc),
+            ("rt_btreeset_is_superset", &[I64, I64], &[I8], Alloc),
+            ("rt_btreeset_drop", &[I64], &[I8], Alloc),
+            // HashSet (14)
+            ("rt_hashset_new", &[], &[I64], Alloc),
+            ("rt_hashset_insert", &[I64, I64], &[I8], Alloc),
+            ("rt_hashset_contains", &[I64, I64], &[I8], Alloc),
+            ("rt_hashset_remove", &[I64, I64], &[I8], Alloc),
+            ("rt_hashset_len", &[I64], &[I64], Alloc),
+            ("rt_hashset_clear", &[I64], &[I8], Alloc),
+            ("rt_hashset_to_array", &[I64], &[I64], Alloc),
+            ("rt_hashset_union", &[I64, I64], &[I64], Alloc),
+            ("rt_hashset_intersection", &[I64, I64], &[I64], Alloc),
+            ("rt_hashset_difference", &[I64, I64], &[I64], Alloc),
+            ("rt_hashset_symmetric_difference", &[I64, I64], &[I64], Alloc),
+            ("rt_hashset_is_subset", &[I64, I64], &[I8], Alloc),
+            ("rt_hashset_is_superset", &[I64, I64], &[I8], Alloc),
+            ("rt_hashset_drop", &[I64], &[I8], Alloc),
+            // BTreeMap (13)
+            ("rt_btreemap_new", &[], &[I64], Alloc),
+            ("rt_btreemap_insert", &[I64, I64, I64], &[I8], Alloc),
+            ("rt_btreemap_get", &[I64, I64], &[I64], Alloc),
+            ("rt_btreemap_contains_key", &[I64, I64], &[I8], Alloc),
+            ("rt_btreemap_remove", &[I64, I64], &[I64], Alloc),
+            ("rt_btreemap_len", &[I64], &[I64], Alloc),
+            ("rt_btreemap_clear", &[I64], &[I8], Alloc),
+            ("rt_btreemap_keys", &[I64], &[I64], Alloc),
+            ("rt_btreemap_values", &[I64], &[I64], Alloc),
+            ("rt_btreemap_entries", &[I64], &[I64], Alloc),
+            ("rt_btreemap_first_key", &[I64], &[I64], Alloc),
+            ("rt_btreemap_last_key", &[I64], &[I64], Alloc),
+            ("rt_btreemap_drop", &[I64], &[I8], Alloc),
+            // HashMap (11)
+            ("rt_hashmap_new", &[], &[I64], Alloc),
+            ("rt_hashmap_insert", &[I64, I64, I64], &[I8], Alloc),
+            ("rt_hashmap_get", &[I64, I64], &[I64], Alloc),
+            ("rt_hashmap_contains_key", &[I64, I64], &[I8], Alloc),
+            ("rt_hashmap_remove", &[I64, I64], &[I64], Alloc),
+            ("rt_hashmap_len", &[I64], &[I64], Alloc),
+            ("rt_hashmap_clear", &[I64], &[I8], Alloc),
+            ("rt_hashmap_keys", &[I64], &[I64], Alloc),
+            ("rt_hashmap_values", &[I64], &[I64], Alloc),
+            ("rt_hashmap_entries", &[I64], &[I64], Alloc),
+            ("rt_hashmap_drop", &[I64], &[I8], Alloc),
+            // Numeric kernels (11)
+            ("rt_numeric_active_simd_tier", &[], &[I64], Core),
+            ("rt_numeric_add_f32", &[I64, I64], &[I64], Core),
+            ("rt_numeric_mul_f32", &[I64, I64], &[I64], Core),
+            ("rt_numeric_fma_f32", &[I64, I64, I64], &[I64], Core),
+            ("rt_numeric_dot_f32", &[I64, I64], &[I64], Core),
+            ("rt_numeric_sum_f32", &[I64], &[I64], Core),
+            ("rt_numeric_min_f32", &[I64], &[I64], Core),
+            ("rt_numeric_max_f32", &[I64], &[I64], Core),
+            ("rt_numeric_add_f64", &[I64, I64], &[I64], Core),
+            ("rt_numeric_mul_f64", &[I64, I64], &[I64], Core),
+            ("rt_numeric_fma_f64", &[I64, I64, I64], &[I64], Core),
+            // Log (9)
+            ("rt_log_emit_rv", &[I64, I64, I64], &[], Core),
+            ("rt_log_fatal", &[I64, I64, I64, I64], &[], Core),
+            ("rt_log_error", &[I64, I64, I64, I64], &[], Core),
+            ("rt_log_warn", &[I64, I64, I64, I64], &[], Core),
+            ("rt_log_info", &[I64, I64, I64, I64], &[], Core),
+            ("rt_log_debug", &[I64, I64, I64, I64], &[], Core),
+            ("rt_log_trace", &[I64, I64, I64, I64], &[], Core),
+            ("rt_log_verbose", &[I64, I64, I64, I64], &[], Core),
+            ("rt_log_level_name", &[I64], &[I64], Core),
+            // Resource registry (8)
+            ("rt_resource_registry_register", &[I64, I64], &[I64], Core),
+            ("rt_resource_registry_unregister", &[I64], &[], Core),
+            ("rt_resource_registry_count", &[], &[I64], Core),
+            ("rt_resource_registry_has_leaks", &[], &[I8], Core),
+            ("rt_resource_registry_leak_report", &[], &[I64], Core),
+            ("rt_resource_registry_clear", &[], &[], Core),
+            ("rt_resource_registry_close_all", &[], &[], Core),
+            ("rt_resource_registry_free_string", &[I64], &[], Core),
+            // Sandbox (7)
+            ("rt_sandbox_set_fs_overlay", &[], &[], Sys),
+            ("rt_sandbox_cleanup", &[], &[], Sys),
+            ("rt_sandbox_is_configured", &[], &[I8], Sys),
+            ("rt_sandbox_get_cpu_time", &[], &[I64], Sys),
+            ("rt_sandbox_get_memory", &[], &[I64], Sys),
+            ("rt_sandbox_get_network_mode", &[], &[I8], Sys),
+            ("rt_sandbox_get_fs_mode", &[], &[I8], Sys),
+            // Semaphore (7)
+            ("rt_semaphore_new", &[I64], &[I64], Core),
+            ("rt_semaphore_acquire", &[I64], &[I64], Core),
+            ("rt_semaphore_try_acquire", &[I64], &[I64], Core),
+            ("rt_semaphore_acquire_timeout", &[I64, I64], &[I64], Core),
+            ("rt_semaphore_release", &[I64], &[I64], Core),
+            ("rt_semaphore_count", &[I64], &[I64], Core),
+            ("rt_semaphore_free", &[I64], &[], Core),
+            // Barrier (4)
+            ("rt_barrier_new", &[I64], &[I64], Core),
+            ("rt_barrier_wait", &[I64], &[I64], Core),
+            ("rt_barrier_thread_count", &[I64], &[I64], Core),
+            ("rt_barrier_free", &[I64], &[], Core),
+            // RwLock unlock (2)
+            ("rt_rwlock_unlock_read", &[I64], &[], Core),
+            ("rt_rwlock_unlock_write", &[I64], &[], Core),
+            // SIMD AES lanes (2)
+            (
+                "rt_simd_aes_round_u8x16_lanes",
+                &[
+                    I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8,
+                    I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8,
+                    I64,
+                ],
+                &[],
+                Ext,
+            ),
+            (
+                "rt_simd_aes_round_last_u8x16_lanes",
+                &[
+                    I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8,
+                    I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8, I8,
+                    I64,
+                ],
+                &[],
+                Ext,
+            ),
+        ];
+        assert_eq!(cases.len(), 104);
+        for &(name, params, returns, expected_tier) in cases {
+            assert!(simple_common::RUNTIME_SYMBOL_NAMES.contains(&name), "{name}");
+            let mut entries = RUNTIME_FUNCS.iter().filter(|spec| spec.name == name);
+            let spec = entries.next().unwrap_or_else(|| panic!("missing {name}"));
+            assert!(entries.next().is_none(), "duplicate {name}");
+            assert_eq!(spec.params, params, "{name}");
+            assert_eq!(spec.returns, returns, "{name}");
+            assert_eq!(spec.tier(), expected_tier, "{name}");
+        }
+    }
+
+    #[test]
+    fn wave11_reconciled_rust_only_runtime_abis_are_registered_exactly() {
+        use RuntimeFuncTier::*;
+        let cases: &[(&str, &[types::Type], &[types::Type], RuntimeFuncTier)] = &[
+            // Security runtime (30)
+            ("rt_security_audit_events", &[], &[I64], Core),
+            ("rt_security_audit_failure", &[I64], &[], Core),
+            ("rt_security_audit_start", &[I64, I64], &[], Core),
+            ("rt_security_audit_success", &[I64], &[], Core),
+            ("rt_security_enter_gate", &[I64], &[], Core),
+            ("rt_security_enter_sandbox", &[I64], &[], Core),
+            ("rt_security_exit_gate", &[I64], &[], Core),
+            ("rt_security_exit_sandbox", &[I64], &[], Core),
+            ("rt_security_gate_depth", &[], &[I64], Core),
+            ("rt_security_host_import_allowed", &[I64, I64], &[I8], Core),
+            ("rt_security_host_import_denials", &[], &[I64], Core),
+            ("rt_security_last_audit_id", &[], &[I64], Core),
+            ("rt_security_last_gate_id", &[], &[I64], Core),
+            ("rt_security_last_host_import_allowed", &[], &[I8], Core),
+            ("rt_security_last_policy_id", &[], &[I64], Core),
+            ("rt_security_last_sandbox_backend_id", &[], &[I64], Core),
+            ("rt_security_last_sandbox_capability_allowed", &[], &[I8], Core),
+            ("rt_security_last_sandbox_capability_handles", &[], &[I64], Core),
+            ("rt_security_last_sandbox_id", &[], &[I64], Core),
+            ("rt_security_load_registry_sdn", &[I64, I64], &[I64], Core),
+            ("rt_security_loaded_registry_entries", &[], &[I64], Core),
+            ("rt_security_policy_allowed", &[], &[I8], Core),
+            ("rt_security_policy_checks", &[], &[I64], Core),
+            ("rt_security_register_policy", &[I64, I8], &[], Core),
+            ("rt_security_register_sandbox", &[I64], &[], Core),
+            ("rt_security_require_policy", &[I64], &[], Core),
+            ("rt_security_reset_counters", &[], &[], Core),
+            ("rt_security_sandbox_capability_allowed", &[I64], &[I8], Core),
+            ("rt_security_sandbox_capability_denials", &[], &[I64], Core),
+            ("rt_security_sandbox_registered", &[], &[I8], Core),
+            // Parallel kernel runtime (12)
+            ("rt_par_barrier", &[], &[], Ext),
+            ("rt_par_global_id", &[I32], &[I64], Ext),
+            ("rt_par_global_size", &[I32], &[I64], Ext),
+            ("rt_par_group_id", &[I32], &[I64], Ext),
+            ("rt_par_launch", &[I64, I64, I64, I64, I64, I64, I64], &[I32], Ext),
+            ("rt_par_launch_1d", &[I64, I64, I64], &[I32], Ext),
+            ("rt_par_local_id", &[I32], &[I64], Ext),
+            ("rt_par_local_size", &[I32], &[I64], Ext),
+            ("rt_par_mem_fence", &[I32], &[], Ext),
+            ("rt_par_num_groups", &[I32], &[I64], Ext),
+            ("rt_par_shared_alloc", &[I64, I64], &[I64], Ext),
+            ("rt_par_shared_reset", &[], &[], Ext),
+            // GEMM / matrix runtime (6)
+            ("__simple_runtime_gemm_add", &[I64, I64, I64], &[I64], Core),
+            ("__simple_runtime_matrix_f64_cols", &[I64], &[I64], Core),
+            ("__simple_runtime_matrix_f64_free", &[I64], &[], Core),
+            ("__simple_runtime_matrix_f64_get", &[I64, I64, I64], &[F64], Core),
+            ("__simple_runtime_matrix_f64_new", &[I64, I64, I64], &[I64], Core),
+            ("__simple_runtime_matrix_f64_rows", &[I64], &[I64], Core),
+            // Diagram tracer (6)
+            ("rt_diagram_arch_entity_count", &[], &[I64], Core),
+            ("rt_diagram_clear_context", &[], &[], Core),
+            ("rt_diagram_event_count", &[], &[I64], Core),
+            ("rt_diagram_is_architectural", &[I64], &[I8], Core),
+            ("rt_diagram_set_context", &[I64, I64], &[], Core),
+            ("rt_diagram_trace_call", &[I64], &[], Core),
+            // TLS (6)
+            ("rt_tls_clear", &[I64], &[], Core),
+            ("rt_tls_free", &[I64], &[], Core),
+            ("rt_tls_get", &[I64, I64], &[I64], Core),
+            ("rt_tls_new", &[], &[I64], Core),
+            ("rt_tls_remove", &[I64, I64], &[I64], Core),
+            ("rt_tls_set", &[I64, I64, I64], &[], Core),
+            // Vulkan graphics runtime (6)
+            ("rt_vulkan_acquire_next_image", &[I64], &[I64], Core),
+            ("rt_vulkan_create_fence", &[], &[I64], Core),
+            ("rt_vulkan_map_memory", &[I64], &[I64], Core),
+            ("rt_vulkan_present", &[I64, I64], &[I64], Core),
+            ("rt_vulkan_reset_fence", &[I64], &[I64], Core),
+            ("rt_vulkan_unmap_memory", &[I64], &[I64], Core),
+            // GPU backend (5)
+            ("rt_gpu_backend_available", &[I64, I32], &[I32], Ext),
+            ("rt_gpu_backend_get", &[], &[I32], Ext),
+            ("rt_gpu_backend_is_available", &[I32], &[I32], Ext),
+            ("rt_gpu_backend_name", &[I32, I64, I32], &[I32], Ext),
+            ("rt_gpu_backend_set", &[I32], &[I32], Ext),
+            // SFFI registry & object introspection (5)
+            ("rt_sffi_clear_registry", &[], &[], Sys),
+            ("rt_sffi_is_type", &[I64, I32], &[I8], Sys),
+            ("rt_sffi_object_handle", &[I64], &[I32], Sys),
+            ("rt_sffi_object_is_ffi", &[I64], &[I8], Sys),
+            ("rt_sffi_object_vtable", &[I64], &[I64], Sys),
+            // Cargo SFFI (4)
+            ("rt_cargo_build", &[I64, I64, I64], &[I64], Core),
+            ("rt_cargo_check", &[], &[I64], Core),
+            ("rt_cargo_clean", &[], &[I64], Core),
+            ("rt_cargo_test", &[I64, I64], &[I64], Core),
+            // CLI SFFI (2)
+            ("rt_cli_handle_build", &[I64], &[I64], Sys),
+            ("rt_cli_run_qualify_ignore", &[I64], &[I64], Sys),
+            // DB bitmap ops (2)
+            ("rt_db_accel_bitmap_and_words", &[I64, I64], &[I64], Alloc),
+            ("rt_db_accel_bitmap_or_words", &[I64, I64], &[I64], Alloc),
+            // Debug (1)
+            ("rt_debug_list_breakpoints", &[], &[I64], Core),
+            // Singletons (19)
+            ("SCOPE_LEVELS_dot_has", &[I64], &[I8], Core),
+            ("rt_browser_http_job_start", &[I64, I64, I64, I64, I64], &[I64], Core),
+            ("rt_clear_args", &[], &[], Core),
+            ("rt_closure_free", &[I64], &[], Alloc),
+            ("rt_concurrent_stack_len", &[I64], &[I64], Core),
+            ("rt_dict_free", &[I64], &[], Alloc),
+            ("rt_generator_free", &[I64], &[], Async),
+            ("rt_mutex_id", &[I64], &[I64], Core),
+            ("rt_net_free_addr_string", &[I64, I64], &[], Core),
+            ("rt_object_class_id", &[I64], &[I64], Alloc),
+            ("rt_object_field_count", &[I64], &[I64], Alloc),
+            ("rt_object_free", &[I64], &[], Alloc),
+            ("rt_ps_torch_tensor_from_bits_1d", &[I64, I64], &[I64], Core),
+            ("rt_range_inclusive", &[I64, I64], &[I64], Core),
+            ("rt_read_file_str", &[I64], &[I64], Core),
+            ("rt_sha1_finish_base64", &[I64], &[I64], Core),
+            ("rt_tuple_free", &[I64], &[], Alloc),
+            ("rt_unix_socket_free_buf", &[I64, I64], &[], Core),
+            ("rt_write_u32s_to_raw_checksum", &[I64, I64, I64], &[I64], Core),
+        ];
+        assert_eq!(cases.len(), 104);
+        for &(name, params, returns, expected_tier) in cases {
+            assert!(simple_common::RUNTIME_SYMBOL_NAMES.contains(&name), "{name}");
+            let mut entries = RUNTIME_FUNCS.iter().filter(|spec| spec.name == name);
+            let spec = entries.next().unwrap_or_else(|| panic!("missing {name}"));
+            assert!(entries.next().is_none(), "duplicate {name}");
+            assert_eq!(spec.params, params, "{name}");
+            assert_eq!(spec.returns, returns, "{name}");
+            assert_eq!(spec.tier(), expected_tier, "{name}");
+        }
+    }
+
+    #[test]
+    fn wave12_reconciled_runtime_abis_are_registered_exactly() {
+        use RuntimeFuncTier::*;
+        let cases: &[(&str, &[types::Type], &[types::Type], RuntimeFuncTier)] = &[
+            // Bucket 3: clean C+Simple without compiler_rust/runtime twin (8)
+            ("rt_webgpu_is_available", &[], &[I8], Core),
+            ("rt_webgpu_init", &[], &[I8], Core),
+            ("rt_webgpu_shutdown", &[], &[I8], Core),
+            ("rt_webgpu_create_surface", &[I32, I32], &[I64], Core),
+            ("rt_webgpu_destroy_surface", &[I64], &[I8], Core),
+            ("rt_simple_sandbox_section_start", &[], &[I64], Core),
+            ("rt_simple_sandbox_section_end", &[], &[I64], Core),
+            ("rt_process_spawn_session_value", &[I64, I64], &[I64], Sys),
+            // Bucket 4: clean C-only (5)
+            ("rt_engine2d_simd_fill_u32", &[I64, I64, I64, I64], &[I64], Core),
+            ("rt_engine2d_simd_copy_u32", &[I64, I64, I64, I64, I64], &[I64], Core),
+            ("rt_process_owned_cancel", &[I64, I64, I64, I64, I64], &[I8], Sys),
+            ("rt_process_owned_cancel_value", &[I64, I64, I64, I64], &[I8], Sys),
+            ("rt_process_owned_terminate", &[I64, I64], &[I8], Sys),
+            // Bucket 1: aligned event-loop bool return (2)
+            ("rt_event_loop_close", &[I64], &[I8], Core),
+            ("rt_event_loop_deregister", &[I64, I64], &[I8], Core),
+            // Bucket 5: aligned text_arg_indices & RuntimeValue/I64 ABI parity (22)
+            ("rt_sandbox_add_allowed_domain", &[I64, I64], &[], Sys),
+            ("rt_sandbox_add_blocked_domain", &[I64, I64], &[], Sys),
+            ("rt_sandbox_add_read_path", &[I64, I64], &[], Sys),
+            ("rt_sandbox_add_write_path", &[I64, I64], &[], Sys),
+            ("rt_unix_socket_listen", &[I64, I64, I32], &[I64], Core),
+            ("rt_unix_socket_send", &[I64, I64, I64], &[I64], Core),
+            ("rt_sha1_write", &[I64, I64, I64], &[], Core),
+            ("rt_sha1_finish", &[I64], &[I64], Core),
+            ("rt_sha1_finish_bytes", &[I64], &[I64], Core),
+            ("rt_sha256_write", &[I64, I64, I64], &[], Core),
+            ("rt_sha256_finish", &[I64], &[I64], Core),
+            ("rt_sha256_finish_bytes", &[I64], &[I64], Core),
+            ("rt_condvar_wait", &[I64, I64], &[], Core),
+            ("rt_condvar_wait_timeout", &[I64, I64, I64], &[I64], Core),
+            ("rt_concurrent_map_get", &[I64, I64], &[I64], Core),
+            ("rt_concurrent_map_remove", &[I64, I64], &[I64], Core),
+            ("rt_concurrent_queue_push", &[I64, I64], &[], Core),
+            ("rt_concurrent_queue_pop", &[I64], &[I64], Core),
+            ("rt_concurrent_stack_push", &[I64, I64], &[], Core),
+            ("rt_concurrent_stack_pop", &[I64], &[I64], Core),
+            ("rt_pool_acquire", &[I64], &[I64], Async),
+            ("rt_pool_release", &[I64, I64], &[], Async),
+        ];
+        assert_eq!(cases.len(), 37);
+        for &(name, params, returns, expected_tier) in cases {
+            assert!(simple_common::RUNTIME_SYMBOL_NAMES.contains(&name), "{name}");
+            let mut entries = RUNTIME_FUNCS.iter().filter(|spec| spec.name == name);
+            let spec = entries.next().unwrap_or_else(|| panic!("missing {name}"));
+            assert!(entries.next().is_none(), "duplicate {name}");
+            assert_eq!(spec.params, params, "{name}");
+            assert_eq!(spec.returns, returns, "{name}");
+            assert_eq!(spec.tier(), expected_tier, "{name}");
+        }
+    }
+
+    #[test]
+    fn wave13_reconciled_runtime_abis_are_registered_exactly() {
+        use RuntimeFuncTier::*;
+        let cases: &[(&str, &[types::Type], &[types::Type], RuntimeFuncTier)] = &[
+            // Bucket 1: Vulkan i64-aligned & compute/glsl specs (12)
+            ("rt_vulkan_bind_buffer", &[I64, I64, I64], &[I64], Core),
+            ("rt_vulkan_bind_descriptors", &[I64, I64], &[I64], Core),
+            ("rt_vulkan_bind_pipeline", &[I64, I64], &[I64], Core),
+            ("rt_vulkan_compile_glsl", &[I64], &[I64], Core),
+            ("rt_vulkan_copy_buffer", &[I64, I64, I64], &[I64], Core),
+            ("rt_vulkan_create_compute_pipeline", &[I64, I64, I64], &[I64], Core),
+            ("rt_vulkan_destroy_descriptor_set", &[I64], &[I64], Core),
+            ("rt_vulkan_destroy_pipeline", &[I64], &[I64], Core),
+            ("rt_vulkan_destroy_swapchain", &[I64], &[I64], Core),
+            ("rt_vulkan_dispatch", &[I64, I64, I64, I64], &[I64], Core),
+            ("rt_vulkan_submit_and_wait", &[I64], &[I64], Core),
+            ("rt_vulkan_wait_idle", &[], &[I64], Core),
+            // Bucket 1: clean & aligned singletons (4)
+            ("rt_cuda_module_get_function", &[I64, I64], &[I64], Core),
+            ("rt_realloc", &[I64, I64], &[I64], Core),
+            ("rt_unix_socket_connect", &[I64, I64], &[I64], Core),
+            ("rt_webgpu_upload_pixels", &[I64, I64, I64, I32, I32], &[I8], Core),
+            // Bucket 2: C stub aligned 4-arg -> 3-arg matching Rust net_tls.rs (1)
+            ("rt_tls_server_create_from_der", &[I64, I64, I64], &[I64], Core),
+            // Bucket 3: OpenCL (ptr, len) text_arg_indices alignment (2)
+            ("rt_opencl_create_program", &[I64, I64, I64], &[I64], Core),
+            ("rt_opencl_create_kernel", &[I64, I64, I64], &[I64], Core),
+        ];
+        assert_eq!(cases.len(), 19);
+        for &(name, params, returns, expected_tier) in cases {
+            assert!(simple_common::RUNTIME_SYMBOL_NAMES.contains(&name), "{name}");
+            let mut entries = RUNTIME_FUNCS.iter().filter(|spec| spec.name == name);
+            let spec = entries.next().unwrap_or_else(|| panic!("missing {name}"));
+            assert!(entries.next().is_none(), "duplicate {name}");
+            assert_eq!(spec.params, params, "{name}");
+            assert_eq!(spec.returns, returns, "{name}");
+            assert_eq!(spec.tier(), expected_tier, "{name}");
+        }
+    }
+
+    #[test]
+    fn wave14_reconciled_runtime_abis_are_registered_exactly() {
+        use RuntimeFuncTier::*;
+        let cases: &[(&str, &[types::Type], &[types::Type], RuntimeFuncTier)] = &[
+            // Bucket 6: sys_exit aligned to i64 matching rt_exit (1)
+            ("sys_exit", &[I64], &[], Sys),
+            // Bucket 7: TLS 1.3 HKDF helpers (13)
+            ("rt_tls13_hkdf_extract", &[I64, I64], &[I64], Core),
+            ("rt_tls13_hkdf_extract_into", &[I64, I64, I64], &[I64], Core),
+            ("rt_tls13_hkdf_expand_into", &[I64, I64, I64, I64], &[I64], Core),
+            ("rt_tls13_hkdf_expand_label", &[I64, I64, I64, I64], &[I64], Core),
+            ("rt_tls13_hkdf_expand_label_into", &[I64, I64, I64, I64, I64], &[I64], Core),
+            ("rt_tls13_hkdf_expand_label_derived", &[I64, I64], &[I64], Core),
+            ("rt_tls13_hkdf_expand_label_key", &[I64], &[I64], Core),
+            ("rt_tls13_hkdf_expand_label_iv", &[I64], &[I64], Core),
+            ("rt_tls13_hkdf_expand_label_finished", &[I64], &[I64], Core),
+            ("rt_tls13_hkdf_expand_label_client_hs", &[I64, I64], &[I64], Core),
+            ("rt_tls13_hkdf_expand_label_server_hs", &[I64, I64], &[I64], Core),
+            ("rt_tls13_hkdf_expand_label_client_app", &[I64, I64], &[I64], Core),
+            ("rt_tls13_hkdf_expand_label_server_app", &[I64, I64], &[I64], Core),
+            // Bucket 7: TLS 1.3 / SSH X25519 helpers (2)
+            ("rt_tls13_x25519_public_key", &[I64], &[I64], Core),
+            ("rt_tls13_x25519_shared_secret", &[I64, I64], &[I64], Core),
+        ];
+        assert_eq!(cases.len(), 16);
         for &(name, params, returns, expected_tier) in cases {
             assert!(simple_common::RUNTIME_SYMBOL_NAMES.contains(&name), "{name}");
             let mut entries = RUNTIME_FUNCS.iter().filter(|spec| spec.name == name);

@@ -146,6 +146,10 @@ fn expr_may_have_literal_mismatch(expr: &Expr) -> bool {
             Some(simple_parser::ast::Node::Expression(value)) => expr_may_have_literal_mismatch(value),
             _ => false,
         }),
+        Expr::Lambda { .. } | Expr::DoBlock(_) | Expr::UnsafeBlock(..) => true,
+        Expr::Call { .. } | Expr::MethodCall { .. } => {
+            crate::impl_duplicate_check::unwrap_some_literal_arg(expr).is_some()
+        }
         _ => false,
     }
 }
@@ -861,6 +865,8 @@ fn bind_args_impl(
     for param in &params_to_bind {
         if !bound.contains_key(&param.name) {
             if let Some(default_expr) = &param.default {
+                crate::impl_duplicate_check::check_declared_integer_literal(param.ty.as_ref(), default_expr)
+                    .map_err(CompileError::semantic)?;
                 let v = evaluate_expr(default_expr, outer_env, functions, classes, enums, impl_methods)?;
                 let v = coerce_param(wrap_trait_object!(v, param.ty.as_ref()), param.ty.as_ref());
                 validate_unit!(
@@ -1164,6 +1170,8 @@ pub(crate) fn bind_args_with_values_named(
             // Automatically await Promise arguments
             await_value(v)?
         } else if let Some(default_expr) = &param.default {
+            crate::impl_duplicate_check::check_declared_integer_literal(param.ty.as_ref(), default_expr)
+                .map_err(CompileError::semantic)?;
             evaluate_expr(default_expr, outer_env, functions, classes, enums, impl_methods)?
         } else {
             let ctx = ErrorContext::new()

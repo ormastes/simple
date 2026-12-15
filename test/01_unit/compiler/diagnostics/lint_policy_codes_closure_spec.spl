@@ -1,0 +1,68 @@
+"""
+## Purpose and audience
+Regression guard for the pure `00.common` policy-code lookup leaf
+(`compiler.common.diagnostics.lint_policy_codes`) extracted from
+`90.tools/lint/_LintMain/config_and_model.spl` so lightweight consumers such as
+`src/app/cli/query_rich_common.spl` (and the `simple_mcp_server` closure) do
+not drag the compiler lint/HIR/MIR/backend graph.
+Audience: diagnostics, lint, and MCP build-closure maintainers.
+"""
+# @cover src/compiler/00.common/diagnostics/lint_policy_codes.spl
+# @cover src/app/cli/query_rich_common.spl
+# @req REQ-DIAG-POLICY-002
+
+use std.spec.*
+use std.nogc_sync_mut.fs.text_io.{file_read_text}
+use compiler.common.diagnostics.lint_policy_codes.{
+    lint_policy_code_for_rule as common_policy_code,
+    lint_policy_rule_ids as common_policy_ids,
+    map_lint_code_to_config_name as common_map_code
+}
+use compiler.tools.lint._LintMain.config_and_model.{
+    lint_policy_code_for_rule as lint_policy_code,
+    lint_policy_rule_ids as lint_policy_ids,
+    map_lint_code_to_config_name as lint_map_code
+}
+
+describe "lint_policy_codes pure 00.common leaf and MCP closure boundary":
+    """Verifies parity with config_and_model re-exports and absence of upward lint/compiler imports."""
+
+    it "keeps lint_policy_code_for_rule, lint_policy_rule_ids, and map_lint_code_to_config_name in exact parity":
+        val c_ids = common_policy_ids()
+        val l_ids = lint_policy_ids()
+        expect(c_ids.len()).to_equal(l_ids.len())
+        for name in c_ids.keys():
+            expect(l_ids.contains_key(name)).to_be(true)
+            expect(c_ids[name]).to_equal(l_ids[name])
+            expect(common_policy_code(name)).to_equal(lint_policy_code(name))
+        for sample in ["MEXH001", "RET001", "W0406", "IFTR001", "primitive_api", "SPL-TYPE-001", "unknown_code_xyz"]:
+            expect(common_policy_code(sample)).to_equal(lint_policy_code(sample))
+            expect(common_map_code(sample)).to_equal(lint_map_code(sample))
+
+    it "query_rich_common.spl imports lint_policy_code_for_rule from 00.common and not compiler.tools.lint":
+        val src = file_read_text("src/app/cli/query_rich_common.spl")
+        expect(src.contains(r"use compiler.common.diagnostics.lint_policy_codes.{lint_policy_code_for_rule}")).to_be(true)
+        expect(src.contains("compiler.tools.lint")).to_equal(false)
+
+    it "lint_policy_codes.spl has zero upward imports from 10.frontend..90.tools or app.*":
+        val src = file_read_text("src/compiler/00.common/diagnostics/lint_policy_codes.spl")
+        var upward = 0
+        for raw_line in src.split("\n"):
+            val trimmed = raw_line.trim()
+            if trimmed.starts_with("use ") or trimmed.starts_with("export use "):
+                for bad in [
+                    "compiler.frontend", "10.frontend",
+                    "compiler.blocks", "15.blocks",
+                    "compiler.hir", "20.hir",
+                    "compiler.types", "30.types",
+                    "compiler.semantics", "35.semantics",
+                    "compiler.mir", "50.mir",
+                    "compiler.mir_opt", "60.mir_opt",
+                    "compiler.backend", "70.backend",
+                    "compiler.driver", "80.driver",
+                    "compiler.tools", "90.tools",
+                    "app."
+                ]:
+                    if trimmed.contains(bad):
+                        upward = upward + 1
+        expect(upward).to_equal(0)

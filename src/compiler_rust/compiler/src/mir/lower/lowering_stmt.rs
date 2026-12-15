@@ -691,6 +691,7 @@ impl<'a> MirLowerer<'a> {
                                         plain_call.as_ref(),
                                         false,
                                     )?
+                                    .is_some()
                                 }))
                     {
                         self.struct_release_ready.insert(local_idx);
@@ -772,7 +773,7 @@ impl<'a> MirLowerer<'a> {
                         && super::returned_struct_free::is_direct_scalar_none(val);
                     if vreg == raw_vreg
                         && ((self.struct_return_releases.scalar_option_locals.contains(&local_idx)
-                            && self.confirm_scalar_option_expr_for_slot(val, vreg, false)?)
+                            && self.confirm_scalar_option_expr_for_slot(val, vreg, effective_declared_ty, false)?)
                             || option_none_init)
                     {
                         self.struct_release_ready.insert(local_idx);
@@ -858,19 +859,22 @@ impl<'a> MirLowerer<'a> {
                 let raw_val_reg = self.lower_expr_for_slot(target.ty, value)?;
                 // Todo 878: the plain call (if any) whose result `value` is,
                 // taken before anything else is lowered.
-                let value_plain_call = self.last_plain_call.clone().filter(|(_, reg)| *reg == raw_val_reg);
+                let raw_plain_call = self.last_plain_call.clone();
+                let value_plain_call = raw_plain_call.clone().filter(|(_, reg)| *reg == raw_val_reg);
                 let (value_scalar_option_fresh, value_wrapped_fresh) = match &target.kind {
                     HirExprKind::Local(local) if self.struct_release_ready.contains(local) => (
                         self.struct_return_releases.scalar_option_locals.contains(local)
-                            && self.confirm_scalar_option_expr_for_slot(value, raw_val_reg, false)?,
+                            && self.confirm_scalar_option_expr_for_slot(value, raw_val_reg, target.ty, false)?,
                         self.struct_return_releases.wrapped_locals.contains(local)
-                            && self.confirm_wrapped_expr_for_slot(
-                                value,
-                                raw_val_reg,
-                                target.ty,
-                                value_plain_call.as_ref(),
-                                false,
-                            )?,
+                            && self
+                                .confirm_wrapped_expr_for_slot(
+                                    value,
+                                    raw_val_reg,
+                                    target.ty,
+                                    raw_plain_call.as_ref(),
+                                    false,
+                                )?
+                                .is_some(),
                     ),
                     _ => (false, false),
                 };
@@ -3720,9 +3724,64 @@ impl<'a> MirLowerer<'a> {
         })
     }
 
+    fn is_confirmed_panic_bottom_expr(&mut self, expr: &HirExpr, reg: VReg) -> MirLowerResult<bool> {
+        if !super::returned_struct_free::is_match_exhausted_panic(expr) {
+            return Ok(false);
+        }
+        self.with_func(|func, current_block| {
+            func.block_mut(current_block).is_some_and(|block| {
+                matches!(
+                    block.instructions.last(),
+                    Some(MirInst::Call { dest: Some(dest), target, .. })
+                        if *dest == reg && target.name() == "rt_panic"
+                )
+            })
+        })
+    }
+
+    fn confirm_direct_wrapper_payload(
+        &mut self,
+        wrapper_reg: VReg,
+        payload: &HirExpr,
+        is_option: bool,
+        plain_call: Option<&(String, VReg)>,
+    ) -> MirLowerResult<bool> {
+        let payload_reg = self.with_func(|func, current_block| {
+            let block = func.block_mut(current_block)?;
+            match block.instructions.last() {
+                Some(MirInst::OptionSome { dest, value }) if is_option && *dest == wrapper_reg => Some(*value),
+                Some(MirInst::ResultOk { dest, value }) if !is_option && *dest == wrapper_reg => Some(*value),
+                _ => None,
+            }
+        })?;
+        let Some(payload_reg) = payload_reg else {
+            return Ok(false);
+        };
+        if let Some(name) = super::returned_struct_free::fresh_call_name(payload, &self.fresh_struct_returns) {
+            return Ok(plain_call.is_some_and(|(n, r)| n == name && *r == payload_reg));
+        }
+        if let HirExprKind::StructInit { ty, .. } = &payload.kind {
+            if !self.literal_releases || !self.copies_as_value_struct(*ty) {
+                return Ok(false);
+            }
+            return self.with_func(|func, current_block| {
+                func.block_mut(current_block).is_some_and(|block| {
+                    matches!(
+                        block.instructions.iter().rev().nth(1),
+                        Some(MirInst::StructInit { dest, type_id, .. })
+                            if *dest == payload_reg && *type_id == *ty
+                    )
+                })
+            });
+        }
+        Ok(false)
+    }
+
     /// Confirm at lowering time that `expr` produced a fresh wrapped value
-    /// (`fresh_wrapped_returns` call, or an `If`/`Block` whose every arm
-    /// produced one or, when `allow_none` and `slot_ty` is `Option`, `None`).
+    /// (`fresh_wrapped_returns` call, direct `Some`/`Option.Some`/`Ok`/
+    /// `Result.Ok`/`Err`/`Result.Err`, or an `If`/`Block`/`LetIn` (`match`)
+    /// whose every arm produced one or, when `allow_none` and `slot_ty` is
+    /// `Option`, `None`).
     pub(super) fn confirm_wrapped_expr_for_slot(
         &mut self,
         expr: &HirExpr,
@@ -3730,49 +3789,141 @@ impl<'a> MirLowerer<'a> {
         slot_ty: TypeId,
         plain_call: Option<&(String, VReg)>,
         allow_none: bool,
-    ) -> MirLowerResult<bool> {
-        if super::returned_struct_free::fresh_call_name(expr, &self.fresh_wrapped_returns).is_some_and(|name| {
-            self.same_wrapped_type(slot_ty, expr.ty) && plain_call.is_some_and(|(n, r)| n == name && *r == reg)
-        }) {
-            return Ok(true);
-        }
-        if allow_none
-            && self.wrapped_value_struct(slot_ty).is_some_and(|s| s.is_option)
-            && self.is_confirmed_none_option_expr(expr, reg)?
+    ) -> MirLowerResult<Option<super::lowering_core::WrappedConfirmProof>> {
+        use super::lowering_core::WrappedConfirmProof;
+
+        if super::returned_struct_free::fresh_call_name(expr, &self.fresh_wrapped_returns)
+            .is_some_and(|name| plain_call.is_some_and(|(n, r)| n == name && *r == reg))
         {
-            return Ok(true);
+            let proof = WrappedConfirmProof::Concrete(expr.ty);
+            return Ok(self.wrapped_proof_matches_slot(proof, slot_ty, allow_none).then_some(proof));
+        }
+        if allow_none && self.is_confirmed_none_option_expr(expr, reg)? {
+            let proof = WrappedConfirmProof::PolymorphicNone;
+            return Ok(self.wrapped_proof_matches_slot(proof, slot_ty, allow_none).then_some(proof));
+        }
+        if allow_none && self.is_confirmed_panic_bottom_expr(expr, reg)? {
+            let proof = WrappedConfirmProof::PolymorphicPanic;
+            return Ok(self.wrapped_proof_matches_slot(proof, slot_ty, allow_none).then_some(proof));
+        }
+        if let Some((ctor, args)) = super::returned_struct_free::wrapper_ctor(expr) {
+            match (ctor, args) {
+                ("Some", [payload]) => {
+                    let ty_ok = expr.ty == TypeId::ANY
+                        || self
+                            .wrapped_value_struct(expr.ty)
+                            .is_some_and(|s| s.is_option && s.payload == payload.ty)
+                        || self.is_unparameterized_builtin_wrapper(expr.ty, "Option");
+                    if !ty_ok || !self.confirm_direct_wrapper_payload(reg, payload, true, plain_call)? {
+                        return Ok(None);
+                    }
+                    let proof = WrappedConfirmProof::PolymorphicOption(payload.ty);
+                    return Ok(self.wrapped_proof_matches_slot(proof, slot_ty, allow_none).then_some(proof));
+                }
+                ("Ok", [payload]) => {
+                    let ty_ok = expr.ty == TypeId::ANY
+                        || self
+                            .wrapped_value_struct(expr.ty)
+                            .is_some_and(|s| !s.is_option && s.payload == payload.ty)
+                        || self.is_unparameterized_builtin_wrapper(expr.ty, "Result");
+                    if !ty_ok || !self.confirm_direct_wrapper_payload(reg, payload, false, plain_call)? {
+                        return Ok(None);
+                    }
+                    let proof = WrappedConfirmProof::PolymorphicResult {
+                        payload: payload.ty,
+                        requires_err_gated: false,
+                    };
+                    return Ok(self.wrapped_proof_matches_slot(proof, slot_ty, allow_none).then_some(proof));
+                }
+                ("Err", [err_arg]) => {
+                    let scalar_err = super::returned_struct_free::scalar_payload(err_arg.ty);
+                    let ty_ok = expr.ty == TypeId::ANY
+                        || self
+                            .wrapped_value_struct(expr.ty)
+                            .is_some_and(|s| !s.is_option && (s.err_gated || scalar_err))
+                        || self.is_unparameterized_builtin_wrapper(expr.ty, "Result");
+                    if !ty_ok {
+                        return Ok(None);
+                    }
+                    if let Some(shape) = self.wrapped_value_struct(slot_ty) {
+                        if shape.is_option || (!shape.err_gated && !scalar_err) {
+                            return Ok(None);
+                        }
+                    }
+                    let confirmed = self.with_func(|func, current_block| {
+                        func.block_mut(current_block).is_some_and(|block| {
+                            matches!(block.instructions.last(), Some(MirInst::ResultErr { dest, .. }) if *dest == reg)
+                        })
+                    })?;
+                    if !confirmed {
+                        return Ok(None);
+                    }
+                    let proof = WrappedConfirmProof::PolymorphicResultErr { scalar_err };
+                    return Ok(self.wrapped_proof_matches_slot(proof, slot_ty, allow_none).then_some(proof));
+                }
+                _ => return Ok(None),
+            }
         }
         match &expr.kind {
             HirExprKind::If { .. } => Ok(self
                 .last_fresh_wrapped_if
-                .as_ref()
-                .is_some_and(|(r, t)| *r == reg && self.same_wrapped_type(slot_ty, *t))),
-            HirExprKind::Block(_) => Ok(self
+                .filter(|(r, proof)| *r == reg && self.wrapped_proof_matches_slot(*proof, slot_ty, allow_none))
+                .map(|(_, proof)| proof)),
+            HirExprKind::Block(_) | HirExprKind::UnsafeBlock { .. } => Ok(self
                 .last_fresh_wrapped_block
-                .as_ref()
-                .is_some_and(|(r, t)| *r == reg && self.same_wrapped_type(slot_ty, *t))),
-            _ => Ok(false),
+                .filter(|(r, proof)| *r == reg && self.wrapped_proof_matches_slot(*proof, slot_ty, allow_none))
+                .map(|(_, proof)| proof)),
+            HirExprKind::LetIn { .. } => Ok(self
+                .last_fresh_wrapped_match
+                .filter(|(r, proof)| *r == reg && self.wrapped_proof_matches_slot(*proof, slot_ty, allow_none))
+                .map(|(_, proof)| proof)),
+            _ => Ok(None),
+        }
+    }
+
+    fn scalar_option_slot_matches(&self, slot_ty: TypeId, expr_ty: TypeId, allow_none: bool) -> bool {
+        if slot_ty == TypeId::NIL {
+            allow_none && expr_ty == TypeId::NIL
+        } else {
+            self.same_scalar_option_slot_type(slot_ty, expr_ty)
         }
     }
 
     /// Confirm at lowering time that `expr` produced a fresh scalar `Option`
-    /// (`Some(...)`, or an `If`/`Block` choosing between `Some(...)` and
-    /// `None`).
+    /// (`Some(...)`, or an `If`/`Block`/`LetIn` (`match`) choosing between
+    /// `Some(...)` and `None`) compatible with `slot_ty`.
     pub(super) fn confirm_scalar_option_expr_for_slot(
         &mut self,
         expr: &HirExpr,
         reg: VReg,
+        slot_ty: TypeId,
         allow_none: bool,
     ) -> MirLowerResult<bool> {
+        if !self.scalar_option_slot_matches(slot_ty, expr.ty, allow_none) {
+            return Ok(false);
+        }
         if super::returned_struct_free::is_direct_scalar_some(expr) {
             return self.is_fresh_option_reg(reg);
         }
         if allow_none && self.is_confirmed_none_option_expr(expr, reg)? {
             return Ok(true);
         }
+        if allow_none && self.is_confirmed_panic_bottom_expr(expr, reg)? {
+            return Ok(true);
+        }
         match &expr.kind {
-            HirExprKind::If { .. } => Ok(self.last_fresh_scalar_option_if == Some(reg)),
-            HirExprKind::Block(_) => Ok(self.last_fresh_scalar_option_block == Some(reg)),
+            HirExprKind::If { .. } => Ok(self
+                .last_fresh_scalar_option_if
+                .as_ref()
+                .is_some_and(|(r, t)| *r == reg && self.scalar_option_slot_matches(slot_ty, *t, allow_none))),
+            HirExprKind::Block(_) | HirExprKind::UnsafeBlock { .. } => Ok(self
+                .last_fresh_scalar_option_block
+                .as_ref()
+                .is_some_and(|(r, t)| *r == reg && self.scalar_option_slot_matches(slot_ty, *t, allow_none))),
+            HirExprKind::LetIn { .. } => Ok(self
+                .last_fresh_scalar_option_match
+                .as_ref()
+                .is_some_and(|(r, t)| *r == reg && self.scalar_option_slot_matches(slot_ty, *t, allow_none))),
             _ => Ok(false),
         }
     }

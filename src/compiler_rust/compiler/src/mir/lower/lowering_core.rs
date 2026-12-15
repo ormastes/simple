@@ -312,6 +312,23 @@ pub(super) struct ExampleScope {
     pub(super) char_drop_base: usize,
 }
 
+/// Proof status carried across lowered `If` / `Block` / `Match` (`LetIn`)
+/// expressions for wrapped `Option<Struct>` / `Result<Struct, E>` slots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WrappedConfirmProof {
+    Concrete(TypeId),
+    PolymorphicOption(TypeId),
+    PolymorphicResult {
+        payload: TypeId,
+        requires_err_gated: bool,
+    },
+    PolymorphicResultErr {
+        scalar_err: bool,
+    },
+    PolymorphicNone,
+    PolymorphicPanic,
+}
+
 /// Lowers HIR to MIR with explicit state tracking
 pub struct MirLowerer<'a> {
     pub(super) state: LowererState,
@@ -389,8 +406,13 @@ pub struct MirLowerer<'a> {
     /// `struct_releases` for literal-bound locals in the current module: off
     /// too when the module has AOP advice (advice may wrap a lend's callee).
     pub(super) literal_releases: bool,
-    /// Fresh scalar Option locals may use the JIT runtime's enum-box cleanup.
+    /// Fresh scalar Option locals may use the hosted/JIT runtime's enum-box cleanup.
     pub(super) scalar_option_releases: bool,
+    /// True when the module defines a body for a variant-test runtime symbol.
+    pub(super) variant_tests_shadowed: bool,
+    /// True when the module defines a body for an Option/Result payload or
+    /// release runtime symbol.
+    pub(super) option_payload_helpers_shadowed: bool,
     /// Locals of the current function whose `Let` stored a fresh array buffer
     /// raw into the slot (literal or emitted `rt_array_copy`), with the slot
     /// type. A release needs this AND `array_move_sites.block_release_locals`.
@@ -522,6 +544,9 @@ pub struct MirLowerer<'a> {
     /// Stored array-local values (`HirExpr` address) that get a private
     /// `rt_array_copy` (`stored_array_copy.rs`).
     pub(super) stored_array_copies: HashSet<usize>,
+    /// `stored_array_copy.rs` type-reachability memo `(ty, class) -> holds`,
+    /// valid for the current `type_registry` (cleared when it is set).
+    pub(super) stored_array_reach_memo: std::cell::RefCell<HashMap<(TypeId, TypeId), bool>>,
     /// Registers of the planned fresh call-argument temporaries
     /// (`struct_return_releases.arg_temp_sources`), by expression address;
     /// `None` once a node lowered twice or not through the plain call arm.
@@ -531,12 +556,15 @@ pub struct MirLowerer<'a> {
     /// `struct_return_releases.release_locals` whose `Let` stored the call's
     /// own result register into the slot.
     pub(super) struct_release_ready: std::collections::HashSet<usize>,
-    /// Last `If` / `Block` expressions confirmed at lowering time to produce
-    /// only fresh wrapped values (`wrapped_locals`) or fresh scalar `Option`s.
-    pub(super) last_fresh_wrapped_if: Option<(crate::mir::VReg, TypeId)>,
-    pub(super) last_fresh_wrapped_block: Option<(crate::mir::VReg, TypeId)>,
-    pub(super) last_fresh_scalar_option_if: Option<crate::mir::VReg>,
-    pub(super) last_fresh_scalar_option_block: Option<crate::mir::VReg>,
+    /// Last `If` / `Block` / `Match` (`LetIn`) expressions confirmed at lowering
+    /// time to produce only fresh wrapped values (`wrapped_locals`) or fresh
+    /// scalar `Option`s.
+    pub(super) last_fresh_wrapped_if: Option<(crate::mir::VReg, WrappedConfirmProof)>,
+    pub(super) last_fresh_wrapped_block: Option<(crate::mir::VReg, WrappedConfirmProof)>,
+    pub(super) last_fresh_wrapped_match: Option<(crate::mir::VReg, WrappedConfirmProof)>,
+    pub(super) last_fresh_scalar_option_if: Option<(crate::mir::VReg, TypeId)>,
+    pub(super) last_fresh_scalar_option_block: Option<(crate::mir::VReg, TypeId)>,
+    pub(super) last_fresh_scalar_option_match: Option<(crate::mir::VReg, TypeId)>,
     /// Addresses of each object's release-token slot. Assign real slots in
     /// end_function after lowering has discovered all lambda and block locals.
     pub(super) object_token_addresses: std::collections::BTreeMap<usize, Vec<VReg>>,
@@ -739,6 +767,8 @@ impl<'a> MirLowerer<'a> {
             struct_releases: true,
             literal_releases: false,
             scalar_option_releases: false,
+            variant_tests_shadowed: false,
+            option_payload_helpers_shadowed: false,
             block_release_ready: HashMap::new(),
             borrow_summary: Default::default(),
             last_plain_call: None,
@@ -776,12 +806,15 @@ impl<'a> MirLowerer<'a> {
             aliased_struct_params: HashSet::new(),
             struct_copy_elided_lets: HashSet::new(),
             stored_array_copies: HashSet::new(),
+            stored_array_reach_memo: Default::default(),
             struct_return_releases: Default::default(),
             struct_release_ready: std::collections::HashSet::new(),
             last_fresh_wrapped_if: None,
             last_fresh_wrapped_block: None,
+            last_fresh_wrapped_match: None,
             last_fresh_scalar_option_if: None,
             last_fresh_scalar_option_block: None,
+            last_fresh_scalar_option_match: None,
             object_token_addresses: Default::default(),
             closure_owned_results: HashMap::new(),
             trait_infos: None,
@@ -860,6 +893,8 @@ impl<'a> MirLowerer<'a> {
             struct_releases: true,
             literal_releases: false,
             scalar_option_releases: false,
+            variant_tests_shadowed: false,
+            option_payload_helpers_shadowed: false,
             block_release_ready: HashMap::new(),
             borrow_summary: Default::default(),
             last_plain_call: None,
@@ -897,12 +932,15 @@ impl<'a> MirLowerer<'a> {
             aliased_struct_params: HashSet::new(),
             struct_copy_elided_lets: HashSet::new(),
             stored_array_copies: HashSet::new(),
+            stored_array_reach_memo: Default::default(),
             struct_return_releases: Default::default(),
             struct_release_ready: std::collections::HashSet::new(),
             last_fresh_wrapped_if: None,
             last_fresh_wrapped_block: None,
+            last_fresh_wrapped_match: None,
             last_fresh_scalar_option_if: None,
             last_fresh_scalar_option_block: None,
+            last_fresh_scalar_option_match: None,
             object_token_addresses: Default::default(),
             closure_owned_results: HashMap::new(),
             trait_infos: None,
@@ -1647,7 +1685,206 @@ impl<'a> MirLowerer<'a> {
         }
     }
 
+    pub(super) fn is_unparameterized_builtin_wrapper(&self, ty: TypeId, expected_name: &str) -> bool {
+        let Some(registry) = self.type_registry else {
+            return false;
+        };
+        let Some(crate::hir::HirType::Enum {
+            name,
+            variants,
+            generic_params,
+            is_generic_template,
+            type_bindings,
+        }) = registry.get(ty)
+        else {
+            return false;
+        };
+        if name != expected_name || self.wrapped_value_struct(ty).is_some() {
+            return false;
+        }
+        if *is_generic_template || (!generic_params.is_empty() && type_bindings.is_empty()) {
+            return true;
+        }
+        let has_any_payload = |variant_name: &str| {
+            variants
+                .iter()
+                .find(|(v, _)| v == variant_name)
+                .and_then(|(_, payload)| payload.as_ref())
+                .is_some_and(|fields| fields.len() == 1 && fields[0] == TypeId::ANY)
+        };
+        match expected_name {
+            "Option" => has_any_payload("Some") || type_bindings.get("T") == Some(&TypeId::ANY),
+            "Result" => {
+                (has_any_payload("Ok") && has_any_payload("Err"))
+                    || (type_bindings.get("T") == Some(&TypeId::ANY)
+                        && type_bindings.get("E") == Some(&TypeId::ANY))
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn wrapped_expr_type_ok(&self, slot_ty: TypeId, is_option: bool, expr_ty: TypeId) -> bool {
+        let expected_name = if is_option { "Option" } else { "Result" };
+        expr_ty == TypeId::ANY
+            || self.same_wrapped_type(slot_ty, expr_ty)
+            || self.is_unparameterized_builtin_wrapper(expr_ty, expected_name)
+    }
+
+    pub(super) fn wrapped_proof_matches_slot(
+        &self,
+        proof: WrappedConfirmProof,
+        slot_ty: TypeId,
+        allow_none: bool,
+    ) -> bool {
+        if let Some(shape) = self.wrapped_value_struct(slot_ty) {
+            return match proof {
+                WrappedConfirmProof::Concrete(t) => self.same_wrapped_type(slot_ty, t),
+                WrappedConfirmProof::PolymorphicOption(payload) => shape.is_option && shape.payload == payload,
+                WrappedConfirmProof::PolymorphicNone => shape.is_option,
+                WrappedConfirmProof::PolymorphicResult {
+                    payload,
+                    requires_err_gated,
+                } => !shape.is_option && shape.payload == payload && (!requires_err_gated || shape.err_gated),
+                WrappedConfirmProof::PolymorphicResultErr { scalar_err } => {
+                    !shape.is_option && (shape.err_gated || scalar_err)
+                }
+                WrappedConfirmProof::PolymorphicPanic => true,
+            };
+        }
+        if !allow_none {
+            return false;
+        }
+        if slot_ty == TypeId::ANY {
+            return true;
+        }
+        if slot_ty == TypeId::NIL {
+            return matches!(
+                proof,
+                WrappedConfirmProof::PolymorphicNone | WrappedConfirmProof::PolymorphicPanic
+            );
+        }
+        if self.is_unparameterized_builtin_wrapper(slot_ty, "Option") {
+            return match proof {
+                WrappedConfirmProof::Concrete(t) => self.wrapped_value_struct(t).is_some_and(|s| s.is_option),
+                WrappedConfirmProof::PolymorphicOption(_)
+                | WrappedConfirmProof::PolymorphicNone
+                | WrappedConfirmProof::PolymorphicPanic => true,
+                _ => false,
+            };
+        }
+        if self.is_unparameterized_builtin_wrapper(slot_ty, "Result") {
+            return match proof {
+                WrappedConfirmProof::Concrete(t) => self.wrapped_value_struct(t).is_some_and(|s| !s.is_option),
+                WrappedConfirmProof::PolymorphicResult { .. }
+                | WrappedConfirmProof::PolymorphicResultErr { .. }
+                | WrappedConfirmProof::PolymorphicPanic => true,
+                _ => false,
+            };
+        }
+        false
+    }
+
+    pub(super) fn merge_wrapped_confirm_proof(
+        &self,
+        a: WrappedConfirmProof,
+        b: WrappedConfirmProof,
+    ) -> Option<WrappedConfirmProof> {
+        match (a, b) {
+            (p, WrappedConfirmProof::PolymorphicPanic) | (WrappedConfirmProof::PolymorphicPanic, p) => Some(p),
+            (WrappedConfirmProof::Concrete(t1), WrappedConfirmProof::Concrete(t2)) => {
+                self.same_wrapped_type(t1, t2).then_some(WrappedConfirmProof::Concrete(t1))
+            }
+            (WrappedConfirmProof::Concrete(t), other) | (other, WrappedConfirmProof::Concrete(t)) => self
+                .wrapped_proof_matches_slot(other, t, true)
+                .then_some(WrappedConfirmProof::Concrete(t)),
+            (WrappedConfirmProof::PolymorphicOption(p1), WrappedConfirmProof::PolymorphicOption(p2)) => {
+                (p1 == p2).then_some(WrappedConfirmProof::PolymorphicOption(p1))
+            }
+            (WrappedConfirmProof::PolymorphicOption(p), WrappedConfirmProof::PolymorphicNone)
+            | (WrappedConfirmProof::PolymorphicNone, WrappedConfirmProof::PolymorphicOption(p)) => {
+                Some(WrappedConfirmProof::PolymorphicOption(p))
+            }
+            (WrappedConfirmProof::PolymorphicNone, WrappedConfirmProof::PolymorphicNone) => {
+                Some(WrappedConfirmProof::PolymorphicNone)
+            }
+            (
+                WrappedConfirmProof::PolymorphicResult {
+                    payload: p1,
+                    requires_err_gated: r1,
+                },
+                WrappedConfirmProof::PolymorphicResult {
+                    payload: p2,
+                    requires_err_gated: r2,
+                },
+            ) => (p1 == p2).then_some(WrappedConfirmProof::PolymorphicResult {
+                payload: p1,
+                requires_err_gated: r1 || r2,
+            }),
+            (
+                WrappedConfirmProof::PolymorphicResult {
+                    payload,
+                    requires_err_gated,
+                },
+                WrappedConfirmProof::PolymorphicResultErr { scalar_err },
+            )
+            | (
+                WrappedConfirmProof::PolymorphicResultErr { scalar_err },
+                WrappedConfirmProof::PolymorphicResult {
+                    payload,
+                    requires_err_gated,
+                },
+            ) => Some(WrappedConfirmProof::PolymorphicResult {
+                payload,
+                requires_err_gated: requires_err_gated || !scalar_err,
+            }),
+            (
+                WrappedConfirmProof::PolymorphicResultErr { scalar_err: s1 },
+                WrappedConfirmProof::PolymorphicResultErr { scalar_err: s2 },
+            ) => Some(WrappedConfirmProof::PolymorphicResultErr { scalar_err: s1 && s2 }),
+            _ => None,
+        }
+    }
+
+    pub(super) fn scalar_option_payload(&self, ty: TypeId) -> Option<TypeId> {
+        let registry = self.type_registry?;
+        if let Some(inner) = registry.optional_inner(ty) {
+            return super::returned_struct_free::is_direct_scalar_option_payload(inner).then_some(inner);
+        }
+        if registry.get_type_name(ty)? != "Option" {
+            return None;
+        }
+        let Some(crate::hir::HirType::Enum { variants, .. }) = registry.get(ty) else {
+            return None;
+        };
+        variants
+            .iter()
+            .find(|(name, _)| name == "Some")
+            .and_then(|(_, payload)| payload.as_ref())
+            .filter(|fields| fields.len() == 1)
+            .map(|fields| fields[0])
+            .filter(|&p| super::returned_struct_free::is_direct_scalar_option_payload(p))
+    }
+
+    pub(super) fn same_scalar_option_slot_type(&self, slot_ty: TypeId, expr_ty: TypeId) -> bool {
+        if slot_ty == TypeId::ANY {
+            return expr_ty == TypeId::ANY
+                || expr_ty == TypeId::NIL
+                || self.scalar_option_payload(expr_ty).is_some();
+        }
+        let Some(slot_payload) = self.scalar_option_payload(slot_ty) else {
+            return false;
+        };
+        if expr_ty == TypeId::ANY || expr_ty == TypeId::NIL {
+            return true;
+        }
+        self.same_wrapped_type(slot_ty, expr_ty)
+            || self.scalar_option_payload(expr_ty) == Some(slot_payload)
+    }
+
     pub(super) fn wrapped_value_struct(&self, ty: TypeId) -> Option<super::returned_struct_free::WrappedStruct> {
+        if self.variant_tests_shadowed || self.option_payload_helpers_shadowed {
+            return None;
+        }
         let registry = self.type_registry?;
         let is_option = match registry.get_type_name(ty)? {
             "Result" => false,
@@ -2525,6 +2762,7 @@ impl<'a> MirLowerer<'a> {
     /// Set type registry reference for looking up unit type constraints
     pub fn with_type_registry(mut self, registry: &'a crate::hir::TypeRegistry) -> Self {
         self.type_registry = Some(registry);
+        self.stored_array_reach_memo.borrow_mut().clear();
         self
     }
 
@@ -3513,6 +3751,7 @@ impl<'a> MirLowerer<'a> {
 
         // Store reference to type registry for unit type bound checks
         self.type_registry = Some(&hir.types);
+        self.stored_array_reach_memo.borrow_mut().clear();
         // F1/S5 — the declaration kind must be available DURING function
         // lowering, not merely copied onto the finished module afterwards.
         self.type_value_kinds = hir.type_value_kinds.clone();
@@ -3925,21 +4164,31 @@ impl<'a> MirLowerer<'a> {
         // `rt_enum_check_variant` hijacks the variant tests the wrapped lanes
         // trust (todo 898 c): it frees no wrapped value.
         let variant_tests_shadowed = super::returned_struct_free::defines_variant_test_body(&hir.functions);
-        self.scalar_option_releases = self.block_array_release
+        self.variant_tests_shadowed = variant_tests_shadowed;
+        let option_payload_helpers_shadowed = hir.functions.iter().any(|f| {
+            matches!(
+                f.name.rsplit("__").next().unwrap_or(&f.name),
+                "rt_enum_new"
+                    | "rt_unwrap_or_trap"
+                    | "rt_unwrap_or_self"
+                    | "rt_enum_payload"
+                    | "rt_enum_id"
+                    | "rt_option_release_local"
+                    | "rt_enum_release_fresh"
+                    | "rt_float_option_release_word"
+                    | "rt_object_unscoped"
+                    | "rt_object_release_ok"
+                    | "rt_value_as_bool"
+                    | "rt_value_as_u64"
+                    | "rt_option_float_bits"
+            )
+        });
+        self.option_payload_helpers_shadowed = option_payload_helpers_shadowed;
+        self.scalar_option_releases = (self.block_array_release || self.snapshot_captured_arrays)
             && self.struct_releases
             && hir.aop_advices.is_empty()
             && !variant_tests_shadowed
-            && !hir.functions.iter().any(|f| {
-                matches!(
-                    f.name.rsplit("__").next().unwrap_or(&f.name),
-                    "rt_enum_new"
-                        | "rt_unwrap_or_trap"
-                        | "rt_option_release_local"
-                        | "rt_float_option_release_word"
-                        | "rt_object_unscoped"
-                        | "rt_object_release_ok"
-                )
-            });
+            && !option_payload_helpers_shadowed;
         // Same exclusions as the S2 summary, plus co-compiled same-name
         // private definitions (`$dupN` dispatch).
         let excluded = |name: &str| {
@@ -3976,7 +4225,7 @@ impl<'a> MirLowerer<'a> {
                 &|def, i| this.site_j_keeps_entry_copy(def, i),
                 !this.array_push_returns_header,
             );
-            let (fresh_wrapped, fresh_wrapped_arrays) = if variant_tests_shadowed {
+            let (fresh_wrapped, fresh_wrapped_arrays) = if variant_tests_shadowed || option_payload_helpers_shadowed {
                 (HashMap::new(), HashMap::new())
             } else {
                 (
@@ -4423,8 +4672,10 @@ impl<'a> MirLowerer<'a> {
         self.struct_release_ready.clear();
         self.last_fresh_wrapped_if = None;
         self.last_fresh_wrapped_block = None;
+        self.last_fresh_wrapped_match = None;
         self.last_fresh_scalar_option_if = None;
         self.last_fresh_scalar_option_block = None;
+        self.last_fresh_scalar_option_match = None;
         self.object_token_addresses.clear();
         self.closure_owned_results.clear();
         self.struct_return_releases =
@@ -4434,6 +4685,7 @@ impl<'a> MirLowerer<'a> {
                 &self.fresh_wrapped_returns,
                 &|ty| self.wrapped_value_struct(ty),
                 &|a, b| self.same_wrapped_type(a, b),
+                &|slot_ty, is_option, expr_ty| self.wrapped_expr_type_ok(slot_ty, is_option, expr_ty),
                 &self.fresh_inner_fields,
                 &self.entry_copy_params,
                 &self.call_tree_read_only_params,
@@ -4442,6 +4694,7 @@ impl<'a> MirLowerer<'a> {
                 &self.fresh_array_returns,
                 &|ty| if self.literal_releases { self.release_array_elem(ty) } else { None },
                 &self.fresh_wrapped_array_returns,
+                &|ty| ty != TypeId::ANY && self.slot_holds_tagged_optional(ty),
                 !self.array_push_returns_header,
                 self.scalar_option_releases && !super::array_move::stmts_have_bdd_example(&func.body),
             );

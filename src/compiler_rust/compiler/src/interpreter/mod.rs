@@ -75,13 +75,14 @@ pub(crate) use interpreter_state::{
     TIMEOUT_EXCEEDED, TRAIT_IMPLS, TRAITS, MIXINS, UNIT_FAMILY_ARITHMETIC, UNIT_FAMILY_CONVERSIONS,
     UNIT_SUFFIX_TO_FAMILY, USER_MACROS, FUNCTION_OVERLOADS, CLASS_OVERLOADS, FUNCTION_MODULE_OWNER,
     CURRENT_EXEC_MODULE, FLATTEN_GLOBAL_OWNER_MARKER_PREFIX, FLATTEN_IMPORT_BINDING_MARKER_PREFIX, FLATTEN_MODULE_NAMESPACE_MARKER_PREFIX,
-    FLATTEN_MODULE_OWNER_ATTR_PREFIX, tag_function_module_owner, report_globals_census, owned_globals_snapshot,
+    FLATTEN_MODULE_OWNER_ATTR_PREFIX, FLATTEN_STATEMENT_OWNER_MARKER_PREFIX, tag_function_module_owner, report_globals_census, owned_globals_snapshot,
     owned_global, owned_global_present, owner_has_globals, steal_owned_global, set_owned_global, seed_owner_globals,
     reset_owned_globals_from_initial, owner_bindings, record_owner_binding, record_owner_binding_layer, record_owner_glob_binding,
     GENERIC_TYPE_BINDINGS, GenericTypeBindingsGuard, PendingCallGenerics, PendingCallGenericsGuard,
     push_method_call_generics, push_method_call_generics_with_method, take_pending_call_generics,
     resolve_generic_type_in_scope, unify_generic_type_value,
     push_expected_target_type, current_expected_target_type, push_current_fn_return_type, current_fn_return_type,
+    record_global_declared_slot_type, global_declared_slot_type,
 };
 
 // Core types and utilities

@@ -949,3 +949,441 @@ fn object_token_slots_follow_lambda_parameter_slots() {
     let last_param = params.into_iter().max().expect("lambda parameter");
     assert!(tokens.into_iter().all(|slot| slot > last_param));
 }
+
+#[test]
+fn wave6_p2_unparameterized_wrapper_err_gating_and_float_some_consistency() {
+    use crate::hir::{HirExpr, HirExprKind, HirType, TypeId, TypeRegistry};
+    use crate::mir::lower::lowering_core::{MirLowerer, WrappedConfirmProof};
+    use crate::mir::lower::returned_struct_free::is_direct_float_some;
+
+    let mut registry = TypeRegistry::new();
+    let memo_ty = registry.register_named(
+        "Memo".to_string(),
+        HirType::Struct {
+            name: "Memo".to_string(),
+            fields: vec![("v".to_string(), TypeId::I64)],
+            has_snapshot: false,
+            generic_params: Vec::new(),
+            is_generic_template: false,
+            type_bindings: Default::default(),
+        },
+    );
+    let opt_unparam = registry.register(HirType::Enum {
+        name: "Option".to_string(),
+        variants: vec![
+            ("Some".to_string(), Some(vec![TypeId::ANY])),
+            ("None".to_string(), None),
+        ],
+        generic_params: vec!["T".to_string()],
+        is_generic_template: false,
+        type_bindings: std::collections::HashMap::from([("T".to_string(), TypeId::ANY)]),
+    });
+    let res_unparam = registry.register(HirType::Enum {
+        name: "Result".to_string(),
+        variants: vec![
+            ("Ok".to_string(), Some(vec![TypeId::ANY])),
+            ("Err".to_string(), Some(vec![TypeId::ANY])),
+        ],
+        generic_params: vec!["T".to_string(), "E".to_string()],
+        is_generic_template: false,
+        type_bindings: std::collections::HashMap::from([
+            ("T".to_string(), TypeId::ANY),
+            ("E".to_string(), TypeId::ANY),
+        ]),
+    });
+    let opt_i64 = registry.register(HirType::Enum {
+        name: "Option".to_string(),
+        variants: vec![
+            ("Some".to_string(), Some(vec![TypeId::I64])),
+            ("None".to_string(), None),
+        ],
+        generic_params: vec!["T".to_string()],
+        is_generic_template: false,
+        type_bindings: std::collections::HashMap::from([("T".to_string(), TypeId::I64)]),
+    });
+    let res_i64_text = registry.register(HirType::Enum {
+        name: "Result".to_string(),
+        variants: vec![
+            ("Ok".to_string(), Some(vec![TypeId::I64])),
+            ("Err".to_string(), Some(vec![TypeId::STRING])),
+        ],
+        generic_params: vec!["T".to_string(), "E".to_string()],
+        is_generic_template: false,
+        type_bindings: std::collections::HashMap::from([
+            ("T".to_string(), TypeId::I64),
+            ("E".to_string(), TypeId::STRING),
+        ]),
+    });
+    let res_memo_i64 = registry.register(HirType::Enum {
+        name: "Result".to_string(),
+        variants: vec![
+            ("Ok".to_string(), Some(vec![memo_ty])),
+            ("Err".to_string(), Some(vec![TypeId::I64])),
+        ],
+        generic_params: vec!["T".to_string(), "E".to_string()],
+        is_generic_template: false,
+        type_bindings: std::collections::HashMap::from([
+            ("T".to_string(), memo_ty),
+            ("E".to_string(), TypeId::I64),
+        ]),
+    });
+    let res_memo_text = registry.register(HirType::Enum {
+        name: "Result".to_string(),
+        variants: vec![
+            ("Ok".to_string(), Some(vec![memo_ty])),
+            ("Err".to_string(), Some(vec![TypeId::STRING])),
+        ],
+        generic_params: vec!["T".to_string(), "E".to_string()],
+        is_generic_template: false,
+        type_bindings: std::collections::HashMap::from([
+            ("T".to_string(), memo_ty),
+            ("E".to_string(), TypeId::STRING),
+        ]),
+    });
+
+    let mut type_value_kinds = std::collections::HashMap::new();
+    type_value_kinds.insert("Memo".to_string(), true);
+
+    let mut lowerer = MirLowerer::new().with_type_registry(&registry);
+    lowerer.type_value_kinds = type_value_kinds;
+
+    assert!(lowerer.is_unparameterized_builtin_wrapper(opt_unparam, "Option"));
+    assert!(lowerer.is_unparameterized_builtin_wrapper(res_unparam, "Result"));
+    assert!(!lowerer.is_unparameterized_builtin_wrapper(opt_i64, "Option"));
+    assert!(!lowerer.is_unparameterized_builtin_wrapper(res_i64_text, "Result"));
+    assert!(!lowerer.is_unparameterized_builtin_wrapper(res_memo_i64, "Result"));
+    assert!(!lowerer.is_unparameterized_builtin_wrapper(res_memo_text, "Result"));
+
+    let ok_proof = WrappedConfirmProof::PolymorphicResult {
+        payload: memo_ty,
+        requires_err_gated: false,
+    };
+    let text_err_proof = WrappedConfirmProof::PolymorphicResultErr { scalar_err: false };
+    let scalar_err_proof = WrappedConfirmProof::PolymorphicResultErr { scalar_err: true };
+
+    let merged_text = lowerer
+        .merge_wrapped_confirm_proof(ok_proof, text_err_proof)
+        .expect("Ok + Err(text) merges");
+    assert!(!lowerer.wrapped_proof_matches_slot(merged_text, res_memo_i64, true));
+    assert!(lowerer.wrapped_proof_matches_slot(merged_text, res_memo_text, true));
+    assert!(!lowerer.wrapped_proof_matches_slot(merged_text, res_i64_text, true));
+
+    let merged_scalar = lowerer
+        .merge_wrapped_confirm_proof(ok_proof, scalar_err_proof)
+        .expect("Ok + Err(i64) merges");
+    assert!(lowerer.wrapped_proof_matches_slot(merged_scalar, res_memo_i64, true));
+    assert!(lowerer.wrapped_proof_matches_slot(merged_scalar, res_memo_text, true));
+
+    for ctor_name in ["Some", "Option.Some", "Option::Some", "Option.some", "Option::some"] {
+        let expr = HirExpr {
+            kind: HirExprKind::Call {
+                func: Box::new(HirExpr {
+                    kind: HirExprKind::Global(ctor_name.to_string()),
+                    ty: TypeId::ANY,
+                }),
+                args: vec![HirExpr {
+                    kind: HirExprKind::Float(1.5),
+                    ty: TypeId::F64,
+                }],
+            },
+            ty: TypeId::ANY,
+        };
+        assert!(is_direct_float_some(&expr), "{ctor_name} must match is_direct_float_some");
+    }
+}
+
+#[test]
+fn wave7_coalesce_if_val_match_and_helper_shadowing_parity() {
+    let source = r#"
+fn pos_coalesce(c: bool, n: i64) -> i64:
+    val opt: Option<i64> = if c:
+        Some((1 << 62) + n)
+    else:
+        None
+    val qopt: i64? = if c:
+        Some((1 << 62) + n + 1)
+    else:
+        nil
+    (opt ?? 0) + (qopt ?? 0)
+
+fn pos_if_val_and_match(c: bool, n: i64) -> i64:
+    var opt: Option<i64> = if c:
+        Some((1 << 62) + n)
+    else:
+        None
+    var total: i64 = 0
+    if val v = opt:
+        opt = None
+        total = total + (v - (1 << 62))
+    match opt:
+        case Some(v):
+            total = total + v
+        case None:
+            total = total + 1
+    total
+
+fn neg_untyped_opt(n: i64) -> i64:
+    val opt = Some((1 << 62) + n)
+    (opt ?? 0) as i64
+"#;
+    let mir = lower(source, true);
+    let count_releases = |mir_mod: &crate::mir::MirModule, name: &str| {
+        mir_mod
+            .functions
+            .iter()
+            .find(|f| f.name == name)
+            .unwrap()
+            .blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .filter(|inst| matches!(inst, MirInst::Call { target, .. } if target.name() == "rt_option_release_local"))
+            .count()
+    };
+    assert!(count_releases(&mir, "pos_coalesce") >= 2);
+    assert!(count_releases(&mir, "pos_if_val_and_match") >= 2);
+    assert_eq!(count_releases(&mir, "neg_untyped_opt"), 0);
+
+    for helper_shadow in [
+        "fn rt_unwrap_or_self(v: any) -> any:\n    v\n",
+        "fn rt_enum_payload(v: any) -> any:\n    v\n",
+        "fn rt_enum_id(v: any) -> i64:\n    0\n",
+        "fn rt_value_as_bool(v: any) -> bool:\n    false\n",
+        "fn rt_value_as_u64(v: any) -> u64:\n    0u64\n",
+        "fn rt_option_float_bits(v: any) -> i64:\n    0\n",
+    ] {
+        let shadowed = format!("{helper_shadow}\n{source}");
+        let mir_shadowed = lower(&shadowed, true);
+        assert_eq!(
+            count_releases(&mir_shadowed, "pos_coalesce"),
+            0,
+            "shadowed helper must disable scalar_option_releases: {helper_shadow}"
+        );
+        assert_eq!(
+            count_releases(&mir_shadowed, "pos_if_val_and_match"),
+            0,
+            "shadowed helper must disable scalar_option_releases: {helper_shadow}"
+        );
+    }
+}
+
+#[test]
+fn wave8_wrapped_if_val_while_val_match_and_helper_shadowing() {
+    let source = r#"
+struct Inner:
+    v: i64
+
+struct Memo:
+    a: i64
+    b: i64
+    inner: Inner
+
+struct Holder:
+    m: Memo
+
+var G_MEMO: Memo = Memo(a: 1, b: 2, inner: Inner(v: 3))
+var STASH_MEMO: [Memo] = []
+var STASH_HOLDER: [Holder] = []
+
+fn make_memo(n: i64) -> Memo:
+    Memo(a: n, b: n + 1, inner: Inner(v: n + 2))
+
+fn take_memo(m: Memo) -> i64:
+    STASH_MEMO.push(m)
+    m.a
+
+fn pos_if_val_opt(c: bool, n: i64) -> i64:
+    var opt: Option<Memo> = if c:
+        Some(make_memo(n))
+    else:
+        None
+    var total: i64 = 0
+    if val m = opt:
+        total = total + m.a + m.b + m.inner.v
+    elif val Some(m2) = opt:
+        total = total + m2.a
+    total
+
+fn pos_while_val_opt(n: i64) -> i64:
+    var opt: Option<Memo> = Some(make_memo(n))
+    var total: i64 = 0
+    while val m = opt:
+        total = total + m.a + m.b + m.inner.v
+        if m.a > 0:
+            opt = Some(make_memo(m.a - 1))
+        else:
+            opt = None
+    total
+
+fn pos_match_opt_and_res(c: bool, n: i64) -> i64:
+    var opt: Option<Memo> = None
+    opt = Some(make_memo(n))
+    var total: i64 = 0
+    match opt:
+        case Some(m) if m.a > 0:
+            total = total + m.a + m.b
+        case Some(m):
+            total = total + m.a
+        case None:
+            total = total + 1
+    var res: Result<Memo, i64> = if c:
+        Ok(make_memo(n))
+    else:
+        Err(7)
+    res = if c:
+        Ok(make_memo(n + 1))
+    else:
+        Err(9)
+    total + match res:
+        case Ok(m): m.a + m.b + m.inner.v
+        case Err(e): e
+
+fn neg_if_val_returns_p(n: i64) -> Memo:
+    val opt: Option<Memo> = Some(make_memo(n))
+    if val p = opt:
+        return p
+    G_MEMO
+
+fn neg_if_val_stashes_array_p(n: i64) -> i64:
+    val opt: Option<Memo> = Some(make_memo(n))
+    if val p = opt:
+        STASH_MEMO.push(p)
+        return p.a
+    0
+
+fn neg_match_stashes_global_p(n: i64) -> i64:
+    val opt: Option<Memo> = Some(make_memo(n))
+    match opt:
+        case Some(p):
+            G_MEMO = p
+            p.a
+        case None:
+            0
+
+fn neg_match_stashes_struct_p(n: i64) -> i64:
+    val opt: Option<Memo> = Some(make_memo(n))
+    match opt:
+        case Some(p):
+            STASH_HOLDER.push(Holder(m: p))
+            p.a
+        case None:
+            0
+
+fn neg_if_val_captures_p(n: i64) -> i64:
+    val opt: Option<Memo> = Some(make_memo(n))
+    if val p = opt:
+        val f = \: p.a + p.b
+        return f()
+    0
+
+fn neg_match_aliases_p(n: i64) -> i64:
+    val opt: Option<Memo> = Some(make_memo(n))
+    match opt:
+        case Some(p):
+            val q = p
+            q.a + q.b
+        case None:
+            0
+
+fn neg_if_val_passes_p(n: i64) -> i64:
+    val opt: Option<Memo> = Some(make_memo(n))
+    if val p = opt:
+        return take_memo(p)
+    0
+
+fn neg_if_var_mutates_p(n: i64) -> i64:
+    val opt: Option<Memo> = Some(make_memo(n))
+    if var p = opt:
+        p = make_memo(n + 5)
+        return p.a
+    0
+
+fn neg_match_non_scalar_field_p(n: i64) -> i64:
+    val opt: Option<Memo> = Some(make_memo(n))
+    match opt:
+        case Some(p):
+            val inn = p.inner
+            inn.v
+        case None:
+            0
+
+fn neg_if_val_reassigns_outer_before_read(n: i64) -> i64:
+    var opt: Option<Memo> = Some(make_memo(n))
+    if val p = opt:
+        opt = None
+        return p.a
+    0
+"#;
+    let count_calls = |mir_mod: &crate::mir::MirModule, fn_name: &str, target_name: &str| {
+        mir_mod
+            .functions
+            .iter()
+            .find(|f| f.name == fn_name)
+            .unwrap()
+            .blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .filter(|inst| matches!(inst, MirInst::Call { target, .. } if target.name() == target_name))
+            .count()
+    };
+
+    for jit_lane in [true, false] {
+        let mir = lower(source, jit_lane);
+        for pos in ["pos_if_val_opt", "pos_while_val_opt", "pos_match_opt_and_res"] {
+            assert!(
+                count_calls(&mir, pos, "rt_enum_release_fresh") > 0,
+                "{pos} must emit rt_enum_release_fresh (jit_lane={jit_lane})"
+            );
+            assert!(
+                count_calls(&mir, pos, "rt_free") > 0,
+                "{pos} must emit rt_free (jit_lane={jit_lane})"
+            );
+        }
+        for neg in [
+            "neg_if_val_returns_p",
+            "neg_if_val_stashes_array_p",
+            "neg_match_stashes_global_p",
+            "neg_match_stashes_struct_p",
+            "neg_if_val_captures_p",
+            "neg_match_aliases_p",
+            "neg_if_val_passes_p",
+            "neg_if_var_mutates_p",
+            "neg_match_non_scalar_field_p",
+            "neg_if_val_reassigns_outer_before_read",
+        ] {
+            assert_eq!(
+                count_calls(&mir, neg, "rt_enum_release_fresh"),
+                0,
+                "{neg} must emit 0 rt_enum_release_fresh (jit_lane={jit_lane})"
+            );
+            assert_eq!(
+                count_calls(&mir, neg, "rt_free"),
+                0,
+                "{neg} must emit 0 rt_free (jit_lane={jit_lane})"
+            );
+        }
+    }
+
+    for helper_shadow in [
+        "fn rt_enum_id(v: any) -> i64:\n    0\n",
+        "fn rt_enum_payload(v: any) -> any:\n    v\n",
+        "fn rt_unwrap_or_self(v: any) -> any:\n    v\n",
+        "fn rt_enum_release_fresh(v: any) -> i64:\n    0\n",
+    ] {
+        let shadowed = format!("{helper_shadow}\n{source}");
+        for jit_lane in [true, false] {
+            let mir_shadowed = lower(&shadowed, jit_lane);
+            for pos in ["pos_if_val_opt", "pos_while_val_opt", "pos_match_opt_and_res"] {
+                assert_eq!(
+                    count_calls(&mir_shadowed, pos, "rt_enum_release_fresh"),
+                    0,
+                    "shadowed helper must disable wrapped release for {pos} (jit_lane={jit_lane}): {helper_shadow}"
+                );
+                assert_eq!(
+                    count_calls(&mir_shadowed, pos, "rt_free"),
+                    0,
+                    "shadowed helper must disable wrapped rt_free for {pos} (jit_lane={jit_lane}): {helper_shadow}"
+                );
+            }
+        }
+    }
+}

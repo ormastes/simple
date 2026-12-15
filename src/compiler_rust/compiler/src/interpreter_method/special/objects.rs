@@ -303,6 +303,8 @@ fn exec_static_method_candidates(
     for param in &method_def.params {
         if !local_env.contains_key(&param.name) {
             if let Some(default_expr) = &param.default {
+                crate::impl_duplicate_check::check_declared_integer_literal(param.ty.as_ref(), default_expr)
+                    .map_err(CompileError::semantic)?;
                 let default_val =
                     evaluate_expr(default_expr, &mut empty_env, functions, classes, enums, impl_methods)?;
                 local_env.insert(param.name.clone(), default_val);

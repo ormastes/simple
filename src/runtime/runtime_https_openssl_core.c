@@ -821,8 +821,8 @@ int64_t rt_tls_server_create(int64_t port, int64_t cert_path, int64_t key_path) 
 int64_t rt_tls_server_create_on(int64_t bind_host, int64_t port, int64_t cert_path, int64_t key_path) {
     (void)bind_host; (void)port; (void)cert_path; (void)key_path; return -1;
 }
-int64_t rt_tls_server_create_from_der(int64_t bind_host, int64_t port, int64_t cert_der, int64_t key_der) {
-    (void)bind_host; (void)port; (void)cert_der; (void)key_der; return -1;
+int64_t rt_tls_server_create_from_der(int64_t port, int64_t cert_der, int64_t key_der) {
+    (void)port; (void)cert_der; (void)key_der; return -1;
 }
 int64_t rt_tls_server_accept(int64_t server) {
     (void)server; return -1;

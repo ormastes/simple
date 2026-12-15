@@ -216,3 +216,25 @@ describe "strict-mem: explicit nil is not uninitialized (phase3 repro)":
             case _:
                 got_nil = false
         expect(got_nil).to_equal(true)
+
+    it "ON: a script main's replayed top-level var (a module global) still traps, then clears":
+        # stage2_spec_closure_module_global_write_lost_2026-12-15: the replay
+        # writes the global, so the marker must live on the global's slot.
+        val backend = InterpreterBackendImpl.new()
+        val ctx = make_ctx(backend, true)
+        val _ = ctx.env.enter_frame()
+        ctx.env.script_main_base = ctx.env.frame_base
+        var starts: Dict<text, i64> = {}
+        starts["x"] = Span.default().start
+        ctx.env.script_binding_starts = starts
+        val _ = backend.exec_stmt(uninit_let_stmt(), ctx)
+        expect(ctx.env.globals.has("x")).to_equal(true)
+        match backend.eval_expr(read_x_expr(), ctx):
+            case Err(err): expect(err.message).to_contain("strict-mem: read of uninitialized variable 'x'")
+            case Ok(_): expect("read did not trap").to_equal("trap")
+        val sp = Span.default()
+        val assign_stmt = HirStmt(kind: HirStmtKind.Assign(read_x_expr(), nil, HirExpr(kind: HirExprKind.IntLit(7, nil), type_: nil, span: sp)), span: sp)
+        val _ = backend.exec_stmt(assign_stmt, ctx)
+        match backend.eval_expr(read_x_expr(), ctx):
+            case Ok(Value.Int(v)): expect(v).to_equal(7)
+            case _: expect("no value after assignment").to_equal("7")

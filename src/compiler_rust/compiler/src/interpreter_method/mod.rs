@@ -178,6 +178,27 @@ pub(crate) fn text_cp_len(s: &Arc<String>) -> usize {
     }
 }
 
+/// Text `to_i64` / `to_i32` / `to_i16` / `to_i8`: the ONE conversion shared by
+/// the direct string arm (`string.rs`) and the nested-call dispatcher
+/// (`interpreter_helpers/method_dispatch.rs`), so a chained receiver
+/// (`"a".trim().to_i64()`) and a bound one (`t.to_i64()`) always agree.
+/// Trimmed integer parse; on failure a single character answers its
+/// codepoint (there is no runtime `char` value — `for ch in text` yields a
+/// one-character text, so `ch.to_i32()` in a char-code hash loop must be
+/// input-dependent), anything else 0. Never nil: the call is i64-typed.
+pub(crate) fn text_to_fixed_width_int(s: &str) -> i64 {
+    match s.trim().parse::<i64>() {
+        Ok(n) => n,
+        Err(_) => {
+            let mut chars = s.chars();
+            match (chars.next(), chars.next()) {
+                (Some(only), None) => only as i64,
+                _ => 0,
+            }
+        }
+    }
+}
+
 // Thread-local storage for pinned strings used by the "ptr" method on strings.
 // Strings are kept alive here so that raw pointers returned to SFFI/codegen remain valid.
 // Call `clear_pinned_strings()` between test runs or when the interpreter resets to reclaim memory.

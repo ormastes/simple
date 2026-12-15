@@ -1,0 +1,61 @@
+# @req REQ-SSPEC-APP
+# Killing the `simple test <spec>` client from outside (GNU timeout, systemd
+# stop, a wrapper's Ctrl-C) must not leave its child runner's spec group
+# running. The client runs each spec through `simple test --no-session-daemon`,
+# which runs the spec in its own process group; both spawns block inside the
+# runtime, so the signal was never forwarded and the spec (and its shell()
+# grandchildren) ran for the whole per-file budget after the client died.
+# Bug: doc/08_tracking/bug/db/test_runner_external_kill_orphans_child_runner_group_2026-12-15.sdn
+#
+# --timeout 900 exceeds the light-daemon cap, so the client always takes the
+# direct lane (run_one_direct) whatever daemon is alive on this host.
+use std.spec.*
+use std.io_runtime.{env_get_or, env_set, env_remove_process, getpid, shell, shell_bool, shell_output_trimmed}
+use std.nogc_sync_mut.io.process_ops.{process_spawn_async, process_kill}
+
+val FIXTURE = "test/fixtures/client_death_watch/sleeping_probe_spec.spl"
+
+# Alive and not a zombie (an unreaped corpse is not a running spec).
+fn pid_running(pid: i64) -> bool:
+    shell_bool("s=$(ps -o stat= -p {pid} 2>/dev/null); case \"$s\" in ''|Z*) exit 1;; esac; exit 0")
+
+fn wait_for_marker(marker: text, budget_secs: i64) -> i64:
+    var waited = 0
+    while waited < budget_secs:
+        val raw = shell_output_trimmed("cat '{marker}' 2>/dev/null", "")
+        if raw != "":
+            return raw.to_int() ?? 0
+        val _ = shell("sleep 1")
+        waited = waited + 1
+    0
+
+fn wait_gone(pid: i64, budget_secs: i64) -> bool:
+    var waited = 0
+    while waited < budget_secs:
+        if not pid_running(pid):
+            return true
+        val _ = shell("sleep 1")
+        waited = waited + 1
+    not pid_running(pid)
+
+describe "externally killed test client":
+    it "takes its child runner's spec group down with it":
+        val exe = env_get_or("SIMPLE_TEST_BINARY", "bin/simple")
+        val tmp = env_get_or("TMPDIR", "/tmp")
+        val marker = "{tmp}/client_death_watch_{getpid()}.pid"
+        val _ = shell("rm -f '{marker}'")
+        val _ = env_set("SIMPLE_ORPHAN_PROBE_MARKER", marker)
+        val client = process_spawn_async("sh", ["-c", "exec \"$0\" test --timeout 900 --no-db --no-cache \"$1\" >/dev/null 2>&1", exe, FIXTURE])
+        val _ = env_remove_process("SIMPLE_ORPHAN_PROBE_MARKER")
+        expect(client > 0).to_equal(true)
+        val sleeper = wait_for_marker(marker, 240)
+        expect(sleeper > 1).to_equal(true)
+        # External kill of the client only (SIGTERM + reap), as GNU timeout does.
+        val _ = process_kill(client)
+        val gone = wait_gone(sleeper, 20)
+        if not gone:
+            # Never leave the orphan behind: killing the sleeper lets the spec,
+            # and then its runner, finish on their own.
+            val _ = shell("kill -KILL {sleeper} 2>/dev/null")
+        val _ = shell("rm -f '{marker}'")
+        expect(gone).to_equal(true)

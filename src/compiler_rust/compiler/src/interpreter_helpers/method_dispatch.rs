@@ -320,8 +320,13 @@ pub(crate) fn call_method_on_value_with_args(
                     None => Value::Int(-1),
                 });
             }
-            "to_i64" => {
-                return Ok(s.trim().parse::<i64>().map(Value::Int).unwrap_or(Value::Nil));
+            "to_i64" | "to_i32" | "to_i16" | "to_i8" => {
+                // Same conversion as the direct string arm (interpreter_method/string.rs).
+                // This arm used to map a parse failure to nil (`"a".trim().to_i64()` -> nil
+                // while `t.to_i64()` -> 97) and had no to_i32/to_i16/to_i8 arm at all
+                // (METHOD_NOT_FOUND in nested call context).
+                // interp_chained_receiver_to_i64_returns_nil_2026-12-16.
+                return Ok(Value::Int(crate::interpreter::interpreter_method::text_to_fixed_width_int(s)));
             }
             "to_int" => {
                 return Ok(match s.trim().parse::<i64>() {
@@ -1552,6 +1557,32 @@ mod tests {
         assert_eq!(call(trimmed.clone(), "substring", &[Value::Int(-3)]), trimmed);
         // Byte offsets, matching `len`/`index_of` and native `rt_slice`.
         assert_eq!(call(Value::text("caféZ".to_string()), "substring", &[Value::Int(5)]), Value::text("Z".to_string()));
+    }
+
+    #[test]
+    fn nested_text_fixed_width_int_matches_direct_conversion() {
+        // interp_chained_receiver_to_i64_returns_nil_2026-12-16: the nested arm
+        // returned nil for to_i64 parse failures and had no to_i32 arm.
+        let mut env = Env::new();
+        let mut functions = HashMap::new();
+        let mut classes = HashMap::new();
+        let enums = HashMap::new();
+        let impl_methods = HashMap::new();
+        let mut call = |recv: Value, method: &str| {
+            call_method_on_value(recv, method, &[], &mut env, &mut functions, &mut classes, &enums, &impl_methods)
+                .expect("nested text int conversion should dispatch")
+        };
+        for method in ["to_i64", "to_i32", "to_i16", "to_i8"] {
+            for (input, want) in [("a", 97), (" 7", 7), ("42", 42), ("", 0), ("x", 120)] {
+                let got = call(Value::text(input.to_string()), method);
+                assert_eq!(got, Value::Int(want), "{method} on {input:?}");
+                assert_eq!(
+                    got,
+                    Value::Int(crate::interpreter::interpreter_method::text_to_fixed_width_int(input)),
+                    "{method} on {input:?} must match the direct arm"
+                );
+            }
+        }
     }
 
     /// todo row 934 item (a): `value.slice(1, 4).byte_at(2)` died with

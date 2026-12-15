@@ -1074,6 +1074,9 @@ impl InterpreterBackendImpl:
             case _: Err(BackendError.type_error("range bounds must be integers", Some(span)))
 
     fn eval_return(value: HirExpr?, ctx: EvalContext) -> Result<Value, BackendError>:
+        if val rv = value:
+            if val ret_ty = ctx.env.current_return_type():
+                self.validate_contextual_integer_slot(rv, ret_ty, ctx)?
         val v = if value.?: self.eval_expr(value.unwrap(), ctx)? else: Value.Nil
         Err(BackendError.control_flow("return", Some(v)))
 
@@ -1131,8 +1134,9 @@ impl InterpreterBackendImpl:
 
     fn eval_discarded_expr(expr: HirExpr, ctx: EvalContext) -> Result<Value, BackendError>:
         # A discarded push result cannot create a second holder. Keep ownership
-        # across consecutive pushes only for local arrays and simple arguments
-        # that cannot recursively mutate or rebind the receiver.
+        # across consecutive pushes only for local or module-global arrays
+        # (scope index -1, e.g. a script's top-level `var`) and simple
+        # arguments that cannot recursively mutate or rebind the receiver.
         match expr.kind:
             case HirExprKind.MethodCall(recv, name, args, resolution):
                 if ctx.strict_mem or (name != "push" and name != "append") or args.len() != 1:
@@ -1149,7 +1153,7 @@ impl InterpreterBackendImpl:
                 if target_name == "":
                     return self.eval_expr(expr, ctx)
                 val binding: ResolvedBinding = ctx.env.resolve_binding_peek(target_name)
-                if binding.scope_index < 0 or binding.value.is_none():
+                if binding.scope_index < -1 or binding.value.is_none():
                     return self.eval_expr(expr, ctx)
                 match binding.value.unwrap():
                     case Value.Array(items):
@@ -1884,7 +1888,7 @@ impl InterpreterBackendImpl:
             case _: recv.type_name()
         val um_args: [HirCallArg] = if um_pargs.len() > 0: um_pargs else: args
         val um_depth = self.copyout_begin(ctx)
-        if val found = self.call_method_by_key("{owner_type}::{method_name}", with_self, ctx):
+        if val found = self.call_method_by_key_with_hir_args("{owner_type}::{method_name}", um_args, true, 1, with_self, ctx):
             return self.copyout_finish(found, true, um_pin ?? receiver, um_args, um_depth, ctx, span)
         # A user enum with no own to_text / to_string prints its variant
         # (owner decision 2026-12-07), the interpolation text.
@@ -1913,6 +1917,7 @@ impl InterpreterBackendImpl:
                     return Ok(built)
                 if val imported_pair = self.imported_static_method(receiver, method_name, ctx):
                     val (method, owner) = imported_pair
+                    self.validate_call_args_contextual_integers(method, um_args, 0, ctx)?
                     val depth = self.copyout_begin(ctx)
                     val result = self.dispatch_hir_call(method, a, self.module_context(owner, ctx))
                     return self.copyout_finish(result, false, receiver, um_args, depth, ctx, span)

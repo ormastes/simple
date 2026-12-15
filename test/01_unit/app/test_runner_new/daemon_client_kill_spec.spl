@@ -1,0 +1,110 @@
+# @req REQ-SSPEC-APP
+# Killing a `simple test <spec>` client from outside must not leave the light
+# daemon running the spec it claimed for that client. The daemon outlives its
+# clients and is the parent of the worker runner, so the direct lane's
+# client-pid watch (client_death_watch.spl) never saw the client: the worker,
+# the spec and its shell() grandchildren ran to the full per-file budget.
+# Bug: doc/08_tracking/bug/db/test_daemon_light_lane_client_kill_orphans_claimed_spec_2026-12-16.sdn
+#
+# The lane is isolated: a private cwd under TMPDIR with src/bin/test symlinked
+# to this checkout, so `.build/test_daemon_light` (cwd-relative) belongs to this
+# spec alone and the daemon serving the outer run, if any, is never touched.
+# The first client starts the daemon, so the daemon's frozen environment (and
+# its digest) equals every client's spawned from here.
+use std.spec.*
+use std.io_runtime.{env_get_or, env_set, env_remove_process, getpid, shell, shell_bool, shell_output_trimmed}
+use std.nogc_sync_mut.io.process_ops.{process_spawn_async, process_kill}
+use app.test_daemon.light_protocol.{light_request_client_pid}
+use app.test_runner_new.daemon_backlog.{daemon_platform_bypass}
+use std.nogc_sync_mut.io.env_ops.{host_os}
+
+val FIXTURE = "test/fixtures/client_death_watch/sleeping_probe_spec.spl"
+val FOLLOW_UP = "test/fixtures/client_death_watch_daemon/quick_probe_spec.spl"
+
+# Runs `$0 test --no-db --no-cache $2` in lane dir $1 with every selector that
+# would bypass the daemon lane removed, output to $3. `exec` keeps the client's
+# pid equal to the spawned pid.
+val CLIENT_SCRIPT = "cd \"$1\" || exit 97; exec env -u SIMPLE_TEST_BINARY -u SIMPLE_BINARY -u SIMPLE_TEST_DAEMON_CHILD -u SIMPLE_TEST_CLIENT_PID -u SIMPLE_COVERAGE -u SIMPLE_REQUIRE_GPU \"$0\" test --no-db --no-cache \"$2\" >\"$3\" 2>&1"
+
+# Alive and not a zombie (an unreaped corpse is not a running spec).
+fn pid_running(pid: i64) -> bool:
+    if pid <= 1:
+        return false
+    shell_bool("s=$(ps -o stat= -p {pid} 2>/dev/null); case \"$s\" in ''|Z*) exit 1;; esac; exit 0")
+
+fn wait_for_marker(marker: text, budget_secs: i64) -> i64:
+    var waited = 0
+    while waited < budget_secs:
+        val raw = shell_output_trimmed("cat '{marker}' 2>/dev/null", "")
+        if raw != "":
+            return raw.to_int() ?? 0
+        val _ = shell("sleep 1")
+        waited = waited + 1
+    0
+
+fn wait_gone(pid: i64, budget_secs: i64) -> bool:
+    var waited = 0
+    while waited < budget_secs:
+        if not pid_running(pid):
+            return true
+        val _ = shell("sleep 1")
+        waited = waited + 1
+    not pid_running(pid)
+
+describe "light daemon client pid":
+    it "is the pid segment of a client request id":
+        expect(light_request_client_pid("1765850000000000-4242-0.req")).to_equal(4242)
+        expect(light_request_client_pid(".build/test_daemon_light/requests/17-31337-2.req")).to_equal(31337)
+        expect(light_request_client_pid("pool-a-123.req")).to_equal(0)
+        expect(light_request_client_pid("17-4242.req")).to_equal(0)
+        expect(light_request_client_pid("17-4242-0.req.inflight")).to_equal(0)
+
+describe "externally killed client on the light-daemon lane":
+    it "cancels the claimed spec and the daemon keeps serving":
+        if daemon_platform_bypass(host_os()):
+            pending("BLOCKED: light_daemon requires Linux /proc")
+            return
+        val repo = shell_output_trimmed("pwd", "")
+        var exe = env_get_or("SIMPLE_TEST_BINARY", "bin/simple")
+        if not exe.starts_with("/"):
+            exe = "{repo}/{exe}"
+        val tmp = env_get_or("TMPDIR", "/tmp")
+        val lane = "{tmp}/daemon_client_kill_{getpid()}"
+        val dl = "{lane}/.build/test_daemon_light"
+        val marker = "{lane}/sleeper.pid"
+        val _ = shell("rm -rf '{lane}'; mkdir -p '{lane}' && for d in src bin test; do ln -s '{repo}'/$d '{lane}'/$d; done")
+        val _ = env_set("SIMPLE_ORPHAN_PROBE_MARKER", marker)
+        val client = process_spawn_async("sh", ["-c", CLIENT_SCRIPT, exe, lane, FIXTURE, "{lane}/client1.out"])
+        expect(client > 0).to_equal(true)
+        val sleeper = wait_for_marker(marker, 240)
+        # Lane proof: the request is claimed by the daemon in this lane.
+        val claimed = shell_output_trimmed("ls '{dl}/requests' 2>/dev/null | grep -c '\\.req\\.inflight$'", "0")
+        val daemon_pid = (shell_output_trimmed("head -n 1 '{dl}/daemon.lock' 2>/dev/null", "")).to_int() ?? 0
+        # External kill of the client only (SIGTERM + reap), as GNU timeout does.
+        val _ = process_kill(client)
+        val gone = wait_gone(sleeper, 20)
+        if not gone:
+            # Never leave the orphan behind.
+            val _ = shell("kill -KILL {sleeper} 2>/dev/null")
+        val daemon_alive_after_kill = pid_running(daemon_pid)
+        # The same daemon must serve the next client.
+        val _ = shell("sh -c '{CLIENT_SCRIPT}' '{exe}' '{lane}' '{FOLLOW_UP}' '{lane}/client2.out'")
+        val follow_up_out = shell_output_trimmed("cat '{lane}/client2.out' 2>/dev/null", "")
+        val served_by = (shell_output_trimmed("head -n 1 '{dl}/daemon.lock' 2>/dev/null", "")).to_int() ?? 0
+        # A dead client's response would be read by no one: none is left behind.
+        val leftover_resp = shell_output_trimmed("ls '{dl}/responses' 2>/dev/null | wc -l", "x")
+        val _ = env_remove_process("SIMPLE_ORPHAN_PROBE_MARKER")
+        # Cleanup: stop the daemon, then kill it by pid as a fallback.
+        val _ = shell("mkdir -p '{dl}' && : > '{dl}/stop'; sleep 2")
+        if pid_running(daemon_pid):
+            val _ = shell("kill -KILL {daemon_pid} 2>/dev/null")
+        val _ = shell("rm -rf '{lane}'")
+        expect(sleeper > 1).to_equal(true)
+        expect(claimed).to_equal("1")
+        expect(gone).to_equal(true)
+        expect(daemon_alive_after_kill).to_equal(true)
+        expect(served_by).to_equal(daemon_pid)
+        expect(follow_up_out).to_contain("1 passed")
+        expect(follow_up_out.contains("running directly")).to_equal(false)
+        expect(follow_up_out.contains("bypassing")).to_equal(false)
+        expect(leftover_resp).to_equal("0")

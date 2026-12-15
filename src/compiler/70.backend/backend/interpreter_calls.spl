@@ -8,7 +8,8 @@
 
 use compiler.hir.hir.*
 use compiler.hir.hir_enum_discriminant_v1.{enum_semantic_checked_discriminant_v1}
-use compiler.hir.hir_types.{HirSymbol, HirModule, SymbolId, SymbolKind, HirTypeKind}
+use compiler.hir.hir_types.{HirSymbol, HirModule, HirType, HirTypeKind, SymbolId, SymbolKind}
+use compiler.hir.binding_annotation_provenance.{hir_local_annotation_state}
 use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
 use compiler.common.diagnostics.span.{Span}
 use compiler.backend.backend_types.*
@@ -27,6 +28,8 @@ use compiler.backend.env.{
     invoke_jit_dispatch
 }
 use compiler.backend.interpreter.{InterpreterBackendImpl, itrace, interp_trace_enabled}
+
+extern fn rt_heap_ref_wellformed<T>(value: T) -> bool
 use compiler.backend.spy_hir_interp_hook_v1.{
     spy_hir_record_fn_enter_v1, spy_hir_family_enabled_v1,
     spy_hir_pool_acquire_v1, spy_hir_pool_release_v1, spy_hir_check_pool_read_v1
@@ -158,8 +161,11 @@ fn interp_copyout_is_index(e: HirExpr) -> bool:
         case HirExprKind.Index(_, _): true
         case _: false
 
-fn interp_copyout_struct_receiver(name: text, value: Value) -> bool:
-    if name != "self" and name != "me":
+fn interp_copyout_struct_receiver(is_method: bool, name: text, value: Value) -> bool:
+    # A method binds its receiver as self/me. Param 0 of a free me fn is the
+    # receiver whatever its name (Ruling A, seed param_writes_back twin):
+    # backend_interp_free_me_receiver_not_named_self_2026-12-15.
+    if is_method and name != "self" and name != "me":
         return false
     match value:
         case Value.Struct(_, _): true
@@ -204,9 +210,7 @@ fn interp_fn_has_copyout_param(fn_: HirFunction) -> bool:
         if fn_.is_method:
             return true
         if fn_.params.len() > 0:
-            val first_name = fn_.params[0].name
-            if first_name == "self" or first_name == "me":
-                return true
+            return true
     for p in fn_.params:
         if interp_copyout_param_eligible(p):
             return true
@@ -825,6 +829,14 @@ impl InterpreterBackendImpl:
         None
 
     fn call_function(fn_value: Value, args: [Value], ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
+        self.call_function_with_hir_args(fn_value, [], false, args, ctx, span)
+
+    fn dispatch_hir_call_with_hir_args(fn_: HirFunction, hir_args: [HirCallArg], has_hir_args: bool, param_offset: i64, args: [Value], caller_ctx: EvalContext, callee_ctx: EvalContext) -> Result<Value, BackendError>:
+        if has_hir_args:
+            self.validate_call_args_contextual_integers(fn_, hir_args, param_offset, caller_ctx)?
+        self.dispatch_hir_call(fn_, args, callee_ctx)
+
+    fn call_function_with_hir_args(fn_value: Value, hir_args: [HirCallArg], has_hir_args: bool, args: [Value], ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
         val tracing = interp_trace_enabled()
         if tracing:
             itrace("[CF] call_function enter")
@@ -843,7 +855,7 @@ impl InterpreterBackendImpl:
                 if bcode != 0:
                     if val owner = f_t.owner:
                         if val target = self.linked_runtime_alias(f_t.name, owner, ctx):
-                            return self.dispatch_hir_call(target, args, self.module_context(owner, ctx))
+                            return self.dispatch_hir_call_with_hir_args(target, hir_args, has_hir_args, 0, args, ctx, self.module_context(owner, ctx))
                     if bcode == 17:
                         return self.call_spec_catch_panic(args, ctx, span)
                     if bcode <= 16:
@@ -870,21 +882,23 @@ impl InterpreterBackendImpl:
                     if f_owner_mod.name != ctx.module.name:
                         val f_owner_ctx = self.module_context(f_owner_mod, ctx)
                         if val f_owner_fn = self.resolve_function_by_name(f_t.name, f_owner_ctx):
-                            return self.dispatch_hir_call(f_owner_fn, args, f_owner_ctx)
+                            return self.dispatch_hir_call_with_hir_args(f_owner_fn, hir_args, has_hir_args, 0, args, ctx, f_owner_ctx)
                 val cf_target_hit = self.resolve_function_by_name(f_t.name, ctx)
                 if cf_target_hit.?:
-                    return self.dispatch_hir_call(cf_target_hit.unwrap(), args, ctx)
+                    return self.dispatch_hir_call_with_hir_args(cf_target_hit.unwrap(), hir_args, has_hir_args, 0, args, ctx, ctx)
                 # Imported function: run it in its defining module's context
                 # so its own locals, calls and types resolve there.
                 if val owner_ctx = self.provider_context_for(f_t.name, ctx):
                     if val owner_fn = self.resolve_function_by_name(f_t.name, owner_ctx):
-                        return self.dispatch_hir_call(owner_fn, args, owner_ctx)
+                        return self.dispatch_hir_call_with_hir_args(owner_fn, hir_args, has_hir_args, 0, args, ctx, owner_ctx)
                 Err(BackendError.runtime_error("function '{f_t.name}' not found", Some(span)))
 
             case Value.Closure(c):
                 if tracing:
                     itrace("[CF] Closure arm")
                 val c_t: ClosureValue = c
+                if has_hir_args:
+                    self.validate_param_args_contextual_integers(c_t.params, hir_args, 0, ctx)?
                 self.call_closure(c_t, args, ctx)
 
             case _:
@@ -967,6 +981,15 @@ impl InterpreterBackendImpl:
             val value = if i < n_args:
                 args[i]
             elif param.has_default:
+                val def_chk = if (not rt_heap_ref_wellformed(ctx.module) or not rt_heap_ref_wellformed(ctx.module.local_annotation_provenance) or hir_local_annotation_state(ctx.module, param.symbol) != 0):
+                    self.validate_contextual_integer_slot(param.default, param.type_, ctx)
+                else:
+                    Ok(())
+                if def_chk.is_err():
+                    ctx.env.spy_active_fn = prev_spy_fn
+                    ctx.env.leave_frame(frame_depth, caller_base)
+                    decrement_recursion_depth()
+                    return Err(def_chk.unwrap_err())
                 match self.eval_expr(param.default, ctx):
                     case Ok(dv): dv
                     case Err(e):
@@ -983,14 +1006,27 @@ impl InterpreterBackendImpl:
             # Env is name-keyed (iteration 21, target (a)); HirParam.name is
             # reliable while param.symbol is a corrupt looked-up handle.
             ctx.env.define(param.name, value)
+            val param_has_decl = (not rt_heap_ref_wellformed(ctx.module) or not rt_heap_ref_wellformed(ctx.module.local_annotation_provenance)) or hir_local_annotation_state(ctx.module, param.symbol) != 0
+            val tracked_param_ty: HirType? = if param_has_decl and rt_heap_ref_wellformed(param.type_): Some(param.type_) else: None
+            ctx.env.set_declared_type(param.name, tracked_param_ty)
             # HIR carries me on the function for implicit and explicit receivers.
             if i == 0 and i < n_args and fn_.is_mutable and not fn_.is_static:
-                copy_receiver = interp_copyout_struct_receiver(param.name, value)
+                copy_receiver = interp_copyout_struct_receiver(fn_.is_method, param.name, value)
                 if copy_receiver:
                     # A non-source binding scoped to this frame authorizes self stores.
                     ctx.env.define("<me:struct>", Value.Bool(true))
                     has_mut_param = true
             i = i + 1
+
+        # Validate implicit narrow return tail before body execution, and track active return type.
+        val tail_chk = self.validate_contextual_integer_tail(fn_.body, fn_.return_type, ctx)
+        if tail_chk.is_err():
+            ctx.env.spy_active_fn = prev_spy_fn
+            ctx.env.leave_frame(frame_depth, caller_base)
+            decrement_recursion_depth()
+            return Err(tail_chk.unwrap_err())
+        val active_ret_ty: HirType? = if rt_heap_ref_wellformed(fn_.return_type): Some(fn_.return_type) else: None
+        ctx.env.push_return_type(active_ret_ty)
 
         # Execute body directly in the parameter frame scope (no redundant second scope).
         # A `return` arrives as a ControlFlow error carrying its value on the env.
@@ -1001,10 +1037,13 @@ impl InterpreterBackendImpl:
                 if e.kind == BackendErrorKind.ControlFlow and e.message == "return":
                     result = e.ctl_value ?? Value.Nil
                 else:
+                    ctx.env.pop_return_type()
                     ctx.env.spy_active_fn = prev_spy_fn
                     ctx.env.leave_frame(frame_depth, caller_base)
                     decrement_recursion_depth()
                     return Err(e)
+
+        ctx.env.pop_return_type()
 
         if ctx.env.scope_depth() != frame_depth + 1:
             ctx.env.truncate_scopes(frame_depth + 1)
@@ -1178,23 +1217,26 @@ impl InterpreterBackendImpl:
         consumed
 
     fn call_function_by_id(method_id: SymbolId, args: [Value], ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
+        self.call_function_by_id_with_hir_args(method_id, [], false, 0, args, ctx, span)
+
+    fn call_function_by_id_with_hir_args(method_id: SymbolId, hir_args: [HirCallArg], has_hir_args: bool, param_offset: i64, args: [Value], ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
         """Look up function by symbol ID and call it."""
         val raw_id: i64 = method_id.id
         if ctx.has_fn_by_id:
             val hit_opt: HirFunction? = ctx.fn_by_id.get(raw_id)
             if hit_opt.is_some():
-                return self.dispatch_hir_call(hit_opt.unwrap(), args, ctx)
+                return self.dispatch_hir_call_with_hir_args(hit_opt.unwrap(), hir_args, has_hir_args, param_offset, args, ctx, ctx)
         val mod_hit: HirFunction? = ctx.module.functions.get(method_id)
         if mod_hit.is_some():
-            return self.dispatch_hir_call(mod_hit.unwrap(), args, ctx)
+            return self.dispatch_hir_call_with_hir_args(mod_hit.unwrap(), hir_args, has_hir_args, param_offset, args, ctx, ctx)
         if not ctx.has_fn_by_id:
             val hit_opt: HirFunction? = ctx.fn_by_id.get(raw_id)
             if hit_opt.is_some():
-                return self.dispatch_hir_call(hit_opt.unwrap(), args, ctx)
+                return self.dispatch_hir_call_with_hir_args(hit_opt.unwrap(), hir_args, has_hir_args, param_offset, args, ctx, ctx)
             val lazy_idx = self.ensure_module_index(ctx.module, ctx)
             val lazy_opt: HirFunction? = lazy_idx.fn_by_id.get(raw_id)
             if lazy_opt.is_some():
-                return self.dispatch_hir_call(lazy_opt.unwrap(), args, ctx)
+                return self.dispatch_hir_call_with_hir_args(lazy_opt.unwrap(), hir_args, has_hir_args, param_offset, args, ctx, ctx)
         # SymbolIds are per module: a method of an imported type carries the
         # caller module's id for it, never the provider's. Resolve it by its
         # `Type::method` name in the module that defines it instead.
@@ -1203,26 +1245,29 @@ impl InterpreterBackendImpl:
         if val sym = ctx.module.symbols.get_symbol_raw(raw_id):
             qname = sym.name
             defining = sym.defining_module ?? ""
-        if val found = self.call_method_by_key(interp_method_key(qname), args, ctx):
+        if val found = self.call_method_by_key_with_hir_args(interp_method_key(qname), hir_args, has_hir_args, param_offset, args, ctx):
             return found
         val shown = if qname != "": qname else: "<unnamed>"
         Err(BackendError.runtime_error("function '{shown}' not found by symbol ID {method_id.id} (defined in '{defining}') at {span.file}:{span.line}:{span.col}", Some(span)))
 
     fn call_method_by_key(key: text, args: [Value], ctx: EvalContext) -> Result<Value, BackendError>?:
+        self.call_method_by_key_with_hir_args(key, [], false, 0, args, ctx)
+
+    fn call_method_by_key_with_hir_args(key: text, hir_args: [HirCallArg], has_hir_args: bool, param_offset: i64, args: [Value], ctx: EvalContext) -> Result<Value, BackendError>?:
         """Call the `Type::method` function from the entry module or the
         imported module that defines it; None when no module has it."""
         if key == "":
             return None
         val own_opt: HirFunction? = ctx.method_by_key.get(key)
         if own_opt.is_some():
-            return Some(self.dispatch_hir_call(own_opt.unwrap(), args, ctx))
+            return Some(self.dispatch_hir_call_with_hir_args(own_opt.unwrap(), hir_args, has_hir_args, param_offset, args, ctx, ctx))
         if not ctx.has_method_index:
             val own_idx = self.ensure_module_index(ctx.module, ctx)
             val lazy_opt: HirFunction? = own_idx.method_by_key.get(key)
             if lazy_opt.is_some():
-                return Some(self.dispatch_hir_call(lazy_opt.unwrap(), args, ctx))
+                return Some(self.dispatch_hir_call_with_hir_args(lazy_opt.unwrap(), hir_args, has_hir_args, param_offset, args, ctx, ctx))
             if val fallback_own = interp_find_method(ctx.module, key):
-                return Some(self.dispatch_hir_call(fallback_own, args, ctx))
+                return Some(self.dispatch_hir_call_with_hir_args(fallback_own, hir_args, has_hir_args, param_offset, args, ctx, ctx))
         if not ctx.has_fn_owner:
             return None
         if ctx.has_provider_method_index:
@@ -1230,7 +1275,7 @@ impl InterpreterBackendImpl:
             if pfn_opt.is_some():
                 val pmod_opt: HirModule? = ctx.provider_method_owner.get(key)
                 if pmod_opt.is_some():
-                    return Some(self.dispatch_hir_call(pfn_opt.unwrap(), args, self.module_context(pmod_opt.unwrap(), ctx)))
+                    return Some(self.dispatch_hir_call_with_hir_args(pfn_opt.unwrap(), hir_args, has_hir_args, param_offset, args, ctx, self.module_context(pmod_opt.unwrap(), ctx)))
             return None
         var seen: Dict<text, bool> = {}
         for pm_ in ctx.fn_owner.values():
@@ -1240,9 +1285,9 @@ impl InterpreterBackendImpl:
                 val pm_idx = self.ensure_module_index(pm, ctx)
                 val pm_opt: HirFunction? = pm_idx.method_by_key.get(key)
                 if pm_opt.is_some():
-                    return Some(self.dispatch_hir_call(pm_opt.unwrap(), args, self.module_context(pm, ctx)))
+                    return Some(self.dispatch_hir_call_with_hir_args(pm_opt.unwrap(), hir_args, has_hir_args, param_offset, args, ctx, self.module_context(pm, ctx)))
                 if val owner_fn = interp_find_method(pm, key):
-                    return Some(self.dispatch_hir_call(owner_fn, args, self.module_context(pm, ctx)))
+                    return Some(self.dispatch_hir_call_with_hir_args(owner_fn, hir_args, has_hir_args, param_offset, args, ctx, self.module_context(pm, ctx)))
         None
 
     fn call_closure(closure: ClosureValue, args: [Value], caller_ctx: EvalContext) -> Result<Value, BackendError>:
@@ -1264,10 +1309,13 @@ impl InterpreterBackendImpl:
         while i < n_params:
             val param = closure.params[i]
             ctx.env.define(param.name, args[i])
+            val tracked_param_ty: HirType? = if rt_heap_ref_wellformed(param.type_): Some(param.type_) else: None
+            ctx.env.set_declared_type(param.name, tracked_param_ty)
             i = i + 1
 
         # Evaluate body. A `return` (or a `?` early exit) inside the body ends
         # the closure itself, not the function that called it.
+        ctx.env.push_return_type(None)
         var result: Value = Value.Nil
         match self.eval_expr(closure.body, ctx):
             case Ok(v): result = v
@@ -1275,9 +1323,11 @@ impl InterpreterBackendImpl:
                 if e.kind == BackendErrorKind.ControlFlow and e.message == "return":
                     result = e.ctl_value ?? Value.Nil
                 else:
+                    ctx.env.pop_return_type()
                     ctx.env.leave_frame(frame_depth, caller_base)
                     return Err(e)
 
+        ctx.env.pop_return_type()
         ctx.env.leave_frame(frame_depth, caller_base)
         Ok(result)
 

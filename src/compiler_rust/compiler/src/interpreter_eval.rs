@@ -34,7 +34,7 @@ use super::{
     BDD_BEFORE_EACH, BDD_CONTEXT_DEFS, BDD_COUNTS, BDD_INDENT, BDD_LAZY_VALUES, BDD_SHARED_EXAMPLES,
     BLANKET_IMPL_METHODS, CLASS_OVERLOADS, COMPOUND_UNIT_DIMENSIONS, CONST_NAMES, EXTERN_FUNCTIONS, FUNCTION_OVERLOADS,
     FUNCTION_MODULE_OWNER, tag_function_module_owner, FLATTEN_GLOBAL_OWNER_MARKER_PREFIX,
-    FLATTEN_IMPORT_BINDING_MARKER_PREFIX, FLATTEN_MODULE_NAMESPACE_MARKER_PREFIX, FLATTEN_MODULE_OWNER_ATTR_PREFIX, GLOBAL_ENUMS, GLOBAL_IMPL_METHODS,
+    FLATTEN_IMPORT_BINDING_MARKER_PREFIX, FLATTEN_MODULE_NAMESPACE_MARKER_PREFIX, FLATTEN_MODULE_OWNER_ATTR_PREFIX, FLATTEN_STATEMENT_OWNER_MARKER_PREFIX, GLOBAL_ENUMS, GLOBAL_IMPL_METHODS,
     MACRO_DEFINITION_ORDER, MIXINS, TRAIT_IMPLS, MODULE_GLOBALS, MODULE_GLOBAL_BINDINGS_BY_OWNER,
     MODULE_GLOBALS_BY_OWNER, MODULE_GLOBALS_INITIAL_BY_OWNER, SI_BASE_UNITS, UNIT_FAMILY_ARITHMETIC,
     UNIT_FAMILY_CONVERSIONS, UNIT_SUFFIX_TO_FAMILY, USER_MACROS, USER_SI_BASE_UNITS, USER_UNIT_SUFFIX_TO_FAMILY,
@@ -92,13 +92,15 @@ fn flattened_initializer_origin(
 /// * `entry_rebound`: names whose `env` slot currently holds the ENTRY's view.
 ///
 /// The entry view is applied when the entry's own import binding is recorded
-/// and before each top-level statement. Imported modules' top-level
-/// statements (docstrings included) are flattened into the same item list
-/// without provenance, so that second trigger can fire in the middle of a
-/// module's initializers; therefore, before every foreign initializer of
-/// owner `O`, each entry-rebound name is put back to `O`'s own view. Each
-/// initializer reads its own module's value and entry code reads the entry's.
-/// See doc/08_tracking/bug/db/imported_module_val_binds_other_tier_copy_2026-12-15.sdn.
+/// and before each entry-owned top-level statement. Imported modules'
+/// top-level statements are flattened into the same item list, each preceded
+/// by a statement-owner marker (`FLATTEN_STATEMENT_OWNER_MARKER_PREFIX`);
+/// before such a foreign statement of owner `O`, and before every foreign
+/// initializer of `O`, each entry-rebound name is put back to `O`'s own
+/// view. Each module's top-level code reads its own module's value and entry
+/// code reads the entry's.
+/// See doc/08_tracking/bug/db/imported_module_val_binds_other_tier_copy_2026-12-15.sdn
+/// and interpreter_entry_view_rebind_leaks_into_imported_toplevel_statement_2026-12-15.sdn.
 #[derive(Default)]
 struct FlattenedGlobalViews {
     foreign_written: Vec<String>,
@@ -170,6 +172,25 @@ fn is_flatten_marker_name(name: &str) -> bool {
     name.starts_with(FLATTEN_GLOBAL_OWNER_MARKER_PREFIX)
         || name.starts_with(FLATTEN_IMPORT_BINDING_MARKER_PREFIX)
         || name.starts_with(FLATTEN_MODULE_NAMESPACE_MARKER_PREFIX)
+        || name.starts_with(FLATTEN_STATEMENT_OWNER_MARKER_PREFIX)
+}
+
+/// Top-level statements (not declarations) that the flattener tags with a
+/// statement-owner marker when they come from an imported module.
+fn is_top_level_statement(item: &Node) -> bool {
+    matches!(
+        item,
+        Node::Assignment(_)
+            | Node::If(_)
+            | Node::For(_)
+            | Node::While(_)
+            | Node::Loop(_)
+            | Node::Match(_)
+            | Node::Context(_)
+            | Node::With(_)
+            | Node::Return(_)
+            | Node::Expression(_)
+    )
 }
 
 fn record_flattened_global(owner: Option<&Arc<str>>, name: String, value: Value) {
@@ -410,6 +431,8 @@ pub(crate) fn call_value_with_args(
                 if let Some(arg) = args.get(i) {
                     bound_args.insert(param.name.clone(), arg.clone());
                 } else if let Some(default_expr) = &param.default {
+                    crate::impl_duplicate_check::check_declared_integer_literal(param.ty.as_ref(), default_expr)
+                        .map_err(CompileError::semantic)?;
                     let val = evaluate_expr(default_expr, &mut local_env, functions, classes, enums, impl_methods)?;
                     bound_args.insert(param.name.clone(), val);
                 }
@@ -790,6 +813,8 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
     let mut macros: Macros = HashMap::new();
     let mut pending_flattened_global_owner: Option<Arc<str>> = None;
     let mut global_views = FlattenedGlobalViews::default();
+    // Owner of the next imported top-level statement (statement-owner marker).
+    let mut pending_statement_owner: Option<Arc<str>> = None;
     let mut units: Units = HashMap::new();
     let mut unit_families: UnitFamilies = HashMap::new();
     let mut traits: Traits = HashMap::new();
@@ -1037,22 +1062,25 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
         if let (true, Some(owner)) = (is_initializer, pending_flattened_global_owner.as_deref()) {
             global_views.apply_owner_view(&mut env, owner);
         }
+        // The marker sits right before its statement; only type declarations
+        // hoisted past the first top-level expression may come between them.
+        let statement_owner = if is_top_level_statement(item) {
+            pending_statement_owner.take()
+        } else {
+            if !is_type_decl(&item) {
+                pending_statement_owner = None;
+            }
+            None
+        };
+        if let Some(owner) = statement_owner.as_deref() {
+            global_views.apply_owner_view(&mut env, owner);
+        }
         if !global_views.foreign_written.is_empty() {
             let entry_code = match item {
                 Node::Let(_) | Node::Static(_) | Node::Const(_) => {
                     is_initializer && pending_flattened_global_owner.is_none()
                 }
-                Node::Assignment(_)
-                | Node::If(_)
-                | Node::For(_)
-                | Node::While(_)
-                | Node::Loop(_)
-                | Node::Match(_)
-                | Node::Context(_)
-                | Node::With(_)
-                | Node::Return(_)
-                | Node::Expression(_) => true,
-                _ => false,
+                _ => is_top_level_statement(item) && statement_owner.is_none(),
             };
             if entry_code {
                 global_views.apply_entry_view(&mut env);
@@ -1746,6 +1774,15 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                     }
                 }
             }
+            Node::Const(marker) if marker.name.starts_with(FLATTEN_STATEMENT_OWNER_MARKER_PREFIX) => {
+                let raw_owner = marker
+                    .name
+                    .strip_prefix(FLATTEN_STATEMENT_OWNER_MARKER_PREFIX)
+                    .unwrap_or_default();
+                pending_statement_owner = Some(Arc::from(
+                    normalize_path_key(Path::new(raw_owner)).to_string_lossy().as_ref(),
+                ));
+            }
             // HIR-lowering metadata only; the interpreter resolves namespaces itself.
             Node::Const(marker) if marker.name.starts_with(FLATTEN_MODULE_NAMESPACE_MARKER_PREFIX) => {}
             Node::Let(let_stmt) => {
@@ -1761,6 +1798,16 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                 // Both mutable (var) and immutable (val) need to be accessible
                 {
                     if let Some(name) = get_pattern_name(&let_stmt.pattern) {
+                        let declared = match (&let_stmt.ty, &let_stmt.pattern) {
+                            (Some(ty), _) => Some(ty),
+                            (None, simple_parser::ast::Pattern::Typed { ty, .. }) => Some(ty),
+                            _ => None,
+                        };
+                        super::record_global_declared_slot_type(
+                            pending_flattened_global_owner.as_deref(),
+                            &name,
+                            declared,
+                        );
                         if let Some(value) = env.get(&name) {
                             if pending_flattened_global_owner.is_some() {
                                 global_views.foreign_written.push(name.clone());
@@ -1800,6 +1847,11 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                     return val.as_int().map(|v| v as i32);
                 }
                 if let Some(value) = env.get(&static_stmt.name) {
+                    super::record_global_declared_slot_type(
+                        pending_flattened_global_owner.as_deref(),
+                        &static_stmt.name,
+                        static_stmt.ty.as_ref(),
+                    );
                     if pending_flattened_global_owner.is_some() {
                         global_views.foreign_written.push(static_stmt.name.clone());
                     }

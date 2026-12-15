@@ -1,0 +1,65 @@
+# Client-death watch for the direct test lane.
+#
+# `simple test <spec>` (the client) runs each spec through a child
+# `simple test --no-session-daemon` runner, which runs the spec in its own
+# process group. Both spawns happen inside a blocking runtime call, so when the
+# client is killed from outside (GNU timeout, systemd stop, a wrapper's Ctrl-C)
+# nothing forwards the signal: the runner is reparented to init and the spec
+# group keeps running for the whole per-file budget.
+#
+# Fix: the client publishes its pid in SIMPLE_TEST_CLIENT_PID around each
+# direct spawn. The runner takes (and removes) it before spawning the spec and
+# starts a small POSIX-sh watchdog. While the client lives the watchdog sleeps;
+# when the runner finishes it exits (and the runtime's spawn arm also sends it
+# SIGTERM when the runner dies). When the client is gone first, it SIGKILLs
+# every child group of the runner - the spec group, exactly what the runner's
+# own timeout kills - and then TERMs the runner. No locks: the only shared
+# state is an environment value read once by the child.
+#
+# `kill -KILL "-$k"`, never `kill -KILL -- "-$k"`: dash (Debian/Ubuntu /bin/sh)
+# rejects `--` ("Illegal number: -"), which silently degraded the group kill to
+# the spec process alone and left its shell() grandchildren running.
+# Windows has no `sh`/`kill -pgid`; the watch is not armed there.
+# Bug: doc/08_tracking/bug/db/test_runner_external_kill_orphans_child_runner_group_2026-12-15.sdn
+use std.io_runtime.{env_set, env_remove_process, getpid, host_os}
+use app.io.mod.{env_get}
+use app.io.process_ops.{process_spawn_async}
+
+pub val TEST_CLIENT_PID_ENV = "SIMPLE_TEST_CLIENT_PID"
+
+fn _watch_script() -> text:
+    "exec </dev/null >/dev/null 2>&1\n" +
+        "c=$1; r=$2\n" +
+        "while kill -0 \"$c\"; do\n" +
+        "  kill -0 \"$r\" || exit 0\n" +
+        "  sleep 1\n" +
+        "done\n" +
+        "for k in $(pgrep -P \"$r\"); do\n" +
+        "  [ \"$k\" = \"$$\" ] && continue\n" +
+        "  kill -KILL \"-$k\" || kill -KILL \"$k\"\n" +
+        "done\n" +
+        "kill -TERM \"$r\"\n" +
+        "exit 0\n"
+
+# Client side: publish this process as the owner of the runner about to be
+# spawned. Pair every call with client_death_watch_unpublish() right after the
+# spawn, so a later daemon start or unrelated child never inherits it.
+pub fn client_death_watch_publish():
+    val _ = env_set(TEST_CLIENT_PID_ENV, "{getpid()}")
+
+pub fn client_death_watch_unpublish():
+    val _ = env_remove_process(TEST_CLIENT_PID_ENV)
+
+# Runner side: take the published client pid (removing it so the spec and its
+# descendants never see it) and arm the watchdog. Nothing is armed when no
+# client published, on Windows, or when the spawn fails (the old unbound
+# behaviour; the runner's own timeout still bounds the spec).
+pub fn client_death_watch_arm():
+    val raw = env_get(TEST_CLIENT_PID_ENV) ?? ""
+    if raw == "":
+        return
+    val _ = env_remove_process(TEST_CLIENT_PID_ENV)
+    val client_pid = raw.to_int() ?? 0
+    if client_pid <= 1 or host_os() == "windows":
+        return
+    val _ = process_spawn_async("sh", ["-c", _watch_script(), "sh", "{client_pid}", "{getpid()}"])
