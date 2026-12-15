@@ -1,0 +1,53 @@
+# @req REQ-SSPEC-APP
+# _process_kill_group kills the process group a timed-out or failed
+# process_run_with_limits child recorded in its pgid file. Its cleanup script
+# ran `kill -TERM -- "-$1"`, which dash (Debian/Ubuntu /bin/sh) rejects with
+# "Illegal number: -", so nothing in the group was killed and the worker tree
+# was left running. Found while fixing
+# doc/08_tracking/bug/db/test_runner_external_kill_orphans_child_runner_group_2026-12-15.sdn
+use std.spec.*
+use std.io_runtime.{env_get_or, getpid, shell, shell_bool, shell_output_trimmed}
+use std.nogc_sync_mut.io.process_ops.{_process_kill_group}
+
+fn pid_running(pid: i64) -> bool:
+    shell_bool("s=$(ps -o stat= -p {pid} 2>/dev/null); case \"$s\" in ''|Z*) exit 1;; esac; exit 0")
+
+fn read_pid(path: text) -> i64:
+    var waited = 0
+    while waited < 50:
+        val raw = shell_output_trimmed("cat '{path}' 2>/dev/null", "")
+        if raw != "":
+            return raw.to_i64() ?? 0
+        val _ = shell("sleep 0.1")
+        waited = waited + 1
+    0
+
+fn wait_gone(pid: i64) -> bool:
+    var waited = 0
+    while waited < 30:
+        if not pid_running(pid):
+            return true
+        val _ = shell("sleep 0.1")
+        waited = waited + 1
+    not pid_running(pid)
+
+describe "_process_kill_group":
+    it "kills every member of the recorded group under the host /bin/sh":
+        val tmp = env_get_or("TMPDIR", "/tmp")
+        val base = "{tmp}/process_kill_group_{getpid()}"
+        val pgid_file = base + ".pgid"
+        val member_file = base + ".member"
+        val _ = shell("rm -f '{pgid_file}' '{member_file}'")
+        # setsid makes the leader's pid its own process-group id, exactly what
+        # the process_run_with_limits leader writes to its pgid file.
+        val _ = shell("setsid sh -c 'echo $$ > \"$0\"; sleep 120 & echo $! > \"$1\"; wait' '{pgid_file}' '{member_file}' >/dev/null 2>&1 &")
+        val leader = read_pid(pgid_file)
+        val member = read_pid(member_file)
+        expect(leader > 1).to_equal(true)
+        expect(member > 1).to_equal(true)
+        _process_kill_group(pgid_file)
+        val gone = wait_gone(member)
+        if not gone:
+            val _ = shell("kill -KILL {member} {leader} 2>/dev/null")
+        val _ = shell("rm -f '{pgid_file}' '{member_file}'")
+        expect(gone).to_equal(true)

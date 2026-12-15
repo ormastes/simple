@@ -10,6 +10,7 @@ use app.test_runner_new.spec_timeout.{SpecTimeoutSecs, spec_timeout_from_source}
 use app.test_runner_new.timeout_budget.{client_default_timeout_secs, resolve_timeout_secs, timeout_value_is_well_formed}
 use app.test_runner_new.daemon_backlog.{daemon_backlog_bypass, count_pending_requests, daemon_platform_bypass, daemon_await_response, DAEMON_WAIT_RESPONSE, DAEMON_WAIT_WITHDRAWN, DAEMON_WAIT_DAEMON_DIED, daemon_died_verdict_line, daemon_claim_marker_path, direct_poll_backoff_ms}
 use app.test_runner_new.no_examples_gate.{no_examples_is_silent_green, no_examples_exit_code}
+use app.test_runner_new.client_death_watch.{client_death_watch_publish, client_death_watch_unpublish}
 use app.test_runner.nogc_async_mut.test_runner_args.{parse_test_args, test_args_validation_error, resolve_parallel_execution_options}
 use app.test_runner.nogc_async_mut.test_runner_files.{partition_serial_test_files}
 use app.test_runner.nogc_async_mut.test_runner_async.{create_temp_files, cleanup_temp_files, get_cpu_count}
@@ -522,12 +523,15 @@ fn run_one_direct(binary: text, path: text, timeout_secs: i64, compiler: text = 
     if compiler != "":
         direct_args = direct_args.push("--compiler=" + compiler)
     direct_args = direct_args.push(path)
+    # The runner reads this to kill its spec group if this client is killed.
+    client_death_watch_publish()
     val (out, err, code) = process_run_bounded(
         binary,
         direct_args,
         outer_timeout_ms,
         TEST_OUTPUT_CAPTURE_BYTES
     )
+    client_death_watch_unpublish()
     val elapsed_ms = (time_now_unix_micros() - started_micros) / 1000
     if out != "":
         print out
@@ -601,7 +605,9 @@ fn run_multi_direct_parallel(binary: text, paths: [text], timeout_secs: i64,
                 direct_args = direct_args.push("--compiler=" + compiler)
             direct_args = direct_args.push(p)
             val (out_f, err_f) = create_temp_files(p, initialize: not sosix_test_owned_capture())
+            client_death_watch_publish()
             val pid = spawn_tracked_test_process(binary, direct_args, out_f, err_f, outer_timeout_ms)
+            client_death_watch_unpublish()
             if pid > 0:
                 active_pids.push(pid)
                 active_paths.push(p)
