@@ -117,8 +117,31 @@ before and 13.3 s after, but 4 of those 5 pairs were slower after (up to
   carries this fix. No bootstrap was run for this change.
 - The RSS of a top-level array loop on the no-free native runtime is unmeasured.
   Seed RSS says nothing about that runtime.
-- Under strict-mem (`SIMPLE_STRICT_MEM`), a replayed top-level `var x = nil` is
-  no longer marked uninitialized, because the replay writes the global and
-  returns before `mark_uninit`.
+- A top-level name declared twice still splits into a local and a global. The
+  module keeps one constant per name, so `script_binding_starts` holds only one
+  span start. Only the matching declaration is replayed to the global; the other
+  `var`/`val` of the same name becomes a main local.
 - `JitInterpreterBackend.process_module` (`jit_interpreter.spl`) builds its own
-  context and is not armed. It is not on the `simple run` path checked here.
+  context and is not armed. Filed as
+  `jit_interpreter_script_main_global_split_2026-12-16`.
+
+## Strict-mem follow-up (2026-12-16)
+
+The replay used to return before `mark_uninit`, so under `SIMPLE_STRICT_MEM` an
+initializer-less replayed binding read before its first write returned nil
+instead of trapping. It now marks the global slot (`mark_uninit_global`, key
+`-1:{name}`), which `is_uninit` and `clear_uninit` already resolve to.
+
+The new case in `interpreter_strict_mem_spec.spl` drives the armed replay
+directly:
+
+- without the mark it fails (`read did not trap`); with it the read traps and
+  the assignment clears the mark;
+- `mark_uninit makes is_uninit true` fails before and after this change. That
+  failure predates this work and is not caused by it.
+
+This cannot currently be reached from source. The frontend zero-initializes
+`var x: i64` and rejects an initializer-less `var` of a type with no safe zero,
+so the HIR uninit marker never reaches a top-level replay. Seed probes of
+`var x: i64` read before write returned `int:0` both before and after the
+bug-2 fix.
