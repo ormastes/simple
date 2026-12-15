@@ -98,6 +98,26 @@ pub fn image_is_jpeg_xl(data: text) -> bool:
 pub fn image_is_jpeg(data: text) -> bool:
     data.len() >= 2 and _byte_at(data, 0) == 255 and _byte_at(data, 1) == 216
 
+# reason: Checks raw byte buffer prefix for GIF87a/GIF89a header signature
+@allow(primitive_api)
+pub fn image_is_gif(data: text) -> bool:
+    if data.len() < 6:
+        return false
+    _byte_at(data, 0) == 71 and _byte_at(data, 1) == 73 and _byte_at(data, 2) == 70 and
+        _byte_at(data, 3) == 56 and (_byte_at(data, 4) == 55 or _byte_at(data, 4) == 57) and
+        _byte_at(data, 5) == 97
+
+pub fn gif_image_info(data: text) -> ImageInfo:
+    if not image_is_gif(data):
+        return image_info_unknown("not-gif")
+    if data.len() < 13:
+        return ImageInfo(format: "gif", width: 0, height: 0, supported: false, reason: "gif-truncated-header")
+    val width = _read_u16_le(data, 6)
+    val height = _read_u16_le(data, 8)
+    if width <= 0 or height <= 0:
+        return ImageInfo(format: "gif", width: width, height: height, supported: false, reason: "gif-invalid-dimensions")
+    ImageInfo(format: "gif", width: width, height: height, supported: true, reason: "gif-lsd-metadata")
+
 fn _tiff_entry_value(data: text, entry: i64, little: bool) -> i64:
     val typ = _read_u16(data, entry + 2, little)
     val count = _read_u32(data, entry + 4, little)
@@ -503,6 +523,18 @@ fn _jpeg_xl_color_profile_info_at(data: text, start: i64, length: i64) -> ImageC
         reason: info.reason
     )
 
+fn _jxl_container_pending(reason: text) -> ImageColorProfileInfo:
+    ImageColorProfileInfo(
+        format: "jpegxl",
+        has_profile: false,
+        profile_kind: "container-color-metadata-pending",
+        profile_length: 0,
+        profile_offset: 0,
+        requires_color_transform: false,
+        initializes_transform_now: false,
+        reason: reason
+    )
+
 fn _jpeg_xl_container_color_profile_info(data: text) -> ImageColorProfileInfo:
     var offset = 12
     var saw_file_type = false
@@ -525,30 +557,12 @@ fn _jpeg_xl_container_color_profile_info(data: text) -> ImageColorProfileInfo:
         if effective_box_size != 0:
             next_offset = offset + effective_box_size
         if next_offset > data.byte_len():
-            return ImageColorProfileInfo(
-                format: "jpegxl",
-                has_profile: false,
-                profile_kind: "container-color-metadata-pending",
-                profile_length: 0,
-                profile_offset: 0,
-                requires_color_transform: false,
-                initializes_transform_now: false,
-                reason: "jpegxl-truncated-box"
-            )
+            return _jxl_container_pending("jpegxl-truncated-box")
         if _jpeg_xl_box_type_at(data, box_type, 102, 116, 121, 112):
             saw_file_type = true
         if _jpeg_xl_box_type_at(data, box_type, 106, 120, 108, 99):
             if not saw_file_type:
-                return ImageColorProfileInfo(
-                    format: "jpegxl",
-                    has_profile: false,
-                    profile_kind: "container-color-metadata-pending",
-                    profile_length: 0,
-                    profile_offset: 0,
-                    requires_color_transform: false,
-                    initializes_transform_now: false,
-                    reason: "jpegxl-container-codestream-without-ftyp"
-                )
+                return _jxl_container_pending("jpegxl-container-codestream-without-ftyp")
             return _jpeg_xl_color_profile_info_at(data, payload_offset, next_offset - payload_offset)
         if _jpeg_xl_box_type_at(data, box_type, 106, 120, 108, 112):
             val partial_payload_length = next_offset - payload_offset
@@ -561,27 +575,9 @@ fn _jpeg_xl_container_color_profile_info(data: text) -> ImageColorProfileInfo:
             offset = next_offset
     if partial_codestream.len() > 0:
         if not saw_file_type:
-            return ImageColorProfileInfo(
-                format: "jpegxl",
-                has_profile: false,
-                profile_kind: "container-color-metadata-pending",
-                profile_length: 0,
-                profile_offset: 0,
-                requires_color_transform: false,
-                initializes_transform_now: false,
-                reason: "jpegxl-container-codestream-without-ftyp"
-            )
+            return _jxl_container_pending("jpegxl-container-codestream-without-ftyp")
         return _jpeg_xl_color_profile_info_at(partial_codestream, 0, partial_codestream.len())
-    ImageColorProfileInfo(
-        format: "jpegxl",
-        has_profile: false,
-        profile_kind: "container-color-metadata-pending",
-        profile_length: 0,
-        profile_offset: 0,
-        requires_color_transform: false,
-        initializes_transform_now: false,
-        reason: "jpegxl-container-color-metadata-pending"
-    )
+    _jxl_container_pending("jpegxl-container-color-metadata-pending")
 
 pub fn jpeg_xl_color_profile_info(data: text) -> ImageColorProfileInfo:
     if data.len() >= 2 and _byte_at(data, 0) == 255 and _byte_at(data, 1) == 10:
@@ -650,4 +646,6 @@ pub fn detect_image_info(data: text) -> ImageInfo:
         return tiff_image_info(data)
     if image_is_jpeg_xl(data):
         return jpeg_xl_image_info(data)
+    if image_is_gif(data):
+        return gif_image_info(data)
     image_info_unknown("unknown-signature")

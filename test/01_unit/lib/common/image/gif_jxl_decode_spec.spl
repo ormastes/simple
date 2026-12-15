@@ -1,0 +1,429 @@
+# @cover src/lib/common/image/gif_decode.spl 90%
+# @cover src/lib/common/image/jxl_decode.spl 90%
+# @cover src/lib/common/image/image_request.spl 90%
+# @cover src/lib/common/image/image_info.spl 85%
+# @cover src/lib/common/image/image_decode.spl 90%
+# @tag: image, gif, jxl, request
+#
+# Pure-Simple GIF87a/GIF89a, JPEG XL Modular, and ImageLeaseCache Unit Specs
+
+use std.spec.{describe, it, expect}
+use std.common.image.gif_decode.{
+    GifDisposalMethod, GifDecodedFrame, GifDecodedAnimation,
+    gif_signature_valid, decode_gif_animation_bounded, decode_gif_to_argb_bounded
+}
+use std.common.image.jxl_decode.{
+    JxlBitReader, JxlSizeHeader, JxlImageMetadata,
+    jxl_signature_valid, extract_jxl_codestream_bounded,
+    jxl_parse_size_header, jxl_parse_image_metadata,
+    decode_jxl_to_argb_bounded, encode_jxl_modular_rgba8_uncompressed,
+    wrap_jxl_isobmff
+}
+use std.common.image.image_info.{
+    image_is_gif, gif_image_info, detect_image_info
+}
+use std.common.image.image_decode.{
+    image_decoder_format, image_format_label, image_signature_valid,
+    decode_image_to_argb_bounded
+}
+use std.common.image.image_request.{
+    DecodedImage, ImageExecutionMode, ImagePlaybackPolicy, ImageAlphaAssociation,
+    ImageDecodeRequest, ImageDecodeReceipt, ImageFrameLease, ImageLeaseCache,
+    fnv1a_64_bytes, premultiply_argb_buffer
+}
+
+fn push_u16_le(buf: [u8], v: i64) -> [u8]:
+    var out = buf
+    out.push((v & 0xFF) as u8)
+    out.push(((v >> 8) & 0xFF) as u8)
+    out
+
+fn gif_lzw_uncompressed_subblocks(indices: [i64], min_code_size: i64) -> [u8]:
+    """Emit valid GIF LZW sub-blocks using clear codes between literals (zero table compression)."""
+    val clear_code = 1 << min_code_size
+    val eoi_code = clear_code + 1
+    val code_bits = min_code_size + 1
+    var raw: [u8] = []
+    var bitbuf: i64 = 0
+    var bitcnt: i64 = 0
+    # Clear code first
+    bitbuf = bitbuf | (clear_code << bitcnt)
+    bitcnt = bitcnt + code_bits
+    var i: i64 = 0
+    while i < indices.len():
+        # Emit literal and periodic clear to keep width fixed at code_bits
+        while bitcnt >= 8:
+            raw.push((bitbuf & 0xFF) as u8)
+            bitbuf = bitbuf >> 8
+            bitcnt = bitcnt - 8
+        bitbuf = bitbuf | (indices[i] << bitcnt)
+        bitcnt = bitcnt + code_bits
+        while bitcnt >= 8:
+            raw.push((bitbuf & 0xFF) as u8)
+            bitbuf = bitbuf >> 8
+            bitcnt = bitcnt - 8
+        if (i + 1) % 2 == 0:
+            bitbuf = bitbuf | (clear_code << bitcnt)
+            bitcnt = bitcnt + code_bits
+            while bitcnt >= 8:
+                raw.push((bitbuf & 0xFF) as u8)
+                bitbuf = bitbuf >> 8
+                bitcnt = bitcnt - 8
+        i = i + 1
+    bitbuf = bitbuf | (eoi_code << bitcnt)
+    bitcnt = bitcnt + code_bits
+    while bitcnt > 0:
+        raw.push((bitbuf & 0xFF) as u8)
+        bitbuf = bitbuf >> 8
+        bitcnt = bitcnt - 8
+    var out: [u8] = [min_code_size as u8]
+    var pos: i64 = 0
+    while pos < raw.len():
+        val rem = raw.len() - pos
+        val chunk = if rem > 250: 250 else: rem
+        out.push(chunk as u8)
+        var k: i64 = 0
+        while k < chunk:
+            out.push(raw[pos + k])
+            k = k + 1
+        pos = pos + chunk
+    out.push(0u8)
+    out
+
+fn gif_gce(disposal: i64, delay_cs: i64, trans_idx: i64) -> [u8]:
+    val has_t = if trans_idx >= 0: 1 else: 0
+    val packed = ((disposal & 0x07) << 2) | has_t
+    val ti = if trans_idx >= 0: trans_idx else: 0
+    var out: [u8] = [0x21u8, 0xF9u8, 4u8, packed as u8]
+    out = push_u16_le(out, delay_cs)
+    out.push(ti as u8)
+    out.push(0u8)
+    out
+
+fn gif_netscape_loop(loop_count: i64) -> [u8]:
+    var out: [u8] = [
+        0x21u8, 0xFFu8, 11u8,
+        78u8, 69u8, 84u8, 83u8, 67u8, 65u8, 80u8, 69u8, 50u8, 46u8, 48u8,
+        3u8, 1u8
+    ]
+    out = push_u16_le(out, loop_count)
+    out.push(0u8)
+    out
+
+fn gif_image_block(
+    left: i64, top: i64, w: i64, h: i64,
+    interlaced: bool, lct: [u8], indices: [i64]
+) -> [u8]:
+    var out: [u8] = [0x2Cu8]
+    out = push_u16_le(out, left)
+    out = push_u16_le(out, top)
+    out = push_u16_le(out, w)
+    out = push_u16_le(out, h)
+    var packed: i64 = if interlaced: 0x40 else: 0
+    if lct.len() > 0:
+        # 2-color LCT (exp = 0 -> 2 entries = 6 bytes) or 4-color (exp = 1 -> 12 bytes)
+        val exp = if lct.len() <= 6: 0 else: 1
+        packed = packed | 0x80 | exp
+    out.push(packed as u8)
+    for b in lct:
+        out.push(b)
+    for b in gif_lzw_uncompressed_subblocks(indices, 2):
+        out.push(b)
+    out
+
+describe "GIF87a / GIF89a decoder and info probe":
+    it "validates GIF87a/GIF89a signatures and parses LSD metadata":
+        val gif87 = "GIF87a".bytes()
+        val gif89 = "GIF89a".bytes()
+        expect(gif_signature_valid(gif87)).to_equal(true)
+        expect(gif_signature_valid(gif89)).to_equal(true)
+        expect(image_signature_valid("gif", gif89)).to_equal(true)
+        expect(gif_signature_valid("GIF99a".bytes())).to_equal(false)
+        expect(image_is_gif("GIF89a\x02\x00\x03\x00\x80\x00\x00")).to_equal(true)
+        val info = detect_image_info("GIF89a\x04\x00\x05\x00\x80\x00\x00")
+        expect(info.format).to_equal("gif")
+        expect(info.width).to_equal(4)
+        expect(info.height).to_equal(5)
+        expect(info.supported).to_equal(true)
+
+    it "decodes static 2x2 GIF87a with Global Color Table and enforces budgets":
+        var gif: [u8] = [
+            71u8, 73u8, 70u8, 56u8, 55u8, 97u8, # GIF87a
+            2u8, 0u8, 2u8, 0u8, 0x91u8, 0u8, 0u8, # 2x2, GCT=4 entries
+            255u8, 0u8, 0u8,     # 0: Red
+            0u8, 255u8, 0u8,     # 1: Green
+            0u8, 0u8, 255u8,     # 2: Blue
+            255u8, 255u8, 255u8  # 3: White
+        ]
+        for b in gif_image_block(0, 0, 2, 2, false, [], [0, 1, 2, 3]):
+            gif.push(b)
+        gif.push(0x3Bu8)
+
+        val img = decode_gif_to_argb_bounded(gif, 16).unwrap()
+        expect(img.width).to_equal(2i32)
+        expect(img.height).to_equal(2i32)
+        expect(img.pixels).to_equal([0xFFFF0000u32, 0xFF00FF00u32, 0xFF0000FFu32, 0xFFFFFFFFu32])
+
+        val disp = decode_image_to_argb_bounded("gif", gif, 16).unwrap()
+        expect(disp.pixels).to_equal(img.pixels)
+
+        # Upfront pixel budget refusal
+        expect(decode_gif_to_argb_bounded(gif, 3).is_err()).to_equal(true)
+
+    it "handles Netscape loop, GCE transparency, disposal methods, and LCT":
+        # 2x2 canvas, GCT: 0=Red, 1=Green, 2=Blue, 3=Black
+        var gif: [u8] = [
+            71u8, 73u8, 70u8, 56u8, 57u8, 97u8, # GIF89a
+            2u8, 0u8, 2u8, 0u8, 0x91u8, 0u8, 0u8,
+            255u8, 0u8, 0u8,
+            0u8, 255u8, 0u8,
+            0u8, 0u8, 255u8,
+            0u8, 0u8, 0u8
+        ]
+        for b in gif_netscape_loop(0): gif.push(b)
+        # Frame 0: full 2x2 Red, DoNotDispose (1), delay 50ms
+        for b in gif_gce(1, 5, -1): gif.push(b)
+        for b in gif_image_block(0, 0, 2, 2, false, [], [0, 0, 0, 0]): gif.push(b)
+        # Frame 1: 1x1 at (1,0) using LCT [Yellow, Cyan], transparent=0, RestoreBackground (2), delay 100ms
+        for b in gif_gce(2, 10, 1): gif.push(b)
+        val lct: [u8] = [255u8, 255u8, 0u8, 0u8, 255u8, 255u8]
+        for b in gif_image_block(1, 0, 1, 1, false, lct, [0]): gif.push(b)
+        # Frame 2: 2x2 with transparent index 3 at (0,0) and (1,0) -> (1,0) was cleared to 0x00000000 by RestoreBackground!
+        # Plus (0,1)=Blue, (1,1)=Green, RestorePrevious (3)
+        for b in gif_gce(3, 15, 3): gif.push(b)
+        for b in gif_image_block(0, 0, 2, 2, false, [], [3, 3, 2, 1]): gif.push(b)
+        # Frame 3: 1x1 at (0,0) = Green -> sees canvas restored to before Frame 2!
+        for b in gif_gce(1, 20, -1): gif.push(b)
+        for b in gif_image_block(0, 0, 1, 1, false, [], [1]): gif.push(b)
+        gif.push(0x3Bu8)
+
+        val anim = decode_gif_animation_bounded(gif, 16, 16).unwrap()
+        expect(anim.has_loop_extension).to_equal(true)
+        expect(anim.loop_count).to_equal(0i32)
+        expect(anim.frames.len()).to_equal(4)
+        expect(anim.frames[0].delay_ms).to_equal(50i32)
+        expect(anim.frames[1].pixels).to_equal([0xFFFF0000u32, 0xFFFFFF00u32, 0xFFFF0000u32, 0xFFFF0000u32])
+        # Frame 2 saw (1,0) cleared to transparent 0x00000000 by Frame 1's RestoreBackground
+        expect(anim.frames[2].pixels).to_equal([0xFFFF0000u32, 0x00000000u32, 0xFF0000FFu32, 0xFF00FF00u32])
+        # Frame 3 saw RestorePrevious rollback of Frame 2's (0,1)/(1,1) writes back to Red
+        expect(anim.frames[3].pixels).to_equal([0xFF00FF00u32, 0x00000000u32, 0xFFFF0000u32, 0xFFFF0000u32])
+
+        # Enforce max_frames bound
+        expect(decode_gif_animation_bounded(gif, 16, 2).is_err()).to_equal(true)
+        # Static poster decodes frame 0 of multi-frame GIF cleanly
+        val poster = decode_gif_to_argb_bounded(gif, 16).unwrap()
+        expect(poster.pixels).to_equal([0xFFFF0000u32, 0xFFFF0000u32, 0xFFFF0000u32, 0xFFFF0000u32])
+
+    it "de-interlaces 4-pass GIF frames and rejects corrupt LZW codes":
+        # 2x9 interlaced GIF so all 4 passes (0, 4, 2, 1) receive rows:
+        # pass0: y=0,8; pass1: y=4; pass2: y=2,6; pass3: y=1,3,5,7
+        # Row y gets color (y % 4) in GCT [Red, Green, Blue, White]
+        val row_order = [0, 8, 4, 2, 6, 1, 3, 5, 7]
+        var indices: [i64] = []
+        for y in row_order:
+            val c = y % 4
+            indices.push(c)
+            indices.push(c)
+        var gif: [u8] = [
+            71u8, 73u8, 70u8, 56u8, 55u8, 97u8,
+            2u8, 0u8, 9u8, 0u8, 0x91u8, 0u8, 0u8,
+            255u8, 0u8, 0u8,
+            0u8, 255u8, 0u8,
+            0u8, 0u8, 255u8,
+            255u8, 255u8, 255u8
+        ]
+        for b in gif_image_block(0, 0, 2, 9, true, [], indices):
+            gif.push(b)
+        gif.push(0x3Bu8)
+        val img = decode_gif_to_argb_bounded(gif, 64).unwrap()
+        expect(img.width).to_equal(2i32)
+        expect(img.height).to_equal(9i32)
+        expect(img.pixels[0]).to_equal(0xFFFF0000u32)  # y=0 -> 0 Red
+        expect(img.pixels[2]).to_equal(0xFF00FF00u32)  # y=1 -> 1 Green
+        expect(img.pixels[4]).to_equal(0xFF0000FFu32)  # y=2 -> 2 Blue
+        expect(img.pixels[6]).to_equal(0xFFFFFFFFu32)  # y=3 -> 3 White
+        expect(img.pixels[16]).to_equal(0xFFFF0000u32) # y=8 -> 0 Red
+
+        # Corrupt LZW code > next_code (min_code_size=2, first code=7 > next_code=6)
+        val bad_lzw: [u8] = [
+            71u8, 73u8, 70u8, 56u8, 55u8, 97u8,
+            1u8, 0u8, 1u8, 0u8, 0x80u8, 0u8, 0u8,
+            0u8, 0u8, 0u8, 255u8, 255u8, 255u8,
+            0x2Cu8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8, 0u8,
+            2u8, 1u8, 7u8, 0u8, 0x3Bu8
+        ]
+        expect(decode_gif_to_argb_bounded(bad_lzw, 16).is_err()).to_equal(true)
+
+describe "JPEG XL Modular 8-bit decoder and container":
+    it "validates naked & ISOBMFF signatures and extracts jxlc/jxlp boundedly":
+        expect(jxl_signature_valid([0xFFu8, 0x0Au8])).to_equal(true)
+        expect(image_decoder_format("image/jxl")).to_equal("jxl")
+        expect(image_format_label("jxl")).to_equal("JPEG XL")
+
+        val pixels: [u32] = [0x80112233u32, 0xFF445566u32, 0x40778899u32, 0xCCAABBCCu32]
+        val cs = encode_jxl_modular_rgba8_uncompressed(pixels, 2i32, 2i32, 1, 0, 1, false).unwrap()
+        val cont_jxlc = wrap_jxl_isobmff(cs, 0)
+        val cont_jxlp = wrap_jxl_isobmff(cs, 8)
+        expect(jxl_signature_valid(cont_jxlc)).to_equal(true)
+        expect(extract_jxl_codestream_bounded(cont_jxlc, 4096).unwrap()).to_equal(cs)
+        expect(extract_jxl_codestream_bounded(cont_jxlp, 4096).unwrap()).to_equal(cs)
+
+        # Truncated ISOBMFF box fails closed
+        val truncated = cont_jxlc.slice(0, cont_jxlc.len() - 3)
+        expect(extract_jxl_codestream_bounded(truncated, 4096).is_err()).to_equal(true)
+
+    it "round-trips Modular RGBA8 across predictors, YCoCg RCT, MA-split, and orientation 1..8":
+        val pixels: [u32] = [
+            0xFF102030u32, 0x80405060u32, 0xFF708090u32,
+            0x20A0B0C0u32, 0xFFD0E0F0u32, 0x00123456u32
+        ]
+        # Test Gradient predictor + YCoCg RCT (6) + MA-tree split inside jxlp container
+        val cs_ycocg = encode_jxl_modular_rgba8_uncompressed(pixels, 3i32, 2i32, 1, 6, 5, true).unwrap()
+        val wrapped = wrap_jxl_isobmff(cs_ycocg, 10)
+        val dec = decode_jxl_to_argb_bounded(wrapped, 64).unwrap()
+        expect(dec.width).to_equal(3i32)
+        expect(dec.height).to_equal(2i32)
+        expect(dec.pixels).to_equal(pixels)
+
+        # Verify SizeHeader & ImageMetadata parsers
+        val sz = jxl_parse_size_header(wrapped).unwrap()
+        val md = jxl_parse_image_metadata(wrapped).unwrap()
+        expect(sz.width).to_equal(3)
+        expect(sz.height).to_equal(2)
+        expect(md.bit_depth).to_equal(8)
+        expect(md.has_alpha).to_equal(true)
+        expect(md.xyb_encoded).to_equal(false)
+
+        # Orientation 6 (90 deg CW): 3x2 coded -> 2x3 output
+        val cs_rot = encode_jxl_modular_rgba8_uncompressed(pixels, 3i32, 2i32, 6, 0, 3, false).unwrap()
+        val rot = decode_image_to_argb_bounded("jxl", cs_rot, 64).unwrap()
+        expect(rot.width).to_equal(2i32)
+        expect(rot.height).to_equal(3i32)
+        # (sx=0, sy=1) -> (dx=0, dy=0) which is pixels[3]
+        expect(rot.pixels[0]).to_equal(pixels[3])
+        # (sx=0, sy=0) -> (dx=1, dy=0) which is pixels[0]
+        expect(rot.pixels[1]).to_equal(pixels[0])
+
+    it "rejects oversized JXL headers and emits typed VarDCT / ANS unsupported errors":
+        val pixels: [u32] = [0xFF010203u32, 0xFF040506u32, 0xFF070809u32, 0xFF0A0B0Cu32]
+        val cs = encode_jxl_modular_rgba8_uncompressed(pixels, 2i32, 2i32, 1, 0, 0, false).unwrap()
+        expect(decode_jxl_to_argb_bounded(cs, 3).is_err()).to_equal(true)
+
+        # Minimal codestream with all_default ImageMetadata + all_default FrameHeader (VarDCT)
+        # SizeHeader: small=1 (1), ysize_div8=0 (00000), ratio=1 (001) -> 8x8
+        # ImageMetadata: all_default=1 (1) -> 10 bits total so far: 0b0010000011 + FrameHeader all_default=1
+        val vardct_cs: [u8] = [0xFFu8, 0x0Au8, 0x41u8, 0x06u8]
+        expect(decode_jxl_to_argb_bounded(vardct_cs, 256).unwrap_err()).to_equal("jxl-profile-unsupported: vardct-pending")
+
+        # Modular header with use_prefix=0 (ANS entropy)
+        # Pack exact LSB-first bits: SizeHeader(small 8x8) + Meta(default) + FrameHeader(Modular) + TOC + Modular(ANS)
+        val pairs: [(i64, i64)] = [
+            (1, 1), (0, 5), (1, 3), # SizeHeader small 8x8
+            (1, 1),                 # ImageMetadata all_default=1 (xyb_encoded=true)
+            (0, 1), (0, 2), (1, 1), (0, 2), (0, 2), (1, 2), (0, 2), (0, 1), (0, 2), (1, 1), (0, 2), (1, 1), (0, 2),
+            (0, 1), # pad to byte (total 10 + 21 = 31 -> +1 bit = 32)
+            (0, 1), (0, 2), (0, 10), (0, 3), # TOC + pad to byte
+            (0, 1), (1, 1), (0, 2), (0, 1), (0, 1), (0, 2) # Modular: gt=0, wp=1, tr=0, lz77=0, prefix=0 (ANS)
+        ]
+        var ans_cs: [u8] = [0xFFu8, 0x0Au8]
+        var bcur: i64 = 0
+        var bcnt: i64 = 0
+        for p in pairs:
+            val v = p.0
+            val n = p.1
+            var bi: i64 = 0
+            while bi < n:
+                bcur = bcur | (((v >> bi) & 1) << bcnt)
+                bcnt = bcnt + 1
+                if bcnt == 8:
+                    ans_cs.push(bcur as u8)
+                    bcur = 0
+                    bcnt = 0
+                bi = bi + 1
+        expect(decode_jxl_to_argb_bounded(ans_cs, 256).unwrap_err()).to_equal("jxl-profile-unsupported: ans-entropy-pending")
+
+    it "decodes canonical Huffman prefix-coded Modular JXL codestream":
+        # 1x2 RGBA image (two pixels: 0xFF000000 and 0xFF010101)
+        # Prefix alphabet size=2 (sel=1 -> c1=2, 2 bits -> 0 => alpha=2), lengths=[1, 1] -> sym 0='0', sym 1='1'
+        # Pixels coded with predictor=Zero: sym 0 (val 0) for R,G,B of pixel 0, sym 1 (val -1? no! sym 1 = _unpack_signed(1) -> -1; wait: sym 2 = +1!)
+        # Actually with alpha=4 (sel=1, extra=2 -> 2+2=4): lengths=[2,2,2,2] -> 0=00, 1=01, 2=10 (+1), 3=11 (-2)
+        # Actually alpha=1 (single symbol=0!) -> max_bits=0, emits 0 for every channel -> 0xFF000000 if alpha offset=255 or 0x00000000!
+        # Let's use alpha=4 with lengths=[1, 3, 2, 3] -> canonical: len1=0 (sym0=0), len2=10 (sym2=+1), len3=110 (sym1=-1), len3=111 (sym3=-2)
+        # Pixel (0,0): R=0(0), G=2(sym2=+1 twice? no, 1x1 with MA offset=127, residual +1 -> 128!)
+        # Even simpler: 2x1 RGB (no alpha -> A=255), MA leaf offset=10, prefix alpha=4 lengths=[1,3,2,3]:
+        # codes MSB-first: sym0=0, sym2=10, sym1=110, sym3=111 -> pixel0=(10+0=10, 10+1=11, 10-1=9), pixel1=(10-2=8, 10+0=10, 10+1=11)
+        val p_pairs: [(i64, i64)] = [
+            (0, 1), (0, 2), (0, 9), (0, 3), (0, 2), (1, 9), # 2x1
+            (0, 1), (0, 1), (0, 1), (0, 2), (1, 1), (0, 2), (0, 1), # 8-bit, 0 extra ch, xyb=0
+            (1, 1), (0, 2), (0, 2), # color_encoding all_default=1, ext=0, pad=2 (26+12+2=40)
+            (0, 1), (0, 2), (1, 1), (0, 2), (0, 1), (0, 2), (1, 2), (0, 2), (0, 1), (0, 2), (1, 1), (0, 2), (1, 1), (0, 2), (0, 2), # FrameHeader (22+2=24)
+            (0, 1), (0, 2), (0, 10), (0, 3), # TOC (13+3=16)
+            (0, 1), (1, 1), (0, 2), (0, 1), (1, 1), (1, 1), # Modular: gt=0, wp=1, tr=0, lz77=0, prefix=1, coded_prefix=1
+            (1, 2), (2, 2), # alpha = 2 + 2 = 4
+            (1, 4), (3, 4), (2, 4), (3, 4), # lengths = [1, 3, 2, 3]
+            (0, 1), (0, 3), (20, 9), (0, 4), # MA leaf: pred=Zero(0), offset=_pack_signed(10)=20, ctx=0
+            # Ch 0 (R): x=0 -> sym0 (0), x=1 -> sym3 (-2) => R=(10, 8)
+            (0, 1), (1, 1), (1, 1), (1, 1),
+            # Ch 1 (G): x=0 -> sym2 (+1 => 11) (code 10 MSB), x=1 -> sym0 (0 => 10) => G=(11, 10)
+            (1, 1), (0, 1), (0, 1),
+            # Ch 2 (B): x=0 -> sym1 (-1 => 9) (code 110 MSB), x=1 -> sym2 (+1 => 11) (code 10 MSB) => B=(9, 11)
+            (1, 1), (1, 1), (0, 1), (1, 1), (0, 1)
+        ]
+        var p_cs: [u8] = [0xFFu8, 0x0Au8]
+        var pc: i64 = 0
+        var pn: i64 = 0
+        for p in p_pairs:
+            val v = p.0
+            val n = p.1
+            var bi: i64 = 0
+            while bi < n:
+                pc = pc | (((v >> bi) & 1) << pn)
+                pn = pn + 1
+                if pn == 8:
+                    p_cs.push(pc as u8)
+                    pc = 0
+                    pn = 0
+                bi = bi + 1
+        if pn > 0:
+            p_cs.push(pc as u8)
+        val dec_p = decode_jxl_to_argb_bounded(p_cs, 16).unwrap()
+        expect(dec_p.width).to_equal(2i32)
+        expect(dec_p.height).to_equal(1i32)
+        expect(dec_p.pixels).to_equal([0xFF0A0B09u32, 0xFF080A0Bu32])
+
+describe "ImageDecodeRequest, premultiplication, and ImageLeaseCache":
+    it "premultiplies straight ARGB pixels accurately":
+        val straight: [u32] = [0xFF102030u32, 0x00AABBCCu32, 0x80FF0080u32]
+        val premul = premultiply_argb_buffer(straight)
+        expect(premul[0]).to_equal(0xFF102030u32)
+        expect(premul[1]).to_equal(0x00000000u32)
+        # r=255, a=128 -> (255*128+127)/255 = 128; b=128, a=128 -> (128*128+127)/255 = 64
+        expect(premul[2]).to_equal(0x80800040u32)
+
+    it "keys ImageLeaseCache cleanly and enforces bounded LRU + theme_gen retention":
+        val b1 = [1u8, 2u8, 3u8]
+        val b2 = [4u8, 5u8, 6u8]
+        val b3 = [7u8, 8u8, 9u8]
+        val req1 = ImageDecodeRequest.make(b1, "gif", 2i32, 2i32, 0i32, ImageExecutionMode.PureSimpleScalar, ImagePlaybackPolicy.AnimateVisible, ImageAlphaAssociation.Straight, 1, 100, 16)
+        val req2 = ImageDecodeRequest.make(b2, "jxl", 2i32, 2i32, 0i32, ImageExecutionMode.PureSimpleScalar, ImagePlaybackPolicy.StaticPoster, ImageAlphaAssociation.Premultiplied, 1, 100, 1)
+        val req3 = ImageDecodeRequest.make(b3, "png", 2i32, 2i32, 0i32, ImageExecutionMode.PureSimpleSimd, ImagePlaybackPolicy.StaticPoster, ImageAlphaAssociation.Straight, 2, 100, 1)
+
+        var cache = ImageLeaseCache.new(2, 100)
+        val img = DecodedImage(pixels: [1u32, 2u32, 3u32, 4u32], width: 2i32, height: 2i32)
+        val _ = cache.put(req1, img, 50i32).unwrap()
+        val _ = cache.put(req2, img, 0i32).unwrap()
+        expect(cache.len()).to_equal(2)
+        expect(cache.current_pixels()).to_equal(8)
+
+        # Touch req1 so req2 becomes LRU
+        expect(cache.get(req1).is_some()).to_equal(true)
+        val _ = cache.put(req3, img, 0i32).unwrap()
+        expect(cache.len()).to_equal(2)
+        expect(cache.get(req2).is_none()).to_equal(true)
+        expect(cache.get(req1).is_some()).to_equal(true)
+        expect(cache.get(req3).is_some()).to_equal(true)
+
+        # Theme generation eviction drops theme_gen 1
+        cache.retain_theme_gen(2)
+        expect(cache.len()).to_equal(1)
+        expect(cache.get(req3).is_some()).to_equal(true)
