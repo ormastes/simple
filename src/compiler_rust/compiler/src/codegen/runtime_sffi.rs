@@ -84,6 +84,7 @@ pub fn tier_of(name: &str) -> RuntimeFuncTier {
         || name.starts_with("rt_current_dir")
         || name.starts_with("rt_set_current_dir")
         || name.starts_with("rt_process_")
+        || name == "rt_proc_start_time"
         || name.starts_with("rt_linux_group_")
         || name.starts_with("rt_exec")
         || name.starts_with("rt_write_file")
@@ -362,6 +363,18 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_spin_loop_hint", &[], &[]),
     RuntimeFuncSpec::new("rt_phase_cell_wait_u32_v1", &[I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_phase_cell_wake_v1", &[I64, I64], &[I64]),
+    // Mutex and RwLock handle families (C runtime_native.c == Rust sync/sync_rwlock == Pure Simple)
+    RuntimeFuncSpec::new("rt_mutex_new", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_mutex_lock", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_mutex_try_lock", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_mutex_unlock", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_rwlock_new", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_rwlock_read", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_rwlock_try_read", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_rwlock_write", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_rwlock_try_write", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_rwlock_set", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_rwlock_free", &[I64], &[]),
     // =========================================================================
     // Signature verification and generation
     // =========================================================================
@@ -1889,8 +1902,18 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     ),
     // rt_process_exists(pid) -> bool
     RuntimeFuncSpec::new("rt_process_exists", &[I64], &[I8]),
+    // Session-owned process tree family (src/runtime/runtime_process_tree.c)
+    RuntimeFuncSpec::new("rt_process_tree_support", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_process_spawn_session", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_process_session_wait", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_process_session_is_running", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_process_kill_session", &[I64, I32], &[I64]),
+    RuntimeFuncSpec::new("rt_process_kill_tree", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_proc_start_time", &[I64], &[I64]),
     // rt_getpid() -> process id
     RuntimeFuncSpec::new("rt_getpid", &[], &[I64]),
+    // rt_system_cpu_count() -> host logical CPU count (>= 1)
+    RuntimeFuncSpec::new("rt_system_cpu_count", &[], &[I64]),
     // =========================================================================
     // CLI SFFI functions (for Simple-based CLI)
     // =========================================================================
@@ -3984,5 +4007,54 @@ mod tests {
         let ed = spec_for("rt_ed25519_verify_checked").expect("ed25519 verify checked spec");
         assert_eq!(ed.params, [I64, I64, I64]);
         assert_eq!(ed.returns, [I64]);
+    }
+
+    #[test]
+    fn session_process_tree_and_cpu_count_abis_are_registered_exactly() {
+        let cases: &[(&str, &[types::Type], &[types::Type])] = &[
+            ("rt_process_tree_support", &[], &[I64]),
+            ("rt_process_spawn_session", &[I64, I64, I64], &[I64]),
+            ("rt_process_session_wait", &[I64, I64], &[I64]),
+            ("rt_process_session_is_running", &[I64], &[I64]),
+            ("rt_process_kill_session", &[I64, I32], &[I64]),
+            ("rt_process_kill_tree", &[I64], &[I64]),
+            ("rt_proc_start_time", &[I64], &[I64]),
+            ("rt_system_cpu_count", &[], &[I64]),
+        ];
+        for &(name, params, returns) in cases {
+            assert!(simple_common::RUNTIME_SYMBOL_NAMES.contains(&name), "{name}");
+            let mut entries = RUNTIME_FUNCS.iter().filter(|spec| spec.name == name);
+            let spec = entries.next().unwrap_or_else(|| panic!("missing {name}"));
+            assert!(entries.next().is_none(), "duplicate {name}");
+            assert_eq!(spec.params, params, "{name}");
+            assert_eq!(spec.returns, returns, "{name}");
+            assert_eq!(spec.tier(), RuntimeFuncTier::Sys, "{name}");
+        }
+    }
+
+    #[test]
+    fn mutex_and_rwlock_handle_abis_are_registered_exactly() {
+        let cases: &[(&str, &[types::Type], &[types::Type])] = &[
+            ("rt_mutex_new", &[I64], &[I64]),
+            ("rt_mutex_lock", &[I64], &[I64]),
+            ("rt_mutex_try_lock", &[I64], &[I64]),
+            ("rt_mutex_unlock", &[I64, I64], &[I64]),
+            ("rt_rwlock_new", &[I64], &[I64]),
+            ("rt_rwlock_read", &[I64], &[I64]),
+            ("rt_rwlock_try_read", &[I64], &[I64]),
+            ("rt_rwlock_write", &[I64], &[I64]),
+            ("rt_rwlock_try_write", &[I64], &[I64]),
+            ("rt_rwlock_set", &[I64, I64], &[I64]),
+            ("rt_rwlock_free", &[I64], &[]),
+        ];
+        for &(name, params, returns) in cases {
+            assert!(simple_common::RUNTIME_SYMBOL_NAMES.contains(&name), "{name}");
+            let mut entries = RUNTIME_FUNCS.iter().filter(|spec| spec.name == name);
+            let spec = entries.next().unwrap_or_else(|| panic!("missing {name}"));
+            assert!(entries.next().is_none(), "duplicate {name}");
+            assert_eq!(spec.params, params, "{name}");
+            assert_eq!(spec.returns, returns, "{name}");
+            assert_eq!(spec.tier(), RuntimeFuncTier::Core, "{name}");
+        }
     }
 }
