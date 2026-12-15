@@ -25,13 +25,18 @@ unbound extern function: rt_dict_contains (no runtime binding) at :12:8
 ```
 
 so they never reach an example. Once that extern is bound, the examples
+themselves will run on top of a ~5.8 GB base, likely crossing 6 GB.
 
-Same class, 2026-12-15: `test/01_unit/compiler/50.mir/struct_param_mut_sibling_entry_copy_spec.spl`
-(imports frontend + HIR + MIR lowering) run with `stage2_relctl_7a44eb2 run` under
+Same class, 2026-12-15: the first version of
+`test/01_unit/compiler/50.mir/struct_param_mut_sibling_entry_copy_spec.spl`
+(imported frontend + HIR + MIR lowering) run with `stage2_relctl_7a44eb2 run` under
 `systemd-run --user --scope -p MemoryMax=6G` was OOM-killed in `phase=hir` after
 ~10 min (3.7 GB at 123/580 modules; kernel memory-cgroup OOM on the scope, PID
-2331601, peak not recorded) -- the class already crosses the cap.
-themselves will run on top of a ~5.8 GB base, likely crossing 6 GB.
+2331601, peak not recorded) -- the class already crosses the cap. That spec
+was rewritten as a subprocess `native-build` probe importing only `std.spec`
+and `std.io_runtime`: 60 s, 1.04 GB max RSS on the same binary. The same
+rewrite (shell out to `SIMPLE_BIN native-build` instead of importing the
+compiler closure) is the cheapest route for the two specs above.
 
 ## Why it matters
 

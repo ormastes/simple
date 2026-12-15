@@ -1,9 +1,9 @@
 # site_j_mut_sibling_drops_struct_entry_copy_2026-12-15 — plain struct param aliases the caller beside a `mut` sibling
 
 **Severity:** P1 (silent value-semantics hole, native/self-hosted lane)
-**Status:** open (reproduced; not fixed in this lane)
+**Status:** fixed on `work/audit-followups-20261215` (see "Fix" below)
 **Found by:** Fable perf/mem audit follow-up, 2026-12-15
-**Spec:** `test/01_unit/compiler/50.mir/struct_param_mut_sibling_entry_copy_spec.spl` (expected red; UNEXECUTED -- its Stage 2 `run` was OOM-killed at the 6 GB cap in `phase=hir` after ~10 min, see interpreter_copyout_specs_near_6gb_2026-12-15)
+**Spec:** `test/01_unit/compiler/50.mir/struct_param_mut_sibling_entry_copy_spec.spl` (native-build probe; run with `SIMPLE_BIN=<abs stage2> <stage2> run <spec>`, ~1 min, ~1 GB)
 **Introduced:** `09760f3f95f` (2026-12-02, "perf(mir): free returned structs ... (port #13447)")
 
 ## Defect
@@ -85,7 +85,7 @@ by value and either stores it somewhere that outlives the call or receives an
 aliased argument. #17459 (16 class methods `fn` -> `me`) and the unlanded
 free-`me` lane widen the set.
 
-## Fix direction (not applied in this lane)
+## Fix direction (as filed; applied, see "Fix")
 
 Restore the pre-`09760f3f95f` meaning: drop `fn_has_mut_param` from the
 early-return line and gate the leaf elision on it instead:
@@ -136,3 +136,30 @@ method that escapes into `self` stays aliased to the caller's variable. This
 is the exposure #17459 (16 class methods `fn` -> `me`) widens. (Its control is
 the free-function `stash_no_mut` above; a `fn` twin of `keep` cannot store
 into `self`.)
+
+## Root cause of the inversion
+
+`09760f3f95f` is a returned-struct-free port (#13447) with an empty commit
+body. It moved the inline site-J condition into
+`site_j_keeps_struct_entry_copy_v1` so the new rsf proofs could share it. The
+old inline form bound directly when
+`is_me_receiver or is_mut_param or is_class_param or is_short_param or is_read_only_leaf`,
+with `is_read_only_leaf` already requiring `not fn_has_mut_param`. The helper
+put `fn_has_mut_param` on the early-return line instead, which turns "a mut
+sibling disables the elision" into "a mut sibling disables the copy". Nothing
+in the commit, its bug-doc delta (`native_struct_arg_per_call_leak_2026-12-01.md`)
+or its spec measured `me`/mut functions; the comment above `fn_has_mut_param`
+in `function_lowering.spl` still states the old meaning. It is an extraction
+slip, not a perf trade-off, so no measured win depends on it.
+
+## Fix
+
+`site_j_keeps_struct_entry_copy_v1` early-returns only for non-struct, class
+and `mut` params; `me` receiver and strict short params still bind directly;
+the read-only-leaf elision now requires `not fn_has_mut_param`. This is the
+pre-`09760f3f95f` rule and the seed's rule for `mut` siblings. It is stricter
+than the seed for `me`/async functions (the seed's `any_mut_param` counts
+parameters only), matching the old self-hosted comment: a `me` body can store
+into `self` and an async body can suspend, so the leaf proof does not cover
+them. `rsf_param_keeps_entry_copy_v1` reads the same helper, so the
+returned-struct free proofs see the copy exactly where lowering makes it.
