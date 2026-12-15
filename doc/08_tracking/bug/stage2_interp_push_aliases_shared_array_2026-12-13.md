@@ -150,3 +150,21 @@ B was +16% in a single control-first run on 23dd474. The fix
 (`4fe8d3c`/`372ad907210`) keeps HirExpr arguments off the per-call path: Stage 2
 deep-copies an aggregate argument on entry to any callee that is not a
 read-only leaf.
+
+## Gate at release 3d55928d307 (2026-12-16)
+
+Lane Stage 2 e0db2cc5 (6ff098a6732) against a release-only Stage 2 at the same
+base (60436996). Each probe ran 60k calls, six times, alternating which binary
+ran first; the table gives medians, with the spread in brackets. Other lanes
+were loading the box, so the spreads are wide.
+
+| probe | lane (s) | control (s) | time | RSS per call, warm 10k to 80k (lane / control) |
+|---|---|---|---|---|
+| B array arg, callee reads len | 15.67 [15.15-17.63] | 15.30 [12.77-19.91] | +2.4% | 41.08 / 40.95 KB |
+| G one scalar arg | 10.24 [8.97-13.72] | 10.18 [8.78-12.32] | +0.6% | 24.91 / 24.41 |
+
+All 9 lane Stage 2 specs pass, including the two-module write-verdict identity
+spec. The control fails 1 frame-scope example and 3 of the 10 transfer
+examples. The Fable probes n1, n3 and xm are correct on the lane; the control
+loses the updates (for example n3 s3 `g=[1, 2]`, want `[1, 50, 2]`). n4 and the
+cache-collision probe give the same, correct output on both.
