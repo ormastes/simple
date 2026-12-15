@@ -505,8 +505,7 @@ has separate acceptance criteria.
 - **Machine Inventory:** [plan10_windows_native_inventory_2026-12-15.sdn](plan10_windows_native_inventory_2026-12-15.sdn)
 - **Synchronized baseline (`release/1.0.0` @ `d76bcb30f138`):** 41 records (`26 bugs + 15 todos`) re-anchored from the prior AMD Vulkan Windows plan onto the actual `windows-x86_64` host (`NVIDIA GeForce GT 705` Fermi `GF119`, `0` Vulkan ICDs, `2560x1440@60Hz` display, `llvm-mingw-20260922-ucrt` + VS 2022 + `rc.75` P3 MSVC / `rc.71` P4 MSVC / `plan6` P1 seed) across Waves `P10-W0`–`P10-W5`.
 - **Progress log:**
-  - `2026-12-15` Wave `P10-W0` (`#17470`, `af333ecd6e91`) initialized in isolated worktree `C:\dev\wt\plan10-win-vulkan-20261215`; saved Plan 10, Host Replan, sealed SDN inventory, U0–U4 v2 classifications/selectors (zero closures), and SPipe inventory spec + manual.
-  - `2026-12-15` Waves `P10-W1` (`#17490`, `43c8fd56d1a8`), `P10-W2` (`#17528`, `6c1e2e2c5a99`), `P10-W3` (`#17550`, `185effdc771e`), and `P10-W4` (`#17556`, `225e1a6333ec`) landed `setup-gui-web-2d-vulkan-env.ps1` fail-closed `vulkaninfo` gate, `runtime_backend_plugin.c` UCRT `memcpy` fix, WinHTTP/long-path/VEH/Win32-env C selfchecks, CU-015 & SPipe gate specs, and `reviewed` blockers without premature closures; Wave `P10-W5` audited all 11 prerequisite dependencies (preserving `todo:919` claim `antigravity-win-rel100-736605f6`), finalized the 41-record inventory, and recorded final rollup in [plan10_windows_native_and_vulkan_resolution_report_2026-12-15.md](../../../09_report/release/plan10_windows_native_and_vulkan_resolution_report_2026-12-15.md).
+  - `2026-12-15` Wave `P10-W0` initialized in isolated worktree `C:\dev\wt\plan10-win-vulkan-20261215` (`work/plan10-w0-host-replan-20261215`); saved Plan 10, Host Replan, sealed SDN inventory, U0–U4 v2 classifications/selectors (zero closures), and SPipe inventory spec + manual.
 
 ## Plan 11 Reconciliation — Unresolved Tracking DB Categorization (2026-12-15)
 
@@ -514,3 +513,4 @@ has separate acceptance criteria.
 - **Classification ledger:** [plan11_unresolved_db_categorization_2026-12-15.sdn](plan11_unresolved_db_categorization_2026-12-15.sdn)
 - **System test:** `test/03_system/app/tracking/feature/tracking_db_categorization_spec.spl`
 - **Synchronized baseline (`release/1.0.0` @ `6598a4f3330`):** 340 unresolved P0/P1 records (126 bugs, 138 TODOs, 75 features, 1 task) categorized via 7 parallel domain lanes and applied through `simple tracking classify --batch` (actively claimed records held untouched).
+- **Wave 2 (P2/P3):** [plan11_wave2_p2_p3_db_categorization_2026-12-15.md](plan11_wave2_p2_p3_db_categorization_2026-12-15.md) and [ledger](plan11_wave2_p2_p3_db_categorization_2026-12-15.sdn) — 792 unresolved P2/P3 records (356 bugs, 391 TODOs, 45 features) categorized via 15 parallel domain lanes plus a rebase delta lane at `bf3aa2cbfce` (671 applied, 121 held by active claims).
