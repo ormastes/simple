@@ -14,6 +14,8 @@ Compile (`AST -> HIR -> MIR`) and execute a `.spl` entrypoint inside the checked
 simple spy run app.spl --discover-tags
 simple spy run app.spl --engine hir --entry target --arg 5 --expect-defect
 simple spy run app.spl --session /tmp/spy-sess --profile prof.sdn --format json
+# Standalone binary also accepts positional <file.spl>:
+simple_spy run app.spl --discover-tags
 ```
 
 Flags:
@@ -21,7 +23,7 @@ Flags:
 - `--entry <fn>` — target function name (default `main`).
 - `--arg <int>` — pass signed `i64` positional arguments to `--entry` (repeatable).
 - `--profile <file.sdn>` — `simple.spy/sanitizer-v1` SDN profile (auto-discovered from `<session>/spy/profile.sdn` when omitted).
-- `--session <dir>` — persist `<session>/evidence.spy.evd`, `<session>/index.spy.idx.sdn`, and `<session>/spy/status.sdn`.
+- `--session <dir>` — persist `<session>/evidence.spy.evd`, `<session>/run.spy.idx.sdn`, and `<session>/spy/status.sdn`.
 - `--discover-tags` — scan `@sanitize(...)` and `@no_sanitize(..., reason: "...")` attributes directly from declarations.
 - `--expect-defect` — exit `0` if at least one finding is emitted, else `1`.
 - `--no-execir` — disable `ExecIR` sibling fast-path in `MirInterpreter`.
@@ -46,7 +48,7 @@ simple spy sklee replay --file target.spl --witness /tmp/sklee-out/witnesses/000
 simple spy demo-joint --out-dir /tmp/joint-out
 ```
 
-`sklee replay --file` replays witness inputs through the checked interpreter and links `parent_analysis_id` + `witness_id` into `<session>/index.spy.idx.sdn`. `demo-joint` executes Track 1 pool reuse directly in `MirInterpreter` using `__spy_pool_{acquire,release,read}_v1`.
+`sklee replay --file` replays witness inputs through the checked interpreter and links `parent_analysis_id` + `witness_id` into `<session>/run.spy.idx.sdn`. `demo-joint` executes Track 1 pool reuse directly in `MirInterpreter` using `__spy_pool_{acquire,release,read}_v1`.
 
 ## Source Attributes
 
