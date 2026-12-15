@@ -55,3 +55,4 @@ Specs: `test/01_unit/compiler/backend/seed_interpreter_free_me_receiver_writebac
 - `seed_me_method_non_receiver_arg_written_back_2026-12-15`
 - `seed_ufcs_free_me_receiver_write_dropped_2026-12-15`
 - `free_me_receiver_reassignment_propagates_2026-12-15`
+- `seed_plain_fn_receiver_hop_propagates_to_caller_2026-12-15`

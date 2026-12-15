@@ -1,12 +1,20 @@
-# Free `me` receiver: whole-receiver reassignment reaches the caller
+# Seed JIT drops whole-receiver reassignment in a `me` receiver
 
-- **Severity:** P3 (semantics decision)
+- **Severity:** P3
 - **Found:** 2026-12-15, review of `work/seed-toplevel-me-20261215`
-- **Component:** Rust seed interpreter `write_back_mutable_arguments`
-  (`src/compiler_rust/compiler/src/interpreter_call/core/function_exec.rs`)
+- **Component:** Rust seed JIT (HIR/MIR lowering of `me` receivers and `mut` parameters)
 - **Status:** open
 
-## Reproduction (under `use std.spec`)
+## Ruling (2026-12-15)
+
+Rebinding a `me` receiver (`w = T(..)`) propagates to the caller. That is correct `me`
+semantics and matches the release seed interpreter for a `mut` parameter (66) and for
+`self = ...` in a `me` method (55). The branch seed interpreter now does the same for a
+free `me` receiver (77).
+
+## Defect
+
+The seed JIT drops the reassignment in all three shapes:
 
 ```simple
 struct PBox:
@@ -14,13 +22,12 @@ struct PBox:
     items: [i64]
 
 me free_reassign(w: PBox):
-    w = PBox(n: 77, items: [1])
+    w = PBox(n: 77, items: [1])          # JIT: caller keeps n=0, expected 77
 
-var a = PBox(n: 0, items: [])
-free_reassign(a)   # a.n is 77 on the branch seed, 0 on the release seed
+fn mut_reassign(mut w: PBox):
+    w = PBox(n: 66, items: [1])          # JIT: caller keeps n=0, expected 66
+
+impl PBox:
+    me reset():
+        self = PBox(n: 55, items: [1])   # JIT: caller keeps n=0, expected 55
 ```
-
-Since the receiver now writes back like a `mut` parameter, rebinding the whole receiver
-inside the body replaces the caller's value. Whether a `me` receiver may be rebound (and
-whether that must propagate, as for `mut`, or be rejected) needs a ruling; the engines
-must then agree.
