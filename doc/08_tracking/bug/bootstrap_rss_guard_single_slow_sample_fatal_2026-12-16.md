@@ -1,0 +1,37 @@
+# RSS guard: one slow observation sample fails a long bootstrap run closed
+
+- **Severity:** P2 (2 h 19 min of a Stage 2 compiler-test matrix thrown away; recorded as a rejection)
+- **Found:** 2026-12-16, lane `work/free-me-copyback-20261215`
+- **Component:** `scripts/resource/process-tree-rss-watchdog.pl:1378` (`record_sample_duration` ->
+  "process observation exceeded observation budget")
+- **Status:** open (not changed in the lane that found it)
+
+## What happened
+
+`admit-built-stage2-compiler-tests.shs` on `stage2_freeme_697c4e0` (sha256 `b3c56645…`),
+121 GiB aarch64 host, admitted at 01:01 after 31 exit-75 retries, ended at 03:23:
+
+```
+admit-stage2: tree RSS cap 60817408 KiB, build-threads=2 (... workers 2 (requested 8, host budget fits 2, timeout scale x4) ...)
+rss-guard: measurement failed: process observation exceeded observation budget: one sample took
+1064.65380592272 ms, budget 1000 ms. The /proc walk was descheduled (a cgroup memory.high reclaim
+throttle or CPU starvation); raise the cgroup MemoryHigh ...
+status=rss-measurement-failed  exit_status=89  peak_rss_kib=28594868  samples=83092
+sample_gap_max_ms=596.18  sample_duration_max_ms=1064.65  observation_budget_ms=1000
+admit-stage2: REJECTED (status=89)
+```
+
+`summary.env` holds only `compiler_version` PASS: the run died inside the next (full-CLI) task.
+The tree was at 28.6 GB against a 60.8 GB cap; nothing was near a memory limit. The admission ran
+under `nice -n 19` on a host with other native builds, which likely descheduled the `/proc` walk.
+
+## Why it matters
+
+One sample 64 ms over budget, out of 83,092, discards hours of work and writes a `rejection.env`
+that blocks `resume-stage3-from-admitted.sh` until the matrix is re-run.
+
+## Fix direction
+
+- Fail closed only after several consecutive over-budget samples (or an over-budget ratio), not one.
+- Or keep the watchdog process out of the observed tree's `nice` level and cgroup `memory.high`
+  throttle, so its own sampling is not starved by the workload it guards.
