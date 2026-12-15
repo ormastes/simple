@@ -1,0 +1,45 @@
+# @cover src/lib/nogc_sync_mut/ptr/raw.spl 20%
+# @tag: ptr, raw, source-contract
+"""Raw pointer owner export contract.
+
+`std.nogc_sync_mut.ptr.raw` must declare and export every `rt_*` primitive its
+importers name. `cuda/peer.spl` imported `rt_ptr_write_i32` while the owner
+declared only the i64/u8 writers, which failed self-hosted HIR lowering with
+`unresolved name: rt_ptr_write_i32 (undeclared import ...)`.
+"""
+
+use std.spec.*
+use std.io.{file_read_text}
+use std.nogc_sync_mut.ptr.raw.{rt_alloc, rt_free, rt_ptr_read_i32, rt_ptr_write_i32}
+
+fn _export_lines(source: text) -> text:
+    var out = ""
+    for line in source.split("\n"):
+        if line.starts_with("export "):
+            out = out + line + "\n"
+    out
+
+describe "std.nogc_sync_mut.ptr.raw export contract":
+    it "declares and exports the i32 writer next to the i32 reader":
+        val source = file_read_text("src/lib/nogc_sync_mut/ptr/raw.spl")
+        expect(source).to_contain("pub extern fn rt_ptr_read_i32(addr: i64, offset: i64) -> i32")
+        expect(source).to_contain("pub extern fn rt_ptr_write_i32(addr: i64, offset: i64, value: i32)")
+        val exports = _export_lines(source)
+        expect(exports).to_contain("rt_ptr_read_i32")
+        expect(exports).to_contain("rt_ptr_write_i32")
+
+    it "exports every name cuda/peer.spl imports from the raw owner":
+        val exports = _export_lines(file_read_text("src/lib/nogc_sync_mut/ptr/raw.spl"))
+        val peer = file_read_text("src/lib/nogc_sync_mut/cuda/peer.spl")
+        expect(peer).to_contain("use std.nogc_sync_mut.ptr.raw.{rt_alloc, rt_free, rt_ptr_read_i32, rt_ptr_write_i32}")
+        for name in ["rt_alloc", "rt_free", "rt_ptr_read_i32", "rt_ptr_write_i32"]:
+            expect(exports).to_contain(name)
+
+    it "round-trips an i32 through the imported writer and reader":
+        val cell = rt_alloc(8)
+        expect(cell != 0).to_equal(true)
+        rt_ptr_write_i32(cell, 0, 305419896)
+        rt_ptr_write_i32(cell, 4, -7)
+        expect(rt_ptr_read_i32(cell, 0) as i64).to_equal(305419896)
+        expect(rt_ptr_read_i32(cell, 4) as i64).to_equal(-7)
+        rt_free(cell)
