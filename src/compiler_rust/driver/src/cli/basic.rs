@@ -679,6 +679,19 @@ fn classify_cli_error(error: &str) -> CliErrorDiagnostic {
         };
     }
 
+    // `run` on an unreadable entry file reaches here through the module
+    // loader as `compile failed: io: Cannot read "<path>": <os reason>`
+    // (both JIT and interpreter lanes), which bypassed the arm above.
+    if let Some(rest) = error.strip_prefix("compile failed: io: Cannot read \"") {
+        if let Some((path, reason)) = rest.split_once("\": ") {
+            return CliErrorDiagnostic {
+                code: Some("E0001"),
+                message: format!("cannot read file: {}: {}", path, reason),
+                help: vec!["check that the path exists and is readable"],
+            };
+        }
+    }
+
     if let Some(message) = error.strip_prefix("parse error: ") {
         return CliErrorDiagnostic {
             code: Some("E0002"),
@@ -779,6 +792,28 @@ mod tests {
         assert_eq!(diagnostic.code, Some("E2001"));
         assert_eq!(diagnostic.message, "division by zero");
         assert!(!diagnostic.help.is_empty());
+    }
+
+    #[test]
+    fn classify_module_load_read_failure_as_e0001() {
+        let diagnostic = classify_cli_error(
+            "compile failed: io: Cannot read \"/tmp/missing.spl\": No such file or directory (os error 2)",
+        );
+
+        assert_eq!(diagnostic.code, Some("E0001"));
+        assert_eq!(
+            diagnostic.message,
+            "cannot read file: /tmp/missing.spl: No such file or directory (os error 2)"
+        );
+        assert_eq!(diagnostic.help, vec!["check that the path exists and is readable"]);
+    }
+
+    #[test]
+    fn keeps_other_compile_failures_unclassified() {
+        let diagnostic = classify_cli_error("compile failed: semantic: something else");
+
+        assert_eq!(diagnostic.code, None);
+        assert_eq!(diagnostic.message, "compile failed: semantic: something else");
     }
 
     #[test]
