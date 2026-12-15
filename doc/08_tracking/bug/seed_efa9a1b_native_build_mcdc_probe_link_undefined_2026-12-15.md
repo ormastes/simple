@@ -128,3 +128,35 @@ The record says `seed_rel16705` built this fixture. On today's checkout
 refuses exactly like seed d761b50 (221 s, tree RSS 2,634,512 kB). Both causes
 live in checkout `.spl`, so the seed binary is not the difference; the earlier
 green run had a different checkout or environment. Not bisected.
+
+## Option A, minimal closure (2026-12-16, `work/seed-mcdc-probe-closure-20261216`)
+
+Fable chose option A. Implemented:
+
+- `native_build_mcdc_owner_closure_v1` walks the owner and its imports with
+  checkout `src/lib` as a resolution-only root: 10 files for
+  `std.nogc_sync_mut.mcdc.static_probe`. Only the files the explicit roots do
+  not cover are admitted, as explicit file selectors, at coordinator source
+  admission (`native_build_authority_source_roots_v1`), in the closure-request
+  admission (same roots, else `entry-closure-request-identity-mismatch`) and
+  in the walk's own freeze (it re-acquires an inherited snapshot that lacks
+  them). The `src/lib` root is never admitted. `MCDC-E-PROBE-OWNER-UNADMITTED`
+  stays for a checkout without `src/lib`.
+- The walk binds the synthetic edge to the frozen owner copy; its imports then
+  resolve inside the snapshot. `[parse-closure] selected=11`, scope 14 units.
+- Only `SIMPLE_MCDC_MODE` sets the mode for native-build: `--mcdc` /
+  `--mcdc-mode` belong to `simple compile`, and the native-build payload codec
+  that carries `mcdc_mode_text` has no producer. No other route to close.
+
+Measured on seed `1b350d83ff4babb4` (release/1.0.0 bd08580), fixture with
+explicit `--source <fixture>`, `SIMPLE_MCDC_MODE=on`, 6 GB scope, n=1:
+
+| run | route | wall | tree RSS peak | result |
+|---|---|---|---|---|
+| first lane commit, owner not yet admitted (release behaviour), via `seed test` | - | 234 s | 3,530,328 kB (harness incl.) | walk refusal `MCDC-E-PROBE-OWNER-UNADMITTED` |
+| this lane, default `SIMPLE_SHARD_SMALL_CLOSURE_MAX` (4) | one-worker pool | 264 s | at the cap | OOM-killed, rc 143 |
+| this lane, `SIMPLE_SHARD_SMALL_CLOSURE_MAX=16` | direct-in-process, dirty 14/14 | 577 s | 5,205,184 kB | links, prints `DONE` |
+
+The 14-unit closure is above the default small-closure bound (4), so the
+serial window does not open and the one-worker pool (coordinator + unit
+worker + compile child) OOMs. The window bound is the open decision.
