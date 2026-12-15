@@ -8,7 +8,8 @@
 
 Self-hosted Stage 2 `run <spec>` on aarch64 (evidence dir
 `~/.claude/handover/sub4-20261213/s2new_23dd474/`; `ctlspec_*` = release-control
-binary, plain = candidate `stage2_23dd474`), `/usr/bin/time` max RSS:
+binary, plain = candidate `stage2_23dd474`), `/usr/bin/time` max RSS. Those runs
+were capped at `MemoryMax=10G` (`chain_23dd474.sh`), not 6G:
 
 | spec | binary | wall | max RSS | exit |
 |---|---|---|---|---|
@@ -28,7 +29,8 @@ so they never reach an example. Once that extern is bound, the examples
 Same class, 2026-12-15: `test/01_unit/compiler/50.mir/struct_param_mut_sibling_entry_copy_spec.spl`
 (imports frontend + HIR + MIR lowering) run with `stage2_relctl_7a44eb2 run` under
 `systemd-run --user --scope -p MemoryMax=6G` was OOM-killed in `phase=hir` after
-~10 min (3.7 GB at 123/580 modules) -- the class already crosses the cap.
+~10 min (3.7 GB at 123/580 modules; kernel memory-cgroup OOM on the scope, PID
+2331601, peak not recorded) -- the class already crosses the cap.
 themselves will run on top of a ~5.8 GB base, likely crossing 6 GB.
 
 ## Why it matters

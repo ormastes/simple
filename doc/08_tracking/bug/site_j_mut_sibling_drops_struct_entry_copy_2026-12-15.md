@@ -116,4 +116,23 @@ stay uncopied. The returned-struct free proof follows automatically.
 - The MIR spec counts `structcopy_present*` blocks (same probe as
   `struct_param_read_only_leaf_elision_spec.spl`); it was not executed (see
   the header). A `me`-method example (escaping plain struct param pushed into
-  a `self` field) is not pinned yet.
+  a `self` field) is not pinned in the spec yet.
+
+## `me`-method repro (same binary, 52 s, 0.83 GB)
+
+```
+class Bag:
+    items: [Pt]
+
+impl Bag:
+    me keep(p: Pt):
+        self.items.push(p)
+
+# main: bag.keep(c); c.x = 99; print bag.items[0].x
+```
+
+Observed `me-case stashed x = 99 (expect 7)`: a plain struct param of a `me`
+method that escapes into `self` stays aliased to the caller's variable. This
+is the exposure #17459 (16 class methods `fn` -> `me`) widens. (Its control is
+the free-function `stash_no_mut` above; a `fn` twin of `keep` cannot store
+into `self`.)
