@@ -64,6 +64,35 @@ Require ((Get-BootstrapNativeProcessIdentity $PID) -ceq $nativeIdentity) 'live n
 $failed = $false
 try { Get-BootstrapNativeProcessIdentity 0 | Out-Null } catch { $failed = $true }
 Require $failed 'invalid native PID accepted'
+# A killed bootstrap owner leaves a lock naming a PID that no longer exists.
+# GetProcessById 'not running' must surface as owner-absent (exit 3), while an
+# invalid PID stays a generic fail-closed failure (exit 1, no absent marker).
+$gone = Start-Process -FilePath $env:ComSpec -ArgumentList '/c','exit 0' -PassThru -WindowStyle Hidden
+$gone.WaitForExit()
+$gonePid = $gone.Id
+$gone.Dispose()
+$absentMarked = $false
+try { Get-BootstrapNativeProcessIdentity $gonePid | Out-Null } catch { $absentMarked = $_.Exception.Data.Contains('BootstrapOwnerAbsent') }
+Require $absentMarked 'dead native owner not reported as owner-absent'
+$genericMarked = $true
+try { Get-BootstrapNativeProcessIdentity 0 | Out-Null } catch { $genericMarked = $_.Exception.Data.Contains('BootstrapOwnerAbsent') }
+Require (-not $genericMarked) 'invalid PID misreported as owner-absent'
+# Dead owner with a surviving child must NOT be owner-absent (fail closed).
+$parentCmd = Start-Process -FilePath $env:ComSpec -ArgumentList '/c','start /b ping -n 30 127.0.0.1 >nul' -PassThru -WindowStyle Hidden
+$parentCmd.WaitForExit()
+$orphanPid = $parentCmd.Id
+$parentCmd.Dispose()
+$orphanMarked = $true; $orphanFailed = $false
+try { Get-BootstrapNativeProcessIdentity $orphanPid | Out-Null } catch { $orphanFailed = $true; $orphanMarked = $_.Exception.Data.Contains('BootstrapOwnerAbsent') }
+Get-CimInstance Win32_Process -Filter "Name='PING.EXE' AND ParentProcessId=$orphanPid" | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+Require ($orphanFailed -and -not $orphanMarked) 'dead owner with live child reported owner-absent'
+$savedEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+$observerScript = Join-Path $PSScriptRoot '../resource/windows-process-observer.ps1'
+& (Get-Process -Id $PID).Path -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $observerScript -IdentityPid $gonePid 2>$null | Out-Null
+Require ($LASTEXITCODE -eq 3) "dead owner identity exit was $LASTEXITCODE, not 3"
+& (Get-Process -Id $PID).Path -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $observerScript -IdentityPid $PID 2>$null | Out-Null
+Require ($LASTEXITCODE -eq 0) 'live owner identity exit not 0'
+$ErrorActionPreference = $savedEap
 $supervisor = Entry 601 100 'bootstrap-session-exec.exe' 0 1024
 $supervisor | Add-Member CommandLine 'bootstrap-session-exec.exe --supervise --spec fixture'
 $jobFixture = @((Entry 100 1 'sh.exe' 0 1024), $supervisor,
