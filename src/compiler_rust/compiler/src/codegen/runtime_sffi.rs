@@ -440,6 +440,11 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     // Array operations
     // =========================================================================
     RuntimeFuncSpec::new("rt_array_new", &[I64], &[I64]),
+    // The JS VM's typed constructors take a raw capacity and return an ordinary array handle.
+    RuntimeFuncSpec::new("rt_array_new_with_cap_i64", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_array_new_with_cap_text", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_array_new_with_cap_js_value", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_array_new_with_cap_bool", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_array_free", &[I64], &[]),
     // Unlike rt_array_free, this RETURNS i64 (1 = reclaimed, 0 = refused).
     RuntimeFuncSpec::new("rt_string_free", &[I64], &[I64]),
@@ -3768,6 +3773,27 @@ mod tests {
         assert_eq!(spec.params, [I64]);
         assert_eq!(spec.returns, [I8]);
         assert!(specs.next().is_none());
+    }
+
+    #[test]
+    fn js_typed_capacity_constructors_use_array_handle_abi() {
+        let array_new = spec_for("rt_array_new").unwrap();
+        assert_eq!(array_new.params, [I64]);
+        assert_eq!(array_new.returns, [I64]);
+        for name in [
+            "rt_array_new_with_cap_i64",
+            "rt_array_new_with_cap_text",
+            "rt_array_new_with_cap_js_value",
+            "rt_array_new_with_cap_bool",
+        ] {
+            assert!(simple_common::RUNTIME_SYMBOL_NAMES.contains(&name), "{name}");
+            let mut entries = RUNTIME_FUNCS.iter().filter(|spec| spec.name == name);
+            let spec = entries.next().unwrap_or_else(|| panic!("missing {name}"));
+            assert!(entries.next().is_none(), "duplicate {name}");
+            assert_eq!(spec.params, array_new.params, "{name}");
+            assert_eq!(spec.returns, array_new.returns, "{name}");
+            assert_eq!(tier_of(name), RuntimeFuncTier::Alloc, "{name}");
+        }
     }
 
     #[test]
