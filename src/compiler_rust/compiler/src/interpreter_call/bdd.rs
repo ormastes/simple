@@ -137,27 +137,47 @@ pub(crate) fn finish_bdd_matcher(result: Value) -> Result<Value, CompileError> {
 }
 
 /// End of a bare `expect <subject>` expression statement (no matcher chained).
-/// Inside an `it` a standing provisional failure is judged at example end;
-/// outside any `it` there is no example end, so a falsy subject that no matcher
-/// consumed is fatal here instead of a silent exit 0. A chained
+/// The statement is over, so no matcher can still consume its expect: a
+/// provisional failure this statement raised is final here. Inside an `it` it
+/// becomes a hard failure of the example; outside any `it` there is no example
+/// end, so it is fatal instead of a silent exit 0. A chained
 /// `expect(x).to_*()` is a method call, never reaches this, and has already
 /// cleared the provisional flag.
+///
+/// Inside an `it` the provisional used to be left for the example-end verdict,
+/// which drops it whenever ANY matcher ran in the example (`BDD_MATCHER_RAN`,
+/// monotonic), including one inside a called helper module, so a failing bare
+/// expect mixed with a matcher reported PASS. Bugs:
+/// doc/08_tracking/bug/bare_expect_statement_vacuous_2026-08-18.md,
+/// spec_bare_expect_vacuous_after_imported_expect_call_2026-12-15.
 pub(crate) fn finish_bare_expect_statement() -> Result<(), CompileError> {
-    if BDD_INSIDE_IT.with(|cell| *cell.borrow()) || !BDD_EXPECT_PROVISIONAL.with(|cell| *cell.borrow()) {
+    if !BDD_EXPECT_PROVISIONAL.with(|cell| *cell.borrow()) {
         return Ok(());
     }
     // Ownership: only the `expect` this very statement just evaluated may fail
     // it. A provisional flag left standing by an earlier statement (a matcher
     // that never clears it, a failed example) belongs to a lower sequence number.
     let owned = BDD_PROVISIONAL_SEQ.with(|p| *p.borrow()) == BDD_EXPECT_SEQ.with(|e| *e.borrow());
-    BDD_EXPECT_PROVISIONAL.with(|cell| *cell.borrow_mut() = false);
+    let inside_it = BDD_INSIDE_IT.with(|cell| *cell.borrow());
     if !owned {
-        BDD_PROVISIONAL_MSG.with(|cell| *cell.borrow_mut() = None);
+        // Inside an `it` a foreign provisional is still the example-end
+        // verdict's to judge; outside there is nothing that would.
+        if !inside_it {
+            BDD_EXPECT_PROVISIONAL.with(|cell| *cell.borrow_mut() = false);
+            BDD_PROVISIONAL_MSG.with(|cell| *cell.borrow_mut() = None);
+        }
         return Ok(());
     }
+    BDD_EXPECT_PROVISIONAL.with(|cell| *cell.borrow_mut() = false);
+    BDD_PROVISIONAL_SEQ.with(|cell| *cell.borrow_mut() = 0);
     let msg = BDD_PROVISIONAL_MSG
         .with(|cell| cell.borrow_mut().take())
         .unwrap_or_else(|| "expectation failed".to_string());
+    if inside_it {
+        BDD_EXPECT_FAILED.with(|cell| *cell.borrow_mut() = true);
+        push_bdd_failure(msg);
+        return Ok(());
+    }
     Err(CompileError::semantic(format!(
         "{msg} (expectation outside an `it` block has no spec harness to record it)"
     )))
