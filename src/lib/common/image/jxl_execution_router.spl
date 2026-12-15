@@ -1,0 +1,241 @@
+#![allow(unnamed_duplicate_typed_args)]
+# Pure-Simple JPEG XL Execution Router & 4-Wide Unrolled SIMD Pixel Kernels
+#
+# Pure `std.common.image` module:
+#   - 4-tier Browser/GPU provenance mapping (`software`, `cpu_paint_vulkan_present`,
+#     `gpu_paint_diag_readback`, `gpu_paint_direct_present`)
+#   - Crossover execution router: tiny icons (`<= 64px`) stay on CPU/SIMD,
+#     software ICDs (SwiftShader/Lavapipe/WARP) are excluded from hardware GPU
+#     qualification, and hardware GPUs with large tiles (`>= 256px`) route to
+#     zero-readback GPU execution
+#   - 4-wide unrolled YCoCg-R -> ARGB and straight -> premultiplied ARGB row
+#     kernels bit-identical to scalar reference
+
+use std.common.image.image_request.{ImageExecutionMode, ImageDecodeRequest}
+
+pub val JXL_TINY_ICON_MAX_DIM_PX: i32 = 64
+pub val JXL_GPU_CROSSOVER_MIN_DIM_PX: i32 = 256
+
+pub enum JxlRenderProvenanceTier:
+    """Observed render/present provenance tier for browser and compositor tiles."""
+    Software
+    CpuPaintVulkanPresent
+    GpuPaintDiagReadback
+    GpuPaintDirectPresent
+
+# reason: Execution route exposes zero-readback policy boolean and routing diagnostic string
+@allow(primitive_api)
+pub struct JxlExecutionRoute:
+    """Selected backend execution mode paired with provenance tier and readback flag."""
+    mode: ImageExecutionMode
+    provenance: JxlRenderProvenanceTier
+    zero_readback: bool
+    reason: text
+
+pub fn jxl_provenance_tier_label(tier: JxlRenderProvenanceTier) -> text:
+    """Return canonical lowercase provenance tag for telemetry and test receipts."""
+    match tier:
+        case JxlRenderProvenanceTier.Software: "software"
+        case JxlRenderProvenanceTier.CpuPaintVulkanPresent: "cpu_paint_vulkan_present"
+        case JxlRenderProvenanceTier.GpuPaintDiagReadback: "gpu_paint_diag_readback"
+        case JxlRenderProvenanceTier.GpuPaintDirectPresent: "gpu_paint_direct_present"
+
+# reason: Inspect adapter name string for known CPU/software ICDs excluded from hardware GPU claims
+@allow(primitive_api)
+pub fn jxl_is_software_icd_adapter(adapter_name: text) -> bool:
+    """Detect software rasterizer ICDs so they cannot report hardware GPU provenance."""
+    val lo = adapter_name.trim().lower()
+    if lo == "":
+        return false
+    lo.contains("swiftshader") or lo.contains("lavapipe") or lo.contains("llvmpipe") or lo.contains("microsoft basic render") or lo.contains("warp") or lo.contains("softpipe")
+
+# reason: Map browser lane identifier, hardware availability, software-ICD flag, and diag flag to provenance tier
+@allow(primitive_api)
+pub fn jxl_provenance_for_browser_lane(
+    render_lane: text,
+    has_hardware_gpu: bool,
+    is_software_icd: bool,
+    diag_readback_requested: bool
+) -> JxlRenderProvenanceTier:
+    """Classify browser render lane into one of 4 honest provenance tiers."""
+    val lane = render_lane.trim().lower()
+    if lane == "live" or lane == "software" or lane == "":
+        return JxlRenderProvenanceTier.Software
+    if lane == "vulkan" or lane == "directx" or lane == "blink":
+        if is_software_icd or not has_hardware_gpu:
+            if lane == "vulkan" or lane == "directx":
+                return JxlRenderProvenanceTier.CpuPaintVulkanPresent
+            return JxlRenderProvenanceTier.Software
+        if diag_readback_requested:
+            return JxlRenderProvenanceTier.GpuPaintDiagReadback
+        return JxlRenderProvenanceTier.GpuPaintDirectPresent
+    JxlRenderProvenanceTier.Software
+
+# reason: Route bounded ImageDecodeRequest across CPU/SIMD vs hardware zero-readback GPU lanes
+@allow(primitive_api)
+pub fn jxl_route_execution(
+    req: ImageDecodeRequest,
+    render_lane: text,
+    adapter_name: text,
+    has_hardware_gpu: bool,
+    simd_supported: bool,
+    diag_readback: bool
+) -> JxlExecutionRoute:
+    """Select JXL execution tier with tiny-icon CPU fast path and software-ICD exclusion."""
+    val sw_icd = jxl_is_software_icd_adapter(adapter_name)
+    val prov = jxl_provenance_for_browser_lane(render_lane, has_hardware_gpu, sw_icd, diag_readback)
+    val max_dim = if req.target_width > req.target_height: req.target_width else: req.target_height
+    val cpu_mode = if simd_supported: ImageExecutionMode.PureSimpleSimd else: ImageExecutionMode.PureSimpleScalar
+
+    if max_dim <= JXL_TINY_ICON_MAX_DIM_PX:
+        return JxlExecutionRoute(
+            mode: cpu_mode,
+            provenance: prov,
+            zero_readback: false,
+            reason: "tiny_icon_cpu_fast_path"
+        )
+
+    if sw_icd:
+        return JxlExecutionRoute(
+            mode: cpu_mode,
+            provenance: prov,
+            zero_readback: false,
+            reason: "software_icd_excluded_from_gpu"
+        )
+
+    if not has_hardware_gpu or prov == JxlRenderProvenanceTier.Software or prov == JxlRenderProvenanceTier.CpuPaintVulkanPresent:
+        return JxlExecutionRoute(
+            mode: cpu_mode,
+            provenance: prov,
+            zero_readback: false,
+            reason: "cpu_fallback_lane"
+        )
+
+    if max_dim >= JXL_GPU_CROSSOVER_MIN_DIM_PX:
+        val gpu_mode = if req.execution_mode == ImageExecutionMode.FullGpuDecode and not diag_readback:
+            ImageExecutionMode.FullGpuDecode
+        else:
+            ImageExecutionMode.HybridGpu
+        val zero_rb = prov == JxlRenderProvenanceTier.GpuPaintDirectPresent
+        return JxlExecutionRoute(
+            mode: gpu_mode,
+            provenance: prov,
+            zero_readback: zero_rb,
+            reason: "hardware_gpu_zero_readback_crossover"
+        )
+
+    if req.execution_mode == ImageExecutionMode.HybridGpu or req.execution_mode == ImageExecutionMode.FullGpuDecode:
+        return JxlExecutionRoute(
+            mode: ImageExecutionMode.HybridGpu,
+            provenance: prov,
+            zero_readback: prov == JxlRenderProvenanceTier.GpuPaintDirectPresent,
+            reason: "explicit_mid_size_hybrid_gpu"
+        )
+
+    JxlExecutionRoute(
+        mode: cpu_mode,
+        provenance: prov,
+        zero_readback: false,
+        reason: "mid_size_simd_lane"
+    )
+
+fn _clamp_u8_i32(v: i32) -> i32:
+    if v < 0:
+        return 0
+    if v > 255:
+        return 255
+    v
+
+fn _min_len4(a: i64, b: i64, c: i64, d: i64) -> i64:
+    var m = if a < b: a else: b
+    if c < m:
+        m = c
+    if d < m:
+        m = d
+    m
+
+fn _ycocg_pixel(y: i32, co: i32, cg: i32, a: i32) -> u32:
+    val t = y - (cg >> 1)
+    val g = _clamp_u8_i32(cg + t)
+    val b = _clamp_u8_i32(t - (co >> 1))
+    val r = _clamp_u8_i32(b + co)
+    val av = _clamp_u8_i32(a)
+    ((av as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
+
+# reason: Scalar reference YCoCg-R to 0xAARRGGBB pixel row transform
+@allow(primitive_api)
+pub fn jxl_rct_ycocg_to_argb_row_scalar(y_row: [i32], co_row: [i32], cg_row: [i32], a_row: [i32]) -> [u32]:
+    """Convert one JXL Modular YCoCg-R row to straight 0xAARRGGBB pixels (scalar)."""
+    val n = _min_len4(y_row.len() as i64, co_row.len() as i64, cg_row.len() as i64, a_row.len() as i64)
+    var out: [u32] = []
+    var i: i64 = 0
+    while i < n:
+        out.push(_ycocg_pixel(y_row[i], co_row[i], cg_row[i], a_row[i]))
+        i = i + 1
+    out
+
+# reason: 4-wide unrolled SIMD-ready YCoCg-R to 0xAARRGGBB row transform bit-identical to scalar
+@allow(primitive_api)
+pub fn jxl_rct_ycocg_to_argb_row_simd4(y_row: [i32], co_row: [i32], cg_row: [i32], a_row: [i32]) -> [u32]:
+    """Convert one JXL Modular YCoCg-R row in 4-wide batches + tail (bit-identical to scalar)."""
+    val n = _min_len4(y_row.len() as i64, co_row.len() as i64, cg_row.len() as i64, a_row.len() as i64)
+    var out: [u32] = []
+    var i: i64 = 0
+    while i + 4 <= n:
+        val p0 = _ycocg_pixel(y_row[i], co_row[i], cg_row[i], a_row[i])
+        val p1 = _ycocg_pixel(y_row[i + 1], co_row[i + 1], cg_row[i + 1], a_row[i + 1])
+        val p2 = _ycocg_pixel(y_row[i + 2], co_row[i + 2], cg_row[i + 2], a_row[i + 2])
+        val p3 = _ycocg_pixel(y_row[i + 3], co_row[i + 3], cg_row[i + 3], a_row[i + 3])
+        out.push(p0)
+        out.push(p1)
+        out.push(p2)
+        out.push(p3)
+        i = i + 4
+    while i < n:
+        out.push(_ycocg_pixel(y_row[i], co_row[i], cg_row[i], a_row[i]))
+        i = i + 1
+    out
+
+fn _premul_pixel(pixel: u32) -> u32:
+    val px = (pixel as i64) & 0xFFFFFFFF
+    val a = (px >> 24) & 0xFF
+    if a == 255:
+        return pixel
+    if a == 0:
+        return 0u32
+    val r = (px >> 16) & 0xFF
+    val g = (px >> 8) & 0xFF
+    val b = px & 0xFF
+    val rp = (r * a + 127) / 255
+    val gp = (g * a + 127) / 255
+    val bp = (b * a + 127) / 255
+    ((a << 24) | (rp << 16) | (gp << 8) | bp) as u32
+
+# reason: 4-wide unrolled straight-to-premultiplied ARGB row kernel bit-identical to premultiply_argb_buffer
+@allow(primitive_api)
+pub fn jxl_premultiply_argb_row_simd4(row: [u32]) -> [u32]:
+    """Premultiply straight 0xAARRGGBB pixels in 4-wide batches + tail."""
+    val n = row.len() as i64
+    var out: [u32] = []
+    var i: i64 = 0
+    while i + 4 <= n:
+        val p0 = _premul_pixel(row[i])
+        val p1 = _premul_pixel(row[i + 1])
+        val p2 = _premul_pixel(row[i + 2])
+        val p3 = _premul_pixel(row[i + 3])
+        out.push(p0)
+        out.push(p1)
+        out.push(p2)
+        out.push(p3)
+        i = i + 4
+    while i < n:
+        out.push(_premul_pixel(row[i]))
+        i = i + 1
+    out
+
+export JXL_TINY_ICON_MAX_DIM_PX, JXL_GPU_CROSSOVER_MIN_DIM_PX
+export JxlRenderProvenanceTier, JxlExecutionRoute
+export jxl_provenance_tier_label, jxl_is_software_icd_adapter
+export jxl_provenance_for_browser_lane, jxl_route_execution
+export jxl_rct_ycocg_to_argb_row_scalar, jxl_rct_ycocg_to_argb_row_simd4
+export jxl_premultiply_argb_row_simd4

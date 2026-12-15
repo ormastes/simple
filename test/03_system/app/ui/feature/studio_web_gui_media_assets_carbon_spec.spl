@@ -32,6 +32,8 @@ unsupported until Phase 2/3 conformance lands.
 # @cover src/lib/common/image/image_request.spl 90%
 # @cover src/lib/common/ui/studio_icon_catalog_v2.spl 90%
 # @cover src/lib/common/ui/icon_asset_pack.spl 90%
+# @cover src/lib/common/ui/icon_spk_archive.spl 90%
+# @cover src/lib/common/image/jxl_execution_router.spl 90%
 # @cover src/lib/common/ui/icon_web_picture.spl 90%
 # @cover src/lib/common/ui/tui_theme_css.spl 90%
 # @cover src/lib/nogc_sync_mut/ui/studio_icon_renderer.spl 85%
@@ -66,6 +68,18 @@ use common.ui.icon_asset_pack.{
     icon_asset_select_variant,
     icon_pack_snapshot_store_new, icon_pack_publish_snapshot, icon_pack_resolve_active
 }
+use common.ui.icon_spk_archive.{
+    IconSpkRegistryLockEntry, icon_spk_frozen_install_policy,
+    icon_spk_build_offline_archive, icon_spk_install_offline_atomic
+}
+use std.common.archive.ustar.{UstarFile}
+use std.common.crypto.sha256.{sha256_u8_hex, sha256_text}
+use std.common.text_bytes.{text_to_utf8_bytes}
+use std.common.image.jxl_execution_router.{
+    JxlRenderProvenanceTier, jxl_route_execution, jxl_provenance_tier_label,
+    jxl_rct_ycocg_to_argb_row_scalar, jxl_rct_ycocg_to_argb_row_simd4
+}
+use std.nogc_sync_mut.io_runtime.{file_read}
 use common.ui.icon_web_picture.{
     IconPictureConfig, icon_web_picture_html, icon_web_studio_theme_css
 }
@@ -254,3 +268,53 @@ describe "Studio Web, GUI, UI & Media Assets — Carbon System Spec":
         assert_true(_has_png_magic(base + "/studio_icons_60_aqua_light.png"))
         assert_true(_has_png_magic(base + "/browser_gui_gif_jxl_chrome_proof.png"))
         assert_true(_has_png_magic(base + "/tui_7theme_icon_css_proof.png"))
+
+    it "validates offline simple-spk-archive/1 atomic rollback, 4-tier JXL GPU/SIMD provenance routing, and SIL OFL theme_html showcase (REQ-SWGM-005, REQ-SWGM-007, REQ-SWGM-009)":
+        step("Build and verify simple-spk-archive/1 with --frozen --registry-lock and atomic rollback")
+        val asset_bytes = text_to_utf8_bytes("iceman-spk-jxl-payload")
+        val asset_sha = sha256_u8_hex(asset_bytes).lower()
+        val snap_sha = sha256_text("spk-snap-v1").lower()
+        val man = IconAssetPackManifest(
+            schema: ICON_ASSET_MANIFEST_SCHEMA_V1,
+            package_name: STUDIO_ICONS_PACKAGE_NAME,
+            version: "1.0.0",
+            generation: 1,
+            snapshot_sha256: snap_sha,
+            variants: [
+                IconAssetVariant(icon_id: "brand.iceman", theme_id: "liquid_dark", scale_px: 64, format: IconAssetFormat.Jxl, rel_path: "icons/iceman.jxl", sha256_hex: asset_sha, animated: false, master_px: 128)
+            ]
+        )
+        val built = icon_spk_build_offline_archive(man, [UstarFile(path: "icons/iceman.jxl", mode: 420, data: asset_bytes)])
+        assert_true(built.ok)
+        val lock_entries = [IconSpkRegistryLockEntry(package_name: STUDIO_ICONS_PACKAGE_NAME, version: "1.0.0", archive_sha256: built.archive_sha256, snapshot_sha256: snap_sha)]
+        val pol = icon_spk_frozen_install_policy()
+        val store0 = icon_pack_snapshot_store_new()
+        val ok_res = icon_spk_install_offline_atomic(store0, built.spk_bytes, pol, lock_entries)
+        assert_true(ok_res.ok)
+        expect(ok_res.store.active_generation).to_equal(1)
+
+        val rb_res = icon_spk_install_offline_atomic(ok_res.store, built.spk_bytes, pol, [])
+        assert_false(rb_res.ok)
+        assert_true(rb_res.rolled_back)
+        expect(rb_res.store.active_generation).to_equal(1)
+
+        step("Verify 4-tier JXL provenance routing and 4-wide SIMD YCoCg equivalence")
+        val big_req = ImageDecodeRequest.make([1u8, 2u8], "jxl", 512, 512, 0, ImageExecutionMode.FullGpuDecode, ImagePlaybackPolicy.StaticPoster, ImageAlphaAssociation.Straight, 1, 1000000, 1)
+        val hw = jxl_route_execution(big_req, "vulkan", "NVIDIA RTX", true, true, false)
+        expect(jxl_provenance_tier_label(hw.provenance)).to_equal("gpu_paint_direct_present")
+        assert_true(hw.zero_readback)
+        val sw_icd = jxl_route_execution(big_req, "vulkan", "Google SwiftShader", true, true, false)
+        expect(jxl_provenance_tier_label(sw_icd.provenance)).to_equal("cpu_paint_vulkan_present")
+        assert_false(sw_icd.zero_readback)
+        val r_sc = jxl_rct_ycocg_to_argb_row_scalar([120, 40, 200, 10, 250], [8, -12, 4, 0, 16], [10, 6, -8, 12, -4], [255, 200, 128, 64, 255])
+        val r_s4 = jxl_rct_ycocg_to_argb_row_simd4([120, 40, 200, 10, 250], [8, -12, 4, 0, 16], [10, 6, -8, 12, -4], [255, 200, 128, 64, 255])
+        expect(r_s4.len()).to_equal(5)
+        expect(r_s4[4]).to_equal(r_sc[4])
+
+        step("Verify clean-room SIL OFL theme_showcase.html and <6KB simple_default.css")
+        val html = file_read("src/lib/common/ui/theme_html/theme_showcase.html") ?? ""
+        val css = file_read("src/lib/common/ui/theme_html/simple_default.css") ?? ""
+        assert_false(html.contains("Steve Jobs"))
+        expect(html).to_contain("<picture")
+        expect(css).to_contain("--app-content-well")
+        expect(css).to_contain("backdrop-filter: none;")

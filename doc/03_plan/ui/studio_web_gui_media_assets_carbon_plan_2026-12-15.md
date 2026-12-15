@@ -137,3 +137,15 @@ Every edit in `src/lib/` MUST respect the 16-pack acyclic DAG enforced by `scrip
 | `3 • Vulkan, CUDA & Metal Full-Device Routes` | Full-GPU JXL (`Vulkan` SPIR-V, `CUDA` Graphs/interop, `Metal` MSL) + `gpu_paint_direct_present` zero-readback + 100-domain browser gate. | Physical GPU receipts (`readback_bytes == 0`), crossover routing verified, 100+ domains paired with Chrome. |
 | `4 • Asset Split & All-App Rollout` | Migrate external `@ormastes/studio-icons` & `@ormastes/ui-assets` shards, verify `check-tree-size-push.shs` & `build-carbon-libs.shs --check-versions`. | 100% essential-cohort & >= 80% broad catalog coverage; zero startup network dependency. |
 | `5 • Release Lock & Multi-OS Polish` | 3-OS (`Linux`, `Windows`, `macOS`) + SimpleOS QEMU captures, 400/1,600-slot sweeps, 24h soak, `/verify STATUS: PASS`. | Signed release packet with zero P0/P1/trademark/provenance defects. |
+
+---
+
+## 8. Execution & Delivery Receipt (2026-12-15)
+
+- **Wave 1 (`release/1.0.0` PR #17571, MERGED `3d55928d307c3c087ad4d461b293a3a75a483f00`):**
+  - Pure-Simple bounded `GIF87a/89a` LZW + lossless Modular `JPEG XL` decode (`gif_decode.spl`, `jxl_decode.spl`, `image_request.spl`, `image_decode.spl`, `image_info.spl`, `format_policy.sdn`), `60`-app/`31`-action/`216`-ID Studio icon catalog v2 w/ `66` trademark holds (`studio_icon_catalog_v2.spl`, `studio_icon_renderer.spl`), offline SDN manifest store (`icon_asset_pack.spl`), Web `<picture>` emitter (`icon_web_picture.spl`), 9-mode 24-bit TrueColor TUI CSS (`tui_theme_css.spl`), and `4` Pure-Simple Engine2D proof PNG sheets (`Carbon 30/30 PASS`).
+- **Wave 2 (`work/studio-web-gui-media-carbon-phase2-20261215` -> `release/1.0.0` PR #2):**
+  - Clean-room SIL OFL `theme_showcase.html` `<picture>` + `< 6 KB` (`6110 B`) `simple_default.css` (`--app-content-well`, `backdrop-filter: none;`, `prefers-reduced-motion`).
+  - `simple-spk-archive/1` offline `.spk` builder & `--frozen --registry-lock` atomic installer with rollback (`icon_spk_archive.spl`).
+  - 4-tier JXL Browser/GPU provenance mapper, `<= 64 px` / software-ICD exclusion crossover router, and 4-wide SIMD YCoCg/premultiply row kernels (`jxl_execution_router.spl`).
+  - Non-breaking 60-app `audit_studio_icon_catalog_v2_60()` + `search_studio_catalog_v2_cached()` (`theme_scale_matrix.spl`) and Ice Man / Batch-2 Studio compositor motifs (`desktop_chrome.spl`), SPipe `5/5` + unit `4/4` + Aqua 10-point `5/5`.

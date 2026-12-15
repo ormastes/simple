@@ -19,6 +19,12 @@ use common.ui.app_icon_registry.{
     app_icon_theme_style, app_icon_apply_theme_tone,
     app_icon_canonical_id, app_icon_tui_badge_ansi
 }
+use common.ui.studio_icon_catalog_v2.{
+    studio_icon_all_60_app_specs,
+    studio_icon_registered_31_action_specs,
+    studio_icon_all_216_action_ids,
+    studio_icon_is_rights_held
+}
 use nogc_sync_mut.ui.studio_icon_renderer.{draw_studio_app_icon, draw_studio_action_icon}
 use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
 use std.gc_async_mut.gpu.engine2d.color.{rgb, rgba}
@@ -80,6 +86,22 @@ pub struct StudioIconCatalogAuditResult:
     min_accent_contrast_milli: i64
     tui_badge_2char_count: i64
     banned_motif_count: i64
+    rendered_sample_non_bg: i64
+    failures: [text]
+
+@allow(primitive_api)  # 60-app v2 Studio catalog & 216-action audit result
+pub struct StudioIconCatalogV2AuditResult:
+    ok: bool
+    verdict: text
+    app_icon_count: i64
+    registered_action_count: i64
+    canonical_action_id_count: i64
+    iceman_brand_count: i64
+    max_plate_delta_pct: i64
+    min_focal_contrast_milli: i64
+    min_accent_contrast_milli: i64
+    unique_tui_badge_count: i64
+    rights_hold_blocked: bool
     rendered_sample_non_bg: i64
     failures: [text]
 
@@ -522,6 +544,199 @@ pub fn search_studio_catalog_cached(cache: BoundedByteLruCache, query: text) -> 
             if bmh_search_text(act.action_id, clean_query, policy, limit_one).total_matches.value > 0:
                 if not _contains_catalog_id(matched, act.action_id):
                     matched.push(act.action_id)
+
+    val encoded = _encode_catalog_matches(matched)
+    val _ = next_cache.put(cache_key, encoded, 0)
+    (
+        next_cache,
+        ShowcaseCatalogSearchResult(
+            query: query,
+            cache_hit: false,
+            matched_ids: matched,
+            match_count: matched.len().to_i64()
+        )
+    )
+
+pub fn audit_studio_icon_catalog_v2_60() -> StudioIconCatalogV2AuditResult:
+    """Audit all 60 v2 Studio app icons (incl. 4 Ice Man marks & 10 Batch-2 apps), 31 registered actions, and 216 action IDs."""
+    val specs = studio_icon_all_60_app_specs()
+    val reg_actions = studio_icon_registered_31_action_specs()
+    val all_216 = studio_icon_all_216_action_ids()
+    val themes = studio_showcase_all_theme_ids()
+    var failures: [text] = []
+
+    if specs.len() != 60:
+        failures.push("expected 60 v2 app icons, got {specs.len()}")
+    if reg_actions.len() != 31:
+        failures.push("expected 31 registered actions, got {reg_actions.len()}")
+    if all_216.len() != 216:
+        failures.push("expected 216 canonical action IDs, got {all_216.len()}")
+
+    var iceman_count: i64 = 0
+    var loader_badge = ""
+    var badges: [text] = []
+    var max_delta_pct: i64 = 0
+    var min_focal_cr: i64 = 999999
+    var min_accent_cr: i64 = 999999
+    val srgb_lut = _build_wcag_srgb_lut()
+
+    for sp in specs:
+        if sp.app_id.starts_with("iceman"):
+            iceman_count = iceman_count + 1
+        if sp.app_id == "loader":
+            loader_badge = sp.tui_badge
+        if sp.tui_badge.len() != 2:
+            failures.push("v2 app {sp.app_id} tui_badge len != 2: '{sp.tui_badge}'")
+        elif _contains_catalog_id(badges, sp.tui_badge):
+            failures.push("duplicate v2 tui_badge '{sp.tui_badge}' on {sp.app_id}")
+        else:
+            badges.push(sp.tui_badge)
+        if _has_banned_motif(sp.app_id) or _has_banned_motif(sp.display_name) or _has_banned_motif(sp.motif):
+            failures.push("v2 app {sp.app_id} contains banned motif: {sp.motif}")
+
+        for tid in themes:
+            val st = app_icon_theme_style(tid)
+            val p_top = app_icon_apply_theme_tone(sp.grad_top, st.rgb_delta, st.sat_delta_pct)
+            val p_bot = app_icon_apply_theme_tone(sp.grad_bot, st.rgb_delta, st.sat_delta_pct)
+            val delta = _plate_delta_pct(p_top, p_bot)
+            if delta > max_delta_pct:
+                max_delta_pct = delta
+            if delta > 14:
+                failures.push("{sp.app_id}@{tid} plate delta {delta}% > 14%")
+            val cr_f0 = _fast_wcag_contrast_milli(sp.glyph, p_top, srgb_lut)
+            val cr_f1 = _fast_wcag_contrast_milli(sp.glyph, p_bot, srgb_lut)
+            val cr_f = if cr_f0 < cr_f1: cr_f0 else: cr_f1
+            if cr_f < min_focal_cr:
+                min_focal_cr = cr_f
+            if cr_f < 7000:
+                failures.push("{sp.app_id}@{tid} focal contrast {cr_f} < 7000")
+            val cr_a0 = _fast_wcag_contrast_milli(sp.accent, p_top, srgb_lut)
+            val cr_a1 = _fast_wcag_contrast_milli(sp.accent, p_bot, srgb_lut)
+            val cr_a = if cr_a0 < cr_a1: cr_a0 else: cr_a1
+            if cr_a < min_accent_cr:
+                min_accent_cr = cr_a
+            if cr_a < 4500:
+                failures.push("{sp.app_id}@{tid} accent contrast {cr_a} < 4500")
+
+    if iceman_count != 4:
+        failures.push("expected 4 iceman brand marks, got {iceman_count}")
+    if loader_badge != "Lo":
+        failures.push("expected loader tui_badge 'Lo', got '{loader_badge}'")
+
+    val rights_blocked = studio_icon_is_rights_held("ref.hugeicons.github")
+    if not rights_blocked:
+        failures.push("rights-held third-party trademark did not block")
+
+    val bg = rgb(13, 19, 34)
+    var eng = Engine2D.create_with_backend(140, 64, "software")
+    eng.clear(bg)
+    draw_studio_app_icon(eng, "iceman", "liquid_dark", 10, 14, 36)
+    draw_studio_app_icon(eng, "loader", "aqua_light", 56, 14, 36)
+    val px = eng.read_pixels()
+    eng.shutdown()
+    var non_bg: i64 = 0
+    var pi: i64 = 0
+    while pi < px.len():
+        if px[pi] != bg:
+            non_bg = non_bg + 1
+        pi = pi + 1
+    if non_bg < 100:
+        failures.push("v2 rendered sample non-bg pixels {non_bg} < 100")
+
+    val ok = failures.len() == 0
+    val verdict = if ok:
+        "PASS|v2_apps={specs.len()}|iceman={iceman_count}|actions={reg_actions.len()}|ids={all_216.len()}|badges={badges.len()}"
+    else:
+        "FAIL|{failures[0]}"
+
+    StudioIconCatalogV2AuditResult(
+        ok: ok,
+        verdict: verdict,
+        app_icon_count: specs.len(),
+        registered_action_count: reg_actions.len(),
+        canonical_action_id_count: all_216.len(),
+        iceman_brand_count: iceman_count,
+        max_plate_delta_pct: max_delta_pct,
+        min_focal_contrast_milli: min_focal_cr,
+        min_accent_contrast_milli: min_accent_cr,
+        unique_tui_badge_count: badges.len(),
+        rights_hold_blocked: rights_blocked,
+        rendered_sample_non_bg: non_bg,
+        failures: failures
+    )
+
+# reason: Search 60-app v2 catalog + 216 canonical IDs via BMH while blocking rights-held trademarks
+@allow(primitive_api)
+pub fn search_studio_catalog_v2_cached(cache: BoundedByteLruCache, query: text) -> (BoundedByteLruCache, ShowcaseCatalogSearchResult):
+    """Search Studio themes, 60 v2 apps, 31 registered actions, and 216 canonical action IDs."""
+    var copied_entries: [BoundedCacheEntry] = []
+    for entry in cache.entries:
+        copied_entries.push(entry)
+    var next_cache = BoundedByteLruCache(
+        max_entries: cache.max_entries,
+        max_total_bytes: cache.max_total_bytes,
+        entries: copied_entries,
+        current_bytes: cache.current_bytes,
+        peak_bytes: cache.peak_bytes,
+        hits: cache.hits,
+        misses: cache.misses,
+        evictions: cache.evictions,
+        rejected_oversize: cache.rejected_oversize
+    )
+    val clean_query = query.trim()
+    if studio_icon_is_rights_held(clean_query):
+        return (
+            next_cache,
+            ShowcaseCatalogSearchResult(
+                query: query,
+                cache_hit: false,
+                matched_ids: [],
+                match_count: 0
+            )
+        )
+    val cache_key = "studio_catalog_v2:" + clean_query.lower()
+    val cached_payload = next_cache.get(cache_key)
+    match cached_payload:
+        case Some(payload):
+            val cached_ids = _decode_catalog_matches(payload)
+            return (
+                next_cache,
+                ShowcaseCatalogSearchResult(
+                    query: query,
+                    cache_hit: true,
+                    matched_ids: cached_ids,
+                    match_count: cached_ids.len().to_i64()
+                )
+            )
+        case None:
+            pass_dn
+
+    var matched: [text] = []
+    if clean_query != "":
+        val policy = TextSearchCasePolicy.AsciiCaseFold
+        val limit_one = TextSearchLimit(value: 1)
+
+        for tid in studio_showcase_all_theme_ids():
+            if bmh_search_text(tid, clean_query, policy, limit_one).total_matches.value > 0:
+                if not _contains_catalog_id(matched, tid):
+                    matched.push(tid)
+
+        for sp in studio_icon_all_60_app_specs():
+            val id_hit = bmh_search_text(sp.app_id, clean_query, policy, limit_one).total_matches.value > 0
+            val name_hit = bmh_search_text(sp.display_name, clean_query, policy, limit_one).total_matches.value > 0
+            if id_hit or name_hit:
+                if not _contains_catalog_id(matched, sp.app_id):
+                    matched.push(sp.app_id)
+
+        for act in studio_icon_registered_31_action_specs():
+            if bmh_search_text(act.action_id, clean_query, policy, limit_one).total_matches.value > 0:
+                if not _contains_catalog_id(matched, act.action_id):
+                    matched.push(act.action_id)
+
+        for aid in studio_icon_all_216_action_ids():
+            if bmh_search_text(aid, clean_query, policy, limit_one).total_matches.value > 0:
+                if not _contains_catalog_id(matched, aid):
+                    matched.push(aid)
 
     val encoded = _encode_catalog_matches(matched)
     val _ = next_cache.put(cache_key, encoded, 0)
