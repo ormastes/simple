@@ -1,6 +1,11 @@
 # Standalone trace parent qualification
 
-TODO 1255 remains open. The ordinary test command still refuses trace mode.
+TODO 1255 remains open. The ordinary test command admits trace mode only by
+delegating to this same parent before runner setup, when all seven pins are set:
+`SIMPLE_TRACE_WORKER`, `SIMPLE_TRACE_DB_CLI`, `SIMPLE_TRACE_SUBJECT_ID`,
+`SIMPLE_TRACE_EXPECTATION_ID`, `SIMPLE_TRACE_LANE_ID`, `SIMPLE_TRACE_SHARD_ID`
+and `SIMPLE_TRACE_SOURCE_SHA256` (the positional arguments below). Otherwise it
+refuses and names the missing pins (`trace_public_admission.spl`).
 The standalone source entry is `src/app/test_runner_new/trace_qualification_main.spl`.
 Run it from the root of a dedicated clean checkout. A successful launch
 writes TestDB and the test report. Use a fresh checkout for each independent
