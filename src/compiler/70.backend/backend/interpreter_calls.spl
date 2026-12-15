@@ -27,6 +27,11 @@ use compiler.backend.env.{
     invoke_jit_dispatch
 }
 use compiler.backend.interpreter.{InterpreterBackendImpl, itrace, interp_trace_enabled}
+use compiler.backend.spy_hir_interp_hook_v1.{
+    spy_hir_record_fn_enter_v1, spy_hir_family_enabled_v1,
+    spy_hir_pool_acquire_v1, spy_hir_pool_release_v1, spy_hir_check_pool_read_v1
+}
+use std.common.trace.sanitizer_profile_v1.{SanitizerFamilyV1}
 use compiler.backend.interpreter_aop_weave.*
 use compiler.backend.interpreter_run_abi.{interpreter_run_abi_typed}
 use std.nogc_sync_mut.io.process_ops.{eprint}
@@ -775,8 +780,75 @@ impl InterpreterBackendImpl:
             has_type_owner: ctx.has_type_owner,
             strict_mem: ctx.strict_mem,
             has_jit_dispatch: ctx.has_jit_dispatch,
-            jit_dispatch_id: ctx.jit_dispatch_id
+            jit_dispatch_id: ctx.jit_dispatch_id,
+            spy_session: ctx.spy_session
         )
+
+    fn _spy_arg_int_v1(args: [Value], idx: i64, default_val: i64) -> i64:
+        if idx >= 0 and idx < args.len():
+            match args[idx]:
+                case Value.Int(v): return v
+                case _: return default_val
+        default_val
+
+    fn try_dispatch_spy_pool_intrinsic_v1(name: text, args: [Value], ctx: EvalContext, span: Span) -> Result<Value, BackendError>?:
+        if name != "__spy_pool_acquire_v1" and name != "__spy_pool_release_v1" and name != "__spy_pool_read_v1":
+            return None
+        val slot_id = self._spy_arg_int_v1(args, 0, 0)
+        val tracked = spy_hir_family_enabled_v1(
+            ctx.spy_session,
+            ctx.module.name,
+            ctx.env.spy_active_fn,
+            SanitizerFamilyV1.Address,
+            false
+        )
+        if name == "__spy_pool_acquire_v1":
+            val payload = self._spy_arg_int_v1(args, 1, 0)
+            val extent = self._spy_arg_int_v1(args, 2, 8)
+            if tracked:
+                if val sess = ctx.spy_session:
+                    val g = spy_hir_pool_acquire_v1(sess, slot_id as u64, payload, extent)
+                    return Some(Ok(Value.Int(g as i64)))
+            var next_g: i64 = 1
+            if ctx.env.spy_unmonitored_pool_gens.has(slot_id):
+                next_g = ctx.env.spy_unmonitored_pool_gens[slot_id] + 1
+            ctx.env.spy_unmonitored_pool_gens[slot_id] = next_g
+            ctx.env.spy_unmonitored_pool_vals[slot_id] = payload
+            return Some(Ok(Value.Int(next_g)))
+        elif name == "__spy_pool_release_v1":
+            val expected_g = self._spy_arg_int_v1(args, 1, 0)
+            if tracked:
+                if val sess = ctx.spy_session:
+                    val ok_r = spy_hir_pool_release_v1(sess, slot_id as u64, expected_g as u64)
+                    return Some(Ok(Value.Int(if ok_r: 1 else: 0)))
+            return Some(Ok(Value.Int(1)))
+        elif name == "__spy_pool_read_v1":
+            val expected_g = self._spy_arg_int_v1(args, 1, 0)
+            val off = self._spy_arg_int_v1(args, 2, 0)
+            val wid = self._spy_arg_int_v1(args, 3, 8)
+            if tracked:
+                if val sess = ctx.spy_session:
+                    val (chk, val_opt) = spy_hir_check_pool_read_v1(
+                        sess,
+                        slot_id as u64,
+                        expected_g as u64,
+                        off,
+                        wid,
+                        ctx.module.name,
+                        ctx.env.spy_active_fn,
+                        span.file,
+                        span.line,
+                        span.col
+                    )
+                    if not chk.ok and sess.stop_before_effect:
+                        return Some(Err(BackendError.runtime_error("spy pre-effect pool read fault", Some(span))))
+                    if val pv = val_opt:
+                        return Some(Ok(Value.Int(pv)))
+                    return Some(Ok(Value.Int(0)))
+            if ctx.env.spy_unmonitored_pool_vals.has(slot_id):
+                return Some(Ok(Value.Int(ctx.env.spy_unmonitored_pool_vals[slot_id])))
+            return Some(Ok(Value.Int(0)))
+        None
 
     fn call_function(fn_value: Value, args: [Value], ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
         val tracing = interp_trace_enabled()
@@ -790,6 +862,8 @@ impl InterpreterBackendImpl:
                 val f_t: FunctionValue = f
                 if tracing:
                     itrace("[CF] name={f_t.name}")
+                if val spy_res = self.try_dispatch_spy_pool_intrinsic_v1(f_t.name, args, ctx, span):
+                    return spy_res
                 # Check for builtin functions first (single lookup)
                 val bcode = lookup_builtin_or_special_code(f_t.name)
                 if bcode != 0:
@@ -866,6 +940,9 @@ impl InterpreterBackendImpl:
                 case _: ()
             # Todo 1138: a body-less `@extern("runtime", "rt_x")` alias binds `rt_x`.
             val abi_name = if fn_.extern_link_name != "": fn_.extern_link_name else: fn_.name
+            if val spy_ext = self.try_dispatch_spy_pool_intrinsic_v1(abi_name, args, ctx, fn_.span):
+                decrement_recursion_depth()
+                return spy_ext
             if val result = self.try_extern_run_abi(abi_name, owner, args, optional_return, ctx):
                 if has_aop:
                     match result:
@@ -884,6 +961,10 @@ impl InterpreterBackendImpl:
         # advice for interpreted calls. See interpreter_aop_weave.spl.
         val frame_depth = ctx.env.scope_depth()
         val caller_base = ctx.env.enter_frame()
+        val prev_spy_fn = ctx.env.spy_active_fn
+        ctx.env.spy_active_fn = fn_.name
+        if ctx.spy_session.is_some():
+            spy_hir_record_fn_enter_v1(ctx.spy_session, ctx.module.name, fn_.name)
 
         # Bind parameters
         val n_params = fn_.params.len()
@@ -912,10 +993,12 @@ impl InterpreterBackendImpl:
                 match self.eval_expr(param.default, ctx):
                     case Ok(dv): dv
                     case Err(e):
+                        ctx.env.spy_active_fn = prev_spy_fn
                         ctx.env.leave_frame(frame_depth, caller_base)
                         decrement_recursion_depth()
                         return Err(e)
             else:
+                ctx.env.spy_active_fn = prev_spy_fn
                 ctx.env.leave_frame(frame_depth, caller_base)
                 decrement_recursion_depth()
                 return Err(BackendError.runtime_error("missing argument for parameter {param.name}", Some(fn_.span)))
@@ -941,6 +1024,7 @@ impl InterpreterBackendImpl:
                 if e.kind == BackendErrorKind.ControlFlow and e.message == "return":
                     result = e.ctl_value ?? Value.Nil
                 else:
+                    ctx.env.spy_active_fn = prev_spy_fn
                     ctx.env.leave_frame(frame_depth, caller_base)
                     decrement_recursion_depth()
                     return Err(e)
@@ -962,6 +1046,7 @@ impl InterpreterBackendImpl:
                             out_idx.push(j)
                             out_vals.push(final_v)
                 j = j + 1
+        ctx.env.spy_active_fn = prev_spy_fn
         ctx.env.leave_frame(frame_depth, caller_base)
         decrement_recursion_depth()
         # AOP hook (task #31): weave after_success/after_error advice.

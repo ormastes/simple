@@ -20,9 +20,19 @@ use compiler.mir.mir_instruction_support.{MirCallOrigin}
 use compiler.interp.mir_interp_runtime.{mir_interp_runtime_arity_v1, mir_interp_integer_collection_arity_v1}
 use compiler.interp.execir.{ExecIrModule, ExecIrArenaCtx, execir_encode_call, execir_binop_code}
 use compiler.interp.mir_simd_interpreter.{MirSimdState, MirSimdShape}
+use std.common.rt_base.semantic_origin_v1.{
+    SemanticBuildIdV1, SemanticOriginV1, MirCheckOpKindV1
+}
+use std.common.rt_base.checked_ops_v1.{checked_op_error_name_v1}
+use std.common.trace.sanitizer_profile_v1.{SanitizerFamilyV1}
 use compiler.interp.spy_checked_dispatch_v1.{
     SpyInterpPlanSnapshotV1, InterpEngineRouteV1,
-    spy_interp_fn_selected_v1, spy_interp_select_route_v1
+    spy_interp_fn_selected_v1, spy_interp_select_route_v1,
+    spy_interp_family_enabled_for_fn_v1, spy_interp_record_fn_route_v1,
+    spy_interp_check_i64_binop_v1, spy_interp_record_uninit_local_v1,
+    spy_interp_record_bounds_fault_v1, spy_interp_pool_acquire_v1,
+    spy_interp_pool_release_v1, spy_interp_check_pool_read_v1,
+    spy_interp_check_masked_gather_v1
 }
 use compiler.common.diagnostics.span.{Span}
 use std.io_runtime.{env_get_opt}
@@ -175,6 +185,8 @@ class MirInterpreter:
     simd_state: MirSimdState
     spy_plan: SpyInterpPlanSnapshotV1?
     spy_module: text  # Module the Spy plan was attached for; "" until a plan is set
+    spy_unmonitored_pool_gens: {i64: i64}
+    spy_unmonitored_pool_vals: {i64: i64}
 
 impl MirInterpreter:
     static fn create() -> MirInterpreter:
@@ -240,7 +252,9 @@ impl MirInterpreter:
             pending_exception_type_tag: 0,
             simd_state: MirSimdState.create(),
             spy_plan: None,
-            spy_module: ""
+            spy_module: "",
+            spy_unmonitored_pool_gens: {},
+            spy_unmonitored_pool_vals: {}
         )
 
     fn execir_memo_size() -> i64:
@@ -439,6 +453,14 @@ impl MirInterpreter:
             return Some(InterpError.UnsupportedOperation(op: "SIMD interpreter: gather index shape mismatch"))
         val index_lanes = index_lanes_opt.unwrap()
         val base_addr = self.get_operand(base)
+        if spy_interp_family_enabled_for_fn_v1(self.spy_plan, self.spy_module, self.current_function, SanitizerFamilyV1.Address, false):
+            if val plan = self.spy_plan:
+                if self.aggregate_sizes.contains(base_addr):
+                    val extent = self.aggregate_sizes[base_addr] * 8
+                    val full_mask = ((1 << shape.lanes) - 1) as u64
+                    val m_out = spy_interp_check_masked_gather_v1(plan, index_lanes, full_mask, 8, extent, self._spy_origin_v1(MirCheckOpKindV1.MaskedGather, None))
+                    if not m_out.ok and plan.stop_before_effect:
+                        return Some(InterpError.OutOfBounds(index: index_lanes[m_out.first_failing_lane], size: self.aggregate_sizes[base_addr]))
         var lanes: [i64] = []
         for index in index_lanes:
             lanes.push(self.get_local(LocalId(id: base_addr + (index * 8))))
@@ -585,7 +607,15 @@ impl MirInterpreter:
                 const_err
 
             case Copy(dest, src):
-                if self.strict_mode and not self.is_local_set(src):
+                val mem_checked = spy_interp_family_enabled_for_fn_v1(self.spy_plan, self.spy_module, self.current_function, SanitizerFamilyV1.Memory, false)
+                if (self.strict_mode or mem_checked) and not self.is_local_set(src):
+                    if val plan = self.spy_plan:
+                        if mem_checked:
+                            spy_interp_record_uninit_local_v1(plan, src.id, "Copy", self._spy_origin_v1(MirCheckOpKindV1.BufferLoad, inst.span))
+                            if not self.strict_mode and not plan.stop_before_effect:
+                                val value = self.get_local(src)
+                                self.set_local(dest, value)
+                                return None
                     print "PANIC: strict-interp uninitialized-local-read: Copy reads v{src.id} before any write, at {self._format_span(inst.span)}"
                     return Some(InterpError.RuntimeError(message: "strict-interp:uninitialized-local-read Copy v{src.id} at {self._format_span(inst.span)}"))
                 val value = self.get_local(src)
@@ -593,7 +623,15 @@ impl MirInterpreter:
                 None
 
             case Move(dest, src):
-                if self.strict_mode and not self.is_local_set(src):
+                val mem_checked = spy_interp_family_enabled_for_fn_v1(self.spy_plan, self.spy_module, self.current_function, SanitizerFamilyV1.Memory, false)
+                if (self.strict_mode or mem_checked) and not self.is_local_set(src):
+                    if val plan = self.spy_plan:
+                        if mem_checked:
+                            spy_interp_record_uninit_local_v1(plan, src.id, "Move", self._spy_origin_v1(MirCheckOpKindV1.BufferLoad, inst.span))
+                            if not self.strict_mode and not plan.stop_before_effect:
+                                val value = self.get_local(src)
+                                self.set_local(dest, value)
+                                return None
                     print "PANIC: strict-interp uninitialized-local-read: Move reads v{src.id} before any write, at {self._format_span(inst.span)}"
                     return Some(InterpError.RuntimeError(message: "strict-interp:uninitialized-local-read Move v{src.id} at {self._format_span(inst.span)}"))
                 val value = self.get_local(src)
@@ -602,7 +640,7 @@ impl MirInterpreter:
                 None
 
             case BinOp(dest, op, left, right):
-                self.execute_binop(dest, op, left, right)
+                self._spy_check_binop_for_inst(inst.span, dest, op, left, right, false)
 
             case UnaryOp(dest, op, operand):
                 self.execute_unaryop(dest, op, operand)
@@ -621,6 +659,7 @@ impl MirInterpreter:
             case Load(dest, ptr):
                 val addr = self.get_operand(ptr)
                 if not self._array_slot_valid(addr):
+                    self._spy_record_bounds_if_active(inst.span, addr, 0, "Load")
                     return Some(InterpError.RuntimeError(message: "E-INTERP-ARRAY-Bounds: load through an invalid element address"))
                 # Interpret addr as local ID for now
                 val local_id = LocalId(id: addr)
@@ -631,6 +670,7 @@ impl MirInterpreter:
             case Store(ptr, value):
                 val addr = self.get_operand(ptr)
                 if not self._array_slot_valid(addr):
+                    self._spy_record_bounds_if_active(inst.span, addr, 0, "Store")
                     return Some(InterpError.RuntimeError(message: "E-INTERP-ARRAY-Bounds: store through an invalid element address"))
                 val val_to_store = self.get_operand(value)
                 val local_id = LocalId(id: addr)
@@ -657,6 +697,7 @@ impl MirInterpreter:
                     # One-past-end is a valid pointer, but cannot be loaded or
                     # stored. Keep that distinction at the virtual heap boundary.
                     if array_index < 0 or array_index > elements.len():
+                        self._spy_record_bounds_if_active(inst.span, array_index, elements.len(), "GetElementPtr")
                         return Some(InterpError.RuntimeError(message: "E-INTERP-ARRAY-Bounds: index {array_index}"))
                     val address = self.next_aggregate_id
                     self.next_aggregate_id = address + 8
@@ -699,6 +740,7 @@ impl MirInterpreter:
                 if self.runtime_arrays.contains(base_val):
                     val elements = self.runtime_arrays[base_val]
                     if field < 0 or field >= elements.len():
+                        self._spy_record_bounds_if_active(inst.span, field, elements.len(), "GetField")
                         return Some(InterpError.RuntimeError(message: "E-INTERP-ARRAY-Bounds: field {field}"))
                     self.set_local(dest, elements[field])
                     return None
@@ -714,6 +756,7 @@ impl MirInterpreter:
                 val val_to_set = self.get_operand(value)
                 if self.runtime_arrays.contains(base_val):
                     if field < 0 or field >= self.runtime_arrays[base_val].len():
+                        self._spy_record_bounds_if_active(inst.span, field, self.runtime_arrays[base_val].len(), "SetField")
                         return Some(InterpError.RuntimeError(message: "E-INTERP-ARRAY-Bounds: field {field}"))
                     self.runtime_arrays[base_val][field] = val_to_set
                     return None
@@ -723,13 +766,13 @@ impl MirInterpreter:
                 None
 
             case Call(dest, call_target, args):
-                val call_result = self._dispatch_call_operand(call_target, args)
+                val call_result = self._dispatch_call_operand_at(call_target, args, inst.span)
                 if call_result[1].?: return call_result[1]
                 if dest.?: self.set_local(dest.unwrap(), call_result[0] ?? 0)
                 None
 
             case CallIndirect(dest, ptr, args, sig):
-                val call_result = self._dispatch_call_operand(ptr, args)
+                val call_result = self._dispatch_call_operand_at(ptr, args, inst.span)
                 if call_result[1].?: return call_result[1]
                 if dest.?: self.set_local(dest.unwrap(), call_result[0] ?? 0)
                 None
@@ -740,7 +783,7 @@ impl MirInterpreter:
                 # Handled here (not in _execute_intrinsic) because lowering may
                 # discard the dest, so a returned value would be silently lost.
                 if name == "bounds_check":
-                    return self._execute_bounds_check(dest, args)
+                    return self._execute_bounds_check_at(inst.span, dest, args)
                 # abort as an *instruction* was a silent 0-return no-op; the
                 # Abort terminator already errors — keep instruction parity.
                 if name == "abort":
@@ -884,10 +927,7 @@ impl MirInterpreter:
             case CheckedBinOp(dest, op, left, right):
                 # Miri-mode or Spy-selected function: real overflow checking;
                 # unselected ExecIR fast path stays untouched.
-                if self.strict_mode or spy_interp_fn_selected_v1(self.spy_plan, self.spy_module, self.current_function):
-                    self._execute_checked_binop(inst.span, dest, op, left, right)
-                else:
-                    self.execute_binop(dest, op, left, right)
+                self._spy_check_binop_for_inst(inst.span, dest, op, left, right, true)
 
             # ----------------------------------------------------------------
             # Lane C8 (interpreter coverage, hardening plan 2026-08-21 sections
@@ -1277,11 +1317,119 @@ impl MirInterpreter:
     # Call Support
     # ========================================================================
 
+    fn _spy_origin_v1(op_kind: MirCheckOpKindV1, span: Span?) -> SemanticOriginV1:
+        var file_s = "<mir>"
+        var line_u: u32 = 0
+        var col_u: u32 = 0
+        if val sp = span:
+            file_s = sp.file
+            line_u = sp.line as u32
+            col_u = sp.col as u32
+        SemanticOriginV1(
+            build_id: SemanticBuildIdV1(digest: "sha256:mir-interp-v1"),
+            module_name: self.spy_module,
+            canonical_fn: self.current_function,
+            source_file: file_s,
+            line: line_u,
+            column: col_u,
+            inline_parent_sites: [],
+            op_kind: op_kind,
+            discriminator: 1,
+            synthetic: false
+        )
+
+    me _spy_record_bounds_if_active(span: Span?, index: i64, length: i64, op_name: text):
+        # Required language bounds checks cannot be suppressed by @no_sanitize (S23).
+        if spy_interp_family_enabled_for_fn_v1(self.spy_plan, self.spy_module, self.current_function, SanitizerFamilyV1.Address, true):
+            if val plan = self.spy_plan:
+                spy_interp_record_bounds_fault_v1(plan, index, length, op_name, self._spy_origin_v1(MirCheckOpKindV1.BufferLoad, span))
+
+    me _spy_check_binop_for_inst(span: Span?, dest: LocalId, op: MirBinOp, left: MirOperand, right: MirOperand, is_checked_inst: bool) -> InterpError?:
+        if val plan = self.spy_plan:
+            if spy_interp_family_enabled_for_fn_v1(self.spy_plan, self.spy_module, self.current_function, SanitizerFamilyV1.Undefined, false):
+                val op_name = match op:
+                    case Add: "Add"
+                    case Sub: "Sub"
+                    case Mul: "Mul"
+                    case Div: "Div"
+                    case Rem: "Rem"
+                    case Shl: "Shl"
+                    case Shr: "Shr"
+                    case _: ""
+                if op_name != "":
+                    val l = self.get_operand(left)
+                    val r = self.get_operand(right)
+                    val op_kind = match op_name:
+                        case "Add": MirCheckOpKindV1.CheckedAddI64
+                        case "Sub": MirCheckOpKindV1.CheckedSubI64
+                        case "Mul": MirCheckOpKindV1.CheckedMulI64
+                        case "Div" | "Rem": MirCheckOpKindV1.CheckedDivI64
+                        case _: MirCheckOpKindV1.CheckedShiftI64
+                    val out = spy_interp_check_i64_binop_v1(plan, op_name, l, r, self._spy_origin_v1(op_kind, span))
+                    if not out.ok:
+                        if plan.stop_before_effect or self.strict_mode:
+                            return Some(InterpError.RuntimeError(message: "spy-checked-interp:{op_name} {checked_op_error_name_v1(out.error)} at {self._format_span(span)}"))
+                    else:
+                        self.set_local(dest, out.value)
+                        return None
+        if is_checked_inst and (self.strict_mode or spy_interp_fn_selected_v1(self.spy_plan, self.spy_module, self.current_function)):
+            return self._execute_checked_binop(span, dest, op, left, right)
+        self.execute_binop(dest, op, left, right)
+
+    me _dispatch_spy_pool_intrinsic(name: text, args: [MirOperand], span: Span?) -> (i64?, InterpError?)?:
+        if name != "__spy_pool_acquire_v1" and name != "__spy_pool_release_v1" and name != "__spy_pool_read_v1":
+            return None
+        var vals: [i64] = []
+        for a in args:
+            vals.push(self.get_operand(a))
+        val addr_checked = spy_interp_family_enabled_for_fn_v1(self.spy_plan, self.spy_module, self.current_function, SanitizerFamilyV1.Address, false)
+        if addr_checked:
+            if val plan = self.spy_plan:
+                if name == "__spy_pool_acquire_v1":
+                    if vals.len() < 3:
+                        return Some((None, Some(InterpError.RuntimeError(message: "__spy_pool_acquire_v1 expects 3 args"))))
+                    val acq = spy_interp_pool_acquire_v1(plan, vals[0] as u64, vals[1], vals[2])
+                    return Some((Some(acq.0 as i64), None))
+                if name == "__spy_pool_release_v1":
+                    if vals.len() < 2:
+                        return Some((None, Some(InterpError.RuntimeError(message: "__spy_pool_release_v1 expects 2 args"))))
+                    val rel = spy_interp_pool_release_v1(plan, vals[0] as u64, vals[1] as u64)
+                    return Some((Some(if rel: 1 else: 0), None))
+                if name == "__spy_pool_read_v1":
+                    if vals.len() < 4:
+                        return Some((None, Some(InterpError.RuntimeError(message: "__spy_pool_read_v1 expects 4 args"))))
+                    val chk = spy_interp_check_pool_read_v1(plan, vals[0] as u64, vals[1] as u64, vals[2], vals[3], self._spy_origin_v1(MirCheckOpKindV1.PoolHandleRead, span), None)
+                    if chk.0.ok:
+                        return Some((Some(chk.1 ?? 0), None))
+                    if plan.stop_before_effect:
+                        return Some((None, Some(InterpError.RuntimeError(message: "spy-checked-interp:pool-read-fault {checked_op_error_name_v1(chk.0.error)} at {self._format_span(span)}"))))
+                    return Some((Some(0), None))
+        # Unchecked / erased mode: execute minimal slot table without Spy findings
+        if name == "__spy_pool_acquire_v1":
+            if vals.len() < 3:
+                return Some((None, Some(InterpError.RuntimeError(message: "__spy_pool_acquire_v1 expects 3 args"))))
+            val slot_id = vals[0]
+            val next_g = (self.spy_unmonitored_pool_gens.get(slot_id) ?? 0) + 1
+            self.spy_unmonitored_pool_gens[slot_id] = next_g
+            self.spy_unmonitored_pool_vals[slot_id] = vals[1]
+            return Some((Some(next_g), None))
+        if name == "__spy_pool_release_v1":
+            return Some((Some(1), None))
+        if vals.len() < 4:
+            return Some((None, Some(InterpError.RuntimeError(message: "__spy_pool_read_v1 expects 4 args"))))
+        val raw_val = self.spy_unmonitored_pool_vals.get(vals[0]) ?? 0
+        Some((Some(raw_val), None))
+
     me _dispatch_call_operand(target: MirOperand, args: [MirOperand]) -> (i64?, InterpError?):
+        self._dispatch_call_operand_at(target, args, None)
+
+    me _dispatch_call_operand_at(target: MirOperand, args: [MirOperand], span: Span?) -> (i64?, InterpError?):
         val name_opt = _extract_func_name(target)
         if not name_opt.?:
             return (None, Some(InterpError.UnsupportedOperation(op: "E-INTERP-CALL-Target: callable has no supported direct target")))
         val name = name_opt.unwrap()
+        if val pool_res = self._dispatch_spy_pool_intrinsic(name, args, span):
+            return pool_res
         match target.call_origin:
             case MirCallOrigin.Source:
                 val callee = self._resolve_function(name)
@@ -1306,7 +1454,7 @@ impl MirInterpreter:
                             val error = self.last_error
                             self.last_error = None
                             return (None, error)
-                    return self._dispatch_runtime_call(name, values)
+                    return self._dispatch_runtime_call(name, values, span)
                 # Built-in interpreter runtime bridge owns the 11 array/async
                 # hooks above unconditionally so source definitions cannot
                 # intercept MirCallOrigin.Runtime calls to them. For runtime
@@ -1317,9 +1465,16 @@ impl MirInterpreter:
                     return self._call_function(modeled, args)
                 return (None, Some(InterpError.UnsupportedOperation(op: "E-INTERP-RUNTIME-Unknown: no runtime owner for '{name}'")))
 
-    me _dispatch_runtime_call(name: text, args: [i64]) -> (i64?, InterpError?):
+    me _dispatch_runtime_call(name: text, args: [i64], span: Span?) -> (i64?, InterpError?):
         # Virtual arrays belong to the interpreter, not a callee's pooled local
         # frame. Never pass these synthetic handles to native runtime FFI.
+        if name == "rt_trap_div_zero":
+            val is_mod = args.len() > 0 and args[0] != 0
+            if spy_interp_family_enabled_for_fn_v1(self.spy_plan, self.spy_module, self.current_function, SanitizerFamilyV1.Undefined, false):
+                if val plan = self.spy_plan:
+                    val op_tag = if is_mod: "Rem" else: "Div"
+                    val _ = spy_interp_check_i64_binop_v1(plan, op_tag, 1, 0, self._spy_origin_v1(MirCheckOpKindV1.CheckedDivI64, span))
+            return (None, Some(InterpError.DivisionByZero(message: if is_mod: "Integer modulo" else: "Integer division")))
         if name == "rt_array_new":
             # Match core_array.array_new_with_flags: small/negative capacity
             # still creates an empty array; excessive capacity is refused.
@@ -1328,12 +1483,12 @@ impl MirInterpreter:
             self.next_aggregate_id = handle + 8
             self.runtime_arrays[handle] = []
             return (Some(handle), None)
-        if name == "rt_array_push" or name == "rt_array_len" or name == "rt_array_get" or name == "rt_array_set":
+        if name == "rt_array_push" or name == "rt_array_len" or name == "rt_array_get" or name == "rt_array_set" or name == "rt_index_get":
             val handle = args[0]
             if not self.runtime_arrays.contains(handle):
                 # These are the known ABI's failure values, not an unresolved
                 # call fallback: get returns tagged nil, length/status return 0.
-                return (Some(if name == "rt_array_get": 3 else: 0), None)
+                return (Some(if name == "rt_array_get" or name == "rt_index_get": 3 else: 0), None)
             if name == "rt_array_push":
                 self.runtime_arrays[handle].push(args[1])
                 return (Some(1), None)
@@ -1341,13 +1496,18 @@ impl MirInterpreter:
             if name == "rt_array_len": return (Some(arr_len), None)
             val index = if args[1] < 0: arr_len + args[1] else: args[1]
             if index < 0 or index >= arr_len:
-                return (Some(if name == "rt_array_get": 3 else: 0), None)
-            if name == "rt_array_get": return (Some(self.runtime_arrays[handle][index]), None)
+                self._spy_record_bounds_if_active(span, args[1], arr_len, name)
+                if val plan = self.spy_plan:
+                    if plan.stop_before_effect and spy_interp_family_enabled_for_fn_v1(self.spy_plan, self.spy_module, self.current_function, SanitizerFamilyV1.Address, true):
+                        return (None, Some(InterpError.OutOfBounds(index: args[1], size: arr_len)))
+                return (Some(if name == "rt_array_get" or name == "rt_index_get": 3 else: 0), None)
+            if name == "rt_array_get" or name == "rt_index_get": return (Some(self.runtime_arrays[handle][index]), None)
             self.runtime_arrays[handle][index] = args[2]
             return (Some(1), None)
         # Collection membership owners. Values are already interpreter words,
         # so boxing is identity; keys compare by that word (integers only).
-        if name == "rt_value_int_wide": return (Some(args[0]), None)
+        if name == "rt_value_int_wide" or name == "rt_value_as_int_wide" or name == "rt_value_as_u64": return (Some(args[0]), None)
+        if name == "rt_array_free": return (Some(0), None)
         if name == "rt_contains" or name == "rt_dict_contains":
             self.membership_runtime_calls = self.membership_runtime_calls + 1
         if name == "rt_contains":
@@ -1480,6 +1640,8 @@ impl MirInterpreter:
         if not increment_recursion_depth():
             val depth_limit = get_max_recursion_depth()
             return (None, Some(InterpError.RuntimeError(message: "Stack overflow: recursion depth exceeded limit ({depth_limit}) in {callee.name}")))
+
+        spy_interp_record_fn_route_v1(self.spy_plan, callee.name, self.spy_route_for_fn_v1(callee.name))
 
         # Evaluate arguments before saving state
         var arg_values: [i64] = []
@@ -1730,6 +1892,9 @@ impl MirInterpreter:
         0
 
     me _execute_bounds_check(dest: LocalId?, args: [MirOperand]) -> InterpError?:
+        self._execute_bounds_check_at(None, dest, args)
+
+    me _execute_bounds_check_at(span: Span?, dest: LocalId?, args: [MirOperand]) -> InterpError?:
         """Loud OOB trap — parity with runtime.c __simple_intrinsic_bounds_check
         (PANIC + exit(1)) and the tree-walk interpreter's index checks."""
         if args.len() < 2:
@@ -1738,6 +1903,7 @@ impl MirInterpreter:
         val index = self.get_operand(args[0])
         val len = self.get_operand(args[1])
         if index < 0 or index >= len:
+            self._spy_record_bounds_if_active(span, index, len, "bounds_check")
             print "error: semantic: array index out of bounds: index is {index} but length is {len}"
             return Some(InterpError.OutOfBounds(index: index, size: len))
         if dest.?:
@@ -1940,6 +2106,67 @@ impl MirInterpreter:
         val fp = self._execir_fingerprint(func)
         "{func.name}#{func.blocks.len()}#{func.locals.len()}#{fp.0}_{fp.1}"
 
+    me execute_function_with_args(func: MirFunction, arg_values: [i64]) -> (i64?, InterpError?):
+        """Execute a MIR function with explicit integer argument values."""
+        if arg_values.len() == 0:
+            return self.execute_function(func)
+        spy_interp_record_fn_route_v1(self.spy_plan, func.name, self.spy_route_for_fn_v1(func.name))
+        if self.debug_enabled:
+            debug("interp", "Executing function with args: {func.name} ({func.blocks.len()} blocks, {func.locals.len()} locals)")
+        self.current_function = func.name
+        self.error_frames = []
+        for block in func.blocks:
+            self._set_block(block)
+        for local in func.locals:
+            var init_val: i64 = 0
+            match local.kind:
+                case Arg(index):
+                    if index < arg_values.len():
+                        init_val = arg_values[index]
+                case _: ()
+            val lid = local.id.id
+            if lid >= 0 and lid < MIR_DENSE_ID_CAP:
+                while self.dense_locals.len() <= lid:
+                    self.dense_locals.push(0)
+                    self.dense_locals_set.push(false)
+                self.dense_locals[lid] = init_val
+                self.dense_locals_set[lid] = true
+            else:
+                self.locals[lid] = init_val
+        self.current_block = Some(func.entry_block.id)
+        self.previous_block = None
+        self.has_returned = false
+        self.return_value = None
+        var step_count: i64 = 0
+        val exec_limit = get_fault_execution_limit()
+        var has_block = true
+        while has_block and not self.has_returned:
+            if exec_limit > 0 and step_count >= exec_limit:
+                self._record_error_frame()
+                return (None, Some(InterpError.RuntimeError(message: "Execution limit ({exec_limit}) exceeded")))
+            if (step_count & 63) == 0 and not loop_safety_fast_ok():
+                self._record_error_frame()
+                return (None, Some(InterpError.RuntimeError(message: "Execution timeout exceeded")))
+            match self.current_block:
+                case Some(block_id):
+                    val block = self._get_block(block_id)
+                    for inst in block.instructions:
+                        val error = self.execute_instruction(inst)
+                        if error.?:
+                            self._record_error_frame()
+                            return (None, error)
+                        if self.has_returned:
+                            break
+                    if not self.has_returned:
+                        val error = self.execute_terminator(block.terminator)
+                        if error.?:
+                            self._record_error_frame()
+                            return (None, error)
+                    step_count = step_count + 1
+                case None:
+                    has_block = false
+        (self.return_value, None)
+
     me execute_function(func: MirFunction) -> (i64?, InterpError?):
         """Execute a MIR function and return result.
 
@@ -1948,7 +2175,9 @@ impl MirInterpreter:
         the create-once arena and return the identical (result, error) tuple.
         Otherwise fall through to the tree-walk unchanged. SIMPLE_EXECIR=0
         disables the tier entirely (env read once at create)."""
-        if self._should_use_execir_v1(func.name):
+        val use_execir = self._should_use_execir_v1(func.name)
+        spy_interp_record_fn_route_v1(self.spy_plan, func.name, if use_execir: InterpEngineRouteV1.ExecIrFastPath else: InterpEngineRouteV1.CheckedTreeWalk)
+        if use_execir:
             val fp = self._execir_fingerprint(func)
             val h1 = fp.0
             val h2 = fp.1

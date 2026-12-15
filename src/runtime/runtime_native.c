@@ -27828,11 +27828,12 @@ SPL_RT_TRAP1(rt_generator_next)
 SPL_RT_TRAP2(rt_future_create)
 SPL_RT_TRAP1(rt_future_await)
 
-/* ---- par (3) / actor (3) / wait: need a work scheduler and mailboxes ---- */
+/* ---- par (3) / actor (4) / wait: need a work scheduler and mailboxes ---- */
 SPL_RT_TRAP2(rt_par_map)
 SPL_RT_TRAP2(rt_par_filter)
 SPL_RT_TRAP3(rt_par_reduce)
 SPL_RT_TRAP2(rt_actor_spawn)
+SPL_RT_TRAP2(rt_actor_try_send)
 SPL_RT_TRAP1(rt_actor_join)
 int64_t rt_actor_recv(void) { rt_trap_unimplemented("rt_actor_recv"); return 0; }
 SPL_RT_TRAP1(rt_wait)
