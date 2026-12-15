@@ -140,3 +140,14 @@ control `stage2_relctl_3c5bfd1` (sha256 `1a85c2219d96d344…`).
   of `collection_opt_patterns.spl` was stopped by the lane (A7), not killed by memory.
 - So a 387-529 module closure does not fit 6 GB in HIR on the release Stage 2 either; the full CLI
   closure is ~4,100+ modules. Files 8-25 (`70.backend` linker, `99.loader`) were not run (A7 stop).
+
+## Data point 2026-12-15 (Fable ruling A, option A): full-CLI matrix worker 24-26 GiB
+
+The Stage 2 compiler-test matrix builds the full CLI closure; its tree-RSS policy floor is
+18 GiB per build worker (`BOOTSTRAP_TREE_RSS_PHASE_WORKER_FLOOR_KIB=18874368`,
+`scripts/bootstrap/lib/tree-rss-policy.shs`), set from measured MIR workers of **24.0-25.2 GiB
+(about 26 GiB) each** on the 121 GiB aarch64 host. One worker therefore needs a scope well above
+31 GiB (`floor x margin + 4 GiB base`), five times the 6 GB rule. On lane
+`work/free-me-copyback-20261215` the matrix was refused (status=125) twice in a 10G scope
+(`stage2_freeme_1b42f6d`, `stage2_freeme_697c4e0`); Fable ruled the matrix runs at the repo
+default (no enclosing cap below 32G) as a functional gate, with this bug staying open.
