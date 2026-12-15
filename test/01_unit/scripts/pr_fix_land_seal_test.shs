@@ -1,0 +1,271 @@
+#!/bin/sh
+# Exercise scripts/vcs/pr-fix-land.shs --selftest and end-to-end landing races:
+# clean merge landing, strict base-SHA lease retry/refusal, and concurrent bypass detection.
+set -eu
+export SDN_SEAL_ALGO=crc32
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+
+root=$(CDPATH= cd -- "$(dirname "$0")/../../.." && pwd -P)
+script="$root/scripts/vcs/pr-fix-land.shs"
+
+# 1. Script's built-in selftest suite must pass.
+sh "$script" --selftest
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+mkdir -p "$tmp/bin" "$tmp/wt" "$tmp/state"
+origin="$tmp/origin.git"
+admin="$tmp/admin"
+seed="$tmp/seed"
+
+git init -q --bare "$origin"
+git -C "$origin" config user.name fixture
+git -C "$origin" config user.email fixture@example.invalid
+git clone -q "$origin" "$seed" 2>/dev/null || git init -q "$seed"
+cd "$seed"
+git config user.name fixture
+git config user.email fixture@example.invalid
+git config core.autocrlf false
+git config core.hooksPath /dev/null
+git config commit.gpgsign false
+if ! git remote get-url origin >/dev/null 2>&1; then
+    git remote add origin "$origin"
+fi
+
+mkdir -p config/check doc/08_tracking/todo
+printf 'seal_policy |glob, algo|\n    *.sdn, crc32\n' > config/check/sdn_seal_policy.sdn
+printf 'todos |id, keyword, status|\n    100, TODO, open\n    200, TODO, open\n' > doc/08_tracking/todo/todo_db.sdn
+sh "$root/scripts/check/reseal-sdn-crc32.shs" --no-selftest doc/08_tracking/todo/todo_db.sdn >/dev/null
+git add -A
+git commit -qm "base release"
+BASE0=$(git rev-parse HEAD)
+git push -q origin "$BASE0:refs/heads/release/1.0.0"
+
+# Base advances row 100
+git rm -q doc/08_tracking/todo/todo_db.*.csm
+printf 'todos |id, keyword, status|\n    100, TODO, closed\n    200, TODO, open\n' > doc/08_tracking/todo/todo_db.sdn
+sh "$root/scripts/check/reseal-sdn-crc32.shs" --no-selftest doc/08_tracking/todo/todo_db.sdn >/dev/null
+git add -A
+git commit -qm "base row 100"
+BASE1=$(git rev-parse HEAD)
+git push -q origin "$BASE1:refs/heads/release/1.0.0"
+
+# Base advances again (for retry test)
+git rm -q doc/08_tracking/todo/todo_db.*.csm
+printf 'todos |id, keyword, status|\n    100, TODO, closed\n    200, TODO, open\n    300, TODO, open\n' > doc/08_tracking/todo/todo_db.sdn
+sh "$root/scripts/check/reseal-sdn-crc32.shs" --no-selftest doc/08_tracking/todo/todo_db.sdn >/dev/null
+git add -A
+git commit -qm "base row 300"
+BASE2=$(git rev-parse HEAD)
+git push -q origin "$BASE2:refs/heads/work/base2-src"
+
+# PR branch off BASE0 edits row 200
+git checkout -q --detach "$BASE0"
+git rm -q doc/08_tracking/todo/todo_db.*.csm
+printf 'todos |id, keyword, status|\n    100, TODO, open\n    200, TODO, closed\n' > doc/08_tracking/todo/todo_db.sdn
+sh "$root/scripts/check/reseal-sdn-crc32.shs" --no-selftest doc/08_tracking/todo/todo_db.sdn >/dev/null
+git add -A
+git commit -qm "pr row 200"
+PR_HEAD=$(git rev-parse HEAD)
+git push -q origin "$PR_HEAD:refs/heads/work/pr-src"
+git -C "$origin" symbolic-ref HEAD refs/heads/release/1.0.0
+
+git clone -q "$origin" "$admin"
+git -C "$admin" config user.name fixture
+git -C "$admin" config user.email fixture@example.invalid
+git -C "$admin" config core.autocrlf false
+git -C "$admin" config core.hooksPath /dev/null
+git -C "$admin" config commit.gpgsign false
+
+export REAL_GIT=$(command -v git)
+export ORIGIN_REPO="$origin"
+export STATE_DIR="$tmp/state"
+
+# Mock git wrapper to optionally advance release/1.0.0 on ls-remote lease checks
+cat > "$tmp/bin/git" <<'SH'
+#!/bin/sh
+if [ "$1" = "-C" ]; then
+    _repo=$2
+    case "$*" in
+        *" ls-remote --exit-code --refs origin refs/heads/release/1.0.0"*)
+            if [ -s "$STATE_DIR/ls_advance_seq" ]; then
+                _next=$(head -n 1 "$STATE_DIR/ls_advance_seq")
+                tail -n +2 "$STATE_DIR/ls_advance_seq" > "$STATE_DIR/ls_advance_seq.next"
+                mv "$STATE_DIR/ls_advance_seq.next" "$STATE_DIR/ls_advance_seq"
+                if [ -n "$_next" ] && [ "$_next" != "noop" ]; then
+                    "$REAL_GIT" -C "$ORIGIN_REPO" update-ref refs/heads/release/1.0.0 "$_next"
+                fi
+            fi
+            ;;
+    esac
+fi
+exec "$REAL_GIT" "$@"
+SH
+
+# Mock gh CLI backed by STATE_DIR and ORIGIN_REPO
+cat > "$tmp/bin/gh" <<'SH'
+#!/bin/sh
+set -eu
+cmd="$1 $2"
+shift 2
+case "$cmd" in
+    "pr view")
+        _pr=$1; shift
+        _fmt=""
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                --json) _fmt=$2; shift 2 ;;
+                --jq) shift 2 ;;
+                *) shift ;;
+            esac
+        done
+        _state=$(cat "$STATE_DIR/pr_state")
+        _href=$(cat "$STATE_DIR/pr_href")
+        _hsha=$("$REAL_GIT" -C "$ORIGIN_REPO" rev-parse "refs/heads/$_href" 2>/dev/null || cat "$STATE_DIR/pr_hsha")
+        _merge=$(cat "$STATE_DIR/pr_merge" 2>/dev/null || true)
+        case "$_fmt" in
+            state,headRefName,headRefOid,baseRefName,isCrossRepository)
+                printf '%s\t%s\t%s\trelease/1.0.0\tfalse\n' "$_state" "$_href" "$_hsha" ;;
+            state) printf '%s\n' "$_state" ;;
+            headRefOid) printf '%s\n' "$_hsha" ;;
+            mergeCommit) printf '%s\n' "$_merge" ;;
+            *) exit 2 ;;
+        esac
+        ;;
+    "pr checks")
+        exit 0
+        ;;
+    "pr merge")
+        _pr=$1; shift
+        _match=""
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                --match-head-commit) _match=$2; shift 2 ;;
+                *) shift ;;
+            esac
+        done
+        _href=$(cat "$STATE_DIR/pr_href")
+        _hsha=$("$REAL_GIT" -C "$ORIGIN_REPO" rev-parse "refs/heads/$_href")
+        [ "$_hsha" = "$_match" ] || { echo "head mismatch" >&2; exit 1; }
+        _base=$("$REAL_GIT" -C "$ORIGIN_REPO" rev-parse refs/heads/release/1.0.0)
+        _mode=$(cat "$STATE_DIR/merge_mode" 2>/dev/null || echo clean)
+        if [ "$_mode" = "pre_bypass" ]; then
+            # Simulate a concurrent owner bypass advancing release/1.0.0 right before merge
+            _bypass_sha=$(cat "$STATE_DIR/bypass_sha")
+            "$REAL_GIT" -C "$ORIGIN_REPO" update-ref refs/heads/release/1.0.0 "$_bypass_sha"
+            _base=$_bypass_sha
+        fi
+        _tree=$("$REAL_GIT" -C "$ORIGIN_REPO" merge-tree --write-tree "$_base" "$_hsha" 2>/dev/null) || {
+            echo "merge conflict" >&2; exit 1
+        }
+        _mc=$("$REAL_GIT" -C "$ORIGIN_REPO" commit-tree "$_tree" -p "$_base" -p "$_hsha" -m "Merge PR #$_pr")
+        "$REAL_GIT" -C "$ORIGIN_REPO" update-ref refs/heads/release/1.0.0 "$_mc"
+        if [ "$_mode" = "post_bypass" ]; then
+            # Simulate a concurrent owner bypass landing a duplicate .csm right after merge
+            _bad_tree=$("$REAL_GIT" -C "$ORIGIN_REPO" rev-parse "$(cat "$STATE_DIR/bad_tip_sha")^{tree}")
+            _post_c=$("$REAL_GIT" -C "$ORIGIN_REPO" commit-tree "$_bad_tree" -p "$_mc" -m "Concurrent unsealed bypass")
+            "$REAL_GIT" -C "$ORIGIN_REPO" update-ref refs/heads/release/1.0.0 "$_post_c"
+        fi
+        printf '%s\n' "$_mc" > "$STATE_DIR/pr_merge"
+        printf 'MERGED\n' > "$STATE_DIR/pr_state"
+        ;;
+    "api repos/{owner}/{repo}/pulls/"*"/reviews")
+        _hsha=$(cat "$STATE_DIR/pr_hsha")
+        printf '2026-12-15T01:00:00Z\tVERDICT: LAND | reviewed\n'
+        ;;
+    "api repos/{owner}/{repo}/issues/"*"/comments")
+        exit 0
+        ;;
+    *)
+        echo "unexpected gh invocation: $cmd $*" >&2
+        exit 2
+        ;;
+esac
+SH
+chmod +x "$tmp/bin/git" "$tmp/bin/gh"
+
+reset_pr() {
+    _branch=$1
+    "$REAL_GIT" -C "$ORIGIN_REPO" update-ref "refs/heads/$_branch" "$PR_HEAD"
+    "$REAL_GIT" -C "$ORIGIN_REPO" update-ref refs/heads/release/1.0.0 "$BASE1"
+    printf 'OPEN\n' > "$STATE_DIR/pr_state"
+    printf '%s\n' "$_branch" > "$STATE_DIR/pr_href"
+    printf '%s\n' "$PR_HEAD" > "$STATE_DIR/pr_hsha"
+    : > "$STATE_DIR/pr_merge"
+    : > "$STATE_DIR/ls_advance_seq"
+    printf 'clean\n' > "$STATE_DIR/merge_mode"
+}
+
+run_pfl() {
+    set +e
+    _out=$(PATH="$tmp/bin:$PATH" PFL_WT_ROOT="$tmp/wt" PFL_ADMIN="$admin" PFL_BASE=release/1.0.0 \
+        sh "$script" 42 2>&1)
+    _rc=$?
+    set -e
+    _last=$(printf '%s\n' "$_out" | tail -n 1)
+}
+
+# Case 1: Clean PR landing with row merge + single seal + branch deletion
+reset_pr "work/pr42-clean"
+run_pfl
+[ "$_rc" -eq 0 ] || { printf '%s\n' "$_out"; echo "FAIL Case 1 rc=$_rc"; exit 1; }
+case "$_last" in "LANDED — #42 merged into release/1.0.0"*"branch work/pr42-clean deleted") ;; *) echo "FAIL Case 1 verdict: $_last"; exit 1 ;; esac
+_tip1=$("$REAL_GIT" -C "$origin" rev-parse refs/heads/release/1.0.0)
+"$REAL_GIT" -C "$admin" fetch -q origin refs/heads/release/1.0.0
+sh "$root/scripts/check/check-sdn-crc32-sealed.shs" --no-selftest --rev "$_tip1" --root "$admin" >/dev/null
+"$REAL_GIT" -C "$origin" show "$_tip1:doc/08_tracking/todo/todo_db.sdn" > "$tmp/todo1.sdn"
+sh "$root/scripts/check/check-todo-db-ids.shs" "$tmp/todo1.sdn" >/dev/null
+grep -Fq '    100, TODO, closed' "$tmp/todo1.sdn"
+grep -Fq '    200, TODO, closed' "$tmp/todo1.sdn"
+if "$REAL_GIT" -C "$origin" show-ref --verify --quiet refs/heads/work/pr42-clean; then
+    echo "FAIL Case 1 branch not deleted"; exit 1
+fi
+
+# Case 2: Base advances twice during lease check -> fail-closed HELD exit 1
+reset_pr "work/pr42-lease-fail"
+printf '%s\n%s\n' "$BASE2" "$BASE0" > "$STATE_DIR/ls_advance_seq"
+run_pfl
+[ "$_rc" -eq 1 ] || { printf '%s\n' "$_out"; echo "FAIL Case 2 rc=$_rc"; exit 1; }
+case "$_last" in "HELD — #42 base changed during two merge attempts") ;; *) echo "FAIL Case 2 verdict: $_last"; exit 1 ;; esac
+
+# Case 3: Concurrent owner bypass right before gh pr merge (base parent differs from leased base)
+# Build a bypass commit on top of BASE1 touching another file so merge tree differs + base parent drifts.
+cd "$seed"
+git checkout -q --detach "$BASE1"
+printf 'bypass\n' > bypass.txt
+git add bypass.txt
+git commit -qm "concurrent bypass"
+BYPASS_SHA=$(git rev-parse HEAD)
+git push -q origin "$BYPASS_SHA:refs/heads/work/bypass-src"
+printf '%s\n' "$BYPASS_SHA" > "$STATE_DIR/bypass_sha"
+
+reset_pr "work/pr42-pre-bypass"
+printf 'pre_bypass\n' > "$STATE_DIR/merge_mode"
+run_pfl
+[ "$_rc" -eq 2 ] || { printf '%s\n' "$_out"; echo "FAIL Case 3 rc=$_rc"; exit 1; }
+case "$_last" in "ERROR — #42 merged, but verification failed:"*"branch work/pr42-pre-bypass retained") ;; *) echo "FAIL Case 3 verdict: $_last"; exit 1 ;; esac
+"$REAL_GIT" -C "$origin" show-ref --verify --quiet refs/heads/work/pr42-pre-bypass || {
+    echo "FAIL Case 3 branch should be retained"; exit 1
+}
+
+# Case 4: Concurrent owner bypass right after merge leaves duplicate .csm on release tip
+cd "$seed"
+git checkout -q --detach "$BASE1"
+: > doc/08_tracking/todo/todo_db.crc32_deadbeef.csm
+git add doc/08_tracking/todo/todo_db.crc32_deadbeef.csm
+git commit -qm "duplicate seal tip"
+BAD_TIP=$(git rev-parse HEAD)
+git push -q origin "$BAD_TIP:refs/heads/work/bad-tip-src"
+printf '%s\n' "$BAD_TIP" > "$STATE_DIR/bad_tip_sha"
+
+reset_pr "work/pr42-post-bypass"
+printf 'post_bypass\n' > "$STATE_DIR/merge_mode"
+run_pfl
+[ "$_rc" -eq 2 ] || { printf '%s\n' "$_out"; echo "FAIL Case 4 rc=$_rc"; exit 1; }
+case "$_last" in "ERROR — #42 merged, but verification failed: release tip "*"branch work/pr42-post-bypass retained") ;; *) echo "FAIL Case 4 verdict: $_last"; exit 1 ;; esac
+"$REAL_GIT" -C "$origin" show-ref --verify --quiet refs/heads/work/pr42-post-bypass || {
+    echo "FAIL Case 4 branch should be retained"; exit 1
+}
+
+echo "PASS — pr-fix-land selftest + 4 race/bypass landing cases passed"
