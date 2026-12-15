@@ -1209,7 +1209,6 @@ double   rt_math_abs(double x);
 int64_t  rt_utf8_count_codepoints(int64_t bytes_value);
 int8_t   rt_utf8_validate(int64_t bytes_value);
 int64_t  rt_utf8_find_invalid(int64_t bytes_value);
-int64_t  rt_numeric_sum_f64(int64_t value);
 int64_t  rt_numeric_dot_f64(int64_t lhs_value, int64_t rhs_value);
 int64_t  rt_numeric_sum_f64(int64_t array_value);
 int64_t  rt_array_sorted(int64_t receiver);
