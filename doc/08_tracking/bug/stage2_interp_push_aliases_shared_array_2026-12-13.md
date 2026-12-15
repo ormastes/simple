@@ -168,3 +168,13 @@ spec. The control fails 1 frame-scope example and 3 of the 10 transfer
 examples. The Fable probes n1, n3 and xm are correct on the lane; the control
 loses the updates (for example n3 s3 `g=[1, 2]`, want `[1, 50, 2]`). n4 and the
 cache-collision probe give the same, correct output on both.
+
+## Targeted re-gate at release 0ba59107f31 (2026-12-16)
+
+The seed changed after 3d55928d307 (stored-array copy planner, TODO 1384
+ownership waves, runtime_native.c). Lane Stage 2 69edc018 (cabbe9c7368) and a
+release-only Stage 2 307dce80 were built from the same base. B (60k calls),
+one control-first pair: lane 16.94 s, control 16.80 s, a difference of +0.8%.
+RSS per call over the warm 10k to 80k window: 41.08 KB on the lane, 40.95 KB on
+the control. Spec and probe results match the 3d55928d307 run: all 9 lane
+specs pass, and the control fails 1 frame-scope and 3 transfer examples.
