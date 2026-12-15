@@ -708,7 +708,7 @@ int8_t   rt_tls_client_close(int64_t handle);
 int64_t  rt_net_https_openssl_local_probe(void);
 int64_t  rt_tls_server_create(int64_t port, int64_t cert_path, int64_t key_path);
 int64_t  rt_tls_server_create_on(int64_t bind_host, int64_t port, int64_t cert_path, int64_t key_path);
-int64_t  rt_tls_server_create_from_der(int64_t bind_host, int64_t port, int64_t cert_der, int64_t key_der);
+int64_t  rt_tls_server_create_from_der(int64_t port, int64_t cert_der, int64_t key_der);
 int64_t  rt_tls_server_accept(int64_t server);
 int64_t  rt_tls_server_upgrade_tcp(int64_t server, int64_t tcp_fd);
 int64_t  rt_tls_server_write(int64_t conn, int64_t data);
@@ -2287,7 +2287,7 @@ bool        rt_driver_supports_zero_copy(int64_t handle);
 
 /* ===== QMP Unix-Socket Primitives ===== */
 
-int64_t     rt_unix_socket_connect(const char* path);
+int64_t     rt_unix_socket_connect(const uint8_t* path_ptr, uint64_t path_len);
 int64_t     rt_unix_socket_connect_timeout(const char* path, int64_t timeout_ms);
 int64_t     rt_fd_write(int64_t fd, const char* data, int64_t len);
 const char* rt_fd_read_until(int64_t fd, uint8_t stop_byte, int64_t max);
@@ -2704,9 +2704,9 @@ bool     rt_opencl_is_available(void);
 int64_t  rt_opencl_platform_count(void);
 int64_t  rt_opencl_create_context(int64_t platform);
 int64_t  rt_opencl_create_queue(int64_t context);
-int64_t  rt_opencl_create_program(int64_t context, const char* source);
+int64_t  rt_opencl_create_program(int64_t context, const uint8_t* source_ptr, uint64_t source_len);
 bool     rt_opencl_build_program(int64_t program);
-int64_t  rt_opencl_create_kernel(int64_t program, const char* name);
+int64_t  rt_opencl_create_kernel(int64_t program, const uint8_t* name_ptr, uint64_t name_len);
 int64_t  rt_opencl_mem_alloc(int64_t context, int64_t size);
 bool     rt_opencl_mem_free(int64_t buffer);
 bool     rt_opencl_write_buffer(int64_t queue, int64_t buffer, int64_t host_ptr, int64_t size);

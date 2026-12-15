@@ -3884,8 +3884,8 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_unix_socket_free_buf", &[I64, I64], &[]),
     RuntimeFuncSpec::new("rt_write_u32s_to_raw_checksum", &[I64, I64, I64], &[I64]),
     // Wave 12 Bucket 3: clean C+Simple without compiler_rust/runtime twin (8).
-    // (Skipped: rt_opencl_create_program/kernel const char* vs text;
-    // __simple_runtime_init/shutdown void in C vs -> i64 in core_values.spl.)
+    // (Skipped in Wave 12: __simple_runtime_init/shutdown void in C vs -> i64 in core_values.spl;
+    // rt_opencl_create_program/kernel reconciled in Wave 13 via (ptr, len) text_arg_indices.)
     RuntimeFuncSpec::new("rt_webgpu_is_available", &[], &[I8]),
     RuntimeFuncSpec::new("rt_webgpu_init", &[], &[I8]),
     RuntimeFuncSpec::new("rt_webgpu_shutdown", &[], &[I8]),
@@ -3926,6 +3926,31 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_concurrent_stack_pop", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_pool_acquire", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_pool_release", &[I64, I64], &[]),
+    // Wave 13 Bucket 1: aligned runtime_dynload.c rt_vulkan_* int8_t -> int64_t
+    // matching vulkan_runtime_provider_v1.h / vulkan_graphics_runtime_*.rs (10) +
+    // compile_glsl & create_compute_pipeline (2) + clean singletons (4).
+    RuntimeFuncSpec::new("rt_vulkan_bind_buffer", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_bind_descriptors", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_bind_pipeline", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_compile_glsl", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_copy_buffer", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_create_compute_pipeline", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_destroy_descriptor_set", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_destroy_pipeline", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_destroy_swapchain", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_dispatch", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_submit_and_wait", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_wait_idle", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_cuda_module_get_function", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_realloc", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_unix_socket_connect", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_webgpu_upload_pixels", &[I64, I64, I64, I32, I32], &[I8]),
+    // Wave 13 Bucket 2: aligned runtime_https_openssl_core.c stub 4-arg -> 3-arg
+    // matching Rust net_tls.rs (1; Bucket 2 exhausted).
+    RuntimeFuncSpec::new("rt_tls_server_create_from_der", &[I64, I64, I64], &[I64]),
+    // Wave 13 Bucket 3: aligned runtime_simd_dispatch.c + text_arg_indices (ptr, len) (2).
+    RuntimeFuncSpec::new("rt_opencl_create_program", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_opencl_create_kernel", &[I64, I64, I64], &[I64]),
 ];
 
 #[cfg(test)]
@@ -5587,6 +5612,46 @@ mod tests {
             ("rt_pool_release", &[I64, I64], &[], Async),
         ];
         assert_eq!(cases.len(), 37);
+        for &(name, params, returns, expected_tier) in cases {
+            assert!(simple_common::RUNTIME_SYMBOL_NAMES.contains(&name), "{name}");
+            let mut entries = RUNTIME_FUNCS.iter().filter(|spec| spec.name == name);
+            let spec = entries.next().unwrap_or_else(|| panic!("missing {name}"));
+            assert!(entries.next().is_none(), "duplicate {name}");
+            assert_eq!(spec.params, params, "{name}");
+            assert_eq!(spec.returns, returns, "{name}");
+            assert_eq!(spec.tier(), expected_tier, "{name}");
+        }
+    }
+
+    #[test]
+    fn wave13_reconciled_runtime_abis_are_registered_exactly() {
+        use RuntimeFuncTier::*;
+        let cases: &[(&str, &[types::Type], &[types::Type], RuntimeFuncTier)] = &[
+            // Bucket 1: Vulkan i64-aligned & compute/glsl specs (12)
+            ("rt_vulkan_bind_buffer", &[I64, I64, I64], &[I64], Core),
+            ("rt_vulkan_bind_descriptors", &[I64, I64], &[I64], Core),
+            ("rt_vulkan_bind_pipeline", &[I64, I64], &[I64], Core),
+            ("rt_vulkan_compile_glsl", &[I64], &[I64], Core),
+            ("rt_vulkan_copy_buffer", &[I64, I64, I64], &[I64], Core),
+            ("rt_vulkan_create_compute_pipeline", &[I64, I64, I64], &[I64], Core),
+            ("rt_vulkan_destroy_descriptor_set", &[I64], &[I64], Core),
+            ("rt_vulkan_destroy_pipeline", &[I64], &[I64], Core),
+            ("rt_vulkan_destroy_swapchain", &[I64], &[I64], Core),
+            ("rt_vulkan_dispatch", &[I64, I64, I64, I64], &[I64], Core),
+            ("rt_vulkan_submit_and_wait", &[I64], &[I64], Core),
+            ("rt_vulkan_wait_idle", &[], &[I64], Core),
+            // Bucket 1: clean & aligned singletons (4)
+            ("rt_cuda_module_get_function", &[I64, I64], &[I64], Core),
+            ("rt_realloc", &[I64, I64], &[I64], Core),
+            ("rt_unix_socket_connect", &[I64, I64], &[I64], Core),
+            ("rt_webgpu_upload_pixels", &[I64, I64, I64, I32, I32], &[I8], Core),
+            // Bucket 2: C stub aligned 4-arg -> 3-arg matching Rust net_tls.rs (1)
+            ("rt_tls_server_create_from_der", &[I64, I64, I64], &[I64], Core),
+            // Bucket 3: OpenCL (ptr, len) text_arg_indices alignment (2)
+            ("rt_opencl_create_program", &[I64, I64, I64], &[I64], Core),
+            ("rt_opencl_create_kernel", &[I64, I64, I64], &[I64], Core),
+        ];
+        assert_eq!(cases.len(), 19);
         for &(name, params, returns, expected_tier) in cases {
             assert!(simple_common::RUNTIME_SYMBOL_NAMES.contains(&name), "{name}");
             let mut entries = RUNTIME_FUNCS.iter().filter(|spec| spec.name == name);
