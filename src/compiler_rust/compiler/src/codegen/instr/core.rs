@@ -983,7 +983,9 @@ pub(crate) fn compile_builtin_io_call<M: Module>(
                 "print" | "spl_print" => ("rt_println_value", "rt_println_str"),
                 "println" | "spl_println" => ("rt_println_value", "rt_println_str"),
                 "print_raw" | "spl_print_raw" => ("rt_print_value", "rt_print_str"),
-                "eprint" | "spl_eprint" => ("rt_eprint_value", "rt_eprint_str"),
+                // `eprint` appends a newline like `print` (interpreter
+                // `interpreter_extern/io/print.rs::eprint`); `eprint_raw` does not.
+                "eprint" | "spl_eprint" => ("rt_eprintln_value", "rt_eprintln_str"),
                 "eprintln" | "spl_eprintln" => ("rt_eprintln_value", "rt_eprintln_str"),
                 "eprint_raw" | "spl_eprint_raw" => ("rt_eprint_value", "rt_eprint_str"),
                 _ => unreachable!(),
@@ -1003,7 +1005,7 @@ pub(crate) fn compile_builtin_io_call<M: Module>(
                     let base_str_fn = match func_name {
                         "print" | "spl_print" => "rt_print_str",
                         "println" | "spl_println" => "rt_print_str",
-                        "eprintln" | "spl_eprintln" => "rt_eprint_str",
+                        "eprint" | "spl_eprint" | "eprintln" | "spl_eprintln" => "rt_eprint_str",
                         _ => print_str_fn,
                     };
                     call_runtime_2_void(ctx, builder, base_str_fn, space_ptr, space_len);
@@ -1015,7 +1017,14 @@ pub(crate) fn compile_builtin_io_call<M: Module>(
                 let fn_to_use = if is_last
                     && matches!(
                         func_name,
-                        "print" | "println" | "eprintln" | "spl_print" | "spl_println" | "spl_eprintln"
+                        "print"
+                            | "println"
+                            | "eprint"
+                            | "eprintln"
+                            | "spl_print"
+                            | "spl_println"
+                            | "spl_eprint"
+                            | "spl_eprintln"
                     ) {
                     print_value_fn
                 } else {
@@ -1023,7 +1032,7 @@ pub(crate) fn compile_builtin_io_call<M: Module>(
                     match func_name {
                         "print" | "spl_print" => "rt_print_value",
                         "println" | "spl_println" => "rt_print_value",
-                        "eprintln" | "spl_eprintln" => "rt_eprint_value",
+                        "eprint" | "spl_eprint" | "eprintln" | "spl_eprintln" => "rt_eprint_value",
                         _ => print_value_fn,
                     }
                 };
@@ -1039,7 +1048,14 @@ pub(crate) fn compile_builtin_io_call<M: Module>(
             if args.is_empty()
                 && matches!(
                     func_name,
-                    "print" | "println" | "eprintln" | "spl_print" | "spl_println" | "spl_eprintln"
+                    "print"
+                        | "println"
+                        | "eprint"
+                        | "eprintln"
+                        | "spl_print"
+                        | "spl_println"
+                        | "spl_eprint"
+                        | "spl_eprintln"
                 )
             {
                 // Print just a newline
