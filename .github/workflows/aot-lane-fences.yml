@@ -43,6 +43,10 @@ on:
       - 'scripts/check/check-rt-io-file-native-jit-stub.shs'
       - 'scripts/check/check-u32-array-not-packed.shs'
       - 'scripts/check/check-aot-lane-fences.shs'
+      - 'scripts/check/check-text-index-of-rss.shs'
+      - 'scripts/check/check-library-activation-memory.shs'
+      - 'scripts/check/lib/library-activation-*.shs'
+      - 'test/01_unit/compiler/80.driver/library_unit_activation_v1_spec.spl'
       - 'scripts/check/aot_fence_roster_optout.txt'
       - 'test/fixtures/**'
       - 'src/compiler/**'
@@ -59,6 +63,10 @@ on:
       - 'scripts/check/check-rt-io-file-native-jit-stub.shs'
       - 'scripts/check/check-u32-array-not-packed.shs'
       - 'scripts/check/check-aot-lane-fences.shs'
+      - 'scripts/check/check-text-index-of-rss.shs'
+      - 'scripts/check/check-library-activation-memory.shs'
+      - 'scripts/check/lib/library-activation-*.shs'
+      - 'test/01_unit/compiler/80.driver/library_unit_activation_v1_spec.spl'
       - 'scripts/check/aot_fence_roster_optout.txt'
       - 'test/fixtures/**'
       - 'src/compiler/**'
@@ -102,7 +110,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           sudo apt-get update
-          sudo apt-get install -y libfreetype6-dev libunwind-dev strace
+          sudo apt-get install -y libfreetype6-dev libunwind-dev strace time
           llvm_archive="$RUNNER_TEMP/LLVM-23.1.1-Linux-X64.tar.xz"
           llvm_prefix="$RUNNER_TEMP/llvm-23.1.1"
           gh release download llvmorg-23.1.1 --repo llvm/llvm-project \
@@ -145,6 +153,7 @@ jobs:
           sh scripts/setup/setup.shs || true
           sh test/fixtures/check/context_pack_status.shs
           sh scripts/check/check-stage2-parse-rss.shs --selftest
+          sh scripts/check/check-text-index-of-rss.shs --selftest
 
       - name: Build self-hosted stage3 compiler (native-build capable)
         id: pure_simple_bootstrap
@@ -305,3 +314,37 @@ jobs:
       # replacement: verified RED on a pre-fix seed and GREEN on the fixed one.
       - name: JIT index + SFFI alias regression gate
         run: sh scripts/check/check-jit-index-and-sffi-alias.shs
+
+      - name: Measure native text search RSS using Stage 3
+        if: "!cancelled() && steps.pure_simple_bootstrap.outcome == 'success'"
+        timeout-minutes: 18
+        shell: bash
+        run: |
+          mkdir -p build/check/memory
+          set -- build/bootstrap/stage3/*/simple
+          test "$#" -eq 1 && test -x "$1" || exit 1
+          SIMPLE_LIB="$PWD/src" SIMPLE_RUNTIME_PATH="$PWD/src/compiler_rust/target/bootstrap" \
+            sh scripts/check/check-text-index-of-rss.shs "$(readlink -f "$1")" 2>&1 |
+            tee build/check/memory/text-index-of.log
+
+      - name: Measure library activation under the Stage 2 memory cap
+        if: "!cancelled() && steps.pure_simple_bootstrap.outcome == 'success'"
+        timeout-minutes: 15
+        run: |
+          mkdir -p build/check/memory
+          uid=$(id -u)
+          sudo systemctl start "user@$uid.service"
+          export XDG_RUNTIME_DIR="/run/user/$uid"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          systemd-run --user --scope --quiet -p MemoryMax=6G -p MemorySwapMax=0 -- true
+          set -- build/bootstrap/stage3/*/stage2-admitted/admission.env
+          test "$#" -eq 1
+          sh scripts/check/check-library-activation-memory.shs "$1" "$PWD/build/check/memory/activation"
+
+      - name: Retain compiler memory measurements
+        if: always() && hashFiles('build/check/memory/**') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: compiler-memory-${{ github.sha }}
+          path: build/check/memory/
+          retention-days: 14
