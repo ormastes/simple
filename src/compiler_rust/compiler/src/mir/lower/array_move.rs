@@ -662,6 +662,9 @@ fn user_array_write_span(name: &str) -> bool {
 /// resolution, last-write-wins for identical signatures).
 #[derive(Debug, Default, Clone)]
 pub(crate) struct BorrowSummary {
+    /// Unique ordinary unary [i64] functions whose only action is a literal
+    /// indexed write. Keep the parameter type for structural matching.
+    indexed_leaf_writers: HashMap<String, TypeId>,
     /// `Some(elem)` at a position: every definition declares that parameter
     /// as an array of the scalar type `elem` and only borrows it. Keyed by
     /// element because each `[T]` annotation registers its own `TypeId`.
@@ -732,6 +735,21 @@ pub(crate) struct BorrowSummary {
     /// no reference to it: no co-compiled function is one
     /// `user_array_write_span` names.
     span_source_lend: bool,
+}
+
+/// The caller has proved a unique unary function borrowing an i64 array.
+/// No argument forwarding, additional operations or nested calls qualify.
+fn literal_index_store(def: &HirFunction) -> bool {
+    let [HirStmt::Assign { target, value }] = def.body.as_slice() else {
+        return false;
+    };
+    let HirExprKind::Index { receiver, index } = &target.kind else {
+        return false;
+    };
+    matches!(receiver.kind, HirExprKind::Local(0))
+        && receiver.ty == def.params[0].ty
+        && matches!(index.kind, HirExprKind::Integer(_))
+        && matches!(value.kind, HirExprKind::Integer(_))
 }
 
 impl BorrowSummary {
@@ -880,6 +898,15 @@ impl BorrowSummary {
     /// Borrowed object parameter positions of `name` (todo 611).
     pub(crate) fn object_params_of(&self, name: &str) -> Option<&[Option<TypeId>]> {
         self.obj_params.get(name).map(Vec::as_slice)
+    }
+
+    pub(super) fn indexed_leaf_writer(&self, name: &str, ty: TypeId, registry: &TypeRegistry) -> bool {
+        // Each [i64] annotation gets a fresh TypeId. Only accept ordinary
+        // unsized arrays on both sides, without coercions or alias fallback.
+        let ordinary = |id| matches!(registry.get(id), Some(HirType::Array { element: TypeId::I64, size: None }));
+        self.indexed_leaf_writers.get(name).is_some_and(|&param| {
+            ordinary(param) && ordinary(ty) && self.param_borrows(name, 0, 1, TypeId::I64)
+        })
     }
 
     fn param_borrows(&self, name: &str, pos: usize, nargs: usize, elem: TypeId) -> bool {
@@ -1065,6 +1092,13 @@ pub(crate) fn compute_borrow_summary(
             if is_method {
                 summary.method_params.insert(name.to_string(), params);
             } else {
+                // Use the same dispatch exclusions and borrow proof as direct
+                // lends. A missing read-only verdict alone never proves a write.
+                if let ([def], [Some(TypeId::I64)]) = (defs.as_slice(), params.as_slice()) {
+                    if literal_index_store(def) {
+                        summary.indexed_leaf_writers.insert(name.to_string(), def.params[0].ty);
+                    }
+                }
                 summary.params.insert(name.to_string(), params);
             }
         }
@@ -5927,5 +5961,35 @@ fn expr_has_bdd_example(e: &HirExpr) -> bool {
             expr_children(e, &mut children);
             children.into_iter().any(expr_has_bdd_example)
         }
+    }
+}
+
+#[test]
+fn indexed_leaf_writer_requires_two_plain_i64_arrays_and_a_final_borrow() {
+    let mut registry = TypeRegistry::new();
+    let mut array = |element, size| registry.register(HirType::Array { element, size });
+    let param = array(TypeId::I64, None);
+    let arg = array(TypeId::I64, None);
+    assert_ne!(param, arg);
+    let rejected = [
+        array(TypeId::U64, None),
+        array(TypeId::ANY, None),
+        array(TypeId::UNKNOWN, None),
+        array(TypeId::I64, Some(2)),
+        TypeId::I64,
+        TypeId::UNKNOWN,
+        registry.register(HirType::Tuple(vec![TypeId::I64])),
+    ];
+    let mut summary = BorrowSummary::default();
+    summary.indexed_leaf_writers.insert("write".into(), param);
+    assert!(!summary.indexed_leaf_writer("write", arg, &registry));
+    summary.params.insert("write".into(), vec![Some(TypeId::I64)]);
+    assert!(summary.indexed_leaf_writer("write", arg, &registry));
+    assert!(!summary.indexed_leaf_writer("other", arg, &registry));
+    for ty in rejected {
+        summary.indexed_leaf_writers.insert("write".into(), param);
+        assert!(!summary.indexed_leaf_writer("write", ty, &registry));
+        summary.indexed_leaf_writers.insert("write".into(), ty);
+        assert!(!summary.indexed_leaf_writer("write", arg, &registry));
     }
 }

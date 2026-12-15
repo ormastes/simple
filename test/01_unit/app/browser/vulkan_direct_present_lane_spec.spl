@@ -1,0 +1,158 @@
+use std.spec.{describe, context, it, expect}
+use std.io_runtime.{file_read}
+use app.browser.browser_types.{BrowserCoord, BrowserFlag, BrowserTimeMillis}
+use app.browser.render_lane.{
+    BROWSER_GPU_TIER_SOFTWARE,
+    BROWSER_GPU_TIER_GPU_DIRECT
+}
+use app.browser.vulkan_direct_present_lane.{
+    BROWSER_DIRECT_PRESENT_SCHEMA_V1,
+    browser_detect_execution_mode,
+    browser_render_html_vulkan_direct_present_at_scroll,
+    browser_benchmark_direct_present_pacing_with_canary
+}
+use app.browser_qual.composited_motion_oracle_v1.{CompositedLayerCandidateV1}
+use app.browser_qual.physical_vulkan_and_chrome_live_qual.{probe_physical_vulkan_device_name}
+use app.browser_qual.vulkan_live_qual_gate.{
+    BROWSER_VULKAN_LIVE_QUAL_POLICY_PATH,
+    load_vulkan_live_qual_policy
+}
+
+fn _tall_scrollable_html() -> text:
+    "<html><head><title>Vulkan Direct Present</title></head>" +
+    "<body style=\"margin:0;padding:12px;background:#0f172a;color:#f8fafc;\">" +
+    "<div style=\"background:#1e293b;padding:12px;margin-bottom:16px;\">" +
+    "<h1 style=\"margin:0 0 8px 0;font-size:20px;\">Direct Present Scroll Header</h1>" +
+    "<div style=\"background:#007aff;height:24px;margin-bottom:12px;\"></div>" +
+    "<div style=\"background:#22c55e;height:40px;margin-bottom:12px;\"></div>" +
+    "<div style=\"background:#f59e0b;height:48px;margin-bottom:12px;\"></div>" +
+    "<div style=\"background:#ef4444;height:48px;margin-bottom:12px;\"></div>" +
+    "<p style=\"margin:0;font-size:14px;\">Scrolled GPU DrawIR body block.</p>" +
+    "</div></body></html>"
+
+fn _sample_candidates() -> [CompositedLayerCandidateV1]:
+    [
+        CompositedLayerCandidateV1(
+            node_id: BrowserCoord(value: 101),
+            has_transform_animation: BrowserFlag.On,
+            has_opacity_animation: BrowserFlag.Off,
+            has_will_change_transform: BrowserFlag.Off,
+            has_will_change_opacity: BrowserFlag.Off,
+            is_static_z_index_only: BrowserFlag.Off,
+            tx_milli: BrowserTimeMillis(value: 16000),
+            ty_milli: BrowserTimeMillis(value: 0),
+            opacity_milli: BrowserTimeMillis(value: 1000)
+        ),
+        CompositedLayerCandidateV1(
+            node_id: BrowserCoord(value: 202),
+            has_transform_animation: BrowserFlag.Off,
+            has_opacity_animation: BrowserFlag.Off,
+            has_will_change_transform: BrowserFlag.On,
+            has_will_change_opacity: BrowserFlag.On,
+            is_static_z_index_only: BrowserFlag.On,
+            tx_milli: BrowserTimeMillis(value: 0),
+            ty_milli: BrowserTimeMillis(value: 0),
+            opacity_milli: BrowserTimeMillis(value: 1000)
+        )
+    ]
+
+describe "REQ-SBVP-025 Tier-4 Vulkan Direct-Present Lane":
+    val dev_name = probe_physical_vulkan_device_name()
+
+    context "Physical GPU probe & software ICD fail-closed":
+        it "detects physical NVIDIA GB10 GPU and fails closed for llvmpipe and swiftshader":
+            expect(dev_name).to_equal("NVIDIA GB10")
+
+            val html = _tall_scrollable_html()
+            val sw_llvm = browser_render_html_vulkan_direct_present_at_scroll(
+                html, 320, 200, 0, "llvmpipe (LLVM 19.1.0, 256 bits)"
+            )
+            expect(sw_llvm.ok).to_be(false)
+            expect(sw_llvm.backend).to_equal("software")
+            expect(sw_llvm.tier).to_equal(BROWSER_GPU_TIER_SOFTWARE)
+
+            val sw_swift = browser_render_html_vulkan_direct_present_at_scroll(
+                html, 320, 200, 0, "SwiftShader Device (Subzero)"
+            )
+            expect(sw_swift.ok).to_be(false)
+            expect(sw_swift.backend).to_equal("software")
+            expect(sw_swift.tier).to_equal(BROWSER_GPU_TIER_SOFTWARE)
+
+    context "Scrolled DrawIR direct-present without host readback":
+        it "renders at scroll_y=0 and scroll_y=64 as gpu_paint_direct_present with zero readback":
+            expect(dev_name).to_equal("NVIDIA GB10")
+            val html = _tall_scrollable_html()
+
+            val r0 = browser_render_html_vulkan_direct_present_at_scroll(html, 320, 200, 0, dev_name)
+            expect(r0.ok).to_be(true)
+            expect(r0.backend).to_equal("vulkan")
+            expect(r0.tier).to_equal(BROWSER_GPU_TIER_GPU_DIRECT)
+            expect(r0.present_mode).to_equal("device-retained")
+            expect(r0.no_readback).to_be(true)
+            expect(r0.readback_bytes).to_equal(0)
+            expect(r0.device_to_present_bytes).to_equal(0)
+            expect(r0.draw_ir_commands).to_be_greater_than(0)
+            expect(r0.device_finalize_count).to_be_greater_than(0)
+            expect(r0.device_identity).to_be_greater_than(0)
+
+            val r64 = browser_render_html_vulkan_direct_present_at_scroll(html, 320, 200, 64, dev_name)
+            expect(r64.ok).to_be(true)
+            expect(r64.backend).to_equal("vulkan")
+            expect(r64.tier).to_equal(BROWSER_GPU_TIER_GPU_DIRECT)
+            expect(r64.scroll_y).to_equal(64)
+            expect(r64.no_readback).to_be(true)
+            expect(r64.readback_bytes).to_equal(0)
+            expect(r64.draw_ir_commands).to_be_greater_than(0)
+            expect(r64.device_finalize_count).to_be_greater_than(0)
+
+    context "60 Hz pacing benchmark with out-of-band diagnostic canary":
+        it "reuses one Engine2D across 6 scrolled frames with zero readback and packs 135 canary tile signatures":
+            expect(dev_name).to_equal("NVIDIA GB10")
+            val html = _tall_scrollable_html()
+            val summary = browser_benchmark_direct_present_pacing_with_canary(
+                html, 320, 200, 6, dev_name, _sample_candidates()
+            )
+            expect(summary.reason).to_equal("")
+            expect(summary.ok).to_be(true)
+            expect(summary.schema).to_equal(BROWSER_DIRECT_PRESENT_SCHEMA_V1)
+            expect(summary.tier).to_equal(BROWSER_GPU_TIER_GPU_DIRECT)
+            expect(summary.frame_count).to_equal(6)
+            expect(summary.completed_frames).to_equal(6)
+            expect(summary.routine_readback_frames).to_equal(0)
+            expect(summary.total_smoothness_readback_bytes).to_equal(0)
+            expect(summary.device_finalize_count).to_equal(6)
+            expect(summary.p50_frame_us).to_be_greater_than(0)
+            expect(summary.p95_frame_us).to_be_greater_than(0)
+            expect(summary.canary_readback_ok).to_be(true)
+            expect(summary.canary_backend).to_equal("vulkan")
+            expect(summary.canary_tile_sig_count).to_equal(135)
+            expect(summary.canary_tile_sig_bytes).to_equal(1080)
+            expect(summary.promoted_track_count).to_equal(1)
+            expect(summary.sdn).to_contain("schema: \"simple.browser-vulkan-direct-present/v1\"")
+
+    context "G2 execution-mode counter and patent-clean policy":
+        it "detects interpreter_demotion vs aot_native and verifies zero mac_traffic_lights in policy":
+            val interp = browser_detect_execution_mode("interpreter")
+            expect(interp.mode).to_equal("interpreter_demotion")
+            expect(interp.interpreter_demoted).to_be(true)
+            expect(interp.demotion_count).to_equal(1)
+            expect(interp.qualifies_for_production_perf).to_be(false)
+
+            val unset_interp = browser_detect_execution_mode("")
+            expect(unset_interp.mode).to_equal("interpreter_demotion")
+            expect(unset_interp.interpreter_demoted).to_be(true)
+            expect(unset_interp.demotion_count).to_equal(1)
+            expect(unset_interp.qualifies_for_production_perf).to_be(false)
+
+            val native_rep = browser_detect_execution_mode("aot_native")
+            expect(native_rep.mode).to_equal("aot_native")
+            expect(native_rep.interpreter_demoted).to_be(false)
+            expect(native_rep.demotion_count).to_equal(0)
+            expect(native_rep.qualifies_for_production_perf).to_be(true)
+
+            val policy = load_vulkan_live_qual_policy(BROWSER_VULKAN_LIVE_QUAL_POLICY_PATH)
+            expect(policy.ok).to_be(true)
+            expect(policy.studio_theme_count).to_equal(7)
+            val raw_policy = file_read(BROWSER_VULKAN_LIVE_QUAL_POLICY_PATH)
+            expect(raw_policy.contains("mac_traffic_lights")).to_be(false)
+            expect(raw_policy).to_contain("satin_capsules")

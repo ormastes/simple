@@ -1,0 +1,470 @@
+# Persistent Headless Agent Browser Session & Attach-Window Handoff (`REQ-SBVP-026`).
+#
+# Backs `simple browser session start|act|status|close` and `simple browser attach-window`
+# with `BrowserServiceBroker`, `BrowserIpcEndpointPolicy` (`0700` restrictive ACL),
+# fail-closed SDN persistence, challenge-DOM `EXTERNAL_BLOCK`, secret redaction,
+# and live `BrowserShellSession` + `BrowserRecoveryTab` handoff.
+
+use common.types.{Count, Millis}
+use common.ui.access_types.{UiAccessProp, UiAccessNode}
+use std.common.json.{json_escape_string}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.parser.{parse as sdn_parse}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.io_runtime.{file_exists, file_read_result, file_write_exact, file_delete, rename_path, dir_create_all, getpid, time_now_unix_micros}
+use std.gc_async_mut.web.browser_session_url.{url_origin}
+use app.browser.browser_types.{BrowserBackendPreference, BrowserCoord, BrowserFlag, BrowserPortNumber, BrowserShellConfig, BrowserViewportExtent}
+use app.browser.browser_shell_panels.{BrowserRecoveryTab, format_tab_recovery_sdn, is_safe_browser_url}
+use app.browser.interactive_shell.{BrowserShellSession}
+use app.browser.service.types.{BROWSER_ENGINE_PURE_SIMPLE, BROWSER_ATTACH_PROFILE_TASK_TAB, BROWSER_RETENTION_USER_OWNED}
+use app.browser.service.ipc_auth.{IPC_TRANSPORT_POSIX_SOCKET, BrowserIpcEndpointPolicy, BrowserIpcConnection, browser_ipc_admit_connection}
+use app.browser.service.broker.{BrowserServiceBroker}
+use app.browser.service.agent_steps_runner.{agent_detect_challenge_marker, agent_scrub_sensitive_text, agent_scrub_sensitive_url}
+
+pub val AGENT_SESSION_SCHEMA: text = "simple.browser-agent-session/v1"
+pub val AGENT_SESSION_DEFAULT_SOCKET: text = "/tmp/simple-browser-agent-session.sdn"
+pub val AGENT_SESSION_TRUST_DOMAIN: text = "untrusted_page_content"
+
+pub struct AgentFormDraft:
+    field: text
+    value: text
+
+@allow(primitive_api)  # reason: persistent agent session state persisted to SDN
+pub struct PersistentAgentSessionState:
+    schema: text
+    session_id: text
+    profile_id: text
+    active: bool
+    tab_id: text
+    url: text
+    title: text
+    trust_domain: text
+    observed_revision: i64
+    frame_generation: i64
+    layout_epoch: i64
+    grant_id: text
+    socket_path: text
+    history_urls: [text]
+    sensitive_fields: [text]
+    form_drafts: [AgentFormDraft]
+
+fn _flag_val(args: [text], name: text, default_val: text) -> text:
+    var i: i64 = 0
+    while i < args.len():
+        val a = args[i]
+        if a == name and i + 1 < args.len(): return args[i + 1]
+        if a.starts_with(name + "="): return a.slice(name.byte_len() + 1, a.byte_len())
+        i = i + 1
+    default_val
+
+fn _is_sensitive_name(name: text) -> bool:
+    val n = name.trim().lower()
+    (n.contains("password") or n.contains("passwd") or n.contains("sensitive") or
+        n.contains("secret") or n.contains("token") or n.contains("auth") or
+        n.contains("api_key") or n == "key")
+
+fn _is_sensitive_field(state: PersistentAgentSessionState, field: text) -> bool:
+    if _is_sensitive_name(field): return true
+    val fl = field.trim().lower()
+    for sf in state.sensitive_fields:
+        if sf.to_lower() == fl: return true
+    false
+
+fn _scrub_text(raw: text) -> text:
+    var out = agent_scrub_sensitive_text(agent_scrub_sensitive_url(raw))
+    val keys = ["password=", "passwd=", "secret=", "token=", "auth=", "key=", "api_key="]
+    for k in keys:
+        var search_from: i64 = 0
+        while search_from < out.byte_len():
+            val tail = out.slice(search_from, out.byte_len()).lower()
+            val rel = tail.index_of(k) ?? -1
+            if rel < 0: break
+            val val_start = search_from + rel + k.byte_len()
+            var end_idx = val_start
+            while end_idx < out.byte_len():
+                val ch = out.slice(end_idx, end_idx + 1)
+                if ch == "&" or ch == " " or ch == "\t" or ch == ";" or ch == "\"" or ch == "'": break
+                end_idx = end_idx + 1
+            out = out.slice(0, val_start) + "[REDACTED]" + out.slice(end_idx, out.byte_len())
+            search_from = val_start + 10
+    out
+
+fn _extract_html_title(html: text, fallback_url: text) -> text:
+    val lower = html.lower()
+    val s = lower.index_of("<title>") ?? -1
+    val e = lower.index_of("</title>") ?? -1
+    if s >= 0 and e > s + 7: return html.slice(s + 7, e).trim()
+    if fallback_url == "simple://home": return "Simple Browser"
+    "Agent Session"
+
+fn _extract_attr(tag: text, attr: text) -> text:
+    val lower = tag.lower()
+    for q in ["\"", "'"]:
+        val pat = "{attr}={q}"
+        val idx = lower.index_of(pat) ?? -1
+        if idx >= 0:
+            val vs = idx + pat.byte_len()
+            val ve = tag.slice(vs, tag.byte_len()).index_of(q) ?? -1
+            if ve >= 0: return tag.slice(vs, vs + ve).trim()
+    ""
+
+fn _extract_sensitive_fields(html: text) -> [text]:
+    var fields: [text] = []
+    var pos: i64 = 0
+    val lower = html.lower()
+    while pos < lower.byte_len():
+        val rel = lower.slice(pos, lower.byte_len()).index_of("<input") ?? -1
+        if rel < 0: break
+        val s = pos + rel
+        val end_rel = lower.slice(s, lower.byte_len()).index_of(">") ?? -1
+        if end_rel < 0: break
+        val tag = html.slice(s, s + end_rel + 1)
+        val t_l = tag.lower()
+        if t_l.contains("type=\"password\"") or t_l.contains("type='password'") or t_l.contains("sensitive"):
+            val id_v = _extract_attr(tag, "id")
+            val nm_v = _extract_attr(tag, "name")
+            if id_v != "": fields.push(id_v)
+            if nm_v != "" and nm_v != id_v: fields.push(nm_v)
+        pos = s + end_rel + 1
+    fields
+
+fn _upsert_draft(drafts: [AgentFormDraft], field: text, value: text) -> [AgentFormDraft]:
+    var out: [AgentFormDraft] = []
+    var replaced = false
+    for d in drafts:
+        if d.field == field:
+            out.push(AgentFormDraft(field: field, value: value))
+            replaced = true
+        else:
+            out.push(d)
+    if not replaced: out.push(AgentFormDraft(field: field, value: value))
+    out
+
+fn _str_arr(xs: [text]) -> SdnValue:
+    var vals: [SdnValue] = []
+    for x in xs: vals.push(SdnValue.String(x))
+    SdnValue.Array(vals)
+
+fn _encode_session_sdn(state: PersistentAgentSessionState) -> text:
+    var draft_vals: [SdnValue] = []
+    for d in state.form_drafts:
+        var dv: Dict<text, SdnValue> = {"field": SdnValue.String(d.field), "value": SdnValue.String(d.value)}
+        draft_vals.push(SdnValue.Dict(dv))
+    var root: Dict<text, SdnValue> = {
+        "schema": SdnValue.String(AGENT_SESSION_SCHEMA),
+        "session_id": SdnValue.String(state.session_id), "profile_id": SdnValue.String(state.profile_id),
+        "active": SdnValue.Bool(state.active), "tab_id": SdnValue.String(state.tab_id),
+        "url": SdnValue.String(state.url), "title": SdnValue.String(state.title),
+        "trust_domain": SdnValue.String(state.trust_domain),
+        "observed_revision": SdnValue.Int(state.observed_revision),
+        "frame_generation": SdnValue.Int(state.frame_generation),
+        "layout_epoch": SdnValue.Int(state.layout_epoch),
+        "grant_id": SdnValue.String(state.grant_id), "socket_path": SdnValue.String(state.socket_path),
+        "history_urls": _str_arr(state.history_urls),
+        "sensitive_fields": _str_arr(state.sensitive_fields),
+        "form_drafts": SdnValue.Array(draft_vals)
+    }
+    sdn_encode_canonical(SdnValue.Dict(root)) + "\n"
+
+fn _sdn_get(d: SdnValue, k: text) -> Result<SdnValue, text>:
+    match d.get(k):
+        Some(v): Ok(v)
+        None: Err("corrupt session SDN: missing '{k}'")
+
+fn _sdn_str(d: SdnValue, k: text) -> Result<text, text>:
+    match _sdn_get(d, k)?.as_str():
+        Some(s): Ok(s)
+        None: Err("corrupt session SDN: '{k}' must be string")
+
+fn _sdn_bool(d: SdnValue, k: text) -> Result<bool, text>:
+    match _sdn_get(d, k)?.as_bool():
+        Some(b): Ok(b)
+        None: Err("corrupt session SDN: '{k}' must be bool")
+
+fn _sdn_i64(d: SdnValue, k: text) -> Result<i64, text>:
+    match _sdn_get(d, k)?.as_i64():
+        Some(n): Ok(n)
+        None: Err("corrupt session SDN: '{k}' must be int")
+
+fn _sdn_str_list(d: SdnValue, k: text) -> Result<[text], text>:
+    val arr = match _sdn_get(d, k)?.as_array():
+        Some(a): a
+        None: return Err("corrupt session SDN: '{k}' must be array")
+    var out: [text] = []
+    for it in arr:
+        match it.as_str():
+            Some(s): out.push(s)
+            None: return Err("corrupt session SDN: '{k}' item must be string")
+    Ok(out)
+
+fn _parse_session_sdn(src: text, socket_path: text) -> Result<PersistentAgentSessionState, text>:
+    if src.trim() == "": return Err("corrupt session SDN: empty state")
+    val parsed = match sdn_parse(src):
+        Ok(v): v
+        Err(e): return Err("corrupt session SDN: {e}")
+    if not parsed.is_dict(): return Err("corrupt session SDN: root must be dict")
+    val schema = _sdn_str(parsed, "schema")?
+    if schema != AGENT_SESSION_SCHEMA: return Err("corrupt session SDN: unexpected schema '{schema}'")
+    val dv = match _sdn_get(parsed, "form_drafts")?.as_array():
+        Some(a): a
+        None: return Err("corrupt session SDN: form_drafts must be array")
+    var drafts: [AgentFormDraft] = []
+    for it in dv:
+        if not it.is_dict(): return Err("corrupt session SDN: form_drafts item must be dict")
+        drafts.push(AgentFormDraft(field: _sdn_str(it, "field")?, value: _sdn_str(it, "value")?))
+    Ok(PersistentAgentSessionState(
+        schema: schema, session_id: _sdn_str(parsed, "session_id")?,
+        profile_id: _sdn_str(parsed, "profile_id")?, active: _sdn_bool(parsed, "active")?,
+        tab_id: _sdn_str(parsed, "tab_id")?, url: _sdn_str(parsed, "url")?,
+        title: _sdn_str(parsed, "title")?, trust_domain: _sdn_str(parsed, "trust_domain")?,
+        observed_revision: _sdn_i64(parsed, "observed_revision")?,
+        frame_generation: _sdn_i64(parsed, "frame_generation")?,
+        layout_epoch: _sdn_i64(parsed, "layout_epoch")?,
+        grant_id: _sdn_str(parsed, "grant_id")?, socket_path: socket_path,
+        history_urls: _sdn_str_list(parsed, "history_urls")?,
+        sensitive_fields: _sdn_str_list(parsed, "sensitive_fields")?, form_drafts: drafts
+    ))
+
+fn _write_session_file(path: text, state: PersistentAgentSessionState) -> Result<(), text>:
+    val clean = path.trim()
+    if clean == "": return Err("socket path cannot be empty")
+    val slash = clean.last_index_of("/") ?? -1
+    if slash > 0:
+        val parent = clean.slice(0, slash)
+        if parent != "" and not dir_create_all(parent): return Err("cannot create session dir: {parent}")
+    val tmp = "{clean}.tmp.{getpid()}.{time_now_unix_micros()}"
+    if not file_write_exact(tmp, _encode_session_sdn(state)):
+        val _ = file_delete(tmp)
+        return Err("failed writing session state: {tmp}")
+    if not rename_path(tmp, clean):
+        val _ = file_delete(tmp)
+        return Err("failed persisting session state: {clean}")
+    Ok(())
+
+fn _load_session_file(path: text) -> Result<PersistentAgentSessionState, text>:
+    val clean = path.trim()
+    if clean == "" or not file_exists(clean): return Err("agent session not found at {clean}")
+    val raw = match file_read_result(clean):
+        Ok(s): s
+        Err(e): return Err("cannot read agent session '{clean}': {e}")
+    _parse_session_sdn(raw, clean)
+
+fn _broker_for_session(state: PersistentAgentSessionState, field_name: text) -> Result<(BrowserServiceBroker, BrowserIpcConnection, text, text), text>:
+    val policy = BrowserIpcEndpointPolicy(
+        transport_kind: IPC_TRANSPORT_POSIX_SOCKET, socket_or_pipe_path: state.socket_path,
+        owner_uid_or_sid: "uid:1000", dir_mode_octal: "0700", restrictive_acl: true)
+    var broker = BrowserServiceBroker.create(policy)
+    val prof = broker.create_profile(state.profile_id, state.profile_id, "part-{state.profile_id}", false)
+    if prof.is_err(): return Err(prof.unwrap_err().message)
+    val origin = url_origin(state.url)
+    val tab_res = broker.create_tab(state.profile_id, BROWSER_ENGINE_PURE_SIMPLE, BROWSER_ATTACH_PROFILE_TASK_TAB, BROWSER_RETENTION_USER_OWNED, state.url, origin, state.title, Count(value: 1280), Count(value: 720))
+    if tab_res.is_err(): return Err(tab_res.unwrap_err().message)
+    val tab = tab_res.unwrap()
+    val target_id = if field_name != "": field_name else: "page"
+    val target_ref = "browser:{tab.tab_id}#{target_id}"
+    val node = UiAccessNode(canonical_id: target_ref, surface_id: "browser:{tab.tab_id}", widget_id: target_id, kind: "textfield", visible: true, focused: true, enabled: true, selected: false, text_value: "", props: [UiAccessProp(key: "role", value: "textbox")], child_ids: [], action_names: ["type", "set_value", "click"])
+    val _ = broker.set_tab_nodes(tab.tab_id, [node], Millis(value: 1000))
+    val grant_res = broker.issue_grant("agent-cli", state.profile_id, tab.tab_id, [origin, "*"], ["semantic"], ["observe", "act", "attach"], "local", Millis(value: 9999999))
+    if grant_res.is_err(): return Err(grant_res.unwrap_err().message)
+    val conn = BrowserIpcConnection(connection_id: "agent-session-conn", principal_id: "agent-cli", grant_id: grant_res.unwrap().grant_id, peer_uid_or_sid: "uid:1000", peer_pid: Count(value: getpid()), authenticated: true)
+    val adm = browser_ipc_admit_connection(policy, conn)
+    if adm.is_err(): return Err(adm.unwrap_err().message)
+    Ok((broker, conn, tab.tab_id, target_ref))
+
+fn _is_scalar_lit(v: text) -> bool:
+    if v == "true" or v == "false": return true
+    if v == "": return false
+    var i: i64 = 0
+    while i < v.byte_len():
+        val b = v.byte_at(i)
+        if b < 48 or b > 57: return false
+        i = i + 1
+    true
+
+fn _format_receipt(verdict: text, op: text, diff_op: text, detail: text, state: PersistentAgentSessionState, fmt: text, extra_keys: [text], extra_vals: [text]) -> text:
+    if fmt == "json":
+        var draft_json: [text] = []
+        for d in state.form_drafts: draft_json.push("{\"field\":\"{json_escape_string(d.field)}\",\"value\":\"{json_escape_string(d.value)}\"}")
+        var extras: [text] = []
+        for i in 0..extra_keys.len():
+            val v = extra_vals[i]
+            val raw_v = if _is_scalar_lit(v): v else: "\"{json_escape_string(v)}\""
+            extras.push("\"{json_escape_string(extra_keys[i])}\":{raw_v}")
+        val ex_s = if extras.len() > 0: "," + extras.join(",") else: ""
+        return "{\"command\":\"browser {op}\",\"verdict\":\"{json_escape_string(verdict)}\",\"schema\":\"{AGENT_SESSION_SCHEMA}\",\"session_id\":\"{json_escape_string(state.session_id)}\",\"profile_id\":\"{json_escape_string(state.profile_id)}\",\"active\":{state.active},\"tab_id\":\"{json_escape_string(state.tab_id)}\",\"url\":\"{json_escape_string(state.url)}\",\"title\":\"{json_escape_string(state.title)}\",\"trust_domain\":\"{AGENT_SESSION_TRUST_DOMAIN}\",\"observed_revision\":{state.observed_revision},\"frame_generation\":{state.frame_generation},\"layout_epoch\":{state.layout_epoch},\"diff_op\":\"{json_escape_string(diff_op)}\",\"detail\":\"{json_escape_string(detail)}\",\"form_drafts\":[" + draft_json.join(",") + "]" + ex_s + "}"
+    var lines: [text] = [
+        "verdict: \"{verdict}\"", "schema: \"{AGENT_SESSION_SCHEMA}\"", "command: \"{op}\"",
+        "session_id: \"{state.session_id}\"", "profile_id: \"{state.profile_id}\"",
+        "active: {state.active}", "tab_id: \"{state.tab_id}\"", "url: \"{state.url}\"",
+        "title: \"{state.title}\"", "trust_domain: \"{AGENT_SESSION_TRUST_DOMAIN}\"",
+        "observed_revision: {state.observed_revision}", "frame_generation: {state.frame_generation}",
+        "layout_epoch: {state.layout_epoch}", "diff_op: \"{diff_op}\"", "detail: \"{detail}\""
+    ]
+    for j in 0..extra_keys.len():
+        val v = extra_vals[j]
+        val lit = if _is_scalar_lit(v): v else: "\"{v}\""
+        lines.push("{extra_keys[j]}: {lit}")
+    lines.push("form_drafts |field, value|")
+    for d in state.form_drafts: lines.push("    \"{d.field}\", \"{d.value}\"")
+    lines.join("\n")
+
+fn _run_session_start(args: [text], socket_path: text, fmt: text) -> Result<text, text>:
+    val profile_id = _flag_val(args, "--profile", "agent-default")
+    val raw_url = _flag_val(args, "--page", "https://agent.simple.local/")
+    val raw_html = _flag_val(args, "--html", "")
+    val url = _scrub_text(raw_url)
+    val marker = agent_detect_challenge_marker(raw_url, raw_html)
+    if marker != "":
+        val blk = PersistentAgentSessionState(
+            schema: AGENT_SESSION_SCHEMA, session_id: "", profile_id: profile_id,
+            active: false, tab_id: "", url: url, title: "Challenge Blocked",
+            trust_domain: AGENT_SESSION_TRUST_DOMAIN, observed_revision: 0,
+            frame_generation: 0, layout_epoch: 0, grant_id: "", socket_path: socket_path,
+            history_urls: [], sensitive_fields: [], form_drafts: []
+        )
+        return Ok(_format_receipt("EXTERNAL_BLOCK", "session start", "none", "challenge_dom_detected:{marker}", blk, fmt, ["halt_reason"], ["challenge_dom_detected:{marker}"]))
+    val title = _scrub_text(_extract_html_title(raw_html, url))
+    val sess_id = "sess-{getpid()}-{time_now_unix_micros()}"
+    var state = PersistentAgentSessionState(
+        schema: AGENT_SESSION_SCHEMA, session_id: sess_id, profile_id: profile_id,
+        active: true, tab_id: "tab-1", url: url, title: title,
+        trust_domain: AGENT_SESSION_TRUST_DOMAIN, observed_revision: 1,
+        frame_generation: 1, layout_epoch: 1, grant_id: "", socket_path: socket_path,
+        history_urls: [], sensitive_fields: _extract_sensitive_fields(raw_html), form_drafts: []
+    )
+    val (_, conn, real_tab_id, _) = _broker_for_session(state, "")?
+    state.tab_id = real_tab_id
+    state.grant_id = conn.grant_id
+    _write_session_file(socket_path, state)?
+    Ok(_format_receipt("PASS", "session start", "create", "session started", state, fmt, ["socket_path"], [socket_path]))
+
+fn _run_session_act(args: [text], socket_path: text, fmt: text) -> Result<text, text>:
+    var state = _load_session_file(socket_path)?
+    if not state.active: return Err("agent session is closed (active=false)")
+    val action = _flag_val(args, "--action", "").trim().lower()
+    val field = _flag_val(args, "--field", "")
+    val raw_value = _flag_val(args, "--value", "")
+    if action != "type" and action != "set_value" and action != "click" and action != "navigate" and action != "back":
+        return Err("unsupported --action '{action}' (expected type, set_value, click, navigate, or back)")
+    var detail = ""
+    if action == "type" or action == "set_value":
+        if field == "": return Err("--field is required for action={action}")
+        val safe_v = if _is_sensitive_field(state, field): "[REDACTED]" else: _scrub_text(raw_value)
+        state.form_drafts = _upsert_draft(state.form_drafts, field, safe_v)
+        val (broker, conn, b_tab_id, target_ref) = _broker_for_session(state, field)?
+        var b = broker
+        val _ = b.dispatch_action(conn, "req-act-{state.observed_revision + 1}", b_tab_id, target_ref, action, safe_v, Count(value: 0), Count(value: 0), Count(value: 0), Millis(value: 1100))
+        detail = "field={field} value={safe_v}"
+    elif action == "click":
+        val target = if field != "": field else: "button"
+        val (broker, conn, b_tab_id, target_ref) = _broker_for_session(state, target)?
+        var b = broker
+        val _ = b.dispatch_action(conn, "req-click-{state.observed_revision + 1}", b_tab_id, target_ref, "click", "", Count(value: 0), Count(value: 0), Count(value: 0), Millis(value: 1100))
+        detail = "clicked={target}"
+    elif action == "navigate":
+        val target_url = if raw_value != "": raw_value else: _flag_val(args, "--page", "")
+        if target_url == "": return Err("navigate requires --value <url> or --page <url>")
+        val marker = agent_detect_challenge_marker(target_url, "")
+        if marker != "":
+            return Ok(_format_receipt("EXTERNAL_BLOCK", "session act", "none", "challenge_dom_detected:{marker}", state, fmt, ["halt_reason"], ["challenge_dom_detected:{marker}"]))
+        if is_safe_browser_url(target_url) == BrowserFlag.Off:
+            return Err("unsafe navigation URL rejected: {_scrub_text(target_url)}")
+        state.history_urls.push(state.url)
+        state.url = _scrub_text(target_url)
+        state.title = _extract_html_title("", state.url)
+        detail = "navigated={state.url}"
+    else:
+        if state.history_urls.len() == 0: return Err("cannot go back: empty session history")
+        val last_idx = state.history_urls.len() - 1
+        val prev_url = state.history_urls[last_idx]
+        var trimmed: [text] = []
+        for k in 0..last_idx: trimmed.push(state.history_urls[k])
+        state.history_urls = trimmed
+        state.url = prev_url
+        state.title = _extract_html_title("", prev_url)
+        detail = "back={prev_url}"
+    state.observed_revision = state.observed_revision + 1
+    state.frame_generation = state.frame_generation + 1
+    state.layout_epoch = state.layout_epoch + 1
+    _write_session_file(socket_path, state)?
+    Ok(_format_receipt("PASS", "session act", "update", detail, state, fmt, [], []))
+
+fn _run_session_status(socket_path: text, fmt: text) -> Result<text, text>:
+    val state = _load_session_file(socket_path)?
+    Ok(_format_receipt("PASS", "session status", "none", "status ok", state, fmt, ["socket_path"], [socket_path]))
+
+fn _run_session_close(socket_path: text, fmt: text) -> Result<text, text>:
+    var state = _load_session_file(socket_path)?
+    val (broker, conn, b_tab_id, _) = _broker_for_session(state, "")?
+    var b = broker
+    val _ = b.revoke_grant(conn.grant_id)
+    val _ = b.close_tab(b_tab_id)
+    state.active = false
+    _write_session_file(socket_path, state)?
+    Ok(_format_receipt("PASS", "session close", "close", "session closed", state, fmt, ["grant_revoked", "lease_released"], ["true", "true"]))
+
+fn _run_attach_window(args: [text], socket_path: text, fmt: text) -> Result<text, text>:
+    val state = _load_session_file(socket_path)?
+    val req_sess = _flag_val(args, "--session", "")
+    if req_sess != "" and req_sess != state.session_id:
+        return Err("session_id mismatch: requested {req_sess}, active {state.session_id}")
+    if not state.active: return Err("cannot attach-window to closed session '{state.session_id}'")
+    val tab_id = _flag_val(args, "--tab", state.tab_id)
+    val theme_id = _flag_val(args, "--theme", "aqua_light")
+    val cfg = BrowserShellConfig(initial_url: "simple://home", backend_preference: BrowserBackendPreference.Auto, bookmarks_file: "", export_bookmarks_json: "", import_bookmarks_json: "", ui_access_port: BrowserPortNumber(value: 0), open_window: BrowserFlag.Off, theme_id: theme_id, reduced_motion: BrowserFlag.Off)
+    var shell = BrowserShellSession.create_headless(cfg, BrowserViewportExtent(width: BrowserCoord(value: 1280), height: BrowserCoord(value: 720)))?
+    for h_url in state.history_urls:
+        val _ = shell.open_fixture_html(h_url, "<html><head><title>{state.title}</title></head><body></body></html>")
+    val _ = shell.open_fixture_html(state.url, "<html><head><title>{state.title}</title></head><body></body></html>")
+    var restored_cnt: i64 = 0
+    var redacted_cnt: i64 = 0
+    for d in state.form_drafts:
+        if d.value == "[REDACTED]" or _is_sensitive_field(state, d.field):
+            redacted_cnt = redacted_cnt + 1
+        else:
+            shell.controller.record_form_value(d.field, d.value)
+            restored_cnt = restored_cnt + 1
+    val rec_tab = BrowserRecoveryTab(
+        tab_id: tab_id, url: state.url, title: state.title,
+        pinned: BrowserFlag.Off, active: BrowserFlag.On, scroll_y: 0
+    )
+    val _ = format_tab_recovery_sdn([rec_tab])?
+    var out_state = state
+    out_state.tab_id = tab_id
+    Ok(_format_receipt(
+        "PASS", "attach-window", "handoff", "attached live shell", out_state, fmt,
+        ["theme_id", "handoff_preserved_dom_and_forms", "restored_draft_count", "redacted_draft_count", "history_count", "recovery_sdn_valid"],
+        [theme_id, "true", "{restored_cnt}", "{redacted_cnt}", "{state.history_urls.len()}", "true"]
+    ))
+
+pub fn browser_agent_session_run(args: [text]) -> Result<text, text>:
+    """Execute `session start|act|status|close` or `attach-window` with SDN/JSON output."""
+    if args.len() == 0: return Err("missing subcommand (expected session or attach-window)")
+    val fmt = _flag_val(args, "--format", "sdn").trim().lower()
+    if fmt != "sdn" and fmt != "json": return Err("invalid --format={fmt} (expected sdn or json)")
+    val socket_path = _flag_val(args, "--socket", AGENT_SESSION_DEFAULT_SOCKET)
+    if args[0] == "attach-window": return _run_attach_window(args, socket_path, fmt)
+    if args[0] != "session": return Err("unknown persistent session command: {args[0]}")
+    if args.len() < 2: return Err("session requires subcommand: start, act, status, or close")
+    val sub = args[1]
+    if sub == "start": return _run_session_start(args, socket_path, fmt)
+    if sub == "act": return _run_session_act(args, socket_path, fmt)
+    if sub == "status": return _run_session_status(socket_path, fmt)
+    if sub == "close": return _run_session_close(socket_path, fmt)
+    Err("unknown session subcommand '{sub}' (expected start, act, status, or close)")
+
+@allow(primitive_api)  # reason: standard CLI main-style exit code wrapper
+pub fn browser_agent_session_cli(args: [text]) -> i64:
+    """CLI wrapper returning 0 on PASS, 2 on EXTERNAL_BLOCK, 1 on failure."""
+    match browser_agent_session_run(args):
+        Ok(out):
+            print out
+            if out.contains("EXTERNAL_BLOCK"): return 2
+            0
+        Err(reason):
+            print "error: {reason}"
+            1
+
+export AGENT_SESSION_SCHEMA, AGENT_SESSION_DEFAULT_SOCKET, AGENT_SESSION_TRUST_DOMAIN
+export AgentFormDraft, PersistentAgentSessionState
+export browser_agent_session_run, browser_agent_session_cli

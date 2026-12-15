@@ -1,0 +1,311 @@
+# Multi-DPI & International Studio Chrome Contact Sheet PNG Proof (REQ-SBVP-028)
+#
+# Renders a 2x2 800x520 multi-DPI & international Studio Chrome contact sheet
+# (`390x250` per quadrant, `6px` gutter on slate-dark backdrop) via Engine2D +
+# `studio_*` primitives, verifies zero forbidden traffic-light circle colors
+# (`0xFEBC2E`, `0x28C840`, `0xFF5F57`), verifies distinct non-blank pixels in
+# Q1..Q4, and writes `encode_argb_to_png` output.
+
+use common.image.png_encode.{encode_argb_to_png}
+use std.io_runtime.{file_write_bytes, mkdir_p}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.color.{rgb, rgba}
+use nogc_sync_mut.ui.studio_font_kit.{
+    StudioMultiScriptFonts, studio_resolve_multiscript_fonts,
+    studio_draw_multiscript_text, studio_draw_multiscript_text_centered
+}
+use nogc_sync_mut.ui.studio_chrome_primitives.{
+    studio_draw_chrome_surface, studio_draw_window_capsules, studio_draw_tab_pill,
+    studio_draw_icon_button, studio_draw_address_field, studio_elide_multiscript_text
+}
+use app.browser.browser_types.{BrowserFlag}
+use app.browser.gui_theme_v1.{BrowserChromePaletteV1, resolve_browser_gui_theme_v1}
+
+pub val CARBON_MULTIDPI_CONTACT_SHEET_PNG: text = "doc/06_spec/image/03_system/app/browser/feature/simple_browser_final_visual_and_backlog_qual_spec/browser_carbon_multidpi_contact_sheet.png"
+pub val CARBON_MULTIDPI_CONTACT_SHEET_SCHEMA: text = "simple.browser-carbon-multidpi-contact-sheet/v1"
+
+val SHEET_W: i32 = 800
+val SHEET_H: i32 = 520
+val QUAD_W: i64 = 390
+val QUAD_H: i64 = 250
+val GUTTER: i64 = 6
+val MARGIN: i64 = 7
+
+@allow(primitive_api)  # reason: Multi-DPI contact sheet report exposes dimensions, byte lengths, pixel counts, and checksums
+pub struct CarbonMultiDpiContactSheetReport:
+    ok: bool
+    schema: text
+    out_path: text
+    backend: text
+    width: i64
+    height: i64
+    pixel_count: i64
+    png_byte_len: i64
+    forbidden_traffic_light_pixels: i64
+    q1_nonblank_pixels: i64
+    q2_nonblank_pixels: i64
+    q3_nonblank_pixels: i64
+    q4_nonblank_pixels: i64
+    q1_checksum: i64
+    q2_checksum: i64
+    q3_checksum: i64
+    q4_checksum: i64
+    pixel_checksum: i64
+    reason: text
+    sdn: text
+
+fn _parent_dir(path: text) -> text:
+    val idx = path.last_index_of("/")
+    if idx <= 0:
+        return ""
+    path.slice(0, idx)
+
+fn _create_contact_sheet_engine() -> (Engine2D, text):
+    match Engine2D.create_requested_backend(SHEET_W, SHEET_H, "vulkan"):
+        Ok(vk_eng): (vk_eng, "vulkan")
+        Err(_): (Engine2D.create_with_backend(SHEET_W, SHEET_H, "software"), "software")
+
+fn _draw_quad_frame(
+    mut eng: Engine2D,
+    qx: i64,
+    qy: i64,
+    is_liquid: bool,
+    pal: BrowserChromePaletteV1,
+    well_bg: u32
+):
+    val rad: i32 = if is_liquid: 12 else: 10
+    eng.draw_rounded_rect(qx.to_i32(), qy.to_i32(), QUAD_W.to_i32(), QUAD_H.to_i32(), rad, pal.chrome_bg.value)
+    eng.draw_rounded_rect(
+        (qx + 4).to_i32(), (qy + 76).to_i32(), (QUAD_W - 8).to_i32(), (QUAD_H - 80).to_i32(), 8, well_bg
+    )
+    eng.draw_rounded_rect_outline(
+        (qx + 4).to_i32(), (qy + 76).to_i32(), (QUAD_W - 8).to_i32(), (QUAD_H - 80).to_i32(), 8, pal.border.value, 1
+    )
+    eng.draw_rounded_rect_outline(qx.to_i32(), qy.to_i32(), QUAD_W.to_i32(), QUAD_H.to_i32(), rad, pal.border.value, 1)
+
+fn _draw_status_pill(
+    mut eng: Engine2D,
+    fonts: StudioMultiScriptFonts,
+    px: i64,
+    py: i64,
+    pw: i64,
+    ph: i64,
+    bg: u32,
+    border_c: u32,
+    fg: u32,
+    label: text
+):
+    eng.draw_rounded_rect(px.to_i32(), py.to_i32(), pw.to_i32(), ph.to_i32(), 8, bg)
+    eng.draw_rounded_rect_outline(px.to_i32(), py.to_i32(), pw.to_i32(), ph.to_i32(), 8, border_c, 1)
+    studio_draw_multiscript_text_centered(eng, fonts, px, py, pw, ph, label, fg, 10)
+
+fn _draw_well_card(
+    mut eng: Engine2D,
+    fonts: StudioMultiScriptFonts,
+    qx: i64,
+    qy: i64,
+    is_light: bool,
+    fg: u32,
+    dim: u32,
+    accent: u32,
+    title: text,
+    body_line: text,
+    footer_pill: text
+):
+    val card_bg = if is_light: rgb(241, 245, 249) else: rgb(24, 34, 54)
+    val card_brd = if is_light: rgb(203, 213, 225) else: rgb(51, 65, 85)
+    val cx = qx + 14
+    val cy = qy + 88
+    val cw = QUAD_W - 28
+    eng.draw_rounded_rect(cx.to_i32(), cy.to_i32(), cw.to_i32(), 144, 8, card_bg)
+    eng.draw_rounded_rect_outline(cx.to_i32(), cy.to_i32(), cw.to_i32(), 144, 8, card_brd, 1)
+    studio_draw_multiscript_text(eng, fonts, cx + 12, cy + 10, 24, title, fg, 13)
+    studio_draw_multiscript_text(eng, fonts, cx + 12, cy + 44, 22, body_line, dim, 12)
+    eng.draw_rect_filled((cx + 12).to_i32(), (cy + 78).to_i32(), (cw - 24).to_i32(), 2, accent)
+    val pill_fg = if is_light: rgb(255, 255, 255) else: rgb(8, 28, 52)
+    _draw_status_pill(eng, fonts, cx + 12, cy + 96, 196, 26, accent, accent, pill_fg, footer_pill)
+
+fn _paint_q1_aqua_light(mut eng: Engine2D, fonts: StudioMultiScriptFonts, qx: i64, qy: i64):
+    val prof = resolve_browser_gui_theme_v1("aqua_light", BrowserFlag.Off)
+    val pal = prof.chrome_palette
+    val well_bg = rgb(255, 255, 255)
+    val fg = pal.text_primary.value
+    val dim = pal.text_dim.value
+    val accent = pal.addr_focused_border.value
+    _draw_quad_frame(eng, qx, qy, false, pal, well_bg)
+    studio_draw_chrome_surface(eng, qx + 1, qy + 2, QUAD_W - 2, 34, false, true, pal.bookmark_bar_bg.value, pal.chrome_bg.value, pal.border.value)
+    studio_draw_tab_pill(eng, fonts, qx + 8, qy + 5, 198, 28, false, true, true, false, false, "한국어 검색 • 100%", pal.addr_bg.value, pal.chrome_bg.value, pal.btn_hover.value, pal.border.value, accent, fg, dim)
+    studio_draw_window_capsules(eng, qx + 292, qy + 7, 28, 22, qx + 324, qy + 7, 28, 22, qx + 356, qy + 7, 28, 22, false, true, fg, pal.btn_bg.value, pal.btn_hover.value, -1)
+    studio_draw_chrome_surface(eng, qx + 1, qy + 36, QUAD_W - 2, 38, false, true, pal.bookmark_pill_bg.value, pal.chrome_bg.value, pal.border.value)
+    studio_draw_icon_button(eng, qx + 8, qy + 41, 28, 28, false, "back", true, false, false, pal.btn_bg.value, pal.btn_hover.value, pal.border.value, fg, dim, accent)
+    studio_draw_icon_button(eng, qx + 40, qy + 41, 28, 28, false, "forward", true, false, false, pal.btn_bg.value, pal.btn_hover.value, pal.border.value, fg, dim, accent)
+    studio_draw_icon_button(eng, qx + 72, qy + 41, 28, 28, false, "reload", true, false, false, pal.btn_bg.value, pal.btn_hover.value, pal.border.value, fg, dim, accent)
+    studio_draw_address_field(eng, fonts, 0, 0, 0, 0, qx + 106, qy + 41, 174, 28, false, false, "site_info", "", pal.badge_secure.value, "한국어 검색", pal.addr_bg.value, pal.border.value, accent, fg)
+    _draw_status_pill(eng, fonts, qx + 286, qy + 43, 96, 24, rgb(220, 252, 231), rgb(22, 163, 74), rgb(20, 83, 45), "Vulkan • Direct")
+    _draw_well_card(eng, fonts, qx, qy, true, fg, dim, accent, "100% DPI • aqua_light • ko-KR", "한국어 검색 • Satin Window Capsules", "--app-content-well >=97%")
+
+fn _paint_q2_aqua_dark_rtl(mut eng: Engine2D, fonts: StudioMultiScriptFonts, qx: i64, qy: i64):
+    val prof = resolve_browser_gui_theme_v1("aqua_dark", BrowserFlag.Off)
+    val pal = prof.chrome_palette
+    val well_bg = rgb(22, 23, 27)
+    val fg = pal.text_primary.value
+    val dim = pal.text_dim.value
+    val accent = pal.addr_focused_border.value
+    _draw_quad_frame(eng, qx, qy, false, pal, well_bg)
+    studio_draw_chrome_surface(eng, qx + 1, qy + 2, QUAD_W - 2, 34, false, false, pal.bookmark_bar_bg.value, pal.chrome_bg.value, pal.border.value)
+    # Mirrored RTL capsules on left, RTL active tab on right
+    studio_draw_window_capsules(eng, qx + 8, qy + 7, 28, 22, qx + 40, qy + 7, 28, 22, qx + 72, qy + 7, 28, 22, false, false, fg, pal.btn_bg.value, pal.btn_hover.value, -1)
+    studio_draw_tab_pill(eng, fonts, qx + 184, qy + 5, 198, 28, false, false, true, false, false, "ar-SA RTL 123 • 125%", pal.addr_bg.value, pal.chrome_bg.value, pal.btn_hover.value, pal.border.value, accent, fg, dim)
+    studio_draw_chrome_surface(eng, qx + 1, qy + 36, QUAD_W - 2, 38, false, false, pal.btn_bg.value, pal.chrome_bg.value, pal.border.value)
+    studio_draw_address_field(eng, fonts, qx + 8, qy + 41, 64, 28, qx + 76, qy + 41, 204, 28, false, false, "site_info", "RTL", pal.badge_secure.value, "ar-SA RTL 123", pal.addr_bg.value, pal.border.value, accent, fg)
+    studio_draw_icon_button(eng, qx + 286, qy + 41, 28, 28, false, "forward", true, false, false, pal.btn_bg.value, pal.btn_hover.value, pal.border.value, fg, dim, accent)
+    studio_draw_icon_button(eng, qx + 318, qy + 41, 28, 28, false, "back", true, false, false, pal.btn_bg.value, pal.btn_hover.value, pal.border.value, fg, dim, accent)
+    studio_draw_icon_button(eng, qx + 350, qy + 41, 28, 28, false, "reload", true, false, false, pal.btn_bg.value, pal.btn_hover.value, pal.border.value, fg, dim, accent)
+    _draw_well_card(eng, fonts, qx, qy, false, fg, dim, accent, "125% DPI • aqua_dark • ar-SA RTL", "العربية • ar-SA RTL 123 Mirrored", "Contrast >= 4.5:1 AA")
+
+fn _paint_q3_liquid_light_elide(mut eng: Engine2D, fonts: StudioMultiScriptFonts, qx: i64, qy: i64):
+    val prof = resolve_browser_gui_theme_v1("liquid_light", BrowserFlag.Off)
+    val pal = prof.chrome_palette
+    val well_bg = rgb(255, 255, 255)
+    val fg = pal.text_primary.value
+    val dim = pal.text_dim.value
+    val accent = pal.addr_focused_border.value
+    _draw_quad_frame(eng, qx, qy, true, pal, well_bg)
+    studio_draw_chrome_surface(eng, qx + 1, qy + 2, QUAD_W - 2, 34, true, true, pal.bookmark_bar_bg.value, pal.chrome_bg.value, pal.border.value)
+    val elided_tab = studio_elide_multiscript_text("日本語 Donaudampfschifffahrtsgesellschaft", fonts, 12, 160)
+    studio_draw_tab_pill(eng, fonts, qx + 8, qy + 5, 224, 28, true, true, true, false, false, elided_tab, pal.addr_bg.value, pal.chrome_bg.value, pal.btn_hover.value, pal.border.value, accent, fg, dim)
+    studio_draw_window_capsules(eng, qx + 292, qy + 7, 28, 22, qx + 324, qy + 7, 28, 22, qx + 356, qy + 7, 28, 22, true, true, fg, pal.btn_bg.value, pal.btn_hover.value, -1)
+    studio_draw_chrome_surface(eng, qx + 1, qy + 36, QUAD_W - 2, 38, true, true, pal.bookmark_pill_bg.value, pal.chrome_bg.value, pal.border.value)
+    studio_draw_icon_button(eng, qx + 8, qy + 41, 28, 28, true, "back", true, false, false, pal.btn_bg.value, pal.btn_hover.value, pal.border.value, fg, dim, accent)
+    # Visible origin preserved before elided path + overflow "..." badge
+    _draw_status_pill(eng, fonts, qx + 42, qy + 43, 118, 24, pal.badge_secure.value, pal.border.value, fg, "https://shop.de")
+    val elided_path = studio_elide_multiscript_text("日本語・Donaudampfschifffahrtsgesellschaft", fonts, 11, 166)
+    studio_draw_address_field(eng, fonts, 0, 0, 0, 0, qx + 164, qy + 41, 178, 28, true, false, "site_info", "", pal.badge_secure.value, elided_path, pal.addr_bg.value, pal.border.value, accent, fg)
+    _draw_status_pill(eng, fonts, qx + 346, qy + 43, 36, 24, pal.btn_bg.value, accent, accent, "...")
+    _draw_well_card(eng, fonts, qx, qy, true, fg, dim, accent, "150% DPI • liquid_light • ja-JP/de-DE", "https://shop.de preserved + ... badge", "Origin Intact • 150% Glass")
+
+fn _paint_q4_liquid_dark_icons(mut eng: Engine2D, fonts: StudioMultiScriptFonts, qx: i64, qy: i64):
+    val prof = resolve_browser_gui_theme_v1("liquid_dark", BrowserFlag.Off)
+    val pal = prof.chrome_palette
+    val well_bg = rgb(13, 19, 34)
+    val fg = pal.text_primary.value
+    val dim = pal.text_dim.value
+    val accent = rgb(96, 165, 250)
+    _draw_quad_frame(eng, qx, qy, true, pal, well_bg)
+    studio_draw_chrome_surface(eng, qx + 1, qy + 2, QUAD_W - 2, 34, true, false, pal.btn_bg.value, pal.chrome_bg.value, pal.border.value)
+    studio_draw_tab_pill(eng, fonts, qx + 8, qy + 5, 208, 28, true, false, true, false, false, "200% DPI • Studio Icons", pal.addr_bg.value, pal.chrome_bg.value, pal.btn_hover.value, pal.border.value, accent, fg, dim)
+    studio_draw_window_capsules(eng, qx + 292, qy + 7, 28, 22, qx + 324, qy + 7, 28, 22, qx + 356, qy + 7, 28, 22, true, false, fg, pal.btn_bg.value, pal.btn_hover.value, -1)
+    studio_draw_chrome_surface(eng, qx + 1, qy + 36, QUAD_W - 2, 38, true, false, pal.btn_bg.value, pal.chrome_bg.value, pal.border.value)
+    val actions = ["back", "forward", "reload", "bookmark", "downloads", "menu", "profile", "find"]
+    var ai: i64 = 0
+    while ai < actions.len():
+        val bx = qx + 12 + ai * 46
+        val by = qy + 39
+        val is_focused = actions[ai] == "find"
+        studio_draw_icon_button(eng, bx, by, 38, 32, true, actions[ai], true, false, is_focused, pal.btn_bg.value, pal.btn_hover.value, pal.border.value, fg, dim, accent)
+        if is_focused:
+            eng.draw_rounded_rect_outline((bx - 2).to_i32(), (by - 2).to_i32(), 42, 36, 12, accent, 2)
+        ai = ai + 1
+    _draw_well_card(eng, fonts, qx, qy, false, fg, dim, accent, "200% DPI • liquid_dark • 8 Icons", "back fwd reload bmark dl menu prof find", "2px Focus Ring • Well Opaque")
+
+fn _scan_quadrant_stats(px: [u32], qx: i64, qy: i64, bg_rgb: u32) -> (i64, i64):
+    val w = SHEET_W.to_i64()
+    var nonblank: i64 = 0
+    var h: i64 = 1469598103934665603
+    var dy: i64 = 0
+    while dy < QUAD_H:
+        var dx: i64 = 0
+        while dx < QUAD_W:
+            val c = px[(qy + dy) * w + (qx + dx)]
+            if (c & 0xFFFFFFu32) != bg_rgb:
+                nonblank = nonblank + 1
+            if (dx % 3) == 0 and (dy % 3) == 0:
+                h = (h ^ (c.to_i64() & 0xFFFFFFFF)) * 1099511628211
+                h = h & 0x7FFFFFFFFFFFFFFF
+            dx = dx + 1
+        dy = dy + 1
+    (nonblank, h)
+
+fn _count_forbidden_traffic_lights(px: [u32]) -> i64:
+    var count: i64 = 0
+    var i: i64 = 0
+    while i < px.len():
+        val rgb24 = px[i] & 0xFFFFFFu32
+        if rgb24 == 0xFEBC2Eu32 or rgb24 == 0x28C840u32 or rgb24 == 0xFF5F57u32:
+            count = count + 1
+        i = i + 1
+    count
+
+fn _full_checksum(px: [u32]) -> i64:
+    var h: i64 = 1469598103934665603
+    var i: i64 = 0
+    while i < px.len():
+        h = (h ^ (px[i].to_i64() & 0xFFFFFFFF)) * 1099511628211
+        h = h & 0x7FFFFFFFFFFFFFFF
+        i = i + 7
+    h
+
+@allow(primitive_api)  # reason: Generates and verifies the 800x520 multi-DPI Studio Chrome contact sheet PNG
+pub fn render_carbon_multidpi_contact_sheet_png(out_path: text) -> CarbonMultiDpiContactSheetReport:
+    """Render and verify the 2x2 multi-DPI & international Studio Chrome contact sheet PNG."""
+    val target_path = if out_path == "": CARBON_MULTIDPI_CONTACT_SHEET_PNG else: out_path
+    val backdrop = rgb(13, 19, 34)
+    val backdrop_rgb = backdrop & 0xFFFFFFu32
+    var (eng, backend_used) = _create_contact_sheet_engine()
+    val fonts = studio_resolve_multiscript_fonts()
+    eng.clear(backdrop)
+
+    val q1x = MARGIN
+    val q1y = MARGIN
+    val q2x = MARGIN + QUAD_W + GUTTER
+    val q2y = MARGIN
+    val q3x = MARGIN
+    val q3y = MARGIN + QUAD_H + GUTTER
+    val q4x = MARGIN + QUAD_W + GUTTER
+    val q4y = MARGIN + QUAD_H + GUTTER
+
+    _paint_q1_aqua_light(eng, fonts, q1x, q1y)
+    _paint_q2_aqua_dark_rtl(eng, fonts, q2x, q2y)
+    _paint_q3_liquid_light_elide(eng, fonts, q3x, q3y)
+    _paint_q4_liquid_dark_icons(eng, fonts, q4x, q4y)
+
+    val px = eng.read_pixels()
+    eng.shutdown()
+
+    val expected_px = (SHEET_W * SHEET_H).to_i64()
+    val forbidden_cnt = _count_forbidden_traffic_lights(px)
+    val (q1_nb, q1_h) = _scan_quadrant_stats(px, q1x, q1y, backdrop_rgb)
+    val (q2_nb, q2_h) = _scan_quadrant_stats(px, q2x, q2y, backdrop_rgb)
+    val (q3_nb, q3_h) = _scan_quadrant_stats(px, q3x, q3y, backdrop_rgb)
+    val (q4_nb, q4_h) = _scan_quadrant_stats(px, q4x, q4y, backdrop_rgb)
+    val full_h = _full_checksum(px)
+
+    val dir = _parent_dir(target_path)
+    if dir != "":
+        val _ = mkdir_p(dir)
+    val png_bytes = encode_argb_to_png(px, SHEET_W, SHEET_H)
+    val wrote = file_write_bytes(target_path, png_bytes)
+
+    val distinct_quads = (q1_h != q2_h) and (q1_h != q3_h) and (q1_h != q4_h) and (q2_h != q3_h) and (q2_h != q4_h) and (q3_h != q4_h)
+    val ok = (
+        wrote and px.len().to_i64() == expected_px and forbidden_cnt == 0 and
+        q1_nb > 10000 and q2_nb > 10000 and q3_nb > 10000 and q4_nb > 10000 and distinct_quads
+    )
+    val reason = if ok: ""
+    elif not wrote: "failed writing PNG to {target_path}"
+    elif forbidden_cnt > 0: "detected {forbidden_cnt} forbidden traffic-light pixels"
+    elif not distinct_quads: "quadrant checksums were not distinct"
+    else: "quadrant non-blank pixel check failed"
+
+    val sdn = "schema: \"{CARBON_MULTIDPI_CONTACT_SHEET_SCHEMA}\"\nok: {ok}\nout_path: \"{target_path}\"\nbackend: \"{backend_used}\"\nwidth: {SHEET_W}\nheight: {SHEET_H}\npng_byte_len: {png_bytes.len()}\nforbidden_traffic_light_pixels: {forbidden_cnt}\nq1_nonblank_pixels: {q1_nb}\nq2_nonblank_pixels: {q2_nb}\nq3_nonblank_pixels: {q3_nb}\nq4_nonblank_pixels: {q4_nb}\nq1_checksum: {q1_h}\nq2_checksum: {q2_h}\nq3_checksum: {q3_h}\nq4_checksum: {q4_h}\npixel_checksum: {full_h}\nreason: \"{reason}\"\n"
+
+    CarbonMultiDpiContactSheetReport(
+        ok: ok, schema: CARBON_MULTIDPI_CONTACT_SHEET_SCHEMA, out_path: target_path,
+        backend: backend_used, width: SHEET_W.to_i64(), height: SHEET_H.to_i64(),
+        pixel_count: px.len().to_i64(), png_byte_len: png_bytes.len().to_i64(),
+        forbidden_traffic_light_pixels: forbidden_cnt,
+        q1_nonblank_pixels: q1_nb, q2_nonblank_pixels: q2_nb,
+        q3_nonblank_pixels: q3_nb, q4_nonblank_pixels: q4_nb,
+        q1_checksum: q1_h, q2_checksum: q2_h, q3_checksum: q3_h, q4_checksum: q4_h,
+        pixel_checksum: full_h, reason: reason, sdn: sdn
+    )
