@@ -1,6 +1,6 @@
 # browser_engine: CSS `contain: size` parses but is never consulted by the sizing pass
 
-Status: CLOSED — FIXED 2026-11-05, verified 2026-11-06 (see bottom sections);
+Status: CLOSED — FIXED 2026-11-05, verified 2026-11-06 and 2026-12-16 (VP Wave A, deployed seed `380c1296513` linux-aarch64: `web_css_visibility_containment_spec.spl` 7/7 PASS, `containment_size_contain_wired_spec.spl` 4/4 PASS);
 header corrected 2026-11-25 (was stale "OPEN (P2)").
 Status re-verified 2026-08-17 by source inspection (triage shard 00).
 **Found:** 2026-08-08 (U3.6 `web_css_visibility_containment_spec.spl`,
