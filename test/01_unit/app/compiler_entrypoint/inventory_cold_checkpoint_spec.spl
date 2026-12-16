@@ -1,0 +1,68 @@
+use std.spec.{describe, it, expect, fail}
+use std.common.crypto.sha256.{sha256_text}
+use std.io_runtime.{dir_create_all, dir_list_or_empty}
+use std.nogc_sync_mut.io_runtime.{dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_write, file_read, secure_temp_dir_raw}
+use compiler.driver.scv.compile_source_inventory.{compile_source_inventory_git_event_v1}
+use app.compiler_entrypoint.inventory_cold_checkpoint.{
+    cold_checkpoint_dir_v1,
+    cold_checkpoint_write_chunk_v1,
+    cold_checkpoint_read_v1,
+    cold_checkpoint_lookup_v1,
+    cold_checkpoint_clear_v1
+}
+
+# Bug scv_cold_init_redone_after_killed_run_2026-12-16: a cold-init run killed
+# before publication must leave reusable, fail-closed per-file progress.
+describe "SCV cold-init checkpoint":
+    it "reuses a checkpointed event only for byte-identical content":
+        val root = secure_temp_dir_raw(".", ".scv-cold-ckpt-")
+        if root == "":
+            fail("could not create temp directory")
+            return
+        val cache_root = root + "/build/scv"
+        val content_a = "fn a() -> i64: 1\n"
+        val event_a = compile_source_inventory_git_event_v1("create", "src/a.spl", content_a)
+        val event_b = compile_source_inventory_git_event_v1("create", "src/b.spl", "fn b() -> i64: 2\n")
+        expect(cold_checkpoint_write_chunk_v1(cache_root, [event_a, event_b])).to_equal(true)
+        val loaded = cold_checkpoint_read_v1(cache_root)
+        expect(loaded.len()).to_equal(2)
+        val hit = cold_checkpoint_lookup_v1(loaded, "src/a.spl", content_a)
+        expect(hit.is_some()).to_equal(true)
+        expect(hit!.semantic_digest).to_equal(event_a.semantic_digest)
+        expect(hit!.content_digest).to_equal(sha256_text(content_a))
+        # Changed content must miss (fail closed to recomputation).
+        expect(cold_checkpoint_lookup_v1(loaded, "src/a.spl", "fn a() -> i64: 9\n").is_some()).to_equal(false)
+        expect(cold_checkpoint_lookup_v1(loaded, "src/zzz.spl", content_a).is_some()).to_equal(false)
+        cold_checkpoint_clear_v1(cache_root)
+        expect(cold_checkpoint_read_v1(cache_root).len()).to_equal(0)
+        dir_remove_all(root)
+
+    it "ignores a corrupted chunk instead of trusting it":
+        val root = secure_temp_dir_raw(".", ".scv-cold-ckpt-bad-")
+        if root == "":
+            fail("could not create temp directory")
+            return
+        val cache_root = root + "/build/scv"
+        val event_a = compile_source_inventory_git_event_v1("create", "src/a.spl", "fn a() -> i64: 1\n")
+        expect(cold_checkpoint_write_chunk_v1(cache_root, [event_a])).to_equal(true)
+        val dir = cold_checkpoint_dir_v1(cache_root)
+        for name in dir_list_or_empty(dir):
+            val path = dir + "/" + name
+            val body = file_read(path)
+            file_write(path, body.replace("src/a.spl", "src/x.spl"))
+        expect(cold_checkpoint_read_v1(cache_root).len()).to_equal(0)
+        dir_remove_all(root)
+
+    it "keeps chunks from separate killed runs side by side":
+        val root = secure_temp_dir_raw(".", ".scv-cold-ckpt-multi-")
+        if root == "":
+            fail("could not create temp directory")
+            return
+        val cache_root = root + "/build/scv"
+        val event_a = compile_source_inventory_git_event_v1("create", "src/a.spl", "a\n")
+        val event_b = compile_source_inventory_git_event_v1("create", "src/b.spl", "b\n")
+        expect(cold_checkpoint_write_chunk_v1(cache_root, [event_a])).to_equal(true)
+        expect(cold_checkpoint_write_chunk_v1(cache_root, [event_b])).to_equal(true)
+        expect(cold_checkpoint_read_v1(cache_root).len()).to_equal(2)
+        dir_remove_all(root)
