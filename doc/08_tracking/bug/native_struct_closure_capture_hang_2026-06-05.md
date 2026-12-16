@@ -74,7 +74,7 @@ exact 2026-06-05 repro on a native lane with the backed channel runtime
 
 **STALE/blocked (confirmed)** — ne17: the literal --native flag is gone; minimal struct-capture native codegen WORKS (prints 42 under cranelift); the exact channel repro cannot evaluate here (rt_channel_* unbacked on the Windows core-c lane). Closure-capture semantics re-owned 2026-09-27 by PR #8238. Grant: one exact-repro run on a Linux lane with the backed channel runtime.
 
-## 2026-12-17 (closeout1-l6-native): Linux hosted native run; hang gone, verification_pending
+## 2026-12-17 (closeout1-l6-native): Linux hosted native run; status stays open
 
 This is the grant above, run on Linux x86-64 with the backed `rt_channel_*`
 runtime. The compiler was Stage 2 `bin/release/x86_64-unknown-linux-gnu/simple`
@@ -98,3 +98,9 @@ The top-level binary printed `result=41` in 200 of 200 runs under `timeout 5`.
 Residual defects, filed separately:
 - `native_local_fn_called_from_lambda_lacks_indirect_signature_2026-12-17`
 - `native_println_untyped_recv_option_prints_value_handle_2026-12-17`
+
+Status is `open` (review NO-GO on PR #17953). The bug is blocked on
+`native_local_fn_called_from_lambda_lacks_indirect_signature_2026-12-17`. The
+exact repro still cannot run natively; it now fails closed at compile time.
+Verify that repro once the blocking bug lands. The spec above guards case 1
+only: a Channel captured by a lambda that calls a top-level worker.

@@ -20,4 +20,4 @@ as a closure with a known signature.
 
 Prevention: `struct_closure_capture_thread_native_spec.spl` case 2 accepts
 either this diagnostic or the right value; it never accepts a hang or the stub 0.
-Once this is fixed, tighten that case to require result=1.
+Once this is fixed, tighten that case to require result=1 and verify native_struct_closure_capture_hang_2026-06-05 with its exact repro.
