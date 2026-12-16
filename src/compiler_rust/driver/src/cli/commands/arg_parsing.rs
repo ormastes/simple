@@ -116,10 +116,31 @@ pub fn parse_lang_flag(args: &[String]) {
 /// `native-build` and `compile` take `--debug` as "emit debug info for the
 /// output"; after either subcommand it is theirs, not the driver's tracing switch.
 fn subcommand_owns_debug(before: &[String]) -> bool {
-    before
-        .iter()
-        .find(|a| !a.starts_with('-'))
-        .is_some_and(|c| c == "native-build" || c == "compile")
+    let mut i = 0;
+    while i < before.len() {
+        let arg = before[i].as_str();
+        if !arg.starts_with('-') {
+            return arg == "native-build" || arg == "compile";
+        }
+        i += if takes_value(arg) { 2 } else { 1 };
+    }
+    false
+}
+
+/// Driver flags whose next argument is their value, not a subcommand.
+fn takes_value(arg: &str) -> bool {
+    matches!(
+        arg,
+        "--time-limit"
+            | "--memory-limit"
+            | "--fd-limit"
+            | "--thread-limit"
+            | "--network-allow"
+            | "--network-block"
+            | "--read-only"
+            | "--read-write"
+            | "--lang"
+    )
 }
 
 /// Filter out internal flags (GC, sandbox, etc.) from arguments
@@ -166,16 +187,7 @@ pub fn filter_internal_flags(args: &[String]) -> Vec<String> {
         }
 
         // Flags that take a value - skip the next argument too
-        if arg == "--time-limit"
-            || arg == "--memory-limit"
-            || arg == "--fd-limit"
-            || arg == "--thread-limit"
-            || arg == "--network-allow"
-            || arg == "--network-block"
-            || arg == "--read-only"
-            || arg == "--read-write"
-            || arg == "--lang"
-        {
+        if takes_value(arg) {
             skip_next = true;
             continue;
         }
@@ -267,6 +279,12 @@ mod tests {
         }
         let global: Vec<String> = ["--debug", "native-build", "hello.spl"].iter().map(|s| s.to_string()).collect();
         assert!(GlobalFlags::parse(&global).debug_mode);
+        let valued: Vec<String> = ["--lang", "ko", "native-build", "hello.spl", "--debug"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(!GlobalFlags::parse(&valued).debug_mode, "a flag value is not the subcommand");
+        assert_eq!(filter_internal_flags(&valued), vec!["native-build", "hello.spl", "--debug"]);
     }
 
     #[test]
