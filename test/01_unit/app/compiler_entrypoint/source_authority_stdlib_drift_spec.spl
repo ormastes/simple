@@ -1,0 +1,92 @@
+use std.spec.{describe, it, expect, fail}
+use std.io_runtime.{dir_create_all}
+use std.nogc_sync_mut.io_runtime.{dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_write, secure_temp_dir_raw}
+use app.io.file_ops.{path_absolute}
+use std.nogc_async_mut.sosix.host_facade.{sosix_run}
+use compiler.driver.scv.compile_source_inventory.{compile_source_inventory_plain_checkout_v1}
+use compiler.driver.scv.compile_snapshot.{scv_compile_snapshot_acquire_v1}
+use app.compiler_entrypoint.source_authority.{
+    compiler_source_authority_acquire_v1,
+    compiler_source_authority_clear_v1
+}
+
+# Bug scv_snapshot_index_drift_stdlib_edit_2026-12-16: a warm `simple test`
+# of a spec under test/ refreshed only the `test` family, so an uncommitted
+# src/lib edit stayed stale in the admitted inventory and the snapshot freeze
+# refused every later run with SCV-E-ADMISSION snapshot-index-drift.
+
+val DRIFT_LIB_V1 = "pub fn drift_value() -> i64:\n    1\n"
+val DRIFT_SPEC = "use std.drift_mod.{drift_value}\n"
+
+fn drift_git(root: text, args: [text]) -> bool:
+    sosix_run("git", ["-C", root] + args).exit_code == 0
+
+fn drift_fixture() -> text:
+    val raw = secure_temp_dir_raw(".", ".stdlib-drift-test-")
+    if raw == "": return ""
+    val root = compile_source_inventory_plain_checkout_v1(path_absolute(raw))
+    if (not dir_create_all(root + "/src/lib") or not dir_create_all(root + "/test/unit") or
+            not file_write(root + "/src/lib/drift_mod.spl", DRIFT_LIB_V1) or
+            not file_write(root + "/test/unit/drift_spec.spl", DRIFT_SPEC) or
+            not drift_git(root, ["init", "-q"]) or
+            not drift_git(root, ["add", "src", "test"]) or
+            not drift_git(root, ["-c", "user.name=Drift fixture",
+                "-c", "user.email=drift-fixture@example.invalid", "commit", "-qm", "v1"])):
+        dir_remove_all(raw)
+        return ""
+    root
+
+fn drift_cold(root: text) -> bool:
+    if not compiler_source_authority_clear_v1(): return false
+    compiler_source_authority_acquire_v1(root, root + "/build/scv", ["test/unit/drift_spec.spl"], true).valid
+
+fn drift_warm_reason(root: text) -> text:
+    val _ = compiler_source_authority_clear_v1()
+    val warm = compiler_source_authority_acquire_v1(
+        root, root + "/build/scv", ["test/unit/drift_spec.spl"], false)
+    if warm.valid: "ok" else: warm.reason
+
+describe "source authority revalidates stale stdlib rows between runs":
+    it "admits a test-scoped run after an uncommitted src/lib edit (repro)":
+        val root = drift_fixture()
+        if root == "":
+            fail("could not create drift fixture")
+            return
+        expect(drift_cold(root)).to_equal(true)
+        expect(file_write(root + "/src/lib/drift_mod.spl",
+            "pub fn drift_value() -> i64:\n    1 + 41\n")).to_equal(true)
+        expect(drift_warm_reason(root)).to_equal("ok")
+        # A second warm run reuses the republished generation.
+        expect(drift_warm_reason(root)).to_equal("ok")
+        val _ = compiler_source_authority_clear_v1()
+        dir_remove_all(root)
+
+    it "admits a same-size src/lib edit":
+        val root = drift_fixture()
+        if root == "":
+            fail("could not create drift fixture")
+            return
+        expect(drift_cold(root)).to_equal(true)
+        val same_size = "pub fn drift_value() -> i64:\n    7\n"
+        expect(same_size.len()).to_equal(DRIFT_LIB_V1.len())
+        expect(file_write(root + "/src/lib/drift_mod.spl", same_size)).to_equal(true)
+        expect(drift_warm_reason(root)).to_equal("ok")
+        val _ = compiler_source_authority_clear_v1()
+        dir_remove_all(root)
+
+    it "still refuses a source changed after the inventory was admitted":
+        val root = drift_fixture()
+        if root == "":
+            fail("could not create drift fixture")
+            return
+        expect(drift_cold(root)).to_equal(true)
+        # No refresh between admission and freeze: this is the mid-run case.
+        expect(file_write(root + "/src/lib/drift_mod.spl",
+            "pub fn drift_value() -> i64:\n    1 + 99\n")).to_equal(true)
+        val frozen = scv_compile_snapshot_acquire_v1(root, root + "/build/scv",
+            ["test/unit/drift_spec.spl", "src/lib/drift_mod.spl"])
+        expect(frozen.valid).to_equal(false)
+        expect(frozen.reason.contains("snapshot-index-drift:src/lib/drift_mod.spl")).to_equal(true)
+        val _ = compiler_source_authority_clear_v1()
+        dir_remove_all(root)
