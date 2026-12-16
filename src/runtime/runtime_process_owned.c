@@ -7324,6 +7324,10 @@ int64_t* rt_process_run_owned_observed_bounded_value(const char* cmd_data, uint6
 
 #define RT_OWNED_WIN32_SYNC_IMPLEMENTED 1
 #include "runtime_process_owned_windows_async_private.h"
+#ifndef RT_PROCESS_OWNED_CORE_ONLY
+#define RT_OWNED_WIN32_V4_IMPLEMENTED 1
+#include "runtime_process_observation_v4_win32_impl.h"
+#endif
 #endif /* _WIN32 */
 
 #include <errno.h>
@@ -8043,6 +8047,7 @@ fail:
     if (words) rt_array_free(words); return NULL;
 }
 
+#ifndef RT_OWNED_WIN32_V4_IMPLEMENTED /* Win32 V4 provider owns these. */
 SplArray* rt_process_observation_v4_capabilities_value(void) {
     const int64_t fields[8] = {4, 8, 0, 0, 0, 0, 0, ENOTSUP};
     SplArray* values = rt_array_new(8); if (!values) return SIMPLE_RT_NONNULL("rt_process_observation_v4_capabilities_value", NULL);
@@ -8091,6 +8096,7 @@ int64_t rt_process_observation_v4_reserved_confirm_release_value(int64_t token) 
 int64_t rt_process_observation_v4_reserved_abandon_value(int64_t token) {
     (void)token; return -ENOTSUP;
 }
+#endif /* !RT_OWNED_WIN32_V4_IMPLEMENTED */
 int64_t rt_process_observation_v6_reserved_start_deferred_admitted_value(
         int64_t t,int64_t e,int64_t c,SplArray* b,int64_t expiry) {
     (void)t;(void)e;(void)c;(void)b;(void)expiry;return -ENOTSUP;
@@ -8099,6 +8105,7 @@ int64_t rt_process_observation_v6_reserved_poll_launch_value(int64_t t,int64_t r
     (void)t;(void)retire;return -ENOTSUP;
 }
 
+#ifndef RT_OWNED_WIN32_V4_IMPLEMENTED
 SplArray* rt_process_observation_v4_start_value(SplArray* binding) {
     (void)binding; return SIMPLE_RT_NONNULL("rt_process_observation_v4_start_value", pov4_unavailable_tuple());
 }
@@ -8106,6 +8113,7 @@ SplArray* rt_process_observation_v4_start_pinned_value(int64_t executable_handle
         int64_t cwd_handle, SplArray* binding) {
     (void)executable_handle; (void)cwd_handle; (void)binding; return SIMPLE_RT_NONNULL("rt_process_observation_v4_start_pinned_value", pov4_unavailable_tuple());
 }
+#endif
 SplArray* rt_process_inspection_v1_start_pinned_value(int64_t executable_handle,
         int64_t cwd_handle, SplArray* binding, SplArray* atomic_input,
         SplArray* expected_input_digest) {
@@ -8122,6 +8130,7 @@ SplArray* rt_process_inspection_v1_input_receipt_value(SplArray* ticket) {
     }
     return SIMPLE_RT_NONNULL("rt_process_inspection_v1_input_receipt_value", values);
 }
+#ifndef RT_OWNED_WIN32_V4_IMPLEMENTED
 SplArray* rt_process_observation_v4_poll_value(SplArray* ticket, int64_t wait_ns) {
     (void)ticket; (void)wait_ns; return SIMPLE_RT_NONNULL("rt_process_observation_v4_poll_value", pov4_unavailable_tuple());
 }
@@ -8134,6 +8143,7 @@ SplArray* rt_process_observation_v4_collect_value(SplArray* ticket, int64_t wait
 SplArray* rt_process_observation_v4_ack_collect_value(SplArray* ticket, SplArray* digest) {
     (void)ticket; (void)digest; return SIMPLE_RT_NONNULL("rt_process_observation_v4_ack_collect_value", pov4_unavailable_tuple());
 }
+#endif /* !RT_OWNED_WIN32_V4_IMPLEMENTED */
 #endif
 #endif
 

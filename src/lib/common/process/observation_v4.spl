@@ -111,11 +111,15 @@ pub const POV4_CAP_LEADER_ONLY: i64 = 256
 pub const POV4_CAP_DARWIN_SNAPSHOT_EXEC: i64 = 512
 pub const POV4_CAP_DARWIN_SPAWN_EXEC_PROOF: i64 = 1024
 pub const POV4_CAP_PROCESS_GROUP_RETIRE: i64 = 2048
+# Win32: executable held open share-READ only (no writer/rename/delete), and a
+# CREATE_SUSPENDED child whose image file identity matches the pin before resume.
+pub const POV4_CAP_WIN32_HANDLE_PIN_EXEC: i64 = 4096
+pub const POV4_CAP_WIN32_SUSPENDED_EXEC_PROOF: i64 = 8192
 
 # Names the capabilities a monitor-policy ProcessGroup request needs but the
 # provider lacks; "" means every requirement is met. An executable identity
-# (sealed pin or Darwin snapshot) and an exec proof (ptrace or Darwin suspended
-# spawn) are each required in one of their two forms.
+# (sealed pin, Darwin snapshot or Win32 handle pin) and an exec proof (ptrace,
+# Darwin or Win32 suspended spawn) are each required in one of their forms.
 pub fn process_observation_monitor_group_gap_v4(bits: i64) -> text:
     var missing: [text] = []
     if (bits & POV4_CAP_PINNED_CWD) == 0: missing = missing.push("pinned-cwd")
@@ -123,9 +127,9 @@ pub fn process_observation_monitor_group_gap_v4(bits: i64) -> text:
     if (bits & POV4_CAP_ABSOLUTE_DEADLINE) == 0: missing = missing.push("absolute-deadline")
     if (bits & POV4_CAP_WAIT4) == 0: missing = missing.push("wait4")
     if (bits & POV4_CAP_TWO_PHASE_COLLECT) == 0: missing = missing.push("two-phase-collect")
-    if (bits & (POV4_CAP_PINNED_EXEC | POV4_CAP_DARWIN_SNAPSHOT_EXEC)) == 0:
+    if (bits & (POV4_CAP_PINNED_EXEC | POV4_CAP_DARWIN_SNAPSHOT_EXEC | POV4_CAP_WIN32_HANDLE_PIN_EXEC)) == 0:
         missing = missing.push("executable-pin")
-    if (bits & (POV4_CAP_PTRACE_EXEC | POV4_CAP_DARWIN_SPAWN_EXEC_PROOF)) == 0:
+    if (bits & (POV4_CAP_PTRACE_EXEC | POV4_CAP_DARWIN_SPAWN_EXEC_PROOF | POV4_CAP_WIN32_SUSPENDED_EXEC_PROOF)) == 0:
         missing = missing.push("exec-proof")
     if (bits & POV4_CAP_PROCESS_GROUP_RETIRE) == 0: missing = missing.push("process-group-retire")
     missing.join(",")
@@ -698,11 +702,17 @@ fn pov4_cleanup_status_v4(status: ProcessObservationStatusV4) -> bool:
     status == ProcessObservationStatusV4.CleanupPending or
         status == ProcessObservationStatusV4.ProviderFailed
 
+# POSIX "/a/b", or the Windows native drive form "c:/a/b" (host_path_native)
+# under the same segment rules; the drive root alone is not a directory pin.
 fn pov4_canonical_directory(value: text) -> bool:
-    value.len() > 0 and value.starts_with("/") and value != "/" and
-        not value.ends_with("/") and not value.contains("\0") and
-        not value.contains("//") and not value.contains("/./") and
-        not value.ends_with("/.") and not value.contains("/../") and not value.ends_with("/..")
+    var rooted = value
+    if value.len() >= 3 and value.substring(1, 3) == ":/" and
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ".contains(value.substring(0, 1)):
+        rooted = value.substring(2, value.len())
+    rooted.len() > 0 and rooted.starts_with("/") and rooted != "/" and
+        not rooted.ends_with("/") and not rooted.contains("\0") and
+        not rooted.contains("//") and not rooted.contains("/./") and
+        not rooted.ends_with("/.") and not rooted.contains("/../") and not rooted.ends_with("/..")
 
 pub fn process_observation_request_valid_v4(request: ProcessObservationRequestV4) -> bool:
     if request.argv.len() == 0 or request.argv[0] == "" or request.executable_pin <= 0 or
@@ -1117,6 +1127,7 @@ export POV4_CAP_PINNED_EXEC, POV4_CAP_PINNED_CWD, POV4_CAP_PTRACE_EXEC, POV4_CAP
 export POV4_CAP_ABSOLUTE_DEADLINE, POV4_CAP_WAIT4, POV4_CAP_RLIMIT_AS, POV4_CAP_TWO_PHASE_COLLECT
 export POV4_CAP_LEADER_ONLY, POV4_CAP_DARWIN_SNAPSHOT_EXEC, POV4_CAP_DARWIN_SPAWN_EXEC_PROOF
 export POV4_CAP_PROCESS_GROUP_RETIRE, process_observation_monitor_group_gap_v4
+export POV4_CAP_WIN32_HANDLE_PIN_EXEC, POV4_CAP_WIN32_SUSPENDED_EXEC_PROOF
 export PROCESS_OBSERVATION_V4_MAX_WALL_BUDGET_NS
 export PROCESS_OBSERVATION_V4_DIGEST_BYTES, PROCESS_OBSERVATION_REQUEST_CODEC_V4
 export POV4_VERSION, POV4_PACKET_KIND, POV4_WORD_COUNT, POV4_STATUS

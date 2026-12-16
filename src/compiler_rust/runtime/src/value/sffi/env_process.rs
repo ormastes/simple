@@ -3596,45 +3596,46 @@ mod tests {
 // an equivalent sealed-image table and digest implementation.  On macOS and
 // Linux the C runtime_process_owned.c (compiled into this crate by build.rs)
 // defines the real pin -- the Darwin snapshot pin and the Linux sealed memfd --
+// (and on Windows the Win32 handle pin in runtime_process_observation_v4_win32_impl.h)
 // so these stubs must not exist there: on Linux they used to shadow the C
 // owner and made every Stage 2 profile HIR worker pin fail.
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 #[no_mangle]
 pub unsafe extern "C" fn rt_process_pin_executable_owned(_path: *const std::ffi::c_char) -> i64 {
     -1
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 #[no_mangle]
 pub unsafe extern "C" fn rt_process_pin_executable_owned_value(_path: *const u8, _path_len: u64) -> i64 {
     -1
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 #[no_mangle]
 pub extern "C" fn rt_process_close_pinned_executable_owned(_handle: i64) -> bool {
     false
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 #[no_mangle]
 pub extern "C" fn rt_process_close_pinned_executable_owned_value(_handle: i64) -> i32 {
     0
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 #[no_mangle]
 pub extern "C" fn rt_process_acquire_pinned_executable(_handle: i64) -> i64 {
     -1
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 #[no_mangle]
 pub extern "C" fn rt_process_pinned_executable_sha256_value(_handle: i64) -> RuntimeValue {
     RuntimeValue::NIL
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 #[no_mangle]
 pub extern "C" fn rt_process_pinned_executable_producer_sha256_value(_handle: i64) -> RuntimeValue {
     RuntimeValue::NIL
