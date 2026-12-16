@@ -117,10 +117,74 @@ pub fn native_build_stage3_capsule_mir_route_v1(per_file_selected: bool, go_to_e
         return "two-pass"
     "hir-warmup"
 
+# Route marker (bug win32_process_observation_v4_..._stage2_timeout_2026-12-16).
+# The HIR pool refusal above is decided AFTER the bootstrap planner sized the
+# row timeout, so the script only ever saw `timeout=21600s` while the final
+# worker lowered 4456 modules serially (~7.8 s each on Windows = ~9.6 h). The
+# coordinator now publishes ONE machine-readable line on stderr before the
+# serial fallback starts (and one on the admitted path):
+#   native_build_route: hir_workers=<n> requested=<n> modules=<n|unknown>
+#     reason=<token> estimate_s=<n|unknown> budget_s=<n|none> verdict=<v>
+# verdict: admitted | continue | unbudgeted | refuse. The deadline itself is
+# never extended; instead the row FAILS FAST when the runner published a row
+# budget (SIMPLE_NATIVE_BUILD_ROW_BUDGET_SECONDS, bootstrap-phase-verification
+# .shs run_task) and the documented estimate exceeds it:
+#   estimate_s = modules * secs_per_module
+#   secs_per_module = SIMPLE_NATIVE_BUILD_SERIAL_HIR_SECONDS_PER_MODULE,
+#     default NATIVE_BUILD_SERIAL_HIR_SECS_PER_MODULE_DEFAULT (8; measured
+#     7.8 s/module in compiler_cli_build.log, Windows mingw Stage 2, 2026-12-16)
+#   refuse  <=> budget_s > 0 and modules > 0 and estimate_s > budget_s
+# No budget published => "unbudgeted" (plain warning, legacy behaviour); an
+# unknown module count => "continue" (nothing to estimate; the deadline is
+# still the safety net). Refusal exits NATIVE_BUILD_ROUTE_REFUSED_EXIT.
+pub val NATIVE_BUILD_ROW_BUDGET_ENV: text = "SIMPLE_NATIVE_BUILD_ROW_BUDGET_SECONDS"
+pub val NATIVE_BUILD_SERIAL_HIR_SECS_PER_MODULE_ENV: text = "SIMPLE_NATIVE_BUILD_SERIAL_HIR_SECONDS_PER_MODULE"
+pub val NATIVE_BUILD_SERIAL_HIR_SECS_PER_MODULE_DEFAULT: i64 = 8
+pub val NATIVE_BUILD_ROUTE_REFUSED_EXIT: i64 = 97
+
+# reason: internal CLI coordinator policy over module count, cost and budget
+@allow(primitive_api)
+pub fn native_build_serial_hir_estimate_s_v1(modules: i64, secs_per_module: i64) -> i64:
+    if modules <= 0 or secs_per_module <= 0:
+        return -1
+    modules * secs_per_module
+
+# reason: internal CLI coordinator policy over module count, cost and budget
+@allow(primitive_api)
+pub fn native_build_serial_hir_route_verdict_v1(modules: i64, secs_per_module: i64,
+        budget_s: i64) -> text:
+    if budget_s <= 0:
+        return "unbudgeted"
+    val estimate = native_build_serial_hir_estimate_s_v1(modules, secs_per_module)
+    if estimate < 0:
+        return "continue"
+    if estimate > budget_s:
+        return "refuse"
+    "continue"
+
+fn native_build_route_count_text_v1(value: i64, unknown: text) -> text:
+    if value < 0:
+        return unknown
+    "{value}"
+
+# reason: internal CLI coordinator diagnostic formatting over policy counts
+@allow(primitive_api)
+pub fn native_build_route_marker_v1(hir_workers: i64, requested: i64, modules: i64,
+        reason: text, estimate_s: i64, budget_s: i64, verdict: text) -> text:
+    val reason_token = reason.replace("\n", "-").replace("=", "-").replace(" ", "-")
+    val mods = native_build_route_count_text_v1(modules, "unknown")
+    val est = native_build_route_count_text_v1(estimate_s, "unknown")
+    val budget = if budget_s > 0: "{budget_s}" else: "none"
+    "native_build_route: hir_workers={hir_workers} requested={requested} modules={mods} reason={reason_token} estimate_s={est} budget_s={budget} verdict={verdict}"
+
 export native_build_hir_warmup_outcome_v1, native_build_capsule_user_args_v1,
     native_build_hir_refusal_runs_serial_v1, native_build_hir_refusal_blocks_v1,
     native_build_hir_warmup_go_to_end_outcome_v1,
     native_build_hir_warmup_admits_mir_v1, native_build_stage3_capsule_shard_entry_selected_v1,
     native_build_stage3_capsule_mir_route_v1, native_build_mir_outcome_after_hir_failures_v1,
     native_build_capsule_mir_outcome_v1, mir_shard_pool_parallel_v1,
-    native_build_mir_fork_root_plan_v1
+    native_build_mir_fork_root_plan_v1,
+    NATIVE_BUILD_ROW_BUDGET_ENV, NATIVE_BUILD_SERIAL_HIR_SECS_PER_MODULE_ENV,
+    NATIVE_BUILD_SERIAL_HIR_SECS_PER_MODULE_DEFAULT, NATIVE_BUILD_ROUTE_REFUSED_EXIT,
+    native_build_serial_hir_estimate_s_v1, native_build_serial_hir_route_verdict_v1,
+    native_build_route_marker_v1

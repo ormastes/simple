@@ -1,0 +1,160 @@
+#!/bin/sh
+# Serial-HIR route marker: a fake compiler publishes `native_build_route:` the
+# way src/app/cli/native_build_main.spl does, and lib/native-build-route.shs
+# must read the budget contract, attribute a refusal/timeout and stay silent
+# when the pool was admitted or the marker is absent (bug
+# win32_process_observation_v4_unimplemented_hir_warmup_pool_refused_stage2_timeout_2026-12-16).
+set -eu
+
+bootstrap_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
+. "$bootstrap_dir/lib/native-build-route.shs"
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+fail() { printf 'FAIL: %s\n' "$1" >&2; exit 1; }
+
+# Fake compiler: argv[0]=compiler argv[1]=native-build, like a real row. It
+# reads the published row budget, applies the documented formula
+# (modules x secs_per_module > budget => refuse, exit 97) and prints the
+# marker on stderr before any "serial lowering".
+cat >"$tmp/fake-simple" <<'EOF'
+#!/bin/sh
+[ "${1:-}" = native-build ] || { echo 'fake: expected native-build' >&2; exit 64; }
+modules=${FAKE_MODULES:-4456}
+cost=${SIMPLE_NATIVE_BUILD_SERIAL_HIR_SECONDS_PER_MODULE:-8}
+budget=${SIMPLE_NATIVE_BUILD_ROW_BUDGET_SECONDS:-}
+hir_workers=${FAKE_HIR_WORKERS:-0}
+if [ "$hir_workers" -gt 0 ]; then
+  echo "native_build_route: hir_workers=$hir_workers requested=$hir_workers modules=$modules reason=admitted estimate_s=unknown budget_s=none verdict=admitted" >&2
+  exit 0
+fi
+echo '[hir-shard] WARNING: HIR warm-up pool refused before any worker started (process observation unavailable); the final worker lowers HIR serially in process, 1-worker HIR parallelism lost' >&2
+estimate=$((modules * cost))
+if [ -z "$budget" ]; then verdict=unbudgeted; budget_text=none
+elif [ "$estimate" -gt "$budget" ]; then verdict=refuse; budget_text=$budget
+else verdict=continue; budget_text=$budget; fi
+echo "native_build_route: hir_workers=0 requested=1 modules=$modules reason=process-observation-unavailable estimate_s=$estimate budget_s=$budget_text verdict=$verdict" >&2
+[ "$verdict" != refuse ] || exit 97
+exit "${FAKE_SERIAL_EXIT:-0}"
+EOF
+chmod +x "$tmp/fake-simple"
+
+run_row() {
+  # run_row LOG [ENV=VALUE ...] -> status in $row_status
+  row_log=$1; shift
+  row_status=0
+  env "$@" "$tmp/fake-simple" native-build --entry src/app/cli/main.spl >"$row_log" 2>&1 || row_status=$?
+}
+
+# 1. Budget export contract: canonical positive integers only.
+bootstrap_native_build_route_export_budget 21600 || fail 'valid budget refused'
+[ "${SIMPLE_NATIVE_BUILD_ROW_BUDGET_SECONDS:-}" = 21600 ] || fail 'budget not exported'
+for bad in '' 0 abc 012 -5; do
+  status=0
+  bootstrap_native_build_route_export_budget "$bad" || status=$?
+  [ "$status" -eq 1 ] || fail "budget '$bad' accepted"
+  [ -z "${SIMPLE_NATIVE_BUILD_ROW_BUDGET_SECONDS+x}" ] || fail "budget '$bad' left a stale export"
+done
+
+# 2. The Windows Stage 2 shape: 4456 modules x 8 s = 35648 s > 21600 s budget
+#    -> the compiler refuses in seconds (exit 97) instead of ~9.6 h; the report
+#    names the formula and the refusal code.
+run_row "$tmp/refuse.log" SIMPLE_NATIVE_BUILD_ROW_BUDGET_SECONDS=21600 FAKE_MODULES=4456
+[ "$row_status" -eq 97 ] || fail "refusal exit was $row_status, want 97"
+[ "$row_status" -eq "$BOOTSTRAP_NATIVE_BUILD_ROUTE_REFUSED_EXIT" ] || fail 'lib refusal code drifted from the compiler contract'
+bootstrap_native_build_route_report "$tmp/refuse.log" "$row_status" >"$tmp/refuse.summary"
+grep -qx 'route_marker=present' "$tmp/refuse.summary" || fail 'refuse: marker not seen'
+grep -qx 'route_hir_workers=0' "$tmp/refuse.summary" || fail 'refuse: hir_workers'
+grep -qx 'route_modules=4456' "$tmp/refuse.summary" || fail 'refuse: modules'
+grep -qx 'route_estimate_s=35648' "$tmp/refuse.summary" || fail 'refuse: estimate'
+grep -qx 'route_budget_s=21600' "$tmp/refuse.summary" || fail 'refuse: budget'
+grep -qx 'route_verdict=refuse' "$tmp/refuse.summary" || fail 'refuse: verdict'
+grep -q '^route_diagnostic=serial HIR fallback refused before the deadline: 4456 modules x documented per-module cost = 35648 s > 21600 s row budget (exit 97; reason=process-observation-unavailable)' "$tmp/refuse.summary" || fail 'refuse: diagnostic'
+
+# 3. Within budget: continue, no diagnostic on a clean exit; the estimate is
+#    still published so a later TIMEOUT can be attributed.
+run_row "$tmp/continue.log" SIMPLE_NATIVE_BUILD_ROW_BUDGET_SECONDS=21600 FAKE_MODULES=2000
+[ "$row_status" -eq 0 ] || fail "continue exit was $row_status"
+bootstrap_native_build_route_report "$tmp/continue.log" 0 >"$tmp/continue.summary"
+grep -qx 'route_verdict=continue' "$tmp/continue.summary" || fail 'continue: verdict'
+grep -qx 'route_estimate_s=16000' "$tmp/continue.summary" || fail 'continue: estimate'
+! grep -q '^route_diagnostic=' "$tmp/continue.summary" || fail 'continue: unexpected diagnostic'
+
+# 4. The same serial route killed by the deadline (124): attributed to the
+#    route the planner's worker-fit scale cannot see.
+bootstrap_native_build_route_report "$tmp/continue.log" 124 >"$tmp/timeout.summary"
+grep -q '^route_diagnostic=row timed out on the serial HIR route (hir_workers=0 of 1 requested, modules=2000, estimate_s=16000, budget_s=21600, reason=process-observation-unavailable)' "$tmp/timeout.summary" || fail 'timeout: diagnostic'
+
+# 5. No budget published (legacy runner / ad-hoc build): the compiler stays
+#    on the serial route and the report says the deadline alone protects it.
+run_row "$tmp/unbudgeted.log" FAKE_MODULES=4456
+[ "$row_status" -eq 0 ] || fail "unbudgeted exit was $row_status"
+bootstrap_native_build_route_report "$tmp/unbudgeted.log" 0 >"$tmp/unbudgeted.summary"
+grep -qx 'route_verdict=unbudgeted' "$tmp/unbudgeted.summary" || fail 'unbudgeted: verdict'
+grep -qx 'route_budget_s=none' "$tmp/unbudgeted.summary" || fail 'unbudgeted: budget'
+grep -q '^route_diagnostic=serial HIR route taken with no row budget published (modules=4456)' "$tmp/unbudgeted.summary" || fail 'unbudgeted: diagnostic'
+
+# 6. Admitted pool: facts only, never a diagnostic (also on a timeout, which
+#    is then not this route's fault).
+run_row "$tmp/admitted.log" SIMPLE_NATIVE_BUILD_ROW_BUDGET_SECONDS=21600 FAKE_HIR_WORKERS=4
+[ "$row_status" -eq 0 ] || fail "admitted exit was $row_status"
+bootstrap_native_build_route_report "$tmp/admitted.log" 0 >"$tmp/admitted.summary"
+grep -qx 'route_hir_workers=4' "$tmp/admitted.summary" || fail 'admitted: hir_workers'
+grep -qx 'route_verdict=admitted' "$tmp/admitted.summary" || fail 'admitted: verdict'
+! grep -q '^route_diagnostic=' "$tmp/admitted.summary" || fail 'admitted: unexpected diagnostic'
+bootstrap_native_build_route_report "$tmp/admitted.log" 124 >"$tmp/admitted-timeout.summary"
+! grep -q '^route_diagnostic=' "$tmp/admitted-timeout.summary" || fail 'admitted timeout: unexpected diagnostic'
+
+# 7. No marker (compiler built before the change): absent, no other lines,
+#    unless the exit code claims a refusal the log cannot back.
+printf '%s\n' '[native-build] linking' >"$tmp/legacy.log"
+bootstrap_native_build_route_report "$tmp/legacy.log" 0 >"$tmp/legacy.summary"
+[ "$(cat "$tmp/legacy.summary")" = 'route_marker=absent' ] || fail 'legacy: want exactly route_marker=absent'
+bootstrap_native_build_route_report "$tmp/legacy.log" 97 >"$tmp/legacy97.summary"
+grep -q '^route_diagnostic=exit 97 is the serial-HIR route refusal code but the log carries no native_build_route marker' "$tmp/legacy97.summary" || fail 'legacy 97: diagnostic'
+status=0
+bootstrap_native_build_route_report "$tmp/missing.log" 0 >"$tmp/missing.summary" || status=$?
+[ "$status" -eq 2 ] || fail 'missing log: want exit 2'
+grep -qx 'route_marker=unreadable' "$tmp/missing.summary" || fail 'missing log: marker line'
+
+# 8. Wiring: the phase verifier sources the lib, publishes the row budget
+#    from its own timeout and reports after the row.
+verifier=$bootstrap_dir/bootstrap-phase-verification.shs
+grep -qF '. "$(dirname -- "$0")/lib/native-build-route.shs"' "$verifier" || fail 'verifier does not source lib/native-build-route.shs'
+grep -qF 'bootstrap_native_build_route_export_budget "$timeout_seconds"' "$verifier" || fail 'verifier does not publish the row budget'
+grep -qF 'bootstrap_native_build_route_report "$log" "$status" >"$logs/$task.route.env"' "$verifier" || fail 'verifier does not write the route sidecar'
+grep -qF 'route_argv0=${1:-}' "$verifier" || fail 'verifier does not capture argv before set --'
+! grep -qF '>>"$summary"' "$bootstrap_dir/lib/native-build-route.shs" || fail 'route facts must never interleave the summary rows'
+# The summary consumers grep rows loosely (result=(FAIL|...)); no route line
+# may ever carry that token, even though the facts live in a sidecar.
+! cat "$tmp"/*.summary | grep -q 'result=' || fail 'a route line carries result='
+
+# 8b. The tool rows (compiler_cli_build & co.) relaunch through
+#     phase-c-tool-row-exec.shs: `env -i` plus an allowlist. The budget and
+#     cost keys must be on that list AND on the HIR worker profile's tool-build
+#     allowlist (worker_hir_profile_v1.spl admits only listed keys; a key on
+#     one list but not the other would refuse the pool -- the very serial
+#     route this change guards). Proven by relaunching the fake through the
+#     real exec wrapper, not by grepping script text alone.
+row_keys=$(. "$bootstrap_dir/phase-c-backend-commands.shs" && bootstrap_phase_c_tool_row_environment_keys)
+for key in SIMPLE_NATIVE_BUILD_ROW_BUDGET_SECONDS SIMPLE_NATIVE_BUILD_SERIAL_HIR_SECONDS_PER_MODULE; do
+  printf '%s\n' "$row_keys" | grep -qx "$key" || fail "phase-c tool row allowlist drops $key"
+  grep -qF "\"$key\"" "$bootstrap_dir/../../src/app/cli/worker_hir_profile_v1.spl" || fail "HIR worker profile allowlist lacks $key"
+done
+exec_status=0
+SIMPLE_NATIVE_BUILD_ROW_BUDGET_SECONDS=21600 FAKE_MODULES=4456 \
+  sh "$bootstrap_dir/phase-c-tool-row-exec.shs" "$tmp/fake-simple" native-build --entry src/app/cli/main.spl \
+  >"$tmp/exec.log" 2>&1 || exec_status=$?
+[ "$exec_status" -eq 97 ] || fail "budget did not survive the env -i relaunch (exit $exec_status): $(tail -n 2 "$tmp/exec.log")"
+grep -q '^native_build_route: .*budget_s=21600 verdict=refuse' "$tmp/exec.log" || fail 'relaunched fake did not see the budget'
+
+# 9. Compiler contract: the marker key order, env names and refusal exit the
+#    fake reproduces are the ones the coordinator declares.
+outcome=$bootstrap_dir/../../src/app/cli/native_build_hir_warmup_outcome.spl
+grep -qF 'NATIVE_BUILD_ROW_BUDGET_ENV: text = "SIMPLE_NATIVE_BUILD_ROW_BUDGET_SECONDS"' "$outcome" || fail 'compiler budget env drifted'
+grep -qF 'NATIVE_BUILD_SERIAL_HIR_SECS_PER_MODULE_ENV: text = "SIMPLE_NATIVE_BUILD_SERIAL_HIR_SECONDS_PER_MODULE"' "$outcome" || fail 'compiler cost env drifted'
+grep -qF 'NATIVE_BUILD_ROUTE_REFUSED_EXIT: i64 = 97' "$outcome" || fail 'compiler refusal exit drifted'
+grep -qF '"native_build_route: hir_workers={hir_workers} requested={requested} modules={mods} reason={reason_token} estimate_s={est} budget_s={budget} verdict={verdict}"' "$outcome" || fail 'compiler marker shape drifted'
+
+printf '%s\n' 'PASS native_build_route marker: budget published, serial-HIR refusal/timeout attributed, admitted and legacy rows untouched'
