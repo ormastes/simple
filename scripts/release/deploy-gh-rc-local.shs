@@ -431,6 +431,34 @@ find_extracted_binary() {
   return 1
 }
 
+# Optional MCP server binaries (simple_mcp_server, simple_lsp_mcp_server).
+# Older RCs may not bundle them; absence is reported, never fatal. The archive
+# was already SHA-256 verified by extract_tar_to_dir. No smoke run: they are
+# stdio servers and would block waiting for input.
+MCP_SERVER_STATUS="absent"
+LSP_MCP_SERVER_STATUS="absent"
+harvest_mcp_servers() {
+  _hms_ex=$1
+  _hms_dest=$2
+  _hms_suf=$3
+  _hms_tag=$4
+  for _hms_name in simple_mcp_server simple_lsp_mcp_server; do
+    case "$_hms_name" in
+      simple_mcp_server) _hms_st=$MCP_SERVER_STATUS ;;
+      *) _hms_st=$LSP_MCP_SERVER_STATUS ;;
+    esac
+    [ "$_hms_st" = "absent" ] || continue
+    _hms_bin=$(find_extracted_binary "$_hms_ex" "${_hms_name}${_hms_suf}" || true)
+    [ -n "$_hms_bin" ] && [ -s "$_hms_bin" ] || continue
+    atomic_install_file "$_hms_bin" "$_hms_dest/${_hms_name}${_hms_suf}"
+    chmod +x "$_hms_dest/${_hms_name}${_hms_suf}" 2>/dev/null || true
+    case "$_hms_name" in
+      simple_mcp_server) MCP_SERVER_STATUS="deployed:$_hms_tag" ;;
+      *) LSP_MCP_SERVER_STATUS="deployed:$_hms_tag" ;;
+    esac
+  done
+}
+
 try_compiler_tag() {
   _tct_tag=$1
   _tct_plat=$2
@@ -514,6 +542,7 @@ try_compiler_tag() {
         TEST_RUNNER_SMOKE="pass"
       fi
     fi
+    harvest_mcp_servers "$_tct_ex_dir" "$_tct_dest" "$_tct_suf" "$_tct_tag"
     rm -rf "$_tct_ex_dir"
   fi
   return 0
@@ -566,6 +595,7 @@ try_tools_tag() {
       _ttt_any=1
     fi
   fi
+  harvest_mcp_servers "$_ttt_ex" "$_ttt_dest" "$_ttt_suf" "$_ttt_tag"
   rm -rf "$_ttt_ex"
   [ "$_ttt_any" -eq 1 ]
 }
@@ -663,6 +693,12 @@ deploy_live() {
   echo "  simple: $COMPILER_STATUS (${COMPILER_TAG:-none} ${COMPILER_ASSET:-none})"
   echo "  simple_build_runner: $BUILD_RUNNER_STATUS (${BUILD_RUNNER_TAG:-none} ${BUILD_RUNNER_ASSET:-none})"
   echo "  simple_test_runner: $TEST_RUNNER_STATUS (${TEST_RUNNER_TAG:-none} ${TEST_RUNNER_ASSET:-none})"
+  for _dl_m in simple_mcp_server:$MCP_SERVER_STATUS simple_lsp_mcp_server:$LSP_MCP_SERVER_STATUS; do
+    case "${_dl_m#*:}" in
+      absent) echo "  ${_dl_m%%:*}: absent (NOTE: optional; not bundled in this RC, MCP launcher falls back to source)" ;;
+      *) echo "  ${_dl_m%%:*}: ${_dl_m#*:}" ;;
+    esac
+  done
 
   [ "$COMPILER_STATUS" = "deployed" ] || {
     echo "deploy-gh-rc-local: failed to deploy qualified full-CLI simple compiler" >&2
@@ -763,6 +799,7 @@ run_selftest() {
   mkdir -p "$_st/src/tools1/pkg/bin" "$_st_mock/tools-1.0.0-rc.1"
   make_mock_bin "$_st/src/tools1/pkg/bin/simple_build_runner" "runner"
   make_mock_bin "$_st/src/tools1/pkg/bin/simple_test_runner" "runner"
+  make_mock_bin "$_st/src/tools1/pkg/bin/simple_mcp_server" "runner"
   (cd "$_st/src/tools1" && tar -czf "$_st_mock/tools-1.0.0-rc.1/simple-tools-1.0.0-rc.1-${_st_plat}.tar.gz" pkg)
   write_sha_for "$_st_mock/tools-1.0.0-rc.1/simple-tools-1.0.0-rc.1-${_st_plat}.tar.gz"
 
@@ -787,6 +824,12 @@ run_selftest() {
   }
   grep -Fq "simple_build_runner, deployed, tools-1.0.0-rc.1," "$_st_dest/GH_RC_DEPLOY.sdn" || {
     echo "SELFTEST FAIL: expected simple_build_runner fallback from tools-1.0.0-rc.1" >&2
+    exit 1
+  }
+
+  # Optional MCP server: present in tools1 -> deployed; LSP-MCP absent -> not fatal
+  [ -x "$_st_dest/simple_mcp_server" ] && [ ! -e "$_st_dest/simple_lsp_mcp_server" ] || {
+    echo "SELFTEST FAIL: expected optional simple_mcp_server deployed and simple_lsp_mcp_server skipped" >&2
     exit 1
   }
 
