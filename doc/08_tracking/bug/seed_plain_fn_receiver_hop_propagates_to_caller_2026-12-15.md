@@ -5,7 +5,7 @@
 - **Component:** Rust seed interpreter call write-back
   (`src/compiler_rust/compiler/src/interpreter_call/core/function_exec.rs`,
   method-call self write-back in `src/compiler_rust/compiler/src/interpreter_method/`)
-- **Status:** verification_pending: fixed in source on `work/seed-me-followups-20261215`; inert until the seed is redeployed
+- **Status:** CLOSED (fixed; verified on deployed canonical seed `380c1296513` — `seed_me_writeback_followups_spec` 39/39, `jit_me_writeback_followups_spec` 39/39, `object_provider_cache_cap_spec` 2/2)
 - **Related:** `immutable_receiver_field_passed_to_me_param_no_diagnostic_2026-12-15`
   (filed on `work/free-me-copyback-20261215`)
 
