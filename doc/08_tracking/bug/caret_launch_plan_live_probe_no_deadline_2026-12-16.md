@@ -19,3 +19,15 @@ reports a client timeout instead of `worker-stale`.
 
 A probe deadline below the client read timeout, or an asynchronous probe.
 Not reproduced live (the live spec's worker answers promptly).
+
+## Fix log
+
+- 2026-12-16 lane T4 (legacy copy on release/1.0.0; shard left as migrated):
+  `_orch_caret_live_probe_worker_v1` now calls the new
+  `caret_worker_rpc_call_within_v1` with one 3000 ms budget
+  (`ORCH_CARET_LIVE_PROBE_BUDGET_MS_V1`) shared by connect, write and every
+  frame-line read (read timeout shrunk to the time remaining, clock re-checked
+  per line). A timed-out probe is not live; reservations survive. Red->green in
+  CSO-05 "bounds the pre-placement live probe of a worker that accepts and
+  never answers": 8/9 (probe took ~10 s) -> 9/9. Other RPC callers keep their
+  10 s per-operation timeouts.
