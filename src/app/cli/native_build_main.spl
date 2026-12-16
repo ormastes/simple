@@ -23,6 +23,16 @@ use app.io.native_build_cache_admission.{native_build_cache_invocation_cwd_v1,
     native_build_cache_admit_at_v1, native_build_cache_admission_apply_v1,
     native_build_cache_admission_restore_v1}
 use app.cli.native_build_env_restore_v1.{native_build_env_saved_v1, native_build_env_restore_v1}
+use app.cli.one_worker_inline_pool.{
+    ONE_WORKER_INLINE_POOL_ENV,
+    one_worker_inline_pool_selected,
+    one_worker_inline_pool_owner_id,
+    one_worker_inline_pool_worker_args,
+    one_worker_inline_pool_save_env,
+    one_worker_inline_pool_install_env,
+    one_worker_inline_pool_restore_env,
+    one_worker_inline_pool_synthesize_outcome
+}
 use app.io.process_ops.{process_run_timeout, process_run_timeout_live, process_spawn_async, process_wait, process_poll_exit_v1, process_kill, process_bounded_timed_out}
 use app.io.process_ops.{PROCESS_PARENT_DEATH_UNSUPPORTED, process_arm_parent_death_kill, process_exists}
 use app.io.cli_ops.{_cli_self_exe_via_pid_query, cli_kernel_executable_path}
@@ -3437,7 +3447,110 @@ fn native_build_inproc_inline_admitted_v1(total_modules: i64, small_max: i64) ->
         (env_get("SIMPLE_NO_STUB_FALLBACK") ?? "") != "1" and
         (env_get("SIMPLE_NATIVE_FORCE_SUBPROCESS") ?? "") != "1"
 
+fn run_one_worker_inline_pool_v1(base: [text], mir_queue: text, hir_queue: text,
+        args: [text]) -> LedgerShardRunV1:
+    val trace_file_pool = (env_get("SIMPLE_PHASE_RSS") ?? "") == "1"
+    if trace_file_pool:
+        file_pool_trace_v1("pool.begin")
+    val producer = native_build_peak_producer_v1()
+    val peak_record = if producer == "": "" else: native_build_peak_record_path_v1(native_build_path_parent_v1(mir_queue), "file-worker", producer)
+    val static_kib = native_build_hir_worker_budget_kb_v1()
+    val override_kib = shard_mem_available_kb_from_field(env_get("SIMPLE_HIR_SHARD_WORKER_KB") ?? "")
+    val recorded_peak = if producer == "": 0 else: native_build_peak_record_read_v1(peak_record)
+    val parent_peak = process_peak_rss_kb()
+    val tree_worker_budget_kib = shard_pool_live_tree_worker_budget_kib_v1(
+        if parent_peak > 0: parent_peak else: -1)
+    val commit_reserve_kib: i64 = shard_tree_headroom_kib_v1()
+    val live_avail_kib = host_commit_avail_kib()
+    val host_worker_budget = if live_avail_kib < 0: -1 elif live_avail_kib > commit_reserve_kib: live_avail_kib - commit_reserve_kib else: 0
+    val est_cap_kib = shard_pool_estimate_budget_cap_kib_v1(host_worker_budget, tree_worker_budget_kib)
+    val est_kib = shard_pool_live_estimate_kib_v1(static_kib, recorded_peak, recorded_peak, 0, override_kib, est_cap_kib)
+    val child_cap_kib = shard_worker_exported_cap_kib_v1(est_kib)
+    val owner = one_worker_inline_pool_owner_id(0, 1, 0)
+    print "[file-worker] tree budget: {tree_worker_budget_kib} kB for workers beside a {parent_peak} kB coordinator (whole-tree budget: SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB, default 6 GiB, bounded by cgroup memory.max and host RAM)"
+    print "[file-worker] inline 1-worker pool owner={owner} (in-process worker loop; zero middleman process)"
+    val fail_fast = compile_fail_fast_requested(args, env_get("SIMPLE_COMPILE_FAIL_FAST") ?? "", env_get("CI") ?? "")
+    val pool_ice_owned = ice_boundary_claim_run(mir_queue)
+    val worker_args = one_worker_inline_pool_worker_args(base)
+    val env_snapshot = one_worker_inline_pool_save_env([
+        NATIVE_FILE_WORKER_QUEUE_ENV_V1,
+        NATIVE_FILE_WORKER_OWNER_ENV_V1,
+        NATIVE_FILE_WORKER_HIR_QUEUE_ENV_V1
+    ])
+    val env_installed = one_worker_inline_pool_install_env(
+        NATIVE_FILE_WORKER_QUEUE_ENV_V1, mir_queue,
+        NATIVE_FILE_WORKER_OWNER_ENV_V1, owner,
+        NATIVE_FILE_WORKER_HIR_QUEUE_ENV_V1, hir_queue,
+        child_cap_kib * 1024)
+    if not env_installed:
+        one_worker_inline_pool_restore_env(env_snapshot)
+        ice_boundary_release_run(pool_ice_owned)
+        return LedgerShardRunV1(code: 1, failed_modules: 0, total_claims: 0,
+            blocked_reason: "worker queue environment could not be installed",
+            all_stopped: true, refused_before_spawn: true)
+    val worker_code = run_native_file_worker_v1(worker_args)
+    one_worker_inline_pool_restore_env(env_snapshot)
+    if trace_file_pool:
+        file_pool_trace_v1("pool.drained")
+    val progress = hir_shard_recovery_owner_tree_progress_v1(mir_queue, owner)
+    val finished = hir_shard_recovery_finished(mir_queue, owner)
+    val blocked_now = hir_shard_recovery_blocked(mir_queue)
+    val block_reason = if blocked_now: hir_shard_recovery_blocked_reason_v1(mir_queue) else: ""
+    val state = hir_shard_reap_state_with_block_reason_v1(blocked_now, block_reason, worker_code, finished, false)
+    val sealed = hir_shard_recovery_seal(mir_queue, owner, state)
+    var first_error_line = ""
+    if worker_code != 0 or sealed != 0 or not finished:
+        first_error_line = native_file_worker_first_error_line_v1(
+            "file-worker", owner, native_file_worker_error_reason_read_v1(mir_queue, owner))
+        val exit_cause = native_build_exit_cause_field_v1(worker_code)
+        eprint "[file-worker] owner={owner} status={state} exit={worker_code} claimed={progress} sealed={sealed} finished={finished}{exit_cause}{shard_worker_exit_hint_v1(worker_code, "file-worker")}"
+    val reap_blocks = hir_shard_recovery_reap_blocks_ledger_v1(worker_code, progress, sealed, finished)
+    if (worker_code != 0 or sealed != 0 or not finished) and reap_blocks:
+        val early_block_reason = "incomplete worker or ledger publication: owner={owner} exit={worker_code} claimed={progress} sealed={sealed} finished={finished}"
+        val _early_blocked = hir_shard_recovery_block(mir_queue, early_block_reason)
+    if trace_file_pool:
+        file_pool_trace_v1("inventory.begin")
+    val unfinished = hir_shard_recovery_close_inventory(mir_queue, fail_fast)
+    if trace_file_pool:
+        file_pool_trace_v1("inventory.end")
+    if unfinished != 0:
+        eprint "[file-worker] inventory incomplete rows={unfinished} policy_fail_fast={fail_fast}"
+    if trace_file_pool:
+        file_pool_trace_v1("failures.begin")
+    val failed_modules = hir_shard_recovery_failure_count(mir_queue)
+    if trace_file_pool:
+        file_pool_trace_v1("failures.end")
+    val synth = one_worker_inline_pool_synthesize_outcome(
+        owner, worker_code, progress, sealed, finished, unfinished,
+        failed_modules, blocked_now, block_reason, first_error_line, reap_blocks)
+    if synth.should_block_ledger:
+        val _blocked = hir_shard_recovery_block(mir_queue, synth.block_ledger_reason)
+    print "[file-worker] completed_workers={synth.done_workers} failed_workers={synth.failed_workers} failed_modules={synth.failed_modules} unfinished={unfinished} peak_live_workers={synth.peak_live}/1 ledger={mir_queue}"
+    if first_error_line != "":
+        print first_error_line
+    for failed_row in hir_shard_recovery_failed_rows_v1(mir_queue):
+        print "[file-worker] failed module: {failed_row}"
+    val pool_ice_summary = ice_boundary_merge_receipt(pool_ice_owned)
+    if pool_ice_summary != "":
+        print "[file-worker] {pool_ice_summary}"
+    ice_boundary_release_run(pool_ice_owned)
+    val final_blocked = hir_shard_recovery_blocked(mir_queue)
+    val final_blocked_reason = if final_blocked: file_read("{mir_queue}/BLOCKED") else: synth.blocked_reason
+    val final_code = if final_blocked: 1 else: synth.code
+    if trace_file_pool:
+        file_pool_trace_v1("pool.end")
+    LedgerShardRunV1(
+        code: final_code,
+        failed_modules: synth.failed_modules,
+        total_claims: synth.total_claims,
+        blocked_reason: final_blocked_reason,
+        all_stopped: synth.all_stopped,
+        refused_before_spawn: synth.refused_before_spawn,
+        worker_termination: "",
+        first_error: synth.first_error)
+
 fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout_ms: i64) -> text:
+    _shard_aggregate_fail_reason_v1 = ""
     # Admission-only argv: an unrequested thread count defaults to live host
     # effective CPUs (bounded by cgroup quota and host config). Children keep
     # the original argv.
@@ -3633,9 +3746,13 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
     val old_reuse = native_build_env_saved_v1(FILE_WORKER_REUSE_ENV_V1)
     env_set(FILE_WORKER_REUSE_ENV_V1, reuse_path)
     val trace_receipts = (env_get("SIMPLE_PHASE_RSS") ?? "") == "1"
-    val run = run_ledger_shards("file-worker", "--file-worker", NATIVE_FILE_WORKER_QUEUE_ENV_V1,
-        NATIVE_FILE_WORKER_OWNER_ENV_V1, base, mir_queue, args, parallel, parallel,
-        simple_bin, timeout_ms)
+    val inline_pool_env = env_get(ONE_WORKER_INLINE_POOL_ENV) ?? ""
+    val run = if one_worker_inline_pool_selected(parallel, inline_pool_env):
+        run_one_worker_inline_pool_v1(base, mir_queue, hir_queue, args)
+    else:
+        run_ledger_shards("file-worker", "--file-worker", NATIVE_FILE_WORKER_QUEUE_ENV_V1,
+            NATIVE_FILE_WORKER_OWNER_ENV_V1, base, mir_queue, args, parallel, parallel,
+            simple_bin, timeout_ms)
     if trace_receipts:
         file_pool_trace_v1("pool.returned")
     native_build_env_restore_v1(FILE_WORKER_REUSE_ENV_V1, old_reuse)
@@ -5434,7 +5551,15 @@ struct NativeFileUnitProcessInvokerV1:
 
 impl CompileInvoker for NativeFileUnitProcessInvokerV1:
     fn run_unit(hir_owner: text, mir_owner: text) -> i64:
+        val old_unit = native_build_env_saved_v1(NATIVE_FILE_WORKER_UNIT_ENV_V1)
         val old_file_workers = native_build_env_saved_v1("SIMPLE_NATIVE_FILE_WORKERS")
+        val old_tldr_root = native_build_env_saved_v1(NATIVE_FILE_UNIT_TLDR_ROOT_ENV_V1)
+        val old_hir_queue = native_build_env_saved_v1("SIMPLE_HIR_SHARD_QUEUE")
+        val old_hir_owner = native_build_env_saved_v1("SIMPLE_HIR_SHARD_OWNER")
+        val old_hir_limit = native_build_env_saved_v1("SIMPLE_HIR_SHARD_CLAIM_LIMIT")
+        val old_mir_shard = native_build_env_saved_v1("SIMPLE_MIR_SHARD")
+        val old_mir_queue = native_build_env_saved_v1("SIMPLE_MIR_SHARD_QUEUE")
+        val old_mir_owner = native_build_env_saved_v1("SIMPLE_MIR_SHARD_OWNER")
         val unit_pool_workers = native_file_worker_plan_batch_v1("", self.spec, []).worker_count
         env_set(NATIVE_FILE_WORKER_UNIT_ENV_V1, "1")
         env_set("SIMPLE_NATIVE_FILE_WORKERS", "{unit_pool_workers}")
@@ -5450,15 +5575,15 @@ impl CompileInvoker for NativeFileUnitProcessInvokerV1:
         env_set("SIMPLE_MIR_SHARD_OWNER", mir_owner)
         val pid = native_file_worker_spawn_bound_child_v1(self.simple_bin, native_file_worker_child_args_v1(self.args, "--hir-shard={self.spec}"))
         val code = native_build_normalize_exit_code(shard_child_wait_bounded_v1("file-worker unit", pid, native_build_timeout_ms(self.args)))
-        env_set(NATIVE_FILE_WORKER_UNIT_ENV_V1, "")
+        native_build_env_restore_v1(NATIVE_FILE_WORKER_UNIT_ENV_V1, old_unit)
         native_build_env_restore_v1("SIMPLE_NATIVE_FILE_WORKERS", old_file_workers)
-        env_set(NATIVE_FILE_UNIT_TLDR_ROOT_ENV_V1, "")
-        env_set("SIMPLE_HIR_SHARD_QUEUE", "")
-        env_set("SIMPLE_HIR_SHARD_OWNER", "")
-        env_set("SIMPLE_HIR_SHARD_CLAIM_LIMIT", "")
-        env_set("SIMPLE_MIR_SHARD", "")
-        env_set("SIMPLE_MIR_SHARD_QUEUE", "")
-        env_set("SIMPLE_MIR_SHARD_OWNER", "")
+        native_build_env_restore_v1(NATIVE_FILE_UNIT_TLDR_ROOT_ENV_V1, old_tldr_root)
+        native_build_env_restore_v1("SIMPLE_HIR_SHARD_QUEUE", old_hir_queue)
+        native_build_env_restore_v1("SIMPLE_HIR_SHARD_OWNER", old_hir_owner)
+        native_build_env_restore_v1("SIMPLE_HIR_SHARD_CLAIM_LIMIT", old_hir_limit)
+        native_build_env_restore_v1("SIMPLE_MIR_SHARD", old_mir_shard)
+        native_build_env_restore_v1("SIMPLE_MIR_SHARD_QUEUE", old_mir_queue)
+        native_build_env_restore_v1("SIMPLE_MIR_SHARD_OWNER", old_mir_owner)
         code
 
 # Prints a worker failure and records it beside the MIR ledger so the
