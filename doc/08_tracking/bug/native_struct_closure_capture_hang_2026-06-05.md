@@ -92,3 +92,9 @@ runtime. The compiler was Stage 2 `bin/release/x86_64-unknown-linux-gnu/simple`
 Spec: `test/01_unit/compiler/codegen/struct_closure_capture_thread_native_spec.spl`,
 2/2. It builds both fixtures and runs them under `timeout`. Exit 124 counts as
 a hang and fails the spec.
+
+The top-level binary printed `result=41` in 200 of 200 runs under `timeout 5`.
+
+Residual defects, filed separately:
+- `native_local_fn_called_from_lambda_lacks_indirect_signature_2026-12-17`
+- `native_println_untyped_recv_option_prints_value_handle_2026-12-17`
