@@ -108,6 +108,66 @@ fn window_event_pointer(window_handle: i64, sequence: i64, timestamp_ns: i64, ki
     event.modifiers = modifiers
     event
 
+fn _write_event_slot(
+    words_in: [i64], base: i64,
+    kind: i64, window_handle: i64, sequence: i64, timestamp_ns: i64,
+    key: i64, scancode: i64, action: i64, modifiers: i64,
+    text_handle: i64, text_length: i64, x_milli: i64, y_milli: i64,
+    delta_x_milli: i64, delta_y_milli: i64, width: i64, height: i64
+) -> [i64]:
+    val end_slot = base + WINDOW_EVENT_WORDS
+    val total = if words_in.len() > end_slot: words_in.len() else: end_slot
+    var out: [i64] = []
+    var i: i64 = 0
+    while i < base:
+        out.push(if i < words_in.len(): words_in[i] else: 0)
+        i = i + 1
+    out.push(kind)
+    out.push(window_handle)
+    out.push(sequence)
+    out.push(timestamp_ns)
+    out.push(key)
+    out.push(scancode)
+    out.push(action)
+    out.push(modifiers)
+    out.push(text_handle)
+    out.push(text_length)
+    out.push(x_milli)
+    out.push(y_milli)
+    out.push(delta_x_milli)
+    out.push(delta_y_milli)
+    out.push(width)
+    out.push(height)
+    i = end_slot
+    while i < total:
+        out.push(if i < words_in.len(): words_in[i] else: 0)
+        i = i + 1
+    out
+
+fn _replace_text_at(arr: [text], target: i64, value: text) -> [text]:
+    var out: [text] = []
+    var i: i64 = 0
+    while i < arr.len():
+        out.push(if i == target: value else: arr[i])
+        i = i + 1
+    out
+
+fn _replace_bool_at(arr: [bool], target: i64, value: bool) -> [bool]:
+    var out: [bool] = []
+    var i: i64 = 0
+    while i < arr.len():
+        out.push(if i == target: value else: arr[i])
+        i = i + 1
+    out
+
+fn _replace_i64_at(arr: [i64], target: i64, value: i64) -> [i64]:
+    var out: [i64] = []
+    var i: i64 = 0
+    while i < arr.len():
+        out.push(if i == target: value else: arr[i])
+        i = i + 1
+    out
+
 class WindowEventLoop:
     capacity: i64
     text_capacity: i64
@@ -181,15 +241,21 @@ impl WindowEventLoop:
         var i = 0
         while i < self.text_live.len():
             if not self.text_live[i]:
-                self.text_values[i] = value
-                self.text_live[i] = true
+                self.text_values = _replace_text_at(self.text_values, i, value)
+                self.text_live = _replace_bool_at(self.text_live, i, true)
                 return window_generation_handle(i, self.text_generations[i])
             i = i + 1
         if self.text_live.len() >= self.text_capacity:
             return 0
-        self.text_values.push(value)
-        self.text_generations.push(1)
-        self.text_live.push(true)
+        var text_vals = self.text_values
+        text_vals.push(value)
+        self.text_values = text_vals
+        var text_gens = self.text_generations
+        text_gens.push(1)
+        self.text_generations = text_gens
+        var text_lives = self.text_live
+        text_lives.push(true)
+        self.text_live = text_lives
         window_generation_handle(self.text_live.len() - 1, 1)
 
     fn text_value(handle: i64) -> text:
@@ -208,9 +274,9 @@ impl WindowEventLoop:
             return WINDOW_STATUS_INVALID_HANDLE
         if not self.text_live[index] or self.text_generations[index] != generation:
             return WINDOW_STATUS_INVALID_HANDLE
-        self.text_live[index] = false
-        self.text_values[index] = ""
-        self.text_generations[index] = self.text_generations[index] + 1
+        self.text_live = _replace_bool_at(self.text_live, index, false)
+        self.text_values = _replace_text_at(self.text_values, index, "")
+        self.text_generations = _replace_i64_at(self.text_generations, index, self.text_generations[index] + 1)
         WINDOW_STATUS_OK
 
     me _enqueue_values(
@@ -238,24 +304,13 @@ impl WindowEventLoop:
             return WINDOW_STATUS_OVERFLOW
         val slot = (self.event_head + self.event_count) % self.capacity
         val base = slot * WINDOW_EVENT_WORDS
-        while self.event_words.len() < base + WINDOW_EVENT_WORDS:
-            self.event_words.push(0)
-        self.event_words[base] = kind
-        self.event_words[base + 1] = window_handle
-        self.event_words[base + 2] = sequence
-        self.event_words[base + 3] = timestamp_ns
-        self.event_words[base + 4] = key
-        self.event_words[base + 5] = scancode
-        self.event_words[base + 6] = action
-        self.event_words[base + 7] = modifiers
-        self.event_words[base + 8] = text_handle
-        self.event_words[base + 9] = text_length
-        self.event_words[base + 10] = x_milli
-        self.event_words[base + 11] = y_milli
-        self.event_words[base + 12] = delta_x_milli
-        self.event_words[base + 13] = delta_y_milli
-        self.event_words[base + 14] = width
-        self.event_words[base + 15] = height
+        self.event_words = _write_event_slot(
+            self.event_words, base,
+            kind, window_handle, sequence, timestamp_ns,
+            key, scancode, action, modifiers,
+            text_handle, text_length, x_milli, y_milli,
+            delta_x_milli, delta_y_milli, width, height
+        )
         self.event_count = self.event_count + 1
         WINDOW_STATUS_OK
 
@@ -275,32 +330,36 @@ impl WindowEventLoop:
         width: i64,
         height: i64
     ) -> i64:
-        self._enqueue_values(
+        if self.event_count >= self.capacity:
+            self.dropped_event_count = self.dropped_event_count + 1
+            return WINDOW_STATUS_OVERFLOW
+        val slot = (self.event_head + self.event_count) % self.capacity
+        val base = slot * WINDOW_EVENT_WORDS
+        self.event_words = _write_event_slot(
+            self.event_words, base,
             kind, window_handle, sequence, timestamp_ns,
-            key, scancode, action, modifiers, 0, 0,
-            x_milli, y_milli, delta_x_milli, delta_y_milli,
-            width, height
+            key, scancode, action, modifiers,
+            0, 0, x_milli, y_milli,
+            delta_x_milli, delta_y_milli, width, height
         )
+        self.event_count = self.event_count + 1
+        WINDOW_STATUS_OK
 
     me enqueue(event: WindowEventRecord) -> i64:
-        self._enqueue_values(
-            event.kind,
-            event.window_handle,
-            event.sequence,
-            event.timestamp_ns,
-            event.key,
-            event.scancode,
-            event.action,
-            event.modifiers,
-            event.text_handle,
-            event.text_length,
-            event.x_milli,
-            event.y_milli,
-            event.delta_x_milli,
-            event.delta_y_milli,
-            event.width,
-            event.height
+        if self.event_count >= self.capacity:
+            self.dropped_event_count = self.dropped_event_count + 1
+            return WINDOW_STATUS_OVERFLOW
+        val slot = (self.event_head + self.event_count) % self.capacity
+        val base = slot * WINDOW_EVENT_WORDS
+        self.event_words = _write_event_slot(
+            self.event_words, base,
+            event.kind, event.window_handle, event.sequence, event.timestamp_ns,
+            event.key, event.scancode, event.action, event.modifiers,
+            event.text_handle, event.text_length, event.x_milli, event.y_milli,
+            event.delta_x_milli, event.delta_y_milli, event.width, event.height
         )
+        self.event_count = self.event_count + 1
+        WINDOW_STATUS_OK
 
     me enqueue_text(window_handle: i64, sequence: i64, timestamp_ns: i64, value: text) -> i64:
         if value.len() == 0:
@@ -354,26 +413,47 @@ impl WindowEventLoop:
         WINDOW_STATUS_OK
 
     me poll() -> WindowEventRecord:
-        if self.poll_scalar() != WINDOW_STATUS_OK:
+        if self.event_count == 0:
+            self.polled_kind = WINDOW_EVENT_NONE
             return window_event_none()
-        WindowEventRecord(
-            kind: self.polled_kind,
-            window_handle: self.polled_window_handle,
-            sequence: self.polled_sequence,
-            timestamp_ns: self.polled_timestamp_ns,
-            key: self.polled_key,
-            scancode: self.polled_scancode,
-            action: self.polled_action,
-            modifiers: self.polled_modifiers,
-            text_handle: self.polled_text_handle,
-            text_length: self.polled_text_length,
-            x_milli: self.polled_x_milli,
-            y_milli: self.polled_y_milli,
-            delta_x_milli: self.polled_delta_x_milli,
-            delta_y_milli: self.polled_delta_y_milli,
-            width: self.polled_width,
-            height: self.polled_height
+        val base = self.event_head * WINDOW_EVENT_WORDS
+        val rec = WindowEventRecord(
+            kind: self.event_words[base],
+            window_handle: self.event_words[base + 1],
+            sequence: self.event_words[base + 2],
+            timestamp_ns: self.event_words[base + 3],
+            key: self.event_words[base + 4],
+            scancode: self.event_words[base + 5],
+            action: self.event_words[base + 6],
+            modifiers: self.event_words[base + 7],
+            text_handle: self.event_words[base + 8],
+            text_length: self.event_words[base + 9],
+            x_milli: self.event_words[base + 10],
+            y_milli: self.event_words[base + 11],
+            delta_x_milli: self.event_words[base + 12],
+            delta_y_milli: self.event_words[base + 13],
+            width: self.event_words[base + 14],
+            height: self.event_words[base + 15]
         )
+        self.polled_kind = rec.kind
+        self.polled_window_handle = rec.window_handle
+        self.polled_sequence = rec.sequence
+        self.polled_timestamp_ns = rec.timestamp_ns
+        self.polled_key = rec.key
+        self.polled_scancode = rec.scancode
+        self.polled_action = rec.action
+        self.polled_modifiers = rec.modifiers
+        self.polled_text_handle = rec.text_handle
+        self.polled_text_length = rec.text_length
+        self.polled_x_milli = rec.x_milli
+        self.polled_y_milli = rec.y_milli
+        self.polled_delta_x_milli = rec.delta_x_milli
+        self.polled_delta_y_milli = rec.delta_y_milli
+        self.polled_width = rec.width
+        self.polled_height = rec.height
+        self.event_head = (self.event_head + 1) % self.capacity
+        self.event_count = self.event_count - 1
+        rec
 
     me drop_window_events(window_handle: i64) -> i64:
         var kept_words: [i64] = []
