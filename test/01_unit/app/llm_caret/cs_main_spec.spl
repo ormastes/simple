@@ -344,7 +344,11 @@ fn _hdr_mouse(kind: CaretMouseKindV1, col: i64, row: i64) -> CaretMouseEventV1:
 
 # Press then release at (col, row) through the real live snapshot.
 fn _hdr_click(cols: i64, rows: i64, col: i64, row: i64) -> CaretUiActionV1:
-    val layout = _cs_live_layout_snapshot(cols, rows, 7)
+    _mode_click(cols, rows, "split", false, col, row)
+
+# Same click, with the frame's pane mode and whether a remote screen is drawn.
+fn _mode_click(cols: i64, rows: i64, mode: text, remote: bool, col: i64, row: i64) -> CaretUiActionV1:
+    val layout = _cs_live_layout_snapshot(cols, rows, 7, mode, remote)
     val p = route_mouse_event_v1(new_mouse_router_state_v1(), layout, _hdr_mouse(CaretMouseKindV1.Press, col, row), false, false)
     val r = route_mouse_event_v1(p.state, layout, _hdr_mouse(CaretMouseKindV1.Release, col, row), false, false)
     r.action
@@ -364,11 +368,11 @@ describe "cs header click affordance":
         expect(text_cell_width(rows[0])).to_equal(100)
 
     it "routes a header click through the live snapshot to the launch actions":
-        val btns = cs_header_buttons(100)
+        val btns = cs_header_buttons(100, "split")
         expect(btns.len()).to_equal(2)
         expect(btns[0].id).to_equal("topbar:new_session")
         expect(btns[1].id).to_equal("topbar:host_picker")
-        val layout = _cs_live_layout_snapshot(100, 30, 7)
+        val layout = _cs_live_layout_snapshot(100, 30, 7, "split", false)
         expect(layout.controls.len()).to_equal(2)
         val a_new = _hdr_click(100, 30, btns[0].x, 0)
         val a_new_end = _hdr_click(100, 30, btns[0].x + btns[0].w - 1, 0)
@@ -382,7 +386,7 @@ describe "cs header click affordance":
     it "opens the same modal a click produces as the launcher and picker helpers":
         val d = _hdr_dash()
         val m0 = cs_launch_modal_new_v1("dev-a", "")
-        val btns = cs_header_buttons(100)
+        val btns = cs_header_buttons(100, "split")
         val via_new = _cs_modal_open(d, m0, _cs_mouse_action_modal(_hdr_click(100, 30, btns[0].x, 0)), _fake_exec)
         val via_hosts = _cs_modal_open(d, m0, _cs_mouse_action_modal(_hdr_click(100, 30, btns[1].x, 0)), _fake_exec)
         val (_hd, hosts_reply, _hq) = _fake_exec(d, "/hosts")
@@ -394,10 +398,10 @@ describe "cs header click affordance":
             cs_launch_modal_overlay_v1(cs_launch_modal_open_picker_v1(m0, hosts_reply), _hdr_blank(30), 100, 30))
 
     it "keeps only [+new] at 40 cols and no control below 30 cols":
-        val l40 = _cs_live_layout_snapshot(40, 20, 1)
+        val l40 = _cs_live_layout_snapshot(40, 20, 1, "split", false)
         expect(l40.controls.len()).to_equal(1)
         expect(cs_frame_rows(_hdr_dash(), 40, 20, "", false)[0].ends_with("[+new]")).to_equal(true)
-        val l24 = _cs_live_layout_snapshot(24, 20, 1)
+        val l24 = _cs_live_layout_snapshot(24, 20, 1, "split", false)
         expect(l24.controls.len()).to_equal(0)
         val r24 = cs_frame_rows(_hdr_dash(), 24, 20, "", false)[0]
         expect(r24).to_equal(cs_fit(" cs caret · connected · 0 agents · 0 running", 24))
@@ -412,7 +416,7 @@ fn _roster_dash() -> CsDashboard:
 
 describe "cs roster row click":
     it "places the roster and terminal rects on the rendered split":
-        val layout = _cs_live_layout_snapshot(120, 30, 7)
+        val layout = _cs_live_layout_snapshot(120, 30, 7, "split", false)
         val frame = cs_frame_rows(_roster_dash(), 120, 30, "", false)
         val divider_col = layout.roster_rect.w
         expect(divider_col).to_equal(48)
@@ -437,3 +441,31 @@ describe "cs roster row click":
         expect(below.selected).to_equal(2)
         val narrow = _cs_mouse_select(d, _hdr_click(40, 20, 30, 2), _fake_exec)
         expect(narrow.selected).to_equal(0)
+
+    it "drops the roster hit area wherever no roster is drawn":
+        step("Maximized: the pane is full width, so its left side is not a roster row")
+        val lmax = _cs_live_layout_snapshot(120, 30, 7, "maximized", false)
+        expect(lmax.roster_rect.w).to_equal(0)
+        expect(lmax.terminal_rect.x).to_equal(0)
+        expect(lmax.terminal_rect.w).to_equal(120)
+        expect(_mode_click(120, 30, "maximized", false, 5, 3) == CaretUiActionV1.SelectRosterRow(1)).to_equal(false)
+        expect(_cs_mouse_select(_roster_dash(), _mode_click(120, 30, "maximized", false, 5, 3), _fake_exec).selected).to_equal(2)
+
+        step("Narrow with a remote screen: the rows show the remote pane, not the roster")
+        val lrem = _cs_live_layout_snapshot(40, 20, 7, "split", true)
+        expect(lrem.roster_rect.w).to_equal(0)
+        expect(_mode_click(40, 20, "split", true, 5, 2) == CaretUiActionV1.SelectRosterRow(0)).to_equal(false)
+
+        step("Minimized: the roster is full width and still selects")
+        expect(_mode_click(120, 30, "minimized", false, 70, 2) == CaretUiActionV1.SelectRosterRow(0)).to_equal(true)
+
+    it "drops the header buttons while maximized so the mode stays visible":
+        val d = _roster_dash()
+        val dmax = CsDashboard(session: d.session, manager_status: d.manager_status, agents: d.agents,
+            selected: d.selected, input: d.input, log: d.log, screen: d.screen, pins: d.pins, mru: d.mru, pane_mode: "maximized")
+        expect(cs_header_buttons(60, "maximized").len()).to_equal(0)
+        expect(_cs_live_layout_snapshot(60, 20, 7, "maximized", false).controls.len()).to_equal(0)
+        val row0 = cs_frame_rows(dmax, 60, 20, "12:00", false)[0]
+        expect(row0.contains("[MAXIMIZED]")).to_equal(true)
+        expect(row0.contains("[+new]")).to_equal(false)
+

@@ -342,3 +342,7 @@ Repeatable pty coverage: `test/03_system/app/llm_caret/cs_keybindings_pty_spec.s
   routes `SelectRosterRow(row - roster_rect.y)`; cs_main selects through
   `_cs_switch_to_position`, the Ctrl+G <slot>/n/p `/switch` path. Agent rows
   start at screen row 2 (0-based) in both split and narrow frames.
+- The snapshot takes `pane_mode` and whether the last frame showed a remote
+  screen: no roster rect while maximized or narrow+remote (a click there must
+  never `/switch`), full-width roster when minimized or narrow, and no header
+  buttons while maximized (`cs_header_buttons(cols, pane_mode)`).
