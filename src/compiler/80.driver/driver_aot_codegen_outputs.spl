@@ -1,7 +1,7 @@
 # Driver AOT source and GPU text outputs.
 
-use compiler.backend.backend.backend_types.{BackendKind}
-use compiler.backend.backend.gpu_backend_metadata.{gpu_backend_plan_module_kernels}
+use compiler.backend.backend.backend_types.{BackendKind, CompileError}
+use compiler.backend.backend.gpu_backend_metadata.{GpuBackendKernelPlan, gpu_backend_plan_module_kernels}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
 use compiler.backend.backend_helpers.{compile_module_with_backend}
 use compiler.backend.backend_types.{CompiledModule}
@@ -47,13 +47,17 @@ fn compile_portable_text_fragment_v1(backend: text, module: MirModule, release: 
     if val session = provider:
         val output = match session.compile_module(module):
             case Ok(value): value
-            case Err(error): return Err(error.message)
+            case Err(error):
+                val err: CompileError = error
+                return Err(err.message)
         if not output.has_text_output or output.has_object_code:
             return Err("backend provider did not return source output")
         return Ok((output.text_output, output.header_output))
     val compiled: CompiledModule = match compile_module_with_backend(backend, module, release, opt_level):
         case Ok(value): value
-        case Err(error): return Err(error.message)
+        case Err(error):
+            val err: CompileError = error
+            return Err(err.message)
     val header = compiled.llvm_ir ?? ""
     Ok((compiled.assembly ?? "", header))
 
@@ -275,7 +279,7 @@ impl CompilerDriver:
         var fragments: [text] = []
         for name in ctx.mir_modules.keys():
             val module = ctx.mir_modules[name]
-            val plan = gpu_backend_plan_module_kernels(BackendKind.Hip, module)
+            val plan: GpuBackendKernelPlan = gpu_backend_plan_module_kernels(BackendKind.Hip, module)
             if plan.accepted_kernel_count > 0:
                 match compile_portable_text_fragment_v1("hip", module, ctx.options.release, opt_level, provider):
                     case Ok((source, _)): fragments.push(source)

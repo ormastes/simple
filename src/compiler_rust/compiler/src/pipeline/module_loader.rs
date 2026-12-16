@@ -145,6 +145,7 @@ fn cached_read_dir(dir: &Path) -> Rc<Vec<(String, PathBuf)>> {
             entries.push((name, entry.path()));
         }
     }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
     let entries = Rc::new(entries);
 
     PIPELINE_DIR_LISTING_CACHE.with(|cache| {
@@ -244,6 +245,7 @@ fn resolve_numbered_parts_from_root(root: &Path, parts: &[String], use_stmt: &Us
         }
 
         let mut matched = None;
+        let mut nested_match = None;
         for (name, path) in cached_read_dir(&current).iter() {
             if !p_is_dir(&path) {
                 continue;
@@ -253,17 +255,21 @@ fn resolve_numbered_parts_from_root(root: &Path, parts: &[String], use_stmt: &Us
             };
             let prefix = &name[..dot];
             let suffix = &name[dot + 1..];
-            if suffix == part && !prefix.is_empty() && prefix.len() <= 3 && prefix.chars().all(|c| c.is_ascii_digit()) {
+            if prefix.is_empty() || prefix.len() > 3 || !prefix.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            if suffix == part {
                 matched = Some(path.clone());
                 break;
             }
-            let nested = path.join(part);
-            if p_is_dir(&nested) {
-                matched = Some(nested);
-                break;
+            if nested_match.is_none() {
+                let nested = path.join(part);
+                if p_is_dir(&nested) {
+                    nested_match = Some(nested);
+                }
             }
         }
-        current = matched?;
+        current = matched.or(nested_match)?;
     }
     None
 }
@@ -8041,6 +8047,48 @@ pub fn top_fn(arg: i64):
             ),
             "unbound LOCAL_ONLY must rewrite to Let, got {:?}",
             module.items[5]
+        );
+    }
+
+    #[test]
+    fn resolve_numbered_parts_prefers_numbered_layer_over_nested_subdir() {
+        clear_pipeline_dir_listing_cache();
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("src");
+        let mold = src.join("compiler/70.backend/linker/mold.spl");
+        let driver_foo = src.join("compiler/80.driver/backend/foo.spl");
+        let alpha_bar = src.join("compiler/10.alpha/backend/bar.spl");
+        fs::create_dir_all(mold.parent().unwrap()).unwrap();
+        fs::create_dir_all(driver_foo.parent().unwrap()).unwrap();
+        fs::create_dir_all(alpha_bar.parent().unwrap()).unwrap();
+        fs::write(&mold, "fn probe():\n    pass\n").unwrap();
+        fs::write(&driver_foo, "fn foo():\n    pass\n").unwrap();
+        fs::write(&alpha_bar, "fn bar():\n    pass\n").unwrap();
+
+        let mold_parts: Vec<String> = ["compiler", "backend", "linker", "mold"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let mold_import = use_stmt(
+            &["compiler", "backend", "linker", "mold"],
+            ImportTarget::Group(vec![ImportTarget::Single("probe".to_string())]),
+        );
+        assert_eq!(
+            resolve_numbered_parts_from_root(&src, &mold_parts, &mold_import),
+            Some(mold)
+        );
+
+        let driver_parts: Vec<String> = ["compiler", "driver", "backend", "foo"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let driver_import = use_stmt(
+            &["compiler", "driver", "backend", "foo"],
+            ImportTarget::Group(vec![ImportTarget::Single("foo".to_string())]),
+        );
+        assert_eq!(
+            resolve_numbered_parts_from_root(&src, &driver_parts, &driver_import),
+            Some(driver_foo)
         );
     }
 }
