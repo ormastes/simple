@@ -1,0 +1,67 @@
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl 1%
+# Purpose and audience: native-codegen evidence for compiler engineers that a struct captured by a
+# thread lambda neither hangs nor degrades to a stub value.
+# @req REQ-SSPEC-UNIT
+# @tag:unix
+"""Native: a Channel captured by a thread_spawn lambda.
+
+Bug native_struct_closure_capture_hang_2026-06-05: passing a struct object
+(a Channel) through closure capture hung forever under native AOT. The
+interpreter never reaches native lowering, so both fixtures are compiled
+with `native-build` in a child process and the binary is run under
+`timeout` (exit 124 = hang = failure).
+
+* toplevel: the captured Channel reaches a top-level worker and the value
+  comes back (regression).
+* nested: the exact 2026-06-05 shape, worker declared inside main. It must
+  terminate: either a compile-time diagnostic or the correct value, never a
+  hang and never the stub value 0 (prevention).
+
+Binary under test: `SIMPLE_SPEC_COMPILER` (default `bin/release/simple`).
+"""
+use std.spec
+
+extern fn rt_process_run(cmd: text, args: [text]) -> (text, text, i64)
+extern fn rt_env_get(key: text) -> text?
+
+val FIXTURE_DIR = "test/01_unit/compiler/codegen/fixtures"
+val OUT_DIR = "build/test/struct_closure_capture_thread"
+
+fn compiler_bin() -> text:
+    val override = rt_env_get("SIMPLE_SPEC_COMPILER") ?? ""
+    if override != "":
+        return override
+    return "bin/release/simple"
+
+fn build_fixture(name: text) -> (text, text, i64):
+    val _mk = rt_process_run("mkdir", ["-p", OUT_DIR])
+    # The test runner exports SIMPLE_BINARY (its own binary) and
+    # SIMPLE_MCDC_MODE=on. A bootstrap-CLI compiler refuses a different
+    # producer, and its streaming native build refuses MC/DC.
+    rt_process_run("env", ["SIMPLE_BINARY={compiler_bin()}", "SIMPLE_MCDC_MODE=off", "timeout", "1500", compiler_bin(), "native-build", "--backend=llvm",
+                               "{FIXTURE_DIR}/struct_closure_capture_thread_{name}.spl", "-o", "{OUT_DIR}/{name}"])
+
+fn run_fixture(name: text) -> (text, text, i64):
+    rt_process_run("timeout", ["20", "{OUT_DIR}/{name}"])
+
+val _top_build = build_fixture("toplevel")
+val _top_run = if _top_build.2 == 0: run_fixture("toplevel") else: ("", "", -1000)
+val _nested_build = build_fixture("nested")
+val _nested_run = if _nested_build.2 == 0: run_fixture("nested") else: ("", "", -1000)
+
+describe "native: struct captured by a thread lambda":
+    it "delivers the value through a captured Channel to a top-level worker":
+        # @req REQ-SSPEC-UNIT
+        if _top_build.2 != 0:
+            # Surface the compiler's own words instead of a bare exit code.
+            expect(_top_build.0 + _top_build.1).to_equal("")
+        expect(_top_build.2).to_equal(0)
+        expect(_top_run.2).to_equal(0)
+        expect(_top_run.0.contains("CLOSURE CAPTURE result=41")).to_equal(true)
+
+    it "never hangs or yields a stub on the original nested-worker shape":
+        # @req REQ-SSPEC-UNIT
+        expect(_nested_build.2 == 124).to_equal(false)
+        val failed_closed = _nested_build.2 != 0 and (_nested_build.0 + _nested_build.1).contains("MIR lowering error")
+        val ran_right = _nested_run.2 == 0 and _nested_run.0.contains("CLOSURE CAPTURE result=1")
+        expect(failed_closed or ran_right).to_equal(true)
