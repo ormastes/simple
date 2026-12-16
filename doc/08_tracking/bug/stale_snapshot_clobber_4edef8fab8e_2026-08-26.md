@@ -307,3 +307,37 @@ change: nothing in `src/`, `examples/`, `test/` or `scripts/` imports it, and th
 
 - Verified `test/01_unit/os/kernel/scheduler/process_stdout_capture_spec.spl`: `5/5 PASS` (`--mode=interpreter`).
 - Remaining 289 absent paths, non-src rewound paths, held Rust seed `parallel.rs`/`interpreter_async_tests.rs`, and 61 partial-shrink `src/` files remain `open`.
+
+## 2026-12-16 — Wave 9 Lane Z3 audit & non-frozen restoration (`release/1.0.0` `defe1fb7629c`)
+
+### Post-restoration measured census (`4edef8fab8e~1` / `4edef8fab8e` / `HEAD` + restored files)
+
+- **Still-absent paths:** **290** (down from 291 after restoring `scripts/os/generate_simpleos_server_tls_material.shs`): `182 doc`, `93 test`, `7 scripts`, `6 src`, `1 examples`, `1 .spipe`.
+- **Still-rewound blobs (`HEAD == 4edef8fab8e != 4edef8fab8e~1`):** **260** (down from 359): `220 test`, `32 doc`, `6 src` (all 6 forward-evolved per 2026-11-30), `1 scripts`, `1 examples`.
+- **Partial-shrink `src/` files (`4edef8fab8e` shrank lines & working tree < `4edef8fab8e~1`):** **40** non-frozen files audited (down from 61).
+
+### Per-path disposition
+
+1. **Absent `scripts/` (8 -> 7 remaining):**
+   - `scripts/os/generate_simpleos_server_tls_material.shs` — **RESTORED** byte-identical from `4edef8fab8e~1`; actively called by `scripts/check/check-simpleos-arm64-servers-qemu.shs` and `scripts/check/rebuild-sosix-qemu-media.shs`.
+   - `scripts/os/lib/simpleos_server_credentials.shs` — **superseded** (`make_os_disk.shs` / `make_os_disk.c` no longer source it or stage `SRVDB.CRT`/`PK8`/`MAN`; 0 callers).
+   - `scripts/audit/cas-store-runtime-owner-contract.shs`, `editor-dap-process-sffi-contract.shs`, `editor-lsp-process-sffi-contract.shs`, `process-piped-concurrency-contract.shs`, `torch-dynamic-call-authority.shs` — **superseded / unwired** (targets refactored/removed: `cas_store.spl` local externs, `_checked`/`_result` process wrappers removed, `runtime_process.c` and `dyn_sffi_ops.spl` absent; restoring into `scripts/audit/` without CI/hook wiring would violate `check-guard-wiring.shs`).
+   - `scripts/bench/process_registry_lock_microbench.rs` — **superseded** (unreferenced Rust microbench).
+2. **Mixed-rewound `scripts/` (4 in 2026-11-30 -> 1 in `HEAD`):**
+   - `scripts/check/check-mci-v2-rendering.shs`, `check-metal-provider-dynload-registry.shs`, `check-qemu-virtio-gpu-gl-capability.shs` — **forward-replaced** (no longer rewound at `HEAD`).
+   - `scripts/audit/rt-process-contract.shs` — **superseded / forward-replaced** (`process_ops.spl` refactored from 14 to 6 `_process_.*_raw` wrappers; fails on `HEAD` under both `4edef8fab8e~1` and `4edef8fab8e`; baselined in `guard_wiring_unwired_baseline.txt`).
+3. **Absent `src/` (6 at `HEAD`):**
+   - `src/compiler_rust/compiler/tests/process_checked_symbols_registered.rs` — **superseded / out-of-scope (`src/compiler_rust`)** (bootstrap seed; `_checked` symbols removed).
+   - `src/compiler_rust/driver/tests/interpreter_module_global_writeback.rs` — **out-of-scope (`src/compiler_rust`)** (bootstrap seed).
+   - `src/os/apps/sshd/ssh_exec_status_contract.spl` — **frozen (`phase1_frozen simple-os`, `src/os`)** (untouched per frozen boundary; `sshd` refactored).
+   - `src/lib/nogc_sync_mut/tag_query/{__init__.spl,dev_id.spl,tag_index.spl}` — **intentionally-relocated** (moved in `e4ab3dd9c47e` to `src/app/tag_query/nogc_sync_mut/`).
+4. **Non-frozen `src/` partial-shrink (40 files) + optimizer CLI restoration:**
+   - `src/app/optimize/analyze.spl` + `src/app/optimize/main.spl` (with pure leaf `src/app/optimize/optimize_args.spl` and `rc.71` digit fix in `src/app/cli/collection_planner_options.spl`) — **RESTORED / HAND-MERGED**: `4edef8fab8e` clobbered the `optimizer_cli_warning_flood_2026-06-27` concise per-pass reporting (`_opp_label`, `_labels_contain`, `_count_label`, `_report_opportunities`) and `--verbose` CLI flag (later `collection_plan` additions grew `main.spl` past `4edef8fab8e~1`, hiding it from line-shrink counts). Hand-merged with `HEAD` `collection_plan` / `typed_collection` flags, kept `optimize_args.spl` and `analyze.spl` free of `compiler.driver.*` imports, preserved `main.spl` re-exports, and fixed `rc.71` Pattern-B `.merge` on `total_weight` in `analyze.spl`.
+   - Remaining 39 partial-shrink `src/` files — **intentional-refactor / relocated** (verified by symbol cross-reference and diff inspection: driver/hir/backend/blocks/editor splits, `HirExprKind.Assign` removal in `hir_definitions.spl` explaining `safety_checker.spl`, `CheckBackendImpl` retirement in `driver_helpers.spl`, `DbFsDriver` owner in `nvfs_posix_driver.spl`, `std.io_runtime` migrations in `file_stamp.spl`/`admission.spl`, and `in_development.spl` 5-arg `classify_in_development` update).
+
+### Verification & mutation evidence
+
+- `test/01_unit/app/tooling/optimize_args_spec.spl`: `6/6` `it` blocks PASS via Stage-4 `simple.exe run ... --mode=interpreter`.
+- `test/01_unit/scripts/clobber_4edef_restored_test.shs`: `PASS` (exit 0; verifies Ed25519 DER cert/PKCS#8 key generation and invalid-arg rejection).
+- 3 red/green production mutations passed/caught: `-algorithm RSA` in `generate_simpleos_server_tls_material.shs`, `verbose: false` in `optimize_args.spl`, and `if true:` in `analyze.spl` (`format_opportunity_lines`).
+- **Status:** `open` (`182 doc`, `93 test`, `1 .spipe`, frozen `examples/09_embedded/simple_os`, `32 doc` rewound, and `src/compiler_rust` seed items remain outside this non-frozen lane).

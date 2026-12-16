@@ -1,0 +1,104 @@
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use app.optimize.optimize_args.{
+    OptimizeArgs, parse_flag_value, has_flag, has_named_option,
+    split_passes, parse_optimize_args
+}
+use app.optimize.analyze.{
+    OptDomain, OptOpportunity, passes_for_level, format_opportunity_lines,
+    optimize_analyze, optimize_db_analyze, optimize_full_analyze
+}
+
+describe "optimize CLI argument parsing and concise reporting":
+    it "defaults verbose to false and enables it when --verbose is passed":
+        val concise_args = parse_optimize_args(["optimize", "sample.spl", "--level=O3"])
+        expect(concise_args.file_path).to_equal("sample.spl")
+        expect(concise_args.level).to_equal("O3")
+        expect(concise_args.verbose).to_equal(false)
+
+        val verbose_args = parse_optimize_args(["sample.spl", "--full", "--verbose", "--passes=dce,cse"])
+        expect(verbose_args.file_path).to_equal("sample.spl")
+        expect(verbose_args.do_full).to_equal(true)
+        expect(verbose_args.verbose).to_equal(true)
+        expect(verbose_args.passes.len()).to_equal(2)
+        expect(verbose_args.passes[0]).to_equal("dce")
+        expect(verbose_args.passes[1]).to_equal("cse")
+
+    it "preserves typed collection planner flags alongside verbose":
+        val parsed = parse_optimize_args([
+            "fixture.spl",
+            "--explain-collection-plan",
+            "--collection-policy", "critical",
+            "--collection-memory-budget", "512",
+            "--verbose"
+        ])
+        expect(parsed.file_path).to_equal("fixture.spl")
+        expect(parsed.do_explain_collection_plan).to_equal(true)
+        expect(parsed.do_typed_collection_plan).to_equal(true)
+        expect(parsed.collection_policy).to_equal("critical")
+        expect(parsed.collection_memory_budget).to_equal("512")
+        expect(parsed.collection_option_error).to_equal("")
+        expect(parsed.verbose).to_equal(true)
+
+    it "extracts flag values with byte_len and handles split_passes":
+        val args = ["--profile=run.sprof", "--level=O1", "--passes="]
+        expect(parse_flag_value(args, "--profile=")).to_equal("run.sprof")
+        expect(parse_flag_value(args, "--level=")).to_equal("O1")
+        expect(parse_flag_value(args, "--missing=")).to_equal("")
+        expect(has_flag(args, "--level=O1")).to_equal(true)
+        expect(has_flag(args, "--verbose")).to_equal(false)
+        expect(has_named_option(args, "--profile")).to_equal(true)
+        expect(split_passes("").len()).to_equal(0)
+
+    it "aggregates duplicate opportunities by pass in concise mode and expands them in verbose mode":
+        val opps = [
+            OptOpportunity(
+                pass_name: "dead_code_elimination",
+                location: "10:1",
+                description: "Unreachable after return",
+                expected_speedup: "low",
+                domain: OptDomain.Mir
+            ),
+            OptOpportunity(
+                pass_name: "dead_code_elimination",
+                location: "20:1",
+                description: "Unreachable after return",
+                expected_speedup: "low",
+                domain: OptDomain.Mir
+            ),
+            OptOpportunity(
+                pass_name: "hoist_len_call",
+                location: "30:1",
+                description: "Hoist .len() out of loop",
+                expected_speedup: "low",
+                domain: OptDomain.General
+            )
+        ]
+
+        val concise = format_opportunity_lines(opps, false)
+        expect(concise.len()).to_equal(3)
+        expect(concise[0]).to_equal("By pass (use --verbose for per-location detail):")
+        expect(concise[1]).to_equal("  [MIR:low] dead_code_elimination  x2")
+        expect(concise[2]).to_equal("  [General:low] hoist_len_call  x1")
+
+        val detailed = format_opportunity_lines(opps, true)
+        expect(detailed.len()).to_equal(6)
+        expect(detailed[0]).to_equal("  [MIR:low] dead_code_elimination @ line 10:1")
+        expect(detailed[2]).to_equal("  [MIR:low] dead_code_elimination @ line 20:1")
+        expect(detailed[4]).to_equal("  [General:low] hoist_len_call @ line 30:1")
+
+    it "runs optimize_analyze, optimize_db_analyze, and optimize_full_analyze cleanly":
+        val target = "src/app/optimize/optimize_args.spl"
+        expect(optimize_analyze(target, "O2")).to_equal(0)
+        expect(optimize_analyze(target, "O2", true)).to_equal(0)
+        expect(optimize_db_analyze(target)).to_equal(0)
+        expect(optimize_full_analyze(target, "O3", false)).to_equal(0)
+
+    it "keeps optimize_args and analyze free of compiler.driver imports and preserves main delegation":
+        val args_src = file_read("src/app/optimize/optimize_args.spl")
+        val analyze_src = file_read("src/app/optimize/analyze.spl")
+        val main_src = file_read("src/app/optimize/main.spl")
+        expect(args_src.contains("compiler.driver")).to_equal(false)
+        expect(analyze_src.contains("compiler.driver")).to_equal(false)
+        expect(main_src.contains("app.optimize.optimize_args")).to_equal(true)
+        expect(main_src.contains("opt_args.verbose")).to_equal(true)

@@ -29,6 +29,17 @@ asserted here; platform-specific behavior is out of scope.
 """
 
 use std.spec.step
+use app.lsp.nogc_sync_mut.visibility.{
+    visibility_level_public, visibility_level_boundary, visibility_level_private,
+    declared_public, declared_internal, declared_package, declared_private,
+    boundary_kind_open, boundary_kind_boundary, boundary_kind_bypass,
+    visibility_rank, is_reachable,
+    should_include_in_completion, should_include_in_workspace,
+    format_visibility_detail, format_hover_visibility,
+    visibility_modifier_public, visibility_modifier_boundary,
+    visibility_modifier_private, visibility_modifier_for_display,
+    client_supports_visibility, server_capability_experimental
+}
 
 fn check(condition: bool):
     expect(condition).to_equal(true)
@@ -55,10 +66,14 @@ describe "Visibility Level Classification":
         # @req REQ-LSPVIS-007
         # @req REQ-SSPEC-APP
         step("distinguishes public, boundary, and private display levels")
-        # The three canonical display level strings
-        val public_level = "public"
-        val boundary_level = "boundary"
-        val private_level = "private"
+        val public_level = visibility_level_public()
+        val boundary_level = visibility_level_boundary()
+        val private_level = visibility_level_private()
+        expect(public_level).to_equal("public")
+        expect(boundary_level).to_equal("boundary")
+        expect(private_level).to_equal("private")
+        expect(public_level == boundary_level).to_equal(false)
+        expect(boundary_level == private_level).to_equal(false)
 
     it "bitwise operators":
         step("Verify: bitwise operators")
@@ -72,27 +87,22 @@ describe "Visibility Level Classification":
     it "ranks public before boundary before private":
         # @req REQ-SSPEC-APP
         step("ranks public before boundary before private")
-        # visibility_rank: public=0, boundary=10, private=20
-        val public_rank = 0
-        val boundary_rank = 10
-        val private_rank = 20
+        val public_rank = visibility_rank("public")
+        val boundary_rank = visibility_rank("boundary")
+        val private_rank = visibility_rank("private")
 
+        expect(public_rank).to_equal(0)
+        expect(boundary_rank).to_equal(10)
+        expect(private_rank).to_equal(20)
         check(public_rank < boundary_rank)
         check(boundary_rank < private_rank)
 
     it "treats public and boundary as reachable, private as unreachable":
         # @req REQ-SSPEC-APP
         step("treats public and boundary as reachable, private as unreachable")
-        check("public" != "private")
-        check("boundary" != "private")
-        # Private symbols are not reachable from external scopes
-        val is_reachable_public = true
-        val is_reachable_boundary = true
-        val is_reachable_private = false
-
-        check(is_reachable_public)
-        check(is_reachable_boundary)
-        check(not is_reachable_private)
+        check(is_reachable(visibility_level_public()))
+        check(is_reachable(visibility_level_boundary()))
+        check(not is_reachable(visibility_level_private()))
 
 
 # ============================================================================
@@ -107,13 +117,13 @@ describe "Declared Visibility Levels":
     it "supports public, internal, package, and private declared levels":
         # @req REQ-SSPEC-APP
         step("supports public, internal, package, and private declared levels")
-        val levels = ["public", "internal", "package", "private"]
+        val levels = [declared_public(), declared_internal(), declared_package(), declared_private()]
 
         expect(levels.len()).to_equal(4)
-        check(levels[0] == "public")
-        check(levels[1] == "internal")
-        check(levels[2] == "package")
-        check(levels[3] == "private")
+        expect(levels[0]).to_equal("public")
+        expect(levels[1]).to_equal("internal")
+        expect(levels[2]).to_equal("package")
+        expect(levels[3]).to_equal("private")
 
     it "maps declared public to display public":
         # @req REQ-SSPEC-APP
@@ -293,31 +303,27 @@ describe "Semantic Token Visibility Modifiers":
     it "assigns correct bitmask for public visibility":
         # @req REQ-SSPEC-APP
         step("assigns correct bitmask for public visibility")
-        val modifier = 512
-        expect(modifier).to_equal(512)
+        expect(visibility_modifier_public()).to_equal(512)
 
     it "assigns correct bitmask for boundary visibility":
         # @req REQ-SSPEC-APP
         step("assigns correct bitmask for boundary visibility")
-        val modifier = 1024
-        expect(modifier).to_equal(1024)
+        expect(visibility_modifier_boundary()).to_equal(1024)
 
     it "assigns correct bitmask for private visibility":
         # @req REQ-SSPEC-APP
         step("assigns correct bitmask for private visibility")
-        val modifier = 2048
-        expect(modifier).to_equal(2048)
+        expect(visibility_modifier_private()).to_equal(2048)
 
     it "uses disjoint bitmask values for all three levels":
         # @req REQ-SSPEC-APP
         step("uses disjoint bitmask values for all three levels")
-        val public_mod = 512
-        val boundary_mod = 1024
-        val private_mod = 2048
-        # No overlap via bitwise check (manual since no bitwise AND in interpreter)
-        check(public_mod != boundary_mod)
-        check(boundary_mod != private_mod)
-        check(public_mod != private_mod)
+        val public_mod = visibility_modifier_public()
+        val boundary_mod = visibility_modifier_boundary()
+        val private_mod = visibility_modifier_private()
+        expect((public_mod & boundary_mod)).to_equal(0)
+        expect((boundary_mod & private_mod)).to_equal(0)
+        expect((public_mod & private_mod)).to_equal(0)
 
     it "maps display string to correct modifier":
         # @req REQ-SSPEC-APP
@@ -401,29 +407,22 @@ describe "Capability Negotiation":
     it "detects client visibility support from experimental field":
         # @req REQ-SSPEC-APP
         step("detects client visibility support from experimental field")
-        val experimental = "\"simpleVisibility\":true"
-        val supports = experimental.contains("simpleVisibility")
-        check(supports)
+        expect(client_supports_visibility("\"simpleVisibility\":true")).to_equal(true)
 
     it "returns false for empty experimental field":
         # @req REQ-SSPEC-APP
         step("returns false for empty experimental field")
-        val experimental = ""
-        val supports = experimental.contains("simpleVisibility")
-        check(not supports)
+        expect(client_supports_visibility("")).to_equal(false)
 
     it "returns false for unrelated experimental capabilities":
         # @req REQ-SSPEC-APP
         step("returns false for unrelated experimental capabilities")
-        val experimental = "\"otherFeature\":true"
-        val supports = experimental.contains("simpleVisibility")
-        check(not supports)
+        expect(client_supports_visibility("\"otherFeature\":true")).to_equal(false)
 
     it "server advertises simpleVisibilityProvider in initialize result":
         # @req REQ-SSPEC-APP
         step("server advertises simpleVisibilityProvider in initialize result")
-        val server_experimental = "\"simpleVisibilityProvider\":true"
-        check(server_experimental.contains("simpleVisibilityProvider"))
+        expect(server_capability_experimental()).to_contain("simpleVisibilityProvider")
 
 
 # ============================================================================
@@ -441,20 +440,17 @@ describe "Boundary Kind Classification":
     it "recognizes open boundary kind":
         # @req REQ-SSPEC-APP
         step("recognizes open boundary kind")
-        val kind = "open"
-        expect(kind).to_equal("open")
+        expect(boundary_kind_open()).to_equal("open")
 
     it "recognizes boundary kind":
         # @req REQ-SSPEC-APP
         step("recognizes boundary kind")
-        val kind = "boundary"
-        expect(kind).to_equal("boundary")
+        expect(boundary_kind_boundary()).to_equal("boundary")
 
     it "recognizes bypass boundary kind":
         # @req REQ-SSPEC-APP
         step("recognizes bypass boundary kind")
-        val kind = "bypass"
-        expect(kind).to_equal("bypass")
+        expect(boundary_kind_bypass()).to_equal("bypass")
 
 
 # ============================================================================
