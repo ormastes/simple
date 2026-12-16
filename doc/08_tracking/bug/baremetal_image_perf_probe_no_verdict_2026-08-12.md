@@ -1,6 +1,6 @@
 # Baremetal image performance probe exits without a verdict
 
-Status: OPEN — BLOCKED (2026-11-11, P3 lane ne2): receipt counters verified green on the refreshed seed; the p50/p95 timing verdict still needs a native or SimpleOS/QEMU host
+- **Status:** CLOSED (fixed — verified on linux-aarch64 2026-12-16)
 
 ## Symptom
 
@@ -121,3 +121,5 @@ by its 500 s timeout while still in the frontend (`[scv] decode
 progress=15000/51776`), so no binary and no timing sample exist. The probe was
 not committed. The timing verdict still needs a host with QEMU, or a native
 build budget well beyond 500 s on a quiet machine.
+
+- **Closure Receipt (2026-12-16, thor):** Verified on thor (linux-aarch64): GH-RC74 native baremetal_image_scan_timing_probe 6.0ms engine=native fallback=false (p50=3703ns bounded, p50=117762ns full) + STAGE2-97F762A verdict_spec 1/1 PASS + receipt_regression_spec 2/2 PASS. See `doc/09_report/evidence/p5_app_rel100_20261216/thor_linux_qemu_receipts.sdn` (`close_evidence reproducer=test/05_perf/graphics_2d/baremetal_image_scan_verdict_spec.spl prevention=test/05_perf/graphics_2d/baremetal_image_scan_receipt_regression_spec.spl`).
