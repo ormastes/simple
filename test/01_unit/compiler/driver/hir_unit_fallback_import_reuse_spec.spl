@@ -1,0 +1,73 @@
+# @cover src/compiler/80.driver/driver_hir_unit_import_reuse_v1.spl
+# Reuse decision for a source-loaded ("tldr-fallback") import row in a
+# per-file shard worker: load the provider's cached HIR through its .hirkey
+# sidecar only on a matching identity; anything else keeps in-process lowering.
+# Bug shard_worker_fallback_import_hir_relowered_2026-12-16.
+
+use std.spec
+use std.io_runtime.{file_read}
+use compiler.driver.driver_hir_unit_import_reuse_v1.{
+    hir_unit_fallback_import_reuse_enabled_v1, hir_unit_fallback_import_reuse_reason_v1}
+
+val OWN_KEY = "1111111111111111111111111111111111111111111111111111111111111111"
+val PROVIDER_KEY = "2222222222222222222222222222222222222222222222222222222222222222"
+val BINDING = "3333333333333333333333333333333333333333333333333333333333333333"
+val OTHER_BINDING = "4444444444444444444444444444444444444444444444444444444444444444"
+
+# An unowned, non-entry, interface-only unit row with a published sidecar
+# whose binding equals the one recomputed from this worker's source identity.
+fn reusable(sidecar_key: text, sidecar_binding: text, expected_binding: text) -> text:
+    hir_unit_fallback_import_reuse_reason_v1(true, true, false, false, false, true,
+        OWN_KEY, sidecar_key, sidecar_binding, expected_binding)
+
+describe "per-file unit fallback import HIR reuse":
+    it "reuses the provider entry when the sidecar binding matches":
+        expect(reusable(PROVIDER_KEY, BINDING, BINDING)).to_equal("")
+
+    it "falls back when the recomputed binding differs":
+        # Different source content, module name, path or producer header.
+        expect(reusable(PROVIDER_KEY, BINDING, OTHER_BINDING)).to_equal("binding-mismatch")
+
+    it "falls back when the binding cannot be recomputed":
+        expect(reusable(PROVIDER_KEY, BINDING, "")).to_equal("no-expected-binding")
+
+    it "falls back when no provider published a sidecar":
+        expect(reusable("", "", "")).to_equal("no-sidecar")
+
+    it "falls back on a malformed sidecar":
+        expect(reusable("short", BINDING, BINDING)).to_equal("malformed-sidecar")
+        expect(reusable(PROVIDER_KEY, "short", "short")).to_equal("malformed-sidecar")
+
+    it "does not retry this worker's own key":
+        expect(reusable(OWN_KEY, BINDING, BINDING)).to_equal("own-key")
+
+    it "never reuses for a row this worker owns":
+        expect(hir_unit_fallback_import_reuse_reason_v1(true, true, true, false, false, true,
+            OWN_KEY, PROVIDER_KEY, BINDING, BINDING)).to_equal("owned-row")
+        expect(hir_unit_fallback_import_reuse_reason_v1(true, true, false, true, false, true,
+            OWN_KEY, PROVIDER_KEY, BINDING, BINDING)).to_equal("owned-row")
+
+    it "never reuses for the entry or a keep-full row":
+        expect(hir_unit_fallback_import_reuse_reason_v1(true, true, false, false, true, true,
+            OWN_KEY, PROVIDER_KEY, BINDING, BINDING)).to_equal("entry-row")
+        expect(hir_unit_fallback_import_reuse_reason_v1(true, true, false, false, false, false,
+            OWN_KEY, PROVIDER_KEY, BINDING, BINDING)).to_equal("full-row")
+
+    it "never reuses outside a unit shard row or when switched off":
+        expect(hir_unit_fallback_import_reuse_reason_v1(true, false, false, false, false, true,
+            OWN_KEY, PROVIDER_KEY, BINDING, BINDING)).to_equal("not-unit-shard-row")
+        expect(hir_unit_fallback_import_reuse_reason_v1(false, true, false, false, false, true,
+            OWN_KEY, PROVIDER_KEY, BINDING, BINDING)).to_equal("disabled")
+
+    it "is on by default and off only for 0":
+        expect(hir_unit_fallback_import_reuse_enabled_v1("")).to_equal(true)
+        expect(hir_unit_fallback_import_reuse_enabled_v1("1")).to_equal(true)
+        expect(hir_unit_fallback_import_reuse_enabled_v1(" 0 ")).to_equal(false)
+
+describe "per-file unit fallback import HIR reuse wiring":
+    it "recomputes the binding from the worker's own source identity before loading":
+        val lowering = file_read("src/compiler/80.driver/driver_hir_pipeline_lowering.spl")
+        expect(lowering).to_contain("hir_shard_key_sidecar_read_v1(hir_shard_queue_dir_v1(), source.path)")
+        expect(lowering).to_contain("hir_cache_parser_binding_v1(reuse_key, source.module_name, source.path, self.ctx.source_identities_owner[source_index], self.ctx.options.library_mode)")
+        expect(lowering).to_contain("if reuse_reason == \"\":")
+        expect(lowering).to_contain("hir_unit_mode and hir_shard_mode and not mir_shard_hir_residency_armed_v1()")

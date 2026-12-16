@@ -150,6 +150,9 @@ use compiler.driver.driver_source_receipt_index_v1.{
     driver_source_receipt_pair_key_v1, driver_source_receipt_index_v1}
 use compiler.driver.driver_build.native_file_worker_v1.{native_file_worker_unit_active_v1}
 use compiler.driver.driver_tldr_import_route_v1.{unit_tldr_imports_enabled_v1}
+use compiler.driver.driver_hir_cache.{hir_shard_key_sidecar_read_v1}
+use compiler.driver.driver_hir_unit_import_reuse_v1.{HIR_UNIT_FALLBACK_IMPORT_REUSE_ENV_V1,
+    hir_unit_fallback_import_reuse_enabled_v1, hir_unit_fallback_import_reuse_reason_v1}
 use compiler.driver.driver_hir_cache.{hir_shard_begin, hir_shard_finish, hir_shard_complete, hir_shard_guard_block, hir_shard_inventory, hir_shard_claim_failure_reason_v1,
     hir_shard_row_terminal_due_v1, hir_shard_current_owner_claimed_v1, hir_shard_owner_terminal_due_v1}
 use compiler.hir.hir_lowering.items.{bootstrap_hir_modules_add_from_module, hir_module_logical_name_from_path}
@@ -1412,6 +1415,9 @@ impl CompilerDriver:
             self.ctx.add_error("HIR frozen inventory publication failed: {inventory_why}")
             return false
         var unit_import_interface_loads = 0
+        var unit_fallback_interface_reuses = 0
+        val unit_fallback_reuse_enabled: bool = hir_unit_fallback_import_reuse_enabled_v1(
+            sosix_env_get_nullable(HIR_UNIT_FALLBACK_IMPORT_REUSE_ENV_V1) ?? "")
         var fpt2_interface_loads = 0
         var fpt2_satisfied_paths: Dict<text, bool> = {}
         self.ensure_ir_shm_configured_v1()
@@ -1707,10 +1713,41 @@ impl CompilerDriver:
                 file_worker_unit_row_interface_only_v1(file_worker_unit_interface_hir_armed_v1(),
                     is_requested_bootstrap_entry, source.path,
                     surfaces.surfaces[surface_index].canonical_path, file_worker_unit_keep_full_v1())
-            val hir_stream_cached: HirModule? = if hir_stream_key != "":
+            var hir_stream_cached: HirModule? = if hir_stream_key != "":
                 hir_cache_load_parsed_v1(hir_stream_key, hir_stream_binding, source.path, self.ctx.options.library_mode, hir_stream_interface_only, not mir_shard_hir_residency_armed_v1())
             else:
                 None
+            # A source-loaded ("tldr-fallback") import row another worker
+            # already stored: this unit's key embeds its own closure digest, so
+            # the lookup above cannot hit it. Load the entry the provider's
+            # .hirkey sidecar names instead of lowering the row again -- only
+            # for an unowned, non-entry, interface-only row, and only when the
+            # binding recomputed from THIS worker's source identity equals the
+            # published one (driver_hir_unit_import_reuse_v1.spl). Any miss or
+            # mismatch keeps the in-process lowering below. Bug
+            # shard_worker_fallback_import_hir_relowered_2026-12-16.
+            var hir_stream_hit_key: text = hir_stream_key
+            var hir_stream_hit_binding: text = hir_stream_binding
+            # File-worker unit arm only: there the unit's MIR targets are
+            # keep-full rows, so a reused row is never one this unit compiles.
+            val unit_fallback_reuse_row: bool = hir_unit_mode and hir_shard_mode and not mir_shard_hir_residency_armed_v1()
+            if hir_stream_cached.is_none() and unit_fallback_reuse_row and unit_fallback_reuse_enabled:
+                val (reuse_key, reuse_binding) = hir_shard_key_sidecar_read_v1(hir_shard_queue_dir_v1(), source.path)
+                val reuse_expected: text = if reuse_key != "":
+                    hir_cache_parser_binding_v1(reuse_key, source.module_name, source.path, self.ctx.source_identities_owner[source_index], self.ctx.options.library_mode)
+                else:
+                    ""
+                val reuse_reason = hir_unit_fallback_import_reuse_reason_v1(
+                    unit_fallback_reuse_enabled, unit_fallback_reuse_row,
+                    hir_stream_row_claimed, hir_shard_current_owner_claimed_v1(source.path),
+                    is_requested_bootstrap_entry, hir_stream_interface_only,
+                    hir_stream_key, reuse_key, reuse_binding, reuse_expected)
+                if reuse_reason == "":
+                    hir_stream_cached = hir_cache_load_parsed_v1(reuse_key, reuse_binding, source.path, self.ctx.options.library_mode, true, true)
+                    if hir_stream_cached.is_some():
+                        hir_stream_hit_key = reuse_key
+                        hir_stream_hit_binding = reuse_binding
+                        unit_fallback_interface_reuses = unit_fallback_interface_reuses + 1
             if (env_get("SIMPLE_M4_WORK_RECEIPT") ?? "") == "1":
                 val hir_stream_work = if hir_stream_cached.is_none(): 1 else: 0
                 log_compiler_message_v1("[M4 lower] module={source.module_name} work={hir_stream_work}", self.ctx.options.diagnostics_to_stderr)
@@ -1747,8 +1784,8 @@ impl CompilerDriver:
                 lowering.begin_module(source.path)
                 hir_module = hir_stream_cached.unwrap()
                 if hir_residency_any_armed_v1():
-                    mir_shard_hir_residency_note_v1(source.path, source.module_name, hir_stream_key,
-                        hir_stream_binding, self.ctx.options.library_mode,
+                    mir_shard_hir_residency_note_v1(source.path, source.module_name, hir_stream_hit_key,
+                        hir_stream_hit_binding, self.ctx.options.library_mode,
                         if hir_stream_interface_only: "interface" else: "full")
                 val hir_registry_name = if is_requested_bootstrap_entry:
                     hir_module_logical_name_from_path(source.path)
@@ -2011,6 +2048,8 @@ impl CompilerDriver:
         canonical_lowered_modules = {}
         if hir_unit_mode:
             log_compiler_message_v1("[unit-tldr] import interface-hir loads={unit_import_interface_loads}", self.ctx.options.diagnostics_to_stderr)
+            if unit_fallback_interface_reuses > 0:
+                log_compiler_message_v1("[unit-tldr] fallback import interface-hir reuses={unit_fallback_interface_reuses}", self.ctx.options.diagnostics_to_stderr)
             if fpt2_interface_loads > 0:
                 log_compiler_message_v1("[ir-shm] fpt2_interface_loads={fpt2_interface_loads} inline_body_loads={hir_fpt2_provider_inline_loads_v1()}", self.ctx.options.diagnostics_to_stderr)
             val remaining_required = driver_hir_pipeline_fpt2_satisfied_filter_v1(
