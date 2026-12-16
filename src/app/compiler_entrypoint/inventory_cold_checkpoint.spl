@@ -36,6 +36,10 @@ use compiler.driver.scv.compile_source_inventory.{
 val COLD_CHECKPOINT_HEADER_V1: text = "simple-scv-cold-checkpoint-v1"
 val COLD_CHECKPOINT_CHUNK_ROWS_V1: i64 = 2000
 val COLD_CHECKPOINT_MAX_CHUNK_BYTES_V1: i64 = 16 * 1024 * 1024
+# A full checkout is ~30 chunks. Repeated failed runs over changing sources
+# append rows that are never merged; past this many chunks the checkpoint is
+# discarded (recomputed) rather than growing without bound.
+val COLD_CHECKPOINT_MAX_CHUNKS_V1: i64 = 128
 
 fn cold_checkpoint_dir_v1(cache_root: text) -> text:
     "{cache_root}/compile-events/cold-checkpoint"
@@ -123,7 +127,11 @@ fn cold_checkpoint_read_v1(cache_root: text) -> Dict<text, CompileSourceEventV1>
     val dir = cold_checkpoint_dir_v1(cache_root)
     if not dir_is_real_no_follow(dir):
         return loaded
-    for name in dir_list_or_empty(dir):
+    val names = dir_list_or_empty(dir)
+    if names.len() > COLD_CHECKPOINT_MAX_CHUNKS_V1:
+        cold_checkpoint_clear_v1(cache_root)
+        return loaded
+    for name in names:
         if not name.starts_with("chunk-") or not name.ends_with(".v1"):
             continue
         val seal = name.substring(6, name.byte_len() - 3)
