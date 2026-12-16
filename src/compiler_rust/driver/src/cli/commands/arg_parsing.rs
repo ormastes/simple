@@ -87,7 +87,10 @@ impl GlobalFlags {
             gc_off: args.iter().any(|a| a == "--gc=off" || a == "--gc=OFF"),
             use_notui: args.iter().any(|a| a == "--notui"),
             macro_trace: args.iter().any(|a| a == "--macro-trace"),
-            debug_mode: args.iter().any(|a| a == "--debug"),
+            debug_mode: args
+                .iter()
+                .enumerate()
+                .any(|(i, a)| a == "--debug" && !subcommand_owns_debug(&args[..i])),
             fix_flags: FixFlags::parse(args),
         }
     }
@@ -108,6 +111,15 @@ pub fn parse_lang_flag(args: &[String]) {
             env::set_var("SIMPLE_LANG", lang);
         }
     }
+}
+
+/// `native-build` and `compile` take `--debug` as "emit debug info for the
+/// output"; after either subcommand it is theirs, not the driver's tracing switch.
+fn subcommand_owns_debug(before: &[String]) -> bool {
+    before
+        .iter()
+        .find(|a| !a.starts_with('-'))
+        .is_some_and(|c| c == "native-build" || c == "compile")
 }
 
 /// Filter out internal flags (GC, sandbox, etc.) from arguments
@@ -136,7 +148,7 @@ pub fn filter_internal_flags(args: &[String]) -> Vec<String> {
             || arg == "--notui"
             || arg == "--startup-metrics"
             || arg == "--macro-trace"
-            || arg == "--debug"
+            || (arg == "--debug" && !subcommand_owns_debug(&filtered_args))
             || arg == "--sandbox"
             || arg == "--no-network"
             || (!app_owns_fix_flags && (arg == "--fix"
@@ -241,6 +253,20 @@ mod tests {
         ];
         let filtered = filter_internal_flags(&args);
         assert_eq!(filtered, vec!["test.spl", "arg1"]);
+    }
+
+    #[test]
+    fn test_native_build_and_compile_own_debug_flag() {
+        for cmd in ["native-build", "compile"] {
+            let args: Vec<String> = [cmd, "hello.spl", "--debug", "--xray"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            assert!(!GlobalFlags::parse(&args).debug_mode, "{cmd}: --debug must not enable interpreter tracing");
+            assert_eq!(filter_internal_flags(&args), args, "{cmd}: --debug must reach the subcommand");
+        }
+        let global: Vec<String> = ["--debug", "native-build", "hello.spl"].iter().map(|s| s.to_string()).collect();
+        assert!(GlobalFlags::parse(&global).debug_mode);
     }
 
     #[test]
