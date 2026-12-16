@@ -1,0 +1,212 @@
+# Regression and throughput spec for slang TTS ISTFT (Stockham mixed-radix)
+# and f32 little-endian vocoder decode (`f32_le_bytes_to_f64`).
+# Bug: slang_tts_istft_vocoder_decode_slow_in_spec_2026-11-19.
+
+use std.spec.{describe, it, expect}
+use std.gc_async_mut.slang.model_executor.runners.istft.{
+    Spectrum, IstftParams, wavtokenizer_istft_params, hann_window, irfft, embd_to_audio
+}
+use std.common.binary_io.{f32_from_bits, f32_le_bytes_to_f64}
+
+val _SPEC_PI: f64 = 3.14159265358979323846
+val _SPEC_TWO_PI: f64 = 6.28318530717958647692
+val _SPEC_HALF_PI: f64 = 1.57079632679489661923
+
+fn _ref_sin(x: f64) -> f64:
+    var a: f64 = x
+    val k: i64 = ((a / _SPEC_TWO_PI) + (if a >= 0.0: 0.5 else: -0.5)) as i64
+    a = a - (k as f64) * _SPEC_TWO_PI
+    if a > _SPEC_HALF_PI:
+        a = _SPEC_PI - a
+    elif a < -_SPEC_HALF_PI:
+        a = -_SPEC_PI - a
+    val a2: f64 = a * a
+    var term: f64 = a
+    var sum: f64 = a
+    var n: i64 = 1
+    while n <= 9:
+        val d: f64 = ((2 * n) * (2 * n + 1)) as f64
+        term = -term * a2 / d
+        sum = term + sum
+        n = n + 1
+    sum
+
+fn _ref_cos(x: f64) -> f64:
+    _ref_sin(x + _SPEC_HALF_PI)
+
+fn _abs_f64(x: f64) -> f64:
+    if x < 0.0: 0.0 - x else: x
+
+fn _naive_irfft(half: Spectrum, n: i64) -> [f64]:
+    val bins = n / 2 + 1
+    var full_re: [f64] = []
+    var full_im: [f64] = []
+    var m: i64 = 0
+    while m < n:
+        if m < bins:
+            full_re.push(half.re[m])
+            if m == 0 or m * 2 == n:
+                full_im.push(0.0)
+            else:
+                full_im.push(half.im[m])
+        else:
+            full_re.push(half.re[n - m])
+            full_im.push(0.0 - half.im[n - m])
+        m = m + 1
+    var out: [f64] = []
+    val scale = 1.0 / (n as f64)
+    var k: i64 = 0
+    while k < n:
+        var acc: f64 = 0.0
+        var j: i64 = 0
+        while j < n:
+            val ang = _SPEC_TWO_PI * ((j * k) as f64) / (n as f64)
+            acc = (full_re[j] * _ref_cos(ang) - full_im[j] * _ref_sin(ang)) + acc
+            j = j + 1
+        out.push(acc * scale)
+        k = k + 1
+    out
+
+fn _push_u32_le(out: [u8], bits: u32) -> [u8]:
+    var next = out
+    next.push((bits & 0xFFu32) as u8)
+    next.push(((bits >> 8) & 0xFFu32) as u8)
+    next.push(((bits >> 16) & 0xFFu32) as u8)
+    next.push(((bits >> 24) & 0xFFu32) as u8)
+    next
+
+describe "slang TTS ISTFT and f32 decode":
+    it "computes periodic and symmetric hann windows accurately":
+        val per = hann_window(8, true)
+        expect(per.len()).to_equal(8)
+        expect(_abs_f64(per[0])).to_be_less_than(1e-12)
+        expect(_abs_f64(per[4] - 1.0)).to_be_less_than(1e-12)
+        expect(_abs_f64(per[1] - per[7])).to_be_less_than(1e-12)
+        val sym = hann_window(5, false)
+        expect(_abs_f64(sym[0])).to_be_less_than(1e-12)
+        expect(_abs_f64(sym[4])).to_be_less_than(1e-12)
+        expect(_abs_f64(sym[2] - 1.0)).to_be_less_than(1e-12)
+
+    it "matches naive Hermitian IDFT on mixed-radix and odd lengths":
+        val lengths = [1, 15, 16, 20]
+        var li: i64 = 0
+        while li < lengths.len():
+            val n = lengths[li]
+            val bins = n / 2 + 1
+            var re: [f64] = []
+            var im: [f64] = []
+            var k: i64 = 0
+            while k < bins:
+                re.push(((k % 5) as f64) * 0.3 - 0.4)
+                im.push(((k % 3) as f64) * 0.2 - 0.15)
+                k = k + 1
+            val ref_vals = _naive_irfft(Spectrum(re: re, im: im), n)
+            match irfft(Spectrum(re: re, im: im), n):
+                Err(e):
+                    expect(e).to_equal("")
+                Ok(got):
+                    expect(got.len()).to_equal(n)
+                    var max_err: f64 = 0.0
+                    var i: i64 = 0
+                    while i < n:
+                        val d = _abs_f64(got[i] - ref_vals[i])
+                        if d > max_err:
+                            max_err = d
+                        i = i + 1
+                    expect(max_err).to_be_less_than(1e-11)
+            li = li + 1
+
+    it "reconstructs multi-frame audio via Stockham ISTFT and validates bounds":
+        val p = IstftParams(n_fft: 20, hop: 10)
+        val bins = p.n_fft / 2 + 1
+        val n_embd = 2 * bins
+        val n_codes: i64 = 4
+        var rows: [f64] = []
+        var l: i64 = 0
+        while l < n_codes:
+            var k: i64 = 0
+            while k < bins:
+                rows.push(0.1 * ((k % 4) as f64) - 0.2)
+                k = k + 1
+            k = 0
+            while k < bins:
+                rows.push(0.15 * ((k % 5) as f64) - 0.3)
+                k = k + 1
+            l = l + 1
+        match embd_to_audio(rows, n_codes, n_embd, p):
+            Err(e):
+                expect(e).to_equal("")
+            Ok(audio):
+                expect(audio.len()).to_equal(n_codes * p.hop)
+                var energy: f64 = 0.0
+                for s in audio:
+                    energy = (s * s) + energy
+                expect(energy).to_be_greater_than(0.0)
+        match embd_to_audio(rows, n_codes, n_embd - 2, p):
+            Err(e):
+                expect(e).to_contain("does not match n_fft")
+            Ok(_):
+                expect("unexpected ok").to_equal("")
+
+    it "runs 1280-wide WavTokenizer ISTFT geometry under spec without index-store corruption":
+        val p = wavtokenizer_istft_params()
+        val bins = p.n_fft / 2 + 1
+        val n_embd = 2 * bins
+        val n_codes: i64 = 2
+        var rows: [f64] = []
+        var idx: i64 = 0
+        val total = n_codes * n_embd
+        while idx < total:
+            val m = (idx % 97) as f64
+            rows.push(0.05 * _ref_sin(0.03 * m) - 0.02)
+            idx = idx + 1
+        match embd_to_audio(rows, n_codes, n_embd, p):
+            Err(e):
+                expect(e).to_equal("")
+            Ok(audio):
+                expect(audio.len()).to_equal(n_codes * p.hop)
+                var finite_count: i64 = 0
+                var non_zero: i64 = 0
+                for s in audio:
+                    if s == s:
+                        finite_count = finite_count + 1
+                    if s != 0.0:
+                        non_zero = non_zero + 1
+                expect(finite_count).to_equal(audio.len())
+                expect(non_zero).to_be_greater_than(0)
+
+    it "decodes little-endian f32 bytes identically to f32_from_bits across edge cases":
+        val patterns: [u32] = [
+            0x00000000u32,  # +0.0
+            0x80000000u32,  # -0.0
+            0x3F800000u32,  # 1.0
+            0xC0200000u32,  # -2.5
+            0x3A83126Fu32,  # ~0.001
+            0x00000001u32,  # smallest subnormal
+            0x00400000u32,  # largest subnormal / 2
+            0x7F7FFFFFu32,  # FLT_MAX
+            0x7F800000u32,  # +inf
+            0xFF800000u32,  # -inf
+            0x7FC00000u32   # NaN
+        ]
+        var bytes: [u8] = []
+        for bits in patterns:
+            bytes = _push_u32_le(bytes, bits)
+        # Trailing incomplete bytes must be ignored safely.
+        bytes.push(0xAAu8)
+        bytes.push(0xBBu8)
+        val got = f32_le_bytes_to_f64(bytes)
+        expect(got.len()).to_equal(patterns.len())
+        var i: i64 = 0
+        while i < patterns.len():
+            val ref_v = f32_from_bits(patterns[i]) as f64
+            if i == patterns.len() - 1:
+                # NaN != NaN
+                expect(got[i] != got[i]).to_equal(true)
+                expect(ref_v != ref_v).to_equal(true)
+            elif i == 8 or i == 9:
+                expect(got[i] == ref_v).to_equal(true)
+            else:
+                val tol = _abs_f64(ref_v) * 1e-6 + 1e-45
+                expect(_abs_f64(got[i] - ref_v)).to_be_less_than(tol)
+            i = i + 1
