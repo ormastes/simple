@@ -325,4 +325,4 @@ SGR mouse click in the agent pane (header became `focus: terminal id5`), then
 NOT exercised: remote hosts, real claude/codex CLIs, mouse wheel/double-click maximize,
 and a click on a roster row (no effect: `doc/08_tracking/bug/cs_roster_row_click_does_not_select_agent_2026-12-16.md`).
 Repeatable pty coverage: `test/03_system/app/llm_caret/cs_keybindings_pty_spec.spl`
-(nav, dialog, /pin, /max, /restore) using `tui_chord`, `tui_wait_gone`, `tui_click`.
+(nav, dialog, /pin, /max, /restore) using `tui_chord`, `tui_wait_gone`, `tui_screen_has`; it does not click. Mouse was exercised only in the manual tmux run (`tui_click` has a unit test only).
