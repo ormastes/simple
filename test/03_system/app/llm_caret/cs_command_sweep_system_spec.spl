@@ -10,8 +10,7 @@ as `bin/cs` does) with stub `claude` / `codex` scripts on PATH (no paid CLI):
 - headless server (`--control-port N`) driven by `--ctl`, `--monitor`, `--screen`
   clients, ended by `--ctl N /quit`.
 
-Teardown (kill the server by the PID this spec started, kill stubs matched on the
-per-run dir, remove the dir) runs before any assertion. cs runs on SIMPLE_BINARY,
+Teardown (kill the server by the PID this spec recorded, remove the dir) runs before any assertion. cs runs on SIMPLE_BINARY,
 else on the binary running the spec.
 """
 # @cover src/app/llm_caret/cs_main.spl
@@ -49,7 +48,8 @@ describe "cs command sweep":
         val (tag_out, _te, _trc) = process_run("/bin/sh", ["-c", "echo $$-$(date +%s)"])
         val tag = tag_out.trim()
         val dir = "/tmp/cs_command_sweep_" + tag
-        val port = 40000 + (tag.len() * 37 + tag[tag.len() - 1].to_int().unwrap_or(0)) % 20000
+        # per-run unique: the helper shell's pid (tag is "<pid>-<epoch>") mapped into 20000..49999
+        val port = 20000 + (tag.split("-")[0].to_int() ?? 0) % 30000
         val cs = "'" + bin + "' run '" + root + "/src/app/llm_caret/cs_main.spl'"
         val env = "PATH='" + dir + "/stub':$PATH SIMPLE_RUST_SEED_WARNING=0 SIMPLE_ORCHESTRATOR_RUNTIME_DIR='" + dir + "/orch'"
         val stubs = "mkdir -p '" + dir + "/stub' && for a in claude codex; do printf '#!/bin/sh\\necho stub-$a-ready\\nwhile read l; do echo \"echo:$l\"; done\\n' > '" + dir + "/stub/'$a; chmod +x '" + dir + "/stub/'$a; done"
@@ -66,15 +66,20 @@ describe "cs command sweep":
                 step = step + 1
                 val argv = c.replace("P", port.to_text())
                 val _r = process_run("/bin/sh", ["-c", env + " timeout 120 " + cs + " " + argv + " > '" + dir + "/c" + step.to_text() + ".out' 2>&1"])
+        var server_gone = false
+        if ready.2 == 0:
+            val gone = process_run("/bin/sh", ["-c", "p=$(cat '" + dir + "/server.pid'); i=0; while [ $i -lt 30 ]; do kill -0 $p 2>/dev/null || exit 0; i=$((i+1)); sleep 1; done; exit 1"])
+            server_gone = gone.2 == 0
         val loop_out = _slurp(dir + "/loop.out")
         val c1 = _slurp(dir + "/c1.out")
+        val c2 = _slurp(dir + "/c2.out")
         val c3 = _slurp(dir + "/c3.out")
         val c4 = _slurp(dir + "/c4.out")
         val c5 = _slurp(dir + "/c5.out")
         val c6 = _slurp(dir + "/c6.out")
         val c7 = _slurp(dir + "/c7.out")
         val c8 = _slurp(dir + "/c8.out")
-        val _k = process_run("/bin/sh", ["-c", "[ -f '" + dir + "/server.pid' ] && kill $(cat '" + dir + "/server.pid') 2>/dev/null; pgrep -f '" + dir + "/stub/' | xargs -r kill; true"])
+        val _k = process_run("/bin/sh", ["-c", "[ -f '" + dir + "/server.pid' ] && kill $(cat '" + dir + "/server.pid') 2>/dev/null; true"])
         dir_remove_all(dir)
 
         expect(loop_rc).to_equal(0)
@@ -98,9 +103,11 @@ describe "cs command sweep":
         expect(loop_out.contains("closed a2")).to_equal(true)
         expect(ready.2).to_equal(0)
         expect(c1.contains("launched a1")).to_equal(true)
+        expect(c2.contains("launched a2")).to_equal(true)
         expect(c3.contains("broadcast sent to 2/2 agents")).to_equal(true)
         expect(c4.contains("\"a1\", \"claude\"")).to_equal(true)
         expect(c5.contains("\"agent_id\":\"a1\"")).to_equal(true)
         expect(c6.contains("echo:hi")).to_equal(true)
         expect(c7.contains("unknown command /bogus")).to_equal(true)
         expect(c8.contains("quit")).to_equal(true)
+        expect(server_gone).to_equal(true)
