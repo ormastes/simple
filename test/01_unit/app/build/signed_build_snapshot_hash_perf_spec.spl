@@ -1,0 +1,31 @@
+# Prevention for signed_build_snapshot_chunked_hash_no_native_fd_stream_2026-12-11:
+# a multi-MiB snapshot must be hashed natively (not by the pure-Simple chunk
+# loop, >868 s for 4 MiB) and match an external sha256sum reference.
+#
+# @cover src/app/build/signed_build_artifact_snapshot.spl
+use app.build.signed_build_artifact_snapshot.{
+    snapshot_signed_build_artifact_v2, signed_build_snapshot_release_v1}
+use app.io.mod.{cwd, dir_create_all, file_write_bytes, getpid,
+    time_now_unix_micros}
+
+# sha256sum of 8 MiB + 3 bytes of 0x5A with [0]=0, [4194304]=255, [last]=7
+val SNAPSHOT_REF_SHA256: text = "e98f56eefb98ed46b033fc7953c29dc3c62d56b39a8bb5a922a0de152be42494"
+
+describe "signed-build snapshot hash performance":
+    it "hashes an 8 MiB snapshot within 60 s and equals the sha256sum reference":
+        val root = cwd() + "/build/test/signed-build-hash-perf-" +
+            getpid().to_text() + "-" + time_now_unix_micros().to_text()
+        expect(dir_create_all(root)).to_be(true)
+        var bytes: [u8] = [90u8; 8388611]
+        bytes[0] = 0u8
+        bytes[4194304] = 255u8
+        bytes[8388610] = 7u8
+        val source = root + "/downloaded"
+        expect(file_write_bytes(source, bytes)).to_be(true)
+        val started = time_now_unix_micros()
+        val copied = snapshot_signed_build_artifact_v2(source, root, 16777216)
+        val elapsed_us = time_now_unix_micros() - started
+        expect(copied.ready).to_be(true)
+        expect(copied.digest).to_equal(SNAPSHOT_REF_SHA256)
+        expect(elapsed_us < 60000000).to_be(true)
+        expect(signed_build_snapshot_release_v1(copied.handle.unwrap())).to_be(true)

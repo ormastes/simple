@@ -58,12 +58,31 @@ fn _snapshot_chunk_v1(file: RetainedFile, offset: i64,
         count = SIGNED_BUILD_ARTIFACT_MAX_CHUNK_BYTES_V2
     retained_file_read_exact_at(file, offset as u64, count)
 
-fn _snapshot_digest_v1(file: RetainedFile, length: i64) -> Result<text, text>:
+fn _snapshot_digest_v1(file: RetainedFile, root: text,
+        length: i64) -> Result<text, text>:
     @when(os="linux"):
     return _snapshot_digest_descriptor_v1(file)
     @else:
+    @when(os="windows"):
+    return _snapshot_digest_pinned_path_v1(file, root)
+    @else:
     return _snapshot_digest_chunks_v1(file, length)
     @end
+    @end
+
+# Windows: the retained handle denies write and delete sharing (see
+# retained_file.spl), so while it is open nothing can rewrite, rename or replace
+# <root>/artifact. The native whole-file hash of that path therefore reads exactly
+# the admitted bytes. Identity is checked before and after; any change fails
+# closed. Replaces the 1 MiB-capped pure-Simple chunk loop on Windows.
+fn _snapshot_digest_pinned_path_v1(file: RetainedFile,
+        root: text) -> Result<text, text>:
+    if not retained_file_identity_unchanged(file)?: return Err("snapshot-changed")
+    val digest = file_hash_sha256(root + "/" + SIGNED_BUILD_SNAPSHOT_LEAF_V1)
+    if not retained_file_identity_unchanged(file)?: return Err("snapshot-changed")
+    if val hex = digest:
+        return Ok(hex)
+    Err("snapshot-hash-unavailable")
 
 # Linux: /proc/self/fd/<n> resolves to the open file the retained descriptor
 # already pins (the same inode even after a rename or unlink of the path), so
@@ -188,7 +207,7 @@ fn snapshot_signed_build_artifact_v2(source_path: text,
     if copied_size <= 0 or copied_size > max_bytes or copied_size != source_size:
         _snapshot_close_v1(file)
         return _private_snapshot_reject_v2("snapshot-size-invalid", root)
-    val digest_result = _snapshot_digest_v1(file, copied_size)
+    val digest_result = _snapshot_digest_v1(file, root, copied_size)
     if digest_result.is_err():
         _snapshot_close_v1(file)
         return _private_snapshot_reject_v2("snapshot-hash-unavailable", root)
