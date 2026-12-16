@@ -1,6 +1,6 @@
 # SimpleOS server credential zeroization gap
 
-**Status:** FIX IMPLEMENTED, VERIFICATION PENDING — projected from `bug_db.sdn` status `fix-implemented-verification-pending` on 2026-12-11; this record had no Status line.
+- **Status:** CLOSED (fixed — verified on linux-aarch64 2026-12-16)
 ## 2026-09-16 ledger triage
 
 At the 2026-09-16 bug-ledger normalization pass, the body held no resolution
@@ -220,3 +220,5 @@ bin/simple unavailable — phase-snapshot seed binary substituted):**
 
 This is host/seed evidence; the ARM64 QEMU signed-receipt gate above remains
 the closing requirement for the live SimpleOS path.
+
+- **Closure Receipt (2026-12-16, thor):** Verified on thor (linux-aarch64): STAGE2-97F762A credential_zeroization_spec.spl 7/7 PASS and credential_bytes_zeroization_wipe_prevention_spec.spl 2/2 PASS. See `doc/09_report/evidence/p5_app_rel100_20261216/thor_linux_qemu_receipts.sdn` (`close_evidence reproducer=test/01_unit/lib/database/server/credential_zeroization_spec.spl prevention=test/01_unit/lib/database/server/credential_bytes_zeroization_wipe_prevention_spec.spl`).
