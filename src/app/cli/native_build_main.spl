@@ -236,7 +236,8 @@ use compiler.driver.driver_build.unit_action_key_v1.{
     unit_offload_dispatch_plan_new_v1, unit_offload_dispatch_to_sdn_v1,
     unit_offload_receipt_empty_v1, unit_offload_receipt_to_sdn_v1, unit_offload_receipt_parse_sdn_v1,
     unit_prebuilt_archive_name_v1, unit_parse_carbon_packs_sdn_v1, unit_find_pack_for_path_v1,
-    unit_parse_prebuilt_sidecar_v1, unit_pre_dispatch_classify_v1
+    unit_parse_prebuilt_sidecar_v1, unit_pre_dispatch_classify_v1,
+    unit_inventory_closure_keep_v1
 }
 # PhaseSpanTrackerV1.finish() is called with its defaults spelled out: a Rust seed built
 # before doc/08_tracking/bug/seed_imported_method_const_default_rejected_2026-12-07.md
@@ -3337,6 +3338,22 @@ fn native_build_resolve_scope_paths_v1(
     val combined = sha256_text(digest_parts.join("\n"))
     (paths, digests, combined, combined)
 
+# Identities (checkout-relative paths) of the closure this build published,
+# or [] when none is published or it does not open ([] keeps the whole scope;
+# the `[file-worker] unit-dispatch total=` line shows which happened).
+# Inventory sizing only: the request is reauthenticated against the inherited
+# source authority, but its policy digest is NOT checked here (the request's
+# own digest is passed back). Workers check it before they compile anything.
+fn native_build_inventory_closure_identities_v1(selection: [text]) -> [text]:
+    if selection.len() == 0 or (env_get("SIMPLE_PARSE_CLOSURE_REQUEST") ?? "") == "":
+        return []
+    val request = match native_build_closure_request_admit_v1(selection[0], selection[1:]):
+        case Ok(value): value
+        case Err(_): return []
+    match native_entry_closure_request_open_v1(request, request.binding.policy_digest):
+        case Ok(opened): opened.identities
+        case Err(_): []
+
 fn native_build_build_unit_inventory_and_dispatch_v1(
         args: [text],
         source_root: text,
@@ -3363,9 +3380,25 @@ fn native_build_build_unit_inventory_and_dispatch_v1(
     var unit_ids: [text] = []
     var phys_paths: [text] = []
     var rel_paths: [text] = []
+    var scope_rel_paths: [text] = []
     for sp in selected_scope_paths:
-        val norm_sp = unit_action_normalize_path_v1(sp)
-        val rel_sp = native_build_canonical_rel_path_v1(source_root, snapshot_root, norm_sp)
+        scope_rel_paths.push(native_build_canonical_rel_path_v1(
+            source_root, snapshot_root, unit_action_normalize_path_v1(sp)))
+    # Design 3.3: an --entry-closure inventory is the SCV scope filtered by the
+    # closure. Unfiltered, every scope source is read, hashed and line-split
+    # below (7.5 GB coordinator RSS for a 108-file closure, 2026-12-16).
+    var closure_identities: [text] = []
+    if closure_mode == "entry-closure":
+        closure_identities = native_build_inventory_closure_identities_v1(selection)
+    val closure_keep = unit_inventory_closure_keep_v1(scope_rel_paths, closure_identities)
+    var scope_idx: i64 = 0
+    while scope_idx < selected_scope_paths.len():
+        val norm_sp = unit_action_normalize_path_v1(selected_scope_paths[scope_idx])
+        val rel_sp = scope_rel_paths[scope_idx]
+        val in_closure = closure_keep[scope_idx]
+        scope_idx = scope_idx + 1
+        if not in_closure:
+            continue
         if pack_defs.len() > 0 and unit_find_pack_for_path_v1(pack_defs, rel_sp).is_some():
             continue
         val uid = native_build_unit_id_from_path_v1(source_root, snapshot_root, norm_sp)
