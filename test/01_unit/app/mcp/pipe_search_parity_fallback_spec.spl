@@ -1,0 +1,179 @@
+"""
+# MCP Simple Pipe Parity & Pure-Simple Fallback Specification
+
+Verifies:
+1. Pattern-escaping and file-scoped parity between `app.mcp.main_lazy_query_tools`
+   and `app.mcp.nogc_async_mut.main_lazy_query_tools` via `app.mcp.pipe_search_helpers`.
+2. Pure-Simple single-file search (`file != ""`) and missing-`rg` fallback work
+   deterministically without external `rg`.
+"""
+
+# @feature mcp_pipe_parity
+# tag: unit
+
+use std.spec
+use std.io_runtime.{env_get, env_set, file_read}
+use std.nogc_sync_mut.io.dir_ops.{dir_list}
+use app.mcp.pipe_search_helpers.{
+    pipe_escape_ere_literal,
+    pipe_scope_search_dir,
+    pipe_build_search_pattern,
+    pipe_search_argv,
+    pipe_has_binary_on_path,
+    pipe_is_missing_binary_status,
+    pipe_search_source_text,
+    pipe_search_file,
+    pipe_search_dir
+}
+use app.mcp.main_lazy_query_tools.{
+    _simple_pipe_search_text as _app_pipe_search_text,
+    _mcp_escape_ere_literal
+}
+
+describe "pipe_search_helpers pattern and argv parity":
+    it "escapes ERE metacharacters identically across shared and app wrappers":
+        val raw = "weird(a.b)+?[0]" + "{" + "1" + "}" + "|^$\\"
+        val expected = "weird\\(a\\.b\\)\\+\\?\\[0\\]\\" + "{" + "1\\" + "}" + "\\|\\^\\$\\\\"
+        expect(pipe_escape_ere_literal(raw)).to_equal(expected)
+        expect(_mcp_escape_ere_literal(raw)).to_equal(expected)
+
+    it "builds identical kind-escaped patterns for file-scoped and dir-scoped argv":
+        val query = "marker(x)+[0]"
+        val esc = pipe_escape_ere_literal(query)
+        val kinds = ["fn", "function", "class", "struct", "enum", "import", "use", "type"]
+        for k in kinds:
+            val file_args = pipe_search_argv(query, k, "src/", "target.spl")
+            val dir_args = pipe_search_argv(query, k, "src/", "")
+            val expected_pat = pipe_build_search_pattern(query, k)
+            expect(expected_pat.contains(esc)).to_equal(true)
+            expect(file_args.join("\n")).to_equal(["-n", "--", expected_pat, "target.spl"].join("\n"))
+            expect(dir_args.join("\n")).to_equal(["-n", "--glob", "*.spl", "--", expected_pat, "src/"].join("\n"))
+
+    it "wires both app.mcp and nogc_async_mut query tools to the shared parity helpers":
+        val app_src = file_read("src/app/mcp/main_lazy_query_tools.spl")
+        val nogc_src = file_read("src/app/mcp/nogc_async_mut/main_lazy_query_tools.spl")
+        expect(app_src).to_contain("pipe_search_helpers.{")
+        expect(app_src).to_contain("pipe_search_file(file, query, kind)")
+        expect(app_src).to_contain("pipe_search_dir(search_dir, query, kind)")
+        expect(app_src).to_contain("pipe_search_argv(")
+        expect(nogc_src).to_contain("pipe_search_helpers.{")
+        expect(nogc_src).to_contain("pipe_search_file(file, query, kind)")
+        expect(nogc_src).to_contain("pipe_search_dir(search_dir, query, kind)")
+        expect(nogc_src).to_contain("fn _simple_pipe_search_argv(query: text, kind: text, search_dir: text, file: text) -> [text]:\n    pipe_search_argv(query, kind, search_dir, file)")
+
+    it "leaves kind-less queries unescaped as user-authored patterns":
+        val raw = "^fn foo.*bar$"
+        expect(pipe_build_search_pattern(raw, "")).to_equal(raw)
+        expect(pipe_search_argv(raw, "", "src/", "a.spl").join("\n")).to_equal(["-n", "--", raw, "a.spl"].join("\n"))
+
+    it "maps scopes consistently":
+        expect(pipe_scope_search_dir("")).to_equal("src/")
+        expect(pipe_scope_search_dir("test")).to_equal("test/")
+        expect(pipe_scope_search_dir("all")).to_equal(".")
+        expect(pipe_scope_search_dir("lib")).to_equal("src/lib/")
+        expect(pipe_scope_search_dir("compiler")).to_equal("src/compiler/")
+        expect(pipe_scope_search_dir("app")).to_equal("src/app/")
+
+describe "pure-Simple single-file search and parity":
+    it "enforces kind anchoring and literal escaping across CRLF lines":
+        val content = (
+            "use std.mod.a+b\r\n" +
+            "# plain mod.a+b comment\r\n" +
+            "fn weird_marker(x: i64) -> i64:\r\n" +
+            "    val weird_marker(x = 1\r\n" +
+            "    x\r\n" +
+            "fn weird_marker(y: i64) -> i64:\r\n" +
+            "    y\r\n" +
+            "  class Widget[T]:\r\n" +
+            "struct Point2D:\r\n" +
+            "enum Color:\r\n" +
+            "alias AliasName = text\r\n"
+        )
+
+        val fn_out = pipe_search_source_text(content, "weird_marker(x", "fn")
+        expect(fn_out).to_equal("3:fn weird_marker(x: i64) -> i64:\n")
+        expect(fn_out.contains("weird_marker(y")).to_equal(false)
+        expect(fn_out.contains("val weird_marker")).to_equal(false)
+
+        val imp_out = pipe_search_source_text(content, "mod.a+b", "import")
+        expect(imp_out).to_equal("1:use std.mod.a+b\n")
+        expect(pipe_search_source_text(content, "mod.ab", "import")).to_equal("")
+
+        expect(pipe_search_source_text(content, "Widget[T]", "class")).to_equal("8:  class Widget[T]:\n")
+        expect(pipe_search_source_text(content, "Point2D", "struct")).to_equal("9:struct Point2D:\n")
+        expect(pipe_search_source_text(content, "Color", "enum")).to_equal("10:enum Color:\n")
+        expect(pipe_search_source_text(content, "AliasName", "type")).to_equal("11:alias AliasName = text\n")
+        expect(pipe_search_source_text(content, "weird_marker", "type")).to_equal("")
+
+        # Kind-less regex patterns match in pure Simple; malformed regex returns ""
+        expect(pipe_search_source_text(content, "^fn weird_marker\\(y", "")).to_equal("6:fn weird_marker(y: i64) -> i64:\n")
+        expect(pipe_search_source_text(content, "(", "")).to_equal("")
+
+    it "searches explicit target file in _simple_pipe_search_text without rg on PATH":
+        val target = "src/app/mcp/pipe_search_helpers.spl"
+        val prior_path = env_get("PATH")
+        val _set = env_set("PATH", "build/nonexistent_empty_bin_dir")
+
+        val app_fn = _app_pipe_search_text("_pipe_skip_leading_spaces(line", "fn", "", target)
+        val helper_fn = pipe_search_file(target, "_pipe_skip_leading_spaces(line", "fn")
+        expect(app_fn).to_contain("fn _pipe_skip_leading_spaces(line: text) -> text:")
+        expect(helper_fn).to_equal(app_fn)
+
+        # Negative: escaped `(line` does not match call sites `_pipe_skip_leading_spaces(line)`
+        expect(app_fn.contains("_pipe_skip_leading_spaces(line).starts_with")).to_equal(false)
+
+        val app_imp = _app_pipe_search_text("std.io_runtime", "import", "", target)
+        expect(app_imp).to_contain("use std.io_runtime.")
+        expect(_app_pipe_search_text("std.io_runtime_nonexistent", "import", "", target)).to_equal("")
+
+        val _restore = env_set("PATH", prior_path)
+
+    it "returns empty for missing files, directories, and multiline payloads and caps at 51 lines":
+        var lines: [text] = []
+        var i: i64 = 0
+        while i < 65:
+            lines.push("fn item_" + str(i) + "():")
+            i = i + 1
+        val bounded = pipe_search_source_text(lines.join("\n") + "\n", "item_", "fn")
+        expect(bounded).to_contain("1:fn item_0():")
+        expect(bounded).to_contain("51:fn item_50():")
+        expect(bounded.contains("52:fn item_51():")).to_equal(false)
+
+        expect(pipe_search_file("src/app/mcp/nonexistent_pipe_file.spl", "item_", "")).to_equal("")
+        expect(pipe_search_file("src/app/mcp", "item_", "")).to_equal("")
+        expect(pipe_search_file("src/app/mcp/pipe_search_helpers.spl", "pipe_escape\nere_literal", "")).to_equal("")
+
+describe "missing rg fallback status and pure-Simple directory scan":
+    it "distinguishes missing binary from normal no-match, regex error, and timeout":
+        expect(pipe_is_missing_binary_status("-1", "command not found: rg")).to_equal("true")
+        expect(pipe_is_missing_binary_status("127", "")).to_equal("true")
+        expect(pipe_is_missing_binary_status("0", "")).to_equal("false")
+        expect(pipe_is_missing_binary_status("1", "")).to_equal("false")
+        expect(pipe_is_missing_binary_status("2", "regex parse error")).to_equal("false")
+        expect(pipe_is_missing_binary_status("-1", "Process timed out")).to_equal("false")
+        expect(pipe_is_missing_binary_status("-1", "[TIMEOUT: Process killed after 15000ms]")).to_equal("false")
+
+    it "falls back gracefully when rg is absent for directory search and handles single-file path":
+        val single = pipe_search_dir("src/app/mcp/pipe_search_helpers.spl", "_pipe_skip_leading_spaces(line", "fn")
+        expect(single).to_contain("fn _pipe_skip_leading_spaces(line: text) -> text:")
+        val prior_path = env_get("PATH")
+        val _set = env_set("PATH", "build/nonexistent_empty_bin_dir")
+        val has_rg = pipe_has_binary_on_path("rg")
+        val missing_rg_file = _app_pipe_search_text("_pipe_skip_leading_spaces(line", "fn", "app", "src/app/mcp/pipe_search_helpers.spl")
+        val missing_rg_dir = _app_pipe_search_text("_pipe_skip_leading_spaces(line", "fn", "app", "")
+        val _restore = env_set("PATH", prior_path)
+        expect(has_rg).to_equal("false")
+        expect(missing_rg_file).to_contain("fn _pipe_skip_leading_spaces(line: text) -> text:")
+        expect(missing_rg_dir.contains("command not found")).to_equal(false)
+        expect(missing_rg_dir.contains("Process timed out")).to_equal(false)
+        val listed_mcp = dir_list("src/app/mcp")
+        val dir_direct = pipe_search_dir("src/app/mcp", "_pipe_skip_leading_spaces(line", "fn")
+        if listed_mcp.len() > 0:
+            expect(dir_direct).to_contain("pipe_search_helpers.spl:")
+            expect(dir_direct).to_contain("fn _pipe_skip_leading_spaces(line: text) -> text:")
+            expect(missing_rg_dir).to_contain("pipe_search_helpers.spl:")
+            expect(missing_rg_dir).to_contain("fn _pipe_skip_leading_spaces(line: text) -> text:")
+        else:
+            expect(dir_direct).to_equal("")
+            expect(missing_rg_dir).to_equal("")
+        expect(pipe_search_dir("src/app/mcp/nonexistent_pipe_dir", "fallback_probe", "")).to_equal("")
