@@ -709,3 +709,34 @@ describe "elf_boot_link - output content follows layout offsets, not section ind
         expect(sec_size(rev, ".all")).to_equal(sec_vma(split, ".text") - 0x400000 + sec_size(split, ".text"))
         expect(bytes_at(rev, sec_file_off(rev, ".all"), dsize)).to_equal(bytes_at(split, sec_file_off(split, ".data"), dsize))
 
+
+# lld-verified (ld.lld 23.1.0 -m aarch64elf --no-relax -T, start_a64.o + lib_a64.o):
+# DEFINED(...) ? a : b pads are evaluated at link time. A PROVIDE answers DEFINED
+# only when something references it; an object definition always does.
+val DEFINED_PAD_SCRIPT: text = """ENTRY(_start)
+SECTIONS {
+    . = 0x400000;
+    .text : { *(.text*) }
+    .rodata : { *(.rodata*) }
+    .data : { *(.data*) }
+    .bss (NOLOAD) : { *(.bss*) }
+    .pad (NOLOAD) : ALIGN(16) { PROVIDE(_np = .); . += DEFINED(_np) ? 0x100 : 0; _np_end = .; . += DEFINED(add_val) ? 0x40 : 8; _obj_end = .; }
+    /DISCARD/ : { *(.comment) }
+}
+"""
+
+describe "elf_boot_link - DEFINED conditional pads (lld 23 parity)":
+    it "reserves the PROVIDE pad only when the provided symbol is referenced":
+        val script = DEFINED_PAD_SCRIPT.replace("    /DISCARD/", "    _ref = _np;\n    /DISCARD/")
+        val im = elf_boot_link_image(objs(), plan_of(script), RelocArch.AArch64).unwrap()
+        expect(sym(im, "_np")).to_equal(0x400070)
+        expect(sym(im, "_np_end")).to_equal(0x400170)
+        expect(sym(im, "_obj_end")).to_equal(0x4001b0)
+        expect(sec_size(im, ".pad")).to_equal(0x140)
+
+    it "skips the PROVIDE pad when nothing references it and still sees object definitions":
+        val im = elf_boot_link_image(objs(), plan_of(DEFINED_PAD_SCRIPT), RelocArch.AArch64).unwrap()
+        expect(has_sym(im, "_np")).to_equal(false)
+        expect(sym(im, "_np_end")).to_equal(0x400070)
+        expect(sym(im, "_obj_end")).to_equal(0x4000b0)
+        expect(sec_size(im, ".pad")).to_equal(0x40)

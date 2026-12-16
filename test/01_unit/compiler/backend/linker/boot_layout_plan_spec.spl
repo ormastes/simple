@@ -41,6 +41,25 @@ describe "boot_layout - expression evaluator":
     it "unknown symbol is an error":
         expect(boot_eval("nosuch + 1", boot_eval_ctx(0)).is_err()).to_equal(true)
 
+    it "DEFINED answers from assigned symbols and linker-bound object definitions":
+        val none = boot_eval_ctx(0)
+        expect(boot_eval("DEFINED(_n) ? 256 : 0", none).unwrap()).to_equal(0)
+        expect(boot_eval("DEFINED(_n) ? 256 : 0", boot_eval_bind(none, "_n", 0x80)).unwrap()).to_equal(256)
+        expect(boot_eval("DEFINED(_n) ? 256 : 0", boot_eval_bind(none, "DEFINED(_n)", 1)).unwrap()).to_equal(256)
+        expect(boot_eval("DEFINED(1)", none).is_err()).to_equal(true)
+
+    it "a conditional evaluates only the selected branch and nests to the right":
+        val none = boot_eval_ctx(0)
+        expect(boot_eval("DEFINED(_n) ? _n : 7", none).unwrap()).to_equal(7)
+        expect(boot_eval("1 ? 5 : nosuch", none).unwrap()).to_equal(5)
+        expect(boot_eval("0 ? 1 : 0 ? 2 : 3", none).unwrap()).to_equal(3)
+        expect(boot_eval("1 ? 0 ? 1 : 2 : 3", none).unwrap()).to_equal(2)
+        expect(boot_eval("(1 ? 4 : 5) + 1", none).unwrap()).to_equal(5)
+        expect(boot_eval("MAX(0 ? 1 : 9, 3)", none).unwrap()).to_equal(9)
+        expect(boot_eval("1 ? 2", none).is_err()).to_equal(true)
+        expect(boot_eval("0 ? 2", none).is_err()).to_equal(true)
+        expect(boot_eval("1 ? 2 :", none).is_err()).to_equal(true)
+
 describe "boot_layout - x86_64 higher-half plan":
     it "entry and three PT_LOAD segments with R-X / R-- / RW- flags":
         val plan = _plan("x86_64")
@@ -150,6 +169,16 @@ describe "boot_layout - PROVIDE and fail-closed validation":
         for arch in ["x86_64", "arm64", "riscv64", "riscv32", "arm32", "x86_32"]:
             val r = boot_layout_from_text(file_read("src/os/kernel/arch/{arch}/linker.ld"))
             expect(r.is_ok()).to_equal(true)
+
+    it "keeps a DEFINED pad for link time instead of folding it (riscv32 .nandram)":
+        val plan = boot_layout_from_text(file_read("src/os/kernel/arch/riscv32/linker.ld")).unwrap()
+        val sec = boot_layout_find_section(plan, ".nandram").unwrap()
+        expect(sec.pad_bytes).to_equal(0)
+        var deferred = 0
+        for op in sec.body:
+            if op.expr == "DEFINED(_nandram_start) ? 256 : 0":
+                deferred = deferred + 1
+        expect(deferred).to_equal(1)
 
     it "rejects an undeclared :phdr":
         val r = boot_layout_from_text("ENTRY(_start) PHDRS { text PT_LOAD FLAGS(5); } SECTIONS { .text : { *(.text) } :code }")
