@@ -5,7 +5,7 @@
 - **Component:** Rust seed interpreter, plain-method receiver publish
   (`src/compiler_rust/compiler/src/interpreter_call/core/function_exec.rs`,
   `receiver_scalars` :1763, `restore_receiver_scalars` :1797)
-- **Status:** verification_pending (fixed in source on `work/seed-fixes-wave2-20261215`; limits below)
+- **Status:** CLOSED (fixed; verified on deployed canonical seed `380c1296513` — `seed_me_writeback_followups_spec` 39/39, `jit_me_writeback_followups_spec` 39/39; residual limits tracked separately)
 - **Related:** `seed_plain_fn_receiver_hop_propagates_to_caller_2026-12-15` (in-place writes, fixed)
 
 ## Reproduction (seed interpreter vs seed JIT)

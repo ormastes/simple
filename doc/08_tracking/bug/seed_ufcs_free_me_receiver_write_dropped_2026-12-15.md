@@ -3,7 +3,7 @@
 - **Severity:** P3
 - **Found:** 2026-12-15, review of `work/seed-toplevel-me-20261215`
 - **Component:** Rust seed interpreter method dispatch (`src/compiler_rust/compiler/src/interpreter_method/`)
-- **Status:** verification_pending: fixed in source on `work/seed-me-followups-20261215`; inert until the seed is redeployed
+- **Status:** CLOSED (fixed; verified on deployed canonical seed `380c1296513` — `seed_me_writeback_followups_spec` 39/39, `jit_me_writeback_followups_spec` 39/39)
 
 ## Reproduction (under `use std.spec`)
 
