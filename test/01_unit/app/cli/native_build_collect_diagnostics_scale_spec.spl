@@ -1,0 +1,54 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-UNIT
+## Reproducer for native_build_collect_diagnostics_quadratic_hang_2026-11-13.
+##
+## A Stage-3 native-build hung 7 h+ in native_build_collect_diagnostics over a
+## 121 MiB truncated stderr: the line scan was index_of("\n", offset) and every
+## call re-walked the prefix, so the pass was O(n^2) in the stream size. This
+## runs the REAL function on an 8x larger stream (sized for the seed
+## interpreter lane, ~8 KB/s there) and requires the cost to grow
+## linearly (an O(n^2) scan would grow ~64x; the bound is 24x), and that every
+## diagnostic line is kept in order.
+
+use std.spec.{describe, it, expect}
+use app.cli.native_build_main.{native_build_collect_diagnostics}
+
+extern fn rt_time_now_unix_micros() -> i64
+
+fn diag_stream(lines: i64) -> text:
+    var parts: [text] = []
+    var i = 0
+    while i < lines:
+        if i % 1000 == 7:
+            parts.push("error: diag {i}")
+        else:
+            parts.push("[BOOTSTRAP-PHASE] module=src/compiler/x/y.spl phase=hir step={i} ok")
+        i = i + 1
+    parts.join("\n")
+
+fn best_collect_us(stream: text) -> i64:
+    var best = -1
+    var round = 0
+    while round < 2:
+        val t0 = rt_time_now_unix_micros()
+        val kept = native_build_collect_diagnostics(stream)
+        val dt = rt_time_now_unix_micros() - t0
+        if kept.len() < 0: return -1
+        if best < 0 or dt < best: best = dt
+        round = round + 1
+    best
+
+describe "native_build_collect_diagnostics on a large stream":
+    it "keeps every diagnostic line of a 2000-line stream, in order":
+        val kept = native_build_collect_diagnostics(diag_stream(2000))
+        expect(kept.len()).to_equal(2)
+        expect(kept[0]).to_equal("error: diag 7")
+        expect(kept[1]).to_equal("error: diag 1007")
+
+    it "grows linearly with the stream size, not quadratically":
+        val small = best_collect_us(diag_stream(250))
+        val large = best_collect_us(diag_stream(2000))
+        # Guard the ratio against a sub-millisecond base on a fast lane.
+        print("collect_us small(250 lines)={small} large(2000 lines)={large}")
+        val base = if small < 1000: 1000 else: small
+        expect(large < base * 24).to_equal(true)

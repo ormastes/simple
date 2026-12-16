@@ -1,0 +1,59 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-UNIT
+## Prevention for native_build_collect_diagnostics_quadratic_hang_2026-11-13.
+##
+## Root cause of that 7 h hang: text.index_of(needle, start) converted `start`
+## through code-point space on every call (rt_text_find -> text_cp_to_byte),
+## so one call cost O(start) and any line scan over a big stream went O(n^2).
+## `start` is a BYTE offset now (owner decision 2026-11-13); a search that
+## starts near the end of a large text must cost the same as one near the
+## start, on ASCII and on non-ASCII text alike.
+
+use std.spec.{describe, it, expect}
+
+extern fn rt_time_now_unix_micros() -> i64
+
+fn big_text(lines: i64, tag: text) -> text:
+    var parts: [text] = []
+    var i = 0
+    while i < lines:
+        parts.push("[BOOTSTRAP-PHASE] t{tag} module=src/compiler/x/y.spl step={i}")
+        i = i + 1
+    parts.join("\n")
+
+fn probe_us(s: text, start: i64, calls: i64) -> i64:
+    var best = -1
+    var round = 0
+    while round < 3:
+        val t0 = rt_time_now_unix_micros()
+        var hits = 0
+        var k = 0
+        while k < calls:
+            if s.index_of("\n", start) >= start: hits = hits + 1
+            k = k + 1
+        val dt = rt_time_now_unix_micros() - t0
+        if hits != calls: return -1
+        if best < 0 or dt < best: best = dt
+        round = round + 1
+    best
+
+fn far_over_near(s: text) -> i64:
+    val near = probe_us(s, 64, 2000)
+    val far = probe_us(s, s.byte_len() - 200, 2000)
+    if near < 0 or far < 0: return 1000000
+    val base = if near < 500: 500 else: near
+    far * 10 / base
+
+describe "text.index_of byte start offset":
+    it "returns the byte offset of the next hit at or after start":
+        val s = "ab\ncdé\nef"
+        expect(s.index_of("\n", 0)).to_equal(2)
+        expect(s.index_of("\n", 3)).to_equal(7)
+        expect(s.index_of("\n", 8)).to_equal(-1)
+
+    it "costs the same near the end of an 8 MiB ASCII text as near its start":
+        # ratio x10; O(start) prefix conversion would make this ~10^5
+        expect(far_over_near(big_text(120000, "e")) < 40).to_equal(true)
+
+    it "costs the same near the end of an 8 MiB non-ASCII text as near its start":
+        expect(far_over_near(big_text(120000, "é")) < 40).to_equal(true)
