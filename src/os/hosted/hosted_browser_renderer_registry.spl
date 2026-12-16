@@ -21,6 +21,7 @@ use os.compositor.simple_web_window_renderer.{
     simple_web_external_content_frame,
     simple_web_external_content_frame_with_theme_receipt
 }
+use os.hosted.hosted_browser_frame_switch.{hosted_browser_frame_switch_decide}
 use os.hosted.hosted_browser_renderer_process.{
     HOSTED_BROWSER_SITE_SWAP_REQUIRED,
     HostedBrowserRendererProcess,
@@ -146,6 +147,7 @@ class HostedBrowserRendererEntry:
     published_cpu_composited_sha256: text
     published_solid_material_count: i32
     published_solid_material_sha256: text
+    frame_switch_reuse_count: i64
     pending_frame: WmContentFrame
     failure_reason: text
     failure_published: bool
@@ -190,6 +192,7 @@ class HostedBrowserRendererEntry:
             published_cpu_composited_sha256: "",
             published_solid_material_count: 0,
             published_solid_material_sha256: "",
+            frame_switch_reuse_count: 0,
             pending_frame: _empty_registry_frame(),
             failure_reason: "",
             failure_published: false,
@@ -640,6 +643,18 @@ pub class HostedBrowserRendererRegistry:
                 entry.pending_frame = frame
                 self.entries[index] = entry
                 return "frame"
+        # Scalar receipt first: an exact producer-generation/revision hit
+        # republishes nothing and never touches the pixel renderer.
+        val retained = hosted_browser_frame_switch_decide(
+            raster, result.composition, result.image_resources,
+            result.producer_generation, result.composition_revision,
+            hosted_browser_renderer_frame_pending(entry.pending_frame)
+        )
+        if retained.reused:
+            entry.raster = raster
+            entry.frame_switch_reuse_count = entry.frame_switch_reuse_count + 1
+            self.entries[index] = entry
+            return retained.publication_status
         val rendered = if result.damage_receipt.mode == DAMAGE_PLAN_NONE:
             raster.render_draw_ir_composition_resources_revision(
                 result.composition, result.image_resources,
