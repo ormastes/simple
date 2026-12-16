@@ -3,7 +3,7 @@
 - **Filed-on:** 2026-12-01
 - **Area:** runtime / seed JIT (`simple run`), seed `f43f68c218e`
 - **Priority:** P2 (performance)
-- **Status:** wait-verify (fix implemented in `src/compiler_rust/runtime`, pending seed rebuild)
+- **Status:** CLOSED (2026-12-16, VP Wave B) — Verified on deployed canonical seed `380c1296513a66266a61d2ea6f57e28aea4a4a12`
 
 ## Symptom
 
@@ -90,4 +90,13 @@ fn main():
   - `cargo test -p simple-compiler --test jit_dict_comprehension_and_leaf_match_elision`: 4/4 PASS (includes `non_ascii_text_len_in_jit_returns_exact_cached_codepoint_count`).
   - `test/01_unit/runtime/non_ascii_text_len_cache_repro_spec.spl`: 1/1 PASS (`--mode=interpreter`).
   - `test/01_unit/runtime/non_ascii_text_len_cache_prevention_spec.spl`: 2/2 PASS (`--mode=interpreter`).
-- **Pending:** Rebuild `bin/local/simple` from `src/compiler_rust` and re-benchmark non-ASCII `.len()` under strict JIT.
+- **Pending (2026-12-08, resolved 2026-12-16 below):** Rebuild `bin/local/simple` from `src/compiler_rust` and re-benchmark non-ASCII `.len()` under strict JIT.
+
+## Verification (2026-12-16, VP Wave B)
+
+- Verified on deployed canonical seed `380c1296513a66266a61d2ea6f57e28aea4a4a12` (`linux-aarch64-seed-deployed`):
+  - `test/01_unit/runtime/non_ascii_text_len_cache_repro_spec.spl` (`--mode=interpreter`): `1/1` PASS (`RC=0`)
+  - `test/01_unit/runtime/non_ascii_text_len_cache_prevention_spec.spl` (`--mode=interpreter`): `2/2` PASS (`RC=0`)
+  - Strict JIT benchmark (`SIMPLE_EXECUTION_MODE=jit SIMPLE_JIT_STRICT=1`): `ascii=12ns`, `bmp=12ns`, `astral=12ns` at both `1024` and `16384` chars (`RC=0`)
+  - `cargo test -p simple-runtime --lib text_len_slice_codepoint_tests`: `7/7` PASS
+  - `cargo test -p simple-compiler --test jit_dict_comprehension_and_leaf_match_elision`: `4/4` PASS

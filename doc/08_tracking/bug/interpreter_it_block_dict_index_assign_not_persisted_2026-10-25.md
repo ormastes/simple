@@ -1,6 +1,6 @@
 # Interpreter: `dict[key] = v` inside an `it` block does not persist into a module-level `Dict`
 
-**Status:** WAIT-VERIFY (2026-12-08) — Rust seed fix landed in `node_exec.rs` / `place.rs` (`cargo test` 30/30 + 16/16 PASS); waiting on Rust seed rebuild to pass on deployed interpreter
+**Status:** CLOSED (2026-12-16, VP Wave B) — Verified on deployed canonical seed `380c1296513a66266a61d2ea6f57e28aea4a4a12` (`it_block_dict_index_assign_persists_spec.spl` 3/3 PASS, `global_dataset_spec.spl` 10/10 PASS, `cargo test` 31/31 + 16/16 PASS)
 **Filed:** 2026-10-25 (found while landing BSM P5, PR #4804)
 **Severity:** P3 — silent wrong result in test code; a helper-function workaround exists.
 **Binary:** deployed `bin/simple` = Rust seed (seed WARNING banner), Windows 11.
@@ -113,3 +113,11 @@ Workaround (`_set_rc` helper) remains in `global_dataset_spec.spl`.
   - `SIMPLE_LIB=/home/yoon/dev/simple-wt-goal-bugs-5/src SIMPLE_BIN=/home/yoon/dev/simple/bin/local/simple timeout 50 /home/yoon/dev/simple/bin/local/simple test test/01_unit/interpreter/it_block_dict_index_assign_persists_spec.spl --mode=interpreter` -> `Outcome=ERROR executed=3 passed=0 failed=3` (expected against pre-rebuild `bin/local/simple`).
   - `test/01_unit/lib/mem/global_dataset_spec.spl --mode=interpreter` -> `10 total, 10 passed, 0 failed`.
 - Status moved to `wait-verify` until the Rust seed binary is rebuilt and `it_block_dict_index_assign_persists_spec.spl` passes on the deployed interpreter.
+
+## Verification (2026-12-16, VP Wave B)
+
+- Verified on deployed canonical seed `380c1296513a66266a61d2ea6f57e28aea4a4a12` (`linux-aarch64-seed-deployed`):
+  - `test/01_unit/interpreter/it_block_dict_index_assign_persists_spec.spl` (`--mode=interpreter`): `3/3` PASS (`RC=0`)
+  - `test/01_unit/lib/mem/global_dataset_spec.spl` (`--mode=interpreter`): `10/10` PASS (`RC=0`)
+  - `cargo test -p simple-compiler --lib interpreter::node_exec::`: `31/31` PASS
+  - `cargo test -p simple-compiler --lib interpreter::place::`: `16/16` PASS

@@ -3,14 +3,15 @@
 # 1=measured regression, 2=UNTESTABLE (no verified self-hosted toolchain).
 set -eu
 
-ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)"
-cd "$ROOT_DIR"
+_nib_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
+ROOT_DIR="${ROOT_DIR:-$_nib_root}"
+cd "$ROOT_DIR" || { echo "ERROR — nothing was checked: cannot cd to $ROOT_DIR"; exit 2; }
 
-. "$ROOT_DIR/scripts/check/lib/require-self-hosted.shs"
+. "$_nib_root/scripts/check/lib/require-self-hosted.shs"
 
 SIMPLE_TARGET="${SIMPLE_BIN:-bin/simple}"
 WORK_DIR="${WORK_DIR:-/tmp/check-native-imported-bool-return.$$}"
-FIXTURE_ROOT="test/fixtures/native_imported_bool_return"
+FIXTURE_ROOT="${FIXTURE_ROOT:-test/fixtures/native_imported_bool_return}"
 FIXTURE_ENTRY="$FIXTURE_ROOT/main.spl"
 
 require_self_hosted "$SIMPLE_TARGET" "native imported-bool compiler"
@@ -18,6 +19,7 @@ require_tool llvm-as "SIMPLE_LLVM_BITCODE_DEBUG verifier"
 require_tool opt "SIMPLE_LLVM_BITCODE_DEBUG verifier"
 require_tool llc "LLVM native build"
 require_tool timeout "bounded native probe"
+[ -r "$FIXTURE_ENTRY" ] || check_untestable "missing fixture entry: $FIXTURE_ENTRY"
 
 mkdir -p "$WORK_DIR" || check_untestable "cannot create probe directory $WORK_DIR"
 trap 'rm -rf "$WORK_DIR"' EXIT HUP INT TERM
@@ -33,10 +35,14 @@ if ! env -u SIMPLE_RUNTIME_PATH SIMPLE_BOOTSTRAP=1 \
     check_fail "native-build failed; log=$build_log"
 fi
 
+[ -x "$candidate" ] && [ -s "$candidate" ] || check_fail "native-build produced missing or empty executable: $candidate"
+
 ir_path="$(sed -n 's/^\[llvm-bitcode-debug\] ir //p' "$build_log" | tail -1)"
-if [ -z "$ir_path" ] || [ ! -f "$ir_path" ]; then
-    check_untestable "native build did not retain the verified LLVM IR path"
+if [ -z "$ir_path" ] || [ ! -s "$ir_path" ]; then
+    check_untestable "native build did not retain a non-empty verified LLVM IR path"
 fi
+
+checked=0
 
 # The call must have a destination. A bare `call i1 @...` would discard x0;
 # an assigned i1 SSA result is the backend proof before runtime execution.
@@ -46,12 +52,15 @@ fi
 if grep -Eq 'zext[[:space:]]+i1[[:space:]].*[[:space:]]+to[[:space:]]+void' "$ir_path"; then
     check_fail "emitted IR contains invalid zext i1 to void; ir=$ir_path"
 fi
+checked=$((checked + 1))
 
 if ! timeout 20 "$candidate" >"$WORK_DIR/run.log" 2>&1; then
     check_fail "linked candidate failed; log=$WORK_DIR/run.log"
 fi
+[ -s "$WORK_DIR/run.log" ] || check_fail "linked candidate produced empty output"
 if ! grep -Fq 'IMPORTED BOOL RETURN: PASS' "$WORK_DIR/run.log"; then
     check_fail "candidate did not consume the imported bool result; log=$WORK_DIR/run.log"
 fi
+checked=$((checked + 1))
 
-echo "STATUS: PASS native-imported-bool-return call-result=i1-ssa runtime=pass"
+echo "PASS — $checked native imported-bool check(s) passed: IR assigned i1-ssa result and runtime output verified"

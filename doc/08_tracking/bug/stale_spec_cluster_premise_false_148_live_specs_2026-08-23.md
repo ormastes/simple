@@ -214,3 +214,21 @@ The cluster as a whole stays open.
 ## 2026-12-08 — ARM64 Linux P3 audit (a3-6)
 
 - Verified on ARM64 Linux (`--mode=interpreter`): `treesitter_visibility_spec.spl` `4/4 PASS`, `wasm_mir_to_wat_spec.spl` `48/48 PASS`, `aggregate_return_backend_spec.spl` `1/1 PASS`; `bootstrap_mir_to_llvm_owner_mutation_source_spec.spl` `12/21` (9 fail, source-text drift); `cuda_source_global_pointer_abi_spec.spl` and `flat_imported_method_resolution_spec.spl` timed out at 50s (`rc=124`). Cluster remains `open` (148-row table absent, named residuals unresolved).
+
+## 2026-12-16 — release/1.0.0 Residuals & Prevention (Lane G)
+
+Verified on Windows Stage-4 `simple.exe` (`Simple v1.0.0-rc.1`, SHA-256 `3cc67ee38ab1fdf46576b671f47ae6fa429f18d30dd8dc2dacc66ff4490b183f`) against `origin/release/1.0.0` (`3353ff64b3f4`, including `9ac303ece34c`), implementation commit `2598d5ca2662ff414a15f4ebbc54ae04e5277f62` (9 files):
+
+**Fixed & Verified (`--interpret`):**
+- `test/01_unit/compiler/driver/bootstrap_mir_to_llvm_owner_mutation_source_spec.spl`: repaired `MirTerminator.CallTerminator` 7-slot shape (`unwind_payload_dest`, `unwind_type_tag_dest`), replaced `extern fn rt_file_read_text` with `std.io_runtime.{file_read}`, and fixed `MirBlock.bootstrap_ret_*` (`src/compiler/50.mir/mir_instruction_graph.spl`) to use `value.?` / `not value.?` for `MirTerminator.Ret(nil)`. Result: **21/21 ok (0 failed)**; RED/GREEN mutation on `bootstrap_ret_kind` confirmed `20/21` (`Expected 0, got 3`) -> restored **21/21 ok**.
+- `TreeSitter` doc-comment recovery (`src/compiler/10.frontend/treesitter/outline_lexer.spl`, `outline.spl`, `outline_types.spl`, `outline_decls.spl`, `outline_members.spl`): added `collect_core_doc_comments_between` and `treesitter_collect_core_doc_comments` to recover `##` lines skipped by `CoreLexer`, `outline_doc_present` for `has_doc_comment`, and `skip_block()` doc-comment clearing. Added unit spec `test/01_unit/compiler/parser/treesitter_doc_comment_capture_spec.spl`: **2/2 ok (0 failed)**; RED/GREEN mutation confirmed `0/2` -> restored **2/2 ok**.
+- Prevention spec `test/01_unit/compiler/stale_cluster_symbol_presence_prevention_spec.spl`: verifies live symbol-presence and surface-drift classification over `src/` (`lower_module`, `TreeSitter`, `parse_outline`, `MirLowering`, `MirToLlvm`, `MirToWat`, `CudaBackend`, `ptx_mir_kind_to_primitive`, `resolve_methods` vs absent `resolve_flat_methods`). Result: **5/5 ok (0 failed)**; RED/GREEN mutation confirmed `4/5` -> restored **5/5 ok**.
+
+**Honest Remaining Blockers (cluster kept `open`):**
+- Original 148-row `B-spec-api-drift` / `B-spec-source-text-drift` artifact remains absent from the repository.
+- `test/01_unit/compiler/parser/treesitter_visibility_spec.spl` and `test/03_system/feature/usage/treesitter_error_recovery_spec.spl`: left untouched at `origin/release/1.0.0` (preserving `# @tag:in-development` neutralization; `only-compiled` is a dead tag per `scripts/check/check-bdd-tagged-block-drop.shs`). Prebuilt Stage-4 `--interpret` fails on `CoreLexer.char_slice` self-writeback (`struct field assignment through self is not written back to the caller`).
+- `test/01_unit/compiler/semantics/flat_imported_method_resolution_spec.spl`: fails in HIR lowering (`unresolved name: resolve_flat_methods` — 0 occurrences in `src/`; `HirExprKind.MethodCall` arity mismatch 5 vs 4; `unresolved type: Module`). Left untouched as unimplemented feature.
+- Remaining cluster specs failing at runtime under prebuilt Stage-4 `v1.0.0-rc.1` `--interpret`:
+  - `test/01_unit/compiler/70.backend/aggregate_return_backend_spec.spl`: `unresolved method call: empty (receiver kind function)` at `src/compiler/20.hir/hir_lowering/types.spl:847:33`.
+  - `test/01_unit/compiler/backend/wasm_mir_to_wat_spec.spl`: `unresolved method call: translate_instruction (receiver kind object)` at line 83:5.
+  - `test/01_unit/compiler/backend/cuda_source_global_pointer_abi_spec.spl`: `597/597` parse+HIR PASS, runtime error `invalid operands for >=`.

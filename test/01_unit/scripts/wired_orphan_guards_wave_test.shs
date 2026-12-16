@@ -1,0 +1,208 @@
+#!/bin/sh
+# Hermetic PASS (rc=0), sabotage FAIL (rc=1), and missing/unreadable ERROR (rc=2)
+# contract suite for the 14 orphan check scripts wired in Wave 5 Lane R
+# (check_script_wiring_orphans_2026-08-01).
+set -u
+
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+cd "$ROOT" || { echo "ERROR — cannot enter repo root"; exit 2; }
+
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/wired_orphan_wave_test.XXXXXX") || {
+    echo "ERROR — mktemp failed"
+    exit 2
+}
+trap 'rm -rf "$TMP"' EXIT INT TERM
+
+TOTAL=0
+FAILS=0
+
+check_case() {
+    _label="$1"
+    _want_rc="$2"
+    _want_prefix="$3"
+    shift 3
+    TOTAL=$((TOTAL + 1))
+    _out=$("$@" 2>&1)
+    _rc=$?
+    _last=$(printf '%s\n' "$_out" | tail -n 1)
+    if [ "$_rc" -ne "$_want_rc" ]; then
+        echo "FAIL [$_label]: expected rc=$_want_rc got rc=$_rc | last='$_last'" >&2
+        FAILS=$((FAILS + 1))
+        return 1
+    fi
+    case "$_last" in
+        "$_want_prefix"*)
+            return 0
+            ;;
+        *)
+            echo "FAIL [$_label]: expected last line starting with '$_want_prefix' got '$_last'" >&2
+            FAILS=$((FAILS + 1))
+            return 1
+            ;;
+    esac
+}
+
+# 1. check-binary-sspec-evidence.shs
+mkdir -p "$TMP/bse_fail/test/01_unit/lib/common/spec/evidence" "$TMP/bse_fail/scripts/check/lib"
+cp scripts/check/lib/require-self-hosted.shs "$TMP/bse_fail/scripts/check/lib/"
+for s in binary_compare_spec binary_domains_spec binary_protocol_domains_spec binary_algorithm_domains_spec binary_embedded_domains_spec binary_layout_schema_spec; do
+    printf 'it "reserved":\n    expect(true).to_equal(true)\n' > "$TMP/bse_fail/test/01_unit/lib/common/spec/evidence/$s.spl"
+done
+cat > "$TMP/bse_fake_bin" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "--version" ]; then echo "Simple v1.0.0 self-hosted"; exit 0; fi
+echo "Results: 1 total, 0 passed, 1 failed"
+exit 1
+EOF
+chmod +x "$TMP/bse_fake_bin"
+check_case "binary-sspec-evidence PASS" 0 "PASS —" sh scripts/check/check-binary-sspec-evidence.shs --selftest-only
+check_case "binary-sspec-evidence FAIL" 1 "FAIL —" env SIMPLE_BIN="$TMP/bse_fake_bin" sh scripts/check/check-binary-sspec-evidence.shs --root "$TMP/bse_fail"
+check_case "binary-sspec-evidence ERROR" 2 "ERROR —" env SIMPLE_BIN="$TMP/no_such_bin" sh scripts/check/check-binary-sspec-evidence.shs --root "$TMP/bse_fail"
+
+# 2. check-bootstrap-receipt-instruction.shs
+mkdir -p "$TMP/bri_fail"
+printf "echo \"bootstrap-policy-error: reason-receipt-required; run 'simple run missing_entry.spl --bootstrap-receipt=<path>'\"\n" > "$TMP/bri_fail/gate.sh"
+cat > "$TMP/bri_fail/fake_simple" <<'EOF'
+#!/bin/sh
+echo "Bootstrap pipeline starting"
+exit 1
+EOF
+chmod +x "$TMP/bri_fail/fake_simple"
+check_case "bootstrap-receipt-instruction PASS" 0 "PASS —" sh scripts/check/check-bootstrap-receipt-instruction.shs --selftest
+check_case "bootstrap-receipt-instruction FAIL" 1 "FAIL —" env GATE_SCRIPT="$TMP/bri_fail/gate.sh" SIMPLE_BINARY="$TMP/bri_fail/fake_simple" sh scripts/check/check-bootstrap-receipt-instruction.shs
+check_case "bootstrap-receipt-instruction ERROR" 2 "ERROR —" env GATE_SCRIPT="$TMP/bri_fail/missing_gate.sh" sh scripts/check/check-bootstrap-receipt-instruction.shs
+
+# 3. check-cache-scope-ownership.shs
+mkdir -p "$TMP/cso_dir"
+printf 'lane=stage2\n' > "$TMP/cso_dir/.cache_scope"
+check_case "cache-scope-ownership PASS" 0 "PASS —" sh scripts/check/check-cache-scope-ownership.shs --selftest
+check_case "cache-scope-ownership FAIL" 1 "FAIL —" sh scripts/check/check-cache-scope-ownership.shs "$TMP/cso_dir" stage3
+check_case "cache-scope-ownership ERROR" 2 "ERROR —" sh scripts/check/check-cache-scope-ownership.shs
+
+# 4. check-coupling-budget.shs
+mkdir -p "$TMP/cb_fail/app/x" "$TMP/cb_fail/compiler" "$TMP/cb_empty/app"
+printf 'use app.x.b\n' > "$TMP/cb_fail/app/x/a.spl"
+printf 'use app.x.c\n' > "$TMP/cb_fail/app/x/b.spl"
+printf 'use app.x.a\n' > "$TMP/cb_fail/app/x/c.spl"
+printf 'fn main() {}\n' > "$TMP/cb_fail/compiler/root.spl"
+printf 'cycles 0\nfiles_in_cycles 0\nlargest_scc 0\nbackend_largest_scc 0\n' > "$TMP/cb_base.txt"
+check_case "coupling-budget PASS" 0 "PASS —" sh scripts/check/check-coupling-budget.shs --selftest
+check_case "coupling-budget FAIL" 1 "FAIL —" sh scripts/check/check-coupling-budget.shs --root "$TMP/cb_fail" --baseline "$TMP/cb_base.txt"
+check_case "coupling-budget ERROR" 2 "ERROR —" sh scripts/check/check-coupling-budget.shs --root "$TMP/cb_empty" --baseline "$TMP/cb_base.txt"
+
+# 5. check-coupling-snapshot.shs
+printf 'modules 100\nedges 200\nlargest_scc 10\n' > "$TMP/cs_prev"
+printf 'modules 150\nedges 300\nlargest_scc 10\n' > "$TMP/cs_grow"
+check_case "coupling-snapshot PASS" 0 "PASS —" sh scripts/check/check-coupling-snapshot.shs --selftest
+check_case "coupling-snapshot FAIL" 1 "FAIL —" sh scripts/check/check-coupling-snapshot.shs --compare "$TMP/cs_prev" "$TMP/cs_grow"
+check_case "coupling-snapshot ERROR" 2 "ERROR —" sh scripts/check/check-coupling-snapshot.shs --compare "$TMP/cs_missing" "$TMP/cs_grow"
+
+# 6. check-duplicate-pub-fn-names.shs
+mkdir -p "$TMP/dpf_fail/src/lib" "$TMP/dpf_empty/src/lib"
+printf 'pub fn dup_fn(x: text) -> [i64]:\n    x\n' > "$TMP/dpf_fail/src/lib/a.spl"
+printf 'pub fn dup_fn(x: text) -> [u8]:\n    x\n' > "$TMP/dpf_fail/src/lib/b.spl"
+: > "$TMP/dpf_base.txt"
+check_case "duplicate-pub-fn-names PASS" 0 "PASS —" sh scripts/check/check-duplicate-pub-fn-names.shs --selftest
+check_case "duplicate-pub-fn-names FAIL" 1 "FAIL —" sh scripts/check/check-duplicate-pub-fn-names.shs --root "$TMP/dpf_fail" --dirs "src/lib" --baseline "$TMP/dpf_base.txt"
+check_case "duplicate-pub-fn-names ERROR" 2 "ERROR —" sh scripts/check/check-duplicate-pub-fn-names.shs --root "$TMP/dpf_empty" --dirs "src/lib" --baseline "$TMP/dpf_base.txt"
+
+# 7. check-enterprise-suite-enumeration.shs
+mkdir -p "$TMP/ese_fail/test/enterprise" "$TMP/ese_empty/test"
+: > "$TMP/ese_fail/test/enterprise/only_one_spec.spl"
+check_case "enterprise-suite-enumeration PASS" 0 "PASS —" sh scripts/check/check-enterprise-suite-enumeration.shs --selftest
+check_case "enterprise-suite-enumeration FAIL" 1 "FAIL —" sh scripts/check/check-enterprise-suite-enumeration.shs --root "$TMP/ese_fail"
+check_case "enterprise-suite-enumeration ERROR" 2 "ERROR —" sh scripts/check/check-enterprise-suite-enumeration.shs --root "$TMP/ese_empty"
+
+# 8. check-interp-builtin-list-sync.shs
+mkdir -p "$TMP/ib_fail/scripts/check" "$TMP/ib_fail/src/compiler/70.backend/backend" "$TMP/ib_fail/src/compiler/20.hir/hir_lowering/_Expressions"
+cp scripts/check/check-interp-builtin-list-sync.shs "$TMP/ib_fail/scripts/check/"
+cat > "$TMP/ib_fail/src/compiler/70.backend/backend/interpreter_calls.spl" <<'EOF'
+fn lookup_builtin_tag(name: text) -> i64:
+    if name == "__sabotage_missing":
+        return 1
+fn other():
+    pass
+EOF
+cat > "$TMP/ib_fail/src/compiler/20.hir/hir_lowering/_Expressions/expression_support.spl" <<'EOF'
+fn is_interp_builtin_fn(name: text) -> bool:
+    (name == "print")
+fn other():
+    pass
+EOF
+mkdir -p "$TMP/ib_err/scripts/check"
+cp scripts/check/check-interp-builtin-list-sync.shs "$TMP/ib_err/scripts/check/"
+check_case "interp-builtin-list-sync PASS" 0 "PASS —" sh scripts/check/check-interp-builtin-list-sync.shs --selftest
+check_case "interp-builtin-list-sync FAIL" 1 "FAIL —" sh "$TMP/ib_fail/scripts/check/check-interp-builtin-list-sync.shs"
+check_case "interp-builtin-list-sync ERROR" 2 "ERROR —" sh "$TMP/ib_err/scripts/check/check-interp-builtin-list-sync.shs"
+
+# 9. check-no-new-fail-open.shs
+mkdir -p "$TMP/nnfo_fail/scripts/check" "$TMP/nnfo_empty/scripts/check"
+printf 'cmd || true\n' > "$TMP/nnfo_fail/scripts/check/bad.shs"
+: > "$TMP/nnfo_empty_base.txt"
+check_case "no-new-fail-open PASS" 0 "PASS —" sh scripts/check/check-no-new-fail-open.shs --selftest
+check_case "no-new-fail-open FAIL" 1 "FAIL —" sh scripts/check/check-no-new-fail-open.shs --root "$TMP/nnfo_fail" --baseline "$TMP/nnfo_empty_base.txt"
+check_case "no-new-fail-open ERROR" 2 "ERROR —" sh scripts/check/check-no-new-fail-open.shs --root "$TMP/nnfo_empty" --baseline "$TMP/nnfo_empty_base.txt"
+
+# 10. check-no-phantom-deep-stdlib-imports.shs
+mkdir -p "$TMP/npd_fail/scripts/check" "$TMP/npd_fail/src/app" "$TMP/npd_fail/src/lib"
+cp scripts/check/check-no-phantom-deep-stdlib-imports.shs "$TMP/npd_fail/scripts/check/"
+printf 'use std.phantom.missing.mod.{X}\n' > "$TMP/npd_fail/src/app/a.spl"
+mkdir -p "$TMP/npd_err/scripts/check" "$TMP/npd_err/src/app" "$TMP/npd_err/src/lib"
+cp scripts/check/check-no-phantom-deep-stdlib-imports.shs "$TMP/npd_err/scripts/check/"
+check_case "no-phantom-deep-stdlib-imports PASS" 0 "PASS —" sh scripts/check/check-no-phantom-deep-stdlib-imports.shs --selftest
+check_case "no-phantom-deep-stdlib-imports FAIL" 1 "FAIL —" sh "$TMP/npd_fail/scripts/check/check-no-phantom-deep-stdlib-imports.shs"
+check_case "no-phantom-deep-stdlib-imports ERROR" 2 "ERROR —" sh "$TMP/npd_err/scripts/check/check-no-phantom-deep-stdlib-imports.shs"
+
+# 11. check-spec-lane.shs
+mkdir -p "$TMP/sl_fail/scripts/check" "$TMP/sl_fail/bin" "$TMP/sl_fail/test"
+cp scripts/check/check-spec-lane.shs "$TMP/sl_fail/scripts/check/"
+printf 'it "fail":\n    expect(1).to_equal(2)\n' > "$TMP/sl_fail/test/bad_spec.spl"
+cat > "$TMP/sl_fail/bin/simple" <<'EOF'
+#!/bin/sh
+echo "SPEC FILE VERDICT: test/bad_spec.spl declared>=1 executed=1 passed=0 failed=1 dropped=0"
+exit 1
+EOF
+chmod +x "$TMP/sl_fail/bin/simple"
+check_case "spec-lane PASS" 0 "PASS —" sh scripts/check/check-spec-lane.shs --selftest
+check_case "spec-lane FAIL" 1 "FAIL —" sh "$TMP/sl_fail/scripts/check/check-spec-lane.shs" test/bad_spec.spl
+check_case "spec-lane ERROR" 2 "ERROR —" sh scripts/check/check-spec-lane.shs
+
+# 12. check-test-daemon-amortizes-or-bypasses.shs
+mkdir -p "$TMP/tda_fail/src/app/test_daemon" "$TMP/tda_fail/src/app/test_runner_new" "$TMP/tda_empty"
+printf 'val r = process_run_bounded(b, a, m, c)\n' > "$TMP/tda_fail/src/app/test_daemon/light_daemon.spl"
+printf 'val daemon_ok = ensure_daemon()\n' > "$TMP/tda_fail/src/app/test_runner_new/test_runner_client.spl"
+check_case "test-daemon-amortizes-or-bypasses PASS" 0 "PASS —" sh scripts/check/check-test-daemon-amortizes-or-bypasses.shs --selftest
+check_case "test-daemon-amortizes-or-bypasses FAIL" 1 "FAIL —" sh scripts/check/check-test-daemon-amortizes-or-bypasses.shs --root "$TMP/tda_fail"
+check_case "test-daemon-amortizes-or-bypasses ERROR" 2 "ERROR —" sh scripts/check/check-test-daemon-amortizes-or-bypasses.shs --root "$TMP/tda_empty"
+
+# 13. check-test-runner-concurrent.shs
+mkdir -p "$TMP/trc_fail/bin" "$TMP/trc_fail/test/fixtures/concurrency" "$TMP/trc_empty"
+printf 'it "a":\n    expect(1).to_equal(1)\n' > "$TMP/trc_fail/test/fixtures/concurrency/conc_a_spec.spl"
+printf 'it "b":\n    expect(1).to_equal(1)\n' > "$TMP/trc_fail/test/fixtures/concurrency/conc_b_spec.spl"
+cat > "$TMP/trc_fail/bin/simple" <<'EOF'
+#!/bin/sh
+echo "warning: silent exit 0"
+exit 0
+EOF
+chmod +x "$TMP/trc_fail/bin/simple"
+check_case "test-runner-concurrent PASS" 0 "PASS —" sh scripts/check/check-test-runner-concurrent.shs --selftest
+check_case "test-runner-concurrent FAIL" 1 "FAIL —" sh scripts/check/check-test-runner-concurrent.shs --root="$TMP/trc_fail" --iterations=1
+check_case "test-runner-concurrent ERROR" 2 "ERROR —" sh scripts/check/check-test-runner-concurrent.shs --root="$TMP/trc_empty"
+
+# 14. check-test-verdict-not-silent.shs
+cat > "$TMP/tvns_silent_bin" <<'EOF'
+#!/bin/sh
+echo "warning: nothing printed"
+exit 0
+EOF
+chmod +x "$TMP/tvns_silent_bin"
+check_case "test-verdict-not-silent PASS" 0 "PASS —" sh scripts/check/check-test-verdict-not-silent.shs --selftest
+check_case "test-verdict-not-silent FAIL" 1 "FAIL —" env SIMPLE_TEST_CMD="sh $TMP/tvns_silent_bin" sh scripts/check/check-test-verdict-not-silent.shs dummy_spec.spl
+check_case "test-verdict-not-silent ERROR" 2 "ERROR —" sh scripts/check/check-test-verdict-not-silent.shs
+
+if [ "$FAILS" -ne 0 ]; then
+    echo "FAIL — $FAILS of $TOTAL case(s) failed across 14 wired orphan guards"
+    exit 1
+fi
+echo "PASS — $TOTAL case(s) checked across 14 wired orphan guards (PASS/FAIL/ERROR)"
+exit 0

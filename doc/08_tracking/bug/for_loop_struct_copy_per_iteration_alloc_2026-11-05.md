@@ -1,7 +1,7 @@
 # Perf: for-in / enumerate() struct element copy allocates per iteration
 
 - **Date:** 2026-11-05
-- **Status:** fix-implemented-verification-pending (pure-Simple 2026-12-08; Rust seed parity 2026-12-11, `kimi-win-rel100-sub1-lane10`)
+- **Status:** CLOSED (2026-12-16, VP Wave A, deployed seed `380c1296513` linux-aarch64) — Verified `for_loop_struct_copy_elision_spec.spl` 7/7 PASS, `for_in_runtime_tuple_decode_spec.spl` 17/17 PASS, `for_loop_struct_element_by_value_spec.spl` 3/3 PASS (interpreter & cranelift-jit), `SIMPLE_DUMP_MIR=1` 0 `AggregateCopy` in read-only loops, and 7 Rust `simple-compiler` copy-elision suites 93/93 PASS (previously fixed pure-Simple 2026-12-08; Rust seed parity PR #16207 2026-12-11, `kimi-win-rel100-sub1-lane10`).
 - **Severity:** P2 (perf)
 - **Area:** `src/compiler/50.mir/mir_lowering_stmts.spl` (`lower_for_array_indexed`)
 

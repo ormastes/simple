@@ -21,8 +21,8 @@ use app.llm_caret.cs_dashboard.{CsAgent, CsDashboard, cs_dashboard_new, cs_refre
     cs_render, cs_handle_command, cs_help_text, cs_sub_help_text, cs_shell_words, cs_resolve_exe,
     cs_apply_action, cs_apply_action_with_subscriptions, cs_subscription_env_pairs_v1,
     cs_set_agent_smux_session, cs_agent_smux_session, cs_frame_rows,
-    cs_poll_screens, cs_resize_agents, cs_agent_area, cs_reap_containers,
-    cs_roster_indices, cs_selected_position}
+    cs_poll_screens, cs_resize_agents, cs_agent_area, cs_composer_rows, cs_reap_containers,
+    cs_roster_indices, cs_selected_position, cs_header_buttons, cs_header_status_w}
 use app.llm_caret.cs_monitor_v1.{cs_monitor_report_v1, cs_monitor_screen_text_v1}
 use std.nogc_sync_mut.io.tcp.{
     tcp_fd_connect_timeout,
@@ -74,7 +74,7 @@ use app.llm_caret.cs_orchestrator_v1.{cs_orchestrator_remote_poll_v1, cs_orchest
     cs_orchestrator_pane_can_write_v1, cs_orchestrator_send_remote_input_v1,
     cs_orchestrator_resize_remote_v1}
 use app.llm_caret.workbench.mouse_router.{MOUSE_ENABLE_SEQ_V1, MOUSE_DISABLE_SEQ_V1,
-    CaretMouseEventV1, CaretMouseKindV1, CaretMouseButtonV1, CaretUiActionV1, CaretLayoutSnapshotV1, CaretMouseRouterStateV1,
+    CaretMouseEventV1, CaretMouseKindV1, CaretMouseButtonV1, CaretUiActionV1, CaretLayoutSnapshotV1, CaretMouseRouterStateV1, CaretHitControlV1,
     caret_rect_v1, new_mouse_router_state_v1, split_mouse_prefix_len_v1,
     decode_sgr_mouse_bytes_v1, route_mouse_event_v1}
 use app.llm_caret.workbench.capability_checklist.{capability_rows, capability_lines,
@@ -1240,13 +1240,31 @@ fn _cs_leader_apply_via(d: CsDashboard, route: KeyRoute,
     val sel_pos = cs_selected_position(d)
     val n = leader_switch_target(route.action, route.slot, sel_pos, roster.len())
     if n > 0 and n <= roster.len():
-        val target_id = d.agents[roster[n - 1]].agent_id
-        val (next, outcome, _quit) = exec_line(d, "/switch " + target_id)
-        return _logged_outcome(next, outcome)
+        return _cs_switch_to_position(d, n, exec_line)
     val status = key_route_status(route)
     if status != "":
         return _logged_outcome(d, status)
     _logged_outcome(d, "leader action not available yet")
+
+# Selects the agent at 1-based display roster position `n` with `/switch`
+# (logged). Ctrl+G <slot>/n/p and a roster row click share this path.
+fn _cs_switch_to_position(d: CsDashboard, n: i64,
+        exec_line: fn(CsDashboard, text) -> (CsDashboard, text, bool)) -> CsDashboard:
+    val roster = cs_roster_indices(d)
+    if n <= 0 or n > roster.len():
+        return d
+    val target_id = d.agents[roster[n - 1]].agent_id
+    val (next, outcome, _quit) = exec_line(d, "/switch " + target_id)
+    _logged_outcome(next, outcome)
+
+# A roster row click: the roster rect starts on the first agent row (screen
+# row 2, below the "AGENTS (n)" title), so row r is display position r + 1.
+# A row past the last agent, or any other action, leaves `d` unchanged.
+fn _cs_mouse_select(d: CsDashboard, action: CaretUiActionV1,
+        exec_line: fn(CsDashboard, text) -> (CsDashboard, text, bool)) -> CsDashboard:
+    match action:
+        case CaretUiActionV1.SelectRosterRow(row): _cs_switch_to_position(d, row + 1, exec_line)
+        case _: d
 
 fn _cs_leader_apply(d: CsDashboard, route: KeyRoute) -> CsDashboard:
     _cs_leader_apply_via(d, route, _cs_step)
@@ -1347,22 +1365,55 @@ fn _cs_send_remote_raw(session: text, bytes: [u8]) -> bool:
         case Ok(t): cs_orchestrator_send_remote_input_v1(session, t).is_ok()
         case Err(_): false
 
-fn _cs_live_layout_snapshot(cols: i64, rows: i64, revision: i64) -> CaretLayoutSnapshotV1:
-    val roster_w = if cols > 48: cols / 3 else: cols / 2
+# Hit areas for the frame cs_frame_rows paints with the same inputs. A rect is
+# empty (w 0) wherever that region is not drawn: no roster while maximized or
+# while a narrow frame shows a remote screen, no pane in a narrow or minimized
+# frame without a remote screen. Agent rows start at screen row 2.
+fn _cs_live_layout_snapshot(cols: i64, rows: i64, revision: i64, pane_mode: text,
+        remote_shown: bool, status_w: i64 = 0) -> CaretLayoutSnapshotV1:
+    val composer_h = cs_composer_rows(cols, rows)
+    val body_h = if rows > 5: rows - 5 else: 0
+    var roster = caret_rect_v1(0, 2, 0, 0)
+    var term = caret_rect_v1(0, 2, 0, 0)
     val (pane_w, pane_h) = cs_agent_area(cols, rows)
-    val composer_h = 3
-    val term_x = roster_w
-    val term_y = 2
-    val term_w = if pane_w > 0: pane_w else: (if cols > roster_w: cols - roster_w else: 0)
-    val term_h = if pane_h > 0: pane_h else: (if rows > 5: rows - 5 else: 0)
+    if pane_w <= 0:
+        # Narrow: one column showing either the remote screen or the roster.
+        if remote_shown:
+            term = caret_rect_v1(0, 1, cols, if rows > 2: rows - 2 else: 0)
+        else:
+            roster = caret_rect_v1(0, 2, cols, body_h)
+    elif pane_mode == "maximized":
+        # A remote screen paints from row 1 (no AGENT title row), same height as the resized remote pane.
+        term = if remote_shown: caret_rect_v1(0, 1, cols, pane_h) else: caret_rect_v1(0, 2, cols, pane_h)
+    elif pane_mode == "minimized":
+        roster = caret_rect_v1(0, 2, cols, body_h)
+    else:
+        val term_x = cols - pane_w
+        roster = caret_rect_v1(0, 2, term_x - 1, body_h)
+        term = if remote_shown: caret_rect_v1(term_x, 1, pane_w, pane_h) else: caret_rect_v1(term_x, 2, pane_w, pane_h)
     CaretLayoutSnapshotV1(
         revision: revision,
-        terminal_rect: caret_rect_v1(term_x, term_y, term_w, term_h),
+        terminal_rect: term,
         composer_rect: caret_rect_v1(0, if rows > composer_h: rows - composer_h else: 0, cols, composer_h),
-        roster_rect: caret_rect_v1(0, 2, roster_w, if rows > 5: rows - 5 else: 0),
-        controls: [],
+        roster_rect: roster,
+        controls: _cs_header_controls(cols, pane_mode, status_w),
         dialogs: []
     )
+
+# The header buttons as hit controls on row 0; cs_header_buttons owns the spans.
+fn _cs_header_controls(cols: i64, pane_mode: text, status_w: i64) -> [CaretHitControlV1]:
+    var out: [CaretHitControlV1] = []
+    for btn in cs_header_buttons(cols, pane_mode, status_w):
+        val action = if btn.id == "topbar:host_picker": CaretUiActionV1.OpenHostPicker else: CaretUiActionV1.OpenNewSession
+        out.push(CaretHitControlV1(control_id: btn.id, rect: caret_rect_v1(btn.x, 0, btn.w, 1), action: action, enabled: true))
+    out
+
+# Which modal a routed mouse action opens: "launcher", "picker" or "".
+fn _cs_mouse_action_modal(action: CaretUiActionV1) -> text:
+    match action:
+        case CaretUiActionV1.OpenNewSession: "launcher"
+        case CaretUiActionV1.OpenHostPicker: "picker"
+        case _: ""
 
 fn _cs_split_sgr_mouse_bytes(raw: [u8], now_ms: i64) -> ([CaretMouseEventV1], [u8]):
     var events: [CaretMouseEventV1] = []
@@ -1600,6 +1651,9 @@ fn cs_run_live(session: text) -> CaretLoopResult:
     var leader_state = new_leader_state()
     var mouse_state = new_mouse_router_state_v1()
     var layout_rev: i64 = 1
+    # Whether the last painted frame showed a remote screen (mouse hit areas).
+    var painted_remote = false
+    var painted_status_w = 0
     var focus = KeyFocus.NativeView
     var carry: [u8] = []
     var replay = ""
@@ -1657,8 +1711,11 @@ fn cs_run_live(session: text) -> CaretLoopResult:
             # An open modal paints over the PLAIN frame (the overlay counts
             # cells and cannot skip ANSI styling); closing it repaints styled.
             val modal_open = cs_launch_modal_is_open_v1(modal)
-            val base = cs_frame_rows(_cs_show_focus(cs_a2ui_status_dashboard(d), focus), cols, rows, clock, not modal_open,
-                cs_orchestrator_pane_surface_v1(session) ?? [])
+            val remote_rows = cs_orchestrator_pane_surface_v1(session) ?? []
+            painted_remote = remote_rows.len() > 0
+            val shown = _cs_show_focus(cs_a2ui_status_dashboard(d), focus)
+            painted_status_w = cs_header_status_w(shown)
+            val base = cs_frame_rows(shown, cols, rows, clock, not modal_open, remote_rows)
             val frame = if modal_open: cs_launch_modal_overlay_v1(modal, base, cols, rows) else: base
             var cursor = 3 + text_cell_width(d.input)
             if cursor > cols:
@@ -1704,7 +1761,7 @@ fn cs_run_live(session: text) -> CaretLoopResult:
             continue
         instant_empty = 0
         dirty = true
-        val mouse_layout = _cs_live_layout_snapshot(cols, rows, layout_rev)
+        val mouse_layout = _cs_live_layout_snapshot(cols, rows, layout_rev, d.pane_mode, painted_remote, painted_status_w)
         val (mouse_events, filtered_chunk) = _cs_split_sgr_mouse_bytes(chunk, time_now_monotonic_ms())
         val can_fwd_mouse = (focus == KeyFocus.TerminalSurface and
             (cs_orchestrator_pane_can_write_v1(session) or _cs_selected_pane(d) != ""))
@@ -1743,6 +1800,12 @@ fn cs_run_live(session: text) -> CaretLoopResult:
                     case CaretUiActionV1.ToggleMaximize:
                         val (md, m_out, _mq) = _cs_step(d, "/max")
                         d = _logged_outcome(md, m_out)
+                    case CaretUiActionV1.OpenNewSession:
+                        modal = _cs_modal_open(d, modal, _cs_mouse_action_modal(mout.action), _cs_step)
+                    case CaretUiActionV1.OpenHostPicker:
+                        modal = _cs_modal_open(d, modal, _cs_mouse_action_modal(mout.action), _cs_step)
+                    case CaretUiActionV1.SelectRosterRow(_row):
+                        d = _cs_mouse_select(d, mout.action, _cs_step)
                     case _: pass
         if filtered_chunk.len() == 0:
             continue

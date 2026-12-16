@@ -18,3 +18,17 @@ dead cs_main arms were deleted and a control carrying them would fall to
 
 Add a header affordance with hit controls (meets the round-2 acceptance "a click
 opens the same dialog as Ctrl+G c / a"), or remove the variants and fixtures.
+
+## Fix (2026-12-16, lane T2)
+
+Header affordance chosen. `cs_header_buttons(cols)` (`cs_dashboard.spl`) is the
+sole geometry owner: `[+new] [hosts]` right-anchored on header row 0 at
+>= 60 cols, `[+new]` alone at 30..59, nothing below 30. `_header_row` paints
+it at all four header sites. `_cs_live_layout_snapshot` (`cs_main.spl`) maps
+the buttons to `CaretHitControlV1` (`topbar:new_session` -> `OpenNewSession`,
+`topbar:host_picker` -> `OpenHostPicker`), and the live mouse match opens the
+launcher / picker through `_cs_modal_open` (`_cs_mouse_action_modal`).
+
+Evidence: `test/01_unit/app/llm_caret/cs_main_spec.spl` "cs header click
+affordance" (4 examples) red -> green; SGR press/release scenario added to
+`test/03_system/app/llm_caret/cs_launch_dialogs_pty_spec.spl`.
