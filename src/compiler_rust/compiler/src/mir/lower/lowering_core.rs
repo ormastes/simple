@@ -2405,6 +2405,9 @@ impl<'a> MirLowerer<'a> {
     /// * the body runs no user code (no call, closure, user method, generator
     ///   or actor form), so the caller's original cannot be written while the
     ///   callee still reads it.
+    /// * enum-box reads (`match` tests and payload bindings) only go through
+    ///   words the copy shares with the caller's block, so they see the same
+    ///   values either way.
     ///
     /// The walk is a whitelist: any statement or expression form not listed
     /// returns `false` and the copy is kept.
@@ -2683,10 +2686,27 @@ impl<'a> MirLowerer<'a> {
                     && self.leaf_expr_ok(body, param, call_tree)
             }
             HirExprKind::Block(stmts) => stmts.iter().all(|s| self.leaf_stmt_ok(s, param, call_tree)),
+            // Pure runtime reads of an enum box (no user code, no store).
+            // `rt_enum_payload` admits `match p.kind: case V(x): ..` payload
+            // bindings (todo 1468). It is exact without the copy because
+            // `AggregateCopy` deep-copies only declared value-struct fields
+            // (`struct_deep_fields`): an enum word is the SAME shared pointer
+            // in the caller's block and in the copy, so every payload read
+            // through it is identical either way. (`rt_unwrap_or_self` is NOT
+            // admitted: it returns a non-enum argument unchanged.) The argument itself
+            // must still pass this gate, so a param-rooted chain ending in a
+            // deep-copied value struct is still rejected.
             HirExprKind::BuiltinCall { name, args } => {
                 matches!(
                     name.as_str(),
-                    "rt_enum_check_variant" | "rt_enum_discriminant" | "rt_is_some" | "rt_is_none" | "rt_panic"
+                    "rt_enum_check_variant"
+                        | "rt_enum_discriminant"
+                        | "rt_enum_id"
+                        | "rt_enum_payload"
+                        | "rt_is_some"
+                        | "rt_is_none"
+                        | "rt_is_none_variant"
+                        | "rt_panic"
                 ) && args.iter().all(|a| self.leaf_expr_ok(a, param, call_tree))
             }
             HirExprKind::MethodCall { receiver, method, args, .. } => {
