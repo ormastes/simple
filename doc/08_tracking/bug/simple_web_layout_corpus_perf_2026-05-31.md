@@ -106,3 +106,15 @@ per-example timing in the child runner or profile the corpus with a shorter
   `outcome=ERROR executed=45 passed=43 failed=2`, Duration 198969 ms. The worker example now passes.
 - Still failing, unrelated to perf: `uses complete HTML documents with stable ids` (fixture text)
   and `has focused Chrome DOM metrics for the first failing oracle sample`.
+
+## 2026-12-16 Windows seed measurement (c1-web-layout)
+
+Seed `simple-local-20261205-lazyjit-beta.exe`, interpreter, `SIMPLE_LIB=src`, tip `5b699409231`:
+
+- `famous_site_corpus_spec.spl`: executed=45 passed=42 failed=3, Duration **150,688 ms** (earlier Windows figure 198,969 ms).
+  After correcting the stale `Deterministic` expectation (line 349; the fixture HTML says lowercase `deterministic`):
+  passed=43 failed=2, Duration 162,057 ms. All 45 cases are `slow_it`.
+- New smoke lane `famous_site_corpus_smoke_spec.spl`: executed=2 passed=2, 33 s wall including session setup.
+- Remaining failures (not perf, filed here separately): (a) `chrome_metrics.json` baseline width 104.0625 vs the spec's
+  pinned 91.96875; (b) bounded child worker `process_run_timeout` returns -1 on Windows.
+- Not done: per-example timing (the runner prints none for `slow_it`) and a pinned budget. Status stays **open**.
