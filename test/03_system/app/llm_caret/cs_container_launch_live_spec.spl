@@ -2,56 +2,80 @@
 # container, the container output reaches the cs pane, /kill removes the
 # container. No paid LLM CLI runs: a stub `claude` (sh script) is put first on
 # PATH and bind-mounted read-only into an alpine container.
-# Skips (reported BLOCKED) when podman or the alpine image is unavailable.
+# Opt-in: SIMPLE_PODMAN_SMOKE=1, SIMPLE_BINARY=<simple>, podman + alpine image.
+# Anything missing is reported BLOCKED (pending), never a pass.
 use std.spec.*
 use std.io_runtime.{env_get, getpid}
 use std.nogc_sync_mut.io.process_ops.{process_run_timeout}
-use std.ui_test.tui_pty_driver.{tui_screen, tui_spawn, tui_send_text, tui_send_key, tui_wait_for, tui_close}
+use std.ui_test.tui_pty_driver.{tui_spawn, tui_send_text, tui_send_key, tui_wait_for, tui_screen, tui_close}
 
 val IMAGE = "docker.io/library/alpine:latest"
 
 fn _sh(cmd: text) -> (text, text, i64):
     process_run_timeout("/bin/sh", ["-c", cmd], 60000)
 
+fn _simple_bin() -> text:
+    env_get("SIMPLE_BINARY") ?? ""
+
 fn _blocked_reason() -> text:
-    val (_o, _e, rc) = _sh("podman image exists " + IMAGE)
+    if (env_get("SIMPLE_PODMAN_SMOKE") ?? "") != "1": return "set SIMPLE_PODMAN_SMOKE=1 to run the live podman cs test"
+    val bin = _simple_bin()
+    if bin == "": return "SIMPLE_BINARY is not set"
+    val (_o, _e, brc) = _sh("test -x '" + bin + "'")
+    if brc != 0: return "SIMPLE_BINARY is not executable: " + bin
+    val (_o2, _e2, rc) = _sh("podman image exists " + IMAGE)
     if rc != 0: return "podman or " + IMAGE + " unavailable"
     ""
 
-fn _containers(name_part: text) -> text:
-    val (o, _e, _rc) = _sh("podman ps -a | grep -F " + name_part + " || true")
-    o.trim()
+# Number of containers (any state) whose name starts with `prefix`; -1 when podman itself fails.
+fn _container_count(prefix: text) -> i64:
+    val (o, _e, rc) = _sh("podman ps -a -q --filter name=^" + prefix)
+    if rc != 0: return -1
+    o.trim().split("\n").filter(\l: l.trim() != "").len()
 
 describe "cs /launch --container (live podman)":
-    val why = _blocked_reason()
-    if why != "":
-        skip("launches into a container, shows output, kills it", "BLOCKED: " + why)
-    else:
-        it "launches into a container, shows output, kills it":
+    it "launches into a container, shows output, kills it":
+        val why = _blocked_reason()
+        if why != "":
+            pending("BLOCKED: " + why)
+        else:
             val pid = getpid().to_text()
             val sess = "l9sys" + pid
+            val prefix = "cs-" + sess + "-"
             val dir = "/tmp/cs-ctr-live-" + pid
             val (_a, _b, wrc) = _sh("mkdir -p " + dir + " && printf '#!/bin/sh\\necho L9-CONTAINER-OK\\nexec sh\\n' > " + dir + "/claude && chmod +x " + dir + "/claude")
-            expect(wrc).to_equal(0)
-            val path = (env_get("PATH") ?? "") 
-            val s = tui_spawn("/home/yoon/dev/simple/bin/local/simple",
-                ["run", "src/app/llm_caret/cs_main.spl", sess],
-                ["PATH=" + dir + ":" + path, "SIMPLE_RUST_SEED_WARNING=0",
-                 "SIMPLE_BINARY=/home/yoon/dev/simple/bin/local/simple"], 50, 200).unwrap()
-            val up = tui_wait_for(s, "/launch <spec>", 240000)
-            if not up: print "SCREEN: {tui_screen(s)}"
-            expect(up).to_equal(true)
-            tui_send_text(s, "/launch claude --container " + IMAGE + " --container-mount " + dir + ":" + dir + ":ro").unwrap()
-            tui_send_key(s, "Enter").unwrap()
-            val shown = tui_wait_for(s, "L9-CONTAINER-OK", 60000)
-            if not shown: print "SCREEN: {tui_screen(s)}"
-            expect(shown).to_equal(true)
-            expect(_containers("cs-" + sess) != "").to_equal(true)
-            tui_send_text(s, "/kill 1").unwrap()
-            tui_send_key(s, "Enter").unwrap()
-            expect(tui_wait_for(s, "cleaned container", 30000)).to_equal(true)
-            expect(_containers("cs-" + sess)).to_equal("")
-            tui_send_text(s, "/quit").unwrap()
-            tui_send_key(s, "Enter").unwrap()
-            expect(tui_close(s)).to_equal(true)
+            val spawned = tui_spawn(_simple_bin(), ["run", "src/app/llm_caret/cs_main.spl", sess],
+                ["PATH=" + dir + ":" + (env_get("PATH") ?? ""), "SIMPLE_RUST_SEED_WARNING=0",
+                 "SIMPLE_BINARY=" + _simple_bin()], 50, 200)
+            var up = false
+            var shown = false
+            var running = -1
+            var cleaned = false
+            var closed = false
+            if spawned.is_ok():
+                val s = spawned.unwrap()
+                up = tui_wait_for(s, "/launch <spec>", 240000)
+                if up:
+                    tui_send_text(s, "/launch claude --container " + IMAGE + " --container-mount " + dir + ":" + dir + ":ro")
+                    tui_send_key(s, "Enter")
+                    shown = tui_wait_for(s, "L9-CONTAINER-OK", 60000)
+                    running = _container_count(prefix)
+                    tui_send_text(s, "/kill 1")
+                    tui_send_key(s, "Enter")
+                    cleaned = tui_wait_for(s, "cleaned container", 30000)
+                if not shown: print "SCREEN: {tui_screen(s)}"
+                tui_send_text(s, "/quit")
+                tui_send_key(s, "Enter")
+                closed = tui_close(s)
+            # Unconditional teardown, before any assertion.
+            _sh("podman ps -a -q --filter name=^" + prefix + " | xargs -r podman rm -f")
+            val left = _container_count(prefix)
             _sh("rm -rf " + dir)
+            expect(wrc).to_equal(0)
+            expect(spawned.is_ok()).to_equal(true)
+            expect(up).to_equal(true)
+            expect(shown).to_equal(true)
+            expect(running).to_equal(1)
+            expect(cleaned).to_equal(true)
+            expect(closed).to_equal(true)
+            expect(left).to_equal(0)
