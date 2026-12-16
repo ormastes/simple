@@ -1,0 +1,139 @@
+# Name resolution across call frames and value semantics of `push`, run
+# directly (no embedded frontend) so the Stage 2 binary executes it through
+# `run`.
+#
+# A callee resolves names in its own frame, then module globals: a caller's
+# local that shares a global's name is invisible to it (Environment.frame_base).
+# `push` grows the binding's array in place only while it is a private copy
+# (Environment.owns_array); every alias keeps the array it was given.
+#
+# @cover src/compiler/70.backend/backend/env.spl
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+#
+# doc/08_tracking/bug/stage2_interp_callee_global_index_store_hits_caller_local_2026-12-13.md
+# doc/08_tracking/bug/stage2_interp_push_aliases_shared_array_2026-12-13.md
+
+use std.spec.{describe, it, expect}
+
+var fs_a: [i64] = [1, 2, 3]
+var fs_n: i64 = 5
+var fs_log: [i64] = []
+
+fn fs_join(xs: [i64]) -> text:
+    var parts: [text] = []
+    for x in xs:
+        parts.push(x.to_text())
+    parts.join(",")
+
+fn fs_touch():
+    fs_a[0] = 50
+    fs_a[1] = 60
+
+fn fs_read_g() -> [i64]:
+    fs_a
+
+fn fs_set_n():
+    fs_n = 9
+
+fn fs_read_n() -> i64:
+    fs_n
+
+fn fs_global_store_line() -> text:
+    var fs_a = [7, 8, 9]
+    fs_touch()
+    "local={fs_join(fs_a)} g={fs_join(fs_read_g())}"
+
+fn fs_global_assign_line() -> text:
+    var fs_n = 1
+    fs_set_n()
+    "local={fs_n} g={fs_read_n()}"
+
+fn fs_push_alias_line() -> text:
+    var b = [1, 2, 3]
+    var c = b
+    c.push(5)
+    "b={fs_join(b)} c={fs_join(c)}"
+
+fn fs_push_snapshot_line() -> text:
+    var xs: [i64] = []
+    for i in 0..1000:
+        xs.push(i)
+    val snap = xs
+    xs.push(1000)
+    xs[0] = 42
+    var total = 0
+    for x in xs:
+        total = total + x
+    "snap={snap.len()} xs={xs.len()} first={snap[0]},{xs[0]} total={total}"
+
+fn fs_push_reassign_line() -> text:
+    var xs: [i64] = [1]
+    val keep = xs
+    xs = xs.push(2)
+    xs = xs.push(3)
+    "keep={fs_join(keep)} xs={fs_join(xs)}"
+
+fn fs_log_add(v: i64):
+    fs_log.push(v)
+
+fn fs_global_push_line() -> text:
+    fs_log_add(1)
+    val snap = fs_log
+    fs_log_add(2)
+    var fs_log = [9]
+    fs_log_add(3)
+    "local={fs_join(fs_log)} snap={fs_join(snap)} g={fs_join(fs_read_log())}"
+
+fn fs_read_log() -> [i64]:
+    fs_log
+
+var fs_c: [i64] = [4, 5]
+
+fn fs_closure_reader() -> i64:
+    val first = \: fs_c[0]
+    first()
+
+fn fs_closure_line() -> text:
+    var fs_c = [9]
+    "closure={fs_closure_reader()} local={fs_join(fs_c)}"
+
+var fs_r: [i64] = [1, 2]
+
+fn fs_rebind_r() -> i64:
+    fs_r = [7, 7, 7]
+    3
+
+# The argument is evaluated before the push: a rebind it makes survives (the
+# seed pushes into the array fs_r held before the rebind and loses the push,
+# seed_shares_stored_arrays_value_semantics_2026-12-13; every engine agrees on
+# the rebind).
+fn fs_push_arg_rebind_line() -> text:
+    fs_r.push(fs_rebind_r())
+    "head={fs_r[0]},{fs_r[1]},{fs_r[2]}"
+
+describe "call-frame name resolution and push value semantics (direct)":
+    it "stores a callee's index writes in the global, not the caller's local":
+        expect(fs_global_store_line()).to_equal("local=7,8,9 g=50,60,3")
+        expect(fs_join(fs_read_g())).to_equal("50,60,3")
+
+    it "assigns the global from a callee while the caller has a same-named local":
+        expect(fs_global_assign_line()).to_equal("local=1 g=9")
+
+    it "does not grow the array a pushed alias was copied from":
+        expect(fs_push_alias_line()).to_equal("b=1,2,3 c=1,2,3,5")
+
+    it "keeps a snapshot taken between pushes unchanged":
+        expect(fs_push_snapshot_line()).to_equal("snap=1000 xs=1001 first=0,42 total=500542")
+
+    it "keeps the xs = xs.push(v) idiom and its earlier alias apart":
+        expect(fs_push_reassign_line()).to_equal("keep=1 xs=1,2,3")
+
+    it "pushes onto a module global from a callee":
+        expect(fs_global_push_line()).to_equal("local=9 snap=1 g=1,2,3")
+
+    it "resolves a global inside a closure called under a shadowing local":
+        expect(fs_closure_line()).to_equal("closure=4 local=9")
+
+    it "keeps a rebind done by the push argument":
+        expect(fs_push_arg_rebind_line()).to_equal("head=7,7,7")

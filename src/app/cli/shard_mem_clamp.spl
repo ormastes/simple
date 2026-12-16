@@ -607,12 +607,13 @@ pub fn shard_commit_live_per_worker_kib_v1(base_headroom_kib: i64, now_headroom_
 # REPLACE the delta dropped the in-run price to the 1 GiB floor while heavy
 # workers were live, and persisted that). Per-pid sources: /proc/<pid>/status
 # VmHWM (Linux probe) and the reaped child's own peak (rt_process_wait: wait4
-# ru_maxrss; Windows PeakWorkingSetSize). On Linux the delta is not sampled,
-# so the per-pid value prices alone (as since 2026-12-02). On Windows the
-# delta stays the effective source: admission is commit-based, and
-# PeakWorkingSetSize is neither commit nor inclusive of the worker's children,
-# so it only acts as a floor; a per-pid PEAK COMMIT (PeakPagefileUsage) is not
-# exposed by the runtime. cgroup memory.current/peak is not used: workers
+# ru_maxrss; Windows max(PeakWorkingSetSize, PeakPagefileUsage)). On Linux the
+# delta is not sampled, so the per-pid value prices alone (as since
+# 2026-12-02). On Windows live admission still prices max(per-pid, delta):
+# there is no live per-pid commit probe, so the delta covers workers that have
+# not reaped yet. The persisted record and the peak log line use the reaped
+# per-pid PEAK COMMIT instead once one exists (shard_worker_record_peak_kib_v1).
+# cgroup memory.current/peak is not used: workers
 # share the coordinator's cgroup, a tree figure with the same flaw as the delta.
 # reason: pure KiB max of per-pid and host-delta peak samples
 @allow(primitive_api)
@@ -626,6 +627,40 @@ pub fn shard_worker_peak_select_kib_v1(pid_peak_kib: i64, delta_peak_kib: i64) -
 pub fn shard_worker_peak_source_v1(pid_peak_kib: i64, delta_peak_kib: i64) -> text:
     if pid_peak_kib > 0 and pid_peak_kib >= delta_peak_kib: return "per-pid"
     if delta_peak_kib > 0: "host-delta" else: "none"
+
+# Windows native peak commit (owner 2026-12-16: "win memory check use native").
+# commit_peak_kib is the running max of the reaped workers' own
+# PeakPagefileUsage (process_last_child_peak_commit_kib): real commit, not the
+# working-set floor, and not the host delta that also counts every other live
+# worker. Once any worker reported one it is the persisted record and the
+# logged figure; <= 0 (non-Windows, or nothing reaped yet) keeps the
+# max(per-pid, delta) figure unchanged. A worker's own child processes are not
+# in PeakPagefileUsage (workers are not spawned in a Job Object). The record
+# never drops below the measured per-pid peak (a working set of shared or
+# file-backed pages can exceed commit).
+# reason: pure KiB choice between the measured commit and the selected peak
+@allow(primitive_api)
+pub fn shard_worker_record_peak_kib_v1(observed_peak_kib: i64, commit_peak_kib: i64, pid_peak_kib: i64) -> i64:
+    if commit_peak_kib <= 0: return observed_peak_kib
+    if pid_peak_kib > commit_peak_kib: pid_peak_kib else: commit_peak_kib
+
+# In-run record value. On a host that measures commit (Windows) only the
+# measured commit is persisted mid-run: the record is a monotone max, so a
+# delta persisted before the first reap would outrank every later commit.
+# 0 = nothing to persist yet. Other hosts persist observed_peak_kib, as before.
+# reason: pure KiB choice of the mid-run persisted worker peak
+@allow(primitive_api)
+pub fn shard_worker_inrun_record_kib_v1(observed_peak_kib: i64, commit_peak_kib: i64, pid_peak_kib: i64, commit_host: bool) -> i64:
+    if not commit_host: return observed_peak_kib
+    if commit_peak_kib <= 0: return 0
+    shard_worker_record_peak_kib_v1(observed_peak_kib, commit_peak_kib, pid_peak_kib)
+
+# Source label for shard_worker_record_peak_kib_v1.
+# reason: names the KiB source of the persisted/logged worker peak
+@allow(primitive_api)
+pub fn shard_worker_record_source_v1(pid_peak_kib: i64, delta_peak_kib: i64, commit_peak_kib: i64) -> text:
+    if commit_peak_kib > 0: return "per-pid-commit"
+    shard_worker_peak_source_v1(pid_peak_kib, delta_peak_kib)
 
 # One loud line when a SIMPLE_*_SHARD_WORKER_KB override does not set the
 # worker price (a recorded peak x 1.25 or this run's live peak outranks it);

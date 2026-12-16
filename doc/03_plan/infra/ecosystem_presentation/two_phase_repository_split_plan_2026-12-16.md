@@ -184,3 +184,16 @@ Per project priority, **Caret Suite (`llm_caret`, `scv` gateway, `orchestrator`,
 - **Simply Catalog:** Registered in `ormastes/simply` PR `#14` (`65b4321e2d6793585a11067f18daad9e0c0fc230`) under `developer-tools`.
 - **Parent Freeze & Boundary:** `src/app/{llm_caret,scv,orchestrator,devhub,dev_server}` are marked `phase1_frozen` in `config/check/frozen_migrated_sources.sdn` (allowing `README.md PROJECT.md` or commits carrying `Allow-Frozen-Legacy-Update: <id>` for `plan12` P5 maintenance backports). Core compiler SCV (`src/compiler/80.driver/scv/`, 191 files) stays in `ormastes/simple`.
 - **Handoff Ledger & Phase 2 Seams:** Recorded in `doc/03_plan/infra/ecosystem_presentation/repo_split_caret_cohort_handoff_2026-12-16.sdn`.
+
+---
+
+## 10. All Remaining Phase 1 Cohorts Complete (`2026-12-16`)
+
+All remaining Phase 1 ecosystem cohorts are reconciled into their canonical repositories, registered in `ormastes/simply` PR `#15` (`24bad8f2ca0f9a5b197aecab071b197c9fcd6dc8`), and frozen in `config/check/frozen_migrated_sources.sdn` (**14** total `phase1_frozen` prefixes):
+
+- `simple.nvim` (`786d8cc7ee`, PR `#1`, `src/app/nvim_plugin`)
+- `simple-erp` (`6f3c1915cf`, PR `#1`, `examples/12_business/simple_erp`)
+- `simple-browser` (`10438938c0`, PR `#1`, `src/app/browser`; `examples/11_advanced/browser` gitlink preserved)
+- `simple-ide` + `simple-office` (`251a6fc17e`, PR `#1`, `src/app/ide` + `src/app/office`)
+- `simple-os` (`6058f1ef9e`, PR `#1`, `src/os` + `examples/09_embedded/simple_os`)
+- Handoff ledger & Phase 2 blockers: `doc/03_plan/infra/ecosystem_presentation/repo_split_phase1_remaining_handoff_2026-12-16.sdn`.

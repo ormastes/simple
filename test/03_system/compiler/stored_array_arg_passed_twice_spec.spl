@@ -1,0 +1,72 @@
+# @tag:in-development
+# @tag:system,compiler
+# Tracks: doc/08_tracking/bug/db/stored_array_copy_arg_passed_twice_to_storing_callee_2026-12-15.sdn
+"""
+Array passed twice to a callee that stores both parameters (compiled lane).
+
+`fn mk(a: [i64], b: [i64]) -> P: P(a: a, b: b)` called as `mk(v, v)` must
+give `w.a` and `w.b` their own value copies. On the seed's compiled lane the
+call result kept one handle twice, so `w.b[0] = 9` showed through `w.a` (9;
+the interpreter gives 1), and a write through the result of `keep(v)` showed
+through `v`. The scenarios run in a child `run` of the binary under test.
+
+In development until the seed is redeployed: the fix is in the seed's MIR
+lowering (stored_array_copy.rs, passed-argument rule), so a deployed seed
+built before it stays red.
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.io.file_ops.{file_exists}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+
+val FIXTURE: text = "test/03_system/compiler/fixtures/stored_array_arg_passed_twice/main.spl"
+
+fn simple_binary() -> text:
+    val configured = env_get("SIMPLE_BIN") ?? ""
+    if configured != "" and file_exists(configured):
+        return configured
+    if val Some(exe) = self_exe_path():
+        return exe
+    "bin/simple"
+
+fn run_fixture() -> text:
+    val (out, err, code) = process_run(simple_binary(), ["run", FIXTURE])
+    if code != 0:
+        print out
+        print err
+    out
+
+describe "array passed twice to a storing callee":
+    it "keeps the two stored fields distinct":
+        expect(run_fixture()).to_contain("twice=1 ")
+
+    it "keeps distinct fields for two aliased locals":
+        expect(run_fixture()).to_contain("aliased=1 ")
+
+    it "keeps three stored fields distinct":
+        expect(run_fixture()).to_contain("three=11 ")
+
+    it "does not write the source through a callee that keeps one parameter":
+        expect(run_fixture()).to_contain("keep_one=1 ")
+
+    it "does not write the source through the written call result":
+        expect(run_fixture()).to_contain("holder=1 ")
+
+    it "keeps fields distinct in a returned call result":
+        expect(run_fixture()).to_contain("returned=1 ")
+
+    it "keeps a read-only parameter off a buffer the same call writes":
+        expect(run_fixture()).to_contain("addret=302 ")
+
+    it "keeps fields distinct when one field place is passed twice":
+        expect(run_fixture()).to_contain("fieldplace=11")
+
+    it "keeps fields distinct when the call result is returned through a local":
+        expect(run_fixture()).to_contain("returned_local=1 ")
+
+    it "keeps fields distinct when the call result is passed on directly":
+        expect(run_fixture()).to_contain("nested=1 ")
+
+    it "does not copy into a result built by iterating the argument":
+        expect(run_fixture()).to_contain("iterated=31")
