@@ -24,7 +24,7 @@ use super::func_id_table::FuncIdTable;
 use super::instr::compile_function_body;
 use super::mir_inline::inline_small_pure_functions;
 use super::runtime_sffi::runtime_funcs_for_target;
-use super::shared::{build_mir_signature, create_body_stub, expand_with_outlined};
+use super::shared::{build_mir_signature, create_body_stub, expand_with_outlined, expand_with_outlined_consuming};
 
 /// Common error type for codegen backends
 #[derive(Error, Debug)]
@@ -2753,6 +2753,7 @@ impl<M: Module> CodegenBackend<M> {
                             break;
                         }
                     }
+                    crate::mem_trace::release_thread_heap();
                 });
                 job_txs.push(job_tx);
             }
@@ -3231,17 +3232,69 @@ impl<M: Module> CodegenBackend<M> {
         Ok(())
     }
 
+    /// Drop symbol/declaration/IR scratch tables once codegen and finalization
+    /// have published executable addresses, keeping `self.module` intact.
+    pub fn release_compile_tables(&mut self) {
+        self.module.clear_context(&mut self.ctx);
+        self.ctx = Context::new();
+        self.func_ids = FuncIdTable::default();
+        self.runtime_funcs.clear();
+        self.global_ids.clear();
+        self.import_map = Arc::new(HashMap::new());
+        self.ambiguous_names = Arc::new(HashSet::new());
+        self.referenced_globals = None;
+        self.use_map.clear();
+        self.data_exports = Arc::new(HashSet::new());
+        self.fn_arities = Arc::new(HashMap::new());
+        self.function_return_types.clear();
+        self.enum_defs = Arc::new(HashMap::new());
+        self.vtable_data_ids.clear();
+        self.vtable_type_ids.clear();
+        self.vtable_trait_redirects.clear();
+        self.global_vtable_trait_redirects = Arc::new(BTreeMap::new());
+        self.codegen_isa = None;
+        self.capture_code = None;
+    }
+
     /// Compile all functions from a MIR module (with outlining expansion)
     pub fn compile_all_functions(&mut self, mir: &MirModule) -> BackendResult<Vec<MirFunction>> {
+        self.compile_all_functions_inner(mir, None, None, None)
+    }
+
+    /// Consume `mir.functions` during outlining expansion so the duplicate
+    /// pre-expansion MIR function pool is freed before inlining and codegen.
+    pub fn compile_all_functions_consuming(&mut self, mir: &mut MirModule) -> BackendResult<Vec<MirFunction>> {
+        let source_names: HashSet<String> = mir.functions.iter().map(|source| source.name.clone()).collect();
+        let fn_value_targets = super::closure_boxed_entry::collect_fn_value_targets(mir);
+        let input_len = mir.functions.len();
+        let raw_functions = std::mem::take(&mut mir.functions);
+        self.compile_all_functions_inner(
+            mir,
+            Some((input_len, raw_functions)),
+            Some(source_names),
+            Some(fn_value_targets),
+        )
+    }
+
+    fn compile_all_functions_inner(
+        &mut self,
+        mir: &MirModule,
+        consumed_functions: Option<(usize, Vec<MirFunction>)>,
+        precomputed_source_names: Option<HashSet<String>>,
+        precomputed_fn_value_targets: Option<super::closure_boxed_entry::FnValueTargets>,
+    ) -> BackendResult<Vec<MirFunction>> {
         let native_trace = std::env::var("SIMPLE_NATIVE_BUILD_RUST_TRACE").ok().as_deref() == Some("1");
+        let input_len = consumed_functions
+            .as_ref()
+            .map_or(mir.functions.len(), |(len, _)| *len);
         if native_trace {
-            eprintln!(
-                "[rust-jit] compile_all expand start input_functions={}",
-                mir.functions.len()
-            );
+            eprintln!("[rust-jit] compile_all expand start input_functions={input_len}");
         }
         // Expand with outlined functions for body_block users
-        let functions = expand_with_outlined(mir);
+        let functions = match consumed_functions {
+            Some((_, raw)) => expand_with_outlined_consuming(raw),
+            None => expand_with_outlined(mir),
+        };
         if native_trace {
             eprintln!(
                 "[rust-jit] compile_all dedupe start expanded_functions={}",
@@ -3281,7 +3334,11 @@ impl<M: Module> CodegenBackend<M> {
         // before referenced_call_names so helper callees are declared.
         let mut functions =
             super::cold_outline::outline_cold_branch_calls(functions, &self.function_return_types);
-        super::closure_boxed_entry::record_named_fn_value_facts(mir, &mut functions);
+        if let Some(ref targets) = precomputed_fn_value_targets {
+            super::closure_boxed_entry::record_named_fn_value_facts_with(targets, &mut functions);
+        } else {
+            super::closure_boxed_entry::record_named_fn_value_facts(mir, &mut functions);
+        }
         // Mark after inlining and outlining, so generated helper bodies are
         // sandboxed too.
         if let Some(state_addr) = self.sandbox_state_addr {
@@ -3384,12 +3441,21 @@ impl<M: Module> CodegenBackend<M> {
         let factories = if self.trusted_closure_runtime && !crate::runtime_profile::is_profiling_active()
             && std::env::var_os("SIMPLE_ALLOW_STUB_FALLBACK").is_none()
         {
-            super::fresh_closure_factory::candidates(&functions, &self.func_ids, mir)
+            super::fresh_closure_factory::candidates_with_source_names(
+                &functions,
+                &self.func_ids,
+                mir,
+                precomputed_source_names.as_ref(),
+            )
         } else {
             Vec::new()
         };
         self.emit_boxed_closure_entries(&functions)?;
-        self.emit_boxed_fn_value_entries(mir, &functions)?;
+        if let Some(ref targets) = precomputed_fn_value_targets {
+            self.emit_boxed_fn_value_entries_with(targets, mir, &functions)?;
+        } else {
+            self.emit_boxed_fn_value_entries(mir, &functions)?;
+        }
         if !factories.is_empty()
             && super::fresh_closure_factory::imports_are_canonical(&self.module, &self.func_ids, &self.runtime_funcs)
         {

@@ -535,10 +535,24 @@ pub fn get_body_kind(
 /// This is used by both AOT and JIT backends to handle actors, generators, and futures
 /// by extracting their body blocks into separate functions.
 pub fn expand_with_outlined(mir: &MirModule) -> Vec<MirFunction> {
-    let mut functions = mir.functions.clone();
+    expand_with_outlined_consuming(mir.functions.clone())
+}
+
+/// Consume `functions` and append outlined actor/generator/future/lambda bodies
+/// without duplicating the entire input `Vec<MirFunction>`.
+pub fn expand_with_outlined_consuming(mut functions: Vec<MirFunction>) -> Vec<MirFunction> {
+    let orig_len = functions.len();
     let mut seen = HashSet::new();
 
-    for func in &mir.functions {
+    for idx in 0..orig_len {
+        let has_outlined = functions[idx]
+            .blocks
+            .iter()
+            .any(|b| b.instructions.iter().any(|inst| get_body_kind(inst).is_some()));
+        if !has_outlined {
+            continue;
+        }
+        let func = functions[idx].clone();
         // Liveness only matters for functions that own an outlined body;
         // computing it for all ~4,300 JIT functions cost ~150 ms of startup.
         let mut live_ins_map = None;
@@ -558,7 +572,7 @@ pub fn expand_with_outlined(mir: &MirModule) -> Vec<MirFunction> {
 
                     // Create outlined function from parent
                     let outlined = create_outlined_function(
-                        func,
+                        &func,
                         &name,
                         body_block,
                         kind,

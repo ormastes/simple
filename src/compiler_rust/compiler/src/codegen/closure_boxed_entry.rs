@@ -121,21 +121,31 @@ impl<M: Module> CodegenBackend<M> {
         mir: &crate::mir::MirModule,
         functions: &[MirFunction],
     ) -> BackendResult<()> {
+        let targets = collect_fn_value_targets(mir);
+        self.emit_boxed_fn_value_entries_with(&targets, mir, functions)
+    }
+
+    pub fn emit_boxed_fn_value_entries_with(
+        &mut self,
+        targets: &FnValueTargets,
+        mir: &crate::mir::MirModule,
+        functions: &[MirFunction],
+    ) -> BackendResult<()> {
         let trace = std::env::var("SIMPLE_NATIVE_BUILD_RUST_TRACE").ok().as_deref() == Some("1");
-        for name in named_fn_value_targets(mir) {
+        for name in &targets.named {
             if trace {
                 eprintln!("[rust-jit] fn-value boxed entry for {name}");
             }
-            let Some(func) = functions.iter().find(|f| f.name == name) else {
+            let Some(func) = functions.iter().find(|f| &f.name == name) else {
                 continue;
             };
             self.emit_boxed_entry_for(func, false)?;
         }
-        for (name, params, ret) in imported_fn_value_targets(mir) {
+        for (name, params, ret) in &targets.imported {
             if trace {
                 eprintln!("[rust-jit] fn-value boxed entry for imported {name}");
             }
-            self.emit_boxed_import_entry(&name, params, ret)?;
+            self.emit_boxed_import_entry(name, params.clone(), *ret)?;
         }
         // Module-level `val G: fn(..) = F`: `generate_module_init` stores a
         // zero-capture closure over `F$boxed` in `G`, so every function named
@@ -626,22 +636,40 @@ pub fn fn_value_thunk_facts(params: &[TypeId], ret: TypeId) -> crate::mir::Lambd
 /// gets the same facts from its value type: its thunk
 /// (`emit_boxed_import_entry_resolved`) decodes and boxes through the same
 /// `unbox_arg` / `box_result`.
+pub struct FnValueTargets {
+    pub named: Vec<String>,
+    pub imported: Vec<(String, Vec<TypeId>, TypeId)>,
+}
+
+pub fn collect_fn_value_targets(mir: &crate::mir::MirModule) -> FnValueTargets {
+    FnValueTargets {
+        named: named_fn_value_targets(mir),
+        imported: imported_fn_value_targets(mir),
+    }
+}
+
 pub fn record_named_fn_value_facts(mir: &crate::mir::MirModule, functions: &mut [MirFunction]) {
-    let mut facts: std::collections::HashMap<String, crate::mir::LambdaBoundaryFacts> = named_fn_value_targets(mir)
-        .into_iter()
+    let targets = collect_fn_value_targets(mir);
+    record_named_fn_value_facts_with(&targets, functions);
+}
+
+pub fn record_named_fn_value_facts_with(targets: &FnValueTargets, functions: &mut [MirFunction]) {
+    let mut facts: std::collections::HashMap<String, crate::mir::LambdaBoundaryFacts> = targets
+        .named
+        .iter()
         .filter_map(|name| {
-            let target = functions.iter().find(|f| f.name == name)?;
+            let target = functions.iter().find(|f| &f.name == name)?;
             let params: Vec<TypeId> = target.params.iter().map(|p| p.ty).collect();
             let mut facts = fn_value_thunk_facts(&params, target.return_type);
             // A locally emitted thunk forwards a text word unchanged to this analysed body.
             facts.borrowed_text_word = target.named_text_borrow_word;
-            (facts.encode() != 0 || facts.borrowed_text_word != 0).then_some((name, facts))
+            (facts.encode() != 0 || facts.borrowed_text_word != 0).then_some((name.clone(), facts))
         })
         .collect();
-    for (name, params, ret) in imported_fn_value_targets(mir) {
-        let f = fn_value_thunk_facts(&params, ret);
+    for (name, params, ret) in &targets.imported {
+        let f = fn_value_thunk_facts(params, *ret);
         if f.encode() != 0 {
-            facts.entry(name).or_insert(f);
+            facts.entry(name.clone()).or_insert(f);
         }
     }
     if facts.is_empty() {
