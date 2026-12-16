@@ -1,0 +1,92 @@
+# @req REQ-SCV-GATEWAY-DRAFT-SYNC-001
+# @cover src/app/scv/gateway_commands_v1.spl 50%
+# @manual_section Draft gateway as a separate OS process
+
+"""
+# SCV Draft Gateway Process Spec
+
+Starts `gateway draft serve` from the shipped example config shape as a real
+child process on an ephemeral 127.0.0.1 port, round-trips PUT then GET through
+the client, compares bytes, stops the child and asserts it is gone.
+
+Run with `SIMPLE_BINARY=<path to simple>` (default `bin/local/simple`).
+
+## Recovery and troubleshooting
+
+- A graceful SIGTERM stop is not available in pure Simple today: the std
+  signal check is only polled, and the accept loop blocks. The child is
+  stopped with `process_kill` (SIGTERM, exit 143).
+- If the child never answers, the spec fails with `live_server_not_ready`.
+"""
+
+use std.spec.*
+use app.scv.gateway_draft_client_v1.*
+use compiler.driver.scv.gateway_draft_protocol_v1.*
+use std.common.crypto.sha256.{sha256_u8_hex}
+use std.io_runtime.{env_get, env_set, thread_sleep, time_now_monotonic_ms}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.tcp.{TcpListener}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw, file_write}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.path_identity.{path_final_existing}
+use std.nogc_sync_mut.io.process_ops.{process_spawn_async, process_kill, process_wait, process_is_running}
+
+val TMP_ROOT: text = get_temp_dir().replace("\\", "/")
+val TOKEN = "abcdefghijklmnopqrstuvwxyz012345"
+
+fn _free_port() -> i64:
+    var listener = match TcpListener.bind("127.0.0.1:0"):
+        case Ok(value): value
+        case Err(_): return -1
+    val port = match listener.local_addr():
+        case Ok(address): address.split(":")[1].to_i64() ?? -1
+        case Err(_): -1
+    val _ = listener.close()
+    port
+
+fn _client(port: i64) -> ScvGatewayDraftClientConfigV1:
+    ScvGatewayDraftClientConfigV1(endpoint: "http://127.0.0.1:{port}/scv/draft/v1", repository: "probe",
+        principal_id: "u1", allow_loopback_http: true, timeout_ms: 5000, tls_address: "")
+
+fn _credential() -> Result<text, text>:
+    Ok(TOKEN)
+
+describe "SCV draft gateway as a separate process":
+    it "serves put and get over loopback and the child is gone after stop":
+        val root = secure_temp_dir_raw(path_final_existing("{TMP_ROOT}").unwrap().path, "scv-draft-proc-v1-")
+        val store = root + "/store"
+        expect(file_write(root + "/.keep", "x")).to_equal(true)
+        val port = _free_port()
+        expect(port).to_be_greater_than(1023)
+        val cfg = root + "/gw.sdn"
+        val body = "version: 1\nlisten_host: \"127.0.0.1\"\nlisten_port: {port}\nstore_root: \"{store}\"\ngrants: [{repository: \"probe\", principal_id: \"u1\", bearer_token_env: \"SCV_PROC_TOKEN\", can_read: true, can_write: true}]\n"
+        expect(file_write(cfg, body)).to_equal(true)
+        val mk = process_wait(process_spawn_async("mkdir", [store]), 5000)
+        expect(mk).to_equal(0)
+        expect(env_set("SCV_PROC_TOKEN", TOKEN)).to_equal(true)
+        val binary = env_get("SIMPLE_BINARY") ?? "bin/local/simple"
+        val pid = process_spawn_async(binary, ["run", "src/app/scv/gateway_main.spl", "gateway", "draft", "serve",
+            "--config", cfg, "--development-loopback", "--reason", "process spec"])
+        expect(pid).to_be_greater_than(0)
+        val payload: [u8] = [0u8, 255u8, 10u8, 128u8, 7u8]
+        val digest = sha256_u8_hex(payload)
+        val put = ScvGatewayDraftRequestV1(version: 1, id: "p-1", repository: "probe", method: "put",
+            request_id: "proc-put-1", content_sha256: digest, bytes: payload)
+        var put_ok = false
+        val deadline = time_now_monotonic_ms() + 120000
+        while not put_ok and time_now_monotonic_ms() < deadline and process_is_running(pid):
+            match scv_gateway_draft_client_call_v1(_client(port), put, _credential):
+                case Ok(resp): put_ok = resp.state == "local_durable"
+                case Err(_): thread_sleep(1000)
+        expect(put_ok).to_equal(true)
+        val get = ScvGatewayDraftRequestV1(version: 1, id: "p-2", repository: "probe", method: "get",
+            request_id: "proc-get-1", content_sha256: digest, bytes: [])
+        match scv_gateway_draft_client_call_v1(_client(port), get, _credential):
+            case Ok(resp):
+                expect(resp.state).to_equal("local_readback")
+                expect(resp.payload).to_equal(payload)
+            case Err(err): fail("get failed: {err}")
+        expect(process_kill(pid)).to_equal(true)
+        val _w = process_wait(pid, 10000)
+        expect(process_is_running(pid)).to_equal(false)
+        val _d = dir_remove_all(root)
