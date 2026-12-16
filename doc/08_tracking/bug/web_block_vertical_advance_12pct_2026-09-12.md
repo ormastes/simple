@@ -81,3 +81,20 @@ line would be worse than filing.
 ## Lane disposition 2026-11-13 (p3-misc-b)
 
 cause still NOT isolated per in-file status (four candidates excluded by fixture); owner: web layout lane.
+## 2026-12-16 Chromium-oracle UA sweep (c1-web-layout)
+
+Edge/Chromium is on the Windows host (`msedge.exe --headless=new --dump-dom`), so the "cheapest next step" above was run
+(standards-mode fixture; without `<!DOCTYPE html>` Chromium's quirks mode drops the first margin and gives false deltas).
+21 UA element wrappers (h1-h4, p, blockquote, ul, ol, button, pre, hr, input, select, textarea, table, label, span, a,
+fieldset, dl, wrapped p) measured with `getBoundingClientRect()` against `simple_web_layout_debug_layout_by_id`:
+
+- Hypothesis 1 (per-element UA defaults) is **excluded for everything except `<pre>`**: all other elements match within 1 px
+  (fieldset 54 vs 53.6, a fractional rounding).
+- `<pre>`: Simple margin 16 / height 19, Chromium margin 13 / height 15. Chromium uses the 13 px monospace default size when
+  the inherited size is the keyword default. This explains a 10 px cumulative drift in the sweep, not the 12 % catalog gap.
+- Fix attempt reverted: forcing 13 px on `<pre>` whenever the inherited size is 16 px broke
+  `pre_newlines_and_overflow_wrap_normal_spec` (its Chrome 152 oracle has `body{font:16px/1.5}`: an AUTHORED size keeps
+  `<pre>` at 16 px). A correct fix needs an authored-font-size flag on `Style` (touches every Style constructor in
+  `decl_apply.spl`), left for the web layout lane.
+- Remaining candidates: card padding/border classes and catalog-specific CSS (hypotheses 2 and 3 of this doc).
+Status stays **open**; lead decides whether to keep it as a tracked investigation.
