@@ -1,0 +1,115 @@
+# @cover src/compiler/70.backend/backend/_MirToLlvm/core_codegen.spl 1%
+# @cover src/compiler/70.backend/backend/_MirToLlvm/asm_constraints_helpers.spl 1%
+# Purpose and audience: executable evidence for backend and runtime engineers that the textual
+# LLVM backend's recoverable-unwind lowering builds, links and behaves on POSIX ELF x86-64.
+# @req REQ-SSPEC-UNIT
+# @tag:unix
+"""Recoverable unwind: MirToLlvm IR built with clang, linked, executed.
+
+Bug recoverable_unwind_backend_abi_missing_2026-08-25. Surface try/catch has
+no parser production yet, so this spec builds the MIR directly: a thrower
+(Throw 73, tag 1001), a callee that returns 5, catchers over protected
+CallTerminators, and a rethrower whose cleanup edge Resumes. MirToLlvm
+translates the module; run_recoverable_unwind_llvm_exec.shs compiles it at
+-O0 and -O2 with clang, links it with runtime_native.c and a C driver, and
+runs it, plus once with no frame (uncaught -> abort, exit 134).
+
+Before the fix the module named the frame ABI without declaring it (clang:
+"use of undefined value"), marked the catcher `readonly alwaysinline`
+because protected calls are terminators, and runtime_native.c had no
+rt_exception_* definitions at all.
+"""
+use std.spec
+use std.spec.step
+use compiler.mir.mir_instructions.*
+use compiler.mir.mir_types.*
+use compiler.mir.mir.*
+use compiler.hir.hir_types.{SymbolId}
+use compiler.backend.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+
+extern fn rt_file_write_text(path: text, content: text) -> bool
+extern fn rt_process_run(cmd: text, args: [text]) -> (text, text, i64)
+
+val UW_IR_PATH = "build/test-artifacts/recoverable_unwind_llvm_exec/uw.ll"
+
+fn uw_local(id: i64) -> MirLocal:
+    MirLocal(id: LocalId(id: id), name: nil, type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false)
+
+fn uw_block(id: i64, term: MirTerminator) -> MirBlock:
+    MirBlock(id: BlockId.new(id), label: nil, instructions: [], terminator: term)
+
+fn uw_function(sym: i64, name: text, locals: [MirLocal], blocks: [MirBlock]) -> MirFunction:
+    MirFunction(
+        symbol: SymbolId.new(sym), name: name,
+        signature: MirSignature(params: [], return_type: MirType.i64(), is_variadic: false),
+        locals: locals, blocks: blocks, entry_block: BlockId.new(0), span: nil,
+        generic_params: [], is_generic_template: false, specialization_of: nil,
+        type_bindings: {}, layout_phase: nil, is_kernel: false, gpu_target: "",
+        gpu_backend_order: "", is_export_c: false, export_name: "",
+        has_fast_math: false, unroll_factor: 0, pipeline_ii: 0, memory_banks: 0,
+        )
+
+fn uw_named(name: text) -> MirOperand:
+    MirOperand(kind: MirOperandKind.Const(MirConstValue.Str(name), MirType.i64()))
+
+fn uw_protected_call(callee: text) -> MirTerminator:
+    # normal result -> local 2 (bb1), unwind payload/tag -> locals 0/1 (bb2)
+    MirTerminator.CallTerminator(
+        Some(LocalId(id: 2)), uw_named(callee), [], BlockId.new(1), Some(BlockId.new(2)),
+        Some(LocalId(id: 0)), Some(LocalId(id: 1)))
+
+fn uw_catcher(sym: i64, name: text, callee: text, unwind_term: MirTerminator) -> MirFunction:
+    uw_function(sym, name, [uw_local(0), uw_local(1), uw_local(2)], [
+        uw_block(0, uw_protected_call(callee)),
+        uw_block(1, MirTerminator.Ret(Some(mir_operand_copy(LocalId(id: 2))))),
+        uw_block(2, unwind_term)
+    ])
+
+fn uw_module() -> MirModule:
+    val ret_payload = MirTerminator.Ret(Some(mir_operand_copy(LocalId(id: 0))))
+    val ret_tag = MirTerminator.Ret(Some(mir_operand_copy(LocalId(id: 1))))
+    val resume = MirTerminator.Resume(mir_operand_copy(LocalId(id: 0)), mir_operand_copy(LocalId(id: 1)))
+    val fns = [
+        uw_function(1, "uw_thrower", [], [uw_block(0, MirTerminator.Throw(mir_operand_const_int(73), mir_operand_const_int(1001)))]),
+        uw_function(2, "uw_normal", [], [uw_block(0, MirTerminator.Ret(Some(mir_operand_const_int(5))))]),
+        uw_catcher(3, "uw_catch_thrower", "uw_thrower", ret_payload),
+        uw_catcher(4, "uw_catch_normal", "uw_normal", ret_payload),
+        uw_catcher(5, "uw_catch_tag", "uw_thrower", ret_tag),
+        uw_catcher(6, "uw_rethrow", "uw_thrower", resume),
+        uw_catcher(7, "uw_catch_rethrow", "uw_rethrow", ret_payload)
+    ]
+    var functions: Dict<SymbolId, MirFunction> = {}
+    for f in fns:
+        functions[f.symbol] = f
+    MirModule(name: "uw.exec", functions: functions, statics: {}, constants: {}, types: {})
+
+fn uw_ir() -> text:
+    MirToLlvm.create("uw.exec", CodegenTarget.X86_64, nil).translate_module(uw_module())
+
+fn uw_run() -> (text, text, i64):
+    val ir = uw_ir()
+    rt_process_run("mkdir", ["-p", "build/test-artifacts/recoverable_unwind_llvm_exec"])
+    rt_file_write_text(UW_IR_PATH, ir)
+    rt_process_run("sh", ["test/01_unit/compiler/backend/run_recoverable_unwind_llvm_exec.shs", UW_IR_PATH])
+
+val _uw = uw_run()
+
+describe "recoverable unwind through the textual LLVM backend":
+    it "builds, links and runs the emitted module":
+        # @req REQ-SSPEC-UNIT
+        step("clang -O0/-O2 the MirToLlvm module, link with runtime_native.c, run")
+        expect(_uw.1.contains("error")).to_equal(false)
+        expect(_uw.2).to_equal(0)
+
+    it "catches a throw, keeps the normal result, carries the tag and rethrows":
+        # @req REQ-SSPEC-UNIT
+        step("Every frame is balanced after the four catches at both levels")
+        expect(_uw.0.contains("O0 UNWIND caught=73 normal=5 tag=1001 rethrow=73 depth=0")).to_equal(true)
+        expect(_uw.0.contains("O2 UNWIND caught=73 normal=5 tag=1001 rethrow=73 depth=0")).to_equal(true)
+
+    it "aborts an uncaught throw instead of returning":
+        # @req REQ-SSPEC-UNIT
+        step("A throw with no frame ends the process with SIGABRT")
+        expect(_uw.0.contains("O0 UNCAUGHT rc=134 fatal: uncaught Simple exception")).to_equal(true)
+        expect(_uw.0.contains("O2 UNCAUGHT rc=134 fatal: uncaught Simple exception")).to_equal(true)

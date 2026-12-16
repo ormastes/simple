@@ -72,6 +72,7 @@ const volatile int rt_alloc_observer_native_owner_v1 = 1;
 #include "platform/runtime_windows_private_root.h"
 #include <math.h>
 #include <signal.h>
+#include <setjmp.h>
 #include <time.h>
 #include <stdatomic.h>
 #if defined(__has_include)
@@ -292,6 +293,110 @@ int64_t rt_random_hex(int64_t len) {
     int64_t result = rt_string_new((const uint8_t*)encoded, (uint64_t)(byte_len * 2));
     free(encoded);
     return result;
+}
+
+/* Recoverable exception transport is deliberately separate from host/C++
+ * unwinding. Pure Simple MIR owns try/catch/finally semantics; this capsule
+ * supplies bounded thread-local storage and non-local transfer only. */
+#define RT_EXCEPTION_FRAME_CAPACITY 64
+
+typedef struct RtExceptionFrame {
+    jmp_buf environment;
+    int64_t payload;
+    int64_t type_tag;
+} RtExceptionFrame;
+
+typedef struct RtExceptionThreadState {
+    RtExceptionFrame frames[RT_EXCEPTION_FRAME_CAPACITY];
+    uint32_t depth;
+    int64_t caught_type_tag;
+} RtExceptionThreadState;
+
+static _Thread_local RtExceptionThreadState rt_exception_state;
+
+void* rt_exception_frame_push(void) {
+    RtExceptionThreadState* state = &rt_exception_state;
+    if (state->depth >= RT_EXCEPTION_FRAME_CAPACITY) {
+        fputs("fatal: recoverable exception frame capacity exceeded\n", stderr);
+        abort();
+    }
+    RtExceptionFrame* frame = &state->frames[state->depth++];
+    frame->payload = 0;
+    frame->type_tag = 0;
+    return (void*)&frame->environment;
+}
+
+void rt_exception_frame_pop(void) {
+    RtExceptionThreadState* state = &rt_exception_state;
+    if (state->depth == 0) {
+        fputs("fatal: recoverable exception frame underflow\n", stderr);
+        abort();
+    }
+    state->depth--;
+}
+
+int64_t rt_exception_peek_payload(void) {
+    RtExceptionThreadState* state = &rt_exception_state;
+    if (state->depth == 0) return 0;
+    return state->frames[state->depth - 1].payload;
+}
+
+int64_t rt_exception_peek_type_tag(void) {
+    RtExceptionThreadState* state = &rt_exception_state;
+    if (state->depth == 0) return 0;
+    return state->frames[state->depth - 1].type_tag;
+}
+
+int64_t rt_exception_frame_finish(int64_t setjmp_status) {
+    RtExceptionThreadState* state = &rt_exception_state;
+    if (setjmp_status == 0) return 0;
+    if (state->depth == 0) {
+        fputs("fatal: recoverable exception frame finish underflow\n", stderr);
+        abort();
+    }
+    state->caught_type_tag = state->frames[state->depth - 1].type_tag;
+    state->depth--;
+    return setjmp_status;
+}
+
+RtExceptionCapture rt_exception_frame_capture(int64_t setjmp_status) {
+    RtExceptionCapture capture = {0, setjmp_status};
+    RtExceptionThreadState* state = &rt_exception_state;
+    if (setjmp_status == 0) return capture;
+    if (state->depth == 0) {
+        fputs("fatal: recoverable exception frame capture underflow\n", stderr);
+        abort();
+    }
+    RtExceptionFrame* frame = &state->frames[state->depth - 1];
+    capture.payload = frame->payload;
+    state->caught_type_tag = frame->type_tag;
+    state->depth--;
+    return capture;
+}
+
+int64_t rt_exception_caught_type_tag(void) { return rt_exception_state.caught_type_tag; }
+int64_t rt_exception_frame_depth(void) { return (int64_t)rt_exception_state.depth; }
+int64_t rt_exception_frame_capacity(void) { return RT_EXCEPTION_FRAME_CAPACITY; }
+int64_t __simple_exception_type_tag(void) { return rt_exception_state.caught_type_tag; }
+int64_t __simple_exception_set_type_tag(int64_t type_tag) {
+    rt_exception_state.caught_type_tag = type_tag;
+    return type_tag;
+}
+
+void rt_exception_throw(int64_t payload, int64_t type_tag) {
+    RtExceptionThreadState* state = &rt_exception_state;
+    if (state->depth == 0) {
+        fputs("fatal: uncaught Simple exception\n", stderr);
+        abort();
+    }
+    RtExceptionFrame* frame = &state->frames[state->depth - 1];
+    frame->payload = payload;
+    frame->type_tag = type_tag;
+    longjmp(frame->environment, 1);
+}
+
+void rt_exception_resume(int64_t payload, int64_t type_tag) {
+    rt_exception_throw(payload, type_tag);
 }
 
 static int rt_dir_create_all_cpath(const char* path);
@@ -18485,7 +18590,8 @@ bool rt_file_unlock(int64_t handle) {
  * negative read size is a caller bug, not an OS failure. The seed interpreter
  * (interpreter_extern/io_file.rs) and the self-hosted interpreter
  * (interpreter_run_abi.spl) raise with the texts below; the C runtime has no
- * catchable raise (rt_exception_throw is declared, never defined), so it
+ * text-carrying raise (rt_exception_throw moves two i64 words to a frame the
+ * compiler pushed; no frame is guaranteed at an extern call), so it
  * panics. Genuine OS failures keep their -1 / NIL / false results. */
 static void rt_io_file_contract_raise(const char* msg) {
     spl_panic(msg);

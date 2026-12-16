@@ -120,3 +120,33 @@ Mach-O / RV32 rejection diagnostics in a seed-runnable spec.
 ## Lane disposition 2026-11-13 (p3-misc-b)
 
 Not pursued in this lane: BLOCKED 2026-11-11 (lane compiler6): closure needs the self-hosted native lane on POSIX ELF. Not chaseable on a Windows seed lane.
+## Addendum 2026-12-17 (closeout1-l6-native): runtime restored, textual LLVM executed on x86-64 ELF
+
+The "Source implementation update" above had gone stale. `4edef8fab8e`
+(2026-08-26) deleted every `rt_exception_*` definition from
+`runtime_native.c`, so no native program using the ABI could link. This lane:
+
+* restores the frame ABI byte-for-byte from `4edef8fab8e~1`;
+* declares the frame ABI and `_setjmp(ptr) returns_twice` in
+  `emit_runtime_declarations`. The emitted module called them undeclared;
+* makes the attribute scan read terminators, so protected-call functions are
+  `noinline` and not `readonly alwaysinline`;
+* makes `ssa_block_id_value` read `block.id`. Under the seed with the
+  frontend loaded, the `BlockId(raw_id)` pattern bound to the frontend's
+  `BlockId(i64)` variant and every block got the entry allocas.
+
+`test/01_unit/compiler/backend/recoverable_unwind_llvm_native_exec_spec.spl`
+builds MIR for a thrower, a catcher, a normal callee, a tag reader and a
+Resume rethrower. It lowers them with MirToLlvm, compiles with clang at -O0
+and -O2, links with `runtime_native.c`, and runs them. The spec is RED at base
+(0/3) and GREEN after (3/3): `caught=73 normal=5 tag=1001 rethrow=73 depth=0`,
+and the uncaught case exits 134.
+
+Still open:
+
+* a rebuilt release CLI;
+* AArch64 and RV64 execution;
+* the direct selectors;
+* items 1-4;
+* the owner decision on the rt-dual ratchet for the 11 C-only `rt_exception_*`
+  symbols.

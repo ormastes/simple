@@ -1203,6 +1203,7 @@ impl MirTextCodegen for MirToLlvm:
 
         var has_store = false
         var has_call = false
+        var has_recoverable_unwind = false
         var inst_count = 0
         var scan_block_i = 0
         while scan_block_i < body.blocks.len():
@@ -1234,6 +1235,23 @@ impl MirTextCodegen for MirToLlvm:
                         has_call = true
                     case _: ()
                 scan_inst_i = scan_inst_i + 1
+            # Throw, Resume and a protected CallTerminator are terminators,
+            # not instructions, so the loop above never saw them: a function
+            # whose only call was protected was marked `readonly` (LLVM may
+            # then drop the call) and, being small, `alwaysinline`, which
+            # would copy its `_setjmp` into every caller.
+            match block.terminator:
+                case CallTerminator(_, _, _, _, unwind, _, _):
+                    has_call = true
+                    if unwind.?:
+                        has_recoverable_unwind = true
+                case Throw(_, _):
+                    has_call = true
+                    has_recoverable_unwind = true
+                case Resume(_, _):
+                    has_call = true
+                    has_recoverable_unwind = true
+                case _: ()
             scan_block_i = scan_block_i + 1
         if bootstrap_debug:
             print "[mir-to-llvm] function:scan {name}"
@@ -1330,7 +1348,11 @@ impl MirTextCodegen for MirToLlvm:
         var attrs = " nounwind" + placement_attrs
         if is_readonly and not placement_naked and not (self.xray_flag_guard and xray_mode > 0):
             attrs = attrs + " readonly"
-        if ((is_small and xray_mode == 0) or self.fn_inline.has(name)) and not placement_naked:
+        # A `_setjmp` caller must stay a real frame: inlining it would move the
+        # jmp_buf owner into the caller and break the frame-depth contract.
+        if has_recoverable_unwind and not placement_naked:
+            attrs = attrs + " noinline"
+        elif ((is_small and xray_mode == 0) or self.fn_inline.has(name)) and not placement_naked:
             attrs = attrs + " alwaysinline"
         if not self.xray_flag_guard:
             attrs = attrs + llvm_xray_function_attrs(xray_mode, self.xray_module_on)

@@ -1,0 +1,81 @@
+# @cover src/runtime/runtime_native.c 1%
+# Purpose and audience: prevention contract for backend and runtime engineers; no compiler needed.
+# @req REQ-SSPEC-UNIT
+"""Every rt_exception_* symbol a backend lowering references has a C definition.
+
+Prevention for bug recoverable_unwind_backend_abi_missing_2026-08-25. The
+runtime half was once deleted by a stale snapshot (4edef8fab8e) with every
+gate green, because declarations in runtime.h and call sites in the
+backends are only text. This spec reads the textual LLVM emitter and the
+three direct selectors, collects the runtime symbols their unwind lowering
+calls, and requires a definition (not a declaration) for each one in
+src/runtime/runtime_native.c.
+"""
+use std.spec
+use std.spec.step
+
+extern fn rt_file_read_text(path: text) -> text
+
+val UNWIND_RUNTIME_SYMBOLS = [
+    "rt_exception_frame_push", "rt_exception_frame_pop", "rt_exception_frame_capture",
+    "rt_exception_frame_finish", "rt_exception_peek_payload", "rt_exception_peek_type_tag",
+    "rt_exception_caught_type_tag", "rt_exception_frame_depth", "rt_exception_frame_capacity",
+    "rt_exception_throw", "rt_exception_resume"
+]
+
+val UNWIND_BACKEND_SOURCES = [
+    "src/compiler/70.backend/backend/_MirToLlvm/core_codegen.spl",
+    "src/compiler/70.backend/backend/native/isel_x86_64.spl",
+    "src/compiler/70.backend/backend/native/isel_aarch64.spl",
+    "src/compiler/70.backend/backend/native/isel_riscv64.spl"
+]
+
+fn defined_in_runtime(runtime_c: text, symbol: text) -> bool:
+    # A definition is an unindented `<symbol>(<params>) {`; a
+    # prototype ends in `);` and a mention in a comment has no `{`.
+    for line in runtime_c.split("\n"):
+        if line.contains(" " + symbol + "(") and line.contains(") {") and not line.starts_with(" "):
+            return true
+    false
+
+fn undefined_used_symbols() -> [text]:
+    val runtime_c = rt_file_read_text("src/runtime/runtime_native.c")
+    var backend_text = ""
+    for path in UNWIND_BACKEND_SOURCES:
+        backend_text = backend_text + rt_file_read_text(path)
+    var missing: [text] = []
+    for symbol in UNWIND_RUNTIME_SYMBOLS:
+        if backend_text.contains(symbol) and not defined_in_runtime(runtime_c, symbol):
+            missing = missing.push(symbol)
+    missing
+
+fn used_symbol_count() -> i64:
+    var backend_text = ""
+    for path in UNWIND_BACKEND_SOURCES:
+        backend_text = backend_text + rt_file_read_text(path)
+    var n = 0
+    for symbol in UNWIND_RUNTIME_SYMBOLS:
+        if backend_text.contains(symbol):
+            n = n + 1
+    n
+
+describe "recoverable unwind runtime symbols":
+    it "the backends reference the frame ABI (the scan is not vacuous)":
+        # @req REQ-SSPEC-UNIT
+        step("Count rt_exception_* symbols referenced by the four lowerings")
+        expect(used_symbol_count()).to_be_greater_than(3)
+
+    it "every referenced symbol is defined in runtime_native.c":
+        # @req REQ-SSPEC-UNIT
+        step("Require a C definition for each referenced symbol")
+        expect(undefined_used_symbols()).to_equal([])
+
+    it "the declared-only helpers are defined as well":
+        # @req REQ-SSPEC-UNIT
+        step("Every header-declared frame function has a body")
+        val runtime_c = rt_file_read_text("src/runtime/runtime_native.c")
+        var missing: [text] = []
+        for symbol in UNWIND_RUNTIME_SYMBOLS:
+            if not defined_in_runtime(runtime_c, symbol):
+                missing = missing.push(symbol)
+        expect(missing).to_equal([])

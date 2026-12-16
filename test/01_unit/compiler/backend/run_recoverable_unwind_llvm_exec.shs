@@ -1,0 +1,31 @@
+#!/bin/sh
+# Build and execute MirToLlvm-emitted recoverable-unwind IR against the C
+# runtime. Usage: run_recoverable_unwind_llvm_exec.shs <module.ll>
+# Prints one "UNWIND ..." line per optimisation level and the uncaught exit
+# status. clang only (never gcc); source scripts/setup/llvm-toolchain-env.shs
+# or ~/.simple/llvm23/env.sh first if clang is not on PATH.
+set -eu
+repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/../../../.." && pwd)
+ir=$1
+here="$repo_root/test/01_unit/compiler/backend"
+out_dir=${TMPDIR:-/tmp}/simple-uw-llvm-exec-$$
+mkdir -p "$out_dir"
+trap 'rm -rf "$out_dir"' EXIT HUP INT TERM
+cc=${CC:-clang}
+
+"$cc" -std=gnu11 -O2 -ffunction-sections -fdata-sections \
+    -I"$repo_root/src/runtime" -I"$repo_root/src/runtime/platform" \
+    -c "$repo_root/src/runtime/runtime_native.c" -o "$out_dir/runtime_native.o"
+"$cc" -std=gnu11 -O0 -c "$here/recoverable_unwind_llvm_exec_driver.c" -o "$out_dir/driver.o"
+for opt in O0 O2; do
+    "$cc" -$opt -ffunction-sections -c -x ir "$ir" -o "$out_dir/uw_$opt.o"
+    "$cc" "$out_dir/driver.o" "$out_dir/uw_$opt.o" "$out_dir/runtime_native.o" \
+        -Wl,--gc-sections -pthread -ldl -lm -o "$out_dir/uw_$opt"
+    printf '%s ' "$opt"
+    "$out_dir/uw_$opt"
+    set +e
+    "$out_dir/uw_$opt" uncaught > "$out_dir/uncaught.out" 2>&1
+    rc=$?
+    set -e
+    echo "$opt UNCAUGHT rc=$rc $(tr '\n' ' ' < "$out_dir/uncaught.out")"
+done
