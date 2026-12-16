@@ -408,7 +408,14 @@ int main(int argc, char** argv) {
             return 77;
         }
         CHECK(probe > 0, "probe on own pid -> %lld", (long long)probe);
-        if (probe > 0) spl_driver_cancel(d, probe);
+        if (probe > 0) {
+            spl_driver_flush(d);
+            spl_driver_cancel(d, probe);
+            spl_driver_flush(d);
+            spl_completion pout[2];
+            int64_t pn = spl_driver_poll(d, pout, 2, 50);
+            for (int64_t k = 0; k < pn; k++) spl_completion_release(&pout[k]);
+        }
     }
     {
         /* Warm the OS wait machinery (Windows thread-pool wait threads are
