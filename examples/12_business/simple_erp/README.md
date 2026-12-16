@@ -44,3 +44,7 @@ bin/simple examples/12_business/simple_erp/src/bigbiz_demo.spl                 #
 Registered via `erp_lanes()` (12 lanes, zero framework edits):
 - **Core ERP Lanes:** `accounting` (AR/AP invoices, fiscal period close, Trial Balance / Income Statement / Balance Sheet), `inventory` (multi-warehouse moves, moving-average cost, negative-stock guard), `purchasing` (PO lifecycle, partial receipts, 3-way match), `hr` (employees, PTO leave, timesheets, gross-to-net payroll), `manufacturing` (BOMs, work orders, yield), `project` (tasks, hours, margin, budget burn), `support` (tickets, SLA breach tracking).
 - **Commercial & Vertical Lanes:** `crm` (leads, contacts, activities, weighted pipeline), `sale` (orders, quotes, credit notes), `reservation`, `market`, `restaurant`, plus `clinic` extension proof.
+
+## Documentation
+
+- [Business Suite Framework Guide](doc/business_framework_guide.md) — running specs/demos, adding lanes, RBAC policy, gate contract, and kernel guarantees.

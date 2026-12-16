@@ -1,12 +1,13 @@
-# simple-payment: extraction readiness (prepare-to-extract only; nothing moved)
+# simple-payment: Phase 1 frozen handoff (legacy source retained until Phase 2)
 
-Status 2026-12-11. No directory moved, no `.gitmodules` or tree-mode change.
+Status 2026-12-16 (**Phase 1 frozen**; enforced by `push-frozen-migrated-sources`). No `.gitmodules` or tree-mode change, and legacy sources + `config/build/carbon_lib_packs.sdn` stay intact for Phase 1.
 
 ## Identity
-- Canonical path: `src/lib/nogc_async_mut/payment` (declared submodule in `.gitmodules:29`, but HEAD stores it as a normal tree, mode 100644, 32 files).
-- Standalone repo: `../simple-payment.git` = https://github.com/ormastes/simple-payment (upstream HEAD `72345b1`, 47 files, VERSION 0.1.0).
+- Canonical path (legacy frozen): `src/lib/nogc_async_mut/payment` (`release/1.0.0` at `3b2f68390a7fe343dfd8b7dcce7f36a4a206ac4a`; declared submodule in `.gitmodules:29`, stored as `040000` tree; Carbon pack `simple_nogc_async_mut`, semantic unit `std-enterprise`).
+- Destination canonical repo: https://github.com/ormastes/simple-payment (PR `#1`, `main` at `7f940336ff89058b9eb324b6380150c294c9f294`, M5–M7 preserved + `release/1.0.0` reconciled).
 - Owner: ormastes (all history authored as ormastes).
-- License: none in the dir or upstream repo; parent repo is Apache-2.0 (`LICENSE`). Decision needed before extraction: add `LICENSE` upstream.
+- License: Apache-2.0 (`LICENSE` added in destination; parent is Apache-2.0).
+- Package manifest: `package.sdn` (`id: simple-payment`, `version: 0.1.0`, `runtime_profile: nogc_async_mut`).
 - Architecture: MDSOC+, SFM Trusted module, pure Simple.
 
 ## Public import / ABI names
@@ -42,11 +43,15 @@ No pass/fail baseline is obtainable until a binary that knows `@representation_b
 ## Consumer fixture
 `examples/consumer/payment_consumer.spl` imports `std.nogc_async_mut.payment.src.card.card_validator.{...}` only. Run result: the module path resolves, then the semantic check fails: `private fn luhn_check/detect_brand/mask_card_number/validate_expiry/extract_last4 ... is not visible; mark it pub or export it`. Expected output once the API is public: `payment_consumer: PASS`. The fixture is committed in this EXPECTED-FAIL state on purpose (header comment says so); it is not a `_spec.spl` and sits outside the `src`/`test` roots scanned by `check-use-target-resolves.shs`, so no test lane or CI gate runs it. It is run by hand only, as the acceptance probe for blocker #1.
 
-## Extraction blockers (observed 2026-12-11)
-1. **No public API surface.** No declaration under `src/**` is `pub`/`export`, and `src/mod.spl` is not an aggregate entry point; any external consumer fails at the semantic check (fixture above). Making the API public is an owner API decision and is deliberately not made in this PR.
-2. **No LICENSE** in the dir or in the upstream repo root (parent repo is Apache-2.0).
-3. **Content divergence from upstream** `72345b1`: 15 upstream-only files (M5-M7) and 24 shared files that differ (see diff section).
-4. **No executable baseline**: the deployed `bin/simple.exe` is a Rust seed that rejects `@representation_boundary`, so every in-tree spec reports `executed=0`.
+## Phase 1 Handoff & Standalone Verification (`2026-12-16`, `rc-1.0.0-rc.74` `linux-aarch64`)
+- Reconciled upstream (`7f940336ff89058b9eb324b6380150c294c9f294`): preserved all 15 M5–M7 files, reconciled `release/1.0.0` struct/cast/mut fixes, added `use card_types.{CardBrand}` in `src/card/card_validator.spl`, `LICENSE`, `package.sdn`, `doc/05_design/payment_public_api_decision.md`, `doc/08_tracking/README.md`, `.gitignore`, and `test/public_api_spec.spl`.
+- Standalone SDK proofs (`simple-bootstrap 1.0.0-rc.1`, `rc-1.0.0-rc.74`):
+  - `bin/simple compile <dest>/src/card/card_validator.spl --format=smf -o /tmp/.../pay_validator.smf` -> **PASS** (`exit 0`, 74/74 modules, `sha256: 8965d1c2880c3e0ac91ad8a7e946a0c77e5036ab349753b5b6f77c9931f66e13`).
+  - Separate external consumer project (`/tmp/repo-split-20261216/payment-consumer-proof/main.spl` importing `CardBrand`, `luhn_check`, `detect_brand`, `mask_card_number`, `validate_expiry`, `extract_last4`) -> **PASS** (`exit 0`, 75/75 modules, `sha256: 3b12f260bad442ed577b43d7340ac3817ef3af0cecb85fabe36d9b999853032e`).
+  - Deliberate failing consumer probe (`luhn_check("4111111111111111", 99)`) -> **FAIL as expected** (`exit 1`, HIR lowering error).
+- Remaining Phase 2 blockers:
+  1. `simple_registry` (`9650bee`) public index/install endpoints are pending and Stage-4 `simple spm` / external-checkout `native-build` SCV admission is not yet deployed on `linux-aarch64`.
+  2. Carbon C1–C3 + baseline pruning (`scripts/check/use_target_resolves_baseline.txt` 47 rows, `src/lib/unit_manifests/enterprise/simple.sdn`, `doc/06_spec/*_spec.md` coupled to `test/*_spec.spl`) execute in the Phase 2 cutover PR after one RC observation cycle.
 
 ## Intended integration mode: pinned submodule
 Reason: `.gitmodules` already declares it with a standalone repo; no parent importers (zero coupling to cut); independent release cadence (VERSION 0.1.0). Package+docs is the fallback if the `std.json`/`http_client` imports must stay parent-internal. Preconditions before converting the tree to a gitlink: (1) sync content (below), (2) add `pub`/export surface, (3) add LICENSE, (4) a working binary for a real spec baseline, (5) owner approval.
