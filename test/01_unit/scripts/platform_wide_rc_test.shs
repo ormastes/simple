@@ -309,9 +309,26 @@ assert "platform-rc-host-v2-linux-aarch64-${{ hashFiles('src/**/*.spl', 'src/run
 host_prep = next(s for s in host_steps if s.get('name') == 'Prepare host compiler incremental cache for save')
 assert "grep -Fxq 'quiescent=1'" in host_prep['run'], 'cache cleanup must require a quiescent process tree'
 assert "steps.host_cache_prep.outputs.quiescent == 'true'" in host_save['if'], 'cache save must require quiescence'
+cross_steps = rc['jobs']['cross-build']['steps']
+reuse_skip = "matrix.platform == 'linux-aarch64' && !(matrix.variant == 'release' && (github.event_name == 'schedule' || inputs.build_host_from_commit != false))"
+for nm in ('Install bootstrap Rust toolchain', 'Build compiler backfill archive (aarch64-unknown-linux-gnu)'):
+    st = next(s for s in cross_steps if s.get('name') == nm)
+    assert st.get('if') == reuse_skip, f'{nm} must be skipped when --reuse-bin makes Stage 4 a no-op'
+cross_run = next(s for s in cross_steps if str(s.get('name', '')).startswith('Cross-compile simple binary'))
+assert cross_run['env']['BACKFILL_ARCHIVE_BUILT'] == "${{ steps.backfill_archive.outcome == 'success' }}", 'cross step must know whether the archive was built'
+assert 'if [ "$BACKFILL_ARCHIVE_BUILT" = "true" ]; then' in cross_run['run'], '--runtime-path must only be passed when the archive was built'
 assert 'simpleos-build' in rc['jobs'], 'platform-wide-rc missing simpleos-build'
 assert rc['jobs']['simpleos-build'].get('continue-on-error') is True, 'simpleos-build must be experimental (continue-on-error: true)'
 assert 'continue-on-error' in rc['jobs']['cross-build'], 'cross-build missing experimental continue-on-error'
+# Stage 4 refuses non-host targets: linux-x86_64 must build host-native on an x86_64 runner.
+lx = rc['jobs']['linux-x86_64-build']
+assert lx['runs-on'] == 'ubuntu-24.04', 'linux-x86_64-build must run on a native x86_64 runner'
+assert lx.get('continue-on-error') is not True, 'linux-x86_64-build must remain stable/blocking'
+assert 'linux-x86_64-build' in rc['jobs']['publish']['needs'], 'publish must wait for linux-x86_64-build'
+assert "linux-x86_64" not in str(rc['jobs']['cross-build']['continue-on-error']), 'linux-x86_64 must not be routed through cross-build'
+lx_build = next(s for s in lx['steps'] if str(s.get('name', '')).startswith('Build linux-x86_64 simple binary'))
+assert '--runtime-path src/compiler_rust/target/x86_64-unknown-linux-gnu/bootstrap' in lx_build['run'], 'linux-x86_64 Stage 4 needs the x86_64 backfill archive'
+assert any('--target x86_64-unknown-linux-gnu -p simple-compiler-backfill' in str(s.get('run', '')) for s in lx['steps']), 'linux-x86_64-build must build the x86_64 backfill archive'
 assert 'continue-on-error' in rc['jobs']['darwin-build'], 'darwin-build missing experimental continue-on-error'
 assert rc['jobs']['windows-msvc-build'].get('continue-on-error') is not True, 'windows-msvc-build must remain stable/blocking'
 

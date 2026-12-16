@@ -1,0 +1,205 @@
+# Call ownership transfer soundness, Stage 2 reference: run directly through
+# the Stage 2 binary's `run`. The seed shares arrays in these shapes and fails
+# the soundness examples and the rebind example; the last two match it
+# (seed_push_tail_and_byval_aliases_2026-12-13), so this file is checked on
+# Stage 2 only.
+#
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+#
+# doc/08_tracking/bug/stage2_interp_mut_param_rebind_push_mutates_source_2026-12-13.md
+
+use std.spec.{describe, it, expect}
+
+class TsBox:
+    items: [[i64]]
+
+fn ts_join(xs: [i64]) -> text:
+    var parts: [text] = []
+    for x in xs:
+        parts.push(x.to_text())
+    parts.join(",")
+
+fn ts_bump(mut x: [i64]) -> i64:
+    x.push(99)
+    0
+
+fn ts_show(x: [i64], n: i64) -> i64:
+    x.len()
+
+fn ts_show2(x: [i64], y: [i64]) -> i64:
+    x.len() * 100 + y.len()
+
+fn ts_stash(mut xs: [i64], b: TsBox):
+    xs.push(1)
+    b.items.push(xs)
+
+fn ts_keep_tail(mut xs: [i64]) -> [i64]:
+    xs.push(1)
+    xs
+
+fn ts_rebind_push(mut xs: [i64], ys: [i64]):
+    xs = ys
+    xs.push(9)
+
+fn ts_addlen(mut xs: [i64], v: i64) -> i64:
+    xs.push(v)
+    xs.len()
+
+fn ts_add(mut xs: [i64], v: i64):
+    xs.push(v)
+
+fn ts_both(mut x: [i64], mut y: [i64]) -> i64:
+    x.push(1)
+    y.push(2)
+    x.len() * 100 + y.len()
+
+# A mut param reads its variable after every argument ran, so an inner call's
+# copy-out into the same variable is not lost.
+fn ts_nested_mut_line() -> text:
+    var b = [1]
+    b.push(2)
+    ts_add(b, ts_addlen(b, 40))
+    var c = [1]
+    c.push(2)
+    val r = ts_addlen(c, ts_addlen(c, 40))
+    "b={ts_join(b)} r={r} c={ts_join(c)}"
+
+# Two mut params naming one variable alias each other (seed parity: 404).
+fn ts_both_line() -> text:
+    var a = [1]
+    a.push(2)
+    val r = ts_both(a, a)
+    "r={r} a={ts_join(a)}"
+
+fn ts_both_read(mut x: [i64], mut y: [i64]) -> i64:
+    x.push(1)
+    val seen = "{x}{y}"
+    y.push(2)
+    x.len() * 100 + y.len() + seen.len() * 0
+
+# Reading the params between the pushes keeps them aliased.
+fn ts_both_read_line() -> text:
+    var a = [1]
+    a.push(2)
+    val r = ts_both_read(a, a)
+    "r={r} a={ts_join(a)}"
+
+# Only ARRAY mut params re-read their variable after the arguments: a
+# scalar, text or struct mut param keeps the value it had when evaluated,
+# even when a later argument reassigns the global it names (seed parity).
+var ts_gx = 1
+var ts_gt = "a"
+
+struct TsPt:
+    x: i64
+
+var ts_gp = TsPt(x: 1)
+
+fn ts_bump_gx() -> i64:
+    ts_gx = ts_gx + 1
+    ts_gx
+
+fn ts_two(mut n: i64, k: i64) -> i64:
+    n = n * 10
+    n + k
+
+fn ts_setgt() -> text:
+    ts_gt = "b"
+    "z"
+
+fn ts_cat2(mut s: text, t: text) -> text:
+    s = s + "!"
+    s + t
+
+fn ts_movegp() -> i64:
+    ts_gp = TsPt(x: 5)
+    100
+
+fn ts_sum2(mut p: TsPt, k: i64) -> i64:
+    p.x + k
+
+fn ts_scalar_line() -> text:
+    val r1 = ts_two(ts_gx, ts_bump_gx())
+    val r2 = ts_cat2(ts_gt, ts_setgt())
+    val r3 = ts_sum2(ts_gp, ts_movegp())
+    "two={r1} cat2={r2} sum2={r3}"
+
+# The typed `xs: mut [i64]` spelling copies out like `mut xs: [i64]`.
+fn ts_typed_push(xs: mut [i64]):
+    xs.push(5)
+
+fn ts_typed_outer(xs: mut [i64]):
+    ts_add(xs, 6)
+
+fn ts_typed_line() -> text:
+    var w = [1]
+    w.push(2)
+    ts_typed_push(w)
+    var q = [1, 2]
+    ts_typed_outer(q)
+    "w={ts_join(w)} q={ts_join(q)}"
+
+fn ts_later_arg_line() -> text:
+    var a = [1, 2, 3]
+    a.push(4)
+    val r = ts_show(a, ts_bump(a))
+    "r={r} a={ts_join(a)}"
+
+fn ts_later_push_arg_line() -> text:
+    var c = [1, 2, 3]
+    c.push(4)
+    val r = ts_show2(c, c.push(5))
+    "r={r} c={ts_join(c)}"
+
+fn ts_stash_line() -> text:
+    var d = [1]
+    d.push(2)
+    val bx = TsBox(items: [])
+    ts_stash(d, bx)
+    d.push(7)
+    "box={ts_join(bx.items[0])} d={ts_join(d)}"
+
+fn ts_keep_tail_line() -> text:
+    var e = [1]
+    e.push(2)
+    val k = ts_keep_tail(e)
+    e.push(8)
+    "k={ts_join(k)} e={ts_join(e)}"
+
+fn ts_rebind_line() -> text:
+    var p = [1]
+    var q = [7, 8]
+    ts_rebind_push(p, q)
+    "q={ts_join(q)} p={ts_join(p)}"
+
+describe "mut array param ownership transfer soundness (Stage 2)":
+    it "reads an argument before a later argument grows it":
+        expect(ts_later_arg_line()).to_equal("r=4 a=1,2,3,4,99")
+
+    it "reads an argument before a later argument pushes onto it":
+        expect(ts_later_push_arg_line()).to_equal("r=405 c=1,2,3,4,5")
+
+    it "does not re-own an array the callee stored after a statement push":
+        expect(ts_stash_line()).to_equal("box=1,2,1 d=1,2,1,7")
+
+    it "keeps a returned param array detached from the caller":
+        expect(ts_keep_tail_line()).to_equal("k=1,2,1 e=1,2,1,8")
+
+    it "does not grow the array a rebound mut param took":
+        expect(ts_rebind_line()).to_equal("q=7,8 p=7,8,9")
+
+    it "keeps an inner call's copy-out into a mut param's variable":
+        expect(ts_nested_mut_line()).to_equal("b=1,2,40,3 r=4 c=1,2,40,3")
+
+    it "lets two mut params naming one variable see each other's pushes":
+        expect(ts_both_line()).to_equal("r=404 a=1,2,1,2")
+
+    it "keeps two mut params aliased when they are read between pushes":
+        expect(ts_both_read_line()).to_equal("r=404 a=1,2,1,2")
+
+    it "reads scalar, text and struct mut params when evaluated":
+        expect(ts_scalar_line()).to_equal("two=12 cat2=a!z sum2=101")
+
+    it "copies a typed mut array param out to the caller":
+        expect(ts_typed_line()).to_equal("w=1,2,5 q=1,2,6")

@@ -1472,6 +1472,328 @@ fn gap_write_through_a_returned_alias_copies() {
     assert_eq!(copies_in(&src, "f"), 1);
 }
 
+// Bug value_struct_stored_twice_shares_array_field_2026-12-15: a value-struct
+// local stored or rebound is a store of every array reachable through its
+// value-struct fields. The struct block is already copied (`AggregateCopy`);
+// the array field inside it needs its own buffer when a holder is written.
+const VW: &str = "struct V:\n    data: [i64]\n    n: i64\n\nstruct W:\n    a: V\n    b: V\n\n";
+
+fn with_vw(body: &str) -> String {
+    format!("{VW}{body}")
+}
+
+#[test]
+fn value_struct_stored_twice_with_holder_write_copies_its_array() {
+    let src = with_vw(
+        "fn f() -> i64:\n    val v = V(data: [1, 2], n: 0)\n    var w = W(a: v, b: v)\n    w.b.data[0] = 9\n    w.a.data[0]\n",
+    );
+    // Only the written slot `b` gets a private buffer.
+    assert_eq!(copies_in(&src, "f"), 1);
+}
+
+#[test]
+fn value_struct_rebound_then_written_copies_its_array() {
+    let src = with_vw(
+        "fn f() -> i64:\n    val v = V(data: [1, 2], n: 0)\n    var v2 = v\n    v2.data[0] = 9\n    v.data[0]\n",
+    );
+    assert_eq!(copies_in(&src, "f"), 1);
+}
+
+#[test]
+fn value_struct_repeated_in_array_literal_copies_each_written_slot() {
+    let src = with_vw(
+        "fn f() -> i64:\n    val v = V(data: [1, 2], n: 0)\n    var xs = [v, v]\n    xs[1].data[0] = 9\n    xs[0].data[0]\n",
+    );
+    // Index slots are not told apart, so both elements copy.
+    assert_eq!(copies_in(&src, "f"), 2);
+}
+
+#[test]
+fn value_struct_field_stores_copy_the_written_slot() {
+    let src = with_vw(
+        "fn f() -> i64:\n    val v = V(data: [1, 2], n: 0)\n    var w = W(a: V(data: [0], n: 0), b: V(data: [0], n: 0))\n    w.a = v\n    w.b = v\n    w.b.data[0] = 9\n    w.a.data[0]\n",
+    );
+    assert_eq!(copies_in(&src, "f"), 1);
+}
+
+#[test]
+fn value_struct_stored_twice_never_written_keeps_no_copy() {
+    let src = with_vw(
+        "fn f() -> i64:\n    val v = V(data: [1, 2], n: 0)\n    val w = W(a: v, b: v)\n    var u = v\n    u.n = 3\n    w.a.data[0] + w.b.data[1] + u.n\n",
+    );
+    // A scalar-field write never reaches the shared buffer.
+    assert_eq!(copies_in(&src, "f"), 0);
+}
+
+#[test]
+fn nested_value_struct_rebound_then_written_copies_the_inner_array() {
+    let src = with_vw(
+        "struct O:\n    inner: V\n    k: i64\n\nfn f() -> i64:\n    val o = O(inner: V(data: [1, 2], n: 0), k: 0)\n    var o2 = o\n    o2.inner.data[0] = 9\n    o.inner.data[0]\n",
+    );
+    assert_eq!(copies_in(&src, "f"), 1);
+}
+
+#[test]
+fn value_struct_source_written_after_its_store_copies() {
+    let src = with_vw(
+        "fn f() -> i64:\n    var v = V(data: [1, 2], n: 0)\n    val w = W(a: v, b: v)\n    v.data[0] = 9\n    w.a.data[0] + w.b.data[0]\n",
+    );
+    // Both stored copies must keep the pre-write buffer.
+    assert_eq!(copies_in(&src, "f"), 2);
+}
+
+// Follow-ups: every write form of the holder keeps the copy, and every path
+// that skips the struct copy is either not planned or forced to copy (the
+// lowering fails closed on a planned store that lost its copy).
+
+const VM: &str = "struct V:\n    data: [i64]\n    n: i64\n\nimpl V:\n    me poke():\n        self.data[0] = 9\n\nfn poke_mut(mut x: V):\n    x.data[0] = 9\n\n";
+
+fn with_vm(body: &str) -> String {
+    format!("{VM}{body}")
+}
+
+#[test]
+fn value_struct_rebound_then_me_method_keeps_copy() {
+    let src =
+        with_vm("fn f() -> i64:\n    val v = V(data: [1, 2], n: 0)\n    var v2 = v\n    v2.poke()\n    v.data[0]\n");
+    assert_eq!(copies_in(&src, "f"), 1);
+}
+
+#[test]
+fn value_struct_rebound_then_mut_argument_keeps_copy() {
+    let src =
+        with_vm("fn f() -> i64:\n    val v = V(data: [1, 2], n: 0)\n    var v2 = v\n    poke_mut(v2)\n    v.data[0]\n");
+    assert_eq!(copies_in(&src, "f"), 1);
+}
+
+#[test]
+fn value_struct_rebound_then_field_push_keeps_copy() {
+    let src = with_vm(
+        "fn f() -> i64:\n    val v = V(data: [1, 2], n: 0)\n    var v2 = v\n    v2.data.push(3)\n    v.data.len()\n",
+    );
+    assert_eq!(copies_in(&src, "f"), 1);
+}
+
+#[test]
+fn value_struct_local_reassign_then_written_copies() {
+    let src = with_vw(
+        "fn f() -> i64:\n    val v = V(data: [1, 2], n: 0)\n    var v3 = V(data: [0], n: 0)\n    v3 = v\n    v3.data[0] = 9\n    v.data[0]\n",
+    );
+    assert_eq!(copies_in(&src, "f"), 1);
+}
+
+/// Elided paths lower without tripping the consumed-copy guard: a single
+/// array-literal element and a dict value keep the source block (not planned),
+/// the scalar-read `val s = xs[0]` elides its copy (never written, not planned),
+/// and a returned `[x, x]` moves its last element (nothing runs after it).
+#[test]
+fn value_struct_elided_store_paths_lower_without_guard_error() {
+    let src = with_vw(
+        "fn single() -> i64:\n    val v = V(data: [1, 2], n: 0)\n    var xs = [v]\n    xs[0].data[0] = 9\n    v.data[0]\n\nfn dict() -> i64:\n    val v = V(data: [1, 2], n: 0)\n    var d = {\"x\": v, \"y\": v}\n    d[\"y\"].data[0] = 9\n    d[\"x\"].data[0]\n\nfn scalar_read(xs: [V]) -> i64:\n    val s = xs[0]\n    s.n\n\nfn pair(x: V) -> [V]:\n    [x, x]\n",
+    );
+    assert_eq!(copies_in(&src, "single"), 0);
+    assert_eq!(copies_in(&src, "dict"), 0);
+    assert_eq!(copies_in(&src, "scalar_read"), 0);
+    assert_eq!(copies_in(&src, "pair"), 0);
+}
+
+/// A planned store whose struct copy would be elided keeps it: `[v, v]` in a
+/// literal whose holder is written, with `v` a by-value parameter.
+#[test]
+fn value_struct_planned_param_dup_in_array_literal_copies() {
+    let src = with_vw("fn f(v: V) -> i64:\n    var xs = [v, v]\n    xs[1].data[0] = 9\n    xs[0].data[0]\n");
+    assert_eq!(copies_in(&src, "f"), 2);
+}
+
+const VO: &str = "struct V:\n    data: [i64]\n    n: i64\n\nstruct O:\n    inner: V\n    k: i64\n\n";
+
+/// `var b = o.inner; ..b..; o.inner = b` is a take-and-put-back, not a dup
+/// place (the compiler's own `var b = self.builder` .. `self.builder = b`).
+#[test]
+fn value_struct_take_and_put_back_keeps_no_copy() {
+    let src = format!(
+        "{VO}fn f() -> i64:\n    var o = O(inner: V(data: [1, 2], n: 0), k: 0)\n    var b = o.inner\n    b.data[0] = 9\n    b.data.push(3)\n    o.inner = b\n    o.inner.data[0]\n"
+    );
+    assert_eq!(copies_in(&src, "f"), 0);
+}
+
+#[test]
+fn value_struct_put_back_with_root_read_between_copies() {
+    let src = format!(
+        "{VO}fn f() -> i64:\n    var o = O(inner: V(data: [1, 2], n: 0), k: 0)\n    var b = o.inner\n    b.data[0] = 9\n    val seen = o.inner.data[0]\n    o.inner = b\n    seen\n"
+    );
+    assert_eq!(copies_in(&src, "f"), 1);
+}
+
+#[test]
+fn value_struct_put_back_with_early_return_between_copies() {
+    let src = format!(
+        "{VO}fn f(c: bool) -> i64:\n    var o = O(inner: V(data: [1, 2], n: 0), k: 0)\n    var b = o.inner\n    b.data[0] = 9\n    if c:\n        return 0\n    o.inner = b\n    o.inner.data[0]\n"
+    );
+    assert_eq!(copies_in(&src, "f"), 1);
+}
+
+/// `val e: V? = xs[0]` copies nothing (the binding is an Option), so it is
+/// not planned; planning it left an unconsumed entry in the compiler's own
+/// `MirLowering.lower_module_guarded_v1`.
+#[test]
+fn value_struct_bound_as_option_is_not_planned() {
+    let src = format!(
+        "{VO}fn f() -> i64:\n    var xs = [V(data: [1, 2], n: 0)]\n    val e: V? = xs[0]\n    xs[0].data[0] = 9\n    if val Some(v) = e:\n        return v.data[0]\n    0\n"
+    );
+    assert_eq!(copies_in(&src, "f"), 0);
+}
+
+/// The reassigning form `b = o.inner` .. `o.inner = b` is a put-back too.
+#[test]
+fn value_struct_reassign_take_and_put_back_keeps_no_copy() {
+    let src = format!(
+        "{VO}fn f() -> i64:\n    var o = O(inner: V(data: [1, 2], n: 0), k: 0)\n    var b = o.inner\n    b.data[0] = 9\n    o.inner = b\n    b = o.inner\n    b.data.push(3)\n    o.inner = b\n    o.inner.data[0]\n"
+    );
+    assert_eq!(copies_in(&src, "f"), 0);
+}
+
+/// A store back whose taken local is still written afterwards is a real
+/// store: `o.inner` must not see the later write through `b`.
+#[test]
+fn value_struct_store_back_with_later_write_copies() {
+    let src = format!(
+        "{VO}fn f() -> i64:\n    var o = O(inner: V(data: [1, 2], n: 0), k: 0)\n    var b = o.inner\n    b.data[0] = 9\n    o.inner = b\n    b.data[1] = 7\n    o.inner.data[1]\n"
+    );
+    assert_eq!(copies_in(&src, "f"), 1);
+}
+
+/// Reading another scalar field of the root between take and store back
+/// keeps the put-back; reading the root as a whole does not.
+#[test]
+fn value_struct_put_back_with_disjoint_field_read_keeps_no_copy() {
+    let ok = format!(
+        "{VO}fn f() -> i64:\n    var o = O(inner: V(data: [1, 2], n: 0), k: 4)\n    var b = o.inner\n    b.data.push(o.k)\n    o.inner = b\n    o.inner.data[2]\n"
+    );
+    assert_eq!(copies_in(&ok, "f"), 0);
+    let whole = format!(
+        "{VO}fn g(o: O) -> i64:\n    o.k\n\nfn f() -> i64:\n    var o = O(inner: V(data: [1, 2], n: 0), k: 4)\n    var b = o.inner\n    b.data.push(g(o))\n    o.inner = b\n    o.inner.data[2]\n"
+    );
+    assert_eq!(copies_in(&whole, "f"), 1);
+}
+
+/// `b` used as a value between take and store back keeps a second holder of
+/// the taken buffers, so the take copies (`val snap = b`, `xs.push(b)`,
+/// `O(inner: b, ..)`).
+#[test]
+fn value_struct_put_back_with_taken_local_used_as_value_copies() {
+    for between in [
+        "val snap = b",
+        "var xs = [V(data: [0], n: 0)]\n    xs.push(b)",
+        "val w = O(inner: b, k: 1)",
+    ] {
+        let src = format!(
+            "{VO}fn f() -> i64:\n    var o = O(inner: V(data: [1, 2], n: 0), k: 0)\n    var b = o.inner\n    b.data.push(1)\n    {between}\n    o.inner = b\n    o.inner.data.push(2)\n    0\n"
+        );
+        assert!(copies_in(&src, "f") >= 1, "{between}");
+    }
+}
+
+/// A copy of `P` made before the take is still copied: writes through the
+/// taken local are writes to `P` that the scans through the root miss.
+#[test]
+fn value_struct_copy_before_take_and_put_back_copies() {
+    let src = format!(
+        "{VO}fn f() -> i64:\n    var o = O(inner: V(data: [1, 2], n: 0), k: 0)\n    val snap = o.inner\n    var b = o.inner\n    b.data.push(1)\n    o.inner = b\n    snap.data.len()\n"
+    );
+    assert!(copies_in(&src, "f") >= 1);
+}
+
+/// A second name of a class root used in the window refuses the put-back.
+#[test]
+fn value_struct_put_back_with_class_root_alias_in_window_copies() {
+    let src = format!(
+        "{VO}class C:\n    inner: V\n    k: i64\n\nfn f() -> i64:\n    var c = C(inner: V(data: [1, 2], n: 0), k: 0)\n    var alias = c\n    var b = c.inner\n    b.data.push(1)\n    alias.inner.data.push(5)\n    c.inner = b\n    c.inner.data.len()\n"
+    );
+    assert!(copies_in(&src, "f") >= 1);
+}
+
+const VQ: &str = "struct V:\n    data: [i64]\n    n: i64\n\nstruct Q:\n    blocks: [V]\n    k: i64\n\n";
+
+/// `var blk = q.blocks[i]; ..; q.blocks[i] = blk` with `i` fixed in the
+/// window is a put-back; a rebound index or a different slot is not.
+#[test]
+fn value_struct_indexed_take_and_put_back() {
+    let ok = format!(
+        "{VQ}fn f(i: i64) -> i64:\n    var q = Q(blocks: [V(data: [1], n: 0), V(data: [2], n: 0)], k: 0)\n    var blk = q.blocks[i]\n    blk.data.push(3)\n    q.blocks[i] = blk\n    q.blocks[i].data.len()\n"
+    );
+    assert_eq!(copies_in(&ok, "f"), 0);
+    let rebound = format!(
+        "{VQ}fn f(j: i64) -> i64:\n    var i = j\n    var q = Q(blocks: [V(data: [1], n: 0), V(data: [2], n: 0)], k: 0)\n    var blk = q.blocks[i]\n    blk.data.push(3)\n    i = 1 - i\n    q.blocks[i] = blk\n    q.blocks[0].data.len()\n"
+    );
+    assert!(copies_in(&rebound, "f") >= 1);
+    let other = format!(
+        "{VQ}fn f() -> i64:\n    var q = Q(blocks: [V(data: [1], n: 0), V(data: [2], n: 0)], k: 0)\n    var blk = q.blocks[0]\n    blk.data.push(3)\n    q.blocks[1] = blk\n    q.blocks[0].data.len()\n"
+    );
+    assert!(copies_in(&other, "f") >= 1);
+}
+
+const LW: &str = "struct LocalId:\n    id: i64\n\nstruct Bld:\n    data: [i64]\n\nimpl Bld:\n    me emit_call(op: text, args: [LocalId], ty: text) -> LocalId?:\n        self.data.push(args.len())\n        Some(LocalId(id: self.data.len()))\n\n    me new_temp(ty: text) -> LocalId:\n        self.data.push(0)\n        LocalId(id: self.data.len())\n\nclass Lw:\n    builder: Bld\n    flag: bool\n\n";
+
+/// The compiler's own MirBuilder shape: method results kept in locals
+/// (`LocalId`, `LocalId?`), struct-literal and array arguments, an early
+/// return before the take. Every take is a put-back: no copy.
+#[test]
+fn compiler_builder_take_and_put_back_shapes_keep_no_copy() {
+    let src = format!(
+        "{LW}impl Lw:\n    me ensure(v: LocalId) -> LocalId:\n        if v.id == 3:\n            return v\n        val op = \"rt_x\"\n        var b = self.builder\n        val res = b.emit_call(op, [LocalId(id: v.id)], \"str\")\n        self.builder = b\n        var raw = v\n        if val l = res:\n            raw = l\n        var b2 = self.builder\n        val t = b2.new_temp(if self.flag: \"i64\" else: \"str\")\n        self.builder = b2\n        t\n\nfn main():\n    var l = Lw(builder: Bld(data: []), flag: true)\n    l.ensure(LocalId(id: 1))\n"
+    );
+    assert_eq!(copies_in_prefix(&src, "Lw"), 0);
+}
+
+/// MirBuilder's block update: `var block = self.blocks[i]`, a field rewrite
+/// that returns its own push result to the slot, then `self.blocks[i] = block`.
+#[test]
+fn builder_block_indexed_put_back_keeps_no_copy() {
+    let src = "struct Blk:\n    id: i64\n    insts: [i64]\n\nclass Mb:\n    blocks: [Blk]\n    current: i64\n    pending: [i64]\n\nimpl Mb:\n    me flush(x: i64):\n        for i in 0..self.blocks.len():\n            if self.blocks[i].id == self.current:\n                var block = self.blocks[i]\n                block.insts = block.insts.push(x)\n                self.blocks[i] = block\n                break\n        var entry = self.blocks[0]\n        entry.insts = entry.insts.push(x)\n        self.blocks[0] = entry\n\nfn main():\n    var m = Mb(blocks: [Blk(id: 0, insts: [])], current: 0, pending: [1])\n    m.flush(2)\n";
+    assert_eq!(copies_in_prefix(src, "Mb"), 0);
+}
+
+const VC: &str = "struct V:\n    data: [i64]\n    n: i64\n\nclass Ctx:\n    builder: V\n\nclass Own:\n    ctx: Ctx\n\nstruct St:\n    obj: Ctx\n    k: i64\n\n";
+
+/// A class node partway down the taken place (`o.ctx.builder`, `st.obj.builder`)
+/// can have another name (`c: Ctx`) that writes the place in the window.
+#[test]
+fn value_struct_put_back_with_inner_class_alias_in_window_copies() {
+    let own = format!(
+        "{VC}fn f() -> i64:\n    var o = Own(ctx: Ctx(builder: V(data: [1], n: 0)))\n    var c = o.ctx\n    var b = o.ctx.builder\n    b.data.push(1)\n    c.builder.data.push(5)\n    o.ctx.builder = b\n    o.ctx.builder.data.len()\n"
+    );
+    assert!(copies_in(&own, "f") >= 1);
+    let st = format!(
+        "{VC}fn f() -> i64:\n    var st = St(obj: Ctx(builder: V(data: [1], n: 0)), k: 0)\n    var c = st.obj\n    var b = st.obj.builder\n    b.data.push(1)\n    c.builder.data.push(5)\n    st.obj.builder = b\n    st.obj.builder.data.len()\n"
+    );
+    assert!(copies_in(&st, "f") >= 1);
+}
+
+/// A copy made before the take through another name of an inner class
+/// object (`val snap = c.builder`) is copied.
+#[test]
+fn value_struct_copy_through_inner_class_alias_before_take_copies() {
+    let src = format!(
+        "{VC}fn f() -> i64:\n    var o = Own(ctx: Ctx(builder: V(data: [1], n: 0)))\n    var c = o.ctx\n    val snap = c.builder\n    var b = o.ctx.builder\n    b.data.push(1)\n    o.ctx.builder = b\n    snap.data.len()\n"
+    );
+    assert!(copies_in(&src, "f") >= 1);
+}
+
+/// With a global that can hold a class object on the taken place, a call in
+/// the window may write the place through it: no put-back.
+#[test]
+fn value_struct_put_back_with_call_and_reaching_global_copies() {
+    let src = format!(
+        "{VC}var G: Ctx? = nil\n\nfn poke():\n    if val g = G:\n        g.builder.data.push(9)\n\nfn f() -> i64:\n    var o = Own(ctx: Ctx(builder: V(data: [1], n: 0)))\n    var b = o.ctx.builder\n    b.data.push(1)\n    poke()\n    o.ctx.builder = b\n    o.ctx.builder.data.len()\n"
+    );
+    assert!(copies_in(&src, "f") >= 1);
+    let no_global = format!(
+        "{VC}fn poke() -> i64:\n    3\n\nfn f() -> i64:\n    var o = Own(ctx: Ctx(builder: V(data: [1], n: 0)))\n    var b = o.ctx.builder\n    b.data.push(poke())\n    o.ctx.builder = b\n    o.ctx.builder.data.len()\n"
+    );
+    assert_eq!(copies_in(&no_global, "f"), 0);
+}
+
 /// Bug stored_array_copy_arg_passed_twice_to_storing_callee_2026-12-15: the
 /// call result holds every kept argument, so its holder is their holder.
 const MK2: &str = "struct P2:

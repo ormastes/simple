@@ -4,6 +4,8 @@
 //! (runtime_process.c). The value is captured at the child's own reap:
 //! unix uses `wait4()` `ru_maxrss` (KiB on Linux/FreeBSD, bytes on macOS),
 //! Windows reads `PeakWorkingSetSize` from the still-open child handle.
+//! Windows also records `PeakPagefileUsage` (the child's own peak private
+//! commit) for `rt_process_last_child_peak_commit_kib`; unix reports -1 there.
 //! `-1` means "not measured" (never `0`, which is indistinguishable from a
 //! real tiny peak).
 
@@ -12,12 +14,14 @@ use std::cell::Cell;
 thread_local! {
     static LAST_CHILD_PEAK_RSS_KIB: Cell<i64> = const { Cell::new(-1) };
     static LAST_CHILD_CPU_MS: Cell<i64> = const { Cell::new(-1) };
+    static LAST_CHILD_PEAK_COMMIT_KIB: Cell<i64> = const { Cell::new(-1) };
 }
 
 /// Forget the previous measurement; call before spawning a new child.
 pub fn reset() {
     LAST_CHILD_PEAK_RSS_KIB.with(|cell| cell.set(-1));
     LAST_CHILD_CPU_MS.with(|cell| cell.set(-1));
+    LAST_CHILD_PEAK_COMMIT_KIB.with(|cell| cell.set(-1));
 }
 
 fn record(kib: i64) {
@@ -39,6 +43,14 @@ pub extern "C" fn rt_process_last_child_cpu_ms() -> i64 {
 #[no_mangle]
 pub extern "C" fn rt_process_last_child_peak_rss_kib() -> i64 {
     LAST_CHILD_PEAK_RSS_KIB.with(|cell| cell.get())
+}
+
+/// Peak commit in KiB (Windows `PeakPagefileUsage`) of the last child reaped
+/// on this thread, or -1. Always -1 on unix (no per-child peak commit at reap).
+/// Twin of the C runtime's `rt_process_last_child_peak_commit_kib`.
+#[no_mangle]
+pub extern "C" fn rt_process_last_child_peak_commit_kib() -> i64 {
+    LAST_CHILD_PEAK_COMMIT_KIB.with(|cell| cell.get())
 }
 
 /// Reap `child` with `wait4`, recording its peak RSS. `nohang` mirrors
@@ -83,7 +95,9 @@ pub fn reap(child: &mut std::process::Child, nohang: bool) -> std::io::Result<Op
 pub fn reap(child: &mut std::process::Child, nohang: bool) -> std::io::Result<Option<std::process::ExitStatus>> {
     let status = if nohang { child.try_wait()? } else { Some(child.wait()?) };
     if status.is_some() {
-        record(windows_peak_working_set_kib(child));
+        let (working_set_kib, commit_kib) = windows_peak_memory_kib(child);
+        record(working_set_kib);
+        LAST_CHILD_PEAK_COMMIT_KIB.with(|cell| cell.set(commit_kib));
         record_cpu_ms(windows_cpu_ms(child));
     }
     Ok(status)
@@ -105,7 +119,8 @@ fn windows_cpu_ms(child: &std::process::Child) -> i64 {
 }
 
 #[cfg(windows)]
-fn windows_peak_working_set_kib(child: &std::process::Child) -> i64 {
+/// (PeakWorkingSetSize, PeakPagefileUsage) in KiB, each -1 when unavailable.
+fn windows_peak_memory_kib(child: &std::process::Child) -> (i64, i64) {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     let mut counters = PROCESS_MEMORY_COUNTERS {
@@ -113,11 +128,11 @@ fn windows_peak_working_set_kib(child: &std::process::Child) -> i64 {
         ..unsafe { std::mem::zeroed() }
     };
     let ok = unsafe { K32GetProcessMemoryInfo(child.as_raw_handle() as *mut _, &mut counters, counters.cb) };
-    if ok != 0 && counters.PeakWorkingSetSize > 0 {
-        (counters.PeakWorkingSetSize / 1024) as i64
-    } else {
-        -1
+    if ok == 0 {
+        return (-1, -1);
     }
+    let kib = |bytes: usize| if bytes > 0 { (bytes / 1024) as i64 } else { -1 };
+    (kib(counters.PeakWorkingSetSize), kib(counters.PeakPagefileUsage))
 }
 
 #[cfg(not(any(unix, windows)))]
