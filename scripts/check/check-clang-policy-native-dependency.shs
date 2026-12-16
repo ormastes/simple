@@ -2,15 +2,26 @@
 # Prove a policy-only stamp change schedules C and explicitly tagged C++ objects.
 set -eu
 
-repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-fixture_root=$(mktemp -d "${TMPDIR:-/tmp}/simple-clang-policy-native.XXXXXX")
+oops() { echo "ERROR — nothing was checked: $*" >&2; echo "ERROR — nothing was checked: $*"; exit 2; }
+fail() { echo "FAIL — $*" >&2; echo "FAIL — $*"; exit 1; }
+
+repo_root="${ROOT_DIR:-$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)}"
+policy_cmake="$repo_root/cmake/SimpleClangPolicy.cmake"
+CMAKE_BIN="${CMAKE_BIN:-cmake}"
+NINJA_BIN="${NINJA_BIN:-ninja}"
+
+command -v "$CMAKE_BIN" >/dev/null 2>&1 || oops "required tool '$CMAKE_BIN' not found"
+command -v "$NINJA_BIN" >/dev/null 2>&1 || oops "required tool '$NINJA_BIN' not found"
+[ -r "$policy_cmake" ] || oops "policy file not readable: $policy_cmake"
+
+fixture_root=$(mktemp -d "${TMPDIR:-/tmp}/simple-clang-policy-native.XXXXXX") || oops "mktemp failed"
 trap 'rm -rf "$fixture_root"' EXIT HUP INT TERM
 
 mkdir "$fixture_root/source"
 cat > "$fixture_root/source/CMakeLists.txt" <<EOF
 cmake_minimum_required(VERSION 3.18)
 project(simple_clang_policy_fixture C CXX)
-include("$repo_root/cmake/SimpleClangPolicy.cmake")
+include("$policy_cmake")
 set_source_files_properties(custom.src PROPERTIES LANGUAGE CXX COMPILE_FLAGS "-x c++")
 add_executable(policy_fixture main.c custom.src)
 simple_clang_policy_attach(policy_fixture "\${CMAKE_CURRENT_SOURCE_DIR}/policy.stamp")
@@ -19,36 +30,59 @@ printf 'int main(void) { return 0; }\n' > "$fixture_root/source/main.c"
 printf 'int policy_fixture_cpp(void) { return 1; }\n' > "$fixture_root/source/custom.src"
 printf '%064d\n' 1 > "$fixture_root/source/policy.stamp"
 
-if ! cmake -S "$fixture_root/source" -B "$fixture_root/build" -G Ninja \
+if ! "$CMAKE_BIN" -S "$fixture_root/source" -B "$fixture_root/build" -G Ninja \
     > "$fixture_root/configure.log" 2>&1; then
     cat "$fixture_root/configure.log" >&2
-    exit 1
+    fail "cmake configure failed"
 fi
-if ! cmake --build "$fixture_root/build" > "$fixture_root/initial.log" 2>&1; then
+if ! "$CMAKE_BIN" --build "$fixture_root/build" > "$fixture_root/initial.log" 2>&1; then
     cat "$fixture_root/initial.log" >&2
-    exit 1
+    fail "initial cmake build failed"
 fi
-if ! ninja -C "$fixture_root/build" -n | grep -q 'no work to do'; then
-    echo 'FAIL: unchanged policy did not produce a native no-op' >&2
-    exit 1
+
+checked=0
+
+if ! "$NINJA_BIN" -C "$fixture_root/build" -n > "$fixture_root/noop1.log" 2>&1; then
+    cat "$fixture_root/noop1.log" >&2
+    fail "ninja dry-run failed on unchanged policy"
 fi
+if ! grep -q 'no work to do' "$fixture_root/noop1.log"; then
+    cat "$fixture_root/noop1.log" >&2
+    fail "unchanged policy did not produce a native no-op"
+fi
+checked=$((checked + 1))
 
 # Atomic replacement mirrors the controller stamp writer and changes no source.
 printf '%064d\n' 2 > "$fixture_root/source/policy.next"
 mv "$fixture_root/source/policy.next" "$fixture_root/source/policy.stamp"
-ninja -C "$fixture_root/build" -n > "$fixture_root/changed.log"
+if ! "$NINJA_BIN" -C "$fixture_root/build" -n > "$fixture_root/changed.log" 2>&1; then
+    cat "$fixture_root/changed.log" >&2
+    fail "ninja dry-run failed after policy stamp change"
+fi
 if ! grep -q 'Building C object' "$fixture_root/changed.log"; then
-    echo 'FAIL: policy-only change did not schedule C compilation' >&2
-    exit 1
+    cat "$fixture_root/changed.log" >&2
+    fail "policy-only change did not schedule C compilation"
 fi
+checked=$((checked + 1))
 if ! grep -q 'Building CXX object' "$fixture_root/changed.log"; then
-    echo 'FAIL: policy-only change did not schedule explicitly tagged C++ compilation' >&2
-    exit 1
+    cat "$fixture_root/changed.log" >&2
+    fail "policy-only change did not schedule explicitly tagged C++ compilation"
 fi
-cmake --build "$fixture_root/build" > "$fixture_root/rebuild.log" 2>&1
-if ! ninja -C "$fixture_root/build" -n | grep -q 'no work to do'; then
-    echo 'FAIL: rebuilt policy did not converge to a native no-op' >&2
-    exit 1
-fi
+checked=$((checked + 1))
 
-echo 'PASS: unchanged policy is a no-op; policy-only change rebuilds C and explicit C++ objects'
+if ! "$CMAKE_BIN" --build "$fixture_root/build" > "$fixture_root/rebuild.log" 2>&1; then
+    cat "$fixture_root/rebuild.log" >&2
+    fail "policy-change rebuild failed"
+fi
+if ! "$NINJA_BIN" -C "$fixture_root/build" -n > "$fixture_root/noop2.log" 2>&1; then
+    cat "$fixture_root/noop2.log" >&2
+    fail "post-rebuild ninja dry-run failed"
+fi
+if ! grep -q 'no work to do' "$fixture_root/noop2.log"; then
+    cat "$fixture_root/noop2.log" >&2
+    fail "rebuilt policy did not converge to a native no-op"
+fi
+checked=$((checked + 1))
+
+[ "$checked" -gt 0 ] || oops "no policy checks executed"
+echo "PASS — $checked policy-stamp invariance check(s) passed: unchanged=no-op, stamp-change=C+CXX rebuild"

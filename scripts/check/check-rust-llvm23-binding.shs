@@ -1,9 +1,13 @@
 #!/bin/sh
 set -eu
+
+oops() { printf 'ERROR — nothing was checked: %s\n' "$*" >&2; printf 'ERROR — nothing was checked: %s\n' "$*"; exit 2; }
+fail() { printf 'FAIL — %s\n' "$*" >&2; printf 'FAIL — %s\n' "$*"; exit 1; }
+
 _hs_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 [ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_hs_root/scripts/lib/host.shs"
 
-root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
+root="${ROOT_DIR:-$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)}"
 required_version=23.1.1
 
 case "$(host_os)" in
@@ -11,7 +15,7 @@ case "$(host_os)" in
         : "${LLVM_SYS_231_PREFIX:=C:/dev/tool/clang+llvm-23.1.1-x86_64-pc-windows-msvc}"
         ;;
     *)
-        : "${LLVM_SYS_231_PREFIX:?set LLVM_SYS_231_PREFIX to the LLVM 23.1.1 install prefix}"
+        [ -n "${LLVM_SYS_231_PREFIX:-}" ] || oops "set LLVM_SYS_231_PREFIX to the LLVM 23.1.1 install prefix"
         ;;
 esac
 export LLVM_SYS_231_PREFIX
@@ -19,31 +23,19 @@ unset LLVM_SYS_180_PREFIX LLVM_SYS_181_PREFIX
 
 llvm_config="$LLVM_SYS_231_PREFIX/bin/llvm-config.exe"
 [ -f "$llvm_config" ] || llvm_config="$LLVM_SYS_231_PREFIX/bin/llvm-config"
-[ -x "$llvm_config" ] || {
-    printf 'FAIL: missing llvm-config under LLVM_SYS_231_PREFIX=%s\n' \
-        "$LLVM_SYS_231_PREFIX" >&2
-    exit 1
-}
+[ -x "$llvm_config" ] || oops "missing llvm-config under LLVM_SYS_231_PREFIX=$LLVM_SYS_231_PREFIX"
 
-actual_version=$($llvm_config --version)
-[ "$actual_version" = "$required_version" ] || {
-    printf 'FAIL: expected LLVM %s, got %s from %s\n' \
-        "$required_version" "$actual_version" "$llvm_config" >&2
-    exit 1
-}
+checked=0
+
+actual_version=$("$llvm_config" --version 2>/dev/null) || oops "llvm-config --version failed under $llvm_config"
+[ "$actual_version" = "$required_version" ] || fail "expected LLVM $required_version, got $actual_version from $llvm_config"
+checked=$((checked + 1))
 
 case "$(host_os)" in
     windows)
-        [ -f "$LLVM_SYS_231_PREFIX/lib/LLVM-C.lib" ] || {
-            printf 'FAIL: missing LLVM-C.lib under %s/lib\n' \
-                "$LLVM_SYS_231_PREFIX" >&2
-            exit 1
-        }
-        [ -f "$LLVM_SYS_231_PREFIX/bin/LLVM-C.dll" ] || {
-            printf 'FAIL: missing LLVM-C.dll under %s/bin\n' \
-                "$LLVM_SYS_231_PREFIX" >&2
-            exit 1
-        }
+        [ -f "$LLVM_SYS_231_PREFIX/lib/LLVM-C.lib" ] || oops "missing LLVM-C.lib under $LLVM_SYS_231_PREFIX/lib"
+        [ -f "$LLVM_SYS_231_PREFIX/bin/LLVM-C.dll" ] || oops "missing LLVM-C.dll under $LLVM_SYS_231_PREFIX/bin"
+        checked=$((checked + 1))
         ;;
 esac
 
@@ -52,8 +44,13 @@ export PATH
 : "${CARGO_TARGET_DIR:=$root/build/mini_cache_llvm23_rust}"
 export CARGO_TARGET_DIR
 
-cd "$root/src/compiler_rust"
-cargo check --locked --offline -p simple-compiler --features llvm
+command -v cargo >/dev/null 2>&1 || oops "cargo not found on PATH"
+[ -d "$root/src/compiler_rust" ] || oops "missing directory: $root/src/compiler_rust"
 
-printf 'PASS: Rust compiler LLVM feature builds against LLVM %s\n' \
-    "$required_version"
+cd "$root/src/compiler_rust"
+cargo check --locked --offline -p simple-compiler --features llvm \
+    || fail "cargo check --locked --offline -p simple-compiler --features llvm failed"
+checked=$((checked + 1))
+
+[ "$checked" -gt 0 ] || oops "no LLVM binding checks ran"
+printf 'PASS — %d Rust LLVM %s binding check(s) passed\n' "$checked" "$required_version"

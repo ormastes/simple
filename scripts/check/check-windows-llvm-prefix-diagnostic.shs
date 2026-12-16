@@ -1,28 +1,26 @@
 #!/bin/sh
 set -eu
 
-repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-detector="$repo_root/scripts/setup/platform-detect.shs"
-[ -f "$detector" ] || { printf 'missing production detector: %s\n' "$detector" >&2; exit 1; }
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/simple-windows-llvm-prefix.XXXXXX")
-case "$tmp" in /*/simple-windows-llvm-prefix.*) ;; *) exit 1 ;; esac
+oops() { printf 'ERROR — nothing was checked: %s\n' "$*" >&2; printf 'ERROR — nothing was checked: %s\n' "$*"; exit 2; }
+fail() { printf 'FAIL — %s\n' "$*" >&2; printf 'FAIL — %s\n' "$*"; exit 1; }
+
+repo_root="${ROOT_DIR:-$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)}"
+detector="${PLATFORM_DETECT_SCRIPT:-$repo_root/scripts/setup/platform-detect.shs}"
+[ -r "$detector" ] || oops "missing production detector: $detector"
+sort_bin=$(command -v sort 2>/dev/null || :)
+[ -n "$sort_bin" ] && [ -x "$sort_bin" ] || oops "required tool 'sort' not found"
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/simple-windows-llvm-prefix.XXXXXX") || oops "mktemp failed"
+case "$tmp" in /*/simple-windows-llvm-prefix.*) ;; *) oops "unexpected mktemp path: $tmp" ;; esac
 cleanup() {
     status=$?
-    if [ "$status" -ne 0 ]; then
-        printf 'FAIL: Windows LLVM prefix fixture (status %s)\n' "$status" >&2
-        for log in "$tmp"/*.out "$tmp"/*.err; do
-            [ -f "$log" ] || continue
-            printf '%s\n' "$log" >&2
-            tail -20 "$log" >&2
-        done
-    fi
     rm -rf -- "$tmp"
     exit "$status"
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 mkdir -p "$tmp/msvc prefix/bin" "$tmp/msvc prefix/lib" "$tmp/gnu/bin" "$tmp/gnu/lib" "$tmp/tools"
-printf '#!/bin/sh\nexec "%s" "$@"\n' "$(command -v sort)" > "$tmp/tools/sort"
+printf '#!/bin/sh\nexec "%s" "$@"\n' "$sort_bin" > "$tmp/tools/sort"
 chmod +x "$tmp/tools/sort"
 printf '#!/bin/sh\nprintf "23.1.1\\n"\n' > "$tmp/msvc prefix/bin/llvm-config"
 printf '#!/bin/sh\nprintf "23.1.1\\n"\n' > "$tmp/gnu/bin/llvm-config"
@@ -54,20 +52,28 @@ run_detector() (
     printf 'found=%s\nprefix=%s\n' "$LLVM_FOUND" "$LLVM_PREFIX"
 )
 
-run_detector gnu "$tmp/msvc prefix" "" > "$tmp/missing.out" 2> "$tmp/missing.err"
-grep -q '^found=0$' "$tmp/missing.out"
-grep -Fq "required MinGW import library is missing: $tmp/msvc prefix/lib/libLLVM-23.dll.a" "$tmp/missing.err"
+checked=0
 
-run_detector gnu "$tmp/msvc prefix" "$tmp/gnu" > "$tmp/fallback.out" 2> "$tmp/fallback.err"
-grep -Fq "prefix=$tmp/gnu" "$tmp/fallback.out"
-test ! -s "$tmp/fallback.err"
+run_detector gnu "$tmp/msvc prefix" "" > "$tmp/missing.out" 2> "$tmp/missing.err" || fail "missing-import-lib detector run failed"
+grep -q '^found=0$' "$tmp/missing.out" || fail "missing-import-lib expected found=0"
+grep -Fq "required MinGW import library is missing: $tmp/msvc prefix/lib/libLLVM-23.dll.a" "$tmp/missing.err" || fail "missing-import-lib diagnostic absent"
+checked=$((checked + 1))
 
-run_detector msvc "$tmp/msvc prefix" "" > "$tmp/msvc.out" 2> "$tmp/msvc.err"
-grep -q '^found=1$' "$tmp/msvc.out"
-test ! -s "$tmp/msvc.err"
+run_detector gnu "$tmp/msvc prefix" "$tmp/gnu" > "$tmp/fallback.out" 2> "$tmp/fallback.err" || fail "fallback detector run failed"
+grep -Fq "prefix=$tmp/gnu" "$tmp/fallback.out" || fail "fallback prefix mismatch"
+[ ! -s "$tmp/fallback.err" ] || fail "fallback emitted unexpected stderr"
+checked=$((checked + 1))
+
+run_detector msvc "$tmp/msvc prefix" "" > "$tmp/msvc.out" 2> "$tmp/msvc.err" || fail "msvc detector run failed"
+grep -q '^found=1$' "$tmp/msvc.out" || fail "msvc expected found=1"
+[ ! -s "$tmp/msvc.err" ] || fail "msvc emitted unexpected stderr"
+checked=$((checked + 1))
 
 printf '#!/bin/sh\nprintf "22.1.1\\n"\n' > "$tmp/msvc prefix/bin/llvm-config"
-run_detector gnu "$tmp/msvc prefix" "" > "$tmp/version.out" 2> "$tmp/version.err"
-grep -q '^found=0$' "$tmp/version.out"
-test ! -s "$tmp/version.err"
-printf '%s\n' 'PASS: Windows LLVM missing import diagnostic, valid fallback, MSVC and version controls'
+run_detector gnu "$tmp/msvc prefix" "" > "$tmp/version.out" 2> "$tmp/version.err" || fail "version-mismatch detector run failed"
+grep -q '^found=0$' "$tmp/version.out" || fail "version-mismatch expected found=0"
+[ ! -s "$tmp/version.err" ] || fail "version-mismatch emitted unexpected stderr"
+checked=$((checked + 1))
+
+[ "$checked" -gt 0 ] || oops "no diagnostic cases executed"
+printf 'PASS — %d Windows LLVM prefix diagnostic case(s) checked: missing import lib, valid fallback, MSVC, version control\n' "$checked"
