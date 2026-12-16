@@ -1,7 +1,7 @@
 # `.?` on `Some("")`: interpreter says present, JIT says absent
 
 - **Date:** 2026-11-06
-- **Status:** wait-verify
+- **Status:** CLOSED (2026-12-16, VP Wave B) — Verified on deployed canonical seed `380c1296513a66266a61d2ea6f57e28aea4a4a12`
 - **Severity:** P2 (engine divergence)
 
 ## Defect
@@ -30,3 +30,15 @@ lowering match the interpreter.
   - `cargo test -p simple-driver --test jit_bug_regression_tests`: `jit_some_empty_text_and_result_presence_match_interpreter` PASS
   - `test/01_unit/language/exists_check_some_empty_text_spec.spl` (`--mode=interpreter`): 3/3 PASS
   - `test/01_unit/compiler/jit_some_empty_text_presence_prevention_spec.spl` (`--mode=interpreter`): 2/2 PASS
+
+## Verification (2026-12-16, VP Wave B)
+
+- Verified on deployed canonical seed `380c1296513a66266a61d2ea6f57e28aea4a4a12` (`linux-aarch64-seed-deployed`):
+  - `test/01_unit/language/exists_check_some_empty_text_spec.spl` (`--mode=interpreter`): `3/3` PASS (`RC=0`)
+  - `test/01_unit/compiler/jit_some_empty_text_presence_prevention_spec.spl` (`--mode=interpreter`): `2/2` PASS (`RC=0`)
+  - `test/01_unit/compiler/interpreter/core_presence_payload_spec.spl` (`--mode=interpreter`): `6/6` PASS (`RC=0`)
+  - `test/01_unit/compiler/interpreter/dotq_cross_engine_parity_spec.spl` (`--mode=interpreter`): `21/21` PASS (`RC=0`)
+  - Live strict JIT (`SIMPLE_EXECUTION_MODE=jit SIMPLE_JIT_STRICT=1`) and interpreter parity probes match (`res=10000`)
+  - `cargo test -p simple-runtime --lib dotq_presence_matches_interpreter_exists_check_rule`: `1/1` PASS
+  - `cargo test -p simple-compiler --lib test_jit_some_empty_text_and_ok_empty_text_presence`: `1/1` PASS
+  - `cargo test -p simple-driver --test jit_bug_regression_tests jit_some_empty_text_and_result_presence_match_interpreter`: `1/1` PASS

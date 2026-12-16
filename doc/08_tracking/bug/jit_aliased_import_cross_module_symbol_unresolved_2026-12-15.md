@@ -1,6 +1,6 @@
 # Seed JIT leaves aliased-import calls unresolved and interprets the whole module (2026-12-15)
 
-**Status:** OPEN (P2). Layer: Rust seed JIT (`simple run`, cranelift-jit).
+**Status:** CLOSED (P2; fixed and verified on deployed canonical seed `380c1296513` — `jit_aliased_import_reachability_spec` 4/4, `jit_module_namespace_import_spec` 11/11). Layer: Rust seed JIT (`simple run`, cranelift-jit).
 
 ## Symptom
 

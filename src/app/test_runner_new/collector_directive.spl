@@ -1,0 +1,162 @@
+# Coverage collector-only spec directive and child environment isolation.
+#
+# Specs marked `# @coverage_collector` on line 1 opt into startup-only
+# `SIMPLE_COVERAGE=1` collection without turning on a parent coverage report.
+# All test-runner lanes (single-file, interpreter, parallel async) share this
+# owner so child env isolation, temp output ownership, cleanup, and exit-code
+# / diagnostic propagation stay identical.
+
+use std.io_runtime.{env_get, env_set, env_remove_process, file_exists, file_read, file_delete}
+use app.io.process_ops.{process_run_bounded_spec_child}
+
+pub enum CollectorReportScope:
+    NormalRun
+    CoverageReport
+
+pub enum CollectorDirectiveMode:
+    Standard
+    CollectorOnly
+
+pub struct CollectorTimeoutMs:
+    value: i64
+
+pub struct CollectorCaptureBytes:
+    value: i64
+
+pub struct CollectorExitCode:
+    value: i64
+
+pub struct CollectorEnvSnapshot:
+    output_path: text
+    previous_flag: text
+    previous_output: text
+
+pub struct CollectorChildResult:
+    stdout: text
+    stderr: text
+    exit_code: CollectorExitCode
+
+pub fn collector_spec_mode_from_source(content: text, scope: CollectorReportScope) -> CollectorDirectiveMode:
+    """Opt in only on the first line. A requested report always owns the collector."""
+    match scope:
+        case CollectorReportScope.CoverageReport:
+            return CollectorDirectiveMode.Standard
+        case CollectorReportScope.NormalRun:
+            pass
+    if content == "# @coverage_collector" or content.starts_with("# @coverage_collector\n") or content.starts_with("# @coverage_collector\r\n"):
+        return CollectorDirectiveMode.CollectorOnly
+    CollectorDirectiveMode.Standard
+
+pub fn collector_spec_mode_from_file(file_path: text, scope: CollectorReportScope) -> CollectorDirectiveMode:
+    match scope:
+        case CollectorReportScope.CoverageReport:
+            return CollectorDirectiveMode.Standard
+        case CollectorReportScope.NormalRun:
+            pass
+    if not file_exists(file_path):
+        return CollectorDirectiveMode.Standard
+    val source = file_read(file_path)
+    collector_spec_mode_from_source(source, scope)
+
+fn _collector_restore_env_var(key: text, previous: text) -> bool:
+    if previous == "":
+        if env_remove_process(key):
+            return true
+        return env_set(key, "")
+    env_set(key, previous)
+
+pub fn collector_output_cleanup(output_path: text) -> Result<(), text>:
+    if output_path.trim() == "":
+        return Ok(())
+    if file_exists(output_path):
+        if not file_delete(output_path):
+            return Err("cannot remove spec collector output")
+    Ok(())
+
+fn _collector_read_env(key: text) -> text:
+    val raw = env_get(key) ?? ""
+    if raw == "":
+        return ""
+    "{raw}"
+
+pub fn collector_env_acquire(output_path: text) -> Result<CollectorEnvSnapshot, text>:
+    if output_path.trim() == "":
+        return Err("spec collector output path is empty")
+    if file_exists(output_path):
+        return Err("spec collector output already exists")
+    val previous_flag = _collector_read_env("SIMPLE_COVERAGE")
+    val previous_output = _collector_read_env("SIMPLE_COVERAGE_OUTPUT")
+    if not env_set("SIMPLE_COVERAGE_OUTPUT", output_path):
+        return Err("cannot set spec collector output")
+    if not env_set("SIMPLE_COVERAGE", "1"):
+        val _ = _collector_restore_env_var("SIMPLE_COVERAGE_OUTPUT", previous_output)
+        return Err("cannot enable spec collector")
+    Ok(CollectorEnvSnapshot(
+        output_path: output_path,
+        previous_flag: previous_flag,
+        previous_output: previous_output
+    ))
+
+pub fn collector_env_restore_only(snapshot: CollectorEnvSnapshot) -> Result<(), text>:
+    val restored_flag = _collector_restore_env_var("SIMPLE_COVERAGE", snapshot.previous_flag)
+    val restored_output = _collector_restore_env_var("SIMPLE_COVERAGE_OUTPUT", snapshot.previous_output)
+    if not restored_flag or not restored_output:
+        return Err("cannot restore spec collector environment")
+    Ok(())
+
+pub fn collector_env_release(snapshot: CollectorEnvSnapshot) -> Result<(), text>:
+    val restore_res = collector_env_restore_only(snapshot)
+    val cleanup_res = collector_output_cleanup(snapshot.output_path)
+    var err_parts: [text] = []
+    match cleanup_res:
+        case Ok(_): pass
+        case Err(msg):
+            err_parts.push(msg)
+    match restore_res:
+        case Ok(_): pass
+        case Err(msg):
+            err_parts.push(msg)
+    if err_parts.len() > 0:
+        return Err(err_parts.join("; "))
+    Ok(())
+
+pub fn collector_finish_child(
+    snapshot: CollectorEnvSnapshot,
+    child: CollectorChildResult
+) -> CollectorChildResult:
+    match collector_env_release(snapshot):
+        case Ok(_):
+            child
+        case Err(cleanup_err):
+            val combined_stderr = if child.stderr == "":
+                cleanup_err
+            else:
+                child.stderr + "\n" + cleanup_err
+            val final_code = if child.exit_code.value != 0: child.exit_code.value else: 1
+            CollectorChildResult(
+                stdout: child.stdout,
+                stderr: combined_stderr,
+                exit_code: CollectorExitCode(value: final_code)
+            )
+
+pub fn collector_run_spec_child(
+    binary: text,
+    args: [text],
+    timeout: CollectorTimeoutMs,
+    capture: CollectorCaptureBytes,
+    output_path: text
+) -> CollectorChildResult:
+    val snapshot = match collector_env_acquire(output_path):
+        case Ok(s): s
+        case Err(msg):
+            return CollectorChildResult(
+                stdout: "",
+                stderr: msg,
+                exit_code: CollectorExitCode(value: 1)
+            )
+    val child = process_run_bounded_spec_child(binary, args, timeout.value, capture.value)
+    collector_finish_child(snapshot, CollectorChildResult(
+        stdout: child.0,
+        stderr: child.1,
+        exit_code: CollectorExitCode(value: child.2)
+    ))

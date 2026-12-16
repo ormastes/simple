@@ -1,0 +1,253 @@
+"""
+# cs launch dialogs on a real pty
+
+Spawns the real `cs` dashboard (`<simple> run <checkout>/src/app/llm_caret/cs_main.spl`,
+as `bin/cs` does) under a smux pty and drives it with keys:
+
+- Ctrl+G c opens the New CLI sessions dialog. Esc closes it and the rows it
+  covered come back unchanged.
+- Ctrl+G a opens the host picker. With no controller (a private orchestrator
+  runtime dir) it lists only the local host. Esc closes it.
+- The header row ends with `[+new] [hosts]`; an SGR left press + release on
+  either opens the same dialog as Ctrl+G c / Ctrl+G a.
+- A left click on a roster row selects that agent (same `/switch` path as
+  Ctrl+G <slot>).
+- Ctrl+G c, Tab, Right, Enter fills the dialog (codex x2) and runs
+  `/launch codex` twice: the dashboard logs `launch codex as a2`.
+- With an agent printing red output on screen, Ctrl+G m (terminal surface)
+  then Ctrl+G c opens the dialog with no stray SGR text (`[31m`).
+
+`codex` on PATH is a stub script written by this spec, so no paid CLI runs.
+Both agents are killed with `/kill`. Teardown runs before any assertion
+(capture, cleanup, assert): the session is closed, any stub left from this run
+is killed (matched on the per-run dir only) and the dir is removed. cs runs on
+SIMPLE_BINARY, else on the binary running the spec.
+"""
+# @cover src/app/llm_caret/cs_main.spl
+# @cover src/app/llm_caret/cs_launch_modal.spl
+# @cover src/app/llm_caret/workbench/session_launcher.spl
+# @cover src/app/llm_caret/workbench/host_picker.spl
+# tag: system
+use std.spec
+use std.io_runtime.{env_get, cwd, file_exists}
+use std.sosix.process.{sosix_process_exists}
+use std.sosix.time.{sosix_time_now_monotonic_ms, sosix_sleep_ms}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+use app.io.mod.{process_run}
+use std.ui_test.tui_pty_driver.{TuiSession, tui_spawn, tui_send_text, tui_send_key, tui_wait_for,
+    tui_screen, tui_close, tui_click}
+use app.llm_caret.cs_dashboard.{cs_header_buttons}
+
+# cs runs on SIMPLE_BINARY when it names a file, else on the binary running
+# this spec; "" when neither is known (the spec is then BLOCKED).
+fn _bin() -> text:
+    val configured = env_get("SIMPLE_BINARY") ?? ""
+    if configured != "" and file_exists(configured):
+        return configured
+    if val Some(exe) = self_exe_path():
+        return exe
+    ""
+
+# Kills this run's stub agents only: they are matched on the per-run dir.
+fn _kill_stubs(stub: text):
+    val _k = process_run("/bin/sh", ["-c", "pgrep -f '" + stub + "/codex' | xargs -r kill"])
+
+fn _screen_has(s: TuiSession, needle: text) -> bool:
+    for row in tui_screen(s):
+        if row.contains(needle):
+            return true
+    false
+
+# Every row but the header (it carries the clock).
+fn _body(s: TuiSession) -> text:
+    val rows = tui_screen(s)
+    if rows.len() <= 1:
+        return ""
+    rows.slice(1, rows.len()).join("\n")
+
+# reason: deadline is a plain millisecond count
+@allow(primitive_api)
+fn _wait_gone(s: TuiSession, needle: text, deadline_ms: i64) -> bool:
+    val deadline = sosix_time_now_monotonic_ms() + deadline_ms
+    while sosix_time_now_monotonic_ms() < deadline:
+        if not _screen_has(s, needle):
+            return true
+        sosix_sleep_ms(50)
+    not _screen_has(s, needle)
+
+# reason: deadline is a plain millisecond count
+@allow(primitive_api)
+fn _wait_body(s: TuiSession, want: text, deadline_ms: i64) -> bool:
+    val deadline = sosix_time_now_monotonic_ms() + deadline_ms
+    while sosix_time_now_monotonic_ms() < deadline:
+        if _body(s) == want:
+            return true
+        sosix_sleep_ms(50)
+    _body(s) == want
+
+fn _chord(s: TuiSession, key: text):
+    tui_send_key(s, "C-G")
+    tui_send_text(s, key)
+
+fn _pid_from(rows: [text]) -> i64:
+    for row in rows:
+        if row.contains("CSPID:"):
+            return row.split("CSPID:")[1].trim().split(" ")[0].to_int() ?? -1
+    -1
+
+describe "cs launch dialogs on a real pty":
+    it "Ctrl+G c / Ctrl+G a open the modals, Esc restores the frame, Enter logs /launch":
+        val bin = _bin()
+        if bin == "":
+            pending("BLOCKED: no Simple runtime: SIMPLE_BINARY unset and self_exe_path unknown")
+            return
+        if not file_exists("/bin/sh"):
+            pending("BLOCKED: /bin/sh missing")
+            return
+        val root = cwd()
+        if not file_exists(root + "/src/app/llm_caret/cs_main.spl"):
+            pending("BLOCKED: spec must run from the checkout root (cwd " + root + ")")
+            return
+        val stub = "/tmp/cs_launch_dialogs_stub_" + sosix_time_now_monotonic_ms().to_text()
+        val sess = "l10dlg" + (sosix_time_now_monotonic_ms() % 100000).to_text()
+        # The stub prints a red line, then idles in a loop (no exec), so its
+        # cmdline keeps the per-run path that teardown matches on.
+        val stub_body = "#!/bin/sh\\nprintf \"\\\\033[31mCS_STUB_CODEX\\\\033[0m\\\\n\"\\nwhile :; do sleep 1; done\\n"
+        val script = ("mkdir -p '" + stub + "' && printf '" + stub_body + "' > '" +
+            stub + "/codex' && chmod +x '" + stub + "/codex' && cd '" + root + "' && echo CSPID:$$ && sleep 1 && " +
+            "PATH='" + stub + "':$PATH exec '" + bin + "' run '" + root + "/src/app/llm_caret/cs_main.spl' " + sess)
+        val spawned = tui_spawn("/bin/sh", ["-c", script],
+            ["SIMPLE_RUST_SEED_WARNING=0", "SIMPLE_ORCHESTRATOR_RUNTIME_DIR=" + stub + "/orch"], 40, 120)
+        if spawned.is_err():
+            dir_remove_all(stub)
+            pending("BLOCKED: tui_spawn failed: " + spawned.unwrap_err())
+            return
+        val s = spawned.unwrap()
+        val saw_pid = tui_wait_for(s, "CSPID:", 10000)
+        val cs_pid = _pid_from(tui_screen(s))
+
+        # --- capture ---
+        val ready = tui_wait_for(s, "/switch <n>", 300000)
+        var dlg_open = false
+        var dlg_closed = false
+        var frame_back = false
+        var pick_open = false
+        var pick_local = false
+        var pick_remote = false
+        var pick_closed = false
+        var hdr_btns = false
+        var click_new = false
+        var click_new_closed = false
+        var click_hosts = false
+        var click_hosts_closed = false
+        var launched = false
+        var stub_red = false
+        var roster_pre = false
+        var roster_pick = false
+        var term_dlg = false
+        var raw_sgr = false
+        var term_closed = false
+        if ready:
+            sosix_sleep_ms(1000)
+            val before = _body(s)
+            _chord(s, "c")
+            dlg_open = tui_wait_for(s, "New CLI sessions", 20000)
+            tui_send_key(s, "Esc")
+            dlg_closed = _wait_gone(s, "New CLI sessions", 20000)
+            frame_back = _wait_body(s, before, 20000)
+
+            _chord(s, "a")
+            pick_open = tui_wait_for(s, "Host picker", 30000)
+            pick_local = _screen_has(s, "Local ·")
+            pick_remote = _screen_has(s, "· managed")
+            tui_send_key(s, "Esc")
+            pick_closed = _wait_gone(s, "Host picker", 20000)
+
+            # Header buttons: an SGR left press + release (1-based cells) on
+            # row 0 opens the same modals as Ctrl+G c / Ctrl+G a.
+            hdr_btns = _screen_has(s, "[+new] [hosts]")
+            val btns = cs_header_buttons(120, "split")
+            val nx = (btns[0].x + 1).to_text()
+            tui_send_text(s, "\x1b[<0;" + nx + ";1M")
+            tui_send_text(s, "\x1b[<0;" + nx + ";1m")
+            click_new = tui_wait_for(s, "New CLI sessions", 20000)
+            tui_send_key(s, "Esc")
+            click_new_closed = _wait_gone(s, "New CLI sessions", 20000)
+            val hx = (btns[1].x + 1).to_text()
+            tui_send_text(s, "\x1b[<0;" + hx + ";1M")
+            tui_send_text(s, "\x1b[<0;" + hx + ";1m")
+            click_hosts = tui_wait_for(s, "Host picker", 30000)
+            tui_send_key(s, "Esc")
+            click_hosts_closed = _wait_gone(s, "Host picker", 20000)
+
+            _chord(s, "c")
+            if tui_wait_for(s, "New CLI sessions", 20000):
+                tui_send_key(s, "Tab")
+                tui_send_key(s, "Right")
+                sosix_sleep_ms(300)
+                tui_send_key(s, "Enter")
+                launched = tui_wait_for(s, "launch codex as a2", 30000)
+            stub_red = tui_wait_for(s, "CS_STUB_CODEX", 20000)
+
+            # A left click on roster row 3 (1-based; the first agent row)
+            # selects a1 the way Ctrl+G 1 does.
+            # Precondition: the last launched agent (a2) is selected, not a1,
+            # so seeing a1 selected afterwards is the click's doing.
+            roster_pre = tui_wait_for(s, "> 2 a2", 20000) and not _screen_has(s, "> 1 a1")
+            tui_click(s, 5, 3)
+            roster_pick = tui_wait_for(s, "> 1 a1", 20000)
+
+            _chord(s, "m")
+            sosix_sleep_ms(500)
+            _chord(s, "c")
+            term_dlg = tui_wait_for(s, "New CLI sessions", 20000)
+            raw_sgr = _screen_has(s, "[31m")
+            tui_send_key(s, "Esc")
+            term_closed = _wait_gone(s, "New CLI sessions", 20000)
+
+            tui_send_text(s, "/kill a1\r")
+            sosix_sleep_ms(1500)
+            tui_send_text(s, "/kill a2\r")
+            sosix_sleep_ms(1500)
+            tui_send_text(s, "/quit\r")
+            sosix_sleep_ms(2000)
+        val last_screen = tui_screen(s).join("\n")
+
+        # --- cleanup (unconditional) ---
+        val closed = tui_close(s)
+        if cs_pid > 0:
+            val deadline = sosix_time_now_monotonic_ms() + 10000
+            while sosix_process_exists(cs_pid) and sosix_time_now_monotonic_ms() < deadline:
+                sosix_sleep_ms(50)
+        val cs_gone = cs_pid > 0 and not sosix_process_exists(cs_pid)
+        _kill_stubs(stub)
+        dir_remove_all(stub)
+
+        # --- assert ---
+        if not (ready and dlg_open and dlg_closed and frame_back and pick_open and pick_local and pick_closed and hdr_btns and click_new and click_new_closed and click_hosts and click_hosts_closed and launched and stub_red and roster_pre and roster_pick and term_dlg and term_closed) or pick_remote or raw_sgr:
+            print "cs_launch_dialogs stages: ready={ready} dlg_open={dlg_open} dlg_closed={dlg_closed} frame_back={frame_back} pick_open={pick_open} pick_local={pick_local} pick_remote={pick_remote} pick_closed={pick_closed} hdr_btns={hdr_btns} click_new={click_new} click_new_closed={click_new_closed} click_hosts={click_hosts} click_hosts_closed={click_hosts_closed} launched={launched} stub_red={stub_red} roster_pre={roster_pre} roster_pick={roster_pick} term_dlg={term_dlg} raw_sgr={raw_sgr} term_closed={term_closed}"
+            print last_screen
+        expect(saw_pid).to_equal(true)
+        expect(ready).to_equal(true)
+        expect(dlg_open).to_equal(true)
+        expect(dlg_closed).to_equal(true)
+        expect(frame_back).to_equal(true)
+        expect(pick_open).to_equal(true)
+        expect(pick_local).to_equal(true)
+        expect(pick_remote).to_equal(false)
+        expect(pick_closed).to_equal(true)
+        expect(hdr_btns).to_equal(true)
+        expect(click_new).to_equal(true)
+        expect(click_new_closed).to_equal(true)
+        expect(click_hosts).to_equal(true)
+        expect(click_hosts_closed).to_equal(true)
+        expect(launched).to_equal(true)
+        expect(stub_red).to_equal(true)
+        expect(roster_pre).to_equal(true)
+        expect(roster_pick).to_equal(true)
+        expect(term_dlg).to_equal(true)
+        expect(raw_sgr).to_equal(false)
+        expect(term_closed).to_equal(true)
+        expect(closed).to_equal(true)
+        expect(cs_gone).to_equal(true)

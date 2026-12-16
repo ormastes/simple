@@ -748,15 +748,61 @@ pub fn shard_pool_tree_worker_budget_kib_v1(declared_kb: i64, rss_cap_kb: i64,
     val remaining = tight_tree - parent_kb
     if remaining > 0: remaining else: 0
 
-# Live enclosing-tree worker budget (KiB) from env + cgroup memory.max minus
-# coordinator peak (`parent_peak_kb`), or -1 when no tree cap applies.
+# Whole-tree RSS budget (coordinator + every worker) of a build that declares
+# none: owner rule 2026-12-07, a whole build fits 6 GiB. Until 2026-12-16 an
+# undeclared budget meant "no tree bound" (-1), so a pool was limited only by
+# host free memory: --threads=4 ran a 1.7 GB coordinator beside four 3.4 GB
+# worker subtrees. A larger tree is an explicit decision
+# (SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB, or an enforcing wrapper's cap).
+pub const SHARD_TREE_RSS_DEFAULT_BUDGET_KIB_V1: i64 = 6291456
+
+# The declared tree budget, defaulted: an explicit budget is returned as is; an
+# explicit enforced cap (`rss_cap_kb`) already bounds the tree and gets no
+# default (0); otherwise the 6 GiB default, or the host's RAM when smaller.
+# The cgroup memory.max is folded in by shard_tree_budget_kb_for as before.
+# reason: pure KiB budget selection over declared, cap and host figures
+@allow(primitive_api)
+pub fn shard_tree_declared_budget_kib_for_v1(declared_kb: i64, rss_cap_kb: i64, host_total_kb: i64) -> i64:
+    if declared_kb > 0: return declared_kb
+    if rss_cap_kb > 0: return 0
+    if host_total_kb > 0 and host_total_kb < SHARD_TREE_RSS_DEFAULT_BUDGET_KIB_V1:
+        return host_total_kb
+    SHARD_TREE_RSS_DEFAULT_BUDGET_KIB_V1
+
+# A pool worker's price is its whole subtree: a file worker is a ~300 MB
+# wrapper whose batch child holds the 2-3 GB, so the wrapper's own VmHWM
+# calibrated admission at a tenth of the real cost. `root_peak_kib` is the
+# root's own high-water mark, `subtree_rss_kib` the live RSS sum over the root
+# and its descendants.
+# reason: pure KiB max selector between a root peak and its live subtree sum
+@allow(primitive_api)
+pub fn shard_worker_subtree_peak_kib_v1(root_peak_kib: i64, subtree_rss_kib: i64) -> i64:
+    if subtree_rss_kib > root_peak_kib: subtree_rss_kib else: root_peak_kib
+
+# Per-child retention cap exported at spawn (SIMPLE_GLOBAL_DATASET_MAX_BYTES,
+# the HIR profile's dataset bytes), from the admission price. The price is
+# clamped to the tree worker budget, which a default budget makes small beside
+# a large coordinator; the child's cap keeps the measured floor so a tight
+# budget serialises workers and never starves the one that runs.
+# reason: pure KiB floor over the admission price
+@allow(primitive_api)
+pub fn shard_worker_exported_cap_kib_v1(est_kib: i64) -> i64:
+    if est_kib > SHARD_MEASURED_FLOOR_KB_V1: est_kib else: SHARD_MEASURED_FLOOR_KB_V1
+
+# Live enclosing-tree worker budget (KiB): the tightest of the declared budget
+# (default SHARD_TREE_RSS_DEFAULT_BUDGET_KIB_V1), the enforced RSS cap and the
+# cgroup memory.max, minus the coordinator peak (`parent_peak_kb`). Every
+# run_ledger_shards pool (hir-shard, mir-shard, file-worker; --entry-closure
+# and positional entry alike) admits against it, so a budget always applies.
 # reason: live tree-cap budget helper queried by worker-pool admission
 @allow(primitive_api)
 pub fn shard_pool_live_tree_worker_budget_kib_v1(parent_peak_kb: i64) -> i64:
-    val declared_kb = shard_mem_available_kb_from_field(
-        env_get("SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB") ?? "")
     val rss_cap_kb = shard_mem_available_kb_from_field(
         env_get("SIMPLE_PROCESS_TREE_RSS_CAP_KIB") ?? "")
+    val explicit_kb = shard_mem_available_kb_from_field(
+        env_get("SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB") ?? "")
+    val host_total_kb = if explicit_kb > 0 or rss_cap_kb > 0: 0 else: build_host_memory_total_kib()
+    val declared_kb = shard_tree_declared_budget_kib_for_v1(explicit_kb, rss_cap_kb, host_total_kb)
     val cgroup_kb = shard_cgroup_memory_max_kb()
     shard_pool_tree_worker_budget_kib_v1(declared_kb, rss_cap_kb, cgroup_kb, parent_peak_kb)
 
@@ -800,7 +846,8 @@ pub fn shard_pool_tree_admit_v1(tree_worker_budget_kib: i64, est_kib: i64,
         val slot = if cur > est_kib: cur else: est_kib
         if slot > tree_worker_budget_kib - projected:
             return false
-        projected = projected + slot
+        val next_projected = projected + slot
+        projected = next_projected
         i = i + 1
     true
 

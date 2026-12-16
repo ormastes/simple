@@ -731,3 +731,14 @@ same cache was applied. No twin was built into a binary or measured.
 - The selfcheck is not yet wired into
   `build-core-c-bootstrap-runtime-capsule.shs`.
 - Struct temporaries and cross-module tuple callees (above).
+
+### 2026-12-16: shard reopened for the native AOT lane (lane BF, Fable ruling D1)
+
+`db/caret_cs_jit_lane_never_frees_rss_growth_2026-11-14.sdn` said `closed`
+(batch migration of 2026-12-11), which disagreed with this record's
+REOPENED status of 2026-12-12. The shard is now `open`, rescoped to the native
+AOT LLVM lane; its `bug_closure` row is removed. The seed hybrid-JIT half
+stays fixed. Re-verified on Linux x86_64 with Rust seed `bin/local/simple`
+(sha256 `8fa24ec3f70f7103…`): `jit_caret_string_rss_repro_spec` 2/2,
+`jit_caret_string_reclaim_prevention_spec` 2/2. Live `cs` RSS was not measured
+in this lane. Not claimed: another session works the native lane.

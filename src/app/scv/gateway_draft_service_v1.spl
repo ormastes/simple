@@ -362,6 +362,14 @@ fn _snapshot_read_handle_v1(config: ScvGatewayDraftConfigV1, grant: ScvGatewayDr
     _snapshot_read_response_v1(request, grant, "ok", "snapshot_local_readback",
         checked.manifest_sha256, manifest_wire, "")
 
+# Token-checked liveness probe: the caller is already authenticated by the time this runs,
+# and nothing about the store or the grants is disclosed.
+fn _draft_health_v1() -> HttpResponse:
+    val fields: Dict<text, SdnValue> = {"version": SdnValue.Int(1), "status": SdnValue.String("ok"),
+        "service": SdnValue.String("scv_draft_gateway")}
+    HttpResponse(status: HttpStatus.Ok, body: sdn_encode_canonical(SdnValue.Dict(fields)),
+        headers: [("Content-Type", "application/sdn"), ("Cache-Control", "no-store")])
+
 pub fn scv_gateway_draft_handle_v1(config: ScvGatewayDraftConfigV1,
         grants: [ScvGatewayDraftGrantV1], http: HttpRequest) -> HttpResponse:
     # Resolve bearer identity before decoding request-controlled subject or digest,
@@ -373,6 +381,7 @@ pub fn scv_gateway_draft_handle_v1(config: ScvGatewayDraftConfigV1,
         case Err(_): return _draft_http_unbound_v1(HttpStatus.Unauthorized, "draft_authentication_required")
     if http.method != HttpMethod.Post or http.query != "":
         return _draft_http_unbound_v1(HttpStatus.BadRequest, "draft_endpoint_rejected")
+    if http.path == "/scv/draft/v1/health": return _draft_health_v1()
     if http.path == "/scv/snapshot/v1": return _snapshot_handle_v1(config, grant, http)
     if http.path == "/scv/snapshot/v1/read": return _snapshot_read_handle_v1(config, grant, http)
     if http.path != "/scv/draft/v1": return _draft_http_unbound_v1(HttpStatus.BadRequest, "draft_endpoint_rejected")
@@ -443,6 +452,8 @@ pub fn scv_gateway_draft_serve_v1(config: ScvGatewayDraftConfigV1,
     val router = scv_gateway_draft_router_v1(config, grants)
     var server = SimpleHttpServer.new(config.listen_host, config.listen_port, router)
     server = server.with_policy(policy)
+    # Inline mode: max_connections is inert and a slow client blocks others, so the read timeout is the only bound.
+    server = server.with_inline_accept()
     _draft_serve_stop_signal_v1 = false
     val sigint_ok = signal_handler_install(2, _draft_serve_on_stop_signal_v1)
     val sigterm_ok = signal_handler_install(15, _draft_serve_on_stop_signal_v1)

@@ -531,3 +531,48 @@ Still OPEN: 63 verdict-format scripts and the Tier-3 items above.
   - `scripts/check/check-allocation-registry-churn.shs` (`selftest: 3 fixtures`, live: `PASS — 2 registry-churn probe(s) checked (native + memory providers; table-byte boundedness holds)`, rc 0)
   - `scripts/check/check-rt-pool-characterization.shs` (`selftest: 4 fixtures` incl. `0 checks` rejection, live: `PASS — 2 lane(s) checked (sanitize=none)`, rc 0)
 - Fresh `config/check/must_check_gates.sdn` `scripts/check/*` verdict census: `77` of `321` unique scripts still lack `(PASS|FAIL|ERROR) —` verdicts. Row stays `open`.
+
+## Update 2026-12-16 (Wave 4 Lane M — `release/1.0.0`, `IMPL_SHA=e9d2b2558454`)
+
+- **Hardened 10 scripts** (2 Tier-3 census items + 8 `config/check/must_check_gates.sdn` wired scripts) with em-dash `PASS — <N> ...` (`exit 0`), `FAIL — ...` (`exit 1`), and `ERROR — nothing was checked: ...` (`exit 2`) verdicts, direct exit-status checking (eliminating pipeline/grep error swallowing and `|| :` laundering), and artifact/stdout assertions:
+  - Tier-3 census items (2):
+    - `scripts/check/check-jit-array-oob-nil-sentinel.shs` — fail-closed `ERROR —` (`exit 2`) on missing binary/fixture/timeout or `124`/`126`/`127` exec failure, direct exit-1 + bounds-error + output-row assertions, em-dash `PASS — 2 engine mode(s) checked` summary.
+    - `scripts/check/check-process-parent-death.shs` — fail-closed `ERROR —` (`exit 2`) off Linux or on missing runtime/entry, non-empty + ELF `.symtab` defined-`FUNC` check on native probe binary, direct `/proc/$pid/cmdline` read without pipe, em-dash `PASS —` / `FAIL —` / `ERROR —` verdicts.
+  - `config/check/must_check_gates.sdn` wired scripts (8):
+    - `scripts/check/check-clang-policy-native-dependency.shs` — prerequisite checks (`cmake`, `ninja`, `SimpleClangPolicy.cmake` -> `exit 2`), removed `ninja ... | grep` pipe swallowing, em-dash verdicts across 4 invariance checks.
+    - `scripts/check/check-core-c-thread-packing-hook.shs` — prerequisite checks (`cc`, `nm`, headers/sources -> `exit 2`), non-empty binary & `nm` symbol-output assertions (rejecting empty `nm` output), em-dash verdicts.
+    - `scripts/check/check-windows-msvc-prefix-selection.shs` — missing/unreadable owner script -> `ERROR —` (`exit 2`), em-dash verdicts across 7 prefix cases.
+    - `scripts/check/check-windows-llvm-prefix-diagnostic.shs` — missing detector/`sort` -> `ERROR —` (`exit 2`), explicit per-case `FAIL —` diagnostics, em-dash verdicts across 4 diagnostic cases.
+    - `scripts/check/check-rust-llvm23-binding.shs` — deterministic `ERROR —` (`exit 2`) on unset `LLVM_SYS_231_PREFIX` / missing `llvm-config` / `LLVM-C.lib` / `LLVM-C.dll` / `cargo`, `FAIL —` (`exit 1`) on version mismatch or `cargo check` failure, em-dash verdicts.
+    - `scripts/check/check-windows-directx-d3d11-lifecycle.shs` — `ERROR —` (`exit 2`) on non-Windows / unset `DIRECTX_CLANG_CL` / version mismatch (no `uname`/`--version` pipe or `|| :` laundering), `FAIL —` (`exit 1`) on empty/failed harness compile or execution, em-dash verdicts.
+    - `scripts/check/check-simpleos-x86-kernel-elf-fixture.shs` — `ERROR —` (`exit 2`) on missing gate/`time`/`clang`/`ld.lld`, non-empty `.o`/`.elf` checks, gate stdout `PASS`/diagnostic verification instead of exit-code-only `>/dev/null`, em-dash verdicts.
+    - `scripts/check/check-native-imported-bool-return.shs` — non-empty executable candidate & retained LLVM IR checks, lib sourcing anchored to script root, em-dash `PASS — 2 native imported-bool check(s) passed` verdict.
+- **Verification:**
+  - Added hermetic unit suite `test/01_unit/scripts/gate_oracle_verdicts_wave_test.shs`: **53/53 cases PASS** covering clean `PASS` (`rc=0`), sabotage `FAIL` (`rc=1`), and missing/unreadable input `ERROR` (`rc=2`) across all 10 scripts without host `simple.exe`.
+  - **Red/green mutation test:** (1) weakened `[ "$rc" -ne 1 ]` in `check-jit-array-oob-nil-sentinel.shs` -> caught by `g1-fail-rc0-with-msg` (`rc=1`); (2) weakened `grep -q 'PASS'` in `check-simpleos-x86-kernel-elf-fixture.shs` -> caught by `g9-fail-silent-gate` (`rc=1`); restored cleanly -> **53/53 PASS**.
+- **Re-measured backlog:**
+  - `config/check/must_check_gates.sdn` unique `scripts/check/*.shs` missing `(PASS|FAIL|ERROR) —`: reduced from **58/315** to **50/315**.
+  - Tier-3 census backlog: ~27 items remain. Status stays **`open`**.
+
+## Update 2026-12-16 (Wave 6 Lane U — `release/1.0.0`, `IMPL_SHA=ee890e2ca0e0`)
+
+- **Hardened 12 `config/check/must_check_gates.sdn` wired scripts** with em-dash `PASS — <N> ...` (`exit 0`), `FAIL — ...` (`exit 1`), and `ERROR — nothing was checked (...)` (`exit 2`) final-line verdicts, fail-closed missing/zero-item guards, and hermetic `--root` / `ROOT_DIR` overrides:
+  - `scripts/check/check-bootstrap-stage2-resume-frontend.shs` — added `--root`/`ROOT_DIR`, fail-closed `ERROR —` on missing owner/libs or empty helper extraction, `FAIL —` on missing conflict check or case mismatch, `PASS — 26 Stage 2 resume frontend policy case(s) checked, 0 failures`.
+  - `scripts/check/test-bootstrap-module-collection-cancel.shs` — added `ROOT_DIR` override, fail-closed `ERROR —` (`exit 2`) on bad args/non-absolute path/existing dir/missing lib/0 cases, `FAIL —` (`exit 1`) on assertion failure, `PASS — 3 module-collection cancel case(s) checked, 0 failures`.
+  - `scripts/check/test-bootstrap-module-collection-partial-cancel.shs` — added `ROOT_DIR` override, fail-closed `ERROR —` (`exit 2`) on bad args/non-absolute path/existing dir/missing lib/0 cases, `FAIL —` (`exit 1`) on assertion failure, `PASS — 2 module-collection partial-cancel case(s) checked, 0 failures`.
+  - `scripts/check/check-bootstrap-slim-verification-cli.shs` — added `--root`/`ROOT_DIR`, fail-closed `ERROR —` on missing inputs/python3/0 checks, `FAIL —` on assertion failures, `PASS — 52 slim verification CLI contract check(s) checked, 0 failures`.
+  - `scripts/check/check-cross-target-link.shs` — upgraded ASCII `-` verdicts (`PASS`/`FAIL`/`ERROR`/`SKIP-TOOLCHAIN-ABSENT`) to em-dash `—`, added missing-arg `ERROR —` guards and `n -gt 0` check in `--selftest`.
+  - `scripts/check/check-nvme-fw-xc-elf.shs` — upgraded `--` verdicts to em-dash `—`, added missing `--dir` value / missing directory `ERROR —` (`exit 2`), `FAIL —` (`exit 1`) on selftest fixture failure, and `PASS — 10 selftest fixture(s) checked, 0 failures`.
+  - `scripts/check/check-runnable-probes.shs` — upgraded `--` verdicts to em-dash `—`, added `ERROR —` on missing `--internal-run-root` arg, and em-dash `PASS — 25 runnable-probe selftest assertion(s) checked, 0 failures` / `FAIL —` / `ERROR —` in `selftest()`.
+  - `scripts/check/check-sdoctest-bootstrap.shs` — added `--root`/`ROOT_DIR`, fail-closed `ERROR —` (`exit 2`) on missing `SIMPLE_BINARY`, missing doctest fixtures, or `126`/`127` exec failure, and em-dash verdicts across both default and `--self-test` lanes.
+  - `scripts/check/check-cpu-hotloop-idiom.shs` — fail-closed `ERROR —` (`exit 2`) when 0 designated files exist or search fails or flag value is missing, `FAIL —` / `PASS —` final-line em-dash verdicts while preserving `cpu_lane_hotloop_*` output keys.
+  - `scripts/check/check-cache-writer-runtime-provisioning.shs` — added `--root`/`ROOT_DIR`, changed missing required files from `FAIL` (`exit 1`) to `ERROR — nothing was checked` (`exit 2`), tracked `checks`, and emitted em-dash `PASS —` / `FAIL —` verdicts.
+  - `scripts/check/check-windows-msvc-toolchain-contract.shs` — added `--root`/`ROOT_DIR`, fail-closed `ERROR —` (`exit 2`) on missing required scripts/configs, tracked `checks`, and emitted em-dash `PASS — 22 Windows MSVC toolchain contract check(s) checked, 0 failures`.
+  - `scripts/check/check-private-import-baseline.shs` — upgraded all ASCII `-` verdicts (`PASS`/`FAIL`/`ERROR`) across `scan`, `range_scan`, `prune_baseline`, and `--selftest` to em-dash `—`, plus missing flag-value `ERROR —` guards.
+- **Verification:**
+  - Added hermetic unit suite `test/01_unit/scripts/gate_oracle_verdicts_wave2_test.shs`: **43/43 cases PASS** covering clean `PASS` (`rc=0`), sabotage `FAIL` (`rc=1`), and missing/empty input `ERROR` (`rc=2`) across all 12 hardened scripts without host `simple.exe`.
+  - Live worktree verification: **12/12 PASS** (`rc=0`, last line `PASS — ...`) against their `must_check_gates.sdn` invocations (`--self-test` for `check-sdoctest-bootstrap.shs` in shell-only worktree).
+  - **Red/green mutation test:** (1) weakened `[ -s "$existing" ]` zero-files guard in `check-cpu-hotloop-idiom.shs` to `exit 0` -> caught by `g9-error-zero-files` (`rc=1`); (2) weakened `score_verdict` in `check-runnable-probes.shs` to return `PASS` on silent probe output -> caught by `g7-fail-silent` (`rc=1`); restored cleanly -> **43/43 PASS**.
+- **Re-measured backlog:**
+  - `config/check/must_check_gates.sdn` unique `scripts/check/*.shs` missing `(PASS|FAIL|ERROR) —`: reduced from **40/315** to **28/315**.
+  - Tier-3 census backlog: ~27 items remain. Status stays **`open`**.

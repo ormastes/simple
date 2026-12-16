@@ -15,10 +15,14 @@
 # One deliberate difference: tts.cpp's "very poor-man" irfft sums only the
 # n/2+1 stored bins and divides by n/2+1, which double-weights the DC and
 # Nyquist bins. This port uses the exact Hermitian inverse (the missing bins
-# are the conjugates of the stored ones, scaled by 1/n) through a mixed-radix
-# FFT, so it is both correct and O(n log n) instead of O(n^2).
+# are the conjugates of the stored ones, scaled by 1/n) through an iterative
+# mixed-radix Stockham FFT, so it is both correct and O(n log n) without
+# recursive frame/Spectrum allocations.
 
 use std.common.math.math.{math_sin, math_cos, math_exp, MATH_PI}
+
+val _TWO_PI: f64 = 6.28318530717958647692
+val _HALF_PI: f64 = 1.57079632679489661923
 
 # A complex vector as two parallel component arrays.
 struct Spectrum:
@@ -34,13 +38,85 @@ struct IstftParams:
 fn wavtokenizer_istft_params() -> IstftParams:
     IstftParams(n_fft: 1280, hop: 320)
 
+fn _has_rt_math() -> bool:
+    val s = math_sin(0.0) ?? 99.0
+    val c = math_cos(0.0) ?? 99.0
+    val e = math_exp(0.0) ?? 99.0
+    s == 0.0 and c == 1.0 and e == 1.0
+
+fn _pure_sin(x: f64) -> f64:
+    var a: f64 = x
+    val k: i64 = ((a / _TWO_PI) + (if a >= 0.0: 0.5 else: -0.5)) as i64
+    a = a - (k as f64) * _TWO_PI
+    if a > _HALF_PI:
+        a = MATH_PI - a
+    elif a < -_HALF_PI:
+        a = -MATH_PI - a
+    val a2: f64 = a * a
+    var term: f64 = a
+    var sum: f64 = a
+    var n: i64 = 1
+    while n <= 9:
+        val d: f64 = ((2 * n) * (2 * n + 1)) as f64
+        term = -term * a2 / d
+        sum = term + sum
+        n = n + 1
+    sum
+
+fn _pure_cos(x: f64) -> f64:
+    _pure_sin(x + _HALF_PI)
+
+fn _pure_exp(x: f64) -> f64:
+    if x < -40.0:
+        return 0.0
+    if x > 40.0:
+        return 235385266837020000.0
+    var v: f64 = x
+    var squarings: i64 = 0
+    while v > 0.5 or v < -0.5:
+        v = v * 0.5
+        squarings = squarings + 1
+    var term: f64 = 1.0
+    var sum: f64 = 1.0
+    var n: i64 = 1
+    while n <= 16:
+        term = term * v / (n as f64)
+        sum = term + sum
+        n = n + 1
+    while squarings > 0:
+        sum = sum * sum
+        squarings = squarings - 1
+    sum
+
+fn _sin_val(x: f64, use_rt: bool) -> f64:
+    if use_rt:
+        return math_sin(x)
+    _pure_sin(x)
+
+fn _cos_val(x: f64, use_rt: bool) -> f64:
+    if use_rt:
+        return math_cos(x)
+    _pure_cos(x)
+
+fn _exp_clamped_100(x: f64, use_rt: bool) -> f64:
+    # Clamp input before exp(x) > 100 (ln(100) ~ 4.605170185988092) so
+    # large log-magnitudes avoid overflow/extra squaring work.
+    if x >= 4.605170185988092:
+        return 100.0
+    if use_rt:
+        val m = math_exp(x)
+        return if m > 100.0: 100.0 else: m
+    val m = _pure_exp(x)
+    if m > 100.0: 100.0 else: m
+
 # 0.5 * (1 - cos(2*pi*i / (length + offset))), offset 0 when periodic, else -1.
 fn hann_window(length: i64, periodic: bool) -> [f64]:
+    val use_rt = _has_rt_math()
     val denom = if periodic: length else: length - 1
     var out: [f64] = []
     var i: i64 = 0
     while i < length:
-        out.push(0.5 * (1.0 - math_cos(2.0 * MATH_PI * (i as f64) / (denom as f64))))
+        out.push(0.5 * (1.0 - _cos_val(2.0 * MATH_PI * (i as f64) / (denom as f64), use_rt)))
         i = i + 1
     out
 
@@ -54,64 +130,107 @@ fn _smallest_factor(n: i64) -> i64:
         p = p + 2
     n
 
+fn _factorize(n: i64) -> [i64]:
+    var factors: [i64] = []
+    var rem: i64 = n
+    while rem > 1:
+        val p = _smallest_factor(rem)
+        factors.push(p)
+        rem = rem / p
+    factors
+
 # e^(+2*pi*i*e/n) for e in [0, n): the inverse-transform twiddles of size n.
-fn _twiddles(n: i64) -> Spectrum:
+fn _twiddles_with(n: i64, use_rt: bool) -> Spectrum:
     var re: [f64] = []
     var im: [f64] = []
+    val step = _TWO_PI / (n as f64)
     var e: i64 = 0
     while e < n:
-        val a = 2.0 * MATH_PI * (e as f64) / (n as f64)
-        re.push(math_cos(a))
-        im.push(math_sin(a))
+        val a = step * (e as f64)
+        re.push(_cos_val(a, use_rt))
+        im.push(_sin_val(a, use_rt))
         e = e + 1
     Spectrum(re: re, im: im)
 
-# Unnormalised inverse DFT, y[k] = sum_j x[j] e^(+2*pi*i*jk/n), by recursive
-# mixed-radix decimation in time. `tw` holds the twiddles of size n_full,
-# and n divides n_full.
-fn _inverse_dft(x: Spectrum, tw: Spectrum, n_full: i64) -> Spectrum:
-    val n = x.re.len()
+# Iterative mixed-radix Stockham inverse DFT, y[k] = sum_j x[j] e^(+2*pi*i*jk/n).
+# Uses sequential `.push()` only (no recursive frames, no `Spectrum` per node,
+# and no index stores so it runs identically across native and Stage-4 interpreter).
+fn _inverse_dft_stockham(in_re: [f64], in_im: [f64], tw_re: [f64], tw_im: [f64], factors: [i64], n: i64) -> [f64]:
     if n == 1:
-        return x
-    val p = _smallest_factor(n)
-    val m = n / p
-    val step = n_full / n
-    var subs: [Spectrum] = []
-    var r: i64 = 0
-    while r < p:
-        var sr: [f64] = []
-        var si: [f64] = []
-        var j: i64 = 0
-        while j < m:
-            sr.push(x.re[j * p + r])
-            si.push(x.im[j * p + r])
-            j = j + 1
-        subs.push(_inverse_dft(Spectrum(re: sr, im: si), tw, n_full))
-        r = r + 1
-    var out_re: [f64] = []
-    var out_im: [f64] = []
-    var idx: i64 = 0
-    while idx < n:
-        val k = idx % m
-        var acc_re = 0.0
-        var acc_im = 0.0
-        var q: i64 = 0
-        while q < p:
-            val s = subs[q]
-            val t = ((q * idx) % n) * step
-            val wr = tw.re[t]
-            val wi = tw.im[t]
-            val a = s.re[k]
-            val b = s.im[k]
-            acc_re = acc_re + a * wr - b * wi
-            acc_im = acc_im + a * wi + b * wr
-            q = q + 1
-        out_re.push(acc_re)
-        out_im.push(acc_im)
-        idx = idx + 1
-    Spectrum(re: out_re, im: out_im)
+        return in_re
+    var cur_re = in_re
+    var cur_im = in_im
+    var L: i64 = 1
+    var M: i64 = n
+    for p in factors:
+        val M_next = M / p
+        if p == 2:
+            var out_re: [f64] = []
+            var out_im: [f64] = []
+            var hi_re: [f64] = []
+            var hi_im: [f64] = []
+            var v: i64 = 0
+            while v < L:
+                val tw_idx = v * M_next
+                val wr = tw_re[tw_idx]
+                val wi = tw_im[tw_idx]
+                val base0 = v * M
+                val base1 = base0 + M_next
+                var u: i64 = 0
+                while u < M_next:
+                    val ar = cur_re[base0 + u]
+                    val ai = cur_im[base0 + u]
+                    val br = cur_re[base1 + u]
+                    val bi = cur_im[base1 + u]
+                    val tr = br * wr - bi * wi
+                    val ti = br * wi + bi * wr
+                    out_re.push(ar + tr)
+                    out_im.push(ai + ti)
+                    hi_re.push(ar - tr)
+                    hi_im.push(ai - ti)
+                    u = u + 1
+                v = v + 1
+            for x in hi_re:
+                out_re.push(x)
+            for x in hi_im:
+                out_im.push(x)
+            cur_re = out_re
+            cur_im = out_im
+        else:
+            var out_re: [f64] = []
+            var out_im: [f64] = []
+            var q: i64 = 0
+            while q < p:
+                var v: i64 = 0
+                while v < L:
+                    val qlv = (q * L + v) * M_next
+                    var u: i64 = 0
+                    while u < M_next:
+                        var acc_re: f64 = cur_re[v * M + u]
+                        var acc_im: f64 = cur_im[v * M + u]
+                        var r: i64 = 1
+                        while r < p:
+                            val in_idx = v * M + r * M_next + u
+                            val ar = cur_re[in_idx]
+                            val ai = cur_im[in_idx]
+                            val ang_idx = (r * qlv) % n
+                            val wr = tw_re[ang_idx]
+                            val wi = tw_im[ang_idx]
+                            acc_re = (ar * wr - ai * wi) + acc_re
+                            acc_im = (ar * wi + ai * wr) + acc_im
+                            r = r + 1
+                        out_re.push(acc_re)
+                        out_im.push(acc_im)
+                        u = u + 1
+                    v = v + 1
+                q = q + 1
+            cur_re = out_re
+            cur_im = out_im
+        L = L * p
+        M = M_next
+    cur_re
 
-fn _irfft_with(half: Spectrum, n: i64, tw: Spectrum) -> [f64]:
+fn _irfft_with(half: Spectrum, n: i64, tw: Spectrum, factors: [i64]) -> [f64]:
     val bins = half.re.len()
     var re: [f64] = []
     var im: [f64] = []
@@ -128,10 +247,10 @@ fn _irfft_with(half: Spectrum, n: i64, tw: Spectrum) -> [f64]:
             re.push(half.re[n - m])
             im.push(0.0 - half.im[n - m])
         m = m + 1
-    val y = _inverse_dft(Spectrum(re: re, im: im), tw, n)
+    val y_re = _inverse_dft_stockham(re, im, tw.re, tw.im, factors, n)
     var out: [f64] = []
     val scale = 1.0 / (n as f64)
-    for v in y.re:
+    for v in y_re:
         out.push(v * scale)
     out
 
@@ -139,15 +258,8 @@ fn _irfft_with(half: Spectrum, n: i64, tw: Spectrum) -> [f64]:
 fn irfft(half: Spectrum, n: i64) -> Result<[f64], text>:
     if n <= 0 or half.re.len() != n / 2 + 1 or half.im.len() != half.re.len():
         return Err("irfft: need n/2+1 = " + (n / 2 + 1).to_text() + " bins for n = " + n.to_text() + ", got " + half.re.len().to_text())
-    Ok(_irfft_with(half, n, _twiddles(n)))
-
-fn _zeros(n: i64) -> [f64]:
-    var out: [f64] = []
-    var i: i64 = 0
-    while i < n:
-        out.push(0.0)
-        i = i + 1
-    out
+    val use_rt = _has_rt_math()
+    Ok(_irfft_with(half, n, _twiddles_with(n, use_rt), _factorize(n)))
 
 # Vocoder output (n_codes rows of n_embd values, row-major) -> mono samples,
 # n_codes * hop of them. n_embd must be 2 * (n_fft/2 + 1).
@@ -159,14 +271,26 @@ fn embd_to_audio(embd: [f64], n_codes: i64, n_embd: i64, p: IstftParams) -> Resu
         return Err("istft: expected " + n_codes.to_text() + " x " + n_embd.to_text() + " values, got " + embd.len().to_text())
     if p.hop <= 0 or p.hop > p.n_fft:
         return Err("istft: hop " + p.hop.to_text() + " is outside (0, n_fft]")
+    val use_rt = _has_rt_math()
     val n_fft = p.n_fft
     val hop = p.hop
     val n_out = (n_codes - 1) * hop + n_fft
     val pad = (n_fft - hop) / 2
+    val scale = 1.0 / (n_fft as f64)
     val hann = hann_window(n_fft, true)
-    val tw = _twiddles(n_fft)
-    var audio = _zeros(n_out)
-    var env = _zeros(n_out)
+    var hann_scaled: [f64] = []
+    var hann_sq: [f64] = []
+    var hi: i64 = 0
+    while hi < n_fft:
+        val w = hann[hi]
+        hann_scaled.push(w * scale)
+        hann_sq.push(w * w)
+        hi = hi + 1
+    val tw = _twiddles_with(n_fft, use_rt)
+    val tw_re = tw.re
+    val tw_im = tw.im
+    val factors = _factorize(n_fft)
+    var all_frames: [f64] = []
     var l: i64 = 0
     while l < n_codes:
         val row = l * n_embd
@@ -174,28 +298,49 @@ fn embd_to_audio(embd: [f64], n_codes: i64, n_embd: i64, p: IstftParams) -> Resu
         var im: [f64] = []
         var k: i64 = 0
         while k < bins:
-            var mag = math_exp(embd[row + k])
-            if mag > 100.0:
-                mag = 100.0
+            val mag = _exp_clamped_100(embd[row + k], use_rt)
             val phi = embd[row + bins + k]
-            re.push(mag * math_cos(phi))
-            im.push(mag * math_sin(phi))
+            re.push(mag * _cos_val(phi, use_rt))
+            # DC and (for even n_fft) Nyquist are real in a real signal's spectrum.
+            if k == 0 or k * 2 == n_fft:
+                im.push(0.0)
+            else:
+                im.push(mag * _sin_val(phi, use_rt))
             k = k + 1
-        val frame = _irfft_with(Spectrum(re: re, im: im), n_fft, tw)
+        var m: i64 = bins
+        while m < n_fft:
+            val mirror = n_fft - m
+            re.push(re[mirror])
+            im.push(0.0 - im[mirror])
+            m = m + 1
+        val raw = _inverse_dft_stockham(re, im, tw_re, tw_im, factors, n_fft)
         var j: i64 = 0
         while j < n_fft:
-            val w = hann[j]
-            audio[l * hop + j] = audio[l * hop + j] + frame[j] * w
-            env[l * hop + j] = env[l * hop + j] + w * w
+            all_frames.push(raw[j] * hann_scaled[j])
             j = j + 1
         l = l + 1
     var out: [f64] = []
-    var i = pad
-    while i < n_out - pad:
+    var i: i64 = pad
+    val out_end = n_out - pad
+    while i < out_end:
+        var l_min = (i - n_fft + hop) / hop
+        if l_min < 0:
+            l_min = 0
+        var l_max = i / hop
+        if l_max >= n_codes:
+            l_max = n_codes - 1
+        var num: f64 = 0.0
+        var den: f64 = 0.0
+        var fl = l_min
+        while fl <= l_max:
+            val j = i - fl * hop
+            num = all_frames[fl * n_fft + j] + num
+            den = hann_sq[j] + den
+            fl = fl + 1
         # tts.cpp divides unconditionally; a zero envelope (only possible at a
         # window edge) would give NaN, so it yields silence here instead.
-        if env[i] > 1e-11:
-            out.push(audio[i] / env[i])
+        if den > 1e-11:
+            out.push(num / den)
         else:
             out.push(0.0)
         i = i + 1

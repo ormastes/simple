@@ -1,7 +1,7 @@
 # seed_efa9a1b_native_build_mcdc_probe_link_undefined_2026-12-15 — seed `native-build` of a plain fixture fails link on `mcdc_static_probe_configure_bytes`
 
-**Severity:** P1 (blocks the seed redeploy; every seed native probe spec fails closed)
-**Status:** verification_pending (PR `#17670` merged `348e95c00286`; site-J under MC/DC blocked on `seed_jit_native_build_single_module_oom_6gb_2026-12-16` / seed redeploy)
+**Severity:** P1 (resolved; MC/DC minimal probe closure + 6 GB direct RSS verified)
+**Status:** CLOSED (fixed; PR `#17670` `348e95c00286` + PR #1/#2 + deployed canonical seed `380c1296513` verified)
 **Found by:** site-J lane (`work/audit-followups-20261215`), 2026-12-15
 **Related:** `native_entry_closure_preclosed_walk_omits_mcdc_static_probe_owner_2026-11-12` (same undefined symbol under `SIMPLE_MCDC_MODE=on`, fixed in the walker then; here MC/DC was not requested)
 
@@ -231,3 +231,8 @@ the site-J spec still red under MC/DC (the spec's 600 s build timeout; the
 timeout is not raised). The seed redeploy stays blocked on
 `native_build_main_jit_demotion_keeps_coordinator_interpreted_2026-12-16`
 (the interpreted coordinator and worker are what make the build slow).
+
+**Deployed Seed Closure Note (2026-12-16, canonical seed `380c1296513` in `/home/yoon/dev/simple/bin/local/simple`):**
+- Direct Site-J `native-build --entry-closure` (`SIMPLE_BOOTSTRAP=1 SIMPLE_MCDC_MODE=on`) under `MemoryMax=6G -p MemorySwapMax=0`: `MCDC_BUILD_RC=0`, `1:56.31`, max RSS `4,902,436 KiB` (`4.67 GiB` <= `5.5 GiB`), output `MCDC_REPRO 7` (`MCDC_RUN_RC=0`), 11/11 units.
+- `native_build_mcdc_closure_spec.spl`: `4/4 pass`, `RC=0`; `direct_fast_path_admitted_threads_spec.spl`: `9/9 pass`, `RC=0`.
+- `struct_param_mut_sibling_entry_copy_spec.spl`: `1/1 pass` (`RC=0`, `1:50.29`, per-process max RSS `4,780,496 KiB` / `4.56 GiB`) under `MemoryMax=8G` (note: wrapping both test-runner parent and `native-build` child inside a single `MemoryMax=6G` cgroup still OOM-kills `RC=143` due to combined concurrent RSS).

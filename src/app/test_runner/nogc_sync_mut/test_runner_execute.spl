@@ -32,6 +32,7 @@ export use app.test_runner.nogc_sync_mut.resource_policy.{safe_mode_caps}
 use compiler.frontend.core.source_facts.{simple_code_lines, simple_string_continuation_lines, simple_string_byte_ranges}
 use std.nogc_sync_mut.test_runner.test_runner_files.{strip_ansi, read_file_content}
 use app.test_runner.nogc_sync_mut.test_runner_fork.{run_test_file_fork}
+use app.test_runner_new.collector_directive.{CollectorReportScope, CollectorDirectiveMode, CollectorEnvSnapshot, collector_spec_mode_from_file, collector_env_acquire, collector_env_release}
 use std.nogc_sync_mut.test_runner.test_runner_coverage.{record_coverage_sdn, record_compiler_decision_manifest_sdn}
 use app.test_runner.nogc_sync_mut.test_runner_metrics.{test_resource_class, test_resource_class_name, test_execution_cohort_id, test_child_memory_bytes, memory_limit_label}
 use std.nogc_sync_mut.io.file_ops.{file_exists, file_write, file_delete, file_hardlink}
@@ -348,9 +349,17 @@ fn run_test_file_interpreter(file_path: text, options: TestOptions) -> TestFileR
     val mcdc_notice = interpreter_mcdc_not_instrumented_notice(configured_mcdc_mode)
     if mcdc_notice != "":
         print mcdc_notice
+    val collector_scope = if options.coverage:
+        CollectorReportScope.CoverageReport
+    else:
+        CollectorReportScope.NormalRun
+    val collector_mode = collector_spec_mode_from_file(file_path, collector_scope)
+    val is_collector_only = match collector_mode:
+        case CollectorDirectiveMode.CollectorOnly: true
+        case CollectorDirectiveMode.Standard: false
     # Fork mode: use fork() + COW instead of subprocess spawn (Linux only)
     # Fork output does not yet carry child coverage payloads back to the parent.
-    if options.fork_mode and not options.coverage:
+    if options.fork_mode and not options.coverage and not is_collector_only:
         val fork_result = run_test_file_fork(file_path, options)
         return _attach_scope_evidence(fork_result, fork_result.resource_usage,
             fork_result.budget_status, file_path, options,
@@ -441,13 +450,37 @@ fn run_test_file_interpreter(file_path: text, options: TestOptions) -> TestFileR
     var exit_code = 0
     var observed_usage: ResourceUsage? = None
     var budget_status = "incomplete"
+    var collector_snapshot: CollectorEnvSnapshot? = None
+    if is_collector_only:
+        val temp_root = _tp_get_temp_dir()
+        val temp_sep = if temp_root.ends_with("/") or temp_root.ends_with("\\"): "" else: "/"
+        val collector_output = "{temp_root}{temp_sep}simple_collector_{getpid()}_{time_now_unix_micros()}.coverage.sdn"
+        match collector_env_acquire(collector_output):
+            case Ok(snapshot):
+                collector_snapshot = Some(snapshot)
+            case Err(collector_err):
+                if infix_path != file_path and not options.keep_artifacts and file_exists(infix_path): file_delete(infix_path)
+                return TestFileResult(path: file_path, passed: 0, failed: 1, skipped: 0, pending: 0,
+                    duration_ms: 0, setup_ms: setup_ms, error: collector_err, timed_out: false, cached: false)
     val invocation = run_interpreter_child_with_evidence(file_path, binary, child_args, options, timeout_ms)
+    var collector_release_err = ""
+    match collector_snapshot:
+        case Some(snapshot):
+            match collector_env_release(snapshot):
+                case Ok(_): pass
+                case Err(msg):
+                    collector_release_err = msg
+        case None: pass
     val (scoped_child, evidence_path) = match invocation:
         case Ok(value): value
         case Err(transport_error):
             if infix_path != file_path and not options.keep_artifacts and file_exists(infix_path): file_delete(infix_path)
+            val err_msg = if collector_release_err == "":
+                transport_error
+            else:
+                transport_error + "\n" + collector_release_err
             return TestFileResult(path: file_path, passed: 0, failed: 1, skipped: 0, pending: 0,
-                duration_ms: 0, setup_ms: setup_ms, error: transport_error, timed_out: false, cached: false)
+                duration_ms: 0, setup_ms: setup_ms, error: err_msg, timed_out: false, cached: false)
     stdout = scoped_child.result.stdout
     stderr = scoped_child.result.stderr
     exit_code = scoped_child.result.exit_code
@@ -461,8 +494,10 @@ fn run_test_file_interpreter(file_path: text, options: TestOptions) -> TestFileR
             if file_exists(infix_path):
                 file_delete(infix_path)
         remove_structured_evidence(evidence_path)
-        return TestFileResult(path: file_path, passed: 0, failed: if limit_is_unverified(result.limit_type): 0 else: 1, skipped: 0, pending: 0,
-            duration_ms: dur, setup_ms: setup_ms, error: limit_exceeded_message(result, options), timed_out: result.limit_type.contains("timeout"), cached: false,
+        val limit_err = limit_exceeded_message(result, options)
+        val full_limit_err = if collector_release_err == "": limit_err else: limit_err + "\n" + collector_release_err
+        return TestFileResult(path: file_path, passed: 0, failed: if limit_is_unverified(result.limit_type) and collector_release_err == "": 0 else: 1, skipped: 0, pending: 0,
+            duration_ms: dur, setup_ms: setup_ms, error: full_limit_err, timed_out: result.limit_type.contains("timeout"), cached: false,
             execution_ms: dur, resource_usage: observed_usage,
             resource_class: if file_path.contains("/03_system/"): "system" elif file_path.contains("/02_integration/"): "integration" else: "unit",
             cohort_id: test_execution_cohort_id(file_path, options), budget_status: budget_status, anomaly_status: "incomplete")
@@ -494,6 +529,10 @@ fn run_test_file_interpreter(file_path: text, options: TestOptions) -> TestFileR
         )
 
     var result = finish_interpreter_child_evidence(file_path, stdout, stderr, exit_code, duration_ms, options.timeout, evidence_path)
+    if collector_release_err != "":
+        result.error = if result.error == "": collector_release_err else: result.error + "\n" + collector_release_err
+        if result.failed == 0:
+            result.failed = 1
     result.setup_ms = setup_ms
     _attach_scope_evidence(result, observed_usage, budget_status, file_path, options,
         execution_ms: duration_ms, completion: scoped_child.completion)

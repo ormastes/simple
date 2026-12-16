@@ -9,38 +9,67 @@
 #
 # usage: check-stdlib-invoking-tree-wins.shs [--selftest] [simple-binary]
 # Verdict line is last on stdout: PASS (0) / FAIL (1) / ERROR (2).
+set -u
 
-repo_root=$(cd "$(dirname "$0")/../.." && pwd)
+script_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
+repo_root=${ROOT_DIR:-$script_root}
+
+verdict() { printf '%s\n' "$1"; exit "$2"; }
 
 probe() {
     bin=$1
-    [ -x "$bin" ] || { echo "ERROR -- nothing was checked (binary not executable: $bin)"; return 2; }
-    tmp=$(mktemp -d) || { echo "ERROR -- nothing was checked (mktemp)"; return 2; }
-    mkdir -p "$tmp/src/lib/nogc_async_mut"
+    [ -n "$bin" ] && [ -f "$bin" ] && [ -x "$bin" ] || { echo "ERROR — nothing was checked: binary not executable: $bin"; return 2; }
     src="$repo_root/src/lib/nogc_async_mut/async_core.spl"
-    [ -f "$src" ] || { rm -rf "$tmp"; echo "ERROR -- nothing was checked (no $src)"; return 2; }
-    cp "$src" "$tmp/src/lib/nogc_async_mut/async_core.spl"
-    printf '\nfn zz_which() -> i64:\n    888\n' >> "$tmp/src/lib/nogc_async_mut/async_core.spl"
-    printf 'use std.async_core.{zz_which}\nfn main():\n    print "{zz_which()}"\n' > "$tmp/q.spl"
-    out=$(cd "$tmp" && "$bin" run q.spl 2>/dev/null)
+    [ -f "$src" ] && [ -r "$src" ] || { echo "ERROR — nothing was checked: missing or unreadable $src"; return 2; }
+    tmp=$(mktemp -d) || { echo "ERROR — nothing was checked: mktemp failed"; return 2; }
+    mkdir -p "$tmp/src/lib/nogc_async_mut" || { rm -rf "$tmp"; echo "ERROR — nothing was checked: mkdir failed"; return 2; }
+    cp "$src" "$tmp/src/lib/nogc_async_mut/async_core.spl" || { rm -rf "$tmp"; echo "ERROR — nothing was checked: cp failed"; return 2; }
+    printf '\nfn zz_which() -> i64:\n    888\n' >> "$tmp/src/lib/nogc_async_mut/async_core.spl" || { rm -rf "$tmp"; echo "ERROR — nothing was checked: write failed"; return 2; }
+    printf 'use std.async_core.{zz_which}\nfn main():\n    print "{zz_which()}"\n' > "$tmp/q.spl" || { rm -rf "$tmp"; echo "ERROR — nothing was checked: write failed"; return 2; }
+    bin_abs=$bin
+    case "$bin_abs" in
+        /*) ;;
+        *) bin_abs=$(CDPATH= cd -- "$(dirname -- "$bin")" && pwd -P)/$(basename -- "$bin") || { rm -rf "$tmp"; echo "ERROR — nothing was checked: cannot resolve binary path $bin"; return 2; } ;;
+    esac
+    out=$(cd "$tmp" && "$bin_abs" run q.spl 2>/dev/null)
     rc=$?
     rm -rf "$tmp"
+    if [ "$rc" -eq 126 ] || [ "$rc" -eq 127 ]; then
+        echo "ERROR — nothing was checked: binary failed to execute (rc=$rc)"
+        return 2
+    fi
     case "$out" in
-        *888*) echo "PASS -- 1 probe, invoking tree's src/lib won (rc=$rc)"; return 0 ;;
-        *) echo "FAIL -- 1 probe, sentinel 888 not seen; binary read a foreign stdlib tree (rc=$rc)"; return 1 ;;
+        *888*) echo "PASS — 1 probe checked, invoking tree's src/lib won (rc=$rc)"; return 0 ;;
+        *) echo "FAIL — 1 probe checked, sentinel 888 not seen; binary read a foreign stdlib tree (rc=$rc)"; return 1 ;;
     esac
 }
 
-if [ "$1" = "--selftest" ]; then
-    d=$(mktemp -d)
-    printf '#!/bin/sh\necho 0\n' > "$d/fake_foreign"; chmod +x "$d/fake_foreign"
+if [ "${1:-}" = "--selftest" ]; then
+    [ -f "$repo_root/src/lib/nogc_async_mut/async_core.spl" ] || verdict "ERROR — nothing was checked: missing $repo_root/src/lib/nogc_async_mut/async_core.spl" 2
+    d=$(mktemp -d) || verdict "ERROR — nothing was checked: mktemp failed" 2
+    trap 'rm -rf "$d"' EXIT HUP INT TERM
+    printf '#!/bin/sh\necho 0\n' > "$d/fake_foreign" && chmod +x "$d/fake_foreign" || verdict "ERROR — nothing was checked: selftest fake_foreign setup failed" 2
+    printf '#!/bin/sh\necho 888\n' > "$d/fake_winner" && chmod +x "$d/fake_winner" || verdict "ERROR — nothing was checked: selftest fake_winner setup failed" 2
+    checked=0
     v=$(probe "$d/fake_foreign"); rc=$?
-    rm -rf "$d"
-    [ "$rc" -eq 1 ] || { echo "$v"; echo "ERROR -- selftest: foreign-reading fake must FAIL"; exit 2; }
+    checked=$((checked + 1))
+    [ "$rc" -eq 1 ] && case "$v" in "FAIL — "*) true ;; *) false ;; esac || verdict "FAIL — selftest foreign-reading fake did not FAIL (rc=$rc): $v" 1
+    v=$(probe "$d/fake_winner"); rc=$?
+    checked=$((checked + 1))
+    [ "$rc" -eq 0 ] && case "$v" in "PASS — "*) true ;; *) false ;; esac || verdict "FAIL — selftest winning fake did not PASS (rc=$rc): $v" 1
+    v=$(probe "$d/no_such_bin"); rc=$?
+    checked=$((checked + 1))
+    [ "$rc" -eq 2 ] && case "$v" in "ERROR — nothing was checked:"*) true ;; *) false ;; esac || verdict "FAIL — selftest missing binary did not ERROR (rc=$rc): $v" 1
     shift
-    [ -z "$1" ] && { echo "PASS -- selftest only"; exit 0; }
+    if [ -z "${1:-}" ]; then
+        verdict "PASS — $checked selftest fixture(s) checked" 0
+    fi
 fi
 
+case "${1:-}" in
+    -*) verdict "ERROR — nothing was checked: unknown option '$1'" 2 ;;
+esac
+[ "$#" -le 1 ] || verdict "ERROR — nothing was checked: too many arguments" 2
 bin=${1:-${SIMPLE_BINARY:-$repo_root/bin/simple}}
 probe "$bin"
 exit $?

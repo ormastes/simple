@@ -1,6 +1,6 @@
 # CudaLaneSession.create() unresolved across module boundary (blocks B2 live verification)
 
-Status: OPEN (P2)
+Status: VERIFICATION_PENDING (P2) — resolved on deployed `vulkan,cuda` seed `380c1296513` (2026-12-16); self-hosted Stage 2/3 check pending per TODO 1319.
 Status re-verified 2026-08-17 by source inspection (triage shard 00).
 
 Date: 2026-08-07
@@ -108,3 +108,11 @@ CUDA device), and the failure mode is not reproducible here. Whether
 `CudaLaneSession.create()` resolves on a genuinely self-hosted binary — the
 question that decides code-defect vs environment — remains open pending that
 redeploy. Status header (OPEN, P2) stays accurate.
+
+## Triage 2026-12-16 (Wave C, deployed `vulkan,cuda` seed `380c1296513` on NVIDIA GB10)
+
+- Cross-module `CudaLaneSession.create()` probe (`--mode=jit` and `--mode=interpreter`): `probe=[]`, `init=[] dev=[NVIDIA GB10]`, `shutdown=[]` (`RC=0`).
+- Cross-module `CudaJitLaneExecutor.create()` probe (`--mode=interpreter`): `prepare=ok`, `run_ok=true`, `readback_len=96`, `teardown=true`.
+- `test/03_system/gpu_lane/cuda_jit_hello_spec.spl`: `14/14` PASS (`RC=0`).
+- `test/02_integration/gpu_lane/cuda_lane_session_spec.spl`: `4/4` PASS (`RC=0`).
+- Moved to `verification_pending` (`VERIFICATION_PENDING`): TODO 1319 still requires confirming `CudaLaneSession.create()` on a self-hosted Stage 2/3 compiler binary.

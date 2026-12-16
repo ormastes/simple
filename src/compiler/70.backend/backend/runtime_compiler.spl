@@ -27,7 +27,12 @@ use compiler.backend.runtime_c_compile_pool_v1.{runtime_c_compile_workers_v1, ru
 use compiler.backend.runtime_object_cache_posix.{runtime_posix_cache_fingerprint_command_v1}
 use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
 use std.common.crypto.sha256.{sha256_text}
-use std.io_runtime.{host_arch, host_os, env_get_nullable, file_copy, file_exists, file_delete, file_read, file_read_bytes, file_write, file_hash_sha256_or_empty, process_run, file_size_raw, time_now_unix_micros, dir_create_all, dir_remove_all}
+use compiler.backend.runtime_c_source_manifest_v1.{
+    RuntimeCSourceResolveRequestV1, runtime_c_manifest_parse_sdn_v1,
+    runtime_c_manifest_select_sources_v1, runtime_c_manifest_known_names_v1,
+    runtime_c_fallback_known_names_v1, runtime_c_source_skew_diagnose_v1
+}
+use std.io_runtime.{host_arch, host_os, env_get_nullable, file_copy, file_exists, file_delete, file_read, file_read_bytes, file_write, file_hash_sha256_or_empty, process_run, file_size_raw, time_now_unix_micros, dir_create_all, dir_remove_all, dir_list_or_empty}
 use std.nogc_sync_mut.io_runtime.{rename_path}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_modified_time, file_is_regular_no_follow, file_read_regular_no_follow_bounded}
 use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
@@ -1718,6 +1723,83 @@ fn _runtime_cache_warm_hit_v1(cache_dir: text, sources: [text], ext: text, can_u
     val _mark = runtime_posix_cache_prune_v1(cache_dir, false)
     Some(cached_objects)
 
+pub struct RuntimeCSourceResolutionV1:
+    origin: text
+    sources: [text]
+    known_names: [text]
+
+pub fn runtime_resolve_c_sources_with_entries_v1(rt_dir: text, req: RuntimeCSourceResolveRequestV1, fallback_sources: [text], fallback_ordinary: [text], dir_entries: [text]) -> Result<RuntimeCSourceResolutionV1, text>:
+    """Resolve runtime C source stems from `{rt_dir}/runtime_c_sources.sdn` first, falling back to built-in lists, and diagnose missing or uncategorized `runtime_*.c` skew against `dir_entries`."""
+    val manifest_path = "{rt_dir}/runtime_c_sources.sdn"
+    var origin = "fallback"
+    var resolved_sources: [text] = fallback_sources
+    var known_names: [text] = runtime_c_fallback_known_names_v1(fallback_ordinary, runtime_core_c_sources_v1())
+    if file_exists(manifest_path):
+        val manifest_text = file_read(manifest_path)
+        val parsed = match runtime_c_manifest_parse_sdn_v1(manifest_text):
+            case Ok(m): m
+            case Err(msg): return Err(msg)
+        val selected = match runtime_c_manifest_select_sources_v1(parsed, req):
+            case Ok(list): list
+            case Err(msg): return Err(msg)
+        origin = "manifest"
+        resolved_sources = selected
+        known_names = runtime_c_manifest_known_names_v1(parsed)
+    var missing: [text] = []
+    for name in resolved_sources:
+        if not file_exists("{rt_dir}/{name}.c"):
+            missing.push(name)
+    val skew_issues = runtime_c_source_skew_diagnose_v1(rt_dir, missing, dir_entries, known_names, origin)
+    if skew_issues.len() > 0:
+        return Err(skew_issues.join("; "))
+    Ok(RuntimeCSourceResolutionV1(origin: origin, sources: resolved_sources, known_names: known_names))
+
+pub fn runtime_resolve_c_sources_from_dir_v1(rt_dir: text, req: RuntimeCSourceResolveRequestV1, fallback_sources: [text], fallback_ordinary: [text]) -> Result<RuntimeCSourceResolutionV1, text>:
+    """Resolve runtime C source stems from `{rt_dir}/runtime_c_sources.sdn` first, falling back to built-in lists, and diagnose missing or uncategorized `runtime_*.c` skew."""
+    runtime_resolve_c_sources_with_entries_v1(rt_dir, req, fallback_sources, fallback_ordinary, dir_list_or_empty(rt_dir))
+
+pub fn runtime_resolve_native_cpp_sources_v1(rt_dir: text) -> Result<[text], text>:
+    """Resolve hosted C runtime file paths for `app.compile.native` from `{rt_dir}/runtime_c_sources.sdn` or fallback."""
+    val fallback_native_cpp: [text] = [
+        "runtime_native", "runtime_file_view", "runtime_disk_headroom", "runtime_memory_headroom",
+        "runtime_cache_host_authority_v1", "runtime_framebuffer", "runtime_directx_core",
+        "runtime_legacy_core", "runtime_core_io_exports", "runtime_core_host_services",
+        "runtime_package_chmod", "runtime_fork", "runtime_memtrack", "runtime_process",
+        "runtime_process_tree", "runtime_memory", "runtime_alloc_observer", "runtime_process_owned",
+        "runtime_coverage_core", "runtime_contracts", "runtime_font", "runtime_thread",
+        "runtime_simd_utf8", "runtime_simd_case", "runtime_simd_search", "runtime_simd_dispatch",
+        "runtime_packed_span", "runtime_terminal", "runtime_prof_sample", "runtime_core_exports",
+        "runtime_core_intrinsics", "runtime_backend_plugin", "runtime_socket_nonblock",
+        "hosted_cocoa", "hosted_win32"
+    ]
+    val fallback_ordinary: [text] = [
+        "runtime", "runtime_native", "runtime_alloc_observer", "runtime_file_view",
+        "runtime_retained_private_credential_v1", "runtime_disk_headroom", "runtime_memory_headroom",
+        "runtime_backend_plugin", "runtime_contracts", "runtime_coverage_core", "runtime_rocm",
+        "runtime_renderdoc", "runtime_directx_core", "runtime_thread", "runtime_memtrack",
+        "runtime_timestamp", "runtime_fork", "runtime_process", "runtime_process_tree",
+        "runtime_process_owned", "runtime_package_chmod", "runtime_memory", "runtime_simd_utf8",
+        "runtime_simd_search", "runtime_simd_case", "runtime_simd_dispatch", "runtime_packed_span",
+        "runtime_font", "runtime_glfw", "runtime_sdl2", "runtime_sdl3", "runtime_audio",
+        "runtime_framebuffer", "runtime_image", "runtime_socket_nonblock",
+        "counterpart_abi_runtime", "runtime_terminal", "runtime_prof_sample"
+    ]
+    val req = RuntimeCSourceResolveRequestV1(
+        profile: "native-cpp",
+        target_os: "host",
+        host_os_name: host_os(),
+        dynload_mode: "static",
+        stage4_mode: "standard",
+        rt_split_profile: "rt_full"
+    )
+    val resolved = match runtime_resolve_c_sources_from_dir_v1(rt_dir, req, fallback_native_cpp, fallback_ordinary):
+        case Ok(r): r
+        case Err(msg): return Err(msg)
+    var paths: [text] = []
+    for name in resolved.sources:
+        paths.push("{rt_dir}/{name}.c")
+    Ok(paths)
+
 pub fn compile_runtime_objects(verbose: bool, opt_level: i64, include_dynload: bool = true, compiler: text = "", include_stage4_legacy_compat: bool = false, runtime_bundle: text = "", runtime_owner: text = "c", xray_thread_context_v1: bool = false, mingw_archive_application_objects: [text]? = None, target_triple: text = "", rt_c_profile: text = "") -> Result<[text], text>:
     """Compile all C runtime source files to object files.
 
@@ -1784,6 +1866,7 @@ pub fn compile_runtime_objects(verbose: bool, opt_level: i64, include_dynload: b
     # also teaching the object-path builder below to create nested
     # directories -- left as a follow-up, not silently dropped.
     var sources: [text] = ["runtime", "runtime_native", "runtime_alloc_observer", "runtime_file_view", "runtime_retained_private_credential_v1", "runtime_disk_headroom", "runtime_memory_headroom", "runtime_backend_plugin", "runtime_contracts", "runtime_coverage_core", "runtime_rocm", "runtime_renderdoc", "runtime_directx_core", "runtime_thread", "runtime_memtrack", "runtime_timestamp", "runtime_fork", "runtime_process", "runtime_process_tree", "runtime_process_owned", "runtime_package_chmod", "runtime_memory", "runtime_simd_utf8", "runtime_simd_search", "runtime_simd_case", "runtime_simd_dispatch", "runtime_packed_span", "runtime_font", "runtime_glfw", "runtime_sdl2", "runtime_sdl3", "runtime_audio", "runtime_framebuffer", "runtime_image", "runtime_socket_nonblock", "counterpart_abi_runtime", "runtime_terminal", "runtime_prof_sample"]
+    val fallback_ordinary = sources
     # Stage4 retains its separately admitted provider projection composition.
     val runtime_profile = runtime_object_profile_v1(runtime_bundle, include_stage4_legacy_compat)
     val core_c_profile = runtime_profile == "core-c-bootstrap" or alloc_observer
@@ -1810,21 +1893,13 @@ pub fn compile_runtime_objects(verbose: bool, opt_level: i64, include_dynload: b
         target_triple
     else:
         env_get_nullable("SIMPLE_NATIVE_BUILD_TARGET") ?? "host"
-    var has_linux_uring = false
+    val target_os = if core_c_profile or include_stage4_legacy_compat:
+        runtime_core_c_target_os_v1(target, _is_windows(), host_os())
+    else:
+        "other"
     if core_c_profile or include_stage4_legacy_compat:
-        val target_os = runtime_core_c_target_os_v1(target, _is_windows(), host_os())
         for platform_source in runtime_core_c_platform_sources_v1(target_os):
             sources = sources.push(platform_source)
-            if platform_source == "platform/async_linux_uring":
-                has_linux_uring = true
-    val use_vendored_liburing = (has_linux_uring and host_os() == "linux" and not _is_windows() and
-        file_exists("{rt_dir}/vendor/liburing/src/queue.c") and
-        file_exists("{rt_dir}/vendor/liburing/include/liburing.h"))
-    if use_vendored_liburing:
-        sources = sources.push("vendor/liburing/src/queue")
-        sources = sources.push("vendor/liburing/src/register")
-        sources = sources.push("vendor/liburing/src/setup")
-        sources = sources.push("vendor/liburing/src/syscall")
     val context_policy = runtime_xray_context_validate_v1(xray_thread_context_v1, target, host_os(),
         runtime_owner, core_c_profile, include_stage4_legacy_compat)
     if context_policy.is_err(): return Err(context_policy.unwrap_err())
@@ -1854,6 +1929,36 @@ pub fn compile_runtime_objects(verbose: bool, opt_level: i64, include_dynload: b
     if not include_stage4_legacy_compat and not alloc_observer and not xray_thread_context_v1:
         sources = runtime_apply_c_split_profile_v1(sources, selected_rt_c_profile)
     val effective_rt_split_profile = if not include_stage4_legacy_compat and not alloc_observer and not xray_thread_context_v1: selected_rt_c_profile else: "rt_full"
+    val manifest_profile = if core_c_profile:
+        "core-c-bootstrap"
+    elif include_stage4_legacy_compat:
+        "stage4-legacy"
+    else:
+        "ordinary"
+    val manifest_req = RuntimeCSourceResolveRequestV1(
+        profile: manifest_profile,
+        target_os: target_os,
+        host_os_name: host_os(),
+        dynload_mode: if include_dynload: "dynload" else: "static",
+        stage4_mode: if include_stage4_legacy_compat: "stage4" else: "standard",
+        rt_split_profile: effective_rt_split_profile
+    )
+    sources = match runtime_resolve_c_sources_from_dir_v1(rt_dir, manifest_req, sources, fallback_ordinary):
+        case Ok(resolved):
+            if trace:
+                print "[RT-COMPILE] resolved {resolved.sources.len()} sources (origin={resolved.origin})"
+            resolved.sources
+        case Err(msg):
+            return Err(msg)
+    val has_linux_uring = sources.contains("platform/async_linux_uring")
+    val use_vendored_liburing = (has_linux_uring and host_os() == "linux" and not _is_windows() and
+        file_exists("{rt_dir}/vendor/liburing/src/queue.c") and
+        file_exists("{rt_dir}/vendor/liburing/include/liburing.h"))
+    if use_vendored_liburing:
+        sources = sources.push("vendor/liburing/src/queue")
+        sources = sources.push("vendor/liburing/src/register")
+        sources = sources.push("vendor/liburing/src/setup")
+        sources = sources.push("vendor/liburing/src/syscall")
     var legacy_owner = false
     var native_array_owner = false
     for name in sources:

@@ -1,0 +1,209 @@
+"""
+# Host WM Rendering Quality & Perf System Spec (Lane 4)
+
+Verifies:
+1. Studio Host WM Dock (`12` distinct `studio_icon_catalog_v2` icons spanning all
+   `5` color families) + clean alpha-transparent `Engine2D` icon rendering (no
+   chroma-key green fringe).
+2. `CpuDesktopRenderer` bulk framebuffer initialization (`1280x800`), `C0` Scalar
+   Oracle vs `C1` SIMD Full Redraw vs `C2` Retained Damage-Clip bit-exact parity
+   (`0` diff pixels), and partial damage-clip pixel reduction.
+3. Honest `Engine2D` DrawIR / `Engine2dWmFrameExecutor` provenance across
+   `directx` / `vulkan` / `software` (never claiming hardware Vulkan without ICD).
+4. Generated `1280x800` Host WM PNG captures (`host_wm_{liquid_dark,liquid_light,
+   aqua_light,aqua_dark}.png`, `host_wm_backend_parity.png`) and
+   `host_wm_quality_perf.sdn` in both `C:/dev/wt/captures-20261216/host_wm` and
+   `C:/dev/wt/repos-20261216/simple-os/doc/screenshots/host_wm`.
+"""
+
+# @req REQ-HOST-WM-QUALITY-PERF REQ-WM-CPU-C0 REQ-WM-CPU-C1 REQ-WM-CPU-C2 REQ-WM-DRAWIR-PROVENANCE
+# @tag: system, ui, gui, wm, compositor, simd, vulkan
+
+use std.spec.*
+use std.io_runtime.{file_exists, file_read, file_read_bytes}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.backend_probe.{backend_status_text, backend_probe_initialized}
+use common.ui.studio_icon_catalog_v2.{studio_icon_spec_by_id_v2}
+use nogc_sync_mut.ui.studio_icon_renderer.{draw_studio_app_icon}
+use common.ui.window_scene.{
+    SharedWmScene,
+    WM_CONTENT_ORIGIN_PIXEL_SURFACE,
+    WmContentFrame,
+    simple_gui_internal_window,
+    shared_wm_background_color,
+    wm_content_frame_checksum
+}
+use common.ui.taskbar_model.{TaskbarModel, AppRef, WindowRef, TrayItem}
+use os.compositor.cpu_render_modes.{
+    CpuDesktopRenderer,
+    CpuSceneWindow,
+    RENDER_MODE_C0_SCALAR_ORACLE,
+    RENDER_MODE_C1_SIMD_FULL,
+    RENDER_MODE_C2_SIMD_RETAINED
+}
+use os.compositor.engine2d_wm_frame_executor.{Engine2dWmFrameExecutor}
+use os.drivers.framebuffer.fb_driver.{FramebufferDriver}
+use app.wm_showcase.wm_backend_quality_bench.{
+    host_wm_dock_app_ids,
+    host_wm_count_dock_families,
+    HOST_WM_WIDTH,
+    HOST_WM_HEIGHT,
+    HOST_WM_CAPTURE_DIR,
+    HOST_WM_SIMPLE_OS_SHOT_DIR
+}
+
+fn _read_u32_be(b: [u8], off: i64) -> i64:
+    ((b[off].to_i64() << 24) | (b[off + 1].to_i64() << 16) | (b[off + 2].to_i64() << 8) | b[off + 3].to_i64())
+
+fn _png_info(path: text) -> (bool, i64, i64, i64):
+    if not file_exists(path):
+        return (false, 0, 0, 0)
+    val bytes = file_read_bytes(path)
+    val sz = bytes.len().to_i64()
+    if sz < 24:
+        return (false, 0, 0, sz)
+    val sig_ok = bytes[0] == 137u8 and bytes[1] == 80u8 and bytes[2] == 78u8 and bytes[3] == 71u8
+    if not sig_ok:
+        return (false, 0, 0, sz)
+    (true, _read_u32_be(bytes, 16), _read_u32_be(bytes, 20), sz)
+
+fn _count_px_diff(a: [u32], b: [u32]) -> i64:
+    if a.len() != b.len():
+        return -1
+    var diff: i64 = 0
+    var i = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            diff = diff + 1
+        i = i + 1
+    diff
+
+describe "Host WM Rendering Quality, SIMD C0/C1/C2 Parity & Honest DrawIR Provenance":
+    it "verifies 12 distinct dock icons across all 5 v2 color families and transparent Engine2D icon rendering":
+        step("Check 12 dock app IDs and 5 distinct AppIconFamily groups")
+        val ids = host_wm_dock_app_ids()
+        expect(ids.len()).to_equal(12)
+        expect(host_wm_count_dock_families()).to_equal(5)
+        for id in ids:
+            val sp = studio_icon_spec_by_id_v2(id)
+            expect(sp.app_id).to_equal(id)
+
+        step("Render 48px browser icon on transparent 0x00000000 Engine2D surface with zero chroma-key green fringe")
+        var eng = Engine2D.create_with_backend(56, 56, "cpu")
+        eng.clear(0x00000000u32)
+        draw_studio_app_icon(eng, "browser", "liquid_dark", 4, 4, 48)
+        val px = eng.read_pixels()
+        eng.shutdown()
+        var non_zero: i64 = 0
+        var green_key_hits: i64 = 0
+        for p in px:
+            if (p >> 24) != 0u32:
+                non_zero = non_zero + 1
+            if p == 0xFF00FF00u32:
+                green_key_hits = green_key_hits + 1
+        assert_true(non_zero > 1000)
+        expect(green_key_hits).to_equal(0)
+
+    slow_it "proves C0 scalar oracle, C1 SIMD full, and C2 retained damage-clip bit-exact parity at 1280x800":
+        step("Verify CpuDesktopRenderer bulk init and incremental dirty-rect update vs C0 scalar oracle")
+        val bg: u32 = 0xFF080E1Cu32
+        val w_term = CpuSceneWindow(id: 1, x: 34, y: 50, w: 500, h: 332, z_order: 1, opaque: true, color: 0xFF131B2Eu32, halo_radius: 0, generation: 1, surface_ready: true)
+        val w_browser = CpuSceneWindow(id: 2, x: 428, y: 64, w: 816, h: 624, z_order: 2, opaque: true, color: 0xFF0D1322u32, halo_radius: 0, generation: 1, surface_ready: true)
+        val w_cursor0 = CpuSceneWindow(id: 3, x: 600, y: 360, w: 24, h: 24, z_order: 3, opaque: true, color: 0xFFFFFFFFu32, halo_radius: 2, generation: 1, surface_ready: true)
+        val w_cursor1 = CpuSceneWindow(id: 3, x: 618, y: 372, w: 24, h: 24, z_order: 3, opaque: true, color: 0xFFFFFFFFu32, halo_radius: 2, generation: 2, surface_ready: true)
+
+        val scene0 = [w_term, w_browser, w_cursor0]
+        val scene1 = [w_term, w_browser, w_cursor1]
+
+        val r_c0 = CpuDesktopRenderer.new(HOST_WM_WIDTH, HOST_WM_HEIGHT, bg)
+        expect(r_c0.framebuffer.len()).to_equal(HOST_WM_WIDTH * HOST_WM_HEIGHT)
+        r_c0.set_scene(bg, scene1)
+        val s_c0 = r_c0.render_frame(RENDER_MODE_C0_SCALAR_ORACLE, true, "default")
+
+        val r_c1 = CpuDesktopRenderer.new(HOST_WM_WIDTH, HOST_WM_HEIGHT, bg)
+        r_c1.set_scene(bg, scene1)
+        val s_c1 = r_c1.render_frame(RENDER_MODE_C1_SIMD_FULL, true, "default")
+
+        val r_c2 = CpuDesktopRenderer.new(HOST_WM_WIDTH, HOST_WM_HEIGHT, bg)
+        r_c2.set_scene(bg, scene0)
+        val _s_c2_warmup = r_c2.render_frame(RENDER_MODE_C2_SIMD_RETAINED, true, "default")
+        r_c2.set_scene(bg, scene1)
+        val s_c2 = r_c2.render_frame(RENDER_MODE_C2_SIMD_RETAINED, true, "default")
+
+        expect(_count_px_diff(r_c0.framebuffer, r_c1.framebuffer)).to_equal(0)
+        expect(_count_px_diff(r_c0.framebuffer, r_c2.framebuffer)).to_equal(0)
+        expect(s_c0.full_redraw_used).to_equal(true)
+        expect(s_c1.full_redraw_used).to_equal(true)
+        expect(s_c2.full_redraw_used).to_equal(false)
+        assert_true(s_c2.pixels_shaded < (HOST_WM_WIDTH * HOST_WM_HEIGHT).to_i64())
+
+    slow_it "records honest Engine2D DrawIR backend provenance and exercises Engine2dWmFrameExecutor":
+        step("Probe directx, vulkan, and software backends honestly without claiming hardware Vulkan without ICD")
+        val p_dx = Engine2D.probe_backend(HOST_WM_WIDTH, HOST_WM_HEIGHT, "directx")
+        val p_vk = Engine2D.probe_backend(HOST_WM_WIDTH, HOST_WM_HEIGHT, "vulkan")
+        val p_sw = Engine2D.probe_backend(HOST_WM_WIDTH, HOST_WM_HEIGHT, "software")
+
+        expect(p_dx.requested_name).to_equal("directx")
+        expect(p_vk.requested_name).to_equal("vulkan")
+        expect(backend_status_text(p_sw.status)).to_equal("Initialized")
+        val vk_hw_ok = backend_probe_initialized(p_vk) and p_vk.is_hardware()
+        expect(vk_hw_ok).to_equal(false)
+        assert_true(p_vk.reason.length() > 0)
+
+        step("Verify Engine2dWmFrameExecutor full and retained clock-tick present paths")
+        val eng = Engine2D.create_with_backend(HOST_WM_WIDTH, HOST_WM_HEIGHT, "cpu")
+        var exec = Engine2dWmFrameExecutor.create(eng, FramebufferDriver.empty(), HOST_WM_WIDTH.to_i64(), HOST_WM_HEIGHT.to_i64(), true)
+        val w1 = simple_gui_internal_window("surf", "win_browser", 1u64, "browser", "Studio Browser", 428, 64, 816, 624, "", true, true, 1)
+        val scene = SharedWmScene(width: HOST_WM_WIDTH, height: HOST_WM_HEIGHT, backend: "cpu", windows: [w1], background: shared_wm_background_color(0xFF0A0F1Au32))
+        val px_well: [u32] = [0xFF0D1322u32; 808 * 588]
+        val frames = [WmContentFrame(
+            window_id: "win_browser", scene_revision: 1, content_revision: 1,
+            origin_kind: WM_CONTENT_ORIGIN_PIXEL_SURFACE, width: 808, height: 588,
+            pixels: px_well, checksum: wm_content_frame_checksum(px_well),
+            parent_window_id: "", offset_x: 0, offset_y: 0
+        )]
+        val tb1 = TaskbarModel(pinned: [AppRef(app_id: "browser", display_name: "Browser", icon: "browser")], running: [WindowRef(window_id: "win_browser", app_id: "browser", title: "Studio Browser", minimized: false)], tray: [TrayItem(item_id: "clock", label: "14:30", icon: "clock")])
+        val _f1 = exec.render(scene, tb1, frames, 1, 100, "14:30")
+        expect(exec.last_present_path).to_equal("software")
+
+        val tb2 = TaskbarModel(pinned: tb1.pinned, running: tb1.running, tray: [TrayItem(item_id: "clock", label: "14:31", icon: "clock")])
+        val _f2 = exec.render(scene, tb2, frames, 1, 101, "14:31")
+        expect(exec.last_present_path).to_equal("software-retained-damage")
+
+    it "verifies all 5 1280x800 Host WM PNGs and SDN quality/perf evidence in captures and simple-os screenshots":
+        step("Verify PNG captures (4 themes + parity) exist at 1280x800 in both capture and simple-os screenshot dirs")
+        val png_names = [
+            "host_wm_liquid_dark.png",
+            "host_wm_liquid_light.png",
+            "host_wm_aqua_light.png",
+            "host_wm_aqua_dark.png",
+            "host_wm_backend_parity.png"
+        ]
+        for dir in [HOST_WM_CAPTURE_DIR, HOST_WM_SIMPLE_OS_SHOT_DIR]:
+            for fname in png_names:
+                val info = _png_info("{dir}/{fname}")
+                assert_true(info.0)
+                expect(info.1).to_equal(1280)
+                expect(info.2).to_equal(800)
+                assert_true(info.3 > 20000)
+
+        step("Verify host_wm_quality_perf.sdn telemetry across C0, C1_mmx/sse2/avx2, C2_retained, and DrawIR")
+        val cap_sdn_path = "{HOST_WM_CAPTURE_DIR}/host_wm_quality_perf.sdn"
+        val os_sdn_path = "{HOST_WM_SIMPLE_OS_SHOT_DIR}/host_wm_quality_perf.sdn"
+        assert_true(file_exists(cap_sdn_path))
+        assert_true(file_exists(os_sdn_path))
+
+        val sdn = file_read(cap_sdn_path)
+        assert_true(sdn.contains("all_bit_exact: true"))
+        assert_true(sdn.contains("c2_incremental_under_4ms:"))
+        assert_true(sdn.contains("hardware_vulkan_claimed: false"))
+        assert_true(sdn.contains("vulkan_status: \"Unavailable\""))
+        assert_true(sdn.contains("software_status: \"Initialized\""))
+        assert_true(sdn.contains("executor_present_path: \"software\""))
+        assert_true(sdn.contains("executor_retained_path: \"software-retained-damage\""))
+        for bid in ["C0_scalar_cpu", "C1_simd_mmx", "C1_simd_sse2", "C1_simd_avx2", "C2_simd_retained", "engine2d_gpu_drawir"]:
+            assert_true(sdn.contains(bid))
+        for tid in ["liquid_dark", "liquid_light", "aqua_light", "aqua_dark"]:
+            assert_true(sdn.contains(tid))
+        val os_sdn = file_read(os_sdn_path)
+        expect(os_sdn).to_equal(sdn)

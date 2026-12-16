@@ -24,8 +24,8 @@ describe "SCV cold-init checkpoint":
         val content_a = "fn a() -> i64: 1\n"
         val event_a = compile_source_inventory_git_event_v1("create", "src/a.spl", content_a)
         val event_b = compile_source_inventory_git_event_v1("create", "src/b.spl", "fn b() -> i64: 2\n")
-        expect(cold_checkpoint_write_chunk_v1(cache_root, [event_a, event_b])).to_equal(true)
-        val loaded = cold_checkpoint_read_v1(cache_root)
+        expect(cold_checkpoint_write_chunk_v1(cache_root, "producer-a", [event_a, event_b])).to_equal(true)
+        val loaded = cold_checkpoint_read_v1(cache_root, "producer-a")
         expect(loaded.len()).to_equal(2)
         val hit = cold_checkpoint_lookup_v1(loaded, "src/a.spl", content_a)
         expect(hit.is_some()).to_equal(true)
@@ -35,7 +35,7 @@ describe "SCV cold-init checkpoint":
         expect(cold_checkpoint_lookup_v1(loaded, "src/a.spl", "fn a() -> i64: 9\n").is_some()).to_equal(false)
         expect(cold_checkpoint_lookup_v1(loaded, "src/zzz.spl", content_a).is_some()).to_equal(false)
         cold_checkpoint_clear_v1(cache_root)
-        expect(cold_checkpoint_read_v1(cache_root).len()).to_equal(0)
+        expect(cold_checkpoint_read_v1(cache_root, "producer-a").len()).to_equal(0)
         dir_remove_all(root)
 
     it "ignores a corrupted chunk instead of trusting it":
@@ -45,13 +45,13 @@ describe "SCV cold-init checkpoint":
             return
         val cache_root = root + "/build/scv"
         val event_a = compile_source_inventory_git_event_v1("create", "src/a.spl", "fn a() -> i64: 1\n")
-        expect(cold_checkpoint_write_chunk_v1(cache_root, [event_a])).to_equal(true)
+        expect(cold_checkpoint_write_chunk_v1(cache_root, "producer-a", [event_a])).to_equal(true)
         val dir = cold_checkpoint_dir_v1(cache_root)
         for name in dir_list_or_empty(dir):
             val path = dir + "/" + name
             val body = file_read(path)
             file_write(path, body.replace("src/a.spl", "src/x.spl"))
-        expect(cold_checkpoint_read_v1(cache_root).len()).to_equal(0)
+        expect(cold_checkpoint_read_v1(cache_root, "producer-a").len()).to_equal(0)
         dir_remove_all(root)
 
     it "keeps chunks from separate killed runs side by side":
@@ -62,7 +62,22 @@ describe "SCV cold-init checkpoint":
         val cache_root = root + "/build/scv"
         val event_a = compile_source_inventory_git_event_v1("create", "src/a.spl", "a\n")
         val event_b = compile_source_inventory_git_event_v1("create", "src/b.spl", "b\n")
-        expect(cold_checkpoint_write_chunk_v1(cache_root, [event_a])).to_equal(true)
-        expect(cold_checkpoint_write_chunk_v1(cache_root, [event_b])).to_equal(true)
-        expect(cold_checkpoint_read_v1(cache_root).len()).to_equal(2)
+        expect(cold_checkpoint_write_chunk_v1(cache_root, "producer-a", [event_a])).to_equal(true)
+        expect(cold_checkpoint_write_chunk_v1(cache_root, "producer-a", [event_b])).to_equal(true)
+        expect(cold_checkpoint_read_v1(cache_root, "producer-a").len()).to_equal(2)
+        dir_remove_all(root)
+
+    it "ignores and deletes chunks written by a different compiler":
+        val root = secure_temp_dir_raw(".", ".scv-cold-ckpt-foreign-")
+        if root == "":
+            fail("could not create temp directory")
+            return
+        val cache_root = root + "/build/scv"
+        val event_a = compile_source_inventory_git_event_v1("create", "src/a.spl", "a\n")
+        expect(cold_checkpoint_write_chunk_v1(cache_root, "producer-old", [event_a])).to_equal(true)
+        expect(cold_checkpoint_read_v1(cache_root, "producer-new").len()).to_equal(0)
+        expect(dir_list_or_empty(cold_checkpoint_dir_v1(cache_root)).len()).to_equal(0)
+        # An unknown producer never reads or writes.
+        expect(cold_checkpoint_write_chunk_v1(cache_root, "", [event_a])).to_equal(false)
+        expect(cold_checkpoint_read_v1(cache_root, "").len()).to_equal(0)
         dir_remove_all(root)

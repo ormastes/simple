@@ -21,7 +21,7 @@ use compiler.core.lexer_chars.{is_digit, is_hex_digit, is_alpha, is_ident_char, 
 use compiler.core.lexer_types.{Token, TokenKind, LexSpan, lex_span_new, lex_token_new, lex_token_eof, token_kind_from_code, token_kind_code}
 use std.string_core.{char_code, char_from_code}
 use std.common.string_core.{string_to_int, str_len}
-use compiler.frontend.core.lexer_struct.{CoreLexer, make_core_lexer, core_lexer_next_token, core_lexer_token_text, core_lexer_token_line, core_lexer_token_col}
+use compiler.frontend.core.lexer_struct.{CoreLexer, make_core_lexer, core_lexer_token_text, core_lexer_token_line, core_lexer_token_col}
 use compiler.frontend.core.lexer_struct.{core_lexer_last_text_get, core_lexer_last_line_get, core_lexer_last_col_get, core_lexer_last_suffix_get, core_token_env_save_set, core_lexer_brace_warnings_reset}
 use compiler.core.ast.{module_get_path}
 use compiler.core.ast.{lexer_core_pos_get, lexer_core_pos_set, lexer_core_line_get, lexer_core_line_set}
@@ -731,16 +731,14 @@ fn lex_next() -> i64:
         # scanning. Clear it on the value that crosses the explicit state
         # handoff below so a receiver temporary cannot lose the update.
         loaded.cur_kind = 0
-    # CoreLexer is a value-type struct. Carry BOTH the updated lexer and token
-    # kind across the function boundary, then rebind the owner slot.
-    val scan_result = core_lexer_next_token(loaded)
-    loaded = scan_result[0]
-    # The Stage-2 seed used to copy mutable struct receivers on every method
-    # entry. Returning only a token kind therefore could not preserve the
-    # updated position/text state. The explicit tuple handoff above returns the
-    # updated CoreLexer value and the kind, and this owner rebinds both.
-    # See doc/08_tracking/bug/stage2_binary_lexer_reads_every_source_as_empty_infinite_parser_loop_2026-08-09.md.
-    var kind: i64 = scan_result[1]
+    # Copy-out / mutate / store-back (as lex_enable_forced_indentation): the
+    # named local `loaded` is the receiver, never `current_core_lexer_slot[0]`
+    # directly -- a receiver temporary lost its updates before
+    # (stage2_binary_lexer_reads_every_source_as_empty_infinite_parser_loop_2026-08-09).
+    # No CoreLexer crosses a function boundary per token; the old tuple handoff
+    # made the seed copy every array field per token
+    # (stage2_lexer_per_token_lexer_copy_quadratic_parse_rss_2026-12-16).
+    var kind: i64 = loaded.next_token_kind()
     # Fail-closed invariant: scan_token()/next_token() ALWAYS route through
     # make_token(), which never emits kind 0 (0 is only the CoreLexer
     # constructor default). Observing 0 here means the lexer state was lost or
