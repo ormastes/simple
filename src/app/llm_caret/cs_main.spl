@@ -1240,13 +1240,31 @@ fn _cs_leader_apply_via(d: CsDashboard, route: KeyRoute,
     val sel_pos = cs_selected_position(d)
     val n = leader_switch_target(route.action, route.slot, sel_pos, roster.len())
     if n > 0 and n <= roster.len():
-        val target_id = d.agents[roster[n - 1]].agent_id
-        val (next, outcome, _quit) = exec_line(d, "/switch " + target_id)
-        return _logged_outcome(next, outcome)
+        return _cs_switch_to_position(d, n, exec_line)
     val status = key_route_status(route)
     if status != "":
         return _logged_outcome(d, status)
     _logged_outcome(d, "leader action not available yet")
+
+# Selects the agent at 1-based display roster position `n` with `/switch`
+# (logged). Ctrl+G <slot>/n/p and a roster row click share this path.
+fn _cs_switch_to_position(d: CsDashboard, n: i64,
+        exec_line: fn(CsDashboard, text) -> (CsDashboard, text, bool)) -> CsDashboard:
+    val roster = cs_roster_indices(d)
+    if n <= 0 or n > roster.len():
+        return d
+    val target_id = d.agents[roster[n - 1]].agent_id
+    val (next, outcome, _quit) = exec_line(d, "/switch " + target_id)
+    _logged_outcome(next, outcome)
+
+# A roster row click: the roster rect starts on the first agent row (screen
+# row 2, below the "AGENTS (n)" title), so row r is display position r + 1.
+# A row past the last agent, or any other action, leaves `d` unchanged.
+fn _cs_mouse_select(d: CsDashboard, action: CaretUiActionV1,
+        exec_line: fn(CsDashboard, text) -> (CsDashboard, text, bool)) -> CsDashboard:
+    match action:
+        case CaretUiActionV1.SelectRosterRow(row): _cs_switch_to_position(d, row + 1, exec_line)
+        case _: d
 
 fn _cs_leader_apply(d: CsDashboard, route: KeyRoute) -> CsDashboard:
     _cs_leader_apply_via(d, route, _cs_step)
@@ -1348,13 +1366,15 @@ fn _cs_send_remote_raw(session: text, bytes: [u8]) -> bool:
         case Err(_): false
 
 fn _cs_live_layout_snapshot(cols: i64, rows: i64, revision: i64) -> CaretLayoutSnapshotV1:
-    val roster_w = if cols > 48: cols / 3 else: cols / 2
+    # The renderer's split: the pane is right of the divider (cs_agent_area);
+    # a frame too narrow to split shows the roster full width and no pane.
     val (pane_w, pane_h) = cs_agent_area(cols, rows)
     val composer_h = 3
-    val term_x = roster_w
+    val term_x = cols - pane_w
+    val roster_w = if pane_w > 0: term_x - 1 else: cols
     val term_y = 2
-    val term_w = if pane_w > 0: pane_w else: (if cols > roster_w: cols - roster_w else: 0)
-    val term_h = if pane_h > 0: pane_h else: (if rows > 5: rows - 5 else: 0)
+    val term_w = pane_w
+    val term_h = pane_h
     CaretLayoutSnapshotV1(
         revision: revision,
         terminal_rect: caret_rect_v1(term_x, term_y, term_w, term_h),
@@ -1762,6 +1782,8 @@ fn cs_run_live(session: text) -> CaretLoopResult:
                         modal = _cs_modal_open(d, modal, _cs_mouse_action_modal(mout.action), _cs_step)
                     case CaretUiActionV1.OpenHostPicker:
                         modal = _cs_modal_open(d, modal, _cs_mouse_action_modal(mout.action), _cs_step)
+                    case CaretUiActionV1.SelectRosterRow(_row):
+                        d = _cs_mouse_select(d, mout.action, _cs_step)
                     case _: pass
         if filtered_chunk.len() == 0:
             continue

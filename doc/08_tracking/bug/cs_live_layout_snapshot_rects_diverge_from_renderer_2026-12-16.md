@@ -2,7 +2,7 @@
 
 - **Id:** cs_live_layout_snapshot_rects_diverge_from_renderer_2026-12-16
 - **Severity:** P3
-- **Status:** open
+- **Status:** fix-implemented-verification-pending
 - **Found by:** lane T2 (cs header click affordance), 2026-12-16
 
 ## Symptom
@@ -23,3 +23,10 @@ Derive the snapshot rects from the renderer's geometry owner (`_left_width` /
 `cs_agent_area`, exported) instead of recomputing spans in cs_main, as the
 header buttons already do via `cs_header_buttons`. Pin it with a cs_main_spec
 example comparing a rect edge to the divider column in `cs_frame_rows`.
+
+## Fix (2026-12-16, lane T2)
+
+`_cs_live_layout_snapshot` now takes the split from `cs_agent_area`:
+`term_x = cols - pane_w`, `roster_w = term_x - 1`; below `CS_SPLIT_MIN_COLS`
+the roster is full width and there is no pane rect. Pinned by cs_main_spec
+"places the roster and terminal rects on the rendered split".

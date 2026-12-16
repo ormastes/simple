@@ -337,6 +337,8 @@ Repeatable pty coverage: `test/03_system/app/llm_caret/cs_keybindings_pty_spec.s
   control opens the launcher / picker via `_cs_modal_open`, the same path as
   Ctrl+G c / a. Pinned by cs_main_spec "cs header click affordance" and the
   SGR scenario in cs_launch_dialogs_pty_spec.
-- Known gap: the snapshot's roster/terminal rects use `cols / 3` while the
-  renderer splits at `cols * 2 / 5`
-  (`doc/08_tracking/bug/cs_live_layout_snapshot_rects_diverge_from_renderer_2026-12-16.md`).
+- The snapshot's roster/terminal rects come from `cs_agent_area` (the
+  renderer's split), never a local `cols / 3`. A roster-row press + release
+  routes `SelectRosterRow(row - roster_rect.y)`; cs_main selects through
+  `_cs_switch_to_position`, the Ctrl+G <slot>/n/p `/switch` path. Agent rows
+  start at screen row 2 (0-based) in both split and narrow frames.
