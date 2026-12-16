@@ -16,7 +16,7 @@
 # a plausible zero.
 
 use std.common.encoding.utf8.{text_codepoints, char_from_codepoint}
-use std.common.layout.text_metrics.{codepoint_cells}
+use std.common.layout.text_metrics.{codepoint_cells, text_cell_width}
 use std.nogc_sync_mut.tui.style.{Style, styled, make_style, COLOR_NONE,
     COLOR_BLACK, COLOR_BLUE, COLOR_CYAN, COLOR_WHITE}
 use std.nogc_async_mut.sosix.host_facade.{sosix_proc_usage, sosix_is_running, sosix_which,
@@ -841,23 +841,40 @@ struct CsHeaderButton:
     x: i64
     w: i64
 
+# Cells the essential header status needs: everything up to "N running", plus
+# the pane-mode marker. The clock is optional and may be cut.
+fn cs_header_status_w(d: CsDashboard) -> i64:
+    var running = 0
+    for a in d.agents:
+        if a.status == "running":
+            running = running + 1
+    var h = " cs " + d.session + " · " + d.manager_status + " · " +
+        d.agents.len().to_text() + " agents · " + running.to_text() + " running"
+    if d.pane_mode == "maximized":
+        h = h + " · [MAXIMIZED]"
+    elif d.pane_mode == "minimized":
+        h = h + " · [MINIMIZED]"
+    text_cell_width(h)
+
 # Header buttons, right-anchored: both from CS_SPLIT_MIN_COLS, `[+new]` alone
-# from 30 cols, none below that (the status text needs the room). None while
-# maximized, so the `[MAXIMIZED]` marker and the clock stay visible.
-fn cs_header_buttons(cols: i64, pane_mode: text) -> [CsHeaderButton]:
+# from 30 cols, none below that. A button set is shown only when the essential
+# status (`status_w` cells, 0 = unknown) fits to its left with one space of
+# slack, so buttons never cut "N running". None while maximized, so the
+# `[MAXIMIZED]` marker and the clock stay visible.
+fn cs_header_buttons(cols: i64, pane_mode: text, status_w: i64 = 0) -> [CsHeaderButton]:
     if pane_mode == "maximized":
         return []
-    if cols >= CS_SPLIT_MIN_COLS:
+    if cols >= CS_SPLIT_MIN_COLS and status_w <= cols - 15:
         return [CsHeaderButton(id: "topbar:new_session", label: "[+new]", x: cols - 14, w: 6),
             CsHeaderButton(id: "topbar:host_picker", label: "[hosts]", x: cols - 7, w: 7)]
-    if cols >= 30:
+    if cols >= 30 and status_w <= cols - 7:
         return [CsHeaderButton(id: "topbar:new_session", label: "[+new]", x: cols - 6, w: 6)]
     []
 
 # The header row's text: the status fitted into what the buttons leave free,
 # then the buttons, each after one space.
 fn _header_row(d: CsDashboard, clock: text, cols: i64) -> text:
-    val btns = cs_header_buttons(cols, d.pane_mode)
+    val btns = cs_header_buttons(cols, d.pane_mode, cs_header_status_w(d))
     if btns.len() == 0:
         return _header(d, clock)
     var row = cs_fit(_header(d, clock), btns[0].x - 1)
@@ -2079,7 +2096,7 @@ fn cs_apply_action_with_subscriptions(
 export CsAgent, CsDashboard
 export cs_dashboard_new, cs_refresh, cs_render, cs_handle_command, cs_help_text, cs_sub_help_text
 export cs_shell_words, cs_quote_word_if_needed
-export CsHeaderButton, cs_header_buttons
+export CsHeaderButton, cs_header_buttons, cs_header_status_w
 export cs_frame_rows, cs_fit, cs_fit_sgr, cs_agent_area, cs_stderr_path, cs_poll_screens
 export cs_roster_indices, cs_selected_position
 export cs_resize_agents, cs_reap_containers
