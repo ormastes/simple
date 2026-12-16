@@ -1,0 +1,83 @@
+"""Trash entry age comes from the name stamp, never from a guess (CSG-007).
+
+Prevention for compiler_semantic_cache_weakness_audit_2026-09-01: an entry
+whose stamp cannot be read must outlive ordinary sweeps, a future stamp must
+not be treated as old, and the default grace must stay 60 minutes.
+"""
+
+use std.spec.*
+use compiler.driver.cache.gc.fast_gc.{move_to_trash, gc_delete_trash_at, gc_trash_entry_stamp_micros, trash_dir}
+use compiler.driver.cache.metadata.cache_limits.{CacheLimits, cache_limits_default}
+use std.io_runtime.{dir_create_all, dir_list_or_empty, dir_remove_all, file_write, file_exists, getpid, time_now_unix_micros}
+
+val MINUTE_MICROS: i64 = 60000000
+val DAY_MICROS: i64 = 86400000000
+
+fn stamp_root(label: text) -> text:
+    "build/test_tmp/fast_gc_stamp_{label}_{getpid()}_{time_now_unix_micros()}"
+
+describe "fast GC trash stamp contract":
+    it "reads the micros field of a stamped name, also when the path part has hyphens":
+        expect(gc_trash_entry_stamp_micros("actions_ab-12-1700000000000000-3")).to_equal(1700000000000000)
+        expect(gc_trash_entry_stamp_micros("build_my-cache_actions_a-b-99-1700000000000001-12")).to_equal(1700000000000001)
+
+    it "reports an unstamped or malformed name as unreadable":
+        expect(gc_trash_entry_stamp_micros("README")).to_equal(-1)
+        expect(gc_trash_entry_stamp_micros("1-2-3")).to_equal(-1)
+        expect(gc_trash_entry_stamp_micros("name-pid-1700000000000000-3")).to_equal(-1)
+        expect(gc_trash_entry_stamp_micros("name-12-micros-3")).to_equal(-1)
+        expect(gc_trash_entry_stamp_micros("name-12-1700000000000000-")).to_equal(-1)
+
+    it "reads back the stamp that move_to_trash writes":
+        val root = stamp_root("roundtrip")
+        val _mk = dir_create_all(root)
+        val _w = file_write("{root}/victim", "bytes")
+        val before = time_now_unix_micros()
+        expect(move_to_trash(root, "{root}/victim")).to_equal(true)
+        val after = time_now_unix_micros()
+        var names: [text] = []
+        for name in dir_list_or_empty(trash_dir(root)):
+            if name != "" and name != "." and name != "..":
+                names = names.push(name)
+        expect(names.len()).to_equal(1)
+        val stamp = gc_trash_entry_stamp_micros(names[0])
+        expect(stamp >= before).to_equal(true)
+        expect(stamp <= after).to_equal(true)
+        val _rm = dir_remove_all(root)
+
+    it "keeps an unstamped entry past the grace and reaps it after quarantine_days":
+        val root = stamp_root("unstamped")
+        val dir = trash_dir(root)
+        val _mk = dir_create_all(dir)
+        val _w = file_write("{dir}/foreign", "bytes")
+        val now = time_now_unix_micros()
+        expect(gc_delete_trash_at(root, now + 61 * MINUTE_MICROS, 60, 7)).to_equal(0)
+        expect(gc_delete_trash_at(root, now + 6 * DAY_MICROS, 60, 7)).to_equal(0)
+        expect(file_exists("{dir}/foreign")).to_equal(true)
+        expect(gc_delete_trash_at(root, now + 8 * DAY_MICROS, 60, 7)).to_equal(1)
+        expect(file_exists("{dir}/foreign")).to_equal(false)
+        val _rm = dir_remove_all(root)
+
+    it "keeps an entry whose stamp is in the future":
+        val root = stamp_root("future")
+        val dir = trash_dir(root)
+        val _mk = dir_create_all(dir)
+        val now: i64 = 1800000000000000
+        val name = "actions_x-5-{now + 10 * MINUTE_MICROS}-1"
+        val _w = file_write("{dir}/{name}", "bytes")
+        expect(gc_delete_trash_at(root, now, 60, 7)).to_equal(0)
+        expect(file_exists("{dir}/{name}")).to_equal(true)
+        val _rm = dir_remove_all(root)
+
+    it "defaults the grace to 60 minutes, also for limits built without the field":
+        expect(cache_limits_default().trash_grace_minutes).to_equal(60)
+        val limits = CacheLimits(
+            max_bytes: 1,
+            high_watermark: 0.9,
+            low_watermark: 0.75,
+            min_free_ratio: 0.05,
+            hard_limit_ratio: 1.05,
+            tmp_hours: 24,
+            quarantine_days: 7,
+        )
+        expect(limits.trash_grace_minutes).to_equal(60)

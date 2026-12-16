@@ -152,21 +152,67 @@ fn gc_expire_quarantine(root: text, quarantine_days: i64) -> i64:
                     count = count + 1
     count
 
-# Delete everything already sitting in trash/ (the grace period has already
-# elapsed by the time this runs — gc_delete_order: rename_to_trash ->
-# grace_period -> delete).
-fn gc_delete_trash(root: text) -> i64:
+# Creation time (unix micros) that move_to_trash wrote into a trash entry
+# name `<sanitized path>-<pid>-<micros>-<seq>`, or -1 when the name does not end
+# in that stamp. The stamp is the age source because a rename keeps the mtime
+# of the moved file.
+fn gc_trash_entry_stamp_micros(name: text) -> i64:
+    # Read the three trailing fields from the end with rfind: the sanitized
+    # path part may itself contain hyphens, and a whole split is per-entry
+    # work on every sweep.
+    val seq_dash = name.rfind("-")
+    if seq_dash < 0:
+        return -1
+    val seq = name.slice(seq_dash + 1, name.len()).to_int() ?? -1
+    val rest = name.slice(0, seq_dash)
+    val micros_dash = rest.rfind("-")
+    if micros_dash < 0:
+        return -1
+    val micros = rest.slice(micros_dash + 1, rest.len()).to_int() ?? -1
+    val head = rest.slice(0, micros_dash)
+    val pid_dash = head.rfind("-")
+    if pid_dash < 0:
+        return -1
+    val pid = head.slice(pid_dash + 1, head.len()).to_int() ?? -1
+    if pid < 0 or micros < 0 or seq < 0:
+        return -1
+    micros
+
+# Delete the trash/ entries whose grace has elapsed at `now_micros`
+# (gc_delete_order: rename_to_trash -> grace_period -> delete). An entry is
+# deleted only when its stamp is at least `trash_grace_minutes` old. An entry
+# with no readable stamp is kept until its mtime is older than
+# `quarantine_days`. Everything else stays, so a reader that resolved a path
+# just before the move still has the grace window. Returns entries deleted.
+fn gc_delete_trash_at(root: text, now_micros: i64, trash_grace_minutes: i64, quarantine_days: i64) -> i64:
     val dir = trash_dir(root)
     if not gc_file_exists_raw(dir):
         return 0
+    val stamp_cutoff = now_micros - (trash_grace_minutes * 60000000)
+    val mtime_cutoff = (now_micros / 1000000) - (quarantine_days * 86400)
     var count: i64 = 0
     for name in gc_dir_list_raw(dir):
-        if name != "" and name != "." and name != "..":
-            count = count + 1
-    if not gc_dir_remove_all_raw(dir):
-        if gc_dir_exists_raw(dir):
-            return 0
+        if name == "" or name == "." or name == "..":
+            continue
+        val stamp = gc_trash_entry_stamp_micros(name)
+        if stamp >= 0 and stamp > stamp_cutoff:
+            continue
+        val path = "{dir}/{name}"
+        var expired = stamp >= 0
+        if not expired:
+            val mtime = gc_file_modified_time_raw(path)
+            expired = mtime > 0 and mtime < mtime_cutoff
+        if expired:
+            # Plain-file entries are the common case: one unlink, and only a
+            # failed unlink pays the directory probe.
+            if gc_file_delete_raw(path):
+                count = count + 1
+            elif gc_dir_exists_raw(path) and gc_dir_remove_all_raw(path):
+                count = count + 1
     count
+
+fn gc_delete_trash(root: text, limits: CacheLimits) -> i64:
+    gc_delete_trash_at(root, gc_time_now_unix_micros_raw(), limits.trash_grace_minutes, limits.quarantine_days)
 
 # Fast-path sweep: expire tmp + quarantine, delete existing trash, then evict
 # unpinned action mappings oldest-first (by mtime) until at or below the low
@@ -203,7 +249,7 @@ fn gc_fast_sweep(root: text, limits: CacheLimits) -> i64:
     if not reader_pin_gc_authoritative_delete_available(): return 0
     gc_expire_tmp(root, limits.tmp_hours)
     gc_expire_quarantine(root, limits.quarantine_days)
-    gc_delete_trash(root)
+    gc_delete_trash(root, limits)
 
     val low_bytes = cache_limits_low_watermark_bytes(limits)
     var total = cache_total_bytes(root)
@@ -249,5 +295,5 @@ fn gc_fast_sweep(root: text, limits: CacheLimits) -> i64:
             freed = freed + victim.size
         candidate_index = candidate_index + 1
 
-    gc_delete_trash(root)
+    gc_delete_trash(root, limits)
     freed

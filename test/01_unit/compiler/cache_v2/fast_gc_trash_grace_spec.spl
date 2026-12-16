@@ -1,0 +1,56 @@
+"""Fast GC deletes a trash entry only after its per-entry grace (CSG-007).
+
+Regression for compiler_semantic_cache_weakness_audit_2026-09-01: the sweep
+that moved an entry to trash/ also removed the whole trash/ directory, so the
+grace window of gc_delete_order (rename_to_trash -> grace_period -> delete)
+did not exist.
+"""
+
+use std.spec.*
+use compiler.driver.cache.gc.fast_gc.{move_to_trash, gc_delete_trash, gc_delete_trash_at, trash_dir}
+use compiler.driver.cache.metadata.cache_limits.{cache_limits_default}
+use std.io_runtime.{dir_create_all, dir_remove_all, file_write, file_exists, getpid, time_now_unix_micros}
+
+val MINUTE_MICROS: i64 = 60000000
+
+fn grace_root(label: text) -> text:
+    "build/test_tmp/fast_gc_grace_{label}_{getpid()}_{time_now_unix_micros()}"
+
+describe "fast GC per-entry trash grace":
+    it "keeps an entry that the same sweep just moved to trash":
+        val root = grace_root("fresh")
+        val _mk = dir_create_all(root)
+        val _w = file_write("{root}/victim", "bytes")
+        expect(move_to_trash(root, "{root}/victim")).to_equal(true)
+        expect(gc_delete_trash(root, cache_limits_default())).to_equal(0)
+        val now = time_now_unix_micros()
+        expect(gc_delete_trash_at(root, now + 59 * MINUTE_MICROS, 60, 7)).to_equal(0)
+        expect(gc_delete_trash_at(root, now + 61 * MINUTE_MICROS, 60, 7)).to_equal(1)
+        expect(gc_delete_trash_at(root, now + 61 * MINUTE_MICROS, 60, 7)).to_equal(0)
+        val _rm = dir_remove_all(root)
+
+    it "deletes the entry older than the grace and keeps the younger one":
+        val root = grace_root("mixed")
+        val dir = trash_dir(root)
+        val _mk = dir_create_all(dir)
+        val now: i64 = 1800000000000000
+        val old_name = "actions_old-4242-{now - 61 * MINUTE_MICROS}-1"
+        val young_name = "actions_young-4242-{now - 59 * MINUTE_MICROS}-2"
+        val _w0 = file_write("{dir}/{old_name}", "old")
+        val _w1 = file_write("{dir}/{young_name}", "young")
+        expect(gc_delete_trash_at(root, now, 60, 7)).to_equal(1)
+        expect(file_exists("{dir}/{old_name}")).to_equal(false)
+        expect(file_exists("{dir}/{young_name}")).to_equal(true)
+        val _rm = dir_remove_all(root)
+
+    it "removes an expired directory entry and leaves the trash directory in place":
+        val root = grace_root("dir")
+        val dir = trash_dir(root)
+        val now: i64 = 1800000000000000
+        val entry = "{dir}/cas_tree-7-{now - 120 * MINUTE_MICROS}-3"
+        val _mk = dir_create_all("{entry}/nested")
+        val _w = file_write("{entry}/nested/blob", "data")
+        expect(gc_delete_trash_at(root, now, 60, 7)).to_equal(1)
+        expect(file_exists("{entry}/nested/blob")).to_equal(false)
+        expect(file_exists(dir)).to_equal(true)
+        val _rm = dir_remove_all(root)
