@@ -382,6 +382,11 @@ pub fn handle_native_build(args: &[String]) -> i32 {
                 runtime_bundle = other.strip_prefix("--runtime-bundle=").unwrap_or("auto").to_string();
                 i += 1;
             }
+            // Debug-info flags reach here now that the driver no longer strips
+            // `--debug` after `native-build`; this lane has no debug-info knob.
+            "--debug" | "-g" => {
+                i += 1;
+            }
             "--mode" | "--build-mode" => {
                 if i + 1 < args.len() {
                     build_mode = args[i + 1].clone();

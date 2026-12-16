@@ -97,6 +97,15 @@ pub fn handle_lock(args: &[String]) -> i32 {
     }
 }
 
+fn is_build_output_mode_flag(args: &[String], i: usize) -> bool {
+    let value = match args[i].strip_prefix("--mode=") {
+        Some(v) => v,
+        None if args[i] == "--mode" && i + 1 < args.len() => args[i + 1].as_str(),
+        None => return false,
+    };
+    value == "dynload" || value == "one-binary"
+}
+
 fn parse_run_args(args: &[String]) -> Result<(Option<String>, String, Vec<String>, Vec<String>), i32> {
     let mut explicit_mode: Option<String> = None;
     let mut requested_file: Option<String> = None;
@@ -112,6 +121,14 @@ fn parse_run_args(args: &[String]) -> Result<(Option<String>, String, Vec<String
             after_double_dash = true;
             if requested_file.is_some() {
                 pass_args.push(arg.clone());
+            }
+        } else if is_build_output_mode_flag(args, i) {
+            // native-build's output format (`--mode dynload|one-binary`), not an
+            // execution mode: it belongs to the script (e.g. the file workers).
+            pass_args.push(arg.clone());
+            if arg == "--mode" {
+                pass_args.push(args[i + 1].clone());
+                i += 1;
             }
         } else if arg == "--mode" {
             if i + 1 >= args.len() {
@@ -1512,6 +1529,15 @@ mod run_mode_tests {
         assert_eq!(file, "probe.spl");
         assert_eq!(file_args, vec!["probe.spl", "--arg"]);
         assert!(link_libs.is_empty());
+    }
+
+    #[test]
+    fn native_build_output_mode_passes_through_to_script() {
+        let args = ["run", "worker.spl", "--mode", "one-binary", "--mode=dynload"].map(str::to_string);
+        let (mode, file, file_args, _) = parse_run_args(&args).unwrap();
+        assert_eq!(mode, None);
+        assert_eq!(file, "worker.spl");
+        assert_eq!(file_args, vec!["worker.spl", "--mode", "one-binary", "--mode=dynload"]);
     }
 
     #[test]
