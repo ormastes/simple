@@ -1,6 +1,6 @@
 # Spy memory markers need a binary-safe append-to-fd runtime primitive
 
-Status: verification-pending (fix landed on branch work/release/spy-fd-append-20261210; not verified natively)
+Status: verified (2026-12-16 — Stage-2 native Cranelift binary proof via test/fixtures/spy/mem_snapshot_native_probe/main.spl)
 
 ## Problem
 `driver_mem_snapshot.spl` emits Spy Entry/Exit phase markers (96-byte
@@ -56,3 +56,10 @@ buffer and `file_write_bytes`.
   `test_bootstrap_mutex_capsule_*` / `mixed_native_all_*` tests were not run
   (the simple-compiler test target does not build on this Windows host: unrelated
   `run_consume` import error).
+
+## Native Verification (2026-12-16)
+- **Probe:** `test/fixtures/spy/mem_snapshot_native_probe/main.spl`
+- **Compiler:** Stage-2 pure-Simple `simple_stage2` (`SHA-256: 51d73bd3f39586d527fbbbbed65fd0e8f52f4e17e184b8fef400b732667d9428`, `--backend cranelift --runtime-bundle core-c-bootstrap --strip`)
+- **Binary:** `spy_mem_snapshot_probe` (`SHA-256: a2916bcbea1e90fd021e764b48895e0d074a5b48a553962fda07e9f7fb38e9ab`, 78 modules: 70 objects + 8 objectless; `ldd` only `linux-vdso.so.1`, `libc.so.6`, `libm.so.6`, `/lib/ld-linux-aarch64.so.1`)
+- **Green run (`EXIT=0`):** `SPY_MEM_SNAPSHOT_NATIVE_PROBE: PASS (4 binary TraceEventV1 markers = 384 bytes decoded + O_EXCL verified)` (`[Entry, Exit, Entry, Exit]`, `payload0=[1, 2, 2, 3]`, non-empty `.sdn` snapshot, pre-existing trace path refused via `O_EXCL`).
+- **Non-vacuity red run (`--deliberate-red`):** exited `1`.
