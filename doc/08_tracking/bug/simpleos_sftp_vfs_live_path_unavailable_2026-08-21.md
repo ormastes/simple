@@ -1,6 +1,6 @@
 # SimpleOS SFTP VFS live path unavailable
 
-Status: open
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/simpleos_sftp_vfs_live_path_unavailable_2026-08-21.sdn)
 
 `src/os/apps/sshd/ssh_sftp_v3.spl:1` advertises only SFTP v3 negotiation and
 returns `SSH_FX_OP_UNSUPPORTED` for filesystem operations. The session/channel

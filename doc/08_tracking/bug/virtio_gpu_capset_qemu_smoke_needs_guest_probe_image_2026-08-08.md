@@ -1,6 +1,6 @@
 # V3 virtio-gpu QEMU capset smoke needs a guest probe image (2026-08-08)
 
-Status: wait-verify
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/virtio_gpu_capset_qemu_smoke_needs_guest_probe_image_2026-08-08.sdn)
 ## Open 2026-09-16 — needs owner triage
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution

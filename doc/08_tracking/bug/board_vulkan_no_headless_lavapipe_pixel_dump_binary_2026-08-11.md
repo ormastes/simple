@@ -8,7 +8,7 @@ applies) -- a Vulkan-hardware feature build, not a contained bugfix. Left
 OPEN.
 
 
-Status: OPEN (P3)
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/board_vulkan_no_headless_lavapipe_pixel_dump_binary_2026-08-11.sdn)
 Status re-verified 2026-08-17 by source inspection (triage shard 00).
 
 **Date:** 2026-08-11

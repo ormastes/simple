@@ -1,5 +1,5 @@
 # ARM64 QEMU ivshmem BAR2 mapping blocker
-Status: FIX-IMPLEMENTED-VERIFICATION-PENDING (P2)
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/arm64_qemu_ivshmem_preboot_2026-07-12.sdn)
 ## Open 2026-09-16 — needs owner triage
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution

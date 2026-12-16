@@ -5,7 +5,7 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 **Date:** 2026-08-11  
-**Status:** OPEN  
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/sosix_owned_ipc_v1_continuation_and_cross_arch_reachability_2026-08-11.sdn)
 **Requirements:** REQ-SQ-002, REQ-SQ-004, REQ-SQ-015
 
 ## Landed boundary

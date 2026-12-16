@@ -1,6 +1,6 @@
 # SimpleOS RISC-V FPGA Port — Bug Tracking
 
-Status: open (triaged 2026-06-11, tracker doc — mix of open/fixed per ## Open Bugs and ## Fixed Bugs sections)
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/riscv_fpga_port_bugs.sdn)
 
 Purpose: Track bugs found during SimpleOS porting and real-hardware verification on RISC-V FPGA targets (Kria K26 and DE10-Nano). Bugs are filed here during phase 7-verify.
 

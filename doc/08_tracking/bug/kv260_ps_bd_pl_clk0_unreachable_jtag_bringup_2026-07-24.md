@@ -3,7 +3,7 @@
 - **Date:** 2026-07-24
 - **Severity:** high (blocks all PS-clocked fabric designs on KV260 for
   JTAG-only bring-up; rv64 bring-up was built on this assumption)
-- **Status:** wait-verify — 2026-11-26 BF-7 hardened
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/kv260_ps_bd_pl_clk0_unreachable_jtag_bringup_2026-07-24.sdn)
   `bringup_kv260_rv32_ddr.shs` / `bringup_kv260_rv64_ddr.shs` (`psu_init.tcl`
   fail-closed gate) and aligned `soc_top_rv64_sim.vhd` CFGMCLK documentation;
   physical KV260 JTAG bring-up verification pending hardware access.

@@ -2,7 +2,7 @@
 
 - **Date:** 2026-11-07
 - **Severity:** P1 for boards without coherent DMA; there is no QEMU symptom
-- **Status:** fix-implemented
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/virtio_gpu_dma_sync_lost_in_transplant_2026-11-07.sdn)
 
 ## Cause
 

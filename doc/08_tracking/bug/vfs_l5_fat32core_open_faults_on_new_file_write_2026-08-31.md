@@ -1,6 +1,6 @@
 # L5 blocker: `Fat32Core.open` faults on the first write of a NEW file (2026-08-31)
 
-**Status:** OPEN. This is the single remaining blocker on goal item 5
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/vfs_l5_fat32core_open_faults_on_new_file_write_2026-08-31.sdn)
 (`scripts/check/check-simpleos-vfs-server-roundtrip-ovmf.shs`).
 
 ## Where the lane now stands

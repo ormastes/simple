@@ -1,6 +1,6 @@
 # ARM64 SimpleOS VirtIO-BLK durable-write gap
 
-Status: FIX-IMPLEMENTED-VERIFICATION-PENDING (P2)
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/arm64_simpleos_virtio_blk_durable_write_gap_2026-08-14.sdn)
 Status re-verified 2026-08-17 by source inspection (triage shard 00).
 
 Claimed: 2026-08-14 by the ARM64 server-executable lane.

@@ -1,6 +1,6 @@
 # LLM Caret Native Closure Admission Failure — 2026-08-11
 
-Status: wait-verify (P2)
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-caret-suite/blob/f13b8e11639c04602083e9b465e0b6649f94ac7c/doc/08_tracking/bug/db/llm_caret_native_closure_admission_2026-08-11.sdn)
 waiting-for: native closure binary rebuild
 2026-12-08 ARM64 Linux verify: `caret_native_closure_abi_spec.spl` 4/4 PASS, `llm_caret_native_closure_spec.spl` 0/2 BLOCKED (`outcome=BLOCKED`, needs native closure binary rebuild / `simple_core` archive).
 Status re-verified 2026-08-17 by source inspection (triage shard 02).

@@ -52,7 +52,7 @@
   box. Left OPEN, host-blocked.
 
 - **Id:** rv64_web_gate_arm64_import_leak_and_storage_2026-06-15
-- **Status:** Open
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/rv64_web_gate_arm64_import_leak_and_storage_2026-06-15.sdn)
 - **Severity:** P1 (blocks the RV64 HTTP + NVFS storage QEMU gate entirely)
 - **Found:** 2026-06-15 (codex web-server target verification)
 - **Lane:** `test/03_system/os/simpleos_riscv_network_gate_spec.spl` /

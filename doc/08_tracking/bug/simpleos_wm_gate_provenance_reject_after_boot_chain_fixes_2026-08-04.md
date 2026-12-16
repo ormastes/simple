@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-- Status: wait-verify (was: fix-implemented-verification-pending)
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/simpleos_wm_gate_provenance_reject_after_boot_chain_fixes_2026-08-04.sdn)
 - Date: 2026-08-04
 - Lane: `scripts/check/check-simpleos-wm-fullscreen-evidence.shs` (x86_64, OVMF pflash, macOS arm64 TCG host)
 - Owner note: the rejecting code path is in the WM theme/provenance plumbing that has

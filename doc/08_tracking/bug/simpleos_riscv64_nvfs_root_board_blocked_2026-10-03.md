@@ -1,6 +1,6 @@
 # SimpleOS riscv64 NVFS root: physical-board run BLOCKED (2026-10-03)
 
-**Status:** open — waiting for the physical VisionFive 2 transcript. **Lane:**
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/simpleos_riscv64_nvfs_root_board_blocked_2026-10-03.sdn)
 `scripts/check/check-simpleos-riscv64-nvfs-qemu.shs` (QEMU `virt`, real
 firmware, PASS). **Board:** StarFive VisionFive 2 (JH7110, U74 hart 1 boots;
 OpenSBI v1.2 + U-Boot 2021.10 on SPI flash per

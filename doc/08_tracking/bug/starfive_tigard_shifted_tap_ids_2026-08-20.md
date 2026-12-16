@@ -1,6 +1,6 @@
 # StarFive Tigard scan intermittently returns shifted TAP IDs
 
-Status: OPEN — physical wiring/signal-integrity action required
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/starfive_tigard_shifted_tap_ids_2026-08-20.sdn)
 
 On 2026-08-20 the connected Tigard remained stable by USB identity, but fresh
 OpenOCD sessions at both 100 kHz and 10 kHz returned IDs such as `0x874bc781`

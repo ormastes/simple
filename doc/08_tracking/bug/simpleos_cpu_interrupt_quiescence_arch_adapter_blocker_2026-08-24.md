@@ -2,7 +2,7 @@
 
 Date: 2026-08-24
 
-Status: BLOCKED — production adapter implementation would currently fabricate
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/simpleos_cpu_interrupt_quiescence_arch_adapter_blocker_2026-08-24.sdn)
 CPU pinning and architectural readback evidence.
 
 ## Requested production transaction

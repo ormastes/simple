@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** Open — blocks `simple_os_enhance` AC-2 and AC-5 whole-surface claim
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/direct_abi_syscall_enforcement_coverage_2026-08-11.sdn)
 
 ## Current protected surface
 

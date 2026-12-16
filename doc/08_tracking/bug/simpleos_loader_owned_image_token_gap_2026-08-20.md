@@ -1,6 +1,6 @@
 # SimpleOS loader-owned image execution authority gap
 
-Status: open, release-blocking for filesystem execution
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/simpleos_loader_owned_image_token_gap_2026-08-20.sdn)
 
 The former value-level consume API and its public reset/reseed/test-mint seams
 are removed. The loader now owns one bounded typed slot capsule behind the

@@ -1,6 +1,6 @@
 # SimpleOS initramfs role/digest validation gap
 
-Status: open; static module closure implemented, runtime executable verification remains release-blocking
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/simpleos_initramfs_role_digest_validation_gap_2026-08-20.sdn)
 
 The packer now stages and hashes distinct compiler, interpreter, and loader
 roles, emits their exact guest paths and digests in `SYS/SIMPLETOOL.SDN`, and
