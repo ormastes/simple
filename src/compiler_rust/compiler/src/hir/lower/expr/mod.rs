@@ -839,7 +839,10 @@ impl Lowerer {
         ctx: &mut FunctionContext,
     ) -> HirExpr {
         let expr = Self::narrowed_view_retarget(expr, false, ctx);
-        if let Some(inner) = self.guarded_payload_inner(&expr, ctx) {
+        if let Some(inner) = self
+            .guarded_payload_inner(&expr, ctx)
+            .or_else(|| self.guarded_sequence_inner(&expr, ctx))
+        {
             HirExpr {
                 kind: HirExprKind::BuiltinCall {
                     name: "rt_unwrap_or_self".to_string(),
@@ -2208,20 +2211,25 @@ impl Lowerer {
                     let key = format!("{bare_owner}.{method}");
                     self.narrow_method_args_for_key(&key, &mut hir_args, ctx);
                 }
-            } else if let Some((_, params, _)) = self.trait_method_param_rows(&receiver_hir, method, ctx) {
+            } else if let Some((trait_name, params, _)) = self.trait_method_param_rows(&receiver_hir, method, ctx) {
                 let source = row_args.filter(|s| s.iter().any(|a| a.name.is_some()));
+                let trait_key = format!("{trait_name}.{method}");
                 let mut next = 0;
                 for (i, arg) in hir_args.iter_mut().enumerate() {
                     let slot_idx = trait_param_slot_index(&params, source, i, &mut next);
                     if !self.arg_needs_presence_narrowing(arg, ctx) {
                         continue;
                     }
-                    let Some(param) = slot_idx.and_then(|idx| params.get(idx)) else {
+                    let Some(slot) = slot_idx else {
+                        continue;
+                    };
+                    let Some(param) = params.get(slot) else {
                         continue;
                     };
                     if param.is_optional {
                         *arg = Self::narrowed_view_retarget(arg.clone(), true, ctx);
                     } else if param.is_dyn_trait
+                        || self.is_non_optional_trait_method_param(&trait_key, slot)
                         || param
                             .type_name
                             .as_deref()

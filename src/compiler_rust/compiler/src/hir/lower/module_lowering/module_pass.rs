@@ -1811,6 +1811,17 @@ impl Lowerer {
         user_params: &[simple_parser::ast::Parameter],
         is_static: bool,
     ) {
+        self.record_method_param_type_names_with_traits(owner, method, user_params, is_static, None);
+    }
+
+    pub(crate) fn record_method_param_type_names_with_traits(
+        &mut self,
+        owner: &str,
+        method: &str,
+        user_params: &[simple_parser::ast::Parameter],
+        is_static: bool,
+        explicit_trait_row: Option<&[bool]>,
+    ) {
         self.record_method_param_names(owner, method, user_params);
         let is_variadic = user_params.iter().any(|p| p.variadic);
         let row = if is_variadic {
@@ -1826,8 +1837,10 @@ impl Lowerer {
                 .map(|p| matches!(p.ty.as_ref(), Some(simple_parser::ast::Type::Optional(_))))
                 .collect()
         };
-        let dyn_trait_row: Vec<bool> = if is_variadic {
+        let trait_row: Vec<bool> = if is_variadic {
             Vec::new()
+        } else if let Some(explicit) = explicit_trait_row {
+            explicit.to_vec()
         } else {
             user_params
                 .iter()
@@ -1848,6 +1861,8 @@ impl Lowerer {
             _ => array_row,
         };
         self.method_param_array_elems.insert(key.clone(), array_row);
+        let type_seen = self.method_param_type_names.contains_key(&key);
+        let opt_seen = self.method_param_optional_slots.contains_key(&key);
         let collision = matches!(self.method_param_type_names.get(&key), Some(existing) if *existing != row)
             || matches!(self.method_param_optional_slots.get(&key), Some(existing) if *existing != opt_row);
         if collision {
@@ -1857,12 +1872,12 @@ impl Lowerer {
         } else {
             self.method_param_type_names.insert(key.clone(), row);
             self.method_param_optional_slots.insert(key.clone(), opt_row);
-            if dyn_trait_row.iter().any(|&b| b) || self.method_param_trait_slots.contains_key(&key) {
-                let trait_collision = matches!(
-                    self.method_param_trait_slots.get(&key),
-                    Some(existing) if *existing != dyn_trait_row
-                );
-                let trait_row = if trait_collision { Vec::new() } else { dyn_trait_row };
+            if trait_row.iter().any(|&b| b) || self.method_param_trait_slots.contains_key(&key) {
+                let trait_collision = match self.method_param_trait_slots.get(&key) {
+                    Some(existing) => *existing != trait_row,
+                    None => type_seen || opt_seen,
+                };
+                let trait_row = if trait_collision { Vec::new() } else { trait_row };
                 self.method_param_trait_slots.insert(key, trait_row);
             }
         }
@@ -1875,6 +1890,8 @@ impl Lowerer {
         opt_row: &[bool],
         trait_row: &[bool],
     ) {
+        let type_seen = self.fn_param_type_names.contains_key(&key);
+        let opt_seen = self.fn_param_optional_slots.contains_key(&key);
         let collision = matches!(self.fn_param_type_names.get(&key), Some(existing) if existing.as_slice() != type_row)
             || matches!(self.fn_param_optional_slots.get(&key), Some(existing) if existing.as_slice() != opt_row);
         if collision {
@@ -1885,10 +1902,10 @@ impl Lowerer {
             self.fn_param_type_names.insert(key.clone(), type_row.to_vec());
             self.fn_param_optional_slots.insert(key.clone(), opt_row.to_vec());
             if trait_row.iter().any(|&b| b) || self.fn_param_trait_slots.contains_key(&key) {
-                let trait_collision = matches!(
-                    self.fn_param_trait_slots.get(&key),
-                    Some(existing) if existing.as_slice() != trait_row
-                );
+                let trait_collision = match self.fn_param_trait_slots.get(&key) {
+                    Some(existing) => existing.as_slice() != trait_row,
+                    None => type_seen || opt_seen,
+                };
                 let merged = if trait_collision { Vec::new() } else { trait_row.to_vec() };
                 self.fn_param_trait_slots.insert(key, merged);
             }
@@ -1946,6 +1963,8 @@ impl Lowerer {
                             .map(|p| matches!(p.ty.as_ref(), Some(simple_parser::ast::Type::DynTrait(_))))
                             .collect(),
                     );
+                } else {
+                    self.fn_param_trait_slots.remove(&symbol);
                 }
                 self.fn_param_bool.insert(
                     symbol,
