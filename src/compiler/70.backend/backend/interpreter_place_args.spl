@@ -1,0 +1,200 @@
+# Interpreter Backend - Call-Site Place-Arg Classification, Chain Lookup, and Deferred Mut-Array Preparation
+#
+# Extracted from interpreter_calls.spl so call-site field-place helpers have a
+# compact module closure without pulling the full HIR lowering/interpreter graph.
+
+use compiler.hir.hir_types.{HirTypeKind}
+use compiler.hir.hir_definitions.{HirExpr, HirExprKind, HirParam}
+use compiler.backend.backend_types.{Value, backend_value_array_v1}
+
+# reason: internal interpreter callsite place-chain transfer record (valid flag and symbol id)
+@allow(primitive_api)
+pub struct PlaceChainStepsV1:
+    valid: bool
+    named_root: text
+    var_sym_id: i64
+    fields: [text]
+
+# reason: internal interpreter callsite deferred mut-array prep result record
+@allow(primitive_api)
+pub struct DeferredMutArgsResultV1:
+    args: [Value]
+    owned: [i64]
+    changed: bool
+
+fn _place_copy_values_v1(xs: [Value]) -> [Value]:
+    var copy: [Value] = []
+    for x in xs:
+        copy.push(x)
+    copy
+
+fn _place_set_value_at_v1(xs: [Value], target_idx: i64, replacement: Value) -> [Value]:
+    var out: [Value] = []
+    var k = 0
+    while k < xs.len():
+        if k == target_idx:
+            out.push(replacement)
+        else:
+            out.push(xs[k])
+        k = k + 1
+    out
+
+fn _place_find_entry_v1(keys: [text], vals: [Value], target: text) -> Value?:
+    val n = if keys.len() < vals.len(): keys.len() else: vals.len()
+    var i = 0
+    while i < n:
+        if keys[i] == target:
+            return Some(vals[i])
+        i = i + 1
+    None
+
+# reason: predicate returning plain-var status of HIR call argument
+@allow(primitive_api)
+pub fn interp_plain_var_arg(e: HirExpr) -> bool:
+    match e.kind:
+        case HirExprKind.NamedVar(_, _) | HirExprKind.Var(_): true
+        case _: false
+
+# reason: predicate returning pure-place status of HIR call argument
+@allow(primitive_api)
+pub fn interp_pure_place_arg(e: HirExpr) -> bool:
+    """A variable or field chain (`s.items`, `self.box.items`) rooted at one:
+    evaluating it runs no user code."""
+    var cur: HirExpr = e
+    var steps = 0
+    while steps < 64:
+        steps = steps + 1
+        match cur.kind:
+            case HirExprKind.NamedVar(_, _) | HirExprKind.Var(_):
+                return true
+            case HirExprKind.Field(fb, _, _):
+                cur = fb
+            case _:
+                return false
+    false
+
+# reason: predicate returning literal/plain-var status of HIR call argument
+@allow(primitive_api)
+pub fn interp_xfer_simple_arg(e: HirExpr) -> bool:
+    """A literal or a plain variable: evaluating it runs no code."""
+    match e.kind:
+        case HirExprKind.NamedVar(_, _) | HirExprKind.Var(_): true
+        case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.StringLit(_, None) |
+                HirExprKind.BoolLit(_) | HirExprKind.CharLit(_): true
+        case _: false
+
+# reason: predicate returning pure-or-literal status of HIR call argument
+@allow(primitive_api)
+pub fn interp_pure_or_lit_arg(e: HirExpr) -> bool:
+    """A literal, plain variable, or pure field chain: evaluating it runs no user code."""
+    if interp_xfer_simple_arg(e):
+        return true
+    interp_pure_place_arg(e)
+
+pub fn interp_extract_place_chain_v1(e: HirExpr) -> PlaceChainStepsV1:
+    """Extract the root symbol/name and reversed field chain for a variable or pure field chain."""
+    var fields: [text] = []
+    var cur: HirExpr = e
+    var steps = 0
+    while steps < 64:
+        steps = steps + 1
+        match cur.kind:
+            case HirExprKind.NamedVar(_, vn):
+                if vn == "":
+                    return PlaceChainStepsV1(valid: false, named_root: "", var_sym_id: -1, fields: [])
+                return PlaceChainStepsV1(valid: true, named_root: vn, var_sym_id: -1, fields: fields)
+            case HirExprKind.Var(s):
+                return PlaceChainStepsV1(valid: true, named_root: "", var_sym_id: s.id, fields: fields)
+            case HirExprKind.Field(fb, fname, _):
+                fields.push(fname)
+                cur = fb
+            case _:
+                return PlaceChainStepsV1(valid: false, named_root: "", var_sym_id: -1, fields: [])
+    PlaceChainStepsV1(valid: false, named_root: "", var_sym_id: -1, fields: [])
+
+# reason: formatted field-chain place key for deferred callsite lookup
+@allow(primitive_api)
+pub fn interp_format_place_chain_key_v1(root: text, fields: [text]) -> text:
+    """Format a root name plus inner-to-outer field list into `root.a.b`."""
+    if root == "":
+        return ""
+    if fields.len() == 0:
+        return root
+    var parts: [text] = [root]
+    var k = fields.len() - 1
+    while k >= 0:
+        parts.push(fields[k])
+        k = k - 1
+    parts.join(".")
+
+# reason: field name token key for interpreter Value.Struct lookup
+@allow(primitive_api)
+pub fn interp_step_struct_field_v1(sfields: Dict<text, Value>, fname: text) -> Value?:
+    """Bootstrap-safe field lookup avoiding Dict.get + Option.is_some/unwrap."""
+    if sfields.contains_key(fname):
+        return Some(sfields[fname])
+    None
+
+# reason: parallel place keys and transfer indices for deferred mut array argument preparation
+@allow(primitive_api)
+pub fn interp_prepare_deferred_mut_array_args_v1(params: [HirParam], args: [Value], names: [text], xfer_idx: [i64], latest_keys: [text], latest_vals: [Value]) -> DeferredMutArgsResultV1:
+    """Re-read eligible non-self `mut` array params from `latest_keys`/`latest_vals`
+    (leaving non-mut params, non-arrays, and transferred params at their initial
+    values) and fuse aliased `mut` array positions into one shared copy."""
+    var vals: [Value] = _place_copy_values_v1(args)
+    var changed = false
+    var owned: [i64] = []
+    var follow: [i64] = []
+    val n = if params.len() < args.len(): params.len() else: args.len()
+    var elig: [bool] = []
+    for ep in params:
+        var e_mut = ep.is_mutable
+        match ep.type_.kind:
+            case HirTypeKind.Ref(_, e_ref_mut): e_mut = e_ref_mut
+            case _: ()
+        elig.push(e_mut and ep.name != "self" and ep.name != "me")
+    var i = 0
+    while i < n:
+        val nm = if i < names.len(): names[i] else: ""
+        if nm != "" and elig[i] and not (follow.len() > 0 and follow.contains(i)):
+            val arg_i = vals[i]
+            val is_array = match arg_i:
+                case Value.Array(_): true
+                case _: false
+            if is_array and not xfer_idx.contains(i):
+                match _place_find_entry_v1(latest_keys, latest_vals, nm):
+                    case Some(cur):
+                        val cur_is_arr = match cur:
+                            case Value.Array(_): true
+                            case _: false
+                        if cur_is_arr:
+                            vals = _place_set_value_at_v1(vals, i, cur)
+                            changed = true
+                    case None: ()
+            if is_array:
+                var has_member = false
+                var j = i + 1
+                while j < n and not has_member:
+                    if j < names.len() and names[j] == nm and elig[j]:
+                        has_member = true
+                    j = j + 1
+                if has_member:
+                    val cur_i = vals[i]
+                    match cur_i:
+                        case Value.Array(ae):
+                            changed = true
+                            val shared = backend_value_array_v1(_place_copy_values_v1(ae))
+                            vals = _place_set_value_at_v1(vals, i, shared)
+                            owned.push(i)
+                            j = i + 1
+                            while j < n:
+                                if j < names.len() and names[j] == nm and elig[j]:
+                                    vals = _place_set_value_at_v1(vals, j, shared)
+                                    owned.push(j)
+                                    follow.push(j)
+                                j = j + 1
+                        case _: ()
+        i = i + 1
+    if changed:
+        return DeferredMutArgsResultV1(args: vals, owned: owned, changed: true)
+    DeferredMutArgsResultV1(args: args, owned: owned, changed: false)
