@@ -8,11 +8,13 @@
 use app.orchestrator.caret_session_codec_v1.{
     orchestrator_caret_parse_dict_v1, orchestrator_caret_str_v1,
     orchestrator_caret_int_v1, orchestrator_caret_bool_v1}
+use app.orchestrator.caret_session_protocol_v1.orchestrator_caret_loopback_addr_valid_v1
 use std.common.crypto.sha256.sha256_text
 use std.common.sdn.value.SdnValue
 use std.common.sdn.encode.sdn_encode_canonical
 use std.common.build_manager.contracts.{builder_identifier_valid_v1, builder_digest_valid_v1}
 use std.nogc_sync_mut.io.tcp.TcpStream
+use std.io.types.IoError
 use std.nogc_sync_mut.sosix.time.sosix_time_now_unix_micros
 
 # reason: Wire inventory fields mirror worker heartbeat timestamps, capacity quotas, and boolean lifecycle flags directly.
@@ -451,16 +453,7 @@ pub fn caret_registry_record_live_probe_v1(reg: CaretControllerDispatchRegistryV
 # and compared byte-for-byte (the controller's self-test), so the port must be
 # its canonical spelling: ASCII digits only, no sign, space or leading zero.
 pub fn caret_worker_listen_addr_check_v1(listen_addr: text) -> Result<text, text>:
-    if not listen_addr.starts_with("127.0.0.1:"):
-        return Err("worker-addr-not-loopback")
-    val port_text = listen_addr.substring(10, listen_addr.byte_len())
-    if port_text.byte_len() < 1 or port_text.byte_len() > 5 or port_text.starts_with("0"):
-        return Err("worker-addr-not-loopback")
-    for ch in port_text:
-        if ch < "0" or ch > "9":
-            return Err("worker-addr-not-loopback")
-    val port = port_text.to_int() ?? 0
-    if port < 1 or port > 65535:
+    if not orchestrator_caret_loopback_addr_valid_v1(listen_addr):
         return Err("worker-addr-not-loopback")
     Ok(listen_addr)
 
@@ -952,24 +945,27 @@ pub fn caret_worker_rpc_write_frame_v1(stream: TcpStream, payload: text) -> Resu
 pub fn caret_worker_rpc_read_frame_v1(stream: TcpStream) -> Result<text, text>:
     _caret_worker_rpc_read_frame_until_v1(stream, 0)
 
-# Before each blocking read of a deadline-bounded call: false once the
-# deadline (epoch microseconds; 0 = none) has passed, else the read timeout is
-# shrunk to the time remaining. read_line_bounded reads byte by byte, so the
-# clock is re-checked per line rather than trusting one per-read timeout.
+# Arms the write timeout of a deadline-bounded call to the time remaining:
+# false once the deadline (epoch microseconds; 0 = none) has passed.
 fn _caret_worker_rpc_arm_deadline_v1(stream: TcpStream, deadline_us: i64) -> bool:
     if deadline_us <= 0:
         return true
     val remaining_ms = (deadline_us - sosix_time_now_unix_micros()) / 1000
     if remaining_ms <= 0:
         return false
-    val _rt = stream.set_read_timeout(Some(remaining_ms))
     val _wt = stream.set_write_timeout(Some(remaining_ms))
     true
 
+# A frame line: read_line_bounded with no deadline, else read_line_until,
+# which checks the clock before every byte (a trickling peer cannot stretch
+# the call past its deadline one per-read timeout at a time).
+fn _caret_worker_rpc_read_line_v1(stream: TcpStream, max_bytes: i64, deadline_us: i64) -> Result<text, IoError>:
+    if deadline_us <= 0:
+        return stream.read_line_bounded(max_bytes)
+    stream.read_line_until(max_bytes, deadline_us)
+
 fn _caret_worker_rpc_read_frame_until_v1(stream: TcpStream, deadline_us: i64) -> Result<text, text>:
-    if not _caret_worker_rpc_arm_deadline_v1(stream, deadline_us):
-        return Err("worker-rpc-deadline-exceeded")
-    val header = match stream.read_line_bounded(64):
+    val header = match _caret_worker_rpc_read_line_v1(stream, 64, deadline_us):
         case Ok(line): line.trim()
         case Err(_): return Err("worker-rpc-read-header-failed")
     val count = header.to_int() ?? 0
@@ -979,9 +975,7 @@ fn _caret_worker_rpc_read_frame_until_v1(stream: TcpStream, deadline_us: i64) ->
     var total_bytes: i64 = 0
     var i = 0
     while i < count:
-        if not _caret_worker_rpc_arm_deadline_v1(stream, deadline_us):
-            return Err("worker-rpc-deadline-exceeded")
-        match stream.read_line_bounded(65536):
+        match _caret_worker_rpc_read_line_v1(stream, 65536, deadline_us):
             case Ok(line):
                 total_bytes = total_bytes + line.byte_len()
                 if total_bytes > 262144:
