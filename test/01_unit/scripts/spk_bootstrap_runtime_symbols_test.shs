@@ -1,0 +1,409 @@
+#!/bin/sh
+# Unit contract suite for scripts/check_release_payload.shs and
+# scripts/release/package-phase1-spk.shs bootstrap runtime symbol verification.
+# Covers rc74_spk_runtime_missing_spl_cranelift_new_aot_module_config_v2_2026_12_12.
+set -eu
+
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+CHECKER="$ROOT/scripts/check_release_payload.shs"
+PACKAGER="$ROOT/scripts/release/package-phase1-spk.shs"
+
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/spk-runtime-syms-test.XXXXXX") || {
+    echo "ERROR — mktemp failed" >&2
+    exit 2
+}
+trap 'rm -rf "$TMP"' EXIT HUP INT TERM
+
+PASS_COUNT=0
+fail() {
+    echo "FAIL — $*" >&2
+    exit 1
+}
+pass() {
+    PASS_COUNT=$((PASS_COUNT + 1))
+    echo "PASS — $1"
+}
+
+mkdir -p "$TMP/font-source/family" "$TMP/tools"
+printf 'font-bytes\n' > "$TMP/font-source/family/test.ttf"
+
+# Helper: build a minimal valid SPK payload directory.
+# Usage: make_payload <dir> <phase> [variant]
+make_payload() {
+    _mp_dir=$1
+    _mp_phase=$2
+    _mp_var=${3:-release}
+    rm -rf "$_mp_dir"
+    mkdir -p "$_mp_dir/bin" "$_mp_dir/assets/fonts/family" "$_mp_dir/src/compiler/70.backend/backend" "$_mp_dir/src/lib/common" "$_mp_dir/src/lib/nogc_sync_mut/io"
+    cp "$ROOT/LICENSE" "$_mp_dir/LICENSE"
+    cp "$ROOT/THIRD_PARTY_NOTICES.md" "$_mp_dir/THIRD_PARTY_NOTICES.md"
+    cp "$TMP/font-source/family/test.ttf" "$_mp_dir/assets/fonts/family/test.ttf"
+    printf '%s\n' "$_mp_phase" > "$_mp_dir/PHASE"
+    printf '%s\n' "$_mp_var" > "$_mp_dir/BUILD_VARIANT"
+    printf 'extern fn spl_cranelift_new_aot_module_config_v2() -> i64\n' > "$_mp_dir/src/compiler/70.backend/backend/codegen_probe.spl"
+    printf 'extern fn rt_string_from_byte_array(arr: [u8]) -> text\n' > "$_mp_dir/src/lib/common/string_probe.spl"
+    printf 'extern fn rt_process_exists(pid: i64) -> bool\n' > "$_mp_dir/src/lib/nogc_sync_mut/io/proc_probe.spl"
+    printf 'ELF-PLACEHOLDER\n' > "$_mp_dir/bin/simple-runtime"
+    chmod +x "$_mp_dir/bin/simple-runtime"
+}
+
+# Helper: emit >= 16 defined mock symbols so automatic PHASE>=2 mode fires.
+emit_nm_padding='i=1; while [ "$i" -le 16 ]; do printf "00000000010100%02d T rt_stub_pad_%02d\n" "$i" "$i"; i=$((i+1)); done'
+emit_readelf_padding='i=1; while [ "$i" -le 16 ]; do printf "%d: 00000000010100%02d    16 FUNC    GLOBAL DEFAULT   14 rt_stub_pad_%02d\n" "$i" "$i" "$i"; i=$((i+1)); done'
+
+# Mock nm and readelf tools for hermetic tests (>=16 defined symbols each).
+cat > "$TMP/tools/nm-complete" <<EOF
+#!/bin/sh
+echo "00000000025c9eac T spl_cranelift_new_aot_module_config_v2"
+echo "0000000001001000 T rt_string_from_byte_array"
+echo "0000000001002000 T rt_process_exists"
+$emit_nm_padding
+EOF
+cat > "$TMP/tools/nm-missing-cranelift" <<EOF
+#!/bin/sh
+echo "                 U spl_cranelift_new_aot_module_config_v2"
+echo "0000000001001000 T rt_string_from_byte_array"
+echo "0000000001002000 T rt_process_exists"
+$emit_nm_padding
+EOF
+cat > "$TMP/tools/nm-missing-string" <<EOF
+#!/bin/sh
+echo "00000000025c9eac T spl_cranelift_new_aot_module_config_v2"
+echo "0000000001002000 T rt_process_exists"
+$emit_nm_padding
+EOF
+cat > "$TMP/tools/nm-missing-process" <<EOF
+#!/bin/sh
+echo "00000000025c9eac T spl_cranelift_new_aot_module_config_v2"
+echo "0000000001001000 T rt_string_from_byte_array"
+echo "                 U rt_process_exists"
+$emit_nm_padding
+EOF
+cat > "$TMP/tools/nm-trap-stub" <<EOF
+#!/bin/sh
+echo "00000000025c9eac T spl_cranelift_new_aot_module_config_v2"
+echo "0000000001001000 T rt_string_from_byte_array"
+echo "0000000001002000 T rt_process_exists"
+echo "0000000001003000 T rt_trap_unimplemented"
+$emit_nm_padding
+EOF
+cat > "$TMP/tools/readelf-complete" <<EOF
+#!/bin/sh
+echo "129067: 00000000025c9eac   128 FUNC    GLOBAL DEFAULT   14 spl_cranelift_new_aot_module_config_v2"
+echo "129068: 0000000001001000    64 FUNC    GLOBAL DEFAULT   14 rt_string_from_byte_array"
+echo "129069: 0000000001002000    32 FUNC    GLOBAL DEFAULT   14 rt_process_exists"
+$emit_readelf_padding
+EOF
+cat > "$TMP/tools/readelf-und-cranelift" <<EOF
+#!/bin/sh
+echo "129067: 0000000000000000     0 FUNC    GLOBAL DEFAULT  UND spl_cranelift_new_aot_module_config_v2"
+echo "129068: 0000000001001000    64 FUNC    GLOBAL DEFAULT   14 rt_string_from_byte_array"
+echo "129069: 0000000001002000    32 FUNC    GLOBAL DEFAULT   14 rt_process_exists"
+$emit_readelf_padding
+EOF
+chmod +x "$TMP/tools/nm-complete" "$TMP/tools/nm-missing-cranelift" "$TMP/tools/nm-missing-string" \
+    "$TMP/tools/nm-missing-process" "$TMP/tools/nm-trap-stub" "$TMP/tools/readelf-complete" "$TMP/tools/readelf-und-cranelift"
+
+# (a) Complete phase-3 SPK directory & .spk tar archive -> PASS (rc=0)
+PKG_A="$TMP/simple-bootstrap-1.0.0-rc.80-linux-aarch64"
+make_payload "$PKG_A" 3 release
+RELEASE_PAYLOAD_FONT_SOURCE_DIR="$TMP/font-source" \
+RELEASE_PAYLOAD_NM="$TMP/tools/nm-complete" \
+    sh "$CHECKER" --dir "$PKG_A" >/dev/null || fail "(a) complete phase-3 dir failed"
+tar -czf "$PKG_A.spk" -C "$TMP" "simple-bootstrap-1.0.0-rc.80-linux-aarch64"
+RELEASE_PAYLOAD_FONT_SOURCE_DIR="$TMP/font-source" \
+RELEASE_PAYLOAD_NM="$TMP/tools/nm-complete" \
+    sh "$CHECKER" --tar "$PKG_A.spk" >/dev/null || fail "(a) complete phase-3 tar failed"
+RELEASE_PAYLOAD_FONT_SOURCE_DIR="$TMP/font-source" \
+RELEASE_PAYLOAD_NM="$TMP/tools/readelf-complete" \
+    sh "$CHECKER" --dir "$PKG_A" --require-bootstrap-runtime-symbols >/dev/null || fail "(a) readelf-complete phase-3 dir failed"
+pass "(a) complete phase-3 SPK dir and tar pass (nm + readelf)"
+
+# (b) Phase-3 SPK missing spl_cranelift_new_aot_module_config_v2 (rc.74 defect) in automatic PHASE>=2 mode -> FAIL (rc=1)
+set +e
+err_b=$(RELEASE_PAYLOAD_FONT_SOURCE_DIR="$TMP/font-source" \
+    RELEASE_PAYLOAD_NM="$TMP/tools/nm-missing-cranelift" \
+    sh "$CHECKER" --dir "$PKG_A" 2>&1 >/dev/null)
+rc_b=$?
+set -e
+[ "$rc_b" -eq 1 ] || fail "(b) expected rc=1 for missing/U spl_cranelift_new_aot_module_config_v2, got $rc_b"
+printf '%s\n' "$err_b" | grep -Fq "spl_cranelift_new_aot_module_config_v2" || fail "(b) diagnostic did not name spl_cranelift_new_aot_module_config_v2: $err_b"
+
+set +e
+err_b2=$(RELEASE_PAYLOAD_FONT_SOURCE_DIR="$TMP/font-source" \
+    RELEASE_PAYLOAD_NM="$TMP/tools/readelf-und-cranelift" \
+    sh "$CHECKER" --tar "$PKG_A.spk" 2>&1 >/dev/null)
+rc_b2=$?
+set -e
+[ "$rc_b2" -eq 1 ] || fail "(b) expected rc=1 for readelf UND spl_cranelift_new_aot_module_config_v2, got $rc_b2"
+printf '%s\n' "$err_b2" | grep -Fq "spl_cranelift_new_aot_module_config_v2" || fail "(b) readelf diagnostic did not name missing symbol: $err_b2"
+pass "(b) phase-3 SPK missing/UND spl_cranelift_new_aot_module_config_v2 fails in automatic mode (rc=1)"
+
+# (c) Phase-3 SPK missing rt_string_from_byte_array or rt_process_exists in automatic PHASE>=2 mode -> FAIL (rc=1)
+set +e
+err_c1=$(RELEASE_PAYLOAD_FONT_SOURCE_DIR="$TMP/font-source" \
+    RELEASE_PAYLOAD_NM="$TMP/tools/nm-missing-string" \
+    sh "$CHECKER" --dir "$PKG_A" 2>&1 >/dev/null)
+rc_c1=$?
+set -e
+[ "$rc_c1" -eq 1 ] || fail "(c1) expected rc=1 for missing rt_string_from_byte_array, got $rc_c1"
+printf '%s\n' "$err_c1" | grep -Fq "rt_string_from_byte_array" || fail "(c1) diagnostic did not name rt_string_from_byte_array: $err_c1"
+
+set +e
+err_c2=$(RELEASE_PAYLOAD_FONT_SOURCE_DIR="$TMP/font-source" \
+    RELEASE_PAYLOAD_NM="$TMP/tools/nm-missing-process" \
+    sh "$CHECKER" --tar "$PKG_A.spk" 2>&1 >/dev/null)
+rc_c2=$?
+set -e
+[ "$rc_c2" -eq 1 ] || fail "(c2) expected rc=1 for missing rt_process_exists, got $rc_c2"
+printf '%s\n' "$err_c2" | grep -Fq "rt_process_exists" || fail "(c2) diagnostic did not name rt_process_exists: $err_c2"
+pass "(c) phase-3 SPK missing rt_string_from_byte_array and rt_process_exists fail in automatic mode (rc=1)"
+
+# (d) Phase-1 seed SPK -> exempt / PASS (rc=0) even if symbols absent
+PKG_D="$TMP/simple-bootstrap-1.0.0-rc.80-phase1-linux-aarch64"
+make_payload "$PKG_D" 1 release
+RELEASE_PAYLOAD_FONT_SOURCE_DIR="$TMP/font-source" \
+RELEASE_PAYLOAD_NM="$TMP/tools/nm-missing-cranelift" \
+    sh "$CHECKER" --dir "$PKG_D" >/dev/null || fail "(d) phase-1 seed SPK should be exempt"
+RELEASE_PAYLOAD_FONT_SOURCE_DIR="$TMP/font-source" \
+RELEASE_PAYLOAD_NM="$TMP/tools/nm-missing-cranelift" \
+    sh "$CHECKER" --dir "$PKG_A" --skip-bootstrap-runtime-symbols >/dev/null || fail "(d) --skip-bootstrap-runtime-symbols opt-out failed"
+pass "(d) phase-1 seed SPK exempt and --skip-bootstrap-runtime-symbols opt-out passes (rc=0)"
+
+# (e) --require-bootstrap-runtime-symbols with missing symbol reader -> fail closed (rc=2),
+#     and missing runtime binary -> fail closed (rc=1).
+SAFE_UTILS="$TMP/safe-utils"
+mkdir -p "$SAFE_UTILS"
+for _u in sh grep sed awk cmp tr basename dirname mkdir rm cp cat find mktemp sort wc chmod; do
+    _up=$(command -v "$_u" 2>/dev/null || true)
+    if [ -n "$_up" ]; then
+        cp "$_up" "$SAFE_UTILS/$_u" 2>/dev/null || true
+    fi
+done
+set +e
+err_e1=$(RELEASE_PAYLOAD_FONT_SOURCE_DIR="$TMP/font-source" \
+    RELEASE_PAYLOAD_NM="$TMP/tools/does-not-exist-nm" \
+    sh "$CHECKER" --dir "$PKG_A" --require-bootstrap-runtime-symbols 2>&1 >/dev/null)
+rc_e1=$?
+set -e
+[ "$rc_e1" -eq 2 ] || fail "(e1) expected rc=2 for missing RELEASE_PAYLOAD_NM reader, got $rc_e1 ($err_e1)"
+
+set +e
+err_e2=$(env -i SYSTEMROOT="${SYSTEMROOT:-}" PATH="$SAFE_UTILS:/usr/bin:/bin" HOME="$TMP/nohome" \
+    NM="" LLVM_NM_HOST_ENV="$TMP/nohostenv" \
+    RELEASE_PAYLOAD_FONT_SOURCE_DIR="$TMP/font-source" \
+    sh "$CHECKER" --dir "$PKG_A" --require-bootstrap-runtime-symbols 2>&1 >/dev/null)
+rc_e2=$?
+set -e
+if ! command -v nm >/dev/null 2>&1 && ! PATH="$SAFE_UTILS:/usr/bin:/bin" command -v llvm-nm >/dev/null 2>&1 && ! PATH="$SAFE_UTILS:/usr/bin:/bin" command -v readelf >/dev/null 2>&1 && ! PATH="$SAFE_UTILS:/usr/bin:/bin" command -v llvm-readobj >/dev/null 2>&1; then
+    [ "$rc_e2" -eq 2 ] || fail "(e2) expected rc=2 when no symbol reader is on PATH, got $rc_e2 ($err_e2)"
+fi
+
+PKG_E_NOBIN="$TMP/simple-bootstrap-nobin"
+make_payload "$PKG_E_NOBIN" 3 release
+rm -f "$PKG_E_NOBIN/bin/simple-runtime"
+set +e
+RELEASE_PAYLOAD_FONT_SOURCE_DIR="$TMP/font-source" \
+RELEASE_PAYLOAD_NM="$TMP/tools/nm-complete" \
+    sh "$CHECKER" --dir "$PKG_E_NOBIN" --require-bootstrap-runtime-symbols >/dev/null 2>&1
+rc_e3=$?
+set -e
+[ "$rc_e3" -eq 1 ] || fail "(e3) expected rc=1 when runtime binary is missing under --require-bootstrap-runtime-symbols, got $rc_e3"
+pass "(e) --require-bootstrap-runtime-symbols fails closed on missing symbol reader (rc=2) and missing binary (rc=1)"
+
+# (e-bis) End-to-end package-phase1-spk.shs gate:
+# - Default phase 3 release runs automatic check (passes when complete, fails when unstripped missing symbol)
+# - SIMPLE_SPK_REQUIRE_RUNTIME_SYMBOLS=1 passes --require-bootstrap-runtime-symbols
+# - SIMPLE_SPK_REQUIRE_CRANELIFT_AOT=1 passes --require-cranelift-aot-provider
+PKGR_REPO="$TMP/pkgr-repo"
+mkdir -p "$PKGR_REPO/scripts/release" "$PKGR_REPO/scripts/lib" "$PKGR_REPO/assets/fonts/family" \
+    "$PKGR_REPO/src/compiler/70.backend/backend" "$PKGR_REPO/src/lib/common" "$PKGR_REPO/src/lib/nogc_sync_mut/io"
+cp "$PACKAGER" "$PKGR_REPO/scripts/release/package-phase1-spk.shs"
+cp "$CHECKER" "$PKGR_REPO/scripts/check_release_payload.shs"
+cp "$ROOT/scripts/lib/host.shs" "$PKGR_REPO/scripts/lib/host.shs"
+cp "$ROOT/scripts/lib/resolve-llvm-nm.shs" "$PKGR_REPO/scripts/lib/resolve-llvm-nm.shs"
+cp "$ROOT/LICENSE" "$PKGR_REPO/LICENSE"
+cp "$ROOT/THIRD_PARTY_NOTICES.md" "$PKGR_REPO/THIRD_PARTY_NOTICES.md"
+cp "$TMP/font-source/family/test.ttf" "$PKGR_REPO/assets/fonts/family/test.ttf"
+printf 'extern fn spl_cranelift_new_aot_module_config_v2() -> i64\n' > "$PKGR_REPO/src/compiler/70.backend/backend/codegen_probe.spl"
+printf 'extern fn rt_string_from_byte_array(arr: [u8]) -> text\n' > "$PKGR_REPO/src/lib/common/string_probe.spl"
+printf 'extern fn rt_process_exists(pid: i64) -> bool\n' > "$PKGR_REPO/src/lib/nogc_sync_mut/io/proc_probe.spl"
+printf 'ELF-PLACEHOLDER\n' > "$TMP/pkgr-bin"
+(
+    cd "$PKGR_REPO"
+    RELEASE_PAYLOAD_FONT_SOURCE_DIR="$PKGR_REPO/assets/fonts" \
+    RELEASE_PAYLOAD_NM="$TMP/tools/nm-complete" \
+        sh scripts/release/package-phase1-spk.shs 1.0.0-rc.80 linux-aarch64 "$TMP/pkgr-bin" 3 "" "" release >/dev/null
+) || fail "package-phase1-spk phase 3 release failed with complete symbols"
+set +e
+(
+    cd "$PKGR_REPO"
+    RELEASE_PAYLOAD_FONT_SOURCE_DIR="$PKGR_REPO/assets/fonts" \
+    RELEASE_PAYLOAD_NM="$TMP/tools/nm-missing-cranelift" \
+        sh scripts/release/package-phase1-spk.shs 1.0.0-rc.80 linux-aarch64 "$TMP/pkgr-bin" 3 "" "" release >/dev/null 2>&1
+)
+rc_pkgr_bad=$?
+set -e
+[ "$rc_pkgr_bad" -eq 1 ] || fail "package-phase1-spk phase 3 release must fail (rc=1) when unstripped binary misses symbol, got $rc_pkgr_bad"
+set +e
+(
+    cd "$PKGR_REPO"
+    SIMPLE_SPK_REQUIRE_CRANELIFT_AOT=1 \
+    RELEASE_PAYLOAD_FONT_SOURCE_DIR="$PKGR_REPO/assets/fonts" \
+    RELEASE_PAYLOAD_NM="$TMP/tools/nm-trap-stub" \
+        sh scripts/release/package-phase1-spk.shs 1.0.0-rc.80 linux-aarch64 "$TMP/pkgr-bin" 3 "" "" release >/dev/null 2>&1
+)
+rc_pkgr_trap=$?
+set -e
+[ "$rc_pkgr_trap" -eq 1 ] || fail "package-phase1-spk with SIMPLE_SPK_REQUIRE_CRANELIFT_AOT=1 must reject trap stub (rc=1), got $rc_pkgr_trap"
+(
+    cd "$PKGR_REPO"
+    RELEASE_PAYLOAD_FONT_SOURCE_DIR="$PKGR_REPO/assets/fonts" \
+    RELEASE_PAYLOAD_NM="$TMP/tools/nm-missing-cranelift" \
+        sh scripts/release/package-phase1-spk.shs 1.0.0-rc.80 linux-aarch64 "$TMP/pkgr-bin" 1 "" "" release >/dev/null
+) || fail "package-phase1-spk phase 1 seed release should pass"
+pass "(e-bis) package-phase1-spk.shs enforces automatic unstripped check and env opt-in flags"
+
+# (f) Real compiled binary probe using clang + llvm-nm (real COFF object/binary on Windows)
+CLANG_BIN=$(command -v clang 2>/dev/null || true)
+LLVM_NM_BIN=$(command -v llvm-nm 2>/dev/null || true)
+if [ -n "$CLANG_BIN" ] && [ -n "$LLVM_NM_BIN" ]; then
+    mkdir -p "$TMP/realc"
+    cat > "$TMP/realc/full.c" <<'EOF'
+#ifdef _WIN32
+#define SPL_EXPORT __declspec(dllexport)
+#else
+#define SPL_EXPORT
+#endif
+SPL_EXPORT long long spl_cranelift_new_aot_module_config_v2(void) { return 1; }
+SPL_EXPORT long long rt_string_from_byte_array(long long v) { return v; }
+SPL_EXPORT int rt_process_exists(long long pid) { return pid > 0; }
+int main(void) { return 0; }
+EOF
+    cat > "$TMP/realc/missing.c" <<'EOF'
+#ifdef _WIN32
+#define SPL_EXPORT __declspec(dllexport)
+#else
+#define SPL_EXPORT
+#endif
+SPL_EXPORT long long rt_string_from_byte_array(long long v) { return v; }
+SPL_EXPORT int rt_process_exists(long long pid) { return pid > 0; }
+int main(void) { return 0; }
+EOF
+    "$CLANG_BIN" -c "$TMP/realc/full.c" -o "$TMP/realc/full.o"
+    "$CLANG_BIN" -c "$TMP/realc/missing.c" -o "$TMP/realc/missing.o"
+
+    PKG_F="$TMP/simple-bootstrap-1.0.0-rc.80-windows-x86_64-msvc"
+    make_payload "$PKG_F" 3 release
+    rm -f "$PKG_F/bin/simple-runtime"
+
+    cp "$TMP/realc/full.o" "$PKG_F/bin/simple.exe"
+    RELEASE_PAYLOAD_FONT_SOURCE_DIR="$TMP/font-source" \
+    RELEASE_PAYLOAD_NM="$LLVM_NM_BIN" \
+        sh "$CHECKER" --dir "$PKG_F" --require-bootstrap-runtime-symbols >/dev/null || fail "(f1) real clang object with all 3 symbols failed"
+
+    cp "$TMP/realc/missing.o" "$PKG_F/bin/simple.exe"
+    set +e
+    err_f2=$(RELEASE_PAYLOAD_FONT_SOURCE_DIR="$TMP/font-source" \
+        RELEASE_PAYLOAD_NM="$LLVM_NM_BIN" \
+        sh "$CHECKER" --dir "$PKG_F" --require-bootstrap-runtime-symbols 2>&1 >/dev/null)
+    rc_f2=$?
+    set -e
+    [ "$rc_f2" -eq 1 ] || fail "(f2) real clang object missing spl_cranelift_new_aot_module_config_v2 should fail rc=1, got $rc_f2"
+    printf '%s\n' "$err_f2" | grep -Fq "spl_cranelift_new_aot_module_config_v2" || fail "(f2) real clang diagnostic missing symbol name: $err_f2"
+
+    "$CLANG_BIN" "$TMP/realc/full.c" -o "$TMP/realc/full.exe"
+    "$CLANG_BIN" "$TMP/realc/missing.c" -o "$TMP/realc/missing.exe"
+    cp "$TMP/realc/full.exe" "$PKG_F/bin/simple.exe"
+    RELEASE_PAYLOAD_FONT_SOURCE_DIR="$TMP/font-source" \
+        sh "$CHECKER" --dir "$PKG_F" --require-bootstrap-runtime-symbols >/dev/null || fail "(f3) real linked binary with all 3 symbols failed"
+
+    cp "$TMP/realc/missing.exe" "$PKG_F/bin/simple.exe"
+    set +e
+    err_f4=$(RELEASE_PAYLOAD_FONT_SOURCE_DIR="$TMP/font-source" \
+        sh "$CHECKER" --dir "$PKG_F" --require-bootstrap-runtime-symbols 2>&1 >/dev/null)
+    rc_f4=$?
+    set -e
+    [ "$rc_f4" -eq 1 ] || fail "(f4) real linked binary missing spl_cranelift_new_aot_module_config_v2 should fail rc=1, got $rc_f4"
+    printf '%s\n' "$err_f4" | grep -Fq "spl_cranelift_new_aot_module_config_v2" || fail "(f4) real linked binary diagnostic missing symbol name: $err_f4"
+    pass "(f) real clang + llvm-nm/llvm-readobj compiled COFF object and linked binary probes pass"
+else
+    fail "(f) clang and llvm-nm are required to run real compiled binary probe"
+fi
+
+# (g) Real stripped Windows Stage-4 simple.exe non-regression test:
+#     - Automatic check_release_payload.shs --dir and default package-phase1-spk.shs ... 3 MUST PASS (rc=0)
+#     - Explicit --require-bootstrap-runtime-symbols MUST FAIL CLOSED (rc=1, "no symbol table")
+STRIPPED_BIN=""
+for _cand in \
+    "$ROOT/bin/release/x86_64-pc-windows-msvc/simple.exe" \
+    "$ROOT/../../bin/release/x86_64-pc-windows-msvc/simple.exe"; do
+    if [ -f "$_cand" ]; then
+        STRIPPED_BIN=$_cand
+        break
+    fi
+done
+if [ -z "$STRIPPED_BIN" ]; then
+    # Non-Windows / CI fallback: compile a stripped executable with no exports/symbols.
+    cat > "$TMP/realc/stripped.c" <<'EOF'
+int main(void) { return 0; }
+EOF
+    "$CLANG_BIN" -s "$TMP/realc/stripped.c" -o "$TMP/realc/stripped.exe"
+    STRIPPED_BIN="$TMP/realc/stripped.exe"
+fi
+PKG_G="$TMP/simple-bootstrap-1.0.0-rc.80-windows-x86_64-msvc-stripped"
+make_payload "$PKG_G" 3 release
+rm -f "$PKG_G/bin/simple-runtime"
+cp "$STRIPPED_BIN" "$PKG_G/bin/simple.exe"
+RELEASE_PAYLOAD_FONT_SOURCE_DIR="$TMP/font-source" \
+    sh "$CHECKER" --dir "$PKG_G" >/dev/null || fail "(g1) automatic check_release_payload.shs rejected stripped release simple.exe"
+(
+    cd "$PKGR_REPO"
+    RELEASE_PAYLOAD_FONT_SOURCE_DIR="$PKGR_REPO/assets/fonts" \
+        sh scripts/release/package-phase1-spk.shs 1.0.0-rc.80 windows-x86_64-msvc "$STRIPPED_BIN" 3 "" "" release >/dev/null
+) || fail "(g2) default package-phase1-spk.shs rejected stripped release simple.exe"
+set +e
+err_g3=$(RELEASE_PAYLOAD_FONT_SOURCE_DIR="$TMP/font-source" \
+    sh "$CHECKER" --dir "$PKG_G" --require-bootstrap-runtime-symbols 2>&1 >/dev/null)
+rc_g3=$?
+set -e
+[ "$rc_g3" -eq 1 ] || fail "(g3) expected rc=1 for --require-bootstrap-runtime-symbols on stripped simple.exe, got $rc_g3"
+printf '%s\n' "$err_g3" | grep -Fq "no symbol table" || fail "(g3) diagnostic missing 'no symbol table': $err_g3"
+set +e
+(
+    cd "$PKGR_REPO"
+    SIMPLE_SPK_REQUIRE_RUNTIME_SYMBOLS=1 \
+    RELEASE_PAYLOAD_FONT_SOURCE_DIR="$PKGR_REPO/assets/fonts" \
+        sh scripts/release/package-phase1-spk.shs 1.0.0-rc.80 windows-x86_64-msvc "$STRIPPED_BIN" 3 "" "" release >/dev/null 2>&1
+)
+rc_g4=$?
+set -e
+[ "$rc_g4" -eq 1 ] || fail "(g4) SIMPLE_SPK_REQUIRE_RUNTIME_SYMBOLS=1 must fail closed on stripped simple.exe (rc=1), got $rc_g4"
+pass "(g) stripped Stage-4 simple.exe passes automatic/default packaging (rc=0) and fails closed under explicit --require-bootstrap-runtime-symbols (rc=1)"
+
+# (h) --require-cranelift-aot-provider NAMED TRAP stub detection
+PKG_H="$TMP/simple-bootstrap-1.0.0-rc.80-trap-linux-aarch64"
+make_payload "$PKG_H" 3 release
+RELEASE_PAYLOAD_FONT_SOURCE_DIR="$TMP/font-source" \
+RELEASE_PAYLOAD_NM="$TMP/tools/nm-trap-stub" \
+    sh "$CHECKER" --dir "$PKG_H" --require-bootstrap-runtime-symbols >/dev/null || fail "(h1) base --require-bootstrap-runtime-symbols should allow core-c-bootstrap trap stub"
+set +e
+err_h2=$(RELEASE_PAYLOAD_FONT_SOURCE_DIR="$TMP/font-source" \
+    RELEASE_PAYLOAD_NM="$TMP/tools/nm-trap-stub" \
+    sh "$CHECKER" --dir "$PKG_H" --require-cranelift-aot-provider 2>&1 >/dev/null)
+rc_h2=$?
+set -e
+[ "$rc_h2" -eq 1 ] || fail "(h2) --require-cranelift-aot-provider must reject rt_trap_unimplemented without Cranelift backend plugin (rc=1), got $rc_h2"
+printf '%s\n' "$err_h2" | grep -Fq "rt_trap_unimplemented" || fail "(h2) diagnostic missing rt_trap_unimplemented: $err_h2"
+mkdir -p "$PKG_H/lib/backends"
+printf 'fake-cranelift-so\n' > "$PKG_H/lib/backends/libsimple_backend_cranelift.so"
+RELEASE_PAYLOAD_FONT_SOURCE_DIR="$TMP/font-source" \
+RELEASE_PAYLOAD_NM="$TMP/tools/nm-trap-stub" \
+    sh "$CHECKER" --dir "$PKG_H" --require-cranelift-aot-provider >/dev/null || fail "(h3) --require-cranelift-aot-provider should pass when lib/backends/*cranelift* exists"
+rm -rf "$PKG_H/lib/backends"
+RELEASE_PAYLOAD_FONT_SOURCE_DIR="$TMP/font-source" \
+RELEASE_PAYLOAD_NM="$TMP/tools/nm-complete" \
+    sh "$CHECKER" --dir "$PKG_H" --require-cranelift-aot-provider >/dev/null || fail "(h4) --require-cranelift-aot-provider should pass when rt_trap_unimplemented is absent"
+pass "(h) --require-cranelift-aot-provider rejects core-c-bootstrap rt_trap_unimplemented stub without Cranelift plugin and passes with plugin or real provider"
+
+echo "PASS — spk_bootstrap_runtime_symbols_test ($PASS_COUNT checks passed)"
