@@ -1,0 +1,38 @@
+"""
+std.ui_test.tui_pty_driver: drive a real child under a smux pty pane.
+"""
+use std.spec.{describe, it, expect}
+use std.sosix.process.{sosix_process_exists}
+use std.sosix.time.{sosix_time_now_monotonic_ms, sosix_sleep_ms}
+use std.ui_test.tui_pty_driver.{tui_spawn, tui_send_text, tui_send_key, tui_wait_for, tui_screen, tui_bad_width_rows, tui_close, tui_key_bytes}
+
+fn _child_pid(rows: [text]) -> i64:
+    for row in rows:
+        if row.contains("pid:"):
+            val digits = row.split("pid:")[1].trim()
+            return digits.to_int()
+    return -1
+
+describe "tui_pty_driver":
+    it "encodes named keys":
+        expect(tui_key_bytes("Enter")).to_equal("\r")
+        expect(tui_key_bytes("C-c")).to_equal("\x03")
+        expect(tui_key_bytes("Up")).to_equal("\x1b[A")
+
+    it "spawns, waits, sends, reads the screen and closes":
+        val s = tui_spawn("sh", ["-c", "printf ready; echo; echo pid:$$; read x; echo got:$x"], [], 24, 80).unwrap()
+        expect(tui_wait_for(s, "ready", 5000)).to_equal(true)
+        expect(tui_wait_for(s, "never-appears", 300)).to_equal(false)
+        tui_send_text(s, "hi")
+        tui_send_key(s, "Enter")
+        expect(tui_wait_for(s, "got:hi", 5000)).to_equal(true)
+        expect(tui_screen(s).len() > 0).to_equal(true)
+        expect(tui_bad_width_rows(s)).to_equal(0)
+        val pid = _child_pid(tui_screen(s))
+        expect(pid > 0).to_equal(true)
+        expect(sosix_process_exists(pid)).to_equal(true)
+        expect(tui_close(s)).to_equal(true)
+        val deadline = sosix_time_now_monotonic_ms() + 5000
+        while sosix_process_exists(pid) and sosix_time_now_monotonic_ms() < deadline:
+            sosix_sleep_ms(25)
+        expect(sosix_process_exists(pid)).to_equal(false)
