@@ -163,6 +163,23 @@ whenever one exists" rule and the "no delta persisted mid-run" bullet above:
   Windows inflation reported here (`22691716 kB`) is NOT fixed. The worker
   peak line now says `source=host-delta` for it, and the override WARNING
   makes the cost visible.
+- **Update 2026-12-16 -- implemented, verification-pending.** Owner decision
+  "win memory check use native". New extern
+  `rt_process_last_child_peak_commit_kib` (C `runtime_process.c` and Rust seed
+  `child_peak_rss.rs`) records the reaped child's `PeakPagefileUsage` (its own
+  peak private commit) from the still-open handle in `rt_process_wait` and the
+  capture path; it is -1 off Windows. Spl wrapper
+  `process_last_child_peak_commit_kib() -> i64?`. The shard pool keeps live
+  admission at `max(per-pid, delta)` (no live per-pid commit probe exists), but
+  the persisted record and the peak line now use the running max of the
+  reaped commit, `source=per-pid-commit`; mid-run, Windows persists only a
+  measured commit, so a pre-reap delta no longer sticks in the monotone
+  record. Shard workers are plain `CreateProcessW` children with no Job
+  Object, so `PeakJobMemoryUsed` was not available; a worker's own child
+  processes are still not counted. A record already inflated by an earlier
+  run is not lowered (monotone max) -- delete the `.peak_kib` file once.
+  Non-Windows behaviour is unchanged. Pending: a Windows native-build run
+  showing `source=per-pid-commit`.
 - On Linux the delta is not sampled, so the per-pid VmHWM / reap
   `ru_maxrss` prices alone, as it has since 2026-12-02.
 - A `process_wait` of -1 (error) or -2 (timeout) never reads the reap peak.

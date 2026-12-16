@@ -1,0 +1,204 @@
+# Value semantics of a kept `push` result, run directly so the Stage 2 binary
+# executes it through `run`. The pushed binding must copy before its next
+# write once its result is held elsewhere (Environment.push_keep /
+# lent_array), and a `mut` copy-out parameter still grows in place
+# (Environment.push_inplace).
+#
+# Old Stage 2 83e5326c fails the kept-result examples; the seed passes all.
+#
+# @cover src/compiler/70.backend/backend/env.spl
+# @cover src/compiler/70.backend/backend/interpreter.spl
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+#
+# doc/08_tracking/bug/stage2_interp_push_aliases_shared_array_2026-12-13.md
+
+use std.spec.{describe, it, expect}
+
+var pr_kept: [i64] = []
+
+fn pr_join(xs: [i64]) -> text:
+    var parts: [text] = []
+    for x in xs:
+        parts.push(x.to_text())
+    parts.join(",")
+
+fn pr_keep(xs: [i64]):
+    pr_kept = xs
+
+fn pr_ident(xs: [i64]) -> [i64]:
+    val unused = 1
+    xs
+
+fn pr_add(mut xs: [i64], v: i64):
+    xs.push(v)
+
+var pr_g: [i64] = [1, 2, 3]
+var pr_saved: [[i64]] = []
+
+fn pr_grow() -> [i64]:
+    pr_g.push(4)
+
+fn pr_save(a: [i64]):
+    pr_saved.push(a)
+
+fn pr_push_plain(xs: [i64]):
+    var local = xs
+    local.push(5)
+
+fn pr_fill(mut xs: [i64], n: i64):
+    var i = 0
+    while i < n:
+        pr_add(xs, i)
+        xs.push(i)
+        i = i + 1
+
+# A function body's tail push yields the array: the global copies before its
+# next write.
+fn pr_fn_tail_line() -> text:
+    pr_save(pr_grow())
+    pr_g[0] = 99
+    "saved={pr_join(pr_saved[0])} g={pr_join(pr_g)}"
+
+# An expression block's tail push yields the array too.
+fn pr_expr_tail_line() -> text:
+    var b = [1, 2, 3]
+    b.push(0)
+    val r = pr_ident(if true: b.push(4) else: b)
+    b[0] = 55
+    b.push(6)
+    "r={pr_join(r)} b={pr_join(b)}"
+
+# A push inside a callee on a by-value parameter never reaches the caller.
+fn pr_callee_line() -> text:
+    var base = [1]
+    pr_push_plain(base)
+    "base={pr_join(base)}"
+
+# A loop body tail and a statement-level `if` branch tail discard the push.
+fn pr_loop_tail_line() -> text:
+    var out: [i64] = []
+    for i in 0..6:
+        if i % 2 == 0:
+            out.push(i)
+    val snap = out
+    out.push(7)
+    "snap={pr_join(snap)} out={pr_join(out)}"
+
+fn pr_pick(i: i64) -> i64?:
+    if i % 2 == 0:
+        return Some(i)
+    None
+
+# A statement-level match arm tail and an `if val` branch tail discard the
+# push, so the binding keeps owning its array across the loop.
+fn pr_match_tail_line() -> text:
+    var xs: [i64] = []
+    for i in 0..4:
+        match i % 2:
+            case 0: xs.push(i)
+            case _: xs.push(0 - i)
+    val snap = xs
+    xs.push(9)
+    "snap={pr_join(snap)} xs={pr_join(xs)}"
+
+fn pr_ifval_tail_line() -> text:
+    var xs: [i64] = []
+    for i in 0..4:
+        if val v = pr_pick(i):
+            xs.push(v)
+        else:
+            xs.push(0 - i)
+    val snap = xs
+    xs.push(9)
+    "snap={pr_join(snap)} xs={pr_join(xs)}"
+
+struct PrBox:
+    items: [i64]
+
+# A field receiver takes the copying push underneath (#16697): the array the
+# struct was built from keeps its value.
+fn pr_field_line() -> text:
+    var e = [1, 2]
+    var box = PrBox(items: e)
+    box.items.push(3)
+    "e={pr_join(e)} box={pr_join(box.items)}"
+
+fn pr_same_name_mut_line() -> text:
+    var ys: [i64] = []
+    pr_fill(ys, 3)
+    "ys={pr_join(ys)}"
+
+fn pr_let_line() -> text:
+    var b = [1, 2, 3]
+    val r = b.push(4)
+    b.push(5)
+    b[0] = 9
+    "r={pr_join(r)} b={pr_join(b)}"
+
+fn pr_arg_line() -> text:
+    var c = [1, 2, 3]
+    pr_keep(c.push(4))
+    c.push(5)
+    c[0] = 9
+    "kept={pr_join(pr_kept)} c={pr_join(c)}"
+
+fn pr_ident_line() -> text:
+    var d = [1, 2, 3]
+    val r = pr_ident(d.push(4))
+    d.push(5)
+    d[0] = 9
+    "r={pr_join(r)} d={pr_join(d)}"
+
+fn pr_discard_line() -> text:
+    var e: [i64] = []
+    for i in 0..5:
+        val _ = e.push(i)
+    val snap = e
+    e.push(9)
+    "snap={pr_join(snap)} e={pr_join(e)}"
+
+fn pr_mut_line() -> text:
+    var ys: [i64] = []
+    for i in 0..4:
+        pr_add(ys, i)
+    "ys={pr_join(ys)}"
+
+describe "kept push results keep value semantics (direct)":
+    it "copies before writing once a Let keeps the push result":
+        expect(pr_let_line()).to_equal("r=1,2,3,4 b=9,2,3,4,5")
+
+    it "copies before writing once a call argument keeps the push result":
+        expect(pr_arg_line()).to_equal("kept=1,2,3,4 c=9,2,3,4,5")
+
+    it "copies before writing once a callee returns the push result":
+        expect(pr_ident_line()).to_equal("r=1,2,3,4 d=9,2,3,4,5")
+
+    it "keeps ownership for val _ = xs.push(v)":
+        expect(pr_discard_line()).to_equal("snap=0,1,2,3,4 e=0,1,2,3,4,9")
+
+    it "grows a mut copy-out parameter":
+        expect(pr_mut_line()).to_equal("ys=0,1,2,3")
+
+    it "copies before writing once a function body returns its tail push":
+        expect(pr_fn_tail_line()).to_equal("saved=1,2,3,4 g=99,2,3,4")
+
+    it "copies before writing once an expression block yields its tail push":
+        expect(pr_expr_tail_line()).to_equal("r=1,2,3,0,4 b=55,2,3,0,4,6")
+
+    it "keeps a callee's push on a by-value parameter out of the caller":
+        expect(pr_callee_line()).to_equal("base=1")
+
+    it "keeps loop-body and statement-if tail pushes apart from a snapshot":
+        expect(pr_loop_tail_line()).to_equal("snap=0,2,4 out=0,2,4,7")
+
+    it "grows a mut parameter shared with a same-named callee parameter":
+        expect(pr_same_name_mut_line()).to_equal("ys=0,0,1,1,2,2")
+
+    it "keeps statement-level match arm tail pushes apart from a snapshot":
+        expect(pr_match_tail_line()).to_equal("snap=0,-1,2,-3 xs=0,-1,2,-3,9")
+
+    it "keeps if-val branch tail pushes apart from a snapshot":
+        expect(pr_ifval_tail_line()).to_equal("snap=0,-1,2,-3 xs=0,-1,2,-3,9")
+
+    it "keeps the source of a struct field unchanged when the field is pushed":
+        expect(pr_field_line()).to_equal("e=1,2 box=1,2,3")
