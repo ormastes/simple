@@ -617,3 +617,36 @@ functions move, and groups keep the sorted order, never Dict insertion order. Tr
 attribute; a tiny startup fn is inlined away in the seed ELF. The deployed seed
 never runs this lane, so the ELF check is pending a self-hosted binary:
 `doc/08_tracking/bug/native_cli_ignores_layout_phase_2026-12-11.md`.
+
+## Worker pools default to a 6 GiB whole-tree budget (2026-12-16)
+
+Owner rule: coordinator plus every worker fits 6 GiB. `shard_pool_live_tree_worker_budget_kib_v1`
+(`src/app/cli/shard_mem_clamp.spl`) now defaults the tree budget to 6 GiB (less on a smaller host or
+cgroup `memory.max`) when neither `SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB` nor
+`SIMPLE_PROCESS_TREE_RSS_CAP_KIB` is set; before, "undeclared" meant no tree bound at all. Every
+`run_ledger_shards` pool (hir-shard, mir-shard, file-worker; `--entry-closure` and positional entry)
+admits against it per spawn, re-reads it each 1 s probe against the coordinator's current peak, and
+always keeps one worker (serial floor, never a refusal). The parse fan-out, which spawns outside the
+pool, is bounded the same way. A larger tree is an explicit `SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB`.
+
+Traps:
+- A worker's price is its SUBTREE. A file worker is a ~300 MB `run native_build_worker.spl` wrapper
+  whose batch child holds the 2-3 GB; the wrapper's own `VmHWM` priced a worker at a tenth of its cost
+  (probe: 1588 kB before, 318092 kB after, for a wrapper around a 300 MB child).
+  `native_build_live_children_peak_kib_v1` walks `/proc/<pid>/task/<pid>/children`.
+- HIR owners carry no pid in the pool (occupancy markers); they are measured as the coordinator's own
+  children.
+- Start-time counts (`shard_threads_mem_cap`, the file pool's price scaling) are NOT fed the default:
+  their static 2-9 GB prices would refuse or serialise every build. `[file-worker] workers=4` still
+  prints; read `peak_live_workers=<n>/<window>` and the `[<label>] tree budget:` line instead.
+- Until a producer has a recorded peak the pool prices a worker at 2x static, so a first build on a
+  fresh cache runs one file worker at a time.
+- Nested pools resolve the budget in their own process (own peak subtracted, not the tree's). Exporting
+  a per-child share needs an env key the HIR worker profile allowlists; not done.
+- Bug: `doc/08_tracking/bug/db/native_build_tree_rss_no_default_budget_2026-12-16.sdn`. Spec:
+  `test/01_unit/app/cli/shard_tree_default_budget_spec.spl`.
+- Measured on the Rust seed running the driver from source (sha256 8fa24ec3f70f7103, MemoryMax=16G,
+  `--threads=4`): `--entry-closure` 16.26 GB and OOM-killed before, 9.11 GB with one worker subtree
+  after; positional entry 16.02 GB and OOM-killed before, 9.03 GB after. The seed lane cannot reach
+  6 GiB: an interpreted coordinator is 3.1 GB and a worker 2.9 GB before its batch child. Stage 2 not
+  measured (needs a rebuild).
