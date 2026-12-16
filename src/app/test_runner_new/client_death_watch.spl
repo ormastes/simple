@@ -11,19 +11,21 @@
 # direct spawn. The runner takes (and removes) it before spawning the spec and
 # starts a small POSIX-sh watchdog. While the client lives the watchdog sleeps;
 # when the runner finishes it exits (and the runtime's spawn arm also sends it
-# SIGTERM when the runner dies). When the client is gone first, it SIGKILLs
-# every child group of the runner - the spec group, exactly what the runner's
-# own timeout kills - and then TERMs the runner. No locks: the only shared
-# state is an environment value read once by the child.
+# SIGTERM when the runner dies). When the client is gone first, it recursively
+# walks the runner's descendant tree in post-order and SIGKILLs each descendant
+# process group (handling both direct spec groups and nested runner subtrees in
+# directory mode) before TERMing the runner. No locks: the only shared state is
+# an environment value read once by the child.
 #
-# `kill -KILL "-$k"`, never `kill -KILL -- "-$k"`: dash (Debian/Ubuntu /bin/sh)
+# `kill -KILL "-$ch"`, never `kill -KILL -- "-$ch"`: dash (Debian/Ubuntu /bin/sh)
 # rejects `--` ("Illegal number: -"), which silently degraded the group kill to
 # the spec process alone and left its shell() grandchildren running.
 # Windows has no `sh`/`kill -pgid`; the watch is not armed there.
 # Bug: doc/08_tracking/bug/db/test_runner_external_kill_orphans_child_runner_group_2026-12-15.sdn
+# Bug: doc/08_tracking/bug/db/test_runner_directory_mode_nested_runner_kill_orphans_spec_group_2026-12-16.sdn
 use std.io_runtime.{env_set, env_remove_process, getpid, host_os}
 use app.io.mod.{env_get}
-use app.io.process_ops.{process_spawn_async}
+use app.io.process_ops.{process_spawn_async, process_kill}
 
 pub val TEST_CLIENT_PID_ENV = "SIMPLE_TEST_CLIENT_PID"
 
@@ -34,12 +36,28 @@ fn _watch_script() -> text:
         "  kill -0 \"$r\" || exit 0\n" +
         "  sleep 1\n" +
         "done\n" +
-        "for k in $(pgrep -P \"$r\"); do\n" +
-        "  [ \"$k\" = \"$$\" ] && continue\n" +
-        "  kill -KILL \"-$k\" || kill -KILL \"$k\"\n" +
+        "q=\"$r\"\n" +
+        "all=\"\"\n" +
+        "while [ -n \"$q\" ]; do\n" +
+        "  nq=\"\"\n" +
+        "  for p in $q; do\n" +
+        "    [ \"$p\" = \"$$\" ] && continue\n" +
+        "    for ch in $(pgrep -P \"$p\"); do\n" +
+        "      [ \"$ch\" = \"$$\" ] && continue\n" +
+        "      nq=\"$nq $ch\"\n" +
+        "      all=\"$ch $all\"\n" +
+        "    done\n" +
+        "  done\n" +
+        "  q=\"$nq\"\n" +
+        "done\n" +
+        "for p in $all; do\n" +
+        "  kill -KILL \"-$p\" || kill -KILL \"$p\"\n" +
         "done\n" +
         "kill -TERM \"$r\"\n" +
         "exit 0\n"
+
+pub fn client_death_watch_script() -> text:
+    _watch_script()
 
 # Client side: publish this process as the owner of the runner about to be
 # spawned. Pair every call with client_death_watch_unpublish() right after the
@@ -63,3 +81,58 @@ pub fn client_death_watch_arm():
     if client_pid <= 1 or host_os() == "windows":
         return
     val _ = process_spawn_async("sh", ["-c", _watch_script(), "sh", "{client_pid}", "{getpid()}"])
+
+fn _self_watch_script() -> text:
+    "exec </dev/null >/dev/null 2>&1\n" +
+        "m=$1\n" +
+        "seen=\"\"\n" +
+        "while kill -0 \"$m\"; do\n" +
+        "  cur=\"\"\n" +
+        "  for ch in $(pgrep -P \"$m\"); do\n" +
+        "    [ \"$ch\" = \"$$\" ] && continue\n" +
+        "    cur=\"$cur $ch\"\n" +
+        "  done\n" +
+        "  if [ -n \"$cur\" ]; then\n" +
+        "    seen=\"$cur\"\n" +
+        "  fi\n" +
+        "  sleep 0.2 || sleep 1\n" +
+        "done\n" +
+        "q=\"\"\n" +
+        "all=\"\"\n" +
+        "for s in $seen; do\n" +
+        "  if kill -0 \"$s\"; then\n" +
+        "    q=\"$q $s\"\n" +
+        "    all=\"$s $all\"\n" +
+        "  fi\n" +
+        "done\n" +
+        "while [ -n \"$q\" ]; do\n" +
+        "  nq=\"\"\n" +
+        "  for p in $q; do\n" +
+        "    [ \"$p\" = \"$$\" ] && continue\n" +
+        "    for ch in $(pgrep -P \"$p\"); do\n" +
+        "      [ \"$ch\" = \"$$\" ] && continue\n" +
+        "      nq=\"$nq $ch\"\n" +
+        "      all=\"$ch $all\"\n" +
+        "    done\n" +
+        "  done\n" +
+        "  q=\"$nq\"\n" +
+        "done\n" +
+        "for p in $all; do\n" +
+        "  kill -KILL \"-$p\" || kill -KILL \"$p\"\n" +
+        "done\n" +
+        "exit 0\n"
+
+# Directory/main runner side: watch self PID `$m` and reap any active child
+# subtrees if the runner process itself is externally killed before finishing.
+# reason: OS watchdog child PID matches app.io.process_ops.process_spawn_async
+@allow(primitive_api)
+pub fn runner_self_death_watch_arm() -> i64:
+    if host_os() == "windows":
+        return 0
+    process_spawn_async("sh", ["-c", _self_watch_script(), "sh", "{getpid()}"])
+
+# reason: OS watchdog child PID matches app.io.process_ops.process_kill
+@allow(primitive_api)
+pub fn runner_self_death_watch_disarm(watch_pid: i64):
+    if watch_pid > 1:
+        val _ = process_kill(watch_pid)

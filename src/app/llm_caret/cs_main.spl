@@ -74,7 +74,7 @@ use app.llm_caret.cs_orchestrator_v1.{cs_orchestrator_remote_poll_v1, cs_orchest
     cs_orchestrator_pane_can_write_v1, cs_orchestrator_send_remote_input_v1,
     cs_orchestrator_resize_remote_v1}
 use app.llm_caret.workbench.mouse_router.{MOUSE_ENABLE_SEQ_V1, MOUSE_DISABLE_SEQ_V1,
-    CaretMouseEventV1, CaretUiActionV1, CaretLayoutSnapshotV1, CaretMouseRouterStateV1,
+    CaretMouseEventV1, CaretMouseKindV1, CaretMouseButtonV1, CaretUiActionV1, CaretLayoutSnapshotV1, CaretMouseRouterStateV1,
     caret_rect_v1, new_mouse_router_state_v1, split_mouse_prefix_len_v1,
     decode_sgr_mouse_bytes_v1, route_mouse_event_v1}
 use app.llm_caret.workbench.capability_checklist.{capability_rows, capability_lines,
@@ -93,6 +93,10 @@ use app.llm_caret.workbench.session_contract.{SessionId, new_session_id}
 use app.llm_caret.workbench.session_source.{select_live_session, live_selected,
     publish_pane_binding, live_pane_bindings, live_pane_generation, observe_agent_generation,
     publish_live_focus}
+use app.llm_caret.cs_launch_modal.{CsLaunchModalV1, CsLaunchModalStepV1, cs_launch_modal_new_v1, cs_launch_modal_click_v1,
+    cs_launch_modal_is_open_v1, cs_launch_modal_open_launcher_v1, cs_launch_modal_open_picker_v1,
+    cs_launch_modal_key_name_v1, cs_launch_modal_key_v1, cs_launch_modal_overlay_v1}
+use std.nogc_sync_mut.io.sysinfo_ops.{hostname_checked}
 use std.common.encoding.external_text.{bytes_to_text_checked}
 use std.nogc_sync_mut.cli.cli_util.{get_cli_args}
 use std.io_runtime.{env_get, time_now_unix_micros, time_now_monotonic_ms}
@@ -1229,12 +1233,6 @@ fn _cs_leader_apply_via(d: CsDashboard, route: KeyRoute,
     if route.action == LeaderAction.Help:
         val (next, outcome, _q) = exec_line(d, "/help")
         return _logged_outcome(next, outcome)
-    if route.action == LeaderAction.CreateAgent:
-        val (next, outcome, _q) = exec_line(d, "/new-session")
-        return _logged_outcome(next, outcome)
-    if route.action == LeaderAction.AgentNavigator:
-        val (next, outcome, _q) = exec_line(d, "/hosts")
-        return _logged_outcome(next, outcome)
     if route.action == LeaderAction.NextAttention:
         val (next, outcome, _q) = exec_line(d, "/crashed")
         return _logged_outcome(next, outcome)
@@ -1252,6 +1250,47 @@ fn _cs_leader_apply_via(d: CsDashboard, route: KeyRoute,
 
 fn _cs_leader_apply(d: CsDashboard, route: KeyRoute) -> CsDashboard:
     _cs_leader_apply_via(d, route, _cs_step)
+
+# The modal a leader route opens: "launcher" (Ctrl+G c), "picker" (Ctrl+G a),
+# or "" for every other route.
+fn _cs_modal_for_route(route: KeyRoute) -> text:
+    if route.kind != KeyRouteKind.Action:
+        return ""
+    if route.action == LeaderAction.CreateAgent:
+        return "launcher"
+    if route.action == LeaderAction.AgentNavigator:
+        return "picker"
+    ""
+
+# Opens a modal. The picker's hosts come from the `/hosts` outcome, which is
+# not logged: an absent controller just leaves the local host.
+fn _cs_modal_open(d: CsDashboard, modal: CsLaunchModalV1, which: text,
+        exec_line: fn(CsDashboard, text) -> (CsDashboard, text, bool)) -> CsLaunchModalV1:
+    if which == "launcher":
+        return cs_launch_modal_open_launcher_v1(modal)
+    if which == "picker":
+        val (_hd, reply, _hq) = exec_line(d, "/hosts")
+        return cs_launch_modal_open_picker_v1(modal, reply)
+    modal
+
+# Runs what a modal key or click asks for: its `/launch` lines through
+# `exec_line` (logged), and a host refresh. Returns the quit flag too.
+fn _cs_modal_run_step(d0: CsDashboard, ms: CsLaunchModalStepV1,
+        exec_line: fn(CsDashboard, text) -> (CsDashboard, text, bool)) -> (CsDashboard, CsLaunchModalV1, bool):
+    var d = d0
+    var quit = false
+    for launch_line in ms.lines:
+        val (next, outcome, q) = exec_line(d, launch_line)
+        d = _logged_outcome(next, outcome)
+        quit = quit or q
+    val modal = if ms.refresh_hosts: _cs_modal_open(d, ms.modal, "picker", exec_line) else: ms.modal
+    (d, modal, quit)
+
+fn _cs_new_modal() -> CsLaunchModalV1:
+    val host = match hostname_checked():
+        case Ok(h): h
+        case Err(_): ""
+    cs_launch_modal_new_v1(host, env_get("SIMPLE_CS_CONTAINER_IMAGE") ?? "")
 
 # Pane id of the selected agent, "" when none or unlaunched.
 fn _cs_selected_pane(d: CsDashboard) -> text:
@@ -1346,21 +1385,36 @@ fn _cs_split_sgr_mouse_bytes(raw: [u8], now_ms: i64) -> ([CaretMouseEventV1], [u
 # state, the focus afterwards, and any bytes after a focus toggle (text), to be
 # replayed against the new focus rather than dropped.
 fn _cs_terminal_keys(d0: CsDashboard, state0: LeaderState, focus0: KeyFocus,
-        keys: [[u8]], session: text) -> (CsDashboard, LeaderState, KeyFocus, text):
+        keys: [[u8]], session: text) -> CsTerminalStep:
     if cs_orchestrator_pane_visible_v1(session):
         if not cs_orchestrator_pane_can_write_v1(session):
-            return (d0, state0, KeyFocus.NativeView, "")
-        val (td, ts, tf, tr) = cs_terminal_keys_via(d0, state0, focus0, keys,
+            return CsTerminalStep(dashboard: d0, state: state0, focus: KeyFocus.NativeView, replay: "", open_modal: "")
+        val ts = _cs_terminal_keys_modal_via(d0, state0, focus0, keys,
             \_pane, b: _cs_send_remote_raw(session, b))
         if not cs_orchestrator_pane_can_write_v1(session):
-            return (_logged_outcome(td, "remote link lost: switched to read-only"), ts, KeyFocus.NativeView, "")
-        return (td, ts, tf, tr)
-    cs_terminal_keys_via(d0, state0, focus0, keys,
+            return CsTerminalStep(dashboard: _logged_outcome(ts.dashboard, "remote link lost: switched to read-only"),
+                state: ts.state, focus: KeyFocus.NativeView, replay: "", open_modal: ts.open_modal)
+        return ts
+    _cs_terminal_keys_modal_via(d0, state0, focus0, keys,
         \pane, b: _cs_send_raw(session, pane, b))
 
 # Same, with the pane send injected (production: `_cs_send_raw`).
 fn cs_terminal_keys_via(d0: CsDashboard, state0: LeaderState, focus0: KeyFocus,
         keys: [[u8]], send: fn(text, [u8]) -> bool) -> (CsDashboard, LeaderState, KeyFocus, text):
+    val ts = _cs_terminal_keys_modal_via(d0, state0, focus0, keys, send)
+    (ts.dashboard, ts.state, ts.focus, ts.replay)
+
+struct CsTerminalStep:
+    dashboard: CsDashboard
+    state: LeaderState
+    focus: KeyFocus
+    replay: text
+    open_modal: text
+
+# Ctrl+G c / Ctrl+G a on the terminal surface move focus to the dashboard and
+# ask the caller to open that modal; the keys after the chord replay into it.
+fn _cs_terminal_keys_modal_via(d0: CsDashboard, state0: LeaderState, focus0: KeyFocus,
+        keys: [[u8]], send: fn(text, [u8]) -> bool) -> CsTerminalStep:
     var d = d0
     var state = state0
     var focus = focus0
@@ -1375,8 +1429,9 @@ fn cs_terminal_keys_via(d0: CsDashboard, state0: LeaderState, focus0: KeyFocus,
         if step.status != "":
             d = _logged_outcome(d, step.status)
         if step.route.kind == KeyRouteKind.Action:
-            if step.route.action == LeaderAction.ToggleComposerTerminal:
-                focus = toggle_focus(focus)
+            val open = _cs_modal_for_route(step.route)
+            if step.route.action == LeaderAction.ToggleComposerTerminal or open != "":
+                focus = if open != "": KeyFocus.NativeView else: toggle_focus(focus)
                 d = _logged_outcome(d, _cs_focus_text(d, focus))
                 var rest: [u8] = []
                 while i < keys.len():
@@ -1384,10 +1439,11 @@ fn cs_terminal_keys_via(d0: CsDashboard, state0: LeaderState, focus0: KeyFocus,
                         rest.push(b)
                     i = i + 1
                 return match bytes_to_text_checked(rest):
-                    case Ok(t): (d, state, focus, t)
-                    case Err(_): (_logged_outcome(d, "dropped replay keys: not valid UTF-8"), state, focus, "")
+                    case Ok(t): CsTerminalStep(dashboard: d, state: state, focus: focus, replay: t, open_modal: open)
+                    case Err(_): CsTerminalStep(dashboard: _logged_outcome(d, "dropped replay keys: not valid UTF-8"),
+                        state: state, focus: focus, replay: "", open_modal: open)
             d = _cs_leader_apply(d, step.route)
-    (d, state, focus, "")
+    CsTerminalStep(dashboard: d, state: state, focus: focus, replay: "", open_modal: "")
 
 struct CsNativeStep:
     dashboard: CsDashboard
@@ -1396,6 +1452,7 @@ struct CsNativeStep:
     running: bool
     refreshed: bool
     replay: text
+    modal: CsLaunchModalV1
 
 fn _cs_native_replay_text(keys: [[u8]], start: i64) -> text:
     var rest: [u8] = []
@@ -1411,7 +1468,17 @@ fn _cs_native_replay_text(keys: [[u8]], start: i64) -> text:
 fn cs_native_keys_via(d0: CsDashboard, state0: LeaderState, focus0: KeyFocus,
         keys: [[u8]], orchestrator_visible: bool,
         exec_line: fn(CsDashboard, text) -> (CsDashboard, text, bool)) -> CsNativeStep:
+    cs_native_keys_modal_via(d0, cs_launch_modal_new_v1("", ""), state0, focus0, keys,
+        orchestrator_visible, exec_line)
+
+# NativeView keys with the launch modal threaded through. While the modal is
+# open it takes every key; Ctrl+G c / Ctrl+G a and a bare `/new-session` line
+# open it. Confirmed launch lines run through `exec_line` like typed lines.
+fn cs_native_keys_modal_via(d0: CsDashboard, modal0: CsLaunchModalV1, state0: LeaderState,
+        focus0: KeyFocus, keys: [[u8]], orchestrator_visible: bool,
+        exec_line: fn(CsDashboard, text) -> (CsDashboard, text, bool)) -> CsNativeStep:
     var d = d0
+    var modal = modal0
     var state = state0
     var focus = focus0
     var running = true
@@ -1428,10 +1495,24 @@ fn cs_native_keys_via(d0: CsDashboard, state0: LeaderState, focus0: KeyFocus,
     while i < expanded.len() and running:
         val k = expanded[i]
         i = i + 1
+        if cs_launch_modal_is_open_v1(modal):
+            val name = cs_launch_modal_key_name_v1(k)
+            if name != "":
+                val ms = cs_launch_modal_key_v1(modal, name)
+                refreshed = refreshed or ms.lines.len() > 0
+                val (md, mm, mquit) = _cs_modal_run_step(d, ms, exec_line)
+                d = md
+                modal = mm
+                if mquit:
+                    running = false
+            continue
         if k.len() == 5 and k[0] == 27 and k[1] == 91 and k[2] == 50 and k[3] == 49 and k[4] == 126:
             val fr = route_workbench_key(state, key_event("f10", k), KeyFocus.NativeView)
             state = fr.state
-            if fr.route.kind == KeyRouteKind.Action and fr.route.action == LeaderAction.ToggleComposerTerminal:
+            val f_open = _cs_modal_for_route(fr.route)
+            if f_open != "":
+                modal = _cs_modal_open(d, modal, f_open, exec_line)
+            elif fr.route.kind == KeyRouteKind.Action and fr.route.action == LeaderAction.ToggleComposerTerminal:
                 if orchestrator_visible:
                     d = _logged_outcome(d, "remote pane is read-only")
                 else:
@@ -1439,7 +1520,7 @@ fn cs_native_keys_via(d0: CsDashboard, state0: LeaderState, focus0: KeyFocus,
                     d = _logged_outcome(d, _cs_focus_text(d, focus))
                     return CsNativeStep(dashboard: d, state: state, focus: focus,
                         running: running, refreshed: refreshed,
-                        replay: _cs_native_replay_text(expanded, i))
+                        replay: _cs_native_replay_text(expanded, i), modal: modal)
             else:
                 d = _cs_leader_apply_via(d, fr.route, exec_line)
             continue
@@ -1458,6 +1539,10 @@ fn cs_native_keys_via(d0: CsDashboard, state0: LeaderState, focus0: KeyFocus,
                 val kr = route_workbench_key(state, _cs_char_key(ch), KeyFocus.NativeView)
                 state = kr.state
                 if kr.route.kind != KeyRouteKind.Widget:
+                    val k_open = _cs_modal_for_route(kr.route)
+                    if k_open != "":
+                        modal = _cs_modal_open(d, modal, k_open, exec_line)
+                        continue
                     if kr.route.kind == KeyRouteKind.Action and kr.route.action == LeaderAction.ToggleComposerTerminal:
                         if orchestrator_visible:
                             d = _logged_outcome(d, "remote pane is read-only")
@@ -1466,7 +1551,7 @@ fn cs_native_keys_via(d0: CsDashboard, state0: LeaderState, focus0: KeyFocus,
                         d = _logged_outcome(d, _cs_focus_text(d, focus))
                         return CsNativeStep(dashboard: d, state: state, focus: focus,
                             running: running, refreshed: refreshed,
-                            replay: _cs_native_replay_text(expanded, i))
+                            replay: _cs_native_replay_text(expanded, i), modal: modal)
                     d = _cs_leader_apply_via(d, kr.route, exec_line)
                     continue
                 if ch == "\x03" or ch == "\x04":
@@ -1474,7 +1559,9 @@ fn cs_native_keys_via(d0: CsDashboard, state0: LeaderState, focus0: KeyFocus,
                 elif ch == "\r" or ch == "\n":
                     val line = d.input
                     d = _with_input(d, "", d.log)
-                    if line.trim() != "":
+                    if line.trim() == "/new-session":
+                        modal = cs_launch_modal_open_launcher_v1(modal)
+                    elif line.trim() != "":
                         val (next, outcome, quit) = exec_line(d, line)
                         d = _logged_outcome(next, outcome)
                         refreshed = true
@@ -1487,12 +1574,12 @@ fn cs_native_keys_via(d0: CsDashboard, state0: LeaderState, focus0: KeyFocus,
                 elif ch >= " ":
                     d = _with_input(d, d.input + ch, d.log)
     CsNativeStep(dashboard: d, state: state, focus: focus, running: running,
-        refreshed: refreshed, replay: "")
+        refreshed: refreshed, replay: "", modal: modal)
 
-fn _cs_native_keys(d0: CsDashboard, state0: LeaderState, focus0: KeyFocus,
+fn _cs_native_keys(d0: CsDashboard, modal0: CsLaunchModalV1, state0: LeaderState, focus0: KeyFocus,
         keys: [[u8]], session: text) -> CsNativeStep:
     val read_only_remote = cs_orchestrator_pane_visible_v1(session) and not cs_orchestrator_pane_can_write_v1(session)
-    cs_native_keys_via(d0, state0, focus0, keys, read_only_remote, _cs_step)
+    cs_native_keys_modal_via(d0, modal0, state0, focus0, keys, read_only_remote, _cs_step)
 
 # Requires raw mode to be on already; always leaves it off and the alternate
 # screen closed, whichever way the loop ends.
@@ -1516,6 +1603,7 @@ fn cs_run_live(session: text) -> CaretLoopResult:
     var focus = KeyFocus.NativeView
     var carry: [u8] = []
     var replay = ""
+    var modal = _cs_new_modal()
     while running:
         if focus == KeyFocus.TerminalSurface and cs_orchestrator_pane_visible_v1(session) and not cs_orchestrator_pane_can_write_v1(session):
             focus = KeyFocus.NativeView
@@ -1566,8 +1654,12 @@ fn cs_run_live(session: text) -> CaretLoopResult:
             clock = _clock(clock_second)
             dirty = true
         if dirty or full:
-            val frame = cs_frame_rows(_cs_show_focus(cs_a2ui_status_dashboard(d), focus), cols, rows, clock, true,
+            # An open modal paints over the PLAIN frame (the overlay counts
+            # cells and cannot skip ANSI styling); closing it repaints styled.
+            val modal_open = cs_launch_modal_is_open_v1(modal)
+            val base = cs_frame_rows(_cs_show_focus(cs_a2ui_status_dashboard(d), focus), cols, rows, clock, not modal_open,
                 cs_orchestrator_pane_surface_v1(session) ?? [])
+            val frame = if modal_open: cs_launch_modal_overlay_v1(modal, base, cols, rows) else: base
             var cursor = 3 + text_cell_width(d.input)
             if cursor > cols:
                 cursor = cols
@@ -1586,15 +1678,17 @@ fn cs_run_live(session: text) -> CaretLoopResult:
                 # Idle: nothing completed the carried tail (e.g. a lone Esc).
                 val flushed = flush_carry(carry)
                 carry = []
-                if focus == KeyFocus.TerminalSurface:
-                    val (fd, fs, ff, fr) = _cs_terminal_keys(d, leader_state, focus, flushed, session)
-                    d = fd
-                    leader_state = fs
-                    focus = ff
-                    replay = fr
+                if focus == KeyFocus.TerminalSurface and not cs_launch_modal_is_open_v1(modal):
+                    val ft = _cs_terminal_keys(d, leader_state, focus, flushed, session)
+                    d = ft.dashboard
+                    leader_state = ft.state
+                    focus = ft.focus
+                    replay = ft.replay
+                    modal = _cs_modal_open(d, modal, ft.open_modal, _cs_step)
                 else:
-                    val nres = _cs_native_keys(d, leader_state, focus, flushed, session)
+                    val nres = _cs_native_keys(d, modal, leader_state, focus, flushed, session)
                     d = nres.dashboard
+                    modal = nres.modal
                     leader_state = nres.state
                     focus = nres.focus
                     running = nres.running
@@ -1614,7 +1708,20 @@ fn cs_run_live(session: text) -> CaretLoopResult:
         val (mouse_events, filtered_chunk) = _cs_split_sgr_mouse_bytes(chunk, time_now_monotonic_ms())
         val can_fwd_mouse = (focus == KeyFocus.TerminalSurface and
             (cs_orchestrator_pane_can_write_v1(session) or _cs_selected_pane(d) != ""))
-        for mev in mouse_events:
+        # An open modal owns the screen: a left press goes to its controls
+        # (same transition as the equivalent key); nothing reaches the pane.
+        val modal_had_mouse = cs_launch_modal_is_open_v1(modal)
+        if modal_had_mouse:
+            for mev in mouse_events:
+                if mev.kind == CaretMouseKindV1.Press and mev.button == CaretMouseButtonV1.Left and cs_launch_modal_is_open_v1(modal):
+                    val ms = cs_launch_modal_click_v1(modal, cols, rows, mev.col, mev.row)
+                    val (md, mm, mquit) = _cs_modal_run_step(d, ms, _cs_step)
+                    d = md
+                    modal = mm
+                    if mquit:
+                        running = false
+        val live_mouse: [CaretMouseEventV1] = if modal_had_mouse: [] else: mouse_events
+        for mev in live_mouse:
             val mout = route_mouse_event_v1(mouse_state, mouse_layout, mev, can_fwd_mouse, can_fwd_mouse)
             mouse_state = mout.state
             if mout.forward_seq != "" and not mout.consumed_locally:
@@ -1625,6 +1732,7 @@ fn cs_run_live(session: text) -> CaretLoopResult:
                     if mpane != "":
                         val _lm = pane_send_raw(session, mpane, mout.forward_seq)
             else:
+                # TODO: [llm-caret][P2] Bind or delete: no layout in src emits an OpenNewSession / OpenHostPicker control (cs live layout has no topbar:new_session / host button), so these two mouse arms are unreachable; Ctrl+G c / Ctrl+G a / /new-session are the only openers
                 match mout.action:
                     case CaretUiActionV1.FocusTerminalPane:
                         if not (cs_orchestrator_pane_visible_v1(session) and not cs_orchestrator_pane_can_write_v1(session)):
@@ -1637,11 +1745,9 @@ fn cs_run_live(session: text) -> CaretLoopResult:
                         val (md, m_out, _mq) = _cs_step(d, "/max")
                         d = _logged_outcome(md, m_out)
                     case CaretUiActionV1.OpenNewSession:
-                        val (nd, n_out, _nq) = _cs_step(d, "/new-session")
-                        d = _logged_outcome(nd, n_out)
+                        modal = _cs_modal_open(d, modal, "launcher", _cs_step)
                     case CaretUiActionV1.OpenHostPicker:
-                        val (hd, h_out, _hq) = _cs_step(d, "/hosts")
-                        d = _logged_outcome(hd, h_out)
+                        modal = _cs_modal_open(d, modal, "picker", _cs_step)
                     case _: pass
         if filtered_chunk.len() == 0:
             continue
@@ -1649,17 +1755,19 @@ fn cs_run_live(session: text) -> CaretLoopResult:
         # ESC sequences and trailing UTF-8 / ESC prefixes never drop or corrupt input.
         val (keys, rest) = split_complete_keys(carry, filtered_chunk)
         carry = rest
-        if focus == KeyFocus.TerminalSurface:
-            val (td, ts, tf, tr) = _cs_terminal_keys(d, leader_state, focus, keys, session)
-            d = td
-            leader_state = ts
-            focus = tf
-            replay = tr
-            if tf != KeyFocus.TerminalSurface:
+        if focus == KeyFocus.TerminalSurface and not cs_launch_modal_is_open_v1(modal):
+            val tstep = _cs_terminal_keys(d, leader_state, focus, keys, session)
+            d = tstep.dashboard
+            leader_state = tstep.state
+            focus = tstep.focus
+            replay = tstep.replay
+            modal = _cs_modal_open(d, modal, tstep.open_modal, _cs_step)
+            if focus != KeyFocus.TerminalSurface:
                 carry = []
         else:
-            val nres = _cs_native_keys(d, leader_state, focus, keys, session)
+            val nres = _cs_native_keys(d, modal, leader_state, focus, keys, session)
             d = nres.dashboard
+            modal = nres.modal
             leader_state = nres.state
             focus = nres.focus
             running = nres.running
@@ -2079,4 +2187,4 @@ fn main() -> i64:
         return 0
     1
 
-export cs_terminal_keys_via, cs_native_keys_via, CsNativeStep, cs_wants_help, cs_cli_help_text, cs_live_input_supported, cs_run, cs_run_live, cs_run_control_server, cs_live_paint, cs_show_focus, cs_session_from_args, cs_effective_size, cs_plain_io, CS_DEFAULT_SESSION, CsGuiFrame, cs_render_gui_html, cs_render_gui_frame, cs_resolve_ui_mode, cs_render_gui_a2ui_html, cs_handle_gui_a2ui_event, cs_a2ui_step, cs_a2ui_tick, cs_a2ui_status_dashboard, cs_a2ui_live_badge, cs_a2ui_reset_store, cs_sub_reset_store, cs_sub_store_snapshot, cs_login_agent_snapshot, cs_auth_a2ui_host_snapshot, cs_sub_step
+export cs_terminal_keys_via, cs_native_keys_via, cs_native_keys_modal_via, CsNativeStep, cs_wants_help, cs_cli_help_text, cs_live_input_supported, cs_run, cs_run_live, cs_run_control_server, cs_live_paint, cs_show_focus, cs_session_from_args, cs_effective_size, cs_plain_io, CS_DEFAULT_SESSION, CsGuiFrame, cs_render_gui_html, cs_render_gui_frame, cs_resolve_ui_mode, cs_render_gui_a2ui_html, cs_handle_gui_a2ui_event, cs_a2ui_step, cs_a2ui_tick, cs_a2ui_status_dashboard, cs_a2ui_live_badge, cs_a2ui_reset_store, cs_sub_reset_store, cs_sub_store_snapshot, cs_login_agent_snapshot, cs_auth_a2ui_host_snapshot, cs_sub_step

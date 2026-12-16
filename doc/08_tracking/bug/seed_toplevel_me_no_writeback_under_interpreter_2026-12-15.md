@@ -4,7 +4,7 @@
 - **Found:** 2026-12-15 while fixing `backend_interp_free_me_fn_self_not_copied_back_2026-12-14`
 - **Component:** `src/compiler_rust/compiler/src/interpreter_call/core/function_exec.rs`,
   `src/compiler_rust/compiler/src/hir/lower/module_lowering/function.rs`
-- **Status:** fixed in source on `work/seed-toplevel-me-20261215`; inert until the seed is redeployed
+- **Status:** CLOSED (fixed; verified on deployed canonical seed `380c1296513` — `seed_interpreter_free_me_receiver_writeback_spec` 8/8, `jit_free_me_receiver_writeback_spec` 3/3, `interpreter_free_me_receiver_copyback_direct_spec` 3/3)
 
 ## Reproduction
 

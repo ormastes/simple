@@ -18,7 +18,7 @@ use compiler.backend.llvm_capability.{find_archive_portable, find_nm_portable, f
 use compiler.backend.backend.backend_types.{CodegenTarget, OptimizationLevel}
 use compiler.backend.runtime_compiler.{compile_runtime_objects, cleanup_runtime_objects, find_c_compiler, hosted_c_compiler_plan, _get_temp_dir, _obj_ext, _is_windows, _is_mingw, _is_msvc_cc}
 use compiler.backend.linker.linker_wrapper.{link_to_native, NativeLinkConfig, hosted_native_link_arch_supported, hosted_native_link_unsupported_arch_error}
-use compiler.backend.stage4_symbol_closure.{stage4_compiler_backfill_archive_file, stage4_compiler_backfill_object_format, stage4_derive_compiler_backfill_manifest, stage4_compiler_backfill_localization_symbols, stage4_validate_compiler_backfill_symbol_envelope, stage4_compiler_backfill_symbol_table_fingerprint, stage4_validate_compiler_backfill_provider_disjoint, stage4_projection_localization_symbols, stage4_validate_projection_symbol_contract, stage4_runtime_native_archive_file, stage4_runtime_native_object_format, stage4_runtime_native_localization_symbols, stage4_validate_runtime_native_core_symbol_contract, stage4_runtime_legacy_compat_archive_file, stage4_runtime_legacy_compat_object_format, stage4_runtime_legacy_compat_exports, stage4_provider_symbol, stage4_runtime_legacy_compat_localization_symbols, stage4_validate_runtime_legacy_compat_symbol_contract, stage4_contracts_provider_archive_file, stage4_contracts_provider_object_format, stage4_validate_contracts_provider_symbol_contract, stage4_process_provider_archive_file, stage4_process_provider_object_format, stage4_validate_process_provider_symbol_contract, stage4_dynload_provider_archive_file, stage4_dynload_provider_object_format, stage4_font_provider_archive_file, stage4_font_provider_object_format, stage4_memtrack_provider_archive_file, stage4_memtrack_provider_object_format, stage4_time_provider_archive_file, stage4_time_provider_object_format, stage4_fork_provider_archive_file, stage4_fork_provider_object_format, stage4_windows_c_object_uses_msvc_abi, stage4_runtime_provider_object_matches, stage4_forbidden_archive_sections, stage4_requested_from_nm_output, stage4_resolve_requested_archive_owners, stage4_link_profile_fingerprint_input, stage4_validate_candidate_archive_inputs_for_platform, stage4_validate_dynload_provider_symbol_contract, stage4_validate_sqlite_demand_symbol_contract, stage4_validate_font_provider_symbol_contract, stage4_validate_memtrack_provider_symbol_contract, stage4_validate_time_provider_symbol_contract, stage4_validate_fork_provider_symbol_contract}
+use compiler.backend.stage4_symbol_closure.{stage4_compiler_backfill_archive_file, stage4_compiler_backfill_object_format, stage4_compiler_backfill_needs_merge, stage4_derive_compiler_backfill_manifest, stage4_compiler_backfill_localization_symbols, stage4_validate_compiler_backfill_symbol_envelope, stage4_compiler_backfill_symbol_table_fingerprint, stage4_validate_compiler_backfill_provider_disjoint, stage4_projection_localization_symbols, stage4_validate_projection_symbol_contract, stage4_runtime_native_archive_file, stage4_runtime_native_object_format, stage4_runtime_native_localization_symbols, stage4_validate_runtime_native_core_symbol_contract, stage4_runtime_legacy_compat_archive_file, stage4_runtime_legacy_compat_object_format, stage4_runtime_legacy_compat_exports, stage4_provider_symbol, stage4_runtime_legacy_compat_localization_symbols, stage4_validate_runtime_legacy_compat_symbol_contract, stage4_contracts_provider_archive_file, stage4_contracts_provider_object_format, stage4_validate_contracts_provider_symbol_contract, stage4_process_provider_archive_file, stage4_process_provider_object_format, stage4_validate_process_provider_symbol_contract, stage4_dynload_provider_archive_file, stage4_dynload_provider_object_format, stage4_font_provider_archive_file, stage4_font_provider_object_format, stage4_memtrack_provider_archive_file, stage4_memtrack_provider_object_format, stage4_time_provider_archive_file, stage4_time_provider_object_format, stage4_fork_provider_archive_file, stage4_fork_provider_object_format, stage4_windows_c_object_uses_msvc_abi, stage4_runtime_provider_object_matches, stage4_forbidden_archive_sections, stage4_requested_from_nm_output, stage4_resolve_requested_archive_owners, stage4_link_profile_fingerprint_input, stage4_validate_candidate_archive_inputs_for_platform, stage4_validate_dynload_provider_symbol_contract, stage4_validate_sqlite_demand_symbol_contract, stage4_validate_font_provider_symbol_contract, stage4_validate_memtrack_provider_symbol_contract, stage4_validate_time_provider_symbol_contract, stage4_validate_fork_provider_symbol_contract}
 use std.nogc_async_mut.io.env_ops.{host_arch, host_os}
 use std.common.crypto.sha256.{sha256_u8_hex}
 use compiler.common.assurance.policy.{strictness_for_profile_name}
@@ -50,6 +50,36 @@ fn llvm_stage4_compiler_backfill_failure(stage_dir: text, output_path: text, mes
     if not llvm_stage4_cleanup_compiler_backfill_capsule(stage_dir, output_path, true):
         return Err(message + "; compiler backfill cleanup also failed")
     Err(message)
+
+fn llvm_stage4_windows_backfill_capsule(nm: text, section_reader: text, raw_archive: text, raw_nm_out: text, manifest: [text], object_format: text, stage_dir: text, capsule_path: text) -> Result<text, text>:
+    # Windows/COFF: lld has no -r, so there is no merge or localize. The Rust producer (src/compiler_rust/compiler_backfill) must already export only the manifest.
+    val producer_hint = "Rust producer (compiler_backfill) must emit a manifest-only archive"
+    val extras = match stage4_compiler_backfill_localization_symbols(raw_nm_out, object_format, manifest):
+        case Ok(symbols): symbols
+        case Err(err): return llvm_stage4_compiler_backfill_failure(stage_dir, capsule_path, "Stage4 Windows compiler backfill archive invalid (" + producer_hint + "): " + err)
+    if extras.len() != 0:
+        var shown: [text] = []
+        for extra in extras:
+            if shown.len() < 10:
+                shown = shown.push(extra)
+        return llvm_stage4_compiler_backfill_failure(stage_dir, capsule_path, "Stage4 Windows compiler backfill archive exports " + extras.len().to_text() + " non-manifest global(s), first " + shown.len().to_text() + ": " + shown.join(", ") + " (" + producer_hint + ")")
+    match stage4_validate_compiler_backfill_symbol_envelope(raw_nm_out, object_format):
+        case Err(err): return llvm_stage4_compiler_backfill_failure(stage_dir, capsule_path, "Stage4 Windows compiler backfill envelope invalid (" + producer_hint + "): " + err)
+        case Ok(()): ()
+    if not file_copy(raw_archive, capsule_path):
+        return llvm_stage4_compiler_backfill_failure(stage_dir, capsule_path, "Stage4 Windows compiler backfill archive copy failed")
+    val (copy_nm_out, copy_nm_err, copy_nm_code) = process_run(nm, ["-g", "-p", capsule_path])
+    if copy_nm_code != 0:
+        return llvm_stage4_compiler_backfill_failure(stage_dir, capsule_path, "Stage4 Windows compiler backfill copy symbol scan failed: " + copy_nm_err.trim())
+    if copy_nm_out != raw_nm_out:
+        return llvm_stage4_compiler_backfill_failure(stage_dir, capsule_path, "Stage4 Windows compiler backfill copy changed the symbol table")
+    val (section_out, section_err, section_code) = process_run(section_reader, ["-h", capsule_path])
+    if section_code != 0 or section_out.trim() == "":
+        return llvm_stage4_compiler_backfill_failure(stage_dir, capsule_path, "Stage4 Windows compiler backfill section scan failed: " + section_err.trim())
+    val forbidden_sections = stage4_forbidden_archive_sections(section_out)
+    if forbidden_sections.len() != 0:
+        return llvm_stage4_compiler_backfill_failure(stage_dir, capsule_path, "Stage4 Windows compiler backfill retains constructor/destructor sections: " + forbidden_sections.join(", ") + " (" + producer_hint + ")")
+    Ok(capsule_path)
 
 fn llvm_stage4_build_compiler_backfill_capsule(runtime_path: text, target_os_name: text, hosted_cc: text, pid: i64, output_path: text) -> Result<text, text>:
     if runtime_path.trim() == "":
@@ -85,7 +115,10 @@ fn llvm_stage4_build_compiler_backfill_capsule(runtime_path: text, target_os_nam
         return Err("Stage4 compiler backfill source symbol scan failed: " + raw_nm_err.trim())
     val manifest = match stage4_derive_compiler_backfill_manifest(raw_nm_out, object_format):
         case Ok(symbols): symbols
-        case Err(err): return Err(err)
+        case Err(err):
+            if object_format == "coff-mingw":
+                return Err("Stage4 Windows compiler backfill manifest derivation failed (Rust producer (compiler_backfill) must emit a manifest-only archive): " + err)
+            return Err(err)
 
     val stage_dir = "{_get_temp_dir()}/simple_stage4_compiler_backfill_{pid}_{output_path.hash()}"
     val closure_object = stage_dir + "/compiler_backfill_closure.o"
@@ -99,6 +132,9 @@ fn llvm_stage4_build_compiler_backfill_capsule(runtime_path: text, target_os_nam
         return Err("Stage4 compiler backfill stale transaction cleanup failed: '" + stage_dir + "'")
     if not dir_create_all(stage_dir):
         return llvm_stage4_compiler_backfill_failure(stage_dir, capsule_path, "Stage4 compiler backfill staging directory creation failed")
+
+    if not stage4_compiler_backfill_needs_merge(object_format):
+        return llvm_stage4_windows_backfill_capsule(nm, section_reader, raw_archive, raw_nm_out, manifest, object_format, stage_dir, capsule_path)
 
     var closure_input_archive = raw_archive
     if target_os_name == "macos":

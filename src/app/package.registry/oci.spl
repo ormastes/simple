@@ -4,8 +4,12 @@
 use app.package.registry.types (PublishResult)
 use app.package.registry.auth (get_token)
 
-use app.io.mod (process_run, process_output, file_exists, env_get)
+use std.io_runtime.{process_run, file_exists}
 use std.log.{error}
+
+fn _process_stdout(cmd: text, args: [text]) -> text:
+    val (out, _, _) = process_run(cmd, args)
+    out
 
 # Check if oras CLI is available
 @allow(primitive_api) # reason: tool availability predicate
@@ -57,32 +61,41 @@ pub fn push(spk_path: text, oci_ref: text) -> PublishResult:
         return PublishResult(success: false, message: "push failed", oci_ref: oci_ref, checksum: "")
 
     # Get the digest
-    val digest = process_output("oras", ["manifest", "fetch", oci_ref, "--descriptor"])
+    val digest = _process_stdout("oras", ["manifest", "fetch", oci_ref, "--descriptor"])
 
     PublishResult(success: true, message: "published", oci_ref: oci_ref, checksum: "")
 
 # Pull a package from GHCR to a local directory
-@allow(primitive_api) # reason: boolean pull status
-pub fn pull(oci_ref: text, output_dir: text) -> bool:
+pub fn pull(oci_ref: text, output_dir: text) -> Result<(), text>:
+    val trimmed_ref = oci_ref.trim()
+    if trimmed_ref == "":
+        return Err("OCI reference cannot be empty")
+    val trimmed_out = output_dir.trim()
+    if trimmed_out == "":
+        return Err("output directory cannot be empty")
     if not oras_available():
         print_oras_install_help()
-        return false
+        return Err("oras CLI is not available")
 
     val token = get_token()
 
     # Build args - auth optional for public packages
-    var args = ["pull", oci_ref, "-o", output_dir]
+    var args = ["pull", trimmed_ref, "-o", trimmed_out]
 
     if token != "":
         # Login first if we have a token
-        process_run("oras", [
+        val (_, login_err, login_code) = process_run("oras", [
             "login", "ghcr.io",
             "--username", "simple-lang",
             "--password", token
         ])
+        if login_code != 0:
+            return Err("oras login failed (exit {login_code}): {login_err.trim()}")
 
-    val (_, _, exit_code) = process_run("oras", args)
-    exit_code == 0
+    val (_, stderr_out, exit_code) = process_run("oras", args)
+    if exit_code == 0:
+        return Ok(())
+    Err("oras pull failed for {oci_ref} (exit {exit_code}): {stderr_out.trim()}")
 
 # Check if a specific version exists in GHCR
 @allow(primitive_api) # reason: registry existence predicate

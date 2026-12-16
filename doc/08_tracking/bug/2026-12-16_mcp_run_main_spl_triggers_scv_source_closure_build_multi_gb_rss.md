@@ -1,5 +1,7 @@
 # `run src/app/mcp/main.spl` triggers a 915-file SCV source_closure build at startup (P2 perf)
 
+**Status:** OPEN (P2)
+
 Measured 2026-12-16 (Windows, bin/release/x86_64-pc-windows-msvc/simple.exe, SIMPLE_EXECUTION_MODE=interpreter):
 `simple.exe run src/app/mcp/main.spl < /dev/null` prints `[build] phase=source_closure ...` and compiles the compiler
 and stdlib closure (done=915/915 after ~28.5 s, task_done 1 of 6 at that point). It was still working when a 90 s

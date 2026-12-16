@@ -19,7 +19,8 @@ use compiler.driver.driver_build.unit_action_key_v1.{
     UnitOffloadReceiptV1, unit_offload_receipt_empty_v1,
     unit_offload_receipt_to_sdn_v1, unit_offload_receipt_parse_sdn_v1,
     unit_prebuilt_archive_name_v1, unit_parse_carbon_packs_sdn_v1, unit_find_pack_for_path_v1,
-    unit_parse_prebuilt_sidecar_v1, unit_pre_dispatch_classify_v1, _sdn_parse_nonneg_i64_v1}
+    unit_parse_prebuilt_sidecar_v1, unit_pre_dispatch_classify_v1, _sdn_parse_nonneg_i64_v1,
+    unit_inventory_closure_keep_v1, unit_inventory_closure_filter_applies_v1}
 
 describe "UnitActionKeyV1 canonical identity":
     it "normalizes path separators and sorts dependencies deterministically":
@@ -284,3 +285,51 @@ describe "UnitActionKeyV1 SDN integer fields":
         expect(_sdn_parse_nonneg_i64_v1("0000000000000000000000000").unwrap()).to_equal(0)
         expect(_sdn_parse_nonneg_i64_v1("+5").is_err()).to_equal(true)
         expect(_sdn_parse_nonneg_i64_v1("9223372036854775806").unwrap()).to_equal(9223372036854775806)
+
+# An --entry-closure build inventories the closure, not the whole SCV scope:
+# the 2026-12-16 coordinator read, hashed and line-split all 52,641 scope
+# sources (7.5 GB RSS) to build a 108-file closure
+# (native_build_inventory_whole_scope_under_entry_closure_2026-12-16).
+describe "unit_inventory_closure_keep_v1":
+    it "keeps only the scope paths the closure selected, in scope order":
+        val scope = ["src/lib/a.spl", "src/lib/b.spl", "test/x_spec.spl", "src/app/main.spl"]
+        val keep = unit_inventory_closure_keep_v1(scope, ["src/app/main.spl", "src/lib/b.spl"])
+        expect(keep.len()).to_equal(4)
+        expect(keep[0]).to_equal(false)
+        expect(keep[1]).to_equal(true)
+        expect(keep[2]).to_equal(false)
+        expect(keep[3]).to_equal(true)
+
+    it "matches closure identities across path separator spellings":
+        val keep = unit_inventory_closure_keep_v1(["src/lib/a.spl", "src/lib/b.spl"], ["src\\lib\\a.spl"])
+        expect(keep[0]).to_equal(true)
+        expect(keep[1]).to_equal(false)
+
+    it "keeps the whole scope when no closure was published":
+        val keep = unit_inventory_closure_keep_v1(["src/lib/a.spl", "src/lib/b.spl"], [])
+        expect(keep[0]).to_equal(true)
+        expect(keep[1]).to_equal(true)
+
+    it "keeps the whole scope when the closure names none of its paths":
+        # A closure in another identity space must not empty the inventory.
+        val keep = unit_inventory_closure_keep_v1(["src/lib/a.spl", "src/lib/b.spl"], ["/abs/src/lib/a.spl"])
+        expect(keep[0]).to_equal(true)
+        expect(keep[1]).to_equal(true)
+
+# A positional `native-build <entry>.spl --source ...` build publishes the same
+# parse closure as --entry-closure, and compiles only that closure; its
+# inventory still covered the whole scope (52,766 units dispatched, 7.3 GB
+# coordinator RSS, for 108 compiled files, Stage 2 562c866f 2026-12-16).
+describe "unit_inventory_closure_filter_applies_v1":
+    it "filters a positional-entry inventory once a closure request is published":
+        expect(unit_inventory_closure_filter_applies_v1("entry-positional", "/q/closure.request")).to_equal(true)
+
+    it "filters an --entry-closure inventory once a closure request is published":
+        expect(unit_inventory_closure_filter_applies_v1("entry-closure", "/q/closure.request")).to_equal(true)
+
+    it "keeps the whole scope when no closure request is published":
+        expect(unit_inventory_closure_filter_applies_v1("entry-positional", "")).to_equal(false)
+        expect(unit_inventory_closure_filter_applies_v1("entry-closure", "")).to_equal(false)
+
+    it "keeps the whole scope for an unknown closure mode":
+        expect(unit_inventory_closure_filter_applies_v1("", "/q/closure.request")).to_equal(false)
