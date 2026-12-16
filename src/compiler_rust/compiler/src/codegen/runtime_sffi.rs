@@ -1264,6 +1264,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_driver_submit_close", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_driver_submit_fsync", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_driver_submit_timeout", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_driver_submit_child_exit", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_driver_flush", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_driver_poll", &[I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_driver_poll_id", &[I64, I64], &[I64]),

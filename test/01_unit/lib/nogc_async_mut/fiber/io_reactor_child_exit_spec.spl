@@ -1,0 +1,74 @@
+"""
+## Purpose and audience
+Purpose: Verify that a fiber can park on a child process exit through the IO
+reactor (`fiber_io_submit_child_exit`) and is woken by the completion pump,
+and that a backend without the child-exit arm reports `op <= 0` so callers
+keep the poll fallback.
+Audience: build-runner and test-runner engineers.
+## Operator workflow
+Run this spec with the test runner and read the per-scenario verdict lines.
+## Compatibility and limitations
+Spawns one short-lived shell child (`exit 3`). On a runtime whose driver has
+no child-exit arm (Rust seed facade answers -ENOTSUP, an older native runtime
+answers 0 for the unbacked extern) the park scenario is reported as
+fallback-selected rather than failed.
+"""
+use std.nogc_async_mut.fiber.io_reactor.{fiber_io_new, fiber_io_close, fiber_io_submit_child_exit, fiber_io_ready, fiber_io_result, fiber_io_forget, fiber_io_pump}
+use std.common.task_runner.fiber_scheduler.{fiber_sched_new, fiber_sched_submit, fiber_sched_admit, fiber_sched_pick, fiber_sched_complete, fiber_sched_parked_count, fiber_sched_runnable_count, fiber_step_park}
+use std.nogc_sync_mut.io.process_ops.{process_spawn_async, process_wait}
+use std.sffi.platform.{platform_name_raw}
+
+fn _spawn_exit3() -> i64:
+    if platform_name_raw() == "windows":
+        return process_spawn_async("cmd.exe", ["/c", "exit 3"])
+    process_spawn_async("/bin/sh", ["-c", "exit 3"])
+
+describe "fiber io reactor child exit":
+    it "rejects a non-positive pid without touching in_flight":
+        var r = fiber_io_new(16)
+        expect(r.error).to_equal("")
+        val sub = fiber_io_submit_child_exit(r, 0)
+        expect(sub.op <= 0).to_equal(true)
+        expect(sub.reactor.in_flight).to_equal(0)
+        fiber_io_close(r)
+
+    it "parks a fiber on a child exit and wakes it from the completion pump":
+        val pid = _spawn_exit3()
+        expect(pid > 0).to_equal(true)
+        var r = fiber_io_new(16)
+        expect(r.error).to_equal("")
+        val sub = fiber_io_submit_child_exit(r, pid)
+        r = sub.reactor
+        if sub.op <= 0:
+            # Backend without the arm: the contract is "op <= 0 => poll fallback".
+            expect(r.in_flight).to_equal(0)
+            val code = process_wait(pid, 10000)
+            expect(code).to_equal(3)
+            fiber_io_close(r)
+        else:
+            expect(r.in_flight).to_equal(1)
+            var s = fiber_sched_new([0], 4)
+            s = fiber_sched_submit(s, 1)
+            s = fiber_sched_admit(s)
+            val pick = fiber_sched_pick(s, 0)
+            s = pick.sched
+            s = fiber_sched_complete(s, 0, pick.fiber, fiber_step_park(sub.op))
+            expect(fiber_sched_parked_count(s)).to_equal(1)
+            var woke = false
+            var rounds = 0
+            while not woke and rounds < 200:
+                val pumped = fiber_io_pump(r, s, 50)
+                r = pumped.reactor
+                s = pumped.sched
+                if fiber_io_ready(r, sub.op): woke = true
+                rounds = rounds + 1
+            expect(woke).to_equal(true)
+            expect(fiber_sched_parked_count(s)).to_equal(0)
+            expect(fiber_sched_runnable_count(s)).to_equal(1)
+            # The completion carries the exit code and left the child unreaped:
+            # the coordinator's process_wait is still the single reaper.
+            expect(fiber_io_result(r, sub.op)).to_equal(3)
+            expect(process_wait(pid, 10000)).to_equal(3)
+            r = fiber_io_forget(r, sub.op)
+            expect(fiber_io_ready(r, sub.op)).to_equal(false)
+            fiber_io_close(r)

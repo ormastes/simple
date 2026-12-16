@@ -45,6 +45,7 @@
 #define OP_CLOSE    9
 #define OP_FSYNC    10
 #define OP_TIMEOUT  11
+#define OP_CHILD_EXIT 12  /* RegisterWaitForSingleObject -> PostQueuedCompletionStatus */
 
 /* ================================================================
  * Per-Operation Structure
@@ -73,6 +74,10 @@ typedef struct iocp_op {
     int64_t     timeout_ms;     /* for timeout */
     int         completed;      /* 1 if synchronously completed */
     int64_t     result;         /* completion result */
+    HANDLE      process;        /* OP_CHILD_EXIT: our own SYNCHRONIZE|QUERY handle */
+    HANDLE      wait;           /* OP_CHILD_EXIT: RegisterWaitForSingleObject handle */
+    volatile LONG posted;       /* OP_CHILD_EXIT: 1 once the wait callback queued its packet */
+    int         cancelled;      /* OP_CHILD_EXIT: cancelled after posting; poll drops it silently */
 } iocp_op;
 
 /* ================================================================
@@ -185,8 +190,23 @@ static iocp_op* alloc_op(iocp_driver* id, int op_type) {
     return op;
 }
 
+/* OP_CHILD_EXIT teardown shared by poll, cancel and destroy. Blocking
+ * UnregisterWaitEx guarantees the wait callback is not mid-flight when the op
+ * memory is released; it is never called from the callback itself. */
+static void child_exit_release(iocp_op* op) {
+    if (op->wait) {
+        UnregisterWaitEx(op->wait, INVALID_HANDLE_VALUE);
+        op->wait = NULL;
+    }
+    if (op->process) {
+        CloseHandle(op->process);
+        op->process = NULL;
+    }
+}
+
 static void free_op(iocp_op* op) {
     if (!op) return;
+    child_exit_release(op);
     if (op->buf) free(op->buf);
     if (op->path) free(op->path);
     if (op->addr) free((void*)op->addr);
@@ -564,6 +584,51 @@ static int64_t iocp_submit_timeout(spl_driver* d, int64_t timeout_ms) {
 }
 
 /* ================================================================
+ * Child exit — RegisterWaitForSingleObject -> completion packet
+ * ================================================================
+ *
+ * The wait callback runs on a thread-pool thread and does exactly two
+ * things: flag `posted` and queue the op's OVERLAPPED on our IOCP. It never
+ * touches the op table or the process handle, so the IOCP queue is the only
+ * handoff and the owner thread (poll) does every decode. No lock is added:
+ * the table is single-owner as before.
+ */
+
+static VOID CALLBACK child_exit_wait_callback(PVOID param, BOOLEAN timed_out) {
+    (void)timed_out;
+    iocp_op* op = (iocp_op*)param;
+    HANDLE iocp = (HANDLE)op->overlapped.hEvent; /* stashed at submit */
+    InterlockedExchange(&op->posted, 1);
+    PostQueuedCompletionStatus(iocp, 0, 0, &op->overlapped);
+}
+
+static int64_t iocp_submit_child_exit(spl_driver* d, int64_t pid) {
+    iocp_driver* id = (iocp_driver*)d;
+    if (pid <= 0 || pid > 0xFFFFFFFFLL) return -EINVAL;
+
+    HANDLE process = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                                 FALSE, (DWORD)pid);
+    if (!process) return -ESRCH;
+
+    iocp_op* op = alloc_op(id, OP_CHILD_EXIT);
+    if (!op) { CloseHandle(process); return -ENOMEM; }
+    op->process = process;
+    /* hEvent is unused by PostQueuedCompletionStatus packets; it carries the
+     * IOCP to the callback without a second allocation. */
+    op->overlapped.hEvent = id->iocp;
+
+    HANDLE wait = NULL;
+    if (!RegisterWaitForSingleObject(&wait, process, child_exit_wait_callback, op,
+                                     INFINITE, WT_EXECUTEONLYONCE)) {
+        DWORD err = GetLastError();
+        discard_op(id, op);
+        return err == ERROR_NOT_ENOUGH_MEMORY ? -ENOMEM : -EIO;
+    }
+    op->wait = wait;
+    return op->op_id;
+}
+
+/* ================================================================
  * Flush — no-op for IOCP (ops submitted directly)
  * ================================================================ */
 
@@ -666,6 +731,27 @@ static int64_t iocp_poll(spl_driver* d, spl_completion* out, int64_t max,
             iocp_op* op = (iocp_op*)ovl;
             DWORD transferred = entries[i].dwNumberOfBytesTransferred;
 
+            if (op->op_type == OP_CHILD_EXIT) {
+                /* The packet was posted by our own wait callback; Internal
+                 * carries no NTSTATUS. A cancel that raced the callback left
+                 * the op in the table for us: drop it without a completion. */
+                if (op->cancelled) { discard_op(id, op); continue; }
+                DWORD code = 0;
+                int64_t child_result;
+                if (GetExitCodeProcess(op->process, &code)) {
+                    child_result = (int64_t)code;
+                } else {
+                    child_result = -EIO;
+                }
+                spl_completion sc = {
+                    .id = op->op_id, .result = child_result, .flags = 0,
+                    .data = NULL, .data_len = 0
+                };
+                out[count++] = sc;
+                discard_op(id, op);
+                continue;
+            }
+
             int64_t result;
             if (ovl->Internal == 0) {
                 /* Success */
@@ -747,6 +833,19 @@ static bool iocp_cancel(spl_driver* d, int64_t op_id) {
         }
     }
 
+    if (op->op_type == OP_CHILD_EXIT) {
+        /* Blocking unregister: afterwards the callback is either finished or
+         * never ran. If it already queued its packet, the op must outlive the
+         * packet — mark it and let poll() discard it; otherwise free now. */
+        child_exit_release(op);
+        if (InterlockedCompareExchange(&op->posted, 0, 0) != 0) {
+            op->cancelled = 1;
+            return true;
+        }
+        discard_op(id, op);
+        return true;
+    }
+
     /* Cancel I/O on the handle */
     if (op->op_type == OP_RECV || op->op_type == OP_SEND ||
         op->op_type == OP_ACCEPT || op->op_type == OP_CONNECT ||
@@ -810,6 +909,7 @@ static const spl_driver_vtable iocp_vtable = {
     .backend_type_fn   = iocp_backend_type_fn,
     .supports_sendfile = iocp_supports_sendfile,
     .supports_zero_copy = iocp_supports_zero_copy,
+    .submit_child_exit = iocp_submit_child_exit,
 };
 
 /* ================================================================

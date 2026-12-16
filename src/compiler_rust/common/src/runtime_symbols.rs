@@ -1361,6 +1361,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_driver_submit_close",
     "rt_driver_submit_fsync",
     "rt_driver_submit_timeout",
+    "rt_driver_submit_child_exit",
     "rt_driver_flush",
     "rt_driver_poll",
     "rt_driver_poll_id",
