@@ -253,7 +253,7 @@ so a stub `claude` runs inside stock alpine. Pinned by the second case of
 `test/03_system/app/llm_caret/cs_orchestrator_live_spec.spl`
 (SIMPLE_PODMAN_SMOKE=1).
 
-## Second worker process, live (2026-12-16) — NOT remote-host evidence
+## Second worker process, loopback only, live (2026-12-16) — NOT remote-host evidence
 
 Evidence class: two processes, one host, loopback, shared bearer token,
 plaintext. No second machine, network, filesystem or arch is involved.
@@ -282,5 +282,13 @@ Traps: give the worker's pty a file for output (`sh -c 'exec ... > log'`) —
 nothing drains the pane while a spec sleeps and its startup warnings fill the
 pty and block it. Open gaps (not designed here): no controller identity check
 on the worker (any caller presenting the worker's own id + token is accepted),
-token in plaintext on the wire, `register-worker` does not check the address
-is loopback, no enrollment (todo 457). The picker keeps `remote off`.
+token in plaintext on the wire, no enrollment (todo 457). `register-worker`
+refuses any address but `127.0.0.1:<port>` (`worker-addr-not-loopback`,
+`caret_worker_listen_addr_check_v1`): the controller would otherwise send the
+worker token in plaintext off-host. The picker keeps `remote off`.
+Filed 2026-12-16: `caret_worker_no_controller_identity_plaintext_token_2026-12-16`
+(P2), `caret_launch_plan_live_probe_no_deadline_2026-12-16` (P3: the synchronous
+pre-placement probe can block the serve loop past the cs client's 10 s read),
+`caret_auto_place_skips_stale_second_worker_2026-12-16` (P3),
+`caret_orchestrator_stop_no_drain_opt_in_2026-12-16` (feature; Ruling R-a: stop
+correctly leaves workers it did not start).
