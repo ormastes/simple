@@ -7,15 +7,19 @@
 
 Starts `gateway draft serve` with an inline config (same shape as the shipped example) as a real
 child process on an ephemeral 127.0.0.1 port, round-trips PUT then GET through
-the client, compares bytes, stops the child and asserts it is gone.
+the client, compares bytes, sends SIGTERM and asserts a graceful exit 0 with
+the port released.
 
 Run with `SIMPLE_BINARY=<path to simple>` (default `bin/local/simple`).
 
 ## Recovery and troubleshooting
 
-- A graceful SIGTERM stop is not available in pure Simple today: the std
-  signal check is only polled, and the accept loop blocks. The child is
-  stopped with `process_kill` (SIGTERM, exit 143).
+- SIGTERM is sent with the system `kill -TERM` (POSIX hosts only):
+  `process_kill` is SIGKILL-and-reap on the Rust/interpreter runtime, so it
+  cannot exercise the graceful path. It is used only as a fallback when the
+  child is still alive after the graceful wait.
+- The gateway polls the SIGTERM/SIGINT latch on every accept tick
+  (`SimpleHttpServer.with_stop_predicate`), closes the listener and exits 0.
 - If the child never answers, the spec fails with `live_server_not_ready`.
 """
 
@@ -87,14 +91,24 @@ describe "SCV draft gateway as a separate process":
                     get_state = resp.state
                     get_payload = resp.payload
                 case Err(err): get_err = err
-        val killed = process_kill(pid)
-        val _w = process_wait(pid, 10000)
+        val term = process_wait(process_spawn_async("kill", ["-TERM", "{pid}"]), 5000)
+        val code = process_wait(pid, 10000)
+        if process_is_running(pid):
+            val _k = process_kill(pid)
         val gone = not process_is_running(pid)
+        var port_freed = false
+        match TcpListener.bind("127.0.0.1:{port}"):
+            case Ok(rebound):
+                port_freed = true
+                val _ = rebound.close()
+            case Err(_): port_freed = false
         val _d = dir_remove_all(root)
         val _u = env_remove_process("SCV_PROC_TOKEN")
         expect(put_ok).to_equal(true)
         expect(get_err).to_equal("")
         expect(get_state).to_equal("local_readback")
         expect(get_payload).to_equal(payload)
-        expect(killed).to_equal(true)
+        expect(term).to_equal(0)
+        expect(code).to_equal(0)
         expect(gone).to_equal(true)
+        expect(port_freed).to_equal(true)
