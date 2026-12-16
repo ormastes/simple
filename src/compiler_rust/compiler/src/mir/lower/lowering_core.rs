@@ -1570,7 +1570,7 @@ impl<'a> MirLowerer<'a> {
         })?;
         // A planned stored value-struct place: its array fields too.
         if let Some((paths, _)) = self.pending_struct_array_copies.remove(&src) {
-            self.copy_struct_array_fields(dest, ty, &paths)?;
+            self.copy_struct_array_fields(src, dest, ty, &paths)?;
         }
         Ok(dest)
     }
