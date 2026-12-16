@@ -19,7 +19,12 @@ use app.orchestrator.caret_worker_dispatch_v1.{
     caret_registry_mark_uncertain_v1, caret_registry_refresh_worker_heartbeat_v1,
     caret_registry_record_live_probe_v1, caret_worker_listen_addr_check_v1,
     caret_worker_rpc_write_frame_v1, caret_worker_rpc_read_frame_v1,
-    caret_worker_rpc_encode_request_v1, caret_worker_rpc_call_v1}
+    caret_worker_rpc_encode_request_v1, caret_worker_rpc_call_v1, caret_worker_rpc_call_within_v1}
+use app.orchestrator.caret_session_service_v1.{_orch_caret_live_probe_worker_v1, _orch_caret_auto_place_probe_v1}
+use std.common.sdn.value.SdnValue
+use std.common.sdn.encode.sdn_encode_canonical
+use std.nogc_sync_mut.sosix.time.sosix_time_now_unix_micros
+use std.nogc_async_mut.concurrent.thread.{thread_spawn_with_args, thread_sleep}
 
 fn _make_worker(worker_id: text, arch: text, last_hb: i64, expires_at: i64,
         cpu_cap: i64, mem_cap: i64, max_conc: i64, draining: bool, revoked: bool) -> CaretWorkerInventoryRecordV1:
@@ -92,6 +97,43 @@ fn _make_receipt(request_uid: text, plan_digest: text, worker_id: text) -> Caret
         provider_state: "ready",
         error_code: ""
     )
+
+# Accepts one client and sends `bytes` header digits, one every `gap_ms`,
+# with no newline: a worker that is alive but never finishes a frame line.
+fn _trickle_worker(listen_fd: i64, bytes: i64) -> i64:
+    val listener = TcpListener(fd: listen_fd, open: true)
+    val stream = match listener.accept_timeout(5000):
+        case Ok(s): s
+        case Err(_): return -1
+    var sent = 0
+    while sent < bytes:
+        if stream.write_text("1").is_err():
+            break
+        sent = sent + 1
+        thread_sleep(400)
+    val _c = stream.close()
+    sent
+
+# Accepts one client, reads its request frame and answers probe-self ok:
+# a live second worker process that has not been probed recently.
+fn _probe_ok_worker(listen_fd: i64, unused: i64) -> i64:
+    val listener = TcpListener(fd: listen_fd, open: true)
+    val stream = match listener.accept_timeout(10000):
+        case Ok(s): s
+        case Err(_): return -1
+    val _rt = stream.set_read_timeout(Some(5000))
+    if caret_worker_rpc_read_frame_v1(stream).is_err():
+        val _c0 = stream.close()
+        return -2
+    val reply: Dict<text, SdnValue> = {"ok": SdnValue.Bool(true)}
+    val wrote = caret_worker_rpc_write_frame_v1(stream, sdn_encode_canonical(SdnValue.Dict(reply)) + "\n")
+    val _c = stream.close()
+    if wrote.is_ok(): 1 else: -3
+
+fn _stale_remote_worker(worker_id: text, addr: text) -> CaretWorkerInventoryRecordV1:
+    var w = _make_worker(worker_id, "x86_64", 1000, 11000, 4000, 8192, 4, false, false)
+    w.listen_addr = addr
+    w
 
 describe "CSO-05 Worker routing, receipt validation, UID idempotency, and quota/freshness gates":
     it "enforces --disable-direct-local, refuses implicit local fallback, and routes explicitly to sim-a":
@@ -242,6 +284,17 @@ describe "CSO-05 Worker routing, receipt validation, UID idempotency, and quota/
         expect(caret_worker_listen_addr_check_v1("127.0.0.1:0").unwrap_err()).to_equal("worker-addr-not-loopback")
         expect(caret_worker_listen_addr_check_v1("127.0.0.1:99999").unwrap_err()).to_equal("worker-addr-not-loopback")
         expect(caret_worker_listen_addr_check_v1("").unwrap_err()).to_equal("worker-addr-not-loopback")
+        # The port is stored as given and compared byte-for-byte against the
+        # controller's own address (the self-test), so only its canonical
+        # spelling is registrable: ASCII digits, no sign, space or leading zero.
+        expect(caret_worker_listen_addr_check_v1("127.0.0.1:41199 ").unwrap_err()).to_equal("worker-addr-not-loopback")
+        expect(caret_worker_listen_addr_check_v1("127.0.0.1:41199\n").unwrap_err()).to_equal("worker-addr-not-loopback")
+        expect(caret_worker_listen_addr_check_v1("127.0.0.1: 41199").unwrap_err()).to_equal("worker-addr-not-loopback")
+        expect(caret_worker_listen_addr_check_v1("127.0.0.1:080").unwrap_err()).to_equal("worker-addr-not-loopback")
+        expect(caret_worker_listen_addr_check_v1("127.0.0.1:+80").unwrap_err()).to_equal("worker-addr-not-loopback")
+        expect(caret_worker_listen_addr_check_v1("127.0.0.1:-1").unwrap_err()).to_equal("worker-addr-not-loopback")
+        expect(caret_worker_listen_addr_check_v1("127.0.0.1:65535").unwrap()).to_equal("127.0.0.1:65535")
+        expect(caret_worker_listen_addr_check_v1("127.0.0.1:1").unwrap()).to_equal("127.0.0.1:1")
 
     it "round-trips canonical SDN codecs and bounded framed TCP RPC request/reply":
         val plan = caret_launch_plan_finalize_v1(_make_plan("grp-5", 0, "uid-codec-1", "sim-a", false, 1000, 2048)).unwrap()
@@ -275,3 +328,91 @@ describe "CSO-05 Worker routing, receipt validation, UID idempotency, and quota/
         # Closed listener causes bounded connect failure.
         val rpc_err = caret_worker_rpc_call_v1(addr, "tok-sim-a", "ctrl-a", "status", "", [])
         expect(rpc_err.unwrap_err()).to_equal("worker-rpc-connect-failed")
+
+    it "bounds the pre-placement live probe of a worker that accepts and never answers, and fails it closed":
+        # The probe runs on the single-threaded serve loop, before the cs
+        # client's 10 s read gives up. A bound listener that never accepts
+        # still completes the handshake, so the request is written and the
+        # reply never comes.
+        val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+        val addr = listener.local_addr().unwrap()
+        val t_rpc = sosix_time_now_unix_micros()
+        val rpc_res = caret_worker_rpc_call_within_v1(addr, "tok-sim-h", "sim-h", "probe-self", "", [], 1000)
+        val rpc_ms = (sosix_time_now_unix_micros() - t_rpc) / 1000
+        expect(rpc_res.is_err()).to_equal(true)
+        expect(rpc_ms < 3000).to_equal(true)
+        var w = _make_worker("sim-h", "x86_64", 1000, 11000, 4000, 8192, 4, false, false)
+        w.listen_addr = addr
+        var reg = caret_dispatch_registry_new_v1(true)
+        reg = caret_registry_register_worker_v1(reg, w)
+        val (held, _) = caret_registry_prepare_launch_v1(reg, _make_plan("grp-7", 0, "u-h1", "sim-h", false, 700, 256), 2000).unwrap()
+        val t0 = sosix_time_now_unix_micros()
+        val probed = _orch_caret_live_probe_worker_v1(held, "sim-h", 400000, 3000)
+        val probe_ms = (sosix_time_now_unix_micros() - t0) / 1000
+        val _c = listener.close()
+        expect(probe_ms < 5000).to_equal(true)
+        expect(probed.workers["sim-h"].last_heartbeat_ms).to_equal(0)
+        expect(caret_registry_prepare_launch_v1(probed, _make_plan("grp-7", 1, "u-h2", "sim-h", false, 500, 512), 400000).unwrap_err()).to_equal("worker-stale")
+        expect(probed.workers["sim-h"].cpu_reserved_millis).to_equal(700)
+        expect(probed.allocations.contains_key("u-h1")).to_equal(true)
+        expect(probed.reservations_by_uid["u-h1"]).to_equal("sim-h")
+
+    it "bounds a deadline RPC against a worker that trickles bytes without ever ending a line":
+        # One byte every 400 ms is inside any per-read timeout, so only a
+        # per-byte deadline check stops the reader at the budget.
+        val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+        val addr = listener.local_addr().unwrap()
+        var peer = thread_spawn_with_args(listener.fd, 12, \lfd, n:
+            _trickle_worker(lfd, n)
+        )
+        val t0 = sosix_time_now_unix_micros()
+        val res = caret_worker_rpc_call_within_v1(addr, "tok-sim-t", "sim-t", "probe-self", "", [], 1500)
+        val elapsed_ms = (sosix_time_now_unix_micros() - t0) / 1000
+        expect(res.is_err()).to_equal(true)
+        expect(elapsed_ms < 2500).to_equal(true)
+        val _j = peer.join()
+        val _c = listener.close()
+
+    it "live-probes stale remote candidates of an autoPlace plan in placement order under a total cap":
+        # wa sorts first, listens and never accepts; wb is alive but unprobed
+        # for longer than the stale window. Placement lands on wb.
+        val la = TcpListener.bind("127.0.0.1:0").unwrap()
+        val lb = TcpListener.bind("127.0.0.1:0").unwrap()
+        var peer = thread_spawn_with_args(lb.fd, 0, \lfd, n:
+            _probe_ok_worker(lfd, n)
+        )
+        var reg = caret_dispatch_registry_new_v1(true)
+        reg = caret_registry_register_worker_v1(reg, _stale_remote_worker("wa", la.local_addr().unwrap()))
+        reg = caret_registry_register_worker_v1(reg, _stale_remote_worker("wb", lb.local_addr().unwrap()))
+        val plan = _make_plan("grp-8", 0, "u-ap1", "", true, 500, 512)
+        expect(caret_registry_prepare_launch_v1(reg, plan, 400000).unwrap_err()).to_equal("worker-no-eligible-host")
+        val t0 = sosix_time_now_unix_micros()
+        val probed = _orch_caret_auto_place_probe_v1(reg, plan, "127.0.0.1:1", 400000)
+        val placed = caret_registry_prepare_launch_v1(probed, plan, 400000)
+        val elapsed_ms = (sosix_time_now_unix_micros() - t0) / 1000
+        expect(placed.is_ok()).to_equal(true)
+        expect(placed.unwrap().0.reservations_by_uid["u-ap1"]).to_equal("wb")
+        expect(elapsed_ms < 7000).to_equal(true)
+        expect(peer.join() ?? -9).to_equal(1)
+        val _ca = la.close()
+        val _cb = lb.close()
+
+    it "gives up an autoPlace probe walk at the total cap when every stale candidate is dead":
+        val la = TcpListener.bind("127.0.0.1:0").unwrap()
+        val lb = TcpListener.bind("127.0.0.1:0").unwrap()
+        val lc = TcpListener.bind("127.0.0.1:0").unwrap()
+        var reg = caret_dispatch_registry_new_v1(true)
+        reg = caret_registry_register_worker_v1(reg, _stale_remote_worker("wa", la.local_addr().unwrap()))
+        reg = caret_registry_register_worker_v1(reg, _stale_remote_worker("wb", lb.local_addr().unwrap()))
+        reg = caret_registry_register_worker_v1(reg, _stale_remote_worker("wc", lc.local_addr().unwrap()))
+        val plan = _make_plan("grp-8", 1, "u-ap2", "", true, 500, 512)
+        val t0 = sosix_time_now_unix_micros()
+        val probed = _orch_caret_auto_place_probe_v1(reg, plan, "127.0.0.1:1", 400000)
+        val elapsed_ms = (sosix_time_now_unix_micros() - t0) / 1000
+        expect(caret_registry_prepare_launch_v1(probed, plan, 400000).unwrap_err()).to_equal("worker-no-eligible-host")
+        expect(elapsed_ms < 7000).to_equal(true)
+        expect(probed.workers["wa"].last_heartbeat_ms).to_equal(0)
+        expect(probed.workers["wb"].last_heartbeat_ms).to_equal(0)
+        val _ca = la.close()
+        val _cb = lb.close()
+        val _cc = lc.close()
