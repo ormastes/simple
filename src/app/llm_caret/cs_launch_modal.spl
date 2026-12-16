@@ -15,10 +15,11 @@ use std.common.sdn.value.SdnValue
 use std.common.encoding.external_text.{bytes_to_text_checked}
 use app.orchestrator.caret_session_codec_v1.{orchestrator_caret_parse_dict_v1,
     orchestrator_caret_str_v1, orchestrator_caret_bool_v1}
-use app.llm_caret.workbench.mouse_router.{CaretRectV1, CaretUiActionV1, caret_rect_v1}
+use app.llm_caret.workbench.mouse_router.{CaretRectV1, CaretUiActionV1, CaretHitControlV1, caret_rect_v1,
+    caret_rect_contains_v1}
 use app.llm_caret.workbench.host_picker.{CaretHostEntryV1, CaretHostPickerStateV1,
     new_host_picker_state_v1, host_picker_open_v1, host_picker_key_action_v1,
-    host_picker_highlighted_v1, render_host_picker_modal_v1, render_host_details_panel_v1}
+    host_picker_highlighted_v1, host_picker_move_cursor_v1, host_find_index_v1, render_host_picker_modal_v1, render_host_details_panel_v1}
 use app.llm_caret.workbench.session_launcher.{CaretSessionLauncherStateV1,
     new_session_launcher_state_v1, launcher_open_new_session_dialog_v1,
     launcher_dialog_key_action_v1, launcher_apply_action_v1, launcher_launch_lines_v1,
@@ -88,9 +89,20 @@ pub fn cs_launch_modal_hosts_from_reply_v1(client_hostname: text, reply: text) -
                     case _: pass
     hosts
 
+# `/launch` splits its line into shell words, so an image that carries
+# whitespace, a quote, a backslash or a leading '-' could smuggle in flags
+# (`--container-mount ...`). Such a value means no container option at all.
+fn _safe_image_ref(image_ref: text) -> text:
+    if image_ref.starts_with("-"):
+        return ""
+    for ch in [" ", "\t", "\n", "\r", "'", "\"", "\\"]:
+        if image_ref.contains(ch):
+            return ""
+    image_ref
+
 pub fn cs_launch_modal_new_v1(client_hostname: text, image_ref: text) -> CsLaunchModalV1:
     CsLaunchModalV1(
-        launcher: new_session_launcher_state_v1(image_ref),
+        launcher: new_session_launcher_state_v1(_safe_image_ref(image_ref)),
         picker: new_host_picker_state_v1(client_hostname, [_local_host_v1(client_hostname)])
     )
 
@@ -124,7 +136,8 @@ pub fn cs_launch_modal_open_picker_v1(m: CsLaunchModalV1, hosts_reply: text) -> 
 pub fn cs_launch_modal_key_name_v1(k: [u8]) -> text:
     if k.len() == 1:
         val b = k[0]
-        if b == 27: return "Escape"
+        # Ctrl+C / Ctrl+D close the modal; they never reach the pane behind it.
+        if b == 27 or b == 3 or b == 4: return "Escape"
         if b == 13 or b == 10: return "Enter"
         if b == 9: return "Tab"
         if b == 32: return "Space"
@@ -153,19 +166,31 @@ pub fn cs_launch_modal_key_v1(m: CsLaunchModalV1, key: text) -> CsLaunchModalSte
         return _step(next, [], act == CaretUiActionV1.RefreshHosts)
     if m.launcher.dialog_open:
         val (l, act) = launcher_dialog_key_action_v1(m.launcher, key)
-        if act == CaretUiActionV1.SubmitLaunchPlan:
-            val lines = launcher_launch_lines_v1(l)
-            if lines.len() == 0:
-                # Nothing enabled: stay open rather than close with no launch.
-                return _step(CsLaunchModalV1(launcher: l, picker: m.picker), [], false)
-            return _step(CsLaunchModalV1(launcher: launcher_apply_action_v1(l, act), picker: m.picker), lines, false)
-        return _step(CsLaunchModalV1(launcher: launcher_apply_action_v1(l, act), picker: m.picker), [], false)
+        return _launcher_act(CsLaunchModalV1(launcher: l, picker: m.picker), act)
     _step(m, [], false)
+
+fn _launcher_act(m: CsLaunchModalV1, act: CaretUiActionV1) -> CsLaunchModalStepV1:
+    if act == CaretUiActionV1.SubmitLaunchPlan:
+        val lines = launcher_launch_lines_v1(m.launcher)
+        if lines.len() == 0:
+            # Nothing to launch: stay open rather than close with no launch.
+            return _step(m, [], false)
+        return _step(CsLaunchModalV1(launcher: launcher_apply_action_v1(m.launcher, act), picker: m.picker), lines, false)
+    _step(CsLaunchModalV1(launcher: launcher_apply_action_v1(m.launcher, act), picker: m.picker), [], false)
 
 fn _centered(cols: i64, rows: i64, max_w: i64, max_h: i64) -> CaretRectV1:
     val w = if cols - 4 < max_w: cols - 4 else: max_w
     val h = if rows - 4 < max_h: rows - 4 else: max_h
     caret_rect_v1((cols - w) / 2, (rows - h) / 2, w, h)
+
+fn _dialog_bounds(cols: i64, height: i64) -> CaretRectV1:
+    _centered(cols, height, 72, 10)
+
+fn _picker_bounds(cols: i64, height: i64) -> CaretRectV1:
+    _centered(cols, height, 100, 10)
+
+fn _details_bounds(cols: i64, height: i64) -> CaretRectV1:
+    _centered(cols, height, 96, 10)
 
 # Paints the open modal(s) over PLAIN frame rows (cs_frame_rows with
 # styled_out = false). Returns `rows` unchanged when nothing is open.
@@ -174,22 +199,76 @@ fn _centered(cols: i64, rows: i64, max_w: i64, max_h: i64) -> CaretRectV1:
 pub fn cs_launch_modal_overlay_v1(m: CsLaunchModalV1, rows: [text], cols: i64, height: i64) -> [text]:
     var out = rows
     if m.launcher.dialog_open:
-        val b = _centered(cols, height, 72, 10)
+        val b = _dialog_bounds(cols, height)
         val (drows, _dc) = render_new_session_dialog_v1(m.launcher, m.picker, b)
         out = launcher_overlay_rows_v1(out, b, drows, cols)
     if m.picker.dialog_open:
-        val b = _centered(cols, height, 100, 10)
+        val b = _picker_bounds(cols, height)
         val (prows, _pc) = render_host_picker_modal_v1(m.picker, b)
         out = launcher_overlay_rows_v1(out, b, prows, cols)
         if m.picker.details_open:
             val hl = host_picker_highlighted_v1(m.picker)
             if hl.is_some():
-                val hb = _centered(cols, height, 96, 10)
+                val hb = _details_bounds(cols, height)
                 val (hrows, _hc) = render_host_details_panel_v1(hl.unwrap(), m.picker.client_hostname, hb)
                 out = launcher_overlay_rows_v1(out, hb, hrows, cols)
     out
 
+# Hit controls of the TOP open layer only (details > picker > dialog), at the
+# geometry `cs_launch_modal_overlay_v1` paints: a click never falls through.
+# reason: cols/height are plain terminal cell counts
+@allow(primitive_api)
+pub fn cs_launch_modal_controls_v1(m: CsLaunchModalV1, cols: i64, height: i64) -> [CaretHitControlV1]:
+    if m.picker.dialog_open:
+        if m.picker.details_open:
+            val hl = host_picker_highlighted_v1(m.picker)
+            if hl.is_some():
+                val (_hr, hc) = render_host_details_panel_v1(hl.unwrap(), m.picker.client_hostname, _details_bounds(cols, height))
+                return hc
+        val (_pr, pc) = render_host_picker_modal_v1(m.picker, _picker_bounds(cols, height))
+        return pc
+    if m.launcher.dialog_open:
+        val (_dr, dc) = render_new_session_dialog_v1(m.launcher, m.picker, _dialog_bounds(cols, height))
+        return dc
+    []
+
+# The picker key a picker/details control stands for ("" = inert).
+fn _picker_key_for(control_id: text) -> text:
+    if control_id == "host_picker:select": return "Enter"
+    if control_id == "host_picker:cancel": return "Escape"
+    if control_id == "host_picker:refresh" or control_id == "host_details:refresh": return "r"
+    if control_id == "host_picker:test" or control_id == "host_details:test": return "t"
+    if control_id == "host_picker:details" or control_id == "host_details:close": return "d"
+    ""
+
+# A left press at (col, row) on the open modal: the same transition the
+# equivalent key makes. Clicks off every control change nothing.
+# reason: col/row and cols/height are plain terminal cell counts
+@allow(primitive_api)
+pub fn cs_launch_modal_click_v1(m: CsLaunchModalV1, cols: i64, height: i64, col: i64, row: i64) -> CsLaunchModalStepV1:
+    for c in cs_launch_modal_controls_v1(m, cols, height):
+        if caret_rect_contains_v1(c.rect, col, row):
+            if m.picker.dialog_open:
+                # A row click moves the cursor like Up/Down, onto a disabled
+                # (remote) row too; only Select places.
+                if c.control_id.starts_with("host_picker:row:"):
+                    val idx = host_find_index_v1(m.picker.hosts, c.control_id.slice(16, c.control_id.byte_len()))
+                    if idx < 0:
+                        return _step(m, [], false)
+                    val p = host_picker_move_cursor_v1(m.picker, idx - m.picker.picker_cursor)
+                    return _step(CsLaunchModalV1(launcher: m.launcher, picker: p), [], false)
+                val key = _picker_key_for(c.control_id)
+                if key == "" or not c.enabled:
+                    return _step(m, [], false)
+                return cs_launch_modal_key_v1(m, key)
+            if not c.enabled:
+                return _step(m, [], false)
+            if c.control_id == "dlg:cancel":
+                return cs_launch_modal_key_v1(m, "Escape")
+            return _launcher_act(m, c.action)
+    _step(m, [], false)
+
 export CsLaunchModalV1, CsLaunchModalStepV1, cs_launch_modal_new_v1, cs_launch_modal_is_open_v1,
     cs_launch_modal_open_launcher_v1, cs_launch_modal_open_picker_v1,
     cs_launch_modal_hosts_from_reply_v1, cs_launch_modal_key_name_v1, cs_launch_modal_key_v1,
-    cs_launch_modal_overlay_v1
+    cs_launch_modal_overlay_v1, cs_launch_modal_controls_v1, cs_launch_modal_click_v1

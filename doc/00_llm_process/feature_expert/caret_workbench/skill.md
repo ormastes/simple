@@ -204,12 +204,19 @@ agents. Pinned by `cs_main_spec` (n/p wrap, slot-twice, row order).
 immutable `CsLaunchModalV1` held beside the leader state in `cs_run_live` and
 threaded through `cs_native_keys_modal_via` (`cs_native_keys_via` is the
 modal-less wrapper the older specs call). While a modal is open it captures
-every key (Ctrl+C included) and every mouse event (clicks inside the dialog
-are not routed yet). Esc closes it; Enter starts the launch, and stays open
-when no provider is enabled. Confirm runs `launcher_launch_lines_v1`, one `/launch <provider>
+every key and every mouse event. Esc, Ctrl+C and Ctrl+D close it; Enter
+starts the launch, and stays open when nothing would launch. A left press
+goes through `cs_launch_modal_click_v1`: it hit-tests the top layer's
+controls (`cs_launch_modal_controls_v1`, same geometry as the overlay) and
+makes the same transition as the equivalent key (row click = cursor move,
+[Start] = Enter, [Cancel] = Esc, [-]/[+] = Left/Right on the count). Confirm runs `launcher_launch_lines_v1`, one `/launch <provider>
 [--container <img>]` per enabled slot instance, through the same `exec_line`
 as a typed line. The Environment toggle exists only when
-`SIMPLE_CS_CONTAINER_IMAGE` names an image. On the terminal surface the chord
+`SIMPLE_CS_CONTAINER_IMAGE` names an image. `/launch` splits its line into
+shell words, so an image with whitespace, a quote, a backslash or a leading
+`-` is dropped (no container option) rather than injected as flags; and a
+container environment with no image launches nothing instead of falling back
+to native. On the terminal surface the chord
 moves focus to the dashboard and opens the modal; the keys after it replay
 into the modal.
 
@@ -218,7 +225,9 @@ The picker hosts come from the `/hosts` outcome
 `hosts-listed` reply (the raw `orchestrator:hosts` outcome). Every remote entry
 carries `unsupported_reason` "remote off", so it cannot be selected until
 remote placement is wired.
-`[+ Add SSH host]` does nothing yet (P1c, `host_setup.spl`).
+`[+ Add SSH host]` does nothing yet (P1c, `host_setup.spl`). No layout emits
+an `OpenNewSession` / `OpenHostPicker` control, so the matching mouse arms in
+`cs_run_live` are unreachable (TODO there: bind or delete).
 
 Trap: `launcher_overlay_rows_v1` counts every non-control code point as a
 cell, so the rest of an ANSI SGR sequence would shift the row. While a modal

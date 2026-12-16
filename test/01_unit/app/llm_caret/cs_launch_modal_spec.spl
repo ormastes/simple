@@ -19,11 +19,13 @@ use std.common.layout.text_metrics.{text_cell_width}
 use app.llm_caret.cs_launch_modal.{cs_launch_modal_new_v1, cs_launch_modal_is_open_v1,
     cs_launch_modal_open_launcher_v1, cs_launch_modal_open_picker_v1,
     cs_launch_modal_hosts_from_reply_v1, cs_launch_modal_key_name_v1, cs_launch_modal_key_v1,
-    cs_launch_modal_overlay_v1}
-use app.llm_caret.workbench.session_launcher.{new_session_launcher_state_v1,
-    launcher_apply_action_v1, launcher_launch_lines_v1, launcher_dialog_control_ids_v1}
+    cs_launch_modal_overlay_v1, cs_launch_modal_controls_v1, cs_launch_modal_click_v1}
+use app.llm_caret.workbench.session_launcher.{CaretSessionLauncherStateV1, new_session_launcher_state_v1,
+    default_provider_slots_v1, launcher_apply_action_v1, launcher_launch_lines_v1,
+    launcher_dialog_control_ids_v1}
 use app.llm_caret.workbench.host_picker.{host_can_select_for_placement_v1}
-use app.llm_caret.workbench.mouse_router.{CaretUiActionV1}
+use app.llm_caret.workbench.mouse_router.{CaretUiActionV1, CaretHitControlV1, caret_rect_v1}
+use app.llm_caret.cs_launch_modal.{CsLaunchModalV1}
 use app.llm_caret.cs_main.{cs_native_keys_modal_via}
 use app.llm_caret.cs_dashboard.{CsAgent, CsDashboard, cs_dashboard_new, cs_frame_rows}
 use app.llm_caret.workbench.leader_keys.{new_leader_state}
@@ -50,6 +52,18 @@ fn _hosts_listed_reply() -> text:
         "ok": SdnValue.Bool(true), "status": SdnValue.String("hosts-listed"),
         "count": SdnValue.Int(1), "hosts": SdnValue.Array([SdnValue.Dict(worker)])}
     sdn_encode_canonical(SdnValue.Dict(fields)) + "\n"
+
+# The hit control `id` of the modal's top layer at 80x24 (an off-screen
+# rect when the layer has no such control, so a click on it misses).
+fn _control(m: CsLaunchModalV1, id: text) -> CaretHitControlV1:
+    for c in cs_launch_modal_controls_v1(m, 80, 24):
+        if c.control_id == id:
+            return c
+    CaretHitControlV1(control_id: "", rect: caret_rect_v1(-9, -9, 0, 0), action: CaretUiActionV1.NoOp, enabled: false)
+
+fn _click(m: CsLaunchModalV1, id: text) -> CsLaunchModalV1:
+    val c = _control(m, id)
+    cs_launch_modal_click_v1(m, 80, 24, c.rect.x, c.rect.y).modal
 
 describe "cs launch modal":
     it "confirm produces exactly the /launch line, with and without --container":
@@ -108,7 +122,63 @@ describe "cs launch modal":
         expect(cs_launch_modal_key_name_v1([27, 91, 65])).to_equal("Up")
         expect(cs_launch_modal_key_name_v1([27, 91, 90])).to_equal("Shift+Tab")
         expect(cs_launch_modal_key_name_v1([114])).to_equal("r")
-        expect(cs_launch_modal_key_name_v1([3])).to_equal("")
+        step("Ctrl+C and Ctrl+D close the modal like Esc")
+        expect(cs_launch_modal_key_name_v1([3])).to_equal("Escape")
+        expect(cs_launch_modal_key_name_v1([4])).to_equal("Escape")
+        expect(cs_launch_modal_key_name_v1([1])).to_equal("")
+
+    it "never builds a /launch line that could inject flags or launch natively by mistake":
+        step("an image with whitespace, a quote or a leading '-' means no container option")
+        for bad in ["img --container-mount /", "-x", "a'b", "a\"b", "a\tb"]:
+            val m = cs_launch_modal_new_v1("dev-a", bad)
+            expect(m.launcher.image_ref).to_equal("")
+            expect(launcher_dialog_control_ids_v1(m.launcher).contains("dlg:env_toggle")).to_equal(false)
+        expect(cs_launch_modal_new_v1("dev-a", "ghcr.io/x/agent:1").launcher.image_ref).to_equal("ghcr.io/x/agent:1")
+
+        step("container environment with no image launches nothing")
+        val boxed_empty = CaretSessionLauncherStateV1(environment: "container", image_ref: "",
+            provider_slots: default_provider_slots_v1(), dialog_open: true, dialog_focus_index: 0)
+        expect(launcher_launch_lines_v1(boxed_empty).len()).to_equal(0)
+
+    it "a click on a dialog or picker control does what the equivalent key does":
+        val m1 = cs_launch_modal_open_launcher_v1(cs_launch_modal_new_v1("dev-a", ""))
+        step("[+] on codex == Tab, Right; [-] == Left")
+        val c_inc = _click(m1, "dlg:provider:codex:inc")
+        val k_inc = cs_launch_modal_key_v1(cs_launch_modal_key_v1(m1, "Tab").modal, "Right").modal
+        expect(launcher_launch_lines_v1(c_inc.launcher)).to_equal(["/launch codex", "/launch codex"])
+        expect(launcher_launch_lines_v1(c_inc.launcher)).to_equal(launcher_launch_lines_v1(k_inc.launcher))
+        val c_dec = _click(c_inc, "dlg:provider:codex:dec")
+        val k_dec = cs_launch_modal_key_v1(k_inc, "Left").modal
+        expect(launcher_launch_lines_v1(c_dec.launcher)).to_equal(launcher_launch_lines_v1(k_dec.launcher))
+
+        step("the claude check == Tab, Tab, Space")
+        val c_cl = _click(m1, "dlg:provider:claude:check")
+        val k_cl = cs_launch_modal_key_v1(cs_launch_modal_key_v1(cs_launch_modal_key_v1(m1, "Tab").modal, "Tab").modal, "Space").modal
+        expect(launcher_launch_lines_v1(c_cl.launcher)).to_equal(["/launch codex", "/launch claude"])
+        expect(launcher_launch_lines_v1(c_cl.launcher)).to_equal(launcher_launch_lines_v1(k_cl.launcher))
+
+        step("[Start] == Enter; [Cancel] == Esc; a click outside changes nothing")
+        val start = _control(c_inc, "dlg:submit")
+        val started = cs_launch_modal_click_v1(c_inc, 80, 24, start.rect.x, start.rect.y)
+        expect(started.lines).to_equal(cs_launch_modal_key_v1(c_inc, "Enter").lines)
+        expect(cs_launch_modal_is_open_v1(started.modal)).to_equal(false)
+        expect(cs_launch_modal_is_open_v1(_click(m1, "dlg:cancel"))).to_equal(false)
+        val outside = cs_launch_modal_click_v1(m1, 80, 24, 0, 0)
+        expect(cs_launch_modal_is_open_v1(outside.modal)).to_equal(true)
+        expect(outside.lines.len()).to_equal(0)
+
+        step("picker: a row click moves the cursor like Down; Select == Enter; Cancel == Esc")
+        val p0 = cs_launch_modal_open_picker_v1(cs_launch_modal_new_v1("dev-a", ""), _hosts_listed_reply())
+        val c_row = _click(p0, "host_picker:row:worker-b")
+        expect(c_row.picker.picker_cursor).to_equal(cs_launch_modal_key_v1(p0, "Down").modal.picker.picker_cursor)
+        val c_sel = _click(c_row, "host_picker:select")
+        expect(c_sel.picker.creation_target_id).to_equal("local")
+        val p_local = _click(p0, "host_picker:select")
+        expect(cs_launch_modal_is_open_v1(p_local)).to_equal(cs_launch_modal_is_open_v1(cs_launch_modal_key_v1(p0, "Enter").modal))
+        expect(cs_launch_modal_is_open_v1(_click(p0, "host_picker:cancel"))).to_equal(false)
+        val p_refresh = cs_launch_modal_click_v1(p0, 80, 24, _control(p0, "host_picker:refresh").rect.x,
+            _control(p0, "host_picker:refresh").rect.y)
+        expect(p_refresh.refresh_hosts).to_equal(true)
 
     it "lists only the local host without a controller; remote placement stays disabled":
         val local_only = cs_launch_modal_hosts_from_reply_v1("dev-a", "orchestrator client error: no orchestrator server.sdn")
@@ -178,3 +248,23 @@ describe "cs launch modal":
             expect(frame.join("\n")).to_contain("New CLI sessions")
             for row in frame:
                 expect(text_cell_width(row)).to_equal(cols)
+
+    it "fits the Environment row and keeps [Start] inside a 10-row dialog when an image is set":
+        val d0 = cs_dashboard_new("caret")
+        val m = cs_launch_modal_open_launcher_v1(cs_launch_modal_new_v1("dev-a", "ghcr.io/x/agent:1"))
+        val frame = cs_launch_modal_overlay_v1(m, cs_frame_rows(d0, 80, 24, "00:00:00 UTC", false), 80, 24)
+        var title_y = -1
+        var start_y = -1
+        var env_y = -1
+        var y = 0
+        while y < frame.len():
+            if frame[y].contains("New CLI sessions"): title_y = y
+            if frame[y].contains("Environment [Native]"): env_y = y
+            if frame[y].contains("[Start]"): start_y = y
+            expect(text_cell_width(frame[y])).to_equal(80)
+            y = y + 1
+        expect(title_y >= 0).to_equal(true)
+        expect(env_y).to_equal(title_y + 1)
+        expect(start_y > title_y).to_equal(true)
+        expect(start_y - title_y <= 8).to_equal(true)
+        expect(_control(m, "dlg:submit").rect.y).to_equal(start_y)

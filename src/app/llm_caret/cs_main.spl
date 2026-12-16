@@ -74,7 +74,7 @@ use app.llm_caret.cs_orchestrator_v1.{cs_orchestrator_remote_poll_v1, cs_orchest
     cs_orchestrator_pane_can_write_v1, cs_orchestrator_send_remote_input_v1,
     cs_orchestrator_resize_remote_v1}
 use app.llm_caret.workbench.mouse_router.{MOUSE_ENABLE_SEQ_V1, MOUSE_DISABLE_SEQ_V1,
-    CaretMouseEventV1, CaretUiActionV1, CaretLayoutSnapshotV1, CaretMouseRouterStateV1,
+    CaretMouseEventV1, CaretMouseKindV1, CaretMouseButtonV1, CaretUiActionV1, CaretLayoutSnapshotV1, CaretMouseRouterStateV1,
     caret_rect_v1, new_mouse_router_state_v1, split_mouse_prefix_len_v1,
     decode_sgr_mouse_bytes_v1, route_mouse_event_v1}
 use app.llm_caret.workbench.capability_checklist.{capability_rows, capability_lines,
@@ -93,7 +93,7 @@ use app.llm_caret.workbench.session_contract.{SessionId, new_session_id}
 use app.llm_caret.workbench.session_source.{select_live_session, live_selected,
     publish_pane_binding, live_pane_bindings, live_pane_generation, observe_agent_generation,
     publish_live_focus}
-use app.llm_caret.cs_launch_modal.{CsLaunchModalV1, cs_launch_modal_new_v1,
+use app.llm_caret.cs_launch_modal.{CsLaunchModalV1, CsLaunchModalStepV1, cs_launch_modal_new_v1, cs_launch_modal_click_v1,
     cs_launch_modal_is_open_v1, cs_launch_modal_open_launcher_v1, cs_launch_modal_open_picker_v1,
     cs_launch_modal_key_name_v1, cs_launch_modal_key_v1, cs_launch_modal_overlay_v1}
 use std.nogc_sync_mut.io.sysinfo_ops.{hostname_checked}
@@ -1273,6 +1273,19 @@ fn _cs_modal_open(d: CsDashboard, modal: CsLaunchModalV1, which: text,
         return cs_launch_modal_open_picker_v1(modal, reply)
     modal
 
+# Runs what a modal key or click asks for: its `/launch` lines through
+# `exec_line` (logged), and a host refresh. Returns the quit flag too.
+fn _cs_modal_run_step(d0: CsDashboard, ms: CsLaunchModalStepV1,
+        exec_line: fn(CsDashboard, text) -> (CsDashboard, text, bool)) -> (CsDashboard, CsLaunchModalV1, bool):
+    var d = d0
+    var quit = false
+    for launch_line in ms.lines:
+        val (next, outcome, q) = exec_line(d, launch_line)
+        d = _logged_outcome(next, outcome)
+        quit = quit or q
+    val modal = if ms.refresh_hosts: _cs_modal_open(d, ms.modal, "picker", exec_line) else: ms.modal
+    (d, modal, quit)
+
 fn _cs_new_modal() -> CsLaunchModalV1:
     val host = match hostname_checked():
         case Ok(h): h
@@ -1486,15 +1499,12 @@ fn cs_native_keys_modal_via(d0: CsDashboard, modal0: CsLaunchModalV1, state0: Le
             val name = cs_launch_modal_key_name_v1(k)
             if name != "":
                 val ms = cs_launch_modal_key_v1(modal, name)
-                modal = ms.modal
-                for launch_line in ms.lines:
-                    val (next, outcome, quit) = exec_line(d, launch_line)
-                    d = _logged_outcome(next, outcome)
-                    refreshed = true
-                    if quit:
-                        running = false
-                if ms.refresh_hosts:
-                    modal = _cs_modal_open(d, modal, "picker", exec_line)
+                refreshed = refreshed or ms.lines.len() > 0
+                val (md, mm, mquit) = _cs_modal_run_step(d, ms, exec_line)
+                d = md
+                modal = mm
+                if mquit:
+                    running = false
             continue
         if k.len() == 5 and k[0] == 27 and k[1] == 91 and k[2] == 50 and k[3] == 49 and k[4] == 126:
             val fr = route_workbench_key(state, key_event("f10", k), KeyFocus.NativeView)
@@ -1698,8 +1708,19 @@ fn cs_run_live(session: text) -> CaretLoopResult:
         val (mouse_events, filtered_chunk) = _cs_split_sgr_mouse_bytes(chunk, time_now_monotonic_ms())
         val can_fwd_mouse = (focus == KeyFocus.TerminalSurface and
             (cs_orchestrator_pane_can_write_v1(session) or _cs_selected_pane(d) != ""))
-        # An open modal owns the screen: no click reaches the pane behind it.
-        val live_mouse: [CaretMouseEventV1] = if cs_launch_modal_is_open_v1(modal): [] else: mouse_events
+        # An open modal owns the screen: a left press goes to its controls
+        # (same transition as the equivalent key); nothing reaches the pane.
+        val modal_had_mouse = cs_launch_modal_is_open_v1(modal)
+        if modal_had_mouse:
+            for mev in mouse_events:
+                if mev.kind == CaretMouseKindV1.Press and mev.button == CaretMouseButtonV1.Left and cs_launch_modal_is_open_v1(modal):
+                    val ms = cs_launch_modal_click_v1(modal, cols, rows, mev.col, mev.row)
+                    val (md, mm, mquit) = _cs_modal_run_step(d, ms, _cs_step)
+                    d = md
+                    modal = mm
+                    if mquit:
+                        running = false
+        val live_mouse: [CaretMouseEventV1] = if modal_had_mouse: [] else: mouse_events
         for mev in live_mouse:
             val mout = route_mouse_event_v1(mouse_state, mouse_layout, mev, can_fwd_mouse, can_fwd_mouse)
             mouse_state = mout.state
@@ -1711,6 +1732,7 @@ fn cs_run_live(session: text) -> CaretLoopResult:
                     if mpane != "":
                         val _lm = pane_send_raw(session, mpane, mout.forward_seq)
             else:
+                # TODO: [llm-caret][P2] Bind or delete: no layout in src emits an OpenNewSession / OpenHostPicker control (cs live layout has no topbar:new_session / host button), so these two mouse arms are unreachable; Ctrl+G c / Ctrl+G a / /new-session are the only openers
                 match mout.action:
                     case CaretUiActionV1.FocusTerminalPane:
                         if not (cs_orchestrator_pane_visible_v1(session) and not cs_orchestrator_pane_can_write_v1(session)):

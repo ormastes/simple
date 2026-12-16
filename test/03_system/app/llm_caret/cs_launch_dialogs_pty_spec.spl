@@ -1,7 +1,7 @@
 """
 # cs launch dialogs on a real pty
 
-Spawns the real `cs` dashboard (`SIMPLE_BINARY run <checkout>/src/app/llm_caret/cs_main.spl`,
+Spawns the real `cs` dashboard (`<simple> run <checkout>/src/app/llm_caret/cs_main.spl`,
 as `bin/cs` does) under a smux pty and drives it with keys:
 
 - Ctrl+G c opens the New CLI sessions dialog. Esc closes it and the rows it
@@ -14,8 +14,10 @@ as `bin/cs` does) under a smux pty and drives it with keys:
   then Ctrl+G c opens the dialog with no stray SGR text (`[31m`).
 
 `codex` on PATH is a stub script written by this spec, so no paid CLI runs.
-Both agents are killed with `/kill`. The child is closed before any assertion
-(capture, cleanup, assert).
+Both agents are killed with `/kill`. Teardown runs before any assertion
+(capture, cleanup, assert): the session is closed, any stub left from this run
+is killed (matched on the per-run dir only) and the dir is removed. cs runs on
+SIMPLE_BINARY, else on the binary running the spec.
 """
 # @cover src/app/llm_caret/cs_main.spl
 # @cover src/app/llm_caret/cs_launch_modal.spl
@@ -27,14 +29,24 @@ use std.io_runtime.{env_get, cwd, file_exists}
 use std.sosix.process.{sosix_process_exists}
 use std.sosix.time.{sosix_time_now_monotonic_ms, sosix_sleep_ms}
 use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+use app.io.mod.{process_run}
 use std.ui_test.tui_pty_driver.{TuiSession, tui_spawn, tui_send_text, tui_send_key, tui_wait_for,
     tui_screen, tui_close}
 
-const DEFAULT_BIN: text = "/home/yoon/dev/simple/bin/local/simple"
-
+# cs runs on SIMPLE_BINARY when it names a file, else on the binary running
+# this spec; "" when neither is known (the spec is then BLOCKED).
 fn _bin() -> text:
-    val b = env_get("SIMPLE_BINARY") ?? ""
-    if b != "": b else: DEFAULT_BIN
+    val configured = env_get("SIMPLE_BINARY") ?? ""
+    if configured != "" and file_exists(configured):
+        return configured
+    if val Some(exe) = self_exe_path():
+        return exe
+    ""
+
+# Kills this run's stub agents only: they are matched on the per-run dir.
+fn _kill_stubs(stub: text):
+    val _k = process_run("/bin/sh", ["-c", "pgrep -f '" + stub + "/codex' | xargs -r kill"])
 
 fn _screen_has(s: TuiSession, needle: text) -> bool:
     for row in tui_screen(s):
@@ -82,8 +94,11 @@ fn _pid_from(rows: [text]) -> i64:
 describe "cs launch dialogs on a real pty":
     it "Ctrl+G c / Ctrl+G a open the modals, Esc restores the frame, Enter logs /launch":
         val bin = _bin()
-        if not file_exists(bin):
-            pending("BLOCKED: no simple binary at " + bin + " (set SIMPLE_BINARY)")
+        if bin == "":
+            pending("BLOCKED: no Simple runtime: SIMPLE_BINARY unset and self_exe_path unknown")
+            return
+        if not file_exists("/bin/sh"):
+            pending("BLOCKED: /bin/sh missing")
             return
         val root = cwd()
         if not file_exists(root + "/src/app/llm_caret/cs_main.spl"):
@@ -91,8 +106,9 @@ describe "cs launch dialogs on a real pty":
             return
         val stub = "/tmp/cs_launch_dialogs_stub_" + sosix_time_now_monotonic_ms().to_text()
         val sess = "l10dlg" + (sosix_time_now_monotonic_ms() % 100000).to_text()
-        # The stub prints a red line, then idles.
-        val stub_body = "#!/bin/sh\\nprintf \"\\\\033[31mCS_STUB_CODEX\\\\033[0m\\\\n\"\\nexec sleep 600\\n"
+        # The stub prints a red line, then idles in a loop (no exec), so its
+        # cmdline keeps the per-run path that teardown matches on.
+        val stub_body = "#!/bin/sh\\nprintf \"\\\\033[31mCS_STUB_CODEX\\\\033[0m\\\\n\"\\nwhile :; do sleep 1; done\\n"
         val script = ("mkdir -p '" + stub + "' && printf '" + stub_body + "' > '" +
             stub + "/codex' && chmod +x '" + stub + "/codex' && cd '" + root + "' && echo CSPID:$$ && sleep 1 && " +
             "PATH='" + stub + "':$PATH exec '" + bin + "' run '" + root + "/src/app/llm_caret/cs_main.spl' " + sess)
@@ -168,6 +184,7 @@ describe "cs launch dialogs on a real pty":
             while sosix_process_exists(cs_pid) and sosix_time_now_monotonic_ms() < deadline:
                 sosix_sleep_ms(50)
         val cs_gone = cs_pid > 0 and not sosix_process_exists(cs_pid)
+        _kill_stubs(stub)
         dir_remove_all(stub)
 
         # --- assert ---
