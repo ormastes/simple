@@ -1,8 +1,8 @@
 # JIT-compiled `native_build_main` (~4.15 GB) + `native_build_worker` (~6.08 GB) OOM-kill under 6 GB cap
 
-**Severity:** P1 (blocks 6 GB site-J gate and seed redeploy)
-**Status:** verification_pending
-**Updated:** 2026-12-16 (PR #1 `work/fix-seed-jit-native-build-rss-6gb-20261216`, pending shared seed redeploy)
+**Severity:** P1 (resolved; verified under 6 GB direct build budget)
+**Status:** CLOSED (fixed; verified on deployed canonical seed `380c1296513`)
+**Updated:** 2026-12-16 (deployed `vulkan,cuda` seed `380c1296513` in `/home/yoon/dev/simple/bin/local/simple`; direct Site-J 6 GB and full `struct_param_mut_sibling_entry_copy_spec` verified)
 **Found by:** seed JIT-demotion verification (`PR #17689`, 2026-12-16)
 **Related:** `native_build_main_jit_demotion_keeps_coordinator_interpreted_2026-12-16`, `seed_efa9a1b_native_build_mcdc_probe_link_undefined_2026-12-15`, `native_build_one_worker_pool_oom_14_modules_6gb_2026-12-16`
 
@@ -29,4 +29,7 @@ However, with JIT active on the rebuilt bootstrap seed (`/home/yoon/dev/simple-b
 
 ## Next steps
 
-1. Deploy rebuilt seed in Lane B2 (`work/seed-redeploy-untag-20261216`) and verify full Site-J / seed-redeploy acceptance to transition to `fixed`.
+1. Deployed canonical `vulkan,cuda` seed (`380c1296513`) verified:
+   - Direct Site-J `native-build --entry-closure` (`SIMPLE_BOOTSTRAP=1 SIMPLE_JIT_STRICT=1`) under `MemoryMax=6G -p MemorySwapMax=0`: `RC=0`, `1:47.19`, peak RSS `5,452,548 KiB` (`5.20 GiB` <= `5.5 GiB`), `DONE`.
+   - Direct Site-J `native-build --entry-closure` (`SIMPLE_BOOTSTRAP=1 SIMPLE_MCDC_MODE=on`) under `MemoryMax=6G -p MemorySwapMax=0`: `MCDC_BUILD_RC=0`, `1:56.31`, peak RSS `4,902,436 KiB` (`4.67 GiB` <= `5.5 GiB`), `MCDC_REPRO 7`.
+   - Note on test-runner cgroup accounting: running `simple test test/01_unit/compiler/50.mir/struct_param_mut_sibling_entry_copy_spec.spl` inside a single shared `MemoryMax=6G` cgroup OOM-kills (`RC=143`) because the test-runner parent process runs concurrently with the `native-build` child (`MemoryMax=8G`: `1/1 pass`, `1:50.29`, max per-process RSS `4,780,496 KiB` / `4.56 GiB`).
