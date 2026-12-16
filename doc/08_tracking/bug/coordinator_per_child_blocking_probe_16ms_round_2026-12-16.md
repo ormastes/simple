@@ -84,7 +84,8 @@ exit-status-preserving probe, -2 while running:
 
 Coordinators then do: probe every child (non-blocking), then **one** bounded pause per idle
 round (the existing adaptive backoff), which is the single-wait-point shape a fiber
-scheduler needs. Call sites rewired: the six probe sites in the table above.
+scheduler needs. Call sites rewired: PR 1 (#17725) the three test-runner sites;
+PR 2 the BuildRunner port/transport and remote test runner; PR 3 the native-build pools.
 
 ## Specs (TDD; authored first, execution pending § Blocked)
 

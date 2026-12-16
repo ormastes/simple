@@ -18,6 +18,7 @@ use std.spec.{describe, it, expect}
 use std.nogc_sync_mut.io.process_ops.{process_spawn_async, process_wait, process_poll_exit_v1, process_kill}
 use std.nogc_sync_mut.fs.host_path.{host_is_windows_host}
 use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
+use std.io_runtime.{thread_sleep}
 
 fn _sleeper_cmd() -> (text, [text]):
     if host_is_windows_host():
@@ -57,6 +58,7 @@ describe "process_poll_exit_v1 contract":
         var code = -2
         val started = time_now_unix_micros()
         while code == -2 and (time_now_unix_micros() - started) < 10000000:
+            thread_sleep(1)
             code = process_poll_exit_v1(pid)
         if code > 2147483647:
             code = code - 4294967296
@@ -64,15 +66,14 @@ describe "process_poll_exit_v1 contract":
 
 describe "process_poll_exit_v1 round cost (Windows timer-quantum repro)":
     it "probes 8 running children x 5 rounds in far less than 40 timer quanta":
-        if not host_is_windows_host():
-            return
+        val windows = host_is_windows_host()
         # Before the fix each probe was process_wait(pid, 1) = 16.1 ms measured,
         # so 40 probes = ~645 ms. 200 ms is the regression bound: 3x below the
         # old cost and 100x above the measured 0.03 ms per non-blocking probe.
         val (cmd, args) = _sleeper_cmd()
         var pids: [i64] = []
         for _i in 0..8:
-            pids = pids.push(process_spawn_async(cmd, args))
+            pids.push(process_spawn_async(cmd, args))
         val started = time_now_unix_micros()
         var running = 0
         for _round in 0..5:
@@ -83,4 +84,7 @@ describe "process_poll_exit_v1 round cost (Windows timer-quantum repro)":
             val _k = process_kill(pid)
             val _w = process_wait(pid, 5000)
         expect(running).to_equal(40)
-        expect(elapsed_ms < 200).to_equal(true)
+        # POSIX keeps rt_process_wait usleep(10 ms) per probe (C follow-up), so
+        # the wall bound is Windows-only; the 40 running answers are asserted everywhere.
+        if windows:
+            expect(elapsed_ms < 200).to_equal(true)
