@@ -1,0 +1,228 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-COMPILER
+
+"""
+## Purpose and audience
+Repro + prevention for bug
+`stage2_hir_unresolved_reexport_chase_130s_per_module_2026-12-16`: a re-export
+chase that MISSES through a facade whose import closure is deeper than the
+depth-8 cap (`state.complete == false`) used to be excluded from the REXMEMO
+negative cache, so every importer of that facade re-paid the full walk
+(133-142 s per module in Stage 2 vs 4-23 s). The walk reads only the frozen
+registry, so the truncated answer is reproducible and is now memoized with
+its (complete, valid) outcome, which a hit replays into
+`reexport_walk_complete` / `reexport_walk_valid`.
+Audience: compiler engineers maintaining HIR import and re-export resolution.
+"""
+
+# @tag: unit, compiler, hir, native-safe, perf
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.io_runtime.{file_read}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.frontend.parser_types.{ParserImport, Variant, VariantKind}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module, HirLowering}
+use compiler.hir.hir_lowering._Items.module_import_registration.*
+use compiler.hir.hir_lowering._Items.module_lowering.*
+use compiler.hir.hir_lowering.module_surface.{
+    ModuleSurface,
+    ModuleSurfacesByName
+}
+use compiler.hir.hir_lowering.module_surface_types.{ModuleSurfaceEnum}
+
+val REGISTRATION_SRC = "src/compiler/20.hir/hir_lowering/_Items/module_import_registration.spl"
+
+fn glob_import_of(target: text) -> ParserImport:
+    ParserImport(module: target, items: [], is_lazy: false, span: Span.empty())
+
+fn declared_enum(name: text) -> ModuleSurfaceEnum:
+    ModuleSurfaceEnum(
+        name: name, type_params: [],
+        variants: [Variant(name: "Zero", kind: VariantKind.Tuple([]), span: Span.empty())],
+        visibility: Visibility.Public, is_public: true, span: Span.empty())
+
+fn finish_registry(surfaces: [ModuleSurface]) -> ModuleSurfacesByName:
+    var index_by_name: Dict<text, i64> = {}
+    var ordered_names: [text] = []
+    var ordered_indices: [i64] = []
+    var i = 0
+    while i < surfaces.len():
+        index_by_name[surfaces[i].module_name] = i
+        ordered_names = ordered_names.push(surfaces[i].module_name)
+        ordered_indices = ordered_indices.push(i)
+        i = i + 1
+    ModuleSurfacesByName.from_parts(
+        surfaces, index_by_name, ordered_names, ordered_indices).unwrap()
+
+fn build_deep_glob_chain(chain_len: i64, fanout: i64) -> ModuleSurfacesByName:
+    """Facade 0 reaches mod{i+1} through `use mod{i+1}.*` for chain_len hops,
+    plus `fanout` dead-end leaf siblings per hop; nobody declares `Missing`
+    and only mod1 declares `Known`.
+    chain_len > 8 makes any root miss walk depth-truncated."""
+    var surfaces: [ModuleSurface] = []
+    var leaf_names: [text] = []
+    var i = 0
+    while i < chain_len:
+        var surf = ModuleSurface.empty("deep.mod{i}")
+        surf.content_hash = 1000 + i
+        var imports: [ParserImport] = []
+        var offsets: [i64] = [0]
+        if i + 1 < chain_len:
+            imports = imports.push(glob_import_of("deep.mod{i + 1}"))
+            offsets = offsets.push(0)
+        var f = 0
+        while f < fanout:
+            imports = imports.push(glob_import_of("deep.leaf{i}_{f}"))
+            offsets = offsets.push(0)
+            leaf_names = leaf_names.push("deep.leaf{i}_{f}")
+            f = f + 1
+        surf.imports = imports
+        surf.import_item_offsets = offsets
+        if i == 1:
+            val known = declared_enum("Known")
+            surf.enums["Known"] = known
+            surf.enum_names = ["Known"]
+            surf.enum_values = [known]
+        surfaces = surfaces.push(surf)
+        i = i + 1
+    var l = 0
+    while l < leaf_names.len():
+        var leaf = ModuleSurface.empty(leaf_names[l])
+        leaf.content_hash = 5000 + l
+        surfaces = surfaces.push(leaf)
+        l = l + 1
+    finish_registry(surfaces)
+
+fn build_glob_cycle(cycle_len: i64) -> ModuleSurfacesByName:
+    """mod0 -> mod1 -> ... -> mod0 through glob imports; nobody declares
+    `Missing`. The visited set terminates the walk, so it is complete."""
+    var surfaces: [ModuleSurface] = []
+    var i = 0
+    while i < cycle_len:
+        var surf = ModuleSurface.empty("cyc.mod{i}")
+        surf.content_hash = 2000 + i
+        surf.imports = [glob_import_of("cyc.mod{(i + 1) % cycle_len}")]
+        surf.import_item_offsets = [0, 0]
+        surfaces = surfaces.push(surf)
+        i = i + 1
+    finish_registry(surfaces)
+
+describe "REXMEMO negative cache covers depth-truncated misses (repro)":
+    it "memoizes a truncated miss after one revalidation and replays its outcome":
+        step("A chain of 12 glob hops truncates at depth 8: miss, incomplete, valid")
+        val reg = build_deep_glob_chain(12, 2)
+        var lowering = hirlowering_for_module("deep.consumer", reg)
+        val first = lowering.find_reexport_source(0, "Missing")
+        expect(first.found).to_equal(false)
+        expect(lowering.reexport_walk_complete).to_equal(false)
+        expect(lowering.reexport_walk_valid).to_equal(true)
+        val first_walk_calls = lowering.reexport_chase_calls
+        expect(first_walk_calls > 8).to_equal(true)
+        expect(lowering.reexport_chase_memo_hits).to_equal(0)
+
+        step("The miss is recorded as an unverified -1 with its walk flags")
+        val slot = lowering.reexport_root_memo_lookup("0 Missing")
+        expect(slot >= 0).to_equal(true)
+        expect(lowering.reexport_root_memo_index_values[slot]).to_equal(-1)
+        expect(lowering.reexport_root_memo_walk_flag_values[slot]).to_equal(
+            hir_reexport_walk_flags_v1(false, true))
+
+        step("Second importer revalidates exactly once and promotes the slot to -2")
+        val second = lowering.find_reexport_source(0, "Missing")
+        expect(second.found).to_equal(false)
+        expect(lowering.reexport_chase_memo_hits).to_equal(1)
+        expect(lowering.reexport_chase_calls).to_equal(first_walk_calls * 2)
+        expect(lowering.reexport_root_memo_index_values[slot]).to_equal(-2)
+        expect(lowering.reexport_walk_complete).to_equal(false)
+        expect(lowering.reexport_walk_valid).to_equal(true)
+
+        step("Every later importer is O(1) and still sees an incomplete, valid walk")
+        var importer = 0
+        while importer < 20:
+            lowering.reexport_walk_complete = true
+            lowering.reexport_walk_valid = false
+            val again = lowering.find_reexport_source(0, "Missing")
+            expect(again.found).to_equal(false)
+            expect(lowering.reexport_walk_complete).to_equal(false)
+            expect(lowering.reexport_walk_valid).to_equal(true)
+            importer = importer + 1
+        expect(lowering.reexport_chase_calls).to_equal(first_walk_calls * 2)
+        expect(lowering.reexport_chase_memo_hits).to_equal(21)
+
+        step("A found name through the same truncated closure is unaffected")
+        val known = lowering.find_reexport_source(0, "Known")
+        expect(known.found).to_equal(true)
+        expect(known.module_index).to_equal(1)
+
+    it "bounds the memo to one row per (facade, wanted): no per-importer growth":
+        step("20 importers chasing one truncated miss add exactly one memo row")
+        val reg = build_deep_glob_chain(10, 1)
+        var lowering = hirlowering_for_module("deep.consumer", reg)
+        var importer = 0
+        while importer < 20:
+            lowering.find_reexport_source(0, "Missing")
+            importer = importer + 1
+        expect(lowering.reexport_root_memo_keys.len()).to_equal(1)
+        expect(lowering.reexport_root_memo_walk_flag_values.len()).to_equal(1)
+        expect(lowering.reexport_root_memo_index_values.len()).to_equal(1)
+
+describe "REXMEMO negative cache: similar patterns (prevention)":
+    it "keeps the complete+valid cycle miss on the -1 -> -2 protocol with flags 3":
+        step("A 4-module glob cycle misses completely and validly")
+        val reg = build_glob_cycle(4)
+        var lowering = hirlowering_for_module("cyc.consumer", reg)
+        val first = lowering.find_reexport_source(0, "Missing")
+        expect(first.found).to_equal(false)
+        expect(lowering.reexport_walk_complete).to_equal(true)
+        expect(lowering.reexport_walk_valid).to_equal(true)
+        val first_walk_calls = lowering.reexport_chase_calls
+        expect(first_walk_calls).to_equal(4)
+        val slot = lowering.reexport_root_memo_lookup("0 Missing")
+        expect(lowering.reexport_root_memo_walk_flag_values[slot]).to_equal(3)
+
+        step("Revalidation promotes to -2; later hits stay O(1) and replay complete+valid")
+        lowering.find_reexport_source(0, "Missing")
+        expect(lowering.reexport_root_memo_index_values[slot]).to_equal(-2)
+        lowering.reexport_walk_complete = false
+        lowering.reexport_walk_valid = false
+        lowering.find_reexport_source(0, "Missing")
+        expect(lowering.reexport_chase_calls).to_equal(8)
+        expect(lowering.reexport_walk_complete).to_equal(true)
+        expect(lowering.reexport_walk_valid).to_equal(true)
+
+    it "a planted -1 row without flags defaults to complete+valid and still recovers a hit":
+        val reg = build_deep_glob_chain(10, 0)
+        var lowering = hirlowering_for_module("deep.consumer", reg)
+        lowering.reexport_root_memo_record("0 Known", -1, "")
+        val slot = lowering.reexport_root_memo_lookup("0 Known")
+        expect(lowering.reexport_root_memo_walk_flag_values[slot]).to_equal(3)
+        val recovered = lowering.find_reexport_source(0, "Known")
+        expect(recovered.found).to_equal(true)
+        expect(recovered.module_index).to_equal(1)
+
+    it "resets the flag column with the other memo columns on a registry generation change":
+        val reg = build_glob_cycle(3)
+        var lowering = hirlowering_for_module("cyc.consumer", reg)
+        lowering.find_reexport_source(0, "Missing")
+        expect(lowering.reexport_root_memo_walk_flag_values.len()).to_equal(1)
+        # A registry generation bump drops every memo column together.
+        lowering.module_surfaces.generation = lowering.module_surfaces.generation + 1
+        lowering.find_reexport_source(0, "Other")
+        expect(lowering.reexport_root_memo_keys.len()).to_equal(0)
+        expect(lowering.reexport_root_memo_walk_flag_values.len()).to_equal(0)
+
+    it "source: no miss branch of find_reexport_source is gated on complete+valid":
+        step("The negative record must be unconditional and carry walk flags")
+        val src = file_read(REGISTRATION_SRC)
+        val root_start = src.index_of("me find_reexport_source(facade_index: i64, wanted: text)")
+        val root_end = src.index_of("me reexport_root_memo_lookup(", root_start)
+        expect(root_start >= 0 and root_end > root_start).to_equal(true)
+        val body = src.substring(root_start, root_end)
+        expect(body.contains("elif state.complete and state.valid:")).to_equal(false)
+        expect(body.contains("if recheck_state.complete and recheck_state.valid:")).to_equal(false)
+        expect(body.contains("hir_reexport_walk_flags_v1(state.complete, state.valid)")).to_equal(true)
+        expect(body.contains("hir_reexport_walk_flags_v1(\n                    recheck_state.complete, recheck_state.valid)")).to_equal(true)
+        expect(body.contains("hir_reexport_walk_flags_complete_v1(memo_flags)")).to_equal(true)
+        expect(body.contains("hir_reexport_walk_flags_valid_v1(memo_flags)")).to_equal(true)
