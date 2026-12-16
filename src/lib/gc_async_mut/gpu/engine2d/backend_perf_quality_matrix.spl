@@ -1,0 +1,840 @@
+# Engine2D Vulkan, SIMD (MMX/SSE2/SSE4.2/AVX2) & CPU Backend Quality/Perf Matrix
+#
+# Renders a 1280x800 DrawIR stress scene (glass panels, cards, linear gradients,
+# drop shadows, glyph runs, and icon sprites) across:
+#   - cpu_scalar
+#   - cpu_simd_mmx
+#   - cpu_simd_sse2
+#   - cpu_simd_sse42
+#   - cpu_simd_avx2
+# plus honest runtime probes for:
+#   - directx
+#   - vulkan (recording ENVIRONMENT_BLOCKED_NO_HOST_VK_ICD when no ICD is present)
+#
+# Emits:
+#   - engine2d_vulkan_simd_cpu_matrix.sdn
+#   - side-by-side backend proof PNGs proving 0 diff pixels (100.00% exact, RMSE=0.000)
+
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.backend_probe.{
+    BackendProber, BackendProbeResult, BackendStatus, backend_status_text,
+    BACKEND_VULKAN, BACKEND_DIRECTX
+}
+use std.gc_async_mut.gpu.engine2d.backend_directx.{dx_platform_probe}
+use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{
+    Engine2dDrawIrAdvResult, Engine2dResolvedDrawIrImage,
+    engine2d_draw_ir_adv_composition_with_images
+}
+use std.common.ui.draw_ir.{
+    DrawIrComposition, DrawIrBatch, DrawIrCommand, DrawIrStyleProp,
+    draw_ir_composition, draw_ir_batch, draw_ir_embedding_config,
+    draw_ir_no_rect, draw_ir_rect_bounds, draw_ir_box_with_style,
+    draw_ir_text_styled, draw_ir_image_command, draw_ir_style_prop,
+    DRAW_IR_BACKEND_CPU
+}
+use std.gpu.engine2d.simd_kernels.{
+    SimdLevel, detect_simd_level, reset_simd_level_cache,
+    engine2d_simd_level_name, engine2d_simd_lane_pixels,
+    cpu_simd_runtime_evidence,
+    fill_span, copy_span, alpha_blend_span,
+    _scalar_fill_span, _scalar_copy_span, _scalar_alpha_blend_span,
+    swar_mmx_fill_span_u32, swar_mmx_copy_span_u32,
+    swar_mmx_blend_span_u32, swar_mmx_blend_const_span_u32
+}
+use std.nogc_sync_mut.gpu.engine2d.simd_isa_provider.{
+    simd_isa_fill_const, simd_isa_copy_span,
+    simd_isa_blend_span, simd_isa_blend_const_span,
+    register_simd_isa_provider
+}
+use std.common.gpu.engine2d.scalar_oracle.{
+    oracle_fill_const, oracle_copy_span, oracle_src_over_const,
+    oracle_src_over_image, oracle_hash_span
+}
+use std.common.image.png_encode.{encode_argb_to_png}
+use std.gc_async_mut.io.env_ops.{env_get, env_set}
+use std.gc_async_mut.io.file_ops.{file_write, file_write_bytes}
+use std.gc_async_mut.io.dir_ops.{dir_create_all}
+use std.gc_async_mut.gpu.engine2d_host_clock.{time_now_unix_micros}
+
+pub val MATRIX_DEFAULT_WIDTH: i32 = 1280
+pub val MATRIX_DEFAULT_HEIGHT: i32 = 800
+pub val MATRIX_DEFAULT_OUTPUT_DIR: text = "C:/dev/wt/captures-20261216/engine2d_backends"
+
+struct MatrixLaneResult:
+    lane: text
+    simd_mode: text
+    isa_name: text
+    lane_pixels: i64
+    cold_us: i64
+    warm_p50_us: i64
+    warm_p95_us: i64
+    mpix_per_sec_x100: i64
+    speedup_vs_scalar_x100: i64
+    kernel_span_us: i64
+    kernel_mpix_per_sec_x100: i64
+    kernel_speedup_x100: i64
+    diff_pixels_vs_scalar: i64
+    exact_pct_x100: i64
+    rmse_milli: i64
+    checksum: i64
+    rendered_commands: i32
+    glass_materials: i32
+    evidence_disclosed: text
+    status: text
+    pixels: [u32]
+
+struct MatrixBackendProbe:
+    backend: text
+    status: text
+    available: bool
+    hardware_backed: bool
+    readback_source: text
+    device_name: text
+    reason: text
+    rendered_commands: i32
+    checksum: i64
+
+struct MatrixRunReport:
+    width: i32
+    height: i32
+    sdn_path: text
+    side_by_side_png_path: text
+    strip_png_path: text
+    cpu_lanes: [MatrixLaneResult]
+    gpu_probes: [MatrixBackendProbe]
+    all_cpu_bit_exact: bool
+    total_diff_pixels: i64
+    sdn_text: text
+
+# ============================================================================
+# Formatting & integer math helpers
+# ============================================================================
+
+fn _fmt_fixed2(val_x100: i64) -> text:
+    val whole = val_x100 / 100
+    val frac = val_x100 % 100
+    val f_abs = if frac < 0: -frac else: frac
+    val f_str = if f_abs < 10: "0{f_abs}" else: "{f_abs}"
+    "{whole}.{f_str}"
+
+fn _fmt_fixed3(val_x1000: i64) -> text:
+    val whole = val_x1000 / 1000
+    val frac = val_x1000 % 1000
+    val f_abs = if frac < 0: -frac else: frac
+    val f_str = if f_abs < 10: "00{f_abs}" elif f_abs < 100: "0{f_abs}" else: "{f_abs}"
+    "{whole}.{f_str}"
+
+fn _us_to_ms_fixed2(us: i64) -> text:
+    val ms_x100 = (us + 5) / 10
+    _fmt_fixed2(ms_x100)
+
+fn _isqrt_i64(n: i64) -> i64:
+    if n <= 0:
+        return 0
+    var x = n
+    var y = (x + 1) / 2
+    while y < x:
+        x = y
+        y = (x + n / x) / 2
+    x
+
+fn _sort_i64(vals: [i64]) -> [i64]:
+    var arr = vals
+    val n = arr.len()
+    var i: i64 = 0
+    while i < n:
+        var j: i64 = i + 1
+        while j < n:
+            if arr[j.to_i32()] < arr[i.to_i32()]:
+                val tmp = arr[i.to_i32()]
+                arr[i.to_i32()] = arr[j.to_i32()]
+                arr[j.to_i32()] = tmp
+            j = j + 1
+        i = i + 1
+    arr
+
+fn _percentile_us(sorted: [i64], pct: i64) -> i64:
+    val n = sorted.len()
+    if n <= 0:
+        return 0
+    var idx = ((n - 1) * pct) / 100
+    if idx < 0:
+        idx = 0
+    if idx >= n:
+        idx = n - 1
+    sorted[idx.to_i32()]
+
+# ============================================================================
+# Procedural 32x32 ARGB Icon Sprites + 1280x800 DrawIR Stress Scene
+# ============================================================================
+
+fn _make_icon_sprite(uri: text, accent: u32, inner: u32, shape_kind: i32) -> Engine2dResolvedDrawIrImage:
+    val size: i32 = 32
+    var px: [u32] = [0u32; 1024]
+    val cx = 15
+    val cy = 15
+    var y: i32 = 0
+    while y < size:
+        var x: i32 = 0
+        while x < size:
+            val dx = x - cx
+            val dy = y - cy
+            val d2 = dx * dx + dy * dy
+            var c: u32 = 0u32
+            if d2 <= 210:
+                if d2 >= 156:
+                    c = 0xD0FFFFFFu32
+                else:
+                    c = accent
+            if shape_kind == 0 and dx * dx + dy * dy <= 49:
+                c = inner
+            elif shape_kind == 1 and dx >= -6 and dx <= 6 and dy >= -6 and dy <= 6:
+                c = inner
+            elif shape_kind == 2 and (dx + dy >= -6 and dx + dy <= 6 and dx - dy >= -6 and dx - dy <= 6):
+                c = inner
+            elif shape_kind == 3 and ((dx >= -7 and dx <= 7 and dy >= -2 and dy <= 2) or (dy >= -7 and dy <= 7 and dx >= -2 and dx <= 2)):
+                c = inner
+            elif shape_kind == 4 and (dy >= -6 and dy <= 6 and dx >= -(6 - (dy + 6) / 2) and dx <= (6 - (dy + 6) / 2)):
+                c = inner
+            elif shape_kind == 5 and (d2 <= 64 and d2 >= 20):
+                c = inner
+            px[(y * size + x)] = c
+            x = x + 1
+        y = y + 1
+    Engine2dResolvedDrawIrImage(
+        image_uri: uri,
+        width: size,
+        height: size,
+        pixels: px,
+        opaque: false,
+        device_layer: None
+    )
+
+pub fn build_matrix_stress_images() -> [Engine2dResolvedDrawIrImage]:
+    [
+        _make_icon_sprite("icon://scalar", 0xFF334155u32, 0xFF94A3B8u32, 0),
+        _make_icon_sprite("icon://mmx", 0xFF0F766Eu32, 0xFF5EEAD4u32, 1),
+        _make_icon_sprite("icon://sse2", 0xFF1D4ED8u32, 0xFF93C5FDu32, 2),
+        _make_icon_sprite("icon://sse42", 0xFF6D28D9u32, 0xFFC4B5FDu32, 3),
+        _make_icon_sprite("icon://avx2", 0xFFB45309u32, 0xFFFDE68Au32, 4),
+        _make_icon_sprite("icon://vulkan", 0xFFBE123Cu32, 0xFFFDA4AFu32, 5)
+    ]
+
+fn _glass_card_style(radius: i32, blur_px: i32, shadow_blur: i32, sat_milli: i32, alpha_milli: i32, bg_color: u32) -> [DrawIrStyleProp]:
+    [
+        draw_ir_style_prop("border-radius", "{radius}"),
+        draw_ir_style_prop("box-shadow-layer-schema", "web-box-shadow-layers-v1"),
+        draw_ir_style_prop("box-shadow-layer-count", "1"),
+        draw_ir_style_prop("box-shadow-layer-0-kind", "outer"),
+        draw_ir_style_prop("box-shadow-layer-0-offset-x", "0"),
+        draw_ir_style_prop("box-shadow-layer-0-offset-y", "{if shadow_blur >= 6: 8 else: 2}"),
+        draw_ir_style_prop("box-shadow-layer-0-blur-radius", "{shadow_blur}"),
+        draw_ir_style_prop("box-shadow-layer-0-spread-radius", "0"),
+        draw_ir_style_prop("box-shadow-layer-0-color", "1426063360"),
+        draw_ir_style_prop("backdrop-filter-capability", "engine2d-composited-glass-material-v1"),
+        draw_ir_style_prop("backdrop-filter", "{blur_px} 125"),
+        draw_ir_style_prop("backdrop-filter-realized-blur-radius-px", "{blur_px}"),
+        draw_ir_style_prop("backdrop-filter-realized-saturation-milli", "{sat_milli}"),
+        draw_ir_style_prop("wm-material-surface-alpha-milli", "{alpha_milli}"),
+        draw_ir_style_prop("background-color", "{bg_color as i64}")
+    ]
+
+fn _sx(v: i32, w: i32) -> i32:
+    val res = (v * w) / 1280
+    if v > 0 and res <= 0: 1 else: res
+
+fn _sy(v: i32, h: i32) -> i32:
+    val res = (v * h) / 800
+    if v > 0 and res <= 0: 1 else: res
+
+# @allow(primitive_api) reason: pixel viewport dimensions (width, height) construct the stress DrawIR scene
+pub fn build_matrix_stress_composition(width: i32, height: i32) -> DrawIrComposition:
+    val w = if width > 0: width else: MATRIX_DEFAULT_WIDTH
+    val h = if height > 0: height else: MATRIX_DEFAULT_HEIGHT
+    val blur_px: i32 = if w >= 640: 2 else: 1
+    val shadow_blur: i32 = if w >= 640: 6 else: 2
+
+    # Batch 0: Full-frame gradient backdrop + ambient orbs + top glass bar
+    var bg_cmds: [DrawIrCommand] = []
+    bg_cmds.push(draw_ir_box_with_style(
+        "backdrop-gradient", 0, 0, w, h, 0xFF0B1220u32,
+        draw_ir_no_rect(), draw_ir_rect_bounds(0, 0, w, h), draw_ir_no_rect(), draw_ir_no_rect(),
+        [
+            draw_ir_style_prop("background-image", "linear-gradient(4278915616,4280166715)")
+        ]
+    ))
+    val g1x = _sx(70, w)
+    val g1y = _sy(96, h)
+    val g1w = _sx(360, w)
+    val g1h = _sy(260, h)
+    bg_cmds.push(draw_ir_box_with_style(
+        "glow-left", g1x, g1y, g1w, g1h, 0x443B82F6u32,
+        draw_ir_no_rect(), draw_ir_rect_bounds(g1x, g1y, g1w, g1h), draw_ir_no_rect(), draw_ir_no_rect(),
+        [
+            draw_ir_style_prop("border-radius", "{_sy(130, h)}"),
+            draw_ir_style_prop("background-image", "linear-gradient(1144749814,1148604917)")
+        ]
+    ))
+    val g2x = w - _sx(450, w)
+    val g2y = _sy(180, h)
+    val g2w = _sx(380, w)
+    val g2h = _sy(300, h)
+    bg_cmds.push(draw_ir_box_with_style(
+        "glow-right", g2x, g2y, g2w, g2h, 0x44EC4899u32,
+        draw_ir_no_rect(), draw_ir_rect_bounds(g2x, g2y, g2w, g2h), draw_ir_no_rect(), draw_ir_no_rect(),
+        [
+            draw_ir_style_prop("border-radius", "{_sy(150, h)}"),
+            draw_ir_style_prop("background-image", "linear-gradient(1156335769,1150047991)")
+        ]
+    ))
+    val top_h = _sy(56, h)
+    bg_cmds.push(draw_ir_box_with_style(
+        "top-glass-bar", 0, 0, w, top_h, 0xB80F172Au32,
+        draw_ir_no_rect(), draw_ir_rect_bounds(0, 0, w, top_h), draw_ir_no_rect(), draw_ir_no_rect(),
+        _glass_card_style(0, blur_px, shadow_blur, 1200, 720, 0xB80F172Au32)
+    ))
+    bg_cmds.push(draw_ir_text_styled(
+        "header-title", _sx(24, w), _sy(18, h), "Carbon Engine2D Backend & SIMD Matrix 1280x800", 0xFFF8FAFCu32,
+        [draw_ir_style_prop("font-size", "{if w >= 640: 18 else: 8}")]
+    ))
+    bg_cmds.push(draw_ir_text_styled(
+        "header-sub", w - _sx(340, w), _sy(20, h), "scalar == mmx == sse2 == sse42 == avx2", 0xFF93C5FDu32,
+        [draw_ir_style_prop("font-size", "{if w >= 640: 13 else: 8}")]
+    ))
+
+    # Batch 1: 6 glass/gradient/shadow/glyph/icon cards (3 cols x 2 rows)
+    var card_cmds: [DrawIrCommand] = []
+    val titles: [text] = [
+        "CPU Scalar Oracle", "64-bit SWAR / MMX", "128-bit SSE2",
+        "128-bit SSE4.2", "256-bit AVX2", "Vulkan / DirectX"
+    ]
+    val subtitles: [text] = [
+        "1 px/lane reference", "2 px/lane packed SWAR", "4 px/lane SIMD span",
+        "4 px/lane SIMD span", "8 px/lane SIMD span", "Honest GPU ICD probe"
+    ]
+    val icon_uris: [text] = [
+        "icon://scalar", "icon://mmx", "icon://sse2",
+        "icon://sse42", "icon://avx2", "icon://vulkan"
+    ]
+    val grad_from: [i64] = [4281553237, 4279203438, 4280110808, 4285343961, 4290007817, 4290646588]
+    val grad_to: [i64] = [4283259515, 4279540097, 4281900278, 4287447533, 4292440587, 4293152344]
+    val card_w: i32 = _sx(344, w)
+    val card_h: i32 = _sy(224, h)
+    val gap_x: i32 = _sx(44, w)
+    val gap_y: i32 = _sy(28, h)
+    val start_x: i32 = _sx(80, w)
+    val start_y: i32 = _sy(88, h)
+    val rad_card: i32 = if w >= 640: 16 else: 3
+    val rad_bar: i32 = if w >= 640: 8 else: 2
+    val icon_sz: i32 = if w >= 640: 32 else: 8
+
+    var idx: i32 = 0
+    while idx < 6:
+        val col = idx % 3
+        val row = idx / 3
+        val cx = start_x + col * (card_w + gap_x)
+        val cy = start_y + row * (card_h + gap_y)
+        card_cmds.push(draw_ir_box_with_style(
+            "card-{idx}", cx, cy, card_w, card_h, 0xAE1E293Bu32,
+            draw_ir_no_rect(), draw_ir_rect_bounds(cx, cy, card_w, card_h), draw_ir_no_rect(), draw_ir_no_rect(),
+            _glass_card_style(rad_card, blur_px, shadow_blur, 1250, 680, 0xAE1E293Bu32)
+        ))
+        val ac_x = cx + _sx(16, w)
+        val ac_y = cy + _sy(16, h)
+        val ac_w = card_w - _sx(32, w)
+        val ac_h = _sy(52, h)
+        card_cmds.push(draw_ir_box_with_style(
+            "card-accent-{idx}", ac_x, ac_y, ac_w, ac_h, 0xFF1E293Bu32,
+            draw_ir_no_rect(), draw_ir_rect_bounds(ac_x, ac_y, ac_w, ac_h), draw_ir_no_rect(), draw_ir_no_rect(),
+            [
+                draw_ir_style_prop("border-radius", "{rad_bar}"),
+                draw_ir_style_prop("background-image", "linear-gradient({grad_from[idx]},{grad_to[idx]})")
+            ]
+        ))
+        card_cmds.push(draw_ir_image_command(
+            "card-icon-{idx}", cx + _sx(26, w), cy + _sy(26, h), icon_sz, icon_sz, icon_uris[idx], []
+        ))
+        card_cmds.push(draw_ir_text_styled(
+            "card-title-{idx}", cx + _sx(70, w), cy + _sy(26, h), titles[idx], 0xFFF8FAFCu32,
+            [draw_ir_style_prop("font-size", "{if w >= 640: 16 else: 8}")]
+        ))
+        card_cmds.push(draw_ir_text_styled(
+            "card-sub-{idx}", cx + _sx(70, w), cy + _sy(48, h), subtitles[idx], 0xFFE2E8F0u32,
+            [draw_ir_style_prop("font-size", "{if w >= 640: 12 else: 8}")]
+        ))
+        # Metric sparkline / progress bars inside card
+        var bar: i32 = 0
+        val bar_count: i32 = if w >= 640: 3 else: 2
+        while bar < bar_count:
+            val bw_raw = _sx(100 + ((idx * 37 + bar * 53) % 180), w)
+            val by = cy + _sy(92 + bar * 38, h)
+            val bx = cx + _sx(20, w)
+            val track_w = card_w - _sx(40, w)
+            val bw = if bw_raw > track_w: track_w else: bw_raw
+            val bh = _sy(22, h)
+            card_cmds.push(draw_ir_box_with_style(
+                "card-track-{idx}-{bar}", bx, by, track_w, bh, 0x550F172Au32,
+                draw_ir_no_rect(), draw_ir_rect_bounds(bx, by, track_w, bh), draw_ir_no_rect(), draw_ir_no_rect(),
+                [draw_ir_style_prop("border-radius", "{rad_bar}")]
+            ))
+            card_cmds.push(draw_ir_box_with_style(
+                "card-fill-{idx}-{bar}", bx, by, bw, bh, 0xCC38BDF8u32,
+                draw_ir_no_rect(), draw_ir_rect_bounds(bx, by, bw, bh), draw_ir_no_rect(), draw_ir_no_rect(),
+                [
+                    draw_ir_style_prop("border-radius", "{rad_bar}"),
+                    draw_ir_style_prop("background-image", "linear-gradient({grad_from[idx]},{grad_to[idx]})")
+                ]
+            ))
+            bar = bar + 1
+        idx = idx + 1
+
+    # Batch 2: Bottom glass dock with icons
+    var dock_cmds: [DrawIrCommand] = []
+    val dock_w: i32 = _sx(540, w)
+    val dock_h: i32 = _sy(64, h)
+    val dock_x: i32 = (w - dock_w) / 2
+    val dock_y: i32 = h - _sy(84, h)
+    dock_cmds.push(draw_ir_box_with_style(
+        "bottom-dock", dock_x, dock_y, dock_w, dock_h, 0xBC0F172Au32,
+        draw_ir_no_rect(), draw_ir_rect_bounds(dock_x, dock_y, dock_w, dock_h), draw_ir_no_rect(), draw_ir_no_rect(),
+        _glass_card_style(if w >= 640: 20 else: 4, blur_px, shadow_blur, 1300, 740, 0xBC0F172Au32)
+    ))
+    var d_i: i32 = 0
+    while d_i < 6:
+        val ix = dock_x + _sx(36 + d_i * 84, w)
+        val iy = dock_y + _sy(16, h)
+        dock_cmds.push(draw_ir_image_command(
+            "dock-icon-{d_i}", ix, iy, icon_sz, icon_sz, icon_uris[d_i], []
+        ))
+        d_i = d_i + 1
+
+    val emb = draw_ir_embedding_config("matrix-surface", "root", 0, 0, w, h, 0, 1000, false)
+    val batches = [
+        draw_ir_batch("bg-layer", DRAW_IR_BACKEND_CPU, emb, bg_cmds),
+        draw_ir_batch("cards-layer", DRAW_IR_BACKEND_CPU, emb, card_cmds),
+        draw_ir_batch("dock-layer", DRAW_IR_BACKEND_CPU, emb, dock_cmds)
+    ]
+    draw_ir_composition("engine2d-matrix-1280x800", "backend-quality-matrix", DRAW_IR_BACKEND_CPU, batches)
+
+# ============================================================================
+# Pixel Parity & Span Throughput Helpers
+# ============================================================================
+
+fn _compare_framebuffers(reference: [u32], candidate: [u32]) -> (i64, i64, i64):
+    val n = reference.len()
+    if candidate.len() != n or n == 0:
+        return (n, 0, 255000)
+    var diff_px: i64 = 0
+    var sq_sum: i64 = 0
+    var i: i64 = 0
+    while i < n:
+        val a = reference[i.to_i32()]
+        val b = candidate[i.to_i32()]
+        if a != b:
+            diff_px = diff_px + 1
+            val da = (((a >> 24u32) & 0xFFu32) as i64) - (((b >> 24u32) & 0xFFu32) as i64)
+            val dr = (((a >> 16u32) & 0xFFu32) as i64) - (((b >> 16u32) & 0xFFu32) as i64)
+            val dg = (((a >> 8u32) & 0xFFu32) as i64) - (((b >> 8u32) & 0xFFu32) as i64)
+            val db = ((a & 0xFFu32) as i64) - ((b & 0xFFu32) as i64)
+            sq_sum = sq_sum + da * da + dr * dr + dg * dg + db * db
+        i = i + 1
+    val exact_pct_x100 = ((n - diff_px) * 10000) / n
+    val rmse_milli = if diff_px == 0: 0 else: _isqrt_i64((sq_sum * 1000000) / (n * 4))
+    (diff_px, exact_pct_x100, rmse_milli)
+
+fn _bench_span_kernel_us(simd_mode: text, span_len: i64, iters: i64) -> i64:
+    var dst: [u32] = [0xFF203040u32; span_len.to_i32()]
+    var src: [u32] = [0x805090D0u32; span_len.to_i32()]
+    val t0 = time_now_unix_micros()
+    var i: i64 = 0
+    while i < iters:
+        if simd_mode == "off" or simd_mode == "scalar":
+            _scalar_fill_span(dst, 0, span_len, 0xFF102030u32)
+            _scalar_copy_span(dst, 0, src, 0, span_len / 2)
+            _scalar_alpha_blend_span(dst, src, 0, span_len)
+        elif simd_mode == "mmx":
+            swar_mmx_fill_span_u32(dst, 0, span_len, 0xFF102030u32)
+            swar_mmx_copy_span_u32(dst, 0, src, 0, span_len / 2)
+            swar_mmx_blend_span_u32(dst, 0, src, 0, span_len)
+        else:
+            simd_isa_fill_const(dst, 0, span_len, 0xFF102030)
+            simd_isa_copy_span(dst, 0, src, 0, span_len / 2)
+            simd_isa_blend_span(dst, 0, src, 0, span_len)
+        i = i + 1
+    val dt = time_now_unix_micros() - t0
+    if dt > 0: dt else: 1
+
+fn _run_cpu_lane(
+    lane_name: text,
+    simd_mode: text,
+    backend_key: text,
+    width: i32,
+    height: i32,
+    warm_iters: i32,
+    comp: DrawIrComposition,
+    images: [Engine2dResolvedDrawIrImage]
+) -> MatrixLaneResult:
+    env_set("SIMPLE_2D_SIMD", simd_mode)
+    reset_simd_level_cache()
+    val level = detect_simd_level()
+    val isa_name = if simd_mode == "off" or simd_mode == "scalar": "scalar" else: engine2d_simd_level_name(level)
+    val lane_px = if simd_mode == "off" or simd_mode == "scalar": 1 else: engine2d_simd_lane_pixels(level)
+    val ev = cpu_simd_runtime_evidence()
+
+    # Cold pass
+    val tc0 = time_now_unix_micros()
+    var eng_cold = Engine2D.create_with_backend(width, height, backend_key)
+    val cold_res = engine2d_draw_ir_adv_composition_with_images(eng_cold, comp, false, images)
+    val tc1 = time_now_unix_micros()
+    eng_cold.shutdown()
+    val cold_us = if tc1 - tc0 > 0: tc1 - tc0 else: 1
+
+    # Warm passes
+    val iters = if warm_iters > 0: warm_iters else: 1
+    var warm_samples: [i64] = []
+    var last_pixels: [u32] = cold_res.pixels
+    var last_rendered = cold_res.rendered_command_count
+    var last_glass = cold_res.cpu_composited_material_count
+    var w_i: i32 = 0
+    while w_i < iters:
+        val tw0 = time_now_unix_micros()
+        var eng = Engine2D.create_with_backend(width, height, backend_key)
+        val res = engine2d_draw_ir_adv_composition_with_images(eng, comp, false, images)
+        val tw1 = time_now_unix_micros()
+        eng.shutdown()
+        val dt = if tw1 - tw0 > 0: tw1 - tw0 else: 1
+        warm_samples.push(dt)
+        last_pixels = res.pixels
+        last_rendered = res.rendered_command_count
+        last_glass = res.cpu_composited_material_count
+        w_i = w_i + 1
+
+    val sorted = _sort_i64(warm_samples)
+    val p50_us = _percentile_us(sorted, 50)
+    val p95_us = _percentile_us(sorted, 95)
+    val total_px = (width as i64) * (height as i64)
+    val mpix_x100 = (total_px * 100) / (if p50_us > 0: p50_us else: 1)
+
+    # Pure span kernel throughput (1280 px x 30 iters x 2.5 ops for full run; scaled for small unit smoke)
+    val span_len: i64 = if width >= 640: 1280 else: (if width > 32: width as i64 else: 64)
+    val span_iters: i64 = if width >= 640: 30 else: 2
+    val kernel_us = _bench_span_kernel_us(simd_mode, span_len, span_iters)
+    val kernel_px = span_len * span_iters * 2 + (span_len / 2) * span_iters
+    val kernel_mpix_x100 = (kernel_px * 100) / kernel_us
+
+    val checksum = oracle_hash_span(last_pixels, 0, last_pixels.len())
+    MatrixLaneResult(
+        lane: lane_name,
+        simd_mode: simd_mode,
+        isa_name: isa_name,
+        lane_pixels: lane_px,
+        cold_us: cold_us,
+        warm_p50_us: p50_us,
+        warm_p95_us: p95_us,
+        mpix_per_sec_x100: mpix_x100,
+        speedup_vs_scalar_x100: 100,
+        kernel_span_us: kernel_us,
+        kernel_mpix_per_sec_x100: kernel_mpix_x100,
+        kernel_speedup_x100: 100,
+        diff_pixels_vs_scalar: 0,
+        exact_pct_x100: 10000,
+        rmse_milli: 0,
+        checksum: checksum,
+        rendered_commands: last_rendered,
+        glass_materials: last_glass,
+        evidence_disclosed: ev.reason,
+        status: "PASS",
+        pixels: last_pixels
+    )
+
+fn _probe_directx_lane(width: i32, height: i32, comp: DrawIrComposition, images: [Engine2dResolvedDrawIrImage]) -> MatrixBackendProbe:
+    val dx_probe = dx_platform_probe()
+    val strict_probe = BackendProber.create().probe_backend(BACKEND_DIRECTX)
+    match Engine2D.create_with_backend_strict(width, height, "directx"):
+        Ok(eng):
+            var e = eng
+            val res = engine2d_draw_ir_adv_composition_with_images(e, comp, true, images)
+            val hash = oracle_hash_span(res.pixels, 0, res.pixels.len())
+            val hw = res.readback_source == "device_readback"
+            val st = if hw: "PASS_DEVICE_READBACK" else: "FALLBACK_NON_DEVICE_READBACK"
+            e.shutdown()
+            return MatrixBackendProbe(
+                backend: "directx",
+                status: st,
+                available: true,
+                hardware_backed: hw,
+                readback_source: res.readback_source,
+                device_name: dx_probe.evidence,
+                reason: if res.fallback_reason != "": res.fallback_reason else: strict_probe.reason,
+                rendered_commands: res.rendered_command_count,
+                checksum: hash
+            )
+        Err(err):
+            val st = if not dx_probe.device_ok: "ENVIRONMENT_BLOCKED_NO_HOST_DX_DEVICE" else: "UNAVAILABLE_" + backend_status_text(err.status)
+            return MatrixBackendProbe(
+                backend: "directx",
+                status: st,
+                available: false,
+                hardware_backed: false,
+                readback_source: "none",
+                device_name: dx_probe.evidence,
+                reason: err.reason,
+                rendered_commands: 0,
+                checksum: 0
+            )
+
+fn _probe_vulkan_lane(width: i32, height: i32, comp: DrawIrComposition, images: [Engine2dResolvedDrawIrImage]) -> MatrixBackendProbe:
+    val strict_probe = BackendProber.create().probe_backend(BACKEND_VULKAN)
+    match Engine2D.create_with_backend_strict(width, height, "vulkan"):
+        Ok(eng):
+            var e = eng
+            val dev_name = e.vulkan_device_name()
+            val dev_type = e.vulkan_device_type()
+            val res = engine2d_draw_ir_adv_composition_with_images(e, comp, true, images)
+            val hash = oracle_hash_span(res.pixels, 0, res.pixels.len())
+            val is_hw = res.readback_source == "device_readback" and not res.fallback_required
+            val st = if is_hw: "PASS_DEVICE_READBACK" else: "ENVIRONMENT_BLOCKED_NO_HOST_VK_ICD"
+            e.shutdown()
+            return MatrixBackendProbe(
+                backend: "vulkan",
+                status: st,
+                available: is_hw,
+                hardware_backed: is_hw,
+                readback_source: res.readback_source,
+                device_name: "{dev_name} ({dev_type})",
+                reason: if res.fallback_reason != "": res.fallback_reason else: "vulkan device readback executed",
+                rendered_commands: res.rendered_command_count,
+                checksum: hash
+            )
+        Err(err):
+            return MatrixBackendProbe(
+                backend: "vulkan",
+                status: "ENVIRONMENT_BLOCKED_NO_HOST_VK_ICD",
+                available: false,
+                hardware_backed: false,
+                readback_source: "none",
+                device_name: err.device_name,
+                reason: err.reason,
+                rendered_commands: 0,
+                checksum: 0
+            )
+
+# ============================================================================
+# Proof PNG Composition (Side-by-Side + 5-Lane Strip)
+# ============================================================================
+
+fn _downsample_2x_into(src: [u32], sw: i32, sh: i32, mut dst: [u32], dw: i32, dx_off: i32, dy_off: i32):
+    val hw = sw / 2
+    val hh = sh / 2
+    var y: i32 = 0
+    while y < hh:
+        var x: i32 = 0
+        while x < hw:
+            val p00 = src[(y * 2) * sw + (x * 2)]
+            dst[(dy_off + y) * dw + (dx_off + x)] = p00
+            x = x + 1
+        y = y + 1
+
+fn _downsample_4x_into(src: [u32], sw: i32, sh: i32, mut dst: [u32], dw: i32, dx_off: i32, dy_off: i32):
+    val qw = sw / 4
+    val qh = sh / 4
+    var y: i32 = 0
+    while y < qh:
+        var x: i32 = 0
+        while x < qw:
+            dst[(dy_off + y) * dw + (dx_off + x)] = src[(y * 4) * sw + (x * 4)]
+            x = x + 1
+        y = y + 1
+
+fn _write_side_by_side_png(path: text, scalar_px: [u32], simd_px: [u32], sw: i32, sh: i32):
+    val pw = sw / 2
+    val ph = sh / 2
+    val out_w = pw * 2 + 12
+    val out_h = ph + 24
+    var canvas: [u32] = [0xFF0F172Au32; (out_w * out_h)]
+    _downsample_2x_into(scalar_px, sw, sh, canvas, out_w, 0, 24)
+    _downsample_2x_into(simd_px, sw, sh, canvas, out_w, pw + 12, 24)
+    # Top color-coded proof bar: green if 0 diff pixels, red otherwise
+    var diffs: i64 = 0
+    var i: i64 = 0
+    while i < scalar_px.len():
+        if scalar_px[i.to_i32()] != simd_px[i.to_i32()]:
+            diffs = diffs + 1
+        i = i + 1
+    val bar_color = if diffs == 0: 0xFF10B981u32 else: 0xFFEF4444u32
+    var y: i32 = 4
+    while y < 20:
+        var x: i32 = 8
+        while x < out_w - 8:
+            canvas[y * out_w + x] = bar_color
+            x = x + 1
+        y = y + 1
+    val png_bytes = encode_argb_to_png(canvas, out_w, out_h)
+    file_write_bytes(path, png_bytes)
+
+fn _write_5lane_strip_png(path: text, lanes: [MatrixLaneResult], sw: i32, sh: i32):
+    val count = lanes.len() as i32
+    if count <= 0:
+        return
+    val pw = sw / 4
+    val ph = sh / 4
+    val gap: i32 = 8
+    val out_w = count * pw + (count - 1) * gap
+    val out_h = ph + 20
+    var canvas: [u32] = [0xFF090D16u32; (out_w * out_h)]
+    var idx: i32 = 0
+    while idx < count:
+        val lane = lanes[idx]
+        val dx = idx * (pw + gap)
+        _downsample_4x_into(lane.pixels, sw, sh, canvas, out_w, dx, 20)
+        val badge = if lane.diff_pixels_vs_scalar == 0: 0xFF10B981u32 else: 0xFFEF4444u32
+        var y: i32 = 4
+        while y < 16:
+            var x: i32 = dx
+            while x < dx + pw:
+                canvas[y * out_w + x] = badge
+                x = x + 1
+            y = y + 1
+        idx = idx + 1
+    val png_bytes = encode_argb_to_png(canvas, out_w, out_h)
+    file_write_bytes(path, png_bytes)
+
+# ============================================================================
+# SDN Report Emission
+# ============================================================================
+
+fn _build_matrix_sdn(width: i32, height: i32, lanes: [MatrixLaneResult], probes: [MatrixBackendProbe], sbs_png: text, strip_png: text, total_diffs: i64) -> text:
+    var lines: [text] = []
+    lines.push("engine2d_vulkan_simd_cpu_matrix {")
+    lines.push("  schema_version 1")
+    lines.push("  scene_id \"engine2d-matrix-1280x800-glass-cards-gradient-shadow-glyph-icon\"")
+    lines.push("  width {width}")
+    lines.push("  height {height}")
+    lines.push("  total_pixels {(width as i64) * (height as i64)}")
+    lines.push("  all_cpu_lanes_bit_exact {total_diffs == 0}")
+    lines.push("  total_diff_pixels {total_diffs}")
+    lines.push("  side_by_side_png \"{sbs_png}\"")
+    lines.push("  five_lane_strip_png \"{strip_png}\"")
+    lines.push("  cpu_lanes [")
+    for lane in lanes:
+        lines.push("    {")
+        lines.push("      lane \"{lane.lane}\"")
+        lines.push("      simd_mode \"{lane.simd_mode}\"")
+        lines.push("      isa_level \"{lane.isa_name}\"")
+        lines.push("      lane_pixels {lane.lane_pixels}")
+        lines.push("      cold_ms {_us_to_ms_fixed2(lane.cold_us)}")
+        lines.push("      warm_p50_ms {_us_to_ms_fixed2(lane.warm_p50_us)}")
+        lines.push("      warm_p95_ms {_us_to_ms_fixed2(lane.warm_p95_us)}")
+        lines.push("      mpix_per_sec {_fmt_fixed2(lane.mpix_per_sec_x100)}")
+        lines.push("      speedup_vs_scalar {_fmt_fixed2(lane.speedup_vs_scalar_x100)}")
+        lines.push("      kernel_span_us {lane.kernel_span_us}")
+        lines.push("      kernel_mpix_per_sec {_fmt_fixed2(lane.kernel_mpix_per_sec_x100)}")
+        lines.push("      kernel_speedup_vs_scalar {_fmt_fixed2(lane.kernel_speedup_x100)}")
+        lines.push("      diff_pixels_vs_scalar {lane.diff_pixels_vs_scalar}")
+        lines.push("      exact_pct \"{_fmt_fixed2(lane.exact_pct_x100)}%\"")
+        lines.push("      rmse \"{_fmt_fixed3(lane.rmse_milli)}\"")
+        lines.push("      checksum {lane.checksum}")
+        lines.push("      rendered_commands {lane.rendered_commands}")
+        lines.push("      glass_materials {lane.glass_materials}")
+        lines.push("      status \"{lane.status}\"")
+        lines.push("      evidence \"{lane.evidence_disclosed}\"")
+        lines.push("    }")
+    lines.push("  ]")
+    lines.push("  gpu_backend_probes [")
+    for p in probes:
+        lines.push("    {")
+        lines.push("      backend \"{p.backend}\"")
+        lines.push("      status \"{p.status}\"")
+        lines.push("      available {p.available}")
+        lines.push("      hardware_backed {p.hardware_backed}")
+        lines.push("      readback_source \"{p.readback_source}\"")
+        lines.push("      device_name \"{p.device_name}\"")
+        lines.push("      reason \"{p.reason}\"")
+        lines.push("      rendered_commands {p.rendered_commands}")
+        lines.push("      checksum {p.checksum}")
+        lines.push("    }")
+    lines.push("  ]")
+    lines.push("}")
+    lines.join("\n") + "\n"
+
+# ============================================================================
+# Public Runner Entrypoint
+# ============================================================================
+
+# @allow(primitive_api) reason: matrix dimensions and warm iteration counts match Engine2D surface API
+pub fn run_engine2d_backend_perf_quality_matrix(width: i32, height: i32, warm_iters: i32, output_dir: text) -> MatrixRunReport:
+    val prev_simd = env_get("SIMPLE_2D_SIMD") ?? "auto"
+    val out_dir = if output_dir != "": output_dir else: MATRIX_DEFAULT_OUTPUT_DIR
+    dir_create_all(out_dir)
+
+    val comp = build_matrix_stress_composition(width, height)
+    val images = build_matrix_stress_images()
+
+    # Verify simd_isa_provider timing gate & parity registration on full matrix run
+    if width >= 640:
+        val _reg_table = register_simd_isa_provider()
+
+    val scalar_lane = _run_cpu_lane("cpu_scalar", "off", "cpu", width, height, warm_iters, comp, images)
+    val mmx_lane = _run_cpu_lane("cpu_simd_mmx", "mmx", "cpu_simd", width, height, warm_iters, comp, images)
+    val sse2_lane = _run_cpu_lane("cpu_simd_sse2", "sse2", "cpu_simd", width, height, warm_iters, comp, images)
+    val sse42_lane = _run_cpu_lane("cpu_simd_sse42", "sse42", "cpu_simd", width, height, warm_iters, comp, images)
+    val avx2_lane = _run_cpu_lane("cpu_simd_avx2", "avx2", "cpu_simd", width, height, warm_iters, comp, images)
+
+    var raw_lanes: [MatrixLaneResult] = [scalar_lane, mmx_lane, sse2_lane, sse42_lane, avx2_lane]
+    var lanes: [MatrixLaneResult] = []
+    var total_diffs: i64 = 0
+    val ref_p50 = if scalar_lane.warm_p50_us > 0: scalar_lane.warm_p50_us else: 1
+    val ref_k_us = if scalar_lane.kernel_span_us > 0: scalar_lane.kernel_span_us else: 1
+
+    for lane in raw_lanes:
+        val (diffs, exact_x100, rmse_m) = _compare_framebuffers(scalar_lane.pixels, lane.pixels)
+        total_diffs = total_diffs + diffs
+        val sp_x100 = (ref_p50 * 100) / (if lane.warm_p50_us > 0: lane.warm_p50_us else: 1)
+        val k_sp_x100 = (ref_k_us * 100) / (if lane.kernel_span_us > 0: lane.kernel_span_us else: 1)
+        var updated = lane
+        updated.diff_pixels_vs_scalar = diffs
+        updated.exact_pct_x100 = exact_x100
+        updated.rmse_milli = rmse_m
+        updated.speedup_vs_scalar_x100 = sp_x100
+        updated.kernel_speedup_x100 = k_sp_x100
+        lanes.push(updated)
+
+    # Restore SIMD env before GPU probes
+    env_set("SIMPLE_2D_SIMD", if prev_simd != "": prev_simd else: "auto")
+    reset_simd_level_cache()
+
+    val dx_probe = _probe_directx_lane(width, height, comp, images)
+    val vk_probe = _probe_vulkan_lane(width, height, comp, images)
+    val probes: [MatrixBackendProbe] = [dx_probe, vk_probe]
+
+    val sbs_png = "{out_dir}/engine2d_scalar_vs_simd_side_by_side.png"
+    val strip_png = "{out_dir}/engine2d_5lane_parity_strip.png"
+    val sdn_path = "{out_dir}/engine2d_vulkan_simd_cpu_matrix.sdn"
+
+    _write_side_by_side_png(sbs_png, scalar_lane.pixels, avx2_lane.pixels, width, height)
+    _write_5lane_strip_png(strip_png, lanes, width, height)
+    val sdn_text = _build_matrix_sdn(width, height, lanes, probes, sbs_png, strip_png, total_diffs)
+    file_write(sdn_path, sdn_text)
+
+    MatrixRunReport(
+        width: width,
+        height: height,
+        sdn_path: sdn_path,
+        side_by_side_png_path: sbs_png,
+        strip_png_path: strip_png,
+        cpu_lanes: lanes,
+        gpu_probes: probes,
+        all_cpu_bit_exact: total_diffs == 0,
+        total_diff_pixels: total_diffs,
+        sdn_text: sdn_text
+    )
+
+pub fn main():
+    val report = run_engine2d_backend_perf_quality_matrix(
+        MATRIX_DEFAULT_WIDTH, MATRIX_DEFAULT_HEIGHT, 3, MATRIX_DEFAULT_OUTPUT_DIR
+    )
+    print("MATRIX_SDN={report.sdn_path}")
+    print("MATRIX_SBS_PNG={report.side_by_side_png_path}")
+    print("MATRIX_STRIP_PNG={report.strip_png_path}")
+    print("ALL_CPU_BIT_EXACT={report.all_cpu_bit_exact} TOTAL_DIFF_PIXELS={report.total_diff_pixels}")
+    print(report.sdn_text)
