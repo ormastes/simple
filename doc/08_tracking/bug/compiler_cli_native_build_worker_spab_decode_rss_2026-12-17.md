@@ -1,4 +1,4 @@
-# Compiler-CLI native-build worker reaches 5.6 GB: `.spab` round-trip decode retains GBs per module
+# Compiler-CLI native-build worker reaches 5.5 GiB: `.spab` round-trip decode retains GBs per module
 
 - **Date:** 2026-12-17
 - **Status:** fix-implemented-verification-pending (source fix on
@@ -20,12 +20,14 @@ Under `systemd-run -p MemoryMax=8G -p MemorySwapMax=0`, sampled every second:
 | 1 | 2.69 GB |
 | 2 | 3.18 GB |
 | 3 | 3.85 GB (same value in two runs: deterministic) |
-| 4 | 5.67 GB |
+| 4 | 5665 MiB (5.53 GiB) |
 
 Worker baseline is ~2.0-2.5 GB. The peaks are short spikes: worker 3 goes
-1.47 -> 3.85 -> 1.54 GB within 4 s. Coordinator 0.9-1.7 GB. Tree sum peaked at
-7.6 GB in run 1, and run 2 was OOM-killed at 8 GB. So the tree crosses 6 GiB,
-and so does a single worker.
+1.47 -> 3.85 -> 1.54 GB within 4 s. Coordinator 0.9-1.7 GB. The tree sum
+peaked at 7.6 GB in run 1 (clean), so the **tree** crosses the 6 GiB budget.
+The largest single worker, 5.53 GiB, stays under 6 GiB by itself. Run 2 was
+OOM-killed at 8 GB, but gdb was attached to its worker, so treat that run as
+instrumented, not as a clean measurement.
 
 The worker is **native** code (`stage2 run src/app/cli/native_build_worker.spl`
 dispatches into compiled-in symbols). It is not the HIR interpreter, so
@@ -84,7 +86,7 @@ code only. A Stage 3 built by Stage 2 would not carry it.
 
 ## Evidence
 
-Probe `build/probe/decode_probe.spl` (not committed). It encodes N pool
+Probe `test/01_unit/compiler/frontend/packed_ast/spab_decode_retention_probe.spl`. It encodes N pool
 sections, then runs `flat_packed_decode_lines_v1` inside
 `transient_scope_begin/end` and reads `VmHWM`. It was built with the
 Stage 2 seed lane above.
@@ -98,6 +100,11 @@ Stage 2 seed lane above.
 On the 3.0 MB input, the whole probe (encode, which includes a decode, plus a
 second decode) took wall 3.7 s -> 1.25 s and max RSS 2.07 GB -> 0.25 GB.
 `rt_array_copy` calls during decode fell from 211 to 10.
+
+The pure-Simple lane (Stage 2 `stage2-s6` native-building the same probe) has
+no regression. Before and after the fix, it round-trips. The 1.0 MB blob
+holds 21.4 MB in both cases, with wall 1.50 s -> 1.27 s. The string-heavy
+blob holds 102 MB in both cases, with wall 4.18 s -> 3.42 s.
 
 Specs (seed runner, `SIMPLE_LIB=src`) all pass after the fix:
 flat_pool_packed_v1 10/10, spab_hit_path 4/4, spab_custom_primitive_restore
@@ -122,4 +129,18 @@ failures on unmodified `origin/release/1.0.0`), so the fix does not cause them.
   `native_array_copy_leaks_2026-10-20`).
 - Each worker re-runs parse and HIR for all 1955 modules to compile 64. That is
   about 30 serial workers, each parsing 80-100 cache-missed files.
-- Verification needs a Stage 2 rebuilt from this source, then the repro above.
+- The same files are stored again by successive workers. The cache-missed
+  file sets of workers 1/2 and 2/3 overlap by 29 and 35 files, and
+  `process_ops.spl` is parsed and stored in every worker. This is unexplained.
+- A Stage-2-built reader rejected all 11 real cached blobs tried with
+  `section 0 checksum mismatch`. Freshly encoded blobs round-trip, so the
+  mismatch is in the reader or a writer/reader hash difference. This is
+  unexplained.
+- `spab_xref_set_once_spec` fails 2/4 on unmodified `origin/release/1.0.0`;
+  this change does not cause it.
+- **This fix is necessary, not shown sufficient.** After it, a worker can
+  still reach roughly 2.5 GB baseline + 1.2 GB MIR spike, beside a 0.9-1.7 GB
+  coordinator, which is near 6 GB. Verifying needs a Stage 2 rebuilt from this
+  source, then the repro above.
+- The tracked probe is
+  `test/01_unit/compiler/frontend/packed_ast/spab_decode_retention_probe.spl`.

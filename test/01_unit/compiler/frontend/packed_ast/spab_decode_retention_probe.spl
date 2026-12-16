@@ -1,0 +1,65 @@
+# Retention probe for flat_packed_decode_lines_v1 (not a spec: the seed
+# interpreter's heap counters read 0 here, so the red exists only on a native
+# lane). Bug: doc/08_tracking/bug/compiler_cli_native_build_worker_spab_decode_rss_2026-12-17.md
+#
+# Build on the lane that builds Stage 2 (seed with the llvm feature):
+#   SIMPLE_LIB=src SIMPLE_BOOTSTRAP=1 SIMPLE_NATIVE_BUILD_RUST=1 <stage2-runtime-authority/simple> \
+#     native-build test/01_unit/compiler/frontend/packed_ast/spab_decode_retention_probe.spl \
+#     --backend llvm --cache-dir <dir> -o <out>
+#   <out> <sections> <ints-per-section> <strings-per-section>
+# The probe decodes inside a transient array scope (as the worker's parse
+# scope does) and prints the VmHWM growth. Measured 2026-12-17, aarch64:
+#   100 1000 500  (1.0 MB blob): before fix 349 MB, after 32 MB
+#   100 1 3000    (1.2 MB blob): before fix 953 MB, after 74 MB
+# Sections must stay <= 127 (family 1 allows 255 pool ids, two per section).
+use compiler.frontend.core.flat_pool_codec.{FLAT_POOL_CODEC_VERSION, flat_pool_type_trace_arm_v1,
+    flat_pool_type_trace_take_v1, flat_pool_type_trace_family_v1, flat_pool_enc_i64,
+    flat_pool_enc_text}
+use compiler.frontend.core.flat_pool_packed_v1.{flat_packed_encode_v1, flat_packed_decode_lines_v1,
+    SpabDigestV1}
+use std.nogc_sync_mut.io_runtime.{file_read, get_args}
+use std.nogc_async_mut.sffi.transient.{transient_scope_begin, transient_scope_end}
+
+fn status_kib(key: text) -> i64:
+    for line in file_read("/proc/self/status").split("\n"):
+        if line.starts_with(key):
+            return line.substring(key.len(), line.len()).trim().replace(" kB", "").to_int() ?? -1
+    -1
+
+fn main() -> i64:
+    val args = get_args()
+    val n_sec = (args[args.len() - 3]).to_int() ?? 100
+    val n_int = (args[args.len() - 2]).to_int() ?? 100
+    val n_str = (args[args.len() - 1]).to_int() ?? 100
+    flat_pool_type_trace_arm_v1()
+    var parts: [text] = [FLAT_POOL_CODEC_VERSION + "\n"]
+    flat_pool_type_trace_family_v1(1)
+    var k = 0
+    while k < n_sec:
+        var ints: [i64] = []
+        var strs: [text] = []
+        var j = 0
+        while j < n_int:
+            ints.push(j * 7 + k)
+            j = j + 1
+        j = 0
+        while j < n_str:
+            strs.push("name_{j % 997}")
+            j = j + 1
+        parts.push(flat_pool_enc_i64(ints))
+        parts.push(flat_pool_enc_text(strs))
+        k = k + 1
+    val lines = parts.join("")
+    val trace = flat_pool_type_trace_take_v1()
+    val dg = [SpabDigestV1(subject: 1, algo: 1, hex: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"),
+        SpabDigestV1(subject: 2, algo: 1, hex: "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100")]
+    val packed = flat_packed_encode_v1(lines, trace, dg, "0123456789abcdef0123456789abcdef")
+    val h0 = status_kib("VmHWM:")
+    val r0 = status_kib("VmRSS:")
+    val began = transient_scope_begin()
+    val back = flat_packed_decode_lines_v1(packed, [])
+    val h1 = status_kib("VmHWM:")
+    val ok = back == lines
+    val _e = transient_scope_end()
+    print "decode_probe: scope={began} sections={trace.len()} blob_bytes={packed.len()} lines_bytes={lines.len()} roundtrip={ok} rss0_kib={r0} hwm_growth_kib={h1 - h0}"
+    0
