@@ -4,7 +4,10 @@
 //! `copy_struct_array_fields`) was emitted right after the `AggregateCopy`,
 //! before any presence test, and loaded field 0 of a nil block (Stage 2 SEGV
 //! in `_bind_module_constants`). The field copies must sit behind a presence
-//! branch.
+//! branch. A value struct read from a field or index place is no longer
+//! planned (stored_array_copy.rs `struct_local`), so the fixture copies the
+//! possibly-nil LOCAL: `var found = self.env[k]; val existing = found` with
+//! `found` written later.
 //!
 //! Expected values are the tree-walk interpreter's.
 
@@ -32,11 +35,14 @@ impl Ctx:
         var bound = 0
         var i = 0
         while i < names.len():
-            val existing = self.env[names[i]]
+            var found = self.env[names[i]]
+            val existing = found
             val bind_name = not existing.?
             if bind_name:
                 self.bind(names[i], Sch(vars: [i], ty: i))
                 bound = bound + 1
+            else:
+                found.vars.push(i)
             i = i + 1
         bound
 "#;
