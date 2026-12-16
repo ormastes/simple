@@ -296,3 +296,18 @@ pre-placement probe can block the serve loop past the cs client's 10 s read),
 `caret_auto_place_skips_stale_second_worker_2026-12-16` (P3),
 `caret_orchestrator_stop_no_drain_opt_in_2026-12-16` (feature; Ruling R-a: stop
 correctly leaves workers it did not start).
+
+## cs command sweep (verified 2026-12-16; line loop/stdin and control port only; keybindings and mouse not exercised, no pty)
+
+Run on `bin/local/simple.prev-20261216` (the then-current seed had the http_server
+spawn-handle-0 regression fixed by #17842), stub `claude`/`codex` on PATH. Line loop (`printf ... | <seed> run
+src/app/llm_caret/cs_main.spl <session>`) is the cheap way to drive commands:
+/pin /unpin /max /min /restore /split /send /tell /all /broadcast /monitor
+(--sdn/--json) /inspect /key-to /crashed /containers /reap /relaunch /cleanup-old
+/sub list /capabilities /close and unknown-command all answer as documented. Headless `--control-port N` plus `--ctl N <cmd>`,
+`--monitor N [--human|--sdn|--json] [tgt]`, `--screen N [tgt]` all work and
+`--ctl N /quit` ends the server. (/browser, /caret continue, /a2ui, /split also answered in a manual run, not in the spec.) Repeatable spec:
+`test/03_system/app/llm_caret/cs_command_sweep_system_spec.spl`.
+Trap: client output is buried under visibility/parser warnings; read the tail.
+The unreachable OpenNewSession/OpenHostPicker mouse arms in cs_main were deleted
+(bug cs_mouse_open_new_session_variants_no_producer_2026-12-16; no cs layout emits those controls; openers are Ctrl+G c / Ctrl+G a / /new-session).

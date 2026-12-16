@@ -1,6 +1,6 @@
 # editor_controller_spec call-hierarchy scenarios fed malformed JSON by `}}` literal collapse (2026-12-08)
 
-- **Status:** OPEN (P2) — blocked on `string_literal_nested_json_drops_closing_brace_silently_2026-11-12`
+- **Status:** CLOSED (P2) — 2026-12-16: triple-quoted call-hierarchy fixtures in `editor_controller_spec.spl` + `editor_call_hierarchy_collapse_state_not_preserved_2026_12_12` fixed (#16500); `test/03_system/gui/editor_controller_spec.spl` 94/94 PASS and `test/01_unit/compiler/lexer_brace_json_concat_prevention_spec.spl` 4/4 PASS on deployed canonical seed `380c1296513`.
 - **Class:** (c) seed lexer limitation, not an editor product defect
 - **Area:** string-literal lexing (W-STR-BRACE-001), seed `src/compiler_rust/parser/src/lexer/`
 
