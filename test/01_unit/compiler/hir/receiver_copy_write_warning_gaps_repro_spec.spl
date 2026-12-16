@@ -1,0 +1,117 @@
+"""
+# Reproducer for receiver_copy_write_warning_gaps_2026-12-15
+
+Covers all four W_RECEIVER_COPY_WRITE policy rules via
+`compiler.hir.hir_lowering.receiver_copy_write`:
+1. `mut` parameters (`mut x: T` and `x: mut T`) matched positionally and by
+   keyword argument on `self` and `self.field`.
+2. Method-call form (`self.field.inc()`, `self.inc()`) formatting.
+3. Bare `self = ...` reassignment in plain `fn` vs non-self assignment.
+4. `tldr` `is_mutable` routing (`receiver_copy_write_tldr_requires_body`).
+"""
+# @req REQ-SSPEC-UNIT
+use std.spec.*
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{SymbolId, HirType, HirTypeKind}
+use compiler.hir.hir_definitions.{HirExpr, HirExprKind, HirCallArg}
+use compiler.hir.hir_lowering.receiver_copy_write.{
+    receiver_copy_write_root_kind,
+    receiver_copy_write_is_bare_self_assign,
+    receiver_copy_write_mut_param_indices,
+    receiver_copy_write_mut_param_names,
+    receiver_copy_write_match_mut_arg_root,
+    receiver_copy_write_arg_warning,
+    receiver_copy_write_method_warning,
+    receiver_copy_write_self_assign_warning,
+    receiver_copy_write_tldr_requires_body
+}
+
+fn make_var(sym_id: i64, name: text) -> HirExpr:
+    val sp = Span.empty()
+    val unit_t = HirType(kind: HirTypeKind.Unit, span: sp)
+    HirExpr(kind: HirExprKind.NamedVar(SymbolId.new(sym_id), name), has_type_: false, type_: unit_t, span: sp)
+
+fn make_field(base: HirExpr, field: text) -> HirExpr:
+    val sp = Span.empty()
+    val unit_t = HirType(kind: HirTypeKind.Unit, span: sp)
+    HirExpr(kind: HirExprKind.Field(base, field, None), has_type_: false, type_: unit_t, span: sp)
+
+fn make_arg(name: text, has_name: bool, value: HirExpr) -> HirCallArg:
+    HirCallArg(has_name: has_name, name: name, value: value, span: Span.empty())
+
+describe "W_RECEIVER_COPY_WRITE warning gaps reproducer":
+    it "tracks mut parameter indices/names and matches positional + named self/field args":
+        # @req REQ-SSPEC-UNIT
+        val idxs = receiver_copy_write_mut_param_indices(["self", "tag", "c"], [false, false, true], true)
+        val names = receiver_copy_write_mut_param_names(["self", "tag", "c"], [false, false, true], true)
+        expect(idxs.len()).to_equal(1)
+        expect(idxs[0]).to_equal(1)
+        expect(names.len()).to_equal(1)
+        expect(names[0]).to_equal("c")
+
+        val self_var = make_var(42, "self")
+        val self_inner = make_field(self_var, "inner")
+        val other_var = make_var(99, "local_c")
+
+        val pos_args = [make_arg("", false, other_var), make_arg("", false, self_inner)]
+        val pos_match = receiver_copy_write_match_mut_arg_root(pos_args, 1, "c", 42)
+        expect(pos_match.0).to_equal(true)
+        expect(pos_match.1).to_equal(false)
+        expect(pos_match.2).to_equal("member")
+        val pos_msg = receiver_copy_write_arg_warning("bump_second", "c", false, pos_match.2)
+        expect(pos_msg).to_start_with("W_RECEIVER_COPY_WRITE:")
+        expect(pos_msg).to_contain("mut` parameter `c`")
+
+        val named_args = [make_arg("c", true, self_var), make_arg("tag", true, other_var)]
+        val named_match = receiver_copy_write_match_mut_arg_root(named_args, 1, "c", 42)
+        expect(named_match.0).to_equal(true)
+        expect(named_match.1).to_equal(true)
+        expect(named_match.2).to_equal("self")
+
+        val safe_args = [make_arg("", false, other_var), make_arg("", false, other_var)]
+        val safe_match = receiver_copy_write_match_mut_arg_root(safe_args, 1, "c", 42)
+        expect(safe_match.0).to_equal(false)
+
+    it "formats method-call warnings on self.field and bare self only when receiver is immutable":
+        # @req REQ-SSPEC-UNIT
+        val self_var = make_var(42, "self")
+        val self_counter = make_field(self_var, "counter")
+        val other_var = make_var(99, "other")
+
+        expect(receiver_copy_write_root_kind(self_counter, 42)).to_equal("member")
+        expect(receiver_copy_write_root_kind(self_var, 42)).to_equal("self")
+        expect(receiver_copy_write_root_kind(other_var, 42)).to_equal("")
+
+        val field_msg = receiver_copy_write_method_warning("inc", "member")
+        expect(field_msg).to_start_with("W_RECEIVER_COPY_WRITE:")
+        expect(field_msg).to_contain("field of immutable receiver `self`")
+
+        val self_msg = receiver_copy_write_method_warning("bump_self", "self")
+        expect(self_msg).to_start_with("W_RECEIVER_COPY_WRITE:")
+        expect(self_msg).to_contain("mutates immutable receiver `self`")
+        expect(receiver_copy_write_method_warning("inc", "")).to_equal("")
+
+        val bare_self_free_me_msg = receiver_copy_write_arg_warning("take", "", true, "self")
+        expect(bare_self_free_me_msg).to_start_with("W_RECEIVER_COPY_WRITE:")
+        expect(bare_self_free_me_msg).to_contain("receives immutable receiver `self`")
+
+        val ufcs_field_msg = receiver_copy_write_method_warning("take", "member")
+        expect(ufcs_field_msg).to_start_with("W_RECEIVER_COPY_WRITE:")
+        expect(ufcs_field_msg).to_contain("`me take`")
+
+    it "detects bare self = ... reassignment in plain fn and rejects it for non-self or me fn":
+        # @req REQ-SSPEC-UNIT
+        val self_var = make_var(42, "self")
+        val self_field = make_field(self_var, "a")
+        val other_var = make_var(99, "local_pair")
+
+        expect(receiver_copy_write_is_bare_self_assign(self_var, 42)).to_equal(true)
+        expect(receiver_copy_write_is_bare_self_assign(self_field, 42)).to_equal(false)
+        expect(receiver_copy_write_is_bare_self_assign(other_var, 42)).to_equal(false)
+        expect(receiver_copy_write_is_bare_self_assign(self_var, -1)).to_equal(false)
+        expect(receiver_copy_write_self_assign_warning()).to_start_with("W_RECEIVER_COPY_WRITE:")
+
+    it "routes free me fn (is_mutable) to body-required in tldr header policy":
+        # @req REQ-SSPEC-UNIT
+        expect(receiver_copy_write_tldr_requires_body(false, false, true, false, false)).to_equal(true)
+        expect(receiver_copy_write_tldr_requires_body(false, false, false, false, false)).to_equal(false)

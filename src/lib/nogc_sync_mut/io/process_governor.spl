@@ -35,9 +35,12 @@ val _ACQUIRE_WARN_ITERATIONS: i64 = 600
 var _active_procs_handle: i64 = -1
 var _requested_default_limit: i64 = 0
 
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _active_procs_h", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 fn _active_procs_h() -> i64:
     if _active_procs_handle < 0:
-        _active_procs_handle = rt_atomic_int_new(0)
+        unsafe(capabilities: [ffi]):
+            val raw = rt_atomic_int_new(0)
+            _active_procs_handle = if raw == nil: 0 else: raw
     _active_procs_handle
 
 # ============================================================================
@@ -47,9 +50,12 @@ fn _active_procs_h() -> i64:
 @unsafe(reason: "native CPU-count ABI", capabilities: [ffi])
 extern fn spl_thread_cpu_count() -> i64
 
-@unsafe(reason: "calls native CPU-count ABI", capabilities: [ffi])
+@representation_boundary(kind: "ffi", reason: "calls native CPU-count ABI", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 fn _cpu_count() -> i64:
-    val n = spl_thread_cpu_count()
+    var n: i64 = 0
+    unsafe(capabilities: [ffi]):
+        val raw = spl_thread_cpu_count()
+        n = if raw == nil: 4 else: raw
     if n < 1: 4 else: n
 
 # ============================================================================
@@ -94,7 +100,10 @@ pub fn proc_slot_max() -> i64:
 # reason: raw active process slot count for OS process governor facade
 pub fn proc_slot_active() -> i64:
     """Return the current number of active (tracked) processes."""
-    rt_atomic_int_load(_active_procs_h())
+    val handle = _active_procs_h()
+    if handle <= 0:
+        return 0
+    rt_atomic_int_load(handle)
 
 pub fn proc_slot_acquire():
     """
@@ -107,6 +116,8 @@ pub fn proc_slot_acquire():
     var delay_ms: i64 = 10
     var iteration: i64 = 0
     val handle = _active_procs_h()
+    if handle <= 0:
+        return
     while true:
         signal_dispatch_pending()
         val active = rt_atomic_int_load(handle)
@@ -138,6 +149,7 @@ pub fn proc_slot_try_acquire() -> bool:
     # The pool owner must return to polling its children when slots are full;
     # blocking here would prevent that same owner from releasing any slot.
     val handle = _active_procs_h()
+    if handle <= 0: return true
     val active = rt_atomic_int_load(handle)
     if active >= _proc_slot_limit(): return false
     rt_atomic_int_compare_exchange(handle, active, active + 1)
@@ -146,6 +158,8 @@ pub fn proc_slot_try_acquire() -> bool:
 # reason: deadline-bounded process slot acquisition (monotonic microseconds -> acquired bool)
 pub fn proc_slot_acquire_until(deadline_micros: i64) -> bool:
     """Acquire within an absolute monotonic deadline; false owns no slot."""
+    if _active_procs_h() <= 0:
+        return true
     while time_now_micros() < deadline_micros:
         signal_dispatch_pending()
         if proc_slot_try_acquire(): return true
@@ -161,6 +175,8 @@ pub fn proc_slot_release():
     Safe to call even when _active_procs is already 0 (no-op).
     """
     val handle = _active_procs_h()
+    if handle <= 0:
+        return
     var active = rt_atomic_int_load(handle)
     while active > 0:
         if rt_atomic_int_compare_exchange(handle, active, active - 1):
@@ -178,6 +194,8 @@ pub fn proc_slot_reset(count: i64):
     if count <= 0:
         return
     val handle = _active_procs_h()
+    if handle <= 0:
+        return
     var active = rt_atomic_int_load(handle)
     while active > 0:
         val next = if count >= active: 0 else: active - count
