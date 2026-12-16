@@ -20,7 +20,7 @@ Error (Stage 4 link):
 error: focused native-build: LLVM native linking failed: Stage4 process provider failed: Stage4 process provider definitions differ from the exact ABI: rt_browser_renderer_namespaces_active, rt_browser_renderer_preini... (102 symbols)
 ```
 
-The producer's compiled-in process-provider list (rc.76: 20 symbols) does not cover the 102 symbols the `4e486d0`
+The producer's compiled-in process-provider list (rc.76: 17 symbols on ELF) does not cover the 102 symbols the `4e486d0`
 runtime defines. Details and recovery options are in the bug doc.
 
 Log (kept locally, not committed):

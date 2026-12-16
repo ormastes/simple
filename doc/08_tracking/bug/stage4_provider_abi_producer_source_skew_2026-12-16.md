@@ -43,7 +43,7 @@ compares the runtime provider's defined symbols against the producer's
 **compiled-in** expected list. Any definition that is not in that list is
 rejected.
 
-- rc.76's process-provider list has 20 symbols.
+- rc.76's process-provider list has 17 symbols on ELF (13 base + 4 rt_editor_*).
 - The `4e486d0` runtime defines 102 process-provider symbols; 85 of them are not
   in rc.76's list. All 102 are in `4e486d0`'s own list.
 
