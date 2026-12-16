@@ -1,0 +1,85 @@
+#!/bin/sh
+# The four full-tool verification rows (compiler_cli_build, test_runner_build,
+# mcp_build, lsp_build) carry SIMPLE_BOOTSTRAP_STAGE3=1 on every route. The
+# marker used to be set only under SIMPLE_MIR_SHARDING=1, which the row owner
+# always defaulted on; the file -> obj default (2026-12-16) leaves sharding
+# unset, so the rows silently ran with the marker at 0 (full backend
+# composition, flat-object link, SMF companion parts) -- a product shape no
+# tool row had been built with.
+# Executes the verifier's own marker lines -- nothing is built.
+set -u
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+cd "$root" || exit 2
+verifier=scripts/bootstrap/bootstrap-phase-verification.shs
+fails=0 checked=0
+fail() { echo "FAIL: $*" >&2; fails=$((fails + 1)); }
+ok() { checked=$((checked + 1)); }
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT HUP INT TERM
+
+# The verifier's marker decision: from the worker-route unset up to and
+# including the two-line verification_native_route record.
+awk '
+  /unset SIMPLE_BOOTSTRAP_STAGE3_REQUESTED_ROUTE SIMPLE_NATIVE_BUILD_WORKER/ { on = 1 }
+  on { print }
+  on && /verification_native_route=/ { last = NR + 1 }
+  on && last && NR == last { exit }
+' "$verifier" >"$tmp/block"
+grep -q 'verification_native_route=' "$tmp/block" || { echo "ERROR — nothing was checked (marker block not found in $verifier)"; exit 2; }
+[ "$(grep -c 'SIMPLE_BOOTSTRAP_STAGE3=' "$tmp/block")" -ge 2 ] ||
+  { echo "ERROR — nothing was checked (marker block has no assignment)"; exit 2; }
+
+# route <task> <sharding: unset|0|1> -> the row's logged route line
+route() {
+  (
+    . scripts/bootstrap/phase-c-backend-commands.shs
+    task=$1
+    unset SIMPLE_MIR_SHARDING SIMPLE_MIR_SHARD_COUNT SIMPLE_BOOTSTRAP_STAGE3 SIMPLE_BOOTSTRAP_STAGE4
+    [ "$2" = unset ] || SIMPLE_MIR_SHARDING=$2
+    . "$tmp/block"
+    printf 'stage4=%s\n' "$SIMPLE_BOOTSTRAP_STAGE4"
+  ) 2>&1
+}
+expect() {
+  got=$(route "$1" "$2")
+  want="verification_native_route=SIMPLE_BOOTSTRAP_STAGE3=$3 SIMPLE_MIR_SHARDING=$4 SIMPLE_MIR_SHARD_COUNT=default
+stage4=0"
+  if [ "$got" = "$want" ]; then ok; else fail "$1 sharding=$2: got '$got'"; fi
+}
+
+# 1. Tool rows: marker 1 whatever the MIR sharding knob says. `unset` is the
+#    file -> obj default route and is the case that regressed.
+for task in compiler_cli_build test_runner_build mcp_build lsp_build; do
+  expect "$task" unset 1 0
+  expect "$task" 1 1 1
+  expect "$task" 0 1 0
+done
+
+# 2. Every other native row keeps marker 0, sharding or not.
+for task in module_compile_llvm native_hello_build some_other_row; do
+  expect "$task" unset 0 0
+  expect "$task" 1 0 1
+done
+
+# 3. The row owner on its default route still exports no MIR sharding, so the
+#    marker cannot be re-coupled to it without failing case 1.
+(
+  source_root=$root
+  . scripts/check/lib/bootstrap-stage3/command-snapshot.shs
+  . scripts/bootstrap/phase-c-backend-commands.shs
+  . scripts/bootstrap/lib/tree-rss-policy.shs
+  . scripts/bootstrap/lib/product-frontend-policy.shs
+  unset SIMPLE_FILE_WORKERS SIMPLE_MIR_SHARDING SIMPLE_ALLOW_PHASED_DEBUG_BUILD
+  bootstrap_tree_rss_row_cap_enter() { return 0; }
+  bootstrap_tree_rss_row_cap_leave() { :; }
+  run_matrix_task() { printf 'fw=%s mir=%s\n' "${SIMPLE_FILE_WORKERS-unset}" "${SIMPLE_MIR_SHARDING-unset}"; }
+  bootstrap_phase_c_run_tool_build llvm compiler_cli_build producer entry.spl out "$tmp/cache" 2 2>/dev/null
+) >"$tmp/owner" 2>&1
+grep -qx 'fw=1 mir=unset' "$tmp/owner" && ok || fail "default tool row route is not fw=1 mir=unset: $(tail -2 "$tmp/owner")"
+
+if [ "$fails" -ne 0 ]; then
+  echo "FAIL — $fails of $((checked + fails)) tool-row Stage 3 marker check(s) failed"
+  exit 1
+fi
+[ "$checked" -gt 0 ] || { echo "ERROR — nothing was checked"; exit 2; }
+echo "PASS — $checked tool-row Stage 3 marker check(s): full-tool rows carry SIMPLE_BOOTSTRAP_STAGE3=1 on every route"
