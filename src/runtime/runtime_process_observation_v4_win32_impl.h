@@ -27,6 +27,7 @@
  * Not provided: RLIMIT_AS / memory enforcement, PTRACE_EXEC, V6 deferred
  * launch, inspection V1 atomic input (all fall back to ENOTSUP). */
 #include <psapi.h>
+#include <time.h>
 
 #ifndef ESTALE
 #define ESTALE RT_OWNED_PROCESS_WINDOWS_STALE_ERROR
