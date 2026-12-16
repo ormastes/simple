@@ -17,6 +17,7 @@ use app.orchestrator.caret_worker_dispatch_v1.{
     caret_registry_probe_host_v1, caret_registry_prepare_launch_v1,
     caret_registry_apply_receipt_v1, caret_registry_apply_receipt_checked_v1,
     caret_registry_mark_uncertain_v1, caret_registry_refresh_worker_heartbeat_v1,
+    caret_registry_record_live_probe_v1, caret_worker_listen_addr_check_v1,
     caret_worker_rpc_write_frame_v1, caret_worker_rpc_read_frame_v1,
     caret_worker_rpc_encode_request_v1, caret_worker_rpc_call_v1}
 
@@ -204,6 +205,43 @@ describe "CSO-05 Worker routing, receipt validation, UID idempotency, and quota/
         expect(flagged.workers["local"].draining).to_equal(true)
         expect(flagged.workers["local"].revoked).to_equal(true)
         expect(flagged.workers["local"].last_heartbeat_ms).to_equal(70000)
+
+    it "renews a registered worker's heartbeat and lease on a live probe, and fails it closed when the probe fails":
+        # A second worker process has no heartbeat push: the controller's live
+        # probe is its only liveness. It must renew the lease too, or the worker
+        # becomes unplaceable at lease expiry however often it is probed.
+        var reg = caret_dispatch_registry_new_v1(true)
+        reg = caret_registry_register_worker_v1(reg, _make_worker("sim-a", "x86_64", 1000, 11000, 4000, 8192, 4, false, false))
+        val (held, _) = caret_registry_prepare_launch_v1(reg, _make_plan("grp-6", 0, "u-p1", "sim-a", false, 700, 256), 2000).unwrap()
+        expect(caret_registry_prepare_launch_v1(held, _make_plan("grp-6", 1, "u-p2", "sim-a", false, 500, 512), 400000).unwrap_err()).to_equal("worker-stale")
+        val alive = caret_registry_record_live_probe_v1(held, "sim-a", true, 400000, 300000)
+        expect(alive.workers["sim-a"].last_heartbeat_ms).to_equal(400000)
+        expect(alive.workers["sim-a"].placement_expires_at_ms).to_equal(700000)
+        expect(alive.workers["sim-a"].capability_rev).to_equal(held.workers["sim-a"].capability_rev + 1)
+        expect(alive.workers["sim-a"].cpu_reserved_millis).to_equal(700)
+        expect(caret_registry_prepare_launch_v1(alive, _make_plan("grp-6", 1, "u-p2", "sim-a", false, 500, 512), 400000).is_ok()).to_equal(true)
+        val dead = caret_registry_record_live_probe_v1(alive, "sim-a", false, 400001, 300000)
+        expect(dead.workers["sim-a"].last_heartbeat_ms).to_equal(0)
+        # A failed probe touches liveness only: reservations and allocations survive.
+        expect(dead.workers["sim-a"].cpu_reserved_millis).to_equal(alive.workers["sim-a"].cpu_reserved_millis)
+        expect(dead.workers["sim-a"].mem_reserved_mib).to_equal(alive.workers["sim-a"].mem_reserved_mib)
+        expect(dead.workers["sim-a"].active_launches).to_equal(alive.workers["sim-a"].active_launches)
+        expect(dead.allocations.contains_key("u-p1")).to_equal(true)
+        expect(dead.reservations_by_uid["u-p1"]).to_equal("sim-a")
+        expect(caret_registry_prepare_launch_v1(dead, _make_plan("grp-6", 1, "u-p2", "sim-a", false, 500, 512), 400001).unwrap_err()).to_equal("worker-stale")
+        expect(caret_registry_record_live_probe_v1(held, "absent", true, 400000, 300000).workers.len()).to_equal(1)
+
+    it "refuses to register a worker whose address is not loopback (second worker process, loopback only)":
+        # Every caret-serve binds 127.0.0.1 only, and the controller sends the
+        # worker's bearer token in plaintext to the registered address.
+        expect(caret_worker_listen_addr_check_v1("127.0.0.1:41199").unwrap()).to_equal("127.0.0.1:41199")
+        expect(caret_worker_listen_addr_check_v1("10.0.0.5:41199").unwrap_err()).to_equal("worker-addr-not-loopback")
+        expect(caret_worker_listen_addr_check_v1("localhost:41199").unwrap_err()).to_equal("worker-addr-not-loopback")
+        expect(caret_worker_listen_addr_check_v1("127.0.0.10:41199").unwrap_err()).to_equal("worker-addr-not-loopback")
+        expect(caret_worker_listen_addr_check_v1("127.0.0.1:").unwrap_err()).to_equal("worker-addr-not-loopback")
+        expect(caret_worker_listen_addr_check_v1("127.0.0.1:0").unwrap_err()).to_equal("worker-addr-not-loopback")
+        expect(caret_worker_listen_addr_check_v1("127.0.0.1:99999").unwrap_err()).to_equal("worker-addr-not-loopback")
+        expect(caret_worker_listen_addr_check_v1("").unwrap_err()).to_equal("worker-addr-not-loopback")
 
     it "round-trips canonical SDN codecs and bounded framed TCP RPC request/reply":
         val plan = caret_launch_plan_finalize_v1(_make_plan("grp-5", 0, "uid-codec-1", "sim-a", false, 1000, 2048)).unwrap()

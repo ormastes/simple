@@ -182,10 +182,18 @@ pub(super) struct StoredArrayCopyPlanner<'p> {
     writes: std::cell::RefCell<std::collections::HashMap<(usize, usize), bool>>,
     /// `owner_method_may_write`, memoized by method body address, the
     /// watched path below its `self` and the alias key.
-    owner_writes:
-        std::cell::RefCell<std::collections::HashMap<(usize, Option<Vec<Pat>>, Option<(TypeId, Vec<Pat>)>), bool>>,
+    owner_writes: std::cell::RefCell<std::collections::HashMap<OwnerKey, bool>>,
+    /// Owner-method scans in progress (a recursion edge back to one of them
+    /// is assumed write-free), the lowest stack index such an edge hit in the
+    /// current scan, and the provisional "no write" results that depend on
+    /// an assumption still open (`owner_method_may_write`).
+    owner_stack: std::cell::RefCell<Vec<OwnerKey>>,
+    owner_low: std::cell::Cell<usize>,
+    owner_pending: std::cell::RefCell<Vec<(OwnerKey, usize)>>,
     depth: std::cell::Cell<usize>,
 }
+
+type OwnerKey = (usize, Option<Vec<Pat>>, Option<(TypeId, Vec<Pat>)>);
 
 /// How a scan looks at one local.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -507,7 +515,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         let src = place_pats(v).map(|(_, p)| p).unwrap_or_default();
         let alias = self.alias_key(v);
         let alias = alias.as_ref().map(|(c, s)| (*c, s.as_slice()));
-        if self.needs_copy(r, &src, alias, holder.as_ref(), rest, frames) {
+        if self.needs_copy(r, &src, alias, holder.as_ref(), false, rest, frames) {
             self.out.insert(v as *const HirExpr as usize);
         }
     }
@@ -544,6 +552,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                 &src,
                 alias.as_ref().map(|(c, s)| (*c, s.as_slice())),
                 holder.as_ref(),
+                true,
                 rest,
                 frames,
             ) {
@@ -563,6 +572,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         src: &[Pat],
         alias: Alias<'_>,
         holder: Option<&(usize, Vec<Pat>)>,
+        escape: bool,
         rest: &[HirStmt],
         frames: &[Frame<'_>],
     ) -> bool {
@@ -580,9 +590,10 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                     // written below the slot.
                     *h != r
                         && holder_names(*h, slot, rest, frames).map_or(true, |names| {
-                            names
-                                .into_iter()
-                                .any(|(n, s)| self.after(n, Probe::Changes(&s, true, None), rest, frames))
+                            names.into_iter().any(|(n, s)| {
+                                self.after(n, Probe::Changes(&s, true, None), rest, frames)
+                                    || escape && self.holder_escapes_after(n, rest, frames)
+                            })
                         })
                 })
     }
@@ -660,8 +671,16 @@ impl<'p> StoredArrayCopyPlanner<'p> {
     /// place overlapping `watch` (a mention, not only a syntactic write: the
     /// take-off `var a = self.pixels; a[i] = v; self.pixels = a` writes it
     /// through an alias), never lets bare `self` escape, and every method it
-    /// calls on `self` is cleared the same way. No single body, recursion and
-    /// the depth cap all count as a write.
+    /// calls on `self` is cleared the same way. No single body and the depth
+    /// cap count as a write.
+    ///
+    /// Recursion (`scan_token -> handle_indentation -> scan_token`) is the
+    /// least fixpoint: an edge back to a method still being scanned assumes
+    /// it writes nothing. A write found under that assumption is a real
+    /// write; a "no write" result is final only once every assumption it
+    /// used is closed (its own scan, or an ancestor's that ends "no write").
+    /// Counting every cycle as a write copied CoreLexer.source_chars per
+    /// token (stage2_lexer_per_token_lexer_copy_quadratic_parse_rss_2026-12-16).
     /// `watch` is `None` when `self` is not on the watched path, only a
     /// holder of an object of the alias class somewhere below it.
     fn owner_method_may_write(&self, recv: TypeId, method: &str, watch: Option<&[Pat]>, alias: Alias<'_>) -> bool {
@@ -676,19 +695,63 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         if let Some(hit) = self.owner_writes.borrow().get(&key) {
             return *hit;
         }
+        if let Some(open) = self.owner_stack.borrow().iter().position(|k| *k == key) {
+            self.owner_low.set(self.owner_low.get().min(open));
+            return false;
+        }
+        // A provisional "no write" still waiting on an open scan is reused
+        // with the assumption it rests on: rescanning it from every sibling
+        // was factorial in a clique of read-only methods.
+        if let Some((_, low)) = self.owner_pending.borrow().iter().find(|(k, _)| *k == key) {
+            self.owner_low.set(self.owner_low.get().min(*low));
+            return false;
+        }
         let depth = self.depth.get();
         if depth >= 16 {
             return true;
         }
-        self.owner_writes.borrow_mut().insert(key.clone(), true);
+        let at = self.owner_stack.borrow().len();
+        self.owner_stack.borrow_mut().push(key.clone());
+        let outer_low = self.owner_low.replace(usize::MAX);
+        let pending_mark = self.owner_pending.borrow().len();
         self.depth.set(depth + 1);
         let hit = body.iter().any(|s| self.self_stmt_touches(s, me, watch, alias));
         self.depth.set(depth);
-        self.owner_writes.borrow_mut().insert(key, hit);
+        self.owner_stack.borrow_mut().pop();
+        let low = self.owner_low.get();
+        if hit {
+            // Provisional "no write" results below may have assumed this
+            // method writes nothing: drop them, they are rescanned on demand.
+            self.owner_pending.borrow_mut().truncate(pending_mark);
+            self.owner_writes.borrow_mut().insert(key, true);
+        } else if low >= at {
+            // Every assumption made in this scan is closed, and it held.
+            let settled: Vec<(OwnerKey, usize)> = self.owner_pending.borrow_mut().drain(pending_mark..).collect();
+            let mut writes = self.owner_writes.borrow_mut();
+            for (k, _) in settled {
+                writes.insert(k, false);
+            }
+            writes.insert(key, false);
+        } else {
+            // What this scan settled rests on its own open assumptions now.
+            let mut pending = self.owner_pending.borrow_mut();
+            for (_, l) in pending[pending_mark..].iter_mut() {
+                *l = (*l).min(low);
+            }
+            pending.push((key, low));
+        }
+        let closed = !hit && low >= at;
+        self.owner_low.set(if closed { outer_low } else { outer_low.min(low) });
         hit
     }
 
     fn self_stmt_touches(&self, stmt: &HirStmt, me: usize, watch: Option<&[Pat]>, alias: Alias<'_>) -> bool {
+        // An assignment target is a write, never a read: its own place gets
+        // no scalar-read exemption (`self.chars[i] = c`).
+        if let HirStmt::Assign { target, value } = stmt {
+            return self.self_place_touches(target, me, watch, alias)
+                || self.self_expr_touches(value, me, watch, alias);
+        }
         matches!(stmt, HirStmt::Let { local_index, .. } if *local_index == me)
             || stmt_direct_exprs(stmt)
                 .into_iter()
@@ -699,6 +762,55 @@ impl<'p> StoredArrayCopyPlanner<'p> {
     }
 
     fn self_expr_touches(&self, e: &HirExpr, me: usize, watch: Option<&[Pat]>, alias: Alias<'_>) -> bool {
+        match &e.kind {
+            // A scalar element read (`self.chars[i]`) or a length read
+            // (`self.chars.len()`) of a builtin array place reads the buffer
+            // and cannot write it or hand it on: only the index expressions
+            // along the place can reach `self`. Without this, every owner
+            // method that merely read a watched array field counted as a
+            // write, and `var n = lexer; n.scan_token()` copied the whole
+            // per-char source array on every token
+            // (stage2_lexer_per_token_lexer_copy_quadratic_parse_rss_2026-12-16).
+            HirExprKind::Index { receiver, index }
+                if is_scalar(e.ty) && (self.is_array)(receiver.ty) && place_root(receiver).is_some() =>
+            {
+                self.self_expr_touches(index, me, watch, alias) || self.place_indices_touch(receiver, me, watch, alias)
+            }
+            HirExprKind::MethodCall {
+                receiver, method, args, ..
+            } if (method == "len" || method == "is_empty")
+                && (self.is_array)(receiver.ty)
+                && place_root(receiver).is_some() =>
+            {
+                args.iter().any(|a| self.self_expr_touches(a, me, watch, alias))
+                    || self.place_indices_touch(receiver, me, watch, alias)
+            }
+            // `&self.chars[i]` may be written through: no read exemption.
+            HirExprKind::Ref(inner) => self.self_place_touches(inner, me, watch, alias),
+            _ => self.self_place_touches(e, me, watch, alias),
+        }
+    }
+
+    /// The index expressions along place `e` (`self.rows[i].cells[j]`: `i`,
+    /// `j`) touch `self`; the place's own steps are a read.
+    fn place_indices_touch(&self, e: &HirExpr, me: usize, watch: Option<&[Pat]>, alias: Alias<'_>) -> bool {
+        let mut cur = e;
+        loop {
+            match &cur.kind {
+                HirExprKind::FieldAccess { receiver, .. } => cur = receiver,
+                HirExprKind::Index { receiver, index } => {
+                    if self.self_expr_touches(index, me, watch, alias) {
+                        return true;
+                    }
+                    cur = receiver;
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    /// `self_expr_touches` without the read exemptions, for write contexts.
+    fn self_place_touches(&self, e: &HirExpr, me: usize, watch: Option<&[Pat]>, alias: Alias<'_>) -> bool {
         // A bare object of the alias class (a local, a parameter, a global)
         // escapes like bare `self`.
         let alias_object = |e: &HirExpr| alias.is_some_and(|(c, _)| e.ty == c);
@@ -900,6 +1012,52 @@ impl<'p> StoredArrayCopyPlanner<'p> {
             }
         }
         false
+    }
+
+    /// Holder `h` of a value-struct copy (or a name bound to it) leaves the
+    /// function after this point: returned, the final value of a list, stored
+    /// anywhere but a bare local alias (`holder_names` follows those), or
+    /// passed as a call argument. Whoever gets it may write its array fields,
+    /// so they need private buffers even when this function only reads them
+    /// (fable review of the read-only elision: `var n = l; n.step(); n` handed
+    /// the caller `l`'s buffer and `m.grow()` grew `l`).
+    fn holder_escapes_after(&self, h: usize, rest: &[HirStmt], frames: &[Frame<'_>]) -> bool {
+        self.list_escapes(rest, h)
+            || frames
+                .iter()
+                .any(|f| f.loop_body.is_some_and(|b| self.list_escapes(b, h)) || self.list_escapes(f.rest, h))
+    }
+
+    fn list_escapes(&self, list: &[HirStmt], h: usize) -> bool {
+        list.iter().enumerate().any(|(at, stmt)| {
+            let carries = |v: &HirExpr| mentions(v, h) && !(self.no_buffer)(v.ty);
+            let stored = match stmt {
+                HirStmt::Return(Some(v)) => carries(v),
+                HirStmt::Expr(v) => at + 1 == list.len() && carries(v),
+                HirStmt::Let { value: Some(v), .. } => !is_local(v, h) && carries(v),
+                HirStmt::Assign { target, value } => {
+                    !(is_local(value, h) && matches!(target.kind, HirExprKind::Local(_))) && carries(value)
+                }
+                _ => false,
+            };
+            stored
+                || stmt_direct_exprs(stmt).into_iter().any(|e| self.arg_carries(e, h))
+                || child_stmt_lists(stmt).into_iter().any(|l| self.list_escapes(l, h))
+        })
+    }
+
+    /// A call or method-call argument inside `e` carries `h`'s buffers.
+    fn arg_carries(&self, e: &HirExpr, h: usize) -> bool {
+        let args = match &e.kind {
+            HirExprKind::Call { args, .. } | HirExprKind::MethodCall { args, .. } => args.as_slice(),
+            _ => &[],
+        };
+        if args.iter().any(|a| mentions(a, h) && !(self.no_buffer)(a.ty)) {
+            return true;
+        }
+        let mut children = Vec::new();
+        expr_children(e, &mut children);
+        children.into_iter().any(|c| self.arg_carries(c, h))
     }
 
     fn stmt_hits(&self, stmt: &HirStmt, r: usize, probe: Probe<'_>) -> bool {
@@ -1325,6 +1483,9 @@ impl<'a> MirLowerer<'a> {
             param_count,
             writes: Default::default(),
             owner_writes: Default::default(),
+            owner_stack: Default::default(),
+            owner_low: std::cell::Cell::new(usize::MAX),
+            owner_pending: Default::default(),
             depth: Default::default(),
         };
         planner.plan(body);

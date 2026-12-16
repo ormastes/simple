@@ -37,7 +37,8 @@ use app.orchestrator.caret_worker_dispatch_v1.{
     caret_worker_receipt_encode_v1, caret_worker_receipt_decode_v1,
     caret_worker_inventory_encode_v1, caret_worker_inventory_decode_v1,
     caret_registry_register_worker_v1, caret_registry_list_hosts_v1, caret_registry_probe_host_v1,
-    caret_registry_refresh_worker_heartbeat_v1,
+    caret_registry_refresh_worker_heartbeat_v1, caret_registry_record_live_probe_v1,
+    caret_worker_listen_addr_check_v1,
     caret_registry_prepare_launch_v1, caret_registry_apply_receipt_checked_v1,
     caret_registry_mark_uncertain_v1, caret_registry_mark_dirty_worktree_v1,
     caret_registry_reconcile_restart_v1, caret_worker_rpc_call_v1}
@@ -286,6 +287,21 @@ fn _orch_caret_probe_to_sdn_v1(p: CaretHostProbeResultV1) -> SdnValue:
         "placementExpired": SdnValue.Bool(p.placement_expired),
         "capabilityRev": SdnValue.Int(p.capability_rev)
     })
+
+# Live `probe-self` RPC to a registered worker in another process. Workers push
+# no heartbeat, so this pull is their only liveness: an ok reply renews the
+# heartbeat and the placement lease, anything else clears the heartbeat.
+fn _orch_caret_live_probe_worker_v1(reg: CaretControllerDispatchRegistryV1,
+        worker_id: text, now_ms: i64) -> CaretControllerDispatchRegistryV1:
+    val w = reg.workers[worker_id]
+    var alive = false
+    match caret_worker_rpc_call_v1(w.listen_addr, w.token, w.worker_id, "probe-self", "", []):
+        case Ok(raw_probe):
+            match orchestrator_caret_parse_dict_v1(raw_probe):
+                case Ok(pd): alive = orchestrator_caret_bool_v1(pd, "ok")
+                case Err(_): pass
+        case Err(_): pass
+    caret_registry_record_live_probe_v1(reg, worker_id, alive, now_ms, 300000)
 
 fn _orch_caret_worker_harness_spec_v1(plan: CaretLaunchPlanV1) -> text:
     val p = plan.provider.trim()
@@ -550,6 +566,10 @@ fn _orch_caret_handle_request_state_v1(info: OrchestratorCaretServerInfoV1, stat
                 draining: false,
                 revoked: false
             ))
+        if rec_res.is_ok():
+            match caret_worker_listen_addr_check_v1(rec_res.unwrap().listen_addr):
+                case Err(e): rec_res = Err(e)
+                case Ok(_): pass
         match rec_res:
             case Err(e):
                 return (st, false, _orch_caret_encode_reply_v1({
@@ -580,20 +600,9 @@ fn _orch_caret_handle_request_state_v1(info: OrchestratorCaretServerInfoV1, stat
                 "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
                 "code": SdnValue.String("worker-unknown")}))
         if args.contains("--live") and st.dispatch.workers.contains_key(target):
-            var w = st.dispatch.workers[target]
-            if w.listen_addr != "" and w.listen_addr != info.listen_addr:
-                match caret_worker_rpc_call_v1(w.listen_addr, w.token, w.worker_id, "probe-self", "", []):
-                    case Ok(raw_probe):
-                        match orchestrator_caret_parse_dict_v1(raw_probe):
-                            case Ok(pd):
-                                if orchestrator_caret_bool_v1(pd, "ok"):
-                                    w.last_heartbeat_ms = now_ms
-                                    w.capability_rev = w.capability_rev + 1
-                                    st.dispatch = caret_registry_register_worker_v1(st.dispatch, w)
-                            case Err(_): pass
-                    case Err(_):
-                        w.last_heartbeat_ms = 0
-                        st.dispatch = caret_registry_register_worker_v1(st.dispatch, w)
+            val w_addr = st.dispatch.workers[target].listen_addr
+            if w_addr != "" and w_addr != info.listen_addr:
+                st.dispatch = _orch_caret_live_probe_worker_v1(st.dispatch, target, now_ms)
         match caret_registry_probe_host_v1(st.dispatch, target, now_ms):
             case Err(e):
                 return (st, false, _orch_caret_encode_reply_v1({
@@ -662,6 +671,16 @@ fn _orch_caret_handle_request_state_v1(info: OrchestratorCaretServerInfoV1, stat
                 return (st, false, _orch_caret_encode_reply_v1({
                     "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
                     "code": SdnValue.String(e)}))
+        # A worker in another process is only refreshed by a live probe, so a
+        # stale or lease-expired one is probed here, before placement, instead
+        # of being refused 60 s after its last probe.
+        val plan_wid = decoded_plan.worker_id
+        if plan_wid != "" and st.dispatch.workers.contains_key(plan_wid):
+            val pw = st.dispatch.workers[plan_wid]
+            if pw.listen_addr != "" and pw.listen_addr != info.listen_addr:
+                val pre = caret_registry_probe_host_v1(st.dispatch, plan_wid, now_ms).unwrap()
+                if pre.stale or pre.placement_expired:
+                    st.dispatch = _orch_caret_live_probe_worker_v1(st.dispatch, plan_wid, now_ms)
         val prep_res = caret_registry_prepare_launch_v1(st.dispatch, decoded_plan, now_ms)
         if prep_res.is_err():
             return (st, false, _orch_caret_encode_reply_v1({
