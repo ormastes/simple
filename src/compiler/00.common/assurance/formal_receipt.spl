@@ -12,21 +12,29 @@ use compiler.common.assurance.formal_interfaces.{CompilerCertificateV1}
 use compiler.common.assurance.policy_schema.{AssuranceStrictnessV2, ResolvedAssurancePolicyV2}
 
 fn _receipt_sorted(values: [text]) -> [text]:
-    var result = values
-    var i = 0
-    while i < result.len():
-        var j = i + 1
-        while j < result.len():
-            if result[j] < result[i]:
-                val tmp = result[i]
-                result[i] = result[j]
-                result[j] = tmp
-            j = j + 1
-        i = i + 1
-    result
+    var remaining: [text] = []
+    for value in values:
+        remaining.push(value)
+    var sorted: [text] = []
+    while not remaining.is_empty():
+        var min_idx = 0
+        var i = 1
+        while i < remaining.len():
+            if remaining[i] < remaining[min_idx]:
+                min_idx = i
+            i = i + 1
+        sorted.push(remaining[min_idx])
+        var next_remaining: [text] = []
+        var k = 0
+        while k < remaining.len():
+            if k != min_idx:
+                next_remaining.push(remaining[k])
+            k = k + 1
+        remaining = next_remaining
+    sorted
 
 fn _receipt_frame(value: text) -> text:
-    value.len().to_string() + ":" + value
+    value.byte_len().to_string() + ":" + value
 
 fn _receipt_frames(values: [text]) -> text:
     val sorted = _receipt_sorted(values)
@@ -52,6 +60,31 @@ fn _receipt_sha256_values_valid(values: [text]) -> bool:
         if not sha256_lower_hex_valid(value) or seen.contains(value): return false
         seen.push(value)
     true
+
+fn _receipt_ascii_lower(value: text) -> text:
+    val lower = "abcdefghijklmnopqrstuvwxyz"
+    var out: [text] = []
+    var i = 0
+    val n = value.byte_len()
+    while i < n:
+        val b = value.byte_at(i)
+        if b >= 65 and b <= 90:
+            val idx = b - 65
+            out.push(lower.substring(idx, idx + 1))
+            i = i + 1
+        elif b < 128:
+            out.push(value.substring(i, i + 1))
+            i = i + 1
+        else:
+            val width = if b < 224: 2 elif b < 240: 3 else: 4
+            val end_idx = if i + width <= n: i + width else: n
+            out.push(value.substring(i, end_idx))
+            i = end_idx
+    out.join("")
+
+fn _receipt_version_is_untrusted(version: text) -> bool:
+    val lower = _receipt_ascii_lower(version)
+    lower == "" or lower.contains("seed") or lower.contains("bootstrap") or lower.contains("untrusted")
 
 struct TrustManifestV1:
     logic_assumptions: [text]
@@ -130,6 +163,8 @@ impl VerificationCacheKeyV1:
     fn verified_identity_diagnostic() -> text:
         val structural = self.diagnostic()
         if structural != "": return structural
+        if _receipt_version_is_untrusted(self.compiler_pass_version):
+            return "FV2-E-CACHE-COMPILER-TRUST: seed or bootstrap compiler pass cannot issue verified cache evidence"
         if not sha256_lower_hex_valid(self.vir_hash): return "FV2-E-CACHE-VIR-HASH: VIR identity must be lowercase SHA-256"
         if not sha256_lower_hex_valid(self.contract_hash): return "FV2-E-CACHE-CONTRACT-HASH: contract identity must be lowercase SHA-256"
         if not sha256_lower_hex_valid(self.woven_join_points_hash): return "FV2-E-CACHE-WEAVE-HASH: weave identity must be lowercase SHA-256"
@@ -174,9 +209,13 @@ impl ProofReceiptV1:
         if self.proof_root == "": return "FV2-E-RECEIPT-ROOT: proof root is required"
         if self.cache_key_hash == "": return "FV2-E-RECEIPT-CACHE: cache identity is required"
         if self.axiom_audit_hash == "": return "FV2-E-RECEIPT-AXIOMS: transitive axiom audit is required"
-        if self.status == FormalStatus.ArtifactVerified:
+        if (self.status == FormalStatus.SourceRefined or
+                self.status == FormalStatus.BackendRefined or
+                self.status == FormalStatus.ArtifactVerified):
             if self.artifact_hash == "": return "FV2-E-RECEIPT-ARTIFACT: artifact hash is required"
-            if self.compiler_certificate_hash == "": return "FV2-E-RECEIPT-COMPILER: compiler refinement certificate is required"
+            if (self.status == FormalStatus.BackendRefined or
+                    self.status == FormalStatus.ArtifactVerified):
+                if self.compiler_certificate_hash == "": return "FV2-E-RECEIPT-COMPILER: compiler refinement certificate is required"
             if self.independent_replay_hash == "": return "FV2-E-RECEIPT-REPLAY: independent proof replay is required"
             if self.trust_manifest_hash == "": return "FV2-E-RECEIPT-TRUST: trust manifest is required"
         ""
@@ -185,12 +224,16 @@ impl ProofReceiptV1:
         val structural = self.diagnostic()
         if structural != "": return structural
         if not sha256_lower_hex_valid(self.cache_key_hash): return "FV2-E-RECEIPT-CACHE-HASH: cache identity must be lowercase SHA-256"
-        if self.status == FormalStatus.ArtifactVerified:
+        if (self.status == FormalStatus.SourceRefined or
+                self.status == FormalStatus.BackendRefined or
+                self.status == FormalStatus.ArtifactVerified):
             if not sha256_lower_hex_valid(self.artifact_hash): return "FV2-E-RECEIPT-ARTIFACT-HASH: artifact identity must be lowercase SHA-256"
             if not _receipt_sha256_values_valid(self.theorem_dependencies): return "FV2-E-RECEIPT-DEPENDENCY-HASH: theorem dependencies must be unique lowercase SHA-256"
             if not sha256_lower_hex_valid(self.axiom_audit_hash): return "FV2-E-RECEIPT-AXIOMS-HASH: axiom-audit identity must be lowercase SHA-256"
             if not sha256_lower_hex_valid(self.trust_manifest_hash): return "FV2-E-RECEIPT-TRUST-HASH: trust-manifest identity must be lowercase SHA-256"
-            if not sha256_lower_hex_valid(self.compiler_certificate_hash): return "FV2-E-RECEIPT-COMPILER-HASH: compiler-certificate identity must be lowercase SHA-256"
+            if (self.status == FormalStatus.BackendRefined or
+                    self.status == FormalStatus.ArtifactVerified):
+                if not sha256_lower_hex_valid(self.compiler_certificate_hash): return "FV2-E-RECEIPT-COMPILER-HASH: compiler-certificate identity must be lowercase SHA-256"
             if not sha256_lower_hex_valid(self.independent_replay_hash): return "FV2-E-RECEIPT-REPLAY-HASH: independent-replay identity must be lowercase SHA-256"
         ""
 
