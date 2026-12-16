@@ -135,6 +135,15 @@ fn returned_lambda(f: &MirFunction) -> Option<(&str, bool)> {
 }
 
 pub(super) fn candidates(functions: &[MirFunction], ids: &FuncIdTable, mir: &MirModule) -> Vec<Factory> {
+    candidates_with_source_names(functions, ids, mir, None)
+}
+
+pub(super) fn candidates_with_source_names(
+    functions: &[MirFunction],
+    ids: &FuncIdTable,
+    mir: &MirModule,
+    precomputed_source_names: Option<&HashSet<String>>,
+) -> Vec<Factory> {
     if functions
         .iter()
         .any(|f| !f.blocks.is_empty() && CLOSURE_RUNTIME.contains(&f.name.as_str()))
@@ -181,7 +190,16 @@ pub(super) fn candidates(functions: &[MirFunction], ids: &FuncIdTable, mir: &Mir
         .filter(|f| f.params.len() == 2 && is_outlined_lambda(f))
         .map(|f| (f.name.as_str(), f))
         .collect();
-    let source_names: HashSet<_> = mir.functions.iter().map(|source| source.name.as_str()).collect();
+    let owned_source_names: Option<HashSet<&str>> = precomputed_source_names
+        .is_none()
+        .then(|| mir.functions.iter().map(|source| source.name.as_str()).collect());
+    let has_source_name = |name: &str| -> bool {
+        if let Some(names) = precomputed_source_names {
+            names.contains(name)
+        } else {
+            owned_source_names.as_ref().is_some_and(|names| names.contains(name))
+        }
+    };
     let globals: HashSet<_> = mir.globals.iter().map(|(name, _, _)| name.as_str()).collect();
     functions
         .iter()
@@ -195,7 +213,7 @@ pub(super) fn candidates(functions: &[MirFunction], ids: &FuncIdTable, mir: &Mir
                 return None;
             }
             let (outlined, reader) = returned_lambda(f)?;
-            if ids.contains_key(&boxed_entry_name(outlined)) || source_names.contains(outlined) {
+            if ids.contains_key(&boxed_entry_name(outlined)) || has_source_name(outlined) {
                 return None;
             }
             if reader {
