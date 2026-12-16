@@ -84,3 +84,21 @@ Missing: production transport for Git/CI settlement; append-without-rewrite impo
 path meeting the 10,000-observation target; permanent alias allocation; immutable
 config/reproduction/observation/expectation/evaluation revision model
 (REQ-016..021); provider delivery and retention CAS joined through the SJ writer.
+
+## Triage 2026-12-16 (Linux x86_64, lane BF): shard says closed, gap still LIVE
+
+The shard (`db/<id>.sdn`) has been `closed` since 2026-11-27 ("stale: FIXED by
+p3sweep2"). That closure covers only the fail-closed insert admission and the
+`next_key` skip over settled aliases, which are present at
+`src/compiler/80.driver/scv/metadata_db.spl:317,377,408-417`. The production
+boundaries this record names (Git/CI settlement transport, append-only import
+meeting the 10,000-observation target, immutable revision model REQ-016..021,
+provider delivery and retention CAS through the SJ writer) are still missing, as
+the 2026-12-12 assessment says. This is the L0-L10 feature plan, not a bounded fix.
+
+Executed on Rust seed `bin/local/simple` (sha256 `8fa24ec3f70f7103…`):
+`scv_metadata_db_spec` 6/6; `scv_metadata_batch_spec` 7/8 on base `33153051d06`.
+The failing example ("preserves checkpoint counters and pending entries when
+replacement fails") was a regression from `2fee3f0c38d` (2026-12-15):
+`WriteAheadLog.checkpoint() -> bool` returned `write_checkpoint(false).?`, a
+`text?`. Fixed in the same lane with `.is_some()`; it is now 8/8.

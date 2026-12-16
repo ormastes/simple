@@ -1,7 +1,8 @@
 # scv structural 3-way merge falls back to conflict-data and drops one side's edit
 
 Date: 2026-08-27
-Status: BLOCKED (triage 2026-11-11, lane boot22) — executed re-verification
+Status: closed (verified 2026-12-16 on Linux, see the last section; superseded header kept below)
+Previous status: BLOCKED (triage 2026-11-11, lane boot22) — executed re-verification
 forbidden in-lane: the finding spec requires the deployed self-hosted binary
 `bin/release/simple`, absent here, and the tracked seed cannot run the scv CLI
 at all (`unknown extern function: rt_file_modified_time` — seed/source drift,
@@ -130,3 +131,13 @@ drives the three recorded fixtures in-process plus two true-overlap cases: 5/5 p
 (seed `simple-local-20261205-lazyjit-beta.exe`, interpreter). No product change.
 Note: for binary (NUL) content a conflict cannot write markers, so the merged tree
 keeps one side; the conflict record still references base, left and right.
+
+## Re-verification 2026-12-16 (Linux x86_64, lane BF)
+
+Still does not reproduce. Rust seed `bin/local/simple` (sha256 `8fa24ec3f70f7103…`,
+58,280,120 bytes, 2026-12-16 17:29), base `origin/release/1.0.0` `33153051d06`:
+- `test/01_unit/app/scv/scv_merge_one_side_edit_loss_spec.spl`: 5/5 pass.
+- `test/02_integration/app/scv_structural_match_spec.spl`: 8/8 pass, including the
+  three recorded data-loss examples. A fresh worktree with no `bin/simple` fails
+  all 8 with `bin/simple: not found` (the spec shells out to `<repo>/bin/simple`);
+  that is environmental, not this defect.
