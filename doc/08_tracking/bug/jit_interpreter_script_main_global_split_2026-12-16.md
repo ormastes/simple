@@ -3,8 +3,8 @@
 - **Severity:** P3. The `simple run` path does not use it.
 - **Found:** 2026-12-16, in review of `work/stage2-only-bugs-20261216`
 - **Component:** `src/compiler/70.backend/backend/jit_interpreter.spl`
-  (`JitInterpreterBackend.process_module`, about line 979)
-- **Status:** open
+  (`JitInterpreterBackend.process_module`, line 948)
+- **Status:** verification_pending (interpreted entry fixed; compiled-callee lane unverified)
 - **Related:** `stage2_spec_closure_module_global_write_lost_2026-12-15`
 
 ## Problem
@@ -29,3 +29,20 @@ can still split a top-level variable into a main local and a global.
 No repro has been written. Start from
 `test/01_unit/compiler/backend/interpreter_script_module_global_spec.spl` and
 drive the script through `JitInterpreterBackend` instead.
+
+## 2026-12-16 fix (interpreted entry)
+
+The path bound no module constant at all: `_build_eval_context` defined only
+functions as globals, so even a user `fn main` reading a module `val` failed.
+`process_module` now uses the interpreter's entry context
+(`init_hir_eval_context_and_consts_v1`) and calls `arm_script_main_v1`.
+
+- Reproducer: `test/01_unit/compiler/backend/jit_interpreter_script_module_global_spec.spl`
+  (seed-run: 1/6 before, 6/6 after; 2/6 with constants bound but the arm call removed).
+- Prevention: `test/01_unit/compiler/backend/jit_interpreter_entry_context_spec.spl`
+  (0/6 before, 6/6 after).
+
+Still unverified: a Cranelift-compiled callee that reads or writes a module
+global. The compile step does not run under seed-run
+(`unknown static method new_for_target on class MirLowering`), so this needs a
+native binary that links the JIT backend.

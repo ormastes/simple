@@ -1,0 +1,122 @@
+"""
+## Purpose and audience
+Regression specification verifying the non-frozen `simple` fixes diagnosed under
+`unit_spec_hangs_42_excluded_2026-08-27` on Windows Stage-4 `rc.71` (`--mode=interpreter`).
+
+Covers:
+1. `common.ui.access_snapshot` iterative pre-order traversal and bounded `.push(...)`
+   event history helpers (replacing O(N^2) COW copies and `[seed; N]` + `arr[i]=`).
+2. Non-`src/os` invariants repaired under `test/01_unit/lib/`:
+   - `js_timer_drain_limit_spec` `std.io_runtime.{file_read}` check against
+     `src/lib/nogc_sync_mut/js/engine/interpreter.spl` (`self.pending_timer_tasks.pop()`).
+   - `rsa_pss_sha256_roundtrip_slow_spec` `text.slice(...)` hex-pair decoding.
+"""
+# @req REQ-SSPEC-BUG
+
+use std.spec.*
+use std.spec.step
+use std.io_runtime.{file_read}
+
+use common.ui.access_snapshot.{
+    ui_access_snapshot_from_state,
+    ui_access_recent_events,
+    ui_access_history_events,
+    ui_access_record_action,
+    ui_access_lifecycle_events
+}
+use common.ui.widget.{WidgetNode, UITree}
+use common.ui.state.{init_state}
+use common.ui.access_types.{UiAccessEvent}
+
+fn _sample_events() -> [UiAccessEvent]:
+    [
+        UiAccessEvent(surface_id: "main", widget_id: "a", canonical_id: "main#a", event_kind: "focus", payload: "1", sequence: 1),
+        UiAccessEvent(surface_id: "other", widget_id: "x", canonical_id: "other#x", event_kind: "focus", payload: "2", sequence: 2),
+        UiAccessEvent(surface_id: "main", widget_id: "b", canonical_id: "main#b", event_kind: "click", payload: "3", sequence: 3),
+        UiAccessEvent(surface_id: "main", widget_id: "c", canonical_id: "main#c", event_kind: "input", payload: "4", sequence: 4)
+    ]
+
+fn _hex_nibble(ch: text) -> i64:
+    if ch >= "0" and ch <= "9":
+        return ch.to_int()
+    if ch == "a" or ch == "A":
+        return 10
+    if ch == "b" or ch == "B":
+        return 11
+    if ch == "c" or ch == "C":
+        return 12
+    if ch == "d" or ch == "D":
+        return 13
+    if ch == "e" or ch == "E":
+        return 14
+    if ch == "f" or ch == "F":
+        return 15
+    0
+
+fn _hex_to_bytes_slice(s: text) -> [i64]:
+    var out: [i64] = []
+    var i: i64 = 0
+    while i + 1 < s.len():
+        val hi = _hex_nibble(s.slice(i, i + 1))
+        val lo = _hex_nibble(s.slice(i + 1, i + 2))
+        out.push(hi * 16 + lo)
+        i = i + 2
+    out
+
+describe "Excluded-spec access_snapshot and non-frozen unit fixes regression":
+    it "builds widget snapshot and preserves canonical node metadata without COW array writes":
+        step("Build a UIState snapshot via iterative WidgetNode traversal")
+        val tree = UITree.new(WidgetNode(id: "root_panel"))
+        val state = init_state(tree)
+        val events = _sample_events()
+        val snap = ui_access_snapshot_from_state(state, events)
+
+        expect(snap.active_surface).to_equal("main")
+        expect(snap.surfaces.len()).to_equal(1)
+        expect(snap.surfaces[0].root_canonical_id).to_equal("main#root_panel")
+        expect(snap.nodes.len()).to_equal(1)
+        expect(snap.nodes[0].canonical_id).to_equal("main#root_panel")
+        expect(snap.nodes[0].kind).to_equal("panel")
+        expect(snap.nodes[0].focused).to_equal(true)
+        expect(snap.nodes[0].enabled).to_equal(true)
+        expect(snap.nodes[0].child_ids.len()).to_equal(0)
+        expect(snap.snapshot_revision).to_equal(4)
+        expect(snap.recent_events.len()).to_equal(4)
+
+    it "clamps recent events and reverses filtered surface history in newest-first order":
+        step("Verify ui_access_recent_events, ui_access_history_events, ui_access_record_action, and lifecycle events")
+        val events = _sample_events()
+        val recent = ui_access_recent_events(events, 2)
+        expect(recent.len()).to_equal(2)
+        expect(recent[0].widget_id).to_equal("b")
+        expect(recent[1].widget_id).to_equal("c")
+        expect(ui_access_recent_events(events, 0).len()).to_equal(0)
+
+        val main_hist = ui_access_history_events(events, "main", 10)
+        expect(main_hist.len()).to_equal(3)
+        expect(main_hist[0].widget_id).to_equal("c")
+        expect(main_hist[1].widget_id).to_equal("b")
+        expect(main_hist[2].widget_id).to_equal("a")
+
+        val appended = ui_access_record_action(events, 0, "main", "btn_ok", "invoke", "ok")
+        expect(appended.len()).to_equal(5)
+        expect(appended[4].sequence).to_equal(5)
+        expect(appended[4].canonical_id).to_equal("main#btn_ok")
+
+        val with_life = ui_access_lifecycle_events(appended, 10, "main", ["mount", "ready"])
+        expect(with_life.len()).to_equal(7)
+        expect(with_life[5].sequence).to_equal(11)
+        expect(with_life[6].payload).to_equal("ready")
+
+    it "verifies js_timer_drain_limit interpreter source contract via std.io_runtime.file_read":
+        step("Read JS interpreter source and check pending_timer_tasks drain cap pattern")
+        val src = file_read("src/lib/nogc_sync_mut/js/engine/interpreter.spl")
+        expect(src.contains("self.pending_timer_tasks.pop()")).to_equal(true)
+
+    it "decodes hex byte pairs cleanly using text.slice without bracket indexing":
+        step("Decode uppercase and lowercase hex pairs via text.slice")
+        val bytes = _hex_to_bytes_slice("0aFF1b")
+        expect(bytes.len()).to_equal(3)
+        expect(bytes[0]).to_equal(10)
+        expect(bytes[1]).to_equal(255)
+        expect(bytes[2]).to_equal(27)
