@@ -178,3 +178,20 @@ one control-first pair: lane 16.94 s, control 16.80 s, a difference of +0.8%.
 RSS per call over the warm 10k to 80k window: 41.08 KB on the lane, 40.95 KB on
 the control. Spec and probe results match the 3d55928d307 run: all 9 lane
 specs pass, and the control fails 1 frame-scope and 3 transfer examples.
+
+## Targeted re-gate at release 2d441fb1ca9 (2026-12-16)
+
+Lane Stage 2 `363388c1` (sha256 `363388c16441c92ef3e789bb2a6fcb3cf8d2597bbfd4062b765d623532eb8178`,
+built from `136d0ad559c`) against a release-only Stage 2 control at the same base
+(`13046336`, sha256 `13046336aa8d950898cdf647bb55ce4b6509d695bccfee8abbc0e85670645831`,
+built from `2d441fb1ca9`). All 9 lane specs pass (control fails 1 frame-scope and
+3 transfer examples); `interpreter_free_me_receiver_copyback_hir_spec` passes 4/4
+on both. Fable probes `n1` (p1, p2, p4-p12), `n3` (s1-s9), `n4` (t1-t3), `xm/main`
+(x1-x4), and `col/main` match expected outputs on the lane (control fails `n1`
+p4/p8-p12, `n3` s3/s4/s6, and `xm/main` x1-x4).
+
+Under `s2build.lock` (idle host, 3 alternating pairs of `B_60000.spl`):
+- `B` (60k calls): lane `13.77 s` `[13.67-13.81]` (`13.77, 13.67, 13.81`) vs control `13.51 s` `[13.17-13.61]` (`13.61, 13.51, 13.17`), `+1.9%` median.
+- RSS per call over the warm 10k to 80k window (`B_10000` to `B_80000`): lane `48.09 KB/call` (`698676 -> 4065300 KiB`) vs control `47.97 KB/call` (`697092 -> 4055204 KiB`), `+0.12 KB/call`.
+
+Evidence: `~/.claude/handover/sub4-20261213/s2new_136d0ad/`.
