@@ -6,7 +6,7 @@ name: Platform-Wide Cross-Compile RC
 #
 # Platform tier policy (config/ci_platform_tiers.sdn):
 #   Stable (CI-blocking):
-#     - linux-x86_64, linux-aarch64 (ubuntu-24.04-arm)
+#     - linux-x86_64 (ubuntu-24.04, host-native Stage 4), linux-aarch64 (ubuntu-24.04-arm)
 #     - darwin-arm64 (macos-15)
 #     - windows-x86_64 (MinGW UCRT), windows-x86_64-msvc (windows-2025)
 #   Experimental (continue-on-error: true, never blocks stable publication):
@@ -47,6 +47,10 @@ on:
         default: ""
       darwin_rc_tag:
         description: "RC tag providing darwin-arm64 bootstrap producer (empty = newest darwin-arm64 RC)"
+        type: string
+        default: ""
+      linux_x86_64_rc_tag:
+        description: "RC tag providing linux-x86_64 bootstrap producer (empty = newest linux-x86_64 RC)"
         type: string
         default: ""
       win_msvc_rc_tag:
@@ -117,6 +121,7 @@ jobs:
       cross_platforms_json: ${{ steps.plan.outputs.cross_platforms_json }}
       darwin_platforms_json: ${{ steps.plan.outputs.darwin_platforms_json }}
       win_msvc_enabled: ${{ steps.plan.outputs.win_msvc_enabled }}
+      linux_x86_64_enabled: ${{ steps.plan.outputs.linux_x86_64_enabled }}
       simpleos_enabled: ${{ steps.plan.outputs.simpleos_enabled }}
       tools_platforms_csv: ${{ steps.plan.outputs.tools_platforms_csv }}
     steps:
@@ -181,9 +186,18 @@ jobs:
           DARWIN_LIST=""
           TOOLS_LIST=""
           WIN_MSVC="false"
+          LINUX_X64="false"
           SIMPLEOS="false"
           for p in $(printf '%s' "$PLATFORMS_CSV" | tr ',' ' '); do
             case "$p" in
+              linux-x86_64)
+                # Stage 4 refuses non-host targets (llvm_native_link_orchestrator.spl),
+                # so linux-x86_64 builds host-native on an x86_64 runner, not in cross-build.
+                sh scripts/release/cross-compile-platform-rc.shs \
+                  --platform "$p" --compiler /bin/true --out "/tmp/dry-$p" --variant both --backends none --dry-run >/dev/null
+                LINUX_X64="true"
+                TOOLS_LIST="${TOOLS_LIST:+$TOOLS_LIST,}$p"
+                ;;
               darwin-arm64|darwin-x86_64)
                 sh scripts/release/native-platform-rc.shs \
                   --platform "$p" --compiler /bin/true --out "/tmp/dry-$p" --variant both --backends none --dry-run >/dev/null
@@ -218,12 +232,13 @@ jobs:
           echo "cross_platforms_json=$CROSS_JSON" >> "$GITHUB_OUTPUT"
           echo "darwin_platforms_json=$DARWIN_JSON" >> "$GITHUB_OUTPUT"
           echo "win_msvc_enabled=$WIN_MSVC" >> "$GITHUB_OUTPUT"
+          echo "linux_x86_64_enabled=$LINUX_X64" >> "$GITHUB_OUTPUT"
           echo "simpleos_enabled=$SIMPLEOS" >> "$GITHUB_OUTPUT"
           echo "tools_platforms_csv=$TOOLS_LIST" >> "$GITHUB_OUTPUT"
           echo "Target commit: $TARGET_COMMIT"
           echo "Platforms: $PLATFORMS_CSV"
           echo "Variants: $VARIANTS_CSV"
-          echo "Cross: $CROSS_JSON | Darwin: $DARWIN_JSON | WinMSVC: $WIN_MSVC | SimpleOS: $SIMPLEOS"
+          echo "Cross: $CROSS_JSON | Darwin: $DARWIN_JSON | LinuxX64: $LINUX_X64 | WinMSVC: $WIN_MSVC | SimpleOS: $SIMPLEOS"
 
   host-compiler:
     name: Prepare host compiler (linux-aarch64)
@@ -255,6 +270,8 @@ jobs:
           CC: clang
           CXX: clang++
           CFLAGS: -DSIMPLE_ABI_VERSION=1 -DSIMPLE_ABI_VERSION_DEFERRED=0
+          # Never gcc: Ubuntu runners default cargo's linker (and build scripts) to cc.
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: clang
         run: |
           set -euo pipefail
           cargo build --locked -j 4 --profile bootstrap --target aarch64-unknown-linux-gnu -p simple-compiler-backfill
@@ -439,9 +456,12 @@ jobs:
     if: needs.resolve.outputs.cross_platforms_json != '[]' && needs.host-compiler.result == 'success'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 340
-    # Stable (blocking): linux-x86_64, linux-aarch64, windows-x86_64.
+    # Stable (blocking): linux-aarch64, windows-x86_64 (linux-x86_64 runs in linux-x86_64-build).
+    # windows-x86_64 still fails here: Stage 4 refuses a non-host target. A native
+    # Windows MinGW lane is not attempted yet (no Windows producer in
+    # stage4_compiler_backfill_archive_file, stage4_symbol_closure.spl).
     # Experimental (continue-on-error): linux-riscv64, windows-aarch64, freebsd-*.
-    continue-on-error: ${{ !(matrix.platform == 'linux-x86_64' || matrix.platform == 'linux-aarch64' || matrix.platform == 'windows-x86_64') }}
+    continue-on-error: ${{ !(matrix.platform == 'linux-aarch64' || matrix.platform == 'windows-x86_64') }}
     strategy:
       fail-fast: false
       matrix:
@@ -568,19 +588,25 @@ jobs:
           fi
       # Only linux-aarch64 is a host-native Stage 4 build on this runner; other
       # targets are refused by Stage 4 (llvm_native_link_orchestrator.spl) — owner decision.
+      # The release variant with a fresh host compiler passes --reuse-bin, which
+      # makes stage4_bin_requested() false in cross-compile-platform-rc.shs: no
+      # Stage 4 link runs and --runtime-path is never validated, so skip the archive.
       - name: Install bootstrap Rust toolchain
-        if: matrix.platform == 'linux-aarch64'
+        if: matrix.platform == 'linux-aarch64' && !(matrix.variant == 'release' && (github.event_name == 'schedule' || inputs.build_host_from_commit != false))
         uses: dtolnay/rust-toolchain@nightly
         with:
           toolchain: nightly-2026-09-15
           components: rustfmt, clippy
       - name: Build compiler backfill archive (aarch64-unknown-linux-gnu)
-        if: matrix.platform == 'linux-aarch64'
+        id: backfill_archive
+        if: matrix.platform == 'linux-aarch64' && !(matrix.variant == 'release' && (github.event_name == 'schedule' || inputs.build_host_from_commit != false))
         working-directory: src/compiler_rust
         env:
           CC: clang
           CXX: clang++
           CFLAGS: -DSIMPLE_ABI_VERSION=1 -DSIMPLE_ABI_VERSION_DEFERRED=0
+          # Never gcc: Ubuntu runners default cargo's linker (and build scripts) to cc.
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: clang
         run: |
           set -euo pipefail
           cargo build --locked -j 4 --profile bootstrap --target aarch64-unknown-linux-gnu -p simple-compiler-backfill
@@ -596,6 +622,7 @@ jobs:
           BUILD_THREADS: ${{ inputs.build_threads || '2' }}
           FILE_WORKERS: ${{ inputs.file_workers || 'auto' }}
           LIBRARY_UNITS: ${{ inputs.library_units || '0' }}
+          BACKFILL_ARCHIVE_BUILT: ${{ steps.backfill_archive.outcome == 'success' }}
         run: |
           set -euo pipefail
           chmod +x build/platform-rc/host/host-compiler
@@ -626,7 +653,9 @@ jobs:
           fi
           case "$PLATFORM" in
             linux-aarch64)
-              set -- "$@" --runtime-path src/compiler_rust/target/aarch64-unknown-linux-gnu/bootstrap
+              if [ "$BACKFILL_ARCHIVE_BUILT" = "true" ]; then
+                set -- "$@" --runtime-path src/compiler_rust/target/aarch64-unknown-linux-gnu/bootstrap
+              fi
               ;;
             windows-*)
               set -- "$@" --llvm-mingw /tmp/toolchains/llvm-mingw
@@ -667,6 +696,190 @@ jobs:
             build/platform-rc/out-${{ matrix.platform }}-${{ matrix.variant }}/PHASE
             build/platform-rc/out-${{ matrix.platform }}-${{ matrix.variant }}/receipt.sdn
             build/platform-rc/out-${{ matrix.platform }}-${{ matrix.variant }}/logs
+          retention-days: 14
+          if-no-files-found: warn
+
+  # Stage 4 (full-CLI relink of cli/main.spl) refuses non-host targets
+  # (llvm_native_link_orchestrator.spl "Stage4 strict profile requires a native
+  # host target"), so linux-x86_64 cannot come out of the arm64 cross-build
+  # runner. Build it host-native on an x86_64 runner with an x86_64 producer and
+  # an x86_64 compiler backfill archive (clang only, never gcc).
+  linux-x86_64-build:
+    name: Native Linux linux-x86_64 (${{ matrix.variant }})
+    needs: resolve
+    if: needs.resolve.outputs.linux_x86_64_enabled == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    # Stable (blocking): no continue-on-error.
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: ${{ fromJSON(needs.resolve.outputs.variants_json) }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.resolve.outputs.target_commit }}
+          persist-credentials: false
+      - name: Install clang/lld/LLVM tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld llvm libunwind-dev file xz-utils
+      - name: Install bootstrap Rust toolchain
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-09-15
+          components: rustfmt, clippy
+      - name: Build compiler backfill archive (x86_64-unknown-linux-gnu)
+        working-directory: src/compiler_rust
+        env:
+          CC: clang
+          CXX: clang++
+          CFLAGS: -DSIMPLE_ABI_VERSION=1 -DSIMPLE_ABI_VERSION_DEFERRED=0
+          # Never gcc: Ubuntu runners default cargo's linker (and build scripts) to cc.
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+        run: |
+          set -euo pipefail
+          cargo build --locked -j 4 --profile bootstrap --target x86_64-unknown-linux-gnu -p simple-compiler-backfill
+          ls -l target/x86_64-unknown-linux-gnu/bootstrap/libsimple_compiler_backfill.a
+      - name: Configure swap for native build
+        run: |
+          sudo swapoff -a || :
+          sudo rm -f /mnt/swapfile /mnt/ladder.swap /ladder.swap
+          swap_dir=/
+          best=$(df -B1 --output=avail / | tail -1 | tr -dc 0-9)
+          if [ -d /mnt ]; then
+            mnt_avail=$(df -B1 --output=avail /mnt | tail -1 | tr -dc 0-9)
+            if [ "$mnt_avail" -gt "$best" ]; then swap_dir=/mnt; best=$mnt_avail; fi
+          fi
+          avail=$((best / 1073741824))
+          size=$((avail - 10))
+          [ "$size" -gt 32 ] && size=32
+          [ "$size" -ge 8 ] || { echo "insufficient disk for swap (${avail} GiB free on $swap_dir)" >&2; exit 1; }
+          sudo fallocate -l "${size}G" "$swap_dir/ladder.swap"
+          sudo chmod 600 "$swap_dir/ladder.swap"
+          sudo mkswap "$swap_dir/ladder.swap"
+          sudo swapon "$swap_dir/ladder.swap"
+          free -g
+      - name: Download qualified linux-x86_64 RC producer
+        id: producer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_LINUX_X64_RC_TAG: ${{ inputs.linux_x86_64_rc_tag }}
+        run: |
+          set -euo pipefail
+          rc_dir="$RUNNER_TEMP/linux-x64-rc"
+          mkdir -p "$rc_dir/dl" "$rc_dir/extract"
+          if [ -n "$INPUT_LINUX_X64_RC_TAG" ]; then
+            tags="$INPUT_LINUX_X64_RC_TAG"
+          else
+            tags=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName \
+              --jq '[.[].tagName | select(test("^rc-1\\.0\\.0-rc\\.[0-9]+$"))]' \
+              | python3 -c 'import json, re, sys; xs=json.load(sys.stdin); xs.sort(key=lambda t: int(re.search(r"(\d+)$", t).group(1)), reverse=True); print("\n".join(xs))')
+          fi
+          picked_tag=""
+          spk_path=""
+          for tag in $tags; do
+            asset=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets \
+              --jq '.assets[].name | select(test("^simple-bootstrap-.*-linux-x86_64\\.spk$"))' | head -n 1 || true)
+            if [ -n "$asset" ]; then
+              gh release download "$tag" --repo "$GITHUB_REPOSITORY" -p "$asset" -p "$asset.sha256" -D "$rc_dir/dl"
+              (cd "$rc_dir/dl" && sha256sum -c "$asset.sha256")
+              picked_tag="$tag"
+              spk_path="$rc_dir/dl/$asset"
+              break
+            fi
+          done
+          [ -n "$spk_path" ] || { echo "no linux-x86_64 RC package found" >&2; exit 1; }
+          tar -xzf "$spk_path" -C "$rc_dir/extract"
+          bin=$(find "$rc_dir/extract" -type f -name 'simple-runtime' | head -n 1)
+          [ -n "$bin" ] || bin=$(find "$rc_dir/extract" -type f -name 'simple' | head -n 1)
+          [ -n "$bin" ] || { echo "missing simple binary inside $spk_path" >&2; exit 1; }
+          chmod +x "$bin"
+          "$bin" --version
+          echo "rc_tag=$picked_tag" >> "$GITHUB_OUTPUT"
+          echo "rc_bin=$bin" >> "$GITHUB_OUTPUT"
+      - name: Restore linux-x86_64 incremental cache
+        uses: actions/cache/restore@v4
+        with:
+          path: build/platform-rc/cache-linux-x86_64-${{ matrix.variant }}
+          key: platform-rc-linux-x64-v1-${{ matrix.variant }}-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-${{ github.run_id }}
+          restore-keys: |
+            platform-rc-linux-x64-v1-${{ matrix.variant }}-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-
+            platform-rc-linux-x64-v1-${{ matrix.variant }}-
+      - name: Prune stale worker peak records from restored cache
+        run: |
+          if [ -d "build/platform-rc/cache-linux-x86_64-${{ matrix.variant }}" ]; then
+            find "build/platform-rc/cache-linux-x86_64-${{ matrix.variant }}" -type f -name '*.peak_kib' -print -delete || true
+          fi
+      - name: Build linux-x86_64 simple binary (${{ matrix.variant }}) and backend dynlibs
+        timeout-minutes: 300
+        env:
+          VARIANT: ${{ matrix.variant }}
+          # No SIMPLE_HIR_SHARDING=0 here: with the per-file worker pool it is
+          # refused ("HIR sharding is disabled ... No fallback"), and rc.76+
+          # producers already carry the HIR shard-pool fix (26393ba3b19).
+          INPUT_BACKENDS: ${{ inputs.backends || 'c,wasm' }}
+          BUILD_THREADS: ${{ inputs.build_threads || '2' }}
+          FILE_WORKERS: ${{ inputs.file_workers || 'auto' }}
+          LIBRARY_UNITS: ${{ inputs.library_units || '0' }}
+        run: |
+          set -euo pipefail
+          set -- \
+            --platform linux-x86_64 \
+            --compiler "${{ steps.producer.outputs.rc_bin }}" \
+            --out "build/platform-rc/out-linux-x86_64-$VARIANT" \
+            --cache-dir "build/platform-rc/cache-linux-x86_64-$VARIANT" \
+            --variant "$VARIANT" \
+            --threads "$BUILD_THREADS" \
+            --runtime-path src/compiler_rust/target/x86_64-unknown-linux-gnu/bootstrap \
+            --stream-log \
+            --verify
+          if [ "$FILE_WORKERS" != "auto" ]; then
+            set -- "$@" --file-workers "$FILE_WORKERS"
+          fi
+          if [ "$LIBRARY_UNITS" = "1" ]; then
+            set -- "$@" --library-units
+          else
+            set -- "$@" --no-library-units
+          fi
+          if [ "$VARIANT" = "release" ]; then
+            set -- "$@" --backends "$INPUT_BACKENDS"
+          else
+            set -- "$@" --skip-dynlibs
+          fi
+          sh scripts/release/cross-compile-platform-rc.shs "$@"
+      - name: Prepare linux-x86_64 incremental cache for save
+        id: linux_x64_cache_prep
+        if: always()
+        continue-on-error: true
+        env:
+          CACHE_PATH: build/platform-rc/cache-linux-x86_64-${{ matrix.variant }}
+        run: |
+          if [ -d "$CACHE_PATH" ]; then
+            find "$CACHE_PATH" \( -name '*.tmp' -o -name '*.tmp.*' -o -name '*.peak_kib' -o -name 'queue-*' -o -name 'mir-queue-*' -o -name 'closure-request-*' -o -name 'owner_picks' -o -name 'candidate-*.receipt' -o -name '.native-build-leases' -o -name 'build_cache.sdn.merge.lock' \) -exec rm -rf {} + 2>/dev/null || true
+            if find "$CACHE_PATH" -type f -print -quit | grep -q .; then
+              echo "has_cache=true" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+      - name: Save linux-x86_64 incremental cache
+        if: always() && steps.linux_x64_cache_prep.outputs.has_cache == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: build/platform-rc/cache-linux-x86_64-${{ matrix.variant }}
+          key: platform-rc-linux-x64-v1-${{ matrix.variant }}-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-${{ github.run_id }}
+      - name: Upload linux-x86_64 platform artifacts
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: platform-rc-linux-x86_64-${{ matrix.variant }}
+          path: |
+            build/platform-rc/out-linux-x86_64-${{ matrix.variant }}/bin
+            build/platform-rc/out-linux-x86_64-${{ matrix.variant }}/lib
+            build/platform-rc/out-linux-x86_64-${{ matrix.variant }}/PHASE
+            build/platform-rc/out-linux-x86_64-${{ matrix.variant }}/receipt.sdn
+            build/platform-rc/out-linux-x86_64-${{ matrix.variant }}/logs
           retention-days: 14
           if-no-files-found: warn
 
@@ -1110,7 +1323,7 @@ jobs:
 
   publish:
     name: Package & publish platform-wide RC
-    needs: [resolve, cross-build, darwin-build, windows-msvc-build, simpleos-build]
+    needs: [resolve, cross-build, linux-x86_64-build, darwin-build, windows-msvc-build, simpleos-build]
     if: always() && needs.resolve.result == 'success' && (github.event_name == 'schedule' || inputs.publish != false)
     concurrency:
       group: numbered-prerelease-publish-${{ github.repository }}

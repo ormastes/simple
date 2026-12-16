@@ -91,6 +91,8 @@ pub fn tier_of(name: &str) -> RuntimeFuncTier {
         || name.starts_with("rt_exec")
         || name.starts_with("rt_write_file")
         || name.starts_with("rt_getpid")
+        || name.starts_with("rt_getppid")
+        || name.starts_with("rt_parent_watchdog_")
         || name.starts_with("rt_hostname")
         || name.starts_with("rt_system_")
         || name.starts_with("rt_time_")
@@ -2004,6 +2006,10 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_atexit_check", &[], &[I64]),
     // rt_getpid() -> process id
     RuntimeFuncSpec::new("rt_getpid", &[], &[I64]),
+    // rt_getppid() -> parent process id (0 = unknown)
+    RuntimeFuncSpec::new("rt_getppid", &[], &[I64]),
+    // rt_parent_watchdog_start(expected_ppid, interval_ms) -> 1 started, 0 not, -1 parent gone
+    RuntimeFuncSpec::new("rt_parent_watchdog_start", &[I64, I64], &[I64]),
     // rt_system_cpu_count() -> host logical CPU count (>= 1)
     RuntimeFuncSpec::new("rt_system_cpu_count", &[], &[I64]),
     // =========================================================================
@@ -3099,6 +3105,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_print_err", &[I64], &[]),
     RuntimeFuncSpec::new("rt_process_hwm_kib", &[], &[I64]),
     RuntimeFuncSpec::new("rt_process_last_child_peak_rss_kib", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_process_last_child_peak_commit_kib", &[], &[I64]),
     RuntimeFuncSpec::new("rt_process_last_child_cpu_ms", &[], &[I64]),
     RuntimeFuncSpec::new("rt_process_run_tuple", &[I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_process_run_bounded_tuple", &[I64, I64, I64, I64, I64], &[I64]),

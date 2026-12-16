@@ -18,7 +18,10 @@
 //!   a non-`mut` parameter of an in-module function that keeps it without
 //!   writing it in place (`wrap(a)`; a callee that writes its parameter shares
 //!   the caller's array, as the tree-walk interpreter does); globals keep the
-//!   base behaviour;
+//!   base behaviour; when the parameter may reach a non-scalar result, the
+//!   place the call is stored at (`var w = mk(v)`) is checked like a
+//!   container holder, and one place kept twice by the same call
+//!   (`mk(v, v)`) is copied outright after its first occurrence;
 //!   a `push`/`append`/`insert`/`unshift` argument is stored too;
 //! * and either `r` is SYNTACTICALLY written in place after the store in this
 //!   function, or the new holder (the `Let` / assigned local, the root of an
@@ -140,8 +143,35 @@ pub(super) struct StoredArrayCopyPlanner<'p> {
     /// imported, `extern` / `rt_*`, a function-value global): it may write a
     /// by-value array argument.
     pub foreign_callee: &'p dyn Fn(&str) -> bool,
+    /// For a value-struct type: the field-index paths (through value-struct
+    /// fields only, as `AggregateCopy` deep-copies them) to its array fields.
+    /// Empty for anything else.
+    pub struct_arrays: &'p dyn Fn(TypeId) -> Vec<Vec<usize>>,
+    /// The declared type of field `i` of struct type `ty`.
+    pub struct_field_ty: &'p dyn Fn(TypeId, usize) -> Option<TypeId>,
+    /// A value of the type cannot hold an array, dict or object handle
+    /// (scalars, text, and structs / enums / tuples of them: `LocalId?`).
+    pub no_buffer: &'p dyn Fn(TypeId) -> bool,
     /// Addresses of the stored value expressions that get `rt_array_copy`.
     pub out: HashSet<usize>,
+    /// Stored value-struct places (expression address) and the array-field
+    /// paths their copy gives a private buffer.
+    pub out_struct: std::collections::HashMap<usize, Vec<Vec<usize>>>,
+    /// Locals bound by a take of a put-back idiom (`put_back`) and the place
+    /// they were taken from; their store back is not a store.
+    takes: std::collections::HashMap<usize, HirExpr>,
+    /// Every exempted take in the function (pass 1), once per object on its
+    /// place: the root (with its local) and each class node below it (no
+    /// local: another name can hold that object), with the steps from it.
+    /// Writes through the taken local are writes to that place, which the
+    /// `Changes` scans cannot see, so any other store from an overlapping
+    /// place is copied (`taken_place_overlaps`).
+    exempt: Vec<(Option<usize>, TypeId, Vec<Pat>)>,
+    /// Declared types of the function's locals (`HirFunction::locals`): the
+    /// type a `Let` copies as (`effective_declared_ty` in lowering_stmt.rs).
+    pub local_tys: &'p [TypeId],
+    /// A module global's type can hold an object of this class (or is erased).
+    pub global_reaches: &'p dyn Fn(TypeId) -> bool,
     /// Store sites per source local (pass 1).
     pub stores: std::collections::HashMap<usize, usize>,
     pub counting: bool,
@@ -195,6 +225,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         self.counting = true;
         self.walk_list(body, &mut Vec::new());
         self.counting = false;
+        self.takes.clear();
         self.walk_list(body, &mut Vec::new());
     }
 
@@ -223,12 +254,65 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         match stmt {
             HirStmt::Let {
                 local_index,
+                ty,
                 value: Some(value),
-                ..
-            } => self.plan_expr(value, Some(*local_index), Some(Vec::new()), rest, frames),
+            } => {
+                // A rebinding ends a take (re-added below when it is one).
+                self.takes.remove(local_index);
+                // `var v2 = v`: the binding copies the struct block (site G),
+                // as the declared type; `val o: V? = v` copies nothing.
+                // Lowering copies as the local's declared type (`effective_declared_ty`).
+                let copy_ty = local_index
+                    .checked_sub(self.param_count)
+                    .and_then(|i| self.local_tys.get(i).copied())
+                    .unwrap_or(*ty);
+                if let Some((r, paths)) = self
+                    .struct_local(value)
+                    .filter(|(_, p)| (self.struct_arrays)(copy_ty) == *p)
+                {
+                    if r == *local_index {
+                    } else if put_back(value, *local_index, rest, self) {
+                        self.take(*local_index, value);
+                    } else {
+                        self.decide_struct(value, r, &paths, Some((*local_index, Vec::new())), rest, frames);
+                    }
+                }
+                self.plan_expr(value, Some(*local_index), Some(Vec::new()), rest, frames)
+            }
             HirStmt::Assign { target, value } => {
                 let holder = assign_holder(target);
-                if let Some(r) = self.array_local(value) {
+                // A rebinding ends a take (re-added below when it is one).
+                let rebound = match target.kind {
+                    HirExprKind::Local(b) => Some(b),
+                    _ => None,
+                };
+                if let Some(b) = rebound {
+                    self.takes.remove(&b);
+                }
+                // Lowering copies as the target's type (the value's when `ANY`).
+                let copy_ty = if target.ty == TypeId::ANY { value.ty } else { target.ty };
+                if let Some((r, paths)) = self
+                    .struct_local(value)
+                    .filter(|(_, p)| (self.struct_arrays)(copy_ty) == *p)
+                {
+                    // A field store of a value struct copies its block too, so
+                    // the target's root is the holder (`w.b = v`).
+                    // `b = self.builder` .. `self.builder = b` is a put-back too.
+                    let taken = matches!(target.kind, HirExprKind::Local(b) if put_back(value, b, rest, self));
+                    // The store back `P = b` of a take, with `b` dead after it,
+                    // restores the slot `b` was taken from: no second holder.
+                    let stored_back = matches!(value.kind, HirExprKind::Local(b)
+                        if self.takes.get(&b).is_some_and(|p| p == target)
+                            && !self.after(b, Probe::Mentions, rest, frames));
+                    if !is_local(target, r) && !taken && !stored_back {
+                        if let Some((h, slot)) = place_pats(target) {
+                            self.decide_struct(value, r, &paths, Some((h, slot)), rest, frames);
+                        }
+                    }
+                    if let (Some(b), true) = (rebound, taken) {
+                        self.take(b, value);
+                    }
+                } else if let Some(r) = self.array_local(value) {
                     // `x = x` creates no second holder.
                     if holder.is_some() && !is_local(target, r) {
                         // The holder slot is the target place itself.
@@ -291,11 +375,26 @@ impl<'p> StoredArrayCopyPlanner<'p> {
             }
             _ => Vec::new(),
         };
-        for (v, slot) in &slots {
+        // Lowering copies a value-struct place only as a struct-literal field
+        // or a repeated array-literal element (`array_literal_dup_place`); a
+        // dict value, wrapper payload or single element keeps the source block,
+        // so there is no struct copy to give private buffers.
+        // A struct-literal field copies as its DECLARED type (`P(o: v)` with
+        // `o: V?` copies nothing).
+        let struct_copied = |i: usize| match &e.kind {
+            HirExprKind::StructInit { ty, fields } => (self.struct_field_ty)(*ty, i)
+                .is_some_and(|d| (self.struct_arrays)(d) == (self.struct_arrays)(fields[i].ty)),
+            HirExprKind::Array(items) => super::returned_struct_free::array_literal_dup_place(items, i),
+            _ => false,
+        };
+        for (i, (v, slot)) in slots.iter().enumerate() {
+            // An unknown path watches every write below the holder.
             if let Some(r) = self.array_local(v) {
-                // An unknown path watches every write below the holder.
                 let slot = slot.clone().unwrap_or_else(|| vec![Pat::Any]);
                 self.decide(v, r, holder.map(|h| (h, slot)), rest, frames);
+            } else if let Some((r, paths)) = self.struct_local(v).filter(|_| struct_copied(i)) {
+                let slot = slot.clone().unwrap_or_else(|| vec![Pat::Any]);
+                self.decide_struct(v, r, &paths, holder.map(|h| (h, slot)), rest, frames);
             }
         }
         // `rows.push(a)`: the receiver becomes a holder of `a`.
@@ -319,29 +418,60 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         // stores `Some(a)`): copy when the caller writes the source afterwards.
         // A `mut` parameter is an alias by contract (copy-out), and an unknown
         // callee may declare one, so neither is copied.
-        let passed: Vec<&HirExpr> = match &e.kind {
+        // (argument, the callee's parameter may reach the call's result).
+        let passed: Vec<(&HirExpr, bool)> = match &e.kind {
             HirExprKind::Call { func, args } if !is_wrap_ctor(func) => match &func.kind {
                 // The scalar-reader exemption holds only when no other
                 // argument can reach (and so write) the buffer during the
                 // call: `addret(mut xs, ys)` called as `addret(b, b)`.
                 HirExprKind::Global(callee) => {
                     let sole_buffer = args.iter().filter(|a| !is_scalar(a.ty)).count() <= 1;
+                    // A scalar result holds no buffer.
+                    let result_holds = !is_scalar(e.ty);
                     args.iter()
                         .enumerate()
                         .filter(|(pos, _)| {
                             !(self.ro)(callee, *pos, args.len()) && self.callee_keeps_param(callee, *pos, sole_buffer)
                         })
-                        .map(|(_, a)| a)
+                        .map(|(pos, a)| (a, result_holds && self.param_may_reach_result(callee, pos)))
                         .collect()
                 }
                 _ => Vec::new(),
             },
             _ => Vec::new(),
         };
-        for v in &passed {
-            if let Some(r) = self.array_local(v) {
-                self.decide(v, r, None, rest, frames);
+        // The call result may hold an argument its callee keeps, so when the
+        // call is the whole value stored at a known place (`var w = mk(v)`:
+        // holder `w`, slot below the place unknown) that holder is the
+        // argument's holder too: a write through `w.a` must not show through
+        // `v`. One place kept twice by the same call (`mk(v, v)`) leaves the
+        // result holding one buffer twice, which no later write can tell
+        // apart wherever the result goes, so every occurrence after the first
+        // is copied outright. Arguments whose parameter cannot reach the
+        // result (only read, or iterated) keep the base rule.
+        let places: Vec<Option<(usize, Vec<Pat>)>> = passed
+            .iter()
+            .map(|(v, reach)| if *reach { self.array_local(v).and_then(|_| place_pats(v)) } else { None })
+            .collect();
+        let result_holder = match (holder, &prefix) {
+            (Some(h), Some(p)) => {
+                let mut slot = p.clone();
+                slot.push(Pat::Any);
+                Some((h, slot))
             }
+            _ => None,
+        };
+        for (i, (v, reach)) in passed.iter().enumerate() {
+            let Some(r) = self.array_local(v) else { continue };
+            if !*reach {
+                self.decide(v, r, None, rest, frames);
+                continue;
+            }
+            if !self.counting && places[i].is_some() && places[..i].contains(&places[i]) {
+                self.out.insert(*v as *const HirExpr as usize);
+                continue;
+            }
+            self.decide(v, r, result_holder.clone(), rest, frames);
         }
         // Lambda / block bodies are not planned (status quo there).
         if matches!(
@@ -376,14 +506,74 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         let src = place_pats(v).map(|(_, p)| p).unwrap_or_default();
         let alias = self.alias_key(v);
         let alias = alias.as_ref().map(|(c, s)| (*c, s.as_slice()));
+        if self.needs_copy(r, &src, alias, holder.as_ref(), rest, frames) {
+            self.out.insert(v as *const HirExpr as usize);
+        }
+    }
+
+    /// A value-struct place `v` (rooted at local `r`) stored into `holder`'s
+    /// slot: the struct block is copied by lowering, but its array fields
+    /// would stay one buffer. Each array field path `F` is decided like a
+    /// stored array `v.F` held at `slot.F`.
+    /// Bug: doc/08_tracking/bug/db/value_struct_stored_twice_shares_array_field_2026-12-15.sdn
+    fn decide_struct(
+        &mut self,
+        v: &HirExpr,
+        r: usize,
+        paths: &[Vec<usize>],
+        holder: Option<(usize, Vec<Pat>)>,
+        rest: &[HirStmt],
+        frames: &[Frame<'_>],
+    ) {
+        if self.counting {
+            *self.stores.entry(r).or_insert(0) += 1;
+            return;
+        }
+        let base = place_pats(v).map(|(_, p)| p).unwrap_or_default();
+        let alias = self.alias_key(v);
+        let mut hit = Vec::new();
+        for path in paths {
+            let below =
+                |p: &[Pat]| -> Vec<Pat> { p.iter().copied().chain(path.iter().map(|i| Pat::Field(*i))).collect() };
+            let src = below(&base);
+            let alias = alias.as_ref().map(|(c, s)| (*c, below(s)));
+            let holder = holder.as_ref().map(|(h, slot)| (*h, below(slot)));
+            if self.needs_copy(
+                r,
+                &src,
+                alias.as_ref().map(|(c, s)| (*c, s.as_slice())),
+                holder.as_ref(),
+                rest,
+                frames,
+            ) {
+                hit.push(path.clone());
+            }
+        }
+        if !hit.is_empty() {
+            self.out_struct.insert(v as *const HirExpr as usize, hit);
+        }
+    }
+
+    /// The stored place `src` of local `r` (alias key `alias`) held at
+    /// `holder`'s slot needs a private buffer.
+    fn needs_copy(
+        &self,
+        r: usize,
+        src: &[Pat],
+        alias: Alias<'_>,
+        holder: Option<&(usize, Vec<Pat>)>,
+        rest: &[HirStmt],
+        frames: &[Frame<'_>],
+    ) -> bool {
         // The cheap liveness test runs before the holder-name fixpoint.
-        let copy = self.after(r, Probe::Changes(&src, false, alias), rest, frames)
+        self.taken_place_overlaps(r, src, alias)
+            || self.after(r, Probe::Changes(src, false, alias), rest, frames)
             || (r < self.param_count
                 || self.after(r, Probe::Mentions, rest, frames)
                 // `val p = P(arr: a); b = a; b[0] = 9`: another container
                 // already holds the buffer the new holder writes.
                 || self.stores.get(&r).is_some_and(|n| *n >= 2))
-                && holder.as_ref().is_some_and(|(h, slot)| {
+                && holder.is_some_and(|(h, slot)| {
                     // The holder, or a name it is later bound to (`rows2 = rows`,
                     // `var al = st`: a shallow copy shares what it holds), is
                     // written below the slot.
@@ -393,10 +583,32 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                                 .into_iter()
                                 .any(|(n, s)| self.after(n, Probe::Changes(&s, true, None), rest, frames))
                         })
-                });
-        if copy {
-            self.out.insert(v as *const HirExpr as usize);
+                })
+    }
+
+    /// Record the exempted take `b = P` (`put_back`).
+    fn take(&mut self, b: usize, place: &HirExpr) {
+        if self.counting {
+            if let (Some((chain, pats)), Some(r)) = (place_chain(place), root_local(place)) {
+                self.exempt.push((Some(r), chain[0].ty, pats.clone()));
+                for i in 1..chain.len() - 1 {
+                    if (self.is_ref)(chain[i].ty) {
+                        self.exempt.push((None, chain[i].ty, pats[i..].to_vec()));
+                    }
+                }
+            }
         }
+        self.takes.insert(b, place.clone());
+    }
+
+    /// The stored place `src` of `r` (alias key `alias`) overlaps a place an
+    /// exempted take writes in place through its taken local: `val snap =
+    /// self.builder; var b = self.builder; b.emit(1); self.builder = b`.
+    fn taken_place_overlaps(&self, r: usize, src: &[Pat], alias: Alias<'_>) -> bool {
+        let overlap = |a: &[Pat], b: &[Pat]| pats_prefix(a, b) || pats_prefix(b, a);
+        self.exempt.iter().any(|(er, ety, ep)| {
+            (*er == Some(r) && overlap(ep, src)) || alias.is_some_and(|(c, s)| c == *ety && overlap(ep, s))
+        })
     }
 
     /// The callee keeps its parameter without writing it in place. A callee
@@ -412,6 +624,14 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         (self.callee_param)(callee, pos).is_some_and(|(body, idx)| {
             !self.param_written(body, idx) && !(sole_buffer && param_only_scalar_reads(body, idx))
         })
+    }
+
+    /// The parameter may reach the callee's result: false only when its
+    /// single in-module body uses it for scalar reads (`xs[i]`, `xs.len()`)
+    /// or as the iterable of a `for` loop, none of which can hand its buffer
+    /// to the result. No single body counts as reaching.
+    fn param_may_reach_result(&self, callee: &str, pos: usize) -> bool {
+        (self.callee_param)(callee, pos).map_or(true, |(body, idx)| !body.iter().all(|s| stmt_not_retained(s, idx)))
     }
 
     /// A non-mut parameter can still write through the shared handle. Keep
@@ -554,6 +774,22 @@ impl<'p> StoredArrayCopyPlanner<'p> {
             HirExprKind::FieldAccess { .. } | HirExprKind::Index { .. } => root_local(v),
             _ => None,
         }
+    }
+
+    /// A value-struct place rooted at a local whose copy holds array fields:
+    /// the root local and the field paths to those arrays.
+    fn struct_local(&self, v: &HirExpr) -> Option<(usize, Vec<Vec<usize>>)> {
+        if !matches!(
+            v.kind,
+            HirExprKind::Local(_) | HirExprKind::FieldAccess { .. } | HirExprKind::Index { .. }
+        ) {
+            return None;
+        }
+        let paths = (self.struct_arrays)(v.ty);
+        if paths.is_empty() {
+            return None;
+        }
+        root_local(v).map(|r| (r, paths))
     }
 
     /// The alias key of stored place `v`: its innermost class-typed object
@@ -880,9 +1116,14 @@ impl<'a> MirLowerer<'a> {
     }
 
     /// The stored array-local values in `body` that need a private copy.
-    pub(super) fn plan_stored_array_copies(&self, body: &[HirStmt], param_count: usize) -> HashSet<usize> {
+    pub(super) fn plan_stored_array_copies(
+        &self,
+        body: &[HirStmt],
+        param_count: usize,
+        local_tys: &[TypeId],
+    ) -> (HashSet<usize>, std::collections::HashMap<usize, Vec<Vec<usize>>>) {
         let Some(registry) = self.type_registry else {
-            return HashSet::new();
+            return Default::default();
         };
         let is_array = |ty: TypeId| registry.get_array_element(ty).is_some();
         // A struct not known to be a value struct may be shared by reference.
@@ -1057,7 +1298,27 @@ impl<'a> MirLowerer<'a> {
                             || self.function_value_globals.contains(callee)
                             || callee.starts_with("rt_"))
             },
+            struct_arrays: &|ty| self.value_struct_array_paths(ty),
+            no_buffer: &|ty| holds_no_buffer(registry, ty, 0),
+            struct_field_ty: &|ty, i| match registry.get(ty) {
+                Some(HirType::Struct { fields, .. }) => fields.get(i).map(|(_, t)| *t),
+                _ => None,
+            },
             out: HashSet::new(),
+            out_struct: Default::default(),
+            takes: Default::default(),
+            exempt: Vec::new(),
+            local_tys,
+            // `HirModule::globals` also lists functions, externs and type
+            // constructors; only the variables can hold an object.
+            global_reaches: &|c| {
+                self.global_types.iter().any(|(name, t)| {
+                    !self.hir_functions_by_name.contains_key(name)
+                        && !self.extern_fn_name_set.contains(name)
+                        && registry.get_type_name(*t) != Some(name.as_str())
+                        && (*t == TypeId::ANY || *t == c || reaches(*t, c))
+                })
+            },
             stores: Default::default(),
             counting: false,
             param_count,
@@ -1066,7 +1327,156 @@ impl<'a> MirLowerer<'a> {
             depth: Default::default(),
         };
         planner.plan(body);
-        planner.out
+        (planner.out, planner.out_struct)
+    }
+
+    /// For a value struct ([`Self::copies_as_value_struct`]): the field-index
+    /// paths to its array fields, descending only into the nested value
+    /// structs `AggregateCopy` gives blocks of their own (`struct_deep_fields`
+    /// rules: recorded value kind, concrete fields, no repeated type, depth 16).
+    pub(super) fn value_struct_array_paths(&self, ty: TypeId) -> Vec<Vec<usize>> {
+        fn walk(
+            registry: &crate::hir::TypeRegistry,
+            kinds: &std::collections::HashMap<String, bool>,
+            fields: &[(String, TypeId)],
+            names: &mut Vec<String>,
+            at: &mut Vec<usize>,
+            out: &mut Vec<Vec<usize>>,
+        ) {
+            if names.len() >= 16 {
+                return;
+            }
+            for (i, (_, fty)) in fields.iter().enumerate() {
+                at.push(i);
+                if registry.get_array_element(*fty).is_some() {
+                    out.push(at.clone());
+                } else if let Some(n) = registry.get_type_name(*fty).map(str::to_owned) {
+                    if kinds.get(&n) == Some(&true) && !names.contains(&n) {
+                        if let Some(HirType::Struct { fields: inner, .. }) = registry.get(*fty) {
+                            names.push(n);
+                            walk(registry, kinds, inner, names, at, out);
+                            names.pop();
+                        }
+                    }
+                }
+                at.pop();
+            }
+        }
+        if !self.copies_as_value_struct(ty) {
+            return Vec::new();
+        }
+        let Some(registry) = self.type_registry else {
+            return Vec::new();
+        };
+        let (Some(name), Some(HirType::Struct { fields, .. })) = (registry.get_type_name(ty), registry.get(ty)) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        walk(registry, &self.type_value_kinds, fields, &mut vec![name.to_owned()], &mut Vec::new(), &mut out);
+        out
+    }
+
+    /// Every planned value-struct store must have reached the
+    /// `copy_if_value_type` that gives its array fields private buffers. A
+    /// store path that skipped the struct copy would leave the holder sharing
+    /// the source's buffers, which a later in-place write makes visible, so a
+    /// leftover is reported with its function and place instead of passing
+    /// silently.
+    pub(super) fn check_struct_array_copies_consumed(&mut self, function: &str) -> MirLowerResult<()> {
+        if self.pending_struct_array_copies.is_empty() {
+            return Ok(());
+        }
+        let mut regs: Vec<String> = self
+            .pending_struct_array_copies
+            .iter()
+            .map(|(r, (_, place))| format!("{r:?}: {place}"))
+            .collect();
+        regs.sort();
+        self.pending_struct_array_copies.clear();
+        let msg = format!(
+            "in function '{function}', a value-struct store planned for private array-field buffers was \
+             lowered without its struct copy ({}); the holder shares the source's arrays \
+             (stored_array_copy.rs decide_struct)",
+            regs.join(", ")
+        );
+        // Fatal under test so a new store path is caught where it is added;
+        // a located warning elsewhere, since failing here would drop a whole
+        // module to the interpreter (or fail a native build) for a store that
+        // only keeps the pre-planner sharing.
+        if cfg!(test) {
+            return Err(super::lowering_core::MirLowerError::Unsupported(format!("internal: {msg}")));
+        }
+        eprintln!("warning[value-struct-copy-miss]: {msg}");
+        Ok(())
+    }
+
+    /// Give the array fields at `paths` of the fresh struct copy `dest` (of
+    /// type `ty`) private buffers (`decide_struct`).
+    pub(super) fn copy_struct_array_fields(
+        &mut self,
+        dest: VReg,
+        ty: TypeId,
+        paths: &[Vec<usize>],
+    ) -> MirLowerResult<()> {
+        let Some(registry) = self.type_registry else {
+            return Ok(());
+        };
+        for path in paths {
+            // Resolve the owner and field type of every step first.
+            let mut steps = Vec::new();
+            let mut cur = ty;
+            for idx in path {
+                let (Some(owner), Some(HirType::Struct { fields, .. })) =
+                    (registry.get_type_name(cur), registry.get(cur))
+                else {
+                    break;
+                };
+                let Some((_, fty)) = fields.get(*idx) else {
+                    break;
+                };
+                steps.push((owner.to_owned(), (*idx as u32) * 8, *fty));
+                cur = *fty;
+            }
+            if steps.len() != path.len() {
+                continue;
+            }
+            self.with_func(|func, current_block| {
+                let mut object = dest;
+                let last = steps.len() - 1;
+                for (k, (owner, byte_offset, field_type)) in steps.into_iter().enumerate() {
+                    let field = func.new_vreg();
+                    let block = func.block_mut(current_block).unwrap();
+                    block.instructions.push(MirInst::FieldGet {
+                        dest: field,
+                        object,
+                        owner_name: Some(owner.clone()),
+                        owner_has_vtable: None,
+                        byte_offset,
+                        field_type,
+                    });
+                    if k < last {
+                        object = field;
+                        continue;
+                    }
+                    let copy = func.new_vreg();
+                    let block = func.block_mut(current_block).unwrap();
+                    block.instructions.push(MirInst::Call {
+                        dest: Some(copy),
+                        target: CallTarget::from_name("rt_array_copy"),
+                        args: vec![field],
+                    });
+                    block.instructions.push(MirInst::FieldSet {
+                        object,
+                        owner_name: Some(owner),
+                        owner_has_vtable: None,
+                        byte_offset,
+                        field_type,
+                        value: copy,
+                    });
+                }
+            })?;
+        }
+        Ok(())
     }
 
     /// `rt_array_copy` of a stored array local planned above.
@@ -1137,6 +1547,36 @@ fn place_chain(e: &HirExpr) -> Option<(Vec<&HirExpr>, Vec<Pat>)> {
 /// The root of a place, when it is a local or a global.
 fn place_root(e: &HirExpr) -> Option<&HirExpr> {
     place_chain(e).map(|(nodes, _)| nodes[0])
+}
+
+/// A value of `ty` holds no array, dict, object or erased handle: scalars,
+/// text, and structs, enums, tuples and optionals of them (depth-bounded).
+fn holds_no_buffer(registry: &crate::hir::TypeRegistry, ty: TypeId, depth: usize) -> bool {
+    if is_scalar(ty) || ty == TypeId::VOID || ty == TypeId::NIL {
+        return true;
+    }
+    if depth > 8 {
+        return false;
+    }
+    let all = |ts: Vec<TypeId>| ts.into_iter().all(|t| holds_no_buffer(registry, t, depth + 1));
+    match registry.get(ty) {
+        Some(HirType::Struct { fields, .. }) => all(fields.iter().map(|(_, t)| *t).collect()),
+        Some(HirType::Enum { variants, .. }) => {
+            all(variants.iter().flat_map(|(_, p)| p.iter().flatten().copied()).collect())
+        }
+        Some(HirType::Tuple(ts)) => all(ts.clone()),
+        // `T?` is a shared pointer to its payload.
+        Some(HirType::Pointer { inner, .. }) => all(vec![*inner]),
+        Some(
+            HirType::Bool
+            | HirType::Char
+            | HirType::Int { .. }
+            | HirType::Float { .. }
+            | HirType::String
+            | HirType::UnitType { .. },
+        ) => true,
+        _ => false,
+    }
 }
 
 fn is_scalar(ty: TypeId) -> bool {
@@ -1382,6 +1822,25 @@ fn stmt_scalar_reads(stmt: &HirStmt, r: usize) -> bool {
             .all(|l| l.iter().all(|s| stmt_scalar_reads(s, r)))
 }
 
+/// `stmt_scalar_reads`, plus `for x in r` (the loop binds elements, never
+/// `r`'s own buffer).
+fn stmt_not_retained(stmt: &HirStmt, r: usize) -> bool {
+    if let HirStmt::For { iterable, body, .. } = stmt {
+        if is_local(iterable, r) {
+            return stmt_direct_exprs(stmt)
+                .into_iter()
+                .filter(|e| !std::ptr::eq(*e, iterable))
+                .all(|e| expr_scalar_reads(e, r))
+                && body.iter().all(|s| stmt_not_retained(s, r));
+        }
+    }
+    !matches!(stmt, HirStmt::Let { local_index, .. } if *local_index == r)
+        && stmt_direct_exprs(stmt).into_iter().all(|e| expr_scalar_reads(e, r))
+        && child_stmt_lists(stmt)
+            .into_iter()
+            .all(|l| l.iter().all(|s| stmt_not_retained(s, r)))
+}
+
 fn expr_scalar_reads(e: &HirExpr, r: usize) -> bool {
     match &e.kind {
         HirExprKind::Local(x) => *x != r,
@@ -1410,6 +1869,214 @@ fn expr_scalar_reads(e: &HirExpr, r: usize) -> bool {
             children.into_iter().all(|c| expr_scalar_reads(c, r))
         }
     }
+}
+
+/// The take-and-put-back idiom `var b = P` (or `b = P`); ..b mutated..; `P = b`
+/// (`var b = self.builder` .. `self.builder = b`, `var blk = self.blocks[i]`
+/// .. `self.blocks[i] = blk`): `P` is overwritten with `b` before anything
+/// can read it, so mutating `b` in place equals mutating `P` in place and the
+/// copy is not a real dup place. `P` is a place rooted at a local whose first
+/// step is a field; an index step must be a local (not rebound in the window)
+/// or an integer literal. In the statements between the take and the store
+/// back (same list):
+/// - `b` is used only as the receiver of a method call whose result is a
+///   scalar or nothing, as a scalar field read, or as the root of an
+///   assignment target -- never as a value (`val snap = b`, `xs.push(b)`,
+///   `P2(o: b)` would keep a second holder of `P`'s buffers);
+/// - `P`'s root is only read through OTHER fields whose values cannot reach
+///   the root's type, and nothing else has a type that can reach it (a second
+///   name for the root object could read or write `P`);
+/// - no exit (`return`, `break`, `continue`, also inside blocks) and no
+///   closure, generator, future, actor or `await`.
+/// The store back itself is planned on its own (`takes`); stores from places
+/// overlapping `P` elsewhere in the function are copied (`exempt`).
+fn put_back(value: &HirExpr, b: usize, rest: &[HirStmt], p: &StoredArrayCopyPlanner<'_>) -> bool {
+    let Some((chain, pats)) = place_chain(value) else {
+        return false;
+    };
+    let HirExprKind::Local(r) = chain[0].kind else {
+        return false;
+    };
+    // Every object on `P` (the root, and each class node below it, which a
+    // second name such as `c: Ctx` or a global may hold).
+    let mut guards = vec![chain[0].ty];
+    guards.extend(
+        chain
+            .iter()
+            .skip(1)
+            .take(pats.len().saturating_sub(1))
+            .map(|n| n.ty)
+            .filter(|t| (p.is_ref)(*t)),
+    );
+    let shared = (p.is_ref)(chain[0].ty) || guards.len() > 1;
+    // A call in the window can reach a class object on `P` through a global.
+    let calls_ok = !shared || !guards.iter().any(|g| (p.global_reaches)(*g));
+    let Some(Pat::Field(f0)) = pats.first().copied() else {
+        return false;
+    };
+    if r == b {
+        return false;
+    }
+    // Index locals of `P`; any other index form is refused.
+    let mut fixed = vec![r, b];
+    for node in &chain {
+        if let HirExprKind::Index { index, .. } = &node.kind {
+            match index.kind {
+                HirExprKind::Local(i) if i != b && i != r => fixed.push(i),
+                HirExprKind::Integer(_) => {}
+                _ => return false,
+            }
+        }
+    }
+    let w = Window {
+        r,
+        b,
+        f0,
+        guards: &guards,
+        calls_ok,
+        fixed: &fixed,
+        reaches: p.reaches,
+        plain: p.no_buffer,
+    };
+    for stmt in rest {
+        if let HirStmt::Assign { target, value: stored } = stmt {
+            if is_local(stored, b) && target == value {
+                return true;
+            }
+        }
+        if !w.stmt_ok(stmt) || stmt_may_exit(stmt) {
+            return false;
+        }
+    }
+    false
+}
+
+/// The statements between a take and its store back (`put_back`).
+struct Window<'a> {
+    r: usize,
+    b: usize,
+    f0: usize,
+    /// The root's type and every class type on `P`: nothing else in the
+    /// window may be of, or reach, one of them.
+    guards: &'a [TypeId],
+    /// Calls other than methods on `b` are allowed (no global can hold a
+    /// class object on `P`).
+    calls_ok: bool,
+    /// Locals the window must not rebind: the root, `b` and `P`'s index locals.
+    fixed: &'a [usize],
+    reaches: &'a dyn Fn(TypeId, TypeId) -> bool,
+    /// A method result of this type cannot hold `b`'s buffers (`LocalId?`).
+    plain: &'a dyn Fn(TypeId) -> bool,
+}
+
+impl Window<'_> {
+    fn stmt_ok(&self, stmt: &HirStmt) -> bool {
+        match stmt {
+            HirStmt::Let { local_index, .. } if self.fixed.contains(local_index) => false,
+            HirStmt::Assign { target, .. } if matches!(target.kind, HirExprKind::Local(x) if self.fixed.contains(&x)) => {
+                false
+            }
+            // `b.emit(x)` / `b.data.push(x)` as a statement: its result is dropped.
+            HirStmt::Expr(HirExpr {
+                kind: HirExprKind::MethodCall { receiver, args, .. },
+                ..
+            }) if self.b_fields(receiver) => args.iter().all(|a| self.expr_ok(a)),
+            // A write below `b` (`b.count = n`, `b.m.insts[0] = x`).
+            HirStmt::Assign { target, value } if place_root(target).is_some_and(|t| is_local(t, self.b)) => {
+                self.target_indices_ok(target)
+                    && match &value.kind {
+                        // `b.insts = b.insts.push(x)`: the result returns to its own slot.
+                        HirExprKind::MethodCall { receiver, args, .. } if **receiver == *target => {
+                            args.iter().all(|a| self.expr_ok(a))
+                        }
+                        _ => self.expr_ok(value),
+                    }
+            }
+            _ => {
+                stmt_direct_exprs(stmt).into_iter().all(|e| self.expr_ok(e))
+                    && child_stmt_lists(stmt)
+                        .into_iter()
+                        .all(|l| l.iter().all(|s| self.stmt_ok(s)))
+            }
+        }
+    }
+
+    fn target_indices_ok(&self, target: &HirExpr) -> bool {
+        match &target.kind {
+            HirExprKind::FieldAccess { receiver, .. } => self.target_indices_ok(receiver),
+            HirExprKind::Index { receiver, index } => self.expr_ok(index) && self.target_indices_ok(receiver),
+            _ => true,
+        }
+    }
+
+    /// `e` is `b` or a chain of field accesses from it.
+    fn b_fields(&self, e: &HirExpr) -> bool {
+        match &e.kind {
+            HirExprKind::Local(x) => *x == self.b,
+            HirExprKind::FieldAccess { receiver, .. } => self.b_fields(receiver),
+            _ => false,
+        }
+    }
+
+    fn guarded(&self, ty: TypeId) -> bool {
+        self.guards.iter().any(|g| ty == *g || (self.reaches)(ty, *g))
+    }
+
+    fn expr_ok(&self, e: &HirExpr) -> bool {
+        match &e.kind {
+            // `self.other` read: a field other than `P`'s that cannot reach the root.
+            HirExprKind::FieldAccess { receiver, field_index } if is_local(receiver, self.r) => {
+                *field_index != self.f0 && !self.guarded(e.ty)
+            }
+            HirExprKind::FieldAccess { .. } if self.b_fields(e) => is_scalar(e.ty),
+            HirExprKind::MethodCall { receiver, args, .. } if self.b_fields(receiver) => {
+                (is_scalar(e.ty) || e.ty == TypeId::VOID || e.ty == TypeId::NIL || (self.plain)(e.ty))
+                    && args.iter().all(|a| self.expr_ok(a))
+            }
+            HirExprKind::Local(x) if *x == self.r || *x == self.b => false,
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+                stmts.iter().all(|s| self.stmt_ok(s))
+            }
+            _ => {
+                // A second name for an object on `P` could read or write it.
+                if self.guarded(e.ty) {
+                    return false;
+                }
+                if !self.calls_ok && matches!(e.kind, HirExprKind::Call { .. } | HirExprKind::MethodCall { .. }) {
+                    return false;
+                }
+                let mut children = Vec::new();
+                expr_children(e, &mut children);
+                children.into_iter().all(|c| self.expr_ok(c))
+            }
+        }
+    }
+}
+
+/// `stmt` may leave the enclosing list early or hand control to code that
+/// runs later (closures, generators, futures, actors, `await`).
+fn stmt_may_exit(stmt: &HirStmt) -> bool {
+    fn expr_may_exit(e: &HirExpr) -> bool {
+        match &e.kind {
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+                stmts.iter().any(stmt_may_exit)
+            }
+            HirExprKind::Lambda { .. }
+            | HirExprKind::Yield(_)
+            | HirExprKind::GeneratorCreate { .. }
+            | HirExprKind::FutureCreate { .. }
+            | HirExprKind::Await(_)
+            | HirExprKind::ActorSpawn { .. } => true,
+            _ => {
+                let mut children = Vec::new();
+                expr_children(e, &mut children);
+                children.into_iter().any(expr_may_exit)
+            }
+        }
+    }
+    matches!(stmt, HirStmt::Return(_) | HirStmt::Break | HirStmt::Continue)
+        || stmt_direct_exprs(stmt).into_iter().any(expr_may_exit)
+        || child_stmt_lists(stmt).into_iter().any(|l| l.iter().any(stmt_may_exit))
 }
 
 fn stmt_mentions(stmt: &HirStmt, r: usize) -> bool {

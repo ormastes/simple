@@ -264,6 +264,13 @@ static __declspec(thread) int64_t win_last_child_peak_rss_kib = -1;
 #else
 static _Thread_local int64_t win_last_child_peak_rss_kib = -1;
 #endif
+/* Peak commit (KiB) of the same child: PeakPagefileUsage, the process's own
+ * peak private commit (not its children). -1 = not measured. */
+#if defined(_MSC_VER)
+static __declspec(thread) int64_t win_last_child_peak_commit_kib = -1;
+#else
+static _Thread_local int64_t win_last_child_peak_commit_kib = -1;
+#endif
 /* User+kernel CPU (ms) of the same child, from GetProcessTimes; -1 = not measured. */
 #if defined(_MSC_VER)
 static __declspec(thread) int64_t win_last_child_cpu_ms = -1;
@@ -455,6 +462,7 @@ static SplArray* win_process_run_capture_environment_v1(const char* cmd, uint64_
     LPPROC_THREAD_ATTRIBUTE_LIST attributes = NULL;
     int attributes_initialized = 0;
     win_last_child_peak_rss_kib = -1;
+    win_last_child_peak_commit_kib = -1;
     win_last_child_cpu_ms = -1;
     PROCESS_INFORMATION process = {0};
     struct WinCapture stdout_capture = {0};
@@ -670,6 +678,8 @@ finish:
         child_counters.cb = (DWORD)sizeof(child_counters);
         if (K32GetProcessMemoryInfo(process.hProcess, &child_counters, child_counters.cb)) {
             win_last_child_peak_rss_kib = (int64_t)(child_counters.PeakWorkingSetSize / 1024);
+            if (child_counters.PeakPagefileUsage > 0)
+                win_last_child_peak_commit_kib = (int64_t)(child_counters.PeakPagefileUsage / 1024);
         }
         if (process_done) win_last_child_cpu_ms = win_child_cpu_ms(process.hProcess);
     }
@@ -843,6 +853,10 @@ int64_t rt_process_run_timeout(const char* cmd, uint64_t cmd_len, SplArray* args
 
 int64_t rt_process_last_child_peak_rss_kib(void) {
     return win_last_child_peak_rss_kib;
+}
+
+int64_t rt_process_last_child_peak_commit_kib(void) {
+    return win_last_child_peak_commit_kib;
 }
 
 int64_t rt_process_last_child_cpu_ms(void) {
@@ -3118,6 +3132,13 @@ int64_t rt_process_last_child_peak_rss_kib(void) {
     return bytes > 0 ? bytes / 1024 : -1;
 }
 
+/* Peak commit (KiB) of the reaped child: a Windows-only measure
+ * (PeakPagefileUsage). POSIX has no per-child peak commit at reap, so this is
+ * always -1 (not measured); callers keep using the peak RSS above. */
+int64_t rt_process_last_child_peak_commit_kib(void) {
+    return -1;
+}
+
 /* User+system CPU (ms) of the same reaped child: wait4() ru_utime+ru_stime.
  * -1 = not measured (the fork capture recorded no rusage). */
 int64_t rt_process_last_child_cpu_ms(void) {
@@ -4950,11 +4971,16 @@ int64_t rt_process_wait(int64_t pid, int64_t timeout_ms) {
     bool completed = result == WAIT_OBJECT_0 && GetExitCodeProcess(process, &exit_code);
     /* Handle still open: record the child's own peak working set (R5). */
     win_last_child_peak_rss_kib = -1;
+    win_last_child_peak_commit_kib = -1;
     win_last_child_cpu_ms = completed ? win_child_cpu_ms(process) : -1;
     PROCESS_MEMORY_COUNTERS child_counters = {0};
     child_counters.cb = (DWORD)sizeof(child_counters);
     if (completed &&K32GetProcessMemoryInfo(process, &child_counters, child_counters.cb)) {
         win_last_child_peak_rss_kib = (int64_t)(child_counters.PeakWorkingSetSize / 1024);
+        /* PeakPagefileUsage = this process's peak private commit; the
+         * shard pool prices Windows workers from it (commit admission). */
+        if (child_counters.PeakPagefileUsage > 0)
+            win_last_child_peak_commit_kib = (int64_t)(child_counters.PeakPagefileUsage / 1024);
     }
     AcquireSRWLockExclusive(&rt_mcp_children_lock);
     struct RtMcpChild** link = &rt_mcp_children;

@@ -1,0 +1,90 @@
+# @bug imap_login_select_unquoted_astring_2026-12-11
+"""
+## Purpose and audience
+Prevention for `doc/08_tracking/bug/imap_login_select_unquoted_astring_2026-12-11.md`
+(review follow-up of 2026-12-11). For stdlib maintainers.
+
+Guards the class around the LOGIN / SELECT quoting fix:
+- a value with CR or LF is refused, never rewritten and never sent, so it
+  cannot end the command and start another one;
+- LIST arguments use the same quoting; an already quoted value is not passed
+  through;
+- plain atoms stay bare, so existing wire text does not change.
+
+## Operator workflow
+bin/simple test test/01_unit/lib/nogc_sync_mut/imap/imap_astring_injection_and_atom_stability_spec.spl
+
+## Compatibility and limitations
+Pure command builders, no network. `{n}` literals are not supported, so a
+value with a line break cannot be sent at all.
+
+## Verification guidance and troubleshooting
+A builder returns `""` when it refuses a value. RED with a non-empty line
+that holds `\r\n` before its end means a second command could be injected.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.imap.{
+    ImapTag, imap_build_login, imap_build_select, imap_build_list,
+    imap_quote_astring, imap_astring_is_sendable
+}
+
+# @manual_section: primary
+describe "IMAP astring arguments that could inject a command":
+    it "builds no LOGIN when the password holds a line break":
+        step("Build LOGIN with a password that ends the line and adds a DELETE command")
+        val line = imap_build_login(ImapTag(seq: 1), "ada", "pw\r\nA2 DELETE INBOX")
+        step("Check that nothing is built")
+        expect(line).to_equal("")
+
+    it "builds no LOGIN when the user name holds a line break":
+        step("Build LOGIN with a user name that holds a bare LF")
+        val line = imap_build_login(ImapTag(seq: 2), "ada\nA3 LOGOUT", "pw")
+        step("Check that nothing is built")
+        expect(line).to_equal("")
+
+    it "builds no SELECT when the folder name holds a line break":
+        step("Build SELECT with a folder name that holds a bare CR")
+        val line = imap_build_select(ImapTag(seq: 3), "INBOX\rA4 LOGOUT")
+        step("Check that nothing is built")
+        expect(line).to_equal("")
+
+    it "builds no LIST when a quoted-looking pattern hides a second command":
+        step("Build LIST with the pattern `\"x\"`, a line break and a DELETE command")
+        val line = imap_build_list(ImapTag(seq: 5), "", "\"x\"\r\nA6 DELETE \"INBOX\"")
+        step("Check that nothing is built")
+        expect(line).to_equal("")
+
+    it "reports a value with a line break as not sendable and does not rewrite it":
+        step("Ask whether values with CR or LF can be sent")
+        expect(imap_astring_is_sendable("pw\r\nx")).to_equal(false)
+        expect(imap_astring_is_sendable("pw\nx")).to_equal(false)
+        expect(imap_astring_is_sendable("my pass")).to_equal(true)
+        step("Check that quoting refuses the value instead of dropping the line break")
+        expect(imap_quote_astring("pw\r\nx")).to_equal("")
+
+describe "IMAP LIST arguments":
+    it "quotes an already quoted pattern again instead of passing it through":
+        step("Build LIST with the pattern `\"INBOX\"`, quotes included")
+        val line = imap_build_list(ImapTag(seq: 7), "", "\"INBOX\"")
+        step("Check that the quotes are escaped inside a new quoted string")
+        expect(line).to_equal("A7 LIST \"\" \"\\\"INBOX\\\"\"\r\n")
+
+    it "keeps the wildcards of an atom pattern bare":
+        step("Build LIST with an empty reference and the patterns `*` and `Work/%`")
+        expect(imap_build_list(ImapTag(seq: 8), "", "*")).to_equal("A8 LIST \"\" *\r\n")
+        expect(imap_build_list(ImapTag(seq: 9), "", "Work/%")).to_equal("A9 LIST \"\" Work/%\r\n")
+
+    it "quotes a pattern with a space and keeps its wildcard inside the quotes":
+        step("Build LIST with the pattern `Sent Items/%`")
+        val line = imap_build_list(ImapTag(seq: 10), "", "Sent Items/%")
+        step("Check the wire text")
+        expect(line).to_equal("A10 LIST \"\" \"Sent Items/%\"\r\n")
+
+describe "IMAP atoms":
+    it "leaves atom-safe LOGIN and SELECT arguments unchanged":
+        step("Build LOGIN and SELECT from values with no special character")
+        expect(imap_build_login(ImapTag(seq: 11), "ada@example.com", "p@ss-w0rd!")).to_equal("A11 LOGIN ada@example.com p@ss-w0rd!\r\n")
+        expect(imap_build_select(ImapTag(seq: 12), "INBOX")).to_equal("A12 SELECT INBOX\r\n")
+        step("Check that quoting returns such a value as given")
+        expect(imap_quote_astring("INBOX.Archive")).to_equal("INBOX.Archive")

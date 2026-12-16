@@ -1,9 +1,27 @@
 #!/bin/sh
-# Verification for cross_target_link_no_runtime_2026_10_26: a non-host target
-# must link a hello world (runtime + entry provided per target triple, clang/lld
-# only). FAILS on the recorded symptom ("host C runtime/entry compilation
-# unsupported"), on a non-zero native-build, or when no executable is produced.
-# The cross executable is not run (wrong arch); it must exist and be non-empty.
+# Verification for cross_target_link_no_runtime_2026_10_26 (i686-w64-mingw32)
+# and armv7_windows_backend_plugin_target_rejected_2026_10_26
+# (armv7-w64-mingw32): a non-host target must link a hello world (runtime +
+# entry provided per target triple, clang/lld only). FAILS on the recorded
+# symptom ("host C runtime/entry compilation unsupported"), on the armv7
+# symptom (BACKEND_PLUGIN_TARGET), on a non-zero native-build, or when no
+# executable is produced. The cross executable is not run (wrong arch).
+#
+# Toolchain gate (owner decision 2026-12-16, closed-toolchain-deferred): before
+# the compiler runs, each target's cross toolchain is PROBED, never assumed:
+#   1. C cross toolchain: $CROSS_LINK_CC, else $SIMPLE_CC, else $CC, else clang
+#      (runtime_compiler.spl order) with --target=<mapped triple>
+#      (i686-w64-windows-gnu, thumbv7-w64-windows-gnu); must compile AND link.
+#   2. LLVM codegen target: $LLC, else llc-19..16/llc on PATH (overridable via
+#      $CROSS_LINK_LLC_NAMES for the selftest), must accept -mtriple=<mapped> on an
+#      empty module (the armv7 lane failed with "No available targets are
+#      compatible with triple thumbv7-w64-windows-gnu").
+# A target whose probe fails is NOT checked and NOT counted; it is named in a
+# distinct verdict. Only when EVERY target is absent:
+#   SKIP-TOOLCHAIN-ABSENT - 0 target(s) checked; <t>: <reason> ...   exit 0
+# When the toolchain IS present the defect checks run exactly as before, and a
+# mix reports "PASS/FAIL - ... ; skipped toolchain-absent: <t>". A missing
+# compiler binary is still ERROR (exit 2): that is not a toolchain question.
 #
 #   sh scripts/check/check-cross-target-link.shs --bin <simple> [--target i686-w64-mingw32 ...]
 #   sh scripts/check/check-cross-target-link.shs --selftest
@@ -11,28 +29,62 @@
 set -u
 verdict() { printf '%s\n' "$1"; exit "$2"; }
 
+# Prints an absence reason and returns 1 when the toolchain for $1 is absent.
+probe_toolchain() {
+  t=$1 pw=$2
+  # Mirror runtime_compiler.spl: hosted_mingw_clang_target maps the triple, and
+  # c_compiler_override picks SIMPLE_CC, then CC, then clang, with --target=.
+  case "$t" in
+    armv7-w64-mingw32) mt=thumbv7-w64-windows-gnu ;;
+    *-w64-mingw32) mt=${t%-w64-mingw32}-w64-windows-gnu ;;
+    *) mt=$t ;;
+  esac
+  printf 'int main(void){return 0;}
+' >"$pw/probe.c"
+  cc=${CROSS_LINK_CC:-${SIMPLE_CC:-${CC:-clang}}}
+  if ! "$cc" "--target=$mt" "$pw/probe.c" -o "$pw/probe.exe" >"$pw/probe.log" 2>&1 || [ ! -s "$pw/probe.exe" ]; then
+    echo "no working C cross toolchain ($cc --target=$mt cannot link: $(head -1 "$pw/probe.log"))"; return 1; fi
+  # Same search as llvm_capability.spl find_tool_portable: PATH, versioned names.
+  llc=${LLC:-}
+  if [ -z "$llc" ]; then for c in ${CROSS_LINK_LLC_NAMES:-llc-19 llc-18 llc-17 llc-16 llc}; do
+    command -v "$c" >/dev/null 2>&1 && { llc=$c; break; }; done; fi
+  if [ -z "$llc" ]; then
+    # Not on PATH; name an installed-but-unactivated llc so the skip is actionable.
+    off=$(find "${SIMPLE_TOOLCHAINS_DIR:-$HOME/.simple/toolchains}" -maxdepth 4 -type f \( -name llc -o -name llc.exe \) 2>/dev/null | head -1)
+    [ -z "$off" ] || { echo "llc installed at $off but not on PATH (source ~/.simple/toolchains/activation/*.shs)"; return 1; }
+    echo "llc not found (llc, llc-16..19 on PATH)"; return 1; fi
+  command -v "$llc" >/dev/null 2>&1 || { echo "$llc not found"; return 1; }
+  if ! printf '' | "$llc" -mtriple="$mt" -filetype=null - -o "$pw/probe.o" >"$pw/llc.log" 2>&1; then
+    echo "$llc has no codegen target for $mt"; return 1; fi
+  return 0
+}
+
 check_targets() {
   bin=$1; shift
   [ -f "$bin" ] || verdict "ERROR - nothing was checked (no compiler binary '$bin')" 2
   bin=$(cd "$(dirname "$bin")" && pwd)/$(basename "$bin")
   [ "$#" -gt 0 ] || verdict "ERROR - nothing was checked (no targets)" 2
   work=$(mktemp -d) || verdict "ERROR - mktemp failed" 2
-  mkdir -p "$work/src"
+  mkdir -p "$work/src" "$work/probe"
   printf 'fn main():\n    print "hello cross"\nmain()\n' >"$work/src/hello.spl"
-  checked=0 bad=''
+  checked=0 bad='' skipped=''
   for t in "$@"; do
+    if ! why=$(probe_toolchain "$t" "$work/probe"); then skipped="$skipped $t: $why;"; continue; fi
     checked=$((checked + 1))
     out="$work/hello-$t"
     "$bin" native-build --source "$work/src" --entry "$work/src/hello.spl" --target "$t" --output "$out" >"$work/$t.log" 2>&1
     rc=$?
     exe=$out; [ -s "$exe" ] || exe="$out.exe"
     if grep -q "host C runtime/entry compilation unsupported" "$work/$t.log"; then bad="$bad $t:unsupported-host-runtime"
+    elif grep -q "BACKEND_PLUGIN_TARGET" "$work/$t.log"; then bad="$bad $t:backend-plugin-target-rejected"
     elif [ "$rc" -ne 0 ]; then bad="$bad $t:rc=$rc"
     elif [ ! -s "$exe" ]; then bad="$bad $t:no-executable"; fi
   done
   rm -rf "$work"
-  [ -z "$bad" ] || verdict "FAIL - $checked target(s) checked, failed:$bad" 1
-  verdict "PASS - $checked cross target(s) linked an executable" 0
+  [ "$checked" -gt 0 ] || verdict "SKIP-TOOLCHAIN-ABSENT - 0 target(s) checked;$skipped reopen trigger: install the toolchain and rerun" 0
+  note=''; [ -z "$skipped" ] || note=" ; skipped toolchain-absent:$skipped"
+  [ -z "$bad" ] || verdict "FAIL - $checked target(s) checked, failed:$bad$note" 1
+  verdict "PASS - $checked cross target(s) linked an executable$note" 0
 }
 
 if [ "${1:-}" = "--selftest" ]; then
@@ -40,18 +92,50 @@ if [ "${1:-}" = "--selftest" ]; then
   trap 'rm -rf "$tmp"' EXIT
   mk() { cat >"$tmp/$1" <<FAKE
 #!/bin/sh
-while [ "\$#" -gt 0 ]; do [ "\$1" = --output ] && out=\$2; shift; done
+out=; while [ "\$#" -gt 0 ]; do case "\$1" in --output|-o) out=\$2 ;; esac; shift; done
 $2
 FAKE
   chmod +x "$tmp/$1"; }
   mk good 'echo MZ >"$out.exe"'
   mk bug 'echo "error: LLVM native linking failed: host C runtime/entry compilation unsupported: target x on host y" >&2; exit 1'
+  mk armbug 'echo "BACKEND_SESSION_AUTHORITY load rejected: BACKEND_PLUGIN_TARGET" >&2; exit 1'
   mk noexe 'exit 0'
-  r=$(sh "$0" --bin "$tmp/good" --target i686-w64-mingw32 | tail -1); case "$r" in PASS*) ;; *) verdict "FAIL - selftest good: $r" 1 ;; esac
-  r=$(sh "$0" --bin "$tmp/bug" --target i686-w64-mingw32 | tail -1); case "$r" in "FAIL - 1 target(s) checked, failed: i686-w64-mingw32:unsupported-host-runtime") ;; *) verdict "FAIL - selftest bug: $r" 1 ;; esac
-  r=$(sh "$0" --bin "$tmp/noexe" --target t | tail -1); case "$r" in *no-executable) ;; *) verdict "FAIL - selftest noexe: $r" 1 ;; esac
-  r=$(sh "$0" --bin "$tmp/nonexistent" | tail -1); case "$r" in ERROR*) ;; *) verdict "FAIL - selftest missing bin: $r" 1 ;; esac
-  verdict "PASS - 4 selftest fixture(s) checked" 0
+  mk spy 'touch "'"$tmp"'/spy-ran"; echo MZ >"$out.exe"'
+  mk cc_ok 'echo MZ >"$out"'
+  mk cc_absent 'echo "clang: error: unable to find library -lmingw32" >&2; exit 1'
+  mk llc_ok 'exit 0'
+  mk llc_notarget 'echo "llc: error: No available targets are compatible with triple" >&2; exit 1'
+  ok="CROSS_LINK_CC=$tmp/cc_ok LLC=$tmp/llc_ok"
+  run() { env $1 sh "$0" --bin "$tmp/$2" --target "$3" | tail -1; }
+  n=0
+  t() { n=$((n + 1)); case "$1" in $2) ;; *) verdict "FAIL - selftest $3: $1" 1 ;; esac; }
+  # toolchain present: real defects still FAIL, good still PASSes
+  t "$(run "$ok" good i686-w64-mingw32)" 'PASS - 1 cross*' good
+  t "$(run "$ok" bug i686-w64-mingw32)" "FAIL - 1 target(s) checked, failed: i686-w64-mingw32:unsupported-host-runtime" bug
+  t "$(run "$ok" armbug armv7-w64-mingw32)" "FAIL - 1 target(s) checked, failed: armv7-w64-mingw32:backend-plugin-target-rejected" armbug
+  t "$(run "$ok" noexe t)" '*no-executable' noexe
+  # toolchain absent: distinct visible SKIP, exit 0, compiler never invoked
+  r=$(env CROSS_LINK_CC="$tmp/cc_absent" LLC="$tmp/llc_ok" sh "$0" --bin "$tmp/spy" --target i686-w64-mingw32); rc=$?
+  t "$(printf '%s\n' "$r" | tail -1)" 'SKIP-TOOLCHAIN-ABSENT - 0 target(s) checked; i686-w64-mingw32: no working C cross toolchain*' cc-absent
+  [ "$rc" -eq 0 ] || verdict "FAIL - selftest cc-absent exit $rc" 1
+  [ ! -e "$tmp/spy-ran" ] || verdict "FAIL - selftest cc-absent: compiler ran without a toolchain" 1
+  t "$(run "CROSS_LINK_CC=$tmp/cc_ok LLC=$tmp/llc_notarget" spy armv7-w64-mingw32)" 'SKIP-TOOLCHAIN-ABSENT*armv7-w64-mingw32: *has no codegen target*' llc-notarget
+  t "$(run "CROSS_LINK_CC=$tmp/cc_ok LLC=$tmp/no_such_llc" spy armv7-w64-mingw32)" 'SKIP-TOOLCHAIN-ABSENT*no_such_llc not found*' llc-missing
+  mkdir -p "$tmp/tc/x/bin"; : >"$tmp/tc/x/bin/llc"
+  t "$(CROSS_LINK_LLC_NAMES=no-such-llc-name SIMPLE_TOOLCHAINS_DIR="$tmp/tc" CROSS_LINK_CC="$tmp/cc_ok" sh "$0" --bin "$tmp/spy" --target i686-w64-mingw32 | tail -1)" "SKIP-TOOLCHAIN-ABSENT*llc installed at $tmp/tc/x/bin/llc but not on PATH*" llc-unactivated
+  [ ! -e "$tmp/spy-ran" ] || verdict "FAIL - selftest llc-absent: compiler ran without a toolchain" 1
+  # mixed: present target checked, absent one named; rc of an llc SKIP is 0
+  cat >"$tmp/cc_i686only" <<'FAKE'
+#!/bin/sh
+case "$*" in *i686*) ;; *) exit 1 ;; esac
+while [ "$#" -gt 0 ]; do [ "$1" = -o ] && echo MZ >"$2"; shift; done
+FAKE
+  chmod +x "$tmp/cc_i686only"
+  t "$(env CROSS_LINK_CC="$tmp/cc_i686only" LLC="$tmp/llc_ok" sh "$0" --bin "$tmp/good" --target i686-w64-mingw32 --target armv7-w64-mingw32 | tail -1)" "PASS - 1 cross target(s) linked an executable ; skipped toolchain-absent: armv7-w64-mingw32: no working C cross toolchain*" mixed
+  env CROSS_LINK_CC="$tmp/cc_ok" LLC="$tmp/llc_notarget" sh "$0" --bin "$tmp/spy" --target t >/dev/null || verdict "FAIL - selftest llc-notarget exit nonzero" 1
+  # missing compiler binary stays ERROR even with a toolchain
+  t "$(run "$ok" nonexistent i686-w64-mingw32)" 'ERROR*' missing-bin
+  verdict "PASS - $n selftest fixture(s) checked" 0
 fi
 
 bin='' targets=''
