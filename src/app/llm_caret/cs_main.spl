@@ -22,7 +22,7 @@ use app.llm_caret.cs_dashboard.{CsAgent, CsDashboard, cs_dashboard_new, cs_refre
     cs_apply_action, cs_apply_action_with_subscriptions, cs_subscription_env_pairs_v1,
     cs_set_agent_smux_session, cs_agent_smux_session, cs_frame_rows,
     cs_poll_screens, cs_resize_agents, cs_agent_area, cs_reap_containers,
-    cs_roster_indices, cs_selected_position}
+    cs_roster_indices, cs_selected_position, cs_header_buttons}
 use app.llm_caret.cs_monitor_v1.{cs_monitor_report_v1, cs_monitor_screen_text_v1}
 use std.nogc_sync_mut.io.tcp.{
     tcp_fd_connect_timeout,
@@ -74,7 +74,7 @@ use app.llm_caret.cs_orchestrator_v1.{cs_orchestrator_remote_poll_v1, cs_orchest
     cs_orchestrator_pane_can_write_v1, cs_orchestrator_send_remote_input_v1,
     cs_orchestrator_resize_remote_v1}
 use app.llm_caret.workbench.mouse_router.{MOUSE_ENABLE_SEQ_V1, MOUSE_DISABLE_SEQ_V1,
-    CaretMouseEventV1, CaretMouseKindV1, CaretMouseButtonV1, CaretUiActionV1, CaretLayoutSnapshotV1, CaretMouseRouterStateV1,
+    CaretMouseEventV1, CaretMouseKindV1, CaretMouseButtonV1, CaretUiActionV1, CaretLayoutSnapshotV1, CaretMouseRouterStateV1, CaretHitControlV1,
     caret_rect_v1, new_mouse_router_state_v1, split_mouse_prefix_len_v1,
     decode_sgr_mouse_bytes_v1, route_mouse_event_v1}
 use app.llm_caret.workbench.capability_checklist.{capability_rows, capability_lines,
@@ -1360,9 +1360,24 @@ fn _cs_live_layout_snapshot(cols: i64, rows: i64, revision: i64) -> CaretLayoutS
         terminal_rect: caret_rect_v1(term_x, term_y, term_w, term_h),
         composer_rect: caret_rect_v1(0, if rows > composer_h: rows - composer_h else: 0, cols, composer_h),
         roster_rect: caret_rect_v1(0, 2, roster_w, if rows > 5: rows - 5 else: 0),
-        controls: [],
+        controls: _cs_header_controls(cols),
         dialogs: []
     )
+
+# The header buttons as hit controls on row 0; cs_header_buttons owns the spans.
+fn _cs_header_controls(cols: i64) -> [CaretHitControlV1]:
+    var out: [CaretHitControlV1] = []
+    for btn in cs_header_buttons(cols):
+        val action = if btn.id == "topbar:host_picker": CaretUiActionV1.OpenHostPicker else: CaretUiActionV1.OpenNewSession
+        out.push(CaretHitControlV1(control_id: btn.id, rect: caret_rect_v1(btn.x, 0, btn.w, 1), action: action, enabled: true))
+    out
+
+# Which modal a routed mouse action opens: "launcher", "picker" or "".
+fn _cs_mouse_action_modal(action: CaretUiActionV1) -> text:
+    match action:
+        case CaretUiActionV1.OpenNewSession: "launcher"
+        case CaretUiActionV1.OpenHostPicker: "picker"
+        case _: ""
 
 fn _cs_split_sgr_mouse_bytes(raw: [u8], now_ms: i64) -> ([CaretMouseEventV1], [u8]):
     var events: [CaretMouseEventV1] = []
@@ -1743,6 +1758,10 @@ fn cs_run_live(session: text) -> CaretLoopResult:
                     case CaretUiActionV1.ToggleMaximize:
                         val (md, m_out, _mq) = _cs_step(d, "/max")
                         d = _logged_outcome(md, m_out)
+                    case CaretUiActionV1.OpenNewSession:
+                        modal = _cs_modal_open(d, modal, _cs_mouse_action_modal(mout.action), _cs_step)
+                    case CaretUiActionV1.OpenHostPicker:
+                        modal = _cs_modal_open(d, modal, _cs_mouse_action_modal(mout.action), _cs_step)
                     case _: pass
         if filtered_chunk.len() == 0:
             continue

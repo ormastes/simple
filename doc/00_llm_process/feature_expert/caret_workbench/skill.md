@@ -326,3 +326,17 @@ NOT exercised: remote hosts, real claude/codex CLIs, mouse wheel/double-click ma
 and a click on a roster row (no effect: `doc/08_tracking/bug/cs_roster_row_click_does_not_select_agent_2026-12-16.md`).
 Repeatable pty coverage: `test/03_system/app/llm_caret/cs_keybindings_pty_spec.spl`
 (nav, dialog, /pin, /max, /restore) using `tui_chord`, `tui_wait_gone`, `tui_screen_has`; it does not click. Mouse was exercised only in the manual tmux run (`tui_click` has a unit test only).
+
+## cs header click affordance (2026-12-16)
+
+- `cs_header_buttons(cols)` (`cs_dashboard.spl`) is the ONLY owner of header
+  button geometry: `[+new] [hosts]` right-anchored on row 0 at >= 60 cols,
+  `[+new]` alone at 30..59, none below 30. Never recompute spans elsewhere.
+- `_cs_live_layout_snapshot` turns them into `CaretHitControlV1`
+  (`topbar:new_session` / `topbar:host_picker`); a press + release on the same
+  control opens the launcher / picker via `_cs_modal_open`, the same path as
+  Ctrl+G c / a. Pinned by cs_main_spec "cs header click affordance" and the
+  SGR scenario in cs_launch_dialogs_pty_spec.
+- Known gap: the snapshot's roster/terminal rects use `cols / 3` while the
+  renderer splits at `cols * 2 / 5`
+  (`doc/08_tracking/bug/cs_live_layout_snapshot_rects_diverge_from_renderer_2026-12-16.md`).
