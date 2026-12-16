@@ -1,6 +1,6 @@
 # SimpleOS syscall MountTable bypass
 
-Status: blocked; unsafe integration draft reverted after static review.
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/simpleos_syscall_mount_table_bypass_2026-08-24.sdn)
 
 File open/read/write/close/sync still use the FAT32-only syscall owner. It
 cannot serve NVFS/DBFS and can mutate FAT32 without invalidating stable snapshot

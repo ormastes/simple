@@ -1,6 +1,6 @@
 # arm64 `arm64-desktop-engine2d` lane: registration fixed, media chain still blocked (2026-09-01)
 
-Status: **PARTIALLY FIXED**. Registration (Blocker 1 of
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/arm64_desktop_engine2d_media_chain_blockers_2026-09-01.sdn)
 `arm64_wm_vulkan_real_firmware_lane_blocked_2026-09-01.md`) is closed at source
 level. Three further, independent, pre-existing blockers were found behind it.
 

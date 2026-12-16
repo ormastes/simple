@@ -1,7 +1,7 @@
 # SCI launcher policy projection lacks authoritative owner APIs
 
 Date: 2026-08-14
-Status: wait-verify (2026-12-08 ARM64 host specs pass; QEMU/baremetal verification pending)
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/sci_launcher_policy_projection_owner_api_missing_2026-08-14.sdn)
 
 ## Impact
 

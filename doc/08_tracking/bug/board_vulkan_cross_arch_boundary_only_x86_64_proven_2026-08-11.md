@@ -1,6 +1,6 @@
 # Board-Vulkan cross-arch boundary capture: only x86_64 proven (lane L6)
 
-Status: OPEN (P3)
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/board_vulkan_cross_arch_boundary_only_x86_64_proven_2026-08-11.sdn)
 Status re-verified 2026-08-17 by source inspection (triage shard 00).
 **Date:** 2026-08-11
 **Owner:** lane L6, board-Vulkan parallel SoC lanes campaign

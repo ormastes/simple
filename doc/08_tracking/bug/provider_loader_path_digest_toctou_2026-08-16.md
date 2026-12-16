@@ -1,7 +1,7 @@
 # Provider path digest check is not bound to the mapped file handle
 
 Date: 2026-08-16
-Status: Open
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/provider_loader_path_digest_toctou_2026-08-16.sdn)
 
 ## Impact
 

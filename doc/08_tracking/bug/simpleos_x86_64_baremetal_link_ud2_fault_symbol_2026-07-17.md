@@ -182,7 +182,7 @@ Host proof (no QEMU/VM): `sh test/01_unit/os/simpleos_ud2_fault_link_contract_wi
 override via `ld.lld -r`. Fails before (missing-weak-fallback), passes after.
 Whole TU `clang -c` for x86_64-unknown-none: 0 errors.
 
-Status: fix-implemented-verification-pending. Later (not run here):
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/simpleos_x86_64_baremetal_link_ud2_fault_symbol_2026-07-17.sdn)
 1. QEMU real-firmware proxy (OVMF pflash, no `-kernel`):
    `sh scripts/check/check-simpleos-memory-leveling-qemu.shs` — expect the
    `[fault] FATAL: kernel #UD (ud2) trap at rip=` serial line, no fault storm.

@@ -2,7 +2,7 @@
 
 - id: `baremetal_i686_no_real_firmware_boot_lane_2026_11_16`
 - severity: P3
-- status: open (QEMU i686 lane exists; residual = fw_xc boot + board run, see triage 2026-12-06)
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/baremetal_i686_no_real_firmware_boot_lane_2026-11-16.sdn)
 
 ## Gap
 

@@ -1,6 +1,6 @@
 # Combined SimpleOS server QEMU gate uses stale authority
 
-Status: wait-verify
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/simpleos_combined_server_qemu_gate_stale_auth_toolchain_2026-08-21.sdn)
 
 `scripts/check/check-simpleos-servers-qemu.shs:25` selects the Rust seed and
 its SSH probe later uses the hardcoded password `simpleos`. Both contradict the

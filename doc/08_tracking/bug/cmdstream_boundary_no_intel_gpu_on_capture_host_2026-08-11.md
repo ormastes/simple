@@ -1,6 +1,6 @@
 # Command-stream boundary (`vulkan.submit.command_stream@1`, lane R4/B3): no Intel GPU on capture host, and no candidate encoder anywhere
 
-Status: OPEN (P3)
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/cmdstream_boundary_no_intel_gpu_on_capture_host_2026-08-11.sdn)
 Status re-verified 2026-08-17 by source inspection (triage shard 00).
 
 **Date:** 2026-08-11

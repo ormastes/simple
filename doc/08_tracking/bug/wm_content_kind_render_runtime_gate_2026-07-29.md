@@ -1,6 +1,6 @@
 # WM content-kind render runtime gate
 
-Status: wait-verify (2026-12-08 ARM64: `bf10_host_compositor_content_owner_spec.spl` 3/3 PASS, `wm_shell_content_dispatch_spec.spl` 6/6 PASS; SimpleOS guest QEMU frame gate and hosted live GUI producer outstanding)
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/wm_content_kind_render_runtime_gate_2026-07-29.sdn)
 
 ## Current source truth
 

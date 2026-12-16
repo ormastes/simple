@@ -1,6 +1,6 @@
 # NVMe FW RV64 direct build terminates before ELF output
 
-Status: wait-verify (2026-12-08 ARM64 audit; prior 2026-11-26 BF-7 fail-closed `SIMPLE_BIN` admission check + `--self-test` landed in `fw_rv64/build.shs`; full self-hosted ELF emit + RV64 QEMU boot pending deployed self-hosted `bin/simple` + RV64 QEMU target)
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/nvme_fw_rv64_direct_build_timeout_2026-07-07.sdn)
 Date: 2026-07-07
 
 ## Repro

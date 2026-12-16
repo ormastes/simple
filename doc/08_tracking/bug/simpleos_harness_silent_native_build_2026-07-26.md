@@ -2,7 +2,7 @@
 
 - **Date:** 2026-07-26
 - **Lane:** `scripts/check/check-simpleos-wm-fullscreen-evidence.shs`, macOS host
-- **Status:** wait-verify (harness-honesty half + scripts/qemu phase profile fixed; compiler-side flush + runtime verification pending)
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/simpleos_harness_silent_native_build_2026-07-26.sdn)
 
 ## Symptom
 During harness runs 3-8, both the harness stdout log and `$BUILD_DIR/native-build.out`

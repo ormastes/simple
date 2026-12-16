@@ -1,6 +1,6 @@
 # SimpleOS native performance campaign blocked by runtime admission
 
-Status: **OPEN — release blocking**
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/simpleos_native_performance_campaign_runtime_admission_blocked_2026-08-20.sdn)
 
 ## Defect
 

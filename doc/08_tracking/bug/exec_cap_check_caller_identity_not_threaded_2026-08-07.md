@@ -1,7 +1,7 @@
 # `exec_cap_check`'s scalar-caller ABI cannot carry a real `CapabilitySet` — every non-kernel caller is unconditionally denied, not "checked"
 
 **Date:** 2026-08-07
-Status: VERIFICATION_PENDING (P2) — fixed in hosted code 2026-12-15; QEMU real-firmware + board run pending (see "Fix 2026-12-15" at end)
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/exec_cap_check_caller_identity_not_threaded_2026-08-07.sdn)
 Status re-verified 2026-08-17 by source inspection (triage shard 01).
 proven — re-verified 2026-08-10: `bin/simple test
 test/01_unit/os/kernel/loader/cap_exec_gate_spec.spl --no-cover-check` →

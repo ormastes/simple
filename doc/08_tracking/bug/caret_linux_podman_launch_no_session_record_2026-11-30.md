@@ -1,6 +1,6 @@
 # Caret Linux Podman launches write no session record; shared-API Podman gate refuses root, but the guest runs it as root
 
-- Status: wait-verify. Both defects found while preparing the P4 orchestrator runbook
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-caret-suite/blob/f13b8e11639c04602083e9b465e0b6649f94ac7c/doc/08_tracking/bug/db/caret_linux_podman_launch_no_session_record_2026-11-30.sdn)
   are fixed in tree: (1) `_cs_launch_in_container` now saves a `CsContainerSessionRecordV1`
   (`4ce5e0e95ef`); (2) `podman_shared_api_live_spec.spl` and
   `scripts/check/check-linux-orchestrator-host-qemu.shs` run gate 1 as the non-root

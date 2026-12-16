@@ -1,6 +1,6 @@
 # macOS Vulkan 2D vector-font empty-batch native fault
 
-Status: wait-verify (2026-12-08 ARM64: host_compositor_empty_batch_guard_spec 5/5 PASS, font_empty_batch_fail_closed_spec 5/5 PASS; macOS Vulkan/Metal hardware verification pending)
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/macos_vulkan_2d_vector_font_empty_batch_native_fault_2026-07-26.sdn)
 
 ## 2026-09-22 delegated continuation: truncated producer receipt
 

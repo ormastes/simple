@@ -1,6 +1,6 @@
 # SimpleOS physical board bring-up — honest hardware-blocked list (2026-08-11)
 
-Status: OPEN, hardware-blocked. Filed per `.claude/rules/board-runnable.md`'s
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/simpleos_physical_board_bringup_hardware_blocked_2026-08-11.sdn)
 "say so explicitly and file it" requirement — no physical SimpleOS board is
 available in this environment, so nothing below can be closed from here.
 
