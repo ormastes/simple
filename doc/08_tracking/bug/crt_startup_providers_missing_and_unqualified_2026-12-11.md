@@ -38,3 +38,14 @@ tagged text handles, not C strings.
 ## Acceptance
 Real link + loader qualification on the Windows MSVC row (not source-presence checks), with the
 four providers defined under `src/`, TDD spec first.
+
+## Linux qualification attempt (2026-12-16) — not run
+Status: **FAIL, nothing executed.** No item status above changes. The Acceptance bar is still the Windows MSVC link +
+loader run.
+
+The planned Linux run (WSL `simple-crt-check-20261212`, x86_64) needed a new self-hosted compiler built from
+`4e486d0340f7c3ff98b5a56197d3e2897cff4884`. That build (producer `rc-1.0.0-rc.76`) failed at the Stage 4 link:
+`Stage4 process provider definitions differ from the exact ABI` (102 symbols; `bin_status: failed`, `bin_sha256: none`).
+So the 8 CRT specs and the native CRT smoke (`test/04_smoke/native_llvm_crt_common_intrinsics.spl`) were **not run**.
+Cause and recovery options: `doc/08_tracking/bug/stage4_provider_abi_producer_source_skew_2026-12-16.md`.
+Evidence: `doc/08_tracking/evidence/linux_wsl_postbuild_qualification_2026-12-16.md`.
