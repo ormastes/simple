@@ -1,0 +1,96 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-UNIT
+## Prevention for test_runner_external_kill_orphans_child_runner_group_2026-12-15.
+##
+## Drives the client-death watchdog script itself, without a test client: a
+## fake client (sleep), a fake runner (sh) whose child sits in its OWN process
+## group (as the runner's spec does), and the watchdog the runner arms.
+## - client killed: the child's whole group is SIGKILLed and the runner TERMed.
+##   The group kill must use `kill -KILL -PGID`; dash rejects the `--` form and
+##   that regression left the spec's shell() grandchildren running.
+## - runner ends first: the watchdog exits too and leaves nothing behind.
+
+use std.spec.*
+use std.io_runtime.{getpid, shell, shell_bool, shell_output_trimmed}
+use std.nogc_sync_mut.io.env_ops.{host_os}
+use std.nogc_sync_mut.io.process_ops.{process_spawn_async, process_kill}
+use app.test_runner_new.client_death_watch.{_watch_script}
+
+fn pid_running(pid: i64) -> bool:
+    shell_bool("s=$(ps -o stat= -p {pid} 2>/dev/null); case \"$s\" in ''|Z*) exit 1;; esac; exit 0")
+
+fn wait_for_marker(marker: text, budget_secs: i64) -> i64:
+    var waited = 0
+    while waited < budget_secs:
+        val raw = shell_output_trimmed("cat '{marker}' 2>/dev/null", "")
+        if raw != "":
+            return raw.to_int() ?? 0
+        val _ = shell("sleep 1")
+        waited = waited + 1
+    0
+
+fn wait_gone(pid: i64, budget_secs: i64) -> bool:
+    var waited = 0
+    while waited < budget_secs:
+        if not pid_running(pid):
+            return true
+        val _ = shell("sleep 1")
+        waited = waited + 1
+    not pid_running(pid)
+
+# A runner stand-in: its child leads its own process group and has a
+# grandchild in that group, like a spec with a shell() descendant.
+fn spawn_runner(marker: text) -> i64:
+    process_spawn_async("sh", ["-c", "setsid sh -c 'sleep 300 & echo $! > \"$0\"; wait' \"$1\" & wait", "runner", marker])
+
+describe "client death watchdog script":
+    it "kills the runner's child group and the runner when the client dies":
+        # The watchdog is not armed on Windows; the fixture needs setsid(1).
+        if host_os() == "windows" or not shell_bool("command -v setsid >/dev/null 2>&1"):
+            pending("BLOCKED: needs POSIX sh and setsid(1)")
+            return
+        val marker = shell_output_trimmed("echo ${TMPDIR:-/tmp}/cdw_script_{getpid()}_a.pid", "")
+        val _ = shell("rm -f '{marker}'")
+        val client = process_spawn_async("sleep", ["300"])
+        val runner = spawn_runner(marker)
+        val grandchild = wait_for_marker(marker, 20)
+        val watch = process_spawn_async("sh", ["-c", _watch_script(), "sh", "{client}", "{runner}"])
+        val _ = shell("sleep 2")
+        val alive_before = pid_running(grandchild)
+        val _ = process_kill(client)
+        val grandchild_gone = wait_gone(grandchild, 10)
+        val runner_gone = wait_gone(runner, 10)
+        val watch_gone = wait_gone(watch, 10)
+        if not grandchild_gone:
+            val _ = shell("kill -KILL {grandchild} 2>/dev/null")
+        if not runner_gone:
+            val _ = shell("kill -KILL {runner} 2>/dev/null")
+        val _ = shell("rm -f '{marker}'")
+        expect(grandchild > 1).to_equal(true)
+        expect(alive_before).to_equal(true)
+        expect(grandchild_gone).to_equal(true)
+        expect(runner_gone).to_equal(true)
+        expect(watch_gone).to_equal(true)
+
+    it "exits on its own when the runner ends first":
+        if host_os() == "windows":
+            pending("BLOCKED: the watchdog is not armed on Windows")
+            return
+        # The runner must be reaped by its own parent when it ends (the client
+        # reaps the real runner): an unreaped zombie still answers kill -0.
+        val marker = shell_output_trimmed("echo ${TMPDIR:-/tmp}/cdw_script_{getpid()}_b.pid", "")
+        val _ = shell("rm -f '{marker}'")
+        val client = process_spawn_async("sleep", ["300"])
+        val holder = process_spawn_async("sh", ["-c", "sleep 3 & echo $! > \"$0\"; wait", marker])
+        val runner = wait_for_marker(marker, 10)
+        val watch = process_spawn_async("sh", ["-c", _watch_script(), "sh", "{client}", "{runner}"])
+        val watch_gone = wait_gone(watch, 15)
+        val client_alive = pid_running(client)
+        val _ = process_kill(client)
+        if not watch_gone:
+            val _ = shell("kill -KILL {watch} 2>/dev/null")
+        val _ = shell("rm -f '{marker}'")
+        expect(holder > 0).to_equal(true)
+        expect(runner > 1).to_equal(true)
+        expect(watch_gone).to_equal(true)
+        expect(client_alive).to_equal(true)

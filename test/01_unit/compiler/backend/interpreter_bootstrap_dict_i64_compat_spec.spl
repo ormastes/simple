@@ -1,0 +1,155 @@
+# Regression spec for Stage-2/3/4 Dict<text, i64> lookup compatibility under
+# pre-2026-12-04 bootstrap producers (rc.75 / rc.76).
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# @cover src/compiler/70.backend/backend/interpreter_linked_sffi.spl
+# @cover src/compiler/70.backend/backend/interpreter_run_abi.spl
+# @cover src/compiler/70.backend/backend/jit_interpreter.spl
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, env_get, env_set, env_remove_process}
+use compiler.backend.backend_types.{Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.backend.interpreter_linked_sffi.{
+    interpreter_register_linked_library,
+    interpreter_clear_linked_libraries,
+    interpreter_has_linked_library_symbol
+}
+use compiler.backend.interpreter_run_abi.{interpreter_run_abi}
+use compiler.hir.hir.{HirType, HirTypeKind}
+use compiler.common.diagnostics.span.{Span}
+use compiler.types.type_infer.*
+use compiler.types.type_infer_types.{HmInferContext, TypeScheme}
+
+extern fn rt_time_now_monotonic_ms() -> i64
+extern fn rt_hash_text(s: text) -> i64
+extern fn rt_vulkan_is_available() -> bool
+
+describe "Stage-4 interpreter Dict<text, i64> bootstrap compat":
+    it "executes builtin tags, io_rt arities, and vulkan symbol cache in the Stage-4 interpreter":
+        print("dict_i64_compat_print_ok")
+        println("dict_i64_compat_println_ok")
+        val ok_set = env_set("SIMPLE_BOOTSTRAP_DICT_I64_SPEC", "rc75_ok")
+        val got = env_get("SIMPLE_BOOTSTRAP_DICT_I64_SPEC")
+        val ok_clr = env_remove_process("SIMPLE_BOOTSTRAP_DICT_I64_SPEC")
+        val t = rt_time_now_monotonic_ms()
+        val h1 = rt_hash_text("dict_i64_probe")
+        val h2 = rt_hash_text("dict_i64_probe")
+        val vk1 = rt_vulkan_is_available()
+        val vk2 = rt_vulkan_is_available()
+        expect(ok_set).to_equal(true)
+        expect(ok_clr).to_equal(true)
+        expect(got).to_equal("rc75_ok")
+        expect(t >= 0).to_equal(true)
+        expect(h1).to_equal(h2)
+        expect(vk1).to_equal(vk2)
+
+    it "dispatches builtins, text handles, io_rt arities, vk/linked symbol caches, and scalar i64 dict lookups without .get()":
+        val backend = InterpreterBackendImpl.new()
+        var printed_ok = false
+        match backend.try_call_builtin("print", [Value.String("dict_i64_direct_print_ok")]):
+            case Some(Ok(Value.Nil)): printed_ok = true
+            case _: printed_ok = false
+        expect(printed_ok).to_equal(true)
+
+        var str_ok = false
+        match backend.try_call_builtin("str", [Value.Int(3)]):
+            case Some(Ok(Value.String(s))): str_ok = (s == "3")
+            case _: str_ok = false
+        expect(str_ok).to_equal(true)
+
+        expect(backend.try_call_builtin("unknown_user_fn_v1", []).?).to_equal(false)
+
+        var handle1: i64 = -1
+        var handle2: i64 = -2
+        match interpreter_run_abi("rt_string_data", "lib.nogc_sync_mut.sffi.fs", true, [Value.String("rc75_handle_probe")], []):
+            case Some(Ok(Value.Int(h))): handle1 = h
+            case _: handle1 = -1
+        match interpreter_run_abi("rt_string_data", "lib.nogc_sync_mut.sffi.fs", true, [Value.String("rc75_handle_probe")], []):
+            case Some(Ok(Value.Int(h))): handle2 = h
+            case _: handle2 = -2
+        expect(handle1).to_be_greater_than(1048575)
+        expect(handle1).to_equal(handle2)
+
+        val t_call = interpreter_run_abi("rt_time_now_monotonic_ms", "lib.nogc_sync_mut.io.time_ops", true, [], [])
+        expect(t_call.?).to_equal(true)
+
+        val vk_call1 = interpreter_run_abi("rt_vulkan_is_available", "std.nogc_sync_mut.gpu.engine2d.sffi_vulkan", true, [], [])
+        val vk_call2 = interpreter_run_abi("rt_vulkan_is_available", "std.nogc_sync_mut.gpu.engine2d.sffi_vulkan", true, [], [])
+        expect(vk_call1.?).to_equal(true)
+        expect(vk_call2.?).to_equal(true)
+
+        interpreter_clear_linked_libraries()
+        var linked_loaded = false
+        for lib_name in ["kernel32.dll", "libSystem.B.dylib", "libc.so.6"]:
+            if not linked_loaded:
+                if interpreter_register_linked_library(lib_name).is_ok():
+                    linked_loaded = true
+        if linked_loaded:
+            expect(interpreter_has_linked_library_symbol("nonexistent_bootstrap_sym_v1")).to_equal(false)
+            expect(interpreter_has_linked_library_symbol("nonexistent_bootstrap_sym_v1")).to_equal(false)
+            expect(interpreter_has_linked_library_symbol("GetCurrentProcessId") or interpreter_has_linked_library_symbol("getpid")).to_equal(true)
+            expect(interpreter_has_linked_library_symbol("GetCurrentProcessId") or interpreter_has_linked_library_symbol("getpid")).to_equal(true)
+        interpreter_clear_linked_libraries()
+
+        # Note: `compiler.backend.jit_interpreter` is COMPILED-ONLY (`jit_compiled: Set<text>`
+        # at line 133 cannot lower in Stage-4 HIR), so exercise the identical `.contains_key`
+        # + index lookup pattern on scalar `Dict<text, i64>` (`3` / `0` / `16`) in-process.
+        var ret_kinds: Dict<text, i64> = {}
+        ret_kinds["probe_bool"] = 3
+        ret_kinds["probe_zero"] = 0
+        ret_kinds["probe_env_code"] = 16
+        expect(ret_kinds.contains_key("probe_bool")).to_equal(true)
+        expect(ret_kinds["probe_bool"]).to_equal(3)
+        expect(ret_kinds["probe_zero"]).to_equal(0)
+        expect(ret_kinds["probe_env_code"]).to_equal(16)
+        expect(ret_kinds.contains_key("probe_missing")).to_equal(false)
+
+    it "avoids 1-arg .get() Option methods on backend scalar i64 lookup dicts":
+        val calls_src = file_read("src/compiler/70.backend/backend/interpreter_calls.spl")
+        expect(calls_src.contains("_builtin_tag_map.contains_key(")).to_equal(true)
+        expect(calls_src.contains("_builtin_tag_map.get(")).to_equal(false)
+
+        val abi_src = file_read("src/compiler/70.backend/backend/interpreter_run_abi.spl")
+        expect(abi_src.contains("_interp_text_handle_map.contains_key(")).to_equal(true)
+        expect(abi_src.contains("_interp_text_handle_map.get(")).to_equal(false)
+        expect(abi_src.contains("_io_rt_arity_map.contains_key(")).to_equal(true)
+        expect(abi_src.contains("_io_rt_arity_map.get(")).to_equal(false)
+        expect(abi_src.contains("_vk_interp_sym_cache.contains_key(")).to_equal(true)
+        expect(abi_src.contains("_vk_interp_sym_cache.get(")).to_equal(false)
+
+        val sffi_src = file_read("src/compiler/70.backend/backend/interpreter_linked_sffi.spl")
+        expect(sffi_src.contains("_linked_symbol_addrs.contains_key(")).to_equal(true)
+        expect(sffi_src.contains("_linked_symbol_addrs.get(")).to_equal(false)
+
+        val jit_src = file_read("src/compiler/70.backend/backend/jit_interpreter.spl")
+        expect(jit_src.contains("self.jit_ret_kinds.contains_key(")).to_equal(true)
+        expect(jit_src.contains("self.jit_ret_kinds.get(")).to_equal(false)
+
+    it "preserves HmInferContext env trail without Option-wrapped pop or unannotated TypeScheme indexing":
+        val ctx_src = file_read("src/compiler/30.types/type_infer/context.spl")
+        expect(ctx_src.contains("self.env_trail_prev[last]")).to_equal(true)
+        expect(ctx_src.contains("self.env.contains_key(")).to_equal(true)
+        expect(ctx_src.contains("existing ?? scheme")).to_equal(false)
+
+        val calls_src = file_read("src/compiler/30.types/type_infer/inference_expr_calls.spl")
+        expect(calls_src.contains("constructors.get(")).to_equal(false)
+
+        val ops_src = file_read("src/compiler/30.types/type_infer/inference_expr_ops.spl")
+        expect(ops_src.contains("self.symbol_names.get(")).to_equal(false)
+
+        var ictx = HmInferContext.with_builtins()
+        val span = Span(start: 0, end: 0, line: 1, col: 1)
+        val int_ty = HirType(kind: HirTypeKind.Int(64, true), span: span)
+        val str_ty = HirType(kind: HirTypeKind.Str, span: span)
+        val mark1 = ictx.env_mark()
+        ictx.bind_mono("handle", int_ty)
+        val mark2 = ictx.env_mark()
+        ictx.bind_mono("handle", str_ty)
+        ictx.env_unwind(mark2)
+        ictx.env_unwind(mark1)
+        ictx.bind_mono("handle", int_ty)
+        ictx.enter_level()
+        val fv = ictx.fresh_var(span)
+        val scheme = ictx.generalize(fv)
+        expect(scheme.vars.len()).to_equal(1)
+        expect(ictx.env.contains_key("handle")).to_equal(true)

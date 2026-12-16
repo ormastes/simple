@@ -2,7 +2,7 @@
 
 - **Date:** 2026-07-25
 - **Lane:** 2D headless showcase (`examples/06_io/ui/graphics_2d_showcase.spl`), interpreted (seed `bin/simple run`, Linux x86_64)
-- **Status:** root-caused (reproduction isolated), NOT fixed — appears to be an interpreter/GC architecture cost, not a `.spl` library antipattern
+- **Status:** closed 2026-12-16 as obsolete — does not reproduce on the current seed (see the end of this doc)
 
 ## Symptom
 
@@ -111,3 +111,31 @@ bound) and was not re-run here.
 
 **Conclusion: STILL BROKEN** (per this doc's own unambiguous status; not
 independently re-confirmed against the expensive real trigger in this pass).
+
+## Re-measure 2026-12-16 — does not reproduce; closed as obsolete
+
+Rust seed `bin/local/simple` (sha256 `54d7f96f51a6733b`), release `c1333a9027d`,
+linux-aarch64. The workload is a 17.8 MB `NotoSansSC[wght].ttf` loaded through
+`FontRenderer.try_load_runtime_ttf`, with each probe run in a fresh process.
+
+| mode | font alone | Engine2D imported only | Engine2D alive |
+|---|---|---|---|
+| `SIMPLE_EXECUTION_MODE=interpreter` | 1.02 s | — | 1.12 s |
+| default | 0.032 s | 1.02 s | 1.10 s |
+
+A live Engine2D adds 5-10%, against the 15x+ reported on 2026-07-25. In
+default mode the step from 32 ms to 1 s comes from *importing* Engine2D, which
+makes that closure run at interpreter speed. It does not come from Engine2D
+being alive. No fix commit was ever identified, so the disposition is
+`obsolete` (not reproducible), not `fixed`.
+
+- Reproducer: `test/01_unit/lib/gpu/engine2d/font_load_engine_alive_cost_spec.spl`
+  uses fresh-process fixtures, because the face registry caches a loaded path.
+  It measured 1.05 s against 1.10 s, inside the 3x bound.
+- Prevention: `test/01_unit/core/live_heap_mutation_cost_spec.spl` builds a
+  100k-element graph and keeps it alive during a 60k push and field-write
+  loop: 159 ms without it, 162 ms with it.
+
+The self-hosted interpreter was not measured. The pure-Simple Stage 2
+`ac3dfbf80fd2` `run` cannot load an engine2d closure (see
+`release_stage2_parse_rss_jump_7gb_2026-12-14`).
