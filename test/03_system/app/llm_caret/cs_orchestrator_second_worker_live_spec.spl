@@ -1,0 +1,228 @@
+"""
+# cs -> Simple Orchestrator -> a SECOND worker process, live (NOT a remote host)
+
+Evidence class: two processes, one host, loopback, shared bearer token,
+plaintext. This is "second worker process" evidence, never "remote host"
+evidence: no second machine, network, filesystem or arch is involved.
+
+Starts a second `caret-serve` (`--worker-id sim-a --disable-direct-local`, own
+runtime dir and smux session) under a pty, then drives the real `cs` process:
+`/orchestrator start` -> `register-worker sim-a <addr> <token>` ->
+`probe-host sim-a --live` -> `status` (workerCount 2) -> wait past the 60 s
+stale window -> `launch-plan` with `workerId: sim-a` -> `stop`. Asserts the
+receipt names sim-a's smux session, the stub agent is a direct child of the
+worker pid (the worker's own stub, not cs's), the controller is gone after
+stop, and SIGTERM to the worker (its owner here) reaps the worker and its agent.
+
+The controller does not own a registered worker: `/orchestrator stop` stops
+only the controller; whoever started the worker stops it.
+
+Runs on SIMPLE_BINARY when set, else on the binary running the spec. Cost:
+two seed starts + a 65 s stale wait, so it is `slow_it`. Missing prerequisites
+are reported BLOCKED (pending), never a pass. Teardown runs before any assertion.
+"""
+# @cover src/app/llm_caret/cs_orchestrator_v1.spl
+# @cover src/app/orchestrator/caret_session_service_v1.spl
+# @cover src/app/orchestrator/caret_worker_dispatch_v1.spl
+use std.spec.*
+use std.common.crypto.sha256.sha256_text
+use std.sosix.process.{sosix_process_exists}
+use std.sosix.time.{sosix_time_now_monotonic_ms, sosix_sleep_ms}
+use std.ui_test.tui_pty_driver.{TuiSession, tui_spawn, tui_send_text, tui_send_key, tui_wait_for, tui_screen, tui_close}
+use app.io.mod.{file_write, file_read, file_exists, dir_create_all, dir_remove_all, env_get, process_run, process_kill, cwd}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+use app.orchestrator.caret_session_codec_v1.{orchestrator_caret_parse_dict_v1, orchestrator_caret_str_v1, orchestrator_caret_int_v1}
+
+fn _simple_bin() -> text:
+    val configured = env_get("SIMPLE_BINARY")
+    if configured != "" and file_exists(configured):
+        return configured
+    if val Some(exe) = self_exe_path():
+        return exe
+    ""
+
+# Empty when the test can run; else why it cannot (reported as pending).
+fn _blocked_reason() -> text:
+    val bin = _simple_bin()
+    if bin == "": return "no Simple runtime: SIMPLE_BINARY unset and self_exe_path unknown"
+    if not file_exists(cwd() + "/src/app/llm_caret/cs_main.spl"): return "run from the repo root (cs_main.spl not under cwd)"
+    if not file_exists(cwd() + "/src/app/orchestrator/main.spl"): return "run from the repo root (orchestrator main.spl not under cwd)"
+    if not file_exists("/proc/self/stat"): return "needs /proc to tell an exited (zombie) worker from a live one"
+    for tool in ["/bin/sh", "chmod", "pgrep", "kill"]:
+        val (_o, _e, rc) = process_run("/bin/sh", ["-c", "command -v " + tool])
+        if rc != 0: return "stub prerequisite missing: " + tool
+    ""
+
+# A stub `claude` that records which process started it, then idles.
+fn _write_stub(dir: text, marker: text):
+    dir_create_all(dir)
+    # No `exec`: the stub keeps its own cmdline so teardown can find it.
+    file_write(dir + "/claude", "#!/bin/sh\necho \"$$ $PPID\" > " + marker + "\nwhile :; do sleep 1; done\n")
+    val _chmod = process_run("chmod", ["+x", dir + "/claude"])
+
+# Kills every process running one of this run's stubs (paths unique per run).
+fn _kill_stubs(work: text):
+    val _k = process_run("/bin/sh", ["-c", "pgrep -f '" + work + "/[a-z0-9]*bin/claude' | xargs -r kill"])
+
+fn _left_compact(s: TuiSession) -> text:
+    var out = ""
+    for row in tui_screen(s):
+        val left = if row.contains("│"): row.split("│")[0] else: row
+        out = out + left.replace(" ", "")
+    out
+
+fn _wait_log(s: TuiSession, needle: text, budget_ms: i64) -> bool:
+    val deadline = sosix_time_now_monotonic_ms() + budget_ms
+    while sosix_time_now_monotonic_ms() < deadline:
+        if _left_compact(s).contains(needle):
+            return true
+        sosix_sleep_ms(200)
+    _left_compact(s).contains(needle)
+
+fn _wait_file(path: text, budget_ms: i64) -> bool:
+    val deadline = sosix_time_now_monotonic_ms() + budget_ms
+    while not file_exists(path) and sosix_time_now_monotonic_ms() < deadline:
+        sosix_sleep_ms(200)
+    file_exists(path)
+
+# The worker runs under this spec's own smux pane, so once it exits it stays a
+# zombie child of the spec process until the pane is closed: a zombie has exited.
+fn _running(pid: i64) -> bool:
+    if not sosix_process_exists(pid):
+        return false
+    val stat = file_read("/proc/" + pid.to_text() + "/stat")
+    not (stat.contains(") ") and stat.split(") ")[1].starts_with("Z"))
+
+fn _wait_gone(pid: i64, budget_ms: i64) -> bool:
+    val deadline = sosix_time_now_monotonic_ms() + budget_ms
+    while _running(pid) and sosix_time_now_monotonic_ms() < deadline:
+        sosix_sleep_ms(50)
+    not _running(pid)
+
+fn _command(s: TuiSession, line: text):
+    tui_send_text(s, line)
+    tui_send_key(s, "Enter")
+
+fn _server_pid(s: TuiSession) -> i64:
+    val flat = _left_compact(s)
+    if not flat.contains("orchestratorstartedpid="):
+        return -1
+    flat.split("orchestratorstartedpid=")[1].split("addr=")[0].to_int() ?? -1
+
+fn _plan_sdn(uid: text, controller: text) -> text:
+    "{version: 1, kind: \"caret-launch-plan-v1\", groupId: \"r1grp\", rowIndex: 0, " +
+        "requestUid: \"" + uid + "\", controllerId: \"" + controller + "\", workerId: \"sim-a\", " +
+        "autoPlace: false, environmentKind: \"native\", imageRef: \"\", imageDigest: \"\", imageArch: \"\", " +
+        "projectSnapshotDigest: \"" + sha256_text("r1-second-worker") + "\", revisionRef: \"release/1.0.0\", " +
+        "patchDigest: \"\", role: \"reviewer\", provider: \"claude\", profileRef: \"\", " +
+        "cpuMillis: 500, memoryMib: 512, ptyCols: 80, ptyRows: 24}\n"
+
+describe "cs /orchestrator second worker process (loopback, not a remote host)":
+    slow_it "dispatches a plan to a second caret-serve process, which runs the agent as its child":
+        val why = _blocked_reason()
+        if why != "":
+            pending("BLOCKED: " + why)
+        else:
+            val simple_bin = _simple_bin()
+            val tag = "r1w2live" + sosix_time_now_monotonic_ms().to_text()
+            val work = "/tmp/" + tag
+            val wsession = tag + "-w2"
+            _write_stub(work + "/w2bin", work + "/w2_marker")
+            _write_stub(work + "/ctlbin", work + "/ctl_marker")
+            file_write(work + "/plan.sdn", _plan_sdn(tag + "-req", "caret-controller-" + tag))
+            val base_env = ["SIMPLE_RUST_SEED_WARNING=0", "SIMPLE_BINARY=" + simple_bin, "SIMPLE_CS_REPO_ROOT=" + cwd()]
+            # Output goes to a file: nothing drains this pane while the spec sleeps, and
+            # a full pty would block the worker on its startup warnings.
+            val worker_spawn = tui_spawn("/bin/sh", ["-c", "exec \"$0\" \"$@\" > " + work + "/worker.log 2>&1", simple_bin, "run", cwd() + "/src/app/orchestrator/main.spl", "caret-serve",
+                "--runtime-dir", work + "/rt2", "--worker-id", "sim-a", "--controller-id", "sim-a-ctl",
+                "--session", wsession, "--disable-direct-local", "--listen-addr", "127.0.0.1:0"],
+                ["PATH=" + work + "/w2bin:" + env_get("PATH")] + base_env, 24, 160)
+            var worker_up = false
+            var wpid: i64 = -1
+            var waddr = ""
+            var wtoken = ""
+            if worker_spawn.is_ok() and _wait_file(work + "/rt2/server.sdn", 240000):
+                sosix_sleep_ms(500)
+                match orchestrator_caret_parse_dict_v1(file_read(work + "/rt2/server.sdn")):
+                    case Ok(d):
+                        wpid = orchestrator_caret_int_v1(d, "pid", -1)
+                        waddr = orchestrator_caret_str_v1(d, "listenAddr")
+                        wtoken = orchestrator_caret_str_v1(d, "token")
+                    case Err(_): pass
+                worker_up = wpid > 0 and waddr != "" and wtoken != ""
+            val spawned = tui_spawn(simple_bin, ["run", cwd() + "/src/app/llm_caret/cs_main.spl", tag],
+                ["PATH=" + work + "/ctlbin:" + env_get("PATH")] + base_env, 50, 200)
+            var cs_up = false
+            var pid: i64 = -1
+            var registered = false
+            var probed = false
+            var two_workers = false
+            var launched = false
+            var receipt_from_w2 = false
+            var stub_ppid: i64 = -1
+            var stub_pid: i64 = -1
+            var stopped = false
+            var controller_gone = false
+            var worker_gone = false
+            var stub_gone = false
+            if spawned.is_ok() and worker_up:
+                val s = spawned.unwrap()
+                cs_up = tui_wait_for(s, "connected:", 240000)
+                if cs_up:
+                    _command(s, "/orchestrator start --runtime-dir " + work + "/rt1")
+                    if _wait_log(s, "orchestratorstartedpid=", 120000):
+                        pid = _server_pid(s)
+                if pid > 0:
+                    _command(s, "/orchestrator register-worker sim-a " + waddr + " " + wtoken)
+                    registered = _wait_log(s, "status:worker-registered", 30000)
+                    _command(s, "/orchestrator probe-host sim-a --live")
+                    probed = _wait_log(s, "status:host-probed", 30000)
+                    _command(s, "/orchestrator status")
+                    two_workers = _wait_log(s, "workerCount:2", 30000)
+                    # sim-a has no heartbeat push: it went worker-stale 60 s after its last probe.
+                    sosix_sleep_ms(65000)
+                    _command(s, "/orchestrator launch-plan " + work + "/plan.sdn")
+                    launched = _wait_log(s, "status:Running", 90000)
+                    receipt_from_w2 = _left_compact(s).contains("smuxSession:" + wsession)
+                    if _wait_file(work + "/w2_marker", 30000):
+                        val ids = file_read(work + "/w2_marker").trim().split(" ")
+                        if ids.len() == 2:
+                            stub_pid = ids[0].to_int() ?? -1
+                            stub_ppid = ids[1].to_int() ?? -1
+                    _command(s, "/orchestrator stop")
+                    stopped = _wait_log(s, "status:stopped", 30000)
+                    controller_gone = _wait_gone(pid, 2000)
+                if cs_up:
+                    _command(s, "/quit")
+                val _closed = tui_close(s)
+            # The worker's owner (this spec) stops it; SIGTERM runs its pane cleanup.
+            if wpid > 0 and sosix_process_exists(wpid):
+                val _term = process_run("kill", ["-TERM", wpid.to_text()])
+                worker_gone = _wait_gone(wpid, 15000)
+                if stub_pid > 0:
+                    stub_gone = _wait_gone(stub_pid, 5000)
+            # Teardown before asserting: nothing this run started may outlive it.
+            if pid > 0 and sosix_process_exists(pid):
+                val _kp = process_kill(pid)
+            if wpid > 0 and sosix_process_exists(wpid):
+                val _kw = process_kill(wpid)
+            if worker_spawn.is_ok():
+                val _wc = tui_close(worker_spawn.unwrap())
+            val ctl_stub_ran = file_exists(work + "/ctl_marker")
+            _kill_stubs(work)
+            dir_remove_all(work)
+            expect(worker_up).to_equal(true)
+            expect(spawned.is_ok()).to_equal(true)
+            expect(cs_up).to_equal(true)
+            expect(pid > 0).to_equal(true)
+            expect(registered).to_equal(true)
+            expect(probed).to_equal(true)
+            expect(two_workers).to_equal(true)
+            expect(launched).to_equal(true)
+            expect(receipt_from_w2).to_equal(true)
+            expect(stub_ppid).to_equal(wpid)
+            expect(ctl_stub_ran).to_equal(false)
+            expect(stopped).to_equal(true)
+            expect(controller_gone).to_equal(true)
+            expect(worker_gone).to_equal(true)
+            expect(stub_gone).to_equal(true)
