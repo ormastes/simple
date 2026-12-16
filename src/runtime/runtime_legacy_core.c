@@ -70,6 +70,7 @@ typedef int pid_t;
 #include <sys/user.h>
 #endif
 #include "platform/runtime_group_self_charge.h"
+#include "platform/runtime_parent_watch.h"
 
 int64_t rt_getpid(void) {
 #if defined(_WIN32)
