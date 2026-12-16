@@ -742,3 +742,42 @@ stays fixed. Re-verified on Linux x86_64 with Rust seed `bin/local/simple`
 (sha256 `8fa24ec3f70f7103…`): `jit_caret_string_rss_repro_spec` 2/2,
 `jit_caret_string_reclaim_prevention_spec` 2/2. Live `cs` RSS was not measured
 in this lane. Not claimed: another session works the native lane.
+
+### 2026-12-17: indexed `[u8]` reads borrow the array at stage 3 (`char_from_code`)
+
+Fixed at `SIMPLE_NATIVE_TEXT_RC=3`. Levels 0-2 are unchanged.
+
+`char_from_code` (`std.common.char_from_code_pure`) still leaked ~113 B per
+call after the `[u8]` scratch fix above. The leaking value was the scratch
+`[u8]` itself, not the `Result`, the issue value or the produced text. `b[i]`
+on a `[u8]` lowers to `rt_bytes_u8_at`, which was in no stage-3 set, so the
+read counted as an escape: the array took one extra retain per read site and
+was never freed. `validate_utf8_bytes_located_v1` reads `data[i]`, so every
+call leaked its buffer. The earlier fixture only pushed bytes and never read
+one, which is why it missed this.
+
+- `rc_retain_v1.spl`: `rt_bytes_u8_at` joins `RCS_ARRAY_RECEIVER_FNS`. Both
+  bodies only read a byte and return an integer (`runtime_native.c`, Rust
+  `collections.rs`; `runtime.c` has no definition). It stays out of
+  `RCS_ARRAY_ELEMENT_OUT_FNS`: the result is not a holder.
+
+Peak RSS at flag 3, 200k / 2M iterations, macOS arm64:
+
+| probe | before | after |
+|---|---|---|
+| `char_from_code(65 + i % 26)` loop | 29.1 / 232.4 MB | 1.85 / 1.85 MB |
+| `validated_utf8_bytes_to_text_linear` | 29.3 / 210.7 MB | 1.88 / 1.88 MB |
+| `validate_utf8_bytes_located_v1` only | 28.5 / 174.8 MB | 1.72 / 1.74 MB |
+| push then `buf[0].to_i64()` | 29.3 / 185.3 MB | 1.67 / 1.69 MB |
+
+Spec: `test/01_unit/compiler/mir/native_rc_level3_bytes_read_spec.spl`.
+Fixture: `test/fixtures/native_rc_level3_bytes_read/main.spl` (prints
+`before=2 after=4` on the old compiler and `before=2 after=2` on the new
+one). It covers reads in the caller, through a parameter and in a loop, an
+array read then returned or stored, 1- to 4-byte code points, and a malformed
+input on the `Err` path. All seven `native_rc_level3*` fixtures match their
+spec output under MallocScribble + MallocGuardEdges on a Stage 2 compiler
+built from this change.
+
+Still slow: the 2M `char_from_code` loop takes 6.7 s at flag 3 against 1.5 s
+at flag 0 (filed separately).
