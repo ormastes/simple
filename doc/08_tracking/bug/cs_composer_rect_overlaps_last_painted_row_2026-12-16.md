@@ -2,7 +2,7 @@
 
 - **Id:** cs_composer_rect_overlaps_last_painted_row_2026-12-16
 - **Severity:** P3
-- **Status:** open
+- **Status:** fix-implemented-verification-pending
 - **Found by:** lane T3 (cs header/remote rows), 2026-12-16
 
 ## Symptom
@@ -18,3 +18,7 @@ click on that last pane/roster row never reaches the terminal or roster.
 Size the composer rect from the renderer's chrome rows (help bar is not
 composer) or derive it from `CS_CHROME_ROWS`; pin with a cs_main_spec example
 clicking the last painted body row.
+
+## Fix log
+
+2026-12-16 lane T5: composer rect height now comes from `cs_composer_rows` (cs_dashboard.spl), the renderer-owned count of rows painted below the body (2, or 1 in the single-column frame). Pinned by cs_main_spec "cs composer rect equals the painted composer rows".
