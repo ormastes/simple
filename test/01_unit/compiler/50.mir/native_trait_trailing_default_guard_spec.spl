@@ -1,0 +1,78 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# Native trait default padding stays fail-closed
+
+Prevention for `native_trailing_default_param_guard_three_stage_red_2026-08-17`:
+trait-slot padding only completes a call from retained LITERAL defaults.
+A non-literal default (it may name a provider-module symbol), a missing
+default, or too many arguments must keep failing MIR lowering instead of
+passing an uninitialized or wrong value.
+"""
+
+# @tag: unit, compiler, mir, trait
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.native_trait_metadata.*
+use compiler.common.diagnostics.span.Span
+
+val NON_LITERAL_DEFAULT_SRC = "fn seven() -> i64:\n    7\n\ntrait Counter:\n    me count(step: i64 = seven()) -> i64\n\nclass Box:\n    n: i64\n\nimpl Counter for Box:\n    me count(step: i64 = seven()) -> i64:\n        step\n\nfn main() -> i64:\n    var c: Counter = Box(n: 1)\n    c.count()\n"
+
+val NO_DEFAULT_SRC = "trait Counter:\n    me count(step: i64) -> i64\n\nclass Box:\n    n: i64\n\nimpl Counter for Box:\n    me count(step: i64) -> i64:\n        step\n\nfn main() -> i64:\n    var c: Counter = Box(n: 1)\n    c.count()\n"
+
+fn mir_errors_of(src: text) -> [text]:
+    val log = Logger(level: 0)
+    val ast = parse_full_frontend(src, "app/main.spl", "app.main", log)
+    var modules: Dict<text, Module> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: src, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hl = hirlowering_for_module("app.main", surfaces)
+    val hir = hl.lower_module(ast)
+    var hm: Dict<text, HirModule> = {}
+    hm["app.main"] = hir
+    var ml = MirLowering.new(hir.symbols)
+    ml.prescan_module_struct_names(hm, "app.main")
+    val _mir = ml.lower_module(hir, [], true)
+    var out: [text] = []
+    for err in ml.errors:
+        out.push(err.message)
+    out
+
+fn any_contains(items: [text], needle: text) -> bool:
+    for item in items:
+        if item.contains(needle):
+            return true
+    false
+
+fn probe_span() -> Span:
+    Span(start: 0, end: 1, line: 0, col: 1, file: "a.spl", length: 1)
+
+fn lit(kind: HirExprKind) -> HirExpr:
+    HirExpr(kind: kind, has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: probe_span()), span: probe_span())
+
+describe "native trait default padding stays fail-closed":
+    it "keeps rejecting an omitted non-literal trait default":
+        val errors = mir_errors_of(NON_LITERAL_DEFAULT_SRC)
+        expect(any_contains(errors, "native trait argument count mismatch")).to_equal(true)
+
+    it "keeps rejecting an omitted argument with no default":
+        val errors = mir_errors_of(NO_DEFAULT_SRC)
+        expect(any_contains(errors, "native trait argument count mismatch")).to_equal(true)
+
+    it "classifies only symbol-free literals as retainable defaults":
+        expect(native_trait_default_is_literal(lit(HirExprKind.IntLit(1, None)))).to_equal(true)
+        expect(native_trait_default_is_literal(lit(HirExprKind.BoolLit(false)))).to_equal(true)
+        expect(native_trait_default_is_literal(lit(HirExprKind.NilLit))).to_equal(true)
+        expect(native_trait_default_is_literal(lit(HirExprKind.StringLit("x", None)))).to_equal(true)
+        expect(native_trait_default_is_literal(lit(HirExprKind.UnitLit))).to_equal(false)
