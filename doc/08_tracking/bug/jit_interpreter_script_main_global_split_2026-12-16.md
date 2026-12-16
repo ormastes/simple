@@ -3,7 +3,7 @@
 - **Severity:** P3. The `simple run` path does not use it.
 - **Found:** 2026-12-16, in review of `work/stage2-only-bugs-20261216`
 - **Component:** `src/compiler/70.backend/backend/jit_interpreter.spl`
-  (`JitInterpreterBackend.process_module`, about line 979)
+  (`JitInterpreterBackend.process_module`, line 948)
 - **Status:** verification_pending (interpreted entry fixed; compiled-callee lane unverified)
 - **Related:** `stage2_spec_closure_module_global_write_lost_2026-12-15`
 
