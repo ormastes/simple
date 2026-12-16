@@ -1,0 +1,93 @@
+# Per-file unit: reuse of a provider's cached HIR for a source-loaded
+# ("tldr-fallback") import row.
+#
+# A unit's HIR cache key embeds the closure digest of ITS OWN surface set, so
+# a row another shard worker already lowered and stored is never a hit under
+# this worker's key. The first worker to store a row publishes the
+# `<queue>/<sha256(path)>.hirkey` sidecar (key + parser binding); until this
+# decision existed only TLDR summary-bound import rows read it, and every
+# source-loaded import row was lowered again by every worker whose closure
+# reached it (bug shard_worker_fallback_import_hir_relowered_2026-12-16).
+#
+# This is the whole reuse decision, kept pure so it is testable without the
+# driver. "" means: load the entry the sidecar names. Any other value is the
+# reason the row keeps the existing route (lower in-process) unchanged.
+#
+# Identity (fail closed): `expected_binding` is the parser binding the CALLER
+# recomputes for `sidecar_key` from its own module name, repo-relative path,
+# source identity and cache header (hir_cache_parser_binding_v1). It equals
+# the published binding only for the same source content and the same
+# producer/codec identity; hir_cache_load then verifies the entry against the
+# binding again. The dependency-closure term of the provider's key cannot be
+# recomputed here; it is trusted exactly as the summary-bound import route
+# (hir_unit_import_interface_load_v1) already trusts it: one build's ledger
+# queue over one frozen source snapshot.
+
+pub val HIR_UNIT_FALLBACK_IMPORT_REUSE_ENV_V1: text = "SIMPLE_UNIT_FALLBACK_IFACE_REUSE"
+
+# On unless the switch is exactly "0".
+# reason: raw environment text, as the sibling hir_unit_import_iface_wait_ms_v1
+@allow(primitive_api)
+pub fn hir_unit_fallback_import_reuse_enabled_v1(raw: text) -> bool:
+    raw.trim() != "0"
+
+# reason: raw ledger key/binding strings and driver loop control booleans, as the sibling hir_shard_* helpers
+@allow(primitive_api)
+pub fn hir_unit_fallback_import_reuse_reason_v1(enabled: bool, unit_shard_row: bool,
+        row_claimed: bool, owner_claimed: bool, is_entry: bool, interface_only: bool,
+        own_key: text, sidecar_key: text, sidecar_binding: text,
+        expected_binding: text) -> text:
+    if not enabled: return "disabled"
+    if not unit_shard_row: return "not-unit-shard-row"
+    # A row this worker owns is lowered and stored under its own key.
+    if row_claimed or owner_claimed: return "owned-row"
+    if is_entry: return "entry-row"
+    # A row the unit keeps full (its targets, advice) needs bodies lowered in
+    # this unit's closure; only an interface-only row may take a provider's.
+    if not interface_only: return "full-row"
+    if sidecar_key == "": return "no-sidecar"
+    if sidecar_key.len() != 64 or sidecar_binding.len() != 64: return "malformed-sidecar"
+    # The sidecar names this worker's own key: the own-key lookup already missed.
+    if sidecar_key == own_key: return "own-key"
+    if expected_binding.len() != 64: return "no-expected-binding"
+    if expected_binding != sidecar_binding: return "binding-mismatch"
+    ""
+
+# Refusal tally for the one-per-worker summary line. A row that stays on the
+# in-process route is counted under the bucket of its reason, so a build whose
+# reuse count is 0 names why. "load-miss" is the driver's own reason for a row
+# this decision admitted whose provider entry then failed to load or verify.
+pub val HIR_UNIT_FALLBACK_IMPORT_REUSE_BUCKETS_V1: i64 = 8
+
+# reason: raw refusal-reason text from hir_unit_fallback_import_reuse_reason_v1 to a counter slot
+@allow(primitive_api)
+pub fn hir_unit_fallback_import_reuse_bucket_v1(reason: text) -> i64:
+    if reason == "no-sidecar": return 0
+    if reason == "binding-mismatch": return 1
+    if reason == "owned-row": return 2
+    if reason == "entry-row": return 3
+    if reason == "full-row": return 4
+    if reason == "disabled": return 5
+    if reason == "load-miss": return 6
+    # not-unit-shard-row, malformed-sidecar, own-key, no-expected-binding, unknown
+    7
+
+# reason: raw counters of the driver loop rendered as one diagnostic line
+@allow(primitive_api)
+pub fn hir_unit_fallback_import_reuse_summary_v1(reuses: i64, refused: [i64]) -> text:
+    val head = "[unit-tldr] fallback import interface-hir reuses={reuses}"
+    if refused.len() != HIR_UNIT_FALLBACK_IMPORT_REUSE_BUCKETS_V1:
+        return head + " refused[invalid]"
+    val absent: i64 = refused[0]
+    val mismatch: i64 = refused[1]
+    val owned: i64 = refused[2]
+    val entry: i64 = refused[3]
+    val full_row: i64 = refused[4]
+    val disabled: i64 = refused[5]
+    val load_miss: i64 = refused[6]
+    val other: i64 = refused[7]
+    head + " refused[absent={absent},binding-mismatch={mismatch},owned={owned},entry={entry},full-row={full_row},disabled={disabled},load-miss={load_miss},other={other}]"
+
+export HIR_UNIT_FALLBACK_IMPORT_REUSE_ENV_V1, HIR_UNIT_FALLBACK_IMPORT_REUSE_BUCKETS_V1
+export hir_unit_fallback_import_reuse_enabled_v1, hir_unit_fallback_import_reuse_reason_v1
+export hir_unit_fallback_import_reuse_bucket_v1, hir_unit_fallback_import_reuse_summary_v1
