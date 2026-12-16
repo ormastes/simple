@@ -132,7 +132,7 @@ IDs are assignments, not active claims. Last-claim is historical at the pin. Tit
 | bug | `stage2_parent_runtime_inheritance_fails_under_parallel_load_2026-11-14` | P2 | verif_pending | S | none | push-stage2-parent-runtime-inheritance FAILs under parallel load (Windows) |
 | bug | `tcp_accept_timeout_nonblocking_stream_windows_2026-10-31` | P2 | fix-impl-verif-pending | S | waiting_verify | TCP accept with timeout returns non-blocking stream on Windows |
 | bug | `cargo_test_lib_129_failures_triage_2026-08-10` | P2 | open | P1s | fixing | cargo test -p simple-compiler --lib: 129 remaining failures |
-| bug | `interp_private_names_selfhost_check_2026-11-09` | P2 | open | S | waiting_verify | Self-hosted compiler lacks private-fn cross-module visibility error |
+| bug | `interp_private_names_selfhost_check_2026-11-09` | P2 | fix-implemented-verification-pending | Q | waiting_verify | Rescoped 2026-12-16: strict-mode glob import leaked private fns (fixed in source; needs qualified native run) |
 | bug | `windows_p4_scv_admission_compiler_import_rss_2026_11_30` | P2 | open | PSF | released | Immutable P4 cold source admission >1021s then compiler import >6GiB |
 | bug | `windows_scv_inventory_cold_init_memory_2026-11-07` | P2 | open | S | released | native-build child JIT-loads compiler closure from source: ~4.9 GB / ~125 s |
 | todo | `934` | P2 | blocked | P1s | none | Rust seed gaps — per-item status 2026-12-07 (lane work/seed-gaps-934-20261206) |

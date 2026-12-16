@@ -426,7 +426,7 @@ impl HirLowering:
         if bootstrap_closure:
             self.symbols.rename_symbol(sym_id, "{imported_mod_name}.{imported_name}")
 
-    me register_glob_imported_symbols(imported_mod: ModuleSurface, imported_mod_name: text, import_span: Span):
+    me register_glob_imported_symbols(imported_mod: ModuleSurface, imported_mod_name: text, import_span: Span, glob_importer_path: text = ""):
         # GLB2: the memo is scoped to ONE root expansion. Resetting it here (not
         # once per module being lowered) keeps the deviation from the
         # un-memoized walk minimal: only within-root repeat expansions are
@@ -440,7 +440,7 @@ impl HirLowering:
         self.glob_expand_memo_hash_next = []
         self.glob_expand_memo_hash_mask = 0
         val prof_glob_started = hir_phase_profile_now()
-        self.register_glob_imported_symbols_depth(imported_mod, imported_mod_name, import_span, 0, true, true)
+        self.register_glob_imported_symbols_depth(imported_mod, imported_mod_name, import_span, 0, true, true, glob_importer_path)
         hir_phase_profile_add(HIR_PROF_GLOB, prof_glob_started)
 
     fn _hir_surface_is_empty_placeholder_v1(surface: ModuleSurface) -> bool:
@@ -821,9 +821,15 @@ impl HirLowering:
             return existing_owner != imported_module_name
         true
 
-    me register_glob_imported_symbols_depth(imported_mod: ModuleSurface, imported_mod_name: text, import_span: Span, depth: i64, include_private_named_imports: bool, materialize_enums: bool):
+    me register_glob_imported_symbols_depth(imported_mod: ModuleSurface, imported_mod_name: text, import_span: Span, depth: i64, include_private_named_imports: bool, materialize_enums: bool, glob_importer_path: text = ""):
         if depth > 8:
             return
+        # interp_private_names_selfhost_check_2026-11-09 (rescoped 2026-12-16):
+        # under SIMPLE_STRICT_PRIVATE_IMPORTS=1 a user-written root glob
+        # (`use m.*`, importer path known, depth 0) must not bind a private fn
+        # the braced path would reject. The default (staged) mode is untouched.
+        val glob_private_strict = glob_importer_path != "" and depth == 0 and
+            (hir_module_env_get("SIMPLE_STRICT_PRIVATE_IMPORTS") ?? "") == "1"
         # GLB2 (2026-08-01): cycle/re-entry memo -- see glob_expand_memo in
         # hir_lowering/types.spl. Skip only when this key was ALREADY expanded
         # at the same or a shallower depth; a shallower arrival re-expands
@@ -876,7 +882,9 @@ impl HirLowering:
             val skip_sibling_callable = (sibling_named_placeholder and idx < imported_mod.callable_values.len() and
                 self._hir_sibling_callable_named_placeholder_v1(imported_mod, imported_mod.callable_values[idx])) or
                 (not include_private_named_imports and self._hir_sibling_callable_targets_placeholder_v1(imported_mod, idx))
-            if not skip_sibling_callable and not ((callable_is_private or self.registering_sibling_symbols) and self.glob_private_would_displace(keys[idx], imported_mod.module_name)):
+            val glob_private_hidden = glob_private_strict and callable_is_private and
+                self.private_fn_import_denied(imported_mod, imported_mod_name, keys[idx], glob_importer_path, import_span, false, true)
+            if not skip_sibling_callable and not glob_private_hidden and not ((callable_is_private or self.registering_sibling_symbols) and self.glob_private_would_displace(keys[idx], imported_mod.module_name)):
                 self.register_imported_symbol(imported_mod.physical_index, imported_mod_name, keys[idx], keys[idx], import_span, materialize_enums)
             idx = idx + 1
 
@@ -1303,7 +1311,7 @@ impl HirLowering:
                     if fallback_item_name != "":
                         self.register_imported_symbol(imported_index, resolved_module_name, fallback_item_name, fallback_item_name, imp.span, true)
                     else:
-                        self.register_glob_imported_symbols(imported_surface, resolved_module_name, imp.span)
+                        self.register_glob_imported_symbols(imported_surface, resolved_module_name, imp.span, importer_source_path)
                     # A module-only import also provides a namespace for
                     # qualified calls such as `module.function()`. Its owner
                     # must match the retained surface identity used by the
@@ -1419,7 +1427,7 @@ impl HirLowering:
             if module_surface_canonical_path(self.module_filename) != symbol.declaration_source_path_v1:
                 self.error("cannot import explicitly private declaration `" + local_name + "` from another file", span)
 
-    me private_fn_import_denied(imported: ModuleSurface, module_label: text, name: text, importer_path: text, span: Span, is_reexport: bool = false) -> bool:
+    me private_fn_import_denied(imported: ModuleSurface, module_label: text, name: text, importer_path: text, span: Span, is_reexport: bool = false, from_glob: bool = false) -> bool:
         """interp_private_names_selfhost_check_2026-11-09: mirror of the seed
         interpreter's import-time `check_private_use_names`
         (src/compiler_rust/.../interpreter_module/module_loader.rs). A braced
@@ -1478,6 +1486,11 @@ impl HirLowering:
                 imported.friends, true)
             if scope.same_package or (scope.declared_friend and scope.internally_exported):
                 return false
+        # from_glob: silent classification for a strict-mode root glob. A glob
+        # binds every callable eagerly, so diagnosing unused names would be
+        # noise; a hidden name fails at its use site instead.
+        if from_glob:
+            return not private_import_is_baselined(imported.canonical_path, name)
         if private_import_is_baselined(imported.canonical_path, name):
             self.warning("[visibility-warning] '{name}' is a private fn of module '{module_label}' ({imported.canonical_path}); mark it `pub` or `export` it (imported from {importer_path})", span)
             return false
