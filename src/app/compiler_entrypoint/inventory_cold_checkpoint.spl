@@ -17,8 +17,10 @@
 # accelerator: publication validation is unchanged, and chunks are deleted
 # once a cold inventory is published.
 #
-# Bump COLD_CHECKPOINT_HEADER_V1 whenever the facet digest derivation in
-# compile_source_inventory_event_from_content_cost_v1 changes.
+# Every chunk is bound to the producing compiler (sha256 of the running
+# executable, native_build_compiler_executable_hash): a chunk written by a
+# different compiler binary may carry facet digests from another derivation,
+# so it is ignored and deleted. An unknown producer disables the checkpoint.
 
 use std.common.crypto.sha256.{sha256_text}
 use std.io_runtime.{dir_list_or_empty, file_delete, dir_create_all}
@@ -27,6 +29,7 @@ use std.nogc_sync_mut.io.file_ops.{
     file_is_regular_no_follow, file_size, file_atomic_write,
     file_read_regular_no_follow_bounded
 }
+use compiler.driver.driver_build.incremental.{native_build_compiler_executable_hash}
 use compiler.driver.scv.compile_source_inventory.{
     CompileSourceEventV1,
     compile_source_inventory_digest_valid_v1,
@@ -44,6 +47,13 @@ val COLD_CHECKPOINT_MAX_CHUNKS_V1: i64 = 128
 fn cold_checkpoint_dir_v1(cache_root: text) -> text:
     "{cache_root}/compile-events/cold-checkpoint"
 
+# Producer identity of the running compiler; "" when unavailable.
+fn cold_checkpoint_producer_v1() -> text:
+    native_build_compiler_executable_hash()
+
+fn _cold_checkpoint_header_v1(producer: text) -> text:
+    "{COLD_CHECKPOINT_HEADER_V1}\nproducer={sha256_text(producer)}\n"
+
 fn _cold_checkpoint_row_v1(event: CompileSourceEventV1) -> text:
     "{event.source_identity}\t{event.content_digest}\t{event.semantic_digest}\t" +
         "{event.export_digest}\t{event.initializer_digest}\t{event.provider_digest}\t" +
@@ -60,8 +70,10 @@ fn _cold_checkpoint_event_valid_v1(event: CompileSourceEventV1) -> bool:
         event.byte_count >= 0
 
 # Write one sealed chunk. Invalid events are dropped, never persisted.
-fn cold_checkpoint_write_chunk_v1(cache_root: text, events: [CompileSourceEventV1]) -> bool:
-    if cache_root == "":
+fn cold_checkpoint_write_chunk_v1(
+    cache_root: text, producer: text, events: [CompileSourceEventV1]
+) -> bool:
+    if cache_root == "" or producer == "":
         return false
     var rows: [text] = []
     for event in events:
@@ -75,10 +87,10 @@ fn cold_checkpoint_write_chunk_v1(cache_root: text, events: [CompileSourceEventV
     val body = "count={rows.len()}\n" + rows.join("\n")
     val seal = sha256_text(body)
     file_atomic_write("{dir}/chunk-{seal}.v1",
-        "{COLD_CHECKPOINT_HEADER_V1}\nsha256={seal}\n{body}")
+        "{_cold_checkpoint_header_v1(producer)}sha256={seal}\n{body}")
 
 fn _cold_checkpoint_read_chunk_v1(
-    path: text, expected_seal: text, mut into: Dict<text, CompileSourceEventV1>
+    path: text, producer: text, expected_seal: text, mut into: Dict<text, CompileSourceEventV1>
 ) -> Dict<text, CompileSourceEventV1>:
     if not file_is_regular_no_follow(path):
         return into
@@ -88,7 +100,13 @@ fn _cold_checkpoint_read_chunk_v1(
     val content = match file_read_regular_no_follow_bounded(path, size):
         case Err(_): return into
         case Ok(value): value
-    val prefix = "{COLD_CHECKPOINT_HEADER_V1}\nsha256={expected_seal}\n"
+    val header = _cold_checkpoint_header_v1(producer)
+    if not content.starts_with(header):
+        # Written by another compiler binary: its digests are not ours.
+        if content.starts_with("{COLD_CHECKPOINT_HEADER_V1}\nproducer="):
+            val _deleted = file_delete(path)
+        return into
+    val prefix = "{header}sha256={expected_seal}\n"
     if not content.starts_with(prefix):
         return into
     val body = content.substring(prefix.byte_len())
@@ -120,9 +138,9 @@ fn _cold_checkpoint_read_chunk_v1(
     into
 
 # Load every valid chunk. Absent, corrupt or foreign files contribute nothing.
-fn cold_checkpoint_read_v1(cache_root: text) -> Dict<text, CompileSourceEventV1>:
+fn cold_checkpoint_read_v1(cache_root: text, producer: text) -> Dict<text, CompileSourceEventV1>:
     var loaded: Dict<text, CompileSourceEventV1> = {}
-    if cache_root == "":
+    if cache_root == "" or producer == "":
         return loaded
     val dir = cold_checkpoint_dir_v1(cache_root)
     if not dir_is_real_no_follow(dir):
@@ -137,7 +155,7 @@ fn cold_checkpoint_read_v1(cache_root: text) -> Dict<text, CompileSourceEventV1>
         val seal = name.substring(6, name.byte_len() - 3)
         if not compile_source_inventory_digest_valid_v1(seal):
             continue
-        loaded = _cold_checkpoint_read_chunk_v1("{dir}/{name}", seal, loaded)
+        loaded = _cold_checkpoint_read_chunk_v1("{dir}/{name}", producer, seal, loaded)
     loaded
 
 # Reuse only for byte-identical content: identity, length and sha256 match.
@@ -164,5 +182,5 @@ fn cold_checkpoint_clear_v1(cache_root: text):
             val _deleted = file_delete("{dir}/{name}")
 
 export COLD_CHECKPOINT_HEADER_V1, COLD_CHECKPOINT_CHUNK_ROWS_V1
-export cold_checkpoint_dir_v1, cold_checkpoint_write_chunk_v1
+export cold_checkpoint_dir_v1, cold_checkpoint_producer_v1, cold_checkpoint_write_chunk_v1
 export cold_checkpoint_read_v1, cold_checkpoint_lookup_v1, cold_checkpoint_clear_v1
