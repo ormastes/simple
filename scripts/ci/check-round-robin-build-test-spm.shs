@@ -412,6 +412,41 @@ run_spm_download_check() {
     return 0
 }
 
+run_native_build_and_exec() {
+    _nb_root=$1
+    _nb_bin=$2
+    _nb_src=$3
+    _nb_opt=$4
+    _nb_out=$5
+    _nb_expect=$6
+    _nb_log=$7
+
+    _nb_rc=0
+    (
+        cd "$_nb_root"
+        SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 \
+        SIMPLE_BUILD_MEMORY_RESERVE_BYTES="${SIMPLE_BUILD_MEMORY_RESERVE_BYTES:-268435456}" \
+        SIMPLE_LIB="$_nb_root/src" \
+        timeout 90 "$_nb_bin" native-build "$_nb_src" "$_nb_opt" -o "$_nb_out"
+    ) >"$_nb_log" 2>&1 || _nb_rc=$?
+
+    _nb_cls=$(classify_no_crash_outcome "$_nb_rc" "$_nb_log" 1 || true)
+    if [ "$_nb_rc" -ne 0 ] || [ "$_nb_cls" = "CRASH" ] || [ ! -x "$_nb_out" ]; then
+        return 1
+    fi
+
+    _exec_rc=0
+    (cd "$_nb_root" && timeout 30 "$_nb_out") >>"$_nb_log" 2>&1 || _exec_rc=$?
+    _exec_cls=$(classify_no_crash_outcome "$_exec_rc" "$_nb_log" 1 || true)
+    if [ "$_exec_rc" -ne 0 ] || [ "$_exec_cls" = "CRASH" ]; then
+        return 1
+    fi
+    if [ -n "$_nb_expect" ] && ! grep -q "$_nb_expect" "$_nb_log"; then
+        return 1
+    fi
+    return 0
+}
+
 run_selftest() {
     echo "=== Running check-round-robin-build-test-spm.shs --selftest ==="
     _st_dir=$(mktemp -d "${TMPDIR:-/tmp}/ci-rr-selftest.XXXXXX")
@@ -515,6 +550,34 @@ EOF
         [ -n "$sp0" ] || { echo "SELFTEST FAIL: failed parsing spm_ecosystem_slots 7" >&2; exit 1; }
         echo "PASS (d): round_robin_targets.sdn parsing verified"
     fi
+
+    # (e) Native binary build & execute helper contract
+    cat > "$_st_dir/mock_native_compiler" <<'EOF'
+#!/bin/sh
+out=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) out=$2; shift 2 ;;
+    *) shift ;;
+  esac
+done
+cat > "$out" <<'BIN'
+#!/bin/sh
+echo "CI_NATIVE_BIN_OK"
+exit 0
+BIN
+chmod +x "$out"
+EOF
+    chmod +x "$_st_dir/mock_native_compiler"
+    cat > "$_st_dir/mock_smoke.spl" <<'EOF'
+fn main() -> i64:
+    0
+EOF
+    run_native_build_and_exec "$_st_dir" "$_st_dir/mock_native_compiler" "$_st_dir/mock_smoke.spl" "--opt-level=none" "$_st_dir/mock_smoke_bin" "CI_NATIVE_BIN_OK" "$_st_dir/mock_nb.log" || {
+        echo "SELFTEST FAIL: mock native-build & exec failed" >&2
+        exit 1
+    }
+    echo "PASS (e): native-build & execute contract verified"
     echo "SELFTEST_STATUS: PASS"
 }
 
@@ -601,8 +664,10 @@ elif compiler_supports_run "$SIMPLE_BIN"; then
     RUNNER_BIN="$SIMPLE_BIN"
     HAS_RUN=1
 elif [ -x "$ROOT_DIR/bin/simple" ]; then
-    RUNNER_BIN="$ROOT_DIR/bin/simple"
-    HAS_RUN=1
+    if ! "$ROOT_DIR/bin/simple" --version 2>&1 | grep -qi "bootstrap seed only"; then
+        RUNNER_BIN="$ROOT_DIR/bin/simple"
+        HAS_RUN=1
+    fi
 fi
 
 SLOT=$(select_slot_index "$SLOT_ARG" 6)
@@ -634,11 +699,22 @@ mkdir -p "$ROOT_DIR/build/ci"
 echo "=== Round-Robin CI Precheck ==="
 echo "slot=$SLOT ($SLOT_NAME) profile=$SLOT_PROFILE phase_floor=$PHASE_FLOOR compiler=$SIMPLE_BIN runner=${RUNNER_BIN:-none} budget=${BUDGET_SEC}s"
 
-# 1. Build slot target
+# 1. Build & execute real native ELF binary (`debug` or `release` per slot profile)
+NATIVE_BIN_STATUS="PASS"
+NATIVE_BIN_OUT="$ROOT_DIR/build/ci/slot${SLOT}_${SLOT_PROFILE}_native_smoke"
+NATIVE_BIN_LOG="$WORK_TMP/native_bin.log"
+echo "[1/4] Native Binary Build & Execute ($SLOT_PROFILE / $OPT_FLAG): test/fixtures/ci_round_robin/native_bin_smoke.spl"
+if ! run_native_build_and_exec "$ROOT_DIR" "$SIMPLE_BIN" "test/fixtures/ci_round_robin/native_bin_smoke.spl" "$OPT_FLAG" "$NATIVE_BIN_OUT" "CI_NATIVE_BIN_OK" "$NATIVE_BIN_LOG"; then
+    NATIVE_BIN_STATUS="FAIL"
+    echo "NATIVE BINARY BUILD/EXEC FAILED:" >&2
+    tail -n 20 "$NATIVE_BIN_LOG" >&2
+fi
+
+# 2. Build rotating bin/lib SMF target
 BUILD_STATUS="PASS"
 BUILD_LOG="$WORK_TMP/build.log"
 BUILD_CMD_EFF=$(printf '%s' "$SLOT_BUILD_CMD" | sed "s|\\\$SIMPLE_BIN|$SIMPLE_BIN|g; s|--opt-level=[^ ]*|$OPT_FLAG|g")
-echo "[1/3] Build: $BUILD_CMD_EFF"
+echo "[2/4] Build: $BUILD_CMD_EFF"
 BUILD_RC=0
 (cd "$ROOT_DIR" && SIMPLE_LIB="$ROOT_DIR/src" timeout 90 sh -c "$BUILD_CMD_EFF") >"$BUILD_LOG" 2>&1 || BUILD_RC=$?
 BUILD_CLASS=$(classify_no_crash_outcome "$BUILD_RC" "$BUILD_LOG" 1 || true)
@@ -648,7 +724,7 @@ if [ "$BUILD_RC" -ne 0 ] || [ "$BUILD_CLASS" = "CRASH" ]; then
     tail -n 20 "$BUILD_LOG" >&2
 fi
 
-# 2. Check core lib / frontend paths assigned to this slot
+# 3. Check core lib / frontend paths assigned to this slot
 CHECK_STATUS="PASS"
 CHECK_LOG="$WORK_TMP/check.log"
 : > "$CHECK_LOG"
@@ -656,7 +732,7 @@ OLD_IFS=$IFS
 IFS=':'
 for _cp in $SLOT_CHECK_PATHS; do
     [ -n "$_cp" ] || continue
-    echo "[2/3] Check-compile: $_cp"
+    echo "[2b/4] Check-compile: $_cp"
     _cp_out="$WORK_TMP/$(basename -- "$_cp" .spl).smf"
     _cp_rc=0
     (cd "$ROOT_DIR" && SIMPLE_LIB="$ROOT_DIR/src" timeout 60 "$SIMPLE_BIN" compile "$_cp" --format=smf "$OPT_FLAG" -o "$_cp_out") >>"$CHECK_LOG" 2>&1 || _cp_rc=$?
@@ -670,12 +746,15 @@ for _cp in $SLOT_CHECK_PATHS; do
 done
 IFS=$OLD_IFS
 
-# 3. Test representative spec under no-crash contract
+# 4. Execute tests under no-crash contract (NEVER silent skip)
 TEST_STATUS="PASS"
 TEST_RC=0
 TEST_LOG="$WORK_TMP/test.log"
-if [ "$HAS_RUN" -eq 1 ]; then
-    echo "[3/3] Test (no-crash contract): $SLOT_TEST_SPEC"
+if [ ! -s "$ROOT_DIR/$SLOT_TEST_SPEC" ]; then
+    TEST_STATUS="FAIL_MISSING_SPEC"
+    TEST_GATE_OK=0
+elif [ "$HAS_RUN" -eq 1 ]; then
+    echo "[3/4] Test (full CLI --mode=interpreter, no-crash contract): $SLOT_TEST_SPEC"
     (cd "$ROOT_DIR" && SIMPLE_LIB="$ROOT_DIR/src" timeout 60 "$RUNNER_BIN" test "$SLOT_TEST_SPEC" --mode=interpreter) >"$TEST_LOG" 2>&1 || TEST_RC=$?
     if TEST_STATUS=$(classify_no_crash_outcome "$TEST_RC" "$TEST_LOG" "$STRICT_TESTS"); then
         TEST_GATE_OK=1
@@ -684,17 +763,33 @@ if [ "$HAS_RUN" -eq 1 ]; then
     fi
     echo "  test_status=$TEST_STATUS rc=$TEST_RC"
 else
-    echo "[3/3] Test (bootstrap-only mode: no test runner): verifying spec $SLOT_TEST_SPEC"
-    if [ -s "$ROOT_DIR/$SLOT_TEST_SPEC" ]; then
-        TEST_STATUS="SKIPPED_BOOTSTRAP_NO_TEST_RUNNER"
-        TEST_GATE_OK=1
-    else
-        TEST_STATUS="FAIL_MISSING_SPEC"
+    echo "[3/4] Test (native test executable via native-build, no-crash contract): native_test_suite_probe.spl + spec check $SLOT_TEST_SPEC"
+    _nt_out="$ROOT_DIR/build/ci/slot${SLOT}_${SLOT_PROFILE}_native_test"
+    _nt_build_rc=0
+    (
+        cd "$ROOT_DIR"
+        SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 \
+        SIMPLE_BUILD_MEMORY_RESERVE_BYTES="${SIMPLE_BUILD_MEMORY_RESERVE_BYTES:-268435456}" \
+        SIMPLE_LIB="$ROOT_DIR/src" \
+        timeout 90 "$SIMPLE_BIN" native-build "test/fixtures/ci_round_robin/native_test_suite_probe.spl" "$OPT_FLAG" -o "$_nt_out"
+    ) >"$TEST_LOG" 2>&1 || _nt_build_rc=$?
+    _nt_build_cls=$(classify_no_crash_outcome "$_nt_build_rc" "$TEST_LOG" 1 || true)
+    if [ "$_nt_build_rc" -ne 0 ] || [ "$_nt_build_cls" = "CRASH" ] || [ ! -x "$_nt_out" ]; then
+        TEST_RC=$_nt_build_rc
+        TEST_STATUS="CRASH"
         TEST_GATE_OK=0
+    else
+        (cd "$ROOT_DIR" && timeout 30 "$_nt_out") >>"$TEST_LOG" 2>&1 || TEST_RC=$?
+        if TEST_STATUS=$(classify_no_crash_outcome "$TEST_RC" "$TEST_LOG" "$STRICT_TESTS"); then
+            TEST_GATE_OK=1
+        else
+            TEST_GATE_OK=0
+        fi
     fi
+    echo "  test_status=$TEST_STATUS rc=$TEST_RC (mode=native_test_probe)"
 fi
 
-# 4. SPM downloadable check
+# 5. SPM downloadable check
 SPM_SLOTS=$(select_spm_slots "$SPM_SLOT_ARG" "$SLOT" 8)
 SPM_ROWS_FILE="$WORK_TMP/spm_rows.txt"
 : > "$SPM_ROWS_FILE"
@@ -707,7 +802,7 @@ for _ss in $SPM_SLOTS; do
     _srepo=$(printf '%s' "$_srow" | cut -f3)
     _sbranch=$(printf '%s' "$_srow" | cut -f4)
     _scheck=$(printf '%s' "$_srow" | cut -f5)
-    echo "[SPM $_ss] Checking downloadable install: $_spkg ($_srepo @ $_sbranch)"
+    echo "[4/4 SPM $_ss] Checking downloadable install: $_spkg ($_srepo @ $_sbranch)"
     _slog="$WORK_TMP/spm_${_ss}.log"
     if run_spm_download_check "$ROOT_DIR" "$SIMPLE_BIN" "$RUNNER_BIN" "$_spkg" "$_srepo" "$_sbranch" "$_scheck" "$HAS_RUN" "$_slog"; then
         _sstatus="PASS"
@@ -728,14 +823,14 @@ if [ "$ELAPSED_SEC" -gt "$BUDGET_SEC" ]; then
 fi
 
 OVERALL_STATUS="PASS"
-if [ "$BUILD_STATUS" != "PASS" ] || [ "$CHECK_STATUS" != "PASS" ] || [ "$TEST_GATE_OK" -ne 1 ] || [ "$SPM_ALL_OK" -ne 1 ] || [ "$BUDGET_STATUS" != "OK" ]; then
+if [ "$NATIVE_BIN_STATUS" != "PASS" ] || [ "$BUILD_STATUS" != "PASS" ] || [ "$CHECK_STATUS" != "PASS" ] || [ "$TEST_GATE_OK" -ne 1 ] || [ "$SPM_ALL_OK" -ne 1 ] || [ "$BUDGET_STATUS" != "OK" ]; then
     OVERALL_STATUS="FAIL"
 fi
 
 if [ -n "$OUTPUT_PATH" ]; then
     mkdir -p "$(dirname -- "$OUTPUT_PATH")"
     {
-        echo "schema: simple-ci-round-robin-receipt-v1"
+        echo "schema: simple-ci-round-robin-receipt-v2"
         echo "status: $OVERALL_STATUS"
         echo "slot: $SLOT"
         echo "slot_name: $SLOT_NAME"
@@ -747,6 +842,7 @@ if [ -n "$OUTPUT_PATH" ]; then
         echo "elapsed_sec: $ELAPSED_SEC"
         echo "budget_sec: $BUDGET_SEC"
         echo "budget_status: $BUDGET_STATUS"
+        echo "native_bin_status: $NATIVE_BIN_STATUS"
         echo "build_status: $BUILD_STATUS"
         echo "check_status: $CHECK_STATUS"
         echo "test_status: $TEST_STATUS"
@@ -758,5 +854,5 @@ if [ -n "$OUTPUT_PATH" ]; then
     } > "$OUTPUT_PATH"
 fi
 
-echo "=== Receipt Summary: status=$OVERALL_STATUS elapsed=${ELAPSED_SEC}s/${BUDGET_SEC}s build=$BUILD_STATUS check=$CHECK_STATUS test=$TEST_STATUS ==="
+echo "=== Receipt Summary: status=$OVERALL_STATUS elapsed=${ELAPSED_SEC}s/${BUDGET_SEC}s native_bin=$NATIVE_BIN_STATUS build=$BUILD_STATUS check=$CHECK_STATUS test=$TEST_STATUS ==="
 [ "$OVERALL_STATUS" = "PASS" ]
