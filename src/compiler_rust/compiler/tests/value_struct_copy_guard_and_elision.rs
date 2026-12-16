@@ -64,6 +64,9 @@ impl Lx:
         self.chars.push("z")
         self.pos = self.pos + 1
 
+    me bump():
+        self.pos = self.pos + 1
+
 fn lx_next(l: Lx) -> Lx:
     var n = l
     n.step()
@@ -73,6 +76,27 @@ fn lx_grow(l: Lx) -> Lx:
     var n = l
     n.grow()
     n
+
+fn lx_bump(l: Lx) -> Lx:
+    var n = l
+    n.bump()
+    n
+
+fn lx_pair(l: Lx) -> (Lx, i64):
+    var n = l
+    n.step()
+    (n, n.hits)
+
+fn lx_sink(l: Lx, out: [Lx]) -> i64:
+    var n = l
+    n.step()
+    out.push(n)
+    0
+
+fn lx_hits(l: Lx) -> i64:
+    var n = l
+    n.step()
+    n.hits
 
 struct Rx:
     chars: [text]
@@ -103,6 +127,11 @@ fn rx_next(r: Rx) -> Rx:
     var n = r
     n.scan()
     n
+
+fn rx_pos(r: Rx) -> i64:
+    var n = r
+    n.scan()
+    n.pos
 
 fn rx_next_w(r: Rx) -> Rx:
     var n = r
@@ -198,9 +227,9 @@ fn dict_miss_struct_read_runs() {
 fn read_only_owner_method_elides_the_field_copy() {
     let m = module();
     assert_eq!(
-        array_copies(function(&m, "lx_next")),
+        array_copies(function(&m, "lx_hits")),
         0,
-        "`var n = l; n.step()` must not copy l.chars"
+        "`var n = l; n.step(); n.hits` must not copy l.chars"
     );
 }
 
@@ -249,7 +278,7 @@ fn recursive_read_only_owner_methods_elide_the_field_copy() {
     // scan_token -> handle_indentation -> scan_token shape).
     let m = module();
     assert_eq!(
-        array_copies(function(&m, "rx_next")),
+        array_copies(function(&m, "rx_pos")),
         0,
         "a read-only recursion cycle must not copy r.chars"
     );
@@ -276,4 +305,108 @@ fn recursive_owner_methods_keep_value_semantics() {
         )),
         340
     );
+}
+
+/// fable review: the elided copy was returned and the caller wrote it,
+/// through the shared buffer into `l` (44, not 34).
+const ESCAPED_WRITE: &str = concat!(
+    "    val l = Lx(chars: [\"a\", \"b\", \"c\"], pos: 0, hits: 0)\n",
+    "    var m = MAKE\n",
+    "    m.WRITE\n",
+    "    l.chars.len() * 10 + m.chars.len()\n"
+);
+
+fn escaped_write(make: &str, write: &str) -> i64 {
+    run(&ESCAPED_WRITE.replace("MAKE", make).replace("WRITE", write))
+}
+
+#[test]
+fn returned_copy_written_by_caller_keeps_the_source() {
+    // interpreter: 34 for each
+    assert_eq!(escaped_write("lx_next(l)", "grow()"), 34, "read-only method, grow()");
+    assert_eq!(
+        escaped_write("lx_next(l)", "chars.push(\"q\")"),
+        34,
+        "read-only method, push"
+    );
+    assert_eq!(escaped_write("lx_bump(l)", "grow()"), 34, "method never names chars");
+}
+
+#[test]
+fn copy_returned_in_a_tuple_written_by_caller_keeps_the_source() {
+    // interpreter: 34 (CoreLexer's `(next_lexer, kind)` shape)
+    assert_eq!(
+        run(concat!(
+            "    val l = Lx(chars: [\"a\", \"b\", \"c\"], pos: 0, hits: 0)\n",
+            "    val p = lx_pair(l)\n",
+            "    var m = p.0\n",
+            "    m.grow()\n",
+            "    l.chars.len() * 10 + m.chars.len()\n"
+        )),
+        34
+    );
+}
+
+#[test]
+fn returned_copy_keeps_the_field_copy() {
+    let m = module();
+    for f in ["lx_next", "lx_bump", "lx_pair", "rx_next"] {
+        assert!(
+            array_copies(function(&m, f)) > 0,
+            "{f} returns its copy: it must own its buffers"
+        );
+    }
+}
+
+#[test]
+fn copy_passed_to_a_call_written_later_keeps_the_source() {
+    // interpreter: 34 (`out.push(n)` hands the copy on mid-function)
+    assert_eq!(
+        run(concat!(
+            "    val l = Lx(chars: [\"a\", \"b\", \"c\"], pos: 0, hits: 0)\n",
+            "    var out: [Lx] = []\n",
+            "    lx_sink(l, out)\n",
+            "    out[0].chars.push(\"q\")\n",
+            "    l.chars.len() * 10 + out[0].chars.len()\n"
+        )),
+        34
+    );
+}
+
+/// `k` methods that each call all the others; `writer` makes `c0` push.
+fn clique_plan(k: usize, writer: bool) -> (usize, std::time::Duration) {
+    let mut src = String::from("struct Q:\n    chars: [text]\n    pos: i64\n\nimpl Q:\n");
+    for i in 0..k {
+        src +=
+            &format!("    me c{i}():\n        if self.pos < self.chars.len():\n            self.pos = self.pos + 1\n");
+        if writer && i == 0 {
+            src += "            self.chars.push(\"!\")\n";
+        }
+        for j in (0..k).filter(|j| *j != i) {
+            src += &format!("            self.c{j}()\n");
+        }
+    }
+    src += "\nfn q_pos(q: Q) -> i64:\n    var n = q\n    n.c1()\n    n.pos\n\nfn main() -> i64:\n    0\n";
+    let hir = parse_and_lower(&src);
+    let t = std::time::Instant::now();
+    let m = lower_to_mir(&hir, None).expect("MIR lowering failed");
+    let took = t.elapsed();
+    (array_copies(function(&m, "q_pos")), took)
+}
+
+#[test]
+fn read_only_method_clique_plans_in_linear_time() {
+    // fable review: k mutually calling read-only methods took k=10 1.5 s,
+    // k=11 14.9 s, k=12 > 3 min (provisional results rescanned).
+    let (copies, took) = clique_plan(12, false);
+    assert_eq!(copies, 0, "the clique only reads chars");
+    assert!(took < std::time::Duration::from_secs(1), "planning took {took:?}");
+}
+
+#[test]
+fn writing_method_clique_plans_in_linear_time() {
+    // One writer: the truncate-on-hit path must not multiply rescans either.
+    let (copies, took) = clique_plan(12, true);
+    assert!(copies > 0, "c0 pushes chars");
+    assert!(took < std::time::Duration::from_secs(1), "planning took {took:?}");
 }

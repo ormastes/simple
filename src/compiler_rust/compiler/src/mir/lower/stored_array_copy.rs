@@ -189,7 +189,7 @@ pub(super) struct StoredArrayCopyPlanner<'p> {
     /// an assumption still open (`owner_method_may_write`).
     owner_stack: std::cell::RefCell<Vec<OwnerKey>>,
     owner_low: std::cell::Cell<usize>,
-    owner_pending: std::cell::RefCell<Vec<OwnerKey>>,
+    owner_pending: std::cell::RefCell<Vec<(OwnerKey, usize)>>,
     depth: std::cell::Cell<usize>,
 }
 
@@ -515,7 +515,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         let src = place_pats(v).map(|(_, p)| p).unwrap_or_default();
         let alias = self.alias_key(v);
         let alias = alias.as_ref().map(|(c, s)| (*c, s.as_slice()));
-        if self.needs_copy(r, &src, alias, holder.as_ref(), rest, frames) {
+        if self.needs_copy(r, &src, alias, holder.as_ref(), false, rest, frames) {
             self.out.insert(v as *const HirExpr as usize);
         }
     }
@@ -552,6 +552,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                 &src,
                 alias.as_ref().map(|(c, s)| (*c, s.as_slice())),
                 holder.as_ref(),
+                true,
                 rest,
                 frames,
             ) {
@@ -571,6 +572,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         src: &[Pat],
         alias: Alias<'_>,
         holder: Option<&(usize, Vec<Pat>)>,
+        escape: bool,
         rest: &[HirStmt],
         frames: &[Frame<'_>],
     ) -> bool {
@@ -588,9 +590,10 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                     // written below the slot.
                     *h != r
                         && holder_names(*h, slot, rest, frames).map_or(true, |names| {
-                            names
-                                .into_iter()
-                                .any(|(n, s)| self.after(n, Probe::Changes(&s, true, None), rest, frames))
+                            names.into_iter().any(|(n, s)| {
+                                self.after(n, Probe::Changes(&s, true, None), rest, frames)
+                                    || escape && self.holder_escapes_after(n, rest, frames)
+                            })
                         })
                 })
     }
@@ -696,6 +699,13 @@ impl<'p> StoredArrayCopyPlanner<'p> {
             self.owner_low.set(self.owner_low.get().min(open));
             return false;
         }
+        // A provisional "no write" still waiting on an open scan is reused
+        // with the assumption it rests on: rescanning it from every sibling
+        // was factorial in a clique of read-only methods.
+        if let Some((_, low)) = self.owner_pending.borrow().iter().find(|(k, _)| *k == key) {
+            self.owner_low.set(self.owner_low.get().min(*low));
+            return false;
+        }
         let depth = self.depth.get();
         if depth >= 16 {
             return true;
@@ -716,14 +726,19 @@ impl<'p> StoredArrayCopyPlanner<'p> {
             self.owner_writes.borrow_mut().insert(key, true);
         } else if low >= at {
             // Every assumption made in this scan is closed, and it held.
-            let settled: Vec<OwnerKey> = self.owner_pending.borrow_mut().drain(pending_mark..).collect();
+            let settled: Vec<(OwnerKey, usize)> = self.owner_pending.borrow_mut().drain(pending_mark..).collect();
             let mut writes = self.owner_writes.borrow_mut();
-            for k in settled {
+            for (k, _) in settled {
                 writes.insert(k, false);
             }
             writes.insert(key, false);
         } else {
-            self.owner_pending.borrow_mut().push(key);
+            // What this scan settled rests on its own open assumptions now.
+            let mut pending = self.owner_pending.borrow_mut();
+            for (_, l) in pending[pending_mark..].iter_mut() {
+                *l = (*l).min(low);
+            }
+            pending.push((key, low));
         }
         let closed = !hit && low >= at;
         self.owner_low.set(if closed { outer_low } else { outer_low.min(low) });
@@ -997,6 +1012,52 @@ impl<'p> StoredArrayCopyPlanner<'p> {
             }
         }
         false
+    }
+
+    /// Holder `h` of a value-struct copy (or a name bound to it) leaves the
+    /// function after this point: returned, the final value of a list, stored
+    /// anywhere but a bare local alias (`holder_names` follows those), or
+    /// passed as a call argument. Whoever gets it may write its array fields,
+    /// so they need private buffers even when this function only reads them
+    /// (fable review of the read-only elision: `var n = l; n.step(); n` handed
+    /// the caller `l`'s buffer and `m.grow()` grew `l`).
+    fn holder_escapes_after(&self, h: usize, rest: &[HirStmt], frames: &[Frame<'_>]) -> bool {
+        self.list_escapes(rest, h)
+            || frames
+                .iter()
+                .any(|f| f.loop_body.is_some_and(|b| self.list_escapes(b, h)) || self.list_escapes(f.rest, h))
+    }
+
+    fn list_escapes(&self, list: &[HirStmt], h: usize) -> bool {
+        list.iter().enumerate().any(|(at, stmt)| {
+            let carries = |v: &HirExpr| mentions(v, h) && !(self.no_buffer)(v.ty);
+            let stored = match stmt {
+                HirStmt::Return(Some(v)) => carries(v),
+                HirStmt::Expr(v) => at + 1 == list.len() && carries(v),
+                HirStmt::Let { value: Some(v), .. } => !is_local(v, h) && carries(v),
+                HirStmt::Assign { target, value } => {
+                    !(is_local(value, h) && matches!(target.kind, HirExprKind::Local(_))) && carries(value)
+                }
+                _ => false,
+            };
+            stored
+                || stmt_direct_exprs(stmt).into_iter().any(|e| self.arg_carries(e, h))
+                || child_stmt_lists(stmt).into_iter().any(|l| self.list_escapes(l, h))
+        })
+    }
+
+    /// A call or method-call argument inside `e` carries `h`'s buffers.
+    fn arg_carries(&self, e: &HirExpr, h: usize) -> bool {
+        let args = match &e.kind {
+            HirExprKind::Call { args, .. } | HirExprKind::MethodCall { args, .. } => args.as_slice(),
+            _ => &[],
+        };
+        if args.iter().any(|a| mentions(a, h) && !(self.no_buffer)(a.ty)) {
+            return true;
+        }
+        let mut children = Vec::new();
+        expr_children(e, &mut children);
+        children.into_iter().any(|c| self.arg_carries(c, h))
     }
 
     fn stmt_hits(&self, stmt: &HirStmt, r: usize, probe: Probe<'_>) -> bool {
