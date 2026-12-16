@@ -1,0 +1,251 @@
+#!/bin/sh
+# Unit controls verifying fail-closed behavior and valid pass paths for
+# guards repaired under guard_wiring_optout_false_exemptions_2026-08-06.
+set -eu
+
+ROOT_DIR="$(CDPATH= cd -- "$(dirname "$0")/../../.." && pwd)"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/guard-optout-fail-closed.XXXXXX")"
+trap 'rm -rf "$TMP_DIR"' EXIT INT TERM
+
+. "$ROOT_DIR/scripts/lib/host.shs"
+
+checked=0
+failed=0
+
+pass_case() {
+    checked=$((checked + 1))
+    echo "PASS_CASE: $1"
+}
+
+fail_case() {
+    checked=$((checked + 1))
+    failed=$((failed + 1))
+    echo "FAIL_CASE: $1 ($2)" >&2
+}
+
+assert_rc_and_pattern() {
+    desc="$1"
+    want_rc="$2"
+    pattern="$3"
+    shift 3
+    out_file="$TMP_DIR/case_${checked}.out"
+    if "$@" >"$out_file" 2>&1; then
+        rc=0
+    else
+        rc=$?
+    fi
+    if [ "$rc" -ne "$want_rc" ]; then
+        fail_case "$desc" "expected rc=$want_rc, got rc=$rc"
+        cat "$out_file" >&2 || true
+        return
+    fi
+    if [ -n "$pattern" ] && ! grep -Fq "$pattern" "$out_file"; then
+        fail_case "$desc" "missing pattern '$pattern'"
+        cat "$out_file" >&2 || true
+        return
+    fi
+    pass_case "$desc"
+}
+
+make_wrapper_bin() {
+    dir="$1"
+    shift
+    mkdir -p "$dir"
+    for tool in "$@"; do
+        tool_path="$(command -v "$tool" 2>/dev/null || true)"
+        case "$tool_path" in
+            /*)
+                printf '#!/bin/sh\nexec "%s" "$@"\n' "$tool_path" >"$dir/$tool"
+                chmod +x "$dir/$tool"
+                ;;
+        esac
+    done
+}
+
+# 1. qemu-frozen-source-admission.shs: bare execution exits 2; --self-test passes.
+assert_rc_and_pattern \
+    "qemu_admission_bare_refuses" 2 "ERROR — nothing was checked" \
+    sh "$ROOT_DIR/scripts/check/lib/qemu-frozen-source-admission.shs"
+
+assert_rc_and_pattern \
+    "qemu_admission_selftest_passes" 0 "PASS — 7 qemu-frozen-source-admission control(s) checked" \
+    sh "$ROOT_DIR/scripts/check/lib/qemu-frozen-source-admission.shs" --self-test
+
+# 2. check-simple-web-browser-conformance-contract.shs: hermetic green/empty/no-sha256 controls.
+browser_repo="$TMP_DIR/browser_repo"
+mkdir -p "$browser_repo/scripts/check" "$browser_repo/scripts/lib" \
+    "$browser_repo/test/fixtures/browser/conformance" "$browser_repo/spec"
+cp "$ROOT_DIR/scripts/check/check-simple-web-browser-conformance-contract.shs" "$browser_repo/scripts/check/"
+cp "$ROOT_DIR/scripts/lib/host.shs" "$browser_repo/scripts/lib/"
+printf '<html>fixture</html>\n' >"$browser_repo/test/fixtures/browser/conformance/case.html"
+case_sha="$(host_sha256_file "$browser_repo/test/fixtures/browser/conformance/case.html")"
+pin_rev="0123456789abcdef0123456789abcdef01234567"
+cat >"$browser_repo/test/fixtures/browser/conformance/unsupported_ledger.env" <<'EOF'
+schema=simple-web-browser-conformance-unsupported-v1
+status=blocked
+entry_count=5
+EOF
+cat >"$browser_repo/test/fixtures/browser/conformance/receipt_schema.env" <<'EOF'
+schema=simple-web-browser-conformance-receipt-schema-v1
+status=contract-only
+EOF
+{
+    printf 'id=wpt-001\n'
+    printf 'url=https://example.invalid/case.html\n'
+    printf 'rev=%s\n' "$pin_rev"
+    printf 'path=test/fixtures/browser/conformance/case.html\n'
+    printf 'sha=%s\n' "$case_sha"
+} >"$browser_repo/spec/conformance_spec.spl"
+
+cat >"$browser_repo/test/fixtures/browser/conformance/pinned_manifest.env" <<EOF
+schema=simple-web-browser-conformance-manifest-v1
+status=not-run
+claimed_case_count=1
+wpt_revision=$pin_rev
+test262_revision=$pin_rev
+case_001_id=wpt-001
+case_001_status=red-not-run
+case_001_suite=wpt
+case_001_upstream_url=https://example.invalid/case.html
+case_001_upstream_revision=$pin_rev
+case_001_retrieved_utc=2026-12-16
+case_001_retained_source_path=test/fixtures/browser/conformance/case.html
+case_001_retained_source_sha256=$case_sha
+case_001_evidence_spec_path=spec/conformance_spec.spl
+case_001_execution_status=not-run
+EOF
+
+cat >"$browser_repo/empty_manifest.env" <<EOF
+schema=simple-web-browser-conformance-manifest-v1
+status=not-run
+claimed_case_count=0
+wpt_revision=$pin_rev
+test262_revision=$pin_rev
+EOF
+
+assert_rc_and_pattern \
+    "browser_conformance_valid_manifest_passes" 0 "PASS — 1 pinned case(s) checked, 0 executed" \
+    sh "$browser_repo/scripts/check/check-simple-web-browser-conformance-contract.shs"
+
+assert_rc_and_pattern \
+    "browser_conformance_empty_manifest_refuses" 2 "ERROR — nothing was checked" \
+    env SIMPLE_WEB_CONFORMANCE_CONTRACT_TEST_MODE=1 \
+    SIMPLE_WEB_CONFORMANCE_TEST_MANIFEST="$browser_repo/empty_manifest.env" \
+    sh "$browser_repo/scripts/check/check-simple-web-browser-conformance-contract.shs"
+
+no_hash_bin="$TMP_DIR/no_hash_bin"
+make_wrapper_bin "$no_hash_bin" sh sed grep cut tr awk cat cp rm mkdir dirname basename uname env
+assert_rc_and_pattern \
+    "browser_conformance_missing_sha256_refuses" 2 "ERROR — nothing was checked (sha256-tool-unavailable)" \
+    env PATH="$no_hash_bin" \
+    /bin/sh "$browser_repo/scripts/check/check-simple-web-browser-conformance-contract.shs"
+
+# 3. check-qt-gui-size-baseline.shs: missing Qt tooling must exit 2, never 0.
+qt_bin="$TMP_DIR/no_qt_bin"
+make_wrapper_bin "$qt_bin" sh awk sed grep tr wc cut cat cp rm mkdir dirname basename date env find size ldd
+assert_rc_and_pattern \
+    "qt_size_baseline_unavailable_refuses" 2 "ERROR — nothing was checked" \
+    env PATH="$qt_bin" BUILD_DIR="$TMP_DIR/qt_build" REPORT_PATH="$TMP_DIR/qt_report.md" \
+    SIMPLE_WEB_REPORT="$TMP_DIR/missing_web_report.md" \
+    /bin/sh "$ROOT_DIR/scripts/check/check-qt-gui-size-baseline.shs"
+
+# 4. check-runtime-https-provider.shs: unset SIMPLE_RUNTIME_WM_PATH exits 2 (or 1 when REQUIRED=1).
+assert_rc_and_pattern \
+    "runtime_https_provider_unset_refuses" 2 "ERROR — nothing was checked" \
+    env -u SIMPLE_RUNTIME_WM_PATH -u SIMPLE_RUNTIME_HTTPS_REQUIRED \
+    sh "$ROOT_DIR/scripts/check/check-runtime-https-provider.shs"
+
+assert_rc_and_pattern \
+    "runtime_https_provider_required_fails" 1 "STATUS: FAIL" \
+    env -u SIMPLE_RUNTIME_WM_PATH SIMPLE_RUNTIME_HTTPS_REQUIRED=1 \
+    sh "$ROOT_DIR/scripts/check/check-runtime-https-provider.shs"
+
+# 5. check-scilib-accelerator-gates.shs: default no-GPU/no-PyTorch exits 2; required CUDA passes with fake nvidia-smi.
+scilib_bin_none="$TMP_DIR/scilib_none_bin"
+mkdir -p "$scilib_bin_none"
+cat >"$scilib_bin_none/python3" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+chmod +x "$scilib_bin_none/python3"
+assert_rc_and_pattern \
+    "scilib_bare_no_gpu_refuses" 2 "ERROR — nothing was checked" \
+    env -u SCILIB_REQUIRE_CUDA -u SCILIB_REQUIRE_PYTORCH_CUDA -u SCILIB_REQUIRE_NVCC -u SCILIB_REQUIRE_BENCH \
+    PATH="$scilib_bin_none:/usr/bin:/bin" \
+    sh "$ROOT_DIR/scripts/check/check-scilib-accelerator-gates.shs"
+
+scilib_bin_cuda="$TMP_DIR/scilib_cuda_bin"
+mkdir -p "$scilib_bin_cuda"
+cat >"$scilib_bin_cuda/nvidia-smi" <<'EOF'
+#!/bin/sh
+echo "Fake GPU, 550.00"
+EOF
+cat >"$scilib_bin_cuda/python3" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+chmod +x "$scilib_bin_cuda/nvidia-smi" "$scilib_bin_cuda/python3"
+assert_rc_and_pattern \
+    "scilib_cuda_gate_passes_when_present" 0 "PASS —" \
+    env PATH="$scilib_bin_cuda:/usr/bin:/bin" SCILIB_REQUIRE_CUDA=1 \
+    sh "$ROOT_DIR/scripts/check/check-scilib-accelerator-gates.shs"
+
+# 6. check-tauri-ios-mobile-{mdi,renderer}-evidence.shs: non-Darwin exits 2 instead of 0.
+fake_simple="$TMP_DIR/fake_simple"
+cat >"$fake_simple" <<'EOF'
+#!/bin/sh
+echo "Simple 1.0"
+EOF
+chmod +x "$fake_simple"
+if [ "$(uname -s)" != "Darwin" ]; then
+    assert_rc_and_pattern \
+        "tauri_ios_mdi_non_darwin_refuses" 2 "ERROR — nothing was checked" \
+        env BUILD_DIR="$TMP_DIR/tauri_mdi" SIMPLE_BIN="$fake_simple" \
+        sh "$ROOT_DIR/scripts/check/check-tauri-ios-mobile-mdi-evidence.shs"
+
+    assert_rc_and_pattern \
+        "tauri_ios_renderer_non_darwin_refuses" 2 "ERROR — nothing was checked" \
+        env BUILD_DIR="$TMP_DIR/tauri_renderer" SIMPLE_BIN="$fake_simple" \
+        sh "$ROOT_DIR/scripts/check/check-tauri-ios-mobile-renderer-evidence.shs"
+fi
+
+# 7. check-nvme-firmware-remaining-gates.shs: empty board dir fails closed; --self-test runs when full checkout present.
+mkdir -p "$TMP_DIR/empty_nvme_board"
+assert_rc_and_pattern \
+    "nvme_board_evidence_empty_refuses" 1 "STATUS: FAIL" \
+    sh "$ROOT_DIR/scripts/check/check-nvme-firmware-remaining-gates.shs" --board-evidence "$TMP_DIR/empty_nvme_board"
+
+if [ -f "$ROOT_DIR/test/03_system/app/nvme_firmware/nvme_firmware_simulation_spec.spl" ]; then
+    assert_rc_and_pattern \
+        "nvme_firmware_selftest_passes" 0 "PASS — 6 board-campaign rejection control(s) checked" \
+        sh "$ROOT_DIR/scripts/check/check-nvme-firmware-remaining-gates.shs" --self-test
+fi
+
+# 8. check-native-{capturing-lambda-values,concat-string-array-forward}.shs: non-silent refusal.
+assert_rc_and_pattern \
+    "native_capturing_lambda_missing_bin_refuses" 2 "ERROR — nothing was checked" \
+    env SIMPLE_BINARY="$TMP_DIR/missing_simple" \
+    sh "$ROOT_DIR/scripts/check/check-native-capturing-lambda-values.shs"
+
+assert_rc_and_pattern \
+    "native_concat_string_missing_bin_refuses" 2 "ERROR — nothing was checked" \
+    env SIMPLE_BINARY="$TMP_DIR/missing_simple" \
+    sh "$ROOT_DIR/scripts/check/check-native-concat-string-array-forward.shs"
+
+# 9. check-web-wm-modern-shell-evidence.shs: missing/unrenderable preview exits 2 instead of 0.
+assert_rc_and_pattern \
+    "web_wm_modern_shell_unavailable_refuses" 2 "ERROR — nothing was checked" \
+    env BUILD_DIR="$TMP_DIR/web_wm" EVIDENCE_ENV="$TMP_DIR/web_wm/ev.env" \
+    REPORT_PATH="$TMP_DIR/web_wm/report.md" HTML_PATH="$TMP_DIR/web_wm/preview.html" \
+    SIMPLE_CMD="$fake_simple" ELECTRON_BIN="$TMP_DIR/missing_electron" \
+    sh "$ROOT_DIR/scripts/check/check-web-wm-modern-shell-evidence.shs"
+
+if [ "$checked" -lt 12 ]; then
+    echo "ERROR — nothing was checked (expected >= 11 cases, ran $checked)" >&2
+    exit 2
+fi
+if [ "$failed" -ne 0 ]; then
+    echo "FAIL — $failed of $checked guard opt-out fail-closed control(s) failed" >&2
+    exit 1
+fi
+echo "PASS — $checked guard opt-out fail-closed control(s) checked"

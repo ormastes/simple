@@ -26,8 +26,21 @@ SDN file format (trusted_signers.sdn):
 """
 
 use std.fs.{read_file, write_file, is_file, file_exists}
-use std.io.{timestamp_year, timestamp_month, timestamp_day, timestamp_hour, timestamp_minute, timestamp_second}
+use std.nogc_sync_mut.io.time_ops.{timestamp_year, timestamp_month, timestamp_day, timestamp_hour, timestamp_minute, timestamp_second}
 use std.io_runtime.{time_now_unix_micros}
+
+fn _filter_out_signer(signers: [TrustedSigner], fingerprint: text) -> [TrustedSigner]:
+    var new_list: [TrustedSigner] = []
+    for signer in signers:
+        if signer.fingerprint != fingerprint:
+            new_list.push(signer)
+    new_list
+
+fn _contains_signer(signers: [TrustedSigner], fingerprint: text) -> bool:
+    for signer in signers:
+        if signer.fingerprint == fingerprint:
+            return true
+    false
 
 # --- Data Types ---
 
@@ -133,7 +146,8 @@ pub class TrustStore:
                 )
                 return Ok(())
 
-        self.trusted_signers.push(TrustedSigner(
+        var updated_signers = self.trusted_signers
+        updated_signers.push(TrustedSigner(
             fingerprint: fingerprint,
             name: name,
             trust_level: trust_level,
@@ -141,6 +155,7 @@ pub class TrustStore:
             expires_at: compute_expiry(expiry_days),
             added_by: "user"
         ))
+        self.trusted_signers = updated_signers
         Ok(())
 
     me remove_trusted(fingerprint: text) -> Result<(), text>:
@@ -148,31 +163,33 @@ pub class TrustStore:
 
         Returns: Ok if the signer was found and removed, Err otherwise.
         """
-        var new_list: [TrustedSigner] = []
-        var found = false
-        for signer in self.trusted_signers:
-            if signer.fingerprint == fingerprint:
-                found = true
-            else:
-                new_list.push(signer)
-        self.trusted_signers = new_list
+        val trimmed = fingerprint.trim()
+        if trimmed == "":
+            return Err("signer fingerprint cannot be empty")
+        val found = _contains_signer(self.trusted_signers, trimmed)
+        self.trusted_signers = _filter_out_signer(self.trusted_signers, trimmed)
         if found:
             return Ok(())
-        Err("trusted signer not found: {fingerprint}")
+        Err("trusted signer not found: {trimmed}")
 
     me revoke(fingerprint: text) -> Result<(), text>:
         """Revoke a signer. Removes from trusted list and adds to revocation list.
 
-        Returns: Ok if newly revoked, Err if the fingerprint was already revoked.
+        Returns: Ok if newly revoked, Err if empty or already revoked.
         """
+        val trimmed = fingerprint.trim()
+        if trimmed == "":
+            return Err("signer fingerprint cannot be empty")
         # Remove from trusted
-        val _ = self.remove_trusted(fingerprint)
+        self.trusted_signers = _filter_out_signer(self.trusted_signers, trimmed)
 
         # Add to revocation list if not already there
         for existing in self.revocation_list:
-            if existing == fingerprint:
-                return Err("signer already revoked: {fingerprint}")
-        self.revocation_list.push(fingerprint)
+            if existing == trimmed:
+                return Err("signer already revoked: {trimmed}")
+        var updated_revocations = self.revocation_list
+        updated_revocations.push(trimmed)
+        self.revocation_list = updated_revocations
         Ok(())
 
     fn get_trust_level(fingerprint: text) -> TrustLevel:
