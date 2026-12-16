@@ -188,91 +188,106 @@ fn _windows_redirected_capture_digests(stdout_path: text, stderr_path: text, bud
     val (stderr_digest, _unused) = _windows_redirected_digest_retry(stderr_path, left)
     (stdout_digest, stderr_digest)
 
-fn windows_redirected_wait(token: i64, timeout_ms: i64) -> i64:
-    val slot = windows_redirected_token_slot(token, _windows_redirected_states.len())
-    if slot < 0 or _windows_redirected_states[slot].closed: return -1
-    val started = time_now_unix_micros()
-    while true:
-        var state = _windows_redirected_states[slot]
-        # The capture limit bounds what the parent READS (head+tail); exceeding
-        # it must not kill the child, or a failing producer's real exit status
-        # and final diagnostics are lost (reported as exit -1, empty output).
-        # Only a runaway writer past the disk ceiling is cancelled.
-        val disk_ceiling = windows_redirected_disk_ceiling(state.capture_limit)
-        if file_size(state.stdout_path) > disk_ceiling or file_size(state.stderr_path) > disk_ceiling:
+# One observation of the owned child behind `slot`: Some(code) once the wait
+# is terminal (collected, failed, or lost), None while the child still runs.
+# Shared by the bounded wait loop and the non-blocking exit probe so both
+# apply the same capture-ceiling, cancel, collect and cleanup rules.
+fn _windows_redirected_observe_once_v1(slot: i64) -> Option<i64>:
+    var state = _windows_redirected_states[slot]
+    # The capture limit bounds what the parent READS (head+tail); exceeding
+    # it must not kill the child, or a failing producer's real exit status
+    # and final diagnostics are lost (reported as exit -1, empty output).
+    # Only a runaway writer past the disk ceiling is cancelled.
+    val disk_ceiling = windows_redirected_disk_ceiling(state.capture_limit)
+    if file_size(state.stdout_path) > disk_ceiling or file_size(state.stderr_path) > disk_ceiling:
+        state.failed = true
+        state.failure_reason = WINDOWS_REDIRECTED_CEILING_PREFIX + " ({disk_ceiling} bytes)"
+        _windows_redirected_states[slot] = state
+        val cancelled = windows_process_cancel_v1(state.lease)
+    match windows_process_poll_v1(state.lease):
+        case Err(reason):
             state.failed = true
-            state.failure_reason = WINDOWS_REDIRECTED_CEILING_PREFIX + " ({disk_ceiling} bytes)"
+            state.failure_reason = reason
+            if windows_process_collected_proof_v1(state.lease):
+                val cleaned = _windows_redirected_cleanup(state.stdout_path)
+                state.closed = true
+                state.stdout_path = ""
+                state.stderr_path = ""
+                state.capture_limit = 0
+                _windows_redirected_states[slot] = state
+                return Some(-1)
             _windows_redirected_states[slot] = state
             val cancelled = windows_process_cancel_v1(state.lease)
-        match windows_process_poll_v1(state.lease):
-            case Err(reason):
-                state.failed = true
-                state.failure_reason = reason
-                if windows_process_collected_proof_v1(state.lease):
-                    val cleaned = _windows_redirected_cleanup(state.stdout_path)
-                    state.closed = true
-                    state.stdout_path = ""
-                    state.stderr_path = ""
-                    state.capture_limit = 0
-                    _windows_redirected_states[slot] = state
-                    return -1
-                _windows_redirected_states[slot] = state
-                val cancelled = windows_process_cancel_v1(state.lease)
-                return -2
-            case Ok(receipt):
-                if receipt.terminal:
-                    match windows_process_collect_v1(state.lease):
-                        case Err(reason):
-                            state.failed = true
-                            state.failure_reason = reason
-                            if windows_process_collected_proof_v1(state.lease):
-                                val cleaned = _windows_redirected_cleanup(state.stdout_path)
-                                state.closed = true
-                                state.stdout_path = ""
-                                state.stderr_path = ""
-                                state.capture_limit = 0
-                                _windows_redirected_states[slot] = state
-                                return -1
-                            _windows_redirected_states[slot] = state
-                            val cancelled = windows_process_cancel_v1(state.lease)
-                            return -2
-                        case Ok(collected):
-                            # Captured before cleanup may overwrite the reason (N5-P1-1).
-                            val ceiling_hit = state.failure_reason.starts_with(WINDOWS_REDIRECTED_CEILING_PREFIX)
-                            var cleanup_ok = true
-                            # Hash the closed capture handles' files before the test
-                            # collector deletes them. Retain exact owner identity,
-                            # never the facade's opaque token as a PID.
-                            val (stdout_digest, stderr_digest) = _windows_redirected_capture_digests(
-                                state.stdout_path, state.stderr_path, 40)
-                            if stdout_digest.len() == 64 and stderr_digest.len() == 64:
-                                state.completion = Some(ProcessCompletionV1(
-                                    pid: collected.pid, process_generation: collected.process_generation,
-                                    exit_code: collected.exit_code, signal_number: 0,
-                                    tree_reaped: collected.leader_reaped and collected.tree_empty,
-                                    timed_out: collected.timed_out, cancelled: collected.cancelled,
-                                    stdout_digest: stdout_digest, stderr_digest: stderr_digest,
-                                    transport_execution_digest: state.transport_digest))
-                            else:
-                                if state.failure_reason == "":
-                                    state.failure_reason = "capture file digest unavailable after retries"
-                            if not _windows_redirected_cleanup(state.stdout_path):
-                                cleanup_ok = false
-                                state.failed = true
-                                state.failure_reason = "private child scope cleanup failed; admission blocked until scope is reclaimed"
-                            if collected.timed_out: state.failure_reason = "owned child deadline exceeded"
-                            elif collected.cancelled and state.failure_reason == "": state.failure_reason = "owned child cancelled"
+            return Some(-2)
+        case Ok(receipt):
+            if receipt.terminal:
+                match windows_process_collect_v1(state.lease):
+                    case Err(reason):
+                        state.failed = true
+                        state.failure_reason = reason
+                        if windows_process_collected_proof_v1(state.lease):
+                            val cleaned = _windows_redirected_cleanup(state.stdout_path)
                             state.closed = true
                             state.stdout_path = ""
                             state.stderr_path = ""
                             state.capture_limit = 0
                             _windows_redirected_states[slot] = state
-                            return windows_redirected_terminal_code(collected.timed_out, ceiling_hit,
-                                cleanup_ok, state.failed, collected.cancelled, collected.exit_code)
-                            return collected.exit_code
+                            return Some(-1)
+                        _windows_redirected_states[slot] = state
+                        val cancelled = windows_process_cancel_v1(state.lease)
+                        return Some(-2)
+                    case Ok(collected):
+                        # Captured before cleanup may overwrite the reason (N5-P1-1).
+                        val ceiling_hit = state.failure_reason.starts_with(WINDOWS_REDIRECTED_CEILING_PREFIX)
+                        var cleanup_ok = true
+                        # Hash the closed capture handles' files before the test
+                        # collector deletes them. Retain exact owner identity,
+                        # never the facade's opaque token as a PID.
+                        val (stdout_digest, stderr_digest) = _windows_redirected_capture_digests(
+                            state.stdout_path, state.stderr_path, 40)
+                        if stdout_digest.len() == 64 and stderr_digest.len() == 64:
+                            state.completion = Some(ProcessCompletionV1(
+                                pid: collected.pid, process_generation: collected.process_generation,
+                                exit_code: collected.exit_code, signal_number: 0,
+                                tree_reaped: collected.leader_reaped and collected.tree_empty,
+                                timed_out: collected.timed_out, cancelled: collected.cancelled,
+                                stdout_digest: stdout_digest, stderr_digest: stderr_digest,
+                                transport_execution_digest: state.transport_digest))
+                        else:
+                            if state.failure_reason == "":
+                                state.failure_reason = "capture file digest unavailable after retries"
+                        if not _windows_redirected_cleanup(state.stdout_path):
+                            cleanup_ok = false
+                            state.failed = true
+                            state.failure_reason = "private child scope cleanup failed; admission blocked until scope is reclaimed"
+                        if collected.timed_out: state.failure_reason = "owned child deadline exceeded"
+                        elif collected.cancelled and state.failure_reason == "": state.failure_reason = "owned child cancelled"
+                        state.closed = true
+                        state.stdout_path = ""
+                        state.stderr_path = ""
+                        state.capture_limit = 0
+                        _windows_redirected_states[slot] = state
+                        return Some(windows_redirected_terminal_code(collected.timed_out, ceiling_hit,
+                            cleanup_ok, state.failed, collected.cancelled, collected.exit_code))
+    None
+
+fn windows_redirected_wait(token: i64, timeout_ms: i64) -> i64:
+    val slot = windows_redirected_token_slot(token, _windows_redirected_states.len())
+    if slot < 0 or _windows_redirected_states[slot].closed: return -1
+    val started = time_now_unix_micros()
+    while true:
+        if val code = _windows_redirected_observe_once_v1(slot): return code
         if timeout_ms > 0 and (time_now_unix_micros() - started) / 1000 >= timeout_ms: return -2
         # Each poll observes one retained JobObject; no filesystem tree scan.
         thread_sleep(1)
+
+# Non-blocking probe: one observation, no sleep. -2 while the child runs.
+# `wait(token, 1)` costs a full Windows timer quantum (~16 ms measured), so a
+# per-child 1 ms wait round over N live children cost N x 16 ms.
+fn windows_redirected_poll_exit(token: i64) -> i64:
+    val slot = windows_redirected_token_slot(token, _windows_redirected_states.len())
+    if slot < 0 or _windows_redirected_states[slot].closed: return -1
+    _windows_redirected_observe_once_v1(slot) ?? -2
 
 fn windows_redirected_is_running(token: i64) -> bool:
     val slot = windows_redirected_token_slot(token, _windows_redirected_states.len())
@@ -323,6 +338,9 @@ fn windows_redirected_wait(token: i64, timeout_ms: i64) -> i64:
     -1
 fn windows_redirected_is_running(token: i64) -> bool:
     false
+
+fn windows_redirected_poll_exit(token: i64) -> i64:
+    -1
 fn windows_redirected_failure_reason(token: i64) -> text:
     "Windows redirected owner unavailable on this platform"
 fn windows_redirected_completion(token: i64) -> Result<ProcessCompletionV1, text>:
@@ -377,7 +395,7 @@ fn windows_redirected_spawn(cmd: text, args: [text], stdout_path: text,
     windows_redirected_spawn_with_memory(cmd, args, stdout_path, stderr_path,
         timeout_ms, capture_limit, 0)
 
-export WINDOWS_REDIRECTED_TOKEN_BASE, windows_redirected_spawn, windows_redirected_wait
+export WINDOWS_REDIRECTED_TOKEN_BASE, windows_redirected_spawn, windows_redirected_wait, windows_redirected_poll_exit
 export windows_redirected_is_running, windows_redirected_kill, windows_redirected_token_slot
 export windows_redirected_failure_reason, windows_redirected_disk_ceiling
 export windows_redirected_admission_count
