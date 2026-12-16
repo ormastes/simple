@@ -73,19 +73,22 @@ linux-riscv64 (same x86_64 runner type) peaks at 11.9 GiB and survives.
   swap use.
 - That the loss is inside block 40, and so in `h144` to `h146` (see point 1).
 - Why rung 1 of run 49216841557 survived `h145` when six other jobs did not.
-- Which child the three December 10 to 11 losses (blocks 46 to 48) died in.
+- Which child the three December 10 to 11 losses (blocks 45 to 47) died in.
 
 ## Change (guard and diagnosability, not a cause fix)
 
 `.github/workflows/phase-ladder-rung.yml`, Linux watchdog in "Climb one phase":
 
 - kills the build tree when swap in use exceeds `LADDER_SWAP_CEILING_KB`
-  (default 16 GiB; healthy lanes peaked at 3.9 GiB), or when memory pressure
-  `full avg60` reaches `LADDER_MEM_PSI_FULL60_CEILING` (default 50). The kill
+  (default 16 GiB; healthy lanes peaked at 3.9 GiB). The kill
   is the existing one: SIGTERM to the deadline supervisor, which stops its
   children with SIGTERM and then SIGKILL (`stop_children`);
 - adds `mem_full_avg10`, `mem_full_avg60` and the current `unit=` to every
   `[mem]` line, and the unit and top processes to `LADDER-MEM-KILL`;
+- emits one log-only `::warning` when memory pressure `full avg60` reaches
+  `LADDER_MEM_PSI_FULL60_CEILING` (default 50). It does not kill: the value
+  was never measured, and a kill would cost a surviving lane (linux-aarch64)
+  its cache save. Promote it to a kill trigger once a rung records it;
 - emits a `::notice` annotation each time swap use doubles (1, 2, 4 ... GiB)
   and a `::warning` on a kill. Annotations do not travel in the 2 MiB log
   blocks; whether they survive a lost runner is not verified.
@@ -98,7 +101,7 @@ Limits of the two triggers:
 - No log shows more than 3.9 GiB of swap in use, and the survivor passed
   `h145` at 2.1 GiB. If the runner is lost at that depth, the 16 GiB ceiling
   never fires; it only bounds a runaway.
-- Memory pressure was never logged, so the avg60 ceiling of 50 is not
+- Memory pressure was never logged, so the log-only avg60 ceiling of 50 is not
   calibrated against it. The nearest recorded signal is `io_full_avg10`: its
   maximum over the healthy runs is 28.2 (survivor, one sample, during `h145`),
   14.9 (linux-aarch64) and 25.4 (linux-riscv64), each a 10 s average.

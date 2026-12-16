@@ -486,16 +486,24 @@ jobs:
                 # samples before the loss are not in the job log. Annotations take
                 # another route: note each doubling of swap use (1, 2, 4 ... GiB).
                 if [ "$swap_used" -ge "$note_kb" ]; then
+                  echo
                   echo "::notice title=phase-ladder memory pressure::swap_used_kb=$swap_used (>= $note_kb) unit=$unit avail_kb=$avail build_rss_kb=$rss build_swap_kb=$swp mem_full_avg10=$memp10 mem_full_avg60=$memp60 top=[$top]"
                   while [ "$swap_used" -ge "$note_kb" ]; do note_kb=$((note_kb * 2)); done
                 fi
                 why=""
                 [ "$head" -lt "$floor_kb" ] && why="MemAvailable+SwapFree=${head} kB < floor ${floor_kb} kB"
                 [ "$swap_used" -gt "$swap_ceiling_kb" ] && why="${why:+$why; }swap used=${swap_used} kB > ceiling ${swap_ceiling_kb} kB"
-                [ "$psi60" -ge "$psi_full60_ceiling" ] && why="${why:+$why; }memory pressure full avg60=${memp60} >= ceiling ${psi_full60_ceiling}"
+                # ponytail: PSI is log-only until a rung records a calibrated full avg60 (never logged before);
+                # a kill here would turn a surviving deadline exit into cache_save_safe=false. Promote to a kill trigger once measured.
+                if [ "$psi60" -ge "$psi_full60_ceiling" ] && [ -z "${psi_noted:-}" ]; then
+                  psi_noted=1
+                  echo
+                  echo "::warning title=phase-ladder memory pressure::memory pressure full avg60=${memp60} >= ${psi_full60_ceiling} (log-only) unit=$unit swap_used_kb=$swap_used"
+                fi
                 [ "${root_free:-0}" -lt "$disk_floor_kb" ] && why="${why:+$why; }root fs free=${root_free} kB < floor ${disk_floor_kb} kB"
                 if [ -n "$why" ]; then
                   echo "LADDER-MEM-KILL: $why; unit=$unit top=[$top]; stopping build tree $bpid" | tee -a "$mem_log" build/ladder/evidence/mem-kill.txt
+                  echo
                   echo "::warning title=LADDER-MEM-KILL::$why; unit=$unit build_rss_kb=$rss build_swap_kb=$swp top=[$top]"
                   df -h >> build/ladder/evidence/mem-kill.txt
                   du -xsh build/ladder/* "$HOME"/.cache 2>/dev/null >> build/ladder/evidence/mem-kill.txt
@@ -521,7 +529,7 @@ jobs:
               echo 'cache_save_safe=false' >> "$GITHUB_OUTPUT"
             fi
             if [ -f build/ladder/evidence/mem-kill.txt ]; then
-              echo "phase-ladder: build killed by memory floor (see evidence/mem-kill.txt)"
+              echo "phase-ladder: build killed by memory guard (see evidence/mem-kill.txt)"
               [ "$rc" -ne 0 ] || rc=1
             fi
             ;;
