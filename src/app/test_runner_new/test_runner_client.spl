@@ -11,7 +11,7 @@ use app.test_runner_new.timeout_budget.{client_default_timeout_secs, resolve_tim
 use app.test_runner_new.daemon_backlog.{daemon_backlog_bypass, count_pending_requests, daemon_platform_bypass, daemon_await_response, DAEMON_WAIT_RESPONSE, DAEMON_WAIT_WITHDRAWN, DAEMON_WAIT_DAEMON_DIED, daemon_died_verdict_line, daemon_claim_marker_path, direct_poll_backoff_ms}
 use app.test_runner_new.no_examples_gate.{no_examples_is_silent_green, no_examples_exit_code}
 use app.test_runner_new.client_death_watch.{client_death_watch_publish, client_death_watch_unpublish}
-use app.test_runner.nogc_async_mut.test_runner_args.{parse_test_args, test_args_validation_error, resolve_parallel_execution_options}
+use app.test_runner.nogc_async_mut.test_runner_args.{parse_test_args, test_args_validation_error, resolve_parallel_execution_options, resolve_session_daemon_options}
 use app.test_runner.nogc_async_mut.test_runner_files.{partition_serial_test_files}
 use app.test_runner.nogc_async_mut.test_runner_async.{create_temp_files, cleanup_temp_files, get_cpu_count}
 use std.nogc_sync_mut.sosix.test_process.{sosix_test_owned_capture}
@@ -920,7 +920,9 @@ fn main() -> i64:
         val timeout_ms = light_request_timeout_ms_from_seconds(run.timeout_secs)
         val long_timeout_bypass = run.timeout_secs * 1000 > timeout_ms
         val daemon_host = host_os()
+        val effective_client_options = resolve_session_daemon_options(client_options, daemon_host)
         val daemon_host_bypass = daemon_platform_bypass(daemon_host)
+        val daemon_flag_bypass = not effective_client_options.session_daemon
         # Short-circuit non-Linux platforms (Windows/macOS) before touching
         # coverage/GPU/env-gate probes or `.build/test_daemon_light`.
         val binary_override_bypass = has_binary_override()
@@ -929,14 +931,14 @@ fn main() -> i64:
         var env_gate_names = ""
         var env_gate_bypass = false
         var compiler_bypass = client_options.compiler != ""
-        if not daemon_host_bypass:
+        if not daemon_host_bypass and not daemon_flag_bypass:
             val cov_env = env_get("SIMPLE_COVERAGE") ?? ""
             cov_bypass = cov_env != "" and cov_env != "0"
             val require_gpu_env = env_get("SIMPLE_REQUIRE_GPU") ?? ""
             require_gpu_bypass = require_gpu_env != "" and require_gpu_env != "0"
             env_gate_names = _test_env_gate_names()
             env_gate_bypass = env_gate_names != ""
-        val static_bypass = daemon_host_bypass or cov_bypass or binary_override_bypass or long_timeout_bypass or require_gpu_bypass or env_gate_bypass or compiler_bypass
+        val static_bypass = daemon_host_bypass or daemon_flag_bypass or cov_bypass or binary_override_bypass or long_timeout_bypass or require_gpu_bypass or env_gate_bypass or compiler_bypass
         # See doc/08_tracking/bug/test_daemon_freezes_env_binary_override_dead_2026-08-02.md,
         # light_test_daemon_serializes_concurrent_test_invocations_2026-08-21.md, and
         # test_invocation_fixed_setup_cost_caps_every_sweep_2026-08-17.md.
@@ -981,6 +983,8 @@ fn main() -> i64:
                 print "test-daemon: light daemon requires Linux /proc; running directly on {daemon_host}"
                 if binary_override_bypass:
                     print "binary-override: {binary_override_names()} set; bypassing test daemon so the override reaches the spec"
+            elif daemon_flag_bypass:
+                print "test-daemon: --no-session-daemon set; bypassing test daemon"
             elif compiler_bypass:
                 print "compiler-select: --compiler={client_options.compiler}; bypassing test daemon so the selected compiler executes the spec"
             elif cov_bypass:

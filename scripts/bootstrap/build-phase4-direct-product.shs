@@ -61,6 +61,7 @@ authority_mode=admitted original_source_snapshot= original_source_snapshot_sha=
 hello_receipt= hello_receipt_sha=
 runtime_authority= runtime_snapshot= runtime_snapshot_sha=
 tool_authority= tool_authority_sha= timeout_seconds= output_root=
+runtime_bundle_arg= runtime_owner_policy_arg= require_pure_runtime_provider=0
 for arg in "$@"; do
   case "$arg" in
     --executor=*) executor=${arg#*=} ;;
@@ -96,6 +97,9 @@ for arg in "$@"; do
     --tool-authority-sha256=*) tool_authority_sha=${arg#*=} ;;
     --timeout-seconds=*) timeout_seconds=${arg#*=} ;;
     --output-root=*) output_root=${arg#*=} ;;
+    --runtime-bundle=*) runtime_bundle_arg=${arg#*=} ;;
+    --runtime-owner-policy=*) runtime_owner_policy_arg=${arg#*=} ;;
+    --require-pure-runtime-provider) require_pure_runtime_provider=1 ;;
     *) die "unknown option: $arg" ;;
   esac
 done
@@ -136,6 +140,29 @@ regular "$authority_program" && [ -x "$authority_program" ] && regular "$authori
 if [ "$authority_mode" = provisional ]; then
   regular "$original_source_snapshot" && regular "$hello_receipt" || die 'provisional source/Hello receipt unavailable'
 fi
+runtime_bundle=${runtime_bundle_arg:-${PHASE4_RUNTIME_BUNDLE:-core-c-bootstrap}}
+case "$runtime_bundle" in
+  core-c-bootstrap|dynamic-runtime|simple-core) ;;
+  *) die "ERROR — unsupported runtime bundle: $runtime_bundle" ;;
+esac
+runtime_owner_policy_explicit=0
+if [ -n "$runtime_owner_policy_arg" ]; then
+  runtime_owner_policy=$runtime_owner_policy_arg
+  runtime_owner_policy_explicit=1
+elif [ "${PHASE4_RUNTIME_OWNER_POLICY+set}" = set ]; then
+  [ -n "$PHASE4_RUNTIME_OWNER_POLICY" ] || die 'ERROR — PHASE4_RUNTIME_OWNER_POLICY must not be empty'
+  runtime_owner_policy=$PHASE4_RUNTIME_OWNER_POLICY
+  runtime_owner_policy_explicit=1
+else
+  runtime_owner_policy="$source_root/config/policy/runtime_owner_policy_v1.sdn"
+fi
+if ! absolute "$runtime_owner_policy"; then
+  case "/$runtime_owner_policy/" in
+    */./*|*/../*|*//*) die "unsafe runtime owner policy path: $runtime_owner_policy" ;;
+  esac
+  runtime_owner_policy="$source_root/$runtime_owner_policy"
+fi
+reject_symlink_components "$runtime_owner_policy"
 case "$backend" in llvm|cranelift) ;; *) die "unsupported backend: $backend" ;; esac
 phase4_profile=${PHASE4_PROFILE:-prod}
 phase4_xray=${PHASE4_XRAY:-0}
@@ -287,6 +314,159 @@ verify_source_snapshot() {
 }
 verify_source_snapshot
 
+runtime_owner_policy_status=absent
+runtime_owner_policy_sha=none
+runtime_owner_policy_receipt_path=none
+runtime_owner_policy_default_owner=unknown
+pure_simple_owners=none
+c_policy_owners=none
+pure_runtime_provider_qualified=false
+
+inspect_runtime_owner_policy() {
+  if [ ! -e "$runtime_owner_policy" ] && [ ! -L "$runtime_owner_policy" ]; then
+    if [ "$require_pure_runtime_provider" -eq 1 ] || [ "$runtime_owner_policy_explicit" -eq 1 ]; then
+      die "ERROR — runtime owner policy missing: $runtime_owner_policy"
+    fi
+    runtime_owner_policy_status=absent
+    runtime_owner_policy_sha=none
+    runtime_owner_policy_receipt_path=none
+    runtime_owner_policy_default_owner=unknown
+    pure_simple_owners=none
+    c_policy_owners=none
+    pure_runtime_provider_qualified=false
+    return 0
+  fi
+  regular "$runtime_owner_policy" || die "ERROR — runtime owner policy must be a regular file: $runtime_owner_policy"
+  runtime_owner_policy_sha=$(hash_file "$runtime_owner_policy") || die "ERROR — runtime owner policy digest unavailable"
+  runtime_owner_policy_receipt_path=$runtime_owner_policy
+  parsed_policy=$(
+    tr -d '\r' < "$runtime_owner_policy" | awk '
+      function trim(s) {
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", s)
+        return s
+      }
+      function unquote(s) {
+        s = trim(s)
+        if (length(s) >= 2 && substr(s, 1, 1) == "\"" && substr(s, length(s), 1) == "\"") {
+          s = substr(s, 2, length(s) - 2)
+        }
+        return s
+      }
+      function split_csv(line, out,    n, i, len, ch, inq, cur) {
+        n = 0; cur = ""; inq = 0; len = length(line)
+        for (i = 1; i <= len; i++) {
+          ch = substr(line, i, 1)
+          if (inq) {
+            if (ch == "\"") { inq = 0 }
+            cur = cur ch
+          } else if (ch == "\"") {
+            inq = 1
+            cur = cur ch
+          } else if (ch == ",") {
+            out[++n] = trim(cur)
+            cur = ""
+          } else {
+            cur = cur ch
+          }
+        }
+        if (inq) return -1
+        out[++n] = trim(cur)
+        return n
+      }
+      BEGIN {
+        saw_schema = 0; schema_val = ""; saw_families = 0; in_families = 0
+        default_owner = "unknown"; family_count = 0
+        pure_list = ""; c_list = ""; bad = 0
+      }
+      /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+      {
+        raw = $0
+        if (in_families) {
+          if (raw !~ /^[[:space:]]+/) { bad = 1; exit 1 }
+          nf = split_csv(raw, f)
+          if (nf != 7) { bad = 1; exit 1 }
+          fam = unquote(f[1])
+          own = unquote(f[2])
+          if (fam !~ /^[A-Za-z0-9_.-]+$/ || (fam in seen_fam)) { bad = 1; exit 1 }
+          seen_fam[fam] = 1
+          family_count++
+          if (own == "simple" || own == "pure_simple" || own == "pure-simple") {
+            pure_list = (pure_list == "" ? fam : pure_list "," fam)
+          } else if (own == "c") {
+            c_list = (c_list == "" ? fam : c_list "," fam)
+          } else {
+            bad = 1; exit 1
+          }
+          next
+        }
+        if (raw ~ /^[[:space:]]*families[[:space:]]*\|/) {
+          hdr = raw
+          sub(/^[[:space:]]*families[[:space:]]*\|/, "", hdr)
+          if (hdr !~ /\|[[:space:]]*$/) { bad = 1; exit 1 }
+          sub(/\|[[:space:]]*$/, "", hdr)
+          nh = split_csv(hdr, h)
+          if (nh != 7 || h[1] != "family_id" || h[2] != "owner" || h[3] != "abi_gen" || h[4] != "provider_archive" || h[5] != "receipt_sha256" || h[6] != "ceded_symbols" || h[7] != "ownership_group") {
+            bad = 1; exit 1
+          }
+          saw_families = 1
+          in_families = 1
+          next
+        }
+        if (raw ~ /^[[:space:]]*[A-Za-z0-9_]+:[[:space:]]*/) {
+          colon = index(raw, ":")
+          k = trim(substr(raw, 1, colon - 1))
+          v = unquote(substr(raw, colon + 1))
+          if (k == "schema") {
+            saw_schema = 1
+            schema_val = v
+          } else if (k == "abi_gen") {
+            if (v == "") { bad = 1; exit 1 }
+          } else if (k == "default_owner") {
+            if (v != "c" && v != "simple" && v != "pure_simple" && v != "pure-simple") {
+              bad = 1; exit 1
+            }
+            default_owner = v
+          } else {
+            bad = 1; exit 1
+          }
+          next
+        }
+        bad = 1; exit 1
+      }
+      END {
+        if (bad || !saw_schema || schema_val != "simple-runtime-owner-policy/v1" || !saw_families || family_count < 1) {
+          exit 1
+        }
+        if (pure_list == "") pure_list = "none"
+        if (c_list == "") c_list = "none"
+        printf "default_owner=%s\npure_simple_owners=%s\nc_policy_owners=%s\n", default_owner, pure_list, c_list
+      }
+    '
+  ) || die "ERROR — runtime owner policy is malformed or unparseable: $runtime_owner_policy"
+  runtime_owner_policy_status=verified
+  runtime_owner_policy_default_owner=$(printf '%s\n' "$parsed_policy" | awk -F= '$1=="default_owner"{print $2}')
+  pure_simple_owners=$(printf '%s\n' "$parsed_policy" | awk -F= '$1=="pure_simple_owners"{print $2}')
+  c_policy_owners=$(printf '%s\n' "$parsed_policy" | awk -F= '$1=="c_policy_owners"{print $2}')
+  if [ "$runtime_bundle" = "simple-core" ] && [ "$c_policy_owners" = "none" ] && [ "$pure_simple_owners" != "none" ]; then
+    pure_runtime_provider_qualified=true
+  else
+    pure_runtime_provider_qualified=false
+  fi
+}
+
+inspect_runtime_owner_policy
+if [ "$require_pure_runtime_provider" -eq 1 ]; then
+  if [ "$runtime_bundle" != "simple-core" ]; then
+    die "FAIL — --require-pure-runtime-provider rejected runtime_bundle=$runtime_bundle (standalone simple-core required)"
+  fi
+  if [ "$c_policy_owners" != "none" ]; then
+    die "FAIL — --require-pure-runtime-provider rejected c-owned runtime families in $runtime_owner_policy: $c_policy_owners"
+  fi
+  if [ "$pure_simple_owners" = "none" ] || [ "$pure_runtime_provider_qualified" != "true" ]; then
+    die "FAIL — --require-pure-runtime-provider: pure runtime provider not qualified (bundle=$runtime_bundle pure_simple_owners=$pure_simple_owners c_policy_owners=$c_policy_owners)"
+  fi
+fi
+
 (
   cd "$source_root" || exit 2
   export SIMPLE_NO_STUB_FALLBACK=1 SIMPLE_NATIVE_BUILD_RUST=0 \
@@ -301,7 +481,7 @@ verify_source_snapshot
     SIMPLE_MANAGED_PHASE4_SOURCE_ROOT="$source_root" \
     SIMPLE_MANAGED_PHASE4_SOURCE_AUTHORITY_PATH="$source_authority" \
     SIMPLE_MANAGED_PHASE4_SOURCE_AUTHORITY_SHA256="$source_authority_sha" \
-    SIMPLE_NATIVE_RUNTIME_BUNDLE=core-c-bootstrap \
+    SIMPLE_NATIVE_RUNTIME_BUNDLE="$runtime_bundle" \
     SIMPLE_RUNTIME_PATH="$runtime_authority" SIMPLE_PROJECT_ROOT="$source_root" \
     SIMPLE_USER_STORAGE_ROOT="$output_root/storage" \
     SIMPLE_CACHE_PROJECT="$cache_project" \
@@ -331,6 +511,11 @@ verify_source_snapshot
     "SYSTEMROOT=${SYSTEMROOT:-}" "WINDIR=${WINDIR:-}" "COMSPEC=${COMSPEC:-}" "PATHEXT=${PATHEXT:-}"
   [ -z "${SIMPLE_TOOLCHAINS_ROOT:-}" ] || set -- "$@" "SIMPLE_TOOLCHAINS_ROOT=$SIMPLE_TOOLCHAINS_ROOT"
   [ -z "${SIMPLE_HOST_CONFIG:-}" ] || set -- "$@" "SIMPLE_HOST_CONFIG=$SIMPLE_HOST_CONFIG"
+  [ -z "${CC:-}" ] || set -- "$@" "CC=$CC"
+  [ -z "${INCLUDE:-}" ] || set -- "$@" "INCLUDE=$INCLUDE"
+  [ -z "${LIB:-}" ] || set -- "$@" "LIB=$LIB"
+  [ -z "${LIBPATH:-}" ] || set -- "$@" "LIBPATH=$LIBPATH"
+  [ -z "${SIMPLE_BOOTSTRAP_SESSION_HELPER_CACHE:-}" ] || set -- "$@" "SIMPLE_BOOTSTRAP_SESSION_HELPER_CACHE=$SIMPLE_BOOTSTRAP_SESSION_HELPER_CACHE"
   case "${SIMPLE_BOOTSTRAP_SESSION_ID+x}${SIMPLE_BOOTSTRAP_SESSION_EXEC+x}" in
     xx) set -- "$@" "SIMPLE_BOOTSTRAP_SESSION_ID=$SIMPLE_BOOTSTRAP_SESSION_ID" \
       "SIMPLE_BOOTSTRAP_SESSION_EXEC=$SIMPLE_BOOTSTRAP_SESSION_EXEC" ;;
@@ -350,7 +535,7 @@ verify_source_snapshot
     "SIMPLE_MANAGED_PHASE4_SOURCE_ROOT=$source_root" \
     "SIMPLE_MANAGED_PHASE4_SOURCE_AUTHORITY_PATH=$source_authority" \
     "SIMPLE_MANAGED_PHASE4_SOURCE_AUTHORITY_SHA256=$source_authority_sha" \
-    SIMPLE_NATIVE_RUNTIME_BUNDLE=core-c-bootstrap \
+    "SIMPLE_NATIVE_RUNTIME_BUNDLE=$runtime_bundle" \
     "SIMPLE_RUNTIME_PATH=$runtime_authority" "SIMPLE_PROJECT_ROOT=$source_root" \
     "SIMPLE_USER_STORAGE_ROOT=$output_root/storage" "SIMPLE_CACHE_PROJECT=$cache_project" \
     "SIMPLE_BINARY=$program" "SIMPLE_CACHE=$cache" \
@@ -408,6 +593,9 @@ if [ "$authority_mode" = provisional ]; then
   [ "$(hash_file "$hello_receipt")" = "$hello_receipt_sha" ] || die 'Hello receipt changed during direct build'
 fi
 verify_source_snapshot
+if [ "$runtime_owner_policy_status" = verified ]; then
+  [ "$(hash_file "$runtime_owner_policy")" = "$runtime_owner_policy_sha" ] || die 'ERROR — runtime owner policy changed during direct build'
+fi
 regular "$output_root/process-tree-rss.env" || die 'compiler watchdog receipt unavailable'
 receipt_field() { awk -F= -v key="$1" '$1==key { value=substr($0,index($0,"=")+1); count++ } END { if (count != 1) exit 1; print value }' "$output_root/process-tree-rss.env"; }
 watchdog_mode=$(receipt_field rss_cap_mode) || die 'watchdog memory mode receipt invalid'
@@ -456,7 +644,7 @@ perl -I "$repo_root/scripts/bootstrap/lib" -MBootstrapNativeImage=verify_native_
 artifact_sha=$(hash_file "$artifact") || die 'artifact digest unavailable'
 build_args_sha=$(
   {
-    printf '%s\n' 'env SIMPLE_NATIVE_RUNTIME_BUNDLE=core-c-bootstrap' \
+    printf '%s\n' "env SIMPLE_NATIVE_RUNTIME_BUNDLE=$runtime_bundle" \
       native-build --target "$target" --backend "$backend"
     if [ "$phase4_profile" = prod ]; then
       printf '%s\n' --profile=prod --release --strip
@@ -497,6 +685,25 @@ if [ "$phase4_build_mode" = one-binary ]; then
 else
   receipt_output_format=both
 fi
+provider_sdn_receipt="$output_root/runtime-provider-authority$phase4_suffix.sdn"
+umask 077
+{
+  printf '%s\n' 'schema: "simple-phase4-runtime-provider-authority/v1"'
+  printf 'product: "%s"\n' "$product"
+  printf 'backend: "%s"\n' "$backend"
+  printf 'target: "%s"\n' "$target"
+  printf 'runtime_bundle: "%s"\n' "$runtime_bundle"
+  printf 'policy_status: "%s"\n' "$runtime_owner_policy_status"
+  printf 'policy_path: "%s"\n' "$runtime_owner_policy_receipt_path"
+  printf 'policy_sha256: "%s"\n' "$runtime_owner_policy_sha"
+  printf 'policy_default_owner: "%s"\n' "$runtime_owner_policy_default_owner"
+  printf 'pure_simple_owners: "%s"\n' "$pure_simple_owners"
+  printf 'c_policy_owners: "%s"\n' "$c_policy_owners"
+  printf 'pure_runtime_provider_qualified: %s\n' "$pure_runtime_provider_qualified"
+  printf 'require_pure_runtime_provider: %s\n' "$require_pure_runtime_provider"
+} >"$provider_sdn_receipt.tmp.$$" || die 'runtime provider authority SDN write failed'
+mv "$provider_sdn_receipt.tmp.$$" "$provider_sdn_receipt" || die 'runtime provider authority SDN publish failed'
+
 receipt="$output_root/direct-build$phase4_suffix.env"
 umask 077
 {
@@ -520,7 +727,16 @@ umask 077
     "reserve_bytes=$reserve_bytes" "available_memory_bytes=$available_memory_bytes" \
     "estimated_group_disk_bytes=$estimated_group_disk_bytes" \
     "minimum_free_disk_bytes=$minimum_free_disk_bytes" "available_disk_bytes=$available_disk_bytes" \
-    "runtime_bundle=core-c-bootstrap" \
+    "runtime_bundle=$runtime_bundle" \
+    "runtime_owner_policy_status=$runtime_owner_policy_status" \
+    "runtime_owner_policy_path=$runtime_owner_policy_receipt_path" \
+    "runtime_owner_policy_sha256=$runtime_owner_policy_sha" \
+    "runtime_owner_policy_default_owner=$runtime_owner_policy_default_owner" \
+    "pure_simple_owners=$pure_simple_owners" \
+    "c_policy_owners=$c_policy_owners" \
+    "pure_runtime_provider_qualified=$pure_runtime_provider_qualified" \
+    "require_pure_runtime_provider=$require_pure_runtime_provider" \
+    "runtime_provider_authority_sdn=$provider_sdn_receipt" \
     "producer_sha256=$producer_sha" "build_args_sha256=$build_args_sha" \
     "source_authority_sha256=$source_authority_sha" \
     "runtime_snapshot_sha256=$runtime_snapshot_sha" "tool_authority_sha256=$tool_authority_sha" \

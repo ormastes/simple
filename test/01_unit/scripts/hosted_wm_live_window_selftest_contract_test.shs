@@ -1,0 +1,102 @@
+#!/bin/sh
+# Hermetic contract test for scripts/check/check-linux-hosted-wm-live-window-evidence.shs.
+# Verifies:
+#   (a) --self-test passes cleanly on this host (rc=0, empty stderr, required markers);
+#   (b) uncalibrated live mode fails closed (rc != 0) when GLYPH_RGB_SHA256=pending;
+#   (c) missing required source file fails closed (rc=2, incomplete source hashes).
+set -eu
+
+repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+wrapper="$repo_root/scripts/check/check-linux-hosted-wm-live-window-evidence.shs"
+
+fail() {
+    echo "FAIL: $*" >&2
+    exit 1
+}
+
+[ -f "$wrapper" ] || fail "missing wrapper: $wrapper"
+
+tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/hosted-wm-selftest-contract.XXXXXX")
+trap 'rm -rf "$tmp_dir"' EXIT INT TERM
+
+# (a) --self-test PASS (rc=0, clean stderr, required pass markers)
+st_out="$tmp_dir/selftest.out"
+st_err="$tmp_dir/selftest.err"
+st_rc=0
+env -u SIMPLE_BIN BUILD_DIR="$tmp_dir/selftest-build" REPORT_PATH="$tmp_dir/selftest-build/report.md" \
+    sh "$wrapper" --self-test >"$st_out" 2>"$st_err" || st_rc=$?
+[ "$st_rc" -eq 0 ] || fail "--self-test exited $st_rc (expected 0); stderr=$(cat "$st_err")"
+[ ! -s "$st_err" ] || fail "--self-test emitted unexpected stderr: $(cat "$st_err")"
+grep -Fq 'linux_hosted_wm_live_window_self_test_status=pass' "$st_out" ||
+    fail "--self-test missing status=pass"
+grep -Fq 'linux_hosted_wm_live_window_self_test_native_source_manifest=stable' "$st_out" ||
+    fail "--self-test missing native_source_manifest=stable"
+grep -Fq 'linux_hosted_wm_live_window_self_test_glyph_oracle_pending_requires_calibration=calibration-required' "$st_out" ||
+    fail "--self-test missing pending calibration-required marker"
+grep -Fq 'PASS — manifest self-test files=' "$st_out" ||
+    fail "--self-test missing PASS summary line"
+
+# (b) Uncalibrated live mode fails closed (rc != 0) on GLYPH_RGB_SHA256=pending
+grep -Fq 'GLYPH_RGB_SHA256=pending' "$wrapper" ||
+    fail "wrapper no longer pins GLYPH_RGB_SHA256=pending"
+grep -Fq 'emit fail "glyph-oracle-pending-calibration-required-$glyph_sha"' "$wrapper" ||
+    fail "wrapper missing glyph-oracle-pending-calibration-required fail-closed emit"
+
+live_out="$tmp_dir/live.out"
+live_err="$tmp_dir/live.err"
+live_rc=0
+env -u SIMPLE_BIN BUILD_DIR="$tmp_dir/live-build" REPORT_PATH="$tmp_dir/live-build/report.md" \
+    sh "$wrapper" >"$live_out" 2>"$live_err" || live_rc=$?
+[ "$live_rc" -ne 0 ] || fail "uncalibrated live mode exited 0 unexpectedly"
+if grep -Fq 'linux_hosted_wm_live_window_status=pass' "$live_out"; then
+    fail "uncalibrated live mode reported status=pass"
+fi
+grep -Fq 'linux_hosted_wm_live_window_glyph_crop_expected_sha256=pending' "$live_out" ||
+    fail "live mode output missing expected_sha256=pending"
+
+# Exercise the wrapper's live glyph oracle predicates directly on pending pin.
+oracle_probe=$(
+    sed -n '/^glyph_oracle_mode()/,/^}/p; /^glyph_digest_matches()/,/^}/p' "$wrapper"
+    cat <<'PROBE_EOF'
+GLYPH_RGB_SHA256=pending
+GLYPH_CALIBRATION=0
+glyph_sha=0000000000000000000000000000000000000000000000000000000000000000
+glyph_mode="$(glyph_oracle_mode "$GLYPH_RGB_SHA256" "$GLYPH_CALIBRATION")"
+[ "$glyph_mode" = calibration-required ] || exit 11
+if glyph_digest_matches; then
+    exit 12
+fi
+printf 'oracle_mode=%s\n' "$glyph_mode"
+PROBE_EOF
+)
+probe_out=$(sh -eu -c "$oracle_probe") || fail "glyph oracle pending fail-closed probe failed"
+[ "$probe_out" = "oracle_mode=calibration-required" ] ||
+    fail "unexpected glyph oracle probe output: $probe_out"
+
+# (c) Missing required source file fails closed (rc=2, incomplete source hashes)
+missing_repo="$tmp_dir/missing-repo"
+mkdir -p "$missing_repo/scripts/check" "$missing_repo/scripts/lib" \
+    "$missing_repo/src/os/compositor" "$missing_repo/src/lib/common"
+cp "$wrapper" "$missing_repo/scripts/check/check-linux-hosted-wm-live-window-evidence.shs"
+cp "$repo_root/scripts/lib/host.shs" "$missing_repo/scripts/lib/host.shs"
+# Deliberately omit src/os/hosted/hosted_entry.spl so find succeeds but the
+# required ENTRY file is absent from the inventory.
+printf 'compositor\n' >"$missing_repo/src/os/compositor/stub.spl"
+printf 'dependency\n' >"$missing_repo/src/lib/common/dependency.spl"
+git -C "$missing_repo" init -q
+git -C "$missing_repo" config core.autocrlf false
+git -C "$missing_repo" add scripts src
+git -C "$missing_repo" -c user.name=contract-test -c user.email=contract-test@example.invalid \
+    -c commit.gpgsign=false commit -qm initial
+
+miss_out="$tmp_dir/missing.out"
+miss_err="$tmp_dir/missing.err"
+miss_rc=0
+env -u SIMPLE_BIN BUILD_DIR="$tmp_dir/missing-build" REPORT_PATH="$tmp_dir/missing-build/report.md" \
+    sh "$missing_repo/scripts/check/check-linux-hosted-wm-live-window-evidence.shs" --self-test \
+    >"$miss_out" 2>"$miss_err" || miss_rc=$?
+[ "$miss_rc" -eq 2 ] || fail "missing ENTRY source exited $miss_rc (expected 2); stderr=$(cat "$miss_err")"
+grep -Fq 'ERROR — nothing was checked (incomplete source hashes)' "$miss_err" ||
+    fail "missing ENTRY source stderr lacked 'incomplete source hashes': $(cat "$miss_err")"
+
+echo "PASS — hosted_wm_live_window_selftest_contract_test (3/3 checks)"

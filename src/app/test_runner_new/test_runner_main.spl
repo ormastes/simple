@@ -19,7 +19,7 @@ use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
 use std.io_runtime.{get_args, getpid}
 
 use std.nogc_sync_mut.test_runner.test_runner_types.{TestExecutionMode, TestFileResult, TestOptions, TestRunResult, TEST_OUTPUT_CAPTURE_BYTES, classify_test_run_result, test_run_outcome_exit_code, test_empty_selection_is_success, test_file_result_is_unverified, test_file_result_outcome_class}
-use app.test_runner.nogc_sync_mut.test_runner_args.{parse_test_args, test_args_validation_error, resolve_parallel_execution_options, apply_test_host_config_defaults}
+use app.test_runner.nogc_sync_mut.test_runner_args.{parse_test_args, test_args_validation_error, resolve_parallel_execution_options, resolve_session_daemon_options, apply_test_host_config_defaults}
 use app.test_runner.nogc_sync_mut.test_lane_plan.{plan_test_lanes}
 use app.test_runner.nogc_sync_mut.test_kinds_args.{test_kind_requested, test_kind_strip_args, test_kind_validation_error, test_kind_is_external, test_kind_perf_path}
 use app.test_runner.nogc_sync_mut.native_compile_contract.{native_test_library_lanes_error, native_test_library_mode_error, native_test_library_resume_error}
@@ -479,19 +479,21 @@ fn run_tests(options: TestOptions) -> TestRunResult:
     val run_multi_parallel = resolved_options.parallel and par_paths.len() > 1
 
     # Session-daemon mode serializes through a single-worker FIFO; bypass it
-    # for parallel multi-file runs so workers execute concurrently.
+    # for parallel multi-file runs so workers execute concurrently, and
+    # disable implicit daemon/share defaults on hosts without Linux /proc.
     val config = load_test_config()
-    val session_enabled = updated_options.session_daemon or updated_options.session_share
-    val show_session_debug = updated_options.session_debug or config.session_debug
+    val session_options = resolve_session_daemon_options(updated_options, host_os())
+    val session_enabled = session_options.session_daemon or session_options.session_share
+    val show_session_debug = session_options.session_debug or config.session_debug
     if session_enabled and not run_multi_parallel:
-        val daemon_config = _make_daemon_config(updated_options, config)
+        val daemon_config = _make_daemon_config(session_options, config)
         val daemon_ok = test_daemon_ensure_responsive(daemon_config)
-        if daemon_ok or updated_options.native_backend != "":
+        if daemon_ok or session_options.native_backend != "":
             if show_session_debug:
                 print "  [session] Routing {admitted_paths.len()} test(s) through daemon"
-            val daemon_results = run_tests_via_daemon(admitted_paths, updated_options, daemon_config)
+            val daemon_results = run_tests_via_daemon(admitted_paths, session_options, daemon_config)
             for dr in daemon_results:
-                print_result(dr, updated_options.format)
+                print_result(dr, session_options.format)
             return cover_append_failures(reconcile_discovered_vs_executed(admitted_paths, summarize_test_results(daemon_results), false), missing_covers)
         else:
             # Daemon could not start/respond (e.g. stale pidfile, light_daemon
@@ -808,12 +810,13 @@ fn run_tests_parallel_mode(
     # Session-aware routing: if --session-daemon, route session tests through daemon
     # CLI flags OR SDN config can enable session sharing
     val par_config = load_test_config()
-    val par_session_enabled = (options.session_daemon or options.session_share) and not options.parallel
-    val par_session_debug = options.session_debug or par_config.session_debug
+    val par_session_options = resolve_session_daemon_options(options, host_os())
+    val par_session_enabled = (par_session_options.session_daemon or par_session_options.session_share) and not par_session_options.parallel
+    val par_session_debug = par_session_options.session_debug or par_config.session_debug
     var daemon_results: [TestFileResult] = []
     var session_routed: i64 = 0
     if par_session_enabled:
-        val daemon_config = _make_daemon_config(options, par_config)
+        val daemon_config = _make_daemon_config(par_session_options, par_config)
         val daemon_ok = test_daemon_ensure_responsive(daemon_config)
         if daemon_ok:
             val (regular_files, session_files) = separate_session_tests(uncached_files)
@@ -827,7 +830,7 @@ fn run_tests_parallel_mode(
                 if par_session_debug:
                     print "  [session] {schedule_summary(schedule)}"
                     print "  [session] {ordered_session_files.len()} session-capable test(s) routed to daemon"
-                daemon_results = run_tests_via_daemon(ordered_session_files, options, daemon_config)
+                daemon_results = run_tests_via_daemon(ordered_session_files, par_session_options, daemon_config)
                 session_routed = ordered_session_files.len()
             uncached_files = regular_files
         else:
