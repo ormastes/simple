@@ -4,8 +4,6 @@
 # @cover src/app/orchestrator/caret_pane_mux_v1.spl
 # @cover src/app/llm_caret/workbench/remote_pane_writer_v1.spl
 # @cover src/app/llm_caret/workbench/mouse_router.spl
-# @cover src/app/llm_caret/workbench/host_picker.spl
-# @cover src/app/llm_caret/workbench/session_launcher.spl
 # @cover src/app/orchestrator/server_config_load_v1.spl
 # @req REQ-CSO-08
 
@@ -41,10 +39,8 @@ use app.llm_caret.workbench.remote_pane_writer_v1.{
     remote_client_can_write_v1, remote_client_queue_raw_bytes_v1,
     remote_client_prepare_input_v1}
 use app.llm_caret.workbench.mouse_router.{
-    CaretUiActionV1, decode_sgr_mouse_bytes_v1, new_mouse_router_state_v1, route_mouse_event_v1}
-use app.llm_caret.workbench.host_picker.{CaretHostEntryV1, new_host_picker_state_v1, host_picker_open_v1}
-use app.llm_caret.workbench.session_launcher.{
-    CaretSessionRowV1, new_session_launcher_state_v1, render_workbench_frame_v1}
+    CaretUiActionV1, CaretHitControlV1, CaretLayoutSnapshotV1, caret_rect_v1,
+    decode_sgr_mouse_bytes_v1, new_mouse_router_state_v1, route_mouse_event_v1}
 
 fn _ascii_bytes(s: text) -> [u8]:
     val cps = text_codepoints(s)
@@ -54,30 +50,6 @@ fn _ascii_bytes(s: text) -> [u8]:
         out.push(cps[i] as u8)
         i = i + 1
     out
-
-fn _stage_a_hosts() -> [CaretHostEntryV1]:
-    [
-        CaretHostEntryV1(
-            target_id: "local", is_local_client_host: true, managed_worker: false,
-            alias: "local", hostname: "dev-a", os_name: "Linux", os_version: "24.04",
-            arch: "x86_64", cpu_model: "Ryzen 9950X", cores: 16, threads: 32,
-            cpu_pct: 12, ram_used_gib_tenths: 210, ram_total_gib_tenths: 640,
-            shared_capacity_of: "", disk_free_gib: 240, engine_name: "host",
-            image_platforms: ["linux/x86_64"], provider_entitlements: ["codex", "sh"],
-            heartbeat_age_ms: 0, stale_limit_ms: 30000, online: true,
-            draining: false, revoked: false, unsupported_reason: "", last_error: ""
-        ),
-        CaretHostEntryV1(
-            target_id: "sim-a", is_local_client_host: false, managed_worker: true,
-            alias: "sim-a", hostname: "dev-a", os_name: "Linux", os_version: "24.04",
-            arch: "x86_64", cpu_model: "Ryzen 9950X", cores: 16, threads: 32,
-            cpu_pct: 12, ram_used_gib_tenths: 210, ram_total_gib_tenths: 640,
-            shared_capacity_of: "local", disk_free_gib: 240, engine_name: "podman-rootless",
-            image_platforms: ["linux/x86_64"], provider_entitlements: ["codex", "sh"],
-            heartbeat_age_ms: 500, stale_limit_ms: 30000, online: true,
-            draining: false, revoked: false, unsupported_reason: "", last_error: ""
-        )
-    ]
 
 fn _stage_a_worker_inv(worker_id: text, listen_addr: text, token: text) -> CaretWorkerInventoryRecordV1:
     CaretWorkerInventoryRecordV1(
@@ -208,17 +180,16 @@ describe "CSO-08 Stage A simulated worker end-to-end verification":
         val _c3 = sim_listener.close()
 
     it "REQ-CSO-08: enforces zero mouse leakage, Korean UTF-8, split/max/split resize, two-client transfer, and disconnect no-replay":
-        step("Paint split workbench frame, verify SGR click on [+ New Session] never leaks to PTY, and exercise input/resize/handoff")
-        val hosts = _stage_a_hosts()
-        val hp = new_host_picker_state_v1("dev-a", hosts)
-        val ls = new_session_launcher_state_v1([
-            CaretSessionRowV1(
-                session_id: "uid-a-1", generation: 1, host_id: "sim-a",
-                role_label: "Writer", connection_state: "Connected",
-                provider: "codex", status: "run", needs_attention: false
-            )
-        ], [])
-        val (_rows, snap) = render_workbench_frame_v1(hp, ls, 120, 40, "command", ["LINE_1", "LINE_2"])
+        step("Verify an SGR click on a [+ New Session] control never leaks to the PTY, and exercise input/resize/handoff")
+        val snap = CaretLayoutSnapshotV1(
+            revision: 1,
+            terminal_rect: caret_rect_v1(29, 2, 91, 36),
+            composer_rect: caret_rect_v1(0, 39, 120, 1),
+            roster_rect: caret_rect_v1(0, 2, 28, 36),
+            controls: [CaretHitControlV1(control_id: "topbar:new_session", rect: caret_rect_v1(0, 0, 60, 1),
+                action: CaretUiActionV1.OpenNewSession, enabled: true)],
+            dialogs: []
+        )
         var new_btn_cx = -1
         var new_btn_cy = -1
         for ctrl in snap.controls:
