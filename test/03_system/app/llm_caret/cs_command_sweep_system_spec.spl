@@ -1,0 +1,106 @@
+"""
+cs command sweep (line loop and headless control port)
+
+Spawns the real `cs` (`<simple> run <checkout>/src/app/llm_caret/cs_main.spl`,
+as `bin/cs` does) with stub `claude` / `codex` scripts on PATH (no paid CLI):
+
+- line loop (stdin pipe): /pin /unpin /max /min /restore /split /send /tell /all
+  /broadcast /monitor --sdn /inspect --json /key-to /crashed /containers /reap
+  /relaunch /cleanup-old /sub list /capabilities /close and an unknown command.
+- headless server (`--control-port N`) driven by `--ctl`, `--monitor`, `--screen`
+  clients, ended by `--ctl N /quit`.
+
+Teardown (kill the server by the PID this spec started, kill stubs matched on the
+per-run dir, remove the dir) runs before any assertion. cs runs on SIMPLE_BINARY,
+else on the binary running the spec.
+"""
+# @cover src/app/llm_caret/cs_main.spl
+# @cover src/app/llm_caret/cs_dashboard.spl
+# tag: system
+use std.spec
+use std.io_runtime.{env_get, cwd, file_exists, file_read}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+use app.io.mod.{process_run}
+
+fn _bin() -> text:
+    val configured = env_get("SIMPLE_BINARY") ?? ""
+    if configured != "" and file_exists(configured):
+        return configured
+    if val Some(exe) = self_exe_path():
+        return exe
+    ""
+
+fn _slurp(path: text) -> text:
+    if file_exists(path):
+        return file_read(path)
+    ""
+
+describe "cs command sweep":
+    slow_it "line loop and control port commands answer as documented":
+        val bin = _bin()
+        if bin == "":
+            pending("BLOCKED: no Simple runtime: SIMPLE_BINARY unset and self_exe_path unknown")
+            return
+        val root = cwd()
+        if not file_exists(root + "/src/app/llm_caret/cs_main.spl"):
+            pending("BLOCKED: spec must run from the checkout root (cwd " + root + ")")
+            return
+        val (tag_out, _te, _trc) = process_run("/bin/sh", ["-c", "echo $$-$(date +%s)"])
+        val tag = tag_out.trim()
+        val dir = "/tmp/cs_command_sweep_" + tag
+        val port = 40000 + (tag.len() * 37 + tag[tag.len() - 1].to_int().unwrap_or(0)) % 20000
+        val cs = "'" + bin + "' run '" + root + "/src/app/llm_caret/cs_main.spl'"
+        val env = "PATH='" + dir + "/stub':$PATH SIMPLE_RUST_SEED_WARNING=0 SIMPLE_ORCHESTRATOR_RUNTIME_DIR='" + dir + "/orch'"
+        val stubs = "mkdir -p '" + dir + "/stub' && for a in claude codex; do printf '#!/bin/sh\\necho stub-$a-ready\\nwhile read l; do echo \"echo:$l\"; done\\n' > '" + dir + "/stub/'$a; chmod +x '" + dir + "/stub/'$a; done"
+        val lines = "/launch claude\\n/launch codex\\n/pin 2\\n/unpin 2\\n/max\\n/min\\n/restore\\n/split\\n/send 1 hello\\n/tell 2 yo\\n/all hi\\n/broadcast hey\\n/monitor --sdn 1\\n/inspect --json\\n/key-to 1 enter\\n/crashed\\n/containers\\n/reap\\n/relaunch 1\\n/cleanup-old\\n/sub list\\n/capabilities\\n/bogus\\n/close 2\\n/quit\\n"
+        val loop = stubs + " && printf '" + lines + "' | " + env + " timeout 300 " + cs + " cmdsweep > '" + dir + "/loop.out' 2>&1"
+        val (_lo, _le, loop_rc) = process_run("/bin/sh", ["-c", loop])
+        val server = stubs + " && ( " + env + " timeout 300 " + cs + " cmdsweepctl --control-port " + port.to_text() + " > '" + dir + "/server.out' 2>&1 & echo $! > '" + dir + "/server.pid' )"
+        val _s = process_run("/bin/sh", ["-c", server])
+        val ready = process_run("/bin/sh", ["-c", "i=0; while [ $i -lt 120 ]; do grep -q 'control server ready' '" + dir + "/server.out' 2>/dev/null && exit 0; i=$((i+1)); sleep 1; done; exit 1"])
+        var step = 0
+        val cl = ["--ctl P /launch claude", "--ctl P /launch codex", "--ctl P /all hi", "--monitor P --sdn a1", "--monitor P --json", "--screen P a1", "--ctl P /bogus", "--ctl P /quit"]
+        if ready.2 == 0:
+            for c in cl:
+                step = step + 1
+                val argv = c.replace("P", port.to_text())
+                val _r = process_run("/bin/sh", ["-c", env + " timeout 120 " + cs + " " + argv + " > '" + dir + "/c" + step.to_text() + ".out' 2>&1"])
+        val loop_out = _slurp(dir + "/loop.out")
+        val c1 = _slurp(dir + "/c1.out")
+        val c3 = _slurp(dir + "/c3.out")
+        val c4 = _slurp(dir + "/c4.out")
+        val c5 = _slurp(dir + "/c5.out")
+        val c6 = _slurp(dir + "/c6.out")
+        val c7 = _slurp(dir + "/c7.out")
+        val c8 = _slurp(dir + "/c8.out")
+        val _k = process_run("/bin/sh", ["-c", "[ -f '" + dir + "/server.pid' ] && kill $(cat '" + dir + "/server.pid') 2>/dev/null; pgrep -f '" + dir + "/stub/' | xargs -r kill; true"])
+        dir_remove_all(dir)
+
+        expect(loop_rc).to_equal(0)
+        expect(loop_out.contains("pinned a2")).to_equal(true)
+        expect(loop_out.contains("unpinned a2")).to_equal(true)
+        expect(loop_out.contains("pane mode maximized")).to_equal(true)
+        expect(loop_out.contains("pane mode minimized")).to_equal(true)
+        expect(loop_out.contains("pane mode split")).to_equal(true)
+        expect(loop_out.contains("sent to a2")).to_equal(true)
+        expect(loop_out.contains("broadcast sent to 2/2 agents")).to_equal(true)
+        expect(loop_out.contains("agent_count: 1")).to_equal(true)
+        expect(loop_out.contains("\"agents\":[{\"agent_id\":\"a1\"")).to_equal(true)
+        expect(loop_out.contains("pressed enter in pane")).to_equal(true)
+        expect(loop_out.contains("(no crashed containers)")).to_equal(true)
+        expect(loop_out.contains("no containers owned by session cmdsweep")).to_equal(true)
+        expect(loop_out.contains("cannot relaunch a1")).to_equal(true)
+        expect(loop_out.contains("eligible clean attempts: 0")).to_equal(true)
+        expect(loop_out.contains("(no subscriptions configured)")).to_equal(true)
+        expect(loop_out.contains("Remote / fleet")).to_equal(true)
+        expect(loop_out.contains("unknown command /bogus")).to_equal(true)
+        expect(loop_out.contains("closed a2")).to_equal(true)
+        expect(ready.2).to_equal(0)
+        expect(c1.contains("launched a1")).to_equal(true)
+        expect(c3.contains("broadcast sent to 2/2 agents")).to_equal(true)
+        expect(c4.contains("\"a1\", \"claude\"")).to_equal(true)
+        expect(c5.contains("\"agent_id\":\"a1\"")).to_equal(true)
+        expect(c6.contains("echo:hi")).to_equal(true)
+        expect(c7.contains("unknown command /bogus")).to_equal(true)
+        expect(c8.contains("quit")).to_equal(true)
