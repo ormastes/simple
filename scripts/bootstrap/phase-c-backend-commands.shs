@@ -330,8 +330,30 @@ bootstrap_phase_c_run_tool_build() {
   if bootstrap_phase_c_small_host_single_unit_active "$pcb_threads"; then
     pcb_small_host_single=1
   fi
+  # Default route is file -> obj (one process per file, per-file worker pool)
+  # on EVERY host and thread count. The two-pass HIR/MIR phased route
+  # (SIMPLE_FILE_WORKERS=0 + MIR sharding) is debug-only: it needs
+  # SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1. Before 2026-12-16 a one-thread row
+  # (Windows tree-RSS plan pinned to one worker) silently selected it and
+  # ran ~4456 modules through one HIR worker (~9.6 h on Phase 2).
   pcb_file_workers_default=1
-  [ "$pcb_threads" -ne 1 ] || pcb_file_workers_default=0
+  if [ "${SIMPLE_FILE_WORKERS:-}" = 0 ] && [ "${SIMPLE_ALLOW_PHASED_DEBUG_BUILD:-0}" != 1 ]; then
+    echo "phase C $pcb_task: SIMPLE_FILE_WORKERS=0 selects the phased HIR/MIR route, which is debug-only; set SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 to diagnose a phased-only bug (no compiler launched)" >&2
+    bootstrap_phase_c_policy_refused=1
+    matrix_task_passed=0
+    return 2
+  fi
+  if [ "$pcb_threads" -eq 1 ] && [ -z "${SIMPLE_FILE_WORKERS:-}" ] &&
+     [ "$pcb_single_requested" != 1 ] && [ "$pcb_small_host_single" != 1 ]; then
+    if [ "${SIMPLE_ALLOW_PHASED_DEBUG_BUILD:-0}" = 1 ]; then
+      pcb_file_workers_default=0
+    else
+      echo "phase C $pcb_task: one build thread cannot run the file -> obj per-file pool (needs >= 2 workers). Leave BOOTSTRAP_VERIFY_BUILD_THREADS unset or >= 2 so the tree-RSS plan can fit 2 file workers (free memory if it cannot), or set SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 for the debug-only phased HIR/MIR route (no compiler launched)" >&2
+      bootstrap_phase_c_policy_refused=1
+      matrix_task_passed=0
+      return 2
+    fi
+  fi
   [ "$pcb_single_requested" != 1 ] || pcb_file_workers_default=1
   [ "$pcb_small_host_single" != 1 ] || pcb_file_workers_default=1
   SIMPLE_FILE_WORKERS=${SIMPLE_FILE_WORKERS:-$pcb_file_workers_default}
@@ -347,8 +369,11 @@ bootstrap_phase_c_run_tool_build() {
   # the managed verification environment. Explicit caller values still win.
   pcb_ms_was_set=${SIMPLE_MIR_SHARDING+x}
   pcb_ms_previous=${SIMPLE_MIR_SHARDING-}
-  SIMPLE_MIR_SHARDING=${SIMPLE_MIR_SHARDING:-1}
-  export SIMPLE_MIR_SHARDING
+  # Phased-route pin only: the file -> obj route gets no MIR sharding default.
+  if [ "$SIMPLE_FILE_WORKERS" = 0 ]; then
+    SIMPLE_MIR_SHARDING=${SIMPLE_MIR_SHARDING:-1}
+  fi
+  [ -z "${SIMPLE_MIR_SHARDING+x}" ] || export SIMPLE_MIR_SHARDING
   pcb_mr_was_set=${SIMPLE_MIR_RETRACT_PROVIDER_TYPES+x}
   pcb_mr_previous=${SIMPLE_MIR_RETRACT_PROVIDER_TYPES-}
   SIMPLE_MIR_RETRACT_PROVIDER_TYPES=${SIMPLE_MIR_RETRACT_PROVIDER_TYPES:-1}
