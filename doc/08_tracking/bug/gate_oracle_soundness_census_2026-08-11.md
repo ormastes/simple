@@ -531,3 +531,25 @@ Still OPEN: 63 verdict-format scripts and the Tier-3 items above.
   - `scripts/check/check-allocation-registry-churn.shs` (`selftest: 3 fixtures`, live: `PASS — 2 registry-churn probe(s) checked (native + memory providers; table-byte boundedness holds)`, rc 0)
   - `scripts/check/check-rt-pool-characterization.shs` (`selftest: 4 fixtures` incl. `0 checks` rejection, live: `PASS — 2 lane(s) checked (sanitize=none)`, rc 0)
 - Fresh `config/check/must_check_gates.sdn` `scripts/check/*` verdict census: `77` of `321` unique scripts still lack `(PASS|FAIL|ERROR) —` verdicts. Row stays `open`.
+
+## Update 2026-12-16 (Wave 4 Lane M — `release/1.0.0`, `IMPL_SHA=e9d2b2558454`)
+
+- **Hardened 10 scripts** (2 Tier-3 census items + 8 `config/check/must_check_gates.sdn` wired scripts) with em-dash `PASS — <N> ...` (`exit 0`), `FAIL — ...` (`exit 1`), and `ERROR — nothing was checked: ...` (`exit 2`) verdicts, direct exit-status checking (eliminating pipeline/grep error swallowing and `|| :` laundering), and artifact/stdout assertions:
+  - Tier-3 census items (2):
+    - `scripts/check/check-jit-array-oob-nil-sentinel.shs` — fail-closed `ERROR —` (`exit 2`) on missing binary/fixture/timeout or `124`/`126`/`127` exec failure, direct exit-1 + bounds-error + output-row assertions, em-dash `PASS — 2 engine mode(s) checked` summary.
+    - `scripts/check/check-process-parent-death.shs` — fail-closed `ERROR —` (`exit 2`) off Linux or on missing runtime/entry, non-empty + ELF `.symtab` defined-`FUNC` check on native probe binary, direct `/proc/$pid/cmdline` read without pipe, em-dash `PASS —` / `FAIL —` / `ERROR —` verdicts.
+  - `config/check/must_check_gates.sdn` wired scripts (8):
+    - `scripts/check/check-clang-policy-native-dependency.shs` — prerequisite checks (`cmake`, `ninja`, `SimpleClangPolicy.cmake` -> `exit 2`), removed `ninja ... | grep` pipe swallowing, em-dash verdicts across 4 invariance checks.
+    - `scripts/check/check-core-c-thread-packing-hook.shs` — prerequisite checks (`cc`, `nm`, headers/sources -> `exit 2`), non-empty binary & `nm` symbol-output assertions (rejecting empty `nm` output), em-dash verdicts.
+    - `scripts/check/check-windows-msvc-prefix-selection.shs` — missing/unreadable owner script -> `ERROR —` (`exit 2`), em-dash verdicts across 7 prefix cases.
+    - `scripts/check/check-windows-llvm-prefix-diagnostic.shs` — missing detector/`sort` -> `ERROR —` (`exit 2`), explicit per-case `FAIL —` diagnostics, em-dash verdicts across 4 diagnostic cases.
+    - `scripts/check/check-rust-llvm23-binding.shs` — deterministic `ERROR —` (`exit 2`) on unset `LLVM_SYS_231_PREFIX` / missing `llvm-config` / `LLVM-C.lib` / `LLVM-C.dll` / `cargo`, `FAIL —` (`exit 1`) on version mismatch or `cargo check` failure, em-dash verdicts.
+    - `scripts/check/check-windows-directx-d3d11-lifecycle.shs` — `ERROR —` (`exit 2`) on non-Windows / unset `DIRECTX_CLANG_CL` / version mismatch (no `uname`/`--version` pipe or `|| :` laundering), `FAIL —` (`exit 1`) on empty/failed harness compile or execution, em-dash verdicts.
+    - `scripts/check/check-simpleos-x86-kernel-elf-fixture.shs` — `ERROR —` (`exit 2`) on missing gate/`time`/`clang`/`ld.lld`, non-empty `.o`/`.elf` checks, gate stdout `PASS`/diagnostic verification instead of exit-code-only `>/dev/null`, em-dash verdicts.
+    - `scripts/check/check-native-imported-bool-return.shs` — non-empty executable candidate & retained LLVM IR checks, lib sourcing anchored to script root, em-dash `PASS — 2 native imported-bool check(s) passed` verdict.
+- **Verification:**
+  - Added hermetic unit suite `test/01_unit/scripts/gate_oracle_verdicts_wave_test.shs`: **53/53 cases PASS** covering clean `PASS` (`rc=0`), sabotage `FAIL` (`rc=1`), and missing/unreadable input `ERROR` (`rc=2`) across all 10 scripts without host `simple.exe`.
+  - **Red/green mutation test:** (1) weakened `[ "$rc" -ne 1 ]` in `check-jit-array-oob-nil-sentinel.shs` -> caught by `g1-fail-rc0-with-msg` (`rc=1`); (2) weakened `grep -q 'PASS'` in `check-simpleos-x86-kernel-elf-fixture.shs` -> caught by `g9-fail-silent-gate` (`rc=1`); restored cleanly -> **53/53 PASS**.
+- **Re-measured backlog:**
+  - `config/check/must_check_gates.sdn` unique `scripts/check/*.shs` missing `(PASS|FAIL|ERROR) —`: reduced from **58/315** to **50/315**.
+  - Tier-3 census backlog: ~27 items remain. Status stays **`open`**.
