@@ -50,11 +50,12 @@ my %opt = ( 'max-phys-footprint-kib' => ($ENV{SIMPLE_BOOTSTRAP_PROCESS_TREE_PHYS
             'timeout-seconds' => 0, 'term-grace-seconds' => 1, 'session-mode' => 'new',
             'rss-cap-mode' => ($ENV{SIMPLE_BOOTSTRAP_RSS_CAP_MODE} // 'enforce'),
             'budget-scope' => 'compiler', 'scope-group' => 0,
-            'observation-failure-mode' => 'enforce' );
+            'observation-failure-mode' => 'enforce',
+            'observation-budget-strikes' => ($ENV{SIMPLE_PROCESS_TREE_OBSERVATION_BUDGET_STRIKES} // 1) );
 my %explicit;
 while (@ARGV && $ARGV[0] ne '--') {
     my $arg = shift @ARGV;
-    $arg =~ /^--(max-phys-footprint-kib|max-rss-kib|interval-ms|timeout-seconds|term-grace-seconds|receipt|session-mode|rss-cap-mode|budget-scope|aggregate-workers|compiler-jobs|compiler-ceiling-kib|cap-source|cap-bound|scope-group|observation-failure-mode|independent-cgroup)=(.+)$/
+    $arg =~ /^--(max-phys-footprint-kib|max-rss-kib|interval-ms|timeout-seconds|term-grace-seconds|receipt|session-mode|rss-cap-mode|budget-scope|aggregate-workers|compiler-jobs|compiler-ceiling-kib|cap-source|cap-bound|scope-group|observation-failure-mode|observation-budget-strikes|independent-cgroup)=(.+)$/
         or die "rss-guard: invalid option\n";
     my ($key, $value) = ($1, $2);
     $explicit{$key}++ and die "rss-guard: duplicate $key\n";
@@ -72,6 +73,8 @@ $opt{'rss-cap-mode'} =~ /\A(?:enforce|monitor)\z/ or die "rss-guard: invalid RSS
 $opt{'scope-group'} =~ /\A[01]\z/ or die "rss-guard: invalid scope-group\n";
 $opt{'observation-failure-mode'} =~ /\A(?:enforce|diagnostic)\z/
     or die "rss-guard: invalid observation failure mode\n";
+$opt{'observation-budget-strikes'} =~ /\A[1-9][0-9]*\z/ && $opt{'observation-budget-strikes'} <= 10
+    or die "rss-guard: observation budget strikes must be between 1 and 10\n";
 for my $key (qw(max-rss-kib interval-ms timeout-seconds term-grace-seconds)) {
     $opt{$key} =~ /^\d+$/ or die "rss-guard: invalid $key\n";
 }
@@ -354,7 +357,10 @@ sub resolve_observation_budget_ms {
 }
 my $observation_budget_ms = resolve_observation_budget_ms(
     $^O, $ENV{SIMPLE_PROCESS_TREE_OBSERVATION_BUDGET_MS});
+my $observation_budget_strikes = 0 + $opt{'observation-budget-strikes'};
 my ($sample_duration_max_ms, $sample_overruns, $sample_budget_exceeded) = (0, 0, 0);
+my ($consecutive_sample_budget_exceeded, $sample_budget_consecutive_max) = (0, 0);
+my $released = 0;
 my ($observer_path, $observer_fd, $observer_sha, $observer_source_sha, $observer_policy_sha);
 my ($observer_read, $observer_write, $observer_pid);
 my $observer_buffer = '';
@@ -1289,22 +1295,34 @@ sub record_sample_duration {
     my ($duration_ms, $failure, $all) = @_;
     $sample_duration_max_ms = $duration_ms if $duration_ms > $sample_duration_max_ms;
     ++$sample_overruns if $duration_ms > $opt{'interval-ms'};
-    if ($duration_ms > $observation_budget_ms) {
-        ++$sample_budget_exceeded;
-        if ($opt{'observation-failure-mode'} eq 'diagnostic') {
-            $all or die "diagnostic waiver requires a complete process snapshot";
-            verify_independent_cgroup($all);
-            warn "rss-guard: $failure; bounded diagnostic measurement incomplete, workload continues\n"
-                if $sample_budget_exceeded == 1;
-            return;
-        }
-        die "$failure: one sample took ${duration_ms} ms, budget ${observation_budget_ms} ms. "
-            . "The /proc walk was descheduled (a cgroup memory.high reclaim throttle or CPU starvation); "
-            . "raise the cgroup MemoryHigh (Stage 3: SIMPLE_BOOTSTRAP_STAGE3_MEMORY_HIGH_MIB) or SIMPLE_PROCESS_TREE_OBSERVATION_BUDGET_MS (at most 60000)\n"
-            unless $opt{'rss-cap-mode'} eq 'monitor';
+    if ($duration_ms <= $observation_budget_ms) {
+        $consecutive_sample_budget_exceeded = 0;
+        return;
+    }
+    ++$sample_budget_exceeded;
+    ++$consecutive_sample_budget_exceeded;
+    $sample_budget_consecutive_max = $consecutive_sample_budget_exceeded
+        if $consecutive_sample_budget_exceeded > $sample_budget_consecutive_max;
+    if ($opt{'observation-failure-mode'} eq 'diagnostic') {
+        $all or die "diagnostic waiver requires a complete process snapshot";
+        verify_independent_cgroup($all);
+        warn "rss-guard: $failure; bounded diagnostic measurement incomplete, workload continues\n"
+            if $sample_budget_exceeded == 1;
+        return;
+    }
+    if ($opt{'rss-cap-mode'} eq 'monitor') {
         warn "rss-guard: $failure; monitor measurement incomplete, workload continues\n"
             if $sample_budget_exceeded == 1;
+        return;
     }
+    if ($released && $consecutive_sample_budget_exceeded < $observation_budget_strikes) {
+        warn "rss-guard: $failure (strike $consecutive_sample_budget_exceeded/$observation_budget_strikes; ${duration_ms} ms vs ${observation_budget_ms} ms budget)\n";
+        return;
+    }
+    die "$failure: one sample took ${duration_ms} ms, budget ${observation_budget_ms} ms "
+        . "(consecutive $consecutive_sample_budget_exceeded/$observation_budget_strikes). "
+        . "The /proc walk was descheduled (a cgroup memory.high reclaim throttle or CPU starvation); "
+        . "raise the cgroup MemoryHigh (Stage 3: SIMPLE_BOOTSTRAP_STAGE3_MEMORY_HIGH_MIB) or SIMPLE_PROCESS_TREE_OBSERVATION_BUDGET_MS (at most 60000)\n";
 }
 
 sub observation_phase {
@@ -1373,9 +1391,10 @@ sub snapshot_body {
             stop_observer();
             die $failure;
         }
-        ++$samples;
+        ++$samples unless $metadata_only;
         my $duration_ms = (monotonic_time() - $sample_started_at) * 1000;
-        record_sample_duration($duration_ms, "process observation exceeded observation budget");
+        record_sample_duration($duration_ms, "process observation exceeded observation budget")
+            unless $metadata_only;
         return $all;
     }
     if ($observer_backend eq 'linux-proc') {
@@ -1398,7 +1417,7 @@ sub snapshot_body {
         closedir($proc);
         $observation_current{process_count_complete} = 1;
         %all or die "empty /proc listing";
-        return finish_snapshot(\%all);
+        return finish_snapshot(\%all, $metadata_only);
     }
     local $ENV{LC_ALL} = 'C';
     # List form bypasses shell pipelines, so a failing ps cannot be hidden by awk.
@@ -1421,11 +1440,12 @@ sub snapshot_body {
     close($ps) or die "ps failed";
     alarm 0;
     %all or die "empty ps output";
-    return finish_snapshot(\%all);
+    return finish_snapshot(\%all, $metadata_only);
 }
 
 sub finish_snapshot {
-    my ($all) = @_;
+    my ($all, $metadata_only) = @_;
+    return $all if $metadata_only;
     ++$samples;
     observation_phase('membership');
     if ($leader && defined($session_helper) && !$helper_failed &&
@@ -1770,8 +1790,11 @@ sub receipt {
         "cap_source=$opt{'cap-source'}\ncap_bound=$opt{'cap-bound'}\n" .
         "interval_ms=$opt{'interval-ms'}\nsample_gap_max_ms=$sample_gap_max_ms\n" .
         "observation_budget_ms=$observation_budget_ms\n" .
+        "observation_budget_strikes=$observation_budget_strikes\n" .
         "sample_duration_max_ms=$sample_duration_max_ms\nsample_overruns=$sample_overruns\n" .
-        "sample_budget_exceeded=$sample_budget_exceeded\nmeasurement_budget_complete=" .
+        "sample_budget_exceeded=$sample_budget_exceeded\n" .
+        "sample_budget_consecutive_max=$sample_budget_consecutive_max\n" .
+        "measurement_budget_complete=" .
         ($sample_budget_exceeded ? 0 : 1) . "\n" .
         "observation_failure_mode=$opt{'observation-failure-mode'}\n" .
         "independent_cgroup=" . ($opt{'independent-cgroup'} // '') . "\n" .
@@ -1897,7 +1920,7 @@ $SIG{INT} = sub { $interrupted = 130 };
 $SIG{HUP} = sub { $interrupted = 129 };
 $SIG{PIPE} = 'IGNORE';
 my ($status, $code) = ('complete', 0);
-my $released = 0;
+$released = 0;
 while (1) {
     my $sample_started = monotonic_time();
     my $gap = $previous_sample ? ($sample_started - $previous_sample) * 1000 : 0;
