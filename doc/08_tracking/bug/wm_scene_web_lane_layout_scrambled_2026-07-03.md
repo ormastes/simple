@@ -70,3 +70,18 @@ split whatever remains into scene-HTML vs renderer bugs.
   - `test/01_unit/os/compositor/wm_aetheric_web_material_spec.spl`: `1 passed, 0 failed`
   - `test/01_unit/browser_engine/backdrop_filter_blur_chrome159_spec.spl` and `test/01_unit/os/compositor/wm_scene_css_render_perf_spec.spl` timed out at 55s (`rc=124`).
 - `simple_web_html_layout_renderer_compose_support.spl:564` (`cpu-raster-backdrop-sampling-unavailable`) and `simple_web_html_layout_renderer_core.spl:2297` (`native-device-backdrop-path-pending`) remain open alongside the `host_compositor` gate timeout.
+
+## 2026-12-16 Windows seed run (c1-web-layout)
+
+Seed `simple-local-20261205-lazyjit-beta.exe`, interpreter, tip `5b699409231`:
+
+| spec | verdict |
+|---|---|
+| `test/01_unit/browser_engine/backdrop_filter_blur_chrome159_spec.spl` | executed=3 passed=3 |
+| `test/01_unit/lib/gc_async_mut/gpu/browser_engine/simple_web_backdrop_admission_spec.spl` | executed=3 passed=3 |
+| `test/01_unit/os/compositor/wm_scene_css_render_perf_spec.spl` (62 s) | executed=5 passed=3 failed=2 (pinned FNV pixel goldens differ) |
+| `test/01_unit/os/compositor/wm_scene_spec.spl` (42 s) | executed=47 passed=30 failed=17 (adler32/crc32 helper checks + quality metrics) |
+
+The backdrop blur residual is implemented (Chrome 159 spec green); the earlier timeouts were host speed. Still failing and
+unrelated to layout: two perf goldens (drift; re-pinning needs a Chrome oracle) and the checksum helpers in `wm_scene_spec`.
+Status stays **open**.
