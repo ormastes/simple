@@ -732,3 +732,25 @@ The Stage 2 `check` smoke reached HIR and failed with
 `cold-hir-module-source-mismatch`. The slim Stage 2 binary reported that the
 optional test tool was absent for `test --help`. The five release-closure
 receipts above remain outstanding.
+
+## 2026-12-16 Stage 2 native round trip and `--native-build` gate mode
+
+Linux x86-64, release `522f1057152`, Stage 2 bootstrap CLI SHA-256
+`12bc11db493ed6fb9eaeb751da0df9ea994ec810af50982b7389719501e3d3a1`.
+
+`check-env-runtime-abi.shs --binary <candidate>` runs the probe through
+`<candidate> -c`. The bootstrap CLI has only `compile` and `native-build`, so
+that mode exits 1 (`candidate environment probe exited 1`) before any runtime
+code runs. The gate now also accepts `--native-build <candidate>`: it links
+`test/01_unit/compiler/backend/fixtures/env_runtime_abi_roundtrip.spl` with
+`SIMPLE_NO_STUB_FALLBACK=1` and executes the standalone program.
+
+- Stage 2 above: `env_runtime_abi_native_build=pass`, exit 0.
+- Negative controls, each `FAIL` exit 1: a probe printing `=fail`, a probe
+  killed by SIGSEGV (139), a build that exits 0 with no executable, a build
+  error.
+
+This binary holds no `nounwind willreturn` LLVM prelude attributes (tip has
+them since `7c845d21b87`, 2026-12-07), so its source is inferred to predate the
+release tip. `test --help` on it exits 1 (`unknown command 'test'`). The five release-closure receipts above still need a Phase 4 full
+CLI and the tagged asset; this P1 stays OPEN.
