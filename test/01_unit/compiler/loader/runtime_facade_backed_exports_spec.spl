@@ -1,0 +1,127 @@
+# @tag: unit, compiler, loader, hir
+#
+# compiler.loader.runtime used to advertise 151 names as bare `export Name`
+# lines with no backing `export use`. A bare export has no owner in the facade
+# package, so HIR lowering reported each one as an undeclared import
+# (`[hir-reexport-chase-unresolved]`; fatal for module_loader_compat.spl in the
+# release Stage 2 matrix at 5f97421b58a8).
+#
+# The facade now carries only backed routes, and only for names some caller
+# imports through it. Backing all of them instead made a lowering spec exceed
+# its 900 s budget, so the surface stays narrow.
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_exists}
+use compiler.common.module_path_naming.{module_logical_name_from_path}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_definitions.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.common.config.{Logger}
+use compiler.hir.hir_lowering.module_surface.{ModuleSurfacesByName}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.driver_core_types.{SourceFile}
+use test.helpers.module_surface_owner_fixture.{module_surfaces_from_test_modules}
+
+val FACADE_PATH = "src/compiler/99.loader/runtime/__init__.spl"
+val FACADE_NAME = "compiler.loader.runtime.__init__"
+val OWNER_PATH = "src/compiler/99.loader/module_loader_compat.spl"
+val OWNER_NAME = "compiler.loader.module_loader_compat"
+# Stand-in for the 2352-line owner, registered under the owner's real module
+# key: parsing and indexing the real file exceeds the spec budget under the
+# seed interpreter. Same visibility as the real declaration (no `pub`).
+val OWNER_SRC = "fn mangle_name(base: text, type_args: [text]) -> text:\n    base\n"
+val CONSUMER_PATH = "facade_probe/consumer.spl"
+val CONSUMER_NAME = "facade_probe.consumer"
+
+val CONSUMER_SRC = "use compiler.loader.runtime.\{mangle_name\}\n\nfn probe() -> text:\n    mangle_name(\"load_value\", [])\n"
+
+fn bare_export_lines(body: text) -> [text]:
+    var out: [text] = []
+    for raw in body.split("\n"):
+        val line = raw.trim()
+        if line.starts_with("export ") and not line.starts_with("export use "):
+            out.push(line)
+    out
+
+fn facade_export_use_keys(body: text) -> [text]:
+    # Module key of every `export use <key>.{...}` line, in file order.
+    var keys: [text] = []
+    for raw in body.split("\n"):
+        val line = raw.trim()
+        if line.starts_with("export use ") and line.contains(".\{"):
+            val key = line.substring(11).split(".\{")[0].trim()
+            if not keys.contains(key):
+                keys.push(key)
+    keys
+
+fn loader_key_is_registered(key: text) -> bool:
+    # A key is registered when a physical 99.loader file gets exactly that
+    # logical module name. Files under loader/ keep the `compiler.loader.loader.`
+    # spelling only when a same-named root twin exists; the rest register as
+    # `compiler.loader.<file>`, so a hand-written key can name no module at all.
+    val prefix = "compiler.loader."
+    if not key.starts_with(prefix):
+        return false
+    val tail = key.substring(prefix.len())
+    val leaf = tail.split(".")[tail.split(".").len() - 1]
+    for path in ["src/compiler/99.loader/" + tail.replace(".", "/") + ".spl",
+                 "src/compiler/99.loader/loader/" + leaf + ".spl"]:
+        if file_exists(path) and module_logical_name_from_path(path) == key:
+            return true
+    false
+
+fn lower_mangle_name_consumer() -> text:
+    # Diagnostics naming mangle_name for a consumer that imports it through the
+    # real facade, with a module under the owner's key in the closure.
+    val log = Logger(level: 0)
+    val facade_src = file_read(FACADE_PATH)
+    val owner_src = OWNER_SRC
+    val consumer = parse_full_frontend(CONSUMER_SRC, CONSUMER_PATH, CONSUMER_NAME, log)
+    var modules: Dict<text, Module> = {}
+    modules[FACADE_NAME] = parse_full_frontend(facade_src, FACADE_PATH, FACADE_NAME, log)
+    modules[OWNER_NAME] = parse_full_frontend(owner_src, OWNER_PATH, OWNER_NAME, log)
+    modules[CONSUMER_NAME] = consumer
+    var surfaces = ModuleSurfacesByName.empty()
+    match module_surfaces_from_test_modules(modules, [
+            SourceFile(path: FACADE_PATH, content: facade_src, module_name: FACADE_NAME),
+            SourceFile(path: OWNER_PATH, content: owner_src, module_name: OWNER_NAME),
+            SourceFile(path: CONSUMER_PATH, content: CONSUMER_SRC, module_name: CONSUMER_NAME)
+        ]):
+        case Ok(value): surfaces = value
+        case Err(e): return "SURFACE-ERROR: {e}"
+    var lowering = hirlowering_for_module(CONSUMER_NAME, surfaces)
+    lowering.lower_module(consumer)
+    var relevant = ""
+    for m in lowering.diagnostic_messages:
+        if m.contains("mangle_name") or m.contains("SURFACE-ERROR"):
+            relevant = relevant + m + "\n"
+    relevant
+
+describe "curated loader runtime facade exports only backed names":
+    it "has no bare export without a backing export use":
+        val body = file_read(FACADE_PATH)
+        expect(body.len()).to_be_greater_than(0)
+        expect(bare_export_lines(body)).to_equal([])
+
+    it "backs the two names callers import through the facade":
+        val body = file_read(FACADE_PATH)
+        expect(file_read(OWNER_PATH)).to_contain("\nfn mangle_name(base: text, type_args: [TypeInfo]) -> text:")
+        expect(body).to_contain("export use compiler.loader.module_loader_compat.\{moduleloader_execute_smf}")
+        expect(body).to_contain("export use compiler.loader.module_loader_compat.\{mangle_name}")
+
+    it "names a registered 99.loader module in every export use":
+        val keys = facade_export_use_keys(file_read(FACADE_PATH))
+        expect(keys.len()).to_be_greater_than(8)
+        var unregistered: [text] = []
+        for key in keys:
+            if not loader_key_is_registered(key):
+                unregistered.push(key)
+        expect(unregistered).to_equal([])
+
+    it "rejects the loader.module_loader key spelling and accepts the registered one":
+        expect(loader_key_is_registered("compiler.loader.loader.module_loader")).to_equal(false)
+        expect(loader_key_is_registered("compiler.loader.module_loader")).to_equal(true)
+        expect(loader_key_is_registered("compiler.loader.loader.jit_instantiator")).to_equal(true)
+
+    it "resolves mangle_name through the facade when a consumer is lowered":
+        expect(lower_mangle_name_consumer()).to_equal("")
