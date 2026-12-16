@@ -40,6 +40,7 @@
 #define OP_CLOSE    9
 #define OP_FSYNC    10
 #define OP_TIMEOUT  11
+#define OP_CHILD_EXIT 12  /* EVFILT_PROC NOTE_EXIT; result = WNOWAIT status peek */
 
 #define SPL_KQUEUE_PENDING_OP_COMMON_FIELDS \
     int64_t     op_id;                      \
@@ -278,6 +279,18 @@ static int64_t kq_submit_timeout(spl_driver* d, int64_t timeout_ms) {
     op->timeout_ms = timeout_ms;
     return id;
 }
+static int64_t kq_submit_child_exit(spl_driver* d, int64_t pid) {
+    kqueue_driver* kd = (kqueue_driver*)d;
+    if (pid <= 0 || pid > 0x7fffffffLL) return -EINVAL;
+    /* Fail closed before allocating: a pid we cannot observe is -ESRCH. */
+    if (kill((pid_t)pid, 0) != 0 && errno != EPERM) return -ESRCH;
+    int64_t id = next_id(kd);
+    pending_op* op = insert_op(kd, id);
+    if (!op) return -ENOMEM;
+    op->op_type = OP_CHILD_EXIT;
+    op->fd = pid;
+    return id;
+}
 
 static int kq_flush_net_or_timer_op(kqueue_driver* kd, pending_op* op, int64_t* submitted) {
     switch (op->op_type) {
@@ -347,6 +360,19 @@ static int kq_flush_net_or_timer_op(kqueue_driver* kd, pending_op* op, int64_t* 
                EV_ADD | EV_ONESHOT, 0, (intptr_t)op->timeout_ms,
                (void*)(intptr_t)op->op_id);
         kevent(kd->kq_fd, &ev, 1, NULL, 0, NULL);
+        op->submitted = 1;
+        (*submitted)++;
+        return 1;
+    }
+    case OP_CHILD_EXIT: {
+        struct kevent ev;
+        EV_SET(&ev, (uintptr_t)op->fd, EVFILT_PROC, EV_ADD | EV_ONESHOT,
+               NOTE_EXIT, 0, (void*)(intptr_t)op->op_id);
+        if (kevent(kd->kq_fd, &ev, 1, NULL, 0, NULL) != 0) {
+            /* Already gone: complete inline so the exit is never lost. */
+            op->result = spl_posix_child_exit_peek(op->fd);
+            op->completed = 1;
+        }
         op->submitted = 1;
         (*submitted)++;
         return 1;
@@ -434,6 +460,9 @@ static void kq_complete_net_or_timer_op(kqueue_driver* kd, pending_op* op,
     case OP_TIMEOUT:
         op->result = 0;
         break;
+    case OP_CHILD_EXIT:
+        op->result = spl_posix_child_exit_peek(op->fd);
+        break;
     default:
         op->result = -ENOTSUP;
         break;
@@ -455,6 +484,10 @@ static void kq_cancel_net_or_timer_filter(kqueue_driver* kd, pending_op* op) {
     } else if (op->op_type == OP_TIMEOUT) {
         struct kevent ev;
         EV_SET(&ev, (uintptr_t)op->op_id, EVFILT_TIMER, EV_DELETE, 0, 0, NULL);
+        kevent(kd->kq_fd, &ev, 1, NULL, 0, NULL);
+    } else if (op->op_type == OP_CHILD_EXIT) {
+        struct kevent ev;
+        EV_SET(&ev, (uintptr_t)op->fd, EVFILT_PROC, EV_DELETE, 0, 0, NULL);
         kevent(kd->kq_fd, &ev, 1, NULL, 0, NULL);
     }
 }

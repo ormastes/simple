@@ -1,0 +1,153 @@
+# Child-exit waiter (v1) — park a coordinator on child process exits.
+#
+# Coordinators that own N live children (test runner async lane, build runner)
+# used to probe every child per round and sleep an adaptive pause between
+# rounds. With the driver's child-exit completion (`rt_driver_submit_child_exit`
+# over IOCP / pidfd / EVFILT_PROC) one blocking `poll` replaces that pause: the
+# coordinator wakes the moment any child exits, otherwise sleeps the full
+# pause with zero CPU.
+#
+# Contract:
+# - The completion is a WAKE-UP plus an advisory exit code. The driver never
+#   reaps (POSIX WNOWAIT peek) and never touches the spawn's retained handle
+#   (Windows), so the coordinator's existing process_poll_exit_v1/process_wait
+#   path stays the single reaper and the single source of the exit code.
+# - Capability is probed by the first registration: `op <= 0` with -ENOTSUP
+#   (95), -EINVAL (22) or 0 (unbacked extern in an older runtime) disables the
+#   waiter for good and every later `block` is a plain sleep — the poll path
+#   stays the fallback.
+# - Memory is bounded by the live-children count: one (pid, op) pair per
+#   registered child, one (pid, code) pair per undelivered completion, both
+#   released by `forget`. No lock: one owner, value semantics.
+#
+# Pure state transitions (`_register_op`, `_record`, `forget`) are separated
+# from the driver calls so specs cover them without a live child.
+
+use std.nogc_async_mut.io.native_driver.{native_driver_create, native_driver_destroy, native_driver_submit_child_exit, native_driver_poll, native_driver_poll_id, native_driver_poll_result, native_driver_cancel, native_driver_backend_name}
+use std.nogc_sync_mut.io.time_ops.{sleep_ms}
+
+val CHILD_EXIT_WAIT_ENOTSUP: i64 = 95
+val CHILD_EXIT_WAIT_EINVAL: i64 = 22
+val CHILD_EXIT_WAIT_NOT_READY: i64 = -2
+
+struct ChildExitWaitV1:
+    handle: i64
+    enabled: bool
+    backend: text
+    pids: [i64]
+    ops: [i64]
+    ready_pids: [i64]
+    ready_codes: [i64]
+    completions: i64
+    fallback_sleeps: i64
+
+fn child_exit_wait_disabled() -> ChildExitWaitV1:
+    """A waiter with no driver: every `block` is a sleep, `register` is a no-op."""
+    ChildExitWaitV1(handle: -1, enabled: false, backend: "none", pids: [], ops: [],
+                    ready_pids: [], ready_codes: [], completions: 0, fallback_sleeps: 0)
+
+fn child_exit_wait_new(queue_depth: i64) -> ChildExitWaitV1:
+    """Create the completion driver; a failed create yields the disabled waiter."""
+    val h = native_driver_create(if queue_depth > 0: queue_depth else: 64)
+    if h < 0: return child_exit_wait_disabled()
+    ChildExitWaitV1(handle: h, enabled: true, backend: native_driver_backend_name(h), pids: [], ops: [],
+                    ready_pids: [], ready_codes: [], completions: 0, fallback_sleeps: 0)
+
+fn child_exit_wait_close(w: ChildExitWaitV1):
+    if w.handle >= 0:
+        native_driver_destroy(w.handle)
+
+fn child_exit_wait_pending(w: ChildExitWaitV1) -> i64:
+    w.pids.len()
+
+fn _cew_index(xs: [i64], x: i64) -> i64:
+    for i in 0..xs.len():
+        if xs[i] == x: return i
+    -1
+
+fn _cew_without(xs: [i64], idx: i64) -> [i64]:
+    var out: [i64] = []
+    for i in 0..xs.len():
+        if i != idx: out = out.push(xs[i])
+    out
+
+fn child_exit_wait_register_op(w: ChildExitWaitV1, pid: i64, op: i64) -> ChildExitWaitV1:
+    """Pure: adopt the driver's answer for `pid`. op > 0 tracks the pair;
+    -ENOTSUP / -EINVAL / 0 disables the waiter (capability absent); any other
+    negative (e.g. -ESRCH, child already gone) is skipped — the poll pass
+    will see that child on its next probe."""
+    var t = w
+    if op > 0:
+        if _cew_index(t.pids, pid) >= 0: return t
+        t.pids = t.pids.push(pid)
+        t.ops = t.ops.push(op)
+        return t
+    if op == 0 or op == -CHILD_EXIT_WAIT_ENOTSUP or op == -CHILD_EXIT_WAIT_EINVAL:
+        t.enabled = false
+    t
+
+fn child_exit_wait_register(w: ChildExitWaitV1, pid: i64) -> ChildExitWaitV1:
+    """Register a live child; a no-op when disabled or pid is not a real pid."""
+    if not w.enabled or pid <= 0: return w
+    child_exit_wait_register_op(w, pid, native_driver_submit_child_exit(w.handle, pid))
+
+fn child_exit_wait_record(w: ChildExitWaitV1, op: i64, code: i64) -> ChildExitWaitV1:
+    """Pure: a completion for `op` moves its pid from pending to ready.
+    An unknown op (already forgotten) is dropped."""
+    var t = w
+    val i = _cew_index(t.ops, op)
+    if i < 0: return t
+    val pid = t.pids[i]
+    t.pids = _cew_without(t.pids, i)
+    t.ops = _cew_without(t.ops, i)
+    if _cew_index(t.ready_pids, pid) < 0:
+        t.ready_pids = t.ready_pids.push(pid)
+        t.ready_codes = t.ready_codes.push(code)
+    t.completions = t.completions + 1
+    t
+
+fn child_exit_wait_ready(w: ChildExitWaitV1, pid: i64) -> bool:
+    _cew_index(w.ready_pids, pid) >= 0
+
+fn child_exit_wait_ready_code(w: ChildExitWaitV1, pid: i64) -> i64:
+    """Advisory exit code delivered with the completion; -2 when not ready."""
+    val i = _cew_index(w.ready_pids, pid)
+    if i < 0: return CHILD_EXIT_WAIT_NOT_READY
+    w.ready_codes[i]
+
+fn child_exit_wait_forget(w: ChildExitWaitV1, pid: i64) -> ChildExitWaitV1:
+    """Release every record for `pid`; a still-pending registration is cancelled."""
+    var t = w
+    val p = _cew_index(t.pids, pid)
+    if p >= 0:
+        if t.handle >= 0:
+            native_driver_cancel(t.handle, t.ops[p])
+        t.pids = _cew_without(t.pids, p)
+        t.ops = _cew_without(t.ops, p)
+    val r = _cew_index(t.ready_pids, pid)
+    if r >= 0:
+        t.ready_pids = _cew_without(t.ready_pids, r)
+        t.ready_codes = _cew_without(t.ready_codes, r)
+    t
+
+fn child_exit_wait_block(w: ChildExitWaitV1, timeout_ms: i64) -> ChildExitWaitV1:
+    """Wait at most `timeout_ms` for the first child exit and drain every
+    completion already queued. Falls back to a plain sleep when the waiter is
+    disabled or nothing is registered."""
+    var t = w
+    if not t.enabled or t.pids.len() == 0:
+        if timeout_ms > 0:
+            sleep_ms(timeout_ms)
+        t.fallback_sleeps = t.fallback_sleeps + 1
+        return t
+    var wait = if timeout_ms < 0: 0 else: timeout_ms
+    while t.pids.len() > 0:
+        if native_driver_poll(t.handle, wait) <= 0: break
+        t = child_exit_wait_record(t, native_driver_poll_id(t.handle), native_driver_poll_result(t.handle))
+        wait = 0
+    t
+
+export ChildExitWaitV1, CHILD_EXIT_WAIT_NOT_READY
+export child_exit_wait_disabled, child_exit_wait_new, child_exit_wait_close, child_exit_wait_pending
+export child_exit_wait_register_op, child_exit_wait_register, child_exit_wait_record
+export child_exit_wait_ready, child_exit_wait_ready_code, child_exit_wait_forget, child_exit_wait_block
