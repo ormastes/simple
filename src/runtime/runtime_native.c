@@ -2700,8 +2700,8 @@ int8_t rt_transient_raw_owner_thread_allows(void) {
     return owner == 0 || owner == (uintptr_t)&rt_core_transient_scope_thread_token;
 }
 
-/* Entries (16 bytes each) an empty table may keep between scopes. */
-#define RT_CORE_TRANSIENT_RAW_RETAIN_CAP ((size_t)1 << 21)
+/* Entries (16 bytes each) an empty table may keep between scopes (256 KiB). */
+#define RT_CORE_TRANSIENT_RAW_RETAIN_CAP ((size_t)1 << 14)
 
 static void rt_core_transient_raw_clear(void) {
     /* The table only grows, so one huge scope (HIR per-file scopes reach
@@ -12429,9 +12429,8 @@ int64_t spl_rc_raw_release_skipped_v1(void) {
 static int core_rc_raw_walk = 0; /* lifecycle lock held; set per rc API call */
 
 static void core_rc_raw_walk_load(void) {
-    char* e = rt_env_owned("SIMPLE_RC_RAW_GRAPH");
-    core_rc_raw_walk = e && e[0] == '1';
-    free(e);
+    const char* e = getenv("SIMPLE_RC_RAW_GRAPH");
+    core_rc_raw_walk = (e && e[0] == '1');
 }
 
 /* 1 = registered graph node; 0 = immediate, unregistered, or unknown kind.
@@ -12858,7 +12857,13 @@ int8_t rt_rc_release(int64_t value) {
     core_rc_walk_free(&zero_roots);
     rt_core_heap_lifecycle_release();
     for (size_t i = 0; i < raw_dead; i++) rt_free(dead.nodes[i].ptr);
+    size_t freed_nodes = dead.len;
     core_rc_walk_free(&dead);
+#if defined(__GLIBC__)
+    if (freed_nodes >= 256) {
+        (void)malloc_trim(0);
+    }
+#endif
     return 1;
 }
 

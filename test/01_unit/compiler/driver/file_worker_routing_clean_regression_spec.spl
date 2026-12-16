@@ -1,0 +1,106 @@
+# @tag: unit, compiler, driver, cli
+# Prevention/regression spec for Wave P3-R1 worker routing, fail-closed worker
+# interpretation, inherited admission caching, --clean non-fallback, and
+# staged MIR eviction guards.
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{env_get, env_set, file_read, file_write, file_exists,
+    dir_create_all, dir_exists, dir_remove_all, get_temp_dir, getpid}
+use std.nogc_sync_mut.env.variables.{env_unset}
+use app.cli.bootstrap_internal_worker_routing.{
+    bootstrap_internal_worker_run_v1,
+    bootstrap_internal_worker_is_parse_v1,
+    bootstrap_internal_worker_args_v1}
+use app.cli.native_build_main.{
+    native_build_strip_clean_flag_v1,
+    native_build_clean_file_worker_cache_v1}
+use app.cli.native_build_inherited_worker_authority_v1.{
+    native_build_inherited_worker_admit_v1,
+    native_build_inherited_worker_admit_cache_reset_v1}
+
+describe "P3-R1 worker routing and clean non-fallback regression guards":
+    it "routes worker entrypoints even when global CLI flags precede run":
+        val payload = ["--backend", "llvm", "--entry", "src/app/cli/main.spl"]
+        val with_human = ["simple", "--human", "run", "src/app/cli/native_build_worker.spl"] + payload
+        expect(bootstrap_internal_worker_run_v1(with_human, "1")).to_equal(true)
+        expect(bootstrap_internal_worker_is_parse_v1(with_human, "1")).to_equal(false)
+        expect(bootstrap_internal_worker_args_v1(with_human, "1")).to_equal(payload)
+
+        val parse_payload = ["--parse-shard=0/2", "--source", "src"]
+        val with_value_flags = ["simple", "--log-mode", "json", "--gc-off", "run", "src/app/cli/parse_shard_main.spl"] + parse_payload
+        expect(bootstrap_internal_worker_run_v1(with_value_flags, "1")).to_equal(true)
+        expect(bootstrap_internal_worker_is_parse_v1(with_value_flags, "1")).to_equal(true)
+        expect(bootstrap_internal_worker_args_v1(with_value_flags, "1")).to_equal(parse_payload)
+
+        step("reject non-run commands and non-worker scripts even with leading flags")
+        expect(bootstrap_internal_worker_run_v1(["simple", "--human", "test", "src/app/cli/native_build_worker.spl"], "1")).to_equal(false)
+        expect(bootstrap_internal_worker_run_v1(["simple", "--human", "run", "src/app/cli/check.spl"], "1")).to_equal(false)
+        expect(bootstrap_internal_worker_args_v1(["simple", "--human", "run", "src/app/cli/check.spl"], "1")).to_equal([])
+        expect(bootstrap_internal_worker_run_v1(with_human, "")).to_equal(false)
+
+    it "strips --clean from worker argv while preserving value-consuming operands":
+        val stripped = native_build_strip_clean_flag_v1([
+            "native-build", "--clean", "--entry", "src/app/cli/main.spl", "--cache-dir", "/tmp/c", "--clean"
+        ])
+        expect(stripped).to_equal(["native-build", "--entry", "src/app/cli/main.spl", "--cache-dir", "/tmp/c"])
+
+        val value_preserved = native_build_strip_clean_flag_v1([
+            "native-build", "--output", "--clean", "--clean"
+        ])
+        expect(value_preserved).to_equal(["native-build", "--output", "--clean"])
+
+    it "cleans s<32hex> object scope directories while keeping frontend/lease dirs":
+        val tmp_root = "{get_temp_dir()}/p3_r1_clean_cache_test_{getpid()}"
+        val _drop_pre = dir_remove_all(tmp_root)
+        val scope_dir = "{tmp_root}/s0123456789abcdef0123456789abcdef"
+        val non_hex_dir = "{tmp_root}/s0123456789abcdef0123456789abcdeg"
+        val frontend_dir = "{tmp_root}/default/frontend"
+        val lease_dir = "{tmp_root}/.native-build-leases"
+        expect(dir_create_all(scope_dir + "/object")).to_equal(true)
+        expect(dir_create_all(non_hex_dir)).to_equal(true)
+        expect(dir_create_all(frontend_dir)).to_equal(true)
+        expect(dir_create_all(lease_dir)).to_equal(true)
+        expect(file_write(scope_dir + "/build_cache.sdn", "stale")).to_equal(true)
+        expect(file_write(frontend_dir + "/keep.fpc", "keep")).to_equal(true)
+
+        val cleaned = native_build_clean_file_worker_cache_v1(["--cache-dir", tmp_root, "--entry", "src/app/cli/main.spl"])
+        expect(cleaned).to_equal(true)
+        expect(dir_exists(scope_dir)).to_equal(false)
+        expect(dir_exists(non_hex_dir)).to_equal(true)
+        expect(file_exists(frontend_dir + "/keep.fpc")).to_equal(true)
+        expect(dir_exists(lease_dir)).to_equal(true)
+        val _drop_post = dir_remove_all(tmp_root)
+
+    it "invalidates inherited admission cache when marker or policy changes":
+        val saved_marker = env_get("SIMPLE_NATIVE_BUILD_WORKER")
+        native_build_inherited_worker_admit_cache_reset_v1()
+        env_unset("SIMPLE_NATIVE_BUILD_WORKER")
+        expect(native_build_inherited_worker_admit_v1(["--entry", "src/app/cli/main.spl"]).is_err()).to_equal(true)
+
+        env_set("SIMPLE_NATIVE_BUILD_WORKER", "1")
+        expect(native_build_inherited_worker_admit_v1(["--entry", "src/app/cli/main.spl"]).is_err()).to_equal(true)
+
+        if val prev_marker = saved_marker:
+            env_set("SIMPLE_NATIVE_BUILD_WORKER", prev_marker)
+        else:
+            env_unset("SIMPLE_NATIVE_BUILD_WORKER")
+
+    it "enforces fail-closed worker dispatch, self_exe runtime fast-path, and SIMPLE_RC_RAW_GRAPH in unit children":
+        val main_help = file_read("src/app/cli/_CliMain/main_and_help.spl") ?? ""
+        expect(main_help).to_contain("native-build worker route rejected (SIMPLE_NATIVE_BUILD_WORKER=1 did not match compiled worker entrypoint)")
+        expect(main_help).to_contain("native-build worker cannot run under forced interpreter mode (SIMPLE_NATIVE_BUILD_WORKER=1)")
+
+        val auth = file_read("src/app/cli/native_build_inherited_worker_authority_v1.spl") ?? ""
+        expect(auth).to_contain("_inherited_worker_admit_cached_v1")
+        expect(auth).to_contain("native_build_inherited_worker_admit_cache_reset_v1")
+
+        val nb_main = file_read("src/app/cli/native_build_main.spl") ?? ""
+        expect(nb_main).to_contain("argv0.ends_with(\"/simple-runtime\") or argv0.ends_with(\"/simple-debug\")")
+        expect(nb_main).to_contain("native_build_env_saved_v1(\"SIMPLE_RC_RAW_GRAPH\")")
+        expect(nb_main).to_contain("env_set(\"SIMPLE_RC_RAW_GRAPH\", \"1\")")
+        expect(nb_main).to_contain("native_build_env_restore_v1(\"SIMPLE_RC_RAW_GRAPH\", old_rc_raw_graph)")
+        expect(nb_main).to_contain("if clean_requested and not unified_file_worker_route:")
+        expect(nb_main).to_contain("native_build_clean_file_worker_cache_v1(effective_args)")
+
+        val aot_out = file_read("src/compiler/80.driver/driver_aot_native_output.spl") ?? ""
+        expect(aot_out).to_contain("if low_memory and not staged_active:")
