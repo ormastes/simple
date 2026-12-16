@@ -1793,3 +1793,76 @@ fn value_struct_put_back_with_call_and_reaching_global_copies() {
     );
     assert_eq!(copies_in(&no_global, "f"), 0);
 }
+
+/// Bug stored_array_copy_arg_passed_twice_to_storing_callee_2026-12-15: the
+/// call result holds every kept argument, so its holder is their holder.
+const MK2: &str = "struct P2:
+    a: [i64]
+    b: [i64]
+
+fn mk(a: [i64], b: [i64]) -> P2:
+    P2(a: a, b: b)
+
+fn sum2(a: [i64], b: [i64]) -> i64:
+    a[0] + b[1] + a.len()
+
+";
+
+#[test]
+fn same_array_passed_twice_to_storing_callee_copies_when_result_written() {
+    let src = format!("{MK2}fn f() -> i64:\n    val v = [1, 2]\n    var w = mk(v, v)\n    w.b[0] = 9\n    w.a[0]\n");
+    assert_eq!(copies_in(&src, "f"), 2);
+}
+
+#[test]
+/// The result may still leave the function, so its second handle is copied.
+fn same_array_passed_twice_with_unwritten_result_copies_the_second() {
+    let src = format!("{MK2}fn f() -> i64:\n    val v = [1, 2]\n    val w = mk(v, v)\n    w.a[0] + w.b[1]\n");
+    assert_eq!(copies_in(&src, "f"), 1);
+}
+
+#[test]
+fn same_array_passed_twice_to_reading_callee_keeps_no_copy() {
+    let src = format!("{MK2}fn f() -> i64:\n    var v = [1, 2]\n    var n = sum2(v, v)\n    n = n + 1\n    n\n");
+    assert_eq!(copies_in(&src, "f"), 0);
+}
+
+#[test]
+fn same_array_passed_twice_into_a_returned_result_copies() {
+    let src = format!("{MK2}fn f(v: [i64]) -> P2:\n    mk(v, v)\n");
+    assert_eq!(copies_in(&src, "f"), 1);
+}
+
+#[test]
+fn distinct_fields_passed_into_a_returned_result_keep_no_copy() {
+    let src = format!("{MK2}fn f(w: P2) -> P2:\n    mk(w.a, w.b)\n");
+    assert_eq!(copies_in(&src, "f"), 0);
+}
+
+#[test]
+fn kept_argument_copies_when_result_written_and_source_read() {
+    let src = format!("{MK2}fn f() -> i64:\n    val v = [1, 2]\n    var w = mk(v, [0])\n    w.a[0] = 9\n    v[0]\n");
+    assert_eq!(copies_in(&src, "f"), 1);
+}
+
+#[test]
+fn argument_iterated_into_a_fresh_result_keeps_no_copy() {
+    let src = "fn fresh_from(xs: [i64]) -> [i64]:
+    var out: [i64] = []
+    for x in xs:
+        out.push(x + 1)
+    out
+
+fn f(xs: [i64]) -> [i64]:
+    var out = fresh_from(xs)
+    out.push(0)
+    out
+";
+    assert_eq!(copies_in(src, "f"), 0);
+}
+
+#[test]
+fn same_array_passed_twice_inside_a_nested_call_copies_the_second() {
+    let src = format!("{MK2}fn total(p: P2) -> i64:\n    p.a[0] + p.b[0]\n\nfn f() -> i64:\n    val v = [1, 2]\n    val n = total(mk(v, v))\n    n\n");
+    assert_eq!(copies_in(&src, "f"), 1);
+}
