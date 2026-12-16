@@ -52,3 +52,8 @@ inventory changes).
 Not a memory-accounting/admission decision bug: the cost is the source-loaded
 compiler closure in the coordinator. Still OPEN and blocked on the phase-3
 self-hosted native-build deploy; no change made.
+
+## Plan 3 Z17 Verification (2026-12-16)
+- `IMPL_SHA`: `18f4c646ff8e40ff0f68dc1e509c2cbd394eb819`
+- Contract assertions in `test/01_unit/app/cli/worker_failure_reason_fallback_spec.spl` (9/9 examples PASS on Stage-4 `rc.71` `--mode=interpreter`, sha256 `819e6f2594120da21d5a6cba9fc7036d86f3ac8e34010a6289dc8c757fd8776b`) verify that `src/app/cli/native_build_main.spl` routes through pre-SCV cache/authority admission (`native_build_cache_admit_at_v1`) and in-process worker paths (`one_worker_inline_pool`, `one_worker_inline_pool_selected`, `native_build_inproc_inline_admitted_v1`), and that this document records the `~4.9 GB` / `~125 s` source-closure load blocker.
+- Status stays OPEN, blocked (`blk_win_compiled_native_build_deploy`) awaiting Windows compiled self-hosted `native-build` coordinator deployment to eliminate the `~4.9 GB` / `~125 s` source-closure load and meet the `< 1 GB RSS` and `< 30 s` single-spec target.

@@ -1,27 +1,65 @@
 #!/bin/sh
 # Scheduling contract only: fixture commands are not native compiler evidence.
-set -eu
-root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
+set -u
+
+SCRIPT_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." 2>/dev/null && pwd -P) || {
+  echo "ERROR — nothing was checked (cannot resolve script root)"
+  exit 2
+}
+root=${ROOT_DIR:-$SCRIPT_ROOT}
+ORCH_ONLY=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --root)
+      [ "$#" -ge 2 ] || { echo "ERROR — nothing was checked (missing --root value)"; exit 2; }
+      root=$2
+      shift 2
+      ;;
+    --orchestration-only)
+      ORCH_ONLY=1
+      shift
+      ;;
+    *)
+      echo "ERROR — nothing was checked (unknown argument: $1)"
+      exit 2
+      ;;
+  esac
+done
+
+err() { echo "ERROR — nothing was checked ($*)"; exit 2; }
+die() { echo "FAIL — $*"; exit 1; }
+
 runner="$root/scripts/bootstrap/bootstrap-phase-verification.shs"
-scratch=$(mktemp -d)
+for req in \
+  "$runner" \
+  "$root/scripts/bootstrap/bootstrap-cache-policy.shs" \
+  "$root/scripts/bootstrap/bootstrap-module-collection.shs" \
+  "$root/scripts/bootstrap/bootstrap-verification-campaign.shs"
+do
+  [ -f "$req" ] && [ -r "$req" ] || err "missing or unreadable $req"
+done
+
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/phase4-mod-collect.XXXXXX" 2>/dev/null) || err "mktemp failed"
 trap 'rm -rf "$scratch"' EXIT HUP INT TERM
-die() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
-. "$root/scripts/bootstrap/bootstrap-cache-policy.shs"
-. "$root/scripts/bootstrap/bootstrap-module-collection.shs"
-. "$root/scripts/bootstrap/bootstrap-verification-campaign.shs"
+
+[ -f "$root/scripts/lib/host.shs" ] && . "$root/scripts/lib/host.shs"
+. "$root/scripts/bootstrap/bootstrap-cache-policy.shs" || err "failed loading bootstrap-cache-policy.shs"
+. "$root/scripts/bootstrap/bootstrap-module-collection.shs" || err "failed loading bootstrap-module-collection.shs"
+. "$root/scripts/bootstrap/bootstrap-verification-campaign.shs" || err "failed loading bootstrap-verification-campaign.shs"
+
 # Use the production digest implementation and immutable snapshot validator.
 for fn in hash_file hash_stream; do
-  sed -n "/^$fn() (\$/,/^)\$/p" "$runner" >>"$scratch/admission.shs"
+  sed -n "/^$fn() (\$/,/^)\$/p" "$runner" >>"$scratch/admission.shs" || err "sed failed extracting $fn"
 done
-sed -n '/^validate_stage4_compiler_snapshot() {$/,/^}$/p' "$runner" >>"$scratch/admission.shs"
-[ -s "$scratch/admission.shs" ] || die 'production admission helpers missing'
-. "$scratch/admission.shs"
+sed -n '/^validate_stage4_compiler_snapshot() {$/,/^}$/p' "$runner" >>"$scratch/admission.shs" || err "sed failed extracting validator"
+[ -s "$scratch/admission.shs" ] || err 'production admission helpers missing'
+. "$scratch/admission.shs" || err "failed loading extracted admission helpers"
 phase=stage4
 compiler_snapshot="$scratch/compiler.snapshot"
 printf '#!/bin/sh\nexit 0\n' >"$scratch/compiler.original"
-cp "$scratch/compiler.original" "$compiler_snapshot"
-chmod +x "$compiler_snapshot"
-snapshot_sha=$(hash_file "$compiler_snapshot")
+cp "$scratch/compiler.original" "$compiler_snapshot" || err "cp failed"
+chmod +x "$compiler_snapshot" || err "chmod failed"
+snapshot_sha=$(hash_file "$compiler_snapshot") || err "hash_file failed"
 expected_sha=$snapshot_sha
 printf 'src/a.spl\nsrc/b.spl\nsrc/c.spl\n' >"$scratch/manifest"
 
@@ -73,7 +111,7 @@ calls() {
   [ "$actual_calls" -eq "$1" ] || die "expected $1 calls, got $actual_calls in $case_dir"
 }
 
-if [ "${1:-}" != --orchestration-only ]; then
+if [ "$ORCH_ONLY" -ne 1 ]; then
 # Local default survives a binary failure: both failing rows and later success.
 unset SIMPLE_COMPILE_FAIL_FAST
 CI=; export CI
@@ -87,7 +125,11 @@ run_case
 [ "$case_status" -ne 0 ] || die 'mixed module inventory passed'
 calls 3
 row a FAIL 17; row b FAIL 23; row c PASS 0
-[ "$(grep '^task=module_compile_' "$summary" | sed 's/.*entry=\([^|]*\).*/\1/')" = "$(cat "$scratch/manifest")" ] || die 'parallel rows not published in manifest order'
+_sum_rc=0
+_sum_raw=$(grep '^task=module_compile_' "$summary") || _sum_rc=$?
+[ "$_sum_rc" -le 1 ] || err "grep failed scanning $summary"
+_sum_entries=$(printf '%s\n' "$_sum_raw" | sed 's/.*entry=\([^|]*\).*/\1/') || err "sed failed extracting entries"
+[ "$_sum_entries" = "$(cat "$scratch/manifest")" ] || die 'parallel rows not published in manifest order'
 grep -q '^task=stage4_native_build|result=FAIL|status=19$' "$summary" || die 'binary failure row erased'
 for entry in a b c; do
   fixture_path=$(sed -n '1p' "$case_dir/env/$entry.spl")
@@ -219,7 +261,14 @@ for corruption in missing nonexecutable mismatch expected-mismatch symlink; do
       ;;
     mismatch) printf 'wrong bytes\n' >>"$compiler_snapshot" ;;
     expected-mismatch) expected_sha=$(printf 'wrong' | hash_stream) ;;
-    symlink) rm "$compiler_snapshot"; ln -s "$scratch/compiler.original" "$compiler_snapshot" ;;
+    symlink)
+      rm "$compiler_snapshot"
+      if command -v host_symlink >/dev/null 2>&1; then
+        host_symlink "$scratch/compiler.original" "$compiler_snapshot" || err "symlink creation failed"
+      else
+        err "host_symlink helper unavailable"
+      fi
+      ;;
   esac
   new_case "guard-$corruption"
   run_case
@@ -245,13 +294,14 @@ fi
 # prerequisite chain and final matrix verdict. Only command execution and the
 # external runtime admission boundary use fixture outcomes in this group.
 for fn in matrix_should_skip record_skipped_task run_matrix_task; do
-  sed -n "/^$fn() {\$/,/^}\$/p" "$runner" >>"$scratch/orchestration.shs"
+  sed -n "/^$fn() {\$/,/^}\$/p" "$runner" >>"$scratch/orchestration.shs" || err "sed failed extracting $fn"
 done
 for fn in run_failed_binary_module_inventory run_module_compile_command validate_module_compile_prerequisites; do
-  sed -n "/^$fn() (\$/,/^)\$/p" "$runner" >>"$scratch/orchestration.shs"
+  sed -n "/^$fn() (\$/,/^)\$/p" "$runner" >>"$scratch/orchestration.shs" || err "sed failed extracting $fn"
 done
-sed -n '/^summary_read_status=0$/,$p' "$runner" >"$scratch/verdict.shs"
-. "$scratch/orchestration.shs"
+sed -n '/^summary_read_status=0$/,$p' "$runner" >"$scratch/verdict.shs" || err "sed failed extracting verdict.shs"
+[ -s "$scratch/orchestration.shs" ] && [ -s "$scratch/verdict.shs" ] || err "orchestration helpers missing from $runner"
+. "$scratch/orchestration.shs" || err "failed loading orchestration helpers"
 expect_inventory_status() {
   inventory_status=0
   run_failed_binary_module_inventory || inventory_status=$?
@@ -394,5 +444,5 @@ run_failed_binary_module_inventory 2>"$case_dir/discovery.log" || discovery_stat
 calls 0
 mv "$source_root/src/lib.saved" "$source_root/src/lib"
 receipt_count=$((command_receipts + producer_receipts))
-[ "$receipt_count" -gt 0 ] || die 'nothing was checked'
-printf 'PASS: %d receipt(s) checked. %s\n' "$receipt_count" 'Phase4 module orchestration, ordered parallel failures, policy overrides, compatible cache retention and snapshot guards (fixtures only)'
+[ "$receipt_count" -gt 0 ] || err '0 receipts checked'
+echo "PASS — $receipt_count Phase-4 module-collection receipt(s) checked (fixtures only)"

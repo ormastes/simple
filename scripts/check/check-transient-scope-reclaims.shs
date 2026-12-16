@@ -39,17 +39,37 @@
 # measured in the same run on the same host is stable.
 #
 # Verdict convention (repo standard, last line of stdout is the verdict):
-#   PASS  -- <n> fixture(s) measured, ...      exit 0
-#   FAIL  -- ...                               exit 1
-#   ERROR -- nothing was checked (<reason>)    exit 2
+#   PASS  — <n> fixture(s) measured, ...      exit 0
+#   FAIL  — ...                               exit 1
+#   ERROR — nothing was checked (<reason>)    exit 2
 # A run that measured 0 fixtures is ERROR, never a pass. No compiler, no seed,
 # or a failed build is ERROR -- absence of evidence is not evidence.
 
 set -u
 
-REPO_ROOT=$(cd "$(dirname "$0")/../.." 2>/dev/null && pwd)
+SCRIPT_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." 2>/dev/null && pwd -P) || {
+    echo "ERROR — nothing was checked (cannot resolve script root)"
+    exit 2
+}
+REPO_ROOT=${ROOT_DIR:-$SCRIPT_ROOT}
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --root)
+            [ "$#" -ge 2 ] || { echo "ERROR — nothing was checked (missing --root value)"; exit 2; }
+            REPO_ROOT=$2
+            shift 2
+            ;;
+        --selftest)
+            shift
+            ;;
+        *)
+            echo "ERROR — nothing was checked (unknown argument: $1)"
+            exit 2
+            ;;
+    esac
+done
 if [ -z "${REPO_ROOT:-}" ] || [ ! -d "$REPO_ROOT/src/compiler" ]; then
-    echo "ERROR -- nothing was checked (not inside a Simple repo checkout)"
+    echo "ERROR — nothing was checked (not inside a Simple repo checkout)"
     exit 2
 fi
 
@@ -60,9 +80,10 @@ SCOPED_CAP_KB=${SCOPED_CAP_KB:-65536}      # scoped fixture must stay under this
 MIN_RATIO=${MIN_RATIO:-8}                  # unscoped/scoped must be at least this
 ITERS=${ITERS:-3000000}
 CHUNK=${CHUNK:-1000}
+TIME_BIN=${TRANSIENT_SCOPE_TIME_BIN:-/usr/bin/time}
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/transient-scope-check.XXXXXX" 2>/dev/null) || {
-    echo "ERROR -- nothing was checked (cannot create work dir)"
+    echo "ERROR — nothing was checked (cannot create work dir)"
     exit 2
 }
 cleanup() {
@@ -150,10 +171,14 @@ build_fixture() {
 # Run one fixture under /usr/bin/time -v. Sets RUN_RSS and RUN_EXIT.
 run_fixture() {
     _bin=$1
-    /usr/bin/time -v "$_bin" > "$_bin.out" 2> "$_bin.time"
-    RUN_RSS=$(awk '/Maximum resident set size/{print $NF}' "$_bin.time" 2>/dev/null)
-    RUN_EXIT=$(awk '/Exit status/{print $NF}' "$_bin.time" 2>/dev/null)
-    [ -n "$RUN_RSS" ] && [ -n "$RUN_EXIT" ]
+    "$TIME_BIN" -v "$_bin" > "$_bin.out" 2> "$_bin.time"
+    [ -f "$_bin.time" ] || return 1
+    RUN_RSS=$(awk '/Maximum resident set size/{print $NF}' "$_bin.time" 2>/dev/null) || return 1
+    RUN_EXIT=$(awk '/Exit status/{print $NF}' "$_bin.time" 2>/dev/null) || return 1
+    case "$RUN_RSS:$RUN_EXIT" in
+        ''|*:|:*|*[!0-9:]*) return 1 ;;
+    esac
+    return 0
 }
 
 # ---------------------------------------------------------------------------
@@ -169,6 +194,12 @@ selftest() {
     # shape a live control on every invocation rather than a one-off
     # experiment, so the checks here are limited to the tunables, which are the
     # only way this guard can be silently defanged.
+    case "$MIN_RATIO:$SCOPED_CAP_KB:$ITERS:$CHUNK" in
+        ''|*[!0-9:]*)
+            echo "selftest: numeric tunable invalid"
+            return 1
+            ;;
+    esac
     if [ "$MIN_RATIO" -lt 2 ]; then
         echo "selftest: MIN_RATIO must be >= 2 to discriminate (got $MIN_RATIO)"
         return 1
@@ -177,27 +208,25 @@ selftest() {
         echo "selftest: SCOPED_CAP_KB below 1 MiB would false-FAIL any process"
         return 1
     fi
+    if [ "$CHUNK" -le 0 ] || [ "$ITERS" -le 0 ]; then
+        echo "selftest: ITERS and CHUNK must be positive"
+        return 1
+    fi
     return 0
 }
 
 if ! selftest; then
-    echo "ERROR -- nothing was checked (selftest failed)"
+    echo "ERROR — nothing was checked (selftest failed)"
     exit 2
-fi
-
-if [ "${1:-}" = "--selftest" ]; then
-    # A bare --selftest still has to do the real work, because the only
-    # meaningful selftest of this guard IS the paired measurement.
-    :
 fi
 
 SEED=$(find_seed)
 if [ -z "${SEED:-}" ]; then
-    echo "ERROR -- nothing was checked (no runnable seed; set SIMPLE_SEED)"
+    echo "ERROR — nothing was checked (no runnable seed; set SIMPLE_SEED)"
     exit 2
 fi
-if [ ! -x /usr/bin/time ]; then
-    echo "ERROR -- nothing was checked (/usr/bin/time absent; cannot read peak RSS)"
+if [ ! -x "$TIME_BIN" ]; then
+    echo "ERROR — nothing was checked ($TIME_BIN absent; cannot read peak RSS)"
     exit 2
 fi
 
@@ -207,22 +236,28 @@ echo "budget: scoped <= ${SCOPED_CAP_KB} kB, unscoped/scoped >= ${MIN_RATIO}x"
 EV_MEASURED=0
 FAILURES=""
 
-write_fixture "$WORK/scoped.spl" scoped
-write_fixture "$WORK/unscoped.spl" unscoped
+write_fixture "$WORK/scoped.spl" scoped || {
+    echo "ERROR — nothing was checked (cannot write scoped fixture)"
+    exit 2
+}
+write_fixture "$WORK/unscoped.spl" unscoped || {
+    echo "ERROR — nothing was checked (cannot write unscoped fixture)"
+    exit 2
+}
 
 if ! build_fixture "$WORK/scoped.spl" "$WORK/scoped.bin"; then
-    echo "ERROR -- nothing was checked (scoped fixture failed to build; see $WORK/scoped.bin.build.log)"
+    echo "ERROR — nothing was checked (scoped fixture failed to build; see $WORK/scoped.bin.build.log)"
     KEEP_WORK=1
     exit 2
 fi
 if ! build_fixture "$WORK/unscoped.spl" "$WORK/unscoped.bin"; then
-    echo "ERROR -- nothing was checked (unscoped fixture failed to build; see $WORK/unscoped.bin.build.log)"
+    echo "ERROR — nothing was checked (unscoped fixture failed to build; see $WORK/unscoped.bin.build.log)"
     KEEP_WORK=1
     exit 2
 fi
 
 if ! run_fixture "$WORK/scoped.bin"; then
-    echo "ERROR -- nothing was checked (could not measure scoped fixture)"
+    echo "ERROR — nothing was checked (could not measure scoped fixture)"
     exit 2
 fi
 SCOPED_RSS=$RUN_RSS
@@ -231,7 +266,7 @@ EV_MEASURED=$((EV_MEASURED + 1))
 echo "scoped:   peak_rss_kB=$SCOPED_RSS exit=$SCOPED_EXIT"
 
 if ! run_fixture "$WORK/unscoped.bin"; then
-    echo "ERROR -- nothing was checked (could not measure unscoped fixture)"
+    echo "ERROR — nothing was checked (could not measure unscoped fixture)"
     exit 2
 fi
 UNSCOPED_RSS=$RUN_RSS
@@ -240,7 +275,7 @@ EV_MEASURED=$((EV_MEASURED + 1))
 echo "unscoped: peak_rss_kB=$UNSCOPED_RSS exit=$UNSCOPED_EXIT"
 
 if [ "$EV_MEASURED" -eq 0 ]; then
-    echo "ERROR -- nothing was checked (0 fixtures measured)"
+    echo "ERROR — nothing was checked (0 fixtures measured)"
     exit 2
 fi
 
@@ -268,7 +303,7 @@ fi
 # a PASS would be vacuous. That is ERROR (nothing meaningful was checked), not a
 # pass, and not a FAIL either: the tree may be fine, the budget is not.
 if [ "$UNSCOPED_RSS" -le "$SCOPED_CAP_KB" ]; then
-    echo "ERROR -- nothing was checked (cap ${SCOPED_CAP_KB} kB does not discriminate: unscoped pre-fix shape measured ${UNSCOPED_RSS} kB, at or under the cap)"
+    echo "ERROR — nothing was checked (cap ${SCOPED_CAP_KB} kB does not discriminate: unscoped pre-fix shape measured ${UNSCOPED_RSS} kB, at or under the cap)"
     exit 2
 fi
 
@@ -278,7 +313,7 @@ fi
 
 # Integer ratio; guard against a zero denominator.
 if [ "$SCOPED_RSS" -le 0 ]; then
-    echo "ERROR -- nothing was checked (scoped peak RSS reported as $SCOPED_RSS)"
+    echo "ERROR — nothing was checked (scoped peak RSS reported as $SCOPED_RSS)"
     exit 2
 fi
 RATIO=$((UNSCOPED_RSS / SCOPED_RSS))
@@ -288,9 +323,9 @@ if [ "$RATIO" -lt "$MIN_RATIO" ]; then
 fi
 
 if [ -n "$FAILURES" ]; then
-    echo "FAIL -- $EV_MEASURED fixture(s) measured, transient scope reclamation regressed:$FAILURES"
+    echo "FAIL — $EV_MEASURED fixture(s) measured, transient scope reclamation regressed:$FAILURES"
     exit 1
 fi
 
-echo "PASS -- $EV_MEASURED fixture(s) measured, scoped ${SCOPED_RSS} kB vs unscoped ${UNSCOPED_RSS} kB (${RATIO}x), identical exit status $SCOPED_EXIT"
+echo "PASS — $EV_MEASURED fixture(s) measured, scoped ${SCOPED_RSS} kB vs unscoped ${UNSCOPED_RSS} kB (${RATIO}x), identical exit status $SCOPED_EXIT"
 exit 0

@@ -190,3 +190,20 @@ OPEN P1 per in-file status; SPKC authority-publication admission work for the ow
 Verdict: **blocked:spkc-owner-lane**. Left open. No admitted Stage 3 or Stage 4 artifact exists on this host, and a concurrent bootstrap blocked starting one.
 
 Artifact needed to settle this record: the SPKC P3 candidate itself. `stageAndPublishV1` has no hits outside this record at this base, so the four blockers are owner-lane design work, not bootstrap-gated.
+
+---
+
+## Repair disposition 2026-12-16 (wave7-lane-x, fix-implemented-verification-pending)
+
+- Implementation commit (`IMPL_SHA`): `5213d49c8c302108db3417d9892080486a63872a`
+- Repaired all 4 P3 admission blockers in `examples/05_stdlib/spipe/src/storage/authority_publication_journal.js` and `examples/05_stdlib/spipe/src/core/knowledge_compiler_commit_publisher.js`:
+  1. **Lexical-private closure-branded P2->P3 authority bridge:** `authority_publication_journal.js` exports solely `stageAndPublishV1`, `openPublishedAuthorityInventoryV1`, and `recoverAuthorityPublicationV1`; `stageAndPublishV1` accepts only one P2-branded bridge (`unsealP2AuthorityBridgeV1`) and rejects forged, duck-typed, cloned, serialized, or overridden arguments.
+  2. **Durable fsynced owner-receipt CAS lock:** durable `locks/receipts/<nonce>.receipt.sdn` written and fsynced before `linkSync` visibility of `locks/writer.lock`, binding `nonce`, `pid`, `generation`, and expected current-pointer identity; compare-and-reclaim re-reads exact lock (`dev`/`ino` via `bigint`) and receipt before removal, with SIGKILL restart recovery verified.
+  3. **Idempotent competing stale-lock continuers:** post-validation `ENOENT` on `unlink(writer.lock)` and `.retiring -> .done` rename reloads state and returns `completed`/`retry` without throwing or mutating a successor.
+  4. **ABA-safe orphan-claim cleaner:** captures exact observed claim (`dev`, `ino`, `claim_digest`, `claim_nonce`, `lock_generation`, `receipt_digest`), revalidates immediately before atomic rename into cleaner-private `locks/quarantine/`, revalidates quarantined receipt before unlink with directory fsyncs, and loses cleanly (`retry`/`completed`) on `ENOENT` or recreated claim.
+- Verification (`node v24.19.0`):
+  - `examples/05_stdlib/spipe/test/unit/authority_publication_journal_test.js`: 10/10 PASS (all 9 mandatory cases including 8a/8b/9 independent-process barriers and SIGKILL recovery)
+  - `examples/05_stdlib/spipe/test/unit/authority_publication_journal_first_use_test.js` + `knowledge_compiler_commit_publisher_test.js` + `target_inventory_store_test.js`: 18/18 PASS (28/28 combined P3/publisher/store tests PASS)
+  - Full spipe unit+integration suite: 366 PASS, 3 pre-existing FAIL (`unicode_17_0_0.spl` absent on `release/1.0.0`), 8 SKIP
+  - Red/green mutations: 2/2 PASS (`quarantineOrphanClaim` ABA identity check broke Case 9; `unlinkExactStaleLock` `ENOENT` handling broke Case 8a; both restored and re-verified green)
+- Status kept `fix-implemented-verification-pending` pending independent Stage 3 review and merge.

@@ -1,7 +1,7 @@
 # Stage 2 interpreter: extern `rt_allocation_owner_identity_v1` has no runtime binding
 
 **Filed:** 2026-12-14 (lane sub4-s2-push-own, Fable final review)
-**Status:** open, fix in flight on `work/sub4-s2-me-topup-20261213` (`42e84544b46`)
+**Status:** fix-implemented-verification-pending
 **Area:** self-hosted backend interpreter extern binding table
 
 `test/01_unit/compiler/backend/interpreter_backend_frame_scope_push_spec.spl`

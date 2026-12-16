@@ -1,7 +1,7 @@
 # Stage 2 interpreter: extern `rt_coverage_enabled` has no runtime binding
 
 **Filed:** 2026-12-14 (lane sub4-s2-push-own, Fable review)
-**Status:** open (pre-existing on release)
+**Status:** closed
 
 `src/compiler/10.frontend/core/interpreter/eval.spl:18` declares
 `extern fn rt_coverage_enabled() -> bool` and calls it on eval entry. The

@@ -1,0 +1,223 @@
+#!/bin/sh
+# Unit tests for scripts/check/check-repo-hygiene.shs portability and verdicts:
+# - --selftest and --selftest-only on native and MSYS2 copy-fallback ln -s hosts
+# - Canonical PASS / FAIL / ERROR em-dash verdicts on an isolated temp repo
+# - Baselined warning-only behavior, new/modified forbidden extensions,
+#   stale/invalid/duplicate baseline detection, and symlink fingerprinting
+set -eu
+
+ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+GUARD="$ROOT_DIR/scripts/check/check-repo-hygiene.shs"
+
+PASS_COUNT=0
+FAIL_COUNT=0
+
+pass() {
+    PASS_COUNT=$((PASS_COUNT + 1))
+    echo "ok - $1"
+}
+
+fail() {
+    FAIL_COUNT=$((FAIL_COUNT + 1))
+    echo "not ok - $1" >&2
+}
+
+assert_rc() {
+    _desc="$1"
+    _want="$2"
+    _got="$3"
+    if [ "$_got" -eq "$_want" ]; then
+        pass "$_desc"
+    else
+        fail "$_desc (expected rc=$_want, got rc=$_got)"
+    fi
+}
+
+assert_grep() {
+    _desc="$1"
+    _pat="$2"
+    _file="$3"
+    if grep -Fq -- "$_pat" "$_file"; then
+        pass "$_desc"
+    else
+        echo "--- output from failed assertion ($_desc) ---" >&2
+        cat "$_file" >&2
+        echo "--- end ---" >&2
+        fail "$_desc (missing: $_pat)"
+    fi
+}
+
+TMP_WORK=$(mktemp -d)
+trap 'rm -rf "$TMP_WORK"' EXIT
+
+# 1. --selftest and --selftest-only both succeed with canonical PASS verdict
+rc=0
+sh "$GUARD" --selftest > "$TMP_WORK/selftest1.log" 2>&1 || rc=$?
+assert_rc "--selftest exits 0" 0 "$rc"
+assert_grep "--selftest prints canonical PASS verdict" "PASS — " "$TMP_WORK/selftest1.log"
+
+rc=0
+sh "$GUARD" --selftest-only > "$TMP_WORK/selftest2.log" 2>&1 || rc=$?
+assert_rc "--selftest-only exits 0" 0 "$rc"
+assert_grep "--selftest-only prints canonical PASS verdict" "PASS — " "$TMP_WORK/selftest2.log"
+
+# 2. Simulate default Windows MSYS2 where `ln -s` silently copies files instead
+# of creating real symlinks. --selftest must probe [ -L ] and pass via fallback
+# without falsely failing symlink fixtures.
+mkdir -p "$TMP_WORK/copy_ln_bin"
+REAL_CP=$(command -v cp)
+REAL_LN=$(command -v ln)
+cat > "$TMP_WORK/copy_ln_bin/ln" <<EOF
+#!/bin/sh
+if [ "\${1:-}" = "-s" ] || [ "\${1:-}" = "-snf" ]; then
+    _t="\$2"
+    _l="\$3"
+    case "\$_t" in
+        /*) ;;
+        *) _t="\$(dirname -- "\$_l")/\$_t" ;;
+    esac
+    "$REAL_CP" "\$_t" "\$_l" 2>/dev/null || exit 1
+    exit 0
+fi
+exec "$REAL_LN" "\$@"
+EOF
+chmod +x "$TMP_WORK/copy_ln_bin/ln"
+
+rc=0
+PATH="$TMP_WORK/copy_ln_bin:$PATH" sh "$GUARD" --selftest > "$TMP_WORK/selftest_fallback.log" 2>&1 || rc=$?
+assert_rc "--selftest passes when ln -s degrades to file copy" 0 "$rc"
+assert_grep "--selftest reports fallback mode when symlinks unavailable" "symlinks=fallback" "$TMP_WORK/selftest_fallback.log"
+
+# 3. Unknown CLI flags and missing --root arg must fail closed with ERROR (rc=2)
+rc=0
+sh "$GUARD" --unknown-flag > "$TMP_WORK/err_arg.log" 2>&1 || rc=$?
+assert_rc "unknown argument exits 2" 2 "$rc"
+assert_grep "unknown argument prints canonical ERROR verdict" "ERROR — nothing was checked" "$TMP_WORK/err_arg.log"
+
+rc=0
+sh "$GUARD" --root > "$TMP_WORK/err_root.log" 2>&1 || rc=$?
+assert_rc "missing --root arg exits 2" 2 "$rc"
+assert_grep "missing --root arg prints canonical ERROR verdict" "ERROR — nothing was checked" "$TMP_WORK/err_root.log"
+
+# 4. Isolated temp repo fixture for PASS / FAIL / ERROR verdicts
+REPO="$TMP_WORK/repo"
+mkdir -p "$REPO/scripts/check" "$REPO/scripts/audit" "$REPO/src/lib/common/example" "$REPO/doc/09_report"
+cp "$GUARD" "$REPO/scripts/check/check-repo-hygiene.shs"
+for child in \
+    scripts/check/check-live-kms-security-workflow.shs \
+    scripts/check-workspace-root-guard.shs \
+    scripts/audit/numbered-artifact-guard.shs
+do
+    printf '#!/bin/sh\nexit 0\n' > "$REPO/$child"
+done
+: > "$REPO/doc/09_report/.gitkeep"
+: > "$REPO/scripts/check/repo_hygiene_forbidden_extensions_baseline.txt"
+printf 'fn ok():\n    return 0\n' > "$REPO/src/lib/common/example/ok.spl"
+
+(
+    cd "$REPO"
+    git init -q
+    git config user.name fixture
+    git config user.email fixture@example.com
+    git add -A
+    git -c core.hooksPath=/dev/null -c commit.gpgSign=false commit -qm "clean baseline"
+)
+
+# 4a. Clean repo -> PASS (rc=0) via --root
+rc=0
+sh "$GUARD" --root "$REPO" > "$TMP_WORK/clean.log" 2>&1 || rc=$?
+assert_rc "clean isolated repo exits 0" 0 "$rc"
+assert_grep "clean isolated repo prints canonical PASS verdict" "PASS — repository is clean, files=1 checked" "$TMP_WORK/clean.log"
+
+# 4b. Exact baselined forbidden-extension file -> PASS with warning (rc=0)
+printf '#!/bin/sh\necho old\n' > "$REPO/historical.sh"
+HIST_HASH=$(sha256sum "$REPO/historical.sh" | awk '{print $1}')
+printf 'file:%s  ./historical.sh\n' "$HIST_HASH" > "$REPO/scripts/check/repo_hygiene_forbidden_extensions_baseline.txt"
+rc=0
+sh "$GUARD" --root "$REPO" > "$TMP_WORK/baselined.log" 2>&1 || rc=$?
+assert_rc "baselined forbidden-extension file exits 0" 0 "$rc"
+assert_grep "baselined forbidden-extension logs warning" "Warnings:   1" "$TMP_WORK/baselined.log"
+assert_grep "baselined forbidden-extension prints canonical PASS verdict" "PASS — repository is clean, files=1 checked" "$TMP_WORK/baselined.log"
+
+# 4c. New unbaselined forbidden-extension file -> FAIL (rc=1)
+printf 'print("new")\n' > "$REPO/unbaselined.py"
+rc=0
+sh "$GUARD" --root "$REPO" > "$TMP_WORK/new_py.log" 2>&1 || rc=$?
+assert_rc "new unbaselined .py exits 1" 1 "$rc"
+assert_grep "new unbaselined .py names file" "new or modified forbidden-extension file: ./unbaselined.py" "$TMP_WORK/new_py.log"
+assert_grep "new unbaselined .py prints canonical FAIL verdict" "FAIL — 1 violation(s) found" "$TMP_WORK/new_py.log"
+rm "$REPO/unbaselined.py"
+
+# 4d. Modified baselined file -> FAIL (rc=1) reporting both new/modified and stale
+printf 'echo modified\n' >> "$REPO/historical.sh"
+rc=0
+sh "$GUARD" --root "$REPO" > "$TMP_WORK/modified.log" 2>&1 || rc=$?
+assert_rc "modified baselined file exits 1" 1 "$rc"
+assert_grep "modified baselined file reports new/modified" "new or modified forbidden-extension file: ./historical.sh" "$TMP_WORK/modified.log"
+assert_grep "modified baselined file reports stale baseline row" "stale forbidden-extension baseline row: ./historical.sh" "$TMP_WORK/modified.log"
+assert_grep "modified baselined file prints canonical FAIL verdict" "FAIL — 2 violation(s) found" "$TMP_WORK/modified.log"
+
+# 4e. Stale baseline entry (file removed while row remains) -> FAIL (rc=1)
+rm "$REPO/historical.sh"
+rc=0
+sh "$GUARD" --root "$REPO" > "$TMP_WORK/stale.log" 2>&1 || rc=$?
+assert_rc "stale baseline row exits 1" 1 "$rc"
+assert_grep "stale baseline row names missing path" "stale forbidden-extension baseline row: ./historical.sh" "$TMP_WORK/stale.log"
+assert_grep "stale baseline row prints canonical FAIL verdict" "FAIL — 1 violation(s) found" "$TMP_WORK/stale.log"
+
+# 4f. Invalid and duplicate baseline rows -> FAIL (rc=1)
+printf 'bad-row-shape\n' > "$REPO/scripts/check/repo_hygiene_forbidden_extensions_baseline.txt"
+rc=0
+sh "$GUARD" --root "$REPO" > "$TMP_WORK/invalid_row.log" 2>&1 || rc=$?
+assert_rc "invalid baseline row exits 1" 1 "$rc"
+assert_grep "invalid baseline row reports violation" "invalid forbidden-extension baseline row: bad-row-shape" "$TMP_WORK/invalid_row.log"
+
+: > "$REPO/scripts/check/repo_hygiene_forbidden_extensions_baseline.txt"
+
+# 4g. Real repo symlink detection (never weakened when native symlinks exist)
+printf 'probe\n' > "$TMP_WORK/probe_target"
+if (
+    case "${MSYS:-}" in
+        *winsymlinks:nativestrict*) ;;
+        *) MSYS="${MSYS:+${MSYS} }winsymlinks:nativestrict"; export MSYS ;;
+    esac
+    ln -s "$TMP_WORK/probe_target" "$TMP_WORK/probe_link" 2>/dev/null
+) && [ -L "$TMP_WORK/probe_link" ]; then
+    (
+        case "${MSYS:-}" in
+            *winsymlinks:nativestrict*) ;;
+            *) MSYS="${MSYS:+${MSYS} }winsymlinks:nativestrict"; export MSYS ;;
+        esac
+        ln -s src/lib/common/example/ok.spl "$REPO/linked.py"
+    )
+    rc=0
+    sh "$GUARD" --root "$REPO" > "$TMP_WORK/sym_new.log" 2>&1 || rc=$?
+    assert_rc "unbaselined forbidden symlink exits 1" 1 "$rc"
+    assert_grep "unbaselined forbidden symlink reports symlink fingerprint" "new or modified forbidden-extension file: ./linked.py (fingerprint symlink:" "$TMP_WORK/sym_new.log"
+
+    SYM_HASH=$(printf 'src/lib/common/example/ok.spl' | sha256sum | awk '{print $1}')
+    printf 'symlink:%s  ./linked.py\n' "$SYM_HASH" > "$REPO/scripts/check/repo_hygiene_forbidden_extensions_baseline.txt"
+    rc=0
+    sh "$GUARD" --root "$REPO" > "$TMP_WORK/sym_ok.log" 2>&1 || rc=$?
+    assert_rc "baselined forbidden symlink exits 0" 0 "$rc"
+    assert_grep "baselined forbidden symlink prints canonical PASS verdict" "PASS — repository is clean, files=1 checked" "$TMP_WORK/sym_ok.log"
+
+    rm "$REPO/linked.py"
+    : > "$REPO/scripts/check/repo_hygiene_forbidden_extensions_baseline.txt"
+fi
+rm -f "$TMP_WORK/probe_target" "$TMP_WORK/probe_link"
+
+# 4h. Empty src/ Simple source inventory -> ERROR (rc=2)
+rm "$REPO/src/lib/common/example/ok.spl"
+rc=0
+sh "$GUARD" --root "$REPO" > "$TMP_WORK/empty_src.log" 2>&1 || rc=$?
+assert_rc "empty src inventory exits 2" 2 "$rc"
+assert_grep "empty src inventory prints canonical ERROR verdict" "ERROR — nothing was checked (empty Simple source inventory)" "$TMP_WORK/empty_src.log"
+
+echo "Summary: pass=$PASS_COUNT fail=$FAIL_COUNT"
+if [ "$FAIL_COUNT" -ne 0 ]; then
+    echo "FAIL — $FAIL_COUNT assertion(s) failed ($PASS_COUNT passed)"
+    exit 1
+fi
+echo "PASS — $PASS_COUNT assertion(s) passed"
+exit 0
