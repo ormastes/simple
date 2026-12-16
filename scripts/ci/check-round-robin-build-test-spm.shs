@@ -1,0 +1,762 @@
+#!/bin/sh
+# Round-Robin CI Precheck (<5 min): rotating core bin/lib check+build+test
+# under the no-crash contract + rotating SPM downloadable package check.
+#
+# Usage:
+#   sh scripts/ci/check-round-robin-build-test-spm.shs [OPTIONS]
+#
+# Options:
+#   --selftest                  Run offline contract & slot self-tests
+#   --slot <auto|0..5>          Rotating bin/lib slot (default: auto)
+#   --spm-slot <auto|all|0..7>  SPM ecosystem check scope (default: auto)
+#   --phase-floor <3|4>         Minimum compiler phase floor (default: 3)
+#   --profile <auto|debug|release> Build profile override (default: auto)
+#   --compiler <path>           Explicit compiler binary path
+#   --runner <path>             Optional full-CLI runner for `run`/`test`
+#   --budget-sec <N>            Elapsed wall-clock budget in seconds (default: 270)
+#   --strict-tests              Treat TEST_FAIL_NO_CRASH as failure
+#   --output <receipt.sdn>      Write structured SDN receipt
+#   --root <dir>                Repository root (default: inferred from script)
+#   --targets <file.sdn>        Targets SDN path (default: <root>/config/ci/round_robin_targets.sdn)
+#   -h, --help                  Show this help
+set -eu
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+DEFAULT_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd -P)
+
+SELFTEST=0
+SLOT_ARG="auto"
+SPM_SLOT_ARG="auto"
+PHASE_FLOOR="3"
+PROFILE_ARG="auto"
+COMPILER_ARG=""
+RUNNER_ARG=""
+BUDGET_SEC="270"
+STRICT_TESTS=0
+OUTPUT_PATH=""
+ROOT_DIR="$DEFAULT_ROOT"
+TARGETS_FILE=""
+
+usage() {
+    sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --selftest)
+            SELFTEST=1
+            shift
+            ;;
+        --slot)
+            [ $# -ge 2 ] || { echo "ERROR: --slot requires a value" >&2; exit 2; }
+            SLOT_ARG=$2
+            shift 2
+            ;;
+        --slot=*)
+            SLOT_ARG=${1#--slot=}
+            shift
+            ;;
+        --spm-slot)
+            [ $# -ge 2 ] || { echo "ERROR: --spm-slot requires a value" >&2; exit 2; }
+            SPM_SLOT_ARG=$2
+            shift 2
+            ;;
+        --spm-slot=*)
+            SPM_SLOT_ARG=${1#--spm-slot=}
+            shift
+            ;;
+        --phase-floor)
+            [ $# -ge 2 ] || { echo "ERROR: --phase-floor requires a value" >&2; exit 2; }
+            PHASE_FLOOR=$2
+            shift 2
+            ;;
+        --phase-floor=*)
+            PHASE_FLOOR=${1#--phase-floor=}
+            shift
+            ;;
+        --profile)
+            [ $# -ge 2 ] || { echo "ERROR: --profile requires a value" >&2; exit 2; }
+            PROFILE_ARG=$2
+            shift 2
+            ;;
+        --profile=*)
+            PROFILE_ARG=${1#--profile=}
+            shift
+            ;;
+        --compiler)
+            [ $# -ge 2 ] || { echo "ERROR: --compiler requires a value" >&2; exit 2; }
+            COMPILER_ARG=$2
+            shift 2
+            ;;
+        --compiler=*)
+            COMPILER_ARG=${1#--compiler=}
+            shift
+            ;;
+        --runner)
+            [ $# -ge 2 ] || { echo "ERROR: --runner requires a value" >&2; exit 2; }
+            RUNNER_ARG=$2
+            shift 2
+            ;;
+        --runner=*)
+            RUNNER_ARG=${1#--runner=}
+            shift
+            ;;
+        --budget-sec)
+            [ $# -ge 2 ] || { echo "ERROR: --budget-sec requires a value" >&2; exit 2; }
+            BUDGET_SEC=$2
+            shift 2
+            ;;
+        --budget-sec=*)
+            BUDGET_SEC=${1#--budget-sec=}
+            shift
+            ;;
+        --strict-tests)
+            STRICT_TESTS=1
+            shift
+            ;;
+        --output)
+            [ $# -ge 2 ] || { echo "ERROR: --output requires a value" >&2; exit 2; }
+            OUTPUT_PATH=$2
+            shift 2
+            ;;
+        --output=*)
+            OUTPUT_PATH=${1#--output=}
+            shift
+            ;;
+        --root)
+            [ $# -ge 2 ] || { echo "ERROR: --root requires a value" >&2; exit 2; }
+            ROOT_DIR=$2
+            shift 2
+            ;;
+        --root=*)
+            ROOT_DIR=${1#--root=}
+            shift
+            ;;
+        --targets)
+            [ $# -ge 2 ] || { echo "ERROR: --targets requires a value" >&2; exit 2; }
+            TARGETS_FILE=$2
+            shift 2
+            ;;
+        --targets=*)
+            TARGETS_FILE=${1#--targets=}
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "ERROR: unknown argument: $1" >&2
+            exit 2
+            ;;
+    esac
+done
+
+case "$PHASE_FLOOR" in
+    3|4) ;;
+    *) echo "ERROR: --phase-floor must be 3 or 4, got '$PHASE_FLOOR'" >&2; exit 2 ;;
+esac
+case "$PROFILE_ARG" in
+    auto|debug|release) ;;
+    *) echo "ERROR: --profile must be auto, debug, or release, got '$PROFILE_ARG'" >&2; exit 2 ;;
+esac
+case "$BUDGET_SEC" in
+    ''|*[!0-9]*) echo "ERROR: --budget-sec must be a positive integer, got '$BUDGET_SEC'" >&2; exit 2 ;;
+esac
+
+# --- Pure helpers (exercised by --selftest and live runs) ---
+
+detect_host_triple_and_platform() {
+    _os=$(uname -s 2>/dev/null || echo Linux)
+    _arch=$(uname -m 2>/dev/null || echo x86_64)
+    case "$_arch" in
+        amd64) _arch="x86_64" ;;
+        arm64) _arch="aarch64" ;;
+    esac
+    case "$_os" in
+        Linux)
+            HOST_PLATFORM="linux-${_arch}"
+            HOST_TRIPLE="${_arch}-unknown-linux-gnu"
+            ;;
+        Darwin)
+            if [ "$_arch" = "aarch64" ]; then
+                HOST_PLATFORM="darwin-arm64"
+            else
+                HOST_PLATFORM="darwin-${_arch}"
+            fi
+            HOST_TRIPLE="${_arch}-apple-darwin-macho"
+            ;;
+        FreeBSD)
+            HOST_PLATFORM="freebsd-${_arch}"
+            HOST_TRIPLE="${_arch}-unknown-freebsd-elf"
+            ;;
+        *)
+            HOST_PLATFORM="linux-${_arch}"
+            HOST_TRIPLE="${_arch}-unknown-linux-gnu"
+            ;;
+    esac
+}
+
+select_slot_index() {
+    _ssi_arg=$1
+    _ssi_total=${2:-6}
+    case "$_ssi_arg" in
+        auto)
+            if [ -n "${CI_RR_SLOT:-}" ]; then
+                echo $(( CI_RR_SLOT % _ssi_total ))
+            elif [ -n "${GITHUB_RUN_NUMBER:-}" ]; then
+                case "$GITHUB_RUN_NUMBER" in
+                    ''|*[!0-9]*) echo $(( ($(date -u +%s) / 14400) % _ssi_total )) ;;
+                    *) echo $(( GITHUB_RUN_NUMBER % _ssi_total )) ;;
+                esac
+            else
+                _ssi_bucket=${CI_RR_EPOCH_BUCKET:-$(( $(date -u +%s) / 14400 ))}
+                echo $(( _ssi_bucket % _ssi_total ))
+            fi
+            ;;
+        *[!0-9]*)
+            echo "ERROR: invalid --slot '$_ssi_arg' (expected auto or 0..$((_ssi_total - 1)))" >&2
+            return 2
+            ;;
+        *)
+            if [ "$_ssi_arg" -lt 0 ] || [ "$_ssi_arg" -ge "$_ssi_total" ]; then
+                echo "ERROR: --slot '$_ssi_arg' out of range 0..$((_ssi_total - 1))" >&2
+                return 2
+            fi
+            echo "$_ssi_arg"
+            ;;
+    esac
+}
+
+select_spm_slots() {
+    _sss_arg=$1
+    _sss_bin_slot=$2
+    _sss_total=${3:-8}
+    case "$_sss_arg" in
+        auto)
+            _s1=$(( _sss_bin_slot % _sss_total ))
+            _s2=$(( (_sss_bin_slot + 4) % _sss_total ))
+            if [ "$_s1" = "$_s2" ]; then
+                echo "$_s1"
+            else
+                echo "$_s1 $_s2"
+            fi
+            ;;
+        all)
+            _i=0
+            _out=""
+            while [ "$_i" -lt "$_sss_total" ]; do
+                _out="${_out:+$_out }$_i"
+                _i=$((_i + 1))
+            done
+            echo "$_out"
+            ;;
+        *[!0-9]*)
+            echo "ERROR: invalid --spm-slot '$_sss_arg' (expected auto, all, or 0..$((_sss_total - 1)))" >&2
+            return 2
+            ;;
+        *)
+            if [ "$_sss_arg" -lt 0 ] || [ "$_sss_arg" -ge "$_sss_total" ]; then
+                echo "ERROR: --spm-slot '$_sss_arg' out of range 0..$((_sss_total - 1))" >&2
+                return 2
+            fi
+            echo "$_sss_arg"
+            ;;
+    esac
+}
+
+CRASH_SIG_RE='SIGSEGV|SIGABRT|SIGILL|SIGBUS|Segmentation fault|panic:|stack overflow|Assertion failed|core dumped|fatal runtime error|Aborted \(core dumped\)'
+
+# Classifies exit code + log against the no-crash contract.
+# Prints PASS | TEST_FAIL_NO_CRASH | CRASH
+# Returns 0 when gate allows it, 1 when gate must fail.
+classify_no_crash_outcome() {
+    _cno_rc=$1
+    _cno_log=$2
+    _cno_strict=${3:-0}
+
+    if [ "$_cno_rc" -eq 124 ] || [ "$_cno_rc" -ge 128 ]; then
+        echo "CRASH"
+        return 1
+    fi
+    if [ -f "$_cno_log" ] && grep -Eiq "$CRASH_SIG_RE" "$_cno_log"; then
+        echo "CRASH"
+        return 1
+    fi
+    if [ "$_cno_rc" -eq 0 ]; then
+        echo "PASS"
+        return 0
+    fi
+    echo "TEST_FAIL_NO_CRASH"
+    if [ "$_cno_strict" -eq 1 ]; then
+        return 1
+    fi
+    return 0
+}
+
+parse_bin_lib_slot() {
+    _pbs_file=$1
+    _pbs_slot=$2
+    awk -F',' -v target="$_pbs_slot" '
+        function trim(s) {
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", s)
+            if (substr(s, 1, 1) == "\"" && substr(s, length(s), 1) == "\"") {
+                s = substr(s, 2, length(s) - 2)
+            }
+            return s
+        }
+        /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+        /^bin_lib_slots[[:space:]]*\|/ { in_tbl = 1; next }
+        /^[a-zA-Z0-9_]+[[:space:]]*\|/ { in_tbl = 0; next }
+        in_tbl {
+            s = trim($1)
+            if (s == target) {
+                printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", trim($1), trim($2), trim($3), trim($4), trim($5), trim($6), trim($7), trim($8)
+                exit 0
+            }
+        }
+    ' "$_pbs_file"
+}
+
+parse_spm_slot() {
+    _pss_file=$1
+    _pss_slot=$2
+    awk -F',' -v target="$_pss_slot" '
+        function trim(s) {
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", s)
+            if (substr(s, 1, 1) == "\"" && substr(s, length(s), 1) == "\"") {
+                s = substr(s, 2, length(s) - 2)
+            }
+            return s
+        }
+        /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+        /^spm_ecosystem_slots[[:space:]]*\|/ { in_tbl = 1; next }
+        /^[a-zA-Z0-9_]+[[:space:]]*\|/ { in_tbl = 0; next }
+        in_tbl {
+            s = trim($1)
+            if (s == target) {
+                printf "%s\t%s\t%s\t%s\t%s\t%s\n", trim($1), trim($2), trim($3), trim($4), trim($5), trim($6)
+                exit 0
+            }
+        }
+    ' "$_pss_file"
+}
+
+# Verify a single SPM package download via $RUNNER_BIN (when run-capable) or git fallback
+run_spm_download_check() {
+    _rsd_root=$1
+    _rsd_compiler=$2
+    _rsd_runner=$3
+    _rsd_pkg=$4
+    _rsd_repo=$5
+    _rsd_branch=$6
+    _rsd_check_path=$7
+    _rsd_has_run=$8
+    _rsd_out_log=$9
+
+    _rsd_ws=$(mktemp -d "${TMPDIR:-/tmp}/ci-spm-check.XXXXXX")
+    _rsd_t0=$(date +%s)
+    _rsd_mode="spm_cli"
+    _rsd_rc=0
+
+    if [ "$_rsd_has_run" -eq 1 ]; then
+        (
+            cd "$_rsd_ws"
+            SIMPLE_LIB="$_rsd_root/src" \
+            SIMPLE_PACKAGES_DIR="$_rsd_ws/pkgs" \
+            timeout 60 "$_rsd_runner" run "$_rsd_root/src/app/spm/main.spl" -- install "$_rsd_pkg"
+        ) >"$_rsd_out_log" 2>&1 || _rsd_rc=$?
+    else
+        _rsd_mode="git_fallback_no_run"
+        mkdir -p "$_rsd_ws/pkgs"
+        timeout 60 git clone --depth 1 --branch "$_rsd_branch" -- "$_rsd_repo" "$_rsd_ws/pkgs/$_rsd_pkg" >"$_rsd_out_log" 2>&1 || _rsd_rc=$?
+    fi
+
+    _rsd_t1=$(date +%s)
+    SPM_CHECK_ELAPSED=$((_rsd_t1 - _rsd_t0))
+    SPM_CHECK_MODE="$_rsd_mode"
+    SPM_MANIFEST_OK="false"
+
+    if [ "$_rsd_rc" -ne 0 ]; then
+        rm -rf "$_rsd_ws"
+        return 1
+    fi
+    if grep -Eiq "$CRASH_SIG_RE" "$_rsd_out_log"; then
+        rm -rf "$_rsd_ws"
+        return 1
+    fi
+
+    _rsd_pkg_dir="$_rsd_ws/pkgs/$_rsd_pkg"
+    if [ ! -d "$_rsd_pkg_dir" ]; then
+        rm -rf "$_rsd_ws"
+        return 1
+    fi
+    if [ -f "$_rsd_pkg_dir/package.sdn" ] && [ -s "$_rsd_pkg_dir/package.sdn" ]; then
+        SPM_MANIFEST_OK="true"
+    elif [ -f "$_rsd_pkg_dir/simple.sdn" ] && [ -s "$_rsd_pkg_dir/simple.sdn" ]; then
+        SPM_MANIFEST_OK="true"
+    else
+        rm -rf "$_rsd_ws"
+        return 1
+    fi
+    if [ "$_rsd_mode" = "spm_cli" ] && [ ! -s "$_rsd_pkg_dir/.simple-spm-install.sdn" ]; then
+        rm -rf "$_rsd_ws"
+        return 1
+    fi
+    if [ "$_rsd_mode" = "git_fallback_no_run" ] && [ -n "$_rsd_check_path" ] && [ ! -s "$_rsd_pkg_dir/$_rsd_check_path" ]; then
+        rm -rf "$_rsd_ws"
+        return 1
+    fi
+
+    rm -rf "$_rsd_ws"
+    return 0
+}
+
+run_selftest() {
+    echo "=== Running check-round-robin-build-test-spm.shs --selftest ==="
+    _st_dir=$(mktemp -d "${TMPDIR:-/tmp}/ci-rr-selftest.XXXXXX")
+    trap 'rm -rf "$_st_dir"' EXIT
+
+    # (a) Deterministic slot selection & SPM rotation
+    for run_num in 0 1 2 3 4 5 6 7; do
+        s=$(GITHUB_RUN_NUMBER="$run_num" CI_RR_SLOT="" select_slot_index auto 6)
+        exp=$((run_num % 6))
+        [ "$s" = "$exp" ] || { echo "SELFTEST FAIL: run $run_num -> slot $s != $exp" >&2; exit 1; }
+        spms=$(select_spm_slots auto "$s" 8)
+        exp1=$((s % 8))
+        exp2=$(((s + 4) % 8))
+        [ "$spms" = "$exp1 $exp2" ] || { echo "SELFTEST FAIL: slot $s -> spms '$spms' != '$exp1 $exp2'" >&2; exit 1; }
+    done
+    all_spms=$(select_spm_slots all 0 8)
+    [ "$all_spms" = "0 1 2 3 4 5 6 7" ] || { echo "SELFTEST FAIL: all_spms='$all_spms'" >&2; exit 1; }
+    echo "PASS (a): deterministic round-robin slot selection & SPM rotation"
+
+    # (b) No-crash contract classification
+    : > "$_st_dir/clean.log"
+    printf 'Assertion failed: x == 1\n' > "$_st_dir/assert.log"
+    printf 'panic: out of bounds\n' > "$_st_dir/panic.log"
+    printf 'Segmentation fault (core dumped)\n' > "$_st_dir/segv.log"
+
+    res=$(classify_no_crash_outcome 0 "$_st_dir/clean.log" 0)
+    [ "$res" = "PASS" ] || { echo "SELFTEST FAIL: exit 0 -> $res" >&2; exit 1; }
+
+    res=$(classify_no_crash_outcome 1 "$_st_dir/clean.log" 0)
+    [ "$res" = "TEST_FAIL_NO_CRASH" ] || { echo "SELFTEST FAIL: exit 1 non-strict -> $res" >&2; exit 1; }
+
+    if classify_no_crash_outcome 1 "$_st_dir/clean.log" 1 >/dev/null; then
+        echo "SELFTEST FAIL: exit 1 strict should fail" >&2
+        exit 1
+    fi
+    if classify_no_crash_outcome 139 "$_st_dir/clean.log" 0 >/dev/null; then
+        echo "SELFTEST FAIL: exit 139 SIGSEGV should fail" >&2
+        exit 1
+    fi
+    if classify_no_crash_outcome 124 "$_st_dir/clean.log" 0 >/dev/null; then
+        echo "SELFTEST FAIL: exit 124 timeout should fail" >&2
+        exit 1
+    fi
+    if classify_no_crash_outcome 1 "$_st_dir/panic.log" 0 >/dev/null; then
+        echo "SELFTEST FAIL: panic signature should fail" >&2
+        exit 1
+    fi
+    if classify_no_crash_outcome 1 "$_st_dir/segv.log" 0 >/dev/null; then
+        echo "SELFTEST FAIL: segv signature should fail" >&2
+        exit 1
+    fi
+    if classify_no_crash_outcome 1 "$_st_dir/assert.log" 0 >/dev/null; then
+        echo "SELFTEST FAIL: Assertion failed signature should fail" >&2
+        exit 1
+    fi
+    echo "PASS (b): no-crash contract (PASS vs TEST_FAIL_NO_CRASH vs CRASH/timeout/panic)"
+
+    # (c) Mock SPM download pass vs failure
+    mkdir -p "$_st_dir/mock_root/src/app/spm"
+    : > "$_st_dir/mock_root/src/app/spm/main.spl"
+    cat > "$_st_dir/mock_runner_pass" <<'EOF'
+#!/bin/sh
+pkg=$5
+mkdir -p "$SIMPLE_PACKAGES_DIR/$pkg"
+printf 'package:\n  id: %s\n  version: 0.1.0\n' "$pkg" > "$SIMPLE_PACKAGES_DIR/$pkg/package.sdn"
+printf 'schema: simple-spm-ecosystem-install/1\npackage_id: "%s"\n' "$pkg" > "$SIMPLE_PACKAGES_DIR/$pkg/.simple-spm-install.sdn"
+exit 0
+EOF
+    chmod +x "$_st_dir/mock_runner_pass"
+    cat > "$_st_dir/mock_runner_fail_empty" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+    chmod +x "$_st_dir/mock_runner_fail_empty"
+    cat > "$_st_dir/mock_runner_fail_rc" <<'EOF'
+#!/bin/sh
+echo "network error" >&2
+exit 1
+EOF
+    chmod +x "$_st_dir/mock_runner_fail_rc"
+
+    run_spm_download_check "$_st_dir/mock_root" "" "$_st_dir/mock_runner_pass" "simple-payment" "https://example.invalid/repo" "main" "src/card/card_validator.spl" 1 "$_st_dir/spm_pass.log" || {
+        echo "SELFTEST FAIL: mock SPM pass failed" >&2
+        exit 1
+    }
+    if run_spm_download_check "$_st_dir/mock_root" "" "$_st_dir/mock_runner_fail_empty" "simple-payment" "https://example.invalid/repo" "main" "src/card/card_validator.spl" 1 "$_st_dir/spm_empty.log"; then
+        echo "SELFTEST FAIL: mock SPM empty manifest should fail" >&2
+        exit 1
+    fi
+    if run_spm_download_check "$_st_dir/mock_root" "" "$_st_dir/mock_runner_fail_rc" "simple-payment" "https://example.invalid/repo" "main" "src/card/card_validator.spl" 1 "$_st_dir/spm_rc.log"; then
+        echo "SELFTEST FAIL: mock SPM exit 1 should fail" >&2
+        exit 1
+    fi
+    echo "PASS (c): mock SPM downloadable pass vs failure"
+
+    # (d) SDN parser sanity on real targets file if present
+    if [ -f "$ROOT_DIR/config/ci/round_robin_targets.sdn" ]; then
+        row0=$(parse_bin_lib_slot "$ROOT_DIR/config/ci/round_robin_targets.sdn" 0)
+        [ -n "$row0" ] || { echo "SELFTEST FAIL: failed parsing bin_lib_slot 0" >&2; exit 1; }
+        sp0=$(parse_spm_slot "$ROOT_DIR/config/ci/round_robin_targets.sdn" 7)
+        [ -n "$sp0" ] || { echo "SELFTEST FAIL: failed parsing spm_ecosystem_slots 7" >&2; exit 1; }
+        echo "PASS (d): round_robin_targets.sdn parsing verified"
+    fi
+    echo "SELFTEST_STATUS: PASS"
+}
+
+if [ "$SELFTEST" -eq 1 ]; then
+    run_selftest
+    exit 0
+fi
+
+# --- Live Check Execution ---
+
+START_TS=$(date +%s)
+ROOT_DIR=$(CDPATH= cd -- "$ROOT_DIR" && pwd -P)
+[ -n "$TARGETS_FILE" ] || TARGETS_FILE="$ROOT_DIR/config/ci/round_robin_targets.sdn"
+[ -f "$TARGETS_FILE" ] || { echo "ERROR: missing targets file: $TARGETS_FILE" >&2; exit 2; }
+
+detect_host_triple_and_platform
+
+resolve_compiler() {
+    if [ -n "$COMPILER_ARG" ]; then
+        if [ -x "$COMPILER_ARG" ]; then
+            echo "$COMPILER_ARG"
+            return 0
+        fi
+        _alt="$(dirname -- "$COMPILER_ARG")/bin/$(basename -- "$COMPILER_ARG")"
+        if [ -x "$_alt" ]; then
+            echo "$_alt"
+            return 0
+        fi
+        echo "ERROR: --compiler not executable: $COMPILER_ARG" >&2
+        return 1
+    fi
+    _rel_bin="$ROOT_DIR/bin/release/$HOST_TRIPLE/simple"
+    if [ -x "$_rel_bin" ]; then
+        echo "$_rel_bin"
+        return 0
+    fi
+    if [ -f "$ROOT_DIR/scripts/bootstrap/resolve-bootstrap-compiler.shs" ]; then
+        _res=$(cd "$ROOT_DIR" && sh scripts/bootstrap/resolve-bootstrap-compiler.shs --platform "$HOST_PLATFORM" --min-phase "$PHASE_FLOOR" 2>/dev/null || true)
+        _picked=$(printf '%s\n' "$_res" | awk '{print $1}')
+        if [ -n "$_picked" ] && [ -x "$_picked" ]; then
+            echo "$_picked"
+            return 0
+        fi
+    fi
+    if [ -f "$ROOT_DIR/scripts/release/deploy-gh-rc-local.shs" ]; then
+        _dest="$ROOT_DIR/build/ci/gh-rc-sdk"
+        if sh "$ROOT_DIR/scripts/release/deploy-gh-rc-local.shs" --platform "$HOST_PLATFORM" --root "$ROOT_DIR" --dest "$_dest" >/dev/null 2>&1; then
+            if [ -x "$_dest/simple" ]; then
+                echo "$_dest/simple"
+                return 0
+            fi
+        fi
+    fi
+    if [ -x "$ROOT_DIR/bin/simple" ]; then
+        echo "$ROOT_DIR/bin/simple"
+        return 0
+    fi
+    echo "ERROR: could not resolve compiler binary (phase >= $PHASE_FLOOR)" >&2
+    return 1
+}
+
+SIMPLE_BIN=$(resolve_compiler)
+
+# Probe whether SIMPLE_BIN supports `run` / `test` (full CLI) or is bootstrap-only (`compile` / `native-build`)
+compiler_supports_run() {
+    _csr_bin=$1
+    _csr_help=$("$_csr_bin" --help 2>&1 || true)
+    if printf '%s\n' "$_csr_help" | grep -Eq '^[[:space:]]*(simple )?test[[:space:]]|Usage:|Run source file'; then
+        return 0
+    fi
+    return 1
+}
+
+RUNNER_BIN=""
+HAS_RUN=0
+if [ -n "$RUNNER_ARG" ]; then
+    [ -x "$RUNNER_ARG" ] || { echo "ERROR: --runner not executable: $RUNNER_ARG" >&2; exit 2; }
+    RUNNER_BIN="$RUNNER_ARG"
+    HAS_RUN=1
+elif [ -n "${SIMPLE_RUNNER_BIN:-}" ] && [ -x "${SIMPLE_RUNNER_BIN:-}" ]; then
+    RUNNER_BIN="$SIMPLE_RUNNER_BIN"
+    HAS_RUN=1
+elif compiler_supports_run "$SIMPLE_BIN"; then
+    RUNNER_BIN="$SIMPLE_BIN"
+    HAS_RUN=1
+elif [ -x "$ROOT_DIR/bin/simple" ]; then
+    RUNNER_BIN="$ROOT_DIR/bin/simple"
+    HAS_RUN=1
+fi
+
+SLOT=$(select_slot_index "$SLOT_ARG" 6)
+SLOT_ROW=$(parse_bin_lib_slot "$TARGETS_FILE" "$SLOT")
+[ -n "$SLOT_ROW" ] || { echo "ERROR: slot $SLOT not found in $TARGETS_FILE" >&2; exit 2; }
+
+SLOT_NAME=$(printf '%s' "$SLOT_ROW" | cut -f2)
+SLOT_ENTRY=$(printf '%s' "$SLOT_ROW" | cut -f3)
+SLOT_PROFILE=$(printf '%s' "$SLOT_ROW" | cut -f4)
+SLOT_PHASE=$(printf '%s' "$SLOT_ROW" | cut -f5)
+SLOT_CHECK_PATHS=$(printf '%s' "$SLOT_ROW" | cut -f6)
+SLOT_TEST_SPEC=$(printf '%s' "$SLOT_ROW" | cut -f7)
+SLOT_BUILD_CMD=$(printf '%s' "$SLOT_ROW" | cut -f8)
+
+if [ "$PROFILE_ARG" != "auto" ]; then
+    SLOT_PROFILE="$PROFILE_ARG"
+fi
+
+if [ "$SLOT_PROFILE" = "debug" ]; then
+    OPT_FLAG="--opt-level=none"
+else
+    OPT_FLAG="--opt-level=aggressive"
+fi
+
+WORK_TMP=$(mktemp -d "${TMPDIR:-/tmp}/ci-rr-run.XXXXXX")
+trap 'rm -rf "$WORK_TMP"' EXIT
+mkdir -p "$ROOT_DIR/build/ci"
+
+echo "=== Round-Robin CI Precheck ==="
+echo "slot=$SLOT ($SLOT_NAME) profile=$SLOT_PROFILE phase_floor=$PHASE_FLOOR compiler=$SIMPLE_BIN runner=${RUNNER_BIN:-none} budget=${BUDGET_SEC}s"
+
+# 1. Build slot target
+BUILD_STATUS="PASS"
+BUILD_LOG="$WORK_TMP/build.log"
+BUILD_CMD_EFF=$(printf '%s' "$SLOT_BUILD_CMD" | sed "s|\\\$SIMPLE_BIN|$SIMPLE_BIN|g; s|--opt-level=[^ ]*|$OPT_FLAG|g")
+echo "[1/3] Build: $BUILD_CMD_EFF"
+BUILD_RC=0
+(cd "$ROOT_DIR" && SIMPLE_LIB="$ROOT_DIR/src" timeout 90 sh -c "$BUILD_CMD_EFF") >"$BUILD_LOG" 2>&1 || BUILD_RC=$?
+BUILD_CLASS=$(classify_no_crash_outcome "$BUILD_RC" "$BUILD_LOG" 1 || true)
+if [ "$BUILD_RC" -ne 0 ] || [ "$BUILD_CLASS" = "CRASH" ]; then
+    BUILD_STATUS="FAIL(rc=$BUILD_RC,$BUILD_CLASS)"
+    echo "BUILD FAILED ($BUILD_STATUS):" >&2
+    tail -n 20 "$BUILD_LOG" >&2
+fi
+
+# 2. Check core lib / frontend paths assigned to this slot
+CHECK_STATUS="PASS"
+CHECK_LOG="$WORK_TMP/check.log"
+: > "$CHECK_LOG"
+OLD_IFS=$IFS
+IFS=':'
+for _cp in $SLOT_CHECK_PATHS; do
+    [ -n "$_cp" ] || continue
+    echo "[2/3] Check-compile: $_cp"
+    _cp_out="$WORK_TMP/$(basename -- "$_cp" .spl).smf"
+    _cp_rc=0
+    (cd "$ROOT_DIR" && SIMPLE_LIB="$ROOT_DIR/src" timeout 60 "$SIMPLE_BIN" compile "$_cp" --format=smf "$OPT_FLAG" -o "$_cp_out") >>"$CHECK_LOG" 2>&1 || _cp_rc=$?
+    _cp_class=$(classify_no_crash_outcome "$_cp_rc" "$CHECK_LOG" 1 || true)
+    if [ "$_cp_rc" -ne 0 ] || [ "$_cp_class" = "CRASH" ]; then
+        CHECK_STATUS="FAIL($_cp,rc=$_cp_rc)"
+        echo "CHECK FAILED ($CHECK_STATUS):" >&2
+        tail -n 20 "$CHECK_LOG" >&2
+        break
+    fi
+done
+IFS=$OLD_IFS
+
+# 3. Test representative spec under no-crash contract
+TEST_STATUS="PASS"
+TEST_RC=0
+TEST_LOG="$WORK_TMP/test.log"
+if [ "$HAS_RUN" -eq 1 ]; then
+    echo "[3/3] Test (no-crash contract): $SLOT_TEST_SPEC"
+    (cd "$ROOT_DIR" && SIMPLE_LIB="$ROOT_DIR/src" timeout 60 "$RUNNER_BIN" test "$SLOT_TEST_SPEC" --mode=interpreter) >"$TEST_LOG" 2>&1 || TEST_RC=$?
+    if TEST_STATUS=$(classify_no_crash_outcome "$TEST_RC" "$TEST_LOG" "$STRICT_TESTS"); then
+        TEST_GATE_OK=1
+    else
+        TEST_GATE_OK=0
+    fi
+    echo "  test_status=$TEST_STATUS rc=$TEST_RC"
+else
+    echo "[3/3] Test (bootstrap-only mode: no test runner): verifying spec $SLOT_TEST_SPEC"
+    if [ -s "$ROOT_DIR/$SLOT_TEST_SPEC" ]; then
+        TEST_STATUS="SKIPPED_BOOTSTRAP_NO_TEST_RUNNER"
+        TEST_GATE_OK=1
+    else
+        TEST_STATUS="FAIL_MISSING_SPEC"
+        TEST_GATE_OK=0
+    fi
+fi
+
+# 4. SPM downloadable check
+SPM_SLOTS=$(select_spm_slots "$SPM_SLOT_ARG" "$SLOT" 8)
+SPM_ROWS_FILE="$WORK_TMP/spm_rows.txt"
+: > "$SPM_ROWS_FILE"
+SPM_ALL_OK=1
+
+for _ss in $SPM_SLOTS; do
+    _srow=$(parse_spm_slot "$TARGETS_FILE" "$_ss")
+    [ -n "$_srow" ] || { echo "ERROR: spm_ecosystem_slots $_ss missing" >&2; exit 2; }
+    _spkg=$(printf '%s' "$_srow" | cut -f2)
+    _srepo=$(printf '%s' "$_srow" | cut -f3)
+    _sbranch=$(printf '%s' "$_srow" | cut -f4)
+    _scheck=$(printf '%s' "$_srow" | cut -f5)
+    echo "[SPM $_ss] Checking downloadable install: $_spkg ($_srepo @ $_sbranch)"
+    _slog="$WORK_TMP/spm_${_ss}.log"
+    if run_spm_download_check "$ROOT_DIR" "$SIMPLE_BIN" "$RUNNER_BIN" "$_spkg" "$_srepo" "$_sbranch" "$_scheck" "$HAS_RUN" "$_slog"; then
+        _sstatus="PASS"
+    else
+        _sstatus="FAIL"
+        SPM_ALL_OK=0
+        echo "SPM CHECK FAILED for $_spkg:" >&2
+        tail -n 20 "$_slog" >&2
+    fi
+    printf '  %s, %s, %s, %s, %s, %s\n' "$_ss" "$_spkg" "$_sstatus" "$SPM_CHECK_MODE" "$SPM_CHECK_ELAPSED" "$SPM_MANIFEST_OK" >> "$SPM_ROWS_FILE"
+done
+
+END_TS=$(date +%s)
+ELAPSED_SEC=$((END_TS - START_TS))
+BUDGET_STATUS="OK"
+if [ "$ELAPSED_SEC" -gt "$BUDGET_SEC" ]; then
+    BUDGET_STATUS="EXCEEDED"
+fi
+
+OVERALL_STATUS="PASS"
+if [ "$BUILD_STATUS" != "PASS" ] || [ "$CHECK_STATUS" != "PASS" ] || [ "$TEST_GATE_OK" -ne 1 ] || [ "$SPM_ALL_OK" -ne 1 ] || [ "$BUDGET_STATUS" != "OK" ]; then
+    OVERALL_STATUS="FAIL"
+fi
+
+if [ -n "$OUTPUT_PATH" ]; then
+    mkdir -p "$(dirname -- "$OUTPUT_PATH")"
+    {
+        echo "schema: simple-ci-round-robin-receipt-v1"
+        echo "status: $OVERALL_STATUS"
+        echo "slot: $SLOT"
+        echo "slot_name: $SLOT_NAME"
+        echo "entry: $SLOT_ENTRY"
+        echo "profile: $SLOT_PROFILE"
+        echo "phase_floor: $PHASE_FLOOR"
+        echo "compiler: $SIMPLE_BIN"
+        echo "runner: ${RUNNER_BIN:-none}"
+        echo "elapsed_sec: $ELAPSED_SEC"
+        echo "budget_sec: $BUDGET_SEC"
+        echo "budget_status: $BUDGET_STATUS"
+        echo "build_status: $BUILD_STATUS"
+        echo "check_status: $CHECK_STATUS"
+        echo "test_status: $TEST_STATUS"
+        echo "test_exit_code: $TEST_RC"
+        echo "strict_tests: $STRICT_TESTS"
+        echo ""
+        echo "spm_results |slot, pkg, status, mode, elapsed_sec, manifest_ok|"
+        cat "$SPM_ROWS_FILE"
+    } > "$OUTPUT_PATH"
+fi
+
+echo "=== Receipt Summary: status=$OVERALL_STATUS elapsed=${ELAPSED_SEC}s/${BUDGET_SEC}s build=$BUILD_STATUS check=$CHECK_STATUS test=$TEST_STATUS ==="
+[ "$OVERALL_STATUS" = "PASS" ]
