@@ -28,9 +28,6 @@ fn _free_port() -> i64:
     val _ = listener.close()
     port
 
-fn _always_stop() -> bool:
-    true
-
 fn _serve_on_thread(args: StopLoopArgs, server: SimpleHttpServer) -> i64:
     """Bind on the worker (listener fds belong to the opening thread under the
     interpreter), run serve_loop, then publish done=1 once it returns."""
@@ -85,14 +82,22 @@ describe "sync http server — serve_loop stops without an incoming connection":
                 val _ = l.close()
             Err(_): fail("port {port} still bound after serve_loop returned")
 
-    it "returns when the stop predicate fires while idle":
+    it "polls the stop predicate every tick and returns after it flips while idle":
         val port = _free_port()
         expect(port).to_be_greater_than(0)
         val addr = "127.0.0.1:{port}"
-        val server = SimpleHttpServer.new("127.0.0.1", port.to_i32(), Router.new()).with_stop_predicate(_always_stop)
+        val flag = atomic_i64_new(0)
+        val server = SimpleHttpServer.new("127.0.0.1", port.to_i32(), Router.new()).with_stop_predicate(\: flag.load(MemoryOrdering.Acquire) != 0)
         val args = StopLoopArgs(addr: addr, done: atomic_i64_new(0))
         expect(_serve_on_thread(args, server)).to_be_greater_than(-1)
+        # Idle with the predicate false: the loop must still be running.
+        thread_sleep(300)
+        expect(args.done.load(MemoryOrdering.Acquire)).to_equal(0)
+        val flip_at = time_now_monotonic_ms()
+        flag.store(1, MemoryOrdering.Release)
         val state = _wait_done(args.done, 3000)
+        val waited = time_now_monotonic_ms() - flip_at
         if state == 0:
             _wake(addr)
         expect(state).to_equal(1)
+        expect(waited).to_be_less_than(1000)
