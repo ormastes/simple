@@ -1,0 +1,76 @@
+# Default whole-tree RSS budget for a native-build worker pool (owner rule
+# 2026-12-07: coordinator + all workers fit 6 GiB) and the admitted worker
+# count it yields. Pure arithmetic only: budgets and estimates are injected.
+# Bug: doc/08_tracking/bug/native_build_tree_rss_no_default_budget_2026-12-16.sdn
+
+use std.spec
+use app.cli.shard_mem_clamp.{SHARD_TREE_RSS_DEFAULT_BUDGET_KIB_V1,
+    shard_tree_declared_budget_kib_for_v1, shard_pool_tree_worker_budget_kib_v1,
+    shard_pool_admitted_peer_count_v1, shard_pool_live_estimate_kib_v1,
+    shard_pool_estimate_budget_cap_kib_v1, shard_worker_subtree_peak_kib_v1,
+    shard_worker_exported_cap_kib_v1}
+
+val GIB: i64 = 1048576
+val HOST_KIB: i64 = 126 * 1048576
+
+# Workers a pool with `threads` slots may hold at once: whole-tree budget
+# minus the measured coordinator, priced at `est_kib` per worker subtree.
+fn admitted(threads: i64, declared_kb: i64, rss_cap_kb: i64, cgroup_kb: i64,
+        host_kb: i64, coordinator_kb: i64, est_kib: i64) -> i64:
+    val tree_kb = shard_tree_declared_budget_kib_for_v1(declared_kb, rss_cap_kb, host_kb)
+    val worker_budget = shard_pool_tree_worker_budget_kib_v1(tree_kb, rss_cap_kb, cgroup_kb, coordinator_kb)
+    val est = shard_pool_live_estimate_kib_v1(est_kib, 0, est_kib, est_kib, 0,
+        shard_pool_estimate_budget_cap_kib_v1(-1, worker_budget))
+    shard_pool_admitted_peer_count_v1(threads, threads, -1, 0, worker_budget, est)
+
+describe "default whole-tree RSS budget":
+    it "is 6 GiB when nothing is declared":
+        expect(SHARD_TREE_RSS_DEFAULT_BUDGET_KIB_V1).to_equal(6 * GIB)
+        expect(shard_tree_declared_budget_kib_for_v1(0, 0, HOST_KIB)).to_equal(6 * GIB)
+        expect(shard_tree_declared_budget_kib_for_v1(0, 0, 0)).to_equal(6 * GIB)
+
+    it "shrinks to a host smaller than 6 GiB":
+        expect(shard_tree_declared_budget_kib_for_v1(0, 0, 4 * GIB)).to_equal(4 * GIB)
+
+    it "leaves an explicitly declared budget or enforced cap alone":
+        expect(shard_tree_declared_budget_kib_for_v1(50 * GIB, 0, HOST_KIB)).to_equal(50 * GIB)
+        expect(shard_tree_declared_budget_kib_for_v1(2 * GIB, 0, HOST_KIB)).to_equal(2 * GIB)
+        expect(shard_tree_declared_budget_kib_for_v1(0, 31 * GIB, HOST_KIB)).to_equal(0)
+
+describe "admitted workers under the tree budget":
+    it "admits fewer than --threads=4 when 4 measured workers exceed 6 GiB":
+        # 2026-12-16 repro: coordinator 1.7 GiB, worker subtree ~3.4 GiB.
+        val got = admitted(4, 0, 0, 0, HOST_KIB, 1782579, 3565158)
+        expect(got).to_equal(1)
+        expect(got < 4).to_be_true()
+
+    it "admits two when two measured subtrees fit beside the coordinator":
+        expect(admitted(4, 0, 0, 0, HOST_KIB, 1 * GIB, 2 * GIB)).to_equal(2)
+
+    it "keeps every requested worker when the measured subtrees are small":
+        expect(admitted(4, 0, 0, 0, HOST_KIB, 1 * GIB, 1 * GIB)).to_equal(4)
+
+    it "serialises to one worker, never zero, when the coordinator fills the budget":
+        expect(admitted(4, 0, 0, 0, HOST_KIB, 8 * GIB, 3 * GIB)).to_equal(1)
+        expect(admitted(4, 0, 0, 0, HOST_KIB, 5 * GIB, 3 * GIB)).to_equal(1)
+
+    it "takes the cgroup when it is tighter than the default":
+        expect(admitted(4, 0, 0, 4 * GIB, HOST_KIB, 1 * GIB, 1 * GIB)).to_equal(2)
+
+    it "does not shrink an explicitly declared larger budget":
+        expect(admitted(4, 60 * GIB, 0, 0, HOST_KIB, 2 * GIB, 3 * GIB)).to_equal(4)
+
+describe "worker subtree peak":
+    it "prices a worker at its whole subtree, not the 300 MB wrapper":
+        # wrapper HWM 300 MB, live subtree (wrapper + batch child) 3.4 GiB
+        expect(shard_worker_subtree_peak_kib_v1(307200, 3565158)).to_equal(3565158)
+
+    it "keeps the root high-water mark once its children are gone":
+        expect(shard_worker_subtree_peak_kib_v1(2097152, 307200)).to_equal(2097152)
+        expect(shard_worker_subtree_peak_kib_v1(0, 0)).to_equal(0)
+
+describe "per-child retention cap":
+    it "never falls below the measured floor when the admission price is clamped small":
+        expect(shard_worker_exported_cap_kib_v1(0)).to_equal(1 * GIB)
+        expect(shard_worker_exported_cap_kib_v1(102400)).to_equal(1 * GIB)
+        expect(shard_worker_exported_cap_kib_v1(3 * GIB)).to_equal(3 * GIB)
