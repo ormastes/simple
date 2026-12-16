@@ -1,0 +1,388 @@
+#!/bin/sh
+# Hermetic unit suite for Wave 4 Lane N check-script vacuity and em-dash
+# verdict hardening. Exercises clean PASS (rc=0), sabotage FAIL (rc=1), and
+# missing/unreadable/empty input ERROR (rc=2) across all 10 hardened scripts.
+set -eu
+
+REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/check-vacuity-wave.XXXXXX")
+trap 'rm -rf "$WORK"' EXIT HUP INT TERM
+
+PASSED=0
+FAILED=0
+
+assert_case() {
+    label=$1
+    want_rc=$2
+    want_pat=$3
+    shift 3
+
+    out="$WORK/case_${PASSED}_${FAILED}.out"
+    got_rc=0
+    "$@" >"$out" 2>&1 || got_rc=$?
+    if [ "$got_rc" -ne "$want_rc" ]; then
+        echo "CASE FAIL [$label]: expected rc=$want_rc, got rc=$got_rc" >&2
+        cat "$out" >&2
+        FAILED=$((FAILED + 1))
+        return 1
+    fi
+    last_line=$(tail -n 1 "$out")
+    case "$last_line" in
+        *"$want_pat"*)
+            PASSED=$((PASSED + 1))
+            return 0
+            ;;
+        *)
+            echo "CASE FAIL [$label]: last stdout/err line '$last_line' missing '$want_pat'" >&2
+            cat "$out" >&2
+            FAILED=$((FAILED + 1))
+            return 1
+            ;;
+    esac
+}
+
+mkdir -p "$WORK/errbin"
+cat > "$WORK/errbin/grep" <<'SH'
+#!/bin/sh
+exit 2
+SH
+cat > "$WORK/errbin/awk" <<'SH'
+#!/bin/sh
+exit 2
+SH
+chmod +x "$WORK/errbin/grep" "$WORK/errbin/awk"
+
+mkdir -p "$WORK/s1/partial/src/runtime/platform" "$WORK/s1/partial_bin"
+cat > "$WORK/s1/partial/src/runtime/platform/platform_win.h" <<'C'
+int64_t rt_process_spawn_async(const char* cmd, const char** args, int64_t n) {
+    return rt_process_spawn_async_owned_windows(cmd, args, n);
+}
+C
+cat > "$WORK/s1/partial/src/runtime/win_err.c" <<'C'
+int64_t rt_process_spawn_async(const char* cmd, const char** args, int64_t n) {
+    BOOL started = CreateProcessW(a, l, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+    return 1;
+}
+C
+cat > "$WORK/s1/partial_bin/grep" <<'SH'
+#!/bin/sh
+for a in "$@"; do
+  case "$a" in *win_err.c) exit 2 ;; esac
+done
+for p in /usr/bin/grep /bin/grep; do
+  [ -x "$p" ] && exec "$p" "$@"
+done
+exit 2
+SH
+chmod +x "$WORK/s1/partial_bin/grep"
+
+# ---------------------------------------------------------------------------
+# 1. check-windows-async-stdio-transport.shs
+# ---------------------------------------------------------------------------
+S1="$REPO_ROOT/scripts/check/check-windows-async-stdio-transport.shs"
+mkdir -p "$WORK/s1/good/src/runtime/platform" "$WORK/s1/space/src/runtime/sub dir" \
+         "$WORK/s1/bad/src/runtime/platform" "$WORK/s1/empty/src/runtime"
+cat > "$WORK/s1/good/src/runtime/platform/platform_win.h" <<'C'
+int64_t rt_process_spawn_async(const char* cmd, const char** args, int64_t n) {
+    return rt_process_spawn_async_owned_windows(cmd, args, n);
+}
+C
+cat > "$WORK/s1/space/src/runtime/sub dir/win_spawn.c" <<'C'
+int64_t rt_process_spawn_async(const char* cmd, const char** args, int64_t n) {
+    UpdateProcThreadAttribute(at, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, s, sizeof(s), NULL, NULL);
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    BOOL ok = CreateProcessW(a, l, NULL, NULL, TRUE, EXTENDED_STARTUPINFO_PRESENT, NULL, NULL, &startup.StartupInfo, &pi);
+    return 1;
+}
+C
+cat > "$WORK/s1/bad/src/runtime/platform/platform_win.h" <<'C'
+int64_t rt_process_spawn_async(const char* cmd, const char** args, int64_t n) {
+    BOOL started = CreateProcessW(a, l, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+    return 1;
+}
+C
+
+assert_case "s1-selftest" 0 "PASS — 6 selftest fixture(s) checked" sh "$S1" --selftest
+assert_case "s1-pass" 0 "PASS — 1 Windows spawn definition(s) checked" \
+    sh "$S1" --root "$WORK/s1/good"
+assert_case "s1-pass-spaces" 0 "PASS — 1 Windows spawn definition(s) checked" \
+    sh "$S1" --root "$WORK/s1/space"
+assert_case "s1-fail" 1 "FAIL — 1 Windows spawn definition(s) checked" \
+    sh "$S1" --root "$WORK/s1/bad"
+assert_case "s1-error-empty" 2 "ERROR — nothing was checked:" \
+    sh "$S1" --root "$WORK/s1/empty"
+assert_case "s1-error-grep" 2 "ERROR — nothing was checked:" \
+    env PATH="$WORK/errbin:$PATH" sh "$S1" --root "$WORK/s1/good"
+assert_case "s1-error-partial-grep" 2 "ERROR — nothing was checked:" \
+    env PATH="$WORK/s1/partial_bin:$PATH" sh "$S1" --root "$WORK/s1/partial"
+assert_case "s1-error-bad-arg" 2 "ERROR — nothing was checked:" \
+    sh "$S1" --root
+
+# ---------------------------------------------------------------------------
+# 2. check-stage3-resume-source-policy.shs
+# ---------------------------------------------------------------------------
+S2="$REPO_ROOT/scripts/check/check-stage3-resume-source-policy.shs"
+mkdir -p "$WORK/s2/good/scripts/bootstrap/lib" "$WORK/s2/bad/scripts/bootstrap/lib" "$WORK/s2/empty"
+cp "$REPO_ROOT/scripts/bootstrap/lib/stage3-source-policy.shs" "$WORK/s2/good/scripts/bootstrap/lib/"
+cp "$REPO_ROOT/scripts/bootstrap/resume-stage3-from-admitted.sh" "$WORK/s2/good/scripts/bootstrap/"
+cp "$REPO_ROOT/scripts/bootstrap/lib/stage3-source-policy.shs" "$WORK/s2/bad/scripts/bootstrap/lib/"
+sed 's/--stage3-source-policy-v1/--dropped/g' \
+    "$REPO_ROOT/scripts/bootstrap/resume-stage3-from-admitted.sh" > "$WORK/s2/bad/scripts/bootstrap/resume-stage3-from-admitted.sh"
+
+assert_case "s2-selftest" 0 "PASS — 4 selftest fixture(s) checked" sh "$S2" --selftest
+assert_case "s2-pass" 0 "PASS — 9 invariant(s) checked" \
+    sh "$S2" --root "$WORK/s2/good"
+assert_case "s2-fail" 1 "FAIL — 9 invariant(s) checked" \
+    sh "$S2" --root "$WORK/s2/bad"
+assert_case "s2-error-missing" 2 "ERROR — nothing was checked:" \
+    sh "$S2" --root "$WORK/s2/empty"
+assert_case "s2-error-grep" 2 "ERROR — nothing was checked:" \
+    env PATH="$WORK/errbin:$PATH" sh "$S2" --root "$WORK/s2/good"
+
+# ---------------------------------------------------------------------------
+# 3. check-poll-unwrap-bl-edges.shs
+# ---------------------------------------------------------------------------
+S3="$REPO_ROOT/scripts/check/check-poll-unwrap-bl-edges.shs"
+mkdir -p "$WORK/s3"
+cat > "$WORK/s3/good.txt" <<'D'
+0000000000001000 <_lib__x__find_linker_path>:
+    1004: 94000010     bl      0x1100 <_rt_unwrap_or_trap>
+0000000000001040 <_lib__nogc_async_mut__async__poll__Poll.unwrap>:
+    1044: 94000012     bl      0x1040 <_lib__nogc_async_mut__async__poll__Poll.unwrap>
+D
+cat > "$WORK/s3/bad.txt" <<'D'
+0000000000001000 <_lib__x__find_linker_path>:
+    1004: 94000010     bl      0x1040 <_lib__nogc_async_mut__async__poll__Poll.unwrap>
+0000000000002000 <_lib__y__other>:
+    2004: 94000010     bl      0x1040 <_lib__nogc_async_mut__async__poll__Poll.unwrap>
+D
+: > "$WORK/s3/empty.txt"
+
+assert_case "s3-selftest" 0 "PASS — 3 selftest fixture(s) checked" sh "$S3" --selftest
+assert_case "s3-pass" 0 "PASS — 2 function(s) scanned" sh "$S3" --disasm "$WORK/s3/good.txt"
+assert_case "s3-fail" 1 "FAIL — 2 function(s) scanned, 2 call edge(s)" sh "$S3" --disasm "$WORK/s3/bad.txt"
+assert_case "s3-error-empty" 2 "ERROR — nothing was checked:" sh "$S3" --disasm "$WORK/s3/empty.txt"
+assert_case "s3-error-missing" 2 "ERROR — nothing was checked:" sh "$S3" --disasm "$WORK/s3/absent.txt"
+assert_case "s3-error-awk" 2 "ERROR — nothing was checked:" \
+    env PATH="$WORK/errbin:$PATH" sh "$S3" --disasm "$WORK/s3/good.txt"
+
+# ---------------------------------------------------------------------------
+# 4. check-native-smoke-fixture.shs
+# ---------------------------------------------------------------------------
+S4="$REPO_ROOT/scripts/check/check-native-smoke-fixture.shs"
+mkdir -p "$WORK/s4"
+: > "$WORK/s4/f.spl"
+cat > "$WORK/s4/good" <<'SH'
+#!/bin/sh
+out=""
+while [ "$#" -gt 0 ]; do [ "$1" = --output ] && out=$2; shift; done
+printf '#!/bin/sh\necho OK_SMOKE\n' > "$out"
+chmod +x "$out"
+SH
+cat > "$WORK/s4/wrong" <<'SH'
+#!/bin/sh
+out=""
+while [ "$#" -gt 0 ]; do [ "$1" = --output ] && out=$2; shift; done
+printf '#!/bin/sh\necho BAD_SMOKE\n' > "$out"
+chmod +x "$out"
+SH
+cat > "$WORK/s4/diagfail" <<'SH'
+#!/bin/sh
+echo "clean failure" >&2
+exit 1
+SH
+chmod +x "$WORK/s4/good" "$WORK/s4/wrong" "$WORK/s4/diagfail"
+
+assert_case "s4-selftest" 0 "PASS — 8 selftest fixture(s) checked" sh "$S4" --selftest
+assert_case "s4-pass" 0 "PASS — 1 fixture(s) built natively and run" \
+    sh "$S4" --bin "$WORK/s4/good" --fixture "$WORK/s4/f.spl" --expect OK_SMOKE
+assert_case "s4-fail" 1 "FAIL — stdout differs from expectation" \
+    sh "$S4" --bin "$WORK/s4/wrong" --fixture "$WORK/s4/f.spl" --expect OK_SMOKE
+assert_case "s4-error-missing-bin" 2 "ERROR — nothing was checked:" \
+    sh "$S4" --bin "$WORK/s4/absent" --fixture "$WORK/s4/f.spl" --expect OK_SMOKE
+assert_case "s4-error-grep" 2 "ERROR — nothing was checked:" \
+    env PATH="$WORK/errbin:$PATH" sh "$S4" --bin "$WORK/s4/diagfail" --fixture "$WORK/s4/f.spl" --diagnostic clean
+
+# ---------------------------------------------------------------------------
+# 5. check-llm-acceptance-trial.shs
+# ---------------------------------------------------------------------------
+S5="$REPO_ROOT/scripts/check/check-llm-acceptance-trial.shs"
+mkdir -p "$WORK/s5/repo/test/fixtures/llm_acceptance/selftest" "$WORK/s5/empty"
+cat > "$WORK/s5/repo/test/fixtures/llm_acceptance/selftest/valid_trial.sdn" <<'SDN'
+trial:
+  id: trial_001
+  status: example
+  task_id: t1
+  model: m1
+  model_version: v1
+  project_revision: abc
+  sdk_revision: def
+  retrieved_pages: p1
+  import_evidence: use std.spec.*
+  sdk_host: hosted
+  failure_class: none
+  run_number: 1
+  test_discovery_count: 3
+  time_to_first_passing_change_s: 10
+  retries: 0
+  invented_apis: 0
+  maintainer_interventions: 0
+  cmd: run 0 simple run x.spl
+  cmd: import 0 use std.spec.*
+  cmd: baseline 0 simple test
+  cmd: mutant 1 simple test
+  cmd: restore 0 simple test
+SDN
+sed 's/^  cmd: mutant 1/  cmd: mutant 0/' \
+    "$WORK/s5/repo/test/fixtures/llm_acceptance/selftest/valid_trial.sdn" \
+    > "$WORK/s5/repo/test/fixtures/llm_acceptance/selftest/invalid_trial.sdn"
+
+assert_case "s5-pass" 0 "PASS — 1 trial(s) checked, 0 invalid" \
+    sh "$S5" "$WORK/s5/repo/test/fixtures/llm_acceptance/selftest/valid_trial.sdn"
+assert_case "s5-fail" 1 "FAIL — 1 trial(s) checked, 1 invalid" \
+    sh "$S5" "$WORK/s5/repo/test/fixtures/llm_acceptance/selftest/invalid_trial.sdn"
+assert_case "s5-selftest" 0 "PASS — selftest 12 case(s), all verdicts as expected" \
+    env ROOT_DIR="$WORK/s5/repo" sh "$S5" --selftest
+assert_case "s5-error-missing-selftest" 2 "ERROR — nothing was checked:" \
+    env ROOT_DIR="$WORK/s5/empty" sh "$S5" --selftest
+assert_case "s5-error-missing-file" 2 "ERROR — nothing was checked:" \
+    sh "$S5" "$WORK/s5/absent.sdn"
+assert_case "s5-error-awk" 2 "ERROR — nothing was checked:" \
+    env PATH="$WORK/errbin:$PATH" sh "$S5" "$WORK/s5/repo/test/fixtures/llm_acceptance/selftest/valid_trial.sdn"
+
+# ---------------------------------------------------------------------------
+# 6. check-stdlib-invoking-tree-wins.shs
+# ---------------------------------------------------------------------------
+S6="$REPO_ROOT/scripts/check/check-stdlib-invoking-tree-wins.shs"
+mkdir -p "$WORK/s6/repo/src/lib/nogc_async_mut" "$WORK/s6/empty"
+printf 'fn existing() -> i64:\n    1\n' > "$WORK/s6/repo/src/lib/nogc_async_mut/async_core.spl"
+printf '#!/bin/sh\necho 888\n' > "$WORK/s6/winner"
+printf '#!/bin/sh\necho 0\n' > "$WORK/s6/foreign"
+chmod +x "$WORK/s6/winner" "$WORK/s6/foreign"
+
+assert_case "s6-selftest" 0 "PASS — 3 selftest fixture(s) checked" \
+    env ROOT_DIR="$WORK/s6/repo" sh "$S6" --selftest
+assert_case "s6-pass" 0 "PASS — 1 probe checked" \
+    env ROOT_DIR="$WORK/s6/repo" sh "$S6" "$WORK/s6/winner"
+assert_case "s6-fail" 1 "FAIL — 1 probe checked" \
+    env ROOT_DIR="$WORK/s6/repo" sh "$S6" "$WORK/s6/foreign"
+assert_case "s6-error-missing-bin" 2 "ERROR — nothing was checked:" \
+    env ROOT_DIR="$WORK/s6/repo" sh "$S6" "$WORK/s6/absent"
+assert_case "s6-error-missing-src" 2 "ERROR — nothing was checked:" \
+    env ROOT_DIR="$WORK/s6/empty" sh "$S6" "$WORK/s6/winner"
+
+# ---------------------------------------------------------------------------
+# 7. check-bootstrap-user-collect-parent.shs
+# ---------------------------------------------------------------------------
+S7="$REPO_ROOT/scripts/check/check-bootstrap-user-collect-parent.shs"
+mkdir -p "$WORK/s7/good/src/os/kernel/scheduler" \
+         "$WORK/s7/bad_missing/src/os/kernel/scheduler" \
+         "$WORK/s7/bad_forbid/src/os/kernel/scheduler" \
+         "$WORK/s7/empty"
+printf '    capabilities: caps, parent: nil,\n' > "$WORK/s7/good/src/os/kernel/scheduler/scheduler_arm_bootstrap.spl"
+cat > "$WORK/s7/good/src/os/kernel/scheduler/scheduler_task_mgmt.spl" <<'SPL'
+val synthetic_bootstrap_collect = parent_id.id == 0 and child_id.id != 0 and child_id.id != 0xFFFFFFFFFFFFFFFF
+if parent_slot < 0 and not synthetic_bootstrap_collect:
+    pass
+if synthetic_bootstrap_collect and task.parent.is_none() and task.is_user and child_matches:
+    pass
+SPL
+cp "$WORK/s7/good/src/os/kernel/scheduler/scheduler_arm_bootstrap.spl" "$WORK/s7/bad_missing/src/os/kernel/scheduler/"
+printf 'fn unrelated():\n    pass\n' > "$WORK/s7/bad_missing/src/os/kernel/scheduler/scheduler_task_mgmt.spl"
+cp "$WORK/s7/good/src/os/kernel/scheduler/scheduler_arm_bootstrap.spl" "$WORK/s7/bad_forbid/src/os/kernel/scheduler/"
+cp "$WORK/s7/good/src/os/kernel/scheduler/scheduler_task_mgmt.spl" "$WORK/s7/bad_forbid/src/os/kernel/scheduler/"
+printf 'if parent_slot < 0:\n    pass\n' >> "$WORK/s7/bad_forbid/src/os/kernel/scheduler/scheduler_task_mgmt.spl"
+
+assert_case "s7-pass" 0 "PASS — 5 bootstrap synthetic-parent collection invariant(s) checked" \
+    sh "$S7" --root "$WORK/s7/good"
+assert_case "s7-fail-missing-pattern" 1 "FAIL — " \
+    sh "$S7" --root "$WORK/s7/bad_missing"
+assert_case "s7-fail-forbidden-pattern" 1 "FAIL — unconditional missing-parent rejection reintroduced" \
+    sh "$S7" --root "$WORK/s7/bad_forbid"
+assert_case "s7-error-missing-file" 2 "ERROR — nothing was checked:" \
+    sh "$S7" --root "$WORK/s7/empty"
+assert_case "s7-error-grep" 2 "ERROR — nothing was checked:" \
+    env PATH="$WORK/errbin:$PATH" sh "$S7" --root "$WORK/s7/good"
+
+# ---------------------------------------------------------------------------
+# 8. check-bootstrap-deploy-generation-authority-contract.shs
+# ---------------------------------------------------------------------------
+S8="$REPO_ROOT/scripts/check/check-bootstrap-deploy-generation-authority-contract.shs"
+mkdir -p "$WORK/s8/bad/scripts/bootstrap" "$WORK/s8/empty"
+cat > "$WORK/s8/bad/scripts/bootstrap/verify-bootstrap-deploy-generation-authority.shs" <<'SH'
+#!/bin/sh
+printf 'stage3-verified\n'
+exit 0
+SH
+
+assert_case "s8-pass" 0 "PASS — 8 deployment authority controls checked" \
+    sh "$S8"
+assert_case "s8-fail" 1 "FAIL — accepted publication with missing-map" \
+    env ROOT_DIR="$WORK/s8/bad" sh "$S8"
+assert_case "s8-error-missing" 2 "ERROR — nothing was checked:" \
+    env ROOT_DIR="$WORK/s8/empty" sh "$S8"
+
+# ---------------------------------------------------------------------------
+# 9. check-electron-simple-web-layout-render-lane-selftest.shs
+# ---------------------------------------------------------------------------
+S9="$REPO_ROOT/scripts/check/check-electron-simple-web-layout-render-lane-selftest.shs"
+mkdir -p "$WORK/s9/empty"
+cat > "$WORK/s9/gate_ok.shs" <<'SH'
+#!/bin/sh
+case "${SIMPLE_BROWSER_RENDER_LANE:-}" in
+  ''|live|blink|vulkan) ;;
+  *)
+    echo "electron_simple_web_layout_reason=invalid-render-lane"
+    exit 1 ;;
+esac
+printf '%s\n' "${SIMPLE_BROWSER_RENDER_LANE:-}" > "$CALL_MARKER"
+if [ "${FIXTURE_MODE:-}" = mismatch ] || [ "${FIXTURE_MODE:-}" = omit ]; then
+  echo "electron_simple_web_layout_reason=simple-render-lane-mismatch-failed"
+  exit 1
+fi
+echo "electron_simple_web_layout_reason=simple-layout-status-failed"
+exit 1
+SH
+cat > "$WORK/s9/gate_bad.shs" <<'SH'
+#!/bin/sh
+echo "electron_simple_web_layout_reason=unexpected-reason"
+exit 0
+SH
+
+assert_case "s9-pass" 0 "PASS — 9 bitmap gate lane contract case(s) checked" \
+    env BITMAP_GATE_UNDER_TEST="$WORK/s9/gate_ok.shs" sh "$S9"
+assert_case "s9-fail" 1 "FAIL — live returned 0, expected 1 / simple-layout-status-failed" \
+    env BITMAP_GATE_UNDER_TEST="$WORK/s9/gate_bad.shs" sh "$S9"
+assert_case "s9-error-missing" 2 "ERROR — nothing was checked:" \
+    env ROOT_DIR="$WORK/s9/empty" sh "$S9"
+
+# ---------------------------------------------------------------------------
+# 10. bootstrap_compiler_headroom_test.shs
+# ---------------------------------------------------------------------------
+S10="$REPO_ROOT/scripts/check/bootstrap_compiler_headroom_test.shs"
+mkdir -p "$WORK/s10/bad/scripts/bootstrap/lib" "$WORK/s10/bad/scripts/resource" \
+         "$WORK/s10/noparser/scripts/bootstrap/lib" "$WORK/s10/noparser/scripts/resource" \
+         "$WORK/s10/empty"
+cat > "$WORK/s10/bad/scripts/bootstrap/lib/tree-rss-policy.shs" <<'SH'
+bootstrap_tree_rss_headroom_facts() { printf 'broken\n'; }
+bootstrap_tree_rss_resolve() { return 0; }
+SH
+cp "$REPO_ROOT/scripts/resource/process-tree-rss-watchdog.pl" "$WORK/s10/bad/scripts/resource/"
+cp "$REPO_ROOT/scripts/bootstrap/lib/tree-rss-policy.shs" "$WORK/s10/noparser/scripts/bootstrap/lib/"
+printf '#!/usr/bin/env perl\n# no sub\n' > "$WORK/s10/noparser/scripts/resource/process-tree-rss-watchdog.pl"
+
+assert_case "s10-pass" 0 "PASS — 27 compiler headroom parser/policy control(s) checked" \
+    sh "$S10"
+assert_case "s10-fail" 1 "FAIL — headroom facts available" \
+    env ROOT_DIR="$WORK/s10/bad" sh "$S10"
+assert_case "s10-error-missing" 2 "ERROR — nothing was checked:" \
+    env ROOT_DIR="$WORK/s10/empty" sh "$S10"
+assert_case "s10-error-noparser" 2 "ERROR — nothing was checked:" \
+    env ROOT_DIR="$WORK/s10/noparser" sh "$S10"
+
+if [ "$FAILED" -ne 0 ]; then
+    echo "FAIL — $PASSED passed, $FAILED failed across 10 hardened check scripts"
+    exit 1
+fi
+[ "$PASSED" -gt 0 ] || { echo "ERROR — nothing was checked"; exit 2; }
+echo "PASS — $PASSED hermetic vacuity/verdict test case(s) passed across 10 hardened scripts, 0 failures"

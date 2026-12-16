@@ -514,3 +514,76 @@ The separate silent failure audit at `5ecfeba4186` reported 1,403 findings
 outside its baseline across 12,055 sites. None named a changed script. TODO
 1277 retains that work and the earlier budget, PID and unsafe-call findings.
 These checks do not verify live GUI, board or accelerator execution.
+
+## 2026-12-16 Wave 4 Lane N (`work/rel100-check-scripts-vacuity-20261216`, `IMPL_SHA` `01b3286398b0`)
+
+Re-derived unique top-level `scripts/check/*.shs` wired in
+`config/check/must_check_gates.sdn`: **313** scripts, **50** lacking conforming
+em-dash verdicts (`(PASS|FAIL|ERROR) —`) at Wave 4 Lane N start (plus 1 of 2
+under `scripts/check/tests/*.shs`).
+
+Hardened **10** self-contained wired check scripts with conforming em-dash
+verdicts (`PASS — <N> ...` exit `0` with nonzero count guard, `FAIL — ...` exit
+`1`, `ERROR — nothing was checked: ...` exit `2`), direct exit-code checks
+without pipeline or `|| true` swallowing, explicit missing/unreadable/empty
+input rejection, and `ROOT_DIR` override support without adding any new
+`scripts/check/*.shs` files or host-construct regressions:
+
+- `scripts/check/check-windows-async-stdio-transport.shs` — converted hyphen
+  verdicts to em-dash; replaced `grep -rlE ... | grep -vE ...` pipeline
+  swallowing with NUL-free file-list enumeration via `find` + direct `grep` and
+  `awk` exit-code checks (`rc > 1` -> `ERROR` `exit 2`, even when earlier files
+  succeeded); handled spaces in paths and strict `--root` parsing; `--selftest`
+  checks 6 fixtures.
+- `scripts/check/check-stage3-resume-source-policy.shs` — converted hyphen
+  verdicts to em-dash; checked `grep` exit codes directly (`rc > 1` -> `ERROR`
+  `exit 2`), validated `--root` and sourced helper presence, checked `sed`/`grep`
+  errors in `--selftest` (4 fixtures).
+- `scripts/check/check-poll-unwrap-bl-edges.shs` — converted hyphen verdicts to
+  em-dash; read `count_edges` `awk` exit status directly instead of
+  `set -- $(count_edges ...)` swallowing read failures into `set -u` mute exits;
+  validated numeric fields and CLI arity (`--selftest` 3 fixtures).
+- `scripts/check/check-native-smoke-fixture.shs` — converted hyphen verdicts to
+  em-dash; guarded missing flag arguments, file/dir setup failures, and
+  `--diagnostic` `grep` `rc > 1` errors as `ERROR` (`exit 2`; `--selftest` 8
+  fixtures).
+- `scripts/check/check-llm-acceptance-trial.shs` — converted hyphen verdicts to
+  em-dash; prevented `awk` `rc >= 2` read/fatal errors from being misclassified as
+  `FAIL` (`exit 1`); added `ROOT_DIR`/`LLM_ACCEPTANCE_FIXTURES` overrides and
+  checked fixture existence + `sed`/`awk` exit codes in `--selftest` so missing
+  fixtures emit `ERROR` (`exit 2`) instead of vacuously passing negative cases.
+- `scripts/check/check-stdlib-invoking-tree-wins.shs` — converted double-hyphen
+  verdicts to em-dash; added `ROOT_DIR` override, safe `${1:-}` option parsing,
+  `trap` cleanup, execution-error (`rc=126/127`) `ERROR` (`exit 2`) handling, and
+  expanded `--selftest` to 3 fixtures (foreign fail, winner pass, missing error).
+- `scripts/check/check-bootstrap-user-collect-parent.shs` — replaced `set -eu`
+  mute aborts, stderr-only `FAIL`, and `grep` `rc=2` fail-open/misclassification
+  with em-dash `PASS`/`FAIL`/`ERROR` verdicts, `--root`/`ROOT_DIR` support, and a
+  5-invariant count guard.
+- `scripts/check/check-bootstrap-deploy-generation-authority-contract.shs` —
+  replaced `set -eu` mute aborts and stderr-only `FAIL` with em-dash verdicts;
+  fixed the vacuous `shasum -a 256 | awk` stub (which yielded `"" == ""` when
+  `shasum` was absent) by using `host_sha256_file` from `scripts/lib/host.shs`
+  with non-empty digest validation (`8` controls checked).
+- `scripts/check/check-electron-simple-web-layout-render-lane-selftest.shs` —
+  replaced `set -eu` mute aborts and non-conforming verdicts with em-dash
+  `PASS`/`FAIL`/`ERROR` verdicts, `ROOT_DIR` override, `grep` `rc > 1` checks,
+  and a positive case-count guard (`9` cases checked).
+- `scripts/check/bootstrap_compiler_headroom_test.shs` — replaced `set -eu` mute
+  aborts and stderr-only `FAIL` with em-dash `PASS`/`FAIL`/`ERROR` verdicts,
+  `ROOT_DIR` override, `perl` extraction error checks, and `grep` `rc > 1`
+  checks (`27` controls checked).
+
+Verification:
+- `test/01_unit/scripts/check_scripts_vacuity_wave_test.shs`: **50/50** hermetic
+  cases passed (`PASS` `rc=0`, sabotage `FAIL` `rc=1`, missing/unreadable/empty
+  input & `grep`/`awk` error `ERROR` `rc=2` across all 10 scripts).
+- Live `sh scripts/check/check-electron-simple-web-layout-render-lane-selftest.shs`:
+  `PASS — 9 bitmap gate lane contract case(s) checked (no rendering/parity claim)`.
+- Red/green mutation tests: (1) weakened partial `grep` `rc > 1` check in
+  `check-windows-async-stdio-transport.shs` -> caught by `s1-error-partial-grep`
+  (`rc=1`); (2) weakened forbidden-pattern check in
+  `check-bootstrap-user-collect-parent.shs` -> caught by `s7-fail-forbidden-pattern`
+  (`rc=1`); restored both and re-verified 50/50 `PASS`.
+- Remaining backlog in `config/check/must_check_gates.sdn`: **40/313** unique
+  top-level `scripts/check/*.shs` still lack em-dash verdicts. Row stays `open`.
