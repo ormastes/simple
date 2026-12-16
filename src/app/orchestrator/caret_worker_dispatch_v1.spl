@@ -13,6 +13,7 @@ use std.common.sdn.value.SdnValue
 use std.common.sdn.encode.sdn_encode_canonical
 use std.common.build_manager.contracts.{builder_identifier_valid_v1, builder_digest_valid_v1}
 use std.nogc_sync_mut.io.tcp.TcpStream
+use std.nogc_sync_mut.sosix.time.sosix_time_now_unix_micros
 
 # reason: Wire inventory fields mirror worker heartbeat timestamps, capacity quotas, and boolean lifecycle flags directly.
 @allow(primitive_api)
@@ -949,6 +950,25 @@ pub fn caret_worker_rpc_write_frame_v1(stream: TcpStream, payload: text) -> Resu
     Ok(true)
 
 pub fn caret_worker_rpc_read_frame_v1(stream: TcpStream) -> Result<text, text>:
+    _caret_worker_rpc_read_frame_until_v1(stream, 0)
+
+# Before each blocking read of a deadline-bounded call: false once the
+# deadline (epoch microseconds; 0 = none) has passed, else the read timeout is
+# shrunk to the time remaining. read_line_bounded reads byte by byte, so the
+# clock is re-checked per line rather than trusting one per-read timeout.
+fn _caret_worker_rpc_arm_deadline_v1(stream: TcpStream, deadline_us: i64) -> bool:
+    if deadline_us <= 0:
+        return true
+    val remaining_ms = (deadline_us - sosix_time_now_unix_micros()) / 1000
+    if remaining_ms <= 0:
+        return false
+    val _rt = stream.set_read_timeout(Some(remaining_ms))
+    val _wt = stream.set_write_timeout(Some(remaining_ms))
+    true
+
+fn _caret_worker_rpc_read_frame_until_v1(stream: TcpStream, deadline_us: i64) -> Result<text, text>:
+    if not _caret_worker_rpc_arm_deadline_v1(stream, deadline_us):
+        return Err("worker-rpc-deadline-exceeded")
     val header = match stream.read_line_bounded(64):
         case Ok(line): line.trim()
         case Err(_): return Err("worker-rpc-read-header-failed")
@@ -959,6 +979,8 @@ pub fn caret_worker_rpc_read_frame_v1(stream: TcpStream) -> Result<text, text>:
     var total_bytes: i64 = 0
     var i = 0
     while i < count:
+        if not _caret_worker_rpc_arm_deadline_v1(stream, deadline_us):
+            return Err("worker-rpc-deadline-exceeded")
         match stream.read_line_bounded(65536):
             case Ok(line):
                 total_bytes = total_bytes + line.byte_len()
@@ -1004,6 +1026,32 @@ pub fn caret_worker_rpc_call_v1(listen_addr: text, token: text, controller_id: t
     val _c = stream.close()
     reply
 
+# The same RPC under one overall budget shared by connect, write and read, for
+# a caller on the single-threaded serve loop (the pre-placement live probe):
+# a worker that accepts and never answers costs at most budget_ms, not 10 s
+# per blocking read.
+# reason: The overall RPC budget is a millisecond duration, as connect_timeout takes.
+@allow(primitive_api)
+pub fn caret_worker_rpc_call_within_v1(listen_addr: text, token: text, controller_id: text,
+        action: text, target: text, args: [text], budget_ms: i64) -> Result<text, text>:
+    if listen_addr == "" or token == "" or controller_id == "" or action == "" or budget_ms <= 0:
+        return Err("worker-rpc-invalid-request")
+    val deadline_us = sosix_time_now_unix_micros() + budget_ms * 1000
+    val stream = match TcpStream.connect_timeout(listen_addr, budget_ms):
+        case Ok(s): s
+        case Err(_): return Err("worker-rpc-connect-failed")
+    if not _caret_worker_rpc_arm_deadline_v1(stream, deadline_us):
+        val _c = stream.close()
+        return Err("worker-rpc-deadline-exceeded")
+    val payload = caret_worker_rpc_encode_request_v1(token, controller_id, action, target, args)
+    val wrote = caret_worker_rpc_write_frame_v1(stream, payload)
+    if wrote.is_err():
+        val _c = stream.close()
+        return Err(wrote.unwrap_err())
+    val reply = _caret_worker_rpc_read_frame_until_v1(stream, deadline_us)
+    val _c = stream.close()
+    reply
+
 export CaretWorkerInventoryRecordV1, CaretLaunchPlanV1, CaretWorkerReceiptV1
 export CaretSessionAllocationV1, CaretControllerDispatchRegistryV1, CaretHostProbeResultV1
 export caret_dispatch_registry_new_v1
@@ -1019,4 +1067,4 @@ export caret_registry_apply_receipt_v1, caret_registry_mark_uncertain_v1
 export caret_registry_mark_dirty_worktree_v1, caret_registry_reconcile_restart_v1
 export caret_registry_relaunch_v1
 export caret_worker_rpc_write_frame_v1, caret_worker_rpc_read_frame_v1
-export caret_worker_rpc_encode_request_v1, caret_worker_rpc_call_v1
+export caret_worker_rpc_encode_request_v1, caret_worker_rpc_call_v1, caret_worker_rpc_call_within_v1

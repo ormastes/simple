@@ -41,7 +41,7 @@ use app.orchestrator.caret_worker_dispatch_v1.{
     caret_worker_listen_addr_check_v1,
     caret_registry_prepare_launch_v1, caret_registry_apply_receipt_checked_v1,
     caret_registry_mark_uncertain_v1, caret_registry_mark_dirty_worktree_v1,
-    caret_registry_reconcile_restart_v1, caret_worker_rpc_call_v1}
+    caret_registry_reconcile_restart_v1, caret_worker_rpc_call_v1, caret_worker_rpc_call_within_v1}
 use app.orchestrator.caret_pane_mux_v1.{
     CaretPaneMuxRegistryV1, pane_mux_registry_new_v1, pane_mux_active_writer_count_v1,
     pane_mux_attach_v1, pane_mux_take_control_v1, pane_mux_release_control_v1,
@@ -291,11 +291,16 @@ fn _orch_caret_probe_to_sdn_v1(p: CaretHostProbeResultV1) -> SdnValue:
 # Live `probe-self` RPC to a registered worker in another process. Workers push
 # no heartbeat, so this pull is their only liveness: an ok reply renews the
 # heartbeat and the placement lease, anything else clears the heartbeat.
+# It runs on the single-threaded serve loop, so the whole RPC is bounded by
+# ORCH_CARET_LIVE_PROBE_BUDGET_MS_V1, well under the cs client's 10 s read: a
+# worker that accepts and never answers is not live (reservations survive).
+const ORCH_CARET_LIVE_PROBE_BUDGET_MS_V1: i64 = 3000
+
 fn _orch_caret_live_probe_worker_v1(reg: CaretControllerDispatchRegistryV1,
         worker_id: text, now_ms: i64) -> CaretControllerDispatchRegistryV1:
     val w = reg.workers[worker_id]
     var alive = false
-    match caret_worker_rpc_call_v1(w.listen_addr, w.token, w.worker_id, "probe-self", "", []):
+    match caret_worker_rpc_call_within_v1(w.listen_addr, w.token, w.worker_id, "probe-self", "", [], ORCH_CARET_LIVE_PROBE_BUDGET_MS_V1):
         case Ok(raw_probe):
             match orchestrator_caret_parse_dict_v1(raw_probe):
                 case Ok(pd): alive = orchestrator_caret_bool_v1(pd, "ok")
