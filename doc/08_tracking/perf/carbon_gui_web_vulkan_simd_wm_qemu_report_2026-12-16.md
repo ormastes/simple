@@ -74,3 +74,21 @@ All scores below were graded by direct visual inspection of the generated PNGs a
 | Icon 1–5 | 16px legibility, 64px craft, family silhouettes, dark pop, light integration | 9.5 | Verified at `16/20/24/32/48/64 px` in `app_icons_catalog_liquid_dark.png` |
 | Icon 6–10 | Cohesion, G2/Satin silhouette curves, clearance, clarity, zero text-in-symbol | 9.4 | Clean `1.5px` rim meniscus, 5 distinct families, external `[Wb]` badges only in legends |
 | **Total** | **30 / 30 Carbon Criteria** | **282.0 / 300 (9.40 avg)** | **PASS (>= 9.0/10 target on all 30 items)** |
+
+## 7. Tracked Visual Capture Gallery
+
+| Domain | Preview (Relative to Repo Root) |
+|---|---|
+| Domain 1: 10-Website Variety vs Chrome 159 | `doc/06_spec/image/03_system/ui/carbon_gui_quality_20261216/web_variety_compare_grid.png` |
+| Domain 2: 60-App + 31-Action Catalog v2 (Liquid Dark) | `doc/06_spec/image/03_system/app/ui/feature/liquid_glass_theme_spec/app_icons_catalog_liquid_dark.png` |
+| Domain 2: 60-App + 31-Action Catalog v2 (Aqua Light) | `doc/06_spec/image/03_system/app/ui/feature/liquid_glass_theme_spec/app_icons_catalog_aqua_light.png` |
+| Domain 2: DHO Spring Motion Proof Strip | `doc/06_spec/image/03_system/ui/carbon_gui_quality_20261216/spring_animation_proof_strip.png` |
+| Domain 3: Engine2D Scalar vs MMX/SSE2/SSE4.2/AVX2 Parity | `doc/06_spec/image/03_system/ui/carbon_gui_quality_20261216/engine2d_scalar_vs_simd_side_by_side.png` |
+| Domain 4: Host WM Desktop (Liquid Dark & Aqua Light) | `doc/06_spec/image/03_system/app/ui/feature/liquid_glass_theme_spec/wm_desktop_liquid_dark.png` |
+| Domain 5: SimpleOS QEMU WM 1280x800 HD | `doc/06_spec/image/03_system/app/ui/feature/liquid_glass_theme_spec/simpleos_qemu_wm_aqua_light.png` |
+| Split Apps: Simple Payment & simple.nvim (`1280x800`) | `doc/06_spec/image/03_system/ui/carbon_gui_quality_20261216/payment_checkout_liquid_dark.png` |
+
+![10-Website Variety vs Chrome 159](../../06_spec/image/03_system/ui/carbon_gui_quality_20261216/web_variety_compare_grid.png)
+![60-App Icon Catalog v2 (Liquid Dark)](../../06_spec/image/03_system/app/ui/feature/liquid_glass_theme_spec/app_icons_catalog_liquid_dark.png)
+![Host WM Desktop (Liquid Dark)](../../06_spec/image/03_system/app/ui/feature/liquid_glass_theme_spec/wm_desktop_liquid_dark.png)
+![SimpleOS QEMU WM 1280x800 HD (Aqua Light)](../../06_spec/image/03_system/app/ui/feature/liquid_glass_theme_spec/simpleos_qemu_wm_aqua_light.png)
