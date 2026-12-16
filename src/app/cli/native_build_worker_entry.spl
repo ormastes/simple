@@ -12,7 +12,11 @@ use compiler.driver.driver_log_helpers.{build_trace_enabled, log_build_trace,
 use compiler.driver.driver_build.native_file_worker_v1.{
     native_file_worker_env_failure_receipt_publish_v1, native_file_worker_role_requested_v1}
 use app.cli.native_build_main.{native_build_file_worker_admitted_entry_v1,
-    native_build_shard_aggregate_fail_reason_v1}
+    native_build_shard_aggregate_fail_reason_v1,
+    native_build_clear_shard_aggregate_fail_reason_v1}
+use app.cli.worker_failure_reason_fallback.{
+    worker_resolve_owner_hint,
+    worker_failure_reason_or_fallback}
 use app.cli.native_build_inherited_worker_authority_v1.{native_build_inherited_worker_admit_v1}
 use compiler.driver.driver_build.native_mir_fork_v1.{
     native_mir_fork_env_memo_reset_v1,
@@ -104,7 +108,22 @@ pub fn run_native_build_worker_entry(args: [text]) -> i64:
         log_build_trace("worker:closure:reused")
     if native_file_worker_role_requested_v1(args):
         match native_build_inherited_worker_admit_v1(args):
-            case Ok(_): return native_build_file_worker_admitted_entry_v1(args)
+            case Ok(_):
+                val fw_rc = native_build_file_worker_admitted_entry_v1(args)
+                if fw_rc != 0:
+                    val fw_owner = worker_resolve_owner_hint(
+                        env_get("SIMPLE_FILE_WORKER_OWNER") ?? "",
+                        env_get("SIMPLE_MIR_SHARD_OWNER") ?? "",
+                        env_get("SIMPLE_HIR_SHARD_OWNER") ?? "",
+                        env_get("SIMPLE_WIN_SHM_WORKER_ID") ?? "")
+                    val fw_reason = worker_failure_reason_or_fallback(
+                        native_build_shard_aggregate_fail_reason_v1(),
+                        "file-worker-admitted-exit",
+                        args,
+                        fw_rc,
+                        fw_owner)
+                    val _r = native_build_worker_publish_failure_receipt_v1(args, fw_rc, fw_reason)
+                return fw_rc
             case Err(reason):
                 eprint("SCV-E-ADMISSION: " + reason)
                 val _r = native_build_worker_publish_failure_receipt_v1(args, 1, reason)
@@ -117,6 +136,7 @@ pub fn run_native_build_worker_entry(args: [text]) -> i64:
         val base_args = win_shm_strip_persistent_flag_v1(opened.user_args)
         log_build_trace("worker:persistent-shm:enter id={worker_id}")
         val task_runner: fn(ShmWorkerTaskV1, WinShmWorkerCacheV1) -> (i64, [text], text) = \task, cache:
+            native_build_clear_shard_aggregate_fail_reason_v1()
             if task.mir_queue != "":
                 val _q = env_set("SIMPLE_MIR_SHARD_QUEUE", task.mir_queue)
             else:
@@ -152,7 +172,14 @@ pub fn run_native_build_worker_entry(args: [text]) -> i64:
             val _ums_after = env_unset("SIMPLE_MIR_SHARD")
             val task_rc = if persistent_shard_rc >= 0: persistent_shard_rc else: raw_rc
             if task_rc != 0:
-                val task_reason = native_build_shard_aggregate_fail_reason_v1()
+                val raw_task_reason = native_build_shard_aggregate_fail_reason_v1()
+                val task_owner = worker_resolve_owner_hint(
+                    env_get("SIMPLE_FILE_WORKER_OWNER") ?? "",
+                    if task.owner != "": task.owner else: (env_get("SIMPLE_MIR_SHARD_OWNER") ?? ""),
+                    env_get("SIMPLE_HIR_SHARD_OWNER") ?? "",
+                    worker_id)
+                val task_reason = worker_failure_reason_or_fallback(
+                    raw_task_reason, "persistent-shm-task", task_args, task_rc, task_owner)
                 val _r = native_build_worker_publish_failure_receipt_v1(task_args, task_rc, task_reason)
                 val no_modules: [text] = []
                 (task_rc, no_modules, "native-build persistent-shm task failed exit={task_rc}")
@@ -160,7 +187,18 @@ pub fn run_native_build_worker_entry(args: [text]) -> i64:
                 (0, task.module_paths, "")
         val loop_rc = win_shm_worker_stdio_loop_v1(worker_id, cache_root, task_runner)
         if loop_rc != 0:
-            val _r = native_build_worker_publish_failure_receipt_v1(base_args, loop_rc, "")
+            val loop_owner = worker_resolve_owner_hint(
+                env_get("SIMPLE_FILE_WORKER_OWNER") ?? "",
+                env_get("SIMPLE_MIR_SHARD_OWNER") ?? "",
+                env_get("SIMPLE_HIR_SHARD_OWNER") ?? "",
+                worker_id)
+            val loop_reason = worker_failure_reason_or_fallback(
+                native_build_shard_aggregate_fail_reason_v1(),
+                "persistent-shm-loop",
+                opened.user_args,
+                loop_rc,
+                loop_owner)
+            val _r = native_build_worker_publish_failure_receipt_v1(base_args, loop_rc, loop_reason)
         log_build_trace("worker:persistent-shm:done rc={loop_rc}")
         return loop_rc
     val rc = cli_native_build_with_environment_variant_policy_v1(
@@ -171,8 +209,20 @@ pub fn run_native_build_worker_entry(args: [text]) -> i64:
         # tail and the stall was undebuggable (bug
         # native_build_file_worker_second_owner_exit1_empty_stderr_2026_12_11).
         # The shard aggregate reason names the pool/shard failure the child
-        # already computed.
-        val fail_reason = native_build_shard_aggregate_fail_reason_v1()
+        # already computed, falling back to a synthesized role/owner/exit reason
+        # when bare shard grandchildren or early failures leave it empty.
+        val raw_fail_reason = native_build_shard_aggregate_fail_reason_v1()
+        val bare_owner = worker_resolve_owner_hint(
+            env_get("SIMPLE_FILE_WORKER_OWNER") ?? "",
+            env_get("SIMPLE_MIR_SHARD_OWNER") ?? "",
+            env_get("SIMPLE_HIR_SHARD_OWNER") ?? "",
+            env_get("SIMPLE_WIN_SHM_WORKER_ID") ?? "")
+        val fail_reason = worker_failure_reason_or_fallback(
+            raw_fail_reason,
+            "worker-entry-exit",
+            opened.user_args,
+            rc,
+            bare_owner)
         val _r = native_build_worker_publish_failure_receipt_v1(opened.user_args, rc, fail_reason)
     log_build_trace("worker:done rc={rc}")
     rc
