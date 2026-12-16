@@ -1,7 +1,8 @@
 # JIT-compiled `native_build_main` (~4.15 GB) + `native_build_worker` (~6.08 GB) OOM-kill under 6 GB cap
 
 **Severity:** P1 (blocks 6 GB site-J gate and seed redeploy)
-**Status:** open
+**Status:** verification_pending
+**Updated:** 2026-12-16 (PR #1 `work/fix-seed-jit-native-build-rss-6gb-20261216`, pending shared seed redeploy)
 **Found by:** seed JIT-demotion verification (`PR #17689`, 2026-12-16)
 **Related:** `native_build_main_jit_demotion_keeps_coordinator_interpreted_2026-12-16`, `seed_efa9a1b_native_build_mcdc_probe_link_undefined_2026-12-15`, `native_build_one_worker_pool_oom_14_modules_6gb_2026-12-16`
 
@@ -17,8 +18,15 @@ However, with JIT active on the rebuilt bootstrap seed (`/home/yoon/dev/simple-b
 2. **`test/01_unit/compiler/50.mir/struct_param_mut_sibling_entry_copy_spec.spl`:**
    - Hits cgroup `oom-kill` under both `MemoryMax=6G` and `MemoryMax=12G` (`simple test` + interpreted test runner + JIT coordinator + JIT worker exceed `12 GiB` combined).
 
+## Fix & Verification (2026-12-16, commit `8cc700c59cc`)
+
+- `exec_core.rs`: release flattened AST, parser/module-loader/module-resolver caches + `release_thread_heap()` before MIR lowering, and release HIR/MIR thread arenas cleanly around codegen.
+- `jit.rs` / `common_backend.rs` / `local_execution.rs` / `shared.rs` / `closure_boxed_entry.rs` / `fresh_closure_factory.rs`: consume `mir.functions` during outlining (`compile_module_consuming` / `expand_with_outlined_consuming`), drop `CodegenBackend` scratch tables via `release_compile_tables` after finalization, and call `release_thread_heap()` in parallel workers.
+- Verified on the rebuilt `--profile bootstrap` seed (built from `src/compiler_rust/` with `vendor/cranelift-jit` 128 MiB arena):
+  - `SIMPLE_JIT_STRICT=1 SIMPLE_JIT_STRICT_ALL=1`: `native_build_main.spl --help` (`exit 0`) and `native_build_worker.spl --help` (`exit 1` internal entrypoint), `0` `[jit-fallback]` demotions.
+  - 1-module `native-build --entry-closure` under `MemoryMax=6G`: **PASS** (`92.39 s`, `5,068,528 KiB` / `4.83 GiB`, output binary printed `ok`).
+  - Direct Site-J `repro.spl` `native-build --entry-closure` (`SIMPLE_BOOTSTRAP=1`) under `MemoryMax=6G`: **PASS** (`93.28 s`, `5,442,044 KiB` / `5.19 GiB` <= `5.5 GiB` target; binary printed `MUTSIB 7 CONTROL 7 MEKEEP 7 MERECV 5 MUTPARAM 101 RET 7 SINK 7 MERET 7 MEITEM 7 DONE`).
+
 ## Next steps
 
-1. Capture phase-by-phase RSS (`parse`, `module_loader`, `hir`, `mir`, `cranelift-jit`, `finalize`, worker spawn) for 1-module `native-build --entry-closure` under `MemoryMax=12G`.
-2. Determine why 1-module `native-build` spawns a separate `6.08 GB` worker instead of staying in-process, and why `native_build_main.spl` JIT compilation reaches `~4.15 GB`.
-3. Cut peak RSS so both 1-module and site-J `native-build` pass under `MemoryMax=6G` (and `< 600 s` for site-J).
+1. Deploy rebuilt seed in Lane B2 (`work/seed-redeploy-untag-20261216`) and verify full Site-J / seed-redeploy acceptance to transition to `fixed`.
