@@ -301,3 +301,13 @@ None of these is a contained, verifiable P3 change on this host. Status: **open*
 
 - Source-verified `src/lib/nogc_sync_mut/test_runner/test_runner_args.spl:437` still defaults `session_daemon = true`.
 - ARM64 Linux (`--mode=interpreter --no-session-daemon`): `test/fixtures/concurrency/conc_a_spec.spl` `1/1 PASS` (13ms internal duration, 1.57s wall). Daemon/client routing overhead remains an owner decision; stays `open`.
+
+
+## 2026-12-16 — Wave 9 Lane Z4 (pure-Simple non-Linux default resolution)
+
+- Added `session_daemon_explicit` and `session_share_explicit` tracking to `TestOptions` (`src/lib/nogc_sync_mut/test_runner/test_runner_types.spl`) and both `parse_test_args` owners (`src/app/test_runner/nogc_sync_mut/test_runner_args.spl`, `src/app/test_runner_new/test_runner_args.spl`), preserving `parse_test_args([])` defaults (`session_daemon = true`, `session_share = true`) and explicit CLI overrides while disabling implicit session-daemon/share defaults when `host_os() != "linux"` via `resolve_session_daemon_options(options, os)`.
+- Wired `resolve_session_daemon_options(..., host_os())` into `src/app/test_runner_new/test_runner_main.spl` (both routing gates, preserving `test_daemon_ensure_responsive(daemon_config)`) and `src/app/test_runner_new/test_runner_client.spl` (`daemon_flag_bypass`, keeping `daemon_host_bypass` precedence), and replaced forwarding wrapper collisions (`test_args_validation_error` / `resolve_parallel_execution_options` in `src/app/test_runner_new/test_runner_args.spl`) with `export use`.
+- Stage-4 (`simple.exe v1.0.0-rc.1 --mode=interpreter`, `SIMPLE_LIB=<wt>/src`):
+  - `test/01_unit/app/test_runner_new/single_spec_daemon_platform_and_poll_backoff_spec.spl`: `11/11 ok` (0 failed); red/green mutation on `resolve_session_daemon_options` caught `16` off-Linux default assertions failing before revert.
+  - CLI exercise on `test/fixtures/concurrency/conc_a_spec.spl`: direct `simple.exe conc_a_spec.spl --mode=interpreter` took `70714ms` (`1/1 ok`, `EXIT=0`), while `simple.exe test conc_a_spec.spl --mode=interpreter` dispatches through prebuilt `Simple Test Runner v0.8.1` (`Session setup: 6ms`, fallback direct child `simple.exe run` + post-run `test_db_lane_main.spl`, `Time: 210975ms`, wall `634073ms`, `EXIT=1` on `rc.1` `<=` error in `test_db_lane_main.spl`) vs `--no-session-daemon` (`Time: 142588ms`, `setup: 5ms`). Prebuilt `simple_test_runner.exe` binary and Rust seed `driver/src/main.rs:256` routing remain outside pure-Simple scope.
+- Status: **open** (seed `driver/src/main.rs:256` routing and Linux `/proc` measurement remain open).

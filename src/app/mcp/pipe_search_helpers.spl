@@ -1,0 +1,499 @@
+# Pure-Simple leaf helpers for `simple_pipe` search parity and single-file / missing-`rg` fallback.
+# Kept free of compiler closure imports so unit tests run in seconds.
+
+use std.io_runtime.{env_get, file_exists, file_read}
+use std.nogc_sync_mut.io.dir_ops.{dir_list}
+use app.io.file_ops.{file_is_regular_no_follow}
+
+fn _pipe_search_max_lines() -> i64:
+    51
+
+# Escape ERE metacharacters in a literal symbol fragment so kind-filtered
+# patterns embed `value` literally inside `^ *fn ...` / `use.*...|import.*...`.
+pub fn pipe_escape_ere_literal(value: text) -> text:
+    var parts: [text] = []
+    for ch in value:
+        if (ch == "." or ch == "^" or ch == "$" or ch == "*" or ch == "+" or ch == "?" or
+            ch == "(" or ch == ")" or ch == "[" or ch == "]" or ch == "{" or ch == "}" or
+            ch == "|" or ch == "\\"):
+            parts.push("\\" + ch)
+        else:
+            parts.push(ch)
+    parts.join("")
+
+pub fn pipe_scope_search_dir(scope: text) -> text:
+    if scope == "test":
+        return "test/"
+    if scope == "all":
+        return "."
+    if scope == "lib":
+        return "src/lib/"
+    if scope == "compiler":
+        return "src/compiler/"
+    if scope == "app":
+        return "src/app/"
+    "src/"
+
+pub fn pipe_build_search_pattern(query: text, kind: text) -> text:
+    if kind == "":
+        return query
+    val eq = pipe_escape_ere_literal(query)
+    if kind == "fn" or kind == "function":
+        return "^ *fn " + eq
+    if kind == "class":
+        return "^ *class " + eq
+    if kind == "struct":
+        return "^ *struct " + eq
+    if kind == "enum":
+        return "^ *enum " + eq
+    if kind == "import" or kind == "use":
+        return "use.*" + eq + "|import.*" + eq
+    if kind == "type":
+        return "^ *(type|alias|class|struct|enum) " + eq
+    query
+
+# Build literal argv for `rg`, using the kind-escaped pattern for both
+# directory-scoped and file-scoped searches.
+pub fn pipe_search_argv(query: text, kind: text, search_dir: text, file: text) -> [text]:
+    val pattern = pipe_build_search_pattern(query, kind)
+    if file != "":
+        return ["-n", "--", pattern, file]
+    ["-n", "--glob", "*.spl", "--", pattern, search_dir]
+
+# Returns "true" when `rg` failed to launch or was absent on PATH (distinct
+# from exit 0 matches, exit 1 no-match, exit 2 invalid-pattern, or timeout).
+pub fn pipe_is_missing_binary_status(exit_code_text: text, stderr_text: text) -> text:
+    if exit_code_text == "127":
+        return "true"
+    if exit_code_text == "-1":
+        if stderr_text.ends_with("\nTIMEOUT\n") or stderr_text.ends_with("Process timed out"):
+            return "false"
+        if stderr_text.ends_with("ms]") and stderr_text.contains("[TIMEOUT: Process killed after "):
+            return "false"
+        return "true"
+    if stderr_text.contains("command not found"):
+        return "true"
+    "false"
+
+pub fn pipe_search_source_text(source: text, query: text, kind: text) -> text:
+    if source == "" or query.contains("\n"):
+        return ""
+    val lines = source.split("\n")
+    var total = lines.len()
+    if total > 0 and lines[total - 1] == "":
+        total = total - 1
+    val max_lines = _pipe_search_max_lines()
+    var out_parts: [text] = []
+    var matches: i64 = 0
+    var idx: i64 = 0
+    while idx < total and matches < max_lines:
+        var line = lines[idx]
+        if line.ends_with("\r"):
+            line = line.substring(0, line.byte_len() - 1)
+        if _pipe_line_matches(line, query, kind):
+            out_parts.push(str(idx + 1) + ":" + line + "\n")
+            matches = matches + 1
+        idx = idx + 1
+    out_parts.join("")
+
+pub fn pipe_has_binary_on_path(cmd: text) -> text:
+    if cmd == "":
+        return "false"
+    val os_val = env_get("OS")
+    val is_win = os_val.contains("Windows")
+    if cmd.contains("/") or cmd.contains("\\"):
+        if file_exists(cmd):
+            return "true"
+        if is_win and file_exists(cmd + ".exe"):
+            return "true"
+        return "false"
+    val path_env = env_get("PATH")
+    if path_env == "":
+        return "false"
+    val sep = if is_win: ";" else: ":"
+    for raw_dir in path_env.split(sep):
+        val dir = raw_dir.trim().replace("\"", "")
+        if dir == "":
+            continue
+        val slash = if dir.ends_with("/") or dir.ends_with("\\"): "" else: "/"
+        val candidate = dir + slash + cmd
+        if file_exists(candidate):
+            return "true"
+        if is_win:
+            if file_exists(candidate + ".exe") or file_exists(candidate + ".cmd") or file_exists(candidate + ".bat"):
+                return "true"
+    "false"
+
+pub fn pipe_search_file(file: text, query: text, kind: text) -> text:
+    if file == "" or query.contains("\n"):
+        return ""
+    if not file_exists(file) or not file_is_regular_no_follow(file):
+        return ""
+    val source = file_read(file)
+    if source == "":
+        return ""
+    pipe_search_source_text(source, query, kind)
+
+pub fn pipe_search_dir(search_dir: text, query: text, kind: text) -> text:
+    if search_dir == "" or query.contains("\n"):
+        return ""
+    if file_exists(search_dir) and file_is_regular_no_follow(search_dir):
+        return pipe_search_file(search_dir, query, kind)
+    val root_entries = dir_list(search_dir)
+    if root_entries.len() == 0:
+        return ""
+    var root = search_dir
+    while root.byte_len() > 1 and root.ends_with("/"):
+        root = root.substring(0, root.byte_len() - 1)
+    val max_lines = _pipe_search_max_lines()
+    var dirs: [text] = [root]
+    var dir_idx: i64 = 0
+    var out_parts: [text] = []
+    var total_matches: i64 = 0
+    while dir_idx < dirs.len() and total_matches < max_lines:
+        val cur = dirs[dir_idx]
+        dir_idx = dir_idx + 1
+        val entries = dir_list(cur)
+        for entry in entries:
+            if total_matches >= max_lines:
+                break
+            if entry == "" or entry == "." or entry == "..":
+                continue
+            val full = if cur == ".": entry else: cur + "/" + entry
+            if entry.ends_with(".spl") and file_exists(full) and file_is_regular_no_follow(full):
+                val source = file_read(full)
+                if source != "":
+                    val lines = source.split("\n")
+                    var total = lines.len()
+                    if total > 0 and lines[total - 1] == "":
+                        total = total - 1
+                    var li: i64 = 0
+                    while li < total and total_matches < max_lines:
+                        var line = lines[li]
+                        if line.ends_with("\r"):
+                            line = line.substring(0, line.byte_len() - 1)
+                        if _pipe_line_matches(line, query, kind):
+                            out_parts.push(full + ":" + str(li + 1) + ":" + line + "\n")
+                            total_matches = total_matches + 1
+                        li = li + 1
+            elif not _pipe_skip_dir_name(entry) and not file_is_regular_no_follow(full):
+                val sub_entries = dir_list(full)
+                if sub_entries.len() > 0:
+                    dirs.push(full)
+    out_parts.join("")
+
+fn _pipe_skip_dir_name(name: text) -> bool:
+    name == ".git" or name == ".jj" or name == ".simple" or name == "build" or name == "target" or name == "node_modules"
+
+fn _pipe_skip_leading_spaces(line: text) -> text:
+    val n = line.byte_len()
+    var i: i64 = 0
+    while i < n and line.byte_at(i) == 32:
+        i = i + 1
+    if i == 0:
+        return line
+    line.substring(i)
+
+fn _pipe_has_keyword_then(line: text, kw: text, needle: text) -> bool:
+    val kw_len = kw.byte_len()
+    val line_len = line.byte_len()
+    if line_len < kw_len:
+        return false
+    var i: i64 = 0
+    while i + kw_len <= line_len:
+        if line.substring(i, i + kw_len) == kw:
+            if needle == "":
+                return true
+            return line.substring(i + kw_len).contains(needle)
+        i = i + 1
+    false
+
+fn _pipe_line_matches(line: text, query: text, kind: text) -> bool:
+    if kind == "fn" or kind == "function":
+        return _pipe_skip_leading_spaces(line).starts_with("fn " + query)
+    if kind == "class":
+        return _pipe_skip_leading_spaces(line).starts_with("class " + query)
+    if kind == "struct":
+        return _pipe_skip_leading_spaces(line).starts_with("struct " + query)
+    if kind == "enum":
+        return _pipe_skip_leading_spaces(line).starts_with("enum " + query)
+    if kind == "import" or kind == "use":
+        return _pipe_has_keyword_then(line, "use", query) or _pipe_has_keyword_then(line, "import", query)
+    if kind == "type":
+        val trimmed = _pipe_skip_leading_spaces(line)
+        return (trimmed.starts_with("type " + query) or
+            trimmed.starts_with("alias " + query) or
+            trimmed.starts_with("class " + query) or
+            trimmed.starts_with("struct " + query) or
+            trimmed.starts_with("enum " + query))
+    if not _pipe_has_ere_meta(query):
+        return line.contains(query)
+    _pipe_ere_matches(line, query)
+
+fn _pipe_has_ere_meta(value: text) -> bool:
+    for ch in value:
+        if (ch == "." or ch == "^" or ch == "$" or ch == "*" or ch == "+" or ch == "?" or
+            ch == "(" or ch == ")" or ch == "[" or ch == "]" or ch == "{" or ch == "}" or
+            ch == "|" or ch == "\\"):
+            return true
+    false
+
+fn _pipe_utf8_char_width(s: text, offset: i64) -> i64:
+    val blen = s.byte_len()
+    if offset >= blen:
+        return 0
+    val b = s.byte_at(offset)
+    var w: i64 = 1
+    if b >= 0xF0:
+        w = 4
+    elif b >= 0xE0:
+        w = 3
+    elif b >= 0xC0:
+        w = 2
+    if offset + w > blen:
+        return blen - offset
+    w
+
+fn _pipe_split_top_level_alt(pat: text) -> [text]:
+    var branches: [text] = []
+    val n = pat.byte_len()
+    var i: i64 = 0
+    var start: i64 = 0
+    var depth: i64 = 0
+    var in_class = false
+    while i < n:
+        val b = pat.byte_at(i)
+        if b == 92:
+            if i + 1 < n:
+                i = i + 2
+                continue
+            return []
+        if in_class:
+            if b == 93:
+                in_class = false
+            i = i + 1
+            continue
+        if b == 91:
+            in_class = true
+            i = i + 1
+            if i < n and pat.byte_at(i) == 94:
+                i = i + 1
+            if i < n and pat.byte_at(i) == 93:
+                i = i + 1
+            continue
+        if b == 40:
+            depth = depth + 1
+        elif b == 41:
+            if depth <= 0:
+                return []
+            depth = depth - 1
+        elif b == 124 and depth == 0:
+            branches.push(pat.substring(start, i))
+            start = i + 1
+        i = i + 1
+    if in_class or depth != 0:
+        return []
+    branches.push(pat.substring(start, n))
+    branches
+
+fn _pipe_ere_matches(line: text, pat: text) -> bool:
+    if pat == "":
+        return true
+    val branches = _pipe_split_top_level_alt(pat)
+    if branches.len() == 0:
+        return false
+    for branch in branches:
+        if _pipe_match_branch(line, branch):
+            return true
+    false
+
+fn _pipe_match_branch(line: text, branch: text) -> bool:
+    if branch == "":
+        return true
+    val anchored_start = branch.starts_with("^")
+    val body = if anchored_start: branch.substring(1) else: branch
+    val line_len = line.byte_len()
+    if anchored_start:
+        return _pipe_match_here(line, 0, body, 0) >= 0
+    var pos: i64 = 0
+    while pos <= line_len:
+        if _pipe_match_here(line, pos, body, 0) >= 0:
+            return true
+        if pos == line_len:
+            break
+        val w = _pipe_utf8_char_width(line, pos)
+        pos = pos + (if w > 0: w else: 1)
+    false
+
+fn _pipe_find_class_end(pat: text, start: i64) -> i64:
+    val n = pat.byte_len()
+    var i = start + 1
+    if i < n and pat.byte_at(i) == 94:
+        i = i + 1
+    if i < n and pat.byte_at(i) == 93:
+        i = i + 1
+    while i < n:
+        val b = pat.byte_at(i)
+        if b == 92 and i + 1 < n:
+            i = i + 2
+            continue
+        if b == 93:
+            return i
+        i = i + 1
+    -1
+
+fn _pipe_find_group_end(pat: text, start: i64) -> i64:
+    val n = pat.byte_len()
+    var i = start + 1
+    var depth: i64 = 1
+    var in_class = false
+    while i < n:
+        val b = pat.byte_at(i)
+        if b == 92 and i + 1 < n:
+            i = i + 2
+            continue
+        if in_class:
+            if b == 93:
+                in_class = false
+            i = i + 1
+            continue
+        if b == 91:
+            in_class = true
+            i = i + 1
+            if i < n and pat.byte_at(i) == 94:
+                i = i + 1
+            if i < n and pat.byte_at(i) == 93:
+                i = i + 1
+            continue
+        if b == 40:
+            depth = depth + 1
+        elif b == 41:
+            depth = depth - 1
+            if depth == 0:
+                return i
+        i = i + 1
+    -1
+
+fn _pipe_class_matches_byte(pat: text, cls_start: i64, cls_end: i64, ch_b: i64) -> bool:
+    var i = cls_start + 1
+    var negate = false
+    if i < cls_end and pat.byte_at(i) == 94:
+        negate = true
+        i = i + 1
+    var matched = false
+    while i < cls_end:
+        var c1 = pat.byte_at(i)
+        if c1 == 92 and i + 1 < cls_end:
+            c1 = pat.byte_at(i + 1)
+            i = i + 2
+        else:
+            i = i + 1
+        if i + 1 < cls_end and pat.byte_at(i) == 45:
+            var c2 = pat.byte_at(i + 1)
+            if c2 == 92 and i + 2 < cls_end:
+                c2 = pat.byte_at(i + 2)
+                i = i + 3
+            else:
+                i = i + 2
+            if ch_b >= c1 and ch_b <= c2:
+                matched = true
+        else:
+            if ch_b == c1:
+                matched = true
+    if negate: not matched else: matched
+
+fn _pipe_match_atom(line: text, l_pos: i64, pat: text, a_start: i64, a_end: i64) -> i64:
+    val l_len = line.byte_len()
+    val first = pat.byte_at(a_start)
+    if first == 40:
+        val inner = pat.substring(a_start + 1, a_end - 1)
+        val alts = _pipe_split_top_level_alt(inner)
+        for alt in alts:
+            val end_pos = _pipe_match_here(line, l_pos, alt, 0)
+            if end_pos >= 0:
+                return end_pos
+        return -1
+    if l_pos >= l_len:
+        return -1
+    val w = _pipe_utf8_char_width(line, l_pos)
+    if first == 46:
+        return l_pos + w
+    if first == 91:
+        val b = line.byte_at(l_pos)
+        if _pipe_class_matches_byte(pat, a_start, a_end - 1, b):
+            return l_pos + w
+        return -1
+    if first == 92:
+        val lit = pat.substring(a_start + 1, a_end)
+        val lit_len = lit.byte_len()
+        if l_pos + lit_len <= l_len and line.substring(l_pos, l_pos + lit_len) == lit:
+            return l_pos + lit_len
+        return -1
+    val lit = pat.substring(a_start, a_end)
+    val lit_len = lit.byte_len()
+    if l_pos + lit_len <= l_len and line.substring(l_pos, l_pos + lit_len) == lit:
+        return l_pos + lit_len
+    -1
+
+fn _pipe_match_here(line: text, l_pos: i64, pat: text, p_pos: i64) -> i64:
+    val p_len = pat.byte_len()
+    val l_len = line.byte_len()
+    if p_pos >= p_len:
+        return l_pos
+    val ch = pat.byte_at(p_pos)
+    if ch == 36 and p_pos + 1 == p_len:
+        if l_pos == l_len:
+            return l_pos
+        return -1
+    var a_end = p_pos + 1
+    if ch == 92:
+        if p_pos + 1 >= p_len:
+            return -1
+        val w = _pipe_utf8_char_width(pat, p_pos + 1)
+        a_end = p_pos + 1 + w
+    elif ch == 91:
+        val ce = _pipe_find_class_end(pat, p_pos)
+        if ce < 0:
+            return -1
+        a_end = ce + 1
+    elif ch == 40:
+        val ge = _pipe_find_group_end(pat, p_pos)
+        if ge < 0:
+            return -1
+        a_end = ge + 1
+    else:
+        val w = _pipe_utf8_char_width(pat, p_pos)
+        a_end = p_pos + w
+
+    if a_end < p_len:
+        val q = pat.byte_at(a_end)
+        if q == 42 or q == 43 or q == 63:
+            val next_p = a_end + 1
+            if q == 63:
+                val step = _pipe_match_atom(line, l_pos, pat, p_pos, a_end)
+                if step >= 0:
+                    val r1 = _pipe_match_here(line, step, pat, next_p)
+                    if r1 >= 0:
+                        return r1
+                return _pipe_match_here(line, l_pos, pat, next_p)
+            var positions: [i64] = []
+            var cur = l_pos
+            if q == 42:
+                positions.push(cur)
+            var step = _pipe_match_atom(line, cur, pat, p_pos, a_end)
+            while step > cur:
+                positions.push(step)
+                cur = step
+                step = _pipe_match_atom(line, cur, pat, p_pos, a_end)
+            var idx = positions.len() - 1
+            while idx >= 0:
+                val r = _pipe_match_here(line, positions[idx], pat, next_p)
+                if r >= 0:
+                    return r
+                idx = idx - 1
+            return -1
+
+    val step = _pipe_match_atom(line, l_pos, pat, p_pos, a_end)
+    if step < 0:
+        return -1
+    _pipe_match_here(line, step, pat, a_end)

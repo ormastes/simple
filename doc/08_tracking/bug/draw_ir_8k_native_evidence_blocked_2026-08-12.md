@@ -60,3 +60,19 @@ Reconfirmed: same family as gui_8k_native_renderer_artifact_build_timeout_2026-0
 (native-build artifact cannot be produced within the evidence bound on this
 host). Needs a working self-hosted native-build path or GPU/board evidence
 run, outside a single-bug budget. Left OPEN, no code change attempted.
+
+## 2026-12-16 Wave 9d Lane Z7 — CLI/DrawIR regression verified, 8K native-build still BLOCKED
+
+Verified on Windows Stage-4 `rc-1.0.0-rc.71` (`bin/release/x86_64-pc-windows-msvc/simple.exe`, SHA-256 `3cc67ee38ab1fdf46576b671f47ae6fa429f18d30dd8dc2dacc66ff4490b183f`):
+
+1. `simple.exe --version` printed `Simple v1.0.0-rc.1` and exited 0 (no SIGSEGV).
+2. CLI source-contract and `filter_internal_flags` regression coverage (`IMPL_SHA=f261e3ce0d79b2a43362a1d034b68d2f930c72d4`):
+   - Repaired 3 stale assertions in `test/01_unit/app/cli_native_build_main_contract_spec.spl` (tab delimiter in `driver_entry_closure_core.spl`, `driver_aot_emit_archive_v1` move to `driver_aot_optional_packaging_v1.spl`, sparse-checkout guard for `src/compiler_rust/...`) -> 16/16 pass (`--mode=interpreter`).
+   - Extracted `cli_internal_flag_action` in `src/app/cli/_CliMain/startup_policy.spl`, wired `filter_internal_flags` in `src/app/cli/_CliMain/main_and_help.spl` while keeping indexed `while i < args.len():` traversal, and added `test/01_unit/app/cli/filter_internal_flags_spec.spl` -> 5/5 pass (`--mode=interpreter`). Two production mutations (`main_and_help.spl` `for arg in args:` regression and `startup_policy.spl` `--timeout` `skip_next` omission) failed RED as expected and were restored GREEN.
+3. Retained-damage DrawIR unit coverage (`--mode=interpreter`):
+   - Fixed `rc.71` interpreter incompatibilities in `src/lib/common/ui/draw_ir.spl` (`match` on `Option` instead of `.is_some()` in `draw_ir_command_has_unsupported_v4_state`/`draw_ir_commands_schema`, and `command_count += batch_cmd_count` in `simple_2d_draw_ir_adv_composition_plan`) and added `test/01_unit/lib/common/ui/draw_ir_retained_damage_spec.spl` -> 3/3 pass.
+4. Native 8K benchmark build attempt (`test/05_perf/graphics_2d/draw_ir_damage_8k_bench.spl`):
+   - `simple.exe native-build --source src/compiler --source src/app --source src/lib --source test/05_perf/graphics_2d --entry-closure --entry test/05_perf/graphics_2d/draw_ir_damage_8k_bench.spl --timeout 300 -o build/native/draw_ir_damage_8k_bench.exe` failed at SCV admission after `188931 ms` (`[scv] cold-init scan done events=53091`):
+     `SCV-E-ADMISSION: directory-alias-inventory-invalid (owner: path_final_existing failed for alias 'C:/dev/simple/.worktrees/plan3-draw-ir-8k-20261216/src/app/mcp_t32': PATH_IDENTITY_OPEN)`.
+   - Root cause on this worktree: `cli_native_build_admission_roots_v1` unconditionally includes `"src"`, and `src/app/mcp_t32` symlinks to `../../examples/10_tooling/trace32_tools/t32_mcp`, which is absent in the 51% sparse checkout. No executable was produced, and no native 8K p50/p95, checksum, RSS, fallback, or readback measurement is available.
+   - Bug remains **OPEN** until `draw_ir_damage_8k_bench` compiles and executes natively on a full/admitted checkout with full p50/p95, checksum, RSS, fallback, and readback receipts.
