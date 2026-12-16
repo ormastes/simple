@@ -54,6 +54,7 @@ void      spl_array_push_i64(SplArray* a, int64_t n);
 #define EP_TAG_NET_FD     0ULL
 #define EP_TAG_TIMER_ID   1ULL
 #define EP_TAG_WAKE_EFD   2ULL
+#define EP_TAG_PIDFD_ID   3ULL   /* OP_CHILD_EXIT: payload is the op id */
 
 /* ===== Op Types ===== */
 
@@ -68,7 +69,8 @@ enum {
     OP_OPEN     = 8,
     OP_CLOSE    = 9,
     OP_FSYNC    = 10,
-    OP_TIMEOUT  = 11
+    OP_TIMEOUT  = 11,
+    OP_CHILD_EXIT = 12
 };
 
 /* ===== Pending Operation ===== */
@@ -84,6 +86,8 @@ typedef struct pending_op {
     int64_t  port;
     int      file_fd;     /* source fd for sendfile */
     int      timerfd;     /* fd from timerfd_create, -1 if unused */
+    int      pidfd;       /* OP_CHILD_EXIT: pidfd_open fd, -1 if unused */
+    int64_t  child_pid;   /* OP_CHILD_EXIT: pid for the WNOWAIT status peek */
     int64_t  next_fd_op_id; /* intrusive FIFO link for same-fd queued ops */
 } pending_op;
 
@@ -181,6 +185,7 @@ static pending_op* map_insert(epoll_driver* ed, int64_t op_id) {
             memset(slot, 0, sizeof(*slot));
             slot->op_id   = op_id;
             slot->timerfd = -1;
+            slot->pidfd   = -1;
             ed->ops_count++;
             return slot;
         }
@@ -548,6 +553,7 @@ static void ep_destroy(spl_driver* d) {
         pending_op* op = &ed->ops[i];
         if (op->op_id > 0) {
             if (op->timerfd >= 0) close(op->timerfd);
+            if (op->pidfd >= 0) close(op->pidfd);
             free(op->addr);
             free(op->buf);
         }
@@ -923,6 +929,38 @@ static int64_t ep_submit_timeout(spl_driver* d, int64_t timeout_ms) {
     return id;
 }
 
+/* --- Child exit: pidfd registered like a one-shot timerfd --- */
+
+#ifndef SYS_pidfd_open
+#define SYS_pidfd_open 434
+#endif
+
+static int64_t ep_submit_child_exit(spl_driver* d, int64_t pid) {
+    epoll_driver* ed = (epoll_driver*)d;
+    if (pid <= 0 || pid > INT_MAX) return -EINVAL;
+    int pidfd = (int)syscall(SYS_pidfd_open, (pid_t)pid, 0);
+    if (pidfd < 0) {
+        int err = errno;
+        return (err == ENOSYS) ? -ENOTSUP : -err;
+    }
+    int64_t id = next_id(ed);
+    pending_op* op = map_insert(ed, id);
+    if (!op) { close(pidfd); return -ENOMEM; }
+    op->op_type = OP_CHILD_EXIT;
+    op->pidfd = pidfd;
+    op->child_pid = pid;
+    struct epoll_event ev;
+    ev.events   = EPOLLIN;
+    ev.data.u64 = ((uint64_t)id << 2) | EP_TAG_PIDFD_ID;
+    if (epoll_ctl(ed->epoll_fd, EPOLL_CTL_ADD, pidfd, &ev) < 0) {
+        int err = errno;
+        map_remove(ed, op);
+        close(pidfd);
+        return -err;
+    }
+    return id;
+}
+
 /* --- Batch control --- */
 
 static int64_t ep_flush(spl_driver* d) {
@@ -1043,6 +1081,23 @@ static int64_t ep_poll(spl_driver* d, spl_completion* out,
                 epoll_ctl(ed->epoll_fd, EPOLL_CTL_DEL, tfd, NULL);
                 close(tfd);
                 map_remove(ed, top);
+                out[count++] = c;
+            }
+            continue;
+        }
+
+        if (tag == EP_TAG_PIDFD_ID) {
+            int64_t op_id = (int64_t)(raw_data >> 2);
+            pending_op* cop = map_find(ed, op_id);
+            if (cop && cop->op_type == OP_CHILD_EXIT && cop->pidfd >= 0) {
+                int64_t peek = spl_posix_child_exit_peek(cop->child_pid);
+                if (peek == -EAGAIN) continue;  /* spurious; stay registered */
+                c.id     = cop->op_id;
+                c.result = peek;
+                epoll_ctl(ed->epoll_fd, EPOLL_CTL_DEL, cop->pidfd, NULL);
+                close(cop->pidfd);
+                cop->pidfd = -1;
+                map_remove(ed, cop);
                 out[count++] = c;
             }
             continue;
@@ -1196,6 +1251,13 @@ static bool ep_cancel(spl_driver* d, int64_t op_id) {
         }
         break;
     }
+    case OP_CHILD_EXIT:
+        if (op->pidfd >= 0) {
+            epoll_ctl(ed->epoll_fd, EPOLL_CTL_DEL, op->pidfd, NULL);
+            close(op->pidfd);
+            op->pidfd = -1;
+        }
+        break;
     case OP_TIMEOUT:
         if (op->timerfd >= 0) {
             epoll_ctl(ed->epoll_fd, EPOLL_CTL_DEL, op->timerfd, NULL);
@@ -1255,7 +1317,8 @@ static const spl_driver_vtable epoll_vtable = {
     .backend_name      = ep_backend_name,
     .backend_type_fn   = ep_backend_type_fn,
     .supports_sendfile = ep_supports_sendfile,
-    .supports_zero_copy = ep_supports_zero_copy
+    .supports_zero_copy = ep_supports_zero_copy,
+    .submit_child_exit = ep_submit_child_exit
 };
 
 /* ===== Constructor ===== */

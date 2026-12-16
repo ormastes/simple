@@ -30,6 +30,8 @@
 #include <sys/sendfile.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
+#include <poll.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <signal.h>
@@ -97,7 +99,8 @@ enum {
     BUF_OP_OPEN    = 4,
     BUF_OP_TIMEOUT = 5,
     BUF_OP_SEND    = 6,
-    BUF_OP_WRITE   = 7
+    BUF_OP_WRITE   = 7,
+    BUF_OP_CHILD_EXIT = 8   /* buf=NULL, len = pidfd (closed on completion), pool_cap = pid */
 };
 
 typedef struct buf_entry {
@@ -455,6 +458,8 @@ static void uring_destroy(spl_driver* d)
         if (drained) {
             for (int64_t i = 0; i < ud->bufs_cap; i++) {
                 if (ud->bufs[i].op_id != 0) {
+                    if (ud->bufs[i].op_type == BUF_OP_CHILD_EXIT && ud->bufs[i].len >= 0)
+                        close((int)ud->bufs[i].len);
                     free(ud->bufs[i].buf);
                     free(ud->bufs[i].path);
                 }
@@ -755,6 +760,37 @@ static int64_t uring_submit_timeout(spl_driver* d, int64_t timeout_ms)
     return id;
 }
 
+/* ---- child exit (pidfd + POLL_ADD) ---- */
+
+#ifndef SYS_pidfd_open
+#define SYS_pidfd_open 434
+#endif
+
+static int64_t uring_submit_child_exit(spl_driver* d, int64_t pid)
+{
+    uring_driver* ud = UD(d);
+    if (pid <= 0 || pid > INT_MAX) return -EINVAL;
+    if (!bufs_ensure(ud)) return -ENOMEM;
+    int pidfd = (int)syscall(SYS_pidfd_open, (pid_t)pid, 0);
+    if (pidfd < 0) {
+        int err = errno;
+        return (err == ENOSYS) ? -ENOTSUP : -err;
+    }
+    struct io_uring_sqe* sqe = get_sqe(ud);
+    if (!sqe) {
+        close(pidfd);
+        return -EAGAIN;
+    }
+    int64_t id = next_id(d);
+    io_uring_prep_poll_add(sqe, pidfd, POLLIN);
+    io_uring_sqe_set_data64(sqe, (uint64_t)id);
+    /* buf=NULL (nothing pooled), len=pidfd, pool_cap=pid: pool_release
+     * ignores a NULL buf, so the pid rides in that slot without a new field. */
+    bufs_put(ud, id, NULL, (int64_t)pidfd, pid, BUF_OP_CHILD_EXIT, NULL);
+    ud->pending_submits++;
+    return id;
+}
+
 /* ---- flush ---- */
 
 static int64_t uring_flush(spl_driver* d)
@@ -878,7 +914,14 @@ static int64_t uring_poll(spl_driver* d, spl_completion* out, int64_t max,
             out[count].data_len = 0;
 
             if (be.op_id != 0) {
-                if ((be.op_type == BUF_OP_RECV || be.op_type == BUF_OP_READ) && result > 0) {
+                if (be.op_type == BUF_OP_CHILD_EXIT) {
+                    /* POLL_ADD result is the ready mask; the exit status is
+                     * peeked from the pid. A cancelled poll keeps -ECANCELED. */
+                    int pidfd = (int)be.len;
+                    if (result >= 0)
+                        out[count].result = spl_posix_child_exit_peek((int64_t)be.pool_cap);
+                    if (pidfd >= 0) close(pidfd);
+                } else if ((be.op_type == BUF_OP_RECV || be.op_type == BUF_OP_READ) && result > 0) {
                     out[count].data     = be.buf;
                     out[count].data_len = result;
                 } else {
@@ -974,7 +1017,8 @@ static const spl_driver_vtable uring_vtable = {
     .backend_name      = uring_backend_name,
     .backend_type_fn   = uring_backend_type_fn,
     .supports_sendfile = uring_supports_sendfile,
-    .supports_zero_copy = uring_supports_zero_copy
+    .supports_zero_copy = uring_supports_zero_copy,
+    .submit_child_exit = uring_submit_child_exit
 };
 
 /* ===================================================================
