@@ -1,6 +1,7 @@
 # SimpleHttpServer drops every connection when the worker spawn is rejected (handle 0)
 
 - **Date:** 2026-12-16
+- **Status:** CLOSED (2026-12-16)
 - **Branch:** `release/1.0.0` (`5de80f2d615`)
 - **Severity:** P1 (scv draft gateway unusable under the current seed)
 - **Component:** `src/lib/nogc_sync_mut/http_server/server.spl` (`SimpleHttpServer.serve_loop`)
@@ -83,3 +84,10 @@ The C runtime (`src/runtime/runtime_thread.c`, `spl_thread_start`) and
 filed separately: `c_runtime_thread_start_table_full_double_handles_live_worker_2026-12-16`
 (`spl_thread_start` starts the thread before `alloc_handle`, which returns 0 when
 the 4096-slot table is full, so a live worker could also be handled inline).
+
+## Verification (2026-12-16, VP Wave 1)
+
+- Verified on deployed seed `380c1296513a66266a61d2ea6f57e28aea4a4a12` (`linux-aarch64-seed-deployed`):
+  - `test/03_system/app/scv/feature/scv_gateway_draft_process_spec.spl`: `6/6` PASS (`RC=0`)
+  - `test/03_system/web/server/http_serve_loop_stop_spec.spl`: `2/2` PASS (`RC=0`)
+  - `test/03_system/web/server/http_serve_loop_live_socket_spec.spl`: `1/1` PASS (`RC=0`)
