@@ -1,0 +1,189 @@
+# cs dashboard modal: the New CLI sessions dialog (Ctrl+G c, bare /new-session)
+# and the host picker (Ctrl+G a) over the live frame.
+#
+# One immutable value beside the leader state in `cs_run_live`. While a modal
+# is open it captures every key: Esc closes it (the next frame is the plain
+# dashboard again), Enter confirms. Confirming the dialog yields the existing
+# `/launch <spec> [--container <img>]` command lines for the caller to run
+# through its `exec_line`; this module never launches anything itself.
+#
+# The picker lists the local client host plus the controller's
+# `orchestrator:hosts` reply. Only local placement is selectable: remote
+# entries carry an `unsupported_reason` until remote placement is wired.
+
+use std.common.sdn.value.SdnValue
+use std.common.encoding.external_text.{bytes_to_text_checked}
+use app.orchestrator.caret_session_codec_v1.{orchestrator_caret_parse_dict_v1,
+    orchestrator_caret_str_v1, orchestrator_caret_bool_v1}
+use app.llm_caret.workbench.mouse_router.{CaretRectV1, CaretUiActionV1, caret_rect_v1}
+use app.llm_caret.workbench.host_picker.{CaretHostEntryV1, CaretHostPickerStateV1,
+    new_host_picker_state_v1, host_picker_open_v1, host_picker_key_action_v1,
+    host_picker_highlighted_v1, render_host_picker_modal_v1, render_host_details_panel_v1}
+use app.llm_caret.workbench.session_launcher.{CaretSessionLauncherStateV1,
+    new_session_launcher_state_v1, launcher_open_new_session_dialog_v1,
+    launcher_dialog_key_action_v1, launcher_apply_action_v1, launcher_launch_lines_v1,
+    launcher_overlay_rows_v1, render_new_session_dialog_v1}
+
+pub struct CsLaunchModalV1:
+    launcher: CaretSessionLauncherStateV1
+    picker: CaretHostPickerStateV1
+
+# What a modal key asks the caller to do besides repainting.
+# reason: refresh_hosts is a plain request flag
+@allow(primitive_api)
+pub struct CsLaunchModalStepV1:
+    modal: CsLaunchModalV1
+    lines: [text]
+    refresh_hosts: bool
+
+const CS_REMOTE_PLACEMENT_DISABLED: text = "remote placement not wired"
+
+fn _local_host_v1(client_hostname: text) -> CaretHostEntryV1:
+    CaretHostEntryV1(
+        target_id: "local", is_local_client_host: true, managed_worker: false,
+        alias: "local", hostname: client_hostname, os_name: "", os_version: "",
+        arch: "", cpu_model: "", cores: -1, threads: -1,
+        cpu_pct: -1, ram_used_gib_tenths: -1, ram_total_gib_tenths: -1,
+        shared_capacity_of: "", disk_free_gib: -1, engine_name: "",
+        image_platforms: [], provider_entitlements: [],
+        heartbeat_age_ms: -1, stale_limit_ms: -1, online: true,
+        draining: false, revoked: false, unsupported_reason: "", last_error: ""
+    )
+
+fn _remote_host_v1(fields: Dict<text, SdnValue>) -> CaretHostEntryV1:
+    val worker = orchestrator_caret_str_v1(fields, "workerId")
+    val reason = orchestrator_caret_str_v1(fields, "statusReason")
+    CaretHostEntryV1(
+        target_id: worker, is_local_client_host: false, managed_worker: true,
+        alias: worker, hostname: "", os_name: orchestrator_caret_str_v1(fields, "osName"), os_version: "",
+        arch: orchestrator_caret_str_v1(fields, "arch"), cpu_model: "", cores: -1, threads: -1,
+        cpu_pct: -1, ram_used_gib_tenths: -1, ram_total_gib_tenths: -1,
+        shared_capacity_of: "", disk_free_gib: -1, engine_name: "",
+        image_platforms: [], provider_entitlements: [],
+        heartbeat_age_ms: -1, stale_limit_ms: -1,
+        online: orchestrator_caret_bool_v1(fields, "healthy") and not orchestrator_caret_bool_v1(fields, "stale"),
+        draining: false, revoked: false,
+        unsupported_reason: CS_REMOTE_PLACEMENT_DISABLED,
+        last_error: if reason == "ok": "" else: reason
+    )
+
+# Picker entries from an `/hosts` outcome: always the local host first, then
+# every worker of a well-formed `hosts-listed` reply. Anything else (no
+# controller, a client error, a malformed reply) lists the local host only.
+pub fn cs_launch_modal_hosts_from_reply_v1(client_hostname: text, reply: text) -> [CaretHostEntryV1]:
+    var hosts: [CaretHostEntryV1] = [_local_host_v1(client_hostname)]
+    match orchestrator_caret_parse_dict_v1(reply.trim()):
+        case Err(_): pass
+        case Ok(fields):
+            if orchestrator_caret_bool_v1(fields, "ok") and fields.contains_key("hosts"):
+                match fields["hosts"]:
+                    case SdnValue.Array(items):
+                        for item in items:
+                            match item:
+                                case SdnValue.Dict(hf):
+                                    if orchestrator_caret_str_v1(hf, "workerId") != "":
+                                        hosts.push(_remote_host_v1(hf))
+                                case _: pass
+                    case _: pass
+    hosts
+
+pub fn cs_launch_modal_new_v1(client_hostname: text, image_ref: text) -> CsLaunchModalV1:
+    CsLaunchModalV1(
+        launcher: new_session_launcher_state_v1(image_ref),
+        picker: new_host_picker_state_v1(client_hostname, [_local_host_v1(client_hostname)])
+    )
+
+# reason: plain open flag for the live loop
+@allow(primitive_api)
+pub fn cs_launch_modal_is_open_v1(m: CsLaunchModalV1) -> bool:
+    m.launcher.dialog_open or m.picker.dialog_open
+
+pub fn cs_launch_modal_open_launcher_v1(m: CsLaunchModalV1) -> CsLaunchModalV1:
+    CsLaunchModalV1(launcher: launcher_open_new_session_dialog_v1(m.launcher, m.picker), picker: m.picker)
+
+# Opens (or refreshes) the picker over the hosts named by an `/hosts` outcome.
+# The creation target and cursor survive a refresh.
+pub fn cs_launch_modal_open_picker_v1(m: CsLaunchModalV1, hosts_reply: text) -> CsLaunchModalV1:
+    val p = m.picker
+    val hosts = cs_launch_modal_hosts_from_reply_v1(p.client_hostname, hosts_reply)
+    val cursor = if p.picker_cursor < hosts.len(): p.picker_cursor else: 0
+    val next = CaretHostPickerStateV1(
+        client_hostname: p.client_hostname,
+        creation_target_id: p.creation_target_id,
+        selected_session_id: p.selected_session_id,
+        picker_cursor: cursor,
+        dialog_open: p.dialog_open,
+        details_open: p.details_open,
+        hosts: hosts
+    )
+    CsLaunchModalV1(launcher: m.launcher, picker: host_picker_open_v1(next))
+
+# Key name of one whole key (as split by `split_complete_keys`), in the names
+# the dialog and picker reducers use. "" for a key the modals ignore.
+pub fn cs_launch_modal_key_name_v1(k: [u8]) -> text:
+    if k.len() == 1:
+        val b = k[0]
+        if b == 27: return "Escape"
+        if b == 13 or b == 10: return "Enter"
+        if b == 9: return "Tab"
+        if b == 32: return "Space"
+        if b >= 33 and b <= 126:
+            return match bytes_to_text_checked(k):
+                case Ok(t): t
+                case Err(_): ""
+        return ""
+    if k.len() == 3 and k[0] == 27 and (k[1] == 91 or k[1] == 79):
+        if k[2] == 65: return "Up"
+        if k[2] == 66: return "Down"
+        if k[2] == 67: return "Right"
+        if k[2] == 68: return "Left"
+        if k[2] == 90: return "Shift+Tab"
+    ""
+
+fn _step(m: CsLaunchModalV1, lines: [text], refresh: bool) -> CsLaunchModalStepV1:
+    CsLaunchModalStepV1(modal: m, lines: lines, refresh_hosts: refresh)
+
+# One key into the open modal (the picker sits above the dialog when both
+# are open).
+pub fn cs_launch_modal_key_v1(m: CsLaunchModalV1, key: text) -> CsLaunchModalStepV1:
+    if m.picker.dialog_open:
+        val (p, act) = host_picker_key_action_v1(m.picker, key)
+        val next = CsLaunchModalV1(launcher: m.launcher, picker: p)
+        return _step(next, [], act == CaretUiActionV1.RefreshHosts)
+    if m.launcher.dialog_open:
+        val (l, act) = launcher_dialog_key_action_v1(m.launcher, key)
+        val lines = if act == CaretUiActionV1.SubmitLaunchPlan: launcher_launch_lines_v1(l) else: []
+        return _step(CsLaunchModalV1(launcher: launcher_apply_action_v1(l, act), picker: m.picker), lines, false)
+    _step(m, [], false)
+
+fn _centered(cols: i64, rows: i64, max_w: i64, max_h: i64) -> CaretRectV1:
+    val w = if cols - 4 < max_w: cols - 4 else: max_w
+    val h = if rows - 4 < max_h: rows - 4 else: max_h
+    caret_rect_v1((cols - w) / 2, (rows - h) / 2, w, h)
+
+# Paints the open modal(s) over PLAIN frame rows (cs_frame_rows with
+# styled_out = false). Returns `rows` unchanged when nothing is open.
+# reason: cols/rows are plain terminal cell counts
+@allow(primitive_api)
+pub fn cs_launch_modal_overlay_v1(m: CsLaunchModalV1, rows: [text], cols: i64, height: i64) -> [text]:
+    var out = rows
+    if m.launcher.dialog_open:
+        val b = _centered(cols, height, 72, 10)
+        val (drows, _dc) = render_new_session_dialog_v1(m.launcher, m.picker, b)
+        out = launcher_overlay_rows_v1(out, b, drows, cols)
+    if m.picker.dialog_open:
+        val b = _centered(cols, height, 78, 10)
+        val (prows, _pc) = render_host_picker_modal_v1(m.picker, b)
+        out = launcher_overlay_rows_v1(out, b, prows, cols)
+        if m.picker.details_open:
+            val hl = host_picker_highlighted_v1(m.picker)
+            if hl.is_some():
+                val hb = _centered(cols, height, 74, 10)
+                val (hrows, _hc) = render_host_details_panel_v1(hl.unwrap(), m.picker.client_hostname, hb)
+                out = launcher_overlay_rows_v1(out, hb, hrows, cols)
+    out
+
+export CsLaunchModalV1, CsLaunchModalStepV1, cs_launch_modal_new_v1, cs_launch_modal_is_open_v1,
+    cs_launch_modal_open_launcher_v1, cs_launch_modal_open_picker_v1,
+    cs_launch_modal_hosts_from_reply_v1, cs_launch_modal_key_name_v1, cs_launch_modal_key_v1,
+    cs_launch_modal_overlay_v1

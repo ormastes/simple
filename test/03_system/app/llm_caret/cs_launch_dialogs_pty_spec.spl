@@ -1,0 +1,145 @@
+"""
+# cs launch dialogs on a real pty
+
+Spawns the real `cs` dashboard (`SIMPLE_BINARY run <checkout>/src/app/llm_caret/cs_main.spl`,
+as `bin/cs` does) under a smux pty and drives it with keys:
+
+- Ctrl+G c opens the New CLI sessions dialog; Esc closes it and the plain
+  dashboard frame comes back.
+- Ctrl+G a opens the host picker; with no controller it lists only the local
+  host; Esc closes it.
+- Ctrl+G c then Enter runs `/launch codex`: the dashboard logs the launch.
+  `codex` on PATH is a stub script written by this spec, so no paid CLI runs;
+  the agent is killed with `/kill a1` right after.
+
+The child is closed before any assertion (capture, cleanup, assert).
+"""
+# @cover src/app/llm_caret/cs_main.spl
+# @cover src/app/llm_caret/cs_launch_modal.spl
+# @cover src/app/llm_caret/workbench/session_launcher.spl
+# @cover src/app/llm_caret/workbench/host_picker.spl
+# tag: system
+use std.spec
+use std.io_runtime.{env_get, cwd, file_exists}
+use std.sosix.process.{sosix_process_exists}
+use std.sosix.time.{sosix_time_now_monotonic_ms, sosix_sleep_ms}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.ui_test.tui_pty_driver.{TuiSession, tui_spawn, tui_send_text, tui_send_key, tui_wait_for,
+    tui_screen, tui_close}
+
+const DEFAULT_BIN: text = "/home/yoon/dev/simple/bin/local/simple"
+
+fn _bin() -> text:
+    val b = env_get("SIMPLE_BINARY") ?? ""
+    if b != "": b else: DEFAULT_BIN
+
+fn _screen_has(s: TuiSession, needle: text) -> bool:
+    for row in tui_screen(s):
+        if row.contains(needle):
+            return true
+    false
+
+# reason: deadline is a plain millisecond count
+@allow(primitive_api)
+fn _wait_gone(s: TuiSession, needle: text, deadline_ms: i64) -> bool:
+    val deadline = sosix_time_now_monotonic_ms() + deadline_ms
+    while sosix_time_now_monotonic_ms() < deadline:
+        if not _screen_has(s, needle):
+            return true
+        sosix_sleep_ms(50)
+    not _screen_has(s, needle)
+
+fn _pid_from(rows: [text]) -> i64:
+    for row in rows:
+        if row.contains("CSPID:"):
+            return row.split("CSPID:")[1].trim().split(" ")[0].to_int() ?? -1
+    -1
+
+describe "cs launch dialogs on a real pty":
+    it "Ctrl+G c / Ctrl+G a open the modals, Esc restores the frame, Enter logs /launch":
+        val bin = _bin()
+        if not file_exists(bin):
+            pending("BLOCKED: no simple binary at " + bin + " (set SIMPLE_BINARY)")
+            return
+        val root = cwd()
+        if not file_exists(root + "/src/app/llm_caret/cs_main.spl"):
+            pending("BLOCKED: spec must run from the checkout root (cwd " + root + ")")
+            return
+        val stub = "/tmp/cs_launch_dialogs_stub_" + sosix_time_now_monotonic_ms().to_text()
+        val sess = "l10dlg" + (sosix_time_now_monotonic_ms() % 100000).to_text()
+        val script = ("mkdir -p '" + stub + "' && printf '#!/bin/sh\\necho CS_STUB_CODEX\\nexec sleep 600\\n' > '" +
+            stub + "/codex' && chmod +x '" + stub + "/codex' && cd '" + root + "' && echo CSPID:$$ && sleep 1 && " +
+            "PATH='" + stub + "':$PATH exec '" + bin + "' run '" + root + "/src/app/llm_caret/cs_main.spl' " + sess)
+        val spawned = tui_spawn("/bin/sh", ["-c", script], ["SIMPLE_RUST_SEED_WARNING=0", "SIMPLE_ORCHESTRATOR_RUNTIME_DIR=" + stub + "/orch"], 40, 120)
+        if spawned.is_err():
+            dir_remove_all(stub)
+            pending("BLOCKED: tui_spawn failed: " + spawned.unwrap_err())
+            return
+        val s = spawned.unwrap()
+        val saw_pid = tui_wait_for(s, "CSPID:", 10000)
+        val cs_pid = _pid_from(tui_screen(s))
+
+        # --- capture ---
+        val ready = tui_wait_for(s, "/switch <n>", 300000)
+        var dlg_open = false
+        var dlg_closed = false
+        var frame_back = false
+        var pick_open = false
+        var pick_local = false
+        var pick_remote = false
+        var pick_closed = false
+        var launched = false
+        if ready:
+            tui_send_key(s, "C-G")
+            tui_send_text(s, "c")
+            dlg_open = tui_wait_for(s, "New CLI sessions", 20000)
+            tui_send_key(s, "Esc")
+            dlg_closed = _wait_gone(s, "New CLI sessions", 20000)
+            frame_back = _screen_has(s, "/switch <n>")
+
+            tui_send_key(s, "C-G")
+            tui_send_text(s, "a")
+            pick_open = tui_wait_for(s, "Host picker", 30000)
+            pick_local = _screen_has(s, "Local ·")
+            pick_remote = _screen_has(s, "· managed")
+            tui_send_key(s, "Esc")
+            pick_closed = _wait_gone(s, "Host picker", 20000)
+
+            tui_send_key(s, "C-G")
+            tui_send_text(s, "c")
+            val dlg2 = tui_wait_for(s, "New CLI sessions", 20000)
+            if dlg2:
+                tui_send_key(s, "Enter")
+                launched = tui_wait_for(s, "launch codex as a1", 30000)
+            tui_send_text(s, "/kill a1\r")
+            sosix_sleep_ms(2000)
+            tui_send_text(s, "/quit\r")
+            sosix_sleep_ms(2000)
+
+        val last_screen = tui_screen(s).join("\n")
+
+        # --- cleanup (unconditional) ---
+        val closed = tui_close(s)
+        if cs_pid > 0:
+            val deadline = sosix_time_now_monotonic_ms() + 10000
+            while sosix_process_exists(cs_pid) and sosix_time_now_monotonic_ms() < deadline:
+                sosix_sleep_ms(50)
+        val cs_gone = cs_pid > 0 and not sosix_process_exists(cs_pid)
+        dir_remove_all(stub)
+
+        # --- assert ---
+        if not (ready and dlg_open and dlg_closed and frame_back and pick_open and pick_local and pick_closed and launched):
+            print "cs_launch_dialogs stages: ready={ready} dlg_open={dlg_open} dlg_closed={dlg_closed} frame_back={frame_back} pick_open={pick_open} pick_local={pick_local} pick_remote={pick_remote} pick_closed={pick_closed} launched={launched}"
+            print last_screen
+        expect(saw_pid).to_equal(true)
+        expect(ready).to_equal(true)
+        expect(dlg_open).to_equal(true)
+        expect(dlg_closed).to_equal(true)
+        expect(frame_back).to_equal(true)
+        expect(pick_open).to_equal(true)
+        expect(pick_local).to_equal(true)
+        expect(pick_remote).to_equal(false)
+        expect(pick_closed).to_equal(true)
+        expect(launched).to_equal(true)
+        expect(closed).to_equal(true)
+        expect(cs_gone).to_equal(true)

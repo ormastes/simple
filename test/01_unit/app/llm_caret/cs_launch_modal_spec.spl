@@ -1,0 +1,160 @@
+"""
+# cs launch modal: New CLI sessions dialog and host picker
+
+The cs dashboard opens the New CLI sessions dialog on Ctrl+G c or a bare
+`/new-session` line, and the host picker on Ctrl+G a. An open modal captures
+every key: Esc closes it, Enter confirms. Confirming the dialog runs the
+existing `/launch <spec> [--container <img>]` lines through the dashboard's
+`exec_line`. With no controller the picker lists only the local host, and
+remote placement stays disabled.
+"""
+# @cover src/app/llm_caret/cs_launch_modal.spl
+# @cover src/app/llm_caret/workbench/session_launcher.spl
+# @cover src/app/llm_caret/cs_main.spl
+# tag: unit
+use std.spec
+use std.common.sdn.value.SdnValue
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.layout.text_metrics.{text_cell_width}
+use app.llm_caret.cs_launch_modal.{cs_launch_modal_new_v1, cs_launch_modal_is_open_v1,
+    cs_launch_modal_open_launcher_v1, cs_launch_modal_open_picker_v1,
+    cs_launch_modal_hosts_from_reply_v1, cs_launch_modal_key_name_v1, cs_launch_modal_key_v1,
+    cs_launch_modal_overlay_v1}
+use app.llm_caret.workbench.session_launcher.{new_session_launcher_state_v1,
+    launcher_apply_action_v1, launcher_launch_lines_v1, launcher_dialog_control_ids_v1}
+use app.llm_caret.workbench.host_picker.{host_can_select_for_placement_v1}
+use app.llm_caret.workbench.mouse_router.{CaretUiActionV1}
+use app.llm_caret.cs_main.{cs_native_keys_modal_via}
+use app.llm_caret.cs_dashboard.{CsDashboard, cs_dashboard_new, cs_frame_rows}
+use app.llm_caret.workbench.leader_keys.{new_leader_state}
+use app.llm_caret.workbench.key_resolver.{KeyFocus}
+use app.llm_caret.workbench.key_chunker.{split_complete_keys}
+
+# Records every line it is asked to run as `ran:<line>`; `/hosts` answers like
+# a cs with no controller.
+fn _rec_exec(d: CsDashboard, line: text) -> (CsDashboard, text, bool):
+    if line == "/hosts":
+        return (d, "orchestrator client error: no orchestrator server.sdn", false)
+    (d, "ran:" + line, false)
+
+fn _keys(s: text) -> [[u8]]:
+    val (keys, _rest) = split_complete_keys([], s.bytes())
+    keys
+
+fn _hosts_listed_reply() -> text:
+    val worker: Dict<text, SdnValue> = {
+        "workerId": SdnValue.String("worker-b"), "arch": SdnValue.String("arm64"),
+        "osName": SdnValue.String("Linux"), "healthy": SdnValue.Bool(true),
+        "stale": SdnValue.Bool(false), "statusReason": SdnValue.String("ok")}
+    val fields: Dict<text, SdnValue> = {
+        "ok": SdnValue.Bool(true), "status": SdnValue.String("hosts-listed"),
+        "count": SdnValue.Int(1), "hosts": SdnValue.Array([SdnValue.Dict(worker)])}
+    sdn_encode_canonical(SdnValue.Dict(fields)) + "\n"
+
+describe "cs launch modal":
+    it "confirm produces exactly the /launch line, with and without --container":
+        val native = new_session_launcher_state_v1("")
+        expect(launcher_launch_lines_v1(native)).to_equal(["/launch codex"])
+        expect(launcher_dialog_control_ids_v1(native).contains("dlg:env_toggle")).to_equal(false)
+        val still_native = launcher_apply_action_v1(native, CaretUiActionV1.ToggleDialogCheck("dlg:env_toggle"))
+        expect(still_native.environment).to_equal("native")
+
+        val boxed = launcher_apply_action_v1(new_session_launcher_state_v1("ghcr.io/x/agent:1"),
+            CaretUiActionV1.ToggleDialogCheck("dlg:env_toggle"))
+        expect(launcher_launch_lines_v1(boxed)).to_equal(["/launch codex --container ghcr.io/x/agent:1"])
+
+        val none = launcher_apply_action_v1(native, CaretUiActionV1.ToggleDialogCheck("dlg:provider:codex:check"))
+        expect(launcher_launch_lines_v1(none).len()).to_equal(0)
+
+    it "opens, closes on Esc and confirms on Enter":
+        val m0 = cs_launch_modal_new_v1("dev-a", "")
+        expect(cs_launch_modal_is_open_v1(m0)).to_equal(false)
+        val m1 = cs_launch_modal_open_launcher_v1(m0)
+        expect(cs_launch_modal_is_open_v1(m1)).to_equal(true)
+
+        val esc = cs_launch_modal_key_v1(m1, "Escape")
+        expect(cs_launch_modal_is_open_v1(esc.modal)).to_equal(false)
+        expect(esc.lines.len()).to_equal(0)
+
+        val enter = cs_launch_modal_key_v1(m1, "Enter")
+        expect(cs_launch_modal_is_open_v1(enter.modal)).to_equal(false)
+        expect(enter.lines).to_equal(["/launch codex"])
+
+        step("Tab to [Cancel] then Enter closes without a line")
+        var m = m1
+        var n = 0
+        while n < 8:
+            m = cs_launch_modal_key_v1(m, "Tab").modal
+            n = n + 1
+        val cancel = cs_launch_modal_key_v1(m, "Enter")
+        expect(cs_launch_modal_is_open_v1(cancel.modal)).to_equal(false)
+        expect(cancel.lines.len()).to_equal(0)
+
+    it "maps whole keys to modal key names":
+        expect(cs_launch_modal_key_name_v1([27])).to_equal("Escape")
+        expect(cs_launch_modal_key_name_v1([13])).to_equal("Enter")
+        expect(cs_launch_modal_key_name_v1([9])).to_equal("Tab")
+        expect(cs_launch_modal_key_name_v1([32])).to_equal("Space")
+        expect(cs_launch_modal_key_name_v1([27, 91, 65])).to_equal("Up")
+        expect(cs_launch_modal_key_name_v1([27, 91, 90])).to_equal("Shift+Tab")
+        expect(cs_launch_modal_key_name_v1([114])).to_equal("r")
+        expect(cs_launch_modal_key_name_v1([3])).to_equal("")
+
+    it "lists only the local host without a controller; remote placement stays disabled":
+        val local_only = cs_launch_modal_hosts_from_reply_v1("dev-a", "orchestrator client error: no orchestrator server.sdn")
+        expect(local_only.len()).to_equal(1)
+        expect(local_only[0].target_id).to_equal("local")
+        expect(host_can_select_for_placement_v1(local_only[0])).to_equal(true)
+
+        val listed = cs_launch_modal_hosts_from_reply_v1("dev-a", _hosts_listed_reply())
+        expect(listed.len()).to_equal(2)
+        expect(listed[1].target_id).to_equal("worker-b")
+        expect(listed[1].arch).to_equal("arm64")
+        expect(host_can_select_for_placement_v1(listed[1])).to_equal(false)
+
+        step("Down + Enter on the remote row keeps the local creation target")
+        val p0 = cs_launch_modal_open_picker_v1(cs_launch_modal_new_v1("dev-a", ""), _hosts_listed_reply())
+        val p1 = cs_launch_modal_key_v1(cs_launch_modal_key_v1(p0, "Down").modal, "Enter").modal
+        expect(p1.picker.creation_target_id).to_equal("local")
+        val closed = cs_launch_modal_key_v1(p1, "Escape").modal
+        expect(cs_launch_modal_is_open_v1(closed)).to_equal(false)
+
+    it "Ctrl+G c, bare /new-session and Ctrl+G a open the modals on the live key path":
+        val d0 = cs_dashboard_new("caret")
+        val m0 = cs_launch_modal_new_v1("dev-a", "")
+
+        val s1 = cs_native_keys_modal_via(d0, m0, new_leader_state(), KeyFocus.NativeView, _keys("\x07c"), false, _rec_exec)
+        expect(s1.modal.launcher.dialog_open).to_equal(true)
+        step("an open dialog captures typed keys")
+        val s2 = cs_native_keys_modal_via(s1.dashboard, s1.modal, s1.state, s1.focus, _keys("xy"), false, _rec_exec)
+        expect(s2.dashboard.input).to_equal("")
+        step("Enter confirms through exec_line")
+        val s3 = cs_native_keys_modal_via(s2.dashboard, s2.modal, s2.state, s2.focus, _keys("\r"), false, _rec_exec)
+        expect(s3.modal.launcher.dialog_open).to_equal(false)
+        expect(s3.dashboard.log.contains("ran:/launch codex")).to_equal(true)
+
+        step("a bare /new-session line opens the dialog instead of running")
+        val s4 = cs_native_keys_modal_via(d0, m0, new_leader_state(), KeyFocus.NativeView, _keys("/new-session\r"), false, _rec_exec)
+        expect(s4.modal.launcher.dialog_open).to_equal(true)
+        expect(s4.dashboard.log.contains("ran:/new-session")).to_equal(false)
+        val s5 = cs_native_keys_modal_via(s4.dashboard, s4.modal, s4.state, s4.focus, [[27]], false, _rec_exec)
+        expect(cs_launch_modal_is_open_v1(s5.modal)).to_equal(false)
+        expect(s5.dashboard.log.contains("ran:/launch codex")).to_equal(false)
+
+        step("Ctrl+G a with no controller lists only local")
+        val s6 = cs_native_keys_modal_via(d0, m0, new_leader_state(), KeyFocus.NativeView, _keys("\x07a"), false, _rec_exec)
+        expect(s6.modal.picker.dialog_open).to_equal(true)
+        expect(s6.modal.picker.hosts.len()).to_equal(1)
+        expect(s6.modal.picker.hosts[0].target_id).to_equal("local")
+
+    it "paints the open modal over a real plain frame with every row exactly cols wide":
+        val d0 = cs_dashboard_new("caret")
+        val m = cs_launch_modal_open_launcher_v1(cs_launch_modal_new_v1("dev-a", ""))
+        for size in [[80, 24], [120, 40]]:
+            val cols = size[0]
+            val rows = size[1]
+            val frame = cs_launch_modal_overlay_v1(m, cs_frame_rows(d0, cols, rows, "00:00:00 UTC", false), cols, rows)
+            expect(frame.len()).to_equal(rows)
+            expect(frame.join("\n")).to_contain("New CLI sessions")
+            for row in frame:
+                expect(text_cell_width(row)).to_equal(cols)

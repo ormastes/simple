@@ -196,3 +196,31 @@ MRU navigation is not bound to any key. Trap: `/switch` bumps `d.mru`, so an
 MRU-ordered roster reorders under the cursor — after `Ctrl+G 1..4`, n gave
 slot 2 and p then gave slot 0, and pressing `Ctrl+G 2` twice could pick two
 agents. Pinned by `cs_main_spec` (n/p wrap, slot-twice, row order).
+
+## cs launch dialogs (2026-12-16)
+
+`Ctrl+G c` and a bare `/new-session` line open the New CLI sessions dialog;
+`Ctrl+G a` opens the host picker. Both live in `cs_launch_modal.spl`: one
+immutable `CsLaunchModalV1` held beside the leader state in `cs_run_live` and
+threaded through `cs_native_keys_modal_via` (`cs_native_keys_via` is the
+modal-less wrapper the older specs call). While a modal is open it captures
+every key (Ctrl+C included) and every mouse event. Esc closes it; Enter starts
+the launch. Confirm runs `launcher_launch_lines_v1`, one `/launch <provider>
+[--container <img>]` per enabled slot instance, through the same `exec_line`
+as a typed line. The Environment toggle exists only when
+`SIMPLE_CS_CONTAINER_IMAGE` names an image. On the terminal surface the chord
+moves focus to the dashboard and opens the modal; the keys after it replay
+into the modal.
+
+The picker hosts come from the `/hosts` outcome
+(`cs_launch_modal_hosts_from_reply_v1`): always `local`, plus the workers of a
+`hosts-listed` reply. Every remote entry carries `unsupported_reason`, so it
+cannot be selected for placement until remote placement is wired.
+`[+ Add SSH host]` does nothing yet (P1c, `host_setup.spl`).
+
+Trap: `launcher_overlay_rows_v1` counts every non-control code point as a
+cell, so the rest of an ANSI SGR sequence would shift the row. While a modal
+is open, cs paints it over `cs_frame_rows(..., styled_out = false)`. Closing
+the modal brings the styled frame back. Pinned by `cs_launch_modal_spec`
+(unit) and `cs_launch_dialogs_pty_spec` (real pty: open, Esc, Enter logs
+`launch codex as a1`, with a stub `codex` on PATH).
