@@ -1,7 +1,7 @@
 # Seed types a `x.?` call argument as the optional's class, so overload selection rejects the bool parameter
 
 **Severity:** P2 (every seed native-build with >= 3 uncached modules fails in codegen; worked around in source)
-**Status:** open (source workaround landed; the seed lowering is not fixed)
+**Status:** closed 2026-12-16 (seed interpreter overload selection re-scores `.?` arguments as presence; source workaround kept)
 **Found by:** seed MC/DC probe-closure lane, 2026-12-16
 
 ## Observed
