@@ -152,6 +152,39 @@ impl LocalExecutionManager {
     pub fn backend_kind(&self) -> JitBackend {
         self.backend_kind
     }
+
+    /// Compile a MIR module while consuming its function list and releasing
+    /// CodegenBackend scratch tables once executable code is finalized.
+    pub fn compile_module_consuming(&mut self, mir: MirModule) -> Result<CodeInfo, String> {
+        let name = mir.name.clone().unwrap_or_else(|| "module".into());
+        let entry_point = if mir.functions.iter().any(|f| f.name == "main") {
+            "main".to_string()
+        } else {
+            mir.functions.first().map(|f| f.name.clone()).unwrap_or_default()
+        };
+        match &mut self.backend {
+            JitBackendImpl::Cranelift(jit) => {
+                jit.compile_module_consuming(mir)
+                    .map_err(|e| format!("Cranelift JIT compile: {}", e))?;
+                Ok(CodeInfo {
+                    name,
+                    entry_point,
+                    symbol_names: Vec::new(),
+                })
+            }
+            #[cfg(feature = "llvm")]
+            JitBackendImpl::Llvm(jit) => {
+                jit.compile_module(&mir)
+                    .map_err(|e| format!("LLVM JIT compile: {}", e))?;
+                let symbol_names: Vec<String> = mir.functions.iter().map(|f| f.name.clone()).collect();
+                Ok(CodeInfo {
+                    name,
+                    entry_point,
+                    symbol_names,
+                })
+            }
+        }
+    }
 }
 
 impl ExecutionManager for LocalExecutionManager {

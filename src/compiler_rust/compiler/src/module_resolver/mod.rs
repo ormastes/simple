@@ -17,7 +17,7 @@ mod resolution;
 mod types;
 pub(crate) mod var_overlay;
 
-pub(crate) use resolution::clear_numbered_dir_cache;
+pub use resolution::clear_numbered_dir_cache;
 
 /// THE tier search order for a tier-less `std.X` import: one definition for every
 /// seed search site, mirroring `SOURCE_ROOT_STD_FAMILY_ORDER_V1`
