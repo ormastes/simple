@@ -9,12 +9,17 @@
 
 use std.spec.*
 use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.context_helpers.*
 use compiler.hir.hir_lowering.items.*
 use compiler.frontend.frontend.{parse_full_frontend}
 use compiler.frontend.parser_types.{ParserModule}
 use compiler.common.driver_core_types.{SourceFile}
 use compiler.common.config.{Logger}
 use test.helpers.module_surface_owner_fixture.{module_surfaces_from_test_modules}
+
+extern fn rt_transient_array_scope_begin() -> bool
+extern fn rt_transient_array_scope_pause() -> bool
+extern fn rt_transient_array_scope_end() -> bool
 
 describe "package-sibling placeholder verdict memo":
     it "evaluates each sibling verdict once per registry and keeps bindings identical":
@@ -44,19 +49,31 @@ describe "package-sibling placeholder verdict memo":
         ]
         val surfaces = module_surfaces_from_test_modules(modules, sources).unwrap()
 
+        # Pass 1 (leaf): visits leaf2 (1 callable) + sib (2 callables) = 3 keys.
         var shared = hirlowering_for_module("src/lib/leaf.spl", surfaces)
         shared.resolve_package_sibling_symbols(leaf_mod)
         expect(shared.errors.len()).to_equal(0)
         expect(shared.symbols.lookup_or_invalid("ok_fn").is_valid()).to_be(true)
         expect(shared.symbols.lookup_or_invalid("kinds").is_valid()).to_be(false)
         val first_count = shared.sibling_placeholder_memo_keys_v1.len()
-        expect(first_count > 0).to_be(true)
+        expect(first_count).to_equal(3)
 
-        # A second importer of the same package reuses every verdict.
-        shared.module_filename = "src/lib/leaf2.spl"
+        # Pass 2 (leaf2): visits leaf (1 new callable) + sib (2 reused callables) = first_count + 1 keys.
+        shared.begin_module("src/lib/leaf2.spl")
         shared.resolve_package_sibling_symbols(leaf2_mod)
         expect(shared.errors.len()).to_equal(0)
-        expect(shared.sibling_placeholder_memo_keys_v1.len()).to_equal(first_count)
+        expect(shared.symbols.lookup_or_invalid("ok_fn").is_valid()).to_be(true)
+        expect(shared.symbols.lookup_or_invalid("kinds").is_valid()).to_be(false)
+        val second_count = shared.sibling_placeholder_memo_keys_v1.len()
+        expect(second_count).to_equal(first_count + 1)
+
+        # Pass 3 (leaf again): every sibling verdict already memoized (0 new keys).
+        shared.begin_module("src/lib/leaf.spl")
+        shared.resolve_package_sibling_symbols(leaf_mod)
+        expect(shared.errors.len()).to_equal(0)
+        expect(shared.symbols.lookup_or_invalid("ok_fn").is_valid()).to_be(true)
+        expect(shared.symbols.lookup_or_invalid("kinds").is_valid()).to_be(false)
+        expect(shared.sibling_placeholder_memo_keys_v1.len()).to_equal(second_count)
 
         # A fresh lowering (cold memo) reaches the same bindings.
         var fresh = hirlowering_for_module("src/lib/leaf2.spl", surfaces)
@@ -64,3 +81,49 @@ describe "package-sibling placeholder verdict memo":
         expect(fresh.errors.len()).to_equal(0)
         expect(fresh.symbols.lookup_or_invalid("ok_fn").is_valid()).to_be(true)
         expect(fresh.symbols.lookup_or_invalid("kinds").is_valid()).to_be(false)
+
+    it "promotes sibling placeholder memo owners across reclaimed transient scopes":
+        val log = Logger(level: 0)
+        val leaf_src = "pub fn leaf_fn() -> i64:\n    1\n"
+        val leaf2_src = "pub fn leaf2_fn() -> i64:\n    2\n"
+        val mid_src = "export use ext.kinds.{{Kind}}\n"
+        val sib_src = "use mid.facade.{{Kind}}\nfn kinds(items: [Kind]) -> Option<Kind>:\n    None\nfn ok_fn(x: i64) -> i64:\n    x\nexport kinds, ok_fn\n"
+        val placeholder_src = "\n"
+        val leaf_mod = parse_full_frontend(leaf_src, "src/lib/leaf.spl", "lib.leaf", log)
+        val leaf2_mod = parse_full_frontend(leaf2_src, "src/lib/leaf2.spl", "lib.leaf2", log)
+        val mid_mod = parse_full_frontend(mid_src, "src/mid/facade.spl", "mid.facade", log)
+        val sib_mod = parse_full_frontend(sib_src, "src/lib/sib.spl", "lib.sib", log)
+        val unbuilt_mod = parse_full_frontend(placeholder_src, "src/ext/kinds.spl", "ext.kinds", log)
+        var modules: Dict<text, ParserModule> = {}
+        modules["lib.leaf"] = leaf_mod
+        modules["lib.leaf2"] = leaf2_mod
+        modules["mid.facade"] = mid_mod
+        modules["lib.sib"] = sib_mod
+        modules["ext.kinds"] = unbuilt_mod
+        val sources = [
+            SourceFile(path: "src/lib/leaf.spl", content: leaf_src, module_name: "lib.leaf"),
+            SourceFile(path: "src/lib/leaf2.spl", content: leaf2_src, module_name: "lib.leaf2"),
+            SourceFile(path: "src/mid/facade.spl", content: mid_src, module_name: "mid.facade"),
+            SourceFile(path: "src/lib/sib.spl", content: sib_src, module_name: "lib.sib"),
+            SourceFile(path: "src/ext/kinds.spl", content: placeholder_src, module_name: "ext.kinds")
+        ]
+        val surfaces = module_surfaces_from_test_modules(modules, sources).unwrap()
+
+        var shared = hirlowering_for_module("src/lib/leaf.spl", surfaces)
+        expect(rt_transient_array_scope_begin()).to_equal(true)
+        shared.resolve_package_sibling_symbols(leaf_mod)
+        val first_count = shared.sibling_placeholder_memo_keys_v1.len()
+        expect(first_count).to_equal(3)
+        expect(rt_transient_array_scope_pause()).to_equal(true)
+        expect(shared.promote_phase_memo_transient_owners()).to_equal(true)
+        expect(rt_transient_array_scope_end()).to_equal(true)
+
+        expect(rt_transient_array_scope_begin()).to_equal(true)
+        shared.begin_module("src/lib/leaf2.spl")
+        shared.resolve_package_sibling_symbols(leaf2_mod)
+        expect(shared.sibling_placeholder_memo_keys_v1.len()).to_equal(first_count + 1)
+        expect(shared.symbols.lookup_or_invalid("ok_fn").is_valid()).to_be(true)
+        expect(shared.symbols.lookup_or_invalid("kinds").is_valid()).to_be(false)
+        expect(rt_transient_array_scope_pause()).to_equal(true)
+        expect(shared.promote_phase_memo_transient_owners()).to_equal(true)
+        expect(rt_transient_array_scope_end()).to_equal(true)
