@@ -3,42 +3,72 @@
 # a repository-trusted signing key. This is bootstrap-owned, never a push gate.
 set -u
 
-SCRIPT_ROOT=$(cd "$(dirname "$0")/../.." && pwd -P)
+SCRIPT_ROOT=$(cd "$(dirname "$0")/../.." 2>/dev/null && pwd -P) || {
+    echo "ERROR — nothing was checked (cannot resolve script root)"
+    exit 2
+}
 ROOT=${MUST_CHECK_ROOT:-$SCRIPT_ROOT}
-ROOT=$(cd "$ROOT" && pwd -P) || exit 2
+ROOT=$(cd "$ROOT" 2>/dev/null && pwd -P) || {
+    echo "ERROR — nothing was checked (invalid MUST_CHECK_ROOT: $ROOT)"
+    exit 2
+}
 POLICY=$ROOT/config/check/must_check_external_reviewers.sdn
 receipt=${MUST_CHECK_RECEIPT_FILE:-}
 artifact=${MUST_CHECK_ARTIFACT_FILE:-}
 expected_gate=${MUST_CHECK_EXPECTED_GATE:-}
 expected_fingerprint=${MUST_CHECK_EXPECTED_FINGERPRINT:-}
-work=$(mktemp -d) || exit 2
+work=$(mktemp -d "${TMPDIR:-/tmp}/ext-must-check.XXXXXX" 2>/dev/null) || {
+    echo "ERROR — nothing was checked (mktemp failed)"
+    exit 2
+}
 trap 'rm -rf "$work"' EXIT INT TERM
 
+err() {
+    echo "ERROR — nothing was checked ($*)"
+    exit 2
+}
+
 fail() {
-    echo "STATUS: FAIL external-must-check-receipt — $*" >&2
+    echo "FAIL — external-must-check-receipt: $*"
     exit 1
 }
+
+for req_cmd in git openssl; do
+    command -v "$req_cmd" >/dev/null 2>&1 || err "required tool unavailable: $req_cmd"
+done
+git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1 || err "root is not a git worktree: $ROOT"
 
 field() {
     _file=$1
     _name=$2
-    [ "$(grep -c "^${_name}=" "$_file" 2>/dev/null || true)" -eq 1 ] || return 1
+    [ -f "$_file" ] && [ -r "$_file" ] || return 2
+    _f_rc=0
+    _f_cnt=$(grep -c "^${_name}=" "$_file" 2>/dev/null) || _f_rc=$?
+    [ "$_f_rc" -le 1 ] || return 2
+    [ "${_f_cnt:-0}" -eq 1 ] || return 1
     sed -n "s/^${_name}=//p" "$_file"
 }
 
+require_field() {
+    _rf_rc=0
+    _value=$(field "$1" "$2") || _rf_rc=$?
+    [ "$_rf_rc" -ne 2 ] || err "failed reading $2 from $1"
+    [ "$_rf_rc" -eq 0 ] || fail "missing-or-duplicate-$2"
+}
+
 require_eq_in() {
-    _value=$(field "$1" "$2") || fail "missing-or-duplicate-$2"
+    require_field "$1" "$2"
     [ "$_value" = "$3" ] || fail "$2-mismatch"
 }
 
 require_token_in() {
-    _value=$(field "$1" "$2") || fail "missing-or-duplicate-$2"
+    require_field "$1" "$2"
     case "$_value" in ''|*[!A-Za-z0-9._:@+/-]*) fail "invalid-$2" ;; esac
     printf '%s' "$_value"
 }
 
 require_text_in() {
-    _value=$(field "$1" "$2") || fail "missing-or-duplicate-$2"
+    require_field "$1" "$2"
     [ -n "$_value" ] || fail "empty-$2"
     case "$_value" in *"	"*) fail "invalid-$2" ;; esac
     printf '%s' "$_value"
@@ -60,20 +90,26 @@ load_head_blob() {
     case "$_path" in ''|/*|..|../*|*/../*|*/..) fail unsafe-evidence-path ;; esac
     require_sha_value "$_expected_sha" evidence-sha256
     _entry=$(git -C "$ROOT" ls-tree HEAD -- "$_path" 2>/dev/null) || fail evidence-ls-tree
-    [ "$(printf '%s\n' "$_entry" | wc -l | tr -d ' ')" -eq 1 ] || fail evidence-not-unique
-    case "$(printf '%s\n' "$_entry" | awk '{print $1}')" in 100644|100755) ;; *) fail evidence-not-regular ;; esac
+    [ -n "$_entry" ] || fail evidence-not-unique
+    _lines=$(printf '%s\n' "$_entry" | wc -l | tr -d ' ')
+    [ "$_lines" -eq 1 ] || fail evidence-not-unique
+    _mode=${_entry%% *}
+    case "$_mode" in 100644|100755) ;; *) fail evidence-not-regular ;; esac
     _size=$(git -C "$ROOT" cat-file -s "HEAD:$_path" 2>/dev/null) || fail evidence-size
     case "$_size" in ''|*[!0-9]*) fail evidence-size-invalid ;; esac
     [ "$_size" -le "$_max_size" ] || fail evidence-blob-too-large
     git -C "$ROOT" show "HEAD:$_path" >"$_output" 2>/dev/null || fail evidence-read
-    [ "$(sha256sum "$_output" | awk '{print $1}')" = "$_expected_sha" ] || fail evidence-hash-mismatch
+    _hash_line=$(sha256sum "$_output" 2>/dev/null) || err "sha256sum failed on $_output"
+    [ "${_hash_line%% *}" = "$_expected_sha" ] || fail evidence-hash-mismatch
 }
 
 load_named_artifact_blob() {
     _kind=$1
     _max_size=${2:-16777216}
-    _path=$(field "$artifact" "${_kind}_path") || fail "missing-or-duplicate-${_kind}_path"
-    _sha=$(field "$artifact" "${_kind}_sha256") || fail "missing-or-duplicate-${_kind}_sha256"
+    require_field "$artifact" "${_kind}_path"
+    _path=$_value
+    require_field "$artifact" "${_kind}_sha256"
+    _sha=$_value
     load_head_blob "$_path" "$_sha" "$work/$_kind" "$_max_size"
 }
 
@@ -83,10 +119,14 @@ load_named_artifact_blob() {
 load_named_executable_artifact_blob() {
     _kind=$1
     load_named_artifact_blob "$@"
-    _path=$(field "$artifact" "${_kind}_path") || fail "missing-or-duplicate-${_kind}_path"
+    require_field "$artifact" "${_kind}_path"
+    _path=$_value
     _entry=$(git -C "$ROOT" ls-tree HEAD -- "$_path" 2>/dev/null) || fail evidence-ls-tree
-    [ "$(printf '%s\n' "$_entry" | wc -l | tr -d ' ')" -eq 1 ] || fail evidence-not-unique
-    [ "$(printf '%s\n' "$_entry" | awk '{print $1}')" = 100755 ] || fail "${_kind}-not-committed-executable"
+    [ -n "$_entry" ] || fail evidence-not-unique
+    _lines=$(printf '%s\n' "$_entry" | wc -l | tr -d ' ')
+    [ "$_lines" -eq 1 ] || fail evidence-not-unique
+    _mode=${_entry%% *}
+    [ "$_mode" = 100755 ] || fail "${_kind}-not-committed-executable"
     chmod 700 "$work/$_kind" || fail "${_kind}-chmod"
 }
 
@@ -115,8 +155,10 @@ expected_acceptance_ids() {
     esac
 }
 
-[ -f "$receipt" ] && [ ! -L "$receipt" ] || fail missing-receipt-blob
-[ -f "$artifact" ] && [ ! -L "$artifact" ] || fail missing-artifact-blob
+[ -n "$receipt" ] && [ -f "$receipt" ] && [ ! -L "$receipt" ] || err missing-receipt-blob
+[ -n "$artifact" ] && [ -f "$artifact" ] && [ ! -L "$artifact" ] || err missing-artifact-blob
+[ -n "$expected_gate" ] || err missing-expected-gate
+[ -n "$expected_fingerprint" ] || err missing-expected-fingerprint
 expected_ids=$(expected_acceptance_ids "$expected_gate") || fail unsupported-gate
 
 require_eq_in "$artifact" evidence_schema simple.must-check-external-evidence/v2
@@ -139,8 +181,11 @@ signature_path=$(field "$receipt" reviewer_signature_path) || fail missing-or-du
 signature_sha=$(field "$receipt" reviewer_signature_sha256) || fail missing-or-duplicate-reviewer-signature-sha256
 load_head_blob "$signature_path" "$signature_sha" "$work/reviewer.sig"
 
-[ -f "$POLICY" ] && [ ! -L "$POLICY" ] || fail reviewer-policy-missing
-[ "$(grep -c '^[[:space:]]*schema: "simple.must-check-reviewer-policy/v1"$' "$POLICY" 2>/dev/null || true)" -eq 1 ] || fail reviewer-policy-schema
+[ -f "$POLICY" ] && [ ! -L "$POLICY" ] || err reviewer-policy-missing
+_pol_rc=0
+_pol_cnt=$(grep -c '^[[:space:]]*schema: "simple.must-check-reviewer-policy/v1"$' "$POLICY" 2>/dev/null) || _pol_rc=$?
+[ "$_pol_rc" -le 1 ] || err reviewer-policy-read-error
+[ "${_pol_cnt:-0}" -eq 1 ] || fail reviewer-policy-schema
 _policy_row=$(awk -F, -v id="$reviewer_key_id" '{x=$1; gsub(/^[[:space:]]+|[[:space:]]+$/, "", x); if (x==id) {print; n++}} END {if (n != 1) exit 1}' "$POLICY") || fail reviewer-not-trusted
 _key_path=$(printf '%s\n' "$_policy_row" | awk -F, '{v=$2; gsub(/^[[:space:]]+|[[:space:]]+$/, "", v); print v}')
 _key_sha=$(printf '%s\n' "$_policy_row" | awk -F, '{v=$3; gsub(/^[[:space:]]+|[[:space:]]+$/, "", v); print v}')
@@ -335,15 +380,22 @@ require_eq_in "$work/observations" source_fingerprint "$expected_fingerprint"
 require_eq_in "$work/observations" run_id "$run_id"
 require_eq_in "$work/observations" acceptance_ids "$expected_ids"
 require_eq_in "$work/observations" final_verdict PASS
-_observed_count=$(grep -c '^acceptance\.[a-z0-9-]*=PASS$' "$work/observations" 2>/dev/null || true)
-_all_acceptance_count=$(grep -c '^acceptance\.' "$work/observations" 2>/dev/null || true)
-_expected_count=$(printf '%s\n' "$expected_ids" | awk -F, '{print NF}')
-[ "$_observed_count" -eq "$_expected_count" ] || fail acceptance-count-mismatch
-[ "$_all_acceptance_count" -eq "$_expected_count" ] || fail contradictory-or-malformed-acceptance
+_obs_rc=0
+_observed_count=$(grep -c '^acceptance\.[a-z0-9-]*=PASS$' "$work/observations" 2>/dev/null) || _obs_rc=$?
+[ "$_obs_rc" -le 1 ] || err observations-read-error
+_all_rc=0
+_all_acceptance_count=$(grep -c '^acceptance\.' "$work/observations" 2>/dev/null) || _all_rc=$?
+[ "$_all_rc" -le 1 ] || err observations-read-error
+_expected_count=$(printf '%s\n' "$expected_ids" | awk -F, '{print NF}') || err acceptance-count-parse
+[ "${_observed_count:-0}" -eq "$_expected_count" ] || fail acceptance-count-mismatch
+[ "${_all_acceptance_count:-0}" -eq "$_expected_count" ] || fail contradictory-or-malformed-acceptance
 _old_ifs=$IFS; IFS=,
 for _acceptance in $expected_ids; do
-    [ "$(grep -c "^acceptance\.${_acceptance}=PASS$" "$work/observations" 2>/dev/null || true)" -eq 1 ] || fail "acceptance-${_acceptance}-missing"
+    _ac_rc=0
+    _ac_cnt=$(grep -c "^acceptance\.${_acceptance}=PASS$" "$work/observations" 2>/dev/null) || _ac_rc=$?
+    [ "$_ac_rc" -le 1 ] || err observations-read-error
+    [ "${_ac_cnt:-0}" -eq 1 ] || fail "acceptance-${_acceptance}-missing"
 done
 IFS=$_old_ifs
 
-echo "STATUS: PASS external-must-check-receipt — $expected_gate committed evidence and reviewer signature admitted"
+echo "PASS — external-must-check-receipt: $expected_gate committed evidence and reviewer signature admitted"
