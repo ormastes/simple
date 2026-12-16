@@ -255,7 +255,17 @@ assignment, not only `self = ..`; `note_param_replacement` ignores roots no
 later `p.items = ..` (a path under it) is skipped. Same-handle cancel: storing
 back the exact handle kept for that exact path (`val t = p.items; p.items = [];
 p.items = t`) drops the kept entry, so a later in-place push (copied on write)
-is not overwritten by the close-time restore. Open twins: the same
+is not overwritten by the close-time restore. When a LATER entry at or above
+that path exists (`p.items = []; p = W(..); p.items = t`), dropping the entry
+lost the caller's container (Fable review of #17702: caller len 0, JIT 2), so
+the store instead adds a linked re-link `ParamKept` (`derived`): at close it
+takes the binding's current value at that path (with in-place pushes) and is
+applied AFTER every plain entry; a later store at or above the path folds the
+current value into it. Re-links of a `mut`/`me` root are forwarded with a flag
+and become linked re-links in the caller's frame. Only an exact-path entry
+re-links (`val t = p.items; p = W(..); p.items = t; push` stays 2, as on the
+JIT). Known JIT inconsistency: the save/replace/restore/push body in a `for`
+loop gives JIT 2 but unrolled JIT 5; the interpreter gives 5 for both. Open twins: the same
 save/replace/restore/push on `self` in a plain method (`RECEIVER_REPLACEMENTS`)
 still loses the push (interpreter 2, JIT 3); a closure replacing a captured
 struct field is `seed_closure_captured_struct_field_replacement_not_visible_2026-12-16`.
