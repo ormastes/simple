@@ -1143,10 +1143,11 @@ fn native_build_parse_shard_count(args: [text]) -> i64:
         return 0      # streaming parse has no front-end parse cache to warm
     if native_build_parse_sharding_arg_v1(args) != "1":
         return 0      # deprecated parse sharding requires explicit CLI opt-in
-    val requested = native_build_shard_threads(args, shard_parse_worker_budget_kb_for_v1(
+    val parse_worker_kb = shard_parse_worker_budget_kb_for_v1(
         env_get("SIMPLE_PARSE_SHARD_WORKER_KB") ?? "", env_get("SIMPLE_HIR_SHARD_WORKER_KB") ?? "",
         shard_host_worker_budget_kb(host_limit_value("worker_mem_mib")), SHARD_PARSE_WORKER_KB_V1,
-        native_build_closure_selected_count_v1()), true)
+        native_build_closure_selected_count_v1())
+    val requested = native_build_shard_threads(args, parse_worker_kb, true)
     if requested <= 0:
         return 0
     # A parse shard is a process, not a lightweight task: the seed interpreter
@@ -1163,7 +1164,14 @@ fn native_build_parse_shard_count(args: [text]) -> i64:
     val configured_cap = (env_get("SIMPLE_PARSE_SHARD_MAX") ?? "").to_int() ?? 0
     val default_cap = if (env_get("SIMPLE_EXECUTION_MODE") ?? "") == "interpret": 1 else: requested
     val cap = if configured_cap > 0: configured_cap else: default_cap
-    val threads = if requested > cap: cap else: requested
+    val capped = if requested > cap: cap else: requested
+    # Parse shards are spawned together, not through the slot pool: bound the
+    # fan-out by the whole-tree budget here (one shard is always kept).
+    val parent_peak = process_peak_rss_kb()
+    val threads = shard_pool_admitted_peer_count_v1(capped, capped, -1, 0,
+        shard_pool_live_tree_worker_budget_kib_v1(if parent_peak > 0: parent_peak else: -1), parse_worker_kb)
+    if threads < capped:
+        print "[parse-shard] tree budget admits {threads} of {capped} shard(s) at {parse_worker_kb} kB each beside a {parent_peak} kB coordinator"
     native_build_memory_admit_shards(threads)
 
 # live_budget_kb > 0 (parse and HIR shard pools only): with the opt-in
