@@ -104,3 +104,13 @@ slot and **does not enforce memory limits**. Keep independent limits in place.
 The observer enables tracing and writes the shell status to
 `<log>.status.sdn` if control returns. Capture the Windows DWORD separately.
 The failure remains open pending Windows reproduction and link verification.
+
+## 2026-12-16 Observer Enhancement (`IMPL_SHA=1eb551e183c3708b88cdbd40ecc254a1c18f108c`)
+
+`scripts/bootstrap/coordinator-exit-observer.shs` now:
+- parses `-o`/`--output` from `P3a`/`P3b` `native-build` arguments and atomically publishes a pre-launch `state: "running"` receipt (`phase`, `output_target`, `started_epoch`) before `run_guarded_cmd`;
+- fails closed (`rc=2`) if retiring a stale `.status.sdn` or preparing a writable status directory fails;
+- captures/decodes Win32 DWORD/hex `native_exit_status` via `SIMPLE_WINDOWS_EXIT_OBSERVER_HOOK` + `SIMPLE_COORDINATOR_NATIVE_EXIT_FILE` (or `SIMPLE_COORDINATOR_NATIVE_EXIT_STATUS`), keeping `"unobserved"` when only POSIX wait status is known and preserving `run_guarded_cmd` env scrub;
+- inspects `<log>` and the `-o` target after exit to record `output_exists` (`true|false|"unknown"`) and `silent_pre_link_death` (`true` on missing/empty `-o` with `rc=0` or worker/MIR/`PASS` ledger lines without `[linker]`/`link-command`/`receipts=`).
+
+Verified by `test/01_unit/scripts/coordinator_exit_observer_test.shs` and `test/01_unit/scripts/phase3_coordinator_status_test.shs` (plus 2/2 red/green mutations caught `rc=1`). Bug remains **OPEN** pending full 1,713-module Windows Phase 3b reproduction under `TODO 1278`.
