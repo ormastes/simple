@@ -1,5 +1,6 @@
 # C runtime spl_thread_start can return handle 0 for a thread that is already running
 
+- **Status:** OPEN (P3)
 - **Date:** 2026-12-16
 - **Severity:** P3
 - **Component:** `src/runtime/runtime_thread.c` (`spl_thread_start`, `alloc_handle`)
