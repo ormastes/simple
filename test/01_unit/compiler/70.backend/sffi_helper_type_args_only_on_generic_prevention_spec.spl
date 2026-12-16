@@ -1,0 +1,117 @@
+# @bug core_codegen_explicit_type_args_on_concrete_sffi_helper_2026-12-12
+"""
+## Purpose and audience
+Prevention for `core_codegen_explicit_type_args_on_concrete_sffi_helper_2026-12-12`.
+For compiler maintainers.
+
+Private `_sffi_*` wrappers are declared once per module, some generic
+(`fn _sffi_enum_discriminant<T>(value: T)`) and some concrete. Copying a call
+with an explicit type argument (`helper<Kind>(x)`) into a module whose helper
+of that name is concrete is rejected by the seed (E1003) and stops Stage 2.
+This spec scans the MIR lowering and backend sources for that pairing.
+
+## Operator workflow
+bin/simple test test/01_unit/compiler/70.backend/sffi_helper_type_args_only_on_generic_prevention_spec.spl
+
+## Compatibility and limitations
+A text scan, one file at a time, of `src/compiler/50.mir` and
+`src/compiler/70.backend`. It sees helpers declared at column 0 as
+`fn _sffi_name(`; other spellings are not covered. Run from the repository
+root.
+
+## Verification guidance and troubleshooting
+RED lists `file: helper` for each concrete helper that is called with a type
+argument. Remove the type argument, or give the concrete helper its own name
+when the module family also has a generic one.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_read}
+use std.nogc_sync_mut.io.dir_ops.{dir_walk}
+
+val SCAN_ROOTS = ["src/compiler/50.mir", "src/compiler/70.backend"]
+
+struct HelperScan:
+    files_with_helpers: i64
+    concrete_helpers: i64
+    generic_helpers: i64
+    violations: [text]
+
+# Names of the private `_sffi_*` helpers a source declares without type
+# parameters, and the count of generic ones.
+fn concrete_sffi_helpers(src: text) -> (i64, [text]):
+    var generic_count = 0
+    var names: [text] = []
+    for line in src.split("\n"):
+        if line.starts_with("fn _sffi_"):
+            val head = line.split("(")[0]
+            if head.contains("<"):
+                generic_count = generic_count + 1
+            else:
+                names.push(head.replace("fn ", ""))
+    (generic_count, names)
+
+fn scan_source(label: text, src: text, into: HelperScan) -> HelperScan:
+    if not src.contains("\nfn _sffi_") and not src.starts_with("fn _sffi_"):
+        return into
+    val (generic_count, names) = concrete_sffi_helpers(src)
+    var violations = into.violations
+    for name in names:
+        if src.contains(name + "<"):
+            violations.push(label + ": " + name)
+    HelperScan(
+        files_with_helpers: into.files_with_helpers + 1,
+        concrete_helpers: into.concrete_helpers + names.len(),
+        generic_helpers: into.generic_helpers + generic_count,
+        violations: violations
+    )
+
+fn empty_scan() -> HelperScan:
+    HelperScan(files_with_helpers: 0, concrete_helpers: 0, generic_helpers: 0, violations: [])
+
+fn scan_tree() -> HelperScan:
+    var result = empty_scan()
+    for root in SCAN_ROOTS:
+        for path in dir_walk(root):
+            if path.ends_with(".spl"):
+                result = scan_source(path, file_read(path), result)
+    result
+
+# The two shapes of the record, as source text.
+val FAILING_SHAPE = "fn _sffi_enum_discriminant(value: MirInstKind) -> i64:\n"
+    + "    rt_enum_discriminant(value)\n"
+    + "\n"
+    + "fn dispatch(kind: MirInstKind) -> i64:\n"
+    + "    _sffi_enum_discriminant<MirInstKind>(kind)\n"
+
+val GENERIC_SHAPE = "fn _sffi_enum_discriminant<T>(value: T) -> i64:\n"
+    + "    rt_enum_discriminant(value)\n"
+    + "\n"
+    + "fn dispatch(kind: MirTypeKind) -> i64:\n"
+    + "    _sffi_enum_discriminant<MirTypeKind>(kind)\n"
+
+# @manual_section: primary
+describe "explicit type arguments on private SFFI helpers":
+    it "flags a concrete helper that is called with a type argument":
+        step("Scan the failing shape of the record")
+        val found = scan_source("sample.spl", FAILING_SHAPE, empty_scan())
+        step("Check that the helper is reported")
+        expect(found.violations.len()).to_equal(1)  # oracle: the step above states this value
+        expect(found.violations[0]).to_equal("sample.spl: _sffi_enum_discriminant")
+
+    it "accepts a generic helper that is called with a type argument":
+        step("Scan the same call against a generic declaration")
+        val found = scan_source("sample.spl", GENERIC_SHAPE, empty_scan())
+        step("Check that nothing is reported and the helper was seen")
+        expect(found.violations.len()).to_equal(0)  # oracle: the step above states this value
+        expect(found.generic_helpers).to_equal(1)  # oracle: the step above states this value
+
+    it "finds no concrete helper called with a type argument in MIR lowering and the backend":
+        step("Scan every .spl file under src/compiler/50.mir and src/compiler/70.backend")
+        val found = scan_tree()
+        step("Check that the scan saw both kinds of helper")
+        expect(found.files_with_helpers >= 5).to_equal(true)
+        expect(found.concrete_helpers >= 5).to_equal(true)
+        expect(found.generic_helpers >= 3).to_equal(true)
+        step("Check that no file pairs a concrete helper with a type argument")
+        expect(found.violations.join(", ")).to_equal("")
