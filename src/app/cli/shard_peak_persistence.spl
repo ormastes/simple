@@ -1,0 +1,120 @@
+# Pure and file-backed peak-persistence helpers shared by native-build shard
+# pools and unit specs (kept out of native_build_main.spl's compiler import
+# closure so lightweight specs do not pull 1,500+ compiler modules).
+
+use std.common.crypto.sha256.{sha256_text}
+use std.io_runtime.{file_exists, file_read, dir_exists, dir_create_all}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
+use std.nogc_sync_mut.sffi.process_memory.{proc_status_kib}
+use app.cli.shard_mem_clamp.{shard_mem_available_kb_from_field}
+
+# Only retry dead parse shards when at least one dead shard claimed and
+# released modules, or when at least one sibling shard completed work. When
+# every shard dies in startup/closure loading before claiming any module, a
+# blind retry only repeats the deterministic prologue failure N more times.
+# reason: raw failed/total/released shard counts gate retry admission
+@allow(primitive_api)
+pub fn parse_shard_retry_allowed_v1(failed_count: i64, total_count: i64, released: i64) -> bool:
+    failed_count > 0 and (released > 0 or failed_count < total_count)
+
+# Filename-safe digest of SIMPLE_FRONTEND_CACHE_SCOPE for persisted worker peak
+# records ("unknown" when empty). Raw cache scopes contain ':', ';', '=', and
+# '/', which fail on Windows filenames or introduce nonexistent subdirectories.
+pub fn native_build_peak_producer_key_v1(producer: text) -> text:
+    if producer == "":
+        return "unknown"
+    sha256_text(producer).substring(0, 16)
+
+pub fn native_build_peak_producer_from_v1(scope_env: text, fallback_identity: text) -> text:
+    if scope_env != "":
+        return scope_env
+    if fallback_identity == "" or fallback_identity.starts_with("uncacheable-"):
+        return ""
+    fallback_identity
+
+# Canonical path for a phase worker's persisted `.peak_kib` record under
+# `parent_dir`. Avoids introducing `//` when `parent_dir` is a root separator.
+pub fn native_build_peak_record_path_v1(parent_dir: text, label: text, producer: text) -> text:
+    val key = native_build_peak_producer_key_v1(producer)
+    val base = if parent_dir == "": "." else: parent_dir
+    val sep = if base.ends_with("/") or base.ends_with("\\"): "" else: "/"
+    "{base}{sep}{label}.{key}.peak_kib"
+
+# Directory holding a ledger queue ("" -> "."), where per-phase measured
+# worker peaks persist across runs. Supports both POSIX '/' and Windows '\'
+# separators and preserves '/' and Windows drive roots ('X:/', 'X:\').
+pub fn native_build_path_parent_v1(path: text) -> text:
+    val fwd = path.last_index_of("/")
+    val back = path.last_index_of("\\")
+    val sep = if fwd > back: fwd else: back
+    if sep < 0:
+        return "."
+    if sep == 0:
+        return path.substring(0, 1)
+    if sep == 2 and path.byte_len() >= 3 and path.byte_at(1) == 58:
+        return path.substring(0, 3)
+    path.substring(0, sep)
+
+# Read a persisted worker peak record in KiB (0 when missing or malformed).
+# reason: reads persisted KiB peak record from disk
+@allow(primitive_api)
+pub fn native_build_peak_record_read_v1(path: text) -> i64:
+    if path == "" or not file_exists(path):
+        return 0
+    val parsed = shard_mem_available_kb_from_field(file_read(path))
+    if parsed > 0: parsed else: 0
+
+# Persist a measured worker peak record in KiB atomically as a monotonic
+# high-water mark, creating missing parent directories first. Never shrinks an
+# already-recorded higher peak for the same producer key.
+# reason: persists KiB peak record atomically to disk
+@allow(primitive_api)
+pub fn native_build_peak_record_write_v1(path: text, peak_kib: i64) -> bool:
+    if path == "" or peak_kib <= 0:
+        return false
+    val existing = native_build_peak_record_read_v1(path)
+    if existing >= peak_kib:
+        return true
+    val parent = native_build_path_parent_v1(path)
+    if parent != "" and parent != "." and not dir_exists(parent):
+        if not dir_create_all(parent):
+            return false
+    file_atomic_write(path, "{peak_kib}")
+
+# Per-process Linux `/proc/<pid>/status` peak RSS (`VmHWM:` falling back to `VmRSS:`).
+# reason: decodes process RSS status text without sibling-process commit noise
+@allow(primitive_api)
+pub fn native_build_proc_status_peak_kib_v1(table: text) -> i64:
+    val hwm = proc_status_kib(table, "VmHWM:")
+    if hwm > 0: return hwm
+    val rss = proc_status_kib(table, "VmRSS:")
+    if rss > 0: rss else: 0
+
+# Read persisted worker peak_kib records under `root` for `producer` matching `labels`.
+# reason: reads role-filtered recorded worker KiB peaks under a ledger root
+@allow(primitive_api)
+pub fn native_build_recorded_worker_peaks_for_labels_v1(root: text, producer: text, labels: [text]) -> [i64]:
+    val inputs = native_build_peak_inputs_for_labels_v1(root, producer, labels)
+    inputs.0
+
+# reason: return the worker samples and the maximum KiB record with its path
+@allow(primitive_api)
+pub fn native_build_peak_inputs_for_labels_v1(root: text, producer: text, labels: [text]) -> ([i64], i64, text):
+    var peaks: [i64] = []
+    var best: i64 = 0
+    var path = ""
+    if root != "":
+        for label in labels:
+            val rec = native_build_peak_record_path_v1(root, label, producer)
+            val v = native_build_peak_record_read_v1(rec)
+            if v > 0: peaks = peaks.push(v)
+            if v > best:
+                best = v
+                path = rec
+    (peaks, best, path)
+
+# Read all persisted worker peak_kib records under `root` for `producer`.
+# reason: reads recorded worker KiB peaks under a ledger root
+@allow(primitive_api)
+pub fn native_build_recorded_worker_peaks_for_root_v1(root: text, producer: text) -> [i64]:
+    native_build_recorded_worker_peaks_for_labels_v1(root, producer, ["hir-shard", "mir-shard", "file-worker"])

@@ -1,0 +1,42 @@
+#!/bin/sh
+# Real Windows production-runtime regression for rt_process_last_child_peak_commit_kib().
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+cc=${CC:-clang}
+mach=$("$cc" -dumpmachine 2>/dev/null || echo unknown)
+case "$mach" in
+    *mingw*|*windows*) ;;
+    *)
+        msg="ERROR — nothing was checked: Windows GNU compiler required (got $mach)"
+        printf '%s\n' "$msg"
+        printf '%s\n' "$msg" >&2
+        exit 2
+        ;;
+esac
+work=$(mktemp -d "${TMPDIR:-/tmp}/simple-peak-commit.XXXXXX")
+trap 'rm -rf "$work"' EXIT HUP INT TERM
+if ! "$cc" -O0 -ffunction-sections -fdata-sections -std=gnu11 \
+    -DSIMPLE_CORE_C_STANDALONE=1 -DSIMPLE_RUNTIME_MEMORY_OWNER=1 \
+    -I"$root/src/runtime" -I"$root/src/runtime/platform" \
+    "$root/src/runtime/test/rt_process_peak_commit_win_selfcheck.c" \
+    "$root/src/runtime/runtime_native.c" "$root/src/runtime/runtime_legacy_core.c" \
+    "$root/src/runtime/runtime_process.c" "$root/src/runtime/runtime_process_tree.c" \
+    "$root/src/runtime/runtime_memory.c" "$root/src/runtime/runtime_simd_dispatch.c" \
+    "$root/src/runtime/runtime_simd_utf8.c" "$root/src/runtime/runtime_process_owned.c" \
+    "$root/src/runtime/runtime_memtrack.c" \
+    -Wl,--gc-sections,--exclude-all-symbols \
+    -lkernel32 -lws2_32 -lmswsock -lbcrypt -luserenv -lntdll -lole32 -lsynchronization -lwinhttp \
+    -o "$work/probe.exe"; then
+    msg='FAIL — Windows PeakPagefileUsage selfcheck failed'
+    printf '%s\n' "$msg"
+    printf '%s\n' "$msg" >&2
+    exit 1
+fi
+if ! "$work/probe.exe"; then
+    msg='FAIL — Windows PeakPagefileUsage selfcheck failed'
+    printf '%s\n' "$msg"
+    printf '%s\n' "$msg" >&2
+    exit 1
+fi
+printf '%s\n' 'PASS — 6 Windows PeakPagefileUsage control(s) checked (async_reap, bounded_capture, zero_alloc, and -1 error/timeout sentinels)'
+exit 0

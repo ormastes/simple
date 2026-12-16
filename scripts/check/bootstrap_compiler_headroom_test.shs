@@ -1,26 +1,42 @@
 #!/bin/sh
 # @req BOOTSTRAP-COMPILER-HEADROOM-001
 # Inert parser parity and policy refusal tests. No compiler workload is run.
-set -eu
-root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
-. "$root/scripts/bootstrap/lib/tree-rss-policy.shs"
-scratch=$(mktemp -d "${TMPDIR:-/tmp}/compiler-headroom.XXXXXXXX")
-trap 'rm -rf "$scratch"' EXIT HUP INT TERM
+set -u
+
+verdict() { printf '%s\n' "$1"; exit "$2"; }
+
+script_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
+root=${ROOT_DIR:-$script_root}
+[ "$#" -eq 0 ] || verdict "ERROR — nothing was checked: unexpected argument '$1'" 2
+
+policy_lib=$root/scripts/bootstrap/lib/tree-rss-policy.shs
 watchdog=$root/scripts/resource/process-tree-rss-watchdog.pl
+[ -f "$policy_lib" ] && [ -r "$policy_lib" ] || verdict "ERROR — nothing was checked: missing or unreadable $policy_lib" 2
+[ -f "$watchdog" ] && [ -r "$watchdog" ] || verdict "ERROR — nothing was checked: missing or unreadable $watchdog" 2
+command -v perl >/dev/null 2>&1 || verdict "ERROR — nothing was checked: perl not found" 2
+
+. "$policy_lib" || verdict "ERROR — nothing was checked: failed to load $policy_lib" 2
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/compiler-headroom.XXXXXXXX") || verdict "ERROR — nothing was checked: mktemp failed" 2
+trap 'rm -rf "$scratch"' EXIT HUP INT TERM
+
 # Extract only the actual pure parser; no test-only admission path is added.
-perl -0777 -ne '(/(sub read_headroom_facts \{.*?\n\})/s) or die "parser missing";
+if ! perl -0777 -ne '(/(sub read_headroom_facts \{.*?\n\})/s) or die "parser missing";
   print "use strict; use warnings;\n", $1,
   "\nmy \@facts = read_headroom_facts(\$ARGV[0]); \@facts == 3 or exit 1; print join(q{ }, \@facts), qq{\\n};\n";' \
-  "$watchdog" >"$scratch/parser.pl"
+  "$watchdog" >"$scratch/parser.pl" 2>"$scratch/extract.err" || [ ! -s "$scratch/parser.pl" ]; then
+  cat "$scratch/extract.err" >&2 2>/dev/null || :
+  verdict "ERROR — nothing was checked: failed to extract read_headroom_facts from $watchdog" 2
+fi
+
 count=0
 facts() {
   name=$1 expected=$2 data=$3
-  printf '%b' "$data" >"$scratch/facts"
+  printf '%b' "$data" >"$scratch/facts" || verdict "ERROR — nothing was checked: write facts fixture failed" 2
   shell=$(bootstrap_tree_rss_headroom_facts "$scratch/facts" 2>/dev/null) || shell=REFUSED
   native=$(perl "$scratch/parser.pl" "$scratch/facts" 2>/dev/null) || native=REFUSED
-  [ "$shell" = "$expected" ] && [ "$native" = "$expected" ] || {
-    printf 'FAIL %s shell=%s perl=%s expected=%s\n' "$name" "$shell" "$native" "$expected" >&2; exit 1;
-  }
+  if [ "$shell" != "$expected" ] || [ "$native" != "$expected" ]; then
+    verdict "FAIL — headroom facts $name shell=$shell perl=$native expected=$expected" 1
+  fi
   count=$((count+1))
 }
 facts available '100000000 60000000 MemAvailable:' 'MemTotal: 100000000 kB\nMemFree: 20000000 kB\nMemAvailable: 60000000 kB\n'
@@ -35,12 +51,13 @@ facts leading_zero REFUSED 'MemTotal: 0100 kB\nMemFree: 50 kB\n'
 facts overflow REFUSED 'MemTotal: 9999999999999999 kB\nMemFree: 50 kB\n'
 facts unit REFUSED 'MemTotal: 100 MB\nMemFree: 50 kB\n'
 facts malformed_unused REFUSED 'MemTotal: 100 kB\nMemAvailable: 60 kB\nMemFree: bad kB\n'
+
 refuse_shell() {
   if (export SIMPLE_BOOTSTRAP_COMPILER_RSS_CEILING_KIB=$1
       export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB=$2
       export SIMPLE_BOOTSTRAP_RSS_CAP_MODE=$3
       bootstrap_tree_rss_resolve "$4" "" ); then
-    echo "FAIL shell accepted $1/$2/$3/$4" >&2; exit 1
+    verdict "FAIL — shell accepted $1/$2/$3/$4" 1
   fi
   count=$((count+1))
 }
@@ -52,16 +69,22 @@ refuse_shell 12582912 '' enforce 8
 refuse_shell 12582912 12582912 monitor 8
 refuse_shell 12582912 12582912 enforce 0
 refuse_shell 999999999999999 12582912 enforce 8
+
 refuse_guard() {
   name=$1; shift
   if perl "$watchdog" --receipt="$scratch/$name.env" "$@" -- /bin/sh -c 'exit 99' >"$scratch/$name.log" 2>&1; then
-    echo "FAIL watchdog accepted $name" >&2; exit 1
+    verdict "FAIL — watchdog accepted $name" 1
   else code=$?; fi
-  [ "$code" -eq 125 ] && grep -q '^status=policy-refused$' "$scratch/$name.env" &&
-    grep -q '^compiler_ceiling_admission=refused$' "$scratch/$name.env" &&
-    grep -q '^compiler_ceiling_admitted_kib=0$' "$scratch/$name.env" || {
-      echo "FAIL refusal evidence $name exit=$code" >&2; exit 1;
-    }
+  [ -r "$scratch/$name.env" ] || verdict "FAIL — refusal evidence $name missing receipt (exit=$code)" 1
+  grep -q '^status=policy-refused$' "$scratch/$name.env"; r1=$?
+  grep -q '^compiler_ceiling_admission=refused$' "$scratch/$name.env"; r2=$?
+  grep -q '^compiler_ceiling_admitted_kib=0$' "$scratch/$name.env"; r3=$?
+  if [ "$r1" -gt 1 ] || [ "$r2" -gt 1 ] || [ "$r3" -gt 1 ]; then
+    verdict "ERROR — nothing was checked: grep failed reading receipt for $name" 2
+  fi
+  if [ "$code" -ne 125 ] || [ "$r1" -ne 0 ] || [ "$r2" -ne 0 ] || [ "$r3" -ne 0 ]; then
+    verdict "FAIL — refusal evidence $name exit=$code" 1
+  fi
   count=$((count+1))
 }
 refuse_guard leading --compiler-ceiling-kib=012582912 --compiler-jobs=8 --max-rss-kib=12582912
@@ -71,4 +94,6 @@ refuse_guard no_cap --compiler-ceiling-kib=12582912 --compiler-jobs=8
 refuse_guard monitor --compiler-ceiling-kib=12582912 --compiler-jobs=8 --max-rss-kib=12582912 --rss-cap-mode=monitor
 refuse_guard overhost --compiler-ceiling-kib=999999999999999 --compiler-jobs=8 --max-rss-kib=12582912
 refuse_guard aggregate --compiler-ceiling-kib=12582912 --aggregate-workers=8 --budget-scope=aggregate-tests --max-rss-kib=12582912
-printf 'PASS compiler headroom: %s new parser/policy controls\n' "$count"
+
+[ "$count" -gt 0 ] || verdict "ERROR — nothing was checked: 0 controls ran" 2
+verdict "PASS — $count compiler headroom parser/policy control(s) checked" 0

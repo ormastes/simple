@@ -11,14 +11,20 @@
 # Usage: sh scripts/check/check-llm-acceptance-trial.shs <trial.sdn> [...]
 #        sh scripts/check/check-llm-acceptance-trial.shs --selftest
 # Schema: test/fixtures/llm_acceptance/trial_schema.sdn
-# Verdict (last stdout line): PASS - ... exit 0 / FAIL - ... exit 1 / ERROR - ... exit 2.
+# Verdict (last stdout line): PASS — ... exit 0 / FAIL — ... exit 1 / ERROR — ... exit 2.
 # status `blocked` is accepted only with a blocked_on reason and is reported as
 # NOT COUNTABLE; `example` (selftest) is validated but never countable.
+set -u
 
-FIX=test/fixtures/llm_acceptance
+script_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
+ROOT_DIR=${ROOT_DIR:-$script_root}
+FIX=${LLM_ACCEPTANCE_FIXTURES:-$ROOT_DIR/test/fixtures/llm_acceptance}
 
-# check_one <file>: prints reasons to stdout, returns 0 valid / 1 invalid.
+verdict() { printf '%s\n' "$1"; exit "$2"; }
+
+# check_one <file>: prints reasons to stdout, returns 0 valid / 1 invalid / 2 error.
 check_one() {
+  [ -f "$1" ] && [ -r "$1" ] || return 2
   awk '
     function f(k) { return (k in v) ? v[k] : "" }
     function isint(s) { return s ~ /^[0-9]+$/ }
@@ -36,7 +42,7 @@ check_one() {
       if (s == "blocked") {
         if (f("blocked_on") == "") bad("blocked trial needs blocked_on reason")
         if (n == 0) print "NOTE: blocked trial, NOT COUNTABLE"
-        exit (n > 0)
+        exit (n > 0 ? 1 : 0)
       }
       split("task_id model model_version project_revision sdk_revision retrieved_pages import_evidence", req, " ")
       for (i in req) if (f(req[i]) == "") bad("missing field: " req[i])
@@ -62,51 +68,74 @@ check_one() {
       if (!b)  bad("no baseline pass (step baseline, exit 0)")
       if (!m)  bad("no mutant-fail after baseline (step mutant, nonzero exit)")
       if (!rs) bad("no restore-pass after mutant (step restore, exit 0)")
-      exit (n > 0)
+      exit (n > 0 ? 1 : 0)
     }' "$1"
 }
 
 run_files() {
+  [ "$#" -gt 0 ] || verdict "ERROR — nothing was checked: no trial files given" 2
   total=0; ok=0; badn=0
   for f in "$@"; do
+    [ -n "$f" ] && [ -f "$f" ] && [ -r "$f" ] || verdict "ERROR — nothing was checked: missing or unreadable trial file '$f'" 2
     total=$((total + 1))
-    if [ ! -f "$f" ]; then echo "ERROR - nothing was checked ($f not found)"; return 2; fi
     out=$(check_one "$f"); rc=$?
-    if [ $rc -eq 0 ]; then ok=$((ok + 1)); echo "valid: $f"; [ -n "$out" ] && echo "$out"
-    else badn=$((badn + 1)); echo "INVALID: $f"; echo "$out" | sed 's/^/  - /'; fi
+    if [ "$rc" -ge 2 ]; then
+      verdict "ERROR — nothing was checked: failed to parse trial file '$f' (rc=$rc)" 2
+    elif [ "$rc" -eq 0 ]; then
+      ok=$((ok + 1)); echo "valid: $f"; [ -n "$out" ] && echo "$out"
+    else
+      badn=$((badn + 1)); echo "INVALID: $f"; printf '%s\n' "$out" | sed 's/^/  - /'
+    fi
   done
-  if [ $total -eq 0 ]; then echo "ERROR - nothing was checked (no trial files given)"; return 2; fi
-  if [ $badn -gt 0 ]; then echo "FAIL - $total trial(s) checked, $badn invalid"; return 1; fi
-  echo "PASS - $total trial(s) checked, 0 invalid"; return 0
+  [ "$total" -gt 0 ] || verdict "ERROR — nothing was checked: no trial files given" 2
+  if [ "$badn" -gt 0 ]; then verdict "FAIL — $total trial(s) checked, $badn invalid" 1; fi
+  verdict "PASS — $total trial(s) checked, 0 invalid" 0
 }
 
 selftest() {
-  tmp=$(mktemp -d) || { echo "ERROR - nothing was checked (mktemp failed)"; return 2; }
-  trap 'rm -rf "$tmp"' EXIT
+  V=$FIX/selftest/valid_trial.sdn
+  INV=$FIX/selftest/invalid_trial.sdn
+  [ -f "$V" ] && [ -r "$V" ] || verdict "ERROR — nothing was checked: missing selftest fixture $V" 2
+  [ -f "$INV" ] && [ -r "$INV" ] || verdict "ERROR — nothing was checked: missing selftest fixture $INV" 2
+  tmp=$(mktemp -d) || verdict "ERROR — nothing was checked: mktemp failed" 2
+  trap 'rm -rf "$tmp"' EXIT HUP INT TERM
   fails=0; cases=0
   expect() { # expect <0|1> <label> <file>
     cases=$((cases + 1)); check_one "$3" >/dev/null; rc=$?
-    if [ $rc -eq $1 ]; then echo "selftest ok: $2 (rc=$rc)"; else echo "selftest BAD: $2 (rc=$rc, want $1)"; fails=$((fails + 1)); fi
+    if [ "$rc" -ge 2 ]; then verdict "ERROR — nothing was checked: selftest check_one errored on $2 (rc=$rc)" 2; fi
+    if [ "$rc" -eq "$1" ]; then echo "selftest ok: $2 (rc=$rc)"; else echo "selftest BAD: $2 (rc=$rc, want $1)"; fails=$((fails + 1)); fi
   }
-  V=$FIX/selftest/valid_trial.sdn
+  mut_sed() { # mut_sed <out> <sed args...>
+    _out=$1; shift
+    sed "$@" "$V" > "$_out" || verdict "ERROR — nothing was checked: selftest sed mutation failed" 2
+    [ -s "$_out" ] || verdict "ERROR — nothing was checked: selftest sed mutation produced empty file $_out" 2
+  }
   expect 0 "valid fixture accepted" "$V"
-  expect 1 "invalid fixture rejected" "$FIX/selftest/invalid_trial.sdn"
-  sed 's/^  status: example/  status: recorded/' "$V" > "$tmp/rec"; expect 0 "recorded on hosted sdk accepted" "$tmp/rec"
-  sed -e 's/^  status: example/  status: recorded/' -e 's/sdk_host: hosted/sdk_host: repo-seed/' "$V" > "$tmp/seed"; expect 1 "recorded on repo seed rejected" "$tmp/seed"
-  sed 's/^  cmd: mutant 1/  cmd: mutant 0/' "$V" > "$tmp/m0"; expect 1 "mutant that passes rejected" "$tmp/m0"
-  sed 's/^  cmd: restore 0/  cmd: restore 1/' "$V" > "$tmp/r1"; expect 1 "restore that fails rejected" "$tmp/r1"
-  sed '/cmd: import/d' "$V" > "$tmp/noimp"; expect 1 "missing import rejected" "$tmp/noimp"
-  sed 's/^  cmd: run 0 simple/  cmd: run 0 echo/' "$V" > "$tmp/norun"; expect 1 "run not a Simple run rejected" "$tmp/norun"
-  awk '/cmd: mutant/ { mut = $0; next } { print } /cmd: restore/ { print mut }' "$V" > "$tmp/order"; expect 1 "mutant after restore (wrong order) rejected" "$tmp/order"
-  sed -e 's/^  status: example/  status: blocked/' -e '/^  cmd:/d' "$V" > "$tmp/blk0"; expect 1 "blocked without reason rejected" "$tmp/blk0"
-  { cat "$tmp/blk0"; echo "  blocked_on: hosted SDK that runs spm create/build/SSpec outside the repo"; } > "$tmp/blk1"; expect 0 "blocked with reason accepted (not countable)" "$tmp/blk1"
+  expect 1 "invalid fixture rejected" "$INV"
+  mut_sed "$tmp/rec" 's/^  status: example/  status: recorded/'; expect 0 "recorded on hosted sdk accepted" "$tmp/rec"
+  mut_sed "$tmp/seed" -e 's/^  status: example/  status: recorded/' -e 's/sdk_host: hosted/sdk_host: repo-seed/'; expect 1 "recorded on repo seed rejected" "$tmp/seed"
+  mut_sed "$tmp/m0" 's/^  cmd: mutant 1/  cmd: mutant 0/'; expect 1 "mutant that passes rejected" "$tmp/m0"
+  mut_sed "$tmp/r1" 's/^  cmd: restore 0/  cmd: restore 1/'; expect 1 "restore that fails rejected" "$tmp/r1"
+  mut_sed "$tmp/noimp" '/cmd: import/d'; expect 1 "missing import rejected" "$tmp/noimp"
+  mut_sed "$tmp/norun" 's/^  cmd: run 0 simple/  cmd: run 0 echo/'; expect 1 "run not a Simple run rejected" "$tmp/norun"
+  awk '/cmd: mutant/ { mut = $0; next } { print } /cmd: restore/ { print mut }' "$V" > "$tmp/order" && [ -s "$tmp/order" ] ||
+    verdict "ERROR — nothing was checked: selftest awk mutation failed" 2
+  expect 1 "mutant after restore (wrong order) rejected" "$tmp/order"
+  mut_sed "$tmp/blk0" -e 's/^  status: example/  status: blocked/' -e '/^  cmd:/d'; expect 1 "blocked without reason rejected" "$tmp/blk0"
+  { cat "$tmp/blk0" && echo "  blocked_on: hosted SDK that runs spm create/build/SSpec outside the repo"; } > "$tmp/blk1" ||
+    verdict "ERROR — nothing was checked: selftest blk1 setup failed" 2
+  expect 0 "blocked with reason accepted (not countable)" "$tmp/blk1"
   : > "$tmp/empty"; expect 1 "empty record rejected" "$tmp/empty"
-  if [ $fails -gt 0 ]; then echo "FAIL - selftest $cases case(s), $fails wrong"; return 1; fi
-  echo "PASS - selftest $cases case(s), all verdicts as expected"; return 0
+  [ "$cases" -gt 0 ] || verdict "ERROR — nothing was checked: 0 selftest cases ran" 2
+  if [ "$fails" -gt 0 ]; then verdict "FAIL — selftest $cases case(s), $fails wrong" 1; fi
+  verdict "PASS — selftest $cases case(s), all verdicts as expected" 0
 }
 
-case "$1" in
-  --selftest) selftest; exit $? ;;
-  "") echo "ERROR - nothing was checked (usage: $0 <trial.sdn>... | --selftest)"; exit 2 ;;
-  *) run_files "$@"; exit $? ;;
+case "${1:-}" in
+  --selftest)
+    [ "$#" -eq 1 ] || verdict "ERROR — nothing was checked: --selftest takes no extra arguments" 2
+    selftest ;;
+  "") verdict "ERROR — nothing was checked: usage: $0 <trial.sdn>... | --selftest" 2 ;;
+  -*) verdict "ERROR — nothing was checked: unknown option '$1'" 2 ;;
+  *) run_files "$@" ;;
 esac
