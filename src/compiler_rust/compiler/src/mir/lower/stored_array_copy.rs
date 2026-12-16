@@ -18,7 +18,10 @@
 //!   a non-`mut` parameter of an in-module function that keeps it without
 //!   writing it in place (`wrap(a)`; a callee that writes its parameter shares
 //!   the caller's array, as the tree-walk interpreter does); globals keep the
-//!   base behaviour;
+//!   base behaviour; the result of such a call (non-scalar) holds the kept
+//!   arguments, so the call's holder (`var w = mk(v, v)`) is checked like a
+//!   container's, and with no holder in sight (`return mk(v, v)`) one place
+//!   kept twice by the same call is copied outright;
 //!   a `push`/`append`/`insert`/`unshift` argument is stored too;
 //! * and either `r` is SYNTACTICALLY written in place after the store in this
 //!   function, or the new holder (the `Let` / assigned local, the root of an
@@ -338,10 +341,32 @@ impl<'p> StoredArrayCopyPlanner<'p> {
             },
             _ => Vec::new(),
         };
-        for v in &passed {
-            if let Some(r) = self.array_local(v) {
+        // The call result may hold every kept argument, so the expression's
+        // holder (`var w = mk(v, v)`: `w`, path unknown) is their holder too:
+        // `w.b[0] = 9` must not show through `w.a` or `v`. With no known
+        // holder (`return mk(v, v)`), one buffer kept twice by the same call is
+        // copied outright: the result's holder is out of sight.
+        let places: Vec<Option<(usize, Vec<Pat>)>> = passed
+            .iter()
+            .map(|v| self.array_local(v).and_then(|_| place_pats(v)))
+            .collect();
+        // A scalar result holds no buffer: such a call keeps the base rule.
+        let result_holds = !is_scalar(e.ty);
+        for (i, v) in passed.iter().enumerate() {
+            let Some(r) = self.array_local(v) else { continue };
+            if !result_holds {
                 self.decide(v, r, None, rest, frames);
+                continue;
             }
+            if holder.is_none()
+                && !self.counting
+                && places[i].is_some()
+                && places.iter().filter(|p| **p == places[i]).count() >= 2
+            {
+                self.out.insert(*v as *const HirExpr as usize);
+                continue;
+            }
+            self.decide(v, r, holder.map(|h| (h, vec![Pat::Any])), rest, frames);
         }
         // Lambda / block bodies are not planned (status quo there).
         if matches!(
