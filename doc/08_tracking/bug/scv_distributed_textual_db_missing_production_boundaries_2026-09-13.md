@@ -1,21 +1,23 @@
 # SCV distributed textual DB production boundaries are missing
 
 Date: 2026-09-13  
-Status: LIVE (triaged 2026-11-11, lane boot22) — design-only gap confirmed still
-present at tip; unblock condition (lanes L0–L10, owner scv-database-team)
-unchanged; no in-lane fix attempted.  
+Status: OPEN (reopened 2026-12-16; gap list rewritten against `release/1.0.0` the
+same day, lane R6). The L0–L10 program is PARTIAL, not design-only; the unblock
+condition (owner scv-database-team) is unchanged.  
 Class: feature-blocking correctness and performance gaps  
 Owner: scv-database-team
 
 ## Symptom
 
 The selected distributed textual-database design cannot yet be implemented or
-verified through production owners. The design-only system spec deliberately
-fails fast. No live path currently joins typed semantic patches, compact alias
+verified through production owners. (Superseded 2026-12-16: the system spec no longer fails fast; see
+"Gap list against the release tree" below.) No live path currently joins typed semantic patches, compact alias
 settlement, Git/CI servers, configuration-aware immutable evidence, durable
 provider delivery, and retention CAS through the SJ writer boundary.
 
-## Current source evidence
+## Current source evidence (2026-09-13 text; superseded by the gap list at the end)
+
+Paths below moved: `src/lib/scv/` is now `src/compiler/80.driver/scv/`.
 
 - `src/lib/scv/metadata_db.spl:117` records that insert performs a
   read-modify-write copy of the whole `SdnDatabase`; this does not meet the
@@ -106,3 +108,43 @@ replacement fails") was a regression from `2fee3f0c38d` (2026-12-15):
 The shard is reopened (status `open`, 2026-12-16, Fable ruling D2) and its
 "stale: FIXED by p3sweep2" title prefix is dropped. The 2026-11-27 partial fix
 stays recorded as an investigation-log row.
+
+## Gap list against the release tree (2026-12-16, lane R6, doc-only)
+
+Base `origin/release/1.0.0` @ `2507410e24d`. Evidence is source and tree
+inspection plus the cited landed PRs; no spec was executed in this lane, so
+pass counts are "not verified" here. The plan
+`doc/03_plan/agent_tasks/simple_distributed_textual_databases.md` (header lines
+13-15) carries the same PARTIAL/OPEN lane status.
+
+Correction to the Symptom text above: `test/03_system/app/scv/feature/simple_distributed_textual_databases_spec.spl`
+(1570 lines, 156 `it` examples, REQ-001..REQ-069 per its header) exercises real
+stores under `src/app/scv/db/` (53 modules) and `src/compiler/80.driver/scv/`; it
+is no longer a fail-fast design stub. Its pass count is not verified.
+
+| Gap | State | Evidence (file; spec not run here) |
+|---|---|---|
+| L0 trust, authority, capability, contracts | partial | `db_admission.spl:15` (DbPermission), `db_confidentiality.spl:11`, `db_schema.spl`, `db_compatibility.spl:7` under `src/compiler/80.driver/scv/`; NFR/threat-model completeness not verified |
+| L1 identity map, batched storage | partial | `db_allocation.spl:10`, `distributed_identity_map.spl:6`, `src/app/scv/db/page_store.spl`, `paged_store.spl`; `metadata_db.spl:327` still carries the whole-`SdnDatabase` read-modify-write `TODO(perf)`, `insert_batch` exists (~`:377`); the 10,000-observation import target is not met or measured |
+| L2 codec, typed patches, reducer, merge | partial | `db_patch_codec.spl:10`, `db_reducer.spl:24`, `db_schema_merge_v2.spl`, `db_remove_wins.spl`; full merge-policy coverage not verified |
+| L3 fenced Git settlement, jj/SJ orchestration | partial (Git), absent (jj/SJ for DB) | `src/app/scv/db/git_settlement_transport.spl`, `settlement_journal_git.spl`, `settlement_queue.spl`; `jj_adapter.spl` and `sj_lease.spl` exist for the VCS side but the DB commands in `src/app/scv/db/commands.spl` do not use them (plan line 13: "no `jj` reference"); `fetch/sync/publish/settle/resolve/history/compact` verbs absent |
+| L4 config-aware evidence, runner compat | partial | `db_evidence.spl:6` (DbEvidenceRevision), `src/app/scv/db/evidence_store.spl`; REQ-016..021 immutable config/reproduction/observation/expectation/evaluation model completeness not verified; `test_db_compat.spl` mutable path unchanged |
+| L5 durable provider-neutral bridge | partial | `db_bridge.spl:6`, `src/app/scv/db/bridge_store.spl`, `github_bridge_owner.spl` |
+| L6 GitHub live adapter, CI ingestion | partial | `src/app/scv/db/github_provider.spl:361` `db_github_discover_live`, `db_ci_ingest.spl:9`, `ci_store.spl`; no live designated-remote run recorded; `src/compiler/80.driver/scv/network_remote.spl:7-13` still labels auth and resumable transfer as stubs and HTTP(S) settlement as future work |
+| L7 retention, CAS, hydration | partial | `db_retention.spl:9`, `src/app/scv/db/retention_store.spl`, `evidence_hydrate.spl`, `evidence_delete.spl` |
+| L8 security, fault injection | partial | `src/app/scv/db/quarantine_store.spl`, `receipt_protection.spl`; quota and credential-audit attack coverage not verified |
+| L9 migration, shadow export, rollback | absent for the DB program | only `db_schema_migration_v2.spl:9` (schema-level); no shadow-export or rollback path found |
+| L10 performance evidence, manuals | absent | no 10,000-observation measurement or Operating-B evidence found |
+
+Partial fix landed 2026-11-27 (p3sweep2): fail-closed `ScvMetaDb.insert` /
+`insert_batch` admission and `next_key` skipping settled aliases
+(`src/compiler/80.driver/scv/metadata_db.spl:317,377,408-417`). It does not close
+this bug: L1's append-only import and every other lane above remain.
+
+Scope ruling (2026-12-16): the scv draft gateway work of today (#17778 config
+reasons/SIGTERM stop/wakeable serve loop, #17841 gateway health verb and store
+race fix, #17846 inline accept) is the gateway process, NOT this program, and
+does not move any L-row. The DB program keeps its own plan at
+`doc/03_plan/agent_tasks/simple_distributed_textual_databases.md`. This record
+stays OPEN; the shard `db/scv_distributed_textual_db_missing_production_boundaries_2026-09-13.sdn`
+already reads `open` with the reopen rows and needs no change.
