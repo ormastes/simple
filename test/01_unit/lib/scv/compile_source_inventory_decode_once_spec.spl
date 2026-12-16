@@ -1,0 +1,94 @@
+use std.spec.*
+use std.common.crypto.sha256.{sha256_text}
+use compiler.driver.scv.compile_source_inventory.*
+use compiler.driver.scv.compile_cost_v1.{scv_admission_telemetry_snapshot_v1}
+use std.nogc_sync_mut.io_runtime.{dir_remove, file_write}
+
+extern fn rt_getpid() -> i64
+
+# Bug windows_p4_scv_admission_compiler_import_rss_2026_11_30: the admitted
+# memo (#11208/#11214) only served compile_source_inventory_read_admitted_digest_v1.
+# The pointer readers (read_at_pointer_v1, read_projected_v1) - used by refresh
+# binding (inventory_binding_scratch.spl), native refresh / extra-root admission
+# (inventory_events.spl), snapshot open without a digest (compile_snapshot.spl)
+# and directory TLDR capture - re-decoded the full generation every call.
+# These rows pin ONE decode per process per generation across all readers.
+
+fn once_inventory(generation: i64) -> CompileSourceInventoryV1:
+    val a = CompileSourceInventoryEntryV1(
+        "src/a/one.spl", sha256_text("a"), sha256_text("s"), sha256_text("e"),
+        sha256_text("i"), sha256_text("p"), 1)
+    val b = CompileSourceInventoryEntryV1(
+        "src/b/two.spl", sha256_text("b"), sha256_text("s"), sha256_text("e"),
+        sha256_text("i"), sha256_text("p"), 1)
+    CompileSourceInventoryV1(1, generation, [a, b])
+
+fn once_root(name: text) -> text:
+    "build/test-artifacts/scv-decode-once-{name}-{rt_getpid()}/build/scv"
+
+fn once_decodes() -> i64:
+    scv_admission_telemetry_snapshot_v1().decode_calls
+
+describe "SCV inventory generation is decoded once per process across readers":
+    it "REQ-SCV-DECODE-ONCE-001 admitted read then pointer reads share one decode":
+        val root = once_root("pointer")
+        dir_remove(root, true)
+        val digest = compile_source_inventory_publish_v1(root, once_inventory(7))
+        val d0 = once_decodes()
+        val r0 = compile_source_inventory_full_read_count_v1()
+        val admitted = compile_source_inventory_read_admitted_digest_v1(root, digest)
+        val at_pointer = compile_source_inventory_read_at_pointer_v1(root, digest)
+        val current = compile_source_inventory_read_current_v1(root)
+        val decodes = once_decodes() - d0
+        val reads = compile_source_inventory_full_read_count_v1() - r0
+        dir_remove(root, true)
+        expect(admitted.valid).to_equal(true)
+        expect(at_pointer.valid).to_equal(true)
+        expect(current.valid).to_equal(true)
+        expect(at_pointer.inventory!.generation).to_equal(7)
+        expect(current.digest).to_equal(digest)
+        expect(decodes).to_equal(1)
+        expect(reads).to_equal(1)
+
+    it "REQ-SCV-DECODE-ONCE-002 a pointer read first seeds the memo for admitted reads":
+        val root = once_root("seed")
+        dir_remove(root, true)
+        val digest = compile_source_inventory_publish_v1(root, once_inventory(8))
+        val d0 = once_decodes()
+        val first = compile_source_inventory_read_at_pointer_v1(root, digest)
+        val admitted = compile_source_inventory_read_admitted_digest_v1(root, digest)
+        val decodes = once_decodes() - d0
+        dir_remove(root, true)
+        expect(first.valid).to_equal(true)
+        expect(admitted.inventory!.generation).to_equal(8)
+        expect(decodes).to_equal(1)
+
+    it "REQ-SCV-DECODE-ONCE-003 projected pointer reads filter the memoized generation":
+        val root = once_root("projected")
+        dir_remove(root, true)
+        val digest = compile_source_inventory_publish_v1(root, once_inventory(9))
+        val seeded = compile_source_inventory_read_admitted_digest_v1(root, digest)
+        val d0 = once_decodes()
+        val projected = compile_source_inventory_read_projected_v1(root, digest, ["src/b"])
+        val decodes = once_decodes() - d0
+        dir_remove(root, true)
+        expect(seeded.valid).to_equal(true)
+        expect(projected.valid).to_equal(true)
+        expect(projected.inventory!.entries.len()).to_equal(1)
+        expect(projected.inventory!.entries[0].source_identity).to_equal("src/b/two.spl")
+        expect(decodes).to_equal(0)
+
+    it "REQ-SCV-DECODE-ONCE-004 a memo hit still re-verifies bytes and fails closed on tamper":
+        val root = once_root("tamper")
+        dir_remove(root, true)
+        val digest = compile_source_inventory_publish_v1(root, once_inventory(10))
+        val seeded = compile_source_inventory_read_admitted_digest_v1(root, digest)
+        val blob = "{root}/source-inventory/generations/{digest}.inventory"
+        val wrote = file_write(blob, "tampered")
+        val at_pointer = compile_source_inventory_read_at_pointer_v1(root, digest)
+        val projected = compile_source_inventory_read_projected_v1(root, digest, ["src/a"])
+        dir_remove(root, true)
+        expect(seeded.valid).to_equal(true)
+        expect(wrote).to_equal(true)
+        expect(at_pointer.valid).to_equal(false)
+        expect(projected.valid).to_equal(false)
