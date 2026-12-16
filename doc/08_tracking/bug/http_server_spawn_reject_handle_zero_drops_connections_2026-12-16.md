@@ -78,8 +78,8 @@ thread handles, so they are unaffected.
 ## Other runtimes that return 0 (added after review)
 
 The C runtime (`src/runtime/runtime_thread.c`, `spl_thread_start`) and
-`src/runtime/simple_core/core_thread.spl` also report a failed spawn as handle
-0, so the `<= 0` fallback is the right contract for them too. One C edge case is
+`src/runtime/simple_core/core_thread.spl` (a stub, lines 77-87, that always returns
+0) also yield handle 0, so the `<= 0` fallback is the right contract for them too. One C edge case is
 filed separately: `c_runtime_thread_start_table_full_double_handles_live_worker_2026-12-16`
 (`spl_thread_start` starts the thread before `alloc_handle`, which returns 0 when
 the 4096-slot table is full, so a live worker could also be handled inline).
