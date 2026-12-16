@@ -3,6 +3,7 @@
 
 use std.io_runtime.{cwd, file_exists, file_read, file_write, dir_exists, dir_create_all, shell_output_trimmed}
 use app.io.minimal_runtime_ops.{env_get}
+use app.pkg.sdk_install.{SDK_INSTALL_RECEIPT_FILE, default_sdk_install_dir, read_sdk_install_status_v1}
 
 struct AdoptItem:
     path: text
@@ -110,6 +111,26 @@ fn _manifest_test_command(manifest_text: text) -> text:
             return t.substring(5).trim().replace("\"", "")
     "simple test"
 
+fn _sdk_root_from_compiler(compiler: text) -> text:
+    val norm = compiler.replace("\\", "/")
+    if norm.ends_with("/bin/simple") and norm.byte_len() > 11:
+        return norm.substring(0, norm.byte_len() - 11)
+    if norm.ends_with("/bin/simple.exe") and norm.byte_len() > 15:
+        return norm.substring(0, norm.byte_len() - 15)
+    ""
+
+fn _find_sdk_receipt_dir(dir: text, compiler: text, pinned: bool) -> text:
+    if file_exists("{dir}/{SDK_INSTALL_RECEIPT_FILE}"):
+        return dir
+    val from_comp = _sdk_root_from_compiler(compiler)
+    if from_comp != "" and file_exists("{from_comp}/{SDK_INSTALL_RECEIPT_FILE}"):
+        return from_comp
+    if not pinned:
+        val def_dir = default_sdk_install_dir()
+        if def_dir != "" and file_exists("{def_dir}/{SDK_INSTALL_RECEIPT_FILE}"):
+            return def_dir
+    ""
+
 # Read-only report lines. A non-empty `compiler_override` pins the compiler path
 # and skips environment lookups (SIMPLE_BINARY / SIMPLE_LIB).
 fn doctor_lines(dir: text, compiler_override: text) -> [text]:
@@ -159,6 +180,18 @@ fn doctor_lines(dir: text, compiler_override: text) -> [text]:
     else:
         out.push("spipe revision: MISSING (.spipe/spipe not present)")
     out.push("test command: {test_cmd}")
+
+    val sdk_dir = _find_sdk_receipt_dir(dir, compiler, pinned)
+    if sdk_dir != "":
+        match read_sdk_install_status_v1(sdk_dir):
+            case Ok(rec):
+                out.push("sdk receipt: {sdk_dir}/{SDK_INSTALL_RECEIPT_FILE}")
+                out.push("sdk profile: {rec.profile}")
+                out.push("sdk release_tag: {rec.release_tag}")
+                out.push("sdk archive_sha256: {rec.archive_sha256}")
+                out.push("sdk cap_scv_local: {rec.cap_scv_local}")
+            case Err(msg):
+                out.push("sdk receipt: INVALID ({sdk_dir}/{SDK_INSTALL_RECEIPT_FILE}: {msg})")
     out
 
 fn doctor_run(args: [text]) -> i64:

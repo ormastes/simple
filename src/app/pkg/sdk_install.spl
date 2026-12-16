@@ -1,0 +1,638 @@
+# Transactional manifest-driven installer for Simple Developer SDK (`--profile=sdk`).
+#
+# Consumes `simple-downloads-v1` manifests and optional `simple-downloads-index-v1`
+# channel pointers, verifies SHA-256 and tar listing, validates extracted SDK
+# inventory (`SDK_INVENTORY.sdn`, `bin/simple`, `cap_scv_local`), and promotes
+# atomically with automatic backup rollback on failure.
+
+use app.io.env_ops.{env_get}
+use app.pkg.downloads_manifest.{
+    DOWNLOADS_INDEX_ASSET_V1,
+    DOWNLOADS_MANIFEST_ASSET_V1,
+    DownloadRowV1,
+    DownloadsIndexV1,
+    DownloadsManifestV1,
+    SdkSelectionQueryV1,
+    default_abi_for_platform_v1,
+    parse_downloads_index_v1,
+    parse_downloads_manifest_v1,
+    select_qualified_download_row_v1,
+    verify_downloads_index_entry_v1
+}
+use app.pkg.tools_gh.{
+    GithubToolsReleaseEntry,
+    compute_file_sha256,
+    default_tools_cache_dir,
+    default_tools_repo,
+    detect_host_tools_platform,
+    download_github_release_asset,
+    list_github_sdk_releases_raw,
+    tools_host_data_dir,
+    tools_tar_command,
+    validate_gh_repo,
+    validate_gh_tools_tag,
+    validate_tar_listing,
+    validate_tools_platform,
+    validate_tools_variant
+}
+use app.spm.prerelease_policy.{SpmPrereleaseModeV1, SpmReleaseChannelKindV1, classify_version_channel_v1}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.common.string_core.{str_to_lower}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_is_real_no_follow, dir_list, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{
+    file_atomic_write,
+    file_copy,
+    file_exists,
+    file_is_regular_no_follow,
+    file_read_regular_no_follow_bounded,
+    file_rename,
+    secure_temp_dir
+}
+use std.nogc_sync_mut.io.process_ops.{process_run, process_run_bounded}
+
+pub val SDK_INSTALL_RECEIPT_SCHEMA = "simple-sdk-install/1"
+pub val SDK_INSTALL_RECEIPT_FILE = "sdk-install.sdn"
+
+@allow(primitive_api) # reason: mirrors ToolsInstallRequest dry_run/force flags for --profile=sdk CLI parity
+pub struct SdkInstallRequestV1:
+    repo: text
+    tag: text
+    version: text
+    channel: text
+    platform: text
+    abi: text
+    variant: text
+    install_dir: text
+    cache_dir: text
+    github_cli: text
+    manifest_path: text
+    manifest_text: text
+    index_path: text
+    index_text: text
+    local_archive: text
+    dry_run: bool
+    force: bool
+    channel_mode: SpmPrereleaseModeV1
+
+pub struct SdkInstallReceiptV1:
+    schema: text
+    profile: text
+    release_tag: text
+    version: text
+    archive_sha256: text
+    platform: text
+    triple: text
+    abi: text
+    variant: text
+    phase: text
+    runtime_abi: text
+    stdlib_id: text
+    cap_scv_local: text
+    install_dir: text
+
+@allow(primitive_api) # reason: mirrors ToolsInstallResult dry_run status flag for --profile=sdk CLI parity
+pub struct SdkInstallResultV1:
+    status: text
+    repo: text
+    release_tag: text
+    version: text
+    channel: text
+    profile: text
+    platform: text
+    triple: text
+    abi: text
+    variant: text
+    asset_name: text
+    archive_url: text
+    archive_sha256: text
+    install_dir: text
+    receipt_path: text
+    receipt: SdkInstallReceiptV1
+    dry_run: bool
+
+fn _sdk_strip_trailing_slash(path: text) -> text:
+    var clean = path.trim().replace("\\", "/")
+    while clean.byte_len() > 1 and clean.ends_with("/"):
+        clean = clean.substring(0, clean.byte_len() - 1)
+    clean
+
+fn _sdk_parent_dir(path: text) -> text:
+    val clean = _sdk_strip_trailing_slash(path)
+    val parts = clean.split("/")
+    if parts.len() <= 1:
+        return "."
+    var acc: [text] = []
+    var i = 0
+    while i < parts.len() - 1:
+        acc.push(parts[i])
+        i = i + 1
+    val joined = acc.join("/")
+    if joined == "":
+        return "/"
+    joined
+
+fn _sdk_unquote(raw: text) -> text:
+    val clean = raw.trim()
+    if clean.byte_len() >= 2 and clean.starts_with("\"") and clean.ends_with("\""):
+        return clean.substring(1, clean.byte_len() - 1)
+    clean
+
+fn _sdk_split_kv(line: text) -> (text, text):
+    val parts = line.split(":")
+    if parts.len() <= 1:
+        return ("", "")
+    val idx = parts[0].byte_len()
+    val k = line.substring(0, idx).trim()
+    val v = _sdk_unquote(line.substring(idx + 1))
+    (k, v)
+
+fn _sdk_is_absent(value: text) -> bool:
+    val lower = str_to_lower(value.trim())
+    lower == "" or lower == "none" or lower == "missing"
+
+pub fn default_sdk_install_dir() -> text:
+    val env_dir = (env_get("SIMPLE_SDK_DIR") ?? "").trim()
+    if env_dir != "":
+        return _sdk_strip_trailing_slash(env_dir)
+    val data_root = tools_host_data_dir()
+    if data_root != "":
+        return data_root + "/simple/sdk"
+    ".simple/sdk"
+
+fn _sdk_receipt_to_sdn(r: SdkInstallReceiptV1) -> text:
+    var lines: [text] = []
+    lines.push("schema: {r.schema}")
+    lines.push("profile: {r.profile}")
+    lines.push("release_tag: {r.release_tag}")
+    lines.push("version: {r.version}")
+    lines.push("archive_sha256: {r.archive_sha256}")
+    lines.push("platform: {r.platform}")
+    lines.push("triple: {r.triple}")
+    lines.push("abi: {r.abi}")
+    lines.push("variant: {r.variant}")
+    lines.push("phase: {r.phase}")
+    lines.push("runtime_abi: {r.runtime_abi}")
+    lines.push("stdlib_id: {r.stdlib_id}")
+    lines.push("cap_scv_local: {r.cap_scv_local}")
+    lines.push("install_dir: {r.install_dir}")
+    lines.join("\n") + "\n"
+
+pub fn parse_sdk_install_receipt_v1(content: text) -> Result<SdkInstallReceiptV1, text>:
+    if content.trim() == "":
+        return Err("Empty sdk-install.sdn receipt")
+    var out = SdkInstallReceiptV1(
+        schema: "",
+        profile: "",
+        release_tag: "",
+        version: "",
+        archive_sha256: "",
+        platform: "",
+        triple: "",
+        abi: "",
+        variant: "",
+        phase: "",
+        runtime_abi: "",
+        stdlib_id: "",
+        cap_scv_local: "",
+        install_dir: ""
+    )
+    for raw_line in content.replace("\r\n", "\n").split("\n"):
+        val trimmed = raw_line.trim()
+        if trimmed == "" or trimmed.starts_with("#"):
+            continue
+        val kv = _sdk_split_kv(trimmed)
+        val k = kv.0
+        val v = kv.1
+        if k == "":
+            return Err("Malformed line in sdk-install.sdn: '{trimmed}'")
+        match k:
+            case "schema": out.schema = v
+            case "profile": out.profile = v
+            case "release_tag": out.release_tag = v
+            case "version": out.version = v
+            case "archive_sha256": out.archive_sha256 = v
+            case "platform": out.platform = v
+            case "triple": out.triple = v
+            case "abi": out.abi = v
+            case "variant": out.variant = v
+            case "phase": out.phase = v
+            case "runtime_abi": out.runtime_abi = v
+            case "stdlib_id": out.stdlib_id = v
+            case "cap_scv_local": out.cap_scv_local = v
+            case "install_dir": out.install_dir = v
+            case _: ()
+    if out.schema != SDK_INSTALL_RECEIPT_SCHEMA:
+        return Err("Unsupported sdk-install.sdn schema '{out.schema}' (expected '{SDK_INSTALL_RECEIPT_SCHEMA}')")
+    if out.profile == "" or out.release_tag == "" or not sha256_lower_hex_valid(str_to_lower(out.archive_sha256)):
+        return Err("Incomplete or invalid sdk-install.sdn receipt")
+    if _sdk_is_absent(out.cap_scv_local):
+        return Err("sdk-install.sdn receipt is missing valid cap_scv_local")
+    Ok(out)
+
+pub fn read_sdk_install_status_v1(install_dir: text) -> Result<SdkInstallReceiptV1, text>:
+    val dir = if install_dir.trim() == "": default_sdk_install_dir() else: _sdk_strip_trailing_slash(install_dir)
+    val path = dir + "/" + SDK_INSTALL_RECEIPT_FILE
+    if not file_exists(path):
+        return Err("No SDK installation receipt found at '{path}'; run 'simple spm simple install --profile=sdk'")
+    val txt = file_read_regular_no_follow_bounded(path, 1048576)?
+    parse_sdk_install_receipt_v1(txt)
+
+fn _sdk_resolve_channel_mode(channel: text, base_mode: SpmPrereleaseModeV1) -> Result<SpmPrereleaseModeV1, text>:
+    val ch = str_to_lower(channel.trim())
+    if ch == "":
+        return Ok(base_mode)
+    if ch == "stable":
+        return Ok(SpmPrereleaseModeV1.Disallow)
+    if ch == "rc":
+        return Ok(SpmPrereleaseModeV1.Allow)
+    Err("Unsupported channel '{channel}' (expected 'stable' or 'rc')")
+
+fn _sdk_is_prerelease_manifest(manifest: DownloadsManifestV1) -> bool:
+    val ch = str_to_lower(manifest.channel.trim())
+    if ch != "stable":
+        return true
+    if classify_version_channel_v1(manifest.release_tag) == SpmReleaseChannelKindV1.BetaRc:
+        return true
+    classify_version_channel_v1(manifest.version) == SpmReleaseChannelKindV1.BetaRc
+
+fn _sdk_pick_release_tag_with_manifest(
+    entries: [GithubToolsReleaseEntry],
+    requested_version: text,
+    channel: text,
+    channel_mode: SpmPrereleaseModeV1
+) -> Result<text, text>:
+    val ch_req = str_to_lower(channel.trim())
+    val allow_pre = channel_mode == SpmPrereleaseModeV1.Allow
+    var skipped_pre = false
+    for entry in entries:
+        if not entry.assets.contains(DOWNLOADS_MANIFEST_ASSET_V1):
+            continue
+        val is_pre = entry.prerelease or classify_version_channel_v1(entry.tag) == SpmReleaseChannelKindV1.BetaRc
+        if ch_req == "stable" and is_pre:
+            continue
+        if ch_req == "rc" and not is_pre:
+            continue
+        if not allow_pre and is_pre:
+            skipped_pre = true
+            continue
+        if requested_version.trim() != "" and not entry.tag.contains(requested_version.trim()):
+            continue
+        return Ok(entry.tag)
+    if skipped_pre:
+        return Err("No stable SDK release with '{DOWNLOADS_MANIFEST_ASSET_V1}' found (pass --channel=rc or --rc to allow RC releases)")
+    Err("No published GitHub release contains '{DOWNLOADS_MANIFEST_ASSET_V1}' matching the requested channel/version")
+
+pub fn load_sdk_manifest_for_request_v1(
+    req: SdkInstallRequestV1,
+    resolved_platform: text,
+    resolved_abi: text,
+    resolved_variant: text
+) -> Result<(DownloadsManifestV1, text), text>:
+    val repo = validate_gh_repo(if req.repo.trim() == "": default_tools_repo() else: req.repo)?
+    val eff_mode = _sdk_resolve_channel_mode(req.channel, req.channel_mode)?
+    val allow_pre = eff_mode == SpmPrereleaseModeV1.Allow
+    val ch_req = str_to_lower(req.channel.trim())
+
+    var has_index = false
+    var index_obj = DownloadsIndexV1(
+        schema: "", channel: "", release_tag: "", version: "", source_revision: "",
+        generated_at: "", manifest_asset: "", manifest_url: "", manifest_sha256: "", entries: []
+    )
+    var raw_index = req.index_text
+    if raw_index.trim() == "" and req.index_path.trim() != "":
+        val idx_p = req.index_path.trim()
+        if not file_exists(idx_p):
+            return Err("Downloads index file not found: '{idx_p}'")
+        raw_index = file_read_regular_no_follow_bounded(idx_p, 4194304)?
+    if raw_index.trim() != "":
+        index_obj = parse_downloads_index_v1(raw_index)?
+        has_index = true
+        if ch_req != "" and str_to_lower(index_obj.channel.trim()) != ch_req:
+            return Err("Downloads index channel '{index_obj.channel}' does not match requested channel '{ch_req}'")
+        if not allow_pre and str_to_lower(index_obj.channel.trim()) != "stable":
+            return Err("Beta/RC prerelease index '{index_obj.release_tag}' is disabled by default; pass --channel=rc or --rc to allow")
+
+    var manifest_text = req.manifest_text
+    if manifest_text.trim() == "" and req.manifest_path.trim() != "":
+        val m_p = req.manifest_path.trim()
+        if not file_exists(m_p):
+            return Err("Downloads manifest file not found: '{m_p}'")
+        manifest_text = file_read_regular_no_follow_bounded(m_p, 16777216)?
+
+    if manifest_text.trim() == "":
+        if req.local_archive.trim() != "":
+            return Err("Missing manifest: offline --archive with --profile=sdk requires --manifest=<path>")
+        var target_tag = req.tag.trim()
+        if target_tag == "" and has_index:
+            target_tag = index_obj.release_tag
+        if target_tag == "":
+            val releases = list_github_sdk_releases_raw(repo, 30, req.github_cli, eff_mode)?
+            target_tag = _sdk_pick_release_tag_with_manifest(releases, req.version, req.channel, eff_mode)?
+        target_tag = validate_gh_tools_tag(target_tag)?
+        if not allow_pre and classify_version_channel_v1(target_tag) == SpmReleaseChannelKindV1.BetaRc:
+            return Err("Beta/RC prerelease '{target_tag}' download is disabled by default; pass --channel=rc or --rc to allow")
+        val cache_root = if req.cache_dir.trim() == "": default_tools_cache_dir() else: req.cache_dir.trim()
+        if not dir_is_real_no_follow(cache_root):
+            if not dir_create_all(cache_root):
+                return Err("Cannot create SDK download cache directory: '{cache_root}'")
+        val tmp_dl = secure_temp_dir(cache_root, ".sdk-manifest-")?
+        val m_asset = if has_index and index_obj.manifest_asset.trim() != "":
+            index_obj.manifest_asset.trim()
+        else:
+            DOWNLOADS_MANIFEST_ASSET_V1
+        val dl_res = download_github_release_asset(repo, target_tag, m_asset, tmp_dl, req.github_cli)
+        match dl_res:
+            case Err(msg):
+                dir_remove_all(tmp_dl)
+                return Err("Failed fetching downloads manifest '{m_asset}' from {repo}@{target_tag}: {msg}")
+            case Ok(dl_path):
+                val read_res = file_read_regular_no_follow_bounded(dl_path, 16777216)
+                dir_remove_all(tmp_dl)
+                manifest_text = read_res?
+
+    if has_index:
+        verify_downloads_index_entry_v1(
+            index_obj, req.channel, resolved_platform, resolved_abi, resolved_variant, manifest_text
+        )?
+
+    val manifest = parse_downloads_manifest_v1(manifest_text)?
+    if ch_req != "" and str_to_lower(manifest.channel.trim()) != ch_req:
+        return Err("Manifest channel '{manifest.channel}' does not match requested channel '{ch_req}'")
+    if not allow_pre and _sdk_is_prerelease_manifest(manifest):
+        return Err("Beta/RC prerelease '{manifest.release_tag}' is disabled by default; pass --channel=rc or --rc to allow")
+    if req.tag.trim() != "" and manifest.release_tag != req.tag.trim():
+        return Err("Manifest release_tag '{manifest.release_tag}' does not match requested --tag='{req.tag}'")
+    if req.version.trim() != "" and manifest.version != req.version.trim():
+        return Err("Manifest version '{manifest.version}' does not match requested --version='{req.version}'")
+
+    Ok((manifest, manifest_text))
+
+fn _sdk_find_extracted_root(extract_dir: text) -> Result<text, text>:
+    if file_exists(extract_dir + "/SDK_INVENTORY.sdn") or dir_is_real_no_follow(extract_dir + "/bin"):
+        return Ok(extract_dir)
+    for name in dir_list(extract_dir):
+        if name == "." or name == ".." or name.starts_with("."):
+            continue
+        val sub = extract_dir + "/" + name
+        if dir_is_real_no_follow(sub):
+            if file_exists(sub + "/SDK_INVENTORY.sdn") or dir_is_real_no_follow(sub + "/bin"):
+                return Ok(sub)
+    Err("Extracted SDK archive does not contain SDK_INVENTORY.sdn or bin/")
+
+fn _sdk_verify_extracted_inventory(payload_root: text, platform: text, row: DownloadRowV1) -> Result<(), text>:
+    val is_win = str_to_lower(platform).starts_with("windows-")
+    val compiler_rel = if is_win: "bin/simple.exe" else: "bin/simple"
+    val compiler_path = payload_root + "/" + compiler_rel
+    if not file_is_regular_no_follow(compiler_path):
+        return Err("Extracted SDK payload is missing required compiler binary '{compiler_rel}'")
+
+    val inv_path = payload_root + "/SDK_INVENTORY.sdn"
+    if not file_is_regular_no_follow(inv_path):
+        return Err("Extracted SDK payload is missing required SDK_INVENTORY.sdn")
+
+    val inv_txt = file_read_regular_no_follow_bounded(inv_path, 1048576)?
+    if inv_txt.trim() == "":
+        return Err("Extracted SDK_INVENTORY.sdn is empty")
+
+    var saw_cap_scv = false
+    var inv_cap_scv = ""
+    var inv_cap_compiler = ""
+    for raw_line in inv_txt.replace("\r\n", "\n").split("\n"):
+        val trimmed = raw_line.trim()
+        if trimmed == "" or trimmed.starts_with("#"):
+            continue
+        val kv = _sdk_split_kv(trimmed)
+        val k = kv.0
+        val v = kv.1
+        if k == "":
+            continue
+        if k == "profile" and str_to_lower(v) != "sdk":
+            return Err("Extracted SDK_INVENTORY.sdn has wrong profile '{v}' (expected 'sdk')")
+        if k == "phase":
+            val ph = str_to_lower(v)
+            if _sdk_is_absent(ph) or ph == "seed":
+                return Err("Extracted SDK_INVENTORY.sdn has disallowed phase '{v}'")
+        if k == "cap_scv_local":
+            saw_cap_scv = true
+            inv_cap_scv = v
+        if k == "cap_compiler":
+            inv_cap_compiler = v
+        if k.starts_with("cap_") and _sdk_is_absent(v):
+            return Err("Extracted SDK_INVENTORY.sdn reports missing required capability '{k}' (got '{v}')")
+
+    if not saw_cap_scv or _sdk_is_absent(inv_cap_scv):
+        return Err("Extracted SDK_INVENTORY.sdn is missing required 'cap_scv_local' capability")
+    if not inv_cap_scv.contains(":"):
+        val scv_target = payload_root + "/" + inv_cap_scv
+        if not file_exists(scv_target) and not dir_is_real_no_follow(scv_target):
+            return Err("Extracted SDK payload is missing declared cap_scv_local path '{inv_cap_scv}'")
+    if inv_cap_compiler != "" and not inv_cap_compiler.contains(":"):
+        val comp_target = payload_root + "/" + inv_cap_compiler
+        if not file_is_regular_no_follow(comp_target):
+            return Err("Extracted SDK payload is missing declared cap_compiler path '{inv_cap_compiler}'")
+    if _sdk_is_absent(row.cap_scv_local):
+        return Err("Manifest row '{row.id}' is missing cap_scv_local")
+    Ok(())
+
+pub fn promote_staged_sdk_dir_v1(payload_root: text, install_dir: text, backup_dir: text) -> Result<(), text>:
+    val clean_install = _sdk_strip_trailing_slash(install_dir)
+    var had_backup = false
+    if dir_is_real_no_follow(clean_install):
+        if not file_rename(clean_install, backup_dir):
+            return Err("Cannot back up existing SDK installation at '{clean_install}'")
+        had_backup = true
+    elif file_exists(clean_install):
+        return Err("SDK install destination '{clean_install}' exists and is not a directory")
+
+    if not file_rename(payload_root, clean_install):
+        if had_backup:
+            val _restored = file_rename(backup_dir, clean_install)
+        return Err("Failed promoting staged SDK into '{clean_install}'; previous active installation preserved")
+    Ok(())
+
+pub fn install_sdk_from_manifest_v1(req: SdkInstallRequestV1) -> Result<SdkInstallResultV1, text>:
+    val repo = validate_gh_repo(if req.repo.trim() == "": default_tools_repo() else: req.repo)?
+    val variant = validate_tools_variant(if req.variant.trim() == "": "release" else: req.variant)?
+    val platform = if req.platform.trim() == "":
+        detect_host_tools_platform()?
+    else:
+        validate_tools_platform(req.platform)?
+    val abi = if req.abi.trim() == "":
+        default_abi_for_platform_v1(platform)?
+    else:
+        str_to_lower(req.abi.trim())
+
+    val install_dir = _sdk_strip_trailing_slash(
+        if req.install_dir.trim() == "": default_sdk_install_dir() else: req.install_dir
+    )
+    val cache_dir = _sdk_strip_trailing_slash(
+        if req.cache_dir.trim() == "": default_tools_cache_dir() else: req.cache_dir
+    )
+
+    val loaded = load_sdk_manifest_for_request_v1(req, platform, abi, variant)?
+    val manifest = loaded.0
+
+    val row = select_qualified_download_row_v1(manifest, SdkSelectionQueryV1(
+        product_id: "simple-sdk",
+        profile: "sdk",
+        platform: platform,
+        abi: abi,
+        variant: variant
+    ))?
+
+    val receipt = SdkInstallReceiptV1(
+        schema: SDK_INSTALL_RECEIPT_SCHEMA,
+        profile: row.profile,
+        release_tag: manifest.release_tag,
+        version: manifest.version,
+        archive_sha256: str_to_lower(row.sha256.trim()),
+        platform: row.platform,
+        triple: row.triple,
+        abi: row.abi,
+        variant: row.variant,
+        phase: row.phase,
+        runtime_abi: row.runtime_abi,
+        stdlib_id: row.stdlib_id,
+        cap_scv_local: row.cap_scv_local,
+        install_dir: install_dir
+    )
+    val receipt_path = install_dir + "/" + SDK_INSTALL_RECEIPT_FILE
+
+    if req.dry_run:
+        return Ok(SdkInstallResultV1(
+            status: "dry_run",
+            repo: repo,
+            release_tag: manifest.release_tag,
+            version: manifest.version,
+            channel: manifest.channel,
+            profile: row.profile,
+            platform: row.platform,
+            triple: row.triple,
+            abi: row.abi,
+            variant: row.variant,
+            asset_name: row.asset_name,
+            archive_url: if req.local_archive.trim() != "": "file://" + req.local_archive.trim() else: row.asset_url,
+            archive_sha256: receipt.archive_sha256,
+            install_dir: install_dir,
+            receipt_path: receipt_path,
+            receipt: receipt,
+            dry_run: true
+        ))
+
+    val parent_dir = _sdk_parent_dir(install_dir)
+    if not dir_is_real_no_follow(parent_dir):
+        if not dir_create_all(parent_dir) or not dir_is_real_no_follow(parent_dir):
+            return Err("Cannot create SDK parent directory '{parent_dir}'")
+
+    val scratch_dir = secure_temp_dir(parent_dir, ".simple-sdk-work-")?
+    val scratch_archive = scratch_dir + "/" + row.asset_name
+    var archive_url = row.asset_url
+
+    if req.local_archive.trim() != "":
+        val local_p = req.local_archive.trim()
+        if not file_exists(local_p):
+            dir_remove_all(scratch_dir)
+            return Err("Local SDK archive not found: '{local_p}'")
+        if not file_copy(local_p, scratch_archive):
+            dir_remove_all(scratch_dir)
+            return Err("Failed copying local SDK archive '{local_p}' into scratch dir")
+        archive_url = "file://" + local_p
+    else:
+        val dl_cache_dir = cache_dir + "/" + manifest.release_tag
+        val cached_archive = dl_cache_dir + "/" + row.asset_name
+        var used_cache = false
+        if not req.force and file_exists(cached_archive):
+            match compute_file_sha256(cached_archive):
+                case Ok(cached_sha):
+                    if str_to_lower(cached_sha) == receipt.archive_sha256:
+                        if file_copy(cached_archive, scratch_archive):
+                            used_cache = true
+                case Err(_): ()
+        if not used_cache:
+            match download_github_release_asset(repo, manifest.release_tag, row.asset_name, scratch_dir, req.github_cli):
+                case Ok(_): ()
+                case Err(msg):
+                    dir_remove_all(scratch_dir)
+                    return Err("Failed downloading SDK archive '{row.asset_name}': {msg}")
+
+    val actual_sha = match compute_file_sha256(scratch_archive):
+        case Ok(d): str_to_lower(d.trim())
+        case Err(msg):
+            dir_remove_all(scratch_dir)
+            return Err(msg)
+    if actual_sha != receipt.archive_sha256:
+        dir_remove_all(scratch_dir)
+        return Err("SDK archive SHA-256 verification failed for '{row.asset_name}': expected {receipt.archive_sha256}, got {actual_sha}")
+
+    if req.local_archive.trim() == "":
+        val dl_cache_dir = cache_dir + "/" + manifest.release_tag
+        if dir_is_real_no_follow(dl_cache_dir) or dir_create_all(dl_cache_dir):
+            val _cached = file_copy(scratch_archive, dl_cache_dir + "/" + row.asset_name)
+
+    val tar_cmd = tools_tar_command()
+    val list_res = process_run_bounded(tar_cmd, ["-tzf", scratch_archive], 120000, 16777216)
+    if list_res.2 != 0:
+        dir_remove_all(scratch_dir)
+        val detail = if list_res.1.trim() != "": list_res.1.trim() else: "exit {list_res.2}"
+        return Err("Failed listing SDK archive '{row.asset_name}': {detail}")
+    match validate_tar_listing(list_res.0):
+        case Ok(_): ()
+        case Err(msg):
+            dir_remove_all(scratch_dir)
+            return Err(msg)
+
+    val extract_dir = scratch_dir + "/extract"
+    if not dir_create_all(extract_dir):
+        dir_remove_all(scratch_dir)
+        return Err("Cannot create SDK extraction staging directory")
+    val extract_res = process_run(tar_cmd, ["-xzf", scratch_archive, "-C", extract_dir])
+    if extract_res.2 != 0:
+        dir_remove_all(scratch_dir)
+        val detail = if extract_res.1.trim() != "": extract_res.1.trim() else: "exit {extract_res.2}"
+        return Err("Failed extracting SDK archive '{row.asset_name}': {detail}")
+
+    val payload_root = match _sdk_find_extracted_root(extract_dir):
+        case Ok(root): root
+        case Err(msg):
+            dir_remove_all(scratch_dir)
+            return Err(msg)
+
+    match _sdk_verify_extracted_inventory(payload_root, platform, row):
+        case Ok(_): ()
+        case Err(msg):
+            dir_remove_all(scratch_dir)
+            return Err(msg)
+
+    val staged_receipt_path = payload_root + "/" + SDK_INSTALL_RECEIPT_FILE
+    if not file_atomic_write(staged_receipt_path, _sdk_receipt_to_sdn(receipt)):
+        dir_remove_all(scratch_dir)
+        return Err("Failed writing staged SDK install receipt '{staged_receipt_path}'")
+
+    val backup_dir = scratch_dir + "/backup"
+    match promote_staged_sdk_dir_v1(payload_root, install_dir, backup_dir):
+        case Ok(_): ()
+        case Err(msg):
+            dir_remove_all(scratch_dir)
+            return Err(msg)
+
+    dir_remove_all(scratch_dir)
+
+    Ok(SdkInstallResultV1(
+        status: "installed",
+        repo: repo,
+        release_tag: manifest.release_tag,
+        version: manifest.version,
+        channel: manifest.channel,
+        profile: row.profile,
+        platform: row.platform,
+        triple: row.triple,
+        abi: row.abi,
+        variant: row.variant,
+        asset_name: row.asset_name,
+        archive_url: archive_url,
+        archive_sha256: actual_sha,
+        install_dir: install_dir,
+        receipt_path: receipt_path,
+        receipt: receipt,
+        dry_run: false
+    ))
