@@ -21,6 +21,35 @@ use crate::hir::lower::lowerer::{Lowerer, WordArraySlot};
 use crate::hir::types::*;
 use crate::value::BUILTIN_SPAWN;
 
+pub(super) struct TraitMethodParamRow {
+    pub name: String,
+    pub type_name: Option<String>,
+    pub is_optional: bool,
+    pub is_dyn_trait: bool,
+}
+
+fn trait_param_slot_index(
+    params: &[TraitMethodParamRow],
+    source: Option<&[ast::Argument]>,
+    arg_index: usize,
+    next: &mut usize,
+) -> Option<usize> {
+    match source.and_then(|s| s.get(arg_index)).and_then(|a| a.name.as_deref()) {
+        Some(name) => params.iter().position(|p| p.name == name),
+        None => {
+            while params
+                .get(*next)
+                .is_some_and(|p| source.is_some_and(|s| s.iter().any(|a| a.name.as_ref() == Some(&p.name))))
+            {
+                *next += 1;
+            }
+            let idx = *next;
+            *next += 1;
+            Some(idx)
+        }
+    }
+}
+
 impl Lowerer {
     fn explicit_type_args_on_value(&self, name: &str, ctx: &FunctionContext) -> bool {
         match ctx.lookup(name) {
@@ -796,6 +825,33 @@ impl Lowerer {
             } else {
                 expr
             }
+        }
+    }
+
+    /// A presence-narrowed or presence-guarded local passed into a non-optional
+    /// trait parameter (whose HIR slot type is erased to `TypeId::ANY`).
+    /// Retarget or unwrap to the concrete payload so MIR's erased-ANY Option
+    /// coercion (`rt_box_tagged_option_for_any`) does not re-box the payload
+    /// into `Option::Some` (which lacks a trait vtable).
+    pub(in crate::hir::lower) fn narrowed_value_for_trait_slot(
+        &self,
+        expr: HirExpr,
+        ctx: &mut FunctionContext,
+    ) -> HirExpr {
+        let expr = Self::narrowed_view_retarget(expr, false, ctx);
+        if let Some(inner) = self
+            .guarded_payload_inner(&expr, ctx)
+            .or_else(|| self.guarded_sequence_inner(&expr, ctx))
+        {
+            HirExpr {
+                kind: HirExprKind::BuiltinCall {
+                    name: "rt_unwrap_or_self".to_string(),
+                    args: vec![expr],
+                },
+                ty: inner,
+            }
+        } else {
+            expr
         }
     }
 
@@ -1761,7 +1817,23 @@ impl Lowerer {
                     if let Some(params) = self.module.imported_method_param_types.get(&qualified).cloned() {
                         self.module.imported_method_param_types.entry(target.clone()).or_insert(params);
                     }
-                    let args_hir = self.lower_call_args(args, ctx)?;
+                    let mut args_hir = self.lower_call_args(args, ctx)?;
+                    if (!ctx.presence_guarded.is_empty() || !ctx.narrowed_view_payloads.is_empty())
+                        && args.iter().all(|a| a.name.is_none() && !matches!(a.value, Expr::Spread(_)))
+                        && args_hir.iter().any(|a| self.arg_needs_presence_narrowing(a, ctx))
+                    {
+                        if self.method_param_type_names.contains_key(&qualified) {
+                            self.narrow_method_args_for_key(&qualified, &mut args_hir, ctx);
+                        } else if self.fn_param_type_names.contains_key(&target)
+                            || self.fn_param_type_names.contains_key(&qualified)
+                        {
+                            self.narrow_fn_args_for_symbol(&target, Some(&qualified), &mut args_hir, ctx);
+                        } else if !self.own_declared_function_names.contains(method)
+                            && self.imported_function_names.contains(method)
+                        {
+                            self.narrow_fn_args_for_symbol(method, None, &mut args_hir, ctx);
+                        }
+                    }
                     // Look the return type up under the QUALIFIED name first.
                     // `method_return_types` is keyed `Owner.method` for every
                     // imported `impl` method (import_loader's `Node::Impl`
@@ -1799,7 +1871,16 @@ impl Lowerer {
                 // doc/08_tracking/bug/jit_module_namespace_member_access_unresolved_2026-11-13.md
                 if let Some(target) = self.resolve_flatten_namespace_callable(recv_name, method) {
                     self.gate_private_namespace_ref(recv_name, method);
-                    let args_hir = self.lower_call_args(args, ctx)?;
+                    let mut args_hir = self.lower_call_args(args, ctx)?;
+                    if (!ctx.presence_guarded.is_empty() || !ctx.narrowed_view_payloads.is_empty())
+                        && args.iter().all(|a| a.name.is_none() && !matches!(a.value, Expr::Spread(_)))
+                        && args_hir.iter().any(|a| self.arg_needs_presence_narrowing(a, ctx))
+                    {
+                        let bare_fallback = (!self.own_declared_function_names.contains(method)
+                            && self.imported_function_names.contains(method))
+                        .then_some(method);
+                        self.narrow_fn_args_for_symbol(&target, bare_fallback, &mut args_hir, ctx);
+                    }
                     let ret_ty = self.named_callable_return_type(&target).unwrap_or(TypeId::ANY);
                     return Ok(HirExpr {
                         kind: HirExprKind::Call {
@@ -2115,6 +2196,57 @@ impl Lowerer {
             }
         }
 
+        if (!ctx.presence_guarded.is_empty() || !ctx.narrowed_view_payloads.is_empty())
+            && !args.iter().any(|a| matches!(a.value, Expr::Spread(_)))
+            && hir_args.iter().any(|a| self.arg_needs_presence_narrowing(a, ctx))
+        {
+            let positional = args.iter().all(|a| a.name.is_none());
+            let mut concrete_ty = receiver_hir.ty;
+            if let Some(HirType::Pointer { inner, .. }) = self.module.types.get(concrete_ty) {
+                concrete_ty = *inner;
+            }
+            if let Some(HirType::Struct { name: owner, .. }) = self.module.types.get(concrete_ty) {
+                if positional || row_args.is_none() {
+                    let bare_owner = owner.rsplit('.').next().unwrap_or(owner);
+                    let key = format!("{bare_owner}.{method}");
+                    self.narrow_method_args_for_key(&key, &mut hir_args, ctx);
+                }
+            } else if let Some((trait_name, params, _)) = self.trait_method_param_rows(&receiver_hir, method, ctx) {
+                let source = row_args.filter(|s| s.iter().any(|a| a.name.is_some()));
+                let trait_key = format!("{trait_name}.{method}");
+                let mut next = 0;
+                for (i, arg) in hir_args.iter_mut().enumerate() {
+                    let slot_idx = trait_param_slot_index(&params, source, i, &mut next);
+                    if !self.arg_needs_presence_narrowing(arg, ctx) {
+                        continue;
+                    }
+                    let Some(slot) = slot_idx else {
+                        continue;
+                    };
+                    let Some(param) = params.get(slot) else {
+                        continue;
+                    };
+                    if param.is_optional {
+                        *arg = Self::narrowed_view_retarget(arg.clone(), true, ctx);
+                    } else if param.is_dyn_trait
+                        || self.is_non_optional_trait_method_param(&trait_key, slot)
+                        || param
+                            .type_name
+                            .as_deref()
+                            .is_some_and(|n| self.module.trait_infos.contains_key(n))
+                    {
+                        *arg = self.narrowed_value_for_trait_slot(arg.clone(), ctx);
+                    } else if let Some(slot_ty) = param
+                        .type_name
+                        .as_deref()
+                        .and_then(|n| self.module.types.lookup(n))
+                    {
+                        *arg = self.narrowed_value_for_slot(arg.clone(), slot_ty, ctx);
+                    }
+                }
+            }
+        }
+
         // A statically typed tuple `.get(constant_index)` has a precise
         // per-position result type. Leaving it as the generic ANY return type
         // makes MIR either retain a tagged RuntimeValue for an integer sink or
@@ -2209,8 +2341,8 @@ impl Lowerer {
                     self.reject_u8_arrays_in_row(&array_row, row_args, &hir_args, &format!("{trait_name}.{method}"))?;
                     self.reject_trait_literal_ranges(&names, row_args, &hir_args, &format!("{trait_name}.{method}"))?;
                     if positional && has_float_arg {
-                        for (i, (arg, (_, name))) in hir_args.iter().zip(&names).enumerate() {
-                            if let Some(pty) = name.as_deref().and_then(|n| self.module.types.lookup(n)) {
+                        for (i, (arg, param)) in hir_args.iter().zip(&names).enumerate() {
+                            if let Some(pty) = param.type_name.as_deref().and_then(|n| self.module.types.lookup(n)) {
                                 self.reject_float_for_int_slot(pty, arg, &format!("argument {} of `{trait_name}.{method}`", i + 1))?;
                             }
                         }
@@ -2980,7 +3112,7 @@ impl Lowerer {
         receiver: &HirExpr,
         method: &str,
         ctx: &FunctionContext,
-    ) -> Option<(String, Vec<(String, Option<String>)>, Vec<Option<WordArraySlot>>)> {
+    ) -> Option<(String, Vec<TraitMethodParamRow>, Vec<Option<WordArraySlot>>)> {
         if let HirExprKind::Local(idx) = receiver.kind {
             let local = ctx.locals.get(idx)?;
             let d = local.trait_dispatch_owner.clone().or_else(|| {
@@ -3012,13 +3144,20 @@ impl Lowerer {
         &self,
         d: &crate::hir::HirTraitDispatch,
         method: &str,
-    ) -> Option<(String, Vec<(String, Option<String>)>, Vec<Option<WordArraySlot>>)> {
+    ) -> Option<(String, Vec<TraitMethodParamRow>, Vec<Option<WordArraySlot>>)> {
         let m = d.declaration.methods.iter().find(|m| m.name == method)?;
         let user = if m.params.first().is_some_and(|p| p.name == "self") { &m.params[1..] } else { &m.params[..] };
         (!user.iter().any(|p| p.variadic)).then(|| {
             (
                 d.declaration.name.clone(),
-                user.iter().map(|p| (p.name.clone(), Self::simple_param_type_name(p.ty.as_ref()))).collect(),
+                user.iter()
+                    .map(|p| TraitMethodParamRow {
+                        name: p.name.clone(),
+                        type_name: Self::simple_param_type_name(p.ty.as_ref()),
+                        is_optional: matches!(p.ty.as_ref(), Some(ast::Type::Optional(_))),
+                        is_dyn_trait: matches!(p.ty.as_ref(), Some(ast::Type::DynTrait(_))),
+                    })
+                    .collect(),
                 self.numeric_array_param_row(user),
             )
         })
@@ -3028,7 +3167,7 @@ impl Lowerer {
     /// Positional arguments occupy the remaining slots in declaration order.
     fn reject_trait_literal_ranges(
         &self,
-        params: &[(String, Option<String>)],
+        params: &[TraitMethodParamRow],
         source: Option<&[ast::Argument]>,
         values: &[HirExpr],
         callee: &str,
@@ -3036,20 +3175,10 @@ impl Lowerer {
         let source = source.filter(|args| args.iter().any(|a| a.name.is_some()));
         let mut next = 0;
         for (i, value) in values.iter().enumerate() {
-            let index = match source.and_then(|args| args.get(i)).and_then(|a| a.name.as_deref()) {
-                Some(name) => match params.iter().position(|p| p.0 == name) {
-                    Some(index) => index,
-                    None => continue,
-                },
-                None => {
-                    while params.get(next).is_some_and(|p| source.is_some_and(|args| args.iter().any(|a| a.name.as_ref() == Some(&p.0)))) {
-                        next += 1;
-                    }
-                    next += 1;
-                    next - 1
-                }
+            let Some(index) = trait_param_slot_index(params, source, i, &mut next) else {
+                continue;
             };
-            if let Some(ty) = params.get(index).and_then(|p| p.1.as_deref()).and_then(|n| self.module.types.lookup(n)) {
+            if let Some(ty) = params.get(index).and_then(|p| p.type_name.as_deref()).and_then(|n| self.module.types.lookup(n)) {
                 self.reject_out_of_range_literal(ty, value, &format!("argument {} of `{callee}`", index + 1))?;
             }
         }

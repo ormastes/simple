@@ -750,6 +750,7 @@ impl Lowerer {
                     _ => Ok(TypeId::ANY),
                 }
             }
+            Type::DynTrait(_) => Ok(TypeId::ANY),
             _ => {
                 if self.lenient_types {
                     Ok(TypeId::ANY)

@@ -1109,6 +1109,149 @@ impl Lowerer {
     /// - Regular function calls
     ///
     /// Also enforces purity constraints in contract expressions.
+    /// Return true when parameter `index` of global function `symbol` is
+    /// declared as a non-optional trait (`Trait` or `dyn Trait`, whose HIR
+    /// parameter slot type is erased to `TypeId::ANY`).
+    fn is_non_optional_trait_slot_in(
+        &self,
+        key: &str,
+        index: usize,
+        optional_map: &std::collections::HashMap<String, Vec<bool>>,
+        trait_map: &std::collections::HashMap<String, Vec<bool>>,
+        type_name_map: &std::collections::HashMap<String, Vec<Option<String>>>,
+    ) -> bool {
+        let is_opt = optional_map
+            .get(key)
+            .and_then(|slots| slots.get(index))
+            .copied()
+            .unwrap_or(false);
+        if is_opt {
+            return false;
+        }
+        if trait_map
+            .get(key)
+            .and_then(|slots| slots.get(index))
+            .copied()
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        let Some(name) = type_name_map
+            .get(key)
+            .and_then(|names| names.get(index))
+            .and_then(|n| n.as_deref())
+        else {
+            return false;
+        };
+        self.module.trait_infos.contains_key(name)
+    }
+
+    pub(super) fn is_non_optional_trait_param(&self, symbol: &str, index: usize) -> bool {
+        self.is_non_optional_trait_slot_in(
+            symbol,
+            index,
+            &self.fn_param_optional_slots,
+            &self.fn_param_trait_slots,
+            &self.fn_param_type_names,
+        )
+    }
+
+    pub(super) fn is_non_optional_trait_method_param(&self, key: &str, index: usize) -> bool {
+        self.is_non_optional_trait_slot_in(
+            key,
+            index,
+            &self.method_param_optional_slots,
+            &self.method_param_trait_slots,
+            &self.method_param_type_names,
+        )
+    }
+
+    pub(super) fn arg_needs_presence_narrowing(&self, arg: &HirExpr, ctx: &FunctionContext) -> bool {
+        matches!(arg.kind, HirExprKind::Local(i) if ctx.narrowed_view_payloads.contains_key(&i))
+            || self.guarded_sequence_inner(arg, ctx).is_some()
+            || self.guarded_payload_inner(arg, ctx).is_some()
+    }
+
+    pub(super) fn narrow_method_args_for_key(
+        &self,
+        key: &str,
+        args_hir: &mut [HirExpr],
+        ctx: &mut FunctionContext,
+    ) {
+        for (i, arg) in args_hir.iter_mut().enumerate() {
+            if !self.arg_needs_presence_narrowing(arg, ctx) {
+                continue;
+            }
+            let is_opt = self
+                .method_param_optional_slots
+                .get(key)
+                .and_then(|slots| slots.get(i))
+                .copied()
+                .unwrap_or(false);
+            if is_opt {
+                *arg = Self::narrowed_view_retarget(arg.clone(), true, ctx);
+            } else if self.is_non_optional_trait_method_param(key, i) {
+                *arg = self.narrowed_value_for_trait_slot(arg.clone(), ctx);
+            } else if let Some(slot_ty) = self
+                .method_param_type_names
+                .get(key)
+                .and_then(|names| names.get(i))
+                .and_then(|n| n.as_deref())
+                .and_then(|n| self.module.types.lookup(n))
+            {
+                *arg = self.narrowed_value_for_slot(arg.clone(), slot_ty, ctx);
+            }
+        }
+    }
+
+    pub(super) fn narrow_fn_args_for_symbol(
+        &self,
+        symbol: &str,
+        fallback_symbol: Option<&str>,
+        args_hir: &mut [HirExpr],
+        ctx: &mut FunctionContext,
+    ) {
+        let key = if self.fn_param_type_names.contains_key(symbol) {
+            symbol
+        } else if let Some(fb) = fallback_symbol.filter(|fb| self.fn_param_type_names.contains_key(*fb)) {
+            fb
+        } else {
+            symbol
+        };
+        let fn_params = self
+            .imported_function_value_types
+            .get(key)
+            .and_then(|ty| match self.module.types.get(*ty) {
+                Some(HirType::Function { params, .. }) => Some(params.as_slice()),
+                _ => None,
+            });
+        for (i, arg) in args_hir.iter_mut().enumerate() {
+            if !self.arg_needs_presence_narrowing(arg, ctx) {
+                continue;
+            }
+            let is_opt = self
+                .fn_param_optional_slots
+                .get(key)
+                .and_then(|slots| slots.get(i))
+                .copied()
+                .unwrap_or(false);
+            if is_opt {
+                *arg = Self::narrowed_view_retarget(arg.clone(), true, ctx);
+            } else if self.is_non_optional_trait_param(key, i) {
+                *arg = self.narrowed_value_for_trait_slot(arg.clone(), ctx);
+            } else if let Some(slot_ty) = self
+                .fn_param_type_names
+                .get(key)
+                .and_then(|names| names.get(i))
+                .and_then(|n| n.as_deref())
+                .and_then(|n| self.module.types.lookup(n))
+                .or_else(|| fn_params.and_then(|p| p.get(i).copied()))
+            {
+                *arg = self.narrowed_value_for_slot(arg.clone(), slot_ty, ctx);
+            }
+        }
+    }
+
     pub(super) fn lower_call(
         &mut self,
         callee: &Expr,
@@ -1530,22 +1673,29 @@ impl Lowerer {
             self.lower_call_args(args, ctx)?
         };
         // A presence-narrowed name passed positionally takes the form its
-        // parameter declares: the Option for `T?`, the payload for `T`.
-        let mut args_hir = if args_hir.iter().any(|a| {
-            matches!(a.kind, HirExprKind::Local(i) if ctx.narrowed_view_payloads.contains_key(&i))
-                || self.guarded_sequence_inner(a, ctx).is_some()
-                || self.guarded_payload_inner(a, ctx).is_some()
-        })
+        // parameter declares: the Option for `T?`, the payload for `T` or a
+        // non-optional trait slot (whose `TypeId` is erased to `ANY`).
+        let mut args_hir = if (!ctx.presence_guarded.is_empty() || !ctx.narrowed_view_payloads.is_empty())
             && args.iter().all(|a| a.name.is_none() && !matches!(a.value, Expr::Spread(_)))
+            && args_hir.iter().any(|a| self.arg_needs_presence_narrowing(a, ctx))
         {
             let callee_ty = self.global_fn_value_type(&func_hir).unwrap_or(func_hir.ty);
+            let callee_symbol = match &func_hir.kind {
+                HirExprKind::Global(symbol) => Some(symbol.as_str()),
+                _ => None,
+            };
             match self.module.types.get(callee_ty).cloned() {
                 Some(HirType::Function { params, .. }) => args_hir
                     .into_iter()
                     .enumerate()
-                    .map(|(i, arg)| match params.get(i) {
-                        Some(&param) => self.narrowed_value_for_slot(arg, param, ctx),
-                        None => arg,
+                    .map(|(i, arg)| {
+                        if callee_symbol.is_some_and(|sym| self.is_non_optional_trait_param(sym, i)) {
+                            self.narrowed_value_for_trait_slot(arg, ctx)
+                        } else if let Some(&param) = params.get(i) {
+                            self.narrowed_value_for_slot(arg, param, ctx)
+                        } else {
+                            arg
+                        }
                     })
                     .collect(),
                 _ => args_hir,
@@ -1754,33 +1904,38 @@ impl Lowerer {
             // The name row above drops a declared `?`; a forward callee's
             // `x: T?` slot accepts an unguarded `T?` binding.
             let is_forward_callee = !matches!(self.module.types.get(func_hir.ty), Some(HirType::Function { .. }));
-            let optional_slots: Vec<bool> = match (callee, &func_hir.kind) {
-                (Expr::Identifier(_), HirExprKind::Global(symbol)) if is_forward_callee => {
-                    self.fn_param_optional_slots.get(symbol).cloned().unwrap_or_default()
-                }
-                _ => Vec::new(),
+            let callee_symbol = match (callee, &func_hir.kind) {
+                (Expr::Identifier(_), HirExprKind::Global(symbol)) => Some(symbol.as_str()),
+                _ => None,
+            };
+            let optional_slots = match callee_symbol {
+                Some(symbol) if is_forward_callee => self.fn_param_optional_slots.get(symbol).map(Vec::as_slice),
+                _ => None,
             };
             // Only now do named arguments (and forward-declared callees) have
             // the same order as the slots.
             if !ctx.presence_guarded.is_empty() || !ctx.narrowed_view_payloads.is_empty() {
-                for (i, (arg, slot)) in args_hir.iter_mut().zip(&slot_types).enumerate() {
-                    if let Some(ty) = slot {
-                        if matches!(arg.kind, HirExprKind::Local(idx) if ctx.narrowed_view_payloads.contains_key(&idx))
-                            || self.guarded_sequence_inner(arg, ctx).is_some()
-                            || self.guarded_payload_inner(arg, ctx).is_some()
+                for (i, arg) in args_hir.iter_mut().enumerate() {
+                    let slot = slot_types.get(i).and_then(|s| *s);
+                    let is_trait_slot = callee_symbol.is_some_and(|sym| self.is_non_optional_trait_param(sym, i));
+                    if (slot.is_some() || is_trait_slot) && self.arg_needs_presence_narrowing(arg, ctx) {
+                        *arg = if is_forward_callee
+                            && optional_slots.and_then(|s| s.get(i)).copied().unwrap_or(false)
                         {
-                            *arg = if is_forward_callee && optional_slots.get(i).copied().unwrap_or(false) {
-                                Self::narrowed_view_retarget(arg.clone(), true, ctx)
-                            } else {
-                                self.narrowed_value_for_slot(arg.clone(), *ty, ctx)
-                            };
-                        }
+                            Self::narrowed_view_retarget(arg.clone(), true, ctx)
+                        } else if is_trait_slot {
+                            self.narrowed_value_for_trait_slot(arg.clone(), ctx)
+                        } else if let Some(ty) = slot {
+                            self.narrowed_value_for_slot(arg.clone(), ty, ctx)
+                        } else {
+                            arg.clone()
+                        };
                     }
                 }
             }
             for (i, (arg, pty)) in args_hir.iter().zip(slot_types.iter()).enumerate() {
                 if let Some(pty) = pty {
-                    if !optional_slots.get(i).copied().unwrap_or(false) {
+                    if !optional_slots.and_then(|s| s.get(i)).copied().unwrap_or(false) {
                         self.check_optional_binding_argument(arg, *pty, callee_name, i, ctx)?;
                     }
                     self.reject_callable_for_enum_slot(*pty, arg, &format!("argument {} of `{callee_name}`", i + 1))?;
