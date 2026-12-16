@@ -112,8 +112,10 @@ use app.cli.shard_mem_clamp.{shard_threads_mem_cap, shard_worker_budget_kb,
     shard_pool_estimate_budget_cap_kib_v1, shard_pool_live_window_target_v1,
     shard_pool_live_estimate_kib_v1, shard_pool_admitted_peer_count_v1,
     shard_commit_live_per_worker_kib_v1, shard_worker_peak_select_kib_v1,
-    shard_worker_peak_source_v1, shard_worker_override_warning_v1}
-use std.nogc_sync_mut.io.process_ops.{process_last_child_peak_rss_kib}
+    shard_worker_peak_source_v1, shard_worker_override_warning_v1,
+    shard_worker_record_peak_kib_v1, shard_worker_inrun_record_kib_v1,
+    shard_worker_record_source_v1}
+use std.nogc_sync_mut.io.process_ops.{process_last_child_peak_rss_kib, process_last_child_peak_commit_kib}
 use std.nogc_sync_mut.sffi.process_memory.{host_commit_avail_kib, host_physmem_total_kib, proc_status_kib}
 use app.io.sysinfo_ops.{process_peak_rss_kb, cpu_count}
 use std.nogc_sync_mut.io.host_capacity.{host_capacity_probe_v1, host_capacity_idle_cpu_v1, host_capacity_text_v1,
@@ -1775,6 +1777,10 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
     # only ever rises within a run (and is persisted only as a monotone max).
     var pid_peak_kib: i64 = 0
     var delta_peak_kib: i64 = 0
+    # Windows only: running max of the reaped workers' own PeakPagefileUsage
+    # (real commit). It becomes the persisted/logged peak once measured.
+    var commit_peak_kib: i64 = 0
+    val commit_host = host_is_windows_host()
     var override_warned = false
     var log_initial_hir_price = label == "hir-shard" and override_kib > 0
     var completed_peak_kib: i64 = recorded_peak
@@ -1897,19 +1903,20 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                 if delta_sample_kib > delta_peak_kib:
                     delta_peak_kib = delta_sample_kib
                 observed_peak_kib = shard_worker_peak_select_kib_v1(pid_peak_kib, delta_peak_kib)
-                if observed_peak_kib > 0:
-                    if producer != "" and observed_peak_kib > persisted_peak_kib:
+                val inrun_record_kib = shard_worker_inrun_record_kib_v1(observed_peak_kib, commit_peak_kib, commit_host)
+                if inrun_record_kib > 0:
+                    if producer != "" and inrun_record_kib > persisted_peak_kib:
                         # A rising worker peak rewrites this record on every
                         # probe; each write left ~19 KB of path/text garbage.
                         # Only the bool crosses the scope end.
                         val write_scope = shard_pool_live_probe_scope_begin_v1()
-                        val peak_written = native_build_peak_record_write_v1(peak_record, observed_peak_kib)
+                        val peak_written = native_build_peak_record_write_v1(peak_record, inrun_record_kib)
                         val write_scope_closed = shard_pool_live_probe_scope_end_v1(write_scope)
                         if (not write_scope or not write_scope_closed) and not probe_scope_noted:
                             probe_scope_noted = true
                             eprint("[{label}] peak record write ran without a transient scope (begin={write_scope} end={write_scope_closed}); its garbage is not reclaimed")
                         if peak_written:
-                            persisted_peak_kib = observed_peak_kib
+                            persisted_peak_kib = inrun_record_kib
                 probe_at_ms = round_ms
                 probed_live = pids.len()
             val effective_headroom = if live_avail_kib > 0: live_avail_kib else: pool_base_headroom
@@ -2053,10 +2060,17 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                     val polled = native_build_normalize_exit_code(process_wait(pids[idx],
                         shard_pool_poll_quantum_v1(live_workers, SHARD_POOL_POLL_MS)))
                     # The reaped child's own peak (wait4 ru_maxrss / Windows
-                    # PeakWorkingSetSize). Read only after a real reap: the
-                    # Windows timeout (-2) and error (-1) paths leave a stale value.
+                    # PeakWorkingSetSize, and on Windows its PeakPagefileUsage
+                    # commit). Read only after a real reap: the Windows
+                    # timeout (-2) and error (-1) paths leave a stale value.
                     if polled != -2 and polled != -1:
-                        val reaped_peak_kib = process_last_child_peak_rss_kib()
+                        var reaped_peak_kib = process_last_child_peak_rss_kib()
+                        if commit_host:
+                            val reaped_commit_kib = process_last_child_peak_commit_kib() ?? 0
+                            if reaped_commit_kib > commit_peak_kib:
+                                commit_peak_kib = reaped_commit_kib
+                            if reaped_commit_kib > reaped_peak_kib:
+                                reaped_peak_kib = reaped_commit_kib
                         if reaped_peak_kib > pid_peak_kib:
                             pid_peak_kib = reaped_peak_kib
                             observed_peak_kib = shard_worker_peak_select_kib_v1(pid_peak_kib, delta_peak_kib)
@@ -2303,13 +2317,14 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                     val _blocked = hir_shard_recovery_block(queue_dir, pin_close_reason)
         else:
             worker_hir_shared_exec_pin_retain_unstopped_v1(hir_shared_pins[0])
-    if observed_peak_kib > 0:
-        var peak_written = producer == "" or observed_peak_kib <= persisted_peak_kib
+    val record_peak_kib = shard_worker_record_peak_kib_v1(observed_peak_kib, commit_peak_kib)
+    if record_peak_kib > 0:
+        var peak_written = producer == "" or record_peak_kib <= persisted_peak_kib
         if not peak_written:
-            peak_written = native_build_peak_record_write_v1(peak_record, observed_peak_kib)
+            peak_written = native_build_peak_record_write_v1(peak_record, record_peak_kib)
         if producer != "" and not peak_written:
-            eprint "[{label}] WARNING: failed to persist worker peak record {peak_record} ({observed_peak_kib} kB)"
-        print "[{label}] measured worker peak commit={observed_peak_kib} kB (static estimate {static_kib} kB, previous run {recorded_peak} kB) source={shard_worker_peak_source_v1(pid_peak_kib, delta_peak_kib)}"
+            eprint "[{label}] WARNING: failed to persist worker peak record {peak_record} ({record_peak_kib} kB)"
+        print "[{label}] measured worker peak commit={record_peak_kib} kB (static estimate {static_kib} kB, previous run {recorded_peak} kB) source={shard_worker_record_source_v1(pid_peak_kib, delta_peak_kib, commit_peak_kib)}"
     if trace_file_pool:
         file_pool_trace_v1("inventory.begin")
     val unfinished = if all_stopped: hir_shard_recovery_close_inventory(queue_dir, fail_fast) else: -1
