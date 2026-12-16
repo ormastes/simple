@@ -352,10 +352,24 @@ write_native_source_manifest() {
     [ -s "$paths" ] || { manifest_error "empty source inventory"; return 2; }
     LC_ALL=C sort -z "$paths" >"$sorted_paths" ||
         { manifest_error "source sort failed"; return 2; }
-    # Keep the v1 sha256sum format. Before publishing, bind every digest to
-    # its sorted input and require both the actual entry and library sources.
-    xargs -0 -r sha256sum <"$sorted_paths" >"$output.partial" ||
-        { manifest_error "source hashing failed"; return 2; }
+    # Keep the v1 sha256sum format. On Windows/MSYS, sha256sum defaults to
+    # binary mode (`*` marker at column 66); normalize to canonical two-space v1
+    # format while still hashing exact raw bytes. Before publishing, bind every
+    # digest to its sorted input and require both the actual entry and library
+    # sources.
+    xargs -0 -r sha256sum <"$sorted_paths" >"$output.raw" ||
+        { rm -f "$output.raw"; manifest_error "source hashing failed"; return 2; }
+    LC_ALL=C awk '
+        {
+            sub(/\r$/, "")
+            if (length($0) >= 66 && substr($0, 1, 64) ~ /^[0-9a-f]+$/ && substr($0, 65, 2) == " *") {
+                print substr($0, 1, 64) "  " substr($0, 67)
+            } else {
+                print $0
+            }
+        }
+    ' "$output.raw" >"$output.partial" && rm -f "$output.raw" ||
+        { rm -f "$output.raw" "$output.partial"; manifest_error "source hashing failed"; return 2; }
     source_manifest_count=$(LC_ALL=C awk -v entry="$ENTRY" -v manifest="$output.partial" '
         BEGIN { RS = "\0" }
         {
@@ -787,6 +801,7 @@ if [ "$SELF_TEST" -eq 1 ]; then
     printf 'entry\n' >"$git_fixture/src/os/hosted/hosted_entry.spl"
     printf 'dependency\n' >"$git_fixture/src/lib/common/dependency.spl"
     git -C "$git_fixture" init -q
+    git -C "$git_fixture" config core.autocrlf false
     git -C "$git_fixture" add src/os src/lib
     git -C "$git_fixture" -c user.name=self-test -c user.email=self-test@example.invalid \
         -c commit.gpgsign=false commit -qm initial

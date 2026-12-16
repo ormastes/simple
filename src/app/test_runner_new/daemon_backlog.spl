@@ -147,6 +147,7 @@ fn daemon_await_response(req_path: text, resp_path: text, deadline_micros: i64,
     val submitted_micros = time_now_unix_micros()
     var next_probe_micros = submitted_micros + LIGHT_DAEMON_LIVENESS_PROBE_MS * 1000
     var claimed = false
+    var poll_round = 0
     while time_now_unix_micros() < deadline_micros:
         if file_exists(resp_path):
             return DAEMON_WAIT_RESPONSE
@@ -175,18 +176,30 @@ fn daemon_await_response(req_path: text, resp_path: text, deadline_micros: i64,
                 # A successor daemon may have claimed the request and not yet
                 # published its reroute response: give it a bounded grace.
                 val grace_end_micros = time_now_unix_micros() + LIGHT_DAEMON_DEATH_GRACE_MS * 1000
+                var grace_round = 0
                 while time_now_unix_micros() < grace_end_micros:
                     if file_exists(resp_path):
                         return DAEMON_WAIT_RESPONSE
-                    thread_sleep(10)
+                    val grace_sleep_ms = daemon_poll_sleep_bounded_ms(
+                        daemon_response_poll_backoff_ms(grace_round),
+                        grace_end_micros - time_now_unix_micros()
+                    )
+                    if grace_sleep_ms > 0:
+                        thread_sleep(grace_sleep_ms)
+                    grace_round = grace_round + 1
                 if file_exists(resp_path):
                     return DAEMON_WAIT_RESPONSE
                 return DAEMON_WAIT_DAEMON_DIED
-        # Poll every 10 ms: the response lands only when the served spec
-        # finishes (typically seconds away), so a fine poll costs ~100
-        # in-process file stats per second of runtime and cuts the old
-        # 100 ms loop's up-to-100 ms pickup latency to ~10 ms.
-        thread_sleep(10)
+        # Adaptive 2 -> 5 -> 10 ms response polling bounded by the remaining
+        # deadline: fast <50ms specs avoid multi-10ms stalls while long runs
+        # settle to 10 ms so liveness probes and claim windows stay responsive.
+        val sleep_ms = daemon_poll_sleep_bounded_ms(
+            daemon_response_poll_backoff_ms(poll_round),
+            deadline_micros - time_now_unix_micros()
+        )
+        if sleep_ms > 0:
+            thread_sleep(sleep_ms)
+        poll_round = poll_round + 1
     DAEMON_WAIT_DEADLINE
 
 # The daemon that claimed the request died before answering. That proves
@@ -212,3 +225,21 @@ fn direct_poll_backoff_ms(idle_rounds: i64) -> i64:
     if idle_rounds <= 4:
         return 5
     10
+
+fn daemon_response_poll_backoff_ms(idle_rounds: i64) -> i64:
+    """Adaptive response-wait poll sleep for light-daemon clients (2 -> 5 -> 10 ms)."""
+    if idle_rounds <= 3:
+        return 2
+    if idle_rounds <= 9:
+        return 5
+    10
+
+fn daemon_poll_sleep_bounded_ms(backoff_ms: i64, remaining_micros: i64) -> i64:
+    """Clamp a poll sleep to the remaining wait window so deadlines do not overshoot."""
+    if remaining_micros <= 0:
+        return 0
+    val step_ms = if backoff_ms > 0: backoff_ms else: 1
+    val rem_ms = (remaining_micros + 999) / 1000
+    if rem_ms < step_ms:
+        return rem_ms
+    step_ms

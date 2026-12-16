@@ -396,6 +396,30 @@ fn light_request_client_pid(name: text) -> i64:
 pub val LIGHT_DAEMON_DEFAULT_WORKERS: i64 = 4
 pub val LIGHT_DAEMON_MAX_WORKERS: i64 = 8
 
+@allow(primitive_api) # reason: adaptive poll sleep interval in milliseconds for light_daemon
+pub fn light_daemon_poll_sleep_ms(active_count: i64, active_poll_tick: i64) -> i64:
+    """Adaptive poll sleep for light_daemon.spl (2 -> 5 -> 10 ms while active, 10 ms idle)."""
+    if active_count <= 0:
+        return 10
+    if active_poll_tick < 5:
+        return 2
+    if active_poll_tick < 15:
+        return 5
+    10
+
+@allow(primitive_api) # reason: adaptive startup/response poll sleep interval in milliseconds
+pub fn light_daemon_record_poll_backoff_ms(wait_round: i64) -> i64:
+    """Adaptive poll sleep when waiting for daemon startup or response (2 -> 5 -> 10 -> 25 -> 50 ms)."""
+    if wait_round <= 4:
+        return 2
+    if wait_round <= 10:
+        return 5
+    if wait_round <= 20:
+        return 10
+    if wait_round <= 30:
+        return 25
+    50
+
 @allow(primitive_api)  # bounded worker-pool count in light daemon protocol
 pub fn light_daemon_resolve_worker_limit(raw: text) -> i64:
     """Resolve the bounded concurrent worker limit for light_daemon.spl."""
@@ -513,7 +537,7 @@ pub fn light_lock_claim(lock_path: text, digest: text, my_pid: text, alive: fn(t
             light_lock_break_stale(lock_path, binary_path, pid, alive)
         else:
             # Another claimant is between create and write (or the file is gone).
-            thread_sleep(50)
+            thread_sleep(light_daemon_record_poll_backoff_ms(attempt))
             if attempt == 3:
                 light_lock_break_stale(lock_path, binary_path, "", alive)
         attempt = attempt + 1
@@ -560,12 +584,20 @@ pub fn wait_for_daemon_record(lock_path: text, binary_path: text) -> bool:
     # after. Returning on the lock alone raced that publish: the caller then
     # read no binary record, reported "identity unavailable or mismatched" and
     # bypassed the daemon it had just started. Wait for both to be complete.
+    val deadline_micros = time_now_unix_micros() + 2000000
     var waits = 0
-    while waits < 40:
+    while true:
         if file_exists(lock_path) and file_exists(binary_path):
             if light_lock_is_complete(read_file_text(lock_path)) and read_file_text(binary_path).trim() != "":
                 return true
-        thread_sleep(50)
+        val remaining_micros = deadline_micros - time_now_unix_micros()
+        if remaining_micros <= 0:
+            break
+        val step_ms = light_daemon_record_poll_backoff_ms(waits)
+        val rem_ms = (remaining_micros + 999) / 1000
+        val sleep_ms = if rem_ms < step_ms: rem_ms else: step_ms
+        if sleep_ms > 0:
+            thread_sleep(sleep_ms)
         waits = waits + 1
     if lock_path == ".build/test_daemon_light/daemon.lock" and not file_exists("/tmp/simple-test-daemon-light.log"):
         file_write("/tmp/simple-test-daemon-light.log", "light daemon shell exited but did not create lock\n")
