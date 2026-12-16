@@ -7,6 +7,7 @@
 use std.nogc_sync_mut.sffi.fs.{file_read_text_at_checked}
 use app.io.env_ops.{env_get}
 use compiler.driver.scv.compile_source_inventory_core.{CompileSourceEventV1, compile_source_inventory_git_event_cost_v1}
+use app.compiler_entrypoint.inventory_cold_checkpoint.{cold_checkpoint_lookup_v1}
 use compiler.driver.scv.compile_cost_v1.{ScvCompileCostV1, scv_cost_now_v1, scv_cost_elapsed_v1}
 use compiler.mir._MirLowering.transient_owner_sffi.{transient_array_scope_begin_v1, transient_array_scope_pause_v1, transient_array_scope_end_v1, transient_heap_promote_v1}
 
@@ -16,7 +17,8 @@ fn compiler_inventory_file_event_v1(
     compiler_inventory_file_event_cost_v1(operation, identity, absolute, None)
 
 fn compiler_inventory_file_event_cost_v1(
-    operation: text, identity: text, absolute: text, cost: ScvCompileCostV1?
+    operation: text, identity: text, absolute: text, cost: ScvCompileCostV1?,
+    checkpoint: Dict<text, CompileSourceEventV1>? = None
 ) -> CompileSourceEventV1?:
     # SIMPLE_SCV_FILE_EVENT_DEBUG=1: localize the cold-init second-file failure
     # (doc/08_tracking/bug/seed_scv_cold_init_second_file_event_fails_2026-11-05.md).
@@ -38,8 +40,16 @@ fn compiler_inventory_file_event_cost_v1(
         transient_array_scope_end_v1()
         return None
     val event_started = scv_cost_now_v1(cost)
-    val event = compile_source_inventory_git_event_cost_v1(
-        operation, identity, content!, cost)
+    # A cold-init checkpoint row is reused only for byte-identical content
+    # (identity + byte_count + sha256); anything else is recomputed.
+    val reused: CompileSourceEventV1? = if operation == "create" and checkpoint.is_some():
+        cold_checkpoint_lookup_v1(checkpoint!, identity, content!)
+    else:
+        None
+    val event = if reused.is_some():
+        reused!
+    else:
+        compile_source_inventory_git_event_cost_v1(operation, identity, content!, cost)
     if cost.is_some(): cost!.record_event(scv_cost_elapsed_v1(cost, event_started))
     if fe_debug:
         eprint("[file-event] event-made identity={identity} nil={event == nil}\n")

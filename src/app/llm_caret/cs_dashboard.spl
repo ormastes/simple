@@ -16,7 +16,7 @@
 # a plausible zero.
 
 use std.common.encoding.utf8.{text_codepoints, char_from_codepoint}
-use std.common.layout.text_metrics.{codepoint_cells}
+use std.common.layout.text_metrics.{codepoint_cells, text_cell_width}
 use std.nogc_sync_mut.tui.style.{Style, styled, make_style, COLOR_NONE,
     COLOR_BLACK, COLOR_BLUE, COLOR_CYAN, COLOR_WHITE}
 use std.nogc_async_mut.sosix.host_facade.{sosix_proc_usage, sosix_is_running, sosix_which,
@@ -785,6 +785,13 @@ fn _left_width(cols: i64) -> i64:
         left_w = CS_LEFT_MIN_COLS
     left_w
 
+# Rows cs_frame_rows paints below the body: help bar + input line, or just the
+# input line in the single-column frame (same test as cs_frame_rows).
+fn cs_composer_rows(cols: i64, rows: i64) -> i64:
+    if cols < CS_SPLIT_MIN_COLS or rows <= CS_CHROME_ROWS:
+        return 1
+    CS_CHROME_ROWS - 1
+
 fn cs_agent_area(cols: i64, rows: i64) -> (i64, i64):
     if cols < CS_SPLIT_MIN_COLS or rows <= CS_CHROME_ROWS + 1:
         return (0, 0)
@@ -832,6 +839,56 @@ fn _header(d: CsDashboard, clock: text) -> text:
         h = h + " · " + clock
     h
 
+# A clickable label on the header row: `x`/`w` are its 0-based cell column and
+# width on row 0. The live mouse layout maps these to hit controls, so this is
+# the only place header button geometry is decided.
+struct CsHeaderButton:
+    id: text
+    label: text
+    x: i64
+    w: i64
+
+# Cells the essential header status needs: everything up to "N running", plus
+# the pane-mode marker. The clock is optional and may be cut.
+fn cs_header_status_w(d: CsDashboard) -> i64:
+    var running = 0
+    for a in d.agents:
+        if a.status == "running":
+            running = running + 1
+    var h = " cs " + d.session + " · " + d.manager_status + " · " +
+        d.agents.len().to_text() + " agents · " + running.to_text() + " running"
+    if d.pane_mode == "maximized":
+        h = h + " · [MAXIMIZED]"
+    elif d.pane_mode == "minimized":
+        h = h + " · [MINIMIZED]"
+    text_cell_width(h)
+
+# Header buttons, right-anchored: both from CS_SPLIT_MIN_COLS, `[+new]` alone
+# from 30 cols, none below that. A button set is shown only when the essential
+# status (`status_w` cells, 0 = unknown) fits to its left with one space of
+# slack, so buttons never cut "N running". None while maximized, so the
+# `[MAXIMIZED]` marker and the clock stay visible.
+fn cs_header_buttons(cols: i64, pane_mode: text, status_w: i64 = 0) -> [CsHeaderButton]:
+    if pane_mode == "maximized":
+        return []
+    if cols >= CS_SPLIT_MIN_COLS and status_w <= cols - 15:
+        return [CsHeaderButton(id: "topbar:new_session", label: "[+new]", x: cols - 14, w: 6),
+            CsHeaderButton(id: "topbar:host_picker", label: "[hosts]", x: cols - 7, w: 7)]
+    if cols >= 30 and status_w <= cols - 7:
+        return [CsHeaderButton(id: "topbar:new_session", label: "[+new]", x: cols - 6, w: 6)]
+    []
+
+# The header row's text: the status fitted into what the buttons leave free,
+# then the buttons, each after one space.
+fn _header_row(d: CsDashboard, clock: text, cols: i64) -> text:
+    val btns = cs_header_buttons(cols, d.pane_mode, cs_header_status_w(d))
+    if btns.len() == 0:
+        return _header(d, clock)
+    var row = cs_fit(_header(d, clock), btns[0].x - 1)
+    for btn in btns:
+        row = row + " " + btn.label
+    row
+
 fn _paint(content: text, width: i64, style: Style, styled_out: bool) -> text:
     val fitted = cs_fit(content, width)
     if styled_out:
@@ -855,7 +912,17 @@ fn cs_frame_rows(d: CsDashboard, cols: i64, rows: i64, clock: text,
     val title = make_style(COLOR_CYAN, COLOR_NONE, true, false, false, false)
     val chosen = make_style(COLOR_BLACK, COLOR_CYAN, true, false, false, false)
     val muted = make_style(COLOR_NONE, COLOR_NONE, false, false, false, true)
-    var body = _dashboard_lines(d)
+    # LOG entries wrap to the column the body is painted into; body_rows is
+    # how many body lines that layout shows, so the newest LOG rows survive.
+    val split = cols >= CS_SPLIT_MIN_COLS and rows > CS_CHROME_ROWS
+    var log_w = cols
+    var body_rows = if rows > 1: rows - 1 else: 0
+    if split and d.pane_mode == "minimized":
+        body_rows = rows - CS_CHROME_ROWS - 1
+    elif split:
+        log_w = _left_width(cols)
+        body_rows = rows - CS_CHROME_ROWS + 1
+    var body = _dashboard_lines(d, log_w, body_rows)
     val input_row = _paint("> " + d.input, cols, plain, false)
     if cols < CS_SPLIT_MIN_COLS or rows <= CS_CHROME_ROWS:
         var single: [text] = []
@@ -864,7 +931,7 @@ fn cs_frame_rows(d: CsDashboard, cols: i64, rows: i64, clock: text,
         var i = 0
         while i < budget:
             if i == 0:
-                single.push(_paint(_header(d, clock), cols, header_style, styled_out))
+                single.push(_paint(_header_row(d, clock, cols), cols, header_style, styled_out))
             else:
                 val line = if remote_screen.len() > 0:
                     if i - 1 < remote.len(): remote[i - 1] else: ""
@@ -878,7 +945,7 @@ fn cs_frame_rows(d: CsDashboard, cols: i64, rows: i64, clock: text,
         val mid_max = rows - CS_CHROME_ROWS
         val screen_max = if remote_screen.len() > 0: _remote_screen_lines(remote_screen, mid_max) else: _screen_lines(d, mid_max)
         var out_max: [text] = []
-        out_max.push(_paint(_header(d, clock), cols, header_style, styled_out))
+        out_max.push(_paint(_header_row(d, clock, cols), cols, header_style, styled_out))
         var mi = 0
         while mi < mid_max:
             val right_line = if mi < screen_max.len(): screen_max[mi] else: ""
@@ -893,7 +960,7 @@ fn cs_frame_rows(d: CsDashboard, cols: i64, rows: i64, clock: text,
         val mid_min = rows - CS_CHROME_ROWS
         val min_body = body + ["", "PANE  [MINIMIZED] (/restore or Ctrl+G r to restore split)"]
         var out_min: [text] = []
-        out_min.push(_paint(_header(d, clock), cols, header_style, styled_out))
+        out_min.push(_paint(_header_row(d, clock, cols), cols, header_style, styled_out))
         var ni = 0
         while ni < mid_min:
             val left_line = if ni + 1 < min_body.len(): min_body[ni + 1] else: ""
@@ -911,7 +978,7 @@ fn cs_frame_rows(d: CsDashboard, cols: i64, rows: i64, clock: text,
     val selected_row = if position >= 0: 2 + position else: -1
     val divider = if styled_out: styled(CS_DIVIDER, muted) else: CS_DIVIDER
     var out: [text] = []
-    out.push(_paint(_header(d, clock), cols, header_style, styled_out))
+    out.push(_paint(_header_row(d, clock, cols), cols, header_style, styled_out))
     var i = 0
     while i < mid:
         val left = if i + 1 < body.len(): body[i + 1] else: ""
@@ -936,7 +1003,35 @@ fn cs_render(d: CsDashboard, cols: i64, rows: i64, remote_screen: [text] = []) -
     val frame = cs_frame_rows(d, cols, rows, "", false, remote_screen)
     frame.join("\n")
 
-fn _dashboard_lines(d: CsDashboard) -> [text]:
+# One LOG entry as at most `max_rows` rows of at most `width` cells: "  "
+# before the first row, "    " before each continuation. Only the prefix that
+# can be shown is walked (4 bytes per cell bounds any codepoint), so a huge
+# reply costs O(shown) per frame. Too narrow to wrap: one row, clipped later.
+fn _cs_log_entry_rows(entry: text, width: i64, max_rows: i64) -> [text]:
+    if max_rows <= 0:
+        return []
+    if width <= 8:
+        return ["  " + entry]
+    val byte_cap = max_rows * width * 4
+    val shown = if entry.byte_len() > byte_cap: entry.slice(0, byte_cap) else: entry
+    var rows: [text] = []
+    var cur = ""
+    var n = 0
+    for cp in text_codepoints(shown):
+        val w = if cp < 32: 0 else: codepoint_cells(cp)
+        val limit = if rows.len() == 0: width - 2 else: width - 4
+        if w > 0 and n > 0 and n + w > limit:
+            rows.push((if rows.len() == 0: "  " else: "    ") + cur)
+            if rows.len() >= max_rows:
+                return rows
+            cur = ""
+            n = 0
+        cur = cur + char_from_codepoint(cp)
+        n = n + w
+    rows.push((if rows.len() == 0: "  " else: "    ") + cur)
+    rows
+
+fn _dashboard_lines(d: CsDashboard, log_w: i64, max_rows: i64) -> [text]:
     var body: [text] = []
     body.push(_header(d, ""))
     body.push("AGENTS (" + d.agents.len().to_text() + ")")
@@ -952,10 +1047,21 @@ fn _dashboard_lines(d: CsDashboard) -> [text]:
         var start = d.log.len() - CS_LOG_SHOWN
         if start < 0:
             start = 0
-        var k = start
-        while k < d.log.len():
-            body.push("  " + d.log[k])
-            k = k + 1
+        # Newest entry first, stopping once the shown body is full; an older
+        # entry that only partly fits shows its first rows.
+        var room = max_rows - body.len()
+        var blocks: [[text]] = []
+        var k = d.log.len() - 1
+        while k >= start and room > 0:
+            val rows = _cs_log_entry_rows(d.log[k], log_w, room)
+            blocks.push(rows)
+            room = room - rows.len()
+            k = k - 1
+        var b = blocks.len() - 1
+        while b >= 0:
+            for row in blocks[b]:
+                body.push(row)
+            b = b - 1
     body
 
 # ---------------------------------------------------------------------------
@@ -1997,7 +2103,8 @@ fn cs_apply_action_with_subscriptions(
 export CsAgent, CsDashboard
 export cs_dashboard_new, cs_refresh, cs_render, cs_handle_command, cs_help_text, cs_sub_help_text
 export cs_shell_words, cs_quote_word_if_needed
-export cs_frame_rows, cs_fit, cs_fit_sgr, cs_agent_area, cs_stderr_path, cs_poll_screens
+export CsHeaderButton, cs_header_buttons, cs_header_status_w
+export cs_frame_rows, cs_fit, cs_fit_sgr, cs_agent_area, cs_composer_rows, cs_stderr_path, cs_poll_screens
 export cs_roster_indices, cs_selected_position
 export cs_resize_agents, cs_reap_containers
 export cs_set_agent_smux_session, cs_agent_smux_session

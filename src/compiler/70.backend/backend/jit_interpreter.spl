@@ -826,9 +826,10 @@ impl JitInterpreterBackend:
         match exec_result:
             case Ok(result_val):
                 var ret_kind: i64 = 0
-                val rk_opt = self.jit_ret_kinds.get(fn_name)
-                if rk_opt.is_some():
-                    ret_kind = rk_opt.unwrap()
+                # rc.75/rc.76 Stage-2/3 bootstrap compat (native_option_method_ignores_dict_get_presence_bit_2026-12-04):
+                # avoid `Dict<text, i64>.get(...)` + `.is_some()`/`.unwrap()` under pre-2026-12-04 producers.
+                if self.jit_ret_kinds.contains_key(fn_name):
+                    ret_kind = self.jit_ret_kinds[fn_name]
                 else:
                     ret_kind = _ret_type_kind_code(em.get_return_type(fn_name))
                     self.jit_ret_kinds[fn_name] = ret_kind
@@ -914,7 +915,7 @@ impl JitInterpreterBackend:
             case AlwaysJit: BackendKind.CraneliftJit
             case _: BackendKind.Interpreter
 
-    fn _build_eval_context(module: HirModule, dispatch_id: i64, enable_dispatch: bool) -> EvalContext:
+    pub fn make_eval_context(module: HirModule) -> EvalContext:
         """Build a module evaluation context backed by reusable `self.interp`."""
         val env = Environment.new()
         val idx = interp_build_module_index(module)
@@ -924,55 +925,26 @@ impl JitInterpreterBackend:
             val fn_: HirFunction = fn_item
             val fv = FunctionValue(symbol: fn_.symbol, name: fn_.name)
             env.define_global(fn_.name, backend_value_function_v1(fv))
-        if enable_dispatch:
-            register_jit_dispatch_fn(_jit_dispatch_trampoline)
-            EvalContext(
-                env: env,
-                module: module,
-                backend: self.interp,
-                names: idx.names,
-                fn_by_name: idx.fn_by_name,
-                has_fn_index: true,
-                fn_by_id: idx.fn_by_id,
-                has_fn_by_id: true,
-                method_by_key: idx.method_by_key,
-                has_method_index: true,
-                struct_by_name: idx.struct_by_name,
-                class_by_name: idx.class_by_name,
-                has_struct_index: true,
-                scope_owner: idx.scope_owner,
-                scope_unbound: idx.scope_unbound,
-                scope_type_owner: idx.scope_type_owner,
-                scope_type_unbound: idx.scope_type_unbound,
-                strict_mem: false,
-                has_jit_dispatch: true,
-                jit_dispatch_id: dispatch_id
-            )
-        else:
-            EvalContext(
-                env: env,
-                module: module,
-                backend: self.interp,
-                names: idx.names,
-                fn_by_name: idx.fn_by_name,
-                has_fn_index: true,
-                fn_by_id: idx.fn_by_id,
-                has_fn_by_id: true,
-                method_by_key: idx.method_by_key,
-                has_method_index: true,
-                struct_by_name: idx.struct_by_name,
-                class_by_name: idx.class_by_name,
-                has_struct_index: true,
-                scope_owner: idx.scope_owner,
-                scope_unbound: idx.scope_unbound,
-                scope_type_owner: idx.scope_type_owner,
-                scope_type_unbound: idx.scope_type_unbound,
-                strict_mem: false
-            )
-
-    pub fn make_eval_context(module: HirModule) -> EvalContext:
-        """Build a module evaluation context backed by reusable `self.interp`."""
-        self._build_eval_context(module, -1, false)
+        EvalContext(
+            env: env,
+            module: module,
+            backend: self.interp,
+            names: idx.names,
+            fn_by_name: idx.fn_by_name,
+            has_fn_index: true,
+            fn_by_id: idx.fn_by_id,
+            has_fn_by_id: true,
+            method_by_key: idx.method_by_key,
+            has_method_index: true,
+            struct_by_name: idx.struct_by_name,
+            class_by_name: idx.class_by_name,
+            has_struct_index: true,
+            scope_owner: idx.scope_owner,
+            scope_unbound: idx.scope_unbound,
+            scope_type_owner: idx.scope_type_owner,
+            scope_type_unbound: idx.scope_type_unbound,
+            strict_mem: false
+        )
 
     pub me process_module(module: HirModule) -> Result<BackendResult, BackendError>:
         var main_fn: HirFunction? = None
@@ -990,8 +962,18 @@ impl JitInterpreterBackend:
         # Execute main (routing outer and inner HIR calls through JitInterpreterBackend)
         if main_fn.?:
             val mfn = main_fn.unwrap()
+            # The interpreter's own entry context: module `val`/`var` bound as
+            # globals, and the synthetic script main armed to write them
+            # (interpreter.spl arm_script_main_v1). Built before the backend
+            # slot is taken so a failing initializer leaves no slot behind.
+            val no_providers: Dict<text, HirModule> = {}
+            val ctx = self.interp.init_hir_eval_context_and_consts_v1(module, no_providers, false)?
+            self.interp.arm_script_main_v1(module, mfn, ctx)
             val slot = _jit_register_backend(self)
-            val ctx = self._build_eval_context(module, slot, true)
+            register_jit_dispatch_fn(_jit_dispatch_trampoline)
+            ctx.strict_mem = false
+            ctx.has_jit_dispatch = true
+            ctx.jit_dispatch_id = slot
             val call_res = _jit_dispatch_step(slot, mfn, [], ctx, module)
             self = _jit_release_backend(slot)
             match call_res:

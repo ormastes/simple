@@ -1,37 +1,230 @@
 #!/bin/sh
 # Source via build-phase3-phase4.shs --mem-guard=/absolute/path/to/coordinator-exit-observer.shs
 # This optional diagnostic occupies the launcher's single memory-guard slot.
-# It requests producer RSS logging, but does not enforce a memory limit, sample
-# a PID, or collect a Windows DWORD. The shell can only record a returned
-# status. A killed observer may leave no receipt. Use a separate build root
-# for each concurrent attempt.
+# It requests producer RSS logging, records an atomic pre-launch "running"
+# receipt before launching the guarded command, optionally captures a Win32
+# DWORD/hex exit code via SIMPLE_WINDOWS_EXIT_OBSERVER_HOOK or env/file
+# override, and records post-run output/log diagnostics in <log>.status.sdn.
+# It does not enforce a memory limit. Use a separate build root per attempt.
+
+case "${1:-}" in
+    --help|-h)
+        if [ "${0##*/}" = "coordinator-exit-observer.shs" ]; then
+            cat <<'EOF'
+Usage: build-phase3-phase4.shs --mem-guard=/absolute/path/to/coordinator-exit-observer.shs [options]
+
+Sourced hook defining run_with_mem_guard() for P3a/P3b native-build steps.
+Publishes atomic pre-launch ("running") and post-run ("completed") SDN status
+receipts at <log>.status.sdn with output existence and silent pre-link death
+diagnostics.
+EOF
+            exit 0
+        fi
+        ;;
+esac
+
+observer_sdn_escape() {
+    case "$1" in
+        *\\*|*\"*)
+            printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+            ;;
+        *)
+            printf '%s' "$1"
+            ;;
+    esac
+}
+
+observer_decode_native_exit_status() {
+    if [ -z "${1:-}" ]; then
+        printf '%s\n' "unobserved"
+        return 0
+    fi
+    awk -v raw="$1" 'BEGIN {
+        s = raw
+        gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", s)
+        if (s ~ /^0[xX][0-9a-fA-F]+$/) {
+            h = toupper(substr(s, 3))
+            if (length(h) > 8) { print "unobserved"; exit }
+            while (length(h) < 8) h = "0" h
+            print "0x" h
+            exit
+        }
+        if (s ~ /^-?[0-9]+$/) {
+            v = s + 0
+            if (v < -2147483648 || v > 4294967295) { print "unobserved"; exit }
+            if (v < 0) v = v + 4294967296
+            hex = "0123456789ABCDEF"
+            out = ""
+            for (i = 0; i < 8; i++) {
+                d = v % 16
+                out = substr(hex, d + 1, 1) out
+                v = int(v / 16)
+            }
+            print "0x" out
+            exit
+        }
+        print "unobserved"
+    }'
+}
+
+observer_detect_silent_pre_link_death() {
+    _od_rc=$1
+    _od_output_exists=$2
+    _od_log=$3
+    case "$_od_output_exists" in
+        false)
+            if [ "$_od_rc" -eq 0 ]; then
+                printf '%s\n' "true"
+                return 0
+            fi
+            if [ -f "$_od_log" ] && awk '
+                {
+                    sub(/\r$/, "", $0)
+                    if ($0 ~ /\[file-worker\]|\[mir-shard\]|(^|[^A-Za-z0-9_])PASS([^A-Za-z0-9_]|$)/) {
+                        has_worker = 1
+                    }
+                    if ($0 ~ /\[linker\]|link-command|receipts=/) {
+                        has_link = 1
+                    }
+                }
+                END { exit (has_worker && !has_link ? 0 : 1) }
+            ' "$_od_log"; then
+                printf '%s\n' "true"
+                return 0
+            fi
+            ;;
+    esac
+    printf '%s\n' "false"
+}
+
 run_with_mem_guard() (
     # Re-enter the launcher's normal environment scrub and log redirection.
     # Unset only in this subshell so the next guarded step still has its hook.
     unset -f run_with_mem_guard || exit 2
-    case "$1:${4:-}" in
+    case "${1:-}:${4:-}" in
         P3a:native-build|P3b:native-build) ;;
         *) run_guarded_cmd "$@"; exit $? ;;
     esac
 
-    observer_receipt=$2.status.sdn
-    if ! rm -f "$observer_receipt"; then
+    observer_phase=$1
+    observer_log=${2:-}
+    if [ -z "$observer_log" ]; then
+        echo "ERROR: missing log path for coordinator status" >&2
+        exit 2
+    fi
+
+    observer_receipt="$observer_log.status.sdn"
+    observer_dir=$(dirname -- "$observer_receipt")
+    if [ ! -d "$observer_dir" ]; then
+        if ! mkdir -p "$observer_dir" 2>/dev/null; then
+            echo "ERROR: cannot create coordinator status directory $observer_dir" >&2
+            exit 2
+        fi
+    fi
+    if [ ! -w "$observer_dir" ]; then
+        echo "ERROR: coordinator status directory is not writable: $observer_dir" >&2
+        exit 2
+    fi
+    if [ -d "$observer_receipt" ] || ! rm -f "$observer_receipt" 2>/dev/null || [ -e "$observer_receipt" ]; then
         echo "ERROR: cannot retire prior coordinator status $observer_receipt" >&2
         exit 2
     fi
-    export SIMPLE_PHASE_RSS=1
-    observer_rc=0
-    run_guarded_cmd "$@" || observer_rc=$?
 
-    # Publish beside the log before any output qualification or Hello probe.
-    # Failure to publish must not replace the guarded command's exit status.
-    if observer_tmp=$(mktemp "$observer_receipt.XXXXXXXX") &&
-        printf 'phase3_coordinator_status_v1:\n  phase: "%s"\n  shell_exit_status: %s\n  native_exit_status: "unobserved"\n' \
-            "$1" "$observer_rc" > "$observer_tmp" &&
+    observer_output_target=""
+    observer_expect_out=0
+    observer_idx=0
+    for observer_arg in "$@"; do
+        observer_idx=$((observer_idx + 1))
+        [ "$observer_idx" -le 4 ] && continue
+        if [ "$observer_expect_out" -eq 1 ]; then
+            observer_output_target=$observer_arg
+            observer_expect_out=0
+            continue
+        fi
+        case "$observer_arg" in
+            --)
+                break
+                ;;
+            -o|--output)
+                observer_expect_out=1
+                ;;
+            -o=*)
+                observer_output_target=${observer_arg#-o=}
+                ;;
+            --output=*)
+                observer_output_target=${observer_arg#--output=}
+                ;;
+        esac
+    done
+    observer_output_esc=$(observer_sdn_escape "$observer_output_target")
+
+    observer_hook=${SIMPLE_WINDOWS_EXIT_OBSERVER_HOOK:-}
+    if [ -n "$observer_hook" ] && [ ! -x "$observer_hook" ]; then
+        echo "ERROR: Windows coordinator exit observer hook is not executable: $observer_hook" >&2
+        exit 2
+    fi
+
+    observer_native_exit_file=${SIMPLE_COORDINATOR_NATIVE_EXIT_FILE:-$observer_receipt.native_exit}
+    if ! rm -f "$observer_native_exit_file" 2>/dev/null || [ -e "$observer_native_exit_file" ]; then
+        echo "ERROR: cannot retire prior native exit sidecar $observer_native_exit_file" >&2
+        exit 2
+    fi
+
+    observer_started_epoch=$(date +%s 2>/dev/null || printf '0')
+    observer_tmp=""
+    if observer_tmp=$(mktemp "$observer_receipt.XXXXXXXX" 2>/dev/null) &&
+        printf 'phase3_coordinator_status_v1:\n  state: "running"\n  phase: "%s"\n  output_target: "%s"\n  started_epoch: %s\n' \
+            "$observer_phase" "$observer_output_esc" "$observer_started_epoch" > "$observer_tmp" &&
         mv -f "$observer_tmp" "$observer_receipt"; then
         :
     else
-        if [ -n "${observer_tmp:-}" ]; then rm -f "$observer_tmp" || :; fi
+        if [ -n "${observer_tmp:-}" ]; then rm -f "$observer_tmp" 2>/dev/null || :; fi
+        echo "ERROR: cannot publish pre-launch coordinator status $observer_receipt" >&2
+        exit 2
+    fi
+
+    export SIMPLE_PHASE_RSS=1
+    export SIMPLE_COORDINATOR_NATIVE_EXIT_FILE="$observer_native_exit_file"
+    observer_rc=0
+    if [ -n "$observer_hook" ]; then
+        shift 2
+        run_guarded_cmd "$observer_phase" "$observer_log" "$observer_hook" "$@" || observer_rc=$?
+    else
+        run_guarded_cmd "$@" || observer_rc=$?
+    fi
+
+    observer_native_raw=""
+    if [ -s "$observer_native_exit_file" ]; then
+        IFS= read -r observer_native_raw < "$observer_native_exit_file" || :
+    elif [ -n "${SIMPLE_COORDINATOR_NATIVE_EXIT_STATUS:-}" ]; then
+        observer_native_raw=$SIMPLE_COORDINATOR_NATIVE_EXIT_STATUS
+    fi
+    rm -f "$observer_native_exit_file" 2>/dev/null || :
+    observer_native_exit=$(observer_decode_native_exit_status "$observer_native_raw")
+
+    if [ -z "$observer_output_target" ]; then
+        observer_output_exists='"unknown"'
+    elif [ -f "$observer_output_target" ] && [ -s "$observer_output_target" ]; then
+        observer_output_exists="true"
+    else
+        observer_output_exists="false"
+    fi
+
+    observer_silent_pre_link=$(observer_detect_silent_pre_link_death "$observer_rc" "$observer_output_exists" "$observer_log")
+    observer_finished_epoch=$(date +%s 2>/dev/null || printf '0')
+
+    # Publish beside the log before any output qualification or Hello probe.
+    # Failure to publish post-run status must not replace the guarded command's exit status.
+    observer_tmp=""
+    if observer_tmp=$(mktemp "$observer_receipt.XXXXXXXX" 2>/dev/null) &&
+        printf 'phase3_coordinator_status_v1:\n  state: "completed"\n  phase: "%s"\n  shell_exit_status: %s\n  native_exit_status: "%s"\n  output_target: "%s"\n  output_exists: %s\n  silent_pre_link_death: %s\n  started_epoch: %s\n  finished_epoch: %s\n' \
+            "$observer_phase" "$observer_rc" "$observer_native_exit" "$observer_output_esc" \
+            "$observer_output_exists" "$observer_silent_pre_link" \
+            "$observer_started_epoch" "$observer_finished_epoch" > "$observer_tmp" &&
+        mv -f "$observer_tmp" "$observer_receipt"; then
+        :
+    else
+        if [ -n "${observer_tmp:-}" ]; then rm -f "$observer_tmp" 2>/dev/null || :; fi
         echo "WARNING: cannot publish coordinator status $observer_receipt" >&2
     fi
     exit "$observer_rc"

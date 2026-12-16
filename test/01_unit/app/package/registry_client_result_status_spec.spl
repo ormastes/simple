@@ -1,0 +1,267 @@
+# @req BUG-registry_client_status_bools_to_result_2026-12-16
+# Tracks: registry_client_status_bools_to_result_2026-12-16
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.io.env_ops.{env_get, env_set, env_unset}
+use std.nogc_sync_mut.io.dir_ops.{is_dir}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.io_runtime.{file_write, file_exists, file_read, dir_create_all, dir_remove_all}
+use app.package.registry.types.{RegistryConfig}
+use app.package.registry.auth.{save_token, save_token_to, resolve_credentials_from}
+use app.package.registry.index.{clear_cache}
+use app.package.registry.oci.{pull}
+use app.package.registry.trust.{TrustStore, TrustLevel}
+
+fn _temp_root() -> text:
+    if is_dir("/tmp"):
+        return "/tmp"
+    val win_temp = env_get("TEMP")
+    if win_temp != "" and is_dir(win_temp):
+        return win_temp
+    val win_tmp = env_get("TMP")
+    if win_tmp != "" and is_dir(win_tmp):
+        return win_tmp
+    "."
+
+fn _make_temp_dir(prefix: text) -> text:
+    match secure_temp_dir(_temp_root(), prefix):
+        case Ok(path): path
+        case Err(msg):
+            expect(msg).to_equal("")
+            ""
+
+fn _unit_ok(res: Result<(), text>) -> bool:
+    match res:
+        case Ok(_): true
+        case Err(_): false
+
+fn _unit_err(res: Result<(), text>) -> text:
+    match res:
+        case Ok(_): ""
+        case Err(msg): msg
+
+fn _clear_env(name: text):
+    val _ = env_set(name, "")
+    val _ = env_unset(name)
+
+fn _restore_env(name: text, old_val: text):
+    if old_val == "":
+        _clear_env(name)
+    else:
+        val _ = env_set(name, old_val)
+
+describe "Registry client Result<(), text> status reasons (registry_client_status_bools_to_result_2026-12-16)":
+    it "save_token_to reports distinct reasons without leaking the secret token":
+        step("rejects invalid token formats without echoing token contents")
+        val parent = _make_temp_dir("pkg-reg-auth-reasons-")
+        val empty_res = save_token_to("", parent + "/unused.sdn")
+        expect(_unit_ok(empty_res)).to_equal(false)
+        expect(_unit_err(empty_res)).to_contain("invalid registry token")
+
+        val nl_res = save_token_to("secret\nbad", parent + "/unused.sdn")
+        expect(_unit_ok(nl_res)).to_equal(false)
+        expect(_unit_err(nl_res)).to_contain("invalid registry token")
+        expect(_unit_err(nl_res).contains("secret")).to_equal(false)
+
+        val space_res = save_token_to("secret space", parent + "/unused.sdn")
+        expect(_unit_ok(space_res)).to_equal(false)
+        expect(_unit_err(space_res)).to_contain("invalid registry token")
+        expect(_unit_err(space_res).contains("secret")).to_equal(false)
+
+        step("rejects unexpandable credential paths")
+        val old_home = env_get("HOME")
+        _clear_env("HOME")
+        val unset_res = save_token_to("tok_valid_1", "~/.simple/credentials.sdn")
+        _restore_env("HOME", old_home)
+        expect(_unit_ok(unset_res)).to_equal(false)
+        expect(_unit_err(unset_res)).to_contain("unexpandable credentials path")
+
+        val user_res = save_token_to("tok_valid_2", "~alice/.simple/credentials.sdn")
+        expect(_unit_ok(user_res)).to_equal(false)
+        expect(_unit_err(user_res)).to_contain("unexpandable credentials path")
+
+        step("reports directory creation failure when a file blocks parent dir")
+        val blocker_file = parent + "/blocker_file"
+        file_write(blocker_file, "not a dir")
+        val mkdir_res = save_token_to("tok_valid_3", blocker_file + "/credentials.sdn")
+        expect(_unit_ok(mkdir_res)).to_equal(false)
+        expect(_unit_err(mkdir_res)).to_contain("failed to create credentials directory")
+
+        step("reports atomic write failure when destination path is an existing directory")
+        val target_dir = parent + "/existing_dir"
+        dir_create_all(target_dir)
+        val write_res = save_token_to("tok_valid_4", target_dir)
+        expect(_unit_ok(write_res)).to_equal(false)
+        expect(_unit_err(write_res)).to_contain("failed to atomically write credentials")
+
+        step("succeeds on a valid path and persists the token")
+        val ok_path = parent + "/creds/credentials.sdn"
+        val old_tok = env_get("SIMPLE_TOKEN")
+        _clear_env("SIMPLE_TOKEN")
+        val ok_res = save_token_to("tok_valid_ok", ok_path)
+        val creds = resolve_credentials_from(ok_path)
+        _restore_env("SIMPLE_TOKEN", old_tok)
+        expect(_unit_ok(ok_res)).to_equal(true)
+        expect(creds.token).to_equal("tok_valid_ok")
+
+        dir_remove_all(parent)
+
+    it "save_token returns Result<(), text> using HOME and reports failures":
+        val parent = _make_temp_dir("pkg-reg-save-home-")
+        val old_home = env_get("HOME")
+        val old_tok = env_get("SIMPLE_TOKEN")
+        _clear_env("SIMPLE_TOKEN")
+
+        val _set_home = env_set("HOME", parent)
+        val ok_res = save_token("tok_home_ok")
+        val read_back = resolve_credentials_from(parent + "/.simple/credentials.sdn")
+
+        val empty_res = save_token("")
+
+        _clear_env("HOME")
+        val no_home_res = save_token("tok_home_missing")
+
+        _restore_env("HOME", old_home)
+        _restore_env("SIMPLE_TOKEN", old_tok)
+
+        expect(_unit_ok(ok_res)).to_equal(true)
+        expect(read_back.token).to_equal("tok_home_ok")
+        expect(_unit_ok(empty_res)).to_equal(false)
+        expect(_unit_err(empty_res)).to_contain("invalid registry token")
+        expect(_unit_ok(no_home_res)).to_equal(false)
+        expect(_unit_err(no_home_res)).to_contain("unexpandable credentials path")
+
+        dir_remove_all(parent)
+
+    it "clear_cache reports expansion, non-directory, absent-dir, and cleanup outcomes":
+        val parent = _make_temp_dir("pkg-reg-clear-cache-")
+
+        val bad_cfg = RegistryConfig(
+            registry_url: "ghcr.io/simple-lang",
+            index_url: "https://example.invalid",
+            cache_dir: "~nobody/cache",
+            credentials_path: parent + "/creds.sdn"
+        )
+        val bad_res = clear_cache(bad_cfg)
+        expect(_unit_ok(bad_res)).to_equal(false)
+        expect(_unit_err(bad_res)).to_contain("unexpandable registry cache directory")
+
+        val absent_cfg = RegistryConfig(
+            registry_url: "ghcr.io/simple-lang",
+            index_url: "https://example.invalid",
+            cache_dir: parent + "/does-not-exist",
+            credentials_path: parent + "/creds.sdn"
+        )
+        expect(_unit_ok(clear_cache(absent_cfg))).to_equal(true)
+
+        val file_cache = parent + "/file_not_dir"
+        file_write(file_cache, "file content")
+        val file_cfg = RegistryConfig(
+            registry_url: "ghcr.io/simple-lang",
+            index_url: "https://example.invalid",
+            cache_dir: file_cache,
+            credentials_path: parent + "/creds.sdn"
+        )
+        val file_res = clear_cache(file_cfg)
+        expect(_unit_ok(file_res)).to_equal(false)
+        expect(_unit_err(file_res)).to_contain("cache path is not a directory")
+
+        val populated_cache = parent + "/cache"
+        dir_create_all(populated_cache + "/nested")
+        file_write(populated_cache + "/nested/pkg.sdn", "entry")
+        file_write(populated_cache + "/top.sdn", "top")
+        val ok_cfg = RegistryConfig(
+            registry_url: "ghcr.io/simple-lang",
+            index_url: "https://example.invalid",
+            cache_dir: populated_cache,
+            credentials_path: parent + "/creds.sdn"
+        )
+        expect(_unit_ok(clear_cache(ok_cfg))).to_equal(true)
+        expect(file_exists(populated_cache + "/nested/pkg.sdn")).to_equal(false)
+        expect(file_exists(populated_cache + "/top.sdn")).to_equal(false)
+
+        dir_remove_all(parent)
+
+    it "oci.pull returns explicit Err reasons on empty arguments or missing oras CLI":
+        val empty_ref_res = pull("", "/tmp/out")
+        expect(_unit_ok(empty_ref_res)).to_equal(false)
+        expect(_unit_err(empty_ref_res)).to_equal("OCI reference cannot be empty")
+
+        val blank_ref_res = pull("   ", "/tmp/out")
+        expect(_unit_ok(blank_ref_res)).to_equal(false)
+        expect(_unit_err(blank_ref_res)).to_equal("OCI reference cannot be empty")
+
+        val empty_dir_res = pull("ghcr.io/simple-lang/demo:1.0.0", "   ")
+        expect(_unit_ok(empty_dir_res)).to_equal(false)
+        expect(_unit_err(empty_dir_res)).to_equal("output directory cannot be empty")
+
+        val empty_bin_dir = _make_temp_dir("pkg-reg-empty-path-")
+        val old_path = env_get("PATH")
+        val _set_path = env_set("PATH", empty_bin_dir)
+        val no_oras_res = pull("ghcr.io/simple-lang/demo:1.0.0", empty_bin_dir + "/out")
+        _restore_env("PATH", old_path)
+        expect(_unit_ok(no_oras_res)).to_equal(false)
+        expect(_unit_err(no_oras_res)).to_equal("oras CLI is not available")
+
+        dir_remove_all(empty_bin_dir)
+
+    it "TrustStore.remove_trusted and TrustStore.revoke return Result<(), text> with reasons":
+        var store = TrustStore(
+            trusted_signers: [],
+            revocation_list: [],
+            store_path: "/tmp/unused_trust_store.sdn"
+        )
+
+        val empty_rm = store.remove_trusted("  ")
+        expect(_unit_ok(empty_rm)).to_equal(false)
+        expect(_unit_err(empty_rm)).to_equal("signer fingerprint cannot be empty")
+
+        val missing_rm = store.remove_trusted("fp_unknown")
+        expect(_unit_ok(missing_rm)).to_equal(false)
+        expect(_unit_err(missing_rm)).to_equal("trusted signer not found: fp_unknown")
+
+        val add_fp1 = store.add_trusted("fp_1", "Alice", TrustLevel.UserTrusted, 0)
+        expect(_unit_ok(add_fp1)).to_equal(true)
+        val rm_fp1 = store.remove_trusted("fp_1")
+        expect(_unit_ok(rm_fp1)).to_equal(true)
+        val second_rm = store.remove_trusted("fp_1")
+        expect(_unit_ok(second_rm)).to_equal(false)
+        expect(_unit_err(second_rm)).to_equal("trusted signer not found: fp_1")
+
+        val empty_rev = store.revoke("")
+        expect(_unit_ok(empty_rev)).to_equal(false)
+        expect(_unit_err(empty_rev)).to_equal("signer fingerprint cannot be empty")
+
+        val add_fp2 = store.add_trusted("fp_2", "Bob", TrustLevel.RegistryTrusted, 0)
+        expect(_unit_ok(add_fp2)).to_equal(true)
+        val rev_fp2 = store.revoke("fp_2")
+        expect(_unit_ok(rev_fp2)).to_equal(true)
+        expect(store.is_revoked("fp_2")).to_equal(true)
+        expect(store.is_trusted("fp_2")).to_equal(false)
+        expect(store.list_trusted().len()).to_equal(0)
+
+        val rev_never = store.revoke("fp_never_trusted")
+        expect(_unit_ok(rev_never)).to_equal(true)
+        expect(store.is_revoked("fp_never_trusted")).to_equal(true)
+
+        val dup_rev = store.revoke("fp_never_trusted")
+        expect(_unit_ok(dup_rev)).to_equal(false)
+        expect(_unit_err(dup_rev)).to_equal("signer already revoked: fp_never_trusted")
+
+    it "drops boolean primitive_api exemptions and exposes Result<(), text> signatures in source":
+        val auth_src = file_read("src/app/package.registry/auth.spl")
+        val index_src = file_read("src/app/package.registry/index.spl")
+        val oci_src = file_read("src/app/package.registry/oci.spl")
+        val trust_src = file_read("src/app/package.registry/trust.spl")
+
+        expect(auth_src).to_contain("pub fn save_token_to(token: text, credentials_path: text) -> Result<(), text>:")
+        expect(auth_src).to_contain("pub fn save_token(token: text) -> Result<(), text>:")
+        expect(index_src).to_contain("pub fn clear_cache(config: RegistryConfig) -> Result<(), text>:")
+        expect(oci_src).to_contain("pub fn pull(oci_ref: text, output_dir: text) -> Result<(), text>:")
+        expect(trust_src).to_contain("me remove_trusted(fingerprint: text) -> Result<(), text>:")
+        expect(trust_src).to_contain("me revoke(fingerprint: text) -> Result<(), text>:")
+
+        expect(auth_src.contains("boolean credential persistence status")).to_equal(false)
+        expect(index_src.contains("boolean cache clear status")).to_equal(false)
+        expect(oci_src.contains("boolean pull status")).to_equal(false)
+        expect(trust_src.contains("boolean removal status")).to_equal(false)
+        expect(trust_src.contains("boolean revocation status")).to_equal(false)

@@ -19,10 +19,17 @@ No change -> 0 rebuilt and link reused; one leaf body change -> 1 rebuilt;
 an interface change -> the changed module and its importers rebuilt.
 """
 use std.spec.step
-use std.spec.{describe, it, assert_equal, assert_true, assert_false}
+use std.spec.{describe, it, expect, assert_equal, assert_not_equal, assert_true, assert_false}
 use compiler.driver.cache.incremental_rebuild_plan_v1.{IncrementalObjectV1, incremental_link_decision_v1}
 use compiler.driver.driver_build.native_file_worker_incremental_v1.{FileWorkerIncRowV1,
+    FileWorkerUnitReuseReceiptV1,
     file_worker_inc_select_v1, file_worker_inc_receipt_line_v1,
+    file_worker_inc_unit_reuse_receipts_v1,
+    file_worker_inc_unit_reuse_receipts_from_selection_v1,
+    file_worker_inc_unit_receipt_line_v1,
+    file_worker_inc_unit_receipt_lines_v1,
+    file_worker_inc_reuse_receipt_encode_sdn_v1,
+    file_worker_inc_reuse_receipt_parse_sdn_v1,
     file_worker_inc_manifest_encode_v1, file_worker_inc_manifest_encode_v2,
     file_worker_inc_manifest_parse_v1, file_worker_inc_manifest_selected_scope_digest_v2,
     file_worker_inc_manifest_inventory_digest_v2,
@@ -70,7 +77,8 @@ describe "file-worker incremental selection":
         var src = digests("s-")
         src["c.spl"] = "s2-c.spl"
         val sel = file_worker_inc_select_v1(prev_rows(), src, digests("i-"), [])
-        assert_equal(sel.rebuild, ["c.spl"])
+        assert_equal(sel.rebuild.len(), 1)
+        assert_equal(sel.rebuild[0], "c.spl")
         assert_equal(sel.reuse.len(), 3)
         val link = incremental_link_decision_v1(objects(["c.spl"]), true)
         assert_true(link.relink)
@@ -83,19 +91,24 @@ describe "file-worker incremental selection":
         var iface = digests("i-")
         iface["c.spl"] = "i2-c.spl"
         val sel = file_worker_inc_select_v1(prev_rows(), src, iface, [])
-        assert_equal(sel.rebuild, ["b.spl", "c.spl"])
+        assert_equal(sel.rebuild.len(), 2)
+        assert_equal(sel.rebuild[0], "b.spl")
+        assert_equal(sel.rebuild[1], "c.spl")
         assert_false(sel.rebuild.contains("d.spl"))
         assert_equal(sel.reuse.len(), 2)
 
     it "unknown imports or a missing source fail closed to rebuild":
-        var rows = prev_rows()
-        rows[3] = FileWorkerIncRowV1(path: "d.spl", source_digest: "s-d.spl", iface_digest: "i-d.spl",
+        val base = prev_rows()
+        val bad_d = FileWorkerIncRowV1(path: "d.spl", source_digest: "s-d.spl", iface_digest: "i-d.spl",
             imports_known: false, imports: [], object_digest: "o-d.spl", cached_object: "", functions: 0,
             statics: 0, capsule: "", macro_candidate: macro_forward_candidate_unknown_v1())
+        val rows = [base[0], base[1], base[2], bad_d]
         var src = digests("s-")
         src["a.spl"] = ""
         val sel = file_worker_inc_select_v1(rows, src, digests("i-"), [])
-        assert_equal(sel.rebuild, ["a.spl", "d.spl"])
+        assert_equal(sel.rebuild.len(), 2)
+        assert_equal(sel.rebuild[0], "a.spl")
+        assert_equal(sel.rebuild[1], "d.spl")
 
     it "a missing cached output relinks even with unchanged objects":
         val link = incremental_link_decision_v1(objects([]), false)
@@ -108,7 +121,8 @@ describe "file-worker incremental selection":
         val link = incremental_link_decision_v1(file_worker_inc_link_objects_v1(prev_rows(), current), true)
         assert_true(link.relink)
         assert_false(link.place_cached)
-        assert_equal(link.changed_objects, ["d.spl"])
+        assert_equal(link.changed_objects.len(), 1)
+        assert_equal(link.changed_objects[0], "d.spl")
 
     it "unchanged closure through the link-object builder reuses the output":
         val link = incremental_link_decision_v1(file_worker_inc_link_objects_v1(prev_rows(), prev_rows()), true)
@@ -117,36 +131,44 @@ describe "file-worker incremental selection":
 
     it "a manifest from a different producer reuses nothing":
         val encoded = file_worker_inc_manifest_encode_v1(prev_rows(), "out-digest", "prodA")
-        val (rows, out) = file_worker_inc_manifest_parse_v1(encoded, "prodB")
+        val parsed_b = file_worker_inc_manifest_parse_v1(encoded, "prodB")
+        val rows = parsed_b.0
+        val out = parsed_b.1
         assert_equal(rows.len(), 0)
         assert_equal(out, "")
         val sel = file_worker_inc_select_v1(rows, digests("s-"), digests("i-"), [])
         assert_equal(sel.reuse.len(), 0)
-        val (none, _o) = file_worker_inc_manifest_parse_v1(encoded, "")
-        assert_equal(none.len(), 0)
+        val parsed_empty = file_worker_inc_manifest_parse_v1(encoded, "")
+        val empty_rows = parsed_empty.0
+        assert_equal(empty_rows.len(), 0)
 
 describe "file-worker incremental records":
     it "round-trips the manifest":
         val encoded = file_worker_inc_manifest_encode_v1(prev_rows(), "out-digest", "prodA")
-        val (rows, out) = file_worker_inc_manifest_parse_v1(encoded, "prodA")
+        val parsed_a = file_worker_inc_manifest_parse_v1(encoded, "prodA")
+        val rows = parsed_a.0
+        val out = parsed_a.1
         assert_equal(out, "out-digest")
         assert_equal(rows.len(), 4)
-        assert_equal(rows[0].imports, ["b.spl"])
+        assert_equal(rows[0].imports.len(), 1)
+        assert_equal(rows[0].imports[0], "b.spl")
         assert_true(rows[2].imports_known)
         assert_equal(rows[2].imports.len(), 0)
 
     it "transports bounded candidate bytes with both v2 scope roots":
-        var rows = prev_rows()
-        var first = rows[0]
+        val base = prev_rows()
+        var first = base[0]
         val candidate_digest = macro_forward_candidate_digest_v1(first.path, first.source_digest,
             true, "00ff", "abcd")
         first.macro_candidate = MacroForwardCandidateV1(known: true, complete: true,
             source_digest: first.source_digest, definitions_hex: "00ff", uses_hex: "abcd",
             digest: candidate_digest)
-        rows[0] = first
+        val rows = [first, base[1], base[2], base[3]]
         val encoded = file_worker_inc_manifest_encode_v2(rows, "output", "prodA",
             "selected-scope", "inventory-root")
-        val (parsed, output) = file_worker_inc_manifest_parse_v1(encoded, "prodA")
+        val parsed_v2 = file_worker_inc_manifest_parse_v1(encoded, "prodA")
+        val parsed = parsed_v2.0
+        val output = parsed_v2.1
         assert_equal(output, "output")
         assert_equal(file_worker_inc_manifest_selected_scope_digest_v2(encoded, "prodA"), "selected-scope")
         assert_equal(file_worker_inc_manifest_inventory_digest_v2(encoded, "prodA"), "inventory-root")
@@ -157,14 +179,17 @@ describe "file-worker incremental records":
 
     it "migrates old v1 manifests to unknown macro evidence":
         val encoded = file_worker_inc_manifest_encode_v1(prev_rows(), "output", "prodA")
-        val (parsed, _output) = file_worker_inc_manifest_parse_v1(encoded, "prodA")
+        val parsed_v1 = file_worker_inc_manifest_parse_v1(encoded, "prodA")
+        val parsed = parsed_v1.0
         assert_equal(parsed.len(), 4)
         assert_false(parsed[0].macro_candidate.known)
         assert_equal(file_worker_inc_manifest_selected_scope_digest_v2(encoded, "prodA"), "")
         assert_equal(parsed[1].cached_object, "/cache/b.spl.o")
 
     it "refuses a foreign manifest":
-        val (rows, out) = file_worker_inc_manifest_parse_v1("other-v9\tprodA\nx\n", "prodA")
+        val parsed_bad = file_worker_inc_manifest_parse_v1("other-v9\tprodA\nx\n", "prodA")
+        val rows = parsed_bad.0
+        val out = parsed_bad.1
         assert_equal(rows.len(), 0)
         assert_equal(out, "")
 
@@ -177,4 +202,100 @@ describe "file-worker incremental records":
             assert_equal(r.statics, 1)
         else:
             assert_true(false)
-        assert_true(file_worker_reuse_find_v1(content, "a.spl").is_none())
+        var missing = true
+        if val _unused = file_worker_reuse_find_v1(content, "a.spl"):
+            missing = false
+        assert_true(missing)
+
+describe "file-worker per-unit reuse receipts":
+    it "cold build classifies all units as recompiled in sorted path order with cache keys":
+        val unsorted = [
+            row("d.spl", []),
+            row("b.spl", ["c.spl"]),
+            row("c.spl", []),
+            row("a.spl", ["b.spl"])
+        ]
+        val receipts = file_worker_inc_unit_reuse_receipts_v1("prodA", unsorted, [])
+        assert_equal(receipts.len(), 4)
+        assert_equal(receipts[0].unit_path, "a.spl")
+        assert_equal(receipts[1].unit_path, "b.spl")
+        assert_equal(receipts[2].unit_path, "c.spl")
+        assert_equal(receipts[3].unit_path, "d.spl")
+        for r in receipts:
+            assert_equal(r.action, "recompiled")
+            assert_equal(r.cache_key.len(), 64)
+            assert_equal(r.object_digest, "o-" + r.unit_path)
+            val line = file_worker_inc_unit_receipt_line_v1(r)
+            assert_equal(line, "[file-worker-unit-reuse] unit={r.unit_path} action=recompiled cache_key={r.cache_key}")
+
+    it "no-op warm build marks all units reused with matching cache keys and link=reused":
+        val cold = file_worker_inc_unit_reuse_receipts_v1("prodA", prev_rows(), [])
+        val sel = file_worker_inc_select_v1(prev_rows(), digests("s-"), digests("i-"), [])
+        val warm = file_worker_inc_unit_reuse_receipts_from_selection_v1("prodA", prev_rows(), sel)
+        val link = incremental_link_decision_v1(objects([]), true)
+        assert_false(link.relink)
+        assert_equal(file_worker_inc_receipt_line_v1(4, 0, link.relink),
+            "[file-workers] 4 reused / 0 rebuilt / link=reused")
+        assert_equal(warm.len(), 4)
+        for i in 0..4:
+            assert_equal(warm[i].unit_path, cold[i].unit_path)
+            assert_equal(warm[i].action, "reused")
+            assert_equal(warm[i].cache_key, cold[i].cache_key)
+            val line = file_worker_inc_unit_receipt_line_v1(warm[i])
+            assert_equal(line, "[file-worker-unit-reuse] unit={warm[i].unit_path} action=reused cache_key={warm[i].cache_key}")
+
+    it "one-file-edited warm build marks edited unit recompiled with new cache key and untouched units reused":
+        val cold = file_worker_inc_unit_reuse_receipts_v1("prodA", prev_rows(), [])
+        var src = digests("s-")
+        src["c.spl"] = "s2-c.spl"
+        val sel = file_worker_inc_select_v1(prev_rows(), src, digests("i-"), [])
+        val base = prev_rows()
+        val edited_c = FileWorkerIncRowV1(path: "c.spl", source_digest: "s2-c.spl", iface_digest: "i-c.spl",
+            imports_known: true, imports: [], object_digest: "o2-c.spl",
+            cached_object: "/cache/c.spl.o", functions: 1, statics: 0, capsule: "",
+            macro_candidate: macro_forward_candidate_unknown_v1())
+        val updated = [base[0], base[1], edited_c, base[3]]
+        val edit = file_worker_inc_unit_reuse_receipts_from_selection_v1("prodA", updated, sel)
+        assert_equal(edit.len(), 4)
+        assert_equal(edit[0].action, "reused")
+        assert_equal(edit[0].cache_key, cold[0].cache_key)
+        assert_equal(edit[1].action, "reused")
+        assert_equal(edit[1].cache_key, cold[1].cache_key)
+        assert_equal(edit[2].unit_path, "c.spl")
+        assert_equal(edit[2].action, "recompiled")
+        assert_not_equal(edit[2].cache_key, cold[2].cache_key)
+        assert_equal(edit[2].cache_key.len(), 64)
+        assert_equal(edit[2].object_digest, "o2-c.spl")
+        assert_equal(edit[3].action, "reused")
+        assert_equal(edit[3].cache_key, cold[3].cache_key)
+        val lines = file_worker_inc_unit_receipt_lines_v1(edit)
+        assert_equal(lines.len(), 4)
+        expect(lines[2]).to_contain("unit=c.spl action=recompiled cache_key=" + edit[2].cache_key)
+
+    it "round-trips canonical reuse_receipt.sdn and rejects invalid action":
+        val receipts = file_worker_inc_unit_reuse_receipts_v1("prodA", prev_rows(), ["a.spl", "d.spl"])
+        val encoded = file_worker_inc_reuse_receipt_encode_sdn_v1("prodA", receipts)
+        expect(encoded).to_contain("unit_reuse_receipts |unit_path, action, cache_key, object_digest|")
+        var parse_ok = false
+        var rows_back: [FileWorkerUnitReuseReceiptV1] = []
+        match file_worker_inc_reuse_receipt_parse_sdn_v1(encoded):
+            case Ok(rs):
+                parse_ok = true
+                rows_back = rs
+            case Err(_):
+                parse_ok = false
+        assert_true(parse_ok)
+        assert_equal(rows_back.len(), 4)
+        assert_equal(rows_back[0].unit_path, "a.spl")
+        assert_equal(rows_back[0].action, "reused")
+        assert_equal(rows_back[0].cache_key, receipts[0].cache_key)
+        assert_equal(rows_back[1].action, "recompiled")
+        assert_equal(rows_back[3].action, "reused")
+        val bad = encoded.replace("\"reused\"", "\"stale\"")
+        var bad_err = false
+        match file_worker_inc_reuse_receipt_parse_sdn_v1(bad):
+            case Ok(_):
+                bad_err = false
+            case Err(_):
+                bad_err = true
+        assert_true(bad_err)

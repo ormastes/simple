@@ -33,6 +33,9 @@ use std.nogc_sync_mut.io.file_ops.{
 use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros, time_now_micros}
 use std.nogc_async_mut.file_system.event_watch.{FsWatchEvent}
 use app.compiler_entrypoint.inventory_scratch.{compiler_inventory_file_event_cost_v1}
+use app.compiler_entrypoint.inventory_cold_checkpoint.{COLD_CHECKPOINT_CHUNK_ROWS_V1,
+    cold_checkpoint_read_v1, cold_checkpoint_write_chunk_v1, cold_checkpoint_clear_v1,
+    cold_checkpoint_producer_v1}
 use app.compiler_entrypoint.inventory_binding_scratch.{compiler_inventory_binding_reason_v1}
 use app.compiler_entrypoint.inventory_win_stat_cache.{
     WIN_STAT_RACY_WINDOW_NS_V1,
@@ -289,7 +292,8 @@ fn compiler_inventory_event_push_v1(
     compiler_inventory_event_push_cost_v1(events, root, operation, path, None)
 
 fn _compiler_inventory_event_for_path_cost_v1(
-    root: text, operation: text, path: text, cost: ScvCompileCostV1?
+    root: text, operation: text, path: text, cost: ScvCompileCostV1?,
+    checkpoint: Dict<text, CompileSourceEventV1>? = None
 ) -> Result<CompileSourceEventV1?, text>:
     # Preserve literal leading/trailing spaces in a Git path. Git quotes
     # control-character names even with core.quotePath=false; that encoding
@@ -331,7 +335,8 @@ fn _compiler_inventory_event_for_path_cost_v1(
     # on a ~1.6 GB checkout (measured 21 GB RSS / 342 CPU-s before this
     # change — see
     # doc/08_tracking/bug/windows_scv_inventory_cold_init_untracked_walk_slow_2026-09-13.md).
-    val event = compiler_inventory_file_event_cost_v1(operation, normalized, absolute, cost)
+    val event = compiler_inventory_file_event_cost_v1(
+        operation, normalized, absolute, cost, checkpoint)
     if event.is_none():
         return Err("file-event-failed:" + normalized)
     Ok(Some(event!))
@@ -526,7 +531,8 @@ fn _compiler_inventory_git_events_traced_cost_v1(
     source_roots: [text], cold_init: bool,
     trace: CompilerInventoryTraceV1?,
     cost: ScvCompileCostV1?,
-    captured_working: CompilerInventoryWorkingStatusV1?
+    captured_working: CompilerInventoryWorkingStatusV1?,
+    checkpoint_root: text = ""
 ) -> Result<CompilerInventoryGitEventsV1, text>:
     for scope in source_roots:
         if not compiler_inventory_scope_valid_v1(scope): return Err("scope-invalid:" + scope)
@@ -564,6 +570,18 @@ fn _compiler_inventory_git_events_traced_cost_v1(
         val log_listed_progress = listed_lines.len() >= 5000
         if log_listed_progress:
             stderr_write("[scv] cold-init scan start lines={listed_lines.len()}\n")
+        # Durable progress (bug scv_cold_init_redone_after_killed_run):
+        # earlier killed runs left sealed chunks; reuse byte-identical rows and
+        # stream newly computed ones out in bounded chunks so a kill loses at
+        # most one chunk of work.
+        val checkpoint_producer = if checkpoint_root != "": cold_checkpoint_producer_v1() else: ""
+        val checkpoint: Dict<text, CompileSourceEventV1>? = if checkpoint_producer != "":
+            Some(cold_checkpoint_read_v1(checkpoint_root, checkpoint_producer))
+        else:
+            None
+        if log_listed_progress and checkpoint.is_some():
+            stderr_write("[scv] cold-init checkpoint rows={checkpoint!.len()}\n")
+        var pending: [CompileSourceEventV1] = []
         var listed_idx = 0
         for line in listed_lines:
             listed_idx = listed_idx + 1
@@ -584,7 +602,7 @@ fn _compiler_inventory_git_events_traced_cost_v1(
                 continue
             if tag == "?":
                 untracked_paths.push(path)
-            match _compiler_inventory_event_for_path_cost_v1(root, "create", path, cost):
+            match _compiler_inventory_event_for_path_cost_v1(root, "create", path, cost, checkpoint):
                 case Err(why): return Err(why)
                 case Ok(item):
                     # Not `Ok(Some(ev))` / `Ok(None)` arms: under the JIT'd
@@ -592,7 +610,24 @@ fn _compiler_inventory_git_events_traced_cost_v1(
                     # for a skipped non-source path (examples/.../README.md)
                     # and aborted cold init with "match exhausted".
                     if item.is_some():
-                        events.push(item!)
+                        val ev = item!
+                        events.push(ev)
+                        if checkpoint.is_some():
+                            # Typed locals: the seed cannot infer the row type of
+                            # `checkpoint![k].field` (struct 'ANY'), which failed the
+                            # Stage 2 build (seed_unwrapped_optional_dict_index_field_type_any_2026-12-16).
+                            val known_rows: Dict<text, CompileSourceEventV1> = checkpoint!
+                            var known = false
+                            if known_rows.has(ev.source_identity):
+                                val prior: CompileSourceEventV1 = known_rows[ev.source_identity]
+                                known = prior.content_digest == ev.content_digest
+                            if not known:
+                                pending.push(ev)
+                                if pending.len() >= COLD_CHECKPOINT_CHUNK_ROWS_V1:
+                                    val _ok = cold_checkpoint_write_chunk_v1(checkpoint_root, checkpoint_producer, pending)
+                                    pending = []
+        if checkpoint.is_some() and pending.len() > 0:
+            val _ok = cold_checkpoint_write_chunk_v1(checkpoint_root, checkpoint_producer, pending)
         if log_listed_progress:
             stderr_write("[scv] cold-init scan done events={events.len()}\n")
         val digests = compiler_inventory_untracked_digests_v1(
@@ -1264,7 +1299,7 @@ fn _compiler_inventory_refresh_observed_cost_v1(
         return compiler_inventory_invalid_v1("git-event-source-unavailable")
     val direct = match _compiler_inventory_git_events_traced_cost_v1(
             root, if cursor.valid: cursor.git_head else: head, head,
-            source_roots, cold_init, trace, cost, working):
+            source_roots, cold_init, trace, cost, working, cache_root):
         case Ok(batch): batch
         case Err(why): return compiler_inventory_invalid_v1("git-event-refresh-failed:" + why)
     val aliases: CompilerInventoryAliasesV1 = match compiler_inventory_aliases_checked_v1(root, source_roots):
@@ -1531,6 +1566,9 @@ fn _compiler_inventory_refresh_observed_cost_v1(
             "observed-event-apply:" + inventory.reason)
     if trace.is_some(): trace!.published(inventory.digest, inventory.inventory!.generation)
     compiler_inventory_dirty_write_v1(cache_root, inventory.digest, next_dirty)
+    if cold_init:
+        # Published: the cold scan is now durable as the inventory itself.
+        cold_checkpoint_clear_v1(cache_root)
     if cold_init and host_os() == "windows" and cold_scan_started_ns > WIN_STAT_RACY_WINDOW_NS_V1:
         _compiler_inventory_seed_win_stat_cache_v1(root, cache_root, git_events, cold_scan_started_ns)
     # CURRENT names membership_digest now. A sweeper that read the OLD pointer

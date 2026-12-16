@@ -1,0 +1,732 @@
+# Manifest and channel index parser + strict selector for `simple-downloads-v1`.
+#
+# Implements the Cut A download contract (`config/release/downloads_contract_v1.sdn`
+# and `doc/04_architecture/simple_downloads_manifest_v1.md`) for SPM `--profile=sdk`.
+
+use std.common.crypto.sha256.{sha256_text}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.common.string_core.{str_to_lower}
+
+pub val DOWNLOADS_MANIFEST_SCHEMA_V1 = "simple-downloads-v1"
+pub val DOWNLOADS_INDEX_SCHEMA_V1 = "simple-downloads-index-v1"
+pub val DOWNLOADS_MANIFEST_ASSET_V1 = "simple-downloads-v1.sdn"
+pub val DOWNLOADS_INDEX_ASSET_V1 = "simple-downloads-index-v1.sdn"
+
+@allow(primitive_api) # reason: Cut A simple-downloads-v1 manifest row contract carries byte_length: i64
+pub struct DownloadRowV1:
+    id: text
+    product_id: text
+    profile: text
+    platform: text
+    triple: text
+    abi: text
+    tier: text
+    variant: text
+    phase: text
+    state: text
+    withdrawn_reason: text
+    superseded_by: text
+    asset_name: text
+    asset_url: text
+    byte_length: i64
+    sha256: text
+    runtime_abi: text
+    stdlib_id: text
+    producer_digest: text
+    host_prerequisites: text
+    optional_tools_pin: text
+    qualification_ref: text
+    cap_compiler: text
+    cap_interpreter: text
+    cap_loader: text
+    cap_runtime_stdlib: text
+    cap_build_runner: text
+    cap_test_runner: text
+    cap_spm: text
+    cap_scv_local: text
+    cap_check_fmt_lint_doc: text
+    cap_doctor: text
+
+@allow(primitive_api) # reason: Cut A simple-downloads-v1 manifest receipt contract carries executed_count: i64
+pub struct DownloadReceiptV1:
+    archive_sha256: text
+    platform: text
+    abi: text
+    criterion: text
+    environment: text
+    source_revision: text
+    producer_digest: text
+    route: text
+    executed_count: i64
+    result: text
+    evidence_ref: text
+
+pub struct DownloadsManifestV1:
+    schema: text
+    release_tag: text
+    version: text
+    channel: text
+    source_revision: text
+    release_status: text
+    generated_at: text
+    provenance: text
+    rows: [DownloadRowV1]
+    receipts: [DownloadReceiptV1]
+
+pub struct DownloadsIndexEntryV1:
+    platform: text
+    abi: text
+    profile: text
+    variant: text
+    state: text
+    archive_sha256: text
+    asset_name: text
+    asset_url: text
+
+pub struct DownloadsIndexV1:
+    schema: text
+    channel: text
+    release_tag: text
+    version: text
+    source_revision: text
+    generated_at: text
+    manifest_asset: text
+    manifest_url: text
+    manifest_sha256: text
+    entries: [DownloadsIndexEntryV1]
+
+pub struct SdkSelectionQueryV1:
+    product_id: text
+    profile: text
+    platform: text
+    abi: text
+    variant: text
+
+pub fn required_sdk_capabilities_v1() -> [text]:
+    [
+        "cap_compiler",
+        "cap_interpreter",
+        "cap_loader",
+        "cap_runtime_stdlib",
+        "cap_build_runner",
+        "cap_test_runner",
+        "cap_spm",
+        "cap_scv_local",
+        "cap_check_fmt_lint_doc",
+        "cap_doctor"
+    ]
+
+pub fn required_sdk_gates_v1() -> [text]:
+    [
+        "identity_cli",
+        "spm_install",
+        "scv_build_runner",
+        "native_interp_loader",
+        "test_runner_sspec",
+        "artifact_compat"
+    ]
+
+pub fn default_abi_for_platform_v1(platform: text) -> Result<text, text>:
+    val clean = str_to_lower(platform.trim())
+    match clean:
+        case "linux-x86_64" | "linux-aarch64" | "linux-riscv64": Ok("gnu")
+        case "darwin-arm64" | "darwin-x86_64": Ok("macho")
+        case "windows-x86_64" | "windows-aarch64": Ok("gnu")
+        case "windows-x86_64-msvc": Ok("msvc")
+        case "freebsd-x86_64" | "freebsd-aarch64" | "freebsd-riscv64": Ok("elf")
+        case _: Err("Unsupported platform '{platform}' in simple-downloads-v1 contract")
+
+pub fn default_triple_for_platform_v1(platform: text) -> Result<text, text>:
+    val clean = str_to_lower(platform.trim())
+    match clean:
+        case "linux-x86_64": Ok("x86_64-unknown-linux-gnu")
+        case "linux-aarch64": Ok("aarch64-unknown-linux-gnu")
+        case "darwin-arm64": Ok("aarch64-apple-darwin")
+        case "windows-x86_64": Ok("x86_64-pc-windows-gnu")
+        case "windows-x86_64-msvc": Ok("x86_64-pc-windows-msvc")
+        case "darwin-x86_64": Ok("x86_64-apple-darwin")
+        case "windows-aarch64": Ok("aarch64-pc-windows-gnu")
+        case "linux-riscv64": Ok("riscv64gc-unknown-linux-gnu")
+        case "freebsd-x86_64": Ok("x86_64-unknown-freebsd")
+        case "freebsd-aarch64": Ok("aarch64-unknown-freebsd")
+        case "freebsd-riscv64": Ok("riscv64gc-unknown-freebsd")
+        case _: Err("Unsupported platform '{platform}' in simple-downloads-v1 contract")
+
+pub fn default_product_id_for_profile_v1(profile: text) -> Result<text, text>:
+    val clean = str_to_lower(profile.trim())
+    match clean:
+        case "sdk": Ok("simple-sdk")
+        case "bootstrap": Ok("simple-bootstrap")
+        case "optional-tools": Ok("simple-tools")
+        case _: Err("Unsupported profile '{profile}' (expected 'bootstrap', 'sdk', or 'optional-tools')")
+
+fn _dm_empty_row() -> DownloadRowV1:
+    DownloadRowV1(
+        id: "",
+        product_id: "",
+        profile: "",
+        platform: "",
+        triple: "",
+        abi: "",
+        tier: "",
+        variant: "",
+        phase: "",
+        state: "",
+        withdrawn_reason: "",
+        superseded_by: "",
+        asset_name: "",
+        asset_url: "",
+        byte_length: 0,
+        sha256: "",
+        runtime_abi: "",
+        stdlib_id: "",
+        producer_digest: "",
+        host_prerequisites: "",
+        optional_tools_pin: "",
+        qualification_ref: "",
+        cap_compiler: "",
+        cap_interpreter: "",
+        cap_loader: "",
+        cap_runtime_stdlib: "",
+        cap_build_runner: "",
+        cap_test_runner: "",
+        cap_spm: "",
+        cap_scv_local: "",
+        cap_check_fmt_lint_doc: "",
+        cap_doctor: ""
+    )
+
+fn _dm_empty_receipt() -> DownloadReceiptV1:
+    DownloadReceiptV1(
+        archive_sha256: "",
+        platform: "",
+        abi: "",
+        criterion: "",
+        environment: "",
+        source_revision: "",
+        producer_digest: "",
+        route: "",
+        executed_count: 0,
+        result: "",
+        evidence_ref: ""
+    )
+
+fn _dm_empty_index_entry() -> DownloadsIndexEntryV1:
+    DownloadsIndexEntryV1(
+        platform: "",
+        abi: "",
+        profile: "",
+        variant: "",
+        state: "",
+        archive_sha256: "",
+        asset_name: "",
+        asset_url: ""
+    )
+
+fn _dm_find_colon(line: text) -> i64:
+    val parts = line.split(":")
+    if parts.len() <= 1:
+        return -1
+    parts[0].byte_len()
+
+fn _dm_unquote(raw: text) -> text:
+    val clean = raw.trim()
+    if clean.byte_len() >= 2 and clean.starts_with("\"") and clean.ends_with("\""):
+        return clean.substring(1, clean.byte_len() - 1)
+    clean
+
+fn _dm_parse_kv(line: text) -> Result<(text, text), text>:
+    val idx = _dm_find_colon(line)
+    if idx <= 0:
+        return Err("Malformed key-value line in downloads SDN: '{line}'")
+    val key = line.substring(0, idx).trim()
+    val value = _dm_unquote(line.substring(idx + 1))
+    if key == "":
+        return Err("Empty key in downloads SDN line: '{line}'")
+    Ok((key, value))
+
+fn _dm_parse_nonneg_int(raw: text, field_name: text) -> Result<i64, text>:
+    val clean = raw.trim()
+    if clean == "":
+        return Err("Missing integer value for '{field_name}'")
+    var acc: i64 = 0
+    for i in 0..clean.byte_len():
+        val b = clean.byte_at(i) as i64
+        if b < 48 or b > 57:
+            return Err("Invalid integer '{raw}' for '{field_name}'")
+        acc = acc * 10 + (b - 48)
+    Ok(acc)
+
+fn _dm_apply_row_field(row: DownloadRowV1, key: text, value: text) -> Result<DownloadRowV1, text>:
+    var out = row
+    match key:
+        case "id": out.id = value
+        case "product_id": out.product_id = value
+        case "profile": out.profile = value
+        case "platform": out.platform = value
+        case "triple": out.triple = value
+        case "abi": out.abi = value
+        case "tier": out.tier = value
+        case "variant": out.variant = value
+        case "phase": out.phase = value
+        case "state": out.state = value
+        case "withdrawn_reason": out.withdrawn_reason = value
+        case "superseded_by": out.superseded_by = value
+        case "asset_name": out.asset_name = value
+        case "asset_url": out.asset_url = value
+        case "byte_length":
+            out.byte_length = _dm_parse_nonneg_int(value, "byte_length")?
+        case "sha256": out.sha256 = value
+        case "runtime_abi": out.runtime_abi = value
+        case "stdlib_id": out.stdlib_id = value
+        case "producer_digest": out.producer_digest = value
+        case "host_prerequisites": out.host_prerequisites = value
+        case "optional_tools_pin": out.optional_tools_pin = value
+        case "qualification_ref": out.qualification_ref = value
+        case "cap_compiler": out.cap_compiler = value
+        case "cap_interpreter": out.cap_interpreter = value
+        case "cap_loader": out.cap_loader = value
+        case "cap_runtime_stdlib": out.cap_runtime_stdlib = value
+        case "cap_build_runner": out.cap_build_runner = value
+        case "cap_test_runner": out.cap_test_runner = value
+        case "cap_spm": out.cap_spm = value
+        case "cap_scv_local": out.cap_scv_local = value
+        case "cap_check_fmt_lint_doc": out.cap_check_fmt_lint_doc = value
+        case "cap_doctor": out.cap_doctor = value
+        case _:
+            return Err("Unknown row field '{key}' in simple-downloads-v1 manifest")
+    Ok(out)
+
+fn _dm_apply_receipt_field(rec: DownloadReceiptV1, key: text, value: text) -> Result<DownloadReceiptV1, text>:
+    var out = rec
+    match key:
+        case "archive_sha256": out.archive_sha256 = value
+        case "platform": out.platform = value
+        case "abi": out.abi = value
+        case "criterion": out.criterion = value
+        case "environment": out.environment = value
+        case "source_revision": out.source_revision = value
+        case "producer_digest": out.producer_digest = value
+        case "route": out.route = value
+        case "executed_count":
+            out.executed_count = _dm_parse_nonneg_int(value, "executed_count")?
+        case "result": out.result = value
+        case "evidence_ref": out.evidence_ref = value
+        case _:
+            return Err("Unknown receipt field '{key}' in simple-downloads-v1 manifest")
+    Ok(out)
+
+fn _dm_apply_index_entry_field(entry: DownloadsIndexEntryV1, key: text, value: text) -> Result<DownloadsIndexEntryV1, text>:
+    var out = entry
+    match key:
+        case "platform": out.platform = value
+        case "abi": out.abi = value
+        case "profile": out.profile = value
+        case "variant": out.variant = value
+        case "state": out.state = value
+        case "archive_sha256": out.archive_sha256 = value
+        case "asset_name": out.asset_name = value
+        case "asset_url": out.asset_url = value
+        case _:
+            return Err("Unknown entry field '{key}' in simple-downloads-index-v1 index")
+    Ok(out)
+
+pub fn parse_downloads_manifest_v1(content: text) -> Result<DownloadsManifestV1, text>:
+    if content.trim() == "":
+        return Err("Empty simple-downloads-v1 manifest")
+    var schema = ""
+    var release_tag = ""
+    var version = ""
+    var channel = ""
+    var source_revision = ""
+    var release_status = ""
+    var generated_at = ""
+    var provenance = ""
+    var rows: [DownloadRowV1] = []
+    var receipts: [DownloadReceiptV1] = []
+    var section = ""
+    var has_row = false
+    var cur_row = _dm_empty_row()
+    var has_rec = false
+    var cur_rec = _dm_empty_receipt()
+
+    val lines = content.replace("\r\n", "\n").split("\n")
+    for raw_line in lines:
+        val trimmed = raw_line.trim()
+        if trimmed == "" or trimmed.starts_with("#"):
+            continue
+        val indented = raw_line.starts_with(" ") or raw_line.starts_with("\t")
+        if not indented:
+            if has_row:
+                rows.push(cur_row)
+                has_row = false
+                cur_row = _dm_empty_row()
+            if has_rec:
+                receipts.push(cur_rec)
+                has_rec = false
+                cur_rec = _dm_empty_receipt()
+            if trimmed == "rows:":
+                section = "rows"
+                continue
+            if trimmed == "receipts:":
+                section = "receipts"
+                continue
+            section = ""
+            val kv = _dm_parse_kv(trimmed)?
+            match kv.0:
+                case "schema": schema = kv.1
+                case "release_tag": release_tag = kv.1
+                case "version": version = kv.1
+                case "channel": channel = kv.1
+                case "source_revision": source_revision = kv.1
+                case "release_status": release_status = kv.1
+                case "generated_at": generated_at = kv.1
+                case "provenance": provenance = kv.1
+                case _:
+                    return Err("Unknown top-level field '{kv.0}' in simple-downloads-v1 manifest")
+            continue
+
+        if section == "rows":
+            if trimmed.starts_with("- "):
+                if has_row:
+                    rows.push(cur_row)
+                cur_row = _dm_empty_row()
+                has_row = true
+                val kv = _dm_parse_kv(trimmed.substring(2).trim())?
+                cur_row = _dm_apply_row_field(cur_row, kv.0, kv.1)?
+            else:
+                if not has_row:
+                    return Err("Unexpected row attribute before '- ' item: '{trimmed}'")
+                val kv = _dm_parse_kv(trimmed)?
+                cur_row = _dm_apply_row_field(cur_row, kv.0, kv.1)?
+        elif section == "receipts":
+            if trimmed.starts_with("- "):
+                if has_rec:
+                    receipts.push(cur_rec)
+                cur_rec = _dm_empty_receipt()
+                has_rec = true
+                val kv = _dm_parse_kv(trimmed.substring(2).trim())?
+                cur_rec = _dm_apply_receipt_field(cur_rec, kv.0, kv.1)?
+            else:
+                if not has_rec:
+                    return Err("Unexpected receipt attribute before '- ' item: '{trimmed}'")
+                val kv = _dm_parse_kv(trimmed)?
+                cur_rec = _dm_apply_receipt_field(cur_rec, kv.0, kv.1)?
+        else:
+            return Err("Unexpected indented line outside rows/receipts section: '{trimmed}'")
+
+    if has_row:
+        rows.push(cur_row)
+    if has_rec:
+        receipts.push(cur_rec)
+
+    if schema != DOWNLOADS_MANIFEST_SCHEMA_V1:
+        return Err("Unsupported downloads manifest schema '{schema}' (expected '{DOWNLOADS_MANIFEST_SCHEMA_V1}')")
+    if release_tag == "" or version == "" or channel == "" or source_revision == "":
+        return Err("Missing required manifest header fields (release_tag, version, channel, source_revision)")
+
+    Ok(DownloadsManifestV1(
+        schema: schema,
+        release_tag: release_tag,
+        version: version,
+        channel: channel,
+        source_revision: source_revision,
+        release_status: release_status,
+        generated_at: generated_at,
+        provenance: provenance,
+        rows: rows,
+        receipts: receipts
+    ))
+
+pub fn parse_downloads_index_v1(content: text) -> Result<DownloadsIndexV1, text>:
+    if content.trim() == "":
+        return Err("Empty simple-downloads-index-v1 index")
+    var schema = ""
+    var channel = ""
+    var release_tag = ""
+    var version = ""
+    var source_revision = ""
+    var generated_at = ""
+    var manifest_asset = ""
+    var manifest_url = ""
+    var manifest_sha256 = ""
+    var entries: [DownloadsIndexEntryV1] = []
+    var in_entries = false
+    var has_entry = false
+    var cur_entry = _dm_empty_index_entry()
+
+    val lines = content.replace("\r\n", "\n").split("\n")
+    for raw_line in lines:
+        val trimmed = raw_line.trim()
+        if trimmed == "" or trimmed.starts_with("#"):
+            continue
+        val indented = raw_line.starts_with(" ") or raw_line.starts_with("\t")
+        if not indented:
+            if has_entry:
+                entries.push(cur_entry)
+                has_entry = false
+                cur_entry = _dm_empty_index_entry()
+            if trimmed == "entries:":
+                in_entries = true
+                continue
+            in_entries = false
+            val kv = _dm_parse_kv(trimmed)?
+            match kv.0:
+                case "schema": schema = kv.1
+                case "channel": channel = kv.1
+                case "release_tag": release_tag = kv.1
+                case "version": version = kv.1
+                case "source_revision": source_revision = kv.1
+                case "generated_at": generated_at = kv.1
+                case "manifest_asset": manifest_asset = kv.1
+                case "manifest_url": manifest_url = kv.1
+                case "manifest_sha256": manifest_sha256 = kv.1
+                case _:
+                    return Err("Unknown top-level field '{kv.0}' in simple-downloads-index-v1 index")
+            continue
+
+        if not in_entries:
+            return Err("Unexpected indented line outside entries section: '{trimmed}'")
+        if trimmed.starts_with("- "):
+            if has_entry:
+                entries.push(cur_entry)
+            cur_entry = _dm_empty_index_entry()
+            has_entry = true
+            val kv = _dm_parse_kv(trimmed.substring(2).trim())?
+            cur_entry = _dm_apply_index_entry_field(cur_entry, kv.0, kv.1)?
+        else:
+            if not has_entry:
+                return Err("Unexpected entry attribute before '- ' item: '{trimmed}'")
+            val kv = _dm_parse_kv(trimmed)?
+            cur_entry = _dm_apply_index_entry_field(cur_entry, kv.0, kv.1)?
+
+    if has_entry:
+        entries.push(cur_entry)
+
+    if schema != DOWNLOADS_INDEX_SCHEMA_V1:
+        return Err("Unsupported downloads index schema '{schema}' (expected '{DOWNLOADS_INDEX_SCHEMA_V1}')")
+    if channel == "" or release_tag == "" or version == "" or source_revision == "" or manifest_sha256 == "":
+        return Err("Missing required downloads index header fields (channel, release_tag, version, source_revision, manifest_sha256)")
+
+    Ok(DownloadsIndexV1(
+        schema: schema,
+        channel: channel,
+        release_tag: release_tag,
+        version: version,
+        source_revision: source_revision,
+        generated_at: generated_at,
+        manifest_asset: manifest_asset,
+        manifest_url: manifest_url,
+        manifest_sha256: manifest_sha256,
+        entries: entries
+    ))
+
+fn _dm_is_absent_val(v: text) -> bool:
+    val lower = str_to_lower(v.trim())
+    lower == "" or lower == "none" or lower == "missing"
+
+fn _dm_is_valid_asset_name(name: text) -> bool:
+    val clean = name.trim()
+    if _dm_is_absent_val(clean) or clean == "." or clean == "..":
+        return false
+    if clean.contains("/") or clean.contains("\\") or clean.contains(".."):
+        return false
+    for i in 0..clean.byte_len():
+        val b = clean.byte_at(i) as i64
+        if b < 33 or b == 127:
+            return false
+    true
+
+fn _dm_is_valid_asset_url(url: text) -> bool:
+    val clean = url.trim()
+    if _dm_is_absent_val(clean):
+        return false
+    if not clean.starts_with("https://") or clean.byte_len() <= 8:
+        return false
+    for i in 0..clean.byte_len():
+        val b = clean.byte_at(i) as i64
+        if b < 33 or b == 127:
+            return false
+    true
+
+fn _dm_row_capability_value(row: DownloadRowV1, cap_name: text) -> text:
+    match cap_name:
+        case "cap_compiler": row.cap_compiler
+        case "cap_interpreter": row.cap_interpreter
+        case "cap_loader": row.cap_loader
+        case "cap_runtime_stdlib": row.cap_runtime_stdlib
+        case "cap_build_runner": row.cap_build_runner
+        case "cap_test_runner": row.cap_test_runner
+        case "cap_spm": row.cap_spm
+        case "cap_scv_local": row.cap_scv_local
+        case "cap_check_fmt_lint_doc": row.cap_check_fmt_lint_doc
+        case "cap_doctor": row.cap_doctor
+        case _: ""
+
+fn _dm_validate_sdk_capabilities(row: DownloadRowV1) -> Result<(), text>:
+    val phase_lower = str_to_lower(row.phase.trim())
+    if phase_lower == "" or phase_lower == "none" or phase_lower == "missing" or phase_lower == "seed":
+        return Err("Qualified SDK row '{row.id}' has invalid phase '{row.phase}'")
+    if _dm_is_absent_val(row.runtime_abi):
+        return Err("Qualified SDK row '{row.id}' has missing runtime_abi")
+    if _dm_is_absent_val(row.stdlib_id):
+        return Err("Qualified SDK row '{row.id}' has missing stdlib_id")
+    for cap_name in required_sdk_capabilities_v1():
+        val cap_val = _dm_row_capability_value(row, cap_name)
+        if _dm_is_absent_val(cap_val):
+            return Err("Qualified SDK row '{row.id}' is missing required capability '{cap_name}' (got '{cap_val}')")
+    Ok(())
+
+fn _dm_validate_sdk_receipts(manifest: DownloadsManifestV1, row: DownloadRowV1) -> Result<(), text>:
+    if _dm_is_absent_val(manifest.source_revision):
+        return Err("Manifest '{manifest.release_tag}' is missing source_revision")
+    val row_sha = str_to_lower(row.sha256.trim())
+    val row_plat = str_to_lower(row.platform.trim())
+    val row_abi = str_to_lower(row.abi.trim())
+
+    for criterion in required_sdk_gates_v1():
+        var found_pass = false
+        for rec in manifest.receipts:
+            val rec_sha = str_to_lower(rec.archive_sha256.trim())
+            val rec_plat = str_to_lower(rec.platform.trim())
+            val rec_abi = str_to_lower(rec.abi.trim())
+            if rec_sha != row_sha or rec_plat != row_plat or rec_abi != row_abi:
+                continue
+            if rec.criterion.trim() != criterion:
+                continue
+            if str_to_lower(rec.result.trim()) != "pass":
+                return Err("Receipt '{criterion}' for row '{row.id}' did not pass (result: '{rec.result}')")
+            if rec.executed_count < 1:
+                return Err("Receipt '{criterion}' for row '{row.id}' has executed_count={rec.executed_count} (expected >= 1)")
+            if rec.source_revision.trim() != manifest.source_revision.trim():
+                return Err("Receipt '{criterion}' for row '{row.id}' has source_revision '{rec.source_revision}' (expected '{manifest.source_revision}')")
+            val route_lower = str_to_lower(rec.route.trim())
+            if _dm_is_absent_val(rec.route) or route_lower.contains("seed"):
+                return Err("Receipt '{criterion}' for row '{row.id}' uses disallowed route '{rec.route}'")
+            if _dm_is_absent_val(rec.evidence_ref):
+                return Err("Receipt '{criterion}' for row '{row.id}' is missing evidence_ref")
+            if not _dm_is_absent_val(row.producer_digest) and not _dm_is_absent_val(rec.producer_digest):
+                if str_to_lower(rec.producer_digest.trim()) != str_to_lower(row.producer_digest.trim()):
+                    return Err("Receipt '{criterion}' for row '{row.id}' has mismatched producer_digest")
+            found_pass = true
+        if not found_pass:
+            return Err("Qualified SDK row '{row.id}' is missing passing clean-install receipt '{criterion}' bound to ({row_sha}, {row_plat}, {row_abi})")
+    Ok(())
+
+pub fn select_qualified_download_row_v1(manifest: DownloadsManifestV1, query: SdkSelectionQueryV1) -> Result<DownloadRowV1, text>:
+    if manifest.schema != DOWNLOADS_MANIFEST_SCHEMA_V1:
+        return Err("Unsupported downloads manifest schema '{manifest.schema}'")
+    val q_product = query.product_id.trim()
+    val q_profile = str_to_lower(query.profile.trim())
+    val q_platform = str_to_lower(query.platform.trim())
+    val q_abi = str_to_lower(query.abi.trim())
+    val q_variant = str_to_lower(query.variant.trim())
+    if q_product == "" or q_profile == "" or q_platform == "" or q_abi == "" or q_variant == "":
+        return Err("Incomplete selection query: product_id, profile, platform, abi, and variant must all be non-empty")
+
+    var matches: [DownloadRowV1] = []
+    for row in manifest.rows:
+        if row.product_id.trim() == q_product and
+                str_to_lower(row.profile.trim()) == q_profile and
+                str_to_lower(row.platform.trim()) == q_platform and
+                str_to_lower(row.abi.trim()) == q_abi and
+                str_to_lower(row.variant.trim()) == q_variant:
+            matches.push(row)
+
+    if matches.len() == 0:
+        return Err("No manifest row matches exact selector ({q_product}, {q_profile}, {q_platform}, {q_abi}, {q_variant}); silent fallback to another profile, ABI, or variant is disabled")
+    if matches.len() > 1:
+        return Err("Ambiguous manifest: {matches.len()} rows match ({q_product}, {q_profile}, {q_platform}, {q_abi}, {q_variant})")
+
+    val row = matches[0]
+    val state_lower = str_to_lower(row.state.trim())
+    if state_lower == "withdrawn":
+        val reason = if row.withdrawn_reason.trim() != "" and row.withdrawn_reason.trim() != "none":
+            row.withdrawn_reason.trim()
+        else:
+            "unspecified"
+        return Err("Selected row '{row.id}' is withdrawn (reason: {reason})")
+    if state_lower != "qualified":
+        return Err("Selected row '{row.id}' is not qualified (state: '{row.state}')")
+
+    val sha_clean = str_to_lower(row.sha256.trim())
+    if not sha256_lower_hex_valid(sha_clean):
+        return Err("Selected row '{row.id}' has invalid sha256 '{row.sha256}'")
+    if row.byte_length <= 0:
+        return Err("Selected row '{row.id}' has invalid byte_length {row.byte_length}")
+    if not _dm_is_valid_asset_name(row.asset_name):
+        return Err("Selected row '{row.id}' has invalid asset_name '{row.asset_name}'")
+    if not _dm_is_valid_asset_url(row.asset_url):
+        return Err("Selected row '{row.id}' has invalid asset_url '{row.asset_url}'")
+
+    if q_profile == "sdk":
+        _dm_validate_sdk_capabilities(row)?
+        _dm_validate_sdk_receipts(manifest, row)?
+
+    Ok(row)
+
+pub fn verify_downloads_index_entry_v1(
+    index: DownloadsIndexV1,
+    channel: text,
+    platform: text,
+    abi: text,
+    variant: text,
+    manifest_text: text
+) -> Result<DownloadsIndexEntryV1, text>:
+    if index.schema != DOWNLOADS_INDEX_SCHEMA_V1:
+        return Err("Unsupported downloads index schema '{index.schema}'")
+    val q_channel = str_to_lower(channel.trim())
+    val idx_channel = str_to_lower(index.channel.trim())
+    if q_channel != "" and idx_channel != q_channel:
+        return Err("Channel index mismatch: expected channel '{q_channel}', index points to '{idx_channel}'")
+
+    val exp_manifest_sha = str_to_lower(index.manifest_sha256.trim())
+    if not sha256_lower_hex_valid(exp_manifest_sha):
+        return Err("Downloads index has invalid manifest_sha256 '{index.manifest_sha256}'")
+    val act_manifest_sha = str_to_lower(sha256_text(manifest_text).trim())
+    if act_manifest_sha != exp_manifest_sha:
+        return Err("Stale or corrupted downloads index: manifest_sha256 expected {exp_manifest_sha}, got {act_manifest_sha}")
+
+    val manifest = parse_downloads_manifest_v1(manifest_text)?
+    if manifest.release_tag != index.release_tag or
+            manifest.version != index.version or
+            manifest.source_revision != index.source_revision or
+            str_to_lower(manifest.channel.trim()) != idx_channel:
+        return Err("Downloads index header ({index.release_tag}, {index.version}, {index.source_revision}, {idx_channel}) does not match manifest header ({manifest.release_tag}, {manifest.version}, {manifest.source_revision}, {manifest.channel})")
+
+    val q_platform = str_to_lower(platform.trim())
+    val q_abi = str_to_lower(abi.trim())
+    val q_variant = str_to_lower(variant.trim())
+    if q_platform == "" or q_abi == "" or q_variant == "":
+        return Err("Platform, abi, and variant are required to verify downloads index entry")
+
+    var matched_entries: [DownloadsIndexEntryV1] = []
+    for entry in index.entries:
+        if str_to_lower(entry.profile.trim()) == "sdk" and
+                str_to_lower(entry.platform.trim()) == q_platform and
+                str_to_lower(entry.abi.trim()) == q_abi and
+                str_to_lower(entry.variant.trim()) == q_variant:
+            matched_entries.push(entry)
+    if matched_entries.len() == 0:
+        return Err("Downloads index has no sdk entry for ({q_platform}, {q_abi}, {q_variant})")
+    if matched_entries.len() > 1:
+        return Err("Downloads index has duplicate sdk entries for ({q_platform}, {q_abi}, {q_variant})")
+
+    val entry = matched_entries[0]
+    if str_to_lower(entry.state.trim()) != "qualified":
+        return Err("Downloads index entry for ({q_platform}, {q_abi}, {q_variant}) is not qualified (state: '{entry.state}')")
+
+    val row = select_qualified_download_row_v1(manifest, SdkSelectionQueryV1(
+        product_id: "simple-sdk",
+        profile: "sdk",
+        platform: q_platform,
+        abi: q_abi,
+        variant: q_variant
+    ))?
+
+    if str_to_lower(entry.archive_sha256.trim()) != str_to_lower(row.sha256.trim()):
+        return Err("Stale downloads index entry: archive_sha256 '{entry.archive_sha256}' != manifest row sha256 '{row.sha256}'")
+    if entry.asset_name.trim() != row.asset_name.trim() or entry.asset_url.trim() != row.asset_url.trim():
+        return Err("Stale downloads index entry: asset '{entry.asset_name}' does not match manifest row '{row.asset_name}'")
+
+    Ok(entry)

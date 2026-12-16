@@ -44,6 +44,9 @@ qualified external TLS/authentication boundary or a qualified native TLS owner;
 this implementation does not qualify either boundary and rejects nonloopback
 listeners even if the caller claims a TLS proxy exists. Bearer authentication
 does not protect the plaintext loopback socket from a privileged local observer.
+The honest product statement until native TLS exists is: a loopback development
+gateway, or one placed behind a TLS-terminating proxy. The draft service
+answers an authenticated `POST /scv/draft/v1/health` for liveness probes.
 
 The endpoint is `POST /scv/v1`, with `Content-Type: application/sdn` and one
 `Authorization: Bearer ...` header. Every request eligible for native dispatch,

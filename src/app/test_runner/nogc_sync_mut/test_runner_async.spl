@@ -34,6 +34,7 @@ use std.common.task_runner.fiber_scheduler.{
 
 use std.io_runtime.{thread_sleep, getpid}
 use app.test_runner.nogc_sync_mut.worker_memory.{sample_worker_memory, worker_memory_can_spawn, worker_memory_supported, WORKER_MEMORY_SAMPLE_INTERVAL_US}
+use app.test_runner_new.collector_directive.{CollectorReportScope, CollectorDirectiveMode, collector_spec_mode_from_file, collector_env_acquire, collector_env_restore_only, collector_output_cleanup}
 
 # ============================================================================
 # Async Test Execution State
@@ -50,6 +51,8 @@ struct AsyncTestRun:
     evidence_file: text = ""
     dedicated_retry: bool = false
     attempt: i64 = 1
+    collector_output: text = ""
+    collector_error: text = ""
 
 fn _test_exit_is_crash_v1(exit_code: i64, result: TestFileResult) -> bool:
     """Detect process crash exits (signal >= 128, negative non-timeout exit, or
@@ -208,6 +211,8 @@ pub fn spawn_async_test(file_path: text, options: TestOptions, inventory_index: 
         child_args.push("--test-result-file={evidence_file}")
 
     var pid: i64 = -1
+    var collector_output = ""
+    var collector_error = ""
     if not evidence_prepared:
         file_write(stderr_file, "cannot prepare unique structured child evidence")
         # This run never acquired that receipt path; collection must not clean it.
@@ -221,9 +226,34 @@ pub fn spawn_async_test(file_path: text, options: TestOptions, inventory_index: 
         # would make the scrubbing fallback spawn strip the child's mode pins.
         # Bug: doc/08_tracking/bug/run_lane_spec_verdict_gaps_2026-12-13.md (gap 3)
         val mark_child = child_args.len() > 0 and child_args[0] == "run"
-        pid = spawn_tracked_test_process(binary, child_args, stdout_file, stderr_file, timeout_ms, mark_child)
-        if pid == -1 and sosix_test_owned_capture():
-            file_write(stderr_file, "Windows owned redirected child admission failed")
+        val collector_scope = if options.coverage:
+            CollectorReportScope.CoverageReport
+        else:
+            CollectorReportScope.NormalRun
+        val collector_mode = collector_spec_mode_from_file(file_path, collector_scope)
+        match collector_mode:
+            case CollectorDirectiveMode.CollectorOnly:
+                val candidate_output = stdout_file + ".coverage.sdn"
+                match collector_env_acquire(candidate_output):
+                    case Ok(snapshot):
+                        collector_output = candidate_output
+                        pid = spawn_tracked_test_process(binary, child_args, stdout_file, stderr_file, timeout_ms, mark_child)
+                        match collector_env_restore_only(snapshot):
+                            case Ok(_): pass
+                            case Err(restore_err):
+                                collector_error = restore_err
+                        if pid <= 0:
+                            val _ = collector_output_cleanup(collector_output)
+                            collector_output = ""
+                            if pid == -1 and sosix_test_owned_capture():
+                                file_write(stderr_file, "Windows owned redirected child admission failed")
+                    case Err(acquire_err):
+                        file_write(stderr_file, acquire_err)
+                        collector_error = acquire_err
+            case CollectorDirectiveMode.Standard:
+                pid = spawn_tracked_test_process(binary, child_args, stdout_file, stderr_file, timeout_ms, mark_child)
+                if pid == -1 and sosix_test_owned_capture():
+                    file_write(stderr_file, "Windows owned redirected child admission failed")
 
     val start_time = time_now_unix_micros()
 
@@ -235,7 +265,9 @@ pub fn spawn_async_test(file_path: text, options: TestOptions, inventory_index: 
         stderr_file: stderr_file,
         timeout_ms: timeout_ms,
         inventory_index: inventory_index,
-        evidence_file: evidence_file
+        evidence_file: evidence_file,
+        collector_output: collector_output,
+        collector_error: collector_error
     )
 
 # ============================================================================
@@ -254,6 +286,17 @@ pub fn collect_async_result(run: AsyncTestRun, observed_exit_code: i64, deadline
             case Err(reason): pass
     elif run.pid > 0:
         child_reaped = not process_is_running(run.pid)
+    if run.collector_error != "":
+        result.error = if result.error == "": run.collector_error else: result.error + "\n" + run.collector_error
+        if result.failed == 0:
+            result.failed = 1
+    if child_reaped and run.collector_output != "":
+        match collector_output_cleanup(run.collector_output):
+            case Ok(_): pass
+            case Err(cleanup_err):
+                result.error = if result.error == "": cleanup_err else: result.error + "\n" + cleanup_err
+                if result.failed == 0:
+                    result.failed = 1
     # Preserve evidence while cleanup is unresolved. The structured parser owns
     # valid trace-sidecar cleanup and retains malformed trace diagnostics.
     if child_reaped and not defer_cleanup:

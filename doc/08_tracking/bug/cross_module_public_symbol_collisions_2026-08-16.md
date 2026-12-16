@@ -386,3 +386,16 @@ lane. Overall record stays **OPEN (P3)**: `shell` (3 defs,
 `(text)->ProcessResult` vs `(text)->Tuple([text, text, i64])`, quoted
 verbatim from this run) and the other 19 differing-signature public rows
 listed above remain live.
+
+## 2026-12-16 (plan2 xmod-collisions) — residual `shell`/`bytes_to_text` sources renamed; left OPEN
+
+Source census at tip (`fn shell|bytes_to_text|text_to_bytes|file_read_bytes`):
+`file_read_bytes` has one def (`rt_path_prims.spl`); `text_to_bytes` defs all
+return `[u8]` (`common/text_bytes.spl` + `common/base_encoding.spl` facade, kept:
+widely imported); `shell` std owners `io_runtime.spl`/`io/process_ops.spl` both
+return `ProcessResult`.
+Changed: app tuple `shell` -> `file_shell_tuple` (`src/app/io/file_shell.spl`,
+spec updated); unused duplicate `bytes_to_text`/`char_from_byte` deleted from
+`archive/zip_writer.spl`. Pins: `test/01_unit/app/build/xmod_shell_bytes_collision_{reproducer,prevention}_spec.spl`.
+Remains: same-signature mirrors (`text_to_bytes`, `bytes_to_text` in base_encoding/os kernel,
+two std `shell`), the other ~19 rows, and the stage3 warning census (not runnable here).

@@ -1,0 +1,370 @@
+#!/bin/sh
+# Hermetic unit suite for Wave 6 Lane U (Batch 2) gate-oracle and em-dash
+# verdict hardening. Exercises clean PASS (rc=0), sabotage FAIL (rc=1), and
+# missing/unreadable/empty input ERROR (rc=2) across all 12 hardened scripts
+# using controlled temporary shims and fixtures (no host simple.exe required).
+set -eu
+
+REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/gate-oracle-wave2.XXXXXX")
+trap 'rm -rf "$WORK"' EXIT HUP INT TERM
+
+PASSED=0
+FAILED=0
+
+assert_case() {
+    label=$1
+    want_rc=$2
+    want_pat=$3
+    shift 3
+
+    out="$WORK/case_${PASSED}_${FAILED}.out"
+    got_rc=0
+    "$@" >"$out" 2>&1 || got_rc=$?
+    if [ "$got_rc" -ne "$want_rc" ]; then
+        echo "CASE FAIL [$label]: expected rc=$want_rc, got rc=$got_rc" >&2
+        cat "$out" >&2
+        FAILED=$((FAILED + 1))
+        return 1
+    fi
+    last_line=$(tail -n 1 "$out")
+    case "$last_line" in
+        *"$want_pat"*)
+            PASSED=$((PASSED + 1))
+            return 0
+            ;;
+        *)
+            echo "CASE FAIL [$label]: last line '$last_line' missing '$want_pat'" >&2
+            cat "$out" >&2
+            FAILED=$((FAILED + 1))
+            return 1
+            ;;
+    esac
+}
+
+# ---------------------------------------------------------------------------
+# 1. check-bootstrap-stage2-resume-frontend.shs
+# ---------------------------------------------------------------------------
+G1="$REPO_ROOT/scripts/check/check-bootstrap-stage2-resume-frontend.shs"
+mkdir -p "$WORK/g1/bad/scripts/bootstrap" "$WORK/g1/bad/scripts/check/lib/bootstrap-stage3" "$WORK/g1/empty"
+sed 's/ambient frontend budget conflicts/stripped_guard/' \
+    "$REPO_ROOT/scripts/bootstrap/resume-stage2-from-cache.sh" > "$WORK/g1/bad/scripts/bootstrap/resume-stage2-from-cache.sh"
+cp "$REPO_ROOT/scripts/check/lib/bootstrap-stage3/authority.shs" "$WORK/g1/bad/scripts/check/lib/bootstrap-stage3/"
+cp "$REPO_ROOT/scripts/check/lib/bootstrap-stage3/command-snapshot.shs" "$WORK/g1/bad/scripts/check/lib/bootstrap-stage3/"
+
+assert_case "g1-pass" 0 "PASS — 26 Stage 2 resume frontend policy case(s) checked, 0 failures" \
+    sh "$G1" --root "$REPO_ROOT"
+assert_case "g1-fail-missing-guard" 1 "FAIL — " \
+    sh "$G1" --root "$WORK/g1/bad"
+assert_case "g1-error-missing-owner" 2 "ERROR — nothing was checked" \
+    sh "$G1" --root "$WORK/g1/empty"
+
+# ---------------------------------------------------------------------------
+# 2. test-bootstrap-module-collection-cancel.shs
+# 3. test-bootstrap-module-collection-partial-cancel.shs
+# ---------------------------------------------------------------------------
+G2="$REPO_ROOT/scripts/check/test-bootstrap-module-collection-cancel.shs"
+G3="$REPO_ROOT/scripts/check/test-bootstrap-module-collection-partial-cancel.shs"
+mkdir -p "$WORK/g2/bad/scripts/bootstrap" "$WORK/g2/empty"
+cat > "$WORK/g2/bad/scripts/bootstrap/bootstrap-module-collection.shs" <<'SH'
+run_module_compile_inventory() { return 0; }
+SH
+
+assert_case "g2-pass" 0 "PASS — 3 module-collection cancel case(s) checked, 0 failures" \
+    sh "$G2" "$WORK/g2/pass_out"
+assert_case "g2-fail-sabotage" 1 "FAIL — " \
+    env ROOT_DIR="$WORK/g2/bad" sh "$G2" "$WORK/g2/bad_out"
+assert_case "g2-error-bad-arg" 2 "ERROR — nothing was checked" \
+    sh "$G2"
+assert_case "g2-error-missing-lib" 2 "ERROR — nothing was checked" \
+    env ROOT_DIR="$WORK/g2/empty" sh "$G2" "$WORK/g2/nolib_out"
+
+assert_case "g3-pass" 0 "PASS — 2 module-collection partial-cancel case(s) checked, 0 failures" \
+    sh "$G3" "$WORK/g2/p_pass_out"
+assert_case "g3-fail-sabotage" 1 "FAIL — " \
+    env ROOT_DIR="$WORK/g2/bad" sh "$G3" "$WORK/g2/p_bad_out"
+assert_case "g3-error-bad-arg" 2 "ERROR — nothing was checked" \
+    sh "$G3"
+assert_case "g3-error-missing-lib" 2 "ERROR — nothing was checked" \
+    env ROOT_DIR="$WORK/g2/empty" sh "$G3" "$WORK/g2/p_nolib_out"
+
+# ---------------------------------------------------------------------------
+# 4. check-bootstrap-slim-verification-cli.shs
+# ---------------------------------------------------------------------------
+G4="$REPO_ROOT/scripts/check/check-bootstrap-slim-verification-cli.shs"
+mkdir -p "$WORK/g4/bad/scripts/bootstrap" "$WORK/g4/bad/src/app/cli" "$WORK/g4/bad/.github/workflows" "$WORK/g4/empty"
+cp "$REPO_ROOT/scripts/bootstrap/bootstrap-phase-verification.shs" "$WORK/g4/bad/scripts/bootstrap/"
+cp "$REPO_ROOT/.github/workflows/simpleos-build.yml" "$WORK/g4/bad/.github/workflows/"
+{
+    printf 'use app.cli.main_and_help\n'
+    cat "$REPO_ROOT/src/app/cli/bootstrap_verify_main.spl"
+} > "$WORK/g4/bad/src/app/cli/bootstrap_verify_main.spl"
+
+assert_case "g4-pass" 0 "PASS — " \
+    sh "$G4" --root "$REPO_ROOT"
+assert_case "g4-fail-sabotage" 1 "FAIL — " \
+    sh "$G4" --root "$WORK/g4/bad"
+assert_case "g4-error-missing" 2 "ERROR — nothing was checked" \
+    sh "$G4" --root "$WORK/g4/empty"
+
+# ---------------------------------------------------------------------------
+# 5. check-cross-target-link.shs
+# ---------------------------------------------------------------------------
+G5="$REPO_ROOT/scripts/check/check-cross-target-link.shs"
+mkdir -p "$WORK/g5"
+cat > "$WORK/g5/good" <<'SH'
+#!/bin/sh
+out=""
+while [ "$#" -gt 0 ]; do [ "$1" = --output ] && out=$2; shift; done
+echo MZ > "$out.exe"
+SH
+cat > "$WORK/g5/bug" <<'SH'
+#!/bin/sh
+echo "host C runtime/entry compilation unsupported" >&2
+exit 1
+SH
+cat > "$WORK/g5/cc_ok" <<'SH'
+#!/bin/sh
+out=""
+while [ "$#" -gt 0 ]; do [ "$1" = -o ] && out=$2; shift; done
+echo MZ > "$out"
+SH
+cat > "$WORK/g5/llc_ok" <<'SH'
+#!/bin/sh
+exit 0
+SH
+chmod +x "$WORK/g5/good" "$WORK/g5/bug" "$WORK/g5/cc_ok" "$WORK/g5/llc_ok"
+
+assert_case "g5-pass" 0 "PASS — 1 cross target(s) linked an executable" \
+    env CROSS_LINK_CC="$WORK/g5/cc_ok" LLC="$WORK/g5/llc_ok" sh "$G5" --bin "$WORK/g5/good" --target i686-w64-mingw32
+assert_case "g5-fail-bug" 1 "FAIL — 1 target(s) checked, failed: i686-w64-mingw32:unsupported-host-runtime" \
+    env CROSS_LINK_CC="$WORK/g5/cc_ok" LLC="$WORK/g5/llc_ok" sh "$G5" --bin "$WORK/g5/bug" --target i686-w64-mingw32
+assert_case "g5-error-missing-bin" 2 "ERROR — nothing was checked" \
+    env CROSS_LINK_CC="$WORK/g5/cc_ok" LLC="$WORK/g5/llc_ok" sh "$G5" --bin "$WORK/g5/absent" --target i686-w64-mingw32
+
+# ---------------------------------------------------------------------------
+# 6. check-nvme-fw-xc-elf.shs
+# ---------------------------------------------------------------------------
+G6="$REPO_ROOT/scripts/check/check-nvme-fw-xc-elf.shs"
+mkdir -p "$WORK/g6/imgs" "$WORK/g6/bad_imgs"
+cat > "$WORK/g6/clang_ok" <<'SH'
+#!/bin/sh
+tr="" abi="" out=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --target=*) tr=${1#--target=} ;;
+        -mabi=*) abi=${1#--target=} ;;
+        -o) out=$2; shift ;;
+    esac
+    shift
+done
+case "$tr:$abi" in
+    i686-unknown-none-elf:*) printf 'ELF32|Intel 80386|0x0|REL\n' ;;
+    x86_64-unknown-none-elf:*) printf 'ELF64|Advanced Micro Devices X86-64|0x0|REL\n' ;;
+    thumbv7em-none-eabihf:*) printf 'ELF32|ARM|0x5000000|REL\n' ;;
+    aarch64-unknown-none-elf:*) printf 'ELF64|AArch64|0x0|REL\n' ;;
+    riscv32-unknown-elf:*) printf 'ELF32|RISC-V|0x1|REL\n' ;;
+    riscv64-unknown-elf:*-mabi=lp64) printf 'ELF64|RISC-V|0x0|REL\n' ;;
+    riscv64-unknown-elf:*) printf 'ELF64|RISC-V|0x5|REL\n' ;;
+esac > "$out"
+SH
+cat > "$WORK/g6/clang_bad" <<'SH'
+#!/bin/sh
+out=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in -o) out=$2; shift ;; esac
+    shift
+done
+printf 'ELF32|WRONG|0x0|REL\n' > "$out"
+SH
+cat > "$WORK/g6/readelf_ok" <<'SH'
+#!/bin/sh
+if [ "$1" = "-h" ]; then
+    IFS='|' read -r cls mach flg typ < "$2"
+    printf '  Class:                             %s\n' "$cls"
+    printf '  Machine:                           %s\n' "$mach"
+    printf '  Flags:                             %s\n' "$flg"
+    printf '  Type:                              %s\n' "$typ"
+    exit 0
+fi
+if [ "$1" = "-s" ]; then
+    printf '     1: 00000001     4 FUNC    GLOBAL DEFAULT    1 __simple_main\n'
+    exit 0
+fi
+exit 1
+SH
+cat > "$WORK/g6/nm_ok" <<'SH'
+#!/bin/sh
+printf '00000000 T _start\n00000001 T __simple_main\n'
+SH
+chmod +x "$WORK/g6/clang_ok" "$WORK/g6/clang_bad" "$WORK/g6/readelf_ok" "$WORK/g6/nm_ok"
+
+printf 'ELF32|Intel 80386|0x0|EXEC\n' > "$WORK/g6/imgs/nvme_fw_xc_i686.elf"
+printf 'ELF64|Advanced Micro Devices X86-64|0x0|EXEC\n' > "$WORK/g6/imgs/nvme_fw_xc_x86_64.elf"
+printf 'ELF32|ARM|0x5000400|EXEC\n' > "$WORK/g6/imgs/nvme_fw_xc_thumbv7em.elf"
+printf 'ELF64|AArch64|0x0|EXEC\n' > "$WORK/g6/imgs/nvme_fw_xc_aarch64.elf"
+printf 'ELF32|RISC-V|0x1|EXEC\n' > "$WORK/g6/imgs/nvme_fw_xc_riscv32.elf"
+printf 'ELF64|RISC-V|0x5|EXEC\n' > "$WORK/g6/imgs/nvme_fw_xc_riscv64.elf"
+cp "$WORK/g6/imgs/"*.elf "$WORK/g6/bad_imgs/"
+rm -f "$WORK/g6/bad_imgs/nvme_fw_xc_riscv64.elf"
+
+assert_case "g6-pass" 0 "PASS — 6 image(s) checked, ELF headers match the pinned target list, 0 failures" \
+    env READELF="$WORK/g6/readelf_ok" NM="$WORK/g6/nm_ok" CLANG="$WORK/g6/clang_ok" sh "$G6" --dir "$WORK/g6/imgs"
+assert_case "g6-fail-missing-image" 1 "FAIL — 6 image(s) checked; failed:" \
+    env READELF="$WORK/g6/readelf_ok" NM="$WORK/g6/nm_ok" CLANG="$WORK/g6/clang_ok" sh "$G6" --dir "$WORK/g6/bad_imgs"
+assert_case "g6-fail-selftest" 1 "FAIL — " \
+    env READELF="$WORK/g6/readelf_ok" NM="$WORK/g6/nm_ok" CLANG="$WORK/g6/clang_bad" sh "$G6" --selftest
+assert_case "g6-error-missing-dir" 2 "ERROR — nothing was checked" \
+    env READELF="$WORK/g6/readelf_ok" NM="$WORK/g6/nm_ok" CLANG="$WORK/g6/clang_ok" sh "$G6" --dir "$WORK/g6/absent"
+assert_case "g6-error-missing-tool" 2 "ERROR — nothing was checked" \
+    env READELF="$WORK/g6/absent_tool" NM="$WORK/g6/nm_ok" sh "$G6" --selftest
+
+# ---------------------------------------------------------------------------
+# 7. check-runnable-probes.shs
+# ---------------------------------------------------------------------------
+G7="$REPO_ROOT/scripts/check/check-runnable-probes.shs"
+mkdir -p "$WORK/g7/good/test" "$WORK/g7/empty/test"
+printf 'fn main():\n    print("PROBE VERDICT: PASS")\n' > "$WORK/g7/good/test/p_jit_probe.spl"
+cat > "$WORK/g7/simple_pass" <<'SH'
+#!/bin/sh
+echo "PROBE VERDICT: PASS"
+SH
+cat > "$WORK/g7/simple_silent" <<'SH'
+#!/bin/sh
+exit 0
+SH
+chmod +x "$WORK/g7/simple_pass" "$WORK/g7/simple_silent"
+
+assert_case "g7-pass" 0 "PASS — 1 probe(s) x 1 engine(s), 1 run(s), 0 failures" \
+    env SIMPLE_BINARY="$WORK/g7/simple_pass" MIN_PROBES_OVERRIDE=1 ENGINES_OVERRIDE=jit sh "$G7" --internal-run-root "$WORK/g7/good"
+assert_case "g7-fail-silent" 1 "FAIL — 1 of 1 probe run(s) did not report PASS" \
+    env SIMPLE_BINARY="$WORK/g7/simple_silent" MIN_PROBES_OVERRIDE=1 ENGINES_OVERRIDE=jit sh "$G7" --internal-run-root "$WORK/g7/good"
+assert_case "g7-error-zero-probes" 2 "ERROR — nothing was checked:" \
+    env SIMPLE_BINARY="$WORK/g7/simple_pass" MIN_PROBES_OVERRIDE=1 sh "$G7" --internal-run-root "$WORK/g7/empty"
+assert_case "g7-error-missing-bin" 2 "ERROR — nothing was checked:" \
+    env SIMPLE_BINARY="$WORK/g7/absent" MIN_PROBES_OVERRIDE=1 sh "$G7" --internal-run-root "$WORK/g7/good"
+
+# ---------------------------------------------------------------------------
+# 8. check-sdoctest-bootstrap.shs
+# ---------------------------------------------------------------------------
+G8="$REPO_ROOT/scripts/check/check-sdoctest-bootstrap.shs"
+mkdir -p "$WORK/g8/repo/test/fixtures/doctest" "$WORK/g8/empty"
+printf '# green\n' > "$WORK/g8/repo/test/fixtures/doctest/green.md"
+printf 'fn green():\n    pass\n' > "$WORK/g8/repo/test/fixtures/doctest/green.spl"
+cat > "$WORK/g8/simple_pass" <<'SH'
+#!/bin/sh
+case "$*" in
+  *"green.md"*) printf 'Sdoctest: 1 passed, 0 failed, 0 skipped\nResults: 1 total, 1 passed, 0 failed\n' ;;
+  *"green.spl"*) printf 'SPL Doctest: 1 passed, 0 failed, 0 skipped\nResults: 1 total, 1 passed, 0 failed\n' ;;
+  *) printf 'Sdoctest: 2 passed, 0 failed, 0 skipped\nSPL Doctest: 3 passed, 0 failed, 0 skipped\nResults: 5 total, 5 passed, 0 failed\n' ;;
+esac
+SH
+cat > "$WORK/g8/simple_empty" <<'SH'
+#!/bin/sh
+case "$*" in
+  *"green.md"*) printf 'Sdoctest: 1 passed, 0 failed, 0 skipped\nResults: 1 total, 1 passed, 0 failed\n' ;;
+  *"green.spl"*) printf 'SPL Doctest: 1 passed, 0 failed, 0 skipped\nResults: 1 total, 1 passed, 0 failed\n' ;;
+  *) printf 'Sdoctest: 0 passed, 0 failed, 0 skipped\nSPL Doctest: 3 passed, 0 failed, 0 skipped\nResults: 3 total, 3 passed, 0 failed\n' ;;
+esac
+SH
+chmod +x "$WORK/g8/simple_pass" "$WORK/g8/simple_empty"
+
+assert_case "g8-pass" 0 "PASS — 3 sdoctest lane(s) checked, 0 failures" \
+    env SIMPLE_BINARY="$WORK/g8/simple_pass" sh "$G8" --root "$WORK/g8/repo"
+assert_case "g8-fail-empty" 1 "FAIL — sdoctest-markdown-comments" \
+    env SIMPLE_BINARY="$WORK/g8/simple_empty" sh "$G8" --root "$WORK/g8/repo"
+assert_case "g8-error-missing-bin" 2 "ERROR — nothing was checked" \
+    env SIMPLE_BINARY="$WORK/g8/absent" sh "$G8" --root "$WORK/g8/repo"
+assert_case "g8-error-missing-fixture" 2 "ERROR — nothing was checked" \
+    env SIMPLE_BINARY="$WORK/g8/simple_pass" sh "$G8" --root "$WORK/g8/empty"
+
+# ---------------------------------------------------------------------------
+# 9. check-cpu-hotloop-idiom.shs
+# ---------------------------------------------------------------------------
+G9="$REPO_ROOT/scripts/check/check-cpu-hotloop-idiom.shs"
+mkdir -p "$WORK/g9"
+printf 'val answer = 42\n' > "$WORK/g9/good.spl"
+printf 'while ready:\n    tick()\n' > "$WORK/g9/bad.spl"
+printf '%s\n' "$WORK/g9/good.spl" > "$WORK/g9/good.list"
+printf '%s\n' "$WORK/g9/bad.spl" > "$WORK/g9/bad.list"
+printf '%s\n' "$WORK/g9/nonexistent.spl" > "$WORK/g9/missing_src.list"
+: > "$WORK/g9/empty_baseline.txt"
+
+assert_case "g9-pass" 0 "PASS — 1 designated hot-path file(s) checked, 0 baselined hit(s), 0 new, 0 stale" \
+    sh "$G9" --file-list "$WORK/g9/good.list" --baseline "$WORK/g9/empty_baseline.txt"
+assert_case "g9-fail-new" 1 "FAIL — 1 designated hot-path file(s) checked, 1 new, 0 stale" \
+    sh "$G9" --file-list "$WORK/g9/bad.list" --baseline "$WORK/g9/empty_baseline.txt"
+assert_case "g9-error-zero-files" 2 "ERROR — nothing was checked" \
+    sh "$G9" --file-list "$WORK/g9/missing_src.list" --baseline "$WORK/g9/empty_baseline.txt"
+assert_case "g9-error-missing-list" 2 "ERROR — nothing was checked" \
+    sh "$G9" --file-list "$WORK/g9/no_such.list"
+
+# ---------------------------------------------------------------------------
+# 10. check-cache-writer-runtime-provisioning.shs
+# ---------------------------------------------------------------------------
+G10="$REPO_ROOT/scripts/check/check-cache-writer-runtime-provisioning.shs"
+mkdir -p "$WORK/g10/bad/.github/workflows" "$WORK/g10/bad/scripts/ci" "$WORK/g10/empty"
+cp "$REPO_ROOT/.github/workflows/cache-main-writer.yml" "$WORK/g10/bad/.github/workflows/"
+cp "$REPO_ROOT/.github/workflows/cache-branch-ci.yml" "$WORK/g10/bad/.github/workflows/"
+cp "$REPO_ROOT/scripts/ci/provision-cache-writer-runtime.shs" "$WORK/g10/bad/scripts/ci/"
+cp "$REPO_ROOT/scripts/ci/install-selfhost-linux-llvm.shs" "$WORK/g10/bad/scripts/ci/"
+{
+    cat "$REPO_ROOT/.github/workflows/cache-promotion.yml"
+    printf '\n# sabotage: secrets.TOKEN\n'
+} > "$WORK/g10/bad/.github/workflows/cache-promotion.yml"
+
+assert_case "g10-pass" 0 "PASS — " \
+    sh "$G10" --root "$REPO_ROOT"
+assert_case "g10-fail-secrets" 1 "FAIL — cache promotion policy gateway must not reference secrets" \
+    sh "$G10" --root "$WORK/g10/bad"
+assert_case "g10-error-missing" 2 "ERROR — nothing was checked" \
+    sh "$G10" --root "$WORK/g10/empty"
+
+# ---------------------------------------------------------------------------
+# 11. check-windows-msvc-toolchain-contract.shs
+# ---------------------------------------------------------------------------
+G11="$REPO_ROOT/scripts/check/check-windows-msvc-toolchain-contract.shs"
+mkdir -p "$WORK/g11/bad/scripts/setup" "$WORK/g11/bad/scripts/bootstrap" \
+         "$WORK/g11/bad/scripts/check" "$WORK/g11/bad/src/compiler_rust/.cargo" \
+         "$WORK/g11/bad/src/runtime/cmake/toolchains" "$WORK/g11/empty"
+cp "$REPO_ROOT/scripts/setup/llvm-toolchain-env.shs" "$WORK/g11/bad/scripts/setup/"
+cp "$REPO_ROOT/scripts/setup/windows-msvc-bootstrap-env.shs" "$WORK/g11/bad/scripts/setup/"
+cp "$REPO_ROOT/scripts/bootstrap/bootstrap-phase-toolchain.shs" "$WORK/g11/bad/scripts/bootstrap/"
+cp "$REPO_ROOT/scripts/check/check-windows-msvc-prefix-selection.shs" "$WORK/g11/bad/scripts/check/"
+cp "$REPO_ROOT/src/runtime/cmake/toolchains/windows-x86_64-clangcl.cmake" "$WORK/g11/bad/src/runtime/cmake/toolchains/"
+sed 's/lld-link/link.exe/g' "$REPO_ROOT/src/compiler_rust/.cargo/config.toml" > "$WORK/g11/bad/src/compiler_rust/.cargo/config.toml"
+
+assert_case "g11-pass" 0 "PASS — " \
+    sh "$G11" --root "$REPO_ROOT"
+assert_case "g11-fail-linker" 1 "FAIL — " \
+    sh "$G11" --root "$WORK/g11/bad"
+assert_case "g11-error-missing" 2 "ERROR — nothing was checked" \
+    sh "$G11" --root "$WORK/g11/empty"
+
+# ---------------------------------------------------------------------------
+# 12. check-private-import-baseline.shs
+# ---------------------------------------------------------------------------
+G12="$REPO_ROOT/scripts/check/check-private-import-baseline.shs"
+mkdir -p "$WORK/g12/good/scripts/check" "$WORK/g12/good/lib" \
+         "$WORK/g12/stale/scripts/check" "$WORK/g12/stale/lib" \
+         "$WORK/g12/empty/scripts/check"
+printf 'fn live() -> i64:\n    1\n' > "$WORK/g12/good/lib/m.spl"
+printf 'lib/m.spl|live\n' > "$WORK/g12/good/scripts/check/private_import_baseline.txt"
+(cd "$WORK/g12/good" && git init -q && git config core.autocrlf false && git config user.email t@t && git config user.name t && git add -A && git commit -qm base)
+cp -R "$WORK/g12/good/." "$WORK/g12/stale/"
+printf 'pub fn live() -> i64:\n    1\n' > "$WORK/g12/stale/lib/m.spl"
+: > "$WORK/g12/empty/scripts/check/private_import_baseline.txt"
+
+assert_case "g12-pass" 0 "PASS — 1 baseline entries checked, 0 stale, 0 added" \
+    env PRIVATE_IMPORT_NESTED=1 sh "$G12" --root "$WORK/g12/good" --base HEAD
+assert_case "g12-fail-stale" 1 "FAIL — 1 checked, 1 stale:" \
+    env PRIVATE_IMPORT_NESTED=1 sh "$G12" --root "$WORK/g12/stale" --base HEAD
+assert_case "g12-error-empty" 2 "ERROR — nothing was checked" \
+    env PRIVATE_IMPORT_NESTED=1 sh "$G12" --root "$WORK/g12/empty" --base HEAD
+
+if [ "$FAILED" -ne 0 ]; then
+    echo "FAIL — $PASSED passed, $FAILED failed across 12 hardened gate scripts"
+    exit 1
+fi
+[ "$PASSED" -gt 0 ] || { echo "ERROR — nothing was checked"; exit 2; }
+echo "PASS — $PASSED hermetic oracle/verdict test case(s) passed across 12 hardened scripts, 0 failures"

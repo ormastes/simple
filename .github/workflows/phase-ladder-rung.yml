@@ -426,6 +426,12 @@ jobs:
             floor_kb=${LADDER_MEM_FLOOR_KB:-1572864}
             # Root fs floor: leaves room for the artifact steps to stage uploads.
             disk_floor_kb=${LADDER_DISK_FLOOR_KB:-2097152}
+            # Thrash guards. The floor above adds SwapFree, so beside the ~50 GiB
+            # swap file it stays above 50 GiB and cannot fire before the runner is
+            # starved and lost. Healthy lanes peaked at 3.9 GiB of swap in use.
+            # doc/08_tracking/bug/phase_ladder_linux_runner_lost_unseen_log_block_2026-12-16.md
+            swap_ceiling_kb=${LADDER_SWAP_CEILING_KB:-16777216}
+            psi_full60_ceiling=${LADDER_MEM_PSI_FULL60_CEILING:-50}
             echo "phase-ladder: Linux build has ${build_seconds}s before diagnostic retention"
             python3 scripts/bootstrap/phase-ladder-linux-deadline.py \
               "$LINUX_BUILD_DEADLINE" build/ladder/evidence/linux-build-deadline.env \
@@ -436,7 +442,7 @@ jobs:
             tail -n +1 -F build/ladder/evidence/step.log 2>/dev/null &
             tpid=$!
             ( set +e
-              peak_rss=0; peak_swap=0; min_avail=999999999
+              peak_rss=0; peak_swap=0; min_avail=999999999; note_kb=1048576
               while kill -0 "$bpid" 2>/dev/null; do
                 avail=$(awk '/^MemAvailable:/{print $2}' /proc/meminfo)
                 sfree=$(awk '/^SwapFree:/{print $2}' /proc/meminfo)
@@ -467,15 +473,38 @@ jobs:
                 load=$(cut -d' ' -f1-3 /proc/loadavg | tr ' ' '/')
                 iop=$(awk '/^full/{print $2}' /proc/pressure/io 2>/dev/null | cut -d= -f2)
                 cpup=$(awk '/^some/{print $2}' /proc/pressure/cpu 2>/dev/null | cut -d= -f2)
-                line="$(date -u +%H:%M:%S) root_free_kb=$root_free mnt_free_kb=${mnt_free:-0} swap_used_kb=$((stotal - sfree)) load=$load io_full_avg10=$iop cpu_some_avg10=$cpup avail_kb=$avail swapfree_kb=$sfree build_rss_kb=$rss build_swap_kb=$swp peak_rss_kb=$peak_rss peak_swap_kb=$peak_swap min_headroom_kb=$min_avail top=[$top] hir=$(grep -o 'done=[0-9]* total=[0-9]*' build/ladder/evidence/step.log 2>/dev/null | tail -1)"
+                memp10=$(awk '/^full/{print $2}' /proc/pressure/memory 2>/dev/null | cut -d= -f2)
+                memp60=$(awk '/^full/{print $3}' /proc/pressure/memory 2>/dev/null | cut -d= -f2)
+                psi60=${memp60%%.*}; psi60=${psi60:-0}
+                swap_used=$((stotal - sfree))
+                unit=$(tail -c 2097152 build/ladder/evidence/step.log 2>/dev/null | grep -ao '^\[unit-tldr\] unit=[^ ]*' | tail -1 | cut -d= -f2)
+                line="$(date -u +%H:%M:%S) root_free_kb=$root_free mnt_free_kb=${mnt_free:-0} swap_used_kb=$swap_used load=$load io_full_avg10=$iop cpu_some_avg10=$cpup mem_full_avg10=$memp10 mem_full_avg60=$memp60 unit=$unit avail_kb=$avail swapfree_kb=$sfree build_rss_kb=$rss build_swap_kb=$swp peak_rss_kb=$peak_rss peak_swap_kb=$peak_swap min_headroom_kb=$min_avail top=[$top] hir=$(grep -o 'done=[0-9]* total=[0-9]*' build/ladder/evidence/step.log 2>/dev/null | tail -1)"
                 echo "$line" >> "$mem_log"
                 { echo "=== $(date -u +%H:%M:%S)"; cat /proc/meminfo; df -h / /mnt 2>/dev/null || df -h /; } >> build/ladder/evidence/meminfo.log
                 echo "[mem] $line"
+                # A lost runner never uploads its last (<= 2 MiB) log block, so the
+                # samples before the loss are not in the job log. Annotations take
+                # another route: note each doubling of swap use (1, 2, 4 ... GiB).
+                if [ "$swap_used" -ge "$note_kb" ]; then
+                  echo
+                  echo "::notice title=phase-ladder memory pressure::swap_used_kb=$swap_used (>= $note_kb) unit=$unit avail_kb=$avail build_rss_kb=$rss build_swap_kb=$swp mem_full_avg10=$memp10 mem_full_avg60=$memp60 top=[$top]"
+                  while [ "$swap_used" -ge "$note_kb" ]; do note_kb=$((note_kb * 2)); done
+                fi
                 why=""
                 [ "$head" -lt "$floor_kb" ] && why="MemAvailable+SwapFree=${head} kB < floor ${floor_kb} kB"
+                [ "$swap_used" -gt "$swap_ceiling_kb" ] && why="${why:+$why; }swap used=${swap_used} kB > ceiling ${swap_ceiling_kb} kB"
+                # ponytail: PSI is log-only until a rung records a calibrated full avg60 (never logged before);
+                # a kill here would turn a surviving deadline exit into cache_save_safe=false. Promote to a kill trigger once measured.
+                if [ "$psi60" -ge "$psi_full60_ceiling" ] && [ -z "${psi_noted:-}" ]; then
+                  psi_noted=1
+                  echo
+                  echo "::warning title=phase-ladder memory pressure::memory pressure full avg60=${memp60} >= ${psi_full60_ceiling} (log-only) unit=$unit swap_used_kb=$swap_used"
+                fi
                 [ "${root_free:-0}" -lt "$disk_floor_kb" ] && why="${why:+$why; }root fs free=${root_free} kB < floor ${disk_floor_kb} kB"
                 if [ -n "$why" ]; then
-                  echo "LADDER-MEM-KILL: $why; stopping build tree $bpid" | tee -a "$mem_log" build/ladder/evidence/mem-kill.txt
+                  echo "LADDER-MEM-KILL: $why; unit=$unit top=[$top]; stopping build tree $bpid" | tee -a "$mem_log" build/ladder/evidence/mem-kill.txt
+                  echo
+                  echo "::warning title=LADDER-MEM-KILL::$why; unit=$unit build_rss_kb=$rss build_swap_kb=$swp top=[$top]"
                   df -h >> build/ladder/evidence/mem-kill.txt
                   du -xsh build/ladder/* "$HOME"/.cache 2>/dev/null >> build/ladder/evidence/mem-kill.txt
                   ps -eo pid,pgid,rss,vsz,etimes,args --sort=-rss | head -40 >> build/ladder/evidence/mem-kill.txt
@@ -500,7 +529,7 @@ jobs:
               echo 'cache_save_safe=false' >> "$GITHUB_OUTPUT"
             fi
             if [ -f build/ladder/evidence/mem-kill.txt ]; then
-              echo "phase-ladder: build killed by memory floor (see evidence/mem-kill.txt)"
+              echo "phase-ladder: build killed by memory guard (see evidence/mem-kill.txt)"
               [ "$rc" -ne 0 ] || rc=1
             fi
             ;;

@@ -1,0 +1,96 @@
+# Portable in-memory FramebufferSurface for host/native BaremetalBackend tests.
+# Avoids importing frozen src/os/drivers/framebuffer/fb_driver.spl (whose array
+# .length() calls fail under the pure-Simple compiler/interpreter).
+
+use std.gpu.engine2d.framebuffer_surface.{FramebufferSurface}
+use std.gpu.engine2d.color.{blend}
+
+class HostBufferSurface:
+    w: u32
+    h: u32
+    buf: [u32]
+
+    static fn create(width: i32, height: i32) -> HostBufferSurface:
+        val total = if width > 0 and height > 0: width * height else: 0
+        HostBufferSurface(
+            w: width.to_u32(),
+            h: height.to_u32(),
+            buf: [0u32; total]
+        )
+
+impl FramebufferSurface for HostBufferSurface:
+    fn framebuffer_width() -> u32:
+        self.w
+
+    fn framebuffer_height() -> u32:
+        self.h
+
+    me framebuffer_clear_argb(color: u32):
+        val n = self.buf.len()
+        var i = 0
+        while i < n:
+            self.buf[i] = color
+            i = i + 1
+
+    me framebuffer_fill_rect_argb(x: u32, y: u32, rw: u32, rh: u32, color: u32):
+        val xi = x.to_i32()
+        val yi = y.to_i32()
+        val wi = rw.to_i32()
+        val hi = rh.to_i32()
+        val fw = self.w.to_i32()
+        val fh = self.h.to_i32()
+        var py = yi
+        while py < yi + hi and py < fh:
+            if py >= 0:
+                var px = xi
+                while px < xi + wi and px < fw:
+                    if px >= 0:
+                        self.buf[py * fw + px] = color
+                    px = px + 1
+            py = py + 1
+
+    me framebuffer_put_pixel_argb(x: u32, y: u32, color: u32):
+        val xi = x.to_i32()
+        val yi = y.to_i32()
+        val fw = self.w.to_i32()
+        val fh = self.h.to_i32()
+        if xi >= 0 and yi >= 0 and xi < fw and yi < fh:
+            self.buf[yi * fw + xi] = color
+
+    fn framebuffer_read_pixel_argb(x: u32, y: u32) -> u32:
+        val xi = x.to_i32()
+        val yi = y.to_i32()
+        val fw = self.w.to_i32()
+        val fh = self.h.to_i32()
+        if xi >= 0 and yi >= 0 and xi < fw and yi < fh:
+            return self.buf[yi * fw + xi]
+        0u32
+
+    me framebuffer_blend_span_argb(x: u32, y: u32, src: [u32], src_offset: i32, count: i32):
+        if y >= self.h or x >= self.w or src_offset < 0 or count <= 0:
+            return
+        var safe_count = count
+        if safe_count.to_u32() > self.w - x:
+            safe_count = (self.w - x).to_i32()
+        val src_end = src_offset + safe_count
+        if src_end > src.len():
+            safe_count = src.len() - src_offset
+        if safe_count <= 0:
+            return
+        val yi = y.to_i32()
+        val xi = x.to_i32()
+        val fw = self.w.to_i32()
+        var i = 0
+        while i < safe_count:
+            val px = xi + i
+            val s = src[src_offset + i]
+            val alpha = s >> 24
+            if alpha == 255u32:
+                self.buf[yi * fw + px] = s
+            elif alpha != 0u32:
+                val dst = self.buf[yi * fw + px]
+                self.buf[yi * fw + px] = blend(s, dst)
+            i = i + 1
+
+    me framebuffer_present():
+        pass_dn("in-memory surface present is a no-op")

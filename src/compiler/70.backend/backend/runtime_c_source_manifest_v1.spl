@@ -1,0 +1,321 @@
+# Authoritative runtime C source manifest parser, selector, and skew diagnostics.
+#
+# Pure (zero-I/O) core shared by runtime_compiler.spl and app.compile.native so
+# runtime trees (`--runtime-path` / `src/runtime/`) own their C source lists
+# via `runtime_c_sources.sdn` instead of older compilers hardcoding stale lists.
+
+pub struct RuntimeCSourceEntryV1:
+    name: text
+    ordinary: text
+    core_c: text
+    stage4: text
+    native_cpp: text
+    ui_gpu_media: text
+    platform_os: text
+    optional_role: text
+    status: text
+    note: text
+
+pub struct RuntimeCSourceManifestV1:
+    schema_version: text
+    entries: [RuntimeCSourceEntryV1]
+
+pub struct RuntimeCSourceResolveRequestV1:
+    profile: text
+    target_os: text
+    host_os_name: text
+    dynload_mode: text
+    stage4_mode: text
+    rt_split_profile: text
+
+fn _rtm_strip_comment(line: text) -> text:
+    var in_quotes = false
+    var escaped = false
+    var i = 0
+    val n = line.byte_len()
+    while i < n:
+        val ch = line.substring(i, i + 1)
+        if escaped:
+            escaped = false
+        elif ch == "\\" and in_quotes:
+            escaped = true
+        elif ch == "\"":
+            in_quotes = not in_quotes
+        elif ch == "#" and not in_quotes:
+            return line.substring(0, i)
+        i = i + 1
+    line
+
+fn _rtm_parse_csv_fields(line: text) -> Result<[text], text>:
+    var fields: [text] = []
+    var chars: [text] = []
+    var in_quotes = false
+    var escaped = false
+    var i = 0
+    val n = line.byte_len()
+    while i < n:
+        val ch = line.substring(i, i + 1)
+        if escaped:
+            chars.push(ch)
+            escaped = false
+        elif ch == "\\" and in_quotes:
+            escaped = true
+        elif ch == "\"":
+            in_quotes = not in_quotes
+        elif ch == "," and not in_quotes:
+            fields.push(chars.join("").trim())
+            chars = []
+        else:
+            chars.push(ch)
+        i = i + 1
+    if in_quotes:
+        return Err("[runtime-skew] unterminated quoted field in runtime_c_sources.sdn: '{line.trim()}'")
+    fields.push(chars.join("").trim())
+    Ok(fields)
+
+fn _rtm_is_bool_text(value: text) -> bool:
+    value == "true" or value == "false"
+
+fn _rtm_pipe_contains(pipe_text: text, wanted: text) -> bool:
+    if pipe_text == "" or pipe_text == "-" or wanted == "":
+        return false
+    for token in pipe_text.split("|"):
+        if token.trim() == wanted:
+            return true
+    false
+
+fn _rtm_push_unique(items: [text], value: text) -> [text]:
+    if value == "" or items.contains(value):
+        return items
+    var out = items
+    out.push(value)
+    out
+
+pub fn runtime_c_manifest_parse_sdn_v1(manifest_text: text) -> Result<RuntimeCSourceManifestV1, text>:
+    """Parse and validate `runtime_c_sources.sdn` into typed manifest entries."""
+    val normalized = manifest_text.replace("\r\n", "\n").replace("\r", "\n")
+    var schema_version = ""
+    var in_sources_table = false
+    var entries: [RuntimeCSourceEntryV1] = []
+    var seen_names: [text] = []
+
+    for raw_line in normalized.split("\n"):
+        val stripped = _rtm_strip_comment(raw_line)
+        val trimmed = stripped.trim()
+        if trimmed == "":
+            continue
+        if trimmed.starts_with("schema_version:"):
+            schema_version = trimmed.substring(15, trimmed.byte_len()).trim()
+            if schema_version != "1":
+                return Err("[runtime-skew] unsupported runtime_c_sources.sdn schema_version '{schema_version}' (expected '1')")
+            in_sources_table = false
+            continue
+        if trimmed.starts_with("manifest_name:"):
+            val mname = trimmed.substring(14, trimmed.byte_len()).trim()
+            if mname != "runtime_c_sources":
+                return Err("[runtime-skew] unexpected manifest_name '{mname}' in runtime_c_sources.sdn")
+            in_sources_table = false
+            continue
+        if trimmed.starts_with("sources |"):
+            if not trimmed.ends_with("|") or trimmed.byte_len() <= 10:
+                return Err("[runtime-skew] malformed sources table header in runtime_c_sources.sdn")
+            val cols = trimmed.substring(9, trimmed.byte_len() - 1)
+            val expected_cols = "name, ordinary, core_c, stage4, native_cpp, ui_gpu_media, platform_os, optional_role, status, note"
+            if cols.trim() != expected_cols:
+                return Err("[runtime-skew] unexpected runtime_c_sources.sdn columns '{cols.trim()}' (expected '{expected_cols}')")
+            in_sources_table = true
+            continue
+        if not in_sources_table:
+            return Err("[runtime-skew] unexpected top-level line in runtime_c_sources.sdn: '{trimmed}'")
+
+        val fields_res = _rtm_parse_csv_fields(trimmed)
+        val fields = match fields_res:
+            case Ok(parsed): parsed
+            case Err(msg): return Err(msg)
+        if fields.len() != 10:
+            return Err("[runtime-skew] runtime_c_sources.sdn row has {fields.len()} fields, expected 10: '{trimmed}'")
+        val name = fields[0]
+        val ordinary = fields[1]
+        val core_c = fields[2]
+        val stage4 = fields[3]
+        val native_cpp = fields[4]
+        val ui_gpu_media = fields[5]
+        val platform_os = fields[6]
+        val optional_role = fields[7]
+        val status = fields[8]
+        val note = fields[9]
+        if name == "" or name.ends_with(".c"):
+            return Err("[runtime-skew] invalid source stem '{name}' in runtime_c_sources.sdn (must be stem without .c)")
+        if seen_names.contains(name):
+            return Err("[runtime-skew] duplicate source entry '{name}' in runtime_c_sources.sdn")
+        if (not _rtm_is_bool_text(ordinary) or not _rtm_is_bool_text(core_c) or
+                not _rtm_is_bool_text(stage4) or not _rtm_is_bool_text(native_cpp) or
+                not _rtm_is_bool_text(ui_gpu_media)):
+            return Err("[runtime-skew] invalid boolean column for '{name}' in runtime_c_sources.sdn")
+        if status != "active" and status != "excluded":
+            return Err("[runtime-skew] invalid status '{status}' for '{name}' in runtime_c_sources.sdn")
+        seen_names.push(name)
+        entries.push(RuntimeCSourceEntryV1(
+            name: name,
+            ordinary: ordinary,
+            core_c: core_c,
+            stage4: stage4,
+            native_cpp: native_cpp,
+            ui_gpu_media: ui_gpu_media,
+            platform_os: platform_os,
+            optional_role: optional_role,
+            status: status,
+            note: note
+        ))
+
+    if schema_version != "1":
+        return Err("[runtime-skew] runtime_c_sources.sdn missing schema_version: 1")
+    if entries.len() == 0:
+        return Err("[runtime-skew] runtime_c_sources.sdn contains zero source entries")
+    Ok(RuntimeCSourceManifestV1(schema_version: schema_version, entries: entries))
+
+pub fn runtime_c_manifest_ui_gpu_media_v1(manifest: RuntimeCSourceManifestV1) -> [text]:
+    """Return UI/GPU/media source stems excluded from minimal console `rt_core`."""
+    var out: [text] = []
+    for entry in manifest.entries:
+        if entry.ui_gpu_media == "true":
+            out = _rtm_push_unique(out, entry.name)
+    out
+
+pub fn runtime_c_manifest_known_names_v1(manifest: RuntimeCSourceManifestV1) -> [text]:
+    """Return every categorized source stem (active and excluded) in the manifest."""
+    var out: [text] = []
+    for entry in manifest.entries:
+        out = _rtm_push_unique(out, entry.name)
+    out
+
+pub fn runtime_c_manifest_select_sources_v1(manifest: RuntimeCSourceManifestV1, req: RuntimeCSourceResolveRequestV1) -> Result<[text], text>:
+    """Select the ordered runtime C source stems for `req` from `manifest`."""
+    if (req.profile != "ordinary" and req.profile != "core-c-bootstrap" and
+            req.profile != "stage4-legacy" and req.profile != "native-cpp"):
+        return Err("[runtime-skew] unsupported runtime C source profile '{req.profile}'")
+
+    var selected: [text] = []
+    for entry in manifest.entries:
+        val is_base_role = entry.optional_role == "-" or (entry.optional_role == "stage4_legacy_core" and req.profile != "stage4-legacy")
+        if entry.status != "active" or not is_base_role:
+            continue
+        val include_base = if req.profile == "ordinary":
+            entry.ordinary == "true"
+        elif req.profile == "core-c-bootstrap":
+            entry.core_c == "true"
+        elif req.profile == "stage4-legacy":
+            entry.stage4 == "true"
+        else:
+            entry.native_cpp == "true"
+        if include_base:
+            selected = _rtm_push_unique(selected, entry.name)
+
+    if req.profile == "core-c-bootstrap" or req.profile == "stage4-legacy":
+        if req.host_os_name == "linux":
+            for entry in manifest.entries:
+                if entry.status == "active" and entry.optional_role == "-" and entry.platform_os == "linux_host":
+                    selected = _rtm_push_unique(selected, entry.name)
+        for entry in manifest.entries:
+            if entry.status == "active" and entry.optional_role == "-" and _rtm_pipe_contains(entry.platform_os, req.target_os):
+                selected = _rtm_push_unique(selected, entry.name)
+
+    if req.profile != "native-cpp":
+        if req.stage4_mode == "stage4":
+            for entry in manifest.entries:
+                if entry.status == "active" and entry.optional_role == "stage4_legacy_core":
+                    selected = _rtm_push_unique(selected, entry.name)
+        if req.dynload_mode == "dynload":
+            for entry in manifest.entries:
+                if entry.status == "active" and entry.optional_role == "dynload":
+                    selected = _rtm_push_unique(selected, entry.name)
+        if req.stage4_mode == "stage4" and req.host_os_name == "linux" and req.dynload_mode == "dynload":
+            for entry in manifest.entries:
+                if entry.status == "active" and entry.optional_role == "sqlite_demand":
+                    selected = _rtm_push_unique(selected, entry.name)
+
+    if req.rt_split_profile == "rt_core" and req.stage4_mode != "stage4" and req.profile != "native-cpp":
+        val excluded = runtime_c_manifest_ui_gpu_media_v1(manifest)
+        var filtered: [text] = []
+        for name in selected:
+            if not excluded.contains(name):
+                filtered.push(name)
+        if (filtered.contains("runtime_core_host_services") and
+                not filtered.contains("runtime_font") and
+                not filtered.contains("runtime_core_font_fallback")):
+            for entry in manifest.entries:
+                if entry.status == "active" and entry.optional_role == "font_fallback":
+                    filtered = _rtm_push_unique(filtered, entry.name)
+        selected = filtered
+
+    if selected.len() == 0:
+        return Err("[runtime-skew] runtime_c_sources.sdn produced empty source list for profile '{req.profile}'")
+    Ok(selected)
+
+pub fn runtime_c_fallback_known_names_v1(fallback_ordinary: [text], fallback_core_c: [text]) -> [text]:
+    """Known runtime C stems when `runtime_c_sources.sdn` is absent (fallback mode)."""
+    var known: [text] = []
+    for name in fallback_ordinary:
+        known = _rtm_push_unique(known, name)
+    for name in fallback_core_c:
+        known = _rtm_push_unique(known, name)
+    val extras = [
+        "hosted_cocoa",
+        "hosted_win32",
+        "platform/async_driver",
+        "platform/async_windows",
+        "platform/async_linux_epoll",
+        "platform/async_linux_uring",
+        "platform/async_macos",
+        "platform/async_freebsd",
+        "platform/rdma_verbs",
+        "runtime_https_openssl_core",
+        "runtime_dynload",
+        "runtime_sqlite_demand",
+        "runtime_core_font_fallback",
+        "runtime_any_ops",
+        "runtime_file_lock_owned_v2",
+        "runtime_hosted_safe_artifact_bundle_unsupported_v1",
+        "runtime_hosted_safe_artifact_bundle_v1",
+        "runtime_hosted_safe_artifact_v1",
+        "runtime_privdrop_v1",
+        "runtime_scv_wasm_ffi",
+        "runtime_string_ffi",
+        "runtime_workspace_storage_v1",
+        "runtime_bootstrap_linux_provider",
+        "runtime_bootstrap_process_bridge_unavailable",
+        "runtime_collection_capture",
+        "runtime_db",
+        "runtime_fd_stat_rust_bridge",
+        "runtime_file_lock_owned_v2_rust_bridge",
+        "runtime_hosted_fs",
+        "runtime_hosted_signal",
+        "runtime_native_gpu_stub",
+        "runtime_pool",
+        "runtime_sdl2_rust_provider",
+        "runtime_secure_staging",
+        "runtime_time",
+        "runtime_sqlite",
+        "runtime_simd_lexical",
+        "runtime_smf_socket_shims",
+        "runtime_hal_buffer_dispatch",
+        "runtime_host_file_exports",
+        "runtime_hosted_gpu_stubs",
+        "runtime_simpleos_syscall_adapters",
+        "runtime_tls_hosted"
+    ]
+    for name in extras:
+        known = _rtm_push_unique(known, name)
+    known
+
+pub fn runtime_c_source_skew_diagnose_v1(rt_dir: text, missing_sources: [text], dir_entries: [text], known_names: [text], source_origin: text) -> [text]:
+    """Return named runtime-source skew diagnostics for missing or uncategorized `runtime_*.c` files."""
+    var issues: [text] = []
+    for missing in missing_sources:
+        issues.push("[runtime-skew] missing runtime C source '{missing}.c' in '{rt_dir}' (origin={source_origin})")
+    for entry in dir_entries:
+        if entry.starts_with("runtime_") and entry.ends_with(".c"):
+            val stem = entry.substring(0, entry.byte_len() - 2)
+            if not known_names.contains(stem):
+                issues.push("[runtime-skew] uncategorized runtime C source '{entry}' in '{rt_dir}' is missing from runtime_c_sources.sdn (origin={source_origin})")
+    issues

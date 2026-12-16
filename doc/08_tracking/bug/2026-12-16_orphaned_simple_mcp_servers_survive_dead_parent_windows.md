@@ -1,5 +1,7 @@
 # Orphaned simple-mcp servers survive a dead client on Windows (P1)
 
+**Status:** fix-implemented-verification-pending (P1)
+
 Observed 2026-12-16 on the Windows host: 17 `bin\release\x86_64-pc-windows-msvc\simple.exe run src\app\mcp\main.spl`
 processes whose parent PIDs no longer existed, spawned roughly every 2-15 min from 07:28 to 09:28, each with a
 3.7-3.9 GB working set (about 55 GB total). They starved a bootstrap. They never exited.

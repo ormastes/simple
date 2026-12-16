@@ -2,7 +2,7 @@
 
 - Bug: `lsp_mcp_nonposition_timeout_success_2026_11_03` (P2).
 - Owner: `src/app/simple_lsp_mcp/tools.spl`.
-- Status: source repair candidate; behavioral verification pending.
+- **Status:** CLOSED (fixed — verified on linux-aarch64 2026-12-16)
 - Claim: `codex-lsp-timeout-results-20261103`.
 - Base: `ef01ba93172`; found by Windows source review on 2026-11-03.
 - Requirement: REQ-LSP-TIMEOUT-RESULT-001 ? every query tool returns JSON-RPC
@@ -54,3 +54,5 @@ success, empty-output and nonzero diagnostic-output behavior. Timeout limits rem
 Resume with an admitted self-hosted runtime built from this source. Execute both
 new Simple specs, the required core/MCP checks and native smokes, then run the CJS
 suite with `node test/02_integration/app/simple_lsp_mcp/lsp_process_lifecycle_test.cjs --server <absolute-qualified-server>`.
+
+- **Closure Receipt (2026-12-16, thor):** Verified on thor (linux-aarch64): GH-RC74 native-build lsp_timeout_result_spec.spl 7/7 PASS and lsp_nonposition_timeout_envelope_prevention_spec.spl 2/2 PASS (764.92s). See `doc/09_report/evidence/p5_app_rel100_20261216/thor_linux_qemu_receipts.sdn` (`close_evidence reproducer=test/01_unit/app/simple_lsp_mcp/lsp_timeout_result_spec.spl prevention=test/01_unit/app/simple_lsp_mcp/lsp_nonposition_timeout_envelope_prevention_spec.spl`).

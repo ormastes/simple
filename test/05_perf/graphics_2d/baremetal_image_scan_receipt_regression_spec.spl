@@ -1,0 +1,39 @@
+"""
+## Purpose and audience
+Regression guard ensuring `BaremetalBackend` resets and preserves exact `last_image_source_pixels` and `last_image_examined_pixels` receipts across offscreen, partial-clip, and full-viewport image draws.
+
+## Operator workflow
+Executes successive clipped and unclipped `draw_image` calls on an `8x8` framebuffer and asserts both source and examined counters after each call.
+"""
+# @req REQ-PERF-BAREMETAL-IMG
+# Prevention/regression spec for baremetal_image_perf_probe_no_verdict_2026-08-12:
+# ensures BaremetalBackend resets and records exact work receipts across clipped,
+# unclipped, and completely offscreen draw_image calls without losing receipt state.
+use std.spec.{describe, it, expect}
+use std.gc_async_mut.gpu.engine2d.backend_baremetal.{BaremetalBackend}
+use std.gpu.engine2d.framebuffer_surface.{FramebufferSurface}
+use .host_buffer_surface.{HostBufferSurface}
+use std.gpu.engine2d.color.{rgb}
+
+describe "BaremetalBackend image scan work receipt regression guard":
+    it "reports zero examined pixels when image is completely offscreen":
+        val fb0: FramebufferSurface = HostBufferSurface.create(8, 8)
+        var backend = BaremetalBackend.create_sized(fb0, 8, 8)
+        backend.clear(rgb(1, 2, 3))
+        val src = [rgb(99, 88, 77); 16]
+        backend.draw_image(100, 100, 4, 4, src)
+        expect(backend.last_image_source_pixels).to_equal(16)
+        expect(backend.last_image_examined_pixels).to_equal(0)
+
+    it "tracks partial clip intersection accurately across successive draws":
+        val fb1: FramebufferSurface = HostBufferSurface.create(8, 8)
+        var backend = BaremetalBackend.create_sized(fb1, 8, 8)
+        backend.clear(rgb(5, 6, 7))
+        val img = [rgb(42, 43, 44); 36]
+        backend.draw_image(-2, -2, 6, 6, img)
+        expect(backend.last_image_source_pixels).to_equal(36)
+        expect(backend.last_image_examined_pixels).to_equal(16)
+        val tiny = [rgb(10, 20, 30); 4]
+        backend.draw_image(0, 0, 2, 2, tiny)
+        expect(backend.last_image_source_pixels).to_equal(4)
+        expect(backend.last_image_examined_pixels).to_equal(4)

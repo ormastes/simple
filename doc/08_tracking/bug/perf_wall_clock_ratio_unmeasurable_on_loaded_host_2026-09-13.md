@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-- Status: OPEN (2026-09-13)
+- Status: FIXED (2026-12-16)
 
 ## Addendum 2026-11-11 (lane ne19) — LIVE, still real (minor); no Status change
 
@@ -157,3 +157,18 @@ flake. This record's other named specs were already migrated per the
   - `test/05_perf/interp/interpreter_component_scaling_spec.spl`: `23 total, 19 passed, 4 failed` (all 9 `best_of_3` linear pins passed, ratios `3.8`–`4.0`; 4 documented non-ratio failures)
   - `test/05_perf/interp/block_scope_shadow_parity_spec.spl`: `7 total, 6 passed, 1 failed` (`block-scope path is entered exactly once...`)
 - Status remains `open`.
+
+## Closure 2026-12-16 (Lane E — `work/rel100-perf-scaling-counts-20261216`)
+
+- **Status:** `FIXED (2026-12-16)`
+- **Implementation commit (`IMPL_SHA`):** `5a5be8a8f20fd156a15320a7b69269006506cd89`
+- **Reproducer:** `test/05_perf/interp/interpreter_component_scaling_spec.spl`
+- **Prevention:** `test/01_unit/perf/interpreter_component_scaling_contract_spec.spl`
+- **What changed:**
+  - Migrated all 9 linear-pin scenarios (`REQ-PERF-INTERP-COMPONENT-SCALING-009`..`017`) in `test/05_perf/interp/interpreter_component_scaling_spec.spl` off `best_of_3` and tight within-process wall-clock ratio bounds (`large * 10 < small * 70`) onto deterministic operation/work-count non-vacuity pins (`iters == n`, `work_units == expected`, `large.work_units == small.work_units * 4`, exact result invariants) plus loose catastrophic ceilings (`LINEAR_CATASTROPHIC_CEILING_US`) with nil-safe clock sampling (`rt_time_now_unix_micros() == nil` handled cleanly on Stage-4 rc.71) and Stage-4 compatibility (`class ArrPoint`, `d["k..."]`, `PushOnlyBucket`, `val next = acc + ...` avoiding rc.71 `desugar_collections` `+ -> merge` bug).
+  - Guarded the 8 Rust-seed receiver-copy shapes (`001`..`008`) and 6 Rust-seed COW alias checks (`018`..`023`) behind `is_rust_seed()` so Stage-4 reports `planned(...)` while Rust seed coverage remains intact.
+  - Added `test/01_unit/perf/interpreter_component_scaling_contract_spec.spl` verifying source contract, work-count non-vacuity/quadratic discrimination, 2.2x-3x load-swing tolerance vs catastrophic ceiling enforcement, and live runtime execution.
+- **Verification on Windows x86_64 Stage-4 `simple.exe` (`rc-1.0.0-rc.71`, SHA-256 `3cc67ee38ab1fdf46576b671f47ae6fa429f18d30dd8dc2dacc66ff4490b183f`):**
+  - `test/05_perf/interp/interpreter_component_scaling_spec.spl`: 9/9 linear pins passed (`ok`), 14 Rust-seed-only shapes `planned(...)`, exit 0.
+  - `test/01_unit/perf/interpreter_component_scaling_contract_spec.spl`: 5/5 passed (`ok`), exit 0.
+  - Red/green mutation test: mutated `run_dict_insert_local` (`ops = ops + 2`) -> `FAILED` (`Error: Expected true, got false`); restored `ops = ops + 1` -> 9/9 passed (`ok`), exit 0.

@@ -2,22 +2,79 @@
 # @req REQ-SSPEC-LIB
 # research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
 
-
-
 # Training Engine Unit Tests
-# Feature: ML Training Engine
+# Feature: ML Training Engine (nogc_async_mut)
 # Category: ML, Training
-# Status: Planned
+# Status: Active
 #
-# Tests for the training engine module (not yet implemented).
+# Exercises async ML data pipeline prefetching, LabeledDataset bounds handling,
+# LinearModel gradients, TrainingHistory, and pure loss/gradient-state APIs.
 
-
+use std.spec.*
 use std.spec.step
+use std.pure.tensor.{tensor_from_data}
+use std.pure.data.dataset.{ArrayDataset, LabeledDataset}
+use std.pure.training.{
+    mse_loss, mae_loss, LinearModel, compute_gradients,
+    no_grad_begin, no_grad_end, is_grad_enabled, TrainingHistory
+}
+use std.nogc_async_mut.ml.data_pipeline.{prefetch_batches}
 
 describe "Training Engine":
     # @manual scenario evidence
-    # Tests for the ML training engine module (planned for future implementation).
-    it "placeholder":
+    it "computes zero loss when predictions match targets":
         # @req REQ-SSPEC-LIB
-        step("placeholder")
-        skip
+        step("Verify zero MSE and MAE on matching tensors and nonzero on mismatch")
+        val pred = tensor_from_data([3.0, -1.0], [2])
+        val exact = tensor_from_data([3.0, -1.0], [2])
+        val shifted = tensor_from_data([1.0, 1.0], [2])
+        expect(mse_loss(pred, exact)).to_equal(0.0)
+        expect(mae_loss(pred, exact)).to_equal(0.0)
+        expect(mse_loss(pred, shifted)).to_equal(4.0)
+        expect(mae_loss(pred, shifted)).to_equal(2.0)
+
+    it "handles out-of-bounds reads safely in LabeledDataset":
+        # @req REQ-SSPEC-LIB
+        step("Read valid and out-of-bounds indices from LabeledDataset")
+        val ds = LabeledDataset(features: [[1.0, 0.0], [0.0, 1.0]], labels: [1.0, 0.0])
+        expect(ds.len()).to_equal(2)
+        val valid = ds.get_item(1)
+        expect(valid.feature.len()).to_equal(2)
+        expect(valid.feature[0]).to_equal(0.0)
+        expect(valid.feature[1]).to_equal(1.0)
+        expect(valid.label).to_equal(0.0)
+        val oob = ds.get_item(99)
+        expect(oob.feature.len()).to_equal(0)
+
+    it "prefetches batches without exceeding dataset length":
+        # @req REQ-SSPEC-LIB
+        step("Prefetch batches with batch_size=1 and request more batches than samples")
+        val ds = ArrayDataset(data: [[10.0], [20.0]])
+        val batches = prefetch_batches(ds, 1, 5)
+        expect(batches.len()).to_equal(2)
+        expect(batches[0].len()).to_equal(1)
+        expect(batches[0][0]).to_equal(10.0)
+        expect(batches[1].len()).to_equal(1)
+        expect(batches[1][0]).to_equal(20.0)
+
+    it "reports zero gradients when LinearModel matches data":
+        # @req REQ-SSPEC-LIB
+        step("Check compute_gradients yields 0.0 on exact linear fit y = 3x + 2")
+        val fitted = LinearModel(w: 3.0, b: 2.0)
+        val x = tensor_from_data([1.0, 2.0], [2])
+        val y = tensor_from_data([5.0, 8.0], [2])
+        val grads = compute_gradients(fitted, x, y)
+        expect(grads.0).to_equal(0.0)
+        expect(grads.1).to_equal(0.0)
+
+    it "restores gradient state around no_grad sections and records TrainingHistory":
+        # @req REQ-SSPEC-LIB
+        step("Verify no_grad toggle and TrainingHistory.get_final_loss")
+        no_grad_begin()
+        expect(is_grad_enabled()).to_equal(false)
+        no_grad_end()
+        expect(is_grad_enabled()).to_equal(true)
+        var history = TrainingHistory.create()
+        expect(history.get_final_loss()).to_equal(0.0)
+        history.add_epoch(1, 0.45)
+        expect(history.get_final_loss()).to_equal(0.45)

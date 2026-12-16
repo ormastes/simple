@@ -1256,15 +1256,17 @@ fn owner_method_with_closure_capturing_self_copies() {
     assert_eq!(copies_in(&fallback_case("capture_self()"), "f"), 1);
 }
 
-/// Recursion through `self` is a write until proven otherwise: a recursive
-/// method writing the stored path in its recursive branch keeps the copy,
-/// and so does one touching only `count` (the recursive edge is provisional
-/// `true`). The non-recursive sibling keeps none.
+/// Recursion through `self` is the least fixpoint: a recursive method
+/// writing the stored path in its recursive branch keeps the copy, while one
+/// touching only `count` keeps none (the recursive edge assumes no write and
+/// nothing in the cycle writes). Counting every cycle as a write copied
+/// CoreLexer.source_chars per token
+/// (stage2_lexer_per_token_lexer_copy_quadratic_parse_rss_2026-12-16).
 #[test]
 fn recursive_owner_method_copies() {
     assert_eq!(copies_in(&fallback_case("countdown(3)"), "f"), 0);
     assert_eq!(copies_in(&fallback_case("rec_poke(3)"), "f"), 1);
-    assert_eq!(copies_in(&fallback_case("rec_count(3)"), "f"), 1);
+    assert_eq!(copies_in(&fallback_case("rec_count(3)"), "f"), 0);
 }
 
 /// `var o = self` lets bare `self` escape the path check: kept even when

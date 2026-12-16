@@ -3,7 +3,22 @@
 # require a non-vacuous canonical summary with every discovered test passing.
 set -u
 
-ROOT=$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd -P)
+ROOT=${ROOT_DIR:-$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd -P)}
+MODE=run
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --self-test|--selftest) MODE=selftest; shift ;;
+        --root)
+            [ "$#" -ge 2 ] || { echo "ERROR — nothing was checked (missing --root arg)"; exit 2; }
+            ROOT=$2; shift 2 ;;
+        --root=*) ROOT=${1#--root=}; shift ;;
+        *) echo "ERROR — nothing was checked (unknown argument: $1)"; exit 2 ;;
+    esac
+done
+ROOT=$(CDPATH= cd -- "$ROOT" 2>/dev/null && pwd -P) || {
+    echo "ERROR — nothing was checked (invalid root: $ROOT)"
+    exit 2
+}
 SIMPLE=${SIMPLE_BINARY:-$ROOT/bin/simple}
 
 results_are_green() {
@@ -31,35 +46,46 @@ run_explicit_fixture() {
     _flag=$1
     _path=$2
     _label=$3
+    [ -f "$ROOT/$_path" ] || return 2
     _fixture_out=$(mktemp) || return 2
     (cd "$ROOT" && "$SIMPLE" test "$_flag" "$_path" --mode=interpreter) >"$_fixture_out" 2>&1
     _fixture_rc=$?
+    if [ "$_fixture_rc" -eq 126 ] || [ "$_fixture_rc" -eq 127 ]; then
+        cat "$_fixture_out" >&2
+        rm -f "$_fixture_out"
+        return 2
+    fi
     if [ "$_fixture_rc" -ne 0 ] || ! results_are_green "$_fixture_out" || ! lane_is_green "$_fixture_out" "$_label"; then
         tail -n 20 "$_fixture_out" >&2
         rm -f "$_fixture_out"
         return 1
     fi
     rm -f "$_fixture_out"
+    return 0
 }
 
-if [ "${1:-}" = --self-test ]; then
-    _tmp=$(mktemp -d) || exit 2
+if [ "$MODE" = selftest ]; then
+    _tmp=$(mktemp -d) || { echo "ERROR — nothing was checked (mktemp failed)"; exit 2; }
     trap 'rm -rf "$_tmp"' EXIT INT TERM
+    _st_checks=0
     printf '%s\n' 'Sdoctest: 3 passed, 0 failed, 0 skipped' 'SPL Doctest: 5 passed, 0 failed, 0 skipped' 'Results: 8 total, 8 passed, 0 failed' > "$_tmp/green"
     printf '%s\n' 'Sdoctest: 2 passed, 0 failed, 1 skipped' 'Results: 2 total, 2 passed, 0 failed' > "$_tmp/skipped"
     printf '%s\n' 'Results: 8 total, 7 passed, 1 failed' > "$_tmp/failed"
     printf '%s\n' 'Results: 0 total, 0 passed, 0 failed' > "$_tmp/empty"
     printf '%s\n' 'Results: 8 total, 8 passed, 0 failed trailing' > "$_tmp/malformed"
     printf '%s\n' 'Sdoctest: 3 passed, 0 failed, 0 skipped' 'Sdoctest: 3 passed, 0 failed, 0 skipped' 'Results: 6 total, 6 passed, 0 failed' > "$_tmp/duplicate"
-    results_are_green "$_tmp/green" || exit 1
-    lane_is_green "$_tmp/green" Sdoctest || exit 1
-    lane_is_green "$_tmp/green" 'SPL Doctest' || exit 1
-    ! lane_is_green "$_tmp/skipped" Sdoctest || exit 1
-    ! results_are_green "$_tmp/failed" || exit 1
-    ! results_are_green "$_tmp/empty" || exit 1
-    ! results_are_green "$_tmp/malformed" || exit 1
-    ! lane_is_green "$_tmp/duplicate" Sdoctest || exit 1
+    results_are_green "$_tmp/green" || { echo "FAIL — results_are_green rejected green"; exit 1; }; _st_checks=$((_st_checks + 1))
+    lane_is_green "$_tmp/green" Sdoctest || { echo "FAIL — lane_is_green rejected Sdoctest"; exit 1; }; _st_checks=$((_st_checks + 1))
+    lane_is_green "$_tmp/green" 'SPL Doctest' || { echo "FAIL — lane_is_green rejected SPL Doctest"; exit 1; }; _st_checks=$((_st_checks + 1))
+    ! lane_is_green "$_tmp/skipped" Sdoctest || { echo "FAIL — lane_is_green accepted skipped"; exit 1; }; _st_checks=$((_st_checks + 1))
+    ! results_are_green "$_tmp/failed" || { echo "FAIL — results_are_green accepted failed"; exit 1; }; _st_checks=$((_st_checks + 1))
+    ! results_are_green "$_tmp/empty" || { echo "FAIL — results_are_green accepted empty"; exit 1; }; _st_checks=$((_st_checks + 1))
+    ! results_are_green "$_tmp/malformed" || { echo "FAIL — results_are_green accepted malformed"; exit 1; }; _st_checks=$((_st_checks + 1))
+    ! lane_is_green "$_tmp/duplicate" Sdoctest || { echo "FAIL — lane_is_green accepted duplicate"; exit 1; }; _st_checks=$((_st_checks + 1))
 
+    mkdir -p "$_tmp/repo/test/fixtures/doctest"
+    printf '# green\n' > "$_tmp/repo/test/fixtures/doctest/green.md"
+    printf 'fn green():\n    pass\n' > "$_tmp/repo/test/fixtures/doctest/green.spl"
     cat > "$_tmp/simple" <<'FAKE'
 #!/bin/sh
 printf '%s\n' "$*" >> "$SDOCTEST_SELFTEST_LOG"
@@ -87,45 +113,65 @@ esac
 FAKE
     chmod +x "$_tmp/simple"
     : > "$_tmp/commands"
-    SDOCTEST_SELFTEST_CASE=green SDOCTEST_SELFTEST_LOG="$_tmp/commands" SIMPLE_BINARY="$_tmp/simple" sh "$0" > "$_tmp/production-green" 2>&1 || exit 1
-    [ "$(wc -l < "$_tmp/commands" | tr -d ' ')" -eq 3 ] || exit 1
-    grep -Fxq 'test --sdoctest test/fixtures/doctest/green.md --mode=interpreter' "$_tmp/commands" || exit 1
-    grep -Fxq 'test --spl-doctest test/fixtures/doctest/green.spl --mode=interpreter' "$_tmp/commands" || exit 1
-    grep -Fxq 'test --whole --mode=interpreter' "$_tmp/commands" || exit 1
-    grep -Fxq 'STATUS: PASS sdoctest-markdown-comments' "$_tmp/production-green" || exit 1
+    SDOCTEST_SELFTEST_CASE=green SDOCTEST_SELFTEST_LOG="$_tmp/commands" SIMPLE_BINARY="$_tmp/simple" sh "$0" --root "$_tmp/repo" > "$_tmp/production-green" 2>&1 || {
+        cat "$_tmp/production-green" >&2
+        echo "FAIL — sdoctest-bootstrap selftest green case failed"
+        exit 1
+    }
+    [ "$(wc -l < "$_tmp/commands" | tr -d ' ')" -eq 3 ] || { echo "FAIL — unexpected command count"; exit 1; }
+    grep -Fxq 'test --sdoctest test/fixtures/doctest/green.md --mode=interpreter' "$_tmp/commands" || { echo "FAIL — missing sdoctest fixture cmd"; exit 1; }
+    grep -Fxq 'test --spl-doctest test/fixtures/doctest/green.spl --mode=interpreter' "$_tmp/commands" || { echo "FAIL — missing spl-doctest fixture cmd"; exit 1; }
+    grep -Fxq 'test --whole --mode=interpreter' "$_tmp/commands" || { echo "FAIL — missing whole cmd"; exit 1; }
+    grep -Fq 'PASS — ' "$_tmp/production-green" || { echo "FAIL — green case missing PASS — verdict"; exit 1; }
+    _st_checks=$((_st_checks + 1))
     for _case in empty-markdown empty-comment skipped-markdown skipped-comment \
         missing-markdown missing-comment duplicate-markdown duplicate-comment \
         missing-results duplicate-results; do
-        if SDOCTEST_SELFTEST_CASE=$_case SDOCTEST_SELFTEST_LOG="$_tmp/commands" SIMPLE_BINARY="$_tmp/simple" sh "$0" > "$_tmp/production-$_case" 2>&1; then
-            echo "sdoctest bootstrap self-test accepted $_case" >&2
+        if SDOCTEST_SELFTEST_CASE=$_case SDOCTEST_SELFTEST_LOG="$_tmp/commands" SIMPLE_BINARY="$_tmp/simple" sh "$0" --root "$_tmp/repo" > "$_tmp/production-$_case" 2>&1; then
+            echo "FAIL — sdoctest bootstrap self-test accepted $_case"
             exit 1
         fi
-        grep -Fxq 'STATUS: FAIL sdoctest-markdown-comments' "$_tmp/production-$_case" || exit 1
+        grep -Fq 'FAIL — ' "$_tmp/production-$_case" || { echo "FAIL — $_case missing FAIL — verdict"; exit 1; }
+        _st_checks=$((_st_checks + 1))
     done
-    echo 'Sdoctest bootstrap production-path fixtures: PASS'
-    echo 'STATUS: PASS sdoctest-bootstrap-self-test'
+    [ "$_st_checks" -gt 0 ] || { echo "ERROR — nothing was checked (0 selftest checks)"; exit 2; }
+    echo "PASS — $_st_checks sdoctest-bootstrap selftest check(s) checked, 0 failures"
     exit 0
 fi
-[ "$#" -eq 0 ] || { echo "usage: $0 [--self-test]" >&2; exit 2; }
 
-_out=$(mktemp) || exit 2
+[ -x "$SIMPLE" ] || { echo "ERROR — nothing was checked (missing executable SIMPLE_BINARY: $SIMPLE)"; exit 2; }
+[ -f "$ROOT/test/fixtures/doctest/green.md" ] || { echo "ERROR — nothing was checked (missing $ROOT/test/fixtures/doctest/green.md)"; exit 2; }
+[ -f "$ROOT/test/fixtures/doctest/green.spl" ] || { echo "ERROR — nothing was checked (missing $ROOT/test/fixtures/doctest/green.spl)"; exit 2; }
+
+_out=$(mktemp) || { echo "ERROR — nothing was checked (mktemp failed)"; exit 2; }
 trap 'rm -f "$_out"' EXIT INT TERM
-run_explicit_fixture --sdoctest test/fixtures/doctest/green.md Sdoctest || {
-    echo 'STATUS: FAIL sdoctest-markdown-fixture' >&2
-    exit 1
-}
-run_explicit_fixture --spl-doctest test/fixtures/doctest/green.spl 'SPL Doctest' || {
-    echo 'STATUS: FAIL sdoctest-comment-fixture' >&2
-    exit 1
-}
+lanes=0
+run_explicit_fixture --sdoctest test/fixtures/doctest/green.md Sdoctest
+_fx_rc=$?
+[ "$_fx_rc" -ne 2 ] || { echo 'ERROR — nothing was checked (markdown fixture runner failed)'; exit 2; }
+[ "$_fx_rc" -eq 0 ] || { echo 'FAIL — sdoctest-markdown-fixture'; exit 1; }
+lanes=$((lanes + 1))
+
+run_explicit_fixture --spl-doctest test/fixtures/doctest/green.spl 'SPL Doctest'
+_fx_rc=$?
+[ "$_fx_rc" -ne 2 ] || { echo 'ERROR — nothing was checked (spl-doctest fixture runner failed)'; exit 2; }
+[ "$_fx_rc" -eq 0 ] || { echo 'FAIL — sdoctest-comment-fixture'; exit 1; }
+lanes=$((lanes + 1))
+
 (cd "$ROOT" && "$SIMPLE" test --whole --mode=interpreter) > "$_out" 2>&1
 _rc=$?
+if [ "$_rc" -eq 126 ] || [ "$_rc" -eq 127 ]; then
+    tail -n 20 "$_out" >&2
+    echo 'ERROR — nothing was checked (whole sdoctest binary execution failed)'
+    exit 2
+fi
 if [ "$_rc" -ne 0 ] || ! results_are_green "$_out" ||
    ! lane_is_green "$_out" Sdoctest ||
    ! lane_is_green "$_out" 'SPL Doctest'; then
     tail -n 20 "$_out" >&2
-    echo 'STATUS: FAIL sdoctest-markdown-comments' >&2
+    echo 'FAIL — sdoctest-markdown-comments'
     exit 1
 fi
+lanes=$((lanes + 1))
 grep -E '^(Sdoctest|SPL Doctest): +[0-9]+ passed, [0-9]+ failed, [0-9]+ skipped$' "$_out"
-echo 'STATUS: PASS sdoctest-markdown-comments'
+echo "PASS — $lanes sdoctest lane(s) checked, 0 failures"

@@ -8,6 +8,7 @@ use std.nogc_sync_mut.io.external_text_io.{TextIoError, io_external_text, io_ext
 
 use std.io.traits.{Read, Write, Close}
 use std.io.types.{IoError, IoErrorKind, Shutdown}
+use std.nogc_sync_mut.sosix.time.sosix_time_now_unix_micros
 use std.nogc_sync_mut.sosix.network.{
     sosix_tcp_accept,
     sosix_tcp_accept_timeout,
@@ -348,6 +349,45 @@ class TcpStream with Read, Write, Close:
             val chunk = unsafe(capabilities: [ffi]):
                 sosix_tcp_read(self.fd, 1)
             if chunk == nil:
+                return Err(IoError(kind: IoErrorKind.ConnectionReset, message: "read_line failed", source: None))
+            if chunk!.len() == 0:
+                if buf.len() == 0:
+                    return Err(IoError(kind: IoErrorKind.UnexpectedEof, message: "end of stream", source: None))
+                break
+            for b in chunk!:
+                buf.push(b)
+            if buf.len() > max_bytes:
+                return Err(IoError(kind: IoErrorKind.Other, message: "line exceeds max_bytes ({max_bytes})", source: None))
+            if chunk![0] == 10:
+                break
+        tcp_legacy_utf8(buf)
+
+    # @allow(primitive_api) reason: Deadline is an absolute epoch microsecond value, as sosix_time_now_unix_micros returns
+    pub fn read_line_until(max_bytes: i64, deadline_us: i64) -> Result<text, IoError>:
+        """read_line_bounded under an absolute deadline.
+
+        read_line_bounded reads byte by byte, so a per-read timeout bounds
+        only the gap between bytes: a peer trickling one byte just inside it
+        holds the reader for max_bytes gaps. Here the clock is checked and
+        the read timeout re-armed to the time left before every byte.
+
+        Args:
+            max_bytes: maximum line length, as for read_line_bounded
+            deadline_us: epoch microseconds (sosix_time_now_unix_micros)
+
+        Returns:
+            The line, or TimedOut once the deadline passes
+        """
+        if not self.open:
+            return Err(IoError(kind: IoErrorKind.Other, message: "stream is closed", source: None))
+        var buf: [u8] = []
+        while true:
+            val remaining_ms = (deadline_us - sosix_time_now_unix_micros()) / 1000
+            if remaining_ms <= 0 or not self.set_read_timeout_status(remaining_ms):
+                return Err(IoError(kind: IoErrorKind.TimedOut, message: "read_line deadline exceeded", source: None))
+            val chunk = unsafe(capabilities: [ffi]):
+                sosix_tcp_read(self.fd, 1)
+            if chunk.is_none():
                 return Err(IoError(kind: IoErrorKind.ConnectionReset, message: "read_line failed", source: None))
             if chunk!.len() == 0:
                 if buf.len() == 0:

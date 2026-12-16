@@ -1,0 +1,91 @@
+# @cover src/compiler/70.backend/backend/runtime_c_compile_pool_v1.spl
+# @cover src/lib/nogc_sync_mut/io/windows_redirected_process.spl
+# doc/08_tracking/bug/windows_runtime_c_compile_spawn_fails_past_four_jobs_2026-12-16.md
+
+use std.spec.{describe, it, expect}
+use compiler.backend.runtime_c_compile_pool_v1.{runtime_c_run_parallel_jobs_v1}
+use std.nogc_sync_mut.io.windows_redirected_process.{
+    windows_redirected_blocked_add, windows_redirected_spawn, windows_redirected_wait
+}
+use std.nogc_sync_mut.io_runtime.{host_os, file_exists, file_write, file_read_nullable, file_delete, dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.fs.host_path.{host_path_native}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+
+fn _win_tmp() -> text:
+    val raw = env_get("TEMP") ?? env_get("TMP") ?? "/tmp"
+    host_path_native(raw).replace("\\", "/")
+
+fn _pick_windows_c_compiler() -> text:
+    val env_cc = env_get("CC") ?? ""
+    if env_cc != "" and file_exists(env_cc):
+        return env_cc
+    val llvm_cc = "C:/Program Files/LLVM/bin/clang.exe"
+    if file_exists(llvm_cc):
+        return llvm_cc
+    ""
+
+describe "Windows parallel jobs and redirected scopes past four jobs":
+    it "runs 6 real C compile jobs (when clang present) or command jobs with max_workers=4 without failing at index 4":
+        if host_os() != "windows":
+            var list: [text] = []
+            list = windows_redirected_blocked_add(list, "scope_1")
+            expect(list.len()).to_equal(1)
+            return
+        val root = _win_tmp() + "/simple_past4_prev"
+        val _rmdir_old = dir_remove_all(root)
+        expect(dir_create_all(root)).to_equal(true)
+        val cc = _pick_windows_c_compiler()
+        var names: [text] = []
+        var outputs: [text] = []
+        var argvs: [[text]] = []
+        var idx = 0
+        while idx < 6:
+            if cc != "":
+                val c_p = root + "/unit_" + idx.to_text() + ".c"
+                val obj_p = root + "/unit_" + idx.to_text() + ".o"
+                val wrote = file_write(c_p, "int unit_" + idx.to_text() + "(void) { return " + idx.to_text() + "; }\n")
+                expect(wrote).to_equal(true)
+                names.push("unit_" + idx.to_text())
+                outputs.push(obj_p)
+                argvs.push(["-c", c_p.replace("/", "\\"), "-o", obj_p.replace("/", "\\")])
+            else:
+                val out_p = root + "/job_" + idx.to_text() + ".obj"
+                names.push("unit_" + idx.to_text())
+                outputs.push(out_p)
+                argvs.push(["/c", "echo obj_" + idx.to_text() + " > \"" + out_p.replace("/", "\\") + "\""])
+            idx = idx + 1
+        val bin = if cc != "": cc else: "cmd.exe"
+        val err = runtime_c_run_parallel_jobs_v1(bin, names, outputs, argvs, "prev", 4, 4242, "compile")
+        expect(err).to_equal("")
+        var j = 0
+        while j < 6:
+            expect(file_exists(outputs[j])).to_equal(true)
+            val _rm2 = file_delete(outputs[j])
+            j = j + 1
+        val _rmdir = dir_remove_all(root)
+
+    it "reclaims stale orphaned .scope directories and allows 6 sequential Windows redirected spawns past index 4":
+        if host_os() != "windows":
+            expect(windows_redirected_blocked_add([], "a.log").len()).to_equal(1)
+            return
+        val root = _win_tmp() + "/simple_redir6_prev"
+        val _rmdir_old = dir_remove_all(root)
+        expect(dir_create_all(root)).to_equal(true)
+        # Pre-seed an orphaned .scope directory with stale files on job 0 to exercise cleanup + subsequent spawns past index 4.
+        val orphan_scope = root + "/redir_0.out.scope"
+        expect(dir_create_all(orphan_scope + "/tmp")).to_equal(true)
+        expect(file_write(orphan_scope + "/tmp/stale.txt", "orphan")).to_equal(true)
+        var idx = 0
+        while idx < 6:
+            val stdout_p = root + "/redir_" + idx.to_text() + ".out"
+            val stderr_p = root + "/redir_" + idx.to_text() + ".err"
+            val tok = windows_redirected_spawn("cmd.exe", ["/c", "echo redir_ok_" + idx.to_text()], stdout_p, stderr_p, 15000, 65536)
+            expect(tok).to_be_greater_than(0)
+            val rc = windows_redirected_wait(tok, 15000)
+            expect(rc).to_equal(0)
+            val got = file_read_nullable(stdout_p) ?? ""
+            expect(got).to_contain("redir_ok_" + idx.to_text())
+            val _rm1 = file_delete(stdout_p)
+            val _rm2 = file_delete(stderr_p)
+            idx = idx + 1
+        val _rmdir = dir_remove_all(root)

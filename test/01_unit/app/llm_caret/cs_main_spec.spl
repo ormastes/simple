@@ -37,7 +37,13 @@ use std.spec
 use app.llm_caret.tui_io.{CaretIo, CaretTerminalResult, caret_terminal_ok}
 use app.llm_caret.cs_main.{cs_live_input_supported, cs_run, cs_session_from_args, cs_effective_size, CS_DEFAULT_SESSION,
     cs_wants_help, cs_cli_help_text, cs_native_keys_via}
-use app.llm_caret.cs_dashboard.{CsAgent, CsDashboard, cs_dashboard_new, cs_handle_command, cs_roster_indices}
+use app.llm_caret.cs_dashboard.{CsAgent, CsDashboard, cs_dashboard_new, cs_handle_command, cs_roster_indices,
+    cs_frame_rows, cs_fit, cs_header_buttons, cs_header_status_w, cs_agent_area}
+use app.llm_caret.cs_main.{_cs_live_layout_snapshot, _cs_mouse_action_modal, _cs_modal_open}
+use app.llm_caret.workbench.mouse_router.{CaretMouseEventV1, CaretMouseKindV1, CaretMouseButtonV1, CaretUiActionV1,
+    new_mouse_router_state_v1, route_mouse_event_v1}
+use app.llm_caret.cs_launch_modal.{cs_launch_modal_new_v1, cs_launch_modal_open_launcher_v1, cs_launch_modal_open_picker_v1,
+    cs_launch_modal_overlay_v1}
 use app.llm_caret.a2ui.cs_live_host.{cs_gui_roster_indices}
 use app.llm_caret.workbench.leader_keys.{new_leader_state}
 use app.llm_caret.workbench.key_resolver.{KeyFocus}
@@ -326,3 +332,217 @@ describe "cs live input, leader roster order, and CLI flags":
 
     it "measures live cursor column in display cells for wide input":
         expect(3 + text_cell_width("日本語")).to_equal(9)
+
+# --- header click affordance ------------------------------------------------
+fn _hdr_dash() -> CsDashboard:
+    CsDashboard(session: "caret", manager_status: "connected", agents: [],
+        selected: -1, input: "", log: [], screen: [], pins: [], mru: [])
+
+fn _hdr_mouse(kind: CaretMouseKindV1, col: i64, row: i64) -> CaretMouseEventV1:
+    CaretMouseEventV1(kind: kind, button: CaretMouseButtonV1.Left, col: col, row: row,
+        shift: false, alt: false, ctrl: false, timestamp_ms: 1000)
+
+# Press then release at (col, row) through the real live snapshot.
+fn _hdr_click(cols: i64, rows: i64, col: i64, row: i64) -> CaretUiActionV1:
+    _mode_click(cols, rows, "split", false, col, row)
+
+# Same click, with the frame's pane mode and whether a remote screen is drawn.
+fn _mode_click(cols: i64, rows: i64, mode: text, remote: bool, col: i64, row: i64) -> CaretUiActionV1:
+    val layout = _cs_live_layout_snapshot(cols, rows, 7, mode, remote)
+    val p = route_mouse_event_v1(new_mouse_router_state_v1(), layout, _hdr_mouse(CaretMouseKindV1.Press, col, row), false, false)
+    val r = route_mouse_event_v1(p.state, layout, _hdr_mouse(CaretMouseKindV1.Release, col, row), false, false)
+    r.action
+
+fn _hdr_blank(n: i64) -> [text]:
+    var out: [text] = []
+    var i = 0
+    while i < n:
+        out.push(" ".repeat(100))
+        i = i + 1
+    out
+
+describe "cs header click affordance":
+    it "draws [+new] [hosts] right-anchored on the header row at 100 cols":
+        val rows = cs_frame_rows(_hdr_dash(), 100, 30, "", false)
+        expect(rows[0].ends_with("[+new] [hosts]")).to_equal(true)
+        expect(text_cell_width(rows[0])).to_equal(100)
+
+    it "routes a header click through the live snapshot to the launch actions":
+        val btns = cs_header_buttons(100, "split")
+        expect(btns.len()).to_equal(2)
+        expect(btns[0].id).to_equal("topbar:new_session")
+        expect(btns[1].id).to_equal("topbar:host_picker")
+        val layout = _cs_live_layout_snapshot(100, 30, 7, "split", false)
+        expect(layout.controls.len()).to_equal(2)
+        val a_new = _hdr_click(100, 30, btns[0].x, 0)
+        val a_new_end = _hdr_click(100, 30, btns[0].x + btns[0].w - 1, 0)
+        val a_hosts = _hdr_click(100, 30, btns[1].x, 0)
+        expect(_cs_mouse_action_modal(a_new)).to_equal("launcher")
+        expect(_cs_mouse_action_modal(a_new_end)).to_equal("launcher")
+        expect(_cs_mouse_action_modal(a_hosts)).to_equal("picker")
+        expect(_cs_mouse_action_modal(_hdr_click(100, 30, 1, 0))).to_equal("")
+        expect(_cs_mouse_action_modal(CaretUiActionV1.FocusComposer)).to_equal("")
+
+    it "opens the same modal a click produces as the launcher and picker helpers":
+        val d = _hdr_dash()
+        val m0 = cs_launch_modal_new_v1("dev-a", "")
+        val btns = cs_header_buttons(100, "split")
+        val via_new = _cs_modal_open(d, m0, _cs_mouse_action_modal(_hdr_click(100, 30, btns[0].x, 0)), _fake_exec)
+        val via_hosts = _cs_modal_open(d, m0, _cs_mouse_action_modal(_hdr_click(100, 30, btns[1].x, 0)), _fake_exec)
+        val (_hd, hosts_reply, _hq) = _fake_exec(d, "/hosts")
+        expect(via_new.launcher.dialog_open).to_equal(true)
+        expect(cs_launch_modal_overlay_v1(via_new, _hdr_blank(30), 100, 30)).to_equal(
+            cs_launch_modal_overlay_v1(cs_launch_modal_open_launcher_v1(m0), _hdr_blank(30), 100, 30))
+        expect(via_hosts.picker.dialog_open).to_equal(true)
+        expect(cs_launch_modal_overlay_v1(via_hosts, _hdr_blank(30), 100, 30)).to_equal(
+            cs_launch_modal_overlay_v1(cs_launch_modal_open_picker_v1(m0, hosts_reply), _hdr_blank(30), 100, 30))
+
+    it "keeps only [+new] at 52 cols and no control below 30 cols":
+        val l40 = _cs_live_layout_snapshot(52, 20, 1, "split", false, cs_header_status_w(_hdr_dash()))
+        expect(l40.controls.len()).to_equal(1)
+        expect(cs_frame_rows(_hdr_dash(), 52, 20, "", false)[0].ends_with("[+new]")).to_equal(true)
+        val l24 = _cs_live_layout_snapshot(24, 20, 1, "split", false)
+        expect(l24.controls.len()).to_equal(0)
+        val r24 = cs_frame_rows(_hdr_dash(), 24, 20, "", false)[0]
+        expect(r24).to_equal(cs_fit(" cs caret · connected · 0 agents · 0 running", 24))
+
+# --- roster row click -------------------------------------------------------
+fn _roster_dash() -> CsDashboard:
+    var ags: [CsAgent] = []
+    for i in [1, 2, 3]:
+        ags = ags + [CsAgent(agent_id: "a" + i.to_text(), spec: "claude", status: "running", pid: i, pane_id: "%" + i.to_text(), cpu_pct: -1.0, rss_mb: -1, detail: "")]
+    CsDashboard(session: "caret", manager_status: "connected", agents: ags,
+        selected: 2, input: "", log: [], screen: [], pins: [], mru: [])
+
+describe "cs roster row click":
+    it "places the roster and terminal rects on the rendered split":
+        val layout = _cs_live_layout_snapshot(120, 30, 7, "split", false)
+        val frame = cs_frame_rows(_roster_dash(), 120, 30, "", false)
+        val divider_col = layout.roster_rect.w
+        expect(divider_col).to_equal(48)
+        expect(frame[3].index_of("│")).to_equal(divider_col)
+        expect(layout.terminal_rect.x).to_equal(divider_col + 1)
+        expect(layout.terminal_rect.x + layout.terminal_rect.w).to_equal(120)
+
+    it "selects the agent on the clicked roster row via the leader switch path":
+        val d = _roster_dash()
+        val frame = cs_frame_rows(d, 120, 30, "", false)
+        expect(frame[2].contains("1 a1")).to_equal(true)
+        val act = _hdr_click(120, 30, 5, 2)
+        expect(act == CaretUiActionV1.SelectRosterRow(0)).to_equal(true)
+        val picked = _cs_mouse_select(d, act, _fake_exec)
+        expect(picked.selected).to_equal(0)
+        val second = _cs_mouse_select(d, _hdr_click(120, 30, 5, 3), _fake_exec)
+        expect(second.selected).to_equal(1)
+
+    it "ignores a roster click below the last agent and keeps narrow frames clickable":
+        val d = _roster_dash()
+        val below = _cs_mouse_select(d, _hdr_click(120, 30, 5, 9), _fake_exec)
+        expect(below.selected).to_equal(2)
+        val narrow = _cs_mouse_select(d, _hdr_click(40, 20, 30, 2), _fake_exec)
+        expect(narrow.selected).to_equal(0)
+
+    it "drops the roster hit area wherever no roster is drawn":
+        step("Maximized: the pane is full width, so its left side is not a roster row")
+        val lmax = _cs_live_layout_snapshot(120, 30, 7, "maximized", false)
+        expect(lmax.roster_rect.w).to_equal(0)
+        expect(lmax.terminal_rect.x).to_equal(0)
+        expect(lmax.terminal_rect.w).to_equal(120)
+        expect(_mode_click(120, 30, "maximized", false, 5, 3) == CaretUiActionV1.SelectRosterRow(1)).to_equal(false)
+        expect(_cs_mouse_select(_roster_dash(), _mode_click(120, 30, "maximized", false, 5, 3), _fake_exec).selected).to_equal(2)
+
+        step("Narrow with a remote screen: the rows show the remote pane, not the roster")
+        val lrem = _cs_live_layout_snapshot(40, 20, 7, "split", true)
+        expect(lrem.roster_rect.w).to_equal(0)
+        expect(_mode_click(40, 20, "split", true, 5, 2) == CaretUiActionV1.SelectRosterRow(0)).to_equal(false)
+
+        step("Minimized: the roster is full width and still selects")
+        expect(_mode_click(120, 30, "minimized", false, 70, 2) == CaretUiActionV1.SelectRosterRow(0)).to_equal(true)
+
+    it "drops the header buttons while maximized so the mode stays visible":
+        val d = _roster_dash()
+        val dmax = CsDashboard(session: d.session, manager_status: d.manager_status, agents: d.agents,
+            selected: d.selected, input: d.input, log: d.log, screen: d.screen, pins: d.pins, mru: d.mru, pane_mode: "maximized")
+        expect(cs_header_buttons(60, "maximized").len()).to_equal(0)
+        expect(_cs_live_layout_snapshot(60, 20, 7, "maximized", false).controls.len()).to_equal(0)
+        val row0 = cs_frame_rows(dmax, 60, 20, "12:00", false)[0]
+        expect(row0.contains("[MAXIMIZED]")).to_equal(true)
+        expect(row0.contains("[+new]")).to_equal(false)
+
+
+# --- header status never cut by buttons; remote rows hit-test ----------------
+fn _hdr_short_dash() -> CsDashboard:
+    CsDashboard(session: "c", manager_status: "connected", agents: [],
+        selected: -1, input: "", log: [], screen: [], pins: [], mru: [])
+
+describe "cs header status vs buttons":
+    it "keeps '0 running' whole and clear of the buttons at widths 30..60":
+        val d = _hdr_short_dash()
+        val status_w = cs_header_status_w(d)
+        var w = 30
+        while w <= 60:
+            val row0 = cs_frame_rows(d, w, 20, "", false)[0]
+            if w >= status_w:
+                expect(row0.contains("0 running")).to_equal(true)
+            for btn in cs_header_buttons(w, "split", status_w):
+                expect(btn.x >= status_w + 1).to_equal(true)
+            w = w + 1
+
+describe "cs remote screen mouse rows":
+    it "hits and forwards the first painted remote row in split and maximized":
+        for mode in ["split", "maximized"]:
+            val layout = _cs_live_layout_snapshot(120, 30, 7, mode, true)
+            val row_painted = cs_frame_rows(_hdr_short_dash(), 120, 30, "", false, ["REMOTE-A", "REMOTE-B"])
+            expect(row_painted[1].contains("REMOTE-A")).to_equal(true)
+            val col = layout.terminal_rect.x + 1
+            val p = route_mouse_event_v1(new_mouse_router_state_v1(), layout, _hdr_mouse(CaretMouseKindV1.Press, col, 1), true, true)
+            expect(p.forward_seq).to_equal("\x1b[<0;2;1M")
+            val last = route_mouse_event_v1(new_mouse_router_state_v1(), layout, _hdr_mouse(CaretMouseKindV1.Press, col, 26), true, true)
+            expect(last.forward_seq != "").to_equal(true)
+            expect(layout.terminal_rect.h).to_equal(cs_agent_area(120, 30).1)
+            val past = route_mouse_event_v1(new_mouse_router_state_v1(), layout, _hdr_mouse(CaretMouseKindV1.Press, col, 29), true, true)
+            expect(past.forward_seq).to_equal("")
+
+describe "cs header buttons agree with the painted dashboard":
+    it "snapshot controls sit on the painted button labels at widths 30..70":
+        val d = CsDashboard(session: "c", manager_status: "connected \u00b7 focus: terminal \u00b7 a2ui live", agents: [],
+            selected: -1, input: "", log: [], screen: [], pins: [], mru: [])
+        val sw = cs_header_status_w(d)
+        var w = 30
+        while w <= 70:
+            val row0 = cs_frame_rows(d, w, 20, "", false)[0]
+            val layout = _cs_live_layout_snapshot(w, 20, 1, "split", false, sw)
+            for c in layout.controls:
+                val label = if c.control_id == "topbar:host_picker": "[hosts]" else: "[+new]"
+                expect(row0.slice(c.rect.x, c.rect.x + c.rect.w)).to_equal(label)
+            w = w + 1
+
+
+describe "cs composer rect equals the painted composer rows":
+    it "keeps the last pane row clear of the composer in every layout":
+        val cases: [(i64, i64, text, bool)] = [
+            (120, 30, "split", false), (120, 30, "split", true),
+            (120, 30, "maximized", false), (120, 30, "maximized", true),
+            (120, 30, "minimized", false), (40, 20, "split", false), (40, 20, "split", true)]
+        for c in cases:
+            val (cols, rows, mode, remote) = c
+            val layout = _cs_live_layout_snapshot(cols, rows, 7, mode, remote)
+            val dash = CsDashboard(session: "c", manager_status: "connected", agents: [],
+                selected: -1, input: "", log: [], screen: [], pins: [], mru: [], pane_mode: mode)
+            val frame = cs_frame_rows(dash, cols, rows, "", false, if remote: ["R"] else: [])
+            val painted = if frame[frame.len() - 2].contains("/launch"): 2 else: 1
+            expect(frame.len()).to_equal(rows)
+            expect(layout.composer_rect.h).to_equal(painted)
+            expect(layout.composer_rect.y).to_equal(rows - painted)
+            val pane = if layout.terminal_rect.w > 0: layout.terminal_rect else: layout.roster_rect
+            expect(pane.y + pane.h <= layout.composer_rect.y).to_equal(true)
+            val col = pane.x + 1
+            if layout.terminal_rect.w > 0:
+                val last_row = pane.y + pane.h - 1
+                val hit = route_mouse_event_v1(new_mouse_router_state_v1(), layout, _hdr_mouse(CaretMouseKindV1.Press, col, last_row), true, true)
+                expect(hit.forward_seq != "").to_equal(true)
+            var r = layout.composer_rect.y
+            while r < rows:
+                val on_composer = route_mouse_event_v1(new_mouse_router_state_v1(), layout, _hdr_mouse(CaretMouseKindV1.Press, 1, r), true, true)
+                expect(on_composer.forward_seq).to_equal("")
+                r = r + 1

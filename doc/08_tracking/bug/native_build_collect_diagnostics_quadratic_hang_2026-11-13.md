@@ -1,6 +1,6 @@
 # native-build diagnostic collection hangs O(n²): index-of-from-offset rescans the whole prefix per line
 
-- Status: fix landed 2026-11-13 (PR pending reference in row)
+- Status: fixed — verified 2026-12-16 (linear on the seed lane; runtime root cause gone)
 - Found: 2026-11-13
 - Component: `src/app/cli/native_build_main.spl`
   (`native_build_collect_diagnostics`, stderr-truncation path of
@@ -64,3 +64,34 @@ built from this source no longer hit the hang regardless of runtime.
 - Sample of hung pid: `/tmp/stage3-hang.sample` (call graph above).
 - Lane log frozen after `aot:bootstrap_fixed:done`;
   `stage3-native-build.log` = 121 MiB, last write ~7 h before kill.
+
+## Verification 2026-12-16
+
+Rust seed `bin/local/simple` (sha256 `54d7f96f51a6733b`, interpreter
+fallback), release `c1333a9027d` plus specs `1795a659508`, `MemoryMax=16G`.
+
+| stream | bytes | collect time |
+|---|---|---|
+| 100 lines | 6,637 | 0.81 s |
+| 2,000 lines | 136,785 | 16.98 s |
+| 8,000 lines | 550,473 | 67.31 s |
+
+4.02x the bytes costs 3.97x the time, so the scan is linear. The runtime
+root cause is also gone: `rt_text_find` takes a byte start offset (owner
+decision 2026-11-13, `runtime_native.c` `rt_text_find`), and the old
+`index_of` loop measures linear too (3.6 / 14.7 / 59.0 MB: 0.13 / 0.53 /
+2.12 s). The pre-fix runtime is not deployed anywhere, so no same-day red.
+
+- Reproducer: `test/01_unit/app/cli/native_build_collect_diagnostics_scale_spec.spl`
+  (2/2; 250 -> 2000 lines cost 2.07 s -> 16.83 s, ratio 8.1 for 8x data, bound 24).
+- Prevention: `test/01_unit/lib/text/index_of_byte_offset_cost_spec.spl`
+  (3/3; `index_of` from near the end of an 8 MiB ASCII and non-ASCII text
+  costs the same as from near the start).
+
+Not blocking, recorded: the seed-interpreter throughput is ~8 KB/s (23
+needles, per-byte `byte_at` scan), so an interpreted 121 MiB stream would
+still take ~4 h. `str_split`'s non-ASCII branch now costs 2x the time and
+4.4x the RSS of a plain `index_of` loop (59.8 MB: 4.38 s / 1.37 GB against
+2.14 s / 0.31 GB). Pure-Simple Stage 2 `ac3dfbf80fd2` could not run any probe:
+`use std.common.string_core` SIGSEGVs, and `use app.io.env_ops` grew to 32 GB
+(see `release_stage2_parse_rss_jump_7gb_2026-12-14`).
