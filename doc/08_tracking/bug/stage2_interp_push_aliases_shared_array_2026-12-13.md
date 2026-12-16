@@ -45,7 +45,7 @@ handle mutation and passed shared, owned, re-shared and loop-copy checks
 using the production helpers. Four walker cases cover these alias lifetimes.
 The rebuilt Stage 2 reproducer and memory measurements remain outstanding.
 
-## Perf cost of call ownership transfer (todo 1479)
+## Perf cost of call ownership transfer (todo 1507)
 
 Probe `e1_perf.spl` (n=30000 mut-param fill, `add(xs, i)` + `xs.push(i)`),
 each Stage 2 run under `systemd-run --user --scope -p MemoryMax=10G`, with the
@@ -65,7 +65,7 @@ run order alternated:
 The transfer bookkeeping added 12-34% wall and up to 10% peak RSS to e1 before
 the perf cuts (call-site re-read gating, owned-scan scope bound, no copy-out
 flag lists); after them it is +21% wall and +5% peak RSS.
-Todo 1479 tracks the work to
+Todo 1507 tracks the work to
 recover it. Raw logs: `~/.claude/handover/sub4-20261213/s2new_3221869/`, `s2new_a5806bd/` and `s2new_cd60310/`.
 
 ## Call-path cost after the pay-for-use cuts (2026-12-15)
