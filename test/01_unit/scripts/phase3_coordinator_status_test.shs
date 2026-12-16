@@ -22,7 +22,8 @@ set -eu
 [ -z "${UNRELATED_TEST_VAR:-}" ]
 [ "$SIMPLE_PHASE_RSS" = "$SIMPLE_EXPECTED_RSS" ]
 if [ "$SIMPLE_PHASE_RSS" = 1 ]; then
-    [ ! -e "$SIMPLE_RECEIPT" ]
+    [ -f "$SIMPLE_RECEIPT" ]
+    grep -Fxq '  state: "running"' "$SIMPLE_RECEIPT"
 fi
 echo "producer invoked"
 if [ "$3" = signal ]; then kill -TERM "$$"; fi
@@ -36,6 +37,7 @@ check_phase() {
     run_guarded_cmd "$1" "$log" "$producer" native-build "entry with spaces" "$2" || rc=$?
     if [ "$2" = signal ]; then [ "$rc" -gt 128 ]; else [ "$rc" = "$2" ]; fi
     grep -Fxq 'producer invoked' "$log"
+    grep -Fxq '  state: "completed"' "$SIMPLE_RECEIPT"
     grep -Fxq "  phase: \"$1\"" "$SIMPLE_RECEIPT"
     grep -Fxq "  shell_exit_status: $rc" "$SIMPLE_RECEIPT"
     grep -Fxq '  native_exit_status: "unobserved"' "$SIMPLE_RECEIPT"
@@ -51,12 +53,21 @@ export SIMPLE_EXPECTED_RSS=0
 run_guarded_cmd P4-cli-release "$log" "$producer" native-build "entry with spaces" 0
 [ ! -e "$SIMPLE_RECEIPT" ]
 
-# The wrapper must preserve a failed build's status even if publishing fails.
+# The wrapper must preserve a failed build's status even if post-run publishing fails.
 export SIMPLE_EXPECTED_RSS=1
-mktemp() { return 1; }
+REAL_MKTEMP=$(command -v mktemp)
+MKTEMP_COUNT_FILE="$work/mktemp_calls"
+: > "$MKTEMP_COUNT_FILE"
+mktemp() {
+    if [ -s "$MKTEMP_COUNT_FILE" ]; then
+        return 1
+    fi
+    printf '1\n' > "$MKTEMP_COUNT_FILE"
+    "$REAL_MKTEMP" "$@"
+}
 rc=0
 run_guarded_cmd P3b "$log" "$producer" native-build "entry with spaces" 26 2>"$work/error" || rc=$?
 [ "$rc" = 26 ]
 grep -Fq 'cannot publish coordinator status' "$work/error"
-[ ! -e "$SIMPLE_RECEIPT" ]
+grep -Fxq '  state: "running"' "$SIMPLE_RECEIPT"
 echo "PASS — 5 Phase 3 coordinator status controls checked"
