@@ -1,6 +1,6 @@
 # `src/lib/common/c_parser/` is specced by 56 system-test examples but has never existed (2026-08-04)
 
-Status: OPEN (P2)
+Status: VERIFICATION_PENDING (P2) — `src/lib/common/c_parser/` and `c_import` implemented and passing 91 system + 41 unit examples on deployed seed `380c1296513`; self-hosted/native verification pending under TODO 1253.
 Status re-verified 2026-08-17 by source inspection (triage shard 00).
 **Found:** 2026-08-04
 
@@ -130,3 +130,8 @@ TODO 1254 tracks the interpreter behavior independently.
 
 Native checks and the formal TestDB closure receipts remain pending under
 TODO 1253. The bug stays open.
+
+## Triage 2026-12-16 (Wave C, deployed seed `380c1296513`)
+
+- All 4 system specs (`c_parser_spec.spl` 35/35, `import_c_defines_spec.spl` 19/19, `import_c_match_spec.spl` 14/14, `import_c_spec.spl` 23/23 — 91/91 total) and all 7 unit specs (`c_parser_{declaration_integrity,directives,header,lexer,names,preprocess,reader}_spec.spl` — 41/41 total) pass (`--mode=interpreter`).
+- Moved to `verification_pending`: TODO 1253 native import checks and self-hosted runtime verification remain pending.
