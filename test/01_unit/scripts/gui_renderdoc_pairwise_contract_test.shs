@@ -1,0 +1,235 @@
+#!/bin/sh
+set -eu
+
+ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)"
+cd "$ROOT_DIR"
+
+TMP_REL="build/.tmp-gui-renderdoc-pairwise.$$"
+mkdir -p "$TMP_REL"
+trap 'rm -rf "$ROOT_DIR/$TMP_REL"' EXIT HUP INT TERM
+
+DIFF_ARGB="$ROOT_DIR/tools/pixel_compare/diff_argb.js"
+CHECK_SCRIPT="$ROOT_DIR/scripts/check/check-gui-renderdoc-feature-coverage-status.shs"
+FIXTURE_HTML="$ROOT_DIR/test/fixtures/html_css/generated_gui_vulkan_renderdoc_fixture.html"
+AUTOCAPTURE_C="$ROOT_DIR/scripts/tool/renderdoc-vulkan-autocapture.c"
+AUTOCAPTURE_SPEC="$ROOT_DIR/test/03_system/check/renderdoc_vulkan_autocapture_spec.spl"
+
+fail() {
+    echo "FAIL: $*" >&2
+    exit 1
+}
+
+require_text() {
+    needle="$1"
+    file="$2"
+    grep -F -- "$needle" "$file" >/dev/null || fail "missing '$needle' in $file"
+}
+
+reject_text() {
+    needle="$1"
+    file="$2"
+    if grep -F -- "$needle" "$file" >/dev/null; then
+        fail "unexpected '$needle' in $file"
+    fi
+}
+
+# 1. ARGB dimension and pixel element validation (diff_argb.js)
+argb_dir="$TMP_REL/argb"
+mkdir -p "$argb_dir"
+printf '{"width":2,"height":2,"producer":"valid","pixels":[0,1,2,3]}\n' >"$argb_dir/valid.json"
+printf '{"width":2,"height":2,"producer":"valid2","pixels":[0,1,2,3]}\n' >"$argb_dir/valid2.json"
+printf '{"width":"2","height":2,"producer":"invalid","pixels":[0,1,2,3]}\n' >"$argb_dir/string-width.json"
+printf '{"width":"2","height":2,"producer":"invalid2","pixels":[0,1,2,3]}\n' >"$argb_dir/string-width2.json"
+printf '{"width":2,"height":2,"pixels":[0,1,2,"3"]}\n' >"$argb_dir/string.json"
+printf '{"width":2,"height":2,"pixels":[0,1,2,null]}\n' >"$argb_dir/null.json"
+printf '{"width":2,"height":2,"pixels":[0,1,2,3.5]}\n' >"$argb_dir/float.json"
+printf '{"width":2,"height":2,"pixels":[0,1,2,-1]}\n' >"$argb_dir/negative.json"
+printf '{"width":2,"height":2,"pixels":[0,1,2,4294967296]}\n' >"$argb_dir/overflow.json"
+
+if node "$DIFF_ARGB" "$argb_dir/valid.json" "$argb_dir/string-width.json" >"$argb_dir/strw.out" 2>"$argb_dir/strw.err"; then
+    fail "expected string-width mismatch to fail"
+fi
+require_text "Size mismatch" "$argb_dir/strw.err"
+
+if node "$DIFF_ARGB" "$argb_dir/string-width.json" "$argb_dir/string-width2.json" >"$argb_dir/strw2.out" 2>"$argb_dir/strw2.err"; then
+    fail "expected matching string dimensions to fail"
+fi
+require_text "Invalid ARGB dimensions" "$argb_dir/strw2.err"
+
+for bad in string null float negative overflow; do
+    if node "$DIFF_ARGB" "$argb_dir/valid.json" "$argb_dir/$bad.json" >"$argb_dir/$bad.out" 2>"$argb_dir/$bad.err"; then
+        fail "expected non-u32 ARGB fixture '$bad' to fail"
+    fi
+    require_text "Invalid ARGB pixel value" "$argb_dir/$bad.err"
+done
+
+node "$DIFF_ARGB" "$argb_dir/valid.json" "$argb_dir/valid2.json" >"$argb_dir/ok.out" 2>"$argb_dir/ok.err" || fail "expected valid ARGB comparison to succeed"
+require_text "differing=0 (0.00%)" "$argb_dir/ok.out"
+
+# 2. Shared Vulkan capture fixture determinism
+require_text "#rdoc-frame-pulse" "$FIXTURE_HTML"
+require_text "#rdoc-webgl-pulse" "$FIXTURE_HTML"
+require_text "display: none;" "$FIXTURE_HTML"
+require_text "background-color: #2363eb;" "$FIXTURE_HTML"
+require_text "gl.clearColor(35 / 255, 99 / 255, 235 / 255, 1);" "$FIXTURE_HTML"
+reject_text "window.requestAnimationFrame(frame)" "$FIXTURE_HTML"
+reject_text "animation: rdoc-capture-pulse" "$FIXTURE_HTML"
+reject_text "tick = (tick +" "$FIXTURE_HTML"
+
+# 3. Pairwise status gate contract (check-gui-renderdoc-feature-coverage-status.shs)
+run_pairwise_case() {
+    case_name="$1"
+    ec_mismatch="$2"
+    ec_status="$3"
+    case_dir="$TMP_REL/pairwise-$case_name"
+    mkdir -p "$case_dir/run" "$case_dir/simple" "$case_dir/out"
+
+    printf '{"width":1280,"height":720,"format":"argb-u32","producer":"electron-vulkan-capture","pixels":[4294967295]}\n' >"$case_dir/run/electron_argb.json"
+    printf '{"width":1280,"height":720,"format":"argb-u32","producer":"chrome-vulkan-capture","pixels":[4294967295]}\n' >"$case_dir/run/chrome_argb.json"
+    printf '{"width":1280,"height":720,"format":"argb-u32","producer":"simple-vulkan-web2d","pixels":[4294967295]}\n' >"$case_dir/run/simple_argb.json"
+    printf '{"gpu_info":{"gpu":{"auxAttributes":{"hardwareSupportsVulkan":true,"displayType":"ANGLE_VULKAN"}}}}\n' >"$case_dir/run/chrome_argb_proof.json"
+    printf 'P6\n1 1\n255\n\0\0\0' >"$case_dir/run/electron_chrome_diff.ppm"
+    printf 'P6\n1 1\n255\n\0\0\0' >"$case_dir/run/electron_simple_diff.ppm"
+    printf 'P6\n1 1\n255\n\0\0\0' >"$case_dir/run/chrome_simple_diff.ppm"
+    printf 'mismatch_count=%s\n' "$ec_mismatch" >"$case_dir/run/electron_chrome_diff.env"
+    printf 'mismatch_count=0\n' >"$case_dir/run/electron_simple_diff.env"
+    printf 'mismatch_count=0\n' >"$case_dir/run/chrome_simple_diff.env"
+    printf 'gui_web_2d_vulkan_mode=--check\n' >"$case_dir/setup.env"
+
+    cat >"$case_dir/simple/evidence.env" <<'EOF'
+vulkan_engine2d_readback_status=pass
+vulkan_engine2d_readback_reason=pass
+vulkan_engine2d_readback_spec_status=pass
+vulkan_engine2d_readback_clear_status=pass
+vulkan_engine2d_readback_rect_status=pass
+vulkan_engine2d_readback_clear_mismatches=0
+vulkan_engine2d_readback_rect_mismatches=0
+vulkan_engine2d_readback_blur_or_tolerance_used=false
+vulkan_engine2d_readback_vulkan_strict_exit_code=0
+vulkan_engine2d_readback_cpu_vulkan_parity_exit_code=0
+EOF
+
+    cat >"$case_dir/run/evidence.env" <<EOF
+gui_web_2d_vulkan_mode=--run
+gui_web_2d_vulkan_html_path=test/fixtures/html_css/generated_gui_vulkan_renderdoc_fixture.html
+gui_web_2d_vulkan_width=1280
+gui_web_2d_vulkan_height=720
+gui_web_2d_vulkan_simple_status=pass
+gui_web_2d_vulkan_simple_reason=pass
+gui_web_2d_vulkan_simple_evidence_env=$case_dir/simple/evidence.env
+gui_web_2d_vulkan_simple_probe_status=Initialized
+gui_web_2d_vulkan_simple_backend_name=vulkan
+gui_web_2d_vulkan_electron_argb_status=pass
+gui_web_2d_vulkan_electron_argb_path=$case_dir/run/electron_argb.json
+gui_web_2d_vulkan_electron_argb_width=1280
+gui_web_2d_vulkan_electron_argb_height=720
+gui_web_2d_vulkan_electron_argb_nonblank_pixel_count=1
+gui_web_2d_vulkan_electron_argb_checksum=4294967295
+gui_web_2d_vulkan_electron_argb_weighted_checksum=4294967295
+gui_web_2d_vulkan_chrome_argb_status=pass
+gui_web_2d_vulkan_chrome_argb_path=$case_dir/run/chrome_argb.json
+gui_web_2d_vulkan_chrome_argb_proof=$case_dir/run/chrome_argb_proof.json
+gui_web_2d_vulkan_chrome_argb_width=1280
+gui_web_2d_vulkan_chrome_argb_height=720
+gui_web_2d_vulkan_chrome_argb_nonblank_pixel_count=1
+gui_web_2d_vulkan_chrome_argb_checksum=4294967295
+gui_web_2d_vulkan_chrome_argb_weighted_checksum=4294967295
+gui_web_2d_vulkan_simple_argb_status=pass
+gui_web_2d_vulkan_simple_argb_path=$case_dir/run/simple_argb.json
+gui_web_2d_vulkan_simple_argb_width=1280
+gui_web_2d_vulkan_simple_argb_height=720
+gui_web_2d_vulkan_simple_argb_nonblank_pixel_count=1
+gui_web_2d_vulkan_simple_argb_checksum=4294967295
+gui_web_2d_vulkan_simple_argb_weighted_checksum=4294967295
+gui_web_2d_vulkan_electron_chrome_diff_status=$ec_status
+gui_web_2d_vulkan_electron_chrome_diff_reason=pass
+gui_web_2d_vulkan_electron_chrome_mismatch_count=$ec_mismatch
+gui_web_2d_vulkan_electron_chrome_diff_path=$case_dir/run/electron_chrome_diff.ppm
+gui_web_2d_vulkan_electron_simple_diff_status=pass
+gui_web_2d_vulkan_electron_simple_diff_reason=pass
+gui_web_2d_vulkan_electron_simple_mismatch_count=0
+gui_web_2d_vulkan_electron_simple_diff_path=$case_dir/run/electron_simple_diff.ppm
+gui_web_2d_vulkan_chrome_simple_diff_status=pass
+gui_web_2d_vulkan_chrome_simple_diff_reason=pass
+gui_web_2d_vulkan_chrome_simple_mismatch_count=0
+gui_web_2d_vulkan_chrome_simple_diff_path=$case_dir/run/chrome_simple_diff.ppm
+EOF
+
+    GUI_ELECTRON_ARGB_HOST_OS=Linux \
+    GUI_WEB_2D_VULKAN_ENV="$case_dir/setup.env" \
+    GUI_WEB_2D_VULKAN_RUN_EVIDENCE_ENV="$case_dir/run/evidence.env" \
+    WEB_WM_MODERN_SHELL_EVIDENCE_ENV="$case_dir/unused-wm.env" \
+    GUI_RENDERDOC_AGGREGATE_STATIC_CACHE_DIR="$TMP_REL/static-cache" \
+    GUI_RENDERDOC_AGGREGATE_PRINT_ENV=0 \
+    BUILD_DIR="$case_dir/out" \
+    REPORT_PATH="$case_dir/report.md" \
+    sh "$CHECK_SCRIPT"
+}
+
+run_pairwise_case malformed "not-a-number" "pass"
+malformed_env="$TMP_REL/pairwise-malformed/out/evidence.env"
+require_text "gui_web_2d_vulkan_electron_chrome_mismatch_count=not-a-number" "$malformed_env"
+require_text "gui_web_2d_vulkan_electron_chrome_pairwise_diff_status=fail" "$malformed_env"
+require_text "gui_web_2d_vulkan_electron_simple_pairwise_diff_status=pass" "$malformed_env"
+require_text "gui_web_2d_vulkan_chrome_simple_pairwise_diff_status=pass" "$malformed_env"
+require_text "gui_web_2d_vulkan_pixel_comparison_status=fail" "$malformed_env"
+require_text "gui_web_2d_vulkan_pixel_comparison_mode=pairwise-argb-diff-mismatch" "$malformed_env"
+
+run_pairwise_case nonzero "5" "pass"
+nonzero_env="$TMP_REL/pairwise-nonzero/out/evidence.env"
+require_text "gui_web_2d_vulkan_electron_chrome_pairwise_diff_status=fail" "$nonzero_env"
+require_text "gui_web_2d_vulkan_pixel_comparison_status=fail" "$nonzero_env"
+require_text "gui_web_2d_vulkan_pixel_comparison_mode=pairwise-argb-diff-mismatch" "$nonzero_env"
+
+run_pairwise_case valid "0" "pass"
+valid_env="$TMP_REL/pairwise-valid/out/evidence.env"
+require_text "gui_web_2d_vulkan_electron_chrome_pairwise_diff_status=pass" "$valid_env"
+require_text "gui_web_2d_vulkan_electron_simple_pairwise_diff_status=pass" "$valid_env"
+require_text "gui_web_2d_vulkan_chrome_simple_pairwise_diff_status=pass" "$valid_env"
+require_text "gui_web_2d_vulkan_argb_checksum_match_status=pass" "$valid_env"
+require_text "gui_web_2d_vulkan_argb_weighted_checksum_match_status=pass" "$valid_env"
+require_text "gui_web_2d_vulkan_pixel_comparison_status=pass" "$valid_env"
+require_text "gui_web_2d_vulkan_pixel_comparison_mode=pairwise-argb-diff" "$valid_env"
+
+# 4. RenderDoc autocapture stub header & source contract
+for ident in \
+    VkPhysicalDevice \
+    VkBaseOutStructure \
+    VkConformanceVersion \
+    VkInstanceCreateInfo \
+    VkDeviceCreateInfo \
+    VkAllocationCallbacks \
+    VkPhysicalDeviceProperties \
+    VkPhysicalDeviceProperties2 \
+    VkPhysicalDeviceDriverProperties \
+    VkPhysicalDeviceIDProperties \
+    VkPhysicalDeviceVulkan12Properties \
+    VkPhysicalDeviceFeatures2 \
+    VkQueueFamilyProperties \
+    VkQueueFamilyProperties2 \
+    VkExtensionProperties \
+    VkLayerProperties \
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES \
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES \
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES \
+    PFN_vkCreateInstance \
+    PFN_vkCreateDevice \
+    PFN_vkEnumeratePhysicalDevices \
+    PFN_vkGetPhysicalDeviceProperties2 \
+    PFN_vkEnumerateDeviceExtensionProperties \
+    vkCreateInstance \
+    vkEnumeratePhysicalDevices \
+    vkGetPhysicalDeviceProperties2 \
+    vkEnumerateDeviceExtensionProperties
+do
+    require_text "$ident" "$AUTOCAPTURE_SPEC"
+done
+
+require_text "capture_start_source = source" "$AUTOCAPTURE_C"
+require_text "capture_end_source = source" "$AUTOCAPTURE_C"
+require_text "rdoc_autocapture_summary=status:%s" "$AUTOCAPTURE_C"
+require_text "egl_vk_lock:%llu" "$AUTOCAPTURE_C"
+require_text "egl_vk_unlock:%llu" "$AUTOCAPTURE_C"
+require_text "proc_trace:%llu" "$AUTOCAPTURE_C"
+
+echo "PASS: gui_renderdoc_pairwise_contract_test"

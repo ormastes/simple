@@ -16,7 +16,10 @@ use common.ui.semantic_contract.{
 }
 use common.ui.web_render_api.{WEB_RENDER_TARGET_HEADLESS, web_render_capabilities_for_target}
 use app.ui.render.html_widgets.{render_html_tree}
-use app.ui.none.event_queue.{UiNoneEventQueue}
+use app.ui.none.event_queue.{
+    UiNoneEventQueue, UiNoneDequeueResult, ui_none_event_queue_push,
+    ui_none_event_queue_push_all, ui_none_event_queue_dequeue
+}
 
 # Keep enough snapshots for test diagnostics without retaining one complete
 # HTML document for every event processed by a long-lived headless session.
@@ -60,11 +63,19 @@ class NoneBackend:
     me render(state: UIState) -> Result<bool, text>:
         val html = render_html_tree(state.tree.root_node(), state)
         self.last_rendered_html = html
+        val prev_history = self.render_history
         val history_slot = self.total_render_count % NONE_RENDER_HISTORY_CAPACITY
-        if self.render_history.len() < NONE_RENDER_HISTORY_CAPACITY:
-            self.render_history.push(html)
+        var next_history: [text] = []
+        if prev_history.len() < NONE_RENDER_HISTORY_CAPACITY:
+            for item in prev_history:
+                next_history.push(item)
+            next_history.push(html)
         else:
-            self.render_history[history_slot] = html
+            var slot_idx: i32 = 0
+            while slot_idx < prev_history.len():
+                next_history.push(if slot_idx == history_slot: html else: prev_history[slot_idx])
+                slot_idx = slot_idx + 1
+        self.render_history = next_history
         self.total_render_count = self.total_render_count + 1
         return Ok(true)
 
@@ -74,7 +85,9 @@ class NoneBackend:
     # --- Events ---
 
     me poll_event(timeout_ms: i32) -> UIEvent?:
-        return self.event_queue.dequeue()
+        val res = ui_none_event_queue_dequeue(self.event_queue)
+        self.event_queue = res.queue
+        return res.event
 
     # --- Capabilities ---
 
@@ -109,10 +122,10 @@ class NoneBackend:
     # --- Test Helpers ---
 
     me inject_event(event: UIEvent):
-        self.event_queue.push(event)
+        self.event_queue = ui_none_event_queue_push(self.event_queue, event)
 
     me inject_events(events: [UIEvent]):
-        self.event_queue.push_all(events)
+        self.event_queue = ui_none_event_queue_push_all(self.event_queue, events)
 
     fn render_count() -> i32:
         return self.total_render_count

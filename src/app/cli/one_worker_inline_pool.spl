@@ -1,0 +1,257 @@
+# Pure policy, env-guard, and ledger-outcome synthesis helpers for the 1-worker
+# inline file-worker pool.
+#
+# When `run_file_worker_pool_v1` admits `parallel == 1`, spawning a separate
+# `--file-worker=0/1` OS process only creates a ~2.6 GB middleman process that
+# blocks waiting for its single compile child. Running that single `0/1` worker
+# loop in-process inside the coordinator eliminates the middleman OS process
+# while preserving identical ledger seals, receipts, error propagation, and
+# environment-variable restoration.
+#
+# Leaf module: zero compiler.driver.* or native_build_main imports.
+
+use app.io.env_ops.{env_get, env_set, env_unset}
+use std.nogc_async_mut.io.env_ops.{env_get_nullable}
+
+pub const ONE_WORKER_INLINE_POOL_ENV: text = "SIMPLE_FILE_WORKER_INLINE_POOL"
+pub const ONE_WORKER_INLINE_ROLE_SPEC: text = "0/1"
+pub const ONE_WORKER_INLINE_ROLE_FLAG: text = "--file-worker=0/1"
+pub const ONE_WORKER_INLINE_OWNER: text = "0/1@0"
+pub const ONE_WORKER_INLINE_FIRST_ERROR_PREFIX: text = "[file-worker] first-error "
+
+@allow(primitive_api) # reason: captures explicit env presence flag without storing Option<text> in struct fields
+pub struct OneWorkerInlineEnvEntry:
+    key: text
+    present: bool
+    value: text
+
+pub struct OneWorkerInlineEnvSnapshot:
+    entries: [OneWorkerInlineEnvEntry]
+
+@allow(primitive_api) # reason: captures env installation status and worker exit code without tuple destructuring
+pub struct OneWorkerInlineRunResult:
+    env_installed: bool
+    worker_code: i64
+
+@allow(primitive_api) # reason: inline-pool synthesis mirrors LedgerShardRunV1 scalar outcome fields without importing native_build_main
+pub struct OneWorkerInlinePoolOutcome:
+    code: i64
+    failed_modules: i64
+    total_claims: i64
+    blocked_reason: text
+    all_stopped: bool
+    refused_before_spawn: bool
+    first_error: text
+    done_workers: i64
+    failed_workers: i64
+    peak_live: i64
+    should_block_ledger: bool
+    block_ledger_reason: text
+
+# Policy helper: true when `run_file_worker_pool_v1` should run the single
+# `0/1` worker loop in-process inside the coordinator (`parallel == 1`, unless
+# explicitly disabled via `SIMPLE_FILE_WORKER_INLINE_POOL=0|off|false`).
+# Multi-worker pools (`parallel >= 2`) keep external `run_ledger_shards`.
+@allow(primitive_api) # reason: worker pool parallelism count and opt-out toggle
+pub fn one_worker_inline_pool_selected(parallel: i64, inline_env: text = "") -> bool:
+    val toggle = inline_env.trim().to_lower()
+    if toggle == "0" or toggle == "off" or toggle == "false":
+        return false
+    parallel == 1
+
+@allow(primitive_api) # reason: worker pool parallelism count and opt-out toggle
+pub fn one_worker_inline_pool_uses_external(parallel: i64, inline_env: text = "") -> bool:
+    parallel >= 1 and not one_worker_inline_pool_selected(parallel, inline_env)
+
+@allow(primitive_api) # reason: formats worker role "index/count" from integer indices
+pub fn one_worker_inline_pool_role_spec(index: i64, count: i64) -> text:
+    "{index}/{count}"
+
+@allow(primitive_api) # reason: formats ledger owner "index/count@generation" from integer indices
+pub fn one_worker_inline_pool_owner_id(index: i64, count: i64, generation: i64) -> text:
+    "{index}/{count}@{generation}"
+
+# Build `--file-worker=0/1` worker argv from coordinator `base`, stripping
+# any existing `--file-worker` flag first so exactly one role flag is present.
+pub fn one_worker_inline_pool_worker_args(base: [text]) -> [text]:
+    var out: [text] = []
+    for arg in base:
+        if arg == "--file-worker" or arg.starts_with("--file-worker="):
+            continue
+        out.push(arg)
+    out.push(ONE_WORKER_INLINE_ROLE_FLAG)
+    out
+
+# Extract `first_error` payload matching `run_ledger_shards` (strips the
+# `[file-worker] first-error ` prefix when present).
+pub fn one_worker_inline_pool_extract_first_error(first_error_line: text) -> text:
+    if first_error_line.starts_with(ONE_WORKER_INLINE_FIRST_ERROR_PREFIX):
+        return first_error_line.substring(
+            ONE_WORKER_INLINE_FIRST_ERROR_PREFIX.byte_len(),
+            first_error_line.byte_len())
+    first_error_line
+
+# All worker-scoped environment keys that may be set or cleared during an
+# in-process `run_native_file_worker_v1` invocation. Saving and restoring every
+# key via `native_build_env_restore_v1` guarantees no stray empty keys leak into
+# the coordinator's subsequent link/fingerprint environment.
+pub fn one_worker_inline_pool_env_keys() -> [text]:
+    [
+        "SIMPLE_FILE_WORKER_QUEUE",
+        "SIMPLE_FILE_WORKER_OWNER",
+        "SIMPLE_FILE_WORKER_HIR_QUEUE",
+        "SIMPLE_GLOBAL_DATASET_MAX_BYTES",
+        "SIMPLE_NATIVE_FILE_WORKERS",
+        "SIMPLE_FILE_WORKER_UNIT",
+        "SIMPLE_UNIT_TLDR_ROOT",
+        "SIMPLE_HIR_SHARD_QUEUE",
+        "SIMPLE_HIR_SHARD_OWNER",
+        "SIMPLE_HIR_SHARD_CLAIM_LIMIT",
+        "SIMPLE_MIR_SHARD",
+        "SIMPLE_MIR_SHARD_QUEUE",
+        "SIMPLE_MIR_SHARD_OWNER",
+        "SIMPLE_NATIVE_WORKER_CHILD_PARENT_PID",
+        "SIMPLE_NATIVE_BUILD_WORKER",
+        "SIMPLE_FILE_WORKER_BATCH"
+    ]
+
+pub fn one_worker_inline_pool_save_env(extra_keys: [text] = []) -> OneWorkerInlineEnvSnapshot:
+    val absent_sentinel = "__ONE_WORKER_INLINE_ENV_ABSENT__"
+    var seen: [text] = []
+    var entries: [OneWorkerInlineEnvEntry] = []
+    for k in one_worker_inline_pool_env_keys():
+        if k != "" and not seen.contains(k):
+            seen.push(k)
+            val current = env_get(k)
+            if current != "":
+                entries.push(OneWorkerInlineEnvEntry(key: k, present: true, value: current))
+            else:
+                val resolved = env_get_nullable(k) ?? absent_sentinel
+                if resolved != absent_sentinel:
+                    entries.push(OneWorkerInlineEnvEntry(key: k, present: true, value: resolved))
+                else:
+                    entries.push(OneWorkerInlineEnvEntry(key: k, present: false, value: ""))
+    for k in extra_keys:
+        if k != "" and not seen.contains(k):
+            seen.push(k)
+            val current = env_get(k)
+            if current != "":
+                entries.push(OneWorkerInlineEnvEntry(key: k, present: true, value: current))
+            else:
+                val resolved = env_get_nullable(k) ?? absent_sentinel
+                if resolved != absent_sentinel:
+                    entries.push(OneWorkerInlineEnvEntry(key: k, present: true, value: resolved))
+                else:
+                    entries.push(OneWorkerInlineEnvEntry(key: k, present: false, value: ""))
+    OneWorkerInlineEnvSnapshot(entries: entries)
+
+pub fn one_worker_inline_pool_restore_env(snapshot: OneWorkerInlineEnvSnapshot):
+    for entry in snapshot.entries:
+        if entry.present:
+            env_set(entry.key, entry.value)
+        else:
+            val _removed = env_unset(entry.key)
+            # If the host runtime's env_unset is a no-op (leaves a non-empty value),
+            # clear to "" so stale worker/queue values never leak. In native builds
+            # where env_unset succeeds, env_get is "" and the key stays truly absent.
+            if env_get(entry.key) != "":
+                env_set(entry.key, "")
+
+@allow(primitive_api) # reason: installs inline worker queue/owner/hir-queue/dataset-cap env vars and returns install status
+pub fn one_worker_inline_pool_install_env(
+    queue_env: text,
+    queue_dir: text,
+    owner_env: text,
+    owner: text,
+    hir_queue_env: text,
+    hir_queue: text,
+    dataset_cap_bytes: i64
+) -> bool:
+    if not env_set(queue_env, queue_dir):
+        return false
+    if not env_set(owner_env, owner):
+        return false
+    if not env_set(hir_queue_env, hir_queue):
+        return false
+    if dataset_cap_bytes > 0:
+        if not env_set("SIMPLE_GLOBAL_DATASET_MAX_BYTES", "{dataset_cap_bytes}"):
+            return false
+    true
+
+# Run an inline `0/1` worker callback with worker env vars installed and
+# unconditionally restored on both pass and fail.
+@allow(primitive_api) # reason: passes dataset cap byte limit and returns env-install/exit-code result struct
+pub fn one_worker_inline_pool_run_with_env(
+    queue_env: text,
+    queue_dir: text,
+    owner_env: text,
+    owner: text,
+    hir_queue_env: text,
+    hir_queue: text,
+    dataset_cap_bytes: i64,
+    worker_args: [text],
+    worker_fn: fn([text]) -> i64
+) -> OneWorkerInlineRunResult:
+    val snapshot = one_worker_inline_pool_save_env([queue_env, owner_env, hir_queue_env])
+    val ok = one_worker_inline_pool_install_env(
+        queue_env, queue_dir, owner_env, owner, hir_queue_env, hir_queue, dataset_cap_bytes)
+    if not ok:
+        one_worker_inline_pool_restore_env(snapshot)
+        return OneWorkerInlineRunResult(env_installed: false, worker_code: 1)
+    val code = worker_fn(worker_args)
+    one_worker_inline_pool_restore_env(snapshot)
+    OneWorkerInlineRunResult(env_installed: true, worker_code: code)
+
+@allow(primitive_api) # reason: pure predicate mirroring hir_shard_recovery_reap_blocks_ledger_v1 for leaf tests
+pub fn one_worker_inline_pool_reap_blocks_ledger(code: i64, progress: i64, sealed: i64, finished: bool) -> bool:
+    if code < 0 and progress == 0 and sealed == 0 and not finished:
+        return false
+    sealed < 0 or progress < 0 or (not finished and progress == 0) or code == 0 or (code > 0 and sealed > 0)
+
+# Synthesize `LedgerShardRunV1`-equivalent outcome & block state matching
+# `run_ledger_shards` lines 2155-2316 after the single `0/1@0` worker completes.
+@allow(primitive_api) # reason: pure synthesis over scalar ledger/worker completion counts matching run_ledger_shards
+pub fn one_worker_inline_pool_synthesize_outcome(
+    owner: text,
+    worker_code: i64,
+    progress: i64,
+    sealed: i64,
+    finished: bool,
+    unfinished: i64,
+    failed_modules: i64,
+    ledger_blocked: bool,
+    ledger_blocked_reason: text,
+    first_error_line: text,
+    reap_blocks_ledger: bool
+) -> OneWorkerInlinePoolOutcome:
+    val worker_failed = worker_code != 0 or sealed != 0 or not finished
+    val done_workers: i64 = if worker_failed: 0 else: 1
+    var failed_workers: i64 = if worker_failed: 1 else: 0
+    if unfinished != 0:
+        failed_workers = failed_workers + 1
+    val should_block = worker_failed and reap_blocks_ledger
+    val block_reason_new = if should_block:
+        "incomplete worker or ledger publication: owner={owner} exit={worker_code} claimed={progress} sealed={sealed} finished={finished}"
+    else:
+        ""
+    val effective_blocked = ledger_blocked or should_block
+    val effective_blocked_reason = if ledger_blocked:
+        ledger_blocked_reason
+    else:
+        block_reason_new
+    val agg_exit: i64 = if failed_workers != 0 or failed_modules != 0: 1 else: 0
+    val final_code: i64 = if effective_blocked: 1 else: agg_exit
+    OneWorkerInlinePoolOutcome(
+        code: final_code,
+        failed_modules: failed_modules,
+        total_claims: progress,
+        blocked_reason: effective_blocked_reason,
+        all_stopped: true,
+        refused_before_spawn: false,
+        first_error: one_worker_inline_pool_extract_first_error(first_error_line),
+        done_workers: done_workers,
+        failed_workers: failed_workers,
+        peak_live: 1,
+        should_block_ledger: should_block,
+        block_ledger_reason: block_reason_new
+    )

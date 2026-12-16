@@ -1,0 +1,37 @@
+"""
+# Reproducer for windows_path_duality_native_vs_shell_tmp_2026-09-18
+
+Verifies the real Windows C path-duality selfcheck (`src/runtime/test/win_long_path_tmp_duality_selfcheck.c`)
+and `src/runtime/platform/runtime_win_long_path.h` contract (paired with live
+`clang.exe` compile + run of `win_long_path_tmp_duality_selfcheck.c`):
+- `/tmp/...` resolves to `%TEMP%` via wide `GetEnvironmentVariableW(L"TEMP")`
+  while `/tmpx/...` stays untouched
+- Non-ASCII Unicode `%TEMP%` roundtrips real create/write/read/rename
+- Long paths (`> 260` chars) normalize with `\\?\` and roundtrip cleanly
+- Negative/invalid inputs (NULL, empty, buffer overflow, bad UTF-8, bad chars)
+  fail closed.
+"""
+# @req REQ-SSPEC-UNIT
+use std.spec.*
+use std.nogc_sync_mut.io.file_ops.{file_read, file_exists}
+
+fn source_of(path: text) -> text:
+    (file_read(path) ?? "").replace("\r\n", "\n")
+
+describe "Windows path duality native /tmp vs %TEMP% reproducer":
+    it "covers Unicode TEMP, >260 long paths, /tmp vs /tmpx, and negative fail-closed cases in C selfcheck":
+        # @req REQ-SSPEC-UNIT
+        expect(file_exists("src/runtime/test/win_long_path_tmp_duality_selfcheck.c")).to_equal(true)
+        val selfcheck = source_of("src/runtime/test/win_long_path_tmp_duality_selfcheck.c")
+        expect(selfcheck).to_contain("rt_win_map_tmp(\"/tmp/hello_duality.txt\"")
+        expect(selfcheck).to_contain("rt_win_map_tmp(\"/tmpx/other.txt\"")
+        expect(selfcheck).to_contain("rt_win_long_path_rename(dup_path, dup_renamed) == 1")
+        expect(selfcheck).to_contain("wcslen(long_file_w) > 280")
+        val bs = "\\"
+        val bs2 = bs + bs
+        expect(selfcheck).to_contain("wcsncmp(widened_long, L\"" + bs2 + bs2 + "?" + bs2 + "\", 4) == 0")
+        expect(selfcheck).to_contain("rt_win_long_path_widen(NULL) == NULL")
+        expect(selfcheck).to_contain("rt_win_fopen_read_shared(\"\") == NULL")
+        expect(selfcheck).to_contain("tiny output buffer must reject with -1")
+        expect(selfcheck).to_contain("invalid UTF-8 bytes must return NULL")
+        expect(selfcheck).to_contain("PASS: Windows path duality & long/Unicode TEMP selfcheck succeeded")

@@ -14,7 +14,7 @@ use common.ui.lifecycle.{LifecycleRegistry, LifecycleEvent, new_lifecycle_regist
 use common.ui.access.{UiAccessSnapshot, UiAccessSurface, UiAccessNode, UiAccessEvent, ui_access_record_action, ui_access_lifecycle_events, ui_access_history_events, ui_access_snapshot_from_session, ui_access_snapshot_from_state, ui_access_snapshot_persistable}
 use common.ui.diff.{diff_trees, diff_trees_with}
 use common.ui.state.{update_state}
-use common.ui.surface.{SurfaceHandle, SurfaceManager, new_surface_manager}
+use common.ui.surface.{SurfaceHandle, SurfaceManager, new_surface_manager, surface_manager_active, surface_manager_update_tree, surface_manager_update_focus}
 use common.ui.window_surface_registry.{UiWindowSurfaceRegistry}
 use common.ui.profile.{ProfileResolver, ProfileSet, ProfileSetEntry, Orientation, LayoutProfile, compute_profile}
 use common.ui.capability.{Capability}
@@ -282,19 +282,23 @@ impl UISession:
 
     fn access_persisted_events(surface_id: text, count: i64) -> Result<[UiAccessEvent], text>:
         """Read persisted access events when a store is attached."""
-        if self.access_persistence.is_none():
-            return Err("no access store attached")
-        # Native dotted calls to function-valued fields can resolve as methods.
-        # See native_ui_persistence_function_field_calls_2026-09-29.md.
-        val list_events = self.access_persistence.list_events_fn
-        list_events(surface_id, count)
+        match self.access_persistence:
+            case Some(persistence):
+                # Native dotted calls to function-valued fields can resolve as methods.
+                # See native_ui_persistence_function_field_calls_2026-09-29.md.
+                val list_events = persistence.list_events_fn
+                list_events(surface_id, count)
+            case None:
+                return Err("no access store attached")
 
     fn access_search_nodes(surface_id: text, kind: text, text_query: text, limit: i64) -> Result<[UiAccessNode], text>:
         """Query persisted latest-node rows when a store is attached."""
-        if self.access_persistence.is_none():
-            return Err("no access store attached")
-        val query_nodes = self.access_persistence.query_nodes_fn
-        query_nodes(surface_id, kind, text_query, limit)
+        match self.access_persistence:
+            case Some(persistence):
+                val query_nodes = persistence.query_nodes_fn
+                query_nodes(surface_id, kind, text_query, limit)
+            case None:
+                return Err("no access store attached")
 
     me attach_access_persistence(persistence: UiAccessPersistence):
         """Attach persistence through the storage-independent access port."""
@@ -305,7 +309,8 @@ impl UISession:
 
     me dispatch(event: UIEvent):
         """Process a UI event through the state update pipeline."""
-        val surface_id = if self.surfaces.active() != "": self.surfaces.active() else: "main"
+        val active_surface = surface_manager_active(self.surfaces)
+        val surface_id = if active_surface != "": active_surface else: "main"
         var target_widget_id = self.state.focused_id
         var event_kind = "event"
         var payload = ""
@@ -432,8 +437,9 @@ impl UISession:
                 event_kind = "composition_commit"
                 payload = text
         self.state = update_state(self.state, event)
-        self.surfaces.update_tree(surface_id, self.state.tree)
-        self.surfaces.update_focus(surface_id, self.state.focused_id)
+        var next_surfaces = surface_manager_update_tree(self.surfaces, surface_id, self.state.tree)
+        next_surfaces = surface_manager_update_focus(next_surfaces, surface_id, self.state.focused_id)
+        self.surfaces = next_surfaces
         if target_widget_id == "":
             target_widget_id = self.state.focused_id
         self.access_sequence = self.access_sequence + 1
@@ -808,8 +814,9 @@ impl UISession:
         return self.profile_resolver.orientation()
 
     me _persist_latest_access_event():
-        if self.access_persistence.is_none():
-            return
+        val persistence = match self.access_persistence:
+            case Some(p): p
+            case None: return
         if self.access_events.len() == 0:
             return
         val latest = self.access_events[self.access_events.len() - 1]
@@ -825,7 +832,7 @@ impl UISession:
         # doc/08_tracking/bug/native_closure_value_indirect_call_segv_2026-09-07.md).
         # Not hit by default: `access_persistence` is nil unless a caller
         # explicitly attaches one.
-        val insert_event = self.access_persistence.insert_event_fn
+        val insert_event = persistence.insert_event_fn
         match insert_event(latest):
             Ok(_):
                 pass_dn
@@ -833,8 +840,9 @@ impl UISession:
                 pass_dn
 
     me _sync_access_store_snapshot():
-        if self.access_persistence.is_none():
-            return
+        val persistence = match self.access_persistence:
+            case Some(p): p
+            case None: return
         val raw_snapshot = ui_access_snapshot_persistable(self.access_snapshot())
         var persisted_surfaces: [UiAccessSurface] = []
         for surface in raw_snapshot.surfaces:
@@ -858,7 +866,7 @@ impl UISession:
         # Same field-vs-method dot-call ambiguity as _persist_latest_access_event
         # above; see its comment (including the still-open native closure-call
         # SEGV this does NOT fix).
-        val persist_snapshot = self.access_persistence.persist_snapshot_fn
+        val persist_snapshot = persistence.persist_snapshot_fn
         match persist_snapshot(snapshot):
             Ok(_):
                 pass_dn
@@ -869,9 +877,11 @@ impl UISession:
 
     fn check_cap(cap: Capability) -> Result<bool, text>:
         """Check if a capability is allowed by this session's policy."""
-        if self.capability_policy.is_none():
-            return Ok(true)
-        return check_capability(self.capability_policy, cap)
+        match self.capability_policy:
+            case Some(policy):
+                return check_capability(policy, cap)
+            case None:
+                return Ok(true)
 
     me set_capability_policy(policy: CapabilityPolicy):
         """Replace the session's capability policy."""
@@ -956,9 +966,11 @@ impl UISession:
 
     me open_surface_gated(id: text, tree: UITree, required_cap: Capability) -> Result<SurfaceHandle, text>:
         """Open a surface only if the required capability is granted."""
-        if self.capability_policy.is_none():
-            return Ok(self.open_surface(id, tree))
-        val cap_check = check_capability(self.capability_policy, required_cap)
-        match cap_check:
-            Ok(_): Ok(self.open_surface(id, tree))
-            Err(msg): Err(msg)
+        match self.capability_policy:
+            case None:
+                return Ok(self.open_surface(id, tree))
+            case Some(policy):
+                val cap_check = check_capability(policy, required_cap)
+                match cap_check:
+                    Ok(_): Ok(self.open_surface(id, tree))
+                    Err(msg): Err(msg)

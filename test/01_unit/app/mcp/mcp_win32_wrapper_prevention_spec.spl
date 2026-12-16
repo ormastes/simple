@@ -1,0 +1,66 @@
+# Prevention spec for bug:
+# doc/08_tracking/bug/db/2026-12-16_mcp_run_main_spl_triggers_scv_source_closure_build_multi_gb_rss.sdn
+#
+# Exercises `bin/simple_mcp_server.cmd` fail-closed guards in an isolated temp
+# fixture directory on Windows hosts without invoking a 915-file source build.
+
+use std.spec.*
+use std.io_runtime.{file_read, file_write, dir_create_all}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+use std.nogc_sync_mut.env.platform.{is_windows, get_temp_dir}
+use std.nogc_sync_mut.fs.host_path.{host_path_native}
+
+describe "Windows MCP wrapper native-first and fail-closed prevention":
+    it "refuses source fallback when SIMPLE_MCP_ALLOW_SOURCE_FALLBACK=0 on Windows":
+        val src = file_read("bin/simple_mcp_server.cmd")
+        if not is_windows():
+            expect(src).to_contain("SIMPLE_MCP_ALLOW_SOURCE_FALLBACK")
+            expect(src).to_contain("exit /b 127")
+        else:
+            val tmp = match secure_temp_dir(get_temp_dir(), "mcp_cmd_prev"):
+                case Ok(p): p
+                case Err(e):
+                    expect(e).to_equal("")
+                    ""
+            expect(tmp != "").to_equal(true)
+            val bin_dir = tmp + "/bin"
+            expect(dir_create_all(bin_dir)).to_equal(true)
+            expect(file_write(bin_dir + "/simple_mcp_server.cmd", src)).to_equal(true)
+            val native_cmd = host_path_native(bin_dir + "/simple_mcp_server.cmd")
+            val native_tmp = host_path_native(tmp)
+            val (_out, err, code) = process_run("cmd.exe", [
+                "/d", "/c",
+                "set SIMPLE_MCP_NATIVE=& set SIMPLE_MCP_TOOLS_DIR=& set LOCALAPPDATA=" + native_tmp + "& set SIMPLE_MCP_ALLOW_SOURCE_FALLBACK=0& \"" + native_cmd + "\""
+            ])
+            val _rm = dir_remove_all(tmp)
+            expect(code).to_equal(127)
+            expect(err).to_contain("SIMPLE_MCP_ALLOW_SOURCE_FALLBACK=0")
+
+    it "refuses unadmitted native executable lacking .sha256 sidecar on Windows":
+        val src = file_read("bin/simple_mcp_server.cmd")
+        if not is_windows():
+            expect(src).to_contain(".sha256")
+            expect(src).to_contain("exit /b 2")
+        else:
+            val tmp = match secure_temp_dir(get_temp_dir(), "mcp_cmd_sha"):
+                case Ok(p): p
+                case Err(e):
+                    expect(e).to_equal("")
+                    ""
+            expect(tmp != "").to_equal(true)
+            val bin_dir = tmp + "/bin"
+            expect(dir_create_all(bin_dir)).to_equal(true)
+            expect(file_write(bin_dir + "/simple_mcp_server.cmd", src)).to_equal(true)
+            val fake_exe = bin_dir + "/fake_mcp.exe"
+            expect(file_write(fake_exe, "not-an-exe")).to_equal(true)
+            val native_cmd = host_path_native(bin_dir + "/simple_mcp_server.cmd")
+            val native_exe = host_path_native(fake_exe)
+            val (_out, err, code) = process_run("cmd.exe", [
+                "/d", "/c",
+                "set SIMPLE_MCP_NATIVE=" + native_exe + "& \"" + native_cmd + "\""
+            ])
+            val _rm = dir_remove_all(tmp)
+            expect(code).to_equal(2)
+            expect(err).to_contain(".sha256")
