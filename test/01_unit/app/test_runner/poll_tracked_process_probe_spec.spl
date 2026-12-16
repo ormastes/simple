@@ -1,0 +1,62 @@
+# @cover src/app/test_runner/nogc_sync_mut/runner_lifecycle.spl
+# @cover src/app/test_runner_new/test_runner_async.spl
+# @cover src/app/test_runner/nogc_sync_mut/test_kinds.spl
+# @req REQ-RUNNER-PROBE-NONBLOCKING
+"""Prevention spec: every test-runner per-child poll site uses the
+non-blocking `process_poll_exit_v1` probe, never a 1 ms `process_wait`.
+
+Bug: doc/08_tracking/bug/coordinator_per_child_blocking_probe_16ms_round_2026-12-16.md
+
+`poll_tracked_process` (executed twin behind run_tests_parallel_with_monitoring),
+`_poll_run_nonblocking` (test_runner_new twin) and the doctest pending pool in
+test_kinds.spl each probed every live child per round with `process_wait(pid, 1)`,
+which blocks one Windows timer quantum (~16 ms) per child. The static pins
+keep a refactor from reintroducing the blocking probe; the behavioural half
+drives a sleeper through the real `poll_tracked_process`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use std.nogc_sync_mut.io.process_ops.{process_spawn_async, process_wait, process_kill}
+use std.nogc_sync_mut.fs.host_path.{host_is_windows_host}
+use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
+use app.test_runner.nogc_sync_mut.runner_lifecycle.{poll_tracked_process}
+
+fn _src(path: text) -> text:
+    file_read(path) ?? ""
+
+describe "test runner poll sites use the non-blocking probe":
+    it "runner_lifecycle.poll_tracked_process probes with process_poll_exit_v1":
+        val src = _src("src/app/test_runner/nogc_sync_mut/runner_lifecycle.spl")
+        expect(src).to_contain("val exit_code = process_poll_exit_v1(pid)")
+        expect(src.contains("val exit_code = process_wait(pid, 1)")).to_equal(false)
+
+    it "test_runner_new._poll_run_nonblocking probes with process_poll_exit_v1":
+        val src = _src("src/app/test_runner_new/test_runner_async.spl")
+        expect(src).to_contain("var code = process_poll_exit_v1(pid)")
+        expect(src.contains("var code = process_wait(pid, 1)")).to_equal(false)
+
+    it "doctest pending pool in test_kinds probes with process_poll_exit_v1":
+        val src = _src("src/app/test_runner/nogc_sync_mut/test_kinds.spl")
+        expect(src).to_contain("var code = process_poll_exit_v1(pid)")
+        expect(src.contains("var code = process_wait(pid, 1)")).to_equal(false)
+
+    it "poll_tracked_process answers -2 for a running child without blocking a quantum":
+        val windows = host_is_windows_host()
+        val cmd = if windows: "C:/WINDOWS/system32/cmd.exe" else: "/bin/sh"
+        val args: [text] = if windows: ["/c", "ping -n 11 127.0.0.1 >nul"] else: ["-c", "sleep 10"]
+        val pid = process_spawn_async(cmd, args)
+        expect(pid > 0).to_equal(true)
+        val started = time_now_unix_micros()
+        var still = 0
+        for _i in 0..10:
+            if poll_tracked_process(pid) == -2: still = still + 1
+        val elapsed_ms = (time_now_unix_micros() - started) / 1000
+        val _k = process_kill(pid)
+        val _w = process_wait(pid, 5000)
+        expect(still).to_equal(10)
+        # 10 blocking 1 ms waits cost ~161 ms on Windows (one quantum each).
+        # POSIX still pays rt_process_wait usleep(10 ms) per probe until the C
+        # wait contract changes, so the bound is Windows-only.
+        if windows:
+            expect(elapsed_ms < 80).to_equal(true)
