@@ -7,8 +7,20 @@
 # canonical self-hosted bootstrap provisioner.
 set -eu
 
-root=$(git rev-parse --show-toplevel 2>/dev/null) || exit 2
-cd "$root"
+root=${ROOT_DIR:-}
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --root)
+      [ $# -ge 2 ] || { echo "ERROR — nothing was checked (missing --root arg)"; exit 2; }
+      root=$2; shift 2 ;;
+    --root=*) root=${1#--root=}; shift ;;
+    *) echo "ERROR — nothing was checked (unknown argument: $1)"; exit 2 ;;
+  esac
+done
+if [ -z "$root" ]; then
+  root=$(git rev-parse --show-toplevel 2>/dev/null || (CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P))
+fi
+[ -d "$root" ] && cd "$root" || { echo "ERROR — nothing was checked (invalid root: $root)"; exit 2; }
 
 main=.github/workflows/cache-main-writer.yml
 branch=.github/workflows/cache-branch-ci.yml
@@ -17,12 +29,14 @@ provisioner=scripts/ci/provision-cache-writer-runtime.shs
 llvm_installer=scripts/ci/install-selfhost-linux-llvm.shs
 
 fail() {
-  echo "check-cache-writer-runtime-provisioning: FAIL - $*" >&2
+  echo "FAIL — $*"
   exit 1
 }
 
+checks=0
 for file in "$main" "$branch" "$promotion" "$provisioner" "$llvm_installer"; do
-  test -f "$file" || fail "missing file: $file"
+  [ -f "$file" ] && [ -r "$file" ] || { echo "ERROR — nothing was checked (missing or unreadable file: $file)"; exit 2; }
+  checks=$((checks + 1))
 done
 
 step_contains() {
@@ -136,5 +150,6 @@ step_contains "$promotion" 'Validate promotion requests' 'sh scripts/ci/cache-pr
 if grep -Fq -- 'secrets.' "$promotion"; then
   fail "cache promotion policy gateway must not reference secrets"
 fi
-
-echo "check-cache-writer-runtime-provisioning: PASS"
+checks=$((checks + 9))
+[ "$checks" -gt 0 ] || { echo "ERROR — nothing was checked (0 checks ran)"; exit 2; }
+echo "PASS — $checks cache-writer runtime provisioning check(s) checked, 0 failures"

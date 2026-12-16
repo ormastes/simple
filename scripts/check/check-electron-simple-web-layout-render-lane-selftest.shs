@@ -1,14 +1,26 @@
 #!/bin/sh
 # Subprocess contract tests for the real gate. These do NOT render pixels or
 # establish browser parity: the protocol fixture stops before artifact capture.
-set -eu
-ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT HUP INT TERM
-mkdir -p "$WORK/repo/scripts/check" "$WORK/bin"
+set -u
+
+verdict() { printf '%s\n' "$1"; exit "$2"; }
+
+script_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
+ROOT=${ROOT_DIR:-$script_root}
+[ "$#" -eq 0 ] || verdict "ERROR — nothing was checked: unexpected argument '$1'" 2
+
 GATE=check-electron-simple-web-layout-bitmap-evidence.shs
-cp "${BITMAP_GATE_UNDER_TEST:-$ROOT/scripts/check/$GATE}" "$WORK/repo/scripts/check/$GATE"
-cp "$ROOT/scripts/check/validate-electron-simple-web-layout-proof.js" "$WORK/repo/scripts/check/"
+GATE_PATH=${BITMAP_GATE_UNDER_TEST:-$ROOT/scripts/check/$GATE}
+VALIDATOR_PATH="$ROOT/scripts/check/validate-electron-simple-web-layout-proof.js"
+[ -f "$GATE_PATH" ] && [ -r "$GATE_PATH" ] || verdict "ERROR — nothing was checked: missing or unreadable $GATE_PATH" 2
+[ -f "$VALIDATOR_PATH" ] && [ -r "$VALIDATOR_PATH" ] || verdict "ERROR — nothing was checked: missing or unreadable $VALIDATOR_PATH" 2
+
+WORK=$(mktemp -d) || verdict "ERROR — nothing was checked: mktemp failed" 2
+trap 'rm -rf "$WORK"' EXIT HUP INT TERM
+mkdir -p "$WORK/repo/scripts/check" "$WORK/bin" || verdict "ERROR — nothing was checked: mkdir failed" 2
+cp "$GATE_PATH" "$WORK/repo/scripts/check/$GATE" || verdict "ERROR — nothing was checked: copy gate failed" 2
+cp "$VALIDATOR_PATH" "$WORK/repo/scripts/check/" || verdict "ERROR — nothing was checked: copy validator failed" 2
+
 cat > "$WORK/bin/simple-fixture" <<'FIXTURE'
 #!/bin/sh
 if [ "$1" = --version ]; then
@@ -34,13 +46,14 @@ cat > "$WORK/bin/electron-fixture" <<'FIXTURE'
 echo unexpected-electron-capture >> "$CALL_MARKER"
 exit 95
 FIXTURE
-chmod +x "$WORK/bin/"*
+chmod +x "$WORK/bin/"* || verdict "ERROR — nothing was checked: chmod fixture failed" 2
+
 count=0
 run_case() {
     label=$1 lane=$2 mode=$3 expected_code=$4 expected_reason=$5 invoked=$6
     dir="$WORK/$label"
-    mkdir -p "$dir"
-    set +e
+    mkdir -p "$dir" || verdict "ERROR — nothing was checked: mkdir $dir failed" 2
+    code=0
     (
         export SIMPLE_BIN="$WORK/bin/simple-fixture"
         export ELECTRON_BIN="$WORK/bin/electron-fixture"
@@ -52,20 +65,20 @@ run_case() {
             export SIMPLE_BROWSER_RENDER_LANE="$lane"
         fi
         sh "$WORK/repo/scripts/check/$GATE"
-    ) > "$dir/output" 2>&1
-    code=$?
-    set -e
-    if [ "$code" != "$expected_code" ] || ! grep -Fqx "electron_simple_web_layout_reason=$expected_reason" "$dir/output"; then
+    ) > "$dir/output" 2>&1 || code=$?
+    grep -Fqx "electron_simple_web_layout_reason=$expected_reason" "$dir/output"
+    grc=$?
+    [ "$grc" -le 1 ] || verdict "ERROR — nothing was checked: grep failed reading $dir/output (rc=$grc)" 2
+    if [ "$code" != "$expected_code" ] || [ "$grc" -ne 0 ]; then
         cat "$dir/output"
-        echo "FAIL: $label returned $code, expected $expected_code / $expected_reason"
-        exit 1
+        verdict "FAIL — $label returned $code, expected $expected_code / $expected_reason" 1
     fi
     if [ "$invoked" = yes ]; then
         expected_lane=$lane
         [ "$lane" != UNSET ] || expected_lane=
-        [ "$(cat "$dir/called")" = "$expected_lane" ] || { echo "FAIL: $label dispatch/capture"; exit 1; }
+        [ -r "$dir/called" ] && [ "$(cat "$dir/called")" = "$expected_lane" ] || verdict "FAIL — $label dispatch/capture mismatch" 1
     else
-        [ ! -e "$dir/called" ] || { echo "FAIL: $label invoked rendering"; exit 1; }
+        [ ! -e "$dir/called" ] || verdict "FAIL — $label invoked rendering unexpectedly" 1
     fi
     count=$((count + 1))
 }
@@ -78,4 +91,5 @@ run_case empty '' matching 1 simple-layout-status-failed yes
 run_case mismatch blink mismatch 1 simple-render-lane-mismatch-failed yes
 run_case omitted blink omit 1 simple-render-lane-mismatch-failed yes
 run_case default_mismatch UNSET mismatch 1 simple-render-lane-mismatch-failed yes
-echo "PASS: $count bitmap gate lane contract cases (no rendering/parity claim)"
+[ "$count" -gt 0 ] || verdict "ERROR — nothing was checked: 0 cases ran" 2
+verdict "PASS — $count bitmap gate lane contract case(s) checked (no rendering/parity claim)" 0

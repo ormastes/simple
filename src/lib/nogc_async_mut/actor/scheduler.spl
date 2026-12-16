@@ -94,7 +94,9 @@ impl ReplyStore:
             return -1
         val id = self.next_reply_id
         self.next_reply_id = self.next_reply_id + 1
-        self.reserved_reply_ids.push(id)
+        var reserved = self.reserved_reply_ids
+        reserved.push(id)
+        self.reserved_reply_ids = reserved
         id
 
     me remove_reservation(reply_id: i64) -> bool:
@@ -112,7 +114,9 @@ impl ReplyStore:
         """Publish a result only for an admission-time reservation."""
         if not self.remove_reservation(reply_id):
             return false
-        self.entries.push(ReplyEntry(reply_id: reply_id, value: value))
+        var entries = self.entries
+        entries.push(ReplyEntry(reply_id: reply_id, value: value))
+        self.entries = entries
         true
 
     fn get(reply_id: i64) -> text?:
@@ -216,10 +220,13 @@ impl ActorScheduler:
         """
         if not self.caller_owns_domain():
             return -1
-        act.start()
-        val aid = act.id
-        self.actors.push(act)
-        if act.has_messages():
+        var mut_act = act
+        mut_act.start()
+        val aid = mut_act.id
+        var actors = self.actors
+        actors.push(mut_act)
+        self.actors = actors
+        if mut_act.has_messages():
             self._enqueue_ready(aid)
         aid
 
@@ -236,12 +243,14 @@ impl ActorScheduler:
         for act in self.actors:
             if act.id == actor_id:
                 removed = true
-                val abandoned = act.mailbox.drain()
+                var mut_act = act
+                var mbox = mut_act.mailbox
+                val abandoned = mbox.drain()
                 for message in abandoned:
                     match message.reply_id:
                         Some(reply_id): self.replies.cancel(reply_id)
                         nil: ()
-                act.stop()
+                mut_act.stop()
             else:
                 new_actors.push(act)
         self.actors = new_actors
@@ -280,7 +289,8 @@ impl ActorScheduler:
         for act in self.actors:
             if act.id == actor_id:
                 val msg = ActorMessage.fire_and_forget(method, args)
-                val ok = act.mailbox.enqueue(msg)
+                var mbox = act.mailbox
+                val ok = mbox.enqueue(msg)
                 if ok:
                     self._enqueue_ready(actor_id)
                 return ok
@@ -300,7 +310,8 @@ impl ActorScheduler:
                 if reply_id < 0:
                     return -1
                 val msg = ActorMessage.with_reply(method, args, reply_id)
-                val ok = act.mailbox.enqueue(msg)
+                var mbox = act.mailbox
+                val ok = mbox.enqueue(msg)
                 if ok:
                     self._enqueue_ready(actor_id)
                     return reply_id
@@ -489,7 +500,9 @@ impl ActorScheduler:
             if self.ready_queue[index] == actor_id:
                 return
             index = index + 1
-        self.ready_queue.push(actor_id)
+        var q = self.ready_queue
+        q.push(actor_id)
+        self.ready_queue = q
 
     me _remove_ready(actor_id: i64):
         """Remove actor from ready queue."""
@@ -580,13 +593,11 @@ fn get_scheduler() -> ActorScheduler:
     The global scheduler is a convenience for simple programs.
     For more control, create and manage your own ActorScheduler.
     """
-    match _global_scheduler:
-        Some(scheduler):
-            scheduler
-        nil:
-            val scheduler = ActorScheduler.new()
-            _global_scheduler = Some(scheduler)
-            scheduler
+    if _global_scheduler.?:
+        return _global_scheduler!
+    val scheduler = ActorScheduler.new()
+    _global_scheduler = Some(scheduler)
+    scheduler
 
 fn run_all():
     """Run the global scheduler until all mailboxes are empty."""

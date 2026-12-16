@@ -16,12 +16,11 @@ use app.llm_caret.workbench.mouse_router.{
 }
 use app.llm_caret.workbench.host_picker.{
     CaretHostEntryV1, new_host_picker_state_v1, host_picker_open_v1,
-    host_picker_toggle_details_v1
+    host_picker_toggle_details_v1, render_host_picker_modal_v1, clip_and_pad_cells_v1
 }
 use app.llm_caret.workbench.session_launcher.{
-    CaretSessionRowV1, new_session_launcher_state_v1,
-    carbon_badge_glyph_v1, carbon_badge_ansi_v1,
-    render_workbench_frame_v1
+    new_session_launcher_state_v1, launcher_open_new_session_dialog_v1,
+    render_new_session_dialog_v1, launcher_overlay_rows_v1, carbon_badge_glyph_v1
 }
 
 fn _ascii_bytes(s: text) -> [u8]:
@@ -67,14 +66,6 @@ fn _sample_hosts() -> [CaretHostEntryV1]:
             heartbeat_age_ms: 400, stale_limit_ms: 30000, online: true,
             draining: false, revoked: false, unsupported_reason: "", last_error: ""
         )
-    ]
-
-fn _sample_sessions() -> [CaretSessionRowV1]:
-    [
-        CaretSessionRowV1(session_id: "a1", generation: 1, host_id: "local", role_label: "Writer",
-            connection_state: "Connected", provider: "codex", status: "run", needs_attention: false),
-        CaretSessionRowV1(session_id: "b1", generation: 2, host_id: "worker-b", role_label: "Viewer (RO)",
-            connection_state: "READ-ONLY · link lost 4s ago", provider: "claude", status: "run", needs_attention: true)
     ]
 
 describe "CSO-03 SGR 1006 decoding, modal routing & multi-size Unicode geometry":
@@ -278,50 +269,32 @@ describe "CSO-03 SGR 1006 decoding, modal routing & multi-size Unicode geometry"
         val wt = route_mouse_event_v1(wr.state, layout, _ev(CaretMouseKindV1.WheelUp, CaretMouseButtonV1.NoneBtn, 50, 10, 2250), false, true)
         expect(wt.action == CaretUiActionV1.ScrollTerminal(-1)).to_equal(true)
 
-    it "renders 80x24, 120x40, 160x48 with Unicode/CJK width safety, narrow invariants, and Carbon 24-bit badges":
+    it "overlays the New CLI sessions dialog and host picker cell-exactly over Korean rows at 80x24, 120x40, 160x48":
         # @req REQ-CSO-03
-        val hosts = _sample_hosts()
-        val sessions = _sample_sessions()
-        var picker = new_host_picker_state_v1("dev-a", hosts)
-        var launcher = new_session_launcher_state_v1(sessions, [])
-
+        val picker = new_host_picker_state_v1("dev-a", _sample_hosts())
+        val launcher = launcher_open_new_session_dialog_v1(new_session_launcher_state_v1("img:1"), picker)
         val korean_line = "한글출력테스트_ABCDEFGHIJKLMN_한국어_1234567890_한글끝"
-        val pane_lines = [korean_line, "CARET_STAGE_B_OK"]
+        for size in [[80, 24], [120, 40], [160, 48]]:
+            val cols = size[0]
+            val rows = size[1]
+            var base: [text] = []
+            var r = 0
+            while r < rows:
+                base.push(clip_and_pad_cells_v1(korean_line + korean_line + korean_line, cols))
+                r = r + 1
+            val db = caret_rect_v1((cols - 72) / 2, (rows - 10) / 2, 72, 10)
+            val (drows, _dc) = render_new_session_dialog_v1(launcher, picker, db)
+            val with_dialog = launcher_overlay_rows_v1(base, db, drows, cols)
+            val pb = caret_rect_v1((cols - 76) / 2, db.y + 2, 76, 10)
+            val (prows, _pc) = render_host_picker_modal_v1(host_picker_toggle_details_v1(host_picker_open_v1(picker)), pb)
+            val stacked = launcher_overlay_rows_v1(with_dialog, pb, prows, cols)
+            expect(stacked.len()).to_equal(rows)
+            expect(stacked.join("\n")).to_contain("New CLI sessions")
+            expect(stacked.join("\n")).to_contain("Host picker")
+            for row in stacked:
+                expect(text_cell_width(row)).to_equal(cols)
 
-        step("check 80x24 narrow invariant and exact cell widths")
-        val (rows80, snap80) = render_workbench_frame_v1(picker, launcher, 80, 24, "command", pane_lines)
-        expect(rows80.len()).to_equal(24)
-        expect(rows80[0]).to_contain("Target: local")
-        expect(rows80[1]).to_contain("Writer")
-        expect(rows80[1]).to_contain("Connected")
-        var r80 = 0
-        while r80 < rows80.len():
-            expect(text_cell_width(rows80[r80])).to_equal(80)
-            r80 = r80 + 1
-
-        step("check 120x40 grouped hosts and Korean clipping")
-        val (rows120, snap120) = render_workbench_frame_v1(picker, launcher, 120, 40, "command", pane_lines)
-        expect(rows120.len()).to_equal(40)
-        expect(rows120[2]).to_contain("Local · dev-a")
-        expect(rows120[4]).to_contain("worker-b · managed")
-        expect(snap120.controls.len()).to_be_greater_than(5)
-        var r120 = 0
-        while r120 < rows120.len():
-            expect(text_cell_width(rows120[r120])).to_equal(120)
-            r120 = r120 + 1
-
-        step("check 160x48 with stacked Host Picker + Host Details modals over Korean pane")
-        val p_stacked = host_picker_toggle_details_v1(host_picker_open_v1(picker))
-        val (rows160, snap160) = render_workbench_frame_v1(p_stacked, launcher, 160, 48, "command", pane_lines)
-        expect(rows160.len()).to_equal(48)
-        expect(snap160.dialogs.len()).to_equal(2)
-        expect(snap160.dialogs[1].dialog_id).to_equal("host_details")
-        var r160 = 0
-        while r160 < rows160.len():
-            expect(text_cell_width(rows160[r160])).to_equal(160)
-            r160 = r160 + 1
-
-        step("verify Carbon 24-bit 2-char TrueColor badge glyphs and ANSI sequences")
+        step("Carbon 2-char provider badge glyphs")
         expect(carbon_badge_glyph_v1("local")).to_equal("Lc")
         expect(carbon_badge_glyph_v1("worker")).to_equal("Wk")
         expect(carbon_badge_glyph_v1("codex")).to_equal("Cx")
@@ -329,6 +302,3 @@ describe "CSO-03 SGR 1006 decoding, modal routing & multi-size Unicode geometry"
         expect(carbon_badge_glyph_v1("gemini")).to_equal("Gm")
         expect(carbon_badge_glyph_v1("opencode")).to_equal("Oc")
         expect(carbon_badge_glyph_v1("alert")).to_equal("!!")
-        expect(carbon_badge_ansi_v1("local")).to_contain("48;2;37;44;56;38;2;248;250;252mLc")
-        expect(carbon_badge_ansi_v1("codex")).to_contain("48;2;13;88;65;38;2;255;255;255mCx")
-        expect(carbon_badge_ansi_v1("alert")).to_contain("48;2;127;29;29;38;2;254;242;242m!!")

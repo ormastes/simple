@@ -1,161 +1,67 @@
-# Caret TUI workbench — session launcher, drafts, Carbon badges & frame renderer (Lane P1a).
+# Caret TUI workbench — New CLI sessions dialog (Lane P1a).
 #
-# Pure leaf module: manages New CLI Sessions dialog, quick provider launch vs
-# saved-profile gating, opt-in broadcast with recipient preview confirmation,
-# per-(session, generation) composer drafts, keyboard/mouse CaretUiActionV1
-# parity, Carbon 24-bit 2-char TUI badges, and Unicode/CJK cell-safe frame
-# rendering across 80x24, 120x40, and 160x48.
+# Pure leaf module consumed by the cs dashboard (`cs_launch_modal`): the dialog
+# state, its keyboard focus order and key -> CaretUiActionV1 mapping, the
+# action reducer, the confirm -> `/launch <spec> [--container <img>]` lines,
+# the cell-exact renderer, and the overlay that paints a modal over plain rows.
+# Every value is immutable; each transition returns a new state.
 
 use std.common.encoding.utf8.{text_codepoints, char_from_codepoint}
-use std.common.encoding.external_text.{bytes_to_text_checked}
 use std.common.layout.text_metrics.{codepoint_cells}
 use app.llm_caret.workbench.mouse_router.{
-    CaretRectV1, CaretUiActionV1, CaretHitControlV1, CaretDialogLayerV1,
-    CaretLayoutSnapshotV1, caret_rect_v1
+    CaretRectV1, CaretUiActionV1, CaretHitControlV1, caret_rect_v1
 }
 use app.llm_caret.workbench.host_picker.{
-    CaretHostEntryV1, CaretHostPickerStateV1, host_display_label_v1,
-    host_find_entry_v1, host_target_requires_orchestration_v1,
-    host_picker_open_v1, host_picker_close_v1, host_picker_toggle_details_v1,
-    host_picker_select_target_v1, host_picker_select_session_v1,
-    host_picker_confirm_cursor_v1, host_picker_highlighted_v1,
-    clip_and_pad_cells_v1, render_host_picker_modal_v1, render_host_details_panel_v1
+    CaretHostPickerStateV1, host_target_requires_orchestration_v1, clip_and_pad_cells_v1
 }
 
-# reason: saved profile readiness flag for remote quick-launch preview skip
-@allow(primitive_api)
-pub struct CaretSavedHostProfileV1:
-    host_id: text
-    image_digest: text
-    provider: text
-    profile_ref: text
-    model_name: text
-    ready: bool
-
-# reason: session generation counter and attention flag for workbench roster
-@allow(primitive_api)
-pub struct CaretSessionRowV1:
-    session_id: text
-    generation: i64
-    host_id: text
-    role_label: text
-    connection_state: text
-    provider: text
-    status: text
-    needs_attention: bool
-
-# reason: provider launch slot toggle, instance count, and readiness flag
+# reason: provider launch slot toggle and instance count
 @allow(primitive_api)
 pub struct CaretProviderSlotV1:
     provider: text
     enabled: bool
-    profile_name: text
-    model_name: text
     count: i64
-    ready: bool
-    readiness_label: text
 
-# reason: launcher dialog flags, scroll offsets, and layout revision counter
+# reason: dialog open flag and focus index
 @allow(primitive_api)
 pub struct CaretSessionLauncherStateV1:
     environment: text
     image_ref: text
-    image_digest: text
-    project: text
-    revision: text
-    sync_preview: text
     provider_slots: [CaretProviderSlotV1]
-    separate_worktrees: bool
-    start_in_grid: bool
-    preview_confirmed: bool
-    saved_profiles: [CaretSavedHostProfileV1]
-    sessions: [CaretSessionRowV1]
-    drafts_by_session_gen: Dict<text, text>
-    broadcast_enabled: bool
-    recipient_preview_open: bool
-    recipient_preview_confirmed: bool
-    selected_recipients: [text]
     dialog_open: bool
     dialog_focus_index: i64
-    grid_mode: bool
-    maximized: bool
-    focus_mode: text
-    roster_scroll: i64
-    terminal_scroll: i64
-    layout_revision: i64
 
 pub fn default_provider_slots_v1() -> [CaretProviderSlotV1]:
     [
-        CaretProviderSlotV1(
-            provider: "codex",
-            enabled: true,
-            profile_name: "default",
-            model_name: "gpt-5",
-            count: 1,
-            ready: true,
-            readiness_label: "Ready"
-        ),
-        CaretProviderSlotV1(
-            provider: "claude",
-            enabled: false,
-            profile_name: "default",
-            model_name: "sonnet",
-            count: 1,
-            ready: false,
-            readiness_label: "Login required"
-        ),
-        CaretProviderSlotV1(
-            provider: "gemini",
-            enabled: false,
-            profile_name: "default",
-            model_name: "2.5-pro",
-            count: 1,
-            ready: true,
-            readiness_label: "Ready"
-        ),
-        CaretProviderSlotV1(
-            provider: "opencode",
-            enabled: false,
-            profile_name: "default",
-            model_name: "default",
-            count: 1,
-            ready: true,
-            readiness_label: "Ready"
-        )
+        CaretProviderSlotV1(provider: "codex", enabled: true, count: 1),
+        CaretProviderSlotV1(provider: "claude", enabled: false, count: 1),
+        CaretProviderSlotV1(provider: "gemini", enabled: false, count: 1),
+        CaretProviderSlotV1(provider: "opencode", enabled: false, count: 1)
     ]
 
-pub fn new_session_launcher_state_v1(sessions: [CaretSessionRowV1], saved_profiles: [CaretSavedHostProfileV1]) -> CaretSessionLauncherStateV1:
-    val drafts: Dict<text, text> = {}
+# `image_ref` is the container image the Environment toggle launches into;
+# "" disables the toggle (the dialog is native-only).
+pub fn new_session_launcher_state_v1(image_ref: text) -> CaretSessionLauncherStateV1:
     CaretSessionLauncherStateV1(
         environment: "native",
-        image_ref: "approved-cli-image:release-1.0.0",
-        image_digest: "sha256:approved-v1",
-        project: "simple",
-        revision: "release/1.0.0",
-        sync_preview: "clean",
+        image_ref: image_ref,
         provider_slots: default_provider_slots_v1(),
-        separate_worktrees: true,
-        start_in_grid: false,
-        preview_confirmed: false,
-        saved_profiles: saved_profiles,
-        sessions: sessions,
-        drafts_by_session_gen: drafts,
-        broadcast_enabled: false,
-        recipient_preview_open: false,
-        recipient_preview_confirmed: false,
-        selected_recipients: [],
         dialog_open: false,
-        dialog_focus_index: 0,
-        grid_mode: false,
-        maximized: false,
-        focus_mode: "command",
-        roster_scroll: 0,
-        terminal_scroll: 0,
-        layout_revision: 1
+        dialog_focus_index: 0
+    )
+
+fn _with(state: CaretSessionLauncherStateV1, environment: text, slots: [CaretProviderSlotV1],
+        dialog_open: bool, focus: i64) -> CaretSessionLauncherStateV1:
+    CaretSessionLauncherStateV1(
+        environment: environment,
+        image_ref: state.image_ref,
+        provider_slots: slots,
+        dialog_open: dialog_open,
+        dialog_focus_index: focus
     )
 
 # ============================================================================
-# Carbon 24-bit TrueColor 2-Char Badges (icon_guide.md §2.1)
+# Carbon 2-char provider badges (icon_guide.md §2.1)
 # ============================================================================
 
 pub fn carbon_badge_glyph_v1(subject: text) -> text:
@@ -175,279 +81,29 @@ pub fn carbon_badge_glyph_v1(subject: text) -> text:
         return "!!"
     "Wk"
 
-pub fn carbon_badge_ansi_v1(subject: text) -> text:
-    if subject == "local":
-        return "\x1b[48;2;37;44;56;38;2;248;250;252mLc\x1b[0m"
-    if subject == "worker" or subject == "sim-a":
-        return "\x1b[48;2;21;72;150;38;2;255;255;255mWk\x1b[0m"
-    if subject == "codex":
-        return "\x1b[48;2;13;88;65;38;2;255;255;255mCx\x1b[0m"
-    if subject == "claude":
-        return "\x1b[48;2;110;59;8;38;2;255;253;247mCl\x1b[0m"
-    if subject == "gemini":
-        return "\x1b[48;2;75;47;166;38;2;250;248;255mGm\x1b[0m"
-    if subject == "opencode":
-        return "\x1b[48;2;48;56;70;38;2;226;232;240mOc\x1b[0m"
-    if subject == "alert" or subject == "degraded":
-        return "\x1b[48;2;127;29;29;38;2;254;242;242m!!\x1b[0m"
-    "\x1b[48;2;21;72;150;38;2;255;255;255mWk\x1b[0m"
-
 # ============================================================================
-# Per-(session, generation) Composer Drafts & Broadcast Opt-In
+# Open / focus order / keyboard
 # ============================================================================
 
-# reason: builds composite key from session_id and generation counter
-@allow(primitive_api)
-pub fn launcher_draft_key_v1(session_id: text, generation: i64) -> text:
-    session_id + "#" + generation.to_text()
-
-# reason: validates UTF-8 bytes via external_text before storing into composer draft
-pub fn launcher_decode_draft_bytes_v1(raw: [u8]) -> Result<text, text>:
-    match bytes_to_text_checked(raw):
-        case Ok(txt): Ok(txt)
-        case Err(err): Err(err.reason)
-
-# reason: stores composer draft isolated by (session_id, generation)
-@allow(primitive_api)
-pub fn launcher_set_draft_v1(
-    state: CaretSessionLauncherStateV1,
-    session_id: text,
-    generation: i64,
-    draft: text
-) -> CaretSessionLauncherStateV1:
-    var next_drafts = state.drafts_by_session_gen
-    next_drafts[launcher_draft_key_v1(session_id, generation)] = draft
-    CaretSessionLauncherStateV1(
-        environment: state.environment,
-        image_ref: state.image_ref,
-        image_digest: state.image_digest,
-        project: state.project,
-        revision: state.revision,
-        sync_preview: state.sync_preview,
-        provider_slots: state.provider_slots,
-        separate_worktrees: state.separate_worktrees,
-        start_in_grid: state.start_in_grid,
-        preview_confirmed: state.preview_confirmed,
-        saved_profiles: state.saved_profiles,
-        sessions: state.sessions,
-        drafts_by_session_gen: next_drafts,
-        broadcast_enabled: state.broadcast_enabled,
-        recipient_preview_open: state.recipient_preview_open,
-        recipient_preview_confirmed: state.recipient_preview_confirmed,
-        selected_recipients: state.selected_recipients,
-        dialog_open: state.dialog_open,
-        dialog_focus_index: state.dialog_focus_index,
-        grid_mode: state.grid_mode,
-        maximized: state.maximized,
-        focus_mode: state.focus_mode,
-        roster_scroll: state.roster_scroll,
-        terminal_scroll: state.terminal_scroll,
-        layout_revision: state.layout_revision
-    )
-
-# reason: retrieves composer draft isolated by (session_id, generation)
-@allow(primitive_api)
-pub fn launcher_get_draft_v1(state: CaretSessionLauncherStateV1, session_id: text, generation: i64) -> text:
-    val key = launcher_draft_key_v1(session_id, generation)
-    if state.drafts_by_session_gen.contains_key(key):
-        return state.drafts_by_session_gen[key]
-    ""
-
-# reason: verifies broadcast opt-in and confirmed non-empty recipient preview
-@allow(primitive_api)
-pub fn launcher_can_broadcast_send_v1(state: CaretSessionLauncherStateV1) -> bool:
-    state.broadcast_enabled and state.recipient_preview_confirmed and state.selected_recipients.len() > 0
-
-pub fn launcher_open_recipient_preview_v1(state: CaretSessionLauncherStateV1, recipients: [text]) -> CaretSessionLauncherStateV1:
-    CaretSessionLauncherStateV1(
-        environment: state.environment,
-        image_ref: state.image_ref,
-        image_digest: state.image_digest,
-        project: state.project,
-        revision: state.revision,
-        sync_preview: state.sync_preview,
-        provider_slots: state.provider_slots,
-        separate_worktrees: state.separate_worktrees,
-        start_in_grid: state.start_in_grid,
-        preview_confirmed: state.preview_confirmed,
-        saved_profiles: state.saved_profiles,
-        sessions: state.sessions,
-        drafts_by_session_gen: state.drafts_by_session_gen,
-        broadcast_enabled: state.broadcast_enabled,
-        recipient_preview_open: true,
-        recipient_preview_confirmed: false,
-        selected_recipients: recipients,
-        dialog_open: state.dialog_open,
-        dialog_focus_index: state.dialog_focus_index,
-        grid_mode: state.grid_mode,
-        maximized: state.maximized,
-        focus_mode: state.focus_mode,
-        roster_scroll: state.roster_scroll,
-        terminal_scroll: state.terminal_scroll,
-        layout_revision: state.layout_revision + 1
-    )
-
-pub fn launcher_confirm_recipient_preview_v1(state: CaretSessionLauncherStateV1) -> CaretSessionLauncherStateV1:
-    val has_targets = state.selected_recipients.len() > 0
-    CaretSessionLauncherStateV1(
-        environment: state.environment,
-        image_ref: state.image_ref,
-        image_digest: state.image_digest,
-        project: state.project,
-        revision: state.revision,
-        sync_preview: state.sync_preview,
-        provider_slots: state.provider_slots,
-        separate_worktrees: state.separate_worktrees,
-        start_in_grid: state.start_in_grid,
-        preview_confirmed: state.preview_confirmed,
-        saved_profiles: state.saved_profiles,
-        sessions: state.sessions,
-        drafts_by_session_gen: state.drafts_by_session_gen,
-        broadcast_enabled: has_targets,
-        recipient_preview_open: false,
-        recipient_preview_confirmed: has_targets,
-        selected_recipients: state.selected_recipients,
-        dialog_open: state.dialog_open,
-        dialog_focus_index: state.dialog_focus_index,
-        grid_mode: state.grid_mode,
-        maximized: state.maximized,
-        focus_mode: state.focus_mode,
-        roster_scroll: state.roster_scroll,
-        terminal_scroll: state.terminal_scroll,
-        layout_revision: state.layout_revision + 1
-    )
-
-pub fn launcher_send_broadcast_v1(state: CaretSessionLauncherStateV1, message: text) -> Result<[text], text>:
-    if not launcher_can_broadcast_send_v1(state):
-        return Err("broadcast-requires-confirmed-recipient-preview")
-    if message == "":
-        return Err("broadcast-empty-message")
-    Ok(state.selected_recipients)
-
-# ============================================================================
-# Quick Provider Launch & Saved Profile Gating
-# ============================================================================
-
-# reason: checks whether a ready saved profile exists for (host_id, image_digest, provider)
-@allow(primitive_api)
-pub fn launcher_has_ready_profile_v1(
-    state: CaretSessionLauncherStateV1,
-    host_id: text,
-    provider: text
-) -> bool:
-    var i = 0
-    while i < state.saved_profiles.len():
-        val p = state.saved_profiles[i]
-        if p.host_id == host_id and p.image_digest == state.image_digest and p.provider == provider and p.ready:
-            return true
-        i = i + 1
-    false
-
-fn _select_only_provider(slots: [CaretProviderSlotV1], provider: text) -> [CaretProviderSlotV1]:
-    var out: [CaretProviderSlotV1] = []
-    var i = 0
-    while i < slots.len():
-        val s = slots[i]
-        out.push(CaretProviderSlotV1(
-            provider: s.provider,
-            enabled: s.provider == provider,
-            profile_name: s.profile_name,
-            model_name: s.model_name,
-            count: s.count,
-            ready: s.ready,
-            readiness_label: s.readiness_label
-        ))
-        i = i + 1
-    out
-
+# Opens the dialog. A target that needs orchestration forces the container
+# environment; otherwise the current environment is kept.
 pub fn launcher_open_new_session_dialog_v1(
     state: CaretSessionLauncherStateV1,
     picker: CaretHostPickerStateV1
 ) -> CaretSessionLauncherStateV1:
     val env = if host_target_requires_orchestration_v1(picker): "container" else: state.environment
-    CaretSessionLauncherStateV1(
-        environment: env,
-        image_ref: state.image_ref,
-        image_digest: state.image_digest,
-        project: state.project,
-        revision: state.revision,
-        sync_preview: state.sync_preview,
-        provider_slots: state.provider_slots,
-        separate_worktrees: state.separate_worktrees,
-        start_in_grid: state.start_in_grid,
-        preview_confirmed: false,
-        saved_profiles: state.saved_profiles,
-        sessions: state.sessions,
-        drafts_by_session_gen: state.drafts_by_session_gen,
-        broadcast_enabled: state.broadcast_enabled,
-        recipient_preview_open: false,
-        recipient_preview_confirmed: state.recipient_preview_confirmed,
-        selected_recipients: state.selected_recipients,
-        dialog_open: true,
-        dialog_focus_index: 0,
-        grid_mode: state.grid_mode,
-        maximized: state.maximized,
-        focus_mode: state.focus_mode,
-        roster_scroll: state.roster_scroll,
-        terminal_scroll: state.terminal_scroll,
-        layout_revision: state.layout_revision + 1
-    )
-
-pub fn launcher_quick_provider_click_v1(
-    state: CaretSessionLauncherStateV1,
-    picker: CaretHostPickerStateV1,
-    provider: text
-) -> (CaretSessionLauncherStateV1, CaretUiActionV1):
-    val is_remote = host_target_requires_orchestration_v1(picker)
-    if not is_remote:
-        return (state, CaretUiActionV1.QuickLaunchProvider(provider))
-    if launcher_has_ready_profile_v1(state, picker.creation_target_id, provider):
-        return (state, CaretUiActionV1.QuickLaunchProvider(provider))
-    val next_slots = _select_only_provider(state.provider_slots, provider)
-    val opened = CaretSessionLauncherStateV1(
-        environment: "container",
-        image_ref: state.image_ref,
-        image_digest: state.image_digest,
-        project: state.project,
-        revision: state.revision,
-        sync_preview: state.sync_preview,
-        provider_slots: next_slots,
-        separate_worktrees: state.separate_worktrees,
-        start_in_grid: state.start_in_grid,
-        preview_confirmed: false,
-        saved_profiles: state.saved_profiles,
-        sessions: state.sessions,
-        drafts_by_session_gen: state.drafts_by_session_gen,
-        broadcast_enabled: state.broadcast_enabled,
-        recipient_preview_open: false,
-        recipient_preview_confirmed: state.recipient_preview_confirmed,
-        selected_recipients: state.selected_recipients,
-        dialog_open: true,
-        dialog_focus_index: 0,
-        grid_mode: state.grid_mode,
-        maximized: state.maximized,
-        focus_mode: state.focus_mode,
-        roster_scroll: state.roster_scroll,
-        terminal_scroll: state.terminal_scroll,
-        layout_revision: state.layout_revision + 1
-    )
-    (opened, CaretUiActionV1.OpenNewSession)
-
-# ============================================================================
-# Dialog Focus Order & Keyboard/Mouse Parity
-# ============================================================================
+    _with(state, env, state.provider_slots, true, 0)
 
 pub fn launcher_dialog_control_ids_v1(state: CaretSessionLauncherStateV1) -> [text]:
     var ids: [text] = []
-    ids.push("dlg:env_toggle")
+    if state.image_ref != "":
+        ids.push("dlg:env_toggle")
     var i = 0
     while i < state.provider_slots.len():
         val p = state.provider_slots[i].provider
         ids.push("dlg:provider:" + p + ":check")
         ids.push("dlg:provider:" + p + ":count")
         i = i + 1
-    ids.push("dlg:separate_worktrees")
-    ids.push("dlg:start_in_grid")
     ids.push("dlg:cancel")
     ids.push("dlg:submit")
     ids
@@ -469,50 +125,11 @@ fn _focused_provider_name(control_id: text) -> text:
             return parts[2]
     ""
 
-fn _with_focus_index(state: CaretSessionLauncherStateV1, idx: i64) -> CaretSessionLauncherStateV1:
-    CaretSessionLauncherStateV1(
-        environment: state.environment,
-        image_ref: state.image_ref,
-        image_digest: state.image_digest,
-        project: state.project,
-        revision: state.revision,
-        sync_preview: state.sync_preview,
-        provider_slots: state.provider_slots,
-        separate_worktrees: state.separate_worktrees,
-        start_in_grid: state.start_in_grid,
-        preview_confirmed: state.preview_confirmed,
-        saved_profiles: state.saved_profiles,
-        sessions: state.sessions,
-        drafts_by_session_gen: state.drafts_by_session_gen,
-        broadcast_enabled: state.broadcast_enabled,
-        recipient_preview_open: state.recipient_preview_open,
-        recipient_preview_confirmed: state.recipient_preview_confirmed,
-        selected_recipients: state.selected_recipients,
-        dialog_open: state.dialog_open,
-        dialog_focus_index: idx,
-        grid_mode: state.grid_mode,
-        maximized: state.maximized,
-        focus_mode: state.focus_mode,
-        roster_scroll: state.roster_scroll,
-        terminal_scroll: state.terminal_scroll,
-        layout_revision: state.layout_revision
-    )
-
 pub fn launcher_dialog_key_action_v1(state: CaretSessionLauncherStateV1, key: text) -> (CaretSessionLauncherStateV1, CaretUiActionV1):
-    if state.recipient_preview_open:
-        if key == "Escape":
-            return (state, CaretUiActionV1.CancelDialog)
-        if key == "Enter":
-            return (state, CaretUiActionV1.ConfirmDialog)
-        return (state, CaretUiActionV1.NoOp)
-
     if not state.dialog_open:
         return (state, CaretUiActionV1.NoOp)
-
     val ids = launcher_dialog_control_ids_v1(state)
     val n = ids.len()
-    if n == 0:
-        return (state, CaretUiActionV1.NoOp)
     var cur = state.dialog_focus_index
     if cur < 0 or cur >= n:
         cur = 0
@@ -521,25 +138,21 @@ pub fn launcher_dialog_key_action_v1(state: CaretSessionLauncherStateV1, key: te
     if key == "Escape":
         return (state, CaretUiActionV1.CancelDialog)
     if key == "Tab" or key == "Down":
-        val next_idx = (cur + 1) % n
-        return (_with_focus_index(state, next_idx), CaretUiActionV1.NoOp)
+        return (_with(state, state.environment, state.provider_slots, true, (cur + 1) % n), CaretUiActionV1.NoOp)
     if key == "Shift+Tab" or key == "Up":
-        val prev_idx = (cur + n - 1) % n
-        return (_with_focus_index(state, prev_idx), CaretUiActionV1.NoOp)
+        return (_with(state, state.environment, state.provider_slots, true, (cur + n - 1) % n), CaretUiActionV1.NoOp)
     if key == "Left":
         if _is_count_control_id(focused_id):
             return (state, CaretUiActionV1.AdjustCount(-1))
         if focused_id == "dlg:env_toggle":
             return (state, CaretUiActionV1.ToggleDialogCheck("dlg:env_toggle"))
-        val prev_idx = (cur + n - 1) % n
-        return (_with_focus_index(state, prev_idx), CaretUiActionV1.NoOp)
+        return (_with(state, state.environment, state.provider_slots, true, (cur + n - 1) % n), CaretUiActionV1.NoOp)
     if key == "Right":
         if _is_count_control_id(focused_id):
             return (state, CaretUiActionV1.AdjustCount(1))
         if focused_id == "dlg:env_toggle":
             return (state, CaretUiActionV1.ToggleDialogCheck("dlg:env_toggle"))
-        val next_idx = (cur + 1) % n
-        return (_with_focus_index(state, next_idx), CaretUiActionV1.NoOp)
+        return (_with(state, state.environment, state.provider_slots, true, (cur + 1) % n), CaretUiActionV1.NoOp)
     if key == "Space":
         if focused_id == "dlg:cancel" or focused_id == "dlg:submit":
             return (state, CaretUiActionV1.NoOp)
@@ -547,591 +160,92 @@ pub fn launcher_dialog_key_action_v1(state: CaretSessionLauncherStateV1, key: te
             return (state, CaretUiActionV1.AdjustCount(1))
         return (state, CaretUiActionV1.ToggleDialogCheck(focused_id))
     if key == "Enter":
-        if _is_count_control_id(focused_id):
-            return (state, CaretUiActionV1.AdjustCount(1))
+        if _is_count_control_id(focused_id) or focused_id.ends_with(":check") or focused_id == "dlg:env_toggle":
+            # Enter on any field starts the launch; Space edits the field.
+            return (state, CaretUiActionV1.SubmitLaunchPlan)
         return (state, _action_for_control_id(focused_id))
     (state, CaretUiActionV1.NoOp)
 
-pub fn caret_leader_chord_to_action_v1(
-    chord_key: text,
-    picker: CaretHostPickerStateV1,
-    launcher: CaretSessionLauncherStateV1
-) -> CaretUiActionV1:
-    if chord_key == "c":
-        return CaretUiActionV1.OpenNewSession
-    if chord_key == "a":
-        return CaretUiActionV1.OpenHostPicker
-    if chord_key == "u":
-        return CaretUiActionV1.RequestAttention
-    if chord_key == "m":
-        return if launcher.focus_mode == "terminal": CaretUiActionV1.FocusComposer else: CaretUiActionV1.FocusTerminalPane
-    if chord_key == "f":
-        return CaretUiActionV1.ToggleMaximize
-    if chord_key == "r":
-        return CaretUiActionV1.RefreshHosts
-    if chord_key == "n" or chord_key == "p":
-        val n = launcher.sessions.len()
-        if n == 0:
-            return CaretUiActionV1.NoOp
-        var idx = 0
-        var i = 0
-        while i < n:
-            if launcher.sessions[i].session_id == picker.selected_session_id:
-                idx = i
-                break
-            i = i + 1
-        val step = if chord_key == "n": 1 else: n - 1
-        val next_idx = (idx + step) % n
-        return CaretUiActionV1.SelectSession(launcher.sessions[next_idx].session_id)
-    CaretUiActionV1.NoOp
+# ============================================================================
+# Reducer
+# ============================================================================
 
 fn _toggle_provider_slot(slots: [CaretProviderSlotV1], provider: text) -> [CaretProviderSlotV1]:
     var out: [CaretProviderSlotV1] = []
-    var i = 0
-    while i < slots.len():
-        val s = slots[i]
+    for s in slots:
         if s.provider == provider:
-            out.push(CaretProviderSlotV1(
-                provider: s.provider,
-                enabled: not s.enabled,
-                profile_name: s.profile_name,
-                model_name: s.model_name,
-                count: s.count,
-                ready: s.ready,
-                readiness_label: s.readiness_label
-            ))
+            out.push(CaretProviderSlotV1(provider: s.provider, enabled: not s.enabled, count: s.count))
         else:
             out.push(s)
-        i = i + 1
     out
 
 fn _adjust_provider_count(slots: [CaretProviderSlotV1], target_provider: text, delta: i64) -> [CaretProviderSlotV1]:
     var out: [CaretProviderSlotV1] = []
-    var i = 0
-    var adjusted = false
-    while i < slots.len():
-        val s = slots[i]
-        val should_adjust = if target_provider != "": s.provider == target_provider else: (not adjusted and s.enabled)
-        if should_adjust:
-            adjusted = true
+    for s in slots:
+        if s.provider == target_provider:
             var nc = s.count + delta
             if nc < 1:
                 nc = 1
             if nc > 8:
                 nc = 8
-            out.push(CaretProviderSlotV1(
-                provider: s.provider,
-                enabled: s.enabled,
-                profile_name: s.profile_name,
-                model_name: s.model_name,
-                count: nc,
-                ready: s.ready,
-                readiness_label: s.readiness_label
-            ))
+            out.push(CaretProviderSlotV1(provider: s.provider, enabled: s.enabled, count: nc))
         else:
             out.push(s)
-        i = i + 1
     out
 
-pub fn launcher_apply_action_v1(
-    state: CaretSessionLauncherStateV1,
-    picker: CaretHostPickerStateV1,
-    action: CaretUiActionV1
-) -> (CaretSessionLauncherStateV1, CaretHostPickerStateV1):
+# SubmitLaunchPlan and CancelDialog close the dialog; the caller reads the
+# launch lines from the state BEFORE applying SubmitLaunchPlan.
+pub fn launcher_apply_action_v1(state: CaretSessionLauncherStateV1, action: CaretUiActionV1) -> CaretSessionLauncherStateV1:
     match action:
-        case CaretUiActionV1.OpenNewSession:
-            return (launcher_open_new_session_dialog_v1(state, picker), picker)
-        case CaretUiActionV1.OpenHostPicker:
-            val next_l = CaretSessionLauncherStateV1(
-                environment: state.environment,
-                image_ref: state.image_ref,
-                image_digest: state.image_digest,
-                project: state.project,
-                revision: state.revision,
-                sync_preview: state.sync_preview,
-                provider_slots: state.provider_slots,
-                separate_worktrees: state.separate_worktrees,
-                start_in_grid: state.start_in_grid,
-                preview_confirmed: state.preview_confirmed,
-                saved_profiles: state.saved_profiles,
-                sessions: state.sessions,
-                drafts_by_session_gen: state.drafts_by_session_gen,
-                broadcast_enabled: state.broadcast_enabled,
-                recipient_preview_open: state.recipient_preview_open,
-                recipient_preview_confirmed: state.recipient_preview_confirmed,
-                selected_recipients: state.selected_recipients,
-                dialog_open: false,
-                dialog_focus_index: state.dialog_focus_index,
-                grid_mode: state.grid_mode,
-                maximized: state.maximized,
-                focus_mode: state.focus_mode,
-                roster_scroll: state.roster_scroll,
-                terminal_scroll: state.terminal_scroll,
-                layout_revision: state.layout_revision + 1
-            )
-            return (next_l, host_picker_open_v1(picker))
-        case CaretUiActionV1.SelectHostTarget(target_id):
-            val next_p = host_picker_select_target_v1(picker, target_id)
-            val next_l = CaretSessionLauncherStateV1(
-                environment: state.environment,
-                image_ref: state.image_ref,
-                image_digest: state.image_digest,
-                project: state.project,
-                revision: state.revision,
-                sync_preview: state.sync_preview,
-                provider_slots: state.provider_slots,
-                separate_worktrees: state.separate_worktrees,
-                start_in_grid: state.start_in_grid,
-                preview_confirmed: state.preview_confirmed,
-                saved_profiles: state.saved_profiles,
-                sessions: state.sessions,
-                drafts_by_session_gen: state.drafts_by_session_gen,
-                broadcast_enabled: state.broadcast_enabled,
-                recipient_preview_open: state.recipient_preview_open,
-                recipient_preview_confirmed: state.recipient_preview_confirmed,
-                selected_recipients: state.selected_recipients,
-                dialog_open: state.dialog_open,
-                dialog_focus_index: state.dialog_focus_index,
-                grid_mode: state.grid_mode,
-                maximized: state.maximized,
-                focus_mode: state.focus_mode,
-                roster_scroll: state.roster_scroll,
-                terminal_scroll: state.terminal_scroll,
-                layout_revision: state.layout_revision + 1
-            )
-            return (next_l, next_p)
-        case CaretUiActionV1.SelectSession(session_id):
-            val next_p = host_picker_select_session_v1(picker, session_id)
-            return (state, next_p)
-        case CaretUiActionV1.ShowHostDetails:
-            val next_p = host_picker_toggle_details_v1(picker)
-            val next_l = CaretSessionLauncherStateV1(
-                environment: state.environment,
-                image_ref: state.image_ref,
-                image_digest: state.image_digest,
-                project: state.project,
-                revision: state.revision,
-                sync_preview: state.sync_preview,
-                provider_slots: state.provider_slots,
-                separate_worktrees: state.separate_worktrees,
-                start_in_grid: state.start_in_grid,
-                preview_confirmed: state.preview_confirmed,
-                saved_profiles: state.saved_profiles,
-                sessions: state.sessions,
-                drafts_by_session_gen: state.drafts_by_session_gen,
-                broadcast_enabled: state.broadcast_enabled,
-                recipient_preview_open: state.recipient_preview_open,
-                recipient_preview_confirmed: state.recipient_preview_confirmed,
-                selected_recipients: state.selected_recipients,
-                dialog_open: state.dialog_open,
-                dialog_focus_index: state.dialog_focus_index,
-                grid_mode: state.grid_mode,
-                maximized: state.maximized,
-                focus_mode: state.focus_mode,
-                roster_scroll: state.roster_scroll,
-                terminal_scroll: state.terminal_scroll,
-                layout_revision: state.layout_revision + 1
-            )
-            return (next_l, next_p)
         case CaretUiActionV1.ToggleDialogCheck(control_id):
-            var next_env = state.environment
-            var next_slots = state.provider_slots
-            var next_wt = state.separate_worktrees
-            var next_grid = state.start_in_grid
             if control_id == "dlg:env_toggle":
-                next_env = if state.environment == "native": "container" else: "native"
-            elif control_id == "dlg:separate_worktrees":
-                next_wt = not state.separate_worktrees
-            elif control_id == "dlg:start_in_grid":
-                next_grid = not state.start_in_grid
-            elif control_id.starts_with("dlg:provider:") and control_id.ends_with(":check"):
-                val p = _focused_provider_name(control_id)
-                next_slots = _toggle_provider_slot(state.provider_slots, p)
-            elif control_id.starts_with("dlg:provider:") and control_id.ends_with(":dec"):
-                val p = _focused_provider_name(control_id)
-                next_slots = _adjust_provider_count(state.provider_slots, p, -1)
-            elif control_id.starts_with("dlg:provider:") and control_id.ends_with(":inc"):
-                val p = _focused_provider_name(control_id)
-                next_slots = _adjust_provider_count(state.provider_slots, p, 1)
-            val next_l = CaretSessionLauncherStateV1(
-                environment: next_env,
-                image_ref: state.image_ref,
-                image_digest: state.image_digest,
-                project: state.project,
-                revision: state.revision,
-                sync_preview: state.sync_preview,
-                provider_slots: next_slots,
-                separate_worktrees: next_wt,
-                start_in_grid: next_grid,
-                preview_confirmed: state.preview_confirmed,
-                saved_profiles: state.saved_profiles,
-                sessions: state.sessions,
-                drafts_by_session_gen: state.drafts_by_session_gen,
-                broadcast_enabled: state.broadcast_enabled,
-                recipient_preview_open: state.recipient_preview_open,
-                recipient_preview_confirmed: state.recipient_preview_confirmed,
-                selected_recipients: state.selected_recipients,
-                dialog_open: state.dialog_open,
-                dialog_focus_index: state.dialog_focus_index,
-                grid_mode: state.grid_mode,
-                maximized: state.maximized,
-                focus_mode: state.focus_mode,
-                roster_scroll: state.roster_scroll,
-                terminal_scroll: state.terminal_scroll,
-                layout_revision: state.layout_revision + 1
-            )
-            return (next_l, picker)
+                if state.image_ref == "":
+                    return state
+                val next_env = if state.environment == "native": "container" else: "native"
+                return _with(state, next_env, state.provider_slots, state.dialog_open, state.dialog_focus_index)
+            if control_id.starts_with("dlg:provider:") and control_id.ends_with(":check"):
+                val slots = _toggle_provider_slot(state.provider_slots, _focused_provider_name(control_id))
+                return _with(state, state.environment, slots, state.dialog_open, state.dialog_focus_index)
+            if control_id.starts_with("dlg:provider:") and control_id.ends_with(":dec"):
+                val slots = _adjust_provider_count(state.provider_slots, _focused_provider_name(control_id), -1)
+                return _with(state, state.environment, slots, state.dialog_open, state.dialog_focus_index)
+            if control_id.starts_with("dlg:provider:") and control_id.ends_with(":inc"):
+                val slots = _adjust_provider_count(state.provider_slots, _focused_provider_name(control_id), 1)
+                return _with(state, state.environment, slots, state.dialog_open, state.dialog_focus_index)
+            return state
         case CaretUiActionV1.AdjustCount(delta):
             val ids = launcher_dialog_control_ids_v1(state)
-            var target_p = ""
-            if state.dialog_focus_index >= 0 and state.dialog_focus_index < ids.len():
-                target_p = _focused_provider_name(ids[state.dialog_focus_index])
-            val next_slots = _adjust_provider_count(state.provider_slots, target_p, delta)
-            val next_l = CaretSessionLauncherStateV1(
-                environment: state.environment,
-                image_ref: state.image_ref,
-                image_digest: state.image_digest,
-                project: state.project,
-                revision: state.revision,
-                sync_preview: state.sync_preview,
-                provider_slots: next_slots,
-                separate_worktrees: state.separate_worktrees,
-                start_in_grid: state.start_in_grid,
-                preview_confirmed: state.preview_confirmed,
-                saved_profiles: state.saved_profiles,
-                sessions: state.sessions,
-                drafts_by_session_gen: state.drafts_by_session_gen,
-                broadcast_enabled: state.broadcast_enabled,
-                recipient_preview_open: state.recipient_preview_open,
-                recipient_preview_confirmed: state.recipient_preview_confirmed,
-                selected_recipients: state.selected_recipients,
-                dialog_open: state.dialog_open,
-                dialog_focus_index: state.dialog_focus_index,
-                grid_mode: state.grid_mode,
-                maximized: state.maximized,
-                focus_mode: state.focus_mode,
-                roster_scroll: state.roster_scroll,
-                terminal_scroll: state.terminal_scroll,
-                layout_revision: state.layout_revision + 1
-            )
-            return (next_l, picker)
+            if state.dialog_focus_index < 0 or state.dialog_focus_index >= ids.len():
+                return state
+            val target = _focused_provider_name(ids[state.dialog_focus_index])
+            val slots = _adjust_provider_count(state.provider_slots, target, delta)
+            return _with(state, state.environment, slots, state.dialog_open, state.dialog_focus_index)
         case CaretUiActionV1.SubmitLaunchPlan:
-            val next_l = CaretSessionLauncherStateV1(
-                environment: state.environment,
-                image_ref: state.image_ref,
-                image_digest: state.image_digest,
-                project: state.project,
-                revision: state.revision,
-                sync_preview: state.sync_preview,
-                provider_slots: state.provider_slots,
-                separate_worktrees: state.separate_worktrees,
-                start_in_grid: state.start_in_grid,
-                preview_confirmed: true,
-                saved_profiles: state.saved_profiles,
-                sessions: state.sessions,
-                drafts_by_session_gen: state.drafts_by_session_gen,
-                broadcast_enabled: state.broadcast_enabled,
-                recipient_preview_open: state.recipient_preview_open,
-                recipient_preview_confirmed: state.recipient_preview_confirmed,
-                selected_recipients: state.selected_recipients,
-                dialog_open: false,
-                dialog_focus_index: state.dialog_focus_index,
-                grid_mode: if state.start_in_grid: true else: state.grid_mode,
-                maximized: state.maximized,
-                focus_mode: state.focus_mode,
-                roster_scroll: state.roster_scroll,
-                terminal_scroll: state.terminal_scroll,
-                layout_revision: state.layout_revision + 1
-            )
-            return (next_l, picker)
-        case CaretUiActionV1.ConfirmDialog:
-            if state.recipient_preview_open:
-                return (launcher_confirm_recipient_preview_v1(state), picker)
-            if picker.dialog_open:
-                val next_p = host_picker_confirm_cursor_v1(picker)
-                val next_l = CaretSessionLauncherStateV1(
-                    environment: state.environment,
-                    image_ref: state.image_ref,
-                    image_digest: state.image_digest,
-                    project: state.project,
-                    revision: state.revision,
-                    sync_preview: state.sync_preview,
-                    provider_slots: state.provider_slots,
-                    separate_worktrees: state.separate_worktrees,
-                    start_in_grid: state.start_in_grid,
-                    preview_confirmed: state.preview_confirmed,
-                    saved_profiles: state.saved_profiles,
-                    sessions: state.sessions,
-                    drafts_by_session_gen: state.drafts_by_session_gen,
-                    broadcast_enabled: state.broadcast_enabled,
-                    recipient_preview_open: state.recipient_preview_open,
-                    recipient_preview_confirmed: state.recipient_preview_confirmed,
-                    selected_recipients: state.selected_recipients,
-                    dialog_open: state.dialog_open,
-                    dialog_focus_index: state.dialog_focus_index,
-                    grid_mode: state.grid_mode,
-                    maximized: state.maximized,
-                    focus_mode: state.focus_mode,
-                    roster_scroll: state.roster_scroll,
-                    terminal_scroll: state.terminal_scroll,
-                    layout_revision: state.layout_revision + 1
-                )
-                return (next_l, next_p)
-            return (state, picker)
+            return _with(state, state.environment, state.provider_slots, false, state.dialog_focus_index)
         case CaretUiActionV1.CancelDialog:
-            if state.recipient_preview_open:
-                val next_l = CaretSessionLauncherStateV1(
-                    environment: state.environment,
-                    image_ref: state.image_ref,
-                    image_digest: state.image_digest,
-                    project: state.project,
-                    revision: state.revision,
-                    sync_preview: state.sync_preview,
-                    provider_slots: state.provider_slots,
-                    separate_worktrees: state.separate_worktrees,
-                    start_in_grid: state.start_in_grid,
-                    preview_confirmed: state.preview_confirmed,
-                    saved_profiles: state.saved_profiles,
-                    sessions: state.sessions,
-                    drafts_by_session_gen: state.drafts_by_session_gen,
-                    broadcast_enabled: state.broadcast_enabled,
-                    recipient_preview_open: false,
-                    recipient_preview_confirmed: false,
-                    selected_recipients: state.selected_recipients,
-                    dialog_open: state.dialog_open,
-                    dialog_focus_index: state.dialog_focus_index,
-                    grid_mode: state.grid_mode,
-                    maximized: state.maximized,
-                    focus_mode: state.focus_mode,
-                    roster_scroll: state.roster_scroll,
-                    terminal_scroll: state.terminal_scroll,
-                    layout_revision: state.layout_revision + 1
-                )
-                return (next_l, picker)
-            if picker.details_open:
-                return (state, host_picker_toggle_details_v1(picker))
-            if picker.dialog_open:
-                return (state, host_picker_close_v1(picker))
-            val next_l = CaretSessionLauncherStateV1(
-                environment: state.environment,
-                image_ref: state.image_ref,
-                image_digest: state.image_digest,
-                project: state.project,
-                revision: state.revision,
-                sync_preview: state.sync_preview,
-                provider_slots: state.provider_slots,
-                separate_worktrees: state.separate_worktrees,
-                start_in_grid: state.start_in_grid,
-                preview_confirmed: false,
-                saved_profiles: state.saved_profiles,
-                sessions: state.sessions,
-                drafts_by_session_gen: state.drafts_by_session_gen,
-                broadcast_enabled: state.broadcast_enabled,
-                recipient_preview_open: state.recipient_preview_open,
-                recipient_preview_confirmed: state.recipient_preview_confirmed,
-                selected_recipients: state.selected_recipients,
-                dialog_open: false,
-                dialog_focus_index: state.dialog_focus_index,
-                grid_mode: state.grid_mode,
-                maximized: state.maximized,
-                focus_mode: state.focus_mode,
-                roster_scroll: state.roster_scroll,
-                terminal_scroll: state.terminal_scroll,
-                layout_revision: state.layout_revision + 1
-            )
-            return (next_l, picker)
-        case CaretUiActionV1.ToggleMaximize:
-            val next_l = CaretSessionLauncherStateV1(
-                environment: state.environment,
-                image_ref: state.image_ref,
-                image_digest: state.image_digest,
-                project: state.project,
-                revision: state.revision,
-                sync_preview: state.sync_preview,
-                provider_slots: state.provider_slots,
-                separate_worktrees: state.separate_worktrees,
-                start_in_grid: state.start_in_grid,
-                preview_confirmed: state.preview_confirmed,
-                saved_profiles: state.saved_profiles,
-                sessions: state.sessions,
-                drafts_by_session_gen: state.drafts_by_session_gen,
-                broadcast_enabled: state.broadcast_enabled,
-                recipient_preview_open: state.recipient_preview_open,
-                recipient_preview_confirmed: state.recipient_preview_confirmed,
-                selected_recipients: state.selected_recipients,
-                dialog_open: state.dialog_open,
-                dialog_focus_index: state.dialog_focus_index,
-                grid_mode: state.grid_mode,
-                maximized: not state.maximized,
-                focus_mode: state.focus_mode,
-                roster_scroll: state.roster_scroll,
-                terminal_scroll: state.terminal_scroll,
-                layout_revision: state.layout_revision + 1
-            )
-            return (next_l, picker)
-        case CaretUiActionV1.SwitchGridMode:
-            val next_l = CaretSessionLauncherStateV1(
-                environment: state.environment,
-                image_ref: state.image_ref,
-                image_digest: state.image_digest,
-                project: state.project,
-                revision: state.revision,
-                sync_preview: state.sync_preview,
-                provider_slots: state.provider_slots,
-                separate_worktrees: state.separate_worktrees,
-                start_in_grid: state.start_in_grid,
-                preview_confirmed: state.preview_confirmed,
-                saved_profiles: state.saved_profiles,
-                sessions: state.sessions,
-                drafts_by_session_gen: state.drafts_by_session_gen,
-                broadcast_enabled: state.broadcast_enabled,
-                recipient_preview_open: state.recipient_preview_open,
-                recipient_preview_confirmed: state.recipient_preview_confirmed,
-                selected_recipients: state.selected_recipients,
-                dialog_open: state.dialog_open,
-                dialog_focus_index: state.dialog_focus_index,
-                grid_mode: not state.grid_mode,
-                maximized: state.maximized,
-                focus_mode: state.focus_mode,
-                roster_scroll: state.roster_scroll,
-                terminal_scroll: state.terminal_scroll,
-                layout_revision: state.layout_revision + 1
-            )
-            return (next_l, picker)
-        case CaretUiActionV1.FocusTerminalPane:
-            val next_l = CaretSessionLauncherStateV1(
-                environment: state.environment,
-                image_ref: state.image_ref,
-                image_digest: state.image_digest,
-                project: state.project,
-                revision: state.revision,
-                sync_preview: state.sync_preview,
-                provider_slots: state.provider_slots,
-                separate_worktrees: state.separate_worktrees,
-                start_in_grid: state.start_in_grid,
-                preview_confirmed: state.preview_confirmed,
-                saved_profiles: state.saved_profiles,
-                sessions: state.sessions,
-                drafts_by_session_gen: state.drafts_by_session_gen,
-                broadcast_enabled: state.broadcast_enabled,
-                recipient_preview_open: state.recipient_preview_open,
-                recipient_preview_confirmed: state.recipient_preview_confirmed,
-                selected_recipients: state.selected_recipients,
-                dialog_open: state.dialog_open,
-                dialog_focus_index: state.dialog_focus_index,
-                grid_mode: state.grid_mode,
-                maximized: state.maximized,
-                focus_mode: "terminal",
-                roster_scroll: state.roster_scroll,
-                terminal_scroll: state.terminal_scroll,
-                layout_revision: state.layout_revision
-            )
-            return (next_l, picker)
-        case CaretUiActionV1.FocusComposer:
-            val next_l = CaretSessionLauncherStateV1(
-                environment: state.environment,
-                image_ref: state.image_ref,
-                image_digest: state.image_digest,
-                project: state.project,
-                revision: state.revision,
-                sync_preview: state.sync_preview,
-                provider_slots: state.provider_slots,
-                separate_worktrees: state.separate_worktrees,
-                start_in_grid: state.start_in_grid,
-                preview_confirmed: state.preview_confirmed,
-                saved_profiles: state.saved_profiles,
-                sessions: state.sessions,
-                drafts_by_session_gen: state.drafts_by_session_gen,
-                broadcast_enabled: state.broadcast_enabled,
-                recipient_preview_open: state.recipient_preview_open,
-                recipient_preview_confirmed: state.recipient_preview_confirmed,
-                selected_recipients: state.selected_recipients,
-                dialog_open: state.dialog_open,
-                dialog_focus_index: state.dialog_focus_index,
-                grid_mode: state.grid_mode,
-                maximized: state.maximized,
-                focus_mode: "composer",
-                roster_scroll: state.roster_scroll,
-                terminal_scroll: state.terminal_scroll,
-                layout_revision: state.layout_revision
-            )
-            return (next_l, picker)
-        case CaretUiActionV1.ScrollRoster(delta):
-            var next_rs = state.roster_scroll + delta
-            if next_rs < 0:
-                next_rs = 0
-            val next_l = CaretSessionLauncherStateV1(
-                environment: state.environment,
-                image_ref: state.image_ref,
-                image_digest: state.image_digest,
-                project: state.project,
-                revision: state.revision,
-                sync_preview: state.sync_preview,
-                provider_slots: state.provider_slots,
-                separate_worktrees: state.separate_worktrees,
-                start_in_grid: state.start_in_grid,
-                preview_confirmed: state.preview_confirmed,
-                saved_profiles: state.saved_profiles,
-                sessions: state.sessions,
-                drafts_by_session_gen: state.drafts_by_session_gen,
-                broadcast_enabled: state.broadcast_enabled,
-                recipient_preview_open: state.recipient_preview_open,
-                recipient_preview_confirmed: state.recipient_preview_confirmed,
-                selected_recipients: state.selected_recipients,
-                dialog_open: state.dialog_open,
-                dialog_focus_index: state.dialog_focus_index,
-                grid_mode: state.grid_mode,
-                maximized: state.maximized,
-                focus_mode: state.focus_mode,
-                roster_scroll: next_rs,
-                terminal_scroll: state.terminal_scroll,
-                layout_revision: state.layout_revision
-            )
-            return (next_l, picker)
-        case CaretUiActionV1.ScrollTerminal(delta):
-            var next_ts = state.terminal_scroll + delta
-            if next_ts < 0:
-                next_ts = 0
-            val next_l = CaretSessionLauncherStateV1(
-                environment: state.environment,
-                image_ref: state.image_ref,
-                image_digest: state.image_digest,
-                project: state.project,
-                revision: state.revision,
-                sync_preview: state.sync_preview,
-                provider_slots: state.provider_slots,
-                separate_worktrees: state.separate_worktrees,
-                start_in_grid: state.start_in_grid,
-                preview_confirmed: state.preview_confirmed,
-                saved_profiles: state.saved_profiles,
-                sessions: state.sessions,
-                drafts_by_session_gen: state.drafts_by_session_gen,
-                broadcast_enabled: state.broadcast_enabled,
-                recipient_preview_open: state.recipient_preview_open,
-                recipient_preview_confirmed: state.recipient_preview_confirmed,
-                selected_recipients: state.selected_recipients,
-                dialog_open: state.dialog_open,
-                dialog_focus_index: state.dialog_focus_index,
-                grid_mode: state.grid_mode,
-                maximized: state.maximized,
-                focus_mode: state.focus_mode,
-                roster_scroll: state.roster_scroll,
-                terminal_scroll: next_ts,
-                layout_revision: state.layout_revision
-            )
-            return (next_l, picker)
-        case CaretUiActionV1.RequestAttention:
-            var i = 0
-            while i < state.sessions.len():
-                if state.sessions[i].needs_attention:
-                    return (state, host_picker_select_session_v1(picker, state.sessions[i].session_id))
-                i = i + 1
-            return (state, picker)
+            return _with(state, state.environment, state.provider_slots, false, state.dialog_focus_index)
         case _:
-            return (state, picker)
+            return state
+
+# The dashboard command lines a confirmed dialog runs: one
+# `/launch <provider>` per enabled slot instance, with `--container <image>`
+# when the environment is container. Empty when nothing is enabled, and when
+# the environment is container with no image (never fall back to native).
+pub fn launcher_launch_lines_v1(state: CaretSessionLauncherStateV1) -> [text]:
+    if state.environment == "container" and state.image_ref == "":
+        return []
+    val suffix = if state.environment == "container": " --container " + state.image_ref else: ""
+    var out: [text] = []
+    for s in state.provider_slots:
+        if s.enabled:
+            var k = 0
+            while k < s.count:
+                out.push("/launch " + s.provider + suffix)
+                k = k + 1
+    out
 
 # ============================================================================
-# Dialog & Workbench Rendering (Unicode/CJK cell-safe)
+# Rendering (Unicode/CJK cell-safe)
 # ============================================================================
 
 fn _repeat_ch(ch: text, count: i64) -> text:
@@ -1205,13 +319,17 @@ fn _overlay_row_cells(base: text, x: i64, overlay: text, total_w: i64) -> text:
 
     clip_and_pad_cells_v1(prefix + overlay + suffix, total_w)
 
-fn _apply_modal_overlay(rows: [text], bounds: CaretRectV1, modal_rows: [text], total_w: i64) -> [text]:
+# Paints `modal_rows` over `rows` at `bounds`. `rows` must be PLAIN text (no
+# ANSI escapes): only C0/C1 control code points are skipped, so the rest of an
+# escape sequence would be counted as cells.
+# reason: total_w is a plain terminal cell count
+@allow(primitive_api)
+pub fn launcher_overlay_rows_v1(rows: [text], bounds: CaretRectV1, modal_rows: [text], total_w: i64) -> [text]:
     var out: [text] = []
     var r = 0
     while r < rows.len():
         if r >= bounds.y and r < bounds.y + modal_rows.len():
-            val mr = modal_rows[r - bounds.y]
-            out.push(_overlay_row_cells(rows[r], bounds.x, mr, total_w))
+            out.push(_overlay_row_cells(rows[r], bounds.x, modal_rows[r - bounds.y], total_w))
         else:
             out.push(rows[r])
         r = r + 1
@@ -1222,63 +340,57 @@ pub fn render_new_session_dialog_v1(
     picker: CaretHostPickerStateV1,
     bounds: CaretRectV1
 ) -> ([text], [CaretHitControlV1]):
-    val w = if bounds.w < 24: 24 else: bounds.w
+    val w = if bounds.w < 40: 40 else: bounds.w
     val h = if bounds.h < 10: 10 else: bounds.h
+    val ids = launcher_dialog_control_ids_v1(state)
+    val focused = if state.dialog_focus_index >= 0 and state.dialog_focus_index < ids.len(): ids[state.dialog_focus_index] else: ""
     var rows: [text] = []
     var controls: [CaretHitControlV1] = []
 
     val border = "+" + _repeat_ch("-", w - 2) + "+"
     rows.push(border)
+    rows.push("| " + clip_and_pad_cells_v1("New CLI sessions   [Host: " + picker.creation_target_id + "]", w - 4) + " |")
 
-    val target_tag = "[Host: " + picker.creation_target_id + " v]"
-    val title_row = "| " + clip_and_pad_cells_v1("New CLI sessions   " + target_tag, w - 4) + " |"
-    rows.push(title_row)
-    controls.push(CaretHitControlV1(
-        control_id: "dlg:host_target",
-        rect: caret_rect_v1(bounds.x + 21, bounds.y + 1, target_tag.len(), 1),
-        action: CaretUiActionV1.OpenHostPicker,
-        enabled: true
-    ))
-
-    val env_label = if state.environment == "container": "[Container v]" else: "[Native v]"
-    val env_row = "| " + clip_and_pad_cells_v1("Environment " + env_label + "  Image [" + state.image_ref + "]", w - 4) + " |"
-    val env_y = bounds.y + rows.len()
-    rows.push(env_row)
-    controls.push(CaretHitControlV1(
-        control_id: "dlg:env_toggle",
-        rect: caret_rect_v1(bounds.x + 14, env_y, env_label.len(), 1),
-        action: CaretUiActionV1.ToggleDialogCheck("dlg:env_toggle"),
-        enabled: true
-    ))
-
-    rows.push("| " + clip_and_pad_cells_v1("Project [" + state.project + "]  Revision [" + state.revision + "]  [" + state.sync_preview + "]", w - 4) + " |")
+    if state.image_ref != "":
+        val env_label = if state.environment == "container": "[Container]" else: "[Native]"
+        val env_mark = if focused == "dlg:env_toggle": ">" else: " "
+        val env_y = bounds.y + rows.len()
+        rows.push("| " + clip_and_pad_cells_v1(env_mark + "Environment " + env_label + "  Image [" + state.image_ref + "]", w - 4) + " |")
+        controls.push(CaretHitControlV1(
+            control_id: "dlg:env_toggle",
+            rect: caret_rect_v1(bounds.x + 15, env_y, env_label.len(), 1),
+            action: CaretUiActionV1.ToggleDialogCheck("dlg:env_toggle"),
+            enabled: true
+        ))
+    else:
+        rows.push("| " + clip_and_pad_cells_v1(" Environment [Native]", w - 4) + " |")
 
     var si = 0
-    while si < state.provider_slots.len() and rows.len() < h - 3:
+    while si < state.provider_slots.len() and rows.len() < h - 2:
         val slot = state.provider_slots[si]
         val py = bounds.y + rows.len()
         val chk = if slot.enabled: "[x]" else: "[ ]"
-        val badge = carbon_badge_glyph_v1(slot.provider)
-        val line = (chk + " " + badge + " " + clip_and_pad_cells_v1(slot.provider, 9) +
-            " [" + slot.profile_name + "] [" + slot.model_name + "] [-] " +
-            slot.count.to_text() + " [+] " + slot.readiness_label)
+        val pid = "dlg:provider:" + slot.provider
+        val mark = if focused == pid + ":check" or focused == pid + ":count": ">" else: " "
+        val line = (mark + chk + " " + carbon_badge_glyph_v1(slot.provider) + " " +
+            clip_and_pad_cells_v1(slot.provider, 9) + " [-] " + slot.count.to_text() + " [+]")
         rows.push("| " + clip_and_pad_cells_v1(line, w - 4) + " |")
         controls.push(CaretHitControlV1(
-            control_id: "dlg:provider:" + slot.provider + ":check",
-            rect: caret_rect_v1(bounds.x + 2, py, 3, 1),
-            action: CaretUiActionV1.ToggleDialogCheck("dlg:provider:" + slot.provider + ":check"),
+            control_id: pid + ":check",
+            rect: caret_rect_v1(bounds.x + 3, py, 3, 1),
+            action: CaretUiActionV1.ToggleDialogCheck(pid + ":check"),
             enabled: true
         ))
         controls.push(CaretHitControlV1(
-            control_id: "dlg:provider:" + slot.provider + ":dec",
-            rect: caret_rect_v1(bounds.x + 22, py, 3, 1),
-            action: CaretUiActionV1.AdjustCount(-1),
+            control_id: pid + ":dec",
+            rect: caret_rect_v1(bounds.x + 20, py, 3, 1),
+            action: CaretUiActionV1.ToggleDialogCheck(pid + ":dec"),
             enabled: true
         ))
         controls.push(CaretHitControlV1(
-            control_id: "dlg:provider:" + slot.provider + ":inc",
-            rect: caret_rect_v1(bounds.x + 28, py, 3, 1),
-            action: CaretUiActionV1.AdjustCount(1),
+            control_id: pid + ":inc",
+            rect: caret_rect_v1(bounds.x + 26, py, 3, 1),
+            action: CaretUiActionV1.ToggleDialogCheck(pid + ":inc"),
             enabled: true
         ))
         si = si + 1
@@ -1286,347 +398,27 @@ pub fn render_new_session_dialog_v1(
     while rows.len() < h - 2:
         rows.push("| " + clip_and_pad_cells_v1("", w - 4) + " |")
 
-    val wt_chk = if state.separate_worktrees: "[x]" else: "[ ]"
-    val gr_chk = if state.start_in_grid: "[x]" else: "[ ]"
     val fy = bounds.y + rows.len()
-    val footer = wt_chk + " Separate worktrees  " + gr_chk + " Start in grid   [Cancel] [Start]"
-    rows.push("| " + clip_and_pad_cells_v1(footer, w - 4) + " |")
-    controls.push(CaretHitControlV1(
-        control_id: "dlg:separate_worktrees",
-        rect: caret_rect_v1(bounds.x + 2, fy, 22, 1),
-        action: CaretUiActionV1.ToggleDialogCheck("dlg:separate_worktrees"),
-        enabled: true
-    ))
-    controls.push(CaretHitControlV1(
-        control_id: "dlg:start_in_grid",
-        rect: caret_rect_v1(bounds.x + 26, fy, 17, 1),
-        action: CaretUiActionV1.ToggleDialogCheck("dlg:start_in_grid"),
-        enabled: true
-    ))
+    val cancel_mark = if focused == "dlg:cancel": ">" else: " "
+    val submit_mark = if focused == "dlg:submit": ">" else: " "
+    rows.push("| " + clip_and_pad_cells_v1("Space toggle  Enter start  Esc close " + cancel_mark + "[Cancel] " + submit_mark + "[Start]", w - 4) + " |")
     controls.push(CaretHitControlV1(
         control_id: "dlg:cancel",
-        rect: caret_rect_v1(bounds.x + 46, fy, 8, 1),
+        rect: caret_rect_v1(bounds.x + 40, fy, 8, 1),
         action: CaretUiActionV1.CancelDialog,
         enabled: true
     ))
     controls.push(CaretHitControlV1(
         control_id: "dlg:submit",
-        rect: caret_rect_v1(bounds.x + 55, fy, 7, 1),
+        rect: caret_rect_v1(bounds.x + 50, fy, 7, 1),
         action: CaretUiActionV1.SubmitLaunchPlan,
         enabled: true
     ))
-
     rows.push(border)
     (rows, controls)
 
-fn _render_recipient_preview_modal_v1(
-    state: CaretSessionLauncherStateV1,
-    bounds: CaretRectV1
-) -> ([text], [CaretHitControlV1]):
-    val w = if bounds.w < 24: 24 else: bounds.w
-    val h = if bounds.h < 6: 6 else: bounds.h
-    var rows: [text] = []
-    var controls: [CaretHitControlV1] = []
-    val border = "+" + _repeat_ch("-", w - 2) + "+"
-    rows.push(border)
-    rows.push("| " + clip_and_pad_cells_v1("Broadcast recipient preview", w - 4) + " |")
-    var list_str = ""
-    var i = 0
-    while i < state.selected_recipients.len():
-        if i > 0:
-            list_str = list_str + ", "
-        list_str = list_str + state.selected_recipients[i]
-        i = i + 1
-    if list_str == "":
-        list_str = "(none)"
-    rows.push("| " + clip_and_pad_cells_v1("Recipients: " + list_str, w - 4) + " |")
-    while rows.len() < h - 2:
-        rows.push("| " + clip_and_pad_cells_v1("", w - 4) + " |")
-    val fy = bounds.y + rows.len()
-    rows.push("| " + clip_and_pad_cells_v1("[Cancel]  [Confirm broadcast]", w - 4) + " |")
-    controls.push(CaretHitControlV1(
-        control_id: "broadcast:cancel",
-        rect: caret_rect_v1(bounds.x + 2, fy, 8, 1),
-        action: CaretUiActionV1.CancelDialog,
-        enabled: true
-    ))
-    controls.push(CaretHitControlV1(
-        control_id: "broadcast:confirm",
-        rect: caret_rect_v1(bounds.x + 12, fy, 19, 1),
-        action: CaretUiActionV1.ConfirmDialog,
-        enabled: state.selected_recipients.len() > 0
-    ))
-    rows.push(border)
-    (rows, controls)
-
-fn _find_selected_session(sessions: [CaretSessionRowV1], selected_id: text) -> Option<CaretSessionRowV1>:
-    var i = 0
-    while i < sessions.len():
-        if sessions[i].session_id == selected_id:
-            return Some(sessions[i])
-        i = i + 1
-    if sessions.len() > 0:
-        return Some(sessions[0])
-    None
-
-fn _append_grouped_roster_rows(
-    picker: CaretHostPickerStateV1,
-    launcher: CaretSessionLauncherStateV1,
-    left_x: i64,
-    left_w: i64,
-    start_y: i64,
-    max_rows: i64
-) -> ([text], [CaretHitControlV1]):
-    var lines: [text] = []
-    var controls: [CaretHitControlV1] = []
-    var seen_hosts: [text] = []
-
-    var hi = 0
-    while hi < picker.hosts.len():
-        val h = picker.hosts[hi]
-        seen_hosts.push(h.target_id)
-        val badge = if h.is_local_client_host: carbon_badge_glyph_v1("local") else: carbon_badge_glyph_v1("worker")
-        lines.push("[" + badge + "] " + host_display_label_v1(h, picker.client_hostname))
-        var si = 0
-        while si < launcher.sessions.len():
-            val s = launcher.sessions[si]
-            if s.host_id == h.target_id:
-                val sel = if s.session_id == picker.selected_session_id: ">" else: " "
-                val pbadge = carbon_badge_glyph_v1(s.provider)
-                val attn = if s.needs_attention: " [" + carbon_badge_glyph_v1("alert") + "]" else: ""
-                val row_txt = sel + " [" + pbadge + "] " + s.session_id + " " + s.status + " [" + s.role_label + "]" + attn
-                val row_idx = lines.len() - launcher.roster_scroll
-                if row_idx >= 0 and row_idx < max_rows:
-                    controls.push(CaretHitControlV1(
-                        control_id: "roster:session:" + s.session_id,
-                        rect: caret_rect_v1(left_x, start_y + row_idx, left_w, 1),
-                        action: CaretUiActionV1.SelectSession(s.session_id),
-                        enabled: true
-                    ))
-                lines.push(row_txt)
-            si = si + 1
-        hi = hi + 1
-
-    # Also render any sessions whose host_id is not in picker.hosts
-    var sj = 0
-    while sj < launcher.sessions.len():
-        val s = launcher.sessions[sj]
-        var known = false
-        var ki = 0
-        while ki < seen_hosts.len():
-            if seen_hosts[ki] == s.host_id:
-                known = true
-                break
-            ki = ki + 1
-        if not known:
-            seen_hosts.push(s.host_id)
-            lines.push("[Wk] " + s.host_id)
-            val sel = if s.session_id == picker.selected_session_id: ">" else: " "
-            val pbadge = carbon_badge_glyph_v1(s.provider)
-            val row_idx = lines.len() - launcher.roster_scroll
-            if row_idx >= 0 and row_idx < max_rows:
-                controls.push(CaretHitControlV1(
-                    control_id: "roster:session:" + s.session_id,
-                    rect: caret_rect_v1(left_x, start_y + row_idx, left_w, 1),
-                    action: CaretUiActionV1.SelectSession(s.session_id),
-                    enabled: true
-                ))
-            lines.push(sel + " [" + pbadge + "] " + s.session_id + " " + s.status + " [" + s.role_label + "]")
-        sj = sj + 1
-
-    var visible: [text] = []
-    var i = 0
-    while i < max_rows:
-        val src = i + launcher.roster_scroll
-        if src >= 0 and src < lines.len():
-            visible.push(clip_and_pad_cells_v1(lines[src], left_w))
-        else:
-            visible.push(_repeat_ch(" ", left_w))
-        i = i + 1
-    (visible, controls)
-
-# reason: terminal grid width/height in character cells for frame layout and clipping
-@allow(primitive_api)
-pub fn render_workbench_frame_v1(
-    picker: CaretHostPickerStateV1,
-    launcher: CaretSessionLauncherStateV1,
-    width: i64,
-    height: i64,
-    focus_label: text,
-    pane_lines: [text]
-) -> ([text], CaretLayoutSnapshotV1):
-    val w = if width < 40: 40 else: width
-    val h = if height < 12: 12 else: height
-    var rows: [text] = []
-    var controls: [CaretHitControlV1] = []
-
-    val sel_opt = _find_selected_session(launcher.sessions, picker.selected_session_id)
-    val role_txt = if sel_opt.is_some(): sel_opt.unwrap().role_label else: "Writer"
-    val conn_txt = if sel_opt.is_some(): sel_opt.unwrap().connection_state else: "Connected"
-    val target_entry = host_find_entry_v1(picker.hosts, picker.creation_target_id)
-    val target_label = if target_entry.is_some(): host_display_label_v1(target_entry.unwrap(), picker.client_hostname) else: picker.creation_target_id
-
-    # Row 0: top action bar (always preserves Destination at 80x24+)
-    val grid_tag = if launcher.grid_mode: "[Grid*]" else: "[Grid]"
-    val top_line = ("Target: " + picker.creation_target_id + " (" + target_label + ") " +
-        "[+] New  [Hosts]  " + grid_tag + "  focus:" + focus_label)
-    rows.push(clip_and_pad_cells_v1(top_line, w))
-    controls.push(CaretHitControlV1(
-        control_id: "topbar:new_session",
-        rect: caret_rect_v1(0, 0, w / 2, 1),
-        action: CaretUiActionV1.OpenNewSession,
-        enabled: true
-    ))
-    controls.push(CaretHitControlV1(
-        control_id: "topbar:hosts",
-        rect: caret_rect_v1(w / 2, 0, w - (w / 2), 1),
-        action: CaretUiActionV1.OpenHostPicker,
-        enabled: true
-    ))
-
-    # Row 1: quick provider bar + narrow 80x24 Role & Connection state invariant
-    val qbar = ("[Cx Codex] [Cl Claude] [Gm Gemini] [Oc OpenCode] | " +
-        role_txt + " | " + conn_txt)
-    rows.push(clip_and_pad_cells_v1(qbar, w))
-    controls.push(CaretHitControlV1(
-        control_id: "quick:codex",
-        rect: caret_rect_v1(0, 1, 10, 1),
-        action: CaretUiActionV1.QuickLaunchProvider("codex"),
-        enabled: true
-    ))
-    controls.push(CaretHitControlV1(
-        control_id: "quick:claude",
-        rect: caret_rect_v1(11, 1, 11, 1),
-        action: CaretUiActionV1.QuickLaunchProvider("claude"),
-        enabled: true
-    ))
-    controls.push(CaretHitControlV1(
-        control_id: "quick:gemini",
-        rect: caret_rect_v1(23, 1, 11, 1),
-        action: CaretUiActionV1.QuickLaunchProvider("gemini"),
-        enabled: true
-    ))
-    controls.push(CaretHitControlV1(
-        control_id: "quick:opencode",
-        rect: caret_rect_v1(35, 1, 13, 1),
-        action: CaretUiActionV1.QuickLaunchProvider("opencode"),
-        enabled: true
-    ))
-
-    # Body area: rows 2 .. h - 3
-    val body_y: i64 = 2
-    val body_h = h - 4
-    var left_w: i64 = 28
-    if w >= 160:
-        left_w = 46
-    elif w >= 120:
-        left_w = 40
-    if launcher.maximized:
-        left_w = 0
-
-    val right_x = if left_w > 0: left_w + 1 else: 0
-    val right_w = w - right_x
-    val roster_rect = if left_w > 0: caret_rect_v1(0, body_y, left_w, body_h) else: caret_rect_v1(0, 0, 0, 0)
-    val terminal_rect = caret_rect_v1(right_x, body_y, right_w, body_h)
-    val composer_rect = caret_rect_v1(0, h - 1, w, 1)
-
-    val (roster_lines, roster_controls) = _append_grouped_roster_rows(
-        picker, launcher, 0, left_w, body_y, body_h
-    )
-    var rci = 0
-    while rci < roster_controls.len():
-        controls.push(roster_controls[rci])
-        rci = rci + 1
-
-    val pane_hdr = "PANE " + target_label + " | " + role_txt + " | " + conn_txt
-    var bi = 0
-    while bi < body_h:
-        val pane_txt = if bi == 0:
-            pane_hdr
-        else:
-            val p_idx = (bi - 1) + launcher.terminal_scroll
-            if p_idx >= 0 and p_idx < pane_lines.len(): pane_lines[p_idx] else: ""
-        val right_cell = clip_and_pad_cells_v1(pane_txt, right_w)
-        if left_w > 0:
-            val left_cell = roster_lines[bi]
-            rows.push(clip_and_pad_cells_v1(left_cell + "|" + right_cell, w))
-        else:
-            rows.push(right_cell)
-        bi = bi + 1
-
-    # Status row (h - 2)
-    val status_line = "Ctrl+G c new | a hosts | u attn | n/p | m term | f max | r refresh | Mouse: SGR-1006"
-    rows.push(clip_and_pad_cells_v1(status_line, w))
-
-    # Composer row (h - 1)
-    val sel_id = if sel_opt.is_some(): sel_opt.unwrap().session_id else: "none"
-    val sel_gen = if sel_opt.is_some(): sel_opt.unwrap().generation else: 0
-    val draft_txt = if sel_opt.is_some(): launcher_get_draft_v1(launcher, sel_id, sel_gen) else: ""
-    val comp_line = "[draft " + sel_id + "#" + sel_gen.to_text() + "] > " + draft_txt
-    rows.push(clip_and_pad_cells_v1(comp_line, w))
-
-    # Modal dialog stack (bottom-to-top; topmost is last element)
-    var dialogs: [CaretDialogLayerV1] = []
-    if launcher.dialog_open:
-        val dw = if w - 4 < 76: w - 4 else: 76
-        val dh = if h - 4 < 12: h - 4 else: 12
-        val dx = (w - dw) / 2
-        val dy = (h - dh) / 2
-        val dbounds = caret_rect_v1(dx, dy, dw, dh)
-        val (drows, dctrls) = render_new_session_dialog_v1(launcher, picker, dbounds)
-        rows = _apply_modal_overlay(rows, dbounds, drows, w)
-        dialogs.push(CaretDialogLayerV1(dialog_id: "new_cli_sessions", bounds: dbounds, controls: dctrls))
-
-    if picker.dialog_open:
-        val pw = if w - 4 < 78: w - 4 else: 78
-        val ph = if h - 4 < 10: h - 4 else: 10
-        val px = (w - pw) / 2
-        val py = (h - ph) / 2
-        val pbounds = caret_rect_v1(px, py, pw, ph)
-        val (prows, pctrls) = render_host_picker_modal_v1(picker, pbounds)
-        rows = _apply_modal_overlay(rows, pbounds, prows, w)
-        dialogs.push(CaretDialogLayerV1(dialog_id: "host_picker", bounds: pbounds, controls: pctrls))
-
-    if picker.details_open:
-        val highlighted = host_picker_highlighted_v1(picker)
-        if highlighted.is_some():
-            val hw = if w - 6 < 74: w - 6 else: 74
-            val hh = if h - 6 < 10: h - 6 else: 10
-            val hx = (w - hw) / 2
-            val hy = (h - hh) / 2
-            val hbounds = caret_rect_v1(hx, hy, hw, hh)
-            val (hrows, hctrls) = render_host_details_panel_v1(highlighted.unwrap(), picker.client_hostname, hbounds)
-            rows = _apply_modal_overlay(rows, hbounds, hrows, w)
-            dialogs.push(CaretDialogLayerV1(dialog_id: "host_details", bounds: hbounds, controls: hctrls))
-
-    if launcher.recipient_preview_open:
-        val bw = if w - 8 < 64: w - 8 else: 64
-        val bh: i64 = 7
-        val bx = (w - bw) / 2
-        val by = (h - bh) / 2
-        val bbounds = caret_rect_v1(bx, by, bw, bh)
-        val (brows, bctrls) = _render_recipient_preview_modal_v1(launcher, bbounds)
-        rows = _apply_modal_overlay(rows, bbounds, brows, w)
-        dialogs.push(CaretDialogLayerV1(dialog_id: "recipient_preview", bounds: bbounds, controls: bctrls))
-
-    val snapshot = CaretLayoutSnapshotV1(
-        revision: launcher.layout_revision,
-        terminal_rect: terminal_rect,
-        composer_rect: composer_rect,
-        roster_rect: roster_rect,
-        controls: controls,
-        dialogs: dialogs
-    )
-    (rows, snapshot)
-
-export CaretSavedHostProfileV1, CaretSessionRowV1, CaretProviderSlotV1, CaretSessionLauncherStateV1,
-    default_provider_slots_v1, new_session_launcher_state_v1,
-    carbon_badge_glyph_v1, carbon_badge_ansi_v1,
-    launcher_draft_key_v1, launcher_decode_draft_bytes_v1,
-    launcher_set_draft_v1, launcher_get_draft_v1,
-    launcher_can_broadcast_send_v1, launcher_open_recipient_preview_v1,
-    launcher_confirm_recipient_preview_v1, launcher_send_broadcast_v1,
-    launcher_has_ready_profile_v1, launcher_open_new_session_dialog_v1,
-    launcher_quick_provider_click_v1, launcher_dialog_control_ids_v1,
-    launcher_dialog_key_action_v1, caret_leader_chord_to_action_v1,
-    launcher_apply_action_v1, render_new_session_dialog_v1, render_workbench_frame_v1
+export CaretProviderSlotV1, CaretSessionLauncherStateV1,
+    default_provider_slots_v1, new_session_launcher_state_v1, carbon_badge_glyph_v1,
+    launcher_open_new_session_dialog_v1, launcher_dialog_control_ids_v1,
+    launcher_dialog_key_action_v1, launcher_apply_action_v1, launcher_launch_lines_v1,
+    launcher_overlay_rows_v1, render_new_session_dialog_v1

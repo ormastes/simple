@@ -28,46 +28,77 @@ body_of() {
 }
 
 # A body is sound if it delegates to the owned launcher, or carries the full
-# explicit-handle contract.
+# explicit-handle contract. Return: 0 sound, 1 unsound, 2 grep error.
 body_sound() {
   # Delegation is a CALL on a non-header line (the header names the function itself).
-  rest=$(printf '%s
-' "$1" | sed '1d')
+  rest=$(printf '%s\n' "$1" | sed '1d')
   case "$rest" in *rt_process_spawn_async_owned_windows*|*win_process_spawn_async_owned_*) return 0 ;; esac
   set -- "$rest"
   case "$1" in *STARTF_USESTDHANDLES*) ;; *) return 1 ;; esac
   case "$1" in *PROC_THREAD_ATTRIBUTE_HANDLE_LIST*) ;; *) return 1 ;; esac
-  printf '%s\n' "$1" | grep -Eq 'CreateProcess[AW]?\([^;]*(,|[[:space:]])TRUE,' || return 1
-  return 0
+  printf '%s\n' "$1" | grep -Eq 'CreateProcess[AW]?\([^;]*(,|[[:space:]])TRUE,'
+  _bs_rc=$?
+  [ "$_bs_rc" -le 1 ] || return 2
+  return "$_bs_rc"
 }
 
 scan() {
   root=$1; checked=0; bad=''
-  files=$(grep -rlE 'int64_t[[:space:]]+rt_process_spawn_async(_owned_windows)?[[:space:]]*\(' "$root/src/runtime" \
-    --include='*.c' --include='*.h' 2>/dev/null | grep -vE "/(vendor|test)/")
-  [ -n "$files" ] || verdict "ERROR - nothing was checked (no rt_process_spawn_async definition under $root/src/runtime)" 2
-  for f in $files; do
+  list_file=$(mktemp) || verdict "ERROR — nothing was checked: mktemp failed" 2
+  trap 'rm -f "$list_file"' EXIT HUP INT TERM
+  if ! find "$root/src/runtime" -type f \( -name '*.c' -o -name '*.h' \) \
+      ! -path '*/vendor/*' ! -path '*/test/*' >"$list_file" 2>/dev/null; then
+    rm -f "$list_file"
+    verdict "ERROR — nothing was checked: failed to enumerate C/H sources under $root/src/runtime" 2
+  fi
+  if [ ! -s "$list_file" ]; then
+    rm -f "$list_file"
+    verdict "ERROR — nothing was checked: no C/H sources under $root/src/runtime" 2
+  fi
+  while IFS= read -r f || [ -n "$f" ]; do
+    [ -n "$f" ] || continue
+    [ -r "$f" ] || { rm -f "$list_file"; verdict "ERROR — nothing was checked: unreadable source file $f" 2; }
+    grep -Eq 'int64_t[[:space:]]+rt_process_spawn_async(_owned_windows)?[[:space:]]*\(' "$f"
+    grc=$?
+    if [ "$grc" -gt 1 ]; then
+      rm -f "$list_file"
+      verdict "ERROR — nothing was checked: grep failed reading $f (rc=$grc)" 2
+    fi
+    [ "$grc" -eq 0 ] || continue
     # Only definitions that are Windows-reachable: the platform_win.h one is
     # always Windows; others count when the body names Windows launch APIs.
     for fn in 'rt_process_spawn_async' 'rt_process_spawn_async_owned_windows'; do
       b=$(body_of "$f" "^int64_t[[:space:]]+$fn[[:space:]]*[(]")
+      arc=$?
+      [ "$arc" -eq 0 ] || { rm -f "$list_file"; verdict "ERROR — nothing was checked: awk failed reading $f (rc=$arc)" 2; }
       [ -n "$b" ] || continue
       case "$f:$b" in
         *platform_win.h:*|*CreateProcess*|*_owned_windows*) ;;
         *) continue ;;
       esac
       checked=$((checked + 1))
-      body_sound "$b" || bad="$bad ${f#$root/}:$fn"
+      body_sound "$b"
+      brc=$?
+      if [ "$brc" -eq 2 ]; then
+        rm -f "$list_file"
+        verdict "ERROR — nothing was checked: grep failed inspecting $fn in $f" 2
+      elif [ "$brc" -ne 0 ]; then
+        bad="$bad ${f#$root/}:$fn"
+      fi
     done
-  done
-  [ "$checked" -gt 0 ] || verdict "ERROR - nothing was checked (0 Windows spawn definitions)" 2
-  [ -z "$bad" ] || verdict "FAIL - $checked Windows spawn definition(s) checked, unsound (no std handles / handle allowlist / inheritance):$bad" 1
-  verdict "PASS - $checked Windows spawn definition(s) checked, explicit std handles + handle allowlist" 0
+  done <"$list_file"
+  rm -f "$list_file"
+  trap - EXIT HUP INT TERM
+  [ "$checked" -gt 0 ] || verdict "ERROR — nothing was checked: 0 Windows spawn definitions found under $root/src/runtime" 2
+  [ -z "$bad" ] || verdict "FAIL — $checked Windows spawn definition(s) checked, unsound (no std handles / handle allowlist / inheritance):$bad" 1
+  verdict "PASS — $checked Windows spawn definition(s) checked, explicit std handles + handle allowlist" 0
 }
 
 if [ "${1:-}" = "--selftest" ]; then
-  tmp=$(mktemp -d) || verdict "ERROR - mktemp failed" 2
-  mk() { mkdir -p "$tmp/$1/src/runtime/platform"; cat >"$tmp/$1/src/runtime/platform/platform_win.h"; }
+  [ "$#" -eq 1 ] || verdict "ERROR — nothing was checked: --selftest takes no extra arguments" 2
+  tmp=$(mktemp -d) || verdict "ERROR — nothing was checked: mktemp failed" 2
+  trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+  mk() { mkdir -p "$tmp/$1/src/runtime/platform" && cat >"$tmp/$1/src/runtime/platform/platform_win.h"; }
   mk bare <<'C'
 int64_t rt_process_spawn_async(const char* cmd, const char** args, int64_t n) {
     BOOL started = CreateProcessW(a, l, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
@@ -101,17 +132,27 @@ int64_t rt_process_spawn_async_owned_windows(const char* cmd, const char** args,
     return 1;
 }
 C
-  mkdir -p "$tmp/empty/src/runtime"
-  for c in bare:FAIL deleg:PASS full:PASS handles_no_inherit:FAIL owned_bare:FAIL empty:ERROR; do
-    n=${c%%:*}; want=${c##*:}
-    r=$(sh "$0" --root "$tmp/$n" | tail -1)
-    case "$r" in "$want"*) ;; *) rm -rf "$tmp"; verdict "FAIL - selftest $n expected $want got: $r" 1 ;; esac
+  mkdir -p "$tmp/empty/src/runtime" || verdict "ERROR — nothing was checked: mkdir failed" 2
+  st_count=0
+  for c in bare:FAIL:1 deleg:PASS:0 full:PASS:0 handles_no_inherit:FAIL:1 owned_bare:FAIL:1 empty:ERROR:2; do
+    n=${c%%:*}; rest=${c#*:}; want=${rest%%:*}; want_rc=${rest#*:}
+    st_count=$((st_count + 1))
+    r=$(sh "$0" --root "$tmp/$n"); got_rc=$?
+    last=$(printf '%s\n' "$r" | tail -n 1)
+    [ "$got_rc" -eq "$want_rc" ] || verdict "FAIL — selftest $n expected rc=$want_rc got rc=$got_rc: $last" 1
+    case "$last" in "$want — "*) ;; *) verdict "FAIL — selftest $n expected '$want — ...' got: $last" 1 ;; esac
   done
-  rm -rf "$tmp"
-  verdict "PASS - 6 selftest fixture(s) checked" 0
+  verdict "PASS — $st_count selftest fixture(s) checked" 0
 fi
 
-root=.
-if [ "${1:-}" = "--root" ]; then root=${2:-}; fi
-[ -d "$root/src/runtime" ] || verdict "ERROR - nothing was checked (no $root/src/runtime)" 2
+root=${ROOT_DIR:-.}
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --root)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || verdict "ERROR — nothing was checked: missing --root value" 2
+      root=$2; shift 2 ;;
+    *) verdict "ERROR — nothing was checked: unknown argument '$1'" 2 ;;
+  esac
+done
+[ -d "$root/src/runtime" ] && [ -r "$root/src/runtime" ] || verdict "ERROR — nothing was checked: no readable $root/src/runtime" 2
 scan "$root"

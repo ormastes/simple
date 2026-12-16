@@ -26,6 +26,7 @@ use std.nogc_sync_mut.spec.evidence_result.{parse_test_result_evidence_v1}
 
 use std.sffi.cli_args.{cli_get_args}
 use app.io.process_ops.{process_run_bounded, process_run_bounded_spec_child, SIMPLE_TEST_CHILD_ENV_SCRUB_ENV}
+use app.test_runner_new.collector_directive.{CollectorReportScope, CollectorDirectiveMode, CollectorTimeoutMs, CollectorCaptureBytes, collector_spec_mode_from_source, collector_run_spec_child}
 use app.io.mod.{env_get}
 use std.env.{env_get as std_env_get}
 use compiler.driver.cache.postbuild_coordinator_v1.{postbuild_record_v1}
@@ -502,36 +503,23 @@ fn spec_exec_limit_directive(file_path: text) -> i64:
 
 fn spec_collector_only_from_source(content: text, report_requested: bool) -> bool:
     """Opt in only on the first line. A requested report always owns the collector."""
-    if report_requested:
-        return false
-    content.starts_with("# @coverage_collector\n") or content.starts_with("# @coverage_collector\r\n")
-
-fn _restore_collector_env(key: text, previous: text) -> bool:
-    if previous == "":
-        return env_remove_process(key)
-    env_set(key, previous)
+    val scope = if report_requested:
+        CollectorReportScope.CoverageReport
+    else:
+        CollectorReportScope.NormalRun
+    match collector_spec_mode_from_source(content, scope):
+        case CollectorDirectiveMode.CollectorOnly: true
+        case CollectorDirectiveMode.Standard: false
 
 fn _run_collector_spec(binary: text, args: [text], timeout_ms: i64, output: text) -> (text, text, i64):
-    if file_exists(output):
-        return ("", "spec collector output already exists", 1)
-    # The child reads this flag once during startup. Keep its automatic flush
-    # away from report artifacts, and restore the parent even after a timeout.
-    val previous_flag = env_get("SIMPLE_COVERAGE")
-    val previous_output = env_get("SIMPLE_COVERAGE_OUTPUT")
-    if not env_set("SIMPLE_COVERAGE_OUTPUT", output):
-        return ("", "cannot set spec collector output", 1)
-    if not env_set("SIMPLE_COVERAGE", "1"):
-        val _ = _restore_collector_env("SIMPLE_COVERAGE_OUTPUT", previous_output)
-        return ("", "cannot enable spec collector", 1)
-    val child = process_run_bounded_spec_child(binary, args, timeout_ms, TEST_OUTPUT_CAPTURE_BYTES)
-    val restored_flag = _restore_collector_env("SIMPLE_COVERAGE", previous_flag)
-    val restored_output = _restore_collector_env("SIMPLE_COVERAGE_OUTPUT", previous_output)
-    if file_exists(output):
-        if not file_delete(output):
-            return ("", "cannot remove spec collector output", 1)
-    if not restored_flag or not restored_output:
-        return ("", "cannot restore spec collector environment", 1)
-    child
+    val result = collector_run_spec_child(
+        binary,
+        args,
+        CollectorTimeoutMs(value: timeout_ms),
+        CollectorCaptureBytes(value: TEST_OUTPUT_CAPTURE_BYTES),
+        output
+    )
+    (result.stdout, result.stderr, result.exit_code.value)
 
 fn spec_jit_spec_entry_from_source(content: text) -> bool:
     """Pure variant of `spec_jit_spec_entry_directive` operating on preloaded source."""

@@ -1,7 +1,7 @@
 # Seed JIT lane shares arrays stored into containers
 
 **Filed:** 2026-12-13 (lane sub4-s2-rss, Fable review)
-**Status:** verification_pending (release had "fixed" via #16705; reset — seed not redeployed). Source fixed 2026-12-13 on work/sub4-seed-arrays-20261213 (one mechanism: stored_array_copy.rs, #16705 snapshots removed); awaits a seed redeploy. The reproducer prints the Stage 2 line on both JIT and interpreter. Still open: the JIT never frees a holder's replaced copy (separate bug), h_tempdead leak, returned/written parameters, enum/tuple payloads (see "Open after this fix"). Before redeploy: native-build Stage 2 A/B on peak RSS and wall time.
+**Status:** CLOSED (verified on deployed canonical seed `380c1296513a66266a61d2ea6f57e28aea4a4a12`, 2026-12-16; `stored_array_values_spec` 01_unit 1/1 & 03_system 1/1, `stored_array_value_semantics_spec` 2/2 JIT+interpreter, `cargo test --test stored_array_values` 20/20). Source fixed 2026-12-13 on work/sub4-seed-arrays-20261213 (one mechanism: stored_array_copy.rs, #16705 snapshots removed). Still open: the JIT never frees a holder's replaced copy (separate bug), h_tempdead leak, returned/written parameters, enum/tuple payloads (see "Open after this fix").
 **Area:** Rust seed MIR lowering, JIT lane (`src/compiler_rust/compiler/src/mir/lower/stored_array_copy.rs`).
 The original "seed interpreter" attribution was wrong, see the correction below.
 

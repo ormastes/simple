@@ -220,7 +220,79 @@ me treesitter_skip_newlines(self: TreeSitter):
         self.skip_newlines()
 
 me treesitter_take_doc_comment(self: TreeSitter) -> text?:
-        self.take_doc_comment()
+        val doc = self.doc_comment
+        self.doc_comment = None
+        doc
+
+me treesitter_collect_core_doc_comments(self: TreeSitter, prev_pos: i64, scan_end: i64):
+        self.doc_comment = collect_core_doc_comments_between(self.core_lexer.source_chars, prev_pos, scan_end, self.doc_comment)
+
+fn collect_core_doc_comments_between(chars: [text], prev_pos: i64, scan_end: i64, existing_doc: text?) -> text?:
+        """Capture `##` doc-comment lines skipped by CoreLexer between tokens."""
+        var acc = existing_doc
+        if scan_end <= prev_pos:
+            return acc
+        val total = chars.len()
+        val limit = if scan_end < total: scan_end else: total
+        var i = if prev_pos < 0: 0 else: prev_pos
+        if i >= limit:
+            return acc
+        var at_line_start = true
+        if i > 0:
+            at_line_start = chars[i - 1] == "\n"
+        while i < limit:
+            if at_line_start:
+                while i < limit:
+                    val ws = chars[i]
+                    if ws == " " or ws == "\t" or ws == "\r":
+                        i = i + 1
+                    else:
+                        break
+                var is_doc = false
+                if i + 1 < limit:
+                    if chars[i] == "#" and chars[i + 1] == "#":
+                        is_doc = true
+                if is_doc:
+                    i = i + 2
+                    var parts: [text] = []
+                    while i < limit:
+                        val ch = chars[i]
+                        if ch == "\n":
+                            break
+                        if ch != "\r":
+                            parts.push(ch)
+                        i = i + 1
+                    val comment = parts.join("").trim()
+                    if val existing = acc:
+                        acc = Some(existing + "\n" + comment)
+                    else:
+                        acc = Some(comment)
+                    if i < limit:
+                        if chars[i] == "\n":
+                            i = i + 1
+                    at_line_start = true
+                elif i < limit and chars[i] == "\n":
+                    i = i + 1
+                    at_line_start = true
+                else:
+                    while i < limit:
+                        if chars[i] == "\n":
+                            break
+                        i = i + 1
+                    if i < limit:
+                        i = i + 1
+                        at_line_start = true
+                    else:
+                        at_line_start = false
+            else:
+                while i < limit:
+                    if chars[i] == "\n":
+                        break
+                    i = i + 1
+                if i < limit:
+                    i = i + 1
+                    at_line_start = true
+        acc
 
 me treesitter_try_parse_body_docstring(self: TreeSitter) -> text?:
         self.try_parse_body_docstring()
@@ -285,8 +357,14 @@ impl TreeSitter:
         self.is_block_keyword(tok_text)
 
 
+    me collect_core_doc_comments(prev_pos: i64, scan_end: i64):
+        """Capture `##` doc-comment lines skipped by CoreLexer between tokens."""
+        self.doc_comment = collect_core_doc_comments_between(self.core_lexer.source_chars, prev_pos, scan_end, self.doc_comment)
+
+
     me next_token_from_source() -> Token:
         if self.use_core_lexer:
+            val prev_pos = self.core_lexer.pos
             val scan_result = core_lexer_next_token(self.core_lexer)
             self.core_lexer = scan_result[0]
             var kind_code: i64 = scan_result[1]
@@ -297,6 +375,8 @@ impl TreeSitter:
             val col = core_lexer_token_col(self.core_lexer)
             val end_char = core_lexer_token_end(self.core_lexer)
             val start_char = if kind_code == 182 or kind_code == 190: end_char else: core_lexer_token_start(self.core_lexer)
+            val scan_end = if kind_code == 190: self.core_lexer.pos else: core_lexer_token_start(self.core_lexer)
+            self.doc_comment = collect_core_doc_comments_between(self.core_lexer.source_chars, prev_pos, scan_end, self.doc_comment)
             val start_byte = ts_core_char_to_byte(self.core_lexer, start_char)
             val end_byte = ts_core_char_to_byte(self.core_lexer, end_char)
             if kind_code == 6 and self.is_block_start_token(tok_text, end_char):
@@ -323,11 +403,10 @@ impl TreeSitter:
             if not self.current.text.starts_with("##"):
                 break
             val comment = self.current.text[2:].trim()
-            match self.doc_comment:
-                case Some(existing):
-                    self.doc_comment = Some(existing + "\n" + comment)
-                case None:
-                    self.doc_comment = Some(comment)
+            if val existing = self.doc_comment:
+                self.doc_comment = Some(existing + "\n" + comment)
+            else:
+                self.doc_comment = Some(comment)
             self.current = self.next_token_from_source()
 
         self.previous

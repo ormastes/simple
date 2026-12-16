@@ -1,49 +1,80 @@
 #!/bin/sh
 set -eu
 
+oops() {
+    echo "process_parent_death=error"
+    echo "error=$1"
+    echo "ERROR — nothing was checked: $1"
+    exit 2
+}
+
 fail() {
     echo "process_parent_death=false"
     echo "error=$1"
+    echo "FAIL — $1"
     exit 1
 }
 
 _hs_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 [ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_hs_root/scripts/lib/host.shs"
 
+ROOT_DIR="${ROOT_DIR:-$_hs_root}"
+cd "$ROOT_DIR" || oops "cannot enter root directory $ROOT_DIR"
+
 if [ "$(host_os)" != linux ]; then
     echo "process_parent_death=skip"
     echo "reason=linux_procfs_runtime_evidence_only"
-    exit 0
+    echo "ERROR — nothing was checked: requires Linux procfs runtime"
+    exit 2
 fi
 
-[ -n "${SIMPLE_RUNTIME:-}" ] || fail "SIMPLE_RUNTIME is required"
-[ -x "$SIMPLE_RUNTIME" ] || fail "SIMPLE_RUNTIME is not executable"
+PROC_ROOT="${PROC_ROOT:-/proc}"
+ENTRY="${PROCESS_PARENT_DEATH_ENTRY:-src/app/test/process_parent_death_timeout.spl}"
 
-run_dir=$(mktemp -d "${TMPDIR:-/tmp}/simple-pdeath.XXXXXX") || fail "mktemp failed"
+[ -n "${SIMPLE_RUNTIME:-}" ] || oops "SIMPLE_RUNTIME is required"
+[ -x "$SIMPLE_RUNTIME" ] || oops "SIMPLE_RUNTIME is not executable: $SIMPLE_RUNTIME"
+[ -r "$ENTRY" ] || oops "probe entry source missing or unreadable: $ENTRY"
+
+run_dir=$(mktemp -d "${TMPDIR:-/tmp}/simple-pdeath.XXXXXX") || oops "mktemp failed"
 probe_pid=
 wrapper_pid=
 child_pid=
 
 owned_pid() {
     pid=$1
-    [ -n "$pid" ] && [ -r "/proc/$pid/cmdline" ] && tr '\000' ' ' < "/proc/$pid/cmdline" | grep -Fq "$run_dir"
+    [ -n "$pid" ] && [ -r "$PROC_ROOT/$pid/cmdline" ] || return 1
+    cmdline=$(tr '\000' ' ' < "$PROC_ROOT/$pid/cmdline" 2>/dev/null) || return 1
+    case "$cmdline" in
+        *"$run_dir"*) return 0 ;;
+        *) return 1 ;;
+    esac
 }
 
 cleanup() {
-    [ -z "$probe_pid" ] || kill -KILL "$probe_pid" 2>/dev/null || true
+    set +e
+    [ -z "$probe_pid" ] || kill -KILL "$probe_pid" 2>/dev/null
     for pid in "$wrapper_pid" "$child_pid"; do
-        owned_pid "$pid" && kill -KILL "$pid" 2>/dev/null || true
+        owned_pid "$pid" && kill -KILL "$pid" 2>/dev/null
     done
     rm -rf "$run_dir"
 }
 trap cleanup EXIT INT TERM
 
 probe_bin="$run_dir/process-parent-death-probe"
+build_log="$run_dir/native-build.log"
+build_rc=0
 SIMPLE_BIN="$SIMPLE_RUNTIME" SIMPLE_LIB=src "$SIMPLE_RUNTIME" native-build \
     --source src/app --source src/lib --entry-closure \
-    --entry src/app/test/process_parent_death_timeout.spl \
-    --runtime-bundle core-c-bootstrap --output "$probe_bin" || fail "native probe build failed"
-[ -x "$probe_bin" ] || fail "native probe was not produced"
+    --entry "$ENTRY" \
+    --runtime-bundle core-c-bootstrap --output "$probe_bin" >"$build_log" 2>&1 || build_rc=$?
+[ "$build_rc" -eq 0 ] || fail "native probe build failed (rc=$build_rc)"
+[ -x "$probe_bin" ] && [ -s "$probe_bin" ] || fail "native probe was not produced or is empty"
+if head -c 4 "$probe_bin" 2>/dev/null | grep -q 'ELF' && command -v readelf >/dev/null 2>&1; then
+    if readelf -SW "$probe_bin" 2>/dev/null | grep -q '\.symtab'; then
+        func_count=$(readelf -sW "$probe_bin" 2>/dev/null | awk '$4 == "FUNC" && $7 != "UND" { n++ } END { print n + 0 }')
+        [ "${func_count:-0}" -ge 1 ] || fail "native probe ELF has 0 defined FUNC symbols"
+    fi
+fi
 
 SIMPLE_PARENT_DEATH_DIR="$run_dir" "$probe_bin" &
 probe_pid=$!
@@ -71,13 +102,15 @@ owned_pid "$child_pid" || fail "child pid ownership mismatch"
 kill -0 "$probe_pid" 2>/dev/null || fail "probe exited before parent-death signal"
 
 kill -KILL "$probe_pid"
-wait "$probe_pid" 2>/dev/null || true
+set +e
+wait "$probe_pid" 2>/dev/null
+set -e
 probe_pid=
 
 pid_live() {
     pid=$1
-    [ -r "/proc/$pid/stat" ] || return 1
-    state=$(awk '{print $3}' "/proc/$pid/stat")
+    [ -r "$PROC_ROOT/$pid/stat" ] || return 1
+    state=$(awk '{print $3}' "$PROC_ROOT/$pid/stat")
     [ "$state" != Z ]
 }
 
@@ -90,3 +123,4 @@ pid_live "$wrapper_pid" && fail "wrapper survived parent death"
 pid_live "$child_pid" && fail "child survived parent death"
 
 echo "process_parent_death=true"
+echo "PASS — 2 descendant process(es) checked (wrapper=$wrapper_pid, child=$child_pid reaped after parent SIGKILL)"

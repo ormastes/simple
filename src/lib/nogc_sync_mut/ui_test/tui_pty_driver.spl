@@ -82,7 +82,7 @@ pub fn tui_screen(s: TuiSession) -> [text]:
     if cap.is_err(): return []
     return cap.unwrap().content.split("\n")
 
-# reason: deadline is a plain millisecond count and the result a found flag; no std duration type exists
+# reason: deadline is a plain millisecond count and the result a found flag; std.common.types Millis exists but existing callers pass plain i64 milliseconds
 @allow(primitive_api)
 pub fn tui_wait_for(s: TuiSession, needle: text, deadline_ms: i64) -> bool:
     val deadline = sosix_time_now_monotonic_ms() + deadline_ms
@@ -114,3 +114,39 @@ pub fn tui_close(s: TuiSession) -> bool:
         sosix_sleep_ms(25)
         r = smux_kill_session(s.session)
     return r.is_ok() or r.unwrap_err().contains("unknown session")
+
+# True when any screen row contains needle.
+# reason: returns a plain found flag; no std flag type exists
+@allow(primitive_api)
+pub fn tui_screen_has(s: TuiSession, needle: text) -> bool:
+    for row in tui_screen(s):
+        if row.contains(needle): return true
+    return false
+
+# Waits until no screen row contains needle; false when it is still there at the deadline.
+# reason: deadline is a plain millisecond count and the result a gone flag; std.common.types Millis exists but existing callers pass plain i64 milliseconds
+@allow(primitive_api)
+pub fn tui_wait_gone(s: TuiSession, needle: text, deadline_ms: i64) -> bool:
+    val deadline = sosix_time_now_monotonic_ms() + deadline_ms
+    while true:
+        if not tui_screen_has(s, needle): return true
+        if sosix_time_now_monotonic_ms() >= deadline: return false
+        sosix_sleep_ms(25)
+    return false
+
+# Leader chord: sends the named key (e.g. "C-G") then the chord text (e.g. "c").
+pub fn tui_chord(s: TuiSession, leader: text, chord: text) -> Result<text, text>:
+    tui_send_key(s, leader)?
+    return tui_send_text(s, chord)
+
+# SGR mouse press then release at 1-based col,row (the bytes a terminal sends for a left click).
+# reason: col and row are plain 1-based terminal cell coordinates; no std position type exists
+@allow(primitive_api)
+pub fn tui_click_bytes(col: i64, row: i64) -> text:
+    val at = col.to_text() + ";" + row.to_text()
+    return "\x1b[<0;" + at + "M\x1b[<0;" + at + "m"
+
+# reason: col and row are plain 1-based terminal cell coordinates; no std position type exists
+@allow(primitive_api)
+pub fn tui_click(s: TuiSession, col: i64, row: i64) -> Result<text, text>:
+    return tui_send_text(s, tui_click_bytes(col, row))

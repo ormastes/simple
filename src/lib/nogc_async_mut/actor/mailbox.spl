@@ -134,11 +134,21 @@ impl ActorMailbox:
             return 0
         pending
 
+    fn _lock():
+        val state = self.state
+        val mtx = state.mutex
+        mtx.lock()
+
+    fn _unlock():
+        val state = self.state
+        val mtx = state.mutex
+        mtx.unlock()
+
     fn pending_count() -> i64:
         """Count pending entries without treating consumed prefix storage as live."""
-        self.state.mutex.lock()
+        self._lock()
         val pending = self.pending_count_unlocked()
-        self.state.mutex.unlock()
+        self._unlock()
         pending
 
     me compact_consumed_prefix_if_needed():
@@ -158,20 +168,22 @@ impl ActorMailbox:
         Returns true if the message was accepted, false if mailbox is full.
         Thread-safe via mutex.
         """
-        self.state.mutex.lock()
+        self._lock()
         self.state.total_received = self.state.total_received + 1
 
         if self.state.closed or not actor_mailbox_can_accept(self.pending_count_unlocked(), self.state.capacity):
             self.state.total_dropped = self.state.total_dropped + 1
-            self.state.mutex.unlock()
+            self._unlock()
             return false
 
         self.compact_consumed_prefix_if_needed()
-        self.state.queue.push(msg)
+        var q = self.state.queue
+        q.push(msg)
+        self.state.queue = q
         val pending = self.pending_count_unlocked()
         if pending > self.state.pending_high_water:
             self.state.pending_high_water = pending
-        self.state.mutex.unlock()
+        self._unlock()
         true
 
     me dequeue() -> ActorMessage?:
@@ -179,9 +191,9 @@ impl ActorMailbox:
 
         Returns nil if the mailbox is empty. Thread-safe via mutex.
         """
-        self.state.mutex.lock()
+        self._lock()
         if self.pending_count_unlocked() <= 0:
-            self.state.mutex.unlock()
+            self._unlock()
             return None
         val msg = self.state.queue[self.state.head]
         self.state.head = self.state.head + 1
@@ -190,20 +202,20 @@ impl ActorMailbox:
         if self.state.head >= self.state.queue.len():
             self.state.queue = []
             self.state.head = 0
-        self.state.mutex.unlock()
+        self._unlock()
         Some(msg)
 
     me close():
         """Reject future sends while preserving accepted FIFO work for drain."""
-        self.state.mutex.lock()
+        self._lock()
         self.state.closed = true
-        self.state.mutex.unlock()
+        self._unlock()
 
     fn is_closed() -> bool:
         """Return whether this shared mailbox has stopped accepting work."""
-        self.state.mutex.lock()
+        self._lock()
         val result = self.state.closed
-        self.state.mutex.unlock()
+        self._unlock()
         result
 
     fn is_empty() -> bool:
@@ -216,38 +228,38 @@ impl ActorMailbox:
 
     fn is_full() -> bool:
         """Check if the mailbox is at capacity."""
-        self.state.mutex.lock()
+        self._lock()
         val result = self.pending_count_unlocked() >= self.state.capacity
-        self.state.mutex.unlock()
+        self._unlock()
         result
 
     fn pending_high_water_count() -> i64:
         """Largest number of retained messages in this mailbox lifetime."""
-        self.state.mutex.lock()
+        self._lock()
         val result = self.state.pending_high_water
-        self.state.mutex.unlock()
+        self._unlock()
         result
 
     me drain() -> [ActorMessage]:
         """Remove and return all messages from the mailbox."""
-        self.state.mutex.lock()
+        self._lock()
         val all = if self.state.head <= 0:
             self.state.queue
         else:
             self.state.queue.slice(self.state.head, self.state.queue.len())
         self.state.queue = []
         self.state.head = 0
-        self.state.mutex.unlock()
+        self._unlock()
         all
 
     fn stats_string() -> text:
         """Return mailbox statistics as a string."""
-        self.state.mutex.lock()
+        self._lock()
         val pending = self.pending_count_unlocked()
         val capacity = self.state.capacity
         val closed = self.state.closed
         val received = self.state.total_received
         val dropped = self.state.total_dropped
         val high_water = self.state.pending_high_water
-        self.state.mutex.unlock()
+        self._unlock()
         "Mailbox(pending={pending}, capacity={capacity}, closed={closed}, received={received}, dropped={dropped}, high_water={high_water})"

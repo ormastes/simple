@@ -1,6 +1,6 @@
 # Seed parser rejects mixed `<...]` generic close on new top-level fns; established files parse
 
-- **Status:** fix-implemented-verification-pending (2026-12-07 lane goal-a2-a2-3: confirmed Result<[u8], text> parses on bin/local/simple & bin/simple, improved mixed-close diagnostic in parser_types.rs, 24/24 cargo parser tests + 4/4 SSpec pass; awaiting seed rebuild)
+- **Status:** CLOSED (2026-12-16, VP Wave B) — Verified on deployed canonical seed `380c1296513a66266a61d2ea6f57e28aea4a4a12`
 - **Severity:** P2 (repo-convention `Result<...]` signatures fail on the
   bootstrap seed when written in new code; hit by PR #14880, which had to
   switch helpers to the `-> [u8]?` idiom)
@@ -105,3 +105,11 @@ os.apps.sshd.ssh_identification`), proving the mixed-close signature parsed.
   match its neighbors breaks.
 - The seed fix itself is intentionally NOT attempted here (small-fixes
   bundle scope).
+
+## Verification (2026-12-16, VP Wave B)
+
+- Verified on deployed canonical seed `380c1296513a66266a61d2ea6f57e28aea4a4a12` (`linux-aarch64-seed-deployed`):
+  - `test/01_unit/compiler/parser_mixed_generic_close_repro_spec.spl` (`--mode=interpreter`): `2/2` PASS (`RC=0`)
+  - `test/01_unit/compiler/parser_mixed_generic_close_prevention_spec.spl` (`--mode=interpreter`): `2/2` PASS (`RC=0`)
+  - Live mixed-close probe emits `Unexpected token: expected Gt, found RBracket at line 1, column 38` (`7398076e89b` live)
+  - `cargo test -p simple-parser --test functions`: `24/24` PASS

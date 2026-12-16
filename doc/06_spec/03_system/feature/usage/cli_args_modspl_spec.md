@@ -1,29 +1,6 @@
 # CLI Args mod.spl Embedding Specification
 
-> Tests embedding the cli keyword in mod.spl module files. When a module's mod.spl contains a cli block, the module becomes an executable entry point that can be run directly. This enables self-contained CLI tools as modules.
-
-<!-- sdn-diagram:id=cli_args_modspl_spec.arch -->
-<details class="sdn-source">
-<summary>SDN source</summary>
-
-```sdn id=cli_args_modspl_spec.arch hash=sha256:auto render=ascii
-@layout dag
-@direction LR
-
-cli_args_modspl_spec
-```
-
-</details>
-
-<details class="sdn-ascii" open>
-<summary>Diagram</summary>
-
-```ascii generated-from=cli_args_modspl_spec.arch hash=sha256:auto
-# run: simple md-diagram-update
-```
-
-</details>
-<!-- sdn-diagram:end -->
+> Exercises the module-CLI contract that a `cli` block in a module's `mod.spl` relies on: a named entry surface with help generation, declared flags and options seeded with defaults and updated from argv, choice/positional handling alongside parsing, and undeclared names remaining inaccessible/unmatched. Scenarios drive the real parser (`std.nogc_sync_mut.cli.cli_parser`).
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
@@ -34,8 +11,6 @@ cli_args_modspl_spec
 
 # CLI Args mod.spl Embedding Specification
 
-Tests embedding the cli keyword in mod.spl module files. When a module's mod.spl contains a cli block, the module becomes an executable entry point that can be run directly. This enables self-contained CLI tools as modules.
-
 ## At a Glance
 
 | Field | Value |
@@ -44,28 +19,16 @@ Tests embedding the cli keyword in mod.spl module files. When a module's mod.spl
 | Category | Language \| CLI |
 | Status | Draft |
 | Source | `test/03_system/feature/usage/cli_args_modspl_spec.spl` |
-| Updated | 2026-06-01 |
+| Updated | 2026-12-16 |
 | Generator | `simple spipe-docgen` (Simple) |
 
-## Overview
+## Purpose and audience
 
-Tests embedding the cli keyword in mod.spl module files. When a module's
-mod.spl contains a cli block, the module becomes an executable entry point
-that can be run directly. This enables self-contained CLI tools as modules.
-
-## Syntax
-
-```simple
-# src/app/my_tool/mod.spl
-cli:
-    verbose: false
-    output: "result.txt"
-
-fn main(args: CliArgs):
-    if args.verbose:
-        print "Verbose mode enabled"
-    process(args.output)
-```
+Exercises the module-CLI contract that a `cli` block in a module's `mod.spl`
+relies on: a named entry surface with help generation, declared flags and
+options seeded with defaults and updated from argv, choice/positional handling
+alongside parsing, and undeclared names remaining inaccessible/unmatched.
+Scenarios drive the real parser (`std.nogc_sync_mut.cli.cli_parser`).
 
 ## Scenarios
 
@@ -78,14 +41,18 @@ fn main(args: CliArgs):
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 4 lines folded for reproduction.
+Runnable source: 8 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# A mod.spl file with a cli block should be treated as
-# an executable module entry point
-val is_entry_point = true
-expect(is_entry_point).to_equal(true)
+# @req REQ-SSPEC-SYSTEM
+step("declare a named module CLI surface and generate its help")
+val spec = build_modspl_tool_spec()
+val help = generate_help(spec)
+expect(help).to_contain("my_tool")  # oracle: generate_help includes declared program name
+expect(help).to_contain("Usage:")  # oracle: a declared module surface always renders a usage block
+expect(help).to_contain("Show detailed output")  # oracle: declared flag description appears in help
+expect(help).to_contain("Output file (default: result.txt)")  # oracle: declared option description and default appear in help
 ```
 
 </details>
@@ -95,15 +62,21 @@ expect(is_entry_point).to_equal(true)
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 5 lines folded for reproduction.
+Runnable source: 11 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# The generated struct should be accessible within the module
-val struct_name = "CliArgs"
-val scope = "module"
-expect(struct_name).to_equal("CliArgs")
-expect(scope).to_equal("module")
+# @req REQ-SSPEC-SYSTEM
+step("parse empty and populated argv against the module-declared surface")
+val spec = build_modspl_tool_spec()
+val empty_parsed = parse_cli_args(spec, [])
+expect(parsed_flag(empty_parsed, "verbose")).to_equal(false)  # oracle: declared flag defaults to false
+expect(parsed_option(empty_parsed, "output")).to_equal("result.txt")  # oracle: declared option defaults to result.txt
+expect(parsed_option(empty_parsed, "mode")).to_equal("fast")  # oracle: declared choice option defaults to fast
+val active_parsed = parse_cli_args(spec, ["--verbose", "--output", "custom.txt", "--mode", "safe"])
+expect(parsed_flag(active_parsed, "verbose")).to_equal(true)  # oracle: --verbose activates declared flag
+expect(parsed_option(active_parsed, "output")).to_equal("custom.txt")  # oracle: --output overrides default
+expect(parsed_option(active_parsed, "mode")).to_equal("safe")  # oracle: --mode accepts valid choice
 ```
 
 </details>
@@ -115,14 +88,21 @@ expect(scope).to_equal("module")
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 4 lines folded for reproduction.
+Runnable source: 11 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# Other modules can import functions from a module that has cli
-# use my_tool.{process, format_output}
-val can_import = true
-expect(can_import).to_equal(true)
+# @req REQ-SSPEC-SYSTEM
+step("parse satisfied and invalid-choice argv alongside positional arguments")
+val spec = build_modspl_tool_spec()
+val parsed = parse_cli_args(spec, ["--verbose", "main.spl"])
+expect(parsed.errors.len()).to_equal(0)  # oracle: satisfied argv produces zero parse errors
+expect(parsed_flag(parsed, "verbose")).to_equal(true)  # oracle: flag stays accessible alongside positional
+expect(parsed_positional(parsed, 0)).to_equal("main.spl")  # oracle: positional captured at slot 0
+val bad_choice = parse_cli_args(spec, ["--mode", "warp"])
+expect(parsed_option(bad_choice, "mode")).to_equal("fast")  # oracle: out-of-choice value retains default
+expect(bad_choice.errors.len()).to_equal(1)  # oracle: invalid choice records one error
+expect(bad_choice.errors[0]).to_equal("invalid value 'warp' for --mode (choices: fast|safe)")  # oracle: choice error names offending value and choices
 ```
 
 </details>
@@ -132,14 +112,20 @@ expect(can_import).to_equal(true)
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 4 lines folded for reproduction.
+Runnable source: 10 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# The generated CliArgs struct is private to the module
-# External modules should not see it
-val is_exported = false
-expect(is_exported).to_equal(false)
+# @req REQ-SSPEC-SYSTEM
+step("query undeclared names and pass an undeclared option token")
+val spec = build_modspl_tool_spec()
+val parsed = parse_cli_args(spec, ["--verbose", "--internal-only"])
+expect(parsed_option(parsed, "internal_state")).to_equal("")  # oracle: undeclared option returns empty string
+expect(parsed_flag(parsed, "internal_flag")).to_equal(false)  # oracle: undeclared flag returns false
+expect(parsed_remaining(parsed).len()).to_equal(1)  # oracle: undeclared option token kept in remaining
+expect(parsed_remaining(parsed)[0]).to_equal("--internal-only")  # oracle: exact unknown token preserved
+expect(parsed.errors.len()).to_equal(1)  # oracle: unknown option records one error
+expect(parsed.errors[0]).to_equal("unknown option: --internal-only")  # oracle: error names the unknown option
 ```
 
 </details>
@@ -154,5 +140,12 @@ expect(is_exported).to_equal(false)
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
 
-
 </details>
+
+<!-- sspec-maintain:traceability:start -->
+## Traceability
+
+Requirements covered by the scenarios in this manual:
+
+- `REQ-SSPEC-SYSTEM`
+<!-- sspec-maintain:traceability:end -->

@@ -20,6 +20,9 @@ Run with `SIMPLE_BINARY=<path to simple>` (default `bin/local/simple`).
   child is still alive after the graceful wait.
 - The gateway polls the SIGTERM/SIGINT latch on every accept tick
   (`SimpleHttpServer.with_stop_predicate`), closes the listener and exits 0.
+- Restart persistence, two concurrent connections, wire-level auth refusals
+  and the `health` verb use the same child-process harness; startup refusals
+  run the CLI to completion and check the exit code and the named reason.
 - If the child never answers, the spec fails with `live_server_not_ready`.
 """
 
@@ -29,11 +32,11 @@ use compiler.driver.scv.gateway_draft_protocol_v1.*
 use std.common.crypto.sha256.{sha256_u8_hex}
 use std.io_runtime.{env_get, env_set, env_remove_process, thread_sleep, time_now_monotonic_ms}
 use std.nogc_sync_mut.env.platform.{get_temp_dir}
-use std.nogc_sync_mut.io.tcp.{TcpListener}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
 use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw, file_write}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
 use std.nogc_sync_mut.io.path_identity.{path_final_existing}
-use std.nogc_sync_mut.io.process_ops.{process_spawn_async, process_kill, process_wait, process_is_running}
+use std.nogc_sync_mut.io.process_ops.{process_spawn_async, process_kill, process_wait, process_is_running, process_run_bounded}
 
 val TMP_ROOT: text = get_temp_dir().replace("\\", "/")
 val TOKEN = "abcdefghijklmnopqrstuvwxyz012345"
@@ -54,6 +57,112 @@ fn _client(port: i64) -> ScvGatewayDraftClientConfigV1:
 
 fn _credential() -> Result<text, text>:
     Ok(TOKEN)
+
+
+fn _binary() -> text:
+    env_get("SIMPLE_BINARY") ?? "bin/local/simple"
+
+fn _make_root() -> text:
+    secure_temp_dir_raw(path_final_existing("{TMP_ROOT}").unwrap().path, "scv-draft-proc-v1-")
+
+fn _write_config(root: text, host: text, port: i64) -> text:
+    val cfg = root + "/gw.sdn"
+    val body = "version: 1\nlisten_host: \"{host}\"\nlisten_port: {port}\nstore_root: \"{root}/store\"\ngrants: [{repository: \"probe\", principal_id: \"u1\", bearer_token_env: \"SCV_PROC_TOKEN\", can_read: true, can_write: true}]\n"
+    val _w = file_write(cfg, body)
+    val _s = dir_create_all(root + "/store")
+    cfg
+
+fn _spawn(cfg: text) -> i64:
+    process_spawn_async(_binary(), ["run", "src/app/scv/gateway_main.spl", "gateway", "draft", "serve",
+        "--config", cfg, "--development-loopback", "--reason", "process spec"])
+
+fn _stop(pid: i64) -> i64:
+    # Never signal a non-positive pid: `kill -TERM -1` would hit every process of the user.
+    if pid <= 0: return -1
+    val _t = process_wait(process_spawn_async("kill", ["-TERM", "{pid}"]), 5000)
+    val code = process_wait(pid, 10000)
+    if process_is_running(pid):
+        val _k = process_kill(pid)
+    code
+
+fn _req(method: text, request_id: text, digest: text, bytes: [u8]) -> ScvGatewayDraftRequestV1:
+    ScvGatewayDraftRequestV1(version: 1, id: "p-{request_id}", repository: "probe", method: method,
+        request_id: request_id, content_sha256: digest, bytes: bytes)
+
+# Retries until the freshly started child answers (cold start is slow); false if it dies first.
+fn _put_ready(port: i64, pid: i64, request: ScvGatewayDraftRequestV1) -> bool:
+    var ok = false
+    if pid <= 0: return false
+    val deadline = time_now_monotonic_ms() + 120000
+    while not ok and time_now_monotonic_ms() < deadline and process_is_running(pid):
+        match scv_gateway_draft_client_call_v1(_client(port), request, _credential):
+            case Ok(resp): ok = resp.state == "local_durable"
+            case Err(_): thread_sleep(1000)
+    ok
+
+fn _get_ready(port: i64, pid: i64, request: ScvGatewayDraftRequestV1) -> [u8]:
+    var payload: [u8] = []
+    var done = false
+    if pid <= 0: return payload
+    val deadline = time_now_monotonic_ms() + 120000
+    while not done and time_now_monotonic_ms() < deadline and process_is_running(pid):
+        match scv_gateway_draft_client_call_v1(_client(port), request, _credential):
+            case Ok(resp):
+                payload = resp.payload
+                done = true
+            case Err(_): thread_sleep(1000)
+    payload
+
+# One attempt, no retry: "ok" or the client's named error (a missing blob is draft_operation_rejected).
+fn _get_once(port: i64, request: ScvGatewayDraftRequestV1) -> text:
+    match scv_gateway_draft_client_call_v1(_client(port), request, _credential):
+        case Ok(_): "ok"
+        case Err(err): err
+
+fn _raw_send(port: i64, path: text, authorization: text, body: text) -> Result<TcpStream, text>:
+    var stream = match TcpStream.connect("127.0.0.1:{port}"):
+        case Ok(value): value
+        case Err(_): return Err("connect_failed")
+    val auth = if authorization == "": "" else: "Authorization: {authorization}\r\n"
+    val wire = "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth}Content-Type: application/sdn\r\nAccept: application/sdn\r\nConnection: close\r\nContent-Length: {body.len()}\r\n\r\n{body}"
+    match stream.write_text(wire):
+        case Ok(_): Ok(stream)
+        case Err(_): Err("write_failed")
+
+fn _raw_read(stream: TcpStream) -> text:
+    var s = stream
+    # Bounded: a server that listens but never reads must fail the example, not hang it.
+    val _t = s.set_read_timeout(10000)
+    val text_all = match s.read_text():
+        case Ok(value): value
+        case Err(_): ""
+    val _c = s.close()
+    text_all
+
+fn _status_line(raw: text) -> text:
+    raw.split("\r\n")[0]
+
+fn _wire(request: ScvGatewayDraftRequestV1) -> text:
+    match scv_gateway_draft_request_encode_v1(request, "probe"):
+        case Ok(wire): wire
+        case Err(_): ""
+
+fn _wait_listening(port: i64, pid: i64) -> bool:
+    var up = false
+    if pid <= 0: return false
+    val deadline = time_now_monotonic_ms() + 120000
+    while not up and time_now_monotonic_ms() < deadline and process_is_running(pid):
+        match TcpStream.connect("127.0.0.1:{port}"):
+            case Ok(stream):
+                var s = stream
+                val _c = s.close()
+                up = true
+            case Err(_): thread_sleep(1000)
+    up
+
+fn _cleanup(root: text):
+    val _d = dir_remove_all(root)
+    val _u = env_remove_process("SCV_PROC_TOKEN")
 
 describe "SCV draft gateway as a separate process":
     it "serves put and get over loopback and the child is gone after stop":
@@ -112,3 +221,142 @@ describe "SCV draft gateway as a separate process":
         expect(code).to_equal(0)
         expect(gone).to_equal(true)
         expect(port_freed).to_equal(true)
+
+    it "keeps a stored blob across a SIGTERM restart on the same store":
+        val root = _make_root()
+        val port = _free_port()
+        val cfg = _write_config(root, "127.0.0.1", port)
+        val _e = env_set("SCV_PROC_TOKEN", TOKEN)
+        val payload: [u8] = [9u8, 0u8, 255u8, 42u8, 13u8, 10u8]
+        val digest = sha256_u8_hex(payload)
+        val first = _spawn(cfg)
+        expect(first).to_be_greater_than(0)
+        val put_ok = _put_ready(port, first, _req("put", "restart-put-1", digest, payload))
+        val first_code = _stop(first)
+        val second = _spawn(cfg)
+        expect(second).to_be_greater_than(0)
+        val reread = _get_ready(port, second, _req("get", "restart-get-1", digest, []))
+        val reput_ok = _put_ready(port, second, _req("put", "restart-put-1", digest, payload))
+        val second_code = _stop(second)
+        _cleanup(root)
+        expect(put_ok).to_equal(true)
+        expect(first_code).to_equal(0)
+        expect(reread).to_equal(payload)
+        expect(reput_ok).to_equal(true)
+        expect(second_code).to_equal(0)
+
+    it "serves two overlapping client connections serially and keeps the store consistent":
+        val root = _make_root()
+        val port = _free_port()
+        val cfg = _write_config(root, "127.0.0.1", port)
+        val _e = env_set("SCV_PROC_TOKEN", TOKEN)
+        val pid = _spawn(cfg)
+        expect(pid).to_be_greater_than(0)
+        val up = _wait_listening(port, pid)
+        val a: [u8] = [1u8, 2u8, 3u8]
+        val b: [u8] = [4u8, 5u8, 6u8, 7u8]
+        val c: [u8] = [8u8, 8u8]
+        val d: [u8] = [9u8, 9u8, 9u8]
+        val da = sha256_u8_hex(a)
+        val db = sha256_u8_hex(b)
+        val dc = sha256_u8_hex(c)
+        val dd = sha256_u8_hex(d)
+        val auth = "Bearer {TOKEN}"
+        # Both connections are written before either response is read, so the second connection waits in the kernel backlog while the server (inline accept) serves them serially.
+        val sa = _raw_send(port, "/scv/draft/v1", auth, _wire(_req("put", "conc-a", da, a)))
+        val sb = _raw_send(port, "/scv/draft/v1", auth, _wire(_req("put", "conc-b", db, b)))
+        val ra = if sa.is_ok(): _raw_read(sa.unwrap()) else: ""
+        val rb = if sb.is_ok(): _raw_read(sb.unwrap()) else: ""
+        # The store publishes records with file_publish_noreplace (exclusive create) and rejects a
+        # differing record already at the destination, so only one racer can win.
+        # Same request id, two fresh blobs, as overlapping client connections served serially: either may win, exactly one may be stored.
+        # Overlap is best-effort (both are written before either response is read).
+        val sx = _raw_send(port, "/scv/draft/v1", auth, _wire(_req("put", "conc-race", dd, d)))
+        val sy = _raw_send(port, "/scv/draft/v1", auth, _wire(_req("put", "conc-race", dc, c)))
+        val rx = if sx.is_ok(): _raw_read(sx.unwrap()) else: ""
+        val ry = if sy.is_ok(): _raw_read(sy.unwrap()) else: ""
+        val got_a = _get_ready(port, pid, _req("get", "conc-get-a", da, []))
+        val got_b = _get_ready(port, pid, _req("get", "conc-get-b", db, []))
+        val x_won = rx.contains("local_durable")
+        val got_d = _get_once(port, _req("get", "conc-get-d", dd, []))
+        val got_c = _get_once(port, _req("get", "conc-get-c", dc, []))
+        val code = _stop(pid)
+        _cleanup(root)
+        expect(up).to_equal(true)
+        expect(ra).to_contain("local_durable")
+        expect(rb).to_contain("local_durable")
+        val race_ok = (if rx.contains("local_durable"): 1 else: 0) + (if ry.contains("local_durable"): 1 else: 0)
+        expect(race_ok).to_equal(1)
+        expect(got_a).to_equal(a)
+        expect(got_b).to_equal(b)
+        expect(got_d).to_equal(if x_won: "ok" else: "draft_operation_rejected")
+        expect(got_c).to_equal(if x_won: "draft_operation_rejected" else: "ok")
+        expect(code).to_equal(0)
+
+    it "refuses a missing or wrong bearer token over the wire and writes nothing":
+        val root = _make_root()
+        val port = _free_port()
+        val cfg = _write_config(root, "127.0.0.1", port)
+        val _e = env_set("SCV_PROC_TOKEN", TOKEN)
+        val pid = _spawn(cfg)
+        expect(pid).to_be_greater_than(0)
+        val up = _wait_listening(port, pid)
+        val payload: [u8] = [3u8, 1u8, 4u8, 1u8, 5u8]
+        val digest = sha256_u8_hex(payload)
+        val wire = _wire(_req("put", "auth-neg-1", digest, payload))
+        val none = _raw_send(port, "/scv/draft/v1", "", wire)
+        val missing = if none.is_ok(): _raw_read(none.unwrap()) else: ""
+        val bad = _raw_send(port, "/scv/draft/v1", "Bearer zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", wire)
+        val wrong = if bad.is_ok(): _raw_read(bad.unwrap()) else: ""
+        val readable = _get_once(port, _req("get", "auth-neg-get", digest, []))
+        val code = _stop(pid)
+        _cleanup(root)
+        expect(up).to_equal(true)
+        expect(_status_line(missing)).to_contain("401")
+        expect(missing).to_contain("draft_authentication_required")
+        expect(_status_line(wrong)).to_contain("401")
+        expect(wrong).to_contain("draft_authentication_required")
+        expect(readable).to_equal("draft_operation_rejected")
+        expect(code).to_equal(0)
+
+    it "answers the health verb only to an authenticated caller":
+        val root = _make_root()
+        val port = _free_port()
+        val cfg = _write_config(root, "127.0.0.1", port)
+        val _e = env_set("SCV_PROC_TOKEN", TOKEN)
+        val pid = _spawn(cfg)
+        expect(pid).to_be_greater_than(0)
+        val up = _wait_listening(port, pid)
+        val ok = _raw_send(port, "/scv/draft/v1/health", "Bearer {TOKEN}", "")
+        val healthy = if ok.is_ok(): _raw_read(ok.unwrap()) else: ""
+        val anon = _raw_send(port, "/scv/draft/v1/health", "", "")
+        val refused = if anon.is_ok(): _raw_read(anon.unwrap()) else: ""
+        val code = _stop(pid)
+        _cleanup(root)
+        expect(up).to_equal(true)
+        expect(_status_line(healthy)).to_contain("200")
+        expect(healthy).to_contain("scv_draft_gateway")
+        expect(_status_line(refused)).to_contain("401")
+
+    it "refuses a non-loopback bind and a production start with a named reason and exit 1":
+        val root = _make_root()
+        val port = _free_port()
+        val _e = env_set("SCV_PROC_TOKEN", TOKEN)
+        val wide = _write_config(root, "0.0.0.0", port)
+        val wide_run = process_run_bounded(_binary(), ["run", "src/app/scv/gateway_main.spl", "gateway", "draft", "serve",
+            "--config", wide, "--development-loopback", "--reason", "process spec"], 120000, 65536)
+        val prod_cfg = _write_config(root, "127.0.0.1", port)
+        val prod_run = process_run_bounded(_binary(), ["run", "src/app/scv/gateway_main.spl", "gateway", "draft", "serve",
+            "--config", prod_cfg], 120000, 65536)
+        var port_free = false
+        match TcpListener.bind("127.0.0.1:{port}"):
+            case Ok(rebound):
+                port_free = true
+                val _ = rebound.close()
+            case Err(_): port_free = false
+        _cleanup(root)
+        expect(wide_run.2).to_equal(1)
+        expect(wide_run.0).to_contain("draft_loopback_required")
+        expect(prod_run.2).to_equal(1)
+        expect(prod_run.0).to_contain("tls_unavailable")
+        expect(port_free).to_equal(true)

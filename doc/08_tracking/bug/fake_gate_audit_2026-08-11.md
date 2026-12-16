@@ -410,3 +410,41 @@ typed SDN fixture. The compiler-library interpreter passed all four. Changing
 the worker count and supplying the missing key broke three scenarios as
 expected. The manual now includes the executed source. Removing this case
 from the 60 outstanding candidates leaves 59 for TODO 1264.
+
+### 2026-12-16 — V0 & Fake-Gate Unit Burn-Down (14 Specs)
+
+Commit `9ab806a80201cbeda46c470763f1c479dd48f473` (`IMPL_SHA`, rebased onto
+`origin/release/1.0.0`) repairs 14 V0 / fake-gate unit specs under `test/01_unit/`
+(65 passing examples total on deployed Stage-4 `rc.71` `simple.exe`, 0 failed):
+
+- `test/01_unit/app/tooling/coverage_spec.spl` (6/6 ok)
+- `test/01_unit/app/tooling/compile_commands_spec.spl` (6/6 ok)
+- `test/01_unit/app/todo/todo_parser_spec.spl` (4/4 ok)
+- `test/01_unit/app/tooling/pkg_commands_spec.spl` (5/5 ok)
+- `test/01_unit/compiler/parser/optimize_spec.spl` (5/5 ok; removed from baseline)
+- `test/01_unit/lib/ml/engine_spec.spl` (5/5 ok)
+- `test/01_unit/lib/nogc_async_mut/ml/engine_spec.spl` (5/5 ok)
+- `test/01_unit/app/tooling/startup_spec.spl` (4/4 ok)
+- `test/01_unit/app/tooling/basic_spec.spl` (4/4 ok)
+- `test/01_unit/lib/ml/linalg_spec.spl` (4/4 ok)
+- `test/01_unit/lib/nogc_async_mut/ml/linalg_spec.spl` (4/4 ok)
+- `test/01_unit/compiler/mir/mir_opt_benchmark_spec.spl` (4/4 ok; removed from baseline)
+- `test/01_unit/app/tooling/web_commands_spec.spl` (4/4 ok)
+- `test/01_unit/app/tooling/sandbox_spec.spl` (5/5 ok)
+
+Stage-4 interpreter compatibility fixes were applied in 8 production modules
+(`src/app/pkg/version.spl`, `src/lib/common/path_pure.spl`,
+`src/lib/gc_async_mut/pure/{tensor,tensor_f64,tensor_ops,training}.spl`,
+`src/lib/nogc_sync_mut/composition/cli_option_route.spl`,
+`src/lib/nogc_sync_mut/hooks/detectors/todo.spl`).
+
+Verification & corpus counts:
+- `test/02_integration`: `check-vacuous-specs.shs --root test/02_integration --report-only --tsv` reported 0 `V0_NO_ASSERT_FILE` findings.
+- `scripts/check/vacuous_spec_zero_assertion_baseline.txt`: reduced from 43 to 41 entries (`optimize_spec.spl` and `mir_opt_benchmark_spec.spl` removed); scanning the 41 remaining entries reported 4 missing from disk and 37 scanned with `0 assertion-free` (`50 flagged`).
+- Scoped `check-vacuous-specs.shs` across the 14 repaired specs went from `14 files scanned, 60 flagged, 4 assertion-free` on `HEAD` to `PASS — 14 files scanned, 0 advisory findings` (`--selftest` `24/24`).
+- `check-doc06-spec-layout-migration.shs --require-migrated`: `PASS: 18612 manuals checked` (`0` `*_spec.spl` under `doc/06_spec`; `spipe-docgen` did not run because `app.cli` fails parse on `plugins.backend_registry.full_static_backend_registry` in this lane).
+- Red/green production mutations:
+  1. `src/app/coverage/main.spl` (`get_arg` returning `default_val`): `coverage_spec.spl` failed (`Expected report.json, got ; Expected 92.5, got 80.0`), reverted -> 6/6 ok.
+  2. `src/app/pkg/version.spl` (`is_exact_package_semver` requiring 4 dot-parts): `pkg_commands_spec.spl` failed (`Expected true, got false`), reverted -> 5/5 ok.
+
+Status remains **`open`** pending broader corpus cleanup.

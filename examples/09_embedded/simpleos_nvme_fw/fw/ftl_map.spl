@@ -25,23 +25,33 @@ fn ftl_fill(size: i64, fill: i64) -> [i64]:
         i = i + 1
     arr
 
+fn ftl_map_array_cap(cap: i64, arr_len: i64) -> i64:
+    val lim: i64 = ftl_map_cap_limit(cap)
+    if lim > arr_len:
+        return arr_len
+    lim
+
 # Return index of slot with minimum c_age (LRU). Ties: lowest index wins.
 fn ftl_lru_slot(c_age: [i64], cap: i64) -> i64:
+    val lim: i64 = ftl_map_array_cap(cap, c_age.len())
+    if lim <= 0:
+        return UNMAP
     var lru: i64 = 0
     var min_age: i64 = c_age[0]
     var i: i64 = 1
-    while i < cap:
+    while i < lim:
         if c_age[i] < min_age:
             min_age = c_age[i]
             lru = i
         i = i + 1
     lru
 
-# Return cache slot index whose c_lba matches lba, or -1 if not present.
+# Return cache slot index whose c_lba matches lba, or UNMAP if not present.
 fn ftl_cache_find(c_lba: [i64], cap: i64, lba: i64) -> i64:
-    var found: i64 = -1
+    var found: i64 = UNMAP
     var i: i64 = 0
-    while i < cap:
+    val lim: i64 = ftl_map_array_cap(cap, c_lba.len())
+    while i < lim:
         if c_lba[i] == lba:
             found = i
         i = i + 1
@@ -120,9 +130,9 @@ impl L2pMap:
         val found: i64 = ftl_cache_find(me.c_lba, me.cap, lba)
         var lru: i64 = 0
         var el: i64 = 0
-        if found >= 0:
-            me.hits = me.hits + 1
-            me.tick = me.tick + 1
+        if me.cache_slot_ready(found):
+            me.hits = ftl_map_counter_next(me.hits)
+            me.tick = ftl_map_counter_next(me.tick)
             me.c_age[found] = me.tick
             return ftl_map_sanitize_ppn(me.c_ppn[found])
         me.misses = ftl_map_counter_next(me.misses)
@@ -135,13 +145,13 @@ impl L2pMap:
             el = me.c_lba[lru]
             if me.l2p_ready(el) and ftl_map_ppn_valid(me.c_ppn[lru]):
                 me.l2p[el] = me.c_ppn[lru]
-            me.evicts = me.evicts + 1
-        me.tick = me.tick + 1
+            me.evicts = ftl_map_counter_next(me.evicts)
+        me.tick = ftl_map_counter_next(me.tick)
         me.c_lba[lru] = lba
-        me.c_ppn[lru] = me.l2p[lba]
+        me.c_ppn[lru] = ftl_map_sanitize_ppn(me.l2p[lba])
         me.c_dirty[lru] = 0
         me.c_age[lru] = me.tick
-        me.l2p[lba]
+        me.c_ppn[lru]
 
     # Write lba->ppn into cache (dirty). Does NOT touch l2p directly.
     # Evicts LRU with dirty writeback if cache is full and lba not already cached.
@@ -153,12 +163,12 @@ impl L2pMap:
         val found: i64 = ftl_cache_find(me.c_lba, me.cap, lba)
         var lru: i64 = 0
         var el: i64 = 0
-        if found >= 0:
-            me.tick = me.tick + 1
+        if me.cache_slot_ready(found):
+            me.tick = ftl_map_counter_next(me.tick)
             me.c_ppn[found] = ppn
             me.c_dirty[found] = 1
             me.c_age[found] = me.tick
-        if found < 0:
+        if not me.cache_slot_ready(found):
             lru = ftl_lru_slot(me.c_age, me.cap)
             if lru == UNMAP:
                 me.l2p[lba] = ppn
@@ -169,8 +179,8 @@ impl L2pMap:
                 el = me.c_lba[lru]
                 if me.l2p_ready(el) and ftl_map_ppn_valid(me.c_ppn[lru]):
                     me.l2p[el] = me.c_ppn[lru]
-                me.evicts = me.evicts + 1
-            me.tick = me.tick + 1
+                me.evicts = ftl_map_counter_next(me.evicts)
+            me.tick = ftl_map_counter_next(me.tick)
             me.c_lba[lru] = lba
             me.c_ppn[lru] = ppn
             me.c_dirty[lru] = 1
@@ -211,12 +221,18 @@ impl L2pMap:
             i = i + 1
 
     me hit_count() -> i64:
+        if me.hits < 0:
+            return 0
         me.hits
 
     me miss_count() -> i64:
+        if me.misses < 0:
+            return 0
         me.misses
 
     me evict_count() -> i64:
+        if me.evicts < 0:
+            return 0
         me.evicts
 
 # ── selftest ──────────────────────────────────────────────────────────────────

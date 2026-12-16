@@ -1,11 +1,11 @@
 # CUDA lane reads the SVM-G budget sentinel as a device timeout, making budget expiry unobservable to a debugger
-## Open 2026-09-16 — needs owner triage
+## Closed 2026-12-16 — VP Wave A (verified live on GB10)
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 - **Date:** 2026-08-09
-- Status: FIXED (2026-12-09 GB10) — Verified live on ARM64 Linux (`NVIDIA GB10`, `bin/local/simple --mode=interpreter`): `test/01_unit/lib/gpu_lane/cuda_lane_budget_sentinel_spec.spl` 3/3 PASS and `test/03_system/gpu_lane/cuda_debug_session_conformance_spec.spl` 1/1 PASS (full live device-vs-ref diff including `budget_expiry_while_debugging` + clean shutdown).
+- **Status:** CLOSED (2026-12-16, VP Wave A, deployed seed `380c1296513` linux-aarch64 NVIDIA GB10, `SIMPLE_REQUIRE_GPU=1`) — Verified live: `test/03_system/gpu_lane/cuda_debug_session_conformance_spec.spl` 1/1 PASS (full live device-vs-ref diff), `test/01_unit/lib/gpu_lane/cuda_lane_budget_sentinel_spec.spl` 3/3 PASS, `test/03_system/gpu_lane/cuda_vm_executor_conformance_spec.spl` 2/2 PASS, and `test/01_unit/lib/svmg/ref_vm_debug_spec.spl` 16/16 PASS.
 - Status re-verified 2026-08-17 by source inspection (triage shard 00).
 - **Component:** `src/lib/gc_async_mut/gpu_lane/cuda_lane_session.spl`
 - **Found by:** P6 (DBG-1/PROF-1 CUDA wrapper), running the D3 debug

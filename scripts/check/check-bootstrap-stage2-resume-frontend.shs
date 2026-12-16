@@ -1,16 +1,44 @@
 #!/bin/sh
 set -eu
-repo=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
-scratch=$(mktemp -d "${TMPDIR:-/tmp}/stage2-resume-frontend.XXXXXX")
+repo=${ROOT_DIR:-$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)}
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --root)
+            [ $# -ge 2 ] || { echo "ERROR — nothing was checked (missing --root arg)"; exit 2; }
+            repo=$2; shift 2 ;;
+        --root=*) repo=${1#--root=}; shift ;;
+        *) echo "ERROR — nothing was checked (unknown argument: $1)"; exit 2 ;;
+    esac
+done
+repo=$(CDPATH= cd -- "$repo" 2>/dev/null && pwd -P) || {
+    echo "ERROR — nothing was checked (invalid root: $repo)"
+    exit 2
+}
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/stage2-resume-frontend.XXXXXX") || {
+    echo "ERROR — nothing was checked (mktemp failed)"
+    exit 2
+}
 scratch=$(CDPATH= cd -- "$scratch" && pwd -P)
 trap 'rm -rf -- "$scratch"' EXIT HUP INT TERM
 owner="$repo/scripts/bootstrap/resume-stage2-from-cache.sh"
+auth_lib="$repo/scripts/check/lib/bootstrap-stage3/authority.shs"
+snap_lib="$repo/scripts/check/lib/bootstrap-stage3/command-snapshot.shs"
+for req in "$owner" "$auth_lib" "$snap_lib"; do
+    [ -r "$req" ] || { echo "ERROR — nothing was checked (missing or unreadable $req)"; exit 2; }
+done
 awk '/^usage\(\)/ { copy=1 } /^\[ "\$#" = 1 \]/ { copy=0 } copy' "$owner" > "$scratch/helpers"
 awk '/^expected_env_names=/ { copy=1 } /^# Replay exactly/ { copy=0 } copy' "$owner" > "$scratch/validate"
-grep -q 'ambient frontend budget conflicts' "$scratch/validate"
+[ -s "$scratch/helpers" ] && [ -s "$scratch/validate" ] || {
+    echo "ERROR — nothing was checked (failed to extract resume helpers from $owner)"
+    exit 2
+}
+grep -q 'ambient frontend budget conflicts' "$scratch/validate" || {
+    echo "FAIL — ambient frontend budget conflict check missing in $owner"
+    exit 1
+}
 . "$scratch/helpers"
-. "$repo/scripts/check/lib/bootstrap-stage3/authority.shs"
-. "$repo/scripts/check/lib/bootstrap-stage3/command-snapshot.shs"
+. "$auth_lib"
+. "$snap_lib"
 stage2_recorded_cold_init=
 stage2_recorded_compiler_ceiling=
 stage2_diagnostic_names=
@@ -67,8 +95,8 @@ run_case() {
     set -e
     if { [ "$expected" = pass ] && [ "$result" != 0 ]; } ||
        { [ "$expected" = fail ] && [ "$result" = 0 ]; }; then
-        printf 'FAIL: %s %s (%s)\n' "$platform" "$variant" "$result" >&2
         cat "$scratch/result" >&2
+        printf 'FAIL — %s %s (%s)\n' "$platform" "$variant" "$result"
         exit 1
     fi
     count=$((count + 1))
@@ -81,4 +109,5 @@ for platform in x86_64-pc-windows-msvc x86_64-pc-windows-gnu; do
 done
 for variant in canonical legacy zero large; do run_case x86_64-unknown-linux-gnu "$variant" pass; done
 for variant in malformed unknown; do run_case x86_64-unknown-linux-gnu "$variant" fail; done
-printf 'Stage 2 resume frontend policy: PASS (%s cases)\n' "$count"
+[ "$count" -gt 0 ] || { echo "ERROR — nothing was checked (0 cases executed)"; exit 2; }
+printf 'PASS — %s Stage 2 resume frontend policy case(s) checked, 0 failures\n' "$count"
