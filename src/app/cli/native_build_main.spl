@@ -9,6 +9,9 @@ use app.cli.worker_hir_owner_v1.{WorkerHirOwnerV1, WorkerHirSharedExecPinV1,
     worker_hir_shared_exec_pin_close_stopped_v1, worker_hir_shared_exec_pin_retain_unstopped_v1,
     worker_hir_owner_retain_failure_v1}
 use app.cli.native_build_hir_warmup_outcome.{native_build_hir_warmup_outcome_v1, native_build_capsule_user_args_v1,
+    native_build_serial_hir_route_verdict_v1, native_build_serial_hir_estimate_s_v1, native_build_route_marker_v1,
+    NATIVE_BUILD_ROW_BUDGET_ENV, NATIVE_BUILD_SERIAL_HIR_SECS_PER_MODULE_ENV,
+    NATIVE_BUILD_SERIAL_HIR_SECS_PER_MODULE_DEFAULT, NATIVE_BUILD_ROUTE_REFUSED_EXIT,
     native_build_hir_refusal_runs_serial_v1, native_build_hir_refusal_blocks_v1,
     native_build_hir_warmup_go_to_end_outcome_v1,
     native_build_hir_warmup_admits_mir_v1, native_build_mir_outcome_after_hir_failures_v1,
@@ -4532,7 +4535,7 @@ fn _run_native_build_worker_request_v1(
             eprint scv_err
             return 1
         val hir_run = native_build_hir_ledger_run_v1(forwarded_args, hir_shard_count, simple_bin, native_build_timeout_ms(args))
-        val hir_result = hir_run.code
+        var hir_result = hir_run.code
         if not hir_run.all_stopped:
             _native_build_private_closure_unconfirmed_v1 = true
         var hir_fail_msg = ""
@@ -4543,6 +4546,20 @@ fn _run_native_build_worker_request_v1(
             # when HIR sharding is auto/default; explicit SIMPLE_HIR_SHARDING=1
             # stays fail-closed below.
             eprint "[hir-shard] WARNING: HIR warm-up pool refused before any worker started ({hir_run.blocked_reason}); the final worker lowers HIR serially in process, {hir_shard_count}-worker HIR parallelism lost"
+            # Route marker + row-budget verdict (native_build_hir_warmup_outcome.spl):
+            # the bootstrap runner sized the row timeout before this refusal
+            # existed, so publish the serial route now and fail fast when the
+            # documented estimate cannot fit the published row budget.
+            val route_budget_s = native_build_parse_secs(env_get(NATIVE_BUILD_ROW_BUDGET_ENV) ?? "")
+            val route_cost_raw = env_get(NATIVE_BUILD_SERIAL_HIR_SECS_PER_MODULE_ENV) ?? ""
+            val route_cost_s = if route_cost_raw == "": NATIVE_BUILD_SERIAL_HIR_SECS_PER_MODULE_DEFAULT else: native_build_parse_secs(route_cost_raw)
+            val route_estimate_s = native_build_serial_hir_estimate_s_v1(closure_files, route_cost_s)
+            val route_verdict = native_build_serial_hir_route_verdict_v1(closure_files, route_cost_s, route_budget_s)
+            eprint native_build_route_marker_v1(0, hir_shard_count, closure_files, hir_run.blocked_reason,
+                route_estimate_s, route_budget_s, route_verdict)
+            if route_verdict == "refuse":
+                hir_fail_msg = "error: serial HIR fallback refused: {closure_files} modules x {route_cost_s} s/module = {route_estimate_s} s exceeds the {route_budget_s} s row budget ({NATIVE_BUILD_ROW_BUDGET_ENV}; per-module default measured on Windows mingw Stage 2, override {NATIVE_BUILD_SERIAL_HIR_SECS_PER_MODULE_ENV}); fix the HIR worker refusal ({hir_run.blocked_reason}) or raise the row budget instead of burning the deadline"
+                hir_result = NATIVE_BUILD_ROUTE_REFUSED_EXIT
         elif native_build_hir_refusal_blocks_v1(hir_result, hir_run.refused_before_spawn, hir_sharding):
             hir_fail_msg = "error: HIR warm-up pool refused before any worker started ({hir_run.blocked_reason}); SIMPLE_HIR_SHARDING=1 forbids serial HIR fallback"
         elif hir_result != 0 and (args.contains("--go-to-end") or (env_get("SIMPLE_NATIVE_GO_TO_END") ?? "") == "1"):
@@ -4553,6 +4570,8 @@ fn _run_native_build_worker_request_v1(
             eprint "[go-to-end] HIR shard aggregate failure; continuing to the final worker"
         elif hir_result != 0:
             hir_fail_msg = "error: HIR aggregate failure; final worker and artifact publication blocked"
+        else:
+            eprint native_build_route_marker_v1(hir_shard_count, hir_shard_count, closure_files, "admitted", -1, 0, "admitted")
         if hir_fail_msg != "":
             native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_WORKER", old_worker_marker)
             native_build_env_restore_v1(NATIVE_BUILD_WARM_CANDIDATE_ENV, old_warm_candidate)

@@ -17,6 +17,7 @@ native_sanity_helper=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)/run-reviewe
 . "$(dirname -- "$0")/phase-c-backend-commands.shs"
 . "$(dirname -- "$0")/bootstrap-verification-resource-policy.shs"
 . "$(dirname -- "$0")/lib/stage3-hir-parallelism.shs"
+. "$(dirname -- "$0")/lib/native-build-route.shs"
 bootstrap_windows_preserve_cl_mode
 
 die() {
@@ -940,6 +941,10 @@ run_task() {
     esac
   done
   if [ -n "$manual_self_receipt" ]; then validate_manual_controller || die "manual controller changed before task"; fi
+  # Captured before any later `set --` (test-json counts) so the route
+  # report below still knows this was a compiler native-build row.
+  route_argv0=${1:-}
+  route_argv1=${2:-}
   if [ -n "$manual_self_receipt" ] && [ "${1:-}" = "$compiler_snapshot" ] && [ "${2:-}" = native-build ]; then
     case "$task" in
       compiler_cli_build|test_runner_build|mcp_build|lsp_build)
@@ -1160,6 +1165,11 @@ run_task() {
            SIMPLE_BOOTSTRAP_STAGE3 SIMPLE_BOOTSTRAP_STAGE4 SIMPLE_RT_OBJ_CACHE_DIR \
            SIMPLE_PROJECT_ROOT SIMPLE_ABI_POLICY SIMPLE_ABI_ADMISSION_RECEIPT SIMPLE_RUNTIME_RISCV64_VECTOR \
            SIMPLE_PROCESS_TREE_RSS_SCOPE_GROUP
+        # Row budget for the compiler's serial-HIR fail-fast verdict
+        # (lib/native-build-route.shs): the same seconds the timeout owner
+        # below enforces, so the compiler refuses a serial fallback the
+        # deadline could never admit instead of burning it.
+        bootstrap_native_build_route_export_budget "$timeout_seconds" || :
          bootstrap_phase_c_apply_frontend_policy || exit 88
         # Exact row environment (bootstrap-fable-17, 2026-11-12): the HIR
         # worker profile refused the inherited caller shell. Selected here,
@@ -1304,6 +1314,17 @@ run_task() {
   esac
   if [ "$status" -eq 0 ]; then
     bootstrap_stage3_require_parallel_hir "$phase" "$task" "$log" || status=$?
+  fi
+  # Serial-HIR route attribution (lib/native-build-route.shs): route_* facts
+  # go to a sidecar (the summary's `task=...|result=...` rows are grepped
+  # loosely by their consumers), and the one diagnostic is relayed to the
+  # phase log W21-style when the row refused fast or timed out on hir_workers=0.
+  if [ "$route_argv0" = "$compiler_snapshot" ] && [ "$route_argv1" = native-build ]; then
+    bootstrap_native_build_route_report "$log" "$status" >"$logs/$task.route.env" || :
+    route_diag=$(grep '^route_diagnostic=' "$logs/$task.route.env" 2>/dev/null | head -n 1) || route_diag=
+    [ -z "$route_diag" ] ||
+      printf 'bootstrap-phase-verification: task %s native-build route: %s; route facts: %s\n' \
+        "$task" "${route_diag#route_diagnostic=}" "$logs/$task.route.env" >&2
   fi
   artifact_status=not-applicable
   artifact_sha256=-
