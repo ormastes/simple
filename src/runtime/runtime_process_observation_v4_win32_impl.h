@@ -491,36 +491,66 @@ typedef struct Pov4wExePin {
     WCHAR* path;
     Pov4wFileId file_id;
     uint8_t digest[32];
+    HANDLE dirs[POV4W_MAX_DEPTH]; /* every ancestor, held without FILE_SHARE_DELETE */
+    int depth;
 } Pov4wExePin;
 static Pov4wExePin pov4w_exe_pins[POV4W_PINS];
 static SRWLOCK pov4w_pin_lock = SRWLOCK_INIT;
+static HANDLE pov4w_open_dir(const WCHAR* path);
+static int pov4w_dir_digest(HANDLE dir, uint8_t digest[32]);
+static int pov4w_final_path_matches(HANDLE dir, const WCHAR* wide);
 
 static int pov4w_absolute_native(const char* p) {
     return p && ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z')) &&
         p[1] == ':' && (p[2] == '/' || p[2] == '\\');
 }
 
+static void pov4w_exe_pin_release(Pov4wExePin* pin) {
+    for (int i = 0; i < pin->depth; i++) CloseHandle(pin->dirs[i]);
+    if (pin->file && pin->file != INVALID_HANDLE_VALUE) CloseHandle(pin->file);
+    RT_OWNED_HOST_FREE(pin->path);
+    memset(pin, 0, sizeof(*pin));
+}
+
 int64_t rt_process_pin_executable_owned(const char* canonical_path) {
     if (!pov4w_absolute_native(canonical_path)) { errno = EINVAL; return -1; }
+    Pov4wExePin pin; memset(&pin, 0, sizeof(pin));
     WCHAR* wide = owned_win_widen(canonical_path);
     if (!wide) { errno = ENOMEM; return -1; }
+    pin.path = wide;
+    /* Hold every ancestor directory (no reparse points, no FILE_SHARE_DELETE)
+     * so the path cannot be redirected while pinned: the suspended-image proof
+     * re-resolves the image path and relies on this. */
+    size_t wl = wcslen(wide);
+    for (size_t i = 3; i < wl; i++) {
+        if (wide[i] != L'/' && wide[i] != L'\\') continue;
+        if (pin.depth >= POV4W_MAX_DEPTH) { pov4w_exe_pin_release(&pin); errno = ENAMETOOLONG; return -1; }
+        WCHAR saved = wide[i]; wide[i] = L'\0';
+        HANDLE h = pov4w_open_dir(wide);
+        wide[i] = saved;
+        uint8_t ignored[32];
+        if (h == INVALID_HANDLE_VALUE || !pov4w_dir_digest(h, ignored)) {
+            if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+            pov4w_exe_pin_release(&pin); errno = ENOENT; return -1;
+        }
+        pin.dirs[pin.depth++] = h;
+    }
     /* Share READ only: no writer/renamer/deleter may coexist with the pin. */
     HANDLE file = CreateFileW(wide, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
-                              FILE_ATTRIBUTE_NORMAL, NULL);
-    Pov4wExePin pin; memset(&pin, 0, sizeof(pin));
-    if (file == INVALID_HANDLE_VALUE || !pov4w_file_id(file, &pin.file_id) ||
+                              FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (file == INVALID_HANDLE_VALUE) { pov4w_exe_pin_release(&pin); errno = EACCES; return -1; }
+    pin.file = file;
+    if (!pov4w_final_path_matches(file, wide) || !pov4w_file_id(file, &pin.file_id) ||
         !pov4w_hash_handle(file, pin.digest)) {
-        if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
-        RT_OWNED_HOST_FREE(wide); errno = EACCES; return -1;
+        pov4w_exe_pin_release(&pin); errno = EACCES; return -1;
     }
-    pin.file = file; pin.path = wide;
     AcquireSRWLockExclusive(&pov4w_pin_lock);
     int slot = -1;
     for (int i = 0; i < POV4W_PINS; i++) if (!pov4w_exe_pins[i].id) { slot = i; break; }
     uint64_t id = 0;
     if (slot >= 0 && pov4w_mint(&id)) { pin.id = id; pov4w_exe_pins[slot] = pin; }
     ReleaseSRWLockExclusive(&pov4w_pin_lock);
-    if (!pin.id || slot < 0) { CloseHandle(file); RT_OWNED_HOST_FREE(wide); errno = EAGAIN; return -1; }
+    if (!pin.id || slot < 0) { pov4w_exe_pin_release(&pin); errno = EAGAIN; return -1; }
     return (int64_t)id;
 }
 
@@ -541,8 +571,14 @@ static int pov4w_exe_pin_copy(int64_t handle, Pov4wExePin* out, HANDLE* duplicat
     AcquireSRWLockShared(&pov4w_pin_lock);
     for (int i = 0; i < POV4W_PINS; i++) if (pov4w_exe_pins[i].id == (uint64_t)handle) {
         *out = pov4w_exe_pins[i];
+        /* The table's path may be freed by a concurrent close once the lock
+         * drops: a spawning caller (duplicate != NULL) gets its own copy. */
+        out->path = NULL;
         found = !duplicate || DuplicateHandle(GetCurrentProcess(), pov4w_exe_pins[i].file,
             GetCurrentProcess(), duplicate, 0, FALSE, DUPLICATE_SAME_ACCESS);
+        if (found && duplicate && !(out->path = _wcsdup(pov4w_exe_pins[i].path))) {
+            CloseHandle(*duplicate); *duplicate = NULL; found = 0;
+        }
         break;
     }
     ReleaseSRWLockShared(&pov4w_pin_lock);
@@ -552,6 +588,7 @@ static int pov4w_exe_pin_copy(int64_t handle, Pov4wExePin* out, HANDLE* duplicat
 int64_t rt_process_acquire_pinned_executable(int64_t handle) {
     Pov4wExePin pin; HANDLE dup = NULL;
     if (!pov4w_exe_pin_copy(handle, &pin, &dup)) return -1;
+    free(pin.path);
     return (int64_t)(intptr_t)dup;
 }
 
@@ -574,7 +611,7 @@ bool rt_process_close_pinned_executable_owned(int64_t handle) {
     }
     ReleaseSRWLockExclusive(&pov4w_pin_lock);
     if (!pin.id) return false;
-    CloseHandle(pin.file); RT_OWNED_HOST_FREE(pin.path);
+    pov4w_exe_pin_release(&pin);
     return true;
 }
 
@@ -926,7 +963,7 @@ static SplArray* pov4w_drive(Pov4wSlot* s, int64_t wait_ns, int cancel, int* ter
             s->stdout_count - out_start >= POV4_MAX_POLL_BYTES ||
             s->stderr_count - err_start >= POV4_MAX_POLL_BYTES) break;
         int64_t left_ms = (wait_ns - (now - begin) + 999999) / 1000000;
-        (void)WaitForSingleObject(s->process, (DWORD)(left_ms < 1 ? 1 : (left_ms > 2 ? 2 : left_ms)));
+        { DWORD ms = (DWORD)(left_ms < 1 ? 1 : (left_ms > 2 ? 2 : left_ms)); if (s->reaped) Sleep(ms); else (void)WaitForSingleObject(s->process, ms); }
     }
     pov4w_snapshot(s, terminal);
     s->words[POV4_STDOUT_PAYLOAD_LENGTH] = (int64_t)(s->stdout_count - out_start);
@@ -1146,13 +1183,13 @@ static SplArray* pov4w_start_pinned_impl(int64_t executable_handle, int64_t cwd_
     if (!pov4w_exe_pin_copy(executable_handle, &pin, &exe_hold))
         POV4W_REJECT(ESTALE, POV4_FAIL_ADMISSION, POV4_REASON_BINDING);
     WCHAR* cwd = pov4w_acquire_cwd((uint64_t)cwd_handle, request.canonical_pinned_directory, request.cwd_digest);
-    if (!cwd) { CloseHandle(exe_hold); POV4W_REJECT(ESTALE, POV4_FAIL_ADMISSION, POV4_REASON_BINDING); }
+    if (!cwd) { CloseHandle(exe_hold); free(pin.path); POV4W_REJECT(ESTALE, POV4_FAIL_ADMISSION, POV4_REASON_BINDING); }
     int64_t nominal = pov4w_nominal_ns();
     int64_t effective = nominal > POV4_EFFECTIVE_CLOCK_NS ? nominal : POV4_EFFECTIVE_CLOCK_NS;
     if (nominal <= 0 || effective > request.max_clock_resolution_ns ||
         started > INT64_MAX - 70000000000LL - request.wall_budget_ns) {
         int saved = nominal <= 0 ? EIO : (effective > request.max_clock_resolution_ns ? ERANGE : EOVERFLOW);
-        CloseHandle(exe_hold); free(cwd);
+        CloseHandle(exe_hold); free(cwd); free(pin.path);
         POV4W_REJECT(saved, POV4_FAIL_ADMISSION, nominal <= 0 ? POV4_REASON_CLOCK : POV4_REASON_INVALID_REQUEST);
     }
     int64_t execution_deadline = request.wall_budget_ns == 0 ? 0 : started + request.wall_budget_ns;
@@ -1160,7 +1197,7 @@ static SplArray* pov4w_start_pinned_impl(int64_t executable_handle, int64_t cwd_
     int64_t cleanup_deadline = execution_deadline == 0 ? 0 : kill_deadline + request.cleanup_budget_ns;
     int64_t prepared = pov4w_now_ns();
     if (prepared < started || prepared >= (execution_deadline > 0 ? execution_deadline : started + 30000000000LL)) {
-        CloseHandle(exe_hold); free(cwd);
+        CloseHandle(exe_hold); free(cwd); free(pin.path);
         POV4W_REJECT(ETIMEDOUT, POV4_FAIL_EXECUTION, POV4_REASON_EXEC_DEADLINE);
     }
     AcquireSRWLockExclusive(&pov4w_slots_lock);
@@ -1172,7 +1209,7 @@ static SplArray* pov4w_start_pinned_impl(int64_t executable_handle, int64_t cwd_
         if (reservation) pov4w_slots[index].reservation_token = reservation->token;
     }
     ReleaseSRWLockExclusive(&pov4w_slots_lock);
-    if (index < 0) { CloseHandle(exe_hold); free(cwd); POV4W_REJECT(EAGAIN, POV4_FAIL_ADMISSION, POV4_REASON_PROVIDER); }
+    if (index < 0) { CloseHandle(exe_hold); free(cwd); free(pin.path); POV4W_REJECT(EAGAIN, POV4_FAIL_ADMISSION, POV4_REASON_PROVIDER); }
     Pov4wSlot* s = &pov4w_slots[index];
     if (reservation) reservation->owner_index = (uint32_t)index;
     s->exe_hold = exe_hold;
@@ -1190,12 +1227,12 @@ static SplArray* pov4w_start_pinned_impl(int64_t executable_handle, int64_t cwd_
         !(error = EAGAIN, pov4w_mint(&rh) && pov4w_mint(&rl) && pov4w_mint(&th) && pov4w_mint(&tl)) ||
         (error = 0, !pov4w_spawn(s, &request, &pin, cwd, &process_started, &exec_confirmed))) {
         if (!error) error = errno ? errno : EIO;
-        free(cwd);
+        free(cwd); free(pin.path);
         if (reservation) reservation->owner_index = UINT32_MAX;
         pov4w_slot_free(s);
         POV4W_REJECT(error, POV4_FAIL_ADMISSION, POV4_REASON_PROVIDER);
     }
-    free(cwd);
+    free(cwd); free(pin.path);
     if (reservation) reservation->state = 4;
     memcpy(s->request_digest, request.request_digest, 32);
     int64_t* w = s->words;

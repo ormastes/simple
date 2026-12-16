@@ -169,6 +169,8 @@ int main(int argc, char** argv) {
     CHECK(!DeleteFileA(exe));
     char moved[MAX_PATH]; snprintf(moved, sizeof(moved), "%s\\moved.exe", root);
     CHECK(!MoveFileA(exe, moved));
+    char root_moved[MAX_PATH]; snprintf(root_moved, sizeof(root_moved), "%s-moved", root);
+    CHECK(!MoveFileA(root, root_moved)); /* ancestors held: the path cannot be redirected */
     uint8_t exe_digest[32];
     SplArray* d = rt_process_pinned_executable_sha256_value(pin); CHECK(d != NULL); digest_of(d, exe_digest);
 
