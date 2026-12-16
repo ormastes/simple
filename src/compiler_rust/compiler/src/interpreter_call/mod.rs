@@ -28,7 +28,7 @@ pub(crate) use core::{
     publish_live_bound_globals, refresh_live_bound_globals, sync_live_bound_globals, sync_owned_captured_globals,
     ProceedContext, IN_NEW_METHOD,
 };
-pub(crate) use core::function_exec::{merge_shared_collection_fields, write_back_method_identifier_arg, plain_method_value_receiver, publish_method_receiver, note_receiver_field_replacement, clear_plain_method_self_writes};
+pub(crate) use core::function_exec::{merge_shared_collection_fields, write_back_method_identifier_arg, plain_method_value_receiver, publish_method_receiver, note_receiver_field_replacement, clear_plain_method_self_writes, take_param_forwards, note_forwarded_replacements, forward_receiver_replacements};
 pub(crate) use core::bitfield_support::instantiate_bitfield_from_args;
 
 use std::sync::Arc;

@@ -1162,6 +1162,17 @@ pub(crate) fn try_place_mutation_in_place(
                 enums,
                 impl_methods,
             )?;
+            let field_prefix: Option<Vec<String>> = target
+                .projections
+                .iter()
+                .map(|p| match p {
+                    place::Projection::Field(name) => Some(name.clone()),
+                    _ => None,
+                })
+                .collect();
+            if let Some(prefix) = field_prefix {
+                crate::interpreter::interpreter_call::forward_receiver_replacements(env, target.root.as_ref(), &prefix);
+            }
             let mut pending = Some(updated_self);
             if let Some(slot) = place::place_slot_mut(env, &target) {
                 *slot = pending.take().expect("set immediately above");
@@ -1656,6 +1667,11 @@ fn handle_method_call_with_self_update_inner(
                             enums,
                             impl_methods,
                         )?;
+                        crate::interpreter::interpreter_call::forward_receiver_replacements(
+                            env,
+                            parent_name,
+                            std::slice::from_ref(field),
+                        );
                         if let Some(Value::Object {
                             fields: parent_fields, ..
                         }) = env.get_mut(parent_name)
@@ -1694,6 +1710,11 @@ fn handle_method_call_with_self_update_inner(
                             impl_methods,
                         )? {
                             // Update the field in parent with the mutated nested object
+                            crate::interpreter::interpreter_call::forward_receiver_replacements(
+                                env,
+                                parent_name,
+                                std::slice::from_ref(field),
+                            );
                             Arc::make_mut(&mut fields).insert(field.clone(), updated_field);
 
                             // Create updated parent
@@ -1880,6 +1901,27 @@ fn handle_method_call_with_self_update_inner(
                     impl_methods,
                 )?;
                 if let Some(new_self) = updated_self {
+                    // A `me` method's replacements of its receiver's containers
+                    // replace the caller's `root.a.b` here (field chains only).
+                    let prefix: Option<Vec<String>> = place
+                        .projections
+                        .iter()
+                        .map(|p| match p {
+                            super::super::place::Projection::Field(name) => Some(name.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    if let Some(prefix) = prefix {
+                        let forwards = crate::interpreter::interpreter_call::take_param_forwards(None, "self");
+                        if !forwards.is_empty() {
+                            crate::interpreter::interpreter_call::note_forwarded_replacements(
+                                env,
+                                place.root.as_ref(),
+                                &prefix,
+                                forwards,
+                            );
+                        }
+                    }
                     if let Some(new_root) = super::super::place::updated_root(env, &place, new_self) {
                         // Keep MODULE_GLOBALS in step, as the sibling paths do.
                         sync_flat_global(place.root.as_ref(), &new_root);
@@ -1931,6 +1973,10 @@ fn handle_method_call_with_self_update_inner(
                             impl_methods,
                         )?;
                         crate::perf_counters::bump(&crate::perf_counters::MECALL_STRING_ALLOCS, 1);
+                        let forwards = crate::interpreter::interpreter_call::take_param_forwards(None, "self");
+                        if !forwards.is_empty() {
+                            crate::interpreter::interpreter_call::note_forwarded_replacements(env, obj_name, &[], forwards);
+                        }
                         return Ok((result, Some((obj_name.clone(), updated_self))));
                     }
                 } else {

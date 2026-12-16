@@ -368,6 +368,7 @@ pub(super) fn eval_call_expr(
                             enums,
                             impl_methods,
                         )?;
+                        crate::interpreter::interpreter_call::forward_receiver_replacements(env, var_name, &[]);
                         write_back_identifier_receiver(env, var_name, new_self);
                         return Ok(Some(result));
                     }
@@ -504,6 +505,17 @@ pub(super) fn eval_call_expr(
                                 enums,
                                 impl_methods,
                             )?;
+                            // A `me` method's replacements of its receiver's
+                            // containers replace `var_name.field` here.
+                            let forwards = crate::interpreter::interpreter_call::take_param_forwards(None, "self");
+                            if !forwards.is_empty() {
+                                crate::interpreter::interpreter_call::note_forwarded_replacements(
+                                    env,
+                                    var_name,
+                                    std::slice::from_ref(field),
+                                    forwards,
+                                );
+                            }
                             if let Some(Value::Object {
                                 fields: parent_fields, ..
                             }) = env.get_mut(var_name)
@@ -577,6 +589,16 @@ pub(super) fn eval_call_expr(
 
                             // If the field was updated by a mutating method, update it in the outer object
                             if let Some(new_field_val) = updated_field {
+                                let forwards =
+                                    crate::interpreter::interpreter_call::take_param_forwards(None, "self");
+                                if !forwards.is_empty() {
+                                    crate::interpreter::interpreter_call::note_forwarded_replacements(
+                                        env,
+                                        var_name,
+                                        std::slice::from_ref(field),
+                                        forwards,
+                                    );
+                                }
                                 Arc::make_mut(&mut fields).insert(field.clone(), new_field_val);
                                 env.insert(var_name.clone(), Value::Object { class, fields });
                             }
