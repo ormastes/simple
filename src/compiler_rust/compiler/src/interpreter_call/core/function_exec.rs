@@ -2165,13 +2165,38 @@ pub(crate) fn take_param_forwards(callee_env: Option<&Env>, root: &str) -> Vec<(
 
 /// Record, in the caller (`env`), the replacements a by-reference callee made
 /// under `root` + `prefix`: they replace the caller's own binding there. A
-/// re-link (flag set) becomes a linked re-link entry of the caller's frame.
+/// re-link (flag set) becomes a linked re-link entry of the caller's frame
+/// unless the caller had already replaced `root.full` (or an ancestor) before
+/// this call.
 pub(crate) fn note_forwarded_replacements(env: &Env, root: &str, prefix: &[String], forwards: Vec<(Vec<String>, Value, bool)>) {
+    let mut pre_existing_relink_check: Option<(usize, Vec<Vec<String>>)> = None;
+    if forwards.iter().any(|(_, _, relink)| *relink) {
+        PARAM_REPLACEMENTS.with(|cell| {
+            let frames = cell.borrow();
+            let Some(frame) = frames.last() else {
+                return;
+            };
+            if frame.env != env as *const Env as usize || !frame.roots.iter().any(|(name, _)| name == root) {
+                return;
+            }
+            let pre_len = frame.kept.len();
+            let linked_paths = frame
+                .kept
+                .iter()
+                .filter(|k| k.derived && k.linked && k.root == root)
+                .map(|k| k.path.clone())
+                .collect();
+            pre_existing_relink_check = Some((pre_len, linked_paths));
+        });
+    }
+    let current = env.get(root);
     for (path, old, relink) in forwards {
         let mut full = prefix.to_vec();
         full.extend(path);
         if relink {
-            record_param_relink(env, root, &full, old);
+            if let Some((pre_len, ref linked_paths)) = pre_existing_relink_check {
+                record_param_relink(env, root, &full, old, pre_len, linked_paths, current);
+            }
             continue;
         }
         record_param_path(env, root, &full, old.clone());
@@ -2181,15 +2206,40 @@ pub(crate) fn note_forwarded_replacements(env: &Env, root: &str, prefix: &[Strin
     }
 }
 
-/// Add a linked re-link entry for `root.path` to the innermost `ParamFrame`
-/// of `env` (a by-reference callee stored the caller's container back there).
-fn record_param_relink(env: &Env, root: &str, path: &[String], value: Value) {
+/// Add (or refresh) a linked re-link entry for `root.path` in the innermost
+/// `ParamFrame` of `env` when a by-reference callee stored the caller's
+/// container back there.
+fn record_param_relink(
+    env: &Env,
+    root: &str,
+    path: &[String],
+    value: Value,
+    pre_len: usize,
+    pre_linked_paths: &[Vec<String>],
+    current: Option<&Value>,
+) {
     PARAM_REPLACEMENTS.with(|cell| {
         let mut frames = cell.borrow_mut();
         let Some(frame) = frames.last_mut() else {
             return;
         };
         if frame.env != env as *const Env as usize || !frame.roots.iter().any(|(name, _)| name == root) {
+            return;
+        }
+        if let Some(idx) = frame.kept.iter().rposition(|k| k.derived && k.root == root && k.path == path) {
+            let was_linked = pre_linked_paths.iter().any(|p| p.as_slice() == path);
+            let entry_matches = value_at_path(current, path)
+                .is_some_and(|ev| same_handle(&frame.kept[idx].old, ev));
+            if was_linked || entry_matches {
+                frame.kept[idx].old = value;
+                frame.kept[idx].linked = true;
+            }
+            return;
+        }
+        let blocked_by_caller = frame.kept[..pre_len.min(frame.kept.len())]
+            .iter()
+            .any(|k| !k.derived && k.root == root && path.starts_with(&k.path));
+        if blocked_by_caller {
             return;
         }
         frame.kept.push(ParamKept {
@@ -2311,6 +2361,7 @@ fn note_param_replacement(root_name: &str, target: &simple_parser::ast::Expr, en
 /// Keep `old` for `root.path` in the innermost `ParamFrame` of `env` (first
 /// replacement of a path wins; a path under an already-kept one is skipped).
 fn record_param_path(env: &Env, root: &str, path: &[String], old: Value) {
+    let current = env.get(root);
     PARAM_REPLACEMENTS.with(|cell| {
         let mut frames = cell.borrow_mut();
         let Some(frame) = frames.last_mut() else {
@@ -2319,7 +2370,19 @@ fn record_param_path(env: &Env, root: &str, path: &[String], old: Value) {
         if frame.env != env as *const Env as usize || !frame.roots.iter().any(|(name, _)| name == root) {
             return;
         }
-        if !frame.kept.iter().any(|k| k.root == root && path.starts_with(&k.path)) {
+        // A forwarded replacement at or above a linked path overwrites what it
+        // holds now: snapshot that value before the caller writes back.
+        for kept in frame.kept.iter_mut() {
+            if kept.linked && kept.root == root && kept.path.starts_with(path) {
+                if let Some(value) =
+                    value_at_path(Some(&old), &kept.path[path.len()..]).or_else(|| value_at_path(current, &kept.path))
+                {
+                    kept.old = value.clone();
+                }
+                kept.linked = false;
+            }
+        }
+        if !frame.kept.iter().any(|k| !k.derived && k.root == root && path.starts_with(&k.path)) {
             frame.kept.push(ParamKept {
                 root: root.to_string(),
                 path: path.to_vec(),
