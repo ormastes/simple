@@ -530,7 +530,7 @@ impl HirLowering:
             r_idx = r_idx + 1
         saw_placeholder_hop
 
-    fn _hir_sibling_reexport_targets_placeholder_v1(facade_mod: ModuleSurface, route_index: i64,
+    fn _hir_sibling_reexport_targets_placeholder_uncached_v1(facade_mod: ModuleSurface, route_index: i64,
             export_source: text, export_local: text) -> bool:
         if route_index >= 0 and route_index < facade_mod.export_route_target_indices.len():
             val direct_idx = facade_mod.export_route_target_indices[route_index]
@@ -547,6 +547,85 @@ impl HirLowering:
         if export_local != export_source:
             return self._hir_sibling_surface_item_targets_placeholder_v1(facade_mod, export_local, 0)
         false
+
+    fn _hir_sibling_placeholder_memo_slot_v1(key: text) -> i64:
+        """Slot of `key` in the sibling-placeholder verdict memo, or -1. A
+        memo filled under another registry generation answers nothing."""
+        if self.sibling_placeholder_memo_generation_v1 != self.module_surfaces.generation:
+            return -1
+        if self.sibling_placeholder_memo_hash_buckets_v1.len() == 0:
+            return -1
+        val bucket = hash_text(key) & self.sibling_placeholder_memo_hash_mask_v1
+        var index = self.sibling_placeholder_memo_hash_buckets_v1[bucket]
+        while index >= 0:
+            if self.sibling_placeholder_memo_keys_v1[index] == key:
+                return index
+            index = self.sibling_placeholder_memo_hash_next_v1[index]
+        -1
+
+    me _hir_sibling_placeholder_memo_record_v1(key: text, verdict: bool):
+        if self.sibling_placeholder_memo_generation_v1 != self.module_surfaces.generation or
+                self.sibling_placeholder_memo_hash_buckets_v1.len() == 0:
+            val bucket_count: i64 = 4096
+            var buckets: [i64] = []
+            var fill = 0
+            while fill < bucket_count:
+                buckets = buckets.push(-1)
+                fill = fill + 1
+            self.sibling_placeholder_memo_generation_v1 = self.module_surfaces.generation
+            self.sibling_placeholder_memo_keys_v1 = []
+            self.sibling_placeholder_memo_values_v1 = []
+            self.sibling_placeholder_memo_hash_next_v1 = []
+            self.sibling_placeholder_memo_hash_buckets_v1 = buckets
+            self.sibling_placeholder_memo_hash_mask_v1 = bucket_count - 1
+        val bucket = hash_text(key) & self.sibling_placeholder_memo_hash_mask_v1
+        self.sibling_placeholder_memo_hash_next_v1 = self.sibling_placeholder_memo_hash_next_v1.push(
+            self.sibling_placeholder_memo_hash_buckets_v1[bucket])
+        self.sibling_placeholder_memo_hash_buckets_v1[bucket] = self.sibling_placeholder_memo_keys_v1.len()
+        self.sibling_placeholder_memo_keys_v1 = self.sibling_placeholder_memo_keys_v1.push(key)
+        self.sibling_placeholder_memo_values_v1 = self.sibling_placeholder_memo_values_v1.push(verdict)
+
+    fn _hir_sibling_reexport_placeholder_memo_key_v1(facade_mod: ModuleSurface, route_index: i64,
+            export_source: text, export_local: text) -> text:
+        "r {facade_mod.physical_index} {route_index} {export_source} {export_local}"
+
+    fn _hir_sibling_callable_placeholder_memo_key_v1(owner: ModuleSurface, callable_index: i64) -> text:
+        "c {owner.physical_index} {callable_index}"
+
+    me _hir_sibling_reexport_placeholder_memoize_v1(facade_mod: ModuleSurface, route_index: i64,
+            export_source: text, export_local: text):
+        # HIRSIBMEMO: the verdict is pure in (frozen registry, facade surface,
+        # route), so it is computed once per lowering and shared by every
+        # sibling this lowering visits. Statement-level so the memo write is
+        # published through a `me` frame; the predicate below only reads.
+        val key = self._hir_sibling_reexport_placeholder_memo_key_v1(
+            facade_mod, route_index, export_source, export_local)
+        if self._hir_sibling_placeholder_memo_slot_v1(key) < 0:
+            val verdict = self._hir_sibling_reexport_targets_placeholder_uncached_v1(
+                facade_mod, route_index, export_source, export_local)
+            self._hir_sibling_placeholder_memo_record_v1(key, verdict)
+
+    me _hir_sibling_callable_placeholder_memoize_v1(owner: ModuleSurface, callable_index: i64):
+        # HIRSIBMEMO: pure in (frozen registry, owner surface, callable).
+        val key = self._hir_sibling_callable_placeholder_memo_key_v1(owner, callable_index)
+        if self._hir_sibling_placeholder_memo_slot_v1(key) < 0:
+            val verdict = self._hir_sibling_callable_targets_placeholder_uncached_v1(owner, callable_index)
+            self._hir_sibling_placeholder_memo_record_v1(key, verdict)
+
+    fn _hir_sibling_reexport_targets_placeholder_v1(facade_mod: ModuleSurface, route_index: i64,
+            export_source: text, export_local: text) -> bool:
+        val slot = self._hir_sibling_placeholder_memo_slot_v1(self._hir_sibling_reexport_placeholder_memo_key_v1(
+            facade_mod, route_index, export_source, export_local))
+        if slot >= 0:
+            return self.sibling_placeholder_memo_values_v1[slot]
+        self._hir_sibling_reexport_targets_placeholder_uncached_v1(facade_mod, route_index, export_source, export_local)
+
+    fn _hir_sibling_callable_targets_placeholder_v1(owner: ModuleSurface, callable_index: i64) -> bool:
+        val slot = self._hir_sibling_placeholder_memo_slot_v1(
+            self._hir_sibling_callable_placeholder_memo_key_v1(owner, callable_index))
+        if slot >= 0:
+            return self.sibling_placeholder_memo_values_v1[slot]
+        self._hir_sibling_callable_targets_placeholder_uncached_v1(owner, callable_index)
 
     fn _hir_sibling_direct_named_placeholder_v1(imported_mod: ModuleSurface, import_index: i64) -> bool:
         # Use the frozen physical import target, never a leaf-name search.
@@ -707,7 +786,7 @@ impl HirLowering:
                     return true
         false
 
-    fn _hir_sibling_callable_targets_placeholder_v1(owner: ModuleSurface, callable_index: i64) -> bool:
+    fn _hir_sibling_callable_targets_placeholder_uncached_v1(owner: ModuleSurface, callable_index: i64) -> bool:
         """HIRSIBPH (2026-12-12): a package sibling's callable whose signature
         names a type that the sibling explicitly imports from a module outside
         this worker's closure (an empty placeholder surface) cannot be
@@ -873,6 +952,8 @@ impl HirLowering:
             # module was globbed last.
             val callable_is_private = idx < imported_mod.callable_values.len() and
                 not imported_mod.callable_values[idx].is_public
+            if not include_private_named_imports:
+                self._hir_sibling_callable_placeholder_memoize_v1(imported_mod, idx)
             val skip_sibling_callable = (sibling_named_placeholder and idx < imported_mod.callable_values.len() and
                 self._hir_sibling_callable_named_placeholder_v1(imported_mod, imported_mod.callable_values[idx])) or
                 (not include_private_named_imports and self._hir_sibling_callable_targets_placeholder_v1(imported_mod, idx))
@@ -914,6 +995,9 @@ impl HirLowering:
                             import_span, depth + 1, include_private_named_imports,
                             materialize_enums)
             elif export_local != export_source or not hir_module_declares_item(imported_mod, export_source):
+                if not include_private_named_imports:
+                    self._hir_sibling_reexport_placeholder_memoize_v1(
+                        imported_mod, route_index, export_source, export_local)
                 val skip_sibling_placeholder = not include_private_named_imports and
                     self._hir_sibling_reexport_targets_placeholder_v1(
                         imported_mod, route_index, export_source, export_local)
@@ -1293,6 +1377,8 @@ impl HirLowering:
                                     # unresolvable route is skipped, never
                                     # reported (same test as the glob walk's
                                     # sibling registration).
+                                    self._hir_sibling_reexport_placeholder_memoize_v1(
+                                        imported_surface, alias_route_index, alias_route_source, alias_route_local)
                                     if not self._hir_sibling_reexport_targets_placeholder_v1(
                                             imported_surface, alias_route_index, alias_route_source, alias_route_local):
                                         self.register_imported_symbol(imported_index,
