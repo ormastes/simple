@@ -1,0 +1,142 @@
+"""
+# cs keybindings on a real pty
+
+Spawns the real `cs` dashboard (`<simple> run <checkout>/src/app/llm_caret/cs_main.spl`,
+as `bin/cs` does) under a smux pty with two stub agents (`claude`, `codex` scripts
+written by this spec, so no paid CLI runs) and drives it with keys:
+
+- Ctrl+G p / Ctrl+G n move the roster selection between a1 and a2.
+- Ctrl+G c opens the New CLI sessions dialog; Esc closes it.
+- /pin 1 logs `pinned a1`; /max shows [MAXIMIZED] in the header; /restore removes it.
+
+Teardown runs before any assertion (capture, cleanup, assert): the session is closed,
+this run's stubs are killed (matched on the per-run dir only) and the dir is removed.
+The orchestrator runtime dir is per run. cs runs on SIMPLE_BINARY, else on the
+binary running the spec. Verified live in tmux, see the caret_workbench skill.
+"""
+# @cover src/app/llm_caret/cs_main.spl
+# @cover src/app/llm_caret/cs_launch_modal.spl
+# @cover src/app/llm_caret/workbench/leader_keys.spl
+# tag: system
+use std.spec
+use std.io_runtime.{env_get, cwd, file_exists}
+use std.sosix.process.{sosix_process_exists}
+use std.sosix.time.{sosix_time_now_monotonic_ms, sosix_sleep_ms}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+use app.io.mod.{process_run}
+use std.ui_test.tui_pty_driver.{tui_spawn, tui_send_text, tui_wait_for, tui_screen, tui_close,
+    tui_screen_has, tui_wait_gone, tui_chord}
+
+fn _bin() -> text:
+    val configured = env_get("SIMPLE_BINARY") ?? ""
+    if configured != "" and file_exists(configured):
+        return configured
+    if val Some(exe) = self_exe_path():
+        return exe
+    ""
+
+# Kills this run's stub agents only: matched on the per-run dir.
+fn _kill_stubs(stub: text):
+    val _k = process_run("/bin/sh", ["-c", "pgrep -f '" + stub + "/' | xargs -r kill"])
+
+fn _pid_from(rows: [text]) -> i64:
+    for row in rows:
+        if row.contains("CSPID:"):
+            return row.split("CSPID:")[1].trim().split(" ")[0].to_int() ?? -1
+    -1
+
+describe "cs keybindings on a real pty":
+    slow_it "Ctrl+G nav and c dialog, /pin, /max, /restore change the screen":
+        val bin = _bin()
+        if bin == "":
+            pending("BLOCKED: no Simple runtime: SIMPLE_BINARY unset and self_exe_path unknown")
+            return
+        if not file_exists("/bin/sh"):
+            pending("BLOCKED: /bin/sh missing")
+            return
+        val root = cwd()
+        if not file_exists(root + "/src/app/llm_caret/cs_main.spl"):
+            pending("BLOCKED: spec must run from the checkout root (cwd " + root + ")")
+            return
+        val tag = sosix_time_now_monotonic_ms().to_text()
+        val stub = "/tmp/cs_keybindings_stub_" + tag
+        val sess = "l11kb" + (sosix_time_now_monotonic_ms() % 100000).to_text()
+        # Stubs idle in a loop (no exec) so their cmdline keeps the per-run path.
+        val mk = "mkdir -p '" + stub + "' && for a in claude codex; do printf '#!/bin/sh\\necho stub-$a-ready\\nwhile :; do sleep 1; done\\n' > '" + stub + "/'$a; chmod +x '" + stub + "/'$a; done"
+        val script = (mk + " && cd '" + root + "' && echo CSPID:$$ && sleep 1 && " +
+            "PATH='" + stub + "':$PATH exec '" + bin + "' run '" + root + "/src/app/llm_caret/cs_main.spl' " + sess)
+        val spawned = tui_spawn("/bin/sh", ["-c", script],
+            ["SIMPLE_RUST_SEED_WARNING=0", "SIMPLE_ORCHESTRATOR_RUNTIME_DIR=" + stub + "/orch"], 40, 120)
+        if spawned.is_err():
+            dir_remove_all(stub)
+            pending("BLOCKED: tui_spawn failed: " + spawned.unwrap_err())
+            return
+        val s = spawned.unwrap()
+        val saw_pid = tui_wait_for(s, "CSPID:", 10000)
+        val cs_pid = _pid_from(tui_screen(s))
+
+        # --- capture ---
+        val ready = tui_wait_for(s, "/switch <n>", 300000)
+        var two_agents = false
+        var sel_a1 = false
+        var sel_a2 = false
+        var dlg_open = false
+        var dlg_closed = false
+        var pinned = false
+        var maxed = false
+        var restored = false
+        if ready:
+            sosix_sleep_ms(1000)
+            tui_send_text(s, "/launch claude\r")
+            tui_wait_for(s, "launch claude as a1", 60000)
+            tui_send_text(s, "/launch codex\r")
+            two_agents = tui_wait_for(s, "launch codex as a2", 60000)
+            tui_chord(s, "C-G", "p")
+            sel_a1 = tui_wait_for(s, "> 1 a1", 20000)
+            tui_chord(s, "C-G", "n")
+            sel_a2 = tui_wait_for(s, "> 2 a2", 20000)
+            tui_chord(s, "C-G", "c")
+            dlg_open = tui_wait_for(s, "New CLI sessions", 20000)
+            tui_send_text(s, "\x1b")
+            dlg_closed = tui_wait_gone(s, "New CLI sessions", 20000)
+            tui_send_text(s, "/pin 1\r")
+            pinned = tui_wait_for(s, "pinned a1", 20000)
+            tui_send_text(s, "/max\r")
+            maxed = tui_wait_for(s, "[MAXIMIZED]", 20000)
+            tui_send_text(s, "/restore\r")
+            restored = tui_wait_gone(s, "[MAXIMIZED]", 20000)
+            tui_send_text(s, "/kill a1\r")
+            sosix_sleep_ms(1500)
+            tui_send_text(s, "/kill a2\r")
+            sosix_sleep_ms(1500)
+            tui_send_text(s, "/quit\r")
+            sosix_sleep_ms(2000)
+        val last_screen = tui_screen(s).join("\n")
+
+        # --- cleanup (unconditional) ---
+        val closed = tui_close(s)
+        if cs_pid > 0:
+            val deadline = sosix_time_now_monotonic_ms() + 10000
+            while sosix_process_exists(cs_pid) and sosix_time_now_monotonic_ms() < deadline:
+                sosix_sleep_ms(50)
+        val cs_gone = cs_pid > 0 and not sosix_process_exists(cs_pid)
+        _kill_stubs(stub)
+        dir_remove_all(stub)
+
+        # --- assert ---
+        if not (ready and two_agents and sel_a1 and sel_a2 and dlg_open and dlg_closed and pinned and maxed and restored):
+            print "cs_keybindings stages: ready={ready} two_agents={two_agents} sel_a1={sel_a1} sel_a2={sel_a2} dlg_open={dlg_open} dlg_closed={dlg_closed} pinned={pinned} maxed={maxed} restored={restored}"
+            print last_screen
+        expect(saw_pid).to_equal(true)
+        expect(ready).to_equal(true)
+        expect(two_agents).to_equal(true)
+        expect(sel_a1).to_equal(true)
+        expect(sel_a2).to_equal(true)
+        expect(dlg_open).to_equal(true)
+        expect(dlg_closed).to_equal(true)
+        expect(pinned).to_equal(true)
+        expect(maxed).to_equal(true)
+        expect(restored).to_equal(true)
+        expect(closed).to_equal(true)
+        expect(cs_gone).to_equal(true)

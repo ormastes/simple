@@ -311,3 +311,18 @@ src/app/llm_caret/cs_main.spl <session>`) is the cheap way to drive commands:
 Trap: client output is buried under visibility/parser warnings; read the tail.
 The unreachable OpenNewSession/OpenHostPicker mouse arms in cs_main were deleted
 (bug cs_mouse_open_new_session_variants_no_producer_2026-12-16; no cs layout emits those controls; openers are Ctrl+G c / Ctrl+G a / /new-session).
+
+## tmux live check (2026-12-16, private tmux server `-L cst1`)
+
+Exercised for real in tmux with `send-keys`: scv draft gateway process (health 200 with
+bearer token, SIGTERM by pid, clean stop); `cs` TUI with stub claude/codex on PATH:
+Ctrl+G p/n roster nav, Ctrl+G c dialog open and Esc close, Ctrl+G a host picker open
+(local host listed) and Esc, `/pin 1`, `/max`, `/restore`, `/orchestrator start`,
+`/hosts`, `/orchestrator launch-plan` (native stub, after the 60 s stale window),
+`/orchestrator stop`, `/launch claude --container alpine` (podman container created),
+SGR mouse click in the agent pane (header became `focus: terminal id5`), then
+`/kill`, `/quit` (no cs, gateway, orchestrator or container left behind).
+NOT exercised: remote hosts, real claude/codex CLIs, mouse wheel/double-click maximize,
+and a click on a roster row (no effect: `doc/08_tracking/bug/cs_roster_row_click_does_not_select_agent_2026-12-16.md`).
+Repeatable pty coverage: `test/03_system/app/llm_caret/cs_keybindings_pty_spec.spl`
+(nav, dialog, /pin, /max, /restore) using `tui_chord`, `tui_wait_gone`, `tui_click`.
