@@ -11,7 +11,7 @@ evidence found in the body. This is bookkeeping, not verification.
 - **inferred** — a recorded deferral rather than a defect; it closes when the range model
   is implemented. Left OPEN so the in-source pointer stays honest.
 
-**Status:** Deferred (not faked) — re-verified still-deferred 2026-11-11 (lane ne14); in-source pointer intact, see addendum
+**Status:** Closed 2026-12-16 — typed codec delegates to the shared range-model encoder; model carry landed (dc83fd15c11); see shard close_evidence row
 **Filed:** 2026-06-15
 **Component:** `src/lib/common/compress/typed/lzma2_typed.spl` — C4.3 RangeCoder scaffold
 
