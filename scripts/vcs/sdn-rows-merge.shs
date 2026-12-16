@@ -163,7 +163,10 @@ row_merge() { # base ours theirs -> writes merged rows to stdout; rc 0 clean, 1 
         if (pa) {
             for (i = 1; i <= nl[2, t]; i++) {
                 r = line[2, t, i]
-                if (!isrow[2, t, i]) { if (i > lastrow[2, t]) continue; print r; continue }
+                # A blank line ends an SDN table (sdn/parser.spl), so one inside the
+                # row block would orphan every later row: keep only non-blank
+                # interior lines (e.g. comments). The trailing blank is emitted below.
+                if (!isrow[2, t, i]) { if (i > lastrow[2, t] || r == "") continue; print r; continue }
                 k = key[2, t, i]
                 if (uniq(t, k)) {
                     if (decide(t, k)) conflict(CA, CB); else if (OUT != "") print OUT
@@ -319,6 +322,20 @@ selftest() {
     if [ $_rc -ne 0 ] || ! grep -q '1, working, s1' "$_t/a8" || ! grep -q '2, working, s2' "$_t/a8" \
         || ! grep -q '^    1, TODO,.*in_progress, true' "$_t/a8" || ! grep -q '^    2, TODO,.*in_progress, true' "$_t/a8"; then
         echo "selftest FAIL: todo_work_claims disjoint merge (rc=$_rc)"; _fails=$((_fails+1))
+    fi
+
+
+    # 9 a stray blank line inside ours' row block is not carried into the merge
+    #   (a blank ends an SDN table, so it would orphan every later row; 2026-12-16
+    #   #17699's merge re-split todo_db.sdn this way after #17709 repaired it)
+    _n=$((_n+1))
+    mk o9 "$H\n$(r a open 2026-11-01)\n\n$(r b open 2026-11-01)\n\n$L\n    a, claimed, s1, 2026-11-01, 2026-11-01, open, x\n"
+    mk a9 "$H\n$(r a open 2026-11-01)\n\n$(r b open 2026-11-01)\n$(r c open 2026-11-02)\n\n$L\n    a, claimed, s1, 2026-11-01, 2026-11-01, open, x\n"
+    mk b9 "$H\n$(r a open 2026-11-01)\n$(r b open 2026-11-01)\n\n$L\n    a, claimed, s1, 2026-11-01, 2026-11-01, open, x\n"
+    merge_files "$_t/o9" "$_t/a9" "$_t/b9" x 2>/dev/null; _rc=$?
+    _orph=$(awk '/^$/{b=1;next} b && /^ /{n++} {b=0} END{print n+0}' "$_t/a9")
+    if [ $_rc -ne 0 ] || [ "$_orph" != 0 ] || ! grep -q '^    c, P2' "$_t/a9" || [ "$(grep -c '^$' "$_t/a9")" -lt 1 ]; then
+        echo "selftest FAIL: interior blank line kept (rc=$_rc orphans=$_orph)"; _fails=$((_fails+1))
     fi
 
     rm -rf "$_t"
