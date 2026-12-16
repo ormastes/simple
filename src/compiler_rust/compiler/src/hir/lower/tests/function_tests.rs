@@ -919,3 +919,220 @@ fn selective_import_without_mangled_return_entry_keeps_global_return_type() {
     let local = func.locals.iter().find(|l| l.name == "x").expect("local x");
     assert_eq!(local.ty, TypeId::I64, "expected x to inherit I64 from global_fn_return_types");
 }
+
+#[test]
+fn imported_and_qualified_trait_params_narrow_presence_guarded_args() {
+    use crate::hir::{HirExprKind, HirStmt};
+    use crate::module_resolver::ModuleResolver;
+    use simple_parser::Parser;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let helper_path = dir.path().join("helper.spl");
+    let main_path = dir.path().join("main.spl");
+
+    std::fs::write(
+        &helper_path,
+        r#"trait Backend:
+    fn code() -> i64
+
+struct Soft:
+    id: i64
+
+impl Backend for Soft:
+    fn code() -> i64:
+        self.id
+
+fn dispatch(b: Backend) -> i64:
+    b.code()
+
+fn take_opt_trait(b: Backend?) -> i64:
+    if b.is_some():
+        1
+    else:
+        0
+
+fn take_any(x: any) -> i64:
+    if x.?:
+        1
+    else:
+        0
+"#,
+    )
+    .expect("write helper.spl");
+
+    let main_src = r#"use helper.{Backend, Soft, dispatch, dispatch as disp, take_opt_trait, take_any}
+
+fn probe(o: Soft?) -> i64:
+    if not o.?:
+        return 0
+    val a = dispatch(o)
+    val b = disp(o)
+    val c = helper.dispatch(o)
+    val d = take_opt_trait(o)
+    val e = take_any(o)
+    a + b + c + d + e
+"#;
+    std::fs::write(&main_path, main_src).expect("write main.spl");
+
+    let mut parser = Parser::new(main_src);
+    let ast = parser.parse().expect("parse main.spl");
+
+    let resolver = ModuleResolver::new(dir.path().to_path_buf(), dir.path().to_path_buf());
+    let mut lowerer = Lowerer::with_module_resolver(resolver, main_path);
+    lowerer.set_strict_mode(false);
+    lowerer.set_lenient_types(true);
+    lowerer.set_qualified_import_functions(Arc::new(HashMap::from([
+        ("dispatch".to_string(), "helper__dispatch".to_string()),
+        ("disp".to_string(), "helper__dispatch".to_string()),
+        ("helper.dispatch".to_string(), "helper__dispatch".to_string()),
+        ("take_opt_trait".to_string(), "helper__take_opt_trait".to_string()),
+        ("take_any".to_string(), "helper__take_any".to_string()),
+    ])));
+
+    let module = lowerer.lower_module(&ast).expect("lower main.spl");
+    let soft_ty = module.types.lookup("Soft").expect("Soft type registered");
+    let probe = module.functions.iter().find(|f| f.name == "probe").expect("probe");
+
+    let mut call_arg_info: Vec<(String, TypeId, Option<String>, bool)> = Vec::new();
+    for stmt in &probe.body {
+        if let HirStmt::Let {
+            value: Some(expr), ..
+        } = stmt
+        {
+            if let HirExprKind::Call { func, args } = &expr.kind {
+                if let HirExprKind::Global(sym) = &func.kind {
+                    let arg0 = args.first().expect("arg0");
+                    let local_name = match arg0.kind {
+                        HirExprKind::Local(idx) if idx < probe.params.len() => {
+                            Some(probe.params[idx].name.clone())
+                        }
+                        HirExprKind::Local(idx) => {
+                            probe.locals.get(idx - probe.params.len()).map(|l| l.name.clone())
+                        }
+                        _ => None,
+                    };
+                    let is_unwrap =
+                        matches!(&arg0.kind, HirExprKind::BuiltinCall { name, .. } if name == "rt_unwrap_or_self");
+                    call_arg_info.push((sym.clone(), arg0.ty, local_name, is_unwrap));
+                }
+            }
+        }
+    }
+
+    assert_eq!(call_arg_info.len(), 5, "expected 5 calls in probe, got {call_arg_info:?}");
+    for (idx, (sym, ty, local_name, is_unwrap)) in call_arg_info.iter().take(3).enumerate() {
+        assert_eq!(*ty, soft_ty, "call {idx} ({sym}) arg should narrow to Soft, got {ty:?}");
+        assert!(
+            *is_unwrap || local_name.as_deref() == Some("o"),
+            "call {idx} ({sym}) arg should target narrowed payload local `o`: {local_name:?} ({call_arg_info:?})"
+        );
+    }
+    assert_eq!(module.types.optional_inner(call_arg_info[3].1), Some(soft_ty));
+    assert_eq!(call_arg_info[3].2.as_deref(), Some("o"));
+    assert_eq!(module.types.optional_inner(call_arg_info[4].1), Some(soft_ty));
+    assert_eq!(call_arg_info[4].2.as_deref(), Some("$o.option_view"));
+}
+
+#[test]
+fn alias_shadowed_import_and_unimported_trait_method_narrow_correctly() {
+    use crate::hir::{HirExprKind, HirStmt};
+    use crate::module_resolver::ModuleResolver;
+    use simple_parser::Parser;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let helper_path = dir.path().join("helper.spl");
+    let main_path = dir.path().join("main.spl");
+
+    std::fs::write(
+        &helper_path,
+        r#"trait Backend:
+    fn code() -> i64
+
+trait Runner:
+    fn run_trait(b: Backend) -> i64
+
+struct Soft:
+    id: i64
+
+impl Backend for Soft:
+    fn code() -> i64:
+        self.id
+
+fn dispatch(b: Backend) -> i64:
+    b.code()
+"#,
+    )
+    .expect("write helper.spl");
+
+    let main_src = r#"use helper.{Runner, Soft, dispatch as disp}
+
+fn dispatch(x: Soft?) -> i64:
+    if x.is_some():
+        1
+    else:
+        0
+
+fn probe(tr: Runner, o: Soft?) -> i64:
+    if not o.?:
+        return 0
+    val a = disp(o)
+    val b = dispatch(o)
+    val c = tr.run_trait(o)
+    a + b + c
+"#;
+    std::fs::write(&main_path, main_src).expect("write main.spl");
+
+    let mut parser = Parser::new(main_src);
+    let ast = parser.parse().expect("parse main.spl");
+
+    let resolver = ModuleResolver::new(dir.path().to_path_buf(), dir.path().to_path_buf());
+    let mut lowerer = Lowerer::with_module_resolver(resolver, main_path);
+    lowerer.set_strict_mode(false);
+    lowerer.set_lenient_types(true);
+
+    let module = lowerer.lower_module(&ast).expect("lower main.spl");
+    let soft_ty = module.types.lookup("Soft").expect("Soft type registered");
+    assert!(
+        !module.trait_infos.contains_key("Backend"),
+        "Backend was not imported into main.spl"
+    );
+    let probe = module.functions.iter().find(|f| f.name == "probe").expect("probe");
+
+    let mut disp_arg_ty = None;
+    let mut local_dispatch_arg_ty = None;
+    let mut trait_method_arg_ty = None;
+    for stmt in &probe.body {
+        if let HirStmt::Let {
+            value: Some(expr), ..
+        } = stmt
+        {
+            match &expr.kind {
+                HirExprKind::Call { func, args } => {
+                    if let HirExprKind::Global(sym) = &func.kind {
+                        if sym == "disp" {
+                            disp_arg_ty = Some(args[0].ty);
+                        } else if sym == "dispatch" {
+                            local_dispatch_arg_ty = Some(args[0].ty);
+                        }
+                    }
+                }
+                HirExprKind::MethodCall { method, args, .. } if method == "run_trait" => {
+                    trait_method_arg_ty = Some(args[0].ty);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    assert_eq!(disp_arg_ty, Some(soft_ty), "aliased disp(o) must use imported Backend param and narrow to Soft");
+    assert_eq!(
+        local_dispatch_arg_ty.and_then(|ty| module.types.optional_inner(ty)),
+        Some(soft_ty),
+        "local dispatch(o) must keep Soft? for its own Soft? param"
+    );
+    assert_eq!(
+        trait_method_arg_ty,
+        Some(soft_ty),
+        "tr.run_trait(o) must narrow to Soft even when Backend is not imported"
+    );
+}

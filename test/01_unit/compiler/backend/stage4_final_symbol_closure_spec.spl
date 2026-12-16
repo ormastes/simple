@@ -9,7 +9,7 @@
 use std.spec.step
 
 use test.helpers.compiler_native_link_source.{compiler_native_link_source}
-use compiler.backend.stage4_symbol_closure.{stage4_compiler_backfill_archive_file, stage4_compiler_backfill_object_format, stage4_derive_compiler_backfill_manifest, stage4_compiler_backfill_localization_symbols, stage4_validate_compiler_backfill_symbol_envelope, stage4_compiler_backfill_symbol_table_fingerprint, stage4_validate_compiler_backfill_provider_disjoint, stage4_runtime_native_archive_file, stage4_runtime_native_object_format, stage4_runtime_native_localization_symbols, stage4_validate_runtime_native_core_symbol_contract, stage4_dynload_provider_archive_file, stage4_dynload_provider_object_format, stage4_font_provider_archive_file, stage4_font_provider_object_format, stage4_memtrack_provider_archive_file, stage4_memtrack_provider_object_format, stage4_time_provider_archive_file, stage4_time_provider_object_format, stage4_fork_provider_archive_file, stage4_fork_provider_object_format, stage4_windows_c_object_uses_msvc_abi, stage4_runtime_provider_object_matches, stage4_validate_dynload_provider_symbol_contract, stage4_validate_font_provider_symbol_contract, stage4_validate_memtrack_provider_symbol_contract, stage4_validate_time_provider_symbol_contract, stage4_validate_fork_provider_symbol_contract, stage4_forbidden_archive_sections, stage4_requested_from_nm_output, stage4_select_requested_archive_indices, stage4_resolve_requested_archive_owners, stage4_link_profile_fingerprint_input, stage4_validate_candidate_archive_inputs, stage4_validate_candidate_archive_inputs_for_platform}
+use compiler.backend.stage4_symbol_closure.{stage4_compiler_backfill_archive_file, stage4_compiler_backfill_object_format, stage4_compiler_backfill_needs_merge, stage4_derive_compiler_backfill_manifest, stage4_compiler_backfill_localization_symbols, stage4_validate_compiler_backfill_symbol_envelope, stage4_compiler_backfill_symbol_table_fingerprint, stage4_validate_compiler_backfill_provider_disjoint, stage4_runtime_native_archive_file, stage4_runtime_native_object_format, stage4_runtime_native_localization_symbols, stage4_validate_runtime_native_core_symbol_contract, stage4_dynload_provider_archive_file, stage4_dynload_provider_object_format, stage4_font_provider_archive_file, stage4_font_provider_object_format, stage4_memtrack_provider_archive_file, stage4_memtrack_provider_object_format, stage4_time_provider_archive_file, stage4_time_provider_object_format, stage4_fork_provider_archive_file, stage4_fork_provider_object_format, stage4_windows_c_object_uses_msvc_abi, stage4_runtime_provider_object_matches, stage4_validate_dynload_provider_symbol_contract, stage4_validate_font_provider_symbol_contract, stage4_validate_memtrack_provider_symbol_contract, stage4_validate_time_provider_symbol_contract, stage4_validate_fork_provider_symbol_contract, stage4_forbidden_archive_sections, stage4_requested_from_nm_output, stage4_select_requested_archive_indices, stage4_resolve_requested_archive_owners, stage4_link_profile_fingerprint_input, stage4_validate_candidate_archive_inputs, stage4_validate_candidate_archive_inputs_for_platform}
 use std.spec.{describe, it, expect}
 
 @unsafe(reason: "raw file-read ABI; contract: nil means the read failed", capabilities: [ffi])
@@ -119,12 +119,24 @@ describe "Stage4 aggregate final symbol closure":
         expect(stage4_compiler_backfill_archive_file("macos").unwrap()).to_equal("libsimple_compiler_backfill.a")
         expect(stage4_compiler_backfill_object_format("linux").unwrap()).to_equal("elf")
         expect(stage4_compiler_backfill_object_format("macos").unwrap()).to_equal("macho")
-        expect(stage4_compiler_backfill_archive_file("windows").is_err()).to_be(true)
+        expect(stage4_compiler_backfill_archive_file("windows").unwrap()).to_equal("libsimple_compiler_backfill.a")
         expect(stage4_compiler_backfill_archive_file("freebsd").is_err()).to_be(true)
         expect(stage4_compiler_backfill_archive_file("plan9").is_err()).to_be(true)
-        expect(stage4_compiler_backfill_object_format("windows").is_err()).to_be(true)
+        expect(stage4_compiler_backfill_object_format("windows").unwrap()).to_equal("coff-mingw")
         expect(stage4_compiler_backfill_object_format("freebsd").is_err()).to_be(true)
         expect(stage4_compiler_backfill_object_format("plan9").is_err()).to_be(true)
+
+    it "validates a manifest-only COFF compiler backfill archive without a merge step":
+        # @req REQ-SSPEC-COMPILER
+        step("validates a manifest-only COFF compiler backfill archive without a merge step")
+        expect(stage4_compiler_backfill_needs_merge("coff-mingw")).to_be(false)
+        expect(stage4_compiler_backfill_needs_merge("elf")).to_be(true)
+        expect(stage4_compiler_backfill_needs_merge("macho")).to_be(true)
+        val clean = "00000000 T rt_cranelift_new_module\n00000010 T rt_cranelift_emit_object_raw\n                 U malloc\n"
+        expect(stage4_derive_compiler_backfill_manifest(clean, "coff-mingw").unwrap()).to_equal(["rt_cranelift_emit_object_raw", "rt_cranelift_new_module"])
+        expect(stage4_validate_compiler_backfill_symbol_envelope(clean, "coff-mingw").is_ok()).to_be(true)
+        val leaky = clean + "00000020 T _RNvCs_std_leak\n"
+        expect(stage4_validate_compiler_backfill_symbol_envelope(leaky, "coff-mingw").unwrap_err()).to_contain("unexpected global definitions")
 
     it "accepts compiler backfill symbol envelopes for ELF and Mach-O":
         # @req REQ-SSPEC-COMPILER
@@ -209,6 +221,9 @@ describe "Stage4 aggregate final symbol closure":
         val macho_providers = ["00000000 T _rt_font_load\n", "00000000 T _spl_memtrack_enable\n"]
         expect(stage4_validate_compiler_backfill_provider_disjoint(elf_capsule, ["font", "memtrack"], elf_providers, "elf").is_ok()).to_be(true)
         expect(stage4_validate_compiler_backfill_provider_disjoint(macho_capsule, ["font", "memtrack"], macho_providers, "macho").is_ok()).to_be(true)
+        val coff_capsule = "00000000 T rt_cranelift_new_module\n"
+        expect(stage4_validate_compiler_backfill_provider_disjoint(coff_capsule, ["font"], ["00000000 T rt_font_draw\n"], "coff-mingw").is_ok()).to_be(true)
+        expect(stage4_validate_compiler_backfill_provider_disjoint(coff_capsule, ["font"], ["00000000 T rt_cranelift_new_module\n"], "coff-mingw").is_err()).to_be(true)
         expect(stage4_validate_compiler_backfill_provider_disjoint(elf_capsule, [], [], "elf").is_err()).to_be(true)
         expect(stage4_validate_compiler_backfill_provider_disjoint(elf_capsule, ["font"], [], "elf").is_err()).to_be(true)
         expect(stage4_validate_compiler_backfill_provider_disjoint(elf_capsule, [""], [elf_providers[0]], "elf").unwrap_err()).to_contain("provider label is empty")

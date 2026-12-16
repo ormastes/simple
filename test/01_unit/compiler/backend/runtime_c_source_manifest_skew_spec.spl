@@ -1,0 +1,174 @@
+use std.spec.*
+use std.io_runtime.{dir_list_or_empty, file_exists, file_read, host_os}
+use compiler.backend.runtime_c_source_manifest_v1.{
+    RuntimeCSourceResolveRequestV1, runtime_c_manifest_known_names_v1,
+    runtime_c_manifest_parse_sdn_v1, runtime_c_manifest_select_sources_v1,
+    runtime_c_manifest_ui_gpu_media_v1
+}
+use compiler.backend.runtime_compiler.{
+    runtime_core_c_sources_v1, runtime_core_c_platform_sources_v1,
+    runtime_ui_gpu_media_c_sources_v1, runtime_resolve_c_sources_from_dir_v1,
+    runtime_resolve_c_sources_with_entries_v1, runtime_resolve_native_cpp_sources_v1
+}
+
+val SKEW_FIXTURES_ROOT: text = "test/01_unit/compiler/backend/fixtures/runtime_skew"
+
+fn _skew_req(profile: text, target_os: text, host_name: text, dynload_mode: text, stage4_mode: text, split_profile: text) -> RuntimeCSourceResolveRequestV1:
+    RuntimeCSourceResolveRequestV1(
+        profile: profile,
+        target_os: target_os,
+        host_os_name: host_name,
+        dynload_mode: dynload_mode,
+        stage4_mode: stage4_mode,
+        rt_split_profile: split_profile
+    )
+
+describe "Runtime C source manifest and skew detection":
+    it "parses src/runtime/runtime_c_sources.sdn and matches core-C, ordinary, and UI lists with zero skew":
+        val manifest_text = file_read("src/runtime/runtime_c_sources.sdn")
+        val parsed = match runtime_c_manifest_parse_sdn_v1(manifest_text):
+            case Ok(m): m
+            case Err(msg):
+                expect(msg).to_equal("")
+                return
+
+        val ui_from_manifest = runtime_c_manifest_ui_gpu_media_v1(parsed)
+        val ui_builtin = runtime_ui_gpu_media_c_sources_v1()
+        expect(ui_from_manifest.len()).to_equal(ui_builtin.len())
+        for item in ui_builtin:
+            expect(ui_from_manifest.contains(item)).to_be(true)
+
+        val core_req = _skew_req("core-c-bootstrap", "windows", "windows", "dynload", "standard", "rt_full")
+        val core_res = runtime_resolve_c_sources_from_dir_v1("src/runtime", core_req, ["runtime_native"], ["runtime"])
+        val core_resolved = match core_res:
+            case Ok(r): r
+            case Err(msg):
+                expect(msg).to_equal("")
+                return
+        expect(core_resolved.origin).to_equal("manifest")
+        expect(core_resolved.sources.contains("runtime_package_chmod")).to_be(true)
+        expect(core_resolved.sources.contains("runtime_dynload")).to_be(true)
+        expect(core_resolved.sources.contains("platform/async_windows")).to_be(true)
+        expect(core_resolved.sources.contains("runtime_https_openssl_core")).to_be(true)
+        for builtin_core in runtime_core_c_sources_v1():
+            expect(core_resolved.sources.contains(builtin_core)).to_be(true)
+        for plat in runtime_core_c_platform_sources_v1("windows"):
+            expect(core_resolved.sources.contains(plat)).to_be(true)
+
+        val ord_req = _skew_req("ordinary", "other", host_os(), "dynload", "standard", "rt_full")
+        val ord_res = runtime_resolve_c_sources_from_dir_v1("src/runtime", ord_req, ["runtime"], ["runtime"])
+        val ord_resolved = match ord_res:
+            case Ok(r): r
+            case Err(msg):
+                expect(msg).to_equal("")
+                return
+        expect(ord_resolved.origin).to_equal("manifest")
+        expect(ord_resolved.sources.contains("runtime")).to_be(true)
+        expect(ord_resolved.sources.contains("runtime_package_chmod")).to_be(true)
+        expect(ord_resolved.sources.contains("runtime_dynload")).to_be(true)
+
+        val rt_core_req = _skew_req("core-c-bootstrap", "linux", "linux", "dynload", "standard", "rt_core")
+        val rt_core_list = match runtime_c_manifest_select_sources_v1(parsed, rt_core_req):
+            case Ok(list): list
+            case Err(msg):
+                expect(msg).to_equal("")
+                return
+        expect(rt_core_list.contains("runtime_font")).to_be(false)
+        expect(rt_core_list.contains("runtime_core_font_fallback")).to_be(true)
+        expect(rt_core_list.contains("runtime_package_chmod")).to_be(true)
+
+        val known_from_manifest = runtime_c_manifest_known_names_v1(parsed)
+        expect(known_from_manifest.len()).to_equal(94)
+        for known_stem in known_from_manifest:
+            expect(file_exists("src/runtime/{known_stem}.c")).to_be(true)
+        val live_rt_entries = dir_list_or_empty("src/runtime")
+        if live_rt_entries.len() > 0:
+            for entry in live_rt_entries:
+                if entry.starts_with("runtime_") and entry.ends_with(".c"):
+                    val stem = entry.substring(0, entry.byte_len() - 2)
+                    expect(known_from_manifest.contains(stem)).to_be(true)
+
+        val native_cpp_res = runtime_resolve_native_cpp_sources_v1("src/runtime")
+        val native_cpp_paths = match native_cpp_res:
+            case Ok(paths): paths
+            case Err(msg):
+                expect(msg).to_equal("")
+                return
+        expect(native_cpp_paths.len()).to_equal(35)
+        expect(native_cpp_paths.contains("src/runtime/runtime_package_chmod.c")).to_be(true)
+
+    it "discovers a newer runtime tree source from manifest even when compiler fallback is older":
+        val fixture_dir = "{SKEW_FIXTURES_ROOT}/newer_tree"
+        # Simulate an older compiler whose baked fallback list predates both
+        # runtime_package_chmod and runtime_future_feature.
+        val stale_fallback = ["runtime_native"]
+        val req = _skew_req("core-c-bootstrap", "other", "windows", "static", "standard", "rt_full")
+        val resolved = match runtime_resolve_c_sources_from_dir_v1(fixture_dir, req, stale_fallback, stale_fallback):
+            case Ok(r): r
+            case Err(msg):
+                expect(msg).to_equal("")
+                return
+
+        expect(resolved.origin).to_equal("manifest")
+        expect(resolved.sources.join("|")).to_equal("runtime_native|runtime_package_chmod|runtime_future_feature")
+
+    it "falls back cleanly to built-in compiler lists when runtime_c_sources.sdn is absent":
+        val fixture_dir = "{SKEW_FIXTURES_ROOT}/fallback"
+        val fallback = ["runtime_native"]
+        val req = _skew_req("core-c-bootstrap", "other", "windows", "static", "standard", "rt_full")
+        val resolved = match runtime_resolve_c_sources_from_dir_v1(fixture_dir, req, fallback, fallback):
+            case Ok(r): r
+            case Err(msg):
+                expect(msg).to_equal("")
+                return
+
+        expect(resolved.origin).to_equal("fallback")
+        expect(resolved.sources.join("|")).to_equal("runtime_native")
+
+    it "fails closed with named skew diagnostics for uncategorized runtime_*.c files":
+        val req = _skew_req("core-c-bootstrap", "other", "windows", "static", "standard", "rt_full")
+        val uncat_dir = "{SKEW_FIXTURES_ROOT}/uncategorized"
+        expect(file_exists("{uncat_dir}/runtime_unlisted_skew.c")).to_be(true)
+        val uncat_listed = dir_list_or_empty(uncat_dir)
+        val uncat_entries = if uncat_listed.len() > 0: uncat_listed else: ["runtime_native.c", "runtime_unlisted_skew.c"]
+        val res = runtime_resolve_c_sources_with_entries_v1(
+            uncat_dir, req, ["runtime_native"], ["runtime_native"], uncat_entries)
+        val err_msg = match res:
+            case Ok(_): ""
+            case Err(msg): msg
+
+        expect(err_msg).to_contain("[runtime-skew]")
+        expect(err_msg).to_contain("uncategorized")
+        expect(err_msg).to_contain("runtime_unlisted_skew.c")
+
+        # Also verify fallback mode catches uncategorized runtime_*.c when manifest is absent.
+        val fb_dir = "{SKEW_FIXTURES_ROOT}/uncategorized_fallback"
+        expect(file_exists("{fb_dir}/runtime_unlisted_skew.c")).to_be(true)
+        val fb_listed = dir_list_or_empty(fb_dir)
+        val fb_entries = if fb_listed.len() > 0: fb_listed else: ["runtime_native.c", "runtime_unlisted_skew.c"]
+        val fb_res = runtime_resolve_c_sources_with_entries_v1(
+            fb_dir, req, ["runtime_native"], ["runtime_native"], fb_entries)
+        val fb_err = match fb_res:
+            case Ok(_): ""
+            case Err(msg): msg
+        expect(fb_err).to_contain("[runtime-skew]")
+        expect(fb_err).to_contain("runtime_unlisted_skew.c")
+
+    it "fails closed with named skew diagnostics when an active manifest source file is missing":
+        val req = _skew_req("core-c-bootstrap", "other", "windows", "static", "standard", "rt_full")
+        val res = runtime_resolve_c_sources_from_dir_v1(
+            "{SKEW_FIXTURES_ROOT}/missing_file", req, ["runtime_native"], ["runtime_native"])
+        val err_msg = match res:
+            case Ok(_): ""
+            case Err(msg): msg
+
+        expect(err_msg).to_contain("[runtime-skew]")
+        expect(err_msg).to_contain("missing")
+        expect(err_msg).to_contain("runtime_missing_owner.c")
+
+    it "fails closed on malformed runtime_c_sources.sdn":
+        val bad_res = runtime_c_manifest_parse_sdn_v1("schema_version: 99\n")
+        val bad_err = match bad_res:
+            case Ok(_): ""
+            case Err(msg): msg
+        expect(bad_err).to_contain("[runtime-skew]")

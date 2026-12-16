@@ -1,6 +1,6 @@
 # Windows full bug-shard owner verification spends hours producing per-shard hash receipts
 
-Status: open (proposal only).
+Status: FIXED (2026-12-16)
 Priority: P2 — independent rubric review accepts medium maintenance impact (should fix); no higher urgency or terminal guarantee.
 Parent TODO: 957 (maintenance).
 
@@ -94,3 +94,16 @@ The XXH3 batch improvement described above is already on release/1.0.0
 (`31b1a503cd04`, scripts/check/sdn-seal-lib.shs). No further code change made
 here; the record stays open only for the quiet-host repeated measurement
 against an owner-chosen budget (Lane A).
+
+## 2026-12-16 Single-Pass `bug-db-shard.shs` + `O(1)` `cmd_merged` Closure
+
+- **Owner Performance Target (`host_os=windows`, native `xxhsum`):** `sh scripts/check/bug-db-shard.shs check` across all repository bug shards (`2,987` shards at `eec29d07f097`) MUST complete in **`<= 30.0 s`** per run with **0 errors** across 3 consecutive runs, preserving 100% of digest/CRLF/seal/duplicate-ID validation semantics.
+- **Rebased Implementation (`IMPL_SHA=6041df7be7f01691316277be7642b7bac1b85af0` on `release/1.0.0`):**
+  - Preserves PR `#17832`'s `_csm_xxh3_filelist` (`scripts/check/sdn-seal-lib.shs`, which lowered full check from `93–138 s` to `34–39 s`, still above the `<= 30.0 s` target).
+  - Replaces `O(N^2)` `extra[t]` concatenation in `cmd_merged` (`scripts/check/bug-db-shard.shs`) with `O(1)` indexed `extra_line[t, i]`, eliminating the redundant full-tree `cmd_merged` materialization from `cmd_check` by validating duplicate bug IDs across all shards and unsharded legacy rows in the single shard-verification `awk` pass.
+  - Extends `bug-db-shard.shs --selftest` with >=10-shard green passes (`crc32` + `xxh3`), corrupt-seal, missing-seal, duplicate shard/legacy bug ID, and invalid/wrong-count native hasher fail-closed rejections.
+  - Removes the stale duplicate `.csm` file left for this shard on `origin/release/1.0.0` (`windows_bug_shard_owner_check_perf_2026_12_07.xxh3_c78b83d641a60255.csm`) and reseals cleanly.
+- **Verification (Windows x86_64, `xxhsum 0.8.4` AVX2, `2,987` shards):**
+  - `sh scripts/check/reseal-sdn-crc32.shs --selftest`: `PASS — 9 fixture(s) checked`
+  - `sh scripts/check/bug-db-shard.shs --selftest`: `selftest: PASS`
+  - 3 consecutive full `sh scripts/check/bug-db-shard.shs check` runs: `12.913 s`, `13.775 s`, `13.846 s` (mean **`13.511 s`**, all `rc=0`, `PASS — 2987 shard(s) checked, 0 offenders (merged view has no duplicate bug id)`).

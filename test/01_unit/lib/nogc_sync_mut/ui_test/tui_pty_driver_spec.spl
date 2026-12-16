@@ -1,0 +1,82 @@
+"""
+std.ui_test.tui_pty_driver: drive real children under smux pty panes.
+"""
+use std.spec.{describe, it, expect}
+use std.sosix.process.{sosix_process_exists}
+use std.sosix.time.{sosix_time_now_monotonic_ms, sosix_sleep_ms}
+use std.ui_test.tui_pty_driver.{tui_spawn, tui_send_text, tui_send_key, tui_wait_for, tui_screen, tui_bad_width_rows, tui_close, tui_key_bytes,
+    tui_screen_has, tui_wait_gone, tui_chord, tui_click_bytes, tui_click}
+
+fn _child_pid(rows: [text]) -> i64:
+    for row in rows:
+        if row.contains("pid:"):
+            return row.split("pid:")[1].trim().to_int()
+    return -1
+
+val SCRIPT = "printf ready; echo; echo pid:$$; read x; echo got:$x; sleep 600"
+
+describe "tui_pty_driver":
+    it "encodes named keys and rejects unknown ones":
+        expect(tui_key_bytes("Enter").unwrap()).to_equal("\r")
+        expect(tui_key_bytes("C-c").unwrap()).to_equal("\x03")
+        expect(tui_key_bytes("C-[").unwrap()).to_equal("\x1b")
+        expect(tui_key_bytes("Up").unwrap()).to_equal("\x1b[A")
+        expect(tui_key_bytes("C-1").is_err()).to_equal(true)
+        expect(tui_key_bytes("Bogus").is_err()).to_equal(true)
+
+    it "spawns, waits, sends, reads the screen; close kills a still-running child":
+        val s = tui_spawn("/bin/sh", ["-c", SCRIPT], [], 24, 80).unwrap()
+        expect(tui_wait_for(s, "ready", 5000)).to_equal(true)
+        expect(tui_wait_for(s, "never-appears", 300)).to_equal(false)
+        expect(tui_send_text(s, "hi").is_ok()).to_equal(true)
+        expect(tui_send_key(s, "Enter").is_ok()).to_equal(true)
+        expect(tui_wait_for(s, "got:hi", 5000)).to_equal(true)
+        expect(tui_send_key(s, "Bogus").is_err()).to_equal(true)
+        expect(tui_bad_width_rows(s)).to_equal(0)
+        val pid = _child_pid(tui_screen(s))
+        expect(pid > 0).to_equal(true)
+        expect(sosix_process_exists(pid)).to_equal(true)
+        expect(tui_close(s)).to_equal(true)
+        val deadline = sosix_time_now_monotonic_ms() + 5000
+        while sosix_process_exists(pid) and sosix_time_now_monotonic_ms() < deadline:
+            sosix_sleep_ms(25)
+        expect(sosix_process_exists(pid)).to_equal(false)
+
+    it "passes env values containing spaces through the quoted launch line":
+        val s = tui_spawn("/bin/sh", ["-c", "echo v=$TUI_X; sleep 600"], ["TUI_X=a b"], 24, 80).unwrap()
+        expect(tui_wait_for(s, "v=a b", 5000)).to_equal(true)
+        expect(tui_close(s)).to_equal(true)
+
+    it "runs two sessions concurrently":
+        val a = tui_spawn("/bin/sh", ["-c", "echo A-up; read x; echo A-got:$x; sleep 600"], [], 24, 80).unwrap()
+        val b = tui_spawn("/bin/sh", ["-c", "echo B-up; read x; echo B-got:$x; sleep 600"], [], 24, 80).unwrap()
+        expect(tui_wait_for(a, "A-up", 5000)).to_equal(true)
+        expect(tui_wait_for(b, "B-up", 5000)).to_equal(true)
+        tui_send_text(a, "1\r")
+        tui_send_text(b, "2\r")
+        expect(tui_wait_for(a, "A-got:1", 5000)).to_equal(true)
+        expect(tui_wait_for(b, "B-got:2", 5000)).to_equal(true)
+        expect(tui_close(a)).to_equal(true)
+        expect(tui_close(b)).to_equal(true)
+
+    it "tui_click_bytes encodes an SGR left press then release":
+        expect(tui_click_bytes(10, 3)).to_equal("\x1b[<0;10;3M\x1b[<0;10;3m")
+
+    it "tui_screen_has and tui_wait_gone track a line that appears then is cleared":
+        val s = tui_spawn("/bin/sh", ["-c", "echo marker-up; read x; clear; echo cleared; sleep 600"], [], 24, 80).unwrap()
+        expect(tui_wait_for(s, "marker-up", 5000)).to_equal(true)
+        expect(tui_screen_has(s, "marker-up")).to_equal(true)
+        expect(tui_screen_has(s, "nope-never")).to_equal(false)
+        expect(tui_wait_gone(s, "marker-up", 300)).to_equal(false)
+        tui_send_key(s, "Enter")
+        expect(tui_wait_gone(s, "marker-up", 5000)).to_equal(true)
+        expect(tui_close(s)).to_equal(true)
+
+    it "tui_chord sends the leader key then the chord text; tui_click delivers SGR bytes":
+        val s = tui_spawn("/bin/sh", ["-c", "stty raw -echo; dd bs=1 count=2 2>/dev/null | od -An -tx1; dd bs=1 count=12 2>/dev/null | od -An -c; sleep 600"], [], 24, 80).unwrap()
+        sosix_sleep_ms(500)
+        expect(tui_chord(s, "C-G", "c").is_ok()).to_equal(true)
+        expect(tui_wait_for(s, "07 63", 5000)).to_equal(true)
+        expect(tui_click(s, 7, 2).is_ok()).to_equal(true)
+        expect(tui_wait_for(s, "<   0   ;   7", 5000)).to_equal(true)
+        expect(tui_close(s)).to_equal(true)

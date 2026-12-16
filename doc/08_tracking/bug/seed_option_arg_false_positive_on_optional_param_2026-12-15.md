@@ -2,7 +2,7 @@
 
 - **ID:** seed_option_arg_false_positive_on_optional_param_2026-12-15
 - **Severity:** P2
-- **Status:** verification_pending (fixed in source on `work/seed-fixes-wave2-20261215`)
+- **Status:** CLOSED (fixed; verified on deployed canonical seed `380c1296513` — `optional_call_argument_spec` 1/1 / `cargo test optional_call_argument` 16/16, `try_op_optional_param_implicit_some_spec` 6/6, `native-build --help` 0 E-OPTION-ARG)
 - **Component:** Rust seed HIR lowering
   (`src/compiler_rust/compiler/src/hir/lower/expr/calls.rs`, `check_optional_binding_argument`, about :1855)
 - **Related (not a duplicate):** `seed_interp_glob_evicts_selective_import_and_option_arg_unchecked_2026-12-08.md`

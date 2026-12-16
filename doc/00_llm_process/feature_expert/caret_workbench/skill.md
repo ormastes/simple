@@ -186,3 +186,143 @@ per `.claude/rules/vcs.md`.
 ## Handoff 2026-10-31
 
 Windows seed-only sweep and remaining RED list, by cause: `.spipe/caret_suite_harden/state.md`. On Windows, the interpreter's descriptors 0..2 are the standard streams, shebang scripts spawn through the POSIX shell, and smux terminal input is `[u8]` until a complete scalar reaches the wire.
+
+## cs navigation order (2026-12-16)
+
+Drawn rows (TUI `_agent_list_text`, GUI `cs_gui_roster_indices`, a2ui
+`caret_build_roster_snapshot`), `Ctrl+G <N>` and `Ctrl+G n/p` all use ONE order:
+pins (in pin order), then launch order (`_roster_indices` with `mru=[]`). MRU is deliberately not part of it;
+MRU navigation is not bound to any key. Trap: `/switch` bumps `d.mru`, so an
+MRU-ordered roster reorders under the cursor — after `Ctrl+G 1..4`, n gave
+slot 2 and p then gave slot 0, and pressing `Ctrl+G 2` twice could pick two
+agents. Pinned by `cs_main_spec` (n/p wrap, slot-twice, row order).
+
+## cs launch dialogs (2026-12-16)
+
+`Ctrl+G c` and a bare `/new-session` line open the New CLI sessions dialog;
+`Ctrl+G a` opens the host picker. Both live in `cs_launch_modal.spl`: one
+immutable `CsLaunchModalV1` held beside the leader state in `cs_run_live` and
+threaded through `cs_native_keys_modal_via` (`cs_native_keys_via` is the
+modal-less wrapper the older specs call). While a modal is open it captures
+every key and every mouse event. Esc, Ctrl+C and Ctrl+D close it; Enter
+starts the launch, and stays open when nothing would launch. A left press
+goes through `cs_launch_modal_click_v1`: it hit-tests the top layer's
+controls (`cs_launch_modal_controls_v1`, same geometry as the overlay) and
+makes the same transition as the equivalent key (row click = cursor move,
+[Start] = Enter, [Cancel] = Esc, [-]/[+] = Left/Right on the count). Confirm runs `launcher_launch_lines_v1`, one `/launch <provider>
+[--container <img>]` per enabled slot instance, through the same `exec_line`
+as a typed line. The Environment toggle exists only when
+`SIMPLE_CS_CONTAINER_IMAGE` names an image. `/launch` splits its line into
+shell words, so an image with whitespace, a quote, a backslash or a leading
+`-` is dropped (no container option) rather than injected as flags; and a
+container environment with no image launches nothing instead of falling back
+to native. On the terminal surface the chord
+moves focus to the dashboard and opens the modal; the keys after it replay
+into the modal.
+
+The picker hosts come from the `/hosts` outcome
+(`cs_launch_modal_hosts_from_reply_v1`): always `local`, plus the workers of a
+`hosts-listed` reply (the raw `orchestrator:hosts` outcome). Every remote entry
+carries `unsupported_reason` "remote off", so it cannot be selected until
+remote placement is wired.
+`[+ Add SSH host]` does nothing yet (P1c, `host_setup.spl`). No layout emits
+an `OpenNewSession` / `OpenHostPicker` control, so the matching mouse arms in
+`cs_run_live` are unreachable (TODO there: bind or delete; re-checked 2026-12-16 at
+`src/app/llm_caret/cs_main.spl:1735`).
+
+Trap: `launcher_overlay_rows_v1` counts every non-control code point as a
+cell, so the rest of an ANSI SGR sequence would shift the row. While a modal
+is open, cs paints it over `cs_frame_rows(..., styled_out = false)`. Closing
+the modal brings the styled frame back. Pinned by `cs_launch_modal_spec`
+(unit) and `cs_launch_dialogs_pty_spec` (real pty: open, Esc restores the covered rows, Tab/Right/Enter logs
+`launch codex as a2`, Ctrl+G m then Ctrl+G c from the terminal surface, with a
+stub `codex` on PATH). The seed does not dispatch `simple cs`; run
+`simple run src/app/llm_caret/cs_main.spl` as `bin/cs` does.
+
+## Orchestrator container plans (verified live 2026-12-16)
+
+`/orchestrator launch-plan <plan.sdn>` with `environmentKind: "container"`
+runs through the server's own worker (`_orch_caret_execute_worker_plan_v1`),
+which issues cs `/launch <provider> --container <imageRef>` (+
+`--container-network none` for `role: "reviewer"`). The container is named
+`cs-<session>-orch-<hash>-<agent>` and `/orchestrator stop` removes it.
+Plan fields: `imageDigest` is bare lowercase sha256 hex (the podman image
+id, no `sha256:`), `imageArch` must equal the worker's `sosix_fs_host_arch()` (caret_session_service_v1.spl) (`aarch64`, not
+podman's `arm64`). No mount field is needed for a stub: `cs_container_argv`
+bind-mounts the provider binary resolved on PATH read-only at its host path,
+so a stub `claude` runs inside stock alpine. Pinned by the second case of
+`test/03_system/app/llm_caret/cs_orchestrator_live_spec.spl`
+(SIMPLE_PODMAN_SMOKE=1). Landed #17816; pass result is as recorded by that lane, not re-run
+in the 2026-12-16 doc lane. Live probe: `_orch_caret_live_probe_worker_v1`
+(`caret_session_service_v1.spl:294`), worker-plan executor `:310`. Kimi trust and
+the clean 3-CLI run: #17781, #17818; PTY driver for specs: `src/lib/nogc_sync_mut/ui_test/tui_pty_driver.spl` (#17773).
+
+## Second worker process, loopback only, live (2026-12-16) — NOT remote-host evidence
+
+Evidence class: two processes, one host, loopback, shared bearer token,
+plaintext. No second machine, network, filesystem or arch is involved.
+`cs_orchestrator_second_worker_live_spec` (slow_it) starts a second
+`caret-serve --worker-id sim-a --disable-direct-local` (own runtime dir and
+smux session), drives `cs`: `/orchestrator start` -> `register-worker sim-a
+<addr> <token from its server.sdn>` -> `probe-host sim-a --live` -> `status`
+(`workerCount:2`) -> 65 s wait -> `launch-plan` with `workerId: sim-a` ->
+`stop`. It asserts the receipt carries sim-a's `smuxSession`, the stub
+`claude` is a direct child of the worker pid (cs and the worker get distinct
+stubs; cs's must not run), the controller is gone after `stop`, and SIGTERM to
+the worker reaps the worker and its agent.
+
+Liveness: workers push no heartbeat; the controller's `probe-self` pull is
+the only signal (`_orch_caret_live_probe_worker_v1` ->
+`caret_registry_record_live_probe_v1`). Before, `probe-host --live` set only
+the heartbeat (lease never renewed: unplaceable 300 s after registration) and
+a second worker went `worker-stale` 60 s after its last probe (seen live).
+Now an ok probe renews heartbeat + lease, a failed or not-ok probe clears the
+heartbeat (fail closed), and `launch-plan` naming a stale or lease-expired
+non-self worker probes it before placement. `auto_place` does not probe.
+
+Ownership: `/orchestrator stop` stops only the controller. A registered worker
+and its agents keep running until whoever started the worker stops it.
+Traps: give the worker's pty a file for output (`sh -c 'exec ... > log'`) —
+nothing drains the pane while a spec sleeps and its startup warnings fill the
+pty and block it. Open gaps (not designed here): no controller identity check
+on the worker (any caller presenting the worker's own id + token is accepted),
+token in plaintext on the wire, no enrollment (todo 457). `register-worker`
+refuses any address but `127.0.0.1:<port>` (`worker-addr-not-loopback`,
+`caret_worker_listen_addr_check_v1`, `src/app/orchestrator/caret_worker_dispatch_v1.spl:450-455`): the controller would otherwise send the
+worker token in plaintext off-host. The picker keeps `remote off`.
+Filed 2026-12-16: `caret_worker_no_controller_identity_plaintext_token_2026-12-16`
+(P2), `caret_launch_plan_live_probe_no_deadline_2026-12-16` (P3: the synchronous
+pre-placement probe can block the serve loop past the cs client's 10 s read),
+`caret_auto_place_skips_stale_second_worker_2026-12-16` (P3),
+`caret_orchestrator_stop_no_drain_opt_in_2026-12-16` (feature; Ruling R-a: stop
+correctly leaves workers it did not start).
+
+## cs command sweep (verified 2026-12-16; line loop/stdin and control port only; keybindings and mouse not exercised, no pty)
+
+Run on `bin/local/simple.prev-20261216` (the then-current seed had the http_server
+spawn-handle-0 regression fixed by #17842), stub `claude`/`codex` on PATH. Line loop (`printf ... | <seed> run
+src/app/llm_caret/cs_main.spl <session>`) is the cheap way to drive commands:
+/pin /unpin /max /min /restore /split /send /tell /all /broadcast /monitor
+(--sdn/--json) /inspect /key-to /crashed /containers /reap /relaunch /cleanup-old
+/sub list /capabilities /close and unknown-command all answer as documented. Headless `--control-port N` plus `--ctl N <cmd>`,
+`--monitor N [--human|--sdn|--json] [tgt]`, `--screen N [tgt]` all work and
+`--ctl N /quit` ends the server. (/browser, /caret continue, /a2ui, /split also answered in a manual run, not in the spec.) Repeatable spec:
+`test/03_system/app/llm_caret/cs_command_sweep_system_spec.spl`.
+Trap: client output is buried under visibility/parser warnings; read the tail.
+The unreachable OpenNewSession/OpenHostPicker mouse arms in cs_main were deleted
+(bug cs_mouse_open_new_session_variants_no_producer_2026-12-16; no cs layout emits those controls; openers are Ctrl+G c / Ctrl+G a / /new-session).
+
+## tmux live check (2026-12-16, private tmux server `-L cst1`)
+
+Exercised for real in tmux with `send-keys`: scv draft gateway process (health 200 with
+bearer token, SIGTERM by pid, clean stop); `cs` TUI with stub claude/codex on PATH:
+Ctrl+G p/n roster nav, Ctrl+G c dialog open and Esc close, Ctrl+G a host picker open
+(local host listed) and Esc, `/pin 1`, `/max`, `/restore`, `/orchestrator start`,
+`/hosts`, `/orchestrator launch-plan` (native stub, after the 60 s stale window),
+`/orchestrator stop`, `/launch claude --container alpine` (podman container created),
+SGR mouse click in the agent pane (header became `focus: terminal id5`), then
+`/kill`, `/quit` (no cs, gateway, orchestrator or container left behind).
+NOT exercised: remote hosts, real claude/codex CLIs, mouse wheel/double-click maximize,
+and a click on a roster row (no effect: `doc/08_tracking/bug/cs_roster_row_click_does_not_select_agent_2026-12-16.md`).
+Repeatable pty coverage: `test/03_system/app/llm_caret/cs_keybindings_pty_spec.spl`
+(nav, dialog, /pin, /max, /restore) using `tui_chord`, `tui_wait_gone`, `tui_screen_has`; it does not click. Mouse was exercised only in the manual tmux run (`tui_click` has a unit test only).
