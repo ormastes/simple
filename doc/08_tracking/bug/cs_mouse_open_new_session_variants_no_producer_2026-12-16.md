@@ -2,7 +2,7 @@
 
 - **Id:** cs_mouse_open_new_session_variants_no_producer_2026-12-16
 - **Severity:** P3
-- **Status:** open
+- **Status:** SUPERSEDED (migrated to https://github.com/ormastes/simple-caret-suite/blob/5d8008526f9295ef502b924a0acc080f8f97f1d8/doc/08_tracking/bug/db/cs_mouse_open_new_session_variants_no_producer_2026-12-16.sdn)
 - **Found by:** lane R3 (cs command sweep), 2026-12-16
 
 ## Symptom
