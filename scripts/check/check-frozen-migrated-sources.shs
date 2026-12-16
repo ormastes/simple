@@ -1,0 +1,360 @@
+#!/bin/sh
+# Fail-closed guard refusing unauthorized edits, additions, or deletions inside
+# frozen migrated legacy source directories listed in
+# config/check/frozen_migrated_sources.sdn.
+#
+# Usage:
+#   sh scripts/check/check-frozen-migrated-sources.shs --range <BASE..HEAD> [--root <DIR>] [--manifest <FILE>]
+#   sh scripts/check/check-frozen-migrated-sources.shs --changed <BASE..HEAD> [--root <DIR>] [--manifest <FILE>]
+#   sh scripts/check/check-frozen-migrated-sources.shs --staged [--root <DIR>] [--manifest <FILE>]
+#   sh scripts/check/check-frozen-migrated-sources.shs --working [--root <DIR>] [--manifest <FILE>]
+#   sh scripts/check/check-frozen-migrated-sources.shs --selftest
+#
+# Exit codes:
+#   0 = PASS (no unauthorized changes in frozen migrated sources)
+#   1 = FAIL (unauthorized change detected under a frozen legacy prefix)
+#   2 = ERROR (invalid args, non-git root, invalid range, or missing/malformed manifest)
+set -eu
+
+MODE=""
+RANGE=""
+ROOT=""
+MANIFEST=""
+SELFTEST=0
+
+usage() {
+    cat <<'EOF'
+Usage: sh scripts/check/check-frozen-migrated-sources.shs [OPTIONS]
+  --range <BASE..HEAD>    Check committed diff range
+  --changed <BASE..HEAD>  Alias for --range
+  --staged                Check staged index changes
+  --working               Check working tree changes (staged + unstaged + untracked)
+  --root <DIR>            Repository root (default: git rev-parse --show-toplevel)
+  --manifest <FILE>       Manifest path (default: <root>/config/check/frozen_migrated_sources.sdn)
+  --selftest              Run 7 isolated repository contract tests
+EOF
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --range|--changed)
+            [ $# -ge 2 ] || { echo "ERROR — missing value for $1" >&2; exit 2; }
+            MODE="range"
+            RANGE="$2"
+            shift 2
+            ;;
+        --staged)
+            MODE="staged"
+            shift
+            ;;
+        --working)
+            MODE="working"
+            shift
+            ;;
+        --root)
+            [ $# -ge 2 ] || { echo "ERROR — missing value for --root" >&2; exit 2; }
+            ROOT="$2"
+            shift 2
+            ;;
+        --manifest)
+            [ $# -ge 2 ] || { echo "ERROR — missing value for --manifest" >&2; exit 2; }
+            MANIFEST="$2"
+            shift 2
+            ;;
+        --selftest)
+            SELFTEST=1
+            shift
+            ;;
+        --help|-h)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "ERROR — unknown argument: $1" >&2
+            exit 2
+            ;;
+    esac
+done
+
+word_in_list() {
+    _needle=$1
+    _hay=$2
+    for _w in $_hay; do
+        if [ "$_w" = "$_needle" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+parse_manifest() {
+    _mf=$1
+    _out=$2
+    [ -f "$_mf" ] || { echo "ERROR — missing manifest: $_mf" >&2; return 2; }
+    awk -F, -v out="$_out" '
+        function trim(v) { gsub(/^[[:space:]]+|[[:space:]]+$/, "", v); return v }
+        function unquote(v) {
+            v = trim(v)
+            if (length(v) >= 2 && substr(v, 1, 1) == "\"" && substr(v, length(v), 1) == "\"") {
+                v = substr(v, 2, length(v) - 2)
+            }
+            return trim(v)
+        }
+        /^[[:space:]]*$/ || /^[[:space:]]*#/ { next }
+        /^frozen_migrated_sources[[:space:]]*\|/ { seen_hdr = 1; next }
+        {
+            if (NF < 6) { bad = 1; exit }
+            id = trim($1)
+            prefix = trim($2)
+            mode = trim($3)
+            dest = trim($4)
+            allow = unquote($5)
+            handoff = trim($6)
+            sub(/\/+$/, "", prefix)
+            if (id == "" || prefix == "" || (mode != "phase1_frozen" && mode != "phase2_redirect") || dest == "") {
+                bad = 1; exit
+            }
+            rows++
+            printf "%s\t%s\t%s\t%s\t%s\t%s\n", id, prefix, mode, dest, allow, handoff > out
+        }
+        END {
+            if (bad || !seen_hdr || rows == 0) exit 2
+        }
+    ' "$_mf" || return 2
+    return 0
+}
+
+range_has_trailer() {
+    _repo=$1
+    _rng=$2
+    _pref=$3
+    _fid=$4
+    _commits=$(git -C "$_repo" rev-list --no-merges "$_rng" -- "$_pref" 2>/dev/null) || return 1
+    if [ -z "$_commits" ]; then
+        _commits=$(git -C "$_repo" rev-list "$_rng" -- "$_pref" 2>/dev/null) || return 1
+    fi
+    [ -n "$_commits" ] || return 1
+    for _c in $_commits; do
+        _msg=$(git -C "$_repo" log -1 --format=%B "$_c" 2>/dev/null) || return 1
+        if ! printf '%s\n' "$_msg" | grep -Eq "^Allow-Frozen-Legacy-Update:[[:space:]]*${_fid}[[:space:]]*$"; then
+            return 1
+        fi
+    done
+    return 0
+}
+
+run_check() {
+    _repo=$1
+    _mode=$2
+    _rng=$3
+    _mf=$4
+
+    [ -n "$_repo" ] || {
+        _repo=$(git rev-parse --show-toplevel 2>/dev/null) || {
+            echo "ERROR — nothing was checked (not inside a git repository)" >&2
+            return 2
+        }
+    }
+    git -C "$_repo" rev-parse --is-inside-work-tree >/dev/null 2>&1 || {
+        echo "ERROR — nothing was checked ($_repo is not a git worktree)" >&2
+        return 2
+    }
+    [ -n "$_mf" ] || _mf="$_repo/config/check/frozen_migrated_sources.sdn"
+
+    _tmp=$(mktemp -d) || return 2
+    _parsed="$_tmp/manifest.tsv"
+    _changes="$_tmp/changes.tsv"
+    _tab=$(printf '\t')
+
+    if ! parse_manifest "$_mf" "$_parsed"; then
+        rm -rf "$_tmp"
+        echo "ERROR — nothing was checked (invalid or missing manifest $_mf)" >&2
+        return 2
+    fi
+
+    case "$_mode" in
+        range)
+            case "$_rng" in
+                *..*) : ;;
+                *) rm -rf "$_tmp"; echo "ERROR — invalid range '$_rng' (expected BASE..HEAD)" >&2; return 2 ;;
+            esac
+            _base=${_rng%%..*}
+            _head=${_rng#*..}
+            case "$_rng" in *...*) _base=${_rng%%...*}; _head=${_rng#*...};; esac
+            git -C "$_repo" rev-parse --verify "${_base}^{commit}" >/dev/null 2>&1 || {
+                rm -rf "$_tmp"; echo "ERROR — unresolvable range base '$_base'" >&2; return 2
+            }
+            git -C "$_repo" rev-parse --verify "${_head}^{commit}" >/dev/null 2>&1 || {
+                rm -rf "$_tmp"; echo "ERROR — unresolvable range head '$_head'" >&2; return 2
+            }
+            if ! git -C "$_repo" diff --name-status --no-renames "$_rng" > "$_changes" 2>/dev/null; then
+                rm -rf "$_tmp"; echo "ERROR — git diff failed for range '$_rng'" >&2; return 2
+            fi
+            ;;
+        staged)
+            if ! git -C "$_repo" diff --cached --name-status --no-renames > "$_changes" 2>/dev/null; then
+                rm -rf "$_tmp"; echo "ERROR — git diff --cached failed" >&2; return 2
+            fi
+            ;;
+        working)
+            {
+                git -C "$_repo" diff --cached --name-status --no-renames 2>/dev/null || true
+                git -C "$_repo" diff --name-status --no-renames 2>/dev/null || true
+                git -C "$_repo" ls-files --others --exclude-standard 2>/dev/null | awk '{printf "A\t%s\n", $0}'
+            } > "$_changes"
+            ;;
+        *)
+            rm -rf "$_tmp"
+            echo "ERROR — specify one of --range, --staged, --working, or --selftest" >&2
+            return 2
+            ;;
+    esac
+
+    _checked_paths=0
+    _violations=0
+    _notes=0
+
+    while IFS="$_tab" read -r _st _path; do
+        [ -n "${_path:-}" ] || continue
+        _checked_paths=$(( _checked_paths + 1 ))
+        _st_code=${_st%%[0-9]*}
+        while IFS="$_tab" read -r _id _prefix _fmode _dest _allow _handoff; do
+            case "$_path" in
+                "$_prefix"/*) : ;;
+                *) continue ;;
+            esac
+            _rel=${_path#"$_prefix"/}
+            _allowed=0
+            if [ "$_fmode" = "phase1_frozen" ]; then
+                if { [ "$_st_code" = "A" ] || [ "$_st_code" = "M" ]; } && word_in_list "$_rel" "$_allow"; then
+                    _allowed=1
+                fi
+            elif [ "$_fmode" = "phase2_redirect" ]; then
+                if { [ "$_st_code" = "A" ] || [ "$_st_code" = "M" ]; } && { [ "$_rel" = "README.md" ] || word_in_list "$_rel" "$_allow"; }; then
+                    _allowed=1
+                fi
+            fi
+
+            if [ "$_allowed" -eq 0 ] && [ "$_mode" = "range" ]; then
+                if range_has_trailer "$_repo" "$_rng" "$_prefix" "$_id"; then
+                    echo "NOTE — authorized frozen-legacy update ($_id) for $_path via Allow-Frozen-Legacy-Update trailer" >&2
+                    _allowed=1
+                    _notes=$(( _notes + 1 ))
+                fi
+            fi
+
+            if [ "$_allowed" -eq 0 ]; then
+                echo "FAIL — unauthorized $_st_code on frozen migrated legacy path '$_path' (id=$_id, mode=$_fmode, dest=$_dest, handoff=$_handoff). Send changes to $_dest or include trailer 'Allow-Frozen-Legacy-Update: $_id' on approved backports/Phase-2 cutovers." >&2
+                _violations=$(( _violations + 1 ))
+            fi
+        done < "$_parsed"
+    done < "$_changes"
+
+    _row_cnt=$(wc -l < "$_parsed" | tr -d ' ')
+    rm -rf "$_tmp"
+
+    if [ "$_violations" -gt 0 ]; then
+        echo "FAIL — $_violations unauthorized change(s) in frozen migrated sources ($_row_cnt frozen prefix(es), $_checked_paths changed path(s))"
+        return 1
+    fi
+    echo "PASS — $_row_cnt frozen prefix(es), $_checked_paths changed path(s) checked, $_notes trailer-authorized, 0 violations"
+    return 0
+}
+
+run_selftest() {
+    _st_dir=$(mktemp -d) || { echo "ERROR — mktemp failed" >&2; return 2; }
+    _r="$_st_dir/repo"
+    mkdir -p "$_r/config/check" "$_r/legacy/app"
+    git -C "$_r" init -q
+    git -C "$_r" config user.email "selftest@example.invalid"
+    git -C "$_r" config user.name "selftest"
+
+    cat > "$_r/config/check/frozen_migrated_sources.sdn" <<'EOF'
+frozen_migrated_sources |id, prefix, mode, destination_repo, allow_files, handoff_ref|
+    demo-app, legacy/app, phase1_frozen, https://github.com/ormastes/demo-app, "README.md PROJECT.md", doc/handoff.sdn
+EOF
+    printf 'hello\n' > "$_r/legacy/app/README.md"
+    printf 'fn main(): 0\n' > "$_r/legacy/app/main.spl"
+    git -C "$_r" add .
+    git -C "$_r" commit -q -m "base"
+    _base=$(git -C "$_r" rev-parse HEAD)
+
+    # Case 1: allowlisted README.md edit in phase1_frozen -> PASS (0)
+    printf 'moved\n' >> "$_r/legacy/app/README.md"
+    git -C "$_r" commit -q -am "freeze notice"
+    _c1=$(git -C "$_r" rev-parse HEAD)
+    run_check "$_r" range "$_base..$_c1" "$_r/config/check/frozen_migrated_sources.sdn" >/dev/null 2>&1 || { rm -rf "$_st_dir"; echo "FAIL — selftest case 1 (allowlisted README edit)" >&2; return 1; }
+
+    # Case 2: unauthorized .spl edit in phase1_frozen -> FAIL (1)
+    printf 'fn extra(): 1\n' >> "$_r/legacy/app/main.spl"
+    git -C "$_r" commit -q -am "unauthorized source edit"
+    _c2=$(git -C "$_r" rev-parse HEAD)
+    set +e
+    run_check "$_r" range "$_c1..$_c2" "$_r/config/check/frozen_migrated_sources.sdn" >/dev/null 2>&1
+    _rc2=$?
+    set -e
+    [ "$_rc2" -eq 1 ] || { rm -rf "$_st_dir"; echo "FAIL — selftest case 2 expected exit 1, got $_rc2" >&2; return 1; }
+
+    # Case 3: unauthorized new file addition -> FAIL (1)
+    printf 'new\n' > "$_r/legacy/app/extra.spl"
+    git -C "$_r" add legacy/app/extra.spl
+    git -C "$_r" commit -q -m "unauthorized add"
+    _c3=$(git -C "$_r" rev-parse HEAD)
+    set +e
+    run_check "$_r" range "$_c2..$_c3" "$_r/config/check/frozen_migrated_sources.sdn" >/dev/null 2>&1
+    _rc3=$?
+    set -e
+    [ "$_rc3" -eq 1 ] || { rm -rf "$_st_dir"; echo "FAIL — selftest case 3 expected exit 1, got $_rc3" >&2; return 1; }
+
+    # Case 4: unauthorized deletion -> FAIL (1)
+    git -C "$_r" rm -q legacy/app/extra.spl
+    git -C "$_r" commit -q -m "unauthorized delete"
+    _c4=$(git -C "$_r" rev-parse HEAD)
+    set +e
+    run_check "$_r" range "$_c3..$_c4" "$_r/config/check/frozen_migrated_sources.sdn" >/dev/null 2>&1
+    _rc4=$?
+    set -e
+    [ "$_rc4" -eq 1 ] || { rm -rf "$_st_dir"; echo "FAIL — selftest case 4 expected exit 1, got $_rc4" >&2; return 1; }
+
+    # Case 5: trailer-authorized edit -> PASS (0)
+    printf 'fn backport(): 2\n' >> "$_r/legacy/app/main.spl"
+    git -C "$_r" commit -q -am "backport fix" -m "Allow-Frozen-Legacy-Update: demo-app"
+    _c5=$(git -C "$_r" rev-parse HEAD)
+    run_check "$_r" range "$_c4..$_c5" "$_r/config/check/frozen_migrated_sources.sdn" >/dev/null 2>&1 || { rm -rf "$_st_dir"; echo "FAIL — selftest case 5 (trailer-authorized)" >&2; return 1; }
+
+    # Case 6: phase2_redirect refuses non-README edit -> FAIL (1)
+    cat > "$_r/config/check/frozen_migrated_sources.sdn" <<'EOF'
+frozen_migrated_sources |id, prefix, mode, destination_repo, allow_files, handoff_ref|
+    demo-app, legacy/app, phase2_redirect, https://github.com/ormastes/demo-app, "README.md", doc/handoff.sdn
+EOF
+    printf 'stale\n' > "$_r/legacy/app/PROJECT.md"
+    git -C "$_r" add config/check/frozen_migrated_sources.sdn legacy/app/PROJECT.md
+    git -C "$_r" commit -q -m "phase2 non-readme"
+    _c6=$(git -C "$_r" rev-parse HEAD)
+    set +e
+    run_check "$_r" range "$_c5..$_c6" "$_r/config/check/frozen_migrated_sources.sdn" >/dev/null 2>&1
+    _rc6=$?
+    set -e
+    [ "$_rc6" -eq 1 ] || { rm -rf "$_st_dir"; echo "FAIL — selftest case 6 expected exit 1, got $_rc6" >&2; return 1; }
+
+    # Case 7: missing manifest / invalid range -> ERROR (2)
+    set +e
+    run_check "$_r" range "deadbeef..$_c6" "$_r/config/check/frozen_migrated_sources.sdn" >/dev/null 2>&1
+    _rc7a=$?
+    run_check "$_r" range "$_c5..$_c6" "$_r/config/check/nonexistent.sdn" >/dev/null 2>&1
+    _rc7b=$?
+    set -e
+    [ "$_rc7a" -eq 2 ] && [ "$_rc7b" -eq 2 ] || { rm -rf "$_st_dir"; echo "FAIL — selftest case 7 expected exit 2, got $_rc7a/$_rc7b" >&2; return 1; }
+
+    rm -rf "$_st_dir"
+    echo "PASS — check-frozen-migrated-sources selftest (7/7 cases passed)"
+    return 0
+}
+
+if [ "$SELFTEST" -eq 1 ]; then
+    run_selftest
+    exit $?
+fi
+
+run_check "$ROOT" "$MODE" "$RANGE" "$MANIFEST"
+exit $?
