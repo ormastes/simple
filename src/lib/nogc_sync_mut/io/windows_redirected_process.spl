@@ -32,18 +32,37 @@ struct WindowsRedirectedImage:
 
 var _windows_redirected_states: [WindowsRedirectedState] = []
 var _windows_redirected_images: [WindowsRedirectedImage] = []
-var _windows_redirected_cleanup_blocked = false
+# Scopes whose cleanup failed are retried at the next admission (a just-exited
+# child may still hold a handle for a moment); only an explicit quarantine is
+# permanent.
+var _windows_redirected_blocked_scopes: [text] = []
+var _windows_redirected_quarantined = false
 
 fn _windows_redirected_cleanup(output: text) -> bool:
     # Only the exact generated sibling of this absolute capture path is owned.
     # The runtime removes nested reparse entries themselves without traversal.
     val scope = output + ".scope"
     if not dir_is_real_no_follow(scope):
-        _windows_redirected_cleanup_blocked = true
+        _windows_redirected_blocked_scopes = windows_redirected_blocked_add(_windows_redirected_blocked_scopes, output)
         return false
     val removed = dir_remove_all(scope)
-    if not removed: _windows_redirected_cleanup_blocked = true
+    if not removed:
+        _windows_redirected_blocked_scopes = windows_redirected_blocked_add(_windows_redirected_blocked_scopes, output)
     removed
+
+# Re-proves every previously failed scope. A scope that is gone, or that can now
+# be removed, stops blocking; one that is still unprovable keeps blocking.
+fn _windows_redirected_retry_blocked() -> bool:
+    var still: [text] = []
+    for output in _windows_redirected_blocked_scopes:
+        val scope = output + ".scope"
+        # Limit: is_dir follows links, so a removed reparse point or dangling
+        # junction reads as gone; std has no no-follow existence check yet.
+        if not is_dir(scope): continue
+        if dir_is_real_no_follow(scope) and dir_remove_all(scope): continue
+        still = still.push(output)
+    _windows_redirected_blocked_scopes = still
+    still.len() == 0
 
 fn _windows_redirected_scope_held(output: text) -> bool:
     for state in _windows_redirected_states:
@@ -80,7 +99,8 @@ fn windows_redirected_spawn_checked_with_memory(cmd: text, args: [text], stdout_
         stderr_path: text, timeout_ms: i64, capture_limit: i64, memory_limit_bytes: i64) -> Result<i64, text>:
     if capture_limit <= 0: return Err("Windows capture limit must be positive")
     if _windows_redirected_states.len() >= 100000: return Err("Windows redirected lease slots exhausted")
-    if _windows_redirected_cleanup_blocked: return Err("Windows redirected cleanup remains unproven")
+    if _windows_redirected_quarantined: return Err("Windows redirected owner quarantined")
+    if not _windows_redirected_retry_blocked(): return Err("Windows redirected cleanup remains unproven")
     val snapshot = env_vars()
     if snapshot == nil: return Err("Windows environment snapshot unavailable")
     val program = host_path_native(path_absolute(cmd))
@@ -239,7 +259,7 @@ fn windows_redirected_wait(token: i64, timeout_ms: i64) -> i64:
                             if not _windows_redirected_cleanup(state.stdout_path):
                                 cleanup_ok = false
                                 state.failed = true
-                                state.failure_reason = "private child scope cleanup failed; further admission blocked"
+                                state.failure_reason = "private child scope cleanup failed; admission blocked until scope is reclaimed"
                             if collected.timed_out: state.failure_reason = "owned child deadline exceeded"
                             elif collected.cancelled and state.failure_reason == "": state.failure_reason = "owned child cancelled"
                             state.closed = true
@@ -279,7 +299,7 @@ fn windows_redirected_admission_count() -> i64:
     _windows_redirected_states.len()
 
 fn windows_redirected_quarantine():
-    _windows_redirected_cleanup_blocked = true
+    _windows_redirected_quarantined = true
 
 fn windows_redirected_kill(token: i64) -> bool:
     val slot = windows_redirected_token_slot(token, _windows_redirected_states.len())
@@ -314,6 +334,11 @@ fn windows_redirected_quarantine():
 fn windows_redirected_kill(token: i64) -> bool:
     false
 @end
+
+# Dedupe-append of a scope output path to the failed-cleanup list.
+fn windows_redirected_blocked_add(blocked: [text], output: text) -> [text]:
+    if blocked.contains(output): return blocked
+    blocked.push(output)
 
 val WINDOWS_REDIRECTED_CEILING_PREFIX = "output exceeded capture disk ceiling"
 val WINDOWS_REDIRECTED_WAIT_LOST = -1
@@ -358,6 +383,7 @@ export windows_redirected_failure_reason, windows_redirected_disk_ceiling
 export windows_redirected_admission_count
 export windows_redirected_completion
 export windows_redirected_quarantine
+export windows_redirected_blocked_add
 export windows_redirected_spawn_with_memory
 export windows_redirected_spawn_checked_with_memory
 
