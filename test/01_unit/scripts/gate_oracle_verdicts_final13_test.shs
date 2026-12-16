@@ -1,0 +1,658 @@
+#!/bin/sh
+# Hermetic unit suite for Wave 9 Lane Z1 (final 13 must_check_gates.sdn
+# em-dash verdict hardening). Exercises PASS (rc=0), deliberate FAIL (rc=1),
+# and ERROR (rc=2) paths across all 13 hardened scripts using isolated temp
+# fixtures and safe trap cleanup.
+set -u
+
+REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/gate-oracle-final13.XXXXXX" 2>/dev/null) || {
+    echo "ERROR — mktemp failed" >&2
+    exit 2
+}
+trap 'rm -rf -- "$WORK"' EXIT HUP INT TERM
+
+PASSED=0
+FAILED=0
+
+assert_case() {
+    label=$1
+    want_rc=$2
+    want_pat=$3
+    shift 3
+
+    out="$WORK/case_${PASSED}_${FAILED}.out"
+    got_rc=0
+    "$@" >"$out" 2>&1 || got_rc=$?
+    if [ "$got_rc" -ne "$want_rc" ]; then
+        echo "CASE FAIL [$label]: expected rc=$want_rc, got rc=$got_rc" >&2
+        cat "$out" >&2
+        FAILED=$((FAILED + 1))
+        return 1
+    fi
+    last_line=$(tail -n 1 "$out" 2>/dev/null || printf '')
+    case "$last_line" in
+        *"$want_pat"*)
+            PASSED=$((PASSED + 1))
+            return 0
+            ;;
+        *)
+            echo "CASE FAIL [$label]: last line '$last_line' missing '$want_pat'" >&2
+            cat "$out" >&2
+            FAILED=$((FAILED + 1))
+            return 1
+            ;;
+    esac
+}
+
+mkdir -p "$WORK/empty" "$WORK/bin" "$WORK/grep_errbin"
+cat >"$WORK/bin/timeout" <<'SH'
+#!/bin/sh
+shift
+exec "$@"
+SH
+cat >"$WORK/grep_errbin/grep" <<'SH'
+#!/bin/sh
+exit 2
+SH
+chmod +x "$WORK/bin/timeout" "$WORK/grep_errbin/grep"
+
+# ---------------------------------------------------------------------------
+# 1. bootstrap-stage3-seed-target-pruning-self-test.shs
+# ---------------------------------------------------------------------------
+S1="$REPO_ROOT/scripts/check/bootstrap-stage3-seed-target-pruning-self-test.shs"
+mkdir -p "$WORK/s1/bad/scripts/lib" "$WORK/s1/bad/scripts/check/lib/bootstrap-stage3"
+cp "$REPO_ROOT/scripts/lib/host.shs" "$WORK/s1/bad/scripts/lib/"
+cp "$REPO_ROOT/scripts/check/lib/bootstrap-stage3/authority.shs" "$WORK/s1/bad/scripts/check/lib/bootstrap-stage3/"
+cat >>"$WORK/s1/bad/scripts/check/lib/bootstrap-stage3/authority.shs" <<'SH'
+bootstrap_stage3_seed_inputs_fingerprint() {
+    printf 'constant-broken-digest\n'
+}
+SH
+
+assert_case "s1-pass" 0 "PASS — " sh "$S1"
+assert_case "s1-fail" 1 "FAIL — " sh "$S1" --root "$WORK/s1/bad"
+assert_case "s1-error-missing-root" 2 "ERROR — nothing was checked" sh "$S1" --root "$WORK/empty"
+assert_case "s1-error-bad-arg" 2 "ERROR — nothing was checked" sh "$S1" --unknown-flag
+
+# ---------------------------------------------------------------------------
+# 2. bug-claim.shs
+# ---------------------------------------------------------------------------
+S2="$REPO_ROOT/scripts/check/bug-claim.shs"
+mkdir -p "$WORK/s2/good" "$WORK/s2/empty"
+cat >"$WORK/s2/good/bug_db.sdn" <<'SDN'
+bugs |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|
+    BUG-OPEN-1, P2, open, "open bug", f.spl, 1, x, 2026-10-01, 2026-10-01, true
+    BUG-BAD-2, P1, in_progress, "unowned in_progress", f.spl, 2, x, 2026-10-01, 2026-10-01, true
+
+bug_fix_claims |bug_id, state, session_id, claimed_at, heartbeat_at, prev_status, note|
+SDN
+cat >"$WORK/s2/empty/bug_db.sdn" <<'SDN'
+bugs |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|
+
+bug_fix_claims |bug_id, state, session_id, claimed_at, heartbeat_at, prev_status, note|
+SDN
+
+assert_case "s2-pass-reap-report" 0 "PASS — 2 bug row(s) checked" \
+    env BUG_CLAIM_DB="$WORK/s2/good/bug_db.sdn" SDN_SEAL_ALGO=crc32 sh "$S2" reap --report
+assert_case "s2-pass-check-open" 0 "PASS — CHECK PASS:" \
+    env BUG_CLAIM_DB="$WORK/s2/good/bug_db.sdn" SDN_SEAL_ALGO=crc32 sh "$S2" check BUG-OPEN-1
+assert_case "s2-fail-check-unowned" 1 "FAIL — CHECK FAIL:" \
+    env BUG_CLAIM_DB="$WORK/s2/good/bug_db.sdn" SDN_SEAL_ALGO=crc32 sh "$S2" check BUG-BAD-2
+assert_case "s2-error-empty-db" 2 "ERROR — nothing was checked" \
+    env BUG_CLAIM_DB="$WORK/s2/empty/bug_db.sdn" sh "$S2" reap --report
+assert_case "s2-error-missing-db" 2 "ERROR — nothing was checked" \
+    env BUG_CLAIM_DB="$WORK/s2/missing.sdn" sh "$S2" reap --report
+assert_case "s2-error-bad-cmd" 2 "ERROR — nothing was checked" \
+    env BUG_CLAIM_DB="$WORK/s2/good/bug_db.sdn" sh "$S2" invalid-subcommand
+
+# ---------------------------------------------------------------------------
+# 3. check-freebsd-phase2-test-runner-contract.shs
+# ---------------------------------------------------------------------------
+S3="$REPO_ROOT/scripts/check/check-freebsd-phase2-test-runner-contract.shs"
+mkdir -p "$WORK/s3/pass/scripts/check" "$WORK/s3/fail/scripts/check" "$WORK/s3/silent/scripts/check"
+cat >"$WORK/s3/pass/scripts/check/check-phase2-test-runner-contract.shs" <<'SH'
+#!/bin/sh
+[ "${1:-}" = "--target" ] && [ "${2:-}" = "freebsd" ] || exit 2
+echo "PASS — 23 check(s) run, 0 failed"
+exit 0
+SH
+cat >"$WORK/s3/fail/scripts/check/check-phase2-test-runner-contract.shs" <<'SH'
+#!/bin/sh
+echo "FAIL — 23 check(s) run, 1 failed"
+exit 1
+SH
+cat >"$WORK/s3/silent/scripts/check/check-phase2-test-runner-contract.shs" <<'SH'
+#!/bin/sh
+exit 0
+SH
+
+assert_case "s3-pass" 0 "PASS — 23 check(s) run, 0 failed" sh "$S3" --root "$WORK/s3/pass"
+assert_case "s3-fail" 1 "FAIL — 23 check(s) run, 1 failed" sh "$S3" --root "$WORK/s3/fail"
+assert_case "s3-error-silent-delegate" 2 "ERROR — nothing was checked" sh "$S3" --root "$WORK/s3/silent"
+assert_case "s3-error-missing-delegate" 2 "ERROR — nothing was checked" sh "$S3" --root "$WORK/empty"
+
+# ---------------------------------------------------------------------------
+# 4. check-jit-runtime-symbol-manifest.shs
+# ---------------------------------------------------------------------------
+S4="$REPO_ROOT/scripts/check/check-jit-runtime-symbol-manifest.shs"
+for sub in good bad; do
+    mkdir -p "$WORK/s4/$sub/src/compiler_rust/common/src" \
+             "$WORK/s4/$sub/src/compiler_rust/compiler/src/codegen" \
+             "$WORK/s4/$sub/src/compiler_rust/runtime/src"
+    cat >"$WORK/s4/$sub/src/compiler_rust/common/src/runtime_symbols.rs" <<'RS'
+pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
+    "rt_covered",
+];
+RS
+    cat >"$WORK/s4/$sub/src/compiler_rust/runtime/src/lib.rs" <<'RS'
+#[no_mangle]
+pub extern "C" fn rt_covered() {}
+#[no_mangle]
+pub extern "C" fn rt_missing() {}
+RS
+done
+printf 'const E: &str = "rt_covered";\n' >"$WORK/s4/good/src/compiler_rust/compiler/src/codegen/e.rs"
+printf 'const E: &[&str] = &["rt_covered", "rt_missing"];\n' >"$WORK/s4/bad/src/compiler_rust/compiler/src/codegen/e.rs"
+
+assert_case "s4-pass" 0 "PASS — " sh "$S4" "$WORK/s4/good"
+assert_case "s4-fail" 1 "FAIL — " sh "$S4" "$WORK/s4/bad"
+assert_case "s4-error-missing" 2 "ERROR — nothing was checked" sh "$S4" "$WORK/empty"
+assert_case "s4-error-grep" 2 "ERROR — nothing was checked" \
+    env PATH="$WORK/grep_errbin:$PATH" sh "$S4" "$WORK/s4/good"
+
+# ---------------------------------------------------------------------------
+# 5. check-linux-capacity-containment.shs
+# ---------------------------------------------------------------------------
+S5="$REPO_ROOT/scripts/check/check-linux-capacity-containment.shs"
+mkdir -p "$WORK/s5/root/scripts/lib" "$WORK/s5/root/test/fixtures/bootstrap_builder" "$WORK/s5/cg" "$WORK/s5/bin"
+cp "$REPO_ROOT/scripts/lib/host.shs" "$WORK/s5/root/scripts/lib/"
+printf 'int main(void){return 0;}\n' >"$WORK/s5/root/test/fixtures/bootstrap_builder/linux_capacity_containment.c"
+printf 'int main(void){return 0;}\n' >"$WORK/s5/root/test/fixtures/bootstrap_builder/linux_capacity_hostile_child.c"
+printf 'memory pids\n' >"$WORK/s5/cg/cgroup.subtree_control"
+
+cat >"$WORK/s5/bin/cc_pass" <<'SH'
+#!/bin/sh
+out=""
+prev=""
+for a in "$@"; do
+    if [ "$prev" = "-o" ]; then out=$a; fi
+    prev=$a
+done
+printf '#!/bin/sh\nexit 0\n' >"$out"
+chmod +x "$out"
+SH
+cat >"$WORK/s5/bin/cc_fail" <<'SH'
+#!/bin/sh
+out=""
+prev=""
+for a in "$@"; do
+    if [ "$prev" = "-o" ]; then out=$a; fi
+    prev=$a
+done
+cat >"$out" <<'BIN'
+#!/bin/sh
+[ "${3:-}" = "memory" ] && exit 1
+exit 0
+BIN
+chmod +x "$out"
+SH
+chmod +x "$WORK/s5/bin/cc_pass" "$WORK/s5/bin/cc_fail"
+
+assert_case "s5-pass" 0 "PASS — 2 live cgroup containment scenario(s) checked" \
+    env SIMPLE_HOST_OS=linux LINUX_CAPACITY_CGROUP_ROOT="$WORK/s5/cg" \
+    CC="$WORK/s5/bin/cc_pass" TIMEOUT_BIN="$WORK/bin/timeout" \
+    sh "$S5" --root "$WORK/s5/root"
+assert_case "s5-fail" 1 "FAIL — linux-capacity-containment scenario memory failed" \
+    env SIMPLE_HOST_OS=linux LINUX_CAPACITY_CGROUP_ROOT="$WORK/s5/cg" \
+    CC="$WORK/s5/bin/cc_fail" TIMEOUT_BIN="$WORK/bin/timeout" \
+    sh "$S5" --root "$WORK/s5/root"
+assert_case "s5-error-nonlinux" 2 "ERROR — nothing was checked" \
+    env SIMPLE_HOST_OS=windows sh "$S5" --root "$WORK/s5/root"
+assert_case "s5-error-no-cgroup" 2 "ERROR — nothing was checked" \
+    env SIMPLE_HOST_OS=linux LINUX_CAPACITY_CGROUP_ROOT="$WORK/empty/no-cg" \
+    CC="$WORK/s5/bin/cc_pass" TIMEOUT_BIN="$WORK/bin/timeout" \
+    sh "$S5" --root "$WORK/s5/root"
+
+# ---------------------------------------------------------------------------
+# 6. check-linux-phase2-test-runner-contract.shs
+# ---------------------------------------------------------------------------
+S6="$REPO_ROOT/scripts/check/check-linux-phase2-test-runner-contract.shs"
+mkdir -p "$WORK/s6/pass/scripts/check" "$WORK/s6/fail/scripts/check" "$WORK/s6/silent/scripts/check"
+cat >"$WORK/s6/pass/scripts/check/check-phase2-test-runner-contract.shs" <<'SH'
+#!/bin/sh
+[ "${1:-}" = "--target" ] && [ "${2:-}" = "linux" ] || exit 2
+echo "PASS — 23 check(s) run, 0 failed"
+exit 0
+SH
+cat >"$WORK/s6/fail/scripts/check/check-phase2-test-runner-contract.shs" <<'SH'
+#!/bin/sh
+echo "FAIL — 23 check(s) run, 1 failed"
+exit 1
+SH
+cat >"$WORK/s6/silent/scripts/check/check-phase2-test-runner-contract.shs" <<'SH'
+#!/bin/sh
+exit 0
+SH
+
+assert_case "s6-pass" 0 "PASS — 23 check(s) run, 0 failed" sh "$S6" --root "$WORK/s6/pass"
+assert_case "s6-pass-live" 0 "PASS — 23 check(s) run, 0 failed" sh "$S6"
+assert_case "s6-fail" 1 "FAIL — 23 check(s) run, 1 failed" sh "$S6" --root "$WORK/s6/fail"
+assert_case "s6-error-silent-delegate" 2 "ERROR — nothing was checked" sh "$S6" --root "$WORK/s6/silent"
+assert_case "s6-error-missing-delegate" 2 "ERROR — nothing was checked" sh "$S6" --root "$WORK/empty"
+
+# ---------------------------------------------------------------------------
+# 7. check-process-v4-group-admission.shs
+# ---------------------------------------------------------------------------
+S7="$REPO_ROOT/scripts/check/check-process-v4-group-admission.shs"
+mkdir -p "$WORK/s7/root/scripts/lib" "$WORK/s7/root/scripts/check" "$WORK/s7/root/src/runtime/test" "$WORK/s7/bin"
+cp "$REPO_ROOT/scripts/lib/host.shs" "$WORK/s7/root/scripts/lib/"
+cat >"$WORK/s7/root/scripts/check/check-linux-cgroup-events-parser.shs" <<'SH'
+#!/bin/sh
+echo "PASS — 27 cgroup.events parser fixture(s) checked, 0 failures"
+exit 0
+SH
+for src in runtime_process_tree.c runtime_native.c runtime_process.c runtime_socket_nonblock.c runtime_fork.c runtime_memtrack.c \
+    test/runtime_process_observation_v4_selfcheck.c test/runtime_process_group_retire_linux_selfcheck.c \
+    test/group_stream_no_child_scope_v2_selfcheck.c test/group_stream_profile_v3_selfcheck.c test/piped_group_stream_v2_selfcheck.c \
+    test/runtime_linux_group_owner_unavailable_selfcheck.c test/process_bytes_posix_selfcheck.c \
+    test/process_bytes_posix_exit127_selfcheck.c test/runtime_process_nul_capture_selfcheck.c \
+    test/piped_process_ref_v1_selfcheck.c test/process_input_control_v1_selfcheck.c; do
+    : >"$WORK/s7/root/src/runtime/$src"
+done
+cat >"$WORK/s7/bin/cc_pass" <<'SH'
+#!/bin/sh
+out=""
+prev=""
+for a in "$@"; do
+    if [ "$prev" = "-o" ]; then out=$a; fi
+    prev=$a
+done
+case "$out" in
+    *.o) printf 'obj\n' >"$out" ;;
+    *) printf '#!/bin/sh\nexit 0\n' >"$out"; chmod +x "$out" ;;
+esac
+SH
+cat >"$WORK/s7/bin/cc_fail" <<'SH'
+#!/bin/sh
+out=""
+prev=""
+for a in "$@"; do
+    if [ "$prev" = "-o" ]; then out=$a; fi
+    prev=$a
+done
+case "$out" in
+    *.o) printf 'obj\n' >"$out" ;;
+    *v4-selfcheck) printf '#!/bin/sh\nexit 1\n' >"$out"; chmod +x "$out" ;;
+    *) printf '#!/bin/sh\nexit 0\n' >"$out"; chmod +x "$out" ;;
+esac
+SH
+chmod +x "$WORK/s7/bin/cc_pass" "$WORK/s7/bin/cc_fail"
+
+assert_case "s7-pass" 0 "PASS — 13 process-v4 group admission check(s) passed" \
+    env SIMPLE_HOST_OS=linux CC="$WORK/s7/bin/cc_pass" TIMEOUT_BIN="$WORK/bin/timeout" \
+    sh "$S7" --root "$WORK/s7/root"
+assert_case "s7-fail" 1 "FAIL — probe v4-selfcheck failed" \
+    env SIMPLE_HOST_OS=linux CC="$WORK/s7/bin/cc_fail" TIMEOUT_BIN="$WORK/bin/timeout" \
+    sh "$S7" --root "$WORK/s7/root"
+assert_case "s7-error-nonlinux" 2 "ERROR — nothing was checked" \
+    env SIMPLE_HOST_OS=windows sh "$S7" --root "$WORK/s7/root"
+assert_case "s7-error-missing-cc" 2 "ERROR — nothing was checked" \
+    env SIMPLE_HOST_OS=linux CC="$WORK/empty/no-cc" TIMEOUT_BIN="$WORK/bin/timeout" \
+    sh "$S7" --root "$WORK/s7/root"
+
+# ---------------------------------------------------------------------------
+# 8. check-runtime-link-completeness.shs
+# ---------------------------------------------------------------------------
+S8="$REPO_ROOT/scripts/check/check-runtime-link-completeness.shs"
+mkdir -p "$WORK/s8/root/scripts/lib" "$WORK/s8/root/src/compiler/70.backend/backend" \
+         "$WORK/s8/root/src/runtime" "$WORK/s8/empty_spl" "$WORK/s8/bin"
+cp "$REPO_ROOT/scripts/lib/host.shs" "$WORK/s8/root/scripts/lib/"
+cp "$REPO_ROOT/scripts/lib/resolve-llvm-nm.shs" "$WORK/s8/root/scripts/lib/"
+printf 'extern fn rt_ok()\n' >"$WORK/s8/root/src/compiler/a.spl"
+printf 'pub fn runtime_core_c_sources_v1():\n    ["runtime_native"]\npub fn runtime_core_c_platform_sources_v1():\n    if target_os == "linux":\n        return ["rt_plat"]\n    return ["rt_plat"]\n' \
+    >"$WORK/s8/root/src/compiler/70.backend/backend/runtime_compiler.spl"
+printf 'void rt_ok(void) {}\n' >"$WORK/s8/root/src/runtime/runtime_native.c"
+printf 'void rt_plat(void) {}\n' >"$WORK/s8/root/src/runtime/rt_plat.c"
+: >"$WORK/s8/root/src/runtime/hosted_cocoa.c"
+: >"$WORK/s8/root/src/runtime/hosted_win32.c"
+: >"$WORK/s8/allow.sdn"
+
+cat >"$WORK/s8/bin/clang" <<'SH'
+#!/bin/sh
+if [ "${1:-}" = "--version" ]; then echo "clang version 18.0.0"; exit 0; fi
+out=""
+prev=""
+for a in "$@"; do
+    if [ "$prev" = "-o" ]; then out=$a; fi
+    prev=$a
+done
+[ -n "$out" ] && printf 'obj\n' >"$out"
+exit 0
+SH
+cat >"$WORK/s8/bin/nm_pass" <<'SH'
+#!/bin/sh
+if [ "${1:-}" = "--version" ]; then echo "LLVM version 18.0.0"; exit 0; fi
+if [ "${1:-}" = "-u" ]; then exit 0; fi
+echo "0000000000000000 T rt_ok"
+SH
+cat >"$WORK/s8/bin/nm_fail" <<'SH'
+#!/bin/sh
+if [ "${1:-}" = "--version" ]; then echo "LLVM version 18.0.0"; exit 0; fi
+if [ "${1:-}" = "-u" ]; then exit 0; fi
+echo "0000000000000000 T rt_other"
+SH
+chmod +x "$WORK/s8/bin/clang" "$WORK/s8/bin/nm_pass" "$WORK/s8/bin/nm_fail"
+
+assert_case "s8-pass" 0 "PASS — 1 distinct required runtime symbol(s) checked" \
+    env SIMPLE_HOST_OS=linux CC="$WORK/s8/bin/clang" NM="$WORK/s8/bin/nm_pass" \
+    sh "$S8" --root "$WORK/s8/root" --decl-root "$WORK/s8/root/src/compiler" --no-closure-strict --allow "$WORK/s8/allow.sdn" --jobs 1
+assert_case "s8-fail" 1 "FAIL — 1 required runtime symbol(s) checked: missing=1" \
+    env SIMPLE_HOST_OS=linux CC="$WORK/s8/bin/clang" NM="$WORK/s8/bin/nm_fail" \
+    sh "$S8" --root "$WORK/s8/root" --decl-root "$WORK/s8/root/src/compiler" --no-closure-strict --allow "$WORK/s8/allow.sdn" --jobs 1
+assert_case "s8-error-empty-decls" 2 "ERROR — nothing was checked" \
+    env SIMPLE_HOST_OS=linux CC="$WORK/s8/bin/clang" NM="$WORK/s8/bin/nm_pass" \
+    sh "$S8" --root "$WORK/s8/root" --decl-root "$WORK/s8/empty_spl" --no-closure-strict --allow "$WORK/s8/allow.sdn"
+assert_case "s8-error-missing-nm" 2 "ERROR — nothing was checked" \
+    env SIMPLE_HOST_OS=linux CC="$WORK/s8/bin/clang" NM="$WORK/empty/no-nm" HOME="$WORK/empty" LLVM_NM_HOST_ENV="$WORK/empty/none" PATH="$WORK/s8/bin:/usr/bin:/bin" \
+    "$(command -v sh)" "$S8" --root "$WORK/s8/root" --resolve-only
+
+# ---------------------------------------------------------------------------
+# 9. check-seed-process-group-spawn.shs
+# ---------------------------------------------------------------------------
+S9="$REPO_ROOT/scripts/check/check-seed-process-group-spawn.shs"
+mkdir -p "$WORK/s9/root/scripts/lib" "$WORK/s9/root/src/compiler_rust/compiler/src/interpreter_extern" \
+         "$WORK/s9/root/src/compiler_rust/runtime/src/value/sffi" "$WORK/s9/bin"
+cp "$REPO_ROOT/scripts/lib/host.shs" "$WORK/s9/root/scripts/lib/"
+: >"$WORK/s9/root/src/compiler_rust/compiler/src/interpreter_extern/system.rs"
+: >"$WORK/s9/root/src/compiler_rust/runtime/src/value/sffi/env_process.rs"
+cat >"$WORK/s9/bin/python3" <<'SH'
+#!/bin/sh
+cat >/dev/null
+printf 'fn main() {}\n' >"$3"
+SH
+cat >"$WORK/s9/bin/rustc_pass" <<'SH'
+#!/bin/sh
+out=""
+prev=""
+for a in "$@"; do
+    if [ "$prev" = "-o" ]; then out=$a; fi
+    prev=$a
+done
+cat >"$out" <<'PROBE'
+#!/bin/sh
+echo "PASS interpreter: 50 launches"
+echo "PASS runtime: 50 launches"
+exit 0
+PROBE
+chmod +x "$out"
+SH
+cat >"$WORK/s9/bin/rustc_silent" <<'SH'
+#!/bin/sh
+out=""
+prev=""
+for a in "$@"; do
+    if [ "$prev" = "-o" ]; then out=$a; fi
+    prev=$a
+done
+printf '#!/bin/sh\nexit 0\n' >"$out"
+chmod +x "$out"
+SH
+chmod +x "$WORK/s9/bin/python3" "$WORK/s9/bin/rustc_pass" "$WORK/s9/bin/rustc_silent"
+
+assert_case "s9-pass" 0 "PASS — 2 seed process-group spawn lane(s) checked" \
+    env SIMPLE_HOST_OS=linux PYTHON3_BIN="$WORK/s9/bin/python3" RUSTC="$WORK/s9/bin/rustc_pass" \
+    sh "$S9" --root "$WORK/s9/root"
+assert_case "s9-fail-silent-probe" 1 "FAIL — expected 2 lane PASS lines" \
+    env SIMPLE_HOST_OS=linux PYTHON3_BIN="$WORK/s9/bin/python3" RUSTC="$WORK/s9/bin/rustc_silent" \
+    sh "$S9" --root "$WORK/s9/root"
+assert_case "s9-error-windows" 2 "ERROR — nothing was checked" \
+    env SIMPLE_HOST_OS=windows sh "$S9" --root "$WORK/s9/root"
+assert_case "s9-error-missing-python" 2 "ERROR — nothing was checked" \
+    env SIMPLE_HOST_OS=linux PYTHON3_BIN="$WORK/empty/no-py" RUSTC="$WORK/s9/bin/rustc_pass" \
+    sh "$S9" --root "$WORK/s9/root"
+
+# ---------------------------------------------------------------------------
+# 10. check-webgpu-runtime-export-ownership.shs
+# ---------------------------------------------------------------------------
+S10="$REPO_ROOT/scripts/check/check-webgpu-runtime-export-ownership.shs"
+mkdir -p "$WORK/s10/good/scripts/lib" "$WORK/s10/good/src/compiler_rust/compiler" \
+         "$WORK/s10/good/src/compiler_rust/runtime/src" "$WORK/s10/good/src/runtime/hosted" "$WORK/s10/bin"
+cp "$REPO_ROOT/scripts/lib/host.shs" "$WORK/s10/good/scripts/lib/"
+cat >"$WORK/s10/good/src/compiler_rust/compiler/Cargo.toml" <<'TOML'
+[target.'cfg(windows)'.dependencies]
+simple-runtime = { path = "../runtime", features = ["hosted-webgpu-provider"] }
+spl_hosted_runtime = { path = "../../runtime/hosted" }
+TOML
+cat >"$WORK/s10/good/src/compiler_rust/runtime/Cargo.toml" <<'TOML'
+[features]
+hosted-webgpu-provider = ["dep:spl_hosted_runtime"]
+TOML
+printf 'extern crate spl_hosted_runtime;\n' >"$WORK/s10/good/src/compiler_rust/runtime/src/lib.rs"
+: >"$WORK/s10/good/src/compiler_rust/runtime/src/webgpu_backfill_twins.rs"
+: >"$WORK/s10/good/src/runtime/hosted/webgpu.rs"
+
+cp -R "$WORK/s10/good" "$WORK/s10/bad_toml"
+printf '[target.\x27cfg(windows)\x27.dependencies]\n' >"$WORK/s10/bad_toml/src/compiler_rust/compiler/Cargo.toml"
+
+cat >"$WORK/s10/bin/rustc_pass" <<'SH'
+#!/bin/sh
+if [ "${1:-}" = "--version" ]; then echo "rustc 1.85.0"; exit 0; fi
+out=""
+prev=""
+for a in "$@"; do
+    if [ "$prev" = "-o" ]; then out=$a; fi
+    prev=$a
+done
+case "$out" in
+    *negative.exe)
+        echo "error: duplicate symbol: rt_webgpu_present" >&2
+        echo "error: duplicate symbol: rt_webgpu_upload_pixels" >&2
+        echo "error: duplicate symbol: rt_webgpu_compute_draw" >&2
+        exit 1 ;;
+    *standalone.exe)
+        printf '#!/bin/sh\necho "PASS: standalone runtime retains all 3 fail-closed ABI calls"\n' >"$out"
+        chmod +x "$out" ;;
+    *selected.exe)
+        printf '#!/bin/sh\necho "PASS: composite owner anchors and 3 WebGPU ABI calls"\n' >"$out"
+        chmod +x "$out" ;;
+    *dll-probe.exe)
+        printf '#!/bin/sh\necho "PASS: runtime DLL loads and executes all 3 ABI addresses from its table"\n' >"$out"
+        chmod +x "$out" ;;
+    *)
+        printf 'stub\n' >"$out" ;;
+esac
+exit 0
+SH
+cat >"$WORK/s10/bin/rustc_silent" <<'SH'
+#!/bin/sh
+if [ "${1:-}" = "--version" ]; then echo "rustc 1.85.0"; exit 0; fi
+out=""
+prev=""
+for a in "$@"; do
+    if [ "$prev" = "-o" ]; then out=$a; fi
+    prev=$a
+done
+case "$out" in
+    *negative.exe)
+        echo "error: duplicate symbol: rt_webgpu_present" >&2
+        echo "error: duplicate symbol: rt_webgpu_upload_pixels" >&2
+        echo "error: duplicate symbol: rt_webgpu_compute_draw" >&2
+        exit 1 ;;
+    *standalone.exe)
+        printf '#!/bin/sh\nexit 0\n' >"$out"
+        chmod +x "$out" ;;
+    *)
+        printf 'stub\n' >"$out" ;;
+esac
+exit 0
+SH
+chmod +x "$WORK/s10/bin/rustc_pass" "$WORK/s10/bin/rustc_silent"
+
+assert_case "s10-pass" 0 "PASS — " \
+    env SIMPLE_HOST_OS=linux RUSTC="$WORK/s10/bin/rustc_pass" sh "$S10" --root "$WORK/s10/good"
+assert_case "s10-fail-silent-standalone" 1 "FAIL — standalone exited 0 without expected receipt" \
+    env SIMPLE_HOST_OS=linux RUSTC="$WORK/s10/bin/rustc_silent" sh "$S10" --root "$WORK/s10/good"
+assert_case "s10-fail-cargo-edge" 1 "FAIL — Windows runtime provider feature missing" \
+    env SIMPLE_HOST_OS=linux RUSTC="$WORK/s10/bin/rustc_pass" sh "$S10" --root "$WORK/s10/bad_toml"
+assert_case "s10-error-missing-rustc" 2 "ERROR — nothing was checked" \
+    env SIMPLE_HOST_OS=linux RUSTC="$WORK/empty/no-rustc" sh "$S10" --root "$WORK/s10/good"
+assert_case "s10-error-missing-root" 2 "ERROR — nothing was checked" \
+    env SIMPLE_HOST_OS=linux RUSTC="$WORK/s10/bin/rustc_pass" sh "$S10" --root "$WORK/empty"
+
+# ---------------------------------------------------------------------------
+# 11. check-windows-coff-compat-alias-gc.shs
+# ---------------------------------------------------------------------------
+S11="$REPO_ROOT/scripts/check/check-windows-coff-compat-alias-gc.shs"
+mkdir -p "$WORK/s11/root/scripts/lib" "$WORK/s11/bin"
+cp "$REPO_ROOT/scripts/lib/host.shs" "$WORK/s11/root/scripts/lib/"
+: >"$WORK/s11/kernel32.lib"
+
+cat >"$WORK/s11/bin/clang-cl.exe" <<'SH'
+#!/bin/sh
+for a in "$@"; do
+    case "$a" in
+        -Fo*) out=${a#-Fo}; printf 'obj\n' >"$out" ;;
+    esac
+done
+exit 0
+SH
+cat >"$WORK/s11/bin/lld-link.exe" <<'SH'
+#!/bin/sh
+out=""
+for a in "$@"; do
+    case "$a" in
+        -out:*) out=${a#-out:} ;;
+    esac
+done
+case "$out" in
+    *flat.exe|*unresolved.exe)
+        echo "lld-link: error: undefined symbol: target_dead" >&2
+        exit 1 ;;
+    *)
+        printf '#!/bin/sh\nexit 0\n' >"$out"
+        chmod +x "$out"
+        exit 0 ;;
+esac
+SH
+cat >"$WORK/s11/bin/llvm-lib.exe" <<'SH'
+#!/bin/sh
+if [ "${1:-}" = "-list" ]; then
+    i=0
+    while [ "$i" -lt 129 ]; do
+        echo "member_$i.obj"
+        i=$((i + 1))
+    done
+    exit 0
+fi
+for a in "$@"; do
+    case "$a" in
+        -out:*) out=${a#-out:}; printf 'lib\n' >"$out" ;;
+    esac
+done
+exit 0
+SH
+cat >"$WORK/s11/bin/llvm-readobj-pass.exe" <<'SH'
+#!/bin/sh
+echo "Machine: ARM64 (0xAA64)"
+SH
+cat >"$WORK/s11/bin/llvm-readobj-bad.exe" <<'SH'
+#!/bin/sh
+echo "Machine: IMAGE_FILE_MACHINE_AMD64 (0x8664)"
+SH
+chmod +x "$WORK/s11/bin/clang-cl.exe" "$WORK/s11/bin/lld-link.exe" "$WORK/s11/bin/llvm-lib.exe" \
+    "$WORK/s11/bin/llvm-readobj-pass.exe" "$WORK/s11/bin/llvm-readobj-bad.exe"
+
+assert_case "s11-pass" 0 "PASS — 6 COFF compatibility alias GC check(s) passed" \
+    env SIMPLE_HOST_OS=windows \
+    CLANG_CL="$WORK/s11/bin/clang-cl.exe" LLD_LINK="$WORK/s11/bin/lld-link.exe" \
+    LLVM_LIB="$WORK/s11/bin/llvm-lib.exe" LLVM_READOBJ="$WORK/s11/bin/llvm-readobj-pass.exe" \
+    KERNEL32_LIB="$WORK/s11/kernel32.lib" COFF_TIME_BIN="$WORK/empty/no-time" \
+    sh "$S11" --root "$WORK/s11/root"
+assert_case "s11-fail-arm64" 1 "FAIL — clang-cl did not emit an ARM64 COFF compatibility object" \
+    env SIMPLE_HOST_OS=windows \
+    CLANG_CL="$WORK/s11/bin/clang-cl.exe" LLD_LINK="$WORK/s11/bin/lld-link.exe" \
+    LLVM_LIB="$WORK/s11/bin/llvm-lib.exe" LLVM_READOBJ="$WORK/s11/bin/llvm-readobj-bad.exe" \
+    KERNEL32_LIB="$WORK/s11/kernel32.lib" COFF_TIME_BIN="$WORK/empty/no-time" \
+    sh "$S11" --root "$WORK/s11/root"
+assert_case "s11-error-nonwindows" 2 "ERROR — nothing was checked" \
+    env SIMPLE_HOST_OS=linux sh "$S11" --root "$WORK/s11/root"
+assert_case "s11-error-missing-kernel32" 2 "ERROR — nothing was checked" \
+    env SIMPLE_HOST_OS=windows \
+    CLANG_CL="$WORK/s11/bin/clang-cl.exe" LLD_LINK="$WORK/s11/bin/lld-link.exe" \
+    LLVM_LIB="$WORK/s11/bin/llvm-lib.exe" LLVM_READOBJ="$WORK/s11/bin/llvm-readobj-pass.exe" \
+    KERNEL32_LIB="$WORK/empty/missing-kernel32.lib" \
+    sh "$S11" --root "$WORK/s11/root"
+
+# ---------------------------------------------------------------------------
+# 12. test-item5-app-runner-preflight.shs
+# ---------------------------------------------------------------------------
+S12="$REPO_ROOT/scripts/check/test-item5-app-runner-preflight.shs"
+mkdir -p "$WORK/s12/good/scripts/check/lib" "$WORK/s12/good/scripts/resource" "$WORK/s12/good/scripts/lib" "$WORK/s12/bin"
+cp "$REPO_ROOT/scripts/lib/host.shs" "$WORK/s12/good/scripts/lib/"
+cp -R "$REPO_ROOT/scripts/check/lib/"* "$WORK/s12/good/scripts/check/lib/"
+cp "$REPO_ROOT/scripts/resource/process-tree-rss-watchdog.pl" "$WORK/s12/good/scripts/resource/"
+printf '#!/bin/sh\nshift\nexec "$@"\n' >"$WORK/s12/bin/time"
+chmod +x "$WORK/s12/bin/time"
+sed 's|command -v /usr/bin/time|command -v time|' \
+    "$REPO_ROOT/scripts/check/run-item5-app-vector-receipts.shs" \
+    >"$WORK/s12/good/scripts/check/run-item5-app-vector-receipts.shs"
+
+mkdir -p "$WORK/s12/bad/scripts/check/lib" "$WORK/s12/bad/scripts/resource" "$WORK/s12/bad/scripts/lib"
+cp -R "$WORK/s12/good/scripts/"* "$WORK/s12/bad/scripts/"
+printf '#!/bin/sh\nexit 0\n' >"$WORK/s12/bad/scripts/check/run-item5-app-vector-receipts.shs"
+
+if [ -x /usr/bin/time ]; then
+    assert_case "s12-pass" 0 "PASS — 5 item5 app runner preflight case(s) checked" \
+        env TIMEOUT_BIN="$WORK/bin/timeout" sh "$S12"
+else
+    assert_case "s12-pass" 0 "PASS — 5 item5 app runner preflight case(s) checked" \
+        env PATH="$WORK/s12/bin:$PATH" ITEM5_TIME_BIN="$WORK/s12/bin/time" TIMEOUT_BIN="$WORK/bin/timeout" \
+        sh "$S12" --root "$WORK/s12/good"
+fi
+assert_case "s12-fail" 1 "FAIL — unexpected status in case readable: 0" \
+    env PATH="$WORK/s12/bin:$PATH" ITEM5_TIME_BIN="$WORK/s12/bin/time" TIMEOUT_BIN="$WORK/bin/timeout" \
+    sh "$S12" --root "$WORK/s12/bad"
+assert_case "s12-error-missing-root" 2 "ERROR — nothing was checked" \
+    env ITEM5_TIME_BIN="$WORK/s12/bin/time" TIMEOUT_BIN="$WORK/bin/timeout" sh "$S12" --root "$WORK/empty"
+assert_case "s12-error-missing-time" 2 "ERROR — nothing was checked" \
+    env ITEM5_TIME_BIN="$WORK/empty/no-time" TIMEOUT_BIN="$WORK/bin/timeout" sh "$S12" --root "$WORK/s12/good"
+
+# ---------------------------------------------------------------------------
+# 13. todo-claim.shs
+# ---------------------------------------------------------------------------
+S13="$REPO_ROOT/scripts/check/todo-claim.shs"
+mkdir -p "$WORK/s13/good" "$WORK/s13/empty"
+cat >"$WORK/s13/good/todo_db.sdn" <<'SDN'
+todos |id, keyword, area, priority, description, file, line, issue, blocked, status, valid|
+    10, TODO, compiler, P1, "Open todo", src/a.spl, 1, , "", open, true
+    20, TODO, runtime, P1, "Unowned in_progress", src/b.spl, 2, , "", in_progress, true
+
+todo_work_claims |todo_id, state, session_id, claimed_at, heartbeat_at, prev_status, note|
+SDN
+cat >"$WORK/s13/empty/todo_db.sdn" <<'SDN'
+todos |id, keyword, area, priority, description, file, line, issue, blocked, status, valid|
+
+todo_work_claims |todo_id, state, session_id, claimed_at, heartbeat_at, prev_status, note|
+SDN
+
+assert_case "s13-pass-reap-report" 0 "PASS — 2 todo row(s) checked" \
+    env TODO_CLAIM_DB="$WORK/s13/good/todo_db.sdn" SDN_SEAL_ALGO=crc32 sh "$S13" reap --report
+assert_case "s13-pass-check-open" 0 "PASS — CHECK PASS:" \
+    env TODO_CLAIM_DB="$WORK/s13/good/todo_db.sdn" SDN_SEAL_ALGO=crc32 sh "$S13" check 10
+assert_case "s13-fail-check-unowned" 1 "FAIL — CHECK FAIL:" \
+    env TODO_CLAIM_DB="$WORK/s13/good/todo_db.sdn" SDN_SEAL_ALGO=crc32 sh "$S13" check 20
+assert_case "s13-error-empty-db" 2 "ERROR — nothing was checked" \
+    env TODO_CLAIM_DB="$WORK/s13/empty/todo_db.sdn" sh "$S13" reap --report
+assert_case "s13-error-missing-db" 2 "ERROR — nothing was checked" \
+    env TODO_CLAIM_DB="$WORK/s13/missing.sdn" sh "$S13" reap --report
+assert_case "s13-error-bad-cmd" 2 "ERROR — nothing was checked" \
+    env TODO_CLAIM_DB="$WORK/s13/good/todo_db.sdn" sh "$S13" invalid-subcommand
+
+total=$((PASSED + FAILED))
+if [ "$FAILED" -ne 0 ]; then
+    echo "FAIL — $total gate oracle case(s) checked, $FAILED failed ($PASSED passed)"
+    exit 1
+fi
+echo "PASS — $total gate oracle case(s) checked across all 13 hardened scripts (0 failed)"
+exit 0

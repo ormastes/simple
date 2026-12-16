@@ -48,12 +48,10 @@
 #   `#[cfg(unix)]` Rust export is invisible on the host it excludes.
 # Exit: 0 = complete, 1 = missing symbols (listed as `MISSING <sym>` /
 #       `MISSING-CLOSURE <sym>` / `MISSING-INTERNAL <sym>`), 2 = usage / toolchain / compile failure.
-set -eu
+set -u
 
-ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-cd "$ROOT_DIR"
-# shellcheck source=/dev/null
-. "$ROOT_DIR/scripts/lib/host.shs"
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+ROOT_DIR=${ROOT_DIR:-$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd -P)}
 
 DECL_ROOTS=""
 OBJECT_DIRS=""
@@ -69,10 +67,17 @@ WINDOWS_PROCESS_FIXTURES=0
 WINDOWS_HTTP_FIXTURE=0
 PIPED_OBSERVER_FIXTURES=0
 
-die() { printf 'runtime-link-completeness: %s\n' "$1" >&2; exit 2; }
+die() {
+    _die_msg=$(printf '%s' "$1" | tr '\r\n' '  ')
+    printf 'runtime-link-completeness: %s\n' "$_die_msg" >&2
+    printf 'ERROR — nothing was checked (%s)\n' "$_die_msg"
+    exit 2
+}
 
 while [ $# -gt 0 ]; do
     case "$1" in
+        --root) [ $# -ge 2 ] || die "missing value for --root"; ROOT_DIR=$2; shift 2 ;;
+        --root=*) ROOT_DIR=${1#--root=}; [ -n "$ROOT_DIR" ] || die "empty value for --root"; shift ;;
         --decl-root) [ $# -ge 2 ] || die "missing value for --decl-root"; DECL_ROOTS="$DECL_ROOTS
 $2"; shift 2 ;;
         --objects) [ $# -ge 2 ] || die "missing value for --objects"; OBJECT_DIRS="$OBJECT_DIRS
@@ -94,6 +99,11 @@ $2"; shift 2 ;;
         *) die "unknown argument: $1" ;;
     esac
 done
+
+cd "$ROOT_DIR" || die "cannot enter root directory: $ROOT_DIR"
+[ -r "$ROOT_DIR/scripts/lib/host.shs" ] || die "missing host library: $ROOT_DIR/scripts/lib/host.shs"
+# shellcheck source=/dev/null
+. "$ROOT_DIR/scripts/lib/host.shs" || die "cannot load host library"
 
 if [ -z "$DECL_ROOTS" ] && [ -z "$OBJECT_DIRS" ]; then
     DECL_ROOTS="src/compiler
@@ -130,9 +140,14 @@ if [ "$WINDOWS_FILE_FIXTURES" = 1 ] || [ "$WINDOWS_PROCESS_FIXTURES" = 1 ] ||
         die "Windows fixtures require a native Windows build of the core-C objects"
 fi
 [ -n "$CC" ] || CC=clang
-. "$ROOT_DIR/scripts/lib/resolve-llvm-nm.shs"
+[ -r "$ROOT_DIR/scripts/lib/resolve-llvm-nm.shs" ] || die "missing llvm-nm resolver: $ROOT_DIR/scripts/lib/resolve-llvm-nm.shs"
+. "$ROOT_DIR/scripts/lib/resolve-llvm-nm.shs" || die "cannot load llvm-nm resolver"
 NM=$(resolve_llvm_nm) || die "llvm-nm not found (tried: NM env, llvm-nm, llvm-nm-NN, host-config llvm_root, llvm-mingw); install llvm (e.g. apt-get install llvm) or set NM=<path>"
-[ "$RESOLVE_ONLY" = 0 ] || { echo "llvm-nm: $NM"; exit 0; }
+if [ "$RESOLVE_ONLY" = 1 ]; then
+    echo "llvm-nm: $NM"
+    echo "PASS — 1 llvm-nm tool resolved ($NM)"
+    exit 0
+fi
 if [ "$PIPED_OBSERVER_FIXTURES" = 1 ]; then
     [ -z "$RUNTIME_LIB" ] || die "piped observer fixtures require configured runtime objects"
     c_target=$("$CC" -dumpmachine) || die "could not resolve the observer C target"
@@ -148,11 +163,11 @@ case "$("$CC" --version 2>&1 | head -1)" in
 esac
 
 if [ -z "$WORK_DIR" ]; then
-    mkdir -p build
-    WORK_DIR=$(mktemp -d "build/runtime-link-completeness.XXXXXX")
+    mkdir -p build || die "cannot create build directory"
+    WORK_DIR=$(mktemp -d "build/runtime-link-completeness.XXXXXX" 2>/dev/null) || die "mktemp failed"
     trap 'rm -rf "$WORK_DIR"' EXIT
 fi
-mkdir -p "$WORK_DIR/obj"
+mkdir -p "$WORK_DIR/obj" || die "cannot create $WORK_DIR/obj"
 
 # --- required symbols --------------------------------------------------------
 # Options are newline-delimited. Never split a root on spaces or expand globs.
@@ -200,8 +215,9 @@ if [ -n "$RUNTIME_LIB" ]; then
     "$NM" --defined-only -g "$RUNTIME_LIB" >"$WORK_DIR/library.nm" || die "cannot inspect runtime lib: $RUNTIME_LIB"
     awk 'NF>=3 {name=$NF; sub(/^_/, "", name); print name}' "$WORK_DIR/library.nm" >"$WORK_DIR/defined.txt"
 else
+    [ -r "$RC" ] || die "runtime compiler owner not found: $RC"
     SOURCES=$(awk '/^pub fn runtime_core_c_sources_v1/{f=1} f&&/^    \["runtime_native"/{print; exit}' "$RC" |
-        grep -oE '"[^"]+"' | tr -d '"')
+        grep -oE '"[^"]+"' | tr -d '"') || true
     [ -n "$SOURCES" ] || die "could not read runtime_core_c_sources_v1 from $RC"
     if [ "$IS_WINDOWS" = 1 ]; then
         PLATFORM=$(awk '/^pub fn runtime_core_c_platform_sources_v1/{f=1} f&&/return \[/{print; exit}' "$RC" |
@@ -451,6 +467,8 @@ LC_ALL=C comm -23 "$WORK_DIR/required.txt" "$WORK_DIR/defined.txt" >"$WORK_DIR/m
 REQ=$(wc -l <"$WORK_DIR/required.txt" | tr -d ' ')
 DEF=$(wc -l <"$WORK_DIR/defined.txt" | tr -d ' ')
 MISS=$(wc -l <"$WORK_DIR/missing.txt" | tr -d ' ')
+[ "${REQ:-0}" -gt 0 ] && [ "${DEF:-0}" -gt 0 ] ||
+    die "nothing was checked (required=${REQ:-0} defined=${DEF:-0})"
 printf 'runtime-link-completeness: required=%s defined=%s missing=%s work=%s\n' "$REQ" "$DEF" "$MISS" "$WORK_DIR"
 CMISS=0
 if [ "$CLOSURE_STRICT" = 1 ]; then
@@ -466,8 +484,9 @@ if [ "$IMISS" -ge 0 ]; then
 fi
 if [ "$MISS" -gt 0 ] || [ "$CMISS" -gt 0 ] || [ "$IMISS" -gt 0 ]; then
     sed 's/^/MISSING /' "$WORK_DIR/missing.txt"
-    printf 'STATUS: FAIL\n'
+    printf 'FAIL — %s required runtime symbol(s) checked: missing=%s closure_missing=%s internal_missing=%s\n' \
+        "$REQ" "$MISS" "$CMISS" "$IMISS"
     exit 1
 fi
-echo "PASS: $REQ distinct required runtime symbols checked"
-printf 'STATUS: PASS\n'
+printf 'PASS — %s distinct required runtime symbol(s) checked (%s defined, 0 missing)\n' "$REQ" "$DEF"
+exit 0
