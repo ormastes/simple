@@ -1,0 +1,53 @@
+Option miss-guard source review (2026-12-16)
+
+The 55 source bindings pass at ff879a0256a~1 and fail at ff879a0256a
+(PR #17683, the mechanical NIL-UNSAFE-001 reader rewrite). Three bound
+declarations of src/compiler/80.driver/driver_build/incremental.spl each
+changed by exactly one line, and nothing else inside them moved:
+
+* native_build_spl_tree_fingerprint:
+  `if listed == nil:` -> `if listed.is_none():` on dir_list_optional(dir)
+* _native_build_runtime_provider_fingerprint_uncached:
+  `if listed == nil:` -> `if listed.is_none():` on
+  dir_list_optional(runtime_path)
+* native_build_identity_for_tree_rule_v1:
+  `if abi_receipt == nil:` -> `if abi_receipt.is_none():` on
+  incremental_file_read_text(abi_receipt_path)
+
+Both producers are declared Option (`-> [text]?`, `-> text?`).
+
+Key contents
+
+This is not a no-op. For a present value (Some) the guard is false before
+and after, and every byte folded into the key is unchanged: the same sorted
+directory walk, the same per-file digests, the same producer identity
+fields in the same order. For an absent value produced as None, compiled
+code evaluated `None == nil` as false, skipped the guard and reached
+`.unwrap()` on an absent value. The guard now fires and takes the branch
+that was already written for that case:
+
+* the two walks return "unfingerprintable-<pid>-<micros>", a per-process
+  value that cannot match a stored key;
+* the producer identity returns
+  native_build_uncacheable_abi_identity("receipt-unreadable:<path>").
+
+So the change only removes inputs from the reusable domain (an unreadable
+directory or ABI receipt now refuses reuse instead of unwrapping an absent
+value). It adds no key field, reorders none, and changes no digest.
+
+Formal correspondence
+
+Generated/LiveKey.lean (T-K1, producer_stdlib_src) and the producer
+identity reviews named on the three binding rows describe the key for
+admitted inputs; that description is unchanged, so no schema field, gap
+or Lean theorem changes. The refusal branches were already outside the
+reusable domain the theorems quantify over.
+
+Limits
+
+This is a source review of the three one-line hunks. The Lean project was
+not rebuilt. The remaining `digest == nil` reader of rt_file_hash_sha256 in
+_native_build_runtime_provider_fingerprint_uncached was not changed by
+ff879a0256a and is not changed here; if that extern yields None, the
+`.len() != 64` half of the same condition is what must refuse, and that
+was not examined.
