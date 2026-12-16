@@ -1,0 +1,272 @@
+#!/bin/sh
+# Hermetic unit test for scripts/check/check-simpleos-ssp-linkage.shs.
+# Covers --selftest, PASS (portable timer + GNU time), FAIL (sabotaged SSP
+# symbols, negative link bypass, size budget, handler non-termination, RSS cap),
+# and ERROR (missing tools, missing fixture source, unsupported target, bad args).
+set -eu
+
+ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$ROOT_DIR/scripts/lib/host.shs"
+GUARD="$ROOT_DIR/scripts/check/check-simpleos-ssp-linkage.shs"
+HOST_OS_VAL=$(host_os 2>/dev/null || printf unknown)
+EXE_SUFFIX=$(host_exe_suffix 2>/dev/null || printf '')
+
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT HUP INT TERM
+
+[ -f "$GUARD" ] || { echo "FAIL — missing guard script $GUARD" >&2; exit 1; }
+
+mkdir -p "$WORK/repo/src/os/libc/include" "$WORK/empty_repo" "$WORK/bin"
+printf 'void __stack_chk_fail(void) {}\n' > "$WORK/repo/src/os/libc/simpleos_cxxabi.c"
+
+write_mock_tools() {
+    _dir=$1
+    mkdir -p "$_dir"
+    cat > "$_dir/clang" <<'EOF'
+#!/bin/sh
+out=""
+next_is_out=0
+mode="nossp"
+for a in "$@"; do
+    if [ "$next_is_out" -eq 1 ]; then
+        out=$a; next_is_out=0; continue
+    fi
+    case "$a" in
+        -o) next_is_out=1 ;;
+        -fstack-protector-strong) mode="ssp" ;;
+        -fno-stack-protector) mode="nossp" ;;
+    esac
+done
+if [ "${MOCK_CLANG_UNSUPPORTED_TARGET:-0}" = "1" ]; then
+    echo "error: unknown target triple 'x86_64-unknown-simpleos', please use -triple or -arch" >&2
+    exit 1
+fi
+case "$out" in
+    *fail-runtime*)
+        if [ "${MOCK_HANDLER_RETURNS_ZERO:-0}" = "1" ]; then
+            cat > "$out" <<'RUNEOF'
+#!/bin/sh
+echo "*** stack smashing detected ***" >&2
+exit 0
+RUNEOF
+        elif [ "${MOCK_HANDLER_SILENT:-0}" = "1" ]; then
+            cat > "$out" <<'RUNEOF'
+#!/bin/sh
+exit 134
+RUNEOF
+        else
+            cat > "$out" <<'RUNEOF'
+#!/bin/sh
+echo "*** stack smashing detected ***" >&2
+exit 134
+RUNEOF
+        fi
+        chmod +x "$out"
+        exit 0
+        ;;
+esac
+printf '%s\n' "$mode" > "$out"
+exit 0
+EOF
+
+    cat > "$_dir/llvm-nm" <<'EOF'
+#!/bin/sh
+flag=$1
+file=$2
+if [ "$flag" = "--undefined-only" ]; then
+    mode=$(cat "$file" 2>/dev/null || printf '')
+    if [ "$mode" = "ssp" ]; then
+        [ "${MOCK_OMIT_UNDEF_FAIL:-0}" = "1" ] || printf '                 U __stack_chk_fail\n'
+        [ "${MOCK_OMIT_UNDEF_GUARD:-0}" = "1" ] || printf '                 U __stack_chk_guard\n'
+    fi
+    exit 0
+fi
+if [ "$flag" = "--defined-only" ]; then
+    if grep -Fq 'with-runtime' "$file" 2>/dev/null; then
+        [ "${MOCK_OMIT_DEF_FAIL:-0}" = "1" ] || printf '0000000000001000 T __stack_chk_fail\n'
+        [ "${MOCK_OMIT_DEF_GUARD:-0}" = "1" ] || printf '0000000000002000 D __stack_chk_guard\n'
+    fi
+    exit 0
+fi
+exit 1
+EOF
+
+    cat > "$_dir/ld.lld" <<'EOF'
+#!/bin/sh
+out=""
+next_is_out=0
+has_cxxabi=0
+for a in "$@"; do
+    if [ "$next_is_out" -eq 1 ]; then
+        out=$a; next_is_out=0; continue
+    fi
+    case "$a" in
+        -o) next_is_out=1 ;;
+        *simpleos_cxxabi.o) has_cxxabi=1 ;;
+    esac
+done
+case "$out" in
+    *missing-runtime.elf)
+        if [ "${MOCK_ALLOW_MISSING_RUNTIME_LINK:-0}" = "1" ]; then
+            printf 'broken-linked\n' > "$out"
+            exit 0
+        fi
+        [ "$has_cxxabi" -eq 1 ] && exit 0
+        exit 1
+        ;;
+    *baseline.elf)
+        printf '0123456789' > "$out"
+        exit 0
+        ;;
+    *with-runtime.elf)
+        if [ "${MOCK_OVERSIZED_SSP_ELF:-0}" = "1" ]; then
+            awk 'BEGIN { for (i = 0; i < 5000; i++) printf "A" }' > "$out"
+        else
+            printf 'with-runtime-0123456789' > "$out"
+        fi
+        exit 0
+        ;;
+esac
+exit 1
+EOF
+
+    cat > "$_dir/gnu-time" <<'EOF'
+#!/bin/sh
+# Minimal GNU time mock supporting: -f <fmt> -o <file> <cmd...>
+fmt=""
+out=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -f) fmt=$2; shift 2 ;;
+        -o) out=$2; shift 2 ;;
+        *) break ;;
+    esac
+done
+[ "$fmt" = "%e %M" ] || exit 1
+rc=0
+"$@" || rc=$?
+rss=1024
+case "$*" in
+    *with-runtime.elf*)
+        [ "${MOCK_SSP_RSS_HIGH:-0}" = "1" ] && rss=50000
+        ;;
+esac
+printf '0.01 %s\n' "$rss" > "$out"
+exit "$rc"
+EOF
+    chmod +x "$_dir/clang" "$_dir/llvm-nm" "$_dir/ld.lld" "$_dir/gnu-time"
+}
+
+write_mock_tools "$WORK/bin"
+
+checks=0
+run_expect() {
+    _re_name=$1
+    _re_want_rc=$2
+    _re_want_prefix=$3
+    shift 3
+    _re_out="$WORK/${_re_name}.out"
+    _re_err="$WORK/${_re_name}.err"
+    _re_rc=0
+    "$@" >"$_re_out" 2>"$_re_err" || _re_rc=$?
+    if [ "$_re_rc" -ne "$_re_want_rc" ]; then
+        echo "FAIL — $_re_name: expected rc=$_re_want_rc, got rc=$_re_rc" >&2
+        cat "$_re_out" >&2
+        cat "$_re_err" >&2
+        exit 1
+    fi
+    _re_last=$(tail -n 1 "$_re_out" 2>/dev/null || printf '')
+    case "$_re_last" in
+        "$_re_want_prefix"*) ;;
+        *)
+            echo "FAIL — $_re_name: expected last line prefix '$_re_want_prefix', got '$_re_last'" >&2
+            cat "$_re_out" >&2
+            exit 1
+            ;;
+    esac
+    checks=$((checks + 1))
+}
+
+# 1. Built-in --selftest passes
+run_expect selftest 0 "PASS — selftest " \
+    sh "$GUARD" --selftest
+
+# 2. Portable fallback PASS (no /usr/bin/time needed)
+run_expect pass_portable 0 "PASS — " \
+    env CLANG="$WORK/bin/clang" LLVM_NM="$WORK/bin/llvm-nm" LD_LLD="$WORK/bin/ld.lld" \
+        SIMPLE_SSP_TIMING_MODE=portable \
+        sh "$GUARD" --root "$WORK/repo"
+grep -Fq 'timing_mode=portable rss_measured=0' "$WORK/pass_portable.out"
+grep -Fq 'baseline_link_max_rss_kib=unavailable' "$WORK/pass_portable.out"
+
+# 3. GNU time mode PASS
+run_expect pass_gnu_time 0 "PASS — " \
+    env CLANG="$WORK/bin/clang" LLVM_NM="$WORK/bin/llvm-nm" LD_LLD="$WORK/bin/ld.lld" \
+        TIME_BIN="$WORK/bin/gnu-time" SIMPLE_SSP_TIMING_MODE=gnu_time \
+        sh "$GUARD" --root "$WORK/repo"
+grep -Fq 'timing_mode=gnu_time rss_measured=1' "$WORK/pass_gnu_time.out"
+grep -Fq 'baseline_link_max_rss_kib=1024' "$WORK/pass_gnu_time.out"
+
+# 4. FAIL cases (sabotaged linkage, symbols, size, handler, RSS)
+run_expect fail_undef 1 "FAIL — " \
+    env CLANG="$WORK/bin/clang" LLVM_NM="$WORK/bin/llvm-nm" LD_LLD="$WORK/bin/ld.lld" \
+        SIMPLE_SSP_TIMING_MODE=portable MOCK_OMIT_UNDEF_FAIL=1 \
+        sh "$GUARD" --root "$WORK/repo"
+
+run_expect fail_neg_link 1 "FAIL — " \
+    env CLANG="$WORK/bin/clang" LLVM_NM="$WORK/bin/llvm-nm" LD_LLD="$WORK/bin/ld.lld" \
+        SIMPLE_SSP_TIMING_MODE=portable MOCK_ALLOW_MISSING_RUNTIME_LINK=1 \
+        sh "$GUARD" --root "$WORK/repo"
+
+run_expect fail_def_guard 1 "FAIL — " \
+    env CLANG="$WORK/bin/clang" LLVM_NM="$WORK/bin/llvm-nm" LD_LLD="$WORK/bin/ld.lld" \
+        SIMPLE_SSP_TIMING_MODE=portable MOCK_OMIT_DEF_GUARD=1 \
+        sh "$GUARD" --root "$WORK/repo"
+
+run_expect fail_size_delta 1 "FAIL — " \
+    env CLANG="$WORK/bin/clang" LLVM_NM="$WORK/bin/llvm-nm" LD_LLD="$WORK/bin/ld.lld" \
+        SIMPLE_SSP_TIMING_MODE=portable MOCK_OVERSIZED_SSP_ELF=1 \
+        sh "$GUARD" --root "$WORK/repo"
+
+run_expect fail_handler_zero 1 "FAIL — " \
+    env CLANG="$WORK/bin/clang" LLVM_NM="$WORK/bin/llvm-nm" LD_LLD="$WORK/bin/ld.lld" \
+        SIMPLE_SSP_TIMING_MODE=portable MOCK_HANDLER_RETURNS_ZERO=1 \
+        sh "$GUARD" --root "$WORK/repo"
+
+run_expect fail_handler_silent 1 "FAIL — " \
+    env CLANG="$WORK/bin/clang" LLVM_NM="$WORK/bin/llvm-nm" LD_LLD="$WORK/bin/ld.lld" \
+        SIMPLE_SSP_TIMING_MODE=portable MOCK_HANDLER_SILENT=1 \
+        sh "$GUARD" --root "$WORK/repo"
+
+run_expect fail_rss_budget 1 "FAIL — " \
+    env CLANG="$WORK/bin/clang" LLVM_NM="$WORK/bin/llvm-nm" LD_LLD="$WORK/bin/ld.lld" \
+        TIME_BIN="$WORK/bin/gnu-time" SIMPLE_SSP_TIMING_MODE=gnu_time MOCK_SSP_RSS_HIGH=1 \
+        sh "$GUARD" --root "$WORK/repo"
+
+# 5. ERROR cases (missing tools, missing cxxabi source, unsupported target, bad args)
+run_expect err_missing_cc 2 "ERROR — nothing was checked" \
+    env CLANG="$WORK/bin/no-such-clang" LLVM_NM="$WORK/bin/llvm-nm" LD_LLD="$WORK/bin/ld.lld" \
+        sh "$GUARD" --root "$WORK/repo"
+
+run_expect err_missing_nm 2 "ERROR — nothing was checked" \
+    env CLANG="$WORK/bin/clang" LLVM_NM="$WORK/bin/no-such-nm" LD_LLD="$WORK/bin/ld.lld" \
+        sh "$GUARD" --root "$WORK/repo"
+
+run_expect err_missing_ld 2 "ERROR — nothing was checked" \
+    env CLANG="$WORK/bin/clang" LLVM_NM="$WORK/bin/llvm-nm" LD_LLD="$WORK/bin/no-such-ld" \
+        sh "$GUARD" --root "$WORK/repo"
+
+run_expect err_missing_cxxabi 2 "ERROR — nothing was checked" \
+    env CLANG="$WORK/bin/clang" LLVM_NM="$WORK/bin/llvm-nm" LD_LLD="$WORK/bin/ld.lld" \
+        sh "$GUARD" --root "$WORK/empty_repo"
+
+run_expect err_unsupported_target 2 "ERROR — nothing was checked" \
+    env CLANG="$WORK/bin/clang" LLVM_NM="$WORK/bin/llvm-nm" LD_LLD="$WORK/bin/ld.lld" \
+        SIMPLE_SSP_TIMING_MODE=portable MOCK_CLANG_UNSUPPORTED_TARGET=1 \
+        sh "$GUARD" --root "$WORK/repo"
+
+run_expect err_bad_arg 2 "ERROR — nothing was checked" \
+    sh "$GUARD" --bogus-flag
+
+printf 'PASS — %s SimpleOS SSP linkage guard test case(s) checked (host_os=%s, exe_suffix=%s)\n' \
+    "$checks" "$HOST_OS_VAL" "${EXE_SUFFIX:-none}"
