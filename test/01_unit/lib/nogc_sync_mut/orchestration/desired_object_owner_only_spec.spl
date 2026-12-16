@@ -1,21 +1,26 @@
 # @req HOST-02
-# desired_object_put_v1 publishes through file_atomic_write_mode(_, _, 0o600), which is
-# not owner-only on Windows by itself; the object must be restricted afterwards.
+# desired_object_put_v1 must leave the object owner-only even when it already exists
+# (retry after a failed restrict). The Windows seed's atomic writer already applies a
+# protected DACL, so the discriminating case pre-creates the object with a plain write.
 # @cover src/lib/nogc_sync_mut/orchestration/desired_input_objects_v1.spl
 use std.spec.*
 use std.nogc_sync_mut.orchestration.desired_input_objects_v1.desired_object_put_v1
 use std.nogc_sync_mut.sosix.secret_file_v1.secret_file_is_owner_only_v1
 use std.nogc_sync_mut.platform.temp_dir
+use std.nogc_sync_mut.io.file_ops.file_atomic_write
 use std.io_runtime.{dir_create_all, dir_remove_all, getpid}
 use std.common.crypto.sha256.sha256_text
 
 describe "desired object publication is owner-only":
-    it "restricts the published object file":
+    it "restricts an already-existing unrestricted object on retry":
         val root = temp_dir() + "/desired-owner-only-" + getpid().to_text()
         dir_remove_all(root)
-        expect(dir_create_all(root)).to_equal(true)
+        expect(dir_create_all(root + "/desired-input-objects")).to_equal(true)
         val bytes = "desired-object-bytes"
         val digest = sha256_text(bytes)
+        val path = root + "/desired-input-objects/" + digest + ".sdn"
+        expect(file_atomic_write(path, bytes)).to_equal(true)
+        expect(secret_file_is_owner_only_v1(path)).to_equal(false)
         expect(desired_object_put_v1(root, digest, bytes, 1024).is_ok()).to_equal(true)
-        expect(secret_file_is_owner_only_v1(root + "/desired-input-objects/" + digest + ".sdn")).to_equal(true)
+        expect(secret_file_is_owner_only_v1(path)).to_equal(true)
         dir_remove_all(root)

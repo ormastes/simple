@@ -116,11 +116,26 @@ before the hard link / no-replace publish. Fixed: `app/ci/pipeline_runner.spl`
 `controller_dispatch_config_v1.spl`, `desired_input_objects_v1.spl`,
 `host_execution_archive_v3.spl`, `host_execution_intent_v1.spl`,
 `host_execution_observation_v2.spl` (2 sites).
-Spec: `controller_dispatch_config_spec.spl` file-mode assertions now use
-`secret_file_is_owner_only_v1`; new `desired_object_owner_only_spec.spl` (1/1).
-UNVERIFIED: that spec also passes with the fix removed on this seed, i.e. the seed's
-atomic writer was already owner-only; it guards the helper call, not a seed gap.
+Retry path: the four existing-file branches (desired object, archive, intent,
+observation) now also restrict an already-present file, so a failed restrict is
+sticky across retries. Staged files are removed on every failure path.
+Window: direct-to-path sites (`pipeline_runner.spl:339-340`, `oci_runtime_v1.spl:1825/1871`,
+`engine_exec_record_v3.spl:109`, `host_execution_observation_v2.spl:217`) restrict
+AFTER the atomic publish, so every overwrite has a window (same as #17463).
+Spec: `controller_dispatch_config_spec.spl` file-mode assertions use
+`secret_file_is_owner_only_v1`, but `controller_dispatch_config_v1` is unobservable on
+Windows: the module fails closed at `file_mode_bits(root) != 0o700` (line 47). New
+`desired_object_owner_only_spec.spl` pre-creates the object unrestricted, calls
+`desired_object_put_v1`, asserts owner-only afterwards; 1/1 on the Windows seed only,
+and it fails 0/1 with the exists-branch restrict removed. The seed's atomic writer
+already applies a protected DACL (`interpreter_extern/file_io.rs` ~1583-1610), so the
+gap closed here is the retry/exists path and non-seed writers.
 Still OPEN: private directories (`file_mode_bits(root) != 0o700` in
-`controller_dispatch_config_v1.spl:46`, `local_authority_policy_v1.spl:126`); the
-dispatch spec still fails 8/9 on Windows with `dispatch-root-not-private` before and
-after this change. Other specs' `file_mode_bits == 0o600` assertions untouched.
+`controller_dispatch_config_v1.spl:47`, `io/local_authority_policy_v1.spl:126`); the
+dispatch spec still fails 8/9 on Windows with `dispatch-root-not-private`. Durable gap:
+the native Rust runtime (`src/compiler_rust/runtime/src/value/sffi/file_io/file_ops.rs`
+~:637) only sets the read-only bit for the mode.
+`rt_package_chmod` weak fallback (`runtime_core_host_services.c` ~:185): POSIX does a real
+chmod (0 / -1); the pre-fa97ebcaa21 core-only weak variant and the `_WIN32` branch return 0
+unconditionally, so a core-only link reports success without restricting. Not changed;
+`secret_file_restrict_v1` avoids it on Windows by using the ACL path.
