@@ -1,5 +1,7 @@
 # simple.nvim
 
+> **Canonical repository:** [ormastes/simple.nvim](https://github.com/ormastes/simple.nvim) (see [doc/07_guide/app/ecosystem/neovim.md](../../../doc/07_guide/app/ecosystem/neovim.md), the [Simply catalog page](https://ormastes.github.io/simply/projects/simple.nvim/), and [repo_split_cohort1_handoff_2026-12-16.sdn](../../../doc/03_plan/infra/ecosystem_presentation/repo_split_cohort1_handoff_2026-12-16.sdn)). This in-tree copy includes additional editor-marker and test-lens modules under separate embedded-plugin review prior to reconciliation.
+
 Neovim plugin for the [Simple programming language](https://github.com/ormastes/simple).
 
 ## Features
