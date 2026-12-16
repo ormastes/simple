@@ -66,6 +66,15 @@ if not exist "%SIMPLE_RUNTIME%" (
     echo error: no admitted simple_mcp_server.exe and no runtime at %SIMPLE_RUNTIME% 1>&2
     exit /b 127
 )
+rem Loud on stderr (before the per-process log redirect below): this branch
+rem interprets src\app\mcp\main.spl, which cold-loads the ~915-file compiler
+rem closure on EVERY start (minutes, multi-GB working set). The fix
+rem is a native simple_mcp_server.exe shipped in the RC, see
+rem doc/08_tracking/bug/db/2026-12-16_mcp_run_main_spl_triggers_scv_source_closure_build_multi_gb_rss.sdn
+rem and mcp_native_server_exe_not_shipped_in_rc_2026-12-16. SIMPLE_MCP_SOURCE_WARNING=0 silences it.
+if not "%SIMPLE_MCP_SOURCE_WARNING%"=="0" 1>&2 echo WARNING: simple_mcp_server: no admitted native %EXE%; falling back to interpreting src\app\mcp\main.spl
+if not "%SIMPLE_MCP_SOURCE_WARNING%"=="0" 1>&2 echo WARNING: this cold-loads the compiler source closure on every start: slow startup and multi-GB RSS
+if not "%SIMPLE_MCP_SOURCE_WARNING%"=="0" 1>&2 echo WARNING: deploy a native simple_mcp_server.exe with its .sha256 sidecar to avoid this
 if "%SIMPLE_LIB%"=="" set "SIMPLE_LIB=%~dp0..\src"
 rem Same default as bin\simple_lsp_mcp_server.cmd. On the source path this is
 rem CORRECTNESS, not tuning: under the Rust seed's default JIT the explicit
