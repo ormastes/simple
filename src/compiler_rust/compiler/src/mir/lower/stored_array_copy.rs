@@ -63,6 +63,7 @@ use super::lowering_core::{MirLowerResult, MirLowerer};
 use crate::hir::{HirExpr, HirExprKind, HirStmt, HirType, TypeId};
 use crate::mir::effects::CallTarget;
 use crate::mir::instructions::{MirInst, VReg};
+use crate::mir::Terminator;
 
 /// Builtin array methods that write their receiver in place. Any other
 /// method on an array receiver (`len`, `sum`, `contains`, `map`, ..) reads it.
@@ -1411,9 +1412,16 @@ impl<'a> MirLowerer<'a> {
     }
 
     /// Give the array fields at `paths` of the fresh struct copy `dest` (of
-    /// type `ty`) private buffers (`decide_struct`).
+    /// type `ty`, copied from `src`) private buffers (`decide_struct`).
+    ///
+    /// `src` can be nil: a dict-miss or absent optional read stored at a
+    /// struct-typed place (`val e = self.env[k]` before `e.?`). The field
+    /// reads run only when `src` is present; loading field 0 of the nil copy
+    /// was the Stage 2 SEGV in `_bind_module_constants`
+    /// (native_build_module_level_binding_segv_bind_module_constants_2026-12-16).
     pub(super) fn copy_struct_array_fields(
         &mut self,
+        src: VReg,
         dest: VReg,
         ty: TypeId,
         paths: &[Vec<usize>],
@@ -1421,6 +1429,27 @@ impl<'a> MirLowerer<'a> {
         let Some(registry) = self.type_registry else {
             return Ok(());
         };
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let (present_id, merge_id) = self.with_func(|func, current_block| {
+            let present = func.new_vreg();
+            let present_id = func.new_block();
+            let merge_id = func.new_block();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::Call {
+                dest: Some(present),
+                target: CallTarget::from_name("rt_is_some"),
+                args: vec![src],
+            });
+            block.terminator = Terminator::Branch {
+                cond: present,
+                then_block: present_id,
+                else_block: merge_id,
+            };
+            (present_id, merge_id)
+        })?;
+        self.set_current_block(present_id)?;
         for path in paths {
             // Resolve the owner and field type of every step first.
             let mut steps = Vec::new();
@@ -1476,7 +1505,8 @@ impl<'a> MirLowerer<'a> {
                 }
             })?;
         }
-        Ok(())
+        self.finalize_block_jump(merge_id)?;
+        self.set_current_block(merge_id)
     }
 
     /// `rt_array_copy` of a stored array local planned above.

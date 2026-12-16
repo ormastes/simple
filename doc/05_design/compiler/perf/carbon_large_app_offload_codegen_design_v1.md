@@ -27,7 +27,7 @@ In `src/app/cli/native_build_main.spl`:
    - Admitted pack modules are marked `PREBUILT_ZERO_CODEGEN` and registered directly into `LinkerTransportPlanV1` as `OBJ_INPUT_ARCHIVE` + `OBJ_BACKING_PINNED_FILE_RANGE` (`ObjectHandoffDescriptorV1`).
 3. **Unified `UnitInventoryManifestV1` Construction (Both `--entry` and `--entry-closure`):**
    - When `--entry-closure` is present: populate `UnitInventoryManifestV1` from `compiler_source_authority_selected_scope_v1` filtered by closure roots (minus `PREBUILT_ZERO_CODEGEN` packs).
-   - When `--entry-closure` is absent (positional `--entry` + `--source` roots): populate `UnitInventoryManifestV1` directly from the same SCV authority source inventory (`selected_scope_paths`), eliminating the `worker_hir_pool_skip_without_closure_v1` bypass.
+   - When `--entry-closure` is absent (positional `--entry` + `--source` roots): populate `UnitInventoryManifestV1` from the same SCV authority source inventory (`selected_scope_paths`), filtered by the published parse closure when the coordinator published one (it does for every pooled build; with none published the whole scope is kept), eliminating the `worker_hir_pool_skip_without_closure_v1` bypass.
 4. **Incremental Plan & `DirectFastPathDecisionV1` Cutoff:**
    - Run `file_worker_inc_prepare_with_snapshot_v1` (`native_file_worker_incremental_io_v1.spl`) against `FILE_WORKER_INC_MANIFEST_VERSION_V2`.
    - Pass `(total_modules, reused, dirty_modules, dirty_bytes)` to `direct_fast_path_decide_v1`:

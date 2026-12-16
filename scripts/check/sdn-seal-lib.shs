@@ -201,6 +201,54 @@ _csm_native_chunk() {
     done
 }
 
+# _csm_xxh3_filelist <outfile> <file>... -> rc 0 and every digest appended, or
+# rc 2 with <outfile> untouched (caller falls back to the 80-file chunk path).
+# One cygpath, one awk and one xxhsum process for ALL files via a list file
+# (`xxhsum --filelist`), instead of three processes per 80-file argv chunk:
+# on Windows process start-up, not hashing, dominated the owner check
+# (windows_bug_shard_owner_check_perf_2026_12_07). Same parser, same CR rule,
+# same exact-count check as _csm_native_chunk.
+_csm_xxh3_filelist() {
+    _fo=$1; shift
+    [ "${CSM_XXH3_FILELIST:-1}" = 1 ] || return 2
+    for _bf in "$@"; do
+        case "$_bf" in *'
+'*) return 2 ;; esac
+        [ -f "$_bf" ] && [ -r "$_bf" ] || return 2
+    done
+    _fl=$(mktemp) || return 2
+    printf '%s\n' "$@" > "$_fl" || { rm -f "$_fl"; return 2; }
+    if command -v cygpath >/dev/null 2>&1; then
+        cygpath -m -f "$_fl" > "$_fl.m" 2>/dev/null && mv -f "$_fl.m" "$_fl" || { rm -f "$_fl" "$_fl.m"; return 2; }
+        [ "$(wc -l < "$_fl" | tr -d ' ')" -eq $# ] || { rm -f "$_fl"; return 2; }
+    fi
+    # CR-bearing files hash LF-normalized: leave those to the per-file path.
+    _cr_hit=$(awk 'BEGIN{BINMODE=3; while ((getline f < ARGV[1]) > 0) { while ((r = (getline l < f)) > 0) if (l ~ /\r/) { print f; exit 0 }; if (r < 0) { print "ERR"; exit 0 }; close(f) } }' "$_fl" 2>/dev/null) || _cr_hit=ERR
+    [ -z "$_cr_hit" ] || { rm -f "$_fl"; return 2; }
+    # The list file itself also needs the native spelling: Git Bash and an
+    # MSYS2 xxhsum mount /tmp differently.
+    _flp=$_fl
+    if command -v cygpath >/dev/null 2>&1; then _flp=$(cygpath -m "$_fl") || { rm -f "$_fl"; return 2; }; fi
+    _raw=$(xxhsum -H3 --filelist "$_flp" 2>/dev/null) || { rm -f "$_fl"; return 2; }
+    rm -f "$_fl"
+    _parsed=$(printf '%s\n' "$_raw" | awk -v n="$#" '
+        {
+            line = $0
+            sub(/^\\/, "", line)
+            if (line ~ / = [0-9a-f]+$/) {
+                sub(/^.* = /, "", line); h = line
+            } else {
+                sub(/[ \t].*$/, "", line); sub(/^XXH3_/, "", line); h = line
+            }
+            if (length(h) != 16 || h !~ /^[0-9a-f]+$/) exit 1
+            print h; c++
+        }
+        END { if (c != n) exit 1 }
+    ') || return 2
+    printf '%s\n' "$_parsed" >> "$_fo" || return 1
+    return 0
+}
+
 # csm_hash_batch <algo> <outfile> <file>... -> one lowercase hex per input, in
 # input order, one per line. Vectorized for xxh3/blake3, chunked to stay well
 # below Windows argv limits. Fail closed (rc 1) on unreadable files or wrong count.
@@ -222,6 +270,10 @@ csm_hash_batch() {
             # gate selftest (empty-input digests below) so they cannot disagree
             # silently. SDN_SEAL_HASHER=simple forces the CLI.
             if [ "${SDN_SEAL_HASHER:-}" != simple ] && csm_native_hasher "$_ba"; then
+                if [ "$_ba" = xxh3 ] && [ $# -gt 80 ]; then
+                    _csm_xxh3_filelist "$_bo" "$@"; _flrc=$?
+                    [ "$_flrc" -eq 2 ] || return "$_flrc"
+                fi
                 while [ $# -gt 80 ]; do
                     _csm_native_chunk "$_ba" "$_bo" \
                         "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" "${10}" \
