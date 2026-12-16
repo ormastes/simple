@@ -10,6 +10,8 @@ rem to ONE process-global %TEMP%\simple_mcp_server.err; the second client
 rem (Codex + Claude Code) then died with "The process cannot access the file
 rem because it is being used by another process" and never answered.
 set "REL=%~dp0release\x86_64-pc-windows-msvc"
+rem Default Windows lane is llvm-mingw (gnu triple); deploy-gh-rc-local.shs installs there.
+if exist "%~dp0release\x86_64-pc-windows-gnu\simple_mcp_server.exe" set "REL=%~dp0release\x86_64-pc-windows-gnu"
 set "EXE=%REL%\simple_mcp_server.exe"
 if not "%SIMPLE_MCP_NATIVE%"=="" set "EXE=%SIMPLE_MCP_NATIVE%"
 if "%SIMPLE_LOG%"=="" set "SIMPLE_LOG=error"
