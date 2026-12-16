@@ -753,6 +753,23 @@ impl Lowerer {
         }
     }
 
+    pub(in crate::hir::lower) fn guarded_payload_inner(&self, expr: &HirExpr, ctx: &FunctionContext) -> Option<TypeId> {
+        let HirExprKind::Local(index) = expr.kind else { return None };
+        if !ctx.presence_guarded.contains(&index) {
+            return None;
+        }
+        let inner = self
+            .module
+            .types
+            .optional_inner(expr.ty)
+            .or_else(|| self.optional_enum_payload_inner(expr.ty))?;
+        match self.module.types.get(inner) {
+            Some(HirType::Struct { .. } | HirType::Tuple(_)) => Some(inner),
+            Some(HirType::Enum { name, .. }) if name != "Option" => Some(inner),
+            _ => None,
+        }
+    }
+
     /// The narrowed name written into a slot of declared type `slot`: the
     /// original Option for a `T?` slot, the payload for any other typed slot,
     /// the `T?` view when the slot has no type of its own.
@@ -767,7 +784,18 @@ impl Lowerer {
         } else if matches!(self.module.types.get(slot), Some(HirType::String | HirType::Array { .. })) {
             self.guarded_sequence_read(expr, ctx)
         } else {
-            Self::narrowed_view_retarget(expr, false, ctx)
+            let expr = Self::narrowed_view_retarget(expr, false, ctx);
+            if self.guarded_payload_inner(&expr, ctx) == Some(slot) {
+                HirExpr {
+                    kind: HirExprKind::BuiltinCall {
+                        name: "rt_unwrap_or_self".to_string(),
+                        args: vec![expr],
+                    },
+                    ty: slot,
+                }
+            } else {
+                expr
+            }
         }
     }
 

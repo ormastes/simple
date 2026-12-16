@@ -38,45 +38,72 @@ fn absence_guard_subject_expr(expr: &Expr) -> Option<&str> {
     }
 }
 
+/// Subject name of a single presence test (`x != nil`, `nil != x`,
+/// `x.is_some()`, `x.?`).
+fn presence_guard_subject_expr(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Binary { op: ast::BinOp::NotEq, left, right } => match (left.as_ref(), right.as_ref()) {
+            (Expr::Identifier(name), Expr::Nil) | (Expr::Nil, Expr::Identifier(name)) => Some(name.as_str()),
+            _ => None,
+        },
+        Expr::MethodCall { receiver, method, args, .. } if method == "is_some" && args.is_empty() => {
+            match receiver.as_ref() {
+                Expr::Identifier(name) => Some(name.as_str()),
+                _ => None,
+            }
+        }
+        Expr::ExistsCheck(inner) => match inner.as_ref() {
+            Expr::Identifier(name) => Some(name.as_str()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn push_unique_guard<'a>(out: &mut Vec<&'a str>, name: &'a str) {
+    if !out.contains(&name) {
+        out.push(name);
+    }
+}
+
+/// Subject names proven present when `expr` is FALSE (`x.is_none()`,
+/// `not x.?`, `x == nil`, `nil == x`, `not (single presence)`, or disjunctions
+/// via `or`: `not (A or B) == (not A) and (not B)`).
+pub(in crate::hir::lower) fn collect_absence_guard_subjects<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
+    match expr {
+        Expr::Binary { op: ast::BinOp::Or, left, right } => {
+            collect_absence_guard_subjects(left, out);
+            collect_absence_guard_subjects(right, out);
+        }
+        Expr::Unary { op: ast::UnaryOp::Not, operand } => {
+            if let Some(name) = presence_guard_subject_expr(operand) {
+                push_unique_guard(out, name);
+            }
+        }
+        _ => {
+            if let Some(name) = absence_guard_subject_expr(expr) {
+                push_unique_guard(out, name);
+            }
+        }
+    }
+}
+
 /// Subject names proven present by a condition (`x != nil`, `nil != x`,
 /// `x.is_some()`, `x.?`, `not (absence)`, or conjunctions via `and`).
-fn collect_presence_guard_subjects<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
+pub(in crate::hir::lower) fn collect_presence_guard_subjects<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
     match expr {
         Expr::Binary { op: ast::BinOp::And, left, right } => {
             collect_presence_guard_subjects(left, out);
             collect_presence_guard_subjects(right, out);
         }
-        Expr::Binary { op: ast::BinOp::NotEq, left, right } => {
-            let name = match (left.as_ref(), right.as_ref()) {
-                (Expr::Identifier(name), Expr::Nil) | (Expr::Nil, Expr::Identifier(name)) => Some(name.as_str()),
-                _ => None,
-            };
-            if let Some(name) = name.filter(|n| !out.contains(n)) {
-                out.push(name);
-            }
-        }
-        Expr::MethodCall { receiver, method, args, .. } if method == "is_some" && args.is_empty() => {
-            if let Expr::Identifier(name) = receiver.as_ref() {
-                if !out.contains(&name.as_str()) {
-                    out.push(name.as_str());
-                }
-            }
-        }
-        Expr::ExistsCheck(inner) => {
-            if let Expr::Identifier(name) = inner.as_ref() {
-                if !out.contains(&name.as_str()) {
-                    out.push(name.as_str());
-                }
-            }
-        }
         Expr::Unary { op: ast::UnaryOp::Not, operand } => {
-            if let Some(name) = absence_guard_subject_expr(operand) {
-                if !out.contains(&name) {
-                    out.push(name);
-                }
+            collect_absence_guard_subjects(operand, out);
+        }
+        _ => {
+            if let Some(name) = presence_guard_subject_expr(expr) {
+                push_unique_guard(out, name);
             }
         }
-        _ => {}
     }
 }
 
@@ -135,12 +162,12 @@ fn presence_after_if_subjects(node: &Node) -> Vec<&str> {
     if if_stmt.let_pattern.is_some() || !block_diverges(&if_stmt.then_block) {
         return out;
     }
-    out.extend(absence_guard_subject_expr(&if_stmt.condition));
+    collect_absence_guard_subjects(&if_stmt.condition, &mut out);
     for (pattern, condition, body) in &if_stmt.elif_branches {
         if pattern.is_some() || !block_diverges(body) {
             break;
         }
-        out.extend(absence_guard_subject_expr(condition));
+        collect_absence_guard_subjects(condition, &mut out);
     }
     out
 }
@@ -151,15 +178,16 @@ fn presence_after_if_subjects(node: &Node) -> Vec<&str> {
 /// its own body. An `elif val` branch adds nothing for later branches.
 type ElifGuards<'a> = (Vec<Vec<&'a str>>, Vec<&'a str>);
 fn elif_chain_guards<'a>(main: Option<&'a Expr>, branches: &'a [(Option<Pattern>, Expr, ast::Block)]) -> ElifGuards<'a> {
-    let mut negated: Vec<&str> = main.and_then(absence_guard_subject_expr).into_iter().collect();
+    let mut negated: Vec<&str> = Vec::new();
+    if let Some(m) = main {
+        collect_absence_guard_subjects(m, &mut negated);
+    }
     let mut per_branch = Vec::with_capacity(branches.len());
     for (pattern, condition, _) in branches {
         let mut guards = negated.clone();
         if pattern.is_none() {
             collect_presence_guard_subjects(condition, &mut guards);
-            if let Some(name) = absence_guard_subject_expr(condition).filter(|n| !negated.contains(n)) {
-                negated.push(name);
-            }
+            collect_absence_guard_subjects(condition, &mut negated);
         }
         per_branch.push(guards);
     }
@@ -2166,7 +2194,8 @@ impl Lowerer {
                         elif_chain_guards(Some(&if_stmt.condition), &if_stmt.elif_branches);
                     let else_block = if let Some(eb) = &if_stmt.else_block {
                         if if_stmt.elif_branches.is_empty() {
-                            let else_guards: Vec<&str> = absence_guard_subject_expr(&if_stmt.condition).into_iter().collect();
+                            let mut else_guards = Vec::new();
+                            collect_absence_guard_subjects(&if_stmt.condition, &mut else_guards);
                             Some(self.lower_guarded_block(eb, &else_guards, ctx)?)
                         } else {
                             // Generic E1003 path only: no payload rebinding after an `elif`.
