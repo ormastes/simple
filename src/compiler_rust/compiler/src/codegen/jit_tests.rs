@@ -943,3 +943,151 @@ fn probe() -> i64:
     let v = unsafe { jit.call_i64_void("probe").expect("run empty text presence fixture") };
     assert_eq!(v, 1001, "expected Some(\"\")=1, bare \"\"=0, Ok(\"\")=0, Ok(\"x\")=1");
 }
+
+#[test]
+fn presence_narrowed_trait_args_keep_vtable_and_any_keeps_option() {
+    let source = r#"
+trait Backend:
+    fn code() -> i64
+
+struct Soft:
+    id: i64
+
+impl Backend for Soft:
+    fn code() -> i64:
+        self.id + 1000
+
+fn dispatch_prior(b: Backend) -> i64:
+    b.code()
+
+fn take_any_is_some(x: any) -> i64:
+    if x.?:
+        1
+    else:
+        0
+
+fn take_opt_trait_present(b: Backend?) -> i64:
+    if b.is_some():
+        10
+    else:
+        0
+
+fn via_named_and_forward(o: Soft?) -> i64:
+    if not o.?:
+        return -1
+    val a = dispatch_prior(b: o)
+    val b = dispatch_fwd(o)
+    val c = take_any_is_some(o)
+    val d = take_opt_trait_present(o)
+    a + b + c + d
+
+fn dispatch_fwd(b: Backend) -> i64:
+    b.code()
+
+fn probe() -> i64:
+    via_named_and_forward(Some(Soft(id: 7)))
+"#;
+    let jit = jit_compile_lenient(source).expect("compile trait/any narrowing fixture");
+    let v = unsafe { jit.call_i64_void("probe").expect("execute trait/any narrowing fixture") };
+    assert_eq!(v, 1007 + 1007 + 1 + 10);
+}
+
+#[test]
+fn presence_narrowed_trait_args_in_methods_dyn_and_static() {
+    let source = r#"
+trait Backend:
+    fn code() -> i64
+
+trait Runner:
+    fn run_trait(b: Backend) -> i64
+
+struct Soft:
+    id: i64
+
+impl Backend for Soft:
+    fn code() -> i64:
+        self.id + 100
+
+struct StructRunner:
+    bias: i64
+
+impl StructRunner:
+    fn run(b: Backend) -> i64:
+        self.bias + b.code()
+
+    fn take_opt(b: Backend?) -> i64:
+        if b.is_some():
+            20
+        else:
+            0
+
+    fn take_any(x: any) -> i64:
+        if x.?:
+            3
+        else:
+            0
+
+    static fn run_static(b: Backend) -> i64:
+        b.code() + 200
+
+impl Runner for StructRunner:
+    fn run_trait(b: Backend) -> i64:
+        self.bias + b.code() + 300
+
+class ClassRunner:
+    bias: i64
+
+impl ClassRunner:
+    fn run(b: Backend) -> i64:
+        self.bias + b.code() + 400
+
+fn dispatch_dyn(b: dyn Backend) -> i64:
+    b.code() + 500
+
+fn take_opt_dyn(b: (dyn Backend)?) -> i64:
+    if b.is_some():
+        40
+    else:
+        0
+
+fn via_trait_runner(tr: Runner, o: Soft?) -> i64:
+    if not o.?:
+        return -1
+    val t1 = tr.run_trait(o)
+    val t2 = tr.run_trait(b: o)
+    t1 + t2
+
+fn check_all(o: Soft?) -> i64:
+    if not o.?:
+        return -1
+    val sr = StructRunner(bias: 1)
+    val cr = ClassRunner(bias: 2)
+    val s1 = sr.run(o)
+    val s2 = sr.run(b: o)
+    val s3 = sr.take_opt(o)
+    val s4 = sr.take_any(o)
+    val c1 = cr.run(o)
+    val st1 = StructRunner.run_static(o)
+    val st2 = StructRunner.run_static(b: o)
+    val d1 = dispatch_dyn(o)
+    val d2 = take_opt_dyn(o)
+    val tr = via_trait_runner(sr, o)
+    s1 + s2 + s3 + s4 + c1 + st1 + st2 + d1 + d2 + tr
+
+fn probe() -> i64:
+    check_all(Some(Soft(id: 7)))
+"#;
+    let jit = jit_compile_lenient(source).expect("compile trait/method/static/dyn narrowing fixture");
+    let v = unsafe { jit.call_i64_void("probe").expect("execute trait/method/static/dyn narrowing fixture") };
+    let expected = (1 + 107)
+        + (1 + 107)
+        + 20
+        + 3
+        + (2 + 107 + 400)
+        + (107 + 200)
+        + (107 + 200)
+        + (107 + 500)
+        + 40
+        + ((1 + 107 + 300) + (1 + 107 + 300));
+    assert_eq!(v, expected);
+}

@@ -292,11 +292,22 @@ pub struct Lowerer {
     /// forward callee's `x: T?` slot as a required `T`.
     /// doc/08_tracking/bug/seed_option_arg_false_positive_on_optional_param_2026-12-15.md
     pub(super) fn_param_optional_slots: HashMap<String, Vec<bool>>,
+    /// Which declared parameters are explicitly traits (`dyn Trait` or an
+    /// imported function parameter naming an imported `Node::Trait`), parallel
+    /// to `fn_param_type_names`. Used when the trait definition is not in
+    /// `module.trait_infos` (e.g. `dyn Trait` or unimported trait from helper).
+    pub(super) fn_param_trait_slots: HashMap<String, Vec<bool>>,
     /// Same as `fn_param_type_names` for class/struct/impl/trait methods
     /// (including imported ones), keyed `Owner.method`, `self` excluded. The
     /// enum-slot check consumes it only for a receiver declared in the file
     /// being lowered; the float-into-int check consumes every row.
     pub(super) method_param_type_names: HashMap<String, Vec<Option<String>>>,
+    /// Which declared parameters are `T?`, parallel to `method_param_type_names`
+    /// and kept in lockstep under the same collision-empties rule.
+    pub(super) method_param_optional_slots: HashMap<String, Vec<bool>>,
+    /// Which declared method parameters are explicitly traits (`dyn Trait` or a
+    /// `Node::Trait` in an imported owner's file), parallel to `method_param_type_names`.
+    pub(super) method_param_trait_slots: HashMap<String, Vec<bool>>,
     /// Declared parameter NAMES of class/struct/impl/enum/trait methods
     /// (local and imported), keyed `Owner.method`, `self` excluded. Same
     /// collision rule as `method_param_type_names`: a disagreeing second row
@@ -711,7 +722,10 @@ impl Lowerer {
             fn_param_bool: HashMap::new(),
             fn_param_type_names: HashMap::new(),
             fn_param_optional_slots: HashMap::new(),
+            fn_param_trait_slots: HashMap::new(),
             method_param_type_names: HashMap::new(),
+            method_param_optional_slots: HashMap::new(),
+            method_param_trait_slots: HashMap::new(),
             method_param_names: HashMap::new(),
             fn_param_array_elems: HashMap::new(),
             method_param_array_elems: HashMap::new(),
@@ -854,7 +868,10 @@ impl Lowerer {
             fn_param_bool: HashMap::new(),
             fn_param_type_names: HashMap::new(),
             fn_param_optional_slots: HashMap::new(),
+            fn_param_trait_slots: HashMap::new(),
             method_param_type_names: HashMap::new(),
+            method_param_optional_slots: HashMap::new(),
+            method_param_trait_slots: HashMap::new(),
             method_param_names: HashMap::new(),
             fn_param_array_elems: HashMap::new(),
             method_param_array_elems: HashMap::new(),
@@ -1020,7 +1037,10 @@ impl Lowerer {
             fn_param_bool: HashMap::new(),
             fn_param_type_names: HashMap::new(),
             fn_param_optional_slots: HashMap::new(),
+            fn_param_trait_slots: HashMap::new(),
             method_param_type_names: HashMap::new(),
+            method_param_optional_slots: HashMap::new(),
+            method_param_trait_slots: HashMap::new(),
             method_param_names: HashMap::new(),
             fn_param_array_elems: HashMap::new(),
             method_param_array_elems: HashMap::new(),

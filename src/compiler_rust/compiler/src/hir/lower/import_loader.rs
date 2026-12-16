@@ -159,6 +159,34 @@ impl Lowerer {
         }
     }
 
+    fn imported_param_rows(
+        params: &[simple_parser::ast::Parameter],
+        items: &[Node],
+    ) -> (Vec<Option<String>>, Vec<bool>, Vec<bool>) {
+        if params.iter().any(|p| p.variadic) {
+            return (Vec::new(), Vec::new(), Vec::new());
+        }
+        let type_row = params
+            .iter()
+            .map(|p| Self::simple_param_type_name(p.ty.as_ref()))
+            .collect();
+        let opt_row = params
+            .iter()
+            .map(|p| matches!(p.ty.as_ref(), Some(simple_parser::ast::Type::Optional(_))))
+            .collect();
+        let trait_row = params
+            .iter()
+            .map(|p| match p.ty.as_ref() {
+                Some(simple_parser::ast::Type::DynTrait(_)) => true,
+                Some(simple_parser::ast::Type::Simple(name)) => items
+                    .iter()
+                    .any(|it| matches!(it, Node::Trait(t) if &t.name == name)),
+                _ => false,
+            })
+            .collect();
+        (type_row, opt_row, trait_row)
+    }
+
     /// Record an imported type's method parameter defaults under the same
     /// `Owner.method` key `collect_fn_param_defaults` uses for local types, so
     /// a cross-module method call with omitted trailing arguments is filled
@@ -177,7 +205,15 @@ impl Lowerer {
             } else {
                 &method.params[..]
             };
-            self.record_method_param_type_names(owner, &method.name, user_params, method.is_static);
+            let is_variadic = user_params.iter().any(|p| p.variadic);
+            let explicit_traits = (!is_variadic).then(|| Self::imported_param_rows(user_params, items).2);
+            self.record_method_param_type_names_with_traits(
+                owner,
+                &method.name,
+                user_params,
+                method.is_static,
+                explicit_traits.as_deref(),
+            );
             if user_params.iter().any(|p| p.default.is_some()) {
                 self.record_imported_method_default_row(owner, &method.name, user_params, items, own_consts);
             }
@@ -1074,6 +1110,33 @@ impl Lowerer {
                 if let Some(fn_ty) = self.imported_function_value_types.get(&original_name).copied() {
                     self.imported_function_value_types.insert(alias_name.clone(), fn_ty);
                 }
+                let imported_rows = items.iter().find_map(|item| match item {
+                    Node::Function(func_def) if func_def.name == original_name => {
+                        Some(Self::imported_param_rows(&func_def.params, items))
+                    }
+                    _ => None,
+                });
+                let resolved_rows = imported_rows.or_else(|| {
+                    (!self.own_declared_function_names.contains(&original_name)).then(|| {
+                        let type_row = self.fn_param_type_names.get(&original_name)?.clone();
+                        let opt_row = self.fn_param_optional_slots.get(&original_name).cloned().unwrap_or_default();
+                        let trait_row = self.fn_param_trait_slots.get(&original_name).cloned().unwrap_or_default();
+                        Some((type_row, opt_row, trait_row))
+                    })?
+                });
+                if let Some((type_row, opt_row, trait_row)) = resolved_rows {
+                    if !self.own_declared_function_names.contains(&alias_name) {
+                        self.merge_fn_param_signature_rows(alias_name.clone(), &type_row, &opt_row, &trait_row);
+                    }
+                    if let Some(target) = self
+                        .qualified_import_functions
+                        .as_ref()
+                        .and_then(|functions| functions.get(&alias_name))
+                        .cloned()
+                    {
+                        self.merge_fn_param_signature_rows(target, &type_row, &opt_row, &trait_row);
+                    }
+                }
                 self.record_generic_identity_param_alias(&original_name, &alias_name);
                 if self.extern_fn_names.contains(&original_name) {
                     self.extern_fn_names.insert(alias_name.clone());
@@ -1453,6 +1516,20 @@ impl Lowerer {
                             .or_insert(ufcs_sig);
                         let fn_ty = self.module.types.register(HirType::Function { params, ret: ret_ty });
                         self.imported_function_value_types.insert(func_def.name.clone(), fn_ty);
+                        if !self.own_declared_function_names.contains(&func_def.name) {
+                            let (type_row, opt_row, trait_row) = Self::imported_param_rows(&func_def.params, items);
+                            self.merge_fn_param_signature_rows(func_def.name.clone(), &type_row, &opt_row, &trait_row);
+                            if self.dependency_import_depth == 0 {
+                                if let Some(mangled) = self
+                                    .qualified_import_functions
+                                    .as_ref()
+                                    .and_then(|functions| functions.get(&func_def.name))
+                                    .cloned()
+                                {
+                                    self.merge_fn_param_signature_rows(mangled, &type_row, &opt_row, &trait_row);
+                                }
+                            }
+                        }
                         if func_def.is_pure() {
                             self.pure_functions.insert(func_def.name.clone());
                         }
@@ -1468,7 +1545,7 @@ impl Lowerer {
                 Node::Trait(trait_def) => {
                     if self.should_import_symbol(&trait_def.name, target) {
                         self.register_trait_in_file(trait_def, Some(declaration_file))?;
-                        self.record_imported_method_names(&trait_def.name, &trait_def.methods, items, &own_consts);
+                        self.record_imported_method_defaults(&trait_def.name, &trait_def.methods, items, &own_consts);
                         imported_count += 1;
                     }
                 }
@@ -2096,12 +2173,13 @@ impl Lowerer {
             if self.dependency_import_depth == 0 {
                 let mut aliases = Vec::new();
                 Self::aliased_import_pairs(target, &mut aliases);
-                if !aliases.is_empty() {
-                    if let Some(imported_module) = parsed_imported_module(&resolved.path) {
+                if let Some(imported_module) = parsed_imported_module(&resolved.path) {
+                    if !aliases.is_empty() {
                         let previous_selection = std::mem::replace(&mut self.private_extern_selection, private_selection);
                         self.materialize_import_aliases(&imported_module.items, target, &resolved.path);
                         self.private_extern_selection = previous_selection;
                     }
+                    self.record_top_level_qualified_fn_param_rows(&imported_module.items, target, module_path);
                 }
             }
             return Ok(());
@@ -2204,6 +2282,9 @@ impl Lowerer {
                     }
                 }
             }
+            if self.dependency_import_depth == 0 {
+                self.record_top_level_qualified_fn_param_rows(&imported_module.items, target, module_path);
+            }
 
             if imported_count == 0 && resolved.path.file_name().is_some_and(|name| name == "__init__.spl") {
                 let _ = self.load_imported_symbols_from_package_siblings(&resolved.path, target)?;
@@ -2241,6 +2322,64 @@ impl Lowerer {
     /// `a -> b -> c -> a`. Duplicates are dropped: the same cycle is reached
     /// once per import target group, and reporting it many times would bury the
     /// distinct cycles.
+    fn record_top_level_qualified_fn_param_rows(
+        &mut self,
+        items: &[Node],
+        target: &ImportTarget,
+        module_path: &ModulePath,
+    ) {
+        let prefix = module_path.segments.join(".");
+        for item in items {
+            let Node::Function(f) = item else { continue };
+            let direct_import = self.should_import_symbol(&f.name, target);
+            let qualified = (!prefix.is_empty()).then(|| format!("{}.{}", prefix, f.name));
+            let short_qualified = module_path
+                .segments
+                .last()
+                .map(|short| format!("{}.{}", short, f.name));
+            let qualified_mapped = self.qualified_import_functions.as_ref().is_some_and(|functions| {
+                qualified.as_ref().is_some_and(|q| functions.contains_key(q))
+                    || short_qualified.as_ref().is_some_and(|sq| functions.contains_key(sq))
+            });
+            if !direct_import && !qualified_mapped {
+                continue;
+            }
+            let (type_row, opt_row, trait_row) = Self::imported_param_rows(&f.params, items);
+            if direct_import && !self.own_declared_function_names.contains(&f.name) {
+                if let Some(mangled) = self
+                    .qualified_import_functions
+                    .as_ref()
+                    .and_then(|functions| functions.get(&f.name))
+                    .cloned()
+                {
+                    self.merge_fn_param_signature_rows(mangled, &type_row, &opt_row, &trait_row);
+                }
+            }
+            if let Some(q) = qualified {
+                self.merge_fn_param_signature_rows(q.clone(), &type_row, &opt_row, &trait_row);
+                if let Some(mangled) = self
+                    .qualified_import_functions
+                    .as_ref()
+                    .and_then(|functions| functions.get(&q))
+                    .cloned()
+                {
+                    self.merge_fn_param_signature_rows(mangled, &type_row, &opt_row, &trait_row);
+                }
+                if let Some(short_key) = short_qualified.filter(|sq| sq != &q) {
+                    self.merge_fn_param_signature_rows(short_key.clone(), &type_row, &opt_row, &trait_row);
+                    if let Some(mangled) = self
+                        .qualified_import_functions
+                        .as_ref()
+                        .and_then(|functions| functions.get(&short_key))
+                        .cloned()
+                    {
+                        self.merge_fn_param_signature_rows(mangled, &type_row, &opt_row, &trait_row);
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn record_import_cycle(&mut self, repeated: &Path) {
         // `loaded_modules` is keyed by canonical realpath while the stack keeps the
         // raw spellings the reports print, so the position search has to compare

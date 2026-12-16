@@ -950,7 +950,7 @@ fn is_stub_body(body: &ast::Block) -> bool {
 
 fn type_name_hint(ty: &ast::Type) -> Option<String> {
     match ty {
-        ast::Type::Simple(name) => Some(name.clone()),
+        ast::Type::Simple(name) | ast::Type::DynTrait(name) => Some(name.clone()),
         ast::Type::Generic { name, .. } => Some(name.clone()),
         ast::Type::Capability { inner, .. } => type_name_hint(inner),
         _ => None,
