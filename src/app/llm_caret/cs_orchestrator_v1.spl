@@ -6,7 +6,7 @@
 
 @allow(extern_simple_name_collision) # reason: pre-existing extern/Simple print_raw collision in this unit, tracked as todo_db ids 600-606; drop when renamed
 use app.io.mod.{env_get, file_exists, dir_exists, dir_create_all,
-    process_spawn_async_env, process_is_running, sleep_ms, cwd, host_arch}
+    process_spawn_async_env, process_is_running, process_wait, sleep_ms, cwd, host_arch}
 use std.nogc_async_mut.sosix.host_facade.{sosix_platform, sosix_host_os, sosix_which}
 use std.nogc_sync_mut.fs.host_path.{host_path_canonical, host_path_canonical_for, host_path_native_for, host_path_is_absolute_for}
 use std.nogc_sync_mut.container_session.macos_seatbelt_session_v1.{macos_seatbelt_canonical_path_v1}
@@ -67,6 +67,9 @@ var _cs_orch_pane_view_v1: Option<CsOrchestratorPaneViewV1> = None
 var _cs_orch_remote_writer_sessions_v1: Dict<text, CaretRemoteClientSessionV1> = {}
 var _cs_orch_runtime_dirs: Dict<text, text> = {}
 var _cs_orch_config_args: Dict<text, text> = {}
+# Server pid this cs spawned, per session. cs is its parent, so cs must reap it
+# after `stop`; otherwise the exited server stays a zombie until cs exits.
+var _cs_orch_spawned_pids: Dict<text, i64> = {}
 
 pub fn cs_orchestrator_canonical_path_for_v1(path: text, host_os: text) -> text:
     if path == "":
@@ -335,6 +338,21 @@ pub fn cs_orchestrator_child_env_for_v1(repo_root_fallback: text, platform: text
         case CsOrchLaunchModeV1.NativeBinary: ()
     Ok(child_env)
 
+# Bounded reap of the server this cs spawned for `session`. Only our own child
+# is waited on; a server found already running was not started by us.
+fn _cs_orch_reap_spawned_v1(session: text):
+    if not _cs_orch_spawned_pids.contains_key(session):
+        return
+    val pid = _cs_orch_spawned_pids[session]
+    # -2 = still running after the bound: keep the pid so a later stop reaps it.
+    if process_wait(pid, 5000) == -2:
+        return
+    var kept: Dict<text, i64> = {}
+    for k in _cs_orch_spawned_pids.keys():
+        if k != session:
+            kept[k] = _cs_orch_spawned_pids[k]
+    _cs_orch_spawned_pids = kept
+
 pub fn cs_orchestrator_start_v1(session: text, words: [text]) -> text:
     var runtime_dir = cs_orchestrator_runtime_dir_v1(session)
     var config_arg = _cs_orch_config_v1(session)
@@ -386,6 +404,7 @@ pub fn cs_orchestrator_start_v1(session: text, words: [text]) -> text:
     val pid = process_spawn_async_env(spawn_cmd.0, spawn_cmd.1, child_env)
     if pid <= 0:
         return "orchestrator start failed: spawn returned " + pid.to_text()
+    _cs_orch_spawned_pids[session] = pid
     var waited_ms = 0
     while waited_ms < 120000:
         match orchestrator_caret_client_call_v1(runtime_dir, config_arg, "status", "", []):
@@ -400,6 +419,7 @@ pub fn cs_orchestrator_start_v1(session: text, words: [text]) -> text:
                     case Err(_): pass
             case Err(_): pass
         if not process_is_running(pid):
+            _cs_orch_reap_spawned_v1(session)
             return "orchestrator server process exited during startup (pid=" + pid.to_text() + ")"
         sleep_ms(250)
         waited_ms = waited_ms + 250
@@ -893,6 +913,15 @@ pub fn cs_orchestrator_dispatch_v1(session: text, sub_words: [text]) -> text:
             return "usage: /orchestrator register-worker <id> <listen_addr> <token> [os] [arch]"
     else:
         args = tail
+    if action == "launch-plan":
+        # The server decodes args[0] as the plan's SDN, so send the file's
+        # content, never its path. Bound matches the server's SDN source cap.
+        if args.len() != 1:
+            return "usage: /orchestrator launch-plan <plan.sdn>"
+        val plan_src = file_read_regular_no_follow_bounded(args[0], 262144)
+        if plan_src.is_err():
+            return "launch-plan file unreadable: " + args[0]
+        args = [plan_src.unwrap()]
     if ["close", "cleanup", "relaunch", "send", "probe-host", "drain-worker", "revoke-worker", "inspect-uid"].contains(action) and target == "":
         return "/orchestrator " + sub + " needs an agent, host, or request id"
     if action == "launch" and args.len() == 0:
@@ -906,6 +935,7 @@ pub fn cs_orchestrator_dispatch_v1(session: text, sub_words: [text]) -> text:
                 while wait_ms < 5000 and file_exists(srv_sdn):
                     sleep_ms(100)
                     wait_ms = wait_ms + 100
+                _cs_orch_reap_spawned_v1(session)
             reply.trim()
 
 pub fn cs_orchestrator_spawn_command_for_v1(host_os: text, exe: text, extra_args: [text]) -> (text, [text]):

@@ -1,0 +1,107 @@
+"""
+# cs -> Simple Orchestrator, live through a real pty
+
+Drives the real `cs` process under a pty (std.ui_test.tui_pty_driver):
+`/orchestrator start` -> `status` -> wait past the self worker's 60 s stale
+window -> `launch-plan <file>` launching a stub `claude` (no paid CLI) ->
+`stop`, then asserts the orchestrator server pid is gone within 2 s while cs
+is still running (cs is its parent, so only a cs-side reap makes it vanish).
+
+Runs cs on SIMPLE_BINARY when set, else on the binary running the spec.
+Cost: cs start (~90 s on the Rust seed) + ~65 s stale wait.
+"""
+# @cover src/app/llm_caret/cs_orchestrator_v1.spl
+# @cover src/app/orchestrator/caret_session_service_v1.spl
+use std.spec.{describe, it, expect}
+use std.common.crypto.sha256.sha256_text
+use std.sosix.process.{sosix_process_exists}
+use std.sosix.time.{sosix_time_now_monotonic_ms, sosix_sleep_ms}
+use std.ui_test.tui_pty_driver.{TuiSession, tui_spawn, tui_send_text, tui_send_key, tui_wait_for, tui_screen, tui_close}
+use app.io.mod.{file_write, file_exists, dir_create_all, dir_remove_all, env_get, process_run, cwd}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+
+# The runtime cs (and the orchestrator server it spawns) run on: SIMPLE_BINARY
+# when it names a file, else the binary running this spec.
+fn _simple_bin() -> text:
+    val configured = env_get("SIMPLE_BINARY")
+    if configured != "" and file_exists(configured):
+        return configured
+    if val Some(exe) = self_exe_path():
+        return exe
+    ""
+
+# The LOG column's text with every space removed: wrapped LOG rows join back
+# into the reply they came from.
+fn _left_compact(s: TuiSession) -> text:
+    var out = ""
+    for row in tui_screen(s):
+        val left = if row.contains("│"): row.split("│")[0] else: row
+        out = out + left.replace(" ", "")
+    out
+
+fn _wait_log(s: TuiSession, needle: text, budget_ms: i64) -> bool:
+    val deadline = sosix_time_now_monotonic_ms() + budget_ms
+    while sosix_time_now_monotonic_ms() < deadline:
+        if _left_compact(s).contains(needle):
+            return true
+        sosix_sleep_ms(200)
+    _left_compact(s).contains(needle)
+
+fn _command(s: TuiSession, line: text):
+    tui_send_text(s, line)
+    tui_send_key(s, "Enter")
+
+fn _server_pid(s: TuiSession) -> i64:
+    val flat = _left_compact(s)
+    if not flat.contains("orchestratorstartedpid="):
+        return -1
+    flat.split("orchestratorstartedpid=")[1].split("addr=")[0].to_int() ?? -1
+
+fn _plan_sdn(uid: text, controller: text) -> text:
+    "{version: 1, kind: \"caret-launch-plan-v1\", groupId: \"l6grp\", rowIndex: 0, " +
+        "requestUid: \"" + uid + "\", controllerId: \"" + controller + "\", workerId: \"local\", " +
+        "autoPlace: false, environmentKind: \"native\", imageRef: \"\", imageDigest: \"\", imageArch: \"\", " +
+        "projectSnapshotDigest: \"" + sha256_text("l6-live") + "\", revisionRef: \"release/1.0.0\", " +
+        "patchDigest: \"\", role: \"reviewer\", provider: \"claude\", profileRef: \"\", " +
+        "cpuMillis: 500, memoryMib: 512, ptyCols: 80, ptyRows: 24}\n"
+
+describe "cs /orchestrator live":
+    it "starts, reports status, launches a plan after the stale window, and stop leaves no server":
+        val simple_bin = _simple_bin()
+        expect(simple_bin != "").to_equal(true)
+        val tag = "l6live" + sosix_time_now_monotonic_ms().to_text()
+        val work = "/tmp/" + tag
+        dir_create_all(work)
+        file_write(work + "/claude", "#!/bin/sh\necho L6_STUB_UP\nexec sleep 600\n")
+        val _chmod = process_run("chmod", ["+x", work + "/claude"])
+        file_write(work + "/plan.sdn", _plan_sdn(tag + "-req", "caret-controller-" + tag))
+        val env = ["PATH=" + work + ":" + env_get("PATH"), "SIMPLE_RUST_SEED_WARNING=0",
+            "SIMPLE_BINARY=" + simple_bin, "SIMPLE_CS_REPO_ROOT=" + cwd()]
+        val s = tui_spawn(simple_bin, ["run", cwd() + "/src/app/llm_caret/cs_main.spl", tag], env, 50, 200).unwrap()
+        expect(tui_wait_for(s, "connected:", 240000)).to_equal(true)
+
+        _command(s, "/orchestrator start --runtime-dir " + work + "/rt")
+        expect(_wait_log(s, "orchestratorstartedpid=", 120000)).to_equal(true)
+        val pid = _server_pid(s)
+        expect(pid > 0).to_equal(true)
+        expect(sosix_process_exists(pid)).to_equal(true)
+
+        _command(s, "/orchestrator status")
+        expect(_wait_log(s, "agentCount:0", 30000)).to_equal(true)
+
+        # The in-process self worker used to go stale 60 s after start.
+        sosix_sleep_ms(65000)
+        _command(s, "/orchestrator launch-plan " + work + "/plan.sdn")
+        expect(_wait_log(s, "status:Running", 60000)).to_equal(true)
+        expect(_left_compact(s)).to_contain("outcome:\"launcheda1")
+
+        _command(s, "/orchestrator stop")
+        expect(_wait_log(s, "status:stopped", 30000)).to_equal(true)
+        val deadline = sosix_time_now_monotonic_ms() + 2000
+        while sosix_process_exists(pid) and sosix_time_now_monotonic_ms() < deadline:
+            sosix_sleep_ms(50)
+        expect(sosix_process_exists(pid)).to_equal(false)
+
+        _command(s, "/quit")
+        expect(tui_close(s)).to_equal(true)
+        dir_remove_all(work)

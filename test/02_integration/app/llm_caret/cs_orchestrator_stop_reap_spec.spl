@@ -1,0 +1,83 @@
+# cs -> orchestrator lifecycle through cs's own code: `/orchestrator stop`
+# leaves no server process behind, and `/orchestrator launch-plan <file>` sends
+# the plan file's SDN (not its path) to the server.
+# Spawns the server on SIMPLE_BINARY when set, else the binary running the spec.
+# @cover src/app/llm_caret/cs_orchestrator_v1.spl
+use std.spec.{describe, it, expect}
+use std.common.crypto.sha256.sha256_text
+use std.sosix.process.{sosix_process_exists}
+use std.sosix.time.{sosix_time_now_monotonic_ms, sosix_sleep_ms}
+use app.io.mod.{file_write, file_exists, dir_create_all, dir_remove_all, env_get, env_set, process_run}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+use app.llm_caret.cs_orchestrator_v1.{cs_orchestrator_start_v1, cs_orchestrator_dispatch_v1}
+
+# The runtime cs (and the orchestrator server it spawns) run on: SIMPLE_BINARY
+# when it names a file, else the binary running this spec.
+fn _simple_bin() -> text:
+    val configured = env_get("SIMPLE_BINARY")
+    if configured != "" and file_exists(configured):
+        return configured
+    if val Some(exe) = self_exe_path():
+        return exe
+    ""
+
+fn _started_pid(reply: text) -> i64:
+    if not reply.contains("pid="):
+        return -1
+    reply.split("pid=")[1].split(" ")[0].trim().to_int() ?? -1
+
+fn _gone_within(pid: i64, budget_ms: i64) -> bool:
+    val deadline = sosix_time_now_monotonic_ms() + budget_ms
+    while sosix_process_exists(pid) and sosix_time_now_monotonic_ms() < deadline:
+        sosix_sleep_ms(50)
+    not sosix_process_exists(pid)
+
+fn _plan_sdn(uid: text, controller: text) -> text:
+    "{version: 1, kind: \"caret-launch-plan-v1\", groupId: \"l6grp\", rowIndex: 0, " +
+        "requestUid: \"" + uid + "\", controllerId: \"" + controller + "\", workerId: \"local\", " +
+        "autoPlace: false, environmentKind: \"native\", imageRef: \"\", imageDigest: \"\", imageArch: \"\", " +
+        "projectSnapshotDigest: \"" + sha256_text("l6-snapshot") + "\", revisionRef: \"release/1.0.0\", " +
+        "patchDigest: \"\", role: \"reviewer\", provider: \"claude\", profileRef: \"\", " +
+        "cpuMillis: 500, memoryMib: 512, ptyCols: 80, ptyRows: 24}\n"
+
+describe "cs /orchestrator lifecycle":
+    it "stop leaves no server process (cs reaps the child it spawned)":
+        val tag = "l6reap" + sosix_time_now_monotonic_ms().to_text()
+        val rt = "/tmp/" + tag + "-rt"
+        env_set("SIMPLE_BINARY", _simple_bin())
+        val started = cs_orchestrator_start_v1(tag, ["--runtime-dir", rt])
+        expect(started).to_contain("orchestrator started pid=")
+        val pid = _started_pid(started)
+        expect(pid > 0).to_equal(true)
+        val stopped = cs_orchestrator_dispatch_v1(tag, ["stop"])
+        expect(stopped).to_contain("status: stopped")
+        expect(_gone_within(pid, 2000)).to_equal(true)
+        dir_remove_all(rt)
+
+    it "launch-plan sends the plan file's SDN and the server launches it":
+        val tag = "l6plan" + sosix_time_now_monotonic_ms().to_text()
+        val rt = "/tmp/" + tag + "-rt"
+        val plan_dir = "/tmp/" + tag + "-plan"
+        dir_create_all(plan_dir)
+        # A stub `claude` first on PATH: the server launches it instead of the
+        # paid CLI. The server inherits PATH from this (cs) process.
+        file_write(plan_dir + "/claude", "#!/bin/sh\necho L6_STUB_UP\nexec sleep 600\n")
+        val _chmod = process_run("chmod", ["+x", plan_dir + "/claude"])
+        val old_path = env_get("PATH")
+        env_set("PATH", plan_dir + ":" + old_path)
+        env_set("SIMPLE_BINARY", _simple_bin())
+        val started = cs_orchestrator_start_v1(tag, ["--runtime-dir", rt])
+        env_set("PATH", old_path)
+        expect(started).to_contain("orchestrator started pid=")
+        val pid = _started_pid(started)
+        val plan_path = plan_dir + "/plan.sdn"
+        file_write(plan_path, _plan_sdn(tag + "-req", "caret-controller-" + tag))
+        val reply = cs_orchestrator_dispatch_v1(tag, ["launch-plan", plan_path])
+        expect(reply).to_contain("ok: true")
+        expect(reply).to_contain("status: Running")
+        val missing = cs_orchestrator_dispatch_v1(tag, ["launch-plan", plan_dir + "/absent.sdn"])
+        expect(missing).to_contain("launch-plan file unreadable")
+        expect(cs_orchestrator_dispatch_v1(tag, ["stop"])).to_contain("status: stopped")
+        expect(_gone_within(pid, 2000)).to_equal(true)
+        dir_remove_all(plan_dir)
+        dir_remove_all(rt)
