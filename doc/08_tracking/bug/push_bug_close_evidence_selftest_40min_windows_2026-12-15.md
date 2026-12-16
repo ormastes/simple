@@ -33,7 +33,7 @@ changing any of them (or upgrading git/sh/awk) invalidates it.
 
 ## Not fixed / not verified
 - The selftest cost itself (fixture count, per-fixture git spawns) is unchanged.
-- Which of the 19 fixtures dominates was not profiled.
+- Per-fixture profile: see below (one run; spawn counts read from the script, not traced).
 - Whether the marker survives a different checkout or user profile was not checked.
 
 ## Fix direction
