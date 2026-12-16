@@ -2,38 +2,69 @@
 # @req REQ-SSPEC-COMPILER
 # research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
 
-
-
-# Feature: Tree-Sitter Optimization Module
+# Feature: Frontend Optimization & Caching Primitives
 # Category: Parser
 # Status: Active
+#
+# Exercises BinaryExprColumnsV1 AST node-pool stores, frontend_parse_cache
+# key/fail-closed load checks, and LanguageDetector from compiler.frontend.
 
-
+use std.spec.*
 use std.spec.step
+use compiler.frontend.node_pool_pilot.{binary_expr_columns_v1}
+use compiler.frontend.frontend_parse_cache.{
+    FRONTEND_CACHE_ENTRY_VERSION, frontend_parse_cache_key,
+    frontend_parse_cache_load, frontend_parse_cache_dir,
+    frontend_parse_cache_entry_encode, frontend_parse_cache_entry_blob
+}
+use compiler.frontend.treesitter.language_detect.{LanguageDetector}
 
-describe "StringInterner":
+describe "FrontendParseCache":
     # @manual scenario evidence
-    # Tests for the StringInterner component that caches and manages interned strings
-    it "interns new strings":
+    it "encodes cache entries and rejects missing or malformed inputs":
         # @req REQ-SSPEC-COMPILER
-        step("interns new strings")
-        nil
-    it "returns same id for same string":
+        step("Verify cache version, missing-file key, and entry encode/reject behavior")
+        expect(FRONTEND_CACHE_ENTRY_VERSION).to_equal("spl-fecache-v3")
+        expect(frontend_parse_cache_key("nonexistent/missing_source_999.spl")).to_equal("")
+        val encoded = frontend_parse_cache_entry_encode("spl-fecache-v3 1 scope", "ast-blob", "sha-id")
+        expect(encoded).to_contain("spl-fecache-v3 1 scope")
+        expect(encoded).to_contain("ast-blob")
+        expect(frontend_parse_cache_entry_blob("not-a-checksum\nast-blob", "sha-id")).to_equal("")
+
+    it "fails closed when cache key or identity is empty":
         # @req REQ-SSPEC-COMPILER
-        step("returns same id for same string")
-        nil
-    it "retrieves interned string":
-        # @req REQ-SSPEC-COMPILER
-        step("retrieves interned string")
-        nil
+        step("Verify frontend_parse_cache_load returns empty on missing inputs and dir is non-empty")
+        expect(frontend_parse_cache_load("", "abc")).to_equal("")
+        expect(frontend_parse_cache_load("abc", "")).to_equal("")
+        expect(frontend_parse_cache_dir()).to_contain("frontend")
 
 describe "NodeCache":
-    # Tests for the NodeCache component that manages and invalidates cached parsed nodes
-    it "caches parsed nodes":
+    it "caches parsed binary expression columns":
         # @req REQ-SSPEC-COMPILER
-        step("caches parsed nodes")
-        nil
-    it "invalidates on edit":
+        step("Build BinaryExprColumnsV1 and verify source spans, lefts, and ops")
+        match binary_expr_columns_v1([10, 20], [100, 200], [1, 2], [7, 8]):
+            case Ok(cols):
+                expect(cols.source_span(0)).to_equal(100)
+                expect(cols.source_span(1)).to_equal(200)
+                expect(cols.left(1)).to_equal(2)
+                expect(cols.op(0)).to_equal(7)
+                expect(cols.op(1)).to_equal(8)
+            case Err(_):
+                expect(false).to_equal(true)
+
+    it "rejects mismatched column lengths":
         # @req REQ-SSPEC-COMPILER
-        step("invalidates on edit")
-        nil
+        step("Verify fail-closed mismatched pool lengths in binary_expr_columns_v1")
+        match binary_expr_columns_v1([1, 2], [10], [3, 4], [5, 6]):
+            case Err(msg): expect(msg).to_contain("one entry per node")
+            case Ok(_): expect(false).to_equal(true)
+
+describe "LanguageDetector":
+    it "classifies Simple, Python, Rust, and unknown snippets":
+        # @req REQ-SSPEC-COMPILER
+        step("Run LanguageDetector.detect on representative source snippets")
+        val det = LanguageDetector.new()
+        expect(det.detect("fn main(): 0").language).to_equal("simple")
+        expect(det.detect("def main(): pass").language).to_equal("python")
+        expect(det.detect("let x = 1;").language).to_equal("rust")
+        expect(det.detect("plain text").language).to_equal("unknown")

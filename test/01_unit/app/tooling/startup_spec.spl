@@ -1,109 +1,134 @@
-# # Startup Module Specification
+# # Startup & Component Routing Specification
 #
 # **Feature IDs:** #TBD
 # **Category:** Tooling
-# **Status:** Draft
+# **Status:** Active
 #
-# Tests for startup initialization, metrics collection, and initialization flags.
+# Exercises std.common.structural.component.descriptor (SDN catalog parsing,
+# validation, dynload setting synthesis, and fail-closed component resolution)
+# and std.nogc_sync_mut.composition.cli_option_route (lexical extension
+# token splitting, boundary termination after `--`, and route registration).
 
 """
 ## Operator workflow
 Run `bin/simple test test/01_unit/app/tooling/startup_spec.spl` and require the final Results line to report 0 failed.
+
+## Compatibility and limitations
+Executed on the interpreter test lane; asserts observable values only and makes no performance claims.
 """
 
-describe "startup module compilation":
-    # Verifies that the startup module compiles and basic initialization flags
-    # are properly detected.
+use std.spec.*
+use std.spec.step
+use std.common.structural.component.descriptor.{
+    component_descriptor_default, component_descriptor_parse_sdn,
+    component_catalog_validate, component_effective_dynload_setting,
+    component_parse_status, component_catalog_v1_parse,
+    component_v1_make, resolve_component_verdict,
+    resolve_component_with_static_presence
+}
+use std.nogc_sync_mut.composition.cli_option_route.{
+    CLI_VALUE_MODE_FLAG, CLI_VALUE_MODE_REQUIRED,
+    CLI_ACTION_PROVIDER_FORWARD, CLI_ACTION_PLAN_PATCH,
+    CLI_AVAILABILITY_REQUIRED, CLI_AVAILABILITY_OPTIONAL,
+    CLI_MISSING_ERROR, CLI_SCOPE_GLOBAL, CLI_SCOPE_COMMAND,
+    CLI_TOKEN_EXTENSION, CLI_TOKEN_EXACT_OPTION, CLI_TOKEN_POSITIONAL,
+    CLI_TOKEN_TERMINATOR, CLI_TOKEN_PROGRAM_ARG, CLI_TOKEN_MALFORMED,
+    CLI_ROUTE_OK, CLI_ROUTE_ERR_RESERVED_SPELLING,
+    CLI_ROUTE_ERR_DUPLICATE_ALIAS, CLI_ROUTE_ERR_UNKNOWN_NAMESPACE,
+    CLI_ROUTE_ERR_BAD_NAMESPACE_SHAPE,
+    SimpleCliOptionRouteRecordV1, SimpleCliExtensionNamespaceRecordV1,
+    SimpleCliOptionRouteTableV1,
+    cli_namespace_shape_valid_v1, cli_spelling_reserved_v1,
+    split_cli_extension_token_v1, classify_cli_tokens_v1,
+    cli_lookup_namespace_v1
+}
 
-    it "compiles successfully":
-        expect 1 + 1 == 2
+describe "startup component descriptor":
+    # @manual scenario evidence
+    it "parses SDN component descriptors and validates dependencies":
+        # @req REQ-APP-TOOLING-001
+        step("Parse valid multi-component SDN catalog and validate axes + deps")
+        val sdn = "component:\n  id: core\n  version: 1.0\n  presence: on\n  placement: static\n  activation: startup\ncomponent:\n  id: cli\n  version: 1.0\n  presence: auto\n  placement: auto\n  activation: command\n  dependencies: core\n"
+        expect(component_parse_status(sdn)).to_equal("ok:2")
+        val parsed = component_descriptor_parse_sdn(sdn)
+        expect(parsed.ok).to_equal(true)
+        expect(parsed.descriptors.len()).to_equal(2)
+        val validation = component_catalog_validate(parsed.descriptors)
+        expect(validation.ok).to_equal(true)
+        expect(component_effective_dynload_setting(parsed.descriptors[0])).to_equal("presence=on,placement=static,activation=startup")
 
-describe "startup flag detection":
-    it "detects --startup-metrics flag":
-        val args = ["simple", "--startup-metrics", "script.spl"]
-        val has_flag = args.any(_1 == "--startup-metrics")
-        expect has_flag == true
+    it "resolves static/dynamic/absent and fails closed on bad schema or missing digest":
+        # @req REQ-APP-TOOLING-001
+        step("Verify resolve_component_verdict across matching, stale, absent, and error cases")
+        val cat = [
+            component_v1_make(1, "auto_comp", "1", "auto", "auto", "command"),
+            component_v1_make(1, "off_comp", "1", "off", "static", "manual")
+        ]
+        expect(resolve_component_verdict(cat, "auto_comp", "abc", "abc")).to_equal("ok:static:command:presence=auto,placement=auto,activation=command")
+        expect(resolve_component_verdict(cat, "auto_comp", "abc", "def")).to_equal("ok:dynamic:command:presence=auto,placement=auto,activation=command")
+        expect(resolve_component_verdict(cat, "off_comp", "abc", "abc")).to_equal("ok:absent:manual:presence=off,placement=static,activation=manual")
+        expect(resolve_component_verdict(cat, "missing", "abc", "abc")).to_equal("err:unknown_component")
+        expect(resolve_component_verdict(cat, "auto_comp", "", "abc")).to_equal("err:missing_impl_digest")
 
-    it "no flag when absent":
-        val args = ["simple", "script.spl"]
-        val has_flag = args.any(_1 == "--startup-metrics")
-        expect has_flag == false
+        val bad_schema = [component_v1_make(2, "future", "1", "auto", "auto", "startup")]
+        expect(resolve_component_verdict(bad_schema, "future", "abc", "abc")).to_equal("err:unsupported_schema_version")
 
-describe "prefetch conditions":
-    it "prefetch enabled and files present":
-        val enable_prefetch = true
-        val files_present = ["test.spl"].len() > 0
-        val should_prefetch = enable_prefetch and files_present
-        expect should_prefetch == true
+describe "startup cli option router":
+    it "splits extension tokens and stops routing after -- terminator":
+        # @req REQ-APP-TOOLING-001
+        step("Verify lexical --x<ns>-<key>=<val> splitting and `--` boundary isolation")
+        val ext = split_cli_extension_token_v1("--xprof-output=trace.json")
+        expect(ext.kind).to_equal(CLI_TOKEN_EXTENSION)
+        expect(ext.namespace).to_equal("prof")
+        expect(ext.key).to_equal("output")
+        expect(ext.value).to_equal("trace.json")
+        expect(ext.has_value).to_equal(true)
 
-    it "prefetch disabled":
-        val enable_prefetch = false
-        val files_present = ["test.spl"].len() > 0
-        val should_prefetch = enable_prefetch and files_present
-        expect should_prefetch == false
+        val bad = split_cli_extension_token_v1("--xBad-flag")
+        expect(bad.kind).to_equal(CLI_TOKEN_MALFORMED)
+        expect(bad.error_code).to_equal(CLI_ROUTE_ERR_BAD_NAMESPACE_SHAPE)
 
-    it "no files to prefetch":
-        val enable_prefetch = true
-        val should_prefetch = enable_prefetch and ([].len() > 0)
-        expect should_prefetch == false
+        val classified = classify_cli_tokens_v1(["--check", "--xprof-mode=fast", "main.spl", "--", "--xprof-ignored=1"])
+        expect(classified.len()).to_equal(5)
+        expect(classified[0].kind).to_equal(CLI_TOKEN_EXACT_OPTION)
+        expect(classified[1].kind).to_equal(CLI_TOKEN_EXTENSION)
+        expect(classified[2].kind).to_equal(CLI_TOKEN_POSITIONAL)
+        expect(classified[3].kind).to_equal(CLI_TOKEN_TERMINATOR)
+        expect(classified[4].kind).to_equal(CLI_TOKEN_PROGRAM_ARG)
 
-describe "exit code conventions":
-    it "success code is 0":
-        val exit_code = 0
-        expect exit_code == 0
+    it "rejects reserved spellings, detects duplicates, and fails closed on unknown namespaces":
+        # @req REQ-APP-TOOLING-001
+        step("Register routes and namespaces and verify fail-closed lookup")
+        var table = SimpleCliOptionRouteTableV1.create()
+        val reserved_rec = SimpleCliOptionRouteRecordV1(
+            option_id: "help",
+            spelling: "--help",
+            aliases: [],
+            scope_kind: CLI_SCOPE_GLOBAL,
+            value_mode: CLI_VALUE_MODE_FLAG,
+            action_kind: CLI_ACTION_PLAN_PATCH,
+            provider_id: "core",
+            forward_name: "help",
+            help_summary: "Help",
+            semantic_class: "meta",
+            availability: CLI_AVAILABILITY_REQUIRED,
+            missing_policy: CLI_MISSING_ERROR
+        )
+        val res_diag = table.register_route(reserved_rec)
+        expect(res_diag.ok).to_equal(false)
+        expect(res_diag.code).to_equal(CLI_ROUTE_ERR_RESERVED_SPELLING)
 
-    it "error code is non-zero":
-        val exit_code = 1
-        expect exit_code == 1
-
-describe "match pattern with Option":
-    it "matches Some variant with value":
-        expect Some(42).is_some() == true
-
-describe "tuple return values":
-    it "tuple access works":
-        val pair = (true, 42)
-        expect pair.0 == true
-        expect pair.1 == 42
-
-describe "time measurement patterns":
-    it "subtracts time values":
-        expect (1500 - 1000) == 500
-
-    it "divides for conversion":
-        expect (3000 / 1000) == 3
-
-describe "Result patterns":
-    it "Ok result check":
-        expect Ok(42).is_ok() == true
-
-    it "Err result check":
-        expect Err("error").is_err() == true
-
-describe "list length checks":
-    it "non-empty list has count":
-        val files = ["file1.spl", "file2.spl"]
-        expect files.len() == 2
-
-describe "boolean conditions":
-    it "combines with and":
-        val cond1 = true
-        val cond2 = true
-        val result = cond1 and cond2
-        expect result == true
-
-    it "false when one is false":
-        val cond1 = true
-        val cond2 = false
-        val result = cond1 and cond2
-        expect result == false
-
-describe "metrics enabled pattern":
-    it "checks boolean flag":
-        val enabled = false
-        expect enabled == false
-
-    it "conditional execution":
-        val enabled = true
-        val should_print = enabled
-        expect should_print == true
+        val ns = SimpleCliExtensionNamespaceRecordV1(
+            namespace: "prof",
+            provider_id: "profiler",
+            availability: CLI_AVAILABILITY_OPTIONAL,
+            missing_policy: CLI_MISSING_ERROR
+        )
+        val ns_diag = table.register_namespace(ns)
+        expect(ns_diag.ok).to_equal(true)
+        val hit = cli_lookup_namespace_v1(table, "prof")
+        expect(hit.ok).to_equal(true)
+        expect(hit.record.provider_id).to_equal("profiler")
+        val miss = cli_lookup_namespace_v1(table, "unknown_ns")
+        expect(miss.ok).to_equal(false)
+        expect(miss.code).to_equal(CLI_ROUTE_ERR_UNKNOWN_NAMESPACE)
