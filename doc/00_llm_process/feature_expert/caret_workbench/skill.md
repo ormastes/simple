@@ -237,3 +237,18 @@ the modal brings the styled frame back. Pinned by `cs_launch_modal_spec`
 `launch codex as a2`, Ctrl+G m then Ctrl+G c from the terminal surface, with a
 stub `codex` on PATH). The seed does not dispatch `simple cs`; run
 `simple run src/app/llm_caret/cs_main.spl` as `bin/cs` does.
+
+## Orchestrator container plans (verified live 2026-12-16)
+
+`/orchestrator launch-plan <plan.sdn>` with `environmentKind: "container"`
+runs through the server's own worker (`_orch_caret_execute_worker_plan_v1`),
+which issues cs `/launch <provider> --container <imageRef>` (+
+`--container-network none` for `role: "reviewer"`). The container is named
+`cs-<session>-orch-<hash>-<agent>` and `/orchestrator stop` removes it.
+Plan fields: `imageDigest` is bare lowercase sha256 hex (the podman image
+id, no `sha256:`), `imageArch` must equal the worker's `sosix_fs_host_arch()` (caret_session_service_v1.spl) (`aarch64`, not
+podman's `arm64`). No mount field is needed for a stub: `cs_container_argv`
+bind-mounts the provider binary resolved on PATH read-only at its host path,
+so a stub `claude` runs inside stock alpine. Pinned by the second case of
+`test/03_system/app/llm_caret/cs_orchestrator_live_spec.spl`
+(SIMPLE_PODMAN_SMOKE=1).
