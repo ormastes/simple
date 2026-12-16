@@ -568,14 +568,18 @@ jobs:
           fi
       # Only linux-aarch64 is a host-native Stage 4 build on this runner; other
       # targets are refused by Stage 4 (llvm_native_link_orchestrator.spl) — owner decision.
+      # The release variant with a fresh host compiler passes --reuse-bin, which
+      # makes stage4_bin_requested() false in cross-compile-platform-rc.shs: no
+      # Stage 4 link runs and --runtime-path is never validated, so skip the archive.
       - name: Install bootstrap Rust toolchain
-        if: matrix.platform == 'linux-aarch64'
+        if: matrix.platform == 'linux-aarch64' && !(matrix.variant == 'release' && (github.event_name == 'schedule' || inputs.build_host_from_commit != false))
         uses: dtolnay/rust-toolchain@nightly
         with:
           toolchain: nightly-2026-09-15
           components: rustfmt, clippy
       - name: Build compiler backfill archive (aarch64-unknown-linux-gnu)
-        if: matrix.platform == 'linux-aarch64'
+        id: backfill_archive
+        if: matrix.platform == 'linux-aarch64' && !(matrix.variant == 'release' && (github.event_name == 'schedule' || inputs.build_host_from_commit != false))
         working-directory: src/compiler_rust
         env:
           CC: clang
@@ -596,6 +600,7 @@ jobs:
           BUILD_THREADS: ${{ inputs.build_threads || '2' }}
           FILE_WORKERS: ${{ inputs.file_workers || 'auto' }}
           LIBRARY_UNITS: ${{ inputs.library_units || '0' }}
+          BACKFILL_ARCHIVE_BUILT: ${{ steps.backfill_archive.outcome == 'success' }}
         run: |
           set -euo pipefail
           chmod +x build/platform-rc/host/host-compiler
@@ -626,7 +631,9 @@ jobs:
           fi
           case "$PLATFORM" in
             linux-aarch64)
-              set -- "$@" --runtime-path src/compiler_rust/target/aarch64-unknown-linux-gnu/bootstrap
+              if [ "$BACKFILL_ARCHIVE_BUILT" = "true" ]; then
+                set -- "$@" --runtime-path src/compiler_rust/target/aarch64-unknown-linux-gnu/bootstrap
+              fi
               ;;
             windows-*)
               set -- "$@" --llvm-mingw /tmp/toolchains/llvm-mingw
