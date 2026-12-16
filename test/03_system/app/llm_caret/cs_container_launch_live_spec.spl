@@ -1,0 +1,57 @@
+# LIVE system test: cs dashboard launches an agent into a rootless podman
+# container, the container output reaches the cs pane, /kill removes the
+# container. No paid LLM CLI runs: a stub `claude` (sh script) is put first on
+# PATH and bind-mounted read-only into an alpine container.
+# Skips (reported BLOCKED) when podman or the alpine image is unavailable.
+use std.spec.*
+use std.io_runtime.{env_get, getpid}
+use std.nogc_sync_mut.io.process_ops.{process_run_timeout}
+use std.ui_test.tui_pty_driver.{tui_screen, tui_spawn, tui_send_text, tui_send_key, tui_wait_for, tui_close}
+
+val IMAGE = "docker.io/library/alpine:latest"
+
+fn _sh(cmd: text) -> (text, text, i64):
+    process_run_timeout("/bin/sh", ["-c", cmd], 60000)
+
+fn _blocked_reason() -> text:
+    val (_o, _e, rc) = _sh("podman image exists " + IMAGE)
+    if rc != 0: return "podman or " + IMAGE + " unavailable"
+    ""
+
+fn _containers(name_part: text) -> text:
+    val (o, _e, _rc) = _sh("podman ps -a | grep -F " + name_part + " || true")
+    o.trim()
+
+describe "cs /launch --container (live podman)":
+    val why = _blocked_reason()
+    if why != "":
+        skip("launches into a container, shows output, kills it", "BLOCKED: " + why)
+    else:
+        it "launches into a container, shows output, kills it":
+            val pid = getpid().to_text()
+            val sess = "l9sys" + pid
+            val dir = "/tmp/cs-ctr-live-" + pid
+            val (_a, _b, wrc) = _sh("mkdir -p " + dir + " && printf '#!/bin/sh\\necho L9-CONTAINER-OK\\nexec sh\\n' > " + dir + "/claude && chmod +x " + dir + "/claude")
+            expect(wrc).to_equal(0)
+            val path = (env_get("PATH") ?? "") 
+            val s = tui_spawn("/home/yoon/dev/simple/bin/local/simple",
+                ["run", "src/app/llm_caret/cs_main.spl", sess],
+                ["PATH=" + dir + ":" + path, "SIMPLE_RUST_SEED_WARNING=0",
+                 "SIMPLE_BINARY=/home/yoon/dev/simple/bin/local/simple"], 50, 200).unwrap()
+            val up = tui_wait_for(s, "/launch <spec>", 240000)
+            if not up: print "SCREEN: {tui_screen(s)}"
+            expect(up).to_equal(true)
+            tui_send_text(s, "/launch claude --container " + IMAGE + " --container-mount " + dir + ":" + dir + ":ro").unwrap()
+            tui_send_key(s, "Enter").unwrap()
+            val shown = tui_wait_for(s, "L9-CONTAINER-OK", 60000)
+            if not shown: print "SCREEN: {tui_screen(s)}"
+            expect(shown).to_equal(true)
+            expect(_containers("cs-" + sess) != "").to_equal(true)
+            tui_send_text(s, "/kill 1").unwrap()
+            tui_send_key(s, "Enter").unwrap()
+            expect(tui_wait_for(s, "cleaned container", 30000)).to_equal(true)
+            expect(_containers("cs-" + sess)).to_equal("")
+            tui_send_text(s, "/quit").unwrap()
+            tui_send_key(s, "Enter").unwrap()
+            expect(tui_close(s)).to_equal(true)
+            _sh("rm -rf " + dir)
