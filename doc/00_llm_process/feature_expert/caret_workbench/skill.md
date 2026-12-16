@@ -252,3 +252,43 @@ bind-mounts the provider binary resolved on PATH read-only at its host path,
 so a stub `claude` runs inside stock alpine. Pinned by the second case of
 `test/03_system/app/llm_caret/cs_orchestrator_live_spec.spl`
 (SIMPLE_PODMAN_SMOKE=1).
+
+## Second worker process, loopback only, live (2026-12-16) — NOT remote-host evidence
+
+Evidence class: two processes, one host, loopback, shared bearer token,
+plaintext. No second machine, network, filesystem or arch is involved.
+`cs_orchestrator_second_worker_live_spec` (slow_it) starts a second
+`caret-serve --worker-id sim-a --disable-direct-local` (own runtime dir and
+smux session), drives `cs`: `/orchestrator start` -> `register-worker sim-a
+<addr> <token from its server.sdn>` -> `probe-host sim-a --live` -> `status`
+(`workerCount:2`) -> 65 s wait -> `launch-plan` with `workerId: sim-a` ->
+`stop`. It asserts the receipt carries sim-a's `smuxSession`, the stub
+`claude` is a direct child of the worker pid (cs and the worker get distinct
+stubs; cs's must not run), the controller is gone after `stop`, and SIGTERM to
+the worker reaps the worker and its agent.
+
+Liveness: workers push no heartbeat; the controller's `probe-self` pull is
+the only signal (`_orch_caret_live_probe_worker_v1` ->
+`caret_registry_record_live_probe_v1`). Before, `probe-host --live` set only
+the heartbeat (lease never renewed: unplaceable 300 s after registration) and
+a second worker went `worker-stale` 60 s after its last probe (seen live).
+Now an ok probe renews heartbeat + lease, a failed or not-ok probe clears the
+heartbeat (fail closed), and `launch-plan` naming a stale or lease-expired
+non-self worker probes it before placement. `auto_place` does not probe.
+
+Ownership: `/orchestrator stop` stops only the controller. A registered worker
+and its agents keep running until whoever started the worker stops it.
+Traps: give the worker's pty a file for output (`sh -c 'exec ... > log'`) —
+nothing drains the pane while a spec sleeps and its startup warnings fill the
+pty and block it. Open gaps (not designed here): no controller identity check
+on the worker (any caller presenting the worker's own id + token is accepted),
+token in plaintext on the wire, no enrollment (todo 457). `register-worker`
+refuses any address but `127.0.0.1:<port>` (`worker-addr-not-loopback`,
+`caret_worker_listen_addr_check_v1`): the controller would otherwise send the
+worker token in plaintext off-host. The picker keeps `remote off`.
+Filed 2026-12-16: `caret_worker_no_controller_identity_plaintext_token_2026-12-16`
+(P2), `caret_launch_plan_live_probe_no_deadline_2026-12-16` (P3: the synchronous
+pre-placement probe can block the serve loop past the cs client's 10 s read),
+`caret_auto_place_skips_stale_second_worker_2026-12-16` (P3),
+`caret_orchestrator_stop_no_drain_opt_in_2026-12-16` (feature; Ruling R-a: stop
+correctly leaves workers it did not start).
