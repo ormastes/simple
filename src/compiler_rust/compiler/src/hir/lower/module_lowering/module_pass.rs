@@ -1767,13 +1767,13 @@ impl Lowerer {
         }
     }
 
-    /// `Kind` / `Kind?` -> `Some("Kind")`; every other shape -> `None`.
+    /// `Kind` / `dyn Kind` / `Kind?` / `(dyn Kind)?` -> `Some("Kind")`; every other shape -> `None`.
     pub(crate) fn simple_param_type_name(ty: Option<&simple_parser::ast::Type>) -> Option<String> {
         use simple_parser::ast::Type;
         match ty? {
-            Type::Simple(name) => Some(name.clone()),
+            Type::Simple(name) | Type::DynTrait(name) => Some(name.clone()),
             Type::Optional(inner) => match inner.as_ref() {
-                Type::Simple(name) => Some(name.clone()),
+                Type::Simple(name) | Type::DynTrait(name) => Some(name.clone()),
                 _ => None,
             },
             _ => None,

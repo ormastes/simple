@@ -1109,6 +1109,30 @@ impl Lowerer {
     /// - Regular function calls
     ///
     /// Also enforces purity constraints in contract expressions.
+    /// Return true when parameter `index` of global function `symbol` is
+    /// declared as a non-optional trait (`Trait` or `dyn Trait`, whose HIR
+    /// parameter slot type is erased to `TypeId::ANY`).
+    fn is_non_optional_trait_param(&self, symbol: &str, index: usize) -> bool {
+        let is_opt = self
+            .fn_param_optional_slots
+            .get(symbol)
+            .and_then(|slots| slots.get(index))
+            .copied()
+            .unwrap_or(false);
+        if is_opt {
+            return false;
+        }
+        let Some(name) = self
+            .fn_param_type_names
+            .get(symbol)
+            .and_then(|names| names.get(index))
+            .and_then(|n| n.as_deref())
+        else {
+            return false;
+        };
+        self.module.trait_infos.contains_key(name)
+    }
+
     pub(super) fn lower_call(
         &mut self,
         callee: &Expr,
@@ -1530,7 +1554,8 @@ impl Lowerer {
             self.lower_call_args(args, ctx)?
         };
         // A presence-narrowed name passed positionally takes the form its
-        // parameter declares: the Option for `T?`, the payload for `T`.
+        // parameter declares: the Option for `T?`, the payload for `T` or a
+        // non-optional trait slot (whose `TypeId` is erased to `ANY`).
         let mut args_hir = if args_hir.iter().any(|a| {
             matches!(a.kind, HirExprKind::Local(i) if ctx.narrowed_view_payloads.contains_key(&i))
                 || self.guarded_sequence_inner(a, ctx).is_some()
@@ -1539,13 +1564,25 @@ impl Lowerer {
             && args.iter().all(|a| a.name.is_none() && !matches!(a.value, Expr::Spread(_)))
         {
             let callee_ty = self.global_fn_value_type(&func_hir).unwrap_or(func_hir.ty);
+            let callee_symbol = match &func_hir.kind {
+                HirExprKind::Global(symbol) => Some(symbol.clone()),
+                _ => None,
+            };
             match self.module.types.get(callee_ty).cloned() {
                 Some(HirType::Function { params, .. }) => args_hir
                     .into_iter()
                     .enumerate()
-                    .map(|(i, arg)| match params.get(i) {
-                        Some(&param) => self.narrowed_value_for_slot(arg, param, ctx),
-                        None => arg,
+                    .map(|(i, arg)| {
+                        if callee_symbol
+                            .as_deref()
+                            .is_some_and(|sym| self.is_non_optional_trait_param(sym, i))
+                        {
+                            self.narrowed_value_for_trait_slot(arg, ctx)
+                        } else if let Some(&param) = params.get(i) {
+                            self.narrowed_value_for_slot(arg, param, ctx)
+                        } else {
+                            arg
+                        }
                     })
                     .collect(),
                 _ => args_hir,
@@ -1754,8 +1791,12 @@ impl Lowerer {
             // The name row above drops a declared `?`; a forward callee's
             // `x: T?` slot accepts an unguarded `T?` binding.
             let is_forward_callee = !matches!(self.module.types.get(func_hir.ty), Some(HirType::Function { .. }));
-            let optional_slots: Vec<bool> = match (callee, &func_hir.kind) {
-                (Expr::Identifier(_), HirExprKind::Global(symbol)) if is_forward_callee => {
+            let callee_symbol = match (callee, &func_hir.kind) {
+                (Expr::Identifier(_), HirExprKind::Global(symbol)) => Some(symbol.clone()),
+                _ => None,
+            };
+            let optional_slots: Vec<bool> = match callee_symbol.as_deref() {
+                Some(symbol) if is_forward_callee => {
                     self.fn_param_optional_slots.get(symbol).cloned().unwrap_or_default()
                 }
                 _ => Vec::new(),
@@ -1763,18 +1804,25 @@ impl Lowerer {
             // Only now do named arguments (and forward-declared callees) have
             // the same order as the slots.
             if !ctx.presence_guarded.is_empty() || !ctx.narrowed_view_payloads.is_empty() {
-                for (i, (arg, slot)) in args_hir.iter_mut().zip(&slot_types).enumerate() {
-                    if let Some(ty) = slot {
-                        if matches!(arg.kind, HirExprKind::Local(idx) if ctx.narrowed_view_payloads.contains_key(&idx))
+                for (i, arg) in args_hir.iter_mut().enumerate() {
+                    let slot = slot_types.get(i).and_then(|s| *s);
+                    let is_trait_slot = callee_symbol
+                        .as_deref()
+                        .is_some_and(|sym| self.is_non_optional_trait_param(sym, i));
+                    if (slot.is_some() || is_trait_slot)
+                        && (matches!(arg.kind, HirExprKind::Local(idx) if ctx.narrowed_view_payloads.contains_key(&idx))
                             || self.guarded_sequence_inner(arg, ctx).is_some()
-                            || self.guarded_payload_inner(arg, ctx).is_some()
-                        {
-                            *arg = if is_forward_callee && optional_slots.get(i).copied().unwrap_or(false) {
-                                Self::narrowed_view_retarget(arg.clone(), true, ctx)
-                            } else {
-                                self.narrowed_value_for_slot(arg.clone(), *ty, ctx)
-                            };
-                        }
+                            || self.guarded_payload_inner(arg, ctx).is_some())
+                    {
+                        *arg = if is_forward_callee && optional_slots.get(i).copied().unwrap_or(false) {
+                            Self::narrowed_view_retarget(arg.clone(), true, ctx)
+                        } else if is_trait_slot {
+                            self.narrowed_value_for_trait_slot(arg.clone(), ctx)
+                        } else if let Some(ty) = slot {
+                            self.narrowed_value_for_slot(arg.clone(), ty, ctx)
+                        } else {
+                            arg.clone()
+                        };
                     }
                 }
             }

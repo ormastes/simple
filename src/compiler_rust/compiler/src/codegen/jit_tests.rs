@@ -943,3 +943,51 @@ fn probe() -> i64:
     let v = unsafe { jit.call_i64_void("probe").expect("run empty text presence fixture") };
     assert_eq!(v, 1001, "expected Some(\"\")=1, bare \"\"=0, Ok(\"\")=0, Ok(\"x\")=1");
 }
+
+#[test]
+fn presence_narrowed_trait_args_keep_vtable_and_any_keeps_option() {
+    let source = r#"
+trait Backend:
+    fn code() -> i64
+
+struct Soft:
+    id: i64
+
+impl Backend for Soft:
+    fn code() -> i64:
+        self.id + 1000
+
+fn dispatch_prior(b: Backend) -> i64:
+    b.code()
+
+fn take_any_is_some(x: any) -> i64:
+    if x.?:
+        1
+    else:
+        0
+
+fn take_opt_trait_present(b: Backend?) -> i64:
+    if b.is_some():
+        10
+    else:
+        0
+
+fn via_named_and_forward(o: Soft?) -> i64:
+    if not o.?:
+        return -1
+    val a = dispatch_prior(b: o)
+    val b = dispatch_fwd(o)
+    val c = take_any_is_some(o)
+    val d = take_opt_trait_present(o)
+    a + b + c + d
+
+fn dispatch_fwd(b: Backend) -> i64:
+    b.code()
+
+fn probe() -> i64:
+    via_named_and_forward(Some(Soft(id: 7)))
+"#;
+    let jit = jit_compile_lenient(source).expect("compile trait/any narrowing fixture");
+    let v = unsafe { jit.call_i64_void("probe").expect("execute trait/any narrowing fixture") };
+    assert_eq!(v, 1007 + 1007 + 1 + 10);
+}

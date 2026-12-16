@@ -799,6 +799,30 @@ impl Lowerer {
         }
     }
 
+    /// A presence-narrowed or presence-guarded local passed into a non-optional
+    /// trait parameter (whose HIR slot type is erased to `TypeId::ANY`).
+    /// Retarget or unwrap to the concrete payload so MIR's erased-ANY Option
+    /// coercion (`rt_box_tagged_option_for_any`) does not re-box the payload
+    /// into `Option::Some` (which lacks a trait vtable).
+    pub(in crate::hir::lower) fn narrowed_value_for_trait_slot(
+        &self,
+        expr: HirExpr,
+        ctx: &mut FunctionContext,
+    ) -> HirExpr {
+        let expr = Self::narrowed_view_retarget(expr, false, ctx);
+        if let Some(inner) = self.guarded_payload_inner(&expr, ctx) {
+            HirExpr {
+                kind: HirExprKind::BuiltinCall {
+                    name: "rt_unwrap_or_self".to_string(),
+                    args: vec![expr],
+                },
+                ty: inner,
+            }
+        } else {
+            expr
+        }
+    }
+
     fn lower_identifier(&mut self, name: &str, ctx: &mut FunctionContext) -> LowerResult<HirExpr> {
         // Handle "None" as alias for nil (Python compatibility)
         if name == "None" {
