@@ -119,9 +119,19 @@ before the hard link / no-replace publish. Fixed: `app/ci/pipeline_runner.spl`
 Retry path: the four existing-file branches (desired object, archive, intent,
 observation) now also restrict an already-present file, so a failed restrict is
 sticky across retries. Staged files are removed on every failure path.
-Window: direct-to-path sites (`pipeline_runner.spl:339-340`, `oci_runtime_v1.spl:1825/1871`,
-`engine_exec_record_v3.spl:109`, `host_execution_observation_v2.spl:217`) restrict
-AFTER the atomic publish, so every overwrite has a window (same as #17463).
+Window: direct-to-path sites (`pipeline_runner.spl:339-340`, `oci_runtime_v1.spl:1825/1872`,
+`engine_exec_record_v3.spl:111`, `host_execution_observation_v2.spl:218`, and the first-create
+path of the desired-object, archive, intent and observation stores) restrict AFTER the
+atomic publish, so every create/overwrite has a window (same as #17463). A failed restrict
+at a direct-to-path site returns an error but leaves the unrestricted file on disk; the
+retry restricts it (sticky) but nothing removes it. On POSIX the exists-branch restrict can
+fail an otherwise idempotent put when the file is owned by another uid or the filesystem is
+read-only; accepted as fail-closed because these stores sit under same-owner 0700 roots.
+In `desired_object_put_v1` the no-follow read runs before the restrict, so a planted
+symlink is rejected before `chmod` could follow it. Other specs' `file_mode_bits == 0o600`
+assertions are untouched and still fail on Windows (`host_execution_common_contract_spec`
+3/5, `expected 420 to equal 384`); no baseline run on `origin/release/1.0.0` was made to
+confirm they predate this change.
 Spec: `controller_dispatch_config_spec.spl` file-mode assertions use
 `secret_file_is_owner_only_v1`, but `controller_dispatch_config_v1` is unobservable on
 Windows: the module fails closed at `file_mode_bits(root) != 0o700` (line 47). New
