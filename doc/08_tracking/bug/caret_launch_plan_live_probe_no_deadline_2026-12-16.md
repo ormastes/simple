@@ -2,7 +2,7 @@
 
 - **Id:** caret_launch_plan_live_probe_no_deadline_2026-12-16
 - **Severity:** P3
-- **Status:** open
+- **Status:** SUPERSEDED (migrated to https://github.com/ormastes/simple-caret-suite/blob/f108486939fa36b9cd8a6eaa3a1e8f96b2996dc3/doc/08_tracking/bug/db/caret_launch_plan_live_probe_no_deadline_2026-12-16.sdn)
 - **Found by:** lane R1 Fable review, 2026-12-16
 
 ## Symptom
