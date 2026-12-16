@@ -32,17 +32,32 @@
 
 set -u
 
-die() { echo "ERROR: $*" >&2; exit 2; }
+die() {
+    echo "ERROR: $*" >&2
+    echo "ERROR — nothing was checked ($*)"
+    exit 2
+}
 
 HERE=$(cd "$(dirname "$0")" && pwd)
-ROOT=$(cd "$HERE/../.." && pwd)
+ROOT=${ROOT_DIR:-$(cd "$HERE/../.." && pwd)}
 DB="${BUG_CLAIM_DB:-$ROOT/doc/08_tracking/bug/bug_db.sdn}"
 RESEAL="$HERE/reseal-sdn-crc32.shs"
+[ -r "$HERE/sdn-seal-lib.shs" ] || die "missing $HERE/sdn-seal-lib.shs"
 . "$HERE/sdn-seal-lib.shs"
 LEGACY_DB="$DB"; SHARD_MODE=0; MERGED_DB=""
 REAL_DB="$DB"; LOCKDIR="$LEGACY_DB.lock"; WORK_DB="$REAL_DB.work.$$"
 TABLE_HDR='bug_fix_claims |bug_id, state, session_id, claimed_at, heartbeat_at, prev_status, note|'
 CLOSED_RE='^(closed|fixed|invalid|resolved-|wontfix|cannot_reproduce|documented)'
+TOTAL_MAIN_ROWS=0
+
+count_main_rows() {
+    awk '
+    /^bugs_active \|/ { t = 1; next }
+    /^bugs \|/ { t = 1; next }
+    /^$/ || /^[A-Za-z_][A-Za-z0-9_]* [|]/ { t = 0 }
+    t && /^[ \t]*[^ \t#\r]/ { n++ }
+    END { print n + 0 }' "$DB"
+}
 
 # Sharded bug DB (doc/05_design/infra/tracking/bug_db_shards.md): when a db/
 # directory sits next to the legacy file, every command works on the merged
@@ -50,7 +65,9 @@ CLOSED_RE='^(closed|fixed|invalid|resolved-|wontfix|cannot_reproduce|documented)
 # file is frozen. Fixtures without db/ keep the single-file behaviour.
 init_db() {
     LEGACY_DB="$DB"; SHARD_MODE=0; MERGED_DB=""
-    if [ -f "$DB" ] && [ -d "$(dirname "$DB")/db" ]; then
+    [ -f "$DB" ] || die "$DB not found"
+    [ -r "$DB" ] || die "$DB not readable"
+    if [ -d "$(dirname "$DB")/db" ]; then
         SHARD_MODE=1
         MERGED_DB=$(mktemp) || die "mktemp failed"
         trap 'rm -f "$MERGED_DB" "$MERGED_DB.before" 2>/dev/null' EXIT
@@ -61,6 +78,8 @@ init_db() {
     LOCKDIR="$LEGACY_DB.lock"
     WORK_DB="$REAL_DB.work.$$"
     [ -f "$DB" ] || die "$DB not found"
+    TOTAL_MAIN_ROWS=$(count_main_rows) || die "cannot count bug rows in $DB"
+    [ "${TOTAL_MAIN_ROWS:-0}" -gt 0 ] || die "nothing was checked (0 bug rows in $DB)"
 }
 
 now_iso() { if [ -n "${BUG_CLAIM_NOW:-}" ]; then echo "$BUG_CLAIM_NOW"; else date -u +%Y-%m-%dT%H:%M:%SZ; fi; }
@@ -401,8 +420,8 @@ FX
     chk "release canonicalizes legacy investigation" "CANON-LEG-8, P2, open," "$(run show CANON-LEG-8 --intent not_for_fixing)"
     chk "claim history retains raw investigation" "prev_status=investigating" "$(run show CANON-LEG-8 --intent not_for_fixing)"
     rm -rf "$_d"
-    if [ "$_fails" -eq 0 ]; then echo "bug-claim selftest PASS"; exit 0; fi
-    echo "bug-claim selftest FAIL ($_fails)"; exit 1
+    if [ "$_fails" -eq 0 ]; then echo "PASS — bug-claim selftest verified"; exit 0; fi
+    echo "FAIL — bug-claim selftest failed ($_fails)"; exit 1
 }
 # --- table readers ---------------------------------------------------------
 # claims as TSV: pos bug state session claimed hb prev note
@@ -546,7 +565,7 @@ date_of() { printf '%s' "${1%%T*}"; }
 
 refuse_held() { # prints holder info, exit 3
     echo "REFUSED: $1 is being fixed by session $C_SESSION since $C_CLAIMED (last heartbeat ${C_HB:-$C_CLAIMED}); pick another bug" >&2
-    echo "REFUSED: $1 is being fixed by session $C_SESSION since $C_CLAIMED (last heartbeat ${C_HB:-$C_CLAIMED}); pick another bug"
+    echo "FAIL — REFUSED: $1 is being fixed by session $C_SESSION since $C_CLAIMED (last heartbeat ${C_HB:-$C_CLAIMED}); pick another bug"
     exit 3
 }
 
@@ -671,18 +690,20 @@ cmd_claim() { # bug session [note]
     valid_id "$_b" || die "bad bug_id '$_b'"; valid_id "$_s" || die "bad session_id '$_s'"
     lock
     _ms=$(main_status "$_b"); _cur=${_ms%%	*}
-    [ -n "$_ms" ] || { echo "ERROR: unknown bug $_b" >&2; exit 4; }
+    [ -n "$_ms" ] || { echo "ERROR: unknown bug $_b" >&2; echo "ERROR — unknown bug $_b"; exit 4; }
     load_current "$_b"
     if [ "$C_STATE" = fixing ] && [ "$C_LIVE" = 1 ] && [ "$C_SESSION" != "$_s" ]; then refuse_held "$_b"; fi
     _lc=$(printf '%s' "$_cur" | tr 'A-Z' 'a-z')
     if [ "$_lc" != fixing ] && printf '%s' "$_lc" | grep -Eq "$CLOSED_RE"; then
-        echo "NOT CLAIMABLE: $_b is $_cur (closed bugs need no claim)"; exit 4
+        echo "FAIL — NOT CLAIMABLE: $_b is $_cur (closed bugs need no claim)"; exit 4
     fi
     _t=$(now_iso)
     if [ "$C_STATE" = fixing ] && [ "$C_SESSION" = "$_s" ]; then
         # the holder re-claiming is a refresh, not a second row
         set_heartbeat "$_b" "$_s" "$_t"; commit_db
-        echo "CLAIMED: $_b already fixing by $_s since $C_CLAIMED (heartbeat refreshed at $_t)"; return 0
+        echo "CLAIMED: $_b already fixing by $_s since $C_CLAIMED (heartbeat refreshed at $_t)"
+        echo "PASS — claim refreshed for $_b by $_s"
+        return 0
     fi
     _prev="$_cur"
     case "$_lc" in fixing|in_progress) _prev="${C_PREV:-open}"; case "$_prev" in fixing|in_progress) _prev=open ;; esac ;; esac
@@ -703,6 +724,7 @@ cmd_claim() { # bug session [note]
     fi
     commit_db
     echo "CLAIMED: $_b fixing by $_s at $_t (prev status $_prev)"
+    echo "PASS — claimed $_b by $_s"
 }
 
 cmd_heartbeat() {
@@ -710,23 +732,25 @@ cmd_heartbeat() {
     valid_id "$1" && valid_id "$2" || die "bad id"
     lock; load_current "$1"
     if [ "$C_STATE" != fixing ] || [ "$C_SESSION" != "$2" ]; then
-        echo "REFUSED: $1 is not claimed as fixing by $2 (state=$C_STATE session=$C_SESSION)"; exit 3
+        echo "FAIL — REFUSED: $1 is not claimed as fixing by $2 (state=$C_STATE session=$C_SESSION)"; exit 3
     fi
     _t=$(now_iso); set_heartbeat "$1" "$2" "$_t"; commit_db
     echo "HEARTBEAT: $1 $2 at $_t"
+    echo "PASS — heartbeat refreshed for $1 ($2)"
 }
 
 finish() { # bug session newstate main_status note
     valid_id "$1" && valid_id "$2" || die "bad id"
     lock; load_current "$1"
     if [ "$C_STATE" != fixing ] || [ "$C_SESSION" != "$2" ]; then
-        echo "REFUSED: $1 is not claimed as fixing by $2 (state=$C_STATE session=$C_SESSION)"; exit 3
+        echo "FAIL — REFUSED: $1 is not claimed as fixing by $2 (state=$C_STATE session=$C_SESSION)"; exit 3
     fi
     _t=$(now_iso); _prev="${C_PREV:-open}"
     _st="$4"; [ -n "$_st" ] || _st=$(canon_status "$_prev")
     append_row "$1, $3, $2, $_t, $_t, $_prev, \"$5\""
     set_main_status "$1" "$_st" "$(date_of "$_t")"; commit_db
     echo "$(printf '%s' "$3" | tr 'a-z' 'A-Z'): $1 by $2 at $_t (status $_st)"
+    echo "PASS — $3 completed for $1 ($2)"
 }
 cmd_release() { [ $# -ge 2 ] || die "usage: release <bug_id> <session_id>"; finish "$1" "$2" released "" "released"; }
 cmd_done() {
@@ -774,6 +798,7 @@ cmd_environment() {
     append_table_row "$_header" "$_envrow" || die "environment append failed"
     commit_db
     echo "ENVIRONMENT: $1 found=$_found reproduction=$_repro state=$_verification evidence=$_evidence"
+    echo "PASS — recorded environment for $1"
 }
 
 # Read-only integrity check for owner-linked workflow states.
@@ -793,15 +818,15 @@ cmd_check() {
             _since=$(printf '%s' "$_wait" | cut -f2)
             _check=$(printf '%s' "$_wait" | cut -f3-)
             if [ -z "$_owner" ] || [ "$(to_epoch "$_since")" = 0 ] || [ -z "$_check" ]; then
-                echo "CHECK FAIL: $1 status=$_main requires waiting_verify owner/start/check details"; return 1
+                echo "FAIL — CHECK FAIL: $1 status=$_main requires waiting_verify owner/start/check details"; return 1
             fi
-            echo "CHECK PASS: $1 status=$_main session=$_owner since=$_since check=$_check"; return 0 ;;
-        *) echo "CHECK PASS: $1 status=$_main (no active owner required)"; return 0 ;;
+            echo "PASS — CHECK PASS: $1 status=$_main session=$_owner since=$_since check=$_check"; return 0 ;;
+        *) echo "PASS — CHECK PASS: $1 status=$_main (no active owner required)"; return 0 ;;
     esac
     if [ "$C_STATE" != "$_expected" ] || [ -z "$C_SESSION" ] || [ "$(to_epoch "$C_CLAIMED")" = 0 ] || { [ "$_expected" = waiting_verify ] && [ -z "$C_NOTE" ]; }; then
-        echo "CHECK FAIL: $1 status=$_main requires $_expected owner/start/check details"; return 1
+        echo "FAIL — CHECK FAIL: $1 status=$_main requires $_expected owner/start/check details"; return 1
     fi
-    echo "CHECK PASS: $1 status=$_main session=$C_SESSION since=$C_CLAIMED"
+    echo "PASS — CHECK PASS: $1 status=$_main session=$C_SESSION since=$C_CLAIMED"
 }
 
 cmd_status() {
@@ -810,12 +835,18 @@ cmd_status() {
     load_current "$1"
     _flag=''; [ "$C_STALE" = 1 ] && _flag=' STALE'; [ "$C_LIVE" = 1 ] && _flag=' live'
     _main=$(main_status "$1" | cut -f1)
-    if [ "$C_STATE" = none ]; then echo "$1: state=none status=$_main"; return 0; fi
-    echo "$1: state=$C_STATE session=$C_SESSION claimed_at=$C_CLAIMED heartbeat_at=$C_HB prev_status=$C_PREV note=\"$C_NOTE\"$_flag status=$_main"
+    if [ "$C_STATE" = none ]; then
+        echo "$1: state=none status=$_main"
+    else
+        echo "$1: state=$C_STATE session=$C_SESSION claimed_at=$C_CLAIMED heartbeat_at=$C_HB prev_status=$C_PREV note=\"$C_NOTE\"$_flag status=$_main"
+    fi
+    [ "${_BUG_CLAIM_SUPPRESS_PASS:-0}" = 1 ] || echo "PASS — status checked for $1"
+    return 0
 }
 
 cmd_list_active() {
     _now_epoch=$(to_epoch "$(now_iso)")
+    _list_tmp=$(mktemp "${TMPDIR:-/tmp}/bug-claim-list.XXXXXX") || die "mktemp failed"
     awk -v now_ep="$_now_epoch" -v max_age="$MAX_AGE_S" "$AWKLIB"'
     /^bug_fix_claims \|/ { t = 1; next }
     t && /^[A-Za-z_][A-Za-z0-9_]* [|]/ { t = 0 }
@@ -846,7 +877,11 @@ cmd_list_active() {
                 printf "%s session=%s since=%s heartbeat=%s %s\n", bid, se[bid, h], cl[bid, h], last, fl
             }
         }
-    }' "$DB" | LC_ALL=C sort
+    }' "$DB" | LC_ALL=C sort > "$_list_tmp" || { rm -f "$_list_tmp"; die "failed to list active claims"; }
+    cat "$_list_tmp"
+    _active_cnt=$(wc -l < "$_list_tmp" | tr -d ' ')
+    rm -f "$_list_tmp"
+    echo "PASS — ${TOTAL_MAIN_ROWS:-1} bug row(s) checked, $_active_cnt active claim(s)"
 }
 
 # fixing bugs in the main tables whose claim is missing, not fixing, or stale
@@ -885,7 +920,11 @@ cmd_reap() {
         fi
     done
     if [ "$_report" != 1 ] && [ "$_n" -gt 0 ]; then commit_db; fi
+    _rows=${TOTAL_MAIN_ROWS:-0}
+    [ "$_rows" -gt 0 ] || _rows=$(count_main_rows) || die "cannot count bug rows in $DB"
+    [ "$_rows" -gt 0 ] || die "nothing was checked (0 bug rows in $DB)"
     echo "reap: $_n abandoned fixing bug(s)"
+    echo "PASS — $_rows bug row(s) checked, $_n abandoned fixing bug(s)"
     return 0
 }
 
@@ -910,7 +949,7 @@ cmd_show() {
         '') die "show requires --intent for_fixing|not_for_fixing" ;;
         *) die "bad --intent '$_intent' (use for_fixing or not_for_fixing)" ;;
     esac
-    [ -n "$(main_status "$_b")" ] || { echo "ERROR: unknown bug $_b" >&2; exit 4; }
+    [ -n "$(main_status "$_b")" ] || { echo "ERROR: unknown bug $_b" >&2; echo "ERROR — unknown bug $_b"; exit 4; }
     if [ "$_intent" = for_fixing ]; then
         # Keep the claim's merged view and lock alive through the display.
         # A subshell's EXIT cleanup deletes the view this command still reads.
@@ -923,9 +962,10 @@ cmd_show() {
     echo "== difficulty =="
     awk -v id="$_b" "$AWKLIB"'/^bug_difficulty \|/ { t = 1; next } /^[A-Za-z_][A-Za-z0-9_]* [|]/ { t = 0 } t && /^[ \t]*[^ \t#\r]/ && rowid($0) == id { l = $0 } END { if (l != "") print l; else print "(none)" }' "$DB"
     echo "== claim =="
-    cmd_status "$_b"
+    _BUG_CLAIM_SUPPRESS_PASS=1 cmd_status "$_b"
     echo "== environments (missing means unknown) =="
     awk -v id="$_b" "$AWKLIB"'/^bug_environments \|/ { t = 1; next } /^[^ \t#]/ { t = 0 } t && /^[ \t]+[^ \t#]/ && rowid($0) == id { print; found = 1 } END { if (!found) print "(unknown)" }' "$DB"
+    echo "PASS — show $_b completed ($_intent)"
 }
 
 dispatch() {
@@ -946,6 +986,19 @@ case "$_cmd" in
     *) die "unknown command '$_cmd'" ;;
 esac
 }
+
+case "${1:-}" in
+    --root)
+        [ $# -ge 2 ] || die "missing --root value"
+        ROOT=$2
+        DB="${BUG_CLAIM_DB:-$ROOT/doc/08_tracking/bug/bug_db.sdn}"
+        shift 2 ;;
+    --root=*)
+        ROOT=${1#--root=}
+        [ -n "$ROOT" ] || die "empty --root value"
+        DB="${BUG_CLAIM_DB:-$ROOT/doc/08_tracking/bug/bug_db.sdn}"
+        shift ;;
+esac
 
 [ "${1:-}" = "--selftest" ] && selftest
 init_db

@@ -9,6 +9,11 @@ import { pathToFileURL } from "node:url";
 import { mkdirDurable } from "../../src/storage/directory_fsync.js";
 
 const JOURNAL_URL = pathToFileURL(join(import.meta.dirname, "../../src/storage/authority_publication_journal.js")).href;
+const REGISTRY_URL = pathToFileURL(join(import.meta.dirname, "../../src/workspace/registry.js")).href;
+const SNAPSHOTS_URL = pathToFileURL(join(import.meta.dirname, "../../src/storage/snapshot_store.js")).href;
+const WORKSPACE_UID = "W-01K3R8G3N70ZMT43W6QJ7YHX4P";
+const PROJECT_UID = "P-01K3R8G3N70ZMT43W6QJ7YHX4P";
+const WORKTREE_UID = WORKSPACE_UID;
 
 test("mkdirDurable fsyncs every newly created ancestor and its parent entry", () => {
   const root = mkdtempSync(join(tmpdir(), "spkc-mkdir-durable-"));
@@ -51,10 +56,20 @@ test("independent processes racing first-use journal construction on an absent l
     const gate = join(base, "go");
     const child = `
       import { existsSync, writeFileSync } from "node:fs";
-      const { AuthorityPublicationJournalV1 } = await import(${JSON.stringify(JOURNAL_URL)});
+      const { recoverAuthorityPublicationV1 } = await import(${JSON.stringify(JOURNAL_URL)});
+      const { WorkspaceRegistry } = await import(${JSON.stringify(REGISTRY_URL)});
+      const { ImmutableSnapshotStore } = await import(${JSON.stringify(SNAPSHOTS_URL)});
       writeFileSync(${JSON.stringify(gate)} + ".ready-" + process.pid, "");
       while (!existsSync(${JSON.stringify(gate)})) { await new Promise((r) => setTimeout(r, 1)); }
-      try { new AuthorityPublicationJournalV1({ cacheRoot: ${JSON.stringify(cacheRoot)}, worktreeUid: "w1" }); process.exit(0); }
+      try {
+        const registry = new WorkspaceRegistry({ workspaceUid: ${JSON.stringify(WORKSPACE_UID)}, root: ${JSON.stringify(cacheRoot)} });
+        registry.registerProject({ projectUid: ${JSON.stringify(PROJECT_UID)}, key: "one", root: ${JSON.stringify(cacheRoot)}, revision: "rev-1" });
+        registry.registerWorktree({ worktree_uid: ${JSON.stringify(WORKTREE_UID)}, project_uid: ${JSON.stringify(PROJECT_UID)}, root: ${JSON.stringify(cacheRoot)}, revision_id: "rev-1" });
+        const snapshotStore = new ImmutableSnapshotStore({ cacheRoot: ${JSON.stringify(cacheRoot)} });
+        const recovered = recoverAuthorityPublicationV1({ registry, snapshotStore, worktreeUid: ${JSON.stringify(WORKTREE_UID)} });
+        if (recovered.status !== "recovered") throw new Error("unexpected status");
+        process.exit(0);
+      }
       catch (e) { console.error(e?.code ?? "", e?.message); process.exit(3); }`;
     try {
       const procs = [];
@@ -72,7 +87,7 @@ test("independent processes racing first-use journal construction on an absent l
       mkdirSync(gate);
       const results = await Promise.all(procs);
       for (const r of results) assert.equal(r.code, 0, `child failed: ${r.err}`);
-      assert.ok(existsSync(join(cacheRoot, "worktrees", "w1", "authority-publications", "records")));
+      assert.ok(existsSync(join(cacheRoot, "worktrees", WORKTREE_UID, "authority-publications", "records")));
     } finally { rmSync(base, { recursive: true, force: true }); }
   }
 });

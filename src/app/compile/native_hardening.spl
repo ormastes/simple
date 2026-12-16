@@ -1,0 +1,61 @@
+# Pure native-build hardening and stack-protector flag policy helpers.
+# Extracted from app.compile.native so unit specs and callers do not need to
+# import the full compiler driver closure to evaluate C/link hardening flags.
+
+fn native_link_hardening_flags(platform: text) -> text:
+    """Return ELF link hardening flags for platforms using GNU/LLD semantics."""
+    if platform == "linux" or platform == "freebsd":
+        return " -Wl,--allow-multiple-definition -Wl,--unresolved-symbols=ignore-all"
+    ""
+
+fn native_stack_protector_flags(platform: text) -> text:
+    """Return Clang -fstack-protector-strong for hosted ELF/SimpleOS toolchains."""
+    # Clang's hosted ELF path has a C runtime stack-check failure handler.
+    # Cross-target bare-metal objects use their own explicit policy.
+    if platform == "linux" or platform == "freebsd" or platform == "simpleos":
+        return "-fstack-protector-strong "
+    ""
+
+fn native_stack_protector_flags_for_preset(platform: text, preset: text) -> text:
+    """Return SSP compile flags unless an embedded or baremetal preset opts out."""
+    if preset == "baremetal" or preset == "embedded_with_heap":
+        return ""
+    native_stack_protector_flags(platform)
+
+fn native_c_object_compile_flags_for_preset(platform: text, sanitize: bool, preset: text) -> text:
+    """Build C-to-object compile flags with preset-aware SSP policy."""
+    val san_flags = if sanitize then "-fsanitize=address,leak -fno-omit-frame-pointer -g " else ""
+    val ssp_flags = native_stack_protector_flags_for_preset(platform, preset)
+    "{san_flags}{ssp_flags}-c -fPIE"
+
+fn native_c_object_compile_flags(platform: text, sanitize: bool) -> text:
+    """Build C-to-object compile flags including hosted ELF/SimpleOS SSP policy."""
+    native_c_object_compile_flags_for_preset(platform, sanitize, "hosted")
+
+fn native_c_source_compile_flags(
+    platform: text, sanitize: bool, opt_level: i64,
+    use_lto: bool, march_target: text, preset: text
+) -> text:
+    """Build core-C standalone compile flags with preset-aware SSP policy."""
+    val san_flags = if sanitize then "-fsanitize=address,leak -fno-omit-frame-pointer -g " else ""
+    val opt_flags = if opt_level <= 0:
+        "-O0 "
+    elif opt_level == 1:
+        "-O1 "
+    elif opt_level == 2:
+        "-O2 "
+    else:
+        "-O3 "
+    val lto_flags = if use_lto then "-flto=thin " else: ""
+    val march_flags = if march_target != "" then "-march={march_target} " else: ""
+    val stack_protector_flags = native_stack_protector_flags_for_preset(platform, preset)
+    "-std=gnu11 -DSIMPLE_CORE_C_STANDALONE=1 -DSIMPLE_RUNTIME_MEMORY_OWNER=1 {opt_flags}{lto_flags}{march_flags}{san_flags}{stack_protector_flags}"
+
+fn should_strip_llvm_constructors_for_platform(platform: text) -> bool:
+    """Return true on ELF hosts where LLVM static ctors in native_all must be stripped."""
+    platform == "linux" or platform == "freebsd"
+
+export native_link_hardening_flags, native_stack_protector_flags
+export native_stack_protector_flags_for_preset, native_c_object_compile_flags_for_preset
+export native_c_object_compile_flags, native_c_source_compile_flags
+export should_strip_llvm_constructors_for_platform

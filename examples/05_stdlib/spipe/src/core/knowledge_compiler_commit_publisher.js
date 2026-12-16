@@ -7,7 +7,7 @@ import { dirname, join } from "node:path";
 
 import { canonicalJson, freezeDeep, sha256Hex } from "../storage/canonical.js";
 import { isImmutableSnapshotStoreV1 } from "../storage/snapshot_store.js";
-import { isAuthorityPublicationJournalV1 } from "../storage/authority_publication_journal.js";
+import { stageAndPublishV1 } from "../storage/authority_publication_journal.js";
 import { isWorkspaceRegistryV1 } from "../workspace/registry.js";
 import { fsyncDirectory } from "../storage/directory_fsync.js";
 
@@ -407,16 +407,54 @@ export function createKnowledgeCompilerCommitPublisherV1({ registry, snapshotSto
   });
 }
 
-/** Compatibility composition root for the durable Wave-5A publication API. */
+const P2_BRIDGE_STATE = new WeakMap();
+
+/**
+ * Lexical-private P2->P3 bridge reader. Only P2 publisher instances mint
+ * entries into P2_BRIDGE_STATE; this accessor never constructs or mutates bridges.
+ */
+export function unsealP2AuthorityBridgeV1(bridge) {
+  if (!bridge || typeof bridge !== "object" || Array.isArray(bridge)) {
+    throw new TypeError("P2 authority bridge must be a sealed bridge object");
+  }
+  const state = P2_BRIDGE_STATE.get(bridge);
+  if (!state) {
+    throw new TypeError("invalid, cloned, serialized, or unbranded P2 authority bridge");
+  }
+  return state;
+}
+
+/** Composition root for the durable Wave-5A publication API. */
 export class KnowledgeCompilerCommitPublisherV1 {
-  constructor({ registry, snapshotStore, journal } = {}) {
+  constructor(options) {
+    if (!options || typeof options !== "object" || Array.isArray(options)) {
+      throw new TypeError("KnowledgeCompilerCommitPublisherV1 options must be an object");
+    }
+    const keys = Reflect.ownKeys(options);
+    if (keys.some((key) => typeof key !== "string" || !Object.prototype.propertyIsEnumerable.call(options, key))) {
+      throw new TypeError("KnowledgeCompilerCommitPublisherV1 options cannot contain symbols or non-enumerable fields");
+    }
+    if (keys.sort().join("\0") !== "registry\0snapshotStore") {
+      throw new TypeError("KnowledgeCompilerCommitPublisherV1 accepts only registry and snapshotStore");
+    }
+    const { registry, snapshotStore } = options;
     if (!isWorkspaceRegistryV1(registry)) throw new TypeError("registry must be a composition-root branded WorkspaceRegistryV1");
     if (!isImmutableSnapshotStoreV1(snapshotStore)) throw new TypeError("snapshotStore must be a composition-root branded ImmutableSnapshotStoreV1");
-    if (!isAuthorityPublicationJournalV1(journal)) throw new TypeError("journal must be an AuthorityPublicationJournalV1");
-    this.registry = registry; this.snapshotStore = snapshotStore; this.journal = journal;
+    this.registry = registry;
+    this.snapshotStore = snapshotStore;
+  }
+
+  prepareAuthorityBridgeV1(input) {
+    return this.#prepare(input).bridge;
   }
 
   commit(input) {
+    const { bridge, build } = this.#prepare(input);
+    const result = stageAndPublishV1(bridge);
+    return Object.freeze({ ...result, build });
+  }
+
+  #prepare(input) {
     const selected = selectCanonicalAuthorityInputV1(input);
     const registryRevisionId = this.registry.registryRevisionId();
     if (selected.workspace_uid !== this.registry.workspace_uid || selected.expected_registry_revision_id !== registryRevisionId) {
@@ -437,44 +475,105 @@ export class KnowledgeCompilerCommitPublisherV1 {
       throw new Error("all-and-only registered projects must contribute input deltas");
     }
 
-    const current = this.journal.current();
-    if (current && current.commit_id === selected.commit_id) return Object.freeze({ status: "replayed", record: current, build: this.#build(selected, current.base_snapshot_uid) });
-    if ((current?.publication_uid ?? null) !== selected.expected_publication_uid_or_null ||
-        (selected.expected_base_snapshot_uid_or_null !== null && current?.base_snapshot_uid !== selected.expected_base_snapshot_uid_or_null)) {
-      throw new Error("stale or altered publication tuple");
-    }
+    const replayScopeDigest = replayScopeDigestV1(selected);
+    const replayEnvelopeDigest = canonicalAuthorityInputDigestV1(selected);
     const baseSnapshotUid = selected.expected_base_snapshot_uid_or_null ?? this.#snapshot(selected);
     const build = this.#build(selected, baseSnapshotUid);
-    const inventory = {
-      schema: "spipe-target-inventory-v1", base_snapshot_uid: baseSnapshotUid,
-      registry_revision_id: registryRevisionId, projects: build.projects, aggregate: build.aggregate
+    const inventory = freezeDeep({
+      schema: "spipe-target-inventory-v1",
+      base_snapshot_uid: baseSnapshotUid,
+      registry_revision_id: registryRevisionId,
+      projects: build.projects,
+      aggregate: build.aggregate
+    });
+    const inventoryText = `${canonicalJson(inventory)}\n`;
+    const inventoryDigest = `sha256:${sha256Hex(inventoryText)}`;
+    const authoritySnapshotUid = `spka1-${sha256Hex(canonicalJson({
+      base_snapshot_uid: baseSnapshotUid,
+      registry_revision_id: registryRevisionId,
+      worktree_uid: selected.worktree_uid
+    }))}`;
+    const authority = freezeDeep({
+      schema: "spipe-authority-manifest-v1",
+      base_snapshot_uid: baseSnapshotUid,
+      authority_snapshot_uid: authoritySnapshotUid,
+      registry_revision_id: registryRevisionId,
+      inventory_manifest_digest: inventoryDigest
+    });
+    const authorityText = `${canonicalJson(authority)}\n`;
+    const authorityDigest = `sha256:${sha256Hex(authorityText)}`;
+    const recordBase = {
+      schema: "spipe-authority-publication-v1",
+      schema_version: 1,
+      publication_uid: "pending",
+      commit_id: selected.commit_id,
+      worktree_uid: selected.worktree_uid,
+      revision_id: selected.revision_id,
+      registry_revision_id: registryRevisionId,
+      base_snapshot_uid: baseSnapshotUid,
+      authority_snapshot_uid: authoritySnapshotUid,
+      authority_manifest_digest: authorityDigest,
+      inventory_manifest_digest: inventoryDigest,
+      replay_scope_digest: replayScopeDigest,
+      replay_envelope_digest: replayEnvelopeDigest,
+      expected_publication_uid_or_null: selected.expected_publication_uid_or_null,
+      expected_base_snapshot_uid_or_null: selected.expected_base_snapshot_uid_or_null
     };
-    const inventoryDigest = this.journal.putImmutableObjectV1(Buffer.from(`${canonicalJson(inventory)}\n`, "utf8"));
-    const authoritySnapshotUid = `spka1-${sha256Hex(canonicalJson({ base_snapshot_uid: baseSnapshotUid, registry_revision_id: registryRevisionId, worktree_uid: selected.worktree_uid }))}`;
-    const authority = { schema: "spipe-authority-manifest-v1", base_snapshot_uid: baseSnapshotUid,
-      authority_snapshot_uid: authoritySnapshotUid, registry_revision_id: registryRevisionId, inventory_manifest_digest: inventoryDigest };
-    const authorityDigest = this.journal.putImmutableObjectV1(Buffer.from(`${canonicalJson(authority)}\n`, "utf8"));
-    const recordBase = { schema: "spipe-authority-publication-v1", publication_uid: "pending", commit_id: selected.commit_id,
-      worktree_uid: selected.worktree_uid, revision_id: selected.revision_id, registry_revision_id: registryRevisionId,
-      base_snapshot_uid: baseSnapshotUid, authority_snapshot_uid: authoritySnapshotUid,
-      authority_manifest_digest: authorityDigest, inventory_manifest_digest: inventoryDigest };
     const publicationUid = `app1-${sha256Hex(canonicalJson(recordBase)).slice(0, 32)}`;
-    const result = this.journal.publishAuthorityPublicationV1(selected.expected_publication_uid_or_null, { ...recordBase, publication_uid: publicationUid });
-    return Object.freeze({ ...result, build });
+    const record = freezeDeep({ ...recordBase, publication_uid: publicationUid });
+    const recordText = `${canonicalJson(record)}\n`;
+
+    const bridge = Object.freeze({
+      schema_version: 1,
+      bridge_uid: `spkb1-${randomBytes(16).toString("hex")}`
+    });
+    P2_BRIDGE_STATE.set(bridge, freezeDeep({
+      cacheRoot: this.snapshotStore.cacheRoot,
+      repositoryId: this.snapshotStore.repository_id,
+      worktreeUid: selected.worktree_uid,
+      replayScopeDigest,
+      replayEnvelopeDigest,
+      canonicalInput: selected,
+      expectedPublicationUidOrNull: selected.expected_publication_uid_or_null,
+      expectedBaseSnapshotUidOrNull: selected.expected_base_snapshot_uid_or_null,
+      record,
+      inventoryText,
+      authorityText,
+      recordText
+    }));
+    return { bridge, build };
   }
 
   #snapshot(selected) {
-    const record = this.snapshotStore.put({ project_uid: selected.project_uid_or_null ?? this.registry.toRecord().projects[0].uid,
-      worktree_uid: selected.worktree_uid, revision_id: selected.revision_id, base_generation_hash: "a".repeat(64),
-      overlay_generation_hash: "0".repeat(64), policy_hash: "b".repeat(64), parser_version: "p1", analyzer_version: "a1", provider_contract_version: "v1" });
+    const record = this.snapshotStore.put({
+      project_uid: selected.project_uid_or_null ?? this.registry.toRecord().projects[0].uid,
+      worktree_uid: selected.worktree_uid,
+      revision_id: selected.revision_id,
+      base_generation_hash: "a".repeat(64),
+      overlay_generation_hash: "0".repeat(64),
+      policy_hash: "b".repeat(64),
+      parser_version: "p1",
+      analyzer_version: "a1",
+      provider_contract_version: "v1"
+    });
     return record.snapshot_uid;
   }
 
   #build(selected, baseSnapshotUid) {
     const projects = this.registry.toRecord().projects.sort((left, right) => left.uid.localeCompare(right.uid)).map((project) => ({
-      project_uid: project.uid, revision_id: selected.revision_id, base_snapshot_uid: baseSnapshotUid,
+      project_uid: project.uid,
+      revision_id: selected.revision_id,
+      base_snapshot_uid: baseSnapshotUid,
       input: selected.input_deltas.find((delta) => delta.project_uid === project.uid)
     }));
-    return freezeDeep({ projects, aggregate: { contributors: projects.map((project) => ({ project_uid: project.project_uid, base_snapshot_uid: project.base_snapshot_uid })) } });
+    return freezeDeep({
+      projects,
+      aggregate: {
+        contributors: projects.map((project) => ({
+          project_uid: project.project_uid,
+          base_snapshot_uid: project.base_snapshot_uid
+        }))
+      }
+    });
   }
 }

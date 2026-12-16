@@ -149,3 +149,76 @@ fn both_shapes_produce_the_same_stream_and_state() {
     assert_eq!(tuple, in_place);
     assert_eq!(in_place, 310431);
 }
+
+// stage2-compiler-tests RSS 63 GB (2026-12-17): the advice barrier scan
+// (src/compiler/80.driver/driver_advice_scan_v1.spl) still drove its own
+// lexer through the tuple handoff. Every per-file unit worker scans the
+// closure's `pc{` sources, so a 165,674-char file cost ~tokens x file bytes.
+// Its loop shape: a named local lexer, `while true`, field reads and a
+// helper that takes the chars array by argument.
+const SCAN_DEFS: &str = r#"
+fn peek_is(chars: [text], pos: i64, want: text) -> bool:
+    pos < chars.len() and chars[pos] == want
+
+fn scan_tuple(chars: [text]) -> i64:
+    var l = Lx(chars: chars, parts: [], stack: [], pos: 0, kind: 0)
+    var hits = 0
+    while true:
+        val (updated, k) = lx_next_token(l)
+        l = updated
+        if k == 190:
+            break
+        if peek_is(l.chars, l.pos, " "):
+            hits = hits + 1
+    hits * 100 + l.pos
+
+fn scan_in_place(chars: [text]) -> i64:
+    var l = Lx(chars: chars, parts: [], stack: [], pos: 0, kind: 0)
+    var hits = 0
+    while true:
+        val k = l.next_kind()
+        if k == 190:
+            break
+        if peek_is(l.chars, l.pos, " "):
+            hits = hits + 1
+    hits * 100 + l.pos
+"#;
+
+fn scan_module() -> mir::MirModule {
+    let hir = parse_and_lower(&format!("{DEFS}\n{SCAN_DEFS}\nfn main() -> i64:\n    0\n"));
+    lower_to_mir(&hir, None).expect("MIR lowering failed")
+}
+
+#[test]
+fn advice_scan_in_place_loop_plans_no_array_copy_per_token() {
+    let m = scan_module();
+    assert_eq!(per_token_copies(&m, "scan_in_place"), 0);
+}
+
+#[test]
+fn advice_scan_tuple_loop_copies_per_token() {
+    // The shape driver_advice_scan_v1 had before the fix.
+    let m = scan_module();
+    assert!(per_token_copies(&m, "scan_tuple") > 0);
+}
+
+#[test]
+fn advice_scan_shapes_agree() {
+    // "a b c ": six one-char tokens, then 190. After each advance the next
+    // char is a space at pos 1, 3, 5 -> 3 hits; final pos 6 -> 306.
+    let drive = |f: &str| {
+        let src = format!(
+            "{DEFS}\n{SCAN_DEFS}\nfn main() -> i64:\n    {f}([\"a\", \" \", \"b\", \" \", \"c\", \" \"])\n"
+        );
+        let ast = Parser::new(&src).parse().expect("parse");
+        let hir = hir::lower(&ast).expect("HIR");
+        let mir = mir::lower_to_mir(&hir).expect("MIR");
+        let mut jit = JitCompiler::new_static().expect("Cranelift");
+        jit.compile_module(&mir).expect("compile");
+        unsafe { jit.call_i64_void("main").expect("execute main") }
+    };
+    let tuple = drive("scan_tuple");
+    let in_place = drive("scan_in_place");
+    assert_eq!(tuple, in_place);
+    assert_eq!(in_place, 306);
+}

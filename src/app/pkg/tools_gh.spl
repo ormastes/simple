@@ -147,6 +147,10 @@ pub fn is_backends_release_tag(tag: text) -> bool:
     tag.starts_with("rc-") or tag.starts_with("compiler-v")
 
 pub fn tools_version_from_tag(tag: text) -> text:
+    if tag.starts_with("sdk-v"):
+        return tag.substring(5)
+    if tag.starts_with("sdk-"):
+        return tag.substring(4)
     if tag.starts_with("tools-v"):
         return tag.substring(7)
     if tag.starts_with("tools-"):
@@ -327,6 +331,9 @@ pub fn default_tools_repo() -> text:
     if env_repo != "":
         return env_repo
     DEFAULT_TOOLS_GH_REPO
+
+pub fn tools_host_data_dir() -> text:
+    _host_data_dir()
 
 fn _host_data_dir() -> text:
     val os_name = _detect_host_os()
@@ -619,7 +626,8 @@ fn _prerelease_block_message(label: text, target: text) -> text:
 fn _parse_github_releases_json(
     raw: text,
     bundle: text = "tools",
-    channel_mode: SpmPrereleaseModeV1 = SpmPrereleaseModeV1.Allow
+    channel_mode: SpmPrereleaseModeV1 = SpmPrereleaseModeV1.Allow,
+    filter_bundle: bool = true
 ) -> Result<[GithubToolsReleaseEntry], text>:
     val norm_bundle = match validate_tools_bundle(if bundle.trim() == "": "tools" else: bundle):
         case Ok(b): b
@@ -634,7 +642,7 @@ fn _parse_github_releases_json(
         if is_draft:
             continue
         val tag = (json_value_as_text(json_value_field(item, "tag_name")) ?? "").trim()
-        if not _tag_matches_bundle(tag, norm_bundle):
+        if filter_bundle and not _tag_matches_bundle(tag, norm_bundle):
             continue
         val title = json_value_as_text(json_value_field(item, "name")) ?? tag
         val prerelease = json_value_as_bool(json_value_field(item, "prerelease")) ?? false
@@ -654,22 +662,16 @@ fn _parse_github_releases_json(
             published_at: published, assets: asset_names))
     Ok(_sort_releases_newest_first(out))
 
+pub fn tools_gh_binary(explicit: text) -> text:
+    _gh_binary(explicit)
+
 fn _gh_binary(explicit: text) -> text:
     val clean = explicit.trim()
     if clean != "":
         return clean
     "gh"
 
-@allow(primitive_api) # reason: bounded release list page size (1..100) for GitHub API pagination
-pub fn list_github_tools_releases(
-    repo: text,
-    limit: i64,
-    github_cli: text,
-    bundle: text = "tools",
-    channel_mode: SpmPrereleaseModeV1 = SpmPrereleaseModeV1.Disallow
-) -> Result<[GithubToolsReleaseEntry], text>:
-    val clean_repo = validate_gh_repo(repo)?
-    val norm_bundle = validate_tools_bundle(if bundle.trim() == "": "tools" else: bundle)?
+fn _fetch_github_releases_json(clean_repo: text, limit: i64, github_cli: text) -> Result<text, text>:
     val bounded_limit = if limit < 1: 20 elif limit > 100: 100 else: limit
     val endpoint = "repos/{clean_repo}/releases?per_page={bounded_limit}"
     val gh_cmd = _gh_binary(github_cli)
@@ -679,7 +681,7 @@ pub fn list_github_tools_releases(
     val gh_err = gh_res.1
     val gh_code = gh_res.2
     if gh_code == 0:
-        return _parse_github_releases_json(gh_out, norm_bundle, channel_mode)
+        return Ok(gh_out)
     if github_cli.trim() != "":
         val detail = if gh_err.trim() != "": gh_err.trim() else: "exit {gh_code}"
         return Err("GitHub CLI '{gh_cmd}' failed querying {clean_repo} releases: {detail}")
@@ -693,7 +695,31 @@ pub fn list_github_tools_releases(
     if curl_code != 0:
         val detail = if curl_err.trim() != "": curl_err.trim() else: "exit {curl_code}"
         return Err("Failed to query GitHub releases for {clean_repo} via gh and curl: {detail}")
-    _parse_github_releases_json(curl_out, norm_bundle, channel_mode)
+    Ok(curl_out)
+
+@allow(primitive_api) # reason: bounded release list page size (1..100) for GitHub API pagination
+pub fn list_github_tools_releases(
+    repo: text,
+    limit: i64,
+    github_cli: text,
+    bundle: text = "tools",
+    channel_mode: SpmPrereleaseModeV1 = SpmPrereleaseModeV1.Disallow
+) -> Result<[GithubToolsReleaseEntry], text>:
+    val clean_repo = validate_gh_repo(repo)?
+    val norm_bundle = validate_tools_bundle(if bundle.trim() == "": "tools" else: bundle)?
+    val raw_json = _fetch_github_releases_json(clean_repo, limit, github_cli)?
+    _parse_github_releases_json(raw_json, norm_bundle, channel_mode, true)
+
+@allow(primitive_api) # reason: bounded release list page size (1..100) for GitHub API pagination
+pub fn list_github_sdk_releases_raw(
+    repo: text,
+    limit: i64,
+    github_cli: text,
+    channel_mode: SpmPrereleaseModeV1 = SpmPrereleaseModeV1.Disallow
+) -> Result<[GithubToolsReleaseEntry], text>:
+    val clean_repo = validate_gh_repo(repo)?
+    val raw_json = _fetch_github_releases_json(clean_repo, limit, github_cli)?
+    _parse_github_releases_json(raw_json, "simple", channel_mode, false)
 
 pub fn platform_fallback_candidates(platform: text) -> [text]:
     val clean = str_to_lower(platform.trim())
@@ -824,6 +850,12 @@ pub fn select_tools_release_from_entries(
     if skipped_pre:
         return Err("No stable GitHub tools release found for platform '{platform}' (beta/rc releases are disabled by default; pass --beta or --rc to allow)")
     Err("No published GitHub tools release contains '{norm_bundle}' archive for platform '{platform}' ({variant})")
+
+pub fn download_github_release_asset(repo: text, tag: text, asset_name: text, dest_dir: text, github_cli: text) -> Result<text, text>:
+    val clean_repo = validate_gh_repo(repo)?
+    val clean_tag = validate_gh_tools_tag(tag)?
+    val clean_asset = validate_tool_binary_name(asset_name)?
+    _download_github_asset(clean_repo, clean_tag, clean_asset, dest_dir, github_cli)
 
 fn _download_github_asset(repo: text, tag: text, asset_name: text, dest_dir: text, github_cli: text) -> Result<text, text>:
     val dest_path = dest_dir + "/" + asset_name

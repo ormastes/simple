@@ -1,0 +1,855 @@
+#!/bin/sh
+# Assemble a qualified Simple Developer SDK archive:
+#   simple-sdk-<version>-<platform>[-debug].spk (+ .spk.sha256 + SDK_INVENTORY.sdn)
+#
+# Reuses distribution tar/gzip SPK layout, validates payload integrity with
+# scripts/check_release_payload.shs, and refuses partial packages or Rust
+# bootstrap seed binaries for `profile: sdk`.
+#
+# Usage:
+#   sh scripts/release/assemble-sdk-spk.shs [OPTIONS]
+#   sh scripts/release/assemble-sdk-spk.shs --selftest
+set -eu
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+DEFAULT_SOURCE_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd -P)
+# shellcheck source=../lib/host.shs
+. "$DEFAULT_SOURCE_ROOT/scripts/lib/host.shs"
+
+SUPPORTED_PLATFORMS="linux-x86_64 linux-aarch64 darwin-arm64 windows-x86_64 windows-x86_64-msvc darwin-x86_64 windows-aarch64 linux-riscv64 freebsd-x86_64 freebsd-aarch64 freebsd-riscv64"
+
+usage() {
+  cat <<'EOF'
+Usage: sh scripts/release/assemble-sdk-spk.shs [OPTIONS]
+
+Assemble simple-sdk-<version>-<platform>[-debug].spk, .spk.sha256, and SDK_INVENTORY.sdn.
+
+Required (except --selftest):
+  --version <ver>                SDK version (e.g. 1.0.0-rc.77)
+  --platform <name>              Target platform from config/release/downloads_contract_v1.sdn
+  --compiler <file>              Non-seed pure-Simple compiler binary (or use --compiler-dir)
+
+Optional:
+  --compiler-dir <dir>           Extracted compiler dir (auto-discovers compiler, PHASE, RUNTIME_ABI, lib, src/lib)
+  --tools-dir <dir>              Tools dir (auto-discovers simple_build_runner, simple_test_runner, spm, lib)
+  --build-runner <file>          Path to simple_build_runner[.exe]
+  --test-runner <file>           Path to simple_test_runner[.exe]
+  --spm <file>                   Path to standalone spm[.exe] (otherwise verifies embedded simple spm)
+  --lib-dir <dir>                Runtime library dir packaged into lib/
+  --stdlib-dir <dir>             Core stdlib dir packaged into src/lib/ (default: <source-root>/src/lib)
+  --source-root <dir>            Repo root with LICENSE, THIRD_PARTY_NOTICES.md, scripts/check_release_payload.shs
+  --out-dir <dir>                Output directory (default: .)
+  --variant <release|debug>      Build variant (default: release)
+  --phase <phase>                Compiler phase (default: read from <compiler-dir>/PHASE or 4; rejects seed/none)
+  --runtime-abi <abi>            Runtime ABI string (default: <compiler-dir>/RUNTIME_ABI or canonical default)
+  --stdlib-id <id>               Stdlib identifier (default: core-<version>)
+  --source-revision <40-hex>     Source commit SHA (default: git rev-parse HEAD in source-root)
+  --producer-digest <64-hex>     Producer digest (default: SHA-256 of compiler binary)
+  --optional-tools-pin <tag>     Optional tools pin tag (default: none)
+  --cap-spm <value>              Override cap_spm token (e.g. embedded:simple-spm)
+  --cap-scv-local <value>        Override cap_scv_local token (default: embedded:buildrunner-scv)
+  --cap-check-fmt-lint-doc <val> Override cap_check_fmt_lint_doc token (default: embedded:cli)
+  --cap-doctor <val>             Override cap_doctor token (default: embedded:doctor)
+  --probe-mode <auto|execute|metadata>
+                                 Host binary verification mode (default: auto)
+  --selftest                     Run isolated self-tests and exit
+  --help, -h                     Show this help
+EOF
+}
+
+fail_refuse() {
+  echo "assemble-sdk-spk: REFUSED: $*" >&2
+  exit 1
+}
+
+platform_triple() {
+  case "$1" in
+    linux-x86_64) echo "x86_64-unknown-linux-gnu" ;;
+    linux-aarch64) echo "aarch64-unknown-linux-gnu" ;;
+    darwin-arm64) echo "aarch64-apple-darwin" ;;
+    windows-x86_64) echo "x86_64-pc-windows-gnu" ;;
+    windows-x86_64-msvc) echo "x86_64-pc-windows-msvc" ;;
+    darwin-x86_64) echo "x86_64-apple-darwin" ;;
+    windows-aarch64) echo "aarch64-pc-windows-gnu" ;;
+    linux-riscv64) echo "riscv64gc-unknown-linux-gnu" ;;
+    freebsd-x86_64) echo "x86_64-unknown-freebsd" ;;
+    freebsd-aarch64) echo "aarch64-unknown-freebsd" ;;
+    freebsd-riscv64) echo "riscv64gc-unknown-freebsd" ;;
+    *) return 1 ;;
+  esac
+}
+
+platform_abi() {
+  case "$1" in
+    windows-x86_64-msvc) echo "msvc" ;;
+    windows-*) echo "gnu" ;;
+    darwin-*) echo "macho" ;;
+    freebsd-*) echo "elf" ;;
+    linux-*) echo "gnu" ;;
+    *) return 1 ;;
+  esac
+}
+
+platform_tier() {
+  case "$1" in
+    linux-x86_64|linux-aarch64|darwin-arm64|windows-x86_64|windows-x86_64-msvc) echo "stable" ;;
+    *) echo "experimental" ;;
+  esac
+}
+
+platform_host_prereqs() {
+  case "$1" in
+    windows-x86_64-msvc) echo "msvc-build-tools,winsdk" ;;
+    windows-*) echo "mingw-w64" ;;
+    darwin-*) echo "xcode-clt" ;;
+    *) echo "cc,ld" ;;
+  esac
+}
+
+platform_default_runtime_abi() {
+  case "$1" in
+    windows-x86_64-msvc) echo "simple-rt-win-msvc-v1" ;;
+    windows-*) echo "simple-rt-win-gnu-v1" ;;
+    darwin-*) echo "simple-rt-macho-v1" ;;
+    freebsd-*) echo "simple-rt-freebsd-v1" ;;
+    *) echo "simple-rt-v1" ;;
+  esac
+}
+
+platform_exe_suffix() {
+  case "$1" in
+    windows-*) echo ".exe" ;;
+    *) echo "" ;;
+  esac
+}
+
+host_platform_id() {
+  _hpi_os=$(host_os 2>/dev/null || echo unknown)
+  _hpi_arch=$(host_arch 2>/dev/null || echo unknown)
+  case "$_hpi_arch" in amd64) _hpi_arch=x86_64 ;; arm64) _hpi_arch=aarch64 ;; esac
+  case "$_hpi_os" in
+    macos)
+      case "$_hpi_arch" in
+        aarch64) echo "darwin-arm64" ;;
+        *) echo "darwin-${_hpi_arch}" ;;
+      esac
+      ;;
+    windows)
+      echo "windows-${_hpi_arch}"
+      ;;
+    linux|freebsd)
+      echo "${_hpi_os}-${_hpi_arch}"
+      ;;
+    *) echo "unknown" ;;
+  esac
+}
+
+is_shebang_script() {
+  [ -f "$1" ] || return 1
+  _iss_head=$(dd if="$1" bs=2 count=1 2>/dev/null || true)
+  [ "$_iss_head" = "#!" ]
+}
+
+is_host_runnable() {
+  _ihr_bin=$1
+  _ihr_target=$2
+  _ihr_mode=$3
+  case "$_ihr_mode" in
+    execute) return 0 ;;
+    metadata) return 1 ;;
+  esac
+  if is_shebang_script "$_ihr_bin"; then
+    return 0
+  fi
+  _ihr_host=$(host_platform_id)
+  case "$_ihr_host:$_ihr_target" in
+    linux-x86_64:linux-x86_64|linux-aarch64:linux-aarch64|darwin-arm64:darwin-arm64|darwin-x86_64:darwin-x86_64|freebsd-x86_64:freebsd-x86_64)
+      return 0
+      ;;
+    windows-x86_64:windows-x86_64|windows-x86_64:windows-x86_64-msvc)
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+text_has_seed_banner() {
+  _thsb_lower=$(printf '%s\n' "$1" | tr 'A-Z' 'a-z')
+  case "$_thsb_lower" in
+    *"bootstrap seed"*|*"rust-built simple binary"*|*"rust-built"*|*"warning: bootstrap binary"*|*"rust seed"*)
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+check_non_seed_phase() {
+  _cns_phase=$(printf '%s' "$1" | tr -d ' \t\r\n')
+  _cns_lower=$(printf '%s' "$_cns_phase" | tr 'A-Z' 'a-z')
+  case "$_cns_lower" in
+    ''|none|0|*seed*)
+      fail_refuse "seed or invalid compiler phase '$_cns_phase' cannot be branded as profile: sdk"
+      ;;
+  esac
+}
+
+tar_bin() {
+  if [ "$(host_os 2>/dev/null || echo unknown)" = "windows" ] && [ -x "/c/Windows/System32/tar.exe" ]; then
+    printf '%s\n' "/c/Windows/System32/tar.exe"
+  else
+    printf '%s\n' "tar"
+  fi
+}
+
+discover_file() {
+  for _df_cand in "$@"; do
+    if [ -n "$_df_cand" ] && [ -f "$_df_cand" ] && [ -s "$_df_cand" ]; then
+      printf '%s\n' "$_df_cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+assemble_sdk() {
+  _version=$1
+  _platform=$2
+  _variant=$3
+  _phase=$4
+  _runtime_abi=$5
+  _stdlib_id=$6
+  _source_revision=$7
+  _producer_digest=$8
+  _optional_tools_pin=$9
+  shift 9
+  _compiler=$1
+  _compiler_dir=$2
+  _tools_dir=$3
+  _build_runner=$4
+  _test_runner=$5
+  _spm=$6
+  _lib_dir=$7
+  _stdlib_dir=$8
+  _source_root=$9
+  shift 9
+  _out_dir=$1
+  _cap_spm_override=$2
+  _cap_scv_override=$3
+  _cap_cfld_override=$4
+  _cap_doctor_override=$5
+  _probe_mode=$6
+
+  [ -n "$_version" ] || { echo "assemble-sdk-spk: --version is required" >&2; exit 2; }
+  _triple=$(platform_triple "$_platform" 2>/dev/null || true)
+  [ -n "$_triple" ] || { echo "assemble-sdk-spk: unsupported platform '$_platform'" >&2; exit 2; }
+  _abi=$(platform_abi "$_platform")
+  _tier=$(platform_tier "$_platform")
+  _prereqs=$(platform_host_prereqs "$_platform")
+  _exe=$(platform_exe_suffix "$_platform")
+
+  case "$_variant" in
+    release|debug) ;;
+    *) fail_refuse "unsupported variant '$_variant' (expected release or debug)" ;;
+  esac
+
+  case "$_probe_mode" in
+    auto|execute|metadata) ;;
+    *) echo "assemble-sdk-spk: invalid --probe-mode '$_probe_mode'" >&2; exit 2 ;;
+  esac
+
+  if [ -z "$_compiler" ] && [ -n "$_compiler_dir" ]; then
+    if [ "$_variant" = "debug" ]; then
+      _compiler=$(discover_file \
+        "$_compiler_dir/bin/simple-debug${_exe}" \
+        "$_compiler_dir/bin/simple-runtime" \
+        "$_compiler_dir/bin/simple${_exe}" \
+        "$_compiler_dir/simple-debug${_exe}" \
+        "$_compiler_dir/simple${_exe}" || true)
+    else
+      _compiler=$(discover_file \
+        "$_compiler_dir/bin/simple-runtime" \
+        "$_compiler_dir/bin/simple${_exe}" \
+        "$_compiler_dir/simple-runtime" \
+        "$_compiler_dir/simple${_exe}" || true)
+    fi
+  fi
+  [ -n "$_compiler" ] && [ -f "$_compiler" ] && [ -s "$_compiler" ] || \
+    fail_refuse "missing capability cap_compiler: compiler binary not found"
+
+  if [ -z "$_phase" ] && [ -n "$_compiler_dir" ] && [ -f "$_compiler_dir/PHASE" ]; then
+    _phase=$(tr -d ' \t\r\n' < "$_compiler_dir/PHASE")
+  fi
+  if [ -n "$_compiler_dir" ] && [ -f "$_compiler_dir/PHASE" ]; then
+    _dir_phase=$(tr -d ' \t\r\n' < "$_compiler_dir/PHASE")
+    check_non_seed_phase "$_dir_phase"
+  fi
+  [ -n "$_phase" ] || _phase="4"
+  check_non_seed_phase "$_phase"
+
+  # Reject obvious seed sidecar files or embedded Rust seed banner
+  if [ -f "${_compiler}.seed-rev" ] || [ -f "${_compiler}.seed-features" ]; then
+    fail_refuse "Rust bootstrap seed binary rejected for profile: sdk ($_compiler has .seed-rev/.seed-features sidecar)"
+  fi
+  if LC_ALL=C grep -Fq "WARNING: this Rust-built Simple binary is a bootstrap seed only; do not use it as the normal tool." "$_compiler" 2>/dev/null; then
+    fail_refuse "Rust bootstrap seed binary rejected for profile: sdk ($_compiler contains bootstrap seed banner)"
+  fi
+
+  # Probe compiler when runnable
+  if is_host_runnable "$_compiler" "$_platform" "$_probe_mode"; then
+    chmod +x "$_compiler" 2>/dev/null || true
+    _ver_out=$( (unset SIMPLE_RUST_SEED_WARNING SIMPLE_BOOTSTRAP; "$_compiler" --version) 2>&1 || true )
+    if [ -z "$_ver_out" ]; then
+      fail_refuse "compiler --version produced empty output ($_compiler)"
+    fi
+    if text_has_seed_banner "$_ver_out"; then
+      fail_refuse "Rust bootstrap seed binary rejected for profile: sdk ($_compiler)"
+    fi
+    if ! (unset SIMPLE_RUST_SEED_WARNING SIMPLE_BOOTSTRAP; "$_compiler" --version >/dev/null 2>&1); then
+      fail_refuse "compiler --version exited non-zero ($_compiler)"
+    fi
+  fi
+
+  # Discover build runner, test runner, spm
+  if [ -z "$_build_runner" ] && [ -n "$_tools_dir" ]; then
+    _build_runner=$(discover_file \
+      "$_tools_dir/bin/simple_build_runner${_exe}" \
+      "$_tools_dir/simple_build_runner${_exe}" || true)
+  fi
+  if [ -z "$_build_runner" ] && [ -n "$_compiler_dir" ]; then
+    _build_runner=$(discover_file "$_compiler_dir/bin/simple_build_runner${_exe}" || true)
+  fi
+  [ -n "$_build_runner" ] && [ -f "$_build_runner" ] && [ -s "$_build_runner" ] || \
+    fail_refuse "missing capability cap_build_runner: simple_build_runner${_exe} not found"
+
+  if [ -z "$_test_runner" ] && [ -n "$_tools_dir" ]; then
+    _test_runner=$(discover_file \
+      "$_tools_dir/bin/simple_test_runner${_exe}" \
+      "$_tools_dir/simple_test_runner${_exe}" || true)
+  fi
+  if [ -z "$_test_runner" ] && [ -n "$_compiler_dir" ]; then
+    _test_runner=$(discover_file "$_compiler_dir/bin/simple_test_runner${_exe}" || true)
+  fi
+  [ -n "$_test_runner" ] && [ -f "$_test_runner" ] && [ -s "$_test_runner" ] || \
+    fail_refuse "missing capability cap_test_runner: simple_test_runner${_exe} not found"
+
+  if [ -z "$_spm" ] && [ -n "$_tools_dir" ]; then
+    _spm=$(discover_file \
+      "$_tools_dir/bin/spm${_exe}" \
+      "$_tools_dir/spm${_exe}" || true)
+  fi
+  if [ -z "$_spm" ] && [ -n "$_compiler_dir" ]; then
+    _spm=$(discover_file "$_compiler_dir/bin/spm${_exe}" || true)
+  fi
+
+  # Verify cap_scv_local (never require gateway; never allow missing/none)
+  _cap_scv_local="${_cap_scv_override:-embedded:buildrunner-scv}"
+  case "$(printf '%s' "$_cap_scv_local" | tr 'A-Z' 'a-z')" in
+    ''|none|missing|gateway*)
+      fail_refuse "missing capability cap_scv_local: '$_cap_scv_local' is invalid for profile: sdk"
+      ;;
+  esac
+  if is_host_runnable "$_build_runner" "$_platform" "$_probe_mode"; then
+    chmod +x "$_build_runner" 2>/dev/null || true
+    _br_help=$("$_build_runner" --help 2>&1 || true)
+    if text_has_seed_banner "$_br_help"; then
+      fail_refuse "simple_build_runner emitted bootstrap seed banner"
+    fi
+    if ! printf '%s\n' "$_br_help" | grep -Eq 'scv-session|scv'; then
+      fail_refuse "missing capability cap_scv_local: simple_build_runner --help does not advertise local SCV (--scv-session)"
+    fi
+  fi
+
+  if is_host_runnable "$_test_runner" "$_platform" "$_probe_mode"; then
+    chmod +x "$_test_runner" 2>/dev/null || true
+    _tr_help=$("$_test_runner" --help 2>&1 || true)
+    if text_has_seed_banner "$_tr_help"; then
+      fail_refuse "simple_test_runner emitted bootstrap seed banner"
+    fi
+    if ! "$_test_runner" --help >/dev/null 2>&1; then
+      fail_refuse "missing capability cap_test_runner: simple_test_runner --help failed"
+    fi
+  fi
+
+  # Verify cap_spm (standalone bin/spm OR verified embedded simple spm)
+  _cap_spm=""
+  if [ -n "$_spm" ] && [ -f "$_spm" ] && [ -s "$_spm" ]; then
+    if is_host_runnable "$_spm" "$_platform" "$_probe_mode"; then
+      chmod +x "$_spm" 2>/dev/null || true
+      _spm_out=$("$_spm" --help 2>&1 || true)
+      if text_has_seed_banner "$_spm_out"; then
+        fail_refuse "spm binary emitted bootstrap seed banner"
+      fi
+      if ! "$_spm" --help >/dev/null 2>&1; then
+        fail_refuse "missing capability cap_spm: spm --help failed"
+      fi
+    fi
+    _cap_spm="bin/spm${_exe}"
+  else
+    _cap_spm="${_cap_spm_override:-}"
+    if is_host_runnable "$_compiler" "$_platform" "$_probe_mode"; then
+      # Verify embedded simple spm when no standalone spm binary is provided
+      if [ "$_cap_spm" != "none" ] && [ "$_cap_spm" != "missing" ]; then
+        if (unset SIMPLE_RUST_SEED_WARNING SIMPLE_BOOTSTRAP; SIMPLE_LIB="${_stdlib_dir:-$_source_root/src/lib}" "$_compiler" spm --help >/dev/null 2>&1); then
+          _cap_spm="${_cap_spm:-embedded:simple-spm}"
+        else
+          fail_refuse "missing capability cap_spm: neither bin/spm${_exe} nor working 'simple spm' found"
+        fi
+      fi
+    fi
+    case "$(printf '%s' "$_cap_spm" | tr 'A-Z' 'a-z')" in
+      ''|none|missing)
+        fail_refuse "missing capability cap_spm: standalone bin/spm${_exe} or --cap-spm embedded:simple-spm required"
+        ;;
+    esac
+  fi
+
+  # Verify cap_check_fmt_lint_doc and cap_doctor
+  _cap_cfld="${_cap_cfld_override:-embedded:cli}"
+  _cap_doctor="${_cap_doctor_override:-embedded:doctor}"
+  case "$(printf '%s' "$_cap_cfld" | tr 'A-Z' 'a-z')" in
+    ''|none|missing) fail_refuse "missing capability cap_check_fmt_lint_doc" ;;
+  esac
+  case "$(printf '%s' "$_cap_doctor" | tr 'A-Z' 'a-z')" in
+    ''|none|missing) fail_refuse "missing capability cap_doctor" ;;
+  esac
+
+  # Verify runtime ABI, stdlib, lib/, and license files
+  if [ -z "$_runtime_abi" ] && [ -n "$_compiler_dir" ] && [ -f "$_compiler_dir/RUNTIME_ABI" ]; then
+    _runtime_abi=$(tr -d ' \t\r\n' < "$_compiler_dir/RUNTIME_ABI")
+  fi
+  [ -n "$_runtime_abi" ] || _runtime_abi=$(platform_default_runtime_abi "$_platform")
+  [ -n "$_stdlib_id" ] || _stdlib_id="core-${_version}"
+
+  [ -n "$_source_root" ] || _source_root="$DEFAULT_SOURCE_ROOT"
+  [ -f "$_source_root/LICENSE" ] || fail_refuse "missing LICENSE in source root '$_source_root'"
+  [ -f "$_source_root/THIRD_PARTY_NOTICES.md" ] || fail_refuse "missing THIRD_PARTY_NOTICES.md in source root '$_source_root'"
+
+  if [ -z "$_stdlib_dir" ]; then
+    if [ -d "$_source_root/src/lib" ]; then
+      _stdlib_dir="$_source_root/src/lib"
+    elif [ -n "$_compiler_dir" ] && [ -d "$_compiler_dir/src/lib" ]; then
+      _stdlib_dir="$_compiler_dir/src/lib"
+    fi
+  fi
+  [ -n "$_stdlib_dir" ] && [ -d "$_stdlib_dir" ] || \
+    fail_refuse "missing capability cap_runtime_stdlib: src/lib directory not found"
+  _spl_count=$(find "$_stdlib_dir" -type f -name '*.spl' | head -n 1 | wc -l | tr -d ' ')
+  [ "${_spl_count:-0}" -ge 1 ] || \
+    fail_refuse "missing capability cap_runtime_stdlib: src/lib contains no .spl modules"
+
+  # Source revision & producer digest
+  if [ -z "$_source_revision" ] && command -v git >/dev/null 2>&1; then
+    _source_revision=$(git -C "$_source_root" rev-parse HEAD 2>/dev/null || true)
+  fi
+  printf '%s\n' "$_source_revision" | grep -Eq '^[0-9a-f]{40}$' || \
+    fail_refuse "source_revision must be a 40-hex commit SHA (got '${_source_revision:-empty}')"
+
+  if [ -z "$_producer_digest" ]; then
+    _producer_digest=$(host_sha256_file "$_compiler" | tr 'A-F' 'a-f')
+  fi
+  printf '%s\n' "$_producer_digest" | grep -Eq '^[0-9a-f]{64}$' || \
+    fail_refuse "producer_digest must be a 64-hex SHA-256 (got '${_producer_digest:-empty}')"
+
+  # Stage payload
+  if [ "$_variant" = "debug" ]; then
+    _pkg_name="simple-sdk-${_version}-${_platform}-debug"
+  else
+    _pkg_name="simple-sdk-${_version}-${_platform}"
+  fi
+
+  _stage=$(mktemp -d "${TMPDIR:-/tmp}/assemble-sdk-spk.XXXXXX")
+  trap 'rm -rf "$_stage"' EXIT HUP INT TERM
+  _pkg="$_stage/$_pkg_name"
+  mkdir -p "$_pkg/bin" "$_pkg/lib" "$_pkg/src/lib"
+
+  # Install compiler binary + wrapper
+  _cap_compiler=""
+  case "$_platform:$_variant" in
+    windows-*:debug|*-windows-*:debug)
+      cp "$_compiler" "$_pkg/bin/simple-debug.exe"
+      chmod +x "$_pkg/bin/simple-debug.exe"
+      cmp -s "$_compiler" "$_pkg/bin/simple-debug.exe" || fail_refuse "bin/simple-debug.exe byte mismatch"
+      printf '%s\r\n' '@echo off' 'set "SIMPLE_ASSET_ROOT=%~dp0.."' 'if not defined SIMPLE_LIB set "SIMPLE_LIB=%~dp0..\src\lib"' '"%~dp0simple-debug.exe" %*' > "$_pkg/bin/simple.bat"
+      _cap_compiler="bin/simple.bat"
+      ;;
+    windows-*:*|*-windows-*:*)
+      cp "$_compiler" "$_pkg/bin/simple.exe"
+      chmod +x "$_pkg/bin/simple.exe"
+      cmp -s "$_compiler" "$_pkg/bin/simple.exe" || fail_refuse "bin/simple.exe byte mismatch"
+      _cap_compiler="bin/simple.exe"
+      ;;
+    *:debug)
+      cp "$_compiler" "$_pkg/bin/simple-debug"
+      chmod +x "$_pkg/bin/simple-debug"
+      printf '%s\n' '#!/bin/sh' 'SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)' \
+        'export SIMPLE_ASSET_ROOT="$SCRIPT_DIR/.."' \
+        'export SIMPLE_LIB="${SIMPLE_LIB:-$SCRIPT_DIR/../src/lib}"' \
+        'exec "$SCRIPT_DIR/simple-debug" "$@"' > "$_pkg/bin/simple"
+      chmod +x "$_pkg/bin/simple"
+      _cap_compiler="bin/simple"
+      ;;
+    *)
+      cp "$_compiler" "$_pkg/bin/simple-runtime"
+      chmod +x "$_pkg/bin/simple-runtime"
+      printf '%s\n' '#!/bin/sh' 'SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)' \
+        'export SIMPLE_ASSET_ROOT="$SCRIPT_DIR/.."' \
+        'export SIMPLE_LIB="${SIMPLE_LIB:-$SCRIPT_DIR/../src/lib}"' \
+        'exec "$SCRIPT_DIR/simple-runtime" "$@"' > "$_pkg/bin/simple"
+      chmod +x "$_pkg/bin/simple"
+      _cap_compiler="bin/simple"
+      ;;
+  esac
+
+  # Install build_runner, test_runner, optional standalone spm
+  cp "$_build_runner" "$_pkg/bin/simple_build_runner${_exe}"
+  chmod +x "$_pkg/bin/simple_build_runner${_exe}"
+  cp "$_test_runner" "$_pkg/bin/simple_test_runner${_exe}"
+  chmod +x "$_pkg/bin/simple_test_runner${_exe}"
+  if [ -n "$_spm" ] && [ -f "$_spm" ]; then
+    cp "$_spm" "$_pkg/bin/spm${_exe}"
+    chmod +x "$_pkg/bin/spm${_exe}"
+  fi
+
+  # Copy runtime libraries into lib/ (from --lib-dir, --tools-dir/lib, --compiler-dir/lib, --source-root/lib)
+  _copied_lib=0
+  for _ld in "$_lib_dir" "${_tools_dir:+$_tools_dir/lib}" "${_compiler_dir:+$_compiler_dir/lib}" "$_source_root/lib"; do
+    if [ -n "$_ld" ] && [ -d "$_ld" ]; then
+      cp -RL "$_ld"/. "$_pkg/lib"/
+      _copied_lib=1
+    fi
+  done
+  find "$_pkg/lib" -type l -exec rm -f {} + 2>/dev/null || true
+  _lib_files=$(find "$_pkg/lib" -type f | head -n 1 | wc -l | tr -d ' ')
+  if [ "$_copied_lib" -eq 0 ] || [ "${_lib_files:-0}" -lt 1 ]; then
+    fail_refuse "missing capability cap_runtime_stdlib: runtime lib/ directory is empty (provide --lib-dir)"
+  fi
+  _cap_runtime_stdlib="lib"
+  if [ -e "$_pkg/lib/core" ]; then
+    _cap_runtime_stdlib="lib/core"
+  fi
+
+  # Copy stdlib src/lib/ (dereference symlinks, strip build temps)
+  cp -RL "$_stdlib_dir"/. "$_pkg/src/lib"/
+  find "$_pkg/src/lib" -type l -exec rm -f {} + 2>/dev/null || true
+  find "$_pkg/src/lib" -type f \( -name '*.o' -o -name '*.obj' -o -name '*.tmp' -o -name '*.bak' -o -name '.DS_Store' \) -exec rm -f {} +
+
+  # Also bundle src/app/ if present in source-root so embedded CLI apps work without repo checkout
+  if [ -d "$_source_root/src/app" ]; then
+    mkdir -p "$_pkg/src/app"
+    cp -RL "$_source_root/src/app"/. "$_pkg/src/app"/
+    rm -rf "$_pkg/src/app/vscode_extension/node_modules" "$_pkg/src/app/vscode_extension/.vscode-test"
+    find "$_pkg/src/app" -type l -exec rm -f {} + 2>/dev/null || true
+  fi
+
+  # Required metadata & legal files
+  printf '%s\n' "$_phase" > "$_pkg/PHASE"
+  printf '%s\n' "$_variant" > "$_pkg/BUILD_VARIANT"
+  printf '%s\n' "$_runtime_abi" > "$_pkg/RUNTIME_ABI"
+  cp "$_source_root/LICENSE" "$_pkg/LICENSE"
+  cp "$_source_root/THIRD_PARTY_NOTICES.md" "$_pkg/THIRD_PARTY_NOTICES.md"
+  [ -f "$_source_root/README.md" ] && cp "$_source_root/README.md" "$_pkg/README.md"
+
+  _cap_build_runner="bin/simple_build_runner${_exe}"
+  _cap_test_runner="bin/simple_test_runner${_exe}"
+
+  cat > "$_pkg/SDK_INVENTORY.sdn" <<EOF
+schema: simple-sdk-inventory/1
+product_id: simple-sdk
+profile: sdk
+version: $_version
+platform: $_platform
+triple: $_triple
+abi: $_abi
+tier: $_tier
+variant: $_variant
+phase: $_phase
+runtime_abi: $_runtime_abi
+stdlib_id: $_stdlib_id
+source_revision: $_source_revision
+producer_digest: $_producer_digest
+host_prerequisites: $_prereqs
+optional_tools_pin: $_optional_tools_pin
+cap_compiler: $_cap_compiler
+cap_interpreter: embedded:simple-interp
+cap_loader: embedded:loader
+cap_runtime_stdlib: $_cap_runtime_stdlib
+cap_build_runner: $_cap_build_runner
+cap_test_runner: $_cap_test_runner
+cap_spm: $_cap_spm
+cap_scv_local: $_cap_scv_local
+cap_check_fmt_lint_doc: $_cap_cfld
+cap_doctor: $_cap_doctor
+EOF
+
+  _payload_check="$DEFAULT_SOURCE_ROOT/scripts/check_release_payload.shs"
+  [ -f "$_source_root/scripts/check_release_payload.shs" ] && _payload_check="$_source_root/scripts/check_release_payload.shs"
+  sh "$_payload_check" --dir "$_pkg"
+
+  mkdir -p "$_out_dir"
+  _out_abs=$(CDPATH= cd -- "$_out_dir" && pwd -P)
+  _spk_path="$_out_abs/${_pkg_name}.spk"
+  _tar_cmd=$(tar_bin)
+  "$_tar_cmd" -czf "$_spk_path" -C "$_stage" "$_pkg_name"
+
+  sh "$_payload_check" --tar "$_spk_path"
+
+  _spk_sha=$(host_sha256_file "$_spk_path" | tr 'A-F' 'a-f')
+  _spk_bytes=$(host_stat_size "$_spk_path")
+  printf '%s  %s\n' "$_spk_sha" "${_pkg_name}.spk" > "${_spk_path}.sha256"
+  cp "$_pkg/SDK_INVENTORY.sdn" "$_out_abs/${_pkg_name}.inventory.sdn"
+
+  rm -rf "$_stage"
+  trap - EXIT HUP INT TERM
+
+  printf 'PACKAGED=%s\n' "${_pkg_name}.spk"
+  printf 'SHA256=%s\n' "$_spk_sha"
+  printf 'BYTE_LENGTH=%s\n' "$_spk_bytes"
+  printf 'INVENTORY=%s\n' "${_pkg_name}.inventory.sdn"
+}
+
+run_selftest() {
+  _st_tmp=$(mktemp -d "${TMPDIR:-/tmp}/assemble-sdk-st.XXXXXX")
+  trap 'rm -rf "$_st_tmp"' EXIT HUP INT TERM
+
+  _sha="0123456789abcdef0123456789abcdef01234567"
+  mkdir -p "$_st_tmp/repo/src/lib/core" "$_st_tmp/lib/core" "$_st_tmp/bin" "$_st_tmp/out"
+  cp "$DEFAULT_SOURCE_ROOT/LICENSE" "$_st_tmp/repo/LICENSE"
+  cp "$DEFAULT_SOURCE_ROOT/THIRD_PARTY_NOTICES.md" "$_st_tmp/repo/THIRD_PARTY_NOTICES.md"
+  cp "$DEFAULT_SOURCE_ROOT/scripts/check_release_payload.shs" "$_st_tmp/repo/"
+  mkdir -p "$_st_tmp/repo/scripts"
+  cp "$DEFAULT_SOURCE_ROOT/scripts/check_release_payload.shs" "$_st_tmp/repo/scripts/check_release_payload.shs"
+  printf 'pub fn hello() -> text:\n    "ok"\n' > "$_st_tmp/repo/src/lib/core/hello.spl"
+  printf 'rt-v1\n' > "$_st_tmp/lib/core/libsimple_rt.a"
+
+  cat > "$_st_tmp/bin/simple-ok" <<'EOF'
+#!/bin/sh
+case "${1:-}" in
+  --version) echo "Simple Language v1.0.0-rc.77"; exit 0 ;;
+  spm) exit 0 ;;
+  *) exit 0 ;;
+esac
+EOF
+  cat > "$_st_tmp/bin/simple-seed" <<'EOF'
+#!/bin/sh
+echo "WARNING: this Rust-built Simple binary is a bootstrap seed only; do not use it as the normal tool." >&2
+echo "Simple Language v1.0.0-rc.1"
+exit 0
+EOF
+  cat > "$_st_tmp/bin/build_runner-ok" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "--help" ]; then
+  echo "buildrunner run --manifest FILE --state DIR"
+  echo "source snapshot opt-in for run/verify/verify-settled: --scv-session FILE"
+  exit 0
+fi
+exit 0
+EOF
+  cat > "$_st_tmp/bin/build_runner-noscv" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "--help" ]; then
+  echo "buildrunner run --manifest FILE --state DIR"
+  exit 0
+fi
+exit 0
+EOF
+  cat > "$_st_tmp/bin/test_runner-ok" <<'EOF'
+#!/bin/sh
+echo "Simple Test Runner v1.0.0"
+exit 0
+EOF
+  cat > "$_st_tmp/bin/spm-ok" <<'EOF'
+#!/bin/sh
+echo "spm 1.0.0"
+exit 0
+EOF
+  chmod +x "$_st_tmp/bin/"*
+
+  # 1. Valid non-seed SDK assembly passes
+  _res=$(sh "$0" \
+    --version "1.0.0-rc.77" \
+    --platform "linux-x86_64" \
+    --variant "release" \
+    --phase "4" \
+    --source-revision "$_sha" \
+    --compiler "$_st_tmp/bin/simple-ok" \
+    --build-runner "$_st_tmp/bin/build_runner-ok" \
+    --test-runner "$_st_tmp/bin/test_runner-ok" \
+    --spm "$_st_tmp/bin/spm-ok" \
+    --lib-dir "$_st_tmp/lib" \
+    --source-root "$_st_tmp/repo" \
+    --out-dir "$_st_tmp/out")
+  printf '%s\n' "$_res" | grep -Fq 'PACKAGED=simple-sdk-1.0.0-rc.77-linux-x86_64.spk' || {
+    echo "SELFTEST FAIL: expected PACKAGED=simple-sdk-1.0.0-rc.77-linux-x86_64.spk" >&2; exit 1;
+  }
+  _spk="$_st_tmp/out/simple-sdk-1.0.0-rc.77-linux-x86_64.spk"
+  [ -f "${_spk}.sha256" ] || { echo "SELFTEST FAIL: missing .spk.sha256" >&2; exit 1; }
+  _want_sha=$(awk 'NR == 1 { print $1 }' "${_spk}.sha256")
+  _got_sha=$(host_sha256_file "$_spk")
+  [ "$_want_sha" = "$_got_sha" ] || { echo "SELFTEST FAIL: sha256 mismatch" >&2; exit 1; }
+  mkdir -p "$_st_tmp/inspect"
+  tar -xzf "$_spk" -C "$_st_tmp/inspect"
+  _top="$_st_tmp/inspect/simple-sdk-1.0.0-rc.77-linux-x86_64"
+  for _req in SDK_INVENTORY.sdn PHASE BUILD_VARIANT RUNTIME_ABI LICENSE THIRD_PARTY_NOTICES.md bin/simple bin/simple-runtime bin/simple_build_runner bin/simple_test_runner bin/spm; do
+    [ -f "$_top/$_req" ] || { echo "SELFTEST FAIL: missing $_req in archive" >&2; exit 1; }
+  done
+  grep -Fq 'cap_scv_local: embedded:buildrunner-scv' "$_top/SDK_INVENTORY.sdn" || {
+    echo "SELFTEST FAIL: missing cap_scv_local in SDK_INVENTORY.sdn" >&2; exit 1;
+  }
+
+  # 2. Partial assembly missing build_runner fails non-zero
+  if sh "$0" \
+    --version "1.0.0-rc.77" \
+    --platform "linux-x86_64" \
+    --phase "4" \
+    --source-revision "$_sha" \
+    --compiler "$_st_tmp/bin/simple-ok" \
+    --test-runner "$_st_tmp/bin/test_runner-ok" \
+    --spm "$_st_tmp/bin/spm-ok" \
+    --lib-dir "$_st_tmp/lib" \
+    --source-root "$_st_tmp/repo" \
+    --out-dir "$_st_tmp/out" >/dev/null 2>&1; then
+    echo "SELFTEST FAIL: missing build_runner unexpectedly succeeded" >&2; exit 1
+  fi
+
+  # 3. Partial assembly missing local SCV capability fails non-zero
+  if sh "$0" \
+    --version "1.0.0-rc.77" \
+    --platform "linux-x86_64" \
+    --phase "4" \
+    --source-revision "$_sha" \
+    --compiler "$_st_tmp/bin/simple-ok" \
+    --build-runner "$_st_tmp/bin/build_runner-noscv" \
+    --test-runner "$_st_tmp/bin/test_runner-ok" \
+    --spm "$_st_tmp/bin/spm-ok" \
+    --lib-dir "$_st_tmp/lib" \
+    --source-root "$_st_tmp/repo" \
+    --out-dir "$_st_tmp/out" >/dev/null 2>&1; then
+    echo "SELFTEST FAIL: build_runner without SCV unexpectedly succeeded" >&2; exit 1
+  fi
+
+  # 4. Seed binary assembly fails non-zero
+  if sh "$0" \
+    --version "1.0.0-rc.77" \
+    --platform "linux-x86_64" \
+    --phase "4" \
+    --source-revision "$_sha" \
+    --compiler "$_st_tmp/bin/simple-seed" \
+    --build-runner "$_st_tmp/bin/build_runner-ok" \
+    --test-runner "$_st_tmp/bin/test_runner-ok" \
+    --spm "$_st_tmp/bin/spm-ok" \
+    --lib-dir "$_st_tmp/lib" \
+    --source-root "$_st_tmp/repo" \
+    --out-dir "$_st_tmp/out" >/dev/null 2>&1; then
+    echo "SELFTEST FAIL: seed binary unexpectedly succeeded" >&2; exit 1
+  fi
+
+  # 5. Seed phase assembly fails non-zero
+  if sh "$0" \
+    --version "1.0.0-rc.77" \
+    --platform "linux-x86_64" \
+    --phase "seed" \
+    --source-revision "$_sha" \
+    --compiler "$_st_tmp/bin/simple-ok" \
+    --build-runner "$_st_tmp/bin/build_runner-ok" \
+    --test-runner "$_st_tmp/bin/test_runner-ok" \
+    --spm "$_st_tmp/bin/spm-ok" \
+    --lib-dir "$_st_tmp/lib" \
+    --source-root "$_st_tmp/repo" \
+    --out-dir "$_st_tmp/out" >/dev/null 2>&1; then
+    echo "SELFTEST FAIL: phase=seed unexpectedly succeeded" >&2; exit 1
+  fi
+
+  echo "PASS — assemble-sdk-spk selftest (valid SDK passed, missing build_runner/SCV and seed binary/phase rejected)"
+}
+
+VERSION=""
+PLATFORM=""
+VARIANT="release"
+PHASE=""
+RUNTIME_ABI=""
+STDLIB_ID=""
+SOURCE_REVISION=""
+PRODUCER_DIGEST=""
+OPTIONAL_TOOLS_PIN="none"
+COMPILER=""
+COMPILER_DIR=""
+TOOLS_DIR=""
+BUILD_RUNNER=""
+TEST_RUNNER=""
+SPM=""
+LIB_DIR=""
+STDLIB_DIR=""
+SOURCE_ROOT="$DEFAULT_SOURCE_ROOT"
+OUT_DIR="."
+CAP_SPM_OVERRIDE=""
+CAP_SCV_OVERRIDE=""
+CAP_CFLD_OVERRIDE=""
+CAP_DOCTOR_OVERRIDE=""
+PROBE_MODE="auto"
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --selftest) run_selftest; exit 0 ;;
+    --version) VERSION=${2:?}; shift 2 ;;
+    --version=*) VERSION=${1#*=}; shift ;;
+    --platform) PLATFORM=${2:?}; shift 2 ;;
+    --platform=*) PLATFORM=${1#*=}; shift ;;
+    --variant) VARIANT=${2:?}; shift 2 ;;
+    --variant=*) VARIANT=${1#*=}; shift ;;
+    --phase) PHASE=${2:?}; shift 2 ;;
+    --phase=*) PHASE=${1#*=}; shift ;;
+    --runtime-abi) RUNTIME_ABI=${2:?}; shift 2 ;;
+    --runtime-abi=*) RUNTIME_ABI=${1#*=}; shift ;;
+    --stdlib-id) STDLIB_ID=${2:?}; shift 2 ;;
+    --stdlib-id=*) STDLIB_ID=${1#*=}; shift ;;
+    --source-revision) SOURCE_REVISION=${2:?}; shift 2 ;;
+    --source-revision=*) SOURCE_REVISION=${1#*=}; shift ;;
+    --producer-digest) PRODUCER_DIGEST=${2:?}; shift 2 ;;
+    --producer-digest=*) PRODUCER_DIGEST=${1#*=}; shift ;;
+    --optional-tools-pin) OPTIONAL_TOOLS_PIN=${2:?}; shift 2 ;;
+    --optional-tools-pin=*) OPTIONAL_TOOLS_PIN=${1#*=}; shift ;;
+    --compiler) COMPILER=${2:?}; shift 2 ;;
+    --compiler=*) COMPILER=${1#*=}; shift ;;
+    --compiler-dir) COMPILER_DIR=${2:?}; shift 2 ;;
+    --compiler-dir=*) COMPILER_DIR=${1#*=}; shift ;;
+    --tools-dir) TOOLS_DIR=${2:?}; shift 2 ;;
+    --tools-dir=*) TOOLS_DIR=${1#*=}; shift ;;
+    --build-runner) BUILD_RUNNER=${2:?}; shift 2 ;;
+    --build-runner=*) BUILD_RUNNER=${1#*=}; shift ;;
+    --test-runner) TEST_RUNNER=${2:?}; shift 2 ;;
+    --test-runner=*) TEST_RUNNER=${1#*=}; shift ;;
+    --spm) SPM=${2:?}; shift 2 ;;
+    --spm=*) SPM=${1#*=}; shift ;;
+    --lib-dir) LIB_DIR=${2:?}; shift 2 ;;
+    --lib-dir=*) LIB_DIR=${1#*=}; shift ;;
+    --stdlib-dir) STDLIB_DIR=${2:?}; shift 2 ;;
+    --stdlib-dir=*) STDLIB_DIR=${1#*=}; shift ;;
+    --source-root) SOURCE_ROOT=${2:?}; shift 2 ;;
+    --source-root=*) SOURCE_ROOT=${1#*=}; shift ;;
+    --out-dir) OUT_DIR=${2:?}; shift 2 ;;
+    --out-dir=*) OUT_DIR=${1#*=}; shift ;;
+    --cap-spm) CAP_SPM_OVERRIDE=${2:?}; shift 2 ;;
+    --cap-spm=*) CAP_SPM_OVERRIDE=${1#*=}; shift ;;
+    --cap-scv-local) CAP_SCV_OVERRIDE=${2:?}; shift 2 ;;
+    --cap-scv-local=*) CAP_SCV_OVERRIDE=${1#*=}; shift ;;
+    --cap-check-fmt-lint-doc) CAP_CFLD_OVERRIDE=${2:?}; shift 2 ;;
+    --cap-check-fmt-lint-doc=*) CAP_CFLD_OVERRIDE=${1#*=}; shift ;;
+    --cap-doctor) CAP_DOCTOR_OVERRIDE=${2:?}; shift 2 ;;
+    --cap-doctor=*) CAP_DOCTOR_OVERRIDE=${1#*=}; shift ;;
+    --probe-mode) PROBE_MODE=${2:?}; shift 2 ;;
+    --probe-mode=*) PROBE_MODE=${1#*=}; shift ;;
+    --help|-h) usage; exit 0 ;;
+    *) echo "assemble-sdk-spk: unknown option '$1'" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+assemble_sdk \
+  "$VERSION" "$PLATFORM" "$VARIANT" "$PHASE" "$RUNTIME_ABI" "$STDLIB_ID" \
+  "$SOURCE_REVISION" "$PRODUCER_DIGEST" "$OPTIONAL_TOOLS_PIN" \
+  "$COMPILER" "$COMPILER_DIR" "$TOOLS_DIR" "$BUILD_RUNNER" "$TEST_RUNNER" \
+  "$SPM" "$LIB_DIR" "$STDLIB_DIR" "$SOURCE_ROOT" "$OUT_DIR" \
+  "$CAP_SPM_OVERRIDE" "$CAP_SCV_OVERRIDE" "$CAP_CFLD_OVERRIDE" "$CAP_DOCTOR_OVERRIDE" "$PROBE_MODE"

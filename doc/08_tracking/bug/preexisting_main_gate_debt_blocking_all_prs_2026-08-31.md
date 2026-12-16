@@ -192,3 +192,19 @@ main-gate debt ledger; bookkeeping record, not a per-lane fix.
 ## Numbered artifact repair 2026-12-14
 
 The [release comparison](../../10_metrics/tracking/numbered_artifacts_17067.md) passed 6,700 paths with zero numbered artifacts after 31 document moves. TODO 1287 is complete. The separate forbidden-extension findings remain under TODO 1286.
+
+## Update 2026-12-16 — Windows MSYS2 `--selftest` portability & live full-index census (`origin/release/1.0.0`)
+
+**Status remains `open`** for the remaining forbidden-extension violation backlog.
+
+- **Windows MSYS2 `--selftest` portability & canonical verdicts (`IMPL_SHA` `796e1693ae5a`):**
+  - `scripts/check/check-repo-hygiene.shs` now supports `--selftest` (alongside `--selftest-only`) and `--root <DIR>`, emits canonical `PASS — ` / `FAIL — ` / `ERROR — ` em-dash verdicts, propagates `scan_forbidden_extension_files` errors outside redirection, and probes `[ -L ]` after `selftest_symlink()` with `MSYS=winsymlinks:nativestrict` (falling back cleanly to row-level symlink classification when the host OS refuses symlinks, without weakening real repo `[ -L ]` symlink detection; `check-shs-host-constructs.shs` hit count reduced `10 -> 9`).
+  - `sh scripts/check/check-repo-hygiene.shs --selftest`: `PASS — check-repo-hygiene selftest 19/19 fixtures correct (symlinks=native)` (exits `0` without requiring pre-set `MSYS`).
+  - Added `test/01_unit/scripts/repo_hygiene_portability_test.shs` (`33/33` assertions `PASS`, including simulated MSYS2 copy-fallback `ln -s` (`symlinks=fallback`), isolated temp-repo `PASS`/`FAIL`/`ERROR` verdicts, stale/invalid baseline checks, and real symlink checks; `2/2` red/green production mutations caught).
+  - `test/fixtures/check/portability_inventory.shs` (with `MSYS=winsymlinks:nativestrict`): `PASS — 17 hygiene inventory cases checked`.
+- **Full-index (`git ls-files` at `HEAD` `fd04efbf0d80`) baseline & violation census:**
+  - Tracked forbidden-extension files matching the gate filter: **251** (`234` `.py`, `16` `.sh`, `1` `.bash`, `0` symlinks).
+  - `scripts/check/repo_hygiene_forbidden_extensions_baseline.txt`: **29** rows; all `29/29` verified present in `git ls-files` with matching `HEAD` SHA-256 (**0 stale** rows; sparse checkouts omit 17 of these paths on disk, so pruning checks must query `git ls-files`, never `test -e`).
+  - Remaining unbaselined forbidden-extension backlog: **222** (`251 - 29`; `+3` `.py` files added since `300b9aedbf55`: `scripts/check/tests/test_binary_file_sffi_authority.py`, `scripts/check/tests/test_browser_vulkan_evidence.py`, `test/01_unit/scripts/legacy_counter_pty_test.py`).
+  - `scripts/audit/numbered-artifact-guard.shs`: **0** numbered artifacts across `--working`, `--staged`, `--changed-from` `origin/main` merge-base (`e4cd48e744dc`, 23 paths), and `--changed-from` `origin/release/1.0.0` (`fd04efbf0d80`).
+  - `scripts/check/check-context-pack-reduces.shs --selftest-only`: `4/4` fixtures correct.
