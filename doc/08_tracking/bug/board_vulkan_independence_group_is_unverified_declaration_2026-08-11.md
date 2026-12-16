@@ -2,7 +2,7 @@
 
 **Date:** 2026-08-11
 **Category:** OS / GPU driver / counterpart evidence
-Status: OPEN (P3)
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/board_vulkan_independence_group_is_unverified_declaration_2026-08-11.sdn)
 Status re-verified 2026-08-17 by source inspection (triage shard 00).
 **Owner:** Board Vulkan lane L4 (host provider inventory)
 **Files:** `src/os/drivers/gpu/board_vulkan/provider_inventory.spl`,

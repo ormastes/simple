@@ -1,6 +1,6 @@
 # SimpleOS target-native image continuity — artifact-gated
 
-Status: **BLOCKED — source continuity implemented; target artifacts absent**
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/simpleos_target_native_image_continuity_2026-08-20.sdn)
 
 The earlier SDN path-injection blocker is closed statically. Role admission and
 manifest rendering both reject empty/trimmed, control/NUL/newline, quote,

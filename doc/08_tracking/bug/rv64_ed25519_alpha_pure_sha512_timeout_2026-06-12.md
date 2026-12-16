@@ -1,7 +1,7 @@
 # RV64 SSH alpha Ed25519 runtime/pure mismatch
 
 Date: 2026-06-12
-Status: wait-verify (2026-11-26 BF-7: fixed `rt_byte_array_new_len`/`rt_array_get` tagged-vs-raw ABI bug across 5 RV64 boot C crypto helpers + restored `ed25519_probe_entry.spl`; live RV64 QEMU/SSH lane pending Linux self-hosted build)
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/rv64_ed25519_alpha_pure_sha512_timeout_2026-06-12.sdn)
 Area: SimpleOS RV64 SSH, crypto dual-backend alpha
 
 ## Summary

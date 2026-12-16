@@ -1,6 +1,6 @@
 # Bug: VirtIO MapBar capability authority mismatch
 
-Status: open
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/virtio_map_bar_capability_authority_2026-08-02.sdn)
 
 ## Reproducer
 

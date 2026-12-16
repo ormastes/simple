@@ -5,7 +5,7 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 **Date:** 2026-08-11  
-**Status: wait-verify
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/riscv64_qemu_release_lineage_and_nonce_gap_2026-08-11.sdn)
 **Acceptance criteria:** AC-7, AC-14
 
 ## Proven diagnostic behavior

@@ -5,7 +5,7 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 - **Date:** 2026-08-11
-- Status: OPEN (P2)
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/arm64_efi_real_firmware_lane_unreproducible_and_unified_lane_uses_kernel_2026-08-11.sdn)
 - Status re-verified 2026-08-17 by source inspection (triage shard 00).
   The `-kernel` dependency of the main arm64 desktop lane REMAINS OPEN.
 - **Rule:** `.claude/rules/board-runnable.md`

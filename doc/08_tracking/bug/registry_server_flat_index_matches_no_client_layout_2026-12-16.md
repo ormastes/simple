@@ -2,7 +2,7 @@
 
 - **Id:** registry_server_flat_index_matches_no_client_layout_2026-12-16
 - **Severity:** P3
-- **Status:** open (filed, not fixed)
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/registry_server_flat_index_matches_no_client_layout_2026-12-16.sdn)
 - **Found while:** merging the duplicated `app.package.registry` trees
   (`native_module_name_collision_app_package_registry_auth_2026-12-16.md`)
 

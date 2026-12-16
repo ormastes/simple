@@ -5,7 +5,7 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 **Date:** 2026-08-15
-**Status:** OPEN — LIVE (2026-11-11, P3 lane ne2): runtime seed gap closed on the refreshed seed; the
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-browser/blob/7a21e312b8b945b5f2ba3b36e6df8e8c425f1ee7/doc/08_tracking/bug/db/browser_has_no_vulkan_render_lane_2026-08-15.sdn)
   genuine GPU-paint lane and compiler-side SPIR-V remain open
 **Area:** src/app/browser, src/compiler_rust (seed features)
 

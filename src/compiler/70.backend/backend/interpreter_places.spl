@@ -242,7 +242,21 @@ impl InterpreterBackendImpl:
         # Typed rebinds: `base`/`index` erase to ANY on stage4.
         val idx_base_e: HirExpr = base
         val idx_key_e: HirExpr = index
-        val raw_base_v = self.eval_expr(idx_base_e, ctx)?
+        # An element read on a plain variable reads the binding without
+        # forgetting its ownership: the array itself does not escape, so a
+        # later push or index store into it still writes in place.
+        val peek_name = if ctx.strict_mem: "" else: _interp_plain_var_name(idx_base_e, ctx)
+        var raw_base_v: Value = Value.Nil
+        var have_base = false
+        if peek_name != "":
+            val peeked: Value = ctx.env.resolve_binding_peek(peek_name).value ?? Value.Nil
+            match peeked:
+                case Value.Array(_):
+                    raw_base_v = peeked
+                    have_base = true
+                case _: ()
+        if not have_base:
+            raw_base_v = self.eval_expr(idx_base_e, ctx)?
         val idx_base_v = match raw_base_v:
             case Value.Ref(_, _): self.deref_value(raw_base_v, ctx)
             case _: raw_base_v
@@ -582,7 +596,7 @@ impl InterpreterBackendImpl:
                         case Value.Ref(_, _): Some(self.deref_value(ek, ctx))
                         case _: Some(ek)
                     val owned_binding: ResolvedBinding = ctx.env.resolve_binding_peek(store_name)
-                    if ctx.env.owns_array(store_name, owned_binding.scope_index):
+                    if ctx.env.writes_in_place(store_name, owned_binding.scope_index):
                         if val owned_v = owned_binding.value:
                             match owned_v:
                                 case Value.Array(owned_elems):

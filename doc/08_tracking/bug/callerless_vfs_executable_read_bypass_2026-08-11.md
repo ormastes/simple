@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** Bounded fail-closed hardening candidate, verification pending — caller-aware object-bound reads and AC-5 acceptance remain unresolved
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/callerless_vfs_executable_read_bypass_2026-08-11.sdn)
 
 ## Evidence
 

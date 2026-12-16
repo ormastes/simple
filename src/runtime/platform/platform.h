@@ -20,4 +20,6 @@
 #  include "platform_linux.h"
 #endif
 
+#include "runtime_parent_watch.h"
+
 #endif /* SPL_PLATFORM_H */

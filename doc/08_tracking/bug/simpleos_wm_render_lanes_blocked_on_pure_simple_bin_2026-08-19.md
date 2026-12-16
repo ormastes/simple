@@ -1,7 +1,7 @@
 # SimpleOS WM rendering evidence lanes blocked: no usable pure-Simple build binary
 
 - **Date:** 2026-08-19
-- **Status:** BLOCKED (dependency), not a lane defect
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/simpleos_wm_render_lanes_blocked_on_pure_simple_bin_2026-08-19.sdn)
 - **Lanes affected:**
   - `scripts/check/check-simpleos-x86-64-wm-render-event-evidence.shs` (execs the canonical wrapper)
   - `scripts/check/check-simpleos-wm-fullscreen-evidence.shs` (canonical)

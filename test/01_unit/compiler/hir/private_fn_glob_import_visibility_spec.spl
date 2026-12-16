@@ -1,0 +1,70 @@
+# Purpose and audience: executable evidence for self-hosted compiler engineers
+# that the GLOB import path of HIR import resolution honours the private-fn
+# visibility rule (bug interp_private_names_selfhost_check_2026-11-09, rescoped
+# 2026-12-16). The braced path (`use m.{name}`) already rejects a private fn of
+# a module in another directory under SIMPLE_STRICT_PRIVATE_IMPORTS=1; the glob
+# path (`use m.*`) bound every private callable silently in every mode, so the
+# strict lane leaked private fns through globs (the seed rejects such calls at
+# call time, `check_private_call_visibility`). Under strict mode a cross-dir,
+# non-test glob importer must not bind a private, non-baselined fn; the default
+# (staged) mode keeps binding it unchanged until the census flip.
+#
+# Harness note: run WITHOUT SIMPLE_BOOTSTRAP=1 (module_build.spl skips import
+# resolution under that env).
+
+use std.spec
+use std.spec.step
+use std.nogc_sync_mut.io_runtime.{env_set_process}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_definitions.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.common.config.{Logger}
+use compiler.hir.hir_lowering.module_surface.{ModuleSurfacesByName}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.driver_core_types.{SourceFile}
+use test.helpers.module_surface_owner_fixture.{module_surfaces_from_test_modules}
+
+val GLOB_PROVIDER = "fn secret_helper() -> i64:\n    42\npub fn open_api() -> i64:\n    secret_helper()"
+val GLOB_CONSUMER = "use privglob.sub.lib_mod.*\nfn main() -> i64:\n    open_api()"
+
+fn privglob_bound(provider_path: text, consumer_name: text, consumer_path: text, strict: bool, name: text) -> bool:
+    # Lowers consumer (a glob importer of privglob.sub.lib_mod) and reports
+    # whether `name` ended up bound in the consumer's symbol table.
+    val provider_name = "privglob.sub.lib_mod"
+    val log = Logger(level: 0)
+    val provider = parse_full_frontend(GLOB_PROVIDER, provider_name, provider_name, log)
+    val consumer = parse_full_frontend(GLOB_CONSUMER, consumer_name, consumer_name, log)
+    var modules: Dict<text, Module> = {}
+    modules[provider_name] = provider
+    modules[consumer_name] = consumer
+    var surfaces = ModuleSurfacesByName.empty()
+    match module_surfaces_from_test_modules(modules, [
+            SourceFile(path: provider_path, content: GLOB_PROVIDER, module_name: provider_name),
+            SourceFile(path: consumer_path, content: GLOB_CONSUMER, module_name: consumer_name)
+        ]):
+        case Ok(value): surfaces = value
+        case Err(_): assert_true(false)
+    env_set_process("SIMPLE_STRICT_PRIVATE_IMPORTS", if strict: "1" else: "")
+    var lowering = hirlowering_for_module(consumer_name, surfaces)
+    lowering.lower_module(consumer)
+    env_set_process("SIMPLE_STRICT_PRIVATE_IMPORTS", "")
+    lowering.symbols.lookup_or_invalid(name).is_valid()
+
+describe "HIR private fn glob import visibility":
+    it "does not bind a private fn through a cross-directory glob in strict mode":
+        step("given privglob/main.spl globs privglob/sub/lib_mod.spl in strict mode then secret_helper is unbound and open_api is bound")
+        expect(privglob_bound("privglob/sub/lib_mod.spl", "privglob.main", "privglob/main.spl", true, "secret_helper")).to_equal(false)
+        expect(privglob_bound("privglob/sub/lib_mod.spl", "privglob.main", "privglob/main.spl", true, "open_api")).to_equal(true)
+
+    it "keeps binding the private fn through a cross-directory glob by default (staged)":
+        step("given the same glob with the default env then secret_helper stays bound until the census flip")
+        expect(privglob_bound("privglob/sub/lib_mod.spl", "privglob.main", "privglob/main.spl", false, "secret_helper")).to_equal(true)
+
+    it "binds the private fn for a same-directory glob importer in strict mode":
+        step("given privglob/sub/peer.spl globs its sibling in strict mode then secret_helper is bound")
+        expect(privglob_bound("privglob/sub/lib_mod.spl", "privglob.sub.peer", "privglob/sub/peer.spl", true, "secret_helper")).to_equal(true)
+
+    it "binds the private fn for a test/** glob importer in strict mode":
+        step("given test/01_unit/privglob/main_spec.spl globs the provider in strict mode then secret_helper is bound (white-box test exemption)")
+        expect(privglob_bound("privglob/sub/lib_mod.spl", "privglob.main_spec", "test/01_unit/privglob/main_spec.spl", true, "secret_helper")).to_equal(true)

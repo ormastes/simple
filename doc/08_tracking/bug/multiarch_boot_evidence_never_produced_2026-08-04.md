@@ -1,6 +1,6 @@
 # Multi-arch AC-4/AC-6 specs assert on QEMU boot evidence that no lane ever produces
 
-Status: wait-verify
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/multiarch_boot_evidence_never_produced_2026-08-04.sdn)
 Status re-verified 2026-08-17 by source inspection (triage shard 02).
 **Found:** 2026-08-04
 

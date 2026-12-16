@@ -501,6 +501,8 @@ pub use sffi::{
     rt_madvise,
     rt_msync,
     rt_getpid,
+    rt_getppid,
+    rt_parent_watchdog_start,
     rt_file_rename,
     rt_file_read_lines,
     rt_file_append_text,

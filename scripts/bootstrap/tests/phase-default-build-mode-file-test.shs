@@ -1,0 +1,94 @@
+#!/bin/sh
+# Owner directive 2026-12-16: the phase 1-5 default build is file -> obj (one
+# process per file), never the phased HIR/MIR route. Phased/shard is reachable
+# only with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 and fails closed otherwise.
+# Plan / path-check / stubbed row owners only -- nothing is built.
+set -u
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+cd "$root" || exit 2
+fails=0 checked=0
+fail() { echo "FAIL: $*" >&2; fails=$((fails + 1)); }
+ok() { checked=$((checked + 1)); }
+unset SIMPLE_ALLOW_PHASED_DEBUG_BUILD SIMPLE_P3_COMPILE_MODE SIMPLE_P4_BUILD_MODE \
+  SIMPLE_FILE_WORKERS SIMPLE_MIR_SHARDING SIMPLE_HIR_SHARDING 2>/dev/null || :
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT HUP INT TERM
+
+# 1. Phase 1-5 plan entries resolve mode=file by default.
+for entry in phase1-shs-entry.shs bootstrap-shs-driver.shs; do
+  out=$(sh "scripts/bootstrap/$entry" --dry-run --from=1 --to=5 2>&1)
+  rows=$(printf '%s\n' "$out" | grep -c '^PHASE_PLAN|')
+  if [ "$rows" -lt 1 ]; then fail "$entry: no PHASE_PLAN rows"; continue; fi
+  if printf '%s\n' "$out" | grep '^PHASE_PLAN|' | grep -vq '|mode=file|'; then
+    fail "$entry: a PHASE_PLAN row is not mode=file"
+  else ok; fi
+done
+
+# 2. Shared Phase 3/4 builder and the Windows wrapper default to file.
+for host in linux-x86_64 windows-x86_64; do
+  for ph in p3 p4; do
+    out=$(sh scripts/bootstrap/build-phase3-phase4.shs --path-check "--phase=$ph" "--simulate-host=$host" 2>&1)
+    n=$(printf '%s\n' "$out" | grep -c '^PATH_ACTION|')
+    if [ "$n" -lt 1 ]; then fail "build-phase3-phase4 $host $ph: no PATH_ACTION rows"
+    elif printf '%s\n' "$out" | grep '^PATH_ACTION|' | grep -vq '|compile_mode=file|'; then
+      fail "build-phase3-phase4 $host $ph: a PATH_ACTION row is not compile_mode=file"
+    else ok; fi
+  done
+done
+grep -q '^win_cmode="${SIMPLE_P3_COMPILE_MODE:-file}"' scripts/bootstrap/bootstrap-windows.sh && ok ||
+  fail "bootstrap-windows.sh compile-mode default is not file"
+grep -q '^compile_mode="${SIMPLE_P3_COMPILE_MODE:-file}"' scripts/bootstrap/bootstrap-from-scratch.sh && ok ||
+  fail "bootstrap-from-scratch.sh compile-mode default is not file"
+grep -q '^build_mode="${SIMPLE_P4_BUILD_MODE:-file}"' scripts/bootstrap/phase4.shs && ok ||
+  fail "phase4.shs build-mode default is not file"
+grep -qx '  stage3_file_workers: 1' config/bootstrap.sdn && ok || fail "config/bootstrap.sdn stage3_file_workers is not 1"
+# No entry help text may label shard/phased as the default.
+if grep -n 'Default / phased shard' scripts/bootstrap/*.sh scripts/bootstrap/*.shs scripts/bootstrap/*.cmd 2>/dev/null; then
+  fail "help text still labels phased shard as default"
+else ok; fi
+
+# 3. Live phased paths fail closed without the debug guard.
+for spec in 'bootstrap.shs:\[bootstrap\] --build-mode=phased' 'phase4.shs:\[phase4\] --build-mode=phased' \
+            'build-phase3-phase4.shs:\[build-phase3-phase4\] --compile-mode=shard'; do
+  f=${spec%%:*} msg=${spec#*:}
+  grep -A3 'SIMPLE_ALLOW_PHASED_DEBUG_BUILD:-0}" != 1' "scripts/bootstrap/$f" | grep -q "$msg" && ok ||
+    fail "$f: phased live path is not guarded by SIMPLE_ALLOW_PHASED_DEBUG_BUILD"
+done
+
+# 4. Stage 3 route selector: 0 refused without the guard, admitted with it.
+. scripts/bootstrap/bootstrap-jobs.shs
+( SIMPLE_FILE_WORKERS=0; export SIMPLE_FILE_WORKERS; bootstrap_select_stage3_file_workers config/bootstrap.sdn ) 2>/dev/null &&
+  fail "stage3 SIMPLE_FILE_WORKERS=0 admitted without the debug guard" || ok
+( SIMPLE_FILE_WORKERS=0 SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1; export SIMPLE_FILE_WORKERS SIMPLE_ALLOW_PHASED_DEBUG_BUILD
+  bootstrap_select_stage3_file_workers config/bootstrap.sdn ) && ok || fail "stage3 debug opt-in refused"
+( unset SIMPLE_FILE_WORKERS; bootstrap_select_stage3_file_workers config/bootstrap.sdn && [ "$stage3_file_workers" != 0 ] ) && ok ||
+  fail "stage3 default route is not per-file"
+
+# 5. Phase C tool rows (Phase 2/3 verification): stubbed row owner records the route.
+(
+  source_root=$root
+  . scripts/check/lib/bootstrap-stage3/command-snapshot.shs
+  . scripts/bootstrap/phase-c-backend-commands.shs
+  . scripts/bootstrap/lib/tree-rss-policy.shs
+  . scripts/bootstrap/lib/product-frontend-policy.shs
+  bootstrap_tree_rss_row_cap_enter() { return 0; }
+  bootstrap_tree_rss_row_cap_leave() { :; }
+  run_matrix_task() { printf 'fw=%s mir=%s\n' "${SIMPLE_FILE_WORKERS-unset}" "${SIMPLE_MIR_SHARDING-unset}" >"$tmp/route"; }
+  row() { rm -f "$tmp/route"; st=0
+    bootstrap_phase_c_run_tool_build llvm compiler_cli_build producer entry.spl out "$tmp/cache" "$1" 2>"$tmp/err" || st=$?
+    printf '%s|%s\n' "$st" "$(cat "$tmp/route" 2>/dev/null || echo none)"; }
+  r=$(row 2); [ "$r" = '0|fw=1 mir=unset' ] && echo PASS2 || echo "FAIL2 $r"
+  r=$(row 1); case "$r" in 2\|none) grep -q SIMPLE_ALLOW_PHASED_DEBUG_BUILD "$tmp/err" && echo PASS1 || echo "FAIL1 msg" ;; *) echo "FAIL1 $r" ;; esac
+  r=$(SIMPLE_FILE_WORKERS=0 row 4); case "$r" in 2\|none) echo PASS0 ;; *) echo "FAIL0 $r" ;; esac
+  r=$(SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 row 1); [ "$r" = '0|fw=0 mir=1' ] && echo PASSD || echo "FAILD $r"
+) >"$tmp/phasec" 2>&1
+for k in 2 1 0 D; do
+  grep -qx "PASS$k" "$tmp/phasec" && ok || fail "phase C row case $k: $(grep "FAIL$k" "$tmp/phasec" || tail -3 "$tmp/phasec")"
+done
+
+if [ "$fails" -ne 0 ]; then
+  echo "FAIL — $fails of $((checked + fails)) default-build-mode check(s) failed"
+  exit 1
+fi
+[ "$checked" -gt 0 ] || { echo "ERROR — nothing was checked"; exit 2; }
+echo "PASS — $checked default-build-mode check(s): phase 1-5 default is file -> obj; phased needs SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1"

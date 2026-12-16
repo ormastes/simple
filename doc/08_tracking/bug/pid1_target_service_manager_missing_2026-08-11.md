@@ -1,7 +1,7 @@
 # Missing target-native PID1 service manager
 ## Open 2026-09-16 — needs owner triage
 
-**Status:** Partially resolved — blocks `simple_os_enhance` AC-4 QEMU acceptance
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/pid1_target_service_manager_missing_2026-08-11.sdn)
 
 ## Addendum 2026-11-11 (lane ne19) — LIVE, partially progressed; no Status change
 

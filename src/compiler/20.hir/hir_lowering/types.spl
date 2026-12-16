@@ -675,7 +675,9 @@ class HirLowering:
     # the PHYSICAL index. The answer depends only on the frozen registry, so
     # the memo is registry-pure: it survives `begin_module` and is dropped
     # only when `module_surfaces.generation` changes (find_reexport_source).
-    # A depth-truncated or invalid walk is never recorded. Replaces the five
+    # A depth-truncated or invalid walk is recorded too since NEGCACHE
+    # (2026-12-16), with its outcome in reexport_root_memo_walk_flag_values
+    # below; a hit replays that outcome. Replaces the five
     # parallel arrays d757f7d70d0 deleted: those were scanned linearly per
     # query and capped at 512 rows; a Dict probe is O(1) and uncapped.
     reexport_root_memo_index: {text: i64}
@@ -689,6 +691,16 @@ class HirLowering:
     reexport_root_memo_keys: [text]
     reexport_root_memo_index_values: [i64]
     reexport_root_memo_item_values: [text]
+    # NEGCACHE (2026-12-16): walk outcome parallel to keys, bit0 = complete,
+    # bit1 = valid (hir_reexport_walk_flags_v1). A depth-truncated or
+    # ORIGINBAIL miss is now recorded too -- the walk reads only the frozen
+    # registry, so re-walking it per importer was deterministic waste
+    # (~120 s per importing module on driver_pipeline_lowering, bug
+    # stage2_hir_unresolved_reexport_chase_130s_per_module_2026-12-16). A
+    # hit replays the recorded flags into reexport_walk_complete/_valid so
+    # the import-resolution consumer keeps its "only a complete miss is
+    # diagnostic" rule. No new keys: bounded by the existing memo rows.
+    reexport_root_memo_walk_flag_values: [i64]
     reexport_root_memo_hash_buckets: [i64]
     reexport_root_memo_hash_next: [i64]
     reexport_root_memo_hash_mask: i64
@@ -1057,6 +1069,7 @@ fn hirlowering_new_with_diagnostics(errors: [LoweringError], diagnostic_messages
         reexport_root_memo_keys: [],
         reexport_root_memo_index_values: [],
         reexport_root_memo_item_values: [],
+        reexport_root_memo_walk_flag_values: [],
         reexport_root_memo_hash_buckets: [],
         reexport_root_memo_hash_next: [],
         reexport_root_memo_hash_mask: 0,
@@ -1416,6 +1429,7 @@ impl HirLowering:
             roots.push(HirPhaseMemoRoot.Texts(self.reexport_root_memo_keys))
             roots.push(HirPhaseMemoRoot.Ints(self.reexport_root_memo_index_values))
             roots.push(HirPhaseMemoRoot.Texts(self.reexport_root_memo_item_values))
+            roots.push(HirPhaseMemoRoot.Ints(self.reexport_root_memo_walk_flag_values))
             roots.push(HirPhaseMemoRoot.Ints(self.reexport_root_memo_hash_buckets))
             roots.push(HirPhaseMemoRoot.Ints(self.reexport_root_memo_hash_next))
         val memos_ok = hir_phase_memo_promote_roots(roots)

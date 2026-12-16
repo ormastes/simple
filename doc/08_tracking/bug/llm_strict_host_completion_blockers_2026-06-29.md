@@ -1,6 +1,6 @@
 # LLM Strict Host Completion Blockers
 
-Status: wait-verify
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-caret-suite/blob/f13b8e11639c04602083e9b465e0b6649f94ac7c/doc/08_tracking/bug/db/llm_strict_host_completion_blockers_2026-06-29.sdn)
 
 ## Summary
 

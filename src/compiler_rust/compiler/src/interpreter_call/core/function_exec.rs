@@ -2159,6 +2159,25 @@ fn note_param_replacement(root_name: &str, target: &simple_parser::ast::Expr, en
         e = receiver;
     }
     path.reverse();
+    // Storing back the very handle kept for this exact path (`val t =
+    // p.items; p.items = []; p.items = t`) undoes that replacement: drop the
+    // kept entry so the close does not restore over later in-place writes.
+    if let Some(new) = new {
+        let cancelled = PARAM_REPLACEMENTS.with(|cell| {
+            let mut frames = cell.borrow_mut();
+            let Some(frame) = frames.last_mut() else {
+                return false;
+            };
+            let before = frame.kept.len();
+            frame
+                .kept
+                .retain(|(r, p, old)| !(r == root_name && *p == path && same_handle(old, new)));
+            frame.kept.len() != before
+        });
+        if cancelled {
+            return;
+        }
+    }
     let Some(old) = value_at_path(env.get(root_name), &path) else {
         return;
     };
