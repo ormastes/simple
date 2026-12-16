@@ -73,6 +73,35 @@ under `_MSC_VER`, and `__attribute__((weak))` elsewhere (guarded by
 links while letting `runtime_package_chmod.c` win as the strong definition on all
 post-`fa97ebcaa21` builds.
 
+## Related `rc.75` / `rc.76` Stage-4 Interpreter `Dict<text, i64>.get` Compat
+
+Four `src/compiler/70.backend/backend/` modules carried `Dict<text, i64>.get(key)`
+followed by `.is_none()` / `.is_some()` / `.unwrap()`: `interpreter_calls.spl`
+(`_builtin_tag_map.get`, pre-`dec19f1f8022`), `interpreter_run_abi.spl`
+(`_interp_text_handle_map.get` / `_io_rt_arity_map.get` from `dec19f1f8022`, and
+`_vk_interp_sym_cache.get` from `c517bdb79323`), `jit_interpreter.spl`
+(`jit_ret_kinds.get` from `dec19f1f8022`), and `interpreter_linked_sffi.spl`
+(`_linked_symbol_addrs.get` from `9527bdb93725`). Pre-2026-12-04 bootstrap
+producers (`rc-1.0.0-rc.75`, `rc-1.0.0-rc.76`) predate
+`native_option_method_ignores_dict_get_presence_bit_2026-12-04` and miscompile
+Option methods on scalar `Dict<text, i64>.get`: stored integer `3` (`"print"` in
+`_builtin_tag_map`, `rt_ptr_write_u8`/`i32`/`i64` arity `3` in `_io_rt_arity_map`,
+and `"bool"` `ret_kind == 3` in `_ret_type_kind_code`) collides with `RT_NIL == 3`
+so `.is_none()` returns true (`function 'print' not found`), while other positive
+codes double-decode via `rt_value_as_int_wide` (`>> 3`, turning `"env_set" = 16`
+into `BuiltinTag.Panic`). Replacing `.get(...)` + `.is_none()`/`.is_some()`/`.unwrap()`
+with `.contains_key(...)` plus `[...]` across those four leaf modules keeps Stage 4
+interpreter dispatch working under `rc.75` / `rc.76`. Remove once `rc.77+`
+(post-2026-12-04) is the minimum producer; pinned by
+`test/01_unit/compiler/backend/interpreter_bootstrap_dict_i64_compat_spec.spl`.
+
+### Follow-up `30.types` & `20.hir` Stage-4 `rc.75` `env_unwind`/`env_set`/`.get()`/`.pop()` Compat
+
+Stage-4 binaries built with pre-2026-12-05 `rc.75` also crashed (`0xC0000005` in `HmInferContext._append_scheme_free_vars`) when typechecking modules with shadowed/rewound env trails (such as `lib.nogc_sync_mut.io.process_ops`):
+1. `HmInferContext.env_unwind` (`src/compiler/30.types/type_infer/context.spl`): `array.pop()` returns `Option<T>` (`RtEnum*`), so `val had = self.env_trail_had.pop(); if had:` always evaluated `rt_is_some(Some(false)) == true` and stored `Some(prev)` into `self.env[name]` as a `TypeScheme*`.
+2. `HmInferContext.env_set` (`src/compiler/30.types/type_infer/context.spl`): unannotated `val existing = self.env[name]` over `TypeEnvironment = {text: TypeScheme}` defaulted to `i64` in MIR, so `existing ?? scheme` shifted the `TypeScheme*` pointer via `rt_value_as_int_wide` before pushing onto `self.env_trail_prev`.
+3. Replacing `.get(...)`, `env[...] ?? ...`, and bare value-capturing `.pop()` with `.contains_key(...)` + typed `[...]` and `[len - 1]` + `.pop()` across `30.types` (`context.spl`, `inference_control.spl`, `inference_expr_calls.spl`, `inference_expr_ops.spl`, `unit_registry.spl`, `effects.spl`) and `20.hir/hir_lowering/hir_phase_profile.spl` eliminates the Stage-4 crash under `rc.75`.
+
 ## 2026-12-14 Plan 8 Verification Receipt
 
 Appended by Plan 8 Wave 2/7 (`P8-W2` PR `#17227`):
