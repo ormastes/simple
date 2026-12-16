@@ -32,6 +32,18 @@ use std.common.base_encoding.utilities.{validated_utf8_bytes_to_text_linear}
 use std.nogc_sync_mut.http_server.types.{HttpRequest, HttpResponse, HttpStatus, HttpMethod}
 use std.nogc_sync_mut.http_server.server.{SimpleHttpServer, SecureServerPolicy, plaintext_development_capability}
 use std.nogc_sync_mut.http_server.router.{Router}
+use std.nogc_sync_mut.io.signal_stubs.{signal_handler_install, signal_dispatch_pending}
+
+# SIGTERM/SIGINT latch for the draft listener: set by the dispatched handler,
+# read by the server's per-tick stop predicate.
+var _draft_serve_stop_signal_v1: bool = false
+
+fn _draft_serve_on_stop_signal_v1():
+    _draft_serve_stop_signal_v1 = true
+
+fn _draft_serve_stop_requested_v1() -> bool:
+    signal_dispatch_pending()
+    _draft_serve_stop_signal_v1
 
 pub struct ScvGatewayDraftGrantConfigV1:
     repository: text
@@ -431,6 +443,12 @@ pub fn scv_gateway_draft_serve_v1(config: ScvGatewayDraftConfigV1,
     val router = scv_gateway_draft_router_v1(config, grants)
     var server = SimpleHttpServer.new(config.listen_host, config.listen_port, router)
     server = server.with_policy(policy)
+    _draft_serve_stop_signal_v1 = false
+    val sigint_ok = signal_handler_install(2, _draft_serve_on_stop_signal_v1)
+    val sigterm_ok = signal_handler_install(15, _draft_serve_on_stop_signal_v1)
+    if not sigint_ok or not sigterm_ok:
+        print "scv draft gateway: signal handler install failed; SIGINT/SIGTERM will not stop gracefully"
+    server = server.with_stop_predicate(_draft_serve_stop_requested_v1)
     server.start_plaintext(capability)
 
 export ScvGatewayDraftGrantConfigV1, ScvGatewayDraftGrantV1, ScvGatewayDraftConfigV1
