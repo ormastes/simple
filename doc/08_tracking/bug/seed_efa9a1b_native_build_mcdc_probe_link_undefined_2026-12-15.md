@@ -1,7 +1,7 @@
 # seed_efa9a1b_native_build_mcdc_probe_link_undefined_2026-12-15 — seed `native-build` of a plain fixture fails link on `mcdc_static_probe_configure_bytes`
 
 **Severity:** P1 (blocks the seed redeploy; every seed native probe spec fails closed)
-**Status:** open (root-caused 2026-12-16; the walk now refuses up front; making the owner resolve needs a design decision, see Options)
+**Status:** verification_pending (PR `#17670` merged `348e95c00286`; site-J under MC/DC blocked on `seed_jit_native_build_single_module_oom_6gb_2026-12-16` / seed redeploy)
 **Found by:** site-J lane (`work/audit-followups-20261215`), 2026-12-15
 **Related:** `native_entry_closure_preclosed_walk_omits_mcdc_static_probe_owner_2026-11-12` (same undefined symbol under `SIMPLE_MCDC_MODE=on`, fixed in the walker then; here MC/DC was not requested)
 

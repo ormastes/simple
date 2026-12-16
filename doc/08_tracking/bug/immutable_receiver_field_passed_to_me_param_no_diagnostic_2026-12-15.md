@@ -3,7 +3,7 @@
 - **Severity:** P3
 - **Found:** 2026-12-15, Fable review of `work/free-me-copyback-20261215`
 - **Component:** call-site checking for `me` receivers; sites in `src/compiler/99.loader/`
-- **Status:** verification_pending: diagnostic in source on `work/selfhost-receiver-diag-20261215`; Stage 2 self-compile proof pending
+- **Status:** fixed (PR `#17681` merged `38cb91748345`; `test/01_unit/compiler/hir/immutable_receiver_field_to_me_param_spec.spl` 6/6 pass)
 
 ## Sites
 
