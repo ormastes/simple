@@ -191,7 +191,7 @@ Windows seed-only sweep and remaining RED list, by cause: `.spipe/caret_suite_ha
 
 Drawn rows (TUI `_agent_list_text`, GUI `cs_gui_roster_indices`, a2ui
 `caret_build_roster_snapshot`), `Ctrl+G <N>` and `Ctrl+G n/p` all use ONE order:
-pins, then launch order (`cs_nav_roster`). MRU is deliberately not part of it;
+pins (in pin order), then launch order (`_roster_indices` with `mru=[]`). MRU is deliberately not part of it;
 MRU navigation is not bound to any key. Trap: `/switch` bumps `d.mru`, so an
 MRU-ordered roster reorders under the cursor — after `Ctrl+G 1..4`, n gave
 slot 2 and p then gave slot 0, and pressing `Ctrl+G 2` twice could pick two
