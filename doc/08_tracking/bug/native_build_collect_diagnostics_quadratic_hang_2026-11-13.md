@@ -68,7 +68,7 @@ built from this source no longer hit the hang regardless of runtime.
 ## Verification 2026-12-16
 
 Rust seed `bin/local/simple` (sha256 `54d7f96f51a6733b`, interpreter
-fallback), release `c1333a9027d` plus specs `da34f774537`, `MemoryMax=16G`.
+fallback), release `c1333a9027d` plus specs `1795a659508`, `MemoryMax=16G`.
 
 | stream | bytes | collect time |
 |---|---|---|
