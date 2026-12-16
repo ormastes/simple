@@ -91,6 +91,42 @@ int64_t spl_driver_submit_fsync(spl_driver* d, int64_t fd);
 /* Timer */
 int64_t spl_driver_submit_timeout(spl_driver* d, int64_t timeout_ms);
 
+/*
+ * Child-exit completion (2026-12-16). Register a child process so its exit
+ * is delivered as ONE completion instead of being probed. The completion
+ * `result` is the child's exit code (>= 0; a signal death is -(128+signo) as
+ * rt_process_wait reports it), or -errno when observation failed. The driver
+ * never reaps on POSIX (waitid WNOWAIT peek) and never closes the spawn's
+ * retained handle on Windows, so the coordinator's existing
+ * process_wait/process_poll_exit_v1 path stays the single reaper.
+ * Backends: IOCP (RegisterWaitForSingleObject -> PostQueuedCompletionStatus),
+ * io_uring/epoll (pidfd), kqueue (EVFILT_PROC NOTE_EXIT).
+ * Returns the op id (> 0), -ENOTSUP when the backend has no child-exit arm,
+ * -ESRCH when `pid` cannot be opened, or another negative errno.
+ */
+int64_t spl_driver_submit_child_exit(spl_driver* d, int64_t pid);
+
+#if !defined(_WIN32)
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <signal.h>
+#include <errno.h>
+#include <string.h>
+/* Shared by the pidfd and kqueue child-exit arms: peek the exit status of
+ * `pid` WITHOUT reaping (WNOWAIT), decoded exactly as rt_process_wait reports
+ * it (exit code, or -(128+signo) for a signal death). -EAGAIN = not exited
+ * yet (spurious readiness); other negatives are -errno. */
+static inline int64_t spl_posix_child_exit_peek(int64_t pid) {
+    siginfo_t si;
+    memset(&si, 0, sizeof(si));
+    if (waitid(P_PID, (id_t)pid, &si, WEXITED | WNOHANG | WNOWAIT) != 0)
+        return -(int64_t)errno;
+    if (si.si_pid == 0) return -EAGAIN;
+    if (si.si_code == CLD_EXITED) return (int64_t)si.si_status;
+    return -(128 + (int64_t)si.si_status);
+}
+#endif
+
 /* ===== Batch Control ===== */
 
 /*
@@ -169,6 +205,9 @@ typedef struct spl_driver_vtable {
     spl_backend_type (*backend_type_fn)(spl_driver* d);
     bool    (*supports_sendfile)(spl_driver* d);
     bool    (*supports_zero_copy)(spl_driver* d);
+    /* Appended last (2026-12-16) so older backend tables stay valid; NULL =
+     * no child-exit arm, the dispatcher answers -ENOTSUP. */
+    int64_t (*submit_child_exit)(spl_driver* d, int64_t pid);
 } spl_driver_vtable;
 
 /* ===== Base Driver Structure ===== */
@@ -207,6 +246,7 @@ int64_t rt_driver_submit_open(int64_t handle, const char* path,
 int64_t rt_driver_submit_close(int64_t handle, int64_t fd);
 int64_t rt_driver_submit_fsync(int64_t handle, int64_t fd);
 int64_t rt_driver_submit_timeout(int64_t handle, int64_t timeout_ms);
+int64_t rt_driver_submit_child_exit(int64_t handle, int64_t pid);
 int64_t rt_driver_flush(int64_t handle);
 int64_t rt_driver_poll(int64_t handle, int64_t max, int64_t timeout_ms);
 int64_t spl_driver_poll_count(int64_t handle);

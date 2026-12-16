@@ -17,6 +17,7 @@ unsafe extern "C" {
     fn rt_driver_submit_close(handle: i64, fd: i64) -> i64;
     fn rt_driver_submit_fsync(handle: i64, fd: i64) -> i64;
     fn rt_driver_submit_timeout(handle: i64, timeout_ms: i64) -> i64;
+    fn rt_driver_submit_child_exit(handle: i64, pid: i64) -> i64;
     fn rt_driver_flush(handle: i64) -> i64;
     fn rt_driver_poll(handle: i64, max: i64, timeout_ms: i64) -> i64;
     fn rt_driver_poll_id(handle: i64, index: i64) -> i64;
@@ -171,6 +172,9 @@ fn dispatch_checked(name: &str, args: &[Value]) -> Result<Option<Value>, Compile
         })),
         "rt_driver_submit_timeout" => Ok(Value::Int(unsafe {
             rt_driver_submit_timeout(get_i64(args, 0, name)?, get_i64(args, 1, name)?)
+        })),
+        "rt_driver_submit_child_exit" => Ok(Value::Int(unsafe {
+            rt_driver_submit_child_exit(get_i64(args, 0, name)?, get_i64(args, 1, name)?)
         })),
         "rt_driver_flush" => Ok(Value::Int(unsafe { rt_driver_flush(get_i64(args, 0, name)?) })),
         "rt_driver_poll" => Ok(Value::Int(unsafe {

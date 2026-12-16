@@ -75,7 +75,7 @@ thread_local! {
 /// a long-lived process that clears the probe caches clears these too — a memo
 /// that outlived `PATH_KIND_CACHE` would pin pre-clear answers while `p_is_dir`
 /// returned fresh ones.
-pub(crate) fn clear_numbered_dir_cache() {
+pub fn clear_numbered_dir_cache() {
     NUMBERED_DIR_CACHE.with(|c| c.borrow_mut().clear());
     SEGMENT_WITHIN_NUMBERED_CACHE.with(|c| c.borrow_mut().clear());
 }

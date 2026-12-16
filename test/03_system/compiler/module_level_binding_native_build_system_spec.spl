@@ -1,0 +1,87 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-SYSTEM
+
+# @cover src/compiler/30.types/type_infer/inference_control.spl 5%
+"""
+# Module-level binding native-build (system lane)
+
+**Category:** Compiler
+**Status:** Active — fail-closed, needs a qualified pure-Simple runtime
+
+## Purpose and Audience
+
+Fences the Stage 2 crash where `native-build` of ANY module with a module-level
+`val`/`var` SEGV'd in `HmInferContext._bind_module_constants`. Audience: anyone
+editing type-inference constant binding or the seed value-struct copy planner.
+
+## Scope and Preconditions
+
+Requires `SIMPLE_QUALIFIED_RUNTIME` (self-hosted) and/or `SIMPLE_SEED_RUNTIME`.
+Without either the scenario FAILS rather than skips. Native lane only: the
+interpreter never runs the compiled `_bind_module_constants`.
+
+## Primary Workflow
+
+Native-build `test/fixtures/module_level_binding_native/main.spl`, run it, and
+assert the global values it prints.
+
+## Evidence and Provenance
+
+Admitted Stage 2 ac3dfbf8 (release 7105c2bc3eb) exits 139: the compiled
+`val existing_name = self.env[const_.name]` copies the missed TypeScheme's
+`vars` array (`rt_array_copy` of field 0 of a nil struct) before the presence
+test. Release control stage2_relctl_a38e299 builds and prints `k=3`.
+Bug: doc/08_tracking/bug/db/native_build_module_level_binding_segv_bind_module_constants_2026-12-16.sdn
+
+## Recovery and Troubleshooting
+
+`failed to native-build ... (exit 139)` is the crash itself. A failure naming
+`no toolchain admitted` is the missing runtime instead.
+"""
+
+# @tag: system, compiler, type_infer, native
+
+use std.spec.step
+
+use std.spec.*
+use test.fixtures.system_support.qualified_pure_simple_runtime.{
+    Toolchain, discover_toolchains, run_fixture_under
+}
+
+val FIXTURE_ENTRY = "test/fixtures/module_level_binding_native/main.spl"
+val WORK_BINARY = "build/test-module-level-binding-native/probe"
+
+fn field(output: text, key: text) -> text:
+    for line in output.split("\n"):
+        val trimmed = line.trim()
+        if trimmed.starts_with(key + "="):
+            return trimmed.substring(key.len() + 1, trimmed.len())
+    fail("probe output has no `" + key + "=` line; got: " + output)
+    ""
+
+fn assert_field_on_all(key: text, expected: text):
+    for tc in discover_toolchains():
+        val output = run_fixture_under(tc, FIXTURE_ENTRY, WORK_BINARY)
+        val actual = field(output, key)
+        if actual != expected:
+            fail("[" + tc.label + "] " + key + "=" + actual + ", expected " + expected)
+        expect(actual).to_equal(expected)
+
+describe "Module-level binding native-build":
+
+    # @req REQ-SSPEC-SYSTEM
+    it "native-builds and reads a module-level val on every toolchain":
+        # @req REQ-SSPEC-SYSTEM
+        step("native-builds and reads a module-level val on every toolchain")
+        step("Native-build the module-level binding fixture under each admitted toolchain")
+        step("Verify the module-level val reads back as 3")
+        assert_field_on_all("k", "3")
+
+    # @prev("native-builds and reads a module-level val on every toolchain")
+    # @req REQ-SSPEC-SYSTEM
+    it "updates a module-level var on every toolchain":
+        # @req REQ-SSPEC-SYSTEM
+        step("updates a module-level var on every toolchain")
+        step("Native-build the module-level binding fixture under each admitted toolchain")
+        step("Verify the module-level var is updated to 7")
+        assert_field_on_all("hits", "7")

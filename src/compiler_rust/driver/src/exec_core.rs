@@ -1594,10 +1594,48 @@ impl ExecCore {
             ));
         }
 
+        // Extract lightweight AST-derived checks and release the flattened AST
+        // plus loader/parser caches before MIR lowering & JIT codegen so large
+        // closures (native_build_main / native_build_worker) do not retain
+        // ~1.5-2.0 GB of dead AST/source caches across subsequent phases.
+        let ast_has_main = ast
+            .items
+            .iter()
+            .any(|i| matches!(i, simple_parser::ast::Node::Function(f) if f.name == "main"));
+        let mut ast_opt: Option<simple_parser::ast::Module> = None;
+        let precheck_meta = if ast_has_main {
+            let boxed_returns = simple_compiler::compilability::boxed_return_functions(&ast.items);
+            let module_level_examples =
+                simple_parser::test_analyzer::extract_file_test_meta(&ast.items, None).total_tests;
+            let skipped_statements =
+                Self::jit_entry_skipped_statements(path, &ast.items, spec_entry || script_entry);
+            drop(ast);
+            drop(current_parses);
+            drop(deferred_lazy_names);
+            drop(tree_names_by_import);
+            simple_compiler::interpreter::clear_parsed_source_cache();
+            simple_compiler::pipeline::module_loader::clear_module_source_text_cache();
+            simple_compiler::pipeline::module_loader::clear_pipeline_dir_listing_cache();
+            simple_compiler::module_resolver::clear_numbered_dir_cache();
+            simple_compiler::mem_trace::release_thread_heap();
+            phase.mark("drop_ast_and_caches");
+            Some((boxed_returns, module_level_examples, skipped_statements))
+        } else {
+            drop(current_parses);
+            drop(deferred_lazy_names);
+            drop(tree_names_by_import);
+            ast_opt = Some(ast);
+            None
+        };
+
         // Lower to MIR
         let coverage_enabled = simple_compiler::is_coverage_enabled();
         let coverage_file = coverage_enabled.then(|| path.display().to_string());
-        let mut mir_module = match lower_to_mir_jit(&hir_module, coverage_enabled, coverage_file) {
+        let mir_lowered = lower_to_mir_jit(&hir_module, coverage_enabled, coverage_file);
+        drop(hir_module);
+        hir::clear_hir_thread_arena();
+        simple_compiler::mem_trace::release_thread_heap();
+        let mut mir_module = match mir_lowered {
             Ok(m) => m,
             Err(e) => return Err(jit_strict_fallback_error_for("MIR lowering error", &e, Some(path))),
         };
@@ -1690,7 +1728,15 @@ impl ExecCore {
             // text) must keep their boxed RuntimeValue across the interpreter
             // bridge instead of being unboxed to a raw i64 — see
             // compile_interp_call in codegen/instr/core.rs.
-            let boxed_returns = simple_compiler::compilability::boxed_return_functions(&ast.items);
+            let owned_boxed_returns;
+            let boxed_returns = if let Some((ref precomputed, _, _)) = precheck_meta {
+                precomputed
+            } else if let Some(ref ast) = ast_opt {
+                owned_boxed_returns = simple_compiler::compilability::boxed_return_functions(&ast.items);
+                &owned_boxed_returns
+            } else {
+                unreachable!()
+            };
             // A PARTIAL demotion: these calls are spliced back into the
             // interpreter while the rest of the module stays JIT'd. It is not a
             // whole-module drop, so the engine field still reads `cranelift-jit`
@@ -1700,7 +1746,7 @@ impl ExecCore {
                 "hybrid-interp-splice",
                 &unresolvable_externs.iter().cloned().collect::<Vec<_>>().join(","),
             );
-            simple_compiler::mir::apply_hybrid_transform(&mut mir_module, &unresolvable_externs, &boxed_returns);
+            simple_compiler::mir::apply_hybrid_transform(&mut mir_module, &unresolvable_externs, boxed_returns);
         }
 
         // Check for main function
@@ -1714,6 +1760,12 @@ impl ExecCore {
             // Recorded so the receipt cannot report `cranelift-jit` for a run
             // in which no machine code was executed.
             simple_common::engine_receipt::record_demotion("jit-bail:no-main-fn", &path.display().to_string());
+            let Some(ast) = ast_opt else {
+                return Err(format!(
+                    "jit-bail:no-main-fn: {} has no `main` after MIR lowering; falling back to interpreter",
+                    path.display()
+                ));
+            };
             // Never exit 0 silently — see `reject_silent_no_op_module`.
             Self::reject_silent_no_op_module(&ast.items)?;
             // The fallback must be VISIBLE, and fatal under strict mode.
@@ -1759,15 +1811,17 @@ impl ExecCore {
         // examples live INSIDE `main` is unaffected: extract_file_test_meta does
         // not descend into function bodies, so total_tests counts module-level
         // examples only.
-        let module_level_examples = simple_parser::test_analyzer::extract_file_test_meta(&ast.items, None).total_tests;
-
-        // Same gap for ordinary module-level statements (`print`, calls,
-        // assignments, control flow) before or after `main()`: the JIT would
-        // drop them, the interpreter runs them in order. Fall back.
-        // Count only the ENTRY file's own statements: `ast` is the flattened import
-        // closure, and imported modules carry top-level statements of their own
-        // that must not demote every JIT run.
-        let skipped_statements = Self::jit_entry_skipped_statements(path, &ast.items, spec_entry || script_entry);
+        let (module_level_examples, skipped_statements) = if let Some((_, examples, skipped)) = precheck_meta {
+            (examples, skipped)
+        } else if let Some(ref ast) = ast_opt {
+            (
+                simple_parser::test_analyzer::extract_file_test_meta(&ast.items, None).total_tests,
+                Self::jit_entry_skipped_statements(path, &ast.items, spec_entry || script_entry),
+            )
+        } else {
+            (0, 0)
+        };
+        drop(ast_opt);
         if skipped_statements > 0 {
             return Err(format!(
                 "module has {skipped_statements} top-level statement(s) that the JIT entry path \
@@ -1814,7 +1868,9 @@ impl ExecCore {
         if trace {
             eprintln!("[rust-jit] compile start");
         }
-        em.compile_module(&mir_module)?;
+        em.compile_module_consuming(mir_module)?;
+        simple_compiler::mir::clear_mir_thread_arena();
+        simple_compiler::mem_trace::release_thread_heap();
         phase.mark("jit_compile");
         // The JIT is about to run this program (every demotion to the
         // interpreter, which applies the same rule per call, is behind us).
@@ -3624,6 +3680,7 @@ fn main() -> i64:
 struct RunPhaseTrace {
     start: Option<std::time::Instant>,
     last: Option<std::time::Instant>,
+    rss: bool,
 }
 
 impl RunPhaseTrace {
@@ -3631,19 +3688,46 @@ impl RunPhaseTrace {
         let now = std::env::var_os("SIMPLE_RUN_PHASE_TRACE")
             .is_some_and(|v| v != "0")
             .then(std::time::Instant::now);
-        Self { start: now, last: now }
+        let rss = std::env::var_os("SIMPLE_PHASE_RSS").is_some_and(|v| v != "0");
+        Self { start: now, last: now, rss }
     }
 
     fn mark(&mut self, label: &str) {
         if let (Some(start), Some(last)) = (self.start, self.last) {
             let now = std::time::Instant::now();
-            eprintln!(
-                "[run-phase] {label} +{:.1}ms (total {:.1}ms)",
-                (now - last).as_secs_f64() * 1e3,
-                (now - start).as_secs_f64() * 1e3
-            );
+            if self.rss {
+                let (rss_kib, hwm_kib) = Self::read_proc_rss_kib();
+                eprintln!(
+                    "[run-phase] {label} +{:.1}ms (total {:.1}ms) rss_kib={rss_kib} hwm_kib={hwm_kib}",
+                    (now - last).as_secs_f64() * 1e3,
+                    (now - start).as_secs_f64() * 1e3
+                );
+            } else {
+                eprintln!(
+                    "[run-phase] {label} +{:.1}ms (total {:.1}ms)",
+                    (now - last).as_secs_f64() * 1e3,
+                    (now - start).as_secs_f64() * 1e3
+                );
+            }
             self.last = Some(now);
         }
+    }
+
+    fn read_proc_rss_kib() -> (u64, u64) {
+        #[cfg(target_os = "linux")]
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            let mut rss = 0u64;
+            let mut hwm = 0u64;
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("VmRSS:") {
+                    rss = rest.split_whitespace().next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                } else if let Some(rest) = line.strip_prefix("VmHWM:") {
+                    hwm = rest.split_whitespace().next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                }
+            }
+            return (rss, hwm);
+        }
+        (0, 0)
     }
 }
 

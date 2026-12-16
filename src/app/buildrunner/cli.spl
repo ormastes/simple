@@ -24,6 +24,8 @@ use std.nogc_sync_mut.io_runtime.{dir_exists, dir_remove}
 use app.io.process_ops.{process_run_timeout}
 use app.io.dir_ops.{dir_create_all}
 use app.io.time_ops.{sleep_ms}
+use std.nogc_sync_mut.io.windows_redirected_process.{WINDOWS_REDIRECTED_TOKEN_BASE}
+use std.nogc_async_mut.fiber.child_exit_wait.{ChildExitWaitV1, child_exit_wait_new, child_exit_wait_close, child_exit_wait_register, child_exit_wait_forget, child_exit_wait_block, child_exit_wait_pending}
 use std.nogc_sync_mut.io.time_ops.{time_sample_monotonic_nanos_or_failure}
 use app.bootstrap_builder.cli_args.{BuilderCliV1, builder_cli_parse_v1}
 use app.bootstrap_builder.process_port.{BuilderProcessPortV1, builder_process_portable_v1}
@@ -170,6 +172,22 @@ fn builder_cli_poll_sleep_ms_v1(idle_rounds: i64) -> i64:
     if idle_rounds <= 4: return 5
     if idle_rounds <= 10: return 10
     25
+
+# Longest park on the child-exit completion per idle round: the attempt poll
+# still runs for cancel-request / journal bookkeeping, 4x less often than the
+# 25 ms pause. A park wakes early on any child exit; a sleep does not.
+val BUILDER_CLI_PARK_MAX_MS: i64 = 100
+
+fn builder_cli_idle_budget_ms_v1(idle_rounds: i64, parked: bool) -> i64:
+    val pause = builder_cli_poll_sleep_ms_v1(idle_rounds)
+    if not parked or pause > BUILDER_CLI_PARK_MAX_MS: pause else: BUILDER_CLI_PARK_MAX_MS
+
+fn builder_cli_child_exit_track_v1(w: ChildExitWaitV1, attempt: BuilderAttemptV1) -> ChildExitWaitV1:
+    """Register a local attempt child with the waiter; remote or token-handle
+    attempts stay on the poll path."""
+    if attempt.host.transport != "local" or attempt.pid <= 0 or attempt.pid >= WINDOWS_REDIRECTED_TOKEN_BASE:
+        return w
+    child_exit_wait_register(w, attempt.pid)
 
 fn builder_cli_cancel_v1(attempts: [BuilderAttemptV1]) -> bool:
     for attempt in attempts:
@@ -413,6 +431,8 @@ fn builder_cli_run_locked_v1(run: BuildRunV1, config: BuilderCliV1, process: Bui
         print "builder: retained failure authority invalid; cleanup={cleaned}"
         return 2
     var idle_rounds: i64 = 0
+    var exit_wait = child_exit_wait_new(64)
+    for attempt in active: exit_wait = builder_cli_child_exit_track_v1(exit_wait, attempt)
     while not build_runner_done(state):
         if file_exists(config.state + "/cancel.request"):
             val cleaned = builder_cli_cancel_v1(active)
@@ -425,6 +445,7 @@ fn builder_cli_run_locked_v1(run: BuildRunV1, config: BuilderCliV1, process: Bui
         var remaining: [BuilderAttemptV1] = []
         for attempt in active:
             val exit_code = builder_transport_poll_v1(attempt)
+            if exit_code != -2 and attempt.pid > 0: exit_wait = child_exit_wait_forget(exit_wait, attempt.pid)
             if exit_code == -2:
                 remaining = remaining.push(attempt)
             elif exit_code == -1:
@@ -583,7 +604,9 @@ fn builder_cli_run_locked_v1(run: BuildRunV1, config: BuilderCliV1, process: Bui
                     val attempt = builder_transport_start_v1(task, host, source_root, config.state, process,
                         build_runner_scv_task_root_v1(scv, task), build_runner_scv_source_paths_v1(scv, task), config.trace_stages)
                     if file_exists(config.state + "/cancel.request"):
-                        if attempt.pid > 0: active = active.push(attempt)
+                        if attempt.pid > 0:
+                            active = active.push(attempt)
+                            exit_wait = builder_cli_child_exit_track_v1(exit_wait, attempt)
                         val cleaned = builder_cli_cancel_v1(active)
                         val unknown_cleaned = builder_cli_cancel_v1(unknown)
                         print "builder: cancelled during dispatch; worker cleanup confirmed={cleaned}; unknown cleanup={unknown_cleaned}"
@@ -604,6 +627,7 @@ fn builder_cli_run_locked_v1(run: BuildRunV1, config: BuilderCliV1, process: Bui
                     else:
                         build_runner_stage_trace_v1(config.trace_stages, "manager", "dispatch", "started", task)
                         active = active.push(attempt)
+                        exit_wait = builder_cli_child_exit_track_v1(exit_wait, attempt)
                         print "builder: {task.id} dispatched host={host.id} attempt={task.attempt}"
         if state.error != "":
             val cleaned = builder_cli_cancel_v1(active)
@@ -636,8 +660,12 @@ fn builder_cli_run_locked_v1(run: BuildRunV1, config: BuilderCliV1, process: Bui
         if changed:
             idle_rounds = 0
         elif active.len() > 0:
-            sleep_ms(builder_cli_poll_sleep_ms_v1(idle_rounds))
+            val parked = exit_wait.enabled and child_exit_wait_pending(exit_wait) > 0
+            val budget = builder_cli_idle_budget_ms_v1(idle_rounds, parked)
+            if parked: exit_wait = child_exit_wait_block(exit_wait, budget)
+            else: sleep_ms(budget)
             idle_rounds = idle_rounds + 1
+    child_exit_wait_close(exit_wait)
     val final_compact = builder_cli_wal_compact_v1(state, wal_batch, config.state, config.trace_stages, "complete")
     if not final_compact.1:
         print "builder: final journal checkpoint failed"

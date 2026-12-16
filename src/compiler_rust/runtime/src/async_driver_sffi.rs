@@ -871,6 +871,24 @@ pub extern "C" fn rt_driver_submit_timeout(handle: i64, timeout_ms: i64) -> i64 
     .unwrap_or(-1)
 }
 
+/// Child-exit completion twin of the C `rt_driver_submit_child_exit`.
+/// The Rust completion driver has no child-exit arm (no IOCP wait, pidfd or
+/// EVFILT_PROC registration), so it answers -ENOTSUP and the caller takes the
+/// poll fallback. A valid handle is still required so a bad handle is -EINVAL
+/// exactly as in C.
+#[no_mangle]
+pub extern "C" fn rt_driver_submit_child_exit(handle: i64, pid: i64) -> i64 {
+    const ENOTSUP: i64 = 95;
+    const EINVAL: i64 = 22;
+    if with_driver_mut(handle, |_driver| 0i64).is_none() {
+        return -EINVAL;
+    }
+    if pid <= 0 {
+        return -EINVAL;
+    }
+    -ENOTSUP
+}
+
 #[no_mangle]
 pub extern "C" fn rt_driver_flush(handle: i64) -> i64 {
     with_driver_mut(handle, |driver| driver.flush())

@@ -14,6 +14,8 @@ use app.test_runner.nogc_async_mut.test_runner_fork.{run_test_file_fork}
 use app.test_runner.nogc_async_mut.runner_lifecycle.{spawn_tracked_process, untrack_process}
 use app.test_runner.nogc_sync_mut.resource_governor.{ResourceGovernor, governor_create, governor_can_spawn, governor_effective_max_workers, GOVERNOR_WORKER_MB_MEASURED_V1}
 use std.nogc_sync_mut.io.host_capacity.{host_capacity_probe_v1, host_capacity_effective_cpus_v1}
+use std.nogc_sync_mut.io.windows_redirected_process.{WINDOWS_REDIRECTED_TOKEN_BASE}
+use std.nogc_async_mut.fiber.child_exit_wait.{ChildExitWaitV1, child_exit_wait_disabled, child_exit_wait_new, child_exit_wait_register, child_exit_wait_forget, child_exit_wait_block, child_exit_wait_pending}
 
 extern fn rt_thread_sleep(millis: i64)
 
@@ -36,6 +38,15 @@ val _WAIT_POLL_MAX_ITERATIONS = 24000
 var _async_temp_seq: i64 = 0
 var _reaped_exit_pids: [i64] = []
 var _reaped_exit_codes: [i64] = []
+# Child-exit waiter: the coordinator parks on the driver's child-exit
+# completion (IOCP / pidfd / EVFILT_PROC) instead of sleeping a fixed pause
+# between probe rounds. Created lazily on the first spawn; a runtime without
+# the arm disables it on first registration and `block` is a plain sleep.
+var _child_exit_wait: ChildExitWaitV1 = child_exit_wait_disabled()
+var _child_exit_wait_init: bool = false
+# Longest single park when the waiter is live: the probe pass still runs for
+# the timeout / governor bookkeeping, just 4x less often than the 25 ms pause.
+val _WAIT_PARK_MAX_MS = 100
 
 # ============================================================================
 # Temp File Management
@@ -100,6 +111,39 @@ fn _wait_poll_sleep_ms(poll_iteration: i64) -> i64:
     if poll_iteration >= 1:
         return 2
     _WAIT_POLL_INITIAL_MS
+
+fn _wait_budget_ms(poll_iteration: i64, parked: bool, runs: [AsyncTestRun], now_us: i64) -> i64:
+    """How long the coordinator may stay idle this round: the adaptive pause
+    when it has to probe, else up to _WAIT_PARK_MAX_MS bounded by the nearest
+    run deadline (a park wakes early on any child exit, a sleep does not)."""
+    val pause = _wait_poll_sleep_ms(poll_iteration)
+    if not parked:
+        return pause
+    var budget = if pause > _WAIT_PARK_MAX_MS: pause else: _WAIT_PARK_MAX_MS
+    for run in runs:
+        if run.timeout_ms > 0:
+            val left = run.timeout_ms - (now_us - run.start_time) / 1000
+            if left < budget: budget = left
+    if budget < pause: pause else: budget
+
+fn _child_exit_track(pid: i64):
+    """Register a freshly spawned child with the waiter (real pids only;
+    redirected-token handles are session-owned and stay on the poll path)."""
+    if pid <= 0 or pid >= WINDOWS_REDIRECTED_TOKEN_BASE:
+        return
+    if not _child_exit_wait_init:
+        _child_exit_wait_init = true
+        _child_exit_wait = child_exit_wait_new(64)
+    _child_exit_wait = child_exit_wait_register(_child_exit_wait, pid)
+
+fn _child_exit_idle(poll_iteration: i64, runs: [AsyncTestRun]):
+    """One idle round: park on the next child exit, or sleep the pause."""
+    val parked = _child_exit_wait.enabled and child_exit_wait_pending(_child_exit_wait) > 0
+    val budget = _wait_budget_ms(poll_iteration, parked, runs, time_now_unix_micros())
+    if parked:
+        _child_exit_wait = child_exit_wait_block(_child_exit_wait, budget)
+    else:
+        rt_thread_sleep(budget)
 
 fn _poll_run_nonblocking(pid: i64) -> i64:
     """Poll without losing exit status: process_poll_exit_v1 (non-blocking) caches non-running exit codes."""
@@ -182,7 +226,7 @@ fn spawn_async_test(file_path: text, options: TestOptions) -> AsyncTestRun:
     val pid = if os == "windows" then spawn_tracked_process("cmd.exe", ["/c", shell_cmd]) else spawn_tracked_process("/bin/sh", ["-c", shell_cmd])
 
     val start_time = time_now_unix_micros()
-
+    _child_exit_track(pid)
     AsyncTestRun(
         pid: pid,
         file_path: file_path,
@@ -232,6 +276,7 @@ fn collect_async_result(run: AsyncTestRun) -> TestFileResult:
 
     Returns: TestFileResult
     """
+    if run.pid > 0: _child_exit_wait = child_exit_wait_forget(_child_exit_wait, run.pid)
     val cached = if run.pid > 0: _take_reaped_exit(run.pid) else: -1
     var exit_code = cached
     if cached == -2:
@@ -245,6 +290,7 @@ fn _collect_expired_runs(expired: [AsyncTestRun]) -> [TestFileResult]:
     for run in expired:
         if run.pid > 0:
             val _ = _take_reaped_exit(run.pid)
+            _child_exit_wait = child_exit_wait_forget(_child_exit_wait, run.pid)
             process_kill(run.pid)
     var out: [TestFileResult] = []
     for run in expired:
@@ -293,7 +339,7 @@ fn wait_for_any_process(runs: [AsyncTestRun]) -> i64:
             if run.timeout_ms > 0 and (now_us - run.start_time) / 1000 >= run.timeout_ms:
                 return -1
 
-        rt_thread_sleep(_wait_poll_sleep_ms(poll_iteration))
+        _child_exit_idle(poll_iteration, runs)
         poll_iteration = poll_iteration + 1
 
     -1  # Timeout
@@ -461,7 +507,7 @@ fn run_tests_parallel_with_monitoring(
         if had_completion or spawned_in_pass:
             poll_iteration = 0
         else:
-            rt_thread_sleep(_wait_poll_sleep_ms(poll_iteration))
+            _child_exit_idle(poll_iteration, active_runs)
             poll_iteration = poll_iteration + 1
 
     results

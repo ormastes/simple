@@ -157,6 +157,13 @@ int64_t spl_driver_submit_timeout(spl_driver* d, int64_t timeout_ms) {
     return d->vtable->submit_timeout(d, timeout_ms);
 }
 
+int64_t spl_driver_submit_child_exit(spl_driver* d, int64_t pid) {
+    if (!d || !d->vtable) return -EINVAL;
+    if (!d->vtable->submit_child_exit) return -ENOTSUP;
+    if (pid <= 0) return -EINVAL;
+    return d->vtable->submit_child_exit(d, pid);
+}
+
 int64_t spl_driver_flush(spl_driver* d) {
     return d->vtable->flush(d);
 }
@@ -340,6 +347,12 @@ int64_t rt_driver_submit_timeout(int64_t handle, int64_t timeout_ms) {
     rt_driver_slot* s = slot_get(handle);
     if (!s) return -EINVAL;
     return s->driver->vtable->submit_timeout(s->driver, timeout_ms);
+}
+
+int64_t rt_driver_submit_child_exit(int64_t handle, int64_t pid) {
+    rt_driver_slot* s = slot_get(handle);
+    if (!s) return -EINVAL;
+    return spl_driver_submit_child_exit(s->driver, pid);
 }
 
 int64_t rt_driver_flush(int64_t handle) {

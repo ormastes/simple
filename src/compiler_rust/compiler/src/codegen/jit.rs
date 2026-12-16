@@ -204,10 +204,60 @@ impl JitCompiler {
 
     /// Compile a MIR module and return function pointers.
     pub fn compile_module(&mut self, mir: &MirModule) -> JitResult<()> {
+        self.compile_module_inner(mir, None)
+    }
+
+    /// Compile a MIR module while consuming its function list and releasing
+    /// CodegenBackend scratch tables once executable pointers are finalized.
+    pub fn compile_module_consuming(&mut self, mut mir: MirModule) -> JitResult<()> {
+        // SIMPLE_JIT_XLATE_VERIFY=1: compile this module's bodies again in a
+        // fresh serial JIT (same process, same MIR) and report every body whose
+        // name, final CLIF or machine code differs from the ones defined here.
+        let verify = std::env::var_os("SIMPLE_JIT_XLATE_VERIFY").is_some() && self.backend.capture_code.is_none();
+        if verify {
+            let res = self.compile_module(&mir);
+            drop(mir);
+            if res.is_ok() {
+                self.release_compile_state();
+            }
+            return res;
+        }
+        let directly_called = Self::collect_directly_called_names(&mir.functions);
+        self.validate_mir_before_compile(&mir)?;
         let stage_trace = std::env::var_os("SIMPLE_JIT_STAGE_TRACE").is_some_and(|value| value != "0");
         self.module_global_count = mir.globals.len();
-        // Unsupported closure boundaries must fail before code generation
-        // so the driver can choose the interpreter without executing them.
+        if stage_trace {
+            eprintln!(
+                "[jit-stage] compile_all:start functions={} globals={}",
+                mir.functions.len(),
+                mir.globals.len()
+            );
+        }
+        let functions = self.backend.compile_all_functions_consuming(&mut mir)?;
+        if stage_trace {
+            eprintln!("[jit-stage] compile_all:done compiled={}", functions.len());
+            eprintln!("[jit-stage] body_loop {:?}", self.backend.body_loop_stats);
+        }
+        if !self.sandboxed {
+            let unresolved = self.unresolved_imports_for_calls(&directly_called);
+            if !unresolved.is_empty() {
+                return self.reject_unresolved_imports(&functions, &mir.extern_fn_names, &unresolved);
+            }
+        }
+        self.finalize_and_publish(&functions, stage_trace)?;
+        drop(functions);
+        drop(mir);
+        self.release_compile_state();
+        Ok(())
+    }
+
+    /// Free CodegenBackend IR/symbol scratch tables after `finalize_definitions`
+    /// has published executable code addresses into `compiled_funcs`.
+    pub fn release_compile_state(&mut self) {
+        self.backend.release_compile_tables();
+    }
+
+    fn validate_mir_before_compile(&self, mir: &MirModule) -> JitResult<()> {
         if let Some((name, why)) = Self::first_unsupported_lambda(mir) {
             return Err(BackendError::ModuleError(format!(
                 "function '{name}' creates a lambda/closure the JIT closure ABI cannot \
@@ -215,7 +265,6 @@ impl JitCompiler {
                  deferring to interpreter"
             )));
         }
-
         // Guard for Defect 2 (named-fn-as-value silent miscompile), see
         // doc/08_tracking/bug/jit_closure_abi_refuses_lambdas_and_miscompiles_fn_refs_2026-08-06.md.
         //
@@ -237,11 +286,14 @@ impl JitCompiler {
                  and call garbage); deferring to interpreter"
             )));
         }
+        Ok(())
+    }
 
-        // Compile all functions. This is intentionally stage-traced rather
-        // than per-function traced: the compiler worker may contain thousands
-        // of bodies, while a bounded bootstrap diagnosis only needs to know
-        // whether it is blocked before codegen, inside codegen, or finalizing.
+    fn compile_module_inner(&mut self, mir: &MirModule, _unused: Option<()>) -> JitResult<()> {
+        let stage_trace = std::env::var_os("SIMPLE_JIT_STAGE_TRACE").is_some_and(|value| value != "0");
+        self.module_global_count = mir.globals.len();
+        self.validate_mir_before_compile(mir)?;
+
         if stage_trace {
             eprintln!(
                 "[jit-stage] compile_all:start functions={} globals={}",
@@ -312,50 +364,14 @@ impl JitCompiler {
         } else {
             self.unresolved_imports_called(mir)
         };
-        if let Some(name) = unresolved.first() {
-            // Make the de-JIT LOUD. A silent whole-module drop to the
-            // interpreter is a proven catastrophic-cost defect class here: one
-            // unresolvable name cost ~1000x (parse_html 3.56s -> 19.4ms,
-            // compute_styles >10min -> 369ms once fixed, 365a643236b). Worse,
-            // de-JITted code is *correct but slow*, so it silently hides real
-            // miscompiles until someone makes it fast. Always emit a greppable
-            // marker naming EVERY symbol: naming only the first hid caret's
-            // three smux imports behind each other.
-            for each in &unresolved {
-                eprintln!(
-                    "[jit-fallback] unresolved external symbol '{each}' ({}): \
-                     whole module dropped to the interpreter (expect ~100-1000x slowdown). \
-                     Set SIMPLE_JIT_STRICT=1 to turn this into a hard error.",
-                    unresolved_import_kind(each)
-                );
-            }
-            let kind = unresolved_import_kind(name);
-            let rest = if unresolved.len() > 1 {
-                let others: Vec<String> = unresolved[1..]
-                    .iter()
-                    .map(|other| format!("'{other}' ({})", unresolved_import_kind(other)))
-                    .collect();
-                format!("; {} more unresolved: {}", others.len(), others.join(", "))
-            } else {
-                String::new()
-            };
-            // Opt-in hard failure for lanes that must never silently de-JIT.
-            // Off by default so legitimate fallbacks (cross-module Simple
-            // method symbols) keep working.
-            if jit_fallback_is_strict() {
-                for each in &unresolved {
-                    self.emit_unresolved_symbol_trace(mir, each);
-                }
-                return Err(BackendError::ModuleError(format!(
-                    "SIMPLE_JIT_STRICT: unresolved external symbol '{name}' ({kind}) would NULL-jump in JIT{rest}; \
-                     refusing to fall back to the interpreter"
-                )));
-            }
-            return Err(BackendError::ModuleError(format!(
-                "unresolved external symbol '{name}' ({kind}) would NULL-jump in JIT{rest}; deferring to interpreter"
-            )));
+        if !unresolved.is_empty() {
+            return self.reject_unresolved_imports(&mir.functions, &mir.extern_fn_names, &unresolved);
         }
 
+        self.finalize_and_publish(&functions, stage_trace)
+    }
+
+    fn finalize_and_publish(&mut self, functions: &[crate::mir::MirFunction], stage_trace: bool) -> JitResult<()> {
         // Finalize all functions (make them executable)
         if stage_trace {
             eprintln!("[jit-stage] finalize:start");
@@ -389,6 +405,53 @@ impl JitCompiler {
         }
 
         Ok(())
+    }
+
+    fn reject_unresolved_imports(
+        &self,
+        functions: &[crate::mir::MirFunction],
+        extern_fn_names: &std::collections::HashSet<String>,
+        unresolved: &[String],
+    ) -> JitResult<()> {
+        // Make the de-JIT LOUD. A silent whole-module drop to the
+        // interpreter is a proven catastrophic-cost defect class here: one
+        // unresolvable name cost ~1000x (parse_html 3.56s -> 19.4ms,
+        // compute_styles >10min -> 369ms once fixed, 365a643236b). Worse,
+        // de-JITted code is *correct but slow*, so it silently hides real
+        // miscompiles until someone makes it fast. Always emit a greppable
+        // marker naming EVERY symbol: naming only the first hid caret's
+        // three smux imports behind each other.
+        let name = &unresolved[0];
+        for each in unresolved {
+            eprintln!(
+                "[jit-fallback] unresolved external symbol '{each}' ({}): \
+                 whole module dropped to the interpreter (expect ~100-1000x slowdown). \
+                 Set SIMPLE_JIT_STRICT=1 to turn this into a hard error.",
+                unresolved_import_kind(each)
+            );
+        }
+        let kind = unresolved_import_kind(name);
+        let rest = if unresolved.len() > 1 {
+            let others: Vec<String> = unresolved[1..]
+                .iter()
+                .map(|other| format!("'{other}' ({})", unresolved_import_kind(other)))
+                .collect();
+            format!("; {} more unresolved: {}", others.len(), others.join(", "))
+        } else {
+            String::new()
+        };
+        if jit_fallback_is_strict() {
+            for each in unresolved {
+                self.emit_unresolved_symbol_trace_in(functions, extern_fn_names, each);
+            }
+            return Err(BackendError::ModuleError(format!(
+                "SIMPLE_JIT_STRICT: unresolved external symbol '{name}' ({kind}) would NULL-jump in JIT{rest}; \
+                 refusing to fall back to the interpreter"
+            )));
+        }
+        Err(BackendError::ModuleError(format!(
+            "unresolved external symbol '{name}' ({kind}) would NULL-jump in JIT{rest}; deferring to interpreter"
+        )))
     }
 
     /// Name the first function with an unsupported closure boundary.
@@ -587,10 +650,9 @@ impl JitCompiler {
     /// NULL slot is never jumped to, so rejecting it dropped whole modules to
     /// the interpreter for no safety gain (measured: every GPU/showcase run
     /// de-JITed on spl_thread_current_id even though the call bridged fine).
-    fn unresolved_imports_called(&self, mir: &MirModule) -> Vec<String> {
-        use cranelift_module::{Linkage, Module};
-        let mut directly_called: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for func in &mir.functions {
+    fn collect_directly_called_names(functions: &[crate::mir::MirFunction]) -> std::collections::HashSet<String> {
+        let mut directly_called = std::collections::HashSet::new();
+        for func in functions {
             for block in &func.blocks {
                 for inst in &block.instructions {
                     if let crate::mir::MirInst::Call { target, .. } = inst {
@@ -619,6 +681,11 @@ impl JitCompiler {
                 }
             }
         }
+        directly_called
+    }
+
+    fn unresolved_imports_for_calls(&self, directly_called: &std::collections::HashSet<String>) -> Vec<String> {
+        use cranelift_module::{Linkage, Module};
         let mut unresolved = Vec::new();
         for (_id, decl) in self.backend.module.declarations().get_functions() {
             if decl.linkage != Linkage::Import {
@@ -638,19 +705,28 @@ impl JitCompiler {
         unresolved
     }
 
+    fn unresolved_imports_called(&self, mir: &MirModule) -> Vec<String> {
+        let directly_called = Self::collect_directly_called_names(&mir.functions);
+        self.unresolved_imports_for_calls(&directly_called)
+    }
+
     /// Emit bounded ownership evidence for a strict unresolved JIT import.
     ///
     /// This is intentionally diagnostic-only: it runs only after codegen has
     /// already found an unresolved `Linkage::Import`, only when both strict
     /// failure and `SIMPLE_JIT_SYMBOL_TRACE=1` are enabled, and never changes
     /// symbol lookup, declaration, or fallback policy.
-    fn emit_unresolved_symbol_trace(&self, mir: &MirModule, requested: &str) {
+    fn emit_unresolved_symbol_trace_in(
+        &self,
+        functions: &[crate::mir::MirFunction],
+        extern_fn_names: &std::collections::HashSet<String>,
+        requested: &str,
+    ) {
         if !jit_symbol_trace_enabled() {
             return;
         }
 
-        let raw_calls: Vec<String> = mir
-            .functions
+        let raw_calls: Vec<String> = functions
             .iter()
             .flat_map(|function| {
                 function.blocks.iter().flat_map(move |block| {
@@ -666,18 +742,16 @@ impl JitCompiler {
                 })
             })
             .collect();
-        let referenced: Vec<String> = referenced_call_names(&mir.functions)
+        let referenced: Vec<String> = referenced_call_names(functions)
             .into_iter()
             .filter(|name| jit_symbol_trace_matches(requested, name))
             .collect();
-        let mir_functions: Vec<String> = mir
-            .functions
+        let mir_functions: Vec<String> = functions
             .iter()
             .filter(|function| jit_symbol_trace_matches(requested, &function.name))
             .map(|function| format!("{} body={}", function.name, !function.blocks.is_empty()))
             .collect();
-        let mir_externs: Vec<String> = mir
-            .extern_fn_names
+        let mir_externs: Vec<String> = extern_fn_names
             .iter()
             .filter(|name| jit_symbol_trace_matches(requested, name))
             .cloned()

@@ -413,6 +413,7 @@ static bool kq_supports_zero_copy(spl_driver* d) {
 static const spl_driver_vtable kqueue_vtable = {
     SPL_KQUEUE_VTABLE_COMMON_FIELDS,
     .supports_zero_copy = kq_supports_zero_copy,
+    .submit_child_exit = kq_submit_child_exit,
 };
 
 /* ================================================================
