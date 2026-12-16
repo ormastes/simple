@@ -1,0 +1,100 @@
+# @cover src/compiler/70.backend/backend/interpreter_place_args.spl
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# doc/08_tracking/bug/stage2_interp_mut_field_place_arg_lost_update_2026-12-15.md
+
+use std.spec.{describe, it, expect}
+use compiler.hir.hir_types.{HirType, HirTypeKind, SymbolId}
+use compiler.hir.hir_definitions.{HirExpr, HirExprKind, HirParam}
+use compiler.common.diagnostics.span.{Span}
+use compiler.backend.backend_types.{Value}
+use compiler.backend.interpreter_place_args.{
+    interp_pure_place_arg, interp_extract_place_chain_v1, interp_format_place_chain_key_v1,
+    interp_step_struct_field_v1, interp_prepare_deferred_mut_array_args_v1
+}
+
+fn _fpr_expr(kind: HirExprKind) -> HirExpr:
+    val span = Span.default()
+    val ty = HirType(kind: HirTypeKind.Unit, span: span)
+    HirExpr(kind: kind, has_type_: false, type_: ty, span: span)
+
+fn _fpr_param(sym_id: i64, name: text, is_mut: bool) -> HirParam:
+    val span = Span.default()
+    val ty = HirType(kind: HirTypeKind.Unit, span: span)
+    HirParam(symbol: SymbolId(id: sym_id), name: name, type_: ty, has_default: false,
+        default: _fpr_expr(HirExprKind.NilLit), span: span, is_mutable: is_mut)
+
+fn _fpr_join_ints(v: Value) -> text:
+    match v:
+        case Value.Array(xs):
+            var parts: [text] = []
+            for x in xs:
+                match x:
+                    case Value.Int(n): parts.push(n.to_text())
+                    case _: parts.push("?")
+            parts.join(",")
+        case _: "not_array"
+
+describe "HIR interpreter mut field-place arg deferred re-read":
+    it "extracts canonical field-chain keys for self.items, self.inner.items, and UFCS h.items":
+        val self_var = _fpr_expr(HirExprKind.NamedVar(SymbolId(id: 1), "self"))
+        val self_items = _fpr_expr(HirExprKind.Field(self_var, "items", None))
+        val self_inner_items = _fpr_expr(HirExprKind.Field(_fpr_expr(HirExprKind.Field(self_var, "inner", None)), "items", None))
+        val h_var = _fpr_expr(HirExprKind.NamedVar(SymbolId(id: 2), "h"))
+        val h_items = _fpr_expr(HirExprKind.Field(h_var, "items", None))
+
+        expect(interp_pure_place_arg(self_items)).to_equal(true)
+        expect(interp_pure_place_arg(self_inner_items)).to_equal(true)
+        expect(interp_pure_place_arg(h_items)).to_equal(true)
+
+        val c1 = interp_extract_place_chain_v1(self_items)
+        val c2 = interp_extract_place_chain_v1(self_inner_items)
+        val c3 = interp_extract_place_chain_v1(h_items)
+        expect(interp_format_place_chain_key_v1(c1.named_root, c1.fields)).to_equal("self.items")
+        expect(interp_format_place_chain_key_v1(c2.named_root, c2.fields)).to_equal("self.inner.items")
+        expect(interp_format_place_chain_key_v1(c3.named_root, c3.fields)).to_equal("h.items")
+
+    it "re-reads updated Box self.items and nested Outer self.inner.items after inner call copy-out":
+        val items_1_5 = Value.Array([Value.Int(1), Value.Int(5)])
+        val box_fields: Dict<text, Value> = {"items": items_1_5}
+        val inner_fields: Dict<text, Value> = {"items": items_1_5}
+        val outer_fields: Dict<text, Value> = {"inner": Value.Struct("Inner", inner_fields)}
+
+        val looked1 = match interp_step_struct_field_v1(box_fields, "items"):
+            case Some(v): v
+            case None: Value.Nil
+        val inner_val = match interp_step_struct_field_v1(outer_fields, "inner"):
+            case Some(v): v
+            case None: Value.Nil
+        val looked2 = match inner_val:
+            case Value.Struct(_, nested_fields):
+                val nf: Dict<text, Value> = nested_fields
+                match interp_step_struct_field_v1(nf, "items"):
+                    case Some(v): v
+                    case None: Value.Nil
+            case _: Value.Nil
+        expect(_fpr_join_ints(looked1)).to_equal("1,5")
+        expect(_fpr_join_ints(looked2)).to_equal("1,5")
+
+        val add_params = [_fpr_param(10, "xs", true), _fpr_param(11, "v", false)]
+        val stale_arg0 = Value.Array([Value.Int(1)])
+        val prep1 = interp_prepare_deferred_mut_array_args_v1(
+            add_params,
+            [stale_arg0, Value.Int(105)],
+            ["self.items", ""],
+            [],
+            ["self.items"],
+            [looked1]
+        )
+        expect(prep1.changed).to_equal(true)
+        expect(_fpr_join_ints(prep1.args[0])).to_equal("1,5")
+
+        val prep2 = interp_prepare_deferred_mut_array_args_v1(
+            add_params,
+            [stale_arg0, Value.Int(12)],
+            ["self.inner.items", ""],
+            [],
+            ["self.inner.items"],
+            [looked2]
+        )
+        expect(prep2.changed).to_equal(true)
+        expect(_fpr_join_ints(prep2.args[0])).to_equal("1,5")
