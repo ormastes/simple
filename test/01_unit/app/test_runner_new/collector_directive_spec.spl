@@ -1,26 +1,244 @@
 # @tag: unit, test-runner, coverage
 use std.spec.*
-use std.io_runtime.{file_write, file_read_nullable, file_delete, time_now_unix_micros, getpid}
-use std.nogc_sync_mut.env.platform.{get_temp_dir}
-use app.test_runner_new.test_runner_single.{spec_collector_only_from_source, _run_collector_spec}
+use std.io_runtime.{file_exists, file_delete, env_get, env_set, env_remove_process}
+use std.nogc_sync_mut.io.file_ops.{file_write, file_read}
+use app.test_runner_new.collector_directive.{
+    CollectorReportScope,
+    CollectorDirectiveMode,
+    CollectorTimeoutMs,
+    CollectorCaptureBytes,
+    CollectorExitCode,
+    CollectorChildResult,
+    collector_spec_mode_from_source,
+    collector_spec_mode_from_file,
+    collector_env_acquire,
+    collector_env_release,
+    collector_finish_child,
+    collector_run_spec_child
+}
+
+fn _is_collector_only(mode: CollectorDirectiveMode) -> bool:
+    match mode:
+        case CollectorDirectiveMode.CollectorOnly: true
+        case CollectorDirectiveMode.Standard: false
+
+var _spec_path_seq: i64 = 0
+
+fn _test_temp_dir() -> text:
+    var tmp = env_get("TMPDIR") ?? ""
+    if tmp != "":
+        return tmp
+    tmp = env_get("TMP") ?? ""
+    if tmp != "":
+        return tmp
+    tmp = env_get("TEMP") ?? ""
+    if tmp != "":
+        return tmp
+    "/tmp"
+
+fn _unique_spaced_path(tag: text, ext: text) -> text:
+    val base = _test_temp_dir()
+    val sep = if base.ends_with("/") or base.ends_with("\\"): "" else: "/"
+    var candidate = ""
+    while candidate == "" or file_exists(candidate):
+        _spec_path_seq = _spec_path_seq + 1
+        candidate = "{base}{sep}collector {tag} seq-{_spec_path_seq}{ext}"
+    candidate
+
+fn _safe_env_text(key: text) -> text:
+    val raw = env_get(key)
+    if raw == nil:
+        return ""
+    val text_val = "{raw}"
+    if text_val == "":
+        return ""
+    text_val
+
+fn _clear_env_var(key: text):
+    if not env_remove_process(key):
+        val _ = env_set(key, "")
+
+struct _SavedCollectorEnv:
+    flag: text
+    output: text
+
+fn _save_and_clear_collector_env() -> _SavedCollectorEnv:
+    val prev_flag = _safe_env_text("SIMPLE_COVERAGE")
+    val prev_output = _safe_env_text("SIMPLE_COVERAGE_OUTPUT")
+    _clear_env_var("SIMPLE_COVERAGE")
+    _clear_env_var("SIMPLE_COVERAGE_OUTPUT")
+    _SavedCollectorEnv(flag: prev_flag, output: prev_output)
+
+fn _restore_test_env(saved: _SavedCollectorEnv):
+    if saved.flag == "":
+        _clear_env_var("SIMPLE_COVERAGE")
+    else:
+        val _ = env_set("SIMPLE_COVERAGE", saved.flag)
+    if saved.output == "":
+        _clear_env_var("SIMPLE_COVERAGE_OUTPUT")
+    else:
+        val _ = env_set("SIMPLE_COVERAGE_OUTPUT", saved.output)
+
+struct _LifecycleProbe:
+    acquired: bool
+    child_flag: text
+    child_output: text
+    wrote_payload: bool
+    result: CollectorChildResult
+
+fn _run_collector_lifecycle_probe(
+    path: text,
+    payload: text,
+    child_stdout: text,
+    child_stderr: text,
+    exit_code: i64
+) -> _LifecycleProbe:
+    match collector_env_acquire(path):
+        case Ok(snapshot):
+            val child_flag = _safe_env_text("SIMPLE_COVERAGE")
+            val child_output = _safe_env_text("SIMPLE_COVERAGE_OUTPUT")
+            val wrote = file_write(path, payload)
+            val result = collector_finish_child(
+                snapshot,
+                CollectorChildResult(
+                    stdout: child_stdout,
+                    stderr: child_stderr,
+                    exit_code: CollectorExitCode(value: exit_code)
+                )
+            )
+            _LifecycleProbe(
+                acquired: true,
+                child_flag: child_flag,
+                child_output: child_output,
+                wrote_payload: wrote,
+                result: result
+            )
+        case Err(msg):
+            _LifecycleProbe(
+                acquired: false,
+                child_flag: "",
+                child_output: "",
+                wrote_payload: false,
+                result: CollectorChildResult(
+                    stdout: "",
+                    stderr: msg,
+                    exit_code: CollectorExitCode(value: 1)
+                )
+            )
 
 describe "collector-only spec precondition":
-    it "accepts the first-line directive on Unix and Windows":
-        expect(spec_collector_only_from_source("# @coverage_collector\n", false)).to_equal(true)
-        expect(spec_collector_only_from_source("# @coverage_collector\r\n", false)).to_equal(true)
+    it "accepts the first-line directive on Unix, Windows, and bare EOF":
+        expect(_is_collector_only(collector_spec_mode_from_source("# @coverage_collector\n", CollectorReportScope.NormalRun))).to_equal(true)
+        expect(_is_collector_only(collector_spec_mode_from_source("# @coverage_collector\r\n", CollectorReportScope.NormalRun))).to_equal(true)
+        expect(_is_collector_only(collector_spec_mode_from_source("# @coverage_collector", CollectorReportScope.NormalRun))).to_equal(true)
 
     it "does not use the collector-only lane for reports or embedded directives":
-        expect(spec_collector_only_from_source("# @coverage_collector\n", true)).to_equal(false)
-        expect(spec_collector_only_from_source("# example\n# @coverage_collector\n", false)).to_equal(false)
-        expect(spec_collector_only_from_source("# @coverage_collector_extra\n", false)).to_equal(false)
+        expect(_is_collector_only(collector_spec_mode_from_source("# @coverage_collector\n", CollectorReportScope.CoverageReport))).to_equal(false)
+        expect(_is_collector_only(collector_spec_mode_from_source("# example\n# @coverage_collector\n", CollectorReportScope.NormalRun))).to_equal(false)
+        expect(_is_collector_only(collector_spec_mode_from_source("# @coverage_collector_extra\n", CollectorReportScope.NormalRun))).to_equal(false)
 
-describe "Collector temporary output ownership":
-    it "preserves an existing file without launching a child":
-        val path = get_temp_dir() + "/collector existing " + getpid().to_string() + "-" + time_now_unix_micros().to_string() + ".sdn"
+    it "reads collector directive from a spec file path containing spaces":
+        val spec_path = _unique_spaced_path("spec file", ".spl")
+        expect(file_write(spec_path, "# @coverage_collector\nval x = 1\n")).to_equal(true)
+        val detected_normal = _is_collector_only(collector_spec_mode_from_file(spec_path, CollectorReportScope.NormalRun))
+        val detected_report = _is_collector_only(collector_spec_mode_from_file(spec_path, CollectorReportScope.CoverageReport))
+        val _ = file_delete(spec_path)
+        expect(detected_normal).to_equal(true)
+        expect(detected_report).to_equal(false)
+        expect(_is_collector_only(collector_spec_mode_from_file(spec_path, CollectorReportScope.NormalRun))).to_equal(false)
+
+describe "Collector temporary output ownership and child isolation":
+    it "preserves an existing file with spaces without launching a child or mutating env":
+        val saved = _save_and_clear_collector_env()
+        expect(env_set("SIMPLE_COVERAGE", "0")).to_equal(true)
+        expect(env_set("SIMPLE_COVERAGE_OUTPUT", "keep-me.sdn")).to_equal(true)
+        val path = _unique_spaced_path("existing", ".sdn")
         expect(file_write(path, "prior evidence")).to_equal(true)
-        val (_, message, code) = _run_collector_spec("nonexistent-collector-test-child", [], 1000, path)
-        val prior = file_read_nullable(path)
+        val result = collector_run_spec_child(
+            "nonexistent-collector-test-child",
+            [],
+            CollectorTimeoutMs(value: 1000),
+            CollectorCaptureBytes(value: 65536),
+            path
+        )
+        val prior = file_read(path)
         val _ = file_delete(path)
-        expect(code).to_equal(1)
-        expect(message).to_contain("already exists")
-        expect(prior).to_equal(Some("prior evidence"))
+        val flag_after = _safe_env_text("SIMPLE_COVERAGE")
+        val output_after = _safe_env_text("SIMPLE_COVERAGE_OUTPUT")
+        _restore_test_env(saved)
+        expect(result.exit_code.value).to_equal(1)
+        expect(result.stderr).to_contain("already exists")
+        expect(prior).to_equal("prior evidence")
+        expect(flag_after).to_equal("0")
+        expect(output_after).to_equal("keep-me.sdn")
+
+    it "rejects an empty or whitespace output path without launching a child":
+        val empty_result = collector_run_spec_child(
+            "nonexistent-collector-test-child",
+            [],
+            CollectorTimeoutMs(value: 1000),
+            CollectorCaptureBytes(value: 65536),
+            "   "
+        )
+        expect(empty_result.exit_code.value).to_equal(1)
+        expect(empty_result.stderr).to_contain("empty")
+
+    it "isolates a fresh path with spaces, cleans it up, and clears unset parent env":
+        val saved = _save_and_clear_collector_env()
+        val path = _unique_spaced_path("fresh child", ".coverage.sdn")
+        val _ = file_delete(path)
+        val probe = _run_collector_lifecycle_probe(path, "1|" + path, "child-ok", "", 0)
+        val exists_after = file_exists(path)
+        val flag_after = _safe_env_text("SIMPLE_COVERAGE")
+        val output_after = _safe_env_text("SIMPLE_COVERAGE_OUTPUT")
+        val _ = file_delete(path)
+        _restore_test_env(saved)
+        expect(probe.acquired).to_equal(true)
+        expect(probe.wrote_payload).to_equal(true)
+        expect(probe.child_flag).to_equal("1")
+        expect(probe.child_output).to_equal(path)
+        expect(probe.result.exit_code.value).to_equal(0)
+        expect(probe.result.stdout).to_equal("child-ok")
+        expect(probe.result.stderr).to_equal("")
+        expect(exists_after).to_equal(false)
+        expect(flag_after).to_equal("")
+        expect(output_after).to_equal("")
+
+    it "restores previously set parent coverage env variables after completion":
+        val saved = _save_and_clear_collector_env()
+        expect(env_set("SIMPLE_COVERAGE", "0")).to_equal(true)
+        expect(env_set("SIMPLE_COVERAGE_OUTPUT", "parent report with spaces.sdn")).to_equal(true)
+        val path = _unique_spaced_path("restore env", ".coverage.sdn")
+        val _ = file_delete(path)
+        val probe = _run_collector_lifecycle_probe(path, "coverage-data", "child-out", "", 0)
+        val exists_after = file_exists(path)
+        val flag_after = _safe_env_text("SIMPLE_COVERAGE")
+        val output_after = _safe_env_text("SIMPLE_COVERAGE_OUTPUT")
+        val _ = file_delete(path)
+        _restore_test_env(saved)
+        expect(probe.acquired).to_equal(true)
+        expect(probe.child_flag).to_equal("1")
+        expect(probe.child_output).to_equal(path)
+        expect(probe.result.exit_code.value).to_equal(0)
+        expect(exists_after).to_equal(false)
+        expect(flag_after).to_equal("0")
+        expect(output_after).to_equal("parent report with spaces.sdn")
+
+    it "propagates non-zero child exit code and stderr diagnostics while cleaning temp file":
+        val saved = _save_and_clear_collector_env()
+        val path = _unique_spaced_path("failing child", ".coverage.sdn")
+        val _ = file_delete(path)
+        val probe = _run_collector_lifecycle_probe(path, "coverage-line", "child-stdout", "child-stderr-diag", 7)
+        val exists_after = file_exists(path)
+        val flag_after = _safe_env_text("SIMPLE_COVERAGE")
+        val output_after = _safe_env_text("SIMPLE_COVERAGE_OUTPUT")
+        val _ = file_delete(path)
+        _restore_test_env(saved)
+        expect(probe.acquired).to_equal(true)
+        expect(probe.wrote_payload).to_equal(true)
+        expect(probe.result.exit_code.value).to_equal(7)
+        expect(probe.result.stdout).to_equal("child-stdout")
+        expect(probe.result.stderr).to_contain("child-stderr-diag")
+        expect(exists_after).to_equal(false)
+        expect(flag_after).to_equal("")
+        expect(output_after).to_equal("")
