@@ -1,15 +1,41 @@
 #!/bin/sh
 # Verify that a live strict compatibility alias does not extract an archive
 # member for an unreachable sibling alias on the COFF/MSVC link path.
-set -eu
+set -u
 
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)
-. "$REPO_ROOT/scripts/lib/host.shs"
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+REPO_ROOT=${ROOT_DIR:-$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd -P)}
+
+error_exit() {
+    printf 'ERROR — nothing was checked (%s)\n' "$1"
+    exit 2
+}
+
+fail_exit() {
+    printf 'FAIL — %s\n' "$1"
+    exit 1
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --root)
+            [ $# -ge 2 ] || error_exit "missing --root value"
+            REPO_ROOT=$2; shift 2 ;;
+        --root=*)
+            REPO_ROOT=${1#--root=}
+            [ -n "$REPO_ROOT" ] || error_exit "empty --root value"
+            shift ;;
+        *)
+            error_exit "unknown argument: $1" ;;
+    esac
+done
+
+[ -r "$REPO_ROOT/scripts/lib/host.shs" ] || error_exit "missing host library: $REPO_ROOT/scripts/lib/host.shs"
+. "$REPO_ROOT/scripts/lib/host.shs" || error_exit "cannot load host library"
 
 _coff_os=$(host_os 2>/dev/null) || _coff_os=unknown
 if [ "$_coff_os" != windows ]; then
-    echo "SKIP: requires a Windows POSIX shell"; exit 0
+    error_exit "windows-coff-compat-alias-gc requires Windows host (got $_coff_os)"
 fi
 
 clang_cl=${CLANG_CL:-clang-cl.exe}
@@ -18,11 +44,9 @@ llvm_lib=${LLVM_LIB:-llvm-lib.exe}
 llvm_readobj=${LLVM_READOBJ:-llvm-readobj.exe}
 kernel32=${KERNEL32_LIB:-}
 for tool in "$clang_cl" "$lld_link" "$llvm_lib" "$llvm_readobj"; do
-    command -v "$tool" >/dev/null 2>&1 || {
-        echo "error: required tool not found: $tool" >&2
-        exit 2
-    }
+    command -v "$tool" >/dev/null 2>&1 || error_exit "required tool not found: $tool"
 done
+
 # Resolve the single x64 import library in the SDK layout. An explicit
 # KERNEL32_LIB always wins, including when its path is invalid.
 resolve_kernel32() {
@@ -35,13 +59,17 @@ resolve_kernel32() {
     done
 }
 resolve_kernel32 '/c/Program Files (x86)/Windows Kits/10/Lib'
-[ -f "$kernel32" ] || { echo "error: set KERNEL32_LIB to the x64 kernel32.lib" >&2; exit 2; }
+[ -f "$kernel32" ] || error_exit "set KERNEL32_LIB to the x64 kernel32.lib"
 
-fixture=$(mktemp -d "${TMPDIR:-/tmp}/simple-coff-compat-alias.XXXXXX")
+fixture=$(mktemp -d "${TMPDIR:-/tmp}/simple-coff-compat-alias.XXXXXX" 2>/dev/null) || error_exit "mktemp failed"
 trap 'rm -rf "$fixture"' EXIT HUP INT TERM
+
 win_path() { host_path_native "$1" w; }
-compile() { "$clang_cl" -nologo -c "$(win_path "$1")" "-Fo$(win_path "$2")"; }
-link() {
+compile() {
+    "$clang_cl" -nologo -c "$(win_path "$1")" "-Fo$(win_path "$2")" ||
+        fail_exit "clang-cl failed compiling $1"
+}
+link_coff() {
     "$lld_link" -nologo -nodefaultlib -entry:mainCRTStartup -subsystem:console -opt:ref \
         "-out:$(win_path "$1")" "$(win_path "$2")" "$(win_path "$3")" \
         "$(win_path "$4")" "$(win_path "$kernel32")"
@@ -76,23 +104,30 @@ compile "$fixture/chain.s" "$fixture/chain.obj"
 compile "$fixture/live_alias.s" "$fixture/live_alias.obj"
 compile "$fixture/dead.s" "$fixture/dead.obj"
 "$llvm_lib" -nologo "-out:$(win_path "$fixture/aliases.lib")" \
-    "$(win_path "$fixture/chain.obj")" "$(win_path "$fixture/live_alias.obj")" "$(win_path "$fixture/dead.obj")"
+    "$(win_path "$fixture/chain.obj")" "$(win_path "$fixture/live_alias.obj")" "$(win_path "$fixture/dead.obj")" ||
+    fail_exit "llvm-lib failed building aliases.lib"
 
+checks=0
 start_ms=$(date +%s%3N)
-/usr/bin/time -f 'coff_compat_alias_peak_rss_kib=%M' \
-    "$lld_link" -nologo -nodefaultlib -entry:mainCRTStartup -subsystem:console -opt:ref \
-    "-out:$(win_path "$fixture/live.exe")" "$(win_path "$fixture/main.obj")" \
-    "$(win_path "$fixture/live.obj")" "$(win_path "$fixture/aliases.lib")" \
-    "$(win_path "$kernel32")"
+time_bin=${COFF_TIME_BIN:-/usr/bin/time}
+if [ -x "$time_bin" ]; then
+    "$time_bin" -f 'coff_compat_alias_peak_rss_kib=%M' \
+        "$lld_link" -nologo -nodefaultlib -entry:mainCRTStartup -subsystem:console -opt:ref \
+        "-out:$(win_path "$fixture/live.exe")" "$(win_path "$fixture/main.obj")" \
+        "$(win_path "$fixture/live.obj")" "$(win_path "$fixture/aliases.lib")" \
+        "$(win_path "$kernel32")" || fail_exit "live.exe link failed"
+else
+    link_coff "$fixture/live.exe" "$fixture/main.obj" "$fixture/live.obj" "$fixture/aliases.lib" ||
+        fail_exit "live.exe link failed"
+fi
 elapsed_ms=$(( $(date +%s%3N) - start_ms ))
-"$fixture/live.exe"
+[ -x "$fixture/live.exe" ] && [ -s "$fixture/live.exe" ] || fail_exit "live.exe missing or empty"
+"$fixture/live.exe" || fail_exit "live.exe execution failed"
 echo "coff_compat_alias_link_elapsed_ms=$elapsed_ms"
+checks=$((checks + 1))
 
 # A single archive member reproduces the old failure: extracting compat_chain
 # also introduces compat_dead's relocation to target_dead.
-"$llvm_lib" -nologo "-out:$(win_path "$fixture/flat.lib")" \
-    "$(win_path "$fixture/chain.obj")" "$(win_path "$fixture/live_alias.obj")" "$(win_path "$fixture/dead.obj")" >/dev/null
-# llvm-lib preserves each input object, so make the old flattened object here.
 cat >"$fixture/flat.c" <<'EOF'
 long long target_live(void); long long target_dead(void); long long compat_live(void);
 long long compat_chain(void) { return compat_live(); }
@@ -100,32 +135,50 @@ long long compat_live(void) { return target_live(); }
 long long compat_dead(void) { return target_dead(); }
 EOF
 compile "$fixture/flat.c" "$fixture/flat.obj"
-"$llvm_lib" -nologo "-out:$(win_path "$fixture/flat.lib")" "$(win_path "$fixture/flat.obj")"
-if link "$fixture/flat.exe" "$fixture/main.obj" "$fixture/live.obj" "$fixture/flat.lib" 2>"$fixture/flat.log"; then
-    echo "error: flattened COFF compatibility aliases unexpectedly linked" >&2
-    exit 1
+"$llvm_lib" -nologo "-out:$(win_path "$fixture/flat.lib")" "$(win_path "$fixture/flat.obj")" ||
+    fail_exit "llvm-lib failed building flat.lib"
+if link_coff "$fixture/flat.exe" "$fixture/main.obj" "$fixture/live.obj" "$fixture/flat.lib" 2>"$fixture/flat.log"; then
+    fail_exit "flattened COFF compatibility aliases unexpectedly linked"
 fi
-grep -q 'target_dead' "$fixture/flat.log" || { cat "$fixture/flat.log" >&2; exit 1; }
+_grc=0
+grep -q 'target_dead' "$fixture/flat.log" || _grc=$?
+if [ "$_grc" -gt 1 ]; then
+    error_exit "failed to inspect flat.log"
+elif [ "$_grc" -ne 0 ]; then
+    cat "$fixture/flat.log" >&2
+    fail_exit "flat.log missing expected unresolved target_dead diagnostic"
+fi
+checks=$((checks + 1))
 
 # An explicitly referenced unresolved alias must still diagnose its target.
 cat >"$fixture/dead_main.c" <<'EOF'
 long long compat_dead(void); void mainCRTStartup(void) { (void)compat_dead(); }
 EOF
 compile "$fixture/dead_main.c" "$fixture/dead_main.obj"
-if link "$fixture/unresolved.exe" "$fixture/dead_main.obj" "$fixture/live.obj" "$fixture/aliases.lib" 2>"$fixture/unresolved.log"; then
-    echo "error: unresolved compatibility alias unexpectedly linked" >&2
-    exit 1
+if link_coff "$fixture/unresolved.exe" "$fixture/dead_main.obj" "$fixture/live.obj" "$fixture/aliases.lib" 2>"$fixture/unresolved.log"; then
+    fail_exit "unresolved compatibility alias unexpectedly linked"
 fi
-grep -q 'target_dead' "$fixture/unresolved.log" || { cat "$fixture/unresolved.log" >&2; exit 1; }
+_urc=0
+grep -q 'target_dead' "$fixture/unresolved.log" || _urc=$?
+if [ "$_urc" -gt 1 ]; then
+    error_exit "failed to inspect unresolved.log"
+elif [ "$_urc" -ne 0 ]; then
+    cat "$fixture/unresolved.log" >&2
+    fail_exit "unresolved.log missing expected target_dead diagnostic"
+fi
+checks=$((checks + 1))
 
 # The public root is explicitly included, matching a DLL/export root.
 "$lld_link" -nologo -dll -nodefaultlib -entry:DllMain -opt:ref -include:compat_chain -export:compat_chain \
     "-out:$(win_path "$fixture/public.dll")" "$(win_path "$fixture/dllmain.obj")" \
-    "$(win_path "$fixture/live.obj")" "$(win_path "$fixture/aliases.lib")"
+    "$(win_path "$fixture/live.obj")" "$(win_path "$fixture/aliases.lib")" ||
+    fail_exit "public.dll link failed"
+[ -s "$fixture/public.dll" ] || fail_exit "public.dll missing or empty"
+checks=$((checks + 1))
 
 # Object count scales linearly.  Build the archive in two explicit calls and
 # link aliases from both batches, matching the bounded append behavior.
-scale_dir="$fixture/scale"; mkdir "$scale_dir"
+scale_dir="$fixture/scale"; mkdir "$scale_dir" || error_exit "cannot create scale dir"
 i=0
 while [ "$i" -lt 129 ]; do
     padded=$(printf '%03d' "$i")
@@ -143,11 +196,11 @@ for object in "$scale_dir"/*.obj; do
     fi
     i=$((i + 1))
 done
-"$llvm_lib" -nologo "-out:$(win_path "$fixture/scale.lib")" "$@"
+"$llvm_lib" -nologo "-out:$(win_path "$fixture/scale.lib")" "$@" || fail_exit "llvm-lib failed building scale.lib batch 1"
 "$llvm_lib" -nologo "-out:$(win_path "$fixture/scale.lib")" \
-    "$(win_path "$fixture/scale.lib")" "$(win_path "$scale_last")"
-member_count=$("$llvm_lib" -list "$(win_path "$fixture/scale.lib")" | wc -l | tr -d ' ')
-[ "$member_count" -eq 129 ] || { echo "error: expected 129 COFF alias members, got $member_count" >&2; exit 1; }
+    "$(win_path "$fixture/scale.lib")" "$(win_path "$scale_last")" || fail_exit "llvm-lib failed appending scale.lib batch 2"
+member_count=$("$llvm_lib" -list "$(win_path "$fixture/scale.lib")" | wc -l | tr -d ' ') || error_exit "llvm-lib -list failed"
+[ "$member_count" -eq 129 ] || fail_exit "expected 129 COFF alias members, got $member_count"
 echo "coff_compat_alias_member_count=$member_count"
 cat >"$fixture/scale_main.c" <<'EOF'
 __declspec(dllimport) void __stdcall ExitProcess(unsigned int);
@@ -155,8 +208,11 @@ long long scale_alias_0(void); long long scale_alias_128(void);
 void mainCRTStartup(void) { ExitProcess(scale_alias_0() == 7 && scale_alias_128() == 7 ? 0 : 1); }
 EOF
 compile "$fixture/scale_main.c" "$fixture/scale_main.obj"
-link "$fixture/scale.exe" "$fixture/scale_main.obj" "$fixture/live.obj" "$fixture/scale.lib"
-"$fixture/scale.exe"
+link_coff "$fixture/scale.exe" "$fixture/scale_main.obj" "$fixture/live.obj" "$fixture/scale.lib" ||
+    fail_exit "scale.exe link failed"
+[ -x "$fixture/scale.exe" ] && [ -s "$fixture/scale.exe" ] || fail_exit "scale.exe missing or empty"
+"$fixture/scale.exe" || fail_exit "scale.exe execution failed"
+checks=$((checks + 1))
 
 # clang-cl must honour the requested target rather than its x64 host default.
 cat >"$fixture/arm64.s" <<'EOF'
@@ -166,8 +222,19 @@ arm_alias:
   b target_live
 EOF
 "$clang_cl" -nologo -c --target=aarch64-pc-windows-msvc "$(win_path "$fixture/arm64.s")" \
-    "-Fo$(win_path "$fixture/arm64.obj")"
-"$llvm_readobj" --file-headers "$(win_path "$fixture/arm64.obj")" | grep -qi 'Machine:.*ARM64' || {
-    echo "error: clang-cl did not emit an ARM64 COFF compatibility object" >&2; exit 1;
-}
+    "-Fo$(win_path "$fixture/arm64.obj")" || fail_exit "clang-cl failed compiling arm64.s"
+"$llvm_readobj" --file-headers "$(win_path "$fixture/arm64.obj")" >"$fixture/arm64.hdr" ||
+    error_exit "llvm-readobj failed on arm64.obj"
+_arc=0
+grep -qi 'Machine:.*ARM64' "$fixture/arm64.hdr" || _arc=$?
+if [ "$_arc" -gt 1 ]; then
+    error_exit "failed to inspect arm64.hdr"
+elif [ "$_arc" -ne 0 ]; then
+    fail_exit "clang-cl did not emit an ARM64 COFF compatibility object"
+fi
+checks=$((checks + 1))
+
+[ "$checks" -gt 0 ] || error_exit "0 checks ran"
 echo "windows_coff_compat_alias_gc=PASS"
+echo "PASS — $checks COFF compatibility alias GC check(s) passed (members=$member_count)"
+exit 0
