@@ -2,7 +2,7 @@
 
 - **Id:** cs_live_layout_snapshot_rects_diverge_from_renderer_2026-12-16
 - **Severity:** P3
-- **Status:** fix-implemented-verification-pending
+- **Status:** SUPERSEDED (migrated to https://github.com/ormastes/simple-caret-suite/blob/cb02a1aa457d434d05597851a9eaed708b9cebb8/doc/08_tracking/bug/db/cs_live_layout_snapshot_rects_diverge_from_renderer_2026-12-16.sdn)
 - **Found by:** lane T2 (cs header click affordance), 2026-12-16
 
 ## Symptom
