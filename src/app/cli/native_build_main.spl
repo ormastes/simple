@@ -128,7 +128,8 @@ use app.cli.shard_mem_clamp.{shard_threads_mem_cap, shard_worker_budget_kb,
     shard_commit_live_per_worker_kib_v1, shard_worker_peak_select_kib_v1,
     shard_worker_peak_source_v1, shard_worker_override_warning_v1,
     shard_worker_record_peak_kib_v1, shard_worker_inrun_record_kib_v1,
-    shard_worker_record_source_v1}
+    shard_worker_record_source_v1, SHARD_TREE_GRANT_ENV_V1, shard_child_tree_grant_kib_v1,
+    shard_pool_unmeasured_window_v1, shard_pool_tree_budget_defaulted_v1}
 use std.nogc_sync_mut.io.process_ops.{process_last_child_peak_rss_kib, process_last_child_peak_commit_kib}
 use std.nogc_sync_mut.sffi.process_memory.{host_commit_avail_kib, host_physmem_total_kib, proc_status_kib}
 use app.io.sysinfo_ops.{process_peak_rss_kb, cpu_count}
@@ -1759,7 +1760,18 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
     # because the coordinator keeps growing while its pool runs.
     var tree_worker_budget_kib = shard_pool_live_tree_worker_budget_kib_v1(
         if pool_parent_peak > 0: pool_parent_peak else: -1)
-    print "[{label}] tree budget: {tree_worker_budget_kib} kB for workers beside a {pool_parent_peak} kB coordinator (whole-tree budget: SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB, default 6 GiB, bounded by cgroup memory.max and host RAM)"
+    # Nested pools: a parent's grant (SIMPLE_SHARD_TREE_GRANT_KIB) bounds this
+    # pool; this pool hands each of its own children a share at spawn and
+    # restores the incoming value right after, so its own probes never read a
+    # child's share as its budget.
+    val old_tree_grant = native_build_env_saved_v1(SHARD_TREE_GRANT_ENV_V1)
+    val incoming_grant = old_tree_grant ?? ""
+    val tree_budget_defaulted = shard_pool_tree_budget_defaulted_v1()
+    # Grants only where the 6 GiB default governs (or this pool was itself
+    # granted): an explicit budget or enforced cap lane keeps its children's
+    # environment as before.
+    val export_grants = tree_budget_defaulted or incoming_grant != ""
+    print "[{label}] tree budget: {tree_worker_budget_kib} kB for workers beside a {pool_parent_peak} kB coordinator (whole-tree budget: SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB, default 6 GiB, bounded by cgroup memory.max and host RAM) grant-v1 incoming={incoming_grant} defaulted={tree_budget_defaulted}"
     var pending: [i64] = []
     var i: i64 = 0
     # A resumed MIR ledger (run_mir_shards) needs only enough owners for its
@@ -1902,9 +1914,13 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                 if override_warning != "":
                     override_warned = true
                     eprint "[{label}] {override_warning}"
-            val dynamic_window = shard_pool_live_window_target_v1(window_size, live_max_threads,
-                live_eff_cpus, live_idle_cpu, pids.len(), live_avail_kib,
-                live_cg_spare_kib, commit_reserve_kib, est_kib)
+            # Fresh cache: one worker until a full-lifecycle peak is measured.
+            val dynamic_window = shard_pool_unmeasured_window_v1(
+                shard_pool_live_window_target_v1(window_size, live_max_threads,
+                    live_eff_cpus, live_idle_cpu, pids.len(), live_avail_kib,
+                    live_cg_spare_kib, commit_reserve_kib, est_kib),
+                recorded_peak, if done > 0 and completed_peak_kib <= 0: 1 else: completed_peak_kib,
+                override_kib, tree_budget_defaulted)
             val admit_headroom = if live_cg_spare_kib >= 0 and (now_headroom < 0 or live_cg_spare_kib + commit_reserve_kib < now_headroom):
                 live_cg_spare_kib + commit_reserve_kib
             else:
@@ -1937,19 +1953,25 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                 # Per-process surface retention cap for the child (P5 GlobalDataset).
                 val child_cap_kib = shard_worker_exported_cap_kib_v1(est_kib)
                 val _dataset_cap = env_set("SIMPLE_GLOBAL_DATASET_MAX_BYTES", "{child_cap_kib * 1024}")
+                # Whole-subtree share for a nested pool in this child.
+                val child_grant_kib = if export_grants: shard_child_tree_grant_kib_v1(tree_worker_budget_kib, est_kib, live_private) else: -1
+                if child_grant_kib > 0:
+                    print "[{label}] grant-v1 child {index}/{count}: {child_grant_kib} kB of {tree_worker_budget_kib} kB (price {est_kib} kB, {pids.len()} live)"
                 var shard_args = base
                 shard_args = shard_args.push("{flag}={index}/{count}")
                 if trace_file_pool:
                     file_pool_trace_v1("spawn.begin")
                 if label == "hir-shard":
-                    val profile = worker_hir_profile_for_owner_v1(hir_profiles[0], owner, child_cap_kib * 1024)
+                    val profile = worker_hir_profile_for_owner_v1(hir_profiles[0], owner, child_cap_kib * 1024, child_grant_kib)
                     val hir_owner = worker_hir_owner_start_borrowed_v1(
                         profile, simple_bin, "{index}/{count}", hir_shared_pins[0])
                     hir_owners.push(hir_owner)
                     # Occupancy marker only: HIR never passes it to PID APIs.
                     pids.push(1)
                 else:
+                    val _grant_set = if child_grant_kib > 0: env_set(SHARD_TREE_GRANT_ENV_V1, "{child_grant_kib}") else: false
                     pids = pids.push(if owner_installed: process_spawn_async(simple_bin, shard_args) else: -1)
+                    native_build_env_restore_v1(SHARD_TREE_GRANT_ENV_V1, old_tree_grant)
                 if trace_file_pool:
                     file_pool_trace_v1("spawn.end")
                 owners = owners.push(owner)
@@ -2271,6 +2293,7 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
         file_pool_trace_v1("pool.drained")
     native_build_env_restore_v1(owner_env, old_owner)
     native_build_env_restore_v1("SIMPLE_GLOBAL_DATASET_MAX_BYTES", old_dataset_cap)
+    native_build_env_restore_v1(SHARD_TREE_GRANT_ENV_V1, old_tree_grant)
     if not hir_shared_pins.is_empty():
         if all_stopped:
             match worker_hir_shared_exec_pin_close_stopped_v1(hir_shared_pins[0]):
