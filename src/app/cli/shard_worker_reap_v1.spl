@@ -1,9 +1,9 @@
 # Shard worker reap policy shared by the parse-shard fan-out and the ledger
 # shard pools (src/app/cli/native_build_main.spl spawn_parse_shards and
 # run_ledger_shards).
-use app.io.process_ops.{process_wait, process_kill, process_is_running}
+use app.io.process_ops.{process_wait, process_poll_exit_v1, process_kill, process_is_running}
 use app.cli.parse_shard_queue.{parse_shard_exit_label}
-use std.io_runtime.{time_now_monotonic_ms}
+use std.io_runtime.{time_now_monotonic_ms, thread_sleep}
 use std.nogc_sync_mut.io.process_ops.{eprint}
 use compiler.driver.driver_build.native_file_worker_v1.{NATIVE_FILE_WORKER_TIMEOUT_CODE_V1}
 
@@ -100,7 +100,6 @@ pub fn parse_shard_reap_v1(pids: [i64], indices: [i64], count: i64, timeout_ms: 
     while pending > 0:
         val expired = deadline > 0 and time_now_monotonic_ms() >= deadline
         val round_poll = shard_adaptive_poll_ms_v1(idle_rounds)
-        val per_child_wait = shard_pool_poll_quantum_v1(pending, round_poll)
         var reaped_in_round = false
         var k = 0
         while k < pids.len():
@@ -108,7 +107,7 @@ pub fn parse_shard_reap_v1(pids: [i64], indices: [i64], count: i64, timeout_ms: 
                 val expired_now = deadline > 0 and time_now_monotonic_ms() >= deadline
                 # Sign-restore: a zero-extended -2 ("still running") must not
                 # be recorded as an exit status for a live child.
-                val code = if expired_now: -2 else: shard_exit_code_sign_restored_v1(process_wait(pids[k], per_child_wait))
+                val code = if expired_now: -2 else: shard_exit_code_sign_restored_v1(process_poll_exit_v1(pids[k]))
                 if code != -2 or expired_now:
                     codes[k] = code
                     pending = pending - 1
@@ -120,7 +119,10 @@ pub fn parse_shard_reap_v1(pids: [i64], indices: [i64], count: i64, timeout_ms: 
         if reaped_in_round:
             idle_rounds = 0
         else:
+            # Probes are non-blocking; pause once per idle round (adaptive),
+            # not once per child (a 1 ms wait is a ~16 ms quantum on Windows).
             idle_rounds = idle_rounds + 1
+            if pending > 0: thread_sleep(round_poll)
     var failed: [i64] = []
     var unconfirmed: [i64] = []
     var kill_sent: [bool] = []

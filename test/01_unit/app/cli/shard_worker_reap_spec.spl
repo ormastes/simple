@@ -20,6 +20,7 @@ use app.cli.shard_worker_reap_v1.{shard_worker_kill_stopped_v1, shard_worker_rea
     shard_pool_poll_quantum_v1, shard_pool_headroom_probe_due_v1, shard_child_wait_bounded_v1, shard_child_wait_verdict_v1, shard_exit_code_sign_restored_v1}
 use app.io.process_ops.{process_spawn_async, process_wait, process_kill, process_is_running}
 use std.io_runtime.{time_now_monotonic_ms}
+use std.nogc_sync_mut.io.file_ops.{file_read}
 
 describe "shard worker kill confirmation":
     it "accepts a worker the kill primitive itself reaped (wait says -1, liveness says gone)":
@@ -205,3 +206,40 @@ describe "shard worker reap after a real exit":
         val code = process_wait(pid, 5000)
         expect(code).to_equal(0)
         expect(shard_worker_reaped_stopped_v1(pid, code)).to_equal(true)
+
+describe "native-build pools probe children without blocking and pause once per idle round":
+    # Bug: doc/08_tracking/bug/coordinator_per_child_blocking_probe_16ms_round_2026-12-16.md
+    # A 1 ms process_wait is one Windows timer quantum (~16 ms measured), so
+    # a per-child wait round over N live workers blocked N x 16 ms. Both pools
+    # now probe every child with process_poll_exit_v1 and sleep once per round.
+    it "parse_shard_reap_v1 uses the non-blocking probe and a single per-round pause":
+        val src = file_read("src/app/cli/shard_worker_reap_v1.spl") ?? ""
+        expect(src).to_contain("shard_exit_code_sign_restored_v1(process_poll_exit_v1(pids[k]))")
+        expect(src).to_contain("if pending > 0: thread_sleep(round_poll)")
+        expect(src.contains("process_wait(pids[k], per_child_wait)")).to_equal(false)
+
+    it "the HIR/MIR/file-worker pool probes with process_poll_exit_v1 and pauses for every label":
+        val src = file_read("src/app/cli/native_build_main.spl") ?? ""
+        expect(src).to_contain("native_build_normalize_exit_code(process_poll_exit_v1(pids[idx]))")
+        expect(src.contains("process_wait(pids[idx],")).to_equal(false)
+        # The idle pause used to be gated on label == "hir-shard"; MIR and
+        # file-worker pools relied on the blocking waits as pacing.
+        expect(src.contains("if ready_count == 0:\n                if label == \"hir-shard\":")).to_equal(false)
+
+    it "parse_shard_reap_v1 round over live children returns within the deadline, not N x quantum beyond it":
+        val windows = host_os() == "windows"
+        val cmd = if windows: "C:/WINDOWS/system32/cmd.exe" else: "/bin/sh"
+        val args: [text] = if windows: ["/c", "ping -n 11 127.0.0.1 >nul"] else: ["-c", "sleep 10"]
+        var pids: [i64] = []
+        for _i in 0..8:
+            pids.push(process_spawn_async(cmd, args))
+        val started = time_now_monotonic_ms()
+        val (failed, unconfirmed) = parse_shard_reap_v1(pids, [0, 1, 2, 3, 4, 5, 6, 7], 8, 200, 0)
+        val elapsed = time_now_monotonic_ms() - started
+        for pid in pids:
+            val _k = process_kill(pid)
+            val _w = process_wait(pid, 5000)
+        expect(failed.len() + unconfirmed.len()).to_equal(8)
+        # 200 ms deadline + at most one adaptive pause (25 ms) + reap overhead;
+        # 8 x 16 ms per round on top of that was the old shape.
+        expect(elapsed < 1500).to_equal(true)

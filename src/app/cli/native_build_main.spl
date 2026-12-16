@@ -23,7 +23,7 @@ use app.io.native_build_cache_admission.{native_build_cache_invocation_cwd_v1,
     native_build_cache_admit_at_v1, native_build_cache_admission_apply_v1,
     native_build_cache_admission_restore_v1}
 use app.cli.native_build_env_restore_v1.{native_build_env_saved_v1, native_build_env_restore_v1}
-use app.io.process_ops.{process_run_timeout, process_run_timeout_live, process_spawn_async, process_wait, process_kill, process_bounded_timed_out}
+use app.io.process_ops.{process_run_timeout, process_run_timeout_live, process_spawn_async, process_wait, process_poll_exit_v1, process_kill, process_bounded_timed_out}
 use app.io.process_ops.{PROCESS_PARENT_DEATH_UNSUPPORTED, process_arm_parent_death_kill, process_exists}
 use app.io.cli_ops.{_cli_self_exe_via_pid_query, cli_kernel_executable_path}
 use std.common.fs.host_path.{host_is_windows_host}
@@ -89,7 +89,7 @@ use std.io_runtime.{dir_create_all, dir_remove_all, dir_exists, dir_walk, dir_li
 use app.cli.parse_shard_queue.{parse_shard_release_claims}
 use app.cli.shard_ledger_queue_v1.{shard_ledger_queue_dir_with_fallback_v1}
 use app.cli.shard_worker_reap_v1.{shard_worker_confirm_kill_v1, shard_worker_reaped_stopped_v1, parse_shard_reap_v1, PARSE_SHARD_DEATH_GRACE_MS_V1,
-    shard_pool_poll_quantum_v1, shard_pool_headroom_probe_due_v1, shard_child_wait_bounded_v1}
+    shard_pool_headroom_probe_due_v1, shard_child_wait_bounded_v1}
 use app.cli.shard_pool_live_probe_v1.{shard_pool_live_probe_v1, shard_pool_live_probe_scope_begin_v1,
     shard_pool_live_probe_scope_end_v1}
 use app.cli.native_build_exit_status.{native_build_windows_status_label, native_build_posix_signal, native_build_signal_name, native_build_exit_cause_field_v1, native_build_is_dll_init_failed_v1, native_build_pool_crash_summary_v1}
@@ -2056,12 +2056,10 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                     ready_codes[idx] = -1
                     ready_count = ready_count + 1
                 else:
-                    # One poll quantum per ROUND, split across the live
-                    # workers (shard_worker_reap_v1), so a finished worker's
-                    # slot is refilled within SHARD_POOL_POLL_MS instead of
-                    # SHARD_POOL_POLL_MS x live.
-                    val polled = native_build_normalize_exit_code(process_wait(pids[idx],
-                        shard_pool_poll_quantum_v1(live_workers, SHARD_POOL_POLL_MS)))
+                    # Non-blocking probe per child (a 1 ms process_wait costs a full
+                    # Windows timer quantum, ~16 ms, so N live workers cost N x 16 ms
+                    # per round); the round pauses ONCE below when nothing is ready.
+                    val polled = native_build_normalize_exit_code(process_poll_exit_v1(pids[idx]))
                     # The reaped child's own peak (wait4 ru_maxrss / Windows
                     # PeakWorkingSetSize, and on Windows its PeakPagefileUsage
                     # commit). Read only after a real reap: the Windows
@@ -2093,10 +2091,11 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                 step_i = step_i + 1
             poll_offset = poll_offset + 1
             if ready_count == 0:
-                if label == "hir-shard":
-                    val pause_ms = if hir_idle_rounds >= 30: 25 elif hir_idle_rounds >= 10: 10 elif hir_idle_rounds >= 3: 5 else: 2
-                    sleep_ms(pause_ms)
-                    hir_idle_rounds = hir_idle_rounds + 1
+                # One adaptive pause per idle round for every pool label; the
+                # per-child probes above no longer pace the loop.
+                val pause_ms = if hir_idle_rounds >= 30: 25 elif hir_idle_rounds >= 10: 10 elif hir_idle_rounds >= 3: 5 else: 2
+                sleep_ms(pause_ms)
+                hir_idle_rounds = hir_idle_rounds + 1
                 continue
             hir_idle_rounds = 0
 
