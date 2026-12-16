@@ -2445,6 +2445,157 @@ pub extern "C" fn rt_getpid() -> i64 {
     std::process::id() as i64
 }
 
+/// Parent process id, or 0 when unknown. Rust-lane twin of the C
+/// `rt_getppid` in `src/runtime/platform/runtime_parent_watch.h` (same
+/// semantics: POSIX getppid(); Windows th32ParentProcessID, frozen at creation).
+#[no_mangle]
+pub extern "C" fn rt_getppid() -> i64 {
+    parent_watch::getppid()
+}
+
+/// Start the parent-death watchdog thread (idempotent). Returns 1 started or
+/// already running, 0 not started, -1 parent already gone. Rust-lane twin of
+/// the C `rt_parent_watchdog_start` (runtime_parent_watch.h).
+#[no_mangle]
+pub extern "C" fn rt_parent_watchdog_start(expected_ppid: i64, interval_ms: i64) -> i64 {
+    parent_watch::start(expected_ppid, interval_ms)
+}
+
+mod parent_watch {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static INSTALLED: AtomicBool = AtomicBool::new(false);
+
+    #[cfg(unix)]
+    pub fn getppid() -> i64 {
+        unsafe { libc::getppid() as i64 }
+    }
+
+    #[cfg(unix)]
+    pub fn start(expected_ppid: i64, interval_ms: i64) -> i64 {
+        if expected_ppid <= 1 {
+            return 0;
+        }
+        if getppid() != expected_ppid {
+            return -1;
+        }
+        if INSTALLED.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+            return 1;
+        }
+        let interval = std::time::Duration::from_millis(interval_ms.max(100) as u64);
+        let spawned = std::thread::Builder::new()
+            .name("simple-parent-watch".into())
+            .spawn(move || loop {
+                std::thread::sleep(interval);
+                if getppid() != expected_ppid {
+                    eprintln!("[simple-runtime] parent process exited, exiting");
+                    unsafe { libc::_exit(0) };
+                }
+            });
+        if spawned.is_err() {
+            INSTALLED.store(false, Ordering::SeqCst);
+            return 0;
+        }
+        1
+    }
+
+    #[cfg(windows)]
+    pub fn getppid() -> i64 {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+        };
+        let me = std::process::id();
+        unsafe {
+            let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+                return 0;
+            };
+            let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+            let mut parent = 0i64;
+            if Process32FirstW(snap, &mut entry).is_ok() {
+                loop {
+                    if entry.th32ProcessID == me {
+                        parent = entry.th32ParentProcessID as i64;
+                        break;
+                    }
+                    if Process32NextW(snap, &mut entry).is_err() {
+                        break;
+                    }
+                }
+            }
+            let _ = CloseHandle(snap);
+            parent
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn start(expected_ppid: i64, _interval_ms: i64) -> i64 {
+        use windows::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, HANDLE, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::{
+            GetCurrentProcess, GetProcessTimes, OpenProcess, WaitForSingleObject, INFINITE,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        };
+        if expected_ppid <= 0 {
+            return 0;
+        }
+        if INSTALLED.load(Ordering::SeqCst) {
+            return 1;
+        }
+        unsafe {
+            let parent = match OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, false, expected_ppid as u32) {
+                Ok(h) => h,
+                Err(e) => return if e.code() == ERROR_INVALID_PARAMETER.to_hresult() { -1 } else { 0 },
+            };
+            let ft = |h: HANDLE| -> Option<u64> {
+                let (mut c, mut x, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+                GetProcessTimes(h, &mut c, &mut x, &mut k, &mut u).ok()?;
+                Some(((c.dwHighDateTime as u64) << 32) | c.dwLowDateTime as u64)
+            };
+            // A "parent" younger than us is a reused PID: the real parent is gone.
+            if let (Some(p), Some(me)) = (ft(parent), ft(GetCurrentProcess())) {
+                if p > me {
+                    let _ = CloseHandle(parent);
+                    return -1;
+                }
+            }
+            if WaitForSingleObject(parent, 0) == WAIT_OBJECT_0 {
+                let _ = CloseHandle(parent);
+                return -1;
+            }
+            if INSTALLED.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+                let _ = CloseHandle(parent);
+                return 1;
+            }
+            let raw = parent.0 as usize;
+            let spawned = std::thread::Builder::new()
+                .name("simple-parent-watch".into())
+                .spawn(move || {
+                    let h = HANDLE(raw as *mut core::ffi::c_void);
+                    if WaitForSingleObject(h, INFINITE) == WAIT_OBJECT_0 {
+                        eprintln!("[simple-runtime] parent process exited, exiting");
+                        std::process::exit(0);
+                    }
+                });
+            if spawned.is_err() {
+                let _ = CloseHandle(parent);
+                INSTALLED.store(false, Ordering::SeqCst);
+                return 0;
+            }
+            1
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    pub fn getppid() -> i64 {
+        0
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    pub fn start(_expected_ppid: i64, _interval_ms: i64) -> i64 {
+        0
+    }
+}
+
 /// Rename/move a file or directory
 #[no_mangle]
 pub unsafe extern "C" fn rt_file_rename(from_ptr: *const u8, from_len: u64, to_ptr: *const u8, to_len: u64) -> bool {
