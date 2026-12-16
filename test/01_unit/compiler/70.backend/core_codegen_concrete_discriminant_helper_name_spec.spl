@@ -1,0 +1,70 @@
+# @bug core_codegen_explicit_type_args_on_concrete_sffi_helper_2026-12-12
+"""
+## Purpose and audience
+Reproducer for `core_codegen_explicit_type_args_on_concrete_sffi_helper_2026-12-12`
+(fixes #16252, #16259 `7e678c6d3dc`). For compiler maintainers.
+
+`core_codegen.spl` declared a non-generic private helper
+`_sffi_enum_discriminant(value: MirInstKind)` and called it as
+`_sffi_enum_discriminant<MirInstKind>(...)`. The seed rejected the explicit
+type argument on a non-generic function (E1003) and Stage 2 native-build
+stopped. Six other modules declare a generic helper of the same private name,
+so only dropping the type argument was unsafe. The helper is now
+`_sffi_mir_inst_kind_discriminant`.
+
+## Operator workflow
+bin/simple test test/01_unit/compiler/70.backend/core_codegen_concrete_discriminant_helper_name_spec.spl
+
+## Compatibility and limitations
+A source contract on one file: the defect was the text of `core_codegen.spl`,
+and its fix was a rename. Run from the repository root. The Stage 2
+native-build of this file is the behavioural proof.
+
+## Verification guidance and troubleshooting
+RED names the forbidden text that came back. Restore the concrete name; do not
+add a type argument to a non-generic helper.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_read}
+
+val CORE_CODEGEN = "src/compiler/70.backend/backend/_MirToLlvm/core_codegen.spl"
+val AUTHORITY_AUDIT = "scripts/audit/mir-to-llvm-core-sffi-authority.shs"
+
+fn occurrences(haystack: text, needle: text) -> i64:
+    haystack.split(needle).len() - 1
+
+# @manual_section: primary
+describe "core_codegen MirInstKind discriminant helper":
+    it "declares the concrete helper under its own name":
+        step("Read core_codegen.spl")
+        val src = file_read(CORE_CODEGEN)
+        step("Check the helper declaration")
+        expect(occurrences(src, "\nfn _sffi_mir_inst_kind_discriminant(value: MirInstKind) -> i64:")).to_equal(1)  # oracle: the step above states this value
+
+    it "passes no explicit type argument to a discriminant helper":
+        step("Read core_codegen.spl")
+        val src = file_read(CORE_CODEGEN)
+        step("Check that neither helper name is followed by a type argument list")
+        expect(occurrences(src, "_sffi_enum_discriminant<")).to_equal(0)  # oracle: the step above states this value
+        expect(occurrences(src, "_sffi_mir_inst_kind_discriminant<")).to_equal(0)  # oracle: the step above states this value
+
+    it "does not reuse the private name that other modules declare as generic":
+        step("Read core_codegen.spl")
+        val src = file_read(CORE_CODEGEN)
+        step("Check that no helper named `_sffi_enum_discriminant` is declared or called")
+        expect(occurrences(src, "_sffi_enum_discriminant(")).to_equal(0)  # oracle: the step above states this value
+
+    it "routes the instruction dispatch through the concrete helper":
+        step("Read core_codegen.spl")
+        val src = file_read(CORE_CODEGEN)
+        step("Count the calls: the declaration plus the dispatch sites")
+        expect(occurrences(src, "_sffi_mir_inst_kind_discriminant(") >= 10).to_equal(true)
+        step("Check the dispatch site that failed, the per-instruction discriminant")
+        expect(occurrences(src, "val inst_disc = _sffi_mir_inst_kind_discriminant(inst_kind)")).to_equal(1)  # oracle: the step above states this value
+
+    it "names the concrete helper as the owner in the SFFI authority audit":
+        step("Read the audit script")
+        val audit = file_read(AUTHORITY_AUDIT)
+        step("Check the owner of the enum_discriminant extern")
+        expect(occurrences(audit, "owner=_sffi_mir_inst_kind_discriminant") >= 1).to_equal(true)

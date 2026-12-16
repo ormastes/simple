@@ -2154,6 +2154,7 @@ bool         rt_mem_snapshot_close(int64_t fd);
 int64_t     rt_process_rss_kib(void);
 int64_t     rt_process_hwm_kib(void);
 int64_t     rt_process_last_child_peak_rss_kib(void);
+int64_t     rt_process_last_child_peak_commit_kib(void);
 int64_t     rt_process_last_child_cpu_ms(void);
 int64_t     rt_heap_live_bytes(void);
 int64_t     rt_heap_peak_bytes(void);
