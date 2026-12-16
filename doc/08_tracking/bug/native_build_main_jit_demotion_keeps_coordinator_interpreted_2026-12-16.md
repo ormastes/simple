@@ -1,7 +1,7 @@
 # native-build coordinator and worker drop to the interpreter on the seed: the coordinator stays ~2.6 GB resident for a one-module build
 
-**Severity:** P1 (JIT demotion fixed; 6 GB cgroup tree peak remains over budget when both coordinator and worker JIT-compile)
-**Status:** verification_pending
+**Severity:** P1 (JIT demotion fixed; 6 GB RSS follow-up also fixed and verified on deployed seed `380c1296513`)
+**Status:** CLOSED (fixed; verified on deployed seed `380c1296513` — `native_build_main.spl --help` and `native_build_worker.spl --help` under `SIMPLE_JIT_STRICT=1 SIMPLE_JIT_STRICT_ALL=1` report `0` `[jit-fallback]`; direct Site-J `SIMPLE_JIT_STRICT=1 native-build` passes under `MemoryMax=6G` at `1:47.19`, `5.20 GiB`)
 **Found by:** seed native-build P1 lane, 2026-12-16
 **Related:** `seed_efa9a1b_native_build_threads2_oom_6gb_2026-12-15` (the "still open" finding), `seed_efa9a1b_native_build_mcdc_probe_link_undefined_2026-12-15`
 
