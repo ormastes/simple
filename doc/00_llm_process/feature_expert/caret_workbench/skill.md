@@ -204,8 +204,9 @@ agents. Pinned by `cs_main_spec` (n/p wrap, slot-twice, row order).
 immutable `CsLaunchModalV1` held beside the leader state in `cs_run_live` and
 threaded through `cs_native_keys_modal_via` (`cs_native_keys_via` is the
 modal-less wrapper the older specs call). While a modal is open it captures
-every key (Ctrl+C included) and every mouse event. Esc closes it; Enter starts
-the launch. Confirm runs `launcher_launch_lines_v1`, one `/launch <provider>
+every key (Ctrl+C included) and every mouse event (clicks inside the dialog
+are not routed yet). Esc closes it; Enter starts the launch, and stays open
+when no provider is enabled. Confirm runs `launcher_launch_lines_v1`, one `/launch <provider>
 [--container <img>]` per enabled slot instance, through the same `exec_line`
 as a typed line. The Environment toggle exists only when
 `SIMPLE_CS_CONTAINER_IMAGE` names an image. On the terminal surface the chord
@@ -214,13 +215,16 @@ into the modal.
 
 The picker hosts come from the `/hosts` outcome
 (`cs_launch_modal_hosts_from_reply_v1`): always `local`, plus the workers of a
-`hosts-listed` reply. Every remote entry carries `unsupported_reason`, so it
-cannot be selected for placement until remote placement is wired.
+`hosts-listed` reply (the raw `orchestrator:hosts` outcome). Every remote entry
+carries `unsupported_reason` "remote off", so it cannot be selected until
+remote placement is wired.
 `[+ Add SSH host]` does nothing yet (P1c, `host_setup.spl`).
 
 Trap: `launcher_overlay_rows_v1` counts every non-control code point as a
 cell, so the rest of an ANSI SGR sequence would shift the row. While a modal
 is open, cs paints it over `cs_frame_rows(..., styled_out = false)`. Closing
 the modal brings the styled frame back. Pinned by `cs_launch_modal_spec`
-(unit) and `cs_launch_dialogs_pty_spec` (real pty: open, Esc, Enter logs
-`launch codex as a1`, with a stub `codex` on PATH).
+(unit) and `cs_launch_dialogs_pty_spec` (real pty: open, Esc restores the covered rows, Tab/Right/Enter logs
+`launch codex as a2`, Ctrl+G m then Ctrl+G c from the terminal surface, with a
+stub `codex` on PATH). The seed does not dispatch `simple cs`; run
+`simple run src/app/llm_caret/cs_main.spl` as `bin/cs` does.

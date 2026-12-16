@@ -4,15 +4,18 @@
 Spawns the real `cs` dashboard (`SIMPLE_BINARY run <checkout>/src/app/llm_caret/cs_main.spl`,
 as `bin/cs` does) under a smux pty and drives it with keys:
 
-- Ctrl+G c opens the New CLI sessions dialog; Esc closes it and the plain
-  dashboard frame comes back.
-- Ctrl+G a opens the host picker; with no controller it lists only the local
-  host; Esc closes it.
-- Ctrl+G c then Enter runs `/launch codex`: the dashboard logs the launch.
-  `codex` on PATH is a stub script written by this spec, so no paid CLI runs;
-  the agent is killed with `/kill a1` right after.
+- Ctrl+G c opens the New CLI sessions dialog. Esc closes it and the rows it
+  covered come back unchanged.
+- Ctrl+G a opens the host picker. With no controller (a private orchestrator
+  runtime dir) it lists only the local host. Esc closes it.
+- Ctrl+G c, Tab, Right, Enter fills the dialog (codex x2) and runs
+  `/launch codex` twice: the dashboard logs `launch codex as a2`.
+- With an agent printing red output on screen, Ctrl+G m (terminal surface)
+  then Ctrl+G c opens the dialog with no stray SGR text (`[31m`).
 
-The child is closed before any assertion (capture, cleanup, assert).
+`codex` on PATH is a stub script written by this spec, so no paid CLI runs.
+Both agents are killed with `/kill`. The child is closed before any assertion
+(capture, cleanup, assert).
 """
 # @cover src/app/llm_caret/cs_main.spl
 # @cover src/app/llm_caret/cs_launch_modal.spl
@@ -39,6 +42,13 @@ fn _screen_has(s: TuiSession, needle: text) -> bool:
             return true
     false
 
+# Every row but the header (it carries the clock).
+fn _body(s: TuiSession) -> text:
+    val rows = tui_screen(s)
+    if rows.len() <= 1:
+        return ""
+    rows.slice(1, rows.len()).join("\n")
+
 # reason: deadline is a plain millisecond count
 @allow(primitive_api)
 fn _wait_gone(s: TuiSession, needle: text, deadline_ms: i64) -> bool:
@@ -48,6 +58,20 @@ fn _wait_gone(s: TuiSession, needle: text, deadline_ms: i64) -> bool:
             return true
         sosix_sleep_ms(50)
     not _screen_has(s, needle)
+
+# reason: deadline is a plain millisecond count
+@allow(primitive_api)
+fn _wait_body(s: TuiSession, want: text, deadline_ms: i64) -> bool:
+    val deadline = sosix_time_now_monotonic_ms() + deadline_ms
+    while sosix_time_now_monotonic_ms() < deadline:
+        if _body(s) == want:
+            return true
+        sosix_sleep_ms(50)
+    _body(s) == want
+
+fn _chord(s: TuiSession, key: text):
+    tui_send_key(s, "C-G")
+    tui_send_text(s, key)
 
 fn _pid_from(rows: [text]) -> i64:
     for row in rows:
@@ -67,10 +91,13 @@ describe "cs launch dialogs on a real pty":
             return
         val stub = "/tmp/cs_launch_dialogs_stub_" + sosix_time_now_monotonic_ms().to_text()
         val sess = "l10dlg" + (sosix_time_now_monotonic_ms() % 100000).to_text()
-        val script = ("mkdir -p '" + stub + "' && printf '#!/bin/sh\\necho CS_STUB_CODEX\\nexec sleep 600\\n' > '" +
+        # The stub prints a red line, then idles.
+        val stub_body = "#!/bin/sh\\nprintf \"\\\\033[31mCS_STUB_CODEX\\\\033[0m\\\\n\"\\nexec sleep 600\\n"
+        val script = ("mkdir -p '" + stub + "' && printf '" + stub_body + "' > '" +
             stub + "/codex' && chmod +x '" + stub + "/codex' && cd '" + root + "' && echo CSPID:$$ && sleep 1 && " +
             "PATH='" + stub + "':$PATH exec '" + bin + "' run '" + root + "/src/app/llm_caret/cs_main.spl' " + sess)
-        val spawned = tui_spawn("/bin/sh", ["-c", script], ["SIMPLE_RUST_SEED_WARNING=0", "SIMPLE_ORCHESTRATOR_RUNTIME_DIR=" + stub + "/orch"], 40, 120)
+        val spawned = tui_spawn("/bin/sh", ["-c", script],
+            ["SIMPLE_RUST_SEED_WARNING=0", "SIMPLE_ORCHESTRATOR_RUNTIME_DIR=" + stub + "/orch"], 40, 120)
         if spawned.is_err():
             dir_remove_all(stub)
             pending("BLOCKED: tui_spawn failed: " + spawned.unwrap_err())
@@ -89,33 +116,49 @@ describe "cs launch dialogs on a real pty":
         var pick_remote = false
         var pick_closed = false
         var launched = false
+        var stub_red = false
+        var term_dlg = false
+        var raw_sgr = false
+        var term_closed = false
         if ready:
-            tui_send_key(s, "C-G")
-            tui_send_text(s, "c")
+            sosix_sleep_ms(1000)
+            val before = _body(s)
+            _chord(s, "c")
             dlg_open = tui_wait_for(s, "New CLI sessions", 20000)
             tui_send_key(s, "Esc")
             dlg_closed = _wait_gone(s, "New CLI sessions", 20000)
-            frame_back = _screen_has(s, "/switch <n>")
+            frame_back = _wait_body(s, before, 20000)
 
-            tui_send_key(s, "C-G")
-            tui_send_text(s, "a")
+            _chord(s, "a")
             pick_open = tui_wait_for(s, "Host picker", 30000)
             pick_local = _screen_has(s, "Local ·")
             pick_remote = _screen_has(s, "· managed")
             tui_send_key(s, "Esc")
             pick_closed = _wait_gone(s, "Host picker", 20000)
 
-            tui_send_key(s, "C-G")
-            tui_send_text(s, "c")
-            val dlg2 = tui_wait_for(s, "New CLI sessions", 20000)
-            if dlg2:
+            _chord(s, "c")
+            if tui_wait_for(s, "New CLI sessions", 20000):
+                tui_send_key(s, "Tab")
+                tui_send_key(s, "Right")
+                sosix_sleep_ms(300)
                 tui_send_key(s, "Enter")
-                launched = tui_wait_for(s, "launch codex as a1", 30000)
+                launched = tui_wait_for(s, "launch codex as a2", 30000)
+            stub_red = tui_wait_for(s, "CS_STUB_CODEX", 20000)
+
+            _chord(s, "m")
+            sosix_sleep_ms(500)
+            _chord(s, "c")
+            term_dlg = tui_wait_for(s, "New CLI sessions", 20000)
+            raw_sgr = _screen_has(s, "[31m")
+            tui_send_key(s, "Esc")
+            term_closed = _wait_gone(s, "New CLI sessions", 20000)
+
             tui_send_text(s, "/kill a1\r")
-            sosix_sleep_ms(2000)
+            sosix_sleep_ms(1500)
+            tui_send_text(s, "/kill a2\r")
+            sosix_sleep_ms(1500)
             tui_send_text(s, "/quit\r")
             sosix_sleep_ms(2000)
-
         val last_screen = tui_screen(s).join("\n")
 
         # --- cleanup (unconditional) ---
@@ -128,8 +171,8 @@ describe "cs launch dialogs on a real pty":
         dir_remove_all(stub)
 
         # --- assert ---
-        if not (ready and dlg_open and dlg_closed and frame_back and pick_open and pick_local and pick_closed and launched):
-            print "cs_launch_dialogs stages: ready={ready} dlg_open={dlg_open} dlg_closed={dlg_closed} frame_back={frame_back} pick_open={pick_open} pick_local={pick_local} pick_remote={pick_remote} pick_closed={pick_closed} launched={launched}"
+        if not (ready and dlg_open and dlg_closed and frame_back and pick_open and pick_local and pick_closed and launched and stub_red and term_dlg and term_closed) or pick_remote or raw_sgr:
+            print "cs_launch_dialogs stages: ready={ready} dlg_open={dlg_open} dlg_closed={dlg_closed} frame_back={frame_back} pick_open={pick_open} pick_local={pick_local} pick_remote={pick_remote} pick_closed={pick_closed} launched={launched} stub_red={stub_red} term_dlg={term_dlg} raw_sgr={raw_sgr} term_closed={term_closed}"
             print last_screen
         expect(saw_pid).to_equal(true)
         expect(ready).to_equal(true)
@@ -141,5 +184,9 @@ describe "cs launch dialogs on a real pty":
         expect(pick_remote).to_equal(false)
         expect(pick_closed).to_equal(true)
         expect(launched).to_equal(true)
+        expect(stub_red).to_equal(true)
+        expect(term_dlg).to_equal(true)
+        expect(raw_sgr).to_equal(false)
+        expect(term_closed).to_equal(true)
         expect(closed).to_equal(true)
         expect(cs_gone).to_equal(true)
