@@ -855,7 +855,17 @@ fn cs_frame_rows(d: CsDashboard, cols: i64, rows: i64, clock: text,
     val title = make_style(COLOR_CYAN, COLOR_NONE, true, false, false, false)
     val chosen = make_style(COLOR_BLACK, COLOR_CYAN, true, false, false, false)
     val muted = make_style(COLOR_NONE, COLOR_NONE, false, false, false, true)
-    var body = _dashboard_lines(d)
+    # LOG entries wrap to the column the body is painted into; body_rows is
+    # how many body lines that layout shows, so the newest LOG rows survive.
+    val split = cols >= CS_SPLIT_MIN_COLS and rows > CS_CHROME_ROWS
+    var log_w = cols
+    var body_rows = if rows > 1: rows - 1 else: 0
+    if split and d.pane_mode == "minimized":
+        body_rows = rows - CS_CHROME_ROWS - 1
+    elif split:
+        log_w = _left_width(cols)
+        body_rows = rows - CS_CHROME_ROWS + 1
+    var body = _dashboard_lines(d, log_w, body_rows)
     val input_row = _paint("> " + d.input, cols, plain, false)
     if cols < CS_SPLIT_MIN_COLS or rows <= CS_CHROME_ROWS:
         var single: [text] = []
@@ -936,7 +946,35 @@ fn cs_render(d: CsDashboard, cols: i64, rows: i64, remote_screen: [text] = []) -
     val frame = cs_frame_rows(d, cols, rows, "", false, remote_screen)
     frame.join("\n")
 
-fn _dashboard_lines(d: CsDashboard) -> [text]:
+# One LOG entry as at most `max_rows` rows of at most `width` cells: "  "
+# before the first row, "    " before each continuation. Only the prefix that
+# can be shown is walked (4 bytes per cell bounds any codepoint), so a huge
+# reply costs O(shown) per frame. Too narrow to wrap: one row, clipped later.
+fn _cs_log_entry_rows(entry: text, width: i64, max_rows: i64) -> [text]:
+    if max_rows <= 0:
+        return []
+    if width <= 8:
+        return ["  " + entry]
+    val byte_cap = max_rows * width * 4
+    val shown = if entry.byte_len() > byte_cap: entry.slice(0, byte_cap) else: entry
+    var rows: [text] = []
+    var cur = ""
+    var n = 0
+    for cp in text_codepoints(shown):
+        val w = if cp < 32: 0 else: codepoint_cells(cp)
+        val limit = if rows.len() == 0: width - 2 else: width - 4
+        if w > 0 and n > 0 and n + w > limit:
+            rows.push((if rows.len() == 0: "  " else: "    ") + cur)
+            if rows.len() >= max_rows:
+                return rows
+            cur = ""
+            n = 0
+        cur = cur + char_from_codepoint(cp)
+        n = n + w
+    rows.push((if rows.len() == 0: "  " else: "    ") + cur)
+    rows
+
+fn _dashboard_lines(d: CsDashboard, log_w: i64, max_rows: i64) -> [text]:
     var body: [text] = []
     body.push(_header(d, ""))
     body.push("AGENTS (" + d.agents.len().to_text() + ")")
@@ -952,10 +990,21 @@ fn _dashboard_lines(d: CsDashboard) -> [text]:
         var start = d.log.len() - CS_LOG_SHOWN
         if start < 0:
             start = 0
-        var k = start
-        while k < d.log.len():
-            body.push("  " + d.log[k])
-            k = k + 1
+        # Newest entry first, stopping once the shown body is full; an older
+        # entry that only partly fits shows its first rows.
+        var room = max_rows - body.len()
+        var blocks: [[text]] = []
+        var k = d.log.len() - 1
+        while k >= start and room > 0:
+            val rows = _cs_log_entry_rows(d.log[k], log_w, room)
+            blocks.push(rows)
+            room = room - rows.len()
+            k = k - 1
+        var b = blocks.len() - 1
+        while b >= 0:
+            for row in blocks[b]:
+                body.push(row)
+            b = b - 1
     body
 
 # ---------------------------------------------------------------------------
