@@ -3,34 +3,49 @@
 # access forms, and a bare invalid index must terminate with a bounds error.
 set -eu
 
-ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
-cd "$ROOT_DIR"
+oops() { echo "ERROR — nothing was checked: $*" >&2; echo "ERROR — nothing was checked: $*"; exit 2; }
+fail() { echo "FAIL — $*" >&2; echo "FAIL — $*"; exit 1; }
+
+ROOT_DIR="${ROOT_DIR:-$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)}"
+cd "$ROOT_DIR" || oops "cannot enter root directory $ROOT_DIR"
 SIMPLE_BINARY="${SIMPLE_BINARY:-bin/simple}"
-FIXTURE="test/fixtures/jit_array_oob_nil_sentinel/main.spl"
-test -x "$SIMPLE_BINARY"
-test -f "$FIXTURE"
+FIXTURE="${FIXTURE:-test/fixtures/jit_array_oob_nil_sentinel/main.spl}"
+
+command -v timeout >/dev/null 2>&1 || oops "required tool 'timeout' not found"
+[ -x "$SIMPLE_BINARY" ] || command -v "$SIMPLE_BINARY" >/dev/null 2>&1 || oops "SIMPLE_BINARY not executable: $SIMPLE_BINARY"
+[ -r "$FIXTURE" ] || oops "fixture not readable: $FIXTURE"
 
 if [ -n "${WORK_DIR:-}" ]; then mkdir -p "$WORK_DIR"; fi
-scratch=$(mktemp -d "${WORK_DIR:-${TMPDIR:-/tmp}}/jit-array-oob.XXXXXX")
+scratch=$(mktemp -d "${WORK_DIR:-${TMPDIR:-/tmp}}/jit-array-oob.XXXXXX") || oops "mktemp failed"
 trap 'rm -rf "$scratch"' EXIT
+
+checked=0
 for mode in interpret jit; do
     log="$scratch/$mode.log"
     rc=0
     timeout 30 env SIMPLE_EXECUTION_MODE="$mode" SIMPLE_JIT_STRICT=1 \
         "$SIMPLE_BINARY" run "$FIXTURE" >"$log" 2>&1 || rc=$?
+    if [ "$rc" -eq 124 ] || [ "$rc" -eq 126 ] || [ "$rc" -eq 127 ]; then
+        tail -10 "$log" >&2 || :
+        oops "$mode execution failed or timed out before bounds check (exit $rc)"
+    fi
+    if [ ! -s "$log" ]; then
+        fail "$mode produced empty output (exit $rc)"
+    fi
     if [ "$rc" -ne 1 ] ||
         ! grep -Fq 'array index out of bounds: index is 9 but length is 3' "$log" ||
         grep -q '^val=' "$log"; then
-        echo "FAIL $mode expected bounds error after the controls (exit $rc)" >&2
-        tail -10 "$log" >&2
-        exit 1
+        tail -10 "$log" >&2 || :
+        fail "$mode expected bounds error after controls (exit $rc)"
     fi
     for row in 'miss=nil' 'inbounds_get=3' 'inbounds_idx=3'; do
         if ! grep -Fxq "$row" "$log"; then
-            echo "FAIL $mode missing $row" >&2
-            tail -10 "$log" >&2
-            exit 1
+            tail -10 "$log" >&2 || :
+            fail "$mode missing expected output row '$row'"
         fi
     done
-    echo "PASS $mode array miss, integer 3 and bounds trap"
+    checked=$((checked + 1))
 done
+
+[ "$checked" -gt 0 ] || oops "no execution mode was exercised"
+echo "PASS — $checked engine mode(s) checked: array miss prints nil, in-bounds returns 3, OOB traps"
