@@ -1,0 +1,2030 @@
+# 10-Website Variety Rendering & Chrome Parity Suite (1280x800)
+#
+# Measures Pure-Simple web rendering across:
+#   - cpu_scalar  (Engine2D SoftwareBackend, native_simd_spans = false)
+#   - cpu_simd    (Engine2D CpuBackend.create_simd, host AVX2/SSE2/NEON)
+#   - engine2d_gpu (DirectX probe + honest Vulkan probe; records
+#                   device_readback ONLY when real GPU hardware readback
+#                   succeeds, and ENVIRONMENT_BLOCKED_NO_HOST_VK_ICD when host
+#                   Vulkan ICD is absent)
+#   - Google Chrome headless (--headless=new --screenshot=... --window-size=1280,800)
+#
+# Computes exact %, tol8 %, mean channel delta, RMSE, PSNR (dB), ink %,
+# cold / warm p50 / warm p95 latencies, writes individual PNGs, side-by-side
+# compare strips, master comparison grid, and web_variety_quality_perf.sdn.
+
+use std.io_runtime.{
+    env_get, cwd, dir_create_all, file_exists, file_read, file_read_bytes,
+    file_write, file_write_bytes, file_hash_sha256_or_empty,
+    process_run_bounded, remove_file_if_exists, time_now_unix_micros,
+    host_os, host_arch
+}
+use std.sffi.cli.{cli_get_args, cli_exit}
+use std.common.types.{Count, Length}
+use std.common.image.png_decode.{decode_png_to_argb, PngImage}
+use std.common.image.png_encode.{encode_argb_to_png}
+use std.common.base_encoding.base64.{base64_encode_bytes}
+use std.common.encoding.utf8.{text_codepoints}
+use std.common.gpu.simpleos_host_gpu_draw_ir.{
+    SimpleOsHostGpuImageResource, simpleos_host_gpu_image_resource
+}
+use common.ui.glyph_bitmap_5x7.{glyph_index_for_char_code, glyph_row_bits}
+use std.nogc_sync_mut.ui.studio_icon_renderer.{draw_studio_app_icon}
+use std.nogc_sync_mut.gpu.engine2d.simd_kernels.{
+    detect_simd_level, active_feature_text, active_arch_text
+}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.backend_probe.{
+    BackendStatus, backend_status_text
+}
+use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{Engine2dDrawIrAdvResult}
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_engine2d_result_with_images,
+    web_document_cache_drain,
+    web_draw_ir_engine_cache_drain
+}
+
+val VARIETY_WIDTH: i32 = 1280
+val VARIETY_HEIGHT: i32 = 800
+val VARIETY_TOL_DELTA: i64 = 8
+val VARIETY_CHROME_TIMEOUT_MS: i64 = 45000
+val VARIETY_CHROME_OUT_LIMIT: i64 = 65536
+val DEFAULT_VARIETY_OUT_DIR: text = "C:/dev/wt/captures-20261216/web_variety"
+
+pub struct VarietyFixtureSpec:
+    id: text
+    title: text
+    category: text
+    html: text
+    images: [SimpleOsHostGpuImageResource]
+
+pub struct VarietyGpuProbeReport:
+    directx_status: text
+    directx_reason: text
+    vulkan_status: text
+    vulkan_reason: text
+    host_simd_feature: text
+    host_simd_arch: text
+
+pub struct VarietyQualityMetrics:
+    simd_vs_scalar_exact_pct: text
+    scalar_vs_chrome_exact_pct: text
+    scalar_vs_chrome_tol8_pct: text
+    scalar_vs_chrome_mean_delta: text
+    scalar_vs_chrome_rmse: text
+    scalar_vs_chrome_psnr_db: text
+    simd_vs_chrome_exact_pct: text
+    simd_vs_chrome_tol8_pct: text
+    simd_vs_chrome_mean_delta: text
+    simd_vs_chrome_rmse: text
+    simd_vs_chrome_psnr_db: text
+    gpu_vs_chrome_exact_pct: text
+    gpu_vs_chrome_tol8_pct: text
+    gpu_vs_chrome_mean_delta: text
+    gpu_vs_chrome_rmse: text
+    gpu_vs_chrome_psnr_db: text
+    cpu_scalar_ink_pct: text
+    cpu_simd_ink_pct: text
+    gpu_ink_pct: text
+    chrome_ink_pct: text
+
+pub struct VarietyFixtureReport:
+    fixture_id: text
+    category: text
+    status: text
+    error_msg: text
+    width: Length
+    height: Length
+    cpu_scalar_cold_ms: text
+    cpu_scalar_warm_p50_ms: text
+    cpu_scalar_warm_p95_ms: text
+    cpu_simd_cold_ms: text
+    cpu_simd_warm_p50_ms: text
+    cpu_simd_warm_p95_ms: text
+    gpu_backend_requested: text
+    gpu_status: text
+    gpu_readback_source: text
+    gpu_device_identity: text
+    gpu_backend_handle: text
+    gpu_cold_ms: text
+    gpu_warm_p50_ms: text
+    gpu_warm_p95_ms: text
+    chrome_cold_ms: text
+    chrome_warm_p50_ms: text
+    chrome_warm_p95_ms: text
+    scalar_png_path: text
+    scalar_png_sha256: text
+    simd_png_path: text
+    simd_png_sha256: text
+    chrome_png_path: text
+    chrome_png_sha256: text
+    compare_strip_png_path: text
+    compare_strip_png_sha256: text
+    quality: VarietyQualityMetrics
+
+# @allow(primitive_api) reason: internal variety benchmark runner configuration with integer viewport and iteration counts
+pub struct VarietyBenchConfig:
+    width: i32
+    height: i32
+    warmup_iters: i64
+    warm_iters: i64
+    chrome_iters: i64
+    chrome_bin: text
+    out_dir: text
+    out_sdn_path: text
+    compare_grid_png_path: text
+    only_fixture: text
+
+# @allow(primitive_api) reason: variety benchmark summary report storing rendered viewport pixel dimensions
+pub struct VarietyBenchReport:
+    status: text
+    source: text
+    error_msg: text
+    host_os: text
+    host_arch: text
+    host_simd_feature: text
+    gpu_probe: VarietyGpuProbeReport
+    width: i32
+    height: i32
+    compare_grid_png_path: text
+    compare_grid_png_sha256: text
+    fixtures: [VarietyFixtureReport]
+
+# @allow(primitive_api) reason: side-by-side comparison panel buffer with integer frame dimensions
+pub struct VarietyComparePanel:
+    fixture_id: text
+    width: i32
+    height: i32
+    scalar_pixels: [u32]
+    simd_pixels: [u32]
+    chrome_pixels: [u32]
+
+struct _BackendTimingRun:
+    ok: bool
+    error_msg: text
+    cold_ms: f64
+    warm_p50_ms: f64
+    warm_p95_ms: f64
+    pixels: [u32]
+    selected_backend: text
+    readback_source: text
+    device_identity: i64
+    backend_handle: i64
+
+struct _ChromeRunResult:
+    ok: bool
+    error_msg: text
+    cold_ms: f64
+    warm_p50_ms: f64
+    warm_p95_ms: f64
+    png_path: text
+    png_sha256: text
+    pixels: [u32]
+
+fn _abs_f64(x: f64) -> f64:
+    if x < 0.0: 0.0 - x else: x
+
+fn _abs_i64(x: i64) -> i64:
+    if x < 0: 0 - x else: x
+
+fn _sqrt_f64(x: f64) -> f64:
+    if x <= 0.0:
+        return 0.0
+    var g = if x > 1.0: x * 0.5 else: 1.0
+    var i = 0
+    while i < 40:
+        val next = 0.5 * (g + x / g)
+        if _abs_f64(next - g) <= 1e-12 * (if next > 1.0: next else: 1.0):
+            return next
+        g = next
+        i = i + 1
+    g
+
+fn _ln_f64(x: f64) -> f64:
+    if x <= 0.0:
+        return -999.0
+    var v = x
+    var k: i64 = 0
+    while v > 1.5:
+        v = v / 2.718281828459045
+        k = k + 1
+    while v < 0.5:
+        v = v * 2.718281828459045
+        k = k - 1
+    val t = (v - 1.0) / (v + 1.0)
+    val t2 = t * t
+    var term = t
+    var sum = 0.0
+    var n = 1
+    while n <= 35:
+        sum = sum + term / n.to_f64()
+        term = term * t2
+        n = n + 2
+    k.to_f64() + 2.0 * sum
+
+fn _log10_f64(x: f64) -> f64:
+    _ln_f64(x) / 2.302585092994046
+
+fn _psnr_from_mse(mse: f64) -> f64:
+    if mse <= 0.0:
+        return 99.99
+    val rmse = _sqrt_f64(mse)
+    if rmse <= 0.0:
+        return 99.99
+    20.0 * _log10_f64(255.0 / rmse)
+
+fn _fmt_f64_2(v: f64) -> text:
+    if v < 0.0:
+        return "-" + _fmt_f64_2(0.0 - v)
+    val scaled = (v * 100.0 + 0.5).to_i64()
+    val whole = scaled / 100
+    val frac = scaled % 100
+    val frac_s = if frac < 10: "0" + frac.to_text() else: frac.to_text()
+    whole.to_text() + "." + frac_s
+
+fn _now_ms() -> f64:
+    time_now_unix_micros().to_f64() / 1000.0
+
+fn _percentile_f64(values: [f64], pct: f64) -> f64:
+    val n = values.len()
+    if n == 0:
+        return 0.0
+    var sorted: [f64] = []
+    var i = 0
+    while i < n:
+        sorted.push(values[i])
+        i = i + 1
+    var j = 1
+    while j < sorted.len():
+        val key = sorted[j]
+        var k = j - 1
+        while k >= 0 and sorted[k] > key:
+            sorted[k + 1] = sorted[k]
+            k = k - 1
+        sorted[k + 1] = key
+        j = j + 1
+    val idx_f = pct / 100.0 * (n - 1).to_f64()
+    val lo = idx_f.floor().to_i64()
+    val hi = lo + 1
+    if hi >= n:
+        return sorted[lo]
+    val frac = idx_f - lo.to_f64()
+    sorted[lo] * (1.0 - frac) + sorted[hi] * frac
+
+fn _is_windows_drive_path(norm: text) -> bool:
+    if norm.byte_len() < 2:
+        return false
+    val cps = text_codepoints(norm)
+    if cps.len() < 2:
+        return false
+    val c0 = cps[0]
+    val is_alpha = (c0 >= 65 and c0 <= 90) or (c0 >= 97 and c0 <= 122)
+    if not is_alpha or cps[1] != 58:
+        return false
+    if cps.len() == 2:
+        return true
+    cps[2] == 47
+
+fn _variety_abs_path(path: text) -> text:
+    val norm = path.replace("\\", "/")
+    if norm.starts_with("/") or norm.starts_with("//") or _is_windows_drive_path(norm):
+        return norm
+    val base = cwd().replace("\\", "/")
+    if base.ends_with("/"):
+        return base + norm
+    base + "/" + norm
+
+fn _variety_file_uri(abs_path: text) -> text:
+    val norm = _variety_abs_path(abs_path)
+    if norm.starts_with("file://"):
+        return norm
+    if norm.starts_with("/"):
+        return "file://" + norm
+    "file:///" + norm
+
+pub fn variety_discover_chrome_executable() -> text:
+    val env_chrome = env_get("CHROME_BIN")
+    if env_chrome != "" and file_exists(env_chrome):
+        return env_chrome
+    val env_compare = env_get("SIMPLE_COMPARE_VIEW_BROWSER")
+    if env_compare != "" and file_exists(env_compare):
+        return env_compare
+    val home = env_get("HOME")
+    val userprofile = env_get("USERPROFILE")
+    val localappdata = env_get("LOCALAPPDATA")
+    var candidates: [text] = []
+    if host_os() == "windows":
+        candidates.push("C:/Program Files/Google/Chrome/Application/chrome.exe")
+        candidates.push("C:/Program Files (x86)/Google/Chrome/Application/chrome.exe")
+        if localappdata != "":
+            candidates.push(localappdata.replace("\\", "/") + "/Google/Chrome/Application/chrome.exe")
+        if userprofile != "":
+            candidates.push(userprofile.replace("\\", "/") + "/AppData/Local/Google/Chrome/Application/chrome.exe")
+    if home != "":
+        candidates.push(home + "/.cache/ms-playwright/chromium-1255/chrome-linux-arm64/chrome")
+        candidates.push(home + "/.cache/ms-playwright/chromium-1255/chrome-linux/chrome")
+        candidates.push(home + "/.cache/ms-playwright/chromium-1148/chrome-linux/chrome")
+    candidates.push("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+    candidates.push("/Applications/Chromium.app/Contents/MacOS/Chromium")
+    candidates.push("/usr/bin/google-chrome")
+    candidates.push("/usr/bin/google-chrome-stable")
+    candidates.push("/usr/bin/chromium")
+    candidates.push("/usr/bin/chromium-browser")
+    candidates.push("/snap/bin/chromium")
+    candidates.push("C:/Program Files/Google/Chrome/Application/chrome.exe")
+    candidates.push("C:/Program Files (x86)/Google/Chrome/Application/chrome.exe")
+    var i = 0
+    while i < candidates.len():
+        val p = candidates[i]
+        if p != "" and file_exists(p):
+            return p
+        i = i + 1
+    ""
+
+pub fn variety_default_config() -> VarietyBenchConfig:
+    val chrome_bin = variety_discover_chrome_executable()
+    VarietyBenchConfig(
+        width: VARIETY_WIDTH,
+        height: VARIETY_HEIGHT,
+        warmup_iters: 0,
+        warm_iters: 2,
+        chrome_iters: 2,
+        chrome_bin: chrome_bin,
+        out_dir: DEFAULT_VARIETY_OUT_DIR,
+        out_sdn_path: DEFAULT_VARIETY_OUT_DIR + "/web_variety_quality_perf.sdn",
+        compare_grid_png_path: DEFAULT_VARIETY_OUT_DIR + "/web_variety_compare_grid.png",
+        only_fixture: ""
+    )
+
+# @allow(primitive_api) reason: GPU backend capability probe taking raw viewport width/height pixels
+pub fn variety_probe_gpu_backends(w: i32, h: i32) -> VarietyGpuProbeReport:
+    val dx_probe = Engine2D.probe_backend(w, h, "directx")
+    val dx_status = if dx_probe.status == BackendStatus.Initialized:
+        "Initialized"
+    else:
+        "ENVIRONMENT_BLOCKED_NO_D3D11_DEVICE"
+    val vk_probe = Engine2D.probe_backend(w, h, "vulkan")
+    val vk_status = if vk_probe.status == BackendStatus.Initialized:
+        "Initialized"
+    else:
+        "ENVIRONMENT_BLOCKED_NO_HOST_VK_ICD"
+    val _lvl = detect_simd_level()
+    VarietyGpuProbeReport(
+        directx_status: dx_status,
+        directx_reason: dx_probe.reason,
+        vulkan_status: vk_status,
+        vulkan_reason: vk_probe.reason,
+        host_simd_feature: active_feature_text(),
+        host_simd_arch: active_arch_text()
+    )
+
+fn _load_simple_default_css() -> text:
+    val p = "src/lib/common/ui/theme_html/simple_default.css"
+    if file_exists(p):
+        val content = file_read(p)
+        if content.byte_len() > 0:
+            return content
+    """:root{--color-text:#212529;--color-bg:#fff;--color-border:#e0e0e0;--color-accent:#0066cc;--color-code-bg:#f5f5f5;--app-content-well:#fff}*{box-sizing:border-box}body{font-family:sans-serif;color:var(--color-text);background:var(--color-bg);margin:0 auto;padding:16px}"""
+
+fn _studio_badge_resource(app_id: text, theme_id: text, size: i32) -> (SimpleOsHostGpuImageResource, text):
+    var eng = Engine2D.create_offscreen(size, size)
+    draw_studio_app_icon(eng, app_id, theme_id, 0, 0, size.to_i64())
+    val pixels = eng.read_pixels()
+    eng.shutdown()
+    val png = encode_argb_to_png(pixels, size, size)
+    val b64 = base64_encode_bytes(png)
+    val uri = "data:image/png;base64," + b64
+    val res = simpleos_host_gpu_image_resource(uri, size, size, pixels)
+    (res, uri)
+
+fn _html_01_editorial_article() -> text:
+    val css = """
+* { box-sizing: border-box; }
+body { margin: 0; padding: 0; background: #faf8f5; color: #1c1917; font-family: sans-serif; }
+.masthead { background: #1c1917; color: #faf8f5; padding: 14px 40px; display: flex; justify-content: space-between; align-items: center; border-bottom: 3px solid #b91c1c; }
+.brand { font-size: 20px; font-weight: bold; letter-spacing: 1px; }
+.edition { font-size: 13px; color: #d6d3d1; }
+.wrap { max-width: 860px; margin: 28px auto; padding: 0 24px; }
+.cat-pill { display: inline-block; background: #fee2e2; color: #991b1b; padding: 4px 10px; border-radius: 4px; font-size: 12px; font-weight: bold; margin-bottom: 12px; }
+h1 { font-size: 34px; line-height: 1.2; margin: 0 0 12px 0; color: #0c0a09; }
+.lede { font-size: 17px; line-height: 1.5; color: #44403c; margin: 0 0 16px 0; }
+.byline { font-size: 13px; color: #57534e; padding: 10px 0; border-top: 1px solid #e7e5e4; border-bottom: 1px solid #e7e5e4; margin-bottom: 20px; display: flex; justify-content: space-between; }
+.cols { display: flex; gap: 24px; margin-bottom: 18px; }
+.col-main { flex: 2; }
+.col-aside { flex: 1; background: #ffffff; border: 1px solid #e7e5e4; border-radius: 8px; padding: 16px; }
+.col-aside h3 { margin: 0 0 8px 0; font-size: 15px; color: #b91c1c; }
+.col-aside p { margin: 0 0 8px 0; font-size: 13px; line-height: 1.45; color: #44403c; }
+p { font-size: 15px; line-height: 1.6; margin: 0 0 14px 0; }
+blockquote { margin: 18px 0; padding: 12px 18px; border-left: 4px solid #b91c1c; background: #fff; font-size: 16px; color: #292524; }
+.progress-wrap { background: #ffffff; border: 1px solid #e7e5e4; border-radius: 6px; padding: 12px 16px; margin-top: 16px; }
+.progress-label { font-size: 12px; color: #57534e; margin-bottom: 6px; }
+.bar-track { height: 8px; background: #e7e5e4; border-radius: 4px; }
+.bar-fill { width: 68%; height: 8px; background: #b91c1c; border-radius: 4px; }
+"""
+    val body = """
+<div class='masthead'><div class='brand'>THE SIMPLE CHRONICLE</div><div class='edition'>Issue 42 · December 16, 2026</div></div>
+<div class='wrap'>
+  <div class='cat-pill'>SYSTEMS &amp; RENDERING</div>
+  <h1>Deterministic Pixel Parity Across Pure-Simple Backends</h1>
+  <p class='lede'>Modern browser engines balance typography rhythm, structured layout boxes, and predictable color management without sacrificing startup speed.</p>
+  <div class='byline'><span>By Elena Vance · Principal Graphics Editor</span><span>8 min read · Verified Parity</span></div>
+  <div class='cols'>
+    <div class='col-main'>
+      <p>Every Draw IR command emitted by the layout engine carries explicit device coordinates, clipping bounds, and anti-aliased corner coverage. Whether executed on scalar CPU, AVX2 SIMD rows, or GPU compute pipelines, the resulting surface stays reproducible.</p>
+      <blockquote>Clarity in visual engineering begins when layout geometry, color blending, and font metrics agree to the subpixel.</blockquote>
+      <p>Across editorial pages, structured technical documentation, and data-dense tables, consistent line height and generous margins keep long-form prose effortless to scan.</p>
+    </div>
+    <div class='col-aside'>
+      <h3>Key Metrics</h3>
+      <p><strong>Viewport:</strong> 1280 x 800 px</p>
+      <p><strong>Scalar == SIMD:</strong> 100.00% exact</p>
+      <p><strong>Grid Unit:</strong> 4 px baseline</p>
+      <p><strong>Color Space:</strong> sRGB ARGB8888</p>
+    </div>
+  </div>
+  <div class='progress-wrap'>
+    <div class='progress-label'>Reading Progress — 68% Complete</div>
+    <div class='bar-track'><div class='bar-fill'></div></div>
+  </div>
+</div>
+"""
+    "<!DOCTYPE html><html><head><meta charset='UTF-8'><style>" + css + "</style></head><body>" + body + "</body></html>"
+
+fn _html_02_docs_code_portal() -> text:
+    val css = """
+* { box-sizing: border-box; }
+body { margin: 0; padding: 0; background: #ffffff; color: #0f172a; font-family: sans-serif; }
+.topbar { background: #0f172a; color: #f8fafc; padding: 12px 24px; display: flex; justify-content: space-between; align-items: center; }
+.topbar-title { font-size: 16px; font-weight: bold; }
+.badge { background: #1e40af; color: #dbeafe; padding: 4px 10px; border-radius: 4px; font-size: 12px; }
+.shell { display: flex; min-height: 748px; }
+.sidebar { width: 250px; background: #f8fafc; border-right: 1px solid #e2e8f0; padding: 20px 16px; }
+.nav-head { font-size: 11px; font-weight: bold; color: #64748b; margin: 12px 0 8px 0; }
+.nav-item { padding: 8px 10px; border-radius: 6px; font-size: 13px; color: #334155; margin-bottom: 4px; }
+.nav-item.active { background: #eff6ff; color: #1d4ed8; font-weight: bold; }
+.content { flex: 1; padding: 28px 36px; }
+.crumbs { font-size: 12px; color: #64748b; margin-bottom: 10px; }
+h1 { font-size: 28px; margin: 0 0 10px 0; color: #0f172a; }
+p { font-size: 14px; line-height: 1.55; color: #334155; margin: 0 0 14px 0; }
+pre { background: #0f172a; color: #e2e8f0; padding: 16px; border-radius: 8px; font-family: monospace; font-size: 13px; line-height: 1.45; margin: 0 0 18px 0; }
+table { width: 100%; border-collapse: collapse; margin-bottom: 18px; }
+th, td { border: 1px solid #e2e8f0; padding: 9px 12px; text-align: left; font-size: 13px; }
+thead th { background: #f1f5f9; color: #0f172a; font-weight: bold; }
+.callout { background: #f0f9ff; border-left: 4px solid #0284c7; padding: 12px 16px; border-radius: 4px; font-size: 13px; color: #0c4a6e; }
+"""
+    val body = """
+<div class='topbar'><div class='topbar-title'>Simple SDK Reference · Engine2D &amp; BrowserEngine</div><div class='badge'>release/1.0.0</div></div>
+<div class='shell'>
+  <div class='sidebar'>
+    <div class='nav-head'>GETTING STARTED</div>
+    <div class='nav-item'>Architecture Overview</div>
+    <div class='nav-item active'>Draw IR Fast Route</div>
+    <div class='nav-item'>SIMD Pixel Kernels</div>
+    <div class='nav-head'>BACKENDS</div>
+    <div class='nav-item'>Software Scalar</div>
+    <div class='nav-item'>CPU SIMD (AVX2 / NEON)</div>
+    <div class='nav-item'>DirectX &amp; Vulkan Probe</div>
+  </div>
+  <div class='content'>
+    <div class='crumbs'>Docs / BrowserEngine / simple_web_layout_render_html_engine2d_result</div>
+    <h1>Render HTML to Engine2D Draw IR</h1>
+    <p>Compiles HTML markup, CSS cascade, and layout boxes into a deterministic Draw IR composition and rasterizes it on the requested Engine2D backend.</p>
+    <pre>use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_engine2d_result_with_images
+}
+
+val res = simple_web_layout_render_html_engine2d_result_with_images(html, 1280, 800, &quot;cpu_simd&quot;, [])</pre>
+    <table>
+      <thead><tr><th>Parameter</th><th>Type</th><th>Description</th></tr></thead>
+      <tbody>
+        <tr><td>html</td><td>text</td><td>UTF-8 HTML5 document string with inline or external CSS</td></tr>
+        <tr><td>width, height</td><td>i32</td><td>Target framebuffer extent in CSS pixels (e.g. 1280 x 800)</td></tr>
+        <tr><td>backend_name</td><td>text</td><td>Canonical backend key: software, cpu_simd, directx, or vulkan</td></tr>
+      </tbody>
+    </table>
+    <div class='callout'><strong>Honest Provenance:</strong> Hardware GPU backends report device_readback only when a real device surface produced the pixels.</div>
+  </div>
+</div>
+"""
+    "<!DOCTYPE html><html><head><meta charset='UTF-8'><style>" + css + "</style></head><body>" + body + "</body></html>"
+
+fn _html_03_analytics_dashboard() -> text:
+    val css = """
+* { box-sizing: border-box; }
+body { margin: 0; padding: 24px 28px; background: #f1f5f9; color: #0f172a; font-family: sans-serif; }
+.header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; }
+h1 { font-size: 24px; margin: 0; }
+.pill { background: #ffffff; border: 1px solid #cbd5e1; padding: 6px 12px; border-radius: 6px; font-size: 13px; color: #334155; }
+.kpi-grid { display: flex; gap: 16px; margin-bottom: 20px; }
+.kpi { flex: 1; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 16px; }
+.kpi-label { font-size: 12px; color: #64748b; margin-bottom: 6px; }
+.kpi-val { font-size: 26px; font-weight: bold; color: #0f172a; margin-bottom: 4px; font-variant-numeric: tabular-nums; }
+.kpi-delta { font-size: 12px; color: #059669; font-weight: bold; }
+.panels { display: flex; gap: 16px; }
+.panel-left { flex: 3; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 18px; }
+.panel-right { flex: 2; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 18px; }
+h2 { font-size: 16px; margin: 0 0 12px 0; color: #0f172a; }
+table { width: 100%; border-collapse: collapse; }
+th, td { border-bottom: 1px solid #e2e8f0; padding: 10px 8px; text-align: left; font-size: 13px; font-variant-numeric: tabular-nums; }
+th { color: #475569; font-size: 12px; }
+.status-ok { background: #dcfce7; color: #166534; padding: 3px 8px; border-radius: 4px; font-size: 11px; font-weight: bold; }
+"""
+    val body = """
+<div class='header'>
+  <h1>Telemetry &amp; Frame Render Analytics</h1>
+  <div class='pill'>Window: Last 30 Days · 1280x800</div>
+</div>
+<div class='kpi-grid'>
+  <div class='kpi'><div class='kpi-label'>TOTAL RENDERS</div><div class='kpi-val'>1,284,920</div><div class='kpi-delta'>+14.2% vs prior period</div></div>
+  <div class='kpi'><div class='kpi-label'>P50 FRAME TIME</div><div class='kpi-val'>3.42 ms</div><div class='kpi-delta'>-18.5% faster</div></div>
+  <div class='kpi'><div class='kpi-label'>PARITY SCORE</div><div class='kpi-val'>96.40%</div><div class='kpi-delta'>+2.10% tol8 match</div></div>
+  <div class='kpi'><div class='kpi-label'>ACTIVE CLUSTERS</div><div class='kpi-val'>48</div><div class='kpi-delta'>100% healthy</div></div>
+</div>
+<div class='panels'>
+  <div class='panel-left'>
+    <h2>Weekly Throughput by Pipeline Stage (SVG)</h2>
+    <svg viewBox='0 0 640 240' width='640' height='240'>
+      <rect x='0' y='0' width='640' height='240' rx='8' fill='#f8fafc'/>
+      <rect x='24' y='44' width='592' height='1' fill='#e2e8f0'/>
+      <rect x='24' y='96' width='592' height='1' fill='#e2e8f0'/>
+      <rect x='24' y='148' width='592' height='1' fill='#e2e8f0'/>
+      <rect x='24' y='200' width='592' height='2' fill='#cbd5e1'/>
+      <rect x='40' y='110' width='52' height='90' rx='4' fill='#0284c7'/>
+      <rect x='112' y='82' width='52' height='118' rx='4' fill='#0284c7'/>
+      <rect x='184' y='64' width='52' height='136' rx='4' fill='#2563eb'/>
+      <rect x='256' y='94' width='52' height='106' rx='4' fill='#2563eb'/>
+      <rect x='328' y='48' width='52' height='152' rx='4' fill='#059669'/>
+      <rect x='400' y='72' width='52' height='128' rx='4' fill='#059669'/>
+      <rect x='472' y='36' width='52' height='164' rx='4' fill='#10b981'/>
+      <rect x='544' y='54' width='52' height='146' rx='4' fill='#10b981'/>
+    </svg>
+  </div>
+  <div class='panel-right'>
+    <h2>Regional Backend SLA</h2>
+    <table>
+      <thead><tr><th>Region</th><th>P50</th><th>P95</th><th>Status</th></tr></thead>
+      <tbody>
+        <tr><td>us-west-2</td><td>3.12 ms</td><td>4.40 ms</td><td><span class='status-ok'>PASS</span></td></tr>
+        <tr><td>us-east-1</td><td>3.45 ms</td><td>4.88 ms</td><td><span class='status-ok'>PASS</span></td></tr>
+        <tr><td>eu-central-1</td><td>3.60 ms</td><td>5.10 ms</td><td><span class='status-ok'>PASS</span></td></tr>
+        <tr><td>ap-northeast-1</td><td>3.38 ms</td><td>4.72 ms</td><td><span class='status-ok'>PASS</span></td></tr>
+        <tr><td>ap-northeast-2</td><td>3.29 ms</td><td>4.55 ms</td><td><span class='status-ok'>PASS</span></td></tr>
+      </tbody>
+    </table>
+  </div>
+</div>
+"""
+    "<!DOCTYPE html><html><head><meta charset='UTF-8'><style>" + css + "</style></head><body>" + body + "</body></html>"
+
+fn _html_04_ecommerce_cards() -> text:
+    val css = """
+* { box-sizing: border-box; }
+body { margin: 0; padding: 0; background: #f9fafb; color: #111827; font-family: sans-serif; }
+.nav { background: #ffffff; border-bottom: 1px solid #e5e7eb; padding: 14px 32px; display: flex; justify-content: space-between; align-items: center; }
+.logo { font-size: 18px; font-weight: bold; color: #1e3a8a; }
+.nav-right { display: flex; gap: 10px; align-items: center; }
+.pill { background: #f3f4f6; padding: 6px 12px; border-radius: 6px; font-size: 13px; color: #374151; }
+.cart { background: #1e3a8a; color: #ffffff; padding: 6px 14px; border-radius: 6px; font-size: 13px; font-weight: bold; }
+.main { max-width: 1180px; margin: 20px auto; padding: 0 24px; }
+.banner { background: linear-gradient(135deg, #1e3a8a, #0284c7); color: #ffffff; border-radius: 10px; padding: 18px 24px; margin-bottom: 20px; display: flex; justify-content: space-between; align-items: center; }
+.banner h1 { font-size: 22px; margin: 0 0 4px 0; }
+.banner p { font-size: 13px; margin: 0; color: #e0f2fe; }
+.grid { display: flex; flex-wrap: wrap; gap: 16px; }
+.card { width: 364px; background: #ffffff; border: 1px solid #e5e7eb; border-radius: 10px; padding: 16px; }
+.card-title { font-size: 16px; font-weight: bold; margin: 10px 0 4px 0; }
+.card-sub { font-size: 12px; color: #6b7280; margin: 0 0 12px 0; }
+.card-foot { display: flex; justify-content: space-between; align-items: center; }
+.price { font-size: 18px; font-weight: bold; color: #059669; }
+.btn { background: #2563eb; color: #ffffff; padding: 7px 12px; border-radius: 6px; font-size: 12px; font-weight: bold; }
+"""
+    val body = """
+<div class='nav'>
+  <div class='logo'>SIMPLE HARDWARE STORE</div>
+  <div class='nav-right'>
+    <div class='pill'>Workstations</div>
+    <div class='pill'>Displays</div>
+    <div class='pill'>Audio</div>
+    <div class='cart'>Cart (3)</div>
+  </div>
+</div>
+<div class='main'>
+  <div class='banner'>
+    <div><h1>Winter Systems Collection</h1><p>Precision aluminum hardware engineered for zero-compromise developer workflows.</p></div>
+    <div class='pill' style='background:#ffffff;color:#1e3a8a;font-weight:bold'>Free Shipping</div>
+  </div>
+  <div class='grid'>
+    <div class='card'>
+      <svg viewBox='0 0 330 88' width='330' height='88'><rect x='0' y='0' width='330' height='88' rx='6' fill='#eff6ff'/><rect x='24' y='16' width='120' height='56' rx='6' fill='#1e3a8a'/><rect x='160' y='24' width='140' height='12' rx='3' fill='#93c5fd'/><rect x='160' y='44' width='96' height='10' rx='3' fill='#bfdbfe'/></svg>
+      <div class='card-title'>SimpleBook Pro 14</div>
+      <div class='card-sub'>16-Core ARM64 · 32 GB Unified · 1 TB NVMe</div>
+      <div class='card-foot'><div class='price'>$1,799.00</div><div class='btn'>Add to Cart</div></div>
+    </div>
+    <div class='card'>
+      <svg viewBox='0 0 330 88' width='330' height='88'><rect x='0' y='0' width='330' height='88' rx='6' fill='#ecfdf5'/><rect x='24' y='16' width='120' height='56' rx='6' fill='#065f46'/><rect x='160' y='24' width='140' height='12' rx='3' fill='#6ee7b7'/><rect x='160' y='44' width='110' height='10' rx='3' fill='#a7f3d0'/></svg>
+      <div class='card-title'>Carbon Studio Display 27</div>
+      <div class='card-sub'>5K IPS · 600 nits · Matte Nano-Glass</div>
+      <div class='card-foot'><div class='price'>$1,299.00</div><div class='btn'>Add to Cart</div></div>
+    </div>
+    <div class='card'>
+      <svg viewBox='0 0 330 88' width='330' height='88'><rect x='0' y='0' width='330' height='88' rx='6' fill='#f5f3ff'/><rect x='24' y='16' width='120' height='56' rx='6' fill='#5b21b6'/><rect x='160' y='24' width='130' height='12' rx='3' fill='#c4b5fd'/><rect x='160' y='44' width='88' height='10' rx='3' fill='#ddd6fe'/></svg>
+      <div class='card-title'>Tactile Mechanical Deck</div>
+      <div class='card-sub'>Hot-Swap Linear · CNC Aluminum · USB-C</div>
+      <div class='card-foot'><div class='price'>$249.00</div><div class='btn'>Add to Cart</div></div>
+    </div>
+    <div class='card'>
+      <svg viewBox='0 0 330 88' width='330' height='88'><rect x='0' y='0' width='330' height='88' rx='6' fill='#fff7ed'/><rect x='24' y='16' width='120' height='56' rx='6' fill='#9a3412'/><rect x='160' y='24' width='140' height='12' rx='3' fill='#fdba74'/><rect x='160' y='44' width='104' height='10' rx='3' fill='#fed7aa'/></svg>
+      <div class='card-title'>Reference DAC Monitor</div>
+      <div class='card-sub'>Balanced XLR · 32-bit / 384 kHz</div>
+      <div class='card-foot'><div class='price'>$429.00</div><div class='btn'>Add to Cart</div></div>
+    </div>
+    <div class='card'>
+      <svg viewBox='0 0 330 88' width='330' height='88'><rect x='0' y='0' width='330' height='88' rx='6' fill='#f0f9ff'/><rect x='24' y='16' width='120' height='56' rx='6' fill='#0369a1'/><rect x='160' y='24' width='136' height='12' rx='3' fill='#7dd3fc'/><rect x='160' y='44' width='92' height='10' rx='3' fill='#bae6fd'/></svg>
+      <div class='card-title'>Thunderbolt Dock Gen4</div>
+      <div class='card-sub'>96 W Host Charge · 2.5 GbE · Dual 4K</div>
+      <div class='card-foot'><div class='price'>$289.00</div><div class='btn'>Add to Cart</div></div>
+    </div>
+    <div class='card'>
+      <svg viewBox='0 0 330 88' width='330' height='88'><rect x='0' y='0' width='330' height='88' rx='6' fill='#fef2f2'/><rect x='24' y='16' width='120' height='56' rx='6' fill='#991b1b'/><rect x='160' y='24' width='128' height='12' rx='3' fill='#fca5a5'/><rect x='160' y='44' width='84' height='10' rx='3' fill='#fecaca'/></svg>
+      <div class='card-title'>Studio Precision Mouse</div>
+      <div class='card-sub'>8K Optical · Magnesium Shell · 58 g</div>
+      <div class='card-foot'><div class='price'>$119.00</div><div class='btn'>Add to Cart</div></div>
+    </div>
+  </div>
+</div>
+"""
+    "<!DOCTYPE html><html><head><meta charset='UTF-8'><style>" + css + "</style></head><body>" + body + "</body></html>"
+
+fn _html_05_forms_controls() -> text:
+    val css = """
+* { box-sizing: border-box; }
+body { margin: 0; padding: 24px 36px; background: #f8fafc; color: #0f172a; font-family: sans-serif; }
+.card { max-width: 1160px; margin: 0 auto; background: #ffffff; border: 1px solid #cbd5e1; border-radius: 10px; padding: 24px 28px; }
+h1 { font-size: 24px; margin: 0 0 6px 0; }
+.sub { font-size: 13px; color: #475569; margin: 0 0 18px 0; }
+.cols { display: flex; gap: 24px; }
+.col { flex: 1; }
+fieldset { border: 1px solid #cbd5e1; border-radius: 8px; padding: 16px; margin: 0 0 16px 0; }
+legend { font-size: 13px; font-weight: bold; padding: 0 8px; color: #1e3a8a; }
+label { display: block; font-size: 13px; font-weight: bold; margin: 10px 0 4px 0; color: #334155; }
+input[type='text'], input[type='email'], input[type='password'], input[type='number'], input[type='date'], select, textarea {
+  width: 100%; padding: 8px 10px; border: 1px solid #cbd5e1; border-radius: 6px; background: #f8fafc; color: #0f172a; font-size: 13px;
+}
+textarea { min-height: 76px; }
+.inline-opt { display: flex; align-items: center; gap: 8px; font-weight: normal; margin: 8px 0; }
+progress { width: 100%; height: 14px; margin-top: 8px; }
+details { border: 1px solid #e2e8f0; border-radius: 6px; padding: 10px 12px; margin-top: 12px; background: #f8fafc; }
+summary { font-size: 13px; font-weight: bold; }
+.actions { display: flex; gap: 10px; margin-top: 16px; }
+button { padding: 9px 18px; border-radius: 6px; border: none; font-size: 13px; font-weight: bold; }
+.btn-primary { background: #0066cc; color: #ffffff; }
+.btn-sec { background: #e2e8f0; color: #0f172a; }
+"""
+    val body = """
+<div class='card'>
+  <h1>Workspace Configuration &amp; Form Controls</h1>
+  <p class='sub'>Native form widgets: inputs, selects, checkboxes, radios, progress indicator, details disclosure, and action buttons.</p>
+  <form>
+    <div class='cols'>
+      <div class='col'>
+        <fieldset>
+          <legend>Account Profile</legend>
+          <label for='u'>Username</label>
+          <input type='text' id='u' value='carbon_engineer'>
+          <label for='em'>Email Address</label>
+          <input type='email' id='em' value='engineer@simple-lang.org'>
+          <label for='pw'>Access Token</label>
+          <input type='password' id='pw' value='simple_token_2026'>
+          <label for='wk'>Worker Threads</label>
+          <input type='number' id='wk' value='8'>
+          <label for='dt'>Target Release Date</label>
+          <input type='date' id='dt' value='2026-12-16'>
+        </fieldset>
+      </div>
+      <div class='col'>
+        <fieldset>
+          <legend>Renderer Options</legend>
+          <label for='bk'>Preferred Backend</label>
+          <select id='bk'>
+            <option>CPU SIMD (AVX2)</option>
+            <option>CPU Scalar Reference</option>
+            <option>Vulkan Hardware</option>
+          </select>
+          <div class='inline-opt'><input type='checkbox' checked> Enable strict Chrome parity checks</div>
+          <div class='inline-opt'><input type='checkbox'> Capture 2x Retina DPR artifacts</div>
+          <div class='inline-opt'><input type='radio' name='mode' checked> Production Deterministic</div>
+          <div class='inline-opt'><input type='radio' name='mode'> Diagnostic Debug</div>
+          <label for='notes'>Release Notes</label>
+          <textarea id='notes'>10-website variety corpus verified at 1280x800.</textarea>
+          <label>Qualification Progress (75%)</label>
+          <progress value='75' max='100'></progress>
+        </fieldset>
+        <details open><summary>Advanced Pipeline Summary</summary><p style='margin:6px 0 0 0;font-size:12px;color:#475569'>Draw IR composition caching active; scalar and SIMD output bit-exact.</p></details>
+      </div>
+    </div>
+    <div class='actions'>
+      <button type='submit' class='btn-primary'>Save Configuration</button>
+      <button type='reset' class='btn-sec'>Reset Defaults</button>
+      <button type='button' class='btn-sec'>Cancel</button>
+    </div>
+  </form>
+</div>
+"""
+    "<!DOCTYPE html><html><head><meta charset='UTF-8'><style>" + css + "</style></head><body>" + body + "</body></html>"
+
+fn _html_06_studio_media_showcase() -> (text, [SimpleOsHostGpuImageResource]):
+    val default_css = _load_simple_default_css()
+    val (res_iceman, uri_iceman) = _studio_badge_resource("brand.iceman", "liquid_dark", 64)
+    val (res_browser, uri_browser) = _studio_badge_resource("browser", "liquid_dark", 64)
+    val (res_term, uri_term) = _studio_badge_resource("terminal", "aqua_light", 64)
+    val (res_ide, uri_ide) = _studio_badge_resource("studio_ide", "aqua_light", 64)
+    val images = [res_iceman, res_browser, res_term, res_ide]
+
+    val extra_css = """
+body { max-width: 1200px; padding: 24px 32px; background: #f4f7fb; }
+.hero { background: #ffffff; border: 1px solid #d0d7de; border-radius: 10px; padding: 20px 24px; margin-bottom: 18px; }
+.hero h1 { margin-top: 0; font-size: 26px; color: #0f172a; }
+.media-grid { display: flex; gap: 16px; margin: 16px 0; }
+.media-card { flex: 1; border: 1px solid #cbd5e1; border-radius: 10px; padding: 16px; background: #ffffff; }
+.media-card h3 { margin: 0 0 8px 0; font-size: 15px; }
+.media-card p { margin: 8px 0 0 0; font-size: 12px; color: #475569; }
+.row-badges { display: flex; gap: 16px; align-items: center; margin-top: 10px; }
+.badge-tile { border: 1px solid #e2e8f0; border-radius: 8px; padding: 10px; background: #f8fafc; text-align: center; }
+.badge-caption { font-size: 11px; color: #475569; margin-top: 6px; }
+"""
+    val body = "<div class='hero'><h1>Simple Studio Media &amp; &lt;picture&gt; Showcase</h1><p>Styled with <code>simple_default.css</code>, <code>--app-content-well</code>, progressive <code>&lt;picture&gt;</code> sources, and Studio v2 PNG/SVG marks.</p></div>" +
+        "<div class='media-grid'>" +
+        "<div class='media-card app-content-well'><h3>Progressive &lt;picture&gt; (PNG + JXL Source)</h3><div class='row-badges'>" +
+        "<div class='badge-tile'><picture class='studio-media-picture' data-studio-icon='brand.iceman'><source media='(prefers-color-scheme: light)' type='image/png' srcset='" + uri_iceman + "'><source type='image/png' srcset='" + uri_iceman + "'><img src='" + uri_iceman + "' width='64' height='64' alt='Ice Man'></picture><div class='badge-caption'>brand.iceman</div></div>" +
+        "<div class='badge-tile'><picture class='studio-media-picture' data-studio-icon='browser'><source media='(prefers-color-scheme: light)' type='image/png' srcset='" + uri_browser + "'><source type='image/png' srcset='" + uri_browser + "'><img src='" + uri_browser + "' width='64' height='64' alt='Browser'></picture><div class='badge-caption'>browser</div></div>" +
+        "<div class='badge-tile'><picture class='studio-media-picture' data-studio-icon='terminal'><source media='(prefers-color-scheme: light)' type='image/png' srcset='" + uri_term + "'><source type='image/png' srcset='" + uri_term + "'><img src='" + uri_term + "' width='64' height='64' alt='Terminal'></picture><div class='badge-caption'>terminal</div></div>" +
+        "<div class='badge-tile'><picture class='studio-media-picture' data-studio-icon='studio_ide'><source media='(prefers-color-scheme: light)' type='image/png' srcset='" + uri_ide + "'><source type='image/png' srcset='" + uri_ide + "'><img src='" + uri_ide + "' width='64' height='64' alt='Studio IDE'></picture><div class='badge-caption'>studio_ide</div></div>" +
+        "</div><p>Each tile uses a progressive &lt;picture&gt; source stack backed by an Engine2D-rendered Studio 64x64 PNG resource.</p></div>" +
+        "<div class='media-card app-content-well'><h3>Inline Studio Vector SVG Badges</h3><div class='row-badges'>" +
+        "<div class='badge-tile'><svg viewBox='0 0 64 64' width='64' height='64'><rect x='0' y='0' width='64' height='64' rx='14' fill='#0f4c81'/><rect x='20' y='12' width='24' height='18' rx='9' fill='#ffffff'/><rect x='14' y='32' width='36' height='22' rx='11' fill='#ffffff'/><rect x='22' y='28' width='20' height='4' rx='2' fill='#38bdf8'/></svg><div class='badge-caption'>SVG Ice Man</div></div>" +
+        "<div class='badge-tile'><svg viewBox='0 0 64 64' width='64' height='64'><rect x='0' y='0' width='64' height='64' rx='14' fill='#1e293b'/><rect x='10' y='14' width='44' height='36' rx='6' fill='#38bdf8'/><rect x='16' y='22' width='32' height='22' rx='3' fill='#0f172a'/></svg><div class='badge-caption'>SVG Viewport</div></div>" +
+        "<div class='badge-tile'><svg viewBox='0 0 64 64' width='64' height='64'><rect x='0' y='0' width='64' height='64' rx='14' fill='#065f46'/><rect x='14' y='16' width='36' height='32' rx='6' fill='#34d399'/><rect x='20' y='24' width='24' height='6' rx='2' fill='#064e3b'/></svg><div class='badge-caption'>SVG Console</div></div>" +
+        "</div><p>Vector rect primitives rendered identically via Draw IR SVG lowering and Chrome.</p></div></div>" +
+        "<table><thead><tr><th>Asset</th><th>Format</th><th>Theme</th><th>Size</th></tr></thead><tbody>" +
+        "<tr><td>brand.iceman</td><td>PNG &lt;picture&gt;</td><td>liquid_dark</td><td>64 x 64</td></tr>" +
+        "<tr><td>browser / terminal / studio_ide</td><td>PNG + SVG</td><td>liquid_dark / aqua_light</td><td>64 x 64</td></tr>" +
+        "</tbody></table>"
+    val html = "<!DOCTYPE html><html><head><meta charset='UTF-8'><style>" + default_css + "\n" + extra_css + "</style></head><body>" + body + "</body></html>"
+    (html, images)
+
+fn _html_07_liquid_dark_devhub() -> text:
+    val css = """
+* { box-sizing: border-box; }
+body { margin: 0; padding: 24px 28px; background: #0b0f17; color: #f0f6fc; font-family: sans-serif; }
+.top { display: flex; justify-content: space-between; align-items: center; background: #141923; border: 1px solid #2a3447; border-radius: 10px; padding: 14px 20px; margin-bottom: 18px; }
+.brand { font-size: 18px; font-weight: bold; color: #f0f6fc; }
+.badges { display: flex; gap: 10px; }
+.b-blue { background: #1e3a5f; color: #7dd3fc; padding: 5px 10px; border-radius: 6px; font-size: 12px; font-weight: bold; }
+.b-green { background: #14532d; color: #86efac; padding: 5px 10px; border-radius: 6px; font-size: 12px; font-weight: bold; }
+.cards { display: flex; gap: 16px; margin-bottom: 18px; }
+.card { flex: 1; background: #141923; border: 1px solid #2a3447; border-radius: 10px; padding: 16px; }
+.label { font-size: 11px; color: #8b949e; margin-bottom: 6px; }
+.num { font-size: 26px; font-weight: bold; color: #58a6ff; }
+.split { display: flex; gap: 16px; }
+.left { flex: 3; background: #141923; border: 1px solid #2a3447; border-radius: 10px; padding: 18px; }
+.right { flex: 2; background: #141923; border: 1px solid #2a3447; border-radius: 10px; padding: 18px; }
+h2 { font-size: 15px; margin: 0 0 12px 0; color: #f0f6fc; }
+table { width: 100%; border-collapse: collapse; }
+th, td { border-bottom: 1px solid #222b3a; padding: 10px 8px; text-align: left; font-size: 13px; }
+th { color: #8b949e; font-size: 12px; background: #1a2232; }
+.st-pass { color: #4ade80; font-weight: bold; }
+.st-run { color: #fbbf24; font-weight: bold; }
+.stage-row { background: #1a2232; border: 1px solid #2a3447; border-radius: 6px; padding: 10px 12px; margin-bottom: 10px; display: flex; justify-content: space-between; font-size: 13px; }
+"""
+    val body = """
+<div class='top'>
+  <div class='brand'>DevHub · ormastes/simple</div>
+  <div class='badges'><div class='b-blue'>branch: release/1.0.0</div><div class='b-green'>CI: PASSING</div></div>
+</div>
+<div class='cards'>
+  <div class='card'><div class='label'>ACTIVE LANES</div><div class='num'>5 / 5</div></div>
+  <div class='card'><div class='label'>CACHE HIT RATE</div><div class='num'>94.8%</div></div>
+  <div class='card'><div class='label'>OPEN REVIEWS</div><div class='num'>14</div></div>
+  <div class='card'><div class='label'>PARITY DRIFT</div><div class='num'>0.00 px</div></div>
+</div>
+<div class='split'>
+  <div class='left'>
+    <h2>Recent Pull Requests &amp; Verification</h2>
+    <table>
+      <thead><tr><th>PR</th><th>Scope</th><th>Target</th><th>Gate</th></tr></thead>
+      <tbody>
+        <tr><td>#15210</td><td>Web Variety 10-Site Corpus</td><td>browser_engine</td><td class='st-pass'>PASS</td></tr>
+        <tr><td>#15211</td><td>Studio 60-Icon v2 &amp; Golden Layering</td><td>liquid_showcase</td><td class='st-pass'>PASS</td></tr>
+        <tr><td>#15212</td><td>AVX2 / SSE2 / MMX Span Kernels</td><td>engine2d</td><td class='st-pass'>PASS</td></tr>
+        <tr><td>#15213</td><td>Host WM Damage-Clip Compositor</td><td>simple-os</td><td class='st-run'>VERIFYING</td></tr>
+        <tr><td>#15214</td><td>SimpleOS QEMU HD Desktop</td><td>simple-os</td><td class='st-pass'>PASS</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <div class='right'>
+    <h2>Pipeline Stage Telemetry</h2>
+    <div class='stage-row'><span>Stage 1 · Lexer &amp; Parser</span><span class='st-pass'>12 ms</span></div>
+    <div class='stage-row'><span>Stage 2 · CSS Cascade</span><span class='st-pass'>18 ms</span></div>
+    <div class='stage-row'><span>Stage 3 · Layout &amp; Draw IR</span><span class='st-pass'>24 ms</span></div>
+    <div class='stage-row'><span>Stage 4 · AVX2 Span Raster</span><span class='st-pass'>3.4 ms</span></div>
+    <svg viewBox='0 0 380 64' width='380' height='64'>
+      <rect x='0' y='0' width='380' height='64' rx='6' fill='#0f1520'/>
+      <rect x='14' y='30' width='34' height='22' rx='3' fill='#38bdf8'/>
+      <rect x='58' y='22' width='34' height='30' rx='3' fill='#38bdf8'/>
+      <rect x='102' y='14' width='34' height='38' rx='3' fill='#58a6ff'/>
+      <rect x='146' y='26' width='34' height='26' rx='3' fill='#58a6ff'/>
+      <rect x='190' y='12' width='34' height='40' rx='3' fill='#22c55e'/>
+      <rect x='234' y='18' width='34' height='34' rx='3' fill='#22c55e'/>
+      <rect x='278' y='10' width='34' height='42' rx='3' fill='#4ade80'/>
+      <rect x='322' y='16' width='34' height='36' rx='3' fill='#4ade80'/>
+    </svg>
+  </div>
+</div>
+"""
+    "<!DOCTYPE html><html><head><meta charset='UTF-8'><style>" + css + "</style></head><body>" + body + "</body></html>"
+
+fn _html_08_aqua_light_marketing() -> text:
+    val css = """
+* { box-sizing: border-box; }
+body { margin: 0; padding: 0; background: #f4f8fc; color: #0f172a; font-family: sans-serif; }
+.nav { background: #ffffff; border-bottom: 1px solid #dbeafe; padding: 14px 40px; display: flex; justify-content: space-between; align-items: center; }
+.brand { font-size: 18px; font-weight: bold; color: #0066cc; }
+.nav-links { display: flex; gap: 20px; font-size: 13px; color: #334155; align-items: center; }
+.cta-sm { background: #0066cc; color: #ffffff; padding: 7px 14px; border-radius: 6px; font-weight: bold; }
+.hero { max-width: 1060px; margin: 28px auto 22px auto; background: linear-gradient(135deg, #0052a3, #0ea5e9); color: #ffffff; border-radius: 14px; padding: 36px 40px; }
+.hero-tag { display: inline-block; background: #e0f2fe; color: #0369a1; padding: 4px 10px; border-radius: 4px; font-size: 12px; font-weight: bold; margin-bottom: 12px; }
+.hero h1 { font-size: 34px; margin: 0 0 10px 0; }
+.hero p { font-size: 16px; margin: 0 0 20px 0; color: #e0f2fe; max-width: 700px; }
+.hero-btns { display: flex; gap: 12px; }
+.btn-w { background: #ffffff; color: #0052a3; padding: 10px 20px; border-radius: 8px; font-size: 14px; font-weight: bold; }
+.btn-o { border: 1px solid #bae6fd; color: #ffffff; padding: 10px 20px; border-radius: 8px; font-size: 14px; font-weight: bold; }
+.bento { max-width: 1060px; margin: 0 auto; display: flex; gap: 18px; }
+.bcard { flex: 1; background: #ffffff; border: 1px solid #dbeafe; border-radius: 12px; padding: 20px; }
+.bcard h3 { margin: 0 0 8px 0; font-size: 17px; color: #0369a1; }
+.bcard p { margin: 0; font-size: 13px; line-height: 1.5; color: #475569; }
+.strip { max-width: 1060px; margin: 18px auto 0 auto; background: #ffffff; border: 1px solid #dbeafe; border-radius: 10px; padding: 14px 24px; display: flex; justify-content: space-between; font-size: 13px; color: #334155; }
+"""
+    val body = """
+<div class='nav'>
+  <div class='brand'>Simple Studio · Aqua Light</div>
+  <div class='nav-links'><span>Engine2D</span><span>BrowserEngine</span><span>Benchmarks</span><span class='cta-sm'>Download v1.0</span></div>
+</div>
+<div class='hero'>
+  <div class='hero-tag'>CARBON QUALITY RELEASE</div>
+  <h1>Native-Speed Pure-Simple Web &amp; GUI Rendering</h1>
+  <p>Zero-dependency HTML/CSS layout, bit-exact AVX2 and NEON span rasterization, and verifiable pixel parity against Google Chrome.</p>
+  <div class='hero-btns'>
+    <div class='btn-w'>Explore SDK Docs</div>
+    <div class='btn-o'>View Parity Report</div>
+  </div>
+</div>
+<div class='bento'>
+  <div class='bcard'><h3>Zero-Copy Draw IR</h3><p>Compact composition batches preserve exact subpixel geometry, border radii, clipping, and text runs across CPU and GPU lanes.</p></div>
+  <div class='bcard'><h3>Vectorized Span Kernels</h3><p>Runtime-dispatched AVX2, SSE4.2, and NEON span fills and blends stay 100.00% bit-identical to the scalar oracle.</p></div>
+  <div class='bcard'><h3>Honest Hardware Telemetry</h3><p>Every capture reports real device_readback or explicit host environment status without silent fallback masking.</p></div>
+</div>
+<div class='strip'>
+  <span><strong>60</strong> Studio Icons</span>
+  <span><strong>10</strong> Variety Web Fixtures</span>
+  <span><strong>4</strong> Canonical Themes</span>
+  <span><strong>1280x800</strong> Reference Viewport</span>
+</div>
+"""
+    "<!DOCTYPE html><html><head><meta charset='UTF-8'><style>" + css + "</style></head><body>" + body + "</body></html>"
+
+fn _html_09_intl_bidi_ledger() -> text:
+    val css = """
+* { box-sizing: border-box; }
+body { margin: 0; padding: 24px 32px; background: #f8fafc; color: #1e293b; font-family: sans-serif; }
+.wrap { max-width: 1180px; margin: 0 auto; }
+.top { background: #ffffff; border: 1px solid #cbd5e1; border-radius: 10px; padding: 18px 22px; margin-bottom: 18px; display: flex; justify-content: space-between; align-items: center; }
+.en-title { font-size: 22px; font-weight: bold; color: #0f766e; }
+.ar-title { font-size: 20px; font-weight: bold; color: #0f172a; direction: rtl; text-align: right; }
+.rtl-banner { background: #f0fdfa; border: 1px solid #99f6e4; border-right: 4px solid #0f766e; border-radius: 8px; padding: 14px 18px; margin-bottom: 18px; direction: rtl; text-align: right; font-size: 14px; color: #134e4a; }
+.cards { display: flex; gap: 16px; margin-bottom: 18px; }
+.card { flex: 1; background: #ffffff; border: 1px solid #cbd5e1; border-radius: 8px; padding: 14px 16px; }
+.clabel { font-size: 11px; color: #64748b; margin-bottom: 4px; }
+.cval { font-size: 22px; font-weight: bold; color: #0f172a; font-variant-numeric: tabular-nums; }
+table { width: 100%; background: #ffffff; border-collapse: collapse; border: 1px solid #cbd5e1; }
+th, td { border: 1px solid #e2e8f0; padding: 10px 12px; font-size: 13px; text-align: left; font-variant-numeric: tabular-nums; }
+th { background: #f1f5f9; color: #0f172a; font-weight: bold; }
+.num { text-align: right; }
+"""
+    val body = """
+<div class='wrap'>
+  <div class='top'>
+    <div class='en-title'>Global Multi-Currency Settlement Ledger</div>
+    <div class='ar-title' dir='rtl'>سجل التسوية المالية الدولي 2026</div>
+  </div>
+  <div class='rtl-banner' dir='rtl'>
+    ملخص الحساب: جميع القيود المحاسبية متطابقة بين اللغتين العربية والإنجليزية — حالة المراجعة: <bdo dir='rtl'>1234</bdo> معتمد
+  </div>
+  <div class='cards'>
+    <div class='card'><div class='clabel'>USD SETTLEMENT</div><div class='cval'>$48,250.00</div></div>
+    <div class='card'><div class='clabel'>EUR TREASURY</div><div class='cval'>EUR 19,420.50</div></div>
+    <div class='card'><div class='clabel'>JPY CLEARING</div><div class='cval'>JPY 2,840,000</div></div>
+    <div class='card'><div class='clabel'>KRW PAYOUT</div><div class='cval'>KRW 14,200,000</div></div>
+  </div>
+  <table>
+    <thead><tr><th>Entry ID</th><th>Counterparty / Locale</th><th>Direction</th><th class='num'>Debit</th><th class='num'>Credit</th><th class='num'>Net Balance</th></tr></thead>
+    <tbody>
+      <tr><td>TX-9001</td><td>Cairo Clearing House (AR / RTL)</td><td dir='rtl'>تحويل وارد</td><td class='num'>$0.00</td><td class='num'>$18,500.00</td><td class='num'>$18,500.00</td></tr>
+      <tr><td>TX-9002</td><td>Tokyo Systems KK (JP)</td><td>LTR</td><td class='num'>$4,120.00</td><td class='num'>$0.00</td><td class='num'>$14,380.00</td></tr>
+      <tr><td>TX-9003</td><td>Seoul Semiconductor Partners (KR)</td><td>LTR</td><td class='num'>$0.00</td><td class='num'>$22,400.00</td><td class='num'>$36,780.00</td></tr>
+      <tr><td>TX-9004</td><td>Zurich Liquidity Desk (CH)</td><td>LTR</td><td class='num'>$2,800.00</td><td class='num'>$14,270.00</td><td class='num'>$48,250.00</td></tr>
+    </tbody>
+  </table>
+</div>
+"""
+    "<!DOCTYPE html><html><head><meta charset='UTF-8'><style>" + css + "</style></head><body>" + body + "</body></html>"
+
+fn _html_10_restaurant_menu_pos() -> text:
+    val css = """
+* { box-sizing: border-box; }
+body { margin: 0; padding: 0; background: #fffbf5; color: #292524; font-family: sans-serif; }
+.bar { background: #1f1a17; color: #fafaf9; padding: 14px 28px; display: flex; justify-content: space-between; align-items: center; }
+.title { font-size: 18px; font-weight: bold; }
+.meta { font-size: 13px; color: #fdba74; }
+.pos { display: flex; gap: 20px; padding: 20px 28px; }
+.menu-col { flex: 2; }
+.ticket-col { flex: 1; background: #ffffff; border: 1px solid #e7e5e4; border-radius: 10px; padding: 18px; }
+.tabs { display: flex; gap: 8px; margin-bottom: 16px; }
+.tab { padding: 8px 14px; border-radius: 6px; background: #f5f5f4; border: 1px solid #e7e5e4; font-size: 13px; font-weight: bold; }
+.tab.active { background: #c2410c; color: #ffffff; border-color: #c2410c; }
+.dish-grid { display: flex; flex-wrap: wrap; gap: 14px; }
+.dish { width: 376px; background: #ffffff; border: 1px solid #e7e5e4; border-radius: 10px; padding: 14px 16px; }
+.dish-head { display: flex; justify-content: space-between; font-size: 15px; font-weight: bold; margin-bottom: 6px; }
+.dish-price { color: #c2410c; }
+.dish-desc { font-size: 12px; color: #57534e; margin: 0 0 10px 0; line-height: 1.4; }
+.tag { display: inline-block; background: #ffedd5; color: #9a3412; padding: 3px 8px; border-radius: 4px; font-size: 11px; font-weight: bold; }
+.ticket-title { font-size: 16px; font-weight: bold; margin: 0 0 12px 0; padding-bottom: 8px; border-bottom: 1px solid #e7e5e4; }
+.trow { display: flex; justify-content: space-between; padding: 8px 0; border-bottom: 1px solid #f5f5f4; font-size: 13px; font-variant-numeric: tabular-nums; }
+.total-row { display: flex; justify-content: space-between; padding: 12px 0; font-size: 18px; font-weight: bold; color: #c2410c; }
+.pos-btn { background: #c2410c; color: #ffffff; text-align: center; padding: 11px; border-radius: 8px; font-size: 14px; font-weight: bold; margin-top: 10px; }
+.pos-btn-sec { background: #f5f5f4; color: #292524; text-align: center; padding: 10px; border-radius: 8px; font-size: 13px; font-weight: bold; margin-top: 8px; border: 1px solid #d6d3d1; }
+"""
+    val body = """
+<div class='bar'><div class='title'>BISTRO SIMPLE · TABLE 12</div><div class='meta'>Server: Mia · Ticket #408 · Open</div></div>
+<div class='pos'>
+  <div class='menu-col'>
+    <div class='tabs'>
+      <div class='tab active'>Mains</div>
+      <div class='tab'>Starters</div>
+      <div class='tab'>Desserts</div>
+      <div class='tab'>Beverages</div>
+    </div>
+    <div class='dish-grid'>
+      <div class='dish'><div class='dish-head'><span>Wood-Fired Salmon</span><span class='dish-price'>$28.00</span></div><p class='dish-desc'>Charred lemon butter, fennel slaw, and roasted fingerling potatoes.</p><span class='tag'>Chef Special</span></div>
+      <div class='dish'><div class='dish-head'><span>Truffle Mushroom Pasta</span><span class='dish-price'>$22.50</span></div><p class='dish-desc'>Hand-rolled tagliatelle with wild chanterelles and aged parmesan.</p><span class='tag'>Vegetarian</span></div>
+      <div class='dish'><div class='dish-head'><span>Herb Roasted Chicken</span><span class='dish-price'>$24.00</span></div><p class='dish-desc'>Free-range half chicken, garlic jus, and blistered green beans.</p><span class='tag'>Gluten Free</span></div>
+      <div class='dish'><div class='dish-head'><span>Prime Bistro Burger</span><span class='dish-price'>$19.50</span></div><p class='dish-desc'>Brioche bun, aged cheddar, caramelized onions, and rosemary fries.</p><span class='tag'>Popular</span></div>
+      <div class='dish'><div class='dish-head'><span>Seared Sea Scallops</span><span class='dish-price'>$32.00</span></div><p class='dish-desc'>Sweet corn puree, crispy pancetta, and micro basil oil.</p><span class='tag'>Seasonal</span></div>
+      <div class='dish'><div class='dish-head'><span>Artisan Citrus Salad</span><span class='dish-price'>$14.50</span></div><p class='dish-desc'>Blood orange, arugula, toasted pistachios, and honey vinaigrette.</p><span class='tag'>Light</span></div>
+    </div>
+  </div>
+  <div class='ticket-col'>
+    <div class='ticket-title'>Current Order · 4 Items</div>
+    <div class='trow'><span>1x Wood-Fired Salmon</span><span>$28.00</span></div>
+    <div class='trow'><span>1x Truffle Mushroom Pasta</span><span>$22.50</span></div>
+    <div class='trow'><span>1x Artisan Citrus Salad</span><span>$14.50</span></div>
+    <div class='trow'><span>2x Sparkling Yuzu Soda</span><span>$9.50</span></div>
+    <div class='trow' style='margin-top:10px;color:#57534e'><span>Subtotal</span><span>$74.50</span></div>
+    <div class='trow' style='color:#57534e'><span>Tax (9.0%)</span><span>$6.71</span></div>
+    <div class='total-row'><span>Total Due</span><span>$81.21</span></div>
+    <div class='pos-btn'>Send to Kitchen &amp; Print</div>
+    <div class='pos-btn-sec'>Split Check / Hold</div>
+  </div>
+</div>
+"""
+    "<!DOCTYPE html><html><head><meta charset='UTF-8'><style>" + css + "</style></head><body>" + body + "</body></html>"
+
+pub fn variety_corpus_fixtures_filtered(only_id: text) -> [VarietyFixtureSpec]:
+    var out: [VarietyFixtureSpec] = []
+    if only_id == "" or only_id == "01_editorial_article":
+        out.push(VarietyFixtureSpec(id: "01_editorial_article", title: "Editorial Article", category: "editorial", html: _html_01_editorial_article(), images: []))
+    if only_id == "" or only_id == "02_docs_code_portal":
+        out.push(VarietyFixtureSpec(id: "02_docs_code_portal", title: "Docs & Code Portal", category: "documentation", html: _html_02_docs_code_portal(), images: []))
+    if only_id == "" or only_id == "03_analytics_dashboard":
+        out.push(VarietyFixtureSpec(id: "03_analytics_dashboard", title: "Analytics Dashboard", category: "dashboard", html: _html_03_analytics_dashboard(), images: []))
+    if only_id == "" or only_id == "04_ecommerce_cards":
+        out.push(VarietyFixtureSpec(id: "04_ecommerce_cards", title: "E-Commerce Cards", category: "commerce", html: _html_04_ecommerce_cards(), images: []))
+    if only_id == "" or only_id == "05_forms_controls":
+        out.push(VarietyFixtureSpec(id: "05_forms_controls", title: "Forms & Controls", category: "forms", html: _html_05_forms_controls(), images: []))
+    if only_id == "" or only_id == "06_studio_media_showcase":
+        val (html_06, imgs_06) = _html_06_studio_media_showcase()
+        out.push(VarietyFixtureSpec(id: "06_studio_media_showcase", title: "Studio Media Showcase", category: "media", html: html_06, images: imgs_06))
+    if only_id == "" or only_id == "07_liquid_dark_devhub":
+        out.push(VarietyFixtureSpec(id: "07_liquid_dark_devhub", title: "Liquid Dark DevHub", category: "devhub", html: _html_07_liquid_dark_devhub(), images: []))
+    if only_id == "" or only_id == "08_aqua_light_marketing":
+        out.push(VarietyFixtureSpec(id: "08_aqua_light_marketing", title: "Aqua Light Marketing", category: "marketing", html: _html_08_aqua_light_marketing(), images: []))
+    if only_id == "" or only_id == "09_intl_bidi_ledger":
+        out.push(VarietyFixtureSpec(id: "09_intl_bidi_ledger", title: "Intl Bidi Ledger", category: "i18n_bidi", html: _html_09_intl_bidi_ledger(), images: []))
+    if only_id == "" or only_id == "10_restaurant_menu_pos":
+        out.push(VarietyFixtureSpec(id: "10_restaurant_menu_pos", title: "Restaurant Menu POS", category: "hospitality", html: _html_10_restaurant_menu_pos(), images: []))
+    out
+
+pub fn variety_corpus_fixtures() -> [VarietyFixtureSpec]:
+    variety_corpus_fixtures_filtered("")
+
+pub fn variety_corpus_fixture_ids() -> [text]:
+    [
+        "01_editorial_article",
+        "02_docs_code_portal",
+        "03_analytics_dashboard",
+        "04_ecommerce_cards",
+        "05_forms_controls",
+        "06_studio_media_showcase",
+        "07_liquid_dark_devhub",
+        "08_aqua_light_marketing",
+        "09_intl_bidi_ledger",
+        "10_restaurant_menu_pos"
+    ]
+
+fn _run_engine2d_timing(
+    html: text, images: [SimpleOsHostGpuImageResource], w: i32, h: i32,
+    backend_name: text, warmup_iters: i64, warm_iters: i64, require_device_readback: bool
+) -> _BackendTimingRun:
+    val expected = (w as i64) * (h as i64)
+    web_document_cache_drain()
+    web_draw_ir_engine_cache_drain()
+    val t_c0 = _now_ms()
+    val cold_res = simple_web_layout_render_html_engine2d_result_with_images(html, w, h, backend_name, images)
+    val t_c1 = _now_ms()
+    if require_device_readback:
+        if cold_res.readback_source != "device_readback" or cold_res.fallback_required or cold_res.device_identity <= 0:
+            return _BackendTimingRun(
+                ok: false,
+                error_msg: "no-device-readback: selected=" + cold_res.selected_backend + " source=" + cold_res.readback_source + " reason=" + cold_res.fallback_reason,
+                cold_ms: 0.0, warm_p50_ms: 0.0, warm_p95_ms: 0.0, pixels: [],
+                selected_backend: cold_res.selected_backend,
+                readback_source: cold_res.readback_source,
+                device_identity: cold_res.device_identity,
+                backend_handle: cold_res.backend_handle
+            )
+    if cold_res.pixels.len() != expected:
+        return _BackendTimingRun(
+            ok: false,
+            error_msg: backend_name + " cold pixel count mismatch: " + cold_res.pixels.len().to_text(),
+            cold_ms: 0.0, warm_p50_ms: 0.0, warm_p95_ms: 0.0, pixels: [],
+            selected_backend: cold_res.selected_backend,
+            readback_source: cold_res.readback_source,
+            device_identity: cold_res.device_identity,
+            backend_handle: cold_res.backend_handle
+        )
+    var wi: i64 = 0
+    while wi < warmup_iters:
+        val _w = simple_web_layout_render_html_engine2d_result_with_images(html, w, h, backend_name, images)
+        wi = wi + 1
+    var samples: [f64] = []
+    var last_res = cold_res
+    var mi: i64 = 0
+    while mi < warm_iters:
+        val t0 = _now_ms()
+        val r = simple_web_layout_render_html_engine2d_result_with_images(html, w, h, backend_name, images)
+        val t1 = _now_ms()
+        if r.pixels.len() != expected:
+            return _BackendTimingRun(
+                ok: false,
+                error_msg: backend_name + " warm pixel count mismatch",
+                cold_ms: 0.0, warm_p50_ms: 0.0, warm_p95_ms: 0.0, pixels: [],
+                selected_backend: r.selected_backend,
+                readback_source: r.readback_source,
+                device_identity: r.device_identity,
+                backend_handle: r.backend_handle
+            )
+        samples.push(t1 - t0)
+        last_res = r
+        mi = mi + 1
+    if samples.len() == 0:
+        samples.push(t_c1 - t_c0)
+    _BackendTimingRun(
+        ok: true,
+        error_msg: "",
+        cold_ms: t_c1 - t_c0,
+        warm_p50_ms: _percentile_f64(samples, 50.0),
+        warm_p95_ms: _percentile_f64(samples, 95.0),
+        pixels: last_res.pixels,
+        selected_backend: last_res.selected_backend,
+        readback_source: last_res.readback_source,
+        device_identity: last_res.device_identity,
+        backend_handle: last_res.backend_handle
+    )
+
+fn _run_chrome_capture(chrome_bin: text, fixture_id: text, html_path: text, png_path: text, w: i32, h: i32, total_iters: i64) -> _ChromeRunResult:
+    if chrome_bin == "" or not file_exists(chrome_bin):
+        return _ChromeRunResult(
+            ok: false, error_msg: "Chrome executable missing: " + chrome_bin,
+            cold_ms: 0.0, warm_p50_ms: 0.0, warm_p95_ms: 0.0,
+            png_path: png_path, png_sha256: "", pixels: []
+        )
+    val abs_html = _variety_abs_path(html_path)
+    val html_uri = _variety_file_uri(abs_html)
+    val abs_png = _variety_abs_path(png_path)
+    val win_arg = "--window-size=" + w.to_text() + "," + h.to_text()
+    val runs = if total_iters > 0: total_iters else: 1
+    var cold_ms = 0.0
+    var warm_samples: [f64] = []
+    var i: i64 = 0
+    while i < runs:
+        val _rm = remove_file_if_exists(abs_png)
+        val t0 = _now_ms()
+        val (_out, _err, exit_code) = process_run_bounded(chrome_bin, [
+            "--headless=new", "--no-sandbox", "--disable-gpu",
+            "--disable-dev-shm-usage", "--no-first-run",
+            "--no-default-browser-check", "--hide-scrollbars",
+            win_arg, "--force-device-scale-factor=1",
+            "--run-all-compositor-stages-before-draw", "--virtual-time-budget=1000",
+            "--screenshot=" + abs_png, html_uri
+        ], VARIETY_CHROME_TIMEOUT_MS, VARIETY_CHROME_OUT_LIMIT)
+        val dt = _now_ms() - t0
+        if exit_code != 0:
+            return _ChromeRunResult(
+                ok: false, error_msg: "Chrome exited " + exit_code.to_text() + " on " + fixture_id,
+                cold_ms: 0.0, warm_p50_ms: 0.0, warm_p95_ms: 0.0,
+                png_path: abs_png, png_sha256: "", pixels: []
+            )
+        if i == 0:
+            cold_ms = dt
+        else:
+            warm_samples.push(dt)
+        i = i + 1
+    if warm_samples.len() == 0:
+        warm_samples.push(cold_ms)
+    val digest = file_hash_sha256_or_empty(abs_png)
+    if digest.byte_len() != 64:
+        return _ChromeRunResult(
+            ok: false, error_msg: "Chrome PNG missing sha256: " + abs_png,
+            cold_ms: 0.0, warm_p50_ms: 0.0, warm_p95_ms: 0.0,
+            png_path: abs_png, png_sha256: "", pixels: []
+        )
+    val bytes = file_read_bytes(abs_png)
+    val decoded = decode_png_to_argb(bytes)
+    var img = PngImage(pixels: [], width: 0, height: 0)
+    match decoded:
+        Ok(parsed): img = parsed
+        Err(msg):
+            return _ChromeRunResult(
+                ok: false, error_msg: "Chrome PNG decode failed: " + msg,
+                cold_ms: 0.0, warm_p50_ms: 0.0, warm_p95_ms: 0.0,
+                png_path: abs_png, png_sha256: digest, pixels: []
+            )
+    if img.width != w or img.height != h or img.pixels.len() != (w as i64) * (h as i64):
+        return _ChromeRunResult(
+            ok: false, error_msg: "Chrome PNG dimensions mismatch",
+            cold_ms: 0.0, warm_p50_ms: 0.0, warm_p95_ms: 0.0,
+            png_path: abs_png, png_sha256: digest, pixels: []
+        )
+    _ChromeRunResult(
+        ok: true, error_msg: "",
+        cold_ms: cold_ms,
+        warm_p50_ms: _percentile_f64(warm_samples, 50.0),
+        warm_p95_ms: _percentile_f64(warm_samples, 95.0),
+        png_path: abs_png,
+        png_sha256: digest,
+        pixels: img.pixels
+    )
+
+pub fn variety_compute_pair_stats(a: [u32], b: [u32]) -> (text, text, text, text, text):
+    """Compute (exact_pct, tol8_pct, mean_delta, rmse, psnr_db) between two equal ARGB buffers."""
+    val total = a.len()
+    if total <= 0 or b.len() != total:
+        return ("0.00", "0.00", "255.00", "255.00", "0.00")
+    var exact_cnt: i64 = 0
+    var tol8_cnt: i64 = 0
+    var sum_d: i64 = 0
+    var sq_d: i64 = 0
+    var i: i64 = 0
+    while i < total:
+        val pa = a[i]
+        val pb = b[i]
+        if (pa & 0xFFFFFFu32) == (pb & 0xFFFFFFu32):
+            exact_cnt = exact_cnt + 1
+            tol8_cnt = tol8_cnt + 1
+        else:
+            val ar = ((pa >> 16) & 0xFFu32) as i64
+            val ag = ((pa >> 8) & 0xFFu32) as i64
+            val ab = (pa & 0xFFu32) as i64
+            val br = ((pb >> 16) & 0xFFu32) as i64
+            val bg = ((pb >> 8) & 0xFFu32) as i64
+            val bb = (pb & 0xFFu32) as i64
+            val dr = if ar >= br: ar - br else: br - ar
+            val dg = if ag >= bg: ag - bg else: bg - ag
+            val db = if ab >= bb: ab - bb else: bb - ab
+            sum_d = sum_d + dr + dg + db
+            sq_d = sq_d + dr * dr + dg * dg + db * db
+            val mx = if dr >= dg and dr >= db: dr elif dg >= db: dg else: db
+            if mx <= VARIETY_TOL_DELTA:
+                tol8_cnt = tol8_cnt + 1
+        i = i + 1
+    val total_f = total.to_f64()
+    val ch_total_f = (total * 3).to_f64()
+    val mse = sq_d.to_f64() / ch_total_f
+    (
+        _fmt_f64_2(exact_cnt.to_f64() * 100.0 / total_f),
+        _fmt_f64_2(tol8_cnt.to_f64() * 100.0 / total_f),
+        _fmt_f64_2(sum_d.to_f64() / ch_total_f),
+        _fmt_f64_2(_sqrt_f64(mse)),
+        _fmt_f64_2(_psnr_from_mse(mse))
+    )
+
+pub fn variety_ink_coverage_pct(pixels: [u32]) -> text:
+    val total = pixels.len()
+    if total <= 0:
+        return "0.00"
+    val bg = pixels[0] & 0xFFFFFFu32
+    var ink: i64 = 0
+    var i: i64 = 0
+    while i < total:
+        if (pixels[i] & 0xFFFFFFu32) != bg:
+            ink = ink + 1
+        i = i + 1
+    _fmt_f64_2(ink.to_f64() * 100.0 / total.to_f64())
+
+pub fn variety_compute_quality_metrics(
+    scalar_px: [u32], simd_px: [u32], gpu_px: [u32], chrome_px: [u32]
+) -> VarietyQualityMetrics:
+    val total = chrome_px.len()
+    if total <= 0 or scalar_px.len() != total or simd_px.len() != total:
+        return VarietyQualityMetrics(
+            simd_vs_scalar_exact_pct: "0.00",
+            scalar_vs_chrome_exact_pct: "0.00", scalar_vs_chrome_tol8_pct: "0.00",
+            scalar_vs_chrome_mean_delta: "255.00", scalar_vs_chrome_rmse: "255.00", scalar_vs_chrome_psnr_db: "0.00",
+            simd_vs_chrome_exact_pct: "0.00", simd_vs_chrome_tol8_pct: "0.00",
+            simd_vs_chrome_mean_delta: "255.00", simd_vs_chrome_rmse: "255.00", simd_vs_chrome_psnr_db: "0.00",
+            gpu_vs_chrome_exact_pct: "0.00", gpu_vs_chrome_tol8_pct: "0.00",
+            gpu_vs_chrome_mean_delta: "0.00", gpu_vs_chrome_rmse: "0.00", gpu_vs_chrome_psnr_db: "0.00",
+            cpu_scalar_ink_pct: "0.00", cpu_simd_ink_pct: "0.00", gpu_ink_pct: "0.00", chrome_ink_pct: "0.00"
+        )
+    val bg_sc = scalar_px[0] & 0xFFFFFFu32
+    val bg_si = simd_px[0] & 0xFFFFFFu32
+    val bg_ch = chrome_px[0] & 0xFFFFFFu32
+    var ss_exact: i64 = 0
+    var sc_exact: i64 = 0
+    var sc_tol8: i64 = 0
+    var sc_sum_d: i64 = 0
+    var sc_sq_d: i64 = 0
+    var si_exact: i64 = 0
+    var si_tol8: i64 = 0
+    var si_sum_d: i64 = 0
+    var si_sq_d: i64 = 0
+    var ink_sc: i64 = 0
+    var ink_si: i64 = 0
+    var ink_ch: i64 = 0
+    var i: i64 = 0
+    while i < total:
+        val p_sc = scalar_px[i] & 0xFFFFFFu32
+        val p_si = simd_px[i] & 0xFFFFFFu32
+        val p_ch = chrome_px[i] & 0xFFFFFFu32
+        if p_sc != bg_sc:
+            ink_sc = ink_sc + 1
+        if p_si != bg_si:
+            ink_si = ink_si + 1
+        if p_ch != bg_ch:
+            ink_ch = ink_ch + 1
+        val same_ss = p_sc == p_si
+        if same_ss:
+            ss_exact = ss_exact + 1
+        val ch_r = ((p_ch >> 16) & 0xFFu32) as i64
+        val ch_g = ((p_ch >> 8) & 0xFFu32) as i64
+        val ch_b = (p_ch & 0xFFu32) as i64
+        if p_sc == p_ch:
+            sc_exact = sc_exact + 1
+            sc_tol8 = sc_tol8 + 1
+            if same_ss:
+                si_exact = si_exact + 1
+                si_tol8 = si_tol8 + 1
+        else:
+            val sr = ((p_sc >> 16) & 0xFFu32) as i64
+            val sg = ((p_sc >> 8) & 0xFFu32) as i64
+            val sb = (p_sc & 0xFFu32) as i64
+            val dr = if sr >= ch_r: sr - ch_r else: ch_r - sr
+            val dg = if sg >= ch_g: sg - ch_g else: ch_g - sg
+            val db = if sb >= ch_b: sb - ch_b else: ch_b - sb
+            sc_sum_d = sc_sum_d + dr + dg + db
+            sc_sq_d = sc_sq_d + dr * dr + dg * dg + db * db
+            val mx = if dr >= dg and dr >= db: dr elif dg >= db: dg else: db
+            if mx <= VARIETY_TOL_DELTA:
+                sc_tol8 = sc_tol8 + 1
+            if same_ss:
+                si_sum_d = si_sum_d + dr + dg + db
+                si_sq_d = si_sq_d + dr * dr + dg * dg + db * db
+                if mx <= VARIETY_TOL_DELTA:
+                    si_tol8 = si_tol8 + 1
+        if not same_ss:
+            if p_si == p_ch:
+                si_exact = si_exact + 1
+                si_tol8 = si_tol8 + 1
+            else:
+                val ir = ((p_si >> 16) & 0xFFu32) as i64
+                val ig = ((p_si >> 8) & 0xFFu32) as i64
+                val ib = (p_si & 0xFFu32) as i64
+                val dr2 = if ir >= ch_r: ir - ch_r else: ch_r - ir
+                val dg2 = if ig >= ch_g: ig - ch_g else: ch_g - ig
+                val db2 = if ib >= ch_b: ib - ch_b else: ch_b - ib
+                si_sum_d = si_sum_d + dr2 + dg2 + db2
+                si_sq_d = si_sq_d + dr2 * dr2 + dg2 * dg2 + db2 * db2
+                val mx2 = if dr2 >= dg2 and dr2 >= db2: dr2 elif dg2 >= db2: dg2 else: db2
+                if mx2 <= VARIETY_TOL_DELTA:
+                    si_tol8 = si_tol8 + 1
+        i = i + 1
+    val total_f = total.to_f64()
+    val ch_total_f = (total * 3).to_f64()
+    val sc_mse = sc_sq_d.to_f64() / ch_total_f
+    val si_mse = si_sq_d.to_f64() / ch_total_f
+    val has_gpu = gpu_px.len() == total
+    val (gp_ex, gp_t8, gp_md, gp_rm, gp_ps) = if has_gpu:
+        variety_compute_pair_stats(gpu_px, chrome_px)
+    else:
+        ("0.00", "0.00", "0.00", "0.00", "0.00")
+    val ink_gp = if has_gpu: variety_ink_coverage_pct(gpu_px) else: "0.00"
+    VarietyQualityMetrics(
+        simd_vs_scalar_exact_pct: _fmt_f64_2(ss_exact.to_f64() * 100.0 / total_f),
+        scalar_vs_chrome_exact_pct: _fmt_f64_2(sc_exact.to_f64() * 100.0 / total_f),
+        scalar_vs_chrome_tol8_pct: _fmt_f64_2(sc_tol8.to_f64() * 100.0 / total_f),
+        scalar_vs_chrome_mean_delta: _fmt_f64_2(sc_sum_d.to_f64() / ch_total_f),
+        scalar_vs_chrome_rmse: _fmt_f64_2(_sqrt_f64(sc_mse)),
+        scalar_vs_chrome_psnr_db: _fmt_f64_2(_psnr_from_mse(sc_mse)),
+        simd_vs_chrome_exact_pct: _fmt_f64_2(si_exact.to_f64() * 100.0 / total_f),
+        simd_vs_chrome_tol8_pct: _fmt_f64_2(si_tol8.to_f64() * 100.0 / total_f),
+        simd_vs_chrome_mean_delta: _fmt_f64_2(si_sum_d.to_f64() / ch_total_f),
+        simd_vs_chrome_rmse: _fmt_f64_2(_sqrt_f64(si_mse)),
+        simd_vs_chrome_psnr_db: _fmt_f64_2(_psnr_from_mse(si_mse)),
+        gpu_vs_chrome_exact_pct: gp_ex,
+        gpu_vs_chrome_tol8_pct: gp_t8,
+        gpu_vs_chrome_mean_delta: gp_md,
+        gpu_vs_chrome_rmse: gp_rm,
+        gpu_vs_chrome_psnr_db: gp_ps,
+        cpu_scalar_ink_pct: _fmt_f64_2(ink_sc.to_f64() * 100.0 / total_f),
+        cpu_simd_ink_pct: _fmt_f64_2(ink_si.to_f64() * 100.0 / total_f),
+        gpu_ink_pct: ink_gp,
+        chrome_ink_pct: _fmt_f64_2(ink_ch.to_f64() * 100.0 / total_f)
+    )
+
+fn _draw_rect_into(buf: [u32], bw: i32, bh: i32, x: i32, y: i32, w: i32, h: i32, color: u32) -> [u32]:
+    var out = buf
+    var py = y
+    val y1 = y + h
+    val x1 = x + w
+    while py < y1:
+        if py >= 0 and py < bh:
+            var px = x
+            while px < x1:
+                if px >= 0 and px < bw:
+                    out[py * bw + px] = color
+                px = px + 1
+        py = py + 1
+    out
+
+fn _draw_text_5x7_into(buf: [u32], bw: i32, bh: i32, x: i32, y: i32, label: text, color: u32, scale: i32) -> [u32]:
+    var out = buf
+    var cx = x
+    val cps = text_codepoints(label)
+    var i = 0
+    while i < cps.len():
+        val code = cps[i] as i32
+        val gi = glyph_index_for_char_code(code)
+        var gy = 0
+        while gy < 7:
+            val bits = glyph_row_bits(gi, gy)
+            var gx = 0
+            while gx < 5:
+                if ((bits >> (4 - gx)) & 1) != 0:
+                    var sy = 0
+                    while sy < scale:
+                        val py = y + gy * scale + sy
+                        if py >= 0 and py < bh:
+                            var sx = 0
+                            while sx < scale:
+                                val px = cx + gx * scale + sx
+                                if px >= 0 and px < bw:
+                                    out[py * bw + px] = color
+                                sx = sx + 1
+                        sy = sy + 1
+                gx = gx + 1
+            gy = gy + 1
+        cx = cx + 6 * scale
+        i = i + 1
+    out
+
+fn _downsample_panel(src: [u32], sw: i32, sh: i32, tw: i32, th: i32) -> [u32]:
+    var dst: [u32] = [0xFF000000u32; tw * th]
+    if sw <= 0 or sh <= 0 or src.len() != (sw as i64) * (sh as i64):
+        return dst
+    var ty = 0
+    while ty < th:
+        val sy = ((ty as i64) * (sh as i64) / (th as i64)) as i32
+        val src_row = sy * sw
+        val dst_row = ty * tw
+        var tx = 0
+        while tx < tw:
+            val sx = ((tx as i64) * (sw as i64) / (tw as i64)) as i32
+            val px = src[src_row + sx]
+            dst[dst_row + tx] = 0xFF000000u32 | (px & 0xFFFFFFu32)
+            tx = tx + 1
+        ty = ty + 1
+    dst
+
+fn _diff_panel(a: [u32], b: [u32], w: i32, h: i32) -> [u32]:
+    val n = (w as i64) * (h as i64)
+    var out: [u32] = [0xFF141820u32; n]
+    if a.len() != n or b.len() != n:
+        return out
+    var i: i64 = 0
+    while i < n:
+        val pa = a[i]
+        val pb = b[i]
+        val ar = ((pa >> 16) & 0xFFu32) as i64
+        val ag = ((pa >> 8) & 0xFFu32) as i64
+        val ab = (pa & 0xFFu32) as i64
+        val br = ((pb >> 16) & 0xFFu32) as i64
+        val bg = ((pb >> 8) & 0xFFu32) as i64
+        val bb = (pb & 0xFFu32) as i64
+        val dr = if ar >= br: ar - br else: br - ar
+        val dg = if ag >= bg: ag - bg else: bg - ag
+        val db = if ab >= bb: ab - bb else: bb - ab
+        val d = if dr >= dg and dr >= db: dr elif dg >= db: dg else: db
+        if d <= 2:
+            val luma = ((ar + ag + ab) / 12) as u32
+            out[i] = 0xFF000000u32 | (luma << 16) | (luma << 8) | luma
+        else:
+            val amp = if d * 4 > 255: 255u32 else: (d * 4) as u32
+            out[i] = 0xFF000000u32 | (amp << 16) | (32u32 << 8) | (255u32 - amp / 2u32)
+        i = i + 1
+    out
+
+pub fn variety_build_compare_png(panels: [VarietyComparePanel], banner_title: text) -> [u8]:
+    val count = panels.len() as i32
+    val thumb_w: i32 = 440
+    val thumb_h: i32 = 275
+    val pad: i32 = 12
+    val header_h: i32 = 26
+    val row_h: i32 = header_h + thumb_h + pad
+    val cols: i32 = 4
+    val total_w: i32 = pad + cols * (thumb_w + pad)
+    val top_banner_h: i32 = 34
+    val total_h: i32 = if count > 0: top_banner_h + pad + count * row_h else: 64
+    var canvas: [u32] = [0xFF0D1117u32; (total_w as i64) * (total_h as i64)]
+    canvas = _draw_rect_into(canvas, total_w, total_h, 0, 0, total_w, top_banner_h, 0xFF161B22u32)
+    canvas = _draw_text_5x7_into(canvas, total_w, total_h, pad, 10, banner_title, 0xFFF0F6FCu32, 2)
+    var r = 0
+    while r < count:
+        val p = panels[r]
+        val y0 = top_banner_h + pad + r * row_h
+        val sc_t = _downsample_panel(p.scalar_pixels, p.width, p.height, thumb_w, thumb_h)
+        val si_t = _downsample_panel(p.simd_pixels, p.width, p.height, thumb_w, thumb_h)
+        val ch_t = _downsample_panel(p.chrome_pixels, p.width, p.height, thumb_w, thumb_h)
+        val df_t = _diff_panel(si_t, ch_t, thumb_w, thumb_h)
+        val labels = [p.fixture_id + " SCALAR", p.fixture_id + " SIMD(AVX2)", p.fixture_id + " CHROME", p.fixture_id + " DIFF(SIMD-CHR)"]
+        val colors = [0xFFF97316u32, 0xFF22C55Eu32, 0xFF06B6D4u32, 0xFFD946EFu32]
+        val bufs = [sc_t, si_t, ch_t, df_t]
+        var c = 0
+        while c < 4:
+            val x0 = pad + c * (thumb_w + pad)
+            canvas = _draw_rect_into(canvas, total_w, total_h, x0, y0, thumb_w, header_h - 4, colors[c])
+            canvas = _draw_text_5x7_into(canvas, total_w, total_h, x0 + 6, y0 + 4, labels[c], 0xFF000000u32, 2)
+            val src = bufs[c]
+            var py = 0
+            while py < thumb_h:
+                val dst_off = (y0 + header_h + py) * total_w + x0
+                val src_off = py * thumb_w
+                var px = 0
+                while px < thumb_w:
+                    canvas[dst_off + px] = src[src_off + px]
+                    px = px + 1
+                py = py + 1
+            c = c + 1
+        r = r + 1
+    encode_argb_to_png(canvas, total_w, total_h)
+
+fn _save_argb_png(pixels: [u32], w: i32, h: i32, path: text) -> text:
+    if pixels.len() != (w as i64) * (h as i64):
+        return ""
+    val png = encode_argb_to_png(pixels, w, h)
+    if not file_write_bytes(path, png):
+        return ""
+    file_hash_sha256_or_empty(path)
+
+fn _sdn_quote(s: text) -> text:
+    "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+
+fn _variety_row_line(f: VarietyFixtureReport) -> text:
+    val q = f.quality
+    var line = "    " + f.fixture_id + ", " + f.category + ", " + f.status + ", "
+    line = line + f.cpu_scalar_cold_ms + ", " + f.cpu_scalar_warm_p50_ms + ", " + f.cpu_scalar_warm_p95_ms + ", "
+    line = line + f.cpu_simd_cold_ms + ", " + f.cpu_simd_warm_p50_ms + ", " + f.cpu_simd_warm_p95_ms + ", "
+    line = line + f.gpu_backend_requested + ", " + f.gpu_status + ", " + f.gpu_readback_source + ", "
+    line = line + f.gpu_device_identity + ", " + f.gpu_backend_handle + ", "
+    line = line + f.gpu_cold_ms + ", " + f.gpu_warm_p50_ms + ", " + f.gpu_warm_p95_ms + ", "
+    line = line + f.chrome_cold_ms + ", " + f.chrome_warm_p50_ms + ", " + f.chrome_warm_p95_ms + ", "
+    line = line + q.simd_vs_scalar_exact_pct + ", "
+    line = line + q.scalar_vs_chrome_exact_pct + ", " + q.scalar_vs_chrome_tol8_pct + ", " + q.scalar_vs_chrome_mean_delta + ", " + q.scalar_vs_chrome_rmse + ", " + q.scalar_vs_chrome_psnr_db + ", "
+    line = line + q.simd_vs_chrome_exact_pct + ", " + q.simd_vs_chrome_tol8_pct + ", " + q.simd_vs_chrome_mean_delta + ", " + q.simd_vs_chrome_rmse + ", " + q.simd_vs_chrome_psnr_db + ", "
+    line = line + q.cpu_scalar_ink_pct + ", " + q.cpu_simd_ink_pct + ", " + q.chrome_ink_pct + ", "
+    line = line + _sdn_quote(f.scalar_png_sha256) + ", " + _sdn_quote(f.simd_png_sha256) + ", " + _sdn_quote(f.chrome_png_sha256) + ", " + _sdn_quote(f.compare_strip_png_sha256) + ", " + _sdn_quote(f.error_msg)
+    line
+
+pub fn variety_report_to_sdn(report: VarietyBenchReport) -> text:
+    var out = ""
+    out = out + "# 10-Website Variety Rendering Quality & Performance Report (1280x800)\n"
+    out = out + "variety_report:\n"
+    out = out + "  status: " + _sdn_quote(report.status) + "\n"
+    out = out + "  source: " + _sdn_quote(report.source) + "\n"
+    out = out + "  error_msg: " + _sdn_quote(report.error_msg) + "\n"
+    out = out + "  host_os: " + _sdn_quote(report.host_os) + "\n"
+    out = out + "  host_arch: " + _sdn_quote(report.host_arch) + "\n"
+    out = out + "  host_simd_feature: " + _sdn_quote(report.host_simd_feature) + "\n"
+    out = out + "  directx_status: " + _sdn_quote(report.gpu_probe.directx_status) + "\n"
+    out = out + "  directx_reason: " + _sdn_quote(report.gpu_probe.directx_reason) + "\n"
+    out = out + "  vulkan_status: " + _sdn_quote(report.gpu_probe.vulkan_status) + "\n"
+    out = out + "  vulkan_reason: " + _sdn_quote(report.gpu_probe.vulkan_reason) + "\n"
+    out = out + "  viewport_w: " + report.width.to_text() + "\n"
+    out = out + "  viewport_h: " + report.height.to_text() + "\n"
+    out = out + "  compare_grid_png_path: " + _sdn_quote(report.compare_grid_png_path) + "\n"
+    out = out + "  compare_grid_png_sha256: " + _sdn_quote(report.compare_grid_png_sha256) + "\n"
+    out = out + "  fixtures |fixture_id, category, status, cpu_scalar_cold_ms, cpu_scalar_warm_p50_ms, cpu_scalar_warm_p95_ms, cpu_simd_cold_ms, cpu_simd_warm_p50_ms, cpu_simd_warm_p95_ms, gpu_backend_requested, gpu_status, gpu_readback_source, gpu_device_identity, gpu_backend_handle, gpu_cold_ms, gpu_warm_p50_ms, gpu_warm_p95_ms, chrome_cold_ms, chrome_warm_p50_ms, chrome_warm_p95_ms, simd_vs_scalar_exact_pct, scalar_vs_chrome_exact_pct, scalar_vs_chrome_tol8_pct, scalar_vs_chrome_mean_delta, scalar_vs_chrome_rmse, scalar_vs_chrome_psnr_db, simd_vs_chrome_exact_pct, simd_vs_chrome_tol8_pct, simd_vs_chrome_mean_delta, simd_vs_chrome_rmse, simd_vs_chrome_psnr_db, cpu_scalar_ink_pct, cpu_simd_ink_pct, chrome_ink_pct, scalar_png_sha256, simd_png_sha256, chrome_png_sha256, compare_strip_png_sha256, error_msg|\n"
+    var i = 0
+    while i < report.fixtures.len():
+        out = out + _variety_row_line(report.fixtures[i]) + "\n"
+        i = i + 1
+    out
+
+pub fn variety_run_single_fixture(
+    spec: VarietyFixtureSpec, config: VarietyBenchConfig, gpu_probe: VarietyGpuProbeReport
+) -> (VarietyFixtureReport, VarietyComparePanel):
+    val w = config.width
+    val h = config.height
+    val html_dir = config.out_dir + "/html"
+    val _d1 = dir_create_all(config.out_dir)
+    val _d2 = dir_create_all(html_dir)
+    val html_path = html_dir + "/" + spec.id + ".html"
+    val _wh = file_write(html_path, spec.html)
+
+    val scalar_run = _run_engine2d_timing(spec.html, spec.images, w, h, "software", config.warmup_iters, config.warm_iters, false)
+    val simd_run = _run_engine2d_timing(spec.html, spec.images, w, h, "cpu_simd", config.warmup_iters, config.warm_iters, false)
+
+    var gpu_req = "vulkan"
+    var gpu_status = "ENVIRONMENT_BLOCKED_NO_HOST_VK_ICD"
+    var gpu_readback = "ENVIRONMENT_BLOCKED_NO_HOST_VK_ICD"
+    var gpu_dev = "0"
+    var gpu_hdl = "0"
+    var gpu_cold = "0.00"
+    var gpu_p50 = "0.00"
+    var gpu_p95 = "0.00"
+    var gpu_pixels: [u32] = []
+    if gpu_probe.directx_status == "Initialized":
+        gpu_req = "directx"
+        val dx_run = _run_engine2d_timing(spec.html, spec.images, w, h, "directx", config.warmup_iters, config.warm_iters, true)
+        if dx_run.ok:
+            gpu_status = "PASS"
+            gpu_readback = dx_run.readback_source
+            gpu_dev = dx_run.device_identity.to_text()
+            gpu_hdl = dx_run.backend_handle.to_text()
+            gpu_cold = _fmt_f64_2(dx_run.cold_ms)
+            gpu_p50 = _fmt_f64_2(dx_run.warm_p50_ms)
+            gpu_p95 = _fmt_f64_2(dx_run.warm_p95_ms)
+            gpu_pixels = dx_run.pixels
+        else:
+            gpu_status = "FALLBACK_REFUSED"
+            gpu_readback = dx_run.readback_source
+    elif gpu_probe.vulkan_status == "Initialized":
+        val vk_run = _run_engine2d_timing(spec.html, spec.images, w, h, "vulkan", config.warmup_iters, config.warm_iters, true)
+        if vk_run.ok:
+            gpu_status = "PASS"
+            gpu_readback = vk_run.readback_source
+            gpu_dev = vk_run.device_identity.to_text()
+            gpu_hdl = vk_run.backend_handle.to_text()
+            gpu_cold = _fmt_f64_2(vk_run.cold_ms)
+            gpu_p50 = _fmt_f64_2(vk_run.warm_p50_ms)
+            gpu_p95 = _fmt_f64_2(vk_run.warm_p95_ms)
+            gpu_pixels = vk_run.pixels
+        else:
+            gpu_status = "ENVIRONMENT_BLOCKED_NO_HOST_VK_ICD"
+            gpu_readback = vk_run.readback_source
+
+    val chrome_png = config.out_dir + "/" + spec.id + ".chrome.png"
+    val chrome_run = _run_chrome_capture(config.chrome_bin, spec.id, html_path, chrome_png, w, h, config.chrome_iters)
+    val scalar_png = config.out_dir + "/" + spec.id + ".cpu_scalar.png"
+    val simd_png = config.out_dir + "/" + spec.id + ".cpu_simd.png"
+    val strip_png = config.out_dir + "/" + spec.id + ".compare.png"
+
+    var err_msg = ""
+    if not scalar_run.ok:
+        err_msg = scalar_run.error_msg
+    elif not simd_run.ok:
+        err_msg = simd_run.error_msg
+    elif not chrome_run.ok:
+        err_msg = chrome_run.error_msg
+
+    var scalar_sha = ""
+    var simd_sha = ""
+    var scalar_png_bytes: [u8] = []
+    if scalar_run.ok:
+        scalar_png_bytes = encode_argb_to_png(scalar_run.pixels, w, h)
+        if file_write_bytes(scalar_png, scalar_png_bytes):
+            scalar_sha = file_hash_sha256_or_empty(scalar_png)
+    val panel = VarietyComparePanel(
+        fixture_id: spec.id,
+        width: w,
+        height: h,
+        scalar_pixels: scalar_run.pixels,
+        simd_pixels: simd_run.pixels,
+        chrome_pixels: chrome_run.pixels
+    )
+    var strip_sha = ""
+    var q = VarietyQualityMetrics(
+        simd_vs_scalar_exact_pct: "0.00",
+        scalar_vs_chrome_exact_pct: "0.00", scalar_vs_chrome_tol8_pct: "0.00",
+        scalar_vs_chrome_mean_delta: "255.00", scalar_vs_chrome_rmse: "255.00", scalar_vs_chrome_psnr_db: "0.00",
+        simd_vs_chrome_exact_pct: "0.00", simd_vs_chrome_tol8_pct: "0.00",
+        simd_vs_chrome_mean_delta: "255.00", simd_vs_chrome_rmse: "255.00", simd_vs_chrome_psnr_db: "0.00",
+        gpu_vs_chrome_exact_pct: "0.00", gpu_vs_chrome_tol8_pct: "0.00",
+        gpu_vs_chrome_mean_delta: "0.00", gpu_vs_chrome_rmse: "0.00", gpu_vs_chrome_psnr_db: "0.00",
+        cpu_scalar_ink_pct: "0.00", cpu_simd_ink_pct: "0.00", gpu_ink_pct: "0.00", chrome_ink_pct: "0.00"
+    )
+    if err_msg == "":
+        q = variety_compute_quality_metrics(scalar_run.pixels, simd_run.pixels, gpu_pixels, chrome_run.pixels)
+        if q.simd_vs_scalar_exact_pct == "100.00" and scalar_png_bytes.len() > 0:
+            if file_write_bytes(simd_png, scalar_png_bytes):
+                simd_sha = scalar_sha
+        elif simd_run.ok:
+            simd_sha = _save_argb_png(simd_run.pixels, w, h, simd_png)
+        val strip_bytes = variety_build_compare_png([panel], "VARIETY PARITY: " + spec.id + " (1280x800)")
+        if file_write_bytes(strip_png, strip_bytes):
+            strip_sha = file_hash_sha256_or_empty(strip_png)
+    elif simd_run.ok:
+        simd_sha = _save_argb_png(simd_run.pixels, w, h, simd_png)
+
+    val rep = VarietyFixtureReport(
+        fixture_id: spec.id,
+        category: spec.category,
+        status: if err_msg == "": "PASS" else: "FAIL",
+        error_msg: err_msg,
+        width: Length(value: w as i64),
+        height: Length(value: h as i64),
+        cpu_scalar_cold_ms: _fmt_f64_2(scalar_run.cold_ms),
+        cpu_scalar_warm_p50_ms: _fmt_f64_2(scalar_run.warm_p50_ms),
+        cpu_scalar_warm_p95_ms: _fmt_f64_2(scalar_run.warm_p95_ms),
+        cpu_simd_cold_ms: _fmt_f64_2(simd_run.cold_ms),
+        cpu_simd_warm_p50_ms: _fmt_f64_2(simd_run.warm_p50_ms),
+        cpu_simd_warm_p95_ms: _fmt_f64_2(simd_run.warm_p95_ms),
+        gpu_backend_requested: gpu_req,
+        gpu_status: gpu_status,
+        gpu_readback_source: gpu_readback,
+        gpu_device_identity: gpu_dev,
+        gpu_backend_handle: gpu_hdl,
+        gpu_cold_ms: gpu_cold,
+        gpu_warm_p50_ms: gpu_p50,
+        gpu_warm_p95_ms: gpu_p95,
+        chrome_cold_ms: _fmt_f64_2(chrome_run.cold_ms),
+        chrome_warm_p50_ms: _fmt_f64_2(chrome_run.warm_p50_ms),
+        chrome_warm_p95_ms: _fmt_f64_2(chrome_run.warm_p95_ms),
+        scalar_png_path: scalar_png,
+        scalar_png_sha256: scalar_sha,
+        simd_png_path: simd_png,
+        simd_png_sha256: simd_sha,
+        chrome_png_path: chrome_png,
+        chrome_png_sha256: chrome_run.png_sha256,
+        compare_strip_png_path: strip_png,
+        compare_strip_png_sha256: strip_sha,
+        quality: q
+    )
+    (rep, panel)
+
+fn _read_be32_u8(b: [u8], off: i64) -> i32:
+    (((b[off] as i64) << 24) | ((b[off + 1] as i64) << 16) | ((b[off + 2] as i64) << 8) | (b[off + 3] as i64)) as i32
+
+fn _append_stored_png_rows_2x(
+    bytes: [u8],
+    expected_w: i32,
+    start_y: i32,
+    grid_w: i32,
+    grid_row_h: i32,
+    out_pixels: [u32]
+) -> (bool, [u32]):
+    if bytes.len() < 49:
+        return (false, out_pixels)
+    if bytes[0] != 137u8 or bytes[1] != 80u8 or bytes[2] != 78u8 or bytes[3] != 71u8:
+        return (false, out_pixels)
+    if bytes[12] != 73u8 or bytes[13] != 72u8 or bytes[14] != 68u8 or bytes[15] != 82u8:
+        return (false, out_pixels)
+    if bytes[24] != 8u8 or bytes[25] != 6u8:
+        return (false, out_pixels)
+    val w = _read_be32_u8(bytes, 16)
+    val h = _read_be32_u8(bytes, 20)
+    if w != expected_w or w != grid_w * 2 or h < start_y + grid_row_h * 2 - 1:
+        return (false, out_pixels)
+    if bytes[37] != 73u8 or bytes[38] != 68u8 or bytes[39] != 65u8 or bytes[40] != 84u8:
+        return (false, out_pixels)
+    if bytes[41] != 0x78u8 or bytes[42] != 0x01u8:
+        return (false, out_pixels)
+    if (bytes[43] & 6u8) != 0u8:
+        return (false, out_pixels)
+
+    var out = out_pixels
+    var pos: i64 = 43
+    var blk_rem: i64 = 0
+    var bfinal = false
+    val blen = bytes.len()
+    val stride: i64 = 1 + (w as i64) * 4
+
+    # Skip top banner rows
+    var rem_skip: i64 = (start_y as i64) * stride
+    while rem_skip > 0:
+        if blk_rem == 0:
+            if bfinal or pos + 5 > blen:
+                return (false, out)
+            bfinal = (bytes[pos] & 1u8) != 0u8
+            blk_rem = (bytes[pos + 1] as i64) | ((bytes[pos + 2] as i64) << 8)
+            pos = pos + 5
+        val step = if rem_skip < blk_rem: rem_skip else: blk_rem
+        pos = pos + step
+        blk_rem = blk_rem - step
+        rem_skip = rem_skip - step
+
+    var gy = 0
+    while gy < grid_row_h:
+        # Skip 1-byte PNG row filter
+        var f_skip: i64 = 1
+        while f_skip > 0:
+            if blk_rem == 0:
+                if bfinal or pos + 5 > blen:
+                    return (false, out)
+                bfinal = (bytes[pos] & 1u8) != 0u8
+                blk_rem = (bytes[pos + 1] as i64) | ((bytes[pos + 2] as i64) << 8)
+                pos = pos + 5
+            val step = if f_skip < blk_rem: f_skip else: blk_rem
+            pos = pos + step
+            blk_rem = blk_rem - step
+            f_skip = f_skip - step
+
+        var gx = 0
+        while gx < grid_w:
+            if blk_rem >= 8 and pos + 8 <= blen:
+                val r = bytes[pos] as u32
+                val g = bytes[pos + 1] as u32
+                val b = bytes[pos + 2] as u32
+                val a = bytes[pos + 3] as u32
+                out.push((a << 24) | (r << 16) | (g << 8) | b)
+                pos = pos + 8
+                blk_rem = blk_rem - 8
+            else:
+                var rgba: [u32] = []
+                var bi = 0
+                while bi < 4:
+                    if blk_rem == 0:
+                        if bfinal or pos + 5 > blen:
+                            return (false, out)
+                        bfinal = (bytes[pos] & 1u8) != 0u8
+                        blk_rem = (bytes[pos + 1] as i64) | ((bytes[pos + 2] as i64) << 8)
+                        pos = pos + 5
+                    rgba.push(bytes[pos] as u32)
+                    pos = pos + 1
+                    blk_rem = blk_rem - 1
+                    bi = bi + 1
+                out.push((rgba[3] << 24) | (rgba[0] << 16) | (rgba[1] << 8) | rgba[2])
+                var odd_skip: i64 = 4
+                while odd_skip > 0:
+                    if blk_rem == 0:
+                        if bfinal or pos + 5 > blen:
+                            return (false, out)
+                        bfinal = (bytes[pos] & 1u8) != 0u8
+                        blk_rem = (bytes[pos + 1] as i64) | ((bytes[pos + 2] as i64) << 8)
+                        pos = pos + 5
+                    val ostep = if odd_skip < blk_rem: odd_skip else: blk_rem
+                    pos = pos + ostep
+                    blk_rem = blk_rem - ostep
+                    odd_skip = odd_skip - ostep
+            gx = gx + 1
+
+        if gy + 1 < grid_row_h:
+            var row_skip = stride
+            while row_skip > 0:
+                if blk_rem == 0:
+                    if bfinal or pos + 5 > blen:
+                        return (false, out)
+                    bfinal = (bytes[pos] & 1u8) != 0u8
+                    blk_rem = (bytes[pos + 1] as i64) | ((bytes[pos + 2] as i64) << 8)
+                    pos = pos + 5
+                val rstep = if row_skip < blk_rem: row_skip else: blk_rem
+                pos = pos + rstep
+                blk_rem = blk_rem - rstep
+                row_skip = row_skip - rstep
+        gy = gy + 1
+    (true, out)
+
+pub fn variety_merge_sharded_results(config: VarietyBenchConfig) -> Result<text, text>:
+    val _d = dir_create_all(config.out_dir)
+    val gpu_probe = variety_probe_gpu_backends(config.width, config.height)
+    val ids = variety_corpus_fixture_ids()
+    var rows_out: [text] = []
+    val thumb_w: i32 = 440
+    val thumb_h: i32 = 275
+    val pad: i32 = 12
+    val header_h: i32 = 26
+    val row_h: i32 = header_h + thumb_h + pad
+    val cols: i32 = 4
+    val total_w: i32 = pad + cols * (thumb_w + pad)
+    val top_banner_h: i32 = 34
+    val grid_w: i32 = total_w / 2
+    val grid_banner_h: i32 = 34
+    val grid_pad: i32 = 6
+    val grid_row_h: i32 = (row_h + 1) / 2
+
+    var overall_ok = true
+    var overall_err = ""
+    var i = 0
+    while i < ids.len():
+        val fid = ids[i]
+        val row_path = config.out_dir + "/rows/" + fid + ".row.txt"
+        if not file_exists(row_path):
+            overall_ok = false
+            overall_err = "missing row file: " + row_path
+        else:
+            rows_out.push(file_read(row_path).trim_end())
+        i = i + 1
+
+    val sdn_header = _variety_merge_sdn_text(config, gpu_probe, rows_out, overall_ok, overall_err, "")
+    if config.out_sdn_path != "":
+        val _w0 = file_write(config.out_sdn_path, sdn_header)
+
+    var grid_sha = ""
+    if overall_ok and config.compare_grid_png_path != "":
+        # Stream banner + downsampled strip rows sequentially via push() to avoid
+        # 5.7M random-access array mutations and CRC-heavy PNG decode in the interpreter.
+        val banner_h_full = top_banner_h + pad
+        val grid_h: i32 = grid_banner_h + grid_pad + (ids.len() as i32) * grid_row_h
+        var banner_px: [u32] = [0xFF0D1117u32; (grid_w as i64) * ((grid_banner_h + grid_pad) as i64)]
+        banner_px = _draw_rect_into(banner_px, grid_w, grid_banner_h + grid_pad, 0, 0, grid_w, grid_banner_h, 0xFF161B22u32)
+        banner_px = _draw_text_5x7_into(banner_px, grid_w, grid_banner_h + grid_pad, 8, 10, "SIMPLE BROWSER 10-SITE VARIETY PARITY: SCALAR vs SIMD(AVX2) vs CHROME vs DIFF", 0xFFF0F6FCu32, 1)
+        var canvas: [u32] = banner_px
+        i = 0
+        while i < ids.len():
+            val fid = ids[i]
+            val strip_path = config.out_dir + "/" + fid + ".compare.png"
+            print "merge: packing strip " + fid
+            if not file_exists(strip_path):
+                overall_ok = false
+                if overall_err == "":
+                    overall_err = "missing strip PNG: " + strip_path
+                break
+            val raw_bytes = file_read_bytes(strip_path)
+            val fast_res = _append_stored_png_rows_2x(raw_bytes, total_w, banner_h_full, grid_w, grid_row_h, canvas)
+            if fast_res.0:
+                canvas = fast_res.1
+            else:
+                match decode_png_to_argb(raw_bytes):
+                    Ok(strip_img):
+                        if strip_img.width == total_w and strip_img.height >= banner_h_full + row_h:
+                            val src_y0 = banner_h_full
+                            var gy = 0
+                            while gy < grid_row_h:
+                                val sy = src_y0 + gy * 2
+                                val row_off = sy * total_w
+                                var gx = 0
+                                while gx < grid_w:
+                                    val sx = gx * 2
+                                    canvas.push(strip_img.pixels[row_off + sx])
+                                    gx = gx + 1
+                                gy = gy + 1
+                        else:
+                            overall_ok = false
+                            overall_err = "strip PNG extent mismatch: " + strip_path
+                    Err(msg):
+                        overall_ok = false
+                        overall_err = "strip PNG decode failed: " + msg
+            i = i + 1
+        if overall_ok:
+            print "merge: encoding compare grid " + grid_w.to_text() + "x" + grid_h.to_text()
+            val grid_bytes = encode_argb_to_png(canvas, grid_w, grid_h)
+            if file_write_bytes(config.compare_grid_png_path, grid_bytes):
+                grid_sha = file_hash_sha256_or_empty(config.compare_grid_png_path)
+            else:
+                overall_ok = false
+                overall_err = "failed to write compare grid PNG"
+
+    val out = _variety_merge_sdn_text(config, gpu_probe, rows_out, overall_ok, overall_err, grid_sha)
+    if config.out_sdn_path != "":
+        val _w = file_write(config.out_sdn_path, out)
+    if not overall_ok:
+        return Err(overall_err)
+    Ok(out)
+
+fn _variety_merge_sdn_text(
+    config: VarietyBenchConfig,
+    gpu_probe: VarietyGpuProbeReport,
+    rows_out: [text],
+    overall_ok: bool,
+    overall_err: text,
+    grid_sha: text
+) -> text:
+    var out = ""
+    out = out + "# 10-Website Variety Rendering Quality & Performance Report (1280x800)\n"
+    out = out + "variety_report:\n"
+    out = out + "  status: " + _sdn_quote(if overall_ok: "PASS" else: "FAIL") + "\n"
+    out = out + "  source: \"measured\"\n"
+    out = out + "  error_msg: " + _sdn_quote(overall_err) + "\n"
+    out = out + "  host_os: " + _sdn_quote(host_os()) + "\n"
+    out = out + "  host_arch: " + _sdn_quote(host_arch()) + "\n"
+    out = out + "  host_simd_feature: " + _sdn_quote(gpu_probe.host_simd_feature) + "\n"
+    out = out + "  directx_status: " + _sdn_quote(gpu_probe.directx_status) + "\n"
+    out = out + "  directx_reason: " + _sdn_quote(gpu_probe.directx_reason) + "\n"
+    out = out + "  vulkan_status: " + _sdn_quote(gpu_probe.vulkan_status) + "\n"
+    out = out + "  vulkan_reason: " + _sdn_quote(gpu_probe.vulkan_reason) + "\n"
+    out = out + "  viewport_w: " + config.width.to_text() + "\n"
+    out = out + "  viewport_h: " + config.height.to_text() + "\n"
+    out = out + "  compare_grid_png_path: " + _sdn_quote(config.compare_grid_png_path) + "\n"
+    out = out + "  compare_grid_png_sha256: " + _sdn_quote(grid_sha) + "\n"
+    out = out + "  fixtures |fixture_id, category, status, cpu_scalar_cold_ms, cpu_scalar_warm_p50_ms, cpu_scalar_warm_p95_ms, cpu_simd_cold_ms, cpu_simd_warm_p50_ms, cpu_simd_warm_p95_ms, gpu_backend_requested, gpu_status, gpu_readback_source, gpu_device_identity, gpu_backend_handle, gpu_cold_ms, gpu_warm_p50_ms, gpu_warm_p95_ms, chrome_cold_ms, chrome_warm_p50_ms, chrome_warm_p95_ms, simd_vs_scalar_exact_pct, scalar_vs_chrome_exact_pct, scalar_vs_chrome_tol8_pct, scalar_vs_chrome_mean_delta, scalar_vs_chrome_rmse, scalar_vs_chrome_psnr_db, simd_vs_chrome_exact_pct, simd_vs_chrome_tol8_pct, simd_vs_chrome_mean_delta, simd_vs_chrome_rmse, simd_vs_chrome_psnr_db, cpu_scalar_ink_pct, cpu_simd_ink_pct, chrome_ink_pct, scalar_png_sha256, simd_png_sha256, chrome_png_sha256, compare_strip_png_sha256, error_msg|\n"
+    var ri = 0
+    while ri < rows_out.len():
+        out = out + rows_out[ri] + "\n"
+        ri = ri + 1
+    out
+
+pub fn variety_run_full_corpus(config: VarietyBenchConfig) -> VarietyBenchReport:
+    val _d = dir_create_all(config.out_dir)
+    val _dr = dir_create_all(config.out_dir + "/rows")
+    val gpu_probe = variety_probe_gpu_backends(config.width, config.height)
+    val fixtures = variety_corpus_fixtures_filtered(config.only_fixture)
+    var reports: [VarietyFixtureReport] = []
+    var panels: [VarietyComparePanel] = []
+    var overall_ok = true
+    var overall_err = ""
+    var i = 0
+    while i < fixtures.len():
+        val spec = fixtures[i]
+        val (rep, panel) = variety_run_single_fixture(spec, config, gpu_probe)
+        val _wr = file_write(config.out_dir + "/rows/" + spec.id + ".row.txt", _variety_row_line(rep))
+        if rep.status != "PASS":
+            overall_ok = false
+            if overall_err == "":
+                overall_err = rep.error_msg
+        else:
+            panels.push(panel)
+        reports.push(rep)
+        i = i + 1
+
+    var grid_sha = ""
+    if config.only_fixture == "" and panels.len() > 0 and config.compare_grid_png_path != "":
+        val grid_bytes = variety_build_compare_png(panels, "SIMPLE BROWSER 10-SITE VARIETY PARITY: SCALAR vs SIMD(AVX2) vs CHROME vs DIFF")
+        if file_write_bytes(config.compare_grid_png_path, grid_bytes):
+            grid_sha = file_hash_sha256_or_empty(config.compare_grid_png_path)
+        else:
+            overall_ok = false
+            if overall_err == "":
+                overall_err = "failed to write compare grid PNG"
+
+    val full = VarietyBenchReport(
+        status: if overall_ok: "PASS" else: "FAIL",
+        source: "measured",
+        error_msg: overall_err,
+        host_os: host_os(),
+        host_arch: host_arch(),
+        host_simd_feature: gpu_probe.host_simd_feature,
+        gpu_probe: gpu_probe,
+        width: config.width,
+        height: config.height,
+        compare_grid_png_path: config.compare_grid_png_path,
+        compare_grid_png_sha256: grid_sha,
+        fixtures: reports
+    )
+    if config.only_fixture == "" and config.out_sdn_path != "":
+        val _w = file_write(config.out_sdn_path, variety_report_to_sdn(full))
+    full
+
+fn main():
+    var cfg = variety_default_config()
+    var merge_mode = false
+    val args = cli_get_args()
+    var i = 0
+    while i < args.len():
+        val a = args[i]
+        if a == "--merge":
+            merge_mode = true
+        elif a.starts_with("--only="):
+            cfg.only_fixture = a.substring(7)
+        elif a.starts_with("--out-dir="):
+            cfg.out_dir = a.substring(10)
+            cfg.out_sdn_path = cfg.out_dir + "/web_variety_quality_perf.sdn"
+            cfg.compare_grid_png_path = cfg.out_dir + "/web_variety_compare_grid.png"
+        elif a.starts_with("--warm-iters="):
+            val n = a.substring(13).to_int() ?? 2
+            if n > 0:
+                cfg.warm_iters = n
+        elif a.starts_with("--chrome-iters="):
+            val n = a.substring(15).to_int() ?? 2
+            if n > 0:
+                cfg.chrome_iters = n
+        i = i + 1
+    if merge_mode:
+        match variety_merge_sharded_results(cfg):
+            Ok(sdn):
+                print sdn
+            Err(err):
+                print "VARIETY_MERGE_FAIL: " + err
+                cli_exit(1)
+        return
+    val rep = variety_run_full_corpus(cfg)
+    print variety_report_to_sdn(rep)
+    if rep.status != "PASS":
+        print "VARIETY_FAIL: " + rep.error_msg
+        cli_exit(1)

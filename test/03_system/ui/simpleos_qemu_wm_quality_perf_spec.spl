@@ -1,0 +1,280 @@
+"""
+# SimpleOS QEMU WM Rendering Quality & Performance System Spec
+
+Verifies:
+1. Carbon 1280x800 HD & 640x400 BGA rendering with studio_icon_catalog_v2
+   60-icon dock glyphs, geometric - [] x controls, 1px focus borders, and
+   Golden Layering (>= 97% opaque content wells, 0px blur behind text) across
+   liquid_dark, liquid_light, aqua_light, and aqua_dark.
+2. Emitted PNG captures (1280x800 x 4 themes + 640x400 BGA) in both
+   C:/dev/wt/captures-20261216/simpleos_qemu_wm/ and
+   C:/dev/wt/repos-20261216/simple-os/doc/screenshots/qemu_wm/, plus distinct
+   color P6 PPM validation logic matching screen_ppm_distinct_colors.spl.
+3. C0 (Scalar BGA), C1 (MMX/SSE2/AVX2 SIMD BGA), and C2 (SIMD retained
+   dirty-rect BGA) bit-exactness (0 pixel diff) and performance reduction.
+4. IVSHMEM Host-GPU DrawIR v3 canonical build/encode/decode roundtrip +
+   VulkanCompositorBackend.is_available() == false in-guest honesty contract +
+   VenusGuestSession environment block classification.
+5. simpleos-wm-qualification-bundle-v1 SDN artifacts & OVMF/ESP honesty status
+   (qemu_live_boot: ENVIRONMENT_BLOCKED_NO_PREBUILT_ESP) plus README & Lane 4
+   doc/screenshots/host_wm preservation.
+"""
+
+use std.spec.{describe, it, expect, assert_true}
+use std.io_runtime.{file_exists, file_read, file_read_bytes}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use common.ui.studio_chrome_v2.{studio_chrome_palette_v2}
+use common.ui.studio_icon_catalog_v2.{studio_icon_all_60_app_specs, studio_icon_spec_by_id_v2}
+use common.ui.liquid_glass_optical.{liquid_wcag_contrast_milli}
+use nogc_sync_mut.ui.studio_icon_renderer.{draw_studio_app_icon, draw_studio_action_icon}
+use nogc_sync_mut.gpu.engine2d.simd_kernels.{
+    host_simd_level,
+    engine2d_simd_level_name,
+    _scalar_fill_row,
+    rt_engine2d_simd_fill_span_u32,
+    rt_engine2d_simd_copy_span_u32,
+    engine2d_simd_fill_buffer_u32
+}
+use common.ui.draw_ir.{
+    DRAW_IR_BACKEND_GPU,
+    DRAW_IR_SCHEMA_VERSION,
+    draw_ir_rect,
+    draw_ir_text,
+    draw_ir_embedding_config,
+    draw_ir_batch,
+    draw_ir_composition
+}
+use std.common.gpu.simpleos_host_gpu_draw_ir.{
+    simpleos_host_gpu_draw_ir_encode,
+    simpleos_host_gpu_draw_ir_decode
+}
+use os.compositor.cpu_render_modes.{
+    CpuSceneWindow,
+    CpuDesktopRenderer,
+    RENDER_MODE_C0_SCALAR_ORACLE,
+    RENDER_MODE_C1_SIMD_FULL,
+    RENDER_MODE_C2_SIMD_RETAINED
+}
+use os.compositor.vulkan_compositor_backend.{VulkanCompositorBackend}
+use os.compositor.venus_guest_pipeline.{
+    VenusPreflightProbe,
+    VenusGuestSession,
+    classify_venus_preflight
+}
+use os.compositor.wm_qualification_bundle.{
+    WM_QUAL_BUNDLE_SCHEMA,
+    verify_qualification_bundle_dir
+}
+
+fn _read_u32_be(b: [u8], off: i64) -> i64:
+    ((b[off].to_i64() << 24) | (b[off + 1].to_i64() << 16) | (b[off + 2].to_i64() << 8) | b[off + 3].to_i64())
+
+fn _png_dims(path: text) -> (bool, i64, i64):
+    if not file_exists(path):
+        return (false, 0, 0)
+    val bytes = file_read_bytes(path)
+    if bytes.len() < 24:
+        return (false, 0, 0)
+    val sig_ok = bytes[0] == 137u8 and bytes[1] == 80u8 and bytes[2] == 78u8 and bytes[3] == 71u8
+    if not sig_ok:
+        return (false, 0, 0)
+    (true, _read_u32_be(bytes, 16), _read_u32_be(bytes, 20))
+
+fn _rgb(r: i64, g: i64, b: i64) -> u32:
+    (255u32 << 24) | ((r & 255).to_u32() << 16) | ((g & 255).to_u32() << 8) | (b & 255).to_u32()
+
+fn _count_distinct_p6_sample(pixels: [u32], width: i32, height: i32) -> i64:
+    # Mirrors screen_ppm_distinct_colors.spl P6 RGB distinct-color non-blank check
+    var seen: [i64] = []
+    var i: i64 = 0
+    val n = pixels.len().to_i64()
+    val step: i64 = if n > 4096: 19 else: 1
+    while i < n and seen.len().to_i64() < 64:
+        val px = pixels[i]
+        val r = ((px >> 16) & 255u32).to_i64()
+        val g = ((px >> 8) & 255u32).to_i64()
+        val b = (px & 255u32).to_i64()
+        val color = r * 65536 + g * 256 + b
+        if not seen.contains(color):
+            seen.push(color)
+        i = i + step
+    seen.len().to_i64()
+
+describe "SimpleOS QEMU WM Rendering Quality & Performance":
+    it "verifies studio_icon_catalog_v2 dock glyphs, Golden Layering, and live Engine2D rendering across 4 themes":
+        val all_60 = studio_icon_all_60_app_specs()
+        expect(all_60.len()).to_equal(60)
+        val dock_ids = ["browser", "ide", "terminal", "files", "caret_suite", "debugger", "compiler", "settings"]
+        for id in dock_ids:
+            val sp = studio_icon_spec_by_id_v2(id)
+            expect(sp.app_id).to_equal(id)
+            assert_true(sp.tui_badge.len() == 2)
+
+        for tid in ["liquid_dark", "liquid_light", "aqua_light", "aqua_dark"]:
+            val pal = studio_chrome_palette_v2(tid)
+            val well_alpha = ((pal.content_well >> 24) & 255u32).to_i64()
+            assert_true(well_alpha >= 247)
+            val body_contrast = liquid_wcag_contrast_milli(pal.text_primary, pal.content_well).to_i64()
+            val muted_contrast = liquid_wcag_contrast_milli(pal.text_secondary, pal.content_well).to_i64()
+            assert_true(body_contrast >= 7000)
+            assert_true(muted_contrast >= 4500)
+
+        # Live Engine2D render of dock glyphs + geometric - [] x controls + opaque well
+        var eng = Engine2D.create_with_backend(560, 120, "software")
+        val pal = studio_chrome_palette_v2("liquid_dark")
+        eng.draw_gradient_rect(0, 0, 560, 120, pal.wallpaper_top, pal.wallpaper_bot)
+        eng.draw_rounded_rect(12, 10, 536, 98, 18, pal.content_well)
+        eng.draw_rounded_rect_outline(12, 10, 536, 98, 18, pal.accent, 1)
+        draw_studio_action_icon(eng, "minimize", 456, 18, 16, pal.ctrl_fg)
+        draw_studio_action_icon(eng, "maximize", 484, 18, 16, pal.ctrl_fg)
+        draw_studio_action_icon(eng, "close", 512, 18, 16, _rgb(255, 255, 255))
+        var idx: i64 = 0
+        for id in dock_ids:
+            draw_studio_app_icon(eng, id, "liquid_dark", 26 + idx * 62, 46, 44)
+            idx = idx + 1
+        val px = eng.read_pixels()
+        eng.shutdown()
+        val distinct = _count_distinct_p6_sample(px, 560, 120)
+        assert_true(distinct > 10)
+
+        # Verify blank uniform buffer fails distinct > 1 check (negative control)
+        var blank: [u32] = [_rgb(0, 0, 0); 64]
+        expect(_count_distinct_p6_sample(blank, 8, 8)).to_equal(1)
+
+    it "verifies C0 Scalar, C1 SIMD (MMX/SSE2/AVX2), and C2 Retained Dirty-Rect BGA bit-exactness":
+        val w: i32 = 64
+        val h: i32 = 40
+        val win0 = CpuSceneWindow(id: 1, x: 4, y: 4, w: 24, h: 18, z_order: 0, opaque: true, color: 0xFF0D1322u32, halo_radius: 2, generation: 1, surface_ready: true)
+        val win1 = CpuSceneWindow(id: 2, x: 20, y: 6, w: 32, h: 24, z_order: 1, opaque: true, color: 0xFF141D31u32, halo_radius: 2, generation: 1, surface_ready: true)
+        val win1_moved = CpuSceneWindow(id: 2, x: 24, y: 8, w: 32, h: 24, z_order: 1, opaque: true, color: 0xFF141D31u32, halo_radius: 2, generation: 2, surface_ready: true)
+
+        var r_c0 = CpuDesktopRenderer.new(w, h, 0xFF080E1Cu32)
+        r_c0.set_scene(0xFF080E1Cu32, [win0, win1])
+        val st_c0_a = r_c0.render_frame(RENDER_MODE_C0_SCALAR_ORACLE, true, "ui:14")
+        r_c0.set_scene(0xFF080E1Cu32, [win0, win1_moved])
+        val st_c0_b = r_c0.render_frame(RENDER_MODE_C0_SCALAR_ORACLE, true, "ui:14")
+
+        var r_c1 = CpuDesktopRenderer.new(w, h, 0xFF080E1Cu32)
+        r_c1.set_scene(0xFF080E1Cu32, [win0, win1])
+        val _st_c1_a = r_c1.render_frame(RENDER_MODE_C1_SIMD_FULL, true, "ui:14")
+        r_c1.set_scene(0xFF080E1Cu32, [win0, win1_moved])
+        val st_c1_b = r_c1.render_frame(RENDER_MODE_C1_SIMD_FULL, true, "ui:14")
+
+        var r_c2 = CpuDesktopRenderer.new(w, h, 0xFF080E1Cu32)
+        r_c2.set_scene(0xFF080E1Cu32, [win0, win1])
+        val _st_c2_a = r_c2.render_frame(RENDER_MODE_C2_SIMD_RETAINED, true, "ui:14")
+        r_c2.set_scene(0xFF080E1Cu32, [win0, win1_moved])
+        val st_c2_b = r_c2.render_frame(RENDER_MODE_C2_SIMD_RETAINED, true, "ui:14")
+
+        expect(st_c0_a.simd_dispatches).to_equal(0)
+        expect(st_c0_b.simd_dispatches).to_equal(0)
+        assert_true(st_c1_b.simd_dispatches > 0)
+        assert_true(st_c2_b.bytes_copied < st_c1_b.bytes_copied)
+        expect(st_c2_b.full_redraw_used).to_be(false)
+
+        var i: i32 = 0
+        while i < r_c0.framebuffer.len():
+            expect(r_c1.framebuffer[i]).to_equal(r_c0.framebuffer[i])
+            expect(r_c2.framebuffer[i]).to_equal(r_c0.framebuffer[i])
+            i = i + 1
+
+        # Verify native SIMD span fill & copy match scalar fill
+        var s_buf: [u32] = [0u32; 256]
+        _scalar_fill_row(s_buf, 0, 256, 0xFF1472E6u32.to_i64())
+        var v_buf = engine2d_simd_fill_buffer_u32(256, 0u32)
+        v_buf = rt_engine2d_simd_fill_span_u32(v_buf, 0, 256, 0xFF1472E6u32)
+        var cp_buf = engine2d_simd_fill_buffer_u32(256, 0u32)
+        cp_buf = rt_engine2d_simd_copy_span_u32(cp_buf, 0, v_buf, 0, 256)
+        var k: i32 = 0
+        while k < 256:
+            expect(v_buf[k]).to_equal(s_buf[k])
+            expect(cp_buf[k]).to_equal(s_buf[k])
+            k = k + 1
+
+        val h_lvl = host_simd_level()
+        assert_true(engine2d_simd_level_name(h_lvl) != "")
+
+    it "verifies IVSHMEM Host-GPU DrawIR roundtrip and VulkanCompositorBackend + Venus honesty contracts":
+        val cmds = [
+            draw_ir_rect("wallpaper", 0, 0, 1280, 800, 0xFF080E1Cu32),
+            draw_ir_rect("menubar", 0, 0, 1280, 30, 0xAE11192Cu32),
+            draw_ir_text("menubar_title", 42, 6, "SimpleOS Simple Browser", 0xFFF5F8FFu32),
+            draw_ir_rect("win_browser_well", 408, 90, 848, 598, 0xFF0D1322u32)
+        ]
+        val emb = draw_ir_embedding_config("simpleos-qemu-wm", "desktop_root", 0, 0, 1280, 800, 0, 1000, true)
+        val batch = draw_ir_batch("qemu-wm-frame-0", DRAW_IR_BACKEND_GPU, emb, cmds)
+        val comp = draw_ir_composition("simpleos-qemu-wm-1280x800", "simpleos_desktop_hd", DRAW_IR_BACKEND_GPU, [batch])
+        expect(comp.schema).to_equal(DRAW_IR_SCHEMA_VERSION)
+
+        val enc = simpleos_host_gpu_draw_ir_encode(comp, 65536, 1024)
+        expect(enc.ok).to_be(true)
+        expect(enc.command_count).to_equal(4)
+        val dec = simpleos_host_gpu_draw_ir_decode(enc.bytes, 65536, 1024)
+        expect(dec.ok).to_be(true)
+
+        # In-guest Vulkan honesty contract: is_available() MUST be false without verified Venus session
+        var vk = VulkanCompositorBackend.create_from_env(1280, 800)
+        expect(vk.is_available()).to_be(false)
+        expect(vk.unavailable_reason()).to_contain("qemu_only")
+        vk.clear(0xFF080E1Cu32)
+        vk.fill_rect(0, 0, 100, 50, 0xFF1472E6u32)
+        vk.present()
+        expect(vk.rejected_op_count()).to_equal(3)
+        expect(vk.last_rejection()).to_contain("not_implemented")
+
+        # Venus preflight without host Vulkan ICD MUST report ENVIRONMENT_BLOCKED
+        val env_probe = VenusPreflightProbe(
+            qemu_version: "8.2.2",
+            has_virtio_gpu_gl: true,
+            has_venus_flag: false,
+            has_render_node: true,
+            has_host_vulkan: false,
+            summary: "host_vulkan_icd_absent"
+        )
+        expect(classify_venus_preflight(env_probe)).to_equal("ENVIRONMENT_BLOCKED")
+        var session = VenusGuestSession.new(true, true)
+        expect(session.initialize(env_probe)).to_contain("h1-daemon-active")
+        expect(session.is_ready()).to_be(false)
+
+    it "verifies emitted 1280x800 & 640x400 PNGs, qualification SDN bundles, and simple-os repo outputs":
+        val cap_dir = "C:/dev/wt/captures-20261216/simpleos_qemu_wm"
+        val repo_dir = "C:/dev/wt/repos-20261216/simple-os"
+        val doc_dir = repo_dir + "/doc/screenshots/qemu_wm"
+
+        val hd_files = [
+            "simpleos_qemu_wm_liquid_dark_1280x800.png",
+            "simpleos_qemu_wm_liquid_light_1280x800.png",
+            "simpleos_qemu_wm_aqua_light_1280x800.png",
+            "simpleos_qemu_wm_aqua_dark_1280x800.png"
+        ]
+        for base_dir in [cap_dir, doc_dir]:
+            for f in hd_files:
+                val info = _png_dims(base_dir + "/" + f)
+                expect(info.0).to_be(true)
+                expect(info.1).to_equal(1280)
+                expect(info.2).to_equal(800)
+            val bga = _png_dims(base_dir + "/simpleos_qemu_wm_640x400_bga.png")
+            expect(bga.0).to_be(true)
+            expect(bga.1).to_equal(640)
+            expect(bga.2).to_equal(400)
+
+            val sdn_path = base_dir + "/simpleos_qemu_wm_qualification.sdn"
+            expect(file_exists(sdn_path)).to_be(true)
+            val sdn = file_read(sdn_path)
+            expect(sdn).to_contain(WM_QUAL_BUNDLE_SCHEMA)
+            expect(sdn).to_contain("qemu_live_boot: \"ENVIRONMENT_BLOCKED_NO_PREBUILT_ESP\"")
+            expect(sdn).to_contain("vulkan_backend_is_available: false")
+            expect(sdn).to_contain("host_vulkan_status: \"ENVIRONMENT_BLOCKED\"")
+            expect(sdn).to_contain("c1_diff_vs_c0_pixels: 0")
+            expect(sdn).to_contain("c2_diff_vs_c0_pixels: 0")
+
+        for b in ["C0", "C1", "C2", "V1"]:
+            val bdir = cap_dir + "/bundles/4fc85ff/qemu-wm-1280x800-run01/" + b + "/W2"
+            expect(verify_qualification_bundle_dir(bdir)).to_be(true)
+
+        # Verify simple-os/compositor/desktop_visual_qualification.spl, README.md, and Lane 4 host_wm preservation
+        expect(file_exists(repo_dir + "/compositor/desktop_visual_qualification.spl")).to_be(true)
+        val readme = file_read(repo_dir + "/README.md")
+        expect(readme).to_contain("doc/screenshots/qemu_wm/simpleos_qemu_wm_liquid_dark_1280x800.png")
+        expect(readme).to_contain("doc/screenshots/host_wm/host_wm_liquid_dark.png")
+        expect(file_exists(repo_dir + "/doc/screenshots/host_wm/host_wm_quality_perf.sdn")).to_be(true)
