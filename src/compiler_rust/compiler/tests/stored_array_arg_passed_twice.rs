@@ -37,6 +37,21 @@ fn keep(a: [i64]) -> Q:
 fn ret_twice(v: [i64]) -> P:
     mk(v, v)
 
+fn ret_local(v: [i64]) -> P:
+    val w = mk(v, v)
+    w
+
+fn poke(p: P) -> i64:
+    var q = p
+    q.b[0] = 9
+    q.a[0]
+
+fn fresh_from(xs: [i64]) -> [i64]:
+    var out: [i64] = []
+    for x in xs:
+        out.push(x + 1)
+    out
+
 fn addret(mut xs: [i64], ys: [i64]) -> i64:
     xs.push(9)
     xs.len() * 100 + ys.len()
@@ -107,4 +122,22 @@ fn returned_result_of_a_twice_passed_parameter_keeps_fields_distinct() {
 fn writing_callee_called_with_one_buffer_twice_matches_interpreter() {
     // interpreter: 302 (verbatim from stored_array_values.rs)
     assert_eq!(run("    var b: [i64] = [1, 2]\n    val r = addret(b, b)\n    b.push(3)\n    r\n"), 302);
+}
+
+#[test]
+fn returned_local_result_of_a_twice_passed_parameter_keeps_fields_distinct() {
+    // interpreter: 1
+    assert_eq!(run("    var w = ret_local([1, 2])\n    w.b[0] = 9\n    w.a[0]\n"), 1);
+}
+
+#[test]
+fn nested_call_result_keeps_fields_distinct() {
+    // interpreter: 1
+    assert_eq!(run("    val v = [1, 2]\n    poke(mk(v, v))\n"), 1);
+}
+
+#[test]
+fn iterated_argument_result_written_keeps_source() {
+    // interpreter: 31 (out = [2, 3, 0]; v keeps 2 elements)
+    assert_eq!(run("    val v = [1, 2]\n    var out = fresh_from(v)\n    out.push(0)\n    out[1] * 10 + v.len() - 1\n"), 31);
 }

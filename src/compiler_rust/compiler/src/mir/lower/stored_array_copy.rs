@@ -18,10 +18,10 @@
 //!   a non-`mut` parameter of an in-module function that keeps it without
 //!   writing it in place (`wrap(a)`; a callee that writes its parameter shares
 //!   the caller's array, as the tree-walk interpreter does); globals keep the
-//!   base behaviour; the result of such a call (non-scalar) holds the kept
-//!   arguments, so the call's holder (`var w = mk(v, v)`) is checked like a
-//!   container's, and with no holder in sight (`return mk(v, v)`) one place
-//!   kept twice by the same call is copied outright;
+//!   base behaviour; when the parameter may reach a non-scalar result, the
+//!   place the call is stored at (`var w = mk(v)`) is checked like a
+//!   container holder, and one place kept twice by the same call
+//!   (`mk(v, v)`) is copied outright after its first occurrence;
 //!   a `push`/`append`/`insert`/`unshift` argument is stored too;
 //! * and either `r` is SYNTACTICALLY written in place after the store in this
 //!   function, or the new holder (the `Let` / assigned local, the root of an
@@ -322,51 +322,60 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         // stores `Some(a)`): copy when the caller writes the source afterwards.
         // A `mut` parameter is an alias by contract (copy-out), and an unknown
         // callee may declare one, so neither is copied.
-        let passed: Vec<&HirExpr> = match &e.kind {
+        // (argument, the callee's parameter may reach the call's result).
+        let passed: Vec<(&HirExpr, bool)> = match &e.kind {
             HirExprKind::Call { func, args } if !is_wrap_ctor(func) => match &func.kind {
                 // The scalar-reader exemption holds only when no other
                 // argument can reach (and so write) the buffer during the
                 // call: `addret(mut xs, ys)` called as `addret(b, b)`.
                 HirExprKind::Global(callee) => {
                     let sole_buffer = args.iter().filter(|a| !is_scalar(a.ty)).count() <= 1;
+                    // A scalar result holds no buffer.
+                    let result_holds = !is_scalar(e.ty);
                     args.iter()
                         .enumerate()
                         .filter(|(pos, _)| {
                             !(self.ro)(callee, *pos, args.len()) && self.callee_keeps_param(callee, *pos, sole_buffer)
                         })
-                        .map(|(_, a)| a)
+                        .map(|(pos, a)| (a, result_holds && self.param_may_reach_result(callee, pos)))
                         .collect()
                 }
                 _ => Vec::new(),
             },
             _ => Vec::new(),
         };
-        // The call result may hold every kept argument, so the expression's
-        // holder (`var w = mk(v, v)`: `w`, path unknown) is their holder too:
-        // `w.b[0] = 9` must not show through `w.a` or `v`. With no known
-        // holder (`return mk(v, v)`), one buffer kept twice by the same call is
-        // copied outright: the result's holder is out of sight.
+        // The call result may hold an argument its callee keeps, so when the
+        // call is the whole value stored at a known place (`var w = mk(v)`:
+        // holder `w`, slot below the place unknown) that holder is the
+        // argument's holder too: a write through `w.a` must not show through
+        // `v`. One place kept twice by the same call (`mk(v, v)`) leaves the
+        // result holding one buffer twice, which no later write can tell
+        // apart wherever the result goes, so every occurrence after the first
+        // is copied outright. Arguments whose parameter cannot reach the
+        // result (only read, or iterated) keep the base rule.
         let places: Vec<Option<(usize, Vec<Pat>)>> = passed
             .iter()
-            .map(|v| self.array_local(v).and_then(|_| place_pats(v)))
+            .map(|(v, reach)| if *reach { self.array_local(v).and_then(|_| place_pats(v)) } else { None })
             .collect();
-        // A scalar result holds no buffer: such a call keeps the base rule.
-        let result_holds = !is_scalar(e.ty);
-        for (i, v) in passed.iter().enumerate() {
+        let result_holder = match (holder, &prefix) {
+            (Some(h), Some(p)) => {
+                let mut slot = p.clone();
+                slot.push(Pat::Any);
+                Some((h, slot))
+            }
+            _ => None,
+        };
+        for (i, (v, reach)) in passed.iter().enumerate() {
             let Some(r) = self.array_local(v) else { continue };
-            if !result_holds {
+            if !*reach {
                 self.decide(v, r, None, rest, frames);
                 continue;
             }
-            if holder.is_none()
-                && !self.counting
-                && places[i].is_some()
-                && places.iter().filter(|p| **p == places[i]).count() >= 2
-            {
+            if !self.counting && places[i].is_some() && places[..i].contains(&places[i]) {
                 self.out.insert(*v as *const HirExpr as usize);
                 continue;
             }
-            self.decide(v, r, holder.map(|h| (h, vec![Pat::Any])), rest, frames);
+            self.decide(v, r, result_holder.clone(), rest, frames);
         }
         // Lambda / block bodies are not planned (status quo there).
         if matches!(
@@ -437,6 +446,14 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         (self.callee_param)(callee, pos).is_some_and(|(body, idx)| {
             !self.param_written(body, idx) && !(sole_buffer && param_only_scalar_reads(body, idx))
         })
+    }
+
+    /// The parameter may reach the callee's result: false only when its
+    /// single in-module body uses it for scalar reads (`xs[i]`, `xs.len()`)
+    /// or as the iterable of a `for` loop, none of which can hand its buffer
+    /// to the result. No single body counts as reaching.
+    fn param_may_reach_result(&self, callee: &str, pos: usize) -> bool {
+        (self.callee_param)(callee, pos).map_or(true, |(body, idx)| !body.iter().all(|s| stmt_not_retained(s, idx)))
     }
 
     /// A non-mut parameter can still write through the shared handle. Keep
@@ -1405,6 +1422,25 @@ fn stmt_scalar_reads(stmt: &HirStmt, r: usize) -> bool {
         && child_stmt_lists(stmt)
             .into_iter()
             .all(|l| l.iter().all(|s| stmt_scalar_reads(s, r)))
+}
+
+/// `stmt_scalar_reads`, plus `for x in r` (the loop binds elements, never
+/// `r`'s own buffer).
+fn stmt_not_retained(stmt: &HirStmt, r: usize) -> bool {
+    if let HirStmt::For { iterable, body, .. } = stmt {
+        if is_local(iterable, r) {
+            return stmt_direct_exprs(stmt)
+                .into_iter()
+                .filter(|e| !std::ptr::eq(*e, iterable))
+                .all(|e| expr_scalar_reads(e, r))
+                && body.iter().all(|s| stmt_not_retained(s, r));
+        }
+    }
+    !matches!(stmt, HirStmt::Let { local_index, .. } if *local_index == r)
+        && stmt_direct_exprs(stmt).into_iter().all(|e| expr_scalar_reads(e, r))
+        && child_stmt_lists(stmt)
+            .into_iter()
+            .all(|l| l.iter().all(|s| stmt_not_retained(s, r)))
 }
 
 fn expr_scalar_reads(e: &HirExpr, r: usize) -> bool {
