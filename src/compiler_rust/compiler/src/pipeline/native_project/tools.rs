@@ -502,8 +502,8 @@ fn run_core_c_command(command: &mut std::process::Command) -> Result<(), String>
 /// Per-OS async driver owners for the core-C composition. Mirrors
 /// `runtime_core_c_platform_sources_v1` in
 /// src/compiler/70.backend/backend/runtime_compiler.spl: platform/async_driver.c
-/// owns the 14 rt_driver_* exports and dispatches to one OS backend (IOCP on
-/// Windows). Without them the seed->stage2 bootstrap_main link fails with 15
+/// owns the 27 rt_driver_* exports and dispatches to one OS backend (IOCP on
+/// Windows). Without them the seed->stage2 bootstrap_main link fails with 27
 /// undefined rt_driver_* symbols. macOS and FreeBSD dispatch to kqueue
 /// (async_macos.c / async_freebsd.c); the macOS arm64 Stage 2 link failed on
 /// 25 undefined rt_driver_* symbols without them
@@ -1586,7 +1586,7 @@ mod core_c_platform_source_tests {
     use super::{core_c_object_stem, core_c_platform_sources};
 
     #[test]
-    fn windows_core_c_carries_async_driver_and_iocp_backend() {
+    fn core_c_platform_sources_by_os() {
         // Parity with runtime_core_c_platform_sources_v1 (runtime_compiler.spl):
         // without these the seed->stage2 link leaves the 14 rt_driver_* externs
         // undefined (stage2_runtime_missing_rt_heap_aux_live_bytes_2026-11-02 sibling).
