@@ -18,22 +18,24 @@ Both producers are declared Option (`-> [text]?`, `-> text?`).
 
 Key contents
 
-This is not a no-op. For a present value (Some) the guard is false before
-and after, and every byte folded into the key is unchanged: the same sorted
-directory walk, the same per-file digests, the same producer identity
-fields in the same order. For an absent value produced as None, compiled
-code evaluated `None == nil` as false, skipped the guard and reached
-`.unwrap()` on an absent value. The guard now fires and takes the branch
-that was already written for that case:
+For the current producers this is behaviourally identical. dir_list_optional
+passes through the rt_dir_list extern and incremental_file_read_text through
+file_read_nullable; both yield flat nil for an absent value, and for flat nil
+`== nil` and `.is_none()` agree (a native-built probe confirmed both forms
+for absent and present values). For a present value the guard is false
+before and after, and every byte folded into the key is unchanged: the same
+sorted directory walk, the same per-file digests, the same producer identity
+fields in the same order. The rewrite only hardens the guard against a
+future producer that yields boxed None, where `None == nil` would be false;
+in that case the guard now takes the branch already written for absence:
 
 * the two walks return "unfingerprintable-<pid>-<micros>", a per-process
   value that cannot match a stored key;
 * the producer identity returns
   native_build_uncacheable_abi_identity("receipt-unreadable:<path>").
 
-So the change only removes inputs from the reusable domain (an unreadable
-directory or ABI receipt now refuses reuse instead of unwrapping an absent
-value). It adds no key field, reorders none, and changes no digest.
+It adds no key field, reorders none, changes no digest, and does not change
+which inputs are fingerprinted.
 
 Formal correspondence
 
@@ -45,9 +47,14 @@ reusable domain the theorems quantify over.
 
 Limits
 
-This is a source review of the three one-line hunks. The Lean project was
-not rebuilt. The remaining `digest == nil` reader of rt_file_hash_sha256 in
-_native_build_runtime_provider_fingerprint_uncached was not changed by
-ff879a0256a and is not changed here; if that extern yields None, the
-`.len() != 64` half of the same condition is what must refuse, and that
-was not examined.
+This is a source review of the three one-line hunks; the Lean project was
+not rebuilt (consistent with nil_digest_unfingerprintable_review_2026-10-31
+and seed_case_none_workaround_review_2026-11-02). The re-pinned declarations
+also keep four `digest == nil` readers of rt_file_hash_sha256 (lines ~266
+and ~306 in native_build_spl_tree_fingerprint, ~616 and ~626 in
+_native_build_runtime_provider_fingerprint_uncached). That extern returns
+flat nil (RuntimeValue::NIL / rt_core_nil), so 266 and 616 refuse and 306
+and 626 fall back to the content-derived sha256-text form; they are correct
+today. If the extern ever returned boxed None those readers would trap in
+rt_unwrap_or_trap (fail-stop, not a key collision); normalising them is a
+follow-up that needs its own re-pin.
