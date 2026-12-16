@@ -61,6 +61,17 @@ fn interp_hir_stmt_expr_discriminant() -> i64:
     unsafe(capabilities: [ffi]):
         rt_enum_discriminant(HirStmtKind.Expr(HirExpr(kind: HirExprKind.IntLit(0, None), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: Span.empty()), span: Span.empty())))
 
+var _interp_block_disc_cached: i64 = -1
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in interp_hir_expr_block_discriminant", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn interp_hir_expr_block_discriminant() -> i64:
+    """The runtime discriminant of `HirExprKind.Block` (an index on native
+    builds), computed once."""
+    if _interp_block_disc_cached == -1:
+        unsafe(capabilities: [ffi]):
+            _interp_block_disc_cached = rt_enum_discriminant(HirExprKind.Block(HirBlock(stmts: [], has: false, value: HirExpr(kind: HirExprKind.IntLit(0, None), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: Span.empty()), span: Span.empty()), span: Span.empty())))
+    _interp_block_disc_cached
+
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in interp_hir_stmt_assign_discriminant", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 @always_inline
 fn interp_hir_stmt_assign_discriminant() -> i64:
@@ -584,10 +595,22 @@ impl InterpreterBackendImpl:
                 val has_declared_slot = interp_local_annotation_state(ctx.module, symbol) != 0
                 if has_declared_slot:
                     self.validate_contextual_integer_slot(init, let_type, ctx)?
+                if ctx.env.lent_array != "":
+                    ctx.env.take_lent_array()
                 val value = self.eval_let_init(let_type, init, ctx)?
                 # Env is name-keyed (iteration 21, target (a)). The Let's `symbol`
                 # is define-fresh (readable `.id`); resolve to its name.
                 val let_name = resolve_sym_name(symbol, ctx)
+                # The value may share an array a push returned (env.spl
+                # lent_array): that binding copies before its next write,
+                # unless `val _ = xs.push(v)` discarded it. Settled before the
+                # script-replay global define below returns.
+                val let_lent = if ctx.env.lent_array != "": ctx.env.take_lent_array() else: ""
+                if let_lent != "":
+                    if let_name == "_" and interp_is_push_on(init, let_lent, ctx):
+                        ctx.env.reown_pushed_array(let_lent)
+                    else:
+                        ctx.env.forget_owned_array(let_lent)
                 val tracked_type: HirType? = if has_declared_slot and rt_heap_ref_wellformed(let_type): Some(let_type) else: None
                 # A script main's replay of a top-level binding writes the module
                 # global (env.spl script_main_base). One int compare otherwise.
@@ -613,7 +636,13 @@ impl InterpreterBackendImpl:
                 Ok(())
 
             case HirStmtKind.Assign(target, op, value):
-                self.exec_assign_stmt(target, op, value, stmt.span, ctx)
+                if ctx.env.lent_array != "":
+                    ctx.env.take_lent_array()
+                self.exec_assign_stmt(target, op, value, stmt.span, ctx)?
+                val assign_lent = if ctx.env.lent_array != "": ctx.env.take_lent_array() else: ""
+                if assign_lent != "":
+                    self.settle_lent_array(assign_lent, target, op, value, ctx)
+                Ok(())
 
             case HirStmtKind.Expr(expr):
                 if interp_trace_enabled():
@@ -658,6 +687,34 @@ impl InterpreterBackendImpl:
         if needs_scope:
             ctx.env.pop_scope()
         result_res
+
+    fn eval_block_mode(block: HirBlock, ctx: EvalContext, discard_tail: bool) -> Result<Value, BackendError>:
+        """eval_block with eval_block_body_mode's discard_tail."""
+        val needs_scope = hir_block_needs_scope(block)
+        if needs_scope:
+            ctx.env.push_scope()
+        val result_res = self.eval_block_body_mode(block, ctx, discard_tail)
+        if needs_scope:
+            ctx.env.pop_scope()
+        result_res
+
+    fn settle_lent_array(lent: text, target: HirExpr, op: HirAssignOp?, value: HirExpr, ctx: EvalContext):
+        """After an Assign whose value came from `lent.push(v)` (env.spl
+        lent_array): `xs = xs.push(v)` stored that array back into xs, so xs
+        owns it again; any other target shares it, so xs must copy before its
+        next write."""
+        var self_push = false
+        if not op.?:
+            match target.kind:
+                case HirExprKind.NamedVar(_, tn):
+                    self_push = tn == lent and interp_is_push_on(value, lent, ctx)
+                case HirExprKind.Var(ts):
+                    self_push = resolve_sym_name(ts, ctx) == lent and interp_is_push_on(value, lent, ctx)
+                case _: ()
+        if self_push:
+            ctx.env.reown_pushed_array(lent)
+        else:
+            ctx.env.forget_owned_array(lent)
 
     fn eval_block_body(block: HirBlock, ctx: EvalContext) -> Result<Value, BackendError>:
         self.eval_block_body_mode(block, ctx, false)
@@ -882,6 +939,42 @@ pub fn interp_is_uninit_marker_init(init: HirExpr) -> bool:
             init.is_uninit_marker
         case _:
             false
+
+fn interp_push_receiver_name(e: HirExpr, ctx: EvalContext) -> text:
+    """The plain variable `e` pushes onto (`name.push(v)` / `name.append(v)`,
+    left Unresolved for eval_builtin_method), else ""."""
+    match e.kind:
+        case HirExprKind.MethodCall(recv, mname, margs, res):
+            if (mname != "push" and mname != "append") or margs.len() != 1:
+                return ""
+            match res:
+                case MethodResolution.Unresolved: ()
+                case _: return ""
+            match recv.kind:
+                case HirExprKind.NamedVar(_, rn): rn
+                case HirExprKind.Var(rs): resolve_sym_name(rs, ctx)
+                case _: ""
+        case _: ""
+
+fn interp_block_tail_push_name(block: HirBlock, ctx: EvalContext) -> text:
+    """The plain variable a block's tail expression pushes onto (its value is
+    the block's value), else "". The tail is `block.value` when present, else
+    a last Expr statement (the seed-lowered shape eval_block_body reads)."""
+    if block.has and block.value.?:
+        return interp_push_receiver_name(block.value, ctx)
+    val n = block.stmts.len()
+    if n == 0:
+        return ""
+    val last: HirStmt = block.stmts[n - 1]
+    if interp_hir_stmt_expr_discriminant() == rt_enum_discriminant(last.kind):
+        if val tail_expr = interp_hir_stmt_payload_raw(last.kind):
+            val tail_e: HirExpr = tail_expr
+            return interp_push_receiver_name(tail_e, ctx)
+    ""
+
+fn interp_is_push_on(e: HirExpr, name: text, ctx: EvalContext) -> bool:
+    """`e` is `name.push(v)` / `name.append(v)` on the plain variable `name`."""
+    name != "" and interp_push_receiver_name(e, ctx) == name
 
 # ============================================================================
 # Exports

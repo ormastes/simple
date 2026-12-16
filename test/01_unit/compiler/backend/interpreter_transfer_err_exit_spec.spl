@@ -1,0 +1,37 @@
+# Call ownership transfer, Err exit (documented residual). A `mut` array param
+# that took the caller's owned array grows it in place. On a backend error the
+# copy-out is skipped, so that growth stays in the caller's array instead of
+# being discarded with the callee's copy. No construct resumes a frame after a
+# backend error (there is no catch or defer): the error leaves every caller,
+# so no Simple code can read the grown array. These examples pin that.
+#
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+#
+# doc/08_tracking/bug/stage2_interp_push_aliases_shared_array_2026-12-13.md
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn te_run(src: text) -> text:
+    val module = parse_full_frontend(src, "te_main.spl", "te_main", Logger(level: 0))
+    var lowering = HirLowering.with_filename("te_main.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "other"
+        case Err(_): "err"
+
+describe "mut param transfer on an Err exit":
+    it "leaves the caller and its caller on a backend error after an in-place push":
+        expect(te_run("fn grow(mut xs: [i64]) -> i64:\n    xs.push(9)\n    xs[10]\n\nfn outer() -> i64:\n    var a: [i64] = []\n    a.push(1)\n    val r = grow(a)\n    a.len() + r\n\nfn main() -> i64:\n    val v = outer()\n    v\n")).to_equal("err")
+
+    it "copies the grown array out on a normal exit":
+        expect(te_run("fn grow(mut xs: [i64]) -> i64:\n    xs.push(9)\n    xs[0]\n\nfn main() -> i64:\n    var a: [i64] = []\n    a.push(1)\n    val r = grow(a)\n    a.len() * 10 + r\n")).to_equal("int:21")
