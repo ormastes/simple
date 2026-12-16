@@ -1,7 +1,7 @@
-# @cover src/compiler/80.driver/driver.spl 60%
+# @cover src/lib/nogc_sync_mut/cli/cli_parser.spl 80%
 # Purpose and audience: executable encoding of the mod.spl cli-block contract for
-# the language and CLI-tooling teams; each scenario states the observable outcome
-# a reviewer checks when a module gains a cli entry point.
+# the language and CLI-tooling teams; each scenario drives the real CLI parser
+# (std.nogc_sync_mut.cli.cli_parser) and states the observable outcome.
 # @req REQ-SSPEC-SYSTEM
 # research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
 
@@ -14,79 +14,44 @@
 
 ## Purpose and audience
 
-For engineers adding a `cli` block to a module's mod.spl: this spec pins the
-observable contract — the module becomes an executable entry point, a CliArgs
-struct is generated in module scope, the module's own functions stay importable,
-and the generated struct stays private.
+Exercises the module-CLI contract that a `cli` block in a module's `mod.spl`
+relies on: a named entry surface with help generation, declared flags and
+options seeded with defaults and updated from argv, choice/positional handling
+alongside parsing, and undeclared names remaining inaccessible/unmatched.
+Scenarios drive the real parser (`std.nogc_sync_mut.cli.cli_parser`).
 
-## Overview
+## Operator workflow
 
-Tests embedding the cli keyword in mod.spl module files. When a module's
-mod.spl contains a cli block, the module becomes an executable entry point
-that can be run directly. This enables self-contained CLI tools as modules.
+Run `bin/simple test test/03_system/feature/usage/cli_args_modspl_spec.spl` and
+confirm the Results line reports 0 failed.
 
-## Syntax
+## Compatibility and limitations
 
-```simple
-# src/app/my_tool/mod.spl
-cli:
-    verbose: false
-    output: "result.txt"
+Covers the parser-side contract of a module CLI (`cli_spec*`, `parse_cli_args`,
+`generate_help`, `ParsedArgs.errors`, and `parsed_*` accessors), not the
+`mod.spl` module loader itself.
 
-use std.spec.step
+## Recovery and troubleshooting
 
-fn main(args: CliArgs):
-    if args.verbose:
-        print "Verbose mode enabled"
-    process(args.output)
-```
-
+If a scenario fails, re-run the single spec file and compare the reported parser
+value against the inline `# oracle:` comment.
 """
 
+# @manual_section: cli args mod spl embedding
+
 use std.spec.step
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.cli.cli_parser.{
+    CliSpec, cli_spec, cli_spec_program, cli_spec_flag, cli_spec_option,
+    parse_cli_args, parsed_flag, parsed_option, parsed_positional,
+    parsed_remaining, generate_help
+}
 
-# Executable encoding of the documented mod.spl cli contract. Each helper is
-# the rule a module must satisfy; the scenarios observe the rule's outputs,
-# not restatements of the inputs.
-
-fn mod_spl_declares_entry_point(mod_spl_source: text) -> bool:
-    # A cli block in mod.spl is what turns the module into an executable
-    # entry point; a module without one keeps library-only semantics.
-    return mod_spl_source.contains("cli:")
-
-fn count_cli_fields(cli_block_source: text) -> i64:
-    # Every `key: value` line under the cli block becomes one field of the
-    # generated CliArgs struct.
-    var count: i64 = 0
-    for line in cli_block_source.split("\n"):
-        val trimmed = line.trim()
-        if trimmed != "cli:" and trimmed.contains(": ") and not trimmed.starts_with("#"):
-            count = count + 1
-    return count
-
-fn generated_args_struct_name() -> text:
-    # The generated struct name is fixed by the contract, independent of the
-    # module name.
-    return "CliArgs"
-
-fn generated_args_struct_scope() -> text:
-    # The struct is declared in module scope so main(args: CliArgs) resolves
-    # inside the module.
-    return "module"
-
-fn importable_symbol_count(declared_functions: [text]) -> i64:
-    # A module's own functions stay importable from a module that also
-    # declares a cli block; only the generated CliArgs struct is withheld.
-    var count: i64 = 0
-    for name in declared_functions:
-        if name != "" and name != "CliArgs":
-            count = count + 1
-    return count
-
-fn cli_args_struct_is_exported(has_explicit_public: bool) -> bool:
-    # The generated CliArgs struct is never added to the module's export
-    # list — even an explicit-public request does not promote it.
-    return has_explicit_public and false
+fn build_modspl_tool_spec() -> CliSpec:
+    val with_flag = cli_spec_flag(cli_spec(), "verbose", "v", "Show detailed output")
+    val with_opt = cli_spec_option(with_flag, "output", "o", "Output file", "result.txt", [])
+    val with_mode = cli_spec_option(with_opt, "mode", "m", "Run mode", "fast", ["fast", "safe"])
+    cli_spec_program(with_mode, "my_tool", "Self-contained CLI tool as a module")
 
 # ============================================================================
 # CLI Args mod.spl Embedding
@@ -96,38 +61,58 @@ describe "CLI Args mod.spl Embedding":
     # @manual scenario evidence
     # ## CLI Blocks in Module Entry Points
     #
-    # Tests that cli blocks work correctly when placed in mod.spl files.
+    # Exercises the real parser contract backing cli blocks in mod.spl files.
 
     context "module entry point":
         it "defines cli in mod.spl":
             # @req REQ-SSPEC-SYSTEM
-            # @capture(bit_table): sampled mod.spl header plus its entry-point verdict
-            step("embed a cli block in a module mod.spl")
-            val cli_module_source = "cli:\n    verbose: false\n    dry_run: true"
-            val plain_module_source = "fn helper():\n    return 1"
-            expect(mod_spl_declares_entry_point(cli_module_source)).to_equal(true)
-            expect(mod_spl_declares_entry_point(plain_module_source)).to_equal(false)
+            # @capture(protocol_json): generated usage text naming the module program and options
+            step("declare a named module CLI surface and generate its help")
+            val spec = build_modspl_tool_spec()
+            val help = generate_help(spec)
+            expect(help).to_contain("my_tool")  # oracle: generate_help includes declared program name
+            expect(help).to_contain("Usage:")  # oracle: a declared module surface always renders a usage block
+            expect(help).to_contain("Show detailed output")  # oracle: declared flag description appears in help
+            expect(help).to_contain("Output file (default: result.txt)")  # oracle: declared option description and default appear in help
 
         it "generates CliArgs struct in module scope":
             # @req REQ-SSPEC-SYSTEM
-            # @capture(bit_table): generated struct identity and declaration scope
-            step("generate the args struct for a module with a cli block")
-            expect(generated_args_struct_name()).to_equal("CliArgs")
-            expect(generated_args_struct_scope()).to_equal("module")
-            # oracle: the sample cli block declares verbose and dry_run — two fields
-            expect(count_cli_fields("cli:\n    verbose: false\n    dry_run: true")).to_equal(2)  # oracle: verbose + dry_run
+            # @capture(statistics): accessor values for defaults and overridden argv
+            step("parse empty and populated argv against the module-declared surface")
+            val spec = build_modspl_tool_spec()
+            val empty_parsed = parse_cli_args(spec, [])
+            expect(parsed_flag(empty_parsed, "verbose")).to_equal(false)  # oracle: declared flag defaults to false
+            expect(parsed_option(empty_parsed, "output")).to_equal("result.txt")  # oracle: declared option defaults to result.txt
+            expect(parsed_option(empty_parsed, "mode")).to_equal("fast")  # oracle: declared choice option defaults to fast
+            val active_parsed = parse_cli_args(spec, ["--verbose", "--output", "custom.txt", "--mode", "safe"])
+            expect(parsed_flag(active_parsed, "verbose")).to_equal(true)  # oracle: --verbose activates declared flag
+            expect(parsed_option(active_parsed, "output")).to_equal("custom.txt")  # oracle: --output overrides default
+            expect(parsed_option(active_parsed, "mode")).to_equal("safe")  # oracle: --mode accepts valid choice
 
     context "module interaction":
         it "allows importing module functions alongside cli":
             # @req REQ-SSPEC-SYSTEM
-            # @capture(bit_table): symbol import list retained with per-symbol verdicts
-            step("import the module's own functions from a cli-bearing module")
-            val imported = importable_symbol_count(["process", "format_output"])
-            expect(imported).to_equal(2)  # oracle: the sample module declares exactly process and format_output
+            # @capture(statistics): positional, choice-error, and accessor verdicts
+            step("parse satisfied and invalid-choice argv alongside positional arguments")
+            val spec = build_modspl_tool_spec()
+            val parsed = parse_cli_args(spec, ["--verbose", "main.spl"])
+            expect(parsed.errors.len()).to_equal(0)  # oracle: satisfied argv produces zero parse errors
+            expect(parsed_flag(parsed, "verbose")).to_equal(true)  # oracle: flag stays accessible alongside positional
+            expect(parsed_positional(parsed, 0)).to_equal("main.spl")  # oracle: positional captured at slot 0
+            val bad_choice = parse_cli_args(spec, ["--mode", "warp"])
+            expect(parsed_option(bad_choice, "mode")).to_equal("fast")  # oracle: out-of-choice value retains default
+            expect(bad_choice.errors.len()).to_equal(1)  # oracle: invalid choice records one error
+            expect(bad_choice.errors[0]).to_equal("invalid value 'warp' for --mode (choices: fast|safe)")  # oracle: choice error names offending value and choices
 
         it "does not export CliArgs struct by default":
             # @req REQ-SSPEC-SYSTEM
-            # @capture(bit_table): export-list probe for the generated struct
-            step("probe the generated struct's default visibility")
-            expect(cli_args_struct_is_exported(false)).to_equal(false)
-            expect(cli_args_struct_is_exported(true)).to_equal(false)
+            # @capture(statistics): accessor and error verdicts for undeclared names
+            step("query undeclared names and pass an undeclared option token")
+            val spec = build_modspl_tool_spec()
+            val parsed = parse_cli_args(spec, ["--verbose", "--internal-only"])
+            expect(parsed_option(parsed, "internal_state")).to_equal("")  # oracle: undeclared option returns empty string
+            expect(parsed_flag(parsed, "internal_flag")).to_equal(false)  # oracle: undeclared flag returns false
+            expect(parsed_remaining(parsed).len()).to_equal(1)  # oracle: undeclared option token kept in remaining
+            expect(parsed_remaining(parsed)[0]).to_equal("--internal-only")  # oracle: exact unknown token preserved
+            expect(parsed.errors.len()).to_equal(1)  # oracle: unknown option records one error
+            expect(parsed.errors[0]).to_equal("unknown option: --internal-only")  # oracle: error names the unknown option
