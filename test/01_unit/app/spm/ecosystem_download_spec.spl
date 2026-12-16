@@ -1,0 +1,96 @@
+use std.spec.*
+use app.pkg.manifest.{parse_install_manifest}
+use app.pkg.tools_gh.{expand_requested_tool_names}
+use app.spm.ecosystem_repos.{
+    derive_package_name_from_git_url,
+    install_ecosystem_git_package,
+    resolve_ecosystem_repo
+}
+
+fn _unwrap_manifest(source: text) -> Result<text, text>:
+    match parse_install_manifest(source):
+        case Ok(m): Ok(m.name)
+        case Err(e): Err(e)
+
+describe "spm ecosystem repository resolution and manifest parsing":
+    it "resolves split Caret Suite, Restaurant, Payment, and companion repos":
+        val suite = resolve_ecosystem_repo("simple-caret-suite")
+        expect(suite.is_some()).to_equal(true)
+        if val Some(s) = suite:
+            expect(s.id).to_equal("simple-caret-suite")
+            expect(s.git_url).to_equal("https://github.com/ormastes/simple-caret-suite")
+            expect(s.branch).to_equal("main")
+
+        for alias in ["caret", "scv", "orchestrator", "devhub", "dev_server"]:
+            val resolved = resolve_ecosystem_repo(alias)
+            expect(resolved.is_some()).to_equal(true)
+            if val Some(spec) = resolved:
+                expect(spec.id).to_equal("simple-caret-suite")
+                expect(spec.git_url).to_equal("https://github.com/ormastes/simple-caret-suite")
+
+        val rest = resolve_ecosystem_repo("simple-restaurant")
+        expect(rest.is_some()).to_equal(true)
+        if val Some(r) = rest:
+            expect(r.git_url).to_equal("https://github.com/ormastes/simple-restaurant")
+
+        val pay = resolve_ecosystem_repo("simple-payment")
+        expect(pay.is_some()).to_equal(true)
+        if val Some(p) = pay:
+            expect(p.git_url).to_equal("https://github.com/ormastes/simple-payment")
+
+        for known in ["simple.nvim", "simple-erp", "simple-browser", "simple-ide", "simple-os"]:
+            expect(resolve_ecosystem_repo(known).is_some()).to_equal(true)
+
+        expect(resolve_ecosystem_repo("nonexistent-unknown-pkg").is_none()).to_equal(true)
+
+    it "reads package.id when package.name is absent and prefers package.name when present":
+        val id_only = "package:\n  id: simple-payment\n  version: 0.1.0\n"
+        match _unwrap_manifest(id_only):
+            case Ok(name): expect(name).to_equal("simple-payment")
+            case Err(msg): fail(msg)
+
+        val both = "package:\n  id: simple-payment\n  name: custom-payment\n  version: 0.1.0\n"
+        match _unwrap_manifest(both):
+            case Ok(name): expect(name).to_equal("custom-payment")
+            case Err(msg): fail(msg)
+
+    it "expands split suite tool aliases cleanly":
+        expect(expand_requested_tool_names(["simple-caret-suite"]))
+            .to_equal(["caret", "caret_suite", "cs", "scv", "orchestrator", "devhub", "simple_dev_server"])
+        expect(expand_requested_tool_names(["simple-scv"]))
+            .to_equal(["scv"])
+        expect(expand_requested_tool_names(["simple-orchestrator"]))
+            .to_equal(["orchestrator"])
+        expect(expand_requested_tool_names(["simple-devhub"]))
+            .to_equal(["devhub"])
+        expect(expand_requested_tool_names(["simple-caret"]))
+            .to_equal(["caret", "caret_suite", "cs"])
+
+    it "supports dry-run standalone install and rejects unsafe package IDs or URLs":
+        expect(derive_package_name_from_git_url("https://github.com/ormastes/simple-restaurant.git"))
+            .to_equal("simple-restaurant")
+
+        val dry = install_ecosystem_git_package(
+            "simple-payment", "https://github.com/ormastes/simple-payment", "main", "",
+            false, "/tmp/spm-dry-run-unit", true, false, true, "package.sdn", "spl_modules"
+        )
+        match dry:
+            case Ok(summary):
+                expect(summary.id).to_equal("simple-payment")
+                expect(summary.mode).to_equal("standalone")
+                expect(summary.status).to_equal("dry-run")
+                expect(summary.install_path).to_equal("/tmp/spm-dry-run-unit/simple-payment")
+            case Err(msg):
+                fail(msg)
+
+        val bad_name = install_ecosystem_git_package(
+            "../escape", "https://github.com/ormastes/simple-payment", "main", "",
+            false, "/tmp/spm-dry-run-unit", true, false, true, "package.sdn", "spl_modules"
+        )
+        expect(bad_name.is_err()).to_equal(true)
+
+        val bad_url = install_ecosystem_git_package(
+            "simple-payment", "ftp://example.com/repo.git", "main", "",
+            false, "/tmp/spm-dry-run-unit", true, false, true, "package.sdn", "spl_modules"
+        )
+        expect(bad_url.is_err()).to_equal(true)
