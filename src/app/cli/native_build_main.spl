@@ -217,7 +217,9 @@ use compiler.driver.driver_build.direct_fast_path_v1.{
     DIRECT_FAST_PATH_ROUTE_CACHE_HIT_V1,
     direct_fast_path_decide_v1, direct_fast_path_policy_from_env_v1,
     direct_fast_path_policy_for_unified_pool_v1, direct_fast_path_unified_decide_v1,
-    direct_fast_path_requested_threads_from_args_v1, direct_fast_path_admitted_threads_v1
+    direct_fast_path_requested_threads_from_args_v1, direct_fast_path_admitted_threads_v1,
+    direct_fast_path_serial_window_v1, direct_fast_path_serial_policy_v1,
+    direct_fast_path_serial_bound_v1
 }
 use compiler.driver.driver_build.unit_action_key_v1.{
     UnitActionDepV1, UnitActionKeyV1,
@@ -3416,12 +3418,11 @@ fn native_build_build_unit_inventory_and_dispatch_v1(
 
 # reason: integer module count bound controls in-process inline cutoff eligibility
 @allow(primitive_api)
-fn native_build_inproc_inline_admitted_v1(total_modules: i64) -> bool:
+fn native_build_inproc_inline_admitted_v1(total_modules: i64, small_max: i64) -> bool:
     val compiled_bootstrap_route =
         (env_get("SIMPLE_BOOTSTRAP_INTERNAL_NATIVE_BUILD_ROUTING") ?? "") == "1"
     if not compiled_bootstrap_route or not _native_build_inprocess_worker_registered_v1:
         return false
-    val small_max = native_build_small_closure_max_v1(env_get("SIMPLE_SHARD_SMALL_CLOSURE_MAX") ?? "")
     if total_modules < 1 or total_modules > small_max:
         return false
     val ice_mode = env_get("SIMPLE_ICE_BOUNDARY") ?? ""
@@ -3520,7 +3521,14 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
     val total_scope_modules = selected_scope_paths.len()
     val dirty_scope_modules = unified_prep.dirty_paths.len()
     val remote_requested = (env_get(NATIVE_OFFLOAD_REMOTE_ENV_V1) ?? "") == "1" or args.contains("--offload-remote")
-    if total_scope_modules > 0 and dirty_scope_modules <= 1 and not remote_requested:
+    # A pool never runs more workers than dirty units; with one admitted
+    # worker a small dirty set takes the small-closure in-process route.
+    val fp_workers = if dirty_scope_modules > 0 and dirty_scope_modules < parallel: dirty_scope_modules else: parallel
+    # One admitted worker uses the dedicated serial bound (16); the shared
+    # SIMPLE_SHARD_SMALL_CLOSURE_MAX keeps driving shard skipping unchanged.
+    val fp_small_max = direct_fast_path_serial_bound_v1(parallel, dirty_scope_modules,
+        native_build_small_closure_max_v1(env_get("SIMPLE_SHARD_SMALL_CLOSURE_MAX") ?? ""))
+    if total_scope_modules > 0 and direct_fast_path_serial_window_v1(dirty_scope_modules, fp_workers, fp_small_max) and not remote_requested:
         val fp_req = DirectFastPathRequestV1(
             total_modules: total_scope_modules,
             reused_modules: reused,
@@ -3529,10 +3537,10 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
             cached_output_present: unified_prep.cached_output_valid,
             explicit_file_workers_env: env_get(NATIVE_FILE_WORKERS_ENV_V1) ?? "",
             whole_program_env: env_get(NATIVE_BOOTSTRAP_WHOLE_PROGRAM_ENV_V1) ?? "",
-            # The admitted pool size, not the raw argv: a one-worker pool for
-            # one dirty unit only adds a resident process beside this one.
+            # The admitted pool size (capped at the dirty count), not the raw
+            # argv: a one-worker pool only adds a resident process beside this one.
             requested_threads: direct_fast_path_admitted_threads_v1(
-                direct_fast_path_requested_threads_from_args_v1(args), parallel),
+                direct_fast_path_requested_threads_from_args_v1(args), fp_workers),
             direct_fast_path_env: env_get(DIRECT_FAST_PATH_ENV_V1) ?? "",
             base_args: args,
             output_path: inc_output,
@@ -3540,8 +3548,9 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
             profile: build_mode_default_profile_from_args_v1(args, env_get("SIMPLE_BOOTSTRAP_STAGE4") ?? ""),
             was_direct_active: true
         )
-        val fp_policy = direct_fast_path_policy_for_unified_pool_v1()
-        val can_inline_inproc = native_build_inproc_inline_admitted_v1(total_scope_modules)
+        val fp_policy = direct_fast_path_serial_policy_v1(direct_fast_path_policy_for_unified_pool_v1(),
+            dirty_scope_modules, fp_workers, fp_small_max)
+        val can_inline_inproc = native_build_inproc_inline_admitted_v1(total_scope_modules, fp_small_max)
         val explicit_pool_force = ((env_get(NATIVE_FILE_WORKERS_ENV_V1) ?? "").trim() == "1" and dirty_scope_modules > 0) or
             (dirty_scope_modules > 0 and not can_inline_inproc)
         val fp_decision = direct_fast_path_unified_decide_v1(fp_req, fp_policy, explicit_pool_force)
