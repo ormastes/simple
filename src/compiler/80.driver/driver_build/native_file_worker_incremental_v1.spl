@@ -29,6 +29,13 @@
 
 use compiler.driver.cache.incremental_rebuild_plan_v1.{IncrementalModuleV1, PointcutDirChangeV1,
     IncrementalObjectV1, incremental_rebuild_plan_v1}
+use compiler.driver.driver_build.native_file_worker_incremental_receipt_io.{
+    FILE_WORKER_UNIT_REUSE_RECEIPT_SCHEMA_V1, FILE_WORKER_UNIT_REUSE_RECEIPT_FILE_V1,
+    FileWorkerUnitReuseReceiptV1, FileWorkerUnitCacheInputV1,
+    file_worker_inc_unit_cache_key_for_input_v1,
+    file_worker_inc_build_unit_reuse_receipts_v1,
+    file_worker_inc_unit_receipt_line_v1, file_worker_inc_unit_receipt_lines_v1,
+    file_worker_inc_reuse_receipt_encode_sdn_v1, file_worker_inc_reuse_receipt_parse_sdn_v1}
 use std.common.crypto.sha256.{sha256_text}
 use compiler.driver.cache.macro_forward_candidate_contract_v1.{MacroForwardCandidateV1,
     MACRO_FORWARD_CANDIDATE_MAX_HEX_BYTES_V1,
@@ -157,8 +164,9 @@ pub fn file_worker_inc_manifest_parse_v1(content: text, producer: text) -> ([Fil
         val f = line.split("\t")
         if (v1 and f.len() != 9) or (v2 and f.len() != 15):
             return ([], "")
-        if v2 and ((f[9] != "0" and f[9] != "1") or (f[10] != "0" and f[10] != "1")):
-            return ([], "")
+        if v2:
+            if (f[9] != "0" and f[9] != "1") or (f[10] != "0" and f[10] != "1"):
+                return ([], "")
         val known = f[3].starts_with("+")
         var imports: [text] = []
         if known and f[3].len() > 1:
@@ -203,12 +211,12 @@ pub fn file_worker_inc_manifest_v2_header_digests_v1(content: text, producer: te
     (lines[2], lines[3])
 
 pub fn file_worker_inc_manifest_selected_scope_digest_v2(content: text, producer: text) -> text:
-    val (scope_digest, _inv_digest) = file_worker_inc_manifest_v2_header_digests_v1(content, producer)
-    scope_digest
+    val digests = file_worker_inc_manifest_v2_header_digests_v1(content, producer)
+    digests.0
 
 pub fn file_worker_inc_manifest_inventory_digest_v2(content: text, producer: text) -> text:
-    val (_scope_digest, inv_digest) = file_worker_inc_manifest_v2_header_digests_v1(content, producer)
-    inv_digest
+    val digests = file_worker_inc_manifest_v2_header_digests_v1(content, producer)
+    digests.1
 
 # --------------------------------------------------------------- selection --
 
@@ -258,6 +266,39 @@ pub fn file_worker_inc_receipt_line_v1(reused: i64, rebuilt: i64, relinked: bool
     val link = if relinked: "relinked" else: "reused"
     "[file-workers] {reused} reused / {rebuilt} rebuilt / link={link}"
 
+fn _to_cache_input_v1(row: FileWorkerIncRowV1) -> FileWorkerUnitCacheInputV1:
+    FileWorkerUnitCacheInputV1(
+        unit_path: row.path,
+        source_digest: row.source_digest,
+        iface_digest: row.iface_digest,
+        imports_known: if row.imports_known: "known" else: "unknown",
+        imports: row.imports,
+        object_digest: row.object_digest)
+
+pub fn file_worker_inc_unit_cache_key_v1(
+        producer: text,
+        row: FileWorkerIncRowV1,
+        iface_by_path: Dict<text, text>) -> text:
+    file_worker_inc_unit_cache_key_for_input_v1(producer, _to_cache_input_v1(row), iface_by_path)
+
+pub fn file_worker_inc_unit_reuse_receipts_v1(
+        producer: text,
+        rows: [FileWorkerIncRowV1],
+        reused_paths: [text]) -> [FileWorkerUnitReuseReceiptV1]:
+    var inputs: [FileWorkerUnitCacheInputV1] = []
+    for r in rows:
+        inputs.push(_to_cache_input_v1(r))
+    file_worker_inc_build_unit_reuse_receipts_v1(producer, inputs, reused_paths)
+
+pub fn file_worker_inc_unit_reuse_receipts_from_selection_v1(
+        producer: text,
+        rows: [FileWorkerIncRowV1],
+        selection: FileWorkerIncSelectionV1) -> [FileWorkerUnitReuseReceiptV1]:
+    var reused_paths: [text] = []
+    for r in selection.reuse:
+        reused_paths.push(r.path)
+    file_worker_inc_unit_reuse_receipts_v1(producer, rows, reused_paths)
+
 pub fn file_worker_inc_dirty_paths_v1(selected_scope_paths: [text],
         reuse_rows: [FileWorkerIncRowV1]) -> [text]:
     var reused_set: Dict<text, bool> = {}
@@ -295,8 +336,9 @@ pub fn file_worker_inc_unit_action_selection_v1(
             dirty.push(p)
     (reused, dirty)
 
-export FileWorkerIncRowV1, FileWorkerIncSelectionV1
+export FileWorkerIncRowV1, FileWorkerIncSelectionV1, FileWorkerUnitReuseReceiptV1
 export FILE_WORKER_INC_DIR_ENV_V1, FILE_WORKER_LINK_PLACED_ENV_V1, FILE_WORKER_INC_PRODUCER_ENV_V1, FILE_WORKER_INC_MANIFEST_VERSION_V1, FILE_WORKER_INC_MANIFEST_VERSION_V2
+export FILE_WORKER_UNIT_REUSE_RECEIPT_SCHEMA_V1, FILE_WORKER_UNIT_REUSE_RECEIPT_FILE_V1
 export FILE_WORKER_INC_MANIFEST_MAX_BYTES_V2, FILE_WORKER_INC_MANIFEST_MAX_MACRO_HEX_BYTES_V2,
     FILE_WORKER_INC_MANIFEST_MAX_ROW_BYTES_V2
 export file_worker_inc_manifest_encode_v1, file_worker_inc_manifest_encode_v2, file_worker_inc_manifest_parse_v1
@@ -304,4 +346,8 @@ export file_worker_inc_manifest_v2_header_digests_v1
 export file_worker_inc_manifest_selected_scope_digest_v2
 export file_worker_inc_manifest_inventory_digest_v2
 export file_worker_inc_select_v1, file_worker_inc_receipt_line_v1, file_worker_inc_link_objects_v1
+export file_worker_inc_unit_cache_key_v1, file_worker_inc_unit_reuse_receipts_v1
+export file_worker_inc_unit_reuse_receipts_from_selection_v1
+export file_worker_inc_unit_receipt_line_v1, file_worker_inc_unit_receipt_lines_v1
+export file_worker_inc_reuse_receipt_encode_sdn_v1, file_worker_inc_reuse_receipt_parse_sdn_v1
 export file_worker_inc_dirty_paths_v1, file_worker_inc_dirty_bytes_v1, file_worker_inc_unit_action_selection_v1
