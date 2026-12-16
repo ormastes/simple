@@ -112,6 +112,7 @@ use app.cli.shard_mem_clamp.{shard_threads_mem_cap, shard_worker_budget_kb,
     shard_worker_estimate_kib_v1, shard_hir_worker_price_note_v1, shard_pool_clamp_workers,
     shard_worker_estimate_clamped_kib_v1, native_mir_shard_fallback_action_v1,
     shard_pool_live_tree_worker_budget_kib_v1, shard_pool_spawn_admit_v1,
+    shard_worker_subtree_peak_kib_v1,
     shard_pool_estimate_budget_cap_kib_v1, shard_pool_live_window_target_v1,
     shard_pool_live_estimate_kib_v1, shard_pool_admitted_peer_count_v1,
     shard_commit_live_per_worker_kib_v1, shard_worker_peak_select_kib_v1,
@@ -1494,13 +1495,45 @@ pub fn native_build_proc_status_peak_kib_v1(table: text) -> i64:
     val rss = proc_status_kib(table, "VmRSS:")
     if rss > 0: rss else: 0
 
+# Direct children of `pid` (Linux main-thread children list; [] elsewhere).
+fn native_build_proc_children_v1(pid: i64) -> [i64]:
+    var children: [i64] = []
+    val table = file_read_nullable("/proc/{pid}/task/{pid}/children") ?? ""
+    for field in table.split(" "):
+        val child = field.trim().to_int() ?? 0
+        if child > 1: children = children.push(child)
+    children
+
+# Live RSS sum (KiB) over `pid` and its descendants, walked through each
+# process's main-thread children list. Bounded: a pool worker's subtree is the
+# worker plus its batch children, never hundreds of processes.
+fn native_build_proc_subtree_rss_kib_v1(pid: i64) -> i64:
+    var total: i64 = 0
+    var work: [i64] = [pid]
+    var at: i64 = 0
+    while at < work.len() and at < 256:
+        val cur = work[at]
+        at = at + 1
+        val status = file_read_nullable("/proc/{cur}/status") ?? ""
+        val rss = proc_status_kib(status, "VmRSS:")
+        if rss > 0: total = total + rss
+        for child in native_build_proc_children_v1(cur):
+            work = work.push(child)
+    total
+
+# Largest worker price seen now: per pool worker, its own high-water mark or
+# the live RSS of its whole subtree, whichever is larger. A file worker is a
+# ~300 MB wrapper around 2-3 GB batch children; its own VmHWM alone let the
+# pool price a worker at a tenth of what it held (2026-12-16).
 fn native_build_live_children_peak_kib_v1(pids: [i64]) -> i64:
     var best: i64 = 0
     for pid in pids:
         if pid > 1:
             val content = file_read_nullable("/proc/{pid}/status") ?? ""
             if content != "":
-                val p = native_build_proc_status_peak_kib_v1(content)
+                val p = shard_worker_subtree_peak_kib_v1(
+                    native_build_proc_status_peak_kib_v1(content),
+                    native_build_proc_subtree_rss_kib_v1(pid))
                 if p > best: best = p
     best
 
@@ -1797,8 +1830,11 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
         print "[{label}] commit headroom unavailable on this host/engine; static worker cap only"
     val commit_reserve_kib: i64 = shard_tree_headroom_kib_v1()
     val pool_parent_peak = process_peak_rss_kb()
-    val tree_worker_budget_kib = shard_pool_live_tree_worker_budget_kib_v1(
+    # Whole-tree budget minus the coordinator; re-read with every live probe
+    # because the coordinator keeps growing while its pool runs.
+    var tree_worker_budget_kib = shard_pool_live_tree_worker_budget_kib_v1(
         if pool_parent_peak > 0: pool_parent_peak else: -1)
+    print "[{label}] tree budget: {tree_worker_budget_kib} kB for workers beside a {pool_parent_peak} kB coordinator (whole-tree budget: SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB, default 6 GiB, bounded by cgroup memory.max and host RAM)"
     var pending: [i64] = []
     var i: i64 = 0
     # A resumed MIR ledger (run_mir_shards) needs only enough owners for its
@@ -1885,7 +1921,12 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                 now_headroom = probe.now_headroom_kib
                 live_avail_kib = probe.avail_kib
                 val on_linux = host_os() == "linux"
-                val children_peak_kib = if on_linux and label != "hir-shard": native_build_live_children_peak_kib_v1(pids) else: 0
+                # HIR owners carry no pid here (occupancy markers); they are
+                # this coordinator's own children while their pool runs.
+                val children_peak_kib = if not on_linux: 0 elif label == "hir-shard": native_build_live_children_peak_kib_v1(native_build_proc_children_v1(getpid())) else: native_build_live_children_peak_kib_v1(pids)
+                val live_parent_peak = process_peak_rss_kb()
+                tree_worker_budget_kib = shard_pool_live_tree_worker_budget_kib_v1(
+                    if live_parent_peak > 0: live_parent_peak else: -1)
                 val probe_scope_closed = shard_pool_live_probe_scope_end_v1(probe_scope)
                 if (not probe_scope or not probe_scope_closed) and not probe_scope_noted:
                     probe_scope_noted = true
