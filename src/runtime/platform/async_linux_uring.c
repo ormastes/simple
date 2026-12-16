@@ -41,6 +41,7 @@
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <assert.h>
 #include <linux/time_types.h>  /* __kernel_timespec */
 
@@ -385,6 +386,8 @@ static void release_tracked_entry(uring_driver* ud, int64_t op_id)
 {
     buf_entry entry = bufs_take(ud, op_id);
     if (entry.op_id == 0) return;
+    if (entry.op_type == BUF_OP_CHILD_EXIT && entry.len >= 0)
+        close((int)entry.len);
     pool_release(ud, entry.buf, entry.pool_cap);
     free(entry.path);
 }
@@ -766,6 +769,20 @@ static int64_t uring_submit_timeout(spl_driver* d, int64_t timeout_ms)
 #define SYS_pidfd_open 434
 #endif
 
+/* Vendored minimal liburing.h defines IORING_OP_POLL_ADD and poll32_events
+ * but omits io_uring_prep_poll_add; keep a private helper so it compiles
+ * cleanly against both vendored and system <liburing.h>. */
+static inline void spl_uring_prep_poll_add(struct io_uring_sqe* sqe, int fd, unsigned poll_mask)
+{
+    io_uring_prep_rw(IORING_OP_POLL_ADD, sqe, fd, NULL, 0, 0);
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+    sqe->poll32_events = ((uint32_t)(poll_mask & 0x0000ffffU) << 16)
+                       | ((uint32_t)(poll_mask & 0xffff0000U) >> 16);
+#else
+    sqe->poll32_events = (uint32_t)poll_mask;
+#endif
+}
+
 static int64_t uring_submit_child_exit(spl_driver* d, int64_t pid)
 {
     uring_driver* ud = UD(d);
@@ -782,7 +799,7 @@ static int64_t uring_submit_child_exit(spl_driver* d, int64_t pid)
         return -EAGAIN;
     }
     int64_t id = next_id(d);
-    io_uring_prep_poll_add(sqe, pidfd, POLLIN);
+    spl_uring_prep_poll_add(sqe, pidfd, POLLIN);
     io_uring_sqe_set_data64(sqe, (uint64_t)id);
     /* buf=NULL (nothing pooled), len=pidfd, pool_cap=pid: pool_release
      * ignores a NULL buf, so the pid rides in that slot without a new field. */
@@ -859,6 +876,14 @@ static int uring_wait_for_cqe_timeout(uring_driver* ud, int64_t timeout_ms)
     return io_uring_wait_cqe_timeout(&ud->ring, &cqe, &ts);
 }
 
+static int64_t uring_monotonic_ms(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+        return 0;
+    return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000LL);
+}
+
 static int64_t uring_poll(spl_driver* d, spl_completion* out, int64_t max,
                           int64_t timeout_ms)
 {
@@ -867,20 +892,35 @@ static int64_t uring_poll(spl_driver* d, spl_completion* out, int64_t max,
 
     struct io_uring_cqe* cqes[URING_CQE_BATCH];
     int64_t count = 0;
+    bool has_deadline = timeout_ms > 0;
+    int64_t deadline_ms = has_deadline ? (uring_monotonic_ms() + timeout_ms) : 0;
+    bool waited_zero = false;
 
-    unsigned avail = io_uring_peek_batch_cqe(&ud->ring, cqes,
-                                             (max < URING_CQE_BATCH) ? (unsigned)max : URING_CQE_BATCH);
-    if (avail == 0) {
-        int ret = uring_wait_for_cqe_timeout(ud, timeout_ms);
-        if (ret < 0 && ret != -ETIME && ret != -EAGAIN)
-            return (int64_t)ret;
-        avail = io_uring_peek_batch_cqe(&ud->ring, cqes,
-                                        (max < URING_CQE_BATCH) ? (unsigned)max : URING_CQE_BATCH);
-        if (avail == 0)
-            return 0;
-    }
+    for (;;) {
+        int64_t rem_slots = max - count;
+        unsigned want = (rem_slots < URING_CQE_BATCH) ? (unsigned)rem_slots : URING_CQE_BATCH;
+        unsigned avail = io_uring_peek_batch_cqe(&ud->ring, cqes, want);
+        if (avail == 0) {
+            if (count > 0)
+                break;
+            int64_t wait_ms = timeout_ms;
+            if (timeout_ms == 0) {
+                if (waited_zero)
+                    break;
+                waited_zero = true;
+            } else if (has_deadline) {
+                wait_ms = deadline_ms - uring_monotonic_ms();
+                if (wait_ms <= 0)
+                    break;
+            }
+            int ret = uring_wait_for_cqe_timeout(ud, wait_ms);
+            if (ret < 0 && ret != -ETIME && ret != -EAGAIN)
+                return (int64_t)ret;
+            avail = io_uring_peek_batch_cqe(&ud->ring, cqes, want);
+            if (avail == 0)
+                break;
+        }
 
-    while (avail > 0 && count < max) {
         unsigned consumed = 0;
         for (unsigned i = 0; i < avail && count < max; i++) {
             struct io_uring_cqe* cqe = cqes[i];
@@ -935,10 +975,6 @@ static int64_t uring_poll(spl_driver* d, spl_completion* out, int64_t max,
         io_uring_cq_advance(&ud->ring, consumed);
         if (count >= max)
             break;
-
-        int64_t rem = max - count;
-        unsigned want = (rem < URING_CQE_BATCH) ? (unsigned)rem : URING_CQE_BATCH;
-        avail = io_uring_peek_batch_cqe(&ud->ring, cqes, want);
     }
 
     return count;

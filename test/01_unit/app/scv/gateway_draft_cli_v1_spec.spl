@@ -1,6 +1,7 @@
 use std.spec.*
+use app.scv.gateway_draft_service_v1.{scv_gateway_draft_config_parse_v1}
 use app.scv.gateway_commands_v1.{scv_gateway_command_v1, scv_gateway_draft_write_output_noreplace_v1}
-use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw, file_write_bytes, file_read_regular_no_follow_bounded_bytes, directory_fsync}
+use std.nogc_sync_mut.io.file_ops.{file_read_text, secure_temp_dir_raw, file_write_bytes, file_read_regular_no_follow_bounded_bytes, directory_fsync}
 use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
 use std.nogc_sync_mut.io.path_identity.{path_final_existing}
 use std.nogc_sync_mut.io.snapshot_links.{snapshot_symlink_create_nofollow_v1}
@@ -26,6 +27,26 @@ describe "SCV draft gateway CLI v1":
         val result = scv_gateway_command_v1(["draft", "serve", "--config", "/tmp/missing.sdn", "--reason", "test"])
         expect(result.exit_code).to_equal(1)
         expect(result.output).to_contain("tls_unavailable")
+
+    it "names the rejected config key instead of a bare configuration_rejected":
+        val root = secure_temp_dir_raw(path_final_existing("{TMP_ROOT}").unwrap().path, "scv-draft-cli-cfg-v1-")
+        val cfg = root + "/wrapped.sdn"
+        val body = "draft_gateway:\n  version: 1\n"
+        expect(file_write_bytes(cfg, body.bytes())).to_equal(true)
+        val result = scv_gateway_command_v1(["draft", "serve", "--config", cfg, "--reason", "t", "--development-loopback"])
+        expect(result.exit_code).to_equal(1)
+        expect(result.output).to_contain("configuration_rejected")
+        expect(result.output).to_contain("unknown_field")
+        expect(result.output).to_contain("draft_gateway")
+        val _ = dir_remove_all(root)
+
+    it "loads the shipped example config with its store_root substituted":
+        val root = secure_temp_dir_raw(path_final_existing("{TMP_ROOT}").unwrap().path, "scv-draft-cli-example-v1-")
+        val example = file_read_text("test/fixtures/scv/gateway_draft_example_config.sdn")
+        expect(example).to_contain("/var/lib/scv-draft")
+        val loaded = scv_gateway_draft_config_parse_v1(example.replace("/var/lib/scv-draft", root).bytes())
+        val _ = dir_remove_all(root)
+        expect(loaded.is_ok()).to_equal(true)
 
     it "rejects incomplete transfer options before credential or file access":
         val result = scv_gateway_command_v1(["draft", "put", "--endpoint", "http://127.0.0.1:1/scv/draft/v1"])

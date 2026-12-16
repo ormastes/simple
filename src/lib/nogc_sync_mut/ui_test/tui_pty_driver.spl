@@ -1,0 +1,116 @@
+# std.ui_test.tui_pty_driver -- drive a real child under a smux pty pane from a spec.
+# PTY adapter for std.ui_test.tui_driver; built on the smux pty + VT capture (no second pty layer).
+use os.apps.smux.api.{smux_create_session, smux_list_windows, smux_list_panes,
+    smux_pane_spawn_pty, smux_send_text, smux_capture, smux_capture_cells,
+    smux_resize, smux_kill_session}
+use std.sosix.time.{sosix_time_now_monotonic_ms, sosix_sleep_ms}
+
+# reason: rows and cols are plain terminal cell counts; no std size type exists
+@allow(primitive_api)
+pub struct TuiSession:
+    session: text
+    window: text
+    pane: text
+    rows: i64
+    cols: i64
+
+fn _fail(session: text, msg: text) -> Result<TuiSession, text>:
+    smux_kill_session(session)
+    return Err(msg)
+
+fn _quote(s: text) -> text:
+    return "'" + s.replace("'", "'\\''") + "'"
+
+# env entries are "K=V". The child is started as `env K=V program args` through the pty shell line.
+# TODO(seed): the shell-free path (smux_pane_spawn_configured + PtyLaunchModeV1.Exec) fails on the
+# Rust seed with "ambiguous call to pane_spawn_configured_pty_state" (test/03_system/tools/
+# smux_configured_launch_spec.spl fails identically); switch to it once that resolves.
+# reason: terminal geometry (rows, cols) are plain cell counts; no std size type exists
+@allow(primitive_api)
+pub fn tui_spawn(program: text, argv: [text], env: [text], rows: i64, cols: i64) -> Result<TuiSession, text>:
+    var line = ""
+    if env.len() > 0:
+        line = "env "
+        for e in env:
+            if not e.contains("=") or e.starts_with("="):
+                return Err("env entry must be K=V: " + e)
+            line = line + _quote(e) + " "
+    line = line + _quote(program)
+    for a in argv:
+        line = line + " " + _quote(a)
+    val session = smux_create_session("tui-driver")
+    val windows = smux_list_windows(session.id)
+    if windows.len() == 0: return _fail(session.id, "no window")
+    val panes = smux_list_panes(session.id, windows[0].id)
+    if panes.len() == 0: return _fail(session.id, "no pane")
+    val window = windows[0].id
+    val pane = panes[0].id
+    val resized = smux_resize(session.id, window, pane, cols, rows)
+    if resized.is_err(): return _fail(session.id, resized.unwrap_err())
+    val spawned = smux_pane_spawn_pty(session.id, window, pane, line)
+    if spawned.is_err(): return _fail(session.id, spawned.unwrap_err())
+    return Ok(TuiSession(session: session.id, window: window, pane: pane, rows: rows, cols: cols))
+
+pub fn tui_send_text(s: TuiSession, t: text) -> Result<text, text>:
+    return smux_send_text(s.session, s.window, s.pane, t)
+
+# Named key -> bytes. C-x is Ctrl+x for @, A-Z, [ \ ] ^ _ only.
+pub fn tui_key_bytes(name: text) -> Result<text, text>:
+    if name == "Enter": return Ok("\r")
+    if name == "Esc": return Ok("\x1b")
+    if name == "Tab": return Ok("\t")
+    if name == "Backspace": return Ok("\x7f")
+    if name == "Delete": return Ok("\x1b[3~")
+    if name == "Home": return Ok("\x1b[H")
+    if name == "End": return Ok("\x1b[F")
+    if name == "Up": return Ok("\x1b[A")
+    if name == "Down": return Ok("\x1b[B")
+    if name == "Right": return Ok("\x1b[C")
+    if name == "Left": return Ok("\x1b[D")
+    if name.starts_with("C-") and name.byte_len() == 3:
+        val code = name.substring(2, 3).to_upper().bytes()[0]
+        if code >= 64 and code <= 95:
+            return Ok(text.from_char_code(code & 31))
+    return Err("unknown key: " + name)
+
+pub fn tui_send_key(s: TuiSession, name: text) -> Result<text, text>:
+    val bytes = tui_key_bytes(name)?
+    return tui_send_text(s, bytes)
+
+pub fn tui_screen(s: TuiSession) -> [text]:
+    val cap = smux_capture(s.session, s.window, s.pane, s.rows)
+    if cap.is_err(): return []
+    return cap.unwrap().content.split("\n")
+
+# reason: deadline is a plain millisecond count and the result a found flag; no std duration type exists
+@allow(primitive_api)
+pub fn tui_wait_for(s: TuiSession, needle: text, deadline_ms: i64) -> bool:
+    val deadline = sosix_time_now_monotonic_ms() + deadline_ms
+    while true:
+        for row in tui_screen(s):
+            if row.contains(needle): return true
+        if sosix_time_now_monotonic_ms() >= deadline: return false
+        sosix_sleep_ms(25)
+    return false
+
+# Rows whose cell count exceeds cols.
+# reason: returns a plain count of over-wide rows; no std count type exists
+@allow(primitive_api)
+pub fn tui_bad_width_rows(s: TuiSession) -> i64:
+    val cells = smux_capture_cells(s.session, s.window, s.pane)
+    if cells.is_err(): return 0
+    var n = 0
+    for row in cells.unwrap():
+        if row.len() > s.cols: n = n + 1
+    return n
+
+# Kills the session (and its pane child). Retries a busy kill; unknown session = already closed.
+# reason: returns a plain closed-and-reaped flag
+@allow(primitive_api)
+pub fn tui_close(s: TuiSession) -> bool:
+    val deadline = sosix_time_now_monotonic_ms() + 5000
+    var r = smux_kill_session(s.session)
+    while r.is_err() and not r.unwrap_err().contains("unknown session") and sosix_time_now_monotonic_ms() < deadline:
+        sosix_sleep_ms(25)
+        r = smux_kill_session(s.session)
+    return r.is_ok() or r.unwrap_err().contains("unknown session")
