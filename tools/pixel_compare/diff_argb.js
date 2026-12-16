@@ -23,6 +23,34 @@ if (ref.width !== test.width || ref.height !== test.height) {
   process.exit(1);
 }
 
+function validateArgbImage(img, label) {
+  if (!img || typeof img !== "object") {
+    console.error(`Invalid ARGB payload (${label})`);
+    process.exit(1);
+  }
+  if (!Number.isSafeInteger(img.width) || img.width <= 0 ||
+      !Number.isSafeInteger(img.height) || img.height <= 0) {
+    console.error(`Invalid ARGB dimensions (${label}): ${img.width}x${img.height}`);
+    process.exit(1);
+  }
+  const pixelCount = img.width * img.height;
+  if (!Number.isSafeInteger(pixelCount) || !Array.isArray(img.pixels) || img.pixels.length !== pixelCount) {
+    const got = Array.isArray(img.pixels) ? img.pixels.length : "non-array";
+    console.error(`Invalid ARGB pixel array length (${label}): expected ${pixelCount}, got ${got}`);
+    process.exit(1);
+  }
+  for (let i = 0; i < pixelCount; i++) {
+    const px = img.pixels[i];
+    if (typeof px !== "number" || !Number.isInteger(px) || px < 0 || px > 0xFFFFFFFF) {
+      console.error(`Invalid ARGB pixel value (${label}) at index ${i}: ${JSON.stringify(px)}`);
+      process.exit(1);
+    }
+  }
+}
+
+validateArgbImage(ref, "ref");
+validateArgbImage(test, "test");
+
 const w = ref.width;
 const h = ref.height;
 const total = w * h;
