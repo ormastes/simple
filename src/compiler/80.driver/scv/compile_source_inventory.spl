@@ -1131,7 +1131,43 @@ fn compile_source_inventory_revalidate_pointer_v1(
 fn compile_source_inventory_read_at_pointer_v1(
     cache_root: text, pointer_content: text
 ) -> CompileSourceInventoryReadV1:
-    """Read one authenticated generation, retaining only the complete result graph."""
+    """Read one authenticated generation, retaining only the complete result graph.
+
+    Shares the process-wide admitted memo (one decode per generation per
+    process): a hit re-reads and re-hashes the complete immutable blob, so
+    tampering after the decode still fails closed, but the canonical rows are
+    not decoded again. A miss at scope state 0 outside a build session stores
+    its own promoted result, replacing (never adding to) the single entry.
+    """
+    val memo_hit = _compile_source_inventory_memo_hit_v1(cache_root, pointer_content)
+    if memo_hit.0:
+        return memo_hit.1
+    val promotable = transient_array_scope_state_v1() == 0 and not transient_session_heap_live_v1()
+    val read = _compile_source_inventory_read_at_pointer_owned_v1(cache_root, pointer_content)
+    if promotable and read.valid:
+        if val _ = read.inventory:
+            _admitted_generation_memo_root_v1 = cache_root
+            _admitted_generation_memo_v1 = read
+    read
+
+# (hit, result). A hit always re-verifies the blob bytes against the digest.
+fn _compile_source_inventory_memo_hit_v1(
+    cache_root: text, pointer_content: text
+) -> (bool, CompileSourceInventoryReadV1):
+    val miss = CompileSourceInventoryReadV1(false, "", "", None)
+    if not _admitted_generation_memo_v1.valid or _admitted_generation_memo_root_v1 != cache_root:
+        return (false, miss)
+    val digest = _compile_source_inventory_pointer_digest_v1(pointer_content)
+    if digest == "" or _admitted_generation_memo_v1.digest != digest:
+        return (false, miss)
+    if not compile_source_inventory_admitted_bytes_match_v1(cache_root, digest):
+        return (true, CompileSourceInventoryReadV1(false, "inventory-generation-invalid", "", None))
+    scv_admission_telemetry_record_generation_reuse_hit_v1(1)
+    (true, _admitted_generation_memo_v1)
+
+fn _compile_source_inventory_read_at_pointer_owned_v1(
+    cache_root: text, pointer_content: text
+) -> CompileSourceInventoryReadV1:
     # Active and paused scopes belong to the caller. Refused begin preserves
     # the original reader, including when a foreign owner holds the C scope.
     if transient_array_scope_state_v1() != 0:
@@ -1185,6 +1221,13 @@ pub fn compile_source_inventory_read_projected_v1(
 ) -> CompileSourceInventoryReadV1:
     if prefixes.len() == 0:
         return compile_source_inventory_read_at_pointer_v1(cache_root, pointer_content)
+    # A memoized full generation answers a projection by filtering, never by a
+    # second (projected) decode of the same bytes.
+    val memo_hit = _compile_source_inventory_memo_hit_v1(cache_root, pointer_content)
+    if memo_hit.0:
+        if not memo_hit.1.valid:
+            return memo_hit.1
+        return _compile_source_inventory_filter_projected_v1(memo_hit.1, prefixes)
     if transient_array_scope_state_v1() != 0:
         return _compile_source_inventory_read_projected_unscoped_v1(cache_root, pointer_content, prefixes)
     if not transient_scope_begin():
@@ -1206,6 +1249,26 @@ pub fn compile_source_inventory_read_projected_v1(
         return CompileSourceInventoryReadV1(false, "inventory-read-scratch-end-failed", "", None)
     result
 
+# Project an already-decoded full generation onto `prefixes`. The matched
+# array shares the memo's immutable entries; no row is re-decoded.
+fn _compile_source_inventory_filter_projected_v1(
+    full: CompileSourceInventoryReadV1, prefixes: [text]
+) -> CompileSourceInventoryReadV1:
+    var members: Dict<text, bool> = {}
+    val (match_all, _normalized) = _compile_source_inventory_normalize_prefixes_v1(prefixes, members)
+    if match_all:
+        return full
+    val full_inv = full.inventory!
+    var dir_verdicts: Dict<text, bool> = {}
+    var matched: [CompileSourceInventoryEntryV1] = []
+    for entry in full_inv.entries:
+        if _compile_source_inventory_identity_selected_v1(
+                entry.source_identity, members, dir_verdicts):
+            matched.push(entry)
+    CompileSourceInventoryReadV1(
+        true, "ok", full.digest, Some(CompileSourceInventoryV1(
+            full_inv.schema_version, full_inv.generation, matched)))
+
 @allow(primitive_api) # reason: selector-projected read with fresh byte re-verification toggle
 pub fn compile_source_inventory_read_admitted_projected_v1(
     cache_root: text, digest: text, prefixes: [text], fresh: bool = false
@@ -1219,16 +1282,7 @@ pub fn compile_source_inventory_read_admitted_projected_v1(
         if fresh and not compile_source_inventory_admitted_bytes_match_v1(cache_root, digest):
             return CompileSourceInventoryReadV1(false, "inventory-generation-invalid", "", None)
         scv_admission_telemetry_record_generation_reuse_hit_v1(1)
-        val full_inv = _admitted_generation_memo_v1.inventory!
-        var dir_verdicts: Dict<text, bool> = {}
-        var matched: [CompileSourceInventoryEntryV1] = []
-        for entry in full_inv.entries:
-            if _compile_source_inventory_identity_selected_v1(
-                    entry.source_identity, members, dir_verdicts):
-                matched.push(entry)
-        return CompileSourceInventoryReadV1(
-            true, "ok", digest, Some(CompileSourceInventoryV1(
-                full_inv.schema_version, full_inv.generation, matched)))
+        return _compile_source_inventory_filter_projected_v1(_admitted_generation_memo_v1, prefixes)
     # The key joins prefixes with a tab, so a prefix that contains one could
     # collide with a different list: such a read is answered without the memo.
     var keyable = true
@@ -1277,7 +1331,8 @@ fn compile_source_inventory_read_admitted_digest_v1(
     full read, and a rejection is never remembered. Publication, refresh and
     the entry-closure final admission (which must see corruption landing
     after its own preparation) keep compile_source_inventory_read_at_pointer_v1
-    / _revalidate_pointer_v1, which re-read every time.
+    / _revalidate_pointer_v1, which re-read and re-hash every time (a memo
+    hit there skips only the decode of byte-identical rows).
 
     A snapshot owner may request fresh byte verification when refresh only
     checked CURRENT. A matching memo can still supply the decoded rows.
@@ -1293,18 +1348,10 @@ fn compile_source_inventory_read_admitted_digest_v1(
             return CompileSourceInventoryReadV1(false, "inventory-generation-invalid", "", None)
         scv_admission_telemetry_record_generation_reuse_hit_v1(1)
         return _admitted_generation_memo_v1
-    # A result read under a caller-owned transient scope dies with that scope;
-    # only a result this reader promoted itself may outlive the call. Under a
-    # live build session that promotion is session adoption, not permanence
-    # (runtime_native.c rt_transient_heap_promote, BSM alias): the graph is
-    # reclaimed by rt_session_heap_end, so it must not enter the memo either.
-    val promotable = transient_array_scope_state_v1() == 0 and not transient_session_heap_live_v1()
-    val read = compile_source_inventory_read_at_pointer_v1(cache_root, digest)
-    if promotable and read.valid and read.digest == digest:
-        if val _ = read.inventory:
-            _admitted_generation_memo_root_v1 = cache_root
-            _admitted_generation_memo_v1 = read
-    read
+    # The pointer reader owns the memo store: only a result it promoted itself
+    # at scope state 0 outside a live build session (where promotion is session
+    # adoption, runtime_native.c rt_transient_heap_promote) may enter it.
+    compile_source_inventory_read_at_pointer_v1(cache_root, digest)
 
 fn compile_source_inventory_seed_admitted_digest_v1(cache_root: text, digest: text) -> bool:
     """Verify and memoize an admitted generation BEFORE the caller opens a scope.
