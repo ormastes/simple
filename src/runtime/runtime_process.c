@@ -1871,36 +1871,6 @@ int64_t rt_process_pin_executable(const char* canonical_path) {
     return -1;
 }
 
-int64_t rt_process_pin_executable_owned(const char* canonical_path) {
-    (void)canonical_path;
-    return -1;
-}
-int64_t rt_process_pin_executable_owned_value(const uint8_t* path, uint64_t path_len) {
-    (void)path; (void)path_len;
-    return -1;
-}
-bool rt_process_close_pinned_executable_owned(int64_t handle) {
-    (void)handle;
-    return false;
-}
-int rt_process_close_pinned_executable_owned_value(int64_t handle) {
-    (void)handle;
-    return 0;
-}
-int64_t rt_process_acquire_pinned_executable(int64_t handle) {
-    (void)handle;
-    return -1;
-}
-SplArray* rt_process_pinned_executable_sha256_value(int64_t handle) {
-    (void)handle;
-    return NULL;
-}
-
-SplArray* rt_process_pinned_executable_producer_sha256_value(int64_t handle) {
-    (void)handle;
-    return NULL;
-}
-
 bool rt_process_close_pinned_executable(int64_t handle) {
     (void)handle;
     return false;

@@ -73,6 +73,7 @@ int64_t rt_array_bytes_copy_checked(int64_t value, uint8_t* output, int64_t capa
     return count;
 }
 int64_t rt_value_int(int64_t value) { return value; }
+int64_t rt_value_as_int(int64_t value) { return value; }
 void* rt_alloc(int64_t size) { return size > 0 ? calloc(1, (size_t)size) : NULL; }
 void rt_free(void* value) { free(value); }
 int64_t rt_tuple_new(int64_t length) {
@@ -88,7 +89,6 @@ int64_t rt_free_deep(int64_t value) {
     }
     return 0;
 }
-int64_t rt_process_acquire_pinned_executable(int64_t handle) { (void)handle; return -1; }
 
 #include "../runtime_process_owned.c"
 #ifndef RT_OWNED_WIN32_V3_ADAPTER
