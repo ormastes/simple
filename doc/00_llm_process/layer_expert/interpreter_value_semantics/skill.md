@@ -223,3 +223,25 @@ kept handles must be restored BEFORE the scalars (`self.inner.n = 5` then
 `seed_by_value_struct_param_container_replacement_reaches_caller_2026-12-15`):
 a replacement inside a `me` callee reached from the plain method, and a plain
 free `fn` replacing a container of its by-value struct parameter.
+
+## 2026-12-16 — by-value struct parameter replacement and `me` hops (seed interpreter)
+
+Closed `seed_by_value_struct_param_container_replacement_reaches_caller_2026-12-15`.
+`execute_function_body` opens a `ParamFrame` (keyed by `local_env` address) for
+each value-type struct parameter and a `me` method's value-struct `self`;
+`note_receiver_field_replacement` also feeds `note_param_replacement`. On close
+the kept handles go back into BY-VALUE parameters, so every write-back merge
+(`merge_shared_collection_fields` callers) sees the pre-replacement handle.
+`me`/`mut` roots are by reference and are NOT undone: their replacements go to
+`PARAM_FORWARDS`, which the caller's write-back consumes
+(`write_back_mutable_arguments` Ident/Field arms; method-receiver stores via
+`forward_receiver_replacements` in `calls.rs` / `patterns.rs`) and records
+against its own root, so `fn m(): reset(self)` / `self.inner.reset()` in a
+plain method stop at the value copy. Traps: `PARAM_FORWARDS` is cleared at every
+body entry AND exit (otherwise an unconsumed inner `me` forward, e.g.
+`tmp[0].wipe()`, was read by the outer call's write-back); `?` / arm-return exits
+(`TryError` / `ArmReturn`) must restore too, since callers write back after
+them. Unwired (forward nothing): index-projected receivers (`a[i].m()`), the
+Place-arm `mut` write-back, `try_place_receiver_method_call`, module-global
+receivers. Twins: `test/01_unit/compiler/backend/seed_by_value_param_container_replacement_spec.spl`
+and `test/01_unit/compiler/95.interp/interpreter/jit_by_value_param_container_replacement_spec.spl`.
