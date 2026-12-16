@@ -41,7 +41,8 @@ use app.orchestrator.caret_worker_dispatch_v1.{
     caret_worker_listen_addr_check_v1,
     caret_registry_prepare_launch_v1, caret_registry_apply_receipt_checked_v1,
     caret_registry_mark_uncertain_v1, caret_registry_mark_dirty_worktree_v1,
-    caret_registry_reconcile_restart_v1, caret_worker_rpc_call_v1, caret_worker_rpc_call_within_v1}
+    caret_registry_reconcile_restart_v1, caret_worker_rpc_call_v1, caret_worker_rpc_call_within_v1,
+    caret_registry_auto_place_probe_candidates_v1}
 use app.orchestrator.caret_pane_mux_v1.{
     CaretPaneMuxRegistryV1, pane_mux_registry_new_v1, pane_mux_active_writer_count_v1,
     pane_mux_attach_v1, pane_mux_take_control_v1, pane_mux_release_control_v1,
@@ -297,16 +298,42 @@ fn _orch_caret_probe_to_sdn_v1(p: CaretHostProbeResultV1) -> SdnValue:
 const ORCH_CARET_LIVE_PROBE_BUDGET_MS_V1: i64 = 3000
 
 fn _orch_caret_live_probe_worker_v1(reg: CaretControllerDispatchRegistryV1,
-        worker_id: text, now_ms: i64) -> CaretControllerDispatchRegistryV1:
+        worker_id: text, now_ms: i64, budget_ms: i64) -> CaretControllerDispatchRegistryV1:
     val w = reg.workers[worker_id]
     var alive = false
-    match caret_worker_rpc_call_within_v1(w.listen_addr, w.token, w.worker_id, "probe-self", "", [], ORCH_CARET_LIVE_PROBE_BUDGET_MS_V1):
+    match caret_worker_rpc_call_within_v1(w.listen_addr, w.token, w.worker_id, "probe-self", "", [], budget_ms):
         case Ok(raw_probe):
             match orchestrator_caret_parse_dict_v1(raw_probe):
                 case Ok(pd): alive = orchestrator_caret_bool_v1(pd, "ok")
                 case Err(_): pass
         case Err(_): pass
     caret_registry_record_live_probe_v1(reg, worker_id, alive, now_ms, 300000)
+
+# An autoPlace plan walks its candidates with no probe of its own, so a live
+# second worker unprobed for longer than the stale window would be skipped.
+# Probe on demand (the serve loop is single-threaded; no background loop):
+# remote candidates that fail only on liveness, in placement order, each with
+# min(ORCH_CARET_LIVE_PROBE_BUDGET_MS_V1, time left) and all within
+# ORCH_CARET_AUTO_PLACE_PROBE_CAP_MS_V1, stopping at the first that becomes
+# eligible. A plan that names its worker is probed by launch-plan itself.
+const ORCH_CARET_AUTO_PLACE_PROBE_CAP_MS_V1: i64 = 6000
+
+fn _orch_caret_auto_place_probe_v1(reg: CaretControllerDispatchRegistryV1,
+        plan: CaretLaunchPlanV1, self_addr: text, now_ms: i64) -> CaretControllerDispatchRegistryV1:
+    var out = reg
+    val cap_deadline_us = sosix_time_now_unix_micros() + ORCH_CARET_AUTO_PLACE_PROBE_CAP_MS_V1 * 1000
+    for cid in caret_registry_auto_place_probe_candidates_v1(reg, plan, now_ms):
+        if out.workers[cid].listen_addr == self_addr:
+            continue
+        val left_ms = (cap_deadline_us - sosix_time_now_unix_micros()) / 1000
+        if left_ms <= 0:
+            break
+        val budget_ms = if left_ms < ORCH_CARET_LIVE_PROBE_BUDGET_MS_V1: left_ms else: ORCH_CARET_LIVE_PROBE_BUDGET_MS_V1
+        out = _orch_caret_live_probe_worker_v1(out, cid, now_ms, budget_ms)
+        val after = caret_registry_probe_host_v1(out, cid, now_ms).unwrap()
+        if not after.stale and not after.placement_expired:
+            break
+    out
 
 fn _orch_caret_worker_harness_spec_v1(plan: CaretLaunchPlanV1) -> text:
     val p = plan.provider.trim()
@@ -607,7 +634,7 @@ fn _orch_caret_handle_request_state_v1(info: OrchestratorCaretServerInfoV1, stat
         if args.contains("--live") and st.dispatch.workers.contains_key(target):
             val w_addr = st.dispatch.workers[target].listen_addr
             if w_addr != "" and w_addr != info.listen_addr:
-                st.dispatch = _orch_caret_live_probe_worker_v1(st.dispatch, target, now_ms)
+                st.dispatch = _orch_caret_live_probe_worker_v1(st.dispatch, target, now_ms, ORCH_CARET_LIVE_PROBE_BUDGET_MS_V1)
         match caret_registry_probe_host_v1(st.dispatch, target, now_ms):
             case Err(e):
                 return (st, false, _orch_caret_encode_reply_v1({
@@ -685,7 +712,8 @@ fn _orch_caret_handle_request_state_v1(info: OrchestratorCaretServerInfoV1, stat
             if pw.listen_addr != "" and pw.listen_addr != info.listen_addr:
                 val pre = caret_registry_probe_host_v1(st.dispatch, plan_wid, now_ms).unwrap()
                 if pre.stale or pre.placement_expired:
-                    st.dispatch = _orch_caret_live_probe_worker_v1(st.dispatch, plan_wid, now_ms)
+                    st.dispatch = _orch_caret_live_probe_worker_v1(st.dispatch, plan_wid, now_ms, ORCH_CARET_LIVE_PROBE_BUDGET_MS_V1)
+        st.dispatch = _orch_caret_auto_place_probe_v1(st.dispatch, decoded_plan, info.listen_addr, now_ms)
         val prep_res = caret_registry_prepare_launch_v1(st.dispatch, decoded_plan, now_ms)
         if prep_res.is_err():
             return (st, false, _orch_caret_encode_reply_v1({
