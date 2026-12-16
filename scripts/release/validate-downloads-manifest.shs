@@ -1,0 +1,437 @@
+#!/bin/sh
+# Validate simple-downloads-v1.sdn manifests and simple-downloads-index-v1 pointers.
+#
+# Usage:
+#   sh scripts/release/validate-downloads-manifest.shs <manifest.sdn> [--json <projection.json>]
+#   sh scripts/release/validate-downloads-manifest.shs --index <index.sdn> --manifest <manifest.sdn>
+#   sh scripts/release/validate-downloads-manifest.shs --selftest
+set -eu
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+# shellcheck source=../lib/host.shs
+. "$SCRIPT_DIR/../lib/host.shs"
+
+usage() {
+  cat >&2 <<'EOF'
+usage:
+  validate-downloads-manifest.shs <manifest.sdn> [--json <projection.json>]
+  validate-downloads-manifest.shs --index <index.sdn> --manifest <manifest.sdn>
+  validate-downloads-manifest.shs --selftest
+EOF
+  exit 2
+}
+
+validate_manifest() {
+  _vm_file=$1
+  _vm_json=${2:-}
+  [ -f "$_vm_file" ] || {
+    echo "validate-downloads-manifest: missing file: $_vm_file" >&2
+    return 1
+  }
+  awk -v JSON_OUT="$_vm_json" '
+  function trim(s) {
+    sub(/^[ \t\r]+/, "", s)
+    sub(/[ \t\r]+$/, "", s)
+    return s
+  }
+  function is_hex64(s) {
+    return length(s) == 64 && s ~ /^[0-9a-f]+$/
+  }
+  function is_hex40(s) {
+    return length(s) == 40 && s ~ /^[0-9a-f]+$/
+  }
+  function jesc(s) {
+    gsub(/\\/, "\\\\", s)
+    gsub(/"/, "\\\"", s)
+    return "\"" s "\""
+  }
+  BEGIN {
+    sec = "hdr"
+    nr = 0
+    nq = 0
+    req_caps = "cap_compiler cap_interpreter cap_loader cap_runtime_stdlib cap_build_runner cap_test_runner cap_spm cap_scv_local cap_check_fmt_lint_doc cap_doctor"
+    split(req_caps, cap_list, " ")
+    req_gates = "identity_cli spm_install scv_build_runner native_interp_loader test_runner_sspec artifact_compat"
+    split(req_gates, gate_list, " ")
+  }
+  {
+    line = $0
+    sub(/\r$/, "", line)
+    if (line ~ /^[ \t]*$/ || line ~ /^[ \t]*#/) next
+
+    if (line == "rows:") { sec = "rows"; next }
+    if (line == "receipts:") { sec = "receipts"; next }
+
+    if (sec == "hdr") {
+      pos = index(line, ":")
+      if (pos == 0) next
+      k = trim(substr(line, 1, pos - 1))
+      v = trim(substr(line, pos + 1))
+      hdr[k] = v
+      next
+    }
+
+    if (sec == "rows") {
+      if (line ~ /^  - /) {
+        nr++
+        sub(/^  - /, "", line)
+      } else {
+        sub(/^    /, "", line)
+      }
+      pos = index(line, ":")
+      if (pos == 0 || nr == 0) next
+      k = trim(substr(line, 1, pos - 1))
+      v = trim(substr(line, pos + 1))
+      row[nr, k] = v
+      next
+    }
+
+    if (sec == "receipts") {
+      if (line ~ /^  - /) {
+        nq++
+        sub(/^  - /, "", line)
+      } else {
+        sub(/^    /, "", line)
+      }
+      pos = index(line, ":")
+      if (pos == 0 || nq == 0) next
+      k = trim(substr(line, 1, pos - 1))
+      v = trim(substr(line, pos + 1))
+      rcp[nq, k] = v
+      next
+    }
+  }
+  END {
+    if (hdr["schema"] != "simple-downloads-v1") {
+      print "validate-downloads-manifest: invalid schema: " hdr["schema"] > "/dev/stderr"
+      exit 1
+    }
+    if (hdr["channel"] != "stable" && hdr["channel"] != "rc") {
+      print "validate-downloads-manifest: invalid channel: " hdr["channel"] > "/dev/stderr"
+      exit 1
+    }
+    if (!is_hex40(hdr["source_revision"])) {
+      print "validate-downloads-manifest: source_revision must be 40-hex: " hdr["source_revision"] > "/dev/stderr"
+      exit 1
+    }
+    if (hdr["release_tag"] == "" || hdr["version"] == "" || hdr["generated_at"] == "") {
+      print "validate-downloads-manifest: missing header metadata (release_tag/version/generated_at)" > "/dev/stderr"
+      exit 1
+    }
+
+    for (q = 1; q <= nq; q++) {
+      key = rcp[q, "archive_sha256"] "|" rcp[q, "platform"] "|" rcp[q, "abi"] "|" rcp[q, "criterion"]
+      rcp_result[key] = rcp[q, "result"]
+      rcp_count[key] = rcp[q, "executed_count"] + 0
+      rcp_rev[key] = rcp[q, "source_revision"]
+      rcp_route[key] = rcp[q, "route"]
+      rcp_seen[key] = 1
+    }
+
+    for (r = 1; r <= nr; r++) {
+      prof = row[r, "profile"]
+      plat = row[r, "platform"]
+      abi = row[r, "abi"]
+      var = row[r, "variant"]
+      prod = row[r, "product_id"]
+      st = row[r, "state"]
+
+      if (prof != "bootstrap" && prof != "sdk" && prof != "optional-tools") {
+        print "validate-downloads-manifest: invalid profile on row " r ": " prof > "/dev/stderr"
+        exit 1
+      }
+      if (st != "qualified" && st != "unqualified" && st != "missing" && st != "withdrawn") {
+        print "validate-downloads-manifest: invalid state on row " r ": " st > "/dev/stderr"
+        exit 1
+      }
+      if (plat == "" || abi == "" || prod == "" || var == "") {
+        print "validate-downloads-manifest: missing identity tuple field on row " r > "/dev/stderr"
+        exit 1
+      }
+      tuple_key = prod "|" prof "|" plat "|" abi "|" var
+      if (seen_tuple[tuple_key]++) {
+        print "validate-downloads-manifest: duplicate row identity tuple: " tuple_key > "/dev/stderr"
+        exit 1
+      }
+
+      if (st == "withdrawn") {
+        if (row[r, "withdrawn_reason"] == "" || row[r, "withdrawn_reason"] == "none") {
+          print "validate-downloads-manifest: withdrawn row missing withdrawn_reason: " tuple_key > "/dev/stderr"
+          exit 1
+        }
+      }
+
+      if (st == "qualified") {
+        sha = row[r, "sha256"]
+        blen = row[r, "byte_length"] + 0
+        aname = row[r, "asset_name"]
+        aurl = row[r, "asset_url"]
+        if (!is_hex64(sha)) {
+          print "validate-downloads-manifest: invalid qualified sha256 on " tuple_key ": " sha > "/dev/stderr"
+          exit 1
+        }
+        if (blen <= 0) {
+          print "validate-downloads-manifest: byte_length must be > 0 on " tuple_key > "/dev/stderr"
+          exit 1
+        }
+        if (aname == "" || aname == "none") {
+          print "validate-downloads-manifest: missing asset_name on " tuple_key > "/dev/stderr"
+          exit 1
+        }
+        if (index(aurl, "https://github.com/ormastes/simple/releases/download/") != 1) {
+          print "validate-downloads-manifest: invalid asset_url origin on " tuple_key ": " aurl > "/dev/stderr"
+          exit 1
+        }
+
+        if (prof == "sdk") {
+          ph = row[r, "phase"]
+          if (ph == "" || ph == "none" || tolower(ph) ~ /seed/) {
+            print "validate-downloads-manifest: invalid phase for qualified SDK on " tuple_key ": " ph > "/dev/stderr"
+            exit 1
+          }
+          for (ci in cap_list) {
+            cf = cap_list[ci]
+            cv = row[r, cf]
+            if (cv == "" || cv == "none" || cv == "missing") {
+              print "validate-downloads-manifest: qualified SDK missing capability " cf " on " tuple_key > "/dev/stderr"
+              exit 1
+            }
+          }
+          for (gi in gate_list) {
+            crit = gate_list[gi]
+            rk = sha "|" plat "|" abi "|" crit
+            if (!rcp_seen[rk]) {
+              print "validate-downloads-manifest: qualified SDK missing receipt " crit " for " tuple_key > "/dev/stderr"
+              exit 1
+            }
+            if (rcp_result[rk] != "pass") {
+              print "validate-downloads-manifest: receipt " crit " result=" rcp_result[rk] " on " tuple_key > "/dev/stderr"
+              exit 1
+            }
+            if (rcp_count[rk] < 1) {
+              print "validate-downloads-manifest: receipt " crit " executed_count<1 on " tuple_key > "/dev/stderr"
+              exit 1
+            }
+            if (rcp_rev[rk] != hdr["source_revision"]) {
+              print "validate-downloads-manifest: receipt " crit " source_revision mismatch on " tuple_key > "/dev/stderr"
+              exit 1
+            }
+            if (tolower(rcp_route[rk]) ~ /seed/) {
+              print "validate-downloads-manifest: receipt " crit " used seed fallback on " tuple_key > "/dev/stderr"
+              exit 1
+            }
+          }
+        }
+      }
+    }
+
+    if (JSON_OUT != "") {
+      print "{" > JSON_OUT
+      print "  \"schema\": " jesc(hdr["schema"]) "," > JSON_OUT
+      print "  \"release_tag\": " jesc(hdr["release_tag"]) "," > JSON_OUT
+      print "  \"version\": " jesc(hdr["version"]) "," > JSON_OUT
+      print "  \"channel\": " jesc(hdr["channel"]) "," > JSON_OUT
+      print "  \"source_revision\": " jesc(hdr["source_revision"]) "," > JSON_OUT
+      print "  \"rows\": [" > JSON_OUT
+      for (r = 1; r <= nr; r++) {
+        sep = (r < nr) ? "," : ""
+        printf "    {\"id\": %s, \"product_id\": %s, \"profile\": %s, \"platform\": %s, \"abi\": %s, \"variant\": %s, \"state\": %s, \"sha256\": %s}%s\n",
+          jesc(row[r, "id"]), jesc(row[r, "product_id"]), jesc(row[r, "profile"]),
+          jesc(row[r, "platform"]), jesc(row[r, "abi"]), jesc(row[r, "variant"]),
+          jesc(row[r, "state"]), jesc(row[r, "sha256"]), sep > JSON_OUT
+      }
+      print "  ]" > JSON_OUT
+      print "}" > JSON_OUT
+      close(JSON_OUT)
+    }
+  }
+  ' "$_vm_file"
+}
+
+validate_index() {
+  _vi_index=$1
+  _vi_manifest=$2
+  [ -f "$_vi_index" ] || { echo "validate-downloads-manifest: missing index: $_vi_index" >&2; return 1; }
+  validate_manifest "$_vi_manifest" || return 1
+  _vi_actual_sha=$(host_sha256_file "$_vi_manifest")
+  awk -v ACTUAL_SHA="$_vi_actual_sha" -v MANIFEST_FILE="$_vi_manifest" '
+  function trim(s) { sub(/^[ \t\r]+/, "", s); sub(/[ \t\r]+$/, "", s); return s }
+  BEGIN {
+    sec = "hdr"
+    ne = 0
+  }
+  {
+    line = $0
+    sub(/\r$/, "", line)
+    if (line ~ /^[ \t]*$/ || line ~ /^[ \t]*#/) next
+    if (line == "entries:") { sec = "entries"; next }
+    if (sec == "hdr") {
+      pos = index(line, ":")
+      if (pos > 0) ihdr[trim(substr(line, 1, pos - 1))] = trim(substr(line, pos + 1))
+    } else if (sec == "entries") {
+      if (line ~ /^  - /) { ne++; sub(/^  - /, "", line) } else { sub(/^    /, "", line) }
+      pos = index(line, ":")
+      if (pos > 0 && ne > 0) ient[ne, trim(substr(line, 1, pos - 1))] = trim(substr(line, pos + 1))
+    }
+  }
+  END {
+    if (ihdr["schema"] != "simple-downloads-index-v1") {
+      print "validate-downloads-manifest: invalid index schema: " ihdr["schema"] > "/dev/stderr"
+      exit 1
+    }
+    if (ihdr["manifest_sha256"] != ACTUAL_SHA) {
+      print "validate-downloads-manifest: stale or tampered index manifest_sha256=" ihdr["manifest_sha256"] " actual=" ACTUAL_SHA > "/dev/stderr"
+      exit 1
+    }
+    sec = "hdr"; nr = 0
+    while ((getline mline < MANIFEST_FILE) > 0) {
+      sub(/\r$/, "", mline)
+      if (mline ~ /^[ \t]*$/ || mline ~ /^[ \t]*#/) continue
+      if (mline == "rows:") { sec = "rows"; continue }
+      if (mline == "receipts:") { sec = "receipts"; continue }
+      if (sec == "hdr") {
+        pos = index(mline, ":")
+        if (pos > 0) mhdr[trim(substr(mline, 1, pos - 1))] = trim(substr(mline, pos + 1))
+      } else if (sec == "rows") {
+        if (mline ~ /^  - /) { nr++; sub(/^  - /, "", mline) } else { sub(/^    /, "", mline) }
+        pos = index(mline, ":")
+        if (pos > 0 && nr > 0) mrow[nr, trim(substr(mline, 1, pos - 1))] = trim(substr(mline, pos + 1))
+      }
+    }
+    close(MANIFEST_FILE)
+    if (ihdr["release_tag"] != mhdr["release_tag"] || ihdr["channel"] != mhdr["channel"]) {
+      print "validate-downloads-manifest: index release_tag/channel mismatch against manifest" > "/dev/stderr"
+      exit 1
+    }
+    for (r = 1; r <= nr; r++) {
+      mk = mrow[r, "platform"] "|" mrow[r, "abi"] "|" mrow[r, "profile"] "|" mrow[r, "variant"]
+      msha[mk] = mrow[r, "sha256"]
+      mst[mk] = mrow[r, "state"]
+    }
+    for (e = 1; e <= ne; e++) {
+      ek = ient[e, "platform"] "|" ient[e, "abi"] "|" ient[e, "profile"] "|" ient[e, "variant"]
+      if (!(ek in mst)) {
+        print "validate-downloads-manifest: index entry missing in manifest: " ek > "/dev/stderr"
+        exit 1
+      }
+      if (mst[ek] != ient[e, "state"] || msha[ek] != ient[e, "archive_sha256"]) {
+        print "validate-downloads-manifest: index entry stale for " ek > "/dev/stderr"
+        exit 1
+      }
+    }
+  }
+  ' "$_vi_index"
+}
+
+run_selftest() {
+  _st_repo=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd -P)
+  _st_fix="$_st_repo/test/fixtures/release/downloads_v1"
+  _st_tmp=$(mktemp -d "${TMPDIR:-/tmp}/vdm-st.XXXXXX")
+  trap 'rm -rf "$_st_tmp"' EXIT HUP INT TERM
+
+  for _good in bootstrap_only.sdn qualified_linux_sdk.sdn missing_windows_sdk.sdn two_windows_abis.sdn withdrawn_row.sdn; do
+    validate_manifest "$_st_fix/$_good" "$_st_tmp/${_good}.json" || {
+      echo "SELFTEST FAIL: expected $_good to pass" >&2
+      exit 1
+    }
+    [ -s "$_st_tmp/${_good}.json" ] || {
+      echo "SELFTEST FAIL: JSON projection missing for $_good" >&2
+      exit 1
+    }
+  done
+
+  validate_index "$_st_fix/valid_index.sdn" "$_st_fix/qualified_linux_sdk.sdn" || {
+    echo "SELFTEST FAIL: expected valid_index.sdn to pass" >&2
+    exit 1
+  }
+
+  if validate_manifest "$_st_fix/bad_digest.sdn" >/dev/null 2>&1; then
+    echo "SELFTEST FAIL: bad_digest.sdn unexpectedly passed" >&2
+    exit 1
+  fi
+
+  if validate_index "$_st_fix/stale_index.sdn" "$_st_fix/qualified_linux_sdk.sdn" >/dev/null 2>&1; then
+    echo "SELFTEST FAIL: stale_index.sdn unexpectedly passed" >&2
+    exit 1
+  fi
+
+  sed 's/cap_scv_local: embedded:buildrunner-scv/cap_scv_local: missing/' "$_st_fix/qualified_linux_sdk.sdn" > "$_st_tmp/missing_scv.sdn"
+  if validate_manifest "$_st_tmp/missing_scv.sdn" >/dev/null 2>&1; then
+    echo "SELFTEST FAIL: SDK row with cap_scv_local=missing unexpectedly passed" >&2
+    exit 1
+  fi
+
+  awk '
+    /criterion: test_runner_sspec/ { in_tr = 1 }
+    in_tr && /result: pass/ { sub(/result: pass/, "result: fail"); in_tr = 0 }
+    { print }
+  ' "$_st_fix/qualified_linux_sdk.sdn" > "$_st_tmp/missing_receipt.sdn"
+  if validate_manifest "$_st_tmp/missing_receipt.sdn" >/dev/null 2>&1; then
+    echo "SELFTEST FAIL: SDK row with failing receipt unexpectedly passed" >&2
+    exit 1
+  fi
+
+  awk '
+    /criterion: artifact_compat/ { skip = 1; next }
+    skip && (/^  - / || /^$/) { skip = 0 }
+    !skip { print }
+  ' "$_st_fix/qualified_linux_sdk.sdn" > "$_st_tmp/omitted_receipt.sdn"
+  if validate_manifest "$_st_tmp/omitted_receipt.sdn" >/dev/null 2>&1; then
+    echo "SELFTEST FAIL: SDK row missing 1 of 6 receipts unexpectedly passed" >&2
+    exit 1
+  fi
+
+  echo "PASS — validate-downloads-manifest selftest (6 good passed, 4 negative rejected)"
+  exit 0
+}
+
+if [ "${1:-}" = "--selftest" ]; then
+  run_selftest
+fi
+
+INDEX_FILE=""
+MANIFEST_FILE=""
+JSON_FILE=""
+
+if [ "$#" -lt 1 ]; then
+  usage
+fi
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --index)
+      [ "$#" -ge 2 ] || usage
+      INDEX_FILE=$2
+      shift 2
+      ;;
+    --manifest)
+      [ "$#" -ge 2 ] || usage
+      MANIFEST_FILE=$2
+      shift 2
+      ;;
+    --json)
+      [ "$#" -ge 2 ] || usage
+      JSON_FILE=$2
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      ;;
+    -*)
+      usage
+      ;;
+    *)
+      [ -z "$MANIFEST_FILE" ] || usage
+      MANIFEST_FILE=$1
+      shift 1
+      ;;
+  esac
+done
+
+[ -n "$MANIFEST_FILE" ] || usage
+
+if [ -n "$INDEX_FILE" ]; then
+  validate_index "$INDEX_FILE" "$MANIFEST_FILE"
+else
+  validate_manifest "$MANIFEST_FILE" "$JSON_FILE"
+fi

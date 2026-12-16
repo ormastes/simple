@@ -1,0 +1,42 @@
+"""
+# Reproducer for bootstrap_rss_guard_single_slow_sample_fatal_2026-12-16
+
+Verifies the state-machine and cleanup contracts in `scripts/resource/process-tree-rss-watchdog.pl`
+(paired with live Perl CLI execution of `process-tree-rss-watchdog.pl`):
+1. Post-startup slow samples (`$released`) warn and survive when
+   `$consecutive_sample_budget_exceeded < $observation_budget_strikes`,
+   resetting `$consecutive_sample_budget_exceeded = 0` on any on-budget sample,
+   and failing closed once strikes reach `$observation_budget_strikes` (up to 10).
+2. Cleanup `snapshot(1)` (`$metadata_only = 1`) from `quiesce()` skips
+   `record_sample_duration` and returns `$all` in `finish_snapshot` so cleanup
+   cannot die on an observation-budget overrun and leave descendants running.
+"""
+# @req REQ-SSPEC-UNIT
+use std.spec.*
+use std.nogc_sync_mut.io.file_ops.{file_read}
+
+fn source_of(path: text) -> text:
+    (file_read(path) ?? "").replace("\r\n", "\n")
+
+describe "RSS watchdog consecutive overrun & quiesce metadata_only reproducer":
+    it "survives isolated slow samples, resets on on-budget, and fails closed at strike limit":
+        # @req REQ-SSPEC-UNIT
+        val src = source_of("scripts/resource/process-tree-rss-watchdog.pl")
+        expect(src).to_contain("'observation-budget-strikes' => ($ENV{" + "SIMPLE_PROCESS_TREE_OBSERVATION_BUDGET_STRIKES} // 1)")
+        expect(src).to_contain("$consecutive_sample_budget_exceeded = 0;")
+        expect(src).to_contain("++$consecutive_sample_budget_exceeded;")
+        expect(src).to_contain("if ($released && $consecutive_sample_budget_exceeded < $observation_budget_strikes)")
+        expect(src).to_contain("one sample took ${" + "duration_ms} ms, budget ${" + "observation_budget_ms} ms")
+        expect(src).to_contain("observation_budget_strikes=$observation_budget_strikes")
+        expect(src).to_contain("sample_budget_consecutive_max=$sample_budget_consecutive_max")
+
+    it "skips record_sample_duration on metadata_only cleanup snapshots across all backends":
+        # @req REQ-SSPEC-UNIT
+        val src = source_of("scripts/resource/process-tree-rss-watchdog.pl")
+        expect(src).to_contain("++$samples unless $metadata_only;")
+        expect(src).to_contain("unless $metadata_only;")
+        expect(src).to_contain("return finish_snapshot(\\%all, $metadata_only);")
+        expect(src).to_contain("my ($all, $metadata_only) = @_;")
+        expect(src).to_contain("return $all if $metadata_only;")
+        val admit = source_of("scripts/bootstrap/admit-built-stage2-compiler-tests.shs")
+        expect(admit).to_contain("SIMPLE_PROCESS_TREE_OBSERVATION_BUDGET_STRIKES=\"${" + "SIMPLE_PROCESS_TREE_OBSERVATION_BUDGET_STRIKES:-3}\"")

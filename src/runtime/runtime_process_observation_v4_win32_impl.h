@@ -770,6 +770,9 @@ typedef struct Pov4wSlot {
     uint8_t* stdout_bytes; uint8_t* stderr_bytes;
     uint64_t stdout_count, stderr_count, stdout_limit, stderr_limit, stdout_seen, stderr_seen;
     HANDLE process, job, out_pipe, err_pipe, exe_hold;
+    HANDLE watched_pids[32];
+    DWORD watched_raw_pids[32];
+    int watched_count;
     int out_open, err_open, out_errno, err_errno, out_deadline, err_deadline;
     int reaped, tree_empty, term_attempted, term_sent, kill_attempted, kill_sent;
     int runtime_error;
@@ -789,6 +792,8 @@ static void pov4w_close_handle(HANDLE* h) {
 
 /* Frees a slot. Closing the job kills any survivor (KILL_ON_JOB_CLOSE). */
 static void pov4w_slot_free(Pov4wSlot* s) {
+    for (int i = 0; i < s->watched_count; i++) pov4w_close_handle(&s->watched_pids[i]);
+    s->watched_count = 0;
     pov4w_close_handle(&s->out_pipe); pov4w_close_handle(&s->err_pipe);
     pov4w_close_handle(&s->process); pov4w_close_handle(&s->job);
     pov4w_close_handle(&s->exe_hold);
@@ -876,11 +881,55 @@ static void pov4w_step(Pov4wSlot* s, int cancel, int64_t* now_out) {
             s->cleanup_deadline = s->kill_deadline + s->cleanup_budget;
         }
     }
-    if (s->group && s->reaped && !s->tree_empty) {
-        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION acct;
-        if (QueryInformationJobObject(s->job, JobObjectBasicAccountingInformation,
-                                      &acct, sizeof(acct), NULL) && acct.ActiveProcesses == 0) {
-            s->tree_empty = 1; s->tree_empty_ns = pov4w_now_ns();
+    if (s->group && s->job && !s->tree_empty) {
+        struct {
+            DWORD NumberOfAssignedProcesses;
+            DWORD NumberOfProcessIdsInList;
+            ULONG_PTR ProcessIdList[32];
+        } pids;
+        int pids_ok = QueryInformationJobObject(s->job, JobObjectBasicProcessIdList,
+                                                &pids, sizeof(pids), NULL);
+        if (pids_ok) {
+            DWORD n = pids.NumberOfProcessIdsInList;
+            if (n > 32) n = 32;
+            for (DWORD k = 0; k < n && s->watched_count < 32; k++) {
+                DWORD pid = (DWORD)pids.ProcessIdList[k];
+                int seen = 0;
+                for (int j = 0; j < s->watched_count; j++) {
+                    if (s->watched_raw_pids[j] == pid) { seen = 1; break; }
+                }
+                if (seen) continue;
+                HANDLE ph = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+                if (ph) {
+                    BOOL in_job = FALSE;
+                    if (!IsProcessInJob(ph, s->job, &in_job) || !in_job ||
+                        WaitForSingleObject(ph, 0) == WAIT_OBJECT_0) {
+                        CloseHandle(ph);
+                    } else {
+                        s->watched_raw_pids[s->watched_count] = pid;
+                        s->watched_pids[s->watched_count++] = ph;
+                    }
+                }
+            }
+        }
+        int kept = 0;
+        for (int i = 0; i < s->watched_count; i++) {
+            if (WaitForSingleObject(s->watched_pids[i], 0) == WAIT_OBJECT_0) {
+                CloseHandle(s->watched_pids[i]);
+            } else {
+                s->watched_raw_pids[kept] = s->watched_raw_pids[i];
+                s->watched_pids[kept++] = s->watched_pids[i];
+            }
+        }
+        s->watched_count = kept;
+
+        if (s->reaped) {
+            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION acct;
+            if (QueryInformationJobObject(s->job, JobObjectBasicAccountingInformation,
+                                          &acct, sizeof(acct), NULL) && acct.ActiveProcesses == 0 &&
+                pids_ok && pids.NumberOfAssignedProcesses == 0 && s->watched_count == 0) {
+                s->tree_empty = 1; s->tree_empty_ns = pov4w_now_ns();
+            }
         }
     }
     now = pov4w_now_ns();

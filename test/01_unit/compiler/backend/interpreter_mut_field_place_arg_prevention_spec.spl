@@ -1,0 +1,106 @@
+# @cover src/compiler/70.backend/backend/interpreter_place_args.spl
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# doc/08_tracking/bug/stage2_interp_mut_field_place_arg_lost_update_2026-12-15.md
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use compiler.hir.hir_types.{HirType, HirTypeKind, SymbolId}
+use compiler.hir.hir_definitions.{HirExpr, HirExprKind, HirParam}
+use compiler.common.diagnostics.span.{Span}
+use compiler.backend.backend_types.{Value}
+use compiler.backend.interpreter_place_args.{interp_prepare_deferred_mut_array_args_v1}
+
+fn _fpp_expr(kind: HirExprKind) -> HirExpr:
+    val span = Span.default()
+    val ty = HirType(kind: HirTypeKind.Unit, span: span)
+    HirExpr(kind: kind, has_type_: false, type_: ty, span: span)
+
+fn _fpp_param(sym_id: i64, name: text, is_mut: bool) -> HirParam:
+    val span = Span.default()
+    val ty = HirType(kind: HirTypeKind.Unit, span: span)
+    HirParam(symbol: SymbolId(id: sym_id), name: name, type_: ty, has_default: false,
+        default: _fpp_expr(HirExprKind.NilLit), span: span, is_mutable: is_mut)
+
+fn _fpp_join_ints(v: Value) -> text:
+    match v:
+        case Value.Array(xs):
+            var parts: [text] = []
+            for x in xs:
+                match x:
+                    case Value.Int(n): parts.push(n.to_text())
+                    case _: parts.push("?")
+            parts.join(",")
+        case _: "not_array"
+
+describe "HIR interpreter mut field-place aliasing and value-eval prevention":
+    it "shares aliased mut array params naming the same self field (both(self.items, self.items))":
+        val params = [_fpp_param(1, "a", true), _fpp_param(2, "b", true)]
+        val init_arr = Value.Array([Value.Int(1), Value.Int(2)])
+        val prep = interp_prepare_deferred_mut_array_args_v1(
+            params,
+            [init_arr, init_arr],
+            ["self.items", "self.items"],
+            [],
+            ["self.items"],
+            [init_arr]
+        )
+        expect(prep.changed).to_equal(true)
+        expect(prep.owned.len()).to_equal(2)
+        if prep.owned.len() >= 2:
+            expect(prep.owned[0]).to_equal(0)
+            expect(prep.owned[1]).to_equal(1)
+        expect(_fpp_join_ints(prep.args[0])).to_equal("1,2")
+        expect(_fpp_join_ints(prep.args[1])).to_equal("1,2")
+
+    it "keeps non-mut array, scalar field params, and xfer-owned params at their snapshot":
+        val stale_arr = Value.Array([Value.Int(1), Value.Int(2)])
+        val grown_arr = Value.Array([Value.Int(1), Value.Int(2), Value.Int(9)])
+
+        val ro_params = [_fpp_param(3, "xs", false), _fpp_param(4, "later_len", false)]
+        val ro_prep = interp_prepare_deferred_mut_array_args_v1(
+            ro_params,
+            [stale_arr, Value.Int(3)],
+            ["self.items", ""],
+            [],
+            ["self.items"],
+            [grown_arr]
+        )
+        expect(ro_prep.changed).to_equal(false)
+        expect(_fpp_join_ints(ro_prep.args[0])).to_equal("1,2")
+
+        val scalar_params = [_fpp_param(5, "n", true), _fpp_param(6, "k", false)]
+        val scalar_prep = interp_prepare_deferred_mut_array_args_v1(
+            scalar_params,
+            [Value.Int(1), Value.Int(2)],
+            ["self.n", ""],
+            [],
+            ["self.n"],
+            [Value.Int(2)]
+        )
+        expect(scalar_prep.changed).to_equal(false)
+        val scalar_n = match scalar_prep.args[0]:
+            case Value.Int(v): v
+            case _: -1
+        expect(scalar_n).to_equal(1)
+
+        val xfer_params = [_fpp_param(7, "xs", true), _fpp_param(8, "v", false)]
+        val xfer_prep = interp_prepare_deferred_mut_array_args_v1(
+            xfer_params,
+            [stale_arr, Value.Int(5)],
+            ["xs", ""],
+            [0],
+            ["xs"],
+            [grown_arr]
+        )
+        expect(xfer_prep.changed).to_equal(false)
+        expect(_fpp_join_ints(xfer_prep.args[0])).to_equal("1,2")
+
+    it "wires callsite_place_key, read_place_key, and copyout_merge_aliases onto shared place helpers":
+        val calls_src = file_read("src/compiler/70.backend/backend/interpreter_calls.spl")
+        expect(calls_src).to_contain("fn callsite_place_key(e: HirExpr, ctx: EvalContext) -> text:")
+        expect(calls_src).to_contain("fn read_place_key(key: text, ctx: EvalContext) -> Value?:")
+        expect(calls_src).to_contain("interp_step_struct_field_v1(sf, fname)")
+        expect(calls_src).to_contain("self.deref_value(cur, ctx)")
+        expect(calls_src).to_contain("ctx.env.store.get_field(ov.handle, fname)")
+        expect(calls_src).to_contain("self.read_place_key(name, ctx)")
+        expect(calls_src).to_contain("interp_prepare_deferred_mut_array_args_v1(")

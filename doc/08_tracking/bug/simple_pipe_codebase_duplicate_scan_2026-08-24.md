@@ -118,3 +118,12 @@ The `src/app/mcp` copy avoids it by passing argv. The `nogc_async_mut` copy is l
 
 - Source-verified `handle_simple_pipe_codebase` in both `src/app/mcp/main_lazy_query_tools.spl:556` and `src/lib/nogc_async_mut/mcp/main_lazy_query_tools.spl:577` still performs `rg` scan plus child `query.spl lsp-workspace-symbols-json` spawn.
 - ARM64 Linux (`--mode=interpreter`): `pipe_surfaces_spec.spl` `5/6 PASS` (1 fail: `rg` not installed on host); `mcp_simple_pipe_codebase_spec.spl` timed out at 50s (`rc=124`). Stays `open`.
+
+## Update 2026-12-16 — Wave 9c Lane Z6 (pattern parity & pure-Simple single-file / missing-`rg` fallback)
+
+- Added lightweight shared leaf helper module `src/app/mcp/pipe_search_helpers.spl` and wired both `src/app/mcp/main_lazy_query_tools.spl` and `src/app/mcp/nogc_async_mut/main_lazy_query_tools.spl` through it:
+  - Eliminated the file-scoped pattern-escaping parity drift noted in investigation row 906: both copies now build the same kind-escaped ERE pattern via `pipe_search_argv` / `pipe_build_search_pattern` for both file-scoped and directory-scoped queries.
+  - Added direct pure-Simple single-file search (`pipe_search_file`) when `file` is explicitly provided (`file != ""`), avoiding `rg` shell-out and tree walks.
+  - Added graceful missing-`rg` fallback (`pipe_has_binary_on_path`, `pipe_is_missing_binary_status`, pure-Simple `pipe_search_dir` using `dir_list` + `file_read`) so directory searches without `rg` never leak `"command not found"` or spawn failures.
+- Verified on Windows x86_64 Stage-4 `rc.71` (`--mode=interpreter`): `test/01_unit/app/mcp/pipe_search_parity_fallback_spec.spl` `10/10 PASS` (`0 failed`), plus 2/2 red/green production mutations caught (`FAILED` on pattern-escaping parity break and single-file scan break, then reverted to `10/10 PASS`). Updated `test/01_unit/lib/nogc_async_mut/mcp/lazy_query_argv_injection_spec.spl` to match kind-escaped file-scoped parity (note: `nogc_async_mut` runtime execution remains blocked by pre-existing HIR error `unresolved name: rt_file_write_text` in `src/app/mcp/nogc_async_mut/main_lazy_json.spl:297`).
+- Status remains `open` because the repo-wide watcher/change-journal freshness contract (`todo:1393`) and full MCP declaration index remain open.

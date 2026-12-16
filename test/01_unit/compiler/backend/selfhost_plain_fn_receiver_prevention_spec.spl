@@ -1,0 +1,39 @@
+# Prevention spec for bug:
+# doc/08_tracking/bug/db/selfhost_plain_fn_receiver_not_value_copy_2026-12-15.sdn
+#
+# Verifies:
+# 1. interpreter_places.spl removes the artificial plain-fn self-store rejection
+#    so plain `fn` receivers mutate their local frame binding via store_binding.
+# 2. Both HIR interpreter specs (`interpreter_backend_walker_slice4_spec.spl` and
+#    `interpreter_free_me_receiver_copyback_hir_spec.spl`) lock in plain-fn local
+#    value-copy semantics ("int:1" and no caller mutation).
+# 3. Value-type struct copy isolation holds for scalar fields on `rc.71` while
+#    Stage 2 HIR runtime rebuild verification proceeds under `waiting_verify`.
+
+use std.spec.*
+use std.io_runtime.{file_read}
+
+struct ScalarBox:
+    x: i64
+
+describe "selfhost plain fn receiver value-copy prevention":
+    it "keeps plain-fn receiver value-copy contracts in interpreter_places and HIR specs":
+        val places = file_read("src/compiler/70.backend/backend/interpreter_places.spl")
+        expect(places.contains("struct field assignment through self is not written back to the caller")).to_equal(false)
+        expect(places).to_contain("Plain fn receivers stay local value copies")
+        expect(places).to_contain("ctx.env.store_binding(binding.scope_index, name, value)")
+
+        val slice4 = file_read("test/01_unit/compiler/backend/interpreter_backend_walker_slice4_spec.spl")
+        expect(slice4).to_contain("keeps self stores local in an ordinary struct method")
+        expect(slice4).to_contain(".to_equal(\"int:1\")")
+
+        val copyback = file_read("test/01_unit/compiler/backend/interpreter_free_me_receiver_copyback_hir_spec.spl")
+        expect(copyback).to_contain("A plain fn param or `self` store is a local write")
+        expect(copyback).to_contain("expect(ctx.env.lookup(\"owner\")).to_equal(Some(original))")
+
+    it "keeps scalar struct value copies isolated from caller binding":
+        val b = ScalarBox(x: 10)
+        var copy = b
+        copy.x = 99
+        expect(copy.x).to_equal(99)
+        expect(b.x).to_equal(10)

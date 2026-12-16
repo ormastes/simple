@@ -1,0 +1,110 @@
+# Nested worker pools and the fresh-cache worker under the whole-tree RSS
+# budget (owner rule 2026-12-07: coordinator + all workers fit 6 GiB).
+# Pure arithmetic only: budgets, peaks and live slots are injected.
+# Bug: doc/08_tracking/bug/native_build_tree_rss_no_default_budget_2026-12-16.sdn
+
+use std.spec
+use app.cli.shard_mem_clamp.{SHARD_TREE_GRANT_ENV_V1,
+    shard_child_tree_grant_kib_v1, shard_tree_granted_budget_kib_v1,
+    shard_tree_declared_budget_kib_for_v1, shard_pool_tree_worker_budget_kib_v1,
+    shard_pool_unmeasured_window_v1, shard_pool_admitted_peer_count_v1,
+    shard_pool_live_estimate_kib_v1, shard_pool_estimate_budget_cap_kib_v1}
+
+val GIB: i64 = 1048576
+val HOST_KIB: i64 = 126 * 1048576
+
+# Worker budget a nested pool resolves in its own process: the default (or
+# explicit) tree budget, bounded by what its parent granted, minus its own peak.
+fn nested_worker_budget(explicit_kb: i64, grant_kb: i64, own_peak_kb: i64) -> i64:
+    val declared = shard_tree_granted_budget_kib_v1(
+        shard_tree_declared_budget_kib_for_v1(explicit_kb, 0, HOST_KIB), grant_kb)
+    shard_pool_tree_worker_budget_kib_v1(declared, 0, 0, own_peak_kb)
+
+describe "grant handed to a pool child at spawn":
+    it "is named by one env key":
+        expect(SHARD_TREE_GRANT_ENV_V1).to_equal("SIMPLE_SHARD_TREE_GRANT_KIB")
+
+    it "is the child's admission price, not the parent's whole budget":
+        # 6 GiB tree, 1.7 GiB coordinator -> 4.3 GiB for workers; first child at 2 GiB.
+        val w = 6 * GIB - 1782579
+        expect(shard_child_tree_grant_kib_v1(w, 2 * GIB, [])).to_equal(2 * GIB)
+
+    it "never hands out more than the parent's room beside its live children":
+        val w = 6 * GIB - 1782579
+        # one live child already priced at 2 GiB: the second child's grant fits the rest.
+        val g2 = shard_child_tree_grant_kib_v1(w, 2 * GIB, [0])
+        expect(g2).to_equal(2 * GIB)
+        expect(2 * GIB + g2 <= w).to_be_true()
+        # a live child grown past its price shrinks the next grant.
+        val g3 = shard_child_tree_grant_kib_v1(w, 2 * GIB, [3 * GIB])
+        expect(g3).to_equal(w - 3 * GIB)
+
+    it "stays positive when the parent is full, so the child's own floor runs one worker":
+        expect(shard_child_tree_grant_kib_v1(0, 2 * GIB, [])).to_equal(1)
+        expect(shard_child_tree_grant_kib_v1(1 * GIB, 2 * GIB, [3 * GIB])).to_equal(1)
+
+    it "is absent when the parent has no tree bound":
+        expect(shard_child_tree_grant_kib_v1(-1, 2 * GIB, [])).to_equal(-1)
+
+    it "sums to at most the parent's worker budget over N admitted children":
+        val w = 6 * GIB - 1 * GIB
+        var live: [i64] = []
+        var total: i64 = 0
+        var n: i64 = 0
+        while n < 4:
+            val g = shard_child_tree_grant_kib_v1(w, 1 * GIB, live)
+            total = total + g
+            live = live.push(0)
+            n = n + 1
+        expect(total <= w).to_be_true()
+        expect(total).to_equal(4 * GIB)
+
+describe "nested pool budget":
+    it "admits against its parent's grant, not a fresh 6 GiB":
+        # grant 2 GiB, the nested coordinator itself at 512 MiB
+        expect(nested_worker_budget(0, 2 * GIB, 524288)).to_equal(2 * GIB - 524288)
+
+    it "keeps the default when no grant was passed":
+        expect(nested_worker_budget(0, 0, 524288)).to_equal(6 * GIB - 524288)
+
+    it "takes the tighter of an explicit budget and the grant":
+        expect(shard_tree_granted_budget_kib_v1(50 * GIB, 3 * GIB)).to_equal(3 * GIB)
+        expect(shard_tree_granted_budget_kib_v1(2 * GIB, 3 * GIB)).to_equal(2 * GIB)
+        expect(shard_tree_granted_budget_kib_v1(50 * GIB, 0)).to_equal(50 * GIB)
+
+    it "serialises, never zero, when the grant is smaller than the nested coordinator":
+        val w = nested_worker_budget(0, 1, 524288)
+        expect(w).to_equal(0)
+        expect(shard_pool_admitted_peer_count_v1(4, 4, -1, 0, w, 1 * GIB)).to_equal(1)
+
+describe "fresh cache: no measured worker peak":
+    it "admits one worker under the default budget until a peak is measured":
+        expect(shard_pool_unmeasured_window_v1(4, 0, 0, 0, true)).to_equal(1)
+
+    it "widens to the window once a worker completed or a peak was recorded":
+        expect(shard_pool_unmeasured_window_v1(4, 0, 3 * GIB, 0, true)).to_equal(4)
+        expect(shard_pool_unmeasured_window_v1(4, 3 * GIB, 0, 0, true)).to_equal(4)
+
+    it "leaves an explicit budget, enforced cap or worker override as before":
+        expect(shard_pool_unmeasured_window_v1(4, 0, 0, 0, false)).to_equal(4)
+        expect(shard_pool_unmeasured_window_v1(4, 0, 0, 2 * GIB, true)).to_equal(4)
+
+    it "never returns zero":
+        expect(shard_pool_unmeasured_window_v1(0, 0, 0, 0, true)).to_equal(1)
+        expect(shard_pool_unmeasured_window_v1(0, 0, 0, 0, false)).to_equal(1)
+
+    it "admits one where a small static price would have admitted four":
+        # static 512 MiB, unmeasured: priced at 1 GiB, four fit 5 GiB of room
+        val w = 5 * GIB
+        val est = shard_pool_live_estimate_kib_v1(524288, 0, 0, 0, 0,
+            shard_pool_estimate_budget_cap_kib_v1(-1, w))
+        val window = shard_pool_unmeasured_window_v1(4, 0, 0, 0, true)
+        expect(shard_pool_admitted_peer_count_v1(4, 4, -1, 0, w, est)).to_equal(4)
+        expect(shard_pool_admitted_peer_count_v1(4, window, -1, 0, w, est)).to_equal(1)
+
+    it "admits as before once a peak is measured (warm cache)":
+        val w = 5 * GIB
+        val est = shard_pool_live_estimate_kib_v1(524288, 1 * GIB, 0, 0, 0,
+            shard_pool_estimate_budget_cap_kib_v1(-1, w))
+        val window = shard_pool_unmeasured_window_v1(4, 1 * GIB, 0, 0, true)
+        expect(shard_pool_admitted_peer_count_v1(4, window, -1, 0, w, est)).to_equal(4)
