@@ -206,3 +206,10 @@ only entries older than a per-entry grace:
 - **Ordering:** this must land **before**
   `reader_pin_gc_authoritative_delete_available()`
   (`reader_pin_gc_guard.spl:108`) is ever flipped to `true`.
+
+**Implemented 2026-12-17 (closeout1-l5-driver):** `gc_delete_trash_at` in
+`fast_gc.spl` applies the decision above, and `trash_grace_minutes` is in
+`CacheLimits` and `cache_protocol.sdn`. Specs:
+`test/01_unit/compiler/cache_v2/fast_gc_trash_grace_spec.spl` and
+`fast_gc_trash_stamp_contract_spec.spl`. The sweep stays disabled; the rest
+of CSG-007 and the other rows are unchanged.
