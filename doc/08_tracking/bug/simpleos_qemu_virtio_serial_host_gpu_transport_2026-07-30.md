@@ -2,7 +2,7 @@
 
 # SimpleOS QEMU VirtIO-serial host-GPU transport gap
 
-Status: fix-implemented-verification-pending
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/simpleos_qemu_virtio_serial_host_gpu_transport_2026-07-30.sdn)
 
 ## Triage 2026-11-25 — deferred: multi-component transport program, QEMU-only evidence (status unchanged: BLOCKED/OPEN)
 

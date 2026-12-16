@@ -1,6 +1,6 @@
 # SimpleOS privileged executable load consumer gap
 
-Status: partially implemented, release-blocking for execution
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/simpleos_privileged_load_consumer_gap_2026-08-20.sdn)
 
 The loader now owns a bounded four-slot map/release capsule. Its pure planning
 model rejects unsupported targets, ABI mismatch, W+X segments, ELF page

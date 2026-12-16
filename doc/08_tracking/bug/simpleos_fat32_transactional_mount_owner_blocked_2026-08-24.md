@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-- Status: OPEN / three unsafe drafts reverted
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/simpleos_fat32_transactional_mount_owner_blocked_2026-08-24.sdn)
 - Scope: production kernel FAT32 mount publication and teardown
 - Date: 2026-08-24
 

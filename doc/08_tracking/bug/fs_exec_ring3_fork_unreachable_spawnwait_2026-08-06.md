@@ -2,7 +2,7 @@
 
 Date: 2026-08-06
 Lane: B3 of `doc/03_plan/os/simpleos/toolchain_selfhost_bootstrap_plan.md`
-Status: OPEN (P2)
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/fs_exec_ring3_fork_unreachable_spawnwait_2026-08-06.sdn)
 Status re-verified 2026-08-17 by source inspection (triage shard 01).
 
 ## 1. Mechanism — fork is unreachable, not broken

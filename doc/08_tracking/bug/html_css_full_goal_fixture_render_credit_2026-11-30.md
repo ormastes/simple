@@ -1,6 +1,6 @@
 # Full-rendering reports credit fixture syntax
 
-- **Status:** OPEN (P3)
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-browser/blob/7a21e312b8b945b5f2ba3b36e6df8e8c425f1ee7/doc/08_tracking/bug/db/html_css_full_goal_fixture_render_credit_2026-11-30.sdn)
 
 The browser-engine Draw-IR oracle from the November 28 sweep compares each typed inventory row with a focused witness and a declaration-free control. Its closure evidence explicitly deferred wiring the shell aggregators. The shell manifest gate still accepted tags and CSS property tokens hidden in comments. The full-rendering report copied the resulting counts into its rendered-feature fields.
 

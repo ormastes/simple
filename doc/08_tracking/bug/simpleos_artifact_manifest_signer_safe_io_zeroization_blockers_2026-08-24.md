@@ -1,6 +1,6 @@
 # SimpleOS artifact manifest signer safe-I/O and zeroization blockers
 
-Status: OPEN — unsafe signer draft reverted after independent static review.
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/simpleos_artifact_manifest_signer_safe_io_zeroization_blockers_2026-08-24.sdn)
 
 The canonical SAM1 signing codec is available, but a robust build-time
 `simpleos_artifact_manifest_signer` cannot yet be implemented on the current

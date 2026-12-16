@@ -1,6 +1,6 @@
 # SimpleOS evidence cryptographic admission gap
 
-Status: open, release-blocking for every capability-ledger `PASS`
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/simpleos_evidence_cryptographic_admission_gap_2026-08-20.sdn)
 
 `src/os/services/evidence/capability_ledger.spl` validates bounded receipt,
 row, freshness, hash, performance, per-sample RSS, artifact-set, and nonce contracts. The new

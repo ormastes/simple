@@ -42,7 +42,7 @@ manifest and a provider-integration gate rework in the bootstrap linker path,
 not a src/lib fix. Left OPEN.
 
 
-Status: open.
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/pure_simple_provider_host_runtime_capsule_link_required_2026-08-14.sdn)
 
 The admitted Stage 2 compiler produced a 37 KB Pure Simple provider archive
 and a host shared object with the exact two provider ABI symbols. Loading and

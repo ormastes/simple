@@ -2,7 +2,7 @@
 
 - **Filed:** 2026-09-06
 - **Area:** os / kernel / ipc
-- **Status:** OPEN 2026-11-11 (lane ne12) — core debt unchanged (codec still zero-importer, syscall 21 still returns a materialized kernel pointer, no dest-buffer ABI); unblock conditions 1 and 2 now met (missing symbols defined); guard spec currently load-blocked by the routed VirtMemManager tri-def live defect
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/ipc_wire_canonical_recv_abi_never_landed_2026-09-06.sdn)
 - **Base examined:** `origin/main` @ `4699194f81e`
 - **Guarding spec:** `test/01_unit/os/kernel/ipc/ipc_wire_transfer_spec.spl`
   (16 cases, 16 passed under the Sep-5 bootstrap seed)

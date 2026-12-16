@@ -17,7 +17,7 @@ builder entrypoint only; the ordinary filesystem-launch goal and this bug stay
 open.
 
 Date: 2026-05-05
-Status: OPEN (P2) — 2026-12-08 audit: build-to-guest receipt gate verified (15/15, 2/2 PASS on ARM64), but standalone guest compiler payloads & live kernel exec control transfer remain unimplemented.
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/simpleos_in_guest_toolchain_execution.sdn)
 
 ## Problem
 

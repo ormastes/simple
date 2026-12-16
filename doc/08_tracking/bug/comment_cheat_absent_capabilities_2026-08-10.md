@@ -7,7 +7,7 @@ carries the comment documenting the missing PID-keyed handoff capability. A
 real OS/kernel concurrency feature, not a contained bugfix. Left OPEN.
 
 
-Status: FIX-IMPLEMENTED-VERIFICATION-PENDING (P2)
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/comment_cheat_absent_capabilities_2026-08-10.sdn)
 Status re-verified 2026-08-17 by source inspection (triage shard 00).
 
 Specs whose source-scanning needle matches ONLY a comment in the product source.

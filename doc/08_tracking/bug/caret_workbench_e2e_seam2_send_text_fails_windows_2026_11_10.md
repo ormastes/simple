@@ -1,6 +1,6 @@
 # caret_workbench_e2e seam 2: smux_send_text fails on Windows (2026-11-10)
 
-**Status:** open. Pre-existing; masked by the seam-1 `.shs` exec failure
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-caret-suite/blob/f13b8e11639c04602083e9b465e0b6649f94ac7c/doc/08_tracking/bug/db/caret_workbench_e2e_seam2_send_text_fails_windows_2026_11_10.sdn)
 (`caret_workbench_e2e_spec` could never get past seam 1 on Windows to expose
 it). Seam 1 is fixed in this branch; seam 2 is now the Windows blocker.
 

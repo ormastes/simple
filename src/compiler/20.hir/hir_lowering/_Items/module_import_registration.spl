@@ -1833,6 +1833,7 @@ impl HirLowering:
             self.reexport_root_memo_keys = []
             self.reexport_root_memo_index_values = []
             self.reexport_root_memo_item_values = []
+            self.reexport_root_memo_walk_flag_values = []
             self.reexport_root_memo_hash_buckets = []
             self.reexport_root_memo_hash_next = []
             self.reexport_root_memo_hash_mask = 0
@@ -1885,6 +1886,12 @@ impl HirLowering:
                 if verify_index != normalized_terminal:
                     eprint("[rexmemo-mismatch] facade={facade_index} wanted={wanted} memo={terminal_index} walk={verify_index} complete={verify_state.complete} valid={verify_state.valid}")
             if terminal_index == -2:
+                # NEGCACHE (2026-12-16): replay the recorded walk outcome so a
+                # memoized depth-truncated / ORIGINBAIL miss still reads as
+                # "not a fact" to module_import_resolution's diagnostic gate.
+                val memo_flags: i64 = self.reexport_root_memo_walk_flag_values[memo_slot]
+                self.reexport_walk_complete = hir_reexport_walk_flags_complete_v1(memo_flags)
+                self.reexport_walk_valid = hir_reexport_walk_flags_valid_v1(memo_flags)
                 return HirReexportSource(found: false, module_index: -1, module_name: "", item_name: "")
             if terminal_index < 0:
                 # CHAINTABLE-HARDEN (cycle-36 sweep): a memoized NEGATIVE can
@@ -1894,9 +1901,18 @@ impl HirLowering:
                 # revalidated ONCE with a fresh walk; a found result replaces
                 # the memo entry (record appends; readers scan newest-first via
                 # the bucket chain -- see reexport_root_memo_lookup), while a
-                # verified complete+valid negative promotes the slot to -2 so
-                # subsequent queries short-circuit in O(1) until the next
-                # registry generation resets the table.
+                # verified negative promotes the slot to -2 so subsequent
+                # queries short-circuit in O(1) until the next registry
+                # generation resets the table.
+                #
+                # NEGCACHE (2026-12-16): the promotion no longer requires
+                # complete+valid. The walk reads only the frozen registry from
+                # a fresh state, so two agreeing misses are the same fact
+                # whether or not a branch was depth-truncated or hit
+                # ORIGINBAIL; the (complete, valid) outcome is recorded beside
+                # the slot and replayed on every hit instead. Before this,
+                # every importer of a facade whose closure truncated anywhere
+                # re-paid the whole walk (~120 s/module in Stage 2).
                 val recheck_state: HirReexportWalkState = HirReexportWalkState.fresh()
                 val recheck: HirReexportSource = self.find_reexport_source_walk(facade_index, wanted, 0, recheck_state)
                 self.reexport_walk_complete = recheck_state.complete
@@ -1908,8 +1924,9 @@ impl HirLowering:
                         module_index: recheck.module_index,
                         module_name: self.module_surfaces.surfaces[recheck.module_index].preferred_registry_name,
                         item_name: recheck.item_name)
-                if recheck_state.complete and recheck_state.valid:
-                    self.reexport_root_memo_index_values[memo_slot] = -2
+                self.reexport_root_memo_index_values[memo_slot] = -2
+                self.reexport_root_memo_walk_flag_values[memo_slot] = hir_reexport_walk_flags_v1(
+                    recheck_state.complete, recheck_state.valid)
                 return HirReexportSource(found: false, module_index: -1, module_name: "", item_name: "")
             if terminal_index >= self.module_surfaces.surfaces.len():
                 self.reexport_walk_valid = false
@@ -1930,10 +1947,17 @@ impl HirLowering:
         self.reexport_walk_valid = state.valid
         if result.found:
             self.reexport_root_memo_record(memo_key, result.module_index, result.item_name)
-        elif state.complete and state.valid:
-            # Only a COMPLETE, valid miss is a fact about the registry; a
-            # depth-truncated or misaligned walk stays retryable.
-            self.reexport_root_memo_record(memo_key, -1, "")
+        else:
+            # NEGCACHE (2026-12-16): every miss is recorded as an unverified
+            # -1 with its walk outcome. The former `elif state.complete and
+            # state.valid` gate meant a facade whose closure truncated at
+            # depth 8 ANYWHERE (or hit ORIGINBAIL) was re-walked by every
+            # importer -- the 133-142 s/module Stage 2 class. The walk is a
+            # pure function of the frozen registry, so the truncated answer
+            # is reproducible; the recorded flags keep it "not a fact" for
+            # the diagnostic gate in module_import_resolution.
+            self.reexport_root_memo_record(memo_key, -1, "",
+                hir_reexport_walk_flags_v1(state.complete, state.valid))
         result
 
     me reexport_root_memo_lookup(key: text) -> i64:
@@ -1952,10 +1976,12 @@ impl HirLowering:
             index = self.reexport_root_memo_hash_next[index]
         -1
 
-    me reexport_root_memo_record(key: text, terminal_index: i64, item_name: text):
+    me reexport_root_memo_record(key: text, terminal_index: i64, item_name: text, walk_flags: i64 = 3):
         """Append one root-memo answer to the scalar chain table; the legacy
         Dicts are written in lockstep so their len()/bracket shape stays the
-        oracle reexport_physical_cache_spec pins."""
+        oracle reexport_physical_cache_spec pins. `walk_flags` is the
+        (complete, valid) outcome (hir_reexport_walk_flags_v1; default
+        complete+valid, which every found answer and every planted row is)."""
         if self.reexport_root_memo_hash_buckets.len() == 0:
             # 4096 buckets, built once per registry generation: roots x names
             # volume in the stage-3 closure, absorbed by the chains.
@@ -1972,6 +1998,7 @@ impl HirLowering:
         self.reexport_root_memo_keys = self.reexport_root_memo_keys.push(key)
         self.reexport_root_memo_index_values = self.reexport_root_memo_index_values.push(terminal_index)
         self.reexport_root_memo_item_values = self.reexport_root_memo_item_values.push(item_name)
+        self.reexport_root_memo_walk_flag_values = self.reexport_root_memo_walk_flag_values.push(walk_flags)
         self.reexport_root_memo_index[key] = terminal_index
         self.reexport_root_memo_item[key] = item_name
 
