@@ -2573,7 +2573,7 @@ mod parent_watch {
                     let h = HANDLE(raw as *mut core::ffi::c_void);
                     if WaitForSingleObject(h, INFINITE) == WAIT_OBJECT_0 {
                         eprintln!("[simple-runtime] parent process exited, exiting");
-                        std::process::exit(0);
+                        windows::Win32::System::Threading::ExitProcess(0);
                     }
                 });
             if spawned.is_err() {
