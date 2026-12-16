@@ -1,0 +1,36 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-UNIT
+## Reproducer for interpreter_gc_root_scan_blowup_large_array_2026-07-25.
+##
+## 2026-07-25: loading the 17.8 MB NotoSansSC font took ~8 s alone but 2+ min
+## once an unrelated, untouched Engine2D was alive on the interpreter stack
+## (suspected per-mutation root-scan cost over the live heap). A live
+## Engine2D must not change the cost of the same font load by more than 3x.
+##
+## Each side runs in a FRESH process: the face registry caches a loaded path,
+## so a second in-process load measures a cache hit (~2 ms), not the load.
+## Both fixtures import Engine2D, so they compile the same closure and only
+## differ in whether an Engine2D is alive during the load.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get_or, shell_output_trimmed}
+
+val DIR = "test/fixtures/gc_root_scan_font"
+
+fn fixture_load_us(name: text) -> i64:
+    val exe = env_get_or("SIMPLE_TEST_BINARY", "bin/simple")
+    val line = shell_output_trimmed("'{exe}' run {DIR}/{name}.spl 2>/dev/null | grep '^probe=.* loaded=true ' | tail -n 1", "")
+    val at = line.index_of(" us=", 0)
+    if at < 0:
+        return -1
+    (line.substring(at + 4, line.byte_len())).to_int() ?? -1
+
+describe "font load with an unrelated Engine2D alive":
+    it "costs about the same as the same load with Engine2D only imported":
+        val imported = fixture_load_us("font_engine_imported")
+        val alive = fixture_load_us("font_engine_alive")
+        print("font_load_us engine_imported={imported} engine_alive={alive}")
+        expect(imported > 0).to_equal(true)
+        expect(alive > 0).to_equal(true)
+        val base = if imported < 1000: 1000 else: imported
+        expect(alive < base * 3).to_equal(true)
