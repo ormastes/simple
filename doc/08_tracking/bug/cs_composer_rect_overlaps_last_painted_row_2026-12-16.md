@@ -2,7 +2,7 @@
 
 - **Id:** cs_composer_rect_overlaps_last_painted_row_2026-12-16
 - **Severity:** P3
-- **Status:** fix-implemented-verification-pending
+- **Status:** SUPERSEDED (migrated to https://github.com/ormastes/simple-caret-suite/blob/75dc86f1abb26e1a167d616799d643afea2f364d/doc/08_tracking/bug/db/cs_composer_rect_overlaps_last_painted_row_2026-12-16.sdn)
 - **Found by:** lane T3 (cs header/remote rows), 2026-12-16
 
 ## Symptom
