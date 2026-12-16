@@ -4298,6 +4298,29 @@ pub fn rt_getpid(_args: &[Value]) -> Result<Value, CompileError> {
     Ok(Value::Int(std::process::id() as i64))
 }
 
+pub fn rt_getppid(_args: &[Value]) -> Result<Value, CompileError> {
+    Ok(Value::Int(simple_runtime::value::rt_getppid()))
+}
+
+/// `rt_parent_watchdog_start(expected_ppid: i64, interval_ms: i64) -> i64`
+pub fn rt_parent_watchdog_start(args: &[Value]) -> Result<Value, CompileError> {
+    let int_at = |i: usize| -> Result<i64, CompileError> {
+        match args.get(i) {
+            Some(Value::Int(n)) => Ok(*n),
+            _ => {
+                let ctx = ErrorContext::new()
+                    .with_code(codes::TYPE_MISMATCH)
+                    .with_help("rt_parent_watchdog_start(expected_ppid: i64, interval_ms: i64)");
+                Err(CompileError::semantic_with_context(
+                    "rt_parent_watchdog_start expects two i64 arguments".to_string(),
+                    ctx,
+                ))
+            }
+        }
+    };
+    Ok(Value::Int(simple_runtime::value::rt_parent_watchdog_start(int_at(0)?, int_at(1)?)))
+}
+
 /// Host target architecture code for backend selection:
 /// 0 = x86_64, 1 = aarch64, 2 = riscv64, -1 = other/unknown (matches
 /// `runtime_native.c` and compiled `env_process.rs` so 32-bit hosts fall

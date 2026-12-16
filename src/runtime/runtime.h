@@ -1915,6 +1915,8 @@ bool     rt_is_dir(const char* path);
 bool     rt_rename(const char* src, const char* dst);
 void     rt_sleep_ms_native(int64_t ms);
 int64_t  rt_getpid(void);
+int64_t  rt_getppid(void);
+int64_t  rt_parent_watchdog_start(int64_t expected_ppid, int64_t interval_ms);
 char*    rt_hostname(void);
 int64_t  rt_thread_available_parallelism(void);
 void     rt_thread_sleep(int64_t millis);
