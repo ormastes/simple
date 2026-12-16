@@ -1,0 +1,122 @@
+"""
+ftl_map_rain_check — executable oracle check for repaired ftl_map and rain functions.
+
+Directly imports `nvme_types`, `ftl_map`, and `rain` and executes the real
+production functions across normal, truncated-array, oversized-cap, negative,
+saturation, and out-of-range boundary inputs.
+
+Run: bin/simple run examples/09_embedded/simpleos_nvme_fw/fw/ftl_map_rain_check.spl
+Gate: prints "FTL MAP RAIN OK" and exits 0; fails non-zero if any check fails.
+"""
+
+use nvme_types.*
+use ftl_map.*
+use rain.*
+use fil_scheduler.*
+
+fn check_val(got: i64, want: i64, label: text) -> i64:
+    if got == want:
+        print "  PASS: {label} ({got})"
+        return 0
+    print "  FAIL: {label} -- expected {want} got {got}"
+    1
+
+fn main():
+    var fails: i64 = 0
+
+    # 1. ftl_map_array_cap: normal, negative cap, oversized cap, truncated array
+    if check_val(ftl_map_array_cap(16, 64), 16, "ftl_map_array_cap normal") != 0:
+        fails = fails + 1
+    if check_val(ftl_map_array_cap(-5, 64), 0, "ftl_map_array_cap negative cap clamps to 0") != 0:
+        fails = fails + 1
+    if check_val(ftl_map_array_cap(MAP_CACHE_CAP + 8, 64), MAP_CACHE_CAP, "ftl_map_array_cap oversized cap clamps to MAP_CACHE_CAP") != 0:
+        fails = fails + 1
+    if check_val(ftl_map_array_cap(MAP_CACHE_CAP, 3), 3, "ftl_map_array_cap truncated array clamps to arr_len") != 0:
+        fails = fails + 1
+
+    # 2. ftl_lru_slot: normal min-age + tie break, truncated array, empty, bad cap
+    var ages: [i64] = [30, 10, 10, 20]
+    if check_val(ftl_lru_slot(ages, 4), 1, "ftl_lru_slot picks lowest age and breaks ties by lowest index") != 0:
+        fails = fails + 1
+    var short_age: [i64] = [9]
+    if check_val(ftl_lru_slot(short_age, MAP_CACHE_CAP), 0, "ftl_lru_slot truncated array stays in bounds") != 0:
+        fails = fails + 1
+    var empty_age: [i64] = []
+    if check_val(ftl_lru_slot(empty_age, MAP_CACHE_CAP), UNMAP, "ftl_lru_slot empty array fails closed with UNMAP") != 0:
+        fails = fails + 1
+    if check_val(ftl_lru_slot(ages, 0), UNMAP, "ftl_lru_slot zero cap fails closed with UNMAP") != 0:
+        fails = fails + 1
+    if check_val(ftl_lru_slot(ages, -2), UNMAP, "ftl_lru_slot negative cap fails closed with UNMAP") != 0:
+        fails = fails + 1
+    if check_val(ftl_lru_slot(ages, MAP_CACHE_CAP + 8), 1, "ftl_lru_slot oversized cap stays bounded by array length") != 0:
+        fails = fails + 1
+
+    # 3. ftl_cache_find: hit, miss, truncated array, empty, oversized cap
+    var lbas: [i64] = [12, 55, 78]
+    if check_val(ftl_cache_find(lbas, 3, 55), 1, "ftl_cache_find normal hit") != 0:
+        fails = fails + 1
+    if check_val(ftl_cache_find(lbas, 3, 99), UNMAP, "ftl_cache_find normal miss returns UNMAP") != 0:
+        fails = fails + 1
+    var short_lba: [i64] = [55]
+    if check_val(ftl_cache_find(short_lba, MAP_CACHE_CAP, 55), 0, "ftl_cache_find truncated array hit stays in bounds") != 0:
+        fails = fails + 1
+    if check_val(ftl_cache_find(short_lba, MAP_CACHE_CAP, 56), UNMAP, "ftl_cache_find truncated array miss returns UNMAP") != 0:
+        fails = fails + 1
+    var empty_lba: [i64] = []
+    if check_val(ftl_cache_find(empty_lba, MAP_CACHE_CAP, 55), UNMAP, "ftl_cache_find empty array returns UNMAP") != 0:
+        fails = fails + 1
+    if check_val(ftl_cache_find(lbas, MAP_CACHE_CAP + 8, 78), 2, "ftl_cache_find oversized cap stays bounded by array length") != 0:
+        fails = fails + 1
+
+    # 4. ftl_map_counter_next: normal, negative recovery, saturation at MAP_COUNTER_MAX
+    if check_val(ftl_map_counter_next(0), 1, "ftl_map_counter_next 0 -> 1") != 0:
+        fails = fails + 1
+    if check_val(ftl_map_counter_next(-3), 1, "ftl_map_counter_next negative clamps to 1") != 0:
+        fails = fails + 1
+    if check_val(ftl_map_counter_next(MAP_COUNTER_MAX), MAP_COUNTER_MAX, "ftl_map_counter_next saturates at MAP_COUNTER_MAX") != 0:
+        fails = fails + 1
+    if check_val(ftl_map_counter_next(MAP_COUNTER_MAX + 5), MAP_COUNTER_MAX, "ftl_map_counter_next above max clamps to MAP_COUNTER_MAX") != 0:
+        fails = fails + 1
+
+    # 5. ftl_map_sanitize_ppn: UNMAP, valid range endpoints, out-of-range negative/high
+    if check_val(ftl_map_sanitize_ppn(UNMAP), UNMAP, "ftl_map_sanitize_ppn preserves UNMAP") != 0:
+        fails = fails + 1
+    if check_val(ftl_map_sanitize_ppn(0), 0, "ftl_map_sanitize_ppn preserves ppn 0") != 0:
+        fails = fails + 1
+    if check_val(ftl_map_sanitize_ppn(NUM_PAGES - 1), NUM_PAGES - 1, "ftl_map_sanitize_ppn preserves last valid ppn") != 0:
+        fails = fails + 1
+    if check_val(ftl_map_sanitize_ppn(-2), UNMAP, "ftl_map_sanitize_ppn rejects negative ppn < -1") != 0:
+        fails = fails + 1
+    if check_val(ftl_map_sanitize_ppn(NUM_PAGES), UNMAP, "ftl_map_sanitize_ppn rejects ppn == NUM_PAGES") != 0:
+        fails = fails + 1
+
+    # 6. rain_blk, rain_ppn, rain_stripe_idx: normal + fail-closed bounds
+    if check_val(rain_blk(0, 0), 0, "rain_blk(0, 0) == 0") != 0:
+        fails = fails + 1
+    if check_val(rain_blk(2, 5), 2 * NUM_CHANNELS + 5, "rain_blk(2, 5) == 2*NUM_CHANNELS+5") != 0:
+        fails = fails + 1
+    val ppn_2_5_11: i64 = rain_ppn(2, 5, 11)
+    if check_val(ppn_2_5_11, block_first_ppn(rain_blk(2, 5)) + 11, "rain_ppn(2, 5, 11) matches block_first_ppn(rain_blk(2, 5))+11") != 0:
+        fails = fails + 1
+    if check_val(rain_ppn(-1, 0, 0), UNMAP, "rain_ppn negative group fails closed") != 0:
+        fails = fails + 1
+    if check_val(rain_ppn(rain_num_groups(), 0, 0), UNMAP, "rain_ppn oversized group fails closed") != 0:
+        fails = fails + 1
+    if check_val(rain_ppn(0, -1, PAGES_PER_BLOCK), UNMAP, "rain_ppn invalid channel+page fails closed") != 0:
+        fails = fails + 1
+    if check_val(rain_ppn(0, NUM_CHANNELS, 0), UNMAP, "rain_ppn oversized channel fails closed") != 0:
+        fails = fails + 1
+    if check_val(rain_ppn(0, 0, PAGES_PER_BLOCK), UNMAP, "rain_ppn oversized page fails closed") != 0:
+        fails = fails + 1
+    if check_val(rain_stripe_idx(ppn_2_5_11), 2 * PAGES_PER_BLOCK + 11, "rain_stripe_idx valid ppn") != 0:
+        fails = fails + 1
+    if check_val(rain_stripe_idx(-1), UNMAP, "rain_stripe_idx negative ppn fails closed") != 0:
+        fails = fails + 1
+    if check_val(rain_stripe_idx(NUM_PAGES), UNMAP, "rain_stripe_idx NUM_PAGES fails closed") != 0:
+        fails = fails + 1
+
+    if fails == 0:
+        print "FTL MAP RAIN OK"
+    else:
+        print "FTL MAP RAIN FAIL ({fails})"
+        assert(false)
