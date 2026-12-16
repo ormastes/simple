@@ -1,6 +1,6 @@
 # Struct/class param mutation semantics — decision doc (task #35)
 
-- **Status:** OPEN — decision needed before implementing a fix
+- **Status:** CLOSED — owner decision 2026-12-12 implemented & verified (`plain_param_mutation` W1006 + `struct_class_param_value_ref_repro_spec.spl` + `struct_param_mutation_decision_prevention_spec.spl`; migration tracked in TODO 1217)
 - **Discovered:** 2026-07-03 (task #35 investigation)
 - **Area:** language semantics — value vs reference passing for `struct`/`class` params; divergence between interpreter and JIT/compiled backend
 - **Severity:** High — silently corrupts any builder/accumulator/mock pattern that mutates an argument (hal_smp IPI mock counters, DOM decoration in `simple_browser_page.spl`)
