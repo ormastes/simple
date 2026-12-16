@@ -465,3 +465,21 @@ exit criterion is a source-matched Windows GNU Stage 2 CLI and native-all
 archive with a digest-bound receipt showing 11/11 in both. The explicitly
 rooted probe verifies linkability for a consumer and cannot qualify the
 ordinary CLI for that requirement.
+
+## 2026-12-16 plan5 re-scope — verified on native Windows, no code fix remains
+
+Status moves `open` -> `verification_pending`. The title's premise (90 POSIX-gated
+symbols missing on Windows) was refuted in §2 (0 referenced). The guard gap of §6
+Step 1 has landed and is wired as advisory row `push-unbacked-extern-target-windows`
+(`config/check/must_check_gates.sdn`). It now runs on a native Windows host:
+
+| run (MINGW64_NT-10.0-26100, release/1.0.0) | verdict | wall | peak RSS |
+|---|---|---|---|
+| `check-unbacked-extern-ratchet.shs --selftest` | PASS, 6/6 fixtures | — | — |
+| `check-unbacked-extern-ratchet.shs --target x86_64-pc-windows-gnu` | exit 0, `PASS — verified target census, 0 actionable C source exclusions` | 85.8 s | 11 MB per process, 221 MB process tree (250 ms sampling) |
+
+This change edits only the record, so it introduces no perf or memory change. The one
+remaining question, whether the ordinary release CLI must expose the 11
+`rt_win32_*` (linkability was proven by the rooted probe), is an owner decision
+tracked by TODO #1220, not a defect in this record. Step 2 (an `nm` oracle on a
+Windows artifact) stays with `check-no-unresolved-runtime-symbols.shs`.
