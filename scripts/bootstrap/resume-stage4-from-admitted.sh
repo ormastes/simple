@@ -31,6 +31,13 @@ resume_stage4_snapshot() {
 resume_stage4_prepare() {
   output=$(bootstrap_stage3_canonical_path "$1") || return 1
   root=$2 platform=$3 planner_receipt=$(bootstrap_stage3_canonical_file "$4") || return 1
+  # A Stage 2 compiler-test matrix that ran and was REJECTED blocks Stage 4
+  # (fail closed, a symlink included).
+  if [ -e "$output/stage2-compiler-tests/$platform/rejection.env" ] ||
+     [ -L "$output/stage2-compiler-tests/$platform/rejection.env" ]; then
+    echo "error: Stage 2 compiler-test matrix was REJECTED ($output/stage2-compiler-tests/$platform/rejection.env); do NOT resume Stage 4 from this output until the failure is understood and a Stage 2 passes its matrix" >&2
+    return 1
+  fi
   # A deferred Stage 2 compiler-test matrix (--defer-stage2-compiler-tests)
   # blocks Stage 4 too until admit-built-stage2-compiler-tests.shs passes it.
   if [ -e "$output/stage2-compiler-tests/$platform/deferred.env" ] ||

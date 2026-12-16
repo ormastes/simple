@@ -1,3 +1,5 @@
+#![allow(primitive_api)]
+# Preserve canonical receipt text fields and Unix seconds across schema versions.
 # PromotionReceipt — signed provenance evidence for the trusted remote-main
 # action namespace.
 #
@@ -8,21 +10,19 @@
 # trusted_ref_tip, builder_id, signature, timestamp, ...) never enter the
 # ActionKey; they live here instead.
 #
-# First-milestone scope: this module only DEFINES the receipt and its
-# canonical encoding/digest. Nothing in this file, or anywhere in this
-# agent's ownership (remote/, promotion/), writes a receipt into a trusted
-# remote namespace. See remote/remote_policy.spl for the write-gate that
-# keeps that path closed.
+# This module verifies receipts without performing any remote writes.
 #
-# Encoding reuses action_key.spl's canonical primitives (canon_str, canon_nat,
+# Encoding reuses canonical_identity.spl's canonical primitives (canon_str, canon_nat,
 # canon_field, canon_seq) — no second hash scheme, per contract.
 
+use compiler.driver.cache.promotion.git_provenance.{GitProvenanceFacts, git_fetch_evidence_digest}
+use std.common.crypto.hmac.{hmac_sha256}
 use std.common.crypto.sha256.{sha256_text}
-use compiler.driver.cache.action_key.{canon_str, canon_nat, canon_field, canon_seq}
+use compiler.common.cache.canonical_identity.{canon_str, canon_nat, canon_field, canon_seq}
 
 # Exactly the PromotionReceipt fields from design §14.5. Field order here is
 # the canonical encoding order — do not reorder without a schema bump.
-struct PromotionReceipt:
+pub struct PromotionReceipt:
     repository_id: text            # Digest of authenticated repository identity
     source_commit: text            # GitCommitId — exact immutable source commit
     source_tree: text              # GitTreeId — exact source tree
@@ -37,10 +37,12 @@ struct PromotionReceipt:
     external_parameters_digest: text  # Digest of hermetic/declared action inputs
     timestamp: i64                 # Unix seconds
     signature: text                # Signature over the canonical encoding below
+    fetch_evidence_digest: text = ""
+    fetch_epoch_seconds: i64 = 0
 
 # Canonical encoding of every field EXCEPT `signature` itself — the signature
 # is computed over this encoding, so it cannot include itself.
-fn promotion_receipt_encode_unsigned(r: PromotionReceipt) -> text:
+pub fn promotion_receipt_encode_unsigned(r: PromotionReceipt) -> text:
     var inner: [text] = []
     inner.push(canon_field("repositoryId", canon_str(r.repository_id)))
     inner.push(canon_field("sourceCommit", canon_str(r.source_commit)))
@@ -55,22 +57,100 @@ fn promotion_receipt_encode_unsigned(r: PromotionReceipt) -> text:
     inner.push(canon_field("toolchainDigest", canon_str(r.toolchain_digest)))
     inner.push(canon_field("externalParametersDigest", canon_str(r.external_parameters_digest)))
     inner.push(canon_field("timestamp", canon_nat(r.timestamp)))
+    # Preserve the v1 bytes for historical receipts without fetch evidence.
+    if r.fetch_evidence_digest != "" or r.fetch_epoch_seconds != 0:
+        inner.push(canon_field("fetchEvidenceDigest", canon_str(r.fetch_evidence_digest)))
+        inner.push(canon_field("fetchEpochSeconds", canon_nat(r.fetch_epoch_seconds)))
+        return canon_field("simple/promotion-receipt/v2", canon_seq(inner))
     canon_field("simple/promotion-receipt/v1", canon_seq(inner))
 
-# Digest of the unsigned encoding — this is what `signature` signs over.
-fn promotion_receipt_signing_digest(r: PromotionReceipt) -> text:
+# Fingerprint of the unsigned encoding. HMAC authenticates the encoding itself.
+pub fn promotion_receipt_signing_digest(r: PromotionReceipt) -> text:
     sha256_text(promotion_receipt_encode_unsigned(r))
 
 # Full canonical encoding INCLUDING the signature field, for content-addressed
 # storage of the receipt itself (its own digest, distinct from the signing
 # digest above).
-fn promotion_receipt_encode(r: PromotionReceipt) -> text:
+pub fn promotion_receipt_encode(r: PromotionReceipt) -> text:
     val unsigned = promotion_receipt_encode_unsigned(r)
     canon_field("signed", canon_seq([unsigned, canon_field("signature", canon_str(r.signature))]))
 
-fn promotion_receipt_digest(r: PromotionReceipt) -> text:
+pub fn promotion_receipt_digest(r: PromotionReceipt) -> text:
     sha256_text(promotion_receipt_encode(r))
 
-export PromotionReceipt
-export promotion_receipt_encode_unsigned, promotion_receipt_signing_digest
-export promotion_receipt_encode, promotion_receipt_digest
+pub fn promotion_receipt_sign(r: PromotionReceipt, signing_key: text) -> PromotionReceipt:
+    var signed = r
+    signed.signature = hmac_sha256(signing_key, promotion_receipt_encode_unsigned(r))
+    signed
+
+pub struct TrustedBuilder:
+    builder_id: text
+    signing_key: text
+    approved_workflow_digests: [text]
+
+pub struct ReceiptVerification:
+    valid: bool
+    reason: text
+
+pub fn promotion_receipt_verify(r: PromotionReceipt, builders: [TrustedBuilder]) -> ReceiptVerification:
+    for field in [r.repository_id, r.source_commit, r.source_tree, r.trusted_ref, r.trusted_ref_tip, r.clean_tree_digest, r.action_digest, r.result_manifest_digest, r.builder_id, r.workflow_digest, r.toolchain_digest, r.external_parameters_digest, r.fetch_evidence_digest, r.signature]:
+        if field.trim() == "":
+            return ReceiptVerification(valid: false, reason: "incomplete promotion receipt")
+    if r.fetch_epoch_seconds <= 0 or r.timestamp < r.fetch_epoch_seconds:
+        return ReceiptVerification(valid: false, reason: "invalid receipt time")
+    var key = ""
+    for builder in builders:
+        if builder.builder_id == r.builder_id:
+            if key != "" or builder.signing_key == "" or not builder.approved_workflow_digests.contains(r.workflow_digest):
+                return ReceiptVerification(valid: false, reason: "ambiguous or unapproved builder")
+            key = builder.signing_key
+    if key == "" or hmac_sha256(key, promotion_receipt_encode_unsigned(r)) != r.signature:
+        return ReceiptVerification(valid: false, reason: "unknown builder or signature mismatch")
+    ReceiptVerification(valid: true, reason: "")
+
+pub fn promotion_receipt_from_facts(facts: GitProvenanceFacts, action_digest: text, result_manifest_digest: text, toolchain_digest: text, external_parameters: text, timestamp: i64) -> PromotionReceipt:
+    val fetch_ev = git_fetch_evidence_digest(facts)
+    val ext = sha256_text("simple/external-parameters/v2|" + external_parameters + "|fetch=" + fetch_ev)
+    PromotionReceipt(
+        repository_id: facts.repository_id,
+        source_commit: facts.build_commit,
+        source_tree: facts.build_tree,
+        trusted_ref: facts.trusted_ref,
+        trusted_ref_tip: facts.origin_main_tip,
+        clean_tree_digest: facts.clean_tree_digest,
+        action_digest: action_digest,
+        result_manifest_digest: result_manifest_digest,
+        builder_id: facts.builder_id,
+        workflow_digest: facts.workflow_digest,
+        toolchain_digest: toolchain_digest,
+        external_parameters_digest: ext,
+        timestamp: timestamp,
+        signature: "",
+        fetch_evidence_digest: fetch_ev,
+        fetch_epoch_seconds: facts.fetch_epoch_seconds
+    )
+
+# A receipt must describe the SAME facts the gate is evaluating; otherwise a
+# valid signature over some other build would admit this one.
+pub fn promotion_receipt_matches_facts(r: PromotionReceipt, facts: GitProvenanceFacts) -> ReceiptVerification:
+    if r.repository_id != facts.repository_id:
+        return ReceiptVerification(valid: false, reason: "receipt repository_id does not match fetched repository")
+    if r.source_commit != facts.build_commit:
+        return ReceiptVerification(valid: false, reason: "receipt source_commit does not match the built commit")
+    if r.source_tree != facts.build_tree:
+        return ReceiptVerification(valid: false, reason: "receipt source_tree does not match the built tree")
+    if r.trusted_ref != facts.trusted_ref:
+        return ReceiptVerification(valid: false, reason: "receipt trusted_ref does not match")
+    if r.trusted_ref_tip != facts.origin_main_tip:
+        return ReceiptVerification(valid: false, reason: "receipt trusted_ref_tip does not match the freshly fetched tip")
+    if r.clean_tree_digest != facts.clean_tree_digest:
+        return ReceiptVerification(valid: false, reason: "receipt clean_tree_digest does not match")
+    if r.builder_id != facts.builder_id:
+        return ReceiptVerification(valid: false, reason: "receipt builder_id does not match the attested builder")
+    if r.workflow_digest != facts.workflow_digest:
+        return ReceiptVerification(valid: false, reason: "receipt workflow_digest does not match the attested workflow")
+    if r.fetch_epoch_seconds != facts.fetch_epoch_seconds or r.timestamp > facts.now_epoch_seconds:
+        return ReceiptVerification(valid: false, reason: "receipt time does not match the fetch")
+    if r.fetch_evidence_digest != git_fetch_evidence_digest(facts):
+        return ReceiptVerification(valid: false, reason: "receipt fetch evidence does not match this fetch")
+    ReceiptVerification(valid: true, reason: "")

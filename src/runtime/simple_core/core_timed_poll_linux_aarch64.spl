@@ -1,0 +1,85 @@
+# Private synchronous polling for the guarded timed capture controller.
+@when(os="linux"):
+@when(arch="aarch64"):
+
+@unsafe(reason: "poll two exclusively borrowed Linux AArch64 reader descriptors", capabilities: [ffi, raw_ptr])
+extern fn poll(fds: *mut u8, count: u64, timeout: i32) -> i32
+@unsafe(reason: "read the calling thread errno immediately after a failed poll", capabilities: [ffi, raw_ptr])
+extern fn __errno_location() -> i64
+@unsafe(reason: "read the low errno bytes without extending across its native int", capabilities: [ffi, raw_ptr])
+extern fn spl_load_u8(ptr: i64, offset: i64) -> i64
+@unsafe(reason: "read a pollfd word written by libc", capabilities: [ffi, raw_ptr])
+extern fn spl_load_i64(ptr: i64, offset: i64) -> i64
+@unsafe(reason: "initialize one aligned pollfd word before libc fills revents", capabilities: [ffi, raw_ptr])
+extern fn spl_store_i64(ptr: i64, offset: i64, value: i64)
+@unsafe(reason: "sample the worker monotonic clock into two aligned caller words", capabilities: [ffi, raw_ptr])
+extern fn core_timed_owner_now_v1(stamp: i64) -> i64
+
+extern fn core_timed_controller_run_deadline_v1(frame: i64) -> i64
+extern fn core_timed_controller_reader_fd_v1(frame: i64, is_stderr: bool) -> i64
+extern fn core_timed_controller_clean_turn_polled_v1(frame: i64, out_events: i64, err_events: i64) -> i64
+extern fn core_timed_controller_poll_failure_v1(frame: i64) -> bool
+extern fn core_timed_controller_prepare_forced_poll_v1(frame: i64) -> bool
+extern fn core_timed_controller_forced_deadline_v1(frame: i64) -> i64
+extern fn core_timed_controller_forced_fd_v1(frame: i64, is_stderr: bool) -> i64
+extern fn core_timed_controller_forced_turn_polled_v1(frame: i64, out_events: i64, err_events: i64) -> i64
+extern fn core_timed_controller_end_forced_poll_v1(frame: i64) -> i64
+
+fn timed_poll_turn(frame: i64, out_events: i64, err_events: i64, forced: bool) -> i64:
+    if forced: return core_timed_controller_forced_turn_polled_v1(frame, out_events, err_events)
+    core_timed_controller_clean_turn_polled_v1(frame, out_events, err_events)
+
+# The caller bounds normal wait while readers are still unpublished.
+# Forced mode returns ready (1) when the tail is finished. Clean mode
+# uses the normal turn statuses, including 3 for joining unclaimed readers.
+@unsafe(reason: "use two caller-owned aligned pollfd words while borrowing an exclusive controller", capabilities: [ffi, raw_ptr])
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_controller_poll_wait_v1(frame: i64, scratch: i64, wait_ms: i64, forced: bool) -> i64:
+    timed_poll_wait(frame, scratch, wait_ms, forced, false)
+
+# The third word reports what poll actually did, independently of the
+# clean turn's collection state: 0 timeout, 1 readiness, 2 EINTR, -1
+# when there was no poll or a hard failure.
+@unsafe(reason: "borrow an exclusive controller and three aligned caller-owned words for an idle poll", capabilities: [ffi, raw_ptr])
+pub fn core_timed_controller_poll_idle_v1(frame: i64, scratch: i64, wait_ms: i64) -> i64:
+    timed_poll_wait(frame, scratch, wait_ms, false, true)
+
+fn timed_poll_wait(frame: i64, scratch: i64, wait_ms: i64, forced: bool, observe_idle: bool) -> i64:
+    if scratch <= 0 or (scratch & 7) != 0: return -1
+    if observe_idle:
+        unsafe(capabilities: [ffi, raw_ptr]): spl_store_i64(scratch, 16, -1)
+    if wait_ms < 0 or wait_ms > 2147483647: return -1
+    if forced and not core_timed_controller_prepare_forced_poll_v1(frame): return -1
+    val deadline = if forced: core_timed_controller_forced_deadline_v1(frame) else: core_timed_controller_run_deadline_v1(frame)
+    if deadline <= 0: return -1
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val now = core_timed_owner_now_v1(scratch)
+        if now < 0: return -1
+        if now >= deadline: return timed_poll_turn(frame, 0, 0, forced)
+        val remaining = deadline - now
+        val delay = if wait_ms < remaining: wait_ms else: remaining
+        val stdout = if forced: core_timed_controller_forced_fd_v1(frame, false) else: core_timed_controller_reader_fd_v1(frame, false)
+        val stderr = if forced: core_timed_controller_forced_fd_v1(frame, true) else: core_timed_controller_reader_fd_v1(frame, true)
+        if forced and stdout < 0 and stderr < 0: return timed_poll_turn(frame, 0, 0, true)
+        # Linux pollfd: signed int fd, short requested/observed events.
+        # -1 is ignored by poll. Both use POLLIN; HUP/ERR are implicit.
+        spl_store_i64(scratch, 0, (stdout & 4294967295) | 4294967296)
+        spl_store_i64(scratch, 8, (stderr & 4294967295) | 4294967296)
+        val ready = poll(scratch as *mut u8, 2u64, delay as i32)
+        if ready < 0:
+            val error_address = __errno_location()
+            val error = spl_load_u8(error_address, 0) + 256 * spl_load_u8(error_address, 1)
+            if error == 4:
+                if observe_idle: spl_store_i64(scratch, 16, 2)
+                return 0
+            if forced: return core_timed_controller_end_forced_poll_v1(frame)
+            if core_timed_controller_poll_failure_v1(frame): return 2
+            return -1
+        if observe_idle: spl_store_i64(scratch, 16, if ready == 0: 0 else: 1)
+        val out_events = (spl_load_i64(scratch, 0) >> 48) & 65535
+        val err_events = (spl_load_i64(scratch, 8) >> 48) & 65535
+        timed_poll_turn(frame, out_events, err_events, forced)
+
+@end
+@end

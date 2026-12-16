@@ -41,7 +41,7 @@ use compiler.core.interpreter.value.{val_is_function, val_is_int, val_is_struct,
 use compiler.core.interpreter.value.{val_make_nil, val_make_struct, val_make_text, val_get_struct_decl, val_set_struct_decl, val_ordered_row_decl_v1, val_record_ordered_construction_v1}
 use compiler.core.interpreter.value.{val_is_array, val_get_array, val_array_copy, val_array_push, val_struct_set_field_idx}
 use compiler.core.interpreter.value_places.{InterpreterValuePlace, eval_prepare_value_place}
-use compiler.core.types.{TYPE_VOID, TYPE_BOOL, TYPE_I64, TYPE_F64, TYPE_TEXT, TYPE_ANY}
+use compiler.core.types.{TYPE_VOID, TYPE_BOOL, TYPE_I64, TYPE_F64, TYPE_TEXT, TYPE_ANY, is_exclusive_tag}
 
 # ===== Float Parsing Utilities =====
 
@@ -115,6 +115,13 @@ fn _leaf_expr_is_pure(eid: i64, param_names: [text], depth: i64) -> bool:
         return true
     false
 
+# Prefix mut marks the binding. Post-colon mut T is an exclusive type tag.
+# Explicit &T and &mut T use reference tags and retain their own semantics.
+fn _parameter_needs_writeback(flags: [i64], types: [i64], index: i64) -> bool:
+    if index < 0: return false
+    if index < flags.len() and flags[index] == 1: return true
+    index < types.len() and is_exclusive_tag(types[index])
+
 fn _leaf_inline_body_expr(decl_id: i64) -> i64:
     if decl_id < 0:
         return -1
@@ -126,8 +133,9 @@ fn _leaf_inline_body_expr(decl_id: i64) -> i64:
     var found_expr: i64 = -2
     if d_node.tag == DECL_FN and d_node.param_names.len() <= 4 and decl_get_type_params(decl_id).len() == 0 and decl_get_is_async(decl_id) == 0:
         var has_mut = false
-        for pm in decl_get_param_muts(decl_id):
-            if pm != 0:
+        val flags = decl_get_param_muts(decl_id)
+        for index in 0..d_node.param_names.len():
+            if _parameter_needs_writeback(flags, d_node.param_types, index):
                 has_mut = true
                 break
         var has_default = false
@@ -697,7 +705,8 @@ pub fn eval_function_call(decl_id: i64, arg_eids: [i64], arg_names: [text]) -> i
             pi = pi + 1
 
     # Try JIT execution if function is compiled
-    if jit_is_compiled(fn_name):
+    # The raw JIT call returns only a result, with no updated argument slots.
+    if jit_is_compiled(fn_name) and not argument_context.mut_flags.contains(1):
         # Convert value_ids to raw i64s for JIT calling convention
         var raw_args: [i64] = []
         for av in arg_values:
@@ -936,7 +945,8 @@ fn eval_argument_targets(parameter_names: [text], argument_names: [text], count:
     targets
 
 pub fn eval_prepare_call_arguments(declaration: i64, argument_eids: [i64], argument_names: [text], offset: i64) -> InterpreterCallArguments:
-    val parameter_names = decl_get(declaration).param_names
+    val node = decl_get(declaration)
+    val parameter_names = node.param_names
     val parameter_mutability = decl_get_param_muts(declaration)
     val targets = eval_argument_targets(parameter_names, argument_names, argument_eids.len(), offset)
     val prepared = InterpreterCallArguments(values: [], places: [], targets: targets,
@@ -946,7 +956,7 @@ pub fn eval_prepare_call_arguments(declaration: i64, argument_eids: [i64], argum
         val place = eval_prepare_value_place(argument_eids[index])
         if eval_post_call_trap_active(): return prepared
         val target = targets[index]
-        val is_mut = target >= 0 and target < parameter_mutability.len() and parameter_mutability[target] == 1
+        val is_mut = _parameter_needs_writeback(parameter_mutability, node.param_types, target)
         if is_mut and val_is_array(place.value) and place.root_name == "" and place.kinds.len() == 0:
             eval_set_error("mut array argument requires a writable place")
             return prepared

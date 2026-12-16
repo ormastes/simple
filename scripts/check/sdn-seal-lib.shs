@@ -2,9 +2,14 @@
 # sdn-seal-lib.shs — shell twin of src/lib/nogc_sync_mut/database/csm_seal.spl.
 # SOURCE it (`. "$HERE/sdn-seal-lib.shs"`); it defines functions only.
 #
-# A sealed data file `dir/X.sdn` is accompanied by an EMPTY sibling file
-# `dir/X.<algo>_<lowercase hex>.csm`; the hash is over the LF-normalized file
-# (every CR dropped). ONE hashing function: csm_hash_hex <algo> <file>.
+# A sealed data file `dir/X.sdn` is accompanied by a sibling file
+# `dir/X.<algo>_<lowercase hex>.csm` (the seal is its NAME); the hash is over the
+# LF-normalized file (every CR dropped). ONE hashing function: csm_hash_hex <algo> <file>.
+# A writer fills a NEW sidecar with the fixed anchor line `seal-of X.sdn` (csm_anchor):
+# identical bytes across reseals make each reseal an exact git rename, so two
+# branches resealing the same file meet as a rename/rename CONFLICT instead of a
+# clean add/add that leaves two stale seals. Readers ignore sidecar content
+# (legacy empty sidecars stay valid).
 #
 # States (csm_judge / csm_state): OK | CORRUPT | MERGED_UNSEALED | MISSING | LEGACY
 # Policy (config/check/sdn_seal_policy.sdn) maps path globs -> algorithm; a .csm
@@ -285,6 +290,16 @@ csm_hash_hex() { # algo file
 }
 
 csm_stem() { case "$1" in *.sdn) echo "${1%.sdn}" ;; *) echo "$1" ;; esac; }
+# Content of a NEW sidecar for <file.sdn>: one line that never changes across
+# reseals (see header). It names the REPO-RELATIVE path, so same-named files in
+# two directories never share seal bytes; outside a git checkout, the basename.
+# Twin of csm_anchor_text in csm_seal.spl.
+csm_anchor_rel() { printf 'seal-of %s\n' "${1#./}"; }   # <repo-relative path>
+csm_anchor() { # <file.sdn> as given on disk
+    _ca_dir=.; case "$1" in */*) _ca_dir=${1%/*} ;; esac
+    _ca_pfx=$(cd "$_ca_dir" 2>/dev/null && git rev-parse --show-prefix 2>/dev/null) || _ca_pfx=""
+    csm_anchor_rel "$_ca_pfx${1##*/}"
+}
 
 # Tags (`<algo>_<hex>`) of every sidecar beside <file> on the FILESYSTEM.
 csm_fs_tags() {
@@ -372,7 +387,8 @@ csm_seal_file() { # file algo
     _hex=$(csm_hash_hex "$2" "$1") || return 1
     _stem=$(csm_stem "$1"); _target="$_stem.$2_$_hex.csm"
     _had=0; [ -e "$_target" ] && _had=1
-    : > "$_target" || return 1
+    # a new seal, or a legacy EMPTY one, gets the anchor; a filled one keeps its bytes
+    if [ ! -s "$_target" ]; then csm_anchor "$1" > "$_target" || return 1; fi
     _others=0
     for _c in "$_stem".*.csm; do
         [ -e "$_c" ] || continue

@@ -1,0 +1,486 @@
+"""
+## Purpose and audience
+Executable spec of the AC07 single-traversal bound for module collection
+analysis (`analyze_collection_module_v1` in
+`src/compiler/35.semantics/perf/collection_plan_analysis.spl`), for the compiler
+engineers who own typed performance facts and collection-region discovery.
+The analysis must spend no more HIR frame visits than one facts pass over the
+non-extern function bodies (itself at most one visit per frame) while producing the same performance facts as `collect_hir_perf_facts`
+and the same plans and blockers as a standalone `CollectionRegionCollectorV1`
+walk.
+
+## Operator workflow
+Run `simple test test/01_unit/compiler/semantics/collection_plan_single_traversal_spec.spl`.
+Modules are hand-built typed HIR (the ts_* helpers). The independent oracles
+are the standalone facts collector, the standalone region collector and a
+spec-local frame counter driven by the generated HIR child expansion.
+
+## Compatibility and limitations
+The fixtures cover nested, opaque-split and argument-owned method chains,
+chains under for/loop/while/lambda domains, a malformed admitted call, an
+extern function, a canonical loop block, and the invalid-registry,
+empty-registry and invalid-function-symbol gates, plus one three-filter builtin
+bracket chain over a declared struct (literal predicates only; no u32 range
+recipe or projected map). This is a visit-count bound, not a
+measured wall-time claim.
+`declaration_index_builds` is only the sum of the `builds` values the helper
+returns and the code keeps. It does not detect an extra index built through the
+helper with its count discarded, any raw `U32DeclarationIndex.new`
+(collection_plan_analysis.spl standalone collector, driver_collection_planner.spl,
+processing_query_expansion.spl), or whether the per-struct cache was hit.
+
+## Verification guidance and troubleshooting
+An equality failure means the single walk changed a fact, a plan, its order or
+a blocker. A count failure means the analysis spent more (or fewer) frame
+visits than one pass over the function bodies.
+"""
+# @req REQ-007 REQ-009
+# @cover src/compiler/35.semantics/perf/collection_plan_analysis.spl
+# @source doc/03_plan/sys_test/seven_items_pending/item07_containers.md S7-I07-AC07
+# @manual_section: collection-plan-single-traversal
+
+use std.spec.*
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.common.attributes.{FunctionAttr}
+use compiler.types.type_layout.{layoutattr_default_}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.hir.generated.hir_children.{
+    HirChildFrame, HirChildFrameSink, hir_expand_child_frames_reverse}
+use compiler.semantics.perf_facts.types.*
+use compiler.semantics.perf_facts.collector.{collect_hir_perf_facts}
+use compiler.semantics.perf_facts.u32_range_field_identity.{U32DeclarationIndex}
+use compiler.semantics.perf.collection_plan_analysis.{
+    CollectionRegionAnalysisV1, CollectionRegionCollectorV1, analyze_collection_module_v1,
+    collection_scope_u32_ranges}
+use compiler.hir.hir_operators.{HirBinOp}
+
+fn ts_span(line: i64) -> Span:
+    Span.at(line, line, 1)
+
+fn ts_ty(kind: HirTypeKind) -> HirType:
+    HirType(kind: kind, span: ts_span(1))
+
+fn ts_array_type() -> HirType:
+    ts_ty(HirTypeKind.Array(ts_ty(HirTypeKind.Int(64, true)), None))
+
+fn ts_unit_type() -> HirType:
+    ts_ty(HirTypeKind.Unit)
+
+fn ts_expr(kind: HirExprKind, type_: HirType, line: i64) -> HirExpr:
+    HirExpr(kind: kind, has_type_: true, type_: type_, span: ts_span(line))
+
+fn ts_unit() -> HirExpr:
+    ts_expr(HirExprKind.UnitLit, ts_unit_type(), 1)
+
+fn ts_source() -> HirExpr:
+    ts_expr(HirExprKind.NamedVar(SymbolId(id: 11), "items"), ts_array_type(), 2)
+
+fn ts_call(receiver: HirExpr, method: text, symbol_id: i64, line: i64) -> HirExpr:
+    ts_expr(HirExprKind.MethodCall(receiver, method, [HirCallArg(
+        has_name: false, name: "", value: ts_unit(), span: ts_span(line))],
+        MethodResolution.InstanceMethod(SymbolId(id: 10), SymbolId(id: symbol_id))),
+        ts_array_type(), line)
+
+fn ts_block(exprs: [HirExpr]) -> HirBlock:
+    var stmts: [HirStmt] = []
+    for e in exprs:
+        stmts.push(HirStmt(kind: HirStmtKind.Expr(e), span: ts_span(2)))
+    HirBlock(stmts: stmts, has: false, value: ts_unit(), span: ts_span(1))
+
+fn ts_function(id: i64, extern_: bool, body: HirBlock) -> HirFunction:
+    HirFunction(
+        symbol: SymbolId(id: id), name: "scan", type_params: [], params: [],
+        return_type: ts_unit_type(), body: body,
+        effects: [], visibility: Visibility.Private, is_async: false,
+        is_static: false, is_public: false, is_method: false,
+        is_mutable: false, is_const: false, is_extern: extern_,
+        func_attr: FunctionAttr.default(),
+        has_suspension: false,
+        has_doc_comment: false, doc_comment: "", span: ts_span(1),
+        is_gpu_kernel: false, gpu_target: "", gpu_backend_order: "")
+
+fn ts_module(functions: [HirFunction]) -> HirModule:
+    ts_module_with_structs(functions, {})
+
+fn ts_module_with_structs(functions: [HirFunction], structs: Dict<SymbolId, HirStruct>) -> HirModule:
+    var fns: Dict<SymbolId, HirFunction> = {}
+    for f in functions:
+        fns[f.symbol] = f
+    HirModule(
+        name: "fixture", path: "", imports: [], exports: [], domain_blocks: [],
+        symbols: SymbolTable.new(), functions: fns, gpu_function_targets: {},
+        gpu_function_backend_orders: {}, classes: {}, structs: structs, enums: {},
+        bitfields: {}, traits: {}, impls: [], constants: {}, static_asserts: [],
+        aop_advices: [], di_bindings: [], arch_rules: [], mock_decls: [], types: [])
+
+fn ts_record_type() -> HirType:
+    ts_ty(HirTypeKind.Named(SymbolId(id: 70), []))
+
+fn ts_rows_type() -> HirType:
+    ts_ty(HirTypeKind.Array(ts_record_type(), None))
+
+fn ts_bracket_filter(receiver: HirExpr, row_id: i64, line: i64) -> HirExpr:
+    # `rows[true]`: a builtin filter whose implicit row predicate is a literal.
+    val row = HirParam(symbol: SymbolId(id: row_id), name: ":collection-row:{row_id}",
+        type_: ts_record_type(), has_default: false, default: ts_unit(),
+        span: ts_span(line), is_mutable: false)
+    val predicate = ts_expr(HirExprKind.Lambda([row],
+        ts_expr(HirExprKind.BoolLit(true), ts_ty(HirTypeKind.Bool), line), []),
+        ts_ty(HirTypeKind.Bool), line)
+    ts_expr(HirExprKind.MethodCall(receiver, "filter",
+        [HirCallArg(has_name: false, name: "", value: predicate, span: ts_span(line))],
+        MethodResolution.BuiltinCollection(CollectionBuiltinOperation.ArrayFilter)),
+        ts_rows_type(), line)
+
+fn ts_bracket_module() -> HirModule:
+    val rows = ts_expr(HirExprKind.NamedVar(SymbolId(id: 69), "rows"), ts_rows_type(), 2)
+    val chain = ts_bracket_filter(ts_bracket_filter(ts_bracket_filter(rows, 71, 3), 72, 4), 73, 5)
+    var structs: Dict<SymbolId, HirStruct> = {}
+    structs[SymbolId(id: 70)] = HirStruct(symbol: SymbolId(id: 70), name: "Rec", type_params: [],
+        fields: [], visibility: Visibility.Private, is_public: false,
+        has_doc_comment: false, doc_comment: "", span: ts_span(1),
+        has_layout_attr: false, layout_attr: layoutattr_default_(),
+        has_platform_attr: false, platform_has_error: false,
+        platform_has_warning: false, platform_diagnostic_message: "",
+        platform_diagnostic_line: 0, is_generic_template: false,
+        has_specialization_of: false, specialization_of: "",
+        type_bindings: {})
+    ts_module_with_structs([ts_function(20, false, ts_block([chain]))], structs)
+
+fn ts_summary(symbol_id: i64, stable_name: text, operation: HirPerfOperationKind,
+    cost: HirPerfCostClass, cardinality: HirPerfCardinality,
+    enumeration: HirPerfEnumerationClass, materializes: bool,
+    version: text) -> CollectionOperationSummary:
+    CollectionOperationSummary(
+        symbol_id: symbol_id, stable_name: stable_name,
+        operation: operation, cost: cost, output_cardinality: cardinality,
+        enumeration: enumeration, expected_receiver: HirPerfReceiverKind.Array,
+        signature_fingerprint: stable_name + "(arg)->array",
+        explicit_argument_count: 1,
+        effects: HirPerfEffectFacts(
+            reads: true, writes: false, allocates: true, throws: false,
+            suspends: false, observable: false, unknown: false),
+        allocation: HirPerfAllocationClass.InitOnly,
+        preserves_order: true, materializes: materializes,
+        metadata_version: version, provenance: "typed HIR fixture",
+        evidence_receipt: "fixture-symbol-evidence")
+
+fn ts_chain_registry() -> CollectionOperationRegistry:
+    var registry = CollectionOperationRegistry.new("single-traversal-v1")
+    registry.register(ts_summary(40, "Array.map", HirPerfOperationKind.Map,
+        HirPerfCostClass.LinearReceiver, HirPerfCardinality.SameAsReceiver,
+        HirPerfEnumerationClass.Once, true, "single-traversal-v1"))
+    registry.register(ts_summary(41, "Array.filter", HirPerfOperationKind.Filter,
+        HirPerfCostClass.LinearReceiver, HirPerfCardinality.AtMostReceiver,
+        HirPerfEnumerationClass.Once, true, "single-traversal-v1"))
+    registry
+
+fn ts_append_registry() -> CollectionOperationRegistry:
+    var registry = CollectionOperationRegistry.new("single-traversal-loop-v1")
+    registry.register(ts_summary(40, "fixture.append", HirPerfOperationKind.Append,
+        HirPerfCostClass.AmortizedConstant, HirPerfCardinality.SameAsReceiver,
+        HirPerfEnumerationClass.None, false, "single-traversal-loop-v1"))
+    registry
+
+fn ts_chain_module(function_id: i64) -> HirModule:
+    val nested = ts_call(ts_call(ts_source(), "map", 40, 3), "filter", 41, 4)
+    val split = ts_call(ts_call(ts_call(ts_source(), "map", 40, 5), "user_transform", 900, 6), "filter", 41, 7)
+    val inner = ts_call(ts_source(), "map", 40, 8)
+    val arg_owned = ts_expr(HirExprKind.MethodCall(
+        ts_source(), "filter", [HirCallArg(has_name: false, name: "", value: inner, span: ts_span(8))],
+        MethodResolution.InstanceMethod(SymbolId(id: 10), SymbolId(id: 41))), ts_array_type(), 9)
+    val in_for = ts_expr(HirExprKind.For(SymbolId(id: 13), ts_source(),
+        ts_block([ts_call(ts_source(), "map", 40, 10)]), None), ts_unit_type(), 10)
+    val in_loop = ts_expr(HirExprKind.Loop(
+        ts_block([ts_call(ts_source(), "filter", 41, 11)]), None), ts_unit_type(), 11)
+    val cond = ts_expr(HirExprKind.BoolLit(true), ts_ty(HirTypeKind.Bool), 12)
+    val in_while = ts_expr(HirExprKind.While(cond,
+        ts_block([ts_call(ts_call(ts_source(), "map", 40, 12), "map", 40, 12)]), None), ts_unit_type(), 12)
+    val in_lambda = ts_expr(HirExprKind.Lambda([], ts_call(ts_source(), "map", 40, 13), []),
+        ts_unit_type(), 13)
+    var malformed = ts_call(ts_source(), "map", 40, 14)
+    malformed.has_type_ = false
+    val beneath_user = ts_call(ts_call(ts_source(), "map", 40, 15), "filter", 900, 16)
+    ts_module([
+        ts_function(function_id, false, ts_block([nested, split, arg_owned, in_for, in_loop, in_while, in_lambda])),
+        ts_function(function_id + 1, true, ts_block([nested])),
+        ts_function(function_id + 2, false, ts_block([malformed, beneath_user]))])
+
+fn ts_canonical_loop_module() -> HirModule:
+    val span = Span.default()
+    val scalar = HirType(kind: HirTypeKind.Int(64, true), span: span)
+    val array = HirType(kind: HirTypeKind.Array(scalar, None), span: span)
+    val unit_type = HirType(kind: HirTypeKind.Unit, span: span)
+    val unit = HirExpr(kind: HirExprKind.UnitLit, has_type_: true, type_: unit_type, span: span)
+    val mapped = HirExpr(kind: HirExprKind.Var(SymbolId(id: 13)), has_type_: true, type_: scalar, span: span)
+    val accumulator = HirExpr(kind: HirExprKind.Var(SymbolId(id: 12)), has_type_: true, type_: array, span: span)
+    val source = HirExpr(kind: HirExprKind.Var(SymbolId(id: 11)), has_type_: true, type_: array, span: span)
+    val append = HirExpr(kind: HirExprKind.MethodCall(accumulator, "push",
+        [HirCallArg(has_name: false, name: "", value: mapped, span: span)],
+        MethodResolution.InstanceMethod(SymbolId(id: 10), SymbolId(id: 40))),
+        has_type_: true, type_: unit_type, span: span)
+    val body = HirBlock(stmts: [HirStmt(kind: HirStmtKind.Expr(append), span: span)],
+        has: false, value: unit, span: span)
+    val loop_expr = HirExpr(kind: HirExprKind.For(SymbolId(id: 13), source, body, None),
+        has_type_: true, type_: unit_type, span: span)
+    val init = HirExpr(kind: HirExprKind.ArrayLit([], Some(scalar)),
+        has_type_: true, type_: array, span: span)
+    val block = HirBlock(stmts: [HirStmt(kind: HirStmtKind.Let(SymbolId(id: 12), array, init), span: span),
+        HirStmt(kind: HirStmtKind.Expr(loop_expr), span: span)],
+        has: true, value: accumulator, span: span)
+    ts_module([ts_function(20, false, block)])
+
+fn ts_oracle_regions(module: HirModule, registry: CollectionOperationRegistry) -> CollectionRegionAnalysisV1:
+    # The standalone region walk that analysis previously ran as a second pass.
+    var collector = CollectionRegionCollectorV1.new()
+    if not registry.is_structurally_valid():
+        collector.blockers.push("collection operation registry is invalid")
+    else:
+        val index = U32DeclarationIndex.new(module.structs)
+        for function in module.functions.values():
+            if not function.is_extern:
+                collector.push_hir_child_frame(HirChildFrame.Block(function.body))
+                collector.scan(function.symbol.id, registry, index, Some(module.symbols))
+    collector.snapshot()
+
+class TsFrameCounter:
+    work: [HirChildFrame]
+
+impl HirChildFrameSink for TsFrameCounter:
+    me push_hir_child_frame(frame: HirChildFrame):
+        self.work.push(frame)
+
+fn ts_count_from(root: HirChildFrame) -> i64:
+    var counter = TsFrameCounter(work: [root])
+    var count = 0
+    while counter.work.len() > 0:
+        val frame: HirChildFrame = counter.work.pop().unwrap()
+        count = count + 1
+        hir_expand_child_frames_reverse(frame, counter)
+    count
+
+fn ts_count_frames(module: HirModule) -> i64:
+    var count = 0
+    for function in module.functions.values():
+        if not function.is_extern:
+            count = count + ts_count_from(HirChildFrame.Block(function.body))
+    count
+
+fn ts_loop_result_type_frames(module: HirModule) -> i64:
+    # Frames under the result type of every typed for/loop expression: the only
+    # generic frames the facts walk does not visit.
+    var counter = TsFrameCounter(work: [])
+    var skipped = 0
+    for function in module.functions.values():
+        if not function.is_extern:
+            counter.work.push(HirChildFrame.Block(function.body))
+            while counter.work.len() > 0:
+                val frame: HirChildFrame = counter.work.pop().unwrap()
+                match frame:
+                    case HirChildFrame.Expr(expr):
+                        match expr.kind:
+                            case HirExprKind.For(_, _, _, _) | HirExprKind.Loop(_, _):
+                                if expr.has_type_:
+                                    skipped = skipped + ts_count_from(HirChildFrame.Type_(expr.type_))
+                            case _: pass_do_nothing
+                    case _: pass_do_nothing
+                hir_expand_child_frames_reverse(frame, counter)
+    skipped
+
+fn ts_invalid_registry() -> CollectionOperationRegistry:
+    var registry = ts_chain_registry()
+    registry.errors.push("fixture registry failure")
+    registry
+
+describe "collection module analysis matches its standalone oracles":
+    it "keeps facts plans and blockers for method chains across execution domains":
+        # @req REQ-007 REQ-009
+        # @capture(statistics): plan count, blocker count, facts equality and plan/blocker equality against the standalone walkers
+        step("Analyze a module of nested, split, argument-owned and domain-nested chains")
+        val module = ts_chain_module(20)
+        val registry = ts_chain_registry()
+        val analysis = analyze_collection_module_v1(module, registry)
+        val oracle = ts_oracle_regions(module, registry)
+        expect(oracle.plans.len()).to_equal(10)  # oracle: nested 1 + split 2 + argument-owned 2 + for/loop/while/lambda 4 + inner map beneath a user call 1
+        expect(oracle.blockers.len()).to_equal(1)  # oracle: only the untyped admitted map call is malformed
+        expect(analysis.facts).to_equal(collect_hir_perf_facts(module, registry))
+        expect(analysis.plans).to_equal(oracle.plans)
+        expect(analysis.blockers).to_equal(oracle.blockers)
+
+    it "keeps the canonical loop plan without rediscovering its append shell":
+        # @req REQ-007
+        # @capture(statistics): plan count and plan/facts equality for a canonical loop body
+        step("Analyze a function whose body is a canonical array loop")
+        val module = ts_canonical_loop_module()
+        val registry = ts_append_registry()
+        val analysis = analyze_collection_module_v1(module, registry)
+        val oracle = ts_oracle_regions(module, registry)
+        expect(oracle.plans.len()).to_equal(1)  # oracle: the loop block is one Source -> Map region; the append shell is not a second region
+        expect(analysis.facts).to_equal(collect_hir_perf_facts(module, registry))
+        expect(analysis.plans).to_equal(oracle.plans)
+        expect(analysis.blockers).to_equal(oracle.blockers)
+
+    it "keeps one maximal bracket chain over a declared struct without suffix plans":
+        # @req REQ-007
+        # @capture(statistics): plan count, node count and plan/facts equality for a three-filter bracket chain
+        step("Analyze rows[true][true][true] over a declared record with an empty registry")
+        val module = ts_bracket_module()
+        val registry = CollectionOperationRegistry.new("bracket-v1")
+        val analysis = analyze_collection_module_v1(module, registry)
+        val oracle = ts_oracle_regions(module, registry)
+        expect(oracle.plans.len()).to_equal(1)  # oracle: one logical bracket region; no suffix plan for the inner two filters
+        expect(oracle.plans[0].nodes.len()).to_equal(4)  # oracle: Source plus three filter nodes
+        expect(oracle.blockers.len()).to_equal(0)  # oracle: bracket admission failures are never blockers, and this chain is admitted
+        expect(analysis.facts).to_equal(collect_hir_perf_facts(module, registry))
+        expect(analysis.plans).to_equal(oracle.plans)
+        expect(analysis.blockers).to_equal(oracle.blockers)
+
+    it "keeps facts while the registry and function gates disable regions":
+        # @req REQ-007 REQ-009
+        # @capture(statistics): plan and blocker equality for invalid registry, empty registry and invalid function symbol
+        step("Analyze with an invalid registry, an empty registry and a negative function symbol")
+        for case_ in [(ts_chain_module(20), ts_invalid_registry()),
+                      (ts_chain_module(20), CollectionOperationRegistry.new("empty-v1")),
+                      (ts_chain_module(-5), ts_chain_registry())]:
+            val module = case_.0
+            val registry = case_.1
+            val analysis = analyze_collection_module_v1(module, registry)
+            val oracle = ts_oracle_regions(module, registry)
+            expect(analysis.facts).to_equal(collect_hir_perf_facts(module, registry))
+            expect(analysis.plans).to_equal(oracle.plans)
+            expect(analysis.blockers).to_equal(oracle.blockers)
+
+describe "collection module analysis is one HIR traversal":
+    it "spends exactly one facts pass of frame visits":
+        # @req REQ-009
+        # @capture(statistics): analysis frame visits against an independent single-pass frame count, per fixture
+        step("Count one generic pass over each non-extern body and compare the analysis visit counter")
+        for case_ in [(ts_chain_module(20), ts_chain_registry()),
+                      (ts_canonical_loop_module(), ts_append_registry()),
+                      (ts_bracket_module(), CollectionOperationRegistry.new("bracket-v1")),
+                      (ts_chain_module(20), ts_invalid_registry()),
+                      (ts_chain_module(-5), ts_chain_registry())]:
+            val module = case_.0
+            val registry = case_.1
+            val generic = ts_count_frames(module)
+            val one_pass = collect_hir_perf_facts(module, registry).frames_visited
+            expect(one_pass > 0).to_equal(true)
+            # The facts walk expands for/loop children directly and so skips only
+            # their result-type frames, which hold no expression or block frames.
+            expect(generic - one_pass).to_equal(ts_loop_result_type_frames(module))  # oracle: one generic pass minus exactly the for/loop result-type subtrees
+            val analysis = analyze_collection_module_v1(module, registry)
+            expect(analysis.hir_frames_visited).to_equal(one_pass)  # oracle: the whole analysis spends exactly one facts pass, not facts plus a second region walk
+
+fn ts_u32_digest() -> text:
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+fn ts_u32_type() -> HirType:
+    ts_ty(HirTypeKind.Int(32, false))
+
+fn ts_u32_literal(value: i64, line: i64) -> HirExpr:
+    ts_expr(HirExprKind.IntLit(value, Some("u32")), ts_u32_type(), line)
+
+fn ts_u32_field(row_id: i64, line: i64) -> HirExpr:
+    val row = ts_expr(HirExprKind.Var(SymbolId(id: row_id)), ts_record_type(), line)
+    ts_expr(HirExprKind.Field(row, "n", Some(SymbolId(id: 80))), ts_u32_type(), line)
+
+fn ts_u32_bound(op: HirBinOp, row_id: i64, value: i64, line: i64) -> HirExpr:
+    ts_expr(HirExprKind.Binary(op, ts_u32_field(row_id, line), ts_u32_literal(value, line)),
+        ts_ty(HirTypeKind.Bool), line)
+
+# `rows.filter(\r: r.n >= 3u32 and r.n <= 9u32)` over record 70 whose member n
+# is declared with `field_type`; `path` is the module path.
+fn ts_u32_range_module(field_type: HirType, path: text) -> HirModule:
+    val row = HirParam(symbol: SymbolId(id: 71), name: "r", type_: ts_record_type(),
+        has_default: false, default: ts_unit(), span: ts_span(3), is_mutable: false)
+    val both = ts_expr(HirExprKind.Binary(HirBinOp.And, ts_u32_bound(HirBinOp.GtEq, 71, 3, 3),
+        ts_u32_bound(HirBinOp.LtEq, 71, 9, 3)), ts_ty(HirTypeKind.Bool), 3)
+    val predicate = ts_expr(HirExprKind.Lambda([row], both, []), ts_ty(HirTypeKind.Bool), 3)
+    val rows = ts_expr(HirExprKind.NamedVar(SymbolId(id: 69), "rows"), ts_rows_type(), 2)
+    val filter = ts_expr(HirExprKind.MethodCall(rows, "filter",
+        [HirCallArg(has_name: false, name: "", value: predicate, span: ts_span(3))],
+        MethodResolution.BuiltinCollection(CollectionBuiltinOperation.ArrayFilter)),
+        ts_rows_type(), 3)
+    val field = HirField(symbol: SymbolId(id: 80), name: "n", type_: field_type,
+        has_default: false, default: ts_unit(), visibility: Visibility.Private, is_public: false,
+        is_volatile: false, has_bits_attr: false, bits_width: 0,
+        has_fixed_address: false, fixed_address: 0, span: ts_span(1))
+    var structs: Dict<SymbolId, HirStruct> = {}
+    structs[SymbolId(id: 70)] = HirStruct(symbol: SymbolId(id: 70), name: "Rec", type_params: [],
+        fields: [field], visibility: Visibility.Private, is_public: false,
+        has_doc_comment: false, doc_comment: "", span: ts_span(1),
+        has_layout_attr: false, layout_attr: layoutattr_default_(),
+        has_platform_attr: false, platform_has_error: false,
+        platform_has_warning: false, platform_diagnostic_message: "",
+        platform_diagnostic_line: 0, is_generic_template: false,
+        has_specialization_of: false, specialization_of: "",
+        type_bindings: {})
+    var module = ts_module_with_structs([ts_function(20, false, ts_block([filter]))], structs)
+    module.path = path
+    module
+
+describe "collection module analysis reports one helper build of the declaration index":
+    it "reports one helper build and scopes one declared U32 range with or without a digest":
+        # @req REQ-009
+        # @capture(statistics): declaration index constructions, plan count and declared range count with and without a body digest
+        step("Analyze a declared u32 range filter bare and with a body digest")
+        val module = ts_u32_range_module(ts_u32_type(), "fixture.spl")
+        val registry = CollectionOperationRegistry.new("bracket-v1")
+        val bare = analyze_collection_module_v1(module, registry)
+        val digested = analyze_collection_module_v1(module, registry, ts_u32_digest())
+        expect(bare.plans.len()).to_equal(1)  # oracle: one two-node range filter plan
+        expect(bare.plans[0].nodes.len()).to_equal(2)  # oracle: Source plus Filter
+        expect(bare.plans[0].nodes[1].u32_range.?).to_equal(true)  # oracle: the filter carries the bound range
+        expect(bare.declared_u32_ranges.len()).to_equal(0)  # oracle: no descriptor without a digest
+        expect(bare.declaration_index_builds).to_equal(1)  # oracle: the analysis reports one helper build
+        expect(digested.declaration_index_builds).to_equal(1)  # oracle: descriptor scoping adds no reported helper build
+        expect(digested.declared_u32_ranges.len()).to_equal(1)  # oracle: the single range plan is scoped
+        expect(digested.blockers.len()).to_equal(0)
+        expect(digested.plans).to_equal(bare.plans)
+        expect(digested.hir_frames_visited).to_equal(bare.hir_frames_visited)
+
+    it "counts a second index only when a standalone caller scopes a finished analysis":
+        # @req REQ-009
+        # @capture(statistics): index constructions after a standalone scoping call; descriptor equality with the in-analysis result
+        step("Scope a bare analysis through the public standalone function")
+        val module = ts_u32_range_module(ts_u32_type(), "fixture.spl")
+        val registry = CollectionOperationRegistry.new("bracket-v1")
+        val bare = analyze_collection_module_v1(module, registry)
+        val standalone = collection_scope_u32_ranges(module, bare, ts_u32_digest())
+        val inline = analyze_collection_module_v1(module, registry, ts_u32_digest())
+        expect(standalone.declaration_index_builds).to_equal(2)  # negative: no index to reuse, so the counter must not stay at one
+        expect(inline.declared_u32_ranges.len()).to_equal(1)
+        expect(standalone.declared_u32_ranges.len()).to_equal(1)
+        expect(standalone.declared_u32_ranges).to_equal(inline.declared_u32_ranges)
+        expect(standalone.blockers).to_equal(inline.blockers)
+        expect(standalone.declaration_body_digest).to_equal(inline.declaration_body_digest)
+
+    it "reports the same non-empty blocker through both scoping paths when the declaration artifact is missing":
+        # @req REQ-009
+        # @capture(statistics): blocker text and descriptor count for a module without a path, inline vs standalone
+        step("Scope a range plan whose module has no path")
+        val module = ts_u32_range_module(ts_u32_type(), "")
+        val registry = CollectionOperationRegistry.new("bracket-v1")
+        val bare = analyze_collection_module_v1(module, registry)
+        val standalone = collection_scope_u32_ranges(module, bare, ts_u32_digest())
+        val inline = analyze_collection_module_v1(module, registry, ts_u32_digest())
+        expect(inline.blockers.len()).to_equal(1)  # oracle: scoping refuses the pathless module once
+        expect(inline.blockers[0]).to_equal("collection-column-missing-declaration-artifact")
+        expect(inline.declared_u32_ranges.len()).to_equal(0)
+        expect(standalone.blockers).to_equal(inline.blockers)
+        expect(standalone.declared_u32_ranges).to_equal(inline.declared_u32_ranges)
+
+    it "admits no range plan when the declared field is not u32":
+        # @req REQ-009
+        # @capture(statistics): plan and descriptor counts for a mismatching declaration
+        step("Analyze the same filter over a record whose member is i64")
+        val module = ts_u32_range_module(ts_ty(HirTypeKind.Int(64, true)), "fixture.spl")
+        val registry = CollectionOperationRegistry.new("bracket-v1")
+        val inline = analyze_collection_module_v1(module, registry, ts_u32_digest())
+        val standalone = collection_scope_u32_ranges(module, analyze_collection_module_v1(module, registry), ts_u32_digest())
+        expect(inline.declared_u32_ranges.len()).to_equal(0)  # negative: the declaration disagrees with the bound field
+        expect(inline.plans.len()).to_equal(0)
+        expect(standalone.declared_u32_ranges).to_equal(inline.declared_u32_ranges)
+        expect(standalone.blockers).to_equal(inline.blockers)

@@ -30,6 +30,10 @@ bool rt_tuple_set(int64_t tuple, int64_t idx, int64_t val) {
     (void)tuple; (void)idx; (void)val; return true;
 }
 int64_t rt_value_int(int64_t v) { return v; }
+int64_t rt_allocation_owner_identity_v1(void) { return 0; }
+int64_t rt_tuple_len(int64_t tuple) { (void)tuple; return -1; }
+int64_t rt_tuple_get(int64_t tuple, int64_t idx) { (void)tuple; (void)idx; return 0; }
+int64_t rt_rc_count(int64_t value) { (void)value; return -1; }
 
 /* ---- runtime_terminal.c exports ---- */
 int64_t spl_terminal_write_buf(const uint8_t* bytes, int64_t len);

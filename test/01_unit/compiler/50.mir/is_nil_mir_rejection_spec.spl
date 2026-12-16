@@ -1,0 +1,60 @@
+# Purpose and audience: verify MIR lowering emits the `is_nil` builtin diagnostic in both live and dead branches while preserving user-defined `.is_nil()` methods.
+# @req REQ-SSPEC-COMPILER
+# Tracks: doc/08_tracking/bug/is_nil_is_not_a_language_builtin_2026-07-27.md
+"""
+# MIR rejection of unresolved `.is_nil()` calls
+
+When native compilation lowers a module without running the separate
+`MethodResolver` pass, unresolved `.is_nil()` calls reach
+`MirLowering.reject_unresolved_method_call_v1`. That guard must emit the same
+`'is_nil' is not a language builtin; use '== nil' or '.?' instead` guidance
+for both live calls and constant-false dead branches, while continuing to allow
+explicitly declared user `fn is_nil()` methods.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+
+fn is_nil_mir_errors(src: text) -> [text]:
+    val parsed = parse_full_frontend(src, "testdata/is_nil_mir.spl", "is_nil_mir", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("testdata/is_nil_mir.spl")
+    val hir = hir_lowering.lower_module(parsed)
+    val target_context = driver_mir_target_context(driver_core_compile_options_default())
+    var lowering = MirLowering.new_for_target(hir.symbols, target_context)
+    val _mir = lowering.lower_module(hir)
+    var out: [text] = []
+    for err in lowering.errors:
+        if err.fatal:
+            out = out.push(err.message)
+    out
+
+describe "MIR unresolved .is_nil() diagnostic":
+    it "rejects live .is_nil() on primitive and optional receivers with replacement guidance":
+        step("Lower live x.is_nil() on i64 and i64?")
+        val src_int = "fn check(x: i64) -> bool:\n    x.is_nil()\n"
+        val errs_int = is_nil_mir_errors(src_int).join(" | ")
+        expect(errs_int).to_contain("unresolved method call: is_nil")
+        expect(errs_int).to_contain("'is_nil' is not a language builtin; use '== nil' or '.?' instead")
+
+        val src_opt = "fn check(x: i64?) -> bool:\n    x.is_nil()\n"
+        val errs_opt = is_nil_mir_errors(src_opt).join(" | ")
+        expect(errs_opt).to_contain("unresolved method call: is_nil")
+        expect(errs_opt).to_contain("'is_nil' is not a language builtin; use '== nil' or '.?' instead")
+
+    it "rejects .is_nil() even inside an untaken false branch":
+        step("Lower if false: x.is_nil() else: false")
+        val src = "fn check(x: text) -> bool:\n    if false:\n        return x.is_nil()\n    false\n"
+        val errs = is_nil_mir_errors(src).join(" | ")
+        expect(errs).to_contain("'is_nil' is not a language builtin; use '== nil' or '.?' instead")
+
+    it "preserves user-defined is_nil methods":
+        step("Lower a class declaring fn is_nil() -> bool")
+        val src = "class ProbeBox:\n    v: i64\n    fn is_nil() -> bool:\n        self.v == 0\n\nfn check(b: ProbeBox) -> bool:\n    b.is_nil()\n"
+        expect(is_nil_mir_errors(src).join(" | ")).to_equal("")

@@ -300,8 +300,8 @@ static size_t bridge_target_arch(const uint8_t *s, size_t n, char out[16]) {
     for (size_t i = 0; i < len; ++i)
         out[i] = (char)((s[i] >= 'A' && s[i] <= 'Z') ? s[i] + 32 : s[i]);
     out[len] = 0;
-    if (!strcmp(out, "amd64") || !strcmp(out, "x64")) { strcpy(out, "x86_64"); len = 6; }
-    else if (!strcmp(out, "arm64")) { strcpy(out, "aarch64"); len = 7; }
+    if (!strcmp(out, "amd64") || !strcmp(out, "x64")) { memcpy(out, "x86_64", 7); len = 6; }
+    else if (!strcmp(out, "arm64")) { memcpy(out, "aarch64", 8); len = 7; }
     return len;
 }
 

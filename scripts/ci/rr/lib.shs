@@ -1,0 +1,197 @@
+#!/bin/sh
+# Round-robin CI library (sourced by scripts/ci/rr/rr.shs). POSIX sh.
+#
+# Concepts
+#   target   : a build or test unit from config/ci/round_robin.sdn
+#   platform : a target triple; runner `local` (this Linux host) or `gh` (GitHub Actions)
+#   key      : content key = hash(input tree hashes at a commit, command, deps' keys).
+#              Equal key => identical inputs => the stored result is reused, nothing rebuilds.
+#   ledger   : $RR_STATE/ledger.tsv, one row per (branch, commit, target, platform) result.
+#              Used by `rr.shs ranges` to report last-good..first-bad commit ranges.
+
+RR_VERSION=1
+
+rr_die() { printf 'rr: %s\n' "$*" >&2; exit 2; }
+rr_log() { printf '%s rr[%s] %s\n' "$(date -u +%H:%M:%S)" "${RR_ROLE:-cli}" "$*" >&2; }
+rr_now() { date -u +%s; }
+
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$RR_SCRIPT_DIR/../../lib/host.shs"
+
+rr_sha256() {
+    _rr_sha_tmp=$(mktemp "${TMPDIR:-/tmp}/rr-sha.XXXXXX") || return 1
+    cat > "$_rr_sha_tmp" && host_sha256_file "$_rr_sha_tmp"
+    _rr_sha_rc=$?; rm -f "$_rr_sha_tmp"; return $_rr_sha_rc
+}
+
+rr_ncpu() { host_ncpu 2>/dev/null || echo 2; }
+
+# ---------------------------------------------------------------- config ----
+# SDN subset: top-level `section [name]:` lines, indented `key: value` lines.
+# Parsed once into TSV rows: section<TAB>name<TAB>key<TAB>value.
+rr_cfg_load() {
+    [ -f "$RR_CONFIG" ] || rr_die "config not found: $RR_CONFIG"
+    mkdir -p "$RR_STATE"
+    RR_CFG_TSV="$RR_STATE/config.tsv"
+    awk '
+        /^[ \t]*#/ || /^[ \t]*$/ { next }
+        /^[^ \t]/ {
+            line = $0; sub(/:[ \t]*$/, "", line)
+            n = split(line, a, /[ \t]+/)
+            sec = a[1]; name = (n > 1) ? a[2] : "-"
+            next
+        }
+        {
+            line = $0; sub(/^[ \t]+/, "", line)
+            k = line; sub(/:.*/, "", k)
+            v = line; sub(/^[^:]*:[ \t]*/, "", v)
+            printf "%s\t%s\t%s\t%s\n", sec, name, k, v
+        }
+    ' "$RR_CONFIG" > "$RR_CFG_TSV.tmp" && mv "$RR_CFG_TSV.tmp" "$RR_CFG_TSV"
+}
+
+# rr_cfg <section> <name> <key> [default]
+rr_cfg() {
+    _v=$(awk -F'\t' -v a="$1" -v b="$2" -v c="$3" \
+        '$1==a && $2==b && $3==c { print $4; exit }' "$RR_CFG_TSV")
+    if [ -n "$_v" ]; then printf '%s\n' "$_v"; else printf '%s\n' "${4-}"; fi
+}
+rr_ci() { rr_cfg ci - "$1" "${2-}"; }
+
+# rr_names <section>  (config order, unique)
+rr_names() { awk -F'\t' -v a="$1" '$1==a && !s[$2]++ { print $2 }' "$RR_CFG_TSV"; }
+
+# Targets of a kind (build|test), essential tier first, config order inside a tier.
+rr_targets() {
+    for _tier in essential other; do
+        for _t in $(rr_names target); do
+            [ "$(rr_cfg target "$_t" kind build)" = "$1" ] || continue
+            [ "$(rr_cfg target "$_t" tier other)" = "$_tier" ] || continue
+            printf '%s\n' "$_t"
+        done
+    done
+}
+
+rr_target_platforms() {
+    _p=$(rr_cfg target "$1" platforms all)
+    case "$_p" in
+        all) rr_names platform ;;
+        host) printf '%s\n' "$RR_HOST" ;;
+        *) for _x in $_p; do [ "$_x" = host ] && _x=$RR_HOST; printf '%s\n' "$_x"; done ;;
+    esac
+}
+
+rr_platform_runner() { rr_cfg platform "$1" runner local; }
+rr_exe_suffix() { case "$1" in *windows*) printf '.exe' ;; *) printf '' ;; esac; }
+
+# Branch pattern match (shell globs, space separated in ci.branches).
+# `set -f` keeps patterns like release/* from being expanded against files in $PWD.
+rr_branch_matches() {
+    set -f
+    for _pat in $(rr_ci branches "main release/*"); do
+        # shellcheck disable=SC2254
+        case "$1" in $_pat) set +f; return 0 ;; esac
+    done
+    set +f
+    return 1
+}
+
+# ------------------------------------------------------------------ git ----
+rr_git() { git -C "$RR_MIRROR" "$@"; }
+
+rr_mirror_init() {
+    if [ ! -d "$RR_MIRROR" ]; then
+        git init -q --bare "$RR_MIRROR"
+        rr_git remote add origin "$(rr_ci repo)"
+    fi
+}
+
+# Fetch only branches matching ci.branches into refs/rr/heads/*.
+rr_fetch() {
+    set --
+    set -f
+    for _pat in $(rr_ci branches "main release/*"); do
+        set -- "$@" "+refs/heads/$_pat:refs/rr/heads/$_pat"
+    done
+    set +f
+    _depth=$(rr_ci fetch_depth 0)
+    [ "$_depth" = 0 ] || set -- "--depth=$_depth" "$@"
+    rr_git fetch -q --prune --no-tags origin "$@" 2>>"$RR_STATE/fetch.log" \
+        || rr_log "fetch failed (see $RR_STATE/fetch.log); using last fetched refs"
+}
+
+rr_branches() {
+    rr_git for-each-ref --format='%(refname)' refs/rr/heads/ | sed 's#^refs/rr/heads/##' |
+    while read -r _b; do rr_branch_matches "$_b" && printf '%s\n' "$_b"; done
+}
+rr_tip() { rr_git rev-parse -q --verify "refs/rr/heads/$1^{commit}"; }
+
+# ------------------------------------------------------------------ keys ----
+# rr_key <target> <platform> <sha>  -> content key (memoized per commit).
+rr_key() {
+    local t p s memo trees deps d dp i tr
+    t=$1 p=$2 s=$3
+    memo="$RR_STATE/keys/$s/$t@$p"
+    if [ -f "$memo" ]; then cat "$memo"; return 0; fi
+    trees=""
+    for i in $(rr_cfg target "$t" inputs .); do
+        tr=$(rr_git rev-parse -q --verify "$s:$i" 2>/dev/null) || tr=absent
+        trees="$trees $i=$tr"
+    done
+    deps=""
+    for d in $(rr_cfg target "$t" deps); do
+        dp=$p
+        case "$d" in *@host) d=${d%@host}; dp=$RR_HOST ;; esac
+        deps="$deps $d@$dp=$(rr_key "$d" "$dp" "$s")"
+    done
+    mkdir -p "$RR_STATE/keys/$s"
+    printf 'v%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "$RR_VERSION" "$t" "$p" \
+        "$(rr_cfg target "$t" run)" "$(rr_cfg target "$t" collect)" \
+        "$(rr_ci common_test)" "$(rr_cfg platform "$p" env)" "$trees" "$deps" |
+        rr_sha256 | cut -c1-24 > "$memo.tmp"
+    mv "$memo.tmp" "$memo"
+    cat "$memo"
+}
+
+# --------------------------------------------------------------- results ----
+rr_result() { [ -f "$RR_STATE/results/$1.status" ] && cut -f1 "$RR_STATE/results/$1.status"; }
+
+# rr_record <kind> <branch> <sha> <target> <platform> <status> <key> <secs> <note>
+# Appends to the ledger only when the status for that row changed (no spam).
+rr_record() {
+    local seen prev
+    # Dedupe per branch (two branches can share a tip); seen/<sha>/<t>@<p> is the
+    # latest status of that commit, used by `rr.shs status`.
+    seen="$RR_STATE/seen/$3/$4@$5.$(printf '%s' "$2" | tr '/' '_')"
+    prev=$(cat "$seen" 2>/dev/null || true)
+    [ "$prev" = "$6 $7" ] && return 0
+    mkdir -p "$RR_STATE/seen/$3"
+    printf '%s %s\n' "$6" "$7" > "$seen"
+    printf '%s %s\n' "$6" "$7" > "$RR_STATE/seen/$3/$4@$5"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(rr_now)" "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" \
+        >> "$RR_STATE/ledger.tsv"
+}
+
+# ------------------------------------------------------------- templates ----
+# Placeholders: {triple} {exe} {out} {jobs} {ws} {run} {smoke} {bin:<t>} {art:<t>}
+# {art:<t>} = stored artifact dir of dependency <t> for this commit;
+# {bin:<t>} = {art:<t>}/<t's `bin:` key, default simple{exe}>.
+rr_expand() {
+    printf '%s\n' "$1" | awk \
+        -v triple="$RR_X_TRIPLE" -v exe="$RR_X_EXE" -v out="$RR_X_OUT" -v jobs="$RR_X_JOBS" \
+        -v ws="$RR_X_WS" -v run="$RR_X_RUN" -v arts="$RR_X_ARTS" -v bins="$RR_X_BINS" -v smoke="${RR_X_SMOKE-}" '
+        function rep(s, a, b,   i, r) {
+            r = ""
+            while ((i = index(s, a)) > 0) { r = r substr(s, 1, i - 1) b; s = substr(s, i + length(a)) }
+            return r s
+        }
+        BEGIN { n = split(arts, A, " "); m = split(bins, B, " ") }
+        {
+            s = $0
+            for (i = 1; i <= n; i++) { split(A[i], kv, "="); s = rep(s, "{art:" kv[1] "}", kv[2]) }
+            for (i = 1; i <= m; i++) { split(B[i], kv, "="); s = rep(s, "{bin:" kv[1] "}", kv[2]) }
+            s = rep(s, "{triple}", triple); s = rep(s, "{exe}", exe); s = rep(s, "{out}", out)
+            s = rep(s, "{jobs}", jobs); s = rep(s, "{ws}", ws); s = rep(s, "{run}", run)
+            s = rep(s, "{smoke}", smoke)
+            print s
+        }'
+}

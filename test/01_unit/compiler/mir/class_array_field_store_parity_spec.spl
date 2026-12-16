@@ -6,14 +6,14 @@
 # `ForwardRenderer3D.render_scene`) on BOTH the interpreter and Cranelift JIT
 # lanes.
 #
-# Re-verify with a seed built from this tree:
-#   SIMPLE_BINARY=<seed> SIMPLE_LIB=$PWD/src <seed> test \
+# Re-verify with a release CLI built from this tree:
+#   SIMPLE_BINARY=<release-cli> SIMPLE_LIB=$PWD/src <release-cli> test \
 #     test/01_unit/compiler/mir/class_array_field_store_parity_spec.spl --mode=interpreter
 
 use std.spec.{describe, it, expect}
-use std.io_runtime.{write_file, file_exists, env_get, env_set_process}
+use std.io_runtime.{file_exists, env_get, getpid, file_delete}
 use std.nogc_sync_mut.env.platform.{get_temp_dir}
-use app.io.process_ops.{process_run_timeout}
+use test.helpers.backend_mode_probe.{run_backend_probe}
 use std.common.engine.math3d.{Vec3}
 use std.common.engine.color.{EngineColor}
 use std.common.engine.units.{Angle}
@@ -64,12 +64,10 @@ fn binary() -> text:
     if file_exists("bin/simple.exe"): "bin/simple.exe" else: "bin/simple"
 
 fn run_src(tag: text, src: text, mode: text) -> (text, i64):
-    val file = get_temp_dir().replace("\\", "/") + "/class_arr_store_" + tag + ".spl"
-    val _w = write_file(file, src)
-    val _e = env_set_process("SIMPLE_EXECUTION_MODE", mode)
-    val (out, err, rc) = process_run_timeout(binary(), [file], 300000)
-    val _r = env_set_process("SIMPLE_EXECUTION_MODE", "")
-    (out + err, rc)
+    val file = get_temp_dir().replace("\\", "/") + "/class_arr_store_{getpid()}_" + tag + "_" + mode + ".spl"
+    val (out, _, rc) = run_backend_probe(binary(), file, src, mode)
+    val _ = file_delete(file)
+    (out.trim(), rc)
 
 val PROBE =
     "class Vec3P:\n" +
@@ -112,8 +110,7 @@ val PROBE =
     "    val x1 = read_x(s, idx)\n" +
     "    move_via_fn(s, idx, 9.0)\n" +
     "    val x2 = read_x(s, idx)\n" +
-    "    print(\"x0=\" + x0.to_string() + \" x1=\" + x1.to_string() + \" x2=\" + x2.to_string())\n" +
-    "main()\n"
+    "    print(\"x0=\" + x0.to_string() + \" x1=\" + x1.to_string() + \" x2=\" + x2.to_string())\n"
 
 describe "class array field store across call boundaries":
     it "observes store.items[i] = updated across helper reads":
@@ -146,5 +143,5 @@ describe "interpreter and JIT agree on class array field stores":
         val (oj, rcj) = run_src("nodestore", PROBE, "jit")
         expect(rci).to_equal(0)
         expect(rcj).to_equal(0)
-        expect(oi.contains("x0=0.0 x1=5.0 x2=9.0")).to_equal(true)
-        expect(oj.contains("x0=0.0 x1=5.0 x2=9.0")).to_equal(true)
+        expect(oi).to_equal("x0=0.0 x1=5.0 x2=9.0")
+        expect(oj).to_equal("x0=0.0 x1=5.0 x2=9.0")

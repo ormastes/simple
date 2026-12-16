@@ -43,6 +43,12 @@ fn metadata_scopes(fields: Dict<text, SdnValue>, name: text) -> Result<[text], t
 
 pub fn encode_trace_sspec_planned_request(value: TraceSspecPlannedRequest) -> Result<text, text>:
     validate_trace_sspec_planned_request(value)?
+    val request_source = encode_trace_run_request(value.request)?
+    val request_digest = trace_sspec_request_digest(value.request)?
+    serialize_trace_sspec_metadata(value, request_source, request_digest)
+
+# Both callers have already validated the typed metadata and its embedded request.
+fn serialize_trace_sspec_metadata(value: TraceSspecPlannedRequest, request_source: text, request_digest: text) -> Result<text, text>:
     var definitions: [SdnValue] = []
     for record in value.definitions:
         var fields: Dict<text, SdnValue> = {}
@@ -52,8 +58,8 @@ pub fn encode_trace_sspec_planned_request(value: TraceSspecPlannedRequest) -> Re
         definitions.push(SdnValue.Dict(fields))
     var root: Dict<text, SdnValue> = {}
     root["schema"] = SdnValue.String("simple.trace.sspec-planned-request/v1")
-    root["request_sdn"] = SdnValue.String(encode_trace_run_request(value.request)?)
-    root["request_digest"] = SdnValue.String(trace_sspec_request_digest(value.request)?)
+    root["request_sdn"] = SdnValue.String(request_source)
+    root["request_digest"] = SdnValue.String(request_digest)
     root["inventory_digest"] = SdnValue.String(value.inventory_digest)
     root["evidence_validity"] = SdnValue.String(value.evidence_validity)
     root["definitions"] = SdnValue.Array(definitions)
@@ -62,6 +68,12 @@ pub fn encode_trace_sspec_planned_request(value: TraceSspecPlannedRequest) -> Re
     Ok(source)
 
 pub fn decode_trace_sspec_planned_request(source: text) -> Result<TraceSspecPlannedRequest, text>:
+    decode_trace_sspec_metadata(source, false)
+
+pub fn decode_canonical_trace_sspec_planned_request(source: text) -> Result<TraceSspecPlannedRequest, text>:
+    decode_trace_sspec_metadata(source, true)
+
+fn decode_trace_sspec_metadata(source: text, require_canonical: bool) -> Result<TraceSspecPlannedRequest, text>:
     trace_sdn_preflight(source)?
     val parsed = parse_with_spans_and_issues(source)?
     if parsed.2.len() > 0: return Err("SSPEC-METADATA: invalid or duplicate native SDN fields")
@@ -99,4 +111,8 @@ pub fn decode_trace_sspec_planned_request(source: text) -> Result<TraceSspecPlan
     val value = TraceSspecPlannedRequest(request: request, definitions: definitions,
         inventory_digest: metadata_text(root, "inventory_digest")?, evidence_validity: metadata_text(root, "evidence_validity")?)
     validate_trace_sspec_planned_request(value)?
+    if require_canonical:
+        val canonical = serialize_trace_sspec_metadata(value, canonical_request, expected_request_digest)?
+        if canonical != source:
+            return Err("stored trace SSpec metadata is not canonical SDN")
     Ok(value)

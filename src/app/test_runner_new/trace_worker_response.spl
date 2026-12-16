@@ -1,0 +1,56 @@
+# The generic SDN protocol checks shape. A prepared invocation additionally
+# requires the exact single-file report implied by the original plan and events.
+use app.test_runner_new.trace_worker_output.{frozen_worker_result}
+use app.test_runner.nogc_sync_mut.test_runner_output_core.{test_run_result_sdn}
+use std.common.traceability.run_plan.{TraceRunPlan, TraceCaseEventFile}
+use std.common.traceability.case_events.{decode_trace_case_events}
+use std.common.sdn.value.{SdnValue}
+
+use std.nogc_sync_mut.test_runner.test_runner_types.{TestRunResult}
+use app.test_runner_new.sdn_failure_frame.{TestSdnFrame}
+use app.test_runner_new.sdn_worker_protocol.{TestRunnerSdnMessage, validate_test_runner_sdn_message}
+
+fn reconciled_trace_result(plan: TraceRunPlan, spec: SdnValue) -> Result<TestRunResult, text>:
+    if not plan.binary_id.starts_with("worker-sha256:") or plan.cases.len() == 0:
+        return Err("trace response requires a prepared worker identity and cases")
+    for item in plan.cases:
+        if item.source_sha256 == "": return Err("trace response requires a prepared source")
+    val fields = match spec:
+        case SdnValue.Dict(entries): entries
+        case _: return Err("trace response requires a spec result")
+    val files = match fields["files"]:
+        case SdnValue.Array(items): items
+        case _: return Err("trace response requires a file array")
+    if files.len() != 1: return Err("trace worker must report exactly one file")
+    val file = match files[0]:
+        case SdnValue.Dict(record): record
+        case _: return Err("trace response requires a file record")
+    val path = match file["path"]:
+        case SdnValue.String(value): value
+        case _: return Err("trace response requires a file path")
+    val stream = match file["trace_case_events_sdn"]:
+        case SdnValue.String(value): value
+        case _: return Err("trace response requires case evidence")
+    val events = decode_trace_case_events(stream)?
+    frozen_worker_result(plan, TraceCaseEventFile(test_path: path, events: events))
+
+pub fn expected_trace_response(plan: TraceRunPlan, spec: SdnValue) -> Result<text, text>:
+    val result = reconciled_trace_result(plan, spec)?
+    test_run_result_sdn(result)
+
+# Only the canonical report reconstructed from the acknowledged plan and
+# observed events can supply totals and trace rows for the database parent.
+pub fn trace_parent_result(plan: TraceRunPlan, frame: TestSdnFrame) -> Result<TestRunResult, text>:
+    val message = validate_test_runner_sdn_message(frame.document)?
+    match message:
+        case TestRunnerSdnMessage.Failure(failure):
+            return Err("trace worker failed: " + failure.error)
+        case TestRunnerSdnMessage.Output(output):
+            val result = reconciled_trace_result(plan, output.spec)?
+            val expected = test_run_result_sdn(result)?
+            if frame.document != expected:
+                return Err("trace report differs from the reconciled case events")
+            val expected_exit = if result.total_failed > 0: 1 else: 0
+            if frame.exit_code != expected_exit:
+                return Err("trace verdict contradicts process exit")
+            return Ok(result)

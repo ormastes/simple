@@ -1,6 +1,6 @@
 # native_const_type_void_untyped_if_match_value_join_2026-12-03 (P1, verification_pending — compiler fix landed; temporary driver WA kept for Stage III rc.72 -> P3 build)
 
-**Status:** VERIFICATION_PENDING (P1) — Stage I MIR join-slot fix landed 2026-12-13; seed specs pass (`5/5` unit + `4/4` acceptance). Native New P3 verification (`BG3`, tracked by TODO 1227) and temporary driver WA removal (`BG4`, `TODO-F1-WA-REMOVE`) remain pending Stage III build promotion.
+**Status:** FIXED (2026-12-14) — MIR join-slot fix landed in PR `#16734`, temporary driver WA (`TODO-F1-WA-REMOVE`) removed in PR `#17115`, verified natively on `New P3b` (`cf92ec19`) and `P4a` strict `SIMPLE_BOOTSTRAP_STAGE4=1` (`1,742/1,742` modules, `0` `E-BACKEND-LLVM-CONST-TYPE`; see `doc/09_report/release/rel100_carbon_p3_p4_build_2026-12-14.md`).
 
 ## Symptom
 
@@ -170,3 +170,8 @@ Stage I compiler fix landed 2026-12-13:
   - `rc74-linux-aarch64/bin/simple` (current `phase-ladder` `linux-aarch64` producer, `Dec 2`, pre-dates `50.mir` F1 fix) failed HIR lowering on `compiler.mir.mir_data` with a worker ICE (`ice_receipt.tsv`, `hir_claimed=68`, `mir_claimed=0`).
   - `stage2-admitted/simple` (`Dec 11` `s2tip`, also pre-dates Dec 13 `50.mir` F1 fix) failed `load_sources` on `src/compiler/70.backend/backend/simple_core_runtime_archive.spl:3` (`unresolved import 'compiler.linker.archive_parser'`).
 - **Decision:** Kept `TODO-F1-WA-REMOVE` intact in `src/compiler/80.driver/driver_source_parse_selected.spl`, and kept BE1 `verification_pending` and Todo `1227` `blocked` until a rebuilt Stage 3/4 producer carrying the Dec 13 `50.mir` F1 fix lands (BG3/Todo 1235/Todo 1237).
+
+## Update 2026-12-14 (`work/rel100-if-match-wa-remove`, TODO 1237)
+- `BG3` Phase 3 (`P3a` `b427d48a19439b9af9b8289960a3c8257fa8fec4920670475e72a2306f2ae7c9` -> `P3b` `cf92ec19c9376b85675f75550cb3b7c9f70298caebfc4430ea7087ec802f4965`) built cleanly with the Dec 13 `50.mir` F1 fix (`[hir-cache]` `1,746/1,746` stores, `0` selfcheck failures).
+- `New P3b` natively compiled and executed `test/fixtures/native_untyped_if_match_value_join/main.spl` (`compile rc=0, run rc=0`, zero `E-BACKEND-LLVM-CONST-TYPE`).
+- Removed `TODO-F1-WA-REMOVE` in `src/compiler/80.driver/driver_source_parse_selected.spl` (`parse_full_frontend_unscoped_selected_v1`), restoring the untyped `val result = if ... else: match ...` join shape; verified MIR unit (`5/5`), acceptance (`4/4`), and driver retained-parse-scope specs pass, with full file-worker LLVM compilation of `driver_source_parse_selected.spl` by `New P3b` gated by Stage IV `BG4` (`TODO 1238`: `P3b -> P4a -> P4b`) before closing this bug.

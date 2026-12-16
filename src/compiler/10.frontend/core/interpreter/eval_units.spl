@@ -1,6 +1,6 @@
 # Unit values for the pure-Simple core interpreter.
 #
-# A suffixed numeric literal (`60_kmph`, `12_fbytes`) evaluates to a
+# A unit-suffixed numeric literal (`60_kmph`, `12_fbytes`) evaluates to a
 # `__unit__` struct carrying its numeric `value` and `suffix`. Methods mirror
 # the seed (interpreter_helpers/method_dispatch.rs, PR #9797):
 #   value() / to_text() / to_i64() / to_f64()   -- read the payload
@@ -10,6 +10,7 @@
 # Scales come from the exact unit-expression catalog (std.common.units).
 
 use compiler.core.ast.{expr_get}
+use std.common.math.ieee754_bits.{math_f32_widen_bits, math_f64_decode_bits, math_f64_round_to_f32_bits}
 use compiler.core.interpreter.value.*
 use compiler.core.interpreter.eval.{eval_set_error, eval_unit_scope_file}
 use std.common.units.engine.unit_expr.{parse_unit_expression}
@@ -83,6 +84,16 @@ pub fn eval_suffixed_lit(eid: i64, float_value: f64) -> i64:
         return unit_make(val_make_bool(node.i_val != 0), node.s_val)
     val scope_file = eval_unit_scope_file()
     val sfx_unit = if scope_file != "": unit_decl_find_by_suffix_in_module(scope_file, node.s_val) else: unit_decl_find_by_suffix(node.s_val)
+    # The scalar arena stores f64. Round an explicit f32 once at the
+    # literal boundary, before a binding or comparison sees the payload.
+    if sfx_unit < 0 and (node.s_val == "f32" or node.s_val == "f64"):
+        if node.s_val == "f64":
+            return val_make_float(if node.f_val != "": float_value else: node.i_val as f64)
+        if node.f_val == "":
+            # Going through f64 first can double-round integers above 2^53.
+            return val_make_float((node.i_val as f32) as f64)
+        val bits = math_f64_round_to_f32_bits(float_value)
+        return val_make_float(math_f64_decode_bits(math_f32_widen_bits(bits)))
     # The parser bounds-checks these unsigned widths and stores their exact
     # positive value in i_val. They fit the interpreter's signed integer arena.
     if sfx_unit < 0 and node.extra == -1 and node.f_val == "" and (node.s_val == "u8" or node.s_val == "u16" or node.s_val == "u32"):

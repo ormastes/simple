@@ -1,0 +1,55 @@
+# HIR companion spec for doc/08_tracking/bug/native_method_text_return_prints_handle_2026-07-16.md
+# Pins the two HIR root fixes:
+# 1. `self.<field>` inside a struct impl method retains `Str` (not nil/Any/i64).
+# 2. Static impl methods (`Widget.category`) retain their `Str` return type and
+#    callable symbol signature even when lowered under a plain-name fallback.
+
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.{HirType, HirTypeKind}
+
+fn hir_type_is_str(t: HirType) -> bool:
+    match t.kind:
+        case HirTypeKind.Str: true
+        case _: false
+
+describe "HIR method text return and self-field typing":
+    it "records Str return type on instance and static impl method functions and symbols":
+        val src = """struct Widget:
+    name: text
+
+impl Widget:
+    fn describe(self) -> text:
+        return "widget:" + self.name
+
+    static fn category() -> text:
+        return "static"
+"""
+        val parsed = parse_full_frontend(src, "hir_method_text.spl", "hir_method_text", Logger(level: 0))
+        var hl = HirLowering.with_filename("hir_method_text.spl")
+        val hir = hl.lower_module(parsed)
+        expect(hl.errors.len()).to_equal(0)
+
+        var saw_describe_str = false
+        var saw_category_str = false
+        var saw_category_sym_fn_str = false
+        for fn_ in hir.functions.values():
+            if fn_.name == "describe" or fn_.name.ends_with(".describe") or fn_.name.ends_with("::describe"):
+                if hir_type_is_str(fn_.return_type):
+                    saw_describe_str = true
+            if fn_.name == "category" or fn_.name.ends_with(".category") or fn_.name.ends_with("::category"):
+                if hir_type_is_str(fn_.return_type):
+                    saw_category_str = true
+                if val sym = hir.symbols.get_symbol_raw(fn_.symbol.id):
+                    if val stype = sym.type_:
+                        match stype.kind:
+                            case HirTypeKind.Function(_, ret, _):
+                                if hir_type_is_str(ret):
+                                    saw_category_sym_fn_str = true
+                            case _: pass
+        expect(saw_describe_str).to_equal(true)
+        expect(saw_category_str).to_equal(true)
+        expect(saw_category_sym_fn_str).to_equal(true)

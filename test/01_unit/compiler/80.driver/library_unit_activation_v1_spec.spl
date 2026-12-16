@@ -136,11 +136,17 @@ describe "std umbrella activation opt-in (semantic library units §6)":
             "src/lib/common/image/image_decode.spl",
             "src/lib/skia/feature/codec/svg_render.spl",
             "std.skia.feature.codec.svg_render")).to_equal("")
-        # The remaining host-adapters import of the container policy is refused.
-        val back = driver_library_unit_import_check_v1(
-            "src/lib/nogc_sync_mut/io/windows_primary_connection_admission_v2.spl",
+        # Admission uses the shared host policy codec and the container deployment owner.
+        val admission_path = "src/lib/nogc_sync_mut/io/windows_primary_connection_admission_v2.spl"
+        expect(driver_library_unit_import_check_v1(admission_path,
             "src/lib/nogc_async_mut/container/providers/windows/docker_policy_codec_v1.spl",
-            "std.nogc_async_mut.container.providers.windows.docker_policy_codec_v1")
+            "std.nogc_async_mut.container.providers.windows.docker_policy_codec_v1")).to_equal("")
+        expect(driver_library_unit_import_check_v1(admission_path,
+            "src/lib/nogc_sync_mut/orchestration/host_windows_deployment_v2.spl",
+            "std.nogc_sync_mut.orchestration.host_windows_deployment_v2")).to_equal("")
+        # Core has no dependency on crypto. Exercise the reverse of a valid import.
+        val back = driver_library_unit_import_check_v1("src/lib/common/text.spl",
+            "src/lib/common/crypto/hkdf.spl", "std.common.crypto.hkdf")
         expect(back.starts_with("LIBRARY_UNIT_IMPORT_UNDECLARED")).to_equal(true)
         # An app importer is owned by the simple-app directory unit; directory
         # units are not enforced as importers until the compiler/app manifests land.
@@ -228,10 +234,16 @@ describe "opt-in admission holes fail closed (Fable ruling item 7)":
         # An entry under a package-form manifest outside every unit.
         driver_library_unit_scope_prepare_v1("test/fixtures/compiler/library_unit/package_form/main.spl")
         expect(driver_library_unit_scope_state_v1()).to_equal("active")
-        val back = driver_library_unit_import_check_v1(
-            "src/lib/nogc_sync_mut/io/windows_primary_connection_admission_v2.spl",
+        val admission_path = "src/lib/nogc_sync_mut/io/windows_primary_connection_admission_v2.spl"
+        expect(driver_library_unit_import_check_v1(admission_path,
             "src/lib/nogc_async_mut/container/providers/windows/docker_policy_codec_v1.spl",
-            "std.nogc_async_mut.container.providers.windows.docker_policy_codec_v1")
+            "std.nogc_async_mut.container.providers.windows.docker_policy_codec_v1")).to_equal("")
+        expect(driver_library_unit_import_check_v1(admission_path,
+            "src/lib/nogc_sync_mut/orchestration/host_windows_deployment_v2.spl",
+            "std.nogc_sync_mut.orchestration.host_windows_deployment_v2")).to_equal("")
+        # Core has no dependency on crypto. Exercise the reverse of a valid import.
+        val back = driver_library_unit_import_check_v1("src/lib/common/text.spl",
+            "src/lib/common/crypto/hkdf.spl", "std.common.crypto.hkdf")
         expect(back.starts_with("LIBRARY_UNIT_IMPORT_UNDECLARED")).to_equal(true)
         driver_library_unit_scope_reset_v1()
         _restore_env(saved)
@@ -302,3 +314,20 @@ describe "opt-in admission holes fail closed (Fable ruling item 7)":
         driver_library_unit_scope_reset_v1()
         if saved != "": env_set(LIBRARY_UNIT_ACTIVATION_ENV_V1, saved)
         expect(err).to_equal("")
+
+describe "Library unit record and certificate ownership":
+    it "resolves host journal records and TLS file access under activation":
+        val saved = env_get(LIBRARY_UNIT_ACTIVATION_ENV_V1)
+        env_set(LIBRARY_UNIT_ACTIVATION_ENV_V1, "1")
+        driver_library_unit_scope_reset_v1()
+        expect(driver_library_unit_scope_prepare_v1("src/app/cli/main.spl")).to_equal("")
+        expect(driver_library_unit_scope_state_v1()).to_equal("active")
+        val admission = "src/lib/nogc_sync_mut/io/windows_primary_connection_admission_v2.spl"
+        for owner in ["host_execution_intent_v1", "host_execution_observation_v2", "host_helper_request_v1"]:
+            expect(driver_library_unit_import_check_v1(admission,
+                "src/lib/nogc_sync_mut/orchestration/{owner}.spl",
+                "std.nogc_sync_mut.orchestration.{owner}")).to_equal("")
+        expect(driver_library_unit_import_check_v1("src/lib/nogc_sync_mut/tls/certificate.spl",
+            "src/lib/io_runtime.spl", "std.io_runtime")).to_equal("")
+        driver_library_unit_scope_reset_v1()
+        _restore_env(saved)

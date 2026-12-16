@@ -1,0 +1,75 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# Linker: SMF v1.3 96-byte repr(C) wire-layout parity prevention
+
+Prevention spec for `smf_header_wire_layout_diverges_rust_vs_simple_2026-08-10`:
+Verifies that `SmfHeader.new_v1_3().to_bytes()` emits the exact 96-byte
+`#[repr(C)]` layout matching `src/compiler_rust/common/src/smf/header.rs`,
+preserves alignment padding at 20..24 / 81 / 93..96, locates trailers at EOF-96,
+and round-trips `section_table_offset`, `symbol_table_offset`, `entry_point`,
+`module_hash`, `source_hash`, and `app_type` without the legacy 4-byte shift.
+"""
+# @tag: unit, compiler, linker
+
+use std.spec.{describe, it, expect}
+use compiler.backend.linker.smf_header.{
+    SmfHeader, SMF_HEADER_SIZE, SMF_SEED_HEADER_SIZE, SMF_PACKED_HEADER_SIZE,
+    SMF_VERSION_MAJOR, SMF_VERSION_MINOR, smf_header_from_bytes,
+    smf_header_trailer_offset
+}
+use compiler.backend.linker.smf_enums.{Platform, Arch}
+
+describe "SMF v1.3 wire layout parity prevention":
+    it "matches Rust repr(C) size (96) and alignment offsets byte-for-byte":
+        var h = SmfHeader.new_v1_3(Platform.Linux, Arch.Aarch64)
+        h.section_count = 4
+        h.section_table_offset = 0x0102030405060708
+        h.symbol_table_offset = 0x1112131415161718
+        h.symbol_count = 9
+        h.exported_count = 6
+        h.entry_point = 0xA1A2A3A4A5A6A7A8
+        h.stub_size = 0x21222324
+        h.smf_data_offset = 0x31323334
+        h.module_hash = 0xCAFEBABEDEADBEEF
+        h.source_hash = 0x0F1E2D3C4B5A6978
+        h.app_type = 3
+
+        val bytes = h.to_bytes()
+        expect(SMF_HEADER_SIZE).to_equal(96)
+        expect(SMF_SEED_HEADER_SIZE).to_equal(96)
+        expect(SMF_PACKED_HEADER_SIZE).to_equal(128)
+        expect(bytes.len()).to_equal(96)
+        expect(bytes[4]).to_equal(SMF_VERSION_MAJOR)
+        expect(bytes[5]).to_equal(SMF_VERSION_MINOR)
+        # 4-byte repr(C) alignment padding at 20..24 before u64 section_table_offset@24
+        expect(bytes[20]).to_equal(0)
+        expect(bytes[21]).to_equal(0)
+        expect(bytes[22]).to_equal(0)
+        expect(bytes[23]).to_equal(0)
+        expect(bytes[24]).to_equal(0x08)
+        expect(bytes[32]).to_equal(0x18)
+        expect(bytes[40]).to_equal(9)
+        expect(bytes[44]).to_equal(6)
+        expect(bytes[48]).to_equal(0xA8)
+        expect(bytes[64]).to_equal(0xEF)
+        expect(bytes[72]).to_equal(0x78)
+        expect(bytes[80]).to_equal(3)
+        expect(bytes[81]).to_equal(0)
+        expect(bytes[93]).to_equal(0)
+        expect(bytes[94]).to_equal(0)
+        expect(bytes[95]).to_equal(0)
+
+    it "locates and decodes v1.3 trailer at EOF-96 with zero sections":
+        var h = SmfHeader.new_v1_3(Platform.Linux, Arch.Aarch64)
+        h.section_count = 0
+        h.entry_point = 0x123456789ABCDEF0
+        var image: [u8] = []
+        var i = 0
+        while i < 128:
+            image.push(0xCC as u8)
+            i = i + 1
+        image = image + h.to_bytes()
+        expect(smf_header_trailer_offset(image)).to_equal(128)
+        val parsed = smf_header_from_bytes(image).unwrap()
+        expect(parsed.entry_point).to_equal(h.entry_point)
+        expect(parsed.version_minor).to_equal(3)

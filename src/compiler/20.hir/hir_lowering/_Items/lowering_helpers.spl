@@ -25,7 +25,23 @@ use compiler.frontend.core.types.{primitive_integer_bit_width_from_name, custom_
 use compiler.core.types.{int_to_str}
 use std.nogc_sync_mut.io.process_ops.{eprint}
 use compiler.hir.hir_types.{HirModule}  # explicit: a glob is not an import-origin for surface projection
-use compiler.hir.hir_lowering._Items.bootstrap_hir_store.{BootstrapHirStore, bootstrap_hir_store_with_port, hir_publish_port_runtime, bootstrap_hir_store_fail}
+use compiler.hir.hir_lowering._Items.bootstrap_hir_store.{
+    bootstrap_hir_modules_add, bootstrap_hir_function_count, bootstrap_hir_stored_function_at,
+}
+export use compiler.hir.hir_lowering._Items.bootstrap_hir_store.{
+    bootstrap_hir_store, bootstrap_hir_store_install, bootstrap_hir_store_set_session,
+    bootstrap_hir_modules_reset, bootstrap_hir_modules_add, bootstrap_hir_modules_has_pending,
+    bootstrap_hir_modules_publish_pending, bootstrap_hir_modules_discard_pending, bootstrap_hir_modules_promote_last_legacy,
+    bootstrap_hir_modules_rollback_last, bootstrap_hir_entry_index, bootstrap_hir_module_count,
+    bootstrap_hir_module_names_outer_len, bootstrap_hir_module_symbols_outer_len, bootstrap_hir_module_functions_outer_len,
+    bootstrap_hir_module_constants_outer_len, bootstrap_hir_module_enums_outer_len, bootstrap_hir_module_structs_outer_len,
+    bootstrap_hir_module_classes_outer_len, bootstrap_hir_module_name_at, bootstrap_hir_module_symbol_count,
+    bootstrap_hir_module_symbol_at, bootstrap_hir_module_function_count, bootstrap_hir_module_function_at,
+    bootstrap_hir_module_constant_count, bootstrap_hir_module_constant_at, bootstrap_hir_module_enum_count,
+    bootstrap_hir_module_enum_at, bootstrap_hir_module_struct_count, bootstrap_hir_module_struct_at,
+    bootstrap_hir_module_class_count, bootstrap_hir_module_class_at, bootstrap_hir_functions_reset,
+    bootstrap_hir_functions_add, bootstrap_hir_function_count,
+}
 
 pub fn imported_symbol_local_name(imported_name: text, has_alias: bool, alias: text) -> text:
     """Select the lexical name of an explicit import, preserving its alias."""
@@ -49,32 +65,6 @@ fn _sffi_env_get(key: text) -> text?:
 fn _sffi_exit(code: i64):
     unsafe(capabilities: [ffi]):
         rt_exit(code)
-
-# The flat bootstrap HIR rows live in ONE owner (BSM P2; see
-# _Items/bootstrap_hir_store.spl for the publish protocol). Every helper below
-# is a thin forwarder so the 50.mir / 70.backend / 80.driver readers keep their
-# names and the bootstrap ABI: readers observe only fully published rows, and
-# committed_count is advanced last.
-var _bootstrap_hir_store: BootstrapHirStore = bootstrap_hir_store_with_port(hir_publish_port_runtime())
-
-pub fn bootstrap_hir_store() -> BootstrapHirStore:
-    _bootstrap_hir_store
-
-# Test seam: swap the whole store (e.g. one built with a fake session port).
-fn bootstrap_hir_store_install(store: BootstrapHirStore):
-    _bootstrap_hir_store = store
-
-pub fn bootstrap_hir_store_set_session(on: bool):
-    _bootstrap_hir_store.session_on = on
-
-fn bootstrap_hir_store_aligned(expected: i64) -> bool:
-    _bootstrap_hir_store.aligned(expected)
-
-pub fn bootstrap_hir_modules_reset():
-    _bootstrap_hir_store.reset()
-
-fn bootstrap_hir_modules_add(name: text, is_entry: bool, symbols: [HirSymbol], functions: [HirFunction], constants: [HirConst], enums: [HirEnum], structs: [HirStruct], classes: [HirClass]):
-    _bootstrap_hir_store.add(name, is_entry, symbols, functions, constants, enums, structs, classes)
 
 # HIR-cache replay of module_build.spl's bootstrap_flat_mode block: a cache
 # hit skips lowering, so the flat rows the bootstrap MIR bridge reads must be
@@ -144,115 +134,9 @@ pub fn bootstrap_hir_modules_add_from_module(module: HirModule, registry_module_
         class_i = class_i + 1
     bootstrap_hir_modules_add(registry_module_name, is_entry, flat_symbols, flat_functions, flat_constants, flat_enums, flat_structs, flat_classes)
 
-pub fn bootstrap_hir_modules_has_pending() -> bool:
-    _bootstrap_hir_store.has_pending
-
-# Session path: adopt the staged row, then append under the session allocator.
-pub fn bootstrap_hir_modules_publish_pending() -> bool:
-    _bootstrap_hir_store.publish_pending()
-
-pub fn bootstrap_hir_modules_discard_pending():
-    _bootstrap_hir_store.discard_pending()
-
-# No-session path only (pre-P1 runtime or SIMPLE_BUILD_SESSION=0).
-pub fn bootstrap_hir_modules_promote_last_legacy() -> bool:
-    _bootstrap_hir_store.promote_last_legacy()
-
-pub fn bootstrap_hir_modules_rollback_last(expected_count: i64) -> bool:
-    _bootstrap_hir_store.rollback_last(expected_count)
-
-pub fn bootstrap_hir_entry_index() -> i64:
-    val store = _bootstrap_hir_store
-    if store.entry_index < 0 or store.entry_index >= store.committed_count:
-        return -1
-    store.entry_index
-
-pub fn bootstrap_hir_module_count() -> i64:
-    _bootstrap_hir_store.committed_count
-
-fn bootstrap_hir_module_index_valid(index: i64) -> bool:
-    _bootstrap_hir_store.index_valid(index)
-
-pub fn bootstrap_hir_module_names_outer_len() -> i64: _bootstrap_hir_store.names.len()
-pub fn bootstrap_hir_module_symbols_outer_len() -> i64: _bootstrap_hir_store.module_symbols.len()
-pub fn bootstrap_hir_module_functions_outer_len() -> i64: _bootstrap_hir_store.module_functions.len()
-pub fn bootstrap_hir_module_constants_outer_len() -> i64: _bootstrap_hir_store.module_constants.len()
-pub fn bootstrap_hir_module_enums_outer_len() -> i64: _bootstrap_hir_store.module_enums.len()
-pub fn bootstrap_hir_module_structs_outer_len() -> i64: _bootstrap_hir_store.module_structs.len()
-pub fn bootstrap_hir_module_classes_outer_len() -> i64: _bootstrap_hir_store.module_classes.len()
-
-pub fn bootstrap_hir_module_name_at(index: i64) -> text:
-    if not bootstrap_hir_module_index_valid(index): return ""
-    _bootstrap_hir_store.names[index]
-
-# Scalar projections keep the hot flat-MIR bridge from copying an entire
-# nested aggregate merely to inspect one element.
-pub fn bootstrap_hir_module_symbol_count(index: i64) -> i64:
-    if not bootstrap_hir_module_index_valid(index): return 0
-    _bootstrap_hir_store.module_symbols[index].len()
-
-pub fn bootstrap_hir_module_symbol_at(module_index: i64, item_index: i64) -> HirSymbol:
-    if not bootstrap_hir_module_index_valid(module_index) or item_index < 0 or item_index >= _bootstrap_hir_store.module_symbols[module_index].len():
-        bootstrap_hir_store_fail("symbol index out of range")
-    _bootstrap_hir_store.module_symbols[module_index][item_index]
-
-pub fn bootstrap_hir_module_function_count(index: i64) -> i64:
-    if not bootstrap_hir_module_index_valid(index): return 0
-    _bootstrap_hir_store.module_functions[index].len()
-
-pub fn bootstrap_hir_module_function_at(module_index: i64, item_index: i64) -> HirFunction:
-    if not bootstrap_hir_module_index_valid(module_index) or item_index < 0 or item_index >= _bootstrap_hir_store.module_functions[module_index].len():
-        bootstrap_hir_store_fail("function index out of range")
-    _bootstrap_hir_store.module_functions[module_index][item_index]
-
-pub fn bootstrap_hir_module_constant_count(index: i64) -> i64:
-    if not bootstrap_hir_module_index_valid(index): return 0
-    _bootstrap_hir_store.module_constants[index].len()
-
-pub fn bootstrap_hir_module_constant_at(module_index: i64, item_index: i64) -> HirConst:
-    if not bootstrap_hir_module_index_valid(module_index) or item_index < 0 or item_index >= _bootstrap_hir_store.module_constants[module_index].len():
-        bootstrap_hir_store_fail("constant index out of range")
-    _bootstrap_hir_store.module_constants[module_index][item_index]
-
-pub fn bootstrap_hir_module_enum_count(index: i64) -> i64:
-    if not bootstrap_hir_module_index_valid(index): return 0
-    _bootstrap_hir_store.module_enums[index].len()
-
-pub fn bootstrap_hir_module_enum_at(module_index: i64, item_index: i64) -> HirEnum:
-    if not bootstrap_hir_module_index_valid(module_index) or item_index < 0 or item_index >= _bootstrap_hir_store.module_enums[module_index].len():
-        bootstrap_hir_store_fail("enum index out of range")
-    _bootstrap_hir_store.module_enums[module_index][item_index]
-
-pub fn bootstrap_hir_module_struct_count(index: i64) -> i64:
-    if not bootstrap_hir_module_index_valid(index): return 0
-    _bootstrap_hir_store.module_structs[index].len()
-
-pub fn bootstrap_hir_module_struct_at(module_index: i64, item_index: i64) -> HirStruct:
-    if not bootstrap_hir_module_index_valid(module_index) or item_index < 0 or item_index >= _bootstrap_hir_store.module_structs[module_index].len():
-        bootstrap_hir_store_fail("struct index out of range")
-    _bootstrap_hir_store.module_structs[module_index][item_index]
-
-pub fn bootstrap_hir_module_class_count(index: i64) -> i64:
-    if not bootstrap_hir_module_index_valid(index): return 0
-    _bootstrap_hir_store.module_classes[index].len()
-
-pub fn bootstrap_hir_module_class_at(module_index: i64, item_index: i64) -> HirClass:
-    if not bootstrap_hir_module_index_valid(module_index) or item_index < 0 or item_index >= _bootstrap_hir_store.module_classes[module_index].len():
-        bootstrap_hir_store_fail("class index out of range")
-    _bootstrap_hir_store.module_classes[module_index][item_index]
-
-fn bootstrap_hir_functions_reset():
-    _bootstrap_hir_store.functions = []
-
-fn bootstrap_hir_functions_add(fn_: HirFunction):
-    _bootstrap_hir_store.functions = _bootstrap_hir_store.functions.push(fn_)
-
-pub fn bootstrap_hir_function_count() -> i64:
-    _bootstrap_hir_store.functions.len()
-
 pub fn bootstrap_hir_function_at(index: i64) -> HirFunction:
-    if index >= 0 and index < _bootstrap_hir_store.functions.len():
-        return _bootstrap_hir_store.functions[index]
+    if index >= 0 and index < bootstrap_hir_function_count():
+        return bootstrap_hir_stored_function_at(index)
     if index >= 0 and index < flat_bootstrap_function_count() and (_sffi_env_get("SIMPLE_BOOTSTRAP") ?? "") == "1":
         val fn_: ParserFunction = flat_bootstrap_function_at(index)
         var lowering = HirLowering.new()

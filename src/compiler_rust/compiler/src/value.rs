@@ -1543,6 +1543,11 @@ pub struct CowEnv {
     /// clear.
     /// Bug: doc/08_tracking/bug/primitive_receiver_trait_impl_dispatch_2026-08-07.md
     declared_int_widths: Option<Box<DeclaredWidths>>,
+    /// Declared AST slot types (`Type`) for bindings annotated with a narrow-integer
+    /// payload (`i8`/`i16`/`i32`/`u8`/`u16`/`u32`, or `T?`/`[T]`/`fn -> T` over
+    /// one). Lazily allocated only when a frame introduces such a binding, with the
+    /// same shadow/unshadow discipline as [`declared_int_widths`].
+    declared_slot_types: Option<Box<DeclaredSlotTypes>>,
     /// Set only on the captured env of a lambda / block closure written in a
     /// test file (`closure_created_in_test`); read when the closure body runs
     /// so the private-fn call rule treats the test, not the invoking frame,
@@ -1668,6 +1673,26 @@ impl DeclaredWidths {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct DeclaredSlotTypes {
+    marks: FrameMap<Box<str>, Option<simple_parser::ast::Type>>,
+    shadows: Vec<(Box<str>, Option<simple_parser::ast::Type>)>,
+}
+
+impl DeclaredSlotTypes {
+    fn live(&self, name: &str) -> Option<&simple_parser::ast::Type> {
+        self.marks.get(name).and_then(Option::as_ref)
+    }
+
+    fn set_live(&mut self, name: &str, ty: Option<simple_parser::ast::Type>) {
+        if let Some(slot) = self.marks.get_mut(name) {
+            *slot = ty;
+        } else if ty.is_some() {
+            self.marks.insert(name.into(), ty);
+        }
+    }
+}
+
 impl CowEnv {
     /// The process-wide (per thread) EMPTY captured environment.
     ///
@@ -1726,6 +1751,7 @@ impl CowEnv {
             uninit_names: FrameSet::default(),
             field_prebinds: FrameSet::default(),
             declared_int_widths: None,
+            declared_slot_types: None,
             closure_in_test: false,
             closure_caller: None,
             block_enum_defs: None,
@@ -2032,6 +2058,49 @@ impl CowEnv {
         }
     }
 
+    pub(crate) fn set_declared_slot_type(&mut self, name: &str, ty: Option<simple_parser::ast::Type>) {
+        match ty {
+            Some(t) => {
+                let dst = self.declared_slot_types.get_or_insert_with(Default::default);
+                dst.set_live(name, Some(t));
+            }
+            None => {
+                if let Some(dst) = self.declared_slot_types.as_mut() {
+                    dst.set_live(name, None);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn declared_slot_type(&self, name: &str) -> Option<&simple_parser::ast::Type> {
+        self.declared_slot_types.as_ref()?.live(name)
+    }
+
+    fn shadow_declared_slot_type(&mut self, name: &str) {
+        let Some(dst) = self.declared_slot_types.as_mut() else {
+            return;
+        };
+        let prior = dst.marks.get_mut(name).and_then(Option::take);
+        if prior.is_some() || !dst.shadows.is_empty() {
+            dst.shadows.push((name.into(), prior));
+        }
+    }
+
+    fn unshadow_declared_slot_type(&mut self, name: &str) {
+        let Some(dst) = self.declared_slot_types.as_mut() else {
+            return;
+        };
+        if let Some(slot) = dst.marks.get_mut(name) {
+            *slot = None;
+        }
+        if let Some(pos) = dst.shadows.iter().rposition(|(n, _)| &**n == name) {
+            let (n, prior) = dst.shadows.remove(pos);
+            if let Some(ty) = prior {
+                dst.set_live(&n, Some(ty));
+            }
+        }
+    }
+
     /// Block entry for `name`: stash the enclosing scope's width (if any) so
     /// `exit_block_local` can put it back, and clear the live entry.
     pub(crate) fn shadow_declared_int_width(&mut self, name: &str) {
@@ -2086,6 +2155,7 @@ impl CowEnv {
 
     pub fn mark_local(&mut self, name: impl Into<String>) {
         let name: String = name.into();
+        self.set_declared_slot_type(&name, None);
         self.mark_local_with_width(name, None);
     }
 
@@ -2129,6 +2199,7 @@ impl CowEnv {
         // Block binder (`val` in a block, `for` var, `if val`, match arm):
         // stash the enclosing width and start this binding without one.
         self.shadow_declared_int_width(&name);
+        self.shadow_declared_slot_type(&name);
         self.block_local_bindings.enter(name);
     }
 
@@ -2137,6 +2208,7 @@ impl CowEnv {
         // Every exit pairs with one enter: the block's own width goes with
         // it and the enclosing scope's width returns, at ANY depth.
         self.unshadow_declared_int_width(name);
+        self.unshadow_declared_slot_type(name);
         if finished {
             // The name is publishable again unless the frame declares it.
             if self.overlay.contains_key(name) && !self.local_bindings.contains_key(name) {
@@ -2780,6 +2852,7 @@ impl CowEnv {
             uninit_names: FrameSet::default(),
             field_prebinds: FrameSet::default(),
             declared_int_widths: None,
+            declared_slot_types: None,
             closure_in_test: false,
             closure_caller: None,
             block_enum_defs: None,
@@ -2806,6 +2879,7 @@ impl CowEnv {
             uninit_names: FrameSet::default(),
             field_prebinds: FrameSet::default(),
             declared_int_widths: None,
+            declared_slot_types: None,
             closure_in_test: false,
             closure_caller: None,
             block_enum_defs: None,
@@ -2880,6 +2954,7 @@ impl CowEnv {
         self.global_bindings = CowEnv::shared_empty_global_bindings();
         self.dirty_names.clear();
         self.uninit_names.clear();
+        self.declared_slot_types = None;
     }
 
     /// Provide entry-like API by delegating to the overlay.
@@ -2926,6 +3001,7 @@ impl Clone for CowEnv {
             uninit_names: self.uninit_names.clone(),
             field_prebinds: self.field_prebinds.clone(),
             declared_int_widths: self.declared_int_widths.clone(),
+            declared_slot_types: self.declared_slot_types.clone(),
             closure_in_test: self.closure_in_test,
             closure_caller: self.closure_caller.clone(),
             block_enum_defs: self.block_enum_defs.clone(),

@@ -1648,6 +1648,7 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_process_rss_kib", file_io::rt_process_rss_kib);
     insert_simple!("rt_process_hwm_kib", file_io::rt_process_hwm_kib);
     insert_simple!("rt_process_last_child_peak_rss_kib", file_io::rt_process_last_child_peak_rss_kib);
+    insert_simple!("rt_process_last_child_peak_commit_kib", file_io::rt_process_last_child_peak_commit_kib);
     insert_simple!("rt_process_last_child_cpu_ms", file_io::rt_process_last_child_cpu_ms);
     insert_simple!("rt_mem_snapshot_open", file_io::rt_mem_snapshot_open);
     insert_simple!("rt_mem_snapshot_record", file_io::rt_mem_snapshot_record);
@@ -1841,6 +1842,8 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_get_cwd", file_io::rt_get_cwd);
     insert_simple!("rt_get_host_target_code", file_io::rt_get_host_target_code);
     insert_simple!("rt_getpid", file_io::rt_getpid);
+    insert_simple!("rt_getppid", file_io::rt_getppid);
+    insert_simple!("rt_parent_watchdog_start", file_io::rt_parent_watchdog_start);
     insert_simple!("spl_memtrack_enable", memtrack::memtrack_enable);
     insert_simple!("spl_memtrack_disable", memtrack::memtrack_disable);
     insert_simple!("spl_memtrack_is_enabled", memtrack::memtrack_is_enabled);

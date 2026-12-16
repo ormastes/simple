@@ -1,0 +1,99 @@
+use std.spec.*
+use app.cli.shard_mem_clamp.{shard_worker_peak_select_kib_v1, shard_worker_peak_source_v1, shard_worker_record_peak_kib_v1, shard_worker_inrun_record_kib_v1, shard_worker_record_source_v1, shard_worker_override_warning_v1, shard_commit_live_per_worker_kib_v1, shard_worker_estimate_kib_v1, shard_pool_live_estimate_kib_v1}
+
+# Bug: native_build_per_file_lane_coordinator_and_worker_rss_2026-11-24.md and
+# hir_worker_12gb_rss_and_silent_kb_override_2026-12-13.md.
+
+# Fold samples the way run_ledger_shards does: running maxima, then select.
+fn fold_peak(pid_samples: [i64], delta_samples: [i64]) -> i64:
+    var pid: i64 = 0
+    var delta: i64 = 0
+    for p in pid_samples:
+        if p > pid: pid = p
+    for d in delta_samples:
+        if d > delta: delta = d
+    shard_worker_peak_select_kib_v1(pid, delta)
+
+describe "shard worker peak source":
+    it "prices the worker's own peak where no host delta is sampled (Linux)":
+        expect(shard_worker_peak_select_kib_v1(14500000, 0)).to_equal(14500000)
+        expect(shard_worker_peak_source_v1(14500000, 0)).to_equal("per-pid")
+
+    it "keeps the host delta as a floor; a per-pid working set never lowers it (Windows)":
+        val delta = shard_commit_live_per_worker_kib_v1(60000000, 37308284, 1)
+        expect(delta).to_equal(22691716)
+        expect(shard_worker_peak_select_kib_v1(14500000, delta)).to_equal(22691716)
+        expect(shard_worker_peak_source_v1(14500000, delta)).to_equal("host-delta")
+        expect(shard_worker_peak_select_kib_v1(25000000, delta)).to_equal(25000000)
+        expect(shard_worker_peak_source_v1(25000000, delta)).to_equal("per-pid")
+
+    it "falls back to the delta when no per-pid sample was readable":
+        expect(shard_worker_peak_select_kib_v1(0, 22691716)).to_equal(22691716)
+        expect(shard_worker_peak_select_kib_v1(-1, 22691716)).to_equal(22691716)
+        expect(shard_worker_peak_source_v1(-1, 22691716)).to_equal("host-delta")
+        expect(shard_worker_peak_select_kib_v1(0, 0)).to_equal(0)
+        expect(shard_worker_peak_source_v1(0, -1)).to_equal("none")
+
+    it "never lets a small early worker lower the price or the persisted value":
+        # Delta sampled at 12 GB while heavy workers are live; a 1 GiB worker
+        # reaps first, then a 9 GB one, then a 14 GB one.
+        val before = fold_peak([], [12000000])
+        val after_small = fold_peak([1048576], [12000000])
+        val after_large = fold_peak([1048576, 9000000], [12000000])
+        val after_huge = fold_peak([1048576, 9000000, 14000000], [12000000])
+        expect(before).to_equal(12000000)
+        expect(after_small).to_equal(12000000)
+        expect(after_large).to_equal(12000000)
+        expect(after_huge).to_equal(14000000)
+        # Linux shape (no delta): small first, large second -> the large one.
+        expect(fold_peak([1048576, 9000000], [])).to_equal(9000000)
+        expect(fold_peak([9000000, 1048576], [])).to_equal(9000000)
+
+describe "Windows native worker peak commit":
+    it "records and logs the reaped PeakPagefileUsage instead of the host delta":
+        val delta = shard_commit_live_per_worker_kib_v1(60000000, 37308284, 1)
+        val observed = shard_worker_peak_select_kib_v1(14500000, delta)
+        expect(observed).to_equal(22691716)
+        expect(shard_worker_record_peak_kib_v1(observed, 14500000, 14500000)).to_equal(14500000)
+        expect(shard_worker_record_source_v1(14500000, delta, 14500000)).to_equal("per-pid-commit")
+
+    it "keeps the previous figure and label when no commit was measured":
+        expect(shard_worker_record_peak_kib_v1(22691716, 0, 14500000)).to_equal(22691716)
+        expect(shard_worker_record_source_v1(14500000, 22691716, 0)).to_equal("host-delta")
+        expect(shard_worker_record_peak_kib_v1(14500000, 0, 14500000)).to_equal(14500000)
+        expect(shard_worker_record_source_v1(14500000, 0, 0)).to_equal("per-pid")
+
+    it "persists mid-run only the measured commit on a commit host":
+        expect(shard_worker_inrun_record_kib_v1(22691716, 0, 14500000, true)).to_equal(0)
+        expect(shard_worker_inrun_record_kib_v1(22691716, 14500000, 14500000, true)).to_equal(14500000)
+        # Non-Windows hosts persist the selected peak, unchanged.
+        expect(shard_worker_inrun_record_kib_v1(22691716, 0, 0, false)).to_equal(22691716)
+        expect(shard_worker_inrun_record_kib_v1(9000000, 0, 0, false)).to_equal(9000000)
+
+    it "never records below the measured per-pid peak on a commit host":
+        expect(shard_worker_record_peak_kib_v1(22691716, 14500000, 16000000)).to_equal(16000000)
+        expect(shard_worker_inrun_record_kib_v1(22691716, 14500000, 16000000, true)).to_equal(16000000)
+
+describe "SIMPLE_*_SHARD_WORKER_KB override":
+    it "is honoured when the recorded peak is the worker's own small peak":
+        # 2.5 GB per-pid peak x 1.25 = 3,276,800 kB < 3,407,872 kB override.
+        val recorded = shard_worker_peak_select_kib_v1(2621440, 0)
+        val price = shard_worker_estimate_kib_v1(12000000, [recorded], 3407872)
+        expect(price).to_equal(3407872)
+        expect(shard_pool_live_estimate_kib_v1(12000000, recorded, recorded, 0, 3407872, 90000000)).to_equal(3407872)
+        expect(shard_worker_override_warning_v1("SIMPLE_HIR_SHARD_WORKER_KB", 3407872, price, recorded, 0, "per-pid")).to_equal("")
+
+    it "is outranked by a larger delta-sourced record, and says so loudly":
+        val recorded = shard_worker_peak_select_kib_v1(2621440, 9958906)
+        val price = shard_worker_estimate_kib_v1(12000000, [recorded], 3407872)
+        expect(price).to_equal(12448632)
+        val warning = shard_worker_override_warning_v1("SIMPLE_HIR_SHARD_WORKER_KB", 3407872, price, recorded, 0, shard_worker_peak_source_v1(2621440, 9958906))
+        expect(warning).to_contain("WARNING: SIMPLE_HIR_SHARD_WORKER_KB=3407872 ignored")
+        expect(warning).to_contain("worker priced at 12448632 kB")
+        expect(warning).to_contain("source=host-delta")
+
+    it "warns when this run's live peak outranks the override":
+        val price = shard_pool_live_estimate_kib_v1(12000000, 0, 0, 5000000, 3407872, 90000000)
+        expect(price).to_equal(5000000)
+        expect(shard_worker_override_warning_v1("SIMPLE_MIR_SHARD_WORKER_KB", 3407872, price, 0, 5000000, "per-pid")).to_contain("live peak 5000000 kB source=per-pid")
+        expect(shard_worker_override_warning_v1("SIMPLE_MIR_SHARD_WORKER_KB", 0, price, 0, 5000000, "per-pid")).to_equal("")

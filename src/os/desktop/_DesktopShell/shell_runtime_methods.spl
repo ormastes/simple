@@ -1,5 +1,7 @@
+#![allow(primitive_api)]
 # DesktopShell extension owner extracted from shell.spl.
 use os.desktop.shell.*
+use os.kernel.boot.monotonic_hardware.{boot_monotonic_now_us, boot_monotonic_deadline_us}
 
 val _WM_TRACE: bool = false
 
@@ -112,9 +114,11 @@ impl DesktopShell:
         self.compositor.running = true
         serial_println("[wm-loop] polling-active")
 
-        # ponytail: poll one envelope at a time during remote-app bootstrap;
-        # 256 x 4 KiB caps bump-heap cost at 1 MiB, then idle is allocation-free.
-        var remote_bootstrap_poll_ticks: i64 = 0
+        # ponytail: poll one envelope at a time during remote-app bootstrap using a
+        # scalar monotonic deadline (allocation-free idle path; 2 ms cadence).
+        val remote_poll_interval_us: i64 = 2000
+        var remote_next_poll_deadline_us: i64 = 0
+        var remote_zero_clock_ticks: i64 = 0
         var remote_bootstrap_polls_left: i64 = 256
         var remote_event_polls_left: i64 = 0
         var remote_event_window_id: i64 = 0
@@ -165,9 +169,18 @@ impl DesktopShell:
             val hardware_event_ready = backend_event_ready or legacy_ps2_ready
             if not hardware_event_ready and not queued_input_active:
                 if remote_bootstrap_polls_left > 0 or remote_event_polls_left > 0:
-                    remote_bootstrap_poll_ticks = remote_bootstrap_poll_ticks + 1
-                    if remote_bootstrap_poll_ticks >= 65536:
-                        remote_bootstrap_poll_ticks = 0
+                    val poll_now_us = boot_monotonic_now_us()
+                    var poll_due = false
+                    if poll_now_us > 0:
+                        if remote_next_poll_deadline_us == 0 or poll_now_us >= remote_next_poll_deadline_us:
+                            poll_due = true
+                            remote_next_poll_deadline_us = boot_monotonic_deadline_us(poll_now_us, remote_poll_interval_us)
+                    else:
+                        remote_zero_clock_ticks = remote_zero_clock_ticks + 1
+                        if remote_zero_clock_ticks >= 4096:
+                            remote_zero_clock_ticks = 0
+                            poll_due = true
+                    if poll_due:
                         if remote_event_polls_left > 0:
                             remote_event_polls_left = remote_event_polls_left - 1
                         else:
@@ -222,12 +235,15 @@ impl DesktopShell:
                     remote_event_polls_left = 256
                     remote_event_window_id = input_compositor.pending_wm_pointer_window_id
                     remote_event_input_seq = pointer_sequence
-                    remote_bootstrap_poll_ticks = 0
+                    remote_next_poll_deadline_us = 0
+                    remote_zero_clock_ticks = 0
             if (input_compositor.pending_wm_key_valid and
                 input_compositor.window_owner_port(input_compositor.pending_wm_key_window_id.to_u64()) > 0):
                 remote_event_polls_left = 256
                 remote_event_window_id = input_compositor.pending_wm_key_window_id
                 remote_event_input_seq = input_compositor.input_sequence
+                remote_next_poll_deadline_us = 0
+                remote_zero_clock_ticks = 0
                 remote_bootstrap_poll_ticks = 0
             val input_active = (fullscreen_sequence > 0 or fullscreen_release_sequence > 0 or input_compositor.pending_meta_key > 0 or input_compositor.pending_shortcut != "" or input_compositor.pending_wm_pointer_valid or input_compositor.pending_wm_key_valid or input_compositor.pending_wm_text_valid)
             queued_input_active = input_active

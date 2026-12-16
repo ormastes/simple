@@ -1,7 +1,7 @@
 # MIR loses the element type of unannotated collection receivers
 
 Canonical id: `mir_unannotated_collection_element_type_lost_2026_10_20`
-Status: OPEN (tagged source workaround active)
+Status: closed (verified on rc-1.0.0-rc.74 LLVM)
 Found: phase-3 attempt 6 MIR clusters (`p3p7-20261020/mirfail/unresolved_method.txt`),
 reproduced single-module on producer8 (release_phase3 `613fc7b54bc`).
 
@@ -46,3 +46,12 @@ CLI is not available on this host; this dated record carries the fields.
 
 ## Bootstrap repro/prevention 2026-11-05
 Spec: test/01_unit/compiler/mir/unannotated_collection_pop_spec.spl (interpreter, passes). Native repro: test/fixtures/compiler/unannotated_collection_pop/main.spl; stage3: bin/simple native-build --entry <fixture> --output build/ucp && build/ucp, expect UNANNOTATED_POP_OK (failing producer: "unresolved method call: pop"). Status: verification-pending.
+
+## 2026-12-14 rc-74 LLVM native verification receipt (closed)
+- Compiler fixes in `rc-1.0.0-rc.74` (`da3618d33f`): `9bb344bb1cf` (unannotated array literal `Array(T)` inference), `3cbf2d6fa16` (`&T` borrowed nominal field metadata), `3e2e5ccedd7` (retired `@workaround` comment in `coordinator.spl`); zero `@workaround` markers in `src/`.
+- Native `rc-74` LLVM (`--backend llvm --entry-closure --threads 2 --source src/lib`):
+  - `test/fixtures/compiler/unannotated_collection_pop/main.spl`: `BUILD_EXIT=0` (`0:50.39`, max RSS `319268 kB`), `RUN_EXIT=0` (`0:00.00`, max RSS `1060 kB`), stdout `UNANNOTATED_POP_OK`.
+  - `&T`-field (`&Scope` `[Cap]`/`[text]`, `&Boxed` `[text]`) + list-alias (`var ys = xs`) probe: `BUILD_EXIT=0` (`0:54.27`, max RSS `483048 kB`), `RUN_EXIT=0` (`0:00.00`, max RSS `1076 kB`), stdout `PROBE_T1_OK`.
+- Interpreter specs (`--mode=interpreter`):
+  - `test/01_unit/compiler/mir/unannotated_collection_pop_spec.spl`: `3/3` PASS.
+  - `test/01_unit/compiler/mir/unannotated_collection_borrowed_alias_pop_spec.spl`: `4/4` PASS.

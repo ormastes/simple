@@ -1,7 +1,7 @@
 use compiler.mir.mir_instruction_support.{MirCallOrigin}
 # Intrinsic-only physical consumer. No general alias/effect proof is inferred.
 use compiler.mir.mir_data.*
-use compiler.mir.mir_instruction_support.{MirBinOp}
+use compiler.mir.mir_instruction_support.{MirBinOp, BlockId}
 use compiler.mir.mir_lowering_types.{MirLowering}
 use compiler.hir.hir_types.*
 use compiler.hir.hir_definitions.*
@@ -14,34 +14,73 @@ fn collection_literal_i64(type_: HirType) -> bool:
         case HirTypeKind.Int(bits, signed): bits == 64 and signed
         case _: false
 
-fn collection_literal_keys(entries: [(HirExpr, HirExpr)]) -> bool:
-    if entries.len() > 8: return false
-    for entry in entries:
-        match entry.0.kind:
+# Names why a literal key/element refuses substitution; "" admits. Map
+# literals have only the linear lowering, so they are capped at 8 keys.
+fn collection_literal_key_contract(keys: [HirExpr]) -> text:
+    if keys.len() > 8: return "literal-exceeds-8-keys"
+    collection_literal_key_equality_contract(keys)
+
+# Array literals above the linear limit lower to a sorted binary search.
+fn collection_array_literal_key_contract(elements: [HirExpr]) -> text:
+    if elements.len() > 64: return "literal-exceeds-64-keys"
+    collection_literal_key_equality_contract(elements)
+
+# The per-key equality contract shared by both literal consumers.
+fn collection_literal_key_equality_contract(keys: [HirExpr]) -> text:
+    for key in keys:
+        match key.kind:
             case HirExprKind.IntLit(value, suffix):
+                if suffix != None and suffix != Some("i64"):
+                    return "integer-width-not-i64"
                 # Immediate tagged integers have canonical equality. Wide
                 # integers can be separately heap boxed: pointer equality is
                 # not integer equality. Their lowering remains Original.
                 if value < -1152921504606846976 or value > 1152921504606846975:
-                    return false
-                if suffix != None and suffix != Some("i64"):
-                    return false
-            case _: return false
-    true
+                    return "wide-integer-boxed-equality"
+            case HirExprKind.FloatLit(_, _): return "float-equality-not-canonical"
+            case HirExprKind.StringLit(_, _): return "text-equality-not-modelled"
+            case HirExprKind.BoolLit(_) | HirExprKind.CharLit(_) | HirExprKind.NilLit | HirExprKind.UnitLit:
+                return "key-type-unsupported"
+            case _: return "non-literal-key-order-effect-unproved"
+    ""
+
+fn collection_literal_keys(entries: [(HirExpr, HirExpr)]) -> bool:
+    var keys: [HirExpr] = []
+    for entry in entries:
+        keys.push(entry.0)
+    collection_literal_key_contract(keys) == ""
 
 fn collection_array_literal_elements(elements: [HirExpr]) -> bool:
-    if elements.len() > 8: return false
+    collection_array_literal_key_contract(elements) == ""
+
+# Distinct integer literal values in ascending order (admitted elements only).
+fn collection_sorted_distinct_ints(elements: [HirExpr]) -> [i64]:
+    var sorted: [i64] = []
     for elem in elements:
         match elem.kind:
-            case HirExprKind.IntLit(value, suffix):
-                if value < -1152921504606846976 or value > 1152921504606846975:
-                    return false
-                if suffix != None and suffix != Some("i64"):
-                    return false
-            case _: return false
-    true
+            case HirExprKind.IntLit(value, _):
+                var next: [i64] = []
+                var placed = false
+                for current in sorted:
+                    if not placed and value <= current:
+                        if value < current: next.push(value)
+                        placed = true
+                    next.push(current)
+                if not placed: next.push(value)
+                sorted = next
+            case _: ()
+    sorted
+
+fn collection_key_contract_line(refusal: text) -> text:
+    if refusal == "": return "key_contract=admitted\n"
+    "key_contract=refused:" + refusal + "\n"
 
 impl MirLowering:
+    fn collection_key_contract(literal: text, probe: HirExpr) -> text:
+        if literal != "": return literal
+        if not self.collection_probe_is_i64(probe): return "probe-not-i64"
+        ""
+
     fn collection_expression_identity(expr: HirExpr) -> text:
         match expr.kind:
             case HirExprKind.IntLit(value, _): "i64=" + value.to_text()
@@ -130,6 +169,10 @@ impl MirLowering:
         val site = identity + "/" + ordinal.to_text()
         var report = collection_plan_explain(site, target.arch + "-" + target.os + "-" + target.abi, facts, decision)
         report = report + "target.admitted={target.collection_target_admitted}\n"
+        var keys: [HirExpr] = []
+        for entry in entries:
+            keys.push(entry.0)
+        report = report + collection_key_contract_line(self.collection_key_contract(collection_literal_key_contract(keys), probe))
         if decision.selected != CollectionPlanAlgorithm.Linear:
             report = report + "\ntyped_mir=original"
             var original_builder = self.builder
@@ -195,11 +238,22 @@ impl MirLowering:
         facts.duplicate_semantics_preserved = primitive
         facts.order_insensitive = primitive
         facts.mutation_epoch_stable = primitive
+        # Integer keys hash, but no MIR hash lowering exists to select.
+        facts.key_hashable = primitive
+        facts.key_orderable = primitive
+        # The ordered form is compare/branch MIR only; it needs no runtime.
+        facts.target_has_ordered = known_target
+        # The fresh literal is never updated between construction and lookup.
+        facts.ordered_update_bound_proven = primitive
         facts.p0_correctness_ready = proof and target.collection_opt_level > 0 and not target.collection_trace_active
         if proof:
             # Upper bound for live MIR scalar slots: handle validity guard,
             # literal constants, equality/OR chain, branches, and result.
             facts.linear_extra_memory_bytes = (4 * elements.len() + 9) * 16
+            # Covers all tree nodes, not one search path: a pivot, equality
+            # and order test per distinct element, plus guard, boxed key,
+            # hit/miss constants and result: 3n + 13 <= 4n + 9 for n >= 4.
+            facts.ordered_extra_memory_bytes = (4 * elements.len() + 9) * 16
         val decision = collection_plan_select(facts)
         var owner = "module"
         if val function = self.builder.current_function:
@@ -213,7 +267,9 @@ impl MirLowering:
         val site = identity + "/" + ordinal.to_text()
         var report = collection_plan_explain(site, target.arch + "-" + target.os + "-" + target.abi, facts, decision)
         report = report + "target.admitted={target.collection_target_admitted}\n"
-        if decision.selected != CollectionPlanAlgorithm.Linear:
+        report = report + collection_key_contract_line(self.collection_key_contract(collection_array_literal_key_contract(elements), probe))
+        val ordered = decision.selected == CollectionPlanAlgorithm.Ordered
+        if decision.selected != CollectionPlanAlgorithm.Linear and not ordered:
             report = report + "\ntyped_mir=original"
             var original_builder = self.builder
             var original_module = original_builder.module
@@ -239,16 +295,61 @@ impl MirLowering:
         val result = b.new_temp(MirType.bool())
         b.terminate_if(mir_operand_copy(constructed), linear, original)
         b.switch_to_block(linear)
-        var found = b.emit_const_bool(false)
-        for elem in elements:
-            match elem.kind:
-                case HirExprKind.IntLit(value, _):
-                    val elem_const = b.emit_const_int(value)
-                    val equal = b.emit_binop(MirBinOp.Eq, mir_operand_copy(key_local), mir_operand_copy(elem_const), MirType.bool())
-                    found = b.emit_binop(MirBinOp.BitOr, mir_operand_copy(found), mir_operand_copy(equal), MirType.bool())
-                case _: ()
-        b.emit_copy(result, found)
-        b.terminate_goto(done)
+        if ordered:
+            # Sorted binary search over the distinct literal values: each
+            # node tests equality, then signed order, so a probe makes at most
+            # 2 * ceil(log2(distinct + 1)) comparisons.
+            val sorted = collection_sorted_distinct_ints(elements)
+            val hit = b.new_block(Some("collection_ordered_hit"))
+            val miss = b.new_block(Some("collection_ordered_miss"))
+            var lows: [i64] = [0]
+            var highs: [i64] = [sorted.len() - 1]
+            var blocks: [BlockId] = [linear]
+            var next = 0
+            while next < blocks.len():
+                val low = lows[next]
+                val high = highs[next]
+                b.switch_to_block(blocks[next])
+                next = next + 1
+                val middle = (low + high) / 2
+                val pivot = b.emit_const_int(sorted[middle])
+                val equal = b.emit_binop(MirBinOp.Eq, mir_operand_copy(key_local), mir_operand_copy(pivot), MirType.bool())
+                val descend = b.new_block(Some("collection_ordered_descend"))
+                b.terminate_if(mir_operand_copy(equal), hit, descend)
+                b.switch_to_block(descend)
+                val less = b.emit_binop(MirBinOp.Lt, mir_operand_copy(key_local), mir_operand_copy(pivot), MirType.bool())
+                var left = miss
+                if low <= middle - 1:
+                    left = b.new_block(Some("collection_ordered_left"))
+                    lows.push(low)
+                    highs.push(middle - 1)
+                    blocks.push(left)
+                var right = miss
+                if middle + 1 <= high:
+                    right = b.new_block(Some("collection_ordered_right"))
+                    lows.push(middle + 1)
+                    highs.push(high)
+                    blocks.push(right)
+                b.terminate_if(mir_operand_copy(less), left, right)
+            b.switch_to_block(hit)
+            val present = b.emit_const_bool(true)
+            b.emit_copy(result, present)
+            b.terminate_goto(done)
+            b.switch_to_block(miss)
+            val absent = b.emit_const_bool(false)
+            b.emit_copy(result, absent)
+            b.terminate_goto(done)
+        else:
+            var found = b.emit_const_bool(false)
+            for elem in elements:
+                match elem.kind:
+                    case HirExprKind.IntLit(value, _):
+                        val elem_const = b.emit_const_int(value)
+                        val equal = b.emit_binop(MirBinOp.Eq, mir_operand_copy(key_local), mir_operand_copy(elem_const), MirType.bool())
+                        found = b.emit_binop(MirBinOp.BitOr, mir_operand_copy(found), mir_operand_copy(equal), MirType.bool())
+                    case _: ()
+            b.emit_copy(result, found)
+            b.terminate_goto(done)
         b.switch_to_block(original)
         val lookup = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_contains"),
             MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))), call_origin: MirCallOrigin.Runtime)
@@ -261,6 +362,8 @@ impl MirLowering:
         b.switch_to_block(done)
         report = report.replace("fallback=none-after-selection", "fallback=original-on-materialization-failure")
         report = report + "\ntyped_mir=consumed\nmaterialization_guard=receiver-handle-valid-and-len\nscratch_bound=mir-scalar-spills-16-byte-slots"
+        if ordered:
+            report = report + "\nlowering=sorted-binary-search"
         var module = b.module
         module.collection_plan_explanations = module.collection_plan_explanations.push(report)
         b.module = module

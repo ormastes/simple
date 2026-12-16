@@ -2545,6 +2545,21 @@ impl MirLowering:
         acc = self.emit_raw_strcat(acc, close_paren)
         acc
 
+    me box_runtime_value_local_is_native_enum(local: LocalId) -> bool:
+        """True when `local` carries a remembered HIR type naming a registered
+        native enum. Such a slot always holds the rt_enum_new handle (payloadless
+        variants included; see decode_declared_enum_payload_slot), even when an
+        untyped if/match join erased its MIR type to I64 and dropped the
+        runtime-value mark (`val v = if c: f()? else: param`). Int-boxing it
+        stored `handle << 3` into the container, which read back as no variant
+        (bug native_index_store_miscompile_rc71_2026-12-13)."""
+        if val enum_hir_type = self.find_local_hir_type(local.id):
+            match enum_hir_type.kind:
+                case HirTypeKind.Named(enum_owner, _):
+                    return enum_payload_nominal_kind(enum_owner, self.symbols) == 3 and self.enum_constructor_symbol_owner(enum_owner) != ""
+                case _: ()
+        false
+
     me box_runtime_value_local_is_record(local: LocalId) -> bool:
         """True when `local` is known to hold a struct/class value although
         its MIR type may be the erased I64: a struct-name provenance entry, or
@@ -3240,7 +3255,9 @@ impl MirLowering:
         # the pointer into `ptr << 3` before rt_dict_set / rt_array_push
         # (doc/08_tracking/bug/record_local_int_boxed_as_wide_int_2026-10-25.md).
         # A Struct-typed local already passes through via `case _` below.
-        if self.box_runtime_value_local_is_record(local):
+        # A registered native enum local is an rt_enum_new handle for the same
+        # reason (bug native_index_store_miscompile_rc71_2026-12-13).
+        if self.box_runtime_value_local_is_record(local) or self.box_runtime_value_local_is_native_enum(local):
             self.builder = b
             return local
         val boxed = match type_.kind:
@@ -5539,13 +5556,29 @@ impl MirLowering:
             case _: ()
         []
 
-    fn owner_is_erased_dict_class_v1(owner: text) -> bool:
-        if owner == "":
-            return false
+    fn class_owner_lookup_candidates_v1(owner: text) -> [text]:
+        """Candidate metadata keys for an owner name, resolving bare names to
+        their module-qualified class/layout key and qualified names to bare."""
         var candidates: [text] = [owner]
         val dot = owner.rfind(".")
         if dot >= 0:
             candidates.push(owner.substring(dot + 1, owner.byte_len()))
+        else:
+            val sym = self.symbols.lookup_or_invalid(owner)
+            if sym.is_valid():
+                val ident = mir_class_identity_raw(self.symbols, sym.id)
+                if ident != "" and ident != owner:
+                    candidates.push(ident)
+            if self.struct_bare_layout_owner.has(owner):
+                val bare_owner = self.struct_bare_layout_owner[owner]
+                if bare_owner != "" and bare_owner != owner:
+                    candidates.push(bare_owner)
+        candidates
+
+    fn owner_is_erased_dict_class_v1(owner: text) -> bool:
+        if owner == "":
+            return false
+        val candidates = self.class_owner_lookup_candidates_v1(owner)
         for cand in candidates:
             val field_keys = self.struct_field_hir_type.get(cand)
             if val fields = field_keys:
@@ -5619,10 +5652,7 @@ impl MirLowering:
             return false
         if self.owner_is_erased_dict_class_v1(owner):
             return false
-        var candidates: [text] = [owner]
-        val dot = owner.rfind(".")
-        if dot >= 0:
-            candidates.push(owner.substring(dot + 1, owner.byte_len()))
+        val candidates = self.class_owner_lookup_candidates_v1(owner)
         var has_type_params = false
         for cand in candidates:
             if self.struct_type_param_names.has(cand) and self.struct_type_param_names[cand].len() > 0:
@@ -5729,7 +5759,11 @@ impl MirLowering:
         a bare `T` field of a generic class (e.g. `c.v = 2.5` on `Cell<f64>`)."""
         if not self.is_class_erased_container_owner_v1(owner_name):
             return value_local
-        val base_hir = self.enum_match_expr_type(base) ?? self.find_local_hir_type(receiver.id)
+        # Sequential probes, not `??`: both operands are HirType?, and native
+        # MIR rejects an Optional fallback for a record payload.
+        var base_hir: HirType? = self.enum_match_expr_type(base)
+        if base_hir.is_none():
+            base_hir = self.find_local_hir_type(receiver.id)
         if val present_base = base_hir:
             if self.hir_type_mentions_type_param(present_base, self.symbols):
                 return value_local
@@ -6104,6 +6138,8 @@ impl MirLowering:
         val mir_ty = self.local_mir_type_of(local) ?? MirType.unit()
         if mir_ty.kind != MirTypeKind.I64:
             return local
+        if not self.is_class_erased_container_fn_v1(true, method_id):
+            return self.decode_runtime_value(local, self.lower_type(inst_return))
         self.decode_class_erased_raw_value_v1(local, inst_return)
 
     me remember_method_call_hir_return_operands_v1(local: LocalId, symbol: SymbolId, operands: [MirOperand], receiver_expr: HirExpr?) -> LocalId:
@@ -6121,7 +6157,16 @@ impl MirLowering:
         if val ret_ty = raw_ret:
             val inst_ty = self.instantiate_method_return_hir_v1(symbol, ret_ty, recv_ty)
             val coerced = self.coerce_erased_bare_method_result_v1(local, symbol, ret_ty, inst_ty)
-            self.remember_call_hir_return_with_override_v1(coerced, symbol, Some(inst_ty))
+            var suppress_raw_tp_override = false
+            match ret_ty.kind:
+                case HirTypeKind.TypeParam(_, _):
+                    if self.hir_type_mentions_type_param(inst_ty, self.symbols) and self.is_class_erased_container_fn_v1(true, symbol):
+                        suppress_raw_tp_override = true
+                case _: ()
+            if suppress_raw_tp_override:
+                self.remember_call_hir_return_with_override_v1(coerced, symbol, None, true)
+            else:
+                self.remember_call_hir_return_with_override_v1(coerced, symbol, Some(inst_ty), false)
             match ret_ty.kind:
                 case HirTypeKind.Optional(_):
                     if not self.method_owner_is_erased_dict_class_v1(symbol) and not self.hir_type_mentions_type_param(inst_ty, self.symbols):
@@ -6223,7 +6268,7 @@ impl MirLowering:
         _mir_last_call_symbol_id_v1 = symbol.id
         self.remember_call_hir_return_with_override_v1(local, symbol, None)
 
-    me remember_call_hir_return_with_override_v1(local: LocalId, symbol: SymbolId, override_return: HirType?):
+    me remember_call_hir_return_with_override_v1(local: LocalId, symbol: SymbolId, override_return: HirType?, suppress_hir_type: bool = false):
         self.remember_result_err_record_owner(local.id, symbol)
         val optional_call_symbol: HirSymbol? = self.symbols.get_symbol_raw(symbol.id)
         if optional_call_symbol != None:
@@ -6247,7 +6292,7 @@ impl MirLowering:
                         val shape = self.declared_struct_layout_key(raw_shape)
                         if shape != "":
                             self.struct_value_syms[local.id] = shape
-        val return_type = if override_return != None: override_return else: self.resolved_call_hir_return_type(symbol)
+        val return_type = if suppress_hir_type: None elif override_return != None: override_return else: self.resolved_call_hir_return_type(symbol)
         val callee_is_extern = if self.extern_fn_symbols_alt < 0: self.extern_fn_symbols.contains(symbol.id) else: site_alt_i64_bool_has_v1(self.extern_fn_symbols_alt, symbol.id)
         if callee_is_extern:
             self.extern_result_locals[local.id] = true
@@ -7056,13 +7101,7 @@ impl MirLowering:
                 # rt_typed_f64_at returns the raw double for a packed array and
                 # unboxes an ordinary one itself: no rt_array_get, no decode,
                 # and never an int->float cast of the result.
-                val f64_getter = MirOperand(kind: MirOperandKind.Const(
-                    MirConstValue.Str("rt_typed_f64_at"),
-                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.ptr(MirType.f64(), false), MirType.i64()], return_type: MirType.f64(), is_variadic: false)))
-                ), call_origin: MirCallOrigin.Runtime)
-                var b_f64_get = self.builder
-                val f64_value = b_f64_get.emit_call_value(f64_getter, [mir_operand_copy(base_local), mir_operand_copy(index_local)], MirType.f64())
-                self.builder = b_f64_get
+                val f64_value = self.emit_typed_f64_at_v1(base_local, index_local)
                 self.remember_array_index_projection_provenance(base_local, f64_value)
                 return f64_value
             val getter_name = if typed_u8_runtime_read:
@@ -10752,6 +10791,7 @@ impl MirLowering:
                 # fallback once right_local exists, below.
                 var result_struct_name = ""
                 var coalesce_record_type: HirType? = None
+                var coalesce_enum_type: HirType? = None
                 var coalesce_tuple_type: HirType? = None
                 var coalesce_record_fallback_valid = true
                 # `opt ?? other_opt`: the merge stays `T?` (see
@@ -10832,6 +10872,9 @@ impl MirLowering:
                                 if val present_nc_type_symbol = self.symbols.get_symbol_raw(nc_struct_symbol.id):
                                     val nc_type_symbol: HirSymbol = present_nc_type_symbol
                                     match nc_type_symbol.kind:
+                                        case SymbolKind.Enum:
+                                            if coalesce_missing_type:
+                                                coalesce_enum_type = Some(nc_inner_type)
                                         case SymbolKind.Struct:
                                             result_struct_name = self.declared_struct_layout_key(self.composite_layout_key(nc_type_symbol))
                                             # Preserve the declared record owner, not only its
@@ -10951,7 +10994,12 @@ impl MirLowering:
                 if val optional_merge = coalesce_optional_fallback:
                     if not right_terminated:
                         self.remember_local_hir_type(result_local.id, optional_merge, 0, 0)
-                elif coalesce_record_type == None and coalesce_array_type == None and coalesce_dict_type == None and not right_terminated:
+                elif right_terminated:
+                    # Only the unwrapped value reaches the merge. Preserve its
+                    # enum owner without consulting the terminating expression.
+                    if val enum_owner = coalesce_enum_type:
+                        self.remember_local_hir_type(result_local.id, enum_owner, 0, 0)
+                elif coalesce_record_type == None and coalesce_array_type == None and coalesce_dict_type == None:
                     # `opt ?? E.Zero` / `d[k] ?? MirType.i64()`: the merged value
                     # has the left side's declared nominal payload type. Without
                     # it a `match` on the result saw an untyped subject (bare

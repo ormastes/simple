@@ -214,3 +214,11 @@ Confirmed `interp_private_names_selfhost_check_2026-11-09` stays `open`:
 - Confirmed `src/compiler/20.hir/hir_lowering/_Items/module_import_resolution.spl` (`private_fn_import_denied`, `private_import_is_test_importer`) already enforces `test/**` white-box caller exemption, same-directory sibling exemption (excluding `_`-prefixed names), `friend` / `internal_export`, `export use` warning, and `scripts/check/private_import_baseline.txt` (`10315` rows) under `SIMPLE_STRICT_PRIVATE_IMPORTS=1`.
 - Kept `SIMPLE_STRICT_PRIVATE_IMPORTS=1` staging intact due to the ~416 unpromoted `src/` private-import sites and Stage 2/3 full-CLI build requirement.
 - Re-ran `SIMPLE_LIB=... SIMPLE_BIN=... timeout 50 .../simple test test/01_unit/compiler/10.frontend/private_fn_import_visibility_enforcement_spec.spl --mode=interpreter` -> `RC=124` (50s timeout). Status remains `open`.
+
+## 2026-12-16 Rescope (owner decision: rescope, fix and close) — `interp_private_names_selfhost_check_2026-11-09`
+
+- **Reopened:** the 2026-12-13 close cited seed interpreter-mode output, which is not a qualified binary under the plan5 closing rule, and the titled default error was never shipped (`private_fn_import_denied` still warns by default; `[E-HIR-PRIVATE-IMPORT-001]` only under `SIMPLE_STRICT_PRIVATE_IMPORTS=1`).
+- **Out of scope here:** flipping the default. Under current policy (bare `fn` is file-private, sibling access warns in compat mode) that is a census/promotion project: about 136 closure pairs (416 `src/` sites), a baseline that may only shrink, and a warning-free full-CLI Stage 2 build. `469b8fa6eb2` already broke Stage 2 once.
+- **Rescoped defect:** `register_glob_imported_symbols_depth` bound every private callable of a module in another directory in every mode, so `use m.*` let private fns through even in strict mode. The braced path rejected them.
+- **Fix:** a user-written root glob (depth 0, importer path known) in strict mode skips private, non-baselined callables that `private_fn_import_denied(..., from_glob=true)` classifies as violations. It emits no diagnostic for unused names; a use fails at the call site. The exemptions still apply: `test/**`, same directory, export list, and friend/internal_export. Default mode is byte-for-byte unchanged.
+- **Spec:** `test/01_unit/compiler/hir/private_fn_glob_import_visibility_spec.spl`.

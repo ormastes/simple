@@ -850,7 +850,8 @@ pub fn stage4_validate_process_provider_symbol_contract(nm_output: text, object_
         "rt_process_input_state_v1", "rt_process_input_write_some_v1",
         "rt_process_is_piped_alive_ref_v1", "rt_process_is_running",
         "rt_process_kill", "rt_process_last_child_cpu_ms",
-        "rt_process_last_child_peak_rss_kib", "rt_process_pin_executable",
+        "rt_process_last_child_peak_rss_kib", "rt_process_last_child_peak_commit_kib",
+        "rt_process_pin_executable",
         "rt_process_pin_executable_owned", "rt_process_pin_executable_owned_value",
         "rt_process_pinned_executable_producer_sha256_value",
         "rt_process_pinned_executable_sha256_value",
@@ -969,8 +970,7 @@ fn stage4_nm_has_address(parts: [text], type_index: i64) -> bool:
         i = i + 1
     true
 
-pub fn stage4_requested_from_nm_output(nm_output: text, macho_prefixes: bool) -> [text]:
-    """Return sorted strong runtime ABI requests not defined by sibling objects."""
+fn stage4_runtime_requests_v1(nm_output: text, macho_prefixes: bool, pure_entry: bool) -> ([text], text):
     var defined: Dict<text, bool> = {}
     var undefined: Dict<text, bool> = {}
     for line in nm_output.split("\n"):
@@ -989,11 +989,40 @@ pub fn stage4_requested_from_nm_output(nm_output: text, macho_prefixes: bool) ->
         elif type_code != "w" and type_code != "v" and stage4_nm_has_address(parts, type_index):
             defined[symbol] = true
 
+    if pure_entry:
+        # Application definitions must never subtract an ownership root or
+        # split the argv store between the application and its runtime.
+        val startup = ["rt_simple_core_linux_aarch64_ownership_start_v1",
+            "rt_simple_core_linux_aarch64_ownership_drain_v1", "__simple_runtime_init",
+            "__simple_runtime_shutdown", "spl_init_args"]
+        for symbol in stage4_expand_argv_provider_roots(startup):
+            if defined.has(symbol):
+                return ([], "Stage4 pure application defines reserved startup symbol " + symbol)
+        for symbol in startup:
+            if not undefined.has(symbol):
+                return ([], "Stage4 pure entry requires strong import " + symbol)
+
     var requested: [text] = []
     for symbol in undefined.keys():
         if not defined.has(symbol):
             requested = requested.push(symbol)
-    stage4_sorted_text(requested)
+    if pure_entry:
+        # The Linux relocatable link uses --gc-sections. Keep the same argv
+        # roots that the projection contract will require after localization.
+        return (stage4_expand_argv_provider_roots(requested), "")
+    (stage4_sorted_text(requested), "")
+
+pub fn stage4_requested_from_nm_output(nm_output: text, macho_prefixes: bool) -> [text]:
+    """Return sorted strong runtime ABI requests not defined by sibling objects."""
+    val (requested, _) = stage4_runtime_requests_v1(nm_output, macho_prefixes, false)
+    requested
+
+pub fn stage4_pure_entry_requests_v1(nm_output: text) -> Result<[text], text>:
+    """Require the Linux pure entry's ownership and argument roots from admitted archives."""
+    val (requested, reason) = stage4_runtime_requests_v1(nm_output, false, true)
+    if reason != "":
+        return Err(reason)
+    Ok(requested)
 
 fn stage4_global_definitions_from_nm_output(nm_output: text, macho_prefixes: bool, owner: text) -> Result<[text], text>:
     var seen: Dict<text, bool> = {}

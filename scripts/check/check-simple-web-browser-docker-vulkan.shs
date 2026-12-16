@@ -54,6 +54,10 @@ docker image inspect "$IMG" >/dev/null 2>&1 || \
     docker build -f tools/docker/Dockerfile.browser-vulkan -t "$IMG" tools/docker \
         >/dev/null 2>&1 || err "docker build of $IMG failed"
 
+# Discard the previous generated frame before launching the producer.
+# A successful transcript alone cannot authenticate an old image.
+: > "$EVIDENCE_PPM" || err "cannot reset evidence image"
+
 docker run --rm --memory="${BROWSER_VULKAN_MEMORY:-4g}" -v "$ROOT_DIR:/opt/simple" "$IMG" -c \
     "cd /opt/simple && SIMPLE_TIMEOUT_SECONDS=0 ./$SIMPLE_VULKAN_BIN run $EVIDENCE_SPL" \
     > "$LOG" 2>&1
@@ -83,7 +87,23 @@ CHECKS=$((CHECKS + 1))
 CHECKS=$((CHECKS + 1))
 [ -n "$NONBG" ] && [ "$NONBG" -gt 0 ] 2>/dev/null || fail "page rendered no foreground pixels"
 CHECKS=$((CHECKS + 1))
-[ -s "$EVIDENCE_PPM" ] || fail "evidence image missing: $EVIDENCE_PPM"
+[ "$(get vulkan_init)" = 1 ] || fail "Vulkan initialization missing"
+[ "$(get pixels_total)" = 76800 ] || fail "incorrect pixel count"
+[ "$(get evidence_ppm)" = "$EVIDENCE_PPM" ] || fail "wrong image path"
+# The producer emits canonical P3 with one RGB triple per pixel.
+awk -v expected="$NONBG" '
+    NR == 1 { if ($0 != "P3") exit 1; next }
+    NR == 2 { if ($0 != "320 240") exit 1; next }
+    NR == 3 { if ($0 != "255") exit 1; next }
+    {
+        if (NF != 3 || NR > 76803) exit 1
+        for (i = 1; i <= 3; i++) {
+            if ($i !~ /^[0-9]+$/ || $i > 255) exit 1
+        }
+        if ($1 != 255 || $2 != 255 || $3 != 255) foreground++
+    }
+    END { if (NR != 76803 || foreground != expected || foreground >= 76800) exit 1 }
+' "$EVIDENCE_PPM" || fail "missing or inconsistent device image: $EVIDENCE_PPM"
 CHECKS=$((CHECKS + 1))
 
 echo "PASS — $CHECKS check(s) verified: browser page rendered in docker, presented and read back on Vulkan (lavapipe), evidence $EVIDENCE_PPM"

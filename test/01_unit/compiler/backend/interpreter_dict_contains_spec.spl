@@ -1,0 +1,71 @@
+# @cover src/compiler/70.backend/backend/interpreter_run_abi.spl
+# doc/08_tracking/bug/stage2_run_lane_unbound_rt_dict_contains_2026-12-15.md
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.common.config.{Logger}
+
+fn interpret_raw(source: text) -> text:
+    val module = parse_full_frontend(source, "dict_contains_main.spl", "dict_contains_main", Logger(level: 0))
+    var lowering = HirLowering.with_filename("dict_contains_main.spl")
+    val hir = lowering.lower_module(module)
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Bool(b))):
+            if b: "bool:true" else: "bool:false"
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "other"
+        case Err(e): "err:" + e.message
+
+fn interpret_dict_contains(source: text) -> text:
+    val input = "extern fn rt_dict_contains<K>(dict: i64, key: K) -> bool\n\n" + source
+    interpret_raw(input)
+
+describe "HIR interpreter runtime rt_dict_contains":
+    it "detects present and absent text keys":
+        val source = "fn main() -> i64:\n" +
+            "    val d = {\"alpha\": 1, \"beta\": 2}\n" +
+            "    val has_a = if rt_dict_contains(d, \"alpha\"): 1 else: 0\n" +
+            "    val has_g = if rt_dict_contains(d, \"gamma\"): 1 else: 0\n" +
+            "    10 * has_a + has_g\n"
+        expect(interpret_dict_contains(source)).to_equal("int:10")
+
+    it "keeps tab-prefixed string keys distinct from integer keys":
+        val source = "fn main() -> i64:\n" +
+            "    val sdict = {\"\\ti42\": 1}\n" +
+            "    val idict = {42: \"ok\"}\n" +
+            "    val a = if rt_dict_contains(sdict, \"\\ti42\"): 1 else: 0\n" +
+            "    val b = if rt_dict_contains(sdict, 42): 1 else: 0\n" +
+            "    val c = if rt_dict_contains(idict, 42): 1 else: 0\n" +
+            "    val d = if rt_dict_contains(idict, \"\\ti42\"): 1 else: 0\n" +
+            "    val e = if rt_dict_contains(idict, \"42\"): 1 else: 0\n" +
+            "    10000 * a + 1000 * b + 100 * c + 10 * d + e\n"
+        expect(interpret_dict_contains(source)).to_equal("int:10100")
+
+    it "returns false for empty dict and after key removal":
+        val source = "fn main() -> i64:\n" +
+            "    val empty = {}\n" +
+            "    var d = {\"alpha\": 1, \"beta\": 2}\n" +
+            "    val before = if rt_dict_contains(d, \"alpha\"): 1 else: 0\n" +
+            "    val _ = d.remove(\"alpha\")\n" +
+            "    val after = if rt_dict_contains(d, \"alpha\"): 1 else: 0\n" +
+            "    val emp = if rt_dict_contains(empty, \"alpha\"): 1 else: 0\n" +
+            "    100 * emp + 10 * before + after\n"
+        expect(interpret_dict_contains(source)).to_equal("int:10")
+
+    it "returns false when the first argument is not a dict":
+        val source = "fn main() -> bool:\n" +
+            "    rt_dict_contains(42, \"alpha\")\n"
+        expect(interpret_dict_contains(source)).to_equal("bool:false")
+
+    it "rejects wrong arity calls":
+        val source = "extern fn rt_dict_contains(dict: i64) -> bool\n\n" +
+            "fn main() -> bool:\n" +
+            "    rt_dict_contains(42)\n"
+        expect(interpret_raw(source)).to_contain("rt_dict_contains takes two arguments")

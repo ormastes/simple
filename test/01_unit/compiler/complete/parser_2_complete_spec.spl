@@ -1,79 +1,41 @@
 """
-## Purpose and audience
+Parser regression coverage for expression precedence.
 
-Purpose: core language semantics hold under execution.  Audience: compiler and runtime engineers
-reading this spec to confirm the behavior still holds.
-
-## Operator workflow
-
-1. Run `bin/simple test test/01_unit/compiler/complete/parser_2_complete_spec.spl`.
-2. Every scenario must pass; a failure is a regression in the
-   behavior under test.
-
-## Compatibility and limitations
-
-Covers the interpreter and native lanes for the constructs
-asserted here; platform-specific behavior is out of scope.
+Run `bin/simple test test/01_unit/compiler/complete/parser_2_complete_spec.spl`.
 """
-
-use std.spec
-use compiler.backend.backend.backend_types.{CodegenTarget}
-use std.spec.step
 
 # doc-path: doc/01_research/local/parser_2_complete.md
 # doc-path: doc/03_plan/sys_test/parser_2_complete.md
 # doc-path: doc/04_architecture/parser_2_complete.md
 # doc-path: doc/05_design/parser_2_complete.md
 
-describe "COMPILER Complete Coverage":
-    it "compilation path 1":
-        check(true)
-    it "compilation path 2":
-        val code = "fn test(): pass"
-        check(code.contains("fn"))
-    it "type checking 1":
-        val x = 5
-        check(x > 0)
-    it "type checking 2":
-        val arr = [1, 2, 3]
-        check(arr.len() == 3)
-    it "optimization 1":
-        val result = 1 + 1
-        check(result == 2)
-    it "error path 1":
-        var error = nil
-        check(error == nil)
-    it "error path 2":
-        val opt = nil
-        check(not opt.?)
-    it "edge case 1":
-        val empty = []
-        check(empty.len() == 0)
-    it "branch 1":
-        if true: check(true)
-        else: check(false)
-    it "branch 2":
-        val x = 10
-        val result = if x > 5: "big" else: "small"
-        check(result == "big")
-    it "loop 1":
-        var count = 0
-        for i in 0..10:
-            count = count + 1
-        check(count == 10)
-    it "match 1":
-        match Some(42):
-            Some(x): check(x == 42)
-            nil: check(false)
-    it "nested 1":
-        if true:
-            if true: check(true)
-            else: check(false)
-        else: check(false)
-    it "pipeline 1":
-        val stage1 = "input"
-        val stage2 = stage1 + "_processed"
-        check(stage2 == "input_processed")
-    it "integration 1":
-        val dict = {"compile": "success"}
-        check(dict["compile"] == "success")
+use std.spec.{describe, it, expect, fail}
+use compiler.frontend.core.frontend.{core_frontend_parse_reset}
+use compiler.core.parser.{parser_get_errors}
+use compiler.core.ast.{module_get_decls, decl_get_body}
+use compiler.core.ast_stmt.{stmt_get_expr}
+use compiler.core.ast_expr.{EXPR_BINARY, EXPR_INT_LIT, expr_get_tag, expr_get_left, expr_get_right, expr_get_int}
+
+describe "parser expression precedence":
+    it "groups multiplication inside the right operand of addition":
+        val source = "fn calculate() -> i64:\n    return 2 + 3 * 4\n"
+        if core_frontend_parse_reset(source, "precedence.spl"):
+            val body = decl_get_body(module_get_decls()[0])
+            val sum = stmt_get_expr(body[0])
+            val left = expr_get_left(sum)
+            val product = expr_get_right(sum)
+            expect(expr_get_tag(sum)).to_equal(EXPR_BINARY)
+            expect(expr_get_tag(left)).to_equal(EXPR_INT_LIT)
+            expect(expr_get_int(left)).to_equal(2)
+            expect(expr_get_tag(product)).to_equal(EXPR_BINARY)
+            expect(expr_get_int(expr_get_left(product))).to_equal(3)
+            expect(expr_get_int(expr_get_right(product))).to_equal(4)
+        else:
+            fail(parser_get_errors().join("\n"))
+
+    it "reports a missing right operand in a return expression":
+        val source = "fn calculate() -> i64:\n    return 2 + )\n"
+        if core_frontend_parse_reset(source, "bad_operand.spl"):
+            fail("parser accepted addition without a right operand")
+        else:
+            expect(parser_get_errors().join("\n")).to_contain("unexpected token in expression")

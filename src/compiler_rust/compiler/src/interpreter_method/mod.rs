@@ -178,6 +178,27 @@ pub(crate) fn text_cp_len(s: &Arc<String>) -> usize {
     }
 }
 
+/// Text `to_i64` / `to_i32` / `to_i16` / `to_i8`: the ONE conversion shared by
+/// the direct string arm (`string.rs`) and the nested-call dispatcher
+/// (`interpreter_helpers/method_dispatch.rs`), so a chained receiver
+/// (`"a".trim().to_i64()`) and a bound one (`t.to_i64()`) always agree.
+/// Trimmed integer parse; on failure a single character answers its
+/// codepoint (there is no runtime `char` value — `for ch in text` yields a
+/// one-character text, so `ch.to_i32()` in a char-code hash loop must be
+/// input-dependent), anything else 0. Never nil: the call is i64-typed.
+pub(crate) fn text_to_fixed_width_int(s: &str) -> i64 {
+    match s.trim().parse::<i64>() {
+        Ok(n) => n,
+        Err(_) => {
+            let mut chars = s.chars();
+            match (chars.next(), chars.next()) {
+                (Some(only), None) => only as i64,
+                _ => 0,
+            }
+        }
+    }
+}
+
 // Thread-local storage for pinned strings used by the "ptr" method on strings.
 // Strings are kept alive here so that raw pointers returned to SFFI/codegen remain valid.
 // Call `clear_pinned_strings()` between test runs or when the interpreter resets to reclaim memory.
@@ -516,7 +537,7 @@ fn try_exec_ufcs_method(
     classes: &mut HashMap<String, Arc<ClassDef>>,
     enums: &Enums,
     impl_methods: &ImplMethods,
-) -> Result<Option<Value>, CompileError> {
+) -> Result<Option<(Value, Option<Value>)>, CompileError> {
     let Some(func) = crate::interpreter::interpreter_call::caller_bound_function(method, functions) else {
         return Ok(None);
     };
@@ -533,7 +554,18 @@ fn try_exec_ufcs_method(
         let val = evaluate_expr(&arg.value, env, functions, classes, enums, impl_methods)?;
         arg_values.push(val);
     }
-    exec_function_with_values(&func, &arg_values, env, functions, classes, enums, impl_methods).map(Some)
+    // `recv.f(args)` is `f(recv, args)`: a receiver parameter that writes back
+    // (free `me`, or `mut`) hands its final value to the caller to publish.
+    crate::interpreter::interpreter_call::exec_ufcs_function_with_values(
+        &func,
+        &arg_values,
+        env,
+        functions,
+        classes,
+        enums,
+        impl_methods,
+    )
+    .map(Some)
 }
 
 fn numeric_ordering(left: &Value, right: &Value) -> Option<Ordering> {
@@ -2200,7 +2232,9 @@ pub(crate) fn evaluate_method_call(
 
     // UFCS Fallback: Try to find a free function with the method name
     // This allows both len(x) and x.len() syntax to work
-    if let Some(result) = try_exec_ufcs_method(&recv_val, method, args, env, functions, classes, enums, impl_methods)? {
+    // This path has no receiver place to publish a written-back receiver to;
+    // the place-aware twin is `evaluate_method_call_with_self_update`.
+    if let Some((result, _)) = try_exec_ufcs_method(&recv_val, method, args, env, functions, classes, enums, impl_methods)? {
         return Ok(result);
     }
 
@@ -2527,10 +2561,13 @@ pub(crate) fn evaluate_method_call_with_self_update(
             return Ok((result, None));
         }
         // UFCS Fallback: Try to find a free function with the method name
-        if let Some(result) =
+        // A free `me` (or `mut` first parameter) writes the receiver back, like
+        // the direct call `f(recv, args)`; any other UFCS call leaves it alone.
+        // Bug: doc/08_tracking/bug/seed_ufcs_free_me_receiver_write_dropped_2026-12-15.md
+        if let Some((result, updated_recv)) =
             try_exec_ufcs_method(&recv_val, method, args, env, functions, classes, enums, impl_methods)?
         {
-            return Ok((result, None)); // UFCS calls don't mutate self
+            return Ok((result, updated_recv));
         }
         // Built-in value clone (see the non-mutating path above); here it runs
         // after the UFCS fallback, so a free `fn clone` would still win.

@@ -1,6 +1,6 @@
 # MIR "unresolved method call" on receivers with inferred/unknown type (2026-10-24)
 
-**Status:** open
+**Status:** CLOSED (verified 2026-12-15 on rc-1.0.0-rc.74 `da3618d33f`)
 
 Symptom (Phase-3 run-11, stage=mir): `MIR lowering error: unresolved method call: <m>`.
 The method is lowered to a const-0 placeholder (silent-null risk, Task #145), then the module fails.
@@ -80,3 +80,8 @@ Bootstrap run 10 failed on `unresolved method call: read_tldr` with `receiver_ha
 `80.driver/cache/reader/tldr_table_fill_v1.spl:8`. That receiver is a trait-bounded ERASED generic
 parameter (`R: SourceReader`), not an inferred local, so it is tracked and fixed separately in
 `mir_generic_trait_bound_receiver_unresolved_2026-11-06.md`. The sites in this record are unchanged.
+
+## Verification & Closure 2026-12-15 (Wave 9 Lane 2 — `rc-74` aarch64)
+- Fix commit `39a5cce2c08` is an ancestor of `da3618d33f3e1bd44482cfab9abe8398bf0c1505` (`rc-74` sha256 `ffd2e43618884402d13a46895a3d9c4369015f5a6ecba1900bdc92e72235f857`), with `0` `@workaround` markers remaining in `src/`.
+- Native `rc-74` LLVM `--entry-closure` probes PASS: `test/fixtures/repro/verify_sweep2/b00_i.spl` (`BUILD_RC=0`, `RUN_RC=0`, `PASS try` / `PASS inferredunwrap` / `PASS chainedunwrap`) and 22-case inferred-receiver batch (`BUILD_RC=0`, `RUN_RC=0`, `bug1_batch=33,false`).
+- Interpreter specs PASS: `test/01_unit/compiler/mir/inferred_receiver_method_resolution_spec.spl` (`3/3`) and `test/01_unit/compiler/50.mir/mir_inferred_receiver_method_spec.spl` (`1/1`).

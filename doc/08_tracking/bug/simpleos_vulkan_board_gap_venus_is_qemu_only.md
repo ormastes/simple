@@ -1,7 +1,7 @@
 # Vulkan on SimpleOS is QEMU-only: Venus has no physical-board path
 
 - **Filed:** 2026-08-06
-- **Status:** OPEN — blocker, parked
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/simpleos_vulkan_board_gap_venus_is_qemu_only.sdn)
 - **Area:** `src/os/drivers/virtio/virtio_gpu*.spl`, WS-E (Venus/Vulkan)
 - **Plan:** `doc/03_plan/os/simpleos/screens/ws_e_vulkan_detail.md` §7
 - **Rule invoked:** `.claude/rules/board-runnable.md` — a QEMU-only result is a

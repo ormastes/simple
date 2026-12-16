@@ -1,0 +1,54 @@
+use std.spec.{describe, it, expect}
+use std.common.crypto.sha256.{sha256_text}
+use compiler.driver.scv.compile_source_inventory_core.{CompileSourceInventoryEntryV1, CompileSourceInventoryV1,
+    compile_source_inventory_digest_v1}
+use compiler.driver.driver_build.native_full_inventory_sources.{NativeFullInventorySourcesV1}
+use compiler.driver.cache.cold_package_ownership_v1.{ColdPackageOwnershipManifestV1,
+    cold_package_ownership_capture_v1}
+
+fn ownership_entry(path: text, content: text) -> CompileSourceInventoryEntryV1:
+    val digest = sha256_text(content)
+    CompileSourceInventoryEntryV1(path, digest, digest, digest, digest, digest, content.byte_len())
+
+fn expect_child_manifest(child: text):
+    val root = "src/lib/" + child
+    val source_path = root + "/module.spl"
+    val child_path = root + "/simple.sdn"
+    val parent_path = "src/lib/simple.sdn"
+    val os_source = "src/os/boot.spl"
+    val runtime_source = "src/runtime/startup.spl"
+    val body = "module-source"
+    val parent = "project:\n  name: parent-package\n"
+    val manifest = "project:\n  name: child-package\n"
+    val policy = "project:\n  name: simple-cold-package-ownership-policy\n" +
+        "ownership_v1:\n  schema: 1\n  rules:\n" +
+        "    parent: \"src/lib|simple.parent|src/lib/simple.sdn|parent-package\"\n" +
+        "    child: \"" + root + "|simple.std|" + child_path + "|child-package\"\n" +
+        "    os: \"src/os|simple.os||\"\n" +
+        "    runtime: \"src/runtime|simple.runtime||\"\n"
+    val inventory = CompileSourceInventoryV1(1, 1, [
+        ownership_entry(parent_path, parent), ownership_entry(source_path, body),
+        ownership_entry(child_path, manifest), ownership_entry(os_source, body),
+        ownership_entry("src/package_ownership/simple.sdn", policy), ownership_entry(runtime_source, body)])
+    val digest = sha256_text(body)
+    val bytes = body.byte_len()
+    val sources = NativeFullInventorySourcesV1(
+        ["/snapshot/" + source_path, "/snapshot/" + os_source, "/snapshot/" + runtime_source],
+        [source_path, os_source, runtime_source], [digest, digest, digest], [bytes, bytes, bytes], 3, sha256_text("/snapshot"),
+        compile_source_inventory_digest_v1(inventory), sha256_text("receipt"))
+    val manifests = [ColdPackageOwnershipManifestV1(parent_path, parent),
+        ColdPackageOwnershipManifestV1(child_path, manifest)]
+    match cold_package_ownership_capture_v1(inventory, sources, policy, manifests):
+        case Err(reason): fail(reason)
+        case Ok(capture):
+            val member = capture.members_by_source[source_path]
+            expect(member.package_identity).to_equal("simple.std")
+            expect(member.manifest_source_identity).to_equal(child_path)
+            expect(member.manifest_digest).to_equal(sha256_text(manifest))
+
+describe "cold package nearest manifest selection":
+    it "selects a short nested ASCII root instead of its parent":
+        expect_child_manifest("z")
+
+    it "matches the full UTF-8 root when stripping the manifest suffix":
+        expect_child_manifest("東京")

@@ -13,6 +13,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 MANIFEST = "config/check/bootstrap_protected_scripts.sdn"
 STEM = "config/check/bootstrap_protected_scripts"
+SEAL_ANCHOR = ("seal-of " + MANIFEST + "\n").encode("ascii")
 SCRIPT = "scripts/bootstrap/bootstrap-from-scratch.sh"
 BASH = shutil.which("bash")
 
@@ -86,7 +87,7 @@ echo BASE_DISPATCH_COMPLETED
         self.git("commit", "-qm", message)
         return self.git("rev-parse", "HEAD").decode().strip()
 
-    def seal(self):
+    def seal(self, body=SEAL_ANCHOR):
         for path in (self.repo / "config/check").glob("bootstrap_protected_scripts.*.csm"):
             path.unlink()
         tool = shutil.which("xxhsum")
@@ -95,7 +96,7 @@ echo BASE_DISPATCH_COMPLETED
         result = subprocess.run([tool, "-H3"], input=raw, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
         digest = re.search(rb"(?<![0-9a-f])[0-9a-f]{16}(?![0-9a-f])", result.stdout)
         self.assertIsNotNone(digest, result.stdout)
-        self.write(STEM + ".xxh3_" + digest.group().decode() + ".csm", b"")
+        self.write(STEM + ".xxh3_" + digest.group().decode() + ".csm", body)
 
     def reseal(self):
         path = self.repo / MANIFEST
@@ -199,6 +200,18 @@ echo BASE_DISPATCH_COMPLETED
         self.seal()
         self.write(STEM + ".xxh3_0000000000000000.csm", b"")
         self.commit("multiple seals")
+        self.rejected()
+
+    def test_legacy_empty_seal_accepted_and_wrong_anchor_rejected(self):
+        self.candidate()
+        self.seal(b"")
+        self.commit("legacy empty seal")
+        code, output = self.run_gate(True)
+        self.assertEqual(code, 0, output)
+        self.assertIn("BASE_DISPATCH_COMPLETED", output)
+        seal = next((self.repo / "config/check").glob("bootstrap_protected_scripts.*.csm"))
+        seal.write_bytes(b"seal-of config/check/other.sdn\n")
+        self.commit("wrong anchor seal")
         self.rejected()
 
     def test_malformed_manifest_and_candidate_approval_field_are_rejected(self):

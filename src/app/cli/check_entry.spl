@@ -13,6 +13,7 @@ use std.cli.log_modes.{parse_log_options}
 use app.cli.check_options.{check_option_error, check_worker_args, check_worker_flags}
 use app.check.targets.{expand_check_targets}
 use app.check.worker_failure.{check_worker_failure_diagnostic, check_worker_public_exit_code}
+use app.io.source_input_diagnostic.{source_input_read_error_json}
 
 val OUTPUT_LIMIT = 12000
 val CHECK_WORKER_TIMEOUT_MS = 300000
@@ -295,7 +296,7 @@ fn check_progress_mark(enabled: bool, phase: text, started_us: i64, done: i64, t
     eprint "event=check_phase phase={phase} elapsed_ms={elapsed_ms} done={done} total={total} current={current} terminal={terminal}"
     now_us
 
-fn run_single_worker(worker_bin: text, args: [text], as_json: bool, receipts: bool, current: text) -> i64:
+fn run_single_worker(worker_bin: text, args: [text], as_json: bool, receipts: bool, current: text, target: text) -> i64:
     var worker_args = ["run", worker_entry_path()]
     for arg in args:
         worker_args.push(arg)
@@ -307,12 +308,41 @@ fn run_single_worker(worker_bin: text, args: [text], as_json: bool, receipts: bo
     if receipts:
         val terminal = if code == 0: "succeeded" else: "failed"
         val _done_mark = check_progress_mark(true, "file_done", mark_us, 1, 1, current, terminal)
-    print_bounded_stdout(stdout, as_json)
+    if as_json and code != 0:
+        val summary = check_summary_with_diagnostics(last_json_line(stdout), check_failure_records(target, stderr))
+        if summary != "":
+            print summary
+        else:
+            print_bounded_stdout(stdout, as_json)
+    else:
+        print_bounded_stdout(stdout, as_json)
     if as_json and code == 0:
         print_bounded_stderr(stderr)
     if code != 0:
         print_worker_failure(worker_bin, code, stdout, stderr)
     check_worker_public_exit_code(code)
+
+# JSON records for one failed file, in the shape `app.cli.check.run_check`
+# puts in its summary: an unreadable input is the shared E0001 record (help is
+# an array there); anything else is the worker's own check-diagnostic events.
+fn check_failure_records(file: text, stderr: text) -> [text]:
+    if file != "" and not file_exists(file):
+        return [source_input_read_error_json(file)]
+    var records: [text] = []
+    for line in stderr.split("\n"):
+        val trimmed = line.trim()
+        if trimmed.starts_with(r"{") and trimmed.contains("\"type\": \"check-diagnostic\""):
+            records.push(trimmed)
+    records
+
+# Append `"diagnostics":[...]` to a worker summary line. No records keeps the
+# summary byte-identical; a missing summary yields "".
+fn check_summary_with_diagnostics(summary: text, records: [text]) -> text:
+    if summary == "" or not summary.ends_with(r"}"):
+        return ""
+    if records.len() == 0:
+        return summary
+    summary.substring(0, summary.byte_len() - 1) + ",\"diagnostics\":[" + records.join(",") + "]" + r"}"
 
 # The worker emits diagnostic events on stderr and one summary on stdout.
 # Read only the final summary so earlier output cannot override its status.
@@ -323,6 +353,34 @@ fn check_chunk_warned(stdout: text) -> bool:
 fn check_batch_status(errors: i64, warned: bool) -> text:
     if errors > 0: "error" elif warned: "warning" else: "ok"
 
+fn check_batch_summary_json(syntax_only: bool, checked: i64, files: i64, errors: i64, files_with_errors: i64, warned: bool) -> text:
+    val status = check_batch_status(errors, warned)
+    val coverage = if syntax_only: "syntax-only" else: "semantic"
+    val semantic_complete = if syntax_only or errors > 0: "false" else: "true"
+    "{{\"command\":\"check\",\"status\":\"{status}\",\"coverage\":\"{coverage}\",\"semantic_complete\":{semantic_complete},\"checked\":{checked},\"files\":{files},\"errors\":{errors},\"files_with_errors\":{files_with_errors}}}"
+
+# Drop a worker's own per-invocation summary line (error total or pass
+# line); a multi-file run reports one aggregate instead.
+fn check_strip_worker_summary(stdout: text) -> text:
+    var kept: [text] = []
+    for line in stdout.split("\n"):
+        val trimmed = line.trim()
+        val words = trimmed.split(" ")
+        if words.len() > 1 and (words[0].to_int() ?? -1) >= 0 and trimmed.contains(" error(s) found in ") and trimmed.ends_with(" file(s)"):
+            continue
+        if trimmed.starts_with("Semantic check passed with complete syntax and semantic coverage (") or trimmed.starts_with("Syntax-only check passed ("):
+            continue
+        kept.push(line)
+    kept.join("\n")
+
+# Text form of the batch summary; counts match check_batch_summary_json.
+fn check_batch_summary_text(syntax_only: bool, checked: i64, errors: i64, files_with_errors: i64) -> text:
+    if errors > 0:
+        return "{errors} error(s) found in {files_with_errors} of {checked} file(s)"
+    if syntax_only:
+        return "Syntax-only check passed ({checked} file(s)); semantic coverage was not requested"
+    "Semantic check passed with complete syntax and semantic coverage ({checked} file(s))"
+
 fn run_worker_chunk(
     worker_bin: text,
     args: [text],
@@ -331,7 +389,7 @@ fn run_worker_chunk(
     receipts: bool,
     checked: i64,
     total: i64
-) -> (i64, bool):
+) -> (i64, bool, [text]):
     var worker_args = ["run", worker_entry_path()]
     for file in chunk:
         worker_args.push(file)
@@ -352,12 +410,18 @@ fn run_worker_chunk(
     # are terminal and always print.
     val terminal = code == 0 or chunk.len() == 1
     if terminal and not as_json:
-        print_bounded_stdout(stdout, false)
+        # The parent prints one aggregate summary for the whole run.
+        val body = check_strip_worker_summary(stdout)
+        if body.trim() != "":
+            print_bounded_stdout(body, false)
     if as_json and code == 0:
         print_bounded_stderr(stderr)
     if terminal and code != 0:
         print_worker_failure(worker_bin, code, stdout, stderr)
-    (check_worker_public_exit_code(code), as_json and code == 0 and check_chunk_warned(stdout))
+    var records: [text] = []
+    if as_json and terminal and code != 0:
+        records = check_failure_records(chunk[0], stderr)
+    (check_worker_public_exit_code(code), as_json and code == 0 and check_chunk_warned(stdout), records)
 
 fn main() -> i64:
     val args = normalize_args(get_cli_args())
@@ -381,7 +445,7 @@ fn main() -> i64:
     if worker_bin == "":
         return 1
     if files.len() == 0:
-        return run_single_worker(worker_bin, args, as_json, receipts, "worker")
+        return run_single_worker(worker_bin, args, as_json, receipts, "worker", "")
 
     val (expanded_files, empty_directories) = expand_check_targets(files)
     if expanded_files.len() == 1 and empty_directories.len() == 0:
@@ -390,6 +454,7 @@ fn main() -> i64:
             check_worker_args(args, expanded_files[0]),
             as_json,
             receipts,
+            expanded_files[0],
             expanded_files[0]
         )
 
@@ -397,6 +462,7 @@ fn main() -> i64:
     var checked = 0
     var errors = empty_directories.len()
     var files_with_errors = 0
+    var records: [text] = []
     if not as_json:
         for directory in empty_directories:
             print "ERROR: {directory}: no Simple source files found"
@@ -408,7 +474,8 @@ fn main() -> i64:
             chunk.push(expanded_files[i])
             i = i + 1
         chunk_start = i
-        val (chunk_code, chunk_warned) = run_worker_chunk(worker_bin, args, chunk, as_json, receipts, checked, expanded_files.len())
+        val (chunk_code, chunk_warned, chunk_records) = run_worker_chunk(worker_bin, args, chunk, as_json, receipts, checked, expanded_files.len())
+        records = records + chunk_records
         if chunk_code == 0:
             checked = checked + chunk.len()
             warned = warned or chunk_warned
@@ -422,7 +489,8 @@ fn main() -> i64:
             # members one at a time to recover per-file attribution and to
             # isolate a file that crashed or timed out the shared worker.
             for file in chunk:
-                val (single_code, single_warned) = run_worker_chunk(worker_bin, args, [file], as_json, receipts, checked, expanded_files.len())
+                val (single_code, single_warned, single_records) = run_worker_chunk(worker_bin, args, [file], as_json, receipts, checked, expanded_files.len())
+                records = records + single_records
                 checked = checked + 1
                 warned = warned or single_warned
                 if single_code != 0:
@@ -430,8 +498,9 @@ fn main() -> i64:
                     files_with_errors = files_with_errors + 1
 
     if as_json:
-        val status = check_batch_status(errors, warned)
-        print "{{\"command\":\"check\",\"status\":\"{status}\",\"checked\":{checked},\"files\":{expanded_files.len()},\"errors\":{errors},\"files_with_errors\":{files_with_errors}}}"
+        print check_summary_with_diagnostics(check_batch_summary_json(args.contains("--syntax-only"), checked, expanded_files.len(), errors, files_with_errors, warned), records)
+    else:
+        print check_batch_summary_text(args.contains("--syntax-only"), checked, errors, files_with_errors)
     if errors == 0:
         return 0
     1

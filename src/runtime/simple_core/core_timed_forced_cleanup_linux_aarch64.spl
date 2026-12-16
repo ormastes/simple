@@ -1,0 +1,294 @@
+# Private forced-result storage and bounded drain, Linux AArch64. The
+# sequential controller must serialize the cutoff snapshot and supply the
+# consumed worker receipt. This leaf does not observe or send signals.
+@when(os="linux"):
+@when(arch="aarch64"):
+
+@unsafe(reason: "allocate the pair and clock frame before adopting readers", capabilities: [ffi, raw_ptr])
+extern fn calloc(count: u64, size: u64) -> *mut u8
+@unsafe(reason: "free the exclusive descriptor-pair record", capabilities: [ffi, raw_ptr])
+extern fn free(storage: *mut u8)
+@unsafe(reason: "close a transferred fd for which a stream rejected ownership", capabilities: [ffi])
+extern fn close(fd: i32) -> i32
+@unsafe(reason: "keep the reader pair with its original process", capabilities: [ffi])
+extern fn getpid() -> i32
+@unsafe(reason: "load a private aligned pair frame slot", capabilities: [ffi, raw_ptr])
+extern fn spl_load_i64(ptr: i64, offset: i64) -> i64
+@unsafe(reason: "store a private aligned pair frame slot", capabilities: [ffi, raw_ptr])
+extern fn spl_store_i64(ptr: i64, offset: i64, value: i64)
+extern fn core_timed_owner_now_v1(stamp: i64) -> i64
+extern fn core_timed_capture_stream_new_v1() -> i64
+extern fn core_timed_capture_stream_attach_retained_v1(stream: i64, fd: i32) -> bool
+extern fn core_timed_capture_stream_state_v1(stream: i64) -> i64
+extern fn core_timed_capture_stream_force_v1(stream: i64, reason: i64) -> bool
+extern fn core_timed_capture_stream_cleanup_fd_v1(stream: i64) -> i64
+extern fn core_timed_capture_stream_cleanup_forget_fd_v1(stream: i64) -> bool
+extern fn core_timed_capture_stream_cleanup_drain_v1(stream: i64) -> i64
+extern fn core_timed_capture_stream_finish_v1(stream: i64, is_stderr: bool, timeout_ms: i64) -> i64
+extern fn core_timed_capture_stream_data_v1(stream: i64) -> i64
+extern fn core_timed_capture_stream_drop_v1(stream: i64)
+extern fn core_timed_result_pack_array_v1(stdout: i64, stdout_len: i64, stderr: i64, stderr_len: i64, wait_status: i64, use_exit_status: bool) -> i64
+extern fn core_timed_result_pack_tuple_v1(stdout: i64, stdout_len: i64, stderr: i64, stderr_len: i64, wait_status: i64, use_exit_status: bool) -> *mut u8
+
+val FORCED_PID = 0
+val FORCED_OUT = 8
+val FORCED_ERR = 16
+val FORCED_PHASE = 24
+val FORCED_REASON = 32
+val FORCED_TAIL_DEADLINE = 40
+val FORCED_STATUS = 48
+val FORCED_USE_STATUS = 56
+val FORCED_TIMEOUT_MS = 64
+val FORCED_OUT_LEN = 72
+val FORCED_ERR_LEN = 80
+val FORCED_CLOCK = 88
+val FORCED_BYTES = 104
+
+val FORCED_VACANT = 0
+val FORCED_ADOPTED = 1
+val FORCED_FROZEN = 2
+val FORCED_DRAINING = 3
+val FORCED_READY = 4
+val FORCED_RENDERED = 5
+val FORCED_PUBLISHED = 6
+val FORCED_REJECTED = -1
+
+val FORCED_DEADLINE = 1
+val FORCED_CLEANUP_DESCENDANTS = 3
+val FORCED_TAIL_WINDOW_MS = 100
+
+@always_inline
+fn forced_get(pair: i64, slot: i64) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]): spl_load_i64(pair, slot)
+
+@always_inline
+fn forced_set(pair: i64, slot: i64, value: i64):
+    unsafe(capabilities: [ffi, raw_ptr]): spl_store_i64(pair, slot, value)
+
+fn forced_owns(pair: i64) -> bool:
+    if pair <= 0: return false
+    unsafe(capabilities: [ffi]): (getpid() as i64) == forced_get(pair, FORCED_PID)
+
+fn forced_close(fd: i32):
+    if fd >= 0:
+        unsafe(capabilities: [ffi]):
+            close(fd)
+
+fn forced_drop_streams(pair: i64):
+    core_timed_capture_stream_drop_v1(forced_get(pair, FORCED_OUT))
+    core_timed_capture_stream_drop_v1(forced_get(pair, FORCED_ERR))
+    forced_set(pair, FORCED_OUT, 0)
+    forced_set(pair, FORCED_ERR, 0)
+
+@representation_boundary(kind: "ffi", reason: "reserve both raw streams before a future controller starts the child", reviewers: ["codex"], capabilities: ["ffi", "raw_ptr"])
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_forced_pair_reserve_v1() -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val pid = getpid()
+        if pid <= 0: return 0
+        val pair = calloc(1u64, FORCED_BYTES as u64) as i64
+        if pair <= 0: return 0
+        forced_set(pair, FORCED_PID, pid as i64)
+        val stdout = core_timed_capture_stream_new_v1()
+        if stdout <= 0:
+            free(pair as *mut u8)
+            return 0
+        forced_set(pair, FORCED_OUT, stdout)
+        val stderr = core_timed_capture_stream_new_v1()
+        if stderr <= 0:
+            forced_drop_streams(pair)
+            free(pair as *mut u8)
+            return 0
+        forced_set(pair, FORCED_ERR, stderr)
+        pair
+
+# -1 retains both descriptors with the caller. 0 accepted the transfer,
+# then rejected/closed the pair. 1 transfers both to the retained streams.
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_forced_pair_adopt_v1(pair: i64, stdout_fd: i32, stderr_fd: i32) -> i64:
+    if not forced_owns(pair) or forced_get(pair, FORCED_PHASE) != FORCED_VACANT:
+        return -1
+    forced_set(pair, FORCED_PHASE, FORCED_REJECTED)
+    if stdout_fd < 0 or stderr_fd < 0 or stdout_fd == stderr_fd:
+        forced_close(stdout_fd)
+        if stderr_fd != stdout_fd: forced_close(stderr_fd)
+        return 0
+    if not core_timed_capture_stream_attach_retained_v1(forced_get(pair, FORCED_OUT), stdout_fd):
+        forced_close(stdout_fd)
+        forced_close(stderr_fd)
+        return 0
+    if not core_timed_capture_stream_attach_retained_v1(forced_get(pair, FORCED_ERR), stderr_fd):
+        forced_close(stderr_fd)
+        forced_drop_streams(pair)
+        return 0
+    forced_set(pair, FORCED_PHASE, FORCED_ADOPTED)
+    1
+
+# Borrow only for pre-cutoff reads controlled by the ordered launch protocol.
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_forced_pair_stream_v1(pair: i64, is_stderr: bool) -> i64:
+    if not forced_owns(pair) or forced_get(pair, FORCED_PHASE) != FORCED_ADOPTED:
+        return 0
+    forced_get(pair, if is_stderr: FORCED_ERR else: FORCED_OUT)
+
+fn forced_stream_observed(stream: i64) -> bool:
+    val state = core_timed_capture_stream_state_v1(stream)
+    state >= 1 and state <= 3
+
+# The caller has serialized both stream states against worker stop.
+# Reasons match the capture leaf: 1 deadline, 2 poll/wait failure,
+# 3 inherited-descriptor inactivity grace after the leader exited.
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_forced_pair_freeze_v1(pair: i64, reason: i64) -> bool:
+    if not forced_owns(pair) or forced_get(pair, FORCED_PHASE) != FORCED_ADOPTED or
+            reason < FORCED_DEADLINE or reason > FORCED_CLEANUP_DESCENDANTS:
+        return false
+    val stdout = forced_get(pair, FORCED_OUT)
+    val stderr = forced_get(pair, FORCED_ERR)
+    if not forced_stream_observed(stdout) or not forced_stream_observed(stderr):
+        return false
+    forced_set(pair, FORCED_PHASE, FORCED_REJECTED)
+    if not core_timed_capture_stream_force_v1(stdout, reason) or
+            not core_timed_capture_stream_force_v1(stderr, reason):
+        return false
+    forced_set(pair, FORCED_REASON, reason)
+    forced_set(pair, FORCED_PHASE, FORCED_FROZEN)
+    true
+
+# Invoke only after consuming the sole worker receipt. Both readers share
+# this post-settlement window, independent of the original launch deadline.
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_forced_pair_settled_v1(pair: i64, timeout_ms: i64, wait_status: i64, wait_valid: bool) -> bool:
+    if not forced_owns(pair) or forced_get(pair, FORCED_PHASE) != FORCED_FROZEN:
+        return false
+    val reason = forced_get(pair, FORCED_REASON)
+    if reason == FORCED_DEADLINE and timeout_ms <= 0: return false
+    val now = core_timed_owner_now_v1(pair + FORCED_CLOCK)
+    if now < 0 or now > 9223372036854775807 - FORCED_TAIL_WINDOW_MS: return false
+    forced_set(pair, FORCED_TAIL_DEADLINE, now + FORCED_TAIL_WINDOW_MS)
+    forced_set(pair, FORCED_TIMEOUT_MS, if reason == FORCED_DEADLINE: timeout_ms else: 0)
+    forced_set(pair, FORCED_STATUS, wait_status)
+    forced_set(pair, FORCED_USE_STATUS, if reason == FORCED_CLEANUP_DESCENDANTS and wait_valid: 1 else: 0)
+    forced_set(pair, FORCED_PHASE, FORCED_DRAINING)
+    true
+
+# The outer controller polls these descriptors together with the shared
+# absolute deadline. No cleanup I/O is exposed until settlement.
+pub fn core_timed_forced_pair_tail_deadline_v1(pair: i64) -> i64:
+    if not forced_owns(pair) or forced_get(pair, FORCED_PHASE) != FORCED_DRAINING:
+        return -1
+    forced_get(pair, FORCED_TAIL_DEADLINE)
+
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_forced_pair_tail_fd_v1(pair: i64, is_stderr: bool) -> i64:
+    if not forced_owns(pair) or forced_get(pair, FORCED_PHASE) != FORCED_DRAINING:
+        return -1
+    core_timed_capture_stream_cleanup_fd_v1(forced_get(pair, if is_stderr: FORCED_ERR else: FORCED_OUT))
+
+fn forced_tail_state(pair: i64, stdout: i64, stderr: i64) -> i64:
+    if core_timed_capture_stream_cleanup_fd_v1(stdout) < 0 and core_timed_capture_stream_cleanup_fd_v1(stderr) < 0:
+        forced_set(pair, FORCED_PHASE, FORCED_READY)
+        return 1
+    val now = core_timed_owner_now_v1(pair + FORCED_CLOCK)
+    if now < 0: return -1
+    if now >= forced_get(pair, FORCED_TAIL_DEADLINE):
+        forced_set(pair, FORCED_PHASE, FORCED_READY)
+        return 1
+    0
+
+# One fair nonblocking turn. 0 means poll/retry, 1 means ready to render,
+# and -1 means invalid state or unavailable clock. A turn that crosses the
+# deadline cannot start a second drain.
+pub fn core_timed_forced_pair_tail_step_v1(pair: i64) -> i64:
+    core_timed_forced_pair_tail_polled_v1(pair, 17, 17)
+
+fn forced_tail_reader(stream: i64, events: i64) -> bool:
+    if events == 0 or core_timed_capture_stream_cleanup_fd_v1(stream) < 0:
+        return true
+    if (events & 32) != 0: # POLLNVAL
+        return core_timed_capture_stream_cleanup_forget_fd_v1(stream)
+    core_timed_capture_stream_cleanup_drain_v1(stream) >= 0
+
+pub fn core_timed_forced_pair_tail_polled_v1(pair: i64, out_events: i64, err_events: i64) -> i64:
+    if not forced_owns(pair): return -1
+    val phase = forced_get(pair, FORCED_PHASE)
+    if phase == FORCED_READY: return 1
+    if phase != FORCED_DRAINING: return -1
+    val stdout = forced_get(pair, FORCED_OUT)
+    val stderr = forced_get(pair, FORCED_ERR)
+    val before = forced_tail_state(pair, stdout, stderr)
+    if before != 0: return before
+    if not forced_tail_reader(stdout, out_events): return -1
+    val between = forced_tail_state(pair, stdout, stderr)
+    if between != 0: return between
+    if not forced_tail_reader(stderr, err_events): return -1
+    forced_tail_state(pair, stdout, stderr)
+
+# A hard failure of poll itself ends the tail. Rendering keeps previously
+# captured bytes and closes the remaining owned readers.
+pub fn core_timed_forced_pair_end_tail_v1(pair: i64) -> i64:
+    if not forced_owns(pair): return -1
+    val phase = forced_get(pair, FORCED_PHASE)
+    if phase == FORCED_READY: return 1
+    if phase != FORCED_DRAINING: return -1
+    forced_set(pair, FORCED_PHASE, FORCED_READY)
+    1
+
+fn forced_render(pair: i64) -> bool:
+    if not forced_owns(pair): return false
+    val phase = forced_get(pair, FORCED_PHASE)
+    if phase == FORCED_RENDERED: return true
+    if phase != FORCED_READY: return false
+    forced_set(pair, FORCED_PHASE, FORCED_REJECTED)
+    val out_len = core_timed_capture_stream_finish_v1(forced_get(pair, FORCED_OUT), false, 0)
+    val err_len = core_timed_capture_stream_finish_v1(forced_get(pair, FORCED_ERR), true,
+        forced_get(pair, FORCED_TIMEOUT_MS))
+    if out_len < 0 or err_len < 0: return false
+    forced_set(pair, FORCED_OUT_LEN, out_len)
+    forced_set(pair, FORCED_ERR_LEN, err_len)
+    forced_set(pair, FORCED_PHASE, FORCED_RENDERED)
+    true
+
+# Packing is deliberately after the cleanup window. A failed allocation
+# can retry immutable rendered bytes, but success consumes eligibility.
+pub fn core_timed_forced_pair_pack_array_v1(pair: i64) -> i64:
+    if not forced_render(pair): return 0
+    val stdout = core_timed_capture_stream_data_v1(forced_get(pair, FORCED_OUT))
+    val stderr = core_timed_capture_stream_data_v1(forced_get(pair, FORCED_ERR))
+    val output = core_timed_result_pack_array_v1(stdout, forced_get(pair, FORCED_OUT_LEN),
+        stderr, forced_get(pair, FORCED_ERR_LEN), forced_get(pair, FORCED_STATUS),
+        forced_get(pair, FORCED_USE_STATUS) != 0)
+    if output > 0: forced_set(pair, FORCED_PHASE, FORCED_PUBLISHED)
+    output
+
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_forced_pair_pack_tuple_v1(pair: i64) -> *mut u8:
+    if not forced_render(pair): return 0 as *mut u8
+    val stdout = core_timed_capture_stream_data_v1(forced_get(pair, FORCED_OUT))
+    val stderr = core_timed_capture_stream_data_v1(forced_get(pair, FORCED_ERR))
+    val output = core_timed_result_pack_tuple_v1(stdout, forced_get(pair, FORCED_OUT_LEN),
+        stderr, forced_get(pair, FORCED_ERR_LEN), forced_get(pair, FORCED_STATUS),
+        forced_get(pair, FORCED_USE_STATUS) != 0)
+    if (output as i64) > 0: forced_set(pair, FORCED_PHASE, FORCED_PUBLISHED)
+    output
+
+# The pair owns only the readers. It does not release a live worker or its
+# launch arguments. Its higher-level controller decides when to abandon it.
+@representation_boundary(kind: "ffi", reason: "release the private pair and still-owned readers after the caller stops using them", reviewers: ["codex"], capabilities: ["ffi", "raw_ptr"])
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_forced_pair_drop_v1(pair: i64) -> bool:
+    if not forced_owns(pair): return false
+    forced_drop_streams(pair)
+    unsafe(capabilities: [ffi, raw_ptr]):
+        free(pair as *mut u8)
+    true
+@end
+@end

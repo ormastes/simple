@@ -1,0 +1,156 @@
+# Purpose and audience: executable system specification for SimpleOS boot manifest, user ELF64 validation, staged NVMe/FAT32 mounting, atomic VFS profile persistence, and A/B rollback.
+# @req OS-01 OS-03 SYS-01
+# @tag: system, os, simpleos, vfs, loader, update
+
+use std.spec.*
+use std.spec.step
+use os.kernel.loader.user_elf_validation.{
+    BootImageManifest,
+    BootLifecycleTracker,
+    validate_boot_image_manifest,
+    validate_simple_user_elf64
+}
+use os.services.vfs.atomic_profile_store.{
+    StagedVolumeMount,
+    AtomicProfileStore,
+    MOUNT_READY,
+    MOUNT_RECOVERABLE_ERROR
+}
+use os.services.update.transactional_rollback.{TransactionalUpdateManager}
+
+fn build_synthetic_elf64(entry_addr: u64, pt_load_vaddr: u64, tls_filesz: u64, tls_memsz: u64) -> [u8]:
+    var bytes: [u8] = []
+    # 64-byte header + two 56-byte program headers = 176 bytes
+    var i = 0
+    while i < 176:
+        bytes.push(0u8)
+        i = i + 1
+    # ELF magic + ELF64 + LE
+    bytes[0] = 0x7Fu8
+    bytes[1] = 0x45u8
+    bytes[2] = 0x4Cu8
+    bytes[3] = 0x46u8
+    bytes[4] = 2u8
+    bytes[5] = 1u8
+    bytes[6] = 1u8
+    # e_type = ET_EXEC (2), e_machine = EM_X86_64 (62)
+    bytes[16] = 2u8
+    bytes[18] = 62u8
+    # e_entry (offset 24, LE u64)
+    bytes[24] = (entry_addr & 0xFFu64).to_u8()
+    bytes[25] = ((entry_addr / 256u64) & 0xFFu64).to_u8()
+    bytes[26] = ((entry_addr / 65536u64) & 0xFFu64).to_u8()
+    # e_phoff = 64 (offset 32)
+    bytes[32] = 64u8
+    # e_phentsize = 56 (offset 54), e_phnum = 2 (offset 56)
+    bytes[54] = 56u8
+    bytes[56] = 2u8
+    # PHDR 0: PT_LOAD (1) at offset 64
+    bytes[64] = 1u8
+    bytes[80] = (pt_load_vaddr & 0xFFu64).to_u8()
+    bytes[81] = ((pt_load_vaddr / 256u64) & 0xFFu64).to_u8()
+    bytes[82] = ((pt_load_vaddr / 65536u64) & 0xFFu64).to_u8()
+    bytes[96] = 100u8
+    bytes[104] = 100u8
+    # PHDR 1: PT_TLS (7) at offset 120
+    bytes[120] = 7u8
+    bytes[152] = tls_filesz.to_u8()
+    bytes[160] = tls_memsz.to_u8()
+    bytes
+
+describe "SimpleOS Boot Validation, Staged VFS Mounts & Atomic Persistence (OS-01, OS-03, SYS-01)":
+    it "OS-01: validates P3 q35+OVMF+NVMe manifest, rejects kernel-space ELF substitutes, and tracks 10 boots + 2 reaped user processes":
+        step("Validate manifest rejection of seed/direct-kernel substitutes and user ELF64 validation")
+        val good_manifest = BootImageManifest(
+            machine: "q35", firmware: "OVMF", disk_bus: "nvme",
+            compiler_generation: "P3", compiler_digest: "sha256:p3",
+            firmware_digest: "sha256:ovmf", image_digest: "sha256:nvme", font_digest: "sha256:font",
+            uses_seed_compiler: false, uses_direct_kernel: false, uses_weak_placeholder: false
+        )
+        expect(validate_boot_image_manifest(good_manifest)).to_equal("ok")
+
+        val bad_manifest = BootImageManifest(
+            machine: "q35", firmware: "OVMF", disk_bus: "nvme",
+            compiler_generation: "P3", compiler_digest: "sha256:p3",
+            firmware_digest: "sha256:ovmf", image_digest: "sha256:nvme", font_digest: "sha256:font",
+            uses_seed_compiler: false, uses_direct_kernel: true, uses_weak_placeholder: false
+        )
+        expect(validate_boot_image_manifest(bad_manifest)).to_equal("rejected:direct-kernel-substitute")
+
+        val kernel_elf = build_synthetic_elf64(0x100000u64, 0x100000u64, 16u64, 32u64)
+        expect(validate_simple_user_elf64(kernel_elf).reason).to_equal("rejected:kernel-or-multiboot-entry")
+
+        val user_elf = build_synthetic_elf64(0x401000u64, 0x400000u64, 16u64, 64u64)
+        val user_res = validate_simple_user_elf64(user_elf)
+        expect(user_res.valid).to_be(true)
+        expect(user_res.has_tls).to_be(true)
+
+        val tracker = BootLifecycleTracker.new()
+        var b: i64 = 1
+        while b <= 10:
+            expect(tracker.record_cold_boot(b * 1000000, ["vfs", "wm", "net"])).to_equal("ok")
+            b = b + 1
+        tracker.record_orderly_reboot()
+        expect(tracker.launch_user_process(101u64, "hello_a", user_res, 4)).to_equal("ok")
+        expect(tracker.launch_user_process(102u64, "hello_b", user_res, 4)).to_equal("ok")
+        expect(tracker.wait_and_reap(101u64, 0)).to_be(true)
+        expect(tracker.wait_and_reap(102u64, 0)).to_be(true)
+        expect(tracker.meets_os01_exit_criteria()).to_be(true)
+
+    it "OS-03: never publishes a half-initialized NVMe/FAT32 volume and surfaces recoverable errors":
+        step("Probe missing disk and missing font store before succeeding cleanly")
+        val mount = StagedVolumeMount.new("/boot", "FAT32")
+        expect(mount.probe_and_mount(false, true, true, true)).to_equal("recoverable:missing-disk")
+        expect(mount.is_published()).to_be(false)
+        expect(mount.state).to_equal(MOUNT_RECOVERABLE_ERROR)
+        expect(mount.fault_loops).to_equal(0)
+
+        expect(mount.probe_and_mount(true, true, false, true)).to_equal("recoverable:missing-font-store")
+        expect(mount.is_published()).to_be(false)
+
+        expect(mount.probe_and_mount(true, true, true, true)).to_equal("ok")
+        expect(mount.is_published()).to_be(true)
+        expect(mount.state).to_equal(MOUNT_READY)
+
+    it "OS-03: persists files atomically across reboots and rejects ENOSPC/EROFS without false saved confirmations":
+        step("Create, rename, interrupt write + recover on reboot, test ENOSPC/EROFS, and delete")
+        val store = AtomicProfileStore.new("/profile", "FAT32", 64)
+        expect(store.create_dir("/profile/e2e").ok).to_be(true)
+        expect(store.write_atomic("/profile/e2e/note.txt", "run-token-01").saved_confirmed).to_be(true)
+        expect(store.rename_entry("/profile/e2e/note.txt", "/profile/e2e/renamed.txt").ok).to_be(true)
+        expect(store.read_bytes("/profile/e2e/renamed.txt")).to_equal("run-token-01")
+
+        # Simulate power loss during `.tmp` write before rename
+        store.inject_crash_after_tmp(true)
+        val interrupted = store.write_atomic("/profile/e2e/renamed.txt", "corrupt-partial")
+        expect(interrupted.saved_confirmed).to_be(false)
+        expect(store.simulate_reboot_recovery()).to_equal(1)
+        expect(store.read_bytes("/profile/e2e/renamed.txt")).to_equal("run-token-01")
+
+        # Full disk and read-only refusals
+        val enospc = store.write_atomic("/profile/e2e/huge.txt", "123456789012345678901234567890123456789012345678901234567890")
+        expect(enospc.error_code).to_equal("ENOSPC")
+        expect(enospc.saved_confirmed).to_be(false)
+
+        store.set_read_only(true)
+        val erofs = store.write_atomic("/profile/e2e/ro.txt", "x")
+        expect(erofs.error_code).to_equal("EROFS")
+        expect(erofs.saved_confirmed).to_be(false)
+
+        store.set_read_only(false)
+        expect(store.delete_entry("/profile/e2e/renamed.txt").ok).to_be(true)
+        expect(store.file_exists("/profile/e2e/renamed.txt")).to_be(false)
+
+    it "SYS-01: rolls back interrupted A/B updates to previous healthy slot and generates diagnostics":
+        step("Stage an interrupted v1.1 update, verify automatic rollback to v1.0, then commit cleanly")
+        val mgr = TransactionalUpdateManager.new("1.0.0-rc1")
+        expect(mgr.stage_and_apply("1.0.0-broken", true)).to_contain("rolled_back")
+        expect(mgr.active_version()).to_equal("1.0.0-rc1")
+        expect(mgr.rollback_count).to_equal(1)
+        expect(mgr.supervise_service_restart("compositor", "watchdog")).to_contain("restarted:compositor")
+        expect(mgr.validate_config_schema("simpleos.config.v1")).to_be(true)
+        val bundle = mgr.build_diagnostic_bundle()
+        expect(bundle.active_slot).to_equal("slot_a")
+        expect(bundle.rollback_count).to_equal(1)
+        expect(mgr.stage_and_apply("1.0.0-final", false)).to_equal("committed:1.0.0-final")
+        expect(mgr.active_slot_name()).to_equal("slot_b")

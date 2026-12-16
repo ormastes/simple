@@ -121,3 +121,15 @@ Re-verified on Linux (`SIMPLE_LIB=src bin/simple test ... --mode=interpreter --n
   asserts `is_done()` right after spawn, but the interpreter runs spawn on a real OS
   thread. A threads owner has to decide whether PureStd spawn must be synchronous.
   The spec's `@tag:in-development` reason now names this residual.
+
+### 2026-12-15 Linux interpreter check
+
+The original immediate completion assertion failed in isolation. The interpreter
+calls `spawn_isolated_worker` for isolated closures and reads `is_finished()`
+from the OS thread handle even when PureStd is selected. Scheduling can delay
+completion beyond the return from spawn.
+
+The revised example polls before joining, limits the wait to 2,000 one-millisecond
+sleeps and checks that joining returns 42. All 54 examples passed in the local
+compiler-library interpreter harness. TODO 1418 tracks deployed self-hosted
+verification and the remaining suite evidence.

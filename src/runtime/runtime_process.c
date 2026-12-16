@@ -264,6 +264,13 @@ static __declspec(thread) int64_t win_last_child_peak_rss_kib = -1;
 #else
 static _Thread_local int64_t win_last_child_peak_rss_kib = -1;
 #endif
+/* Peak commit (KiB) of the same child: PeakPagefileUsage, the process's own
+ * peak private commit (not its children). -1 = not measured. */
+#if defined(_MSC_VER)
+static __declspec(thread) int64_t win_last_child_peak_commit_kib = -1;
+#else
+static _Thread_local int64_t win_last_child_peak_commit_kib = -1;
+#endif
 /* User+kernel CPU (ms) of the same child, from GetProcessTimes; -1 = not measured. */
 #if defined(_MSC_VER)
 static __declspec(thread) int64_t win_last_child_cpu_ms = -1;
@@ -455,6 +462,7 @@ static SplArray* win_process_run_capture_environment_v1(const char* cmd, uint64_
     LPPROC_THREAD_ATTRIBUTE_LIST attributes = NULL;
     int attributes_initialized = 0;
     win_last_child_peak_rss_kib = -1;
+    win_last_child_peak_commit_kib = -1;
     win_last_child_cpu_ms = -1;
     PROCESS_INFORMATION process = {0};
     struct WinCapture stdout_capture = {0};
@@ -670,6 +678,8 @@ finish:
         child_counters.cb = (DWORD)sizeof(child_counters);
         if (K32GetProcessMemoryInfo(process.hProcess, &child_counters, child_counters.cb)) {
             win_last_child_peak_rss_kib = (int64_t)(child_counters.PeakWorkingSetSize / 1024);
+            if (child_counters.PeakPagefileUsage > 0)
+                win_last_child_peak_commit_kib = (int64_t)(child_counters.PeakPagefileUsage / 1024);
         }
         if (process_done) win_last_child_cpu_ms = win_child_cpu_ms(process.hProcess);
     }
@@ -843,6 +853,10 @@ int64_t rt_process_run_timeout(const char* cmd, uint64_t cmd_len, SplArray* args
 
 int64_t rt_process_last_child_peak_rss_kib(void) {
     return win_last_child_peak_rss_kib;
+}
+
+int64_t rt_process_last_child_peak_commit_kib(void) {
+    return win_last_child_peak_commit_kib;
 }
 
 int64_t rt_process_last_child_cpu_ms(void) {
@@ -3118,6 +3132,13 @@ int64_t rt_process_last_child_peak_rss_kib(void) {
     return bytes > 0 ? bytes / 1024 : -1;
 }
 
+/* Peak commit (KiB) of the reaped child: a Windows-only measure
+ * (PeakPagefileUsage). POSIX has no per-child peak commit at reap, so this is
+ * always -1 (not measured); callers keep using the peak RSS above. */
+int64_t rt_process_last_child_peak_commit_kib(void) {
+    return -1;
+}
+
 /* User+system CPU (ms) of the same reaped child: wait4() ru_utime+ru_stime.
  * -1 = not measured (the fork capture recorded no rusage). */
 int64_t rt_process_last_child_cpu_ms(void) {
@@ -4950,11 +4971,16 @@ int64_t rt_process_wait(int64_t pid, int64_t timeout_ms) {
     bool completed = result == WAIT_OBJECT_0 && GetExitCodeProcess(process, &exit_code);
     /* Handle still open: record the child's own peak working set (R5). */
     win_last_child_peak_rss_kib = -1;
+    win_last_child_peak_commit_kib = -1;
     win_last_child_cpu_ms = completed ? win_child_cpu_ms(process) : -1;
     PROCESS_MEMORY_COUNTERS child_counters = {0};
     child_counters.cb = (DWORD)sizeof(child_counters);
     if (completed &&K32GetProcessMemoryInfo(process, &child_counters, child_counters.cb)) {
         win_last_child_peak_rss_kib = (int64_t)(child_counters.PeakWorkingSetSize / 1024);
+        /* PeakPagefileUsage = this process's peak private commit; the
+         * shard pool prices Windows workers from it (commit admission). */
+        if (child_counters.PeakPagefileUsage > 0)
+            win_last_child_peak_commit_kib = (int64_t)(child_counters.PeakPagefileUsage / 1024);
     }
     AcquireSRWLockExclusive(&rt_mcp_children_lock);
     struct RtMcpChild** link = &rt_mcp_children;
@@ -5524,9 +5550,11 @@ static SplArray* input_receipt_v1(int count){
 #endif
     return byte_endpoint_receipt_v1(count);
 }
-#define INPUT_REF_ARGS int64_t pid,int64_t generation,const char* root,int64_t root_bytes,const char* identity,int64_t identity_bytes
 #define INPUT_REF_PASS pid,generation,root,root_bytes,identity,identity_bytes
-SplArray* rt_process_input_enable_v1(INPUT_REF_ARGS){
+/* Keep exported signatures explicit for the runtime ABI scanner. */
+SplArray* rt_process_input_enable_v1(
+        int64_t pid, int64_t generation, const char* root, int64_t root_bytes,
+        const char* identity, int64_t identity_bytes){
     SplArray* a=input_receipt_v1(2);if(!a)return NULL;int status=-4;
 #if defined(__linux__)
     status=byte_endpoint_lock_v1();if(!status){
@@ -5541,7 +5569,10 @@ SplArray* rt_process_input_enable_v1(INPUT_REF_ARGS){
 #endif
     byte_endpoint_word_v1(a,0,status);return a;
 }
-SplArray* rt_process_input_install_v1(INPUT_REF_ARGS,const char* target,int64_t target_bytes,
+SplArray* rt_process_input_install_v1(
+        int64_t pid, int64_t generation, const char* root, int64_t root_bytes,
+        const char* identity, int64_t identity_bytes,
+        const char* target,int64_t target_bytes,
         const char* nonce,int64_t nonce_bytes,int64_t revision,int64_t expires){
     SplArray* a=input_receipt_v1(2);if(!a)return NULL;int status=-4;
 #if defined(__linux__)
@@ -5569,7 +5600,10 @@ SplArray* rt_process_input_install_v1(INPUT_REF_ARGS,const char* target,int64_t 
 #endif
     byte_endpoint_word_v1(a,0,status);return a;
 }
-SplArray* rt_process_input_revoke_v1(INPUT_REF_ARGS,const char* target,int64_t target_bytes,
+SplArray* rt_process_input_revoke_v1(
+        int64_t pid, int64_t generation, const char* root, int64_t root_bytes,
+        const char* identity, int64_t identity_bytes,
+        const char* target,int64_t target_bytes,
         const char* nonce,int64_t nonce_bytes,int64_t revision){
     SplArray* a=input_receipt_v1(2);if(!a)return NULL;int status=-4;
 #if defined(__linux__)
@@ -5587,7 +5621,9 @@ SplArray* rt_process_input_revoke_v1(INPUT_REF_ARGS,const char* target,int64_t t
 #endif
     byte_endpoint_word_v1(a,0,status);return a;
 }
-SplArray* rt_process_input_state_v1(INPUT_REF_ARGS){
+SplArray* rt_process_input_state_v1(
+        int64_t pid, int64_t generation, const char* root, int64_t root_bytes,
+        const char* identity, int64_t identity_bytes){
     SplArray* a=input_receipt_v1(268);if(!a)return NULL;int status=-4;
 #if defined(__linux__)
     status=byte_endpoint_lock_v1();if(!status){
@@ -5612,7 +5648,10 @@ SplArray* rt_process_input_state_v1(INPUT_REF_ARGS){
 #endif
     byte_endpoint_word_v1(a,0,status);return a;
 }
-SplArray* rt_process_input_write_some_v1(INPUT_REF_ARGS,const char* target,int64_t target_bytes,
+SplArray* rt_process_input_write_some_v1(
+        int64_t pid, int64_t generation, const char* root, int64_t root_bytes,
+        const char* identity, int64_t identity_bytes,
+        const char* target,int64_t target_bytes,
         const char* nonce,int64_t nonce_bytes,int64_t revision,int64_t attempt,
         const char* data,int64_t data_bytes,int64_t offset,int64_t maximum){
     SplArray* a=input_receipt_v1(4);if(!a)return NULL;int status=-4;
@@ -5675,7 +5714,6 @@ SplArray* rt_process_input_write_some_v1(INPUT_REF_ARGS,const char* target,int64
 #endif
     byte_endpoint_word_v1(a,0,status);return a;
 }
-#undef INPUT_REF_ARGS
 #undef INPUT_REF_PASS
 
 #ifdef _WIN32

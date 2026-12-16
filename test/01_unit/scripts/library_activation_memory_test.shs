@@ -1,0 +1,29 @@
+#!/bin/sh
+# Exercise actual cgroup enforcement without manufacturing an admitted producer.
+set -eu
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+scope=scripts/check/lib/library-activation-scope.shs
+gate=scripts/check/check-library-activation-memory.shs
+if sh "$gate" "$tmp/missing" "$tmp/no-admission" 2>"$tmp/error"; then exit 1; fi
+grep -q 'admission receipt is missing' "$tmp/error"
+[ ! -e "$tmp/no-admission/qualification.sdn" ]
+if sh "$gate" "$tmp/missing" "$tmp/no-admission" 2>"$tmp/reuse"; then exit 1; fi
+grep -q 'must be new' "$tmp/reuse"
+run_scope() {
+    mkdir "$tmp/$2"
+    CAP_REQUIRE=1 CAP_MEM_MAX="$1" sh scripts/resource/run_capped.shs \
+        sh "$scope" "$tmp/$2" sh -c "$3"
+}
+if run_scope 5G wrong "touch '$tmp/bypass'" 2>"$tmp/rejected"; then exit 1; fi
+grep -q 'expected 6 GiB' "$tmp/rejected"
+[ ! -e "$tmp/bypass" ]
+status=0
+run_scope 6G failed 'exit 17' || status=$?
+[ "$status" = 17 ]
+grep -qx exit_code=17 "$tmp/failed/memory.fields"
+run_scope 6G success 'exit 0'
+grep -qx memory_max=6442450944 "$tmp/success/memory.fields"
+grep -qx swap_max=0 "$tmp/success/memory.fields"
+grep -qx exit_code=0 "$tmp/success/memory.fields"
+echo 'PASS admission refusal, fresh evidence, enforced scope and exit propagation'

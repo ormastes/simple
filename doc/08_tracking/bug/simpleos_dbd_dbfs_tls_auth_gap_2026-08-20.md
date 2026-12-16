@@ -1,6 +1,6 @@
 # SimpleOS dbd DBFS, TLS, and authentication gap
 
-Status: open, release-blocking for REQ-014 and REQ-016
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/simpleos_dbd_dbfs_tls_auth_gap_2026-08-20.sdn)
 
 The bounded `dbd` safety slice validates and replays its whole journal before
 mutation, rejects malformed commands before journaling, and verifies exact

@@ -1,0 +1,94 @@
+#!/bin/sh
+# Two valid PRs modify different rows and independently replace one seal.
+set -eu
+cd "$(dirname "$0")/../../.."
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+extract_step() {
+    awk -v title="$2" '
+        /^      - name:/ { active=($0 == "      - name: " title); body=0 }
+        active && /^        run: [|]$/ { body=1; next }
+        active && body && /^          / { print substr($0,11) }
+    ' "$1" > "$3"
+    test -s "$3"
+}
+extract_step .github/workflows/required-gates.yml 'Refuse a stale release PR merge candidate' "$tmp/fresh"
+extract_step .github/workflows/release-seals.yml 'Verify the published release commit' "$tmp/audit"
+mkdir -p "$tmp/repo/scripts/check" "$tmp/repo/doc"
+cp scripts/check/check-sdn-crc32-sealed.shs scripts/check/sdn-seal-lib.shs \
+    scripts/check/reseal-sdn-crc32.shs "$tmp/repo/scripts/check/"
+cd "$tmp/repo"
+git init -q
+git config user.name fixture
+git config user.email fixture@example.invalid
+git remote add origin .
+export RELEASE_REF=release/fixture
+ref=refs/heads/$RELEASE_REF
+seal_commit() {
+    sh scripts/check/reseal-sdn-crc32.shs doc/tasks.sdn >/dev/null
+    git add .
+    git commit -qm "$1"
+}
+audit() {
+    PUBLISHED=$1 GITHUB_SHA=$1 sh "$tmp/audit"
+}
+printf 'tasks |id, status|\n    1, open\n    2, open\n    3, open\n' > doc/tasks.sdn
+seal_commit base
+EVENT_BASE=$(git rev-parse HEAD)
+export EVENT_BASE
+git update-ref "$ref" "$EVENT_BASE"
+sed 's/1, open/1, done/' doc/tasks.sdn > doc/next
+mv doc/next doc/tasks.sdn
+seal_commit first
+first=$(git rev-parse HEAD)
+audit "$first"
+git checkout -q --detach "$EVENT_BASE"
+sed 's/3, open/3, done/' doc/tasks.sdn > doc/next
+mv doc/next doc/tasks.sdn
+seal_commit second
+second=$(git rev-parse HEAD)
+audit "$second"
+GITHUB_SHA=$(git commit-tree 'HEAD^{tree}' -p "$EVENT_BASE" -p "$second" -m candidate)
+export GITHUB_SHA
+sh "$tmp/fresh"
+git update-ref "$ref" "$first" "$EVENT_BASE"
+if sh "$tmp/fresh" > "$tmp/log" 2>&1; then
+    echo 'FAIL stale merge candidate accepted'
+    exit 1
+fi
+grep -Fq 'Release base changed' "$tmp/log"
+# Anchored seals (seal-of <path>) make concurrent reseals a rename/rename
+# conflict instead of a clean merge that keeps two seals.
+git checkout -q --detach "$first"
+if git merge -q --no-edit --no-ff "$second" > "$tmp/log" 2>&1; then
+    echo 'FAIL concurrent reseals merged without a conflict'
+    exit 1
+fi
+grep -Fq 'CONFLICT (rename/rename)' "$tmp/log" || { tail -5 "$tmp/log"; exit 1; }
+# Simulate a bypass that resolves it by keeping both seals, then a resealed repair.
+for rev in "$first" "$second"; do
+    for s in $(git ls-tree --name-only "$rev" doc/ | grep '[.]csm$'); do
+        git show "$rev:$s" > "$s"
+    done
+done
+git add -A doc
+git commit -q --no-edit
+bad=$(git rev-parse HEAD)
+if audit "$bad" > "$tmp/log" 2>&1; then
+    echo 'FAIL concurrent seals accepted'
+    exit 1
+fi
+grep -Fq 'MERGED_UNSEALED doc/tasks.sdn' "$tmp/log" || { tail -5 "$tmp/log"; exit 1; }
+seal_commit repair
+fixed=$(git rev-parse HEAD)
+audit "$fixed"
+if audit "$bad"; then
+    echo 'FAIL wrong checkout substituted for the published commit'
+    exit 1
+fi
+grep -Fxq '    1, done' doc/tasks.sdn
+grep -Fxq '    3, done' doc/tasks.sdn
+set -- doc/tasks.*.csm
+test "$#" -eq 1 && test -f "$1" || exit 1
+echo 'PASS stale PR refused, bypass detected, both rows retained with one seal'

@@ -3,6 +3,20 @@
 
 @unsafe(reason: "native packed f64 store diagnostic; contract: terminates on an integer store", capabilities: [ffi])
 extern fn rt_typed_f64_store_type_trap()
+@unsafe(reason: "allocate registered raw eight-byte floating slots", capabilities: [ffi])
+extern fn rt_array_new_with_cap_f64(cap: i64) -> i64
+@unsafe(reason: "read a validated array element as a tagged value", capabilities: [ffi])
+extern fn rt_array_get(array: i64, index: i64) -> i64
+@unsafe(reason: "write the packed float extension diagnostic", capabilities: [ffi])
+extern fn rt_stderr_write(message: text) -> i64
+@unsafe(reason: "stop a rejected float-to-word extension", capabilities: [ffi])
+extern fn rt_exit(code: i64) -> i64
+@unsafe(reason: "convert a packed slot to tagged storage when concatenating representations", capabilities: [ffi])
+extern fn array_box_slot(array: i64, index: i64) -> i64
+@unsafe(reason: "read full-width integer boxes from a tagged array", capabilities: [ffi])
+extern fn rt_value_as_u64(value: i64) -> i64
+@unsafe(reason: "validate a RuntimeValue before changing packed float storage", capabilities: [ffi])
+extern fn array_prepare_store_value(array: i64, value: i64) -> i64
 
 @unsafe(reason: "raw C allocator ABI; zero is allocation failure; contract: 0 means allocation failed", capabilities: [ffi, raw_ptr])
 extern fn malloc(size: i64) -> i64
@@ -46,10 +60,10 @@ extern fn set_array_cap(array: i64, cap: i64)
 extern fn numeric_index(value: i64) -> i64
 @unsafe(reason: "raw array handle and index normalization ABI; contract: total index normalization", capabilities: [ffi, raw_ptr])
 extern fn normalize_index(array: i64, idx: i64) -> i64
-@unsafe(reason: "publishes a raw array allocation in the process registry; contract: total registry update, no result", capabilities: [ffi, raw_ptr])
-extern fn register_array(array: i64)
-@unsafe(reason: "removes a raw array allocation from the process registry; contract: total registry update, no result", capabilities: [ffi, raw_ptr])
-extern fn unregister_array(array: i64)
+@unsafe(reason: "publish a fresh array header and its identity, false leaves both allocations with the caller", capabilities: [ffi, raw_ptr])
+extern fn register_array(array: i64) -> bool
+@unsafe(reason: "the array owner claims, unlinks and destroys a live header and its items exactly once", capabilities: [ffi, raw_ptr])
+extern fn array_claim_registered_v1(ptr: i64) -> bool
 @unsafe(reason: "allocates a runtime-owned array handle; zero is failure", capabilities: [ffi, raw_ptr])
 extern fn rt_array_new(cap: i64) -> i64
 @unsafe(reason: "allocates a runtime-owned packed byte array; zero is failure", capabilities: [ffi, raw_ptr])
@@ -162,14 +176,14 @@ fn _sffi_core_array_ops_normalize_index(array: i64, idx: i64) -> i64:
         normalize_index(array, idx)
 
 @always_inline
-fn _sffi_core_array_ops_register_array(array: i64):
+fn _sffi_core_array_ops_register_array(array: i64) -> bool:
     unsafe(capabilities: [ffi, raw_ptr]):
         register_array(array)
 
 @always_inline
-fn _sffi_core_array_ops_unregister_array(array: i64):
+fn _sffi_core_array_ops_unregister_array(array: i64) -> bool:
     unsafe(capabilities: [ffi, raw_ptr]):
-        unregister_array(array)
+        array_claim_registered_v1(array)
 
 @always_inline
 fn _sffi_core_array_ops_rt_array_new(cap: i64) -> i64:
@@ -214,10 +228,43 @@ fn _sffi_core_array_ops_array_reserve(array: i64, needed: i64) -> i8:
     unsafe(capabilities: [ffi, raw_ptr]):
         array_reserve(array, needed)
 
-# ============================================================================
-# Value tag helpers
-# ============================================================================
+@always_inline
+fn _sffi_core_array_ops_rt_array_new_with_cap_f64(cap: i64) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        rt_array_new_with_cap_f64(cap)
 
+@always_inline
+fn _sffi_core_array_ops_rt_array_get(array: i64, index: i64) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        rt_array_get(array, index)
+
+@always_inline
+fn _sffi_core_array_ops_rt_stderr_write(message: text):
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val _ = rt_stderr_write(message)
+
+@always_inline
+fn _sffi_core_array_ops_rt_exit(code: i64) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        rt_exit(code)
+
+@always_inline
+fn _sffi_core_array_ops_array_box_slot(array: i64, index: i64) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        array_box_slot(array, index)
+
+@always_inline
+fn _sffi_core_array_ops_rt_value_as_u64(value: i64) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        rt_value_as_u64(value)
+
+@always_inline
+fn _sffi_core_array_ops_array_prepare_store_value(array: i64, value: i64) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        array_prepare_store_value(array, value)
+
+# =====================================================================# Value tag helpers
+# =====================================================================
 fn val_is_int(v: i64) -> i64:
     if (v & 7) < 1:
         return 1
@@ -255,12 +302,12 @@ fn typed_word_encode(array: i64, value: i64) -> i64:
 fn typed_word_decode(array: i64, value: i64) -> i64:
     if (_sffi_core_array_ops_array_flags(array) & 16) != 0:
         return value
+    if (value & 7) == 1:
+        return _sffi_core_array_ops_rt_value_as_u64(value)
     return val_as_int(value)
 
-# ============================================================================
-# Tier 1: Mechanical, no extra dependencies
-# ============================================================================
-
+# =====================================================================# Tier 1: Mechanical, no extra dependencies
+# =====================================================================
 pub fn rt_array_clear(array: i64) -> i8:
     if _sffi_core_array_ops_array_is_valid(array) < 1:
         return 0
@@ -268,24 +315,21 @@ pub fn rt_array_clear(array: i64) -> i8:
     return 1
 
 pub fn rt_array_free(array: i64):
-    if _sffi_core_array_ops_array_is_valid(array) < 1:
-        return
     val ptr = _sffi_core_array_ops_array_ptr(array)
-    val items = _sffi_core_array_ops_array_items(array)
-    if items > 0:
-        _sffi_core_array_ops_free(items)
-    _sffi_core_array_ops_unregister_array(ptr)
-    _sffi_core_array_ops_free(ptr)
+    val _ = _sffi_core_array_ops_unregister_array(ptr)
 
 pub fn rt_array_new_with_cap(cap: i64) -> i64:
     return _sffi_core_array_ops_rt_array_new(cap)
+
+# These word-only constructors bypass core_array's flagged allocator.
+const ARRAY_WORD_LIMIT: i64 = 100000000
 
 pub fn rt_array_new_with_cap_u64(cap: i64) -> i64:
     # flags=16, elem_size=8 — re-implemented locally since array_new_with_flags is private
     var actual_cap = cap
     if actual_cap < 4:
         actual_cap = 4
-    if actual_cap > 1152921504606846975:
+    if actual_cap > ARRAY_WORD_LIMIT:
         return 0
     val array = _sffi_core_array_ops_calloc(1, 40)
     if array < 1:
@@ -299,11 +343,12 @@ pub fn rt_array_new_with_cap_u64(cap: i64) -> i64:
     _sffi_core_array_ops_set_array_items(array, items)
     _sffi_core_array_ops_set_array_len(array, 0)
     _sffi_core_array_ops_set_array_cap(array, actual_cap)
-    _sffi_core_array_ops_register_array(array)
-    if _sffi_core_array_ops_transient_note(array, 2) < 0:
-        _sffi_core_array_ops_unregister_array(array)
+    if not _sffi_core_array_ops_register_array(array):
         _sffi_core_array_ops_free(items)
         _sffi_core_array_ops_free(array)
+        return 0
+    if _sffi_core_array_ops_transient_note(array, 2) < 0:
+        rt_array_free(array)
         return 0
     return array | 1
 
@@ -320,6 +365,8 @@ pub fn rt_array_new_with_cap_js_value(cap: i64) -> i64:
     return _sffi_core_array_ops_rt_array_new(cap)
 
 fn rt_array_repeat_new_uninit(cap: i64) -> i64:
+    if cap > ARRAY_WORD_LIMIT:
+        return 0
     var actual_cap = cap
     if actual_cap < 4:
         actual_cap = 4
@@ -335,37 +382,20 @@ fn rt_array_repeat_new_uninit(cap: i64) -> i64:
     _sffi_core_array_ops_set_array_items(array, items)
     _sffi_core_array_ops_set_array_len(array, 0)
     _sffi_core_array_ops_set_array_cap(array, actual_cap)
-    _sffi_core_array_ops_register_array(array)
-    if _sffi_core_array_ops_transient_note(array, 2) < 0:
-        _sffi_core_array_ops_unregister_array(array)
+    if not _sffi_core_array_ops_register_array(array):
         _sffi_core_array_ops_free(items)
         _sffi_core_array_ops_free(array)
+        return 0
+    if _sffi_core_array_ops_transient_note(array, 2) < 0:
+        rt_array_free(array)
         return 0
     return array | 1
 
 pub fn rt_array_first(array: i64) -> i64:
-    return rt_array_get_local(array, 0)
-
-# Local inline version of rt_array_get to avoid extern call for first/last
-fn rt_array_get_local(array: i64, idx: i64) -> i64:
-    if _sffi_core_array_ops_array_is_valid(array) < 1:
-        return 3
-    val actual_idx = _sffi_core_array_ops_normalize_index(array, idx)
-    if actual_idx < 0 or actual_idx >= _sffi_core_array_ops_array_len_value(array):
-        return 3
-    if (_sffi_core_array_ops_array_flags(array) & 8) != 0:
-        return _sffi_core_array_ops_load_u8(_sffi_core_array_ops_array_items(array), actual_idx)
-    return _sffi_core_array_ops_load_i64(_sffi_core_array_ops_array_items(array), actual_idx * 8)
+    _sffi_core_array_ops_rt_array_get(array, 0)
 
 pub fn rt_array_last(array: i64) -> i64:
-    if _sffi_core_array_ops_array_is_valid(array) < 1:
-        return 3
-    val len = _sffi_core_array_ops_array_len_value(array)
-    if len <= 0:
-        return 3
-    if (_sffi_core_array_ops_array_flags(array) & 8) != 0:
-        return _sffi_core_array_ops_load_u8(_sffi_core_array_ops_array_items(array), len - 1)
-    return _sffi_core_array_ops_load_i64(_sffi_core_array_ops_array_items(array), (len - 1) * 8)
+    _sffi_core_array_ops_rt_array_get(array, -1)
 
 pub fn rt_array_copy(array: i64) -> i64:
     if _sffi_core_array_ops_array_is_valid(array) < 1:
@@ -375,16 +405,15 @@ pub fn rt_array_copy(array: i64) -> i64:
     # Match the C provider's storage selection, including byte precedence.
     # Non-storage bits (such as the tuple marker) do not change copy width.
     val is_bytes = (flags & 8) != 0
-    val is_u64 = (flags & 16) != 0
     val element_size = if is_bytes: 1 else: 8
-    if len > 9223372036854775807 / element_size:
+    if not is_bytes and len > 1152921504606846975:
         return 0
     val source_items = _sffi_core_array_ops_array_items(array)
     if len > 0 and source_items <= 0:
         return 0
     # Constructors own registry publication, minimum capacity, transient
     # tracking and failure rollback. Do not duplicate those lifecycle steps.
-    val result = if is_bytes: _sffi_core_array_ops_rt_byte_array_new(len) elif is_u64: rt_array_new_with_cap_u64(len) else: _sffi_core_array_ops_rt_array_new(len)
+    val result = array_ops_new_like(array, len)
     if result < 1:
         return 0
     if len > 0:
@@ -397,15 +426,30 @@ pub fn rt_array_concat(a: i64, b: i64) -> i64:
         return 0
     val len_a = _sffi_core_array_ops_array_len_value(a)
     val len_b = _sffi_core_array_ops_array_len_value(b)
-    if len_a > 100000000 - len_b:
+    # The selected constructor checks the output budget before allocating.
+    # Two packed inputs stay packed. Mixed inputs require word slots.
+    if len_a > 9223372036854775807 - len_b:
         return 0
     val total = len_a + len_b
     val flags_a = _sffi_core_array_ops_array_flags(a)
     val flags_b = _sffi_core_array_ops_array_flags(b)
+    if (flags_a & 128) != (flags_b & 128):
+        val result = _sffi_core_array_ops_rt_array_new(total)
+        if result < 1: return 0
+        val dst = _sffi_core_array_ops_array_items(result)
+        var i = 0
+        while i < total:
+            val owner = if i < len_a: a else: b
+            val index = if i < len_a: i else: i - len_a
+            val value = _sffi_core_array_ops_array_box_slot(owner, index)
+            _sffi_core_array_ops_store_i64(dst, i * 8, value)
+            i = i + 1
+        _sffi_core_array_ops_set_array_len(result, total)
+        return result
     if (flags_a & 16) != (flags_b & 16):
         return 0
     val both_bytes = (flags_a & 8) != 0 and (flags_b & 8) != 0
-    val result = if both_bytes: _sffi_core_array_ops_rt_byte_array_new(total) elif (flags_a & 16) != 0: rt_array_new_with_cap_u64(total) else: _sffi_core_array_ops_rt_array_new(total)
+    val result = if both_bytes: _sffi_core_array_ops_rt_byte_array_new(total) elif (flags_a & 16) != 0: array_ops_new_like(a, total) else: _sffi_core_array_ops_rt_array_new(total)
     if result < 1:
         return 0
     val dst = _sffi_core_array_ops_array_items(result)
@@ -430,6 +474,8 @@ pub fn rt_array_concat(a: i64, b: i64) -> i64:
 fn array_ops_new_like(array: i64, capacity: i64) -> i64:
     val flags = _sffi_core_array_ops_array_flags(array)
     if (flags & 8) != 0: return _sffi_core_array_ops_rt_byte_array_new(capacity)
+    if (flags & 128) != 0:
+        return _sffi_core_array_ops_rt_array_new_with_cap_f64(capacity)
     if (flags & 16) != 0: return rt_array_new_with_cap_u64(capacity)
     _sffi_core_array_ops_rt_array_new(capacity)
 
@@ -504,9 +550,10 @@ pub fn rt_array_fill(array: i64, value: i64) -> i8:
         return 0
     val len = _sffi_core_array_ops_array_len_value(array)
     val items = _sffi_core_array_ops_array_items(array)
+    val slot = _sffi_core_array_ops_array_prepare_store_value(array, value)
     var i = 0
     while i < len:
-        _sffi_core_array_ops_array_store_value(array, items, i, value)
+        _sffi_core_array_ops_array_store_value(array, items, i, slot)
         i = i + 1
     return 1
 
@@ -561,7 +608,8 @@ pub fn rt_array_push_no_grow(array: i64, value: i64) -> i8:
     val cap = _sffi_core_array_ops_array_cap(array)
     if len >= cap:
         return 0
-    _sffi_core_array_ops_array_store_value(array, _sffi_core_array_ops_array_items(array), len, value)
+    val slot = _sffi_core_array_ops_array_prepare_store_value(array, value)
+    _sffi_core_array_ops_array_store_value(array, _sffi_core_array_ops_array_items(array), len, slot)
     _sffi_core_array_ops_set_array_len(array, len + 1)
     return 1
 
@@ -1019,12 +1067,38 @@ pub fn rt_array_extend_i64(dst: i64, src: i64, count: i64) -> i8:
     if count > src_len:
         return 0
     val dst_len = _sffi_core_array_ops_array_len_value(dst)
-    if dst_len > 100000000 - count:
+    if dst_len > ARRAY_WORD_LIMIT - count:
         return 0
+    val dst_flags = _sffi_core_array_ops_array_flags(dst)
+    val src_flags = _sffi_core_array_ops_array_flags(src)
+    val dst_float = (dst_flags & 128) != 0
+    val src_float = (src_flags & 128) != 0
+    if dst_float and not src_float:
+        if (src_flags & 16) != 0:
+            unsafe(capabilities: [ffi]): rt_typed_f64_store_type_trap()
+        val items = _sffi_core_array_ops_array_items(src)
+        var i = 0
+        while i < count:
+            val slot = _sffi_core_array_ops_array_load_value(src, items, i)
+            val _ = _sffi_core_array_ops_array_prepare_store_value(dst, slot)
+            i = i + 1
+    if src_float and not dst_float and (dst_flags & 16) != 0:
+        _sffi_core_array_ops_rt_stderr_write("Runtime error: array extend: a packed [f64] array cannot be copied into a [u64] array (a float is not converted). Refusing to copy.\n")
+        val _ = _sffi_core_array_ops_rt_exit(70)
     val needed = dst_len + count
     if _sffi_core_array_ops_array_reserve(dst, needed) < 1:
         return 0
     # Resolve both pointers after reserve: self-extension may move the backing.
-    _sffi_core_array_ops_memcpy(_sffi_core_array_ops_array_items(dst) + dst_len * 8, _sffi_core_array_ops_array_items(src), count * 8)
+    val dst_items = _sffi_core_array_ops_array_items(dst)
+    val src_items = _sffi_core_array_ops_array_items(src)
+    if dst_float == src_float:
+        _sffi_core_array_ops_memcpy(dst_items + dst_len * 8, src_items, count * 8)
+    else:
+        var i = 0
+        while i < count:
+            val value = _sffi_core_array_ops_array_box_slot(src, i)
+            val slot = _sffi_core_array_ops_array_prepare_store_value(dst, value)
+            _sffi_core_array_ops_store_i64(dst_items, (dst_len + i) * 8, slot)
+            i = i + 1
     _sffi_core_array_ops_set_array_len(dst, needed)
     return 1

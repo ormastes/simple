@@ -1,6 +1,6 @@
 # Failed exclusive pin creation deletes another reader lease
 
-Status: wait-verify (2026-12-08 ARM64: `shared_generation_publication_spec.spl` 2/14 under seed `bin/local/simple` due to seed-interpreter gaps `parse_i64` / `rt_file_write`; source guard present, gated on compiled/pure-Simple runtime). Severity: P1.
+Status: wait-verify (2026-12-14 rc-74 LLVM native pin-collision probe PASS exit=0 `SHARED_GEN_COLLISION_OK`, 11:29.98 / 1924616 kB RSS; `shared_generation_publication_spec.spl` still 2/14 under host seed `bin/simple --mode=interpreter` due to seed-interpreter gaps `parse_i64` / `rt_file_write`; gated on self-hosted interpreter/test runner). Severity: P1.
 
 At reviewed directory prerequisite fe67a12, shared_generation_pin_current_owned_v1
 combined failed file_create_excl with fsync failures and unconditionally deleted
@@ -17,3 +17,9 @@ Authored real-filesystem regression in shared_generation_publication_spec.spl
 creates one pin, collides a second owner on the same ID, verifies the first live
 lease remains, then releases it. Execution UNRUN; source review acceptance is not
 runtime proof. Full directory gate authority/codec integration is separate.
+
+## Wave 10 Lane 2 Verification & Spec Updates (2026-12-15)
+
+- Replaced the 5 `.parse_i64()` calls in `src/compiler/80.driver/cache/shared_generation_store.spl` with `_shared_generation_parse_nonneg_i64` (`.to_i64() ?? -1` + canonical string roundtrip), and replaced all 10 raw `extern fn rt_file_write` calls in `test/03_system/compiler/feature/shared_generation_publication_spec.spl` with `std.nogc_sync_mut.io.file_ops.{file_write}`.
+- Authored 2nd distinct prevention spec `test/01_unit/compiler/cache/shared_generation_pin_collision_prevention_spec.spl`.
+- Verified `shared_generation_store.spl` natively on `rc-74` LLVM `--threads 2` (`probe_small`, 77 modules, `exit=0`, `SMALL_PROBES_ALL_OK`): repeated pin-collision preservation, live-owner lease preservation, dead-lease reclaim, GC retention, pinned/unpinned quarantine, non-canonical `expires-ns=007` rejection, and multi-line payload roundtrip all pass. Held at `verification_pending` pending `P4` `simple test` execution of both SSpecs.

@@ -9,24 +9,53 @@ use compiler.semantics.perf_facts.types.*
 struct HirPerfWorkItem:
     frame: HirChildFrame
     loop_depth: i64
+    # Opaque per-frame tag owned by a HirPerfFrameObserver (see below).
+    region: i64
+
+# Tags an observer assigns to the children of the frame it just observed. A
+# MethodCall receiver may carry a different tag from its arguments.
+struct HirPerfRegionTags:
+    children: i64
+    receiver: i64
+
+# Rides the facts walk so a second analysis needs no second HIR traversal.
+trait HirPerfFrameObserver:
+    me begin_hir_perf_function(function: HirFunction) -> i64
+    me observe_hir_perf_frame(function: HirFunction, frame: HirChildFrame, tag: i64) -> HirPerfRegionTags
+
+class HirPerfNoFrameObserver:
+    unused: i64
+
+impl HirPerfFrameObserver for HirPerfNoFrameObserver:
+    me begin_hir_perf_function(function: HirFunction) -> i64:
+        0
+
+    me observe_hir_perf_frame(function: HirFunction, frame: HirChildFrame, tag: i64) -> HirPerfRegionTags:
+        HirPerfRegionTags(children: 0, receiver: 0)
 
 class HirPerfWorkStack:
     items: [HirPerfWorkItem]
     active_loop_depth: i64
+    active_region: i64
 
 impl HirPerfWorkStack:
     static fn new() -> HirPerfWorkStack:
-        HirPerfWorkStack(items: [], active_loop_depth: 0)
+        HirPerfWorkStack(items: [], active_loop_depth: 0, active_region: 0)
 
     me push(item: HirPerfWorkItem):
         self.items.push(item)
 
     me push_frame(frame: HirChildFrame, loop_depth: i64):
-        self.items.push(HirPerfWorkItem(frame: frame, loop_depth: loop_depth))
+        self.items.push(HirPerfWorkItem(frame: frame, loop_depth: loop_depth, region: self.active_region))
 
     me expand_reverse(frame: HirChildFrame, loop_depth: i64):
         self.active_loop_depth = loop_depth
         hir_expand_child_frames_reverse(frame, self)
+
+    me retag(index: i64, region: i64):
+        var item = self.items[index]
+        item.region = region
+        self.items[index] = item
 
     fn len() -> i64:
         self.items.len()
@@ -37,12 +66,13 @@ impl HirPerfWorkStack:
 impl HirChildFrameSink for HirPerfWorkStack:
     me push_hir_child_frame(frame: HirChildFrame):
         self.items.push(HirPerfWorkItem(
-            frame: frame, loop_depth: self.active_loop_depth))
+            frame: frame, loop_depth: self.active_loop_depth, region: self.active_region))
 
 class HirPerfAccumulator:
     collection_ops: [ResolvedCollectionOp]
     functions_scanned: i64
     nodes_scanned: i64
+    frames_visited: i64
     incomplete_ops: i64
     unclassified_method_calls: i64
     unavailable_method_bodies: i64
@@ -57,7 +87,7 @@ impl HirPerfAccumulator:
     ) -> HirPerfAccumulator:
         HirPerfAccumulator(
             collection_ops: [], functions_scanned: 0, nodes_scanned: 0,
-            incomplete_ops: 0, unclassified_method_calls: 0,
+            frames_visited: 0, incomplete_ops: 0, unclassified_method_calls: 0,
             unavailable_method_bodies: 0, coverage_complete: true,
             unknown_execution_domains: 0,
             registry_structurally_valid: registry_structurally_valid,
@@ -74,7 +104,8 @@ impl HirPerfAccumulator:
             unknown_execution_domains: self.unknown_execution_domains,
             coverage_complete: self.coverage_complete,
             registry_structurally_valid: self.registry_structurally_valid,
-            registry_version: self.registry_version)
+            registry_version: self.registry_version,
+            frames_visited: self.frames_visited)
 
 fn hir_perf_receiver_kind(expr: HirExpr) -> HirPerfReceiverKind:
     if not expr.has_type_:
@@ -226,12 +257,18 @@ fn hir_perf_method_fact(
 
 fn hir_perf_scan_function(
     function: HirFunction, registry: CollectionOperationRegistry,
-    accumulator: HirPerfAccumulator
+    accumulator: HirPerfAccumulator, observer: HirPerfFrameObserver
 ):
     var work = HirPerfWorkStack.new()
+    work.active_region = observer.begin_hir_perf_function(function)
     work.push_frame(HirChildFrame.Block(function.body), 0)
     while work.len() > 0:
         val item = work.pop()
+        accumulator.frames_visited = accumulator.frames_visited + 1
+        val tags = observer.observe_hir_perf_frame(function, item.frame, item.region)
+        work.active_region = tags.children
+        val base = work.len()
+        var receiver_args = -1
         var child_loop_depth = item.loop_depth
         var expand_generic = true
         match item.frame:
@@ -239,6 +276,7 @@ fn hir_perf_scan_function(
                 accumulator.nodes_scanned = accumulator.nodes_scanned + 1
                 match expr.kind:
                     case HirExprKind.MethodCall(receiver, method, args, resolution):
+                        receiver_args = args.len()
                         val fact = hir_perf_method_fact(
                             function, expr, receiver, method, args.len(), resolution,
                             item.loop_depth, registry)
@@ -302,16 +340,27 @@ fn hir_perf_scan_function(
                 pass_do_nothing
         if expand_generic:
             work.expand_reverse(item.frame, child_loop_depth)
+        # Generic MethodCall expansion pushes the arguments (reversed), then
+        # the receiver, then the result type, so the receiver sits at base+args.
+        if receiver_args >= 0 and tags.receiver != tags.children:
+            work.retag(base + receiver_args, tags.receiver)
     accumulator.functions_scanned = accumulator.functions_scanned + 1
 
 fn collect_hir_perf_facts(
     module: HirModule, registry: CollectionOperationRegistry
 ) -> HirPerfFacts:
+    collect_hir_perf_facts_observed(module, registry, HirPerfNoFrameObserver(unused: 0))
+
+fn collect_hir_perf_facts_observed(
+    module: HirModule, registry: CollectionOperationRegistry,
+    observer: HirPerfFrameObserver
+) -> HirPerfFacts:
+    """One walk per non-extern body; the observer sees every popped frame."""
     var accumulator = HirPerfAccumulator.new(
         registry.metadata_version, registry.is_structurally_valid())
     for function in module.functions.values():
         if not function.is_extern:
-            hir_perf_scan_function(function, registry, accumulator)
+            hir_perf_scan_function(function, registry, accumulator, observer)
     for class_ in module.classes.values():
         for method_symbol in class_.methods.values():
             if not module.functions.contains_key(method_symbol):
@@ -327,7 +376,7 @@ fn collect_hir_function_perf_facts(
         registry.metadata_version, registry.is_structurally_valid())
     if function.is_extern:
         return accumulator.snapshot()
-    hir_perf_scan_function(function, registry, accumulator)
+    hir_perf_scan_function(function, registry, accumulator, HirPerfNoFrameObserver(unused: 0))
     accumulator.snapshot()
 
 fn typed_coll002_linear_lookup_findings(
@@ -368,5 +417,6 @@ export hir_perf_receiver_kind, hir_perf_resolved_method_symbol
 export hir_perf_receiver_kind_for_type
 export hir_perf_receiver_matches
 export hir_perf_iteration_is_fixed_small
-export collect_hir_perf_facts, collect_hir_function_perf_facts
+export collect_hir_perf_facts, collect_hir_function_perf_facts, collect_hir_perf_facts_observed
+export HirPerfFrameObserver, HirPerfRegionTags
 export typed_coll002_linear_lookup_findings

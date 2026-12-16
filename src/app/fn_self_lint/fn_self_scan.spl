@@ -1,0 +1,154 @@
+# Repo-wide W-FN-SELF-STORE / W-FN-SELF-MUTATOR census (fn-self ruling 2026-12-14).
+#
+#   bin/simple run src/app/fn_self_lint/fn_self_scan.spl -- [--list] --root=<dir>...
+#   (--list prints every finding, class stores included)
+#
+# Pass 1 indexes every top-level `struct` / `class` declaration under ALL
+# roots (an `impl X` usually lives apart from `struct X`). A name declared as
+# both kinds is resolved by the declaration in the impl's own directory, and
+# skipped (counted as `ambiguous_impl_skipped`) when that does not decide it.
+# Pass 2 runs the single-file rule once per file over struct and class
+# methods; class plain-fn stores (W-FN-SELF-CLASS-STORE, todo 1456) are
+# counted in the class_store column, because seed E1052 has no struct/class
+# test and the class flip will refuse those as well. Scan disjoint
+# trees (e.g. the legacy src/compiler_rust/lib/std) in separate runs: they
+# reuse type names. Exit 0 always: this is a census, not a gate.
+
+use app.io.mod (dir_walk, file_read, get_args)
+use compiler.semantics.lint.fn_self_mutation.{
+    check_fn_self_mutation_lines_kind,
+    fnself_collect_type_kinds_lines,
+    fnself_impl_type
+}
+
+fn _fsscan_owned(path: text) -> bool:
+    if not path.ends_with(".spl"):
+        return false
+    not path.contains("/vendor/")
+
+fn _fsscan_dir(path: text) -> text:
+    var cut = -1
+    var i = 0
+    while i < path.byte_len():
+        if path.substring(i, i + 1) == "/":
+            cut = i
+        i = i + 1
+    if cut < 0:
+        return ""
+    path.substring(0, cut)
+
+@allow(primitive_api) # reason: census counts are plain tallies printed as ROOT columns, same shape as FnSelfMutationWarning.line_num
+pub struct FsscanFileReport:
+    store: i64
+    mutator: i64
+    class_store: i64
+    listed: [text]
+
+@allow(primitive_api) # reason: list_mode is the CLI --list switch, a plain flag
+pub fn fsscan_file_report(path: text, lines: [text], file_kinds: Dict<text, text>,
+        list_mode: bool) -> FsscanFileReport:
+    """One pass over struct and class blocks: class blocks yield only
+    W-FN-SELF-CLASS-STORE, counted in class_store."""
+    var store = 0
+    var mutator = 0
+    var class_store = 0
+    var listed: [text] = []
+    for w in check_fn_self_mutation_lines_kind(path, lines, file_kinds, "both"):
+        if w.code == "W-FN-SELF-CLASS-STORE":
+            class_store = class_store + 1
+        elif w.code == "W-FN-SELF-STORE":
+            store = store + 1
+        else:
+            mutator = mutator + 1
+        if list_mode:
+            listed.push("{w.code} {w.file_path}:{w.line_num} {w.type_name}.{w.method} {w.target}")
+    FsscanFileReport(store: store, mutator: mutator, class_store: class_store, listed: listed)
+
+fn main() -> i64:
+    var list_mode = false
+    var roots: [text] = []
+    for a in get_args():
+        if a == "--list":
+            list_mode = true
+        elif a.starts_with("--root="):
+            roots.push(a.substring(7, a.byte_len()))
+    if roots.len() == 0:
+        print "usage: fn_self_scan.spl [--list] --root=<dir>..."
+        return 2
+
+    var files: [text] = []
+    var file_root: [text] = []
+    for root in roots:
+        for f in dir_walk(root):
+            if _fsscan_owned(f):
+                files.push(f)
+                file_root.push(root)
+
+    var kinds: Dict<text, text> = {}
+    var dir_kinds: Dict<text, text> = {}
+    for path in files:
+        val dir = _fsscan_dir(path)
+        for entry in fnself_collect_type_kinds_lines(file_read(path).split("\n")):
+            val sep = entry.find("::")
+            val name = entry.substring(sep + 2, entry.byte_len())
+            val kind = entry.substring(0, sep)
+            if kinds.contains_key(name) and kinds[name] != kind:
+                kinds[name] = "ambiguous"
+            else:
+                kinds[name] = kind
+            val dkey = dir + "::" + name
+            if dir_kinds.contains_key(dkey) and dir_kinds[dkey] != kind:
+                dir_kinds[dkey] = "ambiguous"
+            else:
+                dir_kinds[dkey] = kind
+
+    var store_by_root: Dict<text, i64> = {}
+    var mut_by_root: Dict<text, i64> = {}
+    var class_store_by_root: Dict<text, i64> = {}
+    for root in roots:
+        store_by_root[root] = 0
+        mut_by_root[root] = 0
+        class_store_by_root[root] = 0
+    var store_total = 0
+    var mut_total = 0
+    var hit_files = 0
+    var ambiguous_impls = 0
+    var i = 0
+    while i < files.len():
+        val path = files[i]
+        val root = file_root[i]
+        i = i + 1
+        val lines = file_read(path).split("\n")
+        # Per-file kind map: only this file's impl targets, with an ambiguous
+        # global kind decided by the impl's own directory.
+        var file_kinds: Dict<text, text> = {}
+        for line in lines:
+            if not line.starts_with("impl"):
+                continue
+            val ty = fnself_impl_type(line.trim())
+            if ty == "" or not kinds.contains_key(ty):
+                continue
+            var k = kinds[ty]
+            if k == "ambiguous":
+                val dkey = _fsscan_dir(path) + "::" + ty
+                if dir_kinds.contains_key(dkey):
+                    k = dir_kinds[dkey]
+                if k == "ambiguous":
+                    ambiguous_impls = ambiguous_impls + 1
+            file_kinds[ty] = k
+        val r = fsscan_file_report(path, lines, file_kinds, list_mode)
+        for l in r.listed:
+            print l
+        class_store_by_root[root] = class_store_by_root[root] + r.class_store
+        store_total = store_total + r.store
+        store_by_root[root] = store_by_root[root] + r.store
+        mut_total = mut_total + r.mutator
+        mut_by_root[root] = mut_by_root[root] + r.mutator
+        if r.store + r.mutator > 0:
+            hit_files = hit_files + 1
+
+    for root in roots:
+        print "ROOT {root} store={store_by_root[root]} mutator={mut_by_root[root]} class_store={class_store_by_root[root]}"
+    print "INDEX kinds={kinds.len()} ambiguous_impl_skipped={ambiguous_impls}"
+    print "TOTAL files_scanned={files.len()} files_hit={hit_files} store={store_total} mutator={mut_total}"
+    0

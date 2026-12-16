@@ -90,8 +90,8 @@ pub fn worker_surface_seed_v1(spec: text, path: text) -> bool:
     val slash = spec.index_of("/")
     if slash <= 0:
         return true
-    val index = spec.substring(0, slash).to_i64() ?? -1
-    val count = spec.substring(slash + 1, spec.byte_len()).to_i64() ?? 0
+    val index = spec.substring(0, slash).to_int() ?? -1
+    val count = spec.substring(slash + 1, spec.byte_len()).to_int() ?? 0
     if count <= 0 or index < 0 or index >= count:
         return true
     (driver_parse_shard_hash(path) % count) == index
@@ -652,8 +652,8 @@ pub fn worker_unit_pick_owner_dead_v1(record: text) -> bool:
     val parts = record.split("\n")
     if parts.len() < 3:
         return false
-    val pid = parts[1].to_i64() ?? 0
-    val start = parts[2].to_i64() ?? 0
+    val pid = parts[1].to_int() ?? 0
+    val start = parts[2].to_int() ?? 0
     if pid <= 0 or start <= 0:
         return false
     rt_process_start_identity(pid) != start
@@ -684,14 +684,22 @@ fn _worker_unit_owner_picks_root_v1(queue: text) -> text:
 fn _worker_unit_owner_picks_dir_v1(queue: text, owner: text) -> text:
     "{queue}/owner_picks/{sha256_text(owner)}"
 
-fn _worker_unit_pick_cursor_read_slot_v1(queue: text, slot: i64, workers: i64, limit: i64) -> i64:
+# Provider-first start: slot s begins at batch window s of the deps-first
+# order, so the pool's first picks are the first workers*batch rows. Later
+# picks continue from the slot's own cursor: a peer's live window is passed
+# by the contention leapfrog, so no slot jumps ahead of unpicked rows. A slot that started
+# at (slot * limit) / workers (the old disjoint stride) picked importers from
+# the middle of the order before any of their providers were sealed, so each
+# of its units lowered those providers inline with no interface sidecar (bug
+# file_worker_mid_order_slot_start_no_sidecar_2026-12-14).
+fn _worker_unit_pick_cursor_read_slot_v1(queue: text, slot: i64, workers: i64, limit: i64, batch: i64) -> i64:
     if limit <= 0:
         return 0
-    val default_start = if workers > 1 and slot > 0 and slot < workers: (slot * limit) / workers else: 0
+    val default_start = if workers > 1 and slot > 0 and slot < workers and batch > 0: (slot * batch) % limit else: 0
     val path = _worker_unit_pick_cursor_path_for_slot_v1(queue, slot, workers)
     if not file_exists(path):
         return default_start
-    val parsed = file_read(path).trim().to_i64() ?? default_start
+    val parsed = file_read(path).trim().to_int() ?? default_start
     if parsed < 0 or parsed >= limit: default_start else: parsed
 
 fn _worker_unit_owner_stride_slot_v1(owner: text) -> (i64, i64):
@@ -701,8 +709,8 @@ fn _worker_unit_owner_stride_slot_v1(owner: text) -> (i64, i64):
     val parts = base_owner.split("/")
     if parts.len() != 2:
         return (0, 1)
-    val slot = parts[0].to_i64() ?? -1
-    val workers = parts[1].to_i64() ?? 0
+    val slot = parts[0].to_int() ?? -1
+    val workers = parts[1].to_int() ?? 0
     if workers <= 1 or slot < 0 or slot >= workers:
         return (0, 1)
     (slot, workers)
@@ -832,7 +840,7 @@ pub fn worker_unit_pick_v1(queue: text, owner: text, paths: [text], order: [i64]
         return Ok(picked)
     val (slot, workers) = _worker_unit_owner_stride_slot_v1(owner)
     val cursor_path = _worker_unit_pick_cursor_path_for_slot_v1(queue, slot, workers)
-    val start_cursor = _worker_unit_pick_cursor_read_slot_v1(queue, slot, workers, total)
+    val start_cursor = _worker_unit_pick_cursor_read_slot_v1(queue, slot, workers, total, batch)
     var visited: [bool] = []
     var vi = 0
     while vi < total:

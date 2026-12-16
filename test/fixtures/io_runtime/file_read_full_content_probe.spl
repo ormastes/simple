@@ -1,0 +1,90 @@
+# Fixture for test/01_unit/lib/io/file_read_full_content_contract_spec.spl.
+# Tracks: smux_owner_jit_file_read_empty_2026-11-04
+#
+# Prints one line per case. Run by the spec under strict JIT
+# (SIMPLE_EXECUTION_MODE=jit SIMPLE_JIT_STRICT=1) and under the interpreter,
+# because the original bug lived only in the JIT lane: the multi-chunk read in
+# FileTextSession.read() appends through text_bytes_concat_checked ->
+# rt_array_concat, and a refused append made file_read_result Err and
+# file_read "", so the smux owner read an empty request file.
+use std.io_runtime.{file_write, file_read, file_read_result, file_read_nullable, file_delete, file_write_bytes, file_read_bytes_result, time_now_unix_micros}
+
+fn ascii_text(n: i64) -> text:
+    # 64-byte lines; the tail is cut to exactly n bytes.
+    val line = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ.\n"
+    var out = ""
+    while out.len() + 64 <= n:
+        out = out + line
+    while out.len() < n:
+        out = out + "x"
+    out
+
+fn report_text(label: text, path: text, want: text):
+    match file_read_result(path):
+        case Ok(got):
+            val same = got == want
+            print "{label} ok len={got.len()} same={same}"
+        case Err(message):
+            print "{label} err {message}"
+
+fn byte_pattern(n: i64) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < n:
+        out.push((i % 256).to_u8())
+        i = i + 1
+    out
+
+fn main():
+    val root = "build/file_read_full_content_probe_" + time_now_unix_micros().to_string() + "_"
+
+    val empty_path = root + "empty.txt"
+    file_write(empty_path, "")
+    report_text("empty", empty_path, "")
+
+    val small_path = root + "small.txt"
+    file_write(small_path, "hello smux owner")
+    report_text("small", small_path, "hello smux owner")
+    print "small file_read={file_read(small_path)}"
+
+    # 8191 ASCII bytes then a 2-byte UTF-8 char: the char straddles the first
+    # 8192-byte read chunk, so decoding only succeeds if the append is exact.
+    val straddle = ascii_text(8191) + "é" + ascii_text(100)
+    val straddle_path = root + "straddle.txt"
+    file_write(straddle_path, straddle)
+    report_text("straddle", straddle_path, straddle)
+
+    # 25600 bytes: three read chunks (8192 + 8192 + 9216), two appends onto a
+    # non-empty head -- the exact path the JIT bug refused.
+    val large = ascii_text(25600)
+    val large_path = root + "large.txt"
+    file_write(large_path, large)
+    report_text("large", large_path, large)
+    print "large file_read_len={file_read(large_path).len()}"
+
+    val bin_path = root + "binary.bin"
+    val bin = byte_pattern(20000)
+    file_write_bytes(bin_path, bin)
+    match file_read_bytes_result(bin_path):
+        case Ok(got):
+            var same = got.len() == bin.len()
+            var i = 0
+            while same and i < got.len():
+                if got[i] != bin[i]: same = false
+                i = i + 1
+            print "binary ok len={got.len()} same={same}"
+        case Err(message):
+            print "binary err {message}"
+
+    val absent_path = root + "absent_never_written.txt"
+    match file_read_result(absent_path):
+        case Ok(got): print "absent ok len={got.len()}"
+        case Err(_): print "absent err"
+    print "absent nullable_none={file_read_nullable(absent_path).is_none()}"
+
+    file_delete(empty_path)
+    file_delete(small_path)
+    file_delete(straddle_path)
+    file_delete(large_path)
+    file_delete(bin_path)
+    print "probe done"

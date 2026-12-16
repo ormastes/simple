@@ -1,0 +1,61 @@
+#!/bin/sh
+# Linux release qualification for TODO 1216. Run in a dedicated checkout.
+# Usage: sh scripts/check/check-library-activation-memory.shs ADMISSION_ENV NEW_DIRECTORY
+set -eu
+umask 077
+die() { echo "activation qualification: $*" >&2; exit 1; }
+[ "$#" = 2 ] || die "expected Stage 2 admission.env and a new evidence directory"
+root=$(git rev-parse --show-toplevel)
+[ "$(pwd -P)" = "$root" ] || die "run from the repository root"
+. "$root/scripts/lib/host.shs"
+spec=test/01_unit/compiler/80.driver/library_unit_activation_v1_spec.spl
+helpers=scripts/check/lib
+mkdir -- "$2" || die "evidence directory must be new"
+out=$(cd -- "$2" && pwd -P)
+mkdir "$out/before" "$out/after"
+write_checksums() {
+    # Preserve the two-space separator in the v1 evidence files.
+    rows=$(host_sha256_batch "$@") || die "could not hash evidence inputs"
+    printf '%s\n' "$rows" | sed "s/$(printf '\t')/  /"
+}
+snapshot() {
+    sh "$helpers/library-activation-admission.shs" "$1" "$2"
+    git status --porcelain --untracked-files=all -- src/lib src/app/simple.sdn src/compiler/simple.sdn src/compiler/00.common/simple.sdn src/compiler_rust/simple.sdn "$spec" test/fixtures/compiler/library_unit >"$2/changes"
+    [ ! -s "$2/changes" ] || die "activation fixtures must match HEAD"
+    git rev-parse HEAD HEAD:src/lib HEAD:test/fixtures/compiler/library_unit >"$2/revision"
+    set -- "$2" src/lib/unit_manifests/*/simple.sdn
+    [ "$#" -eq 56 ] || die "expected 55 unit manifests"
+    dest=$1
+    shift
+    write_checksums "$spec" src/app/simple.sdn src/compiler/simple.sdn src/compiler/00.common/simple.sdn src/compiler_rust/simple.sdn src/lib/simple.sdn "$@" >"$dest/inputs.sha256"
+}
+snapshot "$1" "$out/before"
+candidate=$(cat "$out/before/candidate.path")
+for name in fail holes; do
+    path=build/test_tmp/library_unit_activation_$name
+    [ ! -e "$path" ] && [ ! -L "$path" ] || die "fixture directory in use: $path"
+done
+CAP_REQUIRE=1 CAP_MEM_MAX=6G sh scripts/resource/run_capped.shs \
+    sh "$helpers/library-activation-scope.shs" "$out" \
+    env -i PATH="$PATH" HOME="$HOME" LANG=C.UTF-8 TMPDIR="${TMPDIR:-/tmp}" \
+    SIMPLE_LIB="$root/src" SIMPLE_TEST_RESULT_FILE="$out/result" \
+    "$candidate" run --mode=interpreter "$spec" >"$out/run.log" 2>&1 ||
+    die "capped run failed, see $out"
+[ -s "$out/memory.fields" ] || die "missing scope evidence"
+sh "$helpers/library-activation-cases.shs" "$spec" "$out/run.log" "$out/result"
+snapshot "$1" "$out/after"
+for field in admission.fields candidate.path inputs.sha256 revision; do
+    cmp -s "$out/before/$field" "$out/after/$field" || die "changed during execution: $field"
+done
+(
+    cd "$out"
+    write_checksums before/* after/* events.before events.after memory.fields run.log result >checksums.sha256
+    digest=$(host_sha256_file checksums.sha256) || die "could not hash checksums"
+    [ "${#digest}" = 64 ] || die "invalid checksum length"
+    case "$digest" in *[!0-9a-f]*) die "invalid checksum characters";; esac
+    printf 'schema: simple.library-activation-memory/v1\npassed: 16\nchecksums_sha256: "%s"\n' \
+        "$digest" >qualification.tmp
+    mv qualification.tmp qualification.sdn
+)
+cat "$out/memory.fields"
+echo "PASS 16 activation cases, evidence in $out"

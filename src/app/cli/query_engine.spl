@@ -477,6 +477,36 @@ fn engine_type_at(file: text, line_num: i64, symbol: text) -> i64:
     _print_lines(lines)
     code
 
+fn _query_column_byte_offset(line: text, character_count: i64) -> i64:
+    val byte_count = line.byte_len()
+    var index = 0
+    var seen = 0
+    while index < byte_count:
+        if (line.byte_at(index) & 0xC0) != 0x80:
+            if seen >= character_count:
+                return index
+            seen = seen + 1
+        index = index + 1
+    byte_count
+
+fn query_symbol_at_column_v1(line: text, col: i64) -> text:
+    """Find the ASCII identifier at a 1-based character column."""
+    if col <= 0:
+        return ""
+    val byte_count = line.byte_len()
+    val cursor = _query_column_byte_offset(line, col - 1)
+    if cursor >= byte_count:
+        return ""
+    var start = cursor
+    while start > 0 and _query_ident_byte(line.byte_at(start - 1) as i64):
+        start = start - 1
+    var end_pos = cursor
+    while end_pos < byte_count and end_pos - cursor < 200 and _query_ident_byte(line.byte_at(end_pos) as i64):
+        end_pos = end_pos + 1
+    if end_pos > start:
+        return line.substring(start, end_pos)
+    ""
+
 # Signature help — function params with types, active param index
 fn engine_signature_help_lines(file: text, line_num: i64, col: i64, symbol: text) -> ([text], i64):
     var out: [text] = []
@@ -511,15 +541,16 @@ fn engine_signature_help_lines(file: text, line_num: i64, col: i64, symbol: text
     if col > 0:
         if line_num >= 1 and line_num <= snapshot.lines.len():
             val call_line = snapshot.lines[line_num - 1]
+            val byte_end = _query_column_byte_offset(call_line, col)
             var paren_depth = 0
             var ci = 0
-            while ci < col and ci < call_line.len():
-                val c = call_line.substring(ci, ci + 1)
-                if c == "(":
+            while ci < byte_end:
+                val punctuation = call_line.byte_at(ci)
+                if punctuation == 40:
                     paren_depth = paren_depth + 1
-                elif c == ")":
+                elif punctuation == 41:
                     paren_depth = paren_depth - 1
-                elif c == "," and paren_depth == 1:
+                elif punctuation == 44 and paren_depth == 1:
                     active_param = active_param + 1
                 ci = ci + 1
 

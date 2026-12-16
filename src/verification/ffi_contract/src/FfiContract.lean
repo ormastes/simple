@@ -168,4 +168,27 @@ theorem tag_int_ne_heap : TAG_INT ≠ TAG_HEAP := by decide
 theorem int_never_heap (i : Nat) : rvTag (rvFromInt i) ≠ TAG_HEAP := by
   rw [int_tag]; exact tag_int_ne_heap
 
+/-! ## Plan 8 §9.1 Obligations (Claim Class: ModelOnly)
+    Covers L-BOR-10 (runtime_pin_preserves_alive). -/
+
+structure PinRecord where
+  alive : Bool
+  pinDepth : Nat
+  deriving DecidableEq, Repr
+
+def enterForeignPin (p : PinRecord) : Option PinRecord :=
+  if p.alive then some { p with pinDepth := p.pinDepth + 1 } else none
+
+def tryReleasePinned (p : PinRecord) : PinRecord :=
+  if p.pinDepth = 0 then { p with alive := false } else p
+
+/-- L-BOR-10: Active foreign-call pin keeps resource alive across call and reentrant release attempts. -/
+theorem runtime_pin_preserves_alive (p : PinRecord) (halive : p.alive = true) :
+    ∃ p', enterForeignPin p = some p' ∧ (tryReleasePinned p').alive = true := by
+  simp [enterForeignPin, halive, tryReleasePinned]
+
+example : (tryReleasePinned { alive := true, pinDepth := 1 }).alive = true := rfl
+
+#print axioms runtime_pin_preserves_alive
+
 end FfiContract

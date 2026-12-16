@@ -653,7 +653,7 @@ Options:
   --skip-seed        Require an existing Phase 3+ pure-Simple host compiler and
                      skip Phase 1/2 (exits 2 if none found).
   --path-check       Run alive path check without compiling and exit 0.
-  --compile-mode=<mode>     Phase 3 compile mode for shared builder (shard|file, default: shard)
+  --compile-mode=<mode>     Phase 3 compile mode for shared builder (file|shard, default: file; shard needs SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1)
   --win-config=<cfg>        Windows toolchain config for shared builder (mingw|msvc, default: mingw)
   --simulate-host=<spec>    Simulated <platform>-<cpu> host for --path-check
   --mode=<name>      Pure-Simple build mode: dynload or one-binary
@@ -747,7 +747,7 @@ full_bootstrap=0
 force_from_seed=0
 require_existing_phase3=0
 path_check=0
-compile_mode="${SIMPLE_P3_COMPILE_MODE:-shard}"
+compile_mode="${SIMPLE_P3_COMPILE_MODE:-file}"
 win_config="${SIMPLE_WIN_CONFIG:-mingw}"
 simulate_host="${STAGE3_SIMULATE_HOST:-}"
 stop_after_seed=0
@@ -5305,7 +5305,7 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
       ) || exit 1
     fi
   fi
-  # Per-file native-build timeout for the strict Stage 2 invocation. OPT-IN via
+  # Per-file native-build timeout shared by fresh Stage 2 and Stage 3. OPT-IN via
   # SIMPLE_NATIVE_FILE_TIMEOUT (unset => empty => pinned argv byte-identical),
   # mirroring stage3_timeout_args in resume-stage3-from-admitted.sh, whose
   # stage2 args-hash formula must stay word-for-word identical to this one.
@@ -5482,7 +5482,9 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
   stage3_mir_sharding_env= stage3_frontend_cache=1
   case "${SIMPLE_MIR_SHARDING:-}" in
     '') ;;
-    0|1) stage3_mir_sharding_env="SIMPLE_MIR_SHARDING=${SIMPLE_MIR_SHARDING}" ;;
+    1) [ "${SIMPLE_ALLOW_PHASED_DEBUG_BUILD:-0}" = 1 ] || { echo "error: SIMPLE_MIR_SHARDING=1 is a phased-route debug knob; set SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 to use it" >&2; exit 1; }
+       stage3_mir_sharding_env="SIMPLE_MIR_SHARDING=1" ;;
+    0) stage3_mir_sharding_env="SIMPLE_MIR_SHARDING=0" ;;
     *) echo "error: SIMPLE_MIR_SHARDING must be unset, 0 or 1" >&2; exit 1 ;;
   esac
   # The caller's value (captured at entry): Stage 2 cache setup has since
@@ -5557,6 +5559,7 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
       ${bootstrap_slim_source_args---source src/compositions/core_host_slim} \
       --source src/compiler --source src/app --source src/lib \
       --entry-closure --threads "${selfhost_jobs}" \
+      ${stage2_timeout_args} \
       --cache-dir "${stage3_cache_absolute}" --mode "${bootstrap_mode}" \
       $([ "${NATIVE_LOW_MEMORY}" = 0 ] || printf -- --low-memory) \
       --runtime-path "${stage_runtime_absolute}" \
@@ -6774,6 +6777,7 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
     --source src/compiler --source src/app --source src/lib \
     --entry-closure \
     --threads "${selfhost_jobs}" \
+    ${stage2_timeout_args} \
     --cache-dir "${stage3_cache_absolute}" \
     --mode "${bootstrap_mode}" \
     $([ "${NATIVE_LOW_MEMORY}" = 0 ] || printf -- --low-memory) \

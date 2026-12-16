@@ -1,7 +1,9 @@
 # No-initializer module var of class/enum/imported/later-declared type still defaults to nil
 
 - **Date:** 2026-11-09
-- **Status:** wait-verify (2026-12-08 ARM64 audit; parser/interp specs verified, kernel/noalloc native static-zero proof deferred).
+Status: closed (P2) — verified 2026-12-14 on simple-bootstrap-1.0.0-rc.74-linux-aarch64
+
+> Historical note: previously `wait-verify` (2026-12-08 ARM64 audit; parser/interp specs verified, kernel/noalloc native static-zero proof deferred; owner decision item 14 superseded HIR zero pass and enforces explicit initializer in kernel/noalloc modules).
 - **Parent:** p4p2_flat_parser_noinit_module_var_struct_and_fn_types_2026-10-20 (PR #7871)
 
 The flat parser zero-initializes `var g: S` and `[S; N]` only when `S` is a

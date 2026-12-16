@@ -3,7 +3,7 @@
 # @cover src/app/io/_CliCompile/compile_targets.spl 90%
 
 use std.spec.{describe, it, expect}
-use app.cli.native_build_main.{native_build_worker_failure_lines_v1, native_build_normalize_exit_code,
+use app.cli.native_build_main.{native_build_worker_failure_lines_v1, native_build_worker_timed_out_v1, native_build_normalize_exit_code,
     native_build_missing_output_is_failure_v1, native_build_artifact_valid,
     native_build_worker_success_receipt, native_build_worker_binary_valid}
 use app.io._CliCompile.compile_targets.{cli_simpleos_link_failure_lines_v1}
@@ -45,6 +45,14 @@ describe "native-build worker failure lines":
         val s = joined(native_build_worker_failure_lines_v1(-1, "[TIMEOUT: x]", "simple", 77))
         expect(s).to_contain("timed out after 77s")
         expect(s).to_contain("--timeout")
+    it "reports a timeout for -1 with the Rust runtime's trailing TIMEOUT marker":
+        # stage2 compiler_cli_build 2026-12-16: worker stderr ended "\n\nTIMEOUT\n"
+        # at the 14400 s deadline and was misreported as "exited abnormally".
+        val s = joined(native_build_worker_failure_lines_v1(-1, "[hir-reexport-chase-unresolved] x\n\nTIMEOUT\n", "simple", 14400))
+        expect(s).to_contain("timed out after 14400s")
+        expect(s.contains("exited abnormally")).to_equal(false)
+    it "does not treat a printed TIMEOUT word mid-stream as a timeout":
+        expect(joined(native_build_worker_failure_lines_v1(-1, "TIMEOUT\nmore", "simple", 60))).to_contain("exited abnormally")
     it "falls back to the interpreter/exit-code line for ordinary non-zero exits":
         val s = joined(native_build_worker_failure_lines_v1(1, "", "bin/simple", 60))
         expect(s).to_contain("interpreter: bin/simple (exit code 1)")
@@ -99,3 +107,13 @@ describe "simpleos link failure lines":
     it "reports the error for a missing object file (linker cannot open input)":
         val lines = cli_simpleos_link_failure_lines_v1(1, 1, "ld: cannot find missing.o: No such file")
         expect(joined(lines)).to_contain("missing.o")
+
+describe "native-build worker timeout is not an ICE":
+    it "classifies -1 with the wrapper TIMEOUT marker as a timeout":
+        expect(native_build_worker_timed_out_v1(-1, "[TIMEOUT: 10800s]")).to_equal(true)
+    it "does not classify -1 without the marker as a timeout":
+        expect(native_build_worker_timed_out_v1(-1, "")).to_equal(false)
+    it "does not classify a core dump as a timeout":
+        expect(native_build_worker_timed_out_v1(-1, "[TIMEOUT: x] core dumped")).to_equal(false)
+    it "does not classify a signal exit as a timeout":
+        expect(native_build_worker_timed_out_v1(-139, "[TIMEOUT: x]")).to_equal(false)

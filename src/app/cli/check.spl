@@ -13,9 +13,10 @@
 # out to `simple check`, i.e. to this very handler, so check must do the work
 # in-process. Both problems are removed here.
 
-use compiler.core.parser.{parse_module, parser_has_errors, parser_get_errors}
+use compiler.core.parser.{parse_module_silent_checked, parser_get_errors, parser_warnings_get}
+use compiler.frontend.core.parser_warning_report.{parser_warning_report_file}
 use compiler.core.ast.{ast_reset}
-use compiler.tools.lint.check_diagnostic.{check_semantic_failure_json, check_parser_diagnostic, check_diagnostic_text, check_diagnostic_json}
+use compiler.tools.lint.check_diagnostic.{CheckDiagnostic, check_semantic_failure_json, check_parser_diagnostic, check_diagnostic_text, check_diagnostic_json}
 use std.nogc_sync_mut.io.file_ops.{file_exists}
 use std.io_runtime.{file_read_result}
 use app.io.source_input_diagnostic.{source_input_read_error_text, source_input_read_error_json}
@@ -148,10 +149,41 @@ fn _is_log_option(arg: text) -> bool:
         return true
     arg.starts_with("--progress=")
 
-fn _status_name(total_errors: i64) -> text:
-    if total_errors == 0:
-        return "ok"
-    "error"
+# Hygiene is one repository diagnostic, never an additional source file.
+fn _repo_hygiene_diagnostic(status: i64) -> CheckDiagnostic:
+    CheckDiagnostic(path: ".", code: "E-REPO-HYGIENE",
+        message: "repository hygiene check failed (exit {status})",
+        help: "run sh scripts/check/check-repo-hygiene.shs for details")
+
+# reason: check --json uses raw integer counters, process status and a syntax-only flag at the CLI boundary.
+@allow(primitive_api)
+pub struct CheckSummary:
+    syntax_only: bool
+    files: i64
+    files_checked: i64
+    files_with_errors: i64
+    source_errors: i64
+    warnings_total: i64
+    input_diagnostics: [text]
+    hygiene_exit: i64
+
+pub fn check_summary_json(summary_data: CheckSummary) -> (i64, text):
+    var records = summary_data.input_diagnostics.join(",")
+    var errors = summary_data.source_errors
+    if summary_data.hygiene_exit != 0:
+        errors = errors + 1
+        if records != "":
+            records = records + ","
+        records = records + check_diagnostic_json(_repo_hygiene_diagnostic(summary_data.hygiene_exit))
+    val diagnostics = if records != "": ",\"diagnostics\":[" + records + "]" else: ""
+    val coverage = if summary_data.syntax_only: "syntax-only" else: "semantic"
+    val semantic_complete = if summary_data.syntax_only or errors > 0: "false" else: "true"
+    var result_status = if summary_data.warnings_total > 0: "warning" else: "ok"
+    if errors > 0:
+        result_status = "error"
+    val summary = "{\"command\":\"check\",\"status\":\"{result_status}\",\"coverage\":\"{coverage}\",\"semantic_complete\":{semantic_complete},\"checked\":{summary_data.files_checked},\"files\":{summary_data.files},\"errors\":{errors},\"files_with_errors\":{summary_data.files_with_errors}{diagnostics}}"
+    val status = if errors > 0: 1 else: 0
+    (status, summary)
 
 fn _collect_spl_files(path: text) -> [text]:
     if file_exists(path):
@@ -281,7 +313,9 @@ fn _check_path(path: text, as_json: bool, syntax_only: bool, source_roots: [text
             print sspec_guidance
         return (1, "", 0)
     ast_reset()
-    parse_module(source, path)
+    val parse_failed = parse_module_silent_checked(source, path)
+    if not as_json:
+        parser_warning_report_file(path, parser_warnings_get())
     val errors = parser_get_errors()
     val host_gpu_errors = _host_gpu_lane_lint_errors(source)
     val host_gpu_warnings = _host_gpu_lane_lint_warnings(source)
@@ -291,7 +325,7 @@ fn _check_path(path: text, as_json: bool, syntax_only: bool, source_roots: [text
         if tf.severity == "ERROR":
             literal_tag_errors.push("{tf.code} (line {tf.line_num}, col {tf.col}): {tf.message} — {tf.hint}")
 
-    if errors.len() == 0 and host_gpu_errors.len() == 0 and concurrency_errors.len() == 0 and literal_tag_errors.len() == 0 and not parser_has_errors():
+    if errors.len() == 0 and host_gpu_errors.len() == 0 and concurrency_errors.len() == 0 and literal_tag_errors.len() == 0 and not parse_failed:
         val import_warnings = unresolved_import_diagnostics(source, path, source_roots)
         var import_json: [text] = []
         for warning in import_warnings:
@@ -306,7 +340,7 @@ fn _check_path(path: text, as_json: bool, syntax_only: bool, source_roots: [text
                 val check_errors = compile_result_errors(check_result)
                 val count = if check_errors.len() > 0: check_errors.len() else: 1
                 if as_json:
-                    return (count, check_semantic_failure_json(path, check_errors, import_json), import_warnings.len())
+                    return (count, check_semantic_failure_json(path, check_errors, import_json, source), import_warnings.len())
                 for diagnostic in check_errors:
                     print diagnostic
                 if check_errors.len() == 0:
@@ -415,40 +449,30 @@ fn run_check(args: [text]) -> i64:
     if not as_json:
         print "\nRunning repo hygiene gate..."
     val hygiene_exit = run_repo_hygiene_gate()
-    if hygiene_exit != 0:
-        total_errors = total_errors + 1
-        files_with_errors = files_with_errors + 1
+    if as_json:
+        val (status, summary) = check_summary_json(CheckSummary(
+            syntax_only: syntax_only, files: file_args.len(), files_checked: files_checked,
+            files_with_errors: files_with_errors, source_errors: total_errors,
+            warnings_total: warnings_total, input_diagnostics: input_diagnostics, hygiene_exit: hygiene_exit))
+        print summary
+        return status
 
-    if files_with_errors == 0:
-        if log_opts.progress != "summary" and not as_json:
-            val progress_line = render_progress(log_opts.progress, file_args.len(), file_args.len(), "check")
-            if progress_line != "":
-                print progress_line
-        if as_json:
-            val coverage = if syntax_only: "syntax-only" else: "semantic"
-            val semantic_complete = if syntax_only: "false" else: "true"
-            val result_status = if warnings_total > 0: "warning" else: "ok"
-            val diagnostics = if input_diagnostics.len() > 0: ",\"diagnostics\":[" + input_diagnostics.join(",") + "]" else: ""
-            print "{\"command\":\"check\",\"status\":\"{result_status}\",\"coverage\":\"{coverage}\",\"semantic_complete\":{semantic_complete},\"checked\":{files_checked},\"files\":{file_args.len()},\"errors\":0,\"files_with_errors\":0{diagnostics}}"
-            return 0
-        if warnings_total > 0:
-            print "{warnings_total} warning(s) found in {files_with_warnings} file(s)"
-            return 0
-        if syntax_only:
-            print "\n✓ Syntax-only check passed ({files_checked} file(s)); semantic coverage was not requested"
-        else:
-            print "\n✓ Semantic check passed with complete syntax and semantic coverage ({files_checked} file(s))"
-        return 0
-
-    if log_opts.progress != "summary" and not as_json:
+    if log_opts.progress != "summary":
         val progress_line = render_progress(log_opts.progress, file_args.len(), file_args.len(), "check")
         if progress_line != "":
             print progress_line
-    if as_json:
-        val status = _status_name(total_errors)
-        val coverage = if syntax_only: "syntax-only" else: "semantic"
-        val diagnostics = if input_diagnostics.len() > 0: ",\"diagnostics\":[" + input_diagnostics.join(",") + "]" else: ""
-        print "{\"command\":\"check\",\"status\":\"{status}\",\"coverage\":\"{coverage}\",\"semantic_complete\":false,\"checked\":{files_checked},\"files\":{file_args.len()},\"errors\":{total_errors},\"files_with_errors\":{files_with_errors}{diagnostics}}"
+    if hygiene_exit != 0:
+        print check_diagnostic_text(_repo_hygiene_diagnostic(hygiene_exit))
+    if total_errors > 0:
+        print "\n✗ {total_errors} error(s) found in {files_with_errors} of {files_checked} file(s)"
         return 1
-    print "\n✗ {total_errors} error(s) found in {files_with_errors} of {files_checked} file(s)"
-    1
+    if hygiene_exit != 0:
+        return 1
+    if warnings_total > 0:
+        print "{warnings_total} warning(s) found in {files_with_warnings} file(s)"
+        return 0
+    if syntax_only:
+        print "\n✓ Syntax-only check passed ({files_checked} file(s)); semantic coverage was not requested"
+    else:
+        print "\n✓ Semantic check passed with complete syntax and semantic coverage ({files_checked} file(s))"
+    0

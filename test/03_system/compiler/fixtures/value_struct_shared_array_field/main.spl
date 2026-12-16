@@ -1,0 +1,190 @@
+# Fixture for test/03_system/compiler/value_struct_shared_array_field_spec.spl.
+# Each scenario returns `w.a.data[0] * 10 + snapshot[0]`; value semantics give 11.
+
+struct V:
+    data: [i64]
+
+struct W:
+    a: V
+    b: V
+
+struct O:
+    inner: V
+    n: i64
+
+struct Batch:
+    pixels: [i64]
+
+# One value struct stored in two fields: w.a and w.b are separate copies.
+fn sibling_write() -> i64:
+    val v = V(data: [1, 2])
+    var w = W(a: v, b: v)
+    val b = Batch(pixels: w.a.data)
+    w.b.data[0] = 9
+    w.a.data[0] * 10 + b.pixels[0]
+
+# Control: the sibling holds its own array, so nothing is shared.
+fn separate_write() -> i64:
+    var w = W(a: V(data: [1, 2]), b: V(data: [1, 2]))
+    val b = Batch(pixels: w.a.data)
+    w.b.data[0] = 9
+    w.a.data[0] * 10 + b.pixels[0]
+
+# The source itself is read after the sibling write: it keeps its buffer.
+fn source_read() -> i64:
+    val v = V(data: [1, 2])
+    var w = W(a: v, b: v)
+    w.b.data[0] = 9
+    v.data[0] * 10 + w.a.data[0]
+
+# `var v2 = v` rebinds a copy; writing it must not reach `v`.
+fn rebind_write() -> i64:
+    val v = V(data: [1, 2])
+    var v2 = v
+    v2.data[0] = 9
+    v.data[0] * 10 + v2.data[1] - 1
+
+# `[v, v]`: two elements, two buffers.
+fn array_literal_write() -> i64:
+    val v = V(data: [1, 2])
+    var xs = [v, v]
+    xs[1].data[0] = 9
+    xs[0].data[0] * 10 + v.data[0]
+
+# Field stores `w.a = v; w.b = v` copy like the literal does.
+fn field_store_write() -> i64:
+    val v = V(data: [1, 2])
+    var w = W(a: V(data: [0]), b: V(data: [0]))
+    w.a = v
+    w.b = v
+    w.b.data[0] = 9
+    w.a.data[0] * 10 + v.data[0]
+
+# Writing the source after `val s = v` must not reach the copy.
+fn source_write() -> i64:
+    var v = V(data: [1, 2])
+    val s = v
+    v.data[0] = 9
+    s.data[0] * 10 + v.data[1] - 1
+
+# A nested value struct's array: `var o2 = o` copies `o.inner.data` too.
+fn nested_rebind_write() -> i64:
+    val o = O(inner: V(data: [1, 2]), n: 0)
+    var o2 = o
+    o2.inner.data[0] = 9
+    o.inner.data[0] * 10 + o2.inner.data[1] - 1
+
+# The take-and-put-back idiom `var b = self.builder` .. `self.builder = b`
+# (the compiler's own MirBuilder shape). Each returns
+# `snapshot_len * 10 + builder_len`; value semantics give 12 (101 for `before`, 20 for `indexed`).
+struct Bld:
+    data: [i64]
+
+impl Bld:
+    me emit(x: i64):
+        self.data.push(x)
+
+struct Holder:
+    b: Bld
+
+class Lw:
+    builder: Bld
+    blocks: [Bld]
+
+    # `b` used as a value between take and store back. (`xs.push(b)` aliases
+    # the whole struct on its own: value_struct_container_field_alias_spec.)
+    me snap_value() -> i64:
+        var b = self.builder
+        b.emit(1)
+        val snap = b
+        self.builder = b
+        self.builder.emit(2)
+        snap.data.len() * 10 + self.builder.data.len()
+
+    me snap_literal() -> i64:
+        var b = self.builder
+        b.emit(1)
+        val h = Holder(b: b)
+        self.builder = b
+        self.builder.emit(2)
+        h.b.data.len() * 10 + self.builder.data.len()
+
+    # A copy of the place taken before the take.
+    me snap_before() -> i64:
+        val snap = self.builder
+        var b = self.builder
+        b.emit(1)
+        self.builder = b
+        100 + snap.data.len() * 10 + self.builder.data.len()
+
+    # Indexed take and put-back: the block keeps both pushes.
+    me indexed(i: i64) -> i64:
+        var blk = self.blocks[i]
+        blk.emit(1)
+        self.blocks[i] = blk
+        var blk2 = self.blocks[i]
+        blk2.emit(2)
+        self.blocks[i] = blk2
+        self.blocks[i].data.len() * 10 + self.blocks[1 - i].data.len()
+
+fn fresh_lw() -> Lw:
+    Lw(builder: Bld(data: []), blocks: [Bld(data: []), Bld(data: [])])
+
+# A class node partway down the taken place: `c` names the same Ctx object
+# as `o.ctx`, so its write in the window or its earlier copy must stay apart.
+# Value semantics give 13 (the write) and 112 (the earlier copy).
+class Ctx:
+    builder: Bld
+
+class Own:
+    ctx: Ctx
+
+struct St:
+    obj: Ctx
+    k: i64
+
+fn inner_class_write() -> i64:
+    var o = Own(ctx: Ctx(builder: Bld(data: [])))
+    var c = o.ctx
+    var b = o.ctx.builder
+    b.emit(1)
+    c.builder.emit(5)
+    c.builder.emit(6)
+    o.ctx.builder = b
+    c.builder.data.len() * 10 + b.data.len() + 2
+
+fn inner_class_value_root_write() -> i64:
+    var st = St(obj: Ctx(builder: Bld(data: [])), k: 0)
+    var c = st.obj
+    var b = st.obj.builder
+    b.emit(1)
+    c.builder.emit(5)
+    c.builder.emit(6)
+    st.obj.builder = b
+    c.builder.data.len() * 10 + b.data.len() + 2
+
+fn inner_class_copy_before() -> i64:
+    var o = Own(ctx: Ctx(builder: Bld(data: [])))
+    var c = o.ctx
+    val snap = c.builder
+    var b = o.ctx.builder
+    b.emit(1)
+    o.ctx.builder = b
+    100 + snap.data.len() * 10 + o.ctx.builder.data.len() + 11
+
+fn main():
+    print("separate_write={separate_write()}")
+    print("sibling_write={sibling_write()}")
+    print("source_read={source_read()}")
+    print("rebind_write={rebind_write()}")
+    print("array_literal_write={array_literal_write()}")
+    print("field_store_write={field_store_write()}")
+    print("source_write={source_write()}")
+    print("nested_rebind_write={nested_rebind_write()}")
+    print("put_back_value_use={fresh_lw().snap_value()}")
+    print("put_back_value_literal={fresh_lw().snap_literal()}")
+    print("put_back_copy_before={fresh_lw().snap_before()}")
+    print("put_back_indexed={fresh_lw().indexed(0)}")
+    print("put_back_inner_class={inner_class_write()}")
+    print("put_back_inner_class_value_root={inner_class_value_root_write()}")
+    print("put_back_inner_class_copy_before={inner_class_copy_before()}")

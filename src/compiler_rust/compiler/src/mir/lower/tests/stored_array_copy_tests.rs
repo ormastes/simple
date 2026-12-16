@@ -624,6 +624,82 @@ fn f() -> i64:
     assert_eq!(copies_in(src, "f"), 1);
 }
 
+// fresh_seed_prepare_text_copies_atlas_2026-12-15: a `me` call that touches
+// only other fields is no write of the stored one. Every such call after
+// `Batch(pixels: self.live.pixels)` copied the 4 MB font atlas.
+const OWNER_SRC: &str = "class Pixels:
+    data: [i64]
+
+class Batch:
+    pixels: [i64]
+
+class Renderer:
+    live: Pixels
+    count: i64
+    quads: [i64]
+
+    me bump():
+        self.count = self.count + 1
+        self.quads = [self.count]
+
+    me bump_twice():
+        self.bump()
+        self.bump()
+
+    me poke():
+        self.live.data[0] = 9
+
+    me poke_via_helper():
+        self.bump()
+        self.poke()
+
+    me take_off():
+        var a = self.live.data
+        self.live.data = []
+        a[0] = 9
+        self.live.data = a
+
+    me leak_self():
+        keep(self)
+
+";
+
+fn owner_case(call: &str) -> String {
+    format!(
+        "{OWNER_SRC}fn keep(r: Renderer) -> i64:
+    r.count
+
+fn f() -> i64:
+    var r = Renderer(live: Pixels(data: [1, 2]), count: 0, quads: [])
+    val b = Batch(pixels: r.live.data)
+    r.{call}()
+    b.pixels[0]
+"
+    )
+}
+
+#[test]
+fn owner_method_touching_other_fields_keeps_no_copy() {
+    assert_eq!(copies_in(&owner_case("bump"), "f"), 0);
+    assert_eq!(copies_in(&owner_case("bump_twice"), "f"), 0);
+}
+
+#[test]
+fn owner_method_writing_the_stored_field_copies() {
+    assert_eq!(copies_in(&owner_case("poke"), "f"), 1);
+    assert_eq!(copies_in(&owner_case("poke_via_helper"), "f"), 1);
+}
+
+#[test]
+fn owner_method_taking_the_field_off_copies() {
+    assert_eq!(copies_in(&owner_case("take_off"), "f"), 1);
+}
+
+#[test]
+fn owner_method_letting_self_escape_copies() {
+    assert_eq!(copies_in(&owner_case("leak_self"), "f"), 1);
+}
+
 #[test]
 fn self_rebinding_does_not_end_the_mutation_scan() {
     let src = "fn f() -> i64:
@@ -741,4 +817,1052 @@ fn long_holder_paths_copy_the_store() {
     assert_eq!(copies_in(LONG_PATH_VIA_Q, "f"), 5);
     assert_eq!(copies_in(LONG_PATH_NO_Q, "f"), 3);
     assert_eq!(copies_in(DEEP_STORE_SLOT, "f"), 1);
+}
+
+/// A user method writing its by-value array parameter is a write of the
+/// argument, like a free function (`set_at`), on either side of the store.
+#[test]
+fn method_writing_its_parameter_copies_the_store() {
+    let writer = "class Writer:
+    n: i64
+
+    fn put(data: [i64]):
+        data.push(9)
+
+";
+    let source_side = format!(
+        "{writer}fn f() -> i64:
+    var a = [1, 2]
+    val rows = [a]
+    val w = Writer(n: 0)
+    w.put(a)
+    rows[0][0]
+"
+    );
+    let holder_side = format!(
+        "{writer}fn f() -> i64:
+    var a = [1, 2]
+    val rows = [a]
+    val w = Writer(n: 0)
+    w.put(rows[0])
+    a[0]
+"
+    );
+    assert_eq!(copies_in(&source_side, "f"), 1);
+    assert_eq!(copies_in(&holder_side, "f"), 1);
+}
+
+/// A method that only reads its parameter is not a write: no copy.
+#[test]
+fn method_reading_its_parameter_does_not_copy() {
+    let src = "class Reader:
+    n: i64
+
+    fn first(data: [i64]) -> i64:
+        data[0]
+
+fn f() -> i64:
+    var a = [1, 2]
+    val rows = [a]
+    val w = Reader(n: 0)
+    val x = w.first(a)
+    rows[0][0] + x
+";
+    assert_eq!(copies_in(src, "f"), 0);
+}
+
+const PUTTER: &str = "trait Putter:
+    fn put(d: [i64])
+
+class W:
+    n: i64
+
+impl Putter for W:
+    fn put(d: [i64]):
+        d.push(9)
+
+";
+
+/// Copies in every lowered function whose name starts with `prefix` (a
+/// generic function lowers under a specialized name).
+fn copies_in_prefix(source: &str, prefix: &str) -> usize {
+    let mir = compile_to_mir(source).expect("source must lower to MIR");
+    mir.functions
+        .iter()
+        .filter(|f| f.name.starts_with(prefix))
+        .flat_map(|f| f.blocks.iter().flat_map(|b| &b.instructions))
+        .filter(|i| matches!(i, MirInst::Call { target, .. } if target == &CallTarget::from_name("rt_array_copy")))
+        .count()
+}
+
+/// A trait-typed receiver has no single body to scan: the call is a write.
+#[test]
+fn trait_receiver_method_argument_counts_as_a_write() {
+    let src = format!(
+        "{PUTTER}fn f(p: Putter) -> i64:
+    var a = [1, 2]
+    val rows = [a]
+    p.put(a)
+    rows[0][0]
+"
+    );
+    assert_eq!(copies_in(&src, "f"), 1);
+}
+
+/// A type-parameter receiver resolves to no body either.
+#[test]
+fn generic_receiver_method_argument_counts_as_a_write() {
+    let src = format!(
+        "{PUTTER}fn g<T: Putter>(w: T) -> i64:
+    var a = [1, 2]
+    val rows = [a]
+    w.put(a)
+    rows[0][0]
+
+fn main() -> i64:
+    g(W(n: 0))
+"
+    );
+    assert!(copies_in_prefix(&src, "g") >= 1);
+}
+
+/// A user free function reached through UFCS on a builtin receiver
+/// (`n.fill_into(a)` binds `fill_into(v: i64, xs: [i64])`) writes `xs`, so
+/// the builtin-receiver exemption must not hide it.
+#[test]
+fn ufcs_on_builtin_receiver_writing_its_parameter_copies_the_store() {
+    let src = "fn fill_into(v: i64, xs: [i64]):
+    xs.push(v)
+
+fn f() -> i64:
+    var a = [1, 2]
+    val rows = [a]
+    val n = 9
+    n.fill_into(a)
+    rows[0][0]
+";
+    assert_eq!(copies_in(src, "f"), 1);
+}
+
+/// A call through a function value has no body to scan: it may write.
+#[test]
+fn closure_value_callee_counts_as_a_write() {
+    let src = "fn poke(xs: [i64]):
+    xs.push(9)
+
+fn f() -> i64:
+    var a = [1, 2]
+    val rows = [a]
+    val cb = poke
+    cb(a)
+    rows[0][0]
+";
+    assert_eq!(copies_in(src, "f"), 1);
+}
+
+/// `T.poke(a)` on a type parameter resolves to no single body: a write.
+#[test]
+fn type_param_static_call_counts_as_a_write() {
+    let src = "trait Poker:
+    static fn poke(d: [i64])
+
+class W:
+    n: i64
+
+impl Poker for W:
+    static fn poke(d: [i64]):
+        d.push(9)
+
+fn g<T: Poker>() -> i64:
+    var a = [1, 2]
+    val rows = [a]
+    T.poke(a)
+    rows[0][0]
+
+fn main() -> i64:
+    g<W>()
+";
+    assert_eq!(copies_in(src, "g"), 1);
+}
+
+/// An extern (`rt_*`) callee has no body in this module: it may write.
+#[test]
+fn extern_callee_counts_as_a_write() {
+    let src = "extern fn rt_array_set(arr: [any], index: i64, value: any) -> bool
+
+fn f() -> i64:
+    var a = [1, 2]
+    val rows = [a]
+    rt_array_set(a, 0, 9)
+    rows[0][0]
+";
+    assert_eq!(copies_in(src, "f"), 1);
+}
+
+/// UFCS on a builtin receiver also writes the RECEIVER when the free
+/// function writes its first parameter (`a.my_fill(9)` binds `my_fill(xs, v)`).
+#[test]
+fn ufcs_writing_its_receiver_copies_the_store() {
+    let src = "fn my_fill(xs: [i64], v: i64):
+    xs.push(v)
+
+fn f() -> i64:
+    var a = [1, 2]
+    val rows = [a]
+    a.my_fill(9)
+    rows[0][0]
+";
+    assert_eq!(copies_in(src, "f"), 1);
+}
+
+/// A stored element used as the UFCS RECEIVER of a user function that writes
+/// it (`rows[0].my_fill(9)` binds `my_fill(xs, v)`) writes the holder's slot,
+/// so the stored source `a` needs a private copy or the write leaks into `a`.
+/// A reader receiver on the same slot keeps no copy (the copy is not blanket).
+#[test]
+fn ufcs_writing_a_stored_element_receiver_copies_the_store() {
+    let writer = "fn my_fill(xs: [i64], v: i64):
+    xs.push(v)
+
+fn f() -> i64:
+    var a = [1, 2]
+    var rows = [a]
+    rows[0].my_fill(9)
+    a[0]
+";
+    let reader = "fn my_first(xs: [i64]) -> i64:
+    xs[0]
+
+fn f() -> i64:
+    var a = [1, 2]
+    var rows = [a]
+    val x = rows[0].my_first()
+    a[0] + x
+";
+    assert_eq!(copies_in(writer, "f"), 1);
+    assert_eq!(copies_in(reader, "f"), 0);
+}
+
+/// A UFCS free function that only reads its receiver is not a write.
+#[test]
+fn ufcs_reading_its_receiver_does_not_copy() {
+    let src = "fn my_first(xs: [i64]) -> i64:
+    xs[0]
+
+fn f() -> i64:
+    var a = [1, 2]
+    val rows = [a]
+    val x = a.my_first()
+    rows[0][0] + x
+";
+    assert_eq!(copies_in(src, "f"), 0);
+}
+
+/// release_stage2_parse_rss_jump_7gb_2026-12-14: a callee that only reads
+/// scalar elements and the length of its parameter cannot keep the caller's
+/// buffer, so passing the array is not a store and needs no snapshot, even
+/// when the caller writes the source afterwards.
+#[test]
+fn argument_to_scalar_reader_callee_keeps_no_copy() {
+    let src = "fn slice(bytes: [i64], off: i64, n: i64) -> [i64]:
+    var out: [i64] = []
+    var i = 0
+    while i < n and off + i < bytes.len():
+        out.push(bytes[off + i])
+        i = i + 1
+    out
+
+fn f() -> i64:
+    var a = [1, 2, 3]
+    val s = slice(a, 0, 2)
+    a[1] = 20
+    s[1]
+";
+    assert_eq!(copies_in(src, "f"), 0);
+}
+
+/// The Stage 2 shape: a parameter sliced in a loop while an imported /
+/// extern callee (counted as a possible writer) also takes it. Each slice
+/// call copied the whole buffer and never freed it (TLDR pack open: 0.7 GB
+/// -> 7.1 GB).
+#[test]
+fn parameter_sliced_in_loop_beside_foreign_reader_keeps_no_copy() {
+    let src = "extern fn rt_peek(xs: [i64], at: i64) -> i64
+
+fn slice(bytes: [i64], off: i64, n: i64) -> [i64]:
+    var out: [i64] = []
+    var i = 0
+    while i < n:
+        out.push(bytes[off + i])
+        i = i + 1
+    out
+
+fn open(bytes: [i64]) -> i64:
+    var total = 0
+    var k = 0
+    while k < 100:
+        total = total + rt_peek(bytes, k)
+        val s = slice(bytes, k, 4)
+        total = total + s.len()
+        k = k + 1
+    total
+";
+    assert_eq!(copies_in(src, "open"), 0);
+}
+
+/// The narrowing keeps the retaining case: a callee that also returns or
+/// stores the parameter itself still keeps it.
+#[test]
+fn argument_to_callee_reading_and_returning_param_still_copies() {
+    let src = "fn pick(xs: [i64], i: i64) -> [i64]:
+    if xs[i] > 0:
+        return xs
+    []
+
+fn f() -> i64:
+    var a = [1, 2, 3]
+    val o = pick(a, 0)
+    a[1] = 20
+    o[1]
+";
+    assert_eq!(copies_in(src, "f"), 1);
+}
+
+/// Fable review m1/m3/m4/m9: the scalar-reader exemption applies only when no
+/// other non-scalar argument of the call can reach (and write) the buffer.
+#[test]
+fn reader_beside_another_buffer_argument_still_copies() {
+    let m1 = "fn addret(mut xs: [i64], ys: [i64]) -> i64:
+    xs.push(9)
+    xs.len() * 100 + ys.len()
+
+fn f() -> i64:
+    var b: [i64] = [1, 2]
+    val r = addret(b, b)
+    b.push(3)
+    r
+";
+    assert!(copies_in(m1, "f") >= 1);
+    let m3 = "fn wr(xs: [i64], ys: [i64]) -> i64:
+    xs.push(50)
+    ys.len()
+
+fn f() -> i64:
+    var a: [i64] = [1, 2]
+    val r = wr(a, a)
+    a[1] = 7
+    r
+";
+    assert!(copies_in(m3, "f") >= 1);
+    let m4 = "struct S:
+    data: [i64]
+
+fn g(mut s: S, ys: [i64]) -> i64:
+    s.data.push(9)
+    ys[0] * 100 + ys.len()
+
+fn f() -> i64:
+    var a: [i64] = [1, 2]
+    var s = S(data: a)
+    val r = g(s, s.data)
+    s.data[1] = 7
+    r
+";
+    assert!(copies_in(m4, "f") >= 1);
+    let m9 = "struct H:
+    rows: [[i64]]
+
+fn mix(mut h: H, i: i64, ys: [i64]) -> i64:
+    h.rows[i].push(9)
+    ys.len()
+
+fn f() -> i64:
+    var h = H(rows: [[1, 2]])
+    val r = mix(h, 0, h.rows[0])
+    h.rows[0][0] = 4
+    r
+";
+    assert!(copies_in(m9, "f") >= 1);
+}
+
+// Conservative fallbacks of `owner_method_may_write` (review of #17591): a
+// `me` call on the owner of a stored place keeps the copy whenever its body
+// cannot be proven not to reach the stored path. Each case is paired with a
+// sibling that differs only in the construct under test and keeps no copy.
+const FALLBACK_SRC: &str = "class Pixels:
+    data: [i64]
+
+class Batch:
+    pixels: [i64]
+
+trait Toucher:
+    me touch()
+
+class Renderer:
+    live: Pixels
+    count: i64
+
+    me read_count():
+        val g = self.count
+        self.count = g
+
+    me capture_self():
+        val g = \\x: self.count + x
+        self.count = g(1)
+
+    me countdown(n: i64):
+        if n > 0:
+            self.count = n
+
+    me rec_poke(n: i64):
+        if n > 0:
+            self.rec_poke(n - 1)
+            self.live.data[0] = 9
+
+    me rec_count(n: i64):
+        if n > 0:
+            self.rec_count(n - 1)
+            self.count = n
+
+    me alias_write():
+        var o = self
+        o.live.data[0] = 9
+
+    me alias_other_field():
+        var o = self
+        o.count = 1
+
+impl Toucher for Renderer:
+    me touch():
+        self.count = 2
+
+";
+
+fn fallback_case(call: &str) -> String {
+    format!(
+        "{FALLBACK_SRC}fn f() -> i64:
+    var r = Renderer(live: Pixels(data: [1, 2]), count: 0)
+    val b = Batch(pixels: r.live.data)
+    r.{call}
+    b.pixels[0]
+"
+    )
+}
+
+/// A closure in the method body may run later with `self` captured: kept.
+#[test]
+fn owner_method_with_closure_capturing_self_copies() {
+    assert_eq!(copies_in(&fallback_case("read_count()"), "f"), 0);
+    assert_eq!(copies_in(&fallback_case("capture_self()"), "f"), 1);
+}
+
+/// Recursion through `self` is a write until proven otherwise: a recursive
+/// method writing the stored path in its recursive branch keeps the copy,
+/// and so does one touching only `count` (the recursive edge is provisional
+/// `true`). The non-recursive sibling keeps none.
+#[test]
+fn recursive_owner_method_copies() {
+    assert_eq!(copies_in(&fallback_case("countdown(3)"), "f"), 0);
+    assert_eq!(copies_in(&fallback_case("rec_poke(3)"), "f"), 1);
+    assert_eq!(copies_in(&fallback_case("rec_count(3)"), "f"), 1);
+}
+
+/// `var o = self` lets bare `self` escape the path check: kept even when
+/// the alias writes only another field. (`val o = self` with a write
+/// through `o` is rejected before MIR, W1006.)
+#[test]
+fn owner_method_rebinding_self_copies() {
+    assert_eq!(copies_in(&fallback_case("read_count()"), "f"), 0);
+    assert_eq!(copies_in(&fallback_case("alias_write()"), "f"), 1);
+    assert_eq!(copies_in(&fallback_case("alias_other_field()"), "f"), 1);
+}
+
+/// A method reached through a trait-typed receiver has no single body to
+/// scan, so it counts as a write.
+#[test]
+fn trait_typed_owner_receiver_copies() {
+    let direct = format!(
+        "{FALLBACK_SRC}fn f() -> i64:
+    var r = Renderer(live: Pixels(data: [1, 2]), count: 0)
+    val b = Batch(pixels: r.live.data)
+    r.touch()
+    b.pixels[0]
+"
+    );
+    let via_trait = format!(
+        "{FALLBACK_SRC}fn poke(t: Toucher, b: Batch) -> i64:
+    t.touch()
+    b.pixels[0]
+
+fn f() -> i64:
+    var r = Renderer(live: Pixels(data: [1, 2]), count: 0)
+    val b = Batch(pixels: r.live.data)
+    poke(r, b)
+"
+    );
+    assert_eq!(copies_in(&direct, "f"), 0);
+    assert_eq!(copies_in(&via_trait, "f"), 1);
+}
+
+// stored_array_copy_planner_class_field_aliasing_2026-12-15: two different
+// field paths are disjoint storage only through value steps. Below a class
+// (reference) step they may name the same object, so a write through any
+// place that reaches a `Pixels` object and then `data` may write the stored
+// `r.live.data`.
+const ALIAS_SRC: &str = "class Pixels:
+    data: [i64]
+
+class Other:
+    data: [i64]
+
+struct Batch:
+    pixels: [i64]
+
+class Renderer:
+    live: Pixels
+    shadow: Pixels
+    other: Other
+    count: i64
+
+    me bump():
+        self.count = self.count + 1
+
+    me poke_shadow():
+        self.shadow.data[0] = 9
+
+    me poke_other():
+        self.other.data[0] = 9
+
+    me poke_global():
+        G.data[0] = 9
+
+    me poke_live():
+        self.live.data[0] = 9
+
+var G: Pixels = Pixels(data: [1, 2])
+
+";
+
+fn alias_case(setup: &str, write: &str) -> String {
+    format!(
+        "{ALIAS_SRC}fn poke(mut p: Renderer):
+    p.live.data[0] = 9
+
+fn f() -> i64:
+    var px = Pixels(data: [1, 2])
+    {setup}
+    val b = Batch(pixels: r.live.data)
+    {write}
+    b.pixels[0]
+"
+    )
+}
+
+const SHARED: &str = "var r = Renderer(live: px, shadow: px, other: Other(data: [3]), count: 0)";
+
+#[test]
+fn class_field_alias_written_at_the_call_site_copies() {
+    assert_eq!(copies_in(&alias_case(SHARED, "r.shadow.data[0] = 9"), "f"), 1);
+    assert_eq!(copies_in(&alias_case(SHARED, "r.shadow.data.push(9)"), "f"), 1);
+}
+
+#[test]
+fn class_field_alias_written_by_a_method_copies() {
+    assert_eq!(copies_in(&alias_case(SHARED, "r.poke_shadow()"), "f"), 1);
+}
+
+#[test]
+fn other_local_holding_the_object_written_copies() {
+    assert_eq!(copies_in(&alias_case(SHARED, "px.data[0] = 9"), "f"), 1);
+}
+
+#[test]
+fn global_holding_the_object_written_copies() {
+    let setup = "var r = Renderer(live: G, shadow: px, other: Other(data: [3]), count: 0)";
+    assert_eq!(copies_in(&alias_case(setup, "G.data[0] = 9"), "f"), 1);
+    assert_eq!(copies_in(&alias_case(setup, "r.poke_global()"), "f"), 1);
+}
+
+/// Writes that cannot reach a `Pixels` object's `data` stay precise: a
+/// scalar sibling, an array field of another class, an owner method touching
+/// only those.
+#[test]
+fn class_alias_rule_keeps_unrelated_writes_copy_free() {
+    assert_eq!(copies_in(&alias_case(SHARED, "r.count = 1"), "f"), 0);
+    assert_eq!(copies_in(&alias_case(SHARED, "r.bump()"), "f"), 0);
+    assert_eq!(copies_in(&alias_case(SHARED, "r.other.data[0] = 9"), "f"), 0);
+    assert_eq!(copies_in(&alias_case(SHARED, "r.poke_other()"), "f"), 0);
+    assert_eq!(copies_in(&alias_case(SHARED, "px.data = [7]"), "f"), 0);
+}
+
+/// Another object holding the `Pixels` below its `self` (`r2.live`) writes it
+/// through a method or a callee: the call is a write of the stored array.
+#[test]
+fn holder_of_the_object_written_through_a_call_copies() {
+    let setup = "var r2 = Renderer(live: px, shadow: px, other: Other(data: [3]), count: 0)
+    var r = Renderer(live: px, shadow: px, other: Other(data: [3]), count: 0)";
+    assert_eq!(copies_in(&alias_case(setup, "r2.poke_live()"), "f"), 1);
+    assert_eq!(copies_in(&alias_case(setup, "poke(r2)"), "f"), 1);
+    assert_eq!(copies_in(&alias_case(setup, "r2.bump()"), "f"), 0);
+}
+
+/// Known cost: once a key is set, rebinding the root does not end the scan
+/// (other holders still share the old object), so a write through the
+/// rebound root still copies, although it names a new object.
+#[test]
+fn class_keyed_scan_continues_past_a_root_rebinding() {
+    let src = format!(
+        "{ALIAS_SRC}fn f() -> i64:
+    var px = Pixels(data: [1, 2])
+    val b = Batch(pixels: px.data)
+    px = Pixels(data: [5])
+    px.data[0] = 9
+    b.pixels[0]
+"
+    );
+    assert_eq!(copies_in(&src, "f"), 1);
+}
+
+/// A builtin holder of a `Pixels` object (`Dict<text, Pixels>`,
+/// `Option<Pixels>`) is only read by its non-mutating builtins: no copy.
+#[test]
+fn builtin_holder_reads_keep_no_copy() {
+    let dict = "var r = Renderer(live: px, shadow: px, other: Other(data: [3]), count: 0)
+    var d: Dict<text, Pixels> = {\"k\": px}";
+    let opt = "var r = Renderer(live: px, shadow: px, other: Other(data: [3]), count: 0)
+    val o: Option<Pixels> = Some(px)";
+    assert_eq!(copies_in(&alias_case(dict, "val n = d.len()"), "f"), 0);
+    assert_eq!(copies_in(&alias_case(dict, "val g = d.contains_key(\"k\")"), "f"), 0);
+    assert_eq!(copies_in(&alias_case(opt, "val s = o.is_some()"), "f"), 0);
+}
+
+/// A mutating builtin on a builtin holder of the object stays a write.
+#[test]
+fn builtin_holder_mutation_copies() {
+    let dict = "var r = Renderer(live: px, shadow: px, other: Other(data: [3]), count: 0)
+    var d: Dict<text, Pixels> = {\"k\": px}";
+    assert_eq!(copies_in(&alias_case(dict, "d.remove(\"k\")"), "f"), 1);
+}
+
+// Known gaps of the class-alias rule, recorded in
+// doc/08_tracking/bug/db/stored_array_copy_planner_class_field_aliasing_2026-12-15.sdn.
+const GAP_SRC: &str = "fn poke_g():
+    G.data[0] = 9
+
+fn live_of(r: Renderer) -> Pixels:
+    r.live
+
+fn poke_px(mut p: Pixels):
+    p.data[0] = 9
+
+";
+
+#[test]
+#[ignore = "known gap: a no-argument free function writing the object through a global is not scanned; see stored_array_copy_planner_class_field_aliasing_2026-12-15"]
+fn gap_free_function_writing_a_global_copies() {
+    let setup = "var r = Renderer(live: G, shadow: px, other: Other(data: [3]), count: 0)";
+    let src = format!("{GAP_SRC}{}", alias_case(setup, "poke_g()"));
+    assert_eq!(copies_in(&src, "f"), 1);
+}
+
+#[test]
+#[ignore = "known gap: an object returned by a call (`poke_px(live_of(r))`) has no place root, so the alias it carries is not seen; see stored_array_copy_planner_class_field_aliasing_2026-12-15"]
+fn gap_write_through_a_returned_alias_copies() {
+    let src = format!("{GAP_SRC}{}", alias_case(SHARED, "poke_px(live_of(r))"));
+    assert_eq!(copies_in(&src, "f"), 1);
+}
+
+// Bug value_struct_stored_twice_shares_array_field_2026-12-15: a value-struct
+// local stored or rebound is a store of every array reachable through its
+// value-struct fields. The struct block is already copied (`AggregateCopy`);
+// the array field inside it needs its own buffer when a holder is written.
+const VW: &str = "struct V:\n    data: [i64]\n    n: i64\n\nstruct W:\n    a: V\n    b: V\n\n";
+
+fn with_vw(body: &str) -> String {
+    format!("{VW}{body}")
+}
+
+#[test]
+fn value_struct_stored_twice_with_holder_write_copies_its_array() {
+    let src = with_vw(
+        "fn f() -> i64:\n    val v = V(data: [1, 2], n: 0)\n    var w = W(a: v, b: v)\n    w.b.data[0] = 9\n    w.a.data[0]\n",
+    );
+    // Only the written slot `b` gets a private buffer.
+    assert_eq!(copies_in(&src, "f"), 1);
+}
+
+#[test]
+fn value_struct_rebound_then_written_copies_its_array() {
+    let src = with_vw(
+        "fn f() -> i64:\n    val v = V(data: [1, 2], n: 0)\n    var v2 = v\n    v2.data[0] = 9\n    v.data[0]\n",
+    );
+    assert_eq!(copies_in(&src, "f"), 1);
+}
+
+#[test]
+fn value_struct_repeated_in_array_literal_copies_each_written_slot() {
+    let src = with_vw(
+        "fn f() -> i64:\n    val v = V(data: [1, 2], n: 0)\n    var xs = [v, v]\n    xs[1].data[0] = 9\n    xs[0].data[0]\n",
+    );
+    // Index slots are not told apart, so both elements copy.
+    assert_eq!(copies_in(&src, "f"), 2);
+}
+
+#[test]
+fn value_struct_field_stores_copy_the_written_slot() {
+    let src = with_vw(
+        "fn f() -> i64:\n    val v = V(data: [1, 2], n: 0)\n    var w = W(a: V(data: [0], n: 0), b: V(data: [0], n: 0))\n    w.a = v\n    w.b = v\n    w.b.data[0] = 9\n    w.a.data[0]\n",
+    );
+    assert_eq!(copies_in(&src, "f"), 1);
+}
+
+#[test]
+fn value_struct_stored_twice_never_written_keeps_no_copy() {
+    let src = with_vw(
+        "fn f() -> i64:\n    val v = V(data: [1, 2], n: 0)\n    val w = W(a: v, b: v)\n    var u = v\n    u.n = 3\n    w.a.data[0] + w.b.data[1] + u.n\n",
+    );
+    // A scalar-field write never reaches the shared buffer.
+    assert_eq!(copies_in(&src, "f"), 0);
+}
+
+#[test]
+fn nested_value_struct_rebound_then_written_copies_the_inner_array() {
+    let src = with_vw(
+        "struct O:\n    inner: V\n    k: i64\n\nfn f() -> i64:\n    val o = O(inner: V(data: [1, 2], n: 0), k: 0)\n    var o2 = o\n    o2.inner.data[0] = 9\n    o.inner.data[0]\n",
+    );
+    assert_eq!(copies_in(&src, "f"), 1);
+}
+
+#[test]
+fn value_struct_source_written_after_its_store_copies() {
+    let src = with_vw(
+        "fn f() -> i64:\n    var v = V(data: [1, 2], n: 0)\n    val w = W(a: v, b: v)\n    v.data[0] = 9\n    w.a.data[0] + w.b.data[0]\n",
+    );
+    // Both stored copies must keep the pre-write buffer.
+    assert_eq!(copies_in(&src, "f"), 2);
+}
+
+// Follow-ups: every write form of the holder keeps the copy, and every path
+// that skips the struct copy is either not planned or forced to copy (the
+// lowering fails closed on a planned store that lost its copy).
+
+const VM: &str = "struct V:\n    data: [i64]\n    n: i64\n\nimpl V:\n    me poke():\n        self.data[0] = 9\n\nfn poke_mut(mut x: V):\n    x.data[0] = 9\n\n";
+
+fn with_vm(body: &str) -> String {
+    format!("{VM}{body}")
+}
+
+#[test]
+fn value_struct_rebound_then_me_method_keeps_copy() {
+    let src =
+        with_vm("fn f() -> i64:\n    val v = V(data: [1, 2], n: 0)\n    var v2 = v\n    v2.poke()\n    v.data[0]\n");
+    assert_eq!(copies_in(&src, "f"), 1);
+}
+
+#[test]
+fn value_struct_rebound_then_mut_argument_keeps_copy() {
+    let src =
+        with_vm("fn f() -> i64:\n    val v = V(data: [1, 2], n: 0)\n    var v2 = v\n    poke_mut(v2)\n    v.data[0]\n");
+    assert_eq!(copies_in(&src, "f"), 1);
+}
+
+#[test]
+fn value_struct_rebound_then_field_push_keeps_copy() {
+    let src = with_vm(
+        "fn f() -> i64:\n    val v = V(data: [1, 2], n: 0)\n    var v2 = v\n    v2.data.push(3)\n    v.data.len()\n",
+    );
+    assert_eq!(copies_in(&src, "f"), 1);
+}
+
+#[test]
+fn value_struct_local_reassign_then_written_copies() {
+    let src = with_vw(
+        "fn f() -> i64:\n    val v = V(data: [1, 2], n: 0)\n    var v3 = V(data: [0], n: 0)\n    v3 = v\n    v3.data[0] = 9\n    v.data[0]\n",
+    );
+    assert_eq!(copies_in(&src, "f"), 1);
+}
+
+/// Elided paths lower without tripping the consumed-copy guard: a single
+/// array-literal element and a dict value keep the source block (not planned),
+/// the scalar-read `val s = xs[0]` elides its copy (never written, not planned),
+/// and a returned `[x, x]` moves its last element (nothing runs after it).
+#[test]
+fn value_struct_elided_store_paths_lower_without_guard_error() {
+    let src = with_vw(
+        "fn single() -> i64:\n    val v = V(data: [1, 2], n: 0)\n    var xs = [v]\n    xs[0].data[0] = 9\n    v.data[0]\n\nfn dict() -> i64:\n    val v = V(data: [1, 2], n: 0)\n    var d = {\"x\": v, \"y\": v}\n    d[\"y\"].data[0] = 9\n    d[\"x\"].data[0]\n\nfn scalar_read(xs: [V]) -> i64:\n    val s = xs[0]\n    s.n\n\nfn pair(x: V) -> [V]:\n    [x, x]\n",
+    );
+    assert_eq!(copies_in(&src, "single"), 0);
+    assert_eq!(copies_in(&src, "dict"), 0);
+    assert_eq!(copies_in(&src, "scalar_read"), 0);
+    assert_eq!(copies_in(&src, "pair"), 0);
+}
+
+/// A planned store whose struct copy would be elided keeps it: `[v, v]` in a
+/// literal whose holder is written, with `v` a by-value parameter.
+#[test]
+fn value_struct_planned_param_dup_in_array_literal_copies() {
+    let src = with_vw("fn f(v: V) -> i64:\n    var xs = [v, v]\n    xs[1].data[0] = 9\n    xs[0].data[0]\n");
+    assert_eq!(copies_in(&src, "f"), 2);
+}
+
+const VO: &str = "struct V:\n    data: [i64]\n    n: i64\n\nstruct O:\n    inner: V\n    k: i64\n\n";
+
+/// `var b = o.inner; ..b..; o.inner = b` is a take-and-put-back, not a dup
+/// place (the compiler's own `var b = self.builder` .. `self.builder = b`).
+#[test]
+fn value_struct_take_and_put_back_keeps_no_copy() {
+    let src = format!(
+        "{VO}fn f() -> i64:\n    var o = O(inner: V(data: [1, 2], n: 0), k: 0)\n    var b = o.inner\n    b.data[0] = 9\n    b.data.push(3)\n    o.inner = b\n    o.inner.data[0]\n"
+    );
+    assert_eq!(copies_in(&src, "f"), 0);
+}
+
+#[test]
+fn value_struct_put_back_with_root_read_between_copies() {
+    let src = format!(
+        "{VO}fn f() -> i64:\n    var o = O(inner: V(data: [1, 2], n: 0), k: 0)\n    var b = o.inner\n    b.data[0] = 9\n    val seen = o.inner.data[0]\n    o.inner = b\n    seen\n"
+    );
+    assert_eq!(copies_in(&src, "f"), 1);
+}
+
+#[test]
+fn value_struct_put_back_with_early_return_between_copies() {
+    let src = format!(
+        "{VO}fn f(c: bool) -> i64:\n    var o = O(inner: V(data: [1, 2], n: 0), k: 0)\n    var b = o.inner\n    b.data[0] = 9\n    if c:\n        return 0\n    o.inner = b\n    o.inner.data[0]\n"
+    );
+    assert_eq!(copies_in(&src, "f"), 1);
+}
+
+/// `val e: V? = xs[0]` copies nothing (the binding is an Option), so it is
+/// not planned; planning it left an unconsumed entry in the compiler's own
+/// `MirLowering.lower_module_guarded_v1`.
+#[test]
+fn value_struct_bound_as_option_is_not_planned() {
+    let src = format!(
+        "{VO}fn f() -> i64:\n    var xs = [V(data: [1, 2], n: 0)]\n    val e: V? = xs[0]\n    xs[0].data[0] = 9\n    if val Some(v) = e:\n        return v.data[0]\n    0\n"
+    );
+    assert_eq!(copies_in(&src, "f"), 0);
+}
+
+/// The reassigning form `b = o.inner` .. `o.inner = b` is a put-back too.
+#[test]
+fn value_struct_reassign_take_and_put_back_keeps_no_copy() {
+    let src = format!(
+        "{VO}fn f() -> i64:\n    var o = O(inner: V(data: [1, 2], n: 0), k: 0)\n    var b = o.inner\n    b.data[0] = 9\n    o.inner = b\n    b = o.inner\n    b.data.push(3)\n    o.inner = b\n    o.inner.data[0]\n"
+    );
+    assert_eq!(copies_in(&src, "f"), 0);
+}
+
+/// A store back whose taken local is still written afterwards is a real
+/// store: `o.inner` must not see the later write through `b`.
+#[test]
+fn value_struct_store_back_with_later_write_copies() {
+    let src = format!(
+        "{VO}fn f() -> i64:\n    var o = O(inner: V(data: [1, 2], n: 0), k: 0)\n    var b = o.inner\n    b.data[0] = 9\n    o.inner = b\n    b.data[1] = 7\n    o.inner.data[1]\n"
+    );
+    assert_eq!(copies_in(&src, "f"), 1);
+}
+
+/// Reading another scalar field of the root between take and store back
+/// keeps the put-back; reading the root as a whole does not.
+#[test]
+fn value_struct_put_back_with_disjoint_field_read_keeps_no_copy() {
+    let ok = format!(
+        "{VO}fn f() -> i64:\n    var o = O(inner: V(data: [1, 2], n: 0), k: 4)\n    var b = o.inner\n    b.data.push(o.k)\n    o.inner = b\n    o.inner.data[2]\n"
+    );
+    assert_eq!(copies_in(&ok, "f"), 0);
+    let whole = format!(
+        "{VO}fn g(o: O) -> i64:\n    o.k\n\nfn f() -> i64:\n    var o = O(inner: V(data: [1, 2], n: 0), k: 4)\n    var b = o.inner\n    b.data.push(g(o))\n    o.inner = b\n    o.inner.data[2]\n"
+    );
+    assert_eq!(copies_in(&whole, "f"), 1);
+}
+
+/// `b` used as a value between take and store back keeps a second holder of
+/// the taken buffers, so the take copies (`val snap = b`, `xs.push(b)`,
+/// `O(inner: b, ..)`).
+#[test]
+fn value_struct_put_back_with_taken_local_used_as_value_copies() {
+    for between in [
+        "val snap = b",
+        "var xs = [V(data: [0], n: 0)]\n    xs.push(b)",
+        "val w = O(inner: b, k: 1)",
+    ] {
+        let src = format!(
+            "{VO}fn f() -> i64:\n    var o = O(inner: V(data: [1, 2], n: 0), k: 0)\n    var b = o.inner\n    b.data.push(1)\n    {between}\n    o.inner = b\n    o.inner.data.push(2)\n    0\n"
+        );
+        assert!(copies_in(&src, "f") >= 1, "{between}");
+    }
+}
+
+/// A copy of `P` made before the take is still copied: writes through the
+/// taken local are writes to `P` that the scans through the root miss.
+#[test]
+fn value_struct_copy_before_take_and_put_back_copies() {
+    let src = format!(
+        "{VO}fn f() -> i64:\n    var o = O(inner: V(data: [1, 2], n: 0), k: 0)\n    val snap = o.inner\n    var b = o.inner\n    b.data.push(1)\n    o.inner = b\n    snap.data.len()\n"
+    );
+    assert!(copies_in(&src, "f") >= 1);
+}
+
+/// A second name of a class root used in the window refuses the put-back.
+#[test]
+fn value_struct_put_back_with_class_root_alias_in_window_copies() {
+    let src = format!(
+        "{VO}class C:\n    inner: V\n    k: i64\n\nfn f() -> i64:\n    var c = C(inner: V(data: [1, 2], n: 0), k: 0)\n    var alias = c\n    var b = c.inner\n    b.data.push(1)\n    alias.inner.data.push(5)\n    c.inner = b\n    c.inner.data.len()\n"
+    );
+    assert!(copies_in(&src, "f") >= 1);
+}
+
+const VQ: &str = "struct V:\n    data: [i64]\n    n: i64\n\nstruct Q:\n    blocks: [V]\n    k: i64\n\n";
+
+/// `var blk = q.blocks[i]; ..; q.blocks[i] = blk` with `i` fixed in the
+/// window is a put-back; a rebound index or a different slot is not.
+#[test]
+fn value_struct_indexed_take_and_put_back() {
+    let ok = format!(
+        "{VQ}fn f(i: i64) -> i64:\n    var q = Q(blocks: [V(data: [1], n: 0), V(data: [2], n: 0)], k: 0)\n    var blk = q.blocks[i]\n    blk.data.push(3)\n    q.blocks[i] = blk\n    q.blocks[i].data.len()\n"
+    );
+    assert_eq!(copies_in(&ok, "f"), 0);
+    let rebound = format!(
+        "{VQ}fn f(j: i64) -> i64:\n    var i = j\n    var q = Q(blocks: [V(data: [1], n: 0), V(data: [2], n: 0)], k: 0)\n    var blk = q.blocks[i]\n    blk.data.push(3)\n    i = 1 - i\n    q.blocks[i] = blk\n    q.blocks[0].data.len()\n"
+    );
+    assert!(copies_in(&rebound, "f") >= 1);
+    let other = format!(
+        "{VQ}fn f() -> i64:\n    var q = Q(blocks: [V(data: [1], n: 0), V(data: [2], n: 0)], k: 0)\n    var blk = q.blocks[0]\n    blk.data.push(3)\n    q.blocks[1] = blk\n    q.blocks[0].data.len()\n"
+    );
+    assert!(copies_in(&other, "f") >= 1);
+}
+
+const LW: &str = "struct LocalId:\n    id: i64\n\nstruct Bld:\n    data: [i64]\n\nimpl Bld:\n    me emit_call(op: text, args: [LocalId], ty: text) -> LocalId?:\n        self.data.push(args.len())\n        Some(LocalId(id: self.data.len()))\n\n    me new_temp(ty: text) -> LocalId:\n        self.data.push(0)\n        LocalId(id: self.data.len())\n\nclass Lw:\n    builder: Bld\n    flag: bool\n\n";
+
+/// The compiler's own MirBuilder shape: method results kept in locals
+/// (`LocalId`, `LocalId?`), struct-literal and array arguments, an early
+/// return before the take. Every take is a put-back: no copy.
+#[test]
+fn compiler_builder_take_and_put_back_shapes_keep_no_copy() {
+    let src = format!(
+        "{LW}impl Lw:\n    me ensure(v: LocalId) -> LocalId:\n        if v.id == 3:\n            return v\n        val op = \"rt_x\"\n        var b = self.builder\n        val res = b.emit_call(op, [LocalId(id: v.id)], \"str\")\n        self.builder = b\n        var raw = v\n        if val l = res:\n            raw = l\n        var b2 = self.builder\n        val t = b2.new_temp(if self.flag: \"i64\" else: \"str\")\n        self.builder = b2\n        t\n\nfn main():\n    var l = Lw(builder: Bld(data: []), flag: true)\n    l.ensure(LocalId(id: 1))\n"
+    );
+    assert_eq!(copies_in_prefix(&src, "Lw"), 0);
+}
+
+/// MirBuilder's block update: `var block = self.blocks[i]`, a field rewrite
+/// that returns its own push result to the slot, then `self.blocks[i] = block`.
+#[test]
+fn builder_block_indexed_put_back_keeps_no_copy() {
+    let src = "struct Blk:\n    id: i64\n    insts: [i64]\n\nclass Mb:\n    blocks: [Blk]\n    current: i64\n    pending: [i64]\n\nimpl Mb:\n    me flush(x: i64):\n        for i in 0..self.blocks.len():\n            if self.blocks[i].id == self.current:\n                var block = self.blocks[i]\n                block.insts = block.insts.push(x)\n                self.blocks[i] = block\n                break\n        var entry = self.blocks[0]\n        entry.insts = entry.insts.push(x)\n        self.blocks[0] = entry\n\nfn main():\n    var m = Mb(blocks: [Blk(id: 0, insts: [])], current: 0, pending: [1])\n    m.flush(2)\n";
+    assert_eq!(copies_in_prefix(src, "Mb"), 0);
+}
+
+const VC: &str = "struct V:\n    data: [i64]\n    n: i64\n\nclass Ctx:\n    builder: V\n\nclass Own:\n    ctx: Ctx\n\nstruct St:\n    obj: Ctx\n    k: i64\n\n";
+
+/// A class node partway down the taken place (`o.ctx.builder`, `st.obj.builder`)
+/// can have another name (`c: Ctx`) that writes the place in the window.
+#[test]
+fn value_struct_put_back_with_inner_class_alias_in_window_copies() {
+    let own = format!(
+        "{VC}fn f() -> i64:\n    var o = Own(ctx: Ctx(builder: V(data: [1], n: 0)))\n    var c = o.ctx\n    var b = o.ctx.builder\n    b.data.push(1)\n    c.builder.data.push(5)\n    o.ctx.builder = b\n    o.ctx.builder.data.len()\n"
+    );
+    assert!(copies_in(&own, "f") >= 1);
+    let st = format!(
+        "{VC}fn f() -> i64:\n    var st = St(obj: Ctx(builder: V(data: [1], n: 0)), k: 0)\n    var c = st.obj\n    var b = st.obj.builder\n    b.data.push(1)\n    c.builder.data.push(5)\n    st.obj.builder = b\n    st.obj.builder.data.len()\n"
+    );
+    assert!(copies_in(&st, "f") >= 1);
+}
+
+/// A copy made before the take through another name of an inner class
+/// object (`val snap = c.builder`) is copied.
+#[test]
+fn value_struct_copy_through_inner_class_alias_before_take_copies() {
+    let src = format!(
+        "{VC}fn f() -> i64:\n    var o = Own(ctx: Ctx(builder: V(data: [1], n: 0)))\n    var c = o.ctx\n    val snap = c.builder\n    var b = o.ctx.builder\n    b.data.push(1)\n    o.ctx.builder = b\n    snap.data.len()\n"
+    );
+    assert!(copies_in(&src, "f") >= 1);
+}
+
+/// With a global that can hold a class object on the taken place, a call in
+/// the window may write the place through it: no put-back.
+#[test]
+fn value_struct_put_back_with_call_and_reaching_global_copies() {
+    let src = format!(
+        "{VC}var G: Ctx? = nil\n\nfn poke():\n    if val g = G:\n        g.builder.data.push(9)\n\nfn f() -> i64:\n    var o = Own(ctx: Ctx(builder: V(data: [1], n: 0)))\n    var b = o.ctx.builder\n    b.data.push(1)\n    poke()\n    o.ctx.builder = b\n    o.ctx.builder.data.len()\n"
+    );
+    assert!(copies_in(&src, "f") >= 1);
+    let no_global = format!(
+        "{VC}fn poke() -> i64:\n    3\n\nfn f() -> i64:\n    var o = Own(ctx: Ctx(builder: V(data: [1], n: 0)))\n    var b = o.ctx.builder\n    b.data.push(poke())\n    o.ctx.builder = b\n    o.ctx.builder.data.len()\n"
+    );
+    assert_eq!(copies_in(&no_global, "f"), 0);
+}
+
+/// Bug stored_array_copy_arg_passed_twice_to_storing_callee_2026-12-15: the
+/// call result holds every kept argument, so its holder is their holder.
+const MK2: &str = "struct P2:
+    a: [i64]
+    b: [i64]
+
+fn mk(a: [i64], b: [i64]) -> P2:
+    P2(a: a, b: b)
+
+fn sum2(a: [i64], b: [i64]) -> i64:
+    a[0] + b[1] + a.len()
+
+";
+
+#[test]
+fn same_array_passed_twice_to_storing_callee_copies_when_result_written() {
+    let src = format!("{MK2}fn f() -> i64:\n    val v = [1, 2]\n    var w = mk(v, v)\n    w.b[0] = 9\n    w.a[0]\n");
+    assert_eq!(copies_in(&src, "f"), 2);
+}
+
+#[test]
+/// The result may still leave the function, so its second handle is copied.
+fn same_array_passed_twice_with_unwritten_result_copies_the_second() {
+    let src = format!("{MK2}fn f() -> i64:\n    val v = [1, 2]\n    val w = mk(v, v)\n    w.a[0] + w.b[1]\n");
+    assert_eq!(copies_in(&src, "f"), 1);
+}
+
+#[test]
+fn same_array_passed_twice_to_reading_callee_keeps_no_copy() {
+    let src = format!("{MK2}fn f() -> i64:\n    var v = [1, 2]\n    var n = sum2(v, v)\n    n = n + 1\n    n\n");
+    assert_eq!(copies_in(&src, "f"), 0);
+}
+
+#[test]
+fn same_array_passed_twice_into_a_returned_result_copies() {
+    let src = format!("{MK2}fn f(v: [i64]) -> P2:\n    mk(v, v)\n");
+    assert_eq!(copies_in(&src, "f"), 1);
+}
+
+#[test]
+fn distinct_fields_passed_into_a_returned_result_keep_no_copy() {
+    let src = format!("{MK2}fn f(w: P2) -> P2:\n    mk(w.a, w.b)\n");
+    assert_eq!(copies_in(&src, "f"), 0);
+}
+
+#[test]
+fn kept_argument_copies_when_result_written_and_source_read() {
+    let src = format!("{MK2}fn f() -> i64:\n    val v = [1, 2]\n    var w = mk(v, [0])\n    w.a[0] = 9\n    v[0]\n");
+    assert_eq!(copies_in(&src, "f"), 1);
+}
+
+#[test]
+fn argument_iterated_into_a_fresh_result_keeps_no_copy() {
+    let src = "fn fresh_from(xs: [i64]) -> [i64]:
+    var out: [i64] = []
+    for x in xs:
+        out.push(x + 1)
+    out
+
+fn f(xs: [i64]) -> [i64]:
+    var out = fresh_from(xs)
+    out.push(0)
+    out
+";
+    assert_eq!(copies_in(src, "f"), 0);
+}
+
+#[test]
+fn same_array_passed_twice_inside_a_nested_call_copies_the_second() {
+    let src = format!("{MK2}fn total(p: P2) -> i64:\n    p.a[0] + p.b[0]\n\nfn f() -> i64:\n    val v = [1, 2]\n    val n = total(mk(v, v))\n    n\n");
+    assert_eq!(copies_in(&src, "f"), 1);
 }

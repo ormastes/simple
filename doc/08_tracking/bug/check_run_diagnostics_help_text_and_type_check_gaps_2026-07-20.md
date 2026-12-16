@@ -139,3 +139,32 @@ parser errors. Before the fix it produced raw parse text and only E0001 in
 JSON. Afterward it printed E0002 with help and the JSON summary retained both
 errors. Two CLI integration examples cover those paths. The full public CLI
 and semantic type mismatch contract still need source-matched verification.
+
+## 2026-12-15 public check JSON summary diagnostics
+
+On release `831dc339f94` the original two findings are already fixed on the
+seed-dispatched `simple check` path (`src/app/cli/check_entry.spl` plus the
+`src/app/check/main.spl` worker): `val x: i64 = "text"` and
+`fn value() -> bool: return 1` report `error[E1003]` with expected/found and
+`= help: change the annotation or use a value with the declared type`, and the
+E0001/E0002/W0410 paths print their `= help:` lines.
+
+The remaining RED was the JSON summary of public `check --json`: the entry
+printed the worker's summary line, which has no `diagnostics` array, while
+`app.cli.check.run_check` (the full-CLI handler) does emit one. A missing input
+and a parse error therefore vanished from the summary
+(`check_diagnostics_contract_spec` 13/15). The entry now appends, in file
+order, the shared E0001 record (`source_input_read_error_json`) for an
+unreadable input or the worker's `check-diagnostic` records for each failed
+terminal run; summaries with no failure records stay byte-identical. 15/15
+after.
+
+Still open:
+- `simple run <missing.spl>` on the Rust seed prints
+  `error: compile failed: io: Cannot read ...` (a `compile failed` map_err in
+  `src/compiler_rust/driver/src/exec_core.rs`) with no E0001 or help. The seed
+  classifier `classify_cli_error` (`src/compiler_rust/driver/src/cli/basic.rs:670`)
+  only maps a `failed to read ` prefix to E0001, so this needs a seed source
+  fix plus a seed redeploy, not just a redeploy.
+- The self-hosted `run_check` path was not exercised on this host (no
+  deployed full pure-Simple CLI).

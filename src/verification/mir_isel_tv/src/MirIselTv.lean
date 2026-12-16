@@ -356,7 +356,13 @@ theorem drop_semantics_differ :
     evalMachine (dropLower advSrc) (encode (fun _ => 0)) 2
       ≠ evalMir advSrc (fun _ => 0) 2 := by decide
 
-/-! ## 11. Disclosed axiom footprint (must print only Lean-core axioms) -/
+/-! ## 11. Plan 8 §9.1 Obligations & Disclosed axiom footprint (must print only Lean-core axioms)
+    Covers L-CG-01 (isel_sound_subset). Claim Class: ModelOnly. -/
+
+/-- L-CG-01: Validated machine instruction selection preserves Mir register state modulo encode. -/
+theorem isel_sound_subset (p : Mir) (m : List MInstr) (h : validate p m = true) :
+    ∀ env, evalMachine m (encode env) = encode (evalMir p env) :=
+  validate_sound p m h
 
 #print axioms lower_sound
 #print axioms lower_sound_env
@@ -365,5 +371,6 @@ theorem drop_semantics_differ :
 #print axioms wrap_overflow
 #print axioms adv_rejected
 #print axioms drop_rejected
+#print axioms isel_sound_subset
 
 end MirIselTv

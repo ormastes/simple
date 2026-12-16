@@ -427,6 +427,8 @@ impl HirLowering:
                     if bare_elems.len() > 0:
                         self.fn_tuple_returns[name] = bare_elems
             val declared_function = self.symbols.define(name, SymbolKind.Function, fn_type, decl_span, decl_visibility, false, mod_name)
+            if fn_decl.is_mutable and not fn_decl.is_static:
+                self.free_me_function_symbols[declared_function.id] = true
             self.symbols.mark_generic_callable(declared_function, fn_decl.type_params.len())
             self.prescan_generic_function_return(declared_function, fn_decl)
             self.bind_source_declaration_origin_v1(source_intents, declared_function, "function", name)
@@ -451,6 +453,7 @@ impl HirLowering:
                     if hir_const_type_settled(shape_t):
                         constant_type = Some(shape_t)
             val declared_constant = self.symbols.define(name, SymbolKind.Const, constant_type, decl_span, decl_visibility, false, mod_name)
+            self.local_annotation_provenance[declared_constant.id] = constant.has_type_
             self.bind_source_declaration_origin_v1(source_intents, declared_constant, "constant", name)
             if not constant.is_mutable:
                 match constant.value.kind:
@@ -459,6 +462,37 @@ impl HirLowering:
                         self.scalar_const_pattern_values = self.scalar_const_pattern_values.push(constant_value)
                     case _: ()
             idx = idx + 1
+
+        # Predeclare trait methods before function/class/struct bodies lower so
+        # calls to same-file trait receivers, bounded type params, and static
+        # trait methods resolve parameter widths during body lowering.
+        var trait_method_idx = 0
+        while trait_method_idx < trait_keys.len():
+            val tname = trait_keys[trait_method_idx]
+            if module_traits.has(tname):
+                val trait_decl: ParserTrait = module_traits[tname]
+                val trait_sym = self.symbols.lookup_or_invalid(tname)
+                if trait_sym.is_valid():
+                    val saved_trait_assoc_names = self.current_trait_assoc_names
+                    var pre_assoc_names: [text] = []
+                    for raw_at in trait_decl.assoc_types:
+                        val at_decl: AssocTypeDecl = raw_at
+                        pre_assoc_names.push(at_decl.name)
+                    self.current_trait_assoc_names = pre_assoc_names
+                    val saved_trait_self = self.current_method_self_type
+                    self.current_method_self_type = Some(HirType(kind: HirTypeKind.Named(trait_sym, []), span: trait_decl.span))
+                    for method in trait_decl.methods:
+                        val method_name = self.symbols.method_symbol_name(trait_sym, method.name)
+                        if not self.symbols.lookup_or_invalid(method_name).is_valid():
+                            val method_kind = if method.is_static: SymbolKind.Function else: SymbolKind.Method
+                            var method_type: HirType? = None
+                            if trait_decl.type_params.len() == 0:
+                                method_type = self.declared_callable_type(method, Some(trait_sym))
+                            val declared_trait_method = self.symbols.define(method_name, method_kind, method_type, method.span, decl_visibility, false, mod_name)
+                            self.record_call_arity_row(declared_trait_method.id, method, not method.is_static)
+                    self.current_method_self_type = saved_trait_self
+                    self.current_trait_assoc_names = saved_trait_assoc_names
+            trait_method_idx = trait_method_idx + 1
 
         # Declare impl methods
         var impl_idx = 0
@@ -832,9 +866,14 @@ impl HirLowering:
         var depth = 0
         var inner_start = 0
         var i = 0
-        val n = value.len()
+        # ASCII braces cannot occur inside a UTF-8 continuation byte.
+        # Keep delimiter bounds in bytes for the substring below.
+        val n = value.byte_len()
         while i < n:
-            val ch = value[i:i + 1]
+            val ch = match value.byte_at(i):
+                case 123: "{"
+                case 125: "}"
+                case _: ""
             if depth == 0 and ch == "{":
                 depth = 1
                 inner_start = i + 1

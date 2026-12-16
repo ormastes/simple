@@ -119,11 +119,18 @@ class ConnStream:
 
             if self.kind == "tcp":
                 val tcp = self.tcp_stream.unwrap()
+                # TcpStream errors are IoError and its lines keep the
+                # terminator; this method returns text errors and strips it.
                 match tcp.read_line_bounded(max_bytes):
                     Err(e):
                         self.open = false
-                        return Err(e)
-                    Ok(line):
+                        return Err(e.message)
+                    Ok(raw):
+                        var line = raw
+                        if line.ends_with("\n"):
+                            line = line[0:line.len() - 1]
+                        if line.ends_with("\r"):
+                            line = line[0:line.len() - 1]
                         return Ok(line)
             else:
                 val chunk = tls_serve_loop_read(self.tls_handle, 4096)
@@ -146,10 +153,11 @@ class ConnStream:
         """Read exactly n bytes (as text) from the stream."""
         if self.kind == "tcp":
             val tcp = self.tcp_stream.unwrap()
-            match tcp.read_exact(n):
+            # TcpStream.read_exact yields [u8]; text goes through read_bytes.
+            match tcp.read_bytes(n as i32):
                 Err(e):
                     self.open = false
-                    return Err(e)
+                    return Err(e.message)
                 Ok(data):
                     return Ok(data)
         else:
@@ -176,10 +184,11 @@ class ConnStream:
         """Read exactly n bytes as a byte array from the stream."""
         if self.kind == "tcp":
             val tcp = self.tcp_stream.unwrap()
-            match tcp.read(n):
+            # read(n) may return fewer than n bytes; this method is exact.
+            match tcp.read_exact(n):
                 Err(e):
                     self.open = false
-                    return Err(e)
+                    return Err(e.message)
                 Ok(data):
                     return Ok(data)
         else:
@@ -196,10 +205,11 @@ class ConnStream:
             return Err("connection closed")
         if self.kind == "tcp":
             val tcp = self.tcp_stream.unwrap()
-            match tcp.write_all(data):
+            # TcpStream.write_all takes [u8]; text goes through write_text.
+            match tcp.write_text(data):
                 Err(e):
                     self.open = false
-                    return Err(e)
+                    return Err(e.message)
                 Ok(()):
                     return Ok(())
         else:
@@ -218,7 +228,7 @@ class ConnStream:
             match tcp.write_all(data):
                 Err(e):
                     self.open = false
-                    return Err(e)
+                    return Err(e.message)
                 Ok(()):
                     return Ok(())
         else:

@@ -23,12 +23,12 @@ pub(crate) use core::{
     reject_typed_literal_args_for_slice, reject_typed_literal_args_with_self, captured_env_with_live_globals,
     exec_function,
     exec_function_with_bound_args, exec_function_with_captured_env, exec_function_with_values,
-    exec_function_with_values_and_self, exec_lambda, write_back_borrow_arguments, execute_function_body,
+    exec_function_with_values_and_self, exec_ufcs_function_with_values, exec_lambda, write_back_borrow_arguments, execute_function_body,
     instantiate_class, instantiate_class_with_def, noinit_named_type_default, publish_and_repoint, publish_before_block_clone,
     publish_live_bound_globals, refresh_live_bound_globals, sync_live_bound_globals, sync_owned_captured_globals,
     ProceedContext, IN_NEW_METHOD,
 };
-pub(crate) use core::function_exec::merge_shared_collection_fields;
+pub(crate) use core::function_exec::{merge_shared_collection_fields, write_back_method_identifier_arg, plain_method_value_receiver, publish_method_receiver, note_receiver_field_replacement, clear_plain_method_self_writes, take_param_forwards, note_forwarded_replacements, forward_receiver_replacements};
 pub(crate) use core::bitfield_support::instantiate_bitfield_from_args;
 
 use std::sync::Arc;
@@ -1362,6 +1362,30 @@ fn provable_class_rejection(
     None
 }
 
+/// The evaluated values with every positional `x.?` argument replaced by its
+/// presence bool (`Nil` -> false, anything else -> true), for overload
+/// selection only. `None` when no `.?` argument exists or the values cannot be
+/// aligned with the argument list (named or spread arguments).
+fn presence_selection_values(args: &[Argument], values: &[Value]) -> Option<Vec<Value>> {
+    if args.len() != values.len() || args.iter().any(|a| a.name.is_some() || a.label.is_some()) {
+        return None;
+    }
+    if !args.iter().any(|a| matches!(a.value, Expr::ExistsCheck(_))) {
+        return None;
+    }
+    Some(
+        args.iter()
+            .zip(values)
+            .map(|(arg, value)| match (&arg.value, value) {
+                (Expr::ExistsCheck(_), Value::Bool(_)) => value.clone(),
+                (Expr::ExistsCheck(_), Value::Nil) => Value::Bool(false),
+                (Expr::ExistsCheck(_), _) => Value::Bool(true),
+                _ => value.clone(),
+            })
+            .collect(),
+    )
+}
+
 /// Error for a call whose discriminating class-typed argument no
 /// arity-compatible overload accepts. Owner decision 2026-11-09 (no
 /// last-definition fallback): the lowering lanes report the analogous
@@ -1952,8 +1976,29 @@ pub(crate) fn evaluate_identifier_user_call(
                 .then(|| scoped_static_enum(name))
                 .flatten();
             let static_owner = mangled_static_owner(name, classes, enums, scoped_enum.as_deref());
-            let rejected_class = provable_class_rejection(&overloads, &evaluated_args, static_owner);
-            let selected = select_overload(&own, &evaluated_args, static_owner)
+            let mut rejected_class = provable_class_rejection(&overloads, &evaluated_args, static_owner);
+            // `x.?` yields the present PAYLOAD (`T?`), which a `bool`
+            // parameter binds as presence (`present_value_as_bool_arg`). When
+            // that payload is a class instance no overload accepts, select as
+            // if each `.?` argument were its presence bool -- the binder then
+            // coerces exactly as it does for a single definition (JIT
+            // agrees). Bug: seed_presence_operator_call_arg_typed_as_class_2026-12-16.
+            // The rejection is dropped only when the presence view actually
+            // selects a candidate: a `.?` payload no overload takes either way
+            // keeps its error (no arity-only fall-through).
+            let presence_selected = rejected_class
+                .is_some()
+                .then(|| presence_selection_values(args, &evaluated_args))
+                .flatten()
+                .and_then(|values| {
+                    select_overload(&own, &values, static_owner)
+                        .or_else(|| select_overload(&overloads, &values, static_owner))
+                });
+            if presence_selected.is_some() {
+                rejected_class = None;
+            }
+            let selected = presence_selected
+                .or_else(|| select_overload(&own, &evaluated_args, static_owner))
                 .or_else(|| select_overload(&overloads, &evaluated_args, static_owner))
                 .or_else(|| {
                     if rejected_class.is_some() {

@@ -11,6 +11,14 @@ use compiler.backend.backend_plugin.registry.{BUILTIN_MIR_ABI_DIGEST_V1}
 use compiler.backend.backend_plugin.loader.{load_backend}
 use compiler.backend.backend_plugin.session.{BackendSession}
 use compiler.backend.cuda_backend_policy.{install_cuda_backend_mode_v1}
+use compiler.backend.backend.backend_types.{BackendKind}
+use compiler.backend.codegen_types.{CodegenOutputKind}
+use compiler.backend.static_backend_registry.{
+    BackendLinkClass, install_k1_static_backend_table_v1, static_backend_entry_v1
+}
+use compiler.backend.static_backend_cranelift_port.{cranelift_backend_port_v1}
+use compiler.backend.static_backend_interpreter_port.{interpreter_backend_port_v1}
+use compiler.backend.static_backend_llvm_port.{llvm_backend_port_v1}
 use compiler.driver.driver_backend_plugin_selection.{
     driver_backend_plugin_request_v1, driver_aot_uses_versioned_backend,
     driver_aot_backend_plugin_request_v1, driver_backend_plugin_error_text,
@@ -47,6 +55,19 @@ fn selection_error_text(
     match result:
         case Err(error): driver_backend_plugin_error_text(error)
         case Ok(_): "ok"
+
+fn install_plugin_selection_k1_table() -> bool:
+    install_k1_static_backend_table_v1("llvm-cranelift", [
+        static_backend_entry_v1(BackendKind.Cranelift,
+            BackendLinkClass.KernelLinked, cranelift_backend_port_v1(),
+            CodegenOutputKind.ObjectCode),
+        static_backend_entry_v1(BackendKind.Interpreter,
+            BackendLinkClass.KernelLinked, interpreter_backend_port_v1(),
+            CodegenOutputKind.InterpretedResult),
+        static_backend_entry_v1(BackendKind.Llvm,
+            BackendLinkClass.KernelLinked, llvm_backend_port_v1(),
+            CodegenOutputKind.ObjectCode)
+    ])
 
 describe "versioned backend plugin driver selection":
     it "refuses explicit CUDA dynamic placement without silently using static PTX":
@@ -128,6 +149,7 @@ describe "versioned backend plugin driver selection":
 
     it "opens the projected AOT provider fail closed and closes exactly once":
         step("load one retained production session from the projected request")
+        expect(install_plugin_selection_k1_table()).to_equal(true)
         var session = load_backend(driver_aot_backend_plugin_request_v1(
             "auto", "", "", 0)).ok().unwrap()
         expect(session.provider_name()).to_equal("llvm")
@@ -154,6 +176,7 @@ describe "p2_p3_bug_reproduction":
         expect(request.cpu).to_equal("generic")
         expect(request.optimization).to_equal("o0")
         step("Exercise the repaired owner")
+        expect(install_plugin_selection_k1_table()).to_equal(true)
         match load_backend(request):
             case Ok(session):
                 var admitted = session

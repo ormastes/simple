@@ -1,0 +1,118 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-INTEGRATION
+# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+
+# @cover src/app/ui.web/tls_serve_loop.spl 80%
+"""
+# ConnStream plain-TCP Read Path Specification
+
+**Feature IDs:** #WSS-E2E
+**Category:** Infrastructure
+**Difficulty:** 2/5
+**Status:** Implemented
+
+## Overview
+
+The server half of a real kernel loopback socket (127.0.0.1, ephemeral port)
+is wrapped in `ConnStream.from_tcp`; a raw `TcpStream` client sends exact
+bytes, and every `ConnStream` read method must return them with the same
+types and the same line contract as the TLS branch: `read_line_bounded`
+strips the trailing CRLF, `read_exact` yields text, `read_bytes` yields
+exactly `n` bytes, and every error is a `text` message.
+Bug: `doc/08_tracking/bug/db/ui_web_connstream_tcp_write_all_text_type_2026-12-15.sdn`.
+"""
+
+use std.spec
+use std.spec.step
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+use app.ui.web.tls_serve_loop.{ConnStream}
+
+fn read_loopback(payload: [u8], action: text, n: i64) -> text:
+    """Send payload from a loopback client, run one ConnStream read action, describe the result."""
+    var listener = match TcpListener.bind("127.0.0.1:0"):
+        Err(e): panic("bind failed: {e.message}")
+        Ok(l): l
+    val addr = match listener.local_addr():
+        Err(e): panic("local_addr failed: {e.message}")
+        Ok(a): a
+    var client = match TcpStream.connect(addr):
+        Err(e): panic("connect failed: {e.message}")
+        Ok(c): c
+    val server = match listener.accept():
+        Err(e): panic("accept failed: {e.message}")
+        Ok(s): s
+    if payload.len() > 0:
+        match client.write_all(payload):
+            Err(e): panic("client write failed: {e.message}")
+            Ok(()): ()
+    # Client closes its half so a short read sees EOF instead of blocking.
+    val _ = client.close()
+    var conn = ConnStream.from_tcp(server)
+    var out = ""
+    if action == "lines":
+        var i = 0
+        while i < n:
+            match conn.read_line_bounded(8192):
+                Err(e): out = out + "err:" + e + "|"
+                Ok(line): out = out + "line:" + line + "|"
+            i = i + 1
+    elif action == "exact":
+        match conn.read_exact(n):
+            Err(e): out = "err:" + e
+            Ok(data): out = "text:" + data
+    elif action == "bytes":
+        match conn.read_bytes(n):
+            Err(e): out = "err:" + e
+            Ok(data):
+                out = "bytes:"
+                for b in data:
+                    out = out + "{b},"
+    else:
+        panic("unknown read action {action}")
+    conn.close()
+    val _ = listener.close()
+    out
+
+describe "ConnStream plain-TCP read path over loopback":
+    # @manual scenario evidence
+    it "read_line_bounded returns each CRLF line without its terminator":
+        # @req REQ-SSPEC-INTEGRATION
+        step("send two CRLF lines and read both through ConnStream")
+        val got = read_loopback("GET / HTTP/1.1\r\nHost: localhost\r\n".to_bytes(), "lines", 2)
+        expect(got).to_equal("line:GET / HTTP/1.1|line:Host: localhost|")
+
+    it "read_line_bounded returns the empty header terminator line as empty text":
+        # @req REQ-SSPEC-INTEGRATION
+        step("send a header line then the blank CRLF terminator")
+        val got = read_loopback("A: 1\r\n\r\n".to_bytes(), "lines", 2)
+        expect(got).to_equal("line:A: 1|line:|")
+
+    it "read_line_bounded reports end of stream as a text error":
+        # @req REQ-SSPEC-INTEGRATION
+        step("close the client without sending and read a line")
+        val got = read_loopback([], "lines", 1)
+        expect(got).to_equal("err:end of stream|")
+
+    it "read_exact returns exactly n bytes as text":
+        # @req REQ-SSPEC-INTEGRATION
+        step("send a body and read its Content-Length worth")
+        val got = read_loopback("hello world".to_bytes(), "exact", 5)
+        expect(got).to_equal("text:hello")
+
+    it "read_exact reports a short stream as a text error":
+        # @req REQ-SSPEC-INTEGRATION
+        step("send 3 bytes and ask for 5")
+        val got = read_loopback("abc".to_bytes(), "exact", 5)
+        expect(got).to_equal("err:read_exact: got 3 of 5 bytes")
+
+    it "read_bytes returns exactly n raw bytes":
+        # @req REQ-SSPEC-INTEGRATION
+        step("send 6 raw bytes and read 4")
+        val got = read_loopback([0x81u8, 0x05u8, 0x00u8, 0xffu8, 0x10u8, 0x20u8], "bytes", 4)
+        expect(got).to_equal("bytes:129,5,0,255,")
+
+    it "read_bytes reports a short stream as a text error":
+        # @req REQ-SSPEC-INTEGRATION
+        step("send 2 bytes and ask for 4")
+        val got = read_loopback([0x01u8, 0x02u8], "bytes", 4)
+        expect(got).to_equal("err:read_exact: got 2 of 4 bytes")

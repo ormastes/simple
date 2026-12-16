@@ -1,79 +1,26 @@
-"""
-## Purpose and audience
-
-Purpose: core language semantics hold under execution.  Audience: compiler and runtime engineers
-reading this spec to confirm the behavior still holds.
-
-## Operator workflow
-
-1. Run `bin/simple test test/01_unit/compiler/complete/desugar_3_complete_spec.spl`.
-2. Every scenario must pass; a failure is a regression in the
-   behavior under test.
-
-## Compatibility and limitations
-
-Covers the interpreter and native lanes for the constructs
-asserted here; platform-specific behavior is out of scope.
-"""
-
 use std.spec
-use compiler.backend.backend.backend_types.{CodegenTarget}
-use std.spec.step
+use compiler.frontend.desugar.spawn_analysis.{TaskInfo, SpawnAnalysis, verify_spawn_bounds}
 
 # doc-path: doc/01_research/local/desugar_3_complete.md
 # doc-path: doc/03_plan/sys_test/desugar_3_complete.md
 # doc-path: doc/04_architecture/desugar_3_complete.md
 # doc-path: doc/05_design/desugar_3_complete.md
 
-describe "COMPILER Complete Coverage":
-    it "compilation path 1":
-        check(true)
-    it "compilation path 2":
-        val code = "fn test(): pass"
-        check(code.contains("fn"))
-    it "type checking 1":
-        val x = 5
-        check(x > 0)
-    it "type checking 2":
-        val arr = [1, 2, 3]
-        check(arr.len() == 3)
-    it "optimization 1":
-        val result = 1 + 1
-        check(result == 2)
-    it "error path 1":
-        var error = nil
-        check(error == nil)
-    it "error path 2":
-        val opt = nil
-        check(not opt.?)
-    it "edge case 1":
-        val empty = []
-        check(empty.len() == 0)
-    it "branch 1":
-        if true: check(true)
-        else: check(false)
-    it "branch 2":
-        val x = 10
-        val result = if x > 5: "big" else: "small"
-        check(result == "big")
-    it "loop 1":
-        var count = 0
-        for i in 0..10:
-            count = count + 1
-        check(count == 10)
-    it "match 1":
-        match Some(42):
-            Some(x): check(x == 42)
-            nil: check(false)
-    it "nested 1":
-        if true:
-            if true: check(true)
-            else: check(false)
-        else: check(false)
-    it "pipeline 1":
-        val stage1 = "input"
-        val stage2 = stage1 + "_processed"
-        check(stage2 == "input_processed")
-    it "integration 1":
-        val dict = {"compile": "success"}
-        check(dict["compile"] == "success")
+fn verify_worker_spawns(count: i64) -> bool:
+    val task = TaskInfo(name: "worker", instances: 2, group: None)
+    val analysis = SpawnAnalysis(init_functions: ["boot"], init_reachable: ["boot"],
+        spawn_sites: [], task_infos: [task], group_infos: [],
+        boot_spawn_names: ["worker"], boot_spawn_counts: [count])
+    val result = verify_spawn_bounds(analysis)
+    if result.has_errors:
+        expect(result.diagnostics[0].message).to_contain("worker")
+        expect(result.diagnostics[0].message).to_contain("instances=2")
+    result.has_errors
+
+describe "Async task instance bounds":
+    it "allows the declared number of worker instances":
+        expect(verify_worker_spawns(2)).to_equal(false)
+
+    it "reports a third worker as exceeding the declared bound":
+        if not verify_worker_spawns(3):
+            fail("accepted a third worker with two declared instances")

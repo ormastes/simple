@@ -1,0 +1,111 @@
+# @req REQ-SSPEC-COMPILER
+use std.spec.{describe, it, expect, step}
+use compiler.backend.llvm_native_link_hosted_support.{NativeLinkOptions}
+use compiler.backend.llvm_native_link_stage4_projection.{llvm_stage4_pure_route_v1}
+use compiler.backend.stage4_symbol_closure.{stage4_resolve_requested_archive_owners,
+    stage4_requested_from_nm_output, stage4_pure_entry_requests_v1}
+use test.helpers.compiler_native_link_source.{compiler_native_link_source}
+
+fn pure_projection_options() -> NativeLinkOptions:
+    var options = NativeLinkOptions.default()
+    options.target_triple = "aarch64-unknown-linux-gnu"
+    options.stage4_compiler_hash = "stage3-fixture"
+    options
+
+fn pure_projection_route(options: NativeLinkOptions, owner: text, pin: text) -> Result<bool, text>:
+    llvm_stage4_pure_route_v1(owner, pin, "linux", "aarch64", options,
+        "simple-core", "", false, "")
+
+describe "Stage4 projection of admitted Simple family archives":
+    it "requires explicit matching policy intent and native LLVM":
+        step("check the selected Stage4 provider route")
+        val pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        var options = pure_projection_options()
+        expect(llvm_stage4_pure_route_v1("c", "", "linux", "aarch64", options,
+            "core-c-bootstrap", "/legacy", false, "").unwrap()).to_be(false)
+        expect(pure_projection_route(options, "c", pin).is_err()).to_be(true)
+        expect(pure_projection_route(options, "simple", "").is_err()).to_be(true)
+        expect(pure_projection_route(options, "simple", pin).unwrap()).to_be(true)
+        expect(llvm_stage4_pure_route_v1("simple", pin, "linux", "x86_64", options,
+            "simple-core", "", false, "").is_err()).to_be(true)
+        options.stage4_backend = "cranelift"
+        expect(pure_projection_route(options, "simple", pin).is_err()).to_be(true)
+        options.stage4_backend = "llvm"
+        options.stage4_compiler_hash = ""
+        expect(pure_projection_route(options, "simple", pin).is_err()).to_be(true)
+
+    it "rejects runtime and provider paths outside the family policy":
+        step("reject bypasses before selecting the entry object")
+        val pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        var options = pure_projection_options()
+        expect(llvm_stage4_pure_route_v1("simple", pin, "linux", "aarch64", options,
+            "core-c-bootstrap", "", false, "").is_err()).to_be(true)
+        expect(llvm_stage4_pure_route_v1("simple", pin, "linux", "aarch64", options,
+            "simple-core", "/legacy", false, "").is_err()).to_be(true)
+        expect(llvm_stage4_pure_route_v1("simple", pin, "linux", "aarch64", options,
+            "simple-core", "", true, "").is_err()).to_be(true)
+        expect(llvm_stage4_pure_route_v1("simple", pin, "linux", "aarch64", options,
+            "simple-core", "", false, "/extra.o").is_err()).to_be(true)
+        options.linker_flags = ["-lprovider"]
+        expect(pure_projection_route(options, "simple", pin).is_err()).to_be(true)
+        options.linker_flags = []
+        options.unit_dynlibs = ["/extra.so"]
+        expect(pure_projection_route(options, "simple", pin).is_err()).to_be(true)
+
+    it "reserves every pure entry root and the complete argv store for the runtime":
+        step("refuse sibling definitions and weak or missing entry imports")
+        val startup = ["rt_simple_core_linux_aarch64_ownership_start_v1",
+            "rt_simple_core_linux_aarch64_ownership_drain_v1", "__simple_runtime_init",
+            "__simple_runtime_shutdown", "spl_init_args"]
+        var inputs = "U rt_local\n0001 T rt_local\n"
+        for symbol in startup:
+            inputs = inputs + "U " + symbol + "\n"
+        val requests = stage4_pure_entry_requests_v1(inputs).unwrap()
+        expect(requests.len()).to_equal(14)
+        expect(requests.contains("rt_local")).to_be(false)
+        expect(requests.contains("rt_cli_arg_at")).to_be(true)
+        for symbol in startup:
+            expect(requests.contains(symbol)).to_be(true)
+            val weak = inputs.replace("U " + symbol + "\n", "w " + symbol + "\n")
+            expect(stage4_pure_entry_requests_v1(weak).is_err()).to_be(true)
+        for symbol in requests:
+            val shadowed = inputs + "0002 T " + symbol + "\n"
+            expect(stage4_pure_entry_requests_v1(shadowed).is_err()).to_be(true)
+        val legacy = inputs + "0003 T spl_init_args\n"
+        expect(stage4_requested_from_nm_output(legacy, false).contains("spl_init_args")).to_be(false)
+
+    it "requires a unique owner for every transitive runtime import":
+        step("close the root over the admitted memory family")
+        val roots = ["rt_array_new"]
+        val arrays = "0001 T rt_array_new\n                 U rt_malloc\n"
+        val memory = "0002 T rt_malloc\n"
+        val (selected, rows) = stage4_resolve_requested_archive_owners(roots,
+            ["array", "memory", "text"], [arrays, memory, "0003 T rt_text_len\n"], false).unwrap()
+        expect(selected).to_equal([0, 1])
+        expect(rows).to_equal(["rt_array_new=array", "rt_malloc=memory"])
+        expect(stage4_resolve_requested_archive_owners(roots, ["array"], [arrays], false).is_err()).to_be(true)
+        expect(stage4_resolve_requested_archive_owners(roots,
+            ["array", "memory", "other"], [arrays, memory, memory], false).is_err()).to_be(true)
+
+    it "uses one strict inventory and projection after mutually exclusive provider preparation":
+        step("check final object discovery, pure admission and the shared strict link")
+        val source = compiler_native_link_source()
+        val roots = source.find("match llvm_stage4_final_requested_symbols(final_simple_objects, stage4_pure)")
+        val admit = source.find("match stage4_admit_pure_families_v1(hosted_target, pure_simple_family_archives")
+        val backfill = source.find("elif stage4_requested:\n        val compiler_backfill_capsule = match")
+        val inventory = source.find("llvm_stage4_candidate_archive_inventory(candidate_labels, candidate_paths)")
+        val resolve = source.find("stage4_resolve_requested_archive_owners(stage4_requested_symbols, candidate_labels, candidate_scans")
+        val profile = source.find("runtime_owner=simple,pure_policy_sha256=")
+        val project = source.find("llvm_stage4_project_selected_archives(candidate_labels, candidate_paths, selected_archive_indices")
+        expect(roots).to_be_greater_than(-1)
+        expect(admit).to_be_greater_than(roots)
+        expect(backfill).to_be_greater_than(admit)
+        expect(inventory).to_be_greater_than(backfill)
+        expect(resolve).to_be_greater_than(inventory)
+        expect(profile).to_be_greater_than(resolve)
+        expect(project).to_be_greater_than(profile)
+        expect(source).to_contain("if pin != stage4_policy_pin:")
+        expect(source).to_contain("return stage4_pure_entry_requests_v1(nm_out)")
+        expect(source).to_contain("prepared_paths = snapshots")
+        expect(source).to_contain("pure_core_archive != \"\" or stage4_pure, stage4_pure)")
+        expect(source.split("if stage4_pure and startup_receipt.is_none():").len()).to_equal(3)

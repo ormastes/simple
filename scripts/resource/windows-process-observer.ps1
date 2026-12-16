@@ -5,6 +5,38 @@ param(
     [int]$IdentityPid = 0
 )
 
+# Exit status of identity mode when the native owner process does not exist.
+# Distinct from the generic failure status 1 so a lock reclaimer can treat a
+# dead owner as dead while every other failure stays fail-closed.
+$script:OwnerAbsentExitCode = 3
+
+# GetProcessById throws ArgumentException ("Process with an Id of N is not
+# running.") for an absent PID; PowerShell wraps it in MethodInvocationException.
+# Only that case is owner-absent; any other exception propagates unchanged.
+function Open-BootstrapNativeProcess {
+    param([int]$NativeProcessId)
+    try {
+        return [Diagnostics.Process]::GetProcessById($NativeProcessId)
+    } catch {
+        $inner = $_.Exception
+        while ($null -ne $inner.InnerException) { $inner = $inner.InnerException }
+        if ($inner -is [ArgumentException]) {
+            # A dead owner whose descendants still run has not released the
+            # output directory. Native ParentProcessId survives parent exit, so
+            # any live child keeps the claim unknown; a failed query throws
+            # (fail closed, generic exit 1).
+            $orphans = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$NativeProcessId" -OperationTimeoutSec 5)
+            if ($orphans.Count -gt 0) {
+                throw "native owner $NativeProcessId not running but $($orphans.Count) child process(es) remain"
+            }
+            $absent = [InvalidOperationException]::new("native process not running: $NativeProcessId")
+            $absent.Data['BootstrapOwnerAbsent'] = $true
+            throw $absent
+        }
+        throw
+    }
+}
+
 # Native creation time is independent of the emulated /proc boot-time origin.
 # Open twice so rapid PID reuse cannot combine two process generations.
 function Get-BootstrapNativeProcessIdentity {
@@ -13,9 +45,9 @@ function Get-BootstrapNativeProcessIdentity {
     $first = $null
     $second = $null
     try {
-        $first = [Diagnostics.Process]::GetProcessById($NativeProcessId)
+        $first = Open-BootstrapNativeProcess $NativeProcessId
         $born = $first.StartTime.ToUniversalTime().ToFileTimeUtc()
-        $second = [Diagnostics.Process]::GetProcessById($NativeProcessId)
+        $second = Open-BootstrapNativeProcess $NativeProcessId
         if ($first.HasExited -or $second.HasExited -or
             $second.StartTime.ToUniversalTime().ToFileTimeUtc() -ne $born) {
             throw 'native process generation changed'
@@ -209,6 +241,7 @@ if ($MyInvocation.InvocationName -ne '.') {
         Get-BootstrapProgressRows $RootPid $ExcludePid $Bridge
     } catch {
         [Console]::Error.WriteLine('windows-process-observer: ' + $_.Exception.Message)
+        if ($_.Exception.Data.Contains('BootstrapOwnerAbsent')) { exit $script:OwnerAbsentExitCode }
         exit 1
     }
 }

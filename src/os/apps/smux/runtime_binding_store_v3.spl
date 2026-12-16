@@ -7,9 +7,8 @@ use os.apps.smux.runtime_binding_reply_v3.{SmuxRuntimeBindingReplyV3,
 use std.nogc_sync_mut.io.file_ops.{file_exists, file_read_regular_no_follow_bounded,
     file_fsync, directory_fsync, secure_temp_dir, file_create_exclusive,
     file_publish_noreplace}
-use std.nogc_sync_mut.file_system.permissions.file_set_mode
-use std.nogc_sync_mut.file_system.metadata.file_mode_bits
-use std.nogc_sync_mut.io_runtime.{dir_create, dir_remove, platform_name}
+use std.nogc_sync_mut.sosix.secret_file_v1.{secret_file_restrict_v1, secret_file_is_owner_only_v1}
+use std.nogc_sync_mut.io_runtime.{dir_create, dir_remove}
 use std.common.build_manager.contracts.builder_identifier_valid_v1
 use std.common.crypto.sha256.sha256_text
 use std.common.contracts.container.stream_v2.{ContainerOutputPlanV2,
@@ -20,13 +19,6 @@ use std.common.contracts.container.stream_v2.{ContainerOutputPlanV2,
 # paths differently, so every artifact path is built on a normalized root.
 fn _binding_root_normalized(root: text) -> text:
     root.replace("\\", "/")
-
-# POSIX mode-bit hardening (0o600) is only enforceable where chmod(2) carries
-# permission bits; the Windows CRT maps them to a read-only attribute, so the
-# exact-bits check would refuse every artifact there. chmod stays best-effort
-# on every platform; the equality check is POSIX-only.
-fn _binding_mode_enforced_v3() -> bool:
-    platform_name() != "windows"
 
 pub fn binding_artifact_path_v3(root: text, category: text, uid: text) -> Result<text, text>:
     if not builder_identifier_valid_v1(uid): return Err("binding-artifact-uid-invalid")
@@ -47,15 +39,17 @@ pub fn binding_artifact_store_v3(root: text, category: text, uid: text, bytes: t
         val stage = secure_temp_dir(directory, ".binding-stage")?
         val staged = stage + "/record.sdn"
         if not file_create_exclusive(staged, bytes): return Err("binding-artifact-write")
-        val _mode_set = file_set_mode(staged, 0o600)
-        if _binding_mode_enforced_v3() and file_mode_bits(staged) != 0o600: return Err("binding-artifact-mode")
+        # SOSIX owner-only: chmod 0600 + exact readback on POSIX, protected
+        # current-user DACL on Windows (where chmod is a successful no-op).
+        val _mode_set = secret_file_restrict_v1(staged)
+        if not secret_file_is_owner_only_v1(staged): return Err("binding-artifact-mode")
         if file_read_regular_no_follow_bounded(staged, maximum)? != bytes: return Err("binding-artifact-stage-readback")
         if not file_fsync(staged) or not directory_fsync(stage): return Err("binding-artifact-stage-sync")
         val _published = file_publish_noreplace(staged, path)?
         val removed = dir_remove(stage, true)
         if not removed: return Err("binding-artifact-stage-cleanup")
     if file_read_regular_no_follow_bounded(path, maximum)? != bytes: return Err("binding-artifact-readback")
-    if _binding_mode_enforced_v3() and file_mode_bits(path) != 0o600: return Err("binding-artifact-mode")
+    if not secret_file_is_owner_only_v1(path): return Err("binding-artifact-mode")
     if not file_fsync(path) or not directory_fsync(directory) or not directory_fsync(root):
         return Err("binding-artifact-sync")
     Ok(())

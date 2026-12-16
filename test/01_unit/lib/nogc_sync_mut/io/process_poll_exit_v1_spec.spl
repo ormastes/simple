@@ -1,0 +1,90 @@
+# @cover src/lib/nogc_sync_mut/io/process_ops.spl
+# @cover src/lib/nogc_sync_mut/io/windows_redirected_process.spl
+# @req REQ-RUNNER-PROBE-NONBLOCKING
+"""Repro + prevention specs for `process_poll_exit_v1`, the non-blocking,
+exit-status-preserving child probe used by every coordinator round.
+
+Bug: doc/08_tracking/bug/coordinator_per_child_blocking_probe_16ms_round_2026-12-16.md
+
+The build runner, both test-runner twins and the native-build pools probed
+each live child with `process_wait(pid, 1)`. On Windows that is one
+WaitForSingleObject(h, 1), which rounds up to a timer quantum (16.1 ms
+measured), so a round over N live children blocked N x 16 ms before any slot
+could be refilled. The probe must (1) answer in well under one quantum for a
+running child and (2) still hand back the real exit code afterwards.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.process_ops.{process_spawn_async, process_wait, process_poll_exit_v1, process_kill}
+use std.nogc_sync_mut.fs.host_path.{host_is_windows_host}
+use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
+use std.io_runtime.{thread_sleep}
+
+fn _sleeper_cmd() -> (text, [text]):
+    if host_is_windows_host():
+        ("C:/WINDOWS/system32/cmd.exe", ["/c", "ping -n 11 127.0.0.1 >nul"])
+    else:
+        ("/bin/sh", ["-c", "sleep 10"])
+
+fn _exit7_cmd() -> (text, [text]):
+    if host_is_windows_host():
+        ("C:/WINDOWS/system32/cmd.exe", ["/c", "exit 7"])
+    else:
+        ("/bin/sh", ["-c", "exit 7"])
+
+describe "process_poll_exit_v1 contract":
+    it "rejects non-positive pids with -1":
+        expect(process_poll_exit_v1(0)).to_equal(-1)
+        expect(process_poll_exit_v1(-5)).to_equal(-1)
+
+    it "reports -2 for a running child and still observes a terminal code after kill":
+        val (cmd, args) = _sleeper_cmd()
+        val pid = process_spawn_async(cmd, args)
+        expect(pid > 0).to_equal(true)
+        expect(process_poll_exit_v1(pid)).to_equal(-2)
+        val killed = process_kill(pid)
+        expect(killed).to_equal(true)
+        # The probe never reaps-and-forgets: after the kill either the probe
+        # or a bounded wait must observe a terminal (non -2) code.
+        var code = process_poll_exit_v1(pid)
+        if code == -2:
+            code = process_wait(pid, 5000)
+        expect(code != -2).to_equal(true)
+
+    it "hands back the real non-zero exit code of a fast child (reap-loss class repro)":
+        val (cmd, args) = _exit7_cmd()
+        val pid = process_spawn_async(cmd, args)
+        expect(pid > 0).to_equal(true)
+        var code = -2
+        val started = time_now_unix_micros()
+        while code == -2 and (time_now_unix_micros() - started) < 10000000:
+            thread_sleep(1)
+            code = process_poll_exit_v1(pid)
+        if code > 2147483647:
+            code = code - 4294967296
+        expect(code).to_equal(7)
+
+describe "process_poll_exit_v1 round cost (Windows timer-quantum repro)":
+    it "probes 8 running children x 5 rounds in far less than 40 timer quanta":
+        val windows = host_is_windows_host()
+        # Before the fix each probe was process_wait(pid, 1) = 16.1 ms measured,
+        # so 40 probes = ~645 ms. 200 ms is the regression bound: 3x below the
+        # old cost and 100x above the measured 0.03 ms per non-blocking probe.
+        val (cmd, args) = _sleeper_cmd()
+        var pids: [i64] = []
+        for _i in 0..8:
+            pids.push(process_spawn_async(cmd, args))
+        val started = time_now_unix_micros()
+        var running = 0
+        for _round in 0..5:
+            for pid in pids:
+                if process_poll_exit_v1(pid) == -2: running = running + 1
+        val elapsed_ms = (time_now_unix_micros() - started) / 1000
+        for pid in pids:
+            val _k = process_kill(pid)
+            val _w = process_wait(pid, 5000)
+        expect(running).to_equal(40)
+        # POSIX keeps rt_process_wait usleep(10 ms) per probe (C follow-up), so
+        # the wall bound is Windows-only; the 40 running answers are asserted everywhere.
+        if windows:
+            expect(elapsed_ms < 200).to_equal(true)

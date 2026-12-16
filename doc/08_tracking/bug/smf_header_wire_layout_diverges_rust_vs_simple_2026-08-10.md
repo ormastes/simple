@@ -5,7 +5,7 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 **Date:** 2026-08-10
-**Status:** OPEN — ARCHITECTURAL, confirmed genuinely out of scope for a unilateral fix.
+**Status:** closed — verified 2026-12-14 on `simple-bootstrap-1.0.0-rc.74-linux-aarch64` (`da3618d33f` / `ffd2e4361888`), fix commit `44f67fbb610`, 0 workarounds, RC74 LLVM native probe PASS (`SMF_HEADER_V13_OK`), 6 SMF parity/header specs PASS (`smf_layout_parity_spec.spl` 10/10, `smf_header_v1_3_default_layout_spec.spl` 11/11, `smf_header_spec.spl` 4/4, `smf_header_wire_layout_prevention_spec.spl` 2/2, `smf_header_seed_layout_spec.spl` 10/10, `smf_header_reader_parity_spec.spl` 4/4).
 Re-verified fresh 2026-08-10: root cause, offset table, and parity-spec pass (7/7) all
 reproduced independently from source; the round-trip gap flagged in the original filing
 is now closed (see "Round trip executed and recorded" below) — the divergence is **live**,

@@ -71,23 +71,31 @@ export LC_ALL
 GREP=grep
 [ -x /usr/bin/grep ] && GREP=/usr/bin/grep
 
-# Extract every fixed-string pattern occurrence from stdin. Same reason as the
-# recursive scan below: this runs once per matched file (943 of them on this
-# tree) with ~1,500 -F patterns, and BSD grep is pathological at that. Verified
-# byte-identical output against `/usr/bin/grep -o -F -f` over 25 real guard
-# scripts before switching.
-if command -v rg >/dev/null 2>&1; then
-    _fixed_strings_only() { rg -o -F -f "$1" --no-line-number --no-filename 2>/dev/null; }
-else
-    _fixed_strings_only() { $GREP -o -F -f "$1" 2>/dev/null; }
-fi
-
-# Drop standalone shell comments without discarding command text inside a
-# multiline quote or here-document. This is intentionally a bounded lexical
-# recognizer, not a shell parser: uncertain constructs stay in the scan, which
-# can over-credit an edge but cannot hide a real invocation.
-_without_shell_comment_lines() {
-    awk '
+# Compile the guard patterns once per census. Keep filenames outside the
+# searched text so a guard cannot become reachable by matching its own path.
+_guard_candidates() {
+    awk -v files="$1/reffiles" -v arms="$1/deadarms" -v owners="$1/owners" '
+        BEGIN {
+            while ((getline path < files) > 0) ARGV[ARGC++] = path
+            close(files)
+            while ((getline row < arms) > 0) {
+                split(row, fields, "\t")
+                for (j = fields[1]; j <= fields[2]; j++) dead[j] = 1
+            }
+            close(arms)
+        }
+        function emit() {
+            # All guard basenames end in .sh or .shs. Ignore operator notes.
+            if (index($0, ".sh") && $0 !~ /^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*_(report_note|note|report)="/) {
+                print FILENAME > owners
+                print
+            }
+        }
+        FNR == 1 {
+            quote = ""; escape = pending = count = 0
+            dispatcher = (FILENAME ~ /\/check-push-must-pass[.]shs$/)
+        }
+        dispatcher && (FNR in dead) { next }
         function here_doc(line,    i, n, c, q, word, strip_tabs) {
             n = length(line)
             q = ""
@@ -126,13 +134,13 @@ _without_shell_comment_lines() {
             if (pending < count) {
                 body = $0
                 if (tabstrip[pending + 1]) sub(/^\t+/, "", body)
-                print
+                emit()
                 if (body == delimiter[pending + 1]) pending++
                 if (pending == count) { pending = 0; count = 0 }
                 next
             }
             if (!quote && $0 ~ /^[[:space:]]*#/) next
-            print
+            emit()
 
             # Track multiline single/double/backtick strings conservatively.
             for (i = 1; i <= length($0); i++) {
@@ -270,7 +278,6 @@ scan_wiring() {
     _manifest_file="$_root/config/check/must_check_gates.sdn"
     _dispatcher="$_root/scripts/check/check-push-must-pass.shs"
     : > "$_wd/deadarms"
-    : > "$_wd/deadsed"
     if [ -f "$_dispatcher" ] && [ -f "$_manifest_file" ]; then
         awk -F, '/^[[:space:]]+[a-z0-9][a-z0-9-]*,[[:space:]]*push,/ {
             id = $1; mode = $4; cmd = $5
@@ -315,10 +322,6 @@ scan_wiring() {
                 }
                 next
             }' "$_dispatcher" > "$_wd/deadarms"
-        # Whole-span deletion, not just the pattern line: the guard's basename
-        # appears on the run_push_gate line inside the arm too, so excluding the
-        # pattern alone would leave the phantom edge standing.
-        awk -F'\t' '{print $1 "," $2 "d"}' "$_wd/deadarms" > "$_wd/deadsed"
     fi
 
     : > "$_wd/hits"
@@ -356,34 +359,28 @@ scan_wiring() {
             $GREP -r -I -l -F -f "$_wd/guards" $(cat "$_wd/searchdirs") \
                 2>/dev/null > "$_wd/reffiles" || :
         fi
-        while IFS= read -r _f; do
-            # Drop human-facing report/help-text prose lines before matching.
-            # A handful of aggregate guards (e.g. check-metal-generated-2d-
-            # readback.shs) build a single-line string like
-            # metal_report_note="... run sh scripts/check/check-x.shs ..." that
-            # tells an OPERATOR what to run next -- it is not an executed
-            # invocation. Textually that line contains a real basename
-            # substring (even "sh <path>"), which without this filter creates
-            # a phantom wiring edge. The line shape is narrow and specific
-            # (an assignment to a `*_note=`/`*_report=`/`*_report_note=`
-            # variable) so it cannot swallow genuine `sh script.shs`,
-            # `. script.shs`, or `run_child ... "script.shs" ...` call sites,
-            # which never start with that shape.
-            # Dead dispatch arms are cut out first, by line span, so the sed
-            # addresses still refer to the raw file (see step 3a).
-            if [ "${_f##*/}" = check-push-must-pass.shs ] && [ -s "$_wd/deadsed" ]; then
-                sed -f "$_wd/deadsed" "$_f" 2>/dev/null
-            else
-                cat "$_f" 2>/dev/null
-            fi |
-            _without_shell_comment_lines |
-            $GREP -v -E '^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*_(report_note|note|report)="' \
-                2>/dev/null |
-                _fixed_strings_only "$_wd/guards" |sort -u |
-                while IFS= read -r _b; do
-                    printf '%s\t%s\n' "$_f" "$_b"
-                done
-        done < "$_wd/reffiles" >> "$_wd/hits"
+        : > "$_wd/owners"
+        _guard_candidates "$_wd" </dev/null > "$_wd/candidates" || exit 2
+        _status=0
+        if command -v rg >/dev/null 2>&1; then
+            rg --no-config --color never -a -n -o -F -f "$_wd/guards" --no-filename \
+                < "$_wd/candidates" > "$_wd/matches" || _status=$?
+        else
+            $GREP -a -n -o -F -f "$_wd/guards" \
+                < "$_wd/candidates" > "$_wd/matches" || _status=$?
+        fi
+        [ "$_status" -le 1 ] || exit 2
+        # Numbered matches arrive in order, possibly several on one line.
+        awk -v owners="$_wd/owners" '{
+            colon = index($0, ":")
+            line = substr($0, 1, colon - 1) + 0
+            if (line < 1 || line < current) exit 2
+            while (current < line) {
+                if ((getline path < owners) <= 0) exit 2
+                current++
+            }
+            print path "\t" substr($0, colon + 1)
+        }' "$_wd/matches" > "$_wd/hits" || exit 2
     fi
 
     # 3b. MANIFEST-DRIVEN INVOCATION IS REAL WIRING, and the textual BFS above
@@ -462,9 +459,9 @@ scan_wiring() {
     # 4. BFS from the roots.
     cp "$_wd/roots" "$_wd/frontier"
     : > "$_wd/reached"
-    _i=0
-    while [ "$_i" -lt 12 ]; do
-        _i=$((_i + 1))
+    # Each iteration either reaches a previously unseen guard or stops.
+    # Cycles cannot grow the reached set indefinitely.
+    while :; do
         # Read the edge list once per depth, including an empty frontier.
         awk -F'\t' 'FILENAME == ARGV[1] { active[$0]=1; next }
                    $1 in active { print $2 }' "$_wd/frontier" "$_wd/edges" > "$_wd/new"
@@ -488,12 +485,99 @@ scan_wiring() {
     #    a bare basename is an unexplained skip and is rejected below.
     : > "$_wd/optout"
     : > "$_wd/optout_noreason"
+    : > "$_wd/optout_raw"
     if [ -f "$_optout" ]; then
         $GREP -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' "$_optout" \
             > "$_wd/optout_raw" 2>/dev/null || :
         awk '{print $1}' "$_wd/optout_raw" | sort -u > "$_wd/optout"
         awk 'NF<2{print $1}' "$_wd/optout_raw" | sort -u > "$_wd/optout_noreason"
     fi
+    # A basename listed twice carries two reasons, and a correction to one
+    # leaves the other standing (four such pairs existed until 2026-12-15).
+    awk '{print $1}' "$_wd/optout_raw" | sort | uniq -d > "$_wd/optout_dup"
+    audit_optout_claims "$_wd" "$_root"
+}
+
+# ---------------------------------------------------------------------------
+# audit_optout_claims <workdir>
+#
+# Writes <workdir>/optout_unbacked: opt-outs whose reason is one of the four
+# templated environment claims (GPU, browser, hardware/emulator, platform)
+# while neither the guard nor anything it names, followed to convergence,
+# mentions that resource class at all. Bug
+# guard_wiring_optout_false_exemptions_2026-08-06: the templates were applied
+# by name pattern, and a "needs QEMU" or "needs a real GPU" line on a guard
+# that only runs bin/simple is a false exemption. The token test over-approximates
+# (a comment mentioning the resource backs the claim), so a hit is not proof the
+# claim is true, but a miss is proof it is unsupported.
+# ---------------------------------------------------------------------------
+audit_optout_claims() {
+    _cwd=$1
+    _croot=$2
+    : > "$_cwd/optout_unbacked"
+    [ -s "$_cwd/optout_raw" ] && [ -d "$_croot/scripts" ] || return 0
+    # Every script under scripts/, not just the guard set: a claim's real
+    # dependency often lives in scripts/rtl, scripts/os or scripts/bootstrap.
+    find "$_croot/scripts" -type f \( -name '*.shs' -o -name '*.sh' \) -print \
+        > "$_cwd/claimpaths" 2>/dev/null || :
+    set --
+    while IFS= read -r _cp; do
+        [ -f "$_cp" ] && set -- "$@" "$_cp"
+    done < "$_cwd/claimpaths"
+    [ "$#" -gt 0 ] || return 0
+    awk -v optout="$_cwd/optout_raw" '
+    BEGIN {
+        tok["gpu"] = "gpu|vulkan|cuda|metal|rocm|opengl|egl|directx|d3d|webgpu|wgpu|display|xvfb|wayland|x11|nvidia|spirv|lavapipe|llvmpipe"
+        tok["browser"] = "browser|electron|chrom|playwright|webkit|firefox|puppeteer"
+        tok["hw"] = "qemu|fpga|board|openocd|jtag|trace32|uart|verilator|yosys|nextpnr|iverilog|renode|spike|ovmf"
+        tok["plat"] = "uname|darwin|macos|windows|freebsd|mingw|msvc|powershell"
+        any = tok["gpu"] "|" tok["browser"] "|" tok["hw"] "|" tok["plat"]
+    }
+    FNR == 1 {
+        cur = FILENAME
+        nb = split(cur, parts, "/")
+        paths[parts[nb]] = paths[parts[nb]] "\n" cur
+    }
+    {
+        low = tolower($0)
+        if (low ~ any)
+            for (c in tok) if (!((cur, c) in hit) && low ~ tok[c]) hit[cur, c] = 1
+        if (index($0, ".sh") == 0) next
+        s = $0
+        while (match(s, /[A-Za-z0-9._-]+\.(shs|sh)/)) {
+            names[cur] = names[cur] "\n" substr(s, RSTART, RLENGTH)
+            s = substr(s, RSTART + RLENGTH)
+        }
+    }
+    END {
+        while ((getline line < optout) > 0) {
+            base = line; sub(/[[:space:]].*/, "", base)
+            why = line; sub(/^[^[:space:]]*[[:space:]]+/, "", why)
+            if (why ~ /^GPU\/rasteriser evidence producer/) c = "gpu"
+            else if (why ~ /^browser\/Electron runtime evidence producer/) c = "browser"
+            else if (why ~ /^hardware\/emulator lane/) c = "hw"
+            else if (why ~ /^platform-specific lane/) c = "plat"
+            else continue
+            if (!(base in paths)) continue
+            split("", seen); split("", queue); qh = 0; qt = 0
+            np = split(paths[base], ps, "\n")
+            for (i = 1; i <= np; i++) if (ps[i] != "" && !(ps[i] in seen)) { seen[ps[i]] = 1; queue[++qt] = ps[i] }
+            ok = 0
+            while (qh < qt && !ok) {
+                p = queue[++qh]
+                if ((p, c) in hit) { ok = 1; break }
+                nn = split(names[p], ns, "\n")
+                for (j = 1; j <= nn; j++) {
+                    if (ns[j] == "" || !(ns[j] in paths)) continue
+                    nq = split(paths[ns[j]], qs, "\n")
+                    for (k = 1; k <= nq; k++) if (qs[k] != "" && !(qs[k] in seen)) { seen[qs[k]] = 1; queue[++qt] = qs[k] }
+                }
+            }
+            if (!ok) print base
+        }
+    }' "$@" > "$_cwd/optout_unbacked_raw" ||
+        echo "<claim-audit-failed>" >> "$_cwd/optout_unbacked_raw"
+    sort -u "$_cwd/optout_unbacked_raw" > "$_cwd/optout_unbacked"
 }
 
 # ---------------------------------------------------------------------------
@@ -710,6 +794,44 @@ FIXTURE
         "$(comm -12 "$_w/fx_base2" "$_w/reached" | tr '\n' ' ' | sed 's/ *$//')"
     _assert "baselined guard that no longer exists is stale" "st-gone.shs" \
         "$(printf 'st-gone.shs\n' | comm -23 - "$_w/guards" | tr '\n' ' ' | sed 's/ *$//')"
+
+    # OPT-OUT CLAIM fixtures, on their own tree so the counts above stay
+    # stable. st-claim-wrap.shs carries the emulator template and is backed
+    # only through the leaf it execs; st-claim-false.shs carries the GPU
+    # template and touches nothing of the kind; st-claim-dup.shs is listed
+    # twice.
+    _tc=$(mktemp -d) || return 1
+    mkdir -p "$_tc/scripts/check" "$_tc/scripts/rtl"
+    printf '#!/bin/sh\nexec sh scripts/check/st-claim-leaf.shs\n' \
+        > "$_tc/scripts/check/st-claim-wrap.shs"
+    printf '#!/bin/sh\nqemu-system-x86_64 -nographic\n' \
+        > "$_tc/scripts/check/st-claim-leaf.shs"
+    # st-claim-outside.shs is backed only by a helper outside the guard set.
+    printf '#!/bin/sh\nsh scripts/rtl/st-claim-sim.sh\n' \
+        > "$_tc/scripts/check/st-claim-outside.shs"
+    printf '#!/bin/sh\nverilator --binary top.sv\n' \
+        > "$_tc/scripts/rtl/st-claim-sim.sh"
+    printf '#!/bin/sh\necho ok\n' > "$_tc/scripts/check/st-claim-false.shs"
+    printf '#!/bin/sh\n' > "$_tc/scripts/check/st-claim-dup.shs"
+    {
+        echo 'st-claim-wrap.shs  hardware/emulator lane; needs QEMU'
+        echo 'st-claim-leaf.shs  hardware/emulator lane; needs QEMU'
+        echo 'st-claim-outside.shs  hardware/emulator lane; needs an RTL simulator'
+        echo 'st-claim-false.shs  GPU/rasteriser evidence producer; needs a real GPU'
+        echo 'st-claim-dup.shs  first reason'
+        echo 'st-claim-dup.shs  second reason'
+    } > "$_tc/optout.txt"
+    _wc=$(mktemp -d) || return 1
+    scan_wiring "$_tc" "$_tc/optout.txt" "$_wc"
+    _assert "templated claim with no backing token is rejected" \
+        "st-claim-false.shs" "$(tr '\n' ' ' < "$_wc/optout_unbacked" | sed 's/ *$//')"
+    _assert "templated claim backed through an exec'd guard is accepted" no \
+        "$($GREP -qx 'st-claim-wrap.shs' "$_wc/optout_unbacked" && echo yes || echo no)"
+    _assert "templated claim backed outside the guard set is accepted" no \
+        "$($GREP -qx 'st-claim-outside.shs' "$_wc/optout_unbacked" && echo yes || echo no)"
+    _assert "duplicate opt-out line is rejected" "st-claim-dup.shs" \
+        "$(tr '\n' ' ' < "$_wc/optout_dup" | sed 's/ *$//')"
+    rm -rf "$_tc" "$_wc"
 
     # MANIFEST-CREDIT fixtures, on their own tree so the counts asserted above
     # stay stable. A guard named in a tier=bootstrap, mode=automated row of
@@ -961,7 +1083,7 @@ FIXTURE
         echo "Fix the scan. Do NOT delete these fixtures."
         return 1
     fi
-    echo "check-guard-wiring: selftest 45/45 fixtures correct"
+    echo "check-guard-wiring: selftest 49/49 fixtures correct"
     return 0
 }
 
@@ -1188,6 +1310,8 @@ n_wired_now=$(wc -l < "$WD/optout_now_wired" | tr -d ' ')
 n_gone=$(wc -l < "$WD/optout_gone" | tr -d ' ')
 n_ambiguous=$(wc -l < "$WD/optout_ambiguous" | tr -d ' ')
 n_noreason=$(wc -l < "$WD/optout_noreason" | tr -d ' ')
+n_dup=$(wc -l < "$WD/optout_dup" | tr -d ' ')
+n_unbacked=$(wc -l < "$WD/optout_unbacked" | tr -d ' ')
 
 echo "guard_total=$n_guards"
 echo "guard_invoked=$n_reached"
@@ -1195,6 +1319,8 @@ echo "guard_orphaned=$n_orphan"
 echo "guard_optout_listed=$(wc -l < "$WD/optout" | tr -d ' ')"
 echo "guard_unwired_baselined=$n_baselined"
 echo "guard_unwired_new=$n_unjust_new"
+echo "guard_optout_duplicate=$n_dup"
+echo "guard_optout_claim_unbacked=$n_unbacked"
 # Dead push-dispatch arms found in check-push-must-pass.shs and NOT counted
 # as wiring (step 3a). Printed so the number is visible rather than inferred:
 # a drop to 0 after arms are deleted is progress, a rise is new dead code.
@@ -1294,6 +1420,28 @@ if [ "$n_noreason" -gt 0 ]; then
     status=1
 fi
 
+if [ "$n_dup" -gt 0 ]; then
+    echo "guard_wiring_ok=false"
+    echo "== opt-out entries listed more than once =="
+    while IFS= read -r b; do
+        [ -n "$b" ] && echo "duplicate_optout=$b"
+    done < "$WD/optout_dup"
+    echo "Keep exactly one line per guard, carrying the one true reason."
+    status=1
+fi
+
+if [ "$n_unbacked" -gt 0 ]; then
+    echo "guard_wiring_ok=false"
+    echo "== opt-outs whose templated environment claim nothing in the guard backs =="
+    while IFS= read -r b; do
+        [ -n "$b" ] && echo "unbacked_optout_claim=$b"
+    done < "$WD/optout_unbacked"
+    echo "Neither the guard nor any script it names mentions the claimed GPU,"
+    echo "browser, hardware/emulator or platform resource. Replace the template"
+    echo "with the guard's real dependency, or wire the guard."
+    status=1
+fi
+
 if [ "$n_wired_now" -gt 0 ]; then
     echo "guard_wiring_ok=false"
     echo "== opt-out entries that are now wired (ratchet: remove them) =="
@@ -1330,7 +1478,7 @@ fi
 if [ "$status" -ne 0 ]; then
     echo "check-guard-wiring: FAIL — $n_guards guard(s) checked, $n_unjust_new NEW unwired" \
          "($n_baselined baselined as known debt)," \
-         "$((n_wired_now + n_gone + n_noreason + n_ambiguous + n_base_wired + n_base_gone)) stale/bad baseline or opt-out line(s)," \
+         "$((n_wired_now + n_gone + n_noreason + n_ambiguous + n_dup + n_unbacked + n_base_wired + n_base_gone)) stale/bad baseline or opt-out line(s)," \
          "$n_badhooks copied hook(s)"
     exit 1
 fi

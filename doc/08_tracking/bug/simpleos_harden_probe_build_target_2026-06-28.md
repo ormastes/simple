@@ -11,7 +11,7 @@ evidence found in the body. This is bookkeeping, not verification.
 
 **Date:** 2026-06-28
 **Category:** build / OS hardening
-**Status:** fix-implemented-verification-pending (2026-12-08 audit: harden-probe build target & contract helpers implemented, host checks pass; awaiting QEMU OVMF boot markers)
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/simpleos_harden_probe_build_target_2026-06-28.sdn)
 
 ## Summary
 

@@ -15,6 +15,8 @@ use compiler.backend.interpreter.{
     itrace
 }
 use compiler.backend.interpreter_calls.{interp_binop_disc}
+use compiler.backend.spy_hir_interp_hook_v1.{spy_hir_family_enabled_v1, spy_hir_check_i64_binop_v1}
+use std.common.trace.sanitizer_profile_v1.{SanitizerFamilyV1}
 use std.common.math.math.{math_pow}
 
 fn interp_pow_i64(base: i64, exp: i64) -> i64:
@@ -109,6 +111,30 @@ impl InterpreterBackendImpl:
             case Value.Int(l):
                 match right:
                     case Value.Int(r):
+                        if val sess = ctx.spy_session:
+                            val op_s = match op_t:
+                                case HirBinOp.Add: "+"
+                                case HirBinOp.Sub: "-"
+                                case HirBinOp.Mul: "*"
+                                case HirBinOp.Div: "/"
+                                case HirBinOp.Mod: "%"
+                                case HirBinOp.Shl: "<<"
+                                case HirBinOp.Shr: ">>"
+                                case _: ""
+                            if op_s != "" and spy_hir_family_enabled_v1(ctx.spy_session, ctx.module.name, ctx.env.spy_active_fn, SanitizerFamilyV1.Undefined, false):
+                                val chk = spy_hir_check_i64_binop_v1(
+                                    sess,
+                                    op_s,
+                                    l,
+                                    r,
+                                    ctx.module.name,
+                                    ctx.env.spy_active_fn,
+                                    span.file,
+                                    span.line,
+                                    span.col
+                                )
+                                if not chk.ok and sess.stop_before_effect:
+                                    return Err(BackendError.runtime_error("spy pre-effect integer check failed", Some(span)))
                         match op_t:
                             case HirBinOp.Add:
                                 if tracing:
@@ -169,8 +195,7 @@ impl InterpreterBackendImpl:
                             case HirBinOp.Sub: return Ok(Value.Float(l - r))
                             case HirBinOp.Mul: return Ok(Value.Float(l * r))
                             case HirBinOp.Div:
-                                if r == 0.0:
-                                    return Err(BackendError.runtime_error("division by zero", Some(span)))
+                                # Floating division preserves IEEE infinities, signed zero and NaN.
                                 return Ok(Value.Float(l / r))
                             case HirBinOp.Lt: return Ok(Value.Bool(l < r))
                             case HirBinOp.LtEq: return Ok(Value.Bool(l <= r))
@@ -326,24 +351,15 @@ impl InterpreterBackendImpl:
                                 else:
                                     Ok(Value.Int(l / r))
                             case Value.Float(r):
-                                if r == 0.0:
-                                    Err(BackendError.runtime_error("division by zero", Some(span)))
-                                else:
-                                    Ok(Value.Float(interp_int_to_f64(l, left_unsigned) / r))
+                                Ok(Value.Float(interp_int_to_f64(l, left_unsigned) / r))
                             case _:
                                 Err(BackendError.type_error("invalid operands for /", Some(span)))
                     case Value.Float(l):
                         match right:
                             case Value.Float(r):
-                                if r == 0.0:
-                                    Err(BackendError.runtime_error("division by zero", Some(span)))
-                                else:
-                                    Ok(Value.Float(l / r))
+                                Ok(Value.Float(l / r))
                             case Value.Int(r):
-                                if r == 0:
-                                    Err(BackendError.runtime_error("division by zero", Some(span)))
-                                else:
-                                    Ok(Value.Float(l / interp_int_to_f64(r, right_unsigned)))
+                                Ok(Value.Float(l / interp_int_to_f64(r, right_unsigned)))
                             case _:
                                 Err(BackendError.type_error("invalid operands for /", Some(span)))
                     case _:

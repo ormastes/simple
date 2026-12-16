@@ -1,0 +1,254 @@
+#![allow(unnamed_duplicate_typed_args)]
+# Simple Studio Offline .spk Archive Packaging & Atomic Generation Installer
+#
+# Pure `common.ui` module (`simple_common` layer; zero OS/IO/FFI imports):
+#   - Enforces `simple-package/1` (`simple-spk-archive/1` USTAR + gzip) with
+#     `metadata/package.sdn` strictly as entry 0 (`files[0]`)
+#   - Pre-inflate and post-inflate `--frozen --registry-lock` SHA-256 verification
+#   - Fail-closed manifest + rights-hold + 512px master budget validation
+#   - Atomic `IconPackSnapshotStore` promotion with deterministic rollback
+
+use std.common.archive.ustar.{UstarFile, ustar_read, ustar_write}
+use std.common.compress.gzip.{gzip_compress, gzip_decompress}
+use std.common.crypto.sha256.{sha256_u8_hex}
+use std.common.encoding.external_text.{bytes_to_text_checked}
+use std.common.text_bytes.{text_to_utf8_bytes}
+use common.ui.icon_asset_pack.{
+    IconAssetPackManifest,
+    IconPackSnapshotStore,
+    icon_asset_is_allowed_package,
+    icon_asset_is_valid_sha256_hex,
+    icon_asset_parse_manifest_sdn,
+    icon_asset_serialize_manifest_sdn,
+    icon_asset_validate_manifest,
+    icon_pack_publish_snapshot
+}
+
+pub val ICON_SPK_DESCRIPTOR_SCHEMA_V1: text = "simple-package/1"
+pub val ICON_SPK_ARCHIVE_FORMAT_V1: text = "simple-spk-archive/1"
+pub val ICON_SPK_DESCRIPTOR_PATH: text = "metadata/package.sdn"
+pub val ICON_SPK_MANIFEST_PATH: text = "manifest/studio_icon_manifest.sdn"
+
+# reason: Lockfile pinning entry stores package identity, semver string, and lowercase SHA-256 digests
+@allow(primitive_api)
+pub struct IconSpkRegistryLockEntry:
+    package_name: text
+    version: text
+    archive_sha256: text
+    snapshot_sha256: text
+
+# reason: Offline .spk verification policy carries frozen/lock booleans and byte/file decode bounds
+@allow(primitive_api)
+pub struct IconSpkInstallPolicy:
+    frozen: bool
+    require_registry_lock: bool
+    max_compressed_bytes: i64
+    max_expanded_bytes: i64
+    max_files: i64
+
+# reason: Packed .spk build result returns raw gzip+USTAR bytes and archive SHA-256 hex digest
+@allow(primitive_api)
+pub struct IconSpkArchiveBuildResult:
+    ok: bool
+    spk_bytes: [u8]
+    archive_sha256: text
+    error: text
+
+# reason: Atomic offline install result reports rollback status, verified variant count, and digest
+@allow(primitive_api)
+pub struct IconSpkInstallResult:
+    ok: bool
+    store: IconPackSnapshotStore
+    rolled_back: bool
+    verified_files: i64
+    archive_sha256: text
+    error: text
+
+pub fn icon_spk_frozen_install_policy() -> IconSpkInstallPolicy:
+    """Return default `--frozen --registry-lock` offline asset-pack policy."""
+    IconSpkInstallPolicy(
+        frozen: true,
+        require_registry_lock: true,
+        max_compressed_bytes: 16777216,
+        max_expanded_bytes: 67108864,
+        max_files: 4096
+    )
+
+pub fn icon_spk_format_package_descriptor_sdn(manifest: IconAssetPackManifest) -> text:
+    """Serialize `metadata/package.sdn` descriptor placed at archive index 0."""
+    var lines: [text] = [
+        "schema: \"{ICON_SPK_DESCRIPTOR_SCHEMA_V1}\"",
+        "archive_format: \"{ICON_SPK_ARCHIVE_FORMAT_V1}\"",
+        "container: \"tar\"",
+        "compression: \"gzip\"",
+        "package_name: \"{manifest.package_name}\"",
+        "version: \"{manifest.version}\"",
+        "snapshot_sha256: \"{manifest.snapshot_sha256}\""
+    ]
+    lines.join("\n") + "\n"
+
+fn _find_payload(files: [UstarFile], target_path: text) -> (bool, UstarFile):
+    for f in files:
+        if f.path == target_path:
+            return (true, f)
+    (false, UstarFile(path: "", mode: 0, data: []))
+
+fn _find_lock_for_archive(lock_entries: [IconSpkRegistryLockEntry], actual_sha: text) -> (bool, IconSpkRegistryLockEntry):
+    val needle = actual_sha.trim().lower()
+    for entry in lock_entries:
+        if icon_asset_is_valid_sha256_hex(entry.archive_sha256):
+            if entry.archive_sha256.trim().lower() == needle:
+                return (true, entry)
+    (false, IconSpkRegistryLockEntry(package_name: "", version: "", archive_sha256: "", snapshot_sha256: ""))
+
+fn _rollback_fail(store: IconPackSnapshotStore, sha: text, reason: text) -> IconSpkInstallResult:
+    IconSpkInstallResult(
+        ok: false,
+        store: store,
+        rolled_back: true,
+        verified_files: 0,
+        archive_sha256: sha,
+        error: reason
+    )
+
+pub fn icon_spk_build_offline_archive(manifest: IconAssetPackManifest, payloads: [UstarFile]) -> IconSpkArchiveBuildResult:
+    """Build a verified gzip+USTAR `.spk` offline archive with `metadata/package.sdn` first."""
+    if not icon_asset_is_allowed_package(manifest.package_name):
+        return IconSpkArchiveBuildResult(ok: false, spk_bytes: [], archive_sha256: "", error: "disallowed icon pack package_name")
+    val mval = icon_asset_validate_manifest(manifest)
+    if not mval.ok:
+        return IconSpkArchiveBuildResult(ok: false, spk_bytes: [], archive_sha256: "", error: mval.errors.join("; "))
+
+    for p in payloads:
+        if p.path == ICON_SPK_DESCRIPTOR_PATH or p.path == ICON_SPK_MANIFEST_PATH:
+            return IconSpkArchiveBuildResult(ok: false, spk_bytes: [], archive_sha256: "", error: "reserved archive metadata path: {p.path}")
+
+    for v in manifest.variants:
+        val found = _find_payload(payloads, v.rel_path)
+        if not found.0:
+            return IconSpkArchiveBuildResult(ok: false, spk_bytes: [], archive_sha256: "", error: "missing payload for variant {v.rel_path}")
+        val digest = sha256_u8_hex(found.1.data).lower()
+        if digest != v.sha256_hex.trim().lower():
+            return IconSpkArchiveBuildResult(ok: false, spk_bytes: [], archive_sha256: "", error: "payload sha256 mismatch for {v.rel_path}")
+
+    val desc_text = icon_spk_format_package_descriptor_sdn(manifest)
+    val manifest_text = icon_asset_serialize_manifest_sdn(manifest)
+    var members: [UstarFile] = [
+        UstarFile(path: ICON_SPK_DESCRIPTOR_PATH, mode: 420, data: text_to_utf8_bytes(desc_text)),
+        UstarFile(path: ICON_SPK_MANIFEST_PATH, mode: 420, data: text_to_utf8_bytes(manifest_text))
+    ]
+    for p in payloads:
+        members.push(p)
+
+    match ustar_write(members, 67108864):
+        case Err(err):
+            IconSpkArchiveBuildResult(ok: false, spk_bytes: [], archive_sha256: "", error: err)
+        case Ok(tar_bytes):
+            val gz = gzip_compress(tar_bytes)
+            if gz.len() < 18:
+                return IconSpkArchiveBuildResult(ok: false, spk_bytes: [], archive_sha256: "", error: "gzip compression failed")
+            val archive_sha = sha256_u8_hex(gz).lower()
+            IconSpkArchiveBuildResult(ok: true, spk_bytes: gz, archive_sha256: archive_sha, error: "")
+
+pub fn icon_spk_install_offline_atomic(
+    store: IconPackSnapshotStore,
+    spk_bytes: [u8],
+    policy: IconSpkInstallPolicy,
+    lock_entries: [IconSpkRegistryLockEntry]
+) -> IconSpkInstallResult:
+    """Verify `.spk` against lockfile and manifest digests, rolling back cleanly on any fault."""
+    val total_len = spk_bytes.len() as i64
+    if total_len < 18 or total_len > policy.max_compressed_bytes:
+        return _rollback_fail(store, "", "spk archive compressed size out of bounds")
+    if spk_bytes[0] != 31u8 or spk_bytes[1] != 139u8:
+        return _rollback_fail(store, "", "invalid gzip header magic")
+    if policy.max_expanded_bytes < 1024 or policy.max_files < 2:
+        return _rollback_fail(store, "", "invalid expanded archive policy bounds")
+
+    val actual_sha = sha256_u8_hex(spk_bytes).lower()
+    var pinned_lock = IconSpkRegistryLockEntry(package_name: "", version: "", archive_sha256: "", snapshot_sha256: "")
+    if policy.frozen or policy.require_registry_lock:
+        if lock_entries.len() == 0:
+            return _rollback_fail(store, actual_sha, "frozen offline install requires non-empty registry lock")
+        val lock_hit = _find_lock_for_archive(lock_entries, actual_sha)
+        if not lock_hit.0:
+            return _rollback_fail(store, actual_sha, "archive sha256 not pinned in registry lock")
+        pinned_lock = lock_hit.1
+
+    val tar_bytes = gzip_decompress(spk_bytes)
+    val tar_len = tar_bytes.len() as i64
+    if tar_len < 1024 or tar_len > policy.max_expanded_bytes:
+        return _rollback_fail(store, actual_sha, "decompressed tar size out of bounds")
+
+    var files: [UstarFile] = []
+    match ustar_read(tar_bytes, policy.max_expanded_bytes, policy.max_files):
+        case Err(err):
+            return _rollback_fail(store, actual_sha, err)
+        case Ok(parsed_files):
+            files = parsed_files
+
+    if files.len() < 2 or files[0].path != ICON_SPK_DESCRIPTOR_PATH:
+        return _rollback_fail(store, actual_sha, "first archive entry must be metadata/package.sdn")
+
+    var desc_text = ""
+    match bytes_to_text_checked(files[0].data):
+        case Err(_):
+            return _rollback_fail(store, actual_sha, "invalid UTF-8 in metadata/package.sdn")
+        case Ok(t):
+            desc_text = t
+    if not desc_text.contains(ICON_SPK_DESCRIPTOR_SCHEMA_V1) or not desc_text.contains(ICON_SPK_ARCHIVE_FORMAT_V1):
+        return _rollback_fail(store, actual_sha, "metadata/package.sdn missing simple-spk-archive/1 contract")
+
+    val manifest_entry = _find_payload(files, ICON_SPK_MANIFEST_PATH)
+    if not manifest_entry.0:
+        return _rollback_fail(store, actual_sha, "archive missing manifest/studio_icon_manifest.sdn")
+
+    var manifest_text = ""
+    match bytes_to_text_checked(manifest_entry.1.data):
+        case Err(_):
+            return _rollback_fail(store, actual_sha, "invalid UTF-8 in studio_icon_manifest.sdn")
+        case Ok(t):
+            manifest_text = t
+
+    val parsed = icon_asset_parse_manifest_sdn(manifest_text)
+    if not parsed.ok:
+        return _rollback_fail(store, actual_sha, parsed.error)
+
+    val mval = icon_asset_validate_manifest(parsed.manifest)
+    if not mval.ok:
+        return _rollback_fail(store, actual_sha, mval.errors.join("; "))
+
+    if policy.frozen or policy.require_registry_lock:
+        if pinned_lock.package_name != parsed.manifest.package_name:
+            return _rollback_fail(store, actual_sha, "registry lock package_name mismatch")
+        if pinned_lock.version != parsed.manifest.version:
+            return _rollback_fail(store, actual_sha, "registry lock version mismatch")
+        if pinned_lock.snapshot_sha256.trim().lower() != parsed.manifest.snapshot_sha256.trim().lower():
+            return _rollback_fail(store, actual_sha, "registry lock snapshot_sha256 mismatch")
+
+    for v in parsed.manifest.variants:
+        val item = _find_payload(files, v.rel_path)
+        if not item.0:
+            return _rollback_fail(store, actual_sha, "missing variant payload {v.rel_path}")
+        val digest = sha256_u8_hex(item.1.data).lower()
+        if digest != v.sha256_hex.trim().lower():
+            return _rollback_fail(store, actual_sha, "variant payload digest mismatch for {v.rel_path}")
+
+    val pub_res = icon_pack_publish_snapshot(store, parsed.manifest)
+    if not pub_res.ok:
+        return _rollback_fail(store, actual_sha, pub_res.error)
+
+    IconSpkInstallResult(
+        ok: true,
+        store: pub_res.store,
+        rolled_back: false,
+        verified_files: parsed.manifest.variants.len() as i64,
+        archive_sha256: actual_sha,
+        error: ""
+    )
+
+export ICON_SPK_DESCRIPTOR_SCHEMA_V1, ICON_SPK_ARCHIVE_FORMAT_V1
+export ICON_SPK_DESCRIPTOR_PATH, ICON_SPK_MANIFEST_PATH
+export IconSpkRegistryLockEntry, IconSpkInstallPolicy, IconSpkArchiveBuildResult, IconSpkInstallResult
+export icon_spk_frozen_install_policy, icon_spk_format_package_descriptor_sdn
+export icon_spk_build_offline_archive, icon_spk_install_offline_atomic

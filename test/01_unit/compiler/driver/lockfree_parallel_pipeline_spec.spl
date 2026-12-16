@@ -82,7 +82,7 @@ use compiler.driver.driver_build.smf_staged_parts_v1.{
     smf_part_decode_object_v1,
     smf_part_decode_manifest_v1
 }
-use compiler.driver.driver_aot_native_output.{_driver_codegen_pool_lane_reason_v1}
+use compiler.driver.driver_aot_codegen_pool_v1.{_driver_codegen_pool_lane_reason_v1}
 use compiler.backend.runtime_compiler.{find_c_compiler}
 use compiler.backend.runtime_c_compile_pool_v1.{
     runtime_c_compile_workers_for_v1,
@@ -174,7 +174,7 @@ describe "Pillar 1: lock-free O(N) multi-worker claiming over 500+ item queues":
                     expect(picked_res.is_ok()).to_equal(true)
                     val picked = picked_res.unwrap()
                     if r == 0:
-                        expect(picked[0]).to_equal("src/mod_{(w * total) / worker_count}.spl")
+                        expect(picked[0]).to_equal("src/mod_{w * batch}.spl")
                     if picked.len() == 0:
                         expect(file_exists(worker_unit_drained_path_v1(queue, unit_owner))).to_equal(true)
                         drained_workers[w] = true
@@ -204,9 +204,13 @@ describe "Pillar 1: lock-free O(N) multi-worker claiming over 500+ item queues":
         expect(hir_shard_recovery_close_inventory(queue, false)).to_equal(0)
         expect(file_exists("{queue}/.lock")).to_equal(false)
         expect(has_any_suffix(queue, ".tmp")).to_equal(false)
-        # 512 claiming probes (zero collisions across all 32 claiming batches!)
-        # + 4 * 512 drained-proof probes = 2,560 == 5 * N (1.25 * N per worker).
-        expect(pick_probes).to_equal(total * (worker_count + 1))
+        # 512 claiming probes + 4 * 512 drained-proof probes, plus the
+        # provider-first rescan: slots start at adjacent batch windows of the
+        # deps-first order and continue from their own cursor, so each of the
+        # 28 non-first picks first steps over its 3 peers' claimed windows
+        # (28 * 3 * 16 = 1,344). 3,904 total, still linear in N.
+        val batches = total / batch
+        expect(pick_probes).to_equal(total * (worker_count + 1) + (batches - worker_count) * (worker_count - 1) * batch)
         expect(claim_probes).to_equal(total)
         val _clean = dir_remove_all(queue)
 

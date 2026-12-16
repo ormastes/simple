@@ -1,0 +1,180 @@
+"""Call-scoped cooperative runtime resource pinning across foreign/callback calls.
+
+Tracks slot generation, live/released status, nested pin depth for reentrant
+synchronous callbacks, per-call token epochs, and deterministic lifecycle counts.
+A resource with pin_depth > 0 cannot be released until all active call frames exit,
+and each borrow token is valid only during its own active call frame.
+"""
+
+@allow(primitive_api)
+# reason: cooperative runtime resource table uses integer slot IDs, generations, and stored payloads
+pub struct PinnedResourceHandle:
+    slot_id: i64
+    generation: i64
+
+@allow(primitive_api)
+# reason: per-call borrow token carries integer slot ID, generation, and unique call epoch
+pub struct PinnedBorrowToken:
+    slot_id: i64
+    generation: i64
+    epoch: i64
+
+var g_pin_generations: [i64] = []
+var g_pin_values: [i64] = []
+var g_pin_depths: [i64] = []
+var g_pin_alive: [bool] = []
+var g_pin_active_tokens: Dict<i64, bool> = {}
+var g_pin_next_epoch: i64 = 1
+
+var g_pin_acquire_count: i64 = 0
+var g_pin_enter_count: i64 = 0
+var g_pin_exit_count: i64 = 0
+var g_pin_release_count: i64 = 0
+var g_pin_blocked_release_count: i64 = 0
+var g_pin_events: [text] = []
+
+fn _pin_valid_handle(handle: PinnedResourceHandle) -> bool:
+    val idx = handle.slot_id
+    if idx < 0 or idx >= g_pin_alive.len():
+        return false
+    g_pin_alive[idx] and g_pin_generations[idx] == handle.generation
+
+@allow(primitive_api)
+# reason: resets cooperative test-scoped global slot arrays and integer lifecycle counters
+pub fn pin_table_reset():
+    """Reset the cooperative call-scoped pin table and event counters."""
+    g_pin_generations = []
+    g_pin_values = []
+    g_pin_depths = []
+    g_pin_alive = []
+    g_pin_active_tokens = {}
+    g_pin_next_epoch = 1
+    g_pin_acquire_count = 0
+    g_pin_enter_count = 0
+    g_pin_exit_count = 0
+    g_pin_release_count = 0
+    g_pin_blocked_release_count = 0
+    g_pin_events = []
+
+@allow(primitive_api)
+# reason: acquires a cooperative integer-valued pinned resource handle
+pub fn pin_resource_acquire(value: i64) -> PinnedResourceHandle:
+    """Register a resource payload and return an owned cooperative handle."""
+    val idx = g_pin_generations.len()
+    val gen = 1
+    g_pin_generations.push(gen)
+    g_pin_values.push(value)
+    g_pin_depths.push(0)
+    g_pin_alive.push(true)
+    g_pin_acquire_count = g_pin_acquire_count + 1
+    g_pin_events.push("acquire:{idx}")
+    PinnedResourceHandle(slot_id: idx, generation: gen)
+
+@allow(primitive_api)
+# reason: checks liveness boolean for an integer-indexed handle
+pub fn pin_resource_is_alive(handle: PinnedResourceHandle) -> bool:
+    """Return true while the handle's slot generation remains live."""
+    _pin_valid_handle(handle)
+
+@allow(primitive_api)
+# reason: returns active call-pin depth integer for a handle
+pub fn pin_resource_depth(handle: PinnedResourceHandle) -> i64:
+    """Return the current active pin depth (0 when unpinned or released)."""
+    if not _pin_valid_handle(handle):
+        return 0
+    g_pin_depths[handle.slot_id]
+
+@allow(primitive_api)
+# reason: returns false when blocked by active pin depth or stale generation
+pub fn pin_resource_release(handle: PinnedResourceHandle) -> bool:
+    """Release a resource when unpinned; refuses release while pin_depth > 0."""
+    val idx = handle.slot_id
+    if not _pin_valid_handle(handle):
+        return false
+    if g_pin_depths[idx] > 0:
+        g_pin_blocked_release_count = g_pin_blocked_release_count + 1
+        g_pin_events.push("release-blocked:{idx}:depth={g_pin_depths[idx]}")
+        return false
+    g_pin_alive[idx] = false
+    g_pin_generations[idx] = g_pin_generations[idx] + 1
+    g_pin_release_count = g_pin_release_count + 1
+    g_pin_events.push("release:{idx}")
+    true
+
+@allow(primitive_api)
+# reason: reads integer payload when borrow token matches active live epoch
+pub fn pin_token_read(token: PinnedBorrowToken) -> i64?:
+    """Read the resource value only while the token's call epoch is active."""
+    val idx = token.slot_id
+    if idx < 0 or idx >= g_pin_alive.len():
+        return None
+    if not g_pin_alive[idx] or g_pin_generations[idx] != token.generation:
+        return None
+    if g_pin_depths[idx] <= 0:
+        return None
+    if not g_pin_active_tokens.contains_key(token.epoch):
+        return None
+    if not g_pin_active_tokens[token.epoch]:
+        return None
+    Some(g_pin_values[idx])
+
+@allow(primitive_api)
+# reason: cooperative call-scoped pin guard returning scalar integer Result for recoverable paths
+pub fn pin_with_foreign_borrow_result(
+    handle: PinnedResourceHandle,
+    call_fn: fn(PinnedBorrowToken) -> Result<i64, text>
+) -> Result<i64, text>:
+    """Pin `handle` across synchronous `call_fn` and always unpin on Ok or Err exit."""
+    val idx = handle.slot_id
+    if not _pin_valid_handle(handle):
+        return Err("PIN-001: resource handle is released or stale")
+    val epoch = g_pin_next_epoch
+    g_pin_next_epoch = g_pin_next_epoch + 1
+    g_pin_depths[idx] = g_pin_depths[idx] + 1
+    g_pin_active_tokens[epoch] = true
+    g_pin_enter_count = g_pin_enter_count + 1
+    g_pin_events.push("pin-enter:{idx}:depth={g_pin_depths[idx]}")
+    val token = PinnedBorrowToken(slot_id: idx, generation: handle.generation, epoch: epoch)
+    val outcome = call_fn(token)
+    g_pin_active_tokens[epoch] = false
+    val after_depth = g_pin_depths[idx] - 1
+    g_pin_depths[idx] = if after_depth > 0: after_depth else: 0
+    g_pin_exit_count = g_pin_exit_count + 1
+    g_pin_events.push("pin-exit:{idx}:depth={g_pin_depths[idx]}")
+    outcome
+
+@allow(primitive_api)
+# reason: returns lifecycle event counters as plain integer/text diagnostics
+pub fn pin_acquire_count() -> i64:
+    """Return total resource acquisitions since reset."""
+    g_pin_acquire_count
+
+@allow(primitive_api)
+# reason: returns total pin entry count since reset
+pub fn pin_enter_count() -> i64:
+    """Return total foreign-borrow pin entries since reset."""
+    g_pin_enter_count
+
+@allow(primitive_api)
+# reason: returns total pin exit count since reset
+pub fn pin_exit_count() -> i64:
+    """Return total foreign-borrow pin exits since reset."""
+    g_pin_exit_count
+
+@allow(primitive_api)
+# reason: returns total successful resource releases since reset
+pub fn pin_release_count() -> i64:
+    """Return total completed resource releases since reset."""
+    g_pin_release_count
+
+@allow(primitive_api)
+# reason: returns count of release attempts rejected while pinned
+pub fn pin_blocked_release_count() -> i64:
+    """Return count of release attempts blocked by an active pin."""
+    g_pin_blocked_release_count
+
+@allow(primitive_api)
+# reason: returns semicolon-delimited event trace text for SSpec lifecycle assertions
+pub fn pin_event_trace() -> text:
+    """Return ordered pin lifecycle event trace string."""
+    g_pin_events.join(";")

@@ -2,10 +2,11 @@
 # Oracle: the existing full text_to_bytes conversion followed by a byte slice.
 # Run on both baseline and candidate; performance requires separate evidence.
 
-use std.spec.{describe, it, expect}
+use std.spec.{describe, it, expect, fail, assert_not_equal}
 use std.spec.step
 use std.common.crypto.sha256 (sha256_text)
 use std.common.string_core.{text_to_bytes, bytes_to_text}
+use std.database.sql.types.{DbValue}
 use compiler.common.cache_contract.snapshot_contract_v1.{LogicalSourcePathV1, PathSemanticsV1}
 use compiler.common.cache_contract.virtual_source_store_v1.{SummaryAuthV1, VirtualSourceStoreV1}
 use compiler.common.cache_contract.errors_v1 (SummaryErrorCodeV1)
@@ -158,3 +159,27 @@ describe "summary projection byte paging":
         expect(page.rendered_text).to_equal(bytes_to_text(wanted))
         expect(page.complete).to_equal(true)
         expect(page.continuation).to_equal(nil)
+
+    it "accepts canonical lowercase envelope hex and rejects malformed storage":
+        val auth = paging_auth()
+        val snapshot = sha256_text("paging-hex")
+        val path = "pkg/é한😀.spl"
+        val summary = paging_summary(auth, snapshot, path)
+        var store = SummaryStoreV1.memory().unwrap()
+        store.publish(summary, sha256_text("paging-ast"), "generated/untrusted;public-only").unwrap()
+
+        val row = store.row(snapshot, auth.root_digest, path).unwrap().unwrap()
+        val canonical = row.get_text("summary_bytes").unwrap()
+        expect(canonical.byte_len() > 2).to_equal(true)
+        val uppercase = canonical.to_upper()
+        assert_not_equal(uppercase, canonical)
+        val id = "{snapshot}\u0000{auth.root_digest}\u0000{path}"
+        for malformed in [uppercase, canonical + "f", "zz" + canonical, "é" + canonical]:
+            store.db.exec("UPDATE summary_projection_v1 SET summary_bytes = ? WHERE id = ?",
+                [DbValue.Text(value: malformed), DbValue.Text(value: id)]).unwrap()
+            val rows = store.db.query("SELECT * FROM summary_projection_v1 WHERE id = ?",
+                [DbValue.Text(value: id)]).unwrap()
+            expect(rows[0].get_text("summary_bytes")).to_equal(Some(malformed))
+            match store.row(snapshot, auth.root_digest, path):
+                case Err(error): expect(error.code).to_equal(SummaryErrorCodeV1.SummaryCorrupt)
+                case Ok(_): fail("summary store accepted malformed envelope hex")

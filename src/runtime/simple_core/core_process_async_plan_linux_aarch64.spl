@@ -1,0 +1,78 @@
+# Private ordinary async launch. Only the caller may wait on a returned PID.
+@when(os="linux"):
+@when(arch="aarch64"):
+
+extern fn core_process_argv_copy_v1(cmd: i64, args: i64) -> i64
+extern fn core_process_argv_drop_v1(owner: i64)
+extern fn core_env_process_inherited_snapshot_v1() -> i64
+extern fn core_env_process_exec_snapshot_drop_v1(snapshot: i64)
+extern fn core_timed_exec_plan_prepare_v1(command: i64, argv: i64, argc: i64, envp: i64) -> i64
+extern fn core_timed_exec_plan_drop_v1(plan: i64)
+@unsafe(reason: "lend a fully owned plan until the synchronous fork attempt returns in the parent", capabilities: [ffi, raw_ptr])
+extern fn core_timed_fork_inherited_v1(plan: i64) -> i64
+@unsafe(reason: "allocate one exclusive launch header", capabilities: [ffi, raw_ptr])
+extern fn calloc(count: u64, size: u64) -> *mut u8
+@unsafe(reason: "release only the launch header after its owned resources", capabilities: [ffi, raw_ptr])
+extern fn free(storage: *mut u8)
+@unsafe(reason: "check the leading command byte in owned storage", capabilities: [ffi, raw_ptr])
+extern fn spl_load_u8(address: i64, offset: i64) -> i64
+@unsafe(reason: "read an owned aligned launch or argv word", capabilities: [ffi, raw_ptr])
+extern fn spl_load_i64(address: i64, offset: i64) -> i64
+@unsafe(reason: "initialize each of three launch header words before publication", capabilities: [ffi, raw_ptr])
+extern fn spl_store_i64(address: i64, offset: i64, value: i64)
+
+# Positive results own [plan, environment, arguments]. The first word is
+# borrowed only while the launch remains live. Preparation failures return 0.
+@unsafe(reason: "borrow boxed inputs for synchronous copying and transfer all three resources together", capabilities: [ffi, raw_ptr])
+pub fn core_process_async_prepare_v1(cmd: i64, args: i64) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val arguments = core_process_argv_copy_v1(cmd, args)
+        if arguments <= 0: return 0
+        val count = spl_load_i64(arguments, 0)
+        val command = spl_load_i64(arguments, 8)
+        # POSIX ordinary async rejects empty commands and counts above
+        # 32768. Its count excludes argv[0], while the exec plan includes it.
+        if count > 32768 or spl_load_u8(command, 0) == 0:
+            core_process_argv_drop_v1(arguments)
+            return 0
+        val environment = core_env_process_inherited_snapshot_v1()
+        if environment == 0:
+            core_process_argv_drop_v1(arguments)
+            return 0
+        val owner = calloc(1u64, 24u64) as i64
+        if owner != 0:
+            val plan = core_timed_exec_plan_prepare_v1(command, arguments + 8, count + 1, environment)
+            if plan != 0:
+                spl_store_i64(owner, 0, plan)
+                spl_store_i64(owner, 8, environment)
+                spl_store_i64(owner, 16, arguments)
+                return owner
+            free(owner as *mut u8)
+        core_env_process_exec_snapshot_drop_v1(environment)
+        core_process_argv_drop_v1(arguments)
+        0
+
+@unsafe(reason: "consume one private launch after the last borrower, releasing its plan before both vectors", capabilities: [ffi, raw_ptr])
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_process_async_drop_v1(owner: i64):
+    if owner <= 0: return
+    unsafe(capabilities: [ffi, raw_ptr]):
+        core_timed_exec_plan_drop_v1(spl_load_i64(owner, 0))
+        core_env_process_exec_snapshot_drop_v1(spl_load_i64(owner, 8))
+        core_process_argv_drop_v1(spl_load_i64(owner, 16))
+        free(owner as *mut u8)
+
+# Same boxed arguments as the ordinary async value facade. No retries or
+# wait here. The child has its own address space after a successful fork.
+@unsafe(reason: "retain all launch inputs through fork and transfer a positive pid to a single caller", capabilities: [ffi, raw_ptr])
+pub fn core_process_async_launch_v1(cmd: i64, args: i64) -> i64:
+    val owner = core_process_async_prepare_v1(cmd, args)
+    if owner == 0: return -1
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val pid = core_timed_fork_inherited_v1(spl_load_i64(owner, 0))
+        core_process_async_drop_v1(owner)
+        pid
+
+@end
+@end

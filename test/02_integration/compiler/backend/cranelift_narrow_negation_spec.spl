@@ -1,0 +1,48 @@
+# @req REQ-SSPEC-INTEGRATION
+# Requires SIMPLE_BINARY to identify the rebuilt, admitted pure-Simple producer
+# with Cranelift AOT support (`spl_cranelift_new_aot_module_config_v2`).
+use std.spec.{describe, slow_it, expect, step}
+use std.io.{file_exists}
+use app.io.env_ops.{env_get}
+use app.io.process_ops.{process_run_timeout}
+use app.io.sysinfo_ops.{getpid}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use std.nogc_sync_mut.spec.{skip}
+
+fn _cl_neg_rust_seed(binary: text) -> bool:
+    val (out, err, code) = process_run_timeout(binary, ["--version"], 10000)
+    if code != 0:
+        return false
+    val identity = out + "\n" + err
+    identity.contains("bootstrap seed only") or identity.contains("Simple Language v")
+
+fn _cl_neg_unsupported_reason() -> text:
+    val producer = env_get("SIMPLE_BINARY")
+    if producer == "":
+        return "SIMPLE_BINARY is unset; Cranelift narrow negation requires the rebuilt pure-Simple producer"
+    if _cl_neg_rust_seed(producer):
+        return "the selected SIMPLE_BINARY is the Rust bootstrap seed, which lacks the cranelift backend"
+    ""
+
+describe "Cranelift unary negation on narrow signed integers (i8/i16/i32)":
+    slow_it "compiles and executes negate_narrow.spl natively without isub.i32 verifier rejection":
+        val unsupported = _cl_neg_unsupported_reason()
+        if unsupported != "":
+            skip("compiles and executes negate_narrow.spl natively without isub.i32 verifier rejection", unsupported)
+            return
+        step("Native-build negate_narrow.spl via --backend cranelift and run emitted binary")
+        val producer = env_get("SIMPLE_BINARY")
+        val root = "build/tmp/cranelift_narrow_neg_{getpid()}"
+        expect(dir_create_all(root)).to_equal(true)
+        val output = root + "/negate_narrow_probe"
+        val build = process_run_timeout(producer, [
+            "native-build", "--backend", "cranelift",
+            "--source", "src/lib", "--entry-closure",
+            "--entry", "test/fixtures/compiler/cranelift_narrow_negation/negate_narrow.spl",
+            "--cache-dir", root + "/cache", "--output", output], 300000)
+        expect(build.2).to_equal(0)
+        expect(file_exists(output)).to_equal(true)
+        val run = process_run_timeout(output, [], 30000)
+        expect(run.2).to_equal(0)
+        expect(run.1).to_equal("")
+        expect(run.0.trim()).to_equal("-1\n1\n-1\n-2147483648\n7\n-128\n-32768\n-300")

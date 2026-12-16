@@ -5,7 +5,7 @@ use std.spec
 use std.common.crypto.sha256.{sha256_text}
 use std.io_runtime.{dir_create_all, file_write}
 use std.nogc_sync_mut.io_runtime.{getpid, time_now_unix_micros}
-use compiler.driver.driver_worker_surface_closure_v1.{worker_unit_pick_order_v1, worker_unit_pick_v1,
+use compiler.driver.driver_worker_surface_closure_v1.{worker_unit_pick_order_v1, worker_unit_pick_v1, worker_admitted_order_v1,
     worker_unit_cycle_peers_v1, worker_unit_pick_with_cycle_peers_v1}
 
 fn fresh_queue() -> text:
@@ -36,6 +36,42 @@ describe "per-file unit pick":
         val second = worker_unit_pick_v1(queue, "u1", paths, order, 4).unwrap()
         expect(second).to_equal(["b.spl"])
         expect(worker_unit_pick_v1(queue, "u2", paths, order, 4).unwrap().len()).to_equal(0)
+
+    it "starts every pool slot at the deps-first front, not mid-order":
+        # Chain: row i imports row i-1, so deps-first order is 0..7 and row i
+        # needs every row below it sealed first.
+        val queue = fresh_queue()
+        val paths = ["m0.spl", "m1.spl", "m2.spl", "m3.spl", "m4.spl", "m5.spl", "m6.spl", "m7.spl"]
+        val edges: [[i64]] = [[], [0], [1], [2], [3], [4], [5], [6]]
+        val order = worker_admitted_order_v1(edges)
+        expect(order).to_equal([0, 1, 2, 3, 4, 5, 6, 7])
+        # Two-slot pool, batch 2: the first picks of both slots are the first
+        # two batch windows of the order (a mid-order start gave slot 1 rows
+        # 4 and 5, whose providers 0..3 were not sealed yet).
+        val s0 = worker_unit_pick_v1(queue, "0/2@0~h0", paths, order, 2).unwrap()
+        val s1 = worker_unit_pick_v1(queue, "1/2@0~h0", paths, order, 2).unwrap()
+        expect(s0).to_equal(["m0.spl", "m1.spl"])
+        expect(s1).to_equal(["m2.spl", "m3.spl"])
+        # Next band: each slot skips its peer's window, staying disjoint and
+        # in order.
+        val s0b = worker_unit_pick_v1(queue, "0/2@0~h1", paths, order, 2).unwrap()
+        val s1b = worker_unit_pick_v1(queue, "1/2@0~h1", paths, order, 2).unwrap()
+        expect(s0b).to_equal(["m4.spl", "m5.spl"])
+        expect(s1b).to_equal(["m6.spl", "m7.spl"])
+
+    it "keeps a fast slot on the deps-first front while its peer stalls":
+        # Slot 1 picks once and stalls (its picks stay live, never claimed);
+        # slot 0 keeps picking. It must take the rows right after the stalled
+        # window, never skip ahead of them.
+        val queue = fresh_queue()
+        val paths = ["m0.spl", "m1.spl", "m2.spl", "m3.spl", "m4.spl", "m5.spl",
+            "m6.spl", "m7.spl", "m8.spl", "m9.spl", "m10.spl", "m11.spl"]
+        val edges: [[i64]] = [[], [0], [1], [2], [3], [4], [5], [6], [7], [8], [9], [10]]
+        val order = worker_admitted_order_v1(edges)
+        expect(worker_unit_pick_v1(queue, "0/2@0~h0", paths, order, 2).unwrap()).to_equal(["m0.spl", "m1.spl"])
+        expect(worker_unit_pick_v1(queue, "1/2@0~h0", paths, order, 2).unwrap()).to_equal(["m2.spl", "m3.spl"])
+        expect(worker_unit_pick_v1(queue, "0/2@0~h1", paths, order, 2).unwrap()).to_equal(["m4.spl", "m5.spl"])
+        expect(worker_unit_pick_v1(queue, "0/2@0~h2", paths, order, 2).unwrap()).to_equal(["m6.spl", "m7.spl"])
 
     it "takes the import-cycle peers of a pick past the batch":
         # 0 <-> 1 import each other, 2 imports 0, 3 stands alone.

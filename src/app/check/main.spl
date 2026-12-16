@@ -3,7 +3,8 @@
 # Keep this entrypoint independent of broad app.cli imports. The small
 # check_options leaf is shared so direct and public entrypoints fail closed.
 
-use compiler.core.parser.{parse_module, parser_has_errors, parser_get_errors}
+use compiler.core.parser.{parse_module_silent_checked, parser_get_errors, parser_warnings_get}
+use compiler.frontend.core.parser_warning_report.{parser_warning_report_file}
 use compiler.core.ast.{ast_reset}
 use compiler.core.types.{reset_all_pools}
 use compiler.frontend.core.lexer.{lexer_release_parse_source_globals}
@@ -21,7 +22,7 @@ use common.text.{escape_json}
 use std.io_runtime.{get_args}
 use std.io_runtime.{file_exists}
 use app.check.import_warnings.{unresolved_import_diagnostics}
-use std.io_runtime.{read_file_text}
+use std.io_runtime.{read_file_text_result}
 @unsafe(reason: "raw transient heap scope ABI", capabilities: [ffi])
 extern fn rt_transient_array_scope_begin() -> bool
 @unsafe(reason: "raw transient heap scope ABI", capabilities: [ffi])
@@ -260,6 +261,11 @@ fn emit_check_diagnostic(diagnostic: CheckDiagnostic, as_json: bool):
     else:
         print check_diagnostic_text(diagnostic)
 
+fn emit_check_source_input_error(path: text, as_json: bool):
+    emit_check_diagnostic(CheckDiagnostic(path: path, code: "E0001",
+        message: "cannot read file: {path}",
+        help: "check that the path exists and is readable"), as_json)
+
 fn emit_check_message(path: text, message: text, as_json: bool):
     emit_check_diagnostic(CheckDiagnostic(path: path, code: "check", message: message), as_json)
 
@@ -284,16 +290,21 @@ fn check_one_with_roots(path: text, as_json: bool, phase_profile: bool, syntax_o
     if not file_exists(path):
         if phase_profile:
             val _marked = check_phase_mark(true, "preflight", phase_started_us, path, done, total, "failed")
-        emit_check_diagnostic(CheckDiagnostic(path: path, code: "E0001",
-            message: "cannot read file: {path}",
-            help: "check that the path exists and is readable"), as_json)
+        emit_check_source_input_error(path, as_json)
         return (1, 0)
     if not checker_begin_file_scope():
         return ownership_failure
     if phase_profile:
         phase_started_us = check_phase_mark(true, "scope_setup", phase_started_us, path, done, total, "running")
 
-    val source = read_file_text(path)
+    val source = match read_file_text_result(path):
+        case Ok(content): content
+        case Err(_):
+            if phase_profile:
+                val _marked = check_phase_mark(true, "source_read", phase_started_us, path, done, total, "failed")
+            emit_check_source_input_error(path, as_json)
+            val _closed = checker_end_file_scope(false)
+            return ownership_failure
     if phase_profile:
         phase_started_us = check_phase_mark(true, "source_read", phase_started_us, path, done, total, "running")
     val sspec_guidance = check_sspec_guidance(source, path)
@@ -303,14 +314,16 @@ fn check_one_with_roots(path: text, as_json: bool, phase_profile: bool, syntax_o
         failure_count = 1
     else:
         parser_entered = true
-        parse_module(source, path)
+        val parse_failed = parse_module_silent_checked(source, path)
+        if not as_json:
+            parser_warning_report_file(path, parser_warnings_get())
         if phase_profile:
             phase_started_us = check_phase_mark(true, "parse", phase_started_us, path, done, total, "running")
         val errors = parser_get_errors()
         val concurrency_errors = run_concurrency_api_lint(source, path)
         if phase_profile:
             phase_started_us = check_phase_mark(true, "lint", phase_started_us, path, done, total, "running")
-        if errors.len() > 0 or concurrency_errors.len() > 0 or parser_has_errors():
+        if errors.len() > 0 or concurrency_errors.len() > 0 or parse_failed:
             for err in errors:
                 emit_check_diagnostic(check_parser_diagnostic(path, err), as_json)
             for concurrency_err in concurrency_errors:
@@ -323,7 +336,7 @@ fn check_one_with_roots(path: text, as_json: bool, phase_profile: bool, syntax_o
             for import_warning in unresolved_import_diagnostics(source, path, source_roots):
                 emit_check_diagnostic(import_warning, as_json)
                 warning_count = warning_count + 1
-        if errors.len() == 0 and concurrency_errors.len() == 0 and not parser_has_errors() and not syntax_only:
+        if errors.len() == 0 and concurrency_errors.len() == 0 and not parse_failed and not syntax_only:
             ast_reset()
             val semantic_result = simple_semantic_check_source(source, path)
             if phase_profile:

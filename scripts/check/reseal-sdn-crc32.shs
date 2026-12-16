@@ -2,7 +2,7 @@
 # reseal-sdn-crc32.shs
 #
 # Reseals an SDN data file after a hand edit or merge: strips any legacy
-# `#sdn-crc32:` header, writes the ONE empty sidecar `X.<algo>_<hex>.csm` for
+# `#sdn-crc32:` header, writes the ONE anchored sidecar `X.<algo>_<hex>.csm` for
 # the current content, and deletes every other sidecar (so a MERGED_UNSEALED
 # file collapses back to one seal). The algorithm comes from
 # config/check/sdn_seal_policy.sdn (default crc32 until xxh3 lands).
@@ -59,6 +59,76 @@ selftest() {
     csm_seal_file "$_t/f4.sdn" crc32 >/dev/null
     [ "$(csm_fs_tags "$_t/f4.sdn" | tr '\n' ' ')" = "crc32_$(csm_hash_hex crc32 "$_t/f4.sdn") " ] \
         || { echo "selftest FAIL: cross-algorithm merged seals not collapsed to one"; _fails=$((_fails+1)); }
+
+    # Concurrent reseal (bug tracking_seal_drift_after_release_merge_2026-12-11):
+    # two branches reseal the same shard with the real writer, then merge or
+    # rebase one onto the other (PR #17499 was a rebased commit that kept its own
+    # new seal beside the base's). An empty sidecar is never rename-detected, so
+    # both were clean, leaving two seals (MERGED_UNSEALED on release). The anchor
+    # content makes each reseal an exact rename, so both must CONFLICT.
+    _cr_fail() { echo "selftest FAIL: concurrent reseal: $1"; _fails=$((_fails+1)); }
+    _g() { git -C "$_t/cr" -c user.email=t@t -c user.name=t -c core.autocrlf=false -c merge.renames=true -c diff.renames=true "$@"; }
+    _cr_seal() { for _f; do csm_seal_file "$_t/cr/$_f" crc32 >/dev/null || return 1; done; _g add -A . >/dev/null; }
+    if ! git merge-tree -h 2>&1 | grep -q -- --write-tree; then
+        echo "selftest NOTE: concurrent reseal fixture skipped (git lacks merge-tree --write-tree)" >&2
+    elif git init -q "$_t/cr" >/dev/null 2>&1; then
+        mkdir -p "$_t/cr/a" "$_t/cr/b"
+        for _f in a/s.sdn b/s.sdn a/o.sdn; do printf 'bugs |id, st|\n    1, open\n\nnotes |id|\n    1\n' > "$_t/cr/$_f"; done
+        _cr_seal a/s.sdn b/s.sdn a/o.sdn && _g commit -qm base && _g branch -q base
+        _g checkout -qb left base && sed 's/1, open/1, closed/' "$_t/cr/a/s.sdn" > "$_t/cr/x" && mv "$_t/cr/x" "$_t/cr/a/s.sdn" \
+            && _cr_seal a/s.sdn && _g commit -qm left
+        _g checkout -qb right base && printf '    2\n' >> "$_t/cr/a/s.sdn" && printf '    2\n' >> "$_t/cr/a/o.sdn" \
+            && _cr_seal a/s.sdn a/o.sdn && _g commit -qm right
+        _g checkout -qb same base && sed 's/1, open/1, closed/' "$_t/cr/a/s.sdn" > "$_t/cr/x" && mv "$_t/cr/x" "$_t/cr/a/s.sdn" \
+            && _cr_seal a/s.sdn && _g commit -qm same
+        _g checkout -qb other base && printf '    3\n' >> "$_t/cr/b/s.sdn" && _cr_seal b/s.sdn && _g commit -qm other
+        _o=$(_g merge-tree --write-tree --name-only left right 2>&1); _rc=$?
+        [ "$_rc" -eq 1 ] || _cr_fail "both sides resealed a/s.sdn but the merge was clean (rc=$_rc)"
+        case "$_o" in *"CONFLICT (rename/rename)"*"a/s.crc32_"*) ;; *) _cr_fail "no rename/rename conflict on the a/s seal" ;; esac
+        case "$_o" in *"a/o.crc32_"*|*"b/s.crc32_"*) _cr_fail "a seal touched on one side only conflicted" ;; esac
+        _g merge-tree --write-tree left other >/dev/null 2>&1 || _cr_fail "same basename in another directory conflicted"
+        _g merge-tree --write-tree left same >/dev/null 2>&1 || _cr_fail "identical reseal on both sides conflicted"
+        _g merge-tree --write-tree base right >/dev/null 2>&1 || _cr_fail "one-sided reseal conflicted"
+        _g checkout -q -B rb left && if _g cherry-pick right >/dev/null 2>&1; then _cr_fail "rebasing a reseal onto another reseal was clean"; else _g cherry-pick --abort >/dev/null 2>&1; fi
+        # Cross-directory: same-named shards get different anchor bytes, so a
+        # side resealing both pairs each seal in its own directory.
+        [ "$(_g ls-tree base a/ | awk '/s\.crc32_.*\.csm$/ {print $3}')" != "$(_g ls-tree base b/ | awk '/s\.crc32_.*\.csm$/ {print $3}')" ] \
+            || _cr_fail "a/s.sdn and b/s.sdn seals carry identical bytes"
+        _g checkout -qb both base && for _f in a/s.sdn b/s.sdn; do printf '    7\n' >> "$_t/cr/$_f"; done && _cr_seal a/s.sdn b/s.sdn && _g commit -qm both
+        _o=$(_g merge-tree --write-tree --name-only both other 2>&1)
+        case "$_o" in *"CONFLICT (rename/rename)"*"b/s.crc32_"*) ;; *) _cr_fail "cross-directory reseal of b/s.sdn did not conflict" ;; esac
+        case "$_o" in *"a/s.crc32_"*) _cr_fail "a/s.sdn seal mispaired with b/s.sdn" ;; esac
+        # Legacy empty seal migrated in place to the anchor (same name, no data
+        # change); two branches resealing from it must conflict too.
+        printf 'bugs |id|\n    1\n\nnotes |id|\n    1\n' > "$_t/cr/l.sdn"; : > "$_t/cr/l.crc32_00000000.csm"
+        _g checkout -q base && _g add -A . && _g commit -qm legacy && _g branch -q legacy
+        csm_anchor "$_t/cr/l.sdn" > "$_t/cr/l.crc32_00000000.csm" && _g commit -qam migrate && _g branch -q mig
+        _g checkout -qb ml mig && printf '    8\n' >> "$_t/cr/l.sdn" && _cr_seal l.sdn && _g commit -qm ml
+        _g checkout -qb mr mig && { printf 'bugs |id|\n    0\n'; tail -n +2 "$_t/cr/l.sdn"; } > "$_t/cr/x" && mv "$_t/cr/x" "$_t/cr/l.sdn" && _cr_seal l.sdn && _g commit -qm mr
+        _o=$(_g merge-tree --write-tree --name-only ml mr 2>&1); _rc=$?
+        [ "$_rc" -eq 1 ] && case "$_o" in *"CONFLICT (rename/rename)"*"l.crc32_00000000.csm"*) true ;; *) false ;; esac \
+            || _cr_fail "two reseals of a migrated legacy seal did not conflict (rc=$_rc)"
+        [ "$(_g show mig:l.crc32_00000000.csm)" = "seal-of l.sdn" ] || _cr_fail "migrated anchor is not repo-relative"
+        # Residual git cannot close: a branch cut BEFORE the anchor migration has an
+        # EMPTY base seal, so its reseal is delete+add, not a rename. Against a line
+        # that migrated and then resealed, the merge is CLEAN with two seals. Pinned
+        # so a change here is noticed; the merged tree must judge MERGED_UNSEALED
+        # (the release gate rejects it; only a raw admin bypass lands it).
+        _g checkout -qb lp legacy && { printf 'bugs |id|\n    0\n'; tail -n +2 "$_t/cr/l.sdn"; } > "$_t/cr/x" && mv "$_t/cr/x" "$_t/cr/l.sdn" \
+            && _cr_seal l.sdn && _g commit -qm lp
+        _mt=$(_g merge-tree --write-tree ml lp 2>/dev/null); _rc=$?
+        if [ "$_rc" -ne 0 ]; then
+            _cr_fail "pre-migration reseal vs migrated reseal no longer merges clean (rc=$_rc): update bug tracking_seal_drift_after_release_merge_2026-12-11"
+        else
+            _g show "$_mt:l.sdn" > "$_t/cr/lm.sdn"
+            case "$(csm_state "$_t/cr/lm.sdn" $(_g ls-tree --name-only "$_mt" | sed -n 's/^l\.\(.*\)\.csm$/\1/p'))" in
+                "MERGED_UNSEALED 2 seals") ;;
+                *) _cr_fail "pre-migration clean merge not judged MERGED_UNSEALED with 2 seals" ;;
+            esac
+        fi
+    else
+        _cr_fail "cannot create fixture repo"
+    fi
 
     # native xxhsum output dialects: GNU `XXH3_<hex>  stdin` (0.8.3+), bare hex,
     # and BSD `XXH3 (stdin) = <hex>` (0.8.2, the Ubuntu 24.04 package CI installs)
@@ -145,7 +215,7 @@ FAKE
 
     rm -rf "$_t"
     [ "$_fails" -eq 0 ] || { echo "selftest: $_fails fixture(s) failed"; return 1; }
-    echo "selftest: 8 fixtures passed"
+    echo "selftest: 9 fixtures passed"
 }
 
 SELFTEST_ONLY=0
@@ -161,7 +231,7 @@ done
 
 [ "$SKIP_SELFTEST" -eq 1 ] || selftest || { echo "ERROR — nothing was checked"; exit 2; }
 if [ "$SELFTEST_ONLY" -eq 1 ]; then
-    echo "PASS — 8 fixture(s) checked, selftest only"
+    echo "PASS — 9 fixture(s) checked, selftest only"
     exit 0
 fi
 case "$FILE" in *.sdn) ;; *) echo "ERROR — nothing was checked"; exit 2 ;; esac

@@ -16,7 +16,8 @@
 use std.io_runtime.{
     env_get, cwd, dir_create_all, file_exists, file_read, file_read_bytes,
     file_size, file_write, file_write_bytes, file_hash_sha256_or_empty,
-    process_run_bounded, remove_file_if_exists, time_now_unix_micros
+    process_run_bounded, remove_file_if_exists, time_now_unix_micros,
+    host_os, host_arch
 }
 use std.sffi.cli.{cli_get_args, cli_exit}
 use std.common.types.{Count, Length, Millis}
@@ -351,9 +352,39 @@ pub fn default_bench_fixtures() -> [BenchFixtureSpec]:
         )
     ]
 
-pub fn default_bench_config() -> BenchConfig:
+@allow(primitive_api)  # Returns discovered host Chrome/Chromium executable path or empty text
+pub fn discover_chrome_executable() -> text:
     val env_chrome = env_get("CHROME_BIN")
-    val chrome_bin = if env_chrome != "": env_chrome else: DEFAULT_CHROME_BIN
+    if env_chrome != "" and file_exists(env_chrome):
+        return env_chrome
+    val env_compare = env_get("SIMPLE_COMPARE_VIEW_BROWSER")
+    if env_compare != "" and file_exists(env_compare):
+        return env_compare
+    val home = env_get("HOME")
+    var candidates: [text] = []
+    if home != "":
+        candidates.push(home + "/.cache/ms-playwright/chromium-1255/chrome-linux-arm64/chrome")
+        candidates.push(home + "/.cache/ms-playwright/chromium-1255/chrome-linux/chrome")
+        candidates.push(home + "/.cache/ms-playwright/chromium-1148/chrome-linux/chrome")
+    candidates.push("/usr/bin/google-chrome")
+    candidates.push("/usr/bin/google-chrome-stable")
+    candidates.push("/usr/bin/chromium")
+    candidates.push("/usr/bin/chromium-browser")
+    candidates.push("/snap/bin/chromium")
+    candidates.push("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+    candidates.push("/Applications/Chromium.app/Contents/MacOS/Chromium")
+    candidates.push("C:/Program Files/Google/Chrome/Application/chrome.exe")
+    var i = 0
+    while i < candidates.len():
+        val p = candidates[i]
+        if p != "" and file_exists(p):
+            return p
+        i = i + 1
+    ""
+
+pub fn default_bench_config() -> BenchConfig:
+    val discovered = discover_chrome_executable()
+    val chrome_bin = if discovered != "": discovered else: DEFAULT_CHROME_BIN
     BenchConfig(
         viewport: BenchViewport(width: Length(value: 1280), height: Length(value: 720)),
         warmup_iters: Count(value: 1),
@@ -542,7 +573,8 @@ fn _run_chrome_fixture(chrome_bin: text, fixture_name: text, html_path: text, pn
         val _rm = remove_file_if_exists(abs_png)
         val t0 = _now_ms()
         val (_stdout, _stderr, exit_code) = process_run_bounded(chrome_bin, [
-            "--headless=new", "--disable-dev-shm-usage", "--no-first-run",
+            "--headless=new", "--no-sandbox", "--disable-gpu",
+            "--disable-dev-shm-usage", "--no-first-run",
             "--no-default-browser-check", "--hide-scrollbars",
             win_arg, "--force-device-scale-factor=1",
             "--run-all-compositor-stages-before-draw", "--virtual-time-budget=1000",
@@ -1176,8 +1208,8 @@ pub fn run_vulkan_cpu_chrome_benchmark(config: BenchConfig) -> BenchReport:
         status: if overall_ok: "PASS" else: "FAIL",
         source: if overall_ok: "measured" else: "synthetic",
         error_msg: overall_err,
-        host_os: "macos",
-        host_arch: "aarch64",
+        host_os: host_os(),
+        host_arch: host_arch(),
         viewport_w: config.viewport.width,
         viewport_h: config.viewport.height,
         warmup_iters: config.warmup_iters,
@@ -1203,19 +1235,19 @@ fn _parse_args(args: [text]) -> BenchConfig:
         elif a == "--sdn":
             cfg.format = BenchOutputFormat.Sdn
         elif a.starts_with("--width="):
-            val w = a.substring(8).to_i64() ?? 1280
+            val w = a.substring(8).to_int() ?? 1280
             if w > 0:
                 cfg.viewport = BenchViewport(width: Length(value: w), height: cfg.viewport.height)
         elif a.starts_with("--height="):
-            val h = a.substring(9).to_i64() ?? 720
+            val h = a.substring(9).to_int() ?? 720
             if h > 0:
                 cfg.viewport = BenchViewport(width: cfg.viewport.width, height: Length(value: h))
         elif a.starts_with("--warm-iters="):
-            val n = a.substring(13).to_i64() ?? 5
+            val n = a.substring(13).to_int() ?? 5
             if n > 0:
                 cfg.warm_iters = Count(value: n)
         elif a.starts_with("--chrome-iters="):
-            val n = a.substring(15).to_i64() ?? 3
+            val n = a.substring(15).to_int() ?? 3
             if n > 0:
                 cfg.chrome_iters = Count(value: n)
         elif a.starts_with("--compare-png="):

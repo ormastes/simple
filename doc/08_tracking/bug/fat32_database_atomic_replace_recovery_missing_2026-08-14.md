@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-- Status: OPEN (P1)
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/fat32_database_atomic_replace_recovery_missing_2026-08-14.sdn)
 - Status re-verified 2026-08-17 by source inspection (triage shard 01).
 - **Owner:** filesystem atomic-replace/recovery owner
 - **Observed:** `Fat32Filesystem.rename_at` links new then deletes old, rejects

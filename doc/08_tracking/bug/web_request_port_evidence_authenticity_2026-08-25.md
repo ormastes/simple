@@ -1,6 +1,6 @@
 # Web request-port evidence authenticity gap
 
-Status: open. The `web-server-request-port` must-check row remains `TODO`.
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-browser/blob/7a21e312b8b945b5f2ba3b36e6df8e8c425f1ee7/doc/08_tracking/bug/db/web_request_port_evidence_authenticity_2026-08-25.sdn)
 
 The current generic external receipt can authenticate a reviewer's signature,
 but a proposed lane-specific producer was rejected because it accepted an

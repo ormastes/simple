@@ -31,7 +31,42 @@ use os.services.netstack.tcp.{
     tcp_build, tcp_has_flag, tcp_state_name,
     seq_lt, seq_lte, seq_gt, seq_gte, seq_between
 }
+use os.kernel.errno.{EMSGSIZE}
 impl TcpConnection:
+    me recv_text_chunk(max: u64) -> Result<[u8], i32>:
+        """Keep an incomplete final scalar queued for the next text read.
+
+        Inspect only the last three bytes. Complete and malformed sequences
+        go to the poll ABI's strict decoder. Raw reads still use recv_data.
+        """
+        if max == 0:
+            return Err(EMSGSIZE)
+        val count = if max < self.recv_buf.len(): max else: self.recv_buf.len()
+        var start: u64 = count
+        while start > 0 and count - start < 3:
+            start = start - 1
+            val lead = self.recv_buf[start]
+            if lead >= 0x80 and lead < 0xC0:
+                continue
+            if lead < 0xC2 or lead > 0xF4:
+                break
+            val width: u64 = if lead < 0xE0: 2 else: (if lead < 0xF0: 3 else: 4)
+            if count - start >= width:
+                break
+            if count - start > 1:
+                val b = self.recv_buf[start + 1]
+                if (lead == 0xE0 and b < 0xA0) or (lead == 0xED and b >= 0xA0) or
+                        (lead == 0xF0 and b < 0x90) or (lead == 0xF4 and b >= 0x90):
+                    break
+            if start > 0:
+                return Ok(self.recv_data(start))
+            if self.recv_buf.len() < width and self._recv_status_after_buffer() != "would-block":
+                break
+            if max < width:
+                return Err(EMSGSIZE)
+            return Ok([])
+        Ok(self.recv_data(count))
+
     me _process_ack(ack_num: u32, window: u16):
         """Process an incoming ACK: advance snd_una, update window, purge retransmits."""
         if seq_gt(ack_num, self.snd_una) and seq_lte(ack_num, self.snd_nxt):
@@ -134,12 +169,13 @@ impl TcpConnection:
         """Return application-visible receive readiness or terminal status."""
         if self.recv_buf.len() > 0:
             return "ready"
+        self._recv_status_after_buffer()
+
+    fn _recv_status_after_buffer() -> text:
         if self.retransmit_attempts >= TCP_MAX_RETRIES:
             return "timeout"
         if self.last_error.len() > 0:
             return self.last_error
-        if self.retransmit_attempts >= TCP_MAX_RETRIES:
-            return "timeout"
         if self.retransmit_queue.len() > 0 and self.retransmit_queue[0].retries >= TCP_MAX_RETRIES:
             return "timeout"
         if self.peer_closed:

@@ -1,0 +1,48 @@
+use std.spec.*
+use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.io_runtime.{file_write}
+use compiler.driver.driver_build.native_link_receipt_v1.{native_link_input_digest_v1, native_link_object_digests_match_v1, native_link_key_v1}
+
+describe "native link receipt input stability":
+    it "rejects an input replaced between key creation and receipt publication":
+        val root = secure_temp_dir(get_temp_dir(), "link-receipt-input-").unwrap()
+        val path = root + "/input.o"
+        expect(file_write(path, "first object contents")).to_equal(true)
+        val digest = native_link_input_digest_v1(path)
+        expect(digest.len()).to_equal(64)
+        expect(native_link_object_digests_match_v1([path], [digest])).to_equal(true)
+        expect(file_write(path, "replacement contents")).to_equal(true)
+        expect(native_link_object_digests_match_v1([path], [digest])).to_equal(false)
+        expect(file_write(path, "!<thin>\n")).to_equal(true)
+        expect(native_link_object_digests_match_v1([path], [digest])).to_equal(false)
+        val _cleanup = dir_remove_all(root)
+
+    it "requires the original count and order and refuses a missing input":
+        val root = secure_temp_dir(get_temp_dir(), "link-receipt-order-").unwrap()
+        val first = root + "/first.o"
+        val second = root + "/second.o"
+        expect(file_write(first, "first contents")).to_equal(true)
+        expect(file_write(second, "second contents")).to_equal(true)
+        val digests = [native_link_input_digest_v1(first), native_link_input_digest_v1(second)]
+        expect(native_link_object_digests_match_v1([first, second], digests)).to_equal(true)
+        expect(native_link_object_digests_match_v1([second, first], digests)).to_equal(false)
+        expect(native_link_object_digests_match_v1([first], digests)).to_equal(false)
+        expect(native_link_object_digests_match_v1([first, root + "/gone.o"], digests)).to_equal(false)
+        val _cleanup = dir_remove_all(root)
+
+    it "does not reuse receipts published without post-link checks":
+        val digest = sha256_text("object")
+        val old = sha256_text("simple.link.key.v1\narchive-policy=embedded-only-v1\noutput=app\nopt=3\nobj=" + digest)
+        val current = native_link_key_v1([digest], "app", "opt=3", [])
+        expect(current.len()).to_equal(64)
+        expect(current == old).to_equal(false)
+
+    it "excludes receipts created before shared extern validation":
+        val digest = sha256_text("object")
+        val old = sha256_text("simple.link.key.v1\narchive-policy=embedded-only-v1\npublication=observed-before-and-after-v1\noutput=lib.so\nopt=3\nobj=" + digest)
+        val current = native_link_key_v1([digest], "lib.so", "opt=3", [])
+        expect(current.len()).to_equal(64)
+        expect(current == old).to_equal(false)

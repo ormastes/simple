@@ -1,0 +1,57 @@
+# @req REQ-TRC-012 REQ-TRC-013
+use std.spec.{it, describe, expect}
+use app.test_runner_new.trace_parent_record.{stage_trace_parent_record}
+use app.test_runner_new.trace_worker_output.{frozen_worker_result}
+use app.test_runner_new.trace_worker_response.{trace_parent_result}
+use app.test_runner_new.sdn_failure_frame.{TestSdnFrame}
+use app.test_runner.nogc_sync_mut.test_runner_output_core.{test_run_result_sdn}
+use app.test_runner.nogc_sync_mut.test_db_compat.{RunnerTestDb}
+use app.test_runner.nogc_sync_mut.test_db_record.{test_db_run_record_decode, test_db_run_record_attach_trace_events}
+use app.test_runner.nogc_sync_mut.test_db_trace_record.{test_db_trace_record_decode}
+use app.test_runner.nogc_sync_mut.test_db_update.{update_test_database_from_record}
+use std.common.traceability.case_events.{TraceCaseEvent, TraceCaseFacts, TestBinaryDigest, TestDefinitionDigest}
+use std.common.traceability.run_plan.{TraceCaseEventFile, TracePlannedCase}
+use std.common.traceability.run_request.{TraceRunRequest}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.io_runtime.{file_write, file_read, file_hash_sha256_or_empty}
+
+describe "trace parent transport into an isolated prepared TestDB":
+    it "persists an observed failure under the original run without assigning a checkout revision":
+        val root = secure_temp_dir(".", "parent-history").unwrap()
+        val path = root + "/work_spec.spl"
+        val base = root + "/test_db"
+        file_write(path, "fixture for prepared source identity")
+        val digest = file_hash_sha256_or_empty(path)
+        val worker = "a".repeat(64)
+        var owner = RunnerTestDb.load_at(base).unwrap()
+        val request = TraceRunRequest(subject_id: "subject", configuration_id: "config", expectation_id: "expect",
+            binary_id: "worker-sha256:" + worker, cases: [
+            TracePlannedCase(case_id: "case", test_path: path, case_name: "work", test_definition_id: "def", lane_id: "lane")])
+        val plan = owner.prepare_trace_request(request).unwrap()
+        val facts = Some(TraceCaseFacts(binary_digest: Some(TestBinaryDigest(value: worker)),
+            definition_digest: Some(TestDefinitionDigest(value: digest))))
+        val observations = [TraceCaseEvent(case_name: "work", phase: "started", outcome: "not_finished", facts: facts),
+            TraceCaseEvent(case_name: "work", phase: "finished", outcome: "failed", facts: facts)]
+        val run = frozen_worker_result(plan, TraceCaseEventFile(test_path: path, events: observations)).unwrap()
+        val frame = TestSdnFrame(document: test_run_result_sdn(run).unwrap(), exit_code: 1)
+        val decoded = trace_parent_result(plan, frame).unwrap()
+        val args = stage_trace_parent_record(root, plan, decoded, 100, 200).unwrap()
+        val summary = test_db_run_record_decode(file_read(root + "/record.txt")).unwrap()
+        val sidecar = test_db_trace_record_decode(file_read(root + "/trace.sdn")).unwrap()
+        val record = test_db_run_record_attach_trace_events(summary, sidecar.files).unwrap()
+        val run_id = args[4].substring("--trace-run=".len())
+        val result = update_test_database_from_record(record, run_id, "", base)
+        val db = RunnerTestDb.load_at(base).unwrap()
+        val events = db.db.get_trace_case_events(plan.run_id, path).unwrap()
+        val tests = db.all_test_info()
+        val active = db.db.validate_trace_run_active(plan.run_id).is_ok()
+        val revision = db.run_source_revision(plan.run_id)
+        val _ = dir_remove_all(root)
+        expect(result.is_ok()).to_equal(true)
+        expect(run_id).to_equal(plan.run_id)
+        expect(events).to_equal(observations)
+        expect(active).to_equal(false)
+        expect(tests.len()).to_equal(1)
+        expect(tests[0].status).to_equal("failed")
+        expect(revision.?).to_equal(false)

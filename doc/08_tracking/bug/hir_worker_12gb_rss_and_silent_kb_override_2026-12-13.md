@@ -93,3 +93,93 @@ override precedence, live cap and source wiring. Importing the whole native
 build module exceeded the 40-second probe budget. The file-backed selection
 case passed using the extracted production helpers. Windows Phase 3b replay
 and attribution of the worker RSS remain outstanding.
+
+## Follow-up 2026-12-15: override loss is a WARNING; recorded peaks are per-pid
+
+Part (a): the precedence is kept, because the record-with-margin floor was added
+after a 2026-11-27 run hit the 60 GiB cap under a 9 GB override
+(`shard_mem_clamp.spl`, comment above `shard_commit_unmeasured_estimate_kib_v1`).
+The loss is now loud instead of silent:
+
+- `shard_hir_worker_price_note_v1` starts with `WARNING: override ignored, ` when
+  the recorded peak x 1.25 outranks the override.
+- `run_ledger_shards` prints one `[<label>] WARNING: SIMPLE_<HIR|MIR>_SHARD_WORKER_KB=<n>
+  ignored: worker priced at <kB> kB (recorded peak ..., live peak ... source=...)` line
+  the first time the live price exceeds the override (`shard_worker_override_warning_v1`).
+  That mid-run path was silent before.
+
+The override was mostly outranked by inflated records: the 9,958,906 kB peak
+here is consistent with a host-delta record. With per-pid recording (below),
+a ~2.5 GB own peak x 1.25 = 3,276,800 kB stays under 3,407,872 kB, so the
+override wins (pinned in the new spec). Part (b), the 12 GB RSS, is not addressed.
+
+Change (`work/rel100-shard-peak-per-worker-20261215`, into `release/1.0.0`):
+
+- `run_ledger_shards` (`src/app/cli/native_build_main.spl`) keeps two running
+  maxima: the workers' own peak (`/proc/<pid>/status` VmHWM on Linux, as since
+  `1201af506fa` 2026-12-02, plus the reaped child's own peak from
+  `process_last_child_peak_rss_kib()` right after `process_wait` returns a real
+  reap: wait4 `ru_maxrss` / Windows `PeakWorkingSetSize`) and the host
+  headroom delta (`shard_commit_live_per_worker_kib_v1`, non-Linux only, as
+  before). `shard_worker_peak_select_kib_v1` (`shard_mem_clamp.spl`) prices
+  and records the per-pid value whenever one exists; the delta is the
+  fallback only when none was readable.
+- A delta value is no longer persisted mid-run (only at pool end, and only if
+  no per-pid sample ever arrived), so a pre-reap delta can no longer fix an
+  inflated monotonic `*.peak_kib`.
+- The log line keeps its text and appends the source:
+  `measured worker peak commit=<kB> kB (...) source=per-pid|host-delta|none`.
+- cgroup `memory.current`/`memory.peak` is deliberately not used: workers
+  share the coordinator's cgroup (often a whole user slice), so it is a tree
+  figure with the same flaw as the delta.
+- Not changed: `hir-shard` owners are reaped through `hir_owner.tick`, not this
+  `process_wait`, so that pool keeps its previous source (0 on Linux, delta
+  elsewhere), now labelled.
+- Old inflated records: the record key is the producer identity (hashes the
+  compiler binary), so a rebuilt compiler starts clean; an existing record for
+  the same binary is monotonic and stays until deleted.
+- Spec: `test/01_unit/app/cli/shard_worker_peak_source_spec.spl` (5/5 on the
+  Rust seed, `src/compiler_rust/target/bootstrap/simple.exe` dated 2026-12-10;
+  the older `bin/simple.exe` seed cannot parse `@representation_boundary`).
+  Existing `hir_worker_price_spec`, `shard_commit_admission_spec`,
+  `native_build_shard_admission_spec`, `shard_peak_persistence_spec` still pass
+  on the same seed. No native build was rerun to observe the new log line.
+
+Revision after review (same PR, 2026-12-15). This supersedes the "per-pid
+whenever one exists" rule and the "no delta persisted mid-run" bullet above:
+
+- The price and the record are `max(per-pid peak, host delta)`, both running
+  maxima over the run. It can only rise and is never below the earlier value.
+  Letting the first reaped worker's own peak replace the delta let a small,
+  early worker drop the in-run price to the 1 GiB floor while heavy workers
+  were live. That small value was persisted too.
+- Persistence is a monotone max, as before. The record writer never lowers a
+  record, and the in-run threshold starts at the previously recorded peak.
+- **Windows keeps the delta as its effective source.** Admission is
+  commit-based. The reap figure, `PeakWorkingSetSize`, is not commit and does
+  not include the worker's own child processes, so it only acts as a floor.
+  The runtime exposes no per-pid peak commit (`PeakPagefileUsage`/`PrivateUsage`).
+  Adding one means a C runtime and seed extern change. Until then the
+  Windows inflation reported here (`22691716 kB`) is NOT fixed. The worker
+  peak line now says `source=host-delta` for it, and the override WARNING
+  makes the cost visible.
+- **Update 2026-12-16 -- implemented, verification-pending.** Owner decision
+  "win memory check use native". New extern
+  `rt_process_last_child_peak_commit_kib` (C `runtime_process.c` and Rust seed
+  `child_peak_rss.rs`) records the reaped child's `PeakPagefileUsage` (its own
+  peak private commit) from the still-open handle in `rt_process_wait` and the
+  capture path; it is -1 off Windows. Spl wrapper
+  `process_last_child_peak_commit_kib() -> i64?`. The shard pool keeps live
+  admission at `max(per-pid, delta)` (no live per-pid commit probe exists), but
+  the persisted record and the peak line now use the running max of the
+  reaped commit, `source=per-pid-commit`; mid-run, Windows persists only a
+  measured commit, so a pre-reap delta no longer sticks in the monotone
+  record. Shard workers are plain `CreateProcessW` children with no Job
+  Object, so `PeakJobMemoryUsed` was not available; a worker's own child
+  processes are still not counted. A record already inflated by an earlier
+  run is not lowered (monotone max) -- delete the `.peak_kib` file once.
+  Non-Windows behaviour is unchanged. Pending: a Windows native-build run
+  showing `source=per-pid-commit`.
+- On Linux the delta is not sampled, so the per-pid VmHWM / reap
+  `ru_maxrss` prices alone, as it has since 2026-12-02.
+- A `process_wait` of -1 (error) or -2 (timeout) never reads the reap peak.

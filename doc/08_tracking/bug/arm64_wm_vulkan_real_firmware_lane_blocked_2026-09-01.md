@@ -1,6 +1,6 @@
 # ARM64 WM/Vulkan real-firmware admission remains pending
 
-Status: **OPEN**. Gate landed **ADVISORY** (honestly RED).
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/arm64_wm_vulkan_real_firmware_lane_blocked_2026-09-01.sdn)
 Gate: `scripts/check/check-simpleos-arm64-wm-vulkan-pixel-evidence.shs`
 Arch scope: aarch64/arm64 only. x86_64 and riscv64 are other lanes.
 

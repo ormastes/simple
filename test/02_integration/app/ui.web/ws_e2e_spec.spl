@@ -2,9 +2,6 @@
 # @req REQ-SSPEC-INTEGRATION
 # research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
 
-# @cover src/lib/nogc_sync_mut/http/ws/ws_frame.spl 80%
-# @cover src/lib/nogc_sync_mut/http/ws/ws_writer.spl 80%
-# @cover src/lib/nogc_sync_mut/http/ws/ws_parser.spl 80%
 # @cover src/app/ui.web/ws_handler.spl 80%
 # @cover src/app/ui.web/origin_guard.spl 80%
 """
@@ -14,471 +11,289 @@
 **Category:** Infrastructure
 **Difficulty:** 3/5
 **Status:** Implemented
-**Requirements:** N/A
-**Plan:** N/A
-**Design:** N/A
-**Research:** N/A
 
 ## Overview
 
-BDD spec verifying the WebSocket protocol stack surface area: frame types
-(RFC 6455 ss5), serialization/writer, parser, handshake helpers, origin
-guard, and session token contracts.  Covers round-trip source contracts
-that the interpreter can verify via text-grep against the source files.
+End-to-end WebSocket upgrade and frame emission over a real kernel loopback
+socket (127.0.0.1, ephemeral port). The server half is the production
+`app.ui.web.ws_handler` writing through `ConnStream.from_tcp`; the client half
+reads the raw bytes that crossed the socket and judges them against RFC 6455
+absolute oracles (the RFC 4.2.2 accept example, exact status lines, exact
+frame bytes) and against the independent std frame parser.
+
+Frame writer/parser byte-level behaviour is owned by
+`test/01_unit/lib/http/ws/` (round trip, opcode dispatch, opcode emission);
+this file does not repeat it. It previously asserted substrings of the
+source text; see
+`doc/08_tracking/bug/network_coverage_illusion_and_spec_tree_duplication_2026-08-05.md`.
 """
 
+use std.spec
 use std.spec.step
-
-use std.spipe.*
-
-extern fn rt_file_read_text(path: text) -> text?
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+use std.common.string_core.{text_to_bytes}
+use std.nogc_sync_mut.http.ws.ws_frame.{
+    WsFrame,
+    WS_OPCODE_CONTINUATION, WS_OPCODE_TEXT, WS_OPCODE_BINARY,
+    WS_OPCODE_CLOSE, WS_OPCODE_PING, WS_OPCODE_PONG,
+    WS_FIN_BIT, WS_RSV1_BIT, WS_MASK_BIT, WS_OPCODE_MASK, WS_PAYLOAD_LEN_MASK,
+    WS_LEN_EXT_16, WS_LEN_EXT_64, WS_LEN_THRESH_16, WS_LEN_THRESH_64,
+    WS_MAX_CONTROL_PAYLOAD, WS_MASK_KEY_LEN,
+    WS_CLOSE_NORMAL, WS_CLOSE_GOING_AWAY, WS_CLOSE_PROTOCOL_ERROR,
+    WS_CLOSE_INVALID_PAYLOAD, WS_CLOSE_INTERNAL_ERROR,
+    ws_is_control_opcode, ws_is_data_opcode
+}
+use std.nogc_sync_mut.http.ws.ws_parser.{ws_parse_frame}
+use app.ui.web.tls_serve_loop.{ConnStream}
+use app.ui.web.origin_guard.{OriginGuard}
+use app.ui.web.session_token.{SessionToken}
+use app.ui.web.ws_handler.{handle_ws_upgrade, send_ws_text, send_ws_close}
 
 # ============================================================================
-# Source paths
+# Loopback harness
 # ============================================================================
 
-val WS_FRAME_PATH    = "src/lib/nogc_sync_mut/http/ws/ws_frame.spl"
-val WS_WRITER_PATH   = "src/lib/nogc_sync_mut/http/ws/ws_writer.spl"
-val WS_PARSER_PATH   = "src/lib/nogc_sync_mut/http/ws/ws_parser.spl"
-val WS_HANDLER_PATH  = "src/app/ui.web/ws_handler.spl"
-val ORIGIN_PATH      = "src/app/ui.web/origin_guard.spl"
-val SESSION_PATH     = "src/app/ui.web/session_token.spl"
+val WS_SECRET = "ws-e2e-loopback-secret"
+val WS_ORIGIN = "http://localhost"
+# RFC 6455 section 4.2.2 worked example.
+val RFC_KEY = "dGhlIHNhbXBsZSBub25jZQ=="
+val RFC_ACCEPT = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+val FORBIDDEN_RESPONSE = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"
 
-fn src(path: text) -> text:
-    rt_file_read_text(path) ?? ""
+fn ws_bearer(origin: text, secret: text) -> text:
+    val tok = SessionToken.issue("grant-ws-e2e", origin, 600000u64, secret)
+    if tok.is_none():
+        panic("SessionToken.issue failed (CSPRNG)")
+    tok!.serialize()
+
+fn ws_upgrade_headers(origin_line: text, auth_line: text, path: text) -> text:
+    var h = "GET {path} HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+    if origin_line != "":
+        h = "{h}{origin_line}\r\n"
+    if auth_line != "":
+        h = "{h}{auth_line}\r\n"
+    "{h}Sec-WebSocket-Key: {RFC_KEY}\r\nSec-WebSocket-Version: 13\r\n"
+
+fn ws_loopback(action: text, path: text, headers: text, message: text, code: i64) -> [u8]:
+    """Run one server action over a real loopback socket; return every byte the client received."""
+    var listener = match TcpListener.bind("127.0.0.1:0"):
+        Err(e): panic("bind failed: {e.message}")
+        Ok(l): l
+    val addr = match listener.local_addr():
+        Err(e): panic("local_addr failed: {e.message}")
+        Ok(a): a
+    # Connect before accept: the kernel queues it in the backlog.
+    var client = match TcpStream.connect(addr):
+        Err(e): panic("connect failed: {e.message}")
+        Ok(c): c
+    val server = match listener.accept():
+        Err(e): panic("accept failed: {e.message}")
+        Ok(s): s
+    var conn = ConnStream.from_tcp(server)
+    if action == "upgrade":
+        handle_ws_upgrade(conn, path, headers, OriginGuard.from_env_value(""), WS_SECRET)
+    elif action == "text":
+        expect(send_ws_text(conn, message)).to_equal(true)
+    elif action == "close":
+        expect(send_ws_close(conn, code, message)).to_equal(true)
+    else:
+        panic("unknown loopback action {action}")
+    # Server closes its half so the client's read_all sees EOF.
+    conn.close()
+    val got = match client.read_all():
+        Err(e): panic("client read_all failed: {e.message}")
+        Ok(d): d
+    val _ = client.close()
+    val _ = listener.close()
+    got
+
+fn repeat_char(ch: text, n: i64) -> text:
+    var out = ""
+    var i = 0
+    while i < n:
+        out = out + ch
+        i = i + 1
+    out
 
 # ============================================================================
-# 1. Frame types — RFC 6455 ss5 opcodes and constants
+# 1. RFC 6455 constants (absolute values, not names)
 # ============================================================================
 
-describe "WsFrame opcodes and constants (RFC 6455)":
+# Known binding defect: under `bin/simple test` these imported vals currently bind the
+# nogc_async_mut tier copy, not the module named in the import (functions bind
+# correctly); see doc/08_tracking/bug/db/imported_module_val_binds_other_tier_copy_2026-12-15.sdn.
+# Both copies must carry the RFC values, so the assertions stand.
+describe "RFC 6455 wire constants":
     # @manual scenario evidence
-    it "defines all six standard opcodes":
+    it "uses the RFC 6455 section 5.2 opcode values":
         # @req REQ-SSPEC-INTEGRATION
-        step("defines all six standard opcodes")
-        val s = src(WS_FRAME_PATH)
-        expect(s).to_contain("val WS_OPCODE_CONTINUATION: i64 = 0x0")
-        expect(s).to_contain("val WS_OPCODE_TEXT: i64")
-        expect(s).to_contain("val WS_OPCODE_BINARY: i64")
-        expect(s).to_contain("val WS_OPCODE_CLOSE: i64")
-        expect(s).to_contain("val WS_OPCODE_PING: i64")
-        expect(s).to_contain("val WS_OPCODE_PONG: i64")
+        step("compare each opcode constant to its RFC value")
+        expect(WS_OPCODE_CONTINUATION).to_equal(0x0)
+        expect(WS_OPCODE_TEXT).to_equal(0x1)
+        expect(WS_OPCODE_BINARY).to_equal(0x2)
+        expect(WS_OPCODE_CLOSE).to_equal(0x8)
+        expect(WS_OPCODE_PING).to_equal(0x9)
+        expect(WS_OPCODE_PONG).to_equal(0xa)
 
-    it "defines header bit masks":
+    it "uses the RFC 6455 section 5.2 header bits and length sentinels":
         # @req REQ-SSPEC-INTEGRATION
-        step("defines header bit masks")
-        val s = src(WS_FRAME_PATH)
-        expect(s).to_contain("val WS_FIN_BIT: i64")
-        expect(s).to_contain("val WS_RSV1_BIT: i64")
-        expect(s).to_contain("val WS_MASK_BIT: i64")
-        expect(s).to_contain("val WS_OPCODE_MASK: i64")
-        expect(s).to_contain("val WS_PAYLOAD_LEN_MASK: i64")
+        step("compare header masks and length thresholds to RFC values")
+        expect(WS_FIN_BIT).to_equal(0x80)
+        expect(WS_RSV1_BIT).to_equal(0x40)
+        expect(WS_MASK_BIT).to_equal(0x80)
+        expect(WS_OPCODE_MASK).to_equal(0x0f)
+        expect(WS_PAYLOAD_LEN_MASK).to_equal(0x7f)
+        expect(WS_LEN_EXT_16).to_equal(126)
+        expect(WS_LEN_EXT_64).to_equal(127)
+        expect(WS_LEN_THRESH_16).to_equal(126)
+        expect(WS_LEN_THRESH_64).to_equal(65536)
+        expect(WS_MAX_CONTROL_PAYLOAD).to_equal(125)
+        expect(WS_MASK_KEY_LEN).to_equal(4)
 
-    it "defines payload length sentinels and thresholds":
+    it "uses the RFC 6455 section 7.4.1 close status codes":
         # @req REQ-SSPEC-INTEGRATION
-        step("defines payload length sentinels and thresholds")
-        val s = src(WS_FRAME_PATH)
-        expect(s).to_contain("val WS_LEN_EXT_16: i64     = 126")
-        expect(s).to_contain("val WS_LEN_EXT_64: i64     = 127")
-        expect(s).to_contain("val WS_LEN_THRESH_16: i64  = 126")
-        expect(s).to_contain("val WS_LEN_THRESH_64: i64  = 65536")
+        step("compare close status constants to RFC values")
+        expect(WS_CLOSE_NORMAL).to_equal(1000)
+        expect(WS_CLOSE_GOING_AWAY).to_equal(1001)
+        expect(WS_CLOSE_PROTOCOL_ERROR).to_equal(1002)
+        expect(WS_CLOSE_INVALID_PAYLOAD).to_equal(1007)
+        expect(WS_CLOSE_INTERNAL_ERROR).to_equal(1011)
 
-    it "defines close status codes per RFC 6455 ss7.4":
+    it "classifies control and data opcodes":
         # @req REQ-SSPEC-INTEGRATION
-        step("defines close status codes per RFC 6455 ss7.4")
-        val s = src(WS_FRAME_PATH)
-        expect(s).to_contain("val WS_CLOSE_NORMAL: i64")
-        expect(s).to_contain("val WS_CLOSE_GOING_AWAY: i64")
-        expect(s).to_contain("val WS_CLOSE_PROTOCOL_ERROR: i64")
-        expect(s).to_contain("val WS_CLOSE_INVALID_PAYLOAD: i64")
-        expect(s).to_contain("val WS_CLOSE_INTERNAL_ERROR: i64")
+        step("call the opcode classification helpers")
+        expect(ws_is_control_opcode(0x8)).to_equal(true)
+        expect(ws_is_control_opcode(0x9)).to_equal(true)
+        expect(ws_is_control_opcode(0xa)).to_equal(true)
+        expect(ws_is_control_opcode(0x1)).to_equal(false)
+        expect(ws_is_data_opcode(0x0)).to_equal(true)
+        expect(ws_is_data_opcode(0x1)).to_equal(true)
+        expect(ws_is_data_opcode(0x2)).to_equal(true)
+        expect(ws_is_data_opcode(0x8)).to_equal(false)
 
 # ============================================================================
-# 2. Frame type structs and enum
+# 2. Upgrade handshake over loopback
 # ============================================================================
 
-describe "WsFrame type system":
-    it "declares all six frame structs with correct fields":
+describe "WebSocket upgrade over loopback":
+    # @manual scenario evidence
+    it "answers 101 with the RFC 4.2.2 accept for an allowed origin and valid bearer":
         # @req REQ-SSPEC-INTEGRATION
-        step("declares all six frame structs with correct fields")
-        val s = src(WS_FRAME_PATH)
-        expect(s).to_contain("class WsTextFrame:")
-        expect(s).to_contain("class WsBinaryFrame:")
-        expect(s).to_contain("class WsContinuationFrame:")
-        expect(s).to_contain("class WsCloseFrame:")
-        expect(s).to_contain("class WsPingFrame:")
-        expect(s).to_contain("class WsPongFrame:")
+        step("client sends a guarded upgrade; server runs handle_ws_upgrade")
+        val bearer = ws_bearer(WS_ORIGIN, WS_SECRET)
+        val headers = ws_upgrade_headers("Origin: {WS_ORIGIN}", "Authorization: Bearer {bearer}", "/ui/ws")
+        val got = ws_loopback("upgrade", "/ui/ws", headers, "", 0)
+        step("judge the exact bytes received by the client")
+        val expected = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {RFC_ACCEPT}\r\n\r\n"
+        expect(got).to_equal(text_to_bytes(expected))
 
-    it "declares WsFrame as tagged enum with all variants":
+    it "refuses an upgrade with no Origin header":
         # @req REQ-SSPEC-INTEGRATION
-        step("declares WsFrame as tagged enum with all variants")
-        val s = src(WS_FRAME_PATH)
-        expect(s).to_contain("enum WsFrame:")
-        expect(s).to_contain("Text(WsTextFrame)")
-        expect(s).to_contain("Binary(WsBinaryFrame)")
-        expect(s).to_contain("Continuation(WsContinuationFrame)")
-        expect(s).to_contain("Close(WsCloseFrame)")
-        expect(s).to_contain("Ping(WsPingFrame)")
-        expect(s).to_contain("Pong(WsPongFrame)")
+        step("upgrade without Origin")
+        val bearer = ws_bearer(WS_ORIGIN, WS_SECRET)
+        val headers = ws_upgrade_headers("", "Authorization: Bearer {bearer}", "/ui/ws")
+        val got = ws_loopback("upgrade", "/ui/ws", headers, "", 0)
+        expect(got).to_equal(text_to_bytes(FORBIDDEN_RESPONSE))
 
-    it "provides opcode classification helpers":
+    it "refuses an upgrade from a disallowed origin":
         # @req REQ-SSPEC-INTEGRATION
-        step("provides opcode classification helpers")
-        val s = src(WS_FRAME_PATH)
-        expect(s).to_contain("fn ws_is_control_opcode(opcode: i64) -> bool")
-        expect(s).to_contain("fn ws_is_data_opcode(opcode: i64) -> bool")
+        step("upgrade from https://evil.example with a token minted for that origin")
+        val evil = "https://evil.example"
+        val bearer = ws_bearer(evil, WS_SECRET)
+        val headers = ws_upgrade_headers("Origin: {evil}", "Authorization: Bearer {bearer}", "/ui/ws")
+        val got = ws_loopback("upgrade", "/ui/ws", headers, "", 0)
+        expect(got).to_equal(text_to_bytes(FORBIDDEN_RESPONSE))
 
-    it "uses u8 byte arrays for payload, not text":
+    it "refuses an upgrade with no bearer token":
         # @req REQ-SSPEC-INTEGRATION
-        step("uses u8 byte arrays for payload, not text")
-        val s = src(WS_FRAME_PATH)
-        expect(s).to_contain("payload: [u8]")
+        step("upgrade with Origin but no credentials")
+        val headers = ws_upgrade_headers("Origin: {WS_ORIGIN}", "", "/ui/ws")
+        val got = ws_loopback("upgrade", "/ui/ws", headers, "", 0)
+        expect(got).to_equal(text_to_bytes(FORBIDDEN_RESPONSE))
+
+    it "refuses a bearer signed with a different secret":
+        # @req REQ-SSPEC-INTEGRATION
+        step("upgrade with a token minted under another HMAC secret")
+        val forged = ws_bearer(WS_ORIGIN, "attacker-secret")
+        val headers = ws_upgrade_headers("Origin: {WS_ORIGIN}", "Authorization: Bearer {forged}", "/ui/ws")
+        val got = ws_loopback("upgrade", "/ui/ws", headers, "", 0)
+        expect(got).to_equal(text_to_bytes(FORBIDDEN_RESPONSE))
+
+    it "refuses a bearer bound to a different origin":
+        # @req REQ-SSPEC-INTEGRATION
+        step("upgrade from localhost with a token minted for another origin")
+        val other = ws_bearer("http://127.0.0.1:9", WS_SECRET)
+        val headers = ws_upgrade_headers("Origin: {WS_ORIGIN}", "Authorization: Bearer {other}", "/ui/ws")
+        val got = ws_loopback("upgrade", "/ui/ws", headers, "", 0)
+        expect(got).to_equal(text_to_bytes(FORBIDDEN_RESPONSE))
+
+    it "refuses a query-string bearer when query compatibility is off":
+        # @req REQ-SSPEC-INTEGRATION
+        step("upgrade carrying the valid token only as ?token=")
+        val bearer = ws_bearer(WS_ORIGIN, WS_SECRET)
+        val path = "/ui/ws?token={bearer}"
+        val headers = ws_upgrade_headers("Origin: {WS_ORIGIN}", "", path)
+        val got = ws_loopback("upgrade", path, headers, "", 0)
+        expect(got).to_equal(text_to_bytes(FORBIDDEN_RESPONSE))
 
 # ============================================================================
-# 3. Writer — WsFrame -> [u8] serialization
+# 3. Server frame emission over loopback, judged by the std parser
 # ============================================================================
 
-describe "WsWriter frame serialization":
-    it "exposes the top-level writer fn":
+describe "WebSocket server frames over loopback":
+    # @manual scenario evidence
+    it "sends a short text frame as FIN|TEXT with a 7-bit length":
         # @req REQ-SSPEC-INTEGRATION
-        step("exposes the top-level writer fn")
-        val s = src(WS_WRITER_PATH)
-        expect(s).to_contain("fn ws_write_frame(frame: WsFrame, masked: bool, mask_key: [u8]) -> [u8]")
+        step("server send_ws_text(\"hello\"); client reads the raw frame")
+        val got = ws_loopback("text", "", "", "hello", 0)
+        val expected: [u8] = [0x81, 0x05, 0x68, 0x65, 0x6c, 0x6c, 0x6f]
+        expect(got).to_equal(expected)
+        step("the independent std parser decodes it as Text(\"hello\")")
+        match ws_parse_frame(got, 0):
+            case Some(frame):
+                match frame:
+                    case Text(t):
+                        expect(t.fin).to_equal(true)
+                        expect(t.payload).to_equal(text_to_bytes("hello"))
+                    case _:
+                        expect("wrong-variant").to_equal("Text")
+            case _:
+                expect("no-parse").to_equal("Some(Text)")
 
-    it "provides server and client convenience writers":
+    it "sends a 200-byte text frame with a 16-bit extended length":
         # @req REQ-SSPEC-INTEGRATION
-        step("provides server and client convenience writers")
-        val s = src(WS_WRITER_PATH)
-        expect(s).to_contain("fn ws_write_frame_server(frame: WsFrame) -> [u8]")
-        expect(s).to_contain("fn ws_write_frame_client(frame: WsFrame, mask_key: [u8]) -> [u8]")
+        step("server sends 200 ASCII bytes")
+        val message = repeat_char("a", 200)
+        val got = ws_loopback("text", "", "", message, 0)
+        expect(got.len()).to_equal(4 + 200)
+        expect(got[0]).to_equal(0x81)
+        expect(got[1]).to_equal(126)
+        expect(got[2]).to_equal(0x00)
+        expect(got[3]).to_equal(0xc8)
+        match ws_parse_frame(got, 0):
+            case Some(frame):
+                match frame:
+                    case Text(t):
+                        expect(t.payload).to_equal(text_to_bytes(message))
+                    case _:
+                        expect("wrong-variant").to_equal("Text")
+            case _:
+                expect("no-parse").to_equal("Some(Text)")
 
-    it "handles all six frame variants in match":
+    it "sends a close frame with a big-endian status code and reason":
         # @req REQ-SSPEC-INTEGRATION
-        step("handles all six frame variants in match")
-        val s = src(WS_WRITER_PATH)
-        expect(s).to_contain("case Text(t)")
-        expect(s).to_contain("case Binary(b)")
-        expect(s).to_contain("case Continuation(c)")
-        expect(s).to_contain("case Close(cl)")
-        expect(s).to_contain("case Ping(p)")
-        expect(s).to_contain("case Pong(pg)")
-
-    it "implements big-endian 16-bit and 64-bit length encoding":
-        # @req REQ-SSPEC-INTEGRATION
-        step("implements big-endian 16-bit and 64-bit length encoding")
-        val s = src(WS_WRITER_PATH)
-        expect(s).to_contain("fn _push_u16_be(bytes_out: [u8], value: i64)")
-        expect(s).to_contain("fn _push_u64_be(bytes_out: [u8], value: i64)")
-
-    it "implements XOR masking per RFC 6455 ss5.3":
-        # @req REQ-SSPEC-INTEGRATION
-        step("implements XOR masking per RFC 6455 ss5.3")
-        val s = src(WS_WRITER_PATH)
-        expect(s).to_contain("fn _xor_u8(a: i64, b: i64) -> i64")
-        expect(s).to_contain("fn _apply_mask_inplace(bytes_out: [u8], start: i64, len: i64, key: [u8])")
-
-    it "encodes close payload with 2-byte big-endian status code":
-        # @req REQ-SSPEC-INTEGRATION
-        step("encodes close payload with 2-byte big-endian status code")
-        val s = src(WS_WRITER_PATH)
-        expect(s).to_contain("fn _encode_close_payload(has_status: bool, code: i64, reason: [u8]) -> [u8]")
-
-    it "writes the header with FIN, RSV, opcode, mask, and length fields":
-        # @req REQ-SSPEC-INTEGRATION
-        step("writes the header with FIN, RSV, opcode, mask, and length fields")
-        val s = src(WS_WRITER_PATH)
-        expect(s).to_contain("fn _write_header(")
-        expect(s).to_contain("fin: bool")
-        expect(s).to_contain("opcode: i64")
-        expect(s).to_contain("masked: bool")
-        expect(s).to_contain("payload_len: i64")
-
-# ============================================================================
-# 4. Parser — [u8] -> WsFrame deserialization
-# ============================================================================
-
-describe "WsParser frame deserialization":
-    it "exposes the top-level parser fn":
-        # @req REQ-SSPEC-INTEGRATION
-        step("exposes the top-level parser fn")
-        val s = src(WS_PARSER_PATH)
-        expect(s).to_contain("fn ws_parse_frame(data: [u8], offset: i64) -> WsFrame?")
-
-    it "exposes the header parser":
-        # @req REQ-SSPEC-INTEGRATION
-        step("exposes the header parser")
-        val s = src(WS_PARSER_PATH)
-        expect(s).to_contain("fn ws_parse_frame_header(data: [u8], offset: i64) -> WsFrameHeader?")
-
-    it "declares WsFrameHeader with all required fields":
-        # @req REQ-SSPEC-INTEGRATION
-        step("declares WsFrameHeader with all required fields")
-        val s = src(WS_PARSER_PATH)
-        expect(s).to_contain("class WsFrameHeader:")
-        expect(s).to_contain("opcode: i64")
-        expect(s).to_contain("masked: bool")
-        expect(s).to_contain("payload_offset: i64")
-        expect(s).to_contain("payload_len: i64")
-        expect(s).to_contain("mask_key: [u8]")
-
-    it "implements unmask payload for masked frames":
-        # @req REQ-SSPEC-INTEGRATION
-        step("implements unmask payload for masked frames")
-        val s = src(WS_PARSER_PATH)
-        expect(s).to_contain("fn _unmask_payload(data: [u8], start: i64, len: i64, key: [u8]) -> [u8]")
-
-    it "handles all six opcodes in the equality dispatch":
-        val s = src(WS_PARSER_PATH)
-        # NOT `case WS_OPCODE_*`: WS_OPCODE_* are `val` i64 constants, so in
-        # `case` position a bare identifier is an IRREFUTABLE BINDING PATTERN and
-        # every frame dispatched as Text (lint MEXH006,
-        # doc/08_tracking/bug/case_bare_ident_is_irrefutable_binding_2026-08-01.md).
-        # ws_parser.spl:248-257 is the comment forbidding `case`, and it was the
-        # ONLY place the old needles matched -- the spec asserted the exact
-        # construct the product is required not to use.
-        expect(s).to_contain("if header.opcode == WS_OPCODE_TEXT:")
-        expect(s).to_contain("elif header.opcode == WS_OPCODE_BINARY:")
-        expect(s).to_contain("elif header.opcode == WS_OPCODE_CONTINUATION:")
-        expect(s).to_contain("elif header.opcode == WS_OPCODE_CLOSE:")
-        expect(s).to_contain("elif header.opcode == WS_OPCODE_PING:")
-        expect(s).to_contain("elif header.opcode == WS_OPCODE_PONG:")
-
-    it "rejects unknown opcodes":
-        val s = src(WS_PARSER_PATH)
-        # Fall-through after the last equality arm, not a `case _:` catch-all.
-        expect(s).to_contain("return _build_pong_frame(header, payload)")
-        expect(s).to_contain("\n    return nil")
-        expect(s).to_contain("return nil")
-
-    it "validates control frame constraints":
-        # @req REQ-SSPEC-INTEGRATION
-        step("validates control frame constraints")
-        val s = src(WS_PARSER_PATH)
-        expect(s).to_contain("WS_MAX_CONTROL_PAYLOAD")
-        expect(s).to_contain("if not header.fin")
-
-    it "provides wire size calculator":
-        # @req REQ-SSPEC-INTEGRATION
-        step("provides wire size calculator")
-        val s = src(WS_PARSER_PATH)
-        expect(s).to_contain("fn ws_frame_wire_size(payload_len: i64, masked: bool) -> i64")
-
-    it "implements big-endian decode helpers symmetric to writer":
-        # @req REQ-SSPEC-INTEGRATION
-        step("implements big-endian decode helpers symmetric to writer")
-        val s = src(WS_PARSER_PATH)
-        expect(s).to_contain("fn _read_u16_be(data: [u8], offset: i64) -> i64")
-        expect(s).to_contain("fn _read_u64_be(data: [u8], offset: i64) -> i64")
-
-# ============================================================================
-# 5. Writer<->Parser contract symmetry
-# ============================================================================
-
-describe "Writer and Parser round-trip contract":
-    it "writer imports all opcodes that parser dispatches on":
-        # @req REQ-SSPEC-INTEGRATION
-        step("writer imports all opcodes that parser dispatches on")
-        val w = src(WS_WRITER_PATH)
-        val p = src(WS_PARSER_PATH)
-        expect(w).to_contain("WS_OPCODE_TEXT")
-        expect(w).to_contain("WS_OPCODE_BINARY")
-        expect(w).to_contain("WS_OPCODE_CLOSE")
-        expect(w).to_contain("WS_OPCODE_PING")
-        expect(w).to_contain("WS_OPCODE_PONG")
-        expect(p).to_contain("WS_OPCODE_TEXT")
-        expect(p).to_contain("WS_OPCODE_BINARY")
-        expect(p).to_contain("WS_OPCODE_CLOSE")
-        expect(p).to_contain("WS_OPCODE_PING")
-        expect(p).to_contain("WS_OPCODE_PONG")
-
-    it "both writer and parser use the same XOR function signature":
-        # @req REQ-SSPEC-INTEGRATION
-        step("both writer and parser use the same XOR function signature")
-        val w = src(WS_WRITER_PATH)
-        val p = src(WS_PARSER_PATH)
-        expect(w).to_contain("fn _xor_u8(a: i64, b: i64) -> i64")
-        expect(p).to_contain("fn _xor_u8(a: i64, b: i64) -> i64")
-
-    it "writer uses WS_MASK_KEY_LEN matching parser mask key extraction":
-        # @req REQ-SSPEC-INTEGRATION
-        step("writer uses WS_MASK_KEY_LEN matching parser mask key extraction")
-        val w = src(WS_WRITER_PATH)
-        val p = src(WS_PARSER_PATH)
-        expect(w).to_contain("WS_MASK_KEY_LEN")
-        expect(p).to_contain("WS_MASK_KEY_LEN")
-
-    it "both use the same length threshold constants":
-        # @req REQ-SSPEC-INTEGRATION
-        step("both use the same length threshold constants")
-        val w = src(WS_WRITER_PATH)
-        val p = src(WS_PARSER_PATH)
-        expect(w).to_contain("WS_LEN_THRESH_16")
-        expect(w).to_contain("WS_LEN_THRESH_64")
-        expect(p).to_contain("WS_LEN_EXT_16")
-        expect(p).to_contain("WS_LEN_EXT_64")
-
-# ============================================================================
-# 6. Handshake — compute_ws_accept + upgrade detection
-# ============================================================================
-
-describe "WebSocket handshake helpers":
-    it "compute_ws_accept takes a key and returns text":
-        # @req REQ-SSPEC-INTEGRATION
-        step("compute_ws_accept takes a key and returns text")
-        val s = src(WS_HANDLER_PATH)
-        expect(s).to_contain("fn compute_ws_accept(key: text) -> text")
-
-    it "uses the canonical RFC 6455 handshake owner":
-        val s = src(WS_HANDLER_PATH)
-        expect(s).to_contain("258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
-
-    it "does not duplicate the SHA-1 foreign boundary":
-        val s = src(WS_HANDLER_PATH)
-        expect(s).to_contain("rt_sha1_new()")
-        expect(s).to_contain("rt_sha1_write(handle, combined)")
-        expect(s).to_contain("rt_sha1_finish_base64(handle)")
-
-    it "detects WebSocket upgrade requests":
-        # @req REQ-SSPEC-INTEGRATION
-        step("detects WebSocket upgrade requests")
-        val s = src(WS_HANDLER_PATH)
-        expect(s).to_contain("fn is_ws_upgrade_request(headers: text) -> bool")
-        expect(s).to_contain("Upgrade: websocket")
-
-    it "extracts Sec-WebSocket-Key from headers":
-        # @req REQ-SSPEC-INTEGRATION
-        step("extracts Sec-WebSocket-Key from headers")
-        val s = src(WS_HANDLER_PATH)
-        expect(s).to_contain("fn extract_ws_key(headers: text) -> text")
-        expect(s).to_contain("_header_value(headers, \"sec-websocket-key\")")
-
-    it "sends 101 Switching Protocols on successful upgrade":
-        # @req REQ-SSPEC-INTEGRATION
-        step("sends 101 Switching Protocols on successful upgrade")
-        val s = src(WS_HANDLER_PATH)
-        expect(s).to_contain("101 Switching Protocols")
-        expect(s).to_contain("Sec-WebSocket-Accept:")
-
-# ============================================================================
-# 7. WebSocket frame send helpers in handler
-# ============================================================================
-
-describe "WebSocket handler frame operations":
-    it "sends text frames with correct opcode byte 0x81":
-        # @req REQ-SSPEC-INTEGRATION
-        step("sends text frames with correct opcode byte 0x81")
-        val s = src(WS_HANDLER_PATH)
-        expect(s).to_contain("fn send_ws_text(stream: ConnStream, message: text) -> bool")
-        expect(s).to_contain("0x81")
-
-    it "sends close frames with status code":
-        # @req REQ-SSPEC-INTEGRATION
-        step("sends close frames with status code")
-        val s = src(WS_HANDLER_PATH)
-        expect(s).to_contain("fn send_ws_close(stream: ConnStream, code: i64, reason: text) -> bool")
-        expect(s).to_contain("0x88")
-
-    it "handles extended payload lengths for text frames":
-        # @req REQ-SSPEC-INTEGRATION
-        step("handles extended payload lengths for text frames")
-        val s = src(WS_HANDLER_PATH)
-        expect(s).to_contain("126")
-        expect(s).to_contain("65536")
-
-# ============================================================================
-# 8. Origin guard
-# ============================================================================
-
-describe "OriginGuard security gate":
-    it "declares OriginGuard class with allowed list":
-        # @req REQ-SSPEC-INTEGRATION
-        step("declares OriginGuard class with allowed list")
-        val s = src(ORIGIN_PATH)
-        expect(s).to_contain("class OriginGuard:")
-        expect(s).to_contain("allowed: List<text>")
-
-    it "provides from_env constructor with localhost defaults":
-        # @req REQ-SSPEC-INTEGRATION
-        step("provides from_env constructor with localhost defaults")
-        val s = src(ORIGIN_PATH)
-        expect(s).to_contain("static fn from_env() -> OriginGuard")
-        expect(s).to_contain("https://localhost")
-        expect(s).to_contain("http://localhost")
-
-    it "check method returns Result with AuthError variants":
-        # @req REQ-SSPEC-INTEGRATION
-        step("check method returns Result with AuthError variants")
-        val s = src(ORIGIN_PATH)
-        expect(s).to_contain("fn check(self, headers: text) -> Result<text, AuthError>")
-        expect(s).to_contain("Err(AuthError.MissingOrigin)")
-        expect(s).to_contain("Err(AuthError.DisallowedOrigin)")
-
-    it "defines AuthError enum with security-relevant variants":
-        # @req REQ-SSPEC-INTEGRATION
-        step("defines AuthError enum with security-relevant variants")
-        val s = src(ORIGIN_PATH)
-        expect(s).to_contain("enum AuthError:")
-        expect(s).to_contain("MissingOrigin")
-        expect(s).to_contain("DisallowedOrigin")
-        expect(s).to_contain("MissingToken")
-        expect(s).to_contain("InvalidToken")
-        expect(s).to_contain("ExpiredToken")
-        expect(s).to_contain("OriginMismatch")
-
-# ============================================================================
-# 9. Session token surface
-# ============================================================================
-
-describe "Session token contract":
-    it "exposes issue/serialize/parse/verify lifecycle":
-        # @req REQ-SSPEC-INTEGRATION
-        step("exposes issue/serialize/parse/verify lifecycle")
-        val s = src(SESSION_PATH)
-        expect(s).to_contain("static fn issue(")
-        expect(s).to_contain("fn serialize(self) -> text")
-        expect(s).to_contain("static fn parse(s: text)")
-        expect(s).to_contain("fn verify(serialized: text, origin: text, secret: text, now_ms: u64)")
-
-# ============================================================================
-# 10. Security integration — handler uses guard + token
-# ============================================================================
-
-describe "WSS security integration":
-    it "handler imports OriginGuard and AuthError":
-        # @req REQ-SSPEC-INTEGRATION
-        step("handler imports OriginGuard and AuthError")
-        val s = src(WS_HANDLER_PATH)
-        expect(s).to_contain("use app.ui.web.origin_guard.{OriginGuard, AuthError}")
-
-    it "handler imports session token module":
-        # @req REQ-SSPEC-INTEGRATION
-        step("handler imports session token module")
-        val s = src(WS_HANDLER_PATH)
-        expect(s).to_contain("use app.ui.web.session_token")
-
-    it "upgrade rejects with 403 on origin or token failure":
-        # @req REQ-SSPEC-INTEGRATION
-        step("upgrade rejects with 403 on origin or token failure")
-        val s = src(WS_HANDLER_PATH)
-        expect(s).to_contain("403 Forbidden")
-        expect(s).to_contain("guard.check(headers)")
-
-    it "extracts bearer token from Authorization header or subprotocol":
-        # @req REQ-SSPEC-INTEGRATION
-        step("extracts bearer token from Authorization header or subprotocol")
-        val s = src(WS_HANDLER_PATH)
-        val auth = src("src/app/ui.web/auth_params.spl")
-        expect(s).to_contain("fn _extract_bearer(headers: text, path: text) -> text")
-        expect(s).to_contain("ui_web_extract_bearer(headers, path)")
-        expect(auth).to_contain("authorization:")
-        expect(auth).to_contain("bearer ")
-        expect(auth).to_contain("sec-websocket-protocol:")
-
-    it "extracts bearer token from Authorization header or query param":
-        # @req REQ-SSPEC-INTEGRATION
-        step("extracts bearer token from Authorization header or query param")
-        val s = src(WS_HANDLER_PATH)
-        expect(s).to_contain("fn _extract_bearer(headers: text, path: text) -> text")
-        expect(s).to_contain("authorization:")
-        expect(s).to_contain("bearer ")
-        expect(s).to_contain("?token=")
+        step("server send_ws_close(1001, \"bye\")")
+        val got = ws_loopback("close", "", "", "bye", 1001)
+        val expected: [u8] = [0x88, 0x05, 0x03, 0xe9, 0x62, 0x79, 0x65]
+        expect(got).to_equal(expected)
+        match ws_parse_frame(got, 0):
+            case Some(frame):
+                match frame:
+                    case Close(c):
+                        expect(c.has_status).to_equal(true)
+                        expect(c.code).to_equal(1001)
+                        expect(c.reason).to_equal(text_to_bytes("bye"))
+                    case _:
+                        expect("wrong-variant").to_equal("Close")
+            case _:
+                expect("no-parse").to_equal("Some(Close)")

@@ -1,6 +1,6 @@
 # Software GUI content frames grow RSS ~26 MB per frame under `simple run` (2026-11-30)
 
-**Status:** OPEN (P2), reduced 2026-12-01 twice: 27.6 -> ~20 MB/frame (#13180, sfnt), then -> ~1.1 MB/frame on every product path (retained CPU engine per window; see the last section). Pre-existing on `origin/release/1.0.0` (`ab7ac9103ea`). Measured both
+**Status:** VERIFICATION_PENDING (P2, 2026-12-15: library side done, ~545 KB/frame JIT residue is two filed seed bugs; see the last section). Earlier: reduced 2026-12-01 twice: 27.6 -> ~20 MB/frame (#13180, sfnt), then -> ~1.1 MB/frame on every product path (retained CPU engine per window; see the last section). Pre-existing on `origin/release/1.0.0` (`ab7ac9103ea`). Measured both
 before and after the retained-GUI-engine change (lane `work/gpu-w5-guiperf-20261130`); that
 change does not touch the CPU path and the growth is the same on both trees. Not fixed here.
 
@@ -216,3 +216,60 @@ there. The 307 KB per frame left is per-frame session and Draw IR work.
   - `test/01_unit/lib/gc_async_mut/ui/gui_content_renderer_spec.spl` (`--mode=interpreter`): **7 total, 7 passed, 0 failed** (`outcome=OK`).
   - Baseline 10-frame probe on Dec 5 `bin/local/simple run` hit `[engine-demotion] reason=hybrid-interp-splice` (`frames=5 rss_delta_kb=1976 cap_delta_kb=1342` between frames 4 and 9 before timeout), leaving full 50-frame JIT `simple run` RSS verification unverified on this binary.
 - **Status:** Remains `open` pending clean 50-frame JIT `simple run` RSS probe verification without hybrid-interpreter demotion.
+
+## 2026-12-15: JIT re-measure, bisect, status `verification_pending`
+
+Seed `/home/yoon/dev/simple/bin/local/simple` (sha256 prefix `54d7f96f51a6733b`,
+57,025,416 bytes, 2026-12-12), aarch64, tree `f10b254eb9a`, every run under
+`systemd-run --user --scope -p MemoryMax=6G`, serial.
+
+**Plain `simple run` never JITs this probe on this tree.** The import graph reaches
+`backend_intel_kernels.spl`, whose 11 aliased `sffi_intel` imports stay unresolved
+in the JIT, so the whole module is interpreted (~1.1 s/frame). There it is flat on
+both renderers (HEAD: 50 frames, frame 1 -> 49 -320 KB; pre-reuse `486d9e460c7`: 20
+frames, flat). Filed `jit_aliased_import_cross_module_symbol_unresolved_2026-12-15`.
+
+With the aliases replaced by the plain names **locally (not committed)** the probe
+runs compiled (cranelift-jit; every run still logs one `[engine-demotion]
+reason=hybrid-interp-splice` for six externs spliced to the interpreter, e.g.
+`rt_font_bitmap_free`, `rt_opengl_read_pixels`, `spl_str_ptr`; 50 frames take
+0:30 wall including compile, so this is not the pure-JIT run the 12-08 note asked
+for):
+
+| renderer | frames | growth | per frame |
+|---|---|---|---|
+| pre-reuse `486d9e460c7` | 20 | +71,648 KB (frames 1-19) | ~3,980 KB |
+| HEAD (spare CPU engine + font owner reuse, 8f6ccf48687 / 71a2abff1ed) | 50 | +26,148 KB (frames 1-49) | ~545 KB |
+
+Bisect, JIT, one engine created once, 30 frames:
+
+| probe (per frame) | KB/frame |
+|---|---|
+| `UISession` + `submit_widget_draw_ir` | ~250 |
+| + `clear` + `engine2d_draw_ir_adv_composition_owner_with_images` on the reused engine | ~450 |
+| + `wm_gui_content_frame_from_pixels` + `engine2d_readback_with_identity` | ~390 (noise) |
+| full one-shot `gui_session_content_frame_selected` | ~545 |
+
+The stages located are per-frame struct temporaries (session, widget tree, Draw IR
+composition, frame/readback receipts) dying at the end of the iteration; which
+arrays they hold was not measured (no `heap_array_capacity_bytes` per frame). A non-GUI
+repro (2,000 iterations of a struct with a 4,096-element `[i64]` and a `[[i64]]`
+field) grows +59,204 KB under `simple run` and +28 KB under `--mode=interpreter`.
+The residue is consistent with seed JIT stage S5 (`seed_jit_array_reclamation.md` section 4), not
+implemented: filed `seed_jit_dead_struct_temporary_array_fields_never_freed_2026-12-15`.
+No further library change is made: the library already reuses the only
+cross-frame object (engine + font owner); capping or pooling session/Draw IR
+arrays would be a workaround for the seed.
+
+Regression: `test/05_perf/gui/gui_content_oneshot_cpu_frame_rss_spec.spl`
+(`@jit_spec_entry`, 20 frames at 152x84, requires `rt_is_jit_runtime()`, fails on
+unreadable RSS, bound `< 1,500 KB/frame`). With the local alias change: red on
+`486d9e460c7` (5,082 KB/frame), green on HEAD (-2,227 KB/frame, noise). Tagged
+`@tag:in-development` because on the committed tree it cannot reach the JIT (the
+alias bug); drop the tag when that lands. Gap: on the committed tree it reports
+`outcome=ERROR executed=0`; red and green each rest on one alias-patched run, and
+same-code runs gave 641 and -2,227 KB/frame (RSS noise ~+-2 MB/frame against the
+1,500 bound, set from the means 545 vs 3,980-5,082).
+
+Still pending (why not `fixed`): acceptance "flat within a few MB over 50
+frames" needs both seed bugs; HEAD on JIT is ~26 MB over 50 frames.

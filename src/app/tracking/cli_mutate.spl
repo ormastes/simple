@@ -2,7 +2,7 @@
 # `simple tracking` mutation commands: classify and estimate (+ re-export acceptance/verify/close).
 
 use std.convert.{try_parse_int}
-use std.nogc_sync_mut.database.core.{SdnDatabase, SdnTable}
+use std.nogc_sync_mut.database.core.{SdnDatabase, SdnTable, SdnRow}
 use std.common.database.tracking_taxonomy.{
     TrackingKind, TrackingApplicability, TrackingScopeConfidence,
     TrackingScopeSelector, TrackingComponent,
@@ -80,7 +80,240 @@ fn _trk_m_parse_selector_spec(item_id: text, raw: text) -> Result<TrackingScopeS
         None: return Err("invalid selector value '{right}' for '{dim_raw}'")
     Ok(TrackingScopeSelector(item_id: item_id, group_id: group_id, dimension: dim, value: norm_val))
 
+struct TrkBatchRow:
+    kind: TrackingKind
+    item_id: text
+    scope_raw: text
+    comp_raw: text
+    wk_raw: text
+    conf_raw: text
+    owner: text
+    review: text
+    selectors_raw: text
+    affected_raw: text
+
+fn _trk_m_batch_cell(row: SdnRow, col: text) -> text:
+    (row.get(col) ?? "").trim()
+
+fn _trk_m_split_batch_list(raw: text) -> [text]:
+    var out: [text] = []
+    if raw.trim() == "":
+        return out
+    val sep = if raw.contains(";"): ";" else: ","
+    for part in raw.split(sep):
+        val tok = part.trim()
+        if tok != "":
+            out.push(tok)
+    out
+
+fn _trk_m_apply_tracker_batch(loaded: TrkLoadedTracker, entries: [TrkBatchRow], by_arg: text, date: text, dry_run: bool, skip_claimed: bool) -> Result<(i64, i64), text>:
+    val kind = loaded.kind
+    var sdn = loaded.sdn_db
+    var mem_db = SdnDatabase.new(loaded.db_path)
+    var valid_count: i64 = 0
+    var skipped_claimed: i64 = 0
+    var touched: [text] = []
+    var seen: Dict<text, bool> = {}
+    var has_selectors = false
+    var has_affected = false
+    for entry in entries:
+        if seen.contains_key(entry.item_id):
+            return Err("duplicate {tracking_kind_to_text(kind)} id '{entry.item_id}' in batch")
+        seen[entry.item_id] = true
+        val item = match _trk_m_find_item(loaded, entry.item_id):
+            Some(i): i
+            None: return Err("{tracking_kind_to_text(kind)} '{entry.item_id}' not found or not valid")
+        if item.has_active_claim:
+            if skip_claimed:
+                skipped_claimed = skipped_claimed + 1
+                continue
+            return Err("{tracking_kind_to_text(kind)} '{entry.item_id}' has active claim {item.claim_state}:{item.claim_session}; release or coordinate before batch reclassification")
+        val app = match tracking_applicability_parse(entry.scope_raw):
+            Some(a): a
+            None: return Err("invalid applicability '{entry.scope_raw}' for '{entry.item_id}'")
+        val comp = match tracking_component_parse(entry.comp_raw):
+            Some(c): c
+            None: return Err("invalid component '{entry.comp_raw}' for '{entry.item_id}'")
+        val wk = if entry.wk_raw != "":
+            match tracking_work_kind_parse(entry.wk_raw):
+                Some(w): w
+                None: return Err("invalid work_kind '{entry.wk_raw}' for '{entry.item_id}'")
+        else:
+            item.classification.work_kind
+        val conf = if entry.conf_raw != "":
+            match tracking_confidence_parse(entry.conf_raw):
+                Some(c): c
+                None: return Err("invalid confidence '{entry.conf_raw}' for '{entry.item_id}'")
+        else:
+            TrackingScopeConfidence.Reviewed
+        var sels: [TrackingScopeSelector] = []
+        for rs in _trk_m_split_batch_list(entry.selectors_raw):
+            match _trk_m_parse_selector_spec(entry.item_id, rs):
+                Ok(s): sels.push(s)
+                Err(why): return Err(why)
+        var affs: [TrackingComponent] = []
+        for ra in _trk_m_split_batch_list(entry.affected_raw):
+            match tracking_component_parse(ra):
+                Some(c): affs.push(c)
+                None: return Err("invalid affected component '{ra}' for '{entry.item_id}'")
+        val cls = TrackingClassification(
+            item_id: entry.item_id,
+            applicability: app,
+            component: comp,
+            work_kind: wk,
+            confidence: conf,
+            root_owner_ref: entry.owner,
+            review_ref: entry.review,
+            assessed_at: date,
+            assessed_by: by_arg
+        )
+        if val Err(why) = tracking_policy_classify(cls):
+            return Err("{entry.item_id}: {why}")
+        if val Err(why) = tracking_policy_validate_scope(cls, sels):
+            return Err("{entry.item_id}: {why}")
+        val cls_tname = classification_table_name(kind)
+        val id_col = v2_id_col(kind)
+        if kind == TrackingKind.Bug:
+            if not upsert_classification_in_sdn(sdn, cls_tname, id_col, cls):
+                return Err("failed to update classification for '{entry.item_id}'")
+            if entry.selectors_raw.trim() != "":
+                if not upsert_selectors_in_sdn(sdn, kind, entry.item_id, sels):
+                    return Err("failed to update selectors for '{entry.item_id}'")
+                has_selectors = true
+            if entry.affected_raw.trim() != "":
+                if not upsert_affected_components_in_sdn(sdn, kind, entry.item_id, affs):
+                    return Err("failed to update affected components for '{entry.item_id}'")
+                has_affected = true
+        else:
+            if not upsert_classification_in_sdn(mem_db, cls_tname, id_col, cls):
+                return Err("failed to update classification for '{entry.item_id}'")
+            if entry.selectors_raw.trim() != "":
+                if not upsert_selectors_in_sdn(mem_db, kind, entry.item_id, sels):
+                    return Err("failed to update selectors for '{entry.item_id}'")
+                has_selectors = true
+            if entry.affected_raw.trim() != "":
+                if not upsert_affected_components_in_sdn(mem_db, kind, entry.item_id, affs):
+                    return Err("failed to update affected components for '{entry.item_id}'")
+                has_affected = true
+        valid_count = valid_count + 1
+        touched.push(entry.item_id)
+    if dry_run:
+        return Ok((valid_count, skipped_claimed))
+    if kind == TrackingKind.Bug:
+        var bugdb = match loaded.bug_db:
+            Some(b): b
+            None: return Err("missing bug database handle")
+        bugdb.db = sdn
+        if not bugdb.save():
+            return Err("failed to save bug shards/database")
+    else:
+        var tables: [SdnTable] = []
+        let cls_table = mem_db.get_table(classification_table_name(kind))
+        if val Some(t) = cls_table:
+            tables.push(t)
+        let sel_name = v2_table_name(kind, "scope_selectors")
+        if has_selectors:
+            if val Some(t) = mem_db.get_table(sel_name):
+                tables.push(t)
+        if has_affected:
+            if val Some(t) = mem_db.get_table(v2_table_name(kind, "affected_components")):
+                tables.push(t)
+        match batch_write_side_tables_preserving_bytes(loaded.db_path, trk_primary_tables(kind), tables, touched, false):
+            Ok(_): pass
+            Err(why): return Err(why)
+    Ok((valid_count, skipped_claimed))
+
+fn _trk_m_cmd_classify_batch(args: [text], batch_path: text) -> i64:
+    val dry_run = trk_has_flag(args, "dry-run")
+    val skip_claimed = trk_has_flag(args, "skip-claimed")
+    val table_name = trk_parse_flag(args, "table", "records")
+    val by_arg = trk_parse_flag(args, "by", "cli-batch")
+    val review_default = trk_parse_flag(args, "review", "")
+    val owner_default = trk_parse_flag(args, "owner", "")
+    val tracker_override = trk_parse_flag(args, "tracker", "")
+    val date = match trk_today_or_arg(trk_parse_flag(args, "date", "")):
+        Ok(d): d
+        Err(why):
+            print "error[tracking classify --batch]: {why}"
+            return 1
+    val ledger = match SdnDatabase.load(batch_path):
+        Some(d): d
+        None:
+            print "error[tracking classify --batch]: cannot load ledger '{batch_path}'"
+            return 1
+    val table = match ledger.get_table(table_name):
+        Some(t): t
+        None:
+            print "error[tracking classify --batch]: ledger missing '{table_name}' table"
+            return 1
+    var entries: [TrkBatchRow] = []
+    var row_idx = 0
+    for row in table.valid_rows():
+        val id = _trk_m_batch_cell(row, "id")
+        if id == "":
+            row_idx = row_idx + 1
+            continue
+        val trk_raw = if tracker_override != "": tracker_override else: _trk_m_batch_cell(row, "tracker")
+        let kind = match tracking_kind_parse(trk_raw):
+            Some(k): k
+            None:
+                print "error[tracking classify --batch]: row {row_idx} ('{id}') invalid tracker '{trk_raw}'"
+                return 1
+        var review = _trk_m_batch_cell(row, "review_ref")
+        if review == "": review = review_default
+        let rationale = _trk_m_batch_cell(row, "rationale")
+        if review == "" and rationale != "": review = rationale
+        var owner = _trk_m_batch_cell(row, "root_owner_ref")
+        if owner == "": owner = owner_default
+        entries.push(TrkBatchRow(
+            kind: kind,
+            item_id: id,
+            scope_raw: _trk_m_batch_cell(row, "applicability"),
+            comp_raw: _trk_m_batch_cell(row, "component_id"),
+            wk_raw: _trk_m_batch_cell(row, "work_kind"),
+            conf_raw: _trk_m_batch_cell(row, "confidence"),
+            owner: owner,
+            review: review,
+            selectors_raw: _trk_m_batch_cell(row, "selectors"),
+            affected_raw: _trk_m_batch_cell(row, "affected")
+        ))
+        row_idx = row_idx + 1
+    val paths = trk_resolve_paths(args, tracker_override)
+    var summary: [text] = []
+    var total: i64 = 0
+    var total_skipped: i64 = 0
+    let kinds: [TrackingKind] = [TrackingKind.Bug, TrackingKind.Todo, TrackingKind.Feature, TrackingKind.Task]
+    for kind in kinds:
+        var bucket: [TrkBatchRow] = []
+        for entry in entries:
+            if entry.kind == kind:
+                bucket.push(entry)
+        if bucket.len() == 0:
+            continue
+        let key = tracking_kind_to_text(kind)
+        let db_path = trk_path_for_kind(paths, kind)
+        let loaded = match trk_load_tracker(kind, db_path):
+            Ok(l): l
+            Err(why):
+                print "error[tracking classify --batch]: {why}"
+                return 1
+        match _trk_m_apply_tracker_batch(loaded, bucket, by_arg, date, dry_run, skip_claimed):
+            Ok((count, skipped)):
+                summary.push("{key}={count}")
+                total = total + count
+                total_skipped = total_skipped + skipped
+            Err(why):
+                print "error[tracking classify --batch]: {why}"
+                return 1
+    val mode = if dry_run: "validated (dry-run)" else: "classified"
+    let skip_note = if total_skipped > 0: " (skipped {total_skipped} actively claimed)" else: ""
+    print "Batch {mode} {total} record(s): {summary.join(", ")}{skip_note}"
+    0
+
 pub fn trk_cmd_classify(args: [text]) -> i64:
+    val batch_path = trk_parse_flag(args, "batch", "")
+    if batch_path != "":
+        return _trk_m_cmd_classify_batch(args, batch_path)
     val (kind, item_id) = match _trk_m_parse_tracker_and_id(args, "classify"):
         Ok(p): p
         Err(why):

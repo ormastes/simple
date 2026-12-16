@@ -170,38 +170,54 @@ expect(joined.contains("SECTION 2: SMF")).to_equal(true)
 
 </details>
 
-#### json.smf exists flag matches actual file presence
+#### reports a missing sibling SMF with zero artifact bytes
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 7 lines folded for reproduction.
+Runnable source: 11 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val actually_exists = file_exists(JSON_SMF)
-val rpt = deps_deep_report_lines(make_closure(), JSON_SPL)
-val joined = all_lines_joined(rpt)
-if actually_exists:
-    expect(joined.contains("smf_exists: yes")).to_equal(true)
-else:
-    expect(joined.contains("smf_exists: no")).to_equal(true)
+# @req REQ-SSPEC-UNIT
+step("Create a source in an isolated directory without a sibling artifact")
+val root = secure_temp_dir(get_temp_dir(), "deps-deep-smf-missing-").unwrap()
+val source = root + "/module.spl"
+expect(file_write(source, "val example = 1\n")).to_equal(true)
+val report = deps_deep_report_lines([source], source)
+dir_remove_all(root)
+expect(find_line(report, "smf_artifact:").trim()).to_equal("smf_artifact: " + root + "/module.smf")
+expect(find_line(report, "smf_exists:").trim()).to_equal("smf_exists: no")
+expect(find_line(report, "smf_size_bytes:").trim()).to_equal("smf_size_bytes: 0")
+expect(find_line(report, "artifacts_present:").trim()).to_equal("artifacts_present: 0 of 1")
 ```
 
 </details>
 
-#### smf size is non-negative when present
+#### reports a present sibling SMF with its exact artifact byte size
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 3 lines folded for reproduction.
+Runnable source: 15 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val rpt = deps_deep_report_lines(make_closure(), JSON_SPL)
-val joined = all_lines_joined(rpt)
-expect(joined.contains("smf_size_bytes:")).to_equal(true)
+# @req REQ-SSPEC-UNIT
+step("Create an isolated source and a sibling artifact with a known byte size")
+val root = secure_temp_dir(get_temp_dir(), "deps-deep-smf-present-").unwrap()
+val source = root + "/module.spl"
+val artifact = root + "/module.smf"
+expect(file_write(source, "val example = 1\n")).to_equal(true)
+# This report measures the file; it does not decode SMF contents.
+expect(file_write(artifact, "artifact-bytes")).to_equal(true)
+val report = deps_deep_report_lines([source], source)
+dir_remove_all(root)
+expect(find_line(report, "smf_artifact:").trim()).to_equal("smf_artifact: " + artifact)
+expect(find_line(report, "smf_exists:").trim()).to_equal("smf_exists: yes")
+expect(find_line(report, "smf_size_bytes:").trim()).to_equal("smf_size_bytes: 14")
+expect(find_line(report, "artifacts_present:").trim()).to_equal("artifacts_present: 1 of 1")
+expect(find_line(report, "total_artifact_bytes:").trim()).to_equal("total_artifact_bytes: 14")
 ```
 
 </details>

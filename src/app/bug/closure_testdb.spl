@@ -8,9 +8,12 @@
 
 use app.bug.closure_gate.{TestCaseIdV1, BackendIdV1, SnapshotDigestV1, BugRunPhaseV1, BugRunOutcomeV1, BugTestRunV1}
 use std.common.traceability.model.{trace_sorted_ids}
+use std.common.traceability.run_plan.{TraceRunPlan, TraceCaseEventFile, trace_plan_with_sources, reconcile_trace_case_events}
+use std.common.traceability.envelope_types_v1.{TraceCompletenessV1}
 use std.common.traceability.test_query.{TestCasePath, TestCaseName, TestCaseKey, TestRunId, TestQueryRow, TestQueryStatus, TestQueryError, TestQueryErrorKind, project_run_case_rows}
+use std.database.test_extended.database.{TraceReadBatch}
 use std.database.test_extended.source_revision.{TestSourceRevision}
-use app.test_runner.nogc_sync_mut.test_db_compat.{RunnerTestDb}
+use app.test_runner.nogc_sync_mut.test_db_compat.{RunnerTestDb, prepared_sspec_digests}
 use app.test_runner_new.test_query_cli.{TestDbFilePath, open_test_db_read_only}
 
 pub struct BugTestDbRunLoadV1:
@@ -101,17 +104,69 @@ pub fn bug_test_runs_from_query_rows_v1(rows: [TestQueryRow], phase: BugRunPhase
         ))
     out
 
-fn _load_one_run(owner: RunnerTestDb, run_id: TestRunId, phase: BugRunPhaseV1, phase_label: text) -> Result<BugTestDbRunLoadV1, TestQueryError>:
+fn _closure_source_plan(batch: TraceReadBatch, plan: TraceRunPlan) -> Result<TraceRunPlan, text>:
+    if not plan.binary_id.starts_with("worker-sha256:"):
+        return Ok(plan)
+    # A digest copied into a plan is not a substitute for the prepared
+    # inventory. The DB checks that its definitions reproduce this plan.
+    val metadata = match batch.metadata.get(plan.run_id):
+        case Some(value): value
+        case None: return Err("pinned worker plan has no prepared source digest metadata")
+    val digests = prepared_sspec_digests(metadata)
+    for item in plan.cases:
+        if item.source_sha256 != "" and item.source_sha256 != (digests.get(item.test_path) ?? ""):
+            return Err("plan conflicts with prepared source digest for " + item.test_path)
+    Ok(trace_plan_with_sources(plan, digests))
+
+fn _load_one_run(owner: RunnerTestDb, batch: TraceReadBatch, run_id: TestRunId, phase: BugRunPhaseV1, phase_label: text) -> Result<BugTestDbRunLoadV1, TestQueryError>:
     val _known = owner.select_query_run_ids(Some(run_id))?
     val source = owner.run_source_revision(run_id.value)
     if not source.?:
         return Ok(BugTestDbRunLoadV1(runs: [], notes: ["{phase_label} run {run_id.value} has no trustworthy source_head"]))
-    val plan = owner.run_plan_for_query(run_id.value)?
-    val by_path = match owner.db.get_trace_case_events_by_path(run_id.value):
-        case Ok(grouped): grouped
-        case Err(reason): return Err(TestQueryError(kind: TestQueryErrorKind.StoreUnreadable, detail: reason))
+    val plan = batch.plans.get(run_id.value)
+    val by_path = batch.events.get(run_id.value) ?? {}
+    val paths = trace_sorted_ids(by_path.keys())
+    match plan:
+        case Some(frozen):
+            # Recording retains partial observations even when completion is
+            # refused. They remain queryable as history but cannot close bugs.
+            var completed = false
+            var recorded_passed: i64 = 0
+            var recorded_failed: i64 = 0
+            var counts_clean = false
+            for run in owner.list_runs("completed"):
+                if run.run_id == run_id.value and run.end_time != "":
+                    completed = true
+                    recorded_passed = run.passed.value
+                    recorded_failed = run.failed.value
+                    counts_clean = run.test_count.value == paths.len() and run.crashed.value == 0 and run.timed_out.value == 0
+                    break
+            if not completed:
+                return Ok(BugTestDbRunLoadV1(runs: [], notes: ["{phase_label} run {run_id.value} has not completed"]))
+            var streams: [TraceCaseEventFile] = []
+            for path in paths:
+                streams.push(TraceCaseEventFile(test_path: path, events: by_path.get(path) ?? []))
+            val source_plan = match _closure_source_plan(batch, frozen):
+                case Ok(value): value
+                case Err(reason):
+                    return Ok(BugTestDbRunLoadV1(runs: [], notes: ["{phase_label} run {run_id.value} does not satisfy the plan: {reason}"]))
+            match reconcile_trace_case_events(source_plan, streams):
+                case Ok(completion):
+                    if completion.complete != TraceCompletenessV1.Complete:
+                        return Ok(BugTestDbRunLoadV1(runs: [], notes: ["{phase_label} run {run_id.value} does not satisfy the plan: {completion.reason}"]))
+                    if not frozen.binary_id.starts_with("worker-sha256:"):
+                        return Ok(BugTestDbRunLoadV1(runs: [], notes: ["{phase_label} run {run_id.value} has no pinned worker"]))
+                    var passed = 0
+                    for attempt in completion.attempts:
+                        if attempt.outcome == "passed": passed += 1
+                    if not counts_clean or recorded_passed != passed or recorded_failed != completion.attempts.len() - passed:
+                        return Ok(BugTestDbRunLoadV1(runs: [], notes: ["{phase_label} run {run_id.value} has inconsistent terminal counts"]))
+                case Err(reason):
+                    return Ok(BugTestDbRunLoadV1(runs: [], notes: ["{phase_label} run {run_id.value} does not satisfy the plan: {reason}"]))
+        case None:
+            return Ok(BugTestDbRunLoadV1(runs: [], notes: ["{phase_label} run {run_id.value} has no frozen plan"]))
     var rows: [TestQueryRow] = []
-    for path_str in trace_sorted_ids(by_path.keys()):
+    for path_str in paths:
         val path = TestCasePath(value: path_str)
         val events = by_path.get(path_str) ?? []
         var seen_names: Dict<text, bool> = {}
@@ -131,23 +186,60 @@ fn _load_one_run(owner: RunnerTestDb, run_id: TestRunId, phase: BugRunPhaseV1, p
 
 pub fn bug_closure_load_testdb_runs_v1(owner: RunnerTestDb, pre_fix_run: TestRunId?, post_fix_run: TestRunId?) -> Result<BugTestDbRunLoadV1, TestQueryError>:
     """Read-only extraction of pre-fix and post-fix BugTestRunV1 rows from an open RunnerTestDb."""
+    var selected: [TestRunId] = []
+    match post_fix_run:
+        case Some(id): selected.push(id)
+        case None: pass
+    bug_closure_load_selected_runs_v1(owner, pre_fix_run, selected)
+
+# Each frozen worker executes one file. Load its siblings through the same
+# database snapshot and reject competing verdicts for any file/backend.
+pub fn bug_closure_load_selected_runs_v1(owner: RunnerTestDb, pre_fix_run: TestRunId?,
+        post_fix_runs: [TestRunId]) -> Result<BugTestDbRunLoadV1, TestQueryError>:
     var runs: [BugTestRunV1] = []
     var notes: [text] = []
+    var selected: Dict<text, bool> = {}
+    if val before = pre_fix_run: selected[before.value] = true
+    for after in post_fix_runs: selected[after.value] = true
+    if selected.len() == 0: return Ok(BugTestDbRunLoadV1(runs: [], notes: []))
+    val batch = match owner.db.read_trace_batch(selected):
+        case Ok(value): value
+        case Err(reason): return Err(TestQueryError(kind: TestQueryErrorKind.StoreUnreadable, detail: reason))
     match pre_fix_run:
         case Some(run_id):
-            val loaded = _load_one_run(owner, run_id, BugRunPhaseV1.PreFix, "pre_fix")?
+            val loaded = _load_one_run(owner, batch, run_id, BugRunPhaseV1.PreFix, "pre_fix")?
             for r in loaded.runs: runs.push(r)
             for n in loaded.notes: notes.push(n)
         case None: pass
-    match post_fix_run:
-        case Some(run_id):
-            val loaded = _load_one_run(owner, run_id, BugRunPhaseV1.PostFix, "post_fix")?
-            for r in loaded.runs: runs.push(r)
-            for n in loaded.notes: notes.push(n)
-        case None: pass
+    var post_source = ""
+    var owners: Dict<text, text> = {}
+    var seen: Dict<text, bool> = {}
+    for run_id in post_fix_runs:
+        if seen.contains_key(run_id.value):
+            return Err(TestQueryError(kind: TestQueryErrorKind.InvalidQuery, detail: "duplicate post-fix run " + run_id.value))
+        seen[run_id.value] = true
+        val loaded = _load_one_run(owner, batch, run_id, BugRunPhaseV1.PostFix, "post_fix")?
+        if post_fix_runs.len() > 1 and loaded.runs.len() == 0:
+            return Err(TestQueryError(kind: TestQueryErrorKind.InvalidQuery, detail: "no usable post-fix evidence for " + run_id.value))
+        for r in loaded.runs:
+            if post_source != "" and post_source != r.source.value:
+                return Err(TestQueryError(kind: TestQueryErrorKind.InvalidQuery, detail: "post-fix runs have different source revisions"))
+            post_source = r.source.value
+            # Each projection includes file aggregates as well as named cases.
+            val key = "{r.backend.value.byte_len()}:" + r.backend.value + r.case_id.value
+            if owners.contains_key(key) and owners[key] != run_id.value:
+                return Err(TestQueryError(kind: TestQueryErrorKind.InvalidQuery, detail: "overlapping post-fix evidence for " + r.case_id.value))
+            owners[key] = run_id.value
+            runs.push(r)
+        for n in loaded.notes: notes.push(n)
     Ok(BugTestDbRunLoadV1(runs: runs, notes: notes))
 
 pub fn bug_closure_load_testdb_runs_from_path_v1(path: TestDbFilePath, pre_fix_run: TestRunId?, post_fix_run: TestRunId?) -> Result<BugTestDbRunLoadV1, TestQueryError>:
     """Open the TestDB read-only and map the named pre-fix / post-fix runs into BugTestRunV1."""
     val owner = open_test_db_read_only(path)?
     bug_closure_load_testdb_runs_v1(owner, pre_fix_run, post_fix_run)
+
+pub fn bug_closure_load_selected_from_path_v1(path: TestDbFilePath, pre_fix_run: TestRunId?,
+        post_fix_runs: [TestRunId]) -> Result<BugTestDbRunLoadV1, TestQueryError>:
+    val owner = open_test_db_read_only(path)?
+    bug_closure_load_selected_runs_v1(owner, pre_fix_run, post_fix_runs)

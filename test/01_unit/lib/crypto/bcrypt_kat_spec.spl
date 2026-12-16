@@ -12,7 +12,8 @@ Audience: crypto engineers who maintain the OS crypto library.
 use std.spec.step
 
 use std.spipe.*
-use os.crypto.bcrypt.{bcrypt_hash, bcrypt_verify, _b64_idx_from_byte}
+use os.crypto.bcrypt.{bcrypt_hash, bcrypt_verify, _b64_idx_from_byte, _bf_expand_key, _bf_encrypt}
+use os.crypto.bcrypt_tables.{BF_P_INIT, BF_S0, BF_S1, BF_S2, BF_S3}
 
 # ============================================================================
 # Helpers (module-level — avoid feedback_it_block_var_mutation footgun)
@@ -105,6 +106,24 @@ fn _to_text(bytes: [u8]) -> text:
         i = i + 1
     out
 
+fn _copy_words(src: [i64], n: i64) -> [i64]:
+    """Detached copy of the first n words of a Blowfish init table."""
+    var out: [i64] = []
+    var i: i64 = 0
+    while i < n:
+        out.push(src[i])
+        i = i + 1
+    out
+
+fn _blowfish_zero_key_ecb_zero() -> [i64]:
+    """Standard Blowfish: 8-byte all-zero key, encrypt the all-zero block."""
+    val key: [i64] = [0, 0, 0, 0, 0, 0, 0, 0]
+    val no_data: [i64] = []
+    val st = _bf_expand_key(_copy_words(BF_P_INIT, 18), _copy_words(BF_S0, 256),
+                            _copy_words(BF_S1, 256), _copy_words(BF_S2, 256),
+                            _copy_words(BF_S3, 256), key, 8, no_data, 0)
+    _bf_encrypt(0, 0, st[0], st[1], st[2], st[3], st[4])
+
 # @manual_section: jBCrypt Known-Answer Tests (primary evidence)
 
 describe "bcrypt jBCrypt KAT — cost=4":
@@ -133,6 +152,17 @@ describe "bcrypt jBCrypt KAT — cost=4":
         val salt = _decode_salt_field(expected[7:29])
         val result = bcrypt_hash(_ascii("password"), 4, salt)
         expect(_to_text(result)).to_equal(expected)  # oracle: published KAT vector
+
+# @manual_section: Blowfish cipher Known-Answer Test (intermediate evidence)
+
+describe "Blowfish core — Schneier zero-key vector":
+    it "ECB-encrypts the zero block under the zero key to 4EF99745 6198DD78":
+        # @req REQ-SSPEC-UNIT
+        # @capture(bit_table): the two 32-bit cipher words of the zero-key vector
+        step("Verify: Blowfish key schedule + 16 rounds + final swap match the published vector")
+        val ct = _blowfish_zero_key_ecb_zero()
+        expect(ct[0]).to_equal(0x4EF99745)  # oracle: Schneier Blowfish test vector, key 0000000000000000 plaintext 0000000000000000
+        expect(ct[1]).to_equal(0x6198DD78)  # oracle: same published vector, right half
 
 # @manual_section: Structural oracles
 

@@ -1,3 +1,4 @@
+#![allow(primitive_api)]
 # frame_pacer.spl — frame budget management and budget-paced present
 #
 # FramePacer tracks when each frame started and whether the frame
@@ -156,3 +157,77 @@ class FramePacer:
             print("frame_pacer_warm_startup_ms={c.warm_startup_ms}")
         else:
             print("frame_pacer_warm_startup_ms=unavailable")
+
+class FractionalFramePacer:
+    """Absolute monotonic microsecond deadline pacer with exact rational remainder accumulation.
+
+    Avoids 1000/60 integer-millisecond truncation drift: at 60 Hz, 3 frames sum to
+    exact 50,000 us (50.000 ms), and tracks wake reasons, bounded frame queue depth,
+    and superseded visual frame drops (discrete input events are never dropped).
+    """
+    target_fps: i64
+    base_period_us: i64
+    rem_period_num: i64
+    accum_rem: i64
+    next_deadline_us: i64
+    max_queued_frames: i32
+    queued_frames: i32
+    superseded_frames_dropped: i64
+    discrete_events_preserved: i64
+    idle_sleep_count: i64
+    last_wake_reason: text
+    presented_frames: i64
+    missed_deadlines: i64
+
+    static fn for_fps(fps: i64, start_us: i64, max_queued_frames: i32) -> FractionalFramePacer:
+        val safe_fps = if fps > 0: fps else: 60
+        val base_us = 1000000 / safe_fps
+        val rem = 1000000 % safe_fps
+        FractionalFramePacer(
+            target_fps: safe_fps,
+            base_period_us: base_us,
+            rem_period_num: rem,
+            accum_rem: 0,
+            next_deadline_us: start_us,
+            max_queued_frames: max_queued_frames,
+            queued_frames: 0,
+            superseded_frames_dropped: 0,
+            discrete_events_preserved: 0,
+            idle_sleep_count: 0,
+            last_wake_reason: "init",
+            presented_frames: 0,
+            missed_deadlines: 0
+        )
+
+    me advance_deadline_us() -> i64:
+        self.accum_rem = self.accum_rem + self.rem_period_num
+        var carry: i64 = 0
+        if self.accum_rem >= self.target_fps:
+            self.accum_rem = self.accum_rem - self.target_fps
+            carry = 1
+        self.next_deadline_us = self.next_deadline_us + self.base_period_us + carry
+        self.next_deadline_us
+
+    me wake_on(reason: text, now_us: i64) -> bool:
+        self.last_wake_reason = reason
+        if reason == "idle_sleep":
+            self.idle_sleep_count = self.idle_sleep_count + 1
+            return false
+        if reason == "input":
+            self.discrete_events_preserved = self.discrete_events_preserved + 1
+        if reason == "damage" or reason == "fence" or reason == "timer" or reason == "input":
+            if self.queued_frames >= self.max_queued_frames:
+                self.superseded_frames_dropped = self.superseded_frames_dropped + 1
+            else:
+                self.queued_frames = self.queued_frames + 1
+            return now_us >= self.next_deadline_us
+        false
+
+    me complete_present(now_us: i64) -> i64:
+        val missed = now_us > self.next_deadline_us and self.presented_frames > 0
+        if missed:
+            self.missed_deadlines = self.missed_deadlines + 1
+        if self.queued_frames > 0:
+            self.queued_frames = self.queued_frames - 1
+        self.presented_frames = self.presented_frames + 1
+        self.advance_deadline_us()

@@ -29,11 +29,13 @@ use compiler.backend.simpleos_sysroot_receipt.{simpleos_user_receipt_inputs_v1}
 # leaves implicit. The toolchain part of the key (linker binary, CRT objects,
 # explicit and implicit libraries by content) is described at _toolchain_digests_v1.
 use std.common.crypto.sha256.{sha256_text}
-use std.io_runtime.{file_exists, file_read, file_rename, file_delete, getpid}
-use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_read_regular_no_follow_bounded}
+use compiler.backend.linker.archive_parser.{ar_check_thin_magic}
+use std.nogc_sync_mut.path.{dirname}
+use std.io_runtime.{file_copy, file_read_bytes_at, file_size, file_exists, file_read, file_rename, file_delete, getpid}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_is_regular_no_follow, file_atomic_write, file_read_regular_no_follow_bounded}
 use std.io_runtime.{file_hash_sha256_or_empty, is_file, dir_list_or_empty, env_get_opt}
 use std.nogc_sync_mut.io.process_ops.{eprint}
-use compiler.backend.llvm_native_link.{link_llvm_native, link_llvm_native_with_receipt_v2, NativeLinkOptions}
+use compiler.backend.llvm_native_link.{hosted_check_no_fabricated_extern_definitions, link_llvm_native, link_llvm_native_with_receipt_v2, NativeLinkOptions}
 use compiler.backend.llvm_native_link_hosted_support.{llvm_native_prefers_size_linker_v1}
 use compiler.backend.linker.native_config.{NativeLinkConfig}
 use compiler.backend.linker.linker_wrapper.{link_to_shared}
@@ -78,7 +80,9 @@ pub fn native_link_options_text_v1(opts: NativeLinkOptions) -> text:
 # Pure key: object digests in link order + output + options + runtime digests.
 pub fn native_link_key_v1(object_digests: [text], output: text, options_text: text,
         runtime_digests: [text]) -> text:
-    var parts: [text] = ["simple.link.key.v1", "output=" + output, options_text]
+    var parts: [text] = ["simple.link.key.v1", "archive-policy=embedded-only-v1",
+        "publication=observed-before-and-after-v1", "extern-policy=hosted-objects-v1",
+        "output=" + output, options_text]
     for digest in object_digests:
         parts.push("obj=" + digest)
     for digest in runtime_digests:
@@ -90,6 +94,12 @@ pub fn native_link_key_v1(object_digests: [text], output: text, options_text: te
 @allow(primitive_api) # reason: this cache-admission predicate returns the raw boolean consumed by the existing linker hit/skip control-flow boundary
 pub fn native_link_receipt_cache_eligible_v1(caller_inputs: [text]) -> bool:
     caller_inputs.len() == 0
+
+# The generic receipt has no family policy or archive identity. An incomplete
+# pure request must reach the Stage4 diagnostics even on an exact output hit.
+@allow(primitive_api) # reason: the receipt dispatcher needs a boolean before it can consider cache mode
+pub fn native_link_requires_stage4_admission_v1(stage4: text, owner: text, policy_pin: text) -> bool:
+    stage4 == "1" and (owner.lower() == "simple" or policy_pin != "")
 
 pub fn native_link_receipt_render_v1(key: text, output_digest: text) -> text:
     LINK_RECEIPT_HEADER_V1 + "\nkey: " + key + "\noutput-sha256: " + output_digest + "\n"
@@ -109,15 +119,27 @@ fn _file_digest_v1(path: text) -> text:
         return ""
     file_hash_sha256_or_empty(path)
 
-fn _runtime_digests_v1(runtime_path: text) -> [text]:
+# A thin archive records paths, so the outer digest cannot prove the bytes
+# that the linker and weak-symbol scan will see. Never cache such inputs.
+pub fn native_link_input_digest_v1(path: text) -> text:
+    val header = match file_read_bytes_at(path, 0, 8):
+        case Some(bytes): bytes
+        case None: return ""
+    if ar_check_thin_magic(header): return ""
+    if header.len() < 8 and header.len() != file_size(path): return ""
+    _file_digest_v1(path)
+
+fn _runtime_digests_v1(runtime_path: text) -> [text]?:
     var out: [text] = []
     if runtime_path == "":
-        return out
+        return Some(out)
     for name in dir_list_or_empty(runtime_path):
         val path = runtime_path + "/" + name
         if is_file(path):
-            out.push(name + "=" + _file_digest_v1(path))
-    out
+            val digest = native_link_input_digest_v1(path)
+            if digest == "": return None
+            out.push(name + "=" + digest)
+    Some(out)
 
 # ---------------------------------------------------------------------------
 # Toolchain part of the link key (live_object_key.sdn gaps
@@ -165,12 +187,13 @@ pub fn native_link_library_rows_v1(explicit: [text], implicit: [text], dirs: [te
     for name in explicit:
         val path = _resolve_library_v1(name, dirs)
         if path == "": return nil
-        val digest = _file_digest_v1(path)
+        val digest = native_link_input_digest_v1(path)
         if digest == "": return nil
         rows.push("lib:" + name + "=" + digest)
     for name in implicit:
         val path = _resolve_library_v1(name, dirs)
-        val digest = if path == "": "" else: _file_digest_v1(path)
+        val digest = if path == "": "" else: native_link_input_digest_v1(path)
+        if path != "" and digest == "": return None
         rows.push("sys:" + name + "=" + (if digest == "": "absent" else: digest))
     Some(rows)
 
@@ -213,7 +236,9 @@ fn _toolchain_digests_v1(libraries: [text], library_paths: [text], pie: bool, pr
     val crt = find_crt_files(pie, false)
     for crt_path in [crt.crt1, crt.crti, crt.crtn, crt.crtbegin, crt.crtend]:
         if crt_path != "":
-            rows.push("crt=" + _file_digest_v1(crt_path))
+            val digest = native_link_input_digest_v1(crt_path)
+            if digest == "": return None
+            rows.push("crt=" + digest)
     rows.push("dynamic-linker=" + crt.dynamic_linker)
     match native_link_library_rows_v1(libraries, LINK_IMPLICIT_LIBRARIES_V1,
             native_link_search_dirs_v1(library_paths, crt.lib_dirs)):
@@ -225,6 +250,29 @@ fn _toolchain_digests_v1(libraries: [text], library_paths: [text], pie: bool, pr
 
 fn _publish_receipt_v1(path: text, content: text) -> bool:
     file_atomic_write(path, content)
+
+# Observe the same supporting inputs both before and after an actual link.
+# A cache hit never needs a second toolchain or runtime scan.
+fn _observed_link_key_v1(object_digests: [text], output: text, options_text: text,
+        runtime_path: text, libraries: [text], library_paths: [text], pie: bool,
+        prefer_size_linker: bool) -> text:
+    val toolchain = _toolchain_digests_v1(libraries, library_paths, pie, prefer_size_linker)
+    if not toolchain.?: return ""
+    var rows = match _runtime_digests_v1(runtime_path):
+        case Some(inputs): inputs
+        case None: return ""
+    for row in toolchain.unwrap(): rows.push(row)
+    native_link_key_v1(object_digests, output, options_text, rows)
+
+@allow(primitive_api) # reason: boolean admission predicate for ordered linker input paths and digests
+pub fn native_link_object_digests_match_v1(objects: [text], expected: [text]) -> bool:
+    if objects.len() != expected.len(): return false
+    var index = 0
+    while index < objects.len():
+        val observed = native_link_input_digest_v1(objects[index])
+        if observed == "" or observed != expected[index]: return false
+        index = index + 1
+    true
 
 # Drop-in for link_llvm_native at the driver's final-link sites.
 pub fn native_link_with_receipt_v1(objects: [text], output: text,
@@ -238,6 +286,9 @@ pub fn native_link_with_receipt_v1(objects: [text], output: text,
 # Unsupported backends still return an absent observation, never invented empty.
 pub fn native_link_with_receipt_v2(objects: [text], output: text,
         opts: NativeLinkOptions, require_fresh_startup: bool = false) -> Result<NativeLinkedArtifactV2, text>:
+    if native_link_requires_stage4_admission_v1(env_get_opt("SIMPLE_BOOTSTRAP_STAGE4") ?? "",
+            env_get_opt("SIMPLE_RUNTIME_OWNER") ?? "", env_get_opt("SIMPLE_STAGE4_PURE_POLICY_SHA256") ?? ""):
+        return link_llvm_native_with_receipt_v2(objects, output, opts)
     val caller_inputs = simpleos_user_receipt_inputs_v1()?
     if not native_link_receipt_cache_eligible_v1(caller_inputs):
         eprint("[link-receipt] SimpleOS fresh link: script dependency closure and selected compiler/engine identity are unproven; cache lookup/publication disabled")
@@ -263,17 +314,14 @@ pub fn native_link_with_receipt_v2(objects: [text], output: text,
         return link_llvm_native_with_receipt_v2(objects, output, opts)
     var object_digests: [text] = []
     for object in objects:
-        val digest = _file_digest_v1(object)
+        val digest = native_link_input_digest_v1(object)
         if digest == "":
             return link_llvm_native_with_receipt_v2(objects, output, opts)
         object_digests.push(digest)
-    val toolchain = _toolchain_digests_v1(opts.libraries + opts.unit_dynlibs,
-        opts.library_paths, opts.pie, llvm_native_prefers_size_linker_v1(opts, objects.len()))
-    if toolchain == nil:
-        return link_llvm_native_with_receipt_v2(objects, output, opts)
-    var key_inputs = _runtime_digests_v1(opts.runtime_path)
-    for row in toolchain!: key_inputs.push(row)
-    val key = native_link_key_v1(object_digests, output, native_link_options_text_v1(opts), key_inputs)
+    val prefer_size = llvm_native_prefers_size_linker_v1(opts, objects.len())
+    val key = _observed_link_key_v1(object_digests, output, native_link_options_text_v1(opts),
+        opts.runtime_path, opts.libraries + opts.unit_dynlibs, opts.library_paths, opts.pie, prefer_size)
+    if key == "": return link_llvm_native_with_receipt_v2(objects, output, opts)
     val receipt_path = output + ".link-receipt"
     val content = match file_read_regular_no_follow_bounded(receipt_path, 16777216):
         case Ok(value): value
@@ -288,35 +336,65 @@ pub fn native_link_with_receipt_v2(objects: [text], output: text,
     if hit and mode == "1" and not require_fresh_startup:
         eprint("[link-receipt] hit: {objects.len()} object(s) unchanged; relink skipped ({output})")
         return Ok(NativeLinkedArtifactV2(output_path: output, startup: None))
-    val linked = link_llvm_native_with_receipt_v2(objects, output, opts)
-    if linked.is_err(): return Err(linked.unwrap_err())
+    val matching_digest = if hit: current_output else: ""
+    native_executable_link_with_runner_v1(objects, output, opts, object_digests, key,
+        matching_digest, _native_link_with_receipt_runner_v1)
+
+fn _native_link_with_receipt_runner_v1(objects: [text], output: text, opts: NativeLinkOptions) -> Result<NativeLinkedArtifactV2, text>:
+    link_llvm_native_with_receipt_v2(objects, output, opts)
+
+# Keep the logical destination for target selection, startup metadata and
+# linker replay files. This is rollback on failure, not isolated publication.
+fn _rollback_executable_v1(output: text, backup_dir: text, reason: text) -> text:
+    if backup_dir == "":
+        if file_exists(output) and not file_delete(output):
+            return "{reason}; could not remove unverified executable {output}"
+        return reason
+    val saved = backup_dir + "/previous"
+    if not file_rename(saved, output):
+        return "{reason}; could not restore {output}, previous executable retained at {saved}"
+    val _cleanup = dir_remove_all(backup_dir)
+    reason
+
+pub fn native_executable_link_with_runner_v1(objects: [text], output: text, opts: NativeLinkOptions,
+        object_digests: [text], key: text, matching_digest: text,
+        run_link: fn([text], text, NativeLinkOptions) -> Result<NativeLinkedArtifactV2, text>) -> Result<NativeLinkedArtifactV2, text>:
+    val receipt_path = output + ".link-receipt"
+    var backup_dir = ""
+    if file_exists(output):
+        if not file_is_regular_no_follow(output):
+            return Err("cannot preserve nonregular executable output: {output}")
+        backup_dir = secure_temp_dir(dirname(output), ".link-backup-")?
+        if not file_copy(output, backup_dir + "/previous"):
+            val _cleanup = dir_remove_all(backup_dir)
+            return Err("cannot preserve previous executable: {output}")
+    val linked = run_link(objects, output, opts)
+    if linked.is_err():
+        return Err(_rollback_executable_v1(output, backup_dir, linked.unwrap_err()))
     val artifact = linked.unwrap()
     var final_startup = artifact.startup
     val produced = _file_digest_v1(output)
-    if hit:
-        eprint("[link-receipt] shadow: would skip relink; fresh output identical={produced == current_output} ({output})")
-    # Only the new metadata claim requires stable input observations around
-    # linking. A failed/missing observation never fabricates an empty startup.
-    var publication_inputs_stable = true
+    if produced == "":
+        return Err(_rollback_executable_v1(output, backup_dir, "cannot verify linked executable: {output}"))
+    if not native_link_object_digests_match_v1(objects, object_digests):
+        return Err(_rollback_executable_v1(output, backup_dir, "object inputs changed during executable link: {output}"))
+    val prefer_size = llvm_native_prefers_size_linker_v1(opts, objects.len())
+    if key != _observed_link_key_v1(object_digests, output, native_link_options_text_v1(opts),
+            opts.runtime_path, opts.libraries + opts.unit_dynlibs, opts.library_paths, opts.pie, prefer_size):
+        return Err(_rollback_executable_v1(output, backup_dir, "support inputs changed during executable link: {output}"))
+    if backup_dir != "":
+        val _cleanup = dir_remove_all(backup_dir)
+    if matching_digest != "":
+        eprint("[link-receipt] shadow: would skip relink; fresh output identical={produced == matching_digest} ({output})")
+    var published_content = native_link_receipt_render_v1(key, produced)
     if final_startup.is_some():
-        var index = 0
-        while index < objects.len():
-            if _file_digest_v1(objects[index]) != object_digests[index]:
-                final_startup = None
-                publication_inputs_stable = false
-            index = index + 1
-    if produced != "" and publication_inputs_stable:
-        var published_content = native_link_receipt_render_v1(key, produced)
-        if final_startup.is_some():
-            val complete = native_link_receipt_render_v2(key, produced, object_digests, final_startup.unwrap())
-            if complete.is_some():
-                published_content = complete.unwrap()
-            else:
-                final_startup = None
-        val published = _publish_receipt_v1(receipt_path, published_content)
-        if not published: final_startup = None
-    else:
-        final_startup = None
+        val complete = native_link_receipt_render_v2(key, produced, object_digests, final_startup.unwrap())
+        if complete.is_some():
+            published_content = complete.unwrap()
+        else:
+            final_startup = None
+    val published = _publish_receipt_v1(receipt_path, published_content)
+    if not published: final_startup = None
     Ok(NativeLinkedArtifactV2(output_path: artifact.output_path, startup: final_startup,
         actual_engine_id: artifact.actual_engine_id))
 
@@ -485,24 +563,32 @@ pub fn native_dynlib_replace_by_rename_v1(temp_output: text, output: text) -> bo
 # Drop-in for link_to_shared at the driver's shared-library site.
 pub fn native_shared_link_with_receipt_v1(objects: [text], output: text,
         config: NativeLinkConfig) -> Result<text, text>:
-    val mode = env_get_opt("SIMPLE_LINK_RECEIPT") ?? ""
+    native_shared_link_with_runner_v1(objects, output, config, env_get_opt("SIMPLE_LINK_RECEIPT") ?? "", _native_shared_link_runner_v1)
+
+fn _native_shared_link_runner_v1(objects: [text], output: text, config: NativeLinkConfig) -> Result<text, text>:
+    link_to_shared(objects, output, config)
+
+pub fn native_shared_link_with_runner_v1(objects: [text], output: text, config: NativeLinkConfig,
+        mode: text, run_link: fn([text], text, NativeLinkConfig) -> Result<text, text>) -> Result<text, text>:
     val receipt_active = mode == "1" or mode == "shadow"
     var object_digests: [text] = []
-    var toolchain: [text]? = None
-    var key_inputs: [text] = []
     if receipt_active:
         for object in objects:
-            val digest = _file_digest_v1(object)
+            val digest = native_link_input_digest_v1(object)
             if digest == "":
                 object_digests = []
                 break
             object_digests.push(digest)
-        toolchain = _toolchain_digests_v1(config.libraries, config.library_paths, config.pie, false)
-        key_inputs = _runtime_digests_v1(config.runtime_path)
-        for row in toolchain ?? []: key_inputs.push(row)
-    val keyed = receipt_active and object_digests.len() == objects.len() and objects.len() > 0 and toolchain.is_some()
-    val key = if keyed: native_link_key_v1(object_digests, output,
-        native_shared_link_config_text_v1(config), key_inputs) else: ""
+    # Shared links bypass the executable wrapper. Inspect the same user
+    # objects before accepting a cached library or creating a new one.
+    match hosted_check_no_fabricated_extern_definitions(objects, output):
+        case Err(reason): return Err(reason)
+        case Ok(_): ()
+    val key = if receipt_active and object_digests.len() == objects.len() and objects.len() > 0:
+        _observed_link_key_v1(object_digests, output, native_shared_link_config_text_v1(config),
+            config.runtime_path, config.libraries, config.library_paths, config.pie, false)
+    else: ""
+    val keyed = key != ""
     val receipt_path = output + ".link-receipt"
     val (recorded, recorded_exports) = if keyed and file_exists(receipt_path):
         native_shared_receipt_read_v1(file_read(receipt_path), key)
@@ -519,25 +605,33 @@ pub fn native_shared_link_with_receipt_v1(objects: [text], output: text,
     if not dir_create_all(temp_dir):
         return Err("cannot create dynlib temp directory {temp_dir}")
     val temp_output = temp_dir + "/" + base
-    val linked = match link_to_shared(objects, temp_output, config):
+    val linked = match run_link(objects, temp_output, config):
         case Ok(_): true
         case Err(e):
             val _cleanup = file_delete(temp_output)
             val _cleanup_dir = dir_remove_all(temp_dir)
             return Err("{e}")
+    # Check the staged result before moving the previous library. A missing
+    # toolchain key disables reuse but does not invalidate an object snapshot.
+    val produced = if keyed: _file_digest_v1(temp_output) else: ""
+    val exports = if keyed: _exports_digest_v1(objects) else: ""
+    val support_changed = keyed and key != _observed_link_key_v1(object_digests, output,
+        native_shared_link_config_text_v1(config), config.runtime_path, config.libraries,
+        config.library_paths, config.pie, false)
+    if support_changed or (object_digests.len() > 0 and not native_link_object_digests_match_v1(objects, object_digests)):
+        val _cleanup_dir = dir_remove_all(temp_dir)
+        return Err("shared library inputs changed during link: {output}")
     if not linked or not native_dynlib_replace_by_rename_v1(temp_output, output):
         val _cleanup = file_delete(temp_output)
         val _cleanup_dir = dir_remove_all(temp_dir)
         return Err("cannot replace {output} with the newly linked dynlib")
     val _cleanup_dir = dir_remove_all(temp_dir)
     if keyed:
-        val produced = _file_digest_v1(output)
-        val exports = _exports_digest_v1(objects)
         if hit:
             eprint("[link-receipt] shadow: would skip dynlib relink; fresh output identical={produced == recorded} ({output})")
         if recorded_exports != "" and exports != "unknown":
             eprint("[link-receipt] dynlib exports changed={exports != recorded_exports} ({output})")
-        if produced != "":
+        if produced != "" and _file_digest_v1(output) == produced:
             val _published = _publish_receipt_v1(receipt_path,
                 native_shared_receipt_render_v1(key, produced, exports))
     Ok(output)

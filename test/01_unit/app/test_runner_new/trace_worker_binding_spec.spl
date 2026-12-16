@@ -1,0 +1,41 @@
+use std.spec.*
+use app.test_runner.nogc_sync_mut.test_runner_args.{parse_test_args}
+use app.test_runner_new.trace_execution_config.{TraceWorkerLaunch, TraceSpecSource, capture_trace_execution_configuration, verify_trace_worker_binding}
+use std.common.traceability.execution_config_codec.{decode_trace_execution_configuration, encode_trace_execution_configuration, trace_execution_configuration_id}
+use std.common.process.observation_v4.{ProcessObservationEnvironmentV4}
+use std.common.crypto.sha256.{sha256_u8_hex}
+
+describe "trace configuration binds the worker launch":
+    it "round trips the bound digest and rejects environment, cwd, argument and plan drift":
+        var options = parse_test_args(["--mode=interpreter", "--timeout=90", "--no-cache", "--sequential", "--no-session-daemon", "--no-session-share", "--no-limits"])
+        options.native_backend = "llvm"
+        val path = "test/one_spec.spl"
+        val content = "use std.spec.*\ndescribe \"one\":\n    it \"runs\":\n        assert(false)\n"
+        val source = TraceSpecSource(path: path, content: content, source_sha256: "sha256:" + sha256_u8_hex(content.to_bytes()))
+        val env = [ProcessObservationEnvironmentV4(key: "LANG", value: "test-only-一")]
+        val args = ["test", path, "ab", "c"]
+        val launch = TraceWorkerLaunch(environment: env, directory: "/work", args: args)
+        val captured = capture_trace_execution_configuration(options, [path], "lane", "one", 0, 1, [source], Some(launch)).unwrap()
+        val id = captured.configuration_id
+        val wire = encode_trace_execution_configuration(captured.configuration).unwrap()
+        expect(wire.contains("test-only-一")).to_equal(false)
+        expect(wire).to_contain("simple.trace.execution-config/v2")
+        val decoded = decode_trace_execution_configuration(wire).unwrap()
+        expect(trace_execution_configuration_id(decoded).unwrap()).to_equal(id)
+        match verify_trace_worker_binding(captured, id, env, "/work", args):
+            case Err(reason): fail(reason)
+            case Ok(_): expect(decoded.worker_launch_digest.byte_len()).to_equal(71)
+        expect(verify_trace_worker_binding(captured, id, [], "/work", args).is_err()).to_equal(true)
+        expect(verify_trace_worker_binding(captured, id, env, "/else", args).is_err()).to_equal(true)
+        expect(verify_trace_worker_binding(captured, id, env, "/work", ["test", path, "a", "bc"]).is_err()).to_equal(true)
+        expect(verify_trace_worker_binding(captured, "other", env, "/work", args).is_err()).to_equal(true)
+
+    it "keeps unbound v1 captures readable and ineligible for dispatch":
+        val options = parse_test_args(["--mode=interpreter"])
+        val legacy = capture_trace_execution_configuration(options, ["test/one_spec.spl"], "lane", "one", 0, 1).unwrap()
+        val wire = encode_trace_execution_configuration(legacy.configuration).unwrap()
+        expect(wire).to_contain("simple.trace.execution-config/v1")
+        expect(wire.contains("worker_launch_digest")).to_equal(false)
+        val config = decode_trace_execution_configuration(wire).unwrap()
+        expect(trace_execution_configuration_id(config).unwrap()).to_equal(legacy.configuration_id)
+        expect(verify_trace_worker_binding(legacy, legacy.configuration_id, [], "/work", ["test"]).is_err()).to_equal(true)

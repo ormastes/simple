@@ -1,0 +1,83 @@
+# Run in a private empty working directory. The compiler resolves the SCV
+# snapshot owner against its cwd, so this fixture owns its own CURRENT.
+use app.io.env_ops.{env_set}
+use app.io.file_ops.{path_absolute}
+use app.io.mod.{dir_exists}
+use std.io_runtime.{dir_create_all, file_write, file_read, file_rename}
+use std.common.crypto.sha256.{sha256_text}
+use compiler.driver.scv.compile_source_inventory.{compile_source_inventory_git_event_v1, compile_source_inventory_apply_and_publish_v1}
+use compiler.driver.scv.compile_snapshot.{scv_compile_snapshot_acquire_v1}
+use compiler.driver.driver_build.native_full_inventory_sources.{native_full_inventory_source_paths_v1}
+use compiler.driver.driver_admitted_epoch.{driver_admitted_epoch_begin_v1, driver_admitted_epoch_end_v1, driver_admitted_epoch_counters_v1}
+use compiler.driver.driver_admitted_compile.{driver_admitted_epoch_interpret_frozen_v1}
+use compiler.common.driver_compile_options.{driver_core_compile_options_default}
+use compiler.common.driver_core_modes.{CompileMode}
+use compiler.common.driver_core_types.{CompileResult}
+
+fn main() -> i64:
+    val root = path_absolute(".").replace("\\", "/")
+    if root == "" or dir_exists(root + "/src/os") or dir_exists(root + "/build"): return 10
+    if not dir_create_all(root + "/src/os"): return 11
+    val entry = "src/os/main.spl"
+    val code = "fn main() -> i64: 17\n"
+    if not file_write(root + "/" + entry, code): return 12
+    val cache = root + "/build/scv"
+    val event = compile_source_inventory_git_event_v1("create", entry, code)
+    val published = compile_source_inventory_apply_and_publish_v1(cache, [event])
+    if not published.valid:
+        print published.reason
+        return 13
+    val snapshot = scv_compile_snapshot_acquire_v1(root, cache, ["src/os"])
+    if not snapshot.valid:
+        print snapshot.reason
+        return 14
+    val receipt = sha256_text(file_read(snapshot.receipt_path))
+    val rows = native_full_inventory_source_paths_v1(root, snapshot.snapshot_root,
+        snapshot.revision_id, snapshot.commit_id, snapshot.tree_id, snapshot.inventory_digest,
+        published.digest, receipt, 1)
+    if rows.is_err():
+        print rows.unwrap_err()
+        return 15
+    val generation = published.inventory!.generation
+    for binding in [
+            ("SIMPLE_SCV_SNAPSHOT_ROOT", snapshot.snapshot_root),
+            ("SIMPLE_SCV_INVENTORY_DIGEST", snapshot.inventory_digest),
+            ("SIMPLE_SCV_REVISION_ID", snapshot.revision_id),
+            ("SIMPLE_SCV_COMMIT_ID", snapshot.commit_id),
+            ("SIMPLE_SCV_TREE_ID", snapshot.tree_id),
+            ("SIMPLE_SCV_SOURCE_INVENTORY_DIGEST", published.digest),
+            ("SIMPLE_SCV_INVENTORY_GENERATION", "{generation}"),
+            ("SIMPLE_SCV_RECEIPT_DIGEST", receipt)]:
+        if not env_set(binding.0, binding.1): return 16
+    val owner = driver_admitted_epoch_begin_v1(rows.unwrap()).unwrap()
+    # Replace both the checkout entry and the admitted path after acquiring
+    # authority. Only the retained source can produce exit status 17.
+    val replacement = "fn main() -> i64: 99\n"
+    if not file_write(root + "/" + entry, replacement): return 17
+    val snapshot_entry = snapshot.snapshot_root + "/" + entry
+    if not file_rename(snapshot_entry, root + "/build/original-entry.spl"): return 18
+    if not file_write(snapshot_entry, replacement): return 19
+    var options = driver_core_compile_options_default()
+    options.mode = CompileMode.Interpret
+    options.cli_mode_text = "interpret"
+    val result = driver_admitted_epoch_interpret_frozen_v1(owner, entry, options, code)
+    if result.is_err():
+        print result.unwrap_err()
+        return 20
+    match result.unwrap():
+        case CompileResult.Success(Some(status)):
+            if status != "17": return 21
+        case failure:
+            print failure.get_errors().join("\n")
+            return 22
+    val (_, reads) = driver_admitted_epoch_counters_v1()
+    if reads != 0 or file_read(snapshot_entry) != replacement: return 23
+
+    # Source substitution fails before entering HIR even when it matches the
+    # bytes now present at the admitted path.
+    val mismatch = driver_admitted_epoch_interpret_frozen_v1(owner, entry, options, replacement)
+    if not mismatch.is_err() or mismatch.unwrap_err() != "admitted-epoch-source-content-mismatch": return 24
+    val ended = driver_admitted_epoch_end_v1(owner)
+    if not ended.is_err() or ended.unwrap_err() != "admitted-epoch-source-content-mismatch": return 25
+    print "SCV_FROZEN_INTERPRET_OK"
+    0

@@ -1,0 +1,74 @@
+# Prevention spec for private_symbol_collision_sshd_four_names_2026-07-28.
+# Guards module-local isolation of private `_hex_digit`-style helpers with
+# differing return types or colliding signatures across wildcard imports, and
+# verifies both HIR binding ownership and MIR lowering with zero errors.
+# @req REQ-SSPEC-UNIT
+
+use std.spec.*
+use std.spec.step
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{ModuleSurfacesByName, module_surfaces_from_modules}
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+
+fn lower_three_modules(src_a: text, src_b: text, src_main: text) -> (HirLowering, text):
+    val log = Logger(level: 0)
+    val mod_a = parse_full_frontend(src_a, "mod_a.spl", "mod_a", log)
+    val mod_b = parse_full_frontend(src_b, "mod_b.spl", "mod_b", log)
+    val mod_m = parse_full_frontend(src_main, "app_main.spl", "app_main", log)
+    var modules: Dict<text, Module> = {}
+    modules["mod_a"] = mod_a
+    modules["mod_b"] = mod_b
+    val sources = [
+        SourceFile(path: "mod_a.spl", content: src_a, module_name: "mod_a"),
+        SourceFile(path: "mod_b.spl", content: src_b, module_name: "mod_b")
+    ]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var low_a = hirlowering_for_module("mod_a", surfaces)
+    val hir_a = low_a.lower_module(mod_a)
+    var low_b = hirlowering_for_module("mod_b", surfaces)
+    val hir_b = low_b.lower_module(mod_b)
+    var low_m = hirlowering_for_module("app_main", surfaces)
+    val hir_m = low_m.lower_module(mod_m)
+    var errs = ""
+    for e in low_m.errors:
+        errs = errs + "HIR:" + e.message + ";"
+    var mir_low = MirLowering.new(hir_m.symbols)
+    val _mir = mir_low.lower_module(hir_m, [hir_a, hir_b])
+    for merr in mir_low.errors:
+        errs = errs + "MIR:" + merr.message + ";"
+    (low_m, errs)
+
+fn symbol_owner_name(lowering: HirLowering, name: text) -> text:
+    val id = lowering.symbols.lookup_or_invalid(name)
+    if not id.is_valid():
+        return ""
+    val sym = lowering.symbols.get_symbol(id)
+    if not sym.?:
+        return ""
+    sym.defining_module ?? ""
+
+describe "private symbol collision sshd prevention":
+    it "keeps private _hex_digit helpers with differing return types isolated across glob imports":
+        step("Lower mod_a (_hex_digit(i64)->text), mod_b (_hex_digit(i64)->i64), and globbing app_main")
+        val src_a = "fn _hex_digit(x: i64) -> text:\n    if x == 15:\n        return \"f\"\n    \"?\"\n\npub fn a_val(x: i64) -> text:\n    _hex_digit(x)\n"
+        val src_b = "fn _hex_digit(x: i64) -> i64:\n    x * 100\n\npub fn b_val(x: i64) -> i64:\n    _hex_digit(x)\n"
+        val src_m = "use mod_a.*\nuse mod_b.*\n\nfn run_both() -> i64:\n    val s = a_val(15)\n    val n = b_val(15)\n    if s == \"f\" and n == 1500:\n        return 0\n    1\n"
+        val (low_m, errs) = lower_three_modules(src_a, src_b, src_m)
+        expect(errs).to_equal("")
+        expect(symbol_owner_name(low_m, "_hex_digit")).to_equal("mod_a")
+
+    it "prevents a later private helper from displacing an earlier public helper in MIR-lowered consumers":
+        step("Lower mod_a (pub helper) and mod_b (private helper) globbed by app_main")
+        val src_a = "pub fn helper(x: i64) -> i64:\n    x + 1\n"
+        val src_b = "fn helper(x: i64) -> i64:\n    x + 100\n\npub fn pb_own(x: i64) -> i64:\n    helper(x)\n"
+        val src_m = "use mod_a.*\nuse mod_b.*\n\nfn go() -> i64:\n    helper(10) + pb_own(10)\n"
+        val (low_m, errs) = lower_three_modules(src_a, src_b, src_m)
+        expect(errs).to_equal("")
+        expect(symbol_owner_name(low_m, "helper")).to_equal("mod_a")

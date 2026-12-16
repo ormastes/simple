@@ -6,6 +6,7 @@ pub struct PrivateSdnWorkerArgs:
     result_path: text
     forwarded_args: [text]
     public_sdn_requested: bool
+    trace_input_sha256: text = ""
 
 fn _sdn_path_valid(path: text) -> bool:
     if path == "" or path.bytes().len() > 4096 or path.starts_with("-"):
@@ -15,6 +16,14 @@ fn _sdn_path_valid(path: text) -> bool:
         # UTF-8 continuation bytes span 0x80..0xBF; reject only ASCII
         # controls (C0 and DEL), never bytes that are part of Unicode paths.
         if byte < 32 or byte == 127:
+            return false
+    true
+
+fn _sdn_trace_input_sha256_valid(digest: text) -> bool:
+    if digest.byte_len() != 64:
+        return false
+    for byte in digest.bytes():
+        if not ((byte >= 48 and byte <= 57) or (byte >= 97 and byte <= 102)):
             return false
     true
 
@@ -32,6 +41,8 @@ pub fn parse_private_sdn_worker_args(args: [text], authorized: bool) -> Result<P
     var worker_count = 0
     var result_count = 0
     var result_path = ""
+    var trace_input_sha256 = ""
+    val trace_prefix = "--test-sdn-trace-sha256="
     var public_sdn_requested = false
     var forwarded: [text] = []
     var i = start
@@ -52,6 +63,16 @@ pub fn parse_private_sdn_worker_args(args: [text], authorized: bool) -> Result<P
             result_path = arg[18:arg.len()]
             if not _sdn_path_valid(result_path):
                 return Err("private SDN result path is empty, oversized, or contains a reserved control")
+        elif arg.starts_with("--test-sdn-trace-sha256"):
+            if not arg.starts_with(trace_prefix):
+                return Err("private SDN trace digest must use --test-sdn-trace-sha256=<digest>")
+            if trace_input_sha256 != "":
+                return Err("private SDN trace digest must appear at most once")
+            if i != start + 2 or args[start] != "--test-sdn-worker" or result_count != 1:
+                return Err("private SDN trace digest must follow the canonical private result argument")
+            trace_input_sha256 = arg.substring(trace_prefix.byte_len())
+            if not _sdn_trace_input_sha256_valid(trace_input_sha256):
+                return Err("private SDN trace digest must be 64 lowercase hexadecimal digits")
         elif arg == "--sdn" or arg == "--format=sdn":
             public_sdn_requested = true
         elif arg == "--format" and i + 1 < args.len() and args[i + 1] == "sdn":
@@ -78,4 +99,21 @@ pub fn parse_private_sdn_worker_args(args: [text], authorized: bool) -> Result<P
         worker: worker_count == 1,
         result_path: result_path,
         forwarded_args: forwarded,
-        public_sdn_requested: public_sdn_requested))
+        public_sdn_requested: public_sdn_requested,
+        trace_input_sha256: trace_input_sha256))
+
+# Public output switches are consumed by the wrapper. Private controls are
+# checked independently and the result path varies for every invocation.
+pub fn sdn_trace_launch_args(binary: text, parsed: PrivateSdnWorkerArgs) -> [text]:
+    [binary, "test"] + parsed.forwarded_args
+
+# Require the standalone V4 layout before dropping private controls. A
+# delegated CLI can rewrite argv[0] or remove the test verb.
+# @allow(primitive_api) reason: forward the existing private SDN parser authorization boolean unchanged.
+pub fn project_sdn_trace_worker_argv(argv: [text], result_path: text, authorized: bool) -> Result<[text], text>:
+    if argv.len() < 4 or argv.len() > 4096 or argv[0] == "" or argv[1] != "test":
+        return Err("trace worker requires standalone test argv")
+    if argv[2] != "--test-sdn-worker" or argv[3] != "--test-sdn-result=" + result_path:
+        return Err("trace worker private arguments differ from the reserved launch")
+    val parsed = parse_private_sdn_worker_args(argv[1:argv.len()], authorized)?
+    Ok(sdn_trace_launch_args(argv[0], parsed))

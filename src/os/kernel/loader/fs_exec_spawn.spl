@@ -6,7 +6,7 @@
 # optional live handoff hook.
 
 use os.kernel.hal.arch_context.{Architecture}
-use os.kernel.loader.cap_exec_gate.{exec_cap_check, exec_cap_check_caps}
+use os.kernel.loader.cap_exec_gate.{exec_cap_check, exec_cap_check_caller, exec_cap_check_caps}
 use os.kernel.loader.byte_utils.{lb_byte_len}
 use std.fs_driver.mount_table.{MountTable}
 use os.kernel.loader.executable_authority_registry.{
@@ -38,7 +38,7 @@ use os.kernel.loader.spawn_recipes.{
 use os.kernel.loader.executable_launch_arguments_v1.{
     executable_launch_arguments_v1_errno, executable_launch_arguments_v1_validate
 }
-use os.kernel.types.task_types.{TaskId, TaskPriority, scheduler_flat_topology}
+use os.kernel.types.task_types.{TaskId, TaskPriority, TaskState, scheduler_flat_topology}
 use os.kernel.types.capability_types.{CapabilitySet}
 use os.kernel.security.execution_context.{KernelCallContext}
 use os.kernel.security.executable_read.{executable_nonboot_read_unavailable, executable_boot_read_allows}
@@ -203,6 +203,57 @@ pub fn fs_exec_spawn(path: text, argv: [text], envp: [text]) -> i64:
     """
     fs_exec_spawn_as(0, path, argv, envp)
 
+@allow(primitive_api)  # scalar caller-id ABI shared with the fs-exec family
+pub fn fs_exec_caller_caps_v1(scheduler: Scheduler, caller: i64) -> CapabilitySet?:
+    """The live capability set of task `caller` in `scheduler`.
+
+    None for the kernel sentinel (0, never looked up), a negative (malformed)
+    id, an id with no task, or a task that has exited (Zombie/PreparingExit) —
+    the gate denies all but the first.
+
+    Trust assumption: `caller` must already be the authenticated identity of
+    the requesting task (e.g. the scheduler's current task or a pinned
+    submission caller). Task ids are not generation-checked here, so callers
+    that hold a pinned capability snapshot should pass it to
+    `fs_exec_adopt_authenticated_caps_v1` instead of re-resolving by id.
+    """
+    if caller <= 0:
+        return None
+    val task = scheduler.get_task(TaskId(id: caller as u64))
+    if task.is_none():
+        return None
+    val tcb = task.unwrap()
+    match tcb.state:
+        case TaskState.Zombie: return None
+        case TaskState.PreparingExit: return None
+        case _: ()
+    Some(tcb.capabilities)
+
+@allow(primitive_api)  # scalar caller-id/recipe ABI shared with the fs-exec family
+pub fn fs_exec_adopt_child_caps_v1(caller: i64, caller_caps: CapabilitySet?, recipe: i64) -> CapabilitySet?:
+    """The capability set an admitted fs-exec child receives; None refuses.
+
+    A non-kernel caller may only spawn under a migrated recipe, whose mint is
+    bounded by `caller_caps`. An unmigrated recipe would take the ambient path
+    (`spawn_full()` while bootstrap is unsealed or for root), which ignores the
+    parent bound, so it is refused for every nonzero caller (fail closed).
+    Kernel caller 0 keeps the existing ambient/seeded behavior.
+    """
+    if caller != 0 and not spawn_recipe_is_migrated(recipe):
+        serial_println("[fs-exec] spawn:deny caller={caller} recipe={recipe} err=unmigrated-recipe")
+        return None
+    val parent_caps = if caller_caps.is_some(): caller_caps.unwrap() else: _fs_exec_parent_caps(caller, recipe)
+    Some(spawn_authority_spawn_caps(caller, recipe, parent_caps))
+
+@allow(primitive_api)  # scalar caller-id/recipe ABI shared with the fs-exec family
+pub fn fs_exec_with_launch_child_caps_v1(caller: i64, caller_caps: CapabilitySet, recipe: i64) -> CapabilitySet?:
+    """Child set for `fs_exec_adopt_authenticated_with_launch_v1`; None refuses.
+
+    Same rule as `fs_exec_adopt_child_caps_v1`: a nonzero caller under an
+    unmigrated recipe is refused instead of taking the ambient path.
+    """
+    fs_exec_adopt_child_caps_v1(caller, Some(caller_caps), recipe)
+
 pub fn fs_exec_adopt_authenticated_v1(
     scheduler: Scheduler,
     mut table: MountTable,
@@ -218,15 +269,41 @@ pub fn fs_exec_adopt_authenticated_v1(
 
     This bridge cannot issue or reconstruct a token. The loader registry owns
     replay defense, while the returned Scheduler owns the newly published task.
+    A nonzero caller is gated on, and its child bounded by, its own
+    `TaskControlBlock.capabilities` in `scheduler`; a caller with no live task
+    there is denied.
     """
-    val gate = exec_cap_check(caller, path)
+    fs_exec_adopt_authenticated_caps_v1(
+        scheduler, table, authorities, token, consumer, entry_point,
+        caller, fs_exec_caller_caps_v1(scheduler, caller), path, recipe)
+
+@allow(primitive_api)  # same scalar entry/caller/path/recipe ABI as fs_exec_adopt_authenticated_v1
+pub fn fs_exec_adopt_authenticated_caps_v1(
+    scheduler: Scheduler,
+    mut table: MountTable,
+    authorities: ExecutableAuthorityRegistryV1,
+    token: ExecutableAuthorityTokenV1,
+    consumer: ExecutableLoadConsumerV1,
+    entry_point: u64,
+    caller: i64,
+    caller_caps: CapabilitySet?,
+    path: text,
+    recipe: i64
+) -> FsExecPrepareResult:
+    """`fs_exec_adopt_authenticated_v1` with the caller's capability set
+    supplied by a site that already pinned it (e.g. a consumed scheduler
+    capability snapshot), so the gate and the child's parent bound use that
+    exact set. None denies every nonzero caller."""
+    val gate = exec_cap_check_caller(caller, caller_caps, path)
     if gate != 0:
         return FsExecPrepareResult(scheduler: scheduler, pid: gate as i64, entry: 0)
     val allowed = spawn_authority_check_spawn(caller, recipe)
     if allowed != 0:
         return FsExecPrepareResult(scheduler: scheduler, pid: allowed as i64, entry: 0)
-    val caps = spawn_authority_spawn_caps(
-        caller, recipe, _fs_exec_parent_caps(caller, recipe))
+    val child_caps = fs_exec_adopt_child_caps_v1(caller, caller_caps, recipe)
+    if child_caps.is_none():
+        return FsExecPrepareResult(scheduler: scheduler, pid: -13, entry: 0)
+    val caps = child_caps.unwrap()
     var owner = scheduler
     val adopted: SchedulerExecutableAdoptionResultV1 =
         owner.adopt_authenticated_executable_pid_v1(
@@ -282,7 +359,10 @@ pub fn fs_exec_adopt_authenticated_with_launch_v1(
     val allowed = spawn_authority_check_spawn(caller, recipe)
     if allowed != 0:
         return FsExecPrepareResult(scheduler: scheduler, pid: allowed as i64, entry: 0)
-    val caps = spawn_authority_spawn_caps(caller, recipe, caller_caps)
+    val child_caps = fs_exec_with_launch_child_caps_v1(caller, caller_caps, recipe)
+    if child_caps.is_none():
+        return FsExecPrepareResult(scheduler: scheduler, pid: -13, entry: 0)
+    val caps = child_caps.unwrap()
     var owner = scheduler
     val adopted: SchedulerExecutableAdoptionResultV1 =
         owner.adopt_authenticated_executable_pid_with_launch_v1(

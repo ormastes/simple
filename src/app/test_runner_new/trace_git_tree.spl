@@ -1,0 +1,93 @@
+# Resolve exact regular blobs in a pinned Git tree, independently of the checkout.
+use std.common.fs.host_path.{host_path_is_absolute}
+use std.common.traceability.git_changeset_freshness_v1.{git_oid_parse_v1}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+
+val TRACE_GIT_BATCH_BYTES = 16384
+val TRACE_GIT_BATCH_PATHS = 64
+val TRACE_GIT_OUTPUT_BYTES = 32768
+
+fn trace_git_plain_text(value: text) -> bool:
+    if value == "" or value.byte_len() > 4096:
+        return false
+    for byte in value.bytes():
+        if byte < 32 or byte == 127:
+            return false
+    true
+
+@allow(primitive_api) # reason: share the existing Git path predicate with standalone trace qualification
+pub fn trace_git_relative_file(path: text) -> bool:
+    # Git always quotes double quotes, backslashes and controls even when
+    # quotePath is disabled. Accept only identities that round-trip verbatim.
+    if not trace_git_plain_text(path) or path.contains("\\") or path.contains("\"") or path.contains(":"):
+        return false
+    for component in path.split("/"):
+        if component == "" or component == "." or component == ".." or component.lower() == ".git":
+            return false
+    true
+
+fn trace_git_full_oid(value: text, width: i64) -> bool:
+    value.byte_len() == width and value.trim() == value and git_oid_parse_v1(value).is_ok()
+
+fn trace_git_read_batch(root: text, tree: text, paths: [text]) -> Result<Dict<text, text>, text>:
+    val args = ["--no-replace-objects", "-C", root, "--literal-pathspecs", "-c", "core.quotePath=false",
+        "ls-tree", "--full-tree", tree, "--"] + paths
+    val (output, stderr, status) = process_run_bounded("git", args, 15000, TRACE_GIT_OUTPUT_BYTES)
+    if status != 0 or stderr != "":
+        return Err("Git tree lookup failed: " + stderr.trim())
+    if output.byte_len() >= TRACE_GIT_OUTPUT_BYTES or output.contains("\0"):
+        return Err("Git tree lookup output exceeds its bounds")
+    if output == "" or not output.ends_with("\n"):
+        return Err("Git tree lookup has missing or truncated rows")
+
+    var expected: Dict<text, bool> = {}
+    for path in paths:
+        expected[path] = true
+    var blobs: Dict<text, text> = {}
+    val rows = output.split("\n")
+    for index in 0..(rows.len() - 1):
+        val fields = rows[index].split("\t")
+        if fields.len() != 2:
+            return Err("malformed Git tree row")
+        val path = fields[1]
+        if not expected.has(path) or blobs.has(path):
+            return Err("unexpected or duplicate Git tree path: " + path)
+        val metadata = fields[0].split(" ")
+        if metadata.len() != 3 or metadata[1] != "blob" or
+                (metadata[0] != "100644" and metadata[0] != "100755"):
+            return Err("Git tree entry is not a regular file: " + path)
+        val oid = metadata[2]
+        if not trace_git_full_oid(oid, tree.byte_len()):
+            return Err("Git tree blob ID is invalid: " + path)
+        blobs[path] = oid
+    if blobs.len() != paths.len():
+        return Err("Git tree lookup is missing selected files")
+    Ok(blobs)
+
+pub fn trace_git_tree_blobs(root: text, tree: text, paths: [text]) -> Result<Dict<text, text>, text>:
+    if not trace_git_plain_text(root) or not host_path_is_absolute(root):
+        return Err("Git tree lookup requires an absolute repository root")
+    if not trace_git_full_oid(tree, tree.byte_len()):
+        return Err("Git tree lookup requires a full lowercase tree ID")
+    var seen: Dict<text, bool> = {}
+    for path in paths:
+        if not trace_git_relative_file(path) or seen.has(path):
+            return Err("unsafe or duplicate selected Git tree path: " + path)
+        seen[path] = true
+
+    var blobs: Dict<text, text> = {}
+    var start = 0
+    while start < paths.len():
+        var batch: [text] = []
+        var used = 0
+        while start < paths.len() and batch.len() < TRACE_GIT_BATCH_PATHS:
+            val path = paths[start]
+            val size = path.byte_len() + 1
+            if used + size > TRACE_GIT_BATCH_BYTES: break
+            batch.push(path)
+            used = used + size
+            start = start + 1
+        val resolved = trace_git_read_batch(root, tree, batch)?
+        for path in batch:
+            blobs[path] = resolved[path]
+    Ok(blobs)

@@ -5,10 +5,18 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 - Date: 2026-08-18
-- Status: **CONFIRMED BUG, OPEN.** Fail-open assertion loss. Not fixed here.
+- Status: **FIX PENDING VERIFICATION (2026-12-15).** Fixed in the Rust seed on
+  branch `work/bug-bare-expect-vacuous-20261215`; takes effect after a shared seed
+  redeploy. Tracked with
+  `doc/08_tracking/bug/db/spec_bare_expect_vacuous_after_imported_expect_call_2026-12-15.sdn`
+  (same defect, found via a helper module calling `expect(..).to_equal(..)`).
 - Severity: HIGH — green tests that assert nothing.
-- Component: `src/lib/nogc_sync_mut/spec.spl` (pure Simple stdlib — **not** the
-  Rust seed; no bootstrap needed to fix).
+- Component: Rust seed `src/compiler_rust/compiler/src/interpreter_call/bdd.rs`
+  (corrected 2026-12-15; this line previously named `src/lib/nogc_sync_mut/spec.spl`,
+  which is wrong). The it-verdict judged a bare-expect provisional failure as
+  `provisional && !BDD_MATCHER_RAN`; `BDD_MATCHER_RAN` is monotonic per example, so any
+  matcher erased it. Fix: `finish_bare_expect_statement` hard-fails its own provisional
+  inside an `it`. Regression spec: `test/01_unit/lib/spec/bare_expect_mixed_with_matcher_spec.spl`.
 - Found via: `test/perf/ui_access/ui_access_hot_paths_spec.spl` reporting
   `3 passed` while a 106,627 ms measurement blew a 2,000 ms budget.
 

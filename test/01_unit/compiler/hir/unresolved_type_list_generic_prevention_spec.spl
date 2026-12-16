@@ -1,0 +1,95 @@
+# Prevention spec for Bug: unresolved_type_declared_nowhere_family_2026-08-01 (Class C / list<T>)
+# Verifies lowercase `list<T>` preserves element type T through HIR lowering (matching
+# Rust seed `type_resolver.rs` parity) rather than erasing `list<i64>` to Array(Any),
+# while unknown generic bases fail closed at lower_named_kind instead of erasing to Any.
+# @req REQ-SSPEC-COMPILER
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module_checked_reference_v1}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+
+fn lower_list_probe(source: text, path: text, mod_name: text) -> (HirModule, [text]):
+    val parsed = parse_and_build_module_checked_reference_v1(source, path).unwrap()
+    val surfaces = module_surfaces_from_modules(
+        {mod_name: parsed},
+        [SourceFile(path: path, content: source, module_name: mod_name)]
+    ).unwrap()
+    var lowering = hirlowering_for_module(path, surfaces)
+    lowering.begin_module(path)
+    val hir = lowering.lower_module(parsed)
+    var errs: [text] = []
+    for err in lowering.errors:
+        errs.push(err.message)
+    (hir, errs)
+
+fn find_fn_first_param_kind(hir: HirModule, target_name: text) -> HirTypeKind?:
+    for function in hir.functions.values():
+        if function.name == target_name or function.name.ends_with("." + target_name):
+            if function.params.len() > 0:
+                return Some(function.params[0].type_.kind)
+    None
+
+describe "HIR lowering preserves list<T> element types and fails closed on unknown generic bases":
+    it "preserves list<i64> as Array(Int(64, true)) instead of Array(Any)":
+        step("Lower fn take_ints(xs: list<i64>) -> i64 and inspect HIR parameter type")
+        val (hir, errs) = lower_list_probe(
+            "fn take_ints(xs: list<i64>) -> i64:\n    xs[0]\n",
+            "pkg/list_i64.spl",
+            "pkg.list_i64"
+        )
+        expect(errs.len()).to_equal(0)
+        match find_fn_first_param_kind(hir, "take_ints"):
+            case Some(HirTypeKind.Array(elem, _)):
+                expect(elem.kind == HirTypeKind.Int(64, true)).to_equal(true)
+            case _:
+                expect("Array(Int)").to_equal("unexpected param kind")
+
+    it "preserves list<text> as Array(Str) instead of Array(Any)":
+        step("Lower fn take_texts(xs: list<text>) -> i64 and inspect HIR element kind")
+        val (hir, errs) = lower_list_probe(
+            "fn take_texts(xs: list<text>) -> i64:\n    0\n",
+            "pkg/list_text.spl",
+            "pkg.list_text"
+        )
+        expect(errs.len()).to_equal(0)
+        match find_fn_first_param_kind(hir, "take_texts"):
+            case Some(HirTypeKind.Array(elem, _)):
+                expect(elem.kind == HirTypeKind.Str).to_equal(true)
+            case _:
+                expect("Array(Str)").to_equal("unexpected param kind")
+
+    it "keeps bare argless list dynamic without error":
+        step("Lower fn take_dyn(xs: list) -> i64")
+        val (hir, errs) = lower_list_probe(
+            "fn take_dyn(xs: list) -> i64:\n    0\n",
+            "pkg/list_bare.spl",
+            "pkg.list_bare"
+        )
+        expect(errs.len()).to_equal(0)
+        match find_fn_first_param_kind(hir, "take_dyn"):
+            case Some(HirTypeKind.Array(elem, _)):
+                expect(elem.kind == HirTypeKind.Any).to_equal(true)
+            case _:
+                expect("Array(Any)").to_equal("unexpected param kind")
+
+    it "rejects multi-arg list and unknown generic base applications cleanly":
+        step("Verify list<i64, text> and Vec<i64> both fail closed instead of silently erasing to Any")
+        val (_hir_bad_arity, arity_errs) = lower_list_probe(
+            "fn bad_list(xs: list<i64, text>) -> i64:\n    0\n",
+            "pkg/list_arity.spl",
+            "pkg.list_arity"
+        )
+        val (_hir_bad_vec, vec_errs) = lower_list_probe(
+            "fn bad_vec(xs: Vec<i64>) -> i64:\n    0\n",
+            "pkg/bad_vec.spl",
+            "pkg.bad_vec"
+        )
+        expect(arity_errs.len()).to_be_greater_than(0)
+        expect(arity_errs[0]).to_contain("list type expects at most 1 type argument")
+        expect(vec_errs.len()).to_be_greater_than(0)
+        expect(vec_errs[0]).to_contain("unresolved type: Vec")

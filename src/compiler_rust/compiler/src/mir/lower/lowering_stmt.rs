@@ -662,8 +662,11 @@ impl<'a> MirLowerer<'a> {
                     // aliased heap handle during staged bootstrap.
                     let pre_copy_vreg = vreg;
                     let stmt_key = stmt as *const HirStmt as usize;
+                    // A planned value-struct store (`decide_struct`) keeps its
+                    // copy: the copy is where its array fields get private buffers.
                     let elide_place_copy = self.struct_copy_elided_lets.contains(&stmt_key)
-                        && !self.param_copy_binds.contains_key(&stmt_key);
+                        && !self.param_copy_binds.contains_key(&stmt_key)
+                        && !self.struct_array_copies.contains_key(&(val as *const HirExpr as usize));
                     let vreg = if Self::hir_expr_is_place(&val.kind) && !elide_place_copy {
                         self.copy_if_value_type(vreg, effective_declared_ty)?
                     } else {
@@ -680,7 +683,19 @@ impl<'a> MirLowerer<'a> {
                     // call arm. See `returned_struct_free`.
                     if vreg == raw_vreg
                         && self.struct_return_releases.release_locals.contains(&local_idx)
-                        && self.is_plain_fresh_struct_call(val, raw_vreg)
+                        && (self.is_plain_fresh_struct_call(val, raw_vreg)
+                            || (self.struct_return_releases.wrapped_locals.contains(&local_idx)
+                                && {
+                                    let plain_call = self.last_plain_call.clone();
+                                    self.confirm_wrapped_expr_for_slot(
+                                        val,
+                                        raw_vreg,
+                                        effective_declared_ty,
+                                        plain_call.as_ref(),
+                                        false,
+                                    )?
+                                    .is_some()
+                                }))
                     {
                         self.struct_release_ready.insert(local_idx);
                     }
@@ -751,10 +766,18 @@ impl<'a> MirLowerer<'a> {
                     }
 
                     // The proof applies only to the box this constructor
-                    // emitted. Observe its allocation owner after the store.
+                    // emitted (or a literal None owning no box). Observe its
+                    // allocation owner after the store.
+                    let option_none_init = vreg == raw_vreg
+                        && (self.struct_return_releases.scalar_option_locals.contains(&local_idx)
+                            || self.struct_return_releases.wrapped_locals.contains(&local_idx))
+                        && !self.is_fresh_option_reg(vreg)?
+                        && !self.is_plain_fresh_struct_call(val, raw_vreg)
+                        && super::returned_struct_free::is_direct_scalar_none(val);
                     if vreg == raw_vreg
-                        && self.struct_return_releases.scalar_option_locals.contains(&local_idx)
-                        && self.is_fresh_option_reg(vreg)?
+                        && ((self.struct_return_releases.scalar_option_locals.contains(&local_idx)
+                            && self.confirm_scalar_option_expr_for_slot(val, vreg, effective_declared_ty, false)?)
+                            || option_none_init)
                     {
                         self.struct_release_ready.insert(local_idx);
                     }
@@ -807,7 +830,13 @@ impl<'a> MirLowerer<'a> {
                             ty: effective_declared_ty,
                         });
                     })?;
-                    if self.array_move_sites.replaced_snapshots.contains_key(&local_idx)
+                    if option_none_init {
+                        let zero = self.lower_expr(&HirExpr {
+                            kind: HirExprKind::Integer(0),
+                            ty: TypeId::I64,
+                        })?;
+                        self.store_object_owner_token(local_idx, zero)?;
+                    } else if self.array_move_sites.replaced_snapshots.contains_key(&local_idx)
                         || self.struct_release_ready.contains(&local_idx)
                         || self
                             .block_release_ready
@@ -833,7 +862,25 @@ impl<'a> MirLowerer<'a> {
                 let raw_val_reg = self.lower_expr_for_slot(target.ty, value)?;
                 // Todo 878: the plain call (if any) whose result `value` is,
                 // taken before anything else is lowered.
-                let value_plain_call = self.last_plain_call.clone().filter(|(_, reg)| *reg == raw_val_reg);
+                let raw_plain_call = self.last_plain_call.clone();
+                let value_plain_call = raw_plain_call.clone().filter(|(_, reg)| *reg == raw_val_reg);
+                let (value_scalar_option_fresh, value_wrapped_fresh) = match &target.kind {
+                    HirExprKind::Local(local) if self.struct_release_ready.contains(local) => (
+                        self.struct_return_releases.scalar_option_locals.contains(local)
+                            && self.confirm_scalar_option_expr_for_slot(value, raw_val_reg, target.ty, false)?,
+                        self.struct_return_releases.wrapped_locals.contains(local)
+                            && self
+                                .confirm_wrapped_expr_for_slot(
+                                    value,
+                                    raw_val_reg,
+                                    target.ty,
+                                    raw_plain_call.as_ref(),
+                                    false,
+                                )?
+                                .is_some(),
+                    ),
+                    _ => (false, false),
+                };
                 // `z = 4` into an f32/f64 local or field is a float constant.
                 let val_reg = self.float_slot_from_int_literal(target.ty, value, raw_val_reg)?;
                 let ty = if val_reg != raw_val_reg { target.ty } else { value.ty };
@@ -1660,6 +1707,18 @@ impl<'a> MirLowerer<'a> {
                             store_val
                         };
 
+                        // `w = v` to a `mut` / `me`-receiver value-struct
+                        // parameter: overwrite the caller's storage in place.
+                        // Bug: doc/08_tracking/bug/free_me_receiver_reassignment_propagates_2026-12-15.md
+                        if let HirExprKind::Local(local_idx) = &target.kind {
+                            if self.lambda_frames.is_empty()
+                                && self.aliased_struct_params.contains(local_idx)
+                                && !self.array_move_sites.replaced_snapshots.contains_key(local_idx)
+                                && self.overwrite_aliased_struct_param(*local_idx, target.ty, store_val)?
+                            {
+                                return Ok(());
+                            }
+                        }
                         let store_val = match &target.kind {
                             HirExprKind::Local(local_idx) => self.own_fresh_text_write(*local_idx, value, store_val)?,
                             _ => store_val,
@@ -1700,22 +1759,48 @@ impl<'a> MirLowerer<'a> {
                                 )));
                             }
                         }
+                        // `x = b` with a planned snapshot of `b`
+                        // (`ReleaseScan::fresh_array_overwrite`): the stored
+                        // register must be that `rt_array_copy`, or `x` would
+                        // alias `b` and the release would free `b`'s buffer.
+                        let array_copy_overwrite = released_array_target
+                            && matches!(value.kind, HirExprKind::Local(_))
+                            && self.stored_array_copies.contains(&(value as *const HirExpr as usize));
+                        if array_copy_overwrite && !(store_val == raw_val_reg && self.is_array_copy_reg(store_val)?) {
+                            return Err(super::lowering_core::MirLowerError::Unsupported(
+                                "internal: an array local that the release proof admitted as a snapshot overwrite \
+                                 was not stored as that planned `rt_array_copy`"
+                                    .to_string(),
+                            ));
+                        }
                         let release_old_array = released_array_target
                             && (fresh_call.is_some()
+                                || array_copy_overwrite
                                 || matches!(value.kind, HirExprKind::Array(_) | HirExprKind::ArrayRepeat { .. }));
                         let option_write = match &target.kind {
-                            HirExprKind::Local(local)
-                                if self.struct_release_ready.contains(local)
-                                    && self.struct_return_releases.scalar_option_locals.contains(local) =>
-                            {
-                                Some((*local, store_val == raw_val_reg && self.is_fresh_option_reg(store_val)?))
+                            HirExprKind::Local(local) if self.struct_release_ready.contains(local) => {
+                                if self.struct_return_releases.scalar_option_locals.contains(local) {
+                                    let fresh = store_val == raw_val_reg && value_scalar_option_fresh;
+                                    let is_none = store_val == raw_val_reg
+                                        && super::returned_struct_free::is_direct_scalar_none(value);
+                                    Some((*local, fresh, is_none))
+                                } else if self.struct_return_releases.wrapped_locals.contains(local) {
+                                    let fresh = store_val == raw_val_reg && value_wrapped_fresh;
+                                    let is_none = store_val == raw_val_reg
+                                        && super::returned_struct_free::is_direct_scalar_none(value);
+                                    Some((*local, fresh, is_none))
+                                } else {
+                                    None
+                                }
                             }
                             _ => None,
                         };
-                        // The RHS may read the old payload. Release its shell
-                        // only after a distinct fresh producer is confirmed.
-                        if let Some((local, true)) = option_write {
-                            self.emit_struct_release_of_local(local)?;
+                        // The RHS may read the old payload. Only a fresh Some/Ok
+                        // or a direct None reset is known not to alias it.
+                        if let Some((local, fresh, is_none)) = option_write {
+                            if fresh || is_none {
+                                self.emit_struct_release_of_local(local)?;
+                            }
                         }
                         // RHS evaluation is complete. Read the old fields
                         // before the store replaces their only holder.
@@ -1763,12 +1848,12 @@ impl<'a> MirLowerer<'a> {
                                 }
                             }
                         })?;
-                        if let Some((local, fresh)) = option_write {
+                        if let Some((local, fresh, _)) = option_write {
                             let token = if fresh {
                                 self.emit_object_unscoped_answer(store_val)?
                             } else {
-                                // An unconfirmed producer can still return the
-                                // old shell. The new store carries no proof.
+                                // A literal None owns no box. An unconfirmed
+                                // producer carries no ownership proof either.
                                 self.lower_expr(&HirExpr { kind: HirExprKind::Integer(0), ty: TypeId::I64 })?
                             };
                             self.store_object_owner_token(local, token)?;
@@ -3623,6 +3708,242 @@ impl<'a> MirLowerer<'a> {
         })
     }
 
+    fn is_confirmed_none_option_expr(&mut self, expr: &HirExpr, reg: VReg) -> MirLowerResult<bool> {
+        if !super::returned_struct_free::is_direct_scalar_none(expr) {
+            return Ok(false);
+        }
+        self.with_func(|func, current_block| {
+            func.block_mut(current_block).is_some_and(|block| match block.instructions.last() {
+                Some(MirInst::OptionNone { dest }) => *dest == reg,
+                Some(MirInst::ConstInt { dest, value: 3 }) => *dest == reg,
+                Some(MirInst::EnumUnit {
+                    dest,
+                    enum_name,
+                    variant_name,
+                    ..
+                }) => *dest == reg && enum_name == "Option" && matches!(variant_name.as_str(), "None" | "none"),
+                _ => false,
+            })
+        })
+    }
+
+    fn is_confirmed_panic_bottom_expr(&mut self, expr: &HirExpr, reg: VReg) -> MirLowerResult<bool> {
+        if !super::returned_struct_free::is_match_exhausted_panic(expr) {
+            return Ok(false);
+        }
+        self.with_func(|func, current_block| {
+            func.block_mut(current_block).is_some_and(|block| {
+                matches!(
+                    block.instructions.last(),
+                    Some(MirInst::Call { dest: Some(dest), target, .. })
+                        if *dest == reg && target.name() == "rt_panic"
+                )
+            })
+        })
+    }
+
+    fn confirm_direct_wrapper_payload(
+        &mut self,
+        wrapper_reg: VReg,
+        payload: &HirExpr,
+        is_option: bool,
+        plain_call: Option<&(String, VReg)>,
+    ) -> MirLowerResult<bool> {
+        let payload_reg = self.with_func(|func, current_block| {
+            let block = func.block_mut(current_block)?;
+            match block.instructions.last() {
+                Some(MirInst::OptionSome { dest, value }) if is_option && *dest == wrapper_reg => Some(*value),
+                Some(MirInst::ResultOk { dest, value }) if !is_option && *dest == wrapper_reg => Some(*value),
+                _ => None,
+            }
+        })?;
+        let Some(payload_reg) = payload_reg else {
+            return Ok(false);
+        };
+        if let Some(name) = super::returned_struct_free::fresh_call_name(payload, &self.fresh_struct_returns) {
+            return Ok(plain_call.is_some_and(|(n, r)| n == name && *r == payload_reg));
+        }
+        if let HirExprKind::StructInit { ty, .. } = &payload.kind {
+            if !self.literal_releases || !self.copies_as_value_struct(*ty) {
+                return Ok(false);
+            }
+            return self.with_func(|func, current_block| {
+                func.block_mut(current_block).is_some_and(|block| {
+                    matches!(
+                        block.instructions.iter().rev().nth(1),
+                        Some(MirInst::StructInit { dest, type_id, .. })
+                            if *dest == payload_reg && *type_id == *ty
+                    )
+                })
+            });
+        }
+        Ok(false)
+    }
+
+    /// Confirm at lowering time that `expr` produced a fresh wrapped value
+    /// (`fresh_wrapped_returns` call, direct `Some`/`Option.Some`/`Ok`/
+    /// `Result.Ok`/`Err`/`Result.Err`, or an `If`/`Block`/`LetIn` (`match`)
+    /// whose every arm produced one or, when `allow_none` and `slot_ty` is
+    /// `Option`, `None`).
+    pub(super) fn confirm_wrapped_expr_for_slot(
+        &mut self,
+        expr: &HirExpr,
+        reg: VReg,
+        slot_ty: TypeId,
+        plain_call: Option<&(String, VReg)>,
+        allow_none: bool,
+    ) -> MirLowerResult<Option<super::lowering_core::WrappedConfirmProof>> {
+        use super::lowering_core::WrappedConfirmProof;
+
+        if super::returned_struct_free::fresh_call_name(expr, &self.fresh_wrapped_returns)
+            .is_some_and(|name| plain_call.is_some_and(|(n, r)| n == name && *r == reg))
+        {
+            let proof = WrappedConfirmProof::Concrete(expr.ty);
+            return Ok(self.wrapped_proof_matches_slot(proof, slot_ty, allow_none).then_some(proof));
+        }
+        if allow_none && self.is_confirmed_none_option_expr(expr, reg)? {
+            let proof = WrappedConfirmProof::PolymorphicNone;
+            return Ok(self.wrapped_proof_matches_slot(proof, slot_ty, allow_none).then_some(proof));
+        }
+        if allow_none && self.is_confirmed_panic_bottom_expr(expr, reg)? {
+            let proof = WrappedConfirmProof::PolymorphicPanic;
+            return Ok(self.wrapped_proof_matches_slot(proof, slot_ty, allow_none).then_some(proof));
+        }
+        if let Some((ctor, args)) = super::returned_struct_free::wrapper_ctor(expr) {
+            match (ctor, args) {
+                ("Some", [payload]) => {
+                    let ty_ok = expr.ty == TypeId::ANY
+                        || self
+                            .wrapped_value_struct(expr.ty)
+                            .is_some_and(|s| s.is_option && s.payload == payload.ty)
+                        || self.is_unparameterized_builtin_wrapper(expr.ty, "Option");
+                    if !ty_ok || !self.confirm_direct_wrapper_payload(reg, payload, true, plain_call)? {
+                        return Ok(None);
+                    }
+                    let proof = WrappedConfirmProof::PolymorphicOption(payload.ty);
+                    return Ok(self.wrapped_proof_matches_slot(proof, slot_ty, allow_none).then_some(proof));
+                }
+                ("Ok", [payload]) => {
+                    let ty_ok = expr.ty == TypeId::ANY
+                        || self
+                            .wrapped_value_struct(expr.ty)
+                            .is_some_and(|s| !s.is_option && s.payload == payload.ty)
+                        || self.is_unparameterized_builtin_wrapper(expr.ty, "Result");
+                    if !ty_ok || !self.confirm_direct_wrapper_payload(reg, payload, false, plain_call)? {
+                        return Ok(None);
+                    }
+                    let proof = WrappedConfirmProof::PolymorphicResult {
+                        payload: payload.ty,
+                        requires_err_gated: false,
+                    };
+                    return Ok(self.wrapped_proof_matches_slot(proof, slot_ty, allow_none).then_some(proof));
+                }
+                ("Err", [err_arg]) => {
+                    let scalar_err = super::returned_struct_free::scalar_payload(err_arg.ty);
+                    let ty_ok = expr.ty == TypeId::ANY
+                        || self
+                            .wrapped_value_struct(expr.ty)
+                            .is_some_and(|s| !s.is_option && (s.err_gated || scalar_err))
+                        || self.is_unparameterized_builtin_wrapper(expr.ty, "Result");
+                    if !ty_ok {
+                        return Ok(None);
+                    }
+                    if let Some(shape) = self.wrapped_value_struct(slot_ty) {
+                        if shape.is_option || (!shape.err_gated && !scalar_err) {
+                            return Ok(None);
+                        }
+                    }
+                    let confirmed = self.with_func(|func, current_block| {
+                        func.block_mut(current_block).is_some_and(|block| {
+                            matches!(block.instructions.last(), Some(MirInst::ResultErr { dest, .. }) if *dest == reg)
+                        })
+                    })?;
+                    if !confirmed {
+                        return Ok(None);
+                    }
+                    let proof = WrappedConfirmProof::PolymorphicResultErr { scalar_err };
+                    return Ok(self.wrapped_proof_matches_slot(proof, slot_ty, allow_none).then_some(proof));
+                }
+                _ => return Ok(None),
+            }
+        }
+        match &expr.kind {
+            HirExprKind::If { .. } => Ok(self
+                .last_fresh_wrapped_if
+                .filter(|(r, proof)| *r == reg && self.wrapped_proof_matches_slot(*proof, slot_ty, allow_none))
+                .map(|(_, proof)| proof)),
+            HirExprKind::Block(_) | HirExprKind::UnsafeBlock { .. } => Ok(self
+                .last_fresh_wrapped_block
+                .filter(|(r, proof)| *r == reg && self.wrapped_proof_matches_slot(*proof, slot_ty, allow_none))
+                .map(|(_, proof)| proof)),
+            HirExprKind::LetIn { .. } => Ok(self
+                .last_fresh_wrapped_match
+                .filter(|(r, proof)| *r == reg && self.wrapped_proof_matches_slot(*proof, slot_ty, allow_none))
+                .map(|(_, proof)| proof)),
+            _ => Ok(None),
+        }
+    }
+
+    fn scalar_option_slot_matches(&self, slot_ty: TypeId, expr_ty: TypeId, allow_none: bool) -> bool {
+        if slot_ty == TypeId::NIL {
+            allow_none && expr_ty == TypeId::NIL
+        } else {
+            self.same_scalar_option_slot_type(slot_ty, expr_ty)
+        }
+    }
+
+    /// Confirm at lowering time that `expr` produced a fresh scalar `Option`
+    /// (`Some(...)`, or an `If`/`Block`/`LetIn` (`match`) choosing between
+    /// `Some(...)` and `None`) compatible with `slot_ty`.
+    pub(super) fn confirm_scalar_option_expr_for_slot(
+        &mut self,
+        expr: &HirExpr,
+        reg: VReg,
+        slot_ty: TypeId,
+        allow_none: bool,
+    ) -> MirLowerResult<bool> {
+        if !self.scalar_option_slot_matches(slot_ty, expr.ty, allow_none) {
+            return Ok(false);
+        }
+        if super::returned_struct_free::is_direct_scalar_some(expr) {
+            return self.is_fresh_option_reg(reg);
+        }
+        if allow_none && self.is_confirmed_none_option_expr(expr, reg)? {
+            return Ok(true);
+        }
+        if allow_none && self.is_confirmed_panic_bottom_expr(expr, reg)? {
+            return Ok(true);
+        }
+        match &expr.kind {
+            HirExprKind::If { .. } => Ok(self
+                .last_fresh_scalar_option_if
+                .as_ref()
+                .is_some_and(|(r, t)| *r == reg && self.scalar_option_slot_matches(slot_ty, *t, allow_none))),
+            HirExprKind::Block(_) | HirExprKind::UnsafeBlock { .. } => Ok(self
+                .last_fresh_scalar_option_block
+                .as_ref()
+                .is_some_and(|(r, t)| *r == reg && self.scalar_option_slot_matches(slot_ty, *t, allow_none))),
+            HirExprKind::LetIn { .. } => Ok(self
+                .last_fresh_scalar_option_match
+                .as_ref()
+                .is_some_and(|(r, t)| *r == reg && self.scalar_option_slot_matches(slot_ty, *t, allow_none))),
+            _ => Ok(false),
+        }
+    }
+
+    /// `value` is defined in the current block by `rt_array_copy`
+    /// (`copy_stored_array`): a buffer no other binding holds.
+    fn is_array_copy_reg(&mut self, value: VReg) -> MirLowerResult<bool> {
+        self.with_func(|func, current_block| {
+            func.block_mut(current_block).is_some_and(|block| {
+                block.instructions.iter().any(|inst| {
+                    matches!(inst, MirInst::Call { dest: Some(dest), target, .. }
+                        if *dest == value && target.name() == "rt_array_copy")
+                })
+            })
+        })
+    }
+
     /// Todo 1149: `rt_object_unscoped(value)`, asked right after `value` (a
     /// fresh object the compiler will release) was made.
     pub(super) fn emit_object_unscoped_answer(&mut self, value: VReg) -> MirLowerResult<VReg> {
@@ -4765,10 +5086,16 @@ impl<'a> MirLowerer<'a> {
         if self.struct_return_releases.wrapped_locals.contains(&local_index) {
             let inner = self
                 .struct_return_releases
-                .inner_locals
+                .wrapped_inner_locals
                 .get(&local_index)
-                .and_then(|n| self.fresh_inner_fields.get(n))
                 .cloned()
+                .or_else(|| {
+                    self.struct_return_releases
+                        .inner_locals
+                        .get(&local_index)
+                        .and_then(|n| self.fresh_inner_fields.get(n))
+                        .cloned()
+                })
                 .unwrap_or_default();
             let wrapper_ty = self.with_func(|func, _| {
                 let nparams = func.params.len();

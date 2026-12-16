@@ -135,6 +135,43 @@ selftest_repo() {
     ( cd "$_st_dir" && git add -A && git commit -qm fixture ) >/dev/null 2>&1
 }
 
+selftest_test_providers() {
+    _tp_root=$1
+    selftest_repo "$_tp_root" || return 1
+    mkdir -p "$_tp_root/test/helpers" "$_tp_root/test/fixtures/group" || return 1
+    printf 'fn helper_only():\n    self.ignored_test_call()\n' > "$_tp_root/test/helpers/tools.spl"
+    printf 'pub fn fixture_only():\n    pass\n' > "$_tp_root/test/fixtures/group/data.spl"
+    ( cd "$_tp_root" && git add test ) || return 1
+    printf 'fn untracked():\n    pass\n' > "$_tp_root/test/helpers/local.spl"
+    cat > "$_tp_root/src/lib/gamma.spl" <<'SPL'
+use test.helpers.tools.{helper_only}
+use test.fixtures.group.data.{
+    fixture_only,
+    helper_only,
+    alpha
+}
+use test.helpers.alpha.*
+use test.helpers.local.*
+use lib.alpha.{fixture_only}
+use lib.tools.*
+fn consumer():
+    self.helper_only()
+SPL
+    _tp_out=$(cd "$_tp_root" && DANGLING_REF_SELFTEST_CHILD=1 sh "$self_path" 2>&1)
+    case "$?:$_tp_out" in
+        1:*"FAIL -- 7 dangling reference(s) in 3 file(s)"*) : ;;
+        *) echo "selftest: FIXTURE 14 (test providers) failed: $_tp_out" >&2; return 1 ;;
+    esac
+    for _tp_missing in '2: SYMBOL: imported name `helper_only`' '2: SYMBOL: imported name `alpha`' \
+        'MODULE: `use test.helpers.alpha`' 'MODULE: `use test.helpers.local`' \
+        '9: SYMBOL: imported name `fixture_only`' 'MODULE: `use lib.tools`' 'METHOD: self.helper_only('; do
+        case "$_tp_out" in
+            *"$_tp_missing"*) : ;;
+            *) echo "selftest: FIXTURE 14 missed $_tp_missing: $_tp_out" >&2; return 1 ;;
+        esac
+    done
+}
+
 selftest_unit_declarations() {
     _units=$1
     selftest_repo "$_units" || return 1
@@ -226,22 +263,28 @@ fn ghost_doc_method():
 struct PhantomDocType:
     value: i64
 """
+pub enum Option<T>:
+    Some(T)
+    None # bare variant
+    # CommentVariant
+    fn example():
+        MethodLocal
 fn actual_method():
     pass
 export use lib.beta.{beta as RealAlias} # beta as GhostCommentAlias
 SPL
     cat > "$_def_root/src/lib/gamma.spl" <<'SPL'
-use lib.alpha.{RealAlias, PhantomDocType, GhostCommentAlias}
+use lib.alpha.{RealAlias, PhantomDocType, GhostCommentAlias, Some, None, MissingVariant, CommentVariant, MethodLocal}
 fn consumer():
     self.actual_method()
     self.ghost_doc_method()
 SPL
     _def_out=$(cd "$_def_root" && DANGLING_REF_SELFTEST_CHILD=1 sh "$self_path" 2>&1)
     case "$?:$_def_out" in
-        1:*"FAIL -- 3 dangling reference(s) in 3 file(s)"*) : ;;
+        1:*"FAIL -- 6 dangling reference(s) in 3 file(s)"*) : ;;
         *) echo "selftest: FIXTURE 10 (definition lexing) failed: $_def_out" >&2; return 1 ;;
     esac
-    for _def_missing in 'METHOD: self.ghost_doc_method(' 'SYMBOL: imported name `PhantomDocType`' 'SYMBOL: imported name `GhostCommentAlias`'; do
+    for _def_missing in 'METHOD: self.ghost_doc_method(' 'SYMBOL: imported name `PhantomDocType`' 'SYMBOL: imported name `GhostCommentAlias`' 'SYMBOL: imported name `MissingVariant`' 'SYMBOL: imported name `CommentVariant`' 'SYMBOL: imported name `MethodLocal`'; do
         case "$_def_out" in
             *"$_def_missing"*) : ;;
             *) echo "selftest: FIXTURE 10 missed $_def_missing" >&2; return 1 ;;
@@ -436,6 +479,7 @@ SELFTEST_AWK
 
     selftest_triple_interpolation "$_st_root/triple" || _st_fail=$((_st_fail + 1))
     selftest_unit_declarations "$_st_root/units" || _st_fail=$((_st_fail + 1))
+    selftest_test_providers "$_st_root/providers" || _st_fail=$((_st_fail + 1))
     selftest_callback_fields "$_st_root/callbacks" || _st_fail=$((_st_fail + 1))
     selftest_visibility "$_st_root/visibility" || _st_fail=$((_st_fail + 1))
     selftest_definition_lexing "$_st_root/definitions" || _st_fail=$((_st_fail + 1))
@@ -474,7 +518,7 @@ done
 if [ "${DANGLING_REF_SELFTEST_CHILD:-0}" != 1 ]; then
     run_selftest || exit 2
 fi
-[ "$selftest_only" -eq 1 ] && { echo "check-dangling-references: selftest 13/13 fixtures correct"; exit 0; }
+[ "$selftest_only" -eq 1 ] && { echo "check-dangling-references: selftest 14/14 fixtures correct"; exit 0; }
 
 repo_root=$(git rev-parse --show-toplevel 2>/dev/null) || {
     echo "check-dangling-references: ERROR -- nothing was checked: not inside a git repository"
@@ -670,11 +714,16 @@ function norm(s) { sub(/^[0-9]+\./, "", s); return s }
 # so pass 2 can tell whether a key's only provider is the importing file
 # itself -- see the final-segment-fallback exclusion in known_module().
 function emit_mod(k,   kk) {
+    if (provider != "") return
     kk = k SUBSEP FILENAME
     if (!(kk in seen_m)) { seen_m[kk] = 1; print "M " k "\t" FILENAME }
 }
-function emit_def(n) { if (!(n in seen_d)) { seen_d[n] = 1; print "D " n } }
+function emit_def(n) {
+    if (provider != "") { print "T " provider "\t" n; return }
+    if (!(n in seen_d)) { seen_d[n] = 1; print "D " n }
+}
 function emit_fn(n,   i, a, cnt, s) {
+    if (provider != "") return
     if (!(n in seen_f)) { seen_f[n] = 1; print "F " n }
     # Methods are frequently declared type-prefixed at module scope --
     # `me copypropagation_propagate_operand(self: CopyPropagation, ...)` is
@@ -719,6 +768,12 @@ FNR == 1 {
     type_indent = -1
     p = FILENAME
     sub(/\.spl$/, "", p)
+    provider = ""
+    if (p ~ /^test\/(helpers|fixtures)\//) {
+        provider = p
+        gsub(/\//, ".", provider)
+        print "P " provider
+    }
     n = split(p, seg, "/")
     for (i = 1; i <= n; i++) seg[i] = norm(seg[i])
     base = seg[n]
@@ -796,6 +851,8 @@ FNR == 1 {
         cnt = split(s, w, /[ \t]+/)
         emit_def(w[cnt])
         in_type_block = 1
+        in_enum = (w[cnt - 1] == "enum")
+        variant_indent = -1
         type_indent = cur_ind
         next
     }
@@ -804,6 +861,17 @@ FNR == 1 {
         cnt = split(s, w, /[ \t]+/)
         emit_def(w[cnt])
         next
+    }
+    # Payload-free enum variants have no colon or parentheses. Only index
+    # direct children, never bare expressions inside a nested block.
+    if (in_type_block && in_enum && line ~ /[^ \t]/) {
+        if (variant_indent < 0) variant_indent = cur_ind
+        if (cur_ind == variant_indent && line ~ /^[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]*$/) {
+            variant = substr(line, cur_ind + 1)
+            sub(/[ \t]+$/, "", variant)
+            emit_def(variant)
+            next
+        }
     }
     # A public callback field is invoked as self.name(...). Strip only
     # the visibility token on function-typed fields, preserving indentation
@@ -824,7 +892,18 @@ INDEX_AWK
 
 # Status is read on the line AFTER the command, never through a pipe: a
 # pipeline's $? is `sort`'s, which is 0 even when every awk in the batch died.
-xargs -a "$tmp/all.txt" -d '\n' awk -f "$tmp/index.awk" -f "$tmp/lexical.awk" > "$tmp/index.raw"
+# Tracked test providers participate only in pass 1, by exact dotted path.
+# Exclude filenames with embedded dots so they cannot impersonate submodules.
+git ls-files -- 'test/helpers/*.spl' 'test/fixtures/*.spl' > "$tmp/providers.txt" || {
+    echo "check-dangling-references: ERROR -- nothing was checked: cannot list test providers"
+    exit 2
+}
+cp "$tmp/all.txt" "$tmp/index_inputs.txt" || exit 2
+while IFS= read -r f; do
+    case "${f%.spl}" in *[!a-zA-Z0-9_/]*) continue ;; esac
+    if [ -f "$f" ]; then printf '%s\n' "$f" || exit 2; fi
+done < "$tmp/providers.txt" >> "$tmp/index_inputs.txt"
+xargs -a "$tmp/index_inputs.txt" -d '\n' awk -f "$tmp/index.awk" -f "$tmp/lexical.awk" > "$tmp/index.raw"
 index_rc=$?
 if [ "$index_rc" -ne 0 ]; then
     echo "check-dangling-references: ERROR -- nothing was checked: index pass exited $index_rc (awk could not read part of the tree); the definition index would be incomplete and every finding unsound"
@@ -856,6 +935,8 @@ BEGIN {
             if ((mkey in mod_file) && mod_file[mkey] != mfile) mod_multi[mkey] = 1
             else mod_file[mkey] = mfile
         }
+        else if (k == "P") providers[v] = 1
+        else if (k == "T") provider_defs[v] = 1
         else if (k == "D") defs[v] = 1
         else if (k == "F") fns[v] = 1
     }
@@ -884,7 +965,9 @@ function method_known(nm,   i, a, cnt, pre, suf, j) {
     }
     return 0
 }
+function test_path(m) { return m ~ /^test\.(helpers|fixtures)\./ }
 function known_module(m, importer,   n, a, k) {
+    if (test_path(m)) return m in providers
     n = split(m, a, ".")
     if (n == 0) return 1
     if (a[n] in mods) {                              # final segment alone
@@ -907,6 +990,11 @@ function check_items(blob, f, ln,   n, a, i, t) {
         if (t == "" || t == "*" || t == "self") continue
         if (t ~ /[ \t]/) continue          # aliased (`A as B`) -- skipped by design
         if (t !~ /^[A-Za-z_][A-Za-z0-9_]*$/) continue
+        if (test_path(mod)) {
+            if (!((mod "\t" t) in provider_defs))
+                report(f, ln, "SYMBOL: imported name `" t "` is not declared in " mod)
+            continue
+        }
         # `Type__method` is the exported spelling of a static/associated
         # function (Atom__new for `static fn new` in class Atom). Accept when
         # both halves are declared.

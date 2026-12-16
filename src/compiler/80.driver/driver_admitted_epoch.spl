@@ -20,6 +20,8 @@ var _g_admitted_epoch_digests: Dict<text, text> = {}
 var _g_admitted_epoch_lengths: Dict<text, i64> = {}
 var _g_admitted_epoch_task: bool = false
 var _g_admitted_epoch_entry: text = ""
+var _g_admitted_epoch_frozen: bool = false
+var _g_admitted_epoch_source: text = ""
 var _g_admitted_epoch_failure: text = ""
 var _g_admitted_epoch_rows: i64 = 0
 var _g_admitted_epoch_reads: i64 = 0
@@ -146,12 +148,28 @@ pub fn driver_admitted_epoch_begin_v1(admitted: NativeFullInventorySourcesV1) ->
     Ok(_g_admitted_epoch_owner)
 
 pub fn driver_admitted_epoch_task_begin_v1(owner: i64, identity: text) -> Result<text, text>:
+    admitted_epoch_start_task_v1(owner, identity, false, "")
+
+# @allow(primitive_api) reason: preserve the existing epoch owner handle and source identity ABI for diagnostic tasks.
+pub fn driver_admitted_epoch_frozen_task_begin_v1(owner: i64, identity: text, source: text) -> Result<text, text>:
+    """Bind one admitted entry to captured bytes for this task only."""
+    admitted_epoch_start_task_v1(owner, identity, true, source)
+
+# @allow(primitive_api) reason: compare the exact loader path spelling before filesystem resolution, returning only a predicate.
+pub fn driver_admitted_epoch_frozen_entry_v1(path: text) -> bool:
+    _g_admitted_epoch_task and _g_admitted_epoch_frozen and path == _g_admitted_epoch_entry
+
+fn admitted_epoch_start_task_v1(owner: i64, identity: text, frozen: bool, source: text) -> Result<text, text>:
     val reason = driver_admitted_epoch_check_v1(owner)
     if reason != "": return Err(reason)
     if _g_admitted_epoch_task: return Err("admitted-epoch-task-overlap")
     val key = driver_admitted_epoch_normalize_v1(identity, host_is_windows_host())
     if not scv_worktree_path_safe(identity) or not _g_admitted_epoch_digests.contains_key(key):
         return Err(admitted_epoch_reject_v1("admitted-epoch-entry-not-admitted"))
+    if frozen and (source.byte_len() != _g_admitted_epoch_lengths[key] or sha256_text(source) != _g_admitted_epoch_digests[key]):
+        return Err(admitted_epoch_reject_v1("admitted-epoch-source-content-mismatch"))
+    _g_admitted_epoch_frozen = frozen
+    _g_admitted_epoch_source = source
     _g_admitted_epoch_entry = _g_admitted_epoch_root + "/" + identity
     _g_admitted_epoch_task = true
     Ok(_g_admitted_epoch_entry)
@@ -162,6 +180,8 @@ pub fn driver_admitted_epoch_task_finish_v1(owner: i64) -> Result<(), text>:
     val reason = driver_admitted_epoch_check_v1(owner)
     _g_admitted_epoch_task = false
     _g_admitted_epoch_entry = ""
+    _g_admitted_epoch_frozen = false
+    _g_admitted_epoch_source = ""
     if reason != "": return Err(reason)
     Ok(())
 
@@ -191,6 +211,10 @@ pub fn driver_admitted_epoch_read_v1(path: text, canonical_path: text) -> Result
     val key = canonical.substring(_g_admitted_epoch_root.byte_len() + 1)
     if not scv_worktree_path_safe(key) or not _g_admitted_epoch_digests.contains_key(key):
         return Err(admitted_epoch_reject_v1("admitted-epoch-source-not-admitted"))
+    if driver_admitted_epoch_frozen_entry_v1(path):
+        if canonical != driver_admitted_epoch_normalize_v1(path, host_is_windows_host()):
+            return Err(admitted_epoch_reject_v1("admitted-epoch-entry-path-mismatch"))
+        return Ok(_g_admitted_epoch_source)
     val loaded = file_read_regular_no_follow_bounded(path, 64 * 1024 * 1024)
     _g_admitted_epoch_reads = _g_admitted_epoch_reads + 1
     if val Err(_) = loaded:

@@ -460,7 +460,7 @@ int64_t rt_privspawn_free_v1(int64_t spawn) {
 
 #define RT_PRIVDROP_UNSUPPORTED (-(((int64_t)RT_PRIVDROP_STEP_UNSUPPORTED) << 16))
 int64_t rt_privcred_new_v1(int64_t uid, int64_t gid) { (void)uid; (void)gid; return RT_PRIVDROP_UNSUPPORTED; }
-int64_t rt_privcred_from_user_v1(const uint8_t* n, uint64_t l) { (void)n; (void)l; return RT_PRIVDROP_UNSUPPORTED; }
+int64_t rt_privcred_from_user_v1(const uint8_t* n, uint64_t len) { (void)n; (void)len; return RT_PRIVDROP_UNSUPPORTED; }
 int64_t rt_privcred_add_group_v1(int64_t c, int64_t g) { (void)c; (void)g; return RT_PRIVDROP_UNSUPPORTED; }
 int64_t rt_privcred_uid_v1(int64_t c) { (void)c; return RT_PRIVDROP_UNSUPPORTED; }
 int64_t rt_privcred_gid_v1(int64_t c) { (void)c; return RT_PRIVDROP_UNSUPPORTED; }
@@ -468,11 +468,11 @@ int64_t rt_privcred_group_count_v1(int64_t c) { (void)c; return RT_PRIVDROP_UNSU
 int64_t rt_privcred_group_at_v1(int64_t c, int64_t i) { (void)c; (void)i; return RT_PRIVDROP_UNSUPPORTED; }
 int64_t rt_privcred_drop_self_v1(int64_t c) { (void)c; return RT_PRIVDROP_UNSUPPORTED; }
 int64_t rt_privcred_free_v1(int64_t c) { (void)c; return RT_PRIVDROP_UNSUPPORTED; }
-int64_t rt_privspawn_new_v1(const uint8_t* p, uint64_t l) { (void)p; (void)l; return RT_PRIVDROP_UNSUPPORTED; }
-int64_t rt_privspawn_arg_v1(int64_t s, const uint8_t* p, uint64_t l) { (void)s; (void)p; (void)l; return RT_PRIVDROP_UNSUPPORTED; }
-int64_t rt_privspawn_env_v1(int64_t s, const uint8_t* p, uint64_t l) { (void)s; (void)p; (void)l; return RT_PRIVDROP_UNSUPPORTED; }
+int64_t rt_privspawn_new_v1(const uint8_t* p, uint64_t len) { (void)p; (void)len; return RT_PRIVDROP_UNSUPPORTED; }
+int64_t rt_privspawn_arg_v1(int64_t s, const uint8_t* p, uint64_t len) { (void)s; (void)p; (void)len; return RT_PRIVDROP_UNSUPPORTED; }
+int64_t rt_privspawn_env_v1(int64_t s, const uint8_t* p, uint64_t len) { (void)s; (void)p; (void)len; return RT_PRIVDROP_UNSUPPORTED; }
 int64_t rt_privspawn_cred_v1(int64_t s, int64_t c) { (void)s; (void)c; return RT_PRIVDROP_UNSUPPORTED; }
-int64_t rt_privspawn_join_procs_v1(int64_t s, int64_t d, const uint8_t* p, uint64_t l) { (void)s; (void)d; (void)p; (void)l; return RT_PRIVDROP_UNSUPPORTED; }
+int64_t rt_privspawn_join_procs_v1(int64_t s, int64_t d, const uint8_t* p, uint64_t len) { (void)s; (void)d; (void)p; (void)len; return RT_PRIVDROP_UNSUPPORTED; }
 int64_t rt_privspawn_new_session_v1(int64_t s) { (void)s; return RT_PRIVDROP_UNSUPPORTED; }
 int64_t rt_privspawn_run_v1(int64_t s) { (void)s; return RT_PRIVDROP_UNSUPPORTED; }
 int64_t rt_privspawn_free_v1(int64_t s) { (void)s; return RT_PRIVDROP_UNSUPPORTED; }

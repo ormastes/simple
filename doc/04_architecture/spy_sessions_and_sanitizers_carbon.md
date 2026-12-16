@@ -119,5 +119,14 @@ flowchart LR
     NAT -->|"2-stage [start,end) PC Map + MachVerify"| PC["Spy Evidence Join & Replay"]
 ```
 
+---
+
+## 7. Production Checked Interpreter & End-to-End Wiring (Added 2026-12-15)
+
+To avoid cyclic imports across `app-test`, `app-compile`, `c-interp`, `c-backend`, and `std-diagnostics` (`scripts/check/lib_unit_graph/compiler_app_unit_deps.txt`), the production interpreter pipeline routes cleanly through two layers:
+1. **`app-compile` (`src/app/compile/spy_mir_interp_runner_v1.spl`):** Parses `.spl` source, validates `@sanitize` / `@no_sanitize` / `@sklee` attributes via `compiler.frontend.sanitize_attrs_v1`, lowers AST -> HIR -> MIR, applies `driver_xray_policy`, and executes `MirInterpreter.set_spy_plan_v1(...)` (`c-interp`) using only `std-rt-base` scalar/string contracts.
+2. **`c-backend` (`src/compiler/70.backend/backend/spy_hir_interp_hook_v1.spl`):** Attaches `SpyHirInterpSessionV1` to `EvalContext` (`env.spl`) and `InterpreterBackendImpl` (`interpreter*.spl`) for HIR-interpreter checking with zero fast-path overhead when `None`.
+3. **`app-test` (`src/app/spy/session_cli_v1.spl`):** Exposes `simple spy run` over both `mir_interpreter` and `hir_interpreter`, persists session state and evidence bundles (`*.spy.evd` / `*.spy.idx.sdn`), and links `sklee replay` runs to concrete interpreter executions.
+
 - **Plane 6 — Dynloadable SKLEE (`std-diagnostics`):** Decouples `sklee_profile_strict_v1` & `sklee_engine_v1` from core compiler/Spy startup behind `SpySkleeDynLoaderV1`. Symbolic analysis never allocates runtime observation epochs (`runtime_epoch_opt: nil`), persists checksummed `SKLW` witnesses atomically, and feeds concrete witnesses into Track 1/3 replay.
 - **Plane 7 — Host-Default Static vs Highly-Dynloadable Codegen (`std-rt-base`, `c-common`, `c-backend`):** Enforces a strict residency boundary where ONLY host-architecture default `native` binary emission is static-resident, while every other codegen provider/target routes through `DynamicBackendPluginLease` and V2 attestation, coupled with post-regalloc machine verification, two-stage ASLR-safe PC origin maps, masked CPU SIMD legalization, and staged-lease GPU kernel dispatch.

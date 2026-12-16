@@ -46,10 +46,15 @@ pub struct LavapipeReadbackResult:
     evidence: CanonicalEvidence
 
 fn transcript_value(output: text, key: text) -> text:
+    var value = ""
+    var found = false
     for line in output.split("\n"):
         if line.starts_with(key + "="):
-            return line.slice(key.len() + 1, line.len()).trim()
-    ""
+            if found:
+                return ""
+            value = line.slice(key.len() + 1, line.len()).trim()
+            found = true
+    value
 
 # Portable bounded execution: timeout and capture limits are enforced by the
 # runtime facade, not a host `timeout` utility. Only a successful Vulkan
@@ -68,21 +73,42 @@ pub fn lavapipe_readback_worker(command: text, args: [text]) -> LavapipeReadback
         return LavapipeReadbackResult(status: ProviderStatus.unavailable, reference_image_bytes: "", diagnostic: stderr, evidence: evidence)
     if code != 0:
         return LavapipeReadbackResult(status: ProviderStatus.crashed, reference_image_bytes: "", diagnostic: stderr, evidence: evidence)
-    val checksum = transcript_value(stdout, "rect_actual_checksum")
+    match lavapipe_readback_image_from_transcript(stdout):
+        case Err(reason):
+            LavapipeReadbackResult(status: ProviderStatus.crashed, reference_image_bytes: "",
+                diagnostic: reason, evidence: evidence)
+        case Ok(image):
+            LavapipeReadbackResult(status: ProviderStatus.executed, reference_image_bytes: image,
+                diagnostic: "", evidence: evidence)
+
+fn lavapipe_readback_image_from_transcript(stdout: text) -> Result<text, text>:
     if transcript_value(stdout, "overall") != "pass" or
        transcript_value(stdout, "backend_name") != "vulkan" or
-       transcript_value(stdout, "rect_readback_source") != "device_readback" or
-       checksum == "":
-        return LavapipeReadbackResult(
-            status: ProviderStatus.crashed, reference_image_bytes: "",
-            diagnostic: "worker produced no admissible device readback", evidence: evidence)
-    LavapipeReadbackResult(
-        status: ProviderStatus.executed, reference_image_bytes: "checksum:" + checksum,
-        diagnostic: "", evidence: evidence)
+       transcript_value(stdout, "rect_readback_source") != "device_readback":
+        return Err("worker produced no admissible device readback")
+    val width_text = transcript_value(stdout, "rect_readback_width")
+    val height_text = transcript_value(stdout, "rect_readback_height")
+    val width = width_text.to_i64()
+    val height = height_text.to_i64()
+    if width <= 0 or height <= 0 or width.to_text() != width_text or height.to_text() != height_text:
+        return Err("worker produced invalid readback dimensions")
+    # Each pixel needs at least one character. This bounds the multiplication
+    # by the actual capture size before splitting or allocating pixel words.
+    val pixels_text = transcript_value(stdout, "rect_actual_pixels_u32")
+    if height > pixels_text.len() / width:
+        return Err("worker produced an incomplete readback frame")
+    val pixels = pixels_text.split(",")
+    if pixels.len() != width * height:
+        return Err("worker readback pixel count differs from its dimensions")
+    for word in pixels:
+        val pixel = word.to_i64()
+        if pixel < 0 or pixel > 4294967295 or pixel.to_text() != word:
+            return Err("worker produced a noncanonical u32 readback pixel")
+    Ok("u32:{width}x{height}:{pixels_text}")
 
 # Production owner: pin lavapipe through `env`, then execute the caller's
-# admitted cached Engine2D readback worker artifact. Its checksum is computed
-# from captured device pixels; no expected value is passed into this function.
+# admitted cached Engine2D readback worker artifact. The worker publishes
+# exact captured device pixels; the candidate never supplies reference values.
 pub fn lavapipe_readback_reference(worker_binary: text) -> LavapipeReadbackResult:
     lavapipe_readback_worker("/usr/bin/env", [
         "VK_ICD_FILENAMES=" + lavapipe_icd_manifest_path(),

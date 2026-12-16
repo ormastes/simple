@@ -6,7 +6,8 @@
 # EXTERNAL DEPENDENCIES (Runtime SFFI)
 # ================================================================
 
-use std.io_runtime.{env_get}
+use std.io_runtime.{env_get, env_get_or}
+use std.sffi.system_env_core.{env_get_nilable}
 use std.io_runtime.{process_run}
 
 # ================================================================
@@ -16,7 +17,7 @@ use std.io_runtime.{process_run}
 pub fn _detect_platform_os() -> text:
     """Internal: Detect platform OS name."""
     val os_env = env_get("OS")
-    if os_env != nil and os_env.lower().contains("windows"):
+    if os_env.lower().contains("windows"):
         return "windows"
 
     # Unix: use uname -s
@@ -66,26 +67,27 @@ pub fn is_bsd() -> bool:
 # 2. RUNTIME MODE DETECTION
 # ================================================================
 
+pub struct SpecRuntimeSelectors:
+    mode: text
+    interpreter: text
+    jit: text
+
+pub fn spec_runtime_mode(selectors: SpecRuntimeSelectors) -> text:
+    """Resolve the same backend label for a captured launch and live SSpec."""
+    if selectors.mode != "":
+        return selectors.mode.lower()
+    if selectors.interpreter == "1":
+        return "interpreter"
+    if selectors.jit == "1":
+        return "jit"
+    "interpreter"
+
 pub fn get_runtime_mode() -> text:
     """Get runtime mode: 'interpreter', 'compiled', 'jit', 'aot'."""
-
-    # Check environment variable first
-    val mode_env = env_get("SIMPLE_RUNTIME_MODE")
-    if mode_env != nil:
-        return mode_env.lower()
-
-    # Heuristic: Check if running from interpreter
-    val interp_env = env_get("SIMPLE_INTERPRETER")
-    if interp_env == "1":
-        return "interpreter"
-
-    # Check if JIT enabled
-    val jit_env = env_get("SIMPLE_JIT")
-    if jit_env == "1":
-        return "jit"
-
-    # Default: assume interpreter (bootstrap binary is an interpreter)
-    "interpreter"
+    spec_runtime_mode(SpecRuntimeSelectors(
+        mode: env_get_or("SIMPLE_RUNTIME_MODE", ""),
+        interpreter: env_get_or("SIMPLE_INTERPRETER", ""),
+        jit: env_get_or("SIMPLE_JIT", "")))
 
 pub fn is_interpreter() -> bool:
     """Check if running in interpreter mode."""
@@ -108,7 +110,7 @@ pub fn get_build_profile() -> text:
     """Get build profile: 'debug', 'release', 'bootstrap', 'test'."""
 
     val profile_env = env_get("SIMPLE_BUILD_PROFILE")
-    if profile_env != nil:
+    if profile_env != "":
         return profile_env.lower()
 
     # Heuristic: Check for debug symbols or optimization flags
@@ -145,12 +147,12 @@ pub fn get_architecture() -> text:
 
     # Try environment variable first
     val arch_env = env_get("SIMPLE_ARCH")
-    if arch_env != nil:
+    if arch_env != "":
         return arch_env.lower()
 
     # Use uname -m
     val (stdout, stderr, code) = process_run("/bin/sh", ["-c", "uname -m"])
-    if code == 0:
+    if code == 0 and stdout.trim() != "":
         val arch = stdout.trim().lower()
         if arch == "x86_64" or arch == "amd64":
             return "x86_64"
@@ -325,16 +327,13 @@ pub fn has_library(lib_name: text) -> bool:
 # ================================================================
 
 pub fn has_env(key: text) -> bool:
-    """Check if environment variable is set."""
-    val value = env_get(key)
+    """Check if environment variable is set, including an explicitly empty value."""
+    val value = env_get_nilable(key)
     value != nil
 
 pub fn get_env(key: text) -> text:
     """Get environment variable value (empty string if not set)."""
-    val value = env_get(key)
-    if value == nil:
-        return ""
-    value
+    env_get(key)
 
 pub fn is_ci() -> bool:
     """Check if running in CI environment."""
@@ -413,12 +412,12 @@ pub fn can_reach(host: text) -> bool:
 pub fn get_compiler_version() -> text:
     """Get Simple compiler version."""
     val version_env = env_get("SIMPLE_VERSION")
-    if version_env != nil:
+    if version_env != "":
         return version_env
 
     # Fallback: try to run simple --version
     val (stdout, stderr, code) = process_run("/bin/sh", ["-c", "simple --version 2>&1"])
-    if code == 0:
+    if code == 0 and stdout.trim() != "":
         return stdout.trim()
 
     "unknown"
@@ -435,8 +434,8 @@ fn _compare_versions(a: text, b: text) -> i64:
     var i = 0
     val len = if a_parts.len() > b_parts.len(): a_parts.len() else: b_parts.len()
     while i < len:
-        val a_seg = if i < a_parts.len(): (a_parts[i].to_i64() ?? 0) else: 0
-        val b_seg = if i < b_parts.len(): (b_parts[i].to_i64() ?? 0) else: 0
+        val a_seg = if i < a_parts.len(): (a_parts[i].to_int() ?? 0) else: 0
+        val b_seg = if i < b_parts.len(): (b_parts[i].to_int() ?? 0) else: 0
         if a_seg < b_seg:
             return 0 - 1
         if a_seg > b_seg:

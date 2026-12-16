@@ -9,8 +9,16 @@
 # This transport is not provenance admission or proof of test/source closure.
 use app.io.cli_ops.{cli_current_exe_path}
 use app.io.env_ops.{cwd, env_get, env_vars}
-use app.test_runner_new.sdn_worker_args.{parse_private_sdn_worker_args}
+use app.test_runner_new.sdn_worker_args.{parse_private_sdn_worker_args, project_sdn_trace_worker_argv}
+use app.test_runner.nogc_sync_mut.test_runner_args.{parse_test_args}
+use app.test_runner_new.trace_worker_response.{expected_trace_response}
 use app.test_runner_new.sdn_worker_protocol.{TestRunnerSdnMessage, validate_test_runner_sdn_message}
+use app.test_runner_new.trace_worker_deadline.{TraceWorkerBudgetNs, verify_trace_worker_deadline}
+use app.test_runner_new.trace_execution_config.{TraceExecutionConfigCapture, TraceSpecSource, verify_trace_worker_binding, trace_worker_wall_budget_ns}
+use app.test_runner_new.trace_worker_input.{TraceWorkerInput, encode_trace_worker_input}
+use app.test_runner_new.trace_input_file.{write_trace_input, remove_trace_input}
+use app.test_runner_new.trace_worker_identity.{verify_trace_worker_digest}
+use std.common.traceability.run_plan.{TraceRunPlan, validate_trace_run_plan}
 use std.common.sdn.value.{SdnValue}
 use std.common.sdn.encode.{sdn_encode_canonical}
 use std.common.base_encoding.utilities.{validated_utf8_bytes_to_text_linear}
@@ -20,9 +28,8 @@ use std.common.process.observation_v4.{PROCESS_OBSERVATION_V4_MAX_WALL_BUDGET_NS
     ProcessObservationEnforcementKindV4, ProcessObservationDescendantPolicyV4,
     process_observation_monitor_group_gap_v4,
     freeze_process_observation_receipt_v4, freeze_process_observation_cleanup_receipt_v4}
-use std.nogc_sync_mut.io.process_observation_v4.{OwnedCwdPinV4,
-    ProcessObservationStartV4, process_observation_capabilities_v4}
-use std.nogc_sync_mut.sosix.memory_executable_v1.{SosixMemoryExecutableV1}
+use std.nogc_sync_mut.io.process_observation_v4.{OwnedCwdPinV4, OwnedExecutablePin,
+    ProcessObservationStartV4, ProcessObservationCapabilitiesV4, process_observation_capabilities_v4, process_observation_start_pinned_v4}
 use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_create_exclusive, file_remove,
     file_read_regular_no_follow_bounded}
 use std.nogc_sync_mut.io.dir_ops.{dir_remove}
@@ -32,9 +39,7 @@ val SDN_RESULT_LIMIT: i64 = 1048576
 val SDN_DIAGNOSTIC_LIMIT: i64 = 4194304
 val SDN_CALLER_WAIT_NS: i64 = 25000000
 
-pub struct TestSdnFrame:
-    document: text
-    exit_code: i32
+export use app.test_runner_new.sdn_failure_frame.{TestSdnFrame, test_sdn_failure_frame}
 
 # Admission is the shared monitor-policy ProcessGroup contract: the provider
 # must declare POV4_CAP_PROCESS_GROUP_RETIRE with every capability that policy
@@ -50,19 +55,7 @@ pub fn test_sdn_group_retirement_preflight(capability_bits: i64) -> Result<(), t
 fn _sdn_exit(code: i64) -> i32:
     if code > 0 and code <= 2147483647: code as i32 else: 1
 
-pub fn test_sdn_failure_frame(reason: text, worker_exit_code: i64) -> TestSdnFrame:
-    # Callers use fixed bounded diagnostics. This pure API also bounds arbitrary
-    # input before canonical encoding, without slicing a UTF-8 code point.
-    val message = if reason == "" or reason.len() > 4096: "SDN worker transport failed" else: reason
-    val code = if worker_exit_code < -1: -1 else: worker_exit_code
-    var fields: Dict<text, SdnValue> = {}
-    fields["schema"] = SdnValue.String("simple.test-runner.failure/v1")
-    fields["success"] = SdnValue.Bool(false)
-    fields["worker_exit_code"] = SdnValue.Int(code)
-    fields["error"] = SdnValue.String(message)
-    TestSdnFrame(document: sdn_encode_canonical(SdnValue.Dict(fields)), exit_code: _sdn_exit(code))
-
-pub fn verify_test_sdn_result_frame(source: text, worker_exit_code: i64) -> Result<TestSdnFrame, text>:
+pub fn verify_test_sdn_result_frame(source: text, worker_exit_code: i64, plan: TraceRunPlan? = None) -> Result<TestSdnFrame, text>:
     if worker_exit_code < 0:
         return Err("SDN worker has no valid process exit status")
     val message = validate_test_runner_sdn_message(source)?
@@ -79,6 +72,13 @@ pub fn verify_test_sdn_result_frame(source: text, worker_exit_code: i64) -> Resu
             fields["spec"] = output.spec
             fields["spl_doctest"] = output.spl_doctest
             fields["sdoctest"] = output.sdoctest
+            if val prepared = plan:
+                val expected_exit = if output.success: 0 else: 1
+                if worker_exit_code != expected_exit: return Err("trace verdict contradicts process exit")
+                val expected = expected_trace_response(prepared, output.spec)?
+                if expected != sdn_encode_canonical(SdnValue.Dict(fields)):
+                    return Err("trace report differs from the reconciled case events")
+                return Ok(TestSdnFrame(document: expected, exit_code: code))
         case TestRunnerSdnMessage.Failure(failure):
             if failure.worker_exit_code != worker_exit_code:
                 return Err("SDN failure envelope disagrees with its observed process exit")
@@ -157,7 +157,7 @@ fn _sdn_diagnostics(receipt: ProcessObservationReceiptV4) -> Result<(), text>:
     stderr_flush()
     Ok(())
 
-fn _sdn_collect(started: ProcessObservationStartV4) -> SdnChildCapture:
+fn _sdn_collect(started: ProcessObservationStartV4, trace_budget: TraceWorkerBudgetNs?) -> SdnChildCapture:
     var lease = started.lease
     var receipt = started.receipt
     if receipt.packet.status == ProcessObservationStatusV4.Rejected:
@@ -209,39 +209,73 @@ fn _sdn_collect(started: ProcessObservationStartV4) -> SdnChildCapture:
     if packet.stdout.state != ProcessObservationStreamStateV4.Eof or packet.stderr.state != ProcessObservationStreamStateV4.Eof or packet.stdout.seen_bytes != packet.stdout.retained_bytes or packet.stderr.seen_bytes != packet.stderr.retained_bytes or packet.stdout.retained_bytes != receipt.stdout.len() or packet.stderr.retained_bytes != receipt.stderr.len():
         failure = "SDN worker diagnostic capture is truncated or incomplete"
     if _sdn_diagnostics(receipt).is_err(): failure = "SDN worker diagnostics are oversized or invalid UTF-8"
+    if failure == "":
+        if val bound = trace_budget:
+            val timing = verify_trace_worker_deadline(packet, bound)
+            if timing.is_err(): failure = timing.unwrap_err()
     SdnChildCapture(exit_code: packet.exit_code, failure: failure, cleanup_safe: safe)
 
-fn _sdn_launch(binary: text, directory: text, arguments: [text], environment: [ProcessObservationEnvironmentV4], capabilities: i64) -> SdnChildCapture:
-    val executable_result = SosixMemoryExecutableV1.prepare(binary)
-    if executable_result.is_err():
-        return SdnChildCapture(exit_code: -1, failure: "SDN worker executable pin failed", cleanup_safe: true)
-    var executable = executable_result.unwrap()
+fn _sdn_launch(executable: OwnedExecutablePin, binary: text, directory: text, arguments: [text], environment: [ProcessObservationEnvironmentV4], capabilities: i64, trace_budget: TraceWorkerBudgetNs?) -> SdnChildCapture:
     val cwd_result = OwnedCwdPinV4.pin(directory)
     if cwd_result.is_err():
-        val _closed = executable.close()
         return SdnChildCapture(exit_code: -1, failure: "SDN worker cwd pin failed", cleanup_safe: true)
     var cwd_pin = cwd_result.unwrap()
     # The owner replaces all placeholder pin identities/digests with its sealed
     # owners before canonical request validation and spawning.
+    val wall_ns = if val bound = trace_budget: bound.value else: PROCESS_OBSERVATION_V4_MAX_WALL_BUDGET_NS
     val request = ProcessObservationRequestV4(argv: [binary] + arguments,
         environment: environment, canonical_cwd: directory, canonical_pinned_directory: directory,
         executable_pin: 0, executable_digest: [], cwd_pin_claim: 0, cwd_identity_digest: [],
-        capability_bits: capabilities, wall_budget_ns: PROCESS_OBSERVATION_V4_MAX_WALL_BUDGET_NS,
+        capability_bits: capabilities, wall_budget_ns: wall_ns,
         term_grace_ns: 1000000000, cleanup_budget_ns: 30000000000,
         stdout_limit_bytes: SDN_DIAGNOSTIC_LIMIT, stderr_limit_bytes: SDN_DIAGNOSTIC_LIMIT,
         memory_limit_bytes: 0, enforcement_kind: ProcessObservationEnforcementKindV4.None,
         descendant_policy: ProcessObservationDescendantPolicyV4.ProcessGroup, max_clock_resolution_ns: 1000000000)
-    val started = executable.start(cwd_pin, request)
+    val started = process_observation_start_pinned_v4(executable, cwd_pin, request)
     # A malformed start receipt may describe an already spawned child. Retain
     # the directory when ownership cannot be recovered; never guess no spawn.
-    var capture = if started.is_ok(): _sdn_collect(started.unwrap()) else:
+    var capture = if started.is_ok(): _sdn_collect(started.unwrap(), trace_budget) else:
         SdnChildCapture(exit_code: -1, failure: "SDN worker process start failed without a validated receipt", cleanup_safe: false)
     val closed_cwd = cwd_pin.close()
-    val closed_executable = executable.close()
-    if closed_cwd.is_err() or closed_executable.is_err(): capture.failure = "SDN worker pin close failed"
+    if closed_cwd.is_err(): capture.failure = "SDN worker pin close failed"
     capture
 
-fn _sdn_run(args: [text]) -> TestSdnFrame:
+fn _sdn_launch_file(binary: text, directory: text, arguments: [text], environment: [ProcessObservationEnvironmentV4], capabilities: i64) -> SdnChildCapture:
+    val executable_result = OwnedExecutablePin.pin(binary)
+    if executable_result.is_err():
+        return SdnChildCapture(exit_code: -1, failure: "SDN worker executable pin failed", cleanup_safe: true)
+    var executable = executable_result.unwrap()
+    var capture = _sdn_launch(executable, binary, directory, arguments, environment, capabilities, None)
+    val closed = executable.close()
+    if closed.is_err(): capture.failure = "SDN worker pin close failed"
+    capture
+
+struct SdnPreparedTraceDispatch:
+    binary: text
+    plan: TraceRunPlan
+    capture: TraceExecutionConfigCapture
+    worker: OwnedExecutablePin
+    frame: text
+
+pub fn test_sdn_provider_preflight() -> Result<ProcessObservationCapabilitiesV4, text>:
+    if env_get("SIMPLE_TEST_DEPTH") != "" and env_get("SIMPLE_TEST_DEPTH") != "0":
+        return Err("Recursive SDN test wrapper invocation refused")
+    val capabilities = process_observation_capabilities_v4()
+    if capabilities.is_err(): return Err("SDN worker requires the scoped-environment V4 process owner")
+    val provider = capabilities.unwrap()
+    if not provider.available or provider.runtime_error != 0 or provider.max_capture_bytes < SDN_DIAGNOSTIC_LIMIT or provider.max_caller_wait_ns < SDN_CALLER_WAIT_NS:
+        return Err("SDN worker scoped-environment process provider is unavailable or insufficient")
+    match test_sdn_group_retirement_preflight(provider.capability_bits):
+        case Err(reason): return Err(reason)
+        case Ok(_): pass
+    Ok(provider)
+
+fn _sdn_run(args: [text], prepared: SdnPreparedTraceDispatch? = None) -> TestSdnFrame:
+    var budget_ns: TraceWorkerBudgetNs? = None
+    if val pinned = prepared:
+        match trace_worker_wall_budget_ns(pinned.capture.configuration):
+            case Ok(limit): budget_ns = Some(limit)
+            case Err(problem): return test_sdn_failure_frame(problem, -1)
     if args.len() > 4096: return test_sdn_failure_frame("SDN test argument count exceeds its bound", -1)
     var remaining: i64 = 1048576
     for arg in args:
@@ -250,21 +284,16 @@ fn _sdn_run(args: [text]) -> TestSdnFrame:
         remaining -= arg.len()
     val parsed = parse_private_sdn_worker_args(args, false)
     if parsed.is_err(): return test_sdn_failure_frame("Invalid public SDN test arguments", -1)
-    if env_get("SIMPLE_TEST_DEPTH") != "" and env_get("SIMPLE_TEST_DEPTH") != "0":
-        return test_sdn_failure_frame("Recursive SDN test wrapper invocation refused", -1)
-    val capabilities = process_observation_capabilities_v4()
-    if capabilities.is_err(): return test_sdn_failure_frame("SDN worker requires the scoped-environment V4 process owner", -1)
-    val provider = capabilities.unwrap()
-    if not provider.available or provider.runtime_error != 0 or provider.max_capture_bytes < SDN_DIAGNOSTIC_LIMIT or provider.max_caller_wait_ns < SDN_CALLER_WAIT_NS:
-        return test_sdn_failure_frame("SDN worker scoped-environment process provider is unavailable or insufficient", -1)
-    match test_sdn_group_retirement_preflight(provider.capability_bits):
+    val capability_bits = match test_sdn_provider_preflight():
+        case Ok(provider): provider.capability_bits
         case Err(reason): return test_sdn_failure_frame(reason, -1)
-        case Ok(_): pass
     val snapshot = unsafe(capabilities: [ffi]): env_vars()
     if snapshot == nil: return test_sdn_failure_frame("SDN worker environment snapshot failed", -1)
     val environment = test_sdn_worker_environment(snapshot ?? [])
     if environment.is_err(): return test_sdn_failure_frame("SDN worker environment is invalid or oversized", -1)
-    val binary = cli_current_exe_path()
+    val binary = match prepared:
+        case Some(trace): trace.binary
+        case None: cli_current_exe_path()
     val directory = cwd()
     if binary == "" or directory == "": return test_sdn_failure_frame("SDN worker executable or cwd is unavailable", -1)
     var parent = env_get("TMPDIR")
@@ -273,6 +302,12 @@ fn _sdn_run(args: [text]) -> TestSdnFrame:
     for path in [binary, directory, parent]:
         if path.len() > 4096 or path.contains("\0") or path.contains("\r") or path.contains("\n"):
             return test_sdn_failure_frame("SDN worker path is invalid or oversized", -1)
+    if val trace = prepared:
+        val paths = trace.capture.configuration.shard_membership
+        # A directory could rediscover entries outside the prepared snapshot.
+        val requested = parse_test_args(parsed.unwrap().forwarded_args)
+        if paths.len() != 1 or requested.paths.len() != 1 or requested.path != paths[0]:
+            return test_sdn_failure_frame("SDN trace worker source argument differs from the prepared path", -1)
     val created = secure_temp_dir(parent, "simple-test-sdn")
     if created.is_err(): return test_sdn_failure_frame("SDN worker private temporary directory creation failed", -1)
     val owned_directory = created.unwrap()
@@ -280,25 +315,50 @@ fn _sdn_run(args: [text]) -> TestSdnFrame:
     if not file_create_exclusive(result_path, ""):
         val _removed = dir_remove(owned_directory, false)
         return test_sdn_failure_frame("SDN worker result reservation failed", -1)
-    val worker_args = test_sdn_worker_argv(binary, result_path, parsed.unwrap().forwarded_args)
+    var forwarded = parsed.unwrap().forwarded_args
+    if val trace = prepared:
+        val digest = write_trace_input(result_path, trace.frame)
+        if digest.is_err():
+            val _removed_result = file_remove(result_path)
+            val _removed_dir = dir_remove(owned_directory, false)
+            return test_sdn_failure_frame(digest.unwrap_err(), -1)
+        forwarded = ["--test-sdn-trace-sha256=" + digest.unwrap()] + forwarded
+    val worker_args = test_sdn_worker_argv(binary, result_path, forwarded)
     if worker_args.is_err():
+        if prepared.?:
+            val _removed_input = remove_trace_input(result_path)
         val _removed_file = file_remove(result_path)
         val _removed_directory = dir_remove(owned_directory, false)
         return test_sdn_failure_frame("SDN worker complete argv exceeds its framing bounds", -1)
-    val capture = _sdn_launch(binary, directory, worker_args.unwrap(), environment.unwrap(), provider.capability_bits)
+    if val trace = prepared:
+        val projected = project_sdn_trace_worker_argv([binary] + worker_args.unwrap(), result_path, true)
+        val binding = match projected:
+            case Err(problem): Err(problem)
+            case Ok(argv): verify_trace_worker_binding(trace.capture, trace.plan.configuration_id, environment.unwrap(), directory, argv)
+        if binding.is_err():
+            val _removed_input = remove_trace_input(result_path)
+            val _removed_file = file_remove(result_path)
+            val _removed_directory = dir_remove(owned_directory, false)
+            return test_sdn_failure_frame(binding.unwrap_err(), -1)
+    val capture = if val trace = prepared:
+        _sdn_launch(trace.worker, binary, directory, worker_args.unwrap(), environment.unwrap(), capability_bits, budget_ns)
+    else:
+        _sdn_launch_file(binary, directory, worker_args.unwrap(), environment.unwrap(), capability_bits)
     var frame = test_sdn_failure_frame(capture.failure, capture.exit_code)
     if capture.failure == "" and capture.cleanup_safe:
         val read = file_read_regular_no_follow_bounded(result_path, SDN_RESULT_LIMIT)
         if read.is_err():
             frame = test_sdn_failure_frame("SDN worker result is missing, nonregular, linked, or oversized", capture.exit_code)
         else:
-            val verified = verify_test_sdn_result_frame(read.unwrap(), capture.exit_code)
+            val plan = if val trace = prepared: Some(trace.plan) else: None
+            val verified = verify_test_sdn_result_frame(read.unwrap(), capture.exit_code, plan)
             frame = if verified.is_ok(): verified.unwrap() else:
                 test_sdn_failure_frame("SDN worker result is malformed or contradicts its process exit", capture.exit_code)
     if capture.cleanup_safe:
+        val removed_input = if prepared.?: remove_trace_input(result_path) else: true
         val removed_file = file_remove(result_path)
         val removed_directory = dir_remove(owned_directory, false)
-        if not removed_file or not removed_directory:
+        if not removed_input or not removed_file or not removed_directory:
             frame = test_sdn_failure_frame("SDN worker owned temporary cleanup failed", capture.exit_code)
     else:
         stderr_write("SDN worker directory retained because process retirement is unconfirmed: " + owned_directory + "\n")
@@ -308,3 +368,41 @@ pub fn run_test_sdn_wrapper(args: [text]) -> i32:
     val frame = _sdn_run(args)
     print frame.document
     frame.exit_code
+
+fn verify_sdn_trace_selection(plan: TraceRunPlan, paths: [text]) -> Result<(), text>:
+    validate_trace_run_plan(plan)?
+    if not plan.binary_id.starts_with("worker-sha256:"):
+        return Err("SDN trace dispatch requires a prepared worker digest")
+    var selected: Dict<text, bool> = {}
+    for path in paths:
+        if selected.has(path):
+            return Err("SDN trace dispatch repeats a selected path")
+        selected[path] = false
+    var represented = 0
+    for planned in plan.cases:
+        if planned.source_sha256 == "":
+            return Err("SDN trace dispatch requires a prepared source digest for " + planned.test_path)
+        if not selected.has(planned.test_path):
+            return Err("SDN trace dispatch selected paths differ from the prepared plan")
+        if not selected[planned.test_path]:
+            selected[planned.test_path] = true
+            represented += 1
+    if represented != paths.len():
+        return Err("SDN trace dispatch selected paths differ from the prepared plan")
+    Ok(())
+
+# Dispatch borrows the same retained executable the caller supplied during
+# preparation. The argv0 label is carried to V4 but never opened on this path.
+pub fn run_trace_test_sdn_worker(args: [text], binary: text, plan: TraceRunPlan,
+        capture: TraceExecutionConfigCapture, worker: OwnedExecutablePin, source: TraceSpecSource? = None) -> TestSdnFrame:
+    val selection = verify_sdn_trace_selection(plan, capture.configuration.shard_membership)
+    if selection.is_err(): return test_sdn_failure_frame(selection.unwrap_err(), -1)
+    val digest = worker.digest()
+    if digest.is_err(): return test_sdn_failure_frame(digest.unwrap_err(), -1)
+    val identity = verify_trace_worker_digest(plan.binary_id, digest.unwrap())
+    if identity.is_err(): return test_sdn_failure_frame(identity.unwrap_err(), -1)
+    if not source.?: return test_sdn_failure_frame("SDN trace worker requires retained source bytes", -1)
+    val encoded = encode_trace_worker_input(TraceWorkerInput(plan: plan, capture: capture, source: source.unwrap()))
+    if encoded.is_err(): return test_sdn_failure_frame(encoded.unwrap_err(), -1)
+    val prepared = SdnPreparedTraceDispatch(binary: binary, plan: plan, capture: capture, worker: worker, frame: encoded.unwrap())
+    _sdn_run(args, Some(prepared))

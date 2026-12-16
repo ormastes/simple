@@ -27,10 +27,11 @@ use os.kernel.net.driver_shim_state.{
     driver_add_pending, driver_add_completed, driver_destroy,
     g_drivers
 }
-use os.kernel.net.tcp_shim.{rt_io_tcp_accept, rt_io_tcp_read, rt_io_tcp_write_text}
+use os.kernel.net.tcp_shim.{rt_io_tcp_accept, tcp_read_text_chunk, rt_io_tcp_write_text}
 use os.services.netstack.netstack_init.{net_service_poll}
 
-extern fn rt_bytes_to_text(data: [u8]) -> text
+use os.kernel.errno.{EIO}
+use os.kernel.text_checked.{kernel_text_checked}
 extern fn rt_net_tx_test() -> i64
 extern fn rt_net_rx_ready() -> i64
 
@@ -277,6 +278,20 @@ fn rt_driver_flush(handle: i64) -> i64:
 # Poll and Completion Retrieval
 # ============================================================================
 
+fn driver_recv_completion(op_id: i64, data: [u8]) -> CompletedOp:
+    # The poll ABI exposes text. Never report bytes that it cannot return.
+    match kernel_text_checked(data):
+        case Err(code):
+            CompletedOp(op_id: op_id, result_val: 0 - code.to_i64(), flags: 0,
+                data_text: "", data_len: 0)
+        case Ok(decoded):
+            val count = data.len().to_i64()
+            if decoded.byte_len() != count:
+                return CompletedOp(op_id: op_id, result_val: 0 - EIO.to_i64(), flags: 0,
+                    data_text: "", data_len: 0)
+            CompletedOp(op_id: op_id, result_val: count, flags: 0,
+                data_text: decoded, data_len: count)
+
 @export(C)
 fn rt_driver_poll(handle: i64, max: i64, timeout_ms: i64) -> i64:
     """Poll for completions.
@@ -318,15 +333,17 @@ fn rt_driver_poll(handle: i64, max: i64, timeout_ms: i64) -> i64:
             else:
                 still_pending.push(op)
         elif op.op_type == OP_TYPE_RECV:
-            val data = rt_io_tcp_read(op.fd, op.buf_size)
-            if data.len() > 0:
-                val comp = CompletedOp(
-                    op_id: op.op_id, result_val: data.len().to_i64(), flags: 0,
-                    data_text: rt_bytes_to_text(data), data_len: data.len().to_i64()
-                )
-                g_drivers[ui].completed.push(comp)
-            else:
-                still_pending.push(op)
+            match tcp_read_text_chunk(op.fd, op.buf_size):
+                case Err(code):
+                    val comp = CompletedOp(op_id: op.op_id, result_val: 0 - code.to_i64(),
+                        flags: 0, data_text: "", data_len: 0)
+                    g_drivers[ui].completed.push(comp)
+                case Ok(data):
+                    if data.len() > 0:
+                        val comp = driver_recv_completion(op.op_id, data)
+                        g_drivers[ui].completed.push(comp)
+                    else:
+                        still_pending.push(op)
         elif op.op_type == OP_TYPE_TIMEOUT and op.timeout_target >= 0 and op.timeout_target <= g_drivers[ui].tick:
             # Timeout expired -- complete with result=0, flags=1 (timeout flag)
             val comp = CompletedOp(

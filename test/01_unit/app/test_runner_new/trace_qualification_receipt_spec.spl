@@ -1,0 +1,106 @@
+# @req REQ-TRC-012 REQ-TRC-013
+# @cover src/app/test_runner_new/trace_qualification_receipt.spl
+use std.common.traceability.sspec_preparation.{TraceWorkerExitCodeV1, build_trace_sspec_preparation, encode_trace_sspec_preparation, verify_trace_sspec_preparation}
+use std.spec.{describe, it, expect, fail}
+use app.test_runner_new.trace_worker_session.{TraceWorkerSessionIntent, PreparedTraceWorkerSession, plan_trace_worker_single_owner}
+use app.test_runner_new.trace_execution_config.{TraceSpecSource}
+use app.test_runner_new.trace_git_checkout.{TraceGitCheckout}
+use app.test_runner_new.trace_parent_commit.{TraceParentAdmission}
+use app.test_runner_new.trace_worker_output.{frozen_worker_result}
+use app.test_runner.nogc_sync_mut.test_db_compat.{RunnerTestDb}
+use std.common.traceability.case_events.{TraceCaseEvent, TraceCaseFacts, TestBinaryDigest, TestDefinitionDigest}
+use std.common.traceability.run_plan.{TraceCaseEventFile}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.common.crypto.sha256.{sha256_u8_hex}
+
+use app.test_runner_new.sdn_failure_frame.{test_sdn_failure_frame, TestSdnFrame}
+use app.test_runner.nogc_sync_mut.test_runner_output_core.{test_run_result_sdn}
+
+use app.test_runner_new.trace_qualification_receipt.{complete_trace_qualification, trace_qualification_receipt}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.parser.{parse}
+use std.io.{get_temp_dir}
+
+fn prepare_qualification_fixture(base: text) -> (TraceParentAdmission, PreparedTraceWorkerSession):
+    val content = "use std.spec.*\ndescribe \"math\":\n    it \"adds\":\n        expect(2 + 2).to_equal(5)\n"
+    val digest = sha256_u8_hex(content.to_bytes())
+    val path = "test/example_spec.spl"
+    val source = TraceSpecSource(path: path, content: content, source_sha256: "sha256:" + digest)
+    val head = "a".repeat(40)
+    val tree = "b".repeat(40)
+    val intent = TraceWorkerSessionIntent(subject_id: "subject", expectation_id: "expected",
+        lane_id: "lane", shard_id: "one", source: source, executable: "/bin/simple",
+        args: ["--mode=interpreter", "--timeout=90", "--no-cache", "--sequential", "--no-session-daemon",
+            "--no-session-share", "--no-limits", path], directory: "/work",
+        environment: [("SIMPLE_TRACE_GIT_HEAD", head), ("SIMPLE_TRACE_GIT_TREE", tree), ("SIMPLE_TRACE_CASE_EVENTS", "1")])
+    val planned = plan_trace_worker_single_owner(intent, "0123456789abcdef0123456789abcdef".to_bytes()).unwrap()
+    var owner = RunnerTestDb.load_at(base).unwrap()
+    val initial = owner.prepare_trace_sspec_request(planned.metadata).unwrap()
+    val receipt = build_trace_sspec_preparation(planned.metadata, initial).unwrap()
+    val response = encode_trace_sspec_preparation(receipt).unwrap()
+    val plan = verify_trace_sspec_preparation(planned.metadata, response, TraceWorkerExitCodeV1(value: 0)).unwrap()
+    val checkout = TraceGitCheckout(root: "/work", commit_id: head, tree_id: tree)
+    val launch = planned.inputs.launch.unwrap()
+    val admission = TraceParentAdmission(checkout: checkout, launch: launch, source: source)
+    val prepared = PreparedTraceWorkerSession(inventory_digest: planned.metadata.inventory_digest,
+        plan: plan, capture: planned.capture, source: source)
+    (admission, prepared)
+
+fn qualification_result_frame(prepared: PreparedTraceWorkerSession, terminal: text, exit_code: i32) -> TestSdnFrame:
+    val facts = Some(TraceCaseFacts(binary_digest: Some(TestBinaryDigest(value: prepared.plan.binary_id.substring(14))),
+        definition_digest: Some(TestDefinitionDigest(value: prepared.source.source_sha256.substring(7)))))
+    val stream = TraceCaseEventFile(test_path: prepared.source.path, events: [
+        TraceCaseEvent(case_name: "math > adds", phase: "started", outcome: "not_finished", facts: facts),
+        TraceCaseEvent(case_name: "math > adds", phase: "finished", outcome: terminal, facts: facts)])
+    val result = frozen_worker_result(prepared.plan, stream).unwrap()
+    TestSdnFrame(document: test_run_result_sdn(result).unwrap(), exit_code: exit_code)
+
+describe "trace qualification persisted run receipt":
+    it "identifies the exact saved passing and failing runs with identical intent":
+        val root = secure_temp_dir(get_temp_dir(), "qualification-receipt").unwrap()
+        val base = root + "/test_db"
+        val (pass_admission, pass_plan) = prepare_qualification_fixture(base)
+        val (fail_admission, fail_plan) = prepare_qualification_fixture(base)
+        val pass_frame = qualification_result_frame(pass_plan, "passed", 0)
+        val fail_frame = qualification_result_frame(fail_plan, "failed", 1)
+        val passing = complete_trace_qualification(pass_admission, pass_plan, pass_frame, 10, 20, base)
+        val failing = complete_trace_qualification(fail_admission, fail_plan, fail_frame, 20, 30, base)
+        val stored = RunnerTestDb.load_at(base)
+        dir_remove_all(root)
+        if passing.is_err():
+            fail(passing.unwrap_err())
+            return
+        if failing.is_err():
+            fail(failing.unwrap_err())
+            return
+        val (pass_saved, _) = passing.unwrap()
+        val (fail_saved, _) = failing.unwrap()
+        val (pass_document, pass_exit) = trace_qualification_receipt(pass_saved)
+        val (fail_document, fail_exit) = trace_qualification_receipt(fail_saved)
+        val pass_receipt = parse(pass_document).unwrap()
+        val fail_receipt = parse(fail_document).unwrap()
+        val db = stored.unwrap()
+        expect(pass_exit).to_equal(0)
+        expect(fail_exit).to_equal(1)
+        expect(pass_receipt.get("schema")).to_equal(Some(SdnValue.String("simple.trace.qualification-receipt/v1")))
+        expect(pass_receipt.get("exit_code")).to_equal(Some(SdnValue.Int(0)))
+        expect(fail_receipt.get("exit_code")).to_equal(Some(SdnValue.Int(1)))
+        expect(pass_receipt.get("run_id")).to_equal(Some(SdnValue.String(pass_plan.plan.run_id)))
+        expect(fail_receipt.get("run_id")).to_equal(Some(SdnValue.String(fail_plan.plan.run_id)))
+        expect(pass_saved.run_id != fail_saved.run_id).to_equal(true)
+        expect(pass_receipt.get("configuration_id")).to_equal(Some(SdnValue.String(pass_plan.plan.configuration_id)))
+        expect(fail_receipt.get("configuration_id")).to_equal(pass_receipt.get("configuration_id"))
+        expect(pass_receipt.get("source_head")).to_equal(Some(SdnValue.String(db.run_source_revision(pass_saved.run_id).unwrap().value)))
+        expect(fail_receipt.get("source_head")).to_equal(Some(SdnValue.String(db.run_source_revision(fail_saved.run_id).unwrap().value)))
+        expect(db.db.get_trace_case_events(pass_saved.run_id, pass_plan.source.path).unwrap()[1].outcome).to_equal("passed")
+        expect(db.db.get_trace_case_events(fail_saved.run_id, fail_plan.source.path).unwrap()[1].outcome).to_equal("failed")
+
+    it "returns an interruption diagnostic instead of a completion to encode":
+        val root = secure_temp_dir(get_temp_dir(), "qualification-interruption").unwrap()
+        val base = root + "/test_db"
+        val (admission, prepared) = prepare_qualification_fixture(base)
+        val result = complete_trace_qualification(admission, prepared, test_sdn_failure_frame("launch failed", -1), 10, 20, base)
+        dir_remove_all(root)
+        expect(result.unwrap_err()).to_contain(prepared.plan.run_id)
+        expect(result.unwrap_err()).to_contain("marked crashed")

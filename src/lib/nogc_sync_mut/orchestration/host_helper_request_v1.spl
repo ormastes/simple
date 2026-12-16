@@ -16,9 +16,9 @@ use std.common.sdn.strict_types_v1.SdnStrictLimitsV1
 use std.common.sdn.encode.sdn_encode_canonical
 use std.common.string_core.str_len
 use std.common.crypto.sha256.sha256_text
-use std.nogc_sync_mut.io.file_ops.{file_exists, file_create_exclusive, file_read_regular_no_follow_bounded, file_fsync, directory_fsync}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_remove, file_create_exclusive, file_read_regular_no_follow_bounded, file_fsync, directory_fsync}
 use std.nogc_sync_mut.io_runtime.dir_create
-use std.nogc_sync_mut.file_system.permissions.file_set_mode
+use std.nogc_sync_mut.sosix.secret_file_v1.secret_file_restrict_v1
 use std.nogc_sync_mut.task_runner.distributed_operation_journal_v2.{DistributedOperationJournalV2,
     distributed_operation_journal_read_v3, distributed_operation_journal_read_required_v3,
     distributed_operation_journal_publish_v3}
@@ -103,7 +103,13 @@ fn helper_request_publish_v1(root: text, directory_name: text, key: text, bytes:
     if not file_exists(directory) and not dir_create(directory, true): return Err("helper-request-directory-unavailable")
     val path = directory + "/" + key + ".sdn"
     val created = file_create_exclusive(path, bytes)
-    if created and not file_set_mode(path, 0o600): return Err("helper-request-mode-failed")
+    # SOSIX owner-only: chmod 0600 on POSIX, protected current-user DACL on
+    # Windows (where chmod is a successful no-op and left the file readable).
+    # On failure remove the file we just created, so a retry cannot find an
+    # unrestricted entry with matching bytes and return Ok.
+    if created and not secret_file_restrict_v1(path):
+        file_remove(path)
+        return Err("helper-request-mode-failed")
     # An existing partial/unknown/symlink entry is evidence, not replaceable
     # cache space. Exact regular no-follow readback also checks create failure.
     if file_read_regular_no_follow_bounded(path, 2097152)? != bytes: return Err("helper-request-retained-mismatch")

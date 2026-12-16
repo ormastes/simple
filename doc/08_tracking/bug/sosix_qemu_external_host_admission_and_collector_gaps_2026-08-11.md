@@ -6,7 +6,7 @@ bookkeeping from in-file evidence, not a re-run of the repro. Re-open with a
 fresh dated repro if the symptom returns.
 
 **Date:** 2026-08-11  
-**Status:** wait-verify
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/sosix_qemu_external_host_admission_and_collector_gaps_2026-08-11.sdn)
 **Acceptance criteria:** AC-3, AC-7, AC-8, AC-14
 
 ## Observed gaps

@@ -67,6 +67,7 @@ bootstrap_phase_c_tool_row_environment_keys() {
     PATH HOME USER LOGNAME SHELL TMPDIR TMP TEMP LANG LC_ALL LC_CTYPE TZ TERM CI \
     SYSTEMROOT WINDIR COMSPEC PATHEXT OS \
     CC CXX SIMPLE_CC INCLUDE LIB LIBPATH LIBRARY_PATH SIMPLE_WINDOWS_ABI SIMPLE_LINKER_FLAVOR \
+    SDKROOT MACOSX_DEPLOYMENT_TARGET DEVELOPER_DIR \
     SIMPLE_TOOLCHAINS_ROOT SIMPLE_HOST_CONFIG SIMPLE_BUILD_MEMORY_RESERVE_BYTES \
     SIMPLE_HOST_MEM_RESERVE_FREE_MIB SIMPLE_HOST_WORKER_MEM_MIB SIMPLE_HOST_MAX_THREADS \
     SIMPLE_BOOTSTRAP_WORKER_MEM_MIB SIMPLE_BUILD_MEMORY_ALLOW_COMMIT_WITNESS \
@@ -87,7 +88,8 @@ bootstrap_phase_c_tool_row_environment_keys() {
     SIMPLE_SHARD_MEM_CLAMP SIMPLE_PARSE_SHARD_WORKER_KB SIMPLE_HIR_SHARD_WORKER_KB SIMPLE_MIR_SHARD_WORKER_KB SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB \
     SIMPLE_PROCESS_TREE_RSS_SCOPE_GROUP SIMPLE_PROCESS_TREE_RSS_DECLARED_JOBS SIMPLE_PROCESS_TREE_RSS_RECEIPT \
     SIMPLE_PROCESS_TREE_RSS_CAP_KIB SIMPLE_PROCESS_TREE_RSS_INTERVAL_MS \
-    SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB SIMPLE_BOOTSTRAP_COMPILER_RSS_CEILING_KIB SIMPLE_BOOTSTRAP_RSS_CAP_MODE
+    SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB SIMPLE_BOOTSTRAP_COMPILER_RSS_CEILING_KIB SIMPLE_BOOTSTRAP_RSS_CAP_MODE \
+    SIMPLE_NATIVE_BUILD_ROW_BUDGET_SECONDS SIMPLE_NATIVE_BUILD_SERIAL_HIR_SECONDS_PER_MODULE
 }
 
 # Re-launch "$@" from `env -i` plus the keys above, each with its exact
@@ -161,7 +163,6 @@ bootstrap_phase_c_small_host_single_unit_active() {
   [ "${SIMPLE_FILE_WORKERS:-1}" = 1 ] || return 1
   [ "${SIMPLE_MIR_SHARDING:-1}" != 0 ] || return 1
   [ "${SIMPLE_HIR_CACHE:-1}" != 0 ] || return 1
-  [ "${SIMPLE_PARSE_SHARDING:-1}" != 0 ] || return 1
   [ "${SIMPLE_HIR_SHARDING:-1}" != 0 ] || return 1
   [ "${SIMPLE_BOOTSTRAP_WHOLE_PROGRAM:-0}" != 1 ] || return 1
   [ -z "${SIMPLE_FILE_WORKER_UNIT+x}" ] || return 1
@@ -169,6 +170,12 @@ bootstrap_phase_c_small_host_single_unit_active() {
 }
 
 bootstrap_phase_c_apply_frontend_policy() {
+  # Snapshot of SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB at policy entry. It is only
+  # ever assigned here, inside the row subshell; in production the row owner
+  # sets nothing before this runs, so the two-pass MIR route in
+  # bootstrap_phase_c_run_tool_build falls back to pcb_tb_previous (the
+  # budget the enclosing owner exported) and this value is empty/unset there.
+  pcb_inherited_tree_budget=${SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB:-}
   pcb_single_diagnostic=0
   pcb_small_host_single=0
   if [ "${BOOTSTRAP_PHASE_C_SINGLE_UNIT_DIAGNOSTIC:-0}" = 1 ]; then
@@ -225,6 +232,19 @@ bootstrap_phase_c_apply_frontend_policy() {
   elif [ "$pcb_small_host_single" = 1 ]; then
     printf '%s\n' 'verification_memory_mode=small-host-single-unit-low-memory'
   fi
+  # In-row re-application under the two-pass MIR route: keep the lifted tree
+  # budget bootstrap_phase_c_run_tool_build already bounded (enforced cap, or a
+  # stricter enclosing budget). Same route predicate; anything else is ignored.
+  case "${BOOTSTRAP_PHASE_C_TWO_PASS_MIR_TREE_BUDGET_KIB:-}" in
+    ''|0*|*[!0-9]*|??????????????????*) ;;
+    *)
+      if ! bootstrap_product_frontend_fanout_host &&
+         [ "${SIMPLE_FILE_WORKERS:-0}" = 0 ] && [ "${SIMPLE_MIR_SHARDING:-0}" = 1 ]; then
+        pcb_frontend_rows=$(printf '%s\n' "$pcb_frontend_rows" |
+          sed "s/^SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=.*/SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=$BOOTSTRAP_PHASE_C_TWO_PASS_MIR_TREE_BUDGET_KIB/") ||
+          bootstrap_phase_c_frontend_policy_error 'cannot apply the two-pass MIR tree budget' || return 1
+      fi ;;
+  esac
   while IFS= read -r pcb_frontend_setting; do
     export "$pcb_frontend_setting" ||
       bootstrap_phase_c_frontend_policy_error "cannot export '$pcb_frontend_setting'" || return 1
@@ -245,7 +265,6 @@ bootstrap_phase_c_run_tool_build() {
       [ "${SIMPLE_FILE_WORKERS:-1}" = 1 ] &&
       [ "${SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY:-1}" = 1 ] &&
       [ "${SIMPLE_HIR_CACHE:-1}" != 0 ] &&
-      [ "${SIMPLE_PARSE_SHARDING:-1}" != 0 ] &&
       [ "${SIMPLE_HIR_SHARDING:-1}" != 0 ] &&
       [ "${SIMPLE_MIR_SHARDING:-1}" != 0 ] &&
       [ "${SIMPLE_BOOTSTRAP_WHOLE_PROGRAM:-0}" != 1 ] &&
@@ -312,8 +331,30 @@ bootstrap_phase_c_run_tool_build() {
   if bootstrap_phase_c_small_host_single_unit_active "$pcb_threads"; then
     pcb_small_host_single=1
   fi
+  # Default route is file -> obj (one process per file, per-file worker pool)
+  # on EVERY host and thread count. The two-pass HIR/MIR phased route
+  # (SIMPLE_FILE_WORKERS=0 + MIR sharding) is debug-only: it needs
+  # SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1. Before 2026-12-16 a one-thread row
+  # (Windows tree-RSS plan pinned to one worker) silently selected it and
+  # ran ~4456 modules through one HIR worker (~9.6 h on Phase 2).
   pcb_file_workers_default=1
-  [ "$pcb_threads" -ne 1 ] || pcb_file_workers_default=0
+  if [ "${SIMPLE_FILE_WORKERS:-}" = 0 ] && [ "${SIMPLE_ALLOW_PHASED_DEBUG_BUILD:-0}" != 1 ]; then
+    echo "phase C $pcb_task: SIMPLE_FILE_WORKERS=0 selects the phased HIR/MIR route, which is debug-only; set SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 to diagnose a phased-only bug (no compiler launched)" >&2
+    bootstrap_phase_c_policy_refused=1
+    matrix_task_passed=0
+    return 2
+  fi
+  if [ "$pcb_threads" -eq 1 ] && [ -z "${SIMPLE_FILE_WORKERS:-}" ] &&
+     [ "$pcb_single_requested" != 1 ] && [ "$pcb_small_host_single" != 1 ]; then
+    if [ "${SIMPLE_ALLOW_PHASED_DEBUG_BUILD:-0}" = 1 ]; then
+      pcb_file_workers_default=0
+    else
+      echo "phase C $pcb_task: one build thread cannot run the file -> obj per-file pool (needs >= 2 workers). Leave BOOTSTRAP_VERIFY_BUILD_THREADS unset or >= 2 so the tree-RSS plan can fit 2 file workers (free memory if it cannot), or set SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 for the debug-only phased HIR/MIR route (no compiler launched)" >&2
+      bootstrap_phase_c_policy_refused=1
+      matrix_task_passed=0
+      return 2
+    fi
+  fi
   [ "$pcb_single_requested" != 1 ] || pcb_file_workers_default=1
   [ "$pcb_small_host_single" != 1 ] || pcb_file_workers_default=1
   SIMPLE_FILE_WORKERS=${SIMPLE_FILE_WORKERS:-$pcb_file_workers_default}
@@ -329,8 +370,11 @@ bootstrap_phase_c_run_tool_build() {
   # the managed verification environment. Explicit caller values still win.
   pcb_ms_was_set=${SIMPLE_MIR_SHARDING+x}
   pcb_ms_previous=${SIMPLE_MIR_SHARDING-}
-  SIMPLE_MIR_SHARDING=${SIMPLE_MIR_SHARDING:-1}
-  export SIMPLE_MIR_SHARDING
+  # Phased-route pin only: the file -> obj route gets no MIR sharding default.
+  if [ "$SIMPLE_FILE_WORKERS" = 0 ]; then
+    SIMPLE_MIR_SHARDING=${SIMPLE_MIR_SHARDING:-1}
+  fi
+  [ -z "${SIMPLE_MIR_SHARDING+x}" ] || export SIMPLE_MIR_SHARDING
   pcb_mr_was_set=${SIMPLE_MIR_RETRACT_PROVIDER_TYPES+x}
   pcb_mr_previous=${SIMPLE_MIR_RETRACT_PROVIDER_TYPES-}
   SIMPLE_MIR_RETRACT_PROVIDER_TYPES=${SIMPLE_MIR_RETRACT_PROVIDER_TYPES:-1}
@@ -363,9 +407,53 @@ bootstrap_phase_c_run_tool_build() {
   command -v bootstrap_tree_rss_row_cap_enter >/dev/null 2>&1 ||
     . "${source_root:?phase C tool build needs source_root for the tree RSS policy}/scripts/bootstrap/lib/tree-rss-policy.shs" ||
     return 1
+  command -v bootstrap_product_frontend_fanout_host >/dev/null 2>&1 ||
+    . "$source_root/scripts/bootstrap/lib/product-frontend-policy.shs" || return 1
   if bootstrap_tree_rss_row_cap_enter "$pcb_task"; then
+    # Two-pass MIR route on a non-fanout (Windows) host: one build thread
+    # selects SIMPLE_FILE_WORKERS=0, whose product share is the one-frontend
+    # 3000000 KiB. The compiler's MIR pool admits against that same tree
+    # budget, so with MIR sharding on it could never fit one MIR worker
+    # (~26 GiB) beside the coordinator and refused every row -- the remedy
+    # the tree RSS policy itself recommends ("pin the phase to one build
+    # thread"). Frontend pools stay at one worker through --threads 1; hand
+    # the row the enforced tree cap (or a stricter inherited enclosing
+    # budget). The compiler re-admits against it (shard_threads_guarded_floor_v1
+    # admits the one worker only when coordinator + estimate fit the cap
+    # under the enforcing guard) and refuses when one
+    # MIR worker does not fit: no serial fallback, nothing weakened.
+    # Bug phase2_one_thread_mir_admission_frontend_share_2026-12-15.
+    pcb_tb_was_set=${SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB+x}
+    pcb_tb_previous=${SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB-}
+    pcb_tb_cap=${SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB:-}
+    if ! bootstrap_product_frontend_fanout_host &&
+       [ "${SIMPLE_FILE_WORKERS:-0}" = 0 ] && [ "${SIMPLE_MIR_SHARDING:-0}" = 1 ]; then
+      case "$pcb_tb_cap" in
+        ''|0*|*[!0-9]*|??????????????????*) ;;
+        *)
+          pcb_tb_inherited=${pcb_inherited_tree_budget-$pcb_tb_previous}
+          case "$pcb_tb_inherited" in
+            ''|0*|*[!0-9]*|??????????????????*) ;;
+            *) [ "$pcb_tb_inherited" -ge "$pcb_tb_cap" ] || pcb_tb_cap=$pcb_tb_inherited ;;
+          esac
+          SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=$pcb_tb_cap
+          # The row owner (run_matrix_task) re-applies the product frontend
+          # policy inside the row, which keeps an inherited budget only when
+          # it is SMALLER than the 3000000 KiB share: without this marker the
+          # lift above was silently reset (reopened 2026-12-16).
+          BOOTSTRAP_PHASE_C_TWO_PASS_MIR_TREE_BUDGET_KIB=$pcb_tb_cap
+          export SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB BOOTSTRAP_PHASE_C_TWO_PASS_MIR_TREE_BUDGET_KIB
+          printf 'verification_two_pass_mir_tree_budget_kib=%s\n' "$pcb_tb_cap" >&2 ;;
+      esac
+    fi
     run_matrix_task "$pcb_task" --verification-expect-executable="$pcb_output" \
       "$@" --threads "$pcb_threads" -o "$pcb_output" || pcb_status=$?
+    if [ -n "$pcb_tb_was_set" ]; then
+      SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB=$pcb_tb_previous
+    else
+      unset SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB
+    fi
+    unset BOOTSTRAP_PHASE_C_TWO_PASS_MIR_TREE_BUDGET_KIB
     bootstrap_tree_rss_row_cap_leave
   else
     printf 'process-timeout-policy-error: %s\n' "$bootstrap_tree_rss_refusal" >&2

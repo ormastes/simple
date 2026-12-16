@@ -66,14 +66,72 @@ fn _receipt_index_blob(root: text, head: text, path: text) -> Result<text?, text
     # A stricter effect quota than the general pure codec. No trimmed bytes.
     Ok(Some(_receipt_index_git(root, ["cat-file", "blob", metadata[2]], 262145)?))
 
-fn _receipt_index_lookup(root: text, head: text, receipt: DbSettlementReceipt, sequence: u64) -> Result<DbReceiptIndexLookup, text>:
-    Ok(DbReceiptIndexLookup(by_digest: _receipt_index_blob(root, head, "entries/" + db_receipt_digest(receipt)?)?, by_commit: _receipt_index_blob(root, head, "by-commit/" + receipt.accepted_head)?, by_sequence: _receipt_index_blob(root, head, db_receipt_index_sequence_path(sequence)?)?))
+# Per-plan memo of (head, path) -> blob read. A head is an immutable commit,
+# so within ONE _receipt_index_plan call re-reading the same (head, path)
+# yields the same bytes. Only Ok results are stored (present or absent);
+# errors propagate and are never cached. The memo is threaded by value and
+# never outlives the plan call; the git policy probe is never cached.
+@allow(primitive_api)  # reason: read counter is test evidence that a hit spawns no git
+struct DbReceiptIndexBlobMemo:
+    heads: [text]
+    paths: [text]
+    present: [bool]
+    values: [text]
+    reads: i64
+
+struct DbReceiptIndexBlobRead:
+    value: text?
+    memo: DbReceiptIndexBlobMemo
+
+struct _ReceiptIndexMemoLookup:
+    lookup: DbReceiptIndexLookup
+    memo: DbReceiptIndexBlobMemo
+
+fn db_receipt_index_blob_memo_new() -> DbReceiptIndexBlobMemo:
+    DbReceiptIndexBlobMemo(heads: [], paths: [], present: [], values: [], reads: 0)
+
+@allow(primitive_api)  # reason: index into the memo's parallel arrays, -1 = miss
+fn db_receipt_index_blob_memo_find(memo: DbReceiptIndexBlobMemo, head: text, path: text) -> i64:
+    for index in 0..memo.paths.len():
+        if memo.heads[index] == head and memo.paths[index] == path: return index
+    -1
+
+fn db_receipt_index_blob_memo_store(memo: DbReceiptIndexBlobMemo, head: text, path: text, value: text?) -> DbReceiptIndexBlobMemo:
+    var bytes = ""
+    if value.is_some(): bytes = value.unwrap()
+    var next = memo
+    next.heads = memo.heads + [head]
+    next.paths = memo.paths + [path]
+    next.present = memo.present + [value.is_some()]
+    next.values = memo.values + [bytes]
+    next
+
+fn db_receipt_index_blob_cached(memo: DbReceiptIndexBlobMemo, root: text, head: text, path: text) -> Result<DbReceiptIndexBlobRead, text>:
+    val index = db_receipt_index_blob_memo_find(memo, head, path)
+    if index >= 0:
+        if memo.present[index]: return Ok(DbReceiptIndexBlobRead(value: Some(memo.values[index]), memo: memo))
+        return Ok(DbReceiptIndexBlobRead(value: None, memo: memo))
+    val read = _receipt_index_blob(root, head, path)?
+    var value: text? = None
+    if read.is_some(): value = Some(read.unwrap())
+    var next = db_receipt_index_blob_memo_store(memo, head, path, value)
+    next.reads = memo.reads + 1
+    Ok(DbReceiptIndexBlobRead(value: value, memo: next))
+
+fn _receipt_index_lookup_cached(memo: DbReceiptIndexBlobMemo, root: text, head: text, receipt: DbSettlementReceipt, sequence: u64) -> Result<_ReceiptIndexMemoLookup, text>:
+    val by_digest = db_receipt_index_blob_cached(memo, root, head, "entries/" + db_receipt_digest(receipt)?)?
+    val by_commit = db_receipt_index_blob_cached(by_digest.memo, root, head, "by-commit/" + receipt.accepted_head)?
+    val by_sequence = db_receipt_index_blob_cached(by_commit.memo, root, head, db_receipt_index_sequence_path(sequence)?)?
+    Ok(_ReceiptIndexMemoLookup(lookup: DbReceiptIndexLookup(by_digest: by_digest.value, by_commit: by_commit.value, by_sequence: by_sequence.value), memo: by_sequence.memo))
 
 fn _receipt_index_plan(root: text, head: text, request: DbReceiptIndexGitRequest) -> Result<DbReceiptIndexPlan, text>:
+    var memo = db_receipt_index_blob_memo_new()
     var cursor = DbReceiptIndexCursor(count: 0, last_receipt: nil)
     if head != "":
-        val encoded = _receipt_index_blob(root, head, "cursor")?
-        if encoded == nil: return Err("SCVDB_INDEX_CURSOR_MISSING")
+        val cursor_read = db_receipt_index_blob_cached(memo, root, head, "cursor")?
+        memo = cursor_read.memo
+        val encoded = cursor_read.value
+        if encoded.is_none(): return Err("SCVDB_INDEX_CURSOR_MISSING")
         cursor = db_receipt_index_cursor_decode(encoded.unwrap())?
         # A signed cursor is not evidence that its indexed receipt survived.
         # Validate the current immutable projections before extending history,
@@ -81,30 +139,40 @@ fn _receipt_index_plan(root: text, head: text, request: DbReceiptIndexGitRequest
         if cursor.count == 0 or cursor.last_receipt.is_none(): return Err("SCVDB_INDEX_QUARANTINE_CURSOR")
         val latest = cursor.last_receipt.unwrap()
         val authenticated = db_receipt_authenticate(latest, request.authority)?
-        val copies = _receipt_index_lookup(root, head, latest, cursor.count)?
+        val latest_read = _receipt_index_lookup_cached(memo, root, head, latest, cursor.count)?
+        memo = latest_read.memo
+        val copies = latest_read.lookup
         if copies.by_digest.is_none() or copies.by_commit.is_none() or copies.by_sequence.is_none(): return Err("SCVDB_INDEX_QUARANTINE_PARTIAL")
         val expected = db_receipt_index_entry_encode(DbReceiptIndexEntry(sequence: cursor.count, receipt: latest))?
         for copy in [copies.by_digest.unwrap(), copies.by_commit.unwrap(), copies.by_sequence.unwrap()]:
             val decoded = db_receipt_index_entry_decode(copy)?
             if copy != expected: return Err("SCVDB_INDEX_QUARANTINE_DISAGREEMENT")
-    val digest_entry = _receipt_index_blob(root, head, "entries/" + db_receipt_digest(request.receipt)?)?
+    val digest_read = db_receipt_index_blob_cached(memo, root, head, "entries/" + db_receipt_digest(request.receipt)?)?
+    memo = digest_read.memo
+    val digest_entry = digest_read.value
     var sequence = 1u64
     if val existing = digest_entry:
         sequence = (db_receipt_index_entry_decode(existing)?).sequence
     else:
         if cursor.count == 18446744073709551615u64: return Err("SCVDB_INDEX_EXHAUSTED")
         sequence = cursor.count + 1u64
-    val lookup = _receipt_index_lookup(root, head, request.receipt, sequence)?
+    val request_read = _receipt_index_lookup_cached(memo, root, head, request.receipt, sequence)?
+    memo = request_read.memo
+    val lookup = request_read.lookup
     var history: [DbSettlementReceipt] = []
-    if digest_entry != nil and sequence < cursor.count:
+    if digest_entry.is_some() and sequence < cursor.count:
         if cursor.count - sequence >= 64u64: return Err("SCVDB_INDEX_HISTORY_QUOTA")
         var ordinal = sequence
         while ordinal <= cursor.count:
-            val encoded = _receipt_index_blob(root, head, db_receipt_index_sequence_path(ordinal)?)?
-            if encoded == nil: return Err("SCVDB_INDEX_HISTORY_REQUIRED")
+            val ordinal_read = db_receipt_index_blob_cached(memo, root, head, db_receipt_index_sequence_path(ordinal)?)?
+            memo = ordinal_read.memo
+            val encoded = ordinal_read.value
+            if encoded.is_none(): return Err("SCVDB_INDEX_HISTORY_REQUIRED")
             val entry = db_receipt_index_entry_decode(encoded.unwrap())?
             if entry.sequence != ordinal: return Err("SCVDB_INDEX_QUARANTINE_SEQUENCE")
-            val copies = _receipt_index_lookup(root, head, entry.receipt, ordinal)?
+            val history_read = _receipt_index_lookup_cached(memo, root, head, entry.receipt, ordinal)?
+            memo = history_read.memo
+            val copies = history_read.lookup
             if copies.by_digest != encoded or copies.by_commit != encoded or copies.by_sequence != encoded: return Err("SCVDB_INDEX_QUARANTINE_DISAGREEMENT")
             history.push(entry.receipt)
             if ordinal == cursor.count: break

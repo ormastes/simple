@@ -1,0 +1,67 @@
+"""
+Side-finding verification for `parser_cli_float_lit_f64_into_text_param_2026-11-06`:
+passing an `f64` or `f32` argument to a `text` parameter (or vice versa).
+
+The HM checker produces `TypeInferError.Mismatch` when unifying `text` with
+`f64`/`f32`, and `collect_module_typecheck_receipt_v1` promotes it to
+`E-TYPE-FLOAT-TEXT` under EVERY severity, including default `Advisory`
+(`SIMPLE_TYPECHECK_PROFILE` unset) as well as `Deny`, so `f64 -> text` cannot
+cross into LLVM/Cranelift pointer ABIs silently.
+"""
+use std.spec.{describe, it, expect, step}
+use compiler.common.config.{Logger}
+use compiler.common.diagnostics.span.{Span}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.core.lexer.{lex_span_empty}
+use compiler.hir.hir.*
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.types.type_infer_types.*
+use compiler.types.type_infer.context.*
+use compiler.types.type_infer.core.*
+use compiler.driver.driver_typecheck_severity.{TypecheckPassSeverity}
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_typecheck_receipt_v1, collect_module_fn_value_receipt_v1}
+
+fn f64_text_unify_result() -> text:
+    val sp = lex_span_empty()
+    val expected = HirType(kind: HirTypeKind.Str, span: sp)
+    val found = HirType(kind: HirTypeKind.Float(64), span: sp)
+    var ctx = HmInferContext.new()
+    match ctx.unify(expected, found):
+        case Ok(_): "ok"
+        case Err(TypeInferError.Mismatch(_, _, _)): "mismatch"
+        case Err(_): "other-error"
+
+fn f64_text_receipt_errors(severity: TypecheckPassSeverity) -> [text]:
+    val src = "fn take_text(s: text) -> i64:\n    s.len()\n\nfn main() -> i64:\n    val x: f64 = 1.5\n    take_text(x)\n"
+    val module = parse_full_frontend(src, "f64_text.spl", "f64_text.spl", Logger(level: 0))
+    var hl = HirLowering.with_filename("f64_text.spl")
+    val hir = hl.lower_module(module)
+    collect_module_typecheck_receipt_v1("f64_text", hir, severity).errors
+
+fn f64_lit_fn_gate_errors() -> [text]:
+    val src = "fn take_text(s: text) -> i64:\n    s.len()\n\nfn main() -> i64:\n    take_text(1.5)\n"
+    val module = parse_full_frontend(src, "f64_lit.spl", "f64_lit.spl", Logger(level: 0))
+    var hl = HirLowering.with_filename("f64_lit.spl")
+    val hir = hl.lower_module(module)
+    collect_module_fn_value_receipt_v1("f64_lit", hir).errors
+
+describe "f64 passed to text parameter typecheck behavior":
+    it "HM checker reports TypeInferError.Mismatch when unifying text and f64":
+        step("Unify HirTypeKind.Str against HirTypeKind.Float(64)")
+        expect(f64_text_unify_result()).to_equal("mismatch")
+
+    it "collect_module_typecheck_receipt_v1 fails under Deny severity (critical profile)":
+        step("Run typecheck receipt under TypecheckPassSeverity.Deny")
+        val errs = f64_text_receipt_errors(TypecheckPassSeverity.Deny)
+        expect(errs.len()).to_be_greater_than(0)
+        expect(errs.join("\n")).to_contain("E-TYPE-FLOAT-TEXT")
+
+    it "collect_module_typecheck_receipt_v1 and Advisory gate fail closed on f64 -> text":
+        step("Run both full Advisory receipt and Advisory ABI gate on f64 into text")
+        val errs = f64_text_receipt_errors(TypecheckPassSeverity.Advisory)
+        expect(errs.len()).to_be_greater_than(0)
+        expect(errs.join("\n")).to_contain("E-TYPE-FLOAT-TEXT")
+        val gate_errs = f64_lit_fn_gate_errors()
+        expect(gate_errs.len()).to_be_greater_than(0)
+        expect(gate_errs.join("\n")).to_contain("E-TYPE-FLOAT-TEXT")

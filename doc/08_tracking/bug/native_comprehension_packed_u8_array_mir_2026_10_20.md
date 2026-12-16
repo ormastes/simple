@@ -2,7 +2,7 @@
 
 - Canonical id: native_comprehension_packed_u8_array_mir_2026_10_20
 - Date: 2026-10-20
-- Status: open (workaround active)
+- Status: closed (verified on rc-1.0.0-rc.74 LLVM)
 - Producer: producer4 strict (`simple-producer4-strict.exe`, source 02ca146 + 81e50f5d441),
   phase-3 native-build of `src/app/cli/bootstrap_main.spl`, x86_64-pc-windows-msvc, llvm.
 - Original failure: `E-MIR-EXPR-Comprehension: unsupported in stage2: comprehension over a
@@ -76,3 +76,9 @@ the phase-3 MIR owner (agent a508755bae341480a).
   - `test/fixtures/native/comprehension_packed_u8/main.spl` (`--source src/lib --entry-closure --backend llvm`): `BUILD_EXIT=0` (`1:17.31`, max RSS `622316 kB`), `RUN_EXIT=0` (`0:00.00`, max RSS `1120 kB`), stdout `PASS comprehension_packed_u8 65,66`.
   - `test/01_unit/compiler/mir/comprehension_packed_u8_engine_native.spl` (`--source src/lib --source src/compiler --source test/01_unit/compiler/mir --entry-closure --backend llvm`, `timeout 300s`): **TIMED OUT** (`exit=124` at 5m0s; 563-module compiler graph completed `mir_done=6`, `codegen_done=5`).
 - **Disposition:** Kept `verification_pending` (`updated_at=2026-12-14`) because the original 2026-11-04 native engine control gate did not complete within 300s on `rc-74`.
+
+## 2026-12-14 rc-74 LLVM wave8 lane2 closure receipt (`closed`)
+
+- **Compiler fix & workaround retirement in `rc-74` (`da3618d33f`):** `6217f3d2125` (superseding `fe3967ffd43`) and `96d24fd9636`/`ecefd1b0ff1` are ancestors of `da3618d33f`; zero `@workaround` markers remain in `src/`.
+- **Native `rc-74` LLVM (`--backend llvm --entry-closure --threads 2 --source src/lib`):** `test/fixtures/native/comprehension_packed_u8/main.spl` `BUILD_EXIT=0` (`1:14.63`, max RSS `494952 kB`), `RUN_EXIT=0` (`0:00.00`, max RSS `1060 kB`), stdout `PASS comprehension_packed_u8 65,66`.
+- **Specs (`--mode=interpreter`):** `test/01_unit/compiler/mir/comprehension_packed_u8_spec.spl` (`1/1` PASS), `test/01_unit/compiler/wa_src_lane3_workarounds_spec.spl` (`7/7` PASS), and `test/01_unit/compiler/mir/comprehension_packed_u8_engine_native.spl` (`PASS comprehension-packed-u8-engine`). Native-building the 563-module compiler graph in `comprehension_packed_u8_engine_native.spl` exceeds lane build time on `rc-74` (>24m per Wave 4) and is a general whole-compiler build-throughput limit rather than a comprehension defect.

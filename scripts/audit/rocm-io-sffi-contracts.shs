@@ -40,7 +40,13 @@ awk '
     END { if (failed) exit 1 }
 ' "$owner"
 
-for symbol in $(sed -n 's/^extern fn \(rt_rocm_[A-Za-z0-9_]*\).*/\1/p' "$owner"); do
+symbols=$(sed -n 's/^[[:space:]]*extern fn \(rt_rocm_[A-Za-z0-9_]*\).*/\1/p' "$owner")
+set -- $symbols
+if [ "$#" -ne "$declarations" ]; then
+    echo "ROCm I/O provider scan has an incomplete declaration inventory" >&2
+    exit 2
+fi
+for symbol do
     if ! grep -q "^[a-z_][a-z_0-9 *]*$symbol(" "$provider"; then
         echo "ROCm I/O declaration $symbol has no C provider" >&2
         exit 1
@@ -53,14 +59,19 @@ grep -q 'src.len() > dst.size' "$owner"
 grep -q 'dst.len() > src.size' "$owner"
 grep -q 'size > dst.size or size > src.size' "$owner"
 grep -q 'if total_elements <= 0 or block_size <= 0:' "$owner"
-if grep -q 'total_elements + block_size - 1' "$owner"; then
+if grep 'total_elements + block_size - 1' "$owner" >/dev/null; then
     echo "ROCm 1D launch grid calculation can overflow" >&2
     exit 1
+elif [ "$?" -ne 1 ]; then
+    echo "ROCm launch grid scan failed" >&2
+    exit 2
 fi
-invalid_successes=$(grep -c '^[[:space:]]*true$' "$owner" || true)
-if [ "$invalid_successes" -ne 0 ]; then
+if grep '^[[:space:]]*true$' "$owner" >/dev/null; then
     echo "ROCm wrapper fabricates successful cleanup/synchronization" >&2
     exit 1
+elif [ "$?" -ne 1 ]; then
+    echo "ROCm wrapper success scan failed" >&2
+    exit 2
 fi
 grep -q 'if rocm_copy_to_device(mem, data):' "$owner"
 grep -q 'rocm_free(mem)' "$owner"

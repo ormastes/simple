@@ -12,7 +12,10 @@ use app.test_runner.nogc_sync_mut.test_executor_parsing.{explicit_simple_binary_
 use std.nogc_sync_mut.sffi.io.{path_absolute}
 use app.io.cli_ops.{cli_current_exe_path}
 
-extern fn sys_get_args() -> [text]
+use std.nogc_sync_mut.sffi.cli_args.{cli_process_args_v1}
+use app.test_runner_new.trace_worker_dispatch.{dispatch_frozen_worker}
+use app.test_runner_new.sdn_worker_args.{parse_private_sdn_worker_args}
+use app.test_runner_new.trace_worker_observation.{TraceWorkerObservation, capture_trace_worker_observation}
 
 fn runner_identity_path(path: text) -> text:
     var normalized = path.replace("\\", "/").lower()
@@ -26,7 +29,24 @@ fn main() -> i64:
     # A standalone runner cannot execute `run <spec>` as a compiler. Require
     # an explicitly selected, different executable to prevent recursive runs.
     # Interpreted source entrypoints retain their invoking compiler identity.
-    val args = sys_get_args()
+    val args = cli_process_args_v1()
+    var observation: TraceWorkerObservation? = None
+    if args.len() > 2 and args[2] == "--test-sdn-worker" and (env_get("SIMPLE_TRACE_CASE_EVENTS") ?? "") == "1":
+        match capture_trace_worker_observation(args):
+            case Err(reason):
+                eprint "ERROR: {reason}"
+                return 2
+            case Ok(observed):
+                # Dispatch before normal runner setup can mutate the captured environment.
+                val parsed = parse_private_sdn_worker_args(observed.raw_args, true)
+                if parsed.is_err(): return 2
+                if parsed.unwrap().trace_input_sha256 != "":
+                    match dispatch_frozen_worker(observed, parsed.unwrap()):
+                        case Ok(reply): return reply.exit_code as i64
+                        case Err(problem):
+                            eprint "ERROR: {problem}"
+                            return 3
+                observation = Some(observed)
     val source_entry = (args.len() > 0 and args[0].replace("\\", "/").ends_with("/app/test_runner_new/main.spl")) or (args.len() > 1 and args[1].replace("\\", "/").ends_with("/app/test_runner_new/main.spl"))
     if not source_entry and ((args.len() > 0 and args[0] == "run") or (args.len() > 1 and args[1] == "run")):
         print "error: standalone test runner cannot execute compiler run commands"
@@ -41,7 +61,7 @@ fn main() -> i64:
         if child == "" or self_path == "" or runner_identity_path(child) == runner_identity_path(self_path):
             print "error: standalone test runner compiler must be a different executable"
             return 2
-    val test_args = get_cli_args()
+    val test_args = if val worker = observation: worker.raw_args else: get_cli_args()
     val json_worker = test_json_worker_requested(test_args)
     if test_json_requested(test_args) and not json_worker:
         return run_test_json_wrapper(test_args)
@@ -64,7 +84,7 @@ fn main() -> i64:
             print "ERROR: cannot isolate scoped runner self-coverage output"
             return 1
         runner_self_coverage_start()
-    val result = run_test_cli()
+    val result = run_test_cli(observation)
     if self_coverage_output != "":
         # Refuse existing receipts and destination symlinks; never clobber a
         # previous run's evidence. The caller owns the parent directory.

@@ -1,0 +1,129 @@
+# Prevention spec for doc/08_tracking/bug/native_method_text_return_prints_handle_2026-07-16.md
+# Ensures struct instance and static methods returning `text` (including
+# `"prefix:" + self.name` and static text returns) keep non-i64 text types in
+# MIR signatures and LLVM print lowering rather than printing raw handle integers.
+
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.{HirModule}
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+
+struct MethodTextMirProbe:
+    mir_mod: MirModule
+    ir: text
+    errors: [text]
+
+fn lower_method_text_probe(src: text, tag: text) -> MethodTextMirProbe:
+    val file = "method_text_probe_" + tag + ".spl"
+    val parsed = parse_full_frontend(src, file, "method_text_probe_" + tag, Logger(level: 0))
+    var hl = HirLowering.with_filename(file)
+    val hir = hl.lower_module(parsed)
+    var errs: [text] = []
+    for e in hl.errors:
+        errs = errs.push("hir: " + e.message)
+    val hmod: HirModule = hir
+    var ml = MirLowering.new_for_target(hmod.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val mir = ml.lower_module(hmod)
+    for e in ml.errors:
+        if e.fatal:
+            errs = errs.push("mir: " + e.message)
+    val ir = MirToLlvm.create("method_text_probe_" + tag, CodegenTarget.AArch64, None).translate_module(mir)
+    MethodTextMirProbe(mir_mod: mir, ir: ir, errors: errs)
+
+fn mir_type_is_text_like(t: MirType) -> bool:
+    match t.kind:
+        case MirTypeKind.Opaque(name): name == "str"
+        case MirTypeKind.Ptr(_, _): true
+        case MirTypeKind.Tuple(elems):
+            if elems.len() == 2:
+                match elems[0].kind:
+                    case MirTypeKind.Ptr(_, _): true
+                    case _: false
+            else:
+                false
+        case _: false
+
+fn mir_type_is_i64(t: MirType) -> bool:
+    match t.kind:
+        case MirTypeKind.I64: true
+        case _: false
+
+fn find_mir_fn_suffix(mir_mod: MirModule, suffix: text) -> MirFunction?:
+    for function in mir_mod.functions.values():
+        if function.name == suffix or function.name.ends_with("." + suffix) or function.name.ends_with("__" + suffix):
+            return Some(function)
+    None
+
+describe "MIR text return decode for struct instance and static methods":
+    it "preserves text return type and string print lowering for Widget describe and category":
+        val src = """struct Widget:
+    name: text
+
+impl Widget:
+    fn describe(self) -> text:
+        return "widget:" + self.name
+
+    static fn category() -> text:
+        return "static"
+
+fn main() -> i64:
+    val widget = Widget(name: "w1")
+    print(widget.describe())
+    print(Widget.category())
+    return 0
+"""
+        val probe = lower_method_text_probe(src, "widget")
+        expect(probe.errors.len()).to_equal(0)
+
+        val desc_opt = find_mir_fn_suffix(probe.mir_mod, "describe")
+        expect(desc_opt.?).to_equal(true)
+        if val desc_fn = desc_opt:
+            expect(mir_type_is_i64(desc_fn.signature.return_type)).to_equal(false)
+            expect(mir_type_is_text_like(desc_fn.signature.return_type)).to_equal(true)
+
+        val cat_opt = find_mir_fn_suffix(probe.mir_mod, "category")
+        expect(cat_opt.?).to_equal(true)
+        if val cat_fn = cat_opt:
+            expect(mir_type_is_i64(cat_fn.signature.return_type)).to_equal(false)
+            expect(mir_type_is_text_like(cat_fn.signature.return_type)).to_equal(true)
+
+        expect(probe.ir).to_contain("call ptr @method_text_probe_widget.Widget.describe")
+        expect(probe.ir).to_contain("call ptr @method_text_probe_widget.Widget.category")
+        expect(probe.ir).to_contain("call void @rt_println(ptr")
+        expect(probe.ir.contains("call void @rt_println_i64")).to_equal(false)
+
+    it "preserves text return type and string print lowering for implicit-self Greeter label (b03_method_text)":
+        val src = """struct Greeter:
+    name: text
+
+impl Greeter:
+    fn label() -> text:
+        return "hi " + self.name
+
+fn main() -> i64:
+    val g = Greeter(name: "bob")
+    val s = g.label()
+    print(s)
+    return 0
+"""
+        val probe = lower_method_text_probe(src, "greeter")
+        expect(probe.errors.len()).to_equal(0)
+
+        val lbl_opt = find_mir_fn_suffix(probe.mir_mod, "label")
+        expect(lbl_opt.?).to_equal(true)
+        if val lbl_fn = lbl_opt:
+            expect(mir_type_is_i64(lbl_fn.signature.return_type)).to_equal(false)
+            expect(mir_type_is_text_like(lbl_fn.signature.return_type)).to_equal(true)
+
+        expect(probe.ir).to_contain("call ptr @method_text_probe_greeter.Greeter.label")
+        expect(probe.ir).to_contain("call void @rt_println(ptr")
+        expect(probe.ir.contains("call void @rt_println_i64")).to_equal(false)

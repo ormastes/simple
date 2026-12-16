@@ -1,6 +1,6 @@
 # BUG: an imported module-level const has no cross-module HIR linkage
 
-Status: OPEN (P2)
+Status: closed (P2) — 2026-12-14 rc-74 wave8-lane4: fix 8da1624c935 in da3618d33f/ffd2e4361888, 0 @workaround remain; LLVM native cross-module const probes exit=0 under --entry-closure and --mode one-binary; imported_module_val_const_spec 7/7 PASS + cross_import_const_no_hir_linkage_prevention_spec 2/2 PASS (`--mode=interpreter`). Previously: OPEN (P2)
 Status re-verified 2026-08-17 by source inspection (triage shard 00).
 
 **Re-verification (2026-08-10):** Reproduced fresh on

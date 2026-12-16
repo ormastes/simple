@@ -59,6 +59,8 @@ Ubuntu riscv64 cloud image (OpenSBI -> U-Boot, 20 vCPU TCG, SSH port `2223`);
 - When you hit a meaningful perf regression during implementation or verification, either fix it in the same change or record it as a concrete bug/todo before moving on
 - **NEVER over-engineer.** **DO NOT ADD REPORT TO GIT** unless requested
 - **Default tooling = pure-Simple self-hosted binary, not the Rust seed.** `test`/`lint`/`fmt`/`build`/`run`/MCP/LSP all run on `bin/release/<triple>/simple` (built via bootstrap). Seed is bootstrap-only. If the self-hosted binary is slow/unstable, fix it in pure-Simple and re-deploy or file a bug — don't fall back to the seed. See `.claude/rules/bootstrap.md`
+- **Default build = `file -> obj` via `simple_build_runner`.** Never use `--build-mode=phased`, `--compile-mode=shard`, `--parse-sharding`, `SIMPLE_FILE_WORKERS=0`, or `SIMPLE_HIR/MIR_SHARDING=1` unless diagnosing a phased-only bug with `SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1`. `SIMPLE_PARSE_SHARDING` env is removed.
+- **Fast local setup from GitHub RC:** Use `sh scripts/release/deploy-gh-rc-local.shs` (agent `.claude/agents/gh-rc-local-deploy.md`, skill `/gh-rc-local-deploy`) to SHA-256-verify and deploy prebuilt pure-Simple `simple`, `simple_build_runner`, and `simple_test_runner` into `bin/release/<triple>/`.
 - **MDSOC+ by default** — use MDSOC outer + ECS business layer for userland services/apps; kernel/drivers stay MDSOC-only. See `doc/04_architecture/compiler/mdsoc_architecture_tobe.md` (MDSOC+ section). Concurrency is **lockless by default** (immutable/CAS/message passing; locks only by documented exception): `doc/04_architecture/language/concurrency/concurrency_architecture.md`
 
 ## No external SQLite — use Simple's embedded SQL
@@ -99,7 +101,7 @@ gap** rather than filling it with a call into an external database.
 ## Detailed Rules & Reference
 - **Rules:** `.claude/rules/` — `language.md`, `testing.md`, `bootstrap.md`, `commands.md`, `structure.md`, `code-style.md`, `vcs.md`
 - **Skills:** `.claude/skills/` — invoke `/skill-name`; Codex development uses `$sp_dev` for the SPipe dev entrypoint
-- **Agents:** `.claude/agents/` — `code`, `test`, `debug`, `explore`, `docs`, `vcs`, `infra`, `build`, `ml`, `perf`, `mem`
+- **Agents:** `.claude/agents/` — `code`, `test`, `debug`, `explore`, `docs`, `vcs`, `infra`, `build`, `gh-rc-local-deploy`, `gh-tools-release`, `ml`, `perf`, `mem`
 - **Memory refs:** `.claude/memory/ref_*.md` — architecture, coding, SFFI, stdlib, CUDA, etc.
 - **Syntax:** `doc/07_guide/quick_reference/syntax_quick_reference.md`
 

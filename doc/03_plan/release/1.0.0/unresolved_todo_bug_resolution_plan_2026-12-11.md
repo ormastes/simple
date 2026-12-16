@@ -459,3 +459,69 @@ verification, 10 blocked and one deferred. The 439 TODOs include 156 open,
 The register preserves queue routing and claim history. Consult the current
 tracker before starting work. A linked bug can be fixed while its TODO still
 has separate acceptance criteria.
+
+## Plan 7 Reconciliation — Phase 3 Tool Bug-Fix and Verification Closure (2026-12-14)
+
+- **Plan document:** [plan7_phase3_tool_bugfix_verification_closure_2026-12-14.md](plan7_phase3_tool_bugfix_verification_closure_2026-12-14.md)
+- **Refreshed baseline (`release/1.0.0` @ `6e511674a830`):** `+26` commits over the `ea91105e8c77` audit snapshot (`228 open`, `10 blocked`, `627 verification_pending` incl. `2 fix-implemented-verification-pending`, `1 deferred`; `Open bugs: 228 without active TODO: 0`; TODO DB `1,185` total = `552 closed`, `350 open`, `264 blocked`, `16 in_progress`, `2 verification_pending`, `1 deferred`).
+- **Execution model:** Source-matched admitted Phase 3 self-hosted compiler (`Gate P3-0`, coordinating with `TODO 1235`), isolated per-tool executable/carrier qualification (`Gate P3-1` / `P3-2`), and §9 v2 tracking closure (`classification` + `acceptance` + `acceptance_receipts` + CU-015 `close_evidence` pairs), reserving Phase 4 (`TODO 1238`, `1223`, `1445`) strictly for final umbrella CLI assembly, release matrix, and full-workload budgets.
+- **Lane partition:**
+  - Active (`L0`–`L7`, `L9`): SCV, Build Runner, Simple Container, Simple Orchestrator, Caret Suite, Simple Compiler, Interpreter, Test Runner, and Tracking/Closure QA.
+  - Excluded (`L8` — Simple Browser): Owned concurrently by another agent (PR `#17148`, `work/browser-vulkan-beauty-agent-cli-plan-20261214`).
+- **Progress log:**
+  - `2026-12-14` Wave 0 initialized on `release/1.0.0 @ 6e511674a830` (`work/p3-tool-closure-w0-plan7-20261214`); canonical counts refreshed and Gate `P3-0` compiler admission started.
+
+## Plan 8 Reconciliation — Compiler & Interpreter Verification Completion (2026-12-14)
+
+- **Plan document:** [plan8_compiler_interpreter_verification_completion_2026-12-14.md](plan8_compiler_interpreter_verification_completion_2026-12-14.md)
+- **Carbon Review & Replan:** [plan8_compiler_interpreter_verification_carbon_review_replan_2026-12-14.md](plan8_compiler_interpreter_verification_carbon_review_replan_2026-12-14.md)
+- **M0 Inventory:** [plan8_verification_inventory_2026-12-14.sdn](plan8_verification_inventory_2026-12-14.sdn)
+- **Synchronized Baseline (`release/1.0.0` @ `87a02954c012`):** `228 open`, `10 blocked`, `627 verification_pending` (`1 Important`, `7 P0`, `179 P1`, `319 P2`, `119 P3` + `2` `fix-implemented-verification-pending`), `1 deferred`, `2,645 closed`.
+- **Execution Architecture:** Dual-lane P3 native (`build/rc-qualified/rc75` `native-build`) + explicitly labeled P1 diagnostic SSpec runner (`build/plan6-seed-target/release/simple.exe`), live `Lean 4.30.0` / `Lake 5.0.0` proofs across the 44 existing `src/verification/*` packages (`#print axioms`, `0 sorryAx`), finite `spec/tla/` protocol models + `TlaActionMappingV1` trace replays (with truthful `ToolUnavailable` where JVM/TLC is absent), and FV2 `ScenarioPropertyRegistryV1` bindings across Waves `P8-W0`–`P8-W7`.
+- **Progress log:**
+  - `2026-12-14` Wave 0 (`P8-W0`) initialized in isolated worktree `C:\dev\wt\plan8-verification-20261214` (`work/plan8-w0-carbon-plan-inventory-20261214`); Plan 8, Carbon Replan, Architecture, Detail Design, System Test Plan, Agent Tasks, and M0 Inventory SDN authored.
+  - `2026-12-14` Waves `P8-W0`–`P8-W6` merged (`#17185`, `#17201`, `#17227`, `#17235`, `#17240`, `#17243`, `#17248`) and Wave `P8-W7` finalized: `plan8_verification_inventory_2026-12-14.sdn` bound to actual specs/PRs, `owned_lease_short_view_static_contract_gap_2026-10-21.md` and `rc76_borrowed_slice_len_bootstrap_compat_2026-12-13.md` annotated with `2026-12-14` receipts (preserving open boundaries and `rc.76` shims), and full completion report recorded in [compiler_interpreter_verification_completion_2026-12-14.md](../../../09_report/compiler_interpreter_verification_completion_2026-12-14.md); `P4-artifact-pending` (`rc.71` stale) and live JVM TLC (`ToolUnavailable` exit `2`) remain explicitly open.
+
+## SimpleOS Completion & Performance Qualification Reconciliation (2026-12-14)
+
+- **Plan document:** [simpleos_completion_design_perf_qual_plan_2026-12-14.md](simpleos_completion_design_perf_qual_plan_2026-12-14.md)
+- **Carbon Review & Replan:** [simpleos_completion_design_perf_qual_carbon_review_replan_2026-12-14.md](simpleos_completion_design_perf_qual_carbon_review_replan_2026-12-14.md)
+- **M0 Inventory:** [simpleos_completion_inventory_2026-12-14.sdn](simpleos_completion_inventory_2026-12-14.sdn)
+- **Synchronized Baseline (`release/1.0.0` @ `3e5ba646867b`):** +218 commits over draft snapshot `7fdca2b42f13`, re-anchored on `thor` (`aarch64` host: `x86_64` QEMU under TCG, headless TTY, no host Vulkan ICD / QEMU 8.2.2 Venus) across Waves `SOC-W0`–`SOC-W7`.
+- **Progress log:**
+  - `2026-12-14` Wave `SOC-W0` initialized in isolated worktree `/home/yoon/dev/simple-wt-simpleos-carbon-20261214` (`work/simpleos-c-w0-carbon-plan-20261214`); Saved Plan, Carbon Replan, Research, Requirements/NFRs, Architecture, GUI/TUI/Detail Design, System Test Plan, Agent Tasks, and M0 Inventory SDN authored.
+
+## Plan 9 Reconciliation — Unclassified Records Classification (2026-12-15)
+
+- **Plan document:** [plan9_unclassified_records_classify_route_resolve_2026-12-15.md](plan9_unclassified_records_classify_route_resolve_2026-12-15.md)
+- **Classification ledger:** [plan9_unclassified_records_classification_2026-12-15.sdn](plan9_unclassified_records_classification_2026-12-15.sdn)
+- **Synchronized baseline (`release/1.0.0` @ `4fb0734c2c7acd`):** all 342 previously unclassified records (311 bugs + 31 TODOs) verified unchanged in state and classified via U0–U4 into v2 side tables (310 bug shards resealed; 31 TODO classifications + 25 selectors written), with 1 `valid=false` bug held for owner review and 6 active `fixing` claims preserved.
+- **Next gate:** receiving leads claim by tracker ID from the ledger and run original acceptance on admitted artifacts; no records were closed by triage.
+
+## Plan 10 Reconciliation — Windows Native & Host-Anchored GPU/Vulkan Resolution (2026-12-15)
+
+- **Plan document:** [plan10_windows_native_and_vulkan_resolution_2026-12-15.md](plan10_windows_native_and_vulkan_resolution_2026-12-15.md)
+- **Host Replan:** [plan10_windows_native_host_replan_2026-12-15.md](plan10_windows_native_host_replan_2026-12-15.md)
+- **Machine Inventory:** [plan10_windows_native_inventory_2026-12-15.sdn](plan10_windows_native_inventory_2026-12-15.sdn)
+- **Synchronized baseline (`release/1.0.0` @ `d76bcb30f138`):** 41 records (`26 bugs + 15 todos`) re-anchored from the prior AMD Vulkan Windows plan onto the actual `windows-x86_64` host (`NVIDIA GeForce GT 705` Fermi `GF119`, `0` Vulkan ICDs, `2560x1440@60Hz` display, `llvm-mingw-20260922-ucrt` + VS 2022 + `rc.75` P3 MSVC / `rc.71` P4 MSVC / `plan6` P1 seed) across Waves `P10-W0`–`P10-W5`.
+- **Progress log:**
+  - `2026-12-15` Wave `P10-W0` initialized in isolated worktree `C:\dev\wt\plan10-win-vulkan-20261215` (`work/plan10-w0-host-replan-20261215`); saved Plan 10, Host Replan, sealed SDN inventory, U0–U4 v2 classifications/selectors (zero closures), and SPipe inventory spec + manual.
+
+## Plan 11 Reconciliation — Unresolved Tracking DB Categorization (2026-12-15)
+
+- **Plan document:** [plan11_unresolved_db_categorization_2026-12-15.md](plan11_unresolved_db_categorization_2026-12-15.md)
+- **Classification ledger:** [plan11_unresolved_db_categorization_2026-12-15.sdn](plan11_unresolved_db_categorization_2026-12-15.sdn)
+- **System test:** `test/03_system/app/tracking/feature/tracking_db_categorization_spec.spl`
+- **Synchronized baseline (`release/1.0.0` @ `6598a4f3330`):** 340 unresolved P0/P1 records (126 bugs, 138 TODOs, 75 features, 1 task) categorized via 7 parallel domain lanes and applied through `simple tracking classify --batch` (actively claimed records held untouched).
+- **Wave 2 (P2/P3):** [plan11_wave2_p2_p3_db_categorization_2026-12-15.md](plan11_wave2_p2_p3_db_categorization_2026-12-15.md) and [ledger](plan11_wave2_p2_p3_db_categorization_2026-12-15.sdn) — 792 unresolved P2/P3 records (356 bugs, 391 TODOs, 45 features) categorized via 15 parallel domain lanes plus a rebase delta lane at `bf3aa2cbfce` (671 applied, 121 held by active claims).
+- **Wave 3 (new & released-claim delta):** [plan11_wave3_db_categorization_2026-12-16.md](plan11_wave3_db_categorization_2026-12-16.md) and [ledger](plan11_wave3_db_categorization_2026-12-16.sdn) — 41 newly filed or newly unclaimed unresolved records (38 bugs, 2 TODOs, 1 feature) categorized via 3 parallel domain lanes at `56fa03ea1f8` (26 applied, 15 held by active claims).
+- **Wave 4 (native-build/HIR & Option-arg delta):** [plan11_wave4_db_categorization_2026-12-16.md](plan11_wave4_db_categorization_2026-12-16.md) and [ledger](plan11_wave4_db_categorization_2026-12-16.sdn) — 9 newly filed or newly unclaimed bug records categorized via 2 parallel domain lanes at `ccd50ad2133` (5 applied, 4 held by active claims); `tracking_db_categorization_spec.spl` given its `# @cover` header for system-test admission. Together, Waves 1–4 categorize 1,182 records.
+
+## Plan 12 Reconciliation — GH RC + Bootstrap Phase 5, P5 Apps/Tools & Linux/QEMU Closure (2026-12-16)
+
+- **Plan document:** [plan12_p5_app_linux_qemu_bug_todo_closure_2026-12-16.md](plan12_p5_app_linux_qemu_bug_todo_closure_2026-12-16.md)
+- **Carbon Review & Replan:** [plan12_p5_app_linux_qemu_carbon_review_replan_2026-12-16.md](plan12_p5_app_linux_qemu_carbon_review_replan_2026-12-16.md)
+- **97-Record Inventory:** [plan12_p5_app_linux_qemu_inventory_2026-12-16.sdn](plan12_p5_app_linux_qemu_inventory_2026-12-16.sdn)
+- **Synchronized Baseline (`release/1.0.0` @ `515b8bb723b`):** Admitted SHA-256-verified GitHub RC `rc-1.0.0-rc.74` (`linux-aarch64` Phase-3b `simple-runtime` `sha256: ffd2e43618884402d13a46895a3d9c4369015f5a6ecba1900bdc92e72235f857`), paired with read-only Stage-2 `97f762a` and `qemu-system-{aarch64,x86_64}` across `P5-S0` (Bootstrap P5), `P5-S1` (P5 Essential Apps), `P5-S2` (P5 Essential Tools), `P5-S3` (Standalone Apps), `P5-S4` (Web/UI CPU), and `P5-S5` (QEMU App/WM/Baremetal) in Waves `P5A-W0`–`P5A-W4`.
+- **Progress log:**
+  - `2026-12-16` Wave `P5A-W0` initialized in isolated worktree `/home/yoon/dev/simple-wt-p5-app-closure-20261216` (`work/p5-app-w0-carbon-plan-20261216`); GH RC `rc.74` downloaded, SHA-256 verified, and Hello native-build `PASS` (`rc=0`); Plan 12, Carbon Replan, 97-record SDN inventory, SPipe docs, and `p5_app_linux_qemu_inventory_spec.spl` + manual authored.

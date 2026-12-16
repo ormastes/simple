@@ -98,7 +98,7 @@ use std.nogc_async_mut.sanitizer.msan_two_plane_v1.{
 }
 use std.nogc_async_mut.sanitizer.tsan_fasttrack_v1.{
     tsan_ft_new_v1, tsan_ft_check_access_v1, tsan_ft_release_v1,
-    tsan_ft_acquire_v1, tsan_ft_relaxed_atomic_access_v1
+    tsan_ft_acquire_v1, tsan_ft_relaxed_atomic_access_v1, tsan_ft_task_tick_v1
 }
 use std.nogc_async_mut.sanitizer.lsan_reachability_v1.{
     LsanInteriorPolicyV1, LsanNodeEdgeV1, lsan_scan_reachability_v1
@@ -515,10 +515,23 @@ fn main() -> i64:
     failures = _check_sspec_pair("test/02_integration/app/spy/sklee_dynload_pool_and_replay_spec.spl", "doc/06_spec/02_integration/app/spy/sklee_dynload_pool_and_replay_spec.md", failures)
     failures = _check_sspec_pair("test/01_unit/compiler/backend/highly_dynloadable_codegen_policy_spec.spl", "doc/06_spec/01_unit/compiler/backend/highly_dynloadable_codegen_policy_spec.md", failures)
     failures = _check_sspec_pair("test/02_integration/compiler/backend/checked_native_simd_and_gpu_kernel_spec.spl", "doc/06_spec/02_integration/compiler/backend/checked_native_simd_and_gpu_kernel_spec.md", failures)
+    failures = _check_sspec_pair("test/02_integration/compiler/interp/spy_mir_and_hir_interpreter_production_spec.spl", "doc/06_spec/02_integration/compiler/interp/spy_mir_and_hir_interpreter_production_spec.md", failures)
+    failures = _check_sspec_pair("test/03_system/app/spy/feature/spy_checked_interpreter_e2e_spec.spl", "doc/06_spec/03_system/app/spy/feature/spy_checked_interpreter_e2e_spec.md", failures)
+
+    # 11. Todo 1208 native TSan release-token & re-release clock snapshot non-aliasing check
+    var ts_eng = tsan_ft_new_v1(false, false)
+    val rel1 = tsan_ft_task_tick_v1(ts_eng, 1)
+    tsan_ft_release_v1(ts_eng, 1, 902)
+    val rel2 = tsan_ft_task_tick_v1(ts_eng, 1)
+    tsan_ft_release_v1(ts_eng, 1, 903)
+    _ = tsan_ft_task_tick_v1(ts_eng, 1)
+    val snap0_ok = ts_eng.sync_tokens.len() == 2 and ts_eng.sync_tokens[0].vector_snapshot.len() == 1 and ts_eng.sync_tokens[0].vector_snapshot[0].clock == rel1
+    val snap1_ok = ts_eng.sync_tokens[1].vector_snapshot.len() == 1 and ts_eng.sync_tokens[1].vector_snapshot[0].clock == rel2 and rel2 > rel1
+    failures = _assert_cond(snap0_ok and snap1_ok, "tsan_native_snapshot_isolation", failures)
 
     if failures.len() > 0:
         for f in failures:
             print f
         return 1
-    print "SPY_SAN_NATIVE_QUAL_PROBE: PASS (Tracks 0-3 + Joint 1 & 2 + zero-leak VmRSS + 30-pair AB/BA + 12 SPipe GATE>=95/SCAN>=95 verified)"
+    print "SPY_SAN_NATIVE_QUAL_PROBE: PASS (Tracks 0-3 + Joint 1 & 2 + TSan native snapshot + zero-leak VmRSS + 30-pair AB/BA + 14 SPipe GATE>=95/SCAN>=95 verified)"
     0

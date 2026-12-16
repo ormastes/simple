@@ -1,6 +1,6 @@
 ---
 id: wm_scene_css_render_perf
-status: wait-verify
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/wm_scene_css_render_perf.sdn)
 severity: medium
 discovered: 2026-07-02
 discovered_by: WM chrome theming work — render_scene_to_backend perf probe (1024x768)

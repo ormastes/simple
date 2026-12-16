@@ -1,10 +1,13 @@
 # Sidecar seals (.csm) for SDN data files.
 #
-# A sealed data file `dir/X.sdn` is accompanied by an EMPTY sibling file
+# A sealed data file `dir/X.sdn` is accompanied by a sibling file
 # `dir/X.<algo>_<lowercase hex>.csm`. The seal lives in the file NAME so that a
 # merge never has to reconcile a header line inside the data file: two sides that
-# reseal produce two differently named empty files (state MERGED_UNSEALED), which
-# git can union without a textual conflict.
+# reseal produce two differently named files (state MERGED_UNSEALED). A writer
+# fills a NEW sidecar with the fixed line `seal-of X.sdn` (csm_anchor_text):
+# identical bytes make each reseal an exact git rename, so two branches that
+# reseal the same file meet as a rename/rename CONFLICT before the merge instead
+# of a clean add/add leaving two stale seals. Readers ignore sidecar content.
 #
 # Hashing is LF-normalized: every CR is dropped before hashing, so a checkout with
 # CRLF line ends verifies against the same seal as the LF blob.
@@ -25,6 +28,7 @@ use std.nogc_sync_mut.compression.gzip.crc.{crc32_text, crc32_update}
 use std.common.hash.xxh3.{xxh3_64_hex_lf, xxh3_64_hex_bytes}
 use std.common.crypto.blake3.{blake3_hex_lf, blake3_hex, blake3_hash}
 use std.io_runtime.{dir_list_optional, file_delete, read_file_text_result}
+use std.nogc_sync_mut.io_runtime.{dir_exists}
 use std.nogc_sync_mut.io.file_ops.{file_exists, file_write, file_atomic_write}
 
 pub val CSM_OK: text = "OK"
@@ -87,16 +91,33 @@ fn _csm_split_dir(path: text) -> (text, text):
     val norm = path.replace("\\", "/")
     var slash = -1
     var i = 0
-    while i < norm.len():
-        if norm.substring(i, i + 1) == "/": slash = i
+    while i < norm.byte_len():
+        if norm.byte_at(i) == 47: slash = i
         i = i + 1
     if slash < 0: return (".", norm)
     (norm.substring(0, slash), norm.substring(slash + 1))
 
+# Content of a NEW sidecar for `dir/X.sdn`: `seal-of <repo-relative path>` plus
+# LF, the same for every reseal (see header). The repo root is the nearest
+# ancestor directory of the file holding `.git`; with none, the path as given
+# (minus a leading `./`). Twin of csm_anchor in sdn-seal-lib.shs.
+pub fn csm_anchor_text(path: text) -> text:
+    var norm = path.replace("\\", "/")
+    while norm.starts_with("./"):
+        norm = norm.substring(2)
+    var i = norm.byte_len() - 1
+    while i >= 0:
+        if norm.byte_at(i) == 47:
+            val dir = norm.substring(0, i)
+            if dir != "" and (file_exists(dir + "/.git") or dir_exists(dir + "/.git")):
+                return "seal-of " + norm.substring(i + 1) + "\n"
+        i = i - 1
+    "seal-of " + norm + "\n"
+
 # Full paths of every sidecar `X.<tag>.csm` beside `path`.
 fn csm_list(path: text) -> [text]:
     val (dir, base) = _csm_split_dir(path)
-    val stem = if base.ends_with(".sdn"): base.substring(0, base.byte_len() - 4) else: base
+    val stem = csm_stem(base)
     val prefix = stem + "."
     var found: [text] = []
     # dir_list_optional: the bare name `dir_list` has co-compiled variants with
@@ -119,14 +140,14 @@ fn csm_parse_tag(sidecar: text) -> (text, text):
     val stem = name.substring(0, name.byte_len() - 4)
     var dot = -1
     var i = 0
-    while i < stem.len():
-        if stem.substring(i, i + 1) == ".": dot = i
+    while i < stem.byte_len():
+        if stem.byte_at(i) == 46: dot = i
         i = i + 1
     val tag = stem.substring(dot + 1)
     var us = -1
     var j = 0
-    while j < tag.len():
-        if us < 0 and tag.substring(j, j + 1) == "_": us = j
+    while j < tag.byte_len():
+        if us < 0 and tag.byte_at(j) == 95: us = j
         j = j + 1
     if us < 0: return ("", "")
     (tag.substring(0, us), tag.substring(us + 1))
@@ -273,8 +294,8 @@ fn csm_policy_row_from(policy_text: text, path: text) -> text:
         if _csm_glob_match(pattern, norm): return algo
         # suffix match at every directory boundary (absolute paths)
         var i = 0
-        while i < norm.len():
-            if norm.substring(i, i + 1) == "/" and _csm_glob_match(pattern, norm.substring(i + 1)):
+        while i < norm.byte_len():
+            if norm.byte_at(i) == 47 and _csm_glob_match(pattern, norm.substring(i + 1)):
                 return algo
             i = i + 1
     ""
@@ -286,7 +307,7 @@ fn csm_policy_row_from(policy_text: text, path: text) -> text:
 pub fn csm_seal_add(path: text, content: text, algo: text) -> text:
     val target = csm_sidecar_path(path, algo, hash_hex(content, algo))
     if file_exists(target): return target
-    if not file_write(target, ""): return ""
+    if not file_write(target, csm_anchor_text(path)): return ""
     target
 
 pub fn csm_seal_prune(path: text, keep: text):

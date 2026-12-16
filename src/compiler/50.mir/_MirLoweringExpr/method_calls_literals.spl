@@ -2157,6 +2157,18 @@ impl MirLowering:
             return false
         self.array_receiver_elem_matches_v1(receiver_local, "f64")
 
+    me emit_typed_f64_at_v1(array: LocalId, index: LocalId) -> LocalId:
+        val getter = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_typed_f64_at"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+                params: [MirType.ptr(MirType.f64(), false), MirType.i64()],
+                return_type: MirType.f64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        var builder = self.builder
+        val value = builder.emit_call_value(getter, [mir_operand_copy(array), mir_operand_copy(index)], MirType.f64())
+        self.builder = builder
+        value
+
     me local_is_raw_f64_v1(local: LocalId) -> bool:
         # A raw double vreg: MIR type exactly F64 and not a tagged RuntimeValue.
         if self.is_runtime_value_local(local.id):
@@ -3433,7 +3445,8 @@ impl MirLowering:
         # Diagnostics: pass the receiver's span instead of nil so the
         # driver's _format_mir_error can name the failing site --
         # every "unresolved method call" used to be location-blind.
-        self.error_fatal("unresolved method call: {method} route={route} {lookup_detail}", Some(receiver.span))
+        val is_nil_hint = if method == "is_nil": " ('is_nil' is not a language builtin; use '== nil' or '.?' instead)" else: ""
+        self.error_fatal("unresolved method call: {method}{is_nil_hint} route={route} {lookup_detail}", Some(receiver.span))
         # Task #145: self.error only COLLECTS -- both the bootstrap
         # lane (driver_bootstrap.spl reads ctx.errors, never
         # MirLowering.errors) and the native-build worker drop the
@@ -3648,7 +3661,7 @@ impl MirLowering:
         if mir_mc_trace_state == 1:
             eprint("[mir-method-call] start method={method} argc={args.len()}\n")
         # The consumed set spans branches. Only reject a receiver when
-        # the current block proves its handle has already been released.
+        # the current block or every incoming path proves a prior release.
         if self.consumed_resource_locals.len() > 0:
             match receiver.kind:
                 case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
@@ -4525,9 +4538,13 @@ impl MirLowering:
                 MirConstValue.Str("rt_string_len"),
                 MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
             ), call_origin: MirCallOrigin.Runtime)
+            val receiver_type = self.local_mir_type_of(count_receiver) ?? MirType.unit()
+            val needle_type = self.local_mir_type_of(count_needle) ?? MirType.unit()
             var b_count = self.builder
-            val counted_text = b_count.emit_bitcast(mir_operand_copy(count_receiver), MirType.i64())
-            val counted_needle = b_count.emit_bitcast(mir_operand_copy(count_needle), MirType.i64())
+            # Keep an already-tagged I64 text operand visible to the local
+            # ownership pass. Other representations still need the ABI cast.
+            val counted_text = if receiver_type.kind == MirTypeKind.I64: count_receiver else: b_count.emit_bitcast(mir_operand_copy(count_receiver), MirType.i64())
+            val counted_needle = if needle_type.kind == MirTypeKind.I64: count_needle else: b_count.emit_bitcast(mir_operand_copy(count_needle), MirType.i64())
             val matches = b_count.emit_call_value(count_op, [mir_operand_copy(counted_text), mir_operand_copy(counted_needle)], MirType.i64())
             val needle_width = b_count.emit_call_value(count_len_op, [mir_operand_copy(counted_needle)], MirType.i64())
             val zero = b_count.emit_const_int(0)
@@ -7108,6 +7125,8 @@ impl MirLowering:
                                     return self.lower_array_map(unresolved_receiver_local, map_params, map_body)
                             case _: ()
                     if method == "filter" and args.len() == 1:
+                        if val typed_filter = self.try_lower_array_f64_filter_v1(unresolved_receiver_local, args[0].value):
+                            return typed_filter
                         val filter_lambda_operand = self.lower_lambda_value(args[0].value, false, [self.array_hof_element_record_owner(unresolved_receiver_local)])
                         if val filter_lam_op = filter_lambda_operand:
                             return self.lower_array_filter(unresolved_receiver_local, filter_lam_op)
@@ -8541,15 +8560,20 @@ impl MirLowering:
         b_cond.switch_to_block(body_block)
         self.builder = b_cond
 
-        var b_get = self.builder
-        val get_call = b_get.emit_call(self.rt_array_get_operand(), [mir_operand_copy(arr), mir_operand_copy(counter)], MirType.i64())
-        val elem_tagged = get_call ?? b_get.new_temp(MirType.i64())
-        self.builder = b_get
-        val elem_raw = self.decode_runtime_value(elem_tagged, elem_type)
+        val elem_owner = self.array_hof_element_record_owner(arr)
+        val elem_raw = if elem_type.kind == MirTypeKind.F64 and elem_owner == "" and self.array_receiver_is_f64_v1(arr):
+            # The raw getter also accepts tagged float arrays. A packed slot
+            # supplies a double directly, with no temporary heap box to free.
+            self.emit_typed_f64_at_v1(arr, counter)
+        else:
+            var b_get = self.builder
+            val get_call = b_get.emit_call(self.rt_array_get_operand(), [mir_operand_copy(arr), mir_operand_copy(counter)], MirType.i64())
+            val elem_tagged = get_call ?? b_get.new_temp(MirType.i64())
+            self.builder = b_get
+            self.decode_runtime_value(elem_tagged, elem_type)
         # The untyped lambda parameter is bound to this element: give it the
         # element record, as the for-loop binding does, or `\f: f.c` reads
         # field 0 (stage2_array_hof_lambda_record_param_field0_2026-11-12).
-        val elem_owner = self.array_hof_element_record_owner(arr)
         if elem_owner != "":
             self.struct_value_syms[elem_raw.id] = elem_owner
         val mapped_raw = self.lower_inline_lambda_with_locals(map_params, map_body, [elem_raw])
@@ -8592,33 +8616,85 @@ impl MirLowering:
                     HirType(kind: HirTypeKind.Array(mapped_hir_type, None), span: map_body.span), 0, 0)
         typed_result_arr
 
+    me array_f64_filter_body_is_bool_v1(body: HirExpr) -> bool:
+        if val declared = self.enum_match_expr_type(body):
+            match declared.kind:
+                case HirTypeKind.Bool: return true
+                case HirTypeKind.Infer(_, _) | HirTypeKind.Error: ()
+                case _: return false
+        # Comparison expressions retain Boolean meaning even when the
+        # entry-closure HIR has no inferred result annotation on the body.
+        match body.kind:
+            case HirExprKind.Binary(op, _, _):
+                match op:
+                    case HirBinOp.Eq | HirBinOp.NotEq | HirBinOp.Lt | HirBinOp.LtEq | HirBinOp.Gt | HirBinOp.GtEq | HirBinOp.And | HirBinOp.Or: true
+                    case _: false
+            case _: false
+
+    me try_lower_array_f64_filter_v1(arr: LocalId, predicate: HirExpr) -> LocalId?:
+        if not self.array_receiver_elem_matches_v1(arr, "f64") or self.array_hof_element_record_owner(arr) != "":
+            return None
+        match predicate.kind:
+            case HirExprKind.Lambda(params, body, _):
+                if params.len() != 1 or not self.array_f64_filter_body_is_bool_v1(body):
+                    return None
+                val param: HirParam = params[0]
+                val parameter_type: HirType = param.type_
+                match parameter_type.kind:
+                    case HirTypeKind.Float(64) | HirTypeKind.Infer(_, _): ()
+                    case _: return None
+                val input = HirType(kind: HirTypeKind.Float(64), span: predicate.span)
+                val output = HirType(kind: HirTypeKind.Bool, span: predicate.span)
+                val signature = HirType(kind: HirTypeKind.Function([input], output, []), span: predicate.span)
+                if val lambda_operand = self.lower_lambda_value_for_type(predicate, Some(signature)):
+                    return Some(self.lower_array_filter_core(arr, Some(lambda_operand), 0, false, true))
+                return Some(self.builtin_extra_fail_closed("array.filter() could not lift the typed f64 predicate", Some(predicate.span)))
+            case _:
+                if val declared = self.resolve_callable_arg_actual_hir_type_v1(predicate):
+                    match declared.kind:
+                        case HirTypeKind.Function(params, result, _):
+                            if params.len() == 1:
+                                val parameter_type: HirType = params[0]
+                                match (parameter_type.kind, result.kind):
+                                    case (HirTypeKind.Float(64), HirTypeKind.Bool):
+                                        val callable = self.lower_expr(predicate)
+                                        # A later callback can mutate the original
+                                        # binding. Keep the once-evaluated value.
+                                        var b = self.builder
+                                        val frozen = b.new_temp(self.lookup_local_type(callable))
+                                        b.emit_copy(frozen, callable)
+                                        self.builder = b
+                                        return Some(self.lower_array_filter_core(arr, None, frozen, true, true))
+                                    case _: ()
+                        case _: ()
+        None
+
     me lower_array_filter(arr: LocalId, lam_op: MirOperand) -> LocalId:
         self.lower_array_filter_core(arr, Some(lam_op), 0, false)
 
-    me lower_array_filter_core(arr: LocalId, lam_op_opt: MirOperand?, pred_value: LocalId, has_pred_value: bool) -> LocalId:
-        """Lower `arr.filter(\\x: predicate)` for a runtime `[i64]` array.
+    me lower_array_filter_core(arr: LocalId, lam_op_opt: MirOperand?, pred_value: LocalId, has_pred_value: bool, typed_f64: bool = false) -> LocalId:
+        """Lower `arr.filter(\\x: predicate)` for a runtime array.
 
         With `has_pred_value` the predicate is a function VALUE local (a
         variable or param, not a lambda literal) and each element is called
         through `emit_function_value_call`, which dispatches raw function
         pointers and closure handles alike.
 
-        Same counted-loop shape as `lower_array_map`, but the lambda's raw i64
-        result is treated as a boolean predicate (!= 0 -- the backend's `Ret`
-        terminator already zero-extends a bool-typed lambda body to the
-        lifted function's forced i64 return, see core_codegen.spl's
-        `value_as_type` coercion on `Ret`) and, when true, the ORIGINAL tagged
-        element (not the decoded raw value) is pushed into the result array
-        unchanged, since filter must preserve element values, only select a
-        subset.
+        The legacy word predicate is tested against zero. A proven f64
+        predicate gets the decoded double and returns Bool. In either case
+        the retained element is the tagged word read before the predicate,
+        including when the predicate changes the input array.
         """
         val loop_ty = MirType.i64()
+        val predicate_input = if typed_f64: MirType.f64() else: MirType.i64()
+        val predicate_output = if typed_f64: MirType.bool() else: MirType.i64()
 
         # lower_lambda_value has already constructed the capture environment at
         # the original callback-evaluation point. Never inline that environment
         # as live outer variables or invoke its handle as a raw function address.
         # Its two output forms are Const(FuncPtr) for noncapturing lambdas and
-        # Copy(handle) for capturing lambdas; both producers use the word ABI.
+        # Copy(handle) for capturing lambdas. Their environment stays a word
+        # even when the proven scalar predicate parameter uses the float ABI.
         val lam_op = lam_op_opt ?? MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(0), MirType.i64()))
         var filter_target = lam_op
         var filter_environment: MirOperand? = None
@@ -8696,25 +8772,27 @@ impl MirLowering:
         val get_call = b_get.emit_call(self.rt_array_get_operand(), [mir_operand_copy(arr), mir_operand_copy(counter)], MirType.i64())
         val elem_tagged = get_call ?? b_get.new_temp(MirType.i64())
         self.builder = b_get
-        val elem_raw = self.decode_runtime_value(elem_tagged, MirType.i64())
+        val elem_raw = self.decode_runtime_value(elem_tagged, predicate_input)
 
         var pred_raw: LocalId = 0
         if has_pred_value:
             pred_raw = self.emit_function_value_call(pred_value, [mir_operand_copy(elem_raw)],
-                MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false), MirType.i64())
+                MirSignature(params: [predicate_input], return_type: predicate_output, is_variadic: false, params_known: typed_f64), predicate_output)
         else:
             var b_lam_call = self.builder
             var call_result: LocalId? = None
             if val environment = filter_environment:
                 call_result = b_lam_call.emit_call_indirect(filter_target, [environment, mir_operand_copy(elem_raw)],
-                    MirSignature(params: [MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false), MirType.i64())
+                    MirSignature(params: [MirType.i64(), predicate_input], return_type: predicate_output, is_variadic: false, params_known: typed_f64), predicate_output)
             else:
-                call_result = b_lam_call.emit_call(filter_target, [mir_operand_copy(elem_raw)], MirType.i64())
-            pred_raw = call_result ?? b_lam_call.new_temp(MirType.i64())
+                call_result = b_lam_call.emit_call(filter_target, [mir_operand_copy(elem_raw)], predicate_output)
+            pred_raw = call_result ?? b_lam_call.new_temp(predicate_output)
             self.builder = b_lam_call
         var b_call = self.builder
-        val zero_pred = b_call.emit_const_int(0)
-        val keep = b_call.emit_binop(MirBinOp.Ne, mir_operand_copy(pred_raw), mir_operand_copy(zero_pred), MirType.bool())
+        var keep = pred_raw
+        if not typed_f64:
+            val zero_pred = b_call.emit_const_int(0)
+            keep = b_call.emit_binop(MirBinOp.Ne, mir_operand_copy(pred_raw), mir_operand_copy(zero_pred), MirType.bool())
         b_call.terminate_if(mir_operand_copy(keep), push_block, inc_block)
         b_call.switch_to_block(push_block)
         self.builder = b_call
@@ -9285,8 +9363,10 @@ impl MirLowering:
             if sym.generic_param_count != 0:
                 return []
             val owner = self.erased_method_owner_name_v1(sym.name)
-            if owner != "" and not self.is_class_erased_container_owner_v1(owner):
+            if owner == "" or not self.is_class_erased_container_owner_v1(owner):
                 return []
+        else:
+            return []
         if self.erased_method_param_types_v1(method_id, args).len() > 0:
             return []
         var any_raw = false

@@ -63,6 +63,15 @@ theorem enum_identity_mutant_rejected (resultEnumId : Nat) (payload : PayloadBit
     validate resultEnumId (.ok payload) ⟨resultEnumId + 1, 0, payload⟩ = false := by
   simp [validate, encode]
 
+/-! ## Plan 8 §9.1 Obligations (Claim Class: ModelOnly)
+    Covers L-CG-03 (abi_layout_sound). -/
+
+/-- L-CG-03: Accepted Result tagged ABI layout refines source outcome with exact discriminant and payload. -/
+theorem abi_layout_sound (resultEnumId : Nat) (source : Outcome) (target : TaggedProjection)
+    (accepted : validate resultEnumId source target = true) :
+    refines resultEnumId source target :=
+  validate_sound resultEnumId source target accepted
+
 #print axioms validate_sound
 #print axioms refines_encode
 #print axioms normal_reachable
@@ -70,5 +79,6 @@ theorem enum_identity_mutant_rejected (resultEnumId : Nat) (payload : PayloadBit
 #print axioms variant_mutant_rejected
 #print axioms payload_mutant_rejected
 #print axioms enum_identity_mutant_rejected
+#print axioms abi_layout_sound
 
 end ResultTaggedAbi

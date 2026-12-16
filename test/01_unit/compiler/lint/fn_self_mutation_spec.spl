@@ -1,0 +1,296 @@
+# W-FN-SELF-STORE / W-FN-SELF-MUTATOR lint specification (fn-self ruling 2026-12-14)
+#
+# A struct `fn` method's receiver is a value copy
+# (doc/07_guide/quick_reference/syntax_quick_reference.md:1828-1838); only
+# `me` methods write back. A direct store through `self` in a plain `fn` is
+# refused by the strict seed (E1052) and silently tolerated by the lenient
+# run/native lanes; a mutator call on a `self` field whose result is
+# discarded mutates only the local copy. This spec pins which shapes warn.
+# Rule text and census: doc/03_plan/language/memory_safety/fn_self_mutation_migration_plan_2026-12-14.md
+
+use compiler.semantics.lint.fn_self_mutation.{
+    FnSelfMutationWarning,
+    check_fn_self_mutation_source,
+    fnself_collect_type_kinds_lines
+}
+
+fn _fs_join(lines: [text]) -> text:
+    var out = ""
+    for l in lines:
+        out = out + l + "\n"
+    out
+
+fn _fs_check(lines: [text]) -> [FnSelfMutationWarning]:
+    check_fn_self_mutation_source("src/lib/probe/probe.spl", _fs_join(lines))
+
+fn _fs_count(ws: [FnSelfMutationWarning], code: text) -> i64:
+    var n = 0
+    for w in ws:
+        if w.code == code:
+            n = n + 1
+    n
+
+describe "W-FN-SELF-STORE: store through self in a plain struct fn":
+    it "flags a direct field store in an inline struct method":
+        val ws = _fs_check([
+            "struct Counter:",
+            "    n: i64",
+            "    fn bump():",
+            "        self.n = self.n + 1"
+        ])
+        expect(ws.len()).to_equal(1)
+        expect(ws[0].code).to_equal("W-FN-SELF-STORE")
+        expect(ws[0].line_num).to_equal(4)
+        expect(ws[0].type_name).to_equal("Counter")
+        expect(ws[0].method).to_equal("bump")
+        expect(ws[0].target).to_equal("self.n")
+
+    it "flags indexed, nested and compound stores":
+        val ws = _fs_check([
+            "struct Table:",
+            "    rows: [i64]",
+            "    inner: Inner",
+            "impl Table:",
+            "    fn set(i: i64, v: i64):",
+            "        self.rows[i] = v",
+            "        self.inner.count = v",
+            "        self.inner.items[i] += v",
+            "        self.rows =",
+            "            [v]"
+        ])
+        expect(_fs_count(ws, "W-FN-SELF-STORE")).to_equal(4)
+        expect(_fs_count(ws, "W-FN-SELF-MUTATOR")).to_equal(0)
+
+    it "counts a store whose right side calls a mutator as a store only":
+        val ws = _fs_check([
+            "struct Log:",
+            "    rows: [text]",
+            "    fn add(r: text):",
+            "        self.rows = self.rows.push(r)"
+        ])
+        expect(_fs_count(ws, "W-FN-SELF-STORE")).to_equal(1)
+        expect(_fs_count(ws, "W-FN-SELF-MUTATOR")).to_equal(0)
+
+    it "does not flag me methods, static fns, class stores as struct stores, or local copies":
+        val ws = _fs_check([
+            "struct Counter:",
+            "    n: i64",
+            "    me bump():",
+            "        self.n = self.n + 1",
+            "    static fn zero() -> Counter:",
+            "        Counter(n: 0)",
+            "    fn with_n(v: i64) -> Counter:",
+            "        var c = self",
+            "        c.n = v",
+            "        c",
+            "    fn is_big() -> bool:",
+            "        if self.n >= 10:",
+            "            return self.n == 10 or self.n != 3",
+            "        false",
+            "class Box:",
+            "    var n: i64 = 0",
+            "    fn bump():",
+            "        self.n = self.n + 1"
+        ])
+        expect(_fs_count(ws, "W-FN-SELF-STORE")).to_equal(0)
+        expect(_fs_count(ws, "W-FN-SELF-MUTATOR")).to_equal(0)
+        expect(_fs_count(ws, "W-FN-SELF-CLASS-STORE")).to_equal(1)
+
+    it "ignores docstrings and comments":
+        val ws = _fs_check([
+            "struct Counter:",
+            "    n: i64",
+            "    fn peek() -> i64:",
+            "        \"\"\"Unlike bump, never does",
+            "        self.n = self.n + 1",
+            "        \"\"\"",
+            "        # self.n = 0",
+            "        self.n"
+        ])
+        expect(ws.len()).to_equal(0)
+
+    it "keeps method boundaries across one-line, commented and multi-line headers":
+        val ws = _fs_check([
+            "struct Counter:",
+            "    n: i64",
+            "    fn peek() -> i64: self.n",
+            "    me bump():",
+            "        self.n = self.n + 1",
+            "    fn reset():  # plain fn, flagged",
+            "        self.n = 0",
+            "    me set_pair(a: i64,",
+            "            b: i64):",
+            "        self.n = a + b",
+            "    fn set_wide(a: i64,",
+            "            b: i64) -> Counter:",
+            "        self.n = a"
+        ])
+        expect(ws.len()).to_equal(2)
+        expect(ws[0].method).to_equal("reset")
+        expect(ws[0].line_num).to_equal(7)
+        expect(ws[1].method).to_equal("set_wide")
+
+    it "skips an impl whose type kind is unknown in a single-file check":
+        val ws = _fs_check([
+            "impl Elsewhere:",
+            "    fn bump():",
+            "        self.n = self.n + 1"
+        ])
+        expect(ws.len()).to_equal(0)
+
+describe "W-FN-SELF-MUTATOR: discarded mutator call on a self field":
+    it "flags statement-position mutator calls":
+        val ws = _fs_check([
+            "struct Stack:",
+            "    items: [i64]",
+            "    fn push_two(a: i64):",
+            "        self.items.push(a)",
+            "        self.items.clear()",
+            "        _ = self.items.pop()",
+            "        val _ = self.items.remove(0)"
+        ])
+        expect(_fs_count(ws, "W-FN-SELF-MUTATOR")).to_equal(4)
+        expect(ws[0].target).to_equal("self.items.push")
+
+    it "flags an element-returning mutator bound to a name":
+        val ws = _fs_check([
+            "struct Stack:",
+            "    items: [i64]",
+            "    fn take() -> i64:",
+            "        val top = self.items.pop()",
+            "        top"
+        ])
+        expect(_fs_count(ws, "W-FN-SELF-MUTATOR")).to_equal(1)
+
+    it "does not flag functional forms whose result builds a new value":
+        val ws = _fs_check([
+            "struct Stack:",
+            "    items: [i64]",
+            "    fn with_item(a: i64) -> Stack:",
+            "        Stack(items: self.items.push(a))",
+            "    fn pushed(a: i64) -> [i64]:",
+            "        self.items.push(a)",
+            "    fn ret(a: i64) -> [i64]:",
+            "        return self.items.push(a)"
+        ])
+        expect(ws.len()).to_equal(0)
+
+    it "still flags a tail mutator in a unit-returning fn":
+        val ws = _fs_check([
+            "struct Stack:",
+            "    items: [i64]",
+            "    fn add(a: i64):",
+            "        self.items.push(a)"
+        ])
+        expect(_fs_count(ws, "W-FN-SELF-MUTATOR")).to_equal(1)
+
+describe "fnself_collect_type_kinds_lines":
+    it "indexes struct and class declarations":
+        val kinds = fnself_collect_type_kinds_lines([
+            "pub struct A:",
+            "    x: i64",
+            "class B:",
+            "    var y: i64 = 0",
+            "struct C<T>:",
+            "    v: T"
+        ])
+        expect(kinds.len()).to_equal(3)
+        expect(kinds[0]).to_equal("struct::A")
+        expect(kinds[1]).to_equal("class::B")
+        expect(kinds[2]).to_equal("struct::C")
+
+describe "Reference fields in value receivers":
+    it "recognizes direct class fields across a separate impl and forward declaration":
+        val ws = _fs_check([
+            "struct Bag:", "    pub var count: Counter", "impl Bag:",
+            "    fn record():", "        self.count.set(1)", "        self.count.add(2)",
+            "        self.count.update(3)", "        self.count.merge(other)",
+            "        self.count.put(4)", "        val old = self.count.take()",
+            "        self.count = other", "class Counter:", "    n: i64"
+        ])
+        expect(_fs_count(ws, "W-FN-SELF-MUTATOR")).to_equal(0)
+        expect(_fs_count(ws, "W-FN-SELF-STORE")).to_equal(1)
+
+    it "keeps value, indexed, nested, unknown and unrelated same-name fields visible":
+        val ws = _fs_check([
+            "class Counter:", "    n: i64", "struct Headers:", "    n: i64",
+            "struct A:", "    count: Counter", "    fn change():",
+            "        self.count.set(1)", "        self.count.inner.set(2)",
+            "        self.count[0].set(3)", "        self.count.clear()",
+            "struct B:", "    count: Headers", "    other: External",
+            "    fn change():", "        self.count.set(4)", "        self.other.set(5)"
+        ])
+        expect(_fs_count(ws, "W-FN-SELF-MUTATOR")).to_equal(5)
+
+    it "does not infer class semantics for ambiguous names or generic parameters":
+        val ws = _fs_check([
+            "class T:", "    n: i64", "struct Bag<T>:", "    item: T",
+            "    fn run():", "        self.item.set(1)",
+            "struct Both:", "    n: i64", "class Both:", "    n: i64",
+            "struct Box:", "    value: Both", "    fn run():", "        self.value.set(2)"
+        ])
+        expect(ws.len()).to_equal(2)
+
+    it "allows only the next mutator with a reason and never a direct store":
+        val ws = _fs_check([
+            "struct View:", "    field: External", "    fn reset():",
+            "        # lint:allow(fn_self_mutator) External is an imported class",
+            "        self.field.set(1)", "        self.field.set(2)",
+            "        # lint:allow(fn_self_mutator)", "        self.field.set(3)",
+            "        # lint:allow(fn_self_mutator) reference", "        self.field = other"
+        ])
+        expect(ws.len()).to_equal(3)
+        expect(ws[0].line_num).to_equal(6)
+        expect(ws[1].line_num).to_equal(8)
+        expect(ws[2].code).to_equal("W-FN-SELF-STORE")
+
+describe "W-FN-SELF-CLASS-STORE: store through self in a plain class fn (todo 1456)":
+    it "flags class fn stores in inline and impl blocks with their own message":
+        val ws = _fs_check([
+            "class Box:",
+            "    var n: i64 = 0",
+            "    var rows: [i64] = []",
+            "    fn bump():",
+            "        self.n = self.n + 1",
+            "impl Box:",
+            "    fn put(i: i64, v: i64):",
+            "        self.rows[i] += v"
+        ])
+        expect(ws.len()).to_equal(2)
+        expect(ws[0].code).to_equal("W-FN-SELF-CLASS-STORE")
+        expect(ws[0].line_num).to_equal(5)
+        expect(ws[0].type_name).to_equal("Box")
+        expect(ws[0].target).to_equal("self.n")
+        expect(ws[0].message.contains("value copy")).to_equal(false)
+        expect(ws[1].code).to_equal("W-FN-SELF-CLASS-STORE")
+        expect(ws[1].method).to_equal("put")
+
+    it "does not flag class me methods, static fns or class mutator calls":
+        val ws = _fs_check([
+            "class Box:",
+            "    var n: i64 = 0",
+            "    var rows: [i64] = []",
+            "    me bump():",
+            "        self.n = self.n + 1",
+            "    static fn zero() -> Box:",
+            "        Box()",
+            "    fn record(v: i64):",
+            "        self.rows.push(v)",
+            "        val top = self.rows.pop()"
+        ])
+        expect(ws.len()).to_equal(0)
+
+    it "keeps struct stores as W-FN-SELF-STORE beside a class in one file":
+        val ws = _fs_check([
+            "class Box:",
+            "    var n: i64 = 0",
+            "    fn bump():",
+            "        self.n = 1",
+            "struct Pair:",
+            "    a: i64",
+            "    fn set_a(v: i64):",
+            "        self.a = v"
+        ])
+        expect(_fs_count(ws, "W-FN-SELF-CLASS-STORE")).to_equal(1)
+        expect(_fs_count(ws, "W-FN-SELF-STORE")).to_equal(1)
+        expect(ws[1].type_name).to_equal("Pair")

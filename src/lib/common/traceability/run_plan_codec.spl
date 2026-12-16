@@ -34,16 +34,32 @@ fn _run_plan_text_field(fields: Dict<text, SdnValue>, name: text) -> Result<text
         case SdnValue.String(value): Ok(value)
         case _: Err("trace run plan field must be text: " + name)
 
+fn _run_plan_case_names(has_source_digest: bool) -> [text]:
+    var names = ["case_id", "test_path", "case_name", "test_definition_id", "lane_id"]
+    if has_source_digest:
+        names.push("source_sha256")
+    names
+
 pub fn encode_trace_run_plan(plan: TraceRunPlan) -> Result<text, text>:
     validate_trace_run_plan(plan)?
+    var has_source_digest = false
+    for planned in plan.cases:
+        if planned.source_sha256 != "":
+            has_source_digest = true
+            break
+    val schema = if has_source_digest: "simple.trace.run-plan/v2" else: "simple.trace.run-plan/v1"
+    val case_names = _run_plan_case_names(has_source_digest)
     var cases: [SdnValue] = []
     for planned in plan.cases:
-        cases.push(_run_plan_record(
-            ["case_id", "test_path", "case_name", "test_definition_id", "lane_id"],
-            [_run_plan_text(planned.case_id), _run_plan_text(planned.test_path), _run_plan_text(planned.case_name), _run_plan_text(planned.test_definition_id), _run_plan_text(planned.lane_id)]))
+        var values = [_run_plan_text(planned.case_id), _run_plan_text(planned.test_path),
+            _run_plan_text(planned.case_name), _run_plan_text(planned.test_definition_id),
+            _run_plan_text(planned.lane_id)]
+        if has_source_digest:
+            values.push(_run_plan_text(planned.source_sha256))
+        cases.push(_run_plan_record(case_names, values))
     val root = _run_plan_record(
         ["schema", "run_id", "subject_id", "configuration_id", "expectation_id", "binary_id", "cases"],
-        [_run_plan_text("simple.trace.run-plan/v1"), _run_plan_text(plan.run_id), _run_plan_text(plan.subject_id), _run_plan_text(plan.configuration_id), _run_plan_text(plan.expectation_id), _run_plan_text(plan.binary_id), SdnValue.Array(cases)])
+        [_run_plan_text(schema), _run_plan_text(plan.run_id), _run_plan_text(plan.subject_id), _run_plan_text(plan.configuration_id), _run_plan_text(plan.expectation_id), _run_plan_text(plan.binary_id), SdnValue.Array(cases)])
     val encoded = sdn_encode_canonical(root)
     if encoded.byte_len() > 1048576:
         return Err("trace run plan document exceeds 1 MiB")
@@ -55,22 +71,34 @@ pub fn decode_trace_run_plan(source: text) -> Result<TraceRunPlan, text>:
     if parsed.2.len() > 0:
         return Err("invalid or duplicate trace run plan fields")
     val fields = _run_plan_checked_record(parsed.0, ["schema", "run_id", "subject_id", "configuration_id", "expectation_id", "binary_id", "cases"])?
-    if _run_plan_text_field(fields, "schema")? != "simple.trace.run-plan/v1":
+    val schema = _run_plan_text_field(fields, "schema")?
+    val source_digest_required = schema == "simple.trace.run-plan/v2"
+    if schema != "simple.trace.run-plan/v1" and not source_digest_required:
         return Err("unsupported trace run plan schema")
     val case_values = match fields["cases"]:
         case SdnValue.Array(values): values
         case _: return Err("trace run plan cases must be an SDN array")
     if case_values.len() > 65536:
         return Err("trace run plan exceeds 65536 planned cases")
+    val case_names = _run_plan_case_names(source_digest_required)
+    var found_source_digest = false
     var cases: [TracePlannedCase] = []
     for item in case_values:
-        val case_fields = _run_plan_checked_record(item, ["case_id", "test_path", "case_name", "test_definition_id", "lane_id"])?
+        val case_fields = _run_plan_checked_record(item, case_names)?
+        var source_sha256 = ""
+        if source_digest_required:
+            source_sha256 = _run_plan_text_field(case_fields, "source_sha256")?
+            if source_sha256 != "":
+                found_source_digest = true
         cases.push(TracePlannedCase(
             case_id: _run_plan_text_field(case_fields, "case_id")?,
             test_path: _run_plan_text_field(case_fields, "test_path")?,
             case_name: _run_plan_text_field(case_fields, "case_name")?,
             test_definition_id: _run_plan_text_field(case_fields, "test_definition_id")?,
-            lane_id: _run_plan_text_field(case_fields, "lane_id")?))
+            lane_id: _run_plan_text_field(case_fields, "lane_id")?,
+            source_sha256: source_sha256))
+    if source_digest_required and not found_source_digest:
+        return Err("unsupported trace run plan schema: v2 requires a nonempty source_sha256")
     val plan = TraceRunPlan(
         run_id: _run_plan_text_field(fields, "run_id")?,
         subject_id: _run_plan_text_field(fields, "subject_id")?,

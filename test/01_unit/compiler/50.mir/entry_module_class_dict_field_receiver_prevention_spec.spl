@@ -1,0 +1,53 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# Entry-module class Dict-field and impl receiver prevention
+Bug: native_entry_class_impl_method_unresolved_2026-11-06 -- same-module class
+and impl instance methods failed MIR lowering when `struct_method_syms[k].id`
+was miscompiled in native stage3 (fixed by PR #7107 / afcd87b740).
+Prevention: verify sibling receiver shapes on entry-module classes with Dict
+fields and impl blocks (multi-dict fields, returned class receiver, parameter
+receiver, and self-method dispatch) lower cleanly without unresolved errors.
+"""
+
+# @tag: unit, compiler, mir
+
+use std.spec
+use compiler.common.config.Logger
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+
+fn lower_entry_errors(src: text) -> [text]:
+    val file = "testdata/entry_module_class_dict_prevention.spl"
+    val parsed = parse_full_frontend(src, file, "entry_module_class_dict_prevention", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(file)
+    val hir = hir_lowering.lower_module(parsed)
+    val target_context = driver_mir_target_context(driver_core_compile_options_default())
+    var lowering = MirLowering.new_for_target(hir.symbols, target_context)
+    val mir = lowering.lower_module(hir)
+    var errors: [text] = []
+    for e in hir_lowering.errors:
+        errors.push("HIR: " + e.message)
+    for e in lowering.errors:
+        errors.push("MIR: " + e.message)
+    errors
+
+describe "entry-module class dict-field and impl receiver prevention":
+    it "resolves multiple Dict fields mutated across separate impl methods":
+        val src = "class Registry:\n    scores: Dict<text, i64>\n    labels: Dict<text, text>\n\nimpl Registry:\n    me record(k: text, score: i64, label: text):\n        self.scores[k] = score\n        self.labels[k] = label\n    fn score_of(k: text) -> i64:\n        if self.scores.contains_key(k):\n            return self.scores[k]\n        0\n\nfn main() -> i64:\n    var reg = Registry(scores: {}, labels: {})\n    reg.record(\"k\", 42, \"ok\")\n    reg.score_of(\"k\")\n"
+        expect(lower_entry_errors(src).join(" | ")).to_equal("")
+
+    it "resolves impl method called directly on a free-function class return":
+        val src = "class Holder:\n    names: Dict<text, i64>\n\nimpl Holder:\n    me put(k: text, v: i64):\n        self.names[k] = v\n    fn get_or(k: text, fallback: i64) -> i64:\n        if self.names.contains_key(k):\n            return self.names[k]\n        fallback\n\nfn make_holder() -> Holder:\n    var h = Holder(names: {})\n    h.put(\"init\", 9)\n    h\n\nfn main() -> i64:\n    make_holder().get_or(\"init\", -1)\n"
+        expect(lower_entry_errors(src).join(" | ")).to_equal("")
+
+    it "resolves impl methods on a class parameter receiver":
+        val src = "class Cache:\n    entries: Dict<text, i64>\n\nimpl Cache:\n    me set_entry(k: text, v: i64):\n        self.entries[k] = v\n    fn has_entry(k: text) -> bool:\n        self.entries.contains_key(k)\n\nfn update_cache(c: Cache) -> i64:\n    c.set_entry(\"x\", 7)\n    if c.has_entry(\"x\"):\n        return 1\n    0\n"
+        expect(lower_entry_errors(src).join(" | ")).to_equal("")
+
+    it "resolves self-dispatch between impl methods with Dict fields":
+        val src = "class Ledger:\n    totals: Dict<text, i64>\n\nimpl Ledger:\n    me put(k: text, v: i64):\n        self.totals[k] = v\n    me add_pair(k1: text, k2: text):\n        self.put(k1, 1)\n        self.put(k2, 2)\n\nfn main() -> i64:\n    var l = Ledger(totals: {})\n    l.add_pair(\"a\", \"b\")\n    l.totals.len()\n"
+        expect(lower_entry_errors(src).join(" | ")).to_equal("")

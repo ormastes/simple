@@ -1,0 +1,92 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# Driver: metadata-only class objectless admission prevention
+
+Prevention spec for `native_metadata_only_class_objectless_2026_11_07`:
+Covers `driver_native_parser_classes_are_metadata_only_v1`,
+`driver_native_parser_can_persist_objectless`, and
+`driver_native_retained_objectless_proofs` across array/dictionary field-default
+metadata classes as well as negative admission guards (methods, unknown
+attributes, volatile/fixed-address fields, actors).
+"""
+# @tag: unit, compiler, driver
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.core.parser.{par_had_error_get}
+use compiler.hir.hir_lowering.module_surface.{ModuleSurfaceParserOwner, module_surface_canonical_path}
+use compiler.driver.driver_native_objectless_proof.{
+    driver_native_parser_classes_are_metadata_only_v1,
+    driver_native_parser_can_persist_objectless,
+    driver_native_objectless_proof_key,
+    driver_native_retained_objectless_proofs
+}
+
+fn owner_for(source: text, name: text) -> ModuleSurfaceParserOwner:
+    val parsed = parse_full_frontend(source, "test/fixtures/{name}.spl", name, Logger(level: 0))
+    expect(par_had_error_get()).to_equal(false)
+    ModuleSurfaceParserOwner.new(parsed)
+
+describe "metadata-only class objectless classification prevention":
+    it "admits field-default array and dictionary classes as metadata-only":
+        val empty_arr = owner_for("class EmptyArr:\n    values: [i64] = []\n", "empty_arr")
+        expect(driver_native_parser_classes_are_metadata_only_v1(empty_arr)).to_equal(true)
+        expect(driver_native_parser_can_persist_objectless(empty_arr)).to_equal(true)
+
+        val nonempty_arr = owner_for("class NonemptyArr:\n    values: [i64] = [11, 23, 37]\n", "nonempty_arr")
+        expect(driver_native_parser_classes_are_metadata_only_v1(nonempty_arr)).to_equal(true)
+        expect(driver_native_parser_can_persist_objectless(nonempty_arr)).to_equal(true)
+
+        val dict_cls = owner_for("class DictDefault:\n    values: Dict<text, i64> = {\"left\": 11, \"right\": 23}\n", "dict_cls")
+        expect(driver_native_parser_classes_are_metadata_only_v1(dict_cls)).to_equal(true)
+        expect(driver_native_parser_can_persist_objectless(dict_cls)).to_equal(true)
+
+    it "rejects callable classes, functions, constants, and trait default bodies":
+        val callable = owner_for("class Callable:\n    x: i64 = 17\n    fn read() -> i64:\n        self.x\n", "callable")
+        expect(driver_native_parser_can_persist_objectless(callable)).to_equal(false)
+
+        val impl_cls = owner_for("class ImplCls:\n    x: i64 = 1\n\nimpl ImplCls:\n    fn get() -> i64:\n        self.x\n", "impl_cls")
+        expect(driver_native_parser_can_persist_objectless(impl_cls)).to_equal(false)
+
+        val fn_mod = owner_for("fn answer() -> i64: 42\n", "fn_mod")
+        expect(driver_native_parser_can_persist_objectless(fn_mod)).to_equal(false)
+
+        val const_mod = owner_for("val answer = 42\n", "const_mod")
+        expect(driver_native_parser_can_persist_objectless(const_mod)).to_equal(false)
+
+        val trait_body = owner_for("trait Named:\n    fn label() -> text:\n        \"label\"\n", "trait_body")
+        expect(driver_native_parser_can_persist_objectless(trait_body)).to_equal(false)
+
+    it "admits @repr/@packed/@align metadata classes and rejects non-empty impls":
+        val aligned = owner_for("@align(8)\nclass AlignedMeta:\n    values: [i64] = [1]\n", "aligned_meta")
+        expect(driver_native_parser_classes_are_metadata_only_v1(aligned)).to_equal(true)
+        expect(driver_native_parser_can_persist_objectless(aligned)).to_equal(true)
+
+        val repr_cls = owner_for("@repr(\"C\")\nclass ReprMeta:\n    count: i64 = 0\n", "repr_meta")
+        expect(driver_native_parser_classes_are_metadata_only_v1(repr_cls)).to_equal(true)
+        expect(driver_native_parser_can_persist_objectless(repr_cls)).to_equal(true)
+
+        val generic_enum = owner_for("enum Boxed<T>:\n    Item(T)\n\nimpl<T> Boxed<T>:\n    fn tag() -> i64: 1\n", "gen_enum")
+        expect(driver_native_parser_can_persist_objectless(generic_enum)).to_equal(true)
+
+        val concrete_impl = owner_for("class DataOnly:\n    x: i64 = 3\n\nimpl DataOnly:\n    fn val_x() -> i64: self.x\n", "concrete_impl")
+        expect(driver_native_parser_can_persist_objectless(concrete_impl)).to_equal(false)
+
+    it "persists retained objectless proof only for metadata-only class modules":
+        val meta_src = "class Meta:\n    items: [i64] = [1, 2]\n"
+        val call_src = "class Live:\n    fn ping() -> i64: 1\n"
+        val meta_path = module_surface_canonical_path("test/fixtures/meta.spl")
+        val call_path = module_surface_canonical_path("test/fixtures/call.spl")
+        val meta_parsed = parse_full_frontend(meta_src, meta_path, "meta", Logger(level: 0))
+        val call_parsed = parse_full_frontend(call_src, call_path, "call", Logger(level: 0))
+        val proofs = driver_native_retained_objectless_proofs(
+            {"meta": meta_parsed, "call": call_parsed},
+            [
+                SourceFile(path: meta_path, authored_path: meta_path, content: meta_src, module_name: "meta"),
+                SourceFile(path: call_path, authored_path: call_path, content: call_src, module_name: "call")
+            ]
+        )
+        expect(proofs.has(driver_native_objectless_proof_key("meta", meta_path))).to_equal(true)
+        expect(proofs.has(driver_native_objectless_proof_key("call", call_path))).to_equal(false)

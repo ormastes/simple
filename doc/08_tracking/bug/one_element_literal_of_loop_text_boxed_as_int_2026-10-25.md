@@ -1,6 +1,6 @@
 # One-element literal `[attr]` of a loop text var boxed as int (2026-10-25)
 
-Status: wait-verify (2026-12-08 ARM64 audit; current 50.mir lowers the shape cleanly, `native_interface_slice.spl` workaround still active pending rebuilt Stage-2 native verification).
+Status: closed (verified on rc-1.0.0-rc.74 LLVM)
 
 ## Symptom
 Phase 3 gen-2 self-build (run-28g2 attempt d, compiler gen-1b `S/r27/g2/simple.g1b`,
@@ -46,3 +46,10 @@ it needs the rebuilt producer. No in-lane change.
 - `test/01_unit/compiler/driver/native_interface_slice_trailing_attr_spec.spl` (`--mode=interpreter`): `1 total, 1 passed, 0 failed` (`outcome=OK`).
 - `test/01_unit/compiler/50.mir/stage2_workaround_shapes_current_source_spec.spl` (`--mode=interpreter`): fixed `"testdata.s2shape"` module name mismatch (resolving `E-BACKEND-LLVM-CALL-ORIGIN`), yielding `5 total, 4 passed, 1 failed` (both `one_element_literal_of_loop_text_boxed_as_int` examples PASS; the 1 remaining failure is the separate `mir_aggregate_trace_array_receiver` example checking `rt_array_len`).
 - Status `wait-verify`: rebuilt Stage-2 native verification without the `native_interface_slice.spl` alias workaround remains pending.
+
+## 2026-12-14 rc-74 LLVM native verification receipt (closed)
+- Workaround retirement (`ef66098e430`, removing `attr_text` in `src/compiler/80.driver/cache/native_interface_slice.spl`) and MIR prevention spec (`16bd1098ae2`) are ancestors of `rc-1.0.0-rc.74` (`da3618d33f`); zero `@workaround` markers in `src/`.
+- Native `rc-74` LLVM (`--backend llvm --entry-closure --threads 2 --source src/lib`): `test/fixtures/native_stage2_workaround_shapes/loop_text_one_element_literal.spl` `BUILD_EXIT=0` (`1:36.92`, max RSS `622156 kB`), `RUN_EXIT=0` (`0:00.00`, max RSS `1060 kB`), stdout `@last:@last` / `2`.
+- Interpreter specs (`--mode=interpreter`):
+  - `test/01_unit/compiler/driver/native_interface_slice_trailing_attr_spec.spl`: `1/1` PASS.
+  - `test/01_unit/compiler/50.mir/loop_text_one_element_literal_mir_spec.spl`: `5/5` PASS.

@@ -1,0 +1,307 @@
+# CSO-02: Target placement independence, host picker guards, drafts, broadcast & keyboard/mouse parity.
+# @cover src/app/llm_caret/workbench/host_picker.spl
+# @cover src/app/llm_caret/workbench/session_launcher.spl
+# @cover src/app/llm_caret/workbench/mouse_router.spl
+# @req REQ-CSO-02
+
+use std.spec.*
+use app.llm_caret.workbench.mouse_router.{
+    CaretMouseKindV1, CaretMouseButtonV1, CaretMouseEventV1, CaretUiActionV1,
+    caret_rect_v1, new_mouse_router_state_v1, route_mouse_event_v1
+}
+use app.llm_caret.workbench.host_picker.{
+    CaretHostEntryV1, CaretHostPickerStateV1, new_host_picker_state_v1,
+    host_picker_open_v1, host_picker_on_controller_connected_v1,
+    host_picker_select_session_v1, host_can_select_for_placement_v1,
+    host_target_requires_orchestration_v1, host_picker_select_target_v1,
+    host_display_label_v1, host_cpu_pct_text_v1, host_ram_text_v1,
+    host_disk_free_text_v1, host_cores_threads_text_v1,
+    host_availability_tag_v1, render_host_picker_modal_v1,
+    render_host_details_panel_v1, host_picker_key_action_v1
+}
+use app.llm_caret.workbench.session_launcher.{
+    CaretSavedHostProfileV1, CaretSessionRowV1, CaretSessionLauncherStateV1,
+    new_session_launcher_state_v1, launcher_quick_provider_click_v1,
+    launcher_can_broadcast_send_v1, launcher_open_recipient_preview_v1,
+    launcher_confirm_recipient_preview_v1, launcher_send_broadcast_v1,
+    launcher_set_draft_v1, launcher_get_draft_v1,
+    launcher_dialog_key_action_v1, caret_leader_chord_to_action_v1,
+    launcher_apply_action_v1, render_new_session_dialog_v1
+}
+
+fn _make_host(
+    target_id: text,
+    is_local: bool,
+    managed: bool,
+    hostname: text,
+    shared_of: text,
+    online: bool,
+    draining: bool,
+    revoked: bool,
+    hb_age: i64,
+    stale_limit: i64,
+    unsupported: text,
+    cpu_pct: i64,
+    ram_used: i64,
+    ram_total: i64,
+    disk_free: i64
+) -> CaretHostEntryV1:
+    CaretHostEntryV1(
+        target_id: target_id,
+        is_local_client_host: is_local,
+        managed_worker: managed,
+        alias: target_id,
+        hostname: hostname,
+        os_name: "Linux",
+        os_version: "24.04",
+        arch: "x86_64",
+        cpu_model: "Ryzen 9950X",
+        cores: if cpu_pct < 0: -1 else: 16,
+        threads: if cpu_pct < 0: -1 else: 32,
+        cpu_pct: cpu_pct,
+        ram_used_gib_tenths: ram_used,
+        ram_total_gib_tenths: ram_total,
+        shared_capacity_of: shared_of,
+        disk_free_gib: disk_free,
+        engine_name: "podman-rootless",
+        image_platforms: ["linux/amd64"],
+        provider_entitlements: ["codex", "claude"],
+        heartbeat_age_ms: hb_age,
+        stale_limit_ms: stale_limit,
+        online: online,
+        draining: draining,
+        revoked: revoked,
+        unsupported_reason: unsupported,
+        last_error: ""
+    )
+
+fn _sample_hosts_on(client_hostname: text) -> [CaretHostEntryV1]:
+    [
+        _make_host("local", true, false, client_hostname, "", true, false, false, 0, 30000, "", 12, 210, 640, 240),
+        _make_host("sim-a", false, true, "dev-a", "local", true, false, false, 500, 30000, "", 12, 210, 640, 240),
+        _make_host("worker-b", false, true, "spark01", "", true, false, false, 800, 30000, "", 24, 580, 1280, 500),
+        _make_host("stale-w", false, true, "ws03", "", true, false, false, 45000, 15000, "", 5, 100, 320, 80),
+        _make_host("offline-w", false, true, "ws04", "", false, false, false, 99999, 15000, "", -1, -1, -1, -1),
+        _make_host("draining-w", false, true, "ws05", "", true, true, false, 100, 15000, "", 40, 320, 640, 120),
+        _make_host("revoked-w", false, true, "ws06", "", true, false, true, 100, 15000, "", 10, 80, 320, 90),
+        _make_host("win-remote", false, true, "ws02", "", true, false, false, 100, 15000, "Linux Podman req", -1, -1, -1, -1)
+    ]
+
+fn _click_control(rect_x: i64, rect_y: i64, dialog_bounds: CaretUiActionV1):
+    pass
+
+describe "CSO-02 Placement independence, host picker guards & keyboard/mouse parity":
+
+    it "defaults creation target to local and preserves it across controller connect and session selection":
+        # @req REQ-CSO-02
+        step("create host picker on dev-a")
+        val local_only = [_make_host("local", true, false, "dev-a", "", true, false, false, 0, 30000, "", 12, 210, 640, 240)]
+        var picker = new_host_picker_state_v1("dev-a", local_only)
+        expect(picker.creation_target_id).to_equal("local")
+        expect(host_target_requires_orchestration_v1(picker)).to_equal(false)
+
+        step("connect to controller returning sim-a and worker-b")
+        picker = host_picker_on_controller_connected_v1(picker, _sample_hosts_on("dev-a"))
+        expect(picker.creation_target_id).to_equal("local")
+
+        step("click/select a remote session running on worker-b")
+        picker = host_picker_select_session_v1(picker, "b1")
+        expect(picker.selected_session_id).to_equal("b1")
+        expect(picker.creation_target_id).to_equal("local")
+
+    it "separates Local · spark01 from worker-b · managed even when CS runs on B":
+        # @req REQ-CSO-02
+        step("initialize picker on spark01")
+        val hosts = _sample_hosts_on("spark01")
+        var picker = new_host_picker_state_v1("spark01", hosts)
+
+        expect(host_display_label_v1(hosts[0], "spark01")).to_equal("Local · spark01")
+        expect(host_display_label_v1(hosts[2], "spark01")).to_equal("worker-b · managed")
+        expect(host_target_requires_orchestration_v1(picker)).to_equal(false)
+
+        step("select worker-b explicitly to force orchestrated execution on B")
+        picker = host_picker_select_target_v1(picker, "worker-b")
+        expect(picker.creation_target_id).to_equal("worker-b")
+        expect(host_target_requires_orchestration_v1(picker)).to_equal(true)
+
+    it "renders shared RAM, unavailable -1 metrics, and disables stale/offline/draining/revoked/unsupported placement":
+        # @req REQ-CSO-02
+        val hosts = _sample_hosts_on("dev-a")
+        var picker = new_host_picker_state_v1("dev-a", hosts)
+
+        step("verify shared and -1 metric formatting")
+        expect(host_ram_text_v1(hosts[0])).to_equal("21/64 GiB")
+        expect(host_ram_text_v1(hosts[1])).to_equal("shared")
+        expect(host_cpu_pct_text_v1(hosts[4])).to_equal("unavailable")
+        expect(host_ram_text_v1(hosts[4])).to_equal("unavailable")
+        expect(host_disk_free_text_v1(hosts[4])).to_equal("unavailable")
+        expect(host_cores_threads_text_v1(hosts[4])).to_equal("unavailable")
+
+        step("verify placement eligibility guards")
+        expect(host_can_select_for_placement_v1(hosts[0])).to_equal(true)
+        expect(host_can_select_for_placement_v1(hosts[2])).to_equal(true)
+        expect(host_can_select_for_placement_v1(hosts[3])).to_equal(false)
+        expect(host_availability_tag_v1(hosts[3])).to_equal("stale")
+        expect(host_can_select_for_placement_v1(hosts[4])).to_equal(false)
+        expect(host_availability_tag_v1(hosts[4])).to_equal("offline")
+        expect(host_can_select_for_placement_v1(hosts[5])).to_equal(false)
+        expect(host_availability_tag_v1(hosts[5])).to_equal("draining")
+        expect(host_can_select_for_placement_v1(hosts[6])).to_equal(false)
+        expect(host_availability_tag_v1(hosts[6])).to_equal("revoked")
+        expect(host_can_select_for_placement_v1(hosts[7])).to_equal(false)
+        expect(host_availability_tag_v1(hosts[7])).to_contain("unsupported:")
+
+        step("selecting disabled hosts leaves creation_target_id unchanged")
+        picker = host_picker_select_target_v1(picker, "stale-w")
+        picker = host_picker_select_target_v1(picker, "offline-w")
+        picker = host_picker_select_target_v1(picker, "draining-w")
+        picker = host_picker_select_target_v1(picker, "revoked-w")
+        picker = host_picker_select_target_v1(picker, "win-remote")
+        expect(picker.creation_target_id).to_equal("local")
+
+        step("modal controls disable bad rows while Refresh, Test connection, Details stay enabled")
+        val modal_bounds = caret_rect_v1(2, 2, 76, 16)
+        val (rows, ctrls) = render_host_picker_modal_v1(picker, modal_bounds)
+        expect(rows.len()).to_be_greater_than(5)
+        var stale_disabled = false
+        var refresh_enabled = false
+        var test_enabled = false
+        var details_enabled = false
+        var ci = 0
+        while ci < ctrls.len():
+            val c = ctrls[ci]
+            if c.control_id == "host_picker:row:stale-w":
+                stale_disabled = not c.enabled
+            if c.control_id == "host_picker:refresh":
+                refresh_enabled = c.enabled
+            if c.control_id == "host_picker:test":
+                test_enabled = c.enabled
+            if c.control_id == "host_picker:details":
+                details_enabled = c.enabled
+            ci = ci + 1
+        expect(stale_disabled).to_equal(true)
+        expect(refresh_enabled).to_equal(true)
+        expect(test_enabled).to_equal(true)
+        expect(details_enabled).to_equal(true)
+
+        val (drows, dctrls) = render_host_details_panel_v1(hosts[4], "dev-a", modal_bounds)
+        expect(drows.len()).to_be_greater_than(6)
+        expect(dctrls.len()).to_equal(3)
+
+    it "gates quick provider launch by local vs saved ready remote profile and guards broadcast/drafts":
+        # @req REQ-CSO-02
+        val hosts = _sample_hosts_on("dev-a")
+        var picker = new_host_picker_state_v1("dev-a", hosts)
+        val ready_profile = CaretSavedHostProfileV1(
+            host_id: "worker-b",
+            image_digest: "sha256:approved-v1",
+            provider: "codex",
+            profile_ref: "default",
+            model_name: "gpt-5",
+            ready: true
+        )
+        val sessions = [
+            CaretSessionRowV1(session_id: "a1", generation: 1, host_id: "local", role_label: "Writer",
+                connection_state: "Connected", provider: "codex", status: "run", needs_attention: false),
+            CaretSessionRowV1(session_id: "b1", generation: 1, host_id: "worker-b", role_label: "Writer",
+                connection_state: "Connected", provider: "claude", status: "run", needs_attention: true)
+        ]
+        var launcher = new_session_launcher_state_v1(sessions, [ready_profile])
+
+        step("quick launch on local starts immediately without dialog")
+        val (l1, act1) = launcher_quick_provider_click_v1(launcher, picker, "claude")
+        expect(act1 == CaretUiActionV1.QuickLaunchProvider("claude")).to_equal(true)
+        expect(l1.dialog_open).to_equal(false)
+
+        step("quick launch on worker-b with ready saved profile skips dialog")
+        picker = host_picker_select_target_v1(picker, "worker-b")
+        val (l2, act2) = launcher_quick_provider_click_v1(l1, picker, "codex")
+        expect(act2 == CaretUiActionV1.QuickLaunchProvider("codex")).to_equal(true)
+        expect(l2.dialog_open).to_equal(false)
+
+        step("quick launch on worker-b without ready profile opens preview dialog")
+        val (l3, act3) = launcher_quick_provider_click_v1(l2, picker, "claude")
+        expect(act3 == CaretUiActionV1.OpenNewSession).to_equal(true)
+        expect(l3.dialog_open).to_equal(true)
+
+        step("broadcast is disabled by default and requires confirmed non-empty recipient preview")
+        expect(l3.broadcast_enabled).to_equal(false)
+        expect(launcher_can_broadcast_send_v1(l3)).to_equal(false)
+        expect(launcher_send_broadcast_v1(l3, "hello").is_err()).to_equal(true)
+
+        var l4 = launcher_open_recipient_preview_v1(l3, ["a1", "b1"])
+        expect(launcher_can_broadcast_send_v1(l4)).to_equal(false)
+        l4 = launcher_confirm_recipient_preview_v1(l4)
+        expect(launcher_can_broadcast_send_v1(l4)).to_equal(true)
+        val sent = launcher_send_broadcast_v1(l4, "sync")
+        expect(sent.unwrap().len()).to_equal(2)
+
+        step("composer drafts stay isolated per (session_id, generation)")
+        l4 = launcher_set_draft_v1(l4, "a1", 1, "draft for a1 gen1")
+        l4 = launcher_set_draft_v1(l4, "a1", 2, "draft for a1 gen2")
+        l4 = launcher_set_draft_v1(l4, "b1", 1, "draft for b1 gen1")
+        expect(launcher_get_draft_v1(l4, "a1", 1)).to_equal("draft for a1 gen1")
+        expect(launcher_get_draft_v1(l4, "a1", 2)).to_equal("draft for a1 gen2")
+        expect(launcher_get_draft_v1(l4, "b1", 1)).to_equal("draft for b1 gen1")
+
+    it "produces identical CaretUiActionV1 commands from keyboard dialog/leader controls and mouse clicks":
+        # @req REQ-CSO-02
+        val hosts = _sample_hosts_on("dev-a")
+        val picker0 = new_host_picker_state_v1("dev-a", hosts)
+        val sessions = [
+            CaretSessionRowV1(session_id: "a1", generation: 1, host_id: "local", role_label: "Writer",
+                connection_state: "Connected", provider: "codex", status: "run", needs_attention: false),
+            CaretSessionRowV1(session_id: "b1", generation: 1, host_id: "worker-b", role_label: "Writer",
+                connection_state: "Connected", provider: "claude", status: "run", needs_attention: true)
+        ]
+        var launcher0 = new_session_launcher_state_v1(sessions, [])
+
+        step("Ctrl+G leader chords emit exact CaretUiActionV1 parity")
+        expect(caret_leader_chord_to_action_v1("c", picker0, launcher0) == CaretUiActionV1.OpenNewSession).to_equal(true)
+        expect(caret_leader_chord_to_action_v1("a", picker0, launcher0) == CaretUiActionV1.OpenHostPicker).to_equal(true)
+        expect(caret_leader_chord_to_action_v1("u", picker0, launcher0) == CaretUiActionV1.RequestAttention).to_equal(true)
+        expect(caret_leader_chord_to_action_v1("f", picker0, launcher0) == CaretUiActionV1.ToggleMaximize).to_equal(true)
+        expect(caret_leader_chord_to_action_v1("r", picker0, launcher0) == CaretUiActionV1.RefreshHosts).to_equal(true)
+        expect(caret_leader_chord_to_action_v1("m", picker0, launcher0) == CaretUiActionV1.FocusTerminalPane).to_equal(true)
+        expect(caret_leader_chord_to_action_v1("n", picker0, launcher0) == CaretUiActionV1.SelectSession("b1")).to_equal(true)
+
+        step("keyboard Tab/Space/Left/Right/Enter in New CLI Sessions dialog matches mouse clicks")
+        var (l_kb, p_kb) = launcher_apply_action_v1(launcher0, picker0, CaretUiActionV1.OpenNewSession)
+        var (l_ms, p_ms) = launcher_apply_action_v1(launcher0, picker0, CaretUiActionV1.OpenNewSession)
+
+        # Keyboard: Space toggles env, Tab->Tab moves to codex:count, Right increments count
+        val (l_kb1, act_env) = launcher_dialog_key_action_v1(l_kb, "Space")
+        expect(act_env == CaretUiActionV1.ToggleDialogCheck("dlg:env_toggle")).to_equal(true)
+        val (l_kb2, p_kb2) = launcher_apply_action_v1(l_kb1, p_kb, act_env)
+
+        val (l_kb3, _) = launcher_dialog_key_action_v1(l_kb2, "Tab")
+        val (l_kb4, _) = launcher_dialog_key_action_v1(l_kb3, "Tab")
+        val (l_kb5, act_inc) = launcher_dialog_key_action_v1(l_kb4, "Right")
+        expect(act_inc == CaretUiActionV1.AdjustCount(1)).to_equal(true)
+        val (l_kb6, p_kb6) = launcher_apply_action_v1(l_kb5, p_kb2, act_inc)
+
+        # Mouse equivalent: click env toggle, then click codex [+]
+        val dlg_bounds = caret_rect_v1(10, 4, 76, 14)
+        val (_, dlg_ctrls) = render_new_session_dialog_v1(l_ms, p_ms, dlg_bounds)
+        var env_act = CaretUiActionV1.NoOp
+        var inc_act = CaretUiActionV1.NoOp
+        var ci = 0
+        while ci < dlg_ctrls.len():
+            if dlg_ctrls[ci].control_id == "dlg:env_toggle":
+                env_act = dlg_ctrls[ci].action
+            if dlg_ctrls[ci].control_id == "dlg:provider:codex:inc":
+                inc_act = dlg_ctrls[ci].action
+            ci = ci + 1
+        expect(act_env == env_act).to_equal(true)
+        expect(act_inc == inc_act).to_equal(true)
+        val (l_ms1, p_ms1) = launcher_apply_action_v1(l_ms, p_ms, env_act)
+        val (l_ms2, p_ms2) = launcher_apply_action_v1(l_ms1, p_ms1, inc_act)
+
+        expect(l_kb6.environment).to_equal(l_ms2.environment)
+        expect(l_kb6.provider_slots[0].count).to_equal(l_ms2.provider_slots[0].count)
+
+        step("keyboard Escape in Host Picker matches mouse CancelDialog")
+        val p_open = host_picker_open_v1(p_ms2)
+        val (p_esc, esc_act) = host_picker_key_action_v1(p_open, "Escape")
+        expect(esc_act == CaretUiActionV1.CancelDialog).to_equal(true)
+        expect(p_esc.dialog_open).to_equal(false)

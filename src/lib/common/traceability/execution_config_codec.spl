@@ -67,9 +67,11 @@ fn _execution_config_text_array_field(fields: Dict<text, SdnValue>, name: text, 
 
 pub fn encode_trace_execution_configuration(config: TraceExecutionConfiguration) -> Result<text, text>:
     validate_trace_execution_configuration_shape(config)?
-    val names = ["schema", "execution_mode", "backend", "lane_id", "timeout_secs", "timeout_binding", "slow_policy", "seed", "seed_set", "fail_fast", "cache_policy", "parallel", "worker_count", "shard_id", "shard_index", "shard_count", "shard_membership", "unresolved_fields", "unsupported_fields"]
-    val values: [SdnValue] = [
-        _execution_config_text("simple.trace.execution-config/v1"),
+    val bound = config.worker_launch_digest != ""
+    val schema = if bound: "simple.trace.execution-config/v2" else: "simple.trace.execution-config/v1"
+    var names = ["schema", "execution_mode", "backend", "lane_id", "timeout_secs", "timeout_binding", "slow_policy", "seed", "seed_set", "fail_fast", "cache_policy", "parallel", "worker_count", "shard_id", "shard_index", "shard_count", "shard_membership", "unresolved_fields", "unsupported_fields"]
+    var values: [SdnValue] = [
+        _execution_config_text(schema),
         _execution_config_text(config.execution_mode),
         _execution_config_text(config.backend),
         _execution_config_text(config.lane_id),
@@ -89,6 +91,9 @@ pub fn encode_trace_execution_configuration(config: TraceExecutionConfiguration)
         _execution_config_text_array(config.unresolved_fields),
         _execution_config_text_array(config.unsupported_fields)
     ]
+    if bound:
+        names.push("worker_launch_digest")
+        values.push(_execution_config_text(config.worker_launch_digest))
     val encoded = sdn_encode_canonical(_execution_config_record(names, values))
     if encoded.byte_len() > 1048576:
         return Err("trace execution configuration exceeds 1 MiB")
@@ -99,9 +104,19 @@ pub fn decode_trace_execution_configuration(source: text) -> Result<TraceExecuti
     val parsed = parse_with_spans_and_issues(source)?
     if parsed.2.len() > 0:
         return Err("invalid or duplicate trace execution configuration fields")
-    val fields = _execution_config_checked_record(parsed.0, ["schema", "execution_mode", "backend", "lane_id", "timeout_secs", "timeout_binding", "slow_policy", "seed", "seed_set", "fail_fast", "cache_policy", "parallel", "worker_count", "shard_id", "shard_index", "shard_count", "shard_membership", "unresolved_fields", "unsupported_fields"])?
-    if _execution_config_text_field(fields, "schema")? != "simple.trace.execution-config/v1":
+    val schema = match parsed.0:
+        case SdnValue.Dict(record): _execution_config_text_field(record, "schema")?
+        case _: return Err("trace execution configuration must be an SDN dictionary")
+    var names = ["schema", "execution_mode", "backend", "lane_id", "timeout_secs", "timeout_binding", "slow_policy", "seed", "seed_set", "fail_fast", "cache_policy", "parallel", "worker_count", "shard_id", "shard_index", "shard_count", "shard_membership", "unresolved_fields", "unsupported_fields"]
+    if schema == "simple.trace.execution-config/v2":
+        names.push("worker_launch_digest")
+    elif schema != "simple.trace.execution-config/v1":
         return Err("unsupported trace execution configuration schema")
+    val fields = _execution_config_checked_record(parsed.0, names)?
+    var launch_digest = ""
+    if schema == "simple.trace.execution-config/v2":
+        launch_digest = _execution_config_text_field(fields, "worker_launch_digest")?
+        if launch_digest == "": return Err("missing worker launch digest")
     val config = TraceExecutionConfiguration(
         execution_mode: _execution_config_text_field(fields, "execution_mode")?,
         backend: _execution_config_text_field(fields, "backend")?,
@@ -120,7 +135,8 @@ pub fn decode_trace_execution_configuration(source: text) -> Result<TraceExecuti
         shard_count: TraceShardCountV1(value: _execution_config_int_field(fields, "shard_count")?),
         shard_membership: _execution_config_text_array_field(fields, "shard_membership", 65536)?,
         unresolved_fields: _execution_config_text_array_field(fields, "unresolved_fields", 128)?,
-        unsupported_fields: _execution_config_text_array_field(fields, "unsupported_fields", 128)?)
+        unsupported_fields: _execution_config_text_array_field(fields, "unsupported_fields", 128)?,
+        worker_launch_digest: launch_digest)
     validate_trace_execution_configuration_shape(config)?
     val canonical = encode_trace_execution_configuration(config)?
     if source != canonical:

@@ -1,0 +1,1185 @@
+# Stream G: 1,600-Slot Ranking Importer, Paired Chrome Scheduler, §6 Evidence Scrubber,
+# Earliest-Divergence Failure Reducer & Per-Feature DrawIR Render-Credit Oracle.
+#
+# Implements Dec-14 Plan §2 Stream G, §5, §6, §8 & Phase 3 Lane B6 / TODO 1340
+# (`html_css_full_goal_fixture_render_credit_2026-11-30`) cleanly in pure Simple.
+
+use app.browser.browser_types.{BrowserFlag}
+use std.common.crypto.sha256.{sha256_text}
+
+pub val BROWSER_RANK_MANIFEST_SCHEMA_V1: text = "simple.browser-rank-manifest/v1"
+pub val BROWSER_EVIDENCE_ROW_SCHEMA_V1: text = "simple.browser-qual-evidence-row/v1"
+pub val BROWSER_DRAW_IR_RENDER_CREDIT_SCHEMA_V1: text = "simple.browser-draw-ir-render-credit/v1"
+pub val BROWSER_RANK_CORE_SLOTS_TARGET: i64 = 1600
+
+val SOURCE_SIMILARWEB_VISITS: text = "similarweb_visits"
+val SOURCE_CLOUDFLARE_RADAR_DNS: text = "cloudflare_radar_dns"
+
+# =========================================================================
+# 1. Public Data Types
+# =========================================================================
+
+@allow(primitive_api)  # Rank ledger row imported from immutable SDN manifest
+pub struct RankLedgerEntry:
+    slot_kind: text
+    region: text
+    rank: i64
+    declared_source: text
+    actual_source: text
+    original_domain: text
+    canonical_origin: text
+    registrable_domain: text
+    availability: text
+    runner_region: text
+    runner_tag: text
+    cohort: text
+    provenance: text
+
+@allow(primitive_api)  # Summary metrics and imported ledger entries from 1,600-slot rank manifest
+pub struct RankManifestImportResult:
+    ok: bool
+    verdict: text
+    error: text
+    schema: text
+    period: text
+    primary_source: text
+    core_slot_count: i64
+    available_core_slot_count: i64
+    preserved_unavailable_count: i64
+    distinct_registrable_domain_count: i64
+    dns_signal_count: i64
+    supplementary_total_count: i64
+    supplementary_dev_count: i64
+    supplementary_holdout_count: i64
+    supplementary_holdout_bps: i64
+    in_country_runner_count: i64
+    locale_emulation_only_count: i64
+    incomplete_region_count: i64
+    core_entries: [RankLedgerEntry]
+    supplementary_entries: [RankLedgerEntry]
+    dns_signal_entries: [RankLedgerEntry]
+
+@allow(primitive_api)  # Single paired Chrome/Simple visit task assigned to a serialized (region, origin) shard
+pub struct PairedRunTask:
+    pair_id: text
+    shard_key: text
+    worker_id: i64
+    sequence_in_shard: i64
+    region: text
+    rank: i64
+    registrable_origin: text
+    canonical_origin: text
+    cache_state: text
+    engine_order: text
+    first_engine: text
+    second_engine: text
+    runner_tag: text
+    profile_isolation_id: text
+
+@allow(primitive_api)  # Paired alternating Chrome/Simple schedule and shard serialization summary
+pub struct PairedRunSchedule:
+    ok: bool
+    verdict: text
+    worker_count: i64
+    scheduled_slot_count: i64
+    skipped_unavailable_count: i64
+    total_pairs: i64
+    total_engine_visits: i64
+    cold_pair_count: i64
+    warm_pair_count: i64
+    simple_then_chrome_count: i64
+    chrome_then_simple_count: i64
+    distinct_shard_count: i64
+    single_writer_verified: BrowserFlag
+    tasks: [PairedRunTask]
+
+@allow(primitive_api)  # Input record for an immutable Section 6 qualification evidence row
+pub struct EvidenceRowInput:
+    build_id: text
+    slot_id: text
+    region: text
+    rank: i64
+    journey_id: text
+    attempt: i64
+    engine: text
+    cache_state: text
+    paint_mode: text
+    frame_id: text
+    url: text
+    live_verdict: text
+    replay_verdict: text
+    stage_outcomes: text
+    critical_resource_outcomes: text
+    event_trace: text
+    exception_fingerprint: text
+    headers_summary: text
+    screenshot_path: text
+    diff_path: text
+    reference_status: text
+    issue_id: text
+    owner: text
+    timestamp_ms: i64
+
+@allow(primitive_api)  # Scrubbed immutable Section 6 evidence row with replay-safe effective verdict
+pub struct ImmutableEvidenceRow:
+    schema: text
+    live_verdict: text
+    replay_verdict: text
+    effective_verdict: text
+    replay_preserved_live_failure: BrowserFlag
+    scrubbed_url: text
+    scrubbed_event_trace: text
+    scrubbed_exception_fingerprint: text
+    scrubbed_headers_summary: text
+    row_sha256: text
+    sdn_row: text
+
+@allow(primitive_api)  # Per-slot failure observation across the 6-stage causal pipeline
+pub struct FailureObservation:
+    slot_id: text
+    region: text
+    registrable_origin: text
+    live_verdict: text
+    replay_verdict: text
+    missing_resource_failed: BrowserFlag
+    script_dependency_failed: BrowserFlag
+    dom_mutation_failed: BrowserFlag
+    style_layout_failed: BrowserFlag
+    hit_test_failed: BrowserFlag
+    gpu_present_failed: BrowserFlag
+    root_signature: text
+
+@allow(primitive_api)  # Reduced root-issue group linked to affected slots and earliest divergence stage
+pub struct FailureReductionGroup:
+    root_issue_id: text
+    earliest_stage: text
+    stage_order_index: i64
+    root_signature: text
+    affected_slot_count: i64
+    affected_region_count: i64
+    affected_slots: [text]
+    affected_regions: [text]
+    minimal_sspec_hint: text
+
+@allow(primitive_api)  # Aggregated earliest-divergence failure reduction report
+pub struct FailureReductionReport:
+    total_observations: i64
+    effective_failure_count: i64
+    preserved_live_product_fails: i64
+    group_count: i64
+    groups: [FailureReductionGroup]
+    sdn_summary: text
+
+@allow(primitive_api)  # Input witness vs declaration-free control for per-feature DrawIR render credit
+pub struct FeatureDrawIrCreditInput:
+    feature_id: text
+    fixture_id: text
+    source_revision: text
+    witness_scene_payload: text
+    witness_sha256: text
+    control_scene_payload: text
+    control_sha256: text
+    witness_draw_ops: i64
+    control_draw_ops: i64
+    witness_ink_pixels: i64
+    control_ink_pixels: i64
+
+@allow(primitive_api)  # Bound SDN verdict for per-feature DrawIR render credit (TODO 1340)
+pub struct FeatureDrawIrCreditVerdict:
+    schema: text
+    feature_id: text
+    fixture_id: text
+    verdict: text
+    rendered_credit: bool
+    rendered_credit_flag: BrowserFlag
+    draw_ops_delta: i64
+    ink_pixels_delta: i64
+    source_revision: text
+    witness_sha256: text
+    control_sha256: text
+    reason: text
+    sdn_verdict: text
+
+# =========================================================================
+# 2. Shared Private Helpers
+# =========================================================================
+
+fn _strip_q(raw: text) -> text:
+    val t = raw.trim()
+    val n = t.byte_len()
+    if n >= 2 and t.starts_with("\"") and t.ends_with("\""):
+        return t.slice(1, n - 1)
+    t
+
+fn _is_lower_hex_64(s: text) -> bool:
+    if s.byte_len() != 64:
+        return false
+    var i: i64 = 0
+    while i < 64:
+        val ch = s.slice(i, i + 1)
+        val ok = (ch >= "0" and ch <= "9") or (ch >= "a" and ch <= "f")
+        if not ok:
+            return false
+        i = i + 1
+    true
+
+fn _is_ascii_alnum(ch: text) -> bool:
+    (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or (ch >= "0" and ch <= "9")
+
+fn _is_whitespace_ch(ch: text) -> bool:
+    ch == " " or ch == "\t" or ch == "\n" or ch == "\r"
+
+fn _is_unavailable_availability(availability: text) -> bool:
+    (
+        availability == "inaccessible" or
+        availability == "restricted" or
+        availability == "non_page" or
+        availability == "unavailable"
+    )
+
+fn _is_available_availability(availability: text) -> bool:
+    availability == "available" or availability == "browsable"
+
+fn _is_fabricated_provenance(prov: text) -> bool:
+    (
+        prov == "fabricated" or
+        prov == "synthetic" or
+        prov == "interpolated" or
+        prov == "padded" or
+        prov == "dns_backfill"
+    )
+
+fn _resolve_runner_tag(target_region: text, runner_region: text, runner_mode: text) -> text:
+    if runner_mode == "locale_emulation_only":
+        return "locale_emulation_only"
+    if target_region != "GLOBAL" and runner_region != target_region:
+        return "locale_emulation_only"
+    if runner_mode == "in_country_runner":
+        return "in_country_runner"
+    "locale_emulation_only"
+
+fn _resolve_effective_verdict(live_verdict: text, replay_verdict: text) -> text:
+    if (
+        live_verdict == "PRODUCT_FAIL" or
+        live_verdict == "CRASH" or
+        live_verdict == "HANG" or
+        live_verdict == "EXTERNAL_BLOCK" or
+        live_verdict == "REFERENCE_FAIL" or
+        live_verdict == "LAB_ERROR"
+    ):
+        return live_verdict
+    if live_verdict == "PASS":
+        return "PASS"
+    if replay_verdict != "":
+        return replay_verdict
+    "UNTESTED"
+
+fn _is_live_failure_overridden_by_replay(live_verdict: text, replay_verdict: text) -> BrowserFlag:
+    if (
+        (live_verdict == "PRODUCT_FAIL" or live_verdict == "CRASH" or live_verdict == "HANG") and
+        replay_verdict == "PASS"
+    ):
+        return BrowserFlag.On
+    BrowserFlag.Off
+
+# =========================================================================
+# 3. 1,600-Slot Ranking Manifest Importer (§5)
+# =========================================================================
+
+struct _RegionPolicy:
+    region: text
+    declared_source: text
+    source_depth: i64
+    list_status: text
+    runner_region: text
+    runner_mode: text
+
+fn _err_rank_import(verdict: text, err: text, schema: text, period: text, primary_source: text) -> RankManifestImportResult:
+    RankManifestImportResult(
+        ok: false,
+        verdict: verdict,
+        error: err,
+        schema: schema,
+        period: period,
+        primary_source: primary_source,
+        core_slot_count: 0,
+        available_core_slot_count: 0,
+        preserved_unavailable_count: 0,
+        distinct_registrable_domain_count: 0,
+        dns_signal_count: 0,
+        supplementary_total_count: 0,
+        supplementary_dev_count: 0,
+        supplementary_holdout_count: 0,
+        supplementary_holdout_bps: 0,
+        in_country_runner_count: 0,
+        locale_emulation_only_count: 0,
+        incomplete_region_count: 0,
+        core_entries: [],
+        supplementary_entries: [],
+        dns_signal_entries: []
+    )
+
+pub fn validate_and_import_rank_manifest_sdn(raw: text) -> RankManifestImportResult:
+    """Parse and fail-closed validate a 1,600-slot Dec-14 ranking manifest SDN."""
+    if raw.trim() == "":
+        return _err_rank_import("FAIL_EMPTY_MANIFEST", "empty rank manifest sdn", "", "", "")
+
+    var schema = ""
+    var period = ""
+    var primary_source = ""
+    var active_table = ""
+
+    var region_policies: Dict<text, _RegionPolicy> = {}
+    var seen_core_slots: Dict<text, bool> = {}
+    var seen_domains: Dict<text, bool> = {}
+    var region_core_counts: Dict<text, i64> = {}
+    var region_keys: [text] = []
+
+    var core_entries: [RankLedgerEntry] = []
+    var supplementary_entries: [RankLedgerEntry] = []
+    var dns_signal_entries: [RankLedgerEntry] = []
+
+    var available_core_count: i64 = 0
+    var preserved_unavailable_count: i64 = 0
+    var distinct_domain_count: i64 = 0
+    var supp_dev_count: i64 = 0
+    var supp_holdout_count: i64 = 0
+    var in_country_count: i64 = 0
+    var locale_emu_count: i64 = 0
+    var incomplete_region_count: i64 = 0
+
+    val normalized = raw.replace("\r\n", "\n")
+    val lines = normalized.split("\n")
+    for raw_line in lines:
+        val trimmed = raw_line.trim()
+        if trimmed == "" or trimmed.starts_with("#"):
+            continue
+        val is_indented = raw_line.starts_with("    ") or raw_line.starts_with("\t")
+        if is_indented and active_table != "":
+            val cols = trimmed.split(",")
+            if active_table == "region_lists":
+                if cols.len() != 6:
+                    return _err_rank_import("FAIL_MALFORMED_ROW", "expected 6 columns in region_lists", schema, period, primary_source)
+                val reg = _strip_q(cols[0])
+                val dsrc = _strip_q(cols[1])
+                val depth = _strip_q(cols[2]).to_int() ?? -1
+                val lstatus = _strip_q(cols[3])
+                val rreg = _strip_q(cols[4])
+                val rmode = _strip_q(cols[5])
+                if reg == "" or depth < 0:
+                    return _err_rank_import("FAIL_MALFORMED_ROW", "invalid region_lists entry", schema, period, primary_source)
+                if dsrc != SOURCE_SIMILARWEB_VISITS and dsrc != SOURCE_CLOUDFLARE_RADAR_DNS:
+                    return _err_rank_import("FAIL_UNKNOWN_SOURCE", "unknown declared_source '{dsrc}'", schema, period, primary_source)
+                if primary_source == SOURCE_SIMILARWEB_VISITS and dsrc == SOURCE_CLOUDFLARE_RADAR_DNS:
+                    return _err_rank_import("FAIL_DNS_SUBSTITUTION", "region '{reg}' silently substitutes cloudflare_radar_dns for similarweb_visits", schema, period, primary_source)
+                if lstatus == "incomplete":
+                    incomplete_region_count = incomplete_region_count + 1
+                region_policies[reg] = _RegionPolicy(
+                    region: reg,
+                    declared_source: dsrc,
+                    source_depth: depth,
+                    list_status: lstatus,
+                    runner_region: rreg,
+                    runner_mode: rmode
+                )
+            elif active_table == "core_slots":
+                if cols.len() != 10:
+                    return _err_rank_import("FAIL_MALFORMED_ROW", "expected 10 columns in core_slots", schema, period, primary_source)
+                val reg = _strip_q(cols[0])
+                val rank = _strip_q(cols[1]).to_int() ?? -1
+                val asrc = _strip_q(cols[2])
+                val orig_dom = _strip_q(cols[3])
+                val can_org = _strip_q(cols[4])
+                val reg_dom = _strip_q(cols[5])
+                val avail = _strip_q(cols[6])
+                val rreg = _strip_q(cols[7])
+                val rmode = _strip_q(cols[8])
+                val prov = _strip_q(cols[9])
+
+                if reg == "" or rank < 1 or rank > 100 or orig_dom == "" or reg_dom == "":
+                    return _err_rank_import("FAIL_INVALID_RANK", "invalid core slot '{reg}:{rank}'", schema, period, primary_source)
+                if prov == "supplementary":
+                    return _err_rank_import("FAIL_CORE_SLOT_OVERWRITTEN", "core slot '{reg}:{rank}' overwritten by supplementary entry", schema, period, primary_source)
+
+                var expected_src = primary_source
+                var max_depth: i64 = 100
+                var list_status = "complete"
+                match region_policies.get(reg):
+                    Some(pol):
+                        expected_src = pol.declared_source
+                        max_depth = pol.source_depth
+                        list_status = pol.list_status
+                    None:
+                        pass_do_nothing
+
+                if asrc != SOURCE_SIMILARWEB_VISITS and asrc != SOURCE_CLOUDFLARE_RADAR_DNS:
+                    return _err_rank_import("FAIL_UNKNOWN_SOURCE", "unknown actual_source '{asrc}' in '{reg}:{rank}'", schema, period, primary_source)
+                if asrc == SOURCE_CLOUDFLARE_RADAR_DNS and (expected_src == SOURCE_SIMILARWEB_VISITS or primary_source == SOURCE_SIMILARWEB_VISITS):
+                    return _err_rank_import("FAIL_DNS_SUBSTITUTION", "core slot '{reg}:{rank}' substituted cloudflare_radar_dns for similarweb_visits", schema, period, primary_source)
+
+                if rank > max_depth or (list_status == "truncated_50" and rank > 50) or (rank > 50 and _is_fabricated_provenance(prov)):
+                    return _err_rank_import("FAIL_FABRICATED_TAIL_RANKS", "fabricated tail rank {rank} on '{reg}' (source_depth={max_depth}, status={list_status}, prov={prov})", schema, period, primary_source)
+
+                val slot_key = "{reg}|{rank}"
+                if seen_core_slots.get(slot_key) ?? false:
+                    return _err_rank_import("FAIL_DUPLICATE_CORE_SLOT", "duplicate core slot '{slot_key}'", schema, period, primary_source)
+                seen_core_slots[slot_key] = true
+
+                if not _is_available_availability(avail) and not _is_unavailable_availability(avail):
+                    return _err_rank_import("FAIL_INVALID_AVAILABILITY", "unknown availability '{avail}' in '{slot_key}'", schema, period, primary_source)
+                if _is_unavailable_availability(avail):
+                    preserved_unavailable_count = preserved_unavailable_count + 1
+                else:
+                    available_core_count = available_core_count + 1
+
+                if not (seen_domains.get(reg_dom) ?? false):
+                    seen_domains[reg_dom] = true
+                    distinct_domain_count = distinct_domain_count + 1
+
+                val prev_reg_cnt = region_core_counts.get(reg) ?? 0
+                if prev_reg_cnt == 0:
+                    region_keys.push(reg)
+                region_core_counts[reg] = prev_reg_cnt + 1
+
+                val rtag = _resolve_runner_tag(reg, rreg, rmode)
+                if rtag == "in_country_runner":
+                    in_country_count = in_country_count + 1
+                else:
+                    locale_emu_count = locale_emu_count + 1
+
+                core_entries.push(RankLedgerEntry(
+                    slot_kind: "core",
+                    region: reg,
+                    rank: rank,
+                    declared_source: expected_src,
+                    actual_source: asrc,
+                    original_domain: orig_dom,
+                    canonical_origin: can_org,
+                    registrable_domain: reg_dom,
+                    availability: avail,
+                    runner_region: rreg,
+                    runner_tag: rtag,
+                    cohort: "core",
+                    provenance: prov
+                ))
+            elif active_table == "dns_signal_slots":
+                if cols.len() != 5:
+                    return _err_rank_import("FAIL_MALFORMED_ROW", "expected 5 columns in dns_signal_slots", schema, period, primary_source)
+                val reg = _strip_q(cols[0])
+                val rank = _strip_q(cols[1]).to_int() ?? -1
+                val asrc = _strip_q(cols[2])
+                val orig_dom = _strip_q(cols[3])
+                val reg_dom = _strip_q(cols[4])
+                if asrc != SOURCE_CLOUDFLARE_RADAR_DNS or rank < 1:
+                    return _err_rank_import("FAIL_INVALID_DNS_SIGNAL", "dns_signal_slots requires cloudflare_radar_dns and rank >= 1", schema, period, primary_source)
+                dns_signal_entries.push(RankLedgerEntry(
+                    slot_kind: "dns_signal",
+                    region: reg,
+                    rank: rank,
+                    declared_source: SOURCE_CLOUDFLARE_RADAR_DNS,
+                    actual_source: asrc,
+                    original_domain: orig_dom,
+                    canonical_origin: "https://{orig_dom}",
+                    registrable_domain: reg_dom,
+                    availability: "available",
+                    runner_region: reg,
+                    runner_tag: "locale_emulation_only",
+                    cohort: "dns_signal",
+                    provenance: "separate_dns_signal"
+                ))
+            elif active_table == "supplementary_sites":
+                if cols.len() != 9:
+                    return _err_rank_import("FAIL_MALFORMED_ROW", "expected 9 columns in supplementary_sites", schema, period, primary_source)
+                val reg = _strip_q(cols[0])
+                val sid = _strip_q(cols[1])
+                val orig_dom = _strip_q(cols[2])
+                val can_org = _strip_q(cols[3])
+                val reg_dom = _strip_q(cols[4])
+                val cohort = _strip_q(cols[5])
+                val rreg = _strip_q(cols[6])
+                val rmode = _strip_q(cols[7])
+                val overwrite_rank = _strip_q(cols[8]).to_int() ?? 0
+                if overwrite_rank > 0:
+                    return _err_rank_import("FAIL_CORE_SLOT_OVERWRITTEN", "supplementary site '{sid}' attempts to overwrite core slot '{reg}:{overwrite_rank}'", schema, period, primary_source)
+                if cohort != "dev" and cohort != "holdout":
+                    return _err_rank_import("FAIL_INVALID_COHORT", "invalid supplementary cohort '{cohort}' for '{sid}'", schema, period, primary_source)
+                if cohort == "dev":
+                    supp_dev_count = supp_dev_count + 1
+                else:
+                    supp_holdout_count = supp_holdout_count + 1
+
+                if not (seen_domains.get(reg_dom) ?? false):
+                    seen_domains[reg_dom] = true
+                    distinct_domain_count = distinct_domain_count + 1
+
+                val rtag = _resolve_runner_tag(reg, rreg, rmode)
+                supplementary_entries.push(RankLedgerEntry(
+                    slot_kind: "supplementary",
+                    region: reg,
+                    rank: 0,
+                    declared_source: "supplementary",
+                    actual_source: "supplementary",
+                    original_domain: orig_dom,
+                    canonical_origin: can_org,
+                    registrable_domain: reg_dom,
+                    availability: "available",
+                    runner_region: rreg,
+                    runner_tag: rtag,
+                    cohort: cohort,
+                    provenance: "supplementary"
+                ))
+            continue
+
+        active_table = ""
+        val bar = trimmed.index_of("|") ?? -1
+        if bar > 0:
+            active_table = trimmed.slice(0, bar).trim()
+            if (
+                active_table != "region_lists" and
+                active_table != "core_slots" and
+                active_table != "dns_signal_slots" and
+                active_table != "supplementary_sites"
+            ):
+                return _err_rank_import("FAIL_UNKNOWN_TABLE", "unknown table '{active_table}'", schema, period, primary_source)
+            continue
+
+        val colon = trimmed.index_of(":") ?? -1
+        if colon <= 0:
+            return _err_rank_import("FAIL_MALFORMED_HEADER", "expected key:value line", schema, period, primary_source)
+        val key = trimmed.slice(0, colon).trim()
+        val vtxt = _strip_q(trimmed.slice(colon + 1, trimmed.byte_len()))
+        if key == "schema":
+            schema = vtxt
+        elif key == "period":
+            period = vtxt
+        elif key == "primary_source":
+            primary_source = vtxt
+
+    if schema != BROWSER_RANK_MANIFEST_SCHEMA_V1:
+        return _err_rank_import("FAIL_SCHEMA_MISMATCH", "schema mismatch: '{schema}'", schema, period, primary_source)
+    if period == "":
+        return _err_rank_import("FAIL_MISSING_PERIOD", "missing manifest period", schema, period, primary_source)
+    if primary_source != SOURCE_SIMILARWEB_VISITS and primary_source != SOURCE_CLOUDFLARE_RADAR_DNS:
+        return _err_rank_import("FAIL_UNKNOWN_SOURCE", "invalid primary_source '{primary_source}'", schema, period, primary_source)
+
+    val supp_total = supp_dev_count + supp_holdout_count
+    val supp_holdout_bps = if supp_total > 0: (supp_holdout_count * 10000) / supp_total else: 0
+    if supp_total == 0 or supp_holdout_count * 10 < supp_total:
+        return _err_rank_import(
+            "FAIL_SUPPLEMENTARY_HOLDOUT_UNDER_10PCT",
+            "supplementary holdout {supp_holdout_count}/{supp_total} is below required 10%",
+            schema, period, primary_source
+        )
+
+    if incomplete_region_count == 0 and core_entries.len().to_i64() != BROWSER_RANK_CORE_SLOTS_TARGET:
+        return _err_rank_import(
+            "FAIL_CORE_SLOT_COUNT",
+            "expected {BROWSER_RANK_CORE_SLOTS_TARGET} core slots, got {core_entries.len()}",
+            schema, period, primary_source
+        )
+
+    val final_verdict = if incomplete_region_count > 0: "INCOMPLETE_LIST" else: "PASS"
+
+    RankManifestImportResult(
+        ok: true,
+        verdict: final_verdict,
+        error: "",
+        schema: schema,
+        period: period,
+        primary_source: primary_source,
+        core_slot_count: core_entries.len().to_i64(),
+        available_core_slot_count: available_core_count,
+        preserved_unavailable_count: preserved_unavailable_count,
+        distinct_registrable_domain_count: distinct_domain_count,
+        dns_signal_count: dns_signal_entries.len().to_i64(),
+        supplementary_total_count: supp_total,
+        supplementary_dev_count: supp_dev_count,
+        supplementary_holdout_count: supp_holdout_count,
+        supplementary_holdout_bps: supp_holdout_bps,
+        in_country_runner_count: in_country_count,
+        locale_emulation_only_count: locale_emu_count,
+        incomplete_region_count: incomplete_region_count,
+        core_entries: core_entries,
+        supplementary_entries: supplementary_entries,
+        dns_signal_entries: dns_signal_entries
+    )
+
+# =========================================================================
+# 4. Paired Chrome Alternating Scheduler & (region, origin) Sharder (§6, §8)
+# =========================================================================
+
+fn _verify_single_writer_shards(tasks: [PairedRunTask]) -> BrowserFlag:
+    var shard_worker: Dict<text, i64> = {}
+    var shard_last_seq: Dict<text, i64> = {}
+    for t in tasks:
+        match shard_worker.get(t.shard_key):
+            Some(wid):
+                if wid != t.worker_id:
+                    return BrowserFlag.Off
+            None:
+                shard_worker[t.shard_key] = t.worker_id
+        val prev_seq = shard_last_seq.get(t.shard_key) ?? 0
+        if t.sequence_in_shard <= prev_seq:
+            return BrowserFlag.Off
+        shard_last_seq[t.shard_key] = t.sequence_in_shard
+    BrowserFlag.On
+
+fn _make_paired_task(
+    entry: RankLedgerEntry,
+    shard_key: text,
+    worker_id: i64,
+    seq: i64,
+    cache_state: text,
+    engine_order: text
+) -> PairedRunTask:
+    val first_engine = if engine_order == "Simple_then_Chrome": "Simple" else: "Chrome"
+    val second_engine = if engine_order == "Simple_then_Chrome": "Chrome" else: "Simple"
+    val pair_id = "{entry.region}:{entry.rank}:{entry.registrable_domain}:{cache_state}:{seq}"
+    val profile_id = "clean_{entry.region}_{entry.rank}_{cache_state}_{seq}"
+    PairedRunTask(
+        pair_id: pair_id,
+        shard_key: shard_key,
+        worker_id: worker_id,
+        sequence_in_shard: seq,
+        region: entry.region,
+        rank: entry.rank,
+        registrable_origin: entry.registrable_domain,
+        canonical_origin: entry.canonical_origin,
+        cache_state: cache_state,
+        engine_order: engine_order,
+        first_engine: first_engine,
+        second_engine: second_engine,
+        runner_tag: entry.runner_tag,
+        profile_isolation_id: profile_id
+    )
+
+@allow(primitive_api)  # Worker pool count for (region, origin) shard serialization
+pub fn build_paired_run_schedule(entries: [RankLedgerEntry], worker_count: i64) -> PairedRunSchedule:
+    """Schedule cold/warm paired Chrome+Simple runs with alternating order and (region, origin) sharding."""
+    if worker_count <= 0:
+        return PairedRunSchedule(
+            ok: false, verdict: "FAIL_INVALID_WORKER_COUNT", worker_count: worker_count,
+            scheduled_slot_count: 0, skipped_unavailable_count: 0, total_pairs: 0,
+            total_engine_visits: 0, cold_pair_count: 0, warm_pair_count: 0,
+            simple_then_chrome_count: 0, chrome_then_simple_count: 0,
+            distinct_shard_count: 0, single_writer_verified: BrowserFlag.Off, tasks: []
+        )
+
+    var shard_worker_map: Dict<text, i64> = {}
+    var shard_seq_map: Dict<text, i64> = {}
+    var tasks: [PairedRunTask] = []
+
+    var distinct_shards: i64 = 0
+    var scheduled_slots: i64 = 0
+    var skipped_unavailable: i64 = 0
+    var cold_count: i64 = 0
+    var warm_count: i64 = 0
+    var sc_count: i64 = 0
+    var cs_count: i64 = 0
+
+    for entry in entries:
+        if _is_unavailable_availability(entry.availability):
+            skipped_unavailable = skipped_unavailable + 1
+            continue
+
+        val shard_key = "{entry.region}|{entry.registrable_domain}"
+        val worker_id = match shard_worker_map.get(shard_key):
+            Some(wid): wid
+            None:
+                val assigned = distinct_shards % worker_count
+                shard_worker_map[shard_key] = assigned
+                distinct_shards = distinct_shards + 1
+                assigned
+
+        val cold_order = if (scheduled_slots % 2) == 0: "Simple_then_Chrome" else: "Chrome_then_Simple"
+        val warm_order = if (scheduled_slots % 2) == 0: "Chrome_then_Simple" else: "Simple_then_Chrome"
+
+        val seq1 = (shard_seq_map.get(shard_key) ?? 0) + 1
+        shard_seq_map[shard_key] = seq1
+        tasks.push(_make_paired_task(entry, shard_key, worker_id, seq1, "cold", cold_order))
+        cold_count = cold_count + 1
+        if cold_order == "Simple_then_Chrome":
+            sc_count = sc_count + 1
+        else:
+            cs_count = cs_count + 1
+
+        val seq2 = seq1 + 1
+        shard_seq_map[shard_key] = seq2
+        tasks.push(_make_paired_task(entry, shard_key, worker_id, seq2, "warm", warm_order))
+        warm_count = warm_count + 1
+        if warm_order == "Simple_then_Chrome":
+            sc_count = sc_count + 1
+        else:
+            cs_count = cs_count + 1
+
+        scheduled_slots = scheduled_slots + 1
+
+    if scheduled_slots == 0:
+        return PairedRunSchedule(
+            ok: false, verdict: "FAIL_NO_SCHEDULABLE_SLOTS", worker_count: worker_count,
+            scheduled_slot_count: 0, skipped_unavailable_count: skipped_unavailable,
+            total_pairs: 0, total_engine_visits: 0, cold_pair_count: 0, warm_pair_count: 0,
+            simple_then_chrome_count: 0, chrome_then_simple_count: 0,
+            distinct_shard_count: 0, single_writer_verified: BrowserFlag.Off, tasks: []
+        )
+
+    val verified = _verify_single_writer_shards(tasks)
+    val total_pairs = tasks.len().to_i64()
+
+    PairedRunSchedule(
+        ok: verified == BrowserFlag.On,
+        verdict: if verified == BrowserFlag.On: "PASS" else: "FAIL_SHARD_SERIALIZATION",
+        worker_count: worker_count,
+        scheduled_slot_count: scheduled_slots,
+        skipped_unavailable_count: skipped_unavailable,
+        total_pairs: total_pairs,
+        total_engine_visits: total_pairs * 2,
+        cold_pair_count: cold_count,
+        warm_pair_count: warm_count,
+        simple_then_chrome_count: sc_count,
+        chrome_then_simple_count: cs_count,
+        distinct_shard_count: distinct_shards,
+        single_writer_verified: verified,
+        tasks: tasks
+    )
+
+# =========================================================================
+# 5. Immutable §6 Evidence Row Scrubber & Replay-Protection
+# =========================================================================
+
+fn _is_sensitive_param_name(name_lower: text) -> bool:
+    val exact = (
+        name_lower == "token" or
+        name_lower == "key" or
+        name_lower == "secret" or
+        name_lower == "password" or
+        name_lower == "auth" or
+        name_lower == "session" or
+        name_lower == "sig" or
+        name_lower == "cookie"
+    )
+    if exact:
+        return true
+    (
+        name_lower.ends_with("_token") or
+        name_lower.ends_with("_key") or
+        name_lower.ends_with("_secret") or
+        name_lower.ends_with("_password") or
+        name_lower.ends_with("_auth") or
+        name_lower.ends_with("_session") or
+        name_lower.ends_with("_sig") or
+        name_lower.ends_with("_cookie") or
+        name_lower.ends_with("-token") or
+        name_lower.ends_with("-key") or
+        name_lower.ends_with("-secret") or
+        name_lower.ends_with("-password") or
+        name_lower.ends_with("-auth") or
+        name_lower.ends_with("-session") or
+        name_lower.ends_with("-sig") or
+        name_lower.ends_with("-cookie")
+    )
+
+fn _scrub_bearer_tokens(raw: text) -> text:
+    val n = raw.byte_len()
+    if n < 8:
+        return raw
+    val lower = raw.lower()
+    var out = ""
+    var i: i64 = 0
+    while i < n:
+        var matched = false
+        if i + 7 <= n and lower.slice(i, i + 7) == "bearer ":
+            val boundary_ok = if i == 0:
+                true
+            else:
+                not _is_ascii_alnum(raw.slice(i - 1, i))
+            if boundary_ok:
+                out = out + raw.slice(i, i + 7) + "[REDACTED]"
+                i = i + 7
+                while i < n:
+                    val ch = raw.slice(i, i + 1)
+                    if _is_whitespace_ch(ch) or ch == "\"" or ch == "'" or ch == "," or ch == ";" or ch == "&":
+                        break
+                    i = i + 1
+                matched = true
+        if not matched:
+            out = out + raw.slice(i, i + 1)
+            i = i + 1
+    out
+
+fn _scrub_cookie_headers(raw: text) -> text:
+    val n = raw.byte_len()
+    if n < 7:
+        return raw
+    val lower = raw.lower()
+    var out = ""
+    var i: i64 = 0
+    while i < n:
+        var hdr_len: i64 = 0
+        if i + 11 <= n and lower.slice(i, i + 11) == "set-cookie:":
+            hdr_len = 11
+        elif i + 7 <= n and lower.slice(i, i + 7) == "cookie:":
+            hdr_len = 7
+        if hdr_len > 0:
+            val boundary_ok = if i == 0:
+                true
+            else:
+                val prev = raw.slice(i - 1, i)
+                not _is_ascii_alnum(prev) and prev != "-" and prev != "_"
+            if boundary_ok:
+                out = out + raw.slice(i, i + hdr_len)
+                i = i + hdr_len
+                if i < n and raw.slice(i, i + 1) == " ":
+                    out = out + " "
+                    i = i + 1
+                out = out + "[REDACTED]"
+                while i < n:
+                    val ch = raw.slice(i, i + 1)
+                    if ch == "\n" or ch == "\r" or ch == "\"":
+                        break
+                    i = i + 1
+                continue
+        out = out + raw.slice(i, i + 1)
+        i = i + 1
+    out
+
+fn _scrub_sensitive_query_params(raw: text) -> text:
+    val n = raw.byte_len()
+    if n < 3:
+        return raw
+    var out = ""
+    var i: i64 = 0
+    while i < n:
+        val ch = raw.slice(i, i + 1)
+        if ch == "?" or ch == "&" or ch == ";":
+            out = out + ch
+            i = i + 1
+            var eq_pos: i64 = -1
+            var j = i
+            while j < n:
+                val jc = raw.slice(j, j + 1)
+                if jc == "=":
+                    eq_pos = j
+                    break
+                if jc == "&" or jc == "#" or jc == ";" or _is_whitespace_ch(jc) or jc == "\"" or jc == "'":
+                    break
+                j = j + 1
+            if eq_pos > i:
+                val pname = raw.slice(i, eq_pos)
+                if _is_sensitive_param_name(pname.lower()):
+                    out = out + pname + "=[REDACTED]"
+                    i = eq_pos + 1
+                    while i < n:
+                        val vc = raw.slice(i, i + 1)
+                        if vc == "&" or vc == "#" or vc == ";" or _is_whitespace_ch(vc) or vc == "\"" or vc == "'" or vc == ",":
+                            break
+                        i = i + 1
+                    continue
+        else:
+            out = out + ch
+            i = i + 1
+    out
+
+pub fn scrub_sensitive_evidence_text(raw: text) -> text:
+    """Scrub cookies, Bearer tokens, and sensitive URL query params to [REDACTED]."""
+    val s1 = _scrub_cookie_headers(raw)
+    val s2 = _scrub_bearer_tokens(s1)
+    _scrub_sensitive_query_params(s2)
+
+pub fn format_immutable_evidence_row_sdn(row: EvidenceRowInput) -> ImmutableEvidenceRow:
+    """Format a scrubbed Section 6 immutable SDN evidence row preserving live failures over replay PASS."""
+    val effective_verdict = _resolve_effective_verdict(row.live_verdict, row.replay_verdict)
+    val preserved = _is_live_failure_overridden_by_replay(row.live_verdict, row.replay_verdict)
+
+    val s_url = scrub_sensitive_evidence_text(row.url)
+    val s_stages = scrub_sensitive_evidence_text(row.stage_outcomes)
+    val s_res = scrub_sensitive_evidence_text(row.critical_resource_outcomes)
+    val s_trace = scrub_sensitive_evidence_text(row.event_trace)
+    val s_exc = scrub_sensitive_evidence_text(row.exception_fingerprint)
+    val s_hdrs = scrub_sensitive_evidence_text(row.headers_summary)
+    val preserved_txt = if preserved == BrowserFlag.On: "true" else: "false"
+
+    val body_lines = [
+        "schema: \"{BROWSER_EVIDENCE_ROW_SCHEMA_V1}\"",
+        "build_id: \"{row.build_id}\"",
+        "slot_id: \"{row.slot_id}\"",
+        "region: \"{row.region}\"",
+        "rank: {row.rank}",
+        "journey_id: \"{row.journey_id}\"",
+        "attempt: {row.attempt}",
+        "engine: \"{row.engine}\"",
+        "cache_state: \"{row.cache_state}\"",
+        "paint_mode: \"{row.paint_mode}\"",
+        "frame_id: \"{row.frame_id}\"",
+        "url: \"{s_url}\"",
+        "live_verdict: \"{row.live_verdict}\"",
+        "replay_verdict: \"{row.replay_verdict}\"",
+        "effective_verdict: \"{effective_verdict}\"",
+        "replay_preserved_live_failure: {preserved_txt}",
+        "stage_outcomes: \"{s_stages}\"",
+        "critical_resource_outcomes: \"{s_res}\"",
+        "event_trace: \"{s_trace}\"",
+        "exception_fingerprint: \"{s_exc}\"",
+        "headers_summary: \"{s_hdrs}\"",
+        "screenshot_path: \"{row.screenshot_path}\"",
+        "diff_path: \"{row.diff_path}\"",
+        "reference_status: \"{row.reference_status}\"",
+        "issue_id: \"{row.issue_id}\"",
+        "owner: \"{row.owner}\"",
+        "timestamp_ms: {row.timestamp_ms}"
+    ]
+    val canonical_body = body_lines.join("\n")
+    val row_sha256 = sha256_text(canonical_body).lower()
+    val sdn_row = canonical_body + "\nrow_sha256: \"{row_sha256}\""
+
+    ImmutableEvidenceRow(
+        schema: BROWSER_EVIDENCE_ROW_SCHEMA_V1,
+        live_verdict: row.live_verdict,
+        replay_verdict: row.replay_verdict,
+        effective_verdict: effective_verdict,
+        replay_preserved_live_failure: preserved,
+        scrubbed_url: s_url,
+        scrubbed_event_trace: s_trace,
+        scrubbed_exception_fingerprint: s_exc,
+        scrubbed_headers_summary: s_hdrs,
+        row_sha256: row_sha256,
+        sdn_row: sdn_row
+    )
+
+# =========================================================================
+# 6. Earliest-Divergence Failure Reducer (§8)
+# =========================================================================
+
+fn _stage_order_index(stage: text) -> i64:
+    match stage:
+        "missing_resource": 0
+        "script_dependency": 1
+        "dom_mutation": 2
+        "style_layout": 3
+        "hit_test": 4
+        "gpu_present": 5
+        _: 6
+
+pub fn classify_earliest_divergence_stage(obs: FailureObservation) -> text:
+    """Classify a failure by earliest divergence in causal order:
+    missing_resource -> script_dependency -> dom_mutation -> style_layout -> hit_test -> gpu_present."""
+    val eff = _resolve_effective_verdict(obs.live_verdict, obs.replay_verdict)
+    if obs.missing_resource_failed == BrowserFlag.On:
+        return "missing_resource"
+    if obs.script_dependency_failed == BrowserFlag.On:
+        return "script_dependency"
+    if obs.dom_mutation_failed == BrowserFlag.On:
+        return "dom_mutation"
+    if obs.style_layout_failed == BrowserFlag.On:
+        return "style_layout"
+    if obs.hit_test_failed == BrowserFlag.On:
+        return "hit_test"
+    if obs.gpu_present_failed == BrowserFlag.On:
+        return "gpu_present"
+    if eff == "PASS":
+        return "none"
+    "unclassified"
+
+fn _contains_text(xs: [text], needle: text) -> bool:
+    for item in xs:
+        if item == needle:
+            return true
+    false
+
+fn _sort_reduction_groups(groups: [FailureReductionGroup]) -> [FailureReductionGroup]:
+    var out: [FailureReductionGroup] = []
+    for g in groups:
+        out.push(g)
+    var i: i64 = 1
+    while i < out.len().to_i64():
+        val key = out[i]
+        var j = i - 1
+        while j >= 0:
+            val cur = out[j]
+            val move_right = (
+                cur.affected_slot_count < key.affected_slot_count or
+                (cur.affected_slot_count == key.affected_slot_count and cur.stage_order_index > key.stage_order_index)
+            )
+            if not move_right:
+                break
+            out[j + 1] = cur
+            j = j - 1
+        out[j + 1] = key
+        i = i + 1
+    out
+
+pub fn reduce_failure_earliest_divergence(observations: [FailureObservation]) -> FailureReductionReport:
+    """Reduce failure observations by earliest divergence stage & root signature without dropping live PRODUCT_FAIL."""
+    var group_keys: [text] = []
+    var group_stages: Dict<text, text> = {}
+    var group_sigs: Dict<text, text> = {}
+    var group_slots: Dict<text, [text]> = {}
+    var group_regions: Dict<text, [text]> = {}
+
+    var effective_failures: i64 = 0
+    var preserved_product_fails: i64 = 0
+
+    for obs in observations:
+        val eff = _resolve_effective_verdict(obs.live_verdict, obs.replay_verdict)
+        if _is_live_failure_overridden_by_replay(obs.live_verdict, obs.replay_verdict) == BrowserFlag.On:
+            preserved_product_fails = preserved_product_fails + 1
+        if eff == "PASS":
+            continue
+
+        effective_failures = effective_failures + 1
+        val stage = classify_earliest_divergence_stage(obs)
+        val clean_sig = scrub_sensitive_evidence_text(obs.root_signature)
+        val gkey = "{stage}|{clean_sig}"
+
+        if not _contains_text(group_keys, gkey):
+            group_keys.push(gkey)
+            group_stages[gkey] = stage
+            group_sigs[gkey] = clean_sig
+            group_slots[gkey] = []
+            group_regions[gkey] = []
+
+        var slots_list = group_slots.get(gkey) ?? []
+        if not _contains_text(slots_list, obs.slot_id):
+            slots_list.push(obs.slot_id)
+        group_slots[gkey] = slots_list
+
+        var regs_list = group_regions.get(gkey) ?? []
+        if not _contains_text(regs_list, obs.region):
+            regs_list.push(obs.region)
+        group_regions[gkey] = regs_list
+
+    var groups: [FailureReductionGroup] = []
+    for gkey in group_keys:
+        val stage = group_stages.get(gkey) ?? "unclassified"
+        val sig = group_sigs.get(gkey) ?? ""
+        val slots_list = group_slots.get(gkey) ?? []
+        val regs_list = group_regions.get(gkey) ?? []
+        val short_hash = sha256_text(gkey).lower().slice(0, 12)
+        val issue_id = "ISSUE-{stage}-{short_hash}"
+        val sspec_hint = "repro_{stage}_{short_hash}_spec.spl"
+        groups.push(FailureReductionGroup(
+            root_issue_id: issue_id,
+            earliest_stage: stage,
+            stage_order_index: _stage_order_index(stage),
+            root_signature: sig,
+            affected_slot_count: slots_list.len().to_i64(),
+            affected_region_count: regs_list.len().to_i64(),
+            affected_slots: slots_list,
+            affected_regions: regs_list,
+            minimal_sspec_hint: sspec_hint
+        ))
+
+    val sorted_groups = _sort_reduction_groups(groups)
+    var sdn_lines = [
+        "total_observations: {observations.len()}",
+        "effective_failure_count: {effective_failures}",
+        "preserved_live_product_fails: {preserved_product_fails}",
+        "group_count: {sorted_groups.len()}",
+        "groups |root_issue_id, earliest_stage, affected_slot_count, affected_region_count, root_signature|"
+    ]
+    for g in sorted_groups:
+        sdn_lines.push("    {g.root_issue_id}, {g.earliest_stage}, {g.affected_slot_count}, {g.affected_region_count}, \"{g.root_signature}\"")
+
+    FailureReductionReport(
+        total_observations: observations.len().to_i64(),
+        effective_failure_count: effective_failures,
+        preserved_live_product_fails: preserved_product_fails,
+        group_count: sorted_groups.len().to_i64(),
+        groups: sorted_groups,
+        sdn_summary: sdn_lines.join("\n")
+    )
+
+# =========================================================================
+# 7. Per-Feature DrawIR Render-Credit Oracle (TODO 1340)
+# =========================================================================
+
+fn _build_render_credit_verdict(
+    inp: FeatureDrawIrCreditInput,
+    verdict: text,
+    credit: bool,
+    draw_delta: i64,
+    ink_delta: i64,
+    reason: text
+) -> FeatureDrawIrCreditVerdict:
+    val credit_flag = if credit: BrowserFlag.On else: BrowserFlag.Off
+    val credit_txt = if credit: "true" else: "false"
+    val w_sha = inp.witness_sha256.lower()
+    val c_sha = inp.control_sha256.lower()
+    val sdn = [
+        "schema: \"{BROWSER_DRAW_IR_RENDER_CREDIT_SCHEMA_V1}\"",
+        "feature_id: \"{inp.feature_id}\"",
+        "fixture_id: \"{inp.fixture_id}\"",
+        "verdict: \"{verdict}\"",
+        "rendered_credit: {credit_txt}",
+        "source_revision: \"{inp.source_revision}\"",
+        "witness_sha256: \"{w_sha}\"",
+        "control_sha256: \"{c_sha}\"",
+        "witness_draw_ops: {inp.witness_draw_ops}",
+        "control_draw_ops: {inp.control_draw_ops}",
+        "draw_ops_delta: {draw_delta}",
+        "witness_ink_pixels: {inp.witness_ink_pixels}",
+        "control_ink_pixels: {inp.control_ink_pixels}",
+        "ink_pixels_delta: {ink_delta}",
+        "reason: \"{reason}\""
+    ].join("\n")
+
+    FeatureDrawIrCreditVerdict(
+        schema: BROWSER_DRAW_IR_RENDER_CREDIT_SCHEMA_V1,
+        feature_id: inp.feature_id,
+        fixture_id: inp.fixture_id,
+        verdict: verdict,
+        rendered_credit: credit,
+        rendered_credit_flag: credit_flag,
+        draw_ops_delta: draw_delta,
+        ink_pixels_delta: ink_delta,
+        source_revision: inp.source_revision,
+        witness_sha256: w_sha,
+        control_sha256: c_sha,
+        reason: reason,
+        sdn_verdict: sdn
+    )
+
+pub fn evaluate_feature_draw_ir_render_credit(inp: FeatureDrawIrCreditInput) -> FeatureDrawIrCreditVerdict:
+    """Evaluate per-feature DrawIR render credit against a declaration-free control scene (TODO 1340).
+    Syntax/comment/attribute-only decoys (draw_ops_delta <= 0 or ink_pixels_delta <= 0) receive
+    structural_only (rendered_credit: false); genuine painted witnesses emit observed_rendered."""
+    val draw_delta = inp.witness_draw_ops - inp.control_draw_ops
+    val ink_delta = inp.witness_ink_pixels - inp.control_ink_pixels
+
+    if inp.feature_id.trim() == "" or inp.fixture_id.trim() == "" or inp.source_revision.trim() == "":
+        return _build_render_credit_verdict(inp, "FAIL_UNBOUND_PROVENANCE", false, draw_delta, ink_delta, "missing feature_id, fixture_id, or source_revision")
+
+    if inp.witness_scene_payload == "" or inp.control_scene_payload == "":
+        return _build_render_credit_verdict(inp, "FAIL_MISSING_SCENE_PAYLOAD", false, draw_delta, ink_delta, "empty witness or control scene payload")
+
+    if inp.witness_draw_ops < 0 or inp.control_draw_ops < 0 or inp.witness_ink_pixels < 0 or inp.control_ink_pixels < 0:
+        return _build_render_credit_verdict(inp, "FAIL_INVALID_METRICS", false, draw_delta, ink_delta, "negative draw_ops or ink_pixels metric")
+
+    val w_claim = inp.witness_sha256.lower()
+    val c_claim = inp.control_sha256.lower()
+    if not _is_lower_hex_64(w_claim) or not _is_lower_hex_64(c_claim):
+        return _build_render_credit_verdict(inp, "FAIL_DIGEST_MISMATCH", false, draw_delta, ink_delta, "invalid SHA-256 hex format")
+
+    val actual_w = sha256_text(inp.witness_scene_payload).lower()
+    val actual_c = sha256_text(inp.control_scene_payload).lower()
+    if w_claim != actual_w or c_claim != actual_c:
+        return _build_render_credit_verdict(inp, "FAIL_DIGEST_MISMATCH", false, draw_delta, ink_delta, "witness or control SHA-256 does not match scene payload")
+
+    if inp.witness_scene_payload == inp.control_scene_payload or draw_delta <= 0 or ink_delta <= 0:
+        return _build_render_credit_verdict(
+            inp,
+            "structural_only",
+            false,
+            draw_delta,
+            ink_delta,
+            "decoy or non-painting fixture: draw_ops_delta={draw_delta}, ink_pixels_delta={ink_delta}"
+        )
+
+    _build_render_credit_verdict(
+        inp,
+        "observed_rendered",
+        true,
+        draw_delta,
+        ink_delta,
+        "verified DrawIR op delta (+{draw_delta}) and painted ink pixel delta (+{ink_delta})"
+    )

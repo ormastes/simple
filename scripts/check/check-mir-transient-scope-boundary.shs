@@ -216,10 +216,7 @@ scan_tree() {
         state == 2 && $0 == "guarded self.provider_session_promotion_count = self.provider_session_promotion_count + 1" {
             state = 20; next
         }
-        (state == 2 || state == 20) && $0 == "guarded ok = promote_and_release_transient_owner_root(self.provider_session_links) and ok" {
-            state = 5; count++; next
-        }
-        state == 5 && $0 == "guarded ok = promote_and_release_transient_owner_root(self.provider_method_row_keys) and ok" {
+        (state == 2 || state == 20) && $0 == "guarded ok = promote_and_release_transient_owner_root(self.provider_method_row_keys) and ok" {
             state = 6; count++; next
         }
         state == 6 && $0 == "guarded ok = promote_and_release_transient_owner_root(self.provider_layout_rows_by_name) and ok" {
@@ -311,6 +308,8 @@ scan_tree() {
     ' "${_sffi}")
     _expected_root=$(printf '%s\n' \
         '    unsafe(capabilities: [ffi]):' \
+        '        if rt_is_interpreter_runtime():' \
+        '            return rt_transient_heap_promote([owner])' \
         '        val roots: [T] = rt_array_new(1)' \
         '        if not rt_array_push(roots, owner):' \
         '            rt_array_free(roots)' \
@@ -486,6 +485,8 @@ fn promote_and_release_transient_owner_roots<T>(roots: [T]) -> bool:
 
 fn promote_and_release_transient_owner_root<T>(mut owner: T) -> bool:
     unsafe(capabilities: [ffi]):
+        if rt_is_interpreter_runtime():
+            return rt_transient_heap_promote([owner])
         val roots: [T] = rt_array_new(1)
         if not rt_array_push(roots, owner):
             rt_array_free(roots)
@@ -793,6 +794,9 @@ EOF
     sed 's/^            return false$/        return false/' "${_tmp}/fixed/${SFFI_REL}" > "${_tmp}/unconditional_owner_failure/${SFFI_REL}"
 
     _expect fixed           pass
+    cp -R "${_tmp}/fixed" "${_tmp}/unchecked_interpreter_owner"
+    sed 's/return rt_transient_heap_promote(\[owner\])/return true/' "${_tmp}/fixed/${SFFI_REL}" > "${_tmp}/unchecked_interpreter_owner/${SFFI_REL}"
+    _expect unchecked_interpreter_owner fail
     _expect copied_owner    fail
     _expect unconditional_owner_failure fail
     _expect prefix          fail
@@ -844,7 +848,7 @@ done
 # Selftest is unconditional and fatal, exactly like the sibling guards.
 selftest
 if [ "${SELFTEST_ONLY}" = "1" ]; then
-    echo "PASS — 43 selftest fixture(s) checked, scanner rejects unscoped lowering, copied roots, invalid cleanup/SFFI forwarding, and incomplete owner inventories"
+    echo "PASS — 44 selftest fixture(s) checked, scanner rejects unscoped lowering, copied roots, invalid cleanup/SFFI forwarding, and incomplete owner inventories"
     exit 0
 fi
 

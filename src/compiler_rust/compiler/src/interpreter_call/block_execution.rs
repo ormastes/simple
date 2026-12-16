@@ -1481,9 +1481,13 @@ pub(super) fn exec_block_closure_into(
                 // a sentinel that propagates via `?` through nested
                 // `exec_block_closure_mut` calls and is caught at the lambda/
                 // block-closure/BDD call boundary (see `CompileError::BlockReturn`).
+                let fn_ret_ty = crate::interpreter::current_fn_return_type();
+                if let Some(expr) = &ret.value {
+                    crate::impl_duplicate_check::check_declared_integer_literal(fn_ret_ty.as_ref(), expr)
+                        .map_err(CompileError::semantic)?;
+                }
                 let value = if let Some(expr) = &ret.value {
-                    let _expected_guard =
-                        crate::interpreter::push_expected_target_type(crate::interpreter::current_fn_return_type());
+                    let _expected_guard = crate::interpreter::push_expected_target_type(fn_ret_ty);
                     evaluate_expr(expr, &mut local_env, functions, classes, enums, impl_methods)?
                 } else {
                     Value::Nil
@@ -2262,9 +2266,13 @@ fn exec_block_closure_mut_inner<'a>(
                 // `return` nested inside an if/match/loop body still exits the
                 // whole enclosing lambda/block-closure body, not just this nested
                 // call.
+                let fn_ret_ty = crate::interpreter::current_fn_return_type();
+                if let Some(expr) = &ret.value {
+                    crate::impl_duplicate_check::check_declared_integer_literal(fn_ret_ty.as_ref(), expr)
+                        .map_err(CompileError::semantic)?;
+                }
                 let value = if let Some(expr) = &ret.value {
-                    let _expected_guard =
-                        crate::interpreter::push_expected_target_type(crate::interpreter::current_fn_return_type());
+                    let _expected_guard = crate::interpreter::push_expected_target_type(fn_ret_ty);
                     evaluate_expr(expr, local_env, functions, classes, enums, impl_methods)?
                 } else {
                     Value::Nil

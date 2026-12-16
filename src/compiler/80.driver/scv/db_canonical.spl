@@ -46,9 +46,19 @@ fn db_read_children(payload: [u8]) -> Result<[DbDecodedFrame], text>:
         offset = child.next_offset
     Ok(children)
 
+# Every ASCII code point is NFC-stable (no decomposition, combining class 0,
+# and no pair of ASCII code points composes (every composition second element
+# is >= U+0300)), so NFC of validated all-ASCII bytes is
+# the identity. Decided from the actual bytes, never from caller knowledge.
+fn _db_bytes_ascii(bytes: [u8]) -> bool:
+    for byte in bytes:
+        if byte >= 128u8: return false
+    true
+
 fn db_read_text(frame: DbDecodedFrame) -> Result<text, text>:
     if frame.tag != 3u8: return Err("SCVDB_TEXT_TAG")
     val value = validated_utf8_bytes_to_text_linear(frame.payload)?
+    if _db_bytes_ascii(frame.payload): return Ok(value)
     if base_encoding_text_to_bytes(unicode_normalize_nfc(value)) != frame.payload: return Err("SCVDB_TEXT_NONCANONICAL")
     Ok(value)
 
@@ -94,7 +104,9 @@ fn db_frame(tag: u8, payload: [u8]) -> [u8]:
 
 fn db_canonical_text(value: text) -> Result<[u8], text>:
     """Strict UTF-8 validation precedes NFC normalization and tag 3 framing."""
-    val valid = validated_utf8_bytes_to_text_linear(base_encoding_text_to_bytes(value))?
+    val raw = base_encoding_text_to_bytes(value)
+    val valid = validated_utf8_bytes_to_text_linear(raw)?
+    if _db_bytes_ascii(raw): return Ok(db_frame(3u8, raw))
     Ok(db_frame(3u8, base_encoding_text_to_bytes(unicode_normalize_nfc(valid))))
 
 fn db_domain_bytes(domain: text, payload: [u8]) -> Result<[u8], text>:

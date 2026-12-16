@@ -144,9 +144,10 @@ expect(runtime).to_contain("return (RuntimeValue)arm64_enter_user_virtual(")
 
 </details>
 
-#### 05 keeps the blocking bridge single-lane and returns zero as a valid exit code
+#### 05 keeps the blocking bridge PID-keyed with nested depth tracking and returns zero as a valid exit code
 
-- 05 keeps the blocking bridge single-lane and returns zero as a valid exit code
+- 05 keeps the blocking bridge PID-keyed with nested depth tracking and returns zero as a valid exit code
+   - Expected: bridge does not contain `# ponytail:`
    - Expected: bridge does not contain `if live_rc == 0:`
    - Expected: bridge does not contain `return -16`
 
@@ -154,17 +155,19 @@ expect(runtime).to_contain("return (RuntimeValue)arm64_enter_user_virtual(")
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 10 lines folded for reproduction.
+Runnable source: 12 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 # @req REQ-SSPEC-UNIT
-step("05 keeps the blocking bridge single-lane and returns zero as a valid exit code")
+step("05 keeps the blocking bridge PID-keyed with nested depth tracking and returns zero as a valid exit code")
 val bridge = file_read("src/os/kernel/arch/arm64/user_entry.spl")
 
-expect(bridge).to_contain("one active EL0 handoff per CPU")
-expect(bridge).to_contain("PID-keyed recorded handoffs")
-expect(bridge).to_contain("nested kernel resume frames")
+expect(bridge.contains("# ponytail:")).to_equal(false)
+expect(bridge).to_contain("record_arm64_user_handoff_for_pid")
+expect(bridge).to_contain("probe_recorded_arm64_user_handoff_for_pid")
+expect(bridge).to_contain("enter_recorded_arm64_user_handoff_for_pid")
+expect(bridge).to_contain("arm64_active_handoff_depth")
 expect(bridge).to_contain("blocking live return exit=" + "{" + "live_rc" + "}")
 expect(bridge.contains("if live_rc == 0:")).to_equal(false)
 expect(bridge.contains("return -16")).to_equal(false)

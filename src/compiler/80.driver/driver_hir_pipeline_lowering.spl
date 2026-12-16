@@ -44,7 +44,7 @@ use compiler.driver.smf.runtime_std_hir_emission_types_v1.{
     RuntimeStdHirModuleEmissionV1
 }
 use compiler.driver.cache.driver_cold_hir_emission_lease_v1.{driver_cold_hir_emit_v1}
-use compiler.backend.backend_helpers.{get_effective_backend_name}
+use compiler.common.effective_backend_name.{effective_backend_name_resolve_v1 as get_effective_backend_name}
 use compiler.driver.scv.compile_source_inventory.{CompileSourceInventoryBindingV1,
     compile_source_inventory_snapshot_cache_root_v1}
 use compiler.driver.perf.compiler_work_counters.{compiler_work_hir_schedule_v1}
@@ -95,6 +95,8 @@ use compiler.driver.driver_hir_pipeline_support.{
 }
 use compiler.driver.driver_hir_pipeline_passes.{
     run_typecheck_warn_pass,
+    run_fn_value_typecheck_gate_pass,
+    collect_streaming_module_typecheck_receipt_v1,
     run_safety_warn_pass,
     run_any_escape_pass,
     run_enum_contract_pass, run_representation_manifest_pass,
@@ -132,6 +134,7 @@ use compiler.driver.driver_mir_shard_hir_residency_v1.{mir_shard_hir_residency_r
     MIR_SHARD_INTERFACE_HIR_ENV_V1, FILE_WORKER_INTERFACE_HIR_ENV_V1,
     file_worker_unit_interface_hir_flag_v1,
     file_worker_unit_interface_hir_refusal_v1, file_worker_unit_interface_hir_arm_v1,
+    file_worker_unit_interface_hir_default_v1,
     file_worker_unit_interface_hir_armed_v1, file_worker_unit_row_interface_only_v1,
     file_worker_unit_keep_full_v1, file_worker_unit_keep_full_count_v1, hir_residency_any_armed_v1,
     hir_module_interface_only_v1}
@@ -147,6 +150,10 @@ use compiler.driver.driver_source_receipt_index_v1.{
     driver_source_receipt_pair_key_v1, driver_source_receipt_index_v1}
 use compiler.driver.driver_build.native_file_worker_v1.{native_file_worker_unit_active_v1}
 use compiler.driver.driver_tldr_import_route_v1.{unit_tldr_imports_enabled_v1}
+use compiler.driver.driver_hir_cache.{hir_shard_key_sidecar_read_v1}
+use compiler.driver.driver_hir_unit_import_reuse_v1.{HIR_UNIT_FALLBACK_IMPORT_REUSE_ENV_V1,
+    hir_unit_fallback_import_reuse_enabled_v1, hir_unit_fallback_import_reuse_reason_v1,
+    hir_unit_fallback_import_reuse_bucket_v1, hir_unit_fallback_import_reuse_summary_v1}
 use compiler.driver.driver_hir_cache.{hir_shard_begin, hir_shard_finish, hir_shard_complete, hir_shard_guard_block, hir_shard_inventory, hir_shard_claim_failure_reason_v1,
     hir_shard_row_terminal_due_v1, hir_shard_current_owner_claimed_v1, hir_shard_owner_terminal_due_v1}
 use compiler.hir.hir_lowering.items.{bootstrap_hir_modules_add_from_module, hir_module_logical_name_from_path}
@@ -283,12 +290,14 @@ var _streaming_miss_interface_applied_v1: bool = false
 var _streaming_miss_cache_stored_v1: bool = false
 var _streaming_miss_dropped_bodies_v1: i64 = 0
 var _streaming_miss_rep_receipt_v1: HirTypecheckReceiptV1? = None
+var _streaming_miss_tc_receipt_v1: HirTypecheckReceiptV1? = None
 
 fn _streaming_miss_residency_reset_v1():
     _streaming_miss_interface_applied_v1 = false
     _streaming_miss_cache_stored_v1 = false
     _streaming_miss_dropped_bodies_v1 = 0
     _streaming_miss_rep_receipt_v1 = None
+    _streaming_miss_tc_receipt_v1 = None
 
 fn driver_streaming_representation_bind_scoped_v1(
     contexts: Dict<text, RepresentationSourceContextV1>,
@@ -325,6 +334,28 @@ fn driver_streaming_representation_receipt_scoped_v1(
         if not paused or not owned or not ended:
             eprint("[hir-loop-scope] WARNING representation-receipt promotion failed (paused={paused} owned={owned} ended={ended}); recomputing UNSCOPED: module={name}")
             receipt = collect_module_representation_receipt_v1(name, module, strictness)
+    receipt
+
+fn driver_streaming_typecheck_receipt_scoped_v1(
+    ctx: CompileContext,
+    name: text,
+    module: HirModule,
+    project_modules: Dict<text, HirModule>
+) -> HirTypecheckReceiptV1:
+    val receipt_scoped: bool = driver_hir_loop_aux_scope_begin_v1("typecheck-receipt", name)
+    var receipt: HirTypecheckReceiptV1 = collect_streaming_module_typecheck_receipt_v1(
+        ctx, name, module, project_modules)
+    if receipt_scoped:
+        val paused = transient_scope_pause()
+        val owned = paused and transient_promote(receipt) and
+            transient_promote(receipt.messages) and
+            transient_promote(receipt.warnings) and
+            transient_promote(receipt.errors)
+        val ended = transient_scope_end()
+        if not paused or not owned or not ended:
+            eprint("[hir-loop-scope] WARNING typecheck-receipt promotion failed (paused={paused} owned={owned} ended={ended}); recomputing UNSCOPED: module={name}")
+            receipt = collect_streaming_module_typecheck_receipt_v1(
+                ctx, name, module, project_modules)
     receipt
 
 fn driver_streaming_layout_projection_v1(
@@ -562,7 +593,7 @@ impl CompilerDriver:
                     val expected_count = (
                         sosix_env_get_nullable(
                             "SIMPLE_PACKAGE_INDEX_EXPECTED_SOURCE_COUNT") ??
-                        "").to_i64() ?? -1
+                        "").to_int() ?? -1
                     if expected_count < 1 or
                             self.ctx.source_paths_owner.len() !=
                                 expected_count or
@@ -756,6 +787,7 @@ impl CompilerDriver:
         var miss_cache_stored = false
         var miss_dropped_bodies: i64 = 0
         var miss_rep_receipt: HirTypecheckReceiptV1? = None
+        var miss_tc_receipt: HirTypecheckReceiptV1? = None
         if interface_only:
             var miss_warnings: [text] = []
             var miss_has_fatal = false
@@ -786,6 +818,8 @@ impl CompilerDriver:
                 hir_module.representation_declarations = rep_decls
                 miss_rep_receipt = Some(collect_module_representation_receipt_v1(
                     source.module_name, hir_module, self.ctx.assurance_policy.strictness))
+                miss_tc_receipt = Some(collect_streaming_module_typecheck_receipt_v1(
+                    self.ctx, source.module_name, hir_module, {}))
                 # Drop bodies only once the cache holds them: the claim loop's
                 # reload (hir_cache_reload_body_v1) has no re-lower fallback.
                 if miss_cache_stored:
@@ -828,6 +862,17 @@ impl CompilerDriver:
             driver_rollback_flat_hir_row_or_abort(flat_row_count_before)
             val _ended = driver_abort_reverse_reference_parse_scope_v1(reverse_token)
             return Err("HIR representation receipt ownership promotion failed for {source.path}")
+        var tc_receipt_owned = true
+        if val Some(tc_receipt) = miss_tc_receipt:
+            tc_receipt_owned = rt_transient_heap_promote(miss_tc_receipt) and
+                rt_transient_heap_promote(tc_receipt) and
+                rt_transient_heap_promote(tc_receipt.messages) and
+                rt_transient_heap_promote(tc_receipt.warnings) and
+                rt_transient_heap_promote(tc_receipt.errors)
+        if not tc_receipt_owned:
+            driver_rollback_flat_hir_row_or_abort(flat_row_count_before)
+            val _ended = driver_abort_reverse_reference_parse_scope_v1(reverse_token)
+            return Err("HIR typecheck receipt ownership promotion failed for {source.path}")
         if not lowering.promote_diagnostics_transient_owner():
             driver_rollback_flat_hir_row_or_abort(flat_row_count_before)
             val _ended = driver_abort_reverse_reference_parse_scope_v1(reverse_token)
@@ -860,6 +905,7 @@ impl CompilerDriver:
         _streaming_miss_cache_stored_v1 = miss_cache_stored
         _streaming_miss_dropped_bodies_v1 = miss_dropped_bodies
         _streaming_miss_rep_receipt_v1 = miss_rep_receipt
+        _streaming_miss_tc_receipt_v1 = miss_tc_receipt
         Ok(hir_module)
 
     me lower_streaming_hir_shard_transaction_v1(
@@ -1015,6 +1061,10 @@ impl CompilerDriver:
                 source.module_name, module, self.ctx.assurance_policy.strictness)
             for message in representation_receipt.warnings: warnings.push(message)
             for message in representation_receipt.errors: errors.push(message)
+            val tc_receipt = collect_streaming_module_typecheck_receipt_v1(
+                self.ctx, source.module_name, module, {})
+            for message in tc_receipt.warnings: warnings.push(message)
+            for message in tc_receipt.errors: errors.push(message)
         # One complete-body encode per registered module, shared by the parser
         # transaction store and the body archive below (both run in this same
         # owned scope, on the same unchanged module). Before, each publication
@@ -1285,32 +1335,40 @@ impl CompilerDriver:
                 log_compiler_message_v1("[mir-shard] hir-residency armed: non-entry HIR cache loads are interface-only; a claimed module's body reloads from the cache", self.ctx.options.diagnostics_to_stderr)
             else:
                 log_compiler_message_v1("[mir-shard] hir-residency refused reason={hir_residency_refusal}", self.ctx.options.diagnostics_to_stderr)
-        # Per-file unit residency: decided once before the first HIR load, only
-        # where the closure-walk route recorded this unit's target/advice rows.
-        # Opt-in: an unset flag decides nothing and prints nothing. Because
-        # per-file unit workers never run the whole-program flat lowering loop
-        # unless SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1, only flag bootstrap_flat_rows
-        # when whole-program mode is also active.
-        val raw_unit_iface_flag = file_worker_unit_interface_hir_flag_v1(
+        # Per-file unit residency: decided once before the first HIR load. The
+        # default is explicit (file_worker_unit_interface_hir_default_v1): on
+        # for a TLDR-import unit, off for a closure-walk unit (opt in with
+        # SIMPLE_FILE_WORKER_INTERFACE_HIR=1). Only an exact "1" arms. Every
+        # per-file unit child prints the arm or the refusal with its reason and
+        # flag source. A non-unit process decides only when a flag is set AND
+        # it recorded keep-full rows (as before), so a build-wide export does
+        # not make the parent or shard children print a [file-worker] line.
+        # With no keep-full rows the arm is not latched (as before): the unit
+        # only prints the refusal. Because per-file unit workers never run the
+        # whole-program flat lowering loop unless SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1,
+        # only flag bootstrap_flat_rows when whole-program mode is also active.
+        val unit_iface_raw = file_worker_unit_interface_hir_flag_v1(
             env_get(FILE_WORKER_INTERFACE_HIR_ENV_V1) ?? "",
             env_get(MIR_SHARD_INTERFACE_HIR_ENV_V1) ?? "")
-        val unit_iface_flag = if raw_unit_iface_flag == "" and native_file_worker_unit_active_v1() and unit_tldr_imports_enabled_v1(true):
-            "1"
-        else:
-            raw_unit_iface_flag
-        if unit_iface_flag != "" and file_worker_unit_keep_full_count_v1() > 0:
+        val unit_iface_active = native_file_worker_unit_active_v1()
+        val unit_iface_keep_full_rows = file_worker_unit_keep_full_count_v1()
+        if unit_iface_active or (unit_iface_raw != "" and unit_iface_keep_full_rows > 0):
+            val unit_iface_decision = file_worker_unit_interface_hir_default_v1(
+                unit_iface_raw,
+                unit_iface_active,
+                unit_iface_active and unit_tldr_imports_enabled_v1(true))
             val unit_iface_refusal = file_worker_unit_interface_hir_refusal_v1(
-                unit_iface_flag,
+                unit_iface_decision.flag,
                 driver_mir_unit_scoped_v1(worker_hir_loads_restricted_v1(), native_mir_shard_queue_v1()),
-                file_worker_unit_keep_full_count_v1(),
+                unit_iface_keep_full_rows,
                 env_get("SIMPLE_BOOTSTRAP") == "1" and env_get("SIMPLE_BOOTSTRAP_STAGE4") != "1" and (env_get("SIMPLE_BOOTSTRAP_WHOLE_PROGRAM") ?? "") == "1",
                 env_get("SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE") == "1",
                 self.ctx.options.mode == CompileMode.Aot,
                 hir_residency_any_nogc_strict_v1(surfaces.surfaces))
-            if file_worker_unit_interface_hir_arm_v1(unit_iface_refusal):
-                log_compiler_message_v1("[file-worker] hir-residency armed: non-target, non-advice closure HIR cache loads are interface-only", self.ctx.options.diagnostics_to_stderr)
+            if unit_iface_keep_full_rows > 0 and file_worker_unit_interface_hir_arm_v1(unit_iface_refusal):
+                log_compiler_message_v1("[file-worker] hir-residency armed: non-target, non-advice closure HIR cache loads are interface-only flag_source={unit_iface_decision.source} keep_full_rows={unit_iface_keep_full_rows}", self.ctx.options.diagnostics_to_stderr)
             else:
-                log_compiler_message_v1("[file-worker] hir-residency refused reason={unit_iface_refusal}", self.ctx.options.diagnostics_to_stderr)
+                log_compiler_message_v1("[file-worker] hir-residency refused reason={unit_iface_refusal} flag_source={unit_iface_decision.source} keep_full_rows={unit_iface_keep_full_rows}", self.ctx.options.diagnostics_to_stderr)
         # Per-file unit child (native_file_worker_v1.spl): HIR for its claims,
         # then this same process continues into MIR + object.
         val hir_unit_mode: bool = hir_shard_mode and native_file_worker_unit_active_v1()
@@ -1358,6 +1416,12 @@ impl CompilerDriver:
             self.ctx.add_error("HIR frozen inventory publication failed: {inventory_why}")
             return false
         var unit_import_interface_loads = 0
+        var unit_fallback_interface_reuses = 0
+        # Rows kept on the in-process route, by refusal bucket
+        # (hir_unit_fallback_import_reuse_bucket_v1).
+        var unit_fallback_refused: [i64] = [0, 0, 0, 0, 0, 0, 0, 0]
+        val unit_fallback_reuse_enabled: bool = hir_unit_fallback_import_reuse_enabled_v1(
+            sosix_env_get_nullable(HIR_UNIT_FALLBACK_IMPORT_REUSE_ENV_V1) ?? "")
         var fpt2_interface_loads = 0
         var fpt2_satisfied_paths: Dict<text, bool> = {}
         self.ensure_ir_shm_configured_v1()
@@ -1653,10 +1717,58 @@ impl CompilerDriver:
                 file_worker_unit_row_interface_only_v1(file_worker_unit_interface_hir_armed_v1(),
                     is_requested_bootstrap_entry, source.path,
                     surfaces.surfaces[surface_index].canonical_path, file_worker_unit_keep_full_v1())
-            val hir_stream_cached: HirModule? = if hir_stream_key != "":
+            var hir_stream_cached: HirModule? = if hir_stream_key != "":
                 hir_cache_load_parsed_v1(hir_stream_key, hir_stream_binding, source.path, self.ctx.options.library_mode, hir_stream_interface_only, not mir_shard_hir_residency_armed_v1())
             else:
                 None
+            # A source-loaded ("tldr-fallback") import row another worker
+            # already stored: this unit's key embeds its own closure digest, so
+            # the lookup above cannot hit it. Load the entry the provider's
+            # .hirkey sidecar names instead of lowering the row again -- only
+            # for an unowned, non-entry, interface-only row, and only when the
+            # binding recomputed from THIS worker's source identity equals the
+            # published one (driver_hir_unit_import_reuse_v1.spl). Any miss or
+            # mismatch keeps the in-process lowering below. Bug
+            # shard_worker_fallback_import_hir_relowered_2026-12-16.
+            var hir_stream_hit_key: text = hir_stream_key
+            var hir_stream_hit_binding: text = hir_stream_binding
+            # File-worker unit arm only: there the unit's MIR targets are
+            # keep-full rows, so a reused row is never one this unit compiles.
+            val unit_fallback_reuse_row: bool = hir_unit_mode and hir_shard_mode and not mir_shard_hir_residency_armed_v1()
+            if hir_stream_cached.is_none() and hir_unit_mode:
+                # Flag-only half first: a row refused without the sidecar
+                # (disabled, owned, entry, keep-full) reads no ledger file.
+                var reuse_owner_claimed: bool = hir_stream_row_claimed
+                if not reuse_owner_claimed and unit_fallback_reuse_enabled and unit_fallback_reuse_row:
+                    reuse_owner_claimed = hir_shard_current_owner_claimed_v1(source.path)
+                var reuse_reason: text = hir_unit_fallback_import_reuse_reason_v1(
+                    unit_fallback_reuse_enabled, unit_fallback_reuse_row,
+                    hir_stream_row_claimed, reuse_owner_claimed,
+                    is_requested_bootstrap_entry, hir_stream_interface_only,
+                    hir_stream_key, "", "", "")
+                if reuse_reason == "no-sidecar":
+                    val (reuse_key, reuse_binding) = hir_shard_key_sidecar_read_v1(hir_shard_queue_dir_v1(), source.path)
+                    val reuse_expected: text = if reuse_key != "":
+                        hir_cache_parser_binding_v1(reuse_key, source.module_name, source.path, self.ctx.source_identities_owner[source_index], self.ctx.options.library_mode)
+                    else:
+                        ""
+                    reuse_reason = hir_unit_fallback_import_reuse_reason_v1(
+                        unit_fallback_reuse_enabled, unit_fallback_reuse_row,
+                        hir_stream_row_claimed, reuse_owner_claimed,
+                        is_requested_bootstrap_entry, hir_stream_interface_only,
+                        hir_stream_key, reuse_key, reuse_binding, reuse_expected)
+                    if reuse_reason == "":
+                        hir_stream_cached = hir_cache_load_parsed_v1(reuse_key, reuse_binding, source.path, self.ctx.options.library_mode, true, true)
+                        if hir_stream_cached.is_some():
+                            hir_stream_hit_key = reuse_key
+                            hir_stream_hit_binding = reuse_binding
+                            unit_fallback_interface_reuses = unit_fallback_interface_reuses + 1
+                        else:
+                            # Admitted, but the provider entry did not load or verify.
+                            reuse_reason = "load-miss"
+                if reuse_reason != "":
+                    val reuse_bucket: i64 = hir_unit_fallback_import_reuse_bucket_v1(reuse_reason)
+                    unit_fallback_refused[reuse_bucket] = unit_fallback_refused[reuse_bucket] + 1
             if (env_get("SIMPLE_M4_WORK_RECEIPT") ?? "") == "1":
                 val hir_stream_work = if hir_stream_cached.is_none(): 1 else: 0
                 log_compiler_message_v1("[M4 lower] module={source.module_name} work={hir_stream_work}", self.ctx.options.diagnostics_to_stderr)
@@ -1684,6 +1796,7 @@ impl CompilerDriver:
             var hir_module: HirModule = nil
             var hir_cache_stored: bool = hir_stream_cached.is_some()
             var miss_prebound_receipt: HirTypecheckReceiptV1? = None
+            var miss_prebound_tc_receipt: HirTypecheckReceiptV1? = None
             var hir_stream_body_dropped = false
             if hir_stream_cached.is_some():
                 self.capture_native_parsed_objectless_v1(hir_cache_last_parser_objectless(), source)
@@ -1692,8 +1805,8 @@ impl CompilerDriver:
                 lowering.begin_module(source.path)
                 hir_module = hir_stream_cached.unwrap()
                 if hir_residency_any_armed_v1():
-                    mir_shard_hir_residency_note_v1(source.path, source.module_name, hir_stream_key,
-                        hir_stream_binding, self.ctx.options.library_mode,
+                    mir_shard_hir_residency_note_v1(source.path, source.module_name, hir_stream_hit_key,
+                        hir_stream_hit_binding, self.ctx.options.library_mode,
                         if hir_stream_interface_only: "interface" else: "full")
                 val hir_registry_name = if is_requested_bootstrap_entry:
                     hir_module_logical_name_from_path(source.path)
@@ -1834,6 +1947,7 @@ impl CompilerDriver:
                 val miss_dropped_bodies = _streaming_miss_dropped_bodies_v1
                 hir_stream_body_dropped = miss_interface_applied and miss_cache_stored
                 miss_prebound_receipt = _streaming_miss_rep_receipt_v1
+                miss_prebound_tc_receipt = _streaming_miss_tc_receipt_v1
                 _streaming_miss_residency_reset_v1()
                 if miss_interface_applied:
                     if miss_cache_stored:
@@ -1862,6 +1976,19 @@ impl CompilerDriver:
                 if hir_stream_terminal_due and not hir_shard_finish(source.path, "FAILED", false):
                     hir_shard_guard_block("representation diagnostic receipt publication failed")
                     self.ctx.add_error("representation diagnostic receipt publication failed")
+                return false
+            val tc_receipt = if miss_prebound_tc_receipt.?:
+                miss_prebound_tc_receipt.unwrap()
+            elif not hir_stream_interface_only:
+                driver_streaming_typecheck_receipt_scoped_v1(
+                    self.ctx, source.module_name, hir_module, phase_hir_modules)
+            else:
+                HirTypecheckReceiptV1(messages: [], warnings: [], errors: [])
+            publish_module_typecheck_receipt_v1(self.ctx, tc_receipt)
+            if tc_receipt.errors.len() > 0:
+                if hir_stream_terminal_due and not hir_shard_finish(source.path, "FAILED", false):
+                    hir_shard_guard_block("typecheck diagnostic receipt publication failed")
+                    self.ctx.add_error("typecheck diagnostic receipt publication failed")
                 return false
             if not driver_hir_mem_snapshot(
                 "hir-post-diagnostics", source_index, source.path,
@@ -1942,6 +2069,7 @@ impl CompilerDriver:
         canonical_lowered_modules = {}
         if hir_unit_mode:
             log_compiler_message_v1("[unit-tldr] import interface-hir loads={unit_import_interface_loads}", self.ctx.options.diagnostics_to_stderr)
+            log_compiler_message_v1(hir_unit_fallback_import_reuse_summary_v1(unit_fallback_interface_reuses, unit_fallback_refused), self.ctx.options.diagnostics_to_stderr)
             if fpt2_interface_loads > 0:
                 log_compiler_message_v1("[ir-shm] fpt2_interface_loads={fpt2_interface_loads} inline_body_loads={hir_fpt2_provider_inline_loads_v1()}", self.ctx.options.diagnostics_to_stderr)
             val remaining_required = driver_hir_pipeline_fpt2_satisfied_filter_v1(
@@ -3070,6 +3198,10 @@ impl CompilerDriver:
             while tcw_idx < tc_warnings.len():
                 log_warn(tc_warnings[tcw_idx], diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
                 tcw_idx = tcw_idx + 1
+        else:
+            log_phase("phase3:hir:typecheck_fn_value:start", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+            val fn_value_diags = run_fn_value_typecheck_gate_pass(self.ctx, phase_hir_modules)
+            log_phase("phase3:hir:typecheck_fn_value:done diags={fn_value_diags.len()}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
 
         # Profile-gated unsafe-context pass. Advisory remains log-only; robust
         # warns; critical fails the build — unless SIMPLE_ASSURANCE_WARNING_PHASE
@@ -3144,7 +3276,7 @@ impl CompilerDriver:
     # Phase 3a: Lower to HIR (standalone, kept for compatibility)
     # --------------------------------------------------------------------------
 
-    fn lower_to_hir_impl() -> (CompileContext, bool):
+    me lower_to_hir_impl() -> (CompileContext, bool):
         self.ctx.aop_source_epoch_v2 = join_point_attr_begin_epoch_v2()
         self.ctx.aop_snapshot_captured_v2 = false
         self.ctx.aop_directory_snapshots_v2 = []

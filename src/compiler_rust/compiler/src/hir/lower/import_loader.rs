@@ -1431,6 +1431,26 @@ impl Lowerer {
                                 None => TypeId::ANY,
                             })
                             .collect();
+                        // UFCS row (`recv.f(args)` -> `f(recv, args)`), same gates
+                        // as a same-module function, plus a first parameter that
+                        // resolves here; two imports of one name are ambiguous.
+                        let first_param_ty = params.first().copied().unwrap_or(TypeId::ANY);
+                        let ufcs_sig = (func_def.generic_params.is_empty()
+                            && !func_def.params.iter().any(|p| p.variadic)
+                            && first_param_ty != TypeId::ANY
+                            && ret_ty != TypeId::ANY)
+                            .then(|| {
+                                let min_arity = func_def.params.iter().filter(|p| p.default.is_none()).count();
+                                (min_arity, func_def.params.len(), first_param_ty, ret_ty)
+                            });
+                        self.imported_free_fn_ufcs_sigs
+                            .entry(func_def.name.clone())
+                            .and_modify(|slot| {
+                                if *slot != ufcs_sig {
+                                    *slot = None;
+                                }
+                            })
+                            .or_insert(ufcs_sig);
                         let fn_ty = self.module.types.register(HirType::Function { params, ret: ret_ty });
                         self.imported_function_value_types.insert(func_def.name.clone(), fn_ty);
                         if func_def.is_pure() {
@@ -2982,6 +3002,55 @@ fn available(backend: SelectedBackend) -> bool:
         assert!(Lowerer::import_target_intersects(&requested, &available));
     }
 
+    /// Lower `main` (importing `owner/ufcs.spl` = `lib`) and return the
+    /// debug text of function `name`'s body.
+    fn lowered_body_with_import(lib: &str, main: &str, name: &str) -> String {
+        let dir = create_test_project();
+        let src = dir.path().join("src");
+        let owner = src.join("owner");
+        fs::create_dir_all(&owner).unwrap();
+        fs::write(owner.join("ufcs.spl"), lib).unwrap();
+        let main_path = src.join("main.spl");
+        fs::write(&main_path, main).unwrap();
+        let source = crate::read_trace::rts(file!(), line!(), &main_path).unwrap();
+        let ast = Parser::new(&source).parse().expect("parse failed");
+        let resolver = ModuleResolver::new(dir.path().to_path_buf(), src);
+        let lowered = Lowerer::with_module_resolver(resolver, main_path)
+            .lower_module(&ast)
+            .expect("HIR lowering should succeed");
+        let func = lowered.functions.iter().find(|f| f.name == name).expect("function lowered");
+        format!("{:?}", func.body)
+    }
+
+    /// `recv.f(args)` where `f` is an IMPORTED free function lowers to the
+    /// direct call `f(recv, args)`, like a same-module free function; the
+    /// seed JIT has no runtime UFCS (`Function 'UBox.u_double' not found`).
+    /// doc/08_tracking/bug/seed_jit_ufcs_imported_free_fn_unresolved_2026-12-15.md
+    #[test]
+    fn ufcs_of_imported_free_fn_lowers_to_direct_call() {
+        let lib = "pub struct UBox:\n    n: i64\npub fn u_double(b: UBox) -> i64:\n    b.n * 2\npub fn u_add(b: UBox, k: i64) -> i64:\n    b.n + k\n";
+        let main = "use owner.ufcs.{UBox, u_double, u_add}\nfn read(b: UBox) -> i64:\n    b.u_double() + b.u_add(4)\n";
+        let body = lowered_body_with_import(lib, main, "read");
+        assert!(!body.contains("method: \"u_double\""), "{body}");
+        assert!(!body.contains("method: \"u_add\""), "{body}");
+        assert!(body.contains("Global(\"u_double\")") && body.contains("Global(\"u_add\")"), "{body}");
+    }
+
+    /// A method of the receiver type wins over an imported free function of
+    /// the same name, and a same-module declaration wins over the import.
+    #[test]
+    fn ufcs_of_imported_free_fn_keeps_method_and_local_precedence() {
+        let lib = "pub struct UBox:\n    n: i64\nimpl UBox:\n    fn u_double() -> i64:\n        self.n * 3\npub fn u_double(b: UBox) -> i64:\n    b.n * 2\n";
+        let main = "use owner.ufcs.{UBox, u_double}\nfn read(b: UBox) -> i64:\n    b.u_double()\n";
+        let body = lowered_body_with_import(lib, main, "read");
+        assert!(body.contains("method: \"u_double\""), "{body}");
+
+        let lib = "pub struct UBox:\n    n: i64\npub fn u_twice(b: UBox) -> i64:\n    b.n * 2\n";
+        let main = "use owner.ufcs.{UBox}\nfn u_twice(b: UBox) -> text:\n    \"local\"\nfn read(b: UBox) -> text:\n    b.u_twice()\n";
+        let body = lowered_body_with_import(lib, main, "read");
+        assert!(body.contains("Global(\"u_twice\")"), "{body}");
+    }
+
     #[test]
     fn private_glob_import_keeps_public_symbols_only() {
         let dir = create_test_project();
@@ -3174,6 +3243,12 @@ mod imported_module_ast_memo_tests {
     /// budget is noise. N visits to one path must yield exactly ONE parse.
     #[test]
     fn repeated_import_of_the_same_module_parses_it_exactly_once() {
+        if !crate::test_helpers::in_isolated_test_process(
+            module_path!(),
+            "repeated_import_of_the_same_module_parses_it_exactly_once",
+        ) {
+            return;
+        }
         crate::perf_counters::set_enabled(true);
         crate::interpreter::clear_parsed_source_cache();
         crate::perf_counters::IMPORT_AST_PARSES.store(0, Ordering::Relaxed);

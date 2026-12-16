@@ -19,8 +19,7 @@ use std.common.sdn.encode.sdn_encode_canonical
 use std.common.crypto.sha256.sha256_text
 use std.nogc_sync_mut.io.file_ops.{file_exists, file_create_exclusive, file_publish_noreplace, secure_temp_dir, file_read_regular_no_follow_bounded, file_fsync, directory_fsync}
 use std.nogc_sync_mut.io_runtime.{dir_create, dir_remove}
-use std.nogc_sync_mut.file_system.permissions.file_set_mode
-use std.nogc_sync_mut.file_system.metadata.file_mode_bits
+use std.nogc_sync_mut.sosix.secret_file_v1.{secret_file_restrict_v1, secret_file_is_owner_only_v1}
 
 pub struct HostServiceReconciliationTurnV2:
     owner: HostCapacityOwnerV1
@@ -119,7 +118,9 @@ fn host_service_posix_receipt_store_v2(journal_root: text, bytes: text) -> Resul
         val stage = secure_temp_dir(directory, ".reconciliation-stage")?
         val staged = stage + "/receipt.sdn"
         if not file_create_exclusive(staged, bytes): return Err("host-service-receipt-stage-write-failed")
-        if not file_set_mode(staged, 0o600) or file_mode_bits(staged) != 0o600:
+        # SOSIX owner-only: chmod 0600 + exact readback on POSIX, protected
+        # current-user DACL on Windows (where chmod is a successful no-op).
+        if not secret_file_restrict_v1(staged) or not secret_file_is_owner_only_v1(staged):
             return Err("host-service-receipt-mode-failed")
         if file_read_regular_no_follow_bounded(staged, 4194304)? != bytes: return Err("host-service-receipt-stage-readback-failed")
         if not file_fsync(staged) or not directory_fsync(stage): return Err("host-service-receipt-stage-sync-failed")
@@ -128,7 +129,7 @@ fn host_service_posix_receipt_store_v2(journal_root: text, bytes: text) -> Resul
         # Preserve the private stage on refusal for diagnosis/reconciliation.
         if publication: dir_remove(stage, true)
     if file_read_regular_no_follow_bounded(path, 4194304)? != bytes: return Err("host-service-receipt-readback-failed")
-    if file_mode_bits(path) != 0o600: return Err("host-service-receipt-mode-failed")
+    if not secret_file_is_owner_only_v1(path): return Err("host-service-receipt-mode-failed")
     if not file_fsync(path) or not directory_fsync(directory) or not directory_fsync(journal_root):
         return Err("host-service-receipt-sync-failed")
     Ok(path)

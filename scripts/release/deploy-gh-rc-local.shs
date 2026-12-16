@@ -1,0 +1,894 @@
+#!/bin/sh
+# Discover, download, SHA-256 verify, smoke-check, and deploy pure-Simple
+# performance binaries (`simple`, `simple_build_runner`, `simple_test_runner`)
+# from GitHub RC releases (`rc-*` / `compiler-v*` and `tools-*` / `tools-v*`)
+# into local `bin/release/<triple>/`.
+#
+# Never deploys the Rust seed or a PHASE<4 bootstrap-only binary to `simple`.
+set -eu
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+DEFAULT_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd -P)
+# shellcheck source=../lib/host.shs
+. "$DEFAULT_ROOT/scripts/lib/host.shs"
+# shellcheck source=../../bin/.simple-host-executable.shs
+. "$DEFAULT_ROOT/bin/.simple-host-executable.shs"
+
+FETCH_TOOLS_SCRIPT="$DEFAULT_ROOT/scripts/release/fetch-gh-tools-rc.shs"
+SUPPORTED_PLATFORMS="linux-x86_64 linux-aarch64 linux-riscv64 windows-x86_64 windows-aarch64 windows-x86_64-msvc darwin-arm64 darwin-x86_64 freebsd-x86_64 freebsd-aarch64 freebsd-riscv64"
+
+usage() {
+  cat <<'EOF'
+Usage: sh scripts/release/deploy-gh-rc-local.shs [OPTIONS]
+
+Discover the newest qualified pure-Simple compiler (`simple`), build runner
+(`simple_build_runner`), and test runner (`simple_test_runner`) from GitHub
+RC releases (`rc-*` / `compiler-v*` and `tools-*` / `tools-v*`), verify
+SHA-256 digests and executables, and deploy them into
+`<root>/bin/release/<triple>/` (or `--dest <dir>`).
+
+Options:
+  --platform <name>       Target platform or 'auto' (default: auto)
+  --root <dir>            Target repository root (default: script repo root)
+  --dest <dir>            Override deploy dir (default: <root>/bin/release/<triple>)
+  --cache-dir <dir>       Download cache dir (default: <root>/build/gh-rc-cache)
+  --compiler-tag <tag>    Exact rc-* / compiler-v* tag (skips compiler scan)
+  --tools-tag <tag>       Exact tools-* / tools-v* tag (skips tools scan)
+  --fallback-dir <dir>    Optional verified local dir for tools omitted by a partial RC
+  --max-scan <N>          Max compiler/tools releases to scan (default: 15)
+  --repo <owner/repo>     GitHub repository slug (optional)
+  --require-all           Exit non-zero unless all 3 binaries were deployed
+  --list                  Print candidate compiler and tools RC tags and exit
+  --dry-run               Print resolved deploy plan (plus discovered tags unless mock)
+  --selftest              Run offline mock deployment + fail-closed self-tests
+  --help, -h              Show this help
+EOF
+}
+
+resolve_default_platform() {
+  _rdp_os=$(host_os 2>/dev/null || echo unknown)
+  _rdp_arch=$(host_arch 2>/dev/null || echo unknown)
+  case "$_rdp_arch" in
+    amd64) _rdp_arch="x86_64" ;;
+    arm64) _rdp_arch="aarch64" ;;
+  esac
+  case "$_rdp_os" in
+    macos)
+      case "$_rdp_arch" in
+        aarch64) printf '%s\n' "darwin-arm64" ;;
+        *) printf '%s\n' "darwin-${_rdp_arch}" ;;
+      esac
+      ;;
+    windows)
+      if [ "$_rdp_arch" = "x86_64" ]; then
+        _rdp_abi=$(printf '%s' "${SIMPLE_WINDOWS_ABI:-}" | tr 'A-Z' 'a-z')
+        case "$_rdp_abi" in
+          msvc) printf '%s\n' "windows-x86_64-msvc" ;;
+          gnu) printf '%s\n' "windows-x86_64" ;;
+          *)
+            # Prefer msvc if neither forced, matching bin/simple.cmd search order
+            printf '%s\n' "windows-x86_64-msvc"
+            ;;
+        esac
+      else
+        printf '%s\n' "windows-${_rdp_arch}"
+      fi
+      ;;
+    linux|freebsd)
+      printf '%s\n' "${_rdp_os}-${_rdp_arch}"
+      ;;
+    *)
+      echo "deploy-gh-rc-local: unsupported host OS '$_rdp_os'" >&2
+      return 2
+      ;;
+  esac
+}
+
+validate_platform() {
+  _vp_plat=$1
+  for _vp_cand in $SUPPORTED_PLATFORMS; do
+    if [ "$_vp_plat" = "$_vp_cand" ]; then
+      return 0
+    fi
+  done
+  echo "deploy-gh-rc-local: unsupported platform '$_vp_plat'" >&2
+  return 2
+}
+
+platform_to_triple() {
+  case "$1" in
+    windows-x86_64-msvc) printf '%s\n' "x86_64-pc-windows-msvc" ;;
+    windows-x86_64) printf '%s\n' "x86_64-pc-windows-gnu" ;;
+    windows-aarch64) printf '%s\n' "aarch64-pc-windows-gnu" ;;
+    linux-x86_64) printf '%s\n' "x86_64-unknown-linux-gnu" ;;
+    linux-aarch64) printf '%s\n' "aarch64-unknown-linux-gnu" ;;
+    linux-riscv64) printf '%s\n' "riscv64-unknown-linux-gnu" ;;
+    darwin-arm64) printf '%s\n' "aarch64-apple-darwin-macho" ;;
+    darwin-x86_64) printf '%s\n' "x86_64-apple-darwin-macho" ;;
+    freebsd-x86_64) printf '%s\n' "x86_64-unknown-freebsd-elf" ;;
+    freebsd-aarch64) printf '%s\n' "aarch64-unknown-freebsd-elf" ;;
+    freebsd-riscv64) printf '%s\n' "riscv64-unknown-freebsd-elf" ;;
+    *) return 2 ;;
+  esac
+}
+
+platform_exe_suffix() {
+  case "$1" in
+    windows-*) printf '%s\n' ".exe" ;;
+    *) printf '%s\n' "" ;;
+  esac
+}
+
+normalize_posix_path() {
+  host_path_posix "$1" 2>/dev/null || printf '%s\n' "$1"
+}
+
+sha256_of_file() {
+  host_sha256_file "$1" 2>/dev/null | tr 'A-F' 'a-f'
+}
+
+verify_sha256_pair() {
+  _vs_file=$1
+  _vs_sha=$2
+  [ -f "$_vs_file" ] && [ -s "$_vs_file" ] && [ -f "$_vs_sha" ] || {
+    echo "deploy-gh-rc-local: missing artifact or .sha256: $_vs_file" >&2
+    return 1
+  }
+  _vs_exp=$(awk 'NR == 1 { print tolower($1) }' "$_vs_sha")
+  _vs_rec=$(awk 'NR == 1 { print $2 }' "$_vs_sha" | sed 's/^\*//; s#^\./##')
+  printf '%s\n' "$_vs_exp" | grep -Eq '^[0-9a-f]{64}$' || {
+    echo "deploy-gh-rc-local: malformed .sha256 digest in $_vs_sha" >&2
+    return 1
+  }
+  if [ -n "$_vs_rec" ] && [ "$_vs_rec" != "$(basename -- "$_vs_file")" ]; then
+    echo "deploy-gh-rc-local: .sha256 filename mismatch (expected $(basename -- "$_vs_file"), got $_vs_rec)" >&2
+    return 1
+  fi
+  _vs_act=$(sha256_of_file "$_vs_file" || true)
+  if [ "$_vs_act" != "$_vs_exp" ]; then
+    echo "deploy-gh-rc-local: SHA-256 mismatch for $(basename -- "$_vs_file") (expected $_vs_exp, got ${_vs_act:-none})" >&2
+    return 1
+  fi
+  return 0
+}
+
+validate_tar_safety() {
+  _vts_tar=$(normalize_posix_path "$1")
+  _vts_tmp=$(mktemp -d "${TMPDIR:-/tmp}/deploy-gh-rc-tar.XXXXXX")
+  tar -tf "$_vts_tar" > "$_vts_tmp/entries" 2>/dev/null || {
+    rm -rf "$_vts_tmp"
+    echo "deploy-gh-rc-local: unreadable archive $1" >&2
+    return 1
+  }
+  sed 's#\\#/#g; s#^\./##' "$_vts_tmp/entries" > "$_vts_tmp/norm"
+  while IFS= read -r _vts_e; do
+    case "$_vts_e" in
+      "") continue ;;
+      ..|/*|../*|*/../*|*/..)
+        rm -rf "$_vts_tmp"
+        echo "deploy-gh-rc-local: unsafe archive path '$_vts_e'" >&2
+        return 1
+        ;;
+    esac
+  done < "$_vts_tmp/norm"
+  tar -tvf "$_vts_tar" > "$_vts_tmp/verbose" 2>/dev/null || {
+    rm -rf "$_vts_tmp"
+    return 1
+  }
+  while IFS= read -r _vts_rec; do
+    case "$_vts_rec" in
+      h*|l*)
+        rm -rf "$_vts_tmp"
+        echo "deploy-gh-rc-local: symlinks/hardlinks forbidden in release archive" >&2
+        return 1
+        ;;
+    esac
+  done < "$_vts_tmp/verbose"
+  rm -rf "$_vts_tmp"
+  return 0
+}
+
+rank_compiler_tags() {
+  _rct_raw=$1
+  _rct_filtered=$(printf '%s\n' "$_rct_raw" | grep -E '^(rc-[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+(\.[0-9]+)?|compiler-v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+(\.[0-9]+)?)?)$' || true)
+  [ -n "$_rct_filtered" ] || return 0
+  if [ -x "$FETCH_TOOLS_SCRIPT" ] || [ -f "$FETCH_TOOLS_SCRIPT" ]; then
+    # Normalize dotted sub-rc (e.g. rc-1.0.0-rc.1.2) safely via awk when fetch script rejects multi-dot
+    if printf '%s\n' "$_rct_filtered" | grep -Eq '\-rc\.[0-9]+\.[0-9]+$'; then
+      printf '%s\n' "$_rct_filtered" | awk '
+        {
+          t = $0; v = t
+          sub(/^(compiler-v|rc-)/, "", v)
+          is_rc = (v ~ /-rc\./) ? 0 : 1
+          rc_num = 0; rc_sub = 0
+          if (v ~ /-rc\./) {
+            split(v, parts, "-rc\\."); base = parts[1]
+            split(parts[2], rcs, "\\."); rc_num = rcs[1] + 0; rc_sub = (rcs[2] != "") ? (rcs[2] + 0) : 0
+          } else { base = v }
+          split(base, nums, "\\.")
+          printf "%06d.%06d.%06d.%d.%06d.%06d\t%s\n", nums[1]+0, nums[2]+0, nums[3]+0, is_rc, rc_num, rc_sub, t
+        }
+      ' | LC_ALL=C sort -r | awk -F '\t' '{ print $2 }'
+    else
+      printf '%s\n' "$_rct_filtered" | sh "$FETCH_TOOLS_SCRIPT" --rank-compiler-producers
+    fi
+  fi
+}
+
+rank_tools_tags() {
+  printf '%s\n' "$1" | awk '
+    /^(tools-[0-9]+\.[0-9]+\.[0-9]+-rc\.[1-9][0-9]*(\.[0-9]+)?|tools-v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*(\.[0-9]+)?)?)$/ {
+      t = $0; v = t
+      sub(/^(tools-v|tools-)/, "", v)
+      is_rc = (v ~ /-rc\./) ? 0 : 1
+      rc_num = 0; rc_sub = 0
+      if (v ~ /-rc\./) {
+        split(v, parts, "-rc\\."); base = parts[1]
+        split(parts[2], rcs, "\\."); rc_num = rcs[1] + 0; rc_sub = (rcs[2] != "") ? (rcs[2] + 0) : 0
+      } else { base = v }
+      split(base, nums, "\\.")
+      printf "%06d.%06d.%06d.%d.%06d.%06d\t%s\n", nums[1]+0, nums[2]+0, nums[3]+0, is_rc, rc_num, rc_sub, t
+    }
+  ' | LC_ALL=C sort -r | awk -F '\t' '{ print $2 }'
+}
+
+list_all_release_tags() {
+  if [ -n "${GH_RC_MOCK_RELEASES_DIR:-}" ]; then
+    [ -d "$GH_RC_MOCK_RELEASES_DIR" ] || return 1
+    for _d in "$GH_RC_MOCK_RELEASES_DIR"/*; do
+      [ -d "$_d" ] || continue
+      basename -- "$_d"
+    done
+    return 0
+  fi
+  if [ -n "${REPO:-}" ]; then
+    env -u GITHUB_TOKEN -u GH_TOKEN gh release list --repo "$REPO" --limit 100 --json tagName --jq '.[].tagName'
+  else
+    env -u GITHUB_TOKEN -u GH_TOKEN gh release list --limit 100 --json tagName --jq '.[].tagName'
+  fi
+}
+
+list_release_assets() {
+  _lra_tag=$1
+  if [ -n "${GH_RC_MOCK_RELEASES_DIR:-}" ]; then
+    _lra_dir="$GH_RC_MOCK_RELEASES_DIR/$_lra_tag"
+    [ -d "$_lra_dir" ] || return 0
+    for _f in "$_lra_dir"/*; do
+      [ -f "$_f" ] || continue
+      basename -- "$_f"
+    done
+    return 0
+  fi
+  if [ -n "${REPO:-}" ]; then
+    env -u GITHUB_TOKEN -u GH_TOKEN gh release view "$_lra_tag" --repo "$REPO" --json assets --jq '.assets[].name'
+  else
+    env -u GITHUB_TOKEN -u GH_TOKEN gh release view "$_lra_tag" --json assets --jq '.assets[].name'
+  fi
+}
+
+download_asset_and_sha() {
+  _das_tag=$1
+  _das_asset=$2
+  _das_dir=$3
+  mkdir -p "$_das_dir"
+  if [ -f "$_das_dir/$_das_asset" ] && [ -s "$_das_dir/$_das_asset" ] && [ -f "$_das_dir/${_das_asset}.sha256" ]; then
+    if verify_sha256_pair "$_das_dir/$_das_asset" "$_das_dir/${_das_asset}.sha256" >/dev/null 2>&1; then
+      return 0
+    fi
+  fi
+  if [ -n "${GH_RC_MOCK_RELEASES_DIR:-}" ]; then
+    _das_src="$GH_RC_MOCK_RELEASES_DIR/$_das_tag"
+    [ -f "$_das_src/$_das_asset" ] && [ -f "$_das_src/${_das_asset}.sha256" ] || {
+      echo "deploy-gh-rc-local: mock release $_das_tag missing $_das_asset or .sha256" >&2
+      return 1
+    }
+    cp "$_das_src/$_das_asset" "$_das_dir/$_das_asset"
+    cp "$_das_src/${_das_asset}.sha256" "$_das_dir/${_das_asset}.sha256"
+  else
+    rm -f "$_das_dir/$_das_asset" "$_das_dir/${_das_asset}.sha256"
+    if [ -n "${REPO:-}" ]; then
+      env -u GITHUB_TOKEN -u GH_TOKEN gh release download "$_das_tag" --repo "$REPO" \
+        -p "$_das_asset" -p "${_das_asset}.sha256" -D "$_das_dir" --clobber
+    else
+      env -u GITHUB_TOKEN -u GH_TOKEN gh release download "$_das_tag" \
+        -p "$_das_asset" -p "${_das_asset}.sha256" -D "$_das_dir" --clobber
+    fi
+  fi
+  verify_sha256_pair "$_das_dir/$_das_asset" "$_das_dir/${_das_asset}.sha256"
+}
+
+check_full_cli_compiler() {
+  _cfc_bin=$1
+  _cfc_plat=$2
+  _cfc_mode=${GH_RC_SMOKE_MODE:-real}
+  _cfc_host=$(simple_host_family)
+  [ -f "$_cfc_bin" ] || return 1
+  chmod +x "$_cfc_bin" 2>/dev/null || true
+  if [ "$_cfc_mode" != "fixture" ]; then
+    simple_host_executable_compatible "$_cfc_bin" "$_cfc_host" || return 1
+  fi
+  _cfc_ver=$( (unset SIMPLE_RUST_SEED_WARNING SIMPLE_BOOTSTRAP; "$_cfc_bin" --version) 2>&1 ) || return 1
+  case "$_cfc_ver" in
+    *"bootstrap seed"*|*"Rust-built Simple binary"*|*"WARNING: Bootstrap binary"*|*"Rust seed"*|*"simple-bootstrap"*)
+      return 1
+      ;;
+  esac
+  _cfc_eval=$("$_cfc_bin" -c 'print "gh-rc-deploy-ok"' 2>&1) || return 1
+  printf '%s\n' "$_cfc_eval" | grep -Fq "gh-rc-deploy-ok" || return 1
+  return 0
+}
+
+check_runner_executable() {
+  _cre_bin=$1
+  _cre_name=$2
+  _cre_mode=${GH_RC_SMOKE_MODE:-real}
+  _cre_host=$(simple_host_family)
+  [ -f "$_cre_bin" ] && [ -s "$_cre_bin" ] || return 1
+  chmod +x "$_cre_bin" 2>/dev/null || true
+  if [ "$_cre_mode" != "fixture" ]; then
+    simple_host_executable_compatible "$_cre_bin" "$_cre_host" || return 1
+  fi
+  # Runners accept --help or exit cleanly when invoked safely in an empty probe dir
+  if [ "$_cre_mode" = "fixture" ]; then
+    _cre_out=$( (unset SIMPLE_RUST_SEED_WARNING SIMPLE_BOOTSTRAP; "$_cre_bin" --version) 2>&1 || true )
+    case "$_cre_out" in
+      *"bootstrap seed"*|*"Rust-built Simple binary"*|*"WARNING: Bootstrap binary"*|*"Rust seed"*) return 1 ;;
+    esac
+  fi
+  return 0
+}
+
+atomic_install_file() {
+  _aif_src=$1
+  _aif_dst=$2
+  _aif_dir=$(dirname -- "$_aif_dst")
+  mkdir -p "$_aif_dir"
+  _aif_tmp="$_aif_dir/.$(basename -- "$_aif_dst").tmp.$$"
+  cp "$_aif_src" "$_aif_tmp"
+  chmod +x "$_aif_tmp" 2>/dev/null || true
+  mv -f "$_aif_tmp" "$_aif_dst"
+}
+
+# Match platform variants for compiler / tools assets while preserving ABI safety.
+compiler_asset_platforms() {
+  case "$1" in
+    windows-x86_64-msvc) printf '%s\n' "windows-x86_64-msvc" "x86_64-pc-windows-msvc" ;;
+    windows-x86_64) printf '%s\n' "windows-x86_64" "windows-x86_64-mingw" "x86_64-pc-windows-gnu" ;;
+    *) printf '%s\n' "$1" ;;
+  esac
+}
+
+find_compiler_candidate_in_tag() {
+  _fcc_tag=$1
+  _fcc_plat=$2
+  _fcc_suf=$(platform_exe_suffix "$_fcc_plat")
+  _fcc_assets=$(list_release_assets "$_fcc_tag" || true)
+  [ -n "$_fcc_assets" ] || return 0
+  for _fcc_p in $(compiler_asset_platforms "$_fcc_plat"); do
+    # 1. Explicit Stage-4 / Phase-4 standalone executable
+    for _fcc_pat in \
+      "^simple-stage4-.*-${_fcc_p}${_fcc_suf}\$" \
+      "^simple-phase4-[0-9].*-${_fcc_p}${_fcc_suf}\$"; do
+      _fcc_match=$(printf '%s\n' "$_fcc_assets" | grep -E "$_fcc_pat" | grep -v '\.sha256$' | head -n 1 || true)
+      if [ -n "$_fcc_match" ] && printf '%s\n' "$_fcc_assets" | grep -Fx "${_fcc_match}.sha256" >/dev/null 2>&1; then
+        printf 'bin\t%s\n' "$_fcc_match"
+        return 0
+      fi
+    done
+    # 2. Full compiler tarball (simple-simple-*.tar.gz or simple-<ver>-<plat>.tar.gz)
+    _fcc_tar=$(printf '%s\n' "$_fcc_assets" | grep -E "^simple-(simple-)?[0-9].*-${_fcc_p}\\.tar\\.gz\$" | head -n 1 || true)
+    if [ -n "$_fcc_tar" ] && printf '%s\n' "$_fcc_assets" | grep -Fx "${_fcc_tar}.sha256" >/dev/null 2>&1; then
+      printf 'tar\t%s\n' "$_fcc_tar"
+      return 0
+    fi
+    # 3. Phase-ladder SPK (accepted ONLY if extracted compiler passes Stage-4 full-CLI smoke gate)
+    _fcc_spk=$(printf '%s\n' "$_fcc_assets" | grep -E "^simple-bootstrap-.*-${_fcc_p}\\.spk\$" | head -n 1 || true)
+    if [ -n "$_fcc_spk" ] && printf '%s\n' "$_fcc_assets" | grep -Fx "${_fcc_spk}.sha256" >/dev/null 2>&1; then
+      printf 'spk\t%s\n' "$_fcc_spk"
+      return 0
+    fi
+  done
+}
+
+find_tools_archive_in_tag() {
+  _fta_tag=$1
+  _fta_plat=$2
+  _fta_assets=$(list_release_assets "$_fta_tag" || true)
+  [ -n "$_fta_assets" ] || return 0
+  for _fta_p in $(compiler_asset_platforms "$_fta_plat"); do
+    _fta_tar=$(printf '%s\n' "$_fta_assets" | grep -E "^simple-tools-.*-${_fta_p}\\.tar\\.gz\$" | head -n 1 || true)
+    if [ -n "$_fta_tar" ] && printf '%s\n' "$_fta_assets" | grep -Fx "${_fta_tar}.sha256" >/dev/null 2>&1; then
+      printf '%s\n' "$_fta_tar"
+      return 0
+    fi
+  done
+}
+
+extract_tar_to_dir() {
+  _etd_tar=$1
+  _etd_sha=$2
+  _etd_out=$3
+  verify_sha256_pair "$_etd_tar" "$_etd_sha" || return 1
+  validate_tar_safety "$_etd_tar" || return 1
+  mkdir -p "$_etd_out"
+  _etd_posix=$(normalize_posix_path "$_etd_tar")
+  tar -xzf "$_etd_posix" -C "$_etd_out"
+}
+
+find_extracted_binary() {
+  _feb_root=$1
+  _feb_name=$2
+  for _feb_cand in \
+    "$_feb_root/bin/$_feb_name" \
+    "$_feb_root"/*/bin/"$_feb_name" \
+    "$_feb_root/$_feb_name" \
+    "$_feb_root"/*/"$_feb_name"; do
+    if [ -f "$_feb_cand" ] && [ ! -L "$_feb_cand" ]; then
+      printf '%s\n' "$_feb_cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+try_compiler_tag() {
+  _tct_tag=$1
+  _tct_plat=$2
+  _tct_cache=$3
+  _tct_dest=$4
+  _tct_suf=$(platform_exe_suffix "$_tct_plat")
+
+  _tct_found=$(find_compiler_candidate_in_tag "$_tct_tag" "$_tct_plat" || true)
+  [ -n "$_tct_found" ] || return 1
+  _tct_kind=$(printf '%s\n' "$_tct_found" | cut -f1)
+  _tct_asset=$(printf '%s\n' "$_tct_found" | cut -f2)
+
+  _tct_tag_dir="$_tct_cache/$_tct_tag"
+  download_asset_and_sha "$_tct_tag" "$_tct_asset" "$_tct_tag_dir" || return 1
+  _tct_asset_sha=$(sha256_of_file "$_tct_tag_dir/$_tct_asset")
+
+  _tct_cand_bin=""
+  _tct_ex_dir=""
+  case "$_tct_kind" in
+    bin)
+      _tct_cand_bin="$_tct_tag_dir/$_tct_asset"
+      ;;
+    tar|spk)
+      _tct_ex_dir="$_tct_tag_dir/extracted-$_tct_kind"
+      rm -rf "$_tct_ex_dir"
+      if ! extract_tar_to_dir "$_tct_tag_dir/$_tct_asset" "$_tct_tag_dir/${_tct_asset}.sha256" "$_tct_ex_dir"; then
+        rm -rf "$_tct_ex_dir"
+        return 1
+      fi
+      _tct_phase=""
+      for _pf in "$_tct_ex_dir/PHASE" "$_tct_ex_dir"/*/PHASE; do
+        [ -f "$_pf" ] && _tct_phase=$(tr -d ' \r\n' < "$_pf") && break
+      done
+      if [ -n "$_tct_phase" ] && [ "$_tct_phase" != "4" ]; then
+        echo "deploy-gh-rc-local: $_tct_tag/$_tct_asset is PHASE=$_tct_phase (not Stage-4 full CLI); skipping as compiler target" >&2
+        rm -rf "$_tct_ex_dir"
+        return 1
+      fi
+      _tct_cand_bin=$(find_extracted_binary "$_tct_ex_dir" "simple${_tct_suf}" || true)
+      ;;
+  esac
+
+  if [ -z "$_tct_cand_bin" ] || ! check_full_cli_compiler "$_tct_cand_bin" "$_tct_plat"; then
+    echo "deploy-gh-rc-local: $_tct_tag/$_tct_asset failed Stage-4 full-CLI verification; skipping" >&2
+    [ -n "$_tct_ex_dir" ] && rm -rf "$_tct_ex_dir"
+    return 1
+  fi
+
+  _tct_dst="$_tct_dest/simple${_tct_suf}"
+  atomic_install_file "$_tct_cand_bin" "$_tct_dst"
+  COMPILER_STATUS="deployed"
+  COMPILER_TAG="$_tct_tag"
+  COMPILER_ASSET="$_tct_asset"
+  COMPILER_ASSET_SHA="$_tct_asset_sha"
+  COMPILER_BIN_SHA=$(sha256_of_file "$_tct_dst")
+  COMPILER_SMOKE="pass"
+
+  # Also harvest simple_build_runner / simple_test_runner if bundled inside compiler archive
+  if [ -n "$_tct_ex_dir" ] && [ -d "$_tct_ex_dir" ]; then
+    if [ "$BUILD_RUNNER_STATUS" != "deployed" ]; then
+      _tct_br=$(find_extracted_binary "$_tct_ex_dir" "simple_build_runner${_tct_suf}" || true)
+      if [ -n "$_tct_br" ] && check_runner_executable "$_tct_br" "simple_build_runner"; then
+        atomic_install_file "$_tct_br" "$_tct_dest/simple_build_runner${_tct_suf}"
+        BUILD_RUNNER_STATUS="deployed"
+        BUILD_RUNNER_TAG="$_tct_tag"
+        BUILD_RUNNER_ASSET="$_tct_asset"
+        BUILD_RUNNER_ASSET_SHA="$_tct_asset_sha"
+        BUILD_RUNNER_BIN_SHA=$(sha256_of_file "$_tct_dest/simple_build_runner${_tct_suf}")
+        BUILD_RUNNER_SMOKE="pass"
+      fi
+    fi
+    if [ "$TEST_RUNNER_STATUS" != "deployed" ]; then
+      _tct_tr=$(find_extracted_binary "$_tct_ex_dir" "simple_test_runner${_tct_suf}" || true)
+      if [ -n "$_tct_tr" ] && check_runner_executable "$_tct_tr" "simple_test_runner"; then
+        atomic_install_file "$_tct_tr" "$_tct_dest/simple_test_runner${_tct_suf}"
+        TEST_RUNNER_STATUS="deployed"
+        TEST_RUNNER_TAG="$_tct_tag"
+        TEST_RUNNER_ASSET="$_tct_asset"
+        TEST_RUNNER_ASSET_SHA="$_tct_asset_sha"
+        TEST_RUNNER_BIN_SHA=$(sha256_of_file "$_tct_dest/simple_test_runner${_tct_suf}")
+        TEST_RUNNER_SMOKE="pass"
+      fi
+    fi
+    rm -rf "$_tct_ex_dir"
+  fi
+  return 0
+}
+
+try_tools_tag() {
+  _ttt_tag=$1
+  _ttt_plat=$2
+  _ttt_cache=$3
+  _ttt_dest=$4
+  _ttt_suf=$(platform_exe_suffix "$_ttt_plat")
+
+  _ttt_tar=$(find_tools_archive_in_tag "$_ttt_tag" "$_ttt_plat" || true)
+  [ -n "$_ttt_tar" ] || return 1
+  _ttt_tag_dir="$_ttt_cache/$_ttt_tag"
+  download_asset_and_sha "$_ttt_tag" "$_ttt_tar" "$_ttt_tag_dir" || return 1
+  _ttt_asset_sha=$(sha256_of_file "$_ttt_tag_dir/$_ttt_tar")
+
+  _ttt_ex="$_ttt_tag_dir/extracted-tools"
+  rm -rf "$_ttt_ex"
+  extract_tar_to_dir "$_ttt_tag_dir/$_ttt_tar" "$_ttt_tag_dir/${_ttt_tar}.sha256" "$_ttt_ex" || {
+    rm -rf "$_ttt_ex"
+    return 1
+  }
+
+  _ttt_any=0
+  if [ "$BUILD_RUNNER_STATUS" != "deployed" ]; then
+    _ttt_br=$(find_extracted_binary "$_ttt_ex" "simple_build_runner${_ttt_suf}" || true)
+    if [ -n "$_ttt_br" ] && check_runner_executable "$_ttt_br" "simple_build_runner"; then
+      atomic_install_file "$_ttt_br" "$_ttt_dest/simple_build_runner${_ttt_suf}"
+      BUILD_RUNNER_STATUS="deployed"
+      BUILD_RUNNER_TAG="$_ttt_tag"
+      BUILD_RUNNER_ASSET="$_ttt_tar"
+      BUILD_RUNNER_ASSET_SHA="$_ttt_asset_sha"
+      BUILD_RUNNER_BIN_SHA=$(sha256_of_file "$_ttt_dest/simple_build_runner${_ttt_suf}")
+      BUILD_RUNNER_SMOKE="pass"
+      _ttt_any=1
+    fi
+  fi
+  if [ "$TEST_RUNNER_STATUS" != "deployed" ]; then
+    _ttt_tr=$(find_extracted_binary "$_ttt_ex" "simple_test_runner${_ttt_suf}" || true)
+    if [ -n "$_ttt_tr" ] && check_runner_executable "$_ttt_tr" "simple_test_runner"; then
+      atomic_install_file "$_ttt_tr" "$_ttt_dest/simple_test_runner${_ttt_suf}"
+      TEST_RUNNER_STATUS="deployed"
+      TEST_RUNNER_TAG="$_ttt_tag"
+      TEST_RUNNER_ASSET="$_ttt_tar"
+      TEST_RUNNER_ASSET_SHA="$_ttt_asset_sha"
+      TEST_RUNNER_BIN_SHA=$(sha256_of_file "$_ttt_dest/simple_test_runner${_ttt_suf}")
+      TEST_RUNNER_SMOKE="pass"
+      _ttt_any=1
+    fi
+  fi
+  rm -rf "$_ttt_ex"
+  [ "$_ttt_any" -eq 1 ]
+}
+
+write_deploy_receipt() {
+  _wdr_dest=$1
+  _wdr_plat=$2
+  _wdr_triple=$3
+  _wdr_utc=$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || echo "unknown")
+  mkdir -p "$_wdr_dest"
+  cat > "$_wdr_dest/GH_RC_DEPLOY.sdn" <<EOF
+schema: simple-gh-rc-local-deploy-v1
+deployed_at_utc: $_wdr_utc
+platform: $_wdr_plat
+triple: $_wdr_triple
+dest_dir: $_wdr_dest
+
+binaries |name, status, source_tag, asset_name, asset_sha256, binary_sha256, smoke_status|
+  simple, $COMPILER_STATUS, ${COMPILER_TAG:-none}, ${COMPILER_ASSET:-none}, ${COMPILER_ASSET_SHA:-none}, ${COMPILER_BIN_SHA:-none}, ${COMPILER_SMOKE:-skipped}
+  simple_build_runner, $BUILD_RUNNER_STATUS, ${BUILD_RUNNER_TAG:-none}, ${BUILD_RUNNER_ASSET:-none}, ${BUILD_RUNNER_ASSET_SHA:-none}, ${BUILD_RUNNER_BIN_SHA:-none}, ${BUILD_RUNNER_SMOKE:-skipped}
+  simple_test_runner, $TEST_RUNNER_STATUS, ${TEST_RUNNER_TAG:-none}, ${TEST_RUNNER_ASSET:-none}, ${TEST_RUNNER_ASSET_SHA:-none}, ${TEST_RUNNER_BIN_SHA:-none}, ${TEST_RUNNER_SMOKE:-skipped}
+EOF
+}
+
+deploy_live() {
+  _dl_plat=$1
+  _dl_triple=$2
+  _dl_dest=$3
+  _dl_cache=$4
+  _dl_suf=$(platform_exe_suffix "$_dl_plat")
+
+  COMPILER_STATUS="missing"; COMPILER_TAG=""; COMPILER_ASSET=""; COMPILER_ASSET_SHA=""; COMPILER_BIN_SHA=""; COMPILER_SMOKE=""
+  BUILD_RUNNER_STATUS="missing"; BUILD_RUNNER_TAG=""; BUILD_RUNNER_ASSET=""; BUILD_RUNNER_ASSET_SHA=""; BUILD_RUNNER_BIN_SHA=""; BUILD_RUNNER_SMOKE=""
+  TEST_RUNNER_STATUS="missing"; TEST_RUNNER_TAG=""; TEST_RUNNER_ASSET=""; TEST_RUNNER_ASSET_SHA=""; TEST_RUNNER_BIN_SHA=""; TEST_RUNNER_SMOKE=""
+
+  _dl_all_tags=$(list_all_release_tags)
+  if [ -n "$COMPILER_TAG_EXPLICIT" ]; then
+    _dl_comp_tags="$COMPILER_TAG_EXPLICIT"
+  else
+    _dl_comp_tags=$(rank_compiler_tags "$_dl_all_tags")
+  fi
+  if [ -n "$TOOLS_TAG_EXPLICIT" ]; then
+    _dl_tool_tags="$TOOLS_TAG_EXPLICIT"
+  else
+    _dl_tool_tags=$(rank_tools_tags "$_dl_all_tags")
+  fi
+
+  _dl_c=0
+  for _ct in $_dl_comp_tags; do
+    _dl_c=$((_dl_c + 1))
+    [ "$_dl_c" -le "$MAX_SCAN" ] || break
+    if try_compiler_tag "$_ct" "$_dl_plat" "$_dl_cache" "$_dl_dest"; then
+      break
+    fi
+  done
+
+  _dl_t=0
+  for _tt in $_dl_tool_tags; do
+    _dl_t=$((_dl_t + 1))
+    [ "$_dl_t" -le "$MAX_SCAN" ] || break
+    try_tools_tag "$_tt" "$_dl_plat" "$_dl_cache" "$_dl_dest" || true
+    if [ "$BUILD_RUNNER_STATUS" = "deployed" ] && [ "$TEST_RUNNER_STATUS" = "deployed" ]; then
+      break
+    fi
+  done
+
+  # Optional local fallback dir for binaries omitted from partial tools RC
+  if [ -n "$FALLBACK_DIR" ] && [ -d "$FALLBACK_DIR" ]; then
+    if [ "$BUILD_RUNNER_STATUS" != "deployed" ] && [ -f "$FALLBACK_DIR/simple_build_runner${_dl_suf}" ]; then
+      if check_runner_executable "$FALLBACK_DIR/simple_build_runner${_dl_suf}" "simple_build_runner"; then
+        atomic_install_file "$FALLBACK_DIR/simple_build_runner${_dl_suf}" "$_dl_dest/simple_build_runner${_dl_suf}"
+        BUILD_RUNNER_STATUS="deployed_local_fallback"
+        BUILD_RUNNER_TAG="local-fallback"
+        BUILD_RUNNER_ASSET="$FALLBACK_DIR/simple_build_runner${_dl_suf}"
+        BUILD_RUNNER_ASSET_SHA=$(sha256_of_file "$FALLBACK_DIR/simple_build_runner${_dl_suf}")
+        BUILD_RUNNER_BIN_SHA=$(sha256_of_file "$_dl_dest/simple_build_runner${_dl_suf}")
+        BUILD_RUNNER_SMOKE="pass"
+      fi
+    fi
+    if [ "$TEST_RUNNER_STATUS" != "deployed" ] && [ -f "$FALLBACK_DIR/simple_test_runner${_dl_suf}" ]; then
+      if check_runner_executable "$FALLBACK_DIR/simple_test_runner${_dl_suf}" "simple_test_runner"; then
+        atomic_install_file "$FALLBACK_DIR/simple_test_runner${_dl_suf}" "$_dl_dest/simple_test_runner${_dl_suf}"
+        TEST_RUNNER_STATUS="deployed_local_fallback"
+        TEST_RUNNER_TAG="local-fallback"
+        TEST_RUNNER_ASSET="$FALLBACK_DIR/simple_test_runner${_dl_suf}"
+        TEST_RUNNER_ASSET_SHA=$(sha256_of_file "$FALLBACK_DIR/simple_test_runner${_dl_suf}")
+        TEST_RUNNER_BIN_SHA=$(sha256_of_file "$_dl_dest/simple_test_runner${_dl_suf}")
+        TEST_RUNNER_SMOKE="pass"
+      fi
+    fi
+  fi
+
+  write_deploy_receipt "$_dl_dest" "$_dl_plat" "$_dl_triple"
+  echo "GH_RC_DEPLOY receipt: $_dl_dest/GH_RC_DEPLOY.sdn"
+  echo "  simple: $COMPILER_STATUS (${COMPILER_TAG:-none} ${COMPILER_ASSET:-none})"
+  echo "  simple_build_runner: $BUILD_RUNNER_STATUS (${BUILD_RUNNER_TAG:-none} ${BUILD_RUNNER_ASSET:-none})"
+  echo "  simple_test_runner: $TEST_RUNNER_STATUS (${TEST_RUNNER_TAG:-none} ${TEST_RUNNER_ASSET:-none})"
+
+  [ "$COMPILER_STATUS" = "deployed" ] || {
+    echo "deploy-gh-rc-local: failed to deploy qualified full-CLI simple compiler" >&2
+    return 1
+  }
+  if [ "$REQUIRE_ALL" -eq 1 ]; then
+    case "$BUILD_RUNNER_STATUS:$TEST_RUNNER_STATUS" in
+      deployed*:deployed*) ;;
+      *)
+        echo "deploy-gh-rc-local: --require-all failed (build_runner=$BUILD_RUNNER_STATUS, test_runner=$TEST_RUNNER_STATUS)" >&2
+        return 1
+        ;;
+    esac
+  fi
+  return 0
+}
+
+make_mock_bin() {
+  _mmb_path=$1
+  _mmb_mode=$2
+  mkdir -p "$(dirname -- "$_mmb_path")"
+  cat > "$_mmb_path" <<EOF
+#!/bin/sh
+mode="$_mmb_mode"
+case "\${1:-}" in
+  --version)
+    if [ "\$mode" = "seed" ]; then
+      echo "WARNING: this Rust-built Simple binary is a bootstrap seed only; do not use it as the normal tool."
+    elif [ "\$mode" = "stage4" ]; then
+      echo "Simple v1.0.0-rc.1"
+    else
+      echo "simple-runner 1.0.0-rc.1"
+    fi
+    exit 0
+    ;;
+  -c)
+    if [ "\$mode" = "stage4" ]; then
+      echo "gh-rc-deploy-ok"
+      exit 0
+    fi
+    exit 1
+    ;;
+esac
+exit 0
+EOF
+  chmod +x "$_mmb_path"
+}
+
+write_sha_for() {
+  _wsf_file=$1
+  _wsf_dig=$(sha256_of_file "$_wsf_file")
+  printf '%s  %s\n' "$_wsf_dig" "$(basename -- "$_wsf_file")" > "${_wsf_file}.sha256"
+}
+
+run_selftest() {
+  _st=$(mktemp -d "${TMPDIR:-/tmp}/deploy-gh-rc-st.XXXXXX")
+  trap 'rm -rf "$_st"' EXIT HUP INT TERM
+
+  # 1. Argument validation
+  if sh "$0" --bogus-flag >/dev/null 2>&1; then
+    echo "SELFTEST FAIL: accepted unknown flag" >&2
+    exit 1
+  fi
+  if sh "$0" --platform bad-plat --dry-run >/dev/null 2>&1; then
+    echo "SELFTEST FAIL: accepted bad platform" >&2
+    exit 1
+  fi
+
+  # 2. Offline mock multi-release deployment (handles Linux fixture + Windows PE skip via fixture mode)
+  _st_plat="linux-x86_64"
+  _st_mock="$_st/mock-releases"
+  mkdir -p "$_st/src"
+
+  # rc-1.0.0-rc.76: PHASE=1 bootstrap-only SPK (must be skipped for simple)
+  mkdir -p "$_st/src/spk76/bin" "$_st_mock/rc-1.0.0-rc.76"
+  printf '1\n' > "$_st/src/spk76/PHASE"
+  make_mock_bin "$_st/src/spk76/bin/simple" "stage4"
+  (cd "$_st/src/spk76" && tar -czf "$_st_mock/rc-1.0.0-rc.76/simple-bootstrap-1.0.0-rc.76-${_st_plat}.spk" PHASE bin)
+  write_sha_for "$_st_mock/rc-1.0.0-rc.76/simple-bootstrap-1.0.0-rc.76-${_st_plat}.spk"
+
+  # rc-1.0.0-rc.75: Stage-3 seed banner (must be rejected by full-CLI gate)
+  mkdir -p "$_st_mock/rc-1.0.0-rc.75"
+  make_mock_bin "$_st_mock/rc-1.0.0-rc.75/simple-stage4-1.0.0-rc.75-${_st_plat}" "seed"
+  write_sha_for "$_st_mock/rc-1.0.0-rc.75/simple-stage4-1.0.0-rc.75-${_st_plat}"
+
+  # rc-1.0.0-rc.71: Valid Stage-4 full CLI binary
+  mkdir -p "$_st_mock/rc-1.0.0-rc.71"
+  make_mock_bin "$_st_mock/rc-1.0.0-rc.71/simple-stage4-1.0.0-rc.71-${_st_plat}" "stage4"
+  write_sha_for "$_st_mock/rc-1.0.0-rc.71/simple-stage4-1.0.0-rc.71-${_st_plat}"
+
+  # tools-1.0.0-rc.2: Partial release with simple_test_runner only
+  mkdir -p "$_st/src/tools2/pkg/bin" "$_st_mock/tools-1.0.0-rc.2"
+  make_mock_bin "$_st/src/tools2/pkg/bin/simple_test_runner" "runner"
+  (cd "$_st/src/tools2" && tar -czf "$_st_mock/tools-1.0.0-rc.2/simple-tools-1.0.0-rc.2-${_st_plat}.tar.gz" pkg)
+  write_sha_for "$_st_mock/tools-1.0.0-rc.2/simple-tools-1.0.0-rc.2-${_st_plat}.tar.gz"
+
+  # tools-1.0.0-rc.1: Older tools release supplying simple_build_runner
+  mkdir -p "$_st/src/tools1/pkg/bin" "$_st_mock/tools-1.0.0-rc.1"
+  make_mock_bin "$_st/src/tools1/pkg/bin/simple_build_runner" "runner"
+  make_mock_bin "$_st/src/tools1/pkg/bin/simple_test_runner" "runner"
+  (cd "$_st/src/tools1" && tar -czf "$_st_mock/tools-1.0.0-rc.1/simple-tools-1.0.0-rc.1-${_st_plat}.tar.gz" pkg)
+  write_sha_for "$_st_mock/tools-1.0.0-rc.1/simple-tools-1.0.0-rc.1-${_st_plat}.tar.gz"
+
+  _st_root="$_st/repo"
+  mkdir -p "$_st_root"
+  GH_RC_MOCK_RELEASES_DIR="$_st_mock" GH_RC_SMOKE_MODE="fixture" \
+    sh "$0" --platform "$_st_plat" --root "$_st_root" --cache-dir "$_st/cache" --require-all >/dev/null 2>&1
+
+  _st_dest="$_st_root/bin/release/x86_64-unknown-linux-gnu"
+  [ -x "$_st_dest/simple" ] && [ -x "$_st_dest/simple_build_runner" ] && [ -x "$_st_dest/simple_test_runner" ] || {
+    echo "SELFTEST FAIL: missing deployed binaries in $_st_dest" >&2
+    exit 1
+  }
+  grep -Fq "simple, deployed, rc-1.0.0-rc.71," "$_st_dest/GH_RC_DEPLOY.sdn" || {
+    echo "SELFTEST FAIL: expected rc-1.0.0-rc.71 fallback after PHASE=1 & seed rejection" >&2
+    cat "$_st_dest/GH_RC_DEPLOY.sdn" >&2
+    exit 1
+  }
+  grep -Fq "simple_test_runner, deployed, tools-1.0.0-rc.2," "$_st_dest/GH_RC_DEPLOY.sdn" || {
+    echo "SELFTEST FAIL: expected simple_test_runner from tools-1.0.0-rc.2" >&2
+    exit 1
+  }
+  grep -Fq "simple_build_runner, deployed, tools-1.0.0-rc.1," "$_st_dest/GH_RC_DEPLOY.sdn" || {
+    echo "SELFTEST FAIL: expected simple_build_runner fallback from tools-1.0.0-rc.1" >&2
+    exit 1
+  }
+
+  # 3. Tampered .sha256 must fail closed and leave dest untouched
+  _st_bad="$_st/bad-root"
+  printf '0000000000000000000000000000000000000000000000000000000000000000  simple-stage4-1.0.0-rc.71-%s\n' "$_st_plat" \
+    > "$_st_mock/rc-1.0.0-rc.71/simple-stage4-1.0.0-rc.71-${_st_plat}.sha256"
+  if GH_RC_MOCK_RELEASES_DIR="$_st_mock" GH_RC_SMOKE_MODE="fixture" \
+    sh "$0" --platform "$_st_plat" --root "$_st_bad" --cache-dir "$_st/bad-cache" --compiler-tag "rc-1.0.0-rc.71" >/dev/null 2>&1; then
+    echo "SELFTEST FAIL: tampered .sha256 was accepted" >&2
+    exit 1
+  fi
+  if [ -e "$_st_bad/bin/release/x86_64-unknown-linux-gnu/simple" ]; then
+    echo "SELFTEST FAIL: bad-root/bin/release modified despite tampered .sha256" >&2
+    exit 1
+  fi
+
+  echo "PASS — deploy-gh-rc-local selftest (SHA-256 verified, PHASE=1/seed rejected, partial tools fallback, tampered digest fail-closed)"
+  exit 0
+}
+
+PLATFORM="auto"
+ROOT="$DEFAULT_ROOT"
+DEST=""
+CACHE_DIR=""
+COMPILER_TAG_EXPLICIT=""
+TOOLS_TAG_EXPLICIT=""
+FALLBACK_DIR=""
+MAX_SCAN=15
+REPO=""
+REQUIRE_ALL=0
+DO_LIST=0
+DRY_RUN=0
+DO_SELFTEST=0
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --platform) [ "$#" -ge 2 ] || { echo "deploy-gh-rc-local: --platform requires a value" >&2; exit 2; }; PLATFORM=$2; shift 2 ;;
+    --platform=*) PLATFORM=${1#*=}; shift ;;
+    --root) [ "$#" -ge 2 ] || { echo "deploy-gh-rc-local: --root requires a value" >&2; exit 2; }; ROOT=$2; shift 2 ;;
+    --root=*) ROOT=${1#*=}; shift ;;
+    --dest) [ "$#" -ge 2 ] || { echo "deploy-gh-rc-local: --dest requires a value" >&2; exit 2; }; DEST=$2; shift 2 ;;
+    --dest=*) DEST=${1#*=}; shift ;;
+    --cache-dir) [ "$#" -ge 2 ] || { echo "deploy-gh-rc-local: --cache-dir requires a value" >&2; exit 2; }; CACHE_DIR=$2; shift 2 ;;
+    --cache-dir=*) CACHE_DIR=${1#*=}; shift ;;
+    --compiler-tag) [ "$#" -ge 2 ] || { echo "deploy-gh-rc-local: --compiler-tag requires a value" >&2; exit 2; }; COMPILER_TAG_EXPLICIT=$2; shift 2 ;;
+    --compiler-tag=*) COMPILER_TAG_EXPLICIT=${1#*=}; shift ;;
+    --tools-tag) [ "$#" -ge 2 ] || { echo "deploy-gh-rc-local: --tools-tag requires a value" >&2; exit 2; }; TOOLS_TAG_EXPLICIT=$2; shift 2 ;;
+    --tools-tag=*) TOOLS_TAG_EXPLICIT=${1#*=}; shift ;;
+    --fallback-dir) [ "$#" -ge 2 ] || { echo "deploy-gh-rc-local: --fallback-dir requires a value" >&2; exit 2; }; FALLBACK_DIR=$2; shift 2 ;;
+    --fallback-dir=*) FALLBACK_DIR=${1#*=}; shift ;;
+    --max-scan) [ "$#" -ge 2 ] || { echo "deploy-gh-rc-local: --max-scan requires a value" >&2; exit 2; }; MAX_SCAN=$2; shift 2 ;;
+    --max-scan=*) MAX_SCAN=${1#*=}; shift ;;
+    --repo) [ "$#" -ge 2 ] || { echo "deploy-gh-rc-local: --repo requires a value" >&2; exit 2; }; REPO=$2; shift 2 ;;
+    --repo=*) REPO=${1#*=}; shift ;;
+    --require-all) REQUIRE_ALL=1; shift ;;
+    --list) DO_LIST=1; shift ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    --selftest) DO_SELFTEST=1; shift ;;
+    --help|-h) usage; exit 0 ;;
+    *) echo "deploy-gh-rc-local: unknown option '$1'" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+[ "$DO_SELFTEST" -eq 1 ] && run_selftest
+
+if [ "$PLATFORM" = "auto" ]; then
+  PLATFORM=$(resolve_default_platform) || exit $?
+fi
+validate_platform "$PLATFORM" || exit $?
+TRIPLE=$(platform_to_triple "$PLATFORM") || exit $?
+
+[ -n "$DEST" ] || DEST="$ROOT/bin/release/$TRIPLE"
+[ -n "$CACHE_DIR" ] || CACHE_DIR="$ROOT/build/gh-rc-cache"
+
+if [ "$DRY_RUN" -eq 1 ]; then
+  echo "PLATFORM=$PLATFORM"
+  echo "TRIPLE=$TRIPLE"
+  echo "ROOT=$ROOT"
+  echo "DEST=$DEST"
+  echo "CACHE_DIR=$CACHE_DIR"
+  echo "COMPILER_TAG=${COMPILER_TAG_EXPLICIT:-auto}"
+  echo "TOOLS_TAG=${TOOLS_TAG_EXPLICIT:-auto}"
+  echo "FALLBACK_DIR=${FALLBACK_DIR:-none}"
+  echo "BINARIES=simple$(platform_exe_suffix "$PLATFORM"),simple_build_runner$(platform_exe_suffix "$PLATFORM"),simple_test_runner$(platform_exe_suffix "$PLATFORM")"
+  exit 0
+fi
+
+if [ -z "${GH_RC_MOCK_RELEASES_DIR:-}" ]; then
+  command -v gh >/dev/null 2>&1 || {
+    echo "deploy-gh-rc-local: gh CLI is required" >&2
+    exit 1
+  }
+fi
+
+if [ "$DO_LIST" -eq 1 ]; then
+  _all=$(list_all_release_tags)
+  echo "=== Compiler RC candidates (newest first) ==="
+  rank_compiler_tags "$_all"
+  echo "=== Tools RC candidates (newest first) ==="
+  rank_tools_tags "$_all"
+  exit 0
+fi
+
+deploy_live "$PLATFORM" "$TRIPLE" "$DEST" "$CACHE_DIR"

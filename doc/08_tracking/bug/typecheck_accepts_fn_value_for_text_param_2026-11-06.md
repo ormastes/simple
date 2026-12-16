@@ -8,3 +8,17 @@
 - Existing cited test: [test/01_unit/compiler/type_infer/fn_value_into_data_slot_receipt_spec.spl](../../../test/01_unit/compiler/type_infer/fn_value_into_data_slot_receipt_spec.spl).
 
 This is a registration index for the existing canonical record, not a new defect, alias, or verification receipt. Lifecycle and priority are copied unchanged from the canonical row. No test was run and no fix or closure is asserted by this note.
+
+## 2026-12-14 rc-p34-w8-lane1 (driver gate implemented, verification pending RC rebuild)
+
+- Wired Advisory-safe `collect_module_fn_value_receipt_v1` (`src/compiler/80.driver/hir_typecheck_consumer_v1.spl`), `run_fn_value_typecheck_gate_pass` / `collect_streaming_module_typecheck_receipt_v1` (`src/compiler/80.driver/driver_hir_pipeline_passes.spl`), and `driver_streaming_typecheck_receipt_scoped_v1` across both non-streaming Advisory compiles and all three streaming HIR lanes (`src/compiler/80.driver/driver_hir_pipeline_lowering.spl`).
+- Verified (`--mode=interpreter`): `fn_value_into_data_slot_receipt_spec.spl` (`11/11` PASS), `fn_value_into_scalar_and_composite_param_prevention_spec.spl` (`5/5` PASS), and `typecheck_fn_value_default_compile_gate_spec.spl` (`3/3` PASS).
+- Kept `fix-implemented-verification-pending` because `rc-74` predates these new `80.driver` changes.
+
+## 2026-12-14 rc-74 verification check (Wave 7 Lane 2)
+
+- Fix commits `3f8089ae72a` (`E-TYPE-FN-VALUE`) and `45fb958533` are in `rc-74` (`da3618d33f`); `af2b141828` only adds `E-OPTION-ARG` handling and does not affect `E-TYPE-FN-VALUE`.
+- Only 1 mention in `src/` (`src/compiler/80.driver/hir_typecheck_consumer_v1.spl:48`), an explanatory comment (zero active workarounds).
+- `test/01_unit/compiler/type_infer/fn_value_into_data_slot_receipt_spec.spl` (11/11 PASS) and `test/01_unit/compiler/type_infer/fn_value_into_scalar_and_composite_param_prevention_spec.spl` (5/5 PASS) pass under `rc-74 --mode=interpreter`.
+- `$RC74_SIMPLE compile --format=smf` rejects `greet(helper)` (`exit=1`, `E-TYPE-FN-VALUE`) under `SIMPLE_TYPECHECK_PROFILE=critical` and `SIMPLE_TYPECHECK_WARN=1`; positive `greet(helper())` builds and runs natively (`exit=0`, `0:33.35`, `494280 kB`).
+- Held at `fix-implemented-verification-pending` because default `compile --format=smf` (Advisory) and `native-build --backend llvm` (both default and `SIMPLE_TYPECHECK_PROFILE=critical`) exit `0` without running `collect_module_typecheck_receipt_v1`.

@@ -1,0 +1,112 @@
+# Single-owner entry for callers with an authorized selection and retained
+# source. Ordinary CLI requests remain gated until revision binding is proven.
+# @req REQ-TRC-012 REQ-TRC-013
+use std.nogc_sync_mut.crypto.entropy_platform.{entropy_platform_bytes}
+use std.common.crypto.sha256.{sha256_u8_hex}
+use app.test_runner_new.trace_preparation.{prepare_pinned_trace_sspec}
+use app.test_runner_new.trace_worker_session.{TraceWorkerSessionIntent, plan_trace_worker_single_owner, dispatch_prepared_trace_worker}
+use app.test_runner_new.trace_parent_commit.{TraceParentAdmission, accept_trace_preparation}
+use app.test_runner_new.trace_qualification_receipt.{TracePersistedRun, complete_trace_qualification}
+use app.test_runner_new.trace_execution_config.{TraceWorkerLaunch}
+use app.test_runner_new.sdn_worker_args.{parse_private_sdn_worker_args, sdn_trace_launch_args}
+use app.test_runner.nogc_async_mut.doc_generator.{generate_test_result_md}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
+use app.test_runner_new.trace_inventory_binding.{trace_inventory_source_count}
+use app.test_runner_new.trace_frozen_sources.{trace_frozen_sources}
+use app.test_runner_new.trace_git_revision.{verify_trace_git_revision}
+use app.test_runner_new.sdn_wrapper.{test_sdn_provider_preflight, test_sdn_worker_environment}
+use app.io.env_ops.{cwd, env_vars}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.process_ops.{OwnedExecutablePin}
+use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
+use std.nogc_sync_mut.test_runner.test_runner_types.{TestRunResult}
+
+fn verify_parent_launch(intent: TraceWorkerSessionIntent) -> Result<TraceParentAdmission, text>:
+    val expected = test_sdn_worker_environment(intent.environment)?
+    var observed: Dict<text, text> = {}
+    for item in expected:
+        observed[item.key] = item.value
+    if not observed.contains_key("SIMPLE_TRACE_CASE_EVENTS") or observed["SIMPLE_TRACE_CASE_EVENTS"] != "1":
+        return Err("parent requires explicit trace mode")
+    if observed.contains_key("SIMPLE_TEST_RESULT_FILE"):
+        return Err("inherited framework evidence path")
+    val _count = trace_inventory_source_count(observed)?
+    if not observed.contains_key("SIMPLE_TRACE_GIT_HEAD") or not observed.contains_key("SIMPLE_TRACE_GIT_TREE"):
+        return Err("trace parent requires explicit Git commit and tree pins")
+    if intent.directory == "" or cwd() != intent.directory:
+        return Err("trace parent working directory changed")
+    val _provider = test_sdn_provider_preflight()?
+    val snapshot = unsafe(capabilities: [ffi]): env_vars()
+    if not snapshot.?: return Err("trace parent environment unavailable")
+    val current = test_sdn_worker_environment(snapshot ?? [])?
+    if current.len() != expected.len(): return Err("trace parent environment changed")
+    for item in current:
+        if not observed.contains_key(item.key) or observed[item.key] != item.value:
+            return Err("trace parent environment changed")
+    # Verify the content before TestDB preparation can modify tracked files.
+    # The configuration digest binds both Git pins and all SCV pins to this
+    # launch. The child reopens that inventory and hashes each source it uses.
+    val rows = trace_frozen_sources(intent.directory, observed, intent.source)?
+    val checkout = verify_trace_git_revision(intent.directory, observed, rows, intent.source)?
+    val parsed = parse_private_sdn_worker_args(intent.args, false)?
+    val launch = TraceWorkerLaunch(environment: expected, directory: intent.directory,
+        args: sdn_trace_launch_args(intent.executable, parsed))
+    Ok(TraceParentAdmission(checkout: checkout, launch: launch, source: intent.source))
+
+fn execute_trace_parent(intent: TraceWorkerSessionIntent, admission: TraceParentAdmission, worker: OwnedExecutablePin,
+        helper: OwnedExecutablePin, root: text) -> Result<TracePersistedRun, text>:
+    val planned = plan_trace_worker_single_owner(intent, worker.digest()?)?
+    val nonce = sha256_u8_hex(entropy_platform_bytes(32u64)?)
+    val path = root + "/prepare-" + nonce + ".sdn"
+    val receipt = prepare_pinned_trace_sspec(planned.metadata, planned.inputs, helper, path, worker)
+    val prepared = accept_trace_preparation(admission, planned, path, receipt)?
+    val start = time_now_unix_micros()
+    val frame = dispatch_prepared_trace_worker(intent, prepared, worker)
+    val end = time_now_unix_micros()
+    val (saved, database) = complete_trace_qualification(admission, prepared, frame, start, end)?
+    if not file_atomic_write("doc/08_tracking/test/test_result.md", generate_test_result_md(database)):
+        return Err(trace_parent_cleanup_error(Ok(saved.result), "report publication failed", saved.run_id))
+    Ok(saved)
+
+# Cleanup runs after the TestDB transaction. Keep the original verdict
+# visible so callers can distinguish a saved run from a preflight refusal.
+fn trace_parent_cleanup_error(result: Result<TestRunResult, text>, detail: text, run_id: text = "") -> text:
+    match result:
+        case Ok(_):
+            val context = if run_id == "": "verified TestDB run" else: "verified TestDB run " + run_id
+            context + " saved but " + detail
+        case Err(reason): reason + " / " + detail
+
+fn trace_persisted_cleanup_error(result: Result<TracePersistedRun, text>, detail: text) -> text:
+    match result:
+        case Ok(saved): trace_parent_cleanup_error(Ok(saved.result), detail, saved.run_id)
+        case Err(reason): trace_parent_cleanup_error(Err(reason), detail)
+
+fn with_trace_parent_directory(intent: TraceWorkerSessionIntent, admission: TraceParentAdmission, worker: OwnedExecutablePin,
+        helper: OwnedExecutablePin) -> Result<TracePersistedRun, text>:
+    val root = secure_temp_dir(intent.directory, "simple-trace-parent")?
+    val result = execute_trace_parent(intent, admission, worker, helper, root)
+    if not dir_remove_all(root): return Err(trace_persisted_cleanup_error(result, "trace parent directory cleanup failed"))
+    result
+
+# Pin the standalone worker and the Simple CLI used for the TestDB lane
+# independently. No failure may fall back to an ordinary unprepared run.
+pub fn run_trace_parent_session_persisted(intent: TraceWorkerSessionIntent, db_binary: text) -> Result<TracePersistedRun, text>:
+    val admission = verify_parent_launch(intent)?
+    var worker = OwnedExecutablePin.pin(intent.executable)?
+    val pinned = OwnedExecutablePin.pin(db_binary)
+    if pinned.is_err():
+        if worker.close().is_err(): return Err(pinned.unwrap_err() + " / trace worker close failed after DB pin refusal")
+        return Err(pinned.unwrap_err())
+    var helper = pinned.unwrap()
+    val result = with_trace_parent_directory(intent, admission, worker, helper)
+    val helper_close = helper.close()
+    val worker_close = worker.close()
+    if helper_close.is_err() or worker_close.is_err():
+        return Err(trace_persisted_cleanup_error(result, "trace parent executable pin cleanup failed"))
+    result
+
+pub fn run_trace_parent_session(intent: TraceWorkerSessionIntent, db_binary: text) -> Result<TestRunResult, text>:
+    val saved = run_trace_parent_session_persisted(intent, db_binary)?
+    Ok(saved.result)

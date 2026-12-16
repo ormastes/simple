@@ -1,0 +1,108 @@
+# Private POSIX capture composition. Archive selection must verify the
+# admitted Linux AArch64 glibc owner before wiring a public entry point.
+@when(os="linux"):
+@when(arch="aarch64"):
+
+@unsafe(reason: "allocate private length words or diagnostic bytes", capabilities: [ffi, raw_ptr])
+extern fn calloc(count: u64, size: u64) -> *mut u8
+@unsafe(reason: "release owned libc buffers after packing", capabilities: [ffi, raw_ptr])
+extern fn free(ptr: *mut u8)
+@unsafe(reason: "read the length from the stream helper's scratch word", capabilities: [ffi, raw_ptr])
+extern fn spl_load_i64(address: i64, offset: i64) -> i64
+@unsafe(reason: "write fixed diagnostic bytes into owned scratch", capabilities: [ffi, raw_ptr])
+extern fn spl_store_i64(address: i64, offset: i64, value: i64)
+@unsafe(reason: "close the popen stream and consume its wait status exactly once", capabilities: [ffi, raw_ptr])
+extern fn pclose(stream: i64) -> i32
+@unsafe(reason: "close the caller-owned stderr FILE exactly once", capabilities: [ffi, raw_ptr])
+extern fn fclose(stream: i64) -> i32
+
+extern fn core_process_shell_build_v1(cmd: i64, cmd_len: i64, args: i64, err_path: i64) -> i64
+extern fn core_env_process_popen_read_v1(command: i64) -> i64
+extern fn core_process_stderr_create_v1() -> i64
+extern fn core_process_stderr_open_v1(path: i64) -> i64
+extern fn core_process_stderr_drop_v1(path: i64)
+extern fn core_process_stream_slurp_owned_v1(stream: i64) -> i64
+extern fn core_untimed_result_pack_array_v1(stdout: i64, stdout_len: i64, stderr: i64, stderr_len: i64, code: i64) -> i64
+extern fn core_untimed_result_pack_tuple_v1(stdout: i64, stdout_len: i64, stderr: i64, stderr_len: i64, code: i64) -> *mut u8
+
+@representation_boundary(kind: "ffi", reason: "select one untimed result shape with identical binary input spans", reviewers: ["codex"], capabilities: ["ffi", "raw_ptr"])
+fn untimed_capture_pack(out: i64, out_len: i64, err: i64, err_len: i64, code: i64, tuple_shape: bool) -> i64:
+    if tuple_shape:
+        return core_untimed_result_pack_tuple_v1(out, out_len, err, err_len, code) as i64
+    core_untimed_result_pack_array_v1(out, out_len, err, err_len, code)
+
+@representation_boundary(kind: "ffi", reason: "package deterministic POSIX diagnostics after releasing launch inputs", reviewers: ["codex"], capabilities: ["ffi", "raw_ptr"])
+fn untimed_capture_rejection(reason: i64, tuple_shape: bool) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val bytes = calloc(1u64, 24u64) as i64
+        if bytes == 0: return 0
+        var len = 20
+        if reason == -22:
+            # "missing command"
+            spl_store_i64(bytes, 0, 2334956331002456429)
+            spl_store_i64(bytes, 8, 28268862397837155)
+            len = 15
+        elif reason == -7:
+            # "command too long"
+            spl_store_i64(bytes, 0, 2334111871611531107)
+            spl_store_i64(bytes, 8, 7453016943536074612)
+            len = 16
+        else:
+            # "process spawn failed"
+            spl_store_i64(bytes, 0, 2338339510832558704)
+            spl_store_i64(bytes, 8, 7018332728124862579)
+            spl_store_i64(bytes, 16, 1684368489)
+        val result = untimed_capture_pack(0, 0, bytes, len, -1, tuple_shape)
+        free(bytes as *mut u8)
+        result
+
+@representation_boundary(kind: "ffi", reason: "consume both source streams and free temporary ownership even if result packing fails", reviewers: ["codex"], capabilities: ["ffi", "raw_ptr"])
+fn untimed_capture_collect(pipe: i64, err_path: i64, tuple_shape: bool) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        # Each stream has its own allocation. Failure on one must not
+        # suppress reading the other or replace the shell wait status.
+        val out_owner = core_process_stream_slurp_owned_v1(pipe)
+        val status = pclose(pipe)
+        val code = if status == -1: -1 else: (status as i64) >> 8
+        val err_file = if err_path == 0: 0 else: core_process_stderr_open_v1(err_path)
+        var err_owner: i64 = 0
+        if err_file != 0:
+            err_owner = core_process_stream_slurp_owned_v1(err_file)
+            val _ = fclose(err_file)
+        core_process_stderr_drop_v1(err_path)
+        val out = if out_owner == 0: 0 else: out_owner + 8
+        val err = if err_owner == 0: 0 else: err_owner + 8
+        val out_len = if out_owner == 0: 0 else: spl_load_i64(out_owner, 0)
+        val err_len = if err_owner == 0: 0 else: spl_load_i64(err_owner, 0)
+        val result = untimed_capture_pack(out, out_len, err, err_len, code, tuple_shape)
+        free(out_owner as *mut u8)
+        free(err_owner as *mut u8)
+        result
+
+@representation_boundary(kind: "ffi", reason: "own the stderr path and shell command through the guarded launch", reviewers: ["codex"], capabilities: ["ffi", "raw_ptr"])
+fn untimed_capture_run(cmd: i64, cmd_len: i64, args: i64, tuple_shape: bool) -> i64:
+    if cmd == 0 or cmd_len <= 0: return untimed_capture_rejection(-22, tuple_shape)
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val err_path = core_process_stderr_create_v1()
+        val command = core_process_shell_build_v1(cmd, cmd_len, args, err_path)
+        if command <= 0:
+            core_process_stderr_drop_v1(err_path)
+            return untimed_capture_rejection(command, tuple_shape)
+        val pipe = core_env_process_popen_read_v1(command)
+        free(command as *mut u8)
+        if pipe == 0:
+            core_process_stderr_drop_v1(err_path)
+            return untimed_capture_rejection(-12, tuple_shape)
+        untimed_capture_collect(pipe, err_path, tuple_shape)
+
+pub fn core_untimed_capture_array_v1(cmd: i64, cmd_len: i64, args: i64) -> i64:
+    untimed_capture_run(cmd, cmd_len, args, false)
+
+@representation_boundary(kind: "ffi", reason: "forward the owned lowered tuple pointer including null", reviewers: ["codex"], capabilities: ["ffi", "raw_ptr"])
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_untimed_capture_tuple_v1(cmd: i64, cmd_len: i64, args: i64) -> *mut u8:
+    untimed_capture_run(cmd, cmd_len, args, true) as *mut u8
+
+@end
+@end

@@ -330,12 +330,20 @@ theorem adv_corrupt_value :
     eval (renameProg badρ exProg) (fun _ => 0) (badρ 2) = 4
       ∧ eval exProg (fun _ => 0) 2 = 3 := by decide
 
-/-! ## 9. Disclosed axiom footprint (must be only the standard three). -/
+/-! ## 9. Plan 8 §9.1 Obligations & Disclosed axiom footprint (must be only the standard three).
+    Covers L-CG-02 (regalloc_sound_subset). Claim Class: ModelOnly. -/
+
+/-- L-CG-02: Validated register assignment preserves output register value relative to live agreement. -/
+theorem regalloc_sound_subset (ρ : Reg → Reg) (p : Mir) (out : Reg)
+    (h : validate ρ p out = true) (menv penv : Env) (ha : Agree ρ (liveSet p out) menv penv) :
+    eval (renameProg ρ p) penv (ρ out) = eval p menv out :=
+  validate_sound ρ p out h menv penv ha
 
 #print axioms validate_sound
 #print axioms id_preserves
 #print axioms shift_preserves
 #print axioms adv_rejected
 #print axioms adv_corrupts
+#print axioms regalloc_sound_subset
 
 end MirRegallocTv

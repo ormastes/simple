@@ -1,0 +1,82 @@
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get_nullable, env_set, env_remove_process}
+use compiler.core.ast.{ast_reset}
+use compiler.core.interpreter.env.{env_init}
+use compiler.core.interpreter.module_loader_core.{load_module_selective, module_loader_init, import_admission_set_deny, import_admission_get_deny}
+use compiler.core.interpreter.eval.{eval_reset}
+use compiler.core.interpreter.eval_tables.{func_table_reset, func_table_register}
+use compiler.core.interpreter.eval_state.{eval_error_msg}
+
+describe "interpreter module load retry":
+    it "does not cache a facade whose selective dependency failed":
+        module_loader_init()
+        ast_reset()
+        func_table_reset()
+        eval_reset()
+        val saved = env_get_nullable("SIMPLE_STRICT_USE")
+        expect(env_set("SIMPLE_STRICT_USE", "1")).to_equal(true)
+        val caller = "test/fixtures/export_alias_owner/bad_facade_import.spl"
+        val facade = "test.fixtures.export_alias_owner.bad_facade"
+        val initial = load_module_selective(facade, ["is_dir"], caller)
+        val initial_error = eval_error_msg
+        eval_reset()
+        val retry = load_module_selective(facade, ["is_dir"], caller)
+        val retry_error = eval_error_msg
+        if val previous = saved:
+            expect(env_set("SIMPLE_STRICT_USE", previous)).to_equal(true)
+        else:
+            env_remove_process("SIMPLE_STRICT_USE")
+        expect(env_get_nullable("SIMPLE_STRICT_USE")).to_equal(saved)
+        expect(initial).to_equal(0)
+        expect(initial_error).to_contain("zzz_absent_facade")
+        expect(retry).to_equal(0)
+        expect(retry_error).to_contain("zzz_absent_facade")
+
+    it "still loads and reuses function-only cycles":
+        module_loader_init()
+        ast_reset()
+        func_table_reset()
+        eval_reset()
+        val caller = "test/fixtures/deps/probe.spl"
+        val module_name = "test.fixtures.deps.cycle_a"
+        val first = load_module_selective(module_name, ["cycle_a_fn"], caller)
+        val retry = load_module_selective(module_name, ["cycle_a_fn"], caller)
+        expect(first).to_equal(1)
+        expect(retry).to_equal(1)
+        expect(eval_error_msg).to_equal("")
+
+    it "retries the initializer when top-level evaluation failed":
+        env_init()
+        module_loader_init()
+        ast_reset()
+        func_table_reset()
+        eval_reset()
+        val caller = "test/fixtures/export_alias_owner/bad_facade_import.spl"
+        val owner = "test.fixtures.export_alias_owner.bad_initializer"
+        # A registered fallback must not mask failure in an existing file.
+        func_table_register("exposed", 43)
+        val first = load_module_selective(owner, ["exposed"], caller)
+        val initial_error = eval_error_msg
+        eval_reset()
+        val retry = load_module_selective(owner, ["exposed"], caller)
+        expect(first).to_equal(0)
+        expect(initial_error).to_contain("missing_initializer_for_retry_probe")
+        expect(retry).to_equal(0)
+        expect(eval_error_msg).to_contain("missing_initializer_for_retry_probe")
+
+    it "allows registered built-ins only on a genuine module miss outside critical admission":
+        module_loader_init()
+        ast_reset()
+        func_table_reset()
+        eval_reset()
+        val caller = "test/fixtures/deps/entry.spl"
+        val previous = import_admission_get_deny()
+        func_table_register("registered_retry_builtin", 42)
+        import_admission_set_deny(true)
+        val denied = load_module_selective("unresolved_retry_module", ["registered_retry_builtin"], caller)
+        eval_reset()
+        import_admission_set_deny(false)
+        val accepted = load_module_selective("unresolved_retry_module", ["registered_retry_builtin"], caller)
+        import_admission_set_deny(previous)
+        expect(denied).to_equal(0)
+        expect(accepted).to_equal(1)

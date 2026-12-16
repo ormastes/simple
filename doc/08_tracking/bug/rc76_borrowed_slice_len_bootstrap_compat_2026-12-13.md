@@ -50,22 +50,35 @@ Once an RC that contains `dab7e4ddffb`, the foreign short-borrow fix, and
 and is the bootstrap compiler for every lane (Linux, Windows, Cycle A), restore
 `out.len()` and `out: &mut [u8]` on `rt_cache_host_pread_receipt_v1` at both
 sites, delete `_cache_host_bytes_capacity_v1`, `_cache_host_pread_raw_v1`, and
-the `rt_is_interpreter_runtime` guard, and remove the `__attribute__((weak))`
-`rt_package_chmod` fallback from `src/runtime/runtime_core_host_services.c`
+the `rt_is_interpreter_runtime` guard, and remove both the `__attribute__((weak))`
+and `_MSC_VER` `/alternatename` `rt_package_chmod` fallbacks from
+`src/runtime/runtime_core_host_services.c`
 (along with its row in `scripts/check/runtime_symbol_lane_divergence_baseline.txt`).
 The regression specs `test/01_unit/compiler/mir/borrowed_array_param_len_lowering_spec.spl`
 and `test/01_unit/compiler/backend/runtime_source_list_completeness_spec.spl`
 keep the compiler-side and runtime-list fixes pinned.
 
-## Related `rc.76` C link compat (`rt_package_chmod`)
+## Related `rc.75` / `rc.76` C link compat (`rt_package_chmod`)
 
 Commit `fa97ebcaa21` moved `rt_package_chmod` out of
 `src/runtime/runtime_core_host_services.c` into `src/runtime/runtime_package_chmod.c`
 and added `"runtime_package_chmod"` to `runtime_core_c_sources_v1()`. Because
-`rc-1.0.0-rc.76` (built prior to `fa97ebcaa21`) compiles `runtime_core_host_services.c`
-without `runtime_package_chmod.c`, Stage 3a linking failed with
-`undefined symbol: rt_package_chmod`. Keeping a byte-identical
-`__attribute__((weak))` fallback in `src/runtime/runtime_core_host_services.c`
-(guarded by `#if !defined(_MSC_VER) && !defined(SIMPLE_RUNTIME_PACKAGE_CHMOD_OWNER)`)
-resolves `rc.76` Stage 3a links while letting `runtime_package_chmod.c` win as
-the strong definition on all post-`fa97ebcaa21` builds.
+`rc-1.0.0-rc.75` and `rc-1.0.0-rc.76` (built prior to `fa97ebcaa21`) compile
+`runtime_core_host_services.c` without `runtime_package_chmod.c`, Stage 3->4 linking
+failed with `undefined symbol: rt_package_chmod`. Keeping a byte-identical
+weak fallback in `src/runtime/runtime_core_host_services.c` — COFF
+`#pragma comment(linker, "/alternatename:rt_package_chmod=core_c_weak_package_chmod_v1")`
+under `_MSC_VER`, and `__attribute__((weak))` elsewhere (guarded by
+`!defined(SIMPLE_RUNTIME_PACKAGE_CHMOD_OWNER)`) — resolves `rc.75`/`rc.76`
+links while letting `runtime_package_chmod.c` win as the strong definition on all
+post-`fa97ebcaa21` builds.
+
+## 2026-12-14 Plan 8 Verification Receipt
+
+Appended by Plan 8 Wave 2/7 (`P8-W2` PR `#17227`):
+
+- **Observed `rc.75` (`P3-llvm-aot`) producer boundary:**
+  - Direct `native-build` probes using `build/rc-qualified/rc75/simple-stage3-1.0.0-rc.75-windows-x86_64-msvc.exe` confirmed that `rc.75` compiles `src/lib/nogc_sync_mut/ptr/{weak,lease,pin}.spl` cleanly while its compiled-in MIR checker still rejects `@no_gc(strict)` helpers using `values[0]` indexing, `ClosureCreate`, or `to_text()`.
+  - `TODO 1142` (`verified_cas_short_borrow_non_escape_spec.spl`) and `strict_preflight_native_gate_spec.spl` pass against the source-tree compiler updates via `P1`/`P3` checks, whereas the prebuilt `rc.75` binary preserves the old MIR check behavior until rebuilt from post-fix sources.
+- **Baseline retention decision:**
+  - Retain this bootstrap compatibility workaround (`values.len()`, indexed element checks, and weak `rt_package_chmod` fallback) until the published minimum bootstrap producer baseline exceeds `rc.75`/`rc.76` and a fresh admitted `P3`/`P4` compiler binary is qualified.

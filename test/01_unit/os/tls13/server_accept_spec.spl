@@ -51,7 +51,7 @@ use os.tls13.server.{
 }
 use os.tls13.handshake13.{build_finished_bytes}
 use os.tls13.record13.{RecordKey, record13_decrypt_for_suite, record13_encrypt_for_suite, RecordResult}
-use std.nogc_sync_mut.io.signature_sffi.{ed25519_sign_pkcs8}
+use std.nogc_sync_mut.io.signature_sffi.{ed25519_sign_pkcs8, ed25519_verify_native}
 
 # ============================================================================
 # Test fixtures — deterministic CH bytes + key material
@@ -134,6 +134,25 @@ fn _transcript_hash_32() -> [u8]:
         out.push((0x10u8 + i.to_u8()).to_u8())
         i = i + 1u64
     out
+
+fn _other_transcript_hash_32() -> [u8]:
+    var out: [u8] = []
+    var i: u64 = 0
+    while i < 32u64:
+        out.push((0x80u8 + i.to_u8()).to_u8())
+        i = i + 1u64
+    out
+
+# Raw 32-byte Ed25519 public key of the _ed25519_pkcs8() fixture (same value
+# as ED25519_PUBKEY_HEX in test/03_system/os/os_rt_ed25519_sign_spec.spl).
+fn _ed25519_pubkey() -> [u8]:
+    [0xebu8, 0x41, 0x41, 0xcd, 0xcf, 0x61, 0xde, 0x82, 0xb4, 0x36, 0x9e, 0x60, 0xb8, 0x2b, 0x74, 0xad,
+     0x2c, 0x7a, 0x21, 0xc6, 0x19, 0xb9, 0xd4, 0xa0, 0x6c, 0xcd, 0x76, 0x9e, 0x66, 0xa9, 0x54, 0xe6]
+
+fn _ed25519_verifies(message: [u8], sig: [u8]) -> bool:
+    match ed25519_verify_native(_ed25519_pubkey(), message, sig):
+        case Ok(valid): valid
+        case Err(_): false
 
 fn _server_random_32() -> [u8]:
     var out: [u8] = []
@@ -630,9 +649,9 @@ describe "build_certificate_verify byte structure":
         # @req REQ-SSPEC-UNIT
         step("emits CertificateVerify only when a real signature is available")
         val cv = build_certificate_verify(_transcript_hash_32(), _ed25519_pkcs8(), 0x0807u16)
-        if cv.len() == 0u64:
-            expect(cv.len().to_u64()).to_equal(0u64)
-        else:
+        # A valid PKCS#8 fixture must yield a real CertificateVerify, never [].
+        expect(cv.len() > 0u64).to_equal(true)
+        if cv.len() > 0u64:
             expect(cv[0u64]).to_equal(0x0Fu8)
             # Body length covers algorithm(2) + sig_len(2) + signature
             val body_len: u64 = (cv[1u64].to_u64() << 16) | (cv[2u64].to_u64() << 8) | cv[3u64].to_u64()
@@ -655,9 +674,9 @@ describe "build_certificate_verify byte structure":
         # end-to-end byte-level check that build_certificate_verify
         # produces a real signature, not zeros.
         val cv = build_certificate_verify(_transcript_hash_32(), _ed25519_pkcs8(), 0x0807u16)
-        if cv.len() == 0u64:
-            expect(cv.len().to_u64()).to_equal(0u64)
-        else:
+        # A valid PKCS#8 fixture must yield a real CertificateVerify, never [].
+        expect(cv.len() > 0u64).to_equal(true)
+        if cv.len() > 0u64:
             # Extract signature bytes (64 bytes) from the CV.
             var sig: [u8] = []
             var i: u64 = 0
@@ -706,6 +725,12 @@ describe "build_certificate_verify byte structure":
                 same = false
             j = j + 1u64
         expect(same).to_equal(true)
+        # Positive proof against the fixture's public key (eb4141cd..., derived
+        # from the PKCS#8 seed with `openssl pkey -pubout`), plus wrong-message
+        # rejection so the verifier is shown to discriminate.
+        expect(_ed25519_verifies(signing_input, sig)).to_equal(true)
+        val wrong_input = build_certificate_verify_signing_input(_other_transcript_hash_32())
+        expect(_ed25519_verifies(wrong_input, sig)).to_equal(false)
 
     it "emits handshake type=15 + 2-byte algorithm + 2-byte sig_len + signature":
         # @req REQ-SSPEC-UNIT

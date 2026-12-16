@@ -6,10 +6,10 @@ use std.common.crypto.sha256.{sha256_text}
 use compiler.driver.driver_hir_cache.{hir_cache_store, hir_cache_load_parsed_v1,
     hir_cache_parser_binding_v1, hir_cache_hits, hir_cache_interface_only_bodies_dropped_v1,
     hir_cache_decoded_bodies_dropped_v1, hir_cache_decoded_row_misses_v1,
-    hir_cache_decoded_projection_summary_v1}
-use compiler.driver.driver_mir_shard_hir_residency_v1.{hir_interface_projection_row_misses_v1}
+    hir_cache_decoded_projection_summary_v1, hir_cache_finish_decoded_projection_v1}
+use compiler.driver.driver_mir_shard_hir_residency_v1.{hir_module_interface_only_v1, hir_interface_projection_row_misses_v1}
 use compiler.hir.hir_definitions.{HirExpr, HirExprKind, HirFunction, HirBlock}
-use compiler.hir.hir_types.{HirModule, HirType, HirTypeKind, SymbolId, SymbolTable, SymbolKind}
+use compiler.hir.hir_types.{HirModule, HirType, HirTypeKind, SymbolId, SymbolTable, SymbolKind, Scope, ScopeId, ScopeKind}
 use compiler.common.diagnostics.span.{Span}
 use compiler.hir.hir_symbol_table_methods.*
 use compiler.common.dependency.visibility.{Visibility}
@@ -104,3 +104,39 @@ describe "Decoded HIR interface projection":
                     expect(keys[i].id).to_equal(42)
                     expect(row.name).to_equal("plain")
                     expect(row.body.has).to_equal(false)
+
+    it "keeps the full scope table on a decoded row miss even when shard pruning is enabled":
+        var original = projection_module()
+        var symbols = original.symbols
+        symbols.scopes[1] = Scope(id: ScopeId(id: 1), parent: Some(ScopeId(id: 0)),
+            kind: ScopeKind.Function, symbols: {})
+        original.symbols = symbols
+        val misses = hir_cache_decoded_row_misses_v1()
+        val drops = hir_cache_decoded_bodies_dropped_v1()
+        # A missing row returns the input module and a negative count. Supply
+        # that result directly without relying on a native dictionary fault.
+        val kept = hir_cache_finish_decoded_projection_v1(original, -1, true).unwrap()
+        expect(kept.symbols.scopes.has(1)).to_equal(true)
+        expect(kept.functions.len()).to_equal(2)
+        expect(hir_cache_decoded_row_misses_v1()).to_equal(misses + 1)
+        expect(hir_cache_decoded_bodies_dropped_v1()).to_equal(drops)
+        # A successful projection with zero drops still permits pruning.
+        val pruned = hir_cache_finish_decoded_projection_v1(original, 0, true).unwrap()
+        expect(pruned.symbols.scopes.has(1)).to_equal(false)
+        expect(pruned.symbols.scopes.has(0)).to_equal(true)
+        expect(hir_cache_decoded_row_misses_v1()).to_equal(misses + 1)
+
+    it "preserves all bodies when a nonempty function row belongs to a different key":
+        var module = projection_module()
+        val plain = projection_function(42, "plain", false)
+        var functions: Dict<SymbolId, HirFunction> = {}
+        functions[plain.symbol] = plain
+        functions[SymbolId(id: 3)] = plain
+        module.functions = functions
+        val misses = hir_interface_projection_row_misses_v1()
+        val (projected, stripped) = hir_module_interface_only_v1(module, false)
+        expect(stripped).to_equal(-1)
+        expect(projected.functions.len()).to_equal(2)
+        for row in projected.functions.values():
+            expect(row.body.has).to_equal(true)
+        expect(hir_interface_projection_row_misses_v1()).to_equal(misses + 1)

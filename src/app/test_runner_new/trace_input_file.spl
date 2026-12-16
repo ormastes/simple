@@ -1,0 +1,36 @@
+# The SDN wrapper owns the directory. Input and result are separate files so
+# the worker cannot mistake its input for a result, even after an early exit.
+use std.common.base_encoding.utilities.{validated_utf8_bytes_to_text_linear}
+use std.common.crypto.sha256.{sha256_u8_hex}
+use std.nogc_sync_mut.io.file_ops.{file_create_exclusive, file_read_regular_no_follow_bounded_bytes, file_remove}
+
+val TRACE_INPUT_MAX_BYTES: i64 = 4194304
+
+fn trace_input_path(result_path: text) -> Result<text, text>:
+    if result_path == "" or result_path.contains("\0"):
+        return Err("trace input requires a valid result path")
+    Ok(result_path + ".trace-input.sdn")
+
+pub fn write_trace_input(result_path: text, frame: text) -> Result<text, text>:
+    val path = trace_input_path(result_path)?
+    if frame.byte_len() > TRACE_INPUT_MAX_BYTES:
+        return Err("trace input exceeds 4 MiB")
+    val digest = sha256_u8_hex(frame.to_bytes())
+    if not file_create_exclusive(path, frame):
+        return Err("could not exclusively create trace input")
+    Ok(digest)
+
+pub fn read_trace_input(result_path: text, digest: text) -> Result<text, text>:
+    val path = trace_input_path(result_path)?
+    if digest.byte_len() != 64:
+        return Err("trace input requires a lowercase SHA-256 digest")
+    val bytes = file_read_regular_no_follow_bounded_bytes(path, TRACE_INPUT_MAX_BYTES)?
+    if sha256_u8_hex(bytes) != digest:
+        return Err("trace input digest differs from launch binding")
+    validated_utf8_bytes_to_text_linear(bytes)
+
+# @allow(primitive_api) reason: propagate file_remove success to the SDN directory cleanup checks.
+pub fn remove_trace_input(result_path: text) -> bool:
+    match trace_input_path(result_path):
+        case Ok(path): file_remove(path)
+        case Err(_): false

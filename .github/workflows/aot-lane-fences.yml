@@ -43,6 +43,10 @@ on:
       - 'scripts/check/check-rt-io-file-native-jit-stub.shs'
       - 'scripts/check/check-u32-array-not-packed.shs'
       - 'scripts/check/check-aot-lane-fences.shs'
+      - 'scripts/check/check-text-index-of-rss.shs'
+      - 'scripts/check/check-library-activation-memory.shs'
+      - 'scripts/check/lib/library-activation-*.shs'
+      - 'test/01_unit/compiler/80.driver/library_unit_activation_v1_spec.spl'
       - 'scripts/check/aot_fence_roster_optout.txt'
       - 'test/fixtures/**'
       - 'src/compiler/**'
@@ -59,6 +63,10 @@ on:
       - 'scripts/check/check-rt-io-file-native-jit-stub.shs'
       - 'scripts/check/check-u32-array-not-packed.shs'
       - 'scripts/check/check-aot-lane-fences.shs'
+      - 'scripts/check/check-text-index-of-rss.shs'
+      - 'scripts/check/check-library-activation-memory.shs'
+      - 'scripts/check/lib/library-activation-*.shs'
+      - 'test/01_unit/compiler/80.driver/library_unit_activation_v1_spec.spl'
       - 'scripts/check/aot_fence_roster_optout.txt'
       - 'test/fixtures/**'
       - 'src/compiler/**'
@@ -82,7 +90,8 @@ jobs:
     # The repository's ARM64 self-hosted runners also advertise ubuntu-latest,
     # but cannot sudo-install this job's LLVM 23 probe toolchain.
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    # Preserve the original three hours plus both memory checks.
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
 
@@ -102,7 +111,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           sudo apt-get update
-          sudo apt-get install -y libfreetype6-dev libunwind-dev strace
+          sudo apt-get install -y libfreetype6-dev libunwind-dev strace time
           llvm_archive="$RUNNER_TEMP/LLVM-23.1.1-Linux-X64.tar.xz"
           llvm_prefix="$RUNNER_TEMP/llvm-23.1.1"
           gh release download llvmorg-23.1.1 --repo llvm/llvm-project \
@@ -140,78 +149,113 @@ jobs:
           cargo build --profile bootstrap -p simple-native-all --features driver-compat,llvm
           cargo build --profile bootstrap -p simple-compiler-backfill
 
-      # Context-pack reduction gate.
-      #
-      # Wired HERE, not in repo-hygiene.yml, because this guard EXECUTES the
-      # packer and so needs a runnable bin/simple. The hygiene lane is a
-      # source-text lane with no built binary: the guard correctly refused to
-      # report a pass there ("ERROR — nothing was checked: no runnable
-      # bin/simple; absence of a runner is absence of evidence"), which is the
-      # fail-closed behaviour we want, in the wrong place.
-      #
-      # Why it exists: src/app/context/main.spl advertises "90% reduction in
-      # LLM context tokens" while context_generate echoed the whole file and
-      # never filtered by target, so packs came out LARGER than their input
-      # (raw=9338 pack=9497) and stayed green. Fixed 2026-08-31; this gate
-      # asserts the size property so it cannot regress unnoticed.
-      - name: Context-pack reduction gate
-        if: ${{ !cancelled() }}
+      - name: Configure the build host and check context-pack status handling
         run: |
           sh scripts/setup/setup.shs || true
-          sh scripts/check/check-context-pack-reduces.shs
+          sh test/fixtures/check/context_pack_status.shs
+          sh scripts/check/check-stage2-parse-rss.shs --selftest
+          sh scripts/check/check-text-index-of-rss.shs --selftest
 
+      # Resume an interrupted Stage 2 native build / compiler-tools build of
+      # the same commit. Both caches are keyed inside the bootstrap by source
+      # snapshot and admitted-compiler hash, so a restored entry from another
+      # commit is pruned or ignored, never trusted.
+      - name: Restore bootstrap native caches
+        id: bootstrap_native_cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            build/bootstrap/stage3/*/stage2-native-cache
+            build/bootstrap/stage2-compiler-tests/*/cache
+          key: ${{ runner.os }}-${{ runner.arch }}-aot-bootstrap-native-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-aot-bootstrap-native-${{ github.sha }}-
+            ${{ runner.os }}-${{ runner.arch }}-aot-bootstrap-native-
+
+      - name: Make restored caches writable
+        if: steps.bootstrap_native_cache.outputs.cache-matched-key != ''
+        run: |
+          for d in build/bootstrap/stage3/*/stage2-native-cache build/bootstrap/stage2-compiler-tests/*/cache; do
+            [ -d "$d" ] && chmod -R u+w "$d"
+          done
+          du -sh build/bootstrap/stage3/*/stage2-native-cache build/bootstrap/stage2-compiler-tests/*/cache 2>/dev/null || true
       - name: Build self-hosted stage3 compiler (native-build capable)
         id: pure_simple_bootstrap
+        timeout-minutes: 200
         env:
+          # This job owns its checkout. Phase verification requires the
+          # compiler source and SIMPLE_PROJECT_ROOT to be the same directory.
+          SIMPLE_BOOTSTRAP_LIVE_TREE: "1"
           SIMPLE_PROJECT_ROOT: ${{ github.workspace }}
           SIMPLE_NO_STUB_FALLBACK: "1"
         run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git diff --exit-code --quiet HEAD -- src scripts/bootstrap tools/counterpart/sdk
           # Admission is deliberately two-phase. First produce the narrowly
           # scoped Stage 2 trust root, then let the canonical producer measure
           # that exact parent, runtime snapshot, planner closure, and planner.
           SIMPLE_COMPILE_FAIL_FAST=${SIMPLE_COMPILE_FAIL_FAST:-1} sh scripts/bootstrap/bootstrap-from-scratch.sh \
+            --output="$PWD/build/bootstrap" \
             --backend=llvm \
             --mode=dynload \
             --full-bootstrap \
             --stop-after-stage2 \
             --no-mcp \
             --jobs=2
-          stage2="$(find build/bootstrap/stage2 -type f -name simple -print -quit)"
+          stage2="$(find build/bootstrap/stage2 -mindepth 2 -maxdepth 2 -type f -name simple -print -quit)"
           test -n "$stage2"
+          set -o pipefail
+          mkdir -p build/check/aggregate-empty-option
           SIMPLE_RUNTIME_PATH="$PWD/src/compiler_rust/target/bootstrap" \
             SIMPLE_BINARY="$(readlink -f "$stage2")" \
-            sh scripts/check/check-native-aggregate-empty-option.shs
+            sh scripts/check/check-native-aggregate-empty-option.shs 2>&1 |
+            tee build/check/aggregate-empty-option/stage2.log
           bootstrap_receipt="$PWD/build/bootstrap/aot-stage4-planner-admission-v2.env"
           sh scripts/bootstrap/produce-bootstrap-planner-admission-v2.shs \
             --target=//bootstrap:stage4 \
             --reason=self-host-convergence-check \
+            --bootstrap-output="$PWD/build/bootstrap" \
             --parent-compiler="$stage2" \
             --out="$bootstrap_receipt"
           SIMPLE_COMPILE_FAIL_FAST=${SIMPLE_COMPILE_FAIL_FAST:-1} sh scripts/bootstrap/bootstrap-from-scratch.sh \
+            --output="$PWD/build/bootstrap" \
             --backend=llvm \
             --mode=dynload \
             --full-bootstrap \
             --bootstrap-receipt="$bootstrap_receipt" \
             --no-mcp \
             --jobs=2
-          stage2="$(find build/bootstrap/stage2 -type f -name simple -print -quit)"
+          stage2="$(find build/bootstrap/stage2 -mindepth 2 -maxdepth 2 -type f -name simple -print -quit)"
           test -n "$stage2"
           bootstrap_receipt="$PWD/build/bootstrap/aot-stage3-planner-admission-v2.env"
           sh scripts/bootstrap/produce-bootstrap-planner-admission-v2.shs \
             --target=//bootstrap:stage3 \
             --reason=verify-landed-compiler-fix \
+            --bootstrap-output="$PWD/build/bootstrap" \
             --parent-compiler="$stage2" \
             --out="$bootstrap_receipt"
           SIMPLE_COMPILE_FAIL_FAST=${SIMPLE_COMPILE_FAIL_FAST:-1} sh scripts/bootstrap/bootstrap-from-scratch.sh \
             --bootstrap-receipt="$bootstrap_receipt" \
-            --resume-stage3-from-admitted=build/bootstrap
+            --resume-stage3-from-admitted="$PWD/build/bootstrap"
 
+      - name: Save bootstrap native caches
+        if: always() && steps.pure_simple_bootstrap.outcome != 'skipped'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            build/bootstrap/stage3/*/stage2-native-cache
+            build/bootstrap/stage2-compiler-tests/*/cache
+          key: ${{ runner.os }}-${{ runner.arch }}-aot-bootstrap-native-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Upload bootstrap failure logs
         if: failure() && steps.pure_simple_bootstrap.outcome == 'failure'
         uses: actions/upload-artifact@v4
         with:
           name: aot-fences-bootstrap-failure-logs-${{ github.sha }}
-          path: build/bootstrap/logs/**
+          include-hidden-files: true
+          path: |
+            build/bootstrap/logs/**
+            build/bootstrap/stage2-compiler-tests/*/verification/summary.env
+            build/bootstrap/stage2-compiler-tests/*/rejection.env
           if-no-files-found: error
           retention-days: 7
 
@@ -220,16 +264,57 @@ jobs:
       - name: Run empty aggregate and sealed dynlib checks on pure-Simple Stage 3
         timeout-minutes: 15
         run: |
-          stage3="$(find build/bootstrap/stage3 -type f -name simple -print -quit)"
+          stage3="$(find build/bootstrap/stage3 -mindepth 2 -maxdepth 2 -type f -name simple -print -quit)"
           test -n "$stage3"
           chmod +x "$stage3"
+          set -o pipefail
+          mkdir -p build/check/aggregate-empty-option
           SIMPLE_RUNTIME_PATH="$PWD/src/compiler_rust/target/bootstrap" \
             SIMPLE_BINARY="$(readlink -f "$stage3")" \
-            sh scripts/check/check-native-aggregate-empty-option.shs
+            sh scripts/check/check-native-aggregate-empty-option.shs 2>&1 |
+            tee build/check/aggregate-empty-option/stage3.log
           SIMPLE_LIB="$PWD/src" \
             SIMPLE_RUNTIME_PATH="$PWD/src/compiler_rust/target/bootstrap" \
             "$stage3" test \
               test/01_unit/lib/nogc_sync_mut/composition/environment_variants/callable_map_v1_spec.spl
+
+      # Run independently of Stage 3 spec outcomes after planner admission.
+      - name: Measure Stage 2 parse return and peak RSS
+        if: ${{ !cancelled() && steps.pure_simple_bootstrap.outcome == 'success' }}
+        timeout-minutes: 25
+        run: |
+          set -o pipefail
+          stage2="$(find build/bootstrap/stage2 -mindepth 2 -maxdepth 2 -type f -name simple -print -quit)"
+          test -x "$stage2"
+          mkdir -p build/check/aggregate-empty-option
+          SIMPLE_RUNTIME_PATH="$PWD/src/compiler_rust/target/bootstrap" \
+            sh scripts/check/check-stage2-parse-rss.shs "$(readlink -f "$stage2")" 2>&1 |
+            tee build/check/aggregate-empty-option/stage2-parse-rss.log
+
+      - name: Retain native aggregate results and digests
+        if: always() && hashFiles('build/check/aggregate-empty-option/*.log') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: aggregate-empty-option-${{ github.sha }}
+          path: build/check/aggregate-empty-option/*.log
+          retention-days: 14
+
+      - name: Verify SSpec trace evidence across Stage 3 processes
+        timeout-minutes: 15
+        run: |
+          stage3="$(find build/bootstrap/stage3 -mindepth 2 -maxdepth 2 -type f -name simple -print -quit)"
+          test -x "$stage3"
+          SIMPLE_LIB="$PWD/src" SIMPLE_RUNTIME_PATH="$PWD/src/compiler_rust/target/bootstrap" \
+            sh scripts/check/check-sspec-trace-evidence.shs "$(readlink -f "$stage3")"
+
+      # The packer executes Simple source. A fresh checkout has no bin/simple.
+      - name: Context-pack reduction gate on the self-hosted compiler
+        run: |
+          stage3="$(find build/bootstrap/stage3 -mindepth 2 -maxdepth 2 -type f -name simple -print -quit)"
+          test -x "$stage3"
+          SIMPLE_BIN="$(readlink -f "$stage3")" SIMPLE_LIB="$PWD/src" \
+            SIMPLE_RUNTIME_PATH="$PWD/src/compiler_rust/target/bootstrap" \
+            sh scripts/check/check-context-pack-reduces.shs
 
       - name: Check roster exit codes
         run: sh test/fixtures/check/aot_roster_status.shs
@@ -237,7 +322,7 @@ jobs:
       - name: Run AOT-lane fence aggregator
         id: aot_fences
         run: |
-          stage3="$(find build/bootstrap/stage3 -type f -name simple -print -quit)"
+          stage3="$(find build/bootstrap/stage3 -mindepth 2 -maxdepth 2 -type f -name simple -print -quit)"
           test -n "$stage3"
           chmod +x "$stage3"
           rc=0
@@ -269,3 +354,37 @@ jobs:
       # replacement: verified RED on a pre-fix seed and GREEN on the fixed one.
       - name: JIT index + SFFI alias regression gate
         run: sh scripts/check/check-jit-index-and-sffi-alias.shs
+
+      - name: Measure native text search RSS using Stage 3
+        if: "!cancelled() && steps.pure_simple_bootstrap.outcome == 'success'"
+        timeout-minutes: 18
+        shell: bash
+        run: |
+          mkdir -p build/check/memory
+          set -- build/bootstrap/stage3/*/simple
+          test "$#" -eq 1 && test -x "$1" || exit 1
+          SIMPLE_LIB="$PWD/src" SIMPLE_RUNTIME_PATH="$PWD/src/compiler_rust/target/bootstrap" \
+            sh scripts/check/check-text-index-of-rss.shs "$(readlink -f "$1")" 2>&1 |
+            tee build/check/memory/text-index-of.log
+
+      - name: Measure library activation under the Stage 2 memory cap
+        if: "!cancelled() && steps.pure_simple_bootstrap.outcome == 'success'"
+        timeout-minutes: 35
+        run: |
+          mkdir -p build/check/memory
+          uid=$(id -u)
+          sudo systemctl start "user@$uid.service"
+          export XDG_RUNTIME_DIR="/run/user/$uid"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          systemd-run --user --scope --quiet -p MemoryMax=6G -p MemorySwapMax=0 -- true
+          set -- build/bootstrap/stage3/*/stage2-admitted/admission.env
+          test "$#" -eq 1
+          sh scripts/check/check-library-activation-memory.shs "$1" "$PWD/build/check/memory/activation"
+
+      - name: Retain compiler memory measurements
+        if: always() && hashFiles('build/check/memory/**') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: compiler-memory-${{ github.sha }}
+          path: build/check/memory/
+          retention-days: 14

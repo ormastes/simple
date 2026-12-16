@@ -3,16 +3,17 @@
 use std.nogc_sync_mut.io.env_ops.{env_get}
 use std.nogc_sync_mut.spec.evidence_path.{test_evidence_path_v1}
 use std.nogc_sync_mut.io.file_ops.{file_append}
-use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_hash_path}
 use std.io_runtime.{file_hash_sha256_or_empty}
 use std.common.traceability.case_events.{TestBinaryDigest}
 use std.common.traceability.case_events.{TraceCaseEvent, TraceCaseFacts, TraceTransitionEventV1, classify_test_failure_code, TestEventAtMicros, TestFailureSummary, TestHostTriple, TestBackendName, TestFailureCode, encode_trace_case_event}
-use std.nogc_sync_mut.io.env_ops.{host_arch, host_os}
+use std.io_runtime.{host_os}
+use std.nogc_sync_mut.sffi.host_target_code.{compiled_host_arch_v1}
 use std.nogc_sync_mut.io.time_ops.{time_sample_unix_micros_or_failure}
 use std.nogc_sync_mut.spec.env_detect.{get_runtime_mode}
 
-# host/backend are process constants: resolve once (host_arch/host_os may shell out).
-var _trace_host_cache: text = ""
+# Cache process metadata once, including an unavailable host identity.
+var _trace_host_cache: TestHostTriple? = None
 var _trace_backend_cache: text = ""
 var _trace_worker_digest: TestBinaryDigest? = None
 var _trace_module_hits_cache: [text] = []
@@ -31,14 +32,15 @@ pub fn clip_failure_summary(failure: text) -> text:
 # Resolve executable identity in the emitting process. The owner separately
 # supplies the planned source digest when the run has one.
 pub fn trace_worker_case_facts_v1(failure: text) -> TraceCaseFacts:
-    if _trace_host_cache == "":
-        _trace_host_cache = host_arch() + "-" + host_os()
+    if _trace_backend_cache == "":
+        if val arch = compiled_host_arch_v1():
+            _trace_host_cache = Some(TestHostTriple(value: arch + "-" + host_os()))
         _trace_backend_cache = get_runtime_mode()
         if _trace_backend_cache == "":
             _trace_backend_cache = "unknown"
         # Hash the worker itself once, after trace opt-in. An unavailable
         # executable remains unknown rather than inheriting a recorder hash.
-        if val executable = self_exe_path():
+        if val executable = self_exe_hash_path():
             val digest = file_hash_sha256_or_empty(executable)
             if digest != "":
                 _trace_worker_digest = Some(TestBinaryDigest(value: digest))
@@ -57,7 +59,7 @@ pub fn trace_worker_case_facts_v1(failure: text) -> TraceCaseFacts:
     val comp: text? = if hits_enabled: Some("complete") else: None
     val aid_opt: text? = if attempt_id != "": Some(attempt_id) else: None
     val pd_opt: text? = if param_digest != "": Some(param_digest) else: None
-    TraceCaseFacts(at: at, failure: summary, host: Some(TestHostTriple(value: _trace_host_cache)),
+    TraceCaseFacts(at: at, failure: summary, host: _trace_host_cache,
         backend: Some(TestBackendName(value: _trace_backend_cache)), failure_code: code, binary_digest: _trace_worker_digest,
         attempt_id: aid_opt, parameter_digest: pd_opt, capture_completeness: comp,
         module_hits: if hits_enabled: _trace_module_hits_cache else: [])

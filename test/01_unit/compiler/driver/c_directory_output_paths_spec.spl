@@ -1,0 +1,30 @@
+# TODO 1449: directory C++ artifacts must stay beneath the output root.
+use std.spec
+use std.spec.step
+use compiler.driver.driver_aot_codegen_outputs.{
+    c_directory_module_stem_v1, c_directory_source_with_sibling_header_v1
+}
+use plugins.backend_c.c_ir_builder.{CIRBuilder}
+
+describe "Directory C++ output paths":
+    it "projects nested and absolute module names to relative artifact stems":
+        step("derive the common cpp and header stem from the MIR module key")
+        expect(c_directory_module_stem_v1("project.nested.worker").unwrap()).to_equal("project/nested/worker")
+        expect(c_directory_module_stem_v1(".tmp.project.worker").unwrap()).to_equal("tmp/project/worker")
+        expect(c_directory_module_stem_v1("C:\\source\\nested\\worker").unwrap()).to_equal("drive_C/source/nested/worker")
+        expect(c_directory_module_stem_v1("...").is_err()).to_equal(true)
+        expect(c_directory_module_stem_v1("module.bad\"name").is_err()).to_equal(true)
+
+    it "rewrites only the implementation's own include to its sibling":
+        step("use the actual builder include and preserve other C++ includes")
+        var builder = CIRBuilder.create(".tmp.project.worker")
+        builder.emit_impl_file_header()
+        builder.emit_raw("#include \"project/other.h\"")
+        val source = builder.build()
+        expect(source).to_contain("#include \"/tmp/project/worker.h\"")
+        val stem = c_directory_module_stem_v1(".tmp.project.worker").unwrap()
+        val rewritten = c_directory_source_with_sibling_header_v1(source, ".tmp.project.worker", stem)
+        expect(rewritten).to_contain("#include \"worker.h\"")
+        expect(rewritten).not_to_contain("#include \"/tmp/project/worker.h\"")
+        expect(rewritten).to_contain("#include \"runtime.h\"")
+        expect(rewritten).to_contain("#include \"project/other.h\"")

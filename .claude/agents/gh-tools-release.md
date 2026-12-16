@@ -57,6 +57,14 @@ simple pkg tools status
 simple spm install devhub caret-suite mcp plugin
 ```
 
+### Local Performance Deploy (`deploy-gh-rc-local.shs`, Agent `/gh-rc-local-deploy`)
+Deploy prebuilt pure-Simple `simple`, `simple_build_runner`, and `simple_test_runner` from GitHub RC releases (`rc-*` + `tools-*`) into `bin/release/<triple>/` with SHA-256 + Stage-4 full-CLI verification:
+```sh
+sh scripts/release/deploy-gh-rc-local.shs --selftest
+sh scripts/release/deploy-gh-rc-local.shs --dry-run
+sh scripts/release/deploy-gh-rc-local.shs
+```
+
 ### Direct GitHub RC Fetch (`fetch-gh-tools-rc.shs`)
 ```sh
 # Fetch newest tools bundle for current host into bin/

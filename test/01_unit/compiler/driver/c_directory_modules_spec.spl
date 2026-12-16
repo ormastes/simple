@@ -1,0 +1,68 @@
+use std.spec.{describe, it, expect, fail}
+use std.io_runtime.{dir_exists}
+use app.io.file_ops.{secure_temp_dir, file_read}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver.{compiler_driver_create}
+use compiler.hir.hir_types.{SymbolId}
+use compiler.mir.mir_instructions.{MirModule, MirFunction, MirBlock, BlockId, MirTerminator}
+use compiler.mir.mir_types.{MirType, MirSignature}
+use compositions.kernel_llvm.compiler.driver.bootstrap_k1_selected.{
+    install_selected_k1_backend_table_v1 as install_llvm_v1,
+    selected_k1_backend_policy_v1 as llvm_policy_v1}
+use plugins.backend_registry.full_static_backend_registry.{install_full_static_backends_for_k1_policy_v1}
+
+fn void_module(name: text, symbol: text) -> MirModule:
+    val function = MirFunction(symbol: SymbolId(id: 7), name: symbol,
+        signature: MirSignature(params: [], return_type: MirType.unit(), is_variadic: false, params_known: true),
+        locals: [], blocks: [MirBlock(id: BlockId(id: 0), label: nil, instructions: [],
+            terminator: MirTerminator.Ret(None))], entry_block: BlockId(id: 0), span: Span.default(),
+        generic_params: [], is_generic_template: false, specialization_of: nil, type_bindings: {},
+        layout_phase: nil, is_kernel: false, gpu_target: "", gpu_backend_order: "", is_export_c: false,
+        export_name: "", has_fast_math: false, unroll_factor: 0, pipeline_ii: 0, memory_banks: 0)
+    var functions: Dict<SymbolId, MirFunction> = {}
+    functions[function.symbol] = function
+    MirModule(name: name, functions: functions, statics: {}, constants: {}, types: {})
+
+describe "C++ directory assembly":
+    it "emits a void entry and distinct sibling headers in two nested modules":
+        expect(install_llvm_v1()).to_equal(true)
+        expect(install_full_static_backends_for_k1_policy_v1(llvm_policy_v1())).to_equal(true)
+        var driver = compiler_driver_create(driver_core_compile_options_default())
+        driver.ctx.mir_modules[".example.nested.start"] = void_module(".example.nested.start", "main")
+        driver.ctx.mir_modules["lib.util"] = void_module("lib.util", "helper")
+        match secure_temp_dir(".", "c-directory-"):
+            case Err(reason): fail(reason)
+            case Ok(scope):
+                val result = driver.compile_to_c(scope)
+                val entry = file_read(scope + "/example/nested/start.cpp")
+                val other = file_read(scope + "/lib/util.cpp")
+                val header = file_read(scope + "/lib/util.h")
+                val removed = dir_remove_all(scope)
+                expect(removed).to_equal(true)
+                expect(result.is_success()).to_equal(true)
+                expect(entry).to_contain("#include \"start.h\"")
+                expect(entry).to_contain("int main(void)")
+                expect(entry).to_contain("return 0;")
+                expect(other).to_contain("#include \"util.h\"")
+                expect(other.contains("int main(")).to_equal(false)
+                expect(header).to_contain("void helper(void);")
+                val suppressed = "#define SPL_LIBRARY_LIFECYCLE_ELSEWHERE 1"
+                expect(entry.contains(suppressed) != other.contains(suppressed)).to_equal(true)
+
+    it "rejects two module keys that would overwrite one another before creating output":
+        var driver = compiler_driver_create(driver_core_compile_options_default())
+        driver.ctx.mir_modules[".lib.util"] = void_module(".lib.util", "first")
+        driver.ctx.mir_modules["lib.util"] = void_module("lib.util", "second")
+        match secure_temp_dir(".", "c-collision-"):
+            case Err(reason): fail(reason)
+            case Ok(scope):
+                val output = scope + "/out"
+                val result = driver.compile_to_c(output)
+                val created = dir_exists(output)
+                val removed = dir_remove_all(scope)
+                expect(removed).to_equal(true)
+                expect(created).to_equal(false)
+                expect(result.is_success()).to_equal(false)
+                expect(result.get_errors().join(" ")).to_contain("C++ output path collision")

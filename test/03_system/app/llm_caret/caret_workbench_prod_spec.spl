@@ -47,6 +47,7 @@ use app.llm_caret.agent_plan.{AgentLaunchRequest}
 use app.llm_caret.workbench.pane_team.{launch_pane_team, poll_pane_team,
     stop_pane_team, send_to_agent, publish_pane_team, pid_for_agent,
     pane_id_for_agent}
+use app.llm_caret.workbench.pane_source.{capture_pane_output}
 use app.llm_caret.workbench.session_contract.{ProcessLifecycle, AgentTurn}
 use app.llm_caret.workbench.session_source.{live_sessions, live_selected,
     clear_live_sessions, clear_pane_output}
@@ -217,3 +218,48 @@ describe "Caret workbench production wiring launches real agents into real panes
         clear_pane_output()
         smux_reset_for_test()
         expect(grid).to_contain("CHECKED-KIMI:" + NONCE)
+
+    it "delivers distinct checked Kimi plans across an intervening Claude pane":
+        # @req: REQ-CARET-WORKBENCH-PROD-001
+        step("Launch Kimi, Claude and the kimi_cli alias with separate task prompts")
+        clear_live_sessions()
+        clear_pane_output()
+        smux_reset_for_test()
+        val first = AgentLaunchRequest(provider: "kimi", agent_md_path: "agents/kimi.md",
+            skill_path: "skills/review.md", task_desc: "review", model: "",
+            session_id: "", extra_args: [])
+        val alias = AgentLaunchRequest(provider: "kimi_cli", agent_md_path: "agents/alias.md",
+            skill_path: "skills/check.md", task_desc: "check", model: "",
+            session_id: "", extra_args: [])
+        var team = launch_pane_team("caret-kimi-mixed", [first, _request(ALPHA), alias], 3,
+            AGENT_STUB, "", "", "test/fixtures/caret_workbench/kimi_pane_probe.shs", "")
+        expect(team.ok).to_equal(true)
+        step("Match each child response to its assigned prompt and pane")
+        val ids = [first.agent_md_path, ALPHA, alias.agent_md_path]
+        val markers = ["CHECKED-KIMI:first", "AGENT:middle", "CHECKED-ALIAS:last"]
+        val inputs = ["first", "middle", "last"]
+        var seen = [false, false, false]
+        var sent = [false, false, false]
+        var pids: [i64] = []
+        for i in range(0, 3):
+            pids.push(pid_for_agent(team, ids[i]))
+            sent[i] = send_to_agent(team, ids[i], inputs[i])
+        var frames = 0
+        while frames < 60 and not (seen[0] and seen[1] and seen[2]):
+            thread_sleep_ms(50)
+            team = poll_pane_team(team)
+            for i in range(0, 3):
+                val pane = pane_id_for_agent(team, ids[i])
+                val captured = capture_pane_output(team.session_id, team.window_id, pane, 20)
+                if captured.ok and _join_lines(captured.lines).contains(markers[i]):
+                    seen[i] = true
+            frames = frames + 1
+        team = stop_pane_team(team)
+        clear_live_sessions()
+        clear_pane_output()
+        smux_reset_for_test()
+        expect(sent).to_equal([true, true, true])
+        for pid in pids:
+            expect(pid > 0).to_equal(true)
+            expect(process_pid_exists(pid)).to_equal(false)
+        expect(seen).to_equal([true, true, true])

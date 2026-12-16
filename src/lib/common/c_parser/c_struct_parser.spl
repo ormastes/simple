@@ -30,7 +30,11 @@ pub fn c_integer_literal(s: text) -> (bool, i64):
         i = i + 1
     if i == first:
         return (false, 0)
-    val suffix = s.slice(i, s.byte_len()).to_lower()
+    # C permits ll and LL, but case folding would also admit lL and Ll.
+    val raw_suffix = s.slice(i, s.byte_len())
+    if raw_suffix.contains("lL") or raw_suffix.contains("Ll"):
+        return (false, 0)
+    val suffix = raw_suffix.to_lower()
     if suffix != "" and suffix != "u" and suffix != "l" and suffix != "ll" and suffix != "ul" and suffix != "lu" and suffix != "ull" and suffix != "llu":
         return (false, 0)
     (true, n)
@@ -84,6 +88,7 @@ fn parse_field(tokens: [CToken], start: i64, stop: i64, shared_type: text) -> CF
 
 fn parse_struct_or_union(tokens: [CToken], start: i64, stop: i64) -> ([CField], text):
     var fields: [CField] = []
+    var names: {text: bool} = {}
     var i = start
     var shared_type = ""
     while i < stop:
@@ -100,6 +105,9 @@ fn parse_struct_or_union(tokens: [CToken], start: i64, stop: i64) -> ([CField], 
         if i >= stop:
             return (fields, "missing semicolon after field")
         if val Some(field) = parse_field(tokens, begin, i, shared_type):
+            if names.contains_key(field.name):
+                return (fields, "duplicate field '{field.name}'")
+            names[field.name] = true
             fields.push(field)
             shared_type = if tokens[i].value == ",": field.c_type else: ""
         else:
@@ -111,12 +119,16 @@ fn parse_struct_or_union(tokens: [CToken], start: i64, stop: i64) -> ([CField], 
 
 fn parse_enum(tokens: [CToken], start: i64, stop: i64) -> ([CEnumValue], text):
     var values: [CEnumValue] = []
+    var names: {text: bool} = {}
     var next_value: i64 = 0
     var i = start
     while i < stop:
         if tokens[i].kind != "ident":
             return (values, "expected enumerator name")
         val name = tokens[i].value
+        if names.contains_key(name):
+            return (values, "duplicate enumerator '{name}'")
+        names[name] = true
         i = i + 1
         if i < stop and tokens[i].value == "=":
             i = i + 1
@@ -211,29 +223,34 @@ pub fn c_parse_all(tokens: [CToken]) -> CParseResult:
             errors.push("unterminated {tokens[start].value} {tag}")
             break
         val body_end = i - 1
+        var alias = ""
         if aliasing:
             if i < tokens.len() and tokens[i].kind == "ident":
-                val alias = tokens[i].value
+                alias = tokens[i].value
                 if tag == "":
                     tag = alias
-                typedefs.push(CTypedef(name: alias, target_type: "{tokens[start].value} {tag}"))
                 i = i + 1
             else:
                 errors.push("missing typedef alias for {tag}")
         if i == tokens.len() or tokens[i].value != ";":
             errors.push("expected semicolon after {tag}")
-        else:
-            i = i + 1
+            continue
+        i = i + 1
+        if aliasing and alias == "":
+            continue
+
         if kind == "kw_enum":
             val (values, problem) = parse_enum(tokens, body_start, body_end)
-            if problem == "":
-                enums.push(CEnum(name: tag, values: values))
-            else:
+            if problem != "":
                 errors.push("{tag}: {problem}")
+                continue
+            enums.push(CEnum(name: tag, values: values))
         else:
             val (fields, problem) = parse_struct_or_union(tokens, body_start, body_end)
-            if problem == "":
-                structs.push(CStruct(name: tag, fields: fields, is_class: kind == "kw_class", is_union: kind == "kw_union"))
-            else:
+            if problem != "":
                 errors.push("{tag}: {problem}")
+                continue
+            structs.push(CStruct(name: tag, fields: fields, is_class: kind == "kw_class", is_union: kind == "kw_union"))
+        if aliasing:
+            typedefs.push(CTypedef(name: alias, target_type: "{tokens[start].value} {tag}"))
     CParseResult(structs: structs, enums: enums, typedefs: typedefs, defines: [], errors: errors)

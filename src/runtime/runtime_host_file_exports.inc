@@ -62,7 +62,7 @@ static int64_t rt_host_file_owned_bytes(const uint8_t* bytes, uint64_t length) {
     return value;
 }
 
-int rt_file_fsync(const uint8_t* path_ptr, uint64_t path_len) {
+bool rt_file_fsync(const uint8_t* path_ptr, uint64_t path_len) {
     char* path = rt_host_file_copy_path(path_ptr, path_len);
     if (!path) return 0;
 #if defined(_WIN32)

@@ -25,15 +25,19 @@ use app.io.mod (shell)
 
 val E2E_CACHE_DIR = "build/test_tmp/parser_warning_run_e2e_cache"
 
+# The test runner exports SIMPLE_MCDC_MODE=on to its children. A driver that
+# inherits it pulls the MC/DC probe closure (10 more stdlib files) into the
+# interpreted compile: one call went from 18s to 575s and the spec never
+# finished (bug parser_deprecation_warnings_only_printed_under_frontend_trace_2026-12-11).
 fn run_driver(extra_env: text) -> (i64, text):
-    val cmd = "if [ -n \"$SIMPLE_BINARY\" ] && [ -x \"$SIMPLE_BINARY\" ]; then S=\"$SIMPLE_BINARY\"; elif [ -n \"$SIMPLE_RUNTIME\" ] && [ -x \"$SIMPLE_RUNTIME\" ]; then S=\"$SIMPLE_RUNTIME\"; elif [ -x bin/simple.exe ]; then S=bin/simple.exe; else S=bin/simple; fi; env -u SIMPLE_ALLOW_DEPRECATED -u SIMPLE_NO_DEPRECATED_WARNINGS SIMPLE_EXECUTION_MODE=interpret SIMPLE_RUST_SEED_WARNING=0 SIMPLE_FRONTEND_CACHE_DIR=" + E2E_CACHE_DIR + " SIMPLE_FRONTEND_CACHE_SCOPE=parser-warning-e2e " + extra_env + " \"$S\" run test/01_unit/compiler/10.frontend/fixtures/run_cli_juxtaposed_driver.spl 2>&1"
+    val cmd = "if [ -n \"$SIMPLE_BINARY\" ] && [ -x \"$SIMPLE_BINARY\" ]; then S=\"$SIMPLE_BINARY\"; elif [ -n \"$SIMPLE_RUNTIME\" ] && [ -x \"$SIMPLE_RUNTIME\" ]; then S=\"$SIMPLE_RUNTIME\"; elif [ -x bin/simple.exe ]; then S=bin/simple.exe; else S=bin/simple; fi; env -u SIMPLE_ALLOW_DEPRECATED -u SIMPLE_NO_DEPRECATED_WARNINGS -u SIMPLE_MCDC_MODE SIMPLE_EXECUTION_MODE=interpret SIMPLE_RUST_SEED_WARNING=0 SIMPLE_FRONTEND_CACHE_DIR=" + E2E_CACHE_DIR + " SIMPLE_FRONTEND_CACHE_SCOPE=parser-warning-e2e " + extra_env + " \"$S\" run test/01_unit/compiler/10.frontend/fixtures/run_cli_bracket_generic_driver.spl 2>&1"
     val result = shell(cmd)
     (result.exit_code, result.stdout)
 
 fn warning_lines(out: text) -> [text]:
     var lines: [text] = []
     for line in out.split("\n"):
-        if line.starts_with("warning: test/01_unit/compiler/10.frontend/fixtures/stmt_juxtaposed.spl:"):
+        if line.starts_with("warning: test/01_unit/compiler/10.frontend/fixtures/bracket_generic_deprecated.spl:"):
             lines.push(line)
     lines
 
@@ -46,12 +50,12 @@ describe "parser warnings on simple run":
         expect(cold_out).to_contain("y=42")
         val cold = warning_lines(cold_out)
         expect(cold.len()).to_equal(1)
-        expect(cold.join("\n")).to_contain("W-STMT-END-001")
+        expect(cold.join("\n")).to_contain("Deprecated syntax for generic parameters")
         # Warm: the entry comes from the parse cache (profile line hit=true)
         # and its recorded warnings are replayed.
         val (warm_code, warm_out) = run_driver("SIMPLE_FRONTEND_CACHE_BOUNDARY_PROFILE=1")
         expect(warm_code).to_equal(0)
-        expect(warm_out).to_contain("hit=true\tpath=test/01_unit/compiler/10.frontend/fixtures/stmt_juxtaposed.spl")
+        expect(warm_out).to_contain("hit=true\tpath=test/01_unit/compiler/10.frontend/fixtures/bracket_generic_deprecated.spl")
         expect(warning_lines(warm_out)).to_equal(cold)
         # A cache entry with no recorded warnings (older entry) re-parses.
         val _dropped = shell("rm -f " + E2E_CACHE_DIR + "/*.pwarn")

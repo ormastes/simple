@@ -1,0 +1,191 @@
+"""
+## Purpose and audience
+System acceptance specification and scenario manual for Simple Browser Wave 7: Patent-Clean Aqua Window Capsules & Compare-View Narrowing (`REQ-SBVP-021`), Physical `NVIDIA GB10` Vulkan Execution & `bytes_readback` Accounting (`REQ-SBVP-022`), Live Headless Chrome Parity & 4-Column Comparison (`REQ-SBVP-023`), and Pinned WPT / ECMA / 15-Market Korean Milestone Suites (`REQ-SBVP-024`).
+Audience: Browser shell (`B1`), shared Studio UI (`src/lib/nogc_sync_mut/ui`), Engine2D Vulkan (`B3`), and Web conformance/qualification owners (`B4/B6`).
+Requirements covered: REQ-SBVP-021, REQ-SBVP-022, REQ-SBVP-023, REQ-SBVP-024.
+
+## Operator workflow
+Run `SIMPLE_LIB=src bin/simple test test/03_system/app/browser/feature/simple_browser_physical_vulkan_chrome_wpt_qual_spec.spl --mode=interpreter` and verify `SIMPLE_SEED=bin/simple sh scripts/check/sspec-score-seed-lane.shs test/03_system/app/browser/feature/simple_browser_physical_vulkan_chrome_wpt_qual_spec.spl` achieves `GATE >= 95` and `SCAN >= 95` with zero blockers.
+
+## Compatibility and limitations
+Exercises `studio_draw_window_capsules` across `aqua_light`/`aqua_dark`/`liquid_dark`, verifies all 7 committed visual PNG signatures and IHDR bounds, drives live physical Vulkan (`NVIDIA GB10`) `device_readback` paired with independent headless Chrome on a `320x200` fixture, and executes 10 WPT cases (including real `Worker` postMessage roundtrip + `<iframe srcdoc>` CPU/Vulkan embed, while explicitly reporting `SharedWorker` as `unsupported`), 8 ECMA/event-loop/IME cases, the 15-market 25-fixture CAS corpus, 5 §5 repo families, and the Korean vertical search + `go_back()` journey.
+
+## Verification guidance and troubleshooting
+Inspect `src/lib/nogc_sync_mut/ui/studio_chrome_primitives.spl`, `src/lib/common/ui/compare_view.spl`, `src/app/browser/interactive_shell.spl`, `src/app/browser/vulkan_cpu_chrome_bench.spl`, `src/app/browser_qual/physical_vulkan_and_chrome_live_qual.spl`, and `src/app/browser_qual/wpt_ecma_and_country_suite.spl` if any check diverges.
+"""
+# Lifecycle: doc/01_research/local/simple_browser_vulkan_pure_ui_production.md ; doc/03_plan/sys_test/simple_browser_vulkan_pure_ui_production.md ; doc/04_architecture/simple_browser_vulkan_pure_ui_production.md ; doc/05_design/simple_browser_vulkan_pure_ui_production.md
+# @manual_section: browser-physical-vulkan-chrome-wpt-qual
+
+use std.spec.{describe, context, it, expect}
+use std.spec.step
+use std.common.types.{Length}
+use std.io_runtime.{file_exists, file_read_bytes_at}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.color.{rgba}
+use nogc_sync_mut.ui.studio_chrome_primitives.{studio_draw_window_capsules}
+use common.ui.compare_view.{compare_view_plan_diff}
+use app.browser.browser_types.{BrowserFlag}
+use app.browser.render_lane.{browser_vulkan_is_hardware_device_name}
+use app.browser_qual.rendered_theme_and_icon_proof.{BROWSER_VISUAL_PROOF_DIR}
+use app.browser_qual.physical_vulkan_and_chrome_live_qual.{
+    PHYSICAL_VULKAN_CHROME_QUAL_SCHEMA, probe_physical_vulkan_device_name,
+    run_live_physical_vulkan_and_chrome_qual, format_physical_vulkan_chrome_qual_sdn
+}
+use app.browser_qual.wpt_ecma_and_country_suite.{
+    WPT_ECMA_COUNTRY_SUITE_SCHEMA, run_pinned_wpt_release_suite,
+    run_pinned_ecma_release_suite, run_fifteen_market_and_korean_milestone_suite
+}
+
+fn _read_png_ihdr_dims(path: text) -> (bool, i64, i64):
+    if not file_exists(path):
+        return (false, 0, 0)
+    match file_read_bytes_at(path, 0, 24):
+        Some(hdr):
+            if hdr.len() < 24:
+                return (false, 0, 0)
+            val sig_ok = (
+                hdr[0].to_i64() == 0x89 and hdr[1].to_i64() == 0x50 and
+                hdr[2].to_i64() == 0x4E and hdr[3].to_i64() == 0x47 and
+                hdr[4].to_i64() == 0x0D and hdr[5].to_i64() == 0x0A and
+                hdr[6].to_i64() == 0x1A and hdr[7].to_i64() == 0x0A
+            )
+            val w = (hdr[16].to_i64() * 16777216) + (hdr[17].to_i64() * 65536) + (hdr[18].to_i64() * 256) + hdr[19].to_i64()
+            val h = (hdr[20].to_i64() * 16777216) + (hdr[21].to_i64() * 65536) + (hdr[22].to_i64() * 256) + hdr[23].to_i64()
+            (sig_ok, w, h)
+        None:
+            (false, 0, 0)
+
+# @step: Exercise geometric Aqua window capsules, compare_view_plan_diff, and all 7 committed PNG proofs
+fn verify_w7_aqua_capsules_and_seven_pngs() -> (i64, i64, bool, i64):
+    var eng = Engine2D.create_with_backend(140, 36, "software")
+    eng.clear(rgba(244, 246, 250, 255))
+    studio_draw_window_capsules(
+        eng,
+        12, 4, 28, 28,
+        48, 4, 28, 28,
+        84, 4, 28, 28,
+        false, true,
+        rgba(29, 29, 31, 255), rgba(226, 232, 240, 255), rgba(203, 213, 225, 255),
+        -1
+    )
+    val px = eng.read_pixels()
+    eng.shutdown()
+    var forbidden_hits: i64 = 0
+    var drawn_px: i64 = 0
+    val bg = rgba(244, 246, 250, 255)
+    var i: i64 = 0
+    while i < px.len():
+        val rgb = px[i] & 0xFFFFFFu32
+        if rgb == 0xFEBC2Eu32 or rgb == 0x28C840u32 or rgb == 0xFF5F57u32:
+            forbidden_hits = forbidden_hits + 1
+        if px[i] != bg:
+            drawn_px = drawn_px + 1
+        i = i + 1
+
+    val plan = compare_view_plan_diff(
+        Length(value: 1920), Length(value: 1080),
+        Length(value: 320), Length(value: 200),
+        Length(value: 320), Length(value: 200),
+        Length(value: 320)
+    )
+
+    val pngs = [
+        "{BROWSER_VISUAL_PROOF_DIR}/browser_aqua_light_rendered.png",
+        "{BROWSER_VISUAL_PROOF_DIR}/browser_aqua_dark_rendered.png",
+        "{BROWSER_VISUAL_PROOF_DIR}/browser_liquid_light_rendered.png",
+        "{BROWSER_VISUAL_PROOF_DIR}/browser_liquid_dark_rendered.png",
+        "{BROWSER_VISUAL_PROOF_DIR}/browser_studio_icons_ladder.png",
+        "{BROWSER_VISUAL_PROOF_DIR}/browser_liquid_dark_vulkan_rendered.png",
+        "{BROWSER_VISUAL_PROOF_DIR}/browser_vulkan_cpu_chrome_compare.png"
+    ]
+    var valid_pngs: i64 = 0
+    var j: i64 = 0
+    while j < pngs.len():
+        val (sig, w, h) = _read_png_ihdr_dims(pngs[j])
+        val dims_ok = if j == 4:
+            w == 640 and h == 240
+        elif j == 6:
+            w > 640 and h >= 240
+        else:
+            w == 640 and h == 400
+        if sig and dims_ok:
+            valid_pngs = valid_pngs + 1
+        j = j + 1
+    (forbidden_hits, drawn_px, plan.side_by_side, valid_pngs)
+
+# @step: Run live physical NVIDIA GB10 Vulkan device_readback, headless Chrome parity, Shell & Agent Vulkan
+fn verify_w7_physical_vulkan_and_chrome() -> (text, i64, i64, i64, text):
+    val gpu = probe_physical_vulkan_device_name()
+    val hw_ok = browser_vulkan_is_hardware_device_name(gpu) == BrowserFlag.On
+    val r = run_live_physical_vulkan_and_chrome_qual("")
+    val sdn = format_physical_vulkan_chrome_qual_sdn(r)
+    val sdn_ok = sdn.contains(PHYSICAL_VULKAN_CHROME_QUAL_SCHEMA) and sdn.contains("NVIDIA GB10")
+    val flags = "{r.ok}:{hw_ok}:{r.chrome_executed}:{sdn_ok}:{r.agent_counts_toward_window_release}:{r.vulkan_selected_backend}:{r.vulkan_readback_source}:{r.shell_backend}:{r.agent_backend}"
+    (flags, r.vulkan_device_identity, r.chrome_pixel_count, r.shell_bytes_readback, r.vulkan_vs_chrome_psnr_db)
+
+# @step: Execute pinned WPT release suite (10 cases) and ECMA / event-loop / IME suite (8 cases)
+fn verify_w7_wpt_and_ecma_suites() -> (i64, i64, i64, i64, text):
+    val wpt = run_pinned_wpt_release_suite()
+    val ecma = run_pinned_ecma_release_suite()
+    val has_shared_worker_unsup = wpt.unsupported_features.contains("SharedWorker")
+    val tag = "{wpt.ok}:{ecma.ok}:{has_shared_worker_unsup}:{WPT_ECMA_COUNTRY_SUITE_SCHEMA}"
+    (wpt.passed_cases, wpt.unsupported_cases, ecma.passed_cases, wpt.failed_cases + ecma.failed_cases, tag)
+
+# @step: Execute 15-market 25-fixture CAS corpus, Korean vertical search/back milestone, and 5 §5 repo families
+fn verify_w7_fifteen_market_and_korean_milestone() -> (i64, i64, i64, text):
+    val pilot = run_fifteen_market_and_korean_milestone_suite()
+    val tag = "{pilot.ok}:{pilot.korean_search_roundtrip_ok}:{pilot.back_restored_ok}:{pilot.korean_frame_backend}:{pilot.pilot_digest_verdict}"
+    (pilot.market_count, pilot.pilot_fixture_count, pilot.repo_family_pass_count, tag)
+
+describe "Simple Browser Wave 7 Aqua Capsules, Physical Vulkan + Chrome Parity & WPT/ECMA/15-Country Qual":
+
+    context "REQ-SBVP-021 Patent-Clean Aqua Geometric Capsules & Seven PNG Proofs":
+        it "renders zero traffic-light dots on Aqua, narrows compare_view lengths, and validates all 7 PNGs":
+            # @req REQ-SBVP-021
+            step("Render Aqua window capsules, verify zero traffic-light colors, plan diff layout, and inspect 7 PNG IHDRs")
+            val (forbidden_hits, drawn_px, side_by_side, valid_pngs) = verify_w7_aqua_capsules_and_seven_pngs()
+            # @capture(protocol_text): aqua_traffic_light_dots=0, side_by_side=true, png_proofs=7/7
+            step("Assert 0 forbidden traffic-light pixels, non-empty capsule ink, side-by-side plan, and 7 valid PNGs")
+            expect(forbidden_hits).to_equal(0)  # oracle: zero macOS yellow/green/red dot pixels in Aqua capsules
+            expect(drawn_px).to_be_greater_than(500)
+            expect(side_by_side).to_equal(true)
+            expect(valid_pngs).to_equal(7)  # oracle: 4 CPU themes + 1 icon ladder + 1 Vulkan theme + 1 CPU/VK/Chrome compare
+
+    context "REQ-SBVP-022 & REQ-SBVP-023 Physical NVIDIA GB10 Vulkan & Live Chrome Parity":
+        it "executes live hardware device_readback paired with headless Chrome, Shell, and Agent":
+            # @req REQ-SBVP-022
+            # @req REQ-SBVP-023
+            step("Probe physical Vulkan GPU, capture live Chrome screenshot, and verify Shell + Agent Vulkan routes")
+            val (flags, dev_id, chrome_px, shell_rb, psnr_db) = verify_w7_physical_vulkan_and_chrome()
+            # @capture(protocol_text): gpu=NVIDIA GB10, readback=device_readback, chrome_px=64000, shell_rb=256000B, agent=vulkan
+            step("Assert hardware Vulkan identity, 64000 Chrome pixels, 256000B Shell readback, and PSNR parity")
+            expect(flags).to_equal("true:true:true:true:false:vulkan:device_readback:vulkan:vulkan")
+            expect(dev_id).to_be_greater_than(0)  # oracle: physical GPU0 NVIDIA GB10 device_identity >= 1
+            expect(chrome_px).to_equal(64000)  # oracle: 320 * 200 live Chrome screenshot decoded cleanly
+            expect(shell_rb).to_equal(256000)  # oracle: 320 * 200 * 4 = 256,000 readback bytes recorded
+            expect(psnr_db.len()).to_be_greater_than(0)
+
+    context "REQ-SBVP-024 Pinned WPT & ECMA / Event-Loop / IME Release Suites":
+        it "passes all implemented WPT/ECMA cases (including Worker + iframe) while accounting unsupported SharedWorker honestly":
+            # @req REQ-SBVP-024
+            step("Execute 10 WPT cases (Worker + iframe included) and 8 ECMA/event-loop/IME cases with per-feature unsupported accounting")
+            val (wpt_pass, wpt_unsup, ecma_pass, failures, tag) = verify_w7_wpt_and_ecma_suites()
+            # @capture(protocol_text): wpt=9/10+1_unsupported(SharedWorker), ecma=8/8, failures=0
+            step("Assert 9 WPT passes + 1 unsupported SharedWorker, 8 ECMA passes, and 0 failures")
+            expect(wpt_pass).to_equal(9)  # oracle: 9 WPT cases pass (including Worker + iframe) and 1 SharedWorker probe is honestly counted unsupported
+            expect(wpt_unsup).to_equal(1)
+            expect(ecma_pass).to_equal(8)  # oracle: 8/8 ECMA, event-loop, and Hangul IME cases pass
+            expect(failures).to_equal(0)
+            expect(tag).to_start_with("true:true:true:")
+
+    context "REQ-SBVP-024 15-Market CAS Corpus, Korean Vertical Milestone & §5 Families":
+        it "qualifies 15 markets, 25 SHA-256 fixtures, 5 repo families, and Korean search + back navigation":
+            # @req REQ-SBVP-024
+            step("Run 15-market 25-fixture CAS audit, Korean search/back journey, and 5 §5 repo families")
+            val (markets, fixtures, fams_ok, tag) = verify_w7_fifteen_market_and_korean_milestone()
+            # @capture(protocol_text): markets=15, cas_fixtures=25, repo_families=5/5, korean_roundtrip=true, backend=vulkan
+            step("Assert 15 markets, 25 fixtures, 5/5 §5 repo families, and Vulkan Korean search + back restoration")
+            expect(markets).to_equal(15)  # oracle: all 15 release/1.0.0 markets loaded cleanly
+            expect(fixtures).to_equal(25)  # oracle: 20 dev + 5 holdout SHA-256 CAS twin fixtures verified
+            expect(fams_ok).to_equal(5)  # oracle: all 5 §5 repository and framework families pass
+            expect(tag).to_equal("true:true:true:vulkan:PASS")

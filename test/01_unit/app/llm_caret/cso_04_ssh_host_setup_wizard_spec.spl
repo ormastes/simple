@@ -1,0 +1,446 @@
+# CSO-04: SSH Host Setup Wizard — host key verification, sensitive TTY capture,
+# zero-secret invariant, prerequisites, review/provision rollback, enrollment,
+# container test, and safe lifecycle transitions.
+# @cover src/app/llm_caret/workbench/host_setup.spl
+# @req REQ-CSO-04
+use std.spec.*
+use app.llm_caret.workbench.host_setup.{
+    CaretHostLoginModeV1,
+    CaretHostRolesV1,
+    CaretHostSetupStepV1,
+    CaretHostKeyVerifyOutcomeV1,
+    CaretSensitiveCaptureStateV1,
+    CaretSshPromptOutcomeV1,
+    CaretPrereqReportV1,
+    CaretProvisionStateV1,
+    CaretEnrollStateV1,
+    CaretContainerTestOutcomeV1,
+    CaretHostLifecycleActionV1,
+    CaretHostSetupWizardV1,
+    capture_is_fully_suspended_v1,
+    host_setup_step_name_v1,
+    host_setup_new_v1,
+    host_setup_verify_key_v1,
+    host_setup_begin_sensitive_connect_v1,
+    host_setup_finish_connect_v1,
+    host_setup_run_sensitive_prompt_v1,
+    host_setup_check_prereqs_v1,
+    host_setup_review_approve_v1,
+    host_setup_set_expected_provision_v1,
+    host_setup_provision_v1,
+    host_setup_enroll_v1,
+    host_setup_configure_client_v1,
+    host_setup_test_container_v1,
+    host_setup_set_dirty_worktrees_v1,
+    host_setup_lifecycle_v1,
+    host_setup_encode_redacted_sdn_v1,
+    host_setup_summary_v1,
+    host_setup_assert_no_secret_v1
+}
+
+fn _default_roles() -> CaretHostRolesV1:
+    CaretHostRolesV1(worker: true, cs_client: true, controller: false)
+
+fn _new_valid_wizard() -> CaretHostSetupWizardV1:
+    host_setup_new_v1(
+        "worker-b", "192.0.2.20", 22, "developer",
+        CaretHostLoginModeV1.InteractivePassword, _default_roles()
+    ).unwrap()
+
+fn _passing_prereqs() -> CaretPrereqReportV1:
+    CaretPrereqReportV1(
+        os_name: "Linux",
+        arch: "arm64",
+        cpu_model: "GB10",
+        disk_free_gib: 64,
+        rootless_podman_ok: true,
+        tty_ok: true,
+        gateway_route_ok: true,
+        package_compatible: true,
+        missing_remedies: []
+    )
+
+fn _sample_digest() -> text:
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+fn _other_digest() -> text:
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+fn _wizard_at_enroll() -> CaretHostSetupWizardV1:
+    val w0 = _new_valid_wizard()
+    val w1 = host_setup_verify_key_v1(w0, CaretHostKeyVerifyOutcomeV1.KnownMatch, false)
+    val w2 = host_setup_begin_sensitive_connect_v1(w1, true)
+    val w3 = host_setup_finish_connect_v1(w2, CaretSshPromptOutcomeV1.Authorized)
+    val w4 = host_setup_check_prereqs_v1(w3, _passing_prereqs())
+    val w5 = host_setup_review_approve_v1(w4, true)
+    val w6 = host_setup_set_expected_provision_v1(w5, _sample_digest(), "arm64", "0.9.9")
+    host_setup_provision_v1(w6, "1.0.0", _sample_digest(), "arm64", true, false)
+
+describe "CSO-04 SSH host setup wizard":
+    it "validates alias, IP/DNS host, port range, ssh_user, and role selection":
+        val ok_ipv4 = _new_valid_wizard()
+        expect(host_setup_step_name_v1(ok_ipv4.step)).to_equal("verify")
+        expect(ok_ipv4.retry_count).to_equal(0)
+
+        val ok_dns = host_setup_new_v1(
+            "spark_01", "spark01.internal", 2222, "dev_user",
+            CaretHostLoginModeV1.SshAgentOrKey,
+            CaretHostRolesV1(worker: true, cs_client: false, controller: false)
+        )
+        expect(ok_dns.is_ok()).to_equal(true)
+
+        val ok_ipv6 = host_setup_new_v1(
+            "v6-host", "2001:db8::20", 22, "developer",
+            CaretHostLoginModeV1.InteractiveMfa, _default_roles()
+        )
+        expect(ok_ipv6.is_ok()).to_equal(true)
+
+        val bad_alias = host_setup_new_v1(
+            "bad alias!", "192.0.2.20", 22, "developer",
+            CaretHostLoginModeV1.InteractivePassword, _default_roles()
+        )
+        expect(bad_alias.unwrap_err()).to_equal("host-setup-invalid-alias")
+
+        val bad_host = host_setup_new_v1(
+            "worker-b", "-oProxyCommand=evil", 22, "developer",
+            CaretHostLoginModeV1.InteractivePassword, _default_roles()
+        )
+        expect(bad_host.unwrap_err()).to_equal("host-setup-invalid-host")
+
+        val bad_octet = host_setup_new_v1(
+            "worker-b", "999.0.2.20", 22, "developer",
+            CaretHostLoginModeV1.InteractivePassword, _default_roles()
+        )
+        expect(bad_octet.unwrap_err()).to_equal("host-setup-invalid-host")
+
+        val bad_port_zero = host_setup_new_v1(
+            "worker-b", "192.0.2.20", 0, "developer",
+            CaretHostLoginModeV1.InteractivePassword, _default_roles()
+        )
+        expect(bad_port_zero.unwrap_err()).to_equal("host-setup-invalid-port")
+
+        val bad_port_high = host_setup_new_v1(
+            "worker-b", "192.0.2.20", 70000, "developer",
+            CaretHostLoginModeV1.InteractivePassword, _default_roles()
+        )
+        expect(bad_port_high.unwrap_err()).to_equal("host-setup-invalid-port")
+
+        val bad_user = host_setup_new_v1(
+            "worker-b", "192.0.2.20", 22, "dev@host",
+            CaretHostLoginModeV1.InteractivePassword, _default_roles()
+        )
+        expect(bad_user.unwrap_err()).to_equal("host-setup-invalid-ssh-user")
+
+        val no_roles = host_setup_new_v1(
+            "worker-b", "192.0.2.20", 22, "developer",
+            CaretHostLoginModeV1.InteractivePassword,
+            CaretHostRolesV1(worker: false, cs_client: false, controller: false)
+        )
+        expect(no_roles.unwrap_err()).to_equal("host-setup-no-roles-selected")
+
+    it "handles known host key, unconfirmed/confirmed new fingerprint, and changed key hard-block":
+        val w0 = _new_valid_wizard()
+
+        val matched = host_setup_verify_key_v1(w0, CaretHostKeyVerifyOutcomeV1.KnownMatch, false)
+        expect(host_setup_step_name_v1(matched.step)).to_equal("connect")
+        expect(matched.fingerprint_confirmed).to_equal(true)
+
+        val new_unconfirmed = host_setup_verify_key_v1(
+            w0, CaretHostKeyVerifyOutcomeV1.NewFingerprint("SHA256:newfp123"), false
+        )
+        expect(host_setup_step_name_v1(new_unconfirmed.step)).to_equal("verify")
+        expect(new_unconfirmed.fingerprint_confirmed).to_equal(false)
+        expect(new_unconfirmed.error_code).to_equal("host-key-confirmation-required")
+
+        val new_confirmed = host_setup_verify_key_v1(
+            new_unconfirmed, CaretHostKeyVerifyOutcomeV1.NewFingerprint("SHA256:newfp123"), true
+        )
+        expect(host_setup_step_name_v1(new_confirmed.step)).to_equal("connect")
+        expect(new_confirmed.fingerprint_confirmed).to_equal(true)
+
+        val changed = host_setup_verify_key_v1(
+            w0, CaretHostKeyVerifyOutcomeV1.ChangedKeyBlocked("SHA256:old", "SHA256:evil"), true
+        )
+        expect(host_setup_step_name_v1(changed.step)).to_equal("blocked")
+        expect(changed.fingerprint_confirmed).to_equal(false)
+        expect(changed.error_code).to_equal("host-key-changed-blocked")
+
+    it "suspends all capture channels on private TTY, offers external terminal without TTY, and never leaks canary secret":
+        val w0 = host_setup_verify_key_v1(_new_valid_wizard(), CaretHostKeyVerifyOutcomeV1.KnownMatch, false)
+
+        val no_tty = host_setup_begin_sensitive_connect_v1(w0, false)
+        expect(capture_is_fully_suspended_v1(no_tty.capture_state)).to_equal(false)
+        expect(no_tty.external_terminal_offered).to_equal(true)
+        expect(no_tty.ssh_argv.len()).to_equal(0)
+        expect(no_tty.error_code).to_equal("private-tty-unavailable")
+
+        val begun = host_setup_begin_sensitive_connect_v1(w0, true)
+        expect(capture_is_fully_suspended_v1(begun.capture_state)).to_equal(true)
+        expect(begun.capture_state.capture_suspended).to_equal(true)
+        expect(begun.capture_state.keyboard_recording_suspended).to_equal(true)
+        expect(begun.capture_state.scrollback_suspended).to_equal(true)
+        expect(begun.capture_state.screen_share_suspended).to_equal(true)
+        expect(begun.capture_state.private_tty_available).to_equal(true)
+        expect(begun.ssh_argv.join(" ")).to_equal(
+            "-o NumberOfPasswordPrompts=1 -o BatchMode=no -o StrictHostKeyChecking=yes -o UpdateHostKeys=no -p 22 -l developer -- 192.0.2.20"
+        )
+
+        # Fake prompt callback consumes secret canary only in memory and verifies zero secret leakage.
+        val canary_secret = "CANARY_SSH_PASSWORD_DO_NOT_LOG_98765"
+        val finished = host_setup_run_sensitive_prompt_v1(w0, true, \argv:
+            val joined = argv.join(" ")
+            if joined.contains(canary_secret):
+                CaretSshPromptOutcomeV1.WrongPassword
+            else:
+                # Simulated private TTY prompt uses canary_secret in memory only.
+                val _used_in_memory = canary_secret.len() > 0
+                if _used_in_memory:
+                    CaretSshPromptOutcomeV1.Authorized
+                else:
+                    CaretSshPromptOutcomeV1.Cancelled
+        )
+        expect(host_setup_step_name_v1(finished.step)).to_equal("check")
+        expect(capture_is_fully_suspended_v1(finished.capture_state)).to_equal(false)
+        expect(finished.capture_state.capture_suspended).to_equal(false)
+        expect(finished.capture_state.keyboard_recording_suspended).to_equal(false)
+        expect(finished.capture_state.scrollback_suspended).to_equal(false)
+        expect(finished.capture_state.screen_share_suspended).to_equal(false)
+
+        val sdn_blob = host_setup_encode_redacted_sdn_v1(finished)
+        val argv_blob = finished.ssh_argv.join(" ")
+        val logs_blob = finished.logs.join("\n")
+        val summary_blob = host_setup_summary_v1(finished)
+        expect(host_setup_assert_no_secret_v1(sdn_blob, canary_secret)).to_equal(true)
+        expect(host_setup_assert_no_secret_v1(argv_blob, canary_secret)).to_equal(true)
+        expect(host_setup_assert_no_secret_v1(logs_blob, canary_secret)).to_equal(true)
+        expect(host_setup_assert_no_secret_v1(summary_blob, canary_secret)).to_equal(true)
+        expect(host_setup_assert_no_secret_v1("leaked:" + canary_secret, canary_secret)).to_equal(false)
+        expect(host_setup_assert_no_secret_v1(sdn_blob, "")).to_equal(false)
+
+    it "restores capture on cancelled prompt, wrong password without auto-retry, and MFA challenge":
+        val w0 = host_setup_verify_key_v1(_new_valid_wizard(), CaretHostKeyVerifyOutcomeV1.KnownMatch, false)
+        val begun = host_setup_begin_sensitive_connect_v1(w0, true)
+        expect(capture_is_fully_suspended_v1(begun.capture_state)).to_equal(true)
+
+        val wrong = host_setup_finish_connect_v1(begun, CaretSshPromptOutcomeV1.WrongPassword)
+        expect(host_setup_step_name_v1(wrong.step)).to_equal("connect")
+        expect(wrong.error_code).to_equal("ssh-auth-failed")
+        expect(wrong.retry_count).to_equal(0)
+        expect(wrong.manual_retry_required).to_equal(true)
+        expect(capture_is_fully_suspended_v1(wrong.capture_state)).to_equal(false)
+
+        val cancelled = host_setup_finish_connect_v1(begun, CaretSshPromptOutcomeV1.Cancelled)
+        expect(host_setup_step_name_v1(cancelled.step)).to_equal("cancelled")
+        expect(cancelled.retry_count).to_equal(0)
+        expect(capture_is_fully_suspended_v1(cancelled.capture_state)).to_equal(false)
+
+        val mfa_wait = host_setup_finish_connect_v1(
+            begun, CaretSshPromptOutcomeV1.MfaChallengeRequired("Enter 6-digit TOTP:")
+        )
+        expect(host_setup_step_name_v1(mfa_wait.step)).to_equal("connect")
+        expect(mfa_wait.mfa_pending).to_equal(true)
+        expect(mfa_wait.mfa_challenge_prompt).to_equal("Enter 6-digit TOTP:")
+        expect(capture_is_fully_suspended_v1(mfa_wait.capture_state)).to_equal(false)
+
+        val mfa_begun = host_setup_begin_sensitive_connect_v1(mfa_wait, true)
+        val mfa_ok = host_setup_finish_connect_v1(mfa_begun, CaretSshPromptOutcomeV1.MfaAuthorized)
+        expect(host_setup_step_name_v1(mfa_ok.step)).to_equal("check")
+        expect(mfa_ok.mfa_pending).to_equal(false)
+        expect(capture_is_fully_suspended_v1(mfa_ok.capture_state)).to_equal(false)
+
+    it "reports per-item prerequisite remedies without silent elevation and advances when all pass":
+        val w0 = host_setup_verify_key_v1(_new_valid_wizard(), CaretHostKeyVerifyOutcomeV1.KnownMatch, false)
+        val w1 = host_setup_begin_sensitive_connect_v1(w0, true)
+        val w2 = host_setup_finish_connect_v1(w1, CaretSshPromptOutcomeV1.Authorized)
+
+        val bad_prereq = CaretPrereqReportV1(
+            os_name: "Linux",
+            arch: "arm64",
+            cpu_model: "GB10",
+            disk_free_gib: 64,
+            rootless_podman_ok: false,
+            tty_ok: true,
+            gateway_route_ok: false,
+            package_compatible: false,
+            missing_remedies: []
+        )
+        val failed_check = host_setup_check_prereqs_v1(w2, bad_prereq)
+        expect(host_setup_step_name_v1(failed_check.step)).to_equal("check")
+        expect(failed_check.error_code).to_equal("prereq-check-failed")
+        expect(failed_check.prereq_report.missing_remedies.len()).to_equal(3)
+        val remedies_blob = failed_check.prereq_report.missing_remedies.join("\n").lower()
+        expect(remedies_blob).to_contain("podman")
+        expect(remedies_blob).to_contain("gateway")
+        expect(remedies_blob).to_contain("package")
+
+        val passed_check = host_setup_check_prereqs_v1(failed_check, _passing_prereqs())
+        expect(host_setup_step_name_v1(passed_check.step)).to_equal("review")
+        expect(passed_check.error_code).to_equal("")
+
+    it "requires explicit review approval and rolls back on digest, arch, health failure, or cancel":
+        val w0 = host_setup_verify_key_v1(_new_valid_wizard(), CaretHostKeyVerifyOutcomeV1.KnownMatch, false)
+        val w1 = host_setup_begin_sensitive_connect_v1(w0, true)
+        val w2 = host_setup_finish_connect_v1(w1, CaretSshPromptOutcomeV1.Authorized)
+        val w3 = host_setup_check_prereqs_v1(w2, _passing_prereqs())
+
+        val unapproved = host_setup_review_approve_v1(w3, false)
+        expect(host_setup_step_name_v1(unapproved.step)).to_equal("review")
+        expect(unapproved.error_code).to_equal("review-approval-required")
+
+        val refused_prov = host_setup_provision_v1(unapproved, "1.0.0", _sample_digest(), "arm64", true, false)
+        expect(refused_prov.error_code).to_equal("provision-requires-review-approval")
+
+        val approved = host_setup_review_approve_v1(unapproved, true)
+        expect(host_setup_step_name_v1(approved.step)).to_equal("provision")
+        val with_expected = host_setup_set_expected_provision_v1(approved, _sample_digest(), "arm64", "0.9.9")
+
+        val bad_digest = host_setup_provision_v1(with_expected, "1.0.0", _other_digest(), "arm64", true, false)
+        expect(bad_digest.provision_state.rollback_performed).to_equal(true)
+        expect(bad_digest.provision_state.active_version).to_equal("0.9.9")
+        expect(bad_digest.provision_state.staged_version).to_equal("")
+        expect(bad_digest.error_code).to_equal("provision-digest-mismatch")
+
+        val bad_arch = host_setup_provision_v1(with_expected, "1.0.0", _sample_digest(), "x86_64", true, false)
+        expect(bad_arch.provision_state.rollback_performed).to_equal(true)
+        expect(bad_arch.provision_state.active_version).to_equal("0.9.9")
+        expect(bad_arch.provision_state.staged_version).to_equal("")
+        expect(bad_arch.error_code).to_equal("provision-arch-mismatch")
+
+        val bad_health = host_setup_provision_v1(with_expected, "1.0.0", _sample_digest(), "arm64", false, false)
+        expect(bad_health.provision_state.rollback_performed).to_equal(true)
+        expect(bad_health.provision_state.active_version).to_equal("0.9.9")
+        expect(bad_health.provision_state.staged_version).to_equal("")
+        expect(bad_health.error_code).to_equal("provision-health-check-failed")
+
+        val cancelled_prov = host_setup_provision_v1(with_expected, "1.0.0", _sample_digest(), "arm64", true, true)
+        expect(host_setup_step_name_v1(cancelled_prov.step)).to_equal("cancelled")
+        expect(cancelled_prov.provision_state.rollback_performed).to_equal(true)
+        expect(cancelled_prov.provision_state.active_version).to_equal("0.9.9")
+        expect(cancelled_prov.provision_state.staged_version).to_equal("")
+        expect(cancelled_prov.error_code).to_equal("provision-cancelled-rolled-back")
+
+        val ok_prov = host_setup_provision_v1(with_expected, "1.0.0", _sample_digest(), "arm64", true, false)
+        expect(host_setup_step_name_v1(ok_prov.step)).to_equal("enroll")
+        expect(ok_prov.provision_state.rollback_performed).to_equal(false)
+        expect(ok_prov.provision_state.active_version).to_equal("1.0.0")
+        expect(ok_prov.provision_state.health_checked).to_equal(true)
+
+    it "separates worker and client identities during enrollment and handles interrupted heartbeat":
+        val at_enroll = _wizard_at_enroll()
+
+        val shared_id = host_setup_enroll_v1(at_enroll, "cred://shared-id", "cred://shared-id", true)
+        expect(host_setup_step_name_v1(shared_id.step)).to_equal("enroll")
+        expect(shared_id.error_code).to_equal("enroll-shared-worker-client-identity-forbidden")
+        expect(shared_id.enroll_state.approval_status).to_equal("pending-approval")
+
+        val interrupted = host_setup_enroll_v1(at_enroll, "cred://worker-b", "profile://client-b", false)
+        expect(host_setup_step_name_v1(interrupted.step)).to_equal("enroll")
+        expect(interrupted.enroll_state.approval_status).to_equal("registered")
+        expect(interrupted.enroll_state.heartbeat_ok).to_equal(false)
+        expect(interrupted.error_code).to_equal("enroll-heartbeat-failed")
+
+        val healthy = host_setup_enroll_v1(interrupted, "cred://worker-b", "profile://client-b", true)
+        expect(host_setup_step_name_v1(healthy.step)).to_equal("client")
+        expect(healthy.enroll_state.approval_status).to_equal("healthy")
+        expect(healthy.enroll_state.heartbeat_ok).to_equal(true)
+        expect(healthy.logs.join("\n")).to_contain("pending-approval -> registered -> healthy")
+
+        val client_bad = host_setup_configure_client_v1(healthy, "ctrl-a", "cred://worker-b")
+        expect(client_bad.error_code).to_equal("client-worker-identity-forbidden")
+
+        val client_ok = host_setup_configure_client_v1(healthy, "ctrl-a", "profile://client-b-user")
+        expect(host_setup_step_name_v1(client_ok.step)).to_equal("test")
+        expect(client_ok.enroll_state.client_profile_ref).to_equal("profile://client-b-user")
+
+    it "verifies container probe, interactive shell, provider login prompt, and completed setup":
+        val enrolled = host_setup_enroll_v1(
+            _wizard_at_enroll(), "cred://worker-b", "profile://client-b", true
+        )
+        val at_test = host_setup_configure_client_v1(enrolled, "ctrl-a", "profile://client-b")
+
+        val probe_fail = host_setup_test_container_v1(
+            at_test,
+            CaretContainerTestOutcomeV1(
+                container_probe_ok: false,
+                interactive_shell_ok: false,
+                provider_ready: false,
+                provider_login_required: false,
+                detail: "podman image missing"
+            )
+        )
+        expect(probe_fail.error_code).to_equal("container-probe-failed")
+
+        val login_needed = host_setup_test_container_v1(
+            at_test,
+            CaretContainerTestOutcomeV1(
+                container_probe_ok: true,
+                interactive_shell_ok: true,
+                provider_ready: false,
+                provider_login_required: true,
+                detail: "provider token absent"
+            )
+        )
+        expect(host_setup_step_name_v1(login_needed.step)).to_equal("test")
+        expect(login_needed.provider_login_offered).to_equal(true)
+        expect(login_needed.error_code).to_equal("provider-login-required")
+
+        val completed = host_setup_test_container_v1(
+            login_needed,
+            CaretContainerTestOutcomeV1(
+                container_probe_ok: true,
+                interactive_shell_ok: true,
+                provider_ready: true,
+                provider_login_required: false,
+                detail: "codex cli ready"
+            )
+        )
+        expect(host_setup_step_name_v1(completed.step)).to_equal("completed")
+        expect(completed.provider_login_offered).to_equal(false)
+        expect(completed.error_code).to_equal("")
+
+    it "distinguishes Detach, RemoveFromList, RevokeWorker, and Uninstall with dirty worktree protection":
+        val enrolled = host_setup_enroll_v1(
+            _wizard_at_enroll(), "cred://worker-b", "profile://client-b", true
+        )
+        val done = host_setup_test_container_v1(
+            enrolled,
+            CaretContainerTestOutcomeV1(
+                container_probe_ok: true,
+                interactive_shell_ok: true,
+                provider_ready: true,
+                provider_login_required: false,
+                detail: "ok"
+            )
+        )
+        val with_dirty = host_setup_set_dirty_worktrees_v1(done, 2)
+
+        val detached = host_setup_lifecycle_v1(with_dirty, CaretHostLifecycleActionV1.Detach).unwrap()
+        expect(detached.viewer_detached).to_equal(true)
+        expect(detached.worker_revoked).to_equal(false)
+        expect(detached.dirty_worktree_count).to_equal(2)
+
+        val removed = host_setup_lifecycle_v1(detached, CaretHostLifecycleActionV1.RemoveFromList).unwrap()
+        expect(removed.removed_from_list).to_equal(true)
+        expect(removed.worker_revoked).to_equal(false)
+
+        val uninstall_unrevoked = host_setup_lifecycle_v1(
+            host_setup_set_dirty_worktrees_v1(done, 0),
+            CaretHostLifecycleActionV1.Uninstall
+        )
+        expect(uninstall_unrevoked.unwrap_err()).to_equal("uninstall-requires-drain-and-clean-worktrees")
+
+        val revoked = host_setup_lifecycle_v1(with_dirty, CaretHostLifecycleActionV1.RevokeWorker).unwrap()
+        expect(revoked.worker_draining).to_equal(true)
+        expect(revoked.worker_revoked).to_equal(true)
+        expect(revoked.dirty_worktree_count).to_equal(2)
+
+        val uninstall_dirty = host_setup_lifecycle_v1(revoked, CaretHostLifecycleActionV1.Uninstall)
+        expect(uninstall_dirty.unwrap_err()).to_equal("uninstall-requires-drain-and-clean-worktrees")
+
+        val cleaned = host_setup_set_dirty_worktrees_v1(revoked, 0)
+        val uninstalled = host_setup_lifecycle_v1(cleaned, CaretHostLifecycleActionV1.Uninstall).unwrap()
+        expect(uninstalled.uninstalled).to_equal(true)
+        expect(uninstalled.removed_from_list).to_equal(true)
+        val sdn = host_setup_encode_redacted_sdn_v1(uninstalled)
+        expect(sdn).to_contain("worker-b")
+        expect(sdn).to_contain("uninstalled: true")

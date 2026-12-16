@@ -1,0 +1,142 @@
+# Boyer-Moore-Horspool & Case-Folded UTF-8 Substring Search
+#
+# Shared Pure-Simple O(n/m) average-case substring search over UTF-8 byte views
+# (`byte_len` / `byte_at`), safe for multi-byte Hangul, CJK, Arabic, and Latin
+# text without splitting UTF-8 codepoint boundaries. Used by Browser Find-in-Page
+# (`Ctrl+F`), editor/IDE search, and document inspection tools.
+
+pub struct TextSearchOffset:
+    value: i64
+
+pub struct TextSearchLimit:
+    value: i64
+
+pub struct TextSearchMatchIndex:
+    value: i64
+
+pub enum TextSearchCasePolicy:
+    Exact
+    AsciiCaseFold
+
+pub enum TextSearchDirection:
+    Next
+    Prev
+
+pub struct TextSearchSpan:
+    byte_start: TextSearchOffset
+    byte_end: TextSearchOffset
+    match_ordinal: TextSearchMatchIndex
+
+pub struct TextSearchResult:
+    query: text
+    total_matches: TextSearchMatchIndex
+    active_index: TextSearchMatchIndex
+    spans: [TextSearchSpan]
+
+fn _fold_byte(b: i64, policy: TextSearchCasePolicy) -> i64:
+    match policy:
+        case TextSearchCasePolicy.Exact:
+            b & 255
+        case TextSearchCasePolicy.AsciiCaseFold:
+            val ub = b & 255
+            if ub >= 65 and ub <= 90:
+                ub + 32
+            else:
+                ub
+
+fn _is_utf8_char_boundary(s: text, pos: i64) -> bool:
+    if pos <= 0:
+        return true
+    val blen = s.byte_len()
+    if pos >= blen:
+        return true
+    (s.byte_at(pos) & 0xC0) != 0x80
+
+pub fn bmh_search_text(
+    haystack: text,
+    needle: text,
+    policy: TextSearchCasePolicy,
+    limit: TextSearchLimit
+) -> TextSearchResult:
+    """Search `haystack` for non-overlapping occurrences of `needle` using a
+    256-entry Boyer-Moore-Horspool bad-byte skip table on UTF-8 byte offsets."""
+    val h_len = haystack.byte_len()
+    val n_len = needle.byte_len()
+    val max_matches = if limit.value > 0: limit.value else: 4096
+    if n_len <= 0 or h_len < n_len:
+        return TextSearchResult(
+            query: needle,
+            total_matches: TextSearchMatchIndex(value: 0),
+            active_index: TextSearchMatchIndex(value: -1),
+            spans: []
+        )
+
+    var needle_bytes: [i64] = []
+    var ni: i64 = 0
+    while ni < n_len:
+        needle_bytes.push(_fold_byte(needle.byte_at(ni) as i64, policy))
+        ni = ni + 1
+
+    var skip: [i64] = []
+    var si: i64 = 0
+    while si < 256:
+        skip.push(n_len)
+        si = si + 1
+    var ki: i64 = 0
+    while ki < n_len - 1:
+        val nb = needle_bytes[ki]
+        skip[nb] = n_len - 1 - ki
+        ki = ki + 1
+
+    var spans: [TextSearchSpan] = []
+    var pos: i64 = 0
+    while pos <= h_len - n_len:
+        var j: i64 = n_len - 1
+        while j >= 0:
+            val hb = _fold_byte(haystack.byte_at(pos + j) as i64, policy)
+            if hb != needle_bytes[j]:
+                break
+            j = j - 1
+        if j < 0 and _is_utf8_char_boundary(haystack, pos) and _is_utf8_char_boundary(haystack, pos + n_len):
+            val ord_idx = spans.len().to_i64()
+            spans.push(TextSearchSpan(
+                byte_start: TextSearchOffset(value: pos),
+                byte_end: TextSearchOffset(value: pos + n_len),
+                match_ordinal: TextSearchMatchIndex(value: ord_idx)
+            ))
+            if spans.len().to_i64() >= max_matches:
+                break
+            pos = pos + n_len
+        else:
+            val last_hb = _fold_byte(haystack.byte_at(pos + n_len - 1) as i64, policy)
+            val adv = skip[last_hb]
+            pos = pos + (if adv > 0: adv else: 1)
+
+    val total = spans.len().to_i64()
+    val first_active = if total > 0: 0 else: -1
+    TextSearchResult(
+        query: needle,
+        total_matches: TextSearchMatchIndex(value: total),
+        active_index: TextSearchMatchIndex(value: first_active),
+        spans: spans
+    )
+
+pub fn bmh_step_active_match(
+    total: TextSearchMatchIndex,
+    current: TextSearchMatchIndex,
+    direction: TextSearchDirection
+) -> TextSearchMatchIndex:
+    """Advance or rewind the active match index with wrap-around."""
+    if total.value <= 0:
+        return TextSearchMatchIndex(value: -1)
+    if current.value < 0 or current.value >= total.value:
+        return TextSearchMatchIndex(value: 0)
+    match direction:
+        case TextSearchDirection.Next:
+            TextSearchMatchIndex(value: (current.value + 1) % total.value)
+        case TextSearchDirection.Prev:
+            TextSearchMatchIndex(value: (current.value - 1 + total.value) % total.value)
+
+export TextSearchOffset, TextSearchLimit, TextSearchMatchIndex
+export TextSearchCasePolicy, TextSearchDirection, TextSearchSpan, TextSearchResult
+export bmh_search_text, bmh_step_active_match

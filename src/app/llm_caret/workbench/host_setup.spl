@@ -1,0 +1,950 @@
+# Pure SSH Host Setup Wizard state machine for Caret Suite (CSO-04).
+#
+# Pure leaf module importing only `std.common.*`. Holds zero secrets: password
+# prompts belong exclusively to the SSH client on a private controlling TTY
+# with capture, keyboard recording, scrollback, and screen sharing suspended.
+
+use std.common.build_manager.contracts.{builder_identifier_valid_v1, builder_digest_valid_v1}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+
+pub enum CaretHostLoginModeV1:
+    InteractivePassword
+    SshAgentOrKey
+    InteractiveMfa
+
+# reason: three orthogonal boolean host role checkboxes from the Add SSH Host dialog
+@allow(primitive_api)
+pub struct CaretHostRolesV1:
+    worker: bool
+    cs_client: bool
+    controller: bool
+
+pub enum CaretHostSetupStepV1:
+    Verify
+    Connect
+    Check
+    Review
+    Provision
+    Enroll
+    Client
+    Test
+    Completed
+    Blocked
+    Cancelled
+
+pub enum CaretHostKeyVerifyOutcomeV1:
+    KnownMatch
+    NewFingerprint(fingerprint: text)
+    ChangedKeyBlocked(expected_fp: text, actual_fp: text)
+
+# reason: four explicit capture-suppression flags plus private TTY availability guard
+@allow(primitive_api)
+pub struct CaretSensitiveCaptureStateV1:
+    capture_suspended: bool
+    keyboard_recording_suspended: bool
+    scrollback_suspended: bool
+    screen_share_suspended: bool
+    private_tty_available: bool
+
+# reason: predicate checking all four capture channels are suspended before inline SSH auth
+@allow(primitive_api)
+pub fn capture_is_fully_suspended_v1(state: CaretSensitiveCaptureStateV1) -> bool:
+    state.capture_suspended and
+        state.keyboard_recording_suspended and
+        state.scrollback_suspended and
+        state.screen_share_suspended
+
+pub enum CaretSshPromptOutcomeV1:
+    Authorized
+    Cancelled
+    WrongPassword
+    MfaChallengeRequired(prompt: text)
+    MfaAuthorized
+    NoPrivateTty
+    TransportError(detail: text)
+
+# reason: prerequisite check booleans and GiB disk space measurement from remote host inspection
+@allow(primitive_api)
+pub struct CaretPrereqReportV1:
+    os_name: text
+    arch: text
+    cpu_model: text
+    disk_free_gib: i64
+    rootless_podman_ok: bool
+    tty_ok: bool
+    gateway_route_ok: bool
+    package_compatible: bool
+    missing_remedies: [text]
+
+# reason: provisioning verification flags tracking rollback, approval, and health-check status
+@allow(primitive_api)
+pub struct CaretProvisionStateV1:
+    expected_digest: text
+    expected_arch: text
+    actual_digest: text
+    actual_arch: text
+    previous_version: text
+    staged_version: text
+    active_version: text
+    rollback_performed: bool
+    approval_granted: bool
+    health_checked: bool
+
+# reason: enrollment state includes heartbeat health flag alongside credential/profile references
+@allow(primitive_api)
+pub struct CaretEnrollStateV1:
+    host_id: text
+    approval_status: text
+    worker_credential_ref: text
+    client_profile_ref: text
+    heartbeat_ok: bool
+
+# reason: container test stage booleans for probe, interactive shell, provider readiness, and login prompt
+@allow(primitive_api)
+pub struct CaretContainerTestOutcomeV1:
+    container_probe_ok: bool
+    interactive_shell_ok: bool
+    provider_ready: bool
+    provider_login_required: bool
+    detail: text
+
+pub enum CaretHostLifecycleActionV1:
+    Detach
+    RemoveFromList
+    RevokeWorker
+    Uninstall
+
+# reason: complete pure SSH host setup wizard state carrying port, retry_count, worktree count, and lifecycle flags
+@allow(primitive_api)
+pub struct CaretHostSetupWizardV1:
+    alias: text
+    host_or_ip: text
+    port: i64
+    ssh_user: text
+    login_mode: CaretHostLoginModeV1
+    roles: CaretHostRolesV1
+    step: CaretHostSetupStepV1
+    verify_outcome: Option<CaretHostKeyVerifyOutcomeV1> = None
+    fingerprint_confirmed: bool = false
+    capture_state: CaretSensitiveCaptureStateV1
+    retry_count: i64 = 0
+    manual_retry_required: bool = false
+    external_terminal_offered: bool = false
+    ssh_argv: [text] = []
+    mfa_pending: bool = false
+    mfa_challenge_prompt: text = ""
+    prereq_report: CaretPrereqReportV1
+    provision_state: CaretProvisionStateV1
+    enroll_state: CaretEnrollStateV1
+    test_outcome: CaretContainerTestOutcomeV1
+    provider_login_offered: bool = false
+    worker_draining: bool = false
+    worker_revoked: bool = false
+    viewer_detached: bool = false
+    removed_from_list: bool = false
+    uninstalled: bool = false
+    dirty_worktree_count: i64 = 0
+    logs: [text] = []
+    error_code: text = ""
+
+fn _append_log(w: CaretHostSetupWizardV1, entry: text) -> [text]:
+    var next_logs = w.logs
+    next_logs.push(entry)
+    next_logs
+
+fn _restore_capture(state: CaretSensitiveCaptureStateV1) -> CaretSensitiveCaptureStateV1:
+    CaretSensitiveCaptureStateV1(
+        capture_suspended: false,
+        keyboard_recording_suspended: false,
+        scrollback_suspended: false,
+        screen_share_suspended: false,
+        private_tty_available: state.private_tty_available
+    )
+
+fn _is_ascii_digit(b: i64) -> bool:
+    b >= 48 and b <= 57
+
+fn _is_ascii_alpha(b: i64) -> bool:
+    (b >= 97 and b <= 122) or (b >= 65 and b <= 90)
+
+fn _is_ascii_hex(b: i64) -> bool:
+    _is_ascii_digit(b) or (b >= 97 and b <= 102) or (b >= 65 and b <= 70)
+
+fn _ipv4_valid_v1(value: text) -> bool:
+    val parts = value.split(".")
+    if parts.len() != 4:
+        return false
+    for part in parts:
+        if part.len() == 0 or part.len() > 3:
+            return false
+        if part.len() > 1 and part.starts_with("0"):
+            return false
+        var acc: i64 = 0
+        var i = 0
+        while i < part.byte_len():
+            val b = part.byte_at(i) as i64
+            if not _is_ascii_digit(b):
+                return false
+            acc = acc * 10 + (b - 48)
+            i = i + 1
+        if acc < 0 or acc > 255:
+            return false
+    true
+
+fn _ipv6_valid_v1(value: text) -> bool:
+    if value.len() < 2 or value.len() > 45:
+        return false
+    if not value.contains(":"):
+        return false
+    var colon_count: i64 = 0
+    var i = 0
+    while i < value.byte_len():
+        val b = value.byte_at(i) as i64
+        if b == 58:
+            colon_count = colon_count + 1
+        elif not _is_ascii_hex(b):
+            return false
+        i = i + 1
+    colon_count >= 2
+
+fn _dns_hostname_valid_v1(value: text) -> bool:
+    if value.len() == 0 or value.len() > 253:
+        return false
+    if value.starts_with(".") or value.ends_with(".") or value.starts_with("-"):
+        return false
+    val labels = value.split(".")
+    for label in labels:
+        if label.len() == 0 or label.len() > 63:
+            return false
+        if label.starts_with("-") or label.ends_with("-"):
+            return false
+        var i = 0
+        while i < label.byte_len():
+            val b = label.byte_at(i) as i64
+            if not (_is_ascii_alpha(b) or _is_ascii_digit(b) or b == 45):
+                return false
+            i = i + 1
+    true
+
+fn _all_digits_or_dots(value: text) -> bool:
+    var i = 0
+    while i < value.byte_len():
+        val b = value.byte_at(i) as i64
+        if not (_is_ascii_digit(b) or b == 46):
+            return false
+        i = i + 1
+    true
+
+fn _host_or_ip_valid_v1(value: text) -> bool:
+    if value.len() == 0 or value.len() > 253 or value.starts_with("-"):
+        return false
+    if value.contains(" ") or value.contains("\t") or value.contains("\n") or
+            value.contains("\r") or value.contains("\0") or value.contains("@") or
+            value.contains("/") or value.contains("\\"):
+        return false
+    if _all_digits_or_dots(value):
+        return _ipv4_valid_v1(value)
+    _ipv6_valid_v1(value) or _dns_hostname_valid_v1(value)
+
+fn _ssh_user_valid_v1(value: text) -> bool:
+    if value.len() == 0 or value.len() > 64 or value.starts_with("-"):
+        return false
+    var i = 0
+    while i < value.byte_len():
+        val b = value.byte_at(i) as i64
+        val ok = _is_ascii_alpha(b) or _is_ascii_digit(b) or b == 45 or b == 95 or b == 46
+        if not ok:
+            return false
+        i = i + 1
+    true
+
+fn _login_mode_name(mode: CaretHostLoginModeV1) -> text:
+    match mode:
+        case CaretHostLoginModeV1.InteractivePassword: "interactive_password"
+        case CaretHostLoginModeV1.SshAgentOrKey: "ssh_agent_or_key"
+        case CaretHostLoginModeV1.InteractiveMfa: "interactive_mfa"
+
+pub fn host_setup_step_name_v1(step: CaretHostSetupStepV1) -> text:
+    match step:
+        case CaretHostSetupStepV1.Verify: "verify"
+        case CaretHostSetupStepV1.Connect: "connect"
+        case CaretHostSetupStepV1.Check: "check"
+        case CaretHostSetupStepV1.Review: "review"
+        case CaretHostSetupStepV1.Provision: "provision"
+        case CaretHostSetupStepV1.Enroll: "enroll"
+        case CaretHostSetupStepV1.Client: "client"
+        case CaretHostSetupStepV1.Test: "test"
+        case CaretHostSetupStepV1.Completed: "completed"
+        case CaretHostSetupStepV1.Blocked: "blocked"
+        case CaretHostSetupStepV1.Cancelled: "cancelled"
+
+fn _step_name(step: CaretHostSetupStepV1) -> text:
+    host_setup_step_name_v1(step)
+
+fn _default_prereq_report() -> CaretPrereqReportV1:
+    CaretPrereqReportV1(
+        os_name: "",
+        arch: "",
+        cpu_model: "",
+        disk_free_gib: 0,
+        rootless_podman_ok: false,
+        tty_ok: false,
+        gateway_route_ok: false,
+        package_compatible: false,
+        missing_remedies: []
+    )
+
+fn _default_provision_state() -> CaretProvisionStateV1:
+    CaretProvisionStateV1(
+        expected_digest: "",
+        expected_arch: "",
+        actual_digest: "",
+        actual_arch: "",
+        previous_version: "",
+        staged_version: "",
+        active_version: "",
+        rollback_performed: false,
+        approval_granted: false,
+        health_checked: false
+    )
+
+fn _default_test_outcome() -> CaretContainerTestOutcomeV1:
+    CaretContainerTestOutcomeV1(
+        container_probe_ok: false,
+        interactive_shell_ok: false,
+        provider_ready: false,
+        provider_login_required: false,
+        detail: ""
+    )
+
+# reason: port is a TCP port integer (1..65535) validated at the SSH host setup wizard boundary
+@allow(primitive_api)
+pub fn host_setup_new_v1(alias: text, host_or_ip: text, port: i64, ssh_user: text,
+        login_mode: CaretHostLoginModeV1, roles: CaretHostRolesV1) -> Result<CaretHostSetupWizardV1, text>:
+    if not builder_identifier_valid_v1(alias):
+        return Err("host-setup-invalid-alias")
+    if not _host_or_ip_valid_v1(host_or_ip):
+        return Err("host-setup-invalid-host")
+    if port < 1 or port > 65535:
+        return Err("host-setup-invalid-port")
+    if not _ssh_user_valid_v1(ssh_user):
+        return Err("host-setup-invalid-ssh-user")
+    if not roles.worker and not roles.cs_client and not roles.controller:
+        return Err("host-setup-no-roles-selected")
+    val capture = CaretSensitiveCaptureStateV1(
+        capture_suspended: false,
+        keyboard_recording_suspended: false,
+        scrollback_suspended: false,
+        screen_share_suspended: false,
+        private_tty_available: false
+    )
+    val enroll = CaretEnrollStateV1(
+        host_id: alias,
+        approval_status: "none",
+        worker_credential_ref: "",
+        client_profile_ref: "",
+        heartbeat_ok: false
+    )
+    Ok(CaretHostSetupWizardV1(
+        alias: alias,
+        host_or_ip: host_or_ip,
+        port: port,
+        ssh_user: ssh_user,
+        login_mode: login_mode,
+        roles: roles,
+        step: CaretHostSetupStepV1.Verify,
+        verify_outcome: None,
+        fingerprint_confirmed: false,
+        capture_state: capture,
+        retry_count: 0,
+        manual_retry_required: false,
+        external_terminal_offered: false,
+        ssh_argv: [],
+        mfa_pending: false,
+        mfa_challenge_prompt: "",
+        prereq_report: _default_prereq_report(),
+        provision_state: _default_provision_state(),
+        enroll_state: enroll,
+        test_outcome: _default_test_outcome(),
+        provider_login_offered: false,
+        worker_draining: false,
+        worker_revoked: false,
+        viewer_detached: false,
+        removed_from_list: false,
+        uninstalled: false,
+        dirty_worktree_count: 0,
+        logs: ["wizard initialized for " + alias + " (" + host_or_ip + ":" + port.to_text() + ")"],
+        error_code: ""
+    ))
+
+# reason: user_confirmed_new_fp represents explicit user confirmation after comparing a new SSH host key fingerprint
+@allow(primitive_api)
+pub fn host_setup_verify_key_v1(w: CaretHostSetupWizardV1, outcome: CaretHostKeyVerifyOutcomeV1,
+        user_confirmed_new_fp: bool) -> CaretHostSetupWizardV1:
+    var next = w
+    if w.step != CaretHostSetupStepV1.Verify:
+        next.error_code = "verify-invalid-step"
+        next.logs = _append_log(next, "host key verification ignored outside Verify step")
+        return next
+    next.verify_outcome = Some(outcome)
+    match outcome:
+        case CaretHostKeyVerifyOutcomeV1.KnownMatch:
+            next.fingerprint_confirmed = true
+            next.step = CaretHostSetupStepV1.Connect
+            next.error_code = ""
+            next.logs = _append_log(next, "host key matched known_hosts")
+        case CaretHostKeyVerifyOutcomeV1.NewFingerprint(fp):
+            if fp.trim() == "":
+                next.fingerprint_confirmed = false
+                next.step = CaretHostSetupStepV1.Verify
+                next.error_code = "host-key-fingerprint-empty"
+                next.logs = _append_log(next, "empty host key fingerprint rejected")
+            elif not user_confirmed_new_fp:
+                next.fingerprint_confirmed = false
+                next.step = CaretHostSetupStepV1.Verify
+                next.error_code = "host-key-confirmation-required"
+                next.logs = _append_log(next, "awaiting independent user confirmation for new host key fingerprint")
+            else:
+                next.fingerprint_confirmed = true
+                next.step = CaretHostSetupStepV1.Connect
+                next.error_code = ""
+                next.logs = _append_log(next, "new host key fingerprint confirmed by user")
+        case CaretHostKeyVerifyOutcomeV1.ChangedKeyBlocked(expected_fp, actual_fp):
+            next.fingerprint_confirmed = false
+            next.step = CaretHostSetupStepV1.Blocked
+            next.error_code = "host-key-changed-blocked"
+            next.logs = _append_log(next, "BLOCKED: host key changed (expected " + expected_fp + ", observed " + actual_fp + ") pending administrator resolution")
+    next
+
+pub fn host_setup_build_ssh_argv_v1(w: CaretHostSetupWizardV1) -> [text]:
+    [
+        "-o", "NumberOfPasswordPrompts=1",
+        "-o", "BatchMode=no",
+        "-o", "StrictHostKeyChecking=yes",
+        "-o", "UpdateHostKeys=no",
+        "-p", w.port.to_text(),
+        "-l", w.ssh_user,
+        "--", w.host_or_ip
+    ]
+
+# reason: has_private_tty indicates whether a private controlling terminal with echo disabled is available
+@allow(primitive_api)
+pub fn host_setup_begin_sensitive_connect_v1(w: CaretHostSetupWizardV1,
+        has_private_tty: bool) -> CaretHostSetupWizardV1:
+    var next = w
+    if w.step != CaretHostSetupStepV1.Connect or not w.fingerprint_confirmed:
+        next.error_code = "connect-requires-verified-host"
+        next.ssh_argv = []
+        next.capture_state = _restore_capture(w.capture_state)
+        next.logs = _append_log(next, "refused SSH connect before host key verification")
+        return next
+    if not has_private_tty:
+        next.capture_state = CaretSensitiveCaptureStateV1(
+            capture_suspended: false,
+            keyboard_recording_suspended: false,
+            scrollback_suspended: false,
+            screen_share_suspended: false,
+            private_tty_available: false
+        )
+        next.external_terminal_offered = true
+        next.ssh_argv = []
+        next.error_code = "private-tty-unavailable"
+        next.logs = _append_log(next, "no private controlling terminal available; offering external terminal setup")
+        return next
+    next.capture_state = CaretSensitiveCaptureStateV1(
+        capture_suspended: true,
+        keyboard_recording_suspended: true,
+        scrollback_suspended: true,
+        screen_share_suspended: true,
+        private_tty_available: true
+    )
+    next.external_terminal_offered = false
+    next.manual_retry_required = false
+    next.ssh_argv = host_setup_build_ssh_argv_v1(w)
+    next.error_code = ""
+    next.logs = _append_log(next, "capture suspended across all channels; starting private SSH prompt")
+    next
+
+pub fn host_setup_finish_connect_v1(w: CaretHostSetupWizardV1,
+        outcome: CaretSshPromptOutcomeV1) -> CaretHostSetupWizardV1:
+    var next = w
+    next.capture_state = _restore_capture(w.capture_state)
+    if w.step != CaretHostSetupStepV1.Connect:
+        next.error_code = "connect-finish-invalid-step"
+        next.logs = _append_log(next, "capture restored; SSH connect outcome ignored outside Connect step")
+        return next
+    match outcome:
+        case CaretSshPromptOutcomeV1.Authorized:
+            next.step = CaretHostSetupStepV1.Check
+            next.mfa_pending = false
+            next.mfa_challenge_prompt = ""
+            next.manual_retry_required = false
+            next.error_code = ""
+            next.logs = _append_log(next, "SSH session authorized; capture restored")
+        case CaretSshPromptOutcomeV1.MfaAuthorized:
+            next.step = CaretHostSetupStepV1.Check
+            next.mfa_pending = false
+            next.mfa_challenge_prompt = ""
+            next.manual_retry_required = false
+            next.error_code = ""
+            next.logs = _append_log(next, "SSH MFA session authorized; capture restored")
+        case CaretSshPromptOutcomeV1.Cancelled:
+            next.step = CaretHostSetupStepV1.Cancelled
+            next.mfa_pending = false
+            next.mfa_challenge_prompt = ""
+            next.manual_retry_required = false
+            next.error_code = "ssh-auth-cancelled"
+            next.logs = _append_log(next, "SSH login cancelled by user; capture restored")
+        case CaretSshPromptOutcomeV1.WrongPassword:
+            next.step = CaretHostSetupStepV1.Connect
+            next.mfa_pending = false
+            next.manual_retry_required = true
+            next.error_code = "ssh-auth-failed"
+            next.logs = _append_log(next, "SSH authentication failed; manual retry required (no automatic retry); capture restored")
+        case CaretSshPromptOutcomeV1.MfaChallengeRequired(prompt):
+            next.step = CaretHostSetupStepV1.Connect
+            next.mfa_pending = true
+            next.mfa_challenge_prompt = prompt
+            next.manual_retry_required = false
+            next.error_code = "ssh-mfa-required"
+            next.logs = _append_log(next, "interactive MFA challenge required; capture restored")
+        case CaretSshPromptOutcomeV1.NoPrivateTty:
+            next.step = CaretHostSetupStepV1.Connect
+            next.external_terminal_offered = true
+            next.error_code = "private-tty-unavailable"
+            next.logs = _append_log(next, "private TTY unavailable; offering external terminal setup; capture restored")
+        case CaretSshPromptOutcomeV1.TransportError(detail):
+            next.step = CaretHostSetupStepV1.Connect
+            next.manual_retry_required = true
+            next.error_code = "ssh-transport-error"
+            next.logs = _append_log(next, "SSH transport error (" + detail + "); capture restored")
+    next
+
+# reason: has_private_tty guards invoking the isolated SSH prompt callback only when private TTY is available
+@allow(primitive_api)
+pub fn host_setup_run_sensitive_prompt_v1(w: CaretHostSetupWizardV1, has_private_tty: bool,
+        prompt_fn: fn([text]) -> CaretSshPromptOutcomeV1) -> CaretHostSetupWizardV1:
+    val begun = host_setup_begin_sensitive_connect_v1(w, has_private_tty)
+    if not capture_is_fully_suspended_v1(begun.capture_state):
+        return begun
+    val cb = prompt_fn
+    val outcome = cb(begun.ssh_argv)
+    host_setup_finish_connect_v1(begun, outcome)
+
+fn _add_remedy_if_missing(remedies: [text], marker: text, remedy: text) -> [text]:
+    var found = false
+    for existing in remedies:
+        if existing.lower().contains(marker):
+            found = true
+    if found:
+        return remedies
+    var next = remedies
+    next.push(remedy)
+    next
+
+pub fn host_setup_check_prereqs_v1(w: CaretHostSetupWizardV1,
+        report: CaretPrereqReportV1) -> CaretHostSetupWizardV1:
+    var next = w
+    if w.step != CaretHostSetupStepV1.Check:
+        next.error_code = "check-invalid-step"
+        next.logs = _append_log(next, "prerequisite check ignored outside Check step")
+        return next
+    var remedies = report.missing_remedies
+    if not report.rootless_podman_ok:
+        remedies = _add_remedy_if_missing(remedies, "podman",
+            "Install and enable rootless Podman for user " + w.ssh_user + " (no silent elevation)")
+    if not report.tty_ok:
+        remedies = _add_remedy_if_missing(remedies, "tty",
+            "Enable interactive PTY/TTY allocation for the remote SSH session")
+    if not report.gateway_route_ok:
+        remedies = _add_remedy_if_missing(remedies, "gateway",
+            "Configure network route or firewall rule from remote host to controller A gateway")
+    if not report.package_compatible:
+        remedies = _add_remedy_if_missing(remedies, "package",
+            "Select a Caret release package compatible with " + report.os_name + " " + report.arch)
+    next.prereq_report = CaretPrereqReportV1(
+        os_name: report.os_name,
+        arch: report.arch,
+        cpu_model: report.cpu_model,
+        disk_free_gib: report.disk_free_gib,
+        rootless_podman_ok: report.rootless_podman_ok,
+        tty_ok: report.tty_ok,
+        gateway_route_ok: report.gateway_route_ok,
+        package_compatible: report.package_compatible,
+        missing_remedies: remedies
+    )
+    if not report.rootless_podman_ok or not report.tty_ok or
+            not report.gateway_route_ok or not report.package_compatible:
+        next.step = CaretHostSetupStepV1.Check
+        next.error_code = "prereq-check-failed"
+        next.logs = _append_log(next, "prerequisites missing (" + remedies.len().to_text() + " remedy item(s)); no silent elevation attempted")
+        return next
+    next.step = CaretHostSetupStepV1.Review
+    next.error_code = ""
+    next.logs = _append_log(next, "prerequisites passed for " + report.os_name + " " + report.arch)
+    next
+
+# reason: approve_persistent_changes represents explicit user consent before persistent remote installation
+@allow(primitive_api)
+pub fn host_setup_review_approve_v1(w: CaretHostSetupWizardV1,
+        approve_persistent_changes: bool) -> CaretHostSetupWizardV1:
+    var next = w
+    if w.step != CaretHostSetupStepV1.Review:
+        next.error_code = "review-invalid-step"
+        next.logs = _append_log(next, "installation review ignored outside Review step")
+        return next
+    var prov = next.provision_state
+    if not approve_persistent_changes:
+        prov.approval_granted = false
+        next.provision_state = prov
+        next.step = CaretHostSetupStepV1.Review
+        next.error_code = "review-approval-required"
+        next.logs = _append_log(next, "persistent installation changes require explicit user approval")
+        return next
+    prov.approval_granted = true
+    next.provision_state = prov
+    next.step = CaretHostSetupStepV1.Provision
+    next.error_code = ""
+    next.logs = _append_log(next, "persistent installation changes approved; advancing to Provision")
+    next
+
+pub fn host_setup_set_expected_provision_v1(w: CaretHostSetupWizardV1,
+        expected_digest: text, expected_arch: text, previous_version: text) -> CaretHostSetupWizardV1:
+    var next = w
+    var prov = next.provision_state
+    prov.expected_digest = expected_digest
+    prov.expected_arch = expected_arch
+    prov.previous_version = previous_version
+    if prov.active_version == "":
+        prov.active_version = previous_version
+    next.provision_state = prov
+    next
+
+# reason: health_ok and cancel_requested are explicit provisioning outcome and cancellation signals
+@allow(primitive_api)
+pub fn host_setup_provision_v1(w: CaretHostSetupWizardV1, pkg_version: text,
+        pkg_digest: text, pkg_arch: text, health_ok: bool,
+        cancel_requested: bool) -> CaretHostSetupWizardV1:
+    var next = w
+    if w.step != CaretHostSetupStepV1.Provision or not w.provision_state.approval_granted:
+        next.error_code = "provision-requires-review-approval"
+        next.logs = _append_log(next, "provision refused without Review approval")
+        return next
+    var prov = next.provision_state
+    prov.actual_digest = pkg_digest
+    prov.actual_arch = pkg_arch
+    if cancel_requested:
+        prov.rollback_performed = true
+        prov.staged_version = ""
+        prov.active_version = prov.previous_version
+        prov.health_checked = false
+        next.provision_state = prov
+        next.step = CaretHostSetupStepV1.Cancelled
+        next.error_code = "provision-cancelled-rolled-back"
+        next.logs = _append_log(next, "provision cancelled; rolled back to previous version " + prov.previous_version)
+        return next
+    if pkg_version.trim() == "" or not builder_digest_valid_v1(prov.expected_digest) or
+            not builder_digest_valid_v1(pkg_digest) or pkg_digest != prov.expected_digest:
+        prov.rollback_performed = true
+        prov.staged_version = ""
+        prov.active_version = prov.previous_version
+        prov.health_checked = false
+        next.provision_state = prov
+        next.step = CaretHostSetupStepV1.Provision
+        next.error_code = "provision-digest-mismatch"
+        next.logs = _append_log(next, "provision digest mismatch; rolled back to previous version " + prov.previous_version)
+        return next
+    if prov.expected_arch.trim() == "" or pkg_arch != prov.expected_arch:
+        prov.rollback_performed = true
+        prov.staged_version = ""
+        prov.active_version = prov.previous_version
+        prov.health_checked = false
+        next.provision_state = prov
+        next.step = CaretHostSetupStepV1.Provision
+        next.error_code = "provision-arch-mismatch"
+        next.logs = _append_log(next, "provision architecture mismatch; rolled back to previous version " + prov.previous_version)
+        return next
+    if not health_ok:
+        prov.rollback_performed = true
+        prov.staged_version = ""
+        prov.active_version = prov.previous_version
+        prov.health_checked = false
+        next.provision_state = prov
+        next.step = CaretHostSetupStepV1.Provision
+        next.error_code = "provision-health-check-failed"
+        next.logs = _append_log(next, "provision health check failed; rolled back to previous version " + prov.previous_version)
+        return next
+    prov.staged_version = pkg_version
+    prov.active_version = pkg_version
+    prov.rollback_performed = false
+    prov.health_checked = true
+    next.provision_state = prov
+    next.step = CaretHostSetupStepV1.Enroll
+    next.error_code = ""
+    next.logs = _append_log(next, "provisioned package " + pkg_version + " (" + pkg_arch + ") and passed health check")
+    next
+
+# reason: heartbeat_ok reports whether the enrolled host service responded to its initial health heartbeat
+@allow(primitive_api)
+pub fn host_setup_enroll_v1(w: CaretHostSetupWizardV1, worker_cred_ref: text,
+        client_prof_ref: text, heartbeat_ok: bool) -> CaretHostSetupWizardV1:
+    var next = w
+    if w.step != CaretHostSetupStepV1.Enroll or not w.provision_state.health_checked:
+        next.error_code = "enroll-requires-provision"
+        next.logs = _append_log(next, "enrollment refused before verified Provision step")
+        return next
+    var enroll = next.enroll_state
+    enroll.host_id = w.alias
+    enroll.approval_status = "pending-approval"
+    if worker_cred_ref.trim() == "" or client_prof_ref.trim() == "":
+        enroll.heartbeat_ok = false
+        next.enroll_state = enroll
+        next.step = CaretHostSetupStepV1.Enroll
+        next.error_code = "enroll-credentials-missing"
+        next.logs = _append_log(next, "enrollment paused at pending-approval: missing credential or profile reference")
+        return next
+    if worker_cred_ref == client_prof_ref:
+        enroll.heartbeat_ok = false
+        next.enroll_state = enroll
+        next.step = CaretHostSetupStepV1.Enroll
+        next.error_code = "enroll-shared-worker-client-identity-forbidden"
+        next.logs = _append_log(next, "enrollment rejected: worker identity must never be shared with CS client profile")
+        return next
+    enroll.worker_credential_ref = worker_cred_ref
+    enroll.client_profile_ref = client_prof_ref
+    enroll.approval_status = "registered"
+    if not heartbeat_ok:
+        enroll.heartbeat_ok = false
+        next.enroll_state = enroll
+        next.step = CaretHostSetupStepV1.Enroll
+        next.error_code = "enroll-heartbeat-failed"
+        next.logs = _append_log(next, "enrollment registered but interrupted before heartbeat healthy")
+        return next
+    enroll.approval_status = "healthy"
+    enroll.heartbeat_ok = true
+    next.enroll_state = enroll
+    next.step = if w.roles.cs_client: CaretHostSetupStepV1.Client else: CaretHostSetupStepV1.Test
+    next.error_code = ""
+    next.logs = _append_log(next, "enrollment transitioned pending-approval -> registered -> healthy")
+    next
+
+pub fn host_setup_configure_client_v1(w: CaretHostSetupWizardV1, controller_ref: text,
+        client_profile_ref: text) -> CaretHostSetupWizardV1:
+    var next = w
+    if w.step != CaretHostSetupStepV1.Client:
+        next.error_code = "client-invalid-step"
+        next.logs = _append_log(next, "client configuration ignored outside Client step")
+        return next
+    if controller_ref.trim() == "" or client_profile_ref.trim() == "":
+        next.error_code = "client-profile-missing"
+        next.logs = _append_log(next, "controller reference and client profile reference are required")
+        return next
+    if client_profile_ref == w.enroll_state.worker_credential_ref:
+        next.error_code = "client-worker-identity-forbidden"
+        next.logs = _append_log(next, "refused to lend worker identity to CS client profile")
+        return next
+    var enroll = next.enroll_state
+    enroll.client_profile_ref = client_profile_ref
+    next.enroll_state = enroll
+    next.step = CaretHostSetupStepV1.Test
+    next.error_code = ""
+    next.logs = _append_log(next, "client profile bound to controller reference " + controller_ref)
+    next
+
+pub fn host_setup_test_container_v1(w: CaretHostSetupWizardV1,
+        outcome: CaretContainerTestOutcomeV1) -> CaretHostSetupWizardV1:
+    var next = w
+    val valid_step = w.step == CaretHostSetupStepV1.Client or w.step == CaretHostSetupStepV1.Test
+    if not valid_step or w.enroll_state.approval_status != "healthy":
+        next.error_code = "test-requires-healthy-enrollment"
+        next.logs = _append_log(next, "container test refused before healthy enrollment")
+        return next
+    next.test_outcome = outcome
+    if not outcome.container_probe_ok:
+        next.step = CaretHostSetupStepV1.Test
+        next.provider_login_offered = false
+        next.error_code = "container-probe-failed"
+        next.logs = _append_log(next, "container probe failed: " + outcome.detail)
+        return next
+    if not outcome.interactive_shell_ok:
+        next.step = CaretHostSetupStepV1.Test
+        next.provider_login_offered = false
+        next.error_code = "container-interactive-shell-failed"
+        next.logs = _append_log(next, "interactive shell check failed: " + outcome.detail)
+        return next
+    if outcome.provider_login_required:
+        next.step = CaretHostSetupStepV1.Test
+        next.provider_login_offered = true
+        next.error_code = "provider-login-required"
+        next.logs = _append_log(next, "provider login required; offering private direct provider login flow")
+        return next
+    if not outcome.provider_ready:
+        next.step = CaretHostSetupStepV1.Test
+        next.provider_login_offered = false
+        next.error_code = "provider-not-ready"
+        next.logs = _append_log(next, "provider readiness check failed: " + outcome.detail)
+        return next
+    next.step = CaretHostSetupStepV1.Completed
+    next.provider_login_offered = false
+    next.error_code = ""
+    next.logs = _append_log(next, "container probe, interactive shell, and provider readiness verified; setup completed")
+    next
+
+# reason: count tracks the number of dirty uncommitted worktrees remaining on the worker host
+@allow(primitive_api)
+pub fn host_setup_set_dirty_worktrees_v1(w: CaretHostSetupWizardV1,
+        count: i64) -> CaretHostSetupWizardV1:
+    var next = w
+    next.dirty_worktree_count = if count < 0: 0 else: count
+    next
+
+pub fn host_setup_lifecycle_v1(w: CaretHostSetupWizardV1,
+        action: CaretHostLifecycleActionV1) -> Result<CaretHostSetupWizardV1, text>:
+    var next = w
+    match action:
+        case CaretHostLifecycleActionV1.Detach:
+            next.viewer_detached = true
+            next.error_code = ""
+            next.logs = _append_log(next, "viewer detached; remote worker and dirty worktrees preserved")
+            Ok(next)
+        case CaretHostLifecycleActionV1.RemoveFromList:
+            next.removed_from_list = true
+            next.error_code = ""
+            next.logs = _append_log(next, "host removed from local list without revoking remote worker")
+            Ok(next)
+        case CaretHostLifecycleActionV1.RevokeWorker:
+            next.worker_draining = true
+            next.worker_revoked = true
+            next.error_code = ""
+            next.logs = _append_log(next, "worker drained and revoked; " + w.dirty_worktree_count.to_text() + " dirty worktree(s) preserved")
+            Ok(next)
+        case CaretHostLifecycleActionV1.Uninstall:
+            if w.dirty_worktree_count > 0 or not w.worker_revoked:
+                return Err("uninstall-requires-drain-and-clean-worktrees")
+            next.uninstalled = true
+            next.removed_from_list = true
+            next.error_code = ""
+            next.logs = _append_log(next, "host uninstalled cleanly after worker revocation and worktree cleanup")
+            Ok(next)
+
+pub fn host_setup_encode_redacted_sdn_v1(w: CaretHostSetupWizardV1) -> text:
+    var argv_vals: [SdnValue] = []
+    for arg in w.ssh_argv:
+        argv_vals.push(SdnValue.String(arg))
+    var remedy_vals: [SdnValue] = []
+    for r in w.prereq_report.missing_remedies:
+        remedy_vals.push(SdnValue.String(r))
+    var log_vals: [SdnValue] = []
+    for entry in w.logs:
+        log_vals.push(SdnValue.String(entry))
+    val roles_dict = SdnValue.Dict({
+        "controller": SdnValue.Bool(w.roles.controller),
+        "cs_client": SdnValue.Bool(w.roles.cs_client),
+        "worker": SdnValue.Bool(w.roles.worker)
+    })
+    val capture_dict = SdnValue.Dict({
+        "capture_suspended": SdnValue.Bool(w.capture_state.capture_suspended),
+        "keyboard_recording_suspended": SdnValue.Bool(w.capture_state.keyboard_recording_suspended),
+        "private_tty_available": SdnValue.Bool(w.capture_state.private_tty_available),
+        "screen_share_suspended": SdnValue.Bool(w.capture_state.screen_share_suspended),
+        "scrollback_suspended": SdnValue.Bool(w.capture_state.scrollback_suspended)
+    })
+    val prereq_dict = SdnValue.Dict({
+        "arch": SdnValue.String(w.prereq_report.arch),
+        "cpu_model": SdnValue.String(w.prereq_report.cpu_model),
+        "disk_free_gib": SdnValue.Int(w.prereq_report.disk_free_gib),
+        "gateway_route_ok": SdnValue.Bool(w.prereq_report.gateway_route_ok),
+        "missing_remedies": SdnValue.Array(remedy_vals),
+        "os_name": SdnValue.String(w.prereq_report.os_name),
+        "package_compatible": SdnValue.Bool(w.prereq_report.package_compatible),
+        "rootless_podman_ok": SdnValue.Bool(w.prereq_report.rootless_podman_ok),
+        "tty_ok": SdnValue.Bool(w.prereq_report.tty_ok)
+    })
+    val prov_dict = SdnValue.Dict({
+        "active_version": SdnValue.String(w.provision_state.active_version),
+        "actual_arch": SdnValue.String(w.provision_state.actual_arch),
+        "actual_digest": SdnValue.String(w.provision_state.actual_digest),
+        "approval_granted": SdnValue.Bool(w.provision_state.approval_granted),
+        "expected_arch": SdnValue.String(w.provision_state.expected_arch),
+        "expected_digest": SdnValue.String(w.provision_state.expected_digest),
+        "health_checked": SdnValue.Bool(w.provision_state.health_checked),
+        "previous_version": SdnValue.String(w.provision_state.previous_version),
+        "rollback_performed": SdnValue.Bool(w.provision_state.rollback_performed),
+        "staged_version": SdnValue.String(w.provision_state.staged_version)
+    })
+    val enroll_dict = SdnValue.Dict({
+        "approval_status": SdnValue.String(w.enroll_state.approval_status),
+        "client_profile_ref": SdnValue.String(w.enroll_state.client_profile_ref),
+        "heartbeat_ok": SdnValue.Bool(w.enroll_state.heartbeat_ok),
+        "host_id": SdnValue.String(w.enroll_state.host_id),
+        "worker_credential_ref": SdnValue.String(w.enroll_state.worker_credential_ref)
+    })
+    val test_dict = SdnValue.Dict({
+        "container_probe_ok": SdnValue.Bool(w.test_outcome.container_probe_ok),
+        "detail": SdnValue.String(w.test_outcome.detail),
+        "interactive_shell_ok": SdnValue.Bool(w.test_outcome.interactive_shell_ok),
+        "provider_login_required": SdnValue.Bool(w.test_outcome.provider_login_required),
+        "provider_ready": SdnValue.Bool(w.test_outcome.provider_ready)
+    })
+    val root = SdnValue.Dict({
+        "alias": SdnValue.String(w.alias),
+        "capture_state": capture_dict,
+        "dirty_worktree_count": SdnValue.Int(w.dirty_worktree_count),
+        "enroll_state": enroll_dict,
+        "error_code": SdnValue.String(w.error_code),
+        "external_terminal_offered": SdnValue.Bool(w.external_terminal_offered),
+        "fingerprint_confirmed": SdnValue.Bool(w.fingerprint_confirmed),
+        "host_or_ip": SdnValue.String(w.host_or_ip),
+        "login_mode": SdnValue.String(_login_mode_name(w.login_mode)),
+        "logs": SdnValue.Array(log_vals),
+        "manual_retry_required": SdnValue.Bool(w.manual_retry_required),
+        "mfa_challenge_prompt": SdnValue.String(w.mfa_challenge_prompt),
+        "mfa_pending": SdnValue.Bool(w.mfa_pending),
+        "port": SdnValue.Int(w.port),
+        "prereq_report": prereq_dict,
+        "provider_login_offered": SdnValue.Bool(w.provider_login_offered),
+        "provision_state": prov_dict,
+        "removed_from_list": SdnValue.Bool(w.removed_from_list),
+        "retry_count": SdnValue.Int(w.retry_count),
+        "roles": roles_dict,
+        "ssh_argv": SdnValue.Array(argv_vals),
+        "ssh_user": SdnValue.String(w.ssh_user),
+        "step": SdnValue.String(_step_name(w.step)),
+        "test_outcome": test_dict,
+        "uninstalled": SdnValue.Bool(w.uninstalled),
+        "viewer_detached": SdnValue.Bool(w.viewer_detached),
+        "worker_draining": SdnValue.Bool(w.worker_draining),
+        "worker_revoked": SdnValue.Bool(w.worker_revoked)
+    })
+    sdn_encode_canonical(root)
+
+pub fn host_setup_summary_v1(w: CaretHostSetupWizardV1) -> text:
+    "host=" + w.alias +
+        " endpoint=" + w.ssh_user + "@" + w.host_or_ip + ":" + w.port.to_text() +
+        " step=" + _step_name(w.step) +
+        " approval=" + w.enroll_state.approval_status +
+        " revoked=" + w.worker_revoked.to_text() +
+        " dirty_worktrees=" + w.dirty_worktree_count.to_text() +
+        " error=" + w.error_code
+
+# reason: redaction assertion predicate returning true iff canary_secret is non-empty and absent from text_blob
+@allow(primitive_api)
+pub fn host_setup_assert_no_secret_v1(text_blob: text, canary_secret: text) -> bool:
+    if canary_secret == "":
+        return false
+    not text_blob.contains(canary_secret)
+
+export CaretHostLoginModeV1, CaretHostRolesV1, CaretHostSetupStepV1
+export CaretHostKeyVerifyOutcomeV1, CaretSensitiveCaptureStateV1, CaretSshPromptOutcomeV1
+export CaretPrereqReportV1, CaretProvisionStateV1, CaretEnrollStateV1
+export CaretContainerTestOutcomeV1, CaretHostLifecycleActionV1, CaretHostSetupWizardV1
+export capture_is_fully_suspended_v1, host_setup_step_name_v1, host_setup_new_v1, host_setup_verify_key_v1
+export host_setup_build_ssh_argv_v1, host_setup_begin_sensitive_connect_v1
+export host_setup_finish_connect_v1, host_setup_run_sensitive_prompt_v1
+export host_setup_check_prereqs_v1, host_setup_review_approve_v1
+export host_setup_set_expected_provision_v1, host_setup_provision_v1
+export host_setup_enroll_v1, host_setup_configure_client_v1
+export host_setup_test_container_v1, host_setup_set_dirty_worktrees_v1
+export host_setup_lifecycle_v1, host_setup_encode_redacted_sdn_v1
+export host_setup_summary_v1, host_setup_assert_no_secret_v1

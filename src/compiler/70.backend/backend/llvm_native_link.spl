@@ -9,7 +9,8 @@ use compiler.backend.simpleos_native_symbols.{is_simpleos_x86_64_target, is_simp
 use compiler.backend.simpleos_native_trivial_body.{simpleos_body_is_trivial_constant, simpleos_trivial_body_rt_symbols}
 use compiler.backend.simpleos_native_guards.{simpleos_check_no_forbidden_allocators, simpleos_check_no_fabricated_rt_stubs, simpleos_elf_weak_empty_names_v1}
 use compiler.backend.simpleos_native_linkers.{link_simpleos_x86_64_external}
-use compiler.backend.llvm_capability.{find_nm_portable}
+use compiler.backend.llvm_capability.{find_nm_portable, find_archive_portable}
+use compiler.backend.linker.archive_parser.{ar_check_magic, ar_check_thin_magic}
 use compiler.backend.linker.coff.coff_object.{coff_scan_symbols_only, COFF_STORAGE_CLASS_WEAK_EXTERNAL}
 use compiler.backend.runtime_compiler.{find_c_compiler, _is_msvc_cc}
 use std.nogc_async_mut.io.env_ops.{host_os}
@@ -37,9 +38,9 @@ use std.nogc_sync_mut.io_runtime.{process_run, file_exists, file_read_bytes_resu
 #   legitimately absent at compile time and those links run their own
 #   fabricated-stub ratchet (simpleos_check_no_fabricated_rt_stubs).
 # - MSVC toolchains are skipped rather than misparsed.
-# - If nm cannot be run, fails, or prints nothing for an object, that object
-#   is skipped: fail OPEN, same policy as the seed guard -- never block
-#   targets the fence cannot inspect.
+# - Linux requires a successful fallback scan for existing inputs that the
+#   object readers cannot classify. Empty output on success is legitimate.
+#   Other hosts retain the seed policy for incompatible nm variants.
 # - There is NO env hatch and NO allowlist on this path, by design.
 #
 # Platform blindness, measured 2026-09-18 on macOS: Mach-O `nm -S` reports
@@ -59,6 +60,12 @@ use std.nogc_sync_mut.io_runtime.{process_run, file_exists, file_read_bytes_resu
 fn hosted_nm_weak_definition_type(ty: text) -> bool:
     ty == "W" or ty == "w" or ty == "V" or ty == "v"
 
+fn hosted_nm_address(field: text) -> bool:
+    for ch in field.chars():
+        if not "0123456789abcdefABCDEF".contains(ch.to_text()):
+            return false
+    true
+
 pub fn hosted_nm_fabricated_extern_names(nm_output: text, sizes_meaningful: bool) -> [text]:
     """Classify one `nm --defined-only -S` output: names of weak, empty
     (zero-size or size-column-absent) defined symbols -- the fabrication
@@ -70,38 +77,71 @@ pub fn hosted_nm_fabricated_extern_names(nm_output: text, sizes_meaningful: bool
         val line = raw.trim()
         if line == "":
             continue
-        var parts: [text] = []
-        for piece in line.split(" "):
-            if piece != "":
-                parts.push(piece)
-        val n = parts.len()
-        if n < 2:
-            continue
-        # nm shape: "ADDR [SIZE] TYPE NAME"; a NAME never contains spaces.
-        var ty = ""
+        # Read [address [size]] class from the left. A symbol name may
+        # itself contain whitespace and tokens that look like nm columns.
+        var address = ""
+        var fields = 0
+        var offset = 0
         var name = ""
-        if n >= 3:
-            ty = parts[n - 2]
-            name = parts[n - 1]
-        else:
-            ty = parts[0]
-            name = parts[1]
-        if ty.len() != 1:
-            continue
-        if not hosted_nm_weak_definition_type(ty):
-            continue
-        # Empty means: no SIZE column at all (the seed's `!has_size`), or a
-        # present size column whose hex is all zero on a platform whose nm
-        # reports real sizes.
-        var empty = n < 4
-        if n >= 4 and sizes_meaningful:
-            empty = parts[n - 3].replace("0", "") == ""
-        if not empty:
+        for piece in line.replace("\t", " ").split(" "):
+            offset = offset + piece.byte_len() + 1
+            if piece == "":
+                continue
+            if hosted_nm_weak_definition_type(piece):
+                if offset < line.byte_len() and hosted_nm_address(address):
+                    name = line.slice(offset, line.byte_len()).trim()
+                break
+            if fields >= 2:
+                break
+            if fields == 1 and (not sizes_meaningful or piece.replace("0", "") != ""):
+                break
+            if fields == 0:
+                address = piece
+            fields = fields + 1
+        if name == "":
             continue
         if not seen.has(name):
             seen[name] = true
             fabricated.push(name)
     fabricated
+
+# GNU nm can diagnose a malformed archive member and still exit zero.
+# LLVM nm can silently omit it. Both emit a heading even for a valid
+# object with no symbols. Compare in order so duplicate names count.
+fn hosted_check_archive_members_v1(path: text, nm_output: text) -> Result<bool, text>:
+    val configured = find_archive_portable()
+    val tool = if configured == "": "ar" else: configured
+    val (listing, diagnostic, status) = process_run(tool, ["t", path])
+    if status != 0:
+        return Err("native link refused: cannot list archive {path} (exit {status}): {diagnostic.trim()}")
+    var headings: [text] = []
+    var at_header = true
+    for raw in nm_output.split("\n"):
+        val line = raw.trim()
+        # A defined symbol itself can have a trailing colon. GNU and LLVM
+        # separate member headings from symbol rows with an empty line.
+        if at_header and line.ends_with(":"):
+            headings.push(line)
+        at_header = line == ""
+    val separator = path.rfind("/")
+    val parent = if separator < 0: "" else: path[0:separator + 1]
+    var position = 0
+    for entry in listing.split("\n"):
+        val member = entry.trim()
+        if member == "":
+            continue
+        if position >= headings.len():
+            return Err("native link refused: incomplete archive scan for {path}, missing {member}")
+        val heading = headings[position]
+        # llvm-nm prints thin paths relative to the archive directory.
+        # Preserve subdirectories so a/x.o cannot stand in for b/x.o.
+        val expected = member + ":"
+        if heading != expected and parent + heading != expected:
+            return Err("native link refused: incomplete archive scan for {path}, expected {member}, got {heading}")
+        position = position + 1
+    if position != headings.len():
+        return Err("native link refused: incomplete archive scan for {path}, unexpected member headings")
+    Ok(true)
 
 pub fn hosted_check_no_fabricated_extern_definitions(user_objects: [text], entry_label: text) -> Result<bool, text>:
     """Hosted-branch port of the seed's check_no_fabricated_extern_definitions.
@@ -121,7 +161,8 @@ pub fn hosted_check_no_fabricated_extern_definitions(user_objects: [text], entry
     val cc = find_c_compiler()
     if cc != "" and _is_msvc_cc(cc):
         return Ok(true)
-    val sizes_meaningful = not (host_os() == "macos")
+    val platform = host_os()
+    val sizes_meaningful = platform != "macos"
     var nm = ""
     var nm_probed = false
     var fabricated: [text] = []
@@ -134,8 +175,11 @@ pub fn hosted_check_no_fabricated_extern_definitions(user_objects: [text], entry
                     fabricated.push("{weak_name} (weak empty definition in {obj})")
             case None:
                 var coff_clean = false
+                var archive_input = false
                 match file_read_bytes_result(obj):
                     case Ok(obj_bytes):
+                        # Regular and thin archives can have arbitrary file names.
+                        archive_input = ar_check_magic(obj_bytes) or ar_check_thin_magic(obj_bytes)
                         match coff_scan_symbols_only(obj_bytes):
                             case Ok(coff_syms):
                                 var has_weak = false
@@ -147,17 +191,31 @@ pub fn hosted_check_no_fabricated_extern_definitions(user_objects: [text], entry
                                     coff_clean = true
                             case Err(_):
                                 ()
-                    case Err(_):
-                        ()
-                if coff_clean:
+                    case Err(read_error):
+                        if platform == "linux":
+                            return Err("native link refused: cannot inspect input {obj}: {read_error}")
+                if coff_clean and not archive_input:
                     continue
                 if not nm_probed:
                     nm = find_nm_portable()
                     nm_probed = true
                 if nm == "":
+                    if platform == "linux":
+                        return Err("native link refused: nm unavailable for uninspected input {obj}")
                     continue
-                val (nm_out, nm_err, nm_code) = process_run(nm, ["--defined-only", "-S", obj])
-                if nm_code != 0 or nm_out.trim() == "":
+                # Keep relative names that start with '-' or '@' from
+                # becoming nm options or a GNU response file.
+                val nm_input = if obj.starts_with("-") or obj.starts_with("@"): "./" + obj else: obj
+                val (nm_out, nm_err, nm_code) = process_run(nm, ["--defined-only", "-S", nm_input])
+                if nm_code != 0:
+                    if platform == "linux":
+                        return Err("native link refused: nm failed for {obj} (exit {nm_code}): {nm_err.trim()}")
+                    continue
+                if platform == "linux" and archive_input:
+                    match hosted_check_archive_members_v1(nm_input, nm_out):
+                        case Err(reason): return Err(reason)
+                        case Ok(_): ()
+                if nm_out.trim() == "":
                     continue
                 for name in hosted_nm_fabricated_extern_names(nm_out, sizes_meaningful):
                     fabricated.push("{name} (weak empty definition in {obj})")

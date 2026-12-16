@@ -6,8 +6,8 @@ process exit code and stdout/stderr out -- covering compilation of core
 language constructs, symbol/generic/trait/UFCS resolution, type-inference
 observable effects, parse/compile/runtime error propagation, the module
 system, and process-level failure modes (stack overflow). Each scenario
-invokes the deployed seed binary (`src/compiler_rust/target/bootstrap/simple
-run <file>`) as a real subprocess against a small generated fixture program,
+invokes the self-hosted compiler selected by the environment,
+the running compiler or PATH. It runs `simple run <file>` as a real subprocess against a small generated fixture program,
 which is the only way to observe true end-to-end pipeline behavior from a
 spec without embedding the compiler's internals.
 ## Operator workflow
@@ -33,7 +33,7 @@ measured gap, per this repo's testing rules -- never weakened to pass.
 ## Verification guidance and troubleshooting
 A failure names the fixture program and the expected exit code/output
 substring. Re-run the failing fixture directly with
-`src/compiler_rust/target/bootstrap/simple run <fixture path>` (the helper
+`simple run <fixture path>` (the helper
 leaves fixtures under `build/tmp/compiler_interpreter_integration/` for
 inspection) to see the full compiler/interpreter diagnostic.
 """
@@ -44,36 +44,40 @@ inspection) to see the full compiler/interpreter diagnostic.
 # @manual_section: compiler-interpreter-integration
 
 use std.spec.{describe, it, expect}
-use std.io_runtime.{write_file, mkdir_p, process_run_timeout}
-use std.nogc_sync_mut.env.platform.{is_windows}
+use std.io_runtime.{write_file, mkdir_p, process_run_timeout, env_get_or}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
 
 const FIXTURE_DIR: text = "build/tmp/compiler_interpreter_integration"
 
-extern fn rt_file_exists(path: text) -> bool
+fn _compiler_fallback(executable: text) -> text:
+    val path = executable.replace("\\", "/")
+    if path.ends_with("/simple") or path.ends_with("/simple.exe"):
+        return executable
+    "simple"
 
-fn _seed_binary() -> text:
-    """Resolve the deployed seed binary: canonical bootstrap path first, then
-    the platform-appropriate repo-root binary."""
-    if is_windows():
-        if rt_file_exists("src/compiler_rust/target/bootstrap/simple.exe"):
-            return "src/compiler_rust/target/bootstrap/simple.exe"
-        if rt_file_exists("bin/simple.exe"):
-            return "bin/simple.exe"
-    if rt_file_exists("src/compiler_rust/target/bootstrap/simple"):
-        return "src/compiler_rust/target/bootstrap/simple"
-    if rt_file_exists("bin/simple"):
-        return "bin/simple"
-    return "src/compiler_rust/target/bootstrap/simple"
+fn _compiler_binary() -> text:
+    for key in ["SIMPLE_BINARY", "SIMPLE_RUNTIME", "PLAN_ACCEPTANCE_RUNNER", "SIMPLE_BIN", "SIMPLE_TEST_BINARY"]:
+        val configured = env_get_or(key, "")
+        if configured != "":
+            return configured
+    _compiler_fallback(self_exe_path() ?? "")
+
+describe "compiler selection":
+    it "never runs the native spec or standalone test runner as its compiler":
+        expect(_compiler_fallback("/tmp/compiler_spec")).to_equal("simple")
+        expect(_compiler_fallback("/tmp/test-simple.exe")).to_equal("simple")
+        expect(_compiler_fallback("/opt/bin/simple")).to_equal("/opt/bin/simple")
+        expect(_compiler_fallback("C:\\bin\\simple.exe")).to_equal("C:\\bin\\simple.exe")
 
 fn _run_fixture(name: text, source: text) -> (text, text, i32):
     """Write `source` to a per-scenario fixture file under FIXTURE_DIR and
-    run it as a real subprocess through the deployed seed binary, returning
+    run it as a real subprocess through the deployed compiler, returning
     (stdout, stderr, exit_code). This is genuine end-to-end pipeline
     execution, not a stub."""
     mkdir_p(FIXTURE_DIR)
     val fixture_path = FIXTURE_DIR + "/" + name + ".spl"
     write_file(fixture_path, source)
-    process_run_timeout(_seed_binary(), ["run", fixture_path], 30000)
+    process_run_timeout(_compiler_binary(), ["run", fixture_path], 30000)
 
 
 # ============================================================================
@@ -87,7 +91,7 @@ describe "End-to-End Compilation":
         # @capture(statistics): real subprocess stdout/exit code for a print statement
         step("Compile and run a script that prints a literal value")
         val (stdout, stderr, exit_code) = _run_fixture("e2e_print", "print(42)\n")
-        expect(exit_code).to_equal(0)  # oracle: the seed binary exits 0 on successful compile-and-run
+        expect(exit_code).to_equal(0)  # oracle: the compiler exits 0 on successful compile-and-run
         expect(stdout.contains("42")).to_equal(true)
 
     it "compiles function definitions":
@@ -96,7 +100,7 @@ describe "End-to-End Compilation":
         step("Compile and run a script that defines and calls a two-argument function")
         val (stdout, stderr, exit_code) = _run_fixture("e2e_function",
             "fn add(a: i64, b: i64) -> i64:\n    a + b\nprint(add(3, 4))\n")
-        expect(exit_code).to_equal(0)  # oracle: the seed binary exits 0 on successful compile-and-run
+        expect(exit_code).to_equal(0)  # oracle: the compiler exits 0 on successful compile-and-run
         expect(stdout.contains("7")).to_equal(true)  # oracle: add(3, 4) is 7
 
     it "compiles class definitions":
@@ -105,7 +109,7 @@ describe "End-to-End Compilation":
         step("Compile and run a script that constructs a class instance and reads its fields")
         val (stdout, stderr, exit_code) = _run_fixture("e2e_class",
             "class Point:\n    x: i64\n    y: i64\nval p = Point(x: 3, y: 4)\nprint(p.x + p.y)\n")
-        expect(exit_code).to_equal(0)  # oracle: the seed binary exits 0 on successful compile-and-run
+        expect(exit_code).to_equal(0)  # oracle: the compiler exits 0 on successful compile-and-run
         expect(stdout.contains("7")).to_equal(true)  # oracle: 3 + 4 is 7
 
     it "compiles struct definitions":
@@ -114,7 +118,7 @@ describe "End-to-End Compilation":
         step("Compile and run a script that constructs a struct instance and reads its fields")
         val (stdout, stderr, exit_code) = _run_fixture("e2e_struct",
             "struct Pair:\n    a: i64\n    b: i64\nval pr = Pair(a: 5, b: 6)\nprint(pr.a + pr.b)\n")
-        expect(exit_code).to_equal(0)  # oracle: the seed binary exits 0 on successful compile-and-run
+        expect(exit_code).to_equal(0)  # oracle: the compiler exits 0 on successful compile-and-run
         expect(stdout.contains("11")).to_equal(true)  # oracle: 5 + 6 is 11
 
     it "compiles enum definitions":
@@ -123,7 +127,7 @@ describe "End-to-End Compilation":
         step("Compile and run a script that constructs an enum variant and matches on it")
         val (stdout, stderr, exit_code) = _run_fixture("e2e_enum",
             "enum Color:\n    Red\n    Green\n    Blue\nval c = Color.Green\nmatch c:\n    case Color.Red: print(\"r\")\n    case Color.Green: print(\"g\")\n    case Color.Blue: print(\"b\")\n")
-        expect(exit_code).to_equal(0)  # oracle: the seed binary exits 0 on successful compile-and-run
+        expect(exit_code).to_equal(0)  # oracle: the compiler exits 0 on successful compile-and-run
         expect(stdout.contains("g")).to_equal(true)  # oracle: the constructed variant is Color.Green
 
 
@@ -139,7 +143,7 @@ describe "Symbol Resolution Integration":
         step("Compile and run a script where one class's method is invoked from top-level code")
         val (stdout, stderr, exit_code) = _run_fixture("sym_methods",
             "class Foo:\n    pass\nimpl Foo:\n    fn bar() -> i64:\n        42\nval f = Foo()\nprint(f.bar())\n")
-        expect(exit_code).to_equal(0)  # oracle: the seed binary exits 0 on successful compile-and-run
+        expect(exit_code).to_equal(0)  # oracle: the compiler exits 0 on successful compile-and-run
         expect(stdout.contains("42")).to_equal(true)  # oracle: bar() is defined to return 42
 
     it "resolves generic instantiation":
@@ -148,7 +152,7 @@ describe "Symbol Resolution Integration":
         step("Compile and run a script that instantiates a generic identity function with i64")
         val (stdout, stderr, exit_code) = _run_fixture("sym_generic",
             "fn identity<T>(x: T) -> T:\n    x\nprint(identity(42))\n")
-        expect(exit_code).to_equal(0)  # oracle: the seed binary exits 0 on successful compile-and-run
+        expect(exit_code).to_equal(0)  # oracle: the compiler exits 0 on successful compile-and-run
         expect(stdout.contains("42")).to_equal(true)  # oracle: identity(42) returns 42 unchanged
 
     it "resolves trait methods":
@@ -157,7 +161,7 @@ describe "Symbol Resolution Integration":
         step("Compile and run a script that implements a trait for a class and calls the trait method")
         val (stdout, stderr, exit_code) = _run_fixture("sym_trait",
             "trait Greeter:\n    fn greet() -> text\nclass Formal:\n    pass\nimpl Greeter for Formal:\n    fn greet() -> text:\n        \"Good day\"\nval f = Formal()\nprint(f.greet())\n")
-        expect(exit_code).to_equal(0)  # oracle: the seed binary exits 0 on successful compile-and-run
+        expect(exit_code).to_equal(0)  # oracle: the compiler exits 0 on successful compile-and-run
         expect(stdout.contains("Good day")).to_equal(true)
 
     it "resolves UFCS free functions":
@@ -166,7 +170,7 @@ describe "Symbol Resolution Integration":
         step("Compile and run a script that calls a free function through method (UFCS) syntax")
         val (stdout, stderr, exit_code) = _run_fixture("sym_ufcs",
             "fn double(x: i64) -> i64:\n    x * 2\nval n = 21\nprint(n.double())\n")
-        expect(exit_code).to_equal(0)  # oracle: the seed binary exits 0 on successful compile-and-run
+        expect(exit_code).to_equal(0)  # oracle: the compiler exits 0 on successful compile-and-run
         expect(stdout.contains("42")).to_equal(true)  # oracle: 21 doubled is 42
 
     it "detects ambiguous method calls":
@@ -182,7 +186,7 @@ describe "Symbol Resolution Integration":
         step("Compile and run a script that defines the same method twice in two impl blocks")
         val (stdout, stderr, exit_code) = _run_fixture("sym_ambiguous",
             "class Box:\n    v: i64\nimpl Box:\n    fn get() -> i64:\n        self.v\nimpl Box:\n    fn get() -> i64:\n        self.v + 1\nval b = Box(v: 10)\nprint(b.get())\n")
-        expect(exit_code).to_equal(1)  # oracle: the seed binary exits 1 on parse/compile/runtime failure
+        expect(exit_code).to_equal(1)  # oracle: the compiler exits 1 on parse/compile/runtime failure
         expect(stderr.contains("ambig")).to_equal(true)
 
 
@@ -198,7 +202,7 @@ describe "Type Inference Integration":
         step("Compile and run a script with an untyped val binding used in arithmetic")
         val (stdout, stderr, exit_code) = _run_fixture("type_infer_val",
             "val x = 10\nval y = x + 5\nprint(y)\n")
-        expect(exit_code).to_equal(0)  # oracle: the seed binary exits 0 on successful compile-and-run
+        expect(exit_code).to_equal(0)  # oracle: the compiler exits 0 on successful compile-and-run
         expect(stdout.contains("15")).to_equal(true)  # oracle: 10 + 5 is 15
 
     it "infers function return types":
@@ -207,7 +211,7 @@ describe "Type Inference Integration":
         step("Compile and run a script with a function whose return type is inferred, not annotated")
         val (stdout, stderr, exit_code) = _run_fixture("type_infer_return",
             "fn square(n: i64):\n    n * n\nprint(square(6))\n")
-        expect(exit_code).to_equal(0)  # oracle: the seed binary exits 0 on successful compile-and-run
+        expect(exit_code).to_equal(0)  # oracle: the compiler exits 0 on successful compile-and-run
         expect(stdout.contains("36")).to_equal(true)  # oracle: 6 squared is 36
 
     it "infers generic type arguments":
@@ -216,7 +220,7 @@ describe "Type Inference Integration":
         step("Compile and run a script that calls a generic identity function with a text argument")
         val (stdout, stderr, exit_code) = _run_fixture("type_infer_generic",
             "fn identity<T>(x: T) -> T:\n    x\nprint(identity(\"hello\"))\n")
-        expect(exit_code).to_equal(0)  # oracle: the seed binary exits 0 on successful compile-and-run
+        expect(exit_code).to_equal(0)  # oracle: the compiler exits 0 on successful compile-and-run
         expect(stdout.contains("hello")).to_equal(true)
 
     it "propagates type errors correctly":
@@ -229,7 +233,7 @@ describe "Type Inference Integration":
         step("Compile and run a script binding a text literal to an i64-annotated val")
         val (stdout, stderr, exit_code) = _run_fixture("type_error_mismatch",
             "val x: i64 = \"not a number\"\nprint(x)\n")
-        expect(exit_code).to_equal(1)  # oracle: the seed binary exits 1 on parse/compile/runtime failure
+        expect(exit_code).to_equal(1)  # oracle: the compiler exits 1 on parse/compile/runtime failure
         expect(stderr.contains("type")).to_equal(true)
 
     it "handles recursive type definitions":
@@ -238,7 +242,7 @@ describe "Type Inference Integration":
         step("Compile and run a script with a class that refers to itself through an Optional field")
         val (stdout, stderr, exit_code) = _run_fixture("type_recursive",
             "class Node:\n    value: i64\n    next: Node?\nval tail = Node(value: 2, next: None)\nval head = Node(value: 1, next: tail)\nprint(head.value + head.next.unwrap().value)\n")
-        expect(exit_code).to_equal(0)  # oracle: the seed binary exits 0 on successful compile-and-run
+        expect(exit_code).to_equal(0)  # oracle: the compiler exits 0 on successful compile-and-run
         expect(stdout.contains("3")).to_equal(true)  # oracle: head.value 1 + tail.value 2 is 3
 
 
@@ -253,7 +257,7 @@ describe "Error Propagation":
         # @capture(statistics): real subprocess exit code and stderr for an incomplete expression
         step("Compile a script with a syntactically incomplete val binding")
         val (stdout, stderr, exit_code) = _run_fixture("err_parse", "val x = \n")
-        expect(exit_code).to_equal(1)  # oracle: the seed binary exits 1 on parse/compile/runtime failure
+        expect(exit_code).to_equal(1)  # oracle: the compiler exits 1 on parse/compile/runtime failure
         expect(stderr.contains("parse")).to_equal(true)
 
     it "propagates compilation errors":
@@ -261,7 +265,7 @@ describe "Error Propagation":
         # @capture(statistics): real subprocess exit code for a call to an undefined function
         step("Compile a script that calls a function which is never defined")
         val (stdout, stderr, exit_code) = _run_fixture("err_compile", "print(totally_undefined_fn(1))\n")
-        expect(exit_code).to_equal(1)  # oracle: the seed binary exits 1 on parse/compile/runtime failure
+        expect(exit_code).to_equal(1)  # oracle: the compiler exits 1 on parse/compile/runtime failure
         expect(stderr.contains("not found")).to_equal(true)
 
     it "propagates runtime errors":
@@ -269,7 +273,7 @@ describe "Error Propagation":
         # @capture(statistics): real subprocess exit code and stderr for a division by zero
         step("Compile and run a script that divides by a literal zero")
         val (stdout, stderr, exit_code) = _run_fixture("err_runtime", "val x = 1 / 0\nprint(x)\n")
-        expect(exit_code).to_equal(1)  # oracle: the seed binary exits 1 on parse/compile/runtime failure
+        expect(exit_code).to_equal(1)  # oracle: the compiler exits 1 on parse/compile/runtime failure
         expect(stderr.contains("division by zero")).to_equal(true)
 
     it "provides error location information":
@@ -282,7 +286,7 @@ describe "Error Propagation":
         step("Compile and run a multi-line script whose error is on line 3, not line 1")
         val (stdout, stderr, exit_code) = _run_fixture("err_location",
             "print(\"line1\")\nprint(\"line2\")\nval x = 1 / 0\n")
-        expect(exit_code).to_equal(1)  # oracle: the seed binary exits 1 on parse/compile/runtime failure
+        expect(exit_code).to_equal(1)  # oracle: the compiler exits 1 on parse/compile/runtime failure
         expect(stderr.contains("line 3")).to_equal(true)
 
     it "suggests fixes for common errors":
@@ -290,7 +294,7 @@ describe "Error Propagation":
         # @capture(statistics): real subprocess stderr text for a suggestion-bearing diagnostic
         step("Compile and run a script that divides by zero and read the diagnostic's help text")
         val (stdout, stderr, exit_code) = _run_fixture("err_suggestion", "val x = 1 / 0\nprint(x)\n")
-        expect(exit_code).to_equal(1)  # oracle: the seed binary exits 1 on parse/compile/runtime failure
+        expect(exit_code).to_equal(1)  # oracle: the compiler exits 1 on parse/compile/runtime failure
         expect(stderr.contains("help:")).to_equal(true)
 
 
@@ -307,8 +311,8 @@ describe "Module System Integration":
         mkdir_p(FIXTURE_DIR)
         write_file(FIXTURE_DIR + "/mod_helper.spl", "fn helper_add(a: i64, b: i64) -> i64:\n    a + b\nexport helper_add\n")
         write_file(FIXTURE_DIR + "/mod_main_import.spl", "use " + "mod_helper." + "{" + "helper_add" + "}" + "\nprint(helper_add(10, 20))\n")
-        val (stdout, stderr, exit_code) = process_run_timeout(_seed_binary(), ["run", FIXTURE_DIR + "/mod_main_import.spl"], 30000)
-        expect(exit_code).to_equal(0)  # oracle: the seed binary exits 0 on successful compile-and-run
+        val (stdout, stderr, exit_code) = process_run_timeout(_compiler_binary(), ["run", FIXTURE_DIR + "/mod_main_import.spl"], 30000)
+        expect(exit_code).to_equal(0)  # oracle: the compiler exits 0 on successful compile-and-run
         expect(stdout.contains("30")).to_equal(true)  # oracle: 10 + 20 is 30
 
     it "enforces export visibility":
@@ -322,8 +326,8 @@ describe "Module System Integration":
         mkdir_p(FIXTURE_DIR)
         write_file(FIXTURE_DIR + "/mod_unexported_helper.spl", "fn _secret_add(a: i64, b: i64) -> i64:\n    a + b\n")
         write_file(FIXTURE_DIR + "/mod_main_visibility.spl", "use " + "mod_unexported_helper." + "{" + "_secret_add" + "}" + "\nprint(_secret_add(1, 2))\n")
-        val (stdout, stderr, exit_code) = process_run_timeout(_seed_binary(), ["run", FIXTURE_DIR + "/mod_main_visibility.spl"], 30000)
-        expect(exit_code).to_equal(1)  # oracle: the seed binary exits 1 on parse/compile/runtime failure
+        val (stdout, stderr, exit_code) = process_run_timeout(_compiler_binary(), ["run", FIXTURE_DIR + "/mod_main_visibility.spl"], 30000)
+        expect(exit_code).to_equal(1)  # oracle: the compiler exits 1 on parse/compile/runtime failure
 
     it "detects circular dependencies":
         # @req REQ-COMPINT-MOD-003
@@ -337,8 +341,8 @@ describe "Module System Integration":
         write_file(FIXTURE_DIR + "/mod_circ_a.spl", "use " + "mod_circ_b." + "{" + "b_val" + "}" + "\nval a_val = 1\n")
         write_file(FIXTURE_DIR + "/mod_circ_b.spl", "use " + "mod_circ_a." + "{" + "a_val" + "}" + "\nval b_val = 2\n")
         write_file(FIXTURE_DIR + "/mod_main_circular.spl", "use " + "mod_circ_a." + "{" + "a_val" + "}" + "\nprint(a_val)\n")
-        val (stdout, stderr, exit_code) = process_run_timeout(_seed_binary(), ["run", FIXTURE_DIR + "/mod_main_circular.spl"], 30000)
-        expect(exit_code).to_equal(1)  # oracle: the seed binary exits 1 on parse/compile/runtime failure
+        val (stdout, stderr, exit_code) = process_run_timeout(_compiler_binary(), ["run", FIXTURE_DIR + "/mod_main_circular.spl"], 30000)
+        expect(exit_code).to_equal(1)  # oracle: the compiler exits 1 on parse/compile/runtime failure
 
     it "loads transitive dependencies":
         # @req REQ-COMPINT-MOD-004
@@ -348,8 +352,8 @@ describe "Module System Integration":
         write_file(FIXTURE_DIR + "/mod_level1.spl", "fn level1_val() -> i64:\n    100\nexport level1_val\n")
         write_file(FIXTURE_DIR + "/mod_level2.spl", "use " + "mod_level1." + "{" + "level1_val" + "}" + "\nfn level2_val() -> i64:\n    level1_val() + 1\nexport level2_val\n")
         write_file(FIXTURE_DIR + "/mod_main_transitive.spl", "use " + "mod_level2." + "{" + "level2_val" + "}" + "\nprint(level2_val())\n")
-        val (stdout, stderr, exit_code) = process_run_timeout(_seed_binary(), ["run", FIXTURE_DIR + "/mod_main_transitive.spl"], 30000)
-        expect(exit_code).to_equal(0)  # oracle: the seed binary exits 0 on successful compile-and-run
+        val (stdout, stderr, exit_code) = process_run_timeout(_compiler_binary(), ["run", FIXTURE_DIR + "/mod_main_transitive.spl"], 30000)
+        expect(exit_code).to_equal(0)  # oracle: the compiler exits 0 on successful compile-and-run
         expect(stdout.contains("101")).to_equal(true)  # oracle: level1_val() 100 + 1 is 101
 
     it "handles module reload":
@@ -377,7 +381,7 @@ describe "Memory Management Integration":
         step("Compile and run a script whose block-scoped value goes out of scope before the final print")
         val (stdout, stderr, exit_code) = _run_fixture("mem_scope_cleanup",
             "fn compute() -> i64:\n    val inner = 7\n    inner * 2\nval result = compute()\nprint(result)\n")
-        expect(exit_code).to_equal(0)  # oracle: the seed binary exits 0 on successful compile-and-run
+        expect(exit_code).to_equal(0)  # oracle: the compiler exits 0 on successful compile-and-run
         expect(stdout.contains("14")).to_equal(true)  # oracle: 7 * 2 is 14
 
     it "evicts cache entries appropriately":
@@ -426,5 +430,5 @@ describe "Memory Management Integration":
         step("Compile and run a script with unconditional, unbounded recursion")
         val (stdout, stderr, exit_code) = _run_fixture("mem_stack_overflow",
             "fn recurse(n: i64) -> i64:\n    recurse(n + 1)\nprint(recurse(0))\n")
-        expect(exit_code).to_equal(1)  # oracle: the seed binary exits 1 on parse/compile/runtime failure
+        expect(exit_code).to_equal(1)  # oracle: the compiler exits 1 on parse/compile/runtime failure
         expect(stderr.contains("stack overflow")).to_equal(true)

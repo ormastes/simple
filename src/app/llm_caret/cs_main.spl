@@ -70,7 +70,13 @@ use std.common.ui.a2ui.types.{A2uiValue, A2uiObjectEntry}
 use std.editor.a2ui.ide_a2ui_hotswap_host.{IdeA2uiHost}
 use app.io.process_ops.{process_run_timeout}
 use app.llm_caret.cs_orchestrator_v1.{cs_orchestrator_remote_poll_v1, cs_orchestrator_remote_close_v1,
-    cs_orchestrator_pane_visible_v1, cs_orchestrator_pane_surface_v1}
+    cs_orchestrator_pane_visible_v1, cs_orchestrator_pane_surface_v1,
+    cs_orchestrator_pane_can_write_v1, cs_orchestrator_send_remote_input_v1,
+    cs_orchestrator_resize_remote_v1}
+use app.llm_caret.workbench.mouse_router.{MOUSE_ENABLE_SEQ_V1, MOUSE_DISABLE_SEQ_V1,
+    CaretMouseEventV1, CaretUiActionV1, CaretLayoutSnapshotV1, CaretMouseRouterStateV1,
+    caret_rect_v1, new_mouse_router_state_v1, split_mouse_prefix_len_v1,
+    decode_sgr_mouse_bytes_v1, route_mouse_event_v1}
 use app.llm_caret.workbench.capability_checklist.{capability_rows, capability_lines,
     capability_probes_live}
 use app.llm_caret.workbench.key_resolver.{KeyEvent, KeyFocus, KeyRoute, KeyRouteKind,
@@ -640,7 +646,7 @@ fn _cs_sub_handle_confirm(words: [text], now_ms: i64) -> text:
             return "sub confirm error: missing value for " + flag
         val v = words[i + 1]
         if flag == "--exit-code":
-            exit_code = v.to_i64() ?? -1
+            exit_code = v.to_int() ?? -1
             if exit_code < 0:
                 return "sub confirm error: invalid --exit-code " + v
             has_explicit_code = true
@@ -1190,7 +1196,7 @@ fn cs_live_paint(prev: [text], next: [text], full: bool, cursor_col: i64) -> tex
         cursor_col.to_text() + "H\x1b[?25h\x1b[?2026l"
 
 fn _live_end():
-    print_raw("\x1b[0m\x1b[?25h\x1b[?1049l")
+    print_raw(MOUSE_DISABLE_SEQ_V1 + "\x1b[0m\x1b[?25h\x1b[?1049l")
     val _ok = terminal_exit_raw_mode()
 
 # Key name for the resolver: Ctrl+letter (except Tab/Enter/Backspace/Esc) is
@@ -1222,6 +1228,15 @@ fn _cs_leader_apply_via(d: CsDashboard, route: KeyRoute,
         return _logged_outcome(next, outcome)
     if route.action == LeaderAction.Help:
         val (next, outcome, _q) = exec_line(d, "/help")
+        return _logged_outcome(next, outcome)
+    if route.action == LeaderAction.CreateAgent:
+        val (next, outcome, _q) = exec_line(d, "/new-session")
+        return _logged_outcome(next, outcome)
+    if route.action == LeaderAction.AgentNavigator:
+        val (next, outcome, _q) = exec_line(d, "/hosts")
+        return _logged_outcome(next, outcome)
+    if route.action == LeaderAction.NextAttention:
+        val (next, outcome, _q) = exec_line(d, "/crashed")
         return _logged_outcome(next, outcome)
     val roster = cs_roster_indices(d)
     val sel_pos = cs_selected_position(d)
@@ -1288,13 +1303,58 @@ fn _cs_send_raw(session: text, pane: text, bytes: [u8]) -> bool:
         case Ok(t): pane_send_raw(session, pane, t)
         case Err(_): false
 
+fn _cs_send_remote_raw(session: text, bytes: [u8]) -> bool:
+    match bytes_to_text_checked(bytes):
+        case Ok(t): cs_orchestrator_send_remote_input_v1(session, t).is_ok()
+        case Err(_): false
+
+fn _cs_live_layout_snapshot(cols: i64, rows: i64, revision: i64) -> CaretLayoutSnapshotV1:
+    val roster_w = if cols > 48: cols / 3 else: cols / 2
+    val (pane_w, pane_h) = cs_agent_area(cols, rows)
+    val composer_h = 3
+    val term_x = roster_w
+    val term_y = 2
+    val term_w = if pane_w > 0: pane_w else: (if cols > roster_w: cols - roster_w else: 0)
+    val term_h = if pane_h > 0: pane_h else: (if rows > 5: rows - 5 else: 0)
+    CaretLayoutSnapshotV1(
+        revision: revision,
+        terminal_rect: caret_rect_v1(term_x, term_y, term_w, term_h),
+        composer_rect: caret_rect_v1(0, if rows > composer_h: rows - composer_h else: 0, cols, composer_h),
+        roster_rect: caret_rect_v1(0, 2, roster_w, if rows > 5: rows - 5 else: 0),
+        controls: [],
+        dialogs: []
+    )
+
+fn _cs_split_sgr_mouse_bytes(raw: [u8], now_ms: i64) -> ([CaretMouseEventV1], [u8]):
+    var events: [CaretMouseEventV1] = []
+    var non_mouse: [u8] = []
+    var pos: i64 = 0
+    while pos < raw.len():
+        val plen = split_mouse_prefix_len_v1(raw.slice(pos, raw.len()))
+        if plen > 0:
+            val seg = raw.slice(pos, pos + plen)
+            match decode_sgr_mouse_bytes_v1(seg, now_ms):
+                case Some(ev): events.push(ev)
+                case None: pass
+            pos = pos + plen
+        else:
+            non_mouse.push(raw[pos])
+            pos = pos + 1
+    (events, non_mouse)
+
 # Runs whole keys through the terminal surface. Returns the dashboard, leader
 # state, the focus afterwards, and any bytes after a focus toggle (text), to be
 # replayed against the new focus rather than dropped.
 fn _cs_terminal_keys(d0: CsDashboard, state0: LeaderState, focus0: KeyFocus,
         keys: [[u8]], session: text) -> (CsDashboard, LeaderState, KeyFocus, text):
     if cs_orchestrator_pane_visible_v1(session):
-        return (d0, state0, KeyFocus.NativeView, "")
+        if not cs_orchestrator_pane_can_write_v1(session):
+            return (d0, state0, KeyFocus.NativeView, "")
+        val (td, ts, tf, tr) = cs_terminal_keys_via(d0, state0, focus0, keys,
+            \_pane, b: _cs_send_remote_raw(session, b))
+        if not cs_orchestrator_pane_can_write_v1(session):
+            return (_logged_outcome(td, "remote link lost: switched to read-only"), ts, KeyFocus.NativeView, "")
+        return (td, ts, tf, tr)
     cs_terminal_keys_via(d0, state0, focus0, keys,
         \pane, b: _cs_send_raw(session, pane, b))
 
@@ -1431,13 +1491,13 @@ fn cs_native_keys_via(d0: CsDashboard, state0: LeaderState, focus0: KeyFocus,
 
 fn _cs_native_keys(d0: CsDashboard, state0: LeaderState, focus0: KeyFocus,
         keys: [[u8]], session: text) -> CsNativeStep:
-    cs_native_keys_via(d0, state0, focus0, keys,
-        cs_orchestrator_pane_visible_v1(session), _cs_step)
+    val read_only_remote = cs_orchestrator_pane_visible_v1(session) and not cs_orchestrator_pane_can_write_v1(session)
+    cs_native_keys_via(d0, state0, focus0, keys, read_only_remote, _cs_step)
 
 # Requires raw mode to be on already; always leaves it off and the alternate
 # screen closed, whichever way the loop ends.
 fn cs_run_live(session: text) -> CaretLoopResult:
-    print_raw("\x1b[?1049h")
+    print_raw("\x1b[?1049h" + MOUSE_ENABLE_SEQ_V1)
     var d = cs_refresh(cs_dashboard_new(session))
     var prev: [text] = []
     var last_cols = -1
@@ -1451,11 +1511,13 @@ fn cs_run_live(session: text) -> CaretLoopResult:
     var reason = "quit"
     var running = true
     var leader_state = new_leader_state()
+    var mouse_state = new_mouse_router_state_v1()
+    var layout_rev: i64 = 1
     var focus = KeyFocus.NativeView
     var carry: [u8] = []
     var replay = ""
     while running:
-        if focus == KeyFocus.TerminalSurface and cs_orchestrator_pane_visible_v1(session):
+        if focus == KeyFocus.TerminalSurface and cs_orchestrator_pane_visible_v1(session) and not cs_orchestrator_pane_can_write_v1(session):
             focus = KeyFocus.NativeView
             carry = []
         publish_live_focus(focus)
@@ -1466,10 +1528,13 @@ fn cs_run_live(session: text) -> CaretLoopResult:
         if cols != last_cols or rows != last_rows:
             last_cols = cols
             last_rows = rows
+            layout_rev = layout_rev + 1
             full = true
             val (pane_cols, pane_rows) = cs_agent_area(cols, rows)
             if pane_cols > 0:
                 cs_resize_agents(d, pane_cols, pane_rows)
+                if cs_orchestrator_pane_can_write_v1(session):
+                    val _rr = cs_orchestrator_resize_remote_v1(session, pane_cols, pane_rows)
         val now = time_now_monotonic_ms()
         if now - last_poll >= _CS_POLL_MS:
             val remote = cs_orchestrator_remote_poll_v1(session)
@@ -1545,9 +1610,44 @@ fn cs_run_live(session: text) -> CaretLoopResult:
             continue
         instant_empty = 0
         dirty = true
+        val mouse_layout = _cs_live_layout_snapshot(cols, rows, layout_rev)
+        val (mouse_events, filtered_chunk) = _cs_split_sgr_mouse_bytes(chunk, time_now_monotonic_ms())
+        val can_fwd_mouse = (focus == KeyFocus.TerminalSurface and
+            (cs_orchestrator_pane_can_write_v1(session) or _cs_selected_pane(d) != ""))
+        for mev in mouse_events:
+            val mout = route_mouse_event_v1(mouse_state, mouse_layout, mev, can_fwd_mouse, can_fwd_mouse)
+            mouse_state = mout.state
+            if mout.forward_seq != "" and not mout.consumed_locally:
+                if cs_orchestrator_pane_can_write_v1(session):
+                    val _rm = cs_orchestrator_send_remote_input_v1(session, mout.forward_seq)
+                else:
+                    val mpane = _cs_selected_pane(d)
+                    if mpane != "":
+                        val _lm = pane_send_raw(session, mpane, mout.forward_seq)
+            else:
+                match mout.action:
+                    case CaretUiActionV1.FocusTerminalPane:
+                        if not (cs_orchestrator_pane_visible_v1(session) and not cs_orchestrator_pane_can_write_v1(session)):
+                            focus = KeyFocus.TerminalSurface
+                            carry = []
+                    case CaretUiActionV1.FocusComposer:
+                        focus = KeyFocus.NativeView
+                        carry = []
+                    case CaretUiActionV1.ToggleMaximize:
+                        val (md, m_out, _mq) = _cs_step(d, "/max")
+                        d = _logged_outcome(md, m_out)
+                    case CaretUiActionV1.OpenNewSession:
+                        val (nd, n_out, _nq) = _cs_step(d, "/new-session")
+                        d = _logged_outcome(nd, n_out)
+                    case CaretUiActionV1.OpenHostPicker:
+                        val (hd, h_out, _hq) = _cs_step(d, "/hosts")
+                        d = _logged_outcome(hd, h_out)
+                    case _: pass
+        if filtered_chunk.len() == 0:
+            continue
         # Tokenize both TerminalSurface and NativeView byte-safely so coalesced
         # ESC sequences and trailing UTF-8 / ESC prefixes never drop or corrupt input.
-        val (keys, rest) = split_complete_keys(carry, chunk)
+        val (keys, rest) = split_complete_keys(carry, filtered_chunk)
         carry = rest
         if focus == KeyFocus.TerminalSurface:
             val (td, ts, tf, tr) = _cs_terminal_keys(d, leader_state, focus, keys, session)
@@ -1766,7 +1866,7 @@ fn _cs_http_client_request(port: i32, method: text, path: text, body: text) -> R
             break
         val low = hdr.to_lower()
         if low.starts_with("content-length:"):
-            content_len = hdr.substring(15, hdr.byte_len()).trim().to_i64() ?? -1
+            content_len = hdr.substring(15, hdr.byte_len()).trim().to_int() ?? -1
         hcount = hcount + 1
     var resp_body = ""
     if content_len > 0 and content_len <= 16777216:

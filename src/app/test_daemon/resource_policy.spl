@@ -79,3 +79,90 @@ fn test_daemon_poll_sleep_ms(policy: TestDaemonResourcePolicy, snap: TestDaemonR
     if pending_requests > 0 or snap.active_clients > 0 or snap.active_qemu_sessions > 0:
         return policy.busy_poll_ms
     policy.idle_poll_ms
+
+@allow(primitive_api) # reason: MiB build reservation and active build count admission arithmetic
+pub fn test_daemon_can_accept_client_with_workload(
+    policy: TestDaemonResourcePolicy,
+    snap: TestDaemonResourceSnapshot,
+    build_reserved_mb: i64,
+    active_builds: i64
+) -> (bool, text):
+    val base = test_daemon_can_accept_client(policy, snap)
+    if not base[0]:
+        return base
+    val eff_builds = if active_builds > 0: active_builds else: 0
+    val eff_build_mb = if build_reserved_mb > 0: build_reserved_mb else: 0
+    if eff_builds > 0 and policy.max_clients > 0:
+        val effective_max = if policy.max_clients - eff_builds >= 1:
+            policy.max_clients - eff_builds
+        else:
+            1
+        if snap.active_clients >= effective_max:
+            return (false, "client limit throttled by active builds")
+    if eff_build_mb > 0 and snap.memory_total_mb > 0:
+        val free_mb = snap.memory_total_mb.to_f64() * (100.0 - snap.memory_percent) / 100.0
+        val projected_free_mb = free_mb - eff_build_mb.to_f64()
+        val floor_mb = snap.memory_total_mb.to_f64() * policy.min_free_memory_pct.to_f64() / 100.0
+        if projected_free_mb < floor_mb:
+            return (false, "projected free memory below daemon floor due to concurrent build workload")
+    (true, "")
+
+@allow(primitive_api) # reason: MiB build reservation and active build count QEMU limit arithmetic
+pub fn test_daemon_effective_qemu_limit_with_workload(
+    policy: TestDaemonResourcePolicy,
+    snap: TestDaemonResourceSnapshot,
+    build_reserved_mb: i64,
+    active_builds: i64
+) -> i64:
+    val eff_builds = if active_builds > 0: active_builds else: 0
+    val eff_build_mb = if build_reserved_mb > 0: build_reserved_mb else: 0
+    if eff_builds == 0 and eff_build_mb == 0:
+        return test_daemon_effective_qemu_limit(policy, snap)
+    val core_budget = snap.cpu_count * policy.resource_limit_pct / 100 - eff_builds
+    var by_cpu: i64 = 0
+    if core_budget > 0:
+        val denom = if policy.qemu_cpu_cores > 0: policy.qemu_cpu_cores else: 1
+        by_cpu = core_budget / denom
+    var by_mem = policy.max_qemu_sessions
+    if policy.qemu_memory_mb > 0 and snap.memory_total_mb > 0:
+        val total_budget_mb = snap.memory_total_mb * policy.resource_limit_pct / 100
+        val policy_spare_mb = total_budget_mb - eff_build_mb
+        val live_free_mb = (snap.memory_total_mb.to_f64() * (100.0 - snap.memory_percent) / 100.0).to_i64()
+        val floor_mb = snap.memory_total_mb * policy.min_free_memory_pct / 100
+        val live_spare_mb = live_free_mb - floor_mb - eff_build_mb
+        val eff_budget_mb = if live_spare_mb < policy_spare_mb: live_spare_mb else: policy_spare_mb
+        if eff_budget_mb < policy.qemu_memory_mb:
+            by_mem = 0
+        else:
+            by_mem = eff_budget_mb / policy.qemu_memory_mb
+    var limit = policy.max_qemu_sessions
+    if by_cpu < limit:
+        limit = by_cpu
+    if by_mem < limit:
+        limit = by_mem
+    if limit < 0:
+        limit = 0
+    limit
+
+@allow(primitive_api) # reason: MiB build reservation and active build count QEMU start gate
+pub fn test_daemon_can_start_qemu_with_workload(
+    policy: TestDaemonResourcePolicy,
+    snap: TestDaemonResourceSnapshot,
+    build_reserved_mb: i64,
+    active_builds: i64
+) -> (bool, text):
+    val client_ok = test_daemon_can_accept_client_with_workload(policy, snap, build_reserved_mb, active_builds)
+    if not client_ok[0]:
+        return client_ok
+    val limit = test_daemon_effective_qemu_limit_with_workload(policy, snap, build_reserved_mb, active_builds)
+    if limit <= 0 or snap.active_qemu_sessions >= limit:
+        return (false, "qemu session limit reached under concurrent build workload")
+    (true, "")
+
+export TestDaemonResourcePolicy, TestDaemonResourceSnapshot
+export test_daemon_resource_policy_default
+export test_daemon_can_accept_client, test_daemon_effective_qemu_limit
+export test_daemon_can_start_qemu, test_daemon_poll_sleep_ms
+export test_daemon_can_accept_client_with_workload
+export test_daemon_effective_qemu_limit_with_workload
+export test_daemon_can_start_qemu_with_workload

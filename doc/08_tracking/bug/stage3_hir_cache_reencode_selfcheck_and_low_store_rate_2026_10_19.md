@@ -1,6 +1,6 @@
 # Stage 3 HIR cache: reencode SELFCHECK failures and almost no stores
 
-- Status: VERIFICATION_PENDING
+- Status: FIXED (2026-12-14 — `P3b` `1,746/1,746` = 100% stores, `P4a` `1,745/1,745` = 100% stores, `0` `selfcheck_failed`; see `doc/09_report/release/rel100_carbon_p3_p4_build_2026-12-14.md`)
 - Date: 2026-10-19 (updated 2026-12-13)
 - Platform: aarch64-unknown-linux-gnu
 - Affects: Stage 3 resume from an admitted Stage 2 (r8, sha256

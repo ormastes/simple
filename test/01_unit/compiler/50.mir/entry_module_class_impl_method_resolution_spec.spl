@@ -1,0 +1,75 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# Entry-module class and impl method resolution
+Bug: native_entry_class_impl_method_unresolved_2026-11-06 -- native MIR
+lowering failed to resolve `impl` / `me` / `fn` methods on classes and structs
+defined in the entry file (`unresolved method call ... struct_method_syms=yes`).
+Reproducer: MIR lowering of entry-module `class` with `Dict` field (`recv_w4_dictfield`),
+`class` + separate `impl` block with args (`recv_fn_args`), and nested field-of-field
+class calls (`recv_nested`) must succeed with zero HIR/MIR errors and emit calls.
+"""
+
+# @tag: unit, compiler, mir
+
+use std.spec
+use compiler.common.config.Logger
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+
+struct EntryMirAudit:
+    errors: [text]
+    main_functions: i64
+    main_calls: i64
+
+fn audit_entry_module(src: text) -> EntryMirAudit:
+    val file = "testdata/entry_module_class_impl_repro.spl"
+    val parsed = parse_full_frontend(src, file, "entry_module_class_impl_repro", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(file)
+    val hir = hir_lowering.lower_module(parsed)
+    val target_context = driver_mir_target_context(driver_core_compile_options_default())
+    var lowering = MirLowering.new_for_target(hir.symbols, target_context)
+    val mir = lowering.lower_module(hir)
+    var errors: [text] = []
+    for e in hir_lowering.errors:
+        errors.push("HIR: " + e.message)
+    for e in lowering.errors:
+        errors.push("MIR: " + e.message)
+    var main_functions = 0
+    var main_calls = 0
+    for function in mir.functions.values():
+        if function.name != "main" and not function.name.ends_with(".main"):
+            continue
+        main_functions = main_functions + 1
+        for block in function.blocks:
+            for inst in block.instructions:
+                match inst.kind:
+                    case MirInstKind.Call(_, _, _):
+                        main_calls = main_calls + 1
+                    case _: ()
+    EntryMirAudit(errors: errors, main_functions: main_functions, main_calls: main_calls)
+
+describe "entry-module class and impl method resolution":
+    it "resolves entry-file class me put with Dict field (recv_w4_dictfield)":
+        val src = "class Reg:\n    names: Dict<text, i64>\n\n    me put(k: text, v: i64):\n        if v > 0:\n            self.names[k] = v\n\nfn main() -> i64:\n    var r = Reg(names: {})\n    r.put(\"a\", 5)\n    r.put(\"b\", 0)\n    if r.names.len() == 1 and r.names[\"a\"] == 5:\n        return 0\n    1\n"
+        val audit = audit_entry_module(src)
+        expect(audit.errors.join(" | ")).to_equal("")
+        expect(audit.main_functions).to_equal(1)
+        expect(audit.main_calls).to_be_greater_than(1)
+
+    it "resolves entry-file class separate impl block me and fn methods":
+        val src = "class Box:\n    tag: text\n    n: i64\n\nimpl Box:\n    fn same(t: text) -> bool:\n        self.tag == t\n    me bump(by: i64):\n        self.n = self.n + by\n    fn total(k: i64) -> i64:\n        self.n * k\n\nfn main() -> i64:\n    var bx = Box(tag: \"k\", n: 1)\n    bx.bump(4)\n    if bx.same(\"k\") and bx.total(3) == 15:\n        return 0\n    1\n"
+        val audit = audit_entry_module(src)
+        expect(audit.errors.join(" | ")).to_equal("")
+        expect(audit.main_functions).to_equal(1)
+        expect(audit.main_calls).to_be_greater_than(2)
+
+    it "resolves entry-file nested class field-of-field methods (recv_nested)":
+        val src = "class Reg:\n    names: Dict<text, i64>\n    order: [text]\n    me put(k: text, v: i64):\n        if not self.names.contains_key(k):\n            self.order.push(k)\n        self.names[k] = v\n    fn get_or(k: text, d: i64) -> i64:\n        if self.names.contains_key(k):\n            return self.names[k]\n        d\n\nclass Outer:\n    reg: Reg\n    hits: i64\n    me add(k: text, v: i64):\n        self.reg.put(k, v)\n        self.hits = self.hits + 1\n    fn look(k: text) -> i64:\n        self.reg.get_or(k, -1)\n\nfn main() -> i64:\n    var o = Outer(reg: Reg(names: {}, order: []), hits: 0)\n    o.add(\"a\", 5)\n    o.reg.put(\"c\", 1)\n    if o.look(\"a\") == 9 and o.reg.order.len() == 2:\n        return 0\n    1\n"
+        val audit = audit_entry_module(src)
+        expect(audit.errors.join(" | ")).to_equal("")
+        expect(audit.main_functions).to_equal(1)
+        expect(audit.main_calls).to_be_greater_than(2)

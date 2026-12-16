@@ -6041,7 +6041,7 @@ pub fn rt_vulkan_destroy_pipeline_fn(args: &[Value]) -> Result<Value, CompileErr
     Ok(Value::Bool(false))
 }
 
-/// `rt_vulkan_create_descriptor_set(pipeline: i64, buffer: i64) -> i64`
+/// `rt_vulkan_create_descriptor_set(pipe: i64) -> i64`
 pub fn rt_vulkan_create_descriptor_set_fn(args: &[Value]) -> Result<Value, CompileError> {
     use vulkan_dlopen::*;
     use std::ptr;

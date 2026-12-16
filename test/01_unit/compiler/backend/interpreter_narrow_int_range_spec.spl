@@ -1,0 +1,269 @@
+# @cover src/compiler/70.backend/backend/interpreter.spl
+# @cover src/compiler/70.backend/backend/interpreter_places.spl
+# @cover src/compiler/70.backend/backend/interpreter_calls.spl
+# @cover src/compiler/70.backend/backend/interpreter_expr.spl
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# @cover src/compiler/70.backend/backend/interpreter_optional.spl
+# @cover src/compiler/70.backend/backend/env.spl
+# @req: REQ-1147 — Pure-Simple retained-HIR interpreter E1003 narrow-integer literal bounds
+
+use std.spec.{describe, it, expect, step}
+use compiler.common.config.{Logger}
+use compiler.common.diagnostics.span.{Span}
+use compiler.core.parser.{parser_has_errors}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir.*
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.backend.backend_types.{BackendErrorKind, BackendResult, Value}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn run_pure_hir_interp(source: text) -> text:
+    val file = "testdata/interpreter_narrow_int_range.spl"
+    val parsed = parse_full_frontend(source, file, "interpreter_narrow_int_range", Logger(level: 0))
+    if parser_has_errors():
+        return "parse-error"
+    var lowering = HirLowering.with_filename(file)
+    val hir = lowering.lower_module(parsed)
+    # Deliberately hand the retained HirModule straight to InterpreterBackendImpl
+    # without stopping on lowering.errors so the backend's own E1003 guard is exercised.
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "ok-int:" + n.to_text()
+        case Ok(_): "ok-other"
+        case Err(err):
+            val kind_tag = match err.kind:
+                case BackendErrorKind.TypeError: "type-err:"
+                case _: "err:"
+            kind_tag + err.message
+
+describe "REQ-1147 pure-Simple HIR interpreter narrow integer range (E1003)":
+    it "accepts valid boundary literals across u8, i8, i32, Option, Array, and calls":
+        step("Execute boundary literals 0/255 (u8), -128/127 (i8), and -2147483648/2147483647 (i32)")
+        val source =
+            "val MIN32: i32 = -2147483648\n" +
+            "val MAX32: i32 = 2147483647\n" +
+            "struct Meter:\n" +
+            "    value: i64\n" +
+            "impl Meter:\n" +
+            "    static fn make(narrow: u8) -> Meter:\n" +
+            "        Meter(value: narrow as i64)\n" +
+            "    fn add_pair(wide: u16, narrow: u8) -> i64:\n" +
+            "        (wide as i64) + (narrow as i64)\n" +
+            "fn take_u8(x: u8) -> i64:\n" +
+            "    x as i64\n" +
+            "fn ret_i8() -> i8:\n" +
+            "    -128\n" +
+            "fn main() -> i64:\n" +
+            "    val u_lo: u8 = 0\n" +
+            "    val u_hi: u8 = 255\n" +
+            "    val i_lo: i8 = -128\n" +
+            "    val i_hi: i8 = 127\n" +
+            "    val opt_ok: u8? = 255\n" +
+            "    val opt_some: u8? = Some(0)\n" +
+            "    var arr: [u8] = [0, 255]\n" +
+            "    arr[0] = 255\n" +
+            "    var signed_arr: [i8] = [-128, 127]\n" +
+            "    signed_arr[1] = -128\n" +
+            "    val m = Meter.make(255)\n" +
+            "    val r1 = take_u8(255)\n" +
+            "    val r2 = m.add_pair(1024, 0)\n" +
+            "    val r3 = (ret_i8() as i64) + (MIN32 as i64) + (MAX32 as i64)\n" +
+            "    (u_lo as i64) + (u_hi as i64) + (i_lo as i64) + (i_hi as i64) + m.value + r1 + r2 + r3 + (opt_ok.unwrap() as i64) + (opt_some.unwrap() as i64)\n"
+        # 0 + 255 + (-128) + 127 + 255 + 255 + 1024 + (-128 - 1) + 255 + 0 = 1914
+        expect(run_pure_hir_interp(source)).to_equal("ok-int:1914")
+
+    it "allows explicit narrowing casts, compound assignments, and inferred array writes":
+        step("Execute explicit casts, compound assignment operands, and an inferred array element write")
+        val source =
+            "fn main() -> i64:\n" +
+            "    val wrapped: u8 = 256 as u8\n" +
+            "    var x: i8 = 127\n" +
+            "    x -= 200\n" +
+            "    var xs = [0 as u8]\n" +
+            "    xs[0] = 256\n" +
+            "    var declared_xs: [u8] = [0]\n" +
+            "    declared_xs[0] += 258\n" +
+            "    (wrapped as i64) + (x as i64) + (xs[0] as i64) + (declared_xs[0] as i64)\n"
+        # 256 + (-73) + 256 + 258 = 697
+        expect(run_pure_hir_interp(source)).to_equal("ok-int:697")
+
+    it "rejects out-of-range u8 and i8 Let bindings with E1003":
+        step("Reject 256 and -1 for u8, and 128 and -129 for i8")
+        expect(run_pure_hir_interp("fn main() -> i64:\n    val a: u8 = 256\n    0\n")).to_equal("type-err:E1003: literal 256 is out of range for u8")
+        expect(run_pure_hir_interp("fn main() -> i64:\n    val b: u8 = -1\n    0\n")).to_equal("type-err:E1003: literal -1 is out of range for u8")
+        expect(run_pure_hir_interp("fn main() -> i64:\n    val c: i8 = 128\n    0\n")).to_equal("type-err:E1003: literal 128 is out of range for i8")
+        expect(run_pure_hir_interp("fn main() -> i64:\n    val d: i8 = -129\n    0\n")).to_equal("type-err:E1003: literal -129 is out of range for i8")
+
+    it "rejects out-of-range i32 local and module-level bindings with E1003":
+        step("Reject 5000000000 for i32 in both local and module-level bindings")
+        expect(run_pure_hir_interp("fn main() -> i64:\n    val y: i32 = 5000000000\n    0\n")).to_equal("type-err:E1003: literal 5000000000 is out of range for i32")
+        expect(run_pure_hir_interp("val BIG: i32 = 5000000000\nfn main() -> i64:\n    0\n")).to_equal("type-err:E1003: literal 5000000000 is out of range for i32")
+
+    it "rejects out-of-range literals in Optional, Some(...), Array, and Slice slots":
+        step("Reject out-of-range literals in u8?, Some(...), [u8], and slice assignment")
+        expect(run_pure_hir_interp("fn main() -> i64:\n    val o1: u8? = 256\n    0\n")).to_equal("type-err:E1003: literal 256 is out of range for u8")
+        expect(run_pure_hir_interp("fn main() -> i64:\n    val o2: u8? = Some(-1)\n    0\n")).to_equal("type-err:E1003: literal -1 is out of range for u8")
+        expect(run_pure_hir_interp("fn main() -> i64:\n    val arr: [u8] = [0, 256]\n    0\n")).to_equal("type-err:E1003: literal 256 is out of range for u8")
+        expect(run_pure_hir_interp("fn main() -> i64:\n    var arr: [u8] = [0]\n    arr[0] = -1\n    0\n")).to_equal("type-err:E1003: literal -1 is out of range for u8")
+        expect(run_pure_hir_interp("fn main() -> i64:\n    var arr: [u8] = [0]\n    arr[0..1] = [257]\n    0\n")).to_equal("type-err:E1003: literal 257 is out of range for u8")
+
+    it "rejects out-of-range plain Assign to local, module global, and struct field":
+        step("Reject out-of-range plain assignments on declared local, global, and struct field")
+        expect(run_pure_hir_interp("fn main() -> i64:\n    var x: i8 = 0\n    x = 128\n    0\n")).to_equal("type-err:E1003: literal 128 is out of range for i8")
+        expect(run_pure_hir_interp("var G_BYTE: u8 = 0\nfn main() -> i64:\n    G_BYTE = 256\n    0\n")).to_equal("type-err:E1003: literal 256 is out of range for u8")
+        expect(run_pure_hir_interp("struct Box:\n    n: u8\nfn main() -> i64:\n    var b = Box(n: 0)\n    b.n = 256\n    0\n")).to_equal("type-err:E1003: literal 256 is out of range for u8")
+
+    it "rejects out-of-range call arguments and narrow returns with E1003":
+        step("Reject overflowing positional, named, method, static call arguments and return values")
+        expect(run_pure_hir_interp("fn take(x: u8) -> i64:\n    0\nfn main() -> i64:\n    take(256)\n")).to_equal("type-err:E1003: literal 256 is out of range for u8")
+        expect(run_pure_hir_interp("fn take(x: u8) -> i64:\n    0\nfn main() -> i64:\n    take(x: -1)\n")).to_equal("type-err:E1003: literal -1 is out of range for u8")
+        expect(run_pure_hir_interp("struct Meter:\n    v: i64\nimpl Meter:\n    static fn make(n: u8) -> Meter:\n        Meter(v: 0)\n    fn sample(wide: u16, narrow: u8) -> i64:\n        0\nfn main() -> i64:\n    val m = Meter.make(255)\n    m.sample(narrow: 256, wide: 1024)\n")).to_equal("type-err:E1003: literal 256 is out of range for u8")
+        expect(run_pure_hir_interp("struct Meter:\n    v: i64\nimpl Meter:\n    static fn make(n: u8) -> Meter:\n        Meter(v: 0)\nfn main() -> i64:\n    val m = Meter.make(256)\n    0\n")).to_equal("type-err:E1003: literal 256 is out of range for u8")
+        expect(run_pure_hir_interp("fn bad_tail() -> i8:\n    128\nfn main() -> i64:\n    bad_tail() as i64\n")).to_equal("type-err:E1003: literal 128 is out of range for i8")
+        expect(run_pure_hir_interp("fn bad_ret() -> i8:\n    return -129\nfn main() -> i64:\n    bad_ret() as i64\n")).to_equal("type-err:E1003: literal -129 is out of range for i8")
+
+    it "enforces E1003 on hand-built HirModule without HirLowering":
+        step("Construct a direct HirModule with Let, Assign, Optional, Array, and Call nodes and interpret it")
+        val sp = Span.default()
+        val u8_ty = HirType(kind: HirTypeKind.Int(8, false), span: sp)
+        val i64_ty = HirType(kind: HirTypeKind.Int(64, true), span: sp)
+        val opt_u8_ty = HirType(kind: HirTypeKind.Optional(u8_ty), span: sp)
+        val arr_u8_ty = HirType(kind: HirTypeKind.Array(u8_ty, None), span: sp)
+
+        var syms = SymbolTable.new()
+        val take_sym = syms.define("take_byte", SymbolKind.Function, None, sp, Visibility.Public, false, None)
+        val param_sym = syms.define("b", SymbolKind.Parameter, Some(u8_ty), sp, Visibility.Private, false, None)
+        val main_sym = syms.define("main", SymbolKind.Function, None, sp, Visibility.Public, false, None)
+        val x_sym = syms.define("x", SymbolKind.Variable, Some(u8_ty), sp, Visibility.Private, true, None)
+
+        val zero_lit = HirExpr(kind: HirExprKind.IntLit(0, None), has_type_: false, type_: i64_ty, span: sp)
+        val bad_256 = HirExpr(kind: HirExprKind.IntLit(256, None), has_type_: false, type_: i64_ty, span: sp)
+        val some_var = HirExpr(kind: HirExprKind.NamedVar(SymbolId.new(999), "Some"), has_type_: false, type_: opt_u8_ty, span: sp)
+        val some_bad = HirExpr(kind: HirExprKind.Call(some_var, [HirCallArg(has_name: false, name: "", value: bad_256, span: sp)], []), has_type_: false, type_: opt_u8_ty, span: sp)
+        val arr_bad = HirExpr(kind: HirExprKind.ArrayLit([bad_256], None), has_type_: false, type_: arr_u8_ty, span: sp)
+
+        val take_fn = HirFunction(
+            symbol: take_sym, name: "take_byte", type_params: [],
+            params: [HirParam(symbol: param_sym, name: "b", type_: u8_ty, has_default: false, default: zero_lit, span: sp, is_mutable: false)],
+            return_type: i64_ty, body: HirBlock(stmts: [], has: true, value: zero_lit, span: sp),
+            effects: [], visibility: Visibility.Public, is_async: false, is_static: false, is_public: true, is_method: false,
+            is_mutable: false, is_const: false, is_extern: false, func_attr: FunctionAttr.default(), has_suspension: false,
+            has_doc_comment: false, doc_comment: "", span: sp, is_gpu_kernel: false, gpu_target: "", gpu_backend_order: "",
+            is_generic_template: false
+        )
+
+        # Case A: direct Let with Optional Some(256)
+        val main_opt = HirFunction(
+            symbol: main_sym, name: "main", type_params: [], params: [], return_type: i64_ty,
+            body: HirBlock(stmts: [HirStmt(kind: HirStmtKind.Let(x_sym, opt_u8_ty, some_bad), span: sp)], has: true, value: zero_lit, span: sp),
+            effects: [], visibility: Visibility.Public, is_async: false, is_static: false, is_public: true, is_method: false,
+            is_mutable: false, is_const: false, is_extern: false, func_attr: FunctionAttr.default(), has_suspension: false,
+            has_doc_comment: false, doc_comment: "", span: sp, is_gpu_kernel: false, gpu_target: "", gpu_backend_order: "",
+            is_generic_template: false
+        )
+        var fns_a: Dict<SymbolId, HirFunction> = {}
+        fns_a[main_sym] = main_opt
+        val mod_a = HirModule(name: "direct_opt", path: "direct_opt.spl", imports: [], exports: [], domain_blocks: [], symbols: syms, functions: fns_a, gpu_function_targets: {}, gpu_function_backend_orders: {}, classes: {}, structs: {}, enums: {}, bitfields: {}, traits: {}, impls: [], constants: {}, static_asserts: [], aop_advices: [], di_bindings: [], arch_rules: [], mock_decls: [], types: [])
+        val res_a = InterpreterBackendImpl.new().interpret_hir_module(mod_a)
+        expect(res_a.is_err()).to_equal(true)
+        expect(res_a.unwrap_err().message).to_equal("E1003: literal 256 is out of range for u8")
+
+        # Case B: direct Let with [u8] = [256]
+        val main_arr = HirFunction(
+            symbol: main_sym, name: "main", type_params: [], params: [], return_type: i64_ty,
+            body: HirBlock(stmts: [HirStmt(kind: HirStmtKind.Let(x_sym, arr_u8_ty, arr_bad), span: sp)], has: true, value: zero_lit, span: sp),
+            effects: [], visibility: Visibility.Public, is_async: false, is_static: false, is_public: true, is_method: false,
+            is_mutable: false, is_const: false, is_extern: false, func_attr: FunctionAttr.default(), has_suspension: false,
+            has_doc_comment: false, doc_comment: "", span: sp, is_gpu_kernel: false, gpu_target: "", gpu_backend_order: "",
+            is_generic_template: false
+        )
+        var fns_b: Dict<SymbolId, HirFunction> = {}
+        fns_b[main_sym] = main_arr
+        val mod_b = HirModule(name: "direct_arr", path: "direct_arr.spl", imports: [], exports: [], domain_blocks: [], symbols: syms, functions: fns_b, gpu_function_targets: {}, gpu_function_backend_orders: {}, classes: {}, structs: {}, enums: {}, bitfields: {}, traits: {}, impls: [], constants: {}, static_asserts: [], aop_advices: [], di_bindings: [], arch_rules: [], mock_decls: [], types: [])
+        val res_b = InterpreterBackendImpl.new().interpret_hir_module(mod_b)
+        expect(res_b.is_err()).to_equal(true)
+        expect(res_b.unwrap_err().message).to_equal("E1003: literal 256 is out of range for u8")
+
+        # Case C: direct Assign x = 256 on var x: u8 = 0, then Call take_byte(256)
+        val x_ref = HirExpr(kind: HirExprKind.Var(x_sym), has_type_: false, type_: u8_ty, span: sp)
+        val main_assign = HirFunction(
+            symbol: main_sym, name: "main", type_params: [], params: [], return_type: i64_ty,
+            body: HirBlock(
+                stmts: [
+                    HirStmt(kind: HirStmtKind.Let(x_sym, u8_ty, zero_lit), span: sp),
+                    HirStmt(kind: HirStmtKind.Assign(x_ref, None, bad_256), span: sp)
+                ],
+                has: true, value: zero_lit, span: sp
+            ),
+            effects: [], visibility: Visibility.Public, is_async: false, is_static: false, is_public: true, is_method: false,
+            is_mutable: false, is_const: false, is_extern: false, func_attr: FunctionAttr.default(), has_suspension: false,
+            has_doc_comment: false, doc_comment: "", span: sp, is_gpu_kernel: false, gpu_target: "", gpu_backend_order: "",
+            is_generic_template: false
+        )
+        var fns_c: Dict<SymbolId, HirFunction> = {}
+        fns_c[main_sym] = main_assign
+        val mod_c = HirModule(name: "direct_assign", path: "direct_assign.spl", imports: [], exports: [], domain_blocks: [], symbols: syms, functions: fns_c, gpu_function_targets: {}, gpu_function_backend_orders: {}, classes: {}, structs: {}, enums: {}, bitfields: {}, traits: {}, impls: [], constants: {}, static_asserts: [], aop_advices: [], di_bindings: [], arch_rules: [], mock_decls: [], types: [])
+        val res_c = InterpreterBackendImpl.new().interpret_hir_module(mod_c)
+        expect(res_c.is_err()).to_equal(true)
+        expect(res_c.unwrap_err().message).to_equal("E1003: literal 256 is out of range for u8")
+
+        val take_callee = HirExpr(kind: HirExprKind.NamedVar(take_sym, "take_byte"), has_type_: false, type_: i64_ty, span: sp)
+        val call_bad = HirExpr(kind: HirExprKind.Call(take_callee, [HirCallArg(has_name: false, name: "", value: bad_256, span: sp)], []), has_type_: false, type_: i64_ty, span: sp)
+        val main_call = HirFunction(
+            symbol: main_sym, name: "main", type_params: [], params: [], return_type: i64_ty,
+            body: HirBlock(stmts: [], has: true, value: call_bad, span: sp),
+            effects: [], visibility: Visibility.Public, is_async: false, is_static: false, is_public: true, is_method: false,
+            is_mutable: false, is_const: false, is_extern: false, func_attr: FunctionAttr.default(), has_suspension: false,
+            has_doc_comment: false, doc_comment: "", span: sp, is_gpu_kernel: false, gpu_target: "", gpu_backend_order: "",
+            is_generic_template: false
+        )
+        var fns_d: Dict<SymbolId, HirFunction> = {}
+        fns_d[take_sym] = take_fn
+        fns_d[main_sym] = main_call
+        val mod_d = HirModule(name: "direct_call", path: "direct_call.spl", imports: [], exports: [], domain_blocks: [], symbols: syms, functions: fns_d, gpu_function_targets: {}, gpu_function_backend_orders: {}, classes: {}, structs: {}, enums: {}, bitfields: {}, traits: {}, impls: [], constants: {}, static_asserts: [], aop_advices: [], di_bindings: [], arch_rules: [], mock_decls: [], types: [])
+        val res_d = InterpreterBackendImpl.new().interpret_hir_module(mod_d)
+        expect(res_d.is_err()).to_equal(true)
+        expect(res_d.unwrap_err().message).to_equal("E1003: literal 256 is out of range for u8")
+
+    it "validates omitted struct and class default narrow-integer fields with E1003":
+        step("Reject omitted overflowing struct/class field defaults while allowing explicit overrides")
+        expect(run_pure_hir_interp("struct BadDefault:\n    n: u8 = 256\nfn main() -> i64:\n    val b = BadDefault()\n    0\n")).to_equal("type-err:E1003: literal 256 is out of range for u8")
+        expect(run_pure_hir_interp("class BadClassDefault:\n    n: u8 = -1\nfn main() -> i64:\n    val b = BadClassDefault()\n    0\n")).to_equal("type-err:E1003: literal -1 is out of range for u8")
+        expect(run_pure_hir_interp("struct BadDefault:\n    n: u8 = 256\nfn main() -> i64:\n    val b = BadDefault(n: 7)\n    b.n as i64\n")).to_equal("ok-int:7")
+
+        # Direct StructLit path (fill_struct_lit_defaults) without HirLowering
+        val lit_parsed = parse_full_frontend("struct BadLit:\n    n: u8 = 256\nfn main() -> i64:\n    0\n", "testdata/direct_struct_lit.spl", "direct_struct_lit", Logger(level: 0))
+        var lit_lowering = HirLowering.with_filename("testdata/direct_struct_lit.spl")
+        val lit_hir = lit_lowering.lower_module(lit_parsed)
+        var s_sym_opt: SymbolId? = None
+        for sk in lit_hir.structs.keys():
+            val sd: HirStruct = lit_hir.structs[sk]
+            if sd.name == "BadLit":
+                s_sym_opt = Some(sd.symbol)
+                break
+        val s_sym = s_sym_opt.unwrap()
+        val sp = Span.default()
+        val i64_ty = HirType(kind: HirTypeKind.Int(64, true), span: sp)
+        val zero_lit = HirExpr(kind: HirExprKind.IntLit(0, None), has_type_: false, type_: i64_ty, span: sp)
+        val s_ty = HirType(kind: HirTypeKind.Named(s_sym, []), span: sp)
+        val s_lit = HirExpr(kind: HirExprKind.StructLit(s_ty, []), has_type_: false, type_: s_ty, span: sp)
+        var main_fn_opt: HirFunction? = None
+        for fk in lit_hir.functions.keys():
+            val fd: HirFunction = lit_hir.functions[fk]
+            if fd.name == "main":
+                main_fn_opt = Some(fd)
+                break
+        var main_fn = main_fn_opt.unwrap()
+        main_fn.body = HirBlock(stmts: [HirStmt(kind: HirStmtKind.Expr(s_lit), span: sp)], has: true, value: zero_lit, span: sp)
+        var fns_map: Dict<SymbolId, HirFunction> = {}
+        fns_map[main_fn.symbol] = main_fn
+        val mod_lit = HirModule(
+            name: lit_hir.name, path: lit_hir.path, imports: [], exports: [], domain_blocks: [],
+            symbols: lit_hir.symbols, functions: fns_map, gpu_function_targets: {}, gpu_function_backend_orders: {},
+            classes: {}, structs: lit_hir.structs, enums: {}, bitfields: {}, traits: {}, impls: [],
+            constants: {}, static_asserts: [], aop_advices: [], di_bindings: [], arch_rules: [], mock_decls: [], types: []
+        )
+        val res_lit = InterpreterBackendImpl.new().interpret_hir_module(mod_lit)
+        expect(res_lit.is_err()).to_equal(true)
+        expect(res_lit.unwrap_err().message).to_equal("E1003: literal 256 is out of range for u8")

@@ -1,0 +1,154 @@
+# Round-robin CI (scripts/ci/rr/rr.shs). Guide: doc/07_guide/infra/round_robin_ci.md
+#
+# One Linux host keeps cycling over the TIPS of the branches below:
+#   build round robin -> essential targets first, then apps/libs, branches take turns
+#   test round robin  -> test lanes once their build deps passed for that commit
+# A target's result is keyed by the git tree hashes of its `inputs` (+ deps, command,
+# platform env): when the inputs did not change, the stored result and binaries are
+# reused and nothing rebuilds. Every result is recorded per commit, so
+# `rr.shs ranges` prints last-good..first-bad and `rr.shs bisect` narrows it.
+#
+# Placeholders in run/collect/common_test: {triple} {exe} {out} {jobs} {ws} {run}
+# {smoke} {bin:<dep>} {art:<dep>}. A dep written `name@host` uses the host platform.
+
+ci:
+    repo: https://github.com/ormastes/simple
+    branches: main release/*
+    host_platform: x86_64-unknown-linux-gnu
+    # Background processes on this host: build_workers + test_workers (+ any_workers)
+    # heavy jobs, plus a scheduler and a gh poller (both light). Each worker gets
+    # ncpu / workers build jobs, so raising the counts does not oversubscribe CPUs.
+    build_workers: 2
+    test_workers: 2
+    any_workers: 0
+    # GitHub Actions jobs in flight at once (MSVC + macOS platforms below).
+    remote_slots: 4
+    # Never slow PRs: dispatch nothing while a pull_request run waits for a
+    # runner, or while more than gh_max_queued runs are queued on the repo.
+    gh_yield_to_pr: 1
+    gh_max_queued: 0
+    # Local jobs run under nice 19 + ionice idle.
+    low_priority: 1
+    poll_seconds: 120
+    gh_poll_seconds: 60
+    gh_workflow: rr-remote-build.yml
+    gh_dispatch_ref: main
+    timeout: 21600
+    history_depth: 400
+    # Commits of history fetched per branch (0 = full). Must cover history_depth.
+    fetch_depth: 500
+    clean_workspace: 0
+    state_dir: build/ci-rr
+    common_test: sh scripts/ci/rr/common-tests.shs {out} {triple} --run '{run}' --smoke '{smoke}'
+
+# ---------------------------------------------------------------- platforms --
+# Same stable set as config/ci_platform_tiers.sdn (+ x86_64 macOS, experimental).
+# runner local = this Linux host (linux-cross family); gh = GitHub-hosted native runner.
+# run: native | none | <wrapper command used to execute target binaries>
+
+platform x86_64-unknown-linux-gnu:
+    runner: local
+    run: native
+
+platform aarch64-unknown-linux-gnu:
+    runner: local
+    requires: command -v clang && command -v ld.lld
+    run: none
+
+platform x86_64-pc-windows-gnu:
+    runner: local
+    requires: ls -d "$HOME"/.simple/toolchains/llvm-mingw-*-ucrt-x86_64
+    run: none
+
+platform x86_64-pc-windows-msvc:
+    runner: gh
+    gh_runner: windows-latest
+
+platform aarch64-apple-darwin:
+    runner: gh
+    gh_runner: macos-15
+
+platform x86_64-apple-darwin:
+    runner: gh
+    gh_runner: macos-15-intel
+
+# ------------------------------------------------------- essential (build) --
+# compiler: Rust seed -> Stage 2 -> release compiler/interpreter/loader, test
+# runner and build runner (bootstrap phases 1..4).
+target compiler:
+    tier: essential
+    kind: build
+    platforms: all
+    inputs: src/compiler src/compiler_rust src/runtime src/lib src/compositions src/plugins/backends scripts/bootstrap scripts/lib config/bootstrap config/build VERSION
+    run: sh scripts/bootstrap/bootstrap.shs --from=1 --to=4 --release-only --product=slim-compiler --target={triple} --output={out} --jobs={jobs}
+    collect: bin/release/{triple}
+    bin: simple{exe}
+    smoke: simple
+
+# essentials: phase 5 essential executables, built from that commit's compiler.
+target essentials:
+    tier: essential
+    kind: build
+    platforms: all
+    deps: compiler
+    inputs: src/app src/lib scripts/bootstrap/phase5.shs scripts/check/check-bootstrap-essential-apps.shs
+    run: mkdir -p bin/release/{triple} && cp -R {art:compiler}/. bin/release/{triple}/ && sh scripts/bootstrap/bootstrap.shs --from=5 --to=5 --target={triple} --output={out} --jobs={jobs}
+    collect: essentials
+    timeout: 7200
+
+# ------------------------------------------------------- apps/libs (build) --
+target configc:
+    tier: other
+    kind: build
+    platforms: x86_64-unknown-linux-gnu x86_64-pc-windows-msvc aarch64-apple-darwin
+    deps: compiler
+    inputs: src/app/configc src/lib targets.sdn
+    run: {bin:compiler} build --target=//config:configc
+    collect: build/targets/configc
+    bin: simple-configc{exe}
+    timeout: 3600
+
+target provider_cli:
+    tier: other
+    kind: build
+    platforms: x86_64-unknown-linux-gnu x86_64-pc-windows-msvc aarch64-apple-darwin
+    deps: compiler
+    inputs: src/app/provider_cli src/providers src/lib targets.sdn
+    run: {bin:compiler} build --target=//provider:provider_cli
+    collect: build/targets/provider_cli
+    bin: simple-provider-cli{exe}
+    timeout: 3600
+
+# --------------------------------------------------------------- tests -----
+# Whole-repository test lanes (common tests), run with that commit's compiler.
+target test-unit:
+    tier: essential
+    kind: test
+    platforms: x86_64-unknown-linux-gnu x86_64-pc-windows-msvc aarch64-apple-darwin
+    deps: compiler
+    inputs: src test/00_unit test/01_unit config/simple.test.sdn scripts/check/run-whole-test-lanes.shs
+    run: sh scripts/check/run-whole-test-lanes.shs --lane unit --compiler {bin:compiler} --results-dir {out}
+
+target test-sspec:
+    tier: essential
+    kind: test
+    platforms: x86_64-unknown-linux-gnu x86_64-pc-windows-msvc aarch64-apple-darwin
+    deps: compiler
+    inputs: src test config/simple.test.sdn scripts/check/run-whole-test-lanes.shs
+    run: sh scripts/check/run-whole-test-lanes.shs --lane sspec --compiler {bin:compiler} --results-dir {out}
+
+target test-md:
+    tier: other
+    kind: test
+    platforms: host
+    deps: compiler
+    inputs: src doc config/sdoctest.sdn scripts/check/run-whole-test-lanes.shs
+    run: sh scripts/check/run-whole-test-lanes.shs --lane md --compiler {bin:compiler} --results-dir {out}
+
+target test-comment:
+    tier: other
+    kind: test
+    platforms: host
+    deps: compiler
+    inputs: src scripts/check/run-whole-test-lanes.shs
+    run: sh scripts/check/run-whole-test-lanes.shs --lane comment --compiler {bin:compiler} --results-dir {out}

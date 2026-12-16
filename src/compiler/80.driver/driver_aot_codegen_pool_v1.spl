@@ -17,7 +17,8 @@ use std.nogc_sync_mut.io.native_tool_authority_v1.{native_tool_strict_requested_
 use std.nogc_sync_mut.io.sysinfo_ops.{cpu_count_checked}
 use compiler.backend.backend_helpers.{llvm_module_ir_to_path_v1, llvm_module_llc_argv_v1}
 use compiler.backend.llvm_backend_tools.{
-    llvm_object_llc_v1, llvm_object_tool_for_v1, llvm_object_tool_v1}
+    llvm_object_tool_pick_v1,
+    extract_symbols_nm_checked_v1}
 use compiler.backend.linker.linker_wrapper.{write_elf_bytes_to_file}
 use compiler.driver.driver_types.{
     FrozenNativeModuleCapsuleV1, FrozenNativeModuleCapsuleBatchV1,
@@ -46,6 +47,27 @@ pub fn driver_native_capsule_inputs_valid_v1(
         and capsule.is_release == is_release
         and capsule.provider_receipt_hash == provider_receipt_hash
 
+# Strict native tool admission: the serial lane runs the admitted nm over
+# every object and fails the module when nm fails. A pooled object must pass
+# that same check before it is published; false sends the module back to the
+# serial lane, which recompiles it and reports the strict nm failure in full.
+# LLVM bitcode objects (LTO) are exempt exactly as in the serial lane.
+# reason: internal driver pool helper returning admission flag
+@allow(primitive_api)
+pub fn _driver_codegen_pool_strict_symbol_check_v1(obj_path: text, bytes: [u8]) -> bool:
+    if not native_tool_strict_requested_v1():
+        return true
+    if bytes.len() >= 4:
+        val b0 = bytes[0]
+        val b1 = bytes[1]
+        val b2 = bytes[2]
+        val b3 = bytes[3]
+        if (b0 == 0x42 and b1 == 0x43 and b2 == 0xC0 and b3 == 0xDE) or (b0 == 0xDE and b1 == 0xC0 and b2 == 0x17 and b3 == 0x0B):
+            return true
+    match extract_symbols_nm_checked_v1(obj_path):
+        case Ok(_): true
+        case Err(_): false
+
 # Copy a pooled object to its capsule path through the serial lane's own
 # writer (write_elf_bytes_to_file), so the published bytes are identical.
 # reason: internal driver pool helper returning publication success flag
@@ -54,6 +76,8 @@ pub fn _driver_codegen_pool_publish_object_v1(staged_path: text, obj_path: text)
     match file_read_bytes_result(staged_path):
         case Ok(bytes):
             if bytes.len() == 0:
+                return false
+            if not _driver_codegen_pool_strict_symbol_check_v1(staged_path, bytes):
                 return false
             match write_elf_bytes_to_file(obj_path, bytes):
                 case Ok(_):
@@ -85,6 +109,16 @@ pub fn _driver_codegen_pool_publish_object_v1(staged_path: text, obj_path: text)
 @allow(primitive_api)
 pub fn _driver_codegen_pool_lane_reason_v1(backend_name: text, is_release: bool,
         backend_session_present: bool, plugin_path: text) -> text:
+    val (pick_llc, pick_tool) = llvm_object_tool_pick_v1()
+    _driver_codegen_pool_lane_reason_for_tool_v1(backend_name, is_release,
+        backend_session_present, plugin_path, pick_llc, pick_tool)
+
+# Same predicate over an already-resolved (llc, tool) pair, so the prefetch
+# driver admits and runs with one tool answer.
+# reason: internal codegen pool admission predicate over backend flags
+@allow(primitive_api)
+pub fn _driver_codegen_pool_lane_reason_for_tool_v1(backend_name: text, is_release: bool,
+        backend_session_present: bool, plugin_path: text, pool_llc: text, pool_tool: text) -> text:
     if (env_get_nullable(NATIVE_CODEGEN_POOL_ENV_V1) ?? "") == "0":
         return "{NATIVE_CODEGEN_POOL_ENV_V1}=0"
     if plugin_path != "":
@@ -97,7 +131,7 @@ pub fn _driver_codegen_pool_lane_reason_v1(backend_name: text, is_release: bool,
     val pool_lto = (env_get_nullable("SIMPLE_NATIVE_BUILD_LTO") ?? "").trim().to_lower()
     val pool_dbg_storage = (env_get_nullable("SIMPLE_NATIVE_BUILD_DEBUG_STORAGE") ?? "").trim().to_lower()
     val pool_dbg_info = (env_get_nullable("SIMPLE_NATIVE_BUILD_DEBUG_INFO") ?? "").trim().to_lower()
-    if (pool_lto == "thin" or pool_lto == "full" or pool_dbg_storage == "split-dwarf" or (pool_dbg_info != "" and pool_dbg_info != "none")) and llvm_object_llc_v1() != "":
+    if (pool_lto == "thin" or pool_lto == "full" or pool_dbg_storage == "split-dwarf" or (pool_dbg_info != "" and pool_dbg_info != "none")) and pool_llc != "":
         return "LTO/split-dwarf/debug-info requires clang serial validation"
     # llvm_module_ir_to_path_v1 wraps every module's IR emission in a per-module
     # transient scope by default and when SIMPLE_CODEGEN_MODULE_SCOPE=1, so explicit
@@ -106,9 +140,12 @@ pub fn _driver_codegen_pool_lane_reason_v1(backend_name: text, is_release: bool,
         return "SIMPLE_LLVM_BITCODE_DEBUG=1"
     if (env_get_nullable("SIMPLE_BOOTSTRAP_EMPTY_NATIVE_OBJ") ?? "") == "1":
         return "SIMPLE_BOOTSTRAP_EMPTY_NATIVE_OBJ=1"
-    if native_tool_strict_requested_v1():
-        return "strict native tool admission (nm symbol check runs in the serial lane)"
-    if llvm_object_tool_v1() == "":
+    # Strict admission: the pool resolves its tool exactly as the serial lane
+    # does (admitted llc, else a clang passing the GNU-driver check via
+    # llvm_object_tool_choice_v1); every pooled object still gets the strict nm check.
+    if pool_tool == "":
+        if native_tool_strict_requested_v1():
+            return "strict native tool admission found no admitted llc or GNU-driver clang"
         return "llc not found"
     ""
 
@@ -193,8 +230,10 @@ pub fn _driver_codegen_pool_prefetch_v1(batch: FrozenNativeModuleCapsuleBatchV1,
         provider_receipt_hash: text, backend_session_present: bool,
         plugin_path: text, requested_threads: i64, names: [text]) -> {text: text}:
     var prefetched: {text: text} = {}
-    val lane_reason = _driver_codegen_pool_lane_reason_v1(backend_name, is_release,
-        backend_session_present, plugin_path)
+    # One tool resolution for admission AND the run (a miss is kept, not re-probed).
+    val (pool_llc, pool_tool) = llvm_object_tool_pick_v1()
+    val lane_reason = _driver_codegen_pool_lane_reason_for_tool_v1(backend_name, is_release,
+        backend_session_present, plugin_path, pool_llc, pool_tool)
     host_limits_cache_reset_v1()
     val cap = host_capacity_probe_v1()
     val detected_raw = match cpu_count_checked():
@@ -261,10 +300,8 @@ pub fn _driver_codegen_pool_prefetch_v1(batch: FrozenNativeModuleCapsuleBatchV1,
         return prefetched
     print "[NATIVE] codegen: {names.len()} uncached module(s), concurrency={workers} (process pool: {workers} llc workers, IR translation serial in this process; {admission_detail})"
     stdout_flush()
-    # Resolve the tool once: every job's argv is built for this same answer.
-    val pool_llc = llvm_object_llc_v1()
     val pool_slot_ceiling = if requested_threads > 0 and requested_threads < host_cpus: requested_threads else: host_cpus
-    val result = native_codegen_pool_run_v1(llvm_object_tool_for_v1(pool_llc), names, workers, stage_root, ledger,
+    val result = native_codegen_pool_run_v1(pool_tool, names, workers, stage_root, ledger,
         fn(job_index: i64, ir_path: text, obj_path: text) -> [text]: _driver_codegen_pool_emit_v1(batch, backend_name, target, is_release,
             opt_level, provider_receipt_hash, names, job_index, ir_path, obj_path, pool_llc),
         pool_slot_ceiling,
@@ -294,6 +331,8 @@ pub fn _driver_codegen_pool_cleanup_v1(prefetched: {text: text}):
 
 export driver_native_capsule_inputs_valid_v1
 export _driver_codegen_pool_publish_object_v1
+export _driver_codegen_pool_strict_symbol_check_v1
 export _driver_codegen_pool_lane_reason_v1
+export _driver_codegen_pool_lane_reason_for_tool_v1
 export _driver_codegen_pool_prefetch_v1
 export _driver_codegen_pool_cleanup_v1

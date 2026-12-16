@@ -222,3 +222,21 @@ Direct compiler-library evaluation reproduced the private import error
 and the extra database row. With the fix, a mixed record round-tripped
 with the real failures intact and a rejected selection produced zero
 database rows and exit status 2. The full runner fixture remains unrun.
+
+## 2026-12-14 Linux Stage 2 resume evidence
+
+The isolated resume fixture initially failed reading the absent optional
+exemption list, then stopped on the two-argument text index lookup in the
+checkpoint reader. With both repairs, retained Stage 2 bccfa45a5d89 ran
+the production runner and checkpoint owner from a fresh directory without
+a repository configuration. The fixture printed `cover-resume-admission-ok`
+and exited 0. Three resume paths preserved 7 passed, 0 failed and 2 skipped.
+The unbound parallel checkpoint was refused and retained. The admitted
+fixture name includes `completed_files` to exercise the array-header fix.
+
+All four system_cover_scope_spec cases passed on the same compiler.
+The separate CLI contract stopped at its first invocation before dispatch.
+A minimal probe returned zero arguments from sys_get_args and process status
+0 despite returning 2 from main. The source has sys_get_args forwarding
+in interpreter_run_abi.spl. TODO 1294 requires a source-matched CLI and
+the legacy owner coverage migration. No exemptions were added.

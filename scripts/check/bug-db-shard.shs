@@ -50,11 +50,14 @@ seal_file() { csm_seal_file "$1" "$(shard_algo)" >/dev/null; }
 seal_state() { csm_state "$1" $(csm_fs_tags "$1") | awk '{print $1; exit}'; }
 
 shard_dir_of() { echo "$(dirname "$1")/db"; }
-shard_files() { # legacy -> sorted shard paths (may be empty)
+shard_files() ( # legacy -> sorted shard paths (may be empty)
     _d=$(shard_dir_of "$1")
-    [ -d "$_d" ] || return 0
-    find "$_d" -maxdepth 1 -name '*.sdn' -type f 2>/dev/null | LC_ALL=C sort
-}
+    [ -d "$_d" ] || { [ ! -e "$_d" ] && [ ! -L "$_d" ]; exit $?; }
+    _paths=$(mktemp) || exit 2
+    trap 'rm -f "$_paths"' 0
+    find "$_d" -maxdepth 1 -name '*.sdn' -type f >"$_paths" || exit 2
+    LC_ALL=C sort "$_paths"
+)
 
 AWK_ROWID='function rowid(s) { sub(/^[ \t]+/, "", s); sub(/,.*/, "", s); sub(/[ \t]+$/, "", s); return s }'
 
@@ -132,7 +135,7 @@ cmd_write() (
     if [ -e "$_new" ] || [ -L "$_new" ]; then
         [ -f "$_new" ] && [ ! -L "$_new" ] || die "invalid seal destination $_new"
     else
-        (set -C; : > "$_new") || die "cannot publish seal $_new"
+        (set -C; csm_anchor "$_out" > "$_new") || die "cannot publish seal $_new"
         _created=1
     fi
     if ! mv -f "$_work" "$_out"; then
@@ -150,16 +153,21 @@ rows_of() { # merged file -> "id<TAB>table<TAB>line", sorted
     awk "$AWK_ROWID"'
     /^[A-Za-z_]+ \|/ { t = $1; next }
     /^[ \t]+[^ \t#]/ { if (t != "" && t != "strings") print rowid($0) "\t" t "\t" $0; next }
-    /^[ \t]*$/ { t = "" }' "$1" | LC_ALL=C sort
+    /^[ \t]*$/ { t = "" }' "$1" > "$_diff/raw" || return 1
+    LC_ALL=C sort "$_diff/raw"
 }
 
-# changed: ids whose row set differs between two merged files.
-cmd_changed() {
-    _ra=$(mktemp); _rb=$(mktemp)
-    rows_of "$1" > "$_ra"; rows_of "$2" > "$_rb"
-    LC_ALL=C comm -3 "$_ra" "$_rb" | sed 's/^\t//' | cut -f1 | LC_ALL=C sort -u
-    rm -f "$_ra" "$_rb"
-}
+# Finish each producer before handing any IDs to a publishing caller.
+cmd_changed() (
+    _diff=$(mktemp -d) || die "changed: cannot create comparison directory"
+    trap 'rm -rf "$_diff"' 0
+    rows_of "$1" >"$_diff/a" || die "changed: cannot read $1"
+    rows_of "$2" >"$_diff/b" || die "changed: cannot read $2"
+    LC_ALL=C comm -3 "$_diff/a" "$_diff/b" >"$_diff/delta" || die "changed: comparison failed"
+    awk -F '\t' '{print ($1 == "" ? $2 : $1)}' "$_diff/delta" >"$_diff/ids" || die "changed: cannot extract ids"
+    LC_ALL=C sort -u "$_diff/ids" >"$_diff/result" || die "changed: cannot sort ids"
+    cat "$_diff/result" || die "changed: cannot emit ids"
+)
 
 # count: open-bug tally over the MERGED view (both bug tables, shards applied).
 # Prints "<table> <severity> <status> <n>" rows, then per-severity TOTAL rows
@@ -191,18 +199,34 @@ cmd_check() {
     _manifest=$(mktemp) || { echo "ERROR — nothing was checked (mktemp)"; return 2; }
     _hashes=$(mktemp) || { rm -f "$_manifest"; echo "ERROR — nothing was checked (mktemp)"; return 2; }
     _csm_list=$(mktemp) || { rm -f "$_manifest" "$_hashes"; echo "ERROR — nothing was checked (mktemp)"; return 2; }
-    shard_files "$_legacy" > "$_manifest"
-    _n=$(wc -l < "$_manifest" | tr -d ' ')
+    shard_files "$_legacy" > "$_manifest" || {
+        rm -f "$_manifest" "$_hashes" "$_csm_list"
+        echo "ERROR — nothing was checked (cannot list shards)"
+        return 2
+    }
+    _n=$(awk 'END {print NR}' "$_manifest") || {
+        rm -f "$_manifest" "$_hashes" "$_csm_list"
+        echo "ERROR — nothing was checked (cannot count shards)"
+        return 2
+    }
     _alg=$(shard_algo)
     if [ "$_n" -gt 0 ]; then
-        _list=$(cat "$_manifest")
+        _list=$(cat "$_manifest") || {
+            rm -f "$_manifest" "$_hashes" "$_csm_list"
+            echo "ERROR — nothing was checked (cannot read shard list)"
+            return 2
+        }
         # shellcheck disable=SC2086
         csm_hash_batch "$_alg" "$_hashes" $_list || { rm -f "$_manifest" "$_hashes" "$_csm_list"; echo "ERROR — nothing was checked (cannot hash shards)"; return 2; }
-        find "$_d" -maxdepth 1 -name '*.csm' 2>/dev/null | LC_ALL=C sort > "$_csm_list"
+        find "$_d" -maxdepth 1 -name '*.csm' > "$_csm_list" || {
+            rm -f "$_manifest" "$_hashes" "$_csm_list"
+            echo "ERROR — nothing was checked (cannot list seals)"
+            return 2
+        }
     fi
     _bad=$(awk -v manifest="$_manifest" -v hashes="$_hashes" -v csms="$_csm_list" -v alg="$_alg" "$AWK_ROWID"'
     BEGIN {
-        while ((getline c < csms) > 0) {
+        while ((read_c = (getline c < csms)) > 0) {
             if (c == "") continue
             base = c; sub(/.*\//, "", base)
             # Portable awk only: no {n} intervals (older mawk / busybox), and
@@ -219,12 +243,13 @@ cmd_check() {
                 else tags[stem] = tag
             }
         }
+        if (read_c < 0) exit 2
         close(csms)
         i = 0
-        while ((getline f < manifest) > 0) {
+        while ((read_f = (getline f < manifest)) > 0) {
             if (f == "") continue
             i++
-            if ((getline got < hashes) <= 0) got = ""
+            if ((getline got < hashes) <= 0) exit 2
             stem = f; sub(/.*\//, "", stem); sub(/\.sdn$/, "", stem)
             want = alg "_" got
             if (!(stem in tcnt)) {
@@ -236,7 +261,7 @@ cmd_check() {
                 bad = bad " " stem "(stale-seal)"
             }
             t = ""; mis = ""
-            while ((getline line < f) > 0) {
+            while ((read_line = (getline line < f)) > 0) {
                 if (line ~ /^[A-Za-z_]+ \|/) { t = line; sub(/ .*/, "", t); continue }
                 if (line ~ /^[ \t]*$/) { t = ""; continue }
                 if (t != "" && t != "strings" && line ~ /^[ \t]+[^ \t#]/) {
@@ -244,12 +269,14 @@ cmd_check() {
                     if (rid != stem) { mis = rid; break }
                 }
             }
+            if (read_line < 0) exit 2
             close(f)
             if (mis != "") bad = bad " " stem "(row-id=" mis ")"
         }
+        if (read_f < 0) exit 2
         close(manifest); close(hashes)
         printf "%s", bad
-    }')
+    }') || { rm -f "$_manifest" "$_hashes" "$_csm_list"; echo "ERROR — cannot read shard inventory"; return 2; }
     _merged=$(mktemp) || { rm -f "$_manifest" "$_hashes" "$_csm_list"; echo "ERROR — nothing was checked (cannot create merged view)"; return 2; }
     if ! cmd_merged "$_legacy" > "$_merged"; then
         rm -f "$_manifest" "$_hashes" "$_csm_list" "$_merged"
@@ -259,7 +286,7 @@ cmd_check() {
     _dup=$(awk "$AWK_ROWID"'
         /^bugs(_active)? \|/ { t = 1; next } /^[A-Za-z_]+ \|/ { t = 0; next }
         t && /^[ \t]+[^ \t#]/ { id = rowid($0); if (id in seen) print id; seen[id] = 1 }
-        /^[ \t]*$/ { t = 0 }' "$_merged" | LC_ALL=C sort -u | tr '\n' ' ')
+        /^[ \t]*$/ { t = 0 }' "$_merged") || { rm -f "$_manifest" "$_hashes" "$_csm_list" "$_merged"; echo "ERROR — duplicate check failed"; return 2; }
     rm -f "$_manifest" "$_hashes" "$_csm_list" "$_merged"
     [ -z "$_dup" ] || _bad="$_bad duplicate-bug-id:$_dup"
     if [ -n "$_bad" ]; then echo "FAIL — $_n shard(s) checked, offenders:$_bad"; return 1; fi
@@ -318,6 +345,27 @@ selftest() {
     _w=$(mktemp); awk '/^    b, P2, open/ { print "    b, P2, fixed, B, f, 1, , 2026-11-01, 2026-11-02, true"; next } { print }' "$_m" > "$_w"
     printf 'bug_scope |bug_id, scope, root_layer, note|\n    b, lib, 20, "n"\n\n' >> "$_w"
     [ "$(cmd_changed "$_m" "$_w")" = "b" ] || die "selftest: changed must name only b"
+    # Failed producers must never turn a partial view into publishable IDs.
+    mkdir "$_fx/bin" || die "selftest: cannot stage failed producers"
+    for _tool in awk comm sort find; do
+        cat >"$_fx/bin/$_tool" <<'FAILURE'
+#!/bin/sh
+echo reached >"$WITNESS"
+printf 'b\tbugs_active\tpartial\n'
+exit 7
+FAILURE
+        chmod +x "$_fx/bin/$_tool" || die "selftest: cannot enable $_tool"
+        set -- changed "$_m" "$_w"
+        if [ "$_tool" = find ]; then set -- merged "$_l"; fi
+        if PATH="$_fx/bin:$PATH" WITNESS="$_fx/$_tool.hit" sh "$HERE/bug-db-shard.shs" "$@" >"$_fx/output" 2>"$_fx/error"; then
+            die "selftest: accepted partial $_tool output"
+        fi
+        [ -s "$_fx/$_tool.hit" ] && [ ! -s "$_fx/output" ] || die "selftest: invalid failure control for $_tool"
+        mv "$_fx/bin/$_tool" "$_fx/$_tool.failed" || die "selftest: cannot retire $_tool control"
+    done
+    if cmd_changed "$_fx/missing" "$_w" >"$_fx/output" 2>"$_fx/error" || [ -s "$_fx/output" ]; then
+        die "selftest: missing input yielded publishable changes"
+    fi
     cmd_write b "$_w" "$_l" >/dev/null || die "selftest: write"
     [ "$(seal_state "$_fx/db/b.sdn")" = OK ] || die "selftest: written shard must carry a verifying .csm seal"
     _saved="$_fx/b-prior.sdn"; cp "$_fx/db/b.sdn" "$_saved" || die "selftest: snapshot b"

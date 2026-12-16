@@ -1,7 +1,8 @@
 # Borrow check: "spurious errors on trivial code" REFUTED; two fail-opens found instead
 
 **Date:** 2026-08-08
-Status: OPEN (P2)
+Status: closed (P2) — verified 2026-12-14 on simple-bootstrap-1.0.0-rc.74-linux-aarch64
+Earlier status: OPEN (P2); 2026-11-25 Status: CLOSED for the two filed driver fail-opens.
 Status re-verified 2026-08-17 by source inspection (triage shard 00).
 **Area:** `src/compiler/55.borrow/borrow_check/`, `src/compiler/80.driver/`
 
@@ -299,3 +300,16 @@ already refuted (2026-08-08). Fail-open #3 (zero-source
 `load_sources_impl()` returning true) remains a separately-scoped,
 unisolated issue as recorded above. Status: CLOSED for the two filed driver
 fail-opens.
+
+## Wave 7 Lane 1 Verification Receipt (2026-12-14, rc-74)
+
+- Status: `closed` (`P2`).
+- Fix ancestor check: `9bdae239a3` (`946e4aacc6d`) is an ancestor of `da3618d33f3e1bd44482cfab9abe8398bf0c1505` (`rc-74` digest `ffd2e43618884402d13a46895a3d9c4369015f5a6ecba1900bdc92e72235f857`).
+- Source `@workaround` check: zero `@workaround` / `# WORKAROUND` markers for this bug remain in `src/`.
+- Interpreter specs (`SIMPLE_BIN=$RC74_SIMPLE`, `--mode=interpreter`):
+  - `reproducer=test/01_unit/compiler/driver/aot_borrow_gate_fail_closed_spec.spl`: PASS (`6/6`; fulfills the behavioral run previously owed on `release/1.0.0`).
+  - `prevention=test/01_unit/compiler/borrow/borrow_check_spec.spl`: PASS (`13/13`).
+  - `test/01_unit/compiler/borrow/lifetime_spec.spl`: PASS (`15/15`).
+  - Note: `test/01_unit/compiler/semantics/borrow_check_conflict_spec.spl` ran `11/21` (`10` stale source-text grep failures expecting unqualified `case Local(` / `case Deref:` instead of `case PlaceBase.Local(` / `case PlaceElem.Deref:` in `borrow_graph.spl`).
+- Native `rc-74` LLVM `--entry-closure` positive probe (`probe_borrow_pos.spl`): PASS (`build 24.80s` / peak RSS `461080 KiB` / `exit=0`, `run exit=0`, `borrow pos ok y=42`).
+- Fail-open #3 (`load_sources_impl()` zero-source) was separately scoped and resolved in `doc/08_tracking/bug/absolute_path_entry_asymmetry_native_build_and_test_2026-08-09.md`.

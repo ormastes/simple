@@ -116,6 +116,11 @@ re-expressed over `rt_rc_*` in a later version.
 
 ## 5. Compiler surface
 
+The following sketch describes the intended ownership model. As of 2026-12-14,
+`BuildSession` stores the heap ID. An inactive session reads neither compiler
+store. The HIR and MIR modules own their canonical stores, and the session
+updates their flags at startup and resets them after a successful end.
+
 ```
 class BuildSession:                    # src/compiler/80.driver/session/build_session.spl
     heap: u32                          # S

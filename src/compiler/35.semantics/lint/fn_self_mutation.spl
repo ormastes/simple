@@ -1,0 +1,481 @@
+# Plain-`fn` Self-Mutation Lint (fn-self ruling 2026-12-14)
+#
+# W-FN-SELF-STORE    a store through `self` (field, index, nested, compound)
+#                    inside a plain `fn` method of a STRUCT          WARNING
+# W-FN-SELF-MUTATOR  a mutator call (push/pop/clear/insert/remove/...) on a
+#                    `self` field whose result is discarded, inside a plain
+#                    `fn` method of a STRUCT                         WARNING
+# W-FN-SELF-CLASS-STORE  a store through `self` inside a plain `fn` method
+#                    of a CLASS (todo 1456): visible to the caller, but it
+#                    breaches the "`fn` is non-mutating" contract    WARNING
+#                    Mutator calls on class fields write through and are
+#                    not flagged.
+#
+# A struct `fn` method receives `self` as a value copy
+# (doc/07_guide/quick_reference/syntax_quick_reference.md:1828-1838); only a
+# `me` method writes back. The strict seed already refuses the STORE shape
+# (E1052, src/compiler_rust/compiler/src/hir/lower/memory_check.rs
+# check_self_mutation_in_fn_method), but the native/run lanes compile with
+# `lenient_types` and skip it, so the tree still carries sites. This rule
+# names every site the planned exemption flip will refuse, plus the MUTATOR
+# shape E1052 never sees, so they can migrate to `me` first.
+#
+# STORE mirrors seed `is_self_mutation` exactly: any `.field` / `[index]`
+# chain rooted at `self` followed by `=` or a compound assignment — including
+# chains that pass through a class-typed field (those write through a shared
+# reference today, but E1052 is syntactic and will refuse them too).
+#
+# MUTATOR discard rule (decided 2026-12-14):
+#   flagged   `self.f.push(x)` as a statement (incl. `_ = ...` / `val _ = ...`),
+#             unless it is the tail expression of a fn with a declared return
+#             type (then its value is the result, a functional form);
+#   flagged   an element-returning mutator (pop/remove/take/...) bound to a
+#             name (`val top = self.f.pop()`): the value is used but the shrink
+#             of `self.f` is lost;
+#   silent    any other expression use (`X(f: self.f.push(x))`, `return ...`,
+#             the right side of a `self.f = ...` store — that line is a STORE).
+#
+# Scope / blind spots (text scan, like OPTME001): one statement per line;
+# `if c: self.x = v` one-liners, stores inside lambdas, and stores through a
+# local alias of a self field are not seen. Type kind comes from `struct` /
+# `class` declarations: `check_fn_self_mutation_source` only knows the kinds
+# declared in its own file (an `impl X` for a type declared elsewhere is
+# skipped); the repo-wide scanner `src/app/fn_self_lint/fn_self_scan.spl`
+# supplies a cross-file index.
+
+@allow(primitive_api) # reason: line_num is a plain 1-based source line, the same shape as OptionMeCallWarning.line_num
+pub struct FnSelfMutationWarning:
+    code: text
+    severity: text
+    message: text
+    hint: text
+    type_name: text
+    method: text
+    target: text
+    line_num: i64
+    file_path: text
+
+    fn fmt() -> text:
+        "[{self.code}] {self.severity}: {self.file_path}:{self.line_num} — {self.message} — {self.hint}"
+
+# ============================================================================
+# Text helpers
+# ============================================================================
+
+fn _fs_is_ident_char(ch: text) -> bool:
+    if ch == "_":
+        return true
+    val is_lower = ch >= "a" and ch <= "z"
+    val is_upper = ch >= "A" and ch <= "Z"
+    val is_digit = ch >= "0" and ch <= "9"
+    is_lower or is_upper or is_digit
+
+fn _fs_indent(line: text) -> i64:
+    var i = 0
+    val n = line.byte_len()
+    while i < n:
+        if line.substring(i, i + 1) == " ":
+            i = i + 1
+        else:
+            break
+    i
+
+fn _fs_ident_at(s: text, start: i64) -> text:
+    var i = start
+    val n = s.byte_len()
+    while i < n:
+        if not _fs_is_ident_char(s.substring(i, i + 1)):
+            break
+        i = i + 1
+    s.substring(start, i)
+
+fn _fs_strip_prefix(t: text, p: text) -> text:
+    if t.starts_with(p):
+        return t.substring(p.byte_len(), t.byte_len()).trim()
+    t
+
+fn _fs_strip_vis(t: text) -> text:
+    _fs_strip_prefix(_fs_strip_prefix(t, "pub "), "export ")
+
+fn _fs_triple_count(t: text) -> i64:
+    var n = 0
+    var i = 0
+    val len = t.byte_len()
+    while i + 3 <= len:
+        if t.substring(i, i + 3) == "\"\"\"":
+            n = n + 1
+            i = i + 3
+        else:
+            i = i + 1
+    n
+
+fn _fs_paren_delta(t: text) -> i64:
+    """`(` minus `)` on one line: a header is still open while this is > 0
+    (a one-line `fn f() -> T: expr` or a trailing comment closes it)."""
+    var d = 0
+    var i = 0
+    val n = t.byte_len()
+    while i < n:
+        val ch = t.substring(i, i + 1)
+        if ch == "(":
+            d = d + 1
+        elif ch == ")":
+            d = d - 1
+        elif ch == "#":
+            break
+        i = i + 1
+    d
+
+# Only direct fields with an unambiguous local class declaration prove
+# reference semantics. Keep imported types, aliases and type parameters unknown.
+fn _fs_local_class_fields(lines: [text]) -> Dict<text, bool>:
+    var classes: Dict<text, bool> = {}
+    var fields: Dict<text, text> = {}
+    var owner = ""
+    var member_indent = -1
+    var in_doc = false
+    for line in lines:
+        val t = line.trim()
+        if not in_doc and (t == "" or t.starts_with("#")):
+            continue
+        val triples = _fs_triple_count(t)
+        if in_doc or triples > 0:
+            if triples % 2 == 1:
+                in_doc = not in_doc
+            continue
+        val ind = _fs_indent(line)
+        if ind == 0:
+            owner = ""
+            member_indent = -1
+            val decl = _fs_decl_kind_name(t)
+            if decl != "":
+                val name = decl.substring(decl.find("::") + 2, decl.byte_len())
+                classes[name] = decl.starts_with("class::") and not classes.contains_key(name)
+                if decl.starts_with("struct::") and _fs_strip_vis(t).starts_with("struct " + name + ":"):
+                    owner = name
+            continue
+        if owner == "":
+            continue
+        if member_indent < 0:
+            member_indent = ind
+        if ind != member_indent:
+            continue
+        val field = _fs_strip_prefix(_fs_strip_prefix(_fs_strip_vis(t), "var "), "val ")
+        val key = _fs_ident_at(field, 0)
+        if key == "" or not field.starts_with(key + ":"):
+            continue
+        val annotation = field.substring(key.byte_len() + 1, field.byte_len()).trim()
+        val ty = _fs_ident_at(annotation, 0)
+        val suffix = annotation.substring(ty.byte_len(), annotation.byte_len()).trim()
+        if ty != "" and (suffix == "" or suffix.starts_with("#") or suffix.starts_with("=")):
+            fields[owner + "." + key] = ty
+    var refs: Dict<text, bool> = {}
+    for key in fields.keys():
+        val ty = fields[key]
+        if classes.contains_key(ty) and classes[ty]:
+            refs[key] = true
+    refs
+
+fn _fs_mutator_allowed(previous: text) -> bool:
+    val marker = "# lint:allow(fn_self_mutator)"
+    val comment = previous.trim()
+    if not comment.starts_with(marker + " "):
+        return false
+    comment.substring(marker.byte_len(), comment.byte_len()).trim() != ""
+
+fn _fs_is_mutator(name: text) -> bool:
+    val names = "|push|pop|clear|insert|remove|set|sort|reverse|append|extend|push_front|pop_front|push_back|pop_back|truncate|resize|swap|retain|drain|dedup|fill|shift|unshift|add|discard|delete|splice|sort_by|remove_at|insert_at|take|put|update|merge|"
+    names.contains("|" + name + "|")
+
+fn _fs_returns_element(name: text) -> bool:
+    val names = "|pop|pop_front|pop_back|remove|remove_at|take|shift|drain|"
+    names.contains("|" + name + "|")
+
+# ============================================================================
+# Declaration index
+# ============================================================================
+
+fn _fs_decl_kind_name(t_in: text) -> text:
+    """`struct::Name` / `class::Name` for a type declaration line, else ""."""
+    val t = _fs_strip_vis(t_in)
+    for kw in ["struct ", "class "]:
+        if t.starts_with(kw):
+            val name = _fs_ident_at(t, kw.byte_len())
+            if name != "":
+                return kw.trim() + "::" + name
+    ""
+
+pub fn fnself_collect_type_kinds_lines(lines: [text]) -> [text]:
+    """Every top-level `struct`/`class` declaration as `kind::Name`."""
+    var out: [text] = []
+    for line in lines:
+        if _fs_indent(line) != 0:
+            continue
+        val k = _fs_decl_kind_name(line.trim())
+        if k != "":
+            out.push(k)
+    out
+
+pub fn fnself_impl_type(t_in: text) -> text:
+    """Type an `impl` header opens: `impl X:`, `impl<T> X<T>:`, `impl Tr for X:`."""
+    val t = _fs_strip_vis(t_in)
+    if not t.starts_with("impl"):
+        return ""
+    var i = 4
+    val n = t.byte_len()
+    if i < n and t.substring(i, i + 1) == "<":
+        var depth = 0
+        while i < n:
+            val ch = t.substring(i, i + 1)
+            if ch == "<":
+                depth = depth + 1
+            elif ch == ">":
+                depth = depth - 1
+                if depth == 0:
+                    i = i + 1
+                    break
+            i = i + 1
+    elif i < n and t.substring(i, i + 1) != " ":
+        return ""
+    val rest = t.substring(i, n).trim()
+    val first = _fs_ident_at(rest, 0)
+    val for_at = rest.find(" for ")
+    if for_at > 0:
+        return _fs_ident_at(rest.substring(for_at + 5, rest.byte_len()).trim(), 0)
+    first
+
+# ============================================================================
+# Self-path recogniser
+# ============================================================================
+
+struct _FsPath:
+    end: i64        # byte index just past the last path segment (-1: not a self path)
+    segs: i64       # number of `.field` / `[index]` segments after `self`
+    call: text      # method name when the path ends in `.name(`, else ""
+
+fn _fs_self_path(t: text, start: i64) -> _FsPath:
+    val n = t.byte_len()
+    if start + 4 > n or t.substring(start, start + 4) != "self":
+        return _FsPath(end: -1, segs: 0, call: "")
+    var i = start + 4
+    if i >= n:
+        return _FsPath(end: -1, segs: 0, call: "")
+    val nx = t.substring(i, i + 1)
+    if nx != "." and nx != "[":
+        return _FsPath(end: -1, segs: 0, call: "")
+    var segs = 0
+    while i < n:
+        val ch = t.substring(i, i + 1)
+        if ch == ".":
+            val name = _fs_ident_at(t, i + 1)
+            if name == "":
+                break
+            val after = i + 1 + name.byte_len()
+            if after < n and t.substring(after, after + 1) == "(":
+                return _FsPath(end: i, segs: segs, call: name)
+            segs = segs + 1
+            i = after
+        elif ch == "[":
+            var depth = 0
+            var j = i
+            while j < n:
+                val c = t.substring(j, j + 1)
+                if c == "[":
+                    depth = depth + 1
+                elif c == "]":
+                    depth = depth - 1
+                    if depth == 0:
+                        break
+                j = j + 1
+            if j >= n:
+                break
+            segs = segs + 1
+            i = j + 1
+        else:
+            break
+    _FsPath(end: i, segs: segs, call: "")
+
+fn _fs_is_store_op(t: text, at: i64) -> bool:
+    """True when an assignment operator (`=` or compound) starts at `at`."""
+    val rest = t.substring(at, t.byte_len()).trim()
+    if rest.starts_with("=="):
+        return false
+    if rest.starts_with("="):
+        return true
+    for op in ["+=", "-=", "*=", "/=", "%=", "|=", "&=", "^=", "<<=", ">>="]:
+        if rest.starts_with(op):
+            return true
+    false
+
+# ============================================================================
+# Check
+# ============================================================================
+
+fn _fs_warn(code: text, path: text, line: i64, ty: text, method: text, target: text) -> FnSelfMutationWarning:
+    var message = "mutator call `{target}(...)` in plain `fn {ty}.{method}` mutates only a value copy of `self`"
+    var hint = "declare the method `me`, or use the returned value"
+    if code == "W-FN-SELF-STORE":
+        message = "store `{target} = ...` in plain `fn {ty}.{method}` writes to a value copy of `self` (refused by E1052 once the lenient exemption is flipped)"
+        hint = "declare the method `me`, or build and return a copy (`var c = self; c.f = v; c`)"
+    elif code == "W-FN-SELF-CLASS-STORE":
+        message = "store `{target} = ...` in plain `fn {ty}.{method}` mutates a class instance from a non-mutating method (refused by E1052 once classes are flipped, todo 1456)"
+        hint = "declare the method `me`"
+    FnSelfMutationWarning(code: code, severity: "warning", message: message, hint: hint,
+        type_name: ty, method: method, target: target, line_num: line, file_path: path)
+
+fn _fs_kind_selected(kind: text, target_kind: text) -> bool:
+    if kind != "struct" and kind != "class":
+        return false
+    target_kind == "both" or kind == target_kind
+
+pub fn check_fn_self_mutation_lines_kind(file_path: text, lines: [text], kinds: Dict<text, text>,
+        target_kind: text) -> [FnSelfMutationWarning]:
+    """Warnings for one file. `kinds` maps a type name to "struct" or "class";
+    `target_kind` ("struct", "class", or "both") selects which blocks are
+    checked; an `impl` of a type missing from `kinds` is skipped. Class blocks
+    yield only W-FN-SELF-CLASS-STORE (class field mutators write through)."""
+    var out: [FnSelfMutationWarning] = []
+    var refs: Dict<text, bool> = {}
+    var indexed = false
+    var cur_type = ""
+    var cur_kind = ""
+    var in_doc = false
+    var m_name = ""
+    var m_indent = -1
+    var m_returns = false
+    var m_plain = false
+    var m_header_open = false
+    var m_paren = 0           # open `(` count while a method header spans lines
+    var tail_candidate = -1    # index into `out` of a statement-position MUTATOR
+    var idx = 0
+    while idx < lines.len():
+        val line = lines[idx]
+        val t = line.trim()
+        val line_num = idx + 1
+        idx = idx + 1
+        if in_doc:
+            if _fs_triple_count(t) % 2 == 1:
+                in_doc = false
+            continue
+        if t == "" or t.starts_with("#"):
+            continue
+        val ind = _fs_indent(line)
+        # Method end: a non-blank line at or left of the method header.
+        if m_name != "" and not m_header_open and ind <= m_indent:
+            if m_returns and tail_candidate >= 0:
+                var kept: [FnSelfMutationWarning] = []
+                var k = 0
+                while k < out.len():
+                    if k != tail_candidate:
+                        kept.push(out[k])
+                    k = k + 1
+                out = kept
+            m_name = ""
+            tail_candidate = -1
+        if ind == 0:
+            m_name = ""
+            tail_candidate = -1
+            val decl = _fs_decl_kind_name(t)
+            val impl_ty = fnself_impl_type(t)
+            if decl != "":
+                cur_type = decl.substring(decl.find("::") + 2, decl.byte_len())
+                cur_kind = decl.substring(0, decl.find("::"))
+            elif impl_ty != "":
+                cur_type = impl_ty
+                cur_kind = if kinds.contains_key(impl_ty): kinds[impl_ty] else: ""
+            else:
+                cur_type = ""
+                cur_kind = ""
+            continue
+        val triples = _fs_triple_count(t)
+        if triples > 0:
+            # Docstring / multi-line string: never code we inspect.
+            if triples % 2 == 1:
+                in_doc = true
+            continue
+        if not _fs_kind_selected(cur_kind, target_kind):
+            continue
+        if m_header_open:
+            m_paren = m_paren + _fs_paren_delta(t)
+            m_returns = m_returns or t.contains("->")
+            if m_paren <= 0:
+                m_header_open = false
+            continue
+        if m_name == "":
+            val h = _fs_strip_prefix(_fs_strip_vis(t), "async ")
+            var kw_len = 0
+            if h.starts_with("fn "):
+                kw_len = 3
+            elif h.starts_with("me "):
+                kw_len = 3
+            elif h.starts_with("static fn "):
+                kw_len = 10
+            if kw_len > 0:
+                m_name = _fs_ident_at(h, kw_len)
+                m_plain = h.starts_with("fn ")
+                m_indent = ind
+                m_returns = h.contains("->") and not h.contains("-> ()")
+                m_paren = _fs_paren_delta(h)
+                m_header_open = m_paren > 0
+                tail_candidate = -1
+            continue
+        if not m_plain:
+            continue
+        # Inside a plain-fn body.
+        tail_candidate = -1
+        var body = t
+        var bound_name = false
+        if body.starts_with("_ = "):
+            body = body.substring(4, body.byte_len()).trim()
+        elif body.starts_with("val _ = ") or body.starts_with("var _ = "):
+            body = body.substring(8, body.byte_len()).trim()
+        elif body.starts_with("val ") or body.starts_with("var "):
+            val eq = body.find(" = ")
+            if eq > 0:
+                body = body.substring(eq + 3, body.byte_len()).trim()
+                bound_name = true
+        val p = _fs_self_path(body, 0)
+        if p.end < 0:
+            continue
+        if p.call == "":
+            if not bound_name and p.segs > 0 and _fs_is_store_op(body, p.end):
+                val code = if cur_kind == "class": "W-FN-SELF-CLASS-STORE" else: "W-FN-SELF-STORE"
+                out.push(_fs_warn(code, file_path, line_num, cur_type, m_name,
+                    body.substring(0, p.end)))
+            continue
+        if cur_kind == "class" or p.segs == 0 or not _fs_is_mutator(p.call):
+            continue
+        if line_num > 1 and _fs_mutator_allowed(lines[line_num - 2]):
+            continue
+        if p.segs == 1 and body.starts_with("self.") and "|set|add|update|merge|put|take|".contains("|" + p.call + "|"):
+            if not indexed:
+                refs = _fs_local_class_fields(lines)
+                indexed = true
+            if refs.contains_key(cur_type + "." + body.substring(5, p.end)):
+                continue
+        val target = body.substring(0, p.end) + "." + p.call
+        if bound_name:
+            if _fs_returns_element(p.call):
+                out.push(_fs_warn("W-FN-SELF-MUTATOR", file_path, line_num, cur_type, m_name, target))
+            continue
+        out.push(_fs_warn("W-FN-SELF-MUTATOR", file_path, line_num, cur_type, m_name, target))
+        if body == t:
+            tail_candidate = out.len() - 1
+    if m_name != "" and m_returns and tail_candidate >= 0:
+        var kept: [FnSelfMutationWarning] = []
+        var k = 0
+        while k < out.len():
+            if k != tail_candidate:
+                kept.push(out[k])
+            k = k + 1
+        out = kept
+    out
+
+pub fn check_fn_self_mutation_source(file_path: text, source: text) -> [FnSelfMutationWarning]:
+    """Single-file entry (lint CLI, specs): kinds come from this file only."""
+    val lines = source.split("\n")
+    var kinds: Dict<text, text> = {}
+    for entry in fnself_collect_type_kinds_lines(lines):
+        val sep = entry.find("::")
+        kinds[entry.substring(sep + 2, entry.byte_len())] = entry.substring(0, sep)
+    check_fn_self_mutation_lines_kind(file_path, lines, kinds, "both")

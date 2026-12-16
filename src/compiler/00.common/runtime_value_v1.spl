@@ -18,6 +18,8 @@ enum Value:
     Tuple(elements: [Value])
     Dict(entries: Dict<text, Value>)
     Struct(type_: text, fields: Dict<text, Value>)
+    # The interpreter may append the declaring module after a unit separator
+    # in type_. The visible name and payload shape stay unchanged.
     Enum(type_: text, variant: text, payload: EnumPayloadValue?)
     Function(fn_: FunctionValue)
     Closure(closure: ClosureValue)
@@ -115,7 +117,7 @@ impl Value:
             case Tuple(_): "tuple"
             case Dict(_): "dict"
             case Struct(t, _): t
-            case Enum(t, _, _): t
+            case Enum(t, _, _): t.split("\u001f")[0]
             case Function(_): "function"
             case Closure(_): "closure"
             case Object(o): "object"
@@ -279,6 +281,44 @@ pub fn backend_dict_key_encode_v1(key: Value) -> text?:
         case Value.Int(n): Some("\ti" + n.to_text())
         case _: None
 
+fn _decode_dict_int_key_v1(rest: text) -> (bool, i64):
+    val total = rest.byte_len()
+    if total <= 0:
+        return (false, 0)
+    var negative = false
+    var idx = 0
+    val first = rest.byte_at(0) as i64
+    if first == 45:
+        negative = true
+        idx = 1
+        if idx >= total:
+            return (false, 0)
+    val max_q: i64 = 922337203685477580
+    var acc: i64 = 0
+    while idx < total:
+        val b = rest.byte_at(idx) as i64
+        if b < 48 or b > 57:
+            return (false, 0)
+        val digit: i64 = b - 48
+        if acc > max_q:
+            return (false, 0)
+        if acc == max_q:
+            if negative:
+                if digit > 8:
+                    return (false, 0)
+                if digit == 8:
+                    if idx + 1 < total:
+                        return (false, 0)
+                    return (true, -9223372036854775807 - 1)
+            else:
+                if digit > 7:
+                    return (false, 0)
+        acc = acc * 10 + digit
+        idx = idx + 1
+    if negative:
+        return (true, -acc)
+    (true, acc)
+
 pub fn backend_dict_key_decode_v1(k: text) -> Value:
     if k.byte_len() >= 2 and k.starts_with("\t"):
         val tag = k.substring(1, 2)
@@ -286,9 +326,9 @@ pub fn backend_dict_key_decode_v1(k: text) -> Value:
         if tag == "s":
             return Value.String(rest)
         if tag == "i":
-            val n: i64? = rest.parse_int()
-            if n.is_some():
-                return Value.Int(n.unwrap())
+            val (ok, parsed) = _decode_dict_int_key_v1(rest)
+            if ok:
+                return Value.Int(parsed)
     Value.String(k)
 
 pub fn backend_value_struct_v1(type_: text, fields: Dict<text, Value>) -> Value:

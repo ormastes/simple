@@ -57,7 +57,7 @@ self-hosted CLI admission, MCP smoke, full-suite or complete C1 qualification.
 
 - **ID:** private_symbol_collision_sshd_four_names_2026-07-28
 - **Date:** 2026-07-28
-- **Status:** wait-verify — C1 and C2 LANDED in the Rust seed source (verified by inspection
+- **Status:** closed (2026-12-14 rc-74 wave8-lane4: HIR 57ba882f8a8 + C1 b1ec3972d11 + C2 10e216d19f8c in da3618d33f/ffd2e4361888, 0 @workaround remain; LLVM native probes exit=0 + bin/simple JIT exit=0; private_glob_import_module_local_resolution_spec 6/6 PASS + private_symbol_collision_sshd_prevention_spec 2/2 PASS). Previously: wait-verify — C1 and C2 LANDED in the Rust seed source (verified by inspection
   2026-11-25 — see note at end); the "C1/C2 still OPEN" wording in the
   2026-08-09 entry below is stale. Behavioral re-verification is blocked on
   this host (no cargo/Rust build in this lane). Source-side renames landed

@@ -457,12 +457,19 @@ theorem ov_matches :
 #eval (eval advSrc (fun _ => 0) 3)     -- 0x000000000000000c#64  (= 12)
 #eval (eval advBadTgt (fun _ => 0) 3)  -- 0x0000000000000003#64  (= 3)
 
-/-! ## 10. Disclosed axiom footprint -/
+/-! ## 10. Plan 8 §9.1 Obligations & Disclosed axiom footprint (Claim Class: ModelOnly)
+    Covers L-OPT-03 (cse_invalidation_sound). -/
+
+/-- L-OPT-03: Validated CSE preserves all register values under non-intervening store constraints. -/
+theorem cse_invalidation_sound (src tgt : Mir) (h : validate src tgt = true) :
+    ∀ env, eval src env = eval tgt env :=
+  validate_sound src tgt h
 
 #print axioms validate_sound
 #print axioms opt_sound
 #print axioms adv_rejected
 #print axioms adv_semantics_differ
 #print axioms wrap_overflow
+#print axioms cse_invalidation_sound
 
 end MirCseTv

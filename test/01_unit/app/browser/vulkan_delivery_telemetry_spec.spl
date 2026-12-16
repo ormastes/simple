@@ -1,0 +1,395 @@
+# @tag: browser, vulkan, telemetry, dirty_tiles, 4k_budget, recovery
+# @cover src/app/browser/vulkan_delivery_telemetry.spl 90%
+"""
+## Purpose and audience
+Unit specification for Stream E browser Vulkan delivery telemetry, 64x64 dirty tile
+damage tracking, UHD 4K 60/120 Hz frame-time budget & monotonicity gate (TODO 1436),
+and swapchain/device-loss recovery state machine.
+
+## Verification
+Run:
+  SIMPLE_LIB=src bin/simple test test/01_unit/app/browser/vulkan_delivery_telemetry_spec.spl --mode=interpreter
+"""
+
+use std.spec.{describe, it, expect}
+use app.browser.browser_types.{BrowserFlag}
+use app.browser.render_lane.{
+    BROWSER_GPU_TIER_SOFTWARE,
+    BROWSER_GPU_TIER_CPU_UPLOAD,
+    BROWSER_GPU_TIER_GPU_READBACK,
+    BROWSER_GPU_TIER_GPU_DIRECT
+}
+use app.browser.vulkan_delivery_telemetry.{
+    VULKAN_4K_WIDTH,
+    VULKAN_4K_HEIGHT,
+    VULKAN_FULL_4K_RGBA8_BYTES,
+    VULKAN_HZ_60,
+    VULKAN_HZ_120,
+    VULKAN_TILE_SIZE_PX,
+    VULKAN_TILE_BYTES_RGBA8,
+    VULKAN_UHD_60HZ_P95_BUDGET_US,
+    VULKAN_UHD_120HZ_P95_BUDGET_US,
+    VulkanFrameTelemetryRecord,
+    DirtyTileDamageGrid,
+    UhdResolutionSample,
+    UhdBudgetGateVerdict,
+    VulkanSurfaceRecoveryState,
+    VulkanFrameAdmitResult,
+    VulkanSurfaceRecoveryMachine,
+    vulkan_full_rgba8_frame_bytes,
+    vulkan_full_4k_rgba8_bytes,
+    vulkan_transfer_bandwidth_mib_per_sec,
+    vulkan_transfer_bandwidth_milli_mib_per_sec,
+    format_vulkan_telemetry_sdn,
+    evaluate_uhd_frame_budget_and_monotonicity
+}
+
+fn _make_telemetry(
+    device_name: text,
+    paint_tier: text,
+    document_draws: i64,
+    bytes_uploaded: i64,
+    bytes_readback: i64,
+    frame_time_us: i64
+) -> VulkanFrameTelemetryRecord:
+    VulkanFrameTelemetryRecord(
+        gpu_device_name: device_name,
+        driver_label: "vulkan-1.3.280",
+        paint_tier: paint_tier,
+        draw_ir_commands: 420,
+        document_gpu_draws: document_draws,
+        chrome_gpu_draws: 18,
+        bytes_uploaded: bytes_uploaded,
+        bytes_readback: bytes_readback,
+        damaged_tiles: 4,
+        total_tiles: 2040,
+        fallback_area_px: 0,
+        frame_time_us: frame_time_us,
+        nav_epoch: 3,
+        layout_epoch: 7,
+        gpu_submission_seq: 91
+    )
+
+describe "app.browser.vulkan_delivery_telemetry":
+
+    it "computes 4K RGBA8 frame bytes, 60/120 Hz bandwidth, and SDN telemetry":
+        expect(vulkan_full_4k_rgba8_bytes()).to_equal(33177600)
+        expect(vulkan_full_rgba8_frame_bytes(3840, 2160)).to_equal(33177600)
+        expect(vulkan_full_rgba8_frame_bytes(0, 2160)).to_equal(0)
+        expect(vulkan_full_rgba8_frame_bytes(3840, -10)).to_equal(0)
+
+        # 33,177,600 * 60 / 1,048,576 = 1898.4375 MiB/s -> 1898437 milli-MiB/s
+        expect(vulkan_transfer_bandwidth_milli_mib_per_sec(33177600, 60)).to_equal(1898437)
+        # 33,177,600 * 120 / 1,048,576 = 3796.875 MiB/s -> 3796875 milli-MiB/s
+        expect(vulkan_transfer_bandwidth_milli_mib_per_sec(33177600, 120)).to_equal(3796875)
+        expect(vulkan_transfer_bandwidth_milli_mib_per_sec(0, 60)).to_equal(0)
+
+        val bw60 = vulkan_transfer_bandwidth_mib_per_sec(33177600, 60)
+        val bw120 = vulkan_transfer_bandwidth_mib_per_sec(33177600, 120)
+        expect(bw60 > 1898.43 and bw60 < 1898.44).to_equal(true)
+        expect(bw120 > 3796.87 and bw120 < 3796.88).to_equal(true)
+
+        val hw_rec = _make_telemetry("AMD Radeon RX 7900 XTX", BROWSER_GPU_TIER_GPU_DIRECT, 64, 65536, 0, 7400)
+        val hw_sdn = format_vulkan_telemetry_sdn(hw_rec)
+        expect(hw_sdn).to_contain("gpu_device_name: \"AMD Radeon RX 7900 XTX\"")
+        expect(hw_sdn).to_contain("driver_label: \"vulkan-1.3.280\"")
+        expect(hw_sdn).to_contain("paint_tier: \"gpu_paint_direct_present\"")
+        expect(hw_sdn).to_contain("is_hardware_gpu: true")
+        expect(hw_sdn).to_contain("counts_toward_gpu_release: true")
+        expect(hw_sdn).to_contain("draw_ir_commands: 420")
+        expect(hw_sdn).to_contain("document_gpu_draws: 64")
+        expect(hw_sdn).to_contain("chrome_gpu_draws: 18")
+        expect(hw_sdn).to_contain("bytes_uploaded: 65536")
+        expect(hw_sdn).to_contain("bytes_readback: 0")
+        expect(hw_sdn).to_contain("damaged_tiles: 4")
+        expect(hw_sdn).to_contain("total_tiles: 2040")
+        expect(hw_sdn).to_contain("fallback_area_px: 0")
+        expect(hw_sdn).to_contain("frame_time_us: 7400")
+        expect(hw_sdn).to_contain("nav_epoch: 3")
+        expect(hw_sdn).to_contain("layout_epoch: 7")
+        expect(hw_sdn).to_contain("gpu_submission_seq: 91")
+        expect(hw_sdn).to_contain("full_4k_rgba8_bytes: 33177600")
+        expect(hw_sdn).to_contain("full_4k_bw_60hz_mib_s: \"1898.437\"")
+        expect(hw_sdn).to_contain("full_4k_bw_120hz_mib_s: \"3796.875\"")
+        expect(hw_sdn).to_contain("transfer_bw_60hz_mib_s: \"3.750\"")
+        expect(hw_sdn).to_contain("transfer_bw_120hz_mib_s: \"7.500\"")
+
+        val sw_rec = _make_telemetry("llvmpipe (LLVM 17.0.6)", BROWSER_GPU_TIER_GPU_DIRECT, 64, 65536, 0, 7400)
+        val sw_sdn = format_vulkan_telemetry_sdn(sw_rec)
+        expect(sw_sdn).to_contain("is_hardware_gpu: false")
+        expect(sw_sdn).to_contain("counts_toward_gpu_release: false")
+
+    it "tracks 64x64 dirty tiles, deduplicates overlaps, clamps edge tiles, and invalidates on resize/DPI/loss":
+        var grid = DirtyTileDamageGrid.create(3840, 2160)
+        expect(grid.tile_size).to_equal(64)
+        expect(grid.cols).to_equal(60)
+        expect(grid.rows).to_equal(34)
+        expect(grid.total_tiles).to_equal(2040)
+        expect(grid.dirty_count).to_equal(0)
+        expect(grid.full_frame_bytes()).to_equal(33177600)
+        expect(grid.damaged_upload_bytes()).to_equal(0)
+
+        # Single interior tile (0, 0)
+        val added1 = grid.mark_damage_rect(10, 12, 24, 18)
+        expect(added1).to_equal(1)
+        expect(grid.dirty_count).to_equal(1)
+        expect(grid.is_tile_dirty(0, 0)).to_be(BrowserFlag.On)
+        expect(grid.is_tile_dirty(1, 0)).to_be(BrowserFlag.Off)
+        expect(grid.damaged_upload_bytes()).to_equal(16384)
+        expect(grid.copy_savings_bytes()).to_equal(33177600 - 16384)
+        expect(grid.savings_bps()).to_equal(9995)
+
+        # Overlapping rect inside already-dirty tile (0, 0) deduplicates cleanly
+        val added_dup = grid.mark_damage_rect(0, 0, 32, 32)
+        expect(added_dup).to_equal(0)
+        expect(grid.dirty_count).to_equal(1)
+        expect(grid.dedup_hits).to_equal(1)
+
+        # Rect spanning boundary into (1,0), (0,1), (1,1) adds 3 new tiles and dedups 1
+        val added_span = grid.mark_damage_rect(60, 60, 10, 10)
+        expect(added_span).to_equal(3)
+        expect(grid.dirty_count).to_equal(4)
+        expect(grid.dedup_hits).to_equal(2)
+        expect(grid.damaged_upload_bytes()).to_equal(65536)
+
+        # Offscreen and empty rects do nothing
+        expect(grid.mark_damage_rect(-10, -10, 10, 10)).to_equal(0)
+        expect(grid.mark_damage_rect(3840, 0, 32, 32)).to_equal(0)
+        expect(grid.mark_damage_rect(100, 100, 0, 20)).to_equal(0)
+        expect(grid.dirty_count).to_equal(4)
+
+        # Present clears all dirty tiles
+        grid.clear_after_present()
+        expect(grid.dirty_count).to_equal(0)
+        expect(grid.damaged_upload_bytes()).to_equal(0)
+
+        # Bottom-right edge tile (59, 33) is 64x48 (since 2160 = 33*64 + 48) -> 12288 bytes
+        expect(grid.mark_damage_rect(3800, 2120, 40, 40)).to_equal(1)
+        expect(grid.damaged_upload_bytes()).to_equal(12288)
+        grid.clear_after_present()
+
+        # DPI change to 2.0x (2000 milli) marks full grid dirty; identical DPI is no-op after clear
+        grid.on_dpi_change(2000)
+        expect(grid.dirty_count).to_equal(2040)
+        expect(grid.damaged_upload_bytes()).to_equal(33177600)
+        expect(grid.copy_savings_bytes()).to_equal(0)
+        expect(grid.full_invalidation_count).to_equal(1)
+        grid.clear_after_present()
+        grid.on_dpi_change(2000)
+        expect(grid.dirty_count).to_equal(0)
+
+        # Device loss marks full grid dirty
+        grid.on_device_loss()
+        expect(grid.dirty_count).to_equal(2040)
+        expect(grid.full_invalidation_count).to_equal(2)
+        grid.clear_after_present()
+
+        # Resize updates tile geometry and marks full grid dirty
+        grid.on_resize(256, 128)
+        expect(grid.cols).to_equal(4)
+        expect(grid.rows).to_equal(2)
+        expect(grid.total_tiles).to_equal(8)
+        expect(grid.dirty_count).to_equal(8)
+        expect(grid.full_frame_bytes()).to_equal(256 * 128 * 4)
+        expect(grid.full_invalidation_count).to_equal(3)
+
+    it "enforces 60/120 Hz UHD budgets, resolution monotonicity, and hardware direct-present constraints":
+        val good_rec_60 = _make_telemetry("Apple M3 Max", BROWSER_GPU_TIER_GPU_DIRECT, 48, 32768, 0, 16700)
+        # Deliberately pass unsorted samples to verify pixel-count sorting
+        val monotonic_samples = [
+            UhdResolutionSample(width: 3840, height: 2160, p95_frame_time_us: 16700),
+            UhdResolutionSample(width: 160, height: 90, p95_frame_time_us: 1200),
+            UhdResolutionSample(width: 1280, height: 720, p95_frame_time_us: 5400),
+            UhdResolutionSample(width: 320, height: 180, p95_frame_time_us: 1800)
+        ]
+        val pass_60 = evaluate_uhd_frame_budget_and_monotonicity(good_rec_60, monotonic_samples, VULKAN_HZ_60)
+        expect(pass_60.passed).to_be(BrowserFlag.On)
+        expect(pass_60.code).to_equal("PASS")
+        expect(pass_60.budget_us).to_equal(16700)
+        expect(pass_60.observed_max_us).to_equal(16700)
+
+        val good_rec_120 = _make_telemetry("NVIDIA GeForce RTX 4090", BROWSER_GPU_TIER_GPU_DIRECT, 48, 32768, 0, 8333)
+        val fast_samples = [
+            UhdResolutionSample(width: 160, height: 90, p95_frame_time_us: 900),
+            UhdResolutionSample(width: 320, height: 180, p95_frame_time_us: 1400),
+            UhdResolutionSample(width: 3840, height: 2160, p95_frame_time_us: 8333)
+        ]
+        val pass_120 = evaluate_uhd_frame_budget_and_monotonicity(good_rec_120, fast_samples, VULKAN_HZ_120)
+        expect(pass_120.passed).to_be(BrowserFlag.On)
+        expect(pass_120.code).to_equal("PASS")
+        expect(pass_120.budget_us).to_equal(8333)
+
+        # Over 60 Hz budget (16701 us) fails
+        val slow_60 = evaluate_uhd_frame_budget_and_monotonicity(
+            _make_telemetry("Apple M3 Max", BROWSER_GPU_TIER_GPU_DIRECT, 48, 32768, 0, 16701),
+            monotonic_samples,
+            VULKAN_HZ_60
+        )
+        expect(slow_60.passed).to_be(BrowserFlag.Off)
+        expect(slow_60.code).to_equal("FAIL_FRAME_TIME_BUDGET_EXCEEDED")
+
+        # Over 120 Hz budget (8334 us) fails even though under 60 Hz
+        val slow_120 = evaluate_uhd_frame_budget_and_monotonicity(
+            _make_telemetry("NVIDIA GeForce RTX 4090", BROWSER_GPU_TIER_GPU_DIRECT, 48, 32768, 0, 8334),
+            fast_samples,
+            VULKAN_HZ_120
+        )
+        expect(slow_120.passed).to_be(BrowserFlag.Off)
+        expect(slow_120.code).to_equal("FAIL_FRAME_TIME_BUDGET_EXCEEDED")
+
+        # Non-monotonic small-viewport anomaly (TODO 1436: 160x90 slower than 320x180)
+        val anomalous_samples = [
+            UhdResolutionSample(width: 320, height: 180, p95_frame_time_us: 2316),
+            UhdResolutionSample(width: 160, height: 90, p95_frame_time_us: 6055),
+            UhdResolutionSample(width: 3840, height: 2160, p95_frame_time_us: 14000)
+        ]
+        val non_mono = evaluate_uhd_frame_budget_and_monotonicity(
+            _make_telemetry("Apple M3 Max", BROWSER_GPU_TIER_GPU_DIRECT, 48, 32768, 0, 14000),
+            anomalous_samples,
+            VULKAN_HZ_60
+        )
+        expect(non_mono.passed).to_be(BrowserFlag.Off)
+        expect(non_mono.code).to_equal("FAIL_NON_MONOTONIC_RESOLUTION_COST")
+        expect(non_mono.reason).to_contain("160x90")
+        expect(non_mono.reason).to_contain("320x180")
+
+        # Reject software ICDs
+        val sw_icd = evaluate_uhd_frame_budget_and_monotonicity(
+            _make_telemetry("SwiftShader Device (Subzero)", BROWSER_GPU_TIER_GPU_DIRECT, 48, 32768, 0, 4000),
+            fast_samples,
+            VULKAN_HZ_60
+        )
+        expect(sw_icd.passed).to_be(BrowserFlag.Off)
+        expect(sw_icd.code).to_equal("FAIL_SOFTWARE_ICD")
+
+        # Reject routine readback
+        val rb_bytes = evaluate_uhd_frame_budget_and_monotonicity(
+            _make_telemetry("Apple M3 Max", BROWSER_GPU_TIER_GPU_DIRECT, 48, 32768, 33177600, 4000),
+            fast_samples,
+            VULKAN_HZ_60
+        )
+        expect(rb_bytes.passed).to_be(BrowserFlag.Off)
+        expect(rb_bytes.code).to_equal("FAIL_ROUTINE_READBACK")
+
+        val rb_tier = evaluate_uhd_frame_budget_and_monotonicity(
+            _make_telemetry("Apple M3 Max", BROWSER_GPU_TIER_GPU_READBACK, 48, 32768, 0, 4000),
+            fast_samples,
+            VULKAN_HZ_60
+        )
+        expect(rb_tier.passed).to_be(BrowserFlag.Off)
+        expect(rb_tier.code).to_equal("FAIL_ROUTINE_READBACK")
+
+        # Reject CPU upload / non-direct tier
+        val cpu_upload = evaluate_uhd_frame_budget_and_monotonicity(
+            _make_telemetry("Apple M3 Max", BROWSER_GPU_TIER_CPU_UPLOAD, 48, 32768, 0, 4000),
+            fast_samples,
+            VULKAN_HZ_60
+        )
+        expect(cpu_upload.passed).to_be(BrowserFlag.Off)
+        expect(cpu_upload.code).to_equal("FAIL_NON_DIRECT_PAINT_TIER")
+
+        # Reject document_gpu_draws <= 0
+        val zero_draws = evaluate_uhd_frame_budget_and_monotonicity(
+            _make_telemetry("Apple M3 Max", BROWSER_GPU_TIER_GPU_DIRECT, 0, 32768, 0, 4000),
+            fast_samples,
+            VULKAN_HZ_60
+        )
+        expect(zero_draws.passed).to_be(BrowserFlag.Off)
+        expect(zero_draws.code).to_equal("FAIL_ZERO_DOCUMENT_GPU_DRAWS")
+
+        # Reject unsupported Hz and empty samples
+        val bad_hz = evaluate_uhd_frame_budget_and_monotonicity(good_rec_60, fast_samples, 75)
+        expect(bad_hz.code).to_equal("FAIL_UNSUPPORTED_REFRESH_HZ")
+        val no_samples = evaluate_uhd_frame_budget_and_monotonicity(good_rec_60, [], VULKAN_HZ_60)
+        expect(no_samples.code).to_equal("FAIL_MISSING_RESOLUTION_SAMPLES")
+
+    it "transitions swapchain/device recovery cleanly, drops stale epochs, and preserves uncommitted form edits":
+        var sm = VulkanSurfaceRecoveryMachine.create(3840, 2160)
+        expect(sm.state).to_equal(VulkanSurfaceRecoveryState.Healthy)
+
+        # Already Healthy -> complete_restore must fail closed
+        match sm.complete_restore():
+            Ok(_): expect("should-not-restore-healthy").to_equal("")
+            Err(msg): expect(msg).to_equal("already-healthy")
+
+        # Mark uncommitted form edit flag and admit initial frame
+        sm.set_uncommitted_form_edits(BrowserFlag.On)
+        val f1 = sm.admit_frame(1, 1, 10)
+        expect(f1.accepted).to_be(BrowserFlag.On)
+        expect(f1.retained_frame_seq).to_equal(10)
+        expect(f1.uncommitted_form_edits).to_be(BrowserFlag.On)
+
+        # Resize pending drops incoming frame, preserves seq 10 and form edits, then restores
+        match sm.begin_resize(1920, 1080):
+            Ok(st): expect(st).to_equal(VulkanSurfaceRecoveryState.SwapchainResizePending)
+            Err(e): expect(e).to_equal("")
+        val during_resize = sm.admit_frame(1, 2, 11)
+        expect(during_resize.accepted).to_be(BrowserFlag.Off)
+        expect(during_resize.reason).to_equal("surface_not_ready")
+        expect(during_resize.retained_frame_seq).to_equal(10)
+        expect(during_resize.uncommitted_form_edits).to_be(BrowserFlag.On)
+
+        match sm.complete_restore():
+            Ok(st): expect(st).to_equal(VulkanSurfaceRecoveryState.Restored)
+            Err(e): expect(e).to_equal("")
+        expect(sm.recovery_count).to_equal(1)
+
+        # Minimize -> Restored -> Healthy
+        match sm.minimize():
+            Ok(st): expect(st).to_equal(VulkanSurfaceRecoveryState.MinimizedPaused)
+            Err(e): expect(e).to_equal("")
+        match sm.complete_restore():
+            Ok(st): expect(st).to_equal(VulkanSurfaceRecoveryState.Restored)
+            Err(e): expect(e).to_equal("")
+        match sm.mark_healthy():
+            Ok(st): expect(st).to_equal(VulkanSurfaceRecoveryState.Healthy)
+            Err(e): expect(e).to_equal("")
+
+        # DeviceLost -> Restored; cannot resize while DeviceLost
+        match sm.notify_device_lost("VK_ERROR_DEVICE_LOST"):
+            Ok(st): expect(st).to_equal(VulkanSurfaceRecoveryState.DeviceLost)
+            Err(e): expect(e).to_equal("")
+        match sm.begin_resize(1280, 720):
+            Ok(_): expect("should-block-resize-while-lost").to_equal("")
+            Err(msg): expect(msg).to_equal("cannot-resize-while-device-lost")
+        match sm.complete_restore():
+            Ok(st): expect(st).to_equal(VulkanSurfaceRecoveryState.Restored)
+            Err(e): expect(e).to_equal("")
+        expect(sm.last_valid_frame_seq).to_equal(10)
+        expect(sm.uncommitted_form_edits).to_be(BrowserFlag.On)
+        expect(sm.recovery_count).to_equal(3)
+
+        # Advance layout epoch & nav epoch without clearing form edits; drop stale frames
+        sm.advance_navigation_epoch(2, BrowserFlag.Off)
+        sm.advance_layout_epoch(4)
+        expect(sm.uncommitted_form_edits).to_be(BrowserFlag.On)
+
+        # Stale nav_epoch=1 dropped, seq=10 retained
+        val stale_nav = sm.admit_frame(1, 5, 12)
+        expect(stale_nav.accepted).to_be(BrowserFlag.Off)
+        expect(stale_nav.reason).to_equal("stale_nav_epoch")
+        expect(stale_nav.retained_frame_seq).to_equal(10)
+        expect(stale_nav.dropped_stale_frames).to_equal(1)
+        expect(stale_nav.uncommitted_form_edits).to_be(BrowserFlag.On)
+
+        # Stale layout_epoch=3 in nav_epoch=2 dropped, seq=10 retained
+        val stale_layout = sm.admit_frame(2, 3, 13)
+        expect(stale_layout.accepted).to_be(BrowserFlag.Off)
+        expect(stale_layout.reason).to_equal("stale_layout_epoch")
+        expect(stale_layout.retained_frame_seq).to_equal(10)
+        expect(stale_layout.dropped_stale_frames).to_equal(2)
+
+        # Out-of-order older seq=10 dropped
+        val stale_seq = sm.admit_frame(2, 4, 10)
+        expect(stale_seq.accepted).to_be(BrowserFlag.Off)
+        expect(stale_seq.reason).to_equal("stale_frame_seq")
+        expect(stale_seq.retained_frame_seq).to_equal(10)
+        expect(stale_seq.dropped_stale_frames).to_equal(3)
+
+        # Current frame (nav=2, layout=4, seq=14) promotes Restored -> Healthy and keeps form edit flag
+        val ok_frame = sm.admit_frame(2, 4, 14)
+        expect(ok_frame.accepted).to_be(BrowserFlag.On)
+        expect(ok_frame.reason).to_equal("ok")
+        expect(ok_frame.retained_frame_seq).to_equal(14)
+        expect(ok_frame.uncommitted_form_edits).to_be(BrowserFlag.On)
+        expect(sm.state).to_equal(VulkanSurfaceRecoveryState.Healthy)

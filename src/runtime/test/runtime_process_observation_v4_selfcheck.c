@@ -162,6 +162,52 @@ static void check_unavailable_policies(const char* cwd, int64_t cwd_pin,
     }
 }
 
+/* A successful wait can cross the deadline inside one poll. Exercise the
+ * second deadline check with a real reaped child and deterministic offsets. */
+static void check_exit_deadline_boundary(const char* cwd, int64_t cwd_pin,
+                                         const uint8_t cwd_digest[32]) {
+    for (int offset = -1; offset <= 1; ++offset) {
+        SplArray* request = request_bytes(cwd, cwd_pin, cwd_digest, "--pov4-child", 1024);
+        SplArray* started = rt_process_observation_v4_start_pinned_value(77, cwd_pin, request);
+        SplArray* ticket = ticket_from(tuple_item(started, 3));
+        SplArray* words = NULL;
+        for (int turn = 0; turn < 100; ++turn) {
+            words = tuple_item(rt_process_observation_v4_poll_value(ticket, 25000000), 3);
+            if (rt_array_get(words, POV4_LEADER_REAPED)) break;
+        }
+        assert(rt_array_get(words, POV4_LEADER_REAPED) == 1);
+        uint32_t index = 0;
+        Pov4Slot* owner = pov4_acquire_ticket(ticket, &index);
+        assert(owner);
+        RtOwnedSlot* core = owned_token_acquire(owner->core, NULL);
+        assert(core);
+        pthread_mutex_lock(core->state_lock);
+        int64_t actual = core->execution_deadline_ns;
+        core->execution_deadline_ns = core->leader_waited_ns - offset;
+        pthread_mutex_unlock(core->state_lock);
+        assert(pov4_apply_deadlines(owner, 0));
+        assert(owner->words[POV4_FAILURE_REASON] == (offset < 0 ? 0 : POV4_REASON_EXEC_DEADLINE));
+        assert(owner->words[POV4_ERRNO] == (offset < 0 ? 0 : ETIMEDOUT));
+        pthread_mutex_lock(core->state_lock);
+        core->execution_deadline_ns = actual;
+        pthread_mutex_unlock(core->state_lock);
+        owned_token_release(core);
+        pov4_release_busy(index);
+        SplArray* frozen = NULL;
+        for (int turn = 0; turn < 100; ++turn) {
+            frozen = rt_process_observation_v4_collect_value(ticket, 25000000);
+            words = tuple_item(frozen, 3);
+            if (rt_array_get(words, POV4_PACKET_KIND) == POV4_KIND_FROZEN) break;
+        }
+        assert(rt_array_get(words, POV4_PACKET_KIND) == POV4_KIND_FROZEN);
+        assert(rt_array_get(words, POV4_EXIT_CODE) == 0);
+        assert(rt_array_get(words, POV4_TERM_ATTEMPTED) == 0);
+        assert(rt_array_get(words, POV4_FAILURE_REASON) == (offset < 0 ? 0 : POV4_REASON_EXEC_DEADLINE));
+        SplArray* ack = rt_process_observation_v4_ack_collect_value(ticket, tuple_item(frozen, 2));
+        assert(rt_array_get(tuple_item(ack, 3), POV4_PACKET_KIND) == POV4_KIND_ACK);
+    }
+}
+
 static void check_work_deadlines(const char* cwd, int64_t cwd_pin,
                                  const uint8_t cwd_digest[32]) {
     for (int unlimited=0; unlimited<=1; unlimited++) {
@@ -354,6 +400,7 @@ int main(int argc, char** argv) {
         puts("runtime_process_observation_v4_admission_selfcheck: PASS (unsupported policies rejected before executable acquisition)");
         return 0;
     }
+    check_exit_deadline_boundary(cwd,cwd_pin,cwd_digest);
     check_work_deadlines(cwd,cwd_pin,cwd_digest);
     SplArray* request=request_bytes(cwd,cwd_pin,cwd_digest,"--pov4-child",1024);
     SplArray* unavailable=rt_process_observation_v4_start_value(request);

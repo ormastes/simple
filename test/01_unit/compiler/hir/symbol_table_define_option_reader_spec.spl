@@ -1,0 +1,37 @@
+# SymbolTable scope-symbol membership must not compare a Dict.get Option to nil.
+# Bug: doc/08_tracking/bug/hir_symbol_define_option_get_compared_to_nil_2026-12-15.md
+# Compiled Simple's Dict.get yields None for a miss and `None != nil` is true,
+# so the old readers took the "present" branch and bracket-read a missing key
+# (dict key not found at hir_types.spl:522). The Rust seed treats None as nil,
+# so this spec goes red only on a self-hosted (Stage 2) binary. Its lexical
+# define cases reach binding_version_v1's rt_dict_contains, which the Stage 2
+# HIR interpreter does not bind yet
+# (doc/08_tracking/bug/stage2_run_lane_unbound_rt_dict_contains_2026-12-15.md);
+# the Stage 2-green subset is symbol_table_option_reader_stage2_spec.spl.
+use std.spec.*
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.hir.hir_types.{SymbolKind, SymbolTable}
+
+describe "SymbolTable scope-symbol membership readers":
+    it "defines a fresh type name and keeps the first id on redefinition":
+        var symbols = SymbolTable.new()
+        val first = symbols.define("Point", SymbolKind.Struct, None, Span.empty(), Visibility.Public, false, None)
+        val again = symbols.define("Point", SymbolKind.Struct, None, Span.empty(), Visibility.Public, false, None)
+        expect(again.id).to_equal(first.id)
+        expect(symbols.local_type_binding_raw("Point")).to_equal(first.id)
+
+    it "binds a free name and leaves a bound name alone":
+        var symbols = SymbolTable.new()
+        val point = symbols.define("Point", SymbolKind.Struct, None, Span.empty(), Visibility.Public, false, None)
+        val other = symbols.define("Other", SymbolKind.Struct, None, Span.empty(), Visibility.Public, false, None)
+        symbols.bind_local_type_if_free("Alias", point)
+        expect(symbols.local_type_binding_raw("Alias")).to_equal(point.id)
+        symbols.bind_local_type_if_free("Alias", other)
+        expect(symbols.local_type_binding_raw("Alias")).to_equal(point.id)
+
+    it "unbinds a bound local type name":
+        var symbols = SymbolTable.new()
+        symbols.define("Point", SymbolKind.Struct, None, Span.empty(), Visibility.Public, false, None)
+        symbols.unbind_local_type("Point")
+        expect(symbols.local_type_binding_raw("Point")).to_equal(-1)

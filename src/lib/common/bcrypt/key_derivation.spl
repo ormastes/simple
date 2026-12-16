@@ -154,22 +154,30 @@ fn blowfish_expand_key(key_bytes: [i64], state: [[i64]]) -> [[i64]]:
     # Update S-boxes
     var box_idx = 0
     while box_idx < 4:
-        var s_box = [s0, s1, s2, s3][box_idx]
+        # Write each pair straight into the live box: later blocks in the same
+        # box must encrypt under the entries already replaced (OpenBSD
+        # Blowfish_expand0state updates S in place). Filling a detached copy
+        # and assigning it after the loop -- the pre-2026-12-15 shape -- used
+        # stale S-box entries under array value semantics.
         i = 0
         while i < BLOWFISH_S_BOX_SIZE:
             var temp_state = [p_array, s0, s1, s2, s3]
             var encrypted = blowfish_encrypt_block(left, right, temp_state)
             left = encrypted[0]
             right = encrypted[1]
-            s_box[i] = left
-            s_box[i + 1] = right
+            if box_idx == 0:
+                s0[i] = left
+                s0[i + 1] = right
+            if box_idx == 1:
+                s1[i] = left
+                s1[i + 1] = right
+            if box_idx == 2:
+                s2[i] = left
+                s2[i + 1] = right
+            if box_idx == 3:
+                s3[i] = left
+                s3[i + 1] = right
             i = i + 2
-
-        # Update the appropriate S-box
-        if box_idx == 0: s0 = s_box
-        if box_idx == 1: s1 = s_box
-        if box_idx == 2: s2 = s_box
-        if box_idx == 3: s3 = s_box
 
         box_idx = box_idx + 1
 
@@ -178,6 +186,16 @@ fn blowfish_expand_key(key_bytes: [i64], state: [[i64]]) -> [[i64]]:
 # ============================================================================
 # EKSBLOWFISH - Expensive Key Schedule
 # ============================================================================
+
+# Big-endian 32-bit word from 4 salt bytes starting at pos, cycling the salt.
+fn salt_word_at(salt_bytes: [i64], pos: i64) -> i64:
+    val n = salt_bytes.length()
+    var word = 0
+    var j = 0
+    while j < 4:
+        word = u32_or(u32_shl(word, 8), salt_bytes[(pos + j) % n])
+        j = j + 1
+    word
 
 # Expand key with salt (Eksblowfish modification)
 # reason: positional bcrypt key derivation API
@@ -212,18 +230,13 @@ fn eksblowfish_expand_key_with_salt(key_bytes: [i64], salt_bytes: [i64], state: 
     # Update P-array with salt
     i = 0
     while i < BLOWFISH_P_ARRAY_SIZE:
-        # Build left and right from salt
-        var j = 0
-        while j < 4:
-            left = u32_or(u32_shl(left, 8), salt_bytes[salt_pos])
-            salt_pos = (salt_pos + 1) % salt_len
-            j = j + 1
-
-        j = 0
-        while j < 4:
-            right = u32_or(u32_shl(right, 8), salt_bytes[salt_pos])
-            salt_pos = (salt_pos + 1) % salt_len
-            j = j + 1
+        # XOR the next two salt words into the running block (OpenBSD
+        # Blowfish_expandstate). Before 2026-12-15 the salt word REPLACED the
+        # block, which is not bcrypt and failed the published KAT vectors.
+        left = u32_xor(left, salt_word_at(salt_bytes, salt_pos))
+        salt_pos = (salt_pos + 4) % salt_len
+        right = u32_xor(right, salt_word_at(salt_bytes, salt_pos))
+        salt_pos = (salt_pos + 4) % salt_len
 
         var temp_state = [p_array, s0, s1, s2, s3]
         var encrypted = blowfish_encrypt_block(left, right, temp_state)
@@ -236,33 +249,31 @@ fn eksblowfish_expand_key_with_salt(key_bytes: [i64], salt_bytes: [i64], state: 
     # Update S-boxes with salt
     var box_idx = 0
     while box_idx < 4:
-        var s_box = [s0, s1, s2, s3][box_idx]
+        # Live in-place update, as in blowfish_expand_key.
         i = 0
         while i < BLOWFISH_S_BOX_SIZE:
-            var j = 0
-            while j < 4:
-                left = u32_or(u32_shl(left, 8), salt_bytes[salt_pos])
-                salt_pos = (salt_pos + 1) % salt_len
-                j = j + 1
-
-            j = 0
-            while j < 4:
-                right = u32_or(u32_shl(right, 8), salt_bytes[salt_pos])
-                salt_pos = (salt_pos + 1) % salt_len
-                j = j + 1
+            left = u32_xor(left, salt_word_at(salt_bytes, salt_pos))
+            salt_pos = (salt_pos + 4) % salt_len
+            right = u32_xor(right, salt_word_at(salt_bytes, salt_pos))
+            salt_pos = (salt_pos + 4) % salt_len
 
             var temp_state = [p_array, s0, s1, s2, s3]
             var encrypted = blowfish_encrypt_block(left, right, temp_state)
             left = encrypted[0]
             right = encrypted[1]
-            s_box[i] = left
-            s_box[i + 1] = right
+            if box_idx == 0:
+                s0[i] = left
+                s0[i + 1] = right
+            if box_idx == 1:
+                s1[i] = left
+                s1[i + 1] = right
+            if box_idx == 2:
+                s2[i] = left
+                s2[i + 1] = right
+            if box_idx == 3:
+                s3[i] = left
+                s3[i + 1] = right
             i = i + 2
-
-        if box_idx == 0: s0 = s_box
-        if box_idx == 1: s1 = s_box
-        if box_idx == 2: s2 = s_box
-        if box_idx == 3: s3 = s_box
 
         box_idx = box_idx + 1
 
@@ -270,7 +281,15 @@ fn eksblowfish_expand_key_with_salt(key_bytes: [i64], salt_bytes: [i64], state: 
 
 # Perform Eksblowfish key setup with cost factor
 fn eksblowfish_setup(password: text, salt_bytes: [i64], cost: i64) -> [[i64]]:
-    var key_bytes = bcrypt_text_to_bytes(password)
+    # Standard bcrypt key: the password's UTF-8 bytes, at most 72, followed by
+    # a NUL terminator (OpenBSD bcrypt_hashpass / $2b$).
+    val pw_bytes = bcrypt_text_to_bytes(password)
+    var key_bytes: [i64] = []
+    var k = 0
+    while k < pw_bytes.length() and k < BCRYPT_MAX_PASSWORD_BYTES:
+        key_bytes.push(pw_bytes[k])
+        k = k + 1
+    key_bytes.push(0)
     var state = blowfish_init_state()
 
     # Initial expansion with key and salt

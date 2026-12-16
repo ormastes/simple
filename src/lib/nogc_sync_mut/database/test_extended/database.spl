@@ -4,13 +4,14 @@
 # All methods consolidated into class body for bootstrap runtime compatibility
 # (bootstrap runtime cannot resolve impl block methods from separate modules)
 
+use std.common.traceability.sspec_preparation.{owned_trace_run_id}
 use std.database.core.{SdnDatabase, SdnTable, SdnRow, StringInterner}
 use std.common.traceability.case_events.{TraceCaseEvent, TraceCaseFacts, TestEventAtMicros, TestFailureSummary, TestHostTriple, TestBackendName, TestFailureCode, TestDefinitionDigest, TestBinaryDigest, test_failure_code_name, parse_test_failure_code}
 use std.common.traceability.run_plan.{TraceRunPlan}
 use std.common.traceability.run_plan_codec.{encode_trace_run_plan, decode_trace_run_plan}
 use std.common.traceability.run_request.{materialize_trace_run_plan}
 use std.common.traceability.sspec_inventory.{TraceSspecPlannedRequest}
-use std.common.traceability.sspec_inventory_codec.{encode_trace_sspec_planned_request, decode_trace_sspec_planned_request}
+use std.common.traceability.sspec_inventory_codec.{encode_trace_sspec_planned_request, decode_canonical_trace_sspec_planned_request}
 use std.common.traceability.storage_scalar.{encode_trace_storage_scalar, decode_trace_storage_scalar}
 use std.database.stats.{Stats, stats_from_values, is_flaky}
 use std.database.test_extended.stubs.{timestamp_now, process_id, host_name}
@@ -23,7 +24,7 @@ use std.database.test_extended.types.{
     TestBaselineGeneration, TestTimestamp, TestBaselineEligibility, TestFlakiness, TestDbSaveOutcome,
     TestRecordValidity
 }
-use std.database.test_extended.source_revision.{TestSourceRevision}
+use std.nogc_sync_mut.database.test_extended.source_revision.{TestSourceRevision, stored_test_source_revision}
 use std.database.test_extended.database_queries.{
     run_record_from_row, counter_record_from_row, timing_summary_from_row,
     db_get_file_path, db_get_suite_info, db_get_test_timing, db_get_test_counts,
@@ -33,6 +34,12 @@ use std.database.test_extended.database_queries.{
 # Most timing runs any single test needs: collect_timing_runs' widest caller
 # asks for 100. Nothing above this is ever read.
 pub val TIMING_RUNS_PER_TEST_CAP: i64 = 100
+
+# One read operation owns this projection. Never reuse it after a DB write.
+pub struct TraceReadBatch:
+    plans: Dict<text, TraceRunPlan>
+    metadata: Dict<text, TraceSspecPlannedRequest>
+    events: Dict<text, Dict<text, [TraceCaseEvent]>>
 
 struct TraceStoredEvent:
     event_id: text
@@ -326,9 +333,16 @@ class TestDatabaseExtended:
     fn get_trace_run_plan(run_id: text) -> Result<Option<TraceRunPlan>, text>:
         if run_id == "":
             return Err("trace run plan lookup identity is empty")
+        val selected = self.validated_trace_plans(run_id)?
+        Ok(selected.get(run_id))
+
+    # Validate every row, retaining only the requested plan for single-run
+    # queries. Metadata reconciliation needs all plans from this one scan.
+    fn validated_trace_plans(only: text) -> Result<Dict<text, TraceRunPlan>, text>:
+        var selected: Dict<text, TraceRunPlan> = {}
         val table = match self.db.get_table("trace_run_plans"):
             case Some(existing): existing
-            case None: return Ok(nil)
+            case None: return Ok(selected)
         val columns = ["run_id", "schema", "plan_sdn", "evidence_validity"]
         if table.name != "trace_run_plans" or table.columns.len() != columns.len():
             return Err("incompatible trace run plan table schema")
@@ -336,7 +350,6 @@ class TestDatabaseExtended:
             if table.columns[i] != columns[i]:
                 return Err("incompatible trace run plan table columns")
         var seen: Dict<text, bool> = {}
-        var found: TraceRunPlan? = None
         for row in table.rows:
             if row.fields.len() != columns.len():
                 return Err("unexpected or missing trace run plan row fields")
@@ -352,9 +365,9 @@ class TestDatabaseExtended:
                 return Err("stored trace run plan identity differs from its row")
             if encode_trace_run_plan(plan)? != source:
                 return Err("stored trace run plan is not canonical SDN")
-            if stored_run_id == run_id:
-                found = Some(plan)
-        Ok(found)
+            if only == "" or stored_run_id == only:
+                selected[stored_run_id] = plan
+        Ok(selected)
 
     # Append immutable execution intent before any observations. This method
     # mutates memory only; the existing owner must save successfully before
@@ -393,16 +406,26 @@ class TestDatabaseExtended:
     # disappear behind a lookup filter. The existing owner controls persistence.
     fn get_trace_sspec_metadata(run_id: text) -> Result<Option<TraceSspecPlannedRequest>, text>:
         if run_id == "": return Err("trace SSpec metadata lookup identity is empty")
+        var selected: Dict<text, bool> = {}
+        selected[run_id] = true
+        val metadata = self.selected_trace_metadata(selected, None)?
+        Ok(metadata.get(run_id))
+
+    fn selected_trace_metadata(selected: Dict<text, bool>, checked_plans: Dict<text, TraceRunPlan>?) -> Result<Dict<text, TraceSspecPlannedRequest>, text>:
+        var found: Dict<text, TraceSspecPlannedRequest> = {}
         val table = match self.db.get_table("trace_sspec_metadata"):
             case Some(existing): existing
-            case None: return Ok(nil)
+            case None: return Ok(found)
         val columns = ["run_id", "schema", "metadata_sdn", "evidence_validity"]
         if table.name != "trace_sspec_metadata" or table.columns.len() != columns.len():
             return Err("incompatible trace SSpec metadata table schema")
         for i in 0..columns.len():
             if table.columns[i] != columns[i]: return Err("incompatible trace SSpec metadata table columns")
         var seen: Dict<text, bool> = {}
-        var found: TraceSspecPlannedRequest? = None
+        if table.rows.len() == 0: return Ok(found)
+        val plans = match checked_plans:
+            case Some(index): index
+            case None: self.validated_trace_plans("")?
         for row in table.rows:
             if row.fields.len() != columns.len(): return Err("unexpected trace SSpec metadata row fields")
             if (row.get("schema") ?? "") != "simple.trace.sspec-metadata-storage/v1" or (row.get("evidence_validity") ?? "") != "unverified":
@@ -411,16 +434,14 @@ class TestDatabaseExtended:
             if stored_id == "" or seen.contains_key(stored_id): return Err("missing or duplicate trace SSpec metadata run identity")
             seen[stored_id] = true
             val source = decode_trace_storage_scalar(row.get("metadata_sdn") ?? "")?
-            val metadata = decode_trace_sspec_planned_request(source)?
-            if encode_trace_sspec_planned_request(metadata)? != source:
-                return Err("stored trace SSpec metadata is not canonical SDN")
-            val plan = match self.get_trace_run_plan(stored_id)?:
+            val metadata = decode_canonical_trace_sspec_planned_request(source)?
+            val plan = match plans.get(stored_id):
                 case Some(existing): existing
                 case None: return Err("stored trace SSpec metadata has no frozen run plan")
             val projected = materialize_trace_run_plan(metadata.request, stored_id)?
             if encode_trace_run_plan(projected)? != encode_trace_run_plan(plan)?:
                 return Err("stored trace SSpec metadata differs from frozen run plan")
-            if stored_id == run_id: found = Some(metadata)
+            if selected.contains_key(stored_id): found[stored_id] = metadata
         Ok(found)
 
     # Attach definition metadata before observations. All failure-prone work
@@ -527,23 +548,42 @@ class TestDatabaseExtended:
     fn get_trace_case_events_by_path(run_id: text) -> Result<Dict<text, [TraceCaseEvent]>, text>:
         if run_id == "":
             return Err("trace event lookup identity is incomplete")
-        var grouped: Dict<text, [TraceCaseEvent]> = {}
+        var selected: Dict<text, bool> = {}
+        selected[run_id] = true
+        val events = self.selected_trace_events(selected)?
+        val empty: Dict<text, [TraceCaseEvent]> = {}
+        Ok(events.get(run_id) ?? empty)
+
+    # Validate unrelated rows too. Only retain selected runs for projection.
+    fn read_trace_batch(selected: Dict<text, bool>) -> Result<TraceReadBatch, text>:
+        val plans = self.validated_trace_plans("")?
+        val metadata = self.selected_trace_metadata(selected, Some(plans))?
+        val events = self.selected_trace_events(selected)?
+        var requested: Dict<text, TraceRunPlan> = {}
+        for id in selected.keys():
+            if val plan = plans.get(id): requested[id] = plan
+        Ok(TraceReadBatch(plans: requested, metadata: metadata, events: events))
+
+    fn selected_trace_events(selected: Dict<text, bool>) -> Result<Dict<text, Dict<text, [TraceCaseEvent]>>, text>:
+        var result: Dict<text, Dict<text, [TraceCaseEvent]>> = {}
         val table = match self.db.get_table("trace_case_events"):
             case Some(existing): existing
-            case None: return Ok(grouped)
+            case None: return Ok(result)
         val stored_events = decode_trace_stored_events(table)?
         val facts = trace_fact_index(self.db)?
         for stored in stored_events:
-            if stored.run_id != run_id:
+            if not selected.contains_key(stored.run_id):
                 continue
             var event = stored.event
             match facts.get(encode_trace_storage_scalar(stored.event_id)?):
                 case Some(found): event = TraceCaseEvent(case_name: event.case_name, phase: event.phase, outcome: event.outcome, facts: Some(found))
                 case None: pass
+            var grouped: Dict<text, [TraceCaseEvent]> = result.get(stored.run_id) ?? {}
             var bucket = grouped.get(stored.test_path) ?? []
             bucket.push(event)
             grouped[stored.test_path] = bucket
-        Ok(grouped)
+            result[stored.run_id] = grouped
+        Ok(result)
     interner: StringInterner
     next_file_id: i64
     next_suite_id: i64
@@ -727,7 +767,7 @@ class TestDatabaseExtended:
                 pass
 
         # Save database
-        if self.db.save(): TestDbSaveOutcome.Saved else: TestDbSaveOutcome.Failed
+        if self.db.save_snapshot(): TestDbSaveOutcome.Saved else: TestDbSaveOutcome.Failed
 
     # ========================================================================
     # Core Helpers (from core_helpers.spl)
@@ -840,23 +880,35 @@ class TestDatabaseExtended:
     # `source` is the commit the run executes against (see source_revision.spl);
     # None records an empty source_head, i.e. no source claim.
     me start_run(source: TestSourceRevision? = None) -> text:
-        val run_id = "run_{timestamp_now()}"
+        self.start_run_at(timestamp_now(), source)
 
-        var runs_table_opt = self.db.get_table_mut("test_runs")
-        if not runs_table_opt.?:
-            return run_id
-        var runs_table = match runs_table_opt:
-            case Some(table):
-                table
-            case None:
-                return run_id
+    # Wall time can repeat or move backwards. Check the loaded history before
+    # appending, including rows from a previous owner at the same tick.
+    me start_run_at(started: i64, source: TestSourceRevision? = None) -> text:
+        self._insert_run(started, source, "")
+
+    me start_owned_trace(request_path: text) -> text:
+        if request_path == "": return ""
+        self._insert_run(timestamp_now(), None, owned_trace_run_id(request_path))
+
+    me _insert_run(started: i64, source: TestSourceRevision?, assigned: text) -> text:
+        var runs_table = match self.db.get_table_mut("test_runs"):
+            case Some(table): table
+            case None: return ""
+        val prefix = "run_{started}"
+        var run_id = if assigned == "": prefix else: assigned
+        var suffix = 0
+        while runs_table.get_row(run_id).?:
+            if assigned != "": return ""
+            suffix = suffix + 1
+            run_id = "{prefix}_{suffix}"
         if not runs_table.columns.contains("source_head"):
             var run_columns = runs_table.columns
             run_columns.push("source_head")
             runs_table.columns = run_columns
         val row = SdnRow.empty()
         row.set("run_id", run_id)
-        row.set("start_time", "{timestamp_now()}")
+        row.set("start_time", "{started}")
         row.set("end_time", "")
         row.set("pid", "{process_id()}")
         row.set("hostname", host_name())
@@ -883,13 +935,86 @@ class TestDatabaseExtended:
         val runs = match self.db.get_table("test_runs"):
             case Some(table): table
             case None: return None
+        var found: TestSourceRevision? = None
         for row in runs.rows:
             if (row.get("run_id") ?? "") == run_id:
-                val head = row.get("source_head") ?? ""
-                if head == "":
+                if found.?:
                     return None
-                return Some(TestSourceRevision(value: head))
-        None
+                val revision = stored_test_source_revision(row.get("source_head"))?
+                found = Some(revision)
+        found
+
+    # A failed worker launch is terminal, but is not a failed test case.
+    # Leave the original plan, source_head and all observation counts intact.
+    me interrupt_trace_run(run_id: text) -> Result<(), text>:
+        self.validate_trace_run_active(run_id)?
+        var runs = match self.db.get_table("test_runs"):
+            case Some(table): table
+            case None: return Err("interrupted trace has no run table")
+        var row = match runs.get_row(run_id):
+            case Some(existing): existing
+            case None: return Err("interrupted trace lost its run row")
+        if not runs.columns.contains("source_head") or row.get("source_head") != Some(""):
+            return Err("interrupted trace already has a source revision")
+        for column in ["test_count", "passed", "failed", "crashed", "timed_out"]:
+            if row.get(column) != Some("0"):
+                return Err("interrupted trace has prior run counts")
+        row.set("status", "crashed")
+        row.set("end_time", "{timestamp_now()}")
+        runs.update_row_checked(run_id, row)?
+        self.db.set_table("test_runs", runs)
+        Ok(())
+
+    # Complete the run and bind its verified revision together. The caller owns
+    # event reconciliation and the subsequent database save.
+    me complete_verified_trace_run(
+        run_id: text,
+        test_count: TestRunCount,
+        passed: TestRunCount,
+        failed: TestRunCount,
+        timed_out: TestRunCount,
+        revision: TestSourceRevision
+    ) -> Result<(), text>:
+        self.validate_trace_run_active(run_id)?
+        if stored_test_source_revision(Some(revision.value)).is_none():
+            return Err("verified trace revision requires a full Git object ID")
+        val metadata = match self.get_trace_sspec_metadata(run_id)?:
+            case Some(value): value
+            case None: return Err("verified trace completion requires prepared SSpec metadata")
+        val case_count = metadata.definitions.len()
+        if timed_out.value != 0 or passed.value < 0 or passed.value > case_count or failed.value != case_count - passed.value:
+            return Err("verified trace terminal case counts differ from prepared definitions")
+        var file_paths: Dict<text, bool> = {}
+        for item in metadata.request.cases:
+            file_paths[item.test_path] = true
+        if test_count.value != file_paths.len():
+            return Err("verified trace file count differs from prepared paths")
+
+        var runs = match self.db.get_table("test_runs"):
+            case Some(table): table
+            case None: return Err("verified trace completion has no run table")
+        var row = match runs.get_row(run_id):
+            case Some(existing): existing
+            case None: return Err("verified trace completion lost its run row")
+        if not runs.columns.contains("source_head") or row.get("source_head") != Some(""):
+            return Err("verified trace completion requires an empty source revision field")
+        val end_time = "{timestamp_now()}"
+        row.set("source_head", revision.value)
+        row.set("status", "completed")
+        row.set("end_time", end_time)
+        row.set("test_count", "{test_count.value}")
+        row.set("passed", "{passed.value}")
+        row.set("failed", "{failed.value}")
+        row.set("timed_out", "0")
+        runs.update_row_checked(run_id, row)?
+        val updated = match runs.get_row(run_id):
+            case Some(existing): existing
+            case None: return Err("verified trace completion lost its updated run row")
+        for column in ["source_head", "status", "end_time", "test_count", "passed", "failed", "timed_out"]:
+            if updated.get(column) != row.get(column):
+                return Err("verified trace completion did not update " + column)
+        self.db.set_table("test_runs", runs)
+        Ok(())
 
     # Complete test run
     me complete_run(

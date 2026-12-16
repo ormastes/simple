@@ -22,7 +22,7 @@
 
 
 - keeps every i64? payload distinct from nil on the interpreter
-- Run the run-path probe under SIMPLE_EXECUTION_MODE=interpreter
+- Run the run-path probe under --mode=interpreter
 - The interpreter is the CONTROL arm — it uses a real Rust Value enum with no in-band sentinel, so a red here means the probe is broken rather than the engine
 - The probe must actually have executed its checks, not exited early
 
@@ -36,7 +36,7 @@ Reproduction: this block contains the complete executable scenario source.
 ```simple
 # @req REQ-SSPEC-LANGUAGE
 step("keeps every i64? payload distinct from nil on the interpreter")
-step("Run the run-path probe under SIMPLE_EXECUTION_MODE=interpreter")
+step("Run the run-path probe under --mode=interpreter")
 val interp = run_probe_in_mode("interpreter")
 
 step("The interpreter is the CONTROL arm — it uses a real Rust Value enum with no in-band sentinel, so a red here means the probe is broken rather than the engine")
@@ -53,7 +53,7 @@ expect(interp).to_contain("PASS if_val_payload_3")
 #### keeps every i64? payload distinct from nil on the cranelift JIT
 
 - keeps every i64? payload distinct from nil on the cranelift JIT
-- Run the same probe under SIMPLE_EXECUTION_MODE=jit — the engine the defect lives in
+- Run the same probe under --mode=jit — the engine the defect lives in
 - Negative controls: neighbouring payloads must survive, proving the probe reached the JIT and was not silently demoted to the interpreter
 - A genuine nil must still read as nil — a fix must not trade this away
 - `== nil` must be false for the payload that collides with the sentinel
@@ -71,7 +71,7 @@ Reproduction: this block contains the complete executable scenario source.
 ```simple
 # @req REQ-SSPEC-LANGUAGE
 step("keeps every i64? payload distinct from nil on the cranelift JIT")
-step("Run the same probe under SIMPLE_EXECUTION_MODE=jit — the engine the defect lives in")
+step("Run the same probe under --mode=jit — the engine the defect lives in")
 val jit = run_probe_in_mode("jit")
 
 step("Negative controls: neighbouring payloads must survive, proving the probe reached the JIT and was not silently demoted to the interpreter")

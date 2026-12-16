@@ -12,6 +12,7 @@ use std.nogc_sync_mut.io_runtime.{
 use std.io_runtime.{process_spawn_async}
 use std.nogc_sync_mut.io.sysinfo_ops.{cpu_count_checked}
 use std.nogc_sync_mut.io.process_ops.{process_kill_tree_support, process_spawn_session, process_spawn_redirected, process_wait, process_kill, process_kill_tree}
+use std.nogc_sync_mut.io.stderr_ops.{stderr_write}
 use std.nogc_sync_mut.host_limits.{host_limit_i64, host_limit_mem_reserve_free_kib}
 use std.nogc_sync_mut.sffi.process_memory.{host_commit_avail_kib, host_physmem_total_kib}
 
@@ -28,12 +29,21 @@ fn _shell_quote_cmd_v1(arg: text) -> text:
     arg
 
 fn _runtime_c_shell_invocation_v1(cc: text, argv: [text], log_path: text) -> (text, [text]):
-    if host_os() == "windows":
+    runtime_c_shell_invocation_for_v1(host_os() == "windows", cc, argv, log_path)
+
+# Pure and host-independent so the generated command line is unit-testable.
+# reason: process argv is a plain host flag plus compiler path, argv and log path text, as the spawn layer takes them
+@allow(primitive_api)
+pub fn runtime_c_shell_invocation_for_v1(windows: bool, cc: text, argv: [text], log_path: text) -> (text, [text]):
+    if windows:
         var parts: [text] = [_shell_quote_cmd_v1(cc)]
         for arg in argv:
             parts.push(_shell_quote_cmd_v1(arg))
         val line = parts.join(" ") + " > " + _shell_quote_cmd_v1(log_path) + " 2>&1"
-        return ("cmd.exe", ["/d", "/s", "/c", "\"" + line + "\""])
+        # Exactly [/c, payload]: the C spawn encoder (win_cmd_build_line) only emits
+        # `cmd /S /c "payload"` verbatim for a 2-arg switch+payload; extra args or
+        # a pre-quoted payload fall to CRT argv quoting, which cmd mis-parses (\").
+        return ("cmd.exe", ["/c", line])
     var posix_parts: [text] = [_shell_quote_posix_v1(cc)]
     for arg in argv:
         posix_parts.push(_shell_quote_posix_v1(arg))
@@ -64,7 +74,7 @@ pub fn runtime_c_compile_workers_for_v1(cpus: i64, requested: i64, jobs: i64, av
 @allow(primitive_api)
 pub fn runtime_c_compile_workers_v1(jobs: i64) -> i64:
     val req_env = env_get_nullable("SIMPLE_NATIVE_BUILD_THREADS") ?? ""
-    val requested = req_env.trim().to_i64() ?? 0
+    val requested = req_env.trim().to_int() ?? 0
     if requested == 1:
         return 1
     val detected = match cpu_count_checked():
@@ -118,6 +128,8 @@ fn _runtime_c_spawn_job_v1(cc: text, argv: [text], log_path: text, session_suppo
         val tok = process_spawn_redirected(cc, argv, log_path, log_path + ".err", 300000, 1048576)
         if tok > 0:
             return (tok, true)
+        # process_spawn_redirected returns only -1 on refusal (no reason available).
+        stderr_write("runtime-cc: redirected spawn refused for {log_path}; falling back to cmd.exe\n")
     val (shell_bin, shell_args) = _runtime_c_shell_invocation_v1(cc, argv, log_path)
     if session_supported:
         match process_spawn_session(shell_bin, shell_args):

@@ -33,6 +33,15 @@ bm_store8:
     mov %sil, (%rdi)
     ret
 
+    .globl rt_mmio_write8
+rt_mmio_write8:
+    test %rdi, %rdi
+    jnz 2f
+    mov %rsi, %rdi
+    jmp bm_putc
+2:  mov %sil, (%rdi)
+    ret
+
     .globl bm_halt
 bm_halt:
     cli

@@ -1,0 +1,342 @@
+"""
+## Purpose and audience
+System acceptance specification and scenario manual for Simple Browser Parallel Delivery Streams A, E, F, and G/B6: Shell Panels (autocomplete, history, downloads, error classifier, tab recovery), Vulkan Delivery Telemetry & 4K Monotonicity/Swapchain Recovery, Resource Loading/HTTP Cache/SRI/Origin Storage, and Paired Chrome 1,600-Slot Ranking, Scrubber, Earliest-Divergence Reducer, and Per-Feature DrawIR Render-Credit Oracle.
+Audience: Browser shell (B1), Engine2D Vulkan graphics (B3), resource loading & storage (B2/F), and qualification/CI maintainers (B6/G).
+Requirements covered: REQ-SBVP-009, REQ-SBVP-010, REQ-SBVP-011, REQ-SBVP-012.
+
+## Operator workflow
+Run `SIMPLE_LIB=src bin/simple test test/03_system/app/browser/feature/simple_browser_parallel_streams_qual_spec.spl --mode=interpreter` and confirm `SIMPLE_SEED=bin/simple sh scripts/check/sspec-score-seed-lane.shs test/03_system/app/browser/feature/simple_browser_parallel_streams_qual_spec.spl` achieves `GATE >= 95` and `SCAN >= 95` with zero blockers.
+
+## Compatibility and limitations
+Deterministic headless suites verify Pure-Simple shell panel workflows, 4K RGBA8 transfer math, 60/120 Hz UHD monotonicity and swapchain/device-loss state recovery, MIME `nosniff`/SRI/HTTP-cache/origin-partitioned storage isolation, 1,600-slot ranking ledger checks, §6 token scrubbing, and DrawIR render-credit anti-cheating gates locally. Live 1,600-slot multi-country execution and physical Vulkan swapchains still require target OS/GPU runners.
+
+## Verification guidance and troubleshooting
+Inspect `src/app/browser/browser_shell_panels.spl`, `src/app/browser/vulkan_delivery_telemetry.spl`, `src/app/browser/resource_loading_and_storage.spl`, and `src/app/browser_qual/paired_chrome_rank_and_render_credit.spl` if any assertion diverges.
+"""
+# Lifecycle: doc/01_research/local/simple_browser_vulkan_pure_ui_production.md ; doc/03_plan/sys_test/simple_browser_vulkan_pure_ui_production.md ; doc/04_architecture/simple_browser_vulkan_pure_ui_production.md ; doc/05_design/simple_browser_vulkan_pure_ui_production.md
+# @manual_section: browser-parallel-streams-qual
+
+use std.spec.{describe, context, it, expect}
+use std.spec.step
+use std.common.crypto.sha256.{sha256_text}
+use app.browser.browser_types.{
+    BrowserFlag, BrowserBookmarkItem
+}
+use app.browser.render_lane.{BROWSER_GPU_TIER_GPU_DIRECT}
+use app.browser.browser_shell_panels.{
+    BrowserHistoryEntry, BrowserHistoryLedger, BrowserDownloadManager,
+    BrowserDownloadState, BrowserRecoveryTab, suggest_address_completions,
+    classify_browser_error_surface, format_tab_recovery_sdn, parse_tab_recovery_sdn
+}
+use app.browser.vulkan_delivery_telemetry.{
+    VULKAN_HZ_60, VULKAN_HZ_120, VulkanFrameTelemetryRecord,
+    UhdResolutionSample, DirtyTileDamageGrid, VulkanSurfaceRecoveryMachine,
+    VulkanSurfaceRecoveryState, vulkan_full_4k_rgba8_bytes,
+    evaluate_uhd_frame_budget_and_monotonicity
+}
+use app.browser.resource_loading_and_storage.{
+    ResourceKind, ResourceLoadState, DocumentMilestone,
+    CacheLookupOutcome, CacheStoreDisposition, InflightStatus,
+    StorageWriteStatus, CookieStoreStatus,
+    DocumentResourceGraph, BrowserHttpCache, OriginStorageVault
+}
+use app.browser_qual.paired_chrome_rank_and_render_credit.{
+    BROWSER_RANK_MANIFEST_SCHEMA_V1, RankLedgerEntry, EvidenceRowInput,
+    FailureObservation, FeatureDrawIrCreditInput,
+    validate_and_import_rank_manifest_sdn, build_paired_run_schedule,
+    scrub_sensitive_evidence_text, format_immutable_evidence_row_sdn,
+    reduce_failure_earliest_divergence, evaluate_feature_draw_ir_render_credit
+}
+
+# @step: Exercise Stream A address autocomplete, history range clearing, SHA-256 download gating, error classification, and tab recovery SDN
+fn verify_stream_a_shell_panels() -> (text, i64, text, text, i64):
+    val bms = [
+        BrowserBookmarkItem(url: "https://news.example.kr/", title: "한국어 뉴스"),
+        BrowserBookmarkItem(url: "javascript:alert(1)", title: "Unsafe Bookmark")
+    ]
+    val hist = [
+        BrowserHistoryEntry(url: "https://docs.simple-lang.org/", title: "Simple Docs", visited_at_ms: 2000, visit_count: 5)
+    ]
+    val completions = suggest_address_completions("한국어", bms, hist, 5)
+    val top_url = if completions.len() > 0: completions[0].url else: ""
+
+    var ledger = BrowserHistoryLedger.empty()
+    val _ = ledger.record_visit("https://a.test/", "Site A", 1000)
+    val _ = ledger.record_visit("https://b.test/", "Site B", 5000)
+    val cleared = ledger.clear_range(900, 1500)
+
+    var dm = BrowserDownloadManager.empty()
+    val payload = "simple-browser-package-payload"
+    val expected_sha = sha256_text(payload).lower()
+    val good_id = dm.enqueue("https://dl.example.org/app.tar.zst", "app.tar.zst", payload.byte_len().to_i64(), expected_sha).unwrap()
+    val _ = dm.start(good_id).unwrap()
+    val ok_item = dm.complete_with_text(good_id, payload).unwrap()
+
+    val trav_id = dm.enqueue("https://dl.example.org/tampered.bin", "../../etc/app.tar.zst", payload.byte_len().to_i64(), "0000000000000000000000000000000000000000000000000000000000000000").unwrap()
+    val _ = dm.start(trav_id).unwrap()
+    val bad_item = dm.complete_with_text(trav_id, payload).unwrap()
+    val dl_states = "{ok_item.state}:{bad_item.state}:{ok_item.filename}:{bad_item.filename}"
+
+    val tls_err = classify_browser_error_surface("tls_cert_invalid", "https://expired.example.test/login", "EXPIRED", 0)
+    val retry_txt = if tls_err.retry_allowed == BrowserFlag.Off: "retry=off" else: "retry=on"
+    val err_tag = "{tls_err.error_code}:{tls_err.origin_label}:{retry_txt}"
+
+    val tabs = [
+        BrowserRecoveryTab(tab_id: "t1", url: "https://news.example.kr/", title: "한국어", pinned: BrowserFlag.On, active: BrowserFlag.Off, scroll_y: 120),
+        BrowserRecoveryTab(tab_id: "t2", url: "https://docs.simple-lang.org/", title: "Docs", pinned: BrowserFlag.Off, active: BrowserFlag.On, scroll_y: 480)
+    ]
+    val sdn = format_tab_recovery_sdn(tabs).unwrap()
+    val parsed = parse_tab_recovery_sdn(sdn).unwrap()
+    val remaining = cleared + parsed.len().to_i64()
+    (top_url, remaining, dl_states, err_tag, ledger.count())
+
+# @step: Exercise Stream E 4K RGBA8 dirty tile savings, UHD 60/120 Hz monotonicity gate, and swapchain/device-loss recovery
+fn verify_stream_e_vulkan_telemetry() -> (i64, i64, text, text, i64):
+    val full_4k = vulkan_full_4k_rgba8_bytes()
+    var grid = DirtyTileDamageGrid.create(3840, 2160)
+    val _ = grid.mark_damage_rect(0, 0, 128, 128)
+    val dmg_bytes = grid.damaged_upload_bytes()
+    val savings_bps = grid.savings_bps()
+
+    val hw_rec = VulkanFrameTelemetryRecord(
+        gpu_device_name: "NVIDIA GeForce RTX 4080",
+        driver_label: "nvidia-565",
+        paint_tier: BROWSER_GPU_TIER_GPU_DIRECT,
+        draw_ir_commands: 64,
+        document_gpu_draws: 48,
+        chrome_gpu_draws: 16,
+        bytes_uploaded: dmg_bytes,
+        bytes_readback: 0,
+        damaged_tiles: 4,
+        total_tiles: 2040,
+        fallback_area_px: 0,
+        frame_time_us: 11200,
+        nav_epoch: 1,
+        layout_epoch: 1,
+        gpu_submission_seq: 9
+    )
+    val mono_samples = [
+        UhdResolutionSample(width: 1920, height: 1080, p95_frame_time_us: 4100),
+        UhdResolutionSample(width: 3840, height: 2160, p95_frame_time_us: 11200)
+    ]
+    val ok_v = evaluate_uhd_frame_budget_and_monotonicity(hw_rec, mono_samples, VULKAN_HZ_60)
+    val inv_samples = [
+        UhdResolutionSample(width: 1920, height: 1080, p95_frame_time_us: 9500),
+        UhdResolutionSample(width: 3840, height: 2160, p95_frame_time_us: 8200)
+    ]
+    val bad_v = evaluate_uhd_frame_budget_and_monotonicity(hw_rec, inv_samples, VULKAN_HZ_60)
+
+    var sm = VulkanSurfaceRecoveryMachine.create(3840, 2160)
+    sm.set_uncommitted_form_edits(BrowserFlag.On)
+    val _ = sm.admit_frame(1, 1, 7)
+    val _ = sm.begin_resize(2560, 1440)
+    val _ = sm.complete_restore()
+    val _ = sm.notify_device_lost("VK_ERROR_DEVICE_LOST")
+    val _ = sm.complete_restore()
+    val stale = sm.admit_frame(1, 0, 5)
+    val sm_tag = "{ok_v.code}:{bad_v.code}:{sm.state}:{stale.uncommitted_form_edits}"
+    (full_4k, savings_bps, sm_tag, ok_v.code, stale.dropped_stale_frames)
+
+# @step: Exercise Stream F DocumentResourceGraph MIME/SRI/order, HTTP 304/offline/epoch cancellation, and OriginStorageVault isolation
+fn verify_stream_f_loading_and_storage() -> (text, i64, text, text):
+    var graph = DocumentResourceGraph.create("https://app.example.test/")
+    val _ = graph.register_resource("bad_mime", ResourceKind.EsModule, "https://cdn.example.test/mod.js", "", BrowserFlag.On)
+    val good_js = "console.log('simple');"
+    val good_sri = "sha256-" + sha256_text(good_js).lower()
+    val _ = graph.register_resource("good_sri", ResourceKind.ClassicScript, "https://cdn.example.test/ok.js", good_sri, BrowserFlag.On)
+    val _ = graph.register_resource("def_js", ResourceKind.DeferScript, "https://cdn.example.test/def.js", "", BrowserFlag.Off)
+
+    val o_bad = graph.complete_resource("bad_mime", "Content-Type: text/plain\r\nX-Content-Type-Options: nosniff", "", "export default 1;")
+    val o_good = graph.complete_resource("good_sri", "Content-Type: application/javascript", "", good_js)
+    val o_def = graph.complete_resource("def_js", "Content-Type: application/javascript", "", "/*defer*/")
+    val _ = graph.finish_parsing()
+    val exec_ids = graph.executed_script_ids()
+    val graph_tag = "{o_bad.state}:{o_good.state}:{o_def.state}:{exec_ids.join(\",\")}"
+
+    var cache = BrowserHttpCache.create()
+    val _ = cache.store_response("https://api.example.test/sec", 200, "Cache-Control: no-store", "secret", 100)
+    val nostore_miss = cache.lookup("https://api.example.test/sec", 101)
+    val _ = cache.store_response("https://app.example.test/data.json", 200, "Cache-Control: max-age=10\r\nETag: \"v1\"", "v1-body", 100)
+    val stale_reval = cache.lookup("https://app.example.test/data.json", 120)
+    val warm304 = cache.revalidate_with_304("https://app.example.test/data.json", "Cache-Control: max-age=60\r\nETag: \"v1\"", 121)
+    val _ = cache.register_inflight("req-old", "https://app.example.test/slow.js", "script", 1)
+    val cancelled = cache.cancel_inflight_before_epoch(2)
+    val cache_tag = "{nostore_miss.outcome}:{stale_reval.outcome}:{warm304.outcome}"
+
+    var vault = OriginStorageVault.with_quota(64)
+    val s1 = vault.local_set("https://alpha.example.test:443/home", "theme", "aqua")
+    val s2 = vault.local_set("https://alpha.example.test:8443/home", "theme", "dark")
+    val c_http_rej = vault.set_cookie_header("http://public.example.test/", "sid=abc; Secure; HttpOnly")
+    val c_ok = vault.set_cookie_header("https://alpha.example.test/", "sid=xyz; HttpOnly")
+    val http_hdr = vault.cookies_for_http_request("https://alpha.example.test/")
+    val doc_cookie = vault.cookies_for_document_script("https://alpha.example.test/")
+    val _ = vault.reset_signed_out_profile()
+    val cleared_after = vault.cookies_for_http_request("https://alpha.example.test/")
+    val storage_tag = "{s1}:{s2}:{c_http_rej}:{c_ok}:{http_hdr}:js={doc_cookie}:rst={cleared_after}"
+    (graph_tag, cancelled.value, cache_tag, storage_tag)
+
+# @step: Exercise Stream G/B6 ranking validation, Chrome-Simple paired sharding, §6 token scrubbing, earliest-divergence reducer, and DrawIR render-credit oracle
+fn verify_stream_g_rank_scrubber_and_render_credit() -> (text, i64, text, text, text):
+    val inc_manifest = [
+        "schema: \"{BROWSER_RANK_MANIFEST_SCHEMA_V1}\"",
+        "period: \"2026-12\"",
+        "primary_source: \"similarweb_visits\"",
+        "region_lists |region, declared_source, source_depth, list_status, runner_region, runner_mode|",
+        "    KR, similarweb_visits, 50, incomplete, KR, in_country_runner",
+        "core_slots |region, rank, actual_source, original_domain, canonical_origin, registrable_domain, availability, runner_region, runner_mode, provenance|",
+        "    KR, 1, similarweb_visits, naver.com, https://naver.com, naver.com, available, KR, in_country_runner, licensed_visit",
+        "    KR, 2, similarweb_visits, restricted.kr, https://restricted.kr, restricted.kr, restricted, KR, in_country_runner, licensed_visit",
+        "supplementary_sites |region, site_id, original_domain, canonical_origin, registrable_domain, cohort, runner_region, runner_mode, overwrites_slot_rank|",
+        "    KR, s_dev, app.kr, https://app.kr, app.kr, dev, KR, in_country_runner, 0",
+        "    KR, s_hold, hold.kr, https://hold.kr, hold.kr, holdout, KR, in_country_runner, 0"
+    ].join("\n")
+    val imp = validate_and_import_rank_manifest_sdn(inc_manifest)
+    val sched = build_paired_run_schedule(imp.core_entries, 2)
+
+    val ev = format_immutable_evidence_row_sdn(EvidenceRowInput(
+        build_id: "b-1214",
+        slot_id: "KR:1",
+        region: "KR",
+        rank: 1,
+        journey_id: "search-kr",
+        attempt: 1,
+        engine: "Simple",
+        cache_state: "cold",
+        paint_mode: "gpu_paint_direct_present",
+        frame_id: "frame-42",
+        url: "https://search.example.kr/?q=simple&token=secret123&session_id=sess999",
+        live_verdict: "PRODUCT_FAIL",
+        replay_verdict: "PASS",
+        stage_outcomes: "resource=OK,style=OK,hit_test=FAIL",
+        critical_resource_outcomes: "css=200",
+        event_trace: "Authorization: Bearer tok_secret_abc",
+        exception_fingerprint: "hit-target-miss",
+        headers_summary: "Cookie: sid=topsecret",
+        screenshot_path: "/tmp/shot.png",
+        diff_path: "/tmp/diff.png",
+        reference_status: "chrome_ok",
+        issue_id: "SB-42",
+        owner: "stream-g",
+        timestamp_ms: 1700000000
+    ))
+
+    val red = reduce_failure_earliest_divergence([
+        FailureObservation(
+            slot_id: "KR:1",
+            region: "KR",
+            registrable_origin: "naver.com",
+            live_verdict: "PRODUCT_FAIL",
+            replay_verdict: "PASS",
+            missing_resource_failed: BrowserFlag.Off,
+            script_dependency_failed: BrowserFlag.Off,
+            dom_mutation_failed: BrowserFlag.Off,
+            style_layout_failed: BrowserFlag.On,
+            hit_test_failed: BrowserFlag.On,
+            gpu_present_failed: BrowserFlag.Off,
+            root_signature: "grid-intrinsic-width"
+        ),
+        FailureObservation(
+            slot_id: "JP:3",
+            region: "JP",
+            registrable_origin: "rakuten.co.jp",
+            live_verdict: "PRODUCT_FAIL",
+            replay_verdict: "PRODUCT_FAIL",
+            missing_resource_failed: BrowserFlag.Off,
+            script_dependency_failed: BrowserFlag.Off,
+            dom_mutation_failed: BrowserFlag.Off,
+            style_layout_failed: BrowserFlag.On,
+            hit_test_failed: BrowserFlag.On,
+            gpu_present_failed: BrowserFlag.Off,
+            root_signature: "grid-intrinsic-width"
+        )
+    ])
+
+    val w_payload = "draw-rect(0,0,120,40,#112233)"
+    val c_payload = "clear(0,0,120,40)"
+    val rendered = evaluate_feature_draw_ir_render_credit(FeatureDrawIrCreditInput(
+        feature_id: "css-border-radius",
+        fixture_id: "fix-radius-1",
+        source_revision: "rev-001",
+        witness_scene_payload: w_payload,
+        witness_sha256: sha256_text(w_payload).lower(),
+        control_scene_payload: c_payload,
+        control_sha256: sha256_text(c_payload).lower(),
+        witness_draw_ops: 5,
+        control_draw_ops: 1,
+        witness_ink_pixels: 4800,
+        control_ink_pixels: 0
+    ))
+    val structural_only = evaluate_feature_draw_ir_render_credit(FeatureDrawIrCreditInput(
+        feature_id: "css-backdrop-stub",
+        fixture_id: "fix-stub-1",
+        source_revision: "rev-001",
+        witness_scene_payload: c_payload,
+        witness_sha256: sha256_text(c_payload).lower(),
+        control_scene_payload: c_payload,
+        control_sha256: sha256_text(c_payload).lower(),
+        witness_draw_ops: 1,
+        control_draw_ops: 1,
+        witness_ink_pixels: 0,
+        control_ink_pixels: 0
+    ))
+    val rank_tag = "{imp.verdict}:{sched.total_pairs}:{sched.single_writer_verified}"
+    val red_tag = "{red.group_count}:{red.groups[0].earliest_stage}:{red.groups[0].affected_region_count}"
+    val credit_tag = "{rendered.verdict}:{structural_only.verdict}"
+    (rank_tag, sched.scheduled_slot_count, "{ev.effective_verdict}:{ev.scrubbed_url}", red_tag, credit_tag)
+
+describe "Simple Browser Parallel Delivery Streams A, E, F, G/B6":
+
+    context "Stream A shell panels (autocomplete, history, downloads, error surface, tab recovery)":
+        it "ranks Hangul completions, filters history ranges, rejects SHA-256 tamper, and roundtrips recovery SDN":
+            # @req REQ-SBVP-009
+            step("Run Stream A shell panels end-to-end verification")
+            val (top_url, remaining, dl_states, err_tag, hist_cnt) = verify_stream_a_shell_panels()
+            # @capture(protocol_text): https://news.example.kr/, Completed:Failed:app.tar.zst:download.bin, tls_cert_invalid:https://expired.example.test:retry=off
+            step("Assert autocomplete priority, history clear/count, SHA-256 download gate, error surface, and tab recovery")
+            expect(top_url).to_equal("https://news.example.kr/")
+            expect(remaining).to_equal(3)  # oracle: 1 cleared history entry + 2 recovered tabs = 3
+            expect(dl_states).to_equal("BrowserDownloadState::Completed:BrowserDownloadState::Failed:app.tar.zst:download.bin")
+            expect(err_tag).to_equal("tls_cert_invalid:https://expired.example.test:retry=off")
+            expect(hist_cnt).to_equal(1)  # oracle: 1 remaining visited site after clearing [900, 1500]
+
+    context "Stream E Vulkan delivery telemetry, dirty tiles, UHD monotonicity, and recovery":
+        it "computes 4K RGBA8 byte size, validates UHD monotonicity, and preserves uncommitted edits across device loss":
+            # @req REQ-SBVP-010
+            step("Run Stream E Vulkan 4K damage grid, UHD monotonicity gate, and surface recovery state machine")
+            val (full_4k, savings_bps, sm_tag, pass_code, dropped_stale) = verify_stream_e_vulkan_telemetry()
+            # @capture(protocol_text): 33177600 bytes, PASS:FAIL_NON_MONOTONIC_RESOLUTION_COST:Restored:On, dropped_stale=1
+            step("Assert exact 3840x2160 RGBA8 byte size, non-monotonic rejection, Restored state, and stale frame drop")
+            expect(full_4k).to_equal(33177600)  # oracle: 3840 * 2160 * 4 = 33,177,600 RGBA8 bytes
+            expect(savings_bps).to_be_greater_than(9900)  # oracle: 4 dirty tiles out of 2040 yields >99.00% savings
+            expect(sm_tag).to_equal("PASS:FAIL_NON_MONOTONIC_RESOLUTION_COST:VulkanSurfaceRecoveryState::Restored:BrowserFlag::On")
+            expect(pass_code).to_equal("PASS")
+            expect(dropped_stale).to_equal(1)  # oracle: 1 stale nav_epoch=1 frame rejected against frame_seq=7
+
+    context "Stream F resource loading graph, HTTP cache, SRI, and origin-partitioned storage":
+        it "enforces nosniff and SRI, 304 revalidation, epoch cancellation, and cross-port/HttpOnly storage isolation":
+            # @req REQ-SBVP-011
+            step("Run Stream F DocumentResourceGraph, BrowserHttpCache, and OriginStorageVault integration scenario")
+            val (graph_tag, cancelled_cnt, cache_tag, storage_tag) = verify_stream_f_loading_and_storage()
+            # @capture(protocol_text): BlockedMimeNosniff+Executed, cancelled=1, Miss:NeedsRevalidation:WarmHit304, cookie/port isolation + reset
+            step("Assert MIME/SRI blocks, deterministic script execution order, 304 warm hit, and signed-out storage reset")
+            expect(graph_tag).to_contain("BlockedMimeNosniff")
+            expect(graph_tag).to_contain("good_sri,def_js")
+            expect(cancelled_cnt).to_equal(1)  # oracle: 1 in-flight epoch-1 request cancelled on epoch-2 navigation
+            expect(cache_tag).to_contain("WarmHit304")
+            expect(storage_tag).to_contain("RejectedInsecureTransport")
+            expect(storage_tag).to_contain("sid=xyz")
+            expect(storage_tag).to_contain("js=:rst=")
+
+    context "Stream G/B6 ranking importer, Chrome scheduler, scrubber, reducer, and DrawIR render-credit":
+        it "validates rank lists, preserves live failures on replay pass, groups by earliest stage, and blocks structural-only credit":
+            # @req REQ-SBVP-012
+            step("Run Stream G/B6 rank manifest, paired scheduler, evidence scrubber, failure reducer, and render-credit oracle")
+            val (rank_tag, scheduled_slots, ev_tag, red_tag, credit_tag) = verify_stream_g_rank_scrubber_and_render_credit()
+            # @capture(protocol_text): INCOMPLETE_LIST:2:On, PRODUCT_FAIL + scrubbed tokens, 1 group at style_layout across 2 regions, observed_rendered:structural_only
+            step("Assert rank provenance, single-writer paired sharding, replay failure preservation, earliest-stage clustering, and render credit")
+            expect(rank_tag).to_equal("INCOMPLETE_LIST:2:BrowserFlag::On")
+            expect(scheduled_slots).to_equal(1)  # oracle: 1 available KR slot scheduled; 1 restricted slot preserved un-overwritten
+            expect(ev_tag).to_contain("PRODUCT_FAIL:")
+            expect(ev_tag).to_contain("[REDACTED]")
+            expect(red_tag).to_equal("1:style_layout:2")
+            expect(credit_tag).to_equal("observed_rendered:structural_only")

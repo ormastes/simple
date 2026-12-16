@@ -37,7 +37,7 @@ use app.io.cli_mcp_perf_lint.{cli_run_mcp_perf_lint_warnings}
 use app.io.cli_ops.{_cli_eprint, _cli_process_run, _cli_run_workspace_root_guard}
 use app.io.cli_ops.{cli_kernel_executable_path, cli_env_get}
 use std.nogc_sync_mut.io_runtime.{time_now_monotonic_ms}
-use app.io.cli_parallel_children.{cli_jobs_from_args, cli_default_workers, cli_run_children_ordered, cli_all_unique}
+use app.io.cli_parallel_children.{CliChildBudget, cli_jobs_from_args, cli_default_workers, cli_run_children_ordered, cli_run_children_bounded, cli_all_unique}
 use app.io.sysinfo_ops.{cpu_count}
 use app.cli.shard_mem_clamp.{shard_threads_mem_cap}
 use compiler.common.assurance.warning_phase.warning_phase_env_var_name
@@ -48,7 +48,7 @@ use app.io.cli_fmt_options.{fmt_option_error}
 use common.text.{escape_json}
 
 fn _lint_positive_int_ok(raw: text) -> bool:
-    (raw.trim().to_i64() ?? 0) > 0
+    (raw.trim().to_int() ?? 0) > 0
 
 fn _host_access_rule_explanation(code_u: text) -> text:
     if code_u == "HOST-ACCESS-001":
@@ -324,19 +324,6 @@ pub fn cli_lint_evaluate_run_receipt_v1(
         policy, run_mcp_perf, requested_files, completed_files, not_linted_files,
         timed_out_files, hard_failed_files, diagnostic_files, error_files, warning_files,
         exempt_mask_lo, exempt_mask_hi, budget_exhausted, revision_seed)
-
-fn lint_child_supervisor_with_timeout(exe_path: text, timeout_s: i64) -> (text, [text]):
-    val bound_s = if timeout_s > 0: timeout_s else: LINT_CHILD_TIMEOUT_S
-    if file_exists("/usr/bin/timeout"):
-        ("timeout", ["{bound_s}", exe_path])
-    else:
-        (exe_path, [])
-
-# (executable, leading argv) for a lint fan-out child. Wrap in GNU timeout
-# when it is present so one pathological file cannot stall the pool; bare
-# hosts (no /usr/bin/timeout) run the child unwrapped exactly as before.
-fn lint_child_supervisor(exe_path: text) -> (text, [text]):
-    lint_child_supervisor_with_timeout(exe_path, LINT_CHILD_TIMEOUT_S)
 
 fn lint_fanout_workers(requested: i64, files: [text]) -> i64:
     if files.len() <= 1 or requested == 1:
@@ -657,7 +644,9 @@ pub fn run_lint_command(args: [text]) -> i64:
     var lint_session = Linter.new(false)
     # Fan out contiguous file chunks across workers under scaled chunk timeout; exit 124 marks timeout.
     val baseline_cfg = lint_baseline_config_for_policy_v1(lint_policy)
-    val fan_exe = if child_stats_mode or lint_policy.fix_safe or lint_files.len() < 2: "" else: cli_kernel_executable_path()
+    # Hosts without a timeout supervisor retain serial per-file budget checks.
+    val serial_budget = budget.max_wall_ms > 0 and not file_exists("/usr/bin/timeout")
+    val fan_exe = if serial_budget or child_stats_mode or lint_policy.fix_safe or lint_files.len() < 2: "" else: cli_kernel_executable_path()
     val fan_workers = if fan_exe == "": 1 else: lint_fanout_workers(jobs_requested, lint_files)
     var serial_files: [text] = lint_files
     if fan_workers > 1:
@@ -675,13 +664,10 @@ pub fn run_lint_command(args: [text]) -> i64:
             if ch.len() > max_chunk_len:
                 max_chunk_len = ch.len()
         val max_chunk_timeout_s = cli_lint_chunk_timeout_s_v1(budget.child_timeout_s, max_chunk_len)
-        val supervisor = lint_child_supervisor_with_timeout(fan_exe, max_chunk_timeout_s)
         var fan_argvs: [[text]] = []
         var fan_chunk_sizes: [i64] = []
         for chunk in fan_chunks:
             var fan_args: [text] = []
-            for sup_arg in supervisor.1:
-                fan_args.push(sup_arg)
             fan_args.push("lint")
             for opt in child_opts:
                 fan_args.push(opt)
@@ -692,12 +678,20 @@ pub fn run_lint_command(args: [text]) -> i64:
                 fan_args.push(cf)
             fan_argvs.push(fan_args)
             fan_chunk_sizes.push(chunk.len())
-        val fan_runs = cli_run_children_ordered(supervisor.0, fan_argvs, fan_workers)
+        val fan_runs = cli_run_children_bounded(fan_exe, fan_argvs, CliChildBudget(
+            max_workers: fan_workers, started_ms: budget.started_ms,
+            wall_ms: budget.max_wall_ms, child_s: max_chunk_timeout_s))
         var ri = 0
         while ri < fan_runs.len():
             val fan_run = fan_runs[ri]
             val chunk_sz = fan_chunk_sizes[ri]
             ri = ri + 1
+            if not fan_run.spawned and fan_run.exit == 124:
+                budget_exhausted = true
+                not_linted_files = not_linted_files + chunk_sz
+                if exit_code == 0:
+                    exit_code = 1
+                continue
             val parsed = cli_lint_parse_child_stats_v1(fan_run.stdout, fan_run.exit)
             if parsed.cleaned_stdout.len() > 0:
                 print(parsed.cleaned_stdout)

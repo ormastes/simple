@@ -280,6 +280,8 @@ pub fn symbol_tier_of(name: &str) -> RuntimeSymbolTier {
         || name.starts_with("rt_exec")
         || name.starts_with("rt_write_file")
         || name.starts_with("rt_getpid")
+        || name.starts_with("rt_getppid")
+        || name.starts_with("rt_parent_watchdog_")
         || name.starts_with("rt_hostname")
         || name.starts_with("rt_system_")
         || name.starts_with("rt_time_")
@@ -1428,6 +1430,8 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_file_lock_owned_release_v2",
     // System info
     "rt_getpid",
+    "rt_getppid",
+    "rt_parent_watchdog_start",
     "rt_process_exists",
     "rt_hostname",
     "rt_black_box",
@@ -2858,6 +2862,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_process_hwm_kib",
     "rt_process_last_child_cpu_ms",
     "rt_process_last_child_peak_rss_kib",
+    "rt_process_last_child_peak_commit_kib",
     "rt_process_run_tuple",
     "rt_process_run_bounded_tuple",
     "rt_process_run_bounded_observed_tuple_v1",

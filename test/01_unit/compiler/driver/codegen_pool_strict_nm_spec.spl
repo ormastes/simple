@@ -1,0 +1,36 @@
+# Strict native tool admission keeps the parallel codegen pool.
+#
+# Regression for bug stage2_matrix_compiler_cli_build_exceeds_campaign_serial_nm_codegen_2026-12-14: the
+# pool refused strict mode because the admitted-nm symbol check only ran in
+# the serial lane, so Stage 2 `compiler_cli_build` compiled 4430 modules one
+# at a time and blew its 4h budget. The nm check now runs on every pooled
+# object before publication. The strict-refusal case lives in
+# codegen_pool_strict_nm_refusal_spec.spl (own process: a failed strict
+# authority resolve is sticky for the process).
+use std.spec.*
+use std.nogc_sync_mut.io_runtime.{file_read, env_remove_process}
+use compiler.driver.driver_aot_codegen_pool_v1.{
+    _driver_codegen_pool_lane_reason_v1,
+    _driver_codegen_pool_strict_symbol_check_v1}
+
+fn _clear_strict_env_v1():
+    env_remove_process("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_PATH")
+    env_remove_process("SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_SHA256")
+
+describe "codegen pool under strict native tool admission":
+    it "no longer forces the serial lane for the nm symbol check":
+        _clear_strict_env_v1()
+        val reason = _driver_codegen_pool_lane_reason_v1("llvm", false, true, "")
+        expect(reason.contains("nm symbol check")).to_equal(false)
+        val src = file_read("src/compiler/80.driver/driver_aot_codegen_pool_v1.spl")
+        expect(src.contains("nm symbol check runs in the serial lane")).to_equal(false)
+
+    it "runs the strict nm check before publishing a pooled object":
+        val src = file_read("src/compiler/80.driver/driver_aot_codegen_pool_v1.spl")
+        expect(src).to_contain("if not _driver_codegen_pool_strict_symbol_check_v1(staged_path, bytes):")
+        expect(src).to_contain("extract_symbols_nm_checked_v1(obj_path)")
+
+    it "passes every object when strict admission is off":
+        _clear_strict_env_v1()
+        val garbage: [u8] = [1, 2, 3, 4, 5]
+        expect(_driver_codegen_pool_strict_symbol_check_v1("/nonexistent/obj.o", garbage)).to_equal(true)

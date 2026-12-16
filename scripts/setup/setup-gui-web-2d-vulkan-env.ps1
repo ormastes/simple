@@ -304,6 +304,14 @@ $renderdocSource = Tool-Source @("renderdoccmd", "renderdoccmd.exe", "qrenderdoc
 )
 
 $vulkanInfoStatus = Tool-Status $vulkanInfoSource
+if ($vulkanInfoStatus -eq "pass") {
+    $vkOut = Join-Path $BuildFullDir "vulkaninfo-summary.stdout.log"
+    $vkErr = Join-Path $BuildFullDir "vulkaninfo-summary.stderr.log"
+    $vkRc = Invoke-ProcessBound $vulkanInfoSource @("--summary") $vkOut $vkErr 15
+    if ($vkRc -ne 0) {
+        $vulkanInfoStatus = "blocked:vulkaninfo-no-physical-device"
+    }
+}
 $glslangStatus = Tool-Status $glslangSource
 $spirvAsStatus = Tool-Status $spirvAsSource
 $dxcStatus = Tool-Status $dxcSource

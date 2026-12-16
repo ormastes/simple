@@ -1,0 +1,133 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/20.hir/hir_lowering/statements.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/builtin_method_extras.spl
+# @cover src/compiler/70.backend/backend/stage4_pure_family_admission.spl
+
+"""
+# Stage 4 pure runtime ownership and narrow slot guards
+
+**Category:** Tooling
+**Status:** Active
+**Requirements:** N/A
+**Plan:** doc/03_plan/release/1.0.0/pure_simple_runtime_startup_bootstrap_plan_2026-12-10.md
+**Design:** doc/05_design/runtime/stage4_pure_family_admission.md
+**Research:** N/A
+
+## Overview
+
+Verifies pure-Simple Stage 4 provider routing, transitive archive ownership closure, contextual integer slot range enforcement, typed floating-point filter/reduce pipelines, fresh text loop ownership, and early struct wrapper scope cleanup.
+
+## Examples
+
+```simple
+val pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+var options = NativeLinkOptions.default()
+options.target_triple = "aarch64-unknown-linux-gnu"
+options.stage4_compiler_hash = "stage3-admitted-fixture"
+expect(llvm_stage4_pure_route_v1("simple", pin, "linux", "aarch64", options,
+    "simple-core", "", false, "").unwrap()).to_be(true)
+```
+"""
+
+use std.spec.{describe, it, expect, step}
+use compiler.common.config.{Logger}
+use compiler.core.parser.{parser_has_errors}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_types.{HirModule}
+use compiler.backend.llvm_native_link_hosted_support.{NativeLinkOptions}
+use compiler.backend.llvm_native_link_stage4_projection.{llvm_stage4_pure_route_v1}
+use compiler.backend.stage4_symbol_closure.{stage4_resolve_requested_archive_owners}
+
+struct ScopedFrame:
+    count: i64
+    tag: text
+
+fn make_frame(limit: i64) -> ScopedFrame:
+    val scratch = ScopedFrame(count: limit + 1, tag: "scratch")
+    if limit > 0:
+        return ScopedFrame(count: scratch.count + 9, tag: "early")
+    scratch
+
+fn lower_narrow_slot_errors(source: text) -> [text]:
+    val file = "testdata/stage4_pure_narrow_slot.spl"
+    val parsed = parse_full_frontend(source, file, "stage4_pure_narrow_slot", Logger(level: 0))
+    if parser_has_errors():
+        return ["PARSE-FAILED"]
+    var lowering = HirLowering.with_filename(file)
+    val _module: HirModule = lowering.lower_module(parsed)
+    var errors: [text] = []
+    for error in lowering.errors:
+        errors.push(error.message)
+    errors
+
+describe "Stage 4 pure runtime and slot guards":
+    it "enforces pure Stage 4 policy route and unique archive ownership":
+        step("Accept an exact pinned pure-Simple LLVM route and reject unpinned or fallback owners")
+        val pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        var options = NativeLinkOptions.default()
+        options.target_triple = "aarch64-unknown-linux-gnu"
+        options.stage4_compiler_hash = "stage3-admitted-fixture"
+        expect(llvm_stage4_pure_route_v1("simple", pin, "linux", "aarch64", options,
+            "simple-core", "", false, "").unwrap()).to_be(true)
+        expect(llvm_stage4_pure_route_v1("c", pin, "linux", "aarch64", options,
+            "simple-core", "", false, "").is_err()).to_be(true)
+        expect(llvm_stage4_pure_route_v1("simple", "", "linux", "aarch64", options,
+            "simple-core", "", false, "").is_err()).to_be(true)
+        expect(llvm_stage4_pure_route_v1("simple", pin, "linux", "aarch64", options,
+            "core-c-bootstrap", "", false, "").is_err()).to_be(true)
+
+        step("Resolve unique transitive archive owners and reject ambiguous providers")
+        val roots = ["rt_array_new"]
+        val arrays = "0001 T rt_array_new\n                 U rt_malloc\n"
+        val memory = "0002 T rt_malloc\n"
+        val (selected, rows) = stage4_resolve_requested_archive_owners(
+            roots,
+            ["array", "memory", "text"],
+            [arrays, memory, "0003 T rt_text_len\n"],
+            false
+        ).unwrap()
+        expect(selected).to_equal([0, 1])
+        expect(rows).to_equal(["rt_array_new=array", "rt_malloc=memory"])
+        expect(stage4_resolve_requested_archive_owners(
+            roots,
+            ["array", "memory", "dup_memory"],
+            [arrays, memory, memory],
+            false
+        ).is_err()).to_be(true)
+
+    it "accepts valid boundary narrow slots and rejects overflowing literals in HIR lowering":
+        step("Lower boundary-valid u8 and i8 module, local, and call slots without errors")
+        val valid_src = "fn take_byte(value: u8) -> i64:\n    value as i64\nfn main() -> i64:\n    val ok: u8 = 255\n    var bounds: [i8] = [-128, 127]\n    bounds[0] = -128\n    take_byte(ok)\n"
+        expect(lower_narrow_slot_errors(valid_src)).to_equal([])
+
+        step("Reject overflowing u8 local and call arguments with E1003 diagnostics")
+        val invalid_src = "fn take_byte(value: u8) -> i64:\n    value as i64\nfn main() -> i64:\n    val bad: u8 = 256\n    take_byte(300)\n"
+        val errors = lower_narrow_slot_errors(invalid_src)
+        expect(errors).to_contain("E1003: literal 256 is out of range for u8")
+        expect(errors).to_contain("E1003: literal 300 is out of range for u8")
+
+    it "preserves typed float filter/reduce, mixed float lookup, fresh loop text, and scoped structs":
+        step("Filter and reduce a mixed float array with contextual f64 slots")
+        val values: [f64] = [1, 2.5, 3, 4.5]
+        val filtered = values.filter(\x: x > 2.0)
+        expect(filtered.len()).to_equal(3)
+        expect(filtered[1]).to_equal(3.0)
+        val total = filtered.reduce(0.0, \acc, x: acc + x)
+        expect(total).to_equal(10.0)
+
+        step("Accumulate fresh substrings across loop iterations without aliasing corruption")
+        val source = "release-1.0.0-candidate"
+        var chunks: [text] = []
+        var idx = 0
+        while idx < 3:
+            val piece = source.slice(0, 7) + "-{idx}"
+            chunks.push(piece)
+            idx = idx + 1
+        expect(chunks.join(",")).to_equal("release-0,release-1,release-2")
+
+        step("Return an early-constructed struct wrapper cleanly")
+        val frame = make_frame(5)
+        expect(frame.count).to_equal(15)
+        expect(frame.tag).to_equal("early")

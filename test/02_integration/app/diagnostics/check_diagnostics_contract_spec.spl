@@ -78,6 +78,8 @@ describe "`simple check` diagnostics":
         val combined = stdout + stderr
 
         expect(code).to_equal(1)
+        expect(combined.contains("[parser_error]")).to_equal(false)
+        expect(combined.contains("[parser_error_ctx]")).to_equal(false)
         expect(combined).to_contain("error[E0002]")
         expect(combined).to_contain("unexpected token")
         expect(combined).to_contain("expected: expression")
@@ -92,6 +94,8 @@ describe "`simple check` diagnostics":
         val combined = stdout + stderr
 
         expect(code).to_equal(1)
+        expect(combined.contains("[parser_error]")).to_equal(false)
+        expect(combined.contains("[parser_error_ctx]")).to_equal(false)
         expect(combined).to_contain("\"status\":\"error\"")
         expect(combined).to_contain("\"code\": \"E0002\"")
         expect(combined).to_contain("\"message\": \"unexpected token\"")
@@ -217,6 +221,8 @@ describe "`simple check` diagnostics":
         val (stdout, stderr, code) = run_public_check(["--syntax-only", path])
         val output = stdout + stderr
         expect(code).to_equal(1)
+        expect(output.contains("[parser_error]")).to_equal(false)
+        expect(output.contains("[parser_error_ctx]")).to_equal(false)
         expect(output).to_contain("error[E0002]: unexpected token")
         expect(output).to_contain(path)
         expect(output).to_contain("= help: try adding `expression` before this token")
@@ -227,6 +233,8 @@ describe "`simple check` diagnostics":
         val missing = get_temp_path("absent.spl")
         val (stdout, _, code) = run_public_check(["--json", "--syntax-only", missing, path])
         expect(code).to_equal(1)
+        expect(stdout.contains("[parser_error]")).to_equal(false)
+        expect(stdout.contains("[parser_error_ctx]")).to_equal(false)
         val summary = json_parse(stdout.trim())
         expect(json_to_string(json_object_get(summary, "status")) ?? "").to_equal("error")
         expect(json_to_number(json_object_get(summary, "files_with_errors")) ?? 0).to_equal(2)
@@ -298,6 +306,94 @@ describe "`simple check` diagnostics":
         val summary_obj = json_parse(summary_line)
         expect(json_to_string(json_object_get(summary_obj, "command")) ?? "").to_equal("check")
         expect(json_to_string(json_object_get(summary_obj, "status")) ?? "").to_equal("error")
+
+    it "prints the registered undefined-variable code and help for an unresolved name":
+        val path = get_temp_path("unresolved_name.spl")
+        expect(file_write(path, "fn main():\n    val x = undefined_name_zz\n    print(x)\n")).to_equal(true)
+        val (stdout, stderr, code) = run_check([path])
+        val combined = stdout + stderr
+
+        expect(code).to_equal(1)
+        expect(combined).to_contain("{path}:2:13: error[E1001]: unresolved name: undefined_name_zz")
+        expect(combined).to_contain("= help: check the spelling or declare the variable before use")
+        expect(combined.contains("error[semantic]")).to_equal(false)
+
+    it "serializes the undefined-variable code and help in JSON output":
+        val path = get_temp_path("unresolved_name_json.spl")
+        expect(file_write(path, "fn main():\n    val x = undefined_name_zz\n    print(x)\n")).to_equal(true)
+        val (stdout, stderr, code) = run_check(["--json", path])
+        val combined = stdout + stderr
+
+        expect(code).to_equal(1)
+        expect(combined).to_contain("\"code\": \"E1001\"")
+        expect(combined).to_contain("\"line\": 2, \"column\": 13")
+        expect(combined).to_contain("\"help\": \"check the spelling or declare the variable before use\"")
+
+    it "prints the registered undefined-function code and help for an unresolved callee":
+        val path = get_temp_path("unresolved_fn.spl")
+        expect(file_write(path, "fn main():\n    val r = zz_fn(1)\n    print(r)\n")).to_equal(true)
+        val (stdout, stderr, code) = run_check([path])
+        val combined = stdout + stderr
+
+        expect(code).to_equal(1)
+        expect(combined).to_contain("{path}:2:13: error[E1002]: unresolved name: zz_fn")
+        expect(combined).to_contain("= help: check if the function is defined and imported correctly")
+
+    it "prints the registered module-not-found code and help for a missing module":
+        val path = get_temp_path("missing_module.spl")
+        expect(file_write(path, "use zzmod.sub.\{thing}\nfn main():\n    print(thing)\n")).to_equal(true)
+        val (stdout, stderr, code) = run_check([path])
+        val combined = stdout + stderr
+
+        expect(code).to_equal(1)
+        expect(combined).to_contain("{path}:1:1: error[E1010]: missing module surface for zzmod.sub")
+        expect(combined).to_contain("= help: check the module path and ensure the file exists")
+
+    it "prints the registered undefined-type code and help for an unresolved type":
+        val path = get_temp_path("unresolved_type.spl")
+        expect(file_write(path, "fn main():\n    val y: Nope = 3\n    print(y)\n")).to_equal(true)
+        val (stdout, stderr, code) = run_check([path])
+        val combined = stdout + stderr
+
+        expect(code).to_equal(1)
+        expect(combined).to_contain("{path}:2:12: error[E1011]: unresolved type: Nope")
+        expect(combined).to_contain("= help: check that the type is defined or imported in this scope")
+        expect(combined.contains("error[semantic]")).to_equal(false)
+
+    it "serializes the undefined-type code and help in JSON output":
+        val path = get_temp_path("unresolved_type_json.spl")
+        expect(file_write(path, "fn main():\n    val y: Nope = 3\n    print(y)\n")).to_equal(true)
+        val (stdout, stderr, code) = run_check(["--json", path])
+        val combined = stdout + stderr
+
+        expect(code).to_equal(1)
+        expect(combined).to_contain("\"code\": \"E1011\"")
+        expect(combined).to_contain("\"line\": 2, \"column\": 12")
+        expect(combined).to_contain("\"help\": \"check that the type is defined or imported in this scope\"")
+
+    it "prints one aggregate text summary for a multi-file public check":
+        val first = get_temp_path("multi_a.spl")
+        val second = get_temp_path("multi_b.spl")
+        expect(file_write(first, "fn main():\n    val x: i64 = \"a\"\n")).to_equal(true)
+        expect(file_write(second, "fn main():\n    val y: i64 = \"b\"\n")).to_equal(true)
+        val (stdout, stderr, code) = run_public_check([first, second])
+
+        expect(code).to_equal(1)
+        expect(stdout).to_contain("2 error(s) found in 2 of 2 file(s)")
+        expect(stdout.split("error(s) found in").len()).to_equal(2)
+        expect(stdout.contains("1 of 1 file(s)")).to_equal(false)
+
+    it "prints no per-file pass line inside a failing multi-file public summary":
+        val good = get_temp_path("multi_good.spl")
+        val bad = get_temp_path("multi_bad.spl")
+        expect(file_write(good, "fn main():\n    val x: i64 = 1\n    print(x)\n")).to_equal(true)
+        expect(file_write(bad, "fn main():\n    val y: i64 = \"b\"\n")).to_equal(true)
+        val (stdout, stderr, code) = run_public_check([good, bad])
+
+        expect(code).to_equal(1)
+        expect(stdout).to_contain("1 error(s) found in 1 of 2 file(s)")
+        expect(stdout.contains("Semantic check passed")).to_equal(false)
+        expect(stdout.split("error(s) found in").len()).to_equal(2)
 
     after_each():
         cleanup_temps()

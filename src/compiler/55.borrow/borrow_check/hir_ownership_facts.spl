@@ -1,7 +1,8 @@
 # Typed HIR ownership facts: the existing MIR OwnershipFlow is the sole solver.
 use compiler.common.diagnostics.span.{Span}
-use compiler.hir.hir_definitions.{HirExpr, HirExprKind}
-use compiler.hir.hir_types.{HirType, HirModule}
+use compiler.hir.hir_definitions.{HirExpr, HirExprKind, HirFunction, HirStruct, HirClass, HirConst, HirIfArm}
+use compiler.hir.hir_types.{HirType, HirTypeKind, HirModule, SymbolId}
+use compiler.hir.hir_operators.{HirBinOp}
 use compiler.semantics.param_effects.imported_effect_receipts.{ownership_contract_type_identity_v1}
 use compiler.semantics.param_effects.ownership_contract_budget.{OwnershipContractBudgetV1}
 use compiler.hir.ownership_types.{hir_type_requires_move, hir_type_ownership_is_known}
@@ -30,6 +31,7 @@ pub class HirOwnershipFactsV1:
     loops: [HirOwnershipLoopV1]
     fields: Dict<text, i64>
     locals: Dict<i64, bool>
+    local_types: Dict<i64, HirType>
     short_params: Dict<i64, bool>
     active_loans: [Place]
     exclusive_loans: [bool]
@@ -39,7 +41,7 @@ pub class HirOwnershipFactsV1:
     static fn create(limit: i64, effects: Dict<i64, [text]>, names: Dict<i64, [text]>, module: HirModule) -> HirOwnershipFactsV1:
         HirOwnershipFactsV1(module: module, type_budget: OwnershipContractBudgetV1(remaining: limit, exhausted: false), flow: OwnershipFlow.create(), points: {0: []}, edges: {0: []},
             spans: {}, errors: [], current: 0, next_block: 1, next_point: 0,
-            work: 0, limit: limit, depth: 0, loops: [], fields: {}, locals: {}, short_params: {}, active_loans: [], exclusive_loans: [],
+            work: 0, limit: limit, depth: 0, loops: [], fields: {}, locals: {}, local_types: {}, short_params: {}, active_loans: [], exclusive_loans: [],
             effects: effects, parameter_names: names)
 
     me type_known(type_: HirType, span: Span) -> bool:
@@ -147,14 +149,210 @@ pub fn hir_ownership_is_short_v1(facts: HirOwnershipFactsV1, place: Place) -> bo
         case PlaceBase.Local(symbol): return facts.short_params.contains_key(symbol)
         case _: return false
 
+fn _hir_ownership_unwrap_ref_type_v1(type_: HirType) -> HirType:
+    match type_.kind:
+        case HirTypeKind.Shared(inner) | HirTypeKind.Ref(inner, _) | HirTypeKind.Unique(inner) | HirTypeKind.Isolated(inner):
+            inner
+        case _:
+            type_
+
+fn _hir_ownership_int_suffix_type_v1(suffix: text?, span: Span) -> HirType:
+    var bits = 64
+    var signed = true
+    if val s = suffix:
+        if s.starts_with("u"): signed = false
+        if s == "i8" or s == "u8": bits = 8
+        elif s == "i16" or s == "u16": bits = 16
+        elif s == "i32" or s == "u32": bits = 32
+    HirType(kind: HirTypeKind.Int(bits, signed), span: span)
+
+pub(package) fn hir_ownership_resolve_expr_type_v1(facts: HirOwnershipFactsV1, expr: HirExpr) -> HirType?:
+    _hir_ownership_resolve_expr_type_impl_v1(facts, expr, 0)
+
+fn _hir_ownership_resolve_expr_type_impl_v1(facts: HirOwnershipFactsV1, expr: HirExpr, depth: i64) -> HirType?:
+    if depth >= 64 or not facts.reserve(expr.span):
+        return None
+    if expr.has_type_:
+        return Some(expr.type_)
+    match expr.kind:
+        case HirExprKind.IntLit(_, suffix):
+            return Some(_hir_ownership_int_suffix_type_v1(suffix, expr.span))
+        case HirExprKind.FloatLit(_, suffix) | HirExprKind.FloatLexeme(_, suffix):
+            val bits = if (suffix ?? "") == "f32": 32 else: 64
+            return Some(HirType(kind: HirTypeKind.Float(bits), span: expr.span))
+        case HirExprKind.BoolLit(_):
+            return Some(HirType(kind: HirTypeKind.Bool, span: expr.span))
+        case HirExprKind.CharLit(_):
+            return Some(HirType(kind: HirTypeKind.Char, span: expr.span))
+        case HirExprKind.StringLit(_, _):
+            return Some(HirType(kind: HirTypeKind.Str, span: expr.span))
+        case HirExprKind.UnitLit:
+            return Some(HirType(kind: HirTypeKind.Unit, span: expr.span))
+        case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
+            if facts.local_types.contains_key(symbol.id):
+                return Some(facts.local_types[symbol.id])
+            if facts.module.constants.contains_key(symbol):
+                val constant: HirConst = facts.module.constants[symbol]
+                if hir_type_ownership_is_known(constant.type_):
+                    return Some(constant.type_)
+                if val cv = _hir_ownership_resolve_expr_type_impl_v1(facts, constant.value, depth + 1):
+                    return Some(cv)
+            if facts.module.symbols.symbols.contains_key(symbol.id):
+                val sym_info = facts.module.symbols.symbols[symbol.id]
+                if val st = sym_info.type_:
+                    if hir_type_ownership_is_known(st):
+                        return Some(st)
+            return None
+        case HirExprKind.ArrayLit(elements, elem_hint):
+            if val elem_ty = elem_hint:
+                if hir_type_ownership_is_known(elem_ty):
+                    return Some(HirType(kind: HirTypeKind.Array(elem_ty, Some(elements.len())), span: expr.span))
+            if elements.len() > 0:
+                if val first_ty = _hir_ownership_resolve_expr_type_impl_v1(facts, elements[0], depth + 1):
+                    if not hir_type_ownership_is_known(first_ty): return None
+                    var idx = 1
+                    while idx < elements.len():
+                        if val next_ty = _hir_ownership_resolve_expr_type_impl_v1(facts, elements[idx], depth + 1):
+                            if not hir_type_ownership_is_known(next_ty): return None
+                        else:
+                            return None
+                        idx = idx + 1
+                    return Some(HirType(kind: HirTypeKind.Array(first_ty, Some(elements.len())), span: expr.span))
+            return None
+        case HirExprKind.TupleLit(elements):
+            var elem_tys: [HirType] = []
+            for element in elements:
+                if val et = _hir_ownership_resolve_expr_type_impl_v1(facts, element, depth + 1):
+                    if not hir_type_ownership_is_known(et): return None
+                    elem_tys.push(et)
+                else:
+                    return None
+            return Some(HirType(kind: HirTypeKind.Tuple(elem_tys), span: expr.span))
+        case HirExprKind.DictLit(entries, key_hint, val_hint):
+            if val vh = val_hint:
+                if hir_type_ownership_is_known(key_hint) and hir_type_ownership_is_known(vh):
+                    return Some(HirType(kind: HirTypeKind.Dict(key_hint, vh), span: expr.span))
+            if entries.len() > 0:
+                val first_entry = entries[0]
+                if val kt = _hir_ownership_resolve_expr_type_impl_v1(facts, first_entry.0, depth + 1):
+                    if val vt = _hir_ownership_resolve_expr_type_impl_v1(facts, first_entry.1, depth + 1):
+                        if hir_type_ownership_is_known(kt) and hir_type_ownership_is_known(vt):
+                            return Some(HirType(kind: HirTypeKind.Dict(kt, vt), span: expr.span))
+            return None
+        case HirExprKind.Index(base, _):
+            if val base_ty = _hir_ownership_resolve_expr_type_impl_v1(facts, base, depth + 1):
+                match _hir_ownership_unwrap_ref_type_v1(base_ty).kind:
+                    case HirTypeKind.Array(inner, _) | HirTypeKind.Slice(inner):
+                        return Some(inner)
+                    case HirTypeKind.Dict(_, val_ty):
+                        return Some(val_ty)
+                    case HirTypeKind.Str:
+                        return Some(HirType(kind: HirTypeKind.Str, span: expr.span))
+                    case _: pass
+            return None
+        case HirExprKind.TupleIndex(base, idx):
+            if val base_ty = _hir_ownership_resolve_expr_type_impl_v1(facts, base, depth + 1):
+                match _hir_ownership_unwrap_ref_type_v1(base_ty).kind:
+                    case HirTypeKind.Tuple(elems):
+                        if idx >= 0 and idx < elems.len():
+                            return Some(elems[idx])
+                    case _: pass
+            return None
+        case HirExprKind.Field(base, field_name, _):
+            if val base_ty = _hir_ownership_resolve_expr_type_impl_v1(facts, base, depth + 1):
+                match _hir_ownership_unwrap_ref_type_v1(base_ty).kind:
+                    case HirTypeKind.Named(owner_sym, args):
+                        if args.len() == 0:
+                            if facts.module.structs.contains_key(owner_sym):
+                                val st: HirStruct = facts.module.structs[owner_sym]
+                                for f in st.fields:
+                                    if f.name == field_name: return Some(f.type_)
+                            if facts.module.classes.contains_key(owner_sym):
+                                val cl: HirClass = facts.module.classes[owner_sym]
+                                for f in cl.fields:
+                                    if f.name == field_name: return Some(f.type_)
+                    case _: pass
+            return None
+        case HirExprKind.Call(callee, _, type_args):
+            if type_args.len() == 0:
+                match callee.kind:
+                    case HirExprKind.Var(sym) | HirExprKind.NamedVar(sym, _):
+                        if facts.module.functions.contains_key(sym):
+                            val fn_decl: HirFunction = facts.module.functions[sym]
+                            if hir_type_ownership_is_known(fn_decl.return_type):
+                                return Some(fn_decl.return_type)
+                        if facts.module.symbols.symbols.contains_key(sym.id):
+                            val sym_info = facts.module.symbols.symbols[sym.id]
+                            if val st = sym_info.type_:
+                                match st.kind:
+                                    case HirTypeKind.Function(_, ret, _):
+                                        if hir_type_ownership_is_known(ret):
+                                            return Some(ret)
+                                    case _: pass
+                    case _: pass
+            return None
+        case HirExprKind.Block(block):
+            if block.has:
+                return _hir_ownership_resolve_expr_type_impl_v1(facts, block.value, depth + 1)
+            return Some(HirType(kind: HirTypeKind.Unit, span: expr.span))
+        case HirExprKind.If(_, then_, else_):
+            if val else_blk = else_:
+                if then_.has and else_blk.has:
+                    if val t1 = _hir_ownership_resolve_expr_type_impl_v1(facts, then_.value, depth + 1):
+                        if val t2 = _hir_ownership_resolve_expr_type_impl_v1(facts, else_blk.value, depth + 1):
+                            val id1 = ownership_contract_type_identity_v1(facts.module, t1, facts.type_budget)
+                            val id2 = ownership_contract_type_identity_v1(facts.module, t2, facts.type_budget)
+                            if id1 != "" and id1 == id2:
+                                return Some(t1)
+            return None
+        case HirExprKind.IfChain(arms, else_):
+            if arms.len() > 0:
+                if val else_blk = else_:
+                    if else_blk.has:
+                        if val else_ty = _hir_ownership_resolve_expr_type_impl_v1(facts, else_blk.value, depth + 1):
+                            val else_id = ownership_contract_type_identity_v1(facts.module, else_ty, facts.type_budget)
+                            if else_id != "":
+                                var all_match = true
+                                for raw_arm in arms:
+                                    val arm: HirIfArm = raw_arm
+                                    if not arm.then_.has:
+                                        all_match = false
+                                        break
+                                    if val arm_ty = _hir_ownership_resolve_expr_type_impl_v1(facts, arm.then_.value, depth + 1):
+                                        val arm_id = ownership_contract_type_identity_v1(facts.module, arm_ty, facts.type_budget)
+                                        if arm_id != else_id:
+                                            all_match = false
+                                            break
+                                    else:
+                                        all_match = false
+                                        break
+                                if all_match:
+                                    return Some(else_ty)
+            return None
+        case HirExprKind.Binary(op, left, _):
+            match op:
+                case HirBinOp.Eq | HirBinOp.NotEq | HirBinOp.Lt | HirBinOp.LtEq | HirBinOp.Gt | HirBinOp.GtEq | HirBinOp.And | HirBinOp.Or:
+                    return Some(HirType(kind: HirTypeKind.Bool, span: expr.span))
+                case _:
+                    return _hir_ownership_resolve_expr_type_impl_v1(facts, left, depth + 1)
+        case HirExprKind.Cast(_, target) | HirExprKind.As(_, target) | HirExprKind.ConvertCall(_, target):
+            if hir_type_ownership_is_known(target):
+                return Some(target)
+            return None
+        case _:
+            return None
+
 pub fn hir_ownership_read_v1(facts: HirOwnershipFactsV1, expr: HirExpr, place: Place, transfer: bool):
     facts.record(OwnershipEvent.Read(place), expr.span)
     if not transfer: return
-    if not expr.has_type_ or not facts.type_known(expr.type_, expr.span):
+    if val resolved_type = hir_ownership_resolve_expr_type_v1(facts, expr):
+        if not facts.type_known(resolved_type, expr.span):
+            facts.reject(expr.span, "transfer has no resolved ownership type")
+            return
+        if hir_type_requires_move(resolved_type, true):
+            if hir_ownership_is_short_v1(facts, place):
+                facts.reject(expr.span, "short-view transfer requires admitted local-view provenance")
+            else:
+                facts.record(OwnershipEvent.Move(place), expr.span)
+    else:
         facts.reject(expr.span, "transfer has no resolved ownership type")
-        return
-    if hir_type_requires_move(expr.type_, true):
-        if hir_ownership_is_short_v1(facts, place):
-            facts.reject(expr.span, "short-view transfer requires admitted local-view provenance")
-        else:
-            facts.record(OwnershipEvent.Move(place), expr.span)

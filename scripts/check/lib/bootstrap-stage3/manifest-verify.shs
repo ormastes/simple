@@ -109,6 +109,23 @@ bootstrap_stage3_focused_stage3_cache_knobs() {
         [ "$bsfk_manifest_ms" = "$bsfc_mir_sharding" ]
 }
 
+# Older manifests omit the Stage 3 flag even when Stage 2 had a cap.
+bootstrap_stage3_focused_timeout() (
+    seconds=$(bootstrap_stage3_verify_value focused_stage2_timeout "$bootstrap_stage3_manifest") || return 1
+    case "$seconds" in *[!0-9]*) return 1 ;; esac
+    if [ "$1" = stage3 ]; then
+        if recorded=$(bootstrap_stage3_verify_value focused_stage3_timeout "$bootstrap_stage3_manifest"); then
+            [ -n "$recorded" ] && [ "$recorded" = "$seconds" ] || return 1
+        else
+            # Only a missing field is legacy. Duplicate fields and read errors fail.
+            grep -q '^focused_stage3_timeout=' "$bootstrap_stage3_manifest" && return 1
+            [ "$?" = 1 ] || return 1
+            return 0
+        fi
+    fi
+    printf '%s\n' "$seconds"
+)
+
 # action=hash excludes the executable; action=transcript retains the exact
 # env/argv separation expected by the existing byte-for-byte transcript checker.
 bootstrap_stage3_focused_command() (
@@ -330,8 +347,10 @@ bootstrap_stage3_focused_command() (
     if [ "$bsfc_phase" = stage2 ]; then
         bsfc_verbose=$(bootstrap_stage3_verify_value focused_stage2_verbose "$bootstrap_stage3_manifest") || return 1
         case "$bsfc_verbose" in 0) ;; 1) set -- "$@" --verbose ;; *) return 1 ;; esac
-        bsfc_timeout=$(bootstrap_stage3_verify_value focused_stage2_timeout "$bootstrap_stage3_manifest") || return 1
-        case "$bsfc_timeout" in '') ;; *[!0-9]*) return 1 ;; *) set -- "$@" --timeout "$bsfc_timeout" ;; esac
+    fi
+    bsfc_timeout=$(bootstrap_stage3_focused_timeout "$bsfc_phase") || return 1
+    if [ -n "$bsfc_timeout" ]; then set -- "$@" --timeout "$bsfc_timeout"; fi
+    if [ "$bsfc_phase" = stage2 ]; then
         set -- "$@" --cache-dir "$bsfc_cache"
         [ "$bsfc_low" = 0 ] || set -- "$@" --low-memory
         set -- "$@" --mode "$bootstrap_stage3_mode" --entry src/app/cli/main.spl --runtime-path "$bsfc_runtime"

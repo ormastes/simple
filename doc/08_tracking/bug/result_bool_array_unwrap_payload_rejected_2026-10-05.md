@@ -1,6 +1,6 @@
 # Result boolean and array unwrap payloads rejected
 
-Status: source repair; native validation UNRUN.
+Status: fix-implemented-verification-pending (rc-74 native unwrap passes scalar/array/text/panic; alias-isolation patch in src/compiler/50.mir/mir_lowering_stmts.spl pending next RC rebuild).
 
 The frozen 916be producer rejects the typed helper fixture twice with
 `unsupported Result unwrap payload type`. Its `lower_result_unwrap` accepts
@@ -42,3 +42,10 @@ and per-local metadata, not runtime deep copies. No measured performance or
 memory improvement is claimed.
 
 **Revalidated 2026-11-02: still plausible because source repair; native validation UNRUN; no merged fix commit with a passing regression is cited in this doc.**
+
+## 2026-12-14 rc-74 qualification & alias-isolation repair (Wave 7 Lane 2)
+
+- Ancestor commits `252ab345a5f3`, `07321b0fdb3c`, `ca2b3c3065a7` are in `rc-74` (`da3618d33f`); zero workarounds remain in `src/`.
+- `rc-74` LLVM `--entry-closure`: `Result<bool, text>.unwrap()`, `Result<[text], text>.unwrap()`, `Result<text, text>.unwrap()`, and `val a = pending.unwrap(); var b = a` copy isolation passed (`exit=0`, elapsed `0:33.85`, peak RSS `517616 kB`); `test/04_smoke/native_result_bool_unwrap_wrong_variant.spl` and `test/04_smoke/native_result_array_unwrap_wrong_variant.spl` both panicked with `PANIC: called \`.unwrap()\` on an Err Result` and exited `1`.
+- `test/04_smoke/native_result_bool_array_unwrap.spl` exited `4` on `rc-74` because `var first: [i64] = pending.unwrap()` aliased `pending`'s array handle (`mir_expr_kind_may_alias_place` returned `false` for `MethodCall`).
+- Patched `src/compiler/50.mir/mir_lowering_stmts.spl` (`mir_expr_kind_may_alias_place`) for `unwrap`/`unwrap_err`/`unwrap_or` on place receivers/fallbacks; `result_bool_array_unwrap_payload_reproducer_spec.spl` (3/3) and `result_bool_array_unwrap_payload_prevention_spec.spl` (4/4) PASS under `rc-74 --mode=interpreter`. Status kept `fix-implemented-verification-pending` pending next RC rebuild.

@@ -504,14 +504,15 @@ int64_t rt_opencl_create_queue(int64_t context) {
     return (int64_t)(intptr_t)wrapped;
 }
 
-int64_t rt_opencl_create_program(int64_t context, const char* source) {
+int64_t rt_opencl_create_program(int64_t context, const uint8_t* source_ptr, uint64_t source_len) {
     RtOpenClFns* fns = rt_opencl_load_symbols();
     RtOpenClContext* wrapped_context = (RtOpenClContext*)(intptr_t)context;
-    if (!fns || !rt_opencl_handle_is_plausible(context) || !wrapped_context || wrapped_context->magic != RT_OPENCL_CONTEXT_MAGIC || !source || source[0] == '\0') {
+    if (!fns || !rt_opencl_handle_is_plausible(context) || !wrapped_context || wrapped_context->magic != RT_OPENCL_CONTEXT_MAGIC ||
+        !source_ptr || source_len == 0 || (size_t)source_len != source_len || memchr(source_ptr, '\0', (size_t)source_len) != NULL) {
         return 0;
     }
-    const char* sources[] = { source };
-    size_t lengths[] = { strlen(source) };
+    const char* sources[] = { (const char*)source_ptr };
+    size_t lengths[] = { (size_t)source_len };
     int status = 0;
     void* program = fns->create_program_with_source(wrapped_context->context, 1, sources, lengths, &status);
     if (status != RT_OPENCL_SUCCESS || !program) return 0;
@@ -542,14 +543,18 @@ bool rt_opencl_build_program(int64_t program) {
     ) == RT_OPENCL_SUCCESS;
 }
 
-int64_t rt_opencl_create_kernel(int64_t program, const char* name) {
+int64_t rt_opencl_create_kernel(int64_t program, const uint8_t* name_ptr, uint64_t name_len) {
     RtOpenClFns* fns = rt_opencl_load_symbols();
     RtOpenClProgram* wrapped_program = (RtOpenClProgram*)(intptr_t)program;
-    if (!fns || !rt_opencl_handle_is_plausible(program) || !wrapped_program || wrapped_program->magic != RT_OPENCL_PROGRAM_MAGIC || !name || name[0] == '\0') {
+    if (!fns || !rt_opencl_handle_is_plausible(program) || !wrapped_program || wrapped_program->magic != RT_OPENCL_PROGRAM_MAGIC ||
+        !name_ptr || name_len == 0 || name_len >= 4096 || memchr(name_ptr, '\0', (size_t)name_len) != NULL) {
         return 0;
     }
+    char name_buf[4096];
+    memcpy(name_buf, name_ptr, (size_t)name_len);
+    name_buf[(size_t)name_len] = '\0';
     int status = 0;
-    void* kernel = fns->create_kernel(wrapped_program->program, name, &status);
+    void* kernel = fns->create_kernel(wrapped_program->program, name_buf, &status);
     if (status != RT_OPENCL_SUCCESS || !kernel) return 0;
     RtOpenClKernel* wrapped = (RtOpenClKernel*)calloc(1, sizeof(RtOpenClKernel));
     if (!wrapped) {

@@ -8,7 +8,7 @@ use std.nogc_sync_mut.fs.host_path.{host_path_native, host_is_windows_host, host
 use std.nogc_sync_mut.sffi.process_capture.{process_capture_bounded_native}
 use std.nogc_sync_mut.sffi.process_environment_capture.{process_environment_capture_native_v1, process_capture_admitted_native_v1, process_capture_observed_native_v1}
 use std.nogc_sync_mut.io.time_ops.time_sample_unix_micros_or_failure
-use std.nogc_sync_mut.io.windows_redirected_process.{WINDOWS_REDIRECTED_TOKEN_BASE, windows_redirected_spawn, windows_redirected_wait, windows_redirected_is_running, windows_redirected_kill}
+use std.nogc_sync_mut.io.windows_redirected_process.{WINDOWS_REDIRECTED_TOKEN_BASE, windows_redirected_spawn, windows_redirected_wait, windows_redirected_poll_exit, windows_redirected_is_running, windows_redirected_kill}
 use std.common.process.observation_v1.{
     ProcessObservationProviderV1, ObservedProcessStartStatusV1,
     ObservedProcessPollStatusV1, ObservedProcessResultStatusV1,
@@ -53,6 +53,8 @@ extern fn rt_is_jit_runtime() -> bool
 extern fn rt_process_run_bounded_bytes(cmd: text, args: [text], timeout_ms: i64, max_output_bytes: i64) -> ([u8], [u8], i64)
 @unsafe(reason: "raw peak-RSS ABI; -1 means the last child was not measured", capabilities: [ffi])
 extern fn rt_process_last_child_peak_rss_kib() -> i64
+@unsafe(reason: "raw peak-commit ABI; -1 means the last child was not measured (always -1 off Windows)", capabilities: [ffi])
+extern fn rt_process_last_child_peak_commit_kib() -> i64
 @unsafe(reason: "raw child-CPU ABI; -1 means the last child was not measured; contract: the last child's CPU milliseconds, negative means not measured", capabilities: [ffi])
 extern fn rt_process_last_child_cpu_ms() -> i64
 
@@ -109,25 +111,26 @@ extern fn rt_process_observation_v4_reserved_start_pinned_value(token: i64, exec
 @unsafe(reason: "same retained reservation with final Unix submission deadline admission; contract: 0 means the operation failed", capabilities: [ffi])
 extern fn rt_process_observation_v5_reserved_start_admitted_value(token: i64, executable: i64, cwd: i64, binding: [u8], expires_at_unix_ms: i64) -> i64
 @unsafe(reason: "nullable observation cannot consume reservation authority; contract: the runtime-owned versioned result projection", capabilities: [ffi])
-extern fn rt_process_observation_v4_reserved_observe_value(token: i64, wait_ns: i64, retire: i64) -> [[i64]]
+extern fn rt_process_observation_v4_reserved_observe_value(token: i64, wait_ns: i64, retire: i64) -> [[i64]]?
 @unsafe(reason: "idempotent frozen acknowledgement retained until confirmation; contract: the runtime-owned versioned result projection", capabilities: [ffi])
-extern fn rt_process_observation_v4_reserved_ack_value(token: i64, digest: [u8]) -> [[i64]]
+extern fn rt_process_observation_v4_reserved_ack_value(token: i64, digest: [u8]) -> [[i64]]?
 @unsafe(reason: "scalar explicit terminal reservation release; contract: 0 means the operation failed", capabilities: [ffi])
 extern fn rt_process_observation_v4_reserved_confirm_release_value(token: i64) -> i64
 @unsafe(reason: "retire, reap, and release reservation on post-launch decode failure", capabilities: [ffi])
 extern fn rt_process_observation_v4_reserved_abandon_value(token: i64) -> i64
+# Rejected launches can also fail to allocate the native receipt tuple.
 @unsafe(reason: "native V4 unpinned start is an explicit unavailable receipt; contract: the runtime-owned versioned result projection", capabilities: [ffi])
-extern fn rt_process_observation_v4_start_value(binding: [u8]) -> [[i64]]
+extern fn rt_process_observation_v4_start_value(binding: [u8]) -> [[i64]]?
 @unsafe(reason: "native exact pinned V4 process start; contract: the runtime-owned versioned result projection", capabilities: [ffi])
-extern fn rt_process_observation_v4_start_pinned_value(exec_handle: i64, cwd_handle: i64, binding: [u8]) -> [[i64]]
+extern fn rt_process_observation_v4_start_pinned_value(exec_handle: i64, cwd_handle: i64, binding: [u8]) -> [[i64]]?
 @unsafe(reason: "native V4 process observation poll; contract: the runtime-owned versioned result projection", capabilities: [ffi])
-extern fn rt_process_observation_v4_poll_value(ticket: [i64], caller_wait_ns: i64) -> [[i64]]
+extern fn rt_process_observation_v4_poll_value(ticket: [i64], caller_wait_ns: i64) -> [[i64]]?
 @unsafe(reason: "native V4 absolute-deadline cancellation; contract: the runtime-owned versioned result projection", capabilities: [ffi])
-extern fn rt_process_observation_v4_cancel_value(ticket: [i64], caller_wait_ns: i64) -> [[i64]]
+extern fn rt_process_observation_v4_cancel_value(ticket: [i64], caller_wait_ns: i64) -> [[i64]]?
 @unsafe(reason: "native V4 two-phase frozen collection; contract: the runtime-owned versioned result projection", capabilities: [ffi])
-extern fn rt_process_observation_v4_collect_value(ticket: [i64], caller_wait_ns: i64) -> [[i64]]
+extern fn rt_process_observation_v4_collect_value(ticket: [i64], caller_wait_ns: i64) -> [[i64]]?
 @unsafe(reason: "native V4 exact frozen digest acknowledgement; contract: the runtime-owned versioned result projection", capabilities: [ffi])
-extern fn rt_process_observation_v4_ack_collect_value(ticket: [i64], digest: [u8]) -> [[i64]]
+extern fn rt_process_observation_v4_ack_collect_value(ticket: [i64], digest: [u8]) -> [[i64]]?
 @unsafe(reason: "native exact pinned inspection start copies and binds stdin before spawn; contract: the runtime-owned versioned result projection", capabilities: [ffi])
 extern fn rt_process_inspection_v1_start_pinned_value(exec_handle: i64, cwd_handle: i64, binding: [u8], input: [u8], expected_digest: [u8]) -> ([u8], [u8], [u8], [i64])
 @unsafe(reason: "native same-ticket input delivery and digest receipt; contract: the runtime-owned versioned result projection", capabilities: [ffi])
@@ -1250,6 +1253,83 @@ pub fn _test_child_env_scrub_empty_save() -> TestChildEnvScrubSave:
 pub fn _test_child_env_scrub_active() -> bool:
     (env_get(SIMPLE_TEST_CHILD_ENV_SCRUB_ENV) ?? "") == "1"
 
+# Only INHERITED pins are scrubbed. A mode pin the spec process sets itself
+# (std io_runtime env_set / env_set_process while the marker is active) is an
+# explicit request for its children -- a parity spec that sets
+# SIMPLE_EXECUTION_MODE=interpret must not have it stripped just because the
+# runner pinned the same value (bug
+# spec_child_processes_ignore_execution_mode_parity_specs_compare_jit_to_jit_2026_12_12).
+# The record is "<pid>:<KEY>[,<KEY>]". A set keeps the key until it is
+# removed (env_remove_process) or the caller hands it back by restoring the
+# record it snapshotted (see spec/engine_probe.spl); a same-value set is never
+# read as a restore, because nothing distinguishes it from a repeat request.
+# The pid prefix makes a record inherited by a child (different pid) inert.
+pub val SIMPLE_TEST_CHILD_ENV_EXPLICIT_ENV: text = "SIMPLE_TEST_CHILD_ENV_EXPLICIT"
+
+fn _test_child_env_is_mode_pin(key: text) -> bool:
+    key == "SIMPLE_EXECUTION_MODE" or key == "SIMPLE_RUNTIME_MODE"
+
+fn _test_child_env_explicit_keys() -> [text]:
+    val prefix = "{getpid()}:"
+    val record = env_get(SIMPLE_TEST_CHILD_ENV_EXPLICIT_ENV) ?? ""
+    if not record.starts_with(prefix):
+        return []
+    val rest = record.substring(prefix.byte_len(), record.byte_len())
+    if rest == "":
+        return []
+    rest.split(",")
+
+fn _test_child_env_write_keys(keys: [text]):
+    # The record key is not a mode pin, so these calls do not re-enter the hooks.
+    if keys.len() == 0:
+        val _ = env_remove_process(SIMPLE_TEST_CHILD_ENV_EXPLICIT_ENV)
+    else:
+        val _ = env_set_process(SIMPLE_TEST_CHILD_ENV_EXPLICIT_ENV, "{getpid()}:" + keys.join(","))
+
+pub fn _test_child_env_note_explicit(key: text):
+    """Called by env_set/env_set_process: record a spec-set mode pin."""
+    if not _test_child_env_is_mode_pin(key) or not _test_child_env_scrub_active():
+        return
+    var keys = _test_child_env_explicit_keys()
+    if keys.contains(key):
+        return
+    keys = keys.push(key)
+    _test_child_env_write_keys(keys)
+
+pub fn _test_child_env_unnote_explicit(key: text):
+    """Called by env_remove_process: a removed pin has nothing to keep."""
+    if not _test_child_env_is_mode_pin(key) or not _test_child_env_scrub_active():
+        return
+    val keys = _test_child_env_explicit_keys()
+    var kept: [text] = []
+    for k in keys:
+        if k != key:
+            kept = kept.push(k)
+    if kept.len() != keys.len():
+        _test_child_env_write_keys(kept)
+
+pub fn _test_child_env_scrub_forget_explicit():
+    """Treat every current mode pin as inherited (runner pins, runner-pin fixtures)."""
+    val _ = env_remove_process(SIMPLE_TEST_CHILD_ENV_EXPLICIT_ENV)
+
+pub struct EnvModePinSave:
+    key: text
+    value: text?
+    record: text?
+
+pub fn env_mode_pin_save(key: text) -> EnvModePinSave:
+    """Snapshot a mode pin AND the spec-set pin record before overriding it.
+
+    Restore with env_mode_pin_restore, never with env_set(key, saved): a plain
+    env_set of the saved runner pin records it as the spec's own request and
+    hands it to every later child of the file."""
+    EnvModePinSave(key: key, value: env_get_nullable(key), record: env_get_nullable(SIMPLE_TEST_CHILD_ENV_EXPLICIT_ENV))
+
+pub fn env_mode_pin_restore(saved: EnvModePinSave):
+    """Put back the pin value and the record exactly as env_mode_pin_save saw them."""
+    _test_child_env_scrub_put_back(saved.key, saved.value)
+    _test_child_env_scrub_put_back(SIMPLE_TEST_CHILD_ENV_EXPLICIT_ENV, saved.record)
+
 pub fn _test_child_env_scrub_take() -> TestChildEnvScrubSave:
     # The restore path matches Some/None. Preserve the optional values,
     # including an absent mode pin, across the child process.
@@ -1257,8 +1337,13 @@ pub fn _test_child_env_scrub_take() -> TestChildEnvScrubSave:
         exec_mode: env_get_nullable("SIMPLE_EXECUTION_MODE"),
         runtime_mode: env_get_nullable("SIMPLE_RUNTIME_MODE"),
         marker: env_get_nullable(SIMPLE_TEST_CHILD_ENV_SCRUB_ENV))
-    val _ = env_remove_process("SIMPLE_EXECUTION_MODE")
-    val _ = env_remove_process("SIMPLE_RUNTIME_MODE")
+    val explicit = _test_child_env_explicit_keys()
+    val keep_exec = explicit.contains("SIMPLE_EXECUTION_MODE")
+    val keep_runtime = explicit.contains("SIMPLE_RUNTIME_MODE")
+    if not keep_exec:
+        val _ = env_remove_process("SIMPLE_EXECUTION_MODE")
+    if not keep_runtime:
+        val _ = env_remove_process("SIMPLE_RUNTIME_MODE")
     val _ = env_remove_process(SIMPLE_TEST_CHILD_ENV_SCRUB_ENV)
     saved
 
@@ -1270,6 +1355,8 @@ fn _test_child_env_scrub_put_back(key: text, saved: text?):
             val _ = env_remove_process(key)
 
 pub fn _test_child_env_scrub_restore(saved: TestChildEnvScrubSave):
+    # Pins go back while the marker is still removed, so env_set_process does
+    # not record the restore as an explicit request; the marker returns last.
     _test_child_env_scrub_put_back("SIMPLE_EXECUTION_MODE", saved.exec_mode)
     _test_child_env_scrub_put_back("SIMPLE_RUNTIME_MODE", saved.runtime_mode)
     _test_child_env_scrub_put_back(SIMPLE_TEST_CHILD_ENV_SCRUB_ENV, saved.marker)
@@ -1562,8 +1649,9 @@ fn _process_read_stdout_raw(pid: i64) -> text:
     unsafe(capabilities: [ffi]):
         rt_process_read_stdout(pid)
 
+@allow(primitive_api)  # reason: raw OS pipe ABI — pid handle is the FFI wire format
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _process_stdout_state_raw", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
-fn _process_stdout_state_raw(pid: i64) -> i64:
+pub fn _process_stdout_state_raw(pid: i64) -> i64:
     unsafe(capabilities: [ffi]):
         rt_process_stdout_state(pid)
 
@@ -1572,8 +1660,9 @@ fn _process_is_alive_raw(pid: i64) -> bool:
     unsafe(capabilities: [ffi]):
         rt_process_is_alive(pid)
 
+@allow(primitive_api)  # reason: raw OS pipe ABI — pid handle and success flag are the FFI wire format
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _process_close_piped_raw", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
-fn _process_close_piped_raw(pid: i64) -> bool:
+pub fn _process_close_piped_raw(pid: i64) -> bool:
     unsafe(capabilities: [ffi]):
         rt_process_close_piped(pid)
 
@@ -1934,11 +2023,14 @@ pub struct ProcessObservationStartV4:
 
 # The native owner returns a nullable SplArray of four SplArray handles.
 # Read the outer container with the array ABI before validating its columns.
-fn _process_observation_array_wire_v4(wire: [[i64]], unavailable: text) -> Result<ProcessObservationReceiptV4, text>:
-    val columns = wire.len()
+fn _process_observation_array_wire_v4(wire: [[i64]]?, unavailable: text) -> Result<ProcessObservationReceiptV4, text>:
+    val fields: [[i64]] = match wire:
+        case Some(values): values
+        case None: return Err(unavailable)
+    val columns = fields.len()
     if columns == 0: return Err(unavailable)
     if columns != 4: return Err("process observation V4 receipt has an invalid column count")
-    _process_observation_wire_v4(wire[0] as [u8], wire[1] as [u8], wire[2] as [u8], wire[3])
+    _process_observation_wire_v4(fields[0] as [u8], fields[1] as [u8], fields[2] as [u8], fields[3])
 
 fn _process_observation_wire_v4(
     stdout: [u8], stderr: [u8], binding: [u8], words: [i64]
@@ -2486,11 +2578,25 @@ pub fn process_last_child_peak_rss_kib() -> i64:
 
     Captured at the child's own reap (wait4 ru_maxrss on unix, PeakWorkingSetSize
     on Windows), so it is per child, not a running maximum. Returns -1 when the
-    last run was not measured; 0 is never reported.
+    last run was not measured; 0 is never reported. Windows peak commit is
+    process_last_child_peak_commit_kib.
     """
     val peak_kib = unsafe(capabilities: [ffi]):
         rt_process_last_child_peak_rss_kib()
     peak_kib
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in process_last_child_peak_commit_kib", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+pub fn process_last_child_peak_commit_kib() -> i64?:
+    """Peak commit in KiB of the child reaped by the most recent run/wait.
+
+    Windows only: the reaped child's PeakPagefileUsage (its own peak private
+    commit, read from the still-open handle; the child's own children are not
+    included). None when the last child was not measured, and always None off
+    Windows, where callers keep process_last_child_peak_rss_kib.
+    """
+    val peak_kib = unsafe(capabilities: [ffi]):
+        rt_process_last_child_peak_commit_kib()
+    if peak_kib > 0: Some(peak_kib) else: None
 
 # @allow(primitive_api) — mirrors process_last_child_peak_rss_kib; -1 sentinel ABI
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in process_last_child_cpu_ms", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
@@ -3686,6 +3792,48 @@ pub fn process_wait(pid: i64, timeout_ms: i64) -> i64:
         return code
     _process_wait_raw(pid, timeout_ms)
 
+pub fn process_poll_exit_v1(pid: i64) -> i64:
+    """
+    Non-blocking, exit-status-preserving probe of a child started with
+    process_spawn_async / process_spawn_redirected.
+
+    Returns:
+        Exit code once the child has exited (same value process_wait returns)
+        -2 while it is still running
+        -1 on error
+
+    A coordinator that owns N live children probes each one per round. The
+    1 ms `process_wait(pid, 1)` those rounds used is NOT a probe: on Windows it
+    is WaitForSingleObject(h, 1), which rounds up to one timer quantum
+    (measured 16.1 ms per call on a default host, 2026-12-16), so a round over
+    N live children blocked N x 16 ms before any slot could be refilled.
+
+    Arms, each status-preserving:
+    - Windows redirected token: one JobObject/process observation
+      (windows_redirected_poll_exit), no sleep.
+    - Plain pid on a Windows host: rt_process_is_running opens its OWN
+      SYNCHRONIZE handle and does WaitForSingleObject(h, 0); it never reaps,
+      and the spawn's retained handle keeps the pid from being reused, so a
+      "not running" answer followed by process_wait(pid, 1) returns the real
+      exit code at once (a signalled object needs no timer). A runtime whose
+      raw probe answers false for a live child (seed interpreter) just takes
+      the bounded wait, i.e. today's behaviour.
+    - POSIX and session leaders: process_wait(pid, 1). The POSIX
+      rt_process_is_running arm is waitpid(WNOHANG) and WOULD lose the
+      status (shard_worker_reap_v1.spl), so it is never consulted here; that
+      arm still pays rt_process_wait's usleep(10 ms) per probe, a C contract
+      change tracked separately.
+    """
+    if pid <= 0:
+        return -1
+    if pid >= WINDOWS_REDIRECTED_TOKEN_BASE:
+        return windows_redirected_poll_exit(pid)
+    if _session_owned(pid):
+        return process_wait(pid, 1)
+    if host_is_windows_host() and _process_is_running_raw(pid):
+        return -2
+    process_wait(pid, 1)
+
 pub fn process_is_running(pid: i64) -> bool:
     """
     Check if a process is still running.
@@ -3824,9 +3972,10 @@ pub fn _process_kill_group(pgid_file: text):
         return
     # `pkill -s` is not portable: macOS pkill rejects -s, and the `set -m`
     # fallback records a PGID, not a session id (audit item 6). The recorded id
-    # is a group leader's pid in every branch, so `kill -- -id` is the one form
-    # that reaches it everywhere.
-    val cleanup = "case \"$1\" in ''|*[!0-9]*|0|1) exit 125 ;; esac; kill -TERM -- \"-$1\" 2>/dev/null; sleep 0.5; kill -KILL -- \"-$1\" 2>/dev/null; true"
+    # is a group leader's pid in every branch, so `kill -SIG -id` is the one
+    # form that reaches it everywhere. Never `kill -SIG -- -id`: dash (Debian/
+    # Ubuntu /bin/sh) rejects `--` ("Illegal number: -") and killed nothing.
+    val cleanup = "case \"$1\" in ''|*[!0-9]*|0|1) exit 125 ;; esac; kill -TERM \"-$1\" 2>/dev/null; sleep 0.5; kill -KILL \"-$1\" 2>/dev/null; true"
     _process_run_bounded_raw("sh", ["-c", cleanup, "sh", pgid], 5000, 4096)
 
 # ============================================================================
@@ -3978,38 +4127,45 @@ extern fn rt_process_close_stdin_v1(pid: i64) -> i64
 @allow(primitive_api)  # reason: raw OS pipe ABI — pid, byte counts and [u8] payloads are the wire format, mirroring the legacy piped wrappers
 pub val PIPED_BYTES_CHUNK_V1: i64 = 65536
 
+@allow(primitive_api)  # reason: raw OS pipe ABI — pid, lengths and byte counts are the FFI wire format
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _process_spawn_piped_split_direct_raw", reviewers: ["ormastes", "codex"], capabilities: ["ffi"])
-fn _process_spawn_piped_split_direct_raw(cmd: text, cmd_len: i64, args: [text]) -> i64:
+pub fn _process_spawn_piped_split_direct_raw(cmd: text, cmd_len: i64, args: [text]) -> i64:
     unsafe(capabilities: [ffi]):
         rt_process_spawn_piped_split_v1(cmd, cmd_len, args)
 
+@allow(primitive_api)  # reason: raw OS pipe ABI — pid and byte counts are the FFI wire format
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _process_read_stdout_bytes_raw", reviewers: ["ormastes", "codex"], capabilities: ["ffi"])
-fn _process_read_stdout_bytes_raw(pid: i64, max_bytes: i64) -> [u8]:
+pub fn _process_read_stdout_bytes_raw(pid: i64, max_bytes: i64) -> [u8]:
     unsafe(capabilities: [ffi]):
         rt_process_read_stdout_bytes_v1(pid, max_bytes)
 
+@allow(primitive_api)  # reason: raw OS pipe ABI — pid and byte counts are the FFI wire format
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _process_read_stderr_bytes_raw", reviewers: ["ormastes", "codex"], capabilities: ["ffi"])
-fn _process_read_stderr_bytes_raw(pid: i64, max_bytes: i64) -> [u8]:
+pub fn _process_read_stderr_bytes_raw(pid: i64, max_bytes: i64) -> [u8]:
     unsafe(capabilities: [ffi]):
         rt_process_read_stderr_bytes_v1(pid, max_bytes)
 
+@allow(primitive_api)  # reason: raw OS pipe ABI — pid handle is the FFI wire format
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _process_read_stderr_raw", reviewers: ["ormastes", "codex"], capabilities: ["ffi"])
-fn _process_read_stderr_raw(pid: i64) -> text:
+pub fn _process_read_stderr_raw(pid: i64) -> text:
     unsafe(capabilities: [ffi]):
         rt_process_read_stderr(pid)
 
+@allow(primitive_api)  # reason: raw OS pipe ABI — pid handle is the FFI wire format
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _process_stderr_state_raw", reviewers: ["ormastes", "codex"], capabilities: ["ffi"])
-fn _process_stderr_state_raw(pid: i64) -> i64:
+pub fn _process_stderr_state_raw(pid: i64) -> i64:
     unsafe(capabilities: [ffi]):
         rt_process_stderr_state_v1(pid)
 
+@allow(primitive_api)  # reason: raw OS pipe ABI — pid, offset and byte counts are the FFI wire format
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _process_write_stdin_bytes_some_raw", reviewers: ["ormastes", "codex"], capabilities: ["ffi"])
-fn _process_write_stdin_bytes_some_raw(pid: i64, data: [u8], offset: i64, max_bytes: i64) -> i64:
+pub fn _process_write_stdin_bytes_some_raw(pid: i64, data: [u8], offset: i64, max_bytes: i64) -> i64:
     unsafe(capabilities: [ffi]):
         rt_process_write_stdin_bytes_some_v1(pid, data, offset, max_bytes)
 
+@allow(primitive_api)  # reason: raw OS pipe ABI — pid handle is the FFI wire format
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _process_close_stdin_raw", reviewers: ["ormastes", "codex"], capabilities: ["ffi"])
-fn _process_close_stdin_raw(pid: i64) -> i64:
+pub fn _process_close_stdin_raw(pid: i64) -> i64:
     unsafe(capabilities: [ffi]):
         rt_process_close_stdin_v1(pid)
 

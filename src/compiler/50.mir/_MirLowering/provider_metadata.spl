@@ -1237,8 +1237,11 @@ impl MirLowering:
                 val class_attr = if class_def.has_layout_attr: class_def.layout_attr else: layoutattr_default_()
                 self.register_composite_layout_identity(source, fields, class_attr)
             val bare_owned_by_struct = self.consumer_binds_bare_struct_v1(class_def.name)
+            if local or not self.struct_type_param_names.has(class_def.name):
+                self.register_struct_type_param_names(class_def.name, class_def.type_params)
             for key in keys:
                 self.register_composite_field_metadata(key, fields, self.symbols, true)
+                self.register_struct_type_param_names(key, class_def.type_params)
                 self.struct_field_has_default[key] = flags
                 self.struct_field_default_expr[key] = defaults
                 if key == class_def.name:
@@ -1711,10 +1714,10 @@ impl MirLowering:
 
     me relocate_provider_trait_method_row_v1(row: i64) -> SymbolId:
         val provider_index = self.provider_trait_method_row_provider[row]
-        if provider_index >= self.provider_method_modules.len() or provider_index >= self.provider_session_links.len():
+        if provider_index >= self.provider_method_modules.len() or provider_index >= self.provider_session_links_ready.len():
             return SymbolId(id: -1)
         val provider_module: HirModule = self.provider_method_modules[provider_index]
-        val links: Dict<i64, text> = self.provider_session_links[provider_index]
+        val links: Dict<i64, text> = self.provider_links_for_v1(provider_index, provider_module)
         self.trait_impl_provider_relocations = self.trait_impl_provider_relocations + 1
         self.relocate_provider_callable(SymbolId(id: self.provider_trait_method_row_symbol[row]), provider_module.symbols, links)
 
@@ -1989,9 +1992,10 @@ impl MirLowering:
 # inventory (transient_owner.spl), born in the scope of the first module that
 # used this provider list and never mutated afterwards; a different list
 # replaces them wholesale with carriers born in the then-current scope. They
-# hold provider-table ids, link texts and provider HirTypes only, never a
+# hold provider-table ids and provider HirTypes only, never a
 # consumer SymbolId or a pointer into a consumer scope. Per-module demand
-# state (provider_method_modules / _consumer / _materialized) is reset by
+# state (provider_method_modules / _consumer / _materialized, and the
+# per-provider link tables in provider_links_demand_cache) is reset by
 # lower_module and emptied before the scope pauses.
 
 # ensure_provider_session_v1 decision codes (memory-retention accounting,
@@ -2095,8 +2099,8 @@ impl MirLowering:
         self.provider_default_literal_consts_v1 = {}
         self.clear_previous_session_class_types_v1()
         var names: [text] = []
-        var links_by_index: [Dict<i64, text>] = []
         var links_ready: [bool] = []
+        self.provider_links_demand_cache = {}
         var row_provider: [i64] = []
         var row_kind: [i64] = []
         var row_symbol: [i64] = []
@@ -2110,7 +2114,6 @@ impl MirLowering:
             val provider_module: HirModule = providers[provider_i]
             names.push(provider_module.name)
             self.remember_provider_module_default_constants_v1(provider_module)
-            var links: Dict<i64, text> = {}
             var built = false
             # Same gate as lower_module's provider class/method pass.
             if provider_module.classes.len() > 0 or provider_module.enums.len() > 0 or provider_module.structs.len() > 0 or provider_module.impls.len() > 0:
@@ -2122,7 +2125,7 @@ impl MirLowering:
                     val provider_func: HirFunction = provider_module.functions[function_key]
                     if provider_func == None:
                         continue
-                    links[provider_func.symbol.id] = mir_provider_function_name(provider_module.name, provider_module.symbols, provider_func)
+                    # Link names are built on demand (provider_links_for_v1).
                     funcs.push(provider_func)
                 # Class-method rows first: the eager pass registered every
                 # class of a provider before that provider's method rows.
@@ -2200,7 +2203,6 @@ impl MirLowering:
                                 self.provider_method_file_row_v1("{extension_owner}::{method_name}", owner_row)
                                 if method_func.is_static:
                                     self.provider_method_file_row_v1("static::{extension_owner}::{method_name}", owner_row)
-            links_by_index.push(links)
             links_ready.push(built)
             provider_i = provider_i + 1
         for raw_ik in session_inherent_keys.keys():
@@ -2209,7 +2211,6 @@ impl MirLowering:
                 self.provider_session_trait_ambiguous_keys[ik] = false
         self.provider_session_names = names
         self.provider_session_content_key = requested_key
-        self.provider_session_links = links_by_index
         self.provider_session_links_ready = links_ready
         self.provider_method_row_provider = row_provider
         self.provider_method_row_kind = row_kind
@@ -2684,7 +2685,7 @@ impl MirLowering:
                     continue
                 var links: Dict<i64, text> = {}
                 if provider_index < self.provider_session_links_ready.len() and self.provider_session_links_ready[provider_index]:
-                    links = self.provider_session_links[provider_index]
+                    links = self.provider_links_for_v1(provider_index, provider_module)
                 # Demand mode implies lazy provider methods (register_methods false).
                 self.register_provider_class(class_def, provider_module.symbols, links, false, false)
             else:
@@ -2697,7 +2698,7 @@ impl MirLowering:
                     continue
                 var struct_links: Dict<i64, text> = {}
                 if provider_index < self.provider_session_links_ready.len() and self.provider_session_links_ready[provider_index]:
-                    struct_links = self.provider_session_links[provider_index]
+                    struct_links = self.provider_links_for_v1(provider_index, provider_module)
                 self.register_provider_struct(struct_def, provider_module.symbols,
                     self.provider_layout_consumer_names.has(struct_def.name), struct_links)
 
@@ -2712,6 +2713,27 @@ impl MirLowering:
         self.provider_layout_class_keys = {}
         self.provider_enum_fact_current = {}
         self.provider_enum_epoch = 0
+
+    me provider_links_for_v1(provider_index: i64, provider_module: HirModule) -> Dict<i64, text>:
+        """The `mir_provider_function_name` link table of one provider, built
+        the first time this module requests it. Same entries the session
+        index used to build eagerly for every provider; `{}` for a provider
+        that fails the classes/enums/structs/impls gate, as before. A provider
+        no module requests never gets a table."""
+        if self.provider_links_demand_cache.has(provider_index):
+            val cached: Dict<i64, text> = self.provider_links_demand_cache[provider_index]
+            return cached
+        var links: Dict<i64, text> = {}
+        if provider_index >= 0 and provider_index < self.provider_session_links_ready.len() and self.provider_session_links_ready[provider_index]:
+            val function_keys: [SymbolId] = provider_module.functions.keys()
+            for function_key in function_keys:
+                # workaround(p2_add cycles 91-105): per-read draw corruption -- bind once, guard the local.
+                val provider_func: HirFunction = provider_module.functions[function_key]
+                if provider_func == None:
+                    continue
+                links[provider_func.symbol.id] = mir_provider_function_name(provider_module.name, provider_module.symbols, provider_func)
+        self.provider_links_demand_cache[provider_index] = links
+        links
 
     me provider_method_file_row_v1(key: text, row: i64):
         if self.provider_method_row_keys.has(key):
@@ -2765,13 +2787,13 @@ impl MirLowering:
             if row < 0 or row >= self.provider_method_row_provider.len():
                 continue
             val provider_index: i64 = self.provider_method_row_provider[row]
-            if provider_index < 0 or provider_index >= self.provider_method_modules.len() or provider_index >= self.provider_session_links.len():
+            if provider_index < 0 or provider_index >= self.provider_method_modules.len() or provider_index >= self.provider_session_links_ready.len():
                 continue
             val provider_module: HirModule = self.provider_method_modules[provider_index]
             # The eager pass never registered a module as its own provider.
             if provider_module.name == self.provider_method_consumer:
                 continue
-            val links: Dict<i64, text> = self.provider_session_links[provider_index]
+            val links: Dict<i64, text> = self.provider_links_for_v1(provider_index, provider_module)
             val method_symbol = SymbolId(id: self.provider_method_row_symbol[row])
             val row_kind = self.provider_method_row_kind[row]
             if row_kind == 0:

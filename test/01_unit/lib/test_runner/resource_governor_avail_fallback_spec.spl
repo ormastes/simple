@@ -1,0 +1,62 @@
+# Purpose and audience: executable evidence that the test-runner governor derives
+# available memory on hosts without /proc/meminfo (Windows), so the
+# (avail - reserve) / worker_mb worker cap is not silently skipped.
+use std.spec.step
+
+use app.test_runner.nogc_sync_mut.resource_governor.{governor_avail_mb_v1, governor_dynamic_worker_limit_v1, governor_avail_kib_v1, governor_default_reserve_kib_v1, GOVERNOR_WORKER_MB_MEASURED_V1}
+
+describe "governor available-memory fallback":
+    it "prefers the probed MemAvailable when present":
+        step("probe wins")
+        expect(governor_avail_mb_v1(8388608, 131072, 90.0)).to_equal(8192)
+
+    it "derives available MiB from total and used percent when the probe is absent":
+        step("fallback")
+        expect(governor_avail_mb_v1(-1, 131072, 75.0)).to_equal(32768)
+
+    it "reports unknown when neither source is available":
+        step("unknown")
+        expect(governor_avail_mb_v1(-1, 0, 50.0)).to_equal(-1)
+
+    it "caps workers by memory fit once the fallback supplies avail":
+        step("cap")
+        # Pressure thresholds off, floor 0: isolates the (avail - reserve) / worker_mb term.
+        val avail = governor_avail_mb_v1(-1, 131072, 97.0)
+        val capped = governor_dynamic_worker_limit_v1(40, 80, 0, 10.0, 50.0, avail, 131072, -1, 24576, 2300, 75, 0.0, 0.0, 1, 0.0)
+        val blind = governor_dynamic_worker_limit_v1(40, 80, 0, 10.0, 50.0, -1, 131072, -1, 24576, 2300, 75, 0.0, 0.0, 1, 0.0)
+        expect(capped).to_equal(1)
+        expect(blind).to_equal(40)
+
+    it "pins the division arithmetic at 60 percent used":
+        step("mem_pct 60")
+        # 131072 MiB * (100 - 60) / 100 = 52428.8 -> truncated to 52428
+        expect(governor_avail_mb_v1(-1, 131072, 60.0)).to_equal(52428)
+
+describe "governor default reserve, KiB fallback and worker estimate policy":
+    it "honors the 24 GiB free policy on large hosts":
+        step("large")
+        expect(governor_default_reserve_kib_v1(134217728)).to_equal(25165824)
+
+    it "uses the policy reserve when total memory is unknown":
+        step("unknown total")
+        expect(governor_default_reserve_kib_v1(-1)).to_equal(25165824)
+
+    it "caps the reserve at half of a small host":
+        step("small")
+        expect(governor_default_reserve_kib_v1(16777216)).to_equal(8388608)
+
+    it "uses the measured per-worker estimate":
+        step("estimate")
+        expect(GOVERNOR_WORKER_MB_MEASURED_V1).to_equal(2300)
+
+    it "returns the probed KiB when present":
+        step("kib probe")
+        expect(governor_avail_kib_v1(8388608, 131072, 90.0)).to_equal(8388608)
+
+    it "derives KiB from the OS snapshot when the probe is absent":
+        step("kib fallback")
+        expect(governor_avail_kib_v1(-1, 131072, 75.0)).to_equal(33554432)
+
+    it "reports unknown KiB when nothing is available":
+        step("kib unknown")
+        expect(governor_avail_kib_v1(-1, 0, 75.0)).to_equal(-1)

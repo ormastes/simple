@@ -1,0 +1,54 @@
+# Purpose and audience: executable reproducer for core_codegen span handling under debug info.
+# @req REQ-SSPEC-COMPILER
+# Tracks: doc/08_tracking/bug/mir_b5b_span_match_none_catchall_core_codegen_2026_11_11.md
+"""
+# `MirToLlvm` debug info handles synthetic/empty spans without a `None` match arm
+
+Synthetic functions (e.g. module init or specialized templates) reach
+`MirToLlvm.translate_function_with_ir_handle_impl` with an empty or zero-line
+`Span` (`Span.empty()`). When `debug_info` is enabled, `core_codegen.spl`
+must fall back to `line: 1` for empty spans and emit the real line number for
+positive-line spans.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use compiler.backend.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{SymbolId}
+use compiler.mir.mir.*
+
+fn make_span_mir_fn(id: i64, name: text, sp: Span) -> MirFunction:
+    MirFunction(
+        symbol: SymbolId(id: id), name: name,
+        signature: MirSignature(params: [], return_type: MirType.i64(), is_variadic: false),
+        locals: [],
+        blocks: [MirBlock(id: BlockId.entry(), label: Some("entry"),
+            instructions: [],
+            terminator: MirTerminator.Ret(Some(mir_operand_const_int(0))))],
+        entry_block: BlockId.entry(), span: sp, generic_params: [],
+        is_generic_template: false, specialization_of: nil, type_bindings: {},
+        layout_phase: nil, is_kernel: false, gpu_target: "", gpu_backend_order: "",
+        is_export_c: false, export_name: "", has_fast_math: false,
+        unroll_factor: 0, pipeline_ii: 0, memory_banks: 0)
+
+describe "MirToLlvm debug subprogram line with synthetic spans":
+    it "emits line 1 for Span.empty and preserves positive span lines under debug info":
+        step("Build a MIR module with empty-span and positive-line functions")
+        val fn_empty = make_span_mir_fn(1, "synthetic_init", Span.empty())
+        val fn_real = make_span_mir_fn(2, "user_entry", Span.new(0, 4, 42, 1))
+        var functions: Dict<SymbolId, MirFunction> = {}
+        functions[fn_empty.symbol] = fn_empty
+        functions[fn_real.symbol] = fn_real
+        val module = MirModule(name: "span_repro", functions: functions, statics: {}, constants: {}, types: {})
+
+        step("Translate to LLVM IR with debug info enabled")
+        var translator = MirToLlvm.create("span_repro", CodegenTarget.X86_64, nil)
+        translator.enable_debug_info()
+        val ir = translator.translate_module(module)
+
+        expect(ir).to_contain("!DISubprogram(name: \"synthetic_init\"")
+        expect(ir).to_contain("line: 1,")
+        expect(ir).to_contain("!DISubprogram(name: \"user_entry\"")
+        expect(ir).to_contain("line: 42,")

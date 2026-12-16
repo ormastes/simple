@@ -23,7 +23,7 @@ use std.common.sdn.value.{SdnValue}
 use std.common.sdn.encode.{sdn_encode_canonical}
 use std.io_runtime.{file_exists, file_read, list_dir, is_dir, dir_create_all}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
-use compiler.common.cache.canonical_identity.{canonical_identity_frame_v1, canonical_identity_sort_texts}
+use compiler.common.cache.canonical_identity.{canonical_identity_frame_v1, canonical_identity_sort_texts, canonical_identity_text_lt}
 use compiler.driver.cache.action_key.{interface_digest_of}
 use compiler.driver.cache.native_interface_slice.{native_interface_decls_v1, native_interface_whole_digest_v1}
 use compiler.driver.driver_build.library_unit_plan_v1.{LibraryUnitDeclV1, library_unit_decl_parse_v1}
@@ -57,6 +57,15 @@ fn _library_unit_root_relative_decl_v1(root: text, rel_dir: text) -> Result<Libr
         case Ok(d): Ok(d)
         case Err(e): Err(e.replace("{manifest_dir}/simple.sdn", path))
 
+fn _library_unit_claim_nested_v1(root: text, rel: text, mut claimed: [text]) -> Result<bool, text>:
+    val nested = match _library_unit_root_relative_decl_v1(root, rel):
+        case Ok(d): d
+        case Err(e): return Err(e)
+    claimed.push(rel)
+    for s in nested.sources:
+        claimed.push(s)
+    Ok(true)
+
 # Walk `rel_dir`. A sub-directory holding its own `simple.sdn` is a nested unit:
 # its subtree is skipped and the paths it lists go to `claimed`, so the caller
 # subtracts them from this unit (semantic_library_units.md §5 item 4).
@@ -68,12 +77,9 @@ fn _library_unit_collect_sources(root: text, rel_dir: text, mut out: [text], mut
         val fs = _library_unit_fs_path_v1(root, rel)
         if is_dir(fs):
             if file_exists("{fs}/simple.sdn"):
-                val nested = match _library_unit_root_relative_decl_v1(root, rel):
-                    case Ok(d): d
+                match _library_unit_claim_nested_v1(root, rel, claimed):
+                    case Ok(_): ()
                     case Err(e): return Err(e)
-                claimed.push(rel)
-                for s in nested.sources:
-                    claimed.push(s)
                 continue
             match _library_unit_collect_sources(root: root, rel_dir: rel, out: out, claimed: claimed):
                 case Ok(_): ()
@@ -84,6 +90,26 @@ fn _library_unit_collect_sources(root: text, rel_dir: text, mut out: [text], mut
 
 fn _library_unit_path_within_v1(path: text, prefix: text) -> bool:
     path == prefix or path.starts_with(prefix + "/")
+
+# Generated manifests and directory walks are already close to byte order.
+# Bound insertion work to one shift per entry on average, then use the
+# canonical heap sort for arbitrary user-provided manifest order.
+pub fn library_unit_source_order_v1(paths: [text]) -> [text]:
+    var ordered = paths
+    val count = ordered.len()
+    var shifts = 0
+    for i in 1..count:
+        val path = ordered[i]
+        var pos = i
+        while pos > 0 and canonical_identity_text_lt(path, ordered[pos - 1]):
+            ordered[pos] = ordered[pos - 1]
+            pos = pos - 1
+            shifts = shifts + 1
+        if pos != i:
+            ordered[pos] = path
+            if shifts >= count:
+                return canonical_identity_sort_texts(ordered)
+    ordered
 
 # Every `.spl` of the unit rooted at `root`, unit-relative, sorted, deduped;
 # dot-directories skipped. When `{root}/simple.sdn` lists `project.source_paths`
@@ -101,13 +127,38 @@ pub fn library_unit_source_files_result_v1(root: text) -> Result<[text], text>:
             case Err(e): return Err(e)
         if decl.sources.len() > 0:
             entries = decl.sources
+    library_unit_enumerate_entries_v1(root, entries)
+
+# Entries have already been normalized relative to the manifest directory.
+pub fn library_unit_enumerate_entries_v1(root: text, entries: [text]) -> Result<[text], text>:
     var out: [text] = []
     var claimed: [text] = []
+    var boundaries: {text: bool} = {}
     for entry in entries:
         val fs = _library_unit_fs_path_v1(root, entry)
+        # Explicit entries bypass the directory walk. Check their ancestors
+        # once per prefix, without treating external ../ paths as descendants.
+        var nested_entry = false
+        if entry.contains("/") and not entry.starts_with("../"):
+            val parts = entry.split("/")
+            var prefix = ""
+            for i in 0..(parts.len() - 1):
+                prefix = _library_unit_join_rel_v1(prefix, parts[i])
+                if not boundaries.contains_key(prefix):
+                    val boundary = file_exists("{root}/{prefix}/simple.sdn")
+                    boundaries[prefix] = boundary
+                    if boundary:
+                        match _library_unit_claim_nested_v1(root, prefix, claimed):
+                            case Ok(_): ()
+                            case Err(e): return Err(e)
+                if boundaries[prefix]:
+                    nested_entry = true
+                    break
         if is_dir(fs):
             if entry != "." and file_exists("{fs}/simple.sdn"):
                 return Err("{root}/simple.sdn: source path '{entry}' is another unit's manifest directory")
+            if nested_entry:
+                continue
             match _library_unit_collect_sources(root: root, rel_dir: entry, out: out, claimed: claimed):
                 case Ok(_): ()
                 case Err(e): return Err(e)
@@ -130,7 +181,7 @@ pub fn library_unit_source_files_result_v1(root: text) -> Result<[text], text>:
                 break
         if not owned_elsewhere:
             kept.push(path)
-    Ok(canonical_identity_sort_texts(kept))
+    Ok(library_unit_source_order_v1(kept))
 
 # `entries` are `(unit-relative path, source text)`.
 pub fn library_unit_source_digest_v1(entries: [(text, text)]) -> text:

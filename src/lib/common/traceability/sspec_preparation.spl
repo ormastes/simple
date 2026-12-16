@@ -1,15 +1,16 @@
 # Pure SDN acknowledgement binding full SSpec metadata to an allocated run.
 # This verifies returned values; it does not authenticate the writer or admit evidence.
 # @req REQ-TRC-012 REQ-TRC-013 REQ-TRC-018
+use std.common.crypto.sha256.{sha256_u8_hex}
 use std.common.sdn.value.{SdnValue}
 use std.common.sdn.parser.{parse_with_spans_and_issues}
 use std.common.sdn.encode.{sdn_encode_canonical}
 use std.common.traceability.schema.{trace_sdn_preflight}
-use std.common.traceability.run_plan.{TraceRunPlan}
+use std.common.traceability.run_plan.{TraceRunPlan, trace_plan_with_sources, validate_trace_run_plan}
 use std.common.traceability.run_request.{materialize_trace_run_plan}
 use std.common.traceability.run_preparation.{TraceRunPreparation, build_trace_run_preparation,
     validate_trace_run_preparation, encode_trace_run_preparation, decode_trace_run_preparation}
-use std.common.traceability.sspec_inventory.{TraceSspecPlannedRequest, validate_trace_sspec_planned_request}
+use std.common.traceability.sspec_inventory.{TraceSspecPlannedRequest, validate_trace_sspec_planned_request, prepared_sspec_digests}
 use std.common.base_encoding.utilities.{validated_utf8_bytes_to_text_linear}
 
 pub struct TraceSspecPreparation:
@@ -117,4 +118,20 @@ pub fn verify_trace_sspec_preparation(metadata: TraceSspecPlannedRequest, source
         return Err("trace SSpec preparation inventory digest mismatch")
     val plan = materialize_trace_run_plan(metadata.request, value.preparation.run_id)?
     validate_trace_sspec_preparation(value, metadata, plan)?
-    Ok(plan)
+    # The v1 request deliberately omits source hashes. Only restore them
+    # after verifying the acknowledged inventory and its exact case projection.
+    val frozen = trace_plan_with_sources(plan, prepared_sspec_digests(metadata))
+    validate_trace_run_plan(frozen)?
+    Ok(frozen)
+
+# Both owners use the exact argument bytes, without path normalization.
+pub fn owned_trace_run_id(request_path: text) -> text:
+    "run_trace_" + sha256_u8_hex(request_path.to_bytes())
+
+# Recovery only. This reconstructs an expectation, never a worker receipt.
+pub fn trace_recovery_plan(metadata: TraceSspecPlannedRequest, request_path: text) -> Result<TraceRunPlan, text>:
+    validate_trace_sspec_planned_request(metadata)?
+    val plan = materialize_trace_run_plan(metadata.request, owned_trace_run_id(request_path))?
+    val frozen = trace_plan_with_sources(plan, prepared_sspec_digests(metadata))
+    validate_trace_run_plan(frozen)?
+    Ok(frozen)

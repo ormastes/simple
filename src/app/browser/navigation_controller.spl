@@ -8,6 +8,7 @@
 
 use std.common.encoding.utf8.{text_without_last_codepoint}
 use std.common.types.{DurationMs}
+use std.common.web.html_escape.{html_escape_core}
 use std.gc_async_mut.web.browser_session.{
     BrowserSession, BrowserBookmarkSnapshot, BrowserResponse,
     browser_bookmark_title_or_url
@@ -18,9 +19,10 @@ use std.gc_async_mut.web.browser_session_url.{
 use std.gc_async_mut.web.browser_session_loading.*
 use std.gc_async_mut.web.browser_session_runtime.*
 use std.gc_async_mut.web.browser_session_ui_access.*
+use common.ui.access.{WinTextActionRequest}
 use app.browser.browser_types.{
     BrowserFlag, BrowserFocusTarget, BrowserLoadStatus, BrowserSecurityLevel,
-    BrowserCoord, BrowserBookmarkCount, BrowserHistoryIndex,
+    BrowserCoord, BrowserScrollOffset, BrowserBookmarkCount, BrowserHistoryIndex,
     BrowserBookmarkItem, BrowserNavigationStateSummary
 }
 use app.browser.https_credential_guard.{
@@ -40,6 +42,9 @@ use app.browser.subresource_pump.{browser_drain_subresources}
 use app.browser.bookmark_store.{
     bookmark_store_items_from_snapshot, bookmark_store_load_into_session,
     bookmark_store_save_from_session
+}
+use app.browser.browser_shell_panels.{
+    classify_browser_error_surface, is_safe_browser_url
 }
 
 pub val BROWSER_HOME_HTML: text = "<html><head><title>Simple Browser</title></head><body><div class=\"browser-page\"><h1 class=\"browser-page-title\">Hello, World!</h1><p class=\"browser-page-lede\">Welcome to Simple Browser.</p></div></body></html>"
@@ -122,9 +127,32 @@ fn _merge_hop_headers(sanitized_prev: text, session_headers: text) -> text:
         parts.push(trimmed)
     parts.join("\r\n")
 
+fn _infer_browser_error_kind(url: text, reason: text) -> text:
+    val r = reason.trim().to_lower()
+    val u = url.trim().to_lower()
+    if (r.contains("scheme") or r.contains("javascript:") or
+        u.starts_with("javascript:") or u.starts_with("file:") or u.starts_with("data:") or
+        u.starts_with("blob:") or u.starts_with("vbscript:") or
+        (u.contains(":") and not u.starts_with("http://") and not u.starts_with("https://") and not u.starts_with("simple://") and is_safe_browser_url(url) == BrowserFlag.Off)):
+        return "scheme_blocked"
+    if r.contains("tls") or r.contains("cert") or r.contains("ssl") or r.contains("certificate"):
+        return "tls_cert_invalid"
+    if r.contains("dns") or r.contains("resolve") or r.contains("not found") or r.contains("nxdomain") or r.contains("host"):
+        return "dns_not_found"
+    if r.contains("blocked"):
+        return "scheme_blocked"
+    "unknown_error"
+
 pub fn browser_error_page_html(url: text, reason: text) -> text:
-    """Honest local error page HTML for refused/failed loads."""
-    "<html><head><title>Load Error</title></head><body><div class=\"browser-page\"><h1 class=\"browser-page-title\">Page Not Loaded</h1><p class=\"browser-page-lede\">Could not load {url}: {reason}</p></div></body></html>"
+    """Honest local error page HTML for refused/failed loads with XSS escaping and origin badging."""
+    val kind = _infer_browser_error_kind(url, reason)
+    val surf = classify_browser_error_surface(kind, url, reason, 0)
+    val esc_url = html_escape_core(url)
+    val esc_reason = html_escape_core(reason)
+    val esc_origin = html_escape_core(surf.origin_label)
+    val esc_code = html_escape_core(surf.error_code)
+    val esc_heading = html_escape_core(surf.heading)
+    "<html><head><title>Load Error</title></head><body><div class=\"browser-page\" data-error-category=\"{esc_code}\"><h1 class=\"browser-page-title\">Page Not Loaded</h1><div class=\"origin-badge\" data-untrusted-origin=\"true\">Untrusted Origin: {esc_origin}</div><p class=\"browser-page-subtitle\">{esc_heading}</p><p class=\"browser-page-lede\">Could not load {esc_url}: {esc_reason}</p></div></body></html>"
 
 pub class BrowserNavigationController:
     session: BrowserSession
@@ -140,6 +168,14 @@ pub class BrowserNavigationController:
     security_badge: BrowserSecurityBadge
     last_credential_report: HttpsCredentialReport?
     credential_store: OriginCredentialStore
+    current_scroll_y: BrowserScrollOffset
+    history_scroll_indices: [i64]
+    history_scroll_urls: [text]
+    history_scroll_offsets: [BrowserScrollOffset]
+    history_form_indices: [i64]
+    history_form_urls: [text]
+    history_form_ids: [text]
+    history_form_values: [text]
 
 impl BrowserNavigationController:
     static fn create_headless(bookmarks_path: text) -> BrowserNavigationController:
@@ -157,7 +193,15 @@ impl BrowserNavigationController:
             live_fetch_enabled: BrowserFlag.Off,
             security_badge: BrowserSecurityBadge.VerifiedHttps,
             last_credential_report: None,
-            credential_store: OriginCredentialStore.create()
+            credential_store: OriginCredentialStore.create(),
+            current_scroll_y: BrowserScrollOffset(value: 0),
+            history_scroll_indices: [],
+            history_scroll_urls: [],
+            history_scroll_offsets: [],
+            history_form_indices: [],
+            history_form_urls: [],
+            history_form_ids: [],
+            history_form_values: []
         )
 
     static fn create_live(bookmarks_path: text) -> BrowserNavigationController:
@@ -175,8 +219,101 @@ impl BrowserNavigationController:
             live_fetch_enabled: BrowserFlag.On,
             security_badge: BrowserSecurityBadge.VerifiedHttps,
             last_credential_report: None,
-            credential_store: OriginCredentialStore.create()
+            credential_store: OriginCredentialStore.create(),
+            current_scroll_y: BrowserScrollOffset(value: 0),
+            history_scroll_indices: [],
+            history_scroll_urls: [],
+            history_scroll_offsets: [],
+            history_form_indices: [],
+            history_form_urls: [],
+            history_form_ids: [],
+            history_form_values: []
         )
+
+    me _upsert_history_scroll(idx: i64, url: text, offset: BrowserScrollOffset):
+        if idx < 0 or url == "":
+            return
+        val clamped = if offset.value < 0: BrowserScrollOffset(value: 0) else: offset
+        var i = 0
+        while i < self.history_scroll_indices.len():
+            if self.history_scroll_indices[i] == idx:
+                self.history_scroll_urls[i] = url
+                self.history_scroll_offsets[i] = clamped
+                return
+            i = i + 1
+        self.history_scroll_indices.push(idx)
+        self.history_scroll_urls.push(url)
+        self.history_scroll_offsets.push(clamped)
+
+    me set_scroll_offset(offset: BrowserScrollOffset):
+        val clamped = if offset.value < 0: BrowserScrollOffset(value: 0) else: offset
+        self.current_scroll_y = clamped
+        self._upsert_history_scroll(self.session.current_index.to_i64(), self.session.current_url, clamped)
+
+    fn current_scroll_offset() -> BrowserScrollOffset:
+        self.current_scroll_y
+
+    me record_form_value(target_id: text, value: text):
+        val clean_id = target_id.trim()
+        val idx = self.session.current_index.to_i64()
+        val url = self.session.current_url
+        if clean_id == "" or idx < 0 or url == "":
+            return
+        var i = 0
+        while i < self.history_form_indices.len():
+            if self.history_form_indices[i] == idx and self.history_form_urls[i] == url and self.history_form_ids[i] == clean_id:
+                self.history_form_values[i] = value
+                return
+            i = i + 1
+        self.history_form_indices.push(idx)
+        self.history_form_urls.push(url)
+        self.history_form_ids.push(clean_id)
+        self.history_form_values.push(value)
+
+    fn restored_form_value(target_id: text) -> text?:
+        val clean_id = target_id.trim()
+        val idx = self.session.current_index.to_i64()
+        val url = self.session.current_url
+        if clean_id == "":
+            return None
+        var i = 0
+        while i < self.history_form_indices.len():
+            if self.history_form_indices[i] == idx and self.history_form_urls[i] == url and self.history_form_ids[i] == clean_id:
+                return Some(self.history_form_values[i])
+            i = i + 1
+        None
+
+    me _save_current_history_view_state():
+        self._upsert_history_scroll(
+            self.session.current_index.to_i64(),
+            self.session.current_url,
+            self.current_scroll_y
+        )
+
+    me _restore_current_history_view_state():
+        val idx = self.session.current_index.to_i64()
+        val url = self.session.current_url
+        var restored_scroll = BrowserScrollOffset(value: 0)
+        var i = 0
+        while i < self.history_scroll_indices.len():
+            if self.history_scroll_indices[i] == idx and self.history_scroll_urls[i] == url:
+                restored_scroll = self.history_scroll_offsets[i]
+                break
+            i = i + 1
+        self.current_scroll_y = restored_scroll
+        var j = 0
+        while j < self.history_form_indices.len():
+            if self.history_form_indices[j] == idx and self.history_form_urls[j] == url:
+                val fid = self.history_form_ids[j]
+                val fval = self.history_form_values[j]
+                val _ = self.session.ui_access_act(WinTextActionRequest(
+                    target_id: fid,
+                    action: "set_value",
+                    text_value: fval,
+                    x: 0,
+                    y: 0
+                ))
+            j = j + 1
 
     me load_persisted_bookmarks() -> Result<BrowserBookmarkCount, text>:
         if self.bookmarks_path.trim() == "":
@@ -420,10 +557,12 @@ impl BrowserNavigationController:
         badge_label
 
     me _open_home_document() -> BrowserNavigationOutcome:
+        self._save_current_history_view_state()
         self.session.begin_navigation(BROWSER_PAGE_HOME_URL)
         self.session.pending_url = BROWSER_PAGE_HOME_URL
         match self.session.commit_navigation_html(BROWSER_HOME_HTML):
             Ok(_):
+                self.current_scroll_y = BrowserScrollOffset(value: 0)
                 self.load_status = BrowserLoadStatus.Committed
                 self.last_error = ""
                 self.security_badge = BrowserSecurityBadge.VerifiedHttps
@@ -657,6 +796,51 @@ impl BrowserNavigationController:
             message: self.last_error
         )
 
+    me commit_fixture_html(raw_url: text, html: text) -> Result<BrowserFlag, text>:
+        """Commit an offline deterministic HTML twin fixture while preserving scroll/form history."""
+        self._save_current_history_view_state()
+        match self.session.begin_network_navigation(raw_url, "GET", "", "", ""):
+            Ok(_):
+                if val Some(req) = self.session.take_pending_request():
+                    val resp = BrowserResponse.create(
+                        request_id: req.id,
+                        kind: req.kind,
+                        url: req.url,
+                        status: 200,
+                        headers: "Content-Type: text/html; charset=utf-8",
+                        body: html,
+                        error: ""
+                    )
+                    match self.session.commit_network_response(resp):
+                        Ok(_):
+                            self.current_scroll_y = BrowserScrollOffset(value: 0)
+                            self.load_status = BrowserLoadStatus.Committed
+                            self.last_error = ""
+                            self._sync_security_badge_from_current_url()
+                            self.status_message = "Loaded {raw_url}"
+                            self.address_focused = BrowserFocusTarget.Page
+                            self.address_select_all = BrowserFlag.Off
+                            self._sync_cursor_to_end()
+                            Ok(BrowserFlag.On)
+                        Err(e):
+                            Err("failed committing fixture '{raw_url}': {e}")
+                else:
+                    match self.session.commit_navigation_html(html):
+                        Ok(_):
+                            self.current_scroll_y = BrowserScrollOffset(value: 0)
+                            self.load_status = BrowserLoadStatus.Committed
+                            self.last_error = ""
+                            self._sync_security_badge_from_current_url()
+                            self.status_message = "Loaded {raw_url}"
+                            self.address_focused = BrowserFocusTarget.Page
+                            self.address_select_all = BrowserFlag.Off
+                            self._sync_cursor_to_end()
+                            Ok(BrowserFlag.On)
+                        Err(e):
+                            Err("failed committing fixture html '{raw_url}': {e}")
+            Err(e):
+                Err("failed navigating to fixture '{raw_url}': {e}")
+
     me navigate_to(raw_url: text) -> BrowserNavigationOutcome:
         """Navigate to `raw_url` after top-level scheme enforcement."""
         val normalized = match browser_normalize_top_level_url(raw_url):
@@ -673,8 +857,10 @@ impl BrowserNavigationController:
                 )
         if normalized == BROWSER_PAGE_HOME_URL:
             return self._open_home_document()
+        self._save_current_history_view_state()
         match self.session.begin_network_navigation(normalized, "GET", "", "", ""):
             Ok(_):
+                self.current_scroll_y = BrowserScrollOffset(value: 0)
                 self.address_focused = BrowserFocusTarget.Page
                 self.address_select_all = BrowserFlag.Off
                 if self.session.is_loading:
@@ -725,9 +911,11 @@ impl BrowserNavigationController:
                 url: self.session.current_url,
                 message: self.status_message
             )
+        self._save_current_history_view_state()
         match self.session.go_back():
             Ok(_):
                 self.session = browser_drain_subresources(self.session)
+                self._restore_current_history_view_state()
                 self.load_status = BrowserLoadStatus.Committed
                 self.last_error = ""
                 self._sync_security_badge_from_current_url()
@@ -759,9 +947,11 @@ impl BrowserNavigationController:
                 url: self.session.current_url,
                 message: self.status_message
             )
+        self._save_current_history_view_state()
         match self.session.go_forward():
             Ok(_):
                 self.session = browser_drain_subresources(self.session)
+                self._restore_current_history_view_state()
                 self.load_status = BrowserLoadStatus.Committed
                 self.last_error = ""
                 self._sync_security_badge_from_current_url()

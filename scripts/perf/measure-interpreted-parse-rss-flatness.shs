@@ -32,13 +32,48 @@ ITERS_2=${PARSE_RSS_FLATNESS_ITERS:-12}
 # resolves against the repo root once the collector cds there.
 WORK=build/parse_rss_flatness.$$
 
+# A zero process exit does not imply every parse succeeded.
+verify_arm() {
+    awk -v want="$1" '
+        { sub(/\r$/, "") }
+        /^HARNESS source_bytes=[1-9][0-9]*$/ {
+            if (source || done) bad=1
+            source=substr($0,22)
+            next
+        }
+        /^HARNESS iter=/ {
+            if (!source || done || $0 != "HARNESS iter=" (count+0) " fail=false") bad=1
+            count++
+            next
+        }
+        /^HARNESS done$/ {
+            if (done || count != want) bad=1
+            done=1
+            next
+        }
+        /^HARNESS/ { bad=1 }
+        /^peak-rss:/ {
+            if (!done || summary || $2 != "label=parse_" want ||
+                $4 !~ /^peak_kib=[1-9][0-9]*$/ || $5 != "exit=0") bad=1
+            summary=NR
+            peak=substr($4,10)
+        }
+        END {
+            if (bad || !source || !done || !summary || summary != NR) exit 1
+            print source, peak
+        }
+    ' "$2"
+}
+
 while [ $# -gt 0 ]; do
     case "$1" in
         --binary) BINARY=$2; shift 2 ;;
         --iters-1) ITERS_1=$2; shift 2 ;;
         --iters-2) ITERS_2=$2; shift 2 ;;
         --probe) PROBE=$2; shift 2 ;;
-        --selftest) echo "parse-rss-flatness: selftest OK"; exit 0 ;;
+        --selftest)
+            sh "$(dirname "$0")/../../test/01_unit/scripts/interpreted_parse_rss_flatness_test.shs"
+            exit $? ;;
         *) echo "measure-interpreted-parse-rss-flatness: unknown arg $1" >&2; exit 2 ;;
     esac
 done
@@ -52,7 +87,14 @@ cd "$REPO_ROOT" || exit 2
 case "$PROBE" in /*) : ;; *) PROBE=$REPO_ROOT/$PROBE ;; esac
 case "$BINARY" in /*) : ;; *) BINARY=$REPO_ROOT/$BINARY ;; esac
 WORK=$REPO_ROOT/build/parse_rss_flatness.$$
-mkdir -p "$WORK"
+for n in "$ITERS_1" "$ITERS_2" "$MARGIN_KIB"; do
+    case "$n" in ''|*[!0-9]*|0?*) echo "invalid numeric argument" >&2; exit 2 ;; esac
+    [ "$n" -ge 0 ] || exit 2
+done
+[ "$ITERS_1" -gt 0 ] && [ "$ITERS_2" -gt "$ITERS_1" ] || exit 2
+mkdir -p "$REPO_ROOT/build" && mkdir "$WORK" || exit 2
+trap 'rm -rf "$WORK"' EXIT
+trap 'exit 2' HUP INT TERM
 
 [ -x "$BINARY" ] || [ -f "$BINARY" ] || {
     echo "parse-rss-flatness: ERROR binary not found: $BINARY" >&2; exit 2
@@ -64,7 +106,14 @@ mkdir -p "$WORK"
 run_arm() {
     iters=$1
     tmp_probe="$WORK/parse_rss_flatness_$iters.spl"
-    sed "s/while i < [0-9][0-9]*:/while i < $iters:/" "$PROBE" > "$tmp_probe"
+    awk -v n="$iters" '
+        /^[[:space:]]*while i < [0-9]+:[[:space:]]*$/ {
+            sub(/while i < [0-9]+:/, "while i < " n ":")
+            loops++
+        }
+        { print }
+        END { if (loops != 1) exit 1 }
+    ' "$PROBE" > "$tmp_probe" || return 1
     # The measure-peak-rss Windows launcher passes arguments verbatim, so
     # argv paths must be Windows-form; on hosts without cygpath (Linux CI)
     # the identity fallback keeps the POSIX path the runner expects.
@@ -72,23 +121,22 @@ run_arm() {
     tmp_dir_arg=$(cygpath -w "$WORK" 2>/dev/null || echo "$WORK")
     SIMPLE_EXECUTION_MODE=interpret TMPDIR="$tmp_dir_arg" \
         sh scripts/perf/measure-peak-rss.shs --label "parse_$iters" -- \
-        "$BINARY" run "$tmp_probe_arg" 2>/dev/null | tail -n 1
+        "$BINARY" run --mode=interpreter "$tmp_probe_arg" >"$tmp_probe.log" || return 1
+    verify_arm "$iters" "$tmp_probe.log"
 }
 
-line1=$(run_arm "$ITERS_1")
-linen=$(run_arm "$ITERS_2")
-peak1=$(printf '%s\n' "$line1" | sed -n 's/.* peak_kib=\([0-9][0-9]*\) .*/\1/p')
-peakn=$(printf '%s\n' "$linen" | sed -n 's/.* peak_kib=\([0-9][0-9]*\) .*/\1/p')
-rc1=$(printf '%s\n' "$line1" | sed -n 's/.* exit=\([0-9][0-9-]*\) .*/\1/p')
-rcn=$(printf '%s\n' "$linen" | sed -n 's/.* exit=\([0-9][0-9-]*\) .*/\1/p')
-if [ -z "$peak1" ] || [ -z "$peakn" ] || [ "${rc1:-1}" != "0" ] || [ "${rcn:-1}" != "0" ]; then
-    echo "parse-rss-flatness: ERROR arm failed (arm1='$line1' armN='$linen')" >&2
-    rm -rf "$WORK"
+line1=$(run_arm "$ITERS_1") && linen=$(run_arm "$ITERS_2") || {
+    echo "parse-rss-flatness: ERROR incomplete or failed probe" >&2
     exit 2
-fi
+}
+[ "${line1% *}" = "${linen% *}" ] || {
+    echo "parse-rss-flatness: ERROR source size changed" >&2
+    exit 2
+}
+peak1=${line1#* }
+peakn=${linen#* }
 delta=$((peakn - peak1))
 verdict=PASS
 [ "$delta" -gt "$MARGIN_KIB" ] && verdict=FAIL
 echo "parse-rss-flatness: peak_1_kib=$peak1 peak_${ITERS_2}_kib=$peakn delta_kib=$delta margin_kib=$MARGIN_KIB verdict=$verdict"
-rm -rf "$WORK"
 [ "$verdict" = PASS ]

@@ -1,0 +1,73 @@
+"""
+# Formal Model Registry & Verify CLI Dispatch Specification
+
+**Feature IDs:** #PLAN8-W1
+**Category:** Tooling
+**Status:** Active
+**Requirements:** doc/03_plan/release/1.0.0/plan8_compiler_interpreter_verification_completion_2026-12-14.md
+**Plan:** doc/03_plan/release/1.0.0/plan8_compiler_interpreter_verification_carbon_review_replan_2026-12-14.md
+**Design:** doc/05_design/compiler/compiler_interpreter_verification_completion_carbon_2026-12-14.md
+**Research:** N/A
+
+## Overview
+Verifies that `app.verify.model_registry` registers all canonical Plan 8 TLA+ and
+Lean 4 model IDs with zero duplicates, and that `src/app/verify/main.spl` fails
+closed on unknown model IDs or unsupported backends instead of returning exit 0.
+
+## Examples
+```simple
+val reg = find_registered_formal_model_v1("compiler.short_borrow_lease")
+expect(reg.is_some()).to_equal(true)
+```
+"""
+
+use std.spec
+use std.spec.step
+use std.nogc_sync_mut.io.file_ops.{file_exists}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use app.io.process_ops.{process_run_timeout}
+use app.verify.model_registry.{registered_formal_models_v1, find_registered_formal_model_v1}
+use app.verify.tlc_runner.{VerifyTlcRunRequest, run_verify_exec_tlc}
+use test.helpers.engine_differential_runner.{resolve_p1_seed_binary_v1}
+
+describe "Formal Model Registry & Verify CLI Dispatch":
+    """## Registry & Fail-Closed CLI Controls"""
+
+    it "registers unique TLA+ and Lean 4 model IDs with valid target paths":
+        step("Inspect all registered formal models for uniqueness")
+        val models = registered_formal_models_v1()
+        expect(models.len()).to_be_greater_than(25)
+        var seen_ids: [text] = []
+        var tla_count = 0
+        var lean_count = 0
+        for m in models:
+            expect(seen_ids.contains(m.model_id)).to_equal(false)
+            seen_ids.push(m.model_id)
+            if m.backend == "tla":
+                tla_count = tla_count + 1
+            elif m.backend == "lean":
+                lean_count = lean_count + 1
+                expect(file_exists(m.cfg_or_root)).to_equal(true)
+            else:
+                fail("unexpected backend: " + m.backend)
+        expect(tla_count).to_equal(16)
+        expect(lean_count).to_be_greater_than(15)
+
+    it "rejects unknown formal models and unsupported backends with nonzero exit":
+        step("Run verify CLI with unknown --model and unsupported --backend")
+        val bin = resolve_p1_seed_binary_v1()
+        expect(bin != "").to_equal(true)
+        val (out1, err1, rc1) = process_run_timeout(bin, ["run", "src/app/verify/main.spl", "--", "--model", "compiler.nonexistent_model_plan8"], 120000)
+        expect(rc1 as i64).to_equal(2)
+        expect(err1).to_contain("unknown formal model")
+
+        val (out2, err2, rc2) = process_run_timeout(bin, ["run", "src/app/verify/main.spl", "--", "--backend", "coq", "--model", "build.runner"], 120000)
+        expect(rc2 as i64).to_equal(2)
+        expect(err2).to_contain("unsupported verification backend")
+
+    it "reports truthful ToolUnavailable when --exec-tlc lacks tla2tools.jar":
+        step("Invoke run_verify_exec_tlc with missing jar path")
+        val res = run_verify_exec_tlc(VerifyTlcRunRequest(model_selector: "compiler.short_borrow_lease", tlc_jar_override: "/nonexistent/plan8/tla2tools.jar"))
+        expect(res.exit_code).to_equal(2)
+        expect(res.all_passed).to_equal(false)
+        expect(res.summary).to_start_with("TLC unavailable")

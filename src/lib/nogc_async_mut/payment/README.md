@@ -1,5 +1,9 @@
 # simple-payment
 
+> **Development moved to [ormastes/simple-payment](https://github.com/ormastes/simple-payment).** This directory contains the Phase 1 transition snapshot from `release/1.0.0` at [`3b2f68390a7fe343dfd8b7dcce7f36a4a206ac4a`](https://github.com/ormastes/simple/tree/3b2f68390a7fe343dfd8b7dcce7f36a4a206ac4a/src/lib/nogc_async_mut/payment) (destination baseline [`7f940336ff89058b9eb324b6380150c294c9f294`](https://github.com/ormastes/simple-payment/commit/7f940336ff89058b9eb324b6380150c294c9f294), PR `#1`). Please send changes and report new issues in [ormastes/simple-payment/issues](https://github.com/ormastes/simple-payment/issues). For handoff provenance and Phase 2 removal gates, see [repo_split_cohort1_handoff_2026-12-16.sdn](../../../../doc/03_plan/infra/ecosystem_presentation/repo_split_cohort1_handoff_2026-12-16.sdn). Usage and external consumer instructions are in the [destination README](https://github.com/ormastes/simple-payment/blob/main/README.md).
+>
+> *CI freeze enforcement:* Unauthorized edits to this legacy tree are blocked by `scripts/check/check-frozen-migrated-sources.shs` (`config/check/frozen_migrated_sources.sdn`).
+
 Credit and payment access interface library for Simple Language.
 
 MDSOC+ architecture. SFM Trusted module. Pure Simple implementation.

@@ -1380,3 +1380,48 @@ The security unit owns provider publication beside dynamic library admission.
 The graph now has nine backward imports, including six Windows admission
 imports still subject to D13 S4. The generated render2d manifest also includes
 the four existing glyph and coverage sources omitted by the previous snapshot.
+
+**Stage 1 library back edges, 2026-12-14.** The Windows primary connection
+admission and deployment owners now share the container unit with machine
+authority and observation. The host-adapters unit owns enrollment, private
+metadata, private receipts and local authority policy alongside the durable
+journal records and Docker policy codec. Deployment still validates the
+current journal root on each use. This resolves the D13 dependency without
+introducing the proposed capability constructor or changing module paths.
+
+The library graph reports zero backward imports across 9,495 files. The 55
+upward imports remain separately tracked. Activation tests exercise both the
+container deployment import and refusal of an undeclared core-to-crypto
+import. Full activation and bootstrap memory measurements remain in TODO 1216.
+
+**Packaging activated manifests, 2026-12-14.** A listed unit carries its
+project source paths in two coordinate systems derived from the same SDN
+document. The planner uses workspace-relative `sources`. The partitioner
+enumerates manifest-relative `source_entries` so that an in-memory activation
+cannot silently switch back to the inactive manifest on disk. Callers that
+construct a listed manifest directly must provide both lists. Directory
+units keep both lists empty. Filesystem checks still reject missing entries
+and respect nested manifests during enumeration.
+
+The partitioner preserves unit-relative byte ordering before converting
+paths to workspace coordinates. Generated lists are usually nearly sorted.
+Insertion sort handles short displacements and switches to canonical heap
+sort after a linear number of shifts, preserving worst-case O(n log n)
+comparison complexity.
+
+### Linux activation memory qualification
+
+From a dedicated clean checkout, run
+`sh scripts/check/check-library-activation-memory.shs ADMISSION_ENV NEW_DIRECTORY`.
+Use the normal host Stage 2 receipt at
+`stage3/<linux-triple>/stage2-admitted/admission.env`. The gate checks the
+producer and its source snapshot before and after the run. The direct
+interpreter must report each of the 16 examples in order and persist a
+matching tally. All examples run together under a fresh 6 GiB cgroup with
+swap disabled. Missing limits, OOM events, and process failures invalidate
+the run.
+
+Keep the complete evidence directory. Only a successful run publishes
+`qualification.sdn`. Its checksum list covers the log, tally, memory peak,
+event counters, fixture hashes and admission evidence. A separate capped
+release bootstrap is still required for TODO 1216.

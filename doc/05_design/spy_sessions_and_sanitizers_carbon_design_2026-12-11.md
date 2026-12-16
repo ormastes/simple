@@ -337,3 +337,14 @@ For prepared-idle qualification (`<= 2.0%` median throughput regression and `<= 
 
 - **Zero Hot-Path Overhead (`NFR-CGN-002`):** Unprepared host-default `native` compilation (`compile_native_x86_64`, `isel_module`, `regalloc_module`, `encode_module`, `emit_elf_x86_64`) performs zero extra IR/Mach passes and zero per-instruction checks; residency classification runs `O(1)` at session open only, and all new verifier/map builders use `O(N)` in-place `.push(...)`.
 - **Deterministic Teardown & Zero Memory Leaks (`NFR-CGN-003`):** Both `DynamicBackendPluginLease` / `DynloadAdmissionVerdictV1` and `SpySkleeDynLeaseV1` release `DynLib`, zero `entry_symbol_address`, remove private staging directories, and retire `GpuStagedLeaseV1` pins on every error, cancellation, and normal `close()` path, verified via `1,000`-cycle leak-soak suites and live `/proc/self/status` `VmRSS` plateau checks.
+
+---
+
+## 8. Production Checked Interpreter & Remaining Module Wiring (Added 2026-12-15)
+
+- **`SpyInterpPlanSnapshotV1` (`class`, `95.interp/spy_checked_dispatch_v1.spl`):** Mutable reference semantics preserve `first_finding`, `findings`, `dropped_reports`, `exercised_sites`, `checked_fn_runs`, `execir_fn_runs`, and `@no_sanitize` suppression tracking across `MirInterpreter` dispatch.
+- **`MirInterpreter` Pre-Effect Hooks (`95.interp/mir_interpreter.spl`):** Enforces pre-effect `check_i64_{add,sub,mul,div,shl}_v1` + `Shr` range checks (`Undefined`), uninitialized local `Copy`/`Move` (`Memory`), non-suppressible required array/GEP bounds checks (`Address`), masked SIMD gather, and cooperative `__spy_pool_{acquire,release,read}_v1` intrinsics without altering `ExecIrFastPath` on unselected functions.
+- **`SpyHirInterpSessionV1` (`70.backend/backend/spy_hir_interp_hook_v1.spl`):** Provides symmetric pre-effect integer, bounds, and pool checking inside `InterpreterBackendImpl` (`hir_interpreter`).
+- **`simple spy run` (`app/spy/session_cli_v1.spl` + `app/compile/spy_mir_interp_runner_v1.spl`):** Parses source, validates `@sanitize`/`@no_sanitize` (`sanitize_attrs_v1`), executes the selected interpreter engine, writes `*.spy.evd` + `*.spy.idx.sdn`, and powers concrete `sklee replay --file` and `demo-joint`.
+- **Previously Spec-Only Owners Wired:** `spy_broker_endpoint_v1` in `debug_broker_adapter_v1.spl`, `checked_native_pilot_v1` in `native/mod.spl`, `spy_variant_switch_v1` in `99.loader/hot_swap_pin.spl`, `lsan_reachability_v1` in `sanitizer/lsan/mod.spl` + all 3 facades, and `sanitize_attrs_v1` in `spy_mir_interp_runner_v1.spl` + `decorator_check.spl`.
+- **TSan Native Array Isolation (`tsan_fasttrack_v1.spl`):** `_clone_clock_entries_v1` and `_clone_epoch_pairs_v1` ensure release token snapshots and split byte-run cells never alias live arrays in Cranelift/LLVM native builds.

@@ -1,7 +1,7 @@
 # `exec_cap_check`'s scalar-caller ABI cannot carry a real `CapabilitySet` — every non-kernel caller is unconditionally denied, not "checked"
 
 **Date:** 2026-08-07
-Status: OPEN (P2)
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/exec_cap_check_caller_identity_not_threaded_2026-08-07.sdn)
 Status re-verified 2026-08-17 by source inspection (triage shard 01).
 proven — re-verified 2026-08-10: `bin/simple test
 test/01_unit/os/kernel/loader/cap_exec_gate_spec.spl --no-cover-check` →
@@ -107,3 +107,67 @@ doc is about.
 File tracked; unblock when either (a) or (b) above lands and
 `exec_cap_check(caller, path)` is updated to build a real `CapabilitySet` for
 `caller` and delegate to `exec_cap_check_caps` instead of denying outright.
+
+## Fix 2026-12-15 (verification pending)
+
+Option (a) for the one scalar-caller site that has a live `Scheduler`:
+
+- `cap_exec_gate.spl`: new `exec_cap_check_caller(caller, caller_caps:
+  CapabilitySet?, path)`. Order: `caller == 0` passes (kernel sentinel,
+  unchanged, no lookup); `caller < 0` denied (malformed); `caller_caps` None
+  denied (unknown caller); otherwise `exec_cap_check_caps`. The module stays
+  scheduler-free. `exec_cap_check(caller, path)` is now its no-caps form, so
+  `fs_exec_spawn_as` / `fs_exec_spawn_with_recipe` (no scheduler in scope; they
+  return -13 after the gate anyway) keep the same fail-closed behavior.
+- `fs_exec_spawn.spl`: `fs_exec_caller_caps_v1(scheduler, caller)` reads the
+  caller's `TaskControlBlock.capabilities` via `Scheduler.get_task`.
+  `fs_exec_adopt_authenticated_v1` gates on it and, for a resolved nonzero
+  caller, uses that set as the `spawn_authority_spawn_caps` parent bound
+  (same as `fs_exec_adopt_authenticated_with_launch_v1`).
+- `fs_exec_adopt_authenticated_caps_v1` takes an already-pinned
+  `caller_caps`; the arm64 with-launch path now passes its consumed
+  scheduler capability snapshot through it, so the outer and inner gates and
+  the child parent bound all use that one set. Before, the inner
+  `exec_cap_check(caller)` denied every nonzero caller the outer
+  `exec_cap_check_caps(caller_caps)` had admitted. Both gates still run.
+- Kernel caller 0 keeps `_fs_exec_parent_caps` (its `TODO(boot-seal)` is
+  unchanged).
+
+Evidence: `test/01_unit/os/kernel/loader/cap_exec_gate_spec.spl` RED 15/17
+(both admit cases) -> GREEN 17/17; sabotage (gate returns 0 for a resolved
+caller) -> 14/17. Related specs `x86_64_fs_exec_spawn_spec` (1/6),
+`fs_exec_live_scheduler_spec` (1/10), `spawn_enforcement_wiring_spec` (5/6)
+fail with the same counts before and after the change (pre-existing; they
+give no regression signal either way).
+
+Still pending: SimpleOS QEMU real-firmware and physical-board run of an
+authenticated fs-exec with a nonzero caller. No hosted spec drives
+`fs_exec_adopt_authenticated_v1` / `_caps_v1` itself (needs a loader authority
+token fixture); the resolver + gate composition is what is unit-tested.
+
+Unmigrated recipe: `spawn_authority_spawn_caps` ignores the parent bound, so
+while the bootstrap window is unsealed an admitted nonzero caller's child gets
+`spawn_full()` (same as the existing with-launch seam). Production facades
+(x86_64/arm64 authenticated entries) pass `submission.caller`; the arm64
+with-launch admit path is the one newly reachable.
+
+### Review fixes 2026-12-15
+
+- `fs_exec_adopt_child_caps_v1(caller, caller_caps, recipe)` picks the child
+  set for both adopt entries. A nonzero caller under an unmigrated recipe is
+  refused (-13): that recipe takes the ambient path, which returns
+  `spawn_full()` while bootstrap is unsealed (or for root) and ignores the
+  parent bound. Kernel caller 0 is unchanged. Migrated recipes are minted
+  from the caller's own set.
+- `fs_exec_caller_caps_v1` returns None for a Zombie/PreparingExit task and
+  documents its trust assumption: `caller` must already be an authenticated
+  identity; ids are not generation-checked, so sites holding a pinned
+  snapshot pass it to `fs_exec_adopt_authenticated_caps_v1`.
+- Spec RED 19/21 (unmigrated escalation, zombie caller) -> GREEN 21/21.
+  No hosted spec calls `fs_exec_adopt_authenticated_caps_v1` itself: it needs
+  a loader-issued `ExecutableAuthorityTokenV1`, and the only tests that name
+  the adopt entries are source-text contracts. The child-set helper it calls
+  is asserted directly.
+- Pre-existing, not fixed here: `arm64_authenticated_media_fixture.spl:130`
+  passes 10 args to a 9-param fn; `fs_exec_adopt_authenticated_with_launch_v1`
+  has the same unmigrated-recipe ambient path for nonzero callers.

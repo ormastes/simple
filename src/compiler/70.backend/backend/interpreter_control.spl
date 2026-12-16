@@ -11,15 +11,16 @@ use compiler.backend.backend_types.{BackendError, Value, backend_value_array_v1,
 # doc/08_tracking/bug/native_cli_test_cannot_run_std_spec_2026-11-15.md
 
 use compiler.hir.hir.*
-use compiler.hir.hir_types.{HirType, SymbolId}
+use compiler.hir.hir_types.{HirType, SymbolId, SymbolKind}
+use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
 use compiler.common.diagnostics.span.{Span}
 use compiler.backend.backend_types.*
 use compiler.backend.env.{EvalContext, ResolvedBinding}
-use compiler.backend.interpreter.{InterpreterBackendImpl, hir_block_needs_scope, interp_enum_discriminant_raw, interp_hir_expr_unsigned, interp_trace_enabled, resolve_sym_name}
+use compiler.backend.interpreter.{InterpreterBackendImpl, hir_block_needs_scope, interp_enum_discriminant_raw, interp_hir_expr_block_discriminant, interp_hir_expr_unsigned, interp_trace_enabled, resolve_sym_name}
 use compiler.backend.interpreter_binop.{interp_repeat_text}
-use compiler.backend.interpreter_places.{interp_string_segments}
+use compiler.backend.interpreter_places.{interp_string_segments, interp_receiver_write_back_enter, interp_receiver_write_back_exit}
 use std.common.string_core.{char_from_code_inline, text_count_non_overlapping}
-use compiler.backend.interpreter_calls.{interp_fn_has_copyout_param, interp_copyout_pin_candidate}
+use compiler.backend.interpreter_calls.{interp_fn_has_copyout_param, interp_copyout_pin_candidate, interp_copyout_is_index, interp_copyout_prepin_needed, interp_copyout_index_is_plain, interp_scope_binding_owner, interp_guest_enum_identity, interp_lent_tail_clear, interp_lent_tail_take, interp_xfer_clear, interp_call_publish, interp_no_plan}
 use std.common.math.math.{
     math_abs, math_cbrt, math_clamp, math_cos, math_exp, math_hypot,
     math_max, math_min, math_pow, math_round, math_sin, math_sqrt,
@@ -591,12 +592,18 @@ fn interp_generic_enum_ctor_value(receiver: HirExpr, variant: text, args: [HirCa
                         index = index + 1
                     if values.len() == 0:
                         val no_payload: EnumPayloadValue? = None
-                        return Some(Value.Enum(e.name, variant, no_payload))
+                        return Some(Value.Enum(interp_guest_enum_identity(e.name, e.symbol, ctx), variant, no_payload))
                     val ep: EnumPayloadValue = EnumPayloadValue.Tuple(values)
                     val ep_opt: EnumPayloadValue? = Some(ep)
-                    return Some(Value.Enum(e.name, variant, ep_opt))
+                    return Some(Value.Enum(interp_guest_enum_identity(e.name, e.symbol, ctx), variant, ep_opt))
             return None
     None
+
+# An impl in another module may publish a method of the same type
+# declaration by binding that type in its own scope.
+fn interp_static_provider_binds_type(provider: HirModule, type_name: text, type_owner: text) -> bool:
+    hir_symbol_owner_module(provider.name) == type_owner or
+        hir_symbol_owner_module(interp_scope_binding_owner(provider, type_name)) == type_owner
 
 impl InterpreterBackendImpl:
     fn try_exec_fast_while_loop(cond: HirExpr, body: HirBlock, ctx: EvalContext) -> Result<bool, BackendError>:
@@ -844,6 +851,9 @@ impl InterpreterBackendImpl:
                 return Ok(false)
         if arr_name == "" or arr_name == idx_name or arr_name == s_name or (end_var_name != "" and arr_name == end_var_name):
             return Ok(false)
+        # Ownership is read before resolve_binding forgets it: an owned array
+        # grows in place, any other is copied first so an alias keeps its array.
+        val arr_owned = ctx.env.owns_array(arr_name, ctx.env.resolve_binding_peek(arr_name).scope_index)
         val s_binding: ResolvedBinding = ctx.env.resolve_binding(s_name)
         val arr_binding: ResolvedBinding = ctx.env.resolve_binding(arr_name)
         if s_binding.value.is_none() or arr_binding.value.is_none():
@@ -854,7 +864,7 @@ impl InterpreterBackendImpl:
             case _: return Ok(false)
         var elems: [Value] = []
         match arr_binding.value.unwrap():
-            case Value.Array(ae): elems = _interp_copy_values(ae)
+            case Value.Array(ae): elems = if arr_owned: ae else: _interp_copy_values(ae)
             case _: return Ok(false)
         val s_rhs = s_rhs_opt.unwrap()
         val push_arg = push_arg_opt.unwrap()
@@ -879,6 +889,7 @@ impl InterpreterBackendImpl:
                 case Err(e):
                     ctx.env.store_binding(s_binding.scope_index, s_name, Value.Int(cur_s))
                     ctx.env.store_binding(arr_binding.scope_index, arr_name, backend_value_array_v1(elems))
+                    ctx.env.mark_owned_array(arr_name, arr_binding.scope_index)
                     ctx.env.store_binding(idx_binding.scope_index, idx_name, Value.Int(i))
                     return Err(e)
             match _fast_eval_int_rpn(p_ops, p_lits, p_nops, cur_s, i, stk, push_arg.span):
@@ -887,11 +898,13 @@ impl InterpreterBackendImpl:
                 case Err(e):
                     ctx.env.store_binding(s_binding.scope_index, s_name, Value.Int(cur_s))
                     ctx.env.store_binding(arr_binding.scope_index, arr_name, backend_value_array_v1(elems))
+                    ctx.env.mark_owned_array(arr_name, arr_binding.scope_index)
                     ctx.env.store_binding(idx_binding.scope_index, idx_name, Value.Int(i))
                     return Err(e)
             i = i + step3
         ctx.env.store_binding(s_binding.scope_index, s_name, Value.Int(cur_s))
         ctx.env.store_binding(arr_binding.scope_index, arr_name, backend_value_array_v1(elems))
+        ctx.env.mark_owned_array(arr_name, arr_binding.scope_index)
         ctx.env.store_binding(idx_binding.scope_index, idx_name, Value.Int(i))
         Ok(true)
 
@@ -1067,6 +1080,9 @@ impl InterpreterBackendImpl:
             case _: Err(BackendError.type_error("range bounds must be integers", Some(span)))
 
     fn eval_return(value: HirExpr?, ctx: EvalContext) -> Result<Value, BackendError>:
+        if val rv = value:
+            if val ret_ty = ctx.env.current_return_type():
+                self.validate_contextual_integer_slot(rv, ret_ty, ctx)?
         val v = if value.?: self.eval_expr(value.unwrap(), ctx)? else: Value.Nil
         Err(BackendError.control_flow("return", Some(v)))
 
@@ -1094,7 +1110,9 @@ impl InterpreterBackendImpl:
                 self.struct_pattern_binds(fields, value, ctx, span)
             case _: Err(BackendError.not_implemented("match pattern kind not implemented"))
 
-    fn eval_match(scrutinee: HirExpr, arms: [HirMatchArm], ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
+    fn eval_match(scrutinee: HirExpr, arms: [HirMatchArm], ctx: EvalContext, span: Span, discard: bool) -> Result<Value, BackendError>:
+        """`discard`: the match's value is discarded (a statement-level match),
+        so each arm body runs with discard_tail (eval_discarded_expr)."""
         val sv = self.eval_expr(scrutinee, ctx)?
         for arm in arms:
             val arm_t: HirMatchArm = arm
@@ -1108,7 +1126,7 @@ impl InterpreterBackendImpl:
                     val guard_val: Value = self.eval_expr(arm_t.guard, ctx)?
                     hit = guard_val.is_truthy()
                 if hit:
-                    return self.eval_block(arm_t.body, ctx)
+                    return self.eval_block_mode(arm_t.body, ctx, discard)
             else:
                 ctx.env.push_scope()
                 var hit = self.pattern_binds(arm_t.pattern, sv, ctx, span)?
@@ -1116,49 +1134,126 @@ impl InterpreterBackendImpl:
                     val guard_val: Value = self.eval_expr(arm_t.guard, ctx)?
                     hit = guard_val.is_truthy()
                 if hit:
-                    val result = self.eval_block(arm_t.body, ctx)?
+                    val result = self.eval_block_mode(arm_t.body, ctx, discard)?
                     ctx.env.pop_scope()
                     return Ok(result)
                 ctx.env.pop_scope()
         Err(BackendError.runtime_error("no match arm matched", Some(span)))
 
     fn eval_discarded_expr(expr: HirExpr, ctx: EvalContext) -> Result<Value, BackendError>:
-        # A discarded push result cannot create a second holder. Keep ownership
-        # across consecutive pushes only for local arrays and simple arguments
-        # that cannot recursively mutate or rebind the receiver.
+        """Evaluate an expression whose value is discarded (a statement, or the
+        tail of a block evaluated with discard_tail). A plain `name.push(v)`
+        there keeps its binding owning the pushed array (env.spl push_keep,
+        eval_named_array_push); the branches / arms of an `if`, `match` or
+        block expression (the `if val` desugar) there are discard_tail blocks
+        too. Anything else is plain eval_expr; a push whose value is used
+        stays on the copying path underneath."""
+        # A discarded plain call (the common statement): no block or push
+        # checks, only the lent-tail reown below.
         match expr.kind:
-            case HirExprKind.MethodCall(recv, name, args, resolution):
-                if ctx.strict_mem or (name != "push" and name != "append") or args.len() != 1:
-                    return self.eval_expr(expr, ctx)
-                match resolution:
-                    case MethodResolution.Unresolved: ()
-                    case _: return self.eval_expr(expr, ctx)
-                val arg: HirCallArg = args[0]
-                match arg.value.kind:
-                    case HirExprKind.IntLit(_, _) | HirExprKind.StringLit(_, None) |
-                            HirExprKind.NamedVar(_, _) | HirExprKind.Var(_): ()
-                    case _: return self.eval_expr(expr, ctx)
-                val target_name = _fast_hir_var_name(recv, ctx)
-                if target_name == "":
-                    return self.eval_expr(expr, ctx)
-                val binding: ResolvedBinding = ctx.env.resolve_binding_peek(target_name)
-                if binding.scope_index < 0 or binding.value.is_none():
-                    return self.eval_expr(expr, ctx)
-                match binding.value.unwrap():
-                    case Value.Array(items):
-                        val item = self.eval_expr(arg.value, ctx)?
-                        # An argument read can revoke ownership.
-                        val owned = ctx.env.owns_array(target_name, binding.scope_index)
-                        val grown = _interp_push_value(items, item, owned)
-                        ctx.env.store_binding(binding.scope_index, target_name, backend_value_array_v1(grown))
-                        ctx.env.mark_owned_array(target_name, binding.scope_index)
-                        return Ok(Value.Nil)
-                    case _: ()
+            case HirExprKind.Call(_, _, _):
+                interp_lent_tail_clear()
+                val dcall_res = self.eval_expr(expr, ctx)
+                val dcall_tail = interp_lent_tail_take(expr.span)
+                if dcall_tail != "":
+                    ctx.env.reown_pushed_array(dcall_tail)
+                return dcall_res
             case _: ()
-        self.eval_expr(expr, ctx)
+        # `Block` is a struct-shadowed variant name (its pattern test is
+        # always-true on stage4), so its arm is entered only when the
+        # discriminant says Block: the stage4 hash, or the index a native
+        # build reports (interp_hir_expr_block_discriminant).
+        val discard_disc = interp_enum_discriminant_raw(expr.kind)
+        if discard_disc == 1138084884 or discard_disc == interp_hir_expr_block_discriminant():  # hash("Block") | native index
+            match expr.kind:
+                case HirExprKind.Block(dblock):
+                    return self.eval_block_mode(dblock, ctx, true)
+                case _: pass
+        match expr.kind:
+            case HirExprKind.MatchCase(scrutinee, arms):
+                return self.eval_match(scrutinee, arms, ctx, expr.span, true)
+            case HirExprKind.If(cond, then_, else_):
+                val cv = self.eval_expr(cond, ctx)?
+                if cv.is_truthy():
+                    return self.eval_block_mode(then_, ctx, true)
+                if val else_block = else_:
+                    return self.eval_block_mode(else_block, ctx, true)
+                return Ok(Value.Nil)
+            case HirExprKind.IfChain(arms, else_):
+                for arm in arms:
+                    val acv = self.eval_expr(arm.cond, ctx)?
+                    if acv.is_truthy():
+                        return self.eval_block_mode(arm.then_, ctx, true)
+                if val chain_else = else_:
+                    return self.eval_block_mode(chain_else, ctx, true)
+                return Ok(Value.Nil)
+            case _: ()
+        # interp_push_receiver_name, read inline (no HirExpr entry copy per
+        # discarded statement).
+        var push_name = ""
+        match expr.kind:
+            case HirExprKind.MethodCall(precv, pmname, pmargs, pres):
+                if (pmname == "push" or pmname == "append") and pmargs.len() == 1:
+                    match pres:
+                        case MethodResolution.Unresolved:
+                            match precv.kind:
+                                case HirExprKind.NamedVar(_, prn): push_name = prn
+                                case HirExprKind.Var(prs): push_name = resolve_sym_name(prs, ctx)
+                                case _: ()
+                        case _: ()
+            case _: ()
+        if push_name == "":
+            # A discarded call whose callee ended in a push onto a transferred
+            # `mut` parameter (`add(xs, v)` with `fn add(mut xs, v): xs.push(v)`)
+            # leaves xs the only holder of its array: it owns it again
+            # (copyout_finish records the place with this call's span).
+            interp_lent_tail_clear()
+            val call_res = self.eval_expr(expr, ctx)
+            val tail_name = interp_lent_tail_take(expr.span)
+            if tail_name != "":
+                ctx.env.reown_pushed_array(tail_name)
+            return call_res
+        ctx.env.set_push_keep(push_name)
+        val res = self.eval_expr(expr, ctx)
+        ctx.env.set_push_keep("")
+        # The statement discarded the pushed array: no later reader may treat
+        # it as a returned (lent) value.
+        ctx.env.take_lent_array()
+        res
 
-    fn eval_builtin_method(receiver: HirExpr, method_name: text, args: [HirCallArg], ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
+    fn eval_builtin_method(receiver_in: HirExpr, method_name: text, args: [HirCallArg], ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
         """Receiver methods the frontend leaves Unresolved: dispatch on the runtime value kind."""
+        # A call-computed receiver index runs once; write-backs (um_pin, the
+        # mutating builtins) reuse its value.
+        var receiver: HirExpr = receiver_in
+        if interp_copyout_pin_candidate(receiver_in):
+            receiver = self.copyout_prepin_expr(receiver_in, ctx)?
+        # `name.push(v)` on a plain array variable keeps value semantics without
+        # copying per push (eval_named_array_push).
+        # The receiver's plain variable name, read inline (no HirExpr entry
+        # copy) and only for the four methods below.
+        var fast_recv_name = ""
+        if method_name == "push" or method_name == "append" or method_name == "len" or method_name == "is_empty":
+            match receiver.kind:
+                case HirExprKind.NamedVar(_, frn): fast_recv_name = frn
+                case HirExprKind.Var(frs): fast_recv_name = resolve_sym_name(frs, ctx)
+                case _: ()
+        if args.len() == 1 and (method_name == "push" or method_name == "append"):
+            val push_name = fast_recv_name
+            if push_name != "" and push_name != "self":
+                if val pushed = self.eval_named_array_push(push_name, args[0].value, ctx, span)?:
+                    return Ok(pushed)
+        # `name.len()` / `name.is_empty()` read the binding without forgetting
+        # its ownership: the array does not escape, so a later push or index
+        # store still writes in place.
+        if args.len() == 0 and not ctx.strict_mem and (method_name == "len" or method_name == "is_empty"):
+            val len_name = fast_recv_name
+            if len_name != "":
+                match ctx.env.resolve_binding_peek(len_name).value ?? Value.Nil:
+                    case Value.Array(len_elems):
+                        if method_name == "len": return Ok(backend_value_int_v1(len_elems.len()))
+                        return Ok(backend_value_bool_v1(len_elems.len() == 0))
+                    case _: ()
         val raw_recv = self.eval_expr(receiver, ctx)?
         val recv = match raw_recv:
             case Value.Ref(_, _): self.deref_value(raw_recv, ctx)
@@ -1196,17 +1291,24 @@ impl InterpreterBackendImpl:
         var um_pargs: [HirCallArg] = []
         var um_i = 0
         var a: [Value] = []
+        # Call ownership transfer for the arguments (the receiver was read).
+        # Released right after the loop: the builtin arms below may store an
+        # argument, so a peeked argument must not stay owned past this point.
+        val um_xfer = if ctx.env.has_owned_arrays(): self.xfer_plan(true, receiver, args, ctx) else: interp_no_plan()
         for arg in args:
             val arg_t: HirCallArg = arg
-            if self.copyout_computed_index(arg_t.value):
+            if interp_copyout_is_index(arg_t.value) and self.copyout_computed_index(arg_t.value):
                 val captured = self.eval_computed_index_arg(arg_t.value, ctx)?
                 a.push(captured.value)
                 um_pargs = self.copyout_replace_arg(um_pargs, args, um_i, captured.place)
+            elif um_xfer.len() > 0 and um_xfer[um_i + 1] != "":
+                a.push(self.xfer_arg_value(um_xfer, um_i + 1, ctx))
             else:
                 a.push(self.eval_expr(arg_t.value, ctx)?)
                 if interp_copyout_pin_candidate(arg_t.value):
                     um_pargs = self.copyout_pin_arg_at(um_pargs, args, um_i, ctx)
             um_i = um_i + 1
+        val um_kept = self.xfer_release(um_xfer, ctx)
         match recv:
             case Value.String(s):
                 match method_name:
@@ -1481,7 +1583,7 @@ impl InterpreterBackendImpl:
                                 case _:
                                     return Err(BackendError.type_error("Array filter predicate must return bool", Some(span)))
                         return Ok(backend_value_array_v1(kept))
-                    case "get":
+                    case "get" | "at":
                         if a.len() == 1:
                             match a[0]:
                                 case Value.Int(idx):
@@ -1872,8 +1974,10 @@ impl InterpreterBackendImpl:
             case _: recv.type_name()
         val um_args: [HirCallArg] = if um_pargs.len() > 0: um_pargs else: args
         val um_depth = self.copyout_begin(ctx)
-        if val found = self.call_method_by_key("{owner_type}::{method_name}", with_self, ctx):
+        interp_call_publish(um_depth, um_kept, true, receiver, args)
+        if val found = self.call_method_by_key_with_hir_args("{owner_type}::{method_name}", um_args, true, 1, with_self, ctx):
             return self.copyout_finish(found, true, um_pin ?? receiver, um_args, um_depth, ctx, span)
+        interp_xfer_clear()
         # A user enum with no own to_text / to_string prints its variant
         # (owner decision 2026-12-07), the interpolation text.
         if a.len() == 0 and (method_name == "to_text" or method_name == "to_string"):
@@ -1899,6 +2003,12 @@ impl InterpreterBackendImpl:
                                 return Err(BackendError.type_error("text.from_char_code expects one integer code point", Some(span)))
                 if val built = interp_generic_enum_ctor_value(receiver, method_name, args, a, ctx):
                     return Ok(built)
+                if val imported_pair = self.imported_static_method(receiver, method_name, ctx):
+                    val (method, owner) = imported_pair
+                    self.validate_call_args_contextual_integers(method, um_args, 0, ctx)?
+                    val depth = self.copyout_begin(ctx)
+                    val result = self.dispatch_hir_call(method, a, self.module_context(owner, ctx))
+                    return self.copyout_finish(result, false, receiver, um_args, depth, ctx, span)
             case _: ()
         var near = ""
         var near_n = 0
@@ -1911,6 +2021,44 @@ impl InterpreterBackendImpl:
                         near = near + " " + nm.name + ":" + nf.name
                         near_n = near_n + 1
         Err(BackendError.runtime_error("unresolved method call: {method_name} (receiver kind {recv.type_name()}) at {span.file}:{span.line}:{span.col}; candidates:{near}", Some(span)))
+
+    fn imported_static_method(receiver: HirExpr, method_name: text, ctx: EvalContext) -> (HirFunction, HirModule)?:
+        # Unresolved calls on imported types may evaluate the type name as a
+        # constructor function. Use the receiver's actual declaration so a
+        # local function value cannot select a static method by spelling alone.
+        val symbol_id = match receiver.kind:
+            case HirExprKind.NamedVar(id, _): id.id
+            case HirExprKind.Var(id): id.id
+            case _: -1
+        val symbol_opt = ctx.module.symbols.get_symbol_raw(symbol_id)
+        if not symbol_opt.?:
+            return None
+        val symbol = symbol_opt.unwrap()
+        if symbol.kind != SymbolKind.Class and symbol.kind != SymbolKind.Struct:
+            return None
+        val type_owner = hir_symbol_owner_module(symbol.defining_module ?? "")
+        if type_owner == "" or type_owner == hir_symbol_owner_module(ctx.module.name):
+            return None
+        val key = "{symbol.name}::{method_name}"
+        val method_opt = ctx.provider_method_by_key.get(key)
+        val owner_opt = ctx.provider_method_owner.get(key)
+        if not method_opt.? or not owner_opt.?:
+            return None
+        val method = method_opt.unwrap()
+        val owner = owner_opt.unwrap()
+        var selected: (HirFunction, HirModule)? = None
+        if method.is_static and interp_static_provider_binds_type(owner, symbol.name, type_owner):
+            selected = Some((method, owner))
+        if val collisions = ctx.provider_method_collisions.get(key):
+            for candidate_owner in collisions:
+                if not interp_static_provider_binds_type(candidate_owner, symbol.name, type_owner):
+                    continue
+                val index = self.ensure_module_index(candidate_owner, ctx)
+                if val candidate = index.method_by_key.get(key):
+                    if candidate.is_static:
+                        if selected.is_some(): return None
+                        selected = Some((candidate, candidate_owner))
+        selected
 
     fn eval_desugared_plus_merge(receiver: HirExpr, recv: Value, addend: HirExpr, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
         """`x.__plus_merge__(y)` is collection_desugar's Pattern B spelling of
@@ -2007,6 +2155,47 @@ impl InterpreterBackendImpl:
                 None
             case _: None
 
+    fn copyout_prepin_place(e: HirExpr, ctx: EvalContext) -> Result<HirExpr, BackendError>:
+        """`e` with each call-computed index on its Field/Index chain (not a
+        literal, a variable or a range) evaluated ONCE and replaced by its
+        literal value. Only called when interp_copyout_prepin_needed(e) holds:
+        the chain is rooted at a variable, so the base reads it reorders run
+        no user code."""
+        match e.kind:
+            case HirExprKind.Index(ib, ix):
+                val pp_base: HirExpr = ib
+                val pp_ix: HirExpr = ix
+                val nb: HirExpr = self.copyout_prepin_place(pp_base, ctx)?
+                var nix: HirExpr = pp_ix
+                if not interp_copyout_index_is_plain(pp_ix):
+                    val raw_key: Value = self.eval_expr(pp_ix, ctx)?
+                    val key: Value = match raw_key:
+                        case Value.Ref(_, _): self.deref_value(raw_key, ctx)
+                        case _: raw_key
+                    match key:
+                        case Value.Int(iv): nix.kind = HirExprKind.IntLit(iv, None)
+                        case Value.String(sv): nix.kind = HirExprKind.StringLit(sv, None)
+                        # Never a valid array/dict key (eval_index_expr rejects it too).
+                        case _: return Err(BackendError.type_error("index must be text or int", Some(pp_ix.span)))
+                var out: HirExpr = e
+                out.kind = HirExprKind.Index(nb, nix)
+                Ok(out)
+            case HirExprKind.Field(fb, fname, fres):
+                val pf_base: HirExpr = fb
+                val nfb: HirExpr = self.copyout_prepin_place(pf_base, ctx)?
+                var fout: HirExpr = e
+                fout.kind = HirExprKind.Field(nfb, fname, fres)
+                Ok(fout)
+            case _: Ok(e)
+
+    fn copyout_prepin_expr(e: HirExpr, ctx: EvalContext) -> Result<HirExpr, BackendError>:
+        """A receiver place to evaluate in place of `e`: its call-computed
+        indices evaluated once and pinned, so the me-receiver copy-back writes
+        to the element the call selected without re-running it."""
+        if not interp_copyout_prepin_needed(e):
+            return Ok(e)
+        self.copyout_prepin_place(e, ctx)
+
     fn copyout_pin_arg_at(pargs: [HirCallArg], call_args: [HirCallArg], i: i64, ctx: EvalContext) -> [HirCallArg]:
         """Arg-eval loop, right after `call_args[i]` was evaluated: pin the
         module-level indices on its place (copyout_pin_index), so a LATER
@@ -2067,8 +2256,51 @@ impl InterpreterBackendImpl:
                     return 0
         0
 
+    fn eval_named_array_push(name: text, item_expr: HirExpr, ctx: EvalContext, span: Span) -> Result<Value?, BackendError>:
+        """`name.push(v)` on a plain variable holding an array, with value
+        semantics. The argument is evaluated first (reading a variable has no
+        side effects, and an argument that rebinds `name` is not undone). An
+        owned binding (a private copy, or a `mut` parameter whose caller handed
+        over its owned array: call ownership transfer) grows in place; any
+        other array is copied first (_interp_push_value), so an alias keeps its
+        array (bug stage2_interp_push_aliases_shared_array_2026-12-13). The
+        binding then owns its array only when the push discards its result
+        (Environment.push_keep); otherwise the returned array is shared with
+        the caller and the binding must copy before its next write. None
+        (argument not evaluated): the binding does not hold an array."""
+        val keep = ctx.env.take_push_keep(name)
+        # Strict-mem: an uninitialized binding takes the plain path, whose
+        # read traps (resolve_binding_peek does not check).
+        if ctx.strict_mem and ctx.env.is_uninit(name):
+            return Ok(None)
+        match ctx.env.resolve_binding_peek(name).value ?? Value.Nil:
+            case Value.Array(_): ()
+            case _: return Ok(None)
+        val item = self.eval_expr(item_expr, ctx)?
+        val now: ResolvedBinding = ctx.env.resolve_binding_peek(name)
+        # An argument read can revoke ownership, so it is checked after it.
+        val owned = ctx.env.writes_in_place(name, now.scope_index)
+        match now.value ?? Value.Nil:
+            case Value.Array(elems):
+                val grown = backend_value_array_v1(_interp_push_value(elems, item, owned))
+                ctx.env.store_binding(now.scope_index, name, grown)
+                if keep:
+                    ctx.env.mark_owned_array(name, now.scope_index)
+                ctx.env.set_lent_array(name)
+                Ok(Some(grown))
+            case _:
+                Err(BackendError.type_error("{name}.push: the argument rebound {name} to a non-array", Some(span)))
+
     fn write_back(target: HirExpr, value: Value, ctx: EvalContext, span: Span) -> Result<(), BackendError>:
         """Store a mutated value back into the variable or place a mutating method was called on."""
+        # Marked as a receiver write-back: in a plain `fn` frame it rebinds the
+        # local `self` copy (store_place) instead of being refused.
+        interp_receiver_write_back_enter()
+        val wb_res = self.write_back_place(target, value, ctx, span)
+        interp_receiver_write_back_exit()
+        wb_res
+
+    fn write_back_place(target: HirExpr, value: Value, ctx: EvalContext, span: Span) -> Result<(), BackendError>:
         val tgt_disc = interp_enum_discriminant_raw(target.kind)
         if tgt_disc == 21232742 or tgt_disc == 14:  # hash("Field") | native index
             return self.store_place(target, value, ctx, span)

@@ -113,6 +113,13 @@ class HirLowering:
     immutable_view_inner_types: Dict<i64, text> = {}
     mutable_method_symbols: Dict<i64, bool> = {}
     mutable_method_keys: Dict<text, bool> = {}
+    # Free (module-level, non-static) `me` functions, local and imported: their
+    # parameter 0 is a write-back receiver (Ruling A). While a plain `fn`
+    # method body is lowered, immutable_receiver_symbol_id is its receiver
+    # parameter; -1 elsewhere. Together they warn on `take(self.field)` from an
+    # immutable receiver (W_RECEIVER_COPY_WRITE warning).
+    free_me_function_symbols: Dict<i64, bool> = {}
+    immutable_receiver_symbol_id: i64 = -1
     field_handle_capabilities: Dict<text, (text, text)> = {}
     callable_return_handles: Dict<i64, (text, text)> = {}
     callable_return_handles_by_name: Dict<text, (text, text)> = {}
@@ -376,6 +383,18 @@ class HirLowering:
     glob_expand_memo_hash_buckets: [i64]
     glob_expand_memo_hash_next: [i64]
     glob_expand_memo_hash_mask: i64
+    # HIRSIBMEMO (2026-12-16): the two `_hir_sibling_*_targets_placeholder_v1`
+    # predicates are pure functions of the frozen surface registry, yet the
+    # package-sibling pass re-evaluated them for every sibling of every
+    # importer (~52 s of each compiler.driver.* module). Their verdicts are
+    # memoized per registry generation; every binding is still registered by
+    # the importer itself, so only the predicate answer is shared.
+    sibling_placeholder_memo_generation_v1: i64
+    sibling_placeholder_memo_keys_v1: [text]
+    sibling_placeholder_memo_values_v1: [bool]
+    sibling_placeholder_memo_hash_buckets_v1: [i64]
+    sibling_placeholder_memo_hash_next_v1: [i64]
+    sibling_placeholder_memo_hash_mask_v1: i64
     # PKGDEP (2026-08-21): package-sibling FIELD-dependency resolution memo.
     # `materialize_imported_field_package_dependency` scans every surface in
     # the frozen registry (662 in a full bootstrap) for each unresolved field
@@ -656,7 +675,9 @@ class HirLowering:
     # the PHYSICAL index. The answer depends only on the frozen registry, so
     # the memo is registry-pure: it survives `begin_module` and is dropped
     # only when `module_surfaces.generation` changes (find_reexport_source).
-    # A depth-truncated or invalid walk is never recorded. Replaces the five
+    # A depth-truncated or invalid walk is recorded too since NEGCACHE
+    # (2026-12-16), with its outcome in reexport_root_memo_walk_flag_values
+    # below; a hit replays that outcome. Replaces the five
     # parallel arrays d757f7d70d0 deleted: those were scanned linearly per
     # query and capped at 512 rows; a Dict probe is O(1) and uncapped.
     reexport_root_memo_index: {text: i64}
@@ -670,6 +691,16 @@ class HirLowering:
     reexport_root_memo_keys: [text]
     reexport_root_memo_index_values: [i64]
     reexport_root_memo_item_values: [text]
+    # NEGCACHE (2026-12-16): walk outcome parallel to keys, bit0 = complete,
+    # bit1 = valid (hir_reexport_walk_flags_v1). A depth-truncated or
+    # ORIGINBAIL miss is now recorded too -- the walk reads only the frozen
+    # registry, so re-walking it per importer was deterministic waste
+    # (~120 s per importing module on driver_pipeline_lowering, bug
+    # stage2_hir_unresolved_reexport_chase_130s_per_module_2026-12-16). A
+    # hit replays the recorded flags into reexport_walk_complete/_valid so
+    # the import-resolution consumer keeps its "only a complete miss is
+    # diagnostic" rule. No new keys: bounded by the existing memo rows.
+    reexport_root_memo_walk_flag_values: [i64]
     reexport_root_memo_hash_buckets: [i64]
     reexport_root_memo_hash_next: [i64]
     reexport_root_memo_hash_mask: i64
@@ -758,6 +789,8 @@ class HirLowering:
     reexport_root_memo_promoted_keys_len_v1: i64 = -1
     reexport_root_memo_promoted_index_len_v1: i64 = -1
     reexport_root_memo_promoted_item_len_v1: i64 = -1
+    sibling_placeholder_memo_promoted_gen_v1: i64 = -1
+    sibling_placeholder_memo_promoted_keys_len_v1: i64 = -1
     imported_const_inferred_ids: [i64] = []
     imported_const_inferred_types: [HirType] = []
     # Explicit `use mod.{name}` / `use mod.name` items that resolved `mod`
@@ -768,6 +801,10 @@ class HirLowering:
     undeclared_import_origins: [text] = []
     # Available only while registering and lowering a trait's methods.
     current_trait_assoc_names: [text] = []
+    # Written destination for an ordinary function's explicit returns.
+    contextual_integer_return_type: HirType? = None
+    # A directly annotated lambda consumes this before lowering its body.
+    staged_lambda_integer_return_type: HirType? = None
 
 struct HirDeclaredPatternEnumSlots:
     # Declaration-only metadata: no field symbols/default expressions.
@@ -799,6 +836,8 @@ enum LoweringErrorKind:
     Recovered
 
 fn lowering_error_kind_for_message(message: text) -> LoweringErrorKind:
+    if message.starts_with("E1003: literal "):
+        return LoweringErrorKind.TypeMismatch
     if message.starts_with("unresolved name:") or message.starts_with("unresolved type:"):
         return LoweringErrorKind.UnresolvedName
     LoweringErrorKind.Other
@@ -928,6 +967,12 @@ fn hirlowering_new_with_diagnostics(errors: [LoweringError], diagnostic_messages
         glob_expand_memo_hash_buckets: [],
         glob_expand_memo_hash_next: [],
         glob_expand_memo_hash_mask: 0,
+        sibling_placeholder_memo_generation_v1: -1,
+        sibling_placeholder_memo_keys_v1: [],
+        sibling_placeholder_memo_values_v1: [],
+        sibling_placeholder_memo_hash_buckets_v1: [],
+        sibling_placeholder_memo_hash_next_v1: [],
+        sibling_placeholder_memo_hash_mask_v1: 0,
         field_package_dep_memo: empty_field_package_dep_memo,
         surface_package_name_memo: empty_surface_package_name_memo,
         surface_package_name_memo_keys: [],
@@ -1026,6 +1071,7 @@ fn hirlowering_new_with_diagnostics(errors: [LoweringError], diagnostic_messages
         reexport_root_memo_keys: [],
         reexport_root_memo_index_values: [],
         reexport_root_memo_item_values: [],
+        reexport_root_memo_walk_flag_values: [],
         reexport_root_memo_hash_buckets: [],
         reexport_root_memo_hash_next: [],
         reexport_root_memo_hash_mask: 0,
@@ -1116,6 +1162,94 @@ impl HirLowering:
     me ambient_bootstrap_enabled() -> bool:
         self.allow_ambient_bootstrap_policy and
             (hir_type_env_get("SIMPLE_BOOTSTRAP") ?? "") == "1"
+
+    fn admits_contextual_integer_slot(declared: HirType) -> bool:
+        match declared.kind:
+            case HirTypeKind.Int(bits, _): bits > 0 and bits < 64
+            case HirTypeKind.Optional(inner): self.admits_contextual_integer_slot(inner)
+            case HirTypeKind.Array(inner, _) | HirTypeKind.Slice(inner): self.admits_contextual_integer_slot(inner)
+            case _: false
+
+    me validate_contextual_integer_tail(block: HirBlock, declared: HirType):
+        if block.has:
+            self.validate_contextual_integer_slot(block.value, declared)
+
+    me validate_contextual_integer_return(value: HirExpr):
+        if val declared = self.contextual_integer_return_type:
+            self.validate_contextual_integer_slot(value, declared)
+
+    me lower_hir_contextual_integer_initializer(value: Expr, declared: HirType) -> HirExpr:
+        match value.kind:
+            case ExprKind.Lambda(lambda_params, _):
+                val literal_params: [LambdaParam] = lambda_params
+                match declared.kind:
+                    case HirTypeKind.Function(params, result_type, _):
+                        if literal_params.len() == params.len() and self.admits_contextual_integer_slot(result_type):
+                            val saved = self.staged_lambda_integer_return_type
+                            self.staged_lambda_integer_return_type = Some(result_type)
+                            val lowered = self.lower_hir_expr(value)
+                            self.staged_lambda_integer_return_type = saved
+                            return lowered
+                    case _: ()
+            case _: ()
+        val lowered = self.lower_hir_expr(value)
+        self.validate_contextual_integer_slot(lowered, declared)
+        lowered
+
+    # The destination has already been resolved from a written declaration.
+    # Do not infer a width from the literal or evaluate the expression.
+    me validate_contextual_integer_slot(value: HirExpr, declared: HirType):
+        if not self.admits_contextual_integer_slot(declared):
+            return
+        match value.kind:
+            case HirExprKind.If(_, then_, else_):
+                self.validate_contextual_integer_tail(then_, declared)
+                if val tail = else_:
+                    self.validate_contextual_integer_tail(tail, declared)
+                return
+            case HirExprKind.IfChain(arms, else_):
+                for arm in arms:
+                    self.validate_contextual_integer_tail(arm.then_, declared)
+                if val tail = else_:
+                    self.validate_contextual_integer_tail(tail, declared)
+                return
+            case HirExprKind.MatchCase(_, arms):
+                for arm in arms:
+                    self.validate_contextual_integer_tail(arm.body, declared)
+                return
+            case HirExprKind.Block(block):
+                self.validate_contextual_integer_tail(block, declared)
+                return
+            case _: ()
+        match declared.kind:
+            case HirTypeKind.Optional(inner):
+                match value.kind:
+                    case HirExprKind.Call(callee, args, _):
+                        if args.len() == 1:
+                            val is_some = match callee.kind:
+                                case HirExprKind.NamedVar(_, cname): cname == "Some"
+                                case HirExprKind.Var(csym):
+                                    if val cinfo = self.symbols.get_symbol_raw(csym.id): cinfo.name == "Some" else: false
+                                case _: false
+                            if is_some:
+                                self.validate_contextual_integer_slot(args[0].value, inner)
+                                return
+                    case _: ()
+                self.validate_contextual_integer_slot(value, inner)
+            case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
+                match value.kind:
+                    case HirExprKind.ArrayLit(elements, _):
+                        for item in elements:
+                            self.validate_contextual_integer_slot(item, element)
+                    case HirExprKind.ArrayRepeat(item, _, _):
+                        self.validate_contextual_integer_slot(item, element)
+                    case _: ()
+            case HirTypeKind.Int(bits, signed):
+                if val literal = hir_contextual_integer_literal_value(value.kind):
+                    if not hir_contextual_integer_fits(literal, bits, signed):
+                        val prefix = if signed: "i" else: "u"
+                        self.error("E1003: literal {literal} is out of range for {prefix}{bits}", value.span)
+            case _: ()
 
     me error(message: text, span: Span):
         if span.line > 0:
@@ -1245,6 +1379,10 @@ impl HirLowering:
             self.reexport_root_memo_index.len() != self.reexport_root_memo_promoted_index_len_v1 or
             self.reexport_root_memo_item.len() != self.reexport_root_memo_promoted_item_len_v1
         )
+        val sibling_placeholder_memo_dirty = (
+            self.sibling_placeholder_memo_generation_v1 != self.sibling_placeholder_memo_promoted_gen_v1 or
+            self.sibling_placeholder_memo_keys_v1.len() != self.sibling_placeholder_memo_promoted_keys_len_v1
+        )
         var roots: [HirPhaseMemoRoot] = [
             HirPhaseMemoRoot.TraitMap(self.lowered_traits)
         ]
@@ -1297,8 +1435,14 @@ impl HirLowering:
             roots.push(HirPhaseMemoRoot.Texts(self.reexport_root_memo_keys))
             roots.push(HirPhaseMemoRoot.Ints(self.reexport_root_memo_index_values))
             roots.push(HirPhaseMemoRoot.Texts(self.reexport_root_memo_item_values))
+            roots.push(HirPhaseMemoRoot.Ints(self.reexport_root_memo_walk_flag_values))
             roots.push(HirPhaseMemoRoot.Ints(self.reexport_root_memo_hash_buckets))
             roots.push(HirPhaseMemoRoot.Ints(self.reexport_root_memo_hash_next))
+        if sibling_placeholder_memo_dirty:
+            roots.push(HirPhaseMemoRoot.Texts(self.sibling_placeholder_memo_keys_v1))
+            roots.push(HirPhaseMemoRoot.Bools(self.sibling_placeholder_memo_values_v1))
+            roots.push(HirPhaseMemoRoot.Ints(self.sibling_placeholder_memo_hash_buckets_v1))
+            roots.push(HirPhaseMemoRoot.Ints(self.sibling_placeholder_memo_hash_next_v1))
         val memos_ok = hir_phase_memo_promote_roots(roots)
         if memos_ok:
             if field_pkg_dirty:
@@ -1336,6 +1480,9 @@ impl HirLowering:
                 self.reexport_root_memo_promoted_keys_len_v1 = self.reexport_root_memo_keys.len()
                 self.reexport_root_memo_promoted_index_len_v1 = self.reexport_root_memo_index.len()
                 self.reexport_root_memo_promoted_item_len_v1 = self.reexport_root_memo_item.len()
+            if sibling_placeholder_memo_dirty:
+                self.sibling_placeholder_memo_promoted_gen_v1 = self.sibling_placeholder_memo_generation_v1
+                self.sibling_placeholder_memo_promoted_keys_len_v1 = self.sibling_placeholder_memo_keys_v1.len()
         # Keep the scalar text guard: the empty literal may be unregistered.
         # Evaluate this even when the collection batch fails, as before.
         val glob_importer_owner_ok = self.glob_reachable_importer_owner == "" or
@@ -1794,7 +1941,17 @@ impl HirLowering:
                         self.warning("[W-ANY-COMPILE-001] `Any` is not allowed in safe code; use a generic `<T>`, a concrete type, or an explicit `unsafe(capabilities: [type_erasure])` boundary", span)
                 HirTypeKind.Any
             case "text" | "str" | "String": HirTypeKind.Str
-            case "list": HirTypeKind.Array(HirType(kind: HirTypeKind.Any, span: span), None)
+            case "list":
+                # Preserve single generic element argument parity with Rust seed
+                # `type_resolver.rs` (`"List" | "list" if args.len() == 1 => Array(args[0])`);
+                # bare argless `list` keeps dynamic `Array(Any)`.
+                if hir_args.len() == 1:
+                    HirTypeKind.Array(hir_args[0], None)
+                elif hir_args.len() == 0:
+                    HirTypeKind.Array(HirType(kind: HirTypeKind.Any, span: span), None)
+                else:
+                    self.error("list type expects at most 1 type argument", span)
+                    HirTypeKind.Error
             # `fn(T,...) -> R` param annotations reach here as Named("fn")
             # (the flat bridge carries the callable shape as tag TYPE_FN with
             # no first-class fn-type in the bootstrap registry). Callables are

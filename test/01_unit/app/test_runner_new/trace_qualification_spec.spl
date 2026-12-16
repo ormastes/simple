@@ -1,0 +1,76 @@
+# @req REQ-TRC-012 REQ-TRC-013
+use std.spec.{describe, it, expect}
+use app.test_runner_new.trace_qualification_main.{qualification_intent, qualify_trace_parent}
+use app.test_runner_new.trace_parent_session.{run_trace_parent_session, trace_parent_cleanup_error}
+use std.nogc_sync_mut.test_runner.test_runner_types.{TestRunResult}
+use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_write, file_exists}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+
+fn selection_args(content: text) -> [text]:
+    ["--qualify-trace-parent", "/opt/worker", "/opt/simple", "subject", "expectation",
+     "lane", "one", "sha256:" + sha256_text(content), "--", "--mode=interpreter",
+     "--no-cache", "--sequential", "--no-session-daemon", "--no-session-share", "demo_spec.spl"]
+
+describe "Standalone trace qualification":
+    it "retains the selected bytes and actual worker options before parent preflight":
+        val root = secure_temp_dir(get_temp_dir(), "qualification-").unwrap()
+        val content = "use std.spec.*\ndescribe \"sample\":\n    it \"adds\":\n        expect(1 + 1).to_equal(2)\n"
+        expect(file_write(root + "/demo_spec.spl", content)).to_equal(true)
+        val args = selection_args(content)
+        val intent = qualification_intent(args, root, [("LANG", "C")]).unwrap()
+        expect(file_write(root + "/demo_spec.spl", "different")).to_equal(true)
+        val stale = qualification_intent(args, root, [("LANG", "C")])
+        val refusal = run_trace_parent_session(intent, args[2])
+        val mutated = file_exists(root + "/doc/08_tracking/test/test_db.sdn")
+        dir_remove_all(root)
+        expect(intent.source.content).to_equal(content)
+        expect(intent.source.source_sha256).to_equal(args[7])
+        expect(intent.args).to_equal(args[9:args.len()])
+        expect(intent.environment).to_equal([("LANG", "C")])
+        expect(stale.unwrap_err()).to_contain("selected digest")
+        expect(refusal.unwrap_err()).to_contain("explicit trace mode")
+        expect(mutated).to_equal(false)
+
+    it "rejects ambiguous selections and unsupported transport before reading":
+        val args = selection_args("abc")
+        for extra in ["--no-db", "--list", "--fork", "other_spec.spl"]:
+            val result = qualification_intent(args + [extra], "/missing", [])
+            expect(result.unwrap_err()).to_contain("one persisted")
+
+    it "rejects an out-of-tree path and inherited private worker controls":
+        var args = selection_args("abc")
+        args[14] = "../demo_spec.spl"
+        expect(qualification_intent(args, "/missing", []).unwrap_err()).to_contain("one persisted")
+        val private_args = selection_args("abc") + ["--test-sdn-worker"]
+        expect(qualification_intent(private_args, "/missing", []).unwrap_err()).to_contain("private SDN worker requires")
+
+    it "rejects a missing entry marker through the executable handler":
+        expect(qualify_trace_parent([]).unwrap_err()).to_contain("expected --qualify-trace-parent")
+
+    it "reports a saved transaction and retains earlier failures when cleanup also fails":
+        val result = TestRunResult(files: [], total_passed: 0, total_failed: 1, total_skipped: 0,
+            total_pending: 0, total_timed_out: 0, total_duration_ms: 0, total_setup_ms: 0, total_cached: 0)
+        val saved = trace_parent_cleanup_error(Ok(result), "cleanup failed")
+        expect(saved).to_equal("verified TestDB run saved but cleanup failed")
+        val failure = trace_parent_cleanup_error(Err("source changed"), "cleanup failed")
+        expect(failure).to_equal("source changed / cleanup failed")
+
+    it "rejects the private worker switch even with its result path":
+        val args = selection_args("abc") + ["--test-sdn-worker", "--test-sdn-result=/work/output.sdn"]
+        expect(qualification_intent(args, "/missing", []).unwrap_err()).to_contain("unauthorized private SDN worker")
+
+    it "requires absolute executables and explicit nonempty planning identities":
+        var args = selection_args("abc")
+        args[2] = "simple"
+        expect(qualification_intent(args, "/missing", []).unwrap_err()).to_contain("absolute worker")
+        args[2] = "/opt/simple"
+        args[6] = ""
+        expect(qualification_intent(args, "/missing", []).unwrap_err()).to_contain("planning identity")
+
+    it "names the exact persisted run after a report write error":
+        val result = TestRunResult(files: [], total_passed: 1, total_failed: 0, total_skipped: 0,
+            total_pending: 0, total_timed_out: 0, total_duration_ms: 0, total_setup_ms: 0, total_cached: 0)
+        val issue = trace_parent_cleanup_error(Ok(result), "report publication failed", "run_trace_abc")
+        expect(issue).to_equal("verified TestDB run run_trace_abc saved but report publication failed")

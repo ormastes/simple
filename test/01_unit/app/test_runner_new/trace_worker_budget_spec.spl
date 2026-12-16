@@ -1,0 +1,39 @@
+# @req REQ-TRC-012 REQ-TRC-013 REQ-TRC-018
+# @cover src/app/test_runner_new/trace_execution_config.spl
+# @cover src/app/test_runner_new/spec_timeout.spl
+use std.spec.{describe, it, expect}
+use app.test_runner.nogc_sync_mut.test_runner_args.{parse_test_args}
+use app.test_runner_new.trace_execution_config.{TraceSpecSource, capture_trace_execution_configuration, trace_worker_wall_budget_ns}
+use std.common.crypto.sha256.{sha256_u8_hex}
+
+val SPEC_PATH = "test/qualification_budget_spec.spl"
+
+fn captured_budget(content: text, arguments: [text]) -> Result<i64, text>:
+    val options = parse_test_args(["--mode=interpreter", "--no-cache"] + arguments)
+    val source = TraceSpecSource(path: SPEC_PATH, content: content,
+        source_sha256: "sha256:" + sha256_u8_hex(content.to_bytes()))
+    val capture = capture_trace_execution_configuration(options, [SPEC_PATH], "lane", "shard", 0, 1, [source])?
+    val typed = trace_worker_wall_budget_ns(capture.configuration)?
+    Ok(typed.value)
+
+describe "V4 trace worker wall budget":
+    it "projects the default and both positive boundary values to exact nanoseconds":
+        expect(captured_budget("ordinary", []).unwrap()).to_equal(900000000000)
+        expect(captured_budget("ordinary", ["--timeout=1"]).unwrap()).to_equal(1000000000)
+        expect(captured_budget("ordinary", ["--timeout=3600"]).unwrap()).to_equal(3600000000000)
+
+    it "refuses unresolved, zero and over-limit budgets":
+        val options = parse_test_args(["--mode=interpreter", "--no-cache"])
+        val unresolved = capture_trace_execution_configuration(options, [SPEC_PATH], "lane", "shard", 0, 1).unwrap()
+        expect(trace_worker_wall_budget_ns(unresolved.configuration).unwrap_err()).to_contain("fixed positive timeout")
+        expect(captured_budget("ordinary", ["--timeout=0"]).unwrap_err()).to_contain("fixed positive timeout")
+        expect(captured_budget("ordinary", ["--timeout=3601"]).unwrap_err()).to_contain("exceeds the V4 worker wall budget")
+        expect(captured_budget("ordinary", ["--timeout=9223372036854775807"]).is_err()).to_equal(true)
+
+    it "applies a positive source floor even when the option is zero":
+        expect(captured_budget("slow_" + "it x", ["--timeout=0"]).unwrap()).to_equal(600000000000)
+        expect(captured_budget("# @timeout_secs 701", ["--timeout=0"]).unwrap()).to_equal(701000000000)
+
+    it "rejects oversized directives before their digits can wrap to a small timeout":
+        expect(captured_budget("# @timeout_secs 3601", []).unwrap_err()).to_contain("exceeds the V4 worker wall budget")
+        expect(captured_budget("# @timeout_secs 18446744073709551617", []).is_err()).to_equal(true)

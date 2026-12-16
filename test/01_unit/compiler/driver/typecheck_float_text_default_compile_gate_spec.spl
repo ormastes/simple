@@ -1,0 +1,101 @@
+"""
+# Prevention spec for E-TYPE-FLOAT-TEXT under default Advisory compile gate
+
+Verifies `parser_cli_float_lit_f64_into_text_param_2026-11-06`:
+`collect_module_fn_value_receipt_v1`, `run_fn_value_typecheck_gate_pass`,
+`collect_streaming_module_typecheck_receipt_v1`, and `CompilerDriver.lower_and_check_impl`
+fail closed with `E-TYPE-FLOAT-TEXT` under default Advisory settings when an `f64`,
+`f32`, or float literal reaches a `text` or `text?` parameter (including across modules),
+or when `text` reaches a float parameter, while leaving valid text calls clean and
+ordinary `i64 -> text` at pass severity.
+"""
+# @req REQ-SSPEC-COMPILER
+# @tag: unit, compiler, driver, type_infer
+
+use std.spec.{describe, it, expect, step}
+use compiler.common.config.{Logger}
+use compiler.common.driver_compile_options.{driver_core_compile_options_default}
+use compiler.common.driver_core_modes.{CompileMode}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_types.{HirModule}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.driver.driver_types.{CompileContext, SourceFile}
+use compiler.driver.driver.{CompilerDriver, compiler_driver_create}
+use compiler.driver.driver_hir_pipeline_impl.*
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_fn_value_receipt_v1}
+use compiler.driver.driver_hir_pipeline_passes.{run_fn_value_typecheck_gate_pass, collect_streaming_module_typecheck_receipt_v1}
+
+fn _lower_ft_src(src: text, path: text, mod_name: text) -> HirModule:
+    val parsed = parse_full_frontend(src, path, mod_name, Logger(level: 0))
+    var lowering = HirLowering.with_filename(path)
+    lowering.lower_module(parsed)
+
+fn _drive_ft_src(src: text, name: text) -> (CompileContext, bool):
+    var opts = driver_core_compile_options_default()
+    opts.mode = CompileMode.Aot
+    var drv = compiler_driver_create(opts)
+    val ast = parse_full_frontend(src, name + ".spl", name, Logger(level: 0))
+    drv.ctx.sources = [SourceFile(path: name + ".spl", content: src, module_name: name)]
+    var mods: Dict<text, ParserModule> = {}
+    mods[name] = ast
+    drv.ctx.modules = mods
+    drv.lower_and_check_impl()
+
+val FT_BAD_LIT = "fn take_text(s: text) -> i64:\n    s.len()\n\nfn main() -> i64:\n    take_text(1.5)\n"
+val FT_BAD_F32 = "fn take_text(s: text) -> i64:\n    s.len()\n\nfn main() -> i64:\n    val x: f32 = 1.5f32\n    take_text(x)\n"
+val FT_BAD_OPT = "fn take_opt_text(s: text?) -> i64:\n    0\n\nfn main() -> i64:\n    take_opt_text(1.5)\n"
+val FT_BAD_REV = "fn take_f64(x: f64) -> i64:\n    0\n\nfn main() -> i64:\n    take_f64(\"hi\")\n"
+val FT_GOOD = "fn take_text(s: text) -> i64:\n    s.len()\n\nfn main() -> i64:\n    take_text(\"1.5\")\n"
+val FT_INT = "fn take_text(s: text) -> i64:\n    s.len()\n\nfn main() -> i64:\n    take_text(1)\n"
+
+describe "default Advisory compile E-TYPE-FLOAT-TEXT gate":
+    it "collect_module_fn_value_receipt_v1 and streaming gate reject float-into-text and text-into-float":
+        step("Verify receipt and streaming gate fail closed on f64/f32 into text and text into f64")
+        for bad in [FT_BAD_LIT, FT_BAD_F32, FT_BAD_OPT, FT_BAD_REV]:
+            val hir = _lower_ft_src(bad, "src/ft_bad.spl", "ft_bad")
+            val r = collect_module_fn_value_receipt_v1("ft_bad", hir)
+            expect(r.errors.len()).to_be_greater_than(0)
+            expect(r.errors[0]).to_contain("E-TYPE-FLOAT-TEXT")
+
+            var opts = driver_core_compile_options_default()
+            opts.mode = CompileMode.Aot
+            val ctx = CompileContext.create(opts)
+            val sr = collect_streaming_module_typecheck_receipt_v1(ctx, "ft_bad", hir, {})
+            expect(sr.errors.len()).to_be_greater_than(0)
+            expect(sr.errors[0]).to_contain("E-TYPE-FLOAT-TEXT")
+
+    it "CompilerDriver lower_and_check_impl rejects f64->text same-module and cross-module under Advisory":
+        step("Drive single-module and cross-module f64->text through CompilerDriver")
+        val (ctx_bad, ok_bad) = _drive_ft_src(FT_BAD_LIT, "drv_ft_bad")
+        expect(ok_bad).to_equal(false)
+        expect(ctx_bad.error_count_value).to_be_greater_than(0)
+        expect(ctx_bad.errors[0]).to_contain("E-TYPE-FLOAT-TEXT")
+
+        val mod_a = "pub fn take_text(s: text) -> i64:\n    s.len()\n"
+        val mod_b = "use mod_a.{{take_text}}\n\nfn main() -> i64:\n    take_text(1.5)\n"
+        var opts_x = driver_core_compile_options_default()
+        opts_x.mode = CompileMode.Aot
+        var drv_x = compiler_driver_create(opts_x)
+        drv_x.ctx.sources = [
+            SourceFile(path: "mod_a.spl", content: mod_a, module_name: "mod_a"),
+            SourceFile(path: "mod_b.spl", content: mod_b, module_name: "mod_b")
+        ]
+        var mods_x: Dict<text, ParserModule> = {}
+        mods_x["mod_a"] = parse_full_frontend(mod_a, "mod_a.spl", "mod_a", Logger(level: 0))
+        mods_x["mod_b"] = parse_full_frontend(mod_b, "mod_b.spl", "mod_b", Logger(level: 0))
+        drv_x.ctx.modules = mods_x
+        val (ctx_x, ok_x) = drv_x.lower_and_check_impl()
+        expect(ok_x).to_equal(false)
+        expect(ctx_x.errors.join("\n")).to_contain("E-TYPE-FLOAT-TEXT")
+
+    it "keeps valid text calls and ordinary i64-to-text at Advisory pass severity":
+        step("Drive clean text call and legacy i64-to-text control through CompilerDriver")
+        val (ctx_good, ok_good) = _drive_ft_src(FT_GOOD, "drv_ft_good")
+        expect(ok_good).to_equal(true)
+        expect(ctx_good.error_count_value).to_equal(0)
+
+        val (ctx_int, ok_int) = _drive_ft_src(FT_INT, "drv_ft_int")
+        expect(ok_int).to_equal(true)
+        expect(ctx_int.error_count_value).to_equal(0)

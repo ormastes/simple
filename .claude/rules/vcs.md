@@ -502,7 +502,7 @@ own merge-tree + CRC + rt-delta checks. Details:
   static, ~2 s; the full seed `cargo check` is outside the budget and belongs to
   CI), `push-no-stale-snapshot-rewind` (the e274cd33719 class itself).
 - **Sealed SDN files use `.csm` sidecar seals (2026-11-03).** `dir/X.sdn` is
-  sealed by an EMPTY sibling `dir/X.<algo>_<lowercase hex>.csm` (algo in
+  sealed by a sibling `dir/X.<algo>_<lowercase hex>.csm` (algo in
   `crc32` 8 hex / `xxh3` 16 / `blake3` 64; per-file policy in
   `config/check/sdn_seal_policy.sdn`, default `xxh3`); there is no line-1
   `#sdn-crc32:` header any more (legacy headers still load with a deprecation
@@ -513,9 +513,20 @@ own merge-tree + CRC + rt-delta checks. Details:
   mismatching / unknown algo / wrong width = CORRUPT (fail closed); several =
   MERGED_UNSEALED (loader accepts with a warning, writers reseal, the gate
   FAILs with "run reseal"); none on a policy-listed file = MISSING (fail
-  closed). **Because the seal is a separate file, two PRs that touch rows no
-  longer conflict on line 1** — their differently named `.csm` files merge as
-  add/add. After any merge touching a sealed file run
+  closed). The seal is a separate file, so the data never conflicts on line 1.
+  **(2026-12-15) Two PRs that reseal the SAME file DO conflict, on purpose:**
+  a writer fills a new sidecar with the fixed line `seal-of <repo-relative path of X.sdn>`
+  (`csm_anchor` / `csm_anchor_text`), so each reseal is an exact git rename and
+  two of them meet as `CONFLICT (rename/rename)` on a git merge, rebase or
+  cherry-pick — GitHub marks the second PR DIRTY, which even `--admin` cannot
+  merge. Empty sidecars are never rename-detected: PR #17499's rebased commit
+  kept its own new seal beside the base's, was admin-merged, and left release
+  red (`tracking_seal_drift_after_release_merge_2026-12-11`, repaired by
+  #17505). Resolve with `gh-pr-sdn-sync.shs <pr>` or `pr-fix-land.shs` (both
+  accept a conflict limited to seals of sealed files and reseal). All 2,900 existing
+  sidecars were filled with their anchor in the same change (content only, same
+  names; `csm_seal_file` also fills a legacy empty seal it meets). Gap: `jj rebase`
+  merges by path, without rename detection. After any merge touching a sealed file run
   `sh scripts/check/reseal-sdn-crc32.shs <file.sdn>` (it strips legacy headers
   and keeps exactly one sidecar) and commit the `.csm` changes with the data.
   On a `bug_db.sdn` conflict: union the rows, delete every `bug_db.*.csm`, run

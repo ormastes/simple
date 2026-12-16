@@ -2,6 +2,16 @@
 # Depends on core_array.spl and core_array_ops.spl (linked at archive level).
 
 # Helpers from core_array.spl (archive-level linking)
+@unsafe(reason: "box a floating element returned through a tagged result", capabilities: [ffi])
+extern fn rt_value_float(value: f64) -> i64
+
+@unsafe(reason: "read the slot format of a registered array", capabilities: [ffi])
+extern fn array_flags(array: i64) -> i64
+@unsafe(reason: "read an in-range eight-byte slot from the registered array", capabilities: [ffi, raw_ptr])
+extern fn spl_load_i64(items: i64, offset: i64) -> i64
+@unsafe(reason: "interpret the original IEEE-754 payload of a packed float slot", capabilities: [ffi])
+extern fn spl_bits_to_f64(bits: i64) -> f64
+
 @unsafe(reason: "raw archive array borrowed items-pointer projection ABI", capabilities: [ffi, raw_ptr])
 extern fn array_items(array: i64) -> i64
 @unsafe(reason: "raw archive array length projection ABI", capabilities: [ffi])
@@ -30,6 +40,8 @@ extern fn numeric_box_kind(value: i64) -> i64
 extern fn rt_value_as_float(value: i64) -> f64
 @unsafe(reason: "owned Simple UInt projection after membership validation; contract: total unbox of a numeric runtime value", capabilities: [ffi])
 extern fn rt_value_as_u64(value: i64) -> i64
+@unsafe(reason: "box all 64 unsigned payload bits for a tagged result", capabilities: [ffi])
+extern fn rt_value_u64(value: i64) -> i64
 
 @always_inline
 fn _sffi_core_array_query_array_items(array: i64) -> i64:
@@ -139,9 +151,56 @@ fn array_query_val_from_int(i: i64) -> i64:
 # Tier 2: Compare signed integers and floats by value within each kind.
 # ============================================================================
 
+fn array_query_is_packed_float(array: i64) -> bool:
+    val flags = unsafe(capabilities: [ffi]): array_flags(array)
+    (flags & 128) != 0
+
+fn array_query_float_bits(bits: i64) -> f64:
+    unsafe(capabilities: [ffi]): spl_bits_to_f64(bits)
+
+fn array_query_box_float(value: f64) -> i64:
+    unsafe(capabilities: [ffi]): rt_value_float(value)
+
+fn array_query_output_value(array: i64, items: i64, index: i64) -> i64:
+    val slot = _sffi_core_array_query_array_load_value(array, items, index)
+    if array_query_is_packed_float(array):
+        return array_query_box_float(array_query_float_bits(slot))
+    return slot
+
+# The caller has already converted an exactly representable numeric needle.
+# Boxed receivers can also arrive through erased or shared storage.
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn rt_array_lookup_f64(array: i64, needle: f64, reverse: i64) -> i64:
+    if _sffi_core_array_query_array_is_valid(array) < 1:
+        return -1
+    val flags = unsafe(capabilities: [ffi]): array_flags(array)
+    val packed = (flags & 128) != 0
+    if not packed and (flags & 24) != 0:
+        return -1
+    val len = _sffi_core_array_query_array_len_value(array)
+    val items = _sffi_core_array_query_array_items(array)
+    var i = if reverse != 0: len - 1 else: 0
+    val step = if reverse != 0: -1 else: 1
+    while i >= 0 and i < len:
+        val slot = unsafe(capabilities: [ffi, raw_ptr]): spl_load_i64(items, i * 8)
+        if packed:
+            val element = unsafe(capabilities: [ffi]): spl_bits_to_f64(slot)
+            if element == needle:
+                return i
+        elif array_query_numeric_kind(slot) == 0x464C5431:
+            if array_query_val_as_float(slot) == needle:
+                return i
+        i = i + step
+    return -1
+
 pub fn rt_array_index_of(array: i64, value: i64) -> i64:
     if _sffi_core_array_query_array_is_valid(array) < 1:
         return -1
+    if array_query_is_packed_float(array):
+        if array_query_numeric_kind(value) != 0x464C5431:
+            return -1
+        return rt_array_lookup_f64(array, array_query_val_as_float(value), 0)
     val len = _sffi_core_array_query_array_len_value(array)
     val items = _sffi_core_array_query_array_items(array)
     var i = 0
@@ -155,6 +214,10 @@ pub fn rt_array_index_of(array: i64, value: i64) -> i64:
 pub fn rt_array_last_index_of(array: i64, value: i64) -> i64:
     if _sffi_core_array_query_array_is_valid(array) < 1:
         return -1
+    if array_query_is_packed_float(array):
+        if array_query_numeric_kind(value) != 0x464C5431:
+            return -1
+        return rt_array_lookup_f64(array, array_query_val_as_float(value), 1)
     val len = _sffi_core_array_query_array_len_value(array)
     val items = _sffi_core_array_query_array_items(array)
     var i = len - 1
@@ -172,6 +235,14 @@ pub fn rt_array_count(array: i64, value: i64) -> i64:
     val items = _sffi_core_array_query_array_items(array)
     var c = 0
     var i = 0
+    if array_query_is_packed_float(array):
+        if array_query_numeric_kind(value) != 0x464C5431: return 0
+        val needle = array_query_val_as_float(value)
+        while i < len:
+            val slot = _sffi_core_array_query_array_load_value(array, items, i)
+            if array_query_float_bits(slot) == needle: c = c + 1
+            i = i + 1
+        return c
     while i < len:
         val item = _sffi_core_array_query_array_load_value(array, items, i)
         if array_query_val_equal(item, value):
@@ -188,6 +259,14 @@ pub fn rt_array_unique(array: i64) -> i64:
         return 0
     val src_items = _sffi_core_array_query_array_items(array)
     var i = 0
+    if array_query_is_packed_float(array):
+        while i < len:
+            val bits = _sffi_core_array_query_array_load_value(array, src_items, i)
+            val value = array_query_float_bits(bits)
+            if rt_array_lookup_f64(result, value, 0) < 0:
+                _sffi_core_array_query_rt_array_push(result, array_query_box_float(value))
+            i = i + 1
+        return result
     while i < len:
         val item = _sffi_core_array_query_array_load_value(array, src_items, i)
         # Check if item already in result
@@ -214,10 +293,12 @@ pub fn rt_array_all_truthy(array: i64) -> i64:
         return 0
     val len = _sffi_core_array_query_array_len_value(array)
     val items = _sffi_core_array_query_array_items(array)
+    val packed = array_query_is_packed_float(array)
     var i = 0
     while i < len:
         val item = _sffi_core_array_query_array_load_value(array, items, i)
-        if array_query_val_is_falsy(item) > 0:
+        val falsy = if packed: array_query_float_bits(item) == 0.0 else: array_query_val_is_falsy(item) > 0
+        if falsy:
             return 0
         i = i + 1
     return 1
@@ -227,10 +308,12 @@ pub fn rt_array_any_truthy(array: i64) -> i64:
         return 0
     val len = _sffi_core_array_query_array_len_value(array)
     val items = _sffi_core_array_query_array_items(array)
+    val packed = array_query_is_packed_float(array)
     var i = 0
     while i < len:
         val item = _sffi_core_array_query_array_load_value(array, items, i)
-        if array_query_val_is_falsy(item) < 1:
+        val falsy = if packed: array_query_float_bits(item) == 0.0 else: array_query_val_is_falsy(item) > 0
+        if not falsy:
             return 1
         i = i + 1
     return 0
@@ -244,12 +327,28 @@ pub fn rt_array_sum(array: i64) -> i64:
     val items = _sffi_core_array_query_array_items(array)
     var total = 0
     var i = 0
+    if array_query_is_packed_float(array):
+        var float_total = 0.0
+        while i < len:
+            float_total = float_total + array_query_float_bits(_sffi_core_array_query_array_load_value(array, items, i))
+            i = i + 1
+        return array_query_box_float(float_total)
     while i < len:
         val item = _sffi_core_array_query_array_load_value(array, items, i)
         if array_query_val_is_int(item) > 0:
             total = total + array_query_val_as_int(item)
         i = i + 1
     return array_query_val_from_int(total)
+
+fn array_query_float_extreme(array: i64, items: i64, len: i64, maximum: bool) -> i64:
+    var best = array_query_float_bits(_sffi_core_array_query_array_load_value(array, items, 0))
+    var i = 1
+    while i < len:
+        val v = array_query_float_bits(_sffi_core_array_query_array_load_value(array, items, i))
+        if (maximum and v > best) or (not maximum and v < best):
+            best = v
+        i = i + 1
+    return array_query_box_float(best)
 
 pub fn rt_array_min(array: i64) -> i64:
     if _sffi_core_array_query_array_is_valid(array) < 1:
@@ -258,6 +357,7 @@ pub fn rt_array_min(array: i64) -> i64:
     if len <= 0:
         return 3
     val items = _sffi_core_array_query_array_items(array)
+    if array_query_is_packed_float(array): return array_query_float_extreme(array, items, len, false)
     var min_val = _sffi_core_array_query_array_load_value(array, items, 0)
     var i = 1
     while i < len:
@@ -275,6 +375,7 @@ pub fn rt_array_max(array: i64) -> i64:
     if len <= 0:
         return 3
     val items = _sffi_core_array_query_array_items(array)
+    if array_query_is_packed_float(array): return array_query_float_extreme(array, items, len, true)
     var max_val = _sffi_core_array_query_array_load_value(array, items, 0)
     var i = 1
     while i < len:
@@ -289,7 +390,13 @@ pub fn rt_array_max(array: i64) -> i64:
 # Tier 4: Sort (insertion sort on tagged i64 values)
 # ============================================================================
 
-fn sort_compare(a: i64, b: i64) -> i64:
+fn sort_compare(a: i64, b: i64, packed: bool) -> i64:
+    if packed:
+        val left = array_query_float_bits(a)
+        val right = array_query_float_bits(b)
+        if left < right: return -1
+        if left > right: return 1
+        return 0
     # Compare two tagged values for sorting.
     # Ints: compare decoded values. Non-ints: compare raw bits.
     if array_query_val_is_int(a) > 0 and array_query_val_is_int(b) > 0:
@@ -314,12 +421,13 @@ pub fn rt_array_sort(array: i64) -> i8:
     if len <= 1:
         return 1
     val items = _sffi_core_array_query_array_items(array)
+    val packed = array_query_is_packed_float(array)
     # Insertion sort: shift elements right until we find the insert position
     var i = 1
     while i < len:
         val key = _sffi_core_array_query_array_load_value(array, items, i)
         var j = i - 1
-        while j >= 0 and sort_compare(_sffi_core_array_query_array_load_value(array, items, j), key) > 0:
+        while j >= 0 and sort_compare(_sffi_core_array_query_array_load_value(array, items, j), key, packed) > 0:
             _sffi_core_array_query_array_store_value(array, items, j + 1, _sffi_core_array_query_array_load_value(array, items, j))
             j = j - 1
         _sffi_core_array_query_array_store_value(array, items, j + 1, key)
@@ -367,8 +475,8 @@ pub fn rt_array_zip(a: i64, b: i64) -> i64:
         val pair = _sffi_core_array_query_rt_array_new(2)
         if pair < 1:
             return 0
-        _sffi_core_array_query_rt_array_push(pair, _sffi_core_array_query_array_load_value(a, _sffi_core_array_query_array_items(a), i))
-        _sffi_core_array_query_rt_array_push(pair, _sffi_core_array_query_array_load_value(b, _sffi_core_array_query_array_items(b), i))
+        _sffi_core_array_query_rt_array_push(pair, array_query_output_value(a, _sffi_core_array_query_array_items(a), i))
+        _sffi_core_array_query_rt_array_push(pair, array_query_output_value(b, _sffi_core_array_query_array_items(b), i))
         _sffi_core_array_query_rt_array_push(result, pair)
         i = i + 1
     return result
@@ -387,42 +495,58 @@ pub fn rt_array_enumerate(array: i64) -> i64:
         if pair < 1:
             return 0
         _sffi_core_array_query_rt_array_push(pair, array_query_val_from_int(i))
-        _sffi_core_array_query_rt_array_push(pair, _sffi_core_array_query_array_load_value(array, items, i))
+        _sffi_core_array_query_rt_array_push(pair, array_query_output_value(array, items, i))
         _sffi_core_array_query_rt_array_push(result, pair)
         i = i + 1
     return result
+
+# A flattened array always stores tagged values. Only tagged input slots can
+# name nested arrays; raw integer words must never be inspected as handles.
+fn flatten_output_slot(array: i64, items: i64, index: i64, flags: i64) -> i64:
+    val slot = _sffi_core_array_query_array_load_value(array, items, index)
+    if (flags & 128) != 0: return array_query_box_float(array_query_float_bits(slot))
+    # array_load_value already tags byte slots; only packed words need encoding.
+    if (flags & 16) != 0:
+        if slot < 0 or slot > 1152921504606846975:
+            unsafe(capabilities: [ffi]): return rt_value_u64(slot)
+        return slot << 3
+    return slot
 
 pub fn rt_array_flatten(array: i64) -> i64:
     if _sffi_core_array_query_array_is_valid(array) < 1:
         return 0
     val len = _sffi_core_array_query_array_len_value(array)
-    # First pass: count total elements
     val items = _sffi_core_array_query_array_items(array)
-    var total = 0
+    val flags = unsafe(capabilities: [ffi]): array_flags(array)
+    val packed = (flags & 24) != 0
+    # Every packed slot is a scalar, so its result length is already known.
+    var total = len
     var i = 0
-    while i < len:
-        val item = _sffi_core_array_query_array_load_value(array, items, i)
-        if _sffi_core_array_query_array_is_valid(item) > 0:
-            total = total + _sffi_core_array_query_array_len_value(item)
-        if _sffi_core_array_query_array_is_valid(item) < 1:
-            total = total + 1
-        i = i + 1
+    if not packed:
+        while i < len:
+            val item = _sffi_core_array_query_array_load_value(array, items, i)
+            if _sffi_core_array_query_array_is_valid(item) > 0:
+                total = total - 1 + _sffi_core_array_query_array_len_value(item)
+            i = i + 1
     val result = _sffi_core_array_query_rt_array_new(total)
     if result < 1:
         return 0
-    # Second pass: copy
     i = 0
     while i < len:
-        val item = _sffi_core_array_query_array_load_value(array, items, i)
-        if _sffi_core_array_query_array_is_valid(item) > 0:
-            val inner_len = _sffi_core_array_query_array_len_value(item)
-            val inner_items = _sffi_core_array_query_array_items(item)
-            var k = 0
-            while k < inner_len:
-                _sffi_core_array_query_rt_array_push(result, _sffi_core_array_query_array_load_value(item, inner_items, k))
-                k = k + 1
-        if _sffi_core_array_query_array_is_valid(item) < 1:
-            _sffi_core_array_query_rt_array_push(result, item)
+        if packed:
+            _sffi_core_array_query_rt_array_push(result, flatten_output_slot(array, items, i, flags))
+        else:
+            val item = _sffi_core_array_query_array_load_value(array, items, i)
+            if _sffi_core_array_query_array_is_valid(item) > 0:
+                val inner_len = _sffi_core_array_query_array_len_value(item)
+                val inner_items = _sffi_core_array_query_array_items(item)
+                val inner_flags = unsafe(capabilities: [ffi]): array_flags(item)
+                var k = 0
+                while k < inner_len:
+                    _sffi_core_array_query_rt_array_push(result, flatten_output_slot(item, inner_items, k, inner_flags))
+                    k = k + 1
+            else:
+                _sffi_core_array_query_rt_array_push(result, item)
         i = i + 1
     return result
 

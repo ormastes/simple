@@ -43,5 +43,7 @@ Next == Work \/ UNCHANGED vars
 NoUnloadInUse == \A e \in Epochs : unloaded[e] => handles[e] = 0
 ActiveNotUnloaded == ~unloaded[activeEpoch]
 ActiveAbiValid == activeEpoch \in AbiValid
+TypeOK == activeEpoch \in Epochs /\ rollbackEpoch \in Epochs
+NeverUnloadActiveGeneration == NoUnloadInUse /\ ActiveNotUnloaded
 Spec == Init /\ [][Next]_vars
 ====

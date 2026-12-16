@@ -18,6 +18,7 @@ use crate::error::{codes, CompileError, ErrorContext};
 use crate::interpreter::{
     flatten_owner_mangled_name, normalize_path_key, tag_function_module_owner, FLATTEN_GLOBAL_OWNER_MARKER_PREFIX,
     FLATTEN_IMPORT_BINDING_MARKER_PREFIX, FLATTEN_MODULE_NAMESPACE_MARKER_PREFIX, FLATTEN_MODULE_OWNER_ATTR_PREFIX,
+    FLATTEN_STATEMENT_OWNER_MARKER_PREFIX,
 };
 use crate::stdlib_variant::stdlib_root_candidates_present;
 use crate::CompileError as _;
@@ -144,6 +145,7 @@ fn cached_read_dir(dir: &Path) -> Rc<Vec<(String, PathBuf)>> {
             entries.push((name, entry.path()));
         }
     }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
     let entries = Rc::new(entries);
 
     PIPELINE_DIR_LISTING_CACHE.with(|cache| {
@@ -243,6 +245,7 @@ fn resolve_numbered_parts_from_root(root: &Path, parts: &[String], use_stmt: &Us
         }
 
         let mut matched = None;
+        let mut nested_match = None;
         for (name, path) in cached_read_dir(&current).iter() {
             if !p_is_dir(&path) {
                 continue;
@@ -252,17 +255,21 @@ fn resolve_numbered_parts_from_root(root: &Path, parts: &[String], use_stmt: &Us
             };
             let prefix = &name[..dot];
             let suffix = &name[dot + 1..];
-            if suffix == part && !prefix.is_empty() && prefix.len() <= 3 && prefix.chars().all(|c| c.is_ascii_digit()) {
+            if prefix.is_empty() || prefix.len() > 3 || !prefix.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            if suffix == part {
                 matched = Some(path.clone());
                 break;
             }
-            let nested = path.join(part);
-            if p_is_dir(&nested) {
-                matched = Some(nested);
-                break;
+            if nested_match.is_none() {
+                let nested = path.join(part);
+                if p_is_dir(&nested) {
+                    nested_match = Some(nested);
+                }
             }
         }
-        current = matched?;
+        current = matched.or(nested_match)?;
     }
     None
 }
@@ -1121,14 +1128,22 @@ fn strip_flattened_import_nodes(module: Module, module_path: &Path) -> Module {
     let owner_path = normalize_path_key(module_path);
     let owner_name = owner_path.to_string_lossy();
     let owner_marker_name = format!("{FLATTEN_GLOBAL_OWNER_MARKER_PREFIX}{}", owner_path.to_string_lossy());
+    let statement_marker_name = format!("{FLATTEN_STATEMENT_OWNER_MARKER_PREFIX}{}", owner_path.to_string_lossy());
     let mut items = Vec::new();
     let mut next_global_already_tagged = false;
+    // A statement already carrying its (nested) owner's marker keeps it.
+    let mut next_statement_already_tagged = false;
     let bare_export_definers = package_bare_export_definers(module_path, &module.items);
     for mut item in module.items {
         tag_node_function_owners(&mut item, &owner_name);
         if let Node::Const(marker) = &item {
             if marker.name.starts_with(FLATTEN_GLOBAL_OWNER_MARKER_PREFIX) {
                 next_global_already_tagged = true;
+                items.push(item);
+                continue;
+            }
+            if marker.name.starts_with(FLATTEN_STATEMENT_OWNER_MARKER_PREFIX) {
+                next_statement_already_tagged = true;
                 items.push(item);
                 continue;
             }
@@ -1244,15 +1259,51 @@ fn strip_flattened_import_nodes(module: Module, module_path: &Path) -> Module {
                 ) {
                     next_global_already_tagged = false;
                 } else {
+                    // An imported top-level statement runs in the entry's
+                    // item list; tag it with its owner so the interpreter
+                    // does not apply the entry's import view to it
+                    // (interpreter_entry_view_rebind_leaks_into_imported_toplevel_statement_2026-12-15).
+                    // A plain docstring reads nothing and stays untagged.
+                    if is_flattened_owned_statement(&other) && !next_statement_already_tagged {
+                        let span = other.span().unwrap_or(simple_parser::token::Span::new(0, 0, 0, 0));
+                        items.push(Node::Const(ConstStmt {
+                            span,
+                            name: statement_marker_name.clone(),
+                            ty: None,
+                            value: Expr::Nil,
+                            visibility: Visibility::Private,
+                            attributes: vec![],
+                        }));
+                    }
                     items.push(other);
                     next_global_already_tagged = false;
                 }
+                next_statement_already_tagged = false;
             }
         }
     }
     Module {
         name: module.name,
         items,
+    }
+}
+
+/// Executable top-level statements that read or write globals: the items the
+/// interpreter's flattened global views treat as code of their owner.
+fn is_flattened_owned_statement(node: &Node) -> bool {
+    match node {
+        Node::Expression(Expr::String(_)) => false,
+        Node::Assignment(_)
+        | Node::If(_)
+        | Node::For(_)
+        | Node::While(_)
+        | Node::Loop(_)
+        | Node::Match(_)
+        | Node::Context(_)
+        | Node::With(_)
+        | Node::Return(_)
+        | Node::Expression(_) => true,
+        _ => false,
     }
 }
 
@@ -7996,6 +8047,48 @@ pub fn top_fn(arg: i64):
             ),
             "unbound LOCAL_ONLY must rewrite to Let, got {:?}",
             module.items[5]
+        );
+    }
+
+    #[test]
+    fn resolve_numbered_parts_prefers_numbered_layer_over_nested_subdir() {
+        clear_pipeline_dir_listing_cache();
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("src");
+        let mold = src.join("compiler/70.backend/linker/mold.spl");
+        let driver_foo = src.join("compiler/80.driver/backend/foo.spl");
+        let alpha_bar = src.join("compiler/10.alpha/backend/bar.spl");
+        fs::create_dir_all(mold.parent().unwrap()).unwrap();
+        fs::create_dir_all(driver_foo.parent().unwrap()).unwrap();
+        fs::create_dir_all(alpha_bar.parent().unwrap()).unwrap();
+        fs::write(&mold, "fn probe():\n    pass\n").unwrap();
+        fs::write(&driver_foo, "fn foo():\n    pass\n").unwrap();
+        fs::write(&alpha_bar, "fn bar():\n    pass\n").unwrap();
+
+        let mold_parts: Vec<String> = ["compiler", "backend", "linker", "mold"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let mold_import = use_stmt(
+            &["compiler", "backend", "linker", "mold"],
+            ImportTarget::Group(vec![ImportTarget::Single("probe".to_string())]),
+        );
+        assert_eq!(
+            resolve_numbered_parts_from_root(&src, &mold_parts, &mold_import),
+            Some(mold)
+        );
+
+        let driver_parts: Vec<String> = ["compiler", "driver", "backend", "foo"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let driver_import = use_stmt(
+            &["compiler", "driver", "backend", "foo"],
+            ImportTarget::Group(vec![ImportTarget::Single("foo".to_string())]),
+        );
+        assert_eq!(
+            resolve_numbered_parts_from_root(&src, &driver_parts, &driver_import),
+            Some(driver_foo)
         );
     }
 }

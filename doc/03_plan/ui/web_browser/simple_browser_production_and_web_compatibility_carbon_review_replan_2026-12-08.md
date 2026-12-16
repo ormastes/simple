@@ -2,6 +2,7 @@
 
 **Date:** 2026-12-08 (KST)
 **Audited Base:** `origin/release/1.0.0` at `64b7d8c82b8` (continuing from `4c18dc23bdb`)
+**Next-Phase Vulkan, Beauty, Hardening & Headless Agent CLI Plan (2026-12-14):** [simple_browser_vulkan_production_and_live_site_qualification_plan_2026-12-14.md](simple_browser_vulkan_production_and_live_site_qualification_plan_2026-12-14.md) · [simple_browser_vulkan_beauty_hardening_agent_cli_carbon_replan_2026-12-14.md](simple_browser_vulkan_beauty_hardening_agent_cli_carbon_replan_2026-12-14.md)
 **Source Proposal:** [simple_browser_production_and_web_compatibility_plan_2026-12-08.md](simple_browser_production_and_web_compatibility_plan_2026-12-08.md)
 **Carbon Architecture v1:** [simple_browser_production_web_compatibility_carbon_v1.md](../../../04_architecture/simple_browser_production_web_compatibility_carbon_v1.md)
 **Carbon Detail Design:** [simple_browser_production_web_compatibility_carbon_design_2026-12-08.md](../../../05_design/ui/web/simple_browser_production_web_compatibility_carbon_design_2026-12-08.md)

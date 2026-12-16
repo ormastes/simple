@@ -28,7 +28,7 @@ This is the *class* guard for the defect its sibling reproducer pins
 magnitude or type. It asserts a structural invariant:
 
   **Every `KEY=value` line the probe fixture emits must be byte-identical
-  between `SIMPLE_EXECUTION_MODE=interpreter` and `SIMPLE_EXECUTION_MODE=jit`.**
+  between `--mode=interpreter` and `--mode=jit`.**
 
 The defect class is "a scalar-to-text renderer reached through string
 interpolation loses information on one engine but not the other". There are
@@ -55,9 +55,7 @@ regression including for the very 2^60 value it asserts.
 WHY SUBPROCESSES: `bin/simple test` is the tree-walking interpreter and never
 routes through the cranelift/JIT backend regardless of its own
 `SIMPLE_EXECUTION_MODE`. A spec body cannot exercise a JIT defect at all;
-only a child-process comparison can. `env` is invoked directly because the
-resource test-slot wrapper does not propagate environment variables to the
-child binary.
+only a child-process comparison can. Each child must exit successfully and report the requested runtime before the spec compares payloads.
 
 ## Scenarios
 

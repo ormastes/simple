@@ -1,0 +1,70 @@
+# @req REQ-SSPEC-COMPILER
+# @tag: unit, compiler, typecheck
+#
+# Regression (E-TYPE-FN-VALUE default gate, f3089cc6a72, exposed a latent HM gap):
+# a match-arm pattern binding whose name equals the enclosing impl method
+# (`impl E: fn d() -> i64: match self: case A(d): d`) must shadow the method.
+# Before the fix the arm body `d` read the method's fn scheme, and the default
+# E-TYPE-FN-VALUE gate rejected src/compiler/60.mir_opt/mir_opt/dce_translation_validation.spl.
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_types.{HirModule}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_fn_value_receipt_v1}
+
+fn _lower_src(src: text, path: text, mod_name: text) -> HirModule:
+    val parsed = parse_full_frontend(src, path, mod_name, Logger(level: 0))
+    var lowering = HirLowering.with_filename(path)
+    lowering.lower_module(parsed)
+
+val SHADOW_SRC = "enum E:\n    A(d: i64)\n    B(d: i64, e: i64)\n\nimpl E:\n    fn d() -> i64:\n        match self:\n            case A(d): d\n            case B(d, _): d\n"
+val FREE_FN_SRC = "fn d() -> i64:\n    0\n\nfn pick(x: i64?) -> i64:\n    match x:\n        case Some(d): d\n        case None: 0\n"
+val NESTED_SRC = "enum V:\n    Str(s: text)\n    Num(n: i64)\n\nenum K:\n    Const(v: V, w: i64)\n    Other\n\nfn name() -> text:\n    \"\"\n\nfn pick(k: K) -> text:\n    match k:\n        case K.Const(V.Str(name), _): name\n        case _: \"\"\n\nclass C:\n    x: i64\n\nimpl C:\n    fn name() -> text:\n        \"c\"\n"
+val TUPLE_SRC = "enum T:\n    Pair(a: i64, b: (i64, i64))\n\nfn first() -> i64:\n    0\n\nfn pick(t: T) -> i64:\n    match t:\n        case T.Pair(_, (first, _)): first\n"
+val OPT_SRC = "enum K:\n    Named(n: text?)\n    Other\n\nfn label() -> text:\n    \"\"\n\nfn pick(k: K) -> text:\n    match k:\n        case K.Named(Some(label)): label\n        case _: \"\"\n"
+
+describe "pattern binding shadows a same-named fn":
+    it "binding named like the enclosing impl method is the payload, not the method":
+        val m = _lower_src(SHADOW_SRC, "src/pat_shadow.spl", "pat_shadow")
+        val r = collect_module_fn_value_receipt_v1("pat_shadow", m)
+        expect(r.errors).to_equal([])
+
+    it "binding named like a module-level fn is the payload, not the fn":
+        val m = _lower_src(FREE_FN_SRC, "src/pat_shadow_free.spl", "pat_shadow_free")
+        val r = collect_module_fn_value_receipt_v1("pat_shadow_free", m)
+        expect(r.errors).to_equal([])
+
+    it "dce_translation_validation.spl passes the default E-TYPE-FN-VALUE gate":
+        val path = "src/compiler/60.mir_opt/mir_opt/dce_translation_validation.spl"
+        val src = file_read(path)
+        val m = _lower_src(src, path, "compiler.mir_opt.dce_translation_validation")
+        val r = collect_module_fn_value_receipt_v1("compiler.mir_opt.dce_translation_validation", m)
+        expect(r.errors).to_equal([])
+
+    it "nested enum binding inside an enum payload shadows a same-named fn/method":
+        val m = _lower_src(NESTED_SRC, "src/pat_shadow_nested.spl", "pat_shadow_nested")
+        val r = collect_module_fn_value_receipt_v1("pat_shadow_nested", m)
+        expect(r.errors).to_equal([])
+
+    # HIR lowering currently collapses a `(first, _)` payload sub-pattern into a
+    # single Binding (no Tuple node reaches type_infer), so this pins the
+    # observable behaviour, not the Tuple branch of bind_payload_binding_fresh.
+    it "tuple-shaped sub-pattern inside an enum payload shadows a same-named module fn":
+        val m = _lower_src(TUPLE_SRC, "src/pat_shadow_tuple.spl", "pat_shadow_tuple")
+        val r = collect_module_fn_value_receipt_v1("pat_shadow_tuple", m)
+        expect(r.errors).to_equal([])
+
+    it "bounds_check_elim.spl passes the default E-TYPE-FN-VALUE gate":
+        val path = "src/compiler/60.mir_opt/mir_opt/bounds_check_elim.spl"
+        val src = file_read(path)
+        val m = _lower_src(src, path, "compiler.mir_opt.bounds_check_elim")
+        val r = collect_module_fn_value_receipt_v1("compiler.mir_opt.bounds_check_elim", m)
+        expect(r.errors).to_equal([])
+
+    it "Some(binding) inside an enum payload shadows a same-named module fn":
+        val m = _lower_src(OPT_SRC, "src/pat_shadow_opt.spl", "pat_shadow_opt")
+        val r = collect_module_fn_value_receipt_v1("pat_shadow_opt", m)
+        expect(r.errors).to_equal([])

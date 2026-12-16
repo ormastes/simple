@@ -1,0 +1,44 @@
+# @req REQ-TRC-012 REQ-TRC-013
+# @cover src/app/test_runner_new/sdn_wrapper.spl
+use std.spec.{describe, expect, it}
+use std.common.traceability.run_plan.{TracePlannedCase, TraceRunPlan}
+use app.test_runner_new.sdn_wrapper.{run_trace_test_sdn_worker, verify_sdn_trace_selection}
+use app.test_runner_new.trace_execution_config.{capture_trace_execution_configuration}
+use app.test_runner.nogc_sync_mut.test_runner_args.{parse_test_args}
+use std.nogc_sync_mut.io.process_observation_v4.{OwnedExecutablePin}
+
+val SOURCE = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+
+fn trace_dispatch_plan(path: text, digest: text = SOURCE, identity: text = "worker-sha256:" + SOURCE) -> TraceRunPlan:
+    TraceRunPlan(run_id: "run-1", subject_id: "subject", configuration_id: "configuration",
+        expectation_id: "expectation", binary_id: identity, cases: [
+        TracePlannedCase(case_id: "case", test_path: path, case_name: "example", test_definition_id: "definition",
+            lane_id: "lane", source_sha256: digest)])
+
+describe "SDN retained trace worker launch selection":
+    it "accepts exactly the paths present in the prepared plan":
+        val plan = trace_dispatch_plan("test/prepared_spec.spl")
+        expect(verify_sdn_trace_selection(plan, ["test/prepared_spec.spl"]).is_ok()).to_equal(true)
+
+    it "rejects substituted, extra and duplicate paths before requesting a worker":
+        val plan = trace_dispatch_plan("test/prepared_spec.spl")
+        expect(verify_sdn_trace_selection(plan, ["test/other_spec.spl"]).is_err()).to_equal(true)
+        expect(verify_sdn_trace_selection(plan, ["test/prepared_spec.spl", "test/other_spec.spl"]).is_err()).to_equal(true)
+        expect(verify_sdn_trace_selection(plan, ["test/prepared_spec.spl", "test/prepared_spec.spl"]).is_err()).to_equal(true)
+
+    it "refuses a legacy plan or one with no prepared source digest":
+        val paths = ["test/prepared_spec.spl"]
+        expect(verify_sdn_trace_selection(trace_dispatch_plan(paths[0], "", "legacy"), paths).is_err()).to_equal(true)
+        expect(verify_sdn_trace_selection(trace_dispatch_plan(paths[0], ""), paths).is_err()).to_equal(true)
+
+
+describe "SDN retained trace public dispatch":
+    it "rejects a closed pin instead of opening the executable label":
+        val path = "test/prepared_spec.spl"
+        val plan = trace_dispatch_plan(path)
+        val capture = capture_trace_execution_configuration(parse_test_args(["--mode=interpreter"]),
+            [path], "lane", "one", 0, 1).unwrap()
+        val closed = OwnedExecutablePin(handle: 0, closed: true)
+        val result = run_trace_test_sdn_worker([path], "/bin/true", plan, capture, closed)
+        expect(result.exit_code).to_equal(1)
+        expect(result.document).to_contain("owned executable pin is closed")

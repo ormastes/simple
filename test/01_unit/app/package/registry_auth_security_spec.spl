@@ -1,0 +1,51 @@
+use std.spec.*
+use std.nogc_sync_mut.io.env_ops.{env_get, env_set, env_unset}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.sffi.fs.{file_mode}
+use std.io_runtime.{dir_remove_all}
+use app.package.registry.config.{expand_home_path}
+use app.package.registry.auth.{save_token_to, resolve_credentials_from}
+
+# Fail-closed credential path handling for the package registry client.
+# Bug: doc/08_tracking/bug/native_module_name_collision_app_package_registry_auth_2026-12-16.md
+
+describe "registry credential path and file safety":
+    it "expands ~ and ~/ from HOME and passes plain paths through":
+        val old_home = env_get("HOME")
+        val _set = env_set("HOME", "/home/reg-test")
+        val home_only = expand_home_path("~")
+        val nested = expand_home_path("~/.simple/credentials.sdn")
+        val _restore = env_set("HOME", old_home)
+        expect(home_only).to_equal("/home/reg-test")
+        expect(nested).to_equal("/home/reg-test/.simple/credentials.sdn")
+        expect(expand_home_path("/etc/simple/credentials.sdn")).to_equal("/etc/simple/credentials.sdn")
+
+    it "fails closed with an empty path when HOME is unset or empty":
+        val old_home = env_get("HOME")
+        val _unset = env_unset("HOME")
+        val unset_result = expand_home_path("~/.simple/credentials.sdn")
+        val _empty = env_set("HOME", "")
+        val empty_result = expand_home_path("~")
+        val _restore = env_set("HOME", old_home)
+        expect(unset_result).to_equal("")
+        expect(empty_result).to_equal("")
+
+    it "fails closed with an empty path for ~user forms":
+        expect(expand_home_path("~root/.simple/credentials.sdn")).to_equal("")
+        expect(expand_home_path("~alice")).to_equal("")
+
+    it "refuses to save a token when the credential path cannot be expanded":
+        val old_home = env_get("HOME")
+        val _unset = env_unset("HOME")
+        val saved = save_token_to("tok_unexpandable", "~/.simple/credentials.sdn")
+        val _restore = env_set("HOME", old_home)
+        expect(saved).to_equal(false)
+        expect(save_token_to("tok_user_form", "~root/.simple/credentials.sdn")).to_equal(false)
+
+    it "writes the token file with mode 0600 and reads it back":
+        val parent = secure_temp_dir("/tmp", "pkg-reg-mode-").unwrap()
+        val cred_path = parent + "/creds/credentials.sdn"
+        expect(save_token_to("tok_mode_0600", cred_path)).to_equal(true)
+        expect(file_mode(cred_path) & 0o777).to_equal(0o600)
+        expect(resolve_credentials_from(cred_path).token).to_equal("tok_mode_0600")
+        dir_remove_all(parent)

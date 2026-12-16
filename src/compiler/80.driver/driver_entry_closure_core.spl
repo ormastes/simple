@@ -20,7 +20,7 @@ use std.common.fs.host_path.{host_is_windows_host}
 use compiler.driver.driver_admitted_epoch.{driver_admitted_epoch_active_v1,
     driver_admitted_epoch_read_v1, driver_admitted_epoch_root_v1, driver_admitted_epoch_retain_failure_v1,
     driver_admitted_epoch_normalize_v1, driver_admitted_epoch_declares_path_v1,
-    driver_admitted_epoch_children_v1}
+    driver_admitted_epoch_children_v1, driver_admitted_epoch_frozen_entry_v1}
 use compiler.driver.driver_tldr_import_route_v1.{tldr_closure_walk_check_v1, tldr_imports_enabled_v1}
 use compiler.driver.driver_entry_closure_attribution_v1.{
     ClosureAttributionActivationV1, ClosureAttributionReasonKindV1,
@@ -208,7 +208,7 @@ pub fn driver_set_spec_prelude_entry(path: text):
     `unresolved name: describe/it/expect`. Only a `*_spec.spl` entry qualifies,
     and only on the in-process run path. Compiled spec wrappers bring their
     own harness."""
-    _g_spec_prelude_entry_key = if path.ends_with("_spec.spl"): _driver_physical_source_key(path) else: ""
+    _g_spec_prelude_entry_key = if path.ends_with("_spec.spl"): _driver_entry_scan_key_v1(path) else: ""
 
 fn _driver_spec_line_imports_spec_module(line: text) -> bool:
     """True for `use std.spec`, `use std.spec.*`, or `use std.spec.{...}`."""
@@ -1142,7 +1142,7 @@ fn _driver_scan_import_paths_v1(source: text, required_bare_only: bool) -> [text
             continue
 
         var cut: i64 = tail.len()
-        for delimiter in [" ", "{", "(", "*", "#"]:
+        for delimiter in [" ", "\t", "{", "(", "*", "#"]:
             val delimiter_at = _driver_text_index_of(tail, delimiter)
             if delimiter_at >= 0 and delimiter_at < cut:
                 cut = delimiter_at
@@ -1152,7 +1152,12 @@ fn _driver_scan_import_paths_v1(source: text, required_bare_only: bool) -> [text
         if required_bare_only:
             if module_path.contains(".") or not is_use:
                 continue
-            if not tail.starts_with(module_path + ".{") and not tail.starts_with(module_path + ".("):
+            # The parser accepts a bare list opener or a separating dot,
+            # with horizontal whitespace around either token.
+            var list_tail = tail[cut:].trim()
+            if list_tail.starts_with("."):
+                list_tail = list_tail.substring(1).trim()
+            if not list_tail.starts_with("{") and not list_tail.starts_with("("):
                 continue
         if _driver_import_path_is_valid(module_path):
             result = result.push(module_path)
@@ -1203,13 +1208,15 @@ pub fn driver_entry_source_read_v1(path: text) -> Result<text, text>:
         case Ok(content): Ok(content)
         case Err(reason): Err("explicit source read failed path='{path}': {reason}")
 
+fn _driver_entry_scan_key_v1(path: text) -> text:
+    if driver_admitted_epoch_frozen_entry_v1(path): return path
+    if driver_admitted_epoch_active_v1(): return _driver_physical_source_key_strict_v1(path)
+    _driver_physical_source_key(path)
+
 pub fn _driver_cached_entry_source_scan(path: text) -> (text, [text], [text], bool):
     """Read and scan one physical source at most once during build phase 1."""
     driver_closure_scan_phase_trace("cached_scan:start", path)
-    val key = if driver_admitted_epoch_active_v1():
-        _driver_physical_source_key_strict_v1(path)
-    else:
-        _driver_physical_source_key(path)
+    val key = _driver_entry_scan_key_v1(path)
     # An epoch owns membership, not an immutable filesystem. Verify every
     # requested read, including cache hits, and parse the returned buffer.
     # Task scan caches may be reset without discarding the epoch row map.
@@ -2438,16 +2445,29 @@ pub(package) fn driver_file_natively_owns_in_memory_v1(path: text, content: text
     if not ended: panic("in-memory owner scratch end failed")
     owns
 
-fn _driver_epoch_file_natively_owns_v1(path: text, module_name: text) -> bool:
-    if not path.ends_with(".spl"): return false
-    val key = _driver_physical_source_key_strict_v1(path)
+# Alias collection only needs source bytes. An epoch must reverify each
+# read, so pre-scanning imports here cannot save work on the later BFS visit.
+fn _driver_epoch_alias_content_v1(path: text) -> text:
+    val key = _driver_entry_scan_key_v1(path)
     val loaded = driver_admitted_epoch_read_v1(path, key)
     if loaded.is_err():
         eprint("[epoch-read-fail] path={path} key={key} reason={loaded.unwrap_err()}")
-        return false
+        return ""
     var content = loaded.unwrap()
     if _g_spec_prelude_entry_key != "" and key == _g_spec_prelude_entry_key:
         content = driver_spec_prelude_source(content)
+    _g_entry_scan_read_count = _g_entry_scan_read_count + 1
+    content
+
+fn _driver_alias_source_content_v1(path: text) -> text:
+    if driver_admitted_epoch_active_v1():
+        return _driver_epoch_alias_content_v1(path)
+    val (content, _, _, _) = _driver_cached_entry_source_scan(path)
+    content
+
+fn _driver_epoch_file_natively_owns_v1(path: text, module_name: text) -> bool:
+    if not path.ends_with(".spl"): return false
+    val content = _driver_epoch_alias_content_v1(path)
     if content == "": return false
     for source in _driver_module_aliases_with_closure(path, content, _driver_module_name_from_path(path), true):
         if source.module_name == module_name: return true
@@ -2542,13 +2562,50 @@ fn _driver_imported_local_names_v1(use_body: text, imported: Dict<text, bool>):
     if ident != "":
         imported[ident] = true
 
+fn _driver_bare_export_items_v1(line: text) -> [text]:
+    var candidates: [text] = []
+    if not line.starts_with("export ") or line.contains(" from ") or line.contains("*"):
+        return candidates
+    var list_body = line.substring(7).trim()
+    if list_body.starts_with("{") and list_body.ends_with("}"):
+        list_body = list_body.substring(1, list_body.byte_len() - 1)
+    elif list_body.contains("{") or list_body.contains("}"):
+        return candidates
+    for part in list_body.split(","):
+        val item = part.trim()
+        if item == "" or item.contains(".") or item.contains(":") or item.contains(" "):
+            continue
+        val ident = _driver_bare_ident_prefix_v1(item)
+        if ident == item:
+            candidates = candidates.push(ident)
+    candidates
+
+# Most export hits are reexports or comments. Split once on the ASCII
+# marker so non-ASCII files do not require a byte-to-character walk to
+# find these few candidates. Multiple markers on one line and lexical
+# false positives are left to the full declaration pass.
+fn _driver_may_export_bare_name_v1(selected: text) -> bool:
+    val parts = selected.split("export ")
+    if parts.len() < 2: return false
+    val leading = parts[0].split("\n")
+    var at_start = leading[leading.len() - 1].trim() == ""
+    for i in 1..parts.len():
+        val lines = parts[i].split("\n")
+        if i + 1 < parts.len() and lines.len() == 1: return true
+        if at_start:
+            val line = ("export " + lines[0].split("#")[0]).trim()
+            if not line.starts_with("export use ") and _driver_bare_export_items_v1(line).len() > 0:
+                return true
+        at_start = lines[lines.len() - 1].trim() == ""
+    false
+
 # Unqualified bare `export Name` (and `export {Name}`) items that the facade
 # neither declares nor imports itself and that no `# Re-exported from` hint
 # already routed. Qualified exports (`export m.Name`), aliases (`a:b`), and
 # `export ... from` carry their owner in the facade text and never land here.
 fn _driver_bare_export_wanted_names_v1(selected: text) -> [text]:
     var empty: [text] = []
-    if not selected.contains("export "): return empty
+    if not _driver_may_export_bare_name_v1(selected): return empty
     var declared: Dict<text, bool> = {}
     var imported: Dict<text, bool> = {}
     var candidates: [text] = []
@@ -2584,20 +2641,9 @@ fn _driver_bare_export_wanted_names_v1(selected: text) -> [text]:
         if decl_name != "":
             declared[decl_name] = true
             continue
-        if not line.starts_with("export ") or line.contains(" from ") or line.contains("*"):
-            continue
-        var list_body = line.substring(7).trim()
-        if list_body.starts_with("{") and list_body.ends_with("}"):
-            list_body = list_body.substring(1, list_body.byte_len() - 1)
-        elif list_body.contains("{") or list_body.contains("}"):
-            continue
-        for part in list_body.split(","):
-            val item = part.trim()
-            if item == "" or item.contains(".") or item.contains(":") or item.contains(" "):
-                continue
-            val ident = _driver_bare_ident_prefix_v1(item)
-            if ident == item:
-                candidates = candidates.push(ident)
+        if line.starts_with("export "):
+            for name in _driver_bare_export_items_v1(line):
+                candidates = candidates.push(name)
     if candidates.len() == 0:
         return empty
     var wanted: [text] = []
@@ -2889,7 +2935,7 @@ pub fn _driver_collect_explicit_compiler_source(p: text) -> [SourceFile]:
     if not p.ends_with(".spl"):
         eprint("[explicit-source] rejected non-spl path={p}")
         return []
-    val (content, _, _, _) = _driver_cached_entry_source_scan(p)
+    val content = _driver_alias_source_content_v1(p)
     if content == "":
         # Empty source was read successfully; read failures abort above.
         return []
@@ -2964,7 +3010,7 @@ fn _driver_collect_entry_import_source_untimed(
     _driver_load_entry_aliases_v1(p, entry_closure)
 
 fn _driver_load_entry_aliases_v1(p: text, entry_closure: bool) -> [SourceFile]:
-    val (content, _, _, _) = _driver_cached_entry_source_scan(p)
+    val content = _driver_alias_source_content_v1(p)
     if content == "":
         return []
     _driver_module_aliases_with_closure(

@@ -13,9 +13,10 @@ use compiler.hir.hir_definitions.{HirExpr, HirExprKind}
 use compiler.common.diagnostics.span.{Span}
 use compiler.borrow.borrow_check.hir_ownership_facts.{HirOwnershipFactsV1}
 use compiler.borrow.borrow_check.hir_ownership_expr.{hir_ownership_place_inputs_v1}
+use compiler.frontend.parser_types.{ParserModule}
 use compiler.hir.hir_lowering.types.{HirLowering}
 use compiler.hir.hir_lowering.items.*
-use compiler.hir.hir_lowering.module_surface.{module_surface_from_owner, ModuleSurfaceParserOwner}
+use compiler.hir.hir_lowering.module_surface.{ModuleSurfacesByName}
 use compiler.driver.driver_hir_pipeline_support.{driver_admit_nogc_param_effects_v1}
 use compiler.driver.driver_types.{CompileContext}
 use compiler.driver.driver_compiler_type.{CompilerDriver}
@@ -26,21 +27,29 @@ use compiler.borrow.borrow_check.hir_ownership.{check_hir_ownership_module_v1, c
 use compiler.semantics.param_effects.ownership_source_authority.{ownership_provider_index_v1}
 use test.helpers.module_surface_owner_fixture.{module_surfaces_from_test_modules}
 
+fn _ownership_lower_and_type_module(parsed: ParserModule, path: text, registry: ModuleSurfacesByName) -> HirModule:
+    var lowering = HirLowering.with_filename(path)
+    lowering.module_surfaces = registry
+    val lowered = lowering.lower_module(parsed)
+    expect(lowering.errors.len()).to_equal(0)
+    lowered
+
 fn ownership_source_context(body: text, strict: bool = true, name: text = "ownership_source") -> CompileContext:
     val path = "testdata/{name}.spl"
     val source = (if strict: "@no_gc(strict)\n" else: "") + body
     val parsed = parse_full_frontend(source, path, name, Logger(level: 0))
     expect(parsed.nogc_strict).to_equal(strict)
     val row = SourceFile(path: path, content: source, module_name: name)
-    val surface = module_surface_from_owner(ModuleSurfaceParserOwner.new(parsed), row, 0).unwrap()
-    var lowering = HirLowering.with_filename(path)
-    val actual: HirModule = lowering.lower_module(parsed)
+    var modules: Dict<text, ParserModule> = {}
+    modules[name] = parsed
+    val registry = module_surfaces_from_test_modules(modules, [row]).unwrap()
+    val actual: HirModule = _ownership_lower_and_type_module(parsed, path, registry)
     var options = driver_core_compile_options_default()
     options.mode = CompileMode.Interpret
     val ctx = CompileContext.create(options)
     ctx.hir_modules[name] = actual
     ctx.validation_module_array = [actual]
-    driver_admit_nogc_param_effects_v1(ctx, [surface])
+    driver_admit_nogc_param_effects_v1(ctx, registry.surfaces)
     expect(ctx.error_count_value).to_equal(0)
     ctx
 
@@ -54,14 +63,8 @@ fn ownership_import_context() -> CompileContext:
     val consumer_parsed = parse_full_frontend(consumer_source, "consumer.spl", "consumer", Logger(level: 0))
     val sources = [SourceFile(path: "provider.spl", content: provider_source, module_name: "provider"), SourceFile(path: "consumer.spl", content: consumer_source, module_name: "consumer")]
     val registry = module_surfaces_from_test_modules({"provider": provider_parsed, "consumer": consumer_parsed}, sources).unwrap()
-    var provider_lowering = HirLowering.with_filename("provider.spl")
-    provider_lowering.module_surfaces = registry
-    val provider = provider_lowering.lower_module(provider_parsed)
-    var consumer_lowering = HirLowering.with_filename("consumer.spl")
-    consumer_lowering.module_surfaces = registry
-    val consumer = consumer_lowering.lower_module(consumer_parsed)
-    expect(provider_lowering.errors.len()).to_equal(0)
-    expect(consumer_lowering.errors.len()).to_equal(0)
+    val provider = _ownership_lower_and_type_module(provider_parsed, "provider.spl", registry)
+    val consumer = _ownership_lower_and_type_module(consumer_parsed, "consumer.spl", registry)
     var options = driver_core_compile_options_default()
     options.mode = CompileMode.Interpret
     val ctx = CompileContext.create(options)

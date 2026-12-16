@@ -1,0 +1,134 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-UNIT
+
+"""
+## Purpose and audience
+
+Purpose: pin that `simple run` (Cranelift JIT lane) keeps a function that is
+named only through an aliased import -- `use m.{f as g}`, a facade's
+`export use m.{f as g}`, or an alias inside a non-entry module -- so the
+program stays on the JIT instead of dropping whole to the interpreter.
+Audience: compiler engineers maintaining `mir/ast_reachability.rs`.
+
+## Operator workflow
+
+1. Run `bin/simple test test/01_unit/compiler/jit_aliased_import_reachability_spec.spl`.
+2. Every scenario must pass; a failure means the AST pruner again drops an
+   alias's source function and the JIT reports an unresolved external symbol.
+
+## Compatibility and limitations
+
+Shells out to the seed binary (`SIMPLE_BIN`, default `bin/simple`): the
+interpreter lane resolves aliases itself and is green on a broken pruner.
+Each probe requires the positive JIT runtime marker, the computed value and
+no `[jit-fallback]` text.
+"""
+
+# doc-path: doc/08_tracking/bug/jit_aliased_import_cross_module_symbol_unresolved_2026-12-15.md
+# @manual: primary
+
+"""
+# Aliased imports must not de-JIT the program
+
+Bug: doc/08_tracking/bug/jit_aliased_import_cross_module_symbol_unresolved_2026-12-15.md
+
+`retain_reachable_ast_functions` keeps an imported function only when a kept
+item names it. A body that calls an aliased import names the ALIAS, while the
+flattened definition carries the SOURCE name, and the import binding markers
+that map one to the other were skipped. The source function was pruned and
+the JIT reported `unresolved external symbol 'inner_f'` (entry alias) or
+`'mid_g'` (alias inside an imported module), e.g. the 11 aliased `sffi_intel`
+imports of `backend_intel_kernels.spl` and the SOSIX
+`directory_pair_check_v1 as sosix_directory_pair_check_v1` re-export reached
+from `frontend_cache_root_admission_v1.spl`.
+"""
+use std.spec.step
+
+use std.spipe.*
+use std.io_runtime.{env_get, write_file, dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
+use test.helpers.backend_mode_probe.{run_backend_probe}
+
+fn simple_binary() -> text:
+    var configured = env_get("SIMPLE_BIN") ?? ""
+    if configured == "":
+        configured = env_get("SIMPLE_BINARY") ?? ""
+    if configured.len() > 0:
+        return configured
+    "bin/simple"
+
+fn stage_package(tag: text) -> text:
+    val root = "build/test_fixtures/jit-alias-{tag}-{getpid()}-{time_now_unix_micros()}"
+    expect(dir_create_all(root + "/src/pkg")).to_equal(true)
+    expect(write_file(root + "/src/pkg/inner.spl", """pub fn inner_f(x: i64) -> i64:
+    x * 2 + 1
+export inner_f
+""")).to_equal(true)
+    expect(write_file(root + "/src/pkg/facade.spl", """export use pkg.inner.{inner_f as facade_g}
+""")).to_equal(true)
+    expect(write_file(root + "/src/pkg/mid.spl", """use pkg.inner.{inner_f as mid_g}
+pub fn run_mid(x: i64) -> i64:
+    mid_g(x) + 100
+export run_mid
+""")).to_equal(true)
+    root
+
+fn run_main(tag: text, source: text) -> (text, text, i64):
+    val root = stage_package(tag)
+    val result = run_backend_probe(simple_binary(), root + "/src/main.spl", source, "jit")
+    val _ = dir_remove_all(root)
+    result
+
+fn expect_jit_value(result: (text, text, i64), value: text):
+    val (stdout, stderr, code) = result
+    val combined = stdout + stderr
+    # Explicit matchers: a bare `expect <bool>` passes vacuously after
+    # run_backend_probe has called the imported `expect(...)` (see
+    # doc/08_tracking/bug/db/spec_bare_expect_vacuous_after_imported_expect_call_2026-12-15.sdn).
+    expect(code).to_equal(0)
+    expect(stdout.contains(value)).to_equal(true)
+    expect(combined.contains("[jit-fallback]")).to_equal(false)
+    expect(combined.contains("unresolved external symbol")).to_equal(false)
+
+describe "aliased import keeps its source function on the JIT lane":
+    # @manual scenario evidence
+
+    it "entry-module alias (use m with f as g)":
+        # @req: REQ-SSPEC-UNIT
+        val src = """use pkg.inner.{inner_f as local_g}
+
+fn main():
+    print(local_g(20))
+"""
+        expect_jit_value(run_main("entry", src), "41")
+
+    it "facade re-export alias (export use m with f as g)":
+        # @req: REQ-SSPEC-UNIT
+        val src = """use pkg.facade.{facade_g}
+
+fn main():
+    print(facade_g(20))
+"""
+        expect_jit_value(run_main("facade", src), "41")
+
+    it "alias inside a non-entry module":
+        # @req: REQ-SSPEC-UNIT
+        val src = """use pkg.mid.{run_mid}
+
+fn main():
+    print(run_mid(20))
+"""
+        expect_jit_value(run_main("mid", src), "141")
+
+    it "the SOSIX directory-pair alias re-export links":
+        # @req: REQ-SSPEC-UNIT
+        # The call is never taken: its extern has no runtime backing (a
+        # separate gap); the JIT only has to LINK the aliased source fn.
+        val src = """use std.nogc_async_mut.sosix.directory_roots_v1.{sosix_directory_pair_check_v1}
+
+fn main():
+    val n = 0
+    if n > 0:
+        val _ = sosix_directory_pair_check_v1("/a", "/b")
+    print("linked")
+"""
+        expect_jit_value(run_main("sosix", src), "linked")

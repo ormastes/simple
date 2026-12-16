@@ -7,6 +7,7 @@ use std.common.crypto.sha256.{sha256_text}
 use std.nogc_sync_mut.io.snapshot_links.{snapshot_symlink_create_nofollow_v1}
 use compiler.driver.driver_build.native_full_inventory_sources.{NativeFullInventorySourcesV1}
 use compiler.driver.driver_admitted_epoch.*
+use compiler.driver.driver_entry_closure_core.{_driver_collect_explicit_compiler_source, _driver_collect_requested_entry_source}
 use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
 use compiler.driver.driver_admitted_compile.{driver_admitted_epoch_compile_v1}
 use compiler.driver.driver_source_loading.{_driver_cached_entry_source_scan,
@@ -373,4 +374,117 @@ describe "persistent admitted source epoch":
         expect(rows).to_equal(3)
         expect(reads).to_be_greater_than(2)
         driver_admitted_epoch_end_v1(owner).unwrap()
+        epoch_test_restore(saved)
+
+describe "Frozen admitted entry":
+    it "scans the captured source after replacement and releases it before the next task":
+        val saved = epoch_test_save()
+        val identity = epoch_test_directory("frozen") + "/main.spl"
+        val code = "fn main() -> i64: 7\n"
+        val owner = driver_admitted_epoch_begin_v1(epoch_test_publish([identity], [code])).unwrap()
+        val path = driver_admitted_epoch_frozen_task_begin_v1(owner, identity, code).unwrap()
+        expect(file_write(path, "fn main() -> i64: 8\n")).to_be(true)
+        driver_entry_scan_cache_reset()
+        val (loaded, _, _, _) = _driver_cached_entry_source_scan(path)
+        expect(loaded).to_equal(code)
+        expect(driver_admitted_epoch_task_finish_v1(owner).is_ok()).to_be(true)
+        expect(driver_admitted_epoch_task_begin_v1(owner, identity).is_ok()).to_be(true)
+        val (changed, _, _, _) = _driver_cached_entry_source_scan(path)
+        driver_entry_scan_cache_release()
+        expect(changed).to_equal("")
+        expect(driver_admitted_epoch_task_finish_v1(owner).is_err()).to_be(true)
+        expect(driver_admitted_epoch_end_v1(owner).is_err()).to_be(true)
+        epoch_test_restore(saved)
+
+    it "rejects a same-length substitution before starting the task":
+        val saved = epoch_test_save()
+        val identity = epoch_test_directory("substitute") + "/entry.spl"
+        val owner = driver_admitted_epoch_begin_v1(epoch_test_publish([identity], ["pass"])).unwrap()
+        val result = driver_admitted_epoch_frozen_task_begin_v1(owner, identity, "fail")
+        expect(result.unwrap_err()).to_equal("admitted-epoch-source-content-mismatch")
+        expect(driver_admitted_epoch_task_active_v1()).to_be(false)
+        expect(driver_admitted_epoch_end_v1(owner).is_err()).to_be(true)
+        epoch_test_restore(saved)
+
+    it "retains live verification of other admitted files":
+        val saved = epoch_test_save()
+        val dir = epoch_test_directory("sibling")
+        val entry = dir + "/main.spl"
+        val dep = dir + "/dep.spl"
+        val owner = driver_admitted_epoch_begin_v1(epoch_test_publish([entry, dep], ["", "pass"])).unwrap()
+        val path = driver_admitted_epoch_frozen_task_begin_v1(owner, entry, "").unwrap()
+        expect(driver_admitted_epoch_read_v1(path, path).unwrap()).to_equal("")
+        val sibling = epoch_test_root() + "/" + dep
+        expect(file_write(sibling, "fail")).to_be(true)
+        expect(driver_admitted_epoch_read_v1(sibling, sibling).is_err()).to_be(true)
+        expect(driver_admitted_epoch_task_finish_v1(owner).is_err()).to_be(true)
+        expect(driver_admitted_epoch_end_v1(owner).is_err()).to_be(true)
+        epoch_test_restore(saved)
+
+    it "loads the original entry bytes into the compiler context after replacement":
+        val saved = epoch_test_save()
+        val dir = epoch_test_directory("captured-load")
+        val entry = dir + "/main.spl"
+        val code = "fn main() -> i64: 17\n"
+        val owner = driver_admitted_epoch_begin_v1(epoch_test_publish([entry], [code])).unwrap()
+        val path = driver_admitted_epoch_frozen_task_begin_v1(owner, entry, code).unwrap()
+        expect(file_write(path, "fn main() -> i64: missing_entry()\n")).to_be(true)
+        var options = driver_core_compile_options_default()
+        options.input_files = [path]
+        options.bootstrap_input_count = 0
+        var driver = compiler_driver_create(options)
+        driver.ctx.config["compiler_source_entry"] = path
+        val (ctx, accepted) = driver.load_sources_impl()
+        var seen = false
+        for source in ctx.sources:
+            if source.path == path:
+                seen = true
+                expect(source.content).to_equal(code)
+        val finished = driver_admitted_epoch_task_finish_v1(owner)
+        val ended = driver_admitted_epoch_end_v1(owner)
+        epoch_test_restore(saved)
+        expect(accepted).to_be(true)
+        expect(seen).to_be(true)
+        expect(finished.is_ok()).to_be(true)
+        expect(ended.is_ok()).to_be(true)
+
+    it "rejects substituted bytes at the diagnostic compile boundary":
+        val saved = epoch_test_save()
+        val dir = epoch_test_directory("captured-reject")
+        val entry = dir + "/main.spl"
+        val owner = driver_admitted_epoch_begin_v1(epoch_test_publish([entry], ["pass"])).unwrap()
+        var options = driver_core_compile_options_default()
+        options.mode = CompileMode.Aot
+        options.output_format = OutputFormat.Smf
+        options.backend = "llvm"
+        options.cli_mode_text = "aot"
+        options.output_file = Some(epoch_test_root() + "/" + dir + "/captured.smf")
+        val compiled = driver_admitted_epoch_compile_v1(owner, entry, options, Some("fail"))
+        val ended = driver_admitted_epoch_end_v1(owner)
+        epoch_test_restore(saved)
+        expect(compiled.unwrap_err()).to_equal("admitted-epoch-source-content-mismatch")
+        expect(ended.is_err()).to_be(true)
+
+    it "loads verified aliases without discarding a dependency scan":
+        val saved = epoch_test_save()
+        val dir = epoch_test_directory("alias-only")
+        val identity = dir + "/item.spl"
+        val code = "use std.first\nfn item() -> i64: 1\n"
+        val owner = driver_admitted_epoch_begin_v1(epoch_test_publish([identity], [code])).unwrap()
+        val path = driver_admitted_epoch_task_begin_v1(owner, identity).unwrap()
+        driver_entry_scan_cache_reset()
+        val explicit = _driver_collect_explicit_compiler_source(path)
+        val requested = _driver_collect_requested_entry_source(path)
+        expect(explicit[0].content).to_equal(code)
+        expect(requested[0].content).to_equal(code)
+        expect(driver_entry_scan_cache_scan_count()).to_equal(0)
+        val (loaded, imports, _, _) = _driver_cached_entry_source_scan(path)
+        expect(loaded).to_equal(code)
+        expect(imports).to_equal(["std.first"])
+        expect(driver_entry_scan_cache_scan_count()).to_equal(1)
+        expect(file_write(path, code.replace(": 1", ": 2"))).to_be(true)
+        expect(_driver_collect_explicit_compiler_source(path).len()).to_equal(0)
+        expect(driver_admitted_epoch_error_v1()).to_equal("admitted-epoch-source-content-mismatch")
+        expect(driver_admitted_epoch_task_finish_v1(owner).is_err()).to_be(true)
+        expect(driver_admitted_epoch_end_v1(owner).is_err()).to_be(true)
         epoch_test_restore(saved)

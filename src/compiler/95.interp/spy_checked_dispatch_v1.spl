@@ -6,15 +6,17 @@
 # reason: Interpreter checked dispatch table operating on activation epochs, pool slots, and scalar i64 ops.
 
 use std.common.rt_base.semantic_origin_v1.{
-    SemanticBuildIdV1, SemanticOriginV1, MirCheckOpKindV1
+    SemanticBuildIdV1, SemanticOriginV1, MirCheckOpKindV1, mir_check_op_kind_code_v1
 }
 use std.common.rt_base.checked_ops_v1.{
     CheckedOpErrorKindV1, CheckedI64OutcomeV1, CheckedPoolReadOutcomeV1, CheckedMaskOutcomeV1,
     check_object_generation_v1, check_extent_bounds_v1, check_i64_div_v1, check_i64_add_v1,
-    check_i64_sub_v1, check_i64_mul_v1, check_i64_shl_v1, check_masked_lanes_v1,
-    checked_op_error_name_v1
+    check_i64_sub_v1, check_i64_mul_v1, check_i64_shl_v1, check_i64_shr_v1,
+    check_masked_lanes_v1, checked_op_error_name_v1
 }
-use std.common.trace.sanitizer_profile_v1.{SanitizerFamilyV1}
+use std.common.trace.sanitizer_profile_v1.{
+    SanitizerFamilyV1, sanitizer_family_name_v1, sanitizer_family_from_name_v1
+}
 use std.common.trace.spy_session_contract_v1.{
     SpyFindingV1, SpyVerdictV1, SpyExecutionStatusV1, spy_evaluate_verdict_v1
 }
@@ -30,7 +32,7 @@ pub struct SpyInterpPoolSlotV1:
     extent_bytes: i64
     payload_value: i64
 
-pub struct SpyInterpPlanSnapshotV1:
+pub class SpyInterpPlanSnapshotV1:
     run_id: text
     active: bool
     activation_epoch: u64
@@ -45,6 +47,13 @@ pub struct SpyInterpPlanSnapshotV1:
     findings: [SpyFindingV1]
     dropped_reports: u64
     next_seq: u64
+    checked_fn_runs: [text]
+    execir_fn_runs: [text]
+    exercised_sites: u64
+    suppressed_keys: [text]
+    suppression_notes: [text]
+    suppressed_hits: u64
+    witness_id_opt: text?
 
 pub fn spy_interp_plan_new_v1(
     run_id: text,
@@ -69,19 +78,104 @@ pub fn spy_interp_plan_new_v1(
         first_finding: None,
         findings: [],
         dropped_reports: 0,
-        next_seq: 1
+        next_seq: 1,
+        checked_fn_runs: [],
+        execir_fn_runs: [],
+        exercised_sites: 0,
+        suppressed_keys: [],
+        suppression_notes: [],
+        suppressed_hits: 0,
+        witness_id_opt: None
     )
 
+pub fn spy_interp_plan_from_family_names_v1(
+    run_id: text,
+    activation_epoch: u64,
+    module_filter: text,
+    selected_functions: [text],
+    family_names: [text],
+    pre_attach_unknown: bool,
+    stop_before_effect: bool,
+    max_findings: i64
+) -> SpyInterpPlanSnapshotV1:
+    var fams: [SanitizerFamilyV1] = []
+    for raw_name in family_names:
+        if val f = sanitizer_family_from_name_v1(raw_name):
+            var dup = false
+            for existing in fams:
+                if existing == f:
+                    dup = true
+            if not dup:
+                fams.push(f)
+    val plan = spy_interp_plan_new_v1(
+        run_id,
+        activation_epoch,
+        module_filter,
+        selected_functions,
+        fams,
+        pre_attach_unknown,
+        max_findings
+    )
+    plan.stop_before_effect = stop_before_effect
+    plan
+
 pub fn spy_interp_plan_disable_v1(plan: SpyInterpPlanSnapshotV1) -> SpyInterpPlanSnapshotV1:
-    var next = plan
-    next.active = false
-    next
+    SpyInterpPlanSnapshotV1(
+        run_id: plan.run_id,
+        active: false,
+        activation_epoch: plan.activation_epoch,
+        module_filter: plan.module_filter,
+        selected_functions: plan.selected_functions,
+        families: plan.families,
+        pre_attach_unknown: plan.pre_attach_unknown,
+        stop_before_effect: plan.stop_before_effect,
+        max_findings: plan.max_findings,
+        slots: plan.slots,
+        first_finding: plan.first_finding,
+        findings: plan.findings,
+        dropped_reports: plan.dropped_reports,
+        next_seq: plan.next_seq,
+        checked_fn_runs: plan.checked_fn_runs,
+        execir_fn_runs: plan.execir_fn_runs,
+        exercised_sites: plan.exercised_sites,
+        suppressed_keys: plan.suppressed_keys,
+        suppression_notes: plan.suppression_notes,
+        suppressed_hits: plan.suppressed_hits,
+        witness_id_opt: plan.witness_id_opt
+    )
 
 pub fn spy_interp_plan_reenable_v1(plan: SpyInterpPlanSnapshotV1, new_epoch: u64) -> SpyInterpPlanSnapshotV1:
-    var next = plan
-    next.active = true
-    next.activation_epoch = new_epoch
-    next
+    SpyInterpPlanSnapshotV1(
+        run_id: plan.run_id,
+        active: true,
+        activation_epoch: new_epoch,
+        module_filter: plan.module_filter,
+        selected_functions: plan.selected_functions,
+        families: plan.families,
+        pre_attach_unknown: plan.pre_attach_unknown,
+        stop_before_effect: plan.stop_before_effect,
+        max_findings: plan.max_findings,
+        slots: plan.slots,
+        first_finding: plan.first_finding,
+        findings: plan.findings,
+        dropped_reports: plan.dropped_reports,
+        next_seq: plan.next_seq,
+        checked_fn_runs: plan.checked_fn_runs,
+        execir_fn_runs: plan.execir_fn_runs,
+        exercised_sites: plan.exercised_sites,
+        suppressed_keys: plan.suppressed_keys,
+        suppression_notes: plan.suppression_notes,
+        suppressed_hits: plan.suppressed_hits,
+        witness_id_opt: plan.witness_id_opt
+    )
+
+pub fn spy_interp_plan_set_witness_v1(plan: SpyInterpPlanSnapshotV1, wid: text?):
+    plan.witness_id_opt = wid
+
+pub fn spy_interp_add_suppression_v1(plan: SpyInterpPlanSnapshotV1, fn_name: text, family_name: text, reason: text):
+    val key = "{fn_name}:{family_name}"
+    plan.suppressed_keys.push(key)
+    plan.suppression_notes.push(reason)
 
 fn _is_never_checked_module(module_name: text) -> bool:
     (module_name.starts_with("common.trace.") or
@@ -104,6 +198,54 @@ pub fn spy_interp_fn_selected_v1(plan_opt: SpyInterpPlanSnapshotV1?, module_name
                 return true
         return false
     false
+
+pub fn spy_interp_family_enabled_for_fn_v1(
+    plan_opt: SpyInterpPlanSnapshotV1?,
+    module_name: text,
+    fn_name: text,
+    fam: SanitizerFamilyV1,
+    is_required_lang_check: bool
+) -> bool:
+    if not spy_interp_fn_selected_v1(plan_opt, module_name, fn_name):
+        return false
+    if val plan = plan_opt:
+        var fam_active = false
+        for f in plan.families:
+            if f == fam:
+                fam_active = true
+                break
+        if not fam_active:
+            return is_required_lang_check
+        val fam_name = sanitizer_family_name_v1(fam)
+        var suppressed = false
+        for sk in plan.suppressed_keys:
+            if sk == "{fn_name}:{fam_name}" or sk == "*:{fam_name}":
+                suppressed = true
+                break
+            val cp = sk.index_of(":")
+            if cp >= 0:
+                val s_fn = sk.substring(0, cp)
+                val s_fam = sk.substring(cp + 1, sk.byte_len())
+                if s_fam == fam_name and (s_fn == fn_name or fn_name.ends_with(".{s_fn}")):
+                    suppressed = true
+                    break
+        if suppressed:
+            plan.suppressed_hits = plan.suppressed_hits + 1
+            if is_required_lang_check:
+                return true
+            return false
+        return true
+    false
+
+pub fn spy_interp_record_fn_route_v1(plan_opt: SpyInterpPlanSnapshotV1?, fn_name: text, route: InterpEngineRouteV1):
+    if val plan = plan_opt:
+        if not plan.active:
+            return
+        match route:
+            case InterpEngineRouteV1.CheckedTreeWalk:
+                plan.checked_fn_runs.push(fn_name)
+            case InterpEngineRouteV1.ExecIrFastPath:
+                plan.execir_fn_runs.push(fn_name)
 
 pub fn spy_interp_select_route_v1(
     execir_enabled: bool,
@@ -172,6 +314,7 @@ pub fn spy_interp_check_pool_read_v1(
     witness_id: text?
 ) -> (CheckedPoolReadOutcomeV1, i64?):
     # Pre-effect check: stale generation records finding BEFORE any payload read and returns payload=nil (REQ-JNT-001).
+    plan.exercised_sites = plan.exercised_sites + 1
     var i: i64 = 0
     while i < plan.slots.len():
         val slot = plan.slots[i]
@@ -199,7 +342,7 @@ pub fn spy_interp_check_pool_read_v1(
                     failing_offset: Some(offset),
                     failing_width: Some(width),
                     failing_lane: None,
-                    witness_id: witness_id,
+                    witness_id: if witness_id.is_some(): witness_id else: plan.witness_id_opt,
                     payload_exposed: false
                 )
                 _record_interp_finding(plan, f)
@@ -228,7 +371,7 @@ pub fn spy_interp_check_pool_read_v1(
                     failing_offset: Some(offset),
                     failing_width: Some(width),
                     failing_lane: None,
-                    witness_id: witness_id,
+                    witness_id: if witness_id.is_some(): witness_id else: plan.witness_id_opt,
                     payload_exposed: false
                 )
                 _record_interp_finding(plan, f)
@@ -282,6 +425,7 @@ pub fn spy_interp_check_masked_gather_v1(
     buffer_extent_bytes: i64,
     origin: SemanticOriginV1
 ) -> CheckedMaskOutcomeV1:
+    plan.exercised_sites = plan.exercised_sites + 1
     val m_out = check_masked_lanes_v1(indices, mask_bits, elem_width_bytes, buffer_extent_bytes)
     if not m_out.ok:
         val seq = plan.next_seq
@@ -305,10 +449,190 @@ pub fn spy_interp_check_masked_gather_v1(
             failing_offset: None,
             failing_width: Some(elem_width_bytes),
             failing_lane: Some(m_out.first_failing_lane as u32),
-            witness_id: None,
+            witness_id: plan.witness_id_opt,
             payload_exposed: false
         ))
     m_out
+
+pub fn spy_interp_check_i64_binop_v1(
+    plan: SpyInterpPlanSnapshotV1,
+    op_name: text,
+    left: i64,
+    right: i64,
+    origin: SemanticOriginV1
+) -> CheckedI64OutcomeV1:
+    plan.exercised_sites = plan.exercised_sites + 1
+    val out = match op_name:
+        case "Add": check_i64_add_v1(left, right)
+        case "Sub": check_i64_sub_v1(left, right)
+        case "Mul": check_i64_mul_v1(left, right)
+        case "Div": check_i64_div_v1(left, right)
+        case "Rem" | "Mod":
+            val d = check_i64_div_v1(left, right)
+            if d.ok:
+                CheckedI64OutcomeV1(ok: true, value: left % right, error: CheckedOpErrorKindV1.None_)
+            else:
+                d
+        case "Shl": check_i64_shl_v1(left, right)
+        case "Shr": check_i64_shr_v1(left, right)
+        case _:
+            CheckedI64OutcomeV1(ok: true, value: 0, error: CheckedOpErrorKindV1.None_)
+    if not out.ok:
+        val prop_id = match out.error:
+            case CheckedOpErrorKindV1.DivideByZero | CheckedOpErrorKindV1.SignedMinDivNegOne: "ARITH-DIV-01"
+            case CheckedOpErrorKindV1.ShiftOutOfRange: "ARITH-SHIFT-01"
+            case _: "ARITH-OVERFLOW-01"
+        val seq = plan.next_seq
+        plan.next_seq = seq + 1
+        _record_interp_finding(plan, SpyFindingV1(
+            run_id: plan.run_id,
+            producer_id: "mir_interpreter",
+            producer_version: "1.0.0",
+            producer_incarnation: 1,
+            producer_seq: seq,
+            clock_ticks: None,
+            property_id: prop_id,
+            category: "undefined.{checked_op_error_name_v1(out.error)}",
+            severity: "error",
+            origin: origin,
+            actual_site: None,
+            runtime_epoch: Some(plan.activation_epoch as i64),
+            context_id: 1,
+            expected_generation: None,
+            observed_generation: None,
+            failing_offset: None,
+            failing_width: Some(8),
+            failing_lane: None,
+            witness_id: plan.witness_id_opt,
+            payload_exposed: false
+        ))
+    out
+
+pub fn spy_interp_record_uninit_local_v1(
+    plan: SpyInterpPlanSnapshotV1,
+    local_id: i64,
+    op_name: text,
+    origin: SemanticOriginV1
+):
+    plan.exercised_sites = plan.exercised_sites + 1
+    val seq = plan.next_seq
+    plan.next_seq = seq + 1
+    _record_interp_finding(plan, SpyFindingV1(
+        run_id: plan.run_id,
+        producer_id: "mir_interpreter",
+        producer_version: "1.0.0",
+        producer_incarnation: 1,
+        producer_seq: seq,
+        clock_ticks: None,
+        property_id: "MEM-UNINIT-LOCAL-01",
+        category: if plan.pre_attach_unknown: "memory.pre_attach_unknown_local" else: "memory.uninitialized_local",
+        severity: "error",
+        origin: origin,
+        actual_site: None,
+        runtime_epoch: Some(plan.activation_epoch as i64),
+        context_id: 1,
+        expected_generation: None,
+        observed_generation: None,
+        failing_offset: Some(local_id),
+        failing_width: Some(8),
+        failing_lane: None,
+        witness_id: plan.witness_id_opt,
+        payload_exposed: false
+    ))
+
+pub fn spy_interp_record_bounds_fault_v1(
+    plan: SpyInterpPlanSnapshotV1,
+    index: i64,
+    length: i64,
+    op_name: text,
+    origin: SemanticOriginV1
+):
+    plan.exercised_sites = plan.exercised_sites + 1
+    val seq = plan.next_seq
+    plan.next_seq = seq + 1
+    _record_interp_finding(plan, SpyFindingV1(
+        run_id: plan.run_id,
+        producer_id: "mir_interpreter",
+        producer_version: "1.0.0",
+        producer_incarnation: 1,
+        producer_seq: seq,
+        clock_ticks: None,
+        property_id: "ADDR-BOUNDS-01",
+        category: "address.out_of_bounds",
+        severity: "error",
+        origin: origin,
+        actual_site: None,
+        runtime_epoch: Some(plan.activation_epoch as i64),
+        context_id: 1,
+        expected_generation: Some(length),
+        observed_generation: Some(index),
+        failing_offset: Some(index),
+        failing_width: Some(8),
+        failing_lane: None,
+        witness_id: plan.witness_id_opt,
+        payload_exposed: false
+    ))
+
+pub fn spy_interp_plan_finding_count_v1(plan: SpyInterpPlanSnapshotV1) -> i64:
+    plan.findings.len()
+
+pub fn spy_interp_plan_checked_run_count_v1(plan: SpyInterpPlanSnapshotV1) -> i64:
+    plan.checked_fn_runs.len()
+
+pub fn spy_interp_plan_execir_run_count_v1(plan: SpyInterpPlanSnapshotV1) -> i64:
+    plan.execir_fn_runs.len()
+
+pub fn spy_interp_plan_exercised_sites_v1(plan: SpyInterpPlanSnapshotV1) -> i64:
+    plan.exercised_sites as i64
+
+pub fn spy_interp_plan_suppressed_hits_v1(plan: SpyInterpPlanSnapshotV1) -> i64:
+    plan.suppressed_hits as i64
+
+pub fn spy_interp_plan_dropped_reports_v1(plan: SpyInterpPlanSnapshotV1) -> i64:
+    plan.dropped_reports as i64
+
+fn _sanitize_wire_field(s: text) -> text:
+    s.replace("\t", " ").replace("\n", " ").replace("\r", " ")
+
+pub fn spy_finding_encode_wire_record_v1(f: SpyFindingV1) -> text:
+    val op_c = mir_check_op_kind_code_v1(f.origin.op_kind).value as i64
+    val ep_s = if val v = f.runtime_epoch: "{v}" else: ""
+    val exp_s = if val v = f.expected_generation: "{v}" else: ""
+    val obs_s = if val v = f.observed_generation: "{v}" else: ""
+    val off_s = if val v = f.failing_offset: "{v}" else: ""
+    val wid_s = if val v = f.failing_width: "{v}" else: ""
+    val lane_s = if val v = f.failing_lane: "{v}" else: ""
+    val w_s = if val w = f.witness_id: _sanitize_wire_field(w) else: ""
+    val expd_s = if f.payload_exposed: "true" else: "false"
+    val cols: [text] = [
+        _sanitize_wire_field(f.run_id),
+        _sanitize_wire_field(f.producer_id),
+        "{f.producer_seq}",
+        _sanitize_wire_field(f.property_id),
+        _sanitize_wire_field(f.category),
+        _sanitize_wire_field(f.severity),
+        _sanitize_wire_field(f.origin.module_name),
+        _sanitize_wire_field(f.origin.canonical_fn),
+        _sanitize_wire_field(f.origin.source_file),
+        "{f.origin.line}",
+        "{f.origin.column}",
+        "{op_c}",
+        ep_s,
+        exp_s,
+        obs_s,
+        off_s,
+        wid_s,
+        lane_s,
+        w_s,
+        expd_s
+    ]
+    cols.join("\t")
+
+pub fn spy_interp_plan_export_records_v1(plan: SpyInterpPlanSnapshotV1) -> [text]:
+    var out: [text] = []
+    for f in plan.findings:
+        out.push(spy_finding_encode_wire_record_v1(f))
+    out
 
 pub fn spy_interp_plan_verdict_v1(plan: SpyInterpPlanSnapshotV1, expect_defect: bool) -> SpyVerdictV1:
     spy_evaluate_verdict_v1(
@@ -322,6 +646,6 @@ pub fn spy_interp_plan_verdict_v1(plan: SpyInterpPlanSnapshotV1, expect_defect: 
         plan.pre_attach_unknown,
         false,
         false,
-        0,
+        plan.exercised_sites,
         expect_defect
     )

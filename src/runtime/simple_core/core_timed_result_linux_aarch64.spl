@@ -1,0 +1,139 @@
+# Private result materialization for Linux AArch64 process capture. This
+# leaf consumes no process or stream handles and exports no legacy entry.
+@when(os="linux"):
+@when(arch="aarch64"):
+
+@unsafe(reason: "read only within the controller's live stderr span", capabilities: [ffi, raw_ptr])
+extern fn spl_load_u8(ptr: i64, offset: i64) -> i64
+@unsafe(reason: "store one word in the owned lowered tuple allocation", capabilities: [ffi, raw_ptr])
+extern fn spl_store_i64(ptr: i64, offset: i64, value: i64)
+@unsafe(reason: "make a managed copy of exactly the supplied text bytes", capabilities: [ffi, raw_ptr])
+extern fn rt_string_new(bytes: i64, length: i64) -> i64
+@unsafe(reason: "release a fresh string whose result could not be published", capabilities: [ffi, raw_ptr])
+extern fn rt_string_free(value: i64) -> i64
+@unsafe(reason: "reserve the legacy tagged result container", capabilities: [ffi, raw_ptr])
+extern fn rt_array_new(capacity: i64) -> i64
+@unsafe(reason: "publish a slot to a fresh result array", capabilities: [ffi, raw_ptr])
+extern fn rt_array_push(array: i64, value: i64) -> i8
+@unsafe(reason: "borrow a result slot while the shallow array is alive", capabilities: [ffi, raw_ptr])
+extern fn rt_array_get(array: i64, index: i64) -> i64
+@unsafe(reason: "release the legacy container without freeing its string slots", capabilities: [ffi, raw_ptr])
+extern fn rt_array_free(array: i64)
+@unsafe(reason: "box the legacy array's scalar exit status", capabilities: [ffi])
+extern fn rt_value_int(value: i64) -> i64
+@unsafe(reason: "unbox the scalar for the machine tuple's last word", capabilities: [ffi])
+extern fn rt_value_as_int(value: i64) -> i64
+@unsafe(reason: "allocate the raw 24-byte lowered tuple with the runtime owner", capabilities: [ffi, raw_ptr])
+extern fn rt_alloc(size: i64) -> i64
+
+@always_inline
+fn timed_result_byte(bytes: i64, offset: i64) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]): spl_load_u8(bytes, offset)
+
+fn timed_result_prefix_word(bytes: i64, offset: i64, word: i64, count: i64) -> bool:
+    var index = 0
+    while index < count:
+        if timed_result_byte(bytes, offset + index) != ((word >> (index * 8)) & 255):
+            return false
+        index = index + 1
+    true
+
+# Match the original strstr on "rt_process_run_timeout execvp", including
+# its first-NUL boundary, even though the returned text keeps all bytes.
+fn timed_result_exec_diagnostic(stderr: i64, length: i64) -> bool:
+    var offset = 0
+    while offset <= length - 29:
+        val byte = timed_result_byte(stderr, offset)
+        if byte == 0: return false
+        if byte == 114 and
+                timed_result_prefix_word(stderr, offset, 7305805557827335282, 8) and
+                timed_result_prefix_word(stderr, offset + 8, 8385542481896239987, 8) and
+                timed_result_prefix_word(stderr, offset + 16, 7286952244814376297, 8) and
+                timed_result_prefix_word(stderr, offset + 24, 483022562680, 5):
+            return true
+        offset = offset + 1
+    false
+
+# The controller supplies a valid started-child wait status only when
+# the legacy capture would consume it. Deadline, poll/wait failure and
+# pre-child failure set use_exit_status=false. Per-stream read errors and
+# inherited-descriptor cleanup alone do not override a normal exit code.
+fn timed_result_code(wait_status: i64, use_exit_status: bool, stderr: i64, stderr_len: i64) -> i64:
+    if not use_exit_status or (wait_status & 127) != 0:
+        return -1
+    val exit_code = (wait_status >> 8) & 255
+    if exit_code == 127 and timed_result_exec_diagnostic(stderr, stderr_len):
+        return -1
+    exit_code
+
+fn timed_result_span_valid(bytes: i64, length: i64) -> bool:
+    length >= 0 and (length == 0 or bytes > 0)
+
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_result_pack_array_v1(stdout: i64, stdout_len: i64, stderr: i64, stderr_len: i64, wait_status: i64, use_exit_status: bool) -> i64:
+    if not timed_result_span_valid(stdout, stdout_len) or not timed_result_span_valid(stderr, stderr_len):
+        return 0
+    val code = timed_result_code(wait_status, use_exit_status, stderr, stderr_len)
+    process_result_array(stdout, stdout_len, stderr, stderr_len, code)
+
+# The untimed POSIX caller has already decoded the status. Even a 127
+# accompanied by the timed exec diagnostic must survive unchanged.
+pub fn core_untimed_result_pack_array_v1(stdout: i64, stdout_len: i64, stderr: i64, stderr_len: i64, code: i64) -> i64:
+    if not timed_result_span_valid(stdout, stdout_len) or not timed_result_span_valid(stderr, stderr_len):
+        return 0
+    process_result_array(stdout, stdout_len, stderr, stderr_len, code)
+
+@representation_boundary(kind: "ffi", reason: "copy raw capture spans into an owned tagged result array", reviewers: ["codex"], capabilities: ["ffi", "raw_ptr"])
+fn process_result_array(stdout: i64, stdout_len: i64, stderr: i64, stderr_len: i64, code: i64) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val array = rt_array_new(3)
+        if array <= 0: return 0
+        val out_text = rt_string_new(stdout, stdout_len)
+        if out_text == 3:
+            rt_array_free(array)
+            return 0
+        val err_text = rt_string_new(stderr, stderr_len)
+        if err_text == 3:
+            rt_array_free(array)
+            rt_string_free(out_text)
+            return 0
+        if rt_array_push(array, out_text) != 1 or rt_array_push(array, err_text) != 1 or
+                rt_array_push(array, rt_value_int(code)) != 1:
+            rt_array_free(array)
+            rt_string_free(out_text)
+            rt_string_free(err_text)
+            return 0
+        array
+
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_result_pack_tuple_v1(stdout: i64, stdout_len: i64, stderr: i64, stderr_len: i64, wait_status: i64, use_exit_status: bool) -> *mut u8:
+    val array = core_timed_result_pack_array_v1(stdout, stdout_len, stderr, stderr_len, wait_status, use_exit_status)
+    process_result_take_tuple(array)
+
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_untimed_result_pack_tuple_v1(stdout: i64, stdout_len: i64, stderr: i64, stderr_len: i64, code: i64) -> *mut u8:
+    val array = core_untimed_result_pack_array_v1(stdout, stdout_len, stderr, stderr_len, code)
+    process_result_take_tuple(array)
+
+@representation_boundary(kind: "ffi", reason: "transfer two string words from a shallow array to a raw lowered tuple", reviewers: ["codex"], capabilities: ["ffi", "raw_ptr"])
+fn process_result_take_tuple(array: i64) -> *mut u8:
+    if array <= 0: return 0 as *mut u8
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val tuple = rt_alloc(24)
+        val out_text = rt_array_get(array, 0)
+        val err_text = rt_array_get(array, 1)
+        if tuple <= 0:
+            rt_array_free(array)
+            rt_string_free(out_text)
+            rt_string_free(err_text)
+            return 0 as *mut u8
+        spl_store_i64(tuple, 0, out_text)
+        spl_store_i64(tuple, 8, err_text)
+        spl_store_i64(tuple, 16, rt_value_as_int(rt_array_get(array, 2)))
+        rt_array_free(array)
+        tuple as *mut u8
+@end
+@end

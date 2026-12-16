@@ -1,0 +1,245 @@
+# Private synchronous timed capture over an already initialized pure
+# Linux AArch64 owner. The slot owns the frame from before spawn through
+# a settled result or durable handoff. Caller cancellation is excluded
+# while its reserved slot is held.
+@when(os="linux"):
+@when(arch="aarch64"):
+
+@unsafe(reason: "reserve aligned poll and clock scratch before admitting a worker", capabilities: [ffi, raw_ptr])
+extern fn calloc(count: u64, size: u64) -> *mut u8
+@unsafe(reason: "release private foreground scratch which no worker borrowed", capabilities: [ffi, raw_ptr])
+extern fn free(storage: *mut u8)
+@unsafe(reason: "construct the current relative settlement retry interval", capabilities: [ffi, raw_ptr])
+extern fn spl_store_i64(ptr: i64, offset: i64, value: i64)
+@unsafe(reason: "read the idle poll observation from the third scratch word", capabilities: [ffi, raw_ptr])
+extern fn spl_load_i64(ptr: i64, offset: i64) -> i64
+@unsafe(reason: "read the native error of the immediately preceding sleep", capabilities: [ffi, raw_ptr])
+extern fn spl_load_u8(ptr: i64, offset: i64) -> i64
+@unsafe(reason: "wait one bounded retry interval without reading stopped streams", capabilities: [ffi, raw_ptr])
+extern fn nanosleep(request: *const u8, remainder: *mut u8) -> i32
+@unsafe(reason: "borrow the immediate thread-local libc sleep error", capabilities: [ffi, raw_ptr])
+extern fn __errno_location() -> *const u8
+@unsafe(reason: "stop if the reserved live controller cannot be released or durably transferred", capabilities: [ffi])
+extern fn _exit(code: i32)
+
+extern fn core_timed_late_slot_reserve_v1() -> i64
+extern fn core_timed_late_slot_frame_v1(slot: i64) -> i64
+extern fn core_timed_late_slot_handoff_v1(slot: i64) -> bool
+extern fn core_timed_owner_now_v1(stamp: i64) -> i64
+extern fn core_timed_metrics_capture_enter_v1() -> bool
+extern fn core_timed_controller_start_owned_v1(frame: i64, path: i64, argv: i64, argc: i64, input: i64, timeout_ms: i64) -> i64
+extern fn core_timed_controller_start_execvp_v1(frame: i64, command: i64, argv: i64, argc: i64, input: i64, timeout_ms: i64) -> i64
+extern fn core_timed_controller_spawn_refused_v1(frame: i64, started: i64) -> bool
+extern fn core_timed_controller_run_deadline_v1(frame: i64) -> i64
+extern fn core_timed_controller_reader_fd_v1(frame: i64, is_stderr: bool) -> i64
+extern fn core_timed_controller_poll_wait_v1(frame: i64, scratch: i64, wait_ms: i64, forced: bool) -> i64
+extern fn core_timed_controller_leader_state_v1(frame: i64) -> i64
+extern fn core_timed_controller_reader_grace_v1(frame: i64) -> bool
+extern fn core_timed_controller_descendant_grace_v1(frame: i64) -> bool
+extern fn core_timed_controller_poll_idle_v1(frame: i64, scratch: i64, wait_ms: i64) -> i64
+extern fn core_timed_controller_collect_v1(frame: i64) -> i64
+extern fn core_timed_controller_metrics_begin_v1(frame: i64) -> bool
+extern fn core_timed_controller_metrics_finish_v1(frame: i64, use_receipt: bool) -> bool
+extern fn core_timed_controller_forced_deadline_v1(frame: i64) -> i64
+extern fn core_timed_controller_pack_clean_array_v1(frame: i64) -> i64
+extern fn core_timed_controller_pack_clean_tuple_v1(frame: i64) -> *mut u8
+extern fn core_timed_controller_pack_forced_array_v1(frame: i64) -> i64
+extern fn core_timed_controller_pack_forced_tuple_v1(frame: i64) -> *mut u8
+
+val TIMED_FOREGROUND_IO_SLICE_MS = 50
+val TIMED_FOREGROUND_GRACE_POLLS = 40
+val TIMED_FOREGROUND_COLLECT_SLICE_MS = 5
+val TIMED_FOREGROUND_READER_CLAIM_MS = 1
+
+fn timed_foreground_wait_ms(scratch: i64, deadline: i64, limit: i64) -> i64:
+    val now = core_timed_owner_now_v1(scratch)
+    if now < 0: return -1
+    if now >= deadline: return 0
+    val remaining = deadline - now
+    if remaining < limit: remaining else: limit
+
+@representation_boundary(kind: "ffi", reason: "sleep once and recompute from the exact monotonic deadline after EINTR", reviewers: ["codex"], capabilities: ["ffi", "raw_ptr"])
+fn timed_foreground_sleep(scratch: i64, delay_ms: i64) -> bool:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        spl_store_i64(scratch, 0, delay_ms / 1000)
+        spl_store_i64(scratch, 8, (delay_ms % 1000) * 1000000)
+        if nanosleep(scratch as *const u8, 0 as *mut u8) == 0: return true
+        val errno_ptr = __errno_location() as i64
+        spl_load_u8(errno_ptr, 0) + spl_load_u8(errno_ptr, 1) * 256 == 4 # EINTR.
+
+@representation_boundary(kind: "ffi", reason: "consume the idle observation before reusing the poll scratch", reviewers: ["codex"], capabilities: ["ffi", "raw_ptr"])
+fn timed_foreground_observation(scratch: i64) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        spl_load_i64(scratch, 16)
+
+# Normal reads only come through the poll adapter, which orders each
+# guarded read and its poll-error event before the clean EOF notification.
+fn timed_foreground_clean(frame: i64, scratch: i64, deadline: i64, unbounded: bool) -> i64:
+    var immediate = true
+    var idle = 0
+    while true:
+        var limit = TIMED_FOREGROUND_IO_SLICE_MS
+        if not immediate and core_timed_controller_reader_fd_v1(frame, false) < 0 and
+                core_timed_controller_reader_fd_v1(frame, true) < 0:
+            # Try a ready receipt before sleeping on an empty descriptor set.
+            val pending = core_timed_controller_collect_v1(frame)
+            val _ = core_timed_controller_metrics_begin_v1(frame)
+            if pending != 0 and pending != 3: return pending
+            immediate = pending == 3
+            limit = TIMED_FOREGROUND_READER_CLAIM_MS
+        val remaining = timed_foreground_wait_ms(scratch, deadline, limit)
+        if remaining < 0: return -1
+        if remaining == 0: return 2
+        val wait_ms = if immediate: 0 else: remaining
+        # Require the WNOWAIT publication before the full poll interval.
+        # Initial probes and waits for reader adoption cannot earn grace.
+        var eligible = false
+        if unbounded and core_timed_controller_reader_grace_v1(frame):
+            val leader = core_timed_controller_leader_state_v1(frame)
+            if leader < 0: return -1
+            eligible = leader == 1
+        val status = if unbounded:
+            core_timed_controller_poll_idle_v1(frame, scratch, wait_ms)
+        else:
+            core_timed_controller_poll_wait_v1(frame, scratch, wait_ms, false)
+        val _ = core_timed_controller_metrics_begin_v1(frame)
+        if status != 0 and status != 3: return status
+        if unbounded:
+            val observed = timed_foreground_observation(scratch)
+            if observed < 0 or observed > 2: return -1
+            if not eligible or observed == 1 or not core_timed_controller_reader_grace_v1(frame):
+                idle = 0
+            elif observed == 0 and wait_ms == TIMED_FOREGROUND_IO_SLICE_MS:
+                idle = idle + 1
+                if idle == TIMED_FOREGROUND_GRACE_POLLS:
+                    if core_timed_controller_descendant_grace_v1(frame): return 2
+                    return -1
+            # EINTR contributes no idle interval and preserves the count.
+        immediate = status == 3
+    return -1
+
+# Do not read normal streams once paused. Even a zero-wait policy permits
+# one immediate collection and a single reattempt after a joined owner
+# transfers its previously unclaimed readers.
+fn timed_foreground_collect_through(frame: i64, scratch: i64, deadline: i64) -> bool:
+    while true:
+        var status = core_timed_controller_collect_v1(frame)
+        val _ = core_timed_controller_metrics_begin_v1(frame)
+        if status == 3:
+            status = core_timed_controller_collect_v1(frame)
+        if status == 1: return true
+        if status != 0 and status != 2 and status != 3: return false
+        val wait_ms = timed_foreground_wait_ms(scratch, deadline, TIMED_FOREGROUND_COLLECT_SLICE_MS)
+        if wait_ms <= 0 or not timed_foreground_sleep(scratch, wait_ms): return false
+        val woke_at = core_timed_owner_now_v1(scratch)
+        if woke_at < 0 or woke_at > deadline: return false
+    false
+
+# A consuming forced receipt starts its own shared post-kill drain window.
+# The late-wait policy bounds settlement waiting, not this historical tail.
+fn timed_foreground_forced(frame: i64, scratch: i64, tuple_shape: bool) -> i64:
+    var status = core_timed_controller_poll_wait_v1(frame, scratch, 0, true)
+    while status == 0:
+        val deadline = core_timed_controller_forced_deadline_v1(frame)
+        if deadline <= 0: return 0
+        val wait_ms = timed_foreground_wait_ms(scratch, deadline, TIMED_FOREGROUND_IO_SLICE_MS)
+        if wait_ms < 0: return 0
+        status = core_timed_controller_poll_wait_v1(frame, scratch, wait_ms, true)
+        if wait_ms == 0 and status == 0: return 0
+    if status != 1: return 0
+    if tuple_shape:
+        return core_timed_controller_pack_forced_tuple_v1(frame) as i64
+    core_timed_controller_pack_forced_array_v1(frame)
+
+val TIMED_ROUTE_DIRECT = 0
+val TIMED_ROUTE_SEARCH = 1
+val TIMED_ROUTE_CANDIDATE = 2
+
+fn timed_foreground_drive_owned(frame: i64, scratch: i64, command: i64, argv: i64, argc: i64,
+        input: i64, timeout_ms: i64, late_wait_ms: i64, tuple_shape: bool, route: i64) -> i64:
+    val started = if route != TIMED_ROUTE_DIRECT:
+        core_timed_controller_start_execvp_v1(frame, command, argv, argc, input, timeout_ms)
+    else:
+        core_timed_controller_start_owned_v1(frame, command, argv, argc, input, timeout_ms)
+    if started != 1:
+        if route == TIMED_ROUTE_CANDIDATE and started == 0 and core_timed_controller_spawn_refused_v1(frame, started): return -1
+        return 0
+    val deadline = core_timed_controller_run_deadline_v1(frame)
+    val unbounded = timeout_ms <= 0
+    if deadline <= 0: return 0
+    if not unbounded and late_wait_ms > 9223372036854775807 - deadline: return 0
+    val status = timed_foreground_clean(frame, scratch, deadline, unbounded)
+    if status < 0: return 0
+    if status != 1:
+        # The unbounded worker has no wall deadline. Bound its settlement
+        # relative to the cleanup request, never the sentinel deadline.
+        val cutoff = if unbounded: core_timed_owner_now_v1(scratch) else: deadline
+        if cutoff < 0 or late_wait_ms > 9223372036854775807 - cutoff: return 0
+        if not timed_foreground_collect_through(frame, scratch, cutoff + late_wait_ms): return 0
+    val _ = core_timed_controller_metrics_finish_v1(frame, true)
+    if route == TIMED_ROUTE_CANDIDATE and status == 1 and core_timed_controller_spawn_refused_v1(frame, started): return -1
+    val clean = if tuple_shape:
+        core_timed_controller_pack_clean_tuple_v1(frame) as i64
+    else:
+        core_timed_controller_pack_clean_array_v1(frame)
+    if clean > 0: return clean
+    timed_foreground_forced(frame, scratch, tuple_shape)
+
+@representation_boundary(kind: "ffi", reason: "retain the reserved owner through cleanup and release private scratch", reviewers: ["codex"], capabilities: ["ffi", "raw_ptr"])
+fn timed_foreground_run(command: i64, argv: i64, argc: i64, input: i64, timeout_ms: i64,
+        late_wait_ms: i64, tuple_shape: bool, route: i64) -> i64:
+    if (route == TIMED_ROUTE_DIRECT and timeout_ms <= 0) or late_wait_ms < 0 or not core_timed_metrics_capture_enter_v1():
+        return 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val scratch = calloc(1u64, 24u64) as i64
+        val refused = if route == TIMED_ROUTE_CANDIDATE: -1 else: 0
+        if scratch <= 0: return refused
+        val slot = core_timed_late_slot_reserve_v1()
+        if slot <= 0:
+            free(scratch as *mut u8)
+            return refused
+        val frame = core_timed_late_slot_frame_v1(slot)
+        val output = if frame > 0:
+            timed_foreground_drive_owned(frame, scratch, command, argv, argc, input, timeout_ms, late_wait_ms, tuple_shape, route)
+        else:
+            0
+        free(scratch as *mut u8)
+        if not core_timed_late_slot_handoff_v1(slot):
+            _exit(125)
+            return 0
+        output
+
+# Only this private candidate boundary reports -1 for proven no-child
+# failures. Any reserved slot has already been handed back at this point.
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_foreground_candidate_execvp_v1(command: i64, argv: i64, argc: i64, input: i64,
+        timeout_ms: i64, late_wait_ms: i64, tuple_shape: bool) -> i64:
+    timed_foreground_run(command, argv, argc, input, timeout_ms, late_wait_ms, tuple_shape, TIMED_ROUTE_CANDIDATE)
+
+# argv is a caller-owned raw C vector and argc includes argv[0]. A zero
+# result declines or transfers cleanup without publishing capture output.
+pub fn core_timed_foreground_run_array_v1(path: i64, argv: i64, argc: i64, input: i64,
+        timeout_ms: i64, late_wait_ms: i64) -> i64:
+    timed_foreground_run(path, argv, argc, input, timeout_ms, late_wait_ms, false, TIMED_ROUTE_DIRECT)
+
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_foreground_run_tuple_v1(path: i64, argv: i64, argc: i64, input: i64,
+        timeout_ms: i64, late_wait_ms: i64) -> *mut u8:
+    timed_foreground_run(path, argv, argc, input, timeout_ms, late_wait_ms, true, TIMED_ROUTE_DIRECT) as *mut u8
+
+# Ordinary launch uses the worker-owned PATH and executable script plan.
+# Nonpositive timeouts wait for leader exit before counting idle readers.
+# command is a NUL-terminated string and argc includes argv[0].
+pub fn core_timed_foreground_run_execvp_array_v1(command: i64, argv: i64, argc: i64, input: i64,
+        timeout_ms: i64, late_wait_ms: i64) -> i64:
+    timed_foreground_run(command, argv, argc, input, timeout_ms, late_wait_ms, false, TIMED_ROUTE_SEARCH)
+
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_timed_foreground_run_execvp_tuple_v1(command: i64, argv: i64, argc: i64, input: i64,
+        timeout_ms: i64, late_wait_ms: i64) -> *mut u8:
+    timed_foreground_run(command, argv, argc, input, timeout_ms, late_wait_ms, true, TIMED_ROUTE_SEARCH) as *mut u8
+@end
+@end

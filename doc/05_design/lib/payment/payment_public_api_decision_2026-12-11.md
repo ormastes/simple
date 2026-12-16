@@ -1,7 +1,7 @@
 # Payment library public API decision (extraction blocker #1)
 
-Date: 2026-12-11 · Status: **verification-pending** (source-level only; `bin/simple` is a stale seed, nothing executed)
-Library: `src/lib/nogc_async_mut/payment` (see its `PROJECT.md`, PRs #16057/#16098)
+Date: 2026-12-11 · Updated: 2026-12-16 · Status: **Phase 1 verified (SMF compile + external consumer)** (`rc-1.0.0-rc.74` `linux-aarch64` compiled `card_validator.spl` and external consumer `main.spl` cleanly to `.smf`, exit 0; deliberate bad-arity consumer failed exit 1; runtime execution & `spm` install remain Phase 2 pending Stage-4 CLI + public registry endpoint)
+Library: `src/lib/nogc_async_mut/payment` (frozen Phase 1; canonical destination `ormastes/simple-payment` @ `7f940336ff89058b9eb324b6380150c294c9f294`)
 
 ## Current exports
 

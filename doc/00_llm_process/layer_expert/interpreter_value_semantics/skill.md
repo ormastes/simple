@@ -188,3 +188,86 @@ fast path must classify "no declared type" separately from "declared unit".
 Pinned by `fast_fn_undeclared_*` Rust tests and
 `test/01_unit/compiler/interp_untyped_return_value_spec.spl`. Bug:
 `doc/08_tracking/bug/interp_fast_fn_untyped_return_nil_2026-12-09.md`.
+
+## 2026-12-14 — plain `fn` writing `self`: lanes diverge (fn-self ruling)
+
+Ruling (Fable): a struct `fn` method's receiver is a value copy; mutators
+must be `me`. The seed interpreter (`test` / `run`) does NOT apply it to a
+store through `self` in a plain `fn`: `BackendOptions.jit().with_coverage(true)`
+mutated the RECEIVER binding (measured; pinned red->green by
+`test/01_unit/compiler/backend/backend_options_builder_value_spec.spl`). Strict
+lowering refuses the store (E1052, `memory_check.rs`
+`check_self_mutation_in_fn_method`) but native/run set `lenient_types` and skip
+it. Builders: `var c = self; c.f = v; c` (does not alias on the seed). Trap
+while probing: check the constructor defaults first — `BackendOptions.jit()`
+is already `is_pic: true`, which looked like aliasing. Lint
+`W-FN-SELF-STORE` / `W-FN-SELF-MUTATOR` (`35.semantics/lint/fn_self_mutation.spl`)
+names the sites; `W-FN-SELF-CLASS-STORE` names class plain-`fn` stores
+(visible to callers, but they breach the `fn` contract; todo 1456); census and migration: bug
+`doc/08_tracking/bug/fn_self_mutation_migration_2026-12-14.md`, plan
+`doc/03_plan/language/memory_safety/fn_self_mutation_migration_plan_2026-12-14.md`.
+
+## 2026-12-15 — plain `fn` container REPLACEMENT is restored (seed interpreter)
+
+A plain struct method that replaces a container or nested struct of `self`
+(`self.items = []`, `self.inner = ..`, `self.inner.xs = ..`, `self = ..`,
+`self.items += [v]`) no longer reaches the caller, matching the JIT.
+Mechanism: `plain_method_value_receiver` opens a frame keyed by the call's
+`local_env` address; `exec_assignment` (after the RHS, before the store) and
+`exec_augmented_assignment` call `note_receiver_field_replacement`, which keeps
+the overwritten handle; `publish_method_receiver` puts it back, then the entry
+scalars. Traps: capture must happen AFTER the RHS (capturing before pins the
+array, so `self.items = self.items.push(v)` copied and lost the push), and the
+kept handles must be restored BEFORE the scalars (`self.inner.n = 5` then
+`self.inner = ..` otherwise published 5). Still divergent (filed
+`seed_by_value_struct_param_container_replacement_reaches_caller_2026-12-15`):
+a replacement inside a `me` callee reached from the plain method, and a plain
+free `fn` replacing a container of its by-value struct parameter.
+
+## 2026-12-16 — by-value struct parameter replacement and `me` hops (seed interpreter)
+
+Closed `seed_by_value_struct_param_container_replacement_reaches_caller_2026-12-15`.
+`execute_function_body` opens a `ParamFrame` (keyed by `local_env` address) for
+each value-type struct parameter and a `me` method's value-struct `self`;
+`note_receiver_field_replacement` also feeds `note_param_replacement`. On close
+the kept handles go back into BY-VALUE parameters, so every write-back merge
+(`merge_shared_collection_fields` callers) sees the pre-replacement handle.
+`me`/`mut` roots are by reference and are NOT undone: their replacements go to
+`PARAM_FORWARDS`, which the caller's write-back consumes
+(`write_back_mutable_arguments` Ident/Field arms; method-receiver stores via
+`forward_receiver_replacements` in `calls.rs` / `patterns.rs`) and records
+against its own root, so `fn m(): reset(self)` / `self.inner.reset()` in a
+plain method stop at the value copy. Traps: `PARAM_FORWARDS` is cleared at every
+body entry AND exit (otherwise an unconsumed inner `me` forward, e.g.
+`tmp[0].wipe()`, was read by the outer call's write-back); `?` / arm-return exits
+(`TryError` / `ArmReturn`) must restore too, since callers write back after
+them. Unwired (forward nothing): index-projected receivers (`a[i].m()`), the
+Place-arm `mut` write-back, `try_place_receiver_method_call`, module-global
+receivers. Twins: `test/01_unit/compiler/backend/seed_by_value_param_container_replacement_spec.spl`
+and `test/01_unit/compiler/95.interp/interpreter/jit_by_value_param_container_replacement_spec.spl`.
+
+## 2026-12-16 — whole reassignment of a by-value struct parameter (seed interpreter)
+
+Closed `seed_by_value_param_whole_reassignment_reaches_caller_2026-12-16`.
+`node_exec.rs` now calls `note_receiver_field_replacement` for EVERY plain
+assignment, not only `self = ..`; `note_param_replacement` ignores roots no
+`ParamFrame` tracks, so `p = S(..)` keeps the entry value at path `[]` and a
+later `p.items = ..` (a path under it) is skipped. Same-handle cancel: storing
+back the exact handle kept for that exact path (`val t = p.items; p.items = [];
+p.items = t`) drops the kept entry, so a later in-place push (copied on write)
+is not overwritten by the close-time restore. When a LATER entry at or above
+that path exists (`p.items = []; p = W(..); p.items = t`), dropping the entry
+lost the caller's container (Fable review of #17702: caller len 0, JIT 2), so
+the store instead adds a linked re-link `ParamKept` (`derived`): at close it
+takes the binding's current value at that path (with in-place pushes) and is
+applied AFTER every plain entry; a later store at or above the path folds the
+current value into it. Re-links of a `mut`/`me` root are forwarded with a flag
+and become linked re-links in the caller's frame. Only an exact-path entry
+re-links (`val t = p.items; p = W(..); p.items = t; push` stays 2, as on the
+JIT). Known JIT inconsistency: the save/replace/restore/push body in a `for`
+loop gives JIT 2 but unrolled JIT 5; the interpreter gives 5 for both. Open twins: the same
+save/replace/restore/push on `self` in a plain method (`RECEIVER_REPLACEMENTS`)
+still loses the push (interpreter 2, JIT 3); a closure replacing a captured
+struct field is `seed_closure_captured_struct_field_replacement_not_visible_2026-12-16`.
+Twins: `test/01_unit/compiler/backend/seed_by_value_param_whole_reassignment_spec.spl`
+and `test/01_unit/compiler/95.interp/interpreter/jit_by_value_param_whole_reassignment_spec.spl`.

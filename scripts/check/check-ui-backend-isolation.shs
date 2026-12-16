@@ -27,8 +27,8 @@
 #   (a) rt_[a-z0-9_]* USED AS CODE with an extern owner — an `extern fn rt_*`
 #       declaration, or a `rt_*(` call whose symbol is declared extern in the
 #       source tree. A bare token or local Simple function is NOT enough.
-#   (b) MetalBackend(/VulkanBackend(/DirectXBackend(/SoftwareBackend( — direct
-#       backend-class construction (should go through Engine2D.create_* instead)
+#   (b) Direct construction or .create() calls on MetalBackend, VulkanBackend,
+#       DirectXBackend or SoftwareBackend (use the Engine2D facade instead).
 #
 # Why decl-or-call, and why comments are stripped (2026-08-01):
 # The original rule matched the bare token `\brt_[a-z0-9_]+` anywhere in a .spl
@@ -88,7 +88,8 @@ RT_PATTERN='(extern\s+fn\s+rt_[a-z0-9_]+|\brt_[a-z0-9_]+\s*\()'
 # $1 = POSIX ERE the comment-stripped code must still match.
 # (Patterns use [(] rather than \( so no backslash survives `awk -v`.)
 CODE_RT_RE='extern[[:blank:]]+fn[[:blank:]]+rt_[a-z0-9_]+|(^|[^A-Za-z0-9_])rt_[a-z0-9_]+[[:blank:]]*[(]'
-CODE_BACKEND_RE='(^|[^A-Za-z0-9_])(MetalBackend|VulkanBackend|DirectXBackend|SoftwareBackend)[[:blank:]]*[(]'
+CODE_BACKEND_TYPE_RE='(^|[^A-Za-z0-9_])(MetalBackend|VulkanBackend|DirectXBackend|SoftwareBackend)'
+CODE_BACKEND_RE="${CODE_BACKEND_TYPE_RE}"'[[:blank:]]*([.][[:blank:]]*create[[:blank:]]*)?[(]'
 
 code_only() {
     awk -v pat="$1" '{
@@ -133,6 +134,36 @@ fn present():
     MetalBackend() is an example.""" # """ DirectXBackend()
     1
 PROSE
+    cat >"$_st_dir/ui/factory_prose.spl" <<'FACTORY_PROSE'
+fn explain():
+    """
+    VulkanBackend.create() is documentation only.
+    """
+    # DirectXBackend . create ()
+    val ordinary = "MetalBackend.create() # not a comment"
+    val escaped = "quote: \"SoftwareBackend.create()\""
+    val raw = r"raw {VulkanBackend.create()}"
+    val multiline = """
+        SoftwareBackend . create () is also text.
+    """
+    val raw_multi = r"""
+        {DirectXBackend.create()}
+    """
+    val escaped_braces = "{{VulkanBackend.create()}}"
+    val almost = NotVulkanBackend.create()
+    val other = VulkanBackend.create_info()
+    val backend_reference = VulkanBackend
+    (unrelated)
+    val factory_reference = MetalBackend.create
+    (other)
+FACTORY_PROSE
+    cat >"$_st_dir/ui/factory_pending.spl" <<'FACTORY_PENDING'
+fn build():
+    val unfinished = (VulkanBackend.
+FACTORY_PENDING
+    cat >"$_st_dir/ui/factory_remainder.spl" <<'FACTORY_REMAINDER'
+create())
+FACTORY_REMAINDER
     if _st_local_output=$(sh "$0" --scan-dir "$_st_dir" 2>&1); then
         _st_local_rc=0
     else
@@ -153,6 +184,26 @@ fn build():
     """Description.""" # """
     DirectXBackend()
 FOLLOWING
+    cat >"$_st_dir/ui/factory.spl" <<'FACTORY'
+fn build():
+    VulkanBackend.create()
+    MetalBackend . create ()
+    pkg.DirectXBackend . create()
+    SoftwareBackend.create ()
+FACTORY
+    cat >"$_st_dir/ui/factory_interpolation.spl" <<'FACTORY_INTERPOLATION'
+fn build():
+    "show {VulkanBackend.create()} and {format("literal MetalBackend.create()", SoftwareBackend . create ())}"
+FACTORY_INTERPOLATION
+    cat >"$_st_dir/ui/factory_multiline.spl" <<'FACTORY_MULTILINE'
+fn build():
+    val direct = (VulkanBackend .
+        # Continue the same parenthesized call.
+        create
+        ())
+    val qualified = (pkg.SoftwareBackend
+        . create ())
+FACTORY_MULTILINE
     if _st_backend_output=$(sh "$0" --scan-dir "$_st_dir" 2>&1); then
         _st_backend_rc=0
     else
@@ -184,12 +235,19 @@ STUB
             *) echo "selftest: $_st_case must report ERROR, got $_st_rc: $_st_output" >&2; _st_failed=1 ;;
         esac
     done
-    for name in interpolation trailing following; do
+    for name in interpolation trailing following factory factory_interpolation factory_multiline; do
         case "$_st_backend_output" in
             *"ui_backend_isolation_new_violation=BACKEND:$_st_dir/ui/$name.spl"*) ;;
             *) echo "selftest: backend construction missed in $name.spl" >&2; _st_failed=1 ;;
         esac
     done
+    _st_factory_hits=$(printf '%s\n' "$_st_backend_output" | awk -v p="$_st_dir/ui/factory.spl" 'index($0, p ":") == 1 { n++ } END { print n+0 }')
+    _st_interp_hits=$(printf '%s\n' "$_st_backend_output" | awk -v p="$_st_dir/ui/factory_interpolation.spl" 'index($0, p ":") == 1 { n++ } END { print n+0 }')
+    _st_multiline_hits=$(printf '%s\n' "$_st_backend_output" | awk -v p="$_st_dir/ui/factory_multiline.spl" 'index($0, p ":") == 1 { n++ } END { print n+0 }')
+    if [ "$_st_factory_hits" -ne 4 ] || [ "$_st_interp_hits" -ne 1 ] || [ "$_st_multiline_hits" -ne 2 ]; then
+        echo "selftest: expected four factory lines, one interpolated line and two multiline calls, got $_st_factory_hits, $_st_interp_hits and $_st_multiline_hits" >&2
+        _st_failed=1
+    fi
     rm -rf "$_st_dir"
     if [ "$_st_local_rc" -ne 0 ]; then
         echo "selftest: local Simple rt_* definition/call must PASS, got rc=$_st_local_rc output='$_st_local_output'" >&2
@@ -205,7 +263,7 @@ STUB
         esac
     fi
     [ "$_st_failed" -eq 0 ] || return 1
-    echo "PASS — check-ui-backend-isolation: selftest 9/9 fixtures correct"
+    echo "PASS — check-ui-backend-isolation: selftest fixtures correct"
 }
 
 UPDATE_BASELINE=0
@@ -308,47 +366,67 @@ search_ui() {
     code_only "$2" <"$tmp_dir/hits" >"$3" || scan_error "code filtering failed"
 }
 search_ui "$RT_PATTERN" "$CODE_RT_RE" "$raw_rt_hits"
-# Constructor matches need the opening and closing lines even when neither
-# mentions a backend. Read in file order and mask only standalone docstring
-# prose. Keep expressions between braces and code after a closing delimiter.
-xargs -0 awk -v pat="$CODE_BACKEND_RE" '
-    FNR == 1 { triple = 0; doc = 0; braces = 0 }
-    !index($0, "\"\"\"") && !doc && $0 !~ pat { next }
+# Check files in order so multiline strings can mask prose. Interpolation
+# enters a code frame, including when its expression opens another string.
+xargs -0 awk -v pat="$CODE_BACKEND_RE" -v backend="$CODE_BACKEND_TYPE_RE" '
+    BEGIN {
+        dot = "[[:blank:]]*[.]"
+        factory = backend dot "[[:blank:]]*create[[:blank:]]*[(]"
+        prefix = backend "(" dot "([[:blank:]]*create)?)?[[:blank:]]*$"
+    }
+    FNR == 1 { depth = 0; delimiter[0] = ""; grouping[0] = 0; pending = "" }
+    depth == 0 && grouping[0] == 0 && pending == "" &&
+        !index($0, "\"") && !index($0, "\047") && !index($0, "(") && !index($0, "[") && $0 !~ prefix { next }
     {
         code = ""
-        quote = ""
-        for (i = 1; i <= length($0); i++) {
+        n = length($0)
+        for (i = 1; i <= n; i++) {
             c = substr($0, i, 1)
-            if (quote != "") {
-                code = code c
-                if (c == "\\") { i++; code = code substr($0, i, 1) }
-                else if (c == quote) quote = ""
+            if (delimiter[depth] != "") {
+                if (!raw[depth] && c == "\\") { i++; continue }
+                width = length(delimiter[depth])
+                if (substr($0, i, width) == delimiter[depth]) {
+                    depth--
+                    i += width - 1
+                    code = code ";"
+                } else if (!raw[depth] && delimiter[depth] != "\047" && c == "{") {
+                    if (substr($0, i, 2) == "{{") { i++; continue }
+                    delimiter[++depth] = ""
+                    braces[depth] = 1
+                    grouping[depth] = 1
+                    code = code ";"
+                }
                 continue
             }
-            if (substr($0, i, 3) == "\"\"\"") {
-                triple = !triple
-                doc = triple && code ~ /^[[:blank:]]*$/
-                braces = 0
-                code = code " "
-                i += 2
+            if (c == "#") break
+            if (c == "\"" || c == "\047") {
+                width = substr($0, i, 3) == "\"\"\"" ? 3 : 1
+                raw[depth + 1] = c == "\"" && i > 1 && substr($0, i - 1, 1) == "r" &&
+                    (i == 2 || substr($0, i - 2, 1) !~ /[A-Za-z0-9_]/)
+                delimiter[++depth] = substr($0, i, width)
+                i += width - 1
+                code = code ";"
                 continue
             }
-            if (triple && !braces) {
-                if (c == "\\" || substr($0, i, 2) == "{{") { i++; continue }
-                if (c == "{") braces++
-                else if (doc) continue
-            } else {
-                if (c == "#") break
-                if (c == "\"" || c == "\047") quote = c
-                if (braces && c == "{") braces++
-                if (braces && c == "}") braces--
-            }
+            if (c == "(" || c == "[") grouping[depth]++
+            if ((c == ")" || c == "]") && grouping[depth] > 0) grouping[depth]--
+            if (depth > 0 && c == "{") braces[depth]++
+            if (depth > 0 && c == "}" && --braces[depth] == 0) depth--
             code = code c
         }
-        if (code ~ pat) {
+        joined = pending " " code
+        if (code ~ pat || (pending != "" && joined ~ factory)) {
             path = FILENAME
             gsub(/\\/, "/", path)
             print path ":" FNR ":" $0
+        }
+        # A trailing dot or an open group permits continuation across a line
+        # break. A complete standalone type or method reference does not.
+        pending = ""
+        if (delimiter[depth] == "" && match(joined, prefix)) {
+            candidate = substr(joined, RSTART, RLENGTH)
+            gsub(/[[:blank:]]+/, "", candidate)
+            if (grouping[depth] > 0 || candidate ~ /[.]$/) pending = candidate
         }
     }
 ' <"$ui_files" >"$backend_hits" || scan_error "backend scan failed"

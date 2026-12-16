@@ -19,8 +19,8 @@ use std.gpu.engine2d.color.{blend as engine2d_color_blend}
 use std.gc_async_mut.gpu.browser_engine.form_control_chrome.{ChromeSpans, chrome_select_arrow_spans, chrome_resizer_spans}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core.*
 use std.common.encoding.sfnt.{
-    OtFont, OtTable, parse_offset_table, read_u16_be, read_i16_be,
-    sfnt_face_blob, font_face_spec_path, font_face_spec_index,
+    OtFont, OtTable, parse_offset_table, parse_ttc_offset_table, sfnt_is_ttc,
+    read_u16_be, read_i16_be, font_face_spec_path, font_face_spec_index,
     font_unmanaged_identity_face_spec
 }
 use std.common.encoding.sfnt_cmap.{
@@ -2537,13 +2537,15 @@ fn _ttf_load_face_spec(spec: text) -> i32:
     val raw = _ttf_read_file_bytes_cached(path)
     if raw.len() == 0:
         return -1
-    val is_ttc = raw.len() >= 12 and raw[0] == 116u8 and raw[1] == 116u8 and raw[2] == 99u8 and raw[3] == 102u8
-    val face_blob = if is_ttc: sfnt_face_blob(raw, face_idx) else: raw
-    if face_blob.len() == 0:
-        return -1
+    val font_opt = if sfnt_is_ttc(raw):
+        parse_ttc_offset_table(raw, face_idx)
+    elif face_idx == 0:
+        parse_offset_table(raw)
+    else:
+        None
     var font_ok = false
     var font = OtFont(blob: [], tables: [])
-    match parse_offset_table(face_blob):
+    match font_opt:
         Some(f):
             font = f
             font_ok = true
@@ -2562,6 +2564,7 @@ fn _ttf_load_face_spec(spec: text) -> i32:
     var hmtx_len: i64 = 0
     var has_loca = false
     var has_glyf = false
+    var has_cff = false
     var ti: i64 = 0
     val tbls = font.tables
     val tbl_n = tbls.len()
@@ -2584,8 +2587,11 @@ fn _ttf_load_face_spec(spec: text) -> i32:
             has_loca = true
         elif t == 1735162214u32:
             has_glyf = true
+        elif t == 1128678944u32:
+            has_cff = true
         ti = ti + 1
-    if not has_head or not has_hhea or not has_hmtx or not has_loca or not has_glyf:
+    val has_outlines = (has_loca and has_glyf) or has_cff
+    if not has_head or not has_hhea or not has_hmtx or not has_outlines:
         return -1
     val blob_len = font.blob.len()
     if head_off < 0 or head_len < 54 or head_off + head_len > blob_len:

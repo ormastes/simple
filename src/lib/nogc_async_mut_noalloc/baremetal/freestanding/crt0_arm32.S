@@ -40,6 +40,15 @@ bm_store8:
     strb r2, [r0]
     bx lr
 
+    .globl rt_mmio_write8
+rt_mmio_write8:
+    orrs r3, r0, r1
+    beq 2f
+    strb r2, [r0]
+    bx lr
+2:  mov r0, r2
+    b bm_putc
+
     .globl bm_halt
 bm_halt:
     cpsid if

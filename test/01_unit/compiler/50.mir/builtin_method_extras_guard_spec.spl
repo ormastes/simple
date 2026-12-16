@@ -22,12 +22,14 @@ Review findings on `_MirLoweringExpr/builtin_method_extras.spl`:
 # @tag: unit, compiler, mir, builtins
 
 use std.spec
+use std.io_runtime.{env_get_nullable, env_remove_process, env_set_process}
 use compiler.common.config.Logger
 use compiler.frontend.frontend.parse_full_frontend
 use compiler.hir.hir_lowering.types.HirLowering
 use compiler.hir.hir_lowering.items.*
 use compiler.mir.mir.*
 use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.common.mir_target_context.{MirTargetContext, mir_target_context_from}
 use compiler.driver.driver_mir_target.{driver_mir_target_context}
 use compiler.core.parser.{par_had_error_get}
 
@@ -36,13 +38,15 @@ struct GuardLowered:
     fatal: [text]
     callees: [text]
     labels: [text]
+    allocation_labels: [text]
 
-fn guard_lower(src: text) -> GuardLowered:
+fn guard_lower(src: text, target: MirTargetContext? = None) -> GuardLowered:
     val file = "testdata/fixture_builtin_guard.spl"
     val parsed = parse_full_frontend(src, file, "fixture_builtin_guard", Logger(level: 0))
     var hir_lowering = HirLowering.with_filename(file)
     val hir = hir_lowering.lower_module(parsed)
-    var lowering = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val context = target ?? driver_mir_target_context(driver_core_compile_options_default())
+    var lowering = MirLowering.new_for_target(hir.symbols, context)
     val mir = lowering.lower_module(hir)
     var messages: [text] = []
     var fatal: [text] = []
@@ -56,6 +60,7 @@ fn guard_lower(src: text) -> GuardLowered:
             fatal = fatal.push(e.message)
     var callees: [text] = []
     var labels: [text] = []
+    var allocation_labels: [text] = []
     for function in mir.functions.values():
         for block in function.blocks:
             labels = labels.push(block.label ?? "")
@@ -66,14 +71,24 @@ fn guard_lower(src: text) -> GuardLowered:
                             case MirOperandKind.Const(MirConstValue.Str(name), _):
                                 callees = callees.push(name)
                             case _: pass
+                    case MirInstKind.Alloc(_, _): allocation_labels = allocation_labels.push(block.label ?? "")
                     case _: pass
-    GuardLowered(messages: messages, fatal: fatal, callees: callees, labels: labels)
+    GuardLowered(messages: messages, fatal: fatal, callees: callees, labels: labels, allocation_labels: allocation_labels)
+
+fn guard_restore_env(key: text, saved: text?) -> bool:
+    if val original = saved: env_set_process(key, original) else: env_remove_process(key)
 
 fn guard_has(items: [text], wanted: text) -> bool:
     for item in items:
         if item == wanted:
             return true
     false
+
+fn guard_expect_generic_reducer(low: GuardLowered):
+    expect(low.messages.len()).to_equal(0)
+    expect(guard_has(low.labels, "reduce_body")).to_equal(true)
+    expect(guard_has(low.callees, "rt_typed_f64_at")).to_equal(false)
+    expect(guard_has(low.callees, "rt_array_get")).to_equal(true)
 
 fn guard_has_suffix(items: [text], suffix: text) -> bool:
     for item in items:
@@ -250,6 +265,20 @@ describe "builtin method extras: a user method is never hijacked":
     it "step in a for-in":
         guard_expect_not_hijacked("step", "for i in a.step(2):\n        pass")
 
+describe "array map element reads":
+    it "reads typed floats without allocating a tagged element":
+        val low = guard_lower("fn f(xs: [f64]) -> [f64]:\n    xs.map(\\x: x + 0.5)\n")
+        expect(low.fatal.len()).to_equal(0)
+        expect(guard_has(low.callees, "rt_typed_f64_at")).to_equal(true)
+        expect(guard_has(low.callees, "rt_array_get")).to_equal(false)
+        expect(guard_has(low.callees, "rt_array_push")).to_equal(true)
+
+    it "preserves generic element reads for an integer map":
+        val low = guard_lower("fn f(xs: [i64]) -> [i64]:\n    xs.map(\\x: x + 1)\n")
+        expect(low.fatal.len()).to_equal(0)
+        expect(guard_has(low.callees, "rt_array_get")).to_equal(true)
+        expect(guard_has(low.callees, "rt_typed_f64_at")).to_equal(false)
+
 describe "builtin method extras: proven numeric receivers still lower":
     it "min/max over len(), an element read and a field read":
         val low = guard_lower("struct P:\n" +
@@ -348,11 +377,6 @@ describe "builtin method extras: every rejection is fatal and leaves a panic pla
         expect(guard_fatal_with(low, "element type is not statically known")).to_equal(true)
         expect(guard_has(low.callees, "rt_panic")).to_equal(true)
 
-    it "reduce() with a named combiner":
-        val low = guard_lower("fn add(a: i64, b: i64) -> i64:\n    a + b\n\nfn f(xs: [i64]) -> i64:\n    xs.reduce(0, add)\n")
-        expect(guard_fatal_with(low, "array.reduce(init, combiner)")).to_equal(true)
-        expect(guard_has(low.callees, "rt_panic")).to_equal(true)
-
     it "a comprehension over a dict":
         val low = guard_lower("fn f(d: Dict<text, i64>) -> i64:\n    val a = [k.len() for k in d]\n    a.len()\n")
         expect(guard_fatal_with(low, "E-MIR-EXPR-Comprehension")).to_equal(true)
@@ -394,6 +418,105 @@ describe "builtin method extras: reduce accumulator kind":
         for m in low.messages:
             print "diagnostic: {m}"
         expect(low.messages.len()).to_equal(0)
+        expect(guard_has(low.labels, "reduce_body")).to_equal(true)
+
+    it "uses the typed f64 reader for the C and standalone pure providers":
+        val src = "fn add(a: f64, b: f64) -> f64:\n    a + b\n\n" +
+            "fn direct(xs: [f64]) -> f64:\n    xs.reduce(0.0, add)\n\n" +
+            "fn through(xs: [f64], add: fn(f64, f64) -> f64) -> f64:\n    xs.reduce(0.0, add)\n"
+        val bundle = "SIMPLE_NATIVE_RUNTIME_BUNDLE"
+        val owner = "SIMPLE_RUNTIME_OWNER"
+        val stage4 = "SIMPLE_BOOTSTRAP_STAGE4"
+        val saved_bundle = env_get_nullable(bundle)
+        val saved_owner = env_get_nullable(owner)
+        val saved_stage4 = env_get_nullable(stage4)
+        val hosted = mir_target_context_from("x86_64-unknown-linux-gnu", "x86_64", "linux", "llvm", -1)
+        val other_backend = mir_target_context_from("x86_64-unknown-linux-gnu", "x86_64", "linux", "cranelift", -1)
+        val standalone_owner = env_set_process(owner, "")
+        val not_stage4 = env_set_process(stage4, "0")
+        val c_selected = env_set_process(bundle, "core-c-bootstrap")
+        val c = guard_lower(src, Some(hosted))
+        val pure_selected = env_set_process(bundle, "simple-core")
+        val pure = guard_lower(src, Some(hosted))
+        val fallback = guard_lower(src, Some(other_backend))
+        val family_selected = env_set_process(owner, "SiMpLe")
+        val family = guard_lower(src, Some(hosted))
+        val bundle_restored = guard_restore_env(bundle, saved_bundle)
+        val owner_restored = guard_restore_env(owner, saved_owner)
+        val stage4_restored = guard_restore_env(stage4, saved_stage4)
+        expect(standalone_owner and not_stage4 and c_selected and pure_selected and family_selected).to_equal(true)
+        expect(bundle_restored and owner_restored and stage4_restored).to_equal(true)
+        expect(c.messages.len()).to_equal(0)
+        expect(pure.messages.len()).to_equal(0)
+        expect(fallback.messages.len()).to_equal(0)
+        expect(family.messages.len()).to_equal(0)
+        expect(guard_has(pure.labels, "reduce_body")).to_equal(true)
+        expect(guard_has(pure.labels, "closure_call")).to_equal(true)
+        expect(guard_has(pure.labels, "raw_fn_call")).to_equal(true)
+        expect(guard_has(pure.allocation_labels, "reduce_body")).to_equal(false)
+        expect(guard_has(c.callees, "rt_typed_f64_at")).to_equal(true)
+        expect(guard_has(c.callees, "rt_array_get")).to_equal(false)
+        expect(guard_has(c.callees, "rt_value_float")).to_equal(false)
+        expect(guard_has(pure.callees, "rt_typed_f64_at")).to_equal(true)
+        expect(guard_has(pure.callees, "rt_array_get")).to_equal(false)
+        expect(guard_has(pure.callees, "rt_value_float")).to_equal(false)
+        expect(guard_has(fallback.callees, "rt_typed_f64_at")).to_equal(false)
+        expect(guard_has(fallback.callees, "rt_array_get")).to_equal(true)
+        expect(guard_has(family.callees, "rt_typed_f64_at")).to_equal(false)
+        expect(guard_has(family.callees, "rt_array_get")).to_equal(true)
+
+    it "reads an inline f64 reducer without boxing only on standalone pure LLVM":
+        val src = "fn fold(xs: [f64]) -> f64:\n    xs.reduce(1.5, \\acc, x: acc + x)\n"
+        val bundle = "SIMPLE_NATIVE_RUNTIME_BUNDLE"
+        val owner = "SIMPLE_RUNTIME_OWNER"
+        val stage4 = "SIMPLE_BOOTSTRAP_STAGE4"
+        val saved_bundle = env_get_nullable(bundle)
+        val saved_owner = env_get_nullable(owner)
+        val saved_stage4 = env_get_nullable(stage4)
+        val hosted = mir_target_context_from("x86_64-unknown-linux-gnu", "x86_64", "linux", "llvm", -1)
+        val other = mir_target_context_from("x86_64-unknown-linux-gnu", "x86_64", "linux", "cranelift", -1)
+        val standalone = env_set_process(owner, "")
+        val normal = env_set_process(stage4, "0")
+        val c_selected = env_set_process(bundle, "core-c-bootstrap")
+        val c = guard_lower(src, Some(hosted))
+        val pure_selected = env_set_process(bundle, "simple-core")
+        val pure = guard_lower(src, Some(hosted))
+        val fallback = guard_lower(src, Some(other))
+        val integer = guard_lower("fn f(xs: [i64]) -> i64:\n    xs.reduce(1, \\acc, x: acc + x)\n", Some(hosted))
+        val bootstrap_selected = env_set_process(stage4, "1")
+        val bootstrap = guard_lower(src, Some(hosted))
+        val reset = env_set_process(stage4, "0")
+        val family_selected = env_set_process(owner, "simple")
+        val family = guard_lower(src, Some(hosted))
+        val bundle_restored = guard_restore_env(bundle, saved_bundle)
+        val owner_restored = guard_restore_env(owner, saved_owner)
+        val stage4_restored = guard_restore_env(stage4, saved_stage4)
+        expect(standalone and normal and c_selected and pure_selected).to_equal(true)
+        expect(bootstrap_selected and reset and family_selected).to_equal(true)
+        expect(bundle_restored and owner_restored and stage4_restored).to_equal(true)
+        expect(pure.messages.len()).to_equal(0)
+        expect(guard_has(pure.labels, "reduce_body")).to_equal(true)
+        expect(guard_has(pure.callees, "rt_typed_f64_at")).to_equal(true)
+        expect(guard_has(pure.callees, "rt_array_get")).to_equal(false)
+        expect(guard_has(pure.callees, "rt_value_as_float")).to_equal(false)
+        expect(guard_has(pure.callees, "rt_value_float")).to_equal(false)
+        guard_expect_generic_reducer(c)
+        guard_expect_generic_reducer(fallback)
+        guard_expect_generic_reducer(integer)
+        guard_expect_generic_reducer(bootstrap)
+        guard_expect_generic_reducer(family)
+
+    it "rejects a typed reducer whose scalar width differs from the accumulator":
+        val low = guard_lower("fn f(xs: [f64], add: fn(f32, f64) -> f64) -> f64:\n    xs.reduce(0.0, add)\n")
+        expect(guard_fatal_with(low, "array.reduce() callable must have an exact scalar")).to_equal(true)
+        expect(guard_has(low.labels, "reduce_body")).to_equal(false)
+
+    it "lowers a reducer factory accepting a mutable reference to the initializer":
+        val low = guard_lower("fn add(a: i64, b: i64) -> i64:\n    a + b\n\n" +
+            "fn select_reducer(initial: &mut i64) -> fn(i64, i64) -> i64:\n    initial = 100\n    add\n\n" +
+            "fn fold(xs: [i64]) -> i64:\n    var initial = 0\n    xs.reduce(initial, select_reducer(&mut initial))\n")
+        expect(low.messages.len()).to_equal(0)
+        expect(guard_has_suffix(low.callees, "select_reducer")).to_equal(true)
         expect(guard_has(low.labels, "reduce_body")).to_equal(true)
 
 describe "builtin method extras: packed [u8] / [u64] arrays":

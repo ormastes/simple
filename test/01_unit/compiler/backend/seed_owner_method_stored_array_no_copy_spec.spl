@@ -1,0 +1,73 @@
+"""
+# A `me` call after storing a field-held array copies only when it can write it
+
+The seed's stored-array planner (`stored_array_copy.rs`) treated every user
+method called on the owner of a stored array place as a write of that array,
+so `val b = Batch(pixels: self.live.data); self.bump()` copied the whole
+buffer per call even though `bump` touches only other fields. On the font
+renderer that copied the atlas once per warm `prepare_text_with_advances`
+(~8.4 MB of array capacity each)
+(167,845,280 bytes over 10 two-face rounds vs 67,360 on the Dec 12 seed;
+doc/08_tracking/bug/db/fresh_seed_prepare_text_copies_atlas_2026-12-15.sdn).
+The planner now scans the method body (and every method it calls on `self`):
+a body that never mentions the stored path keeps the alias; one that writes,
+takes off or lets `self` escape still copies.
+
+The fixture runs in a JIT child: 20 `stage_then_bump` calls over a 4 MB
+buffer must leave less than one buffer of array capacity, and a `poke` that
+does write the stored field must not show through the stored copy.
+"""
+use std.spec.step
+use std.nogc_sync_mut.io.process_ops.{env_mode_pin_save, env_mode_pin_restore}
+
+use std.spipe.*
+use std.io.{process_run, env_get, env_set}
+
+fn simple_binary() -> text:
+    var configured = env_get("SIMPLE_BIN") ?? ""
+    if configured == "":
+        configured = env_get("SIMPLE_BINARY") ?? ""
+    if configured.len() > 0:
+        return configured
+    "bin/simple"
+
+val FIXTURE = "test/fixtures/owner_method_stored_array/owner_call_loop.spl"
+val ONE_BUFFER_BYTES: i64 = 1048576 * 4
+
+fn run_fixture() -> (text, text, i64):
+    val previous = env_mode_pin_save("SIMPLE_EXECUTION_MODE")
+    val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
+    env_set("SIMPLE_EXECUTION_MODE", "jit")
+    env_set("SIMPLE_RUST_SEED_WARNING", "0")
+    val result = process_run(simple_binary(), ["run", FIXTURE])
+    env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
+    env_mode_pin_restore(previous)
+    result
+
+fn report_field(stdout: text, key: text) -> text:
+    for line in stdout.split("\n"):
+        if line.starts_with("calls="):
+            for part in line.split(" "):
+                if part.starts_with(key + "="):
+                    return part.substring(key.len() + 1, part.len())
+    ""
+
+describe "owner method call after a stored field array":
+    # @manual scenario evidence
+
+    it "a me call touching other fields copies no buffer on the JIT":
+        # @req: REQ-SSPEC-UNIT
+        val (stdout, stderr, code) = run_fixture()
+        expect code == 0
+        expect report_field(stdout, "calls") == "20"
+        expect report_field(stdout, "len_sum") == "20971520"
+        val growth = report_field(stdout, "capacity_growth").to_int() ?? -1
+        expect growth >= 0
+        expect growth < ONE_BUFFER_BYTES
+
+    it "a me call writing the stored field keeps the stored value":
+        # @req: REQ-SSPEC-UNIT
+        val (stdout, stderr, code) = run_fixture()
+        expect code == 0
+        expect report_field(stdout, "kept") == "0"
+        expect report_field(stdout, "live") == "9"

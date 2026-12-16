@@ -138,11 +138,12 @@ duplicate_leaf_symbols() {
 # adjacent records. Require the same observations as the prevention SSpec.
 scope_reuse_observed() {
     LC_ALL=C awk '
-        { sub(/\r$/, ""); if (length && ($0 !~ /^(promoted|paused) / || $0 !~ / scoped=0$/)) invalid=1; output = output $0 }
+        { sub(/\r$/, ""); if (length && ($0 !~ /^(promoted|paused|growth) / || $0 !~ / scoped=0$/)) invalid=1; output = output $0 }
         END {
             promoted = "promoted reuse=1 first=1 repeated=0 live=1 scoped=0"
             paused = "paused reuses=([1-9]|[12][0-9]|3[0-2]) live=32 scoped=0"
-            exit invalid || !(output ~ ("^" promoted paused promoted "$"))
+            growth = "growth allocations=129 first_nodes=1 last_nodes=1 first_live=1 last_live=1 scoped=0"
+            exit invalid || !(output ~ ("^" promoted paused growth promoted "$"))
         }
     ' "$1"
 }
@@ -167,6 +168,39 @@ scope_reuse_digest() (
     [ "${#digest}" -eq 64 ] || exit 1
     printf 'simple_core_scope_reuse_%s_sha256=%s\n' "$1" "$digest"
 )
+
+# Read once and check the tool exit status before filtering. Undefined
+# references do not supply an ABI owner. Preserve source underscores on
+# ELF and COFF, dropping only the additional Mach-O external prefix.
+read_archive_definitions() (
+    if command -v llvm-nm >/dev/null 2>&1; then
+        listing=$(llvm-nm -g --defined-only "$1") || exit 2
+    else
+        listing=$(nm -g "$1") || exit 2
+    fi
+    host=$(host_os) || exit 2
+    printf '%s\n' "$listing" | awk -v host="$host" '
+        NF >= 3 && $(NF-2) ~ /^[[:xdigit:]]+$/ && $(NF-1) != "U" {
+            if (host == "macos") sub(/^_/, "", $NF)
+            print $NF
+        }'
+)
+
+read_archive_index() (
+    listing=$(llvm-nm --print-armap "$1") || exit 2
+    host=$(host_os) || exit 2
+    printf '%s\n' "$listing" | awk -v host="$host" '
+        /^Archive map/ { in_map=1; next }
+        !NF { in_map=0 }
+        in_map && $2 == "in" {
+            if (host == "macos") sub(/^_/, "", $1)
+            print $1
+        }'
+)
+
+archive_has_symbol() {
+    printf '%s\n' "$archive_definitions" | grep -Fqx -- "$1"
+}
 
 scrs_selftest() {
     st_dir="$(mktemp -d)"
@@ -201,6 +235,25 @@ scrs_selftest() {
     fi
     "$st_cc" -c -o "$st_dir/clean.o" "$st_dir/clean.c" >/dev/null 2>&1
     st_case "clean-object-passes" 0 "$st_dir/clean.o"
+
+    # An unresolved atomic call is not a definition. The forbidden entry
+    # aggregator has two real leading underscores in its ABI name.
+    cat >"$st_dir/atomic.c" <<'EOF'
+extern int rt_atomic_int_load(void);
+int __simple_call_module_inits(void) { return rt_atomic_int_load(); }
+EOF
+    "$st_cc" -c "$st_dir/atomic.c" -o "$st_dir/atomic.o"
+    ar rcs "$st_dir/atomic.a" "$st_dir/atomic.o"
+    archive_definitions=$(read_archive_definitions "$st_dir/atomic.a")
+    st_checked=$((st_checked + 1))
+    if archive_has_symbol __simple_call_module_inits &&
+       ! archive_has_symbol rt_atomic_int_load &&
+       ! archive_has_symbol simple_call_module_inits; then
+        echo "selftest ok: archive-owners-and-entry-init"
+    else
+        echo "selftest FAIL: archive-owners-and-entry-init"
+        st_fail=$((st_fail + 1))
+    fi
 
     # (1) Reproducing fixture for the defect class: tools unavailable. The old
     #     code returned a CLEAN verdict here on marker-bearing input.
@@ -274,11 +327,13 @@ scrs_selftest() {
         st_checked=$((st_checked + 1))
         st_out="$st_dir/old smoke $1"
         cp "$st_dir/producer" "$st_out"
-        if SIMPLE_BINARY="$st_dir/producer" build_smoke_executable "$st_out" "$1" 2>"$st_dir/link.err"; then
+        if SIMPLE_BINARY="$st_dir/producer" \
+            build_smoke_executable "$st_out" "$1" 2>"$st_dir/link.err"; then
             st_got=pass
         else
             st_got=fail
         fi
+        if [ "$1" = symlink ] && [ ! -L "$st_out" ]; then st_got=invalid-fixture; fi
         if [ "$st_got" = "$2" ]; then
             echo "selftest ok: link-$1"
         else
@@ -329,17 +384,20 @@ PRODUCER
     }
     promoted='promoted reuse=1 first=1 repeated=0 live=1 scoped=0'
     paused='paused reuses=1 live=32 scoped=0'
-    st_reuse_case reuse-lines pass "$promoted\r\n$paused\r\n$promoted\r\n"
-    st_reuse_case reuse-joined pass "${promoted}paused reuses=32 live=32 scoped=0$promoted"
-    st_reuse_case reuse-spliced fail "${promoted}paused reuses=3\n2 live=32 scoped=0$promoted"
-    st_reuse_case reuse-extra-digit fail "${promoted}1$paused$promoted"
-    st_reuse_case reuse-trailing fail "$promoted$paused${promoted}junk"
+    growth='growth allocations=129 first_nodes=1 last_nodes=1 first_live=1 last_live=1 scoped=0'
+    st_reuse_case reuse-lines pass "$promoted\r\n$paused\r\n$growth\r\n$promoted\r\n"
+    st_reuse_case reuse-joined pass "${promoted}paused reuses=32 live=32 scoped=0$growth$promoted"
+    st_reuse_case reuse-spliced fail "${promoted}paused reuses=3\n2 live=32 scoped=0$growth$promoted"
+    st_reuse_case reuse-extra-digit fail "${promoted}1$paused$growth$promoted"
+    st_reuse_case reuse-trailing fail "$promoted$paused$growth${promoted}junk"
     st_reuse_case reuse-empty fail ""
-    st_reuse_case reuse-never-paused fail "${promoted}paused reuses=0 live=32 scoped=0$promoted"
-    st_reuse_case reuse-impossible-count fail "${promoted}paused reuses=33 live=32 scoped=0$promoted"
-    st_reuse_case reuse-missing-growth fail "$promoted$paused"
-    st_reuse_case reuse-no-promotion fail "promoted reuse=0 first=1 repeated=0 live=1 scoped=0$paused$promoted"
-    st_reuse_case reuse-lost-replacement fail "${promoted}paused reuses=1 live=31 scoped=0$promoted"
+    st_reuse_case reuse-never-paused fail "${promoted}paused reuses=0 live=32 scoped=0$growth$promoted"
+    st_reuse_case reuse-impossible-count fail "${promoted}paused reuses=33 live=32 scoped=0$growth$promoted"
+    st_reuse_case reuse-missing-growth fail "$promoted$paused$promoted"
+    st_reuse_case reuse-no-promotion fail "promoted reuse=0 first=1 repeated=0 live=1 scoped=0$paused$growth$promoted"
+    st_reuse_case reuse-lost-replacement fail "${promoted}paused reuses=1 live=31 scoped=0$growth$promoted"
+    st_reuse_case reuse-growth-sibling-live fail "$promoted$paused${growth%0}1$promoted"
+    st_reuse_case reuse-growth-out-of-order fail "$promoted$paused$promoted$growth"
 
     rm -rf "$st_dir"
     if [ "$st_checked" -eq 0 ]; then
@@ -434,23 +492,19 @@ else
     exit 1
 fi
 
-archive_has_symbol() {
-    # Apple nm has no GNU --defined-only flag and prefixes external symbols
-    # with an underscore.  Compare the final field after normalizing that
-    # platform prefix so this gate proves every required ABI owner on both
-    # macOS and GNU hosts.
-    nm -g "$CORE_ARCHIVE" 2>/dev/null |
-        awk '{print $NF}' |
-        sed 's/^_//' |
-        rg -q -x "$1"
+archive_definitions=$(read_archive_definitions "$CORE_ARCHIVE") || {
+    echo "simple_core_archive_complete=unknown"
+    echo "error=archive_symbol_scan_failed:$CORE_ARCHIVE"
+    exit 2
 }
 
-for required_symbol in \
+archive_required_symbols="\
     rt_string_replace rt_to_string rt_array_new rt_array_extend_i64 rt_math_sqrt stdin_read_char \
     rt_atexit_check rt_signal_check rt_thread_sleep \
     rt_atomic_int_new rt_atomic_int_load rt_atomic_int_compare_exchange \
     rt_process_spawn_async rt_process_spawn_guarded rt_process_wait rt_process_is_running rt_process_kill \
-    spl_thread_cpu_count text_dot_from_char_code rt_char_from_code rt_u32s_from_raw; do
+    spl_thread_cpu_count text_dot_from_char_code rt_char_from_code rt_u32s_from_raw"
+for required_symbol in $archive_required_symbols; do
     if ! archive_has_symbol "$required_symbol"; then
         echo "simple_core_archive_complete=false"
         echo "error=missing_required_symbol:$required_symbol"
@@ -465,32 +519,24 @@ done
 # See doc/08_tracking/bug/simple_core_archive_missing_rt_slice_text_bytes_2026-11-22.md
 CORE_REQUIRED_SOURCE="$ROOT_DIR/src/compiler_rust/common/src/runtime_symbols.rs"
 core_required_symbols="$(awk '/pub const CORE_REQUIRED_RUNTIME_SYMBOLS/{f=1;next} f&&/^\];/{exit} f' "$CORE_REQUIRED_SOURCE" 2>/dev/null |
-    grep -oE '"[A-Za-z0-9_]+"' | tr -d '"' | sed 's/^_*//' | sort -u)"
+    grep -oE '"[A-Za-z0-9_]+"' | tr -d '"' | sort -u)"
 if [ -z "$core_required_symbols" ]; then
     echo "simple_core_archive_complete=unknown"
     echo "error=core_required_symbol_list_unreadable:$CORE_REQUIRED_SOURCE"
     exit 2
 fi
 core_required_symbols="$core_required_symbols rt_mutex_new rt_mutex_lock rt_mutex_try_lock rt_mutex_unlock"
-# Same normalisation as the seed's archive_defined_symbols/runtime_archive_has_core_required_symbols:
-# strip ALL leading underscores on both sides (`__simple_runtime_init` is required as-is).
-# Defined entries only (undefined `U` lines have no address field), and the
-# archive symbol index must list the name, which is what the linker consults.
-# Use llvm-nm when present: GNU nm shows a COFF weak-external definition as an
-# address-less `w` line, indistinguishable from an undefined weak reference.
-if command -v llvm-nm >/dev/null 2>&1; then
-    core_defined_symbols="$(llvm-nm -g --defined-only "$CORE_ARCHIVE" 2>/dev/null | awk 'NF >= 3 {print $NF}' | sed 's/^_*//' | sort -u)"
-else
-    core_defined_symbols="$(nm -g "$CORE_ARCHIVE" 2>/dev/null | awk 'NF >= 3 {print $NF}' | sed 's/^_*//' | sort -u)"
-fi
-# llvm-nm prints the index as "Archive map" / "<sym> in <member>"; other nm
-# flavours (or none) leave this empty and the index check is skipped.
+# Check the exact names a linker can pull, including weak COFF owners.
 core_indexed_symbols=""
 if command -v llvm-nm >/dev/null 2>&1; then
-    core_indexed_symbols="$(llvm-nm --print-armap "$CORE_ARCHIVE" 2>/dev/null | sed -n '/^Archive map/,/^$/p' | awk 'NF >= 3 {print $1}' | sed 's/^_*//' | sort -u)"
+    if ! core_indexed_symbols=$(read_archive_index "$CORE_ARCHIVE") || [ -z "$core_indexed_symbols" ]; then
+        echo "simple_core_archive_complete=unknown"
+        echo "error=archive_index_unreadable:$CORE_ARCHIVE"
+        exit 2
+    fi
 fi
-for required_symbol in $core_required_symbols rt_string_unscoped rt_string_release_fresh rt_interp_cstr rt_string_char_count rt_text_eq_any rt_println rt_strlen rt_stdin_read_line rt_trap_div_zero; do
-    if ! printf '%s\n' "$core_defined_symbols" | grep -qx -- "$required_symbol"; then
+for required_symbol in $archive_required_symbols $core_required_symbols rt_string_unscoped rt_string_release_fresh rt_interp_cstr rt_string_char_count rt_text_eq_any rt_println rt_strlen rt_stdin_read_line rt_trap_div_zero; do
+    if ! archive_has_symbol "$required_symbol"; then
         echo "simple_core_archive_complete=false"
         echo "error=missing_core_required_symbol:$required_symbol"
         exit 1
@@ -799,6 +845,31 @@ if [ "$FLOAT_EQUALITY_STATUS" -ne 0 ]; then
     echo "simple_core_float_equality=false status=$FLOAT_EQUALITY_STATUS"
     exit 1
 fi
+
+PACKED_F64_FIXTURE=test/02_integration/compiler/hosted_simple_core_packed_f64
+PACKED_F64_BIN="$BUILD_DIR/packed_f64_simple_core"
+if ! build_smoke_executable "$PACKED_F64_BIN" \
+    --backend "$BACKEND" \
+    --runtime-bundle simple-core \
+    --source "$PACKED_F64_FIXTURE" \
+    --entry-closure \
+    --entry "$PACKED_F64_FIXTURE/main.spl" >"$BUILD_DIR/packed_f64.log" 2>&1; then
+    echo "simple_core_packed_f64=false log=$BUILD_DIR/packed_f64.log"
+    exit 1
+fi
+sh "$PACKED_F64_FIXTURE/check.shs" "$PACKED_F64_BIN"
+
+FLOAT_LOOKUP_BIN="$BUILD_DIR/contextual_float_lookup_simple_core"
+if ! build_smoke_executable "$FLOAT_LOOKUP_BIN" \
+    --backend "$BACKEND" \
+    --runtime-bundle simple-core \
+    --source test/04_smoke \
+    --entry-closure \
+    --entry test/04_smoke/native_simple_core_contextual_float_lookup.spl >"$BUILD_DIR/contextual_float_lookup.log" 2>&1; then
+    echo "simple_core_contextual_float_lookup=false log=$BUILD_DIR/contextual_float_lookup.log"
+    exit 1
+fi
+"$FLOAT_LOOKUP_BIN"
 
 INTEGER_SLOT_GUARD_FIXTURE=test/02_integration/compiler/hosted_simple_core_integer_slot_guard
 INTEGER_SLOT_GUARD_BIN="$BUILD_DIR/integer_slot_guard_simple_core"

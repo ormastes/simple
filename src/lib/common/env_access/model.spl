@@ -127,6 +127,69 @@ fn env_has_control(value: text) -> bool:
             return true
     return false
 
+# @allow(primitive_api) The operation map mirrors the numeric adapter IDs and effect flag in the SDN schema.
+pub struct EnvRtHalOperationPlan:
+    operation_id: text
+    c_adapter_id: i64
+    rust_adapter_id: i64
+    effect_capable: bool
+    c_effect_adapter_id: i64
+    rust_effect_adapter_id: i64
+
+# This is deliberately stricter than the runtime's generic nonempty-string
+# check.  A host plan is an authority boundary, so it admits only the exact
+# operation identity emitted by MIR (`span.file + "::" + fn.name`) and never
+# a prefix, wildcard, ABI signature, or provider argv fragment.
+pub fn env_rt_hal_operation_identity_error(operation_id: text) -> text:
+    if operation_id == "" or operation_id.byte_len() > 4096 or env_has_control(operation_id):
+        return "RTHAL-E-OPERATION-ID"
+    val separator = operation_id.find("::")
+    if separator <= 0 or separator >= operation_id.byte_len() - 2:
+        return "RTHAL-E-OPERATION-ID"
+    val source = operation_id.substring(0, separator)
+    val function = operation_id.substring(separator + 2, operation_id.byte_len())
+    # `::` is one exact separator, not an untyped module/signature language.
+    if source.contains("::") or function.contains("::") or
+       source.contains("\\") or source.contains("//") or
+       source == "." or source == ".." or source.starts_with("./") or
+       source.starts_with("../") or source.contains("/../") or source.ends_with("/..") or
+       function.contains("(") or function.contains(")") or
+       function.contains(",") or function.contains(":") or
+       function.contains(" "):
+        return "RTHAL-E-OPERATION-SIGNATURE"
+    for character in function.chars():
+        if not "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_".contains(character):
+            return "RTHAL-E-OPERATION-SIGNATURE"
+    return ""
+
+# @allow(primitive_api) Compare the two independent provider flags directly against the SDN row.
+pub fn env_rt_hal_operation_plan_error(row: EnvRtHalOperationPlan,
+                                       compare_c: bool, compare_rust: bool) -> text:
+    val identity_problem = env_rt_hal_operation_identity_error(row.operation_id)
+    if identity_problem != "": return identity_problem
+    if row.c_adapter_id < 0 or row.c_adapter_id > 3 or
+       row.rust_adapter_id < 0 or row.rust_adapter_id > 3 or
+       row.c_effect_adapter_id < 0 or row.c_effect_adapter_id > 4 or
+       row.rust_effect_adapter_id < 0 or row.rust_effect_adapter_id > 4:
+        return "RTHAL-E-PROVIDER-ADAPTER"
+    if (not compare_c and (row.c_adapter_id != 0 or row.c_effect_adapter_id != 0)) or
+       (not compare_rust and (row.rust_adapter_id != 0 or row.rust_effect_adapter_id != 0)):
+        return "RTHAL-E-PROVIDER-ADAPTER"
+    # Every enabled provider must independently execute the operation.  A
+    # provider missing from a row cannot be silently replaced by Pure.
+    if (compare_c and row.c_adapter_id == 0) or
+       (compare_rust and row.rust_adapter_id == 0):
+        return "RTHAL-E-PROVIDER-OPERATION"
+    if row.effect_capable:
+        # Effect replay has a distinct closed adapter ABI (4), never the
+        # query ABI nor a policy bit on a query adapter.
+        if (compare_c and row.c_effect_adapter_id != 4) or
+           (compare_rust and row.rust_effect_adapter_id != 4):
+            return "RTHAL-E-PROVIDER-EFFECT"
+    elif row.c_effect_adapter_id != 0 or row.rust_effect_adapter_id != 0:
+        return "RTHAL-E-PROVIDER-EFFECT"
+    return ""
+
 fn env_exact_sha256(value: text) -> bool:
     if value.byte_len() != 71 or not value.starts_with("sha256:"):
         return false

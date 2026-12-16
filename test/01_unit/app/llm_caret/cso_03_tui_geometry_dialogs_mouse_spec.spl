@@ -1,0 +1,334 @@
+# CSO-03: Mouse-first TUI geometry, dialogs, SGR 1006 routing & Carbon badges.
+# @cover src/app/llm_caret/workbench/mouse_router.spl
+# @cover src/app/llm_caret/workbench/host_picker.spl
+# @cover src/app/llm_caret/workbench/session_launcher.spl
+# @req REQ-CSO-03
+
+use std.spec.*
+use std.common.layout.text_metrics.{text_cell_width}
+use std.common.encoding.utf8.{text_codepoints}
+use app.llm_caret.workbench.mouse_router.{
+    MOUSE_ENABLE_SEQ_V1, MOUSE_DISABLE_SEQ_V1,
+    CaretMouseKindV1, CaretMouseButtonV1, CaretMouseEventV1,
+    CaretUiActionV1, CaretHitControlV1, CaretDialogLayerV1,
+    CaretLayoutSnapshotV1, caret_rect_v1, new_mouse_router_state_v1,
+    split_mouse_prefix_len_v1, decode_sgr_mouse_bytes_v1, route_mouse_event_v1
+}
+use app.llm_caret.workbench.host_picker.{
+    CaretHostEntryV1, new_host_picker_state_v1, host_picker_open_v1,
+    host_picker_toggle_details_v1
+}
+use app.llm_caret.workbench.session_launcher.{
+    CaretSessionRowV1, new_session_launcher_state_v1,
+    carbon_badge_glyph_v1, carbon_badge_ansi_v1,
+    render_workbench_frame_v1
+}
+
+fn _ascii_bytes(s: text) -> [u8]:
+    val cps = text_codepoints(s)
+    var out: [u8] = []
+    var i = 0
+    while i < cps.len():
+        out.push(cps[i] as u8)
+        i = i + 1
+    out
+
+fn _ev(kind: CaretMouseKindV1, btn: CaretMouseButtonV1, col: i64, row: i64, ts: i64) -> CaretMouseEventV1:
+    CaretMouseEventV1(
+        kind: kind,
+        button: btn,
+        col: col,
+        row: row,
+        shift: false,
+        alt: false,
+        ctrl: false,
+        timestamp_ms: ts
+    )
+
+fn _sample_hosts() -> [CaretHostEntryV1]:
+    [
+        CaretHostEntryV1(
+            target_id: "local", is_local_client_host: true, managed_worker: false,
+            alias: "local", hostname: "dev-a", os_name: "Linux", os_version: "24.04",
+            arch: "x86_64", cpu_model: "Ryzen 9950X", cores: 16, threads: 32,
+            cpu_pct: 12, ram_used_gib_tenths: 210, ram_total_gib_tenths: 640,
+            shared_capacity_of: "", disk_free_gib: 240, engine_name: "host",
+            image_platforms: ["linux/amd64"], provider_entitlements: ["codex"],
+            heartbeat_age_ms: 0, stale_limit_ms: 30000, online: true,
+            draining: false, revoked: false, unsupported_reason: "", last_error: ""
+        ),
+        CaretHostEntryV1(
+            target_id: "worker-b", is_local_client_host: false, managed_worker: true,
+            alias: "worker-b", hostname: "spark01", os_name: "Linux", os_version: "24.04",
+            arch: "arm64", cpu_model: "GB10", cores: 20, threads: 20,
+            cpu_pct: 24, ram_used_gib_tenths: 580, ram_total_gib_tenths: 1280,
+            shared_capacity_of: "", disk_free_gib: 500, engine_name: "podman-rootless",
+            image_platforms: ["linux/arm64"], provider_entitlements: ["codex", "claude"],
+            heartbeat_age_ms: 400, stale_limit_ms: 30000, online: true,
+            draining: false, revoked: false, unsupported_reason: "", last_error: ""
+        )
+    ]
+
+fn _sample_sessions() -> [CaretSessionRowV1]:
+    [
+        CaretSessionRowV1(session_id: "a1", generation: 1, host_id: "local", role_label: "Writer",
+            connection_state: "Connected", provider: "codex", status: "run", needs_attention: false),
+        CaretSessionRowV1(session_id: "b1", generation: 2, host_id: "worker-b", role_label: "Viewer (RO)",
+            connection_state: "READ-ONLY · link lost 4s ago", provider: "claude", status: "run", needs_attention: true)
+    ]
+
+describe "CSO-03 SGR 1006 decoding, modal routing & multi-size Unicode geometry":
+
+    it "decodes SGR 1006 press, release, drag, wheel and rejects malformed prefixes":
+        # @req REQ-CSO-03
+        expect(MOUSE_ENABLE_SEQ_V1).to_equal("\x1b[?1000h\x1b[?1002h\x1b[?1006h")
+        expect(MOUSE_DISABLE_SEQ_V1).to_equal("\x1b[?1006l\x1b[?1002l\x1b[?1000l")
+
+        step("decode left press at 1-based (15, 7) -> 0-based (14, 6)")
+        val press_seq = _ascii_bytes("\x1b[<0;15;7M")
+        expect(split_mouse_prefix_len_v1(press_seq)).to_equal(press_seq.len())
+        val press_ev = decode_sgr_mouse_bytes_v1(press_seq, 1000).unwrap()
+        expect(press_ev.kind == CaretMouseKindV1.Press).to_equal(true)
+        expect(press_ev.button == CaretMouseButtonV1.Left).to_equal(true)
+        expect(press_ev.col).to_equal(14)
+        expect(press_ev.row).to_equal(6)
+        expect(press_ev.timestamp_ms).to_equal(1000)
+
+        step("decode left release with Shift+Ctrl modifiers (0 + 4 + 16 = 20)")
+        val rel_seq = _ascii_bytes("\x1b[<20;15;7m")
+        val rel_ev = decode_sgr_mouse_bytes_v1(rel_seq, 1050).unwrap()
+        expect(rel_ev.kind == CaretMouseKindV1.Release).to_equal(true)
+        expect(rel_ev.button == CaretMouseButtonV1.Left).to_equal(true)
+        expect(rel_ev.shift).to_equal(true)
+        expect(rel_ev.alt).to_equal(false)
+        expect(rel_ev.ctrl).to_equal(true)
+
+        step("decode right drag (2 + 32 = 34) and wheel up/down (64 / 65)")
+        val drag_ev = decode_sgr_mouse_bytes_v1(_ascii_bytes("\x1b[<34;30;12M"), 1100).unwrap()
+        expect(drag_ev.kind == CaretMouseKindV1.Drag).to_equal(true)
+        expect(drag_ev.button == CaretMouseButtonV1.Right).to_equal(true)
+        expect(drag_ev.col).to_equal(29)
+        expect(drag_ev.row).to_equal(11)
+
+        val wup = decode_sgr_mouse_bytes_v1(_ascii_bytes("\x1b[<64;5;5M"), 1200).unwrap()
+        expect(wup.kind == CaretMouseKindV1.WheelUp).to_equal(true)
+        val wdn = decode_sgr_mouse_bytes_v1(_ascii_bytes("\x1b[<65;5;5M"), 1210).unwrap()
+        expect(wdn.kind == CaretMouseKindV1.WheelDown).to_equal(true)
+
+        step("reject incomplete or 0-coordinate SGR bytes and non-mouse keys")
+        expect(split_mouse_prefix_len_v1(_ascii_bytes("\x1b[A"))).to_equal(0)
+        expect(decode_sgr_mouse_bytes_v1(_ascii_bytes("\x1b[<0;0;5M"), 100).is_none()).to_equal(true)
+        expect(decode_sgr_mouse_bytes_v1(_ascii_bytes("\x1b[<0;5;5"), 100).is_none()).to_equal(true)
+
+    it "enforces topmost dialog priority, zero click leakage, and press/release/revision validation":
+        # @req REQ-CSO-03
+        val bg_btn = CaretHitControlV1(
+            control_id: "bg:btn",
+            rect: caret_rect_v1(2, 2, 10, 1),
+            action: CaretUiActionV1.OpenNewSession,
+            enabled: true
+        )
+        val disabled_btn = CaretHitControlV1(
+            control_id: "bg:disabled",
+            rect: caret_rect_v1(2, 4, 10, 1),
+            action: CaretUiActionV1.OpenHostPicker,
+            enabled: false
+        )
+        val other_btn = CaretHitControlV1(
+            control_id: "bg:other",
+            rect: caret_rect_v1(15, 2, 10, 1),
+            action: CaretUiActionV1.SwitchGridMode,
+            enabled: true
+        )
+        val modal_low = CaretDialogLayerV1(
+            dialog_id: "low_modal",
+            bounds: caret_rect_v1(10, 5, 50, 12),
+            controls: [
+                CaretHitControlV1(
+                    control_id: "low:btn",
+                    rect: caret_rect_v1(12, 8, 12, 1),
+                    action: CaretUiActionV1.OpenNewSession,
+                    enabled: true
+                )
+            ]
+        )
+        val modal_top = CaretDialogLayerV1(
+            dialog_id: "top_modal",
+            bounds: caret_rect_v1(20, 7, 30, 8),
+            controls: [
+                CaretHitControlV1(
+                    control_id: "top:confirm",
+                    rect: caret_rect_v1(25, 12, 10, 1),
+                    action: CaretUiActionV1.ConfirmDialog,
+                    enabled: true
+                )
+            ]
+        )
+        val layout_with_dialogs = CaretLayoutSnapshotV1(
+            revision: 10,
+            terminal_rect: caret_rect_v1(40, 2, 70, 20),
+            composer_rect: caret_rect_v1(0, 23, 120, 1),
+            roster_rect: caret_rect_v1(0, 2, 39, 20),
+            controls: [bg_btn, disabled_btn, other_btn],
+            dialogs: [modal_low, modal_top]
+        )
+
+        var st = new_mouse_router_state_v1()
+
+        step("click outside topmost dialog is consumed locally with NoOp and zero leakage")
+        val o_out_p = route_mouse_event_v1(st, layout_with_dialogs, _ev(CaretMouseKindV1.Press, CaretMouseButtonV1.Left, 50, 10, 100), true, true)
+        val o_out_r = route_mouse_event_v1(o_out_p.state, layout_with_dialogs, _ev(CaretMouseKindV1.Release, CaretMouseButtonV1.Left, 50, 10, 120), true, true)
+        expect(o_out_p.consumed_locally).to_equal(true)
+        expect(o_out_r.consumed_locally).to_equal(true)
+        expect(o_out_r.action == CaretUiActionV1.NoOp).to_equal(true)
+        expect(o_out_r.forward_seq).to_equal("")
+
+        step("click on lower dialog control behind top dialog does not activate")
+        val o_low_p = route_mouse_event_v1(o_out_r.state, layout_with_dialogs, _ev(CaretMouseKindV1.Press, CaretMouseButtonV1.Left, 14, 8, 200), true, true)
+        val o_low_r = route_mouse_event_v1(o_low_p.state, layout_with_dialogs, _ev(CaretMouseKindV1.Release, CaretMouseButtonV1.Left, 14, 8, 220), true, true)
+        expect(o_low_r.action == CaretUiActionV1.NoOp).to_equal(true)
+        expect(o_low_r.consumed_locally).to_equal(true)
+
+        step("click on topmost dialog control activates on matching press+release")
+        val o_top_p = route_mouse_event_v1(o_low_r.state, layout_with_dialogs, _ev(CaretMouseKindV1.Press, CaretMouseButtonV1.Left, 28, 12, 300), true, true)
+        expect(o_top_p.action == CaretUiActionV1.NoOp).to_equal(true)
+        val o_top_r = route_mouse_event_v1(o_top_p.state, layout_with_dialogs, _ev(CaretMouseKindV1.Release, CaretMouseButtonV1.Left, 28, 12, 320), true, true)
+        expect(o_top_r.action == CaretUiActionV1.ConfirmDialog).to_equal(true)
+        expect(o_top_r.consumed_locally).to_equal(true)
+
+        step("without dialogs: press+release mismatch, revision change, and disabled control do not fire")
+        val layout_rev1 = CaretLayoutSnapshotV1(
+            revision: 1,
+            terminal_rect: caret_rect_v1(40, 2, 70, 20),
+            composer_rect: caret_rect_v1(0, 23, 120, 1),
+            roster_rect: caret_rect_v1(0, 2, 39, 20),
+            controls: [bg_btn, disabled_btn, other_btn],
+            dialogs: []
+        )
+        val layout_rev2 = CaretLayoutSnapshotV1(
+            revision: 2,
+            terminal_rect: caret_rect_v1(40, 2, 70, 20),
+            composer_rect: caret_rect_v1(0, 23, 120, 1),
+            roster_rect: caret_rect_v1(0, 2, 39, 20),
+            controls: [bg_btn, disabled_btn, other_btn],
+            dialogs: []
+        )
+        # Press bg:btn, release on bg:other -> NoOp
+        val p1 = route_mouse_event_v1(st, layout_rev1, _ev(CaretMouseKindV1.Press, CaretMouseButtonV1.Left, 4, 2, 400), false, true)
+        val r_cross = route_mouse_event_v1(p1.state, layout_rev1, _ev(CaretMouseKindV1.Release, CaretMouseButtonV1.Left, 18, 2, 420), false, true)
+        expect(r_cross.action == CaretUiActionV1.NoOp).to_equal(true)
+
+        # Press bg:btn at rev 1, release bg:btn at rev 2 -> NoOp
+        val p_rev = route_mouse_event_v1(r_cross.state, layout_rev1, _ev(CaretMouseKindV1.Press, CaretMouseButtonV1.Left, 4, 2, 500), false, true)
+        val r_rev = route_mouse_event_v1(p_rev.state, layout_rev2, _ev(CaretMouseKindV1.Release, CaretMouseButtonV1.Left, 4, 2, 520), false, true)
+        expect(r_rev.action == CaretUiActionV1.NoOp).to_equal(true)
+
+        # Disabled button -> NoOp
+        val p_dis = route_mouse_event_v1(r_rev.state, layout_rev2, _ev(CaretMouseKindV1.Press, CaretMouseButtonV1.Left, 4, 4, 600), false, true)
+        val r_dis = route_mouse_event_v1(p_dis.state, layout_rev2, _ev(CaretMouseKindV1.Release, CaretMouseButtonV1.Left, 4, 4, 620), false, true)
+        expect(r_dis.action == CaretUiActionV1.NoOp).to_equal(true)
+
+        # Valid same-control + same-revision -> activates
+        val p_ok = route_mouse_event_v1(r_dis.state, layout_rev2, _ev(CaretMouseKindV1.Press, CaretMouseButtonV1.Left, 4, 2, 700), false, true)
+        val r_ok = route_mouse_event_v1(p_ok.state, layout_rev2, _ev(CaretMouseKindV1.Release, CaretMouseButtonV1.Left, 4, 2, 720), false, true)
+        expect(r_ok.action == CaretUiActionV1.OpenNewSession).to_equal(true)
+
+    it "handles double-click maximize, gated pane SGR forwarding, composer unfocus, and wheel scroll":
+        # @req REQ-CSO-03
+        val layout = CaretLayoutSnapshotV1(
+            revision: 5,
+            terminal_rect: caret_rect_v1(41, 2, 79, 20),
+            composer_rect: caret_rect_v1(0, 23, 120, 1),
+            roster_rect: caret_rect_v1(0, 2, 40, 20),
+            controls: [],
+            dialogs: []
+        )
+        var st = new_mouse_router_state_v1()
+
+        step("single click in terminal pane with child_wants_mouse && viewer_holds_control emits FocusTerminalPane + pane-relative SGR")
+        val tp1 = route_mouse_event_v1(st, layout, _ev(CaretMouseKindV1.Press, CaretMouseButtonV1.Left, 45, 5, 1000), true, true)
+        expect(tp1.forward_seq).to_equal("\x1b[<0;5;4M")
+        val tr1 = route_mouse_event_v1(tp1.state, layout, _ev(CaretMouseKindV1.Release, CaretMouseButtonV1.Left, 45, 5, 1020), true, true)
+        expect(tr1.action == CaretUiActionV1.FocusTerminalPane).to_equal(true)
+        expect(tr1.forward_seq).to_equal("\x1b[<0;5;4m")
+        expect(tr1.consumed_locally).to_equal(false)
+
+        step("viewer without control never forwards pane SGR")
+        val tp_ro = route_mouse_event_v1(tr1.state, layout, _ev(CaretMouseKindV1.Press, CaretMouseButtonV1.Left, 45, 5, 1600), true, false)
+        val tr_ro = route_mouse_event_v1(tp_ro.state, layout, _ev(CaretMouseKindV1.Release, CaretMouseButtonV1.Left, 45, 5, 1620), true, false)
+        expect(tr_ro.action == CaretUiActionV1.FocusTerminalPane).to_equal(true)
+        expect(tr_ro.forward_seq).to_equal("")
+        expect(tr_ro.consumed_locally).to_equal(true)
+
+        step("second click within 400 ms emits ToggleMaximize")
+        val tp2 = route_mouse_event_v1(tr_ro.state, layout, _ev(CaretMouseKindV1.Press, CaretMouseButtonV1.Left, 46, 5, 1850), false, true)
+        val tr2 = route_mouse_event_v1(tp2.state, layout, _ev(CaretMouseKindV1.Release, CaretMouseButtonV1.Left, 46, 5, 1900), false, true)
+        expect(tr2.action == CaretUiActionV1.ToggleMaximize).to_equal(true)
+
+        step("clicking composer emits FocusComposer")
+        val cp = route_mouse_event_v1(tr2.state, layout, _ev(CaretMouseKindV1.Press, CaretMouseButtonV1.Left, 10, 23, 2100), true, true)
+        val cr = route_mouse_event_v1(cp.state, layout, _ev(CaretMouseKindV1.Release, CaretMouseButtonV1.Left, 10, 23, 2120), true, true)
+        expect(cr.action == CaretUiActionV1.FocusComposer).to_equal(true)
+        expect(cr.forward_seq).to_equal("")
+        expect(cr.consumed_locally).to_equal(true)
+
+        step("wheel events scroll roster and terminal")
+        val wr = route_mouse_event_v1(cr.state, layout, _ev(CaretMouseKindV1.WheelDown, CaretMouseButtonV1.NoneBtn, 5, 10, 2200), false, true)
+        expect(wr.action == CaretUiActionV1.ScrollRoster(1)).to_equal(true)
+        val wt = route_mouse_event_v1(wr.state, layout, _ev(CaretMouseKindV1.WheelUp, CaretMouseButtonV1.NoneBtn, 50, 10, 2250), false, true)
+        expect(wt.action == CaretUiActionV1.ScrollTerminal(-1)).to_equal(true)
+
+    it "renders 80x24, 120x40, 160x48 with Unicode/CJK width safety, narrow invariants, and Carbon 24-bit badges":
+        # @req REQ-CSO-03
+        val hosts = _sample_hosts()
+        val sessions = _sample_sessions()
+        var picker = new_host_picker_state_v1("dev-a", hosts)
+        var launcher = new_session_launcher_state_v1(sessions, [])
+
+        val korean_line = "한글출력테스트_ABCDEFGHIJKLMN_한국어_1234567890_한글끝"
+        val pane_lines = [korean_line, "CARET_STAGE_B_OK"]
+
+        step("check 80x24 narrow invariant and exact cell widths")
+        val (rows80, snap80) = render_workbench_frame_v1(picker, launcher, 80, 24, "command", pane_lines)
+        expect(rows80.len()).to_equal(24)
+        expect(rows80[0]).to_contain("Target: local")
+        expect(rows80[1]).to_contain("Writer")
+        expect(rows80[1]).to_contain("Connected")
+        var r80 = 0
+        while r80 < rows80.len():
+            expect(text_cell_width(rows80[r80])).to_equal(80)
+            r80 = r80 + 1
+
+        step("check 120x40 grouped hosts and Korean clipping")
+        val (rows120, snap120) = render_workbench_frame_v1(picker, launcher, 120, 40, "command", pane_lines)
+        expect(rows120.len()).to_equal(40)
+        expect(rows120[2]).to_contain("Local · dev-a")
+        expect(rows120[4]).to_contain("worker-b · managed")
+        expect(snap120.controls.len()).to_be_greater_than(5)
+        var r120 = 0
+        while r120 < rows120.len():
+            expect(text_cell_width(rows120[r120])).to_equal(120)
+            r120 = r120 + 1
+
+        step("check 160x48 with stacked Host Picker + Host Details modals over Korean pane")
+        val p_stacked = host_picker_toggle_details_v1(host_picker_open_v1(picker))
+        val (rows160, snap160) = render_workbench_frame_v1(p_stacked, launcher, 160, 48, "command", pane_lines)
+        expect(rows160.len()).to_equal(48)
+        expect(snap160.dialogs.len()).to_equal(2)
+        expect(snap160.dialogs[1].dialog_id).to_equal("host_details")
+        var r160 = 0
+        while r160 < rows160.len():
+            expect(text_cell_width(rows160[r160])).to_equal(160)
+            r160 = r160 + 1
+
+        step("verify Carbon 24-bit 2-char TrueColor badge glyphs and ANSI sequences")
+        expect(carbon_badge_glyph_v1("local")).to_equal("Lc")
+        expect(carbon_badge_glyph_v1("worker")).to_equal("Wk")
+        expect(carbon_badge_glyph_v1("codex")).to_equal("Cx")
+        expect(carbon_badge_glyph_v1("claude")).to_equal("Cl")
+        expect(carbon_badge_glyph_v1("gemini")).to_equal("Gm")
+        expect(carbon_badge_glyph_v1("opencode")).to_equal("Oc")
+        expect(carbon_badge_glyph_v1("alert")).to_equal("!!")
+        expect(carbon_badge_ansi_v1("local")).to_contain("48;2;37;44;56;38;2;248;250;252mLc")
+        expect(carbon_badge_ansi_v1("codex")).to_contain("48;2;13;88;65;38;2;255;255;255mCx")
+        expect(carbon_badge_ansi_v1("alert")).to_contain("48;2;127;29;29;38;2;254;242;242m!!")

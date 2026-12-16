@@ -195,3 +195,18 @@ and a selfcheck that links one file proves nothing about the other.
 - A twin whose owner holds private state gets `SPL_RUNTIME_OWNER_TWIN` (weak on
   ELF too) in `runtime.c`, not a second implementation.
 - Record: `doc/08_tracking/bug/runtime_c_twin_first_definition_wins_linux_divergence_2026-10-20.md`.
+
+## Option local raw-f64 & scope-token reclaim guard (todo 1384, 2026-12-15)
+
+`rt_option_release_local` (`src/runtime/runtime_native.c:15535`) checks
+`core_rc_is_rooted(e)` before unregistering/freeing `RT_ENUM_FLAG_RAW_F64_PAYLOAD`
+Option boxes, and both `runtime_native.c` (`!core_rc_is_rooted(wide)`) and
+`src/compiler_rust/runtime/src/value/objects.rs` (`!rc_is_rooted(payload)`)
+preserve RC-rooted `HeapInt`/`HeapUInt` payloads when releasing an unrooted
+outer `Option` box (`src/runtime/test/rt_option_release_local_selfcheck.c`).
+
+## Pure `simple_core` Allocation Generations, Indexed Invocation Arrays, & Packed `[f64]` (2026-12-15)
+
+- **Registry mutex & generation claim lifecycle (`core_array.spl`):** All `array_registry_head` and `snapshot_array_index` mutations run under `array_registry_enter()`/`array_registry_leave()` (slot 1), never overlapping slot-0 `core_runtime_allocation_generation_{register,live,claim,cancel,finish}_v1`.
+- **O(1) invocation array unlink (`core_array.spl`, `core_snapshot_transfer.spl`):** Extended invocation headers (`owner != 0`) allocate 56 bytes (`@48` predecessor link) and register into `snapshot_array_index`, checked via `snapshot_array_owner_indexed`.
+- **Split timed/file-view Linux AArch64 runtime:** `core_file_view_*_linux_aarch64.spl`, `core_timed_*_linux_aarch64.spl`, `core_process_*_linux_aarch64.spl`, and `core_runtime_*_linux_aarch64.spl` compose cleanly with `simple-core-array-ops-authority.shs` and `simple-core-bdd-authority.shs`.

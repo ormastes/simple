@@ -43,6 +43,11 @@ pub const DIRECT_FAST_PATH_ROUTE_WHOLE_PROGRAM_V1: text = "whole-program"
 pub const DIRECT_FAST_PATH_DEFAULT_MAX_MODULES_V1: i64 = 4
 pub const DIRECT_FAST_PATH_DEFAULT_MAX_BYTES_V1: i64 = 262144
 
+# Serial window bound when admission leaves ONE worker: the pool then adds no
+# parallelism, only resident processes. Dedicated, so the shared
+# SIMPLE_SHARD_SMALL_CLOSURE_MAX (also the shard-skip bound) keeps its default.
+pub const DIRECT_FAST_PATH_SERIAL_MAX_MODULES_V1: i64 = 16
+
 @allow(primitive_api) # reason: fast-path crossover policy uses bounded module/byte integer thresholds and enablement toggles
 pub struct DirectFastPathPolicyV1:
     small_closure_max_modules: i64
@@ -62,7 +67,7 @@ pub fn direct_fast_path_policy_from_env_v1() -> DirectFastPathPolicyV1:
     var pol = direct_fast_path_default_policy_v1()
     val max_raw = (env_get_nullable(DIRECT_FAST_PATH_MAX_MODULES_ENV_V1) ?? "").trim()
     if max_raw != "":
-        val parsed = max_raw.to_i64() ?? -1
+        val parsed = max_raw.to_int() ?? -1
         if parsed >= 0:
             pol.small_closure_max_modules = parsed
     pol
@@ -134,11 +139,58 @@ pub fn direct_fast_path_requested_threads_from_args_v1(args: [text]) -> i64:
     while i < args.len():
         val a = args[i]
         if a.starts_with("--threads="):
-            return a.substring(10).to_i64() ?? 0
+            return a.substring(10).to_int() ?? 0
         if a == "--threads" and i + 1 < args.len():
-            return args[i + 1].to_i64() ?? 0
+            return args[i + 1].to_int() ?? 0
         i = i + 1
     0
+
+# The argv --threads request is a ceiling, not a route. Once pool admission has
+# clamped the pool (memory headroom, scope size) the decision must see the
+# admitted count: a raw `--threads 2` over a one-worker pool forced a pool of
+# one worker beside the coordinator for a single dirty unit (three resident
+# compiler processes, OOM at the 6 GB cap). 0 means "no request" and stays 0;
+# an unknown admission (<= 0) keeps the request.
+@allow(primitive_api) # reason: thread counts are plain CLI/admission integers
+pub fn direct_fast_path_admitted_threads_v1(requested: i64, admitted_workers: i64) -> i64:
+    if requested <= 0 or admitted_workers <= 0: return requested
+    if admitted_workers < requested: admitted_workers else: requested
+
+# When admission leaves one worker the pool adds no parallelism, only a resident
+# worker process (plus its compile child) beside the coordinator. A small dirty
+# set then takes the small-closure in-process route instead.
+@allow(primitive_api) # reason: module counts and worker counts are plain admission integers
+pub fn direct_fast_path_window_max_v1(admitted_workers: i64, small_closure_max: i64) -> i64:
+    if admitted_workers == 1 and small_closure_max < DIRECT_FAST_PATH_SERIAL_MAX_MODULES_V1:
+        return DIRECT_FAST_PATH_SERIAL_MAX_MODULES_V1
+    small_closure_max
+
+# The bound the window, policy and inline predicate use. Only an ADMITTED
+# single worker (parallel == 1) with >= 2 dirty units takes the serial bound;
+# a 1-dirty build keeps the release bound even though the dirty cap makes its
+# effective worker count 1 (a warm 1-of-N rebuild must stay on the pool and
+# reuse its cached objects).
+@allow(primitive_api) # reason: module counts and worker counts are plain admission integers
+pub fn direct_fast_path_serial_bound_v1(admitted_parallel: i64, dirty_modules: i64, small_closure_max: i64) -> i64:
+    if admitted_parallel == 1 and dirty_modules > 1:
+        return direct_fast_path_window_max_v1(1, small_closure_max)
+    small_closure_max
+
+@allow(primitive_api) # reason: module counts and worker counts are plain admission integers
+pub fn direct_fast_path_serial_window_v1(dirty_modules: i64, admitted_workers: i64, small_closure_max: i64) -> bool:
+    dirty_modules <= 1 or (admitted_workers == 1 and dirty_modules <= small_closure_max)
+
+# Inside the serial window the unified policy (small_closure_max_modules = 1)
+# would still route a dirty set above the retained variant threshold to the
+# pool; widen it to the window so the small-closure in-process route applies.
+@allow(primitive_api) # reason: module counts and worker counts are plain admission integers
+pub fn direct_fast_path_serial_policy_v1(policy: DirectFastPathPolicyV1, dirty_modules: i64,
+        admitted_workers: i64, small_closure_max: i64) -> DirectFastPathPolicyV1:
+    var widened = policy
+    if dirty_modules > 1 and direct_fast_path_serial_window_v1(dirty_modules, admitted_workers, small_closure_max) and
+            widened.small_closure_max_modules < small_closure_max:
+        widened.small_closure_max_modules = small_closure_max
+    widened
 
 @allow(primitive_api) # reason: exact-cache-hit predicate returns boolean eligibility
 pub fn direct_fast_path_exact_hit_v1(req: DirectFastPathRequestV1) -> bool:
@@ -519,6 +571,8 @@ export NormalBuildSscPlanV1
 export direct_fast_path_default_policy_v1, direct_fast_path_policy_from_env_v1
 export direct_fast_path_policy_for_unified_pool_v1
 export direct_fast_path_canonical_flags_v1, direct_fast_path_requested_threads_from_args_v1
+export direct_fast_path_admitted_threads_v1, direct_fast_path_serial_window_v1, direct_fast_path_serial_policy_v1
+export direct_fast_path_window_max_v1, direct_fast_path_serial_bound_v1, DIRECT_FAST_PATH_SERIAL_MAX_MODULES_V1
 export direct_fast_path_exact_hit_v1, direct_fast_path_decide_v1
 export direct_fast_path_unified_decide_v1
 export direct_fast_path_from_prepare_v1, direct_fast_path_from_unit_prepare_v1

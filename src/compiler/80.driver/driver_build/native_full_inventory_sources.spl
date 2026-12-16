@@ -21,6 +21,12 @@ use compiler.driver.driver_build.native_entry_closure_receipt.{native_entry_clos
 
 val NATIVE_FULL_INVENTORY_MAX_SOURCES_V1: i64 = 20000
 
+# A trace worker needs the exact frozen case source and evidence providers.
+# Native full-index callers retain the OS source requirement.
+struct FrozenTraceEntryV1:
+    identity: text
+    digest: text
+
 struct NativeFullInventorySourcesV1:
     source_paths: [text]
     source_identities: [text]
@@ -137,7 +143,8 @@ fn native_full_inventory_select_v1(
     snapshot_inventory_digest: text,
     source_inventory_digest: text,
     scv_receipt_digest: text,
-    expected_spl_count: i64
+    expected_spl_count: i64,
+    trace_entry: FrozenTraceEntryV1? = None
 ) -> Result<NativeFullInventorySourcesV1, text>:
     if (snapshot_root == "" or
             expected_spl_count < 1 or
@@ -168,7 +175,16 @@ fn native_full_inventory_select_v1(
         index = index + 1
     if spl_count != expected_spl_count:
         return Err("full-inventory-source-count-mismatch")
-    if os_source_count == 0:
+    if val spec = trace_entry:
+        if not spec.identity.ends_with("_spec.spl") or not indexed.has(spec.identity):
+            return Err("trace-inventory-entry-absent")
+        if inventory.entries[indexed[spec.identity]].content_digest != spec.digest:
+            return Err("trace-inventory-entry-digest-mismatch")
+        for provider in ["src/lib/nogc_sync_mut/spec.spl", "src/lib/nogc_sync_mut/spec/trace_events.spl",
+                "src/lib/nogc_sync_mut/spec/evidence_path.spl"]:
+            if not indexed.has(provider):
+                return Err("trace-inventory-framework-absent:" + provider)
+    elif os_source_count == 0:
         return Err("full-inventory-os-source-absent")
     var selected: Dict<text, bool> = {}
     var selected_folded: Dict<text, bool> = {}
@@ -217,7 +233,9 @@ fn native_full_inventory_source_paths_v1(
     snapshot_inventory_digest: text,
     source_inventory_digest: text,
     scv_receipt_digest: text,
-    expected_spl_count: i64
+    expected_spl_count: i64,
+    expected_generation: text = "",
+    trace_entry: FrozenTraceEntryV1? = None
 ) -> Result<NativeFullInventorySourcesV1, text>:
     val root = compile_source_inventory_plain_checkout_v1(source_root)
     val frozen = compile_source_inventory_plain_checkout_v1(snapshot_root)
@@ -242,6 +260,10 @@ fn native_full_inventory_source_paths_v1(
     if not admitted.valid or admitted.inventory.is_none() or
             admitted.digest != source_inventory_digest:
         return Err("full-inventory-source-inventory-mismatch")
+    if expected_generation != "":
+        val generation = admitted.inventory!.generation
+        if expected_generation != "{generation}":
+            return Err("full-inventory-generation-mismatch")
     val rows = file_read_regular_no_follow_bounded(
         "{frozen}/SCV_COMPILE_INVENTORY", 256 * 1024 * 1024)
     if val Err(_) = rows:
@@ -249,10 +271,10 @@ fn native_full_inventory_source_paths_v1(
     native_full_inventory_select_v1(
         frozen, rows.unwrap(), admitted.inventory!,
         snapshot_inventory_digest, source_inventory_digest,
-        scv_receipt_digest, expected_spl_count)
+        scv_receipt_digest, expected_spl_count, trace_entry)
 
 export NATIVE_FULL_INVENTORY_MAX_SOURCES_V1
-export NativeFullInventorySourcesV1
+export NativeFullInventorySourcesV1, FrozenTraceEntryV1
 export native_full_inventory_select_v1, native_full_inventory_source_paths_v1
 export native_full_inventory_requires_cold_index_v1
 export native_cold_snapshot_identity_v1

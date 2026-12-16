@@ -1,0 +1,59 @@
+# Strict option probes must distinguish a JIT fallback from a real JIT result.
+use std.spec.{fail}
+use std.io_runtime.{env_get_or, file_read, file_write, file_delete, getpid, time_now_unix_micros}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use test.helpers.backend_mode_probe.{marked_backend_source, backend_probe_matches}
+use test.helpers.execution_intent_process_fixture.{strict_execution_fixture_v1}
+
+pub fn strict_probe_payload(out: text, err: text, rc: i64, mode: text) -> (text, i64):
+    if rc != 0: return (err + out, rc)
+    val normalized = out.replace("\r\n", "\n")
+    if not backend_probe_matches(normalized, mode):
+        return ("Expected one {mode} runtime marker: {err} {out}", 1)
+    (normalized.substring(("backend=" + mode + "\n").len()).trim(), 0)
+
+fn run_probe_child(binary: text, name: text, source: text, mode: text, call_root_case: text = "") -> (text, text, i64):
+    val dir = get_temp_dir().replace("\\", "/")
+    val path = "{dir}/simple-{name}-{mode}-{getpid()}-{time_now_unix_micros()}.spl"
+    if not file_write(path, source):
+        return ("", "Cannot write {path}", 1)
+    val strict = if mode == "jit": "1" else: "0"
+    val (out, err, rc) = strict_execution_fixture_v1(["run", "--mode=" + mode, path],
+        mode, "0", backend_strict: strict, executable_override: binary, call_root_case: call_root_case)
+    val _ = file_delete(path)
+    (out, err, rc)
+
+# Runtime-error probes also need the marker printed before the guest fails.
+pub fn run_marked_backend_child(binary: text, name: text, source: text, mode: text, call_root_case: text = "") -> (text, text, i64):
+    run_probe_child(binary, name, marked_backend_source(source, mode), mode, call_root_case)
+
+pub fn run_strict_backend_probe(binary: text, name: text, source: text, mode: text) -> (text, i64):
+    val (out, err, rc) = run_marked_backend_child(binary, name, source, mode)
+    strict_probe_payload(out, err, rc, mode)
+
+# File-based language specs can target a candidate binary through SIMPLE_BIN.
+pub fn checked_language_probe(path: text, mode: text) -> text:
+    val binary = env_get_or("SIMPLE_BIN", "bin/simple")
+    val (payload, rc) = run_strict_backend_probe(binary, "language", file_read(path), mode)
+    if rc != 0: fail("{path} {mode} probe failed ({rc}): {payload}")
+    return payload
+
+# Compile failures precede main. Require evidence from the rejecting CLI route.
+# An unconfirmed rejection must fail even a caller checking only rc != 0.
+pub fn diagnostic_probe_payload(out: text, err: text, rc: i64, mode: text) -> (text, i64):
+    if rc == 0: return ("", 0)
+    var confirmed = false
+    for line in err.replace("\r\n", "\n").split("\n"):
+        if line.starts_with("simple_execution_mode_v1 "):
+            if confirmed or mode != "interpreter" or line != "simple_execution_mode_v1 requested=interpreter actual=interpreter fallback=false":
+                return ("", 0)
+            confirmed = true
+        elif line.starts_with("E-EXECUTION-JIT-REQUIRED: "):
+            if confirmed or mode != "jit": return ("", 0)
+            confirmed = true
+    if not confirmed: return ("", 0)
+    (err + out, rc)
+
+pub fn run_backend_diagnostic_probe(binary: text, name: text, source: text, mode: text) -> (text, i64):
+    val (out, err, rc) = run_probe_child(binary, name, source, mode)
+    diagnostic_probe_payload(out, err, rc, mode)

@@ -295,3 +295,8 @@ Not attempted: leading hypothesis is in seed mangle.rs; acceptance needs a fresh
 
 - Source-verified all enum-helper resolver guards (`is_enum_helper_method` in `src/compiler_rust/compiler/src/pipeline/native_project/mangle.rs:821,984,1223,1507,1637` and `is_enum_helper_method_name` in `src/compiler_rust/compiler/src/codegen/instr/closures_structs.rs:1474,1611`) are present in-tree.
 - Status set to `wait-verify` (`waiting_verify`) pending LLVM Stage-2 self-host bootstrap `bl`-edge disassembly verification.
+
+## Verification
+
+Verification: `sh scripts/check/check-poll-unwrap-bl-edges.shs --bin <Stage 2/3 candidate binary>` (needs `llvm-objdump`, or `OBJDUMP=<path>`; or `--disasm <file>` for a saved disassembly).
+PASS = 0 call/bl edges to `Poll.unwrap` from outside its own frame (the record measured 208 before the fix; the tree has zero legitimate callers). Self-test: `sh scripts/check/check-poll-unwrap-bl-edges.shs --selftest`.

@@ -8,8 +8,9 @@
 use app.io.mod.{env_get, file_exists, dir_exists, dir_create_all,
     process_spawn_async_env, process_is_running, sleep_ms, cwd, host_arch}
 use std.nogc_async_mut.sosix.host_facade.{sosix_platform, sosix_host_os, sosix_which}
-use std.nogc_sync_mut.fs.host_path.{host_path_canonical, host_path_canonical_for, host_path_native_for}
+use std.nogc_sync_mut.fs.host_path.{host_path_canonical, host_path_canonical_for, host_path_native_for, host_path_is_absolute_for}
 use std.nogc_sync_mut.container_session.macos_seatbelt_session_v1.{macos_seatbelt_canonical_path_v1}
+use app.orchestrator.caret_session_codec_v1.{orchestrator_caret_int_v1}
 use app.orchestrator.caret_session_protocol_v1.{orchestrator_caret_server_info_load_v1,
     orchestrator_caret_client_call_v1, orchestrator_caret_parse_dict_v1,
     orchestrator_caret_bool_v1, orchestrator_caret_str_v1,
@@ -22,8 +23,16 @@ use app.llm_caret.workbench.remote_pane_control_v1.{CaretRemotePaneRouteV1, Care
     CaretRemotePaneTargetV1, caret_remote_pane_target_request_v1, caret_remote_pane_target_complete_v1, caret_remote_pane_from_attach_v1}
 use app.llm_caret.workbench.remote_pane_view_v1.{CaretRemotePaneViewV1, CaretRemotePanePhaseV1, CaretRemotePaneScopeV1,
     caret_remote_pane_begin_v1, caret_remote_pane_retry_v1, caret_remote_pane_complete_v1, caret_remote_pane_server_matches_v1}
+use app.llm_caret.workbench.remote_pane_writer_v1.{
+    CaretRemoteLinkStateV1, CaretRemoteClientSessionV1,
+    remote_client_session_new_v1, remote_client_on_link_loss_v1,
+    remote_client_on_disconnect_v1, remote_client_on_restart_generation_v1,
+    remote_client_age_label_v1, remote_client_apply_snapshot_v1,
+    remote_client_grant_writer_v1, remote_client_can_write_v1,
+    remote_client_prepare_input_v1}
 use std.common.config_core.server_context_types_v1.ResolvedServerV1
 use std.nogc_sync_mut.sosix.host.file_read_regular_no_follow_bounded
+use std.nogc_sync_mut.sosix.time.sosix_time_now_unix_micros
 
 enum CsOrchestratorRemotePurposeV1:
     Standard
@@ -55,6 +64,7 @@ var _cs_orch_remote_exchange_v1: Option<CsOrchestratorRemoteV1> = None
 var _cs_orch_remote_cleanup_v1: Option<CsOrchestratorRemoteCleanupV1> = None
 var _cs_orch_pane_target_v1: Option<CsOrchestratorPaneTargetV1> = None
 var _cs_orch_pane_view_v1: Option<CsOrchestratorPaneViewV1> = None
+var _cs_orch_remote_writer_sessions_v1: Dict<text, CaretRemoteClientSessionV1> = {}
 var _cs_orch_runtime_dirs: Dict<text, text> = {}
 var _cs_orch_config_args: Dict<text, text> = {}
 
@@ -256,7 +266,7 @@ fn _cs_orch_resolve_spawn_impl_v1(host_os: text, orch_bin: text, simple_bin: tex
             if orch_main != "":
                 return Ok((candidate, [orch_main, "caret-serve"] + extra_args))
             return Ok((candidate, ["orchestrator", "caret-serve"] + extra_args))
-    Err("no Simple or Orchestrator binary found (set SIMPLE_BINARY or SIMPLE_ORCHESTRATOR_BINARY)")
+    Err("no Simple or Orchestrator binary found (checked standalone='" + orch_bin + "', simple='" + simple_bin + "', candidates=" + standalone_candidates.len().to_text() + "+" + simple_candidates.len().to_text() + "; set SIMPLE_ORCHESTRATOR_BINARY or SIMPLE_BINARY)")
 
 pub fn cs_orchestrator_resolve_spawn_for_v1(host_os: text, orch_bin: text, simple_bin: text,
         orch_main: text, candidates: [text], extra_args: [text],
@@ -284,6 +294,46 @@ fn _cs_orch_resolve_spawn_v1(extra_args: [text]) -> Result<(text, [text]), text>
     _cs_orch_resolve_spawn_impl_v1(host_os_name, env_get("SIMPLE_ORCHESTRATOR_BINARY") ?? "",
         env_get("SIMPLE_BINARY") ?? "", orch_main, standalone_cands, simple_cands,
         extra_args, file_exists, sosix_which)
+
+pub enum CsOrchLaunchModeV1:
+    NativeBinary
+    SourceEntry
+
+pub fn cs_orchestrator_child_env_for_v1(repo_root_fallback: text, platform: text,
+        mode: CsOrchLaunchModeV1, env_fn: fn(text) -> text) -> Result<Dict<text, text>, text>:
+    val repo_root_env = env_fn("SIMPLE_CS_REPO_ROOT")
+    val host_server_override = env_fn("SIMPLE_HOST_SERVER_CONFIG")
+    if host_server_override != "":
+        if (host_server_override.trim() != host_server_override or
+                host_server_override.contains("\0") or
+                host_server_override.contains("\n") or
+                host_server_override.contains("\r") or
+                not host_path_is_absolute_for(host_server_override, platform)):
+            return Err("server-host-override-path-invalid")
+    var child_env: Dict<text, text> = {
+        "SIMPLE_RUST_SEED_WARNING": "0",
+        "SIMPLE_LOG": "error",
+        "RUST_LOG": "error",
+        "SIMPLE_CS_REPO_ROOT": (if repo_root_env != "": repo_root_env else: repo_root_fallback)
+    }
+    for key in ["PATH", "HOME", "TMPDIR", "TEMP", "TMP", "LOCALAPPDATA", "APPDATA",
+            "USERPROFILE", "SYSTEMROOT", "COMSPEC", "PATHEXT",
+            "USER", "TERM", "SIMPLE_LIB", "SIMPLE_BINARY",
+            "SIMPLE_ORCHESTRATOR_BINARY", "SIMPLE_ORCHESTRATOR_MAIN",
+            "SIMPLE_ORCHESTRATOR_RUNTIME_DIR",
+            "SIMPLE_EXECUTION_MODE",
+            "SIMPLE_HOST_CONFIG", "SIMPLE_HOST_SERVER_CONFIG",
+            "SIMPLE_SERVERS_CONFIG", "SIMPLE_SERVERS_SDN",
+            "SIMPLE_CONTAINER_SESSION_ROOT", "CS_PANE_BACKEND"]:
+        val v = env_fn(key)
+        if v != "":
+            child_env[key] = v
+    match mode:
+        case CsOrchLaunchModeV1.SourceEntry:
+            if not child_env.contains_key("SIMPLE_EXECUTION_MODE"):
+                child_env["SIMPLE_EXECUTION_MODE"] = "interpreter"
+        case CsOrchLaunchModeV1.NativeBinary: ()
+    Ok(child_env)
 
 pub fn cs_orchestrator_start_v1(session: text, words: [text]) -> text:
     var runtime_dir = cs_orchestrator_runtime_dir_v1(session)
@@ -322,26 +372,16 @@ pub fn cs_orchestrator_start_v1(session: text, words: [text]) -> text:
     val resolved = match _cs_orch_resolve_spawn_v1(serve_args):
         case Ok(pair): pair
         case Err(reason): return "orchestrator start failed: " + reason
-    val use_source_entry = resolved.1.len() > 0 and resolved.1[0].ends_with(".spl")
-    val repo_root_env = env_get("SIMPLE_CS_REPO_ROOT") ?? ""
-    var child_env: {text: text} = {
-        "SIMPLE_RUST_SEED_WARNING": "0",
-        "SIMPLE_LOG": "error",
-        "RUST_LOG": "error",
-        "SIMPLE_CS_REPO_ROOT": (if repo_root_env != "": repo_root_env else: cwd())
-    }
-    for key in ["PATH", "HOME", "TMPDIR", "TEMP", "TMP", "LOCALAPPDATA", "APPDATA",
-            "USERPROFILE", "SYSTEMROOT", "COMSPEC", "PATHEXT",
-            "USER", "TERM", "SIMPLE_LIB", "SIMPLE_BINARY",
-            "SIMPLE_ORCHESTRATOR_BINARY", "SIMPLE_ORCHESTRATOR_MAIN",
-            "SIMPLE_EXECUTION_MODE",
-            "SIMPLE_HOST_CONFIG", "SIMPLE_SERVERS_CONFIG", "SIMPLE_SERVERS_SDN",
-            "SIMPLE_CONTAINER_SESSION_ROOT", "CS_PANE_BACKEND"]:
-        val v = env_get(key) ?? ""
-        if v != "":
-            child_env[key] = v
-    if use_source_entry and not child_env.contains_key("SIMPLE_EXECUTION_MODE"):
-        child_env["SIMPLE_EXECUTION_MODE"] = "interpreter"
+    val launch_mode = if resolved.1.len() > 0 and resolved.1[0].ends_with(".spl"):
+        CsOrchLaunchModeV1.SourceEntry
+    else:
+        CsOrchLaunchModeV1.NativeBinary
+    val child_env_res = cs_orchestrator_child_env_for_v1(
+        cwd(), sosix_platform(), launch_mode, \k: env_get(k) ?? ""
+    )
+    val child_env = match child_env_res:
+        case Ok(env_map): env_map
+        case Err(reason): return "orchestrator start failed: " + reason
     val spawn_cmd = cs_orchestrator_spawn_command_for_v1(sosix_platform(), resolved.0, resolved.1)
     val pid = process_spawn_async_env(spawn_cmd.0, spawn_cmd.1, child_env)
     if pid <= 0:
@@ -560,13 +600,89 @@ fn cs_orchestrator_pane_command_v1(session: text, action: text, args: [text]) ->
         return cs_orchestrator_pane_send_v1(session, active.route, selected.unwrap(), pending.unwrap())
     "open a remote pane view in this session first"
 
+fn _cs_orch_now_ms_v1() -> i64:
+    val t = sosix_time_now_unix_micros() / 1000
+    if t > 0: t else: 1
+
+# reason: write-authority predicate read directly by cs_main's focus and input branches
+@allow(primitive_api)
+pub fn cs_orchestrator_pane_can_write_v1(session: text) -> bool:
+    if not _cs_orch_remote_writer_sessions_v1.contains_key(session):
+        return false
+    remote_client_can_write_v1(_cs_orch_remote_writer_sessions_v1[session])
+
+pub fn cs_orchestrator_on_link_loss_v1(session: text, reason: text):
+    if _cs_orch_remote_writer_sessions_v1.contains_key(session):
+        val cur = _cs_orch_remote_writer_sessions_v1[session]
+        _cs_orch_remote_writer_sessions_v1[session] = remote_client_on_link_loss_v1(cur, _cs_orch_now_ms_v1(), reason)
+
+pub fn cs_orchestrator_send_remote_input_v1(session: text, payload: text) -> Result<text, text>:
+    if not _cs_orch_remote_writer_sessions_v1.contains_key(session):
+        return Err("remote-pane-not-attached")
+    val cur = _cs_orch_remote_writer_sessions_v1[session]
+    val prep = remote_client_prepare_input_v1(cur)
+    if prep.is_err():
+        return Err(prep.unwrap_err())
+    val (next_c, input_seq) = prep.unwrap()
+    _cs_orch_remote_writer_sessions_v1[session] = next_c
+    val runtime_dir = cs_orchestrator_runtime_dir_v1(session)
+    val config_arg = _cs_orch_config_v1(session)
+    val call_res = orchestrator_caret_client_call_v1(runtime_dir, config_arg, "pane-input", next_c.session_id,
+        [next_c.generation.to_text(), next_c.client_id, next_c.lease_id, next_c.epoch.to_text(), input_seq.to_text(), payload])
+    match call_res:
+        case Err(reason):
+            _cs_orch_remote_writer_sessions_v1[session] = remote_client_on_link_loss_v1(next_c, _cs_orch_now_ms_v1(), reason)
+            Err(reason)
+        case Ok(reply):
+            match orchestrator_caret_parse_dict_v1(reply):
+                case Ok(d):
+                    if orchestrator_caret_bool_v1(d, "ok"):
+                        Ok(reply.trim())
+                    else:
+                        val code = orchestrator_caret_str_v1(d, "code")
+                        _cs_orch_remote_writer_sessions_v1[session] = remote_client_on_link_loss_v1(next_c, _cs_orch_now_ms_v1(), code)
+                        Err(code)
+                case Err(e):
+                    _cs_orch_remote_writer_sessions_v1[session] = remote_client_on_link_loss_v1(next_c, _cs_orch_now_ms_v1(), e)
+                    Err(e)
+
+# reason: PTY cols/rows are plain integer dimensions forwarded from cs_main's resize branch
+@allow(primitive_api)
+pub fn cs_orchestrator_resize_remote_v1(session: text, cols: i64, rows: i64) -> Result<text, text>:
+    if not cs_orchestrator_pane_can_write_v1(session):
+        return Err("remote-client-read-only")
+    val cur = _cs_orch_remote_writer_sessions_v1[session]
+    val runtime_dir = cs_orchestrator_runtime_dir_v1(session)
+    val config_arg = _cs_orch_config_v1(session)
+    match orchestrator_caret_client_call_v1(runtime_dir, config_arg, "pane-resize", cur.session_id,
+            [cur.generation.to_text(), cur.client_id, cur.lease_id, cur.epoch.to_text(), cols.to_text(), rows.to_text()]):
+        case Err(reason):
+            _cs_orch_remote_writer_sessions_v1[session] = remote_client_on_link_loss_v1(cur, _cs_orch_now_ms_v1(), reason)
+            Err(reason)
+        case Ok(reply):
+            match orchestrator_caret_parse_dict_v1(reply):
+                case Ok(d):
+                    if orchestrator_caret_bool_v1(d, "ok"): Ok(reply.trim())
+                    else: Err(orchestrator_caret_str_v1(d, "code"))
+                case Err(e): Err(e)
+
 # reason: visibility predicate read directly by cs_main's focus and redraw branches
 @allow(primitive_api)
 pub fn cs_orchestrator_pane_visible_v1(session: text) -> bool:
+    if _cs_orch_remote_writer_sessions_v1.contains_key(session): return true
     if val active = _cs_orch_pane_view_v1: return active.session == session and active.visible
     false
 
 pub fn cs_orchestrator_pane_surface_v1(session: text) -> Option<[text]>:
+    if _cs_orch_remote_writer_sessions_v1.contains_key(session):
+        val rc = _cs_orch_remote_writer_sessions_v1[session]
+        val status_tag = remote_client_age_label_v1(rc, _cs_orch_now_ms_v1())
+        val heading = "REMOTE PANE [" + status_tag + "] " + rc.worker_id + "/" + rc.session_id
+        if rc.last_frame == "":
+            return Some([heading, rc.degraded_reason])
+        val rlines = rc.last_frame.split("\n")
+        val rstart = if rlines.len() > 200: rlines.len() - 200 else: 0
+        return Some([heading] + rlines.slice(rstart, rlines.len()))
     if val active = _cs_orch_pane_view_v1:
         if active.session != session or not active.visible: return None
         val view = active.view
@@ -597,7 +713,12 @@ fn cs_orchestrator_remote_control_v1(session: text, action: text, args: [text]) 
 pub fn cs_orchestrator_dispatch_v1(session: text, sub_words: [text]) -> text:
     if sub_words.len() == 0 or sub_words[0] == "help":
         return ("/orchestrator start [--runtime-dir <dir>] [--config <file|->]\n" +
-            "/orchestrator status | crashed | stop\n" +
+            "/orchestrator status | hosts | probe-self | probe-host <worker> | crashed | stop\n" +
+            "/orchestrator register-worker <id> <addr> <token> [os] [arch] | drain-worker <id> | revoke-worker <id>\n" +
+            "/orchestrator launch-plan <plan.sdn> | inspect-uid <uid>\n" +
+            "/orchestrator attach <sid> <worker> <pane> <gen> <user> <client> [cols] [rows]\n" +
+            "/orchestrator take-control <sid> <gen> <user> <client> <lease> [ttl_ms] [force] | release-control [sid] | detach [sid]\n" +
+            "/orchestrator pane-output [sid] [client] | pane-input <text...> | pane-resize <cols> <rows>\n" +
             "/orchestrator remote <config|-> <context|-> <server|-> <profile> <request.sdn>\n" +
             "/orchestrator remote-progress | remote-cancel\n" +
             "/orchestrator pane-target <config|-> <context|-> <server|-> <profile> <request.sdn>\n" +
@@ -622,8 +743,128 @@ pub fn cs_orchestrator_dispatch_v1(session: text, sub_words: [text]) -> text:
         return cs_orchestrator_pane_command_v1(session, sub, tail)
     val runtime_dir = cs_orchestrator_runtime_dir_v1(session)
     val config_arg = _cs_orch_config_v1(session)
-    val action = if sub == "stop": "shutdown" else: sub
-    if not ["status", "launch", "inspect", "send", "crashed", "relaunch", "close", "cleanup", "cleanup-old", "shutdown"].contains(action):
+    if sub == "pane-input":
+        if tail.len() == 0:
+            return "usage: /orchestrator pane-input <text...>"
+        return match cs_orchestrator_send_remote_input_v1(session, tail.join(" ")):
+            case Ok(rep): rep
+            case Err(e): "orchestrator pane-input error: " + e
+    if sub == "pane-resize":
+        if tail.len() != 2:
+            return "usage: /orchestrator pane-resize <cols> <rows>"
+        val cols = tail[0].to_int() ?? 0
+        val rows = tail[1].to_int() ?? 0
+        return match cs_orchestrator_resize_remote_v1(session, cols, rows):
+            case Ok(rep): rep
+            case Err(e): "orchestrator pane-resize error: " + e
+    if sub == "attach":
+        if tail.len() < 6:
+            return "usage: /orchestrator attach <sid> <worker> <pane> <gen> <user> <client> [cols] [rows]"
+        val cols_s = if tail.len() >= 7: tail[6] else: "80"
+        val rows_s = if tail.len() >= 8: tail[7] else: "24"
+        return match orchestrator_caret_client_call_v1(runtime_dir, config_arg, "pane-attach", tail[0],
+                [tail[1], tail[2], tail[3], tail[4], tail[5], cols_s, rows_s]):
+            case Err(reason): "orchestrator client error: " + reason
+            case Ok(reply):
+                match orchestrator_caret_parse_dict_v1(reply):
+                    case Ok(d):
+                        if orchestrator_caret_bool_v1(d, "ok"):
+                            val gen = tail[3].to_int() ?? 1
+                            var rc = remote_client_session_new_v1(tail[0], tail[1], tail[5], gen, _cs_orch_now_ms_v1())
+                            match orchestrator_caret_client_call_v1(runtime_dir, config_arg, "pane-output", tail[0], [tail[5]]):
+                                case Ok(out_rep):
+                                    match orchestrator_caret_parse_dict_v1(out_rep):
+                                        case Ok(od):
+                                            val snap = orchestrator_caret_str_v1(od, "snapshot")
+                                            val sseq = orchestrator_caret_int_v1(od, "snapshotSeq", 0)
+                                            if orchestrator_caret_bool_v1(od, "hasSnapshot") or snap != "":
+                                                rc = remote_client_apply_snapshot_v1(rc, sseq, snap, _cs_orch_now_ms_v1())
+                                        case Err(_): pass
+                                case Err(_): pass
+                            _cs_orch_remote_writer_sessions_v1[session] = rc
+                    case Err(_): pass
+                reply.trim()
+    if sub == "take-control":
+        if tail.len() < 5:
+            return "usage: /orchestrator take-control <sid> <gen> <user> <client> <lease> [ttl_ms] [force]"
+        val ttl_s = if tail.len() >= 6: tail[5] else: "30000"
+        val force_s = if tail.len() >= 7: tail[6] else: "false"
+        return match orchestrator_caret_client_call_v1(runtime_dir, config_arg, "pane-take-control", tail[0],
+                [tail[1], tail[2], tail[3], tail[4], ttl_s, force_s]):
+            case Err(reason):
+                cs_orchestrator_on_link_loss_v1(session, reason)
+                "orchestrator client error: " + reason
+            case Ok(reply):
+                match orchestrator_caret_parse_dict_v1(reply):
+                    case Ok(d):
+                        if orchestrator_caret_bool_v1(d, "ok") and _cs_orch_remote_writer_sessions_v1.contains_key(session):
+                            val rc = _cs_orch_remote_writer_sessions_v1[session]
+                            val lid = orchestrator_caret_str_v1(d, "leaseId")
+                            val ep = orchestrator_caret_int_v1(d, "epoch", 1)
+                            val synced = remote_client_apply_snapshot_v1(rc, rc.last_seq, rc.last_frame, _cs_orch_now_ms_v1())
+                            match remote_client_grant_writer_v1(synced, lid, ep):
+                                case Ok(granted): _cs_orch_remote_writer_sessions_v1[session] = granted
+                                case Err(_): pass
+                    case Err(_): pass
+                reply.trim()
+    if sub == "release-control":
+        var sid = if tail.len() >= 1: tail[0] else: ""
+        var cid = if tail.len() >= 2: tail[1] else: ""
+        var ep_s = if tail.len() >= 3: tail[2] else: "0"
+        if _cs_orch_remote_writer_sessions_v1.contains_key(session):
+            val cur = _cs_orch_remote_writer_sessions_v1[session]
+            if sid == "": sid = cur.session_id
+            if cid == "": cid = cur.client_id
+            if ep_s == "0": ep_s = cur.epoch.to_text()
+            _cs_orch_remote_writer_sessions_v1[session] = remote_client_on_link_loss_v1(cur, _cs_orch_now_ms_v1(), "released")
+        return match orchestrator_caret_client_call_v1(runtime_dir, config_arg, "pane-release", sid, [cid, ep_s]):
+            case Err(reason): "orchestrator client error: " + reason
+            case Ok(reply): reply.trim()
+    if sub == "pane-output":
+        var sid = if tail.len() >= 1: tail[0] else: ""
+        var cid = if tail.len() >= 2: tail[1] else: ""
+        if _cs_orch_remote_writer_sessions_v1.contains_key(session):
+            val cur = _cs_orch_remote_writer_sessions_v1[session]
+            if sid == "": sid = cur.session_id
+            if cid == "": cid = cur.client_id
+        return match orchestrator_caret_client_call_v1(runtime_dir, config_arg, "pane-output", sid, [cid]):
+            case Err(reason):
+                cs_orchestrator_on_link_loss_v1(session, reason)
+                "orchestrator client error: " + reason
+            case Ok(reply):
+                if _cs_orch_remote_writer_sessions_v1.contains_key(session):
+                    match orchestrator_caret_parse_dict_v1(reply):
+                        case Ok(d):
+                            if orchestrator_caret_bool_v1(d, "ok"):
+                                val cur = _cs_orch_remote_writer_sessions_v1[session]
+                                val snap = orchestrator_caret_str_v1(d, "snapshot")
+                                val sseq = orchestrator_caret_int_v1(d, "snapshotSeq", cur.last_seq)
+                                if orchestrator_caret_bool_v1(d, "hasSnapshot"):
+                                    _cs_orch_remote_writer_sessions_v1[session] = remote_client_apply_snapshot_v1(cur, sseq, snap, _cs_orch_now_ms_v1())
+                        case Err(_): pass
+                reply.trim()
+    if sub == "detach":
+        var sid = if tail.len() >= 1: tail[0] else: ""
+        var cid = if tail.len() >= 2: tail[1] else: ""
+        if _cs_orch_remote_writer_sessions_v1.contains_key(session):
+            val cur = _cs_orch_remote_writer_sessions_v1[session]
+            if sid == "": sid = cur.session_id
+            if cid == "": cid = cur.client_id
+            var next_map: Dict<text, CaretRemoteClientSessionV1> = {}
+            for k in _cs_orch_remote_writer_sessions_v1.keys():
+                if k != session:
+                    next_map[k] = _cs_orch_remote_writer_sessions_v1[k]
+            _cs_orch_remote_writer_sessions_v1 = next_map
+        return match orchestrator_caret_client_call_v1(runtime_dir, config_arg, "pane-detach", sid, [cid]):
+            case Err(reason): "orchestrator client error: " + reason
+            case Ok(reply): reply.trim()
+    val action = if sub == "stop": "shutdown"
+        elif sub == "hosts": "list-hosts"
+        else: sub
+    if not ["status", "probe-self", "list-hosts", "probe-host", "register-worker",
+            "drain-worker", "revoke-worker", "launch-plan", "inspect-uid",
+            "launch", "inspect", "send", "crashed", "relaunch", "close",
+            "cleanup", "cleanup-old", "shutdown"].contains(action):
         return "unknown /orchestrator subcommand '" + sub + "': try /orchestrator help"
     if action == "cleanup" and tail.len() != 1:
         return "usage: /orchestrator cleanup <id>"
@@ -631,17 +872,29 @@ pub fn cs_orchestrator_dispatch_v1(session: text, sub_words: [text]) -> text:
         return "usage: /orchestrator cleanup-old [--apply]"
     var target = ""
     var args: [text] = []
-    if ["inspect", "close", "cleanup", "relaunch", "send"].contains(action):
+    if ["inspect", "close", "cleanup", "relaunch", "send",
+            "probe-host", "drain-worker", "revoke-worker", "inspect-uid"].contains(action):
         if tail.len() > 0:
             target = tail[0]
             var j = 1
             while j < tail.len():
                 args.push(tail[j])
                 j = j + 1
+    elif action == "register-worker":
+        if tail.len() == 1 and tail[0].contains("caret-worker-inventory-v1"):
+            args = [tail[0]]
+        elif tail.len() >= 3:
+            target = tail[0]
+            var j = 1
+            while j < tail.len():
+                args.push(tail[j])
+                j = j + 1
+        else:
+            return "usage: /orchestrator register-worker <id> <listen_addr> <token> [os] [arch]"
     else:
         args = tail
-    if ["close", "cleanup", "relaunch", "send"].contains(action) and target == "":
-        return "/orchestrator " + sub + " needs an agent or container id"
+    if ["close", "cleanup", "relaunch", "send", "probe-host", "drain-worker", "revoke-worker", "inspect-uid"].contains(action) and target == "":
+        return "/orchestrator " + sub + " needs an agent, host, or request id"
     if action == "launch" and args.len() == 0:
         return "/orchestrator launch needs a harness spec (e.g. agy --container macos-seatbelt --worktree)"
     match orchestrator_caret_client_call_v1(runtime_dir, config_arg, action, target, args):
@@ -671,5 +924,8 @@ export cs_orchestrator_resolve_spawn_for_v1, cs_orchestrator_resolve_spawn_with_
 export cs_orchestrator_match_file_for_v1, cs_orchestrator_spawn_command_for_v1
 export cs_orchestrator_default_runtime_dir_v1, cs_orchestrator_runtime_dir_v1
 export cs_orchestrator_start_v1, cs_orchestrator_dispatch_v1
+export CsOrchLaunchModeV1, cs_orchestrator_child_env_for_v1
 export cs_orchestrator_remote_poll_v1, cs_orchestrator_remote_close_v1
 export cs_orchestrator_pane_visible_v1, cs_orchestrator_pane_surface_v1
+export cs_orchestrator_pane_can_write_v1, cs_orchestrator_on_link_loss_v1
+export cs_orchestrator_send_remote_input_v1, cs_orchestrator_resize_remote_v1

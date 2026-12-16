@@ -1,6 +1,6 @@
 # Office native host: rendering the Sheets app exits 139 (2026-12-03)
 
-**Status:** OPEN (P2) — crash. Found while writing
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-ide/blob/7ab316953e986d56363dc18483d60cac5454a3e9/doc/08_tracking/bug/db/office_native_sheets_render_segv_2026-12-03.sdn)
 `test/05_perf/memory/native_host_frame_replace_memory_spec.spl` (R5 of the GPU
 offload replan). Not investigated.
 

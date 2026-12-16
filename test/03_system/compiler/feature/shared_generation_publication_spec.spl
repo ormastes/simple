@@ -2,6 +2,7 @@
 use std.spec.*
 use std.common.crypto.sha256.{sha256_text}
 use std.io_runtime.{env_get}
+use std.nogc_sync_mut.io.file_ops.{file_write}
 use compiler.driver.cache.shared_generation_store.{
     shared_generation_publish_v1, shared_generation_publish_fault_v1,
     shared_generation_pin_current_v1, shared_generation_pin_current_owned_v1,
@@ -12,7 +13,6 @@ use compiler.driver.cache.shared_generation_store.{
 }
 
 extern fn rt_dir_create_all(path: text) -> bool
-extern fn rt_file_write(path: text, content: text) -> bool
 extern fn rt_file_exists(path: text) -> bool
 extern fn rt_file_delete(path: text) -> bool
 extern fn rt_dir_remove_all(path: text) -> bool
@@ -56,8 +56,8 @@ describe "MBH-NFR-006 shared publication lifecycle":
         val root = shared_generation_test_root("crash")
         val _removed = rt_dir_remove_all(root)
         expect(rt_dir_create_all("{root}/generations")).to_equal(true)
-        expect(rt_file_write("{root}/generations/orphan.tmp.77", "partial")).to_equal(true)
-        expect(rt_file_write("{root}/CURRENT.tmp.77", "partial")).to_equal(true)
+        expect(file_write("{root}/generations/orphan.tmp.77", "partial")).to_equal(true)
+        expect(file_write("{root}/CURRENT.tmp.77", "partial")).to_equal(true)
         val winner = shared_generation_publish_v1(root, "", 1, "winner")
         expect(winner.len()).to_equal(64)
         expect(shared_generation_publish_v1(root, "", 1, "loser")).to_equal(
@@ -111,11 +111,11 @@ describe "MBH-NFR-006 shared publication lifecycle":
         val generation = shared_generation_publish_v1(root, "", 1, "stable")
         expect(generation.len()).to_equal(64)
         expect(shared_generation_pin_current_owned_v1(
-            root, "dead", "pid:99999991:boot-a", 100).valid).to_equal(true)
+            root, "dead", "pid:99999991:1", 100).valid).to_equal(true)
         expect(shared_generation_pin_current_owned_v1(
-            root, "live", "pid:99999992:boot-a", 100).valid).to_equal(true)
+            root, "live", "pid:99999992:1", 100).valid).to_equal(true)
         val reclaimed = shared_generation_reclaim_dead_leases_v1(
-            root, 101, ["pid:99999992:boot-a"])
+            root, 101, ["pid:99999992:1"])
         expect(reclaimed.unwrap()).to_equal(1)
         expect(rt_file_exists("{root}/leases/dead.lease")).to_equal(false)
         expect(rt_file_exists("{root}/leases/live.lease")).to_equal(true)
@@ -150,7 +150,7 @@ describe "MBH-NFR-006 shared publication lifecycle":
         expect(generation.len()).to_equal(64)
         var index = 0
         while index < 4097:
-            expect(rt_file_write("{root}/leases/overflow-{index}.lease",
+            expect(file_write("{root}/leases/overflow-{index}.lease",
                 "simple-shared-generation-lease-v1\ngeneration={generation}\nowner=owner-{index}\nexpires-ns=999999")).to_equal(true)
             index = index + 1
         val overflow = shared_generation_gc_v1(root, 1000000, 1)
@@ -192,7 +192,7 @@ describe "MBH-NFR-006 shared publication lifecycle":
         val _removed = rt_dir_remove_all(root)
         expect(rt_dir_create_all("{root}/generations")).to_equal(true)
         expect(rt_dir_create_all("{root}/leases")).to_equal(true)
-        expect(rt_file_write(
+        expect(file_write(
             "{root}/generations/old.generation.tmp.crashed",
             "crash-orphan-that-must-not-charge-the-next-publication")).to_equal(true)
         val generation = shared_generation_publish_bounded_v1(
@@ -200,7 +200,7 @@ describe "MBH-NFR-006 shared publication lifecycle":
         expect(generation.len()).to_equal(64)
         expect(rt_file_exists(
             "{root}/generations/old.generation.tmp.crashed")).to_equal(false)
-        expect(rt_file_write("{root}/unclassified-store-bytes",
+        expect(file_write("{root}/unclassified-store-bytes",
             "this-file-must-count-against-the-host-wide-bound")).to_equal(true)
         expect(shared_generation_publish_bounded_v1(
             root, generation, 2, "next", 64)).to_equal(
@@ -226,7 +226,7 @@ describe "Directory store lease preservation and corruption quarantine":
         val generation = shared_generation_publish_v1(root, "", 1, "complete")
         val reader = shared_generation_pin_current_v1(root, "held")
         expect(reader.valid).to_equal(true)
-        expect(rt_file_write("{root}/generations/{generation}.generation", "corrupt")).to_equal(true)
+        expect(file_write("{root}/generations/{generation}.generation", "corrupt")).to_equal(true)
         expect(shared_generation_quarantine_v2(root, generation).is_err()).to_equal(true)
         expect(rt_file_exists("{root}/generations/{generation}.generation")).to_equal(true)
         expect(shared_generation_release_v1(root, "held")).to_equal(true)
@@ -244,7 +244,7 @@ describe "Directory store lease preservation and corruption quarantine":
         expect(rt_file_exists("{root}/CURRENT")).to_equal(true)
         expect(rt_dir_create_all("{root}/leases")).to_equal(true)
         expect(rt_dir_create_all("{root}/quarantine")).to_equal(true)
-        expect(rt_file_write("{root}/quarantine/{generation}.generation", "earlier-evidence")).to_equal(true)
+        expect(file_write("{root}/quarantine/{generation}.generation", "earlier-evidence")).to_equal(true)
         expect(shared_generation_quarantine_v2(root, generation).is_err()).to_equal(true)
         expect(rt_file_exists("{root}/generations/{generation}.generation")).to_equal(true)
 
@@ -260,15 +260,15 @@ describe "Directory store lease preservation and corruption quarantine":
         expect(shared_generation_release_v1(root, "newlines")).to_equal(true)
         val bad_header = "not-a-schema\n".repeat(4096)
         val bad_digest = sha256_text(bad_header)
-        expect(rt_file_write("{root}/generations/{bad_digest}.generation", bad_header)).to_equal(true)
-        expect(rt_file_write("{root}/CURRENT", bad_digest)).to_equal(true)
+        expect(file_write("{root}/generations/{bad_digest}.generation", bad_header)).to_equal(true)
+        expect(file_write("{root}/CURRENT", bad_digest)).to_equal(true)
         expect(shared_generation_pin_current_v1(root, "bad-header").valid).to_equal(false)
 
     it "charges retained quarantine evidence to the publication budget":
         val root = shared_generation_test_root("quarantine-budget-v2")
         val _ = rt_dir_remove_all(root)
         val generation = shared_generation_publish_v1(root, "", 1, "before")
-        expect(rt_file_write("{root}/generations/{generation}.generation", "corrupt".repeat(512))).to_equal(true)
+        expect(file_write("{root}/generations/{generation}.generation", "corrupt".repeat(512))).to_equal(true)
         expect(shared_generation_quarantine_v2(root, generation).is_ok()).to_equal(true)
         expect(shared_generation_publish_bounded_v1(root, "", 1, "small", 512)).to_equal("publication-exceeds-bound")
         expect(rt_file_exists("{root}/quarantine/{generation}.generation")).to_equal(true)

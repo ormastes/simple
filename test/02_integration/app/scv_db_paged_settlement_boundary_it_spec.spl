@@ -22,6 +22,7 @@ use std.common.base_encoding.utilities.{base_encoding_text_to_bytes}
 use compiler.driver.scv.db_snapshot.{db_snapshot_unhex}
 use test.fixtures.scv.db_paged_settlement_fixture.*
 use test.fixtures.scv.db_paged_fixture.*
+use test.fixtures.scv.db_paged_conflict_fixture.{setup_item2_conflict_review}
 use test.fixtures.scv.db_settlement_queue_fixture.{setup_item2_queue_sign, check_item2_queue_git}
 
 fn setup_item2_paged_corrupt_blob(fixture: Item2PagedSettlementFixture, previous: DbSettlementReceipt, path: text, content: text) -> DbSettlementReceipt:
@@ -45,7 +46,10 @@ fn setup_item2_paged_corrupt_blob(fixture: Item2PagedSettlementFixture, previous
 
 fn setup_item2_paged_settlement_checkpoint(fixture: Item2PagedSettlementFixture) -> (DbDatabaseCheckpoint, DbCheckpointAuthority, DbCheckpointPageSource):
     val policy = fixture.config.policy
-    val manifest = db_paged_genesis(policy).unwrap()
+    # The source repository committed its genesis manifest under the policy as it
+    # stood before the fixture re-pinned it for the reviewed patches, so that
+    # manifest, not one derived from the re-pinned policy, is the current revision.
+    val manifest = db_paged_genesis(setup_item2_paged_policy()).unwrap()
     val history = db_checkpoint_metadata_encode(DbCheckpointMetadata.History(manifest.revision, 1u64, [], [], manifest.revision)).unwrap()
     val build = db_pages_build([history], policy.quota).unwrap()
     val external = fixture.root + "/checkpoint-source"
@@ -158,12 +162,16 @@ describe "paged settlement checkpoint and authority boundaries":
         dependent = db_patch_seal(dependent).unwrap()
         val (seed, key) = pure_ed25519_keypair_from_seed([46u8;32])
         dependent.signature = pure_ed25519_sign(seed, key, db_patch_signing_bytes(dependent).unwrap())
-        val child = db_settlement_enqueue(fixture.source, "", dependent, fixture.config.policy.config.admission).unwrap()
-        val both = db_settlement_enqueue(fixture.source, child.head, fixture.patches[0], fixture.config.policy.config.admission).unwrap()
-        val first = check_item2_paged_settlement_complete(fixture, both)
+        # Admission reviews every signed envelope field, so review the patches as
+        # submitted here: the added causal dependency is a new reviewed value.
+        var reviewed = fixture
+        reviewed.config.policy = setup_item2_conflict_review(fixture.config.policy, [fixture.patches[0], dependent])
+        val child = db_settlement_enqueue(fixture.source, "", dependent, reviewed.config.policy.config.admission).unwrap()
+        val both = db_settlement_enqueue(fixture.source, child.head, fixture.patches[0], reviewed.config.policy.config.admission).unwrap()
+        val first = check_item2_paged_settlement_complete(reviewed, both)
         expect(first.queue.items[1].phase).to_equal("local-index-observed")
         expect(first.queue.items[0].phase).to_equal("queued")
-        val second = check_item2_paged_settlement_complete(fixture, first)
+        val second = check_item2_paged_settlement_complete(reviewed, first)
         expect(second.queue.items[0].patch).to_equal(dependent)
         expect(second.queue.items[1].patch).to_equal(fixture.patches[0])
         check_item2_paged_settlement_cleanup(fixture)

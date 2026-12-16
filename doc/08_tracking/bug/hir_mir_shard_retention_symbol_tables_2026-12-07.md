@@ -394,3 +394,42 @@ Gates (`test/05_perf/compiler/driver/`):
   every caller; it changes `src/lib`, which every tool reads as source.
 - `sha256_text` has the same shape for every other caller.
 - Manifest evidence: 82 MiB for 7,271 rows.
+
+## Follow-up 2026-12-15: per-file unit arm is logged, default made explicit
+
+The per-file unit interface-only arm
+(`src/compiler/80.driver/driver_hir_pipeline_lowering.spl`) used to decide only
+when a flag resolved non-empty AND keep-full rows were recorded
+(`driver_source_parse_streaming.spl`, `file_worker_unit_keep_full_record_v1`).
+Otherwise it stayed off with no line, so a unit could hold full HIR for its whole
+closure (~2-3 MiB per closure module) and nothing said so.
+
+Change:
+- `file_worker_unit_interface_hir_default_v1(raw_flag, unit_active, unit_tldr_on)`
+  names the default: `explicit` (env wins), `default-tldr-unit` (on, unchanged),
+  `default-closure-walk` (off), `default-not-unit` (off).
+- Every per-file unit child now prints `[file-worker] hir-residency
+  armed|refused reason=<r> flag_source=<s> keep_full_rows=<n>`. A unit with no
+  keep-full rows now prints `refused reason=no-targets` instead of nothing; it
+  does not latch the arm (as before). A non-unit process (the parent, MIR shard
+  children) decides only when a flag is set AND it recorded keep-full rows, as
+  before, so a build-wide export of either flag prints no extra line there.
+- The flag value is kept verbatim (`FileWorkerUnitIfaceDefaultV1{flag, source}`),
+  so only an exact `1` arms; `1 ` (cmd.exe `set X=1 && ...`) refuses `flag-off`.
+  Review fix (Fable, PR #17509): the first revision joined flag and source with
+  a space and split it, which armed on `1 `.
+
+Not changed: the closure-walk route (`SIMPLE_UNIT_TLDR_IMPORTS=0`) stays opt-in
+(`SIMPLE_FILE_WORKER_INTERFACE_HIR=1`). Its selection rule and refusals are the
+same as the TLDR route's. But no object byte-identity run exists for it; the
+identity proof above covers the MIR shard arm only. Enabling it by default needs
+a rebuilt compiler and an arm-off/arm-on unit build with identical objects.
+
+Checks (Windows, seed `bin/simple.exe`):
+- `hir_rss_slope_budget.shs --selftest`: `selftest PASS — 17 fixture(s)`, exit 0.
+- `test/01_unit/compiler/driver/mir_shard_hir_residency_spec.spl` (one new `it`):
+  not executed. The seed exits 1 before running any example, for reasons in
+  untouched files. Under `test`, it hits an unknown decorator
+  `@representation_boundary` in `test_runner_client.spl`. Under `run`, it hits a
+  parse error in `20.hir/hir_lowering/required_field_init_v1.spl:135`.
+  Peak 229-248 MiB.

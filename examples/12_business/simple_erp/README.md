@@ -1,5 +1,7 @@
 # Simple ERP example
 
+> **Development moved to [ormastes/simple-erp](https://github.com/ormastes/simple-erp).** This directory contains the Phase 1 transition snapshot from `release/1.0.0` at [`e4b3a8fa0fbc2dae61c081ce1db44860a0d17571`](https://github.com/ormastes/simple/tree/e4b3a8fa0fbc2dae61c081ce1db44860a0d17571/examples/12_business/simple_erp) (destination baseline [`6f3c1915cf5697823d01245a35ac19ddc8c4ff21`](https://github.com/ormastes/simple-erp/commit/6f3c1915cf5697823d01245a35ac19ddc8c4ff21), PR `#1`). Please send changes and report new issues in [ormastes/simple-erp/issues](https://github.com/ormastes/simple-erp/issues). For handoff provenance and Phase 2 cutover gates, see [repo_split_phase1_remaining_handoff_2026-12-16.sdn](../../../doc/03_plan/infra/ecosystem_presentation/repo_split_phase1_remaining_handoff_2026-12-16.sdn). Build and installation instructions are in the [destination README](https://github.com/ormastes/simple-erp/blob/main/README.md).
+
 Example planning module for a Simple ERP with two operator modes:
 
 - Easy mode: guided CRM, reservation, and selling workflows for small teams.
@@ -44,3 +46,7 @@ bin/simple examples/12_business/simple_erp/src/bigbiz_demo.spl                 #
 Registered via `erp_lanes()` (12 lanes, zero framework edits):
 - **Core ERP Lanes:** `accounting` (AR/AP invoices, fiscal period close, Trial Balance / Income Statement / Balance Sheet), `inventory` (multi-warehouse moves, moving-average cost, negative-stock guard), `purchasing` (PO lifecycle, partial receipts, 3-way match), `hr` (employees, PTO leave, timesheets, gross-to-net payroll), `manufacturing` (BOMs, work orders, yield), `project` (tasks, hours, margin, budget burn), `support` (tickets, SLA breach tracking).
 - **Commercial & Vertical Lanes:** `crm` (leads, contacts, activities, weighted pipeline), `sale` (orders, quotes, credit notes), `reservation`, `market`, `restaurant`, plus `clinic` extension proof.
+
+## Documentation
+
+- [Business Suite Framework Guide](doc/business_framework_guide.md) — running specs/demos, adding lanes, RBAC policy, gate contract, and kernel guarantees.

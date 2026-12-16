@@ -910,25 +910,31 @@ fn hir_cache_load_in_owned_scope(key: text, parser_binding: text = "", source_pa
         # Still inside the decode scope: only the projection is promoted by
         # the caller, every dropped body is freed at scope end.
         val (projected, stripped) = hir_module_interface_only_v1(decoded.unwrap(), keep_forwarders)
-        if stripped < 0:
-            _hir_decoded_row_misses = _hir_decoded_row_misses + 1
-        else:
-            _hir_decoded_bodies_dropped = _hir_decoded_bodies_dropped + stripped
-            hir_cache_note_interface_only_bodies_dropped_v1(stripped)
-        # MIR shard arm only (the per-file unit arm has other readers): drop
-        # the imported-callable replica rows nothing retained references.
-        # Nested scopes go first, so the row prune rebuilds only the kept
-        # scopes' name maps; imported_layouts has no MIR reader.
-        if mir_shard_hir_residency_armed_v1() and _hir_cache_symbol_prune_applies_v1(projected.name):
-            val (layout_free, layouts_dropped) = hir_interface_imported_layouts_drop_v1(projected)
-            _hir_cache_imported_layouts_dropped = _hir_cache_imported_layouts_dropped + layouts_dropped
-            val (scoped, scopes_dropped) = hir_interface_scope_prune_v1(layout_free)
-            _hir_cache_scopes_pruned = _hir_cache_scopes_pruned + scopes_dropped
-            val (pruned, pruned_rows) = hir_interface_symbol_prune_v1(scoped)
-            _hir_cache_symbol_rows_pruned = _hir_cache_symbol_rows_pruned + pruned_rows
-            return Some(pruned)
-        return Some(projected)
+        val prune = mir_shard_hir_residency_armed_v1() and _hir_cache_symbol_prune_applies_v1(projected.name)
+        return hir_cache_finish_decoded_projection_v1(projected, stripped, prune)
     decoded
+
+# Finish an interface projection inside the decode scope, before promotion.
+fn hir_cache_finish_decoded_projection_v1(projected: HirModule, stripped: i64, prune: bool) -> HirModule?:
+    if stripped < 0:
+        _hir_decoded_row_misses = _hir_decoded_row_misses + 1
+        # Unprojected bodies can still reference nested scopes and layouts.
+        return Some(projected)
+    _hir_decoded_bodies_dropped = _hir_decoded_bodies_dropped + stripped
+    hir_cache_note_interface_only_bodies_dropped_v1(stripped)
+    # MIR shard arm only (the per-file unit arm has other readers): drop
+    # the imported-callable replica rows nothing retained references.
+    # Nested scopes go first, so the row prune rebuilds only the kept
+    # scopes' name maps; imported_layouts has no MIR reader.
+    if prune:
+        val (layout_free, layouts_dropped) = hir_interface_imported_layouts_drop_v1(projected)
+        _hir_cache_imported_layouts_dropped = _hir_cache_imported_layouts_dropped + layouts_dropped
+        val (scoped, scopes_dropped) = hir_interface_scope_prune_v1(layout_free)
+        _hir_cache_scopes_pruned = _hir_cache_scopes_pruned + scopes_dropped
+        val (pruned, pruned_rows) = hir_interface_symbol_prune_v1(scoped)
+        _hir_cache_symbol_rows_pruned = _hir_cache_symbol_rows_pruned + pruned_rows
+        return Some(pruned)
+    return Some(projected)
 
 # One parsed entry. `reason` is "" when the entry is intact, else one of
 # header / checksum / framing (HIR_CACHE_REJECT_REASONS); a rejected entry
@@ -1082,7 +1088,7 @@ fn _hir_cache_entry_valid_without_decode(path: text, parser_binding: text = "", 
     if n_nl <= n_start:
         return false
     val n_raw = covered.substring(n_start, n_nl)
-    val warning_count = n_raw.to_i64() ?? -1
+    val warning_count = n_raw.to_int() ?? -1
     if warning_count < 0 or "{warning_count}" != n_raw:
         return false
     cursor = n_nl + 1
@@ -1785,7 +1791,7 @@ fn hir_shard_begin(path: text, key: text) -> i64:
     # File-worker HIR child (driver_build/native_file_worker_v1.spl): stop
     # claiming after SIMPLE_HIR_SHARD_CLAIM_LIMIT modules; the rest stay
     # unclaimed for the next round or another worker. Unset/<=0 = no limit.
-    val claim_limit = (sosix_env_get_nullable("SIMPLE_HIR_SHARD_CLAIM_LIMIT") ?? "").to_i64() ?? 0
+    val claim_limit = (sosix_env_get_nullable("SIMPLE_HIR_SHARD_CLAIM_LIMIT") ?? "").to_int() ?? 0
     if claim_limit > 0 and _hir_shard_claimed >= claim_limit: return 0
     val claimed = hir_shard_recovery_claim(queue, hir_shard_owner(), path, key)
     if claimed > 0:
@@ -1916,8 +1922,8 @@ fn _hir_shard_owns_static(path: text) -> bool:
     val slash = spec.index_of("/")
     if slash <= 0:
         return true
-    val index = spec.substring(0, slash).to_i64() ?? -1
-    val count = spec.substring(slash + 1, spec.byte_len()).to_i64() ?? 0
+    val index = spec.substring(0, slash).to_int() ?? -1
+    val count = spec.substring(slash + 1, spec.byte_len()).to_int() ?? 0
     if count <= 0 or index < 0 or index >= count:
         return true
     (driver_parse_shard_hash(path) % count) == index
@@ -1999,8 +2005,8 @@ fn _hir_shard_spec_slot_v1(spec: text) -> (i64, i64):
     val parts = spec.split("/")
     if parts.len() != 2:
         return (0, 1)
-    val idx = parts[0].to_i64() ?? -1
-    val count = parts[1].to_i64() ?? 0
+    val idx = parts[0].to_int() ?? -1
+    val count = parts[1].to_int() ?? 0
     if count <= 1 or idx < 0 or idx >= count:
         return (0, 1)
     (idx, count)
@@ -2047,11 +2053,11 @@ pub fn hir_shard_worker_visit_order_v1(base_order: [i64], spec: text, queue: tex
         for item in steal:
             home.push(item)
         partitioned = home
-    val claim_limit = (sosix_env_get_nullable("SIMPLE_HIR_SHARD_CLAIM_LIMIT") ?? "").to_i64() ?? 0
+    val claim_limit = (sosix_env_get_nullable("SIMPLE_HIR_SHARD_CLAIM_LIMIT") ?? "").to_int() ?? 0
     if claim_limit > 0 and queue != "":
         val cpath = _hir_shard_cursor_path_for_slot_v1(queue, slot, count)
         _g_hir_visit_cursor_path = cpath
-        val raw_cursor = (file_read_nullable(cpath) ?? "").trim().to_i64() ?? 0
+        val raw_cursor = (file_read_nullable(cpath) ?? "").trim().to_int() ?? 0
         val start = if raw_cursor >= 0 and raw_cursor < total: raw_cursor else: 0
         _g_hir_visit_rotation_start = start
         if start == 0:
@@ -2146,6 +2152,7 @@ export hir_unit_import_interface_fpt2_or_load_v1
 export hir_cache_parser_binding_v1, hir_cache_last_parser_objectless
 export hir_cache_load_parsed_v1
 export hir_cache_interface_only_bodies_dropped_v1
+export hir_cache_finish_decoded_projection_v1
 export hir_cache_decoded_bodies_dropped_v1, hir_cache_decoded_row_misses_v1, hir_cache_decoded_projection_summary_v1
 export hir_cache_symbol_rows_pruned_v1
 export hir_cache_note_interface_only_bodies_dropped_v1
@@ -2210,7 +2217,7 @@ pub fn hir_unit_import_iface_wait_ms_v1(raw: text) -> i64:
         if code < 48 or code > 57:
             return 60000
         index = index + 1
-    trimmed.to_i64() ?? 60000
+    trimmed.to_int() ?? 60000
 
 # Interface-only provider HIR for an import row the unit does not own, via the
 # provider's .hirkey sidecar. None on a missing/corrupt sidecar or cache miss.

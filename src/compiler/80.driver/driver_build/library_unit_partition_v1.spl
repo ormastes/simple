@@ -2,7 +2,7 @@
 # §5 items 4 and 6; Stage 3 builds std unit by unit).
 #
 # A unit whose manifest lists `project.source_paths` owns EXACTLY the files
-# `library_unit_source_files_result_v1` returns for it (nested manifests
+# `library_unit_enumerate_entries_v1` returns for it (nested manifests
 # subtracted). Those lists are joined into one workspace-relative file -> unit
 # map; a file listed by two units is an error. Units without a list keep the
 # directory-prefix rule, minus every listed file. When no unit in a closure
@@ -15,7 +15,7 @@
 use compiler.common.source_root_resolution.{SOURCE_ROOT_STD_FAMILY_ORDER_ALL_V1}
 use compiler.driver.driver_build.library_unit_manifest_v1.{LibraryUnitManifestV1}
 use compiler.driver.driver_build.library_unit_plan_v1.{library_unit_path_normalize_v1}
-use compiler.driver.driver_build.library_unit_iface_v1.{library_unit_source_files_result_v1}
+use compiler.driver.driver_build.library_unit_iface_v1.{library_unit_enumerate_entries_v1, library_unit_source_order_v1}
 
 pub struct LibraryUnitListedPartitionV1:
     owner_by_file: Dict<text, text>    # workspace-relative file -> listed unit
@@ -26,26 +26,49 @@ pub struct LibraryUnitListedPartitionV1:
 pub fn library_unit_listed_partition_v1(root: text, manifests: [LibraryUnitManifestV1]) -> Result<LibraryUnitListedPartitionV1, text>:
     var owner: Dict<text, text> = {}
     var files: Dict<text, [text]> = {}
+    var listed_dirs: {text: text} = {}
     for m in manifests:
         if m.sources.len() == 0:
             continue
+        if listed_dirs.contains_key(m.name):
+            return Err("unit name '{m.name}' is declared by both '{listed_dirs[m.name]}' and '{m.dir}'")
+        listed_dirs[m.name] = m.dir
         val fs_dir = if root == "" or root == ".": m.dir else: "{root}/{m.dir}"
-        val rels = match library_unit_source_files_result_v1(fs_dir):
+        if m.source_entries.len() == 0:
+            return Err("{fs_dir}/simple.sdn: missing normalized source entries")
+        val rels = match library_unit_enumerate_entries_v1(fs_dir, m.source_entries):
             case Ok(xs): xs
             case Err(e): return Err(e)
         var mine: [text] = []
+        # Enumeration normalizes manifest entries and only appends real
+        # directory names. Generated units share the same two parent steps.
+        val parent = library_unit_path_normalize_v1(m.dir, "../..")
+        val prefix = if parent == ".": "" else: (if parent == "/": "/" else: parent + "/")
+        var external = false
+        var generated_only = true
         for rel in rels:
-            val ws_rel = library_unit_path_normalize_v1(base_dir: m.dir, rel: rel)
+            val ws_rel = if rel.starts_with("../../") and not rel.starts_with("../../../"):
+                external = true
+                prefix + rel.slice(6, rel.byte_len())
+            else:
+                generated_only = false
+                if rel.starts_with("../"):
+                    external = true
+                library_unit_path_normalize_v1(base_dir: m.dir, rel: rel)
             # A target (non-library) unit links its rows unfiltered, so a std
             # source it lists would skip the family filter: std belongs to a
             # library unit (lane decision 2026-12-10: refuse rather than filter).
             if m.kind != "library" and ws_rel.starts_with("src/lib/"):
                 return Err("LIBRARY_UNIT_TARGET_LISTS_STD: {m.kind} unit '{m.name}' lists std source '{ws_rel}'; list it in a library unit")
-            if owner.contains_key(ws_rel) and owner[ws_rel] != m.name:
+            if owner.contains_key(ws_rel):
+                if owner[ws_rel] == m.name:
+                    continue
                 return Err("LIBRARY_UNIT_SOURCE_DOUBLE_CLAIM: '{ws_rel}' is listed by units '{owner[ws_rel]}' and '{m.name}'")
             owner[ws_rel] = m.name
             mine.push(ws_rel)
-        files[m.name] = mine
+        # Rebase can reorder mixed paths. Local-only and generated ../../
+        # lists each share one prefix, preserving the enumeration order.
+        files[m.name] = if external and not generated_only: library_unit_source_order_v1(mine) else: mine
     Ok(LibraryUnitListedPartitionV1(owner_by_file: owner, files_by_unit: files))
 
 # Manifests that do not list sources (the directory-prefix owners).

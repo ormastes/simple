@@ -2,23 +2,35 @@
 # interpreter treats u64 values above i64 max as signed (compare false, prints
 # negative); the JIT is correct. Fixed: interpreter Eq/NotEq compares the 64-bit word.
 use std.spec.*
-use std.io_runtime.{process_run, env_get}
+use std.io_runtime.{env_get, file_exists, file_read, file_delete, getpid, time_now_unix_micros}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use test.helpers.backend_mode_probe.{backend_probe_matches, marked_backend_source, run_bounded_backend_probe}
 
-fn run_probe(env_prefix: text) -> text:
-    var bin = env_get("SIMPLE_TEST_BINARY")
-    if bin == "":
-        bin = env_get("SIMPLE_BIN")
-    if bin == "":
-        bin = "bin/simple"
-    val cmd = "SIMPLE_RUST_SEED_WARNING=0 " + env_prefix + " " + bin + " run test/01_unit/compiler/interpreter/probe_u64_field_parity.spl 2>/dev/null"
-    val out = process_run("sh", ["-c", cmd])
-    out.0
+val PROBE_PATH: text = "test/01_unit/compiler/interpreter/probe_u64_field_parity.spl"
+
+fn run_probe(mode: text) -> text:
+    var binary = env_get("SIMPLE_TEST_BINARY") ?? ""
+    if binary == "": binary = env_get("SIMPLE_BINARY") ?? ""
+    if binary == "": binary = env_get("SIMPLE_BIN") ?? ""
+    if binary == "": binary = if file_exists("bin/simple.exe"): "bin/simple.exe" else: "bin/simple"
+    val dir = get_temp_dir().replace("\\", "/")
+    val path = "{dir}/u64-field-parity-{getpid()}-{time_now_unix_micros()}-{mode}.spl"
+    val output = run_bounded_backend_probe(binary, path, file_read(PROBE_PATH), mode)
+    val _ = file_delete(path)
+    output
+
+describe "Unsigned field runtime marker control":
+    it "checks the interpreter predicate and rejects output without its marker":
+        val marked = marked_backend_source(file_read(PROBE_PATH), "interpreter")
+        expect(marked).to_contain("extern fn rt_is_interpreter_runtime() -> bool")
+        expect(marked).to_contain("fn main():\n    if rt_is_interpreter_runtime(): print(\"backend=interpreter\")")
+        expect(backend_probe_matches("backend=interpreter\nb=true\n", "interpreter")).to_equal(true)
+        expect(backend_probe_matches("b=true\nbackend=interpreter\n", "interpreter")).to_equal(false)
 
 describe "u64 field store and compare above i64 max":
     it "interpreter agrees with the JIT on unsigned compare and print":
         # @req REQ-SSPEC-COMPILER
-        val jit = run_probe("SIMPLE_EXECUTION_MODE=jit")
-        val interp = run_probe("SIMPLE_EXECUTION_MODE=interpreter")
-        expect(interp).to_contain("b=true")
-        expect(interp).to_contain("d=18446744073709551601")
+        val jit = run_probe("jit")
+        val interp = run_probe("interpreter")
+        expect(interp.trim()).to_equal("a=true\nb=true\nc=true\nd=18446744073709551601")
         expect(interp).to_equal(jit)

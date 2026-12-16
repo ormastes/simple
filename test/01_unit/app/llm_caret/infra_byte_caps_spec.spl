@@ -1,0 +1,28 @@
+use std.spec.*
+use app.llm_caret.infra_wiki.{wiki_read, wiki_write}
+use app.llm_caret.infra_storage.{storage_put}
+use app.llm_caret.config.{parse_config_text, reset_config}
+use std.io_runtime.{cwd, file_write, dir_create_all}
+
+describe "Caret infrastructure byte budgets":
+    it "rejects oversized UTF-8 writes before backend selection":
+        reset_config()
+        val body = "한".repeat(1398102)
+        val (stored, storage_error) = storage_put("bucket", "page.md", body)
+        val (written, wiki_error) = wiki_write("", "page.md", "", "Title", body)
+        expect(stored).to_equal(false)
+        expect(written).to_equal(false)
+        expect(storage_error).to_contain("4194306 bytes")
+        expect(wiki_error).to_contain("4194306 bytes")
+
+    it "backs off a partial UTF-8 character at the local wiki read limit":
+        reset_config()
+        parse_config_text("wiki:\n    backend: local\n    root: wiki\n")
+        val root = cwd() + "/build/test-artifacts/llm_caret/infra_byte_caps"
+        dir_create_all(root + "/wiki")
+        val prefix = "a".repeat(262143)
+        file_write(root + "/wiki/page.md", prefix + "한")
+        val (ok, result) = wiki_read(root, "page.md")
+        reset_config()
+        expect(ok).to_equal(true)
+        expect(result.ends_with(prefix + "\n... [truncated at 262144 bytes]")).to_equal(true)

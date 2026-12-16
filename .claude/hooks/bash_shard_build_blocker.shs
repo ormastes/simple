@@ -1,0 +1,140 @@
+#!/bin/sh
+# bash_shard_build_blocker.shs — PreToolUse blocker preventing non-file->obj and shard builds
+# unless SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 is explicitly set for debugging.
+# Also blocks removed SIMPLE_PARSE_SHARDING env usage unconditionally.
+#
+# Modes:
+#   (default)   Claude Code PreToolUse(Bash): reads tool_input.command
+#   --agy       Antigravity PreToolUse(run_command): reads toolCall.args.CommandLine
+#   --selftest  Run self-test suite and exit
+
+set -u
+HOOK_DIR=$(dirname "$0")
+. "$HOOK_DIR/ctx_common.shs"
+
+AGY_MODE=0
+if [ "${1:-}" = "--agy" ]; then
+    AGY_MODE=1
+    shift
+fi
+
+ctx_strip_heredocs() {
+    printf '%s' "$1" | sed 's/\\n/\n/g' | awk '
+        body == 1 { if ($0 == tag) { body = 0 }; next }
+        {
+            line = $0
+            if (match(line, /<<-?[[:space:]]*['"'"'"]?[A-Za-z_][A-Za-z0-9_]*['"'"'"]?/)) {
+                tag = substr(line, RSTART, RLENGTH)
+                sub(/<<-?[[:space:]]*/, "", tag); gsub(/['"'"'"]/, "", tag)
+                body = 1
+            }
+            print line
+        }' | tr '\n' ' '
+}
+
+emit_block() {
+    if [ "$AGY_MODE" -eq 1 ]; then
+        ctx_json_esc "$1"
+        printf '{"decision":"deny","reason":"%s"}\n' "$CTX_ESC"
+    else
+        ctx_emit_deny "$1"
+    fi
+}
+
+emit_allow() {
+    if [ "$AGY_MODE" -eq 1 ]; then
+        printf '{"decision":"allow"}\n'
+    fi
+}
+
+cmd_has_phased_debug_override() {
+    printf '%s' "$1" | grep -Eq '(\$env:)?SIMPLE_ALLOW_PHASED_DEBUG_BUILD[[:space:]]*=[[:space:]]*["'"'"']?1["'"'"']?'
+}
+
+cmd_is_pure_read_or_vcs() {
+    _head=$(printf '%s' "$1" | sed 's/^[[:space:]]*//')
+    case "$_head" in
+        "git grep"*|"git log"*|"git diff"*|"git show"*|"git status"*|"git add"*|"git commit"*|"git push"*|"rg "*|"grep "*|"gh pr "*|"sh .claude/hooks/bash_shard_build_blocker.shs --selftest"*|"sh scripts/check/check-no-shard-build-default.shs"*)
+            case "$_head" in
+                *"native-build"*|*"bootstrap.sh"*|*"phase3.sh"*|*"phase4.sh"*|*"build-phase3-phase4"*|*"build-next-phase-ci"*|*"phase-ladder-step"*|*"simple_build_runner"*)
+                    return 1 ;;
+                *)
+                    return 0 ;;
+            esac
+            ;;
+    esac
+    return 1
+}
+
+shard_build_block_reason() {
+    _nohd=$(ctx_strip_heredocs "$1")
+    if [ -z "$_nohd" ]; then
+        printf 'bash_shard_build_blocker: could not read command from hook input (fail-closed).'
+        return 0
+    fi
+    if cmd_is_pure_read_or_vcs "$_nohd"; then
+        return 1
+    fi
+    if printf '%s' "$_nohd" | grep -Eq '(\$env:)?SIMPLE_PARSE_SHARDING[[:space:]]*='; then
+        printf 'SIMPLE_PARSE_SHARDING env control was removed. Default builds must use file->obj via simple_build_runner; only pass CLI --parse-sharding=1 with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 when absolutely needed for debugging.'
+        return 0
+    fi
+    if printf '%s' "$_nohd" | grep -Eq '(--compile-mode([=[:space:]]+)shard|--build-mode([=[:space:]]+)phased|--parse-sharding([=[:space:]]*1)?([^A-Za-z0-9_-]|$)|(\$env:)?SIMPLE_FILE_WORKERS[[:space:]]*=[[:space:]]*["'"'"']?0["'"'"']?|(\$env:)?SIMPLE_HIR_SHARDING[[:space:]]*=[[:space:]]*["'"'"']?1["'"'"']?|(\$env:)?SIMPLE_MIR_SHARDING[[:space:]]*=[[:space:]]*["'"'"']?1["'"'"']?)'; then
+        if ! cmd_has_phased_debug_override "$_nohd"; then
+            printf 'Non-file->obj / shard / phased builds are blocked by policy. Use default file->obj build via simple_build_runner; only pass phased/shard options with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 when absolutely needed for debugging.'
+            return 0
+        fi
+    fi
+    return 1
+}
+
+if [ "${1:-}" = "--selftest" ]; then
+    fail=0
+    for blocked in \
+        'SIMPLE_PARSE_SHARDING=1 sh scripts/bootstrap/build-next-phase-ci.shs linux-x86_64 4' \
+        '$env:SIMPLE_PARSE_SHARDING = "0"; simple native-build' \
+        'sh scripts/bootstrap/bootstrap.shs --build-mode=phased' \
+        'sh scripts/bootstrap/build-phase3-phase4.shs --compile-mode=shard' \
+        'SIMPLE_FILE_WORKERS=0 simple.exe native-build --entry src/app/cli/main.spl' \
+        'SIMPLE_HIR_SHARDING=1 SIMPLE_MIR_SHARDING=1 simple.exe native-build' \
+        'simple.exe native-build --parse-sharding=1 --entry src/app/cli/main.spl'
+    do
+        if reason=$(shard_build_block_reason "$blocked"); then
+            :
+        else
+            echo "selftest FAIL: expected deny for: $blocked"
+            fail=1
+        fi
+    done
+    for allowed in \
+        'sh scripts/bootstrap/bootstrap.shs' \
+        'simple_build_runner.exe --threads=4' \
+        'SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 sh scripts/bootstrap/bootstrap.shs --build-mode=phased' \
+        'SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 simple.exe native-build --parse-sharding=1 --entry src/app/cli/main.spl' \
+        '$env:SIMPLE_ALLOW_PHASED_DEBUG_BUILD="1"; sh scripts/bootstrap/build-phase3-phase4.shs --compile-mode=shard' \
+        'git grep SIMPLE_PARSE_SHARDING' \
+        'git status'
+    do
+        if reason=$(shard_build_block_reason "$allowed"); then
+            echo "selftest FAIL: wrongly denied ($reason): $allowed"
+            fail=1
+        fi
+    done
+    [ "$fail" -eq 0 ] && echo "PASS — bash_shard_build_blocker selftest: 7 denied, 7 allowed"
+    exit "$fail"
+fi
+
+ctx_read_input
+if [ "$AGY_MODE" -eq 1 ]; then
+    command=$(ctx_json_str CommandLine)
+    [ -n "$command" ] || command=$(ctx_json_str command)
+else
+    command=$(ctx_json_str command)
+fi
+
+if reason=$(shard_build_block_reason "$command"); then
+    emit_block "$reason"
+else
+    emit_allow
+fi
+exit 0

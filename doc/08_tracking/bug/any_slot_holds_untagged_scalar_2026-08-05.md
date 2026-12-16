@@ -1,6 +1,6 @@
 # ANY-typed slots hold RAW untagged scalars (JIT) — 2026-08-05
 
-Status: wait-verify (P2) — 2026-12-08 ARM64: `any_runtime_value_consumer_spec.spl` 12/12 PASS (`--mode=interpreter`); native/JIT Stage-2+ admission pending. Previously: OPEN (P2)
+Status: closed (P2) — 2026-12-14 rc-74 wave8-lane4: fixes 688e40ff1472/ebaacf77d16/b2e49be8f45/ce7f65c6965 in da3618d33f/ffd2e4361888, 0 @workaround remain; LLVM native probe_any exit=0 (ab=true ai=42 af=10.0 rb=false ri=43 rf=2.5 fails=0); any_runtime_value_consumer_spec 12/12 PASS + any_slot_untagged_scalar_prevention_spec 3/3 PASS (`--mode=interpreter`). Previously: wait-verify (P2)
 Status re-verified 2026-08-17 by source inspection (triage shard 00).
 (commit `688e40ff147243f2de8118ef071ccf96ce8e17ca`, confirmed on
 `origin/main`) — see "Pure-Simple parity gap — storage side FIXED" below.

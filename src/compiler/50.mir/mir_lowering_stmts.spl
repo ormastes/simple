@@ -636,12 +636,17 @@ fn mir_block_tail_may_alias_place(b: HirBlock) -> bool:
 
 fn mir_expr_kind_may_alias_place(k: HirExprKind) -> bool:
     """True when `k` may evaluate to an existing PLACE -- either a direct place
-    read or an `if`/`elif`/`match`/`??` wrapper whose value arms can return
+    read, an `unwrap`/`unwrap_err`/`unwrap_or` projection off a place/fallback,
+    or an `if`/`elif`/`match`/`??` wrapper whose value arms can return
     one. Used by array/struct local-copy guards so `var m = if c: xs else: ys`
-    copies instead of aliasing `xs` or `ys`."""
+    and `var a = pending.unwrap()` copy instead of aliasing `xs`/`ys`/`pending`."""
     if mir_expr_kind_is_place(k):
         return true
     match k:
+        case MethodCall(receiver, method, args, _):
+            val unwrap_receiver = (method == "unwrap" or method == "unwrap_err" or method == "unwrap_or") and mir_expr_kind_may_alias_place(receiver.kind)
+            val unwrap_or_fallback = method == "unwrap_or" and args.len() > 0 and mir_expr_kind_may_alias_place(args[0].value.kind)
+            unwrap_receiver or unwrap_or_fallback
         case If(_, then_, else_):
             if mir_block_tail_may_alias_place(then_):
                 return true
@@ -695,23 +700,7 @@ pub fn hir_unsuffixed_int_literal_value(value: HirExpr) -> i64?:
     hir_unsuffixed_int_literal_kind_value(value.kind)
 
 fn hir_unsuffixed_int_literal_kind_value(kind: HirExprKind) -> i64?:
-    """hir_unsuffixed_int_literal_value over an expression KIND, for sites
-    (lower_assign) that receive the kind rather than the expression."""
-    match kind:
-        case HirExprKind.IntLit(lit_value, lit_suffix):
-            if lit_suffix == None:
-                return Some(lit_value)
-        case HirExprKind.Unary(op, operand):
-            match op:
-                case HirUnaryOp.Neg:
-                    match operand.kind:
-                        case HirExprKind.IntLit(neg_value, neg_suffix):
-                            if neg_suffix == None:
-                                return Some(0 - neg_value)
-                        case _: ()
-                case _: ()
-        case _: ()
-    None
+    hir_contextual_integer_literal_value(kind)
 
 pub fn hir_float_collection_literal(value: HirExpr, declared: HirType) -> HirExpr:
     """`val fs: [f64] = [1, 2]`: unsuffixed int literals inside an array or
@@ -3688,13 +3677,7 @@ impl MirLowering:
                 if bits <= 0 or bits >= 64:
                     return
                 if val literal = hir_unsuffixed_int_literal_kind_value(kind):
-                    var fits = false
-                    if signed:
-                        val limit = 1 << (bits - 1)
-                        fits = literal >= (0 - limit) and literal < limit
-                    else:
-                        fits = literal >= 0 and literal < (1 << bits)
-                    if not fits:
+                    if not hir_contextual_integer_fits(literal, bits, signed):
                         val prefix = if signed: "i" else: "u"
                         self.error_fatal("E1003: literal {literal} is out of range for {prefix}{bits}", Some(span))
             case _: ()
@@ -5465,6 +5448,45 @@ impl MirLowering:
         if self.runtime_dict_locals.contains(source.id):
             self.runtime_dict_locals[dest.id] = true
             self.mark_runtime_value_local(dest.id)
+
+    me copy_enum_slot_extraction_provenance_v1(source: LocalId, dest: LocalId):
+        """Copy local MIR/HIR provenance from the reachable hit arm of HIR's
+        synthetic `enum_payload_extract` match to its join temp.
+
+        The `case _: nil` arm is unreachable, so `dest` must keep `source`'s
+        runtime collection flags, element metadata, record owners, and text/
+        option provenance rather than dropping them at the merge block (bug
+        enum_payload_type_mismatch_tuple_pattern_binders_2026-10-24)."""
+        self.propagate_branch_collection_marks(source, dest)
+        self.copy_local_hir_type_metadata(source.id, dest.id)
+        if self.is_runtime_value_local(source.id):
+            self.mark_runtime_value_local(dest.id)
+        if self.runtime_elem_value_type.contains(source.id):
+            self.runtime_elem_value_type[dest.id] = self.runtime_elem_value_type[source.id]
+        if self.array_element_struct_syms.contains(source.id):
+            self.array_element_struct_syms[dest.id] = self.array_element_struct_syms[source.id]
+        if self.struct_value_syms.contains(source.id):
+            self.struct_value_syms[dest.id] = self.struct_value_syms[source.id]
+        if self.bitfield_value_syms.contains(source.id):
+            self.bitfield_value_syms[dest.id] = self.bitfield_value_syms[source.id]
+        if self.generic_instance_field_types.has(source.id):
+            self.generic_instance_field_types[dest.id] = self.generic_instance_field_types[source.id]
+        if self.generic_instance_field_struct_names.has(source.id):
+            self.generic_instance_field_struct_names[dest.id] = self.generic_instance_field_struct_names[source.id]
+        if self.is_tagged_text_local(source.id):
+            self.mark_tagged_text_local(dest.id)
+        if self.is_decoded_text_option_local(source.id):
+            self.mark_decoded_text_option_local(dest.id)
+        if self.option_value_locals.contains(source.id):
+            self.option_value_locals[dest.id] = true
+        if self.native_trait_concrete_option_locals.contains(source.id):
+            self.native_trait_concrete_option_locals[dest.id] = true
+        if self.exists_scalar_word_locals.contains(source.id):
+            self.exists_scalar_word_locals[dest.id] = true
+        if self.extern_result_locals.contains(source.id):
+            self.extern_result_locals[dest.id] = true
+        if self.static_scalar_locals.contains(source.id):
+            self.static_scalar_locals[dest.id] = true
 
     me remember_merged_arm_identity(dest: LocalId, arm_locals: [LocalId], allow_untyped_ctor_join: bool = true):
         """Give an untyped value-position if/elif merge slot its arms' type.

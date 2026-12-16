@@ -1,0 +1,97 @@
+# Private trial replacement for the original ownership member only.
+# Startup and teardown for the Linux AArch64/glibc ownership provider.
+# The hosted entry must call startup before user code, workers or fork and
+# stop on failure. It must join workers before draining the initial thread.
+# Managed snapshot registries and post-fork child use have separate contracts.
+@when(os="linux"):
+@when(arch="aarch64"):
+
+@unsafe(reason: "start the private collector after ordinary ownership publication", capabilities: [ffi, raw_ptr])
+extern fn core_timed_capture_startup_v1(capacity: i64) -> bool
+extern fn core_timed_metrics_drain_v1() -> bool
+extern fn core_channel_start_v1() -> bool
+extern fn core_thread_local_start_v1() -> bool
+extern fn core_thread_local_drain_v1() -> bool
+
+@unsafe(reason: "initialize file views and register their process-lifetime fork callbacks", capabilities: [ffi, raw_ptr])
+extern fn rt_file_view_linux_aarch64_start_v1() -> bool
+@unsafe(reason: "prepare a reusable process-lifetime diagnostic key without publishing cells", capabilities: [ffi, raw_ptr])
+extern fn core_bounded_read_prepare_v1() -> bool
+@unsafe(reason: "publish the prepared diagnostic key only after startup succeeds", capabilities: [ffi, raw_ptr])
+extern fn core_bounded_read_publish_v1()
+@unsafe(reason: "detach the initial thread's bounded read diagnostic at shutdown", capabilities: [ffi, raw_ptr])
+extern fn core_bounded_read_drain_v1() -> bool
+@unsafe(reason: "publish the mandatory generation dispatcher after initializing caller-local scope storage", capabilities: [ffi, raw_ptr])
+extern fn core_memory_transient_tls_start_v1(reclaim: fn(i64, i64, i64) -> i8, owner_kinds: i64) -> bool
+@unsafe(reason: "detach and reclaim the calling thread's transient context after joining workers", capabilities: [ffi, raw_ptr])
+extern fn core_memory_transient_tls_drain_v1() -> bool
+@unsafe(reason: "retire only a still-transient string matching the recorded allocation identity", capabilities: [ffi, raw_ptr])
+extern fn rt_simple_core_string_free_generation_v1(ptr: i64, generation: i64) -> i8
+@unsafe(reason: "retire the exact array record in the allocation ledger", capabilities: [ffi, raw_ptr])
+extern fn rt_simple_core_array_free_generation_v1(ptr: i64, generation: i64) -> i8
+@unsafe(reason: "retire the exact dictionary record in the allocation ledger", capabilities: [ffi, raw_ptr])
+extern fn rt_simple_core_dict_free_generation_v1(ptr: i64, generation: i64) -> i8
+@unsafe(reason: "retire the exact enum record without touching shared singletons", capabilities: [ffi, raw_ptr])
+extern fn rt_simple_core_enum_free_generation_v1(ptr: i64, generation: i64) -> i8
+@unsafe(reason: "retire the exact float record in the allocation ledger", capabilities: [ffi, raw_ptr])
+extern fn rt_simple_core_float_free_generation_v1(ptr: i64, generation: i64) -> i8
+@unsafe(reason: "retire only the exact legacy closure record in the allocation ledger", capabilities: [ffi, raw_ptr])
+extern fn rt_simple_core_closure_free_generation_v1(ptr: i64, generation: i64) -> i8
+@unsafe(reason: "retire the exact snapshot integer record in the allocation ledger", capabilities: [ffi, raw_ptr])
+extern fn rt_simple_core_integer_free_generation_v1(ptr: i64, generation: i64) -> i8
+
+# The bit at each kind selects the corresponding leaf owner below.
+val LINUX_RUNTIME_TRANSIENT_OWNER_KINDS = (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 9)
+
+# The TLS drain passes raw pointers, holding no registry or allocator lock.
+# Each owner checks and claims the identity it was given before destruction.
+@representation_boundary(kind: "ffi", reason: "dispatch the exact kind and allocation identity to its originating owner", reviewers: ["astra_fileview_probe"], capabilities: ["ffi", "raw_ptr"])
+fn linux_runtime_reclaim_generation(kind: i64, ptr: i64, generation: i64) -> i8:
+    if ptr < 4096 or (ptr & 7) != 0 or generation <= 0:
+        return 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        match kind:
+            case 1: return rt_simple_core_string_free_generation_v1(ptr, generation)
+            case 2: return rt_simple_core_array_free_generation_v1(ptr, generation)
+            case 3: return rt_simple_core_dict_free_generation_v1(ptr, generation)
+            case 4: return rt_simple_core_enum_free_generation_v1(ptr, generation)
+            case 5: return rt_simple_core_float_free_generation_v1(ptr, generation)
+            case 6: return rt_simple_core_closure_free_generation_v1(ptr, generation)
+            case 9: return rt_simple_core_integer_free_generation_v1(ptr, generation)
+            case _: return 0
+
+@representation_boundary(kind: "ffi", reason: "register coordinated native ownership before publishing TLS generation mode", reviewers: ["astra_fileview_probe"], capabilities: ["ffi", "raw_ptr"])
+@unsafe(reason: "call only on the initial startup thread before users, workers or fork", capabilities: [ffi, raw_ptr])
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn rt_simple_core_linux_aarch64_ownership_start_v1() -> bool:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        # File-view startup registers metadata locks first. It can still
+        # fail without publishing generation mode. Start thread locals before workers.
+        if not rt_file_view_linux_aarch64_start_v1():
+            return false
+        if not core_channel_start_v1():
+            return false
+        if not core_thread_local_start_v1():
+            return false
+        if not core_bounded_read_prepare_v1():
+            return false
+        if not core_memory_transient_tls_start_v1(linux_runtime_reclaim_generation, LINUX_RUNTIME_TRANSIENT_OWNER_KINDS):
+            return false
+        core_bounded_read_publish_v1()
+        core_timed_capture_startup_v1(64)
+
+@representation_boundary(kind: "ffi", reason: "drain the initial pthread context before shared registry teardown", reviewers: ["astra_fileview_probe"], capabilities: ["ffi", "raw_ptr"])
+@unsafe(reason: "call on the initial thread after workers join and before runtime registries are destroyed", capabilities: [ffi, raw_ptr])
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn rt_simple_core_linux_aarch64_ownership_drain_v1() -> bool:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val thread_local_drained = core_thread_local_drain_v1()
+        val drained = core_memory_transient_tls_drain_v1()
+        val read_drained = core_bounded_read_drain_v1()
+        val metrics_drained = core_timed_metrics_drain_v1()
+        thread_local_drained and drained and read_drained and metrics_drained
+
+@end
+@end

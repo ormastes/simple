@@ -10,6 +10,7 @@ use std.nogc_sync_mut.build_progress.{publish_build_progress}
 use std.common.build_progress.{BUILD_PROGRESS_SCHEMA_V1, BuildProgressSnapshot,
     BuildProgressState, BuildLinkState, build_progress_state_text}
 use std.env.{env_get, env_get_or}
+use std.common.encoding.external_text.{bytes_to_text_checked}
 use std.io_runtime.{time_now_monotonic_ms}
 use std.io_runtime.{file_read_nullable}
 use std.nogc_sync_mut.sffi.process_memory.{proc_status_kib}
@@ -83,13 +84,25 @@ pub fn build_trace_list(items: [text]) -> text:
     out
 
 pub fn build_trace_detail(detail: text) -> text:
-    """First line of a failure detail, truncated to BUILD_TRACE_DETAIL_CAP."""
-    var first = detail
-    val nl = detail.index_of("\n")
-    if nl >= 0: first = detail.substring(0, nl)
-    if first.len() > BUILD_TRACE_DETAIL_CAP:
-        first = first.substring(0, BUILD_TRACE_DETAIL_CAP) + "..."
-    first
+    """First line of a failure detail, limited to BUILD_TRACE_DETAIL_CAP UTF-8 bytes before the ellipsis."""
+    val size = detail.byte_len()
+    var end = 0
+    while end < size and end < BUILD_TRACE_DETAIL_CAP and detail.byte_at(end) != 10:
+        end = end + 1
+    if end == size:
+        return detail
+    val truncated = detail.byte_at(end) != 10
+    if truncated:
+        # A continuation byte at the cut means its code point is incomplete.
+        while end > 0 and detail.byte_at(end) >= 128 and detail.byte_at(end) < 192:
+            end = end - 1
+    var bytes: [u8] = []
+    for index in 0..end:
+        bytes.push(detail.byte_at(index) as u8)
+    val first = match bytes_to_text_checked(bytes):
+        case Ok(value): value
+        case Err(_): "<invalid UTF-8>"
+    if truncated: first + "..." else: first
 
 # Use absolute monotonic timestamps so the runner can merge coordinator
 # and worker intervals without depending on their separate log origins.

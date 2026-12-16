@@ -1,0 +1,74 @@
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.{HirModule}
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.backend.env.{Environment, EvalContext}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+
+fn rank_owner_hir(name: text, tag: i64) -> HirModule:
+    val path = name + ".spl"
+    val source = "pub enum Rank:\n    Top = " + tag.to_text() + "\n\nfn main() -> Rank:\n    Rank.Top\n"
+    val parsed = parse_full_frontend(source, path, name, Logger(level: 0))
+    var lowering = HirLowering.with_filename(path)
+    lowering.lower_module(parsed)
+
+fn rank_returned_value(module: HirModule) -> Value:
+    var backend = InterpreterBackendImpl.new()
+    match backend.interpret_hir_module(module):
+        case Ok(BackendResult.Value(value)): value
+        case Ok(_):
+            fail("provider main did not return a value")
+            Value.Nil
+        case Err(error):
+            fail(error.message)
+            Value.Nil
+
+fn rank_discriminant(value: Value, ctx: EvalContext) -> text:
+    val backend = InterpreterBackendImpl.new()
+    match backend.try_extern_run_abi("rt_enum_discriminant", "", [value], false, ctx):
+        case Some(Ok(Value.Int(n))): "int:" + n.to_text()
+        case Some(Err(error)): "error:" + error.message
+        case _: "unexpected result"
+
+describe "guest enum values returned across module boundaries":
+    it "keeps each declaring provider separate from the caller's local enum":
+        val left = rank_owner_hir("left_rank", 7)
+        val right = rank_owner_hir("right_rank", 42)
+        val caller = rank_owner_hir("caller_rank", 99)
+        val left_value = rank_returned_value(left)
+        val right_value = rank_returned_value(right)
+        val local_value = rank_returned_value(caller)
+        val env = Environment.new()
+        env.register_module(left)
+        env.register_module(right)
+        env.register_module(caller)
+        val ctx = EvalContext(env: env, module: caller, backend: InterpreterBackendImpl.new())
+        expect(rank_discriminant(left_value, ctx)).to_equal("int:7")
+        expect(rank_discriminant(right_value, ctx)).to_equal("int:42")
+        expect(rank_discriminant(local_value, ctx)).to_equal("int:99")
+
+    it "preserves bare display, matching and payload access while refusing a missing owner":
+        val source = "pub enum Marker:\n    Tag(i64)\n\nfn main() -> Marker:\n" +
+            "    match Marker.Tag(17):\n        case Marker.Tag(n): Marker.Tag(n + 1)\n"
+        val parsed = parse_full_frontend(source, "missing_marker.spl", "missing_marker", Logger(level: 0))
+        var lowering = HirLowering.with_filename("missing_marker.spl")
+        val provider = lowering.lower_module(parsed)
+        val carried = rank_returned_value(provider)
+        val backend = InterpreterBackendImpl.new()
+        expect(carried.type_name()).to_equal("Marker")
+        expect(backend.value_to_string(carried)).to_equal("Marker::Tag(18)")
+
+        val decoy_source = "enum Marker:\n    Decoy\n    Tag(i64)\n\nfn main() -> i64:\n    0\n"
+        val decoy_parsed = parse_full_frontend(decoy_source, "decoy.spl", "decoy", Logger(level: 0))
+        var decoy_lowering = HirLowering.with_filename("decoy.spl")
+        val decoy = decoy_lowering.lower_module(decoy_parsed)
+        val missing_env = Environment.new()
+        missing_env.register_module(decoy)
+        val ctx = EvalContext(env: missing_env, module: decoy, backend: backend)
+        expect(rank_discriminant(carried, ctx)).to_start_with("error:missing enum declaration owner")
+        match backend.try_extern_run_abi("rt_enum_payload", "", [carried], false, ctx):
+            case Some(Ok(Value.Int(n))): expect(n).to_equal(18)
+            case _: fail("expected original scalar payload")

@@ -1,0 +1,243 @@
+#!/bin/sh
+# Linux release Stage 2 parse RSS regression, including the Mach-O XRay workload.
+set -eu
+cd "$(dirname "$0")/../.."
+. scripts/lib/host.shs
+root=$(pwd -P)
+BOOTSTRAP_STAGE3_FACADE_PATH="$root/scripts/check/lib/bootstrap-stage3-provenance.shs"
+. "$BOOTSTRAP_STAGE3_FACADE_PATH"
+work=$(mktemp -d "${TMPDIR:-/tmp}/stage2-parse-rss.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+trap 'exit 2' HUP INT TERM
+
+# Reject partial test runs, missing phase instrumentation and rounded-up limits.
+verify_measurement() {
+    printf 'simple-bdd-v1\n%s\n0\n' "$2" >"$work/expected"
+    cmp -s "$work/expected" "$1.result" || return 1
+    awk -v limit="$3" '
+        FILENAME == ARGV[1] {
+            if (FNR != 1 || $0 !~ /^[0-9]+$/ || $0 + 0 <= 0) bad=1
+            peak=$0+0
+            next
+        }
+        # Untimed parse-entry and HIR diagnostics also use this prefix.
+        # Timed marks and any partial instrumentation require all readings.
+        $1 == "[BOOTSTRAP-PHASE]" && ($2 ~ /^\+[0-9]+ms$/ || $3 == "phase2:parse:returned" || /[[:space:]](rss_kib|peak_kib|swap_kib)=/) {
+            # A swapped-out page does not count towards RSS. Require an
+            # explicit zero swap reading at every instrumented phase.
+            peaks=swaps=readings=0
+            for (i=4; i<=NF; i++) {
+                if ($i ~ /^swap_kib=/) {
+                    if ($i != "swap_kib=0") bad=1
+                    swaps++
+                } else if ($i ~ /^peak_kib=/) {
+                    n=substr($i,10)+0
+                    if ($i !~ /^peak_kib=[0-9]+$/ || n<=0) bad=1
+                    if (n>hwm) hwm=n
+                    peaks++
+                } else if ($i ~ /^rss_kib=/) {
+                    current=substr($i,9)+0
+                    if ($i !~ /^rss_kib=[0-9]+$/ || current<=0 || current*1024>=limit) bad=1
+                    readings++
+                }
+            }
+            if (peaks!=1 || swaps!=1 || readings!=1) bad=1
+            if ($3 != "phase2:parse:returned") next
+            if ($4 != "ok=true" || $5 != "errors=0") bad=1
+            for (i=6; i<=NF; i++) if ($i ~ /^(ok|errors)=/) bad=1
+            if (current>rss) rss=current
+        }
+        END {
+            maximum=(peak>hwm ? peak : hwm)
+            printf "parse_return_kib=%d peak_kib=%d limit_bytes=%s time_peak_kib=%d phase_peak_kib=%d\n",rss,maximum,limit,peak,hwm
+            if (bad || peak<=0 || hwm<=0 || rss<=0 || maximum*1024>=limit) exit 1
+        }
+    ' "$1.peak" "$1.log"
+}
+
+hash_file() {
+    hex=$(host_sha256_file "$1") || return 1
+    case "$hex" in *[!0-9a-f]*|"$(printf %064d 0)") return 1 ;; esac
+    test "${#hex}" = 64 || return 1
+    printf "%s\n" "$hex"
+}
+
+verify_inputs() {
+    test "$(hash_file "$1")" = "$2" && test "$(hash_file "$3")" = "$4"
+}
+
+# The deployed Stage 2 may be a copy. Bind the bytes, not its installation path.
+field() {
+    awk -v key="$1=" 'index($0,key)==1 { count++; value=substr($0,length(key)+1) }
+        END { if (count!=1 || value=="") exit 1; print value }' "$2"
+}
+
+producer_snapshot() (
+    parent=$1
+    candidate=$2
+    test -f "$parent" || exit 1
+    test "$(field schema "$parent")" = simple-bootstrap-stage2-parent-provenance-v1 || exit 1
+    test "$(grep '^stage2-provenance:' "$parent")" = 'stage2-provenance: pure-simple' || exit 1
+    case "$(field authority "$parent")" in
+        explicit-full-bootstrap-stage2-trust-root|admitted-pure-simple-runtime-stage2-trust-root) ;;
+        *) exit 1 ;;
+    esac
+    test "$(field candidate_sha256 "$parent")" = "$candidate" || exit 1
+    admission=$(field admission_receipt_path "$parent") || exit 1
+    test -f "$admission" || exit 1
+    admission_hash=$(hash_file "$admission") || exit 1
+    test "$(field admission_receipt_sha256 "$parent")" = "$admission_hash" || exit 1
+    test "$(field schema "$admission")" = simple-bootstrap-stage2-admission-v2 || exit 1
+    test "$(field status "$admission")" = admitted || exit 1
+    test "$(field candidate_sha256 "$admission")" = "$candidate" || exit 1
+    source_path=$(field source_snapshot_path "$admission") || exit 1
+    test -f "$source_path" || exit 1
+    source_hash=$(hash_file "$source_path") || exit 1
+    test "$(field source_snapshot_sha256 "$admission")" = "$source_hash" || exit 1
+    test "$(field source_snapshot_sha256 "$parent")" = "$source_hash" || exit 1
+    bootstrap_stage3_source_snapshot "$work/source-observed" "$3" || exit 1
+    test "$(hash_file "$work/source-observed")" = "$source_hash" || exit 1
+    printf '%s\n' "$source_hash"
+)
+
+if [ "${1:-}" = --selftest ]; then
+    p=$work/fixture
+    printf 'simple-bdd-v1\n2\n0\n' >"$p.result"
+    echo 976562 >"$p.peak"
+    echo '[BOOTSTRAP-PHASE] +8ms phase2:parse:returned ok=true errors=0 rss_kib=483336 peak_kib=483336 swap_kib=0' >"$p.log"
+    verify_measurement "$p" 2 1000000000 >/dev/null
+    reject() {
+        if verify_measurement "$p" "$1" "$2" >/dev/null; then
+            echo "unexpected acceptance: $3" >&2
+            exit 1
+        fi
+    }
+    reject 8 6000000000 partial
+    echo '[BOOTSTRAP-PHASE] +9ms phase2:parse:returned ok=false errors=1 rss_kib=1 peak_kib=483336 swap_kib=0' >>"$p.log"
+    reject 2 1000000000 failed-parse
+    echo '[BOOTSTRAP-PHASE] +8ms phase2:parse:returned ok=true errors=1 rss_kib=1 peak_kib=483336 swap_kib=0' >"$p.log"
+    reject 2 1000000000 parse-errors
+    echo '[BOOTSTRAP-PHASE] +8ms phase2:parse:returned rss_kib=1 peak_kib=483336 swap_kib=0' >"$p.log"
+    reject 2 1000000000 missing-verdict
+    echo '[BOOTSTRAP-PHASE] +8ms phase2:parse:returned ok=true errors=0 rss_kib=483336 peak_kib=483336 swap_kib=0' >"$p.log"
+    echo 976563 >"$p.peak"
+    reject 2 1000000000 over
+    echo 5859375 >"$p.peak"
+    reject 2 6000000000 boundary
+    echo 800000 >"$p.peak"
+    echo '[BOOTSTRAP-PHASE] +8ms phase2:parse:returned ok=true errors=0 rss_kib=6800256 peak_kib=483336 swap_kib=0' >"$p.log"
+    reject 2 1000000000 regression
+    echo '[BOOTSTRAP-PHASE] +8ms phase2:parse:returned ok=true errors=0 rss_kib=0 peak_kib=483336 swap_kib=0' >"$p.log"
+    reject 2 1000000000 zero
+    echo '[BOOTSTRAP-PHASE] +8ms phase2:parse:returned ok=true errors=0 peak_kib=123 swap_kib=0' >"$p.log"
+    reject 2 1000000000 missing
+    mark='[BOOTSTRAP-PHASE] +8ms phase2:parse:returned ok=true errors=0 rss_kib=483336'
+    for fields in 'peak_kib=976563 swap_kib=0' 'peak_kib=bad swap_kib=0' \
+        'peak_kib=1 peak_kib=2 swap_kib=0' 'swap_kib=0' 'peak_kib=483336' \
+        'peak_kib=483336 swap_kib=unknown' 'peak_kib=483336 swap_kib=1' \
+        'peak_kib=483336 swap_kib=0 swap_kib=0'; do
+        echo "$mark $fields" >"$p.log"
+        reject 2 1000000000 "$fields"
+    done
+    echo "$mark peak_kib=900000 swap_kib=0" >"$p.log"
+    measured=$(verify_measurement "$p" 2 1000000000)
+    echo "$measured" | grep -q ' peak_kib=900000 '
+    echo '[BOOTSTRAP-PHASE] +10ms phase3:done rss_kib=1 peak_kib=900000 swap_kib=4' >>"$p.log"
+    reject 2 1000000000 later-swap
+    for fields in 'peak_kib=1200000 swap_kib=4' 'peak_kib=483336 swap_kib=0' ''; do
+        echo "$mark peak_kib=900000 swap_kib=0" >"$p.log"
+        echo "[BOOTSTRAP-PHASE] +10ms phase3:done $fields" >>"$p.log"
+        reject 2 1000000000 "incomplete later phase: $fields"
+    done
+    first=$(hash_file "$p.result")
+    second=$(hash_file "$p.log")
+    verify_inputs "$p.result" "$first" "$p.log" "$second"
+    if verify_inputs "$p.result" "$second" "$p.log" "$second"; then exit 1; fi
+    if verify_inputs "$p.result" "$first" "$p.log" "$first"; then exit 1; fi
+    fixture_root="$work/checkout"
+    for dir in src/compiler src/app src/lib src/os src/runtime src/package_ownership \
+        src/plugins src/compositions examples/10_tooling scripts/bootstrap scripts/check/lib \
+        test/03_system/app/bootstrap_builder/feature test/fixtures/bootstrap_builder; do
+        mkdir -p "$fixture_root/$dir"
+    done
+    printf '%s\n' cli >"$fixture_root/scripts/bootstrap/stage2-build-input-app-dirs.txt"
+    printf '%s\n' 'val answer = 42' >"$fixture_root/src/compiler/fixture.spl"
+    fixture_snapshot="$work/admitted.snapshot"
+    bootstrap_stage3_source_snapshot "$fixture_snapshot" "$fixture_root"
+    candidate=$(hash_file "$p.result")
+    source_hash=$(hash_file "$fixture_snapshot")
+    cat >"$work/admission" <<EOF
+schema=simple-bootstrap-stage2-admission-v2
+status=admitted
+candidate_sha256=$candidate
+source_snapshot_path=$fixture_snapshot
+source_snapshot_sha256=$source_hash
+EOF
+    cat >"$work/parent" <<EOF
+schema=simple-bootstrap-stage2-parent-provenance-v1
+stage2-provenance: pure-simple
+authority=explicit-full-bootstrap-stage2-trust-root
+candidate_sha256=$candidate
+source_snapshot_sha256=$source_hash
+admission_receipt_path=$work/admission
+admission_receipt_sha256=$(hash_file "$work/admission")
+EOF
+    test "$(producer_snapshot "$work/parent" "$candidate" "$fixture_root")" = "$source_hash"
+    refuse_producer() {
+        if producer_snapshot "$1" "$2" "$fixture_root" >/dev/null; then
+            echo "unexpected producer acceptance: $3" >&2
+            exit 1
+        fi
+    }
+    printf '%s\n' 'val answer = 43' >"$fixture_root/src/compiler/fixture.spl"
+    refuse_producer "$work/parent" "$candidate" stale-checkout
+    printf '%s\n' 'val answer = 42' >"$fixture_root/src/compiler/fixture.spl"
+    refuse_producer "$work/parent" "$source_hash" wrong-compiler
+    sed '/^admission_receipt_/d' "$work/parent" >"$work/missing"
+    refuse_producer "$work/missing" "$candidate" missing-admission
+    sed "s/source_snapshot_sha256=.*/source_snapshot_sha256=$candidate/" "$work/parent" >"$work/wrong"
+    refuse_producer "$work/wrong" "$candidate" wrong-snapshot
+    echo "candidate_sha256=$candidate" >>"$work/wrong"
+    sed "s/source_snapshot_sha256=.*/source_snapshot_sha256=$source_hash/" "$work/wrong" >"$work/duplicate"
+    refuse_producer "$work/duplicate" "$candidate" duplicate
+    echo changed >>"$work/admission"
+    refuse_producer "$work/parent" "$candidate" changed-admission
+    host_sed_inplace '$d' "$work/admission"
+    echo changed >>"$fixture_snapshot"
+    refuse_producer "$work/parent" "$candidate" changed-source
+    echo 'PASS Stage 2 parse RSS measurement controls'
+    exit 0
+fi
+
+# The workflow supplies the same Stage 2 executable as the bootstrap planner.
+stage2=${1:?expected a Stage 2 executable}
+test -x "$stage2"
+receipt=$(dirname "$stage2")/stage2-provenance.receipt
+digest=$(hash_file "$stage2")
+snapshot=$(producer_snapshot "$receipt" "$digest" "$root") || {
+    echo 'FAIL Stage 2 producer admission or source snapshot mismatch' >&2
+    exit 1
+}
+revision=$(git rev-parse HEAD)
+printf 'revision=%s stage2_sha256=%s source_snapshot_sha256=%s\n' "$revision" "$digest" "$snapshot"
+
+measure() {
+    p=$work/$1
+    spec=test/01_unit/compiler/backend/$1_spec.spl
+    spec_digest=$(hash_file "$spec")
+    printf 'spec=%s spec_sha256=%s expected_examples=%s\n' "$spec" "$spec_digest" "$2"
+    verify_inputs "$stage2" "$digest" "$spec" "$spec_digest" || { echo "FAIL inputs changed before $spec" >&2; return 1; }
+    rc=0
+    SIMPLE_PHASE_RSS=1 SIMPLE_COMPILER_PHASE_PROFILE=1 SIMPLE_LIB="$PWD/src" \
+        SIMPLE_TEST_RESULT_FILE="$p.result" timeout 600 /usr/bin/time -f '%M' -o "$p.peak" \
+        "$stage2" run --mode=interpreter "$spec" >"$p.log" 2>&1 || rc=$?
+    verify_inputs "$stage2" "$digest" "$spec" "$spec_digest" || { echo "FAIL inputs changed during $spec" >&2; return 1; }
+    if [ "$rc" -ne 0 ] || ! verify_measurement "$p" "$2" "$3"; then
+        echo "FAIL $spec exit=$rc" >&2
+        tail -n 8 "$p.log" >&2
+        return 1
+    fi
+    echo "PASS $spec passed=$2 failed=0"
+}
+measure interpreter_mut_param_copyout_direct 2 1000000000
+measure macho_internal_linker_darwin_flags_xray 8 6000000000

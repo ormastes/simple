@@ -8,6 +8,7 @@ read-only `RunnerTestDb` loading, and end-to-end verdicts through
 `bug_closure_evaluate_v1`.
 """
 
+use test.helpers.closure_worker_fixture.{record_closure_worker_fixture}
 use std.spec.{describe, it, expect, step}
 use std.database.test_extended.database.{TestDatabaseExtended}
 use std.database.test_extended.source_revision.{TestSourceRevision}
@@ -15,7 +16,7 @@ use app.test_runner.nogc_sync_mut.test_db_compat.{RunnerTestDb}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
 use std.nogc_sync_mut.io.file_ops.{file_read}
 use std.common.traceability.case_events.{
-    TraceCaseEvent, TraceCaseFacts, TestBackendName
+    TestBackendName
 }
 use std.common.traceability.test_query.{
     TestLevel, TestCasePath, TestCaseName, TestCaseKey, TestRunId, TestQueryRow,
@@ -64,16 +65,6 @@ fn _find_case_outcome(runs: [app.bug.closure_gate.BugTestRunV1], case_id: text, 
         if r.case_id.value == case_id and r.backend.value == backend_name:
             return Some(r.outcome)
     None
-
-fn _record_events(owner: RunnerTestDb, run_id: text, path: text, case_name: text, outcome: text, backend_name: text):
-    val start_facts = TraceCaseFacts(backend: Some(TestBackendName(value: backend_name)))
-    val events = [
-        TraceCaseEvent(case_name: case_name, phase: "started", outcome: "not_finished", facts: Some(start_facts)),
-        TraceCaseEvent(case_name: case_name, phase: "finished", outcome: outcome)
-    ]
-    match owner.db.record_trace_case_events(run_id, path, events):
-        case Ok(_): pass
-        case Err(reason): fail("record_trace_case_events failed: {reason}")
 
 fn _distinct_run(owner: RunnerTestDb, rev: TestSourceRevision?) -> text:
     val prev = owner.current_run_id
@@ -131,16 +122,15 @@ describe "bug closure TestDB round-trip":
         val db_path = SCRATCH_DIR + "/test_db.sdn"
         var owner = RunnerTestDb(db: TestDatabaseExtended.create(db_path), current_run_id: "")
         val pre_run = _distinct_run(owner, Some(TestSourceRevision(value: OTHER_HEAD)))
-        _record_events(owner, pre_run, "test/repro_spec.spl", "reproduces", "failed", "interpreter")
+        record_closure_worker_fixture(owner, pre_run, [("test/repro_spec.spl", "reproduces", "failed", "interpreter")])
+        val passing = [("test/repro_spec.spl", "reproduces", "passed", "interpreter"),
+            ("test/prevent_spec.spl", "prevents", "passed", "interpreter")]
         val post_run = _distinct_run(owner, Some(TestSourceRevision(value: HEAD)))
-        _record_events(owner, post_run, "test/repro_spec.spl", "reproduces", "passed", "interpreter")
-        _record_events(owner, post_run, "test/prevent_spec.spl", "prevents", "passed", "interpreter")
+        record_closure_worker_fixture(owner, post_run, passing)
         val stale_run = _distinct_run(owner, Some(TestSourceRevision(value: OTHER_HEAD)))
-        _record_events(owner, stale_run, "test/repro_spec.spl", "reproduces", "passed", "interpreter")
-        _record_events(owner, stale_run, "test/prevent_spec.spl", "prevents", "passed", "interpreter")
+        record_closure_worker_fixture(owner, stale_run, passing)
         val dirty_run = _distinct_run(owner, None)
-        _record_events(owner, dirty_run, "test/repro_spec.spl", "reproduces", "passed", "interpreter")
-        _record_events(owner, dirty_run, "test/prevent_spec.spl", "prevents", "passed", "interpreter")
+        record_closure_worker_fixture(owner, dirty_run, passing)
         match owner.save():
             case Ok(_): pass
             case Err(reason): fail("save failed: {reason}")

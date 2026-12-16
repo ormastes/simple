@@ -170,9 +170,10 @@ pub fn mir_shard_hir_residency_weave_violation_v1(shard_armed: bool, aspect_clai
 # So its non-target, non-advice closure rows load interface-only from the HIR
 # cache with no claim race and no reload. This is separate from the MIR shard
 # arm above, which keeps refusing `file-worker-unit` (its claim-time reload is
-# the shard route's own mechanism). Opt-in, unlike the shard arm (default on
-# since 2026-12-07): only "1" arms it (unmeasured and its spec unrun, so it is
-# not a default).
+# the shard route's own mechanism). Only "1" arms it. The default is resolved
+# by file_worker_unit_interface_hir_default_v1: on for a TLDR-import unit, off
+# for a closure-walk unit (SIMPLE_UNIT_TLDR_IMPORTS=0), whose output identity
+# is unmeasured, so that route is opt-in with SIMPLE_FILE_WORKER_INTERFACE_HIR=1.
 pub const FILE_WORKER_INTERFACE_HIR_ENV_V1: text = "SIMPLE_FILE_WORKER_INTERFACE_HIR"
 
 # Resolve per-file unit interface-HIR opt-in flag: explicit
@@ -183,6 +184,28 @@ pub const FILE_WORKER_INTERFACE_HIR_ENV_V1: text = "SIMPLE_FILE_WORKER_INTERFACE
 pub fn file_worker_unit_interface_hir_flag_v1(unit_flag: text, shard_flag: text) -> text:
     if unit_flag != "": return unit_flag
     shard_flag
+
+# Explicit default for the per-file unit flag. `raw_flag` is
+# file_worker_unit_interface_hir_flag_v1(...). Returns the effective flag,
+# unchanged (only an exact "1" arms, so "1 " still refuses flag-off), and
+# where it came from, so a refusal line names why it is off:
+#   explicit            the env set it ("1" arms, anything else refuses)
+#   default-tldr-unit   a TLDR-import unit: on (its imports are placeholders)
+#   default-closure-walk  a closure-walk unit: off until its output identity
+#                       is measured; opt in with SIMPLE_FILE_WORKER_INTERFACE_HIR=1
+#   default-not-unit    not a per-file unit child: off
+pub struct FileWorkerUnitIfaceDefaultV1:
+    flag: text
+    source: text
+
+# reason: driver-internal arm/selection state over raw env values, process flags and source-path text
+@allow(primitive_api)
+pub fn file_worker_unit_interface_hir_default_v1(raw_flag: text, unit_active: bool,
+        unit_tldr_on: bool) -> FileWorkerUnitIfaceDefaultV1:
+    if raw_flag != "": return FileWorkerUnitIfaceDefaultV1(flag: raw_flag, source: "explicit")
+    if not unit_active: return FileWorkerUnitIfaceDefaultV1(flag: "0", source: "default-not-unit")
+    if unit_tldr_on: return FileWorkerUnitIfaceDefaultV1(flag: "1", source: "default-tldr-unit")
+    FileWorkerUnitIfaceDefaultV1(flag: "0", source: "default-closure-walk")
 
 # "" when this per-file unit may hold interface-only HIR for its non-target
 # rows; otherwise the named refusal. `unit_scoped` is
@@ -345,7 +368,7 @@ fn hir_function_body_present_v1(function: HirFunction) -> bool:
 # keys() and values() use the same ordered slots of an unchanged dictionary.
 # Sort the slot indices once. Native copies of SymbolId can have a different
 # address, so looking a key back up can lose a valid decoded row. Preserve
-# the whole module if the snapshots are incomplete or a row really is absent.
+# the whole module if a snapshot is incomplete or its rows do not match the keys.
 # reason: driver-internal arm state selecting the projection keep rule
 @allow(primitive_api)
 pub fn hir_module_interface_only_v1(module: HirModule, keep_forwarders: bool) -> (HirModule, i64):
@@ -364,6 +387,9 @@ pub fn hir_module_interface_only_v1(module: HirModule, keep_forwarders: bool) ->
             hir_interface_projection_row_miss_note_v1(module.name, module.functions.len())
             return (module, -1)
         val function: HirFunction = row.unwrap()
+        if keys[index].id != function.symbol.id:
+            hir_interface_projection_row_miss_note_v1(module.name, module.functions.len())
+            return (module, -1)
         if hir_function_keeps_body_in_module_v1(function, module, generic_owner_methods, keep_forwarders) or
                 not hir_function_body_present_v1(function):
             functions[keys[index]] = function
@@ -387,7 +413,7 @@ pub fn hir_interface_projection_row_misses_v1() -> i64:
 fn hir_interface_projection_row_miss_note_v1(module_name: text, rows: i64):
     _hir_interface_projection_row_misses = _hir_interface_projection_row_misses + 1
     if _hir_interface_projection_row_misses == 1:
-        eprint "[hir-residency] interface projection skipped: functions key without a row module={module_name} rows={rows}; module kept whole"
+        eprint "[hir-residency] interface projection skipped: function key without a matching row module={module_name} rows={rows}; module kept whole"
 
 # ===== imported-callable replicas (replica step 2) ==========================
 #
@@ -425,8 +451,8 @@ pub fn mir_shard_symbol_prune_plan_v1(flag: text) -> [i64]:
     if not flag.starts_with("keep:"): return [0, 0, 0]
     val parts = flag.substring(5).split("/")
     if parts.len() != 2: return [0, 0, 0]
-    val k = parts[0].to_i64() ?? -1
-    val n = parts[1].to_i64() ?? 0
+    val k = parts[0].to_int() ?? -1
+    val n = parts[1].to_int() ?? 0
     if n <= 0 or k < 0 or k >= n: return [0, 0, 0]
     [2, k, n]
 

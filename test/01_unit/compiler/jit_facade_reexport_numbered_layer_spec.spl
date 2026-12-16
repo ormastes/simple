@@ -23,9 +23,8 @@ Audience: compiler engineers maintaining `pipeline::module_loader`.
 Shells out to the seed binary (`SIMPLE_BIN`, default `bin/simple`) because the
 interpreter lane resolves the facade through its own resolver and is always
 correct here -- an in-process assertion is green on a broken loader. The
-oracle is the loud `[jit-fallback] unresolved external symbol` marker the JIT
-prints on stderr, so no environment variable has to reach the child process
-(portable to Windows, where no `env`/`sh` wrapper is available).
+probe requires a positive JIT runtime marker and checks stderr for the
+unresolved-external fallback.
 """
 
 # doc-path: doc/08_tracking/bug/jit_pipeline_loader_skips_plain_package_init_under_numbered_layer_2026-10-30.md
@@ -56,7 +55,8 @@ output is a FAILURE, never a vacuous pass.
 use std.spec.step
 
 use std.spipe.*
-use std.io.{process_run, env_get, env_set}
+use std.io_runtime.{env_get, file_read, file_copy, dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
+use test.helpers.backend_mode_probe.{run_backend_probe, marked_backend_source, backend_probe_matches}
 
 fn simple_binary() -> text:
     var configured = env_get("SIMPLE_BIN") ?? ""
@@ -73,20 +73,29 @@ fn simple_binary() -> text:
 fn fixture_entry() -> text:
     "test/fixtures/jit_facade_reexport_numbered_layer/src/main.spl"
 
-# The test runner exports `SIMPLE_EXECUTION_MODE=interpret` and the child
-# inherits it, which would skip the JIT entirely and make this spec vacuous.
-# Pin the child to the JIT lane through the process environment (a plain
-# env set, no `env`/`sh` wrapper, so it works on Windows too) and restore the
-# runner's value afterwards.
+fn stage_fixture() -> text:
+    val root = "build/test_fixtures/jit-facade-{getpid()}-{time_now_unix_micros()}"
+    val package = "/src/35.sem/pkg_a"
+    expect dir_create_all(root + package)
+    val fixture_root = "test/fixtures/jit_facade_reexport_numbered_layer"
+    for file in ["/__init__.spl", "/inner.spl"]:
+        expect file_copy(fixture_root + package + file, root + package + file)
+    root
+
 fn run_fixture() -> (text, text, i64):
-    val previous = env_get("SIMPLE_EXECUTION_MODE") ?? ""
-    val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
-    env_set("SIMPLE_EXECUTION_MODE", "jit")
-    env_set("SIMPLE_RUST_SEED_WARNING", "0")
-    val result = process_run(simple_binary(), ["run", fixture_entry()])
-    env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
-    env_set("SIMPLE_EXECUTION_MODE", previous)
+    val root = stage_fixture()
+    val result = run_backend_probe(simple_binary(), root + "/src/main.spl", file_read(fixture_entry()), "jit")
+    val _ = dir_remove_all(root)
     result
+
+describe "Numbered facade engine marker":
+    it "keeps the package layout and distinguishes the JIT marker":
+        val root = stage_fixture()
+        expect file_read(root + "/src/35.sem/pkg_a/__init__.spl").contains("facade_f")
+        expect marked_backend_source(file_read(fixture_entry()), "jit").contains("if rt_is_jit_runtime(): print(\"backend=jit\")")
+        expect backend_probe_matches("backend=jit\n41\n", "jit")
+        expect not backend_probe_matches("backend=interpreter\n41\n", "jit")
+        val _ = dir_remove_all(root)
 
 describe "facade re-export through a plain package dir under a numbered layer (JIT lane)":
     # @manual scenario evidence

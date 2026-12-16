@@ -1798,7 +1798,14 @@ impl Lowerer {
             // synthetic parameter as immutable, even for `me` methods.  Once
             // `has_self` is true the mutable implicit-self branch above is not
             // used, so preserve the method contract explicitly here.
-            let param_mutability = if param_idx == 0 && param.name == "self" && f.is_me_method {
+            // A free (module-level) `me` function's receiver is its first
+            // parameter whatever it is named (`me f(w: T)`): position decides,
+            // not the name (ruling on
+            // backend_interp_free_me_receiver_not_named_self_2026-12-15).
+            let is_me_receiver = param_idx == 0
+                && f.is_me_method
+                && (param.name == "self" || (owner_type.is_none() && !f.is_static));
+            let param_mutability = if is_me_receiver {
                 ast::Mutability::Mutable
             } else {
                 param.mutability

@@ -36,37 +36,6 @@ for arg in "$@"; do
     esac
 done
 
-if [ "$SELF_TEST" = "1" ]; then
-    st_dir="$(mktemp -d)" || exit 2
-    trap 'rm -rf "$st_dir"' EXIT
-    cat >"$st_dir/fake_seed.sh" <<'EOF_SEED'
-#!/bin/sh
-echo "WARNING: this Rust-built Simple binary is a bootstrap seed only; do not use it as the normal tool." >&2
-exit 0
-EOF_SEED
-    chmod +x "$st_dir/fake_seed.sh"
-    set +e
-    out="$(SIMPLE_BIN="$st_dir/fake_seed.sh" sh "$0" 2>&1)"
-    rc=$?
-    set -e
-    [ "$rc" -eq 2 ] || { echo "STATUS: FAIL riscv-budget-evidence self-test: seed exited $rc expected 2" >&2; exit 1; }
-    printf '%s\n' "$out" | grep -Fq "bootstrap seed" || { echo "STATUS: FAIL riscv-budget-evidence self-test: missing seed diagnostic" >&2; exit 1; }
-    echo "STATUS: PASS riscv-budget-evidence self-test"
-    exit 0
-fi
-
-require_self_hosted "$SIMPLE_BIN" "riscv-budget-evidence"
-SIMPLE_BIN="$SELF_HOSTED_BIN"
-
-check_contains() {
-    file="$1"
-    needle="$2"
-    if ! grep -Fq "$needle" "$file"; then
-        echo "FAIL: $file missing $needle" >&2
-        exit 1
-    fi
-}
-
 value_for() {
     file="$1"
     key="$2"
@@ -93,12 +62,73 @@ check_report() {
         [ "$source" = "vivado" ] || { echo "FAIL: $report is not Vivado-derived" >&2; exit 1; }
     fi
 
+    # A shell integer comparison returns status 2 on malformed input.
+    # In an if condition that silently skips the budget failure branch.
+    for metric in "$actual_luts" "$actual_mhz" "$max_luts" "$target_mhz"; do
+        case "$metric" in
+            ''|*[!0-9]*)  echo "FAIL: $lane invalid budget integer: $metric" >&2; exit 1 ;;
+        esac
+        if ! [ "$metric" -ge 0 ] 2>/dev/null; then
+            echo "FAIL: $lane invalid budget integer: $metric" >&2
+            exit 1
+        fi
+    done
     if [ "$actual_luts" -gt "$max_luts" ]; then
         echo "FAIL: $lane actual_luts=$actual_luts exceeds max_luts=$max_luts" >&2
         exit 1
     fi
     if [ "$actual_mhz" -lt "$target_mhz" ]; then
         echo "FAIL: $lane actual_mhz=$actual_mhz below target_mhz=$target_mhz" >&2
+        exit 1
+    fi
+}
+
+if [ "$SELF_TEST" = "1" ]; then
+    st_dir="$(mktemp -d)" || exit 2
+    trap 'rm -rf "$st_dir"' EXIT
+    cat >"$st_dir/fake_seed.sh" <<'EOF_SEED'
+#!/bin/sh
+echo "WARNING: this Rust-built Simple binary is a bootstrap seed only; do not use it as the normal tool." >&2
+exit 0
+EOF_SEED
+    chmod +x "$st_dir/fake_seed.sh"
+    set +e
+    out="$(SIMPLE_BIN="$st_dir/fake_seed.sh" sh "$0" 2>&1)"
+    rc=$?
+    set -e
+    [ "$rc" -eq 2 ] || { echo "STATUS: FAIL riscv-budget-evidence self-test: seed exited $rc expected 2" >&2; exit 1; }
+    printf '%s\n' "$out" | grep -Fq "bootstrap seed" || { echo "STATUS: FAIL riscv-budget-evidence self-test: missing seed diagnostic" >&2; exit 1; }
+    REPORT_DIR="$st_dir"
+    REQUIRE_VIVADO=0
+    sample() {
+        printf 'actual_luts = %s\nactual_mhz = %s\n' "$1" "$2" > "$REPORT_DIR/rv32_synth.sdn"
+        check_report rv32 25000 50
+    }
+    sample 25000 50
+    reject_sample() {
+        if (sample "$1" "$2") > "$st_dir/log" 2>&1; then
+            echo "FAIL: accepted invalid budget $1 $2" >&2
+            exit 1
+        fi
+        grep -Fq "$3" "$st_dir/log"
+    }
+    reject_sample 25001 50 exceeds
+    reject_sample 20000 49 below
+    reject_sample invalid 50 'invalid budget integer'
+    reject_sample 20000 50MHz 'invalid budget integer'
+    reject_sample 999999999999999999999999 55 'invalid budget integer'
+    echo "STATUS: PASS riscv-budget-evidence self-test"
+    exit 0
+fi
+
+require_self_hosted "$SIMPLE_BIN" "riscv-budget-evidence"
+SIMPLE_BIN="$SELF_HOSTED_BIN"
+
+check_contains() {
+    file="$1"
+    needle="$2"
+    if ! grep -Fq "$needle" "$file"; then
+        echo "FAIL: $file missing $needle" >&2
         exit 1
     fi
 }

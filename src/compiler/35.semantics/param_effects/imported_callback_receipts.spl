@@ -12,7 +12,7 @@ use compiler.hir.hir_lowering.module_surface_types.{ModuleSurface}
 use compiler.hir.hir_lowering.module_surface_source_identity.{module_surface_canonical_path}
 use compiler.hir.hir_function_record_identity_v1.{hir_complete_function_digest_v1}
 use compiler.common.cache.canonical_identity.{canon_str, canon_nat}
-use compiler.semantics.param_effects.callback_contracts.{checked_sync_callback_slots}
+use compiler.semantics.param_effects.callback_contracts.{checked_sync_callback_slots, checked_sync_callback_regions}
 use std.common.crypto.sha256.{sha256_text}
 
 pub struct ImportedCallbackReceiptV1:
@@ -115,7 +115,11 @@ pub fn verified_imported_callback_receipts(consumer: HirModule, providers: [HirM
             var imported_signature = ""
             match symbol.type_:
                 case Some(type_): imported_signature = callback_type_identity(type_)
-                case None: pass
+                case None:
+                    if val declared_params = symbol.declared_param_types_v1:
+                        val unit_ret = HirType(kind: HirTypeKind.Unit, span: symbol.span)
+                        val unit_sig = HirType(kind: HirTypeKind.Function(declared_params, unit_ret, []), span: symbol.span)
+                        imported_signature = callback_type_identity(unit_sig)
             if imported_signature != signature: continue
             val body = hir_complete_function_digest_v1(function)
             if body == "": continue
@@ -130,3 +134,22 @@ pub fn verified_imported_callback_slots(consumer: HirModule, providers: [HirModu
     for receipt in verified_imported_callback_receipts(consumer, providers, surfaces):
         slots[receipt.consumer_symbol] = receipt.callback_slots
     slots
+
+@allow(primitive_api)
+# reason: HIR symbol IDs and callback parameter slot positions are canonical integer indices
+pub fn verified_imported_callback_regions(consumer: HirModule, providers: [HirModule], surfaces: [ModuleSurface]) -> {i64: {i64: [i64]}}:
+    var regions: {i64: {i64: [i64]}} = {}
+    for receipt in verified_imported_callback_receipts(consumer, providers, surfaces):
+        var matched_provider: HirModule? = None
+        var matches = 0
+        for candidate_provider in providers:
+            val provider: HirModule = candidate_provider
+            if provider.nogc_strict and provider.nogc_param_effects_checked and module_surface_canonical_path(provider.path) == receipt.provider_path:
+                matched_provider = Some(provider)
+                matches = matches + 1
+        if matches != 1: continue
+        if val owner = matched_provider:
+            val owner_regions = checked_sync_callback_regions(owner)
+            if owner_regions.contains_key(receipt.provider_symbol):
+                regions[receipt.consumer_symbol] = owner_regions[receipt.provider_symbol]
+    regions

@@ -1,0 +1,63 @@
+# @tag:in-development
+# Remove the in-development tag after a shared seed redeploy that contains the
+# class-alias planner fix (the deployed Dec 12 seed predates the planner: 0/5).
+# @tag:system,compiler
+# Tracks: doc/08_tracking/bug/db/stored_array_copy_planner_class_field_aliasing_2026-12-15.sdn
+"""
+Stored array copy vs class-field aliasing (compiled lane).
+
+`stored_array_copy.rs` (Rust seed MIR) elides the value copy of a stored
+array place when no later write can reach it. Its path check treats two
+different field paths below one root as disjoint storage. That holds for
+value structs, not for class-typed fields that hold the SAME object:
+`Renderer(live: px, shadow: px)` makes `r.shadow.data` and `r.live.data` one
+array, so a write through either must not show in a snapshot of the other.
+
+In-runner `it` bodies were observed to keep value semantics (4/4) on a
+seed whose `run` gives 99s, so the scenarios run in a child `run` of the
+binary under test (the compiled lane the planner feeds). The controls write
+the stored field itself without aliasing and pass on any seed carrying the
+planner.
+"""
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.io.file_ops.{file_exists}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+
+val FIXTURE: text = "test/03_system/compiler/fixtures/stored_array_class_field_alias/main.spl"
+
+fn simple_binary() -> text:
+    val configured = env_get("SIMPLE_BIN") ?? ""
+    if configured != "" and file_exists(configured):
+        return configured
+    if val Some(exe) = self_exe_path():
+        return exe
+    "bin/simple"
+
+fn run_fixture() -> text:
+    val (out, err, code) = process_run(simple_binary(), ["run", FIXTURE])
+    if code != 0:
+        print out
+        print err
+    out
+
+describe "stored array snapshot through an aliased class field":
+    it "keeps the snapshot when the stored field itself is written":
+        val out = run_fixture()
+        expect(out).to_contain("control_direct=91")
+        expect(out).to_contain("control_method=91")
+
+    it "keeps the snapshot when a method writes the aliasing field":
+        expect(run_fixture()).to_contain("alias_method=91")
+
+    it "keeps the snapshot when the call site writes the aliasing field":
+        expect(run_fixture()).to_contain("alias_direct=91")
+
+    it "keeps the snapshot when another local holding the object writes it":
+        expect(run_fixture()).to_contain("alias_other_holder=91")
+
+    it "keeps the snapshot when a global holding the object is written":
+        val out = run_fixture()
+        expect(out).to_contain("alias_global=91")
+        expect(out).to_contain("alias_global_method=91")

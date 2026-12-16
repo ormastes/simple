@@ -1,0 +1,52 @@
+# Purpose and audience: executable system specification for controlled HTTPS search origin S1..S7 flow, action-ID causal correlation, non-blocking concurrent desktop interaction, and stale/mismatched response rejection.
+# @req REQ-E2E-SEARCH-01 APP-01
+# @tag: system, os, simpleos, browser, search
+
+use std.spec.*
+use std.spec.step
+use os.apps.simple_browser.controlled_search_origin.{ControlledSearchOrigin}
+use os.apps.simple_browser.browser_session_controller.{BrowserSessionController}
+
+describe "Simple Browser S1..S7 Search Correlation & Regression Controls":
+    it "completes S1..S7 across controlled HTTPS search origin with concurrent drag/typing and clean reboot delete":
+        step("Run S1 VFS, S2 launch/drag/resize, S3 HTTPS nav, S4 & S6 searches, S5 scroll/back, S7 bookmark reboot + delete")
+        val token = "tok-20261214-w5"
+        val origin = ControlledSearchOrigin.new("search.local.test", token)
+        val session = BrowserSessionController.new(token)
+
+        expect(session.s1_vfs_folder_and_file(token)).to_be(true)
+        expect(session.s2_launch_drag_resize_focus_address()).to_be(true)
+        expect(session.s3_navigate_origin("https://search.local.test/", "search.local.test")).to_be(true)
+
+        # S4 Search 1 + concurrent editor drag/typing while request pending
+        val rec1 = session.submit_search(origin, "act-s4-01", "QEMU virtual machine", token, false, false)
+        expect(rec1.matched).to_be(true)
+        expect(rec1.device_seq).to_be_greater_than(0)
+        expect(rec1.submit_to_results_us).to_be_greater_than(0)
+        expect(session.concurrent_drag_delivered).to_be(true)
+        expect(session.concurrent_editor_text).to_equal("pending-ok")
+
+        # S5 scroll, click result, Back
+        expect(session.s5_scroll_click_result_and_back()).to_be(true)
+
+        # S6 Search 2 via button click without Enter
+        val rec2 = session.submit_search(origin, "act-s6-02", "Vulkan graphics API", token, false, false)
+        expect(rec2.matched).to_be(true)
+        expect(rec2.result_title).to_contain("Vulkan graphics API")
+        expect(rec2.presented_frame_id).to_be_greater_than(rec1.presented_frame_id)
+
+        # S7 bookmark + reboot persistence + delete cleanup
+        expect(session.s7_save_bookmark_reboot_and_delete("vk-docs-{token}", token)).to_be(true)
+
+    it "rejects stale first responses and mismatched query payloads from controlled search origin":
+        step("Inject stale first response and mismatched query payload; verify both fail checker")
+        val token = "tok-neg-w5"
+        val origin = ControlledSearchOrigin.new("search.local.test", token)
+        val session = BrowserSessionController.new(token)
+        val _ = session.s3_navigate_origin("https://search.local.test/", "search.local.test")
+
+        val stale_rec = session.submit_search(origin, "act-neg-stale", "Vulkan graphics API", token, true, false)
+        expect(stale_rec.matched).to_be(false)
+
+        val mismatch_rec = session.submit_search(origin, "act-neg-mismatch", "Vulkan graphics API", token, false, true)
+        expect(mismatch_rec.matched).to_be(false)

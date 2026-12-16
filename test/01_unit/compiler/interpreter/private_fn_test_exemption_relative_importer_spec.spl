@@ -1,0 +1,96 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-UNIT
+
+"""
+## Purpose and audience
+
+Purpose: pin that the interpreter applies the test-file private-access
+exemption (owner decision 2026-11-13: tests may access private) to an entry
+file run by a cwd-relative path, as the JIT lane already does.
+Audience: compiler engineers maintaining `interpreter_module/module_loader.rs`.
+
+## Operator workflow
+
+1. Run `bin/simple test test/01_unit/compiler/interpreter/private_fn_test_exemption_relative_importer_spec.spl`.
+2. Both scenarios must pass; a failure means the lanes disagree again.
+
+## Compatibility and limitations
+
+Shells out (`sh -c "cd <fixture dir> && ..."`) to the seed binary
+(`SIMPLE_BIN`, default `bin/simple`, made absolute against the spec's cwd),
+because the bug only shows when the importer path has no directory part.
+"""
+
+# doc-path: doc/08_tracking/bug/db/interpreter_private_fn_test_exemption_relative_importer_2026-12-15.sdn
+# @manual: primary
+
+"""
+# Private-fn test exemption for a cwd-relative importer
+
+Bug: doc/08_tracking/bug/db/interpreter_private_fn_test_exemption_relative_importer_2026-12-15.sdn
+
+`check_private_use_names` decided the exemption with `is_test_caller` on the
+RAW importer path: `main_flat.spl` (run from its own directory) has no `test/`
+component and an empty parent, so the interpreter refused `qa_make` while the
+JIT (absolute importer paths) ran the program.
+"""
+use std.spec.step
+
+use std.spipe.*
+use std.io_runtime.{env_get, cwd_process}
+use app.io.process_ops.{process_run_timeout}
+
+fn simple_binary() -> text:
+    var configured = env_get("SIMPLE_BIN") ?? ""
+    if configured == "":
+        configured = env_get("SIMPLE_BINARY") ?? ""
+    if configured == "":
+        configured = "bin/simple"
+    if configured.starts_with("/"):
+        return configured
+    cwd_process() + "/" + configured
+
+fn run_in(rel_dir: text, entry: text, mode: text) -> (text, text, i64):
+    val dir = cwd_process() + "/" + rel_dir
+    val script = "cd '" + dir + "' && SIMPLE_EXECUTION_MODE=" + mode + " '" + simple_binary() + "' run " + entry
+    process_run_timeout("sh", ["-c", script], 300000)
+
+fn run_from_fixture_dir(mode: text) -> (text, text, i64):
+    run_in("test/fixtures/same_name_class/body", "main_flat.spl", mode)
+
+# Importer and private module in DIFFERENT directories: only the test-file
+# exemption (not the same-directory sibling rule) can admit the import.
+fn run_cross_dir(mode: text) -> (text, text, i64):
+    run_in("test/fixtures/private_fn_relative_importer/entry", "main.spl", mode)
+
+describe "private fn import from a cwd-relative test entry":
+    # @manual scenario evidence
+
+    it "interpreter lane runs it (test exemption applies)":
+        # @req: REQ-SSPEC-UNIT
+        val (stdout, stderr, code) = run_from_fixture_dir("interpret")
+        expect((stdout + stderr).contains("is not visible to")).to_equal(false)
+        expect(code).to_equal(0)
+        expect(stdout.contains("flat apx=3 bpx=5 abox=104 bbox=206")).to_equal(true)
+
+    it "JIT lane agrees":
+        # @req: REQ-SSPEC-UNIT
+        val (stdout, stderr, code) = run_from_fixture_dir("jit")
+        expect(code).to_equal(0)
+        expect(stdout.contains("flat apx=3 bpx=5 abox=104 bbox=206")).to_equal(true)
+
+describe "private fn import from a cwd-relative test entry in another directory":
+    # @manual scenario evidence
+
+    it "interpreter lane admits it by the test exemption alone":
+        # @req: REQ-SSPEC-UNIT
+        val (stdout, stderr, code) = run_cross_dir("interpret")
+        expect((stdout + stderr).contains("is not visible to")).to_equal(false)
+        expect(code).to_equal(0)
+        expect(stdout.contains("priv=42")).to_equal(true)
+
+    it "JIT lane agrees":
+        # @req: REQ-SSPEC-UNIT
+        val (stdout, stderr, code) = run_cross_dir("jit")
+        expect(code).to_equal(0)
+        expect(stdout.contains("priv=42")).to_equal(true)

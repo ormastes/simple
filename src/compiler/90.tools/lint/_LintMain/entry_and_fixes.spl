@@ -59,6 +59,7 @@ use compiler.semantics.lint.semantic_api.package_manifest.{semantic_api_manifest
 use compiler.tools.fix.rules.impl_.lint_allow.{lines_allow_rule, line_is_allowed}
 use compiler.semantics.lint.param_tag.{check_attribute_tags_source}
 use compiler.semantics.lint.option_me_call.{check_option_me_call_source, OptionMeCallWarning}
+use compiler.semantics.lint.fn_self_mutation.{check_fn_self_mutation_source}
 use compiler.semantics.lint.required_comment.{check_required_comment, required_comment_source_may_match}
 use compiler.semantics.lint.implementation_comment.{check_implementation_comments_v1, ChangedLineRange}
 use compiler.common.assurance.mc_exceptions.{mc_exception_report_line}
@@ -141,6 +142,20 @@ fn _append_option_me_results(
         results.push(LintRunResult.new(path, warning.line_num, 0, lint))
     results
 
+fn _append_fn_self_results(
+    config: LintConfig, path: String, content: String, initial_results: [LintRunResult]
+) -> [LintRunResult]:
+    """W-FN-SELF-STORE / W-FN-SELF-MUTATOR / W-FN-SELF-CLASS-STORE (fn-self ruling 2026-12-14)."""
+    var results = initial_results
+    for warning in check_fn_self_mutation_source(path, content):
+        val policy = lint_policy_decision(
+            config, warning.code, LintLevel.Warn, LintEvidenceTier.SourcePattern)
+        if not policy.keep: continue
+        val message = "{warning.message} — {warning.hint}"
+        val lint = LintDiag.new(warning.code, policy.level, LintCategory.Correctness, message)
+        results.push(LintRunResult.new(path, warning.line_num, 0, lint))
+    results
+
 fn lint_cli_source(linter: Linter, path: String, content: String) -> [LintRunResult]:
     val previous_parse_error = parser_has_errors()
     var results = linter.lint_source_for_parsed_append(path, content)
@@ -161,6 +176,8 @@ fn lint_cli_source(linter: Linter, path: String, content: String) -> [LintRunRes
         val _ = lint_admit_and_record_v1(file_config, "any_receiver_use")
         if lint_admit_and_record_v1(file_config, "option_me_call"):
             results = _append_option_me_results(file_config, path, content, results)
+        if lint_admit_and_record_v1(file_config, "fn_self_mutation"):
+            results = _append_fn_self_results(file_config, path, content, results)
         linter.release_combined_lint_view()
         return results
 
@@ -544,6 +561,8 @@ fn lint_cli_append_parsed_results(
             val message = "{warning.message} — {warning.hint}"
             val lint = LintDiag.new(warning.code, level, LintCategory.Correctness, message)
             results.push(LintRunResult.new(path, warning.line_num, 0, lint))
+    if lint_admit_and_record_v1(config, "fn_self_mutation"):
+        results = _append_fn_self_results(config, path, content, results)
     if run_impc:
         val (impc_ranges, impc_whole) = _lint_impc_scope_from_env()
         if impc_whole or impc_ranges.len() > 0:

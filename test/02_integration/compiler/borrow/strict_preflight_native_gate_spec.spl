@@ -1,0 +1,139 @@
+"""
+# Strict Ownership Preflight and Native Lifecycle Gate Specification
+
+Integration check running a real `@no_gc(strict)` short-borrow + lease +
+call-scoped runtime pin program through BOTH `P1-seed-interpreter` and
+`P3-llvm-aot` (`rc.75 native-build`) via `engine_differential_runner`, and
+verifying fail-closed driver rejection on an invalid strict module (`BOR-18..22`, `BOR-26`).
+
+@cover src/lib/nogc_sync_mut/ptr/pin.spl
+@cover src/lib/nogc_sync_mut/ptr/lease.spl
+@cover src/compiler/80.driver/driver_hir_pipeline_support.spl
+"""
+
+use std.spec
+use std.spec.step
+use test.helpers.engine_differential_runner.{
+    default_p1_p3_engines_v1, run_differential_source_with_roots_v1
+}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_modes.{CompileMode}
+use compiler.common.driver_core_types.{SourceFile, CompileResult, driver_core_compile_options_default}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_types.{HirModule}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.driver.driver_hir_pipeline_support.{driver_admit_nogc_param_effects_v1}
+use compiler.driver.driver_types.{CompileContext}
+use compiler.driver.driver_compiler_type.{CompilerDriver}
+use compiler.driver.driver.*
+use test.helpers.module_surface_owner_fixture.{module_surfaces_from_test_modules}
+
+fn _native_gate_strict_source() -> text:
+    val lines = [
+        r"use std.nogc_sync_mut.ptr.weak.{weak_register, weak_reset, weak_create, weak_upgrade_owned, weak_invalidate}",
+        r"use std.nogc_sync_mut.ptr.lease.{lease_with_view_result, lease_view_read, lease_release}",
+        r"use std.nogc_sync_mut.ptr.pin.{pin_table_reset, pin_resource_acquire, pin_resource_release, pin_token_read, pin_with_foreign_borrow_result, pin_blocked_release_count}",
+        "",
+        "fn sum_short(values: [i64]) -> i64:",
+        "    val total: i64 = values[0] + values[1]",
+        "    total",
+        "",
+        "fn main() -> i64:",
+        "    var arr: [i64] = []",
+        "    val x: i64 = 14i64",
+        "    val y: i64 = 28i64",
+        "    arr.push(x)",
+        "    arr.push(y)",
+        "    val s1: i64 = sum_short(arr)",
+        "    val s2: i64 = arr.len()",
+        "    weak_reset()",
+        "    val tid: i64 = weak_register(100i64)",
+        "    val wr = weak_create(tid)",
+        "    var lval: i64 = -1i64",
+        "    var rel_ok: bool = false",
+        "    if val lease = weak_upgrade_owned(wr):",
+        "        val lr = lease_with_view_result(lease, \\v:",
+        "            match lease_view_read(v):",
+        "                case Some(n): Ok(n + 5i64)",
+        "                case None: Err(\"bad\")",
+        "        )",
+        "        match lr:",
+        "            case Ok(v): lval = v",
+        "            case Err(_): lval = -2i64",
+        "        rel_ok = lease_release(lease)",
+        "    weak_invalidate(tid)",
+        "    pin_table_reset()",
+        "    val h = pin_resource_acquire(50i64)",
+        "    val pok = pin_with_foreign_borrow_result(h, \\t:",
+        "        val _blocked = pin_resource_release(h)",
+        "        match pin_token_read(t):",
+        "            case Some(n): Ok(n + 7i64)",
+        "            case None: Err(\"bad\")",
+        "    )",
+        "    var pok_val: i64 = -1i64",
+        "    match pok:",
+        "        case Ok(v): pok_val = v",
+        "        case Err(_): pok_val = -2i64",
+        "    val perr = pin_with_foreign_borrow_result(h, \\t: Err(\"fail\"))",
+        "    val prel: bool = pin_resource_release(h)",
+        "    print(\"s1=\" + s1.to_text() + \",s2=\" + s2.to_text() + \",l=\" + lval.to_text() + \",rel=\" + rel_ok.to_text() + \",pok=\" + pok_val.to_text() + \",perr=\" + perr.is_err().to_text() + \",prel=\" + prel.to_text() + \",blk=\" + pin_blocked_release_count().to_text())",
+        "    val code: i64 = 0i64",
+        "    code"
+    ]
+    lines.join("\n") + "\n"
+
+describe "Strict Preflight and Native Lifecycle Gate":
+    """Verifies P1/P3 parity for strict pinning + leases and fail-closed rejection."""
+
+    it "executes strict short-borrow, lease, and pin lifecycles identically on P1 and P3 native":
+        step("Run strict program on P1-seed-interpreter and P3-llvm-aot (rc.75)")
+        val expected = "s1=42,s2=2,l=105,rel=true,pok=57,perr=true,prel=true,blk=1"
+        val report = run_differential_source_with_roots_v1(
+            _native_gate_strict_source(),
+            0,
+            expected,
+            default_p1_p3_engines_v1(),
+            ["src/lib/nogc_sync_mut/ptr"]
+        )
+        expect(report.mismatch_reason).to_equal("")
+        expect(report.parity_ok).to_equal(true)
+        expect(report.outcomes.len()).to_equal(2)
+        expect(report.outcomes[1].artifact_sha256.len()).to_equal(64)
+
+    it "refuses execution entry when a strict dependency fails ownership preflight":
+        step("Assemble strict invalid dependency + legacy entry and assert BorrowError before run")
+        val entry_src = "fn main() -> i64:\n    print(\"OWNERSHIP-ENTRY-MUST-NOT-RUN\")\n    0\n"
+        val bad_src = "@no_gc(strict)\nfn main() -> i64:\n    val owner = [1, 2]\n    val moved = owner\n    owner[0]\n"
+        val ep = parse_full_frontend(entry_src, "testdata/entry_gate.spl", "entry_gate", Logger(level: 0))
+        val bp = parse_full_frontend(bad_src, "testdata/bad_dep.spl", "bad_dep", Logger(level: 0))
+        val srcs = [
+            SourceFile(path: "testdata/entry_gate.spl", content: entry_src, module_name: "entry_gate"),
+            SourceFile(path: "testdata/bad_dep.spl", content: bad_src, module_name: "bad_dep")
+        ]
+        val reg = module_surfaces_from_test_modules({"entry_gate": ep, "bad_dep": bp}, srcs).unwrap()
+        var le = HirLowering.with_filename("testdata/entry_gate.spl")
+        le.module_surfaces = reg
+        var lb = HirLowering.with_filename("testdata/bad_dep.spl")
+        lb.module_surfaces = reg
+        val he: HirModule = le.lower_module(ep)
+        val hb: HirModule = lb.lower_module(bp)
+
+        var opts = driver_core_compile_options_default()
+        opts.mode = CompileMode.Interpret
+        val admit_ctx = CompileContext.create(opts)
+        admit_ctx.hir_modules = {"bad_dep": hb}
+        admit_ctx.validation_module_array = [hb]
+        driver_admit_nogc_param_effects_v1(admit_ctx, reg.surfaces)
+        expect(admit_ctx.error_count_value).to_equal(0)
+
+        var driver = CompilerDriver.create(opts)
+        driver.ctx.hir_modules["entry_gate"] = he
+        driver.ctx.hir_modules["bad_dep"] = admit_ctx.hir_modules["bad_dep"]
+        driver.ctx.nogc_source_authorities = admit_ctx.nogc_source_authorities
+        driver.ctx.sources = srcs
+        match driver.interpret_pipeline():
+            case CompileResult.BorrowError(errors):
+                expect(errors.join("\n")).to_contain("Use of moved value")
+            case _: fail("invalid strict dependency must refuse execution before entry runs")

@@ -1,5 +1,5 @@
 use std.spec.*
-use app.cli.shard_mem_clamp.{shard_hir_worker_price_note_v1, shard_worker_estimate_kib_v1, shard_pool_live_estimate_kib_v1}
+use app.cli.shard_mem_clamp.{shard_hir_worker_price_note_v1, shard_worker_estimate_kib_v1, shard_pool_live_estimate_kib_v1, shard_mem_available_kb_from_field}
 
 describe "HIR worker admission diagnostics":
     it "explains a recorded peak that outranks the requested floor":
@@ -20,3 +20,16 @@ describe "HIR worker admission diagnostics":
         val price = shard_pool_live_estimate_kib_v1(12000000, 9958906, 9958906, 0, 3407872, 9000000)
         val note = shard_hir_worker_price_note_v1(3407872, 9958906, "hir-shard.key.peak_kib", price)
         expect(note).to_contain("measured_kib=12448632 budget_kib=9000000")
+
+    it "keeps a large persisted peak conservative when the margin would overflow":
+        val max_price = 9223372036854775807
+        val last_safe = shard_mem_available_kb_from_field("7378697629483820646")
+        val first_overflow = shard_mem_available_kb_from_field("7378697629483820647")
+        val max_record = shard_mem_available_kb_from_field("9223372036854775807")
+        expect(first_overflow).to_equal(last_safe + 1)
+        expect(max_record).to_equal(max_price)
+        expect(shard_worker_estimate_kib_v1(12000000, [last_safe - 1], 3407872)).to_equal(max_price - 1)
+        expect(shard_worker_estimate_kib_v1(12000000, [last_safe], 3407872)).to_equal(max_price)
+        expect(shard_worker_estimate_kib_v1(12000000, [first_overflow], 3407872)).to_equal(max_price)
+        expect(shard_worker_estimate_kib_v1(12000000, [max_record], 3407872)).to_equal(max_price)
+        expect(shard_pool_live_estimate_kib_v1(12000000, max_record, 0, 0, 3407872, 9000000)).to_equal(9000000)

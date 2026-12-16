@@ -1,0 +1,37 @@
+use std.spec.{describe, it, expect, fail}
+use std.io_runtime.{file_read}
+use compiler.loader.module_resolver.types.{ModuleResolver, ModulePath, moduleresolver_new}
+use compiler.loader.module_resolver.resolution
+
+describe "ModuleResolver cache receiver":
+    it "publishes cache updates through each mutating caller":
+        val source = file_read("src/compiler/99.loader/module_resolver/resolution.spl")
+        for name in ["resolve", "cached_dir_list", "pruned_tier_import_exists_v1", "tiers_for_import_v1", "clear_cache", "tier_warn_mode", "record_tier_module", "collect_tier_modules", "build_tier_multiplicity", "collect_lib_root_modules", "maybe_warn_tier_ambiguity", "resolve_from_base", "find_numbered_dir"]:
+            expect(source).to_contain("    me " + name + "(")
+        expect(source).to_contain("    fn tier_import_cache_key_v1(")
+
+    it "caches a directory once and invalidates directory and tier state together":
+        var resolver = moduleresolver_new(".", "src")
+        val first = resolver.cached_dir_list("src")
+        expect(first.len()).to_be_greater_than(0)
+        expect(resolver.cached_dir_list("src")).to_equal(first)
+        expect(resolver.dir_list_call_count).to_equal(1)
+        resolver.record_tier_module("fixture", "common")
+        expect(resolver.tier_multiplicity["fixture"]).to_equal(["common"])
+        resolver.clear_cache()
+        expect(resolver.dir_list_call_count).to_equal(0)
+        expect(resolver.dir_cache.len()).to_equal(0)
+        expect(resolver.tier_multiplicity.len()).to_equal(0)
+
+    it "reuses a successful resolution until the caller clears the cache":
+        var resolver = moduleresolver_new(".", "src")
+        val path = ModulePath(segments: ["compiler", "common", "error_codes"])
+        for attempt in 0..2:
+            match resolver.resolve(path, "src/example.spl"):
+                Ok(resolved): expect(resolved.path).to_end_with("common/error_codes.spl")
+                Err(_): fail("compiler error codes module did not resolve")
+        expect(resolver.resolve_count).to_equal(2)
+        expect(resolver.cache_hit_count).to_equal(1)
+        resolver.clear_cache()
+        expect(resolver.resolution_cache.len()).to_equal(0)
+        expect(resolver.cache_hit_count).to_equal(0)

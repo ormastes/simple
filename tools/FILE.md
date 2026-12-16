@@ -18,6 +18,7 @@ compiler or stdlib). Enforced by `scripts/check-workspace-root-guard.shs`.
 | `lsp-mcp-registry` | LSP MCP server registry metadata |
 | `mcp-registry` | MCP server registry metadata |
 | `node-render-bitmap` | Node.js render-to-bitmap harness |
+| `parity` | Generate and verify the Chrome component renderer fixture manifest |
 | `pixel_compare` | Pixel comparison tool |
 | `ref_crypto` | Reference crypto implementations |
 | `tauri-live-bitmap` | Tauri live-bitmap capture harness (WKWebView snapshot backend) |

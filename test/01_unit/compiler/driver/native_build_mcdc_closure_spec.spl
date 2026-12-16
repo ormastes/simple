@@ -1,5 +1,7 @@
 use std.spec
-use app.io._CliCompile.native_build_mcdc_closure.{native_build_mcdc_closure_spec_v1}
+use app.io._CliCompile.native_build_mcdc_closure.{native_build_mcdc_closure_spec_v1, native_build_mcdc_owner_unadmitted_error_v1,
+    native_build_mcdc_owner_closure_v1, native_build_mcdc_owner_extra_roots_v1}
+use std.io_runtime.{cwd_process}
 
 # A frozen preclosed request (closure_walks=0) skips the pipeline closure scan
 # that admits the MC/DC probe owner as a synthetic edge, so the CLI entry walk
@@ -21,3 +23,40 @@ describe "native-build MC/DC probe owner closure spec":
         expect(native_build_mcdc_closure_spec_v1("off")).to_equal("")
         expect(native_build_mcdc_closure_spec_v1("")).to_equal("")
         expect(native_build_mcdc_closure_spec_v1("bogus")).to_equal("")
+
+    it "refuses an unresolved probe owner at walk time instead of at link":
+        """An entry built with explicit --source roots that exclude src/lib
+        cannot reach the owner; the walk used to drop the edge silently and the
+        link failed on the configure symbol
+        (seed_efa9a1b_native_build_mcdc_probe_link_undefined_2026-12-15)."""
+        val err = native_build_mcdc_owner_unadmitted_error_v1(
+            "std.nogc_sync_mut.mcdc.static_probe", "", ["/w/build/test-artifacts/fx"])
+        expect(err.starts_with("MCDC-E-PROBE-OWNER-UNADMITTED:")).to_equal(true)
+        expect(err.contains("std.nogc_sync_mut.mcdc.static_probe")).to_equal(true)
+        expect(err.contains("/w/build/test-artifacts/fx")).to_equal(true)
+        expect(native_build_mcdc_owner_unadmitted_error_v1(
+            "std.nogc_sync_mut.mcdc.static_probe", "/w/src/lib/nogc_sync_mut/mcdc/static_probe.spl", [])).to_equal("")
+        expect(native_build_mcdc_owner_unadmitted_error_v1("", "", [])).to_equal("")
+
+    it "walks only the probe owner and its imports from checkout src/lib":
+        """Option A, minimal closure: the owner resolves against checkout
+        src/lib as a resolution-only root and only the walked files are
+        admitted, never the whole src/lib root."""
+        val lib_root = cwd_process() + "/src/lib"
+        val files = native_build_mcdc_owner_closure_v1("std.nogc_sync_mut.mcdc.static_probe", lib_root)
+        expect(files.len() >= 2).to_equal(true)
+        expect(files.len() <= 64).to_equal(true)
+        expect(files[0].ends_with("/src/lib/nogc_sync_mut/mcdc/static_probe.spl")).to_equal(true)
+        var all_files = true
+        for f in files:
+            if not f.ends_with(".spl"): all_files = false
+        expect(all_files).to_equal(true)
+        expect(native_build_mcdc_owner_closure_v1("std.nogc_sync_mut.mcdc.static_probe", "/nonexistent-root/src/lib")).to_equal([])
+        expect(native_build_mcdc_owner_closure_v1("", lib_root)).to_equal([])
+
+    it "admits only owner files that the explicit roots do not already cover":
+        val owner = ["src/lib/a.spl", "src/lib/b/c.spl"]
+        expect(native_build_mcdc_owner_extra_roots_v1(owner, ["src/lib"])).to_equal([])
+        expect(native_build_mcdc_owner_extra_roots_v1(owner, ["build/fx"])).to_equal(owner)
+        expect(native_build_mcdc_owner_extra_roots_v1(owner, ["src/lib/b"])).to_equal(["src/lib/a.spl"])
+        expect(native_build_mcdc_owner_extra_roots_v1(owner, ["src/lib/"])).to_equal([])

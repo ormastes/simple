@@ -913,7 +913,7 @@ pub(crate) fn is_private_fn_of(owner: &Arc<str>, name: &str) -> bool {
 }
 
 fn fn_visibility_outcome(name: &str, owner: &Arc<str>, current: &str) -> FnVisibilityOutcome {
-    if &**owner == current || current == "<entry>" || is_test_caller(current) {
+    if &**owner == current || current == "<entry>" || is_test_file_path(current) {
         return FnVisibilityOutcome::Allowed;
     }
     // A test-written closure run from a non-test frame: the caller is the test.
@@ -1137,11 +1137,19 @@ fn check_private_use_names(
     let (Some(provided), Some(importer)) = (provided.as_ref(), current_file) else {
         return Ok(());
     };
-    if is_test_caller(&importer.to_string_lossy()) {
+    // Decide on the CANONICAL importer path, taken relative to its repository
+    // root: a cwd-relative `main.spl` has no `test/` component and an empty
+    // parent, so the raw path missed both the test exemption and the
+    // same-directory rule, while an absolute path would exempt every file of a
+    // checkout that happens to live under some `/test/` directory
+    // (interpreter_private_fn_test_exemption_relative_importer_2026-12-15).
+    // Outside any repository the raw path keeps its historical meaning.
+    let importer_abs = std::fs::canonicalize(importer).unwrap_or_else(|_| importer.to_path_buf());
+    if is_test_file_path(&importer.to_string_lossy()) {
         return Ok(());
     }
     let dir_of = |p: &Path| p.parent().map(|d| std::fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf()));
-    let same_dir = dir_of(importer) == dir_of(module_path);
+    let same_dir = dir_of(&importer_abs) == dir_of(module_path);
     let Some(requested) = requested_group_import_names(use_stmt) else {
         return Ok(());
     };
@@ -3678,7 +3686,32 @@ pub(crate) fn is_test_caller(current: &str) -> bool {
         || b.windows(6).any(|w| sep(w[0]) && &w[1..5] == b"test" && sep(w[5]))
 }
 
+/// Is the file at `path` a test file of its project? `is_test_caller` on the
+/// CANONICAL path taken relative to its repository root, so neither a
+/// cwd-relative `main.spl` run from a test directory nor a checkout that
+/// itself lives under some `/test/` directory is misjudged
+/// (interpreter_private_fn_test_exemption_relative_importer_2026-12-15,
+/// interpreter_test_caller_check_uses_absolute_owner_path_2026-12-15).
+/// Outside any repository the raw path keeps its historical meaning. The
+/// import rule, the call rule and closure-origin stamping all decide here.
+/// Memoized per path: closure creation calls this on hot paths.
+pub(crate) fn is_test_file_path(path: &str) -> bool {
+    if let Some(verdict) = TEST_FILE_PATH_VERDICTS.with(|c| c.borrow().get(path).copied()) {
+        return verdict;
+    }
+    let raw = Path::new(path);
+    let abs = std::fs::canonicalize(raw).unwrap_or_else(|_| raw.to_path_buf());
+    let verdict = match super::path_resolution::workspace_relative_path(&abs) {
+        Some(relative) => is_test_caller(&relative.to_string_lossy()),
+        None => is_test_caller(path),
+    };
+    TEST_FILE_PATH_VERDICTS.with(|c| c.borrow_mut().insert(path.to_owned(), verdict));
+    verdict
+}
+
 thread_local! {
+    /// `is_test_file_path` verdicts by input path.
+    static TEST_FILE_PATH_VERDICTS: std::cell::RefCell<HashMap<String, bool>> = std::cell::RefCell::new(HashMap::new());
     /// Lexical origin of the closure body now executing, for the call rule:
     /// `Some(true)` = a lambda / block closure written in a test file,
     /// `Some(false)` = one written anywhere else, `None` = a named function
@@ -3723,7 +3756,7 @@ impl ClosureOriginGuard {
     /// script's top level, and may be triggered from a test frame (a
     /// block-scoped `use`), so its origin must be set explicitly.
     pub(crate) fn enter_module_top_level(module_path: Option<&str>) -> Self {
-        let origin = CLOSURE_ORIGIN_IS_TEST.with(|c| c.replace(Some(module_path.is_some_and(is_test_caller))));
+        let origin = CLOSURE_ORIGIN_IS_TEST.with(|c| c.replace(Some(module_path.is_some_and(is_test_file_path))));
         let key = module_path.map(|p| super::module_cache::module_owner_key(Path::new(p)));
         let top_level = Some(TOP_LEVEL_MODULE.with(|c| c.replace(key)));
         ClosureOriginGuard { origin, top_level }
@@ -3806,9 +3839,9 @@ pub(crate) fn owner_written_in_test(owner: Option<&str>) -> bool {
         Some("<entry>") | None => crate::interpreter::CURRENT_FILE.with(|c| {
             c.borrow()
                 .as_ref()
-                .is_some_and(|p| is_test_caller(&p.to_string_lossy()))
+                .is_some_and(|p| is_test_file_path(&p.to_string_lossy()))
         }),
-        Some(owner) => is_test_caller(owner),
+        Some(owner) => is_test_file_path(owner),
     }
 }
 
@@ -4052,6 +4085,29 @@ mod private_call_visibility_tests {
         set_file(None);
         assert_eq!(slashes(&private_call_caller()), "<entry>", "unknown entry file keeps the old exemption");
         set_owner(None);
+    }
+
+    /// The call rule's test-file verdict is project-relative: product code of
+    /// a checkout living under some `/test/` directory is not test code
+    /// (interpreter_test_caller_check_uses_absolute_owner_path_2026-12-15).
+    #[test]
+    fn test_file_path_verdict_ignores_directories_above_the_checkout() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("test").join("proj");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("src/app")).unwrap();
+        std::fs::create_dir_all(repo.join("test/unit")).unwrap();
+        let product = repo.join("src/app/main.spl");
+        let spec = repo.join("test/unit/main_spec.spl");
+        std::fs::write(&product, "").unwrap();
+        std::fs::write(&spec, "").unwrap();
+        let product = product.to_string_lossy().into_owned();
+        let spec = spec.to_string_lossy().into_owned();
+        assert!(is_test_caller(&product), "the absolute path has a /test/ component");
+        assert!(!is_test_file_path(&product));
+        assert!(!owner_written_in_test(Some(&product)));
+        assert!(is_test_file_path(&spec));
+        assert!(owner_written_in_test(Some(&spec)));
     }
 
     #[test]

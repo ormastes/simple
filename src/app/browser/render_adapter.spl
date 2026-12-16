@@ -20,7 +20,8 @@ use app.ui.render.ansi.{colorize, BOLD, DIM, CYAN, GREEN, RED}
 use app.ui.render.css.{css_for_components}
 use app.browser.render_lane.{browser_render_html_to_pixel_array, browser_render_html_frame,
     browser_render_html_frame_at_scroll, browser_render_html_frame_via_at_scroll,
-    browser_render_lane_selected, browser_render_lane_for_backend, BrowserVulkanFrame}
+    browser_render_lane_selected, browser_render_lane_for_backend, BrowserVulkanFrame,
+    BROWSER_RENDER_LANE_VULKAN, BROWSER_RENDER_LANE_DIRECTX}
 use std.io_runtime.{env_get, file_write_bytes}
 use std.common.image.png_encode.{encode_argb_to_png_rgb}
 use app.browser.sandbox_status.{browser_sandbox_status}
@@ -69,8 +70,8 @@ pub fn browser_parse_viewport(spec: text) -> BrowserViewport?:
     val parts = spec.lower().split("x")
     if parts.len() != 2:
         return None
-    val w = parts[0].trim().to_i64() ?? 0
-    val h = parts[1].trim().to_i64() ?? 0
+    val w = parts[0].trim().to_int() ?? 0
+    val h = parts[1].trim().to_int() ?? 0
     if w <= 0 or h <= 0 or w > 16384 or h > 16384:
         return None
     BrowserViewport(width: w.to_i32(), height: h.to_i32())
@@ -287,9 +288,7 @@ pub fn browser_engine_frame_at_scroll(url: text, width: i32, height: i32, scroll
             Err(_):
                 return BrowserVulkanFrame(pixels: [], backend: "refused", reason: "sandbox worker failed")
     if browser_document_needs_session(html):
-        return BrowserVulkanFrame(
-            pixels: browser_session_pixels_at_time(url, html, width, height, 0),
-            backend: "cpu-session", reason: "")
+        return browser_session_frame_at_time_and_scroll(url, html, width, height, 0, scroll_y)
     browser_render_html_frame_at_scroll(html, width, height, scroll_y)
 
 pub fn browser_document_needs_session(html: text) -> bool:
@@ -298,6 +297,32 @@ pub fn browser_document_needs_session(html: text) -> bool:
     session-owned monotonic animation clock) instead of the static lane."""
     val lo = html.lower()
     lo.contains("<script") or lo.contains("@keyframes")
+
+# reason: mirrors sibling browser_session_pixels_at_time(url, html, width, height, time_ms) viewport API
+# @allow(primitive_api)
+pub fn browser_session_frame_at_time_and_scroll(
+    url: text, html: text, width: i32, height: i32, time_ms: i64, scroll_y: i32
+) -> BrowserVulkanFrame:
+    """Run script/subresource/clock execution in BrowserSession, then paint the
+    post-script DOM through the selected GPU lane (Vulkan/DirectX) when active,
+    falling back to BrowserSession CPU pixels if needed."""
+    var session = BrowserSession.new()
+    match session.open_html(url, html):
+        Ok(_):
+            session = browser_drain_subresources(session)
+            if time_ms > 0:
+                val _ = session.advance_time(time_ms)
+            val lane = browser_render_lane_selected()
+            if (lane == BROWSER_RENDER_LANE_VULKAN or lane == BROWSER_RENDER_LANE_DIRECTX) and not html.lower().contains("@keyframes"):
+                val post_html = session.render_html_document()
+                return browser_render_html_frame_via_at_scroll(lane, post_html, width, height, scroll_y)
+            BrowserVulkanFrame(
+                pixels: session.render_to_pixels(width, height).pixel_data,
+                backend: "cpu-session",
+                reason: ""
+            )
+        Err(_):
+            browser_render_html_frame_at_scroll(html, width, height, scroll_y)
 
 pub fn browser_session_pixels_at_time(
     url: text, html: text, width: i32, height: i32, time_ms: i64
@@ -310,15 +335,7 @@ pub fn browser_session_pixels_at_time(
     doc/08_tracking/bug/browser_script_execution_not_wired_2026-05-10.md and
     browser_css_animation_clock_not_connected_2026-07-26.md. Falls back to
     the static lane if the session refuses the document."""
-    var session = BrowserSession.new()
-    match session.open_html(url, html):
-        Ok(_):
-            session = browser_drain_subresources(session)
-            if time_ms > 0:
-                val _ = session.advance_time(time_ms)
-            session.render_to_pixels(width, height).pixel_data
-        Err(_):
-            browser_render_html_to_pixel_array(html, width, height)
+    browser_session_frame_at_time_and_scroll(url, html, width, height, time_ms, 0).pixels
 
 pub fn browser_engine_document_is_animated(url: text) -> bool:
     """True when the loaded page schedules successive frames (CSS @keyframes

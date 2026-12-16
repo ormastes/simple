@@ -351,6 +351,31 @@ SHD
     chk "sharded list-active keeps SHARD-2" "SHARD-2 session=s2" "$_list_out2"
     case "$_list_out2" in *SHARD-1*) echo "selftest FAIL: sharded list-active listed released SHARD-1"; _fails=$((_fails+1)) ;; esac
     [ -z "$(find "$_shd/tmp" -mindepth 1 -print -quit)" ] || { echo "selftest FAIL: sharded list-active leaked temp files"; _fails=$((_fails+1)); }
+
+    # A partial comparison must not authorize publication of even one shard.
+    mkdir "$_shd/bin" || die "selftest: cannot create comparison fixture"
+    cp -R "$_shd/db" "$_shd/db.before" || die "selftest: cannot snapshot shards"
+    cp "$_shd/bug_db.sdn" "$_shd/legacy.before" || die "selftest: cannot snapshot legacy DB"
+    cat > "$_shd/bin/comm" <<'COMM'
+#!/bin/sh
+printf 'SHARD-3\tbugs_active\tpartial comparison result\n'
+printf '%s\n' reached > "$BUG_CLAIM_TEST_COMM_WITNESS" || exit 8
+exit 7
+COMM
+    chmod +x "$_shd/bin/comm" || die "selftest: cannot enable comparison fixture"
+    _shard_claim_rc=0
+    _shard_claim_out=$(PATH="$_shd/bin:$PATH" BUG_CLAIM_TEST_COMM_WITNESS="$_shd/comm.reached" \
+        BUG_CLAIM_DB="$_shd/bug_db.sdn" BUG_CLAIM_NOW=2026-11-03T00:00:02Z TMPDIR="$_shd/tmp" \
+        sh "$HERE/bug-claim.shs" claim SHARD-3 s3 2>&1) || _shard_claim_rc=$?
+    [ -f "$_shd/comm.reached" ] || { echo "selftest FAIL: sharded claim did not reach comparison"; _fails=$((_fails+1)); }
+    [ "$_shard_claim_rc" -eq 2 ] || { echo "selftest FAIL: sharded comparison returned $_shard_claim_rc, expected 2 ($_shard_claim_out)"; _fails=$((_fails+1)); }
+    chk "sharded comparison failure" "cannot determine changed bug shards" "$_shard_claim_out"
+    case "$_shard_claim_out" in *"CLAIMED:"*) echo "selftest FAIL: sharded comparison falsely reported a claim"; _fails=$((_fails+1)) ;; esac
+    if ! diff -r "$_shd/db.before" "$_shd/db" >/dev/null || ! cmp -s "$_shd/legacy.before" "$_shd/bug_db.sdn"; then
+        echo "selftest FAIL: sharded comparison changed authoritative files"
+        _fails=$((_fails+1))
+    fi
+
     # Canonical lifecycle spellings must behave exactly like their legacy forms
     # (in_progress = fixing, verification_pending = fix-implemented-verification-pending).
     _fx="$_d/canon_db.sdn"
@@ -604,7 +629,9 @@ commit_db() {
     owns_lock || die "lost lock ownership for $REAL_DB"
     if [ "$SHARD_MODE" = 1 ]; then
         # one sealed shard per bug whose rows changed; the legacy file is frozen
-        for _sid in $(sh "$HERE/bug-db-shard.shs" changed "$REAL_DB.before" "$WORK_DB"); do
+        _changed_ids=$(sh "$HERE/bug-db-shard.shs" changed "$REAL_DB.before" "$WORK_DB") ||
+            die "cannot determine changed bug shards"
+        for _sid in $_changed_ids; do
             sh "$HERE/bug-db-shard.shs" write "$_sid" "$WORK_DB" "$LEGACY_DB" >/dev/null || die "cannot write shard $_sid"
         done
         mv "$WORK_DB" "$REAL_DB" || die "cannot publish $REAL_DB"
@@ -618,7 +645,7 @@ commit_db() {
     _alg=$(csm_policy_algo "$ROOT/config/check/sdn_seal_policy.sdn" "$REAL_DB")
     _hx=$(csm_hash_hex "$_alg" "$WORK_DB") || die "cannot hash $WORK_DB with $_alg"
     _new="$(csm_stem "$REAL_DB").${_alg}_$_hx.csm"
-    : > "$_new" || die "cannot write seal $_new"
+    [ -e "$_new" ] || csm_anchor "$REAL_DB" > "$_new" || die "cannot write seal $_new"
     owns_lock || die "lost lock ownership before publishing $REAL_DB"
     mv "$WORK_DB" "$REAL_DB" || die "cannot publish $REAL_DB"
     csm_prune_other_seals "$REAL_DB" "$_new"

@@ -987,7 +987,8 @@ impl MirLowering:
         val signature = MirSignature(
             params: params,
             return_type: return_type,
-            is_variadic: false
+            is_variadic: false,
+            params_known: true
         )
 
         # Begin function (copy-modify-reassign for interpreter)
@@ -1154,7 +1155,7 @@ impl MirLowering:
             # mode. Strict bare parameters are short borrows, including
             # readonly structs and trait values, and retain the incoming
             # place without an allocation or provenance-erasing rebind.
-            val is_me_receiver = fn_.is_mutable and pli == 0 and (param.name == "self" or param.name == "me")
+            val is_me_receiver = mir_param_is_me_receiver_v1(fn_.is_mutable, fn_.is_method, fn_.is_static, pli, param.name)
             val is_mut_param = param.is_mutable
             val is_short_param = self.nogc_strict and hir_type_is_short_candidate(param.type_)
             if self.native_trait_value_type(param.type_):
@@ -1458,6 +1459,24 @@ impl MirLowering:
                             fn_tail_conditional_into_scalar_optional = true
                         case _: ()
             case _: ()
+        var narrow_return_literal: i64? = None
+        var narrow_return_enum_match = false
+        match tail_return_type.kind:
+            case HirTypeKind.Int(bits, _):
+                if bits > 0 and bits < 64 and fn_.body.has:
+                    narrow_return_literal = hir_unsuffixed_int_literal_value(fn_.body.value)
+                    match fn_.body.value.kind:
+                        case HirExprKind.MatchCase(_, arms):
+                            narrow_return_enum_match = arms.len() > 0
+                            for arm in arms:
+                                if arm.has_guard or not arm.body.has or hir_unsuffixed_int_literal_value(arm.body.value).is_none():
+                                    narrow_return_enum_match = false
+                                match arm.pattern.kind:
+                                    case HirPatternKind.Enum(_, _, payload):
+                                        if payload.is_some(): narrow_return_enum_match = false
+                                    case _: narrow_return_enum_match = false
+                        case _: ()
+            case _: ()
         # ... and for a `-> f32/f64` function whose tail is an int literal, so
         # lower_block_expected lowers it as a float constant, not an i64.
         var fn_tail_int_literal_into_float = false
@@ -1514,8 +1533,9 @@ impl MirLowering:
         var tail_block_expected: HirType = tail_return_type
         if fn_tail_conditional_into_plain_tuple or fn_tail_array_lit_into_u8 or fn_tail_into_result:
             tail_block_expected = tail_plain_expected
-        val result = if fn_tail_conditional_into_plain_tuple or fn_returns_bool or fn_tail_conditional_into_scalar_optional or fn_tail_int_literal_into_float or fn_tail_into_trait or fn_tail_array_lit_into_u8 or fn_tail_into_result or fn_tail_into_u64_option_ctor:
-            self.lower_block_expected(fn_.body, tail_block_expected)
+        val has_narrow_return_literal = narrow_return_literal.is_some()
+        val result = if has_narrow_return_literal or narrow_return_enum_match or fn_tail_conditional_into_plain_tuple or fn_returns_bool or fn_tail_conditional_into_scalar_optional or fn_tail_int_literal_into_float or fn_tail_into_trait or fn_tail_array_lit_into_u8 or fn_tail_into_result or fn_tail_into_u64_option_ctor:
+            self.lower_block_expected(fn_.body, tail_block_expected, narrow_return_literal)
         else:
             # This path lowers the tail without an expected type. Check the
             # declared return slot before lowering can discard its width.
@@ -2443,7 +2463,8 @@ impl MirLowering:
     me lower_block(block: HirBlock) -> LocalId?:
         self.lower_block_expected(block, None)
 
-    me lower_block_expected(block: HirBlock, expected_type: HirType?) -> LocalId?:
+    me lower_block_expected(block: HirBlock, expected_type: HirType?,
+        narrow_return_literal: i64? = None) -> LocalId?:
         """Lower HIR block to MIR, return result local if any."""
         # Use struct fields directly. A `val` declared without an initializer and
         # then assigned inside a match case is not bound in the outer scope by the
@@ -2536,7 +2557,7 @@ impl MirLowering:
                     case _:
                         ()
             var tail_coerced_to_bool = false
-            var tail_float_coerced = false
+            var tail_literal_coerced = false
             var tail_trait_expected = false
             if val trait_expected = expected_type:
                 tail_trait_expected = self.native_trait_owner_for_type(trait_expected) != ""
@@ -2577,19 +2598,30 @@ impl MirLowering:
                         else:
                             local = self.lower_expr(value)
                     case _:
-                        var tail_float_literal: LocalId? = None
+                        var tail_typed_literal: LocalId? = None
                         var tail_packed_u8_literal: LocalId? = None
                         if val tail_expected_hir = expected_type:
-                            tail_float_literal = self.lower_literal_for_typed_slot(value, tail_expected_hir)
-                            if tail_float_literal == None:
-                                tail_packed_u8_literal = self.lower_packed_u8_array_lit_v1(value, tail_expected_hir)
-                        if val float_local = tail_float_literal:
-                            local = float_local
+                            if val literal = narrow_return_literal:
+                                # The declared slot fixes the unsuffixed literal's width.
+                                self.check_integer_literal_range(value.kind, tail_expected_hir, value.span)
+                                val literal_type = self.lower_type(tail_expected_hir)
+                                var builder = self.builder
+                                val literal_local = builder.new_temp(literal_type)
+                                builder.emit_const(literal_local, MirConstValue.Int(literal), literal_type)
+                                self.builder = builder
+                                self.remember_local_hir_type(literal_local.id, tail_expected_hir, 0, 0)
+                                tail_typed_literal = Some(literal_local)
+                            else:
+                                tail_typed_literal = self.lower_literal_for_typed_slot(value, tail_expected_hir)
+                                if tail_typed_literal == None:
+                                    tail_packed_u8_literal = self.lower_packed_u8_array_lit_v1(value, tail_expected_hir)
+                        if val literal_local = tail_typed_literal:
+                            local = literal_local
                             # value.type_ names the literal's i64; do not record it.
-                            tail_float_coerced = true
+                            tail_literal_coerced = true
                         else if val packed_u8_local = tail_packed_u8_literal:
                             local = packed_u8_local
-                            tail_float_coerced = true
+                            tail_literal_coerced = true
                         else:
                             var has_expected_enum = false
                             if val tail_enum_hir = expected_type:
@@ -2663,7 +2695,7 @@ impl MirLowering:
             # the rt_is_some predicate, not the `T?` that value.type_ names, and
             # recording the stale Option type would mislead every downstream
             # consumer of local_hir_types (option handling, field resolution).
-            if value.has_type_ and not tail_coerced_to_bool and not tail_float_coerced and not tail_trait_converted and not tail_tuple_narrowed:
+            if value.has_type_ and not tail_coerced_to_bool and not tail_literal_coerced and not tail_trait_converted and not tail_tuple_narrowed:
                 self.remember_local_hir_type(local.id, value.type_, 0, 0)
             if trace_enabled:
                 print "[mir-lower] block:value-lowered"

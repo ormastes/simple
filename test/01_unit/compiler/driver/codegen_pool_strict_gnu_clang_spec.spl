@@ -1,0 +1,42 @@
+# Strict native tool admission: the codegen pool may use an admitted
+# GNU-driver clang when no admitted llc exists (Windows llvm-mingw UCRT ships
+# no llc.exe). Regression for bug
+# stage2_matrix_compiler_cli_build_exceeds_campaign_serial_nm_codegen_2026-12-14.
+# Fake tool paths only: no real toolchain is resolved.
+use std.spec.*
+use std.nogc_sync_mut.io_runtime.{file_read}
+use compiler.backend.llvm_backend_tools.{llvm_object_tool_choice_v1, llvm_object_tool_for_v1}
+
+describe "strict object tool choice (pool and serial share it)":
+    it "keeps an admitted llc first":
+        expect(llvm_object_tool_choice_v1(true, "C:/t/llc.exe", "C:/t/clang.exe")).to_equal("C:/t/llc.exe")
+
+    it "admits a GNU-driver llvm-mingw clang when strict and no llc":
+        expect(llvm_object_tool_choice_v1(true, "", "C:/llvm-mingw/bin/clang.exe")).to_equal("C:/llvm-mingw/bin/clang.exe")
+        expect(llvm_object_tool_choice_v1(true, "", "/usr/bin/clang-23")).to_equal("/usr/bin/clang-23")
+
+    it "refuses clang-cl under strict admission":
+        expect(llvm_object_tool_choice_v1(true, "", "C:\\LLVM\\bin\\clang-cl.exe")).to_equal("")
+        expect(llvm_object_tool_choice_v1(true, "", "clang-cl")).to_equal("")
+        expect(llvm_object_tool_choice_v1(true, "", "")).to_equal("")
+
+    it "leaves non-strict mode unchanged":
+        expect(llvm_object_tool_choice_v1(false, "", "clang-cl.exe")).to_equal("clang-cl.exe")
+
+    it "pool no longer demands an admitted llc in strict mode":
+        val src = file_read("src/compiler/80.driver/driver_aot_codegen_pool_v1.spl")
+        expect(src.contains("requires admitted llc for the pool")).to_equal(false)
+        expect(src).to_contain("llvm_object_tool_pick_v1()")
+        expect(src).to_contain("if not _driver_codegen_pool_strict_symbol_check_v1(staged_path, bytes):")
+
+    it "resolves the object tool once and reuses it for pool admission and run":
+        val src = file_read("src/compiler/80.driver/driver_aot_codegen_pool_v1.spl")
+        # prefetch resolves one (llc, tool) pair (a miss included) and passes it on
+        expect(src).to_contain("_driver_codegen_pool_lane_reason_for_tool_v1(backend_name, is_release,")
+        expect(src).to_contain("native_codegen_pool_run_v1(pool_tool, names")
+        # no second probe of the tool inside the admission/run path
+        expect(src.contains("llvm_object_tool_for_v1(")).to_equal(false)
+        expect(src.contains("llvm_object_llc_v1(")).to_equal(false)
+
+    it "tool derivation keeps an admitted llc (fake path)":
+        expect(llvm_object_tool_for_v1("C:/t/llc.exe")).to_equal("C:/t/llc.exe")

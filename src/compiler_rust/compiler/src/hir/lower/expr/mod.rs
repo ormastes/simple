@@ -753,6 +753,23 @@ impl Lowerer {
         }
     }
 
+    pub(in crate::hir::lower) fn guarded_payload_inner(&self, expr: &HirExpr, ctx: &FunctionContext) -> Option<TypeId> {
+        let HirExprKind::Local(index) = expr.kind else { return None };
+        if !ctx.presence_guarded.contains(&index) {
+            return None;
+        }
+        let inner = self
+            .module
+            .types
+            .optional_inner(expr.ty)
+            .or_else(|| self.optional_enum_payload_inner(expr.ty))?;
+        match self.module.types.get(inner) {
+            Some(HirType::Struct { .. } | HirType::Tuple(_)) => Some(inner),
+            Some(HirType::Enum { name, .. }) if name != "Option" => Some(inner),
+            _ => None,
+        }
+    }
+
     /// The narrowed name written into a slot of declared type `slot`: the
     /// original Option for a `T?` slot, the payload for any other typed slot,
     /// the `T?` view when the slot has no type of its own.
@@ -767,7 +784,18 @@ impl Lowerer {
         } else if matches!(self.module.types.get(slot), Some(HirType::String | HirType::Array { .. })) {
             self.guarded_sequence_read(expr, ctx)
         } else {
-            Self::narrowed_view_retarget(expr, false, ctx)
+            let expr = Self::narrowed_view_retarget(expr, false, ctx);
+            if self.guarded_payload_inner(&expr, ctx) == Some(slot) {
+                HirExpr {
+                    kind: HirExprKind::BuiltinCall {
+                        name: "rt_unwrap_or_self".to_string(),
+                        args: vec![expr],
+                    },
+                    ty: slot,
+                }
+            } else {
+                expr
+            }
         }
     }
 
@@ -1680,6 +1708,36 @@ impl Lowerer {
                 }
             }
         }
+        if generic_args.is_empty() {
+            if let Some(callee) = self.ufcs_local_free_fn_callee(receiver_base, method, args, ctx) {
+                // `recv.f(args)` -> `f(recv, args)`: the ordinary call path
+                // checks the arguments and, for a free `me` / `mut` first
+                // parameter, writes the receiver back through its alias.
+                // Bug: doc/08_tracking/bug/seed_ufcs_free_me_receiver_write_dropped_2026-12-15.md
+                let mut call_args = Vec::with_capacity(args.len() + 1);
+                call_args.push(ast::Argument::new(None, receiver_base.clone()));
+                call_args.extend(args.iter().cloned());
+                // UFCS names the module function even when a local of the same
+                // name is in scope (the interpreter resolves it from the
+                // function table): hide that binding for the callee only.
+                // `ufcs_local_free_fn_callee` refused the rewrite if any
+                // argument mentions the name.
+                let shadow = ctx.lookup(&callee);
+                let call = Expr::Call {
+                    callee: Box::new(Expr::Identifier(callee.clone())),
+                    args: call_args,
+                };
+                self.expected_target_type = inherited_target_type;
+                if shadow.is_some() {
+                    ctx.restore_name_binding(&callee, None);
+                }
+                let lowered = self.lower_expr(&call, ctx);
+                if shadow.is_some() {
+                    ctx.restore_name_binding(&callee, shadow);
+                }
+                return lowered;
+            }
+        }
         // Check for intrinsic calls on special identifiers
         if let Expr::Identifier(recv_name) = receiver_base {
             // Module imports are compile-time namespaces. Resolve the exact
@@ -2240,6 +2298,63 @@ impl Lowerer {
     /// `suffix_guessed_return_types`. The Option->scalar return rule skips
     /// exactly that guess without also skipping a real `A.join() -> text?`
     /// that shares the declared id.
+    /// UFCS to a free function of this module or an imported one
+    /// (`recv.f(args)` with no method or field `f` on `recv`'s type; a
+    /// same-module declaration wins over an import): the callee name, when the receiver is a local
+    /// or module-variable place (`x`, `x.f`, `x[i]`) of a user struct/class type that has no
+    /// method or trait method of that name, and `f`'s first parameter and
+    /// arity accept the call (`ufcs_free_fn_return_type`). The seed JIT had no
+    /// UFCS dispatch: the call fell through to a runtime `T.f` lookup that
+    /// does not exist ("Function 'T.f' not found"), while the interpreter
+    /// resolves it to the free function.
+    fn ufcs_local_free_fn_callee(
+        &mut self,
+        receiver: &Expr,
+        method: &str,
+        args: &[ast::Argument],
+        ctx: &FunctionContext,
+    ) -> Option<String> {
+        let arg_count = args.len();
+        fn rooted_at_local(e: &Expr, ctx: &FunctionContext, module_vars: &std::collections::HashSet<String>) -> bool {
+            match e {
+                Expr::Identifier(name) => ctx.lookup(name).is_some() || module_vars.contains(name),
+                Expr::FieldAccess { receiver, .. } | Expr::Index { receiver, .. } => {
+                    rooted_at_local(receiver, ctx, module_vars)
+                }
+                _ => false,
+            }
+        }
+        let has_sig = match self.local_free_fn_ufcs_sigs.get(method) {
+            Some(sig) => sig.is_some(),
+            None => matches!(self.imported_free_fn_ufcs_sigs.get(method), Some(Some(_))),
+        };
+        if !has_sig || !rooted_at_local(receiver, ctx, &self.local_globals) {
+            return None;
+        }
+        let recv_ty = self.infer_type(receiver, ctx).ok()?;
+        // A field of that name is a callable field (`s.cb(v)`), not UFCS.
+        match self.module.types.get(recv_ty) {
+            Some(HirType::Struct { fields, .. }) if !fields.iter().any(|(name, _)| name == method) => {}
+            _ => return None,
+        }
+        let type_name = self.module.types.get_type_name(recv_ty)?.to_string();
+        if self.method_return_types.contains_key(&format!("{type_name}.{method}"))
+            || self.module.trait_infos.values().any(|ti| ti.methods.contains_key(method))
+        {
+            return None;
+        }
+        self.ufcs_free_fn_return_type(recv_ty, method, arg_count)?;
+        // A local of the method's name is hidden while the callee is lowered;
+        // refuse when an argument or the receiver itself reads that local.
+        if ctx.lookup(method).is_some() {
+            let needle = format!("Identifier({method:?})");
+            if format!("{receiver:?}").contains(&needle) || format!("{args:?}").contains(&needle) {
+                return None;
+            }
+        }
+        Some(method.to_string())
+    }
+
     pub(in crate::hir::lower) fn ufcs_free_fn_return_type(
         &self,
         recv_ty: TypeId,
@@ -2254,9 +2369,16 @@ impl Lowerer {
                 return None;
             }
         }
-        let Some(Some((min_arity, max_arity, first_param_ty, ret_ty))) =
-            self.local_free_fn_ufcs_sigs.get(method).copied()
-        else {
+        // An imported row only for a user struct receiver (the UFCS rewrite's
+        // own gate): a builtin receiver's method keeps its builtin typing.
+        let sig = match self.local_free_fn_ufcs_sigs.get(method) {
+            Some(sig) => *sig,
+            None if matches!(self.module.types.get(recv_ty), Some(HirType::Struct { .. })) => {
+                self.imported_free_fn_ufcs_sigs.get(method).copied().flatten()
+            }
+            None => None,
+        };
+        let Some((min_arity, max_arity, first_param_ty, ret_ty)) = sig else {
             return None;
         };
         let total_args = 1 + arg_count;

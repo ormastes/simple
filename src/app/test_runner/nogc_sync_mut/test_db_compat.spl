@@ -22,8 +22,8 @@ use app.test_runner.nogc_sync_mut.test_db_core.{parse_rfc3339_to_micros}
 use app.test_runner.nogc_sync_mut.test_db_record.{TestDbFileRow}
 use std.common.traceability.case_events.{decode_trace_case_events}
 use app.test_runner.nogc_sync_mut.trace_digests.{trace_events_for_recording}
-use std.io_runtime.{file_exists, file_hash_sha256_or_empty}
-use std.common.traceability.run_plan.{TraceRunPlan, check_trace_worker_events}
+use app.test_runner.nogc_sync_mut.trace_source_snapshot.{capture_trace_source_hashes}
+use std.common.traceability.run_plan.{TraceRunPlan, trace_plan_with_sources, check_trace_worker_events}
 use std.common.traceability.test_query.{TestQuery, TestQueryPage, TestQueryRow, TestQueryError, TestQueryErrorKind, TestRunId, TestPlannedCaseId, TestPlannedCaseIdentity, TestCasePath, TestCaseName, TestCaseKey, TestScopedQuery, project_run_case_rows, paginate_test_query_rows, scoped_test_query_identity, test_path_in_levels, TestLevelMatch}
 use std.common.traceability.model.{trace_sorted_ids}
 use std.common.traceability.run_request.{TraceRunRequest, validate_trace_run_request, materialize_trace_run_plan}
@@ -40,15 +40,7 @@ pub enum TraceRunPrepState:
     Prepared
     Unprepared
 
-# Metadata validation guarantees one sha256:<hex> per path. Case events
-# use the raw hexadecimal form returned by file_hash_sha256_or_empty.
-fn prepared_sspec_digests(metadata: TraceSspecPlannedRequest) -> Dict<text, text>:
-    var digests: Dict<text, text> = {}
-    for record in metadata.definitions:
-        val path = record.definition.test_path
-        if not digests.contains_key(path):
-            digests[path] = record.source_sha256.slice(7, record.source_sha256.byte_len())
-    digests
+export use std.common.traceability.sspec_inventory.{prepared_sspec_digests}
 
 class RunnerTestDb:
     db: TestDatabaseExtended
@@ -60,11 +52,15 @@ class RunnerTestDb:
 
     # Save the plan and its full definition metadata in one owner generation.
     # This is still unverified intent; the caller must bind execution inputs.
-    me prepare_trace_sspec_request(metadata: TraceSspecPlannedRequest) -> Result<TraceRunPlan, text>:
+    me prepare_trace_sspec_request(metadata: TraceSspecPlannedRequest, owned_path: text = "") -> Result<TraceRunPlan, text>:
         if self._trace_prepare_failed or self.current_run_id != "":
             return Err("trace SSpec request requires a fresh database owner")
         encode_trace_sspec_planned_request(metadata)?
-        val run_id = self.start_run()
+        val run_id = if owned_path == "": self.db.start_run() else: self.db.start_owned_trace(owned_path)
+        self.current_run_id = run_id
+        if run_id == "":
+            self._trace_prepare_failed = true
+            return Err("trace run allocation failed or identity already exists")
         val plan = match materialize_trace_run_plan(metadata.request, run_id):
             case Ok(value): value
             case Err(reason):
@@ -104,13 +100,16 @@ class RunnerTestDb:
         # Enforce transport bounds before allocating any mutable run state.
         encode_trace_run_request(request)?
         val run_id = self.start_run()
+        if run_id == "":
+            self._trace_prepare_failed = true
+            return Err("cannot prepare a trace without a run table")
         match materialize_trace_run_plan(request, run_id):
             case Err(reason):
                 self._trace_prepare_failed = true
                 Err(reason)
             case Ok(plan):
-                match self.prepare_trace_run(plan):
-                    case Ok(_): Ok(plan)
+                match self.prepare_trace_plan(plan):
+                    case Ok(frozen): Ok(frozen)
                     case Err(reason):
                         self._trace_prepare_failed = true
                         Err(reason)
@@ -119,26 +118,25 @@ class RunnerTestDb:
     # this wrapper: callers must discard it and reload the persisted owner.
     # Preparation does not admit evidence or establish a concurrent run lease.
     me prepare_trace_run(plan: TraceRunPlan) -> Result<(), text>:
+        val _frozen = self.prepare_trace_plan(plan)?
+        Ok(())
+
+    me prepare_trace_plan(plan: TraceRunPlan) -> Result<TraceRunPlan, text>:
         if self._trace_prepare_failed:
             return Err("trace preparation previously failed; reload the database owner")
         if self.current_run_id == "" or plan.run_id != self.current_run_id:
             return Err("trace plan must belong to this database owner's active run")
         if self._trace_prepared_run_id != "":
             return Err("trace run intent is already prepared")
-        self.db.record_trace_run_plan(plan)?
-        # Generic plans have no persisted source hashes. Capture each path
-        # once before execution and leave missing sources unattributed.
-        var digests: Dict<text, text> = {}
-        for item in plan.cases:
-            val path = item.test_path
-            if not digests.contains_key(path):
-                digests[path] = if file_exists(path): file_hash_sha256_or_empty(path) else: ""
+        val digests = capture_trace_source_hashes(plan)?
+        val frozen = trace_plan_with_sources(plan, digests)
+        self.db.record_trace_run_plan(frozen)?
         match self.save():
             case Ok(_):
                 self._trace_prepared_digests = digests
                 self._trace_binary_id = plan.binary_id
                 self._trace_prepared_run_id = plan.run_id
-                Ok(())
+                Ok(frozen)
             case Err(reason):
                 self._trace_prepare_failed = true
                 Err("trace intent was not durably prepared: " + reason)
@@ -167,6 +165,13 @@ class RunnerTestDb:
                     case None:
                         if require_sspec:
                             return Err("persisted trace SSpec metadata is missing")
+                        # Restore the prepared bytes, never rehash the live file on resume.
+                        var paths: Dict<text, text> = {}
+                        for item in plan.cases:
+                            if plan.binary_id.starts_with("worker-sha256:") and item.source_sha256 == "":
+                                return Err("persisted worker plan lacks a source digest: " + item.test_path)
+                            paths[item.test_path] = item.source_sha256
+                        owner._trace_prepared_digests = paths
                 owner.current_run_id = run_id
                 owner._trace_prepared_run_id = run_id
                 Ok(owner)
@@ -192,14 +197,14 @@ class RunnerTestDb:
                 Err("could not open or parse {base}.sdn (existing file is unreadable or migration from {base}_stable.sdn failed)")
 
     # Save database
-    fn save() -> Result<(), text>:
+    me save() -> Result<(), text>:
         if self._trace_prepare_failed:
             return Err("trace preparation failed; discard and reload this database owner")
         val success = self.db.save()
         if success == TestDbSaveOutcome.Saved:
             Ok(())
         else:
-            Err("Failed to save database")
+            Err("Failed to save database. Reload the latest TestDB before retrying.")
 
     # Framework observations are persisted by the same database writer as
     # summary rows. Their presence never establishes admitted provenance.
@@ -213,8 +218,11 @@ class RunnerTestDb:
             return Err("trace events cannot be an empty execution claim")
         var prepared_digest = ""
         if self._trace_prepared_run_id == run_id:
-            check_trace_worker_events(self._trace_binary_id, events)?
-            prepared_digest = self._trace_prepared_digests.get(test_file) ?? ""
+            self.db.validate_trace_run_active(run_id)?
+            if not self._trace_prepared_digests.contains_key(test_file):
+                return Err("trace file is outside the prepared run")
+            prepared_digest = self._trace_prepared_digests[test_file]
+            check_trace_worker_events(self._trace_binary_id, events, prepared_digest)?
         val attributed = trace_events_for_recording(events, prepared_digest)?
         self.db.record_trace_case_events(run_id, test_file, attributed)
 
@@ -432,6 +440,8 @@ class RunnerTestDb:
             case Some(value): value
             case None: return TestTimingOutcome.Refused
         val run_id = self.start_run()
+        if run_id == "":
+            return TestTimingOutcome.Refused
         self.db.add_timing_run(test_id, duration_ms, run_id, cohort_id, TestBaselineEligibility.Eligible)
         self.db.update_timing(test_id, duration_ms)
         self.complete_run(run_id, TestRunCount(value: 0), TestRunCount(value: 0), TestRunCount(value: 0), TestRunCount(value: 0))

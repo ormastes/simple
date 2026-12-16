@@ -4,6 +4,9 @@
 # Keep the ABI operations in this sanctioned SFFI provider. Product lowering
 # code consumes only the semantic operations below.
 
+@unsafe(reason: "select the interpreter value representation before raw inventory allocation", capabilities: [ffi])
+extern fn rt_is_interpreter_runtime() -> bool
+
 @unsafe(reason: "begin the per-module transient allocation scope", capabilities: [ffi])
 extern fn rt_transient_array_scope_begin() -> bool
 
@@ -80,12 +83,17 @@ pub fn promote_and_release_transient_owner_roots<T>(roots: [T]) -> bool:
         rt_array_free(roots)
         promoted
 
-# The extern call stores the original handle. An array literal would snapshot
+# Native and JIT callers must store the original handle. An array literal would snapshot
 # an array-valued field before the runtime sees it.
 # @allow(primitive_api) the return value reports success of runtime inventory and promotion calls
 @representation_boundary(kind: "ffi", reason: "Promote the original owner through a temporary inventory", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 pub fn promote_and_release_transient_owner_root<T>(mut owner: T) -> bool:
     unsafe(capabilities: [ffi]):
+        # Keep interpreter fields in a managed inventory. A bare integer
+        # would be decoded as a raw runtime handle (even a counter of 1). The
+        # promotion binding still enforces the paused-scope protocol.
+        if rt_is_interpreter_runtime():
+            return rt_transient_heap_promote([owner])
         val roots: [T] = rt_array_new(1)
         if not rt_array_push(roots, owner):
             rt_array_free(roots)

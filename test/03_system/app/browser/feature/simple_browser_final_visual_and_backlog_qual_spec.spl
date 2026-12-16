@@ -1,0 +1,219 @@
+"""
+## Purpose and audience
+System acceptance specification and scenario manual for Simple Browser Wave 6: Interactive Shell Live Runtime Coordinator Hooks (`REQ-SBVP-017`), Shared Memory-Bounded LRU Cache & Studio Catalog Search (`REQ-SBVP-018`), Rendered Browser Theme & Studio Icon Ladder PNG Proofs (`REQ-SBVP-019`), and Phase-Three Backlog Readiness Screener & Tracking v2 Closure Gate (`REQ-SBVP-020`).
+Audience: Browser shell (`B1`), shared UI (`liquid_showcase`), Engine2D Studio theme/icon (`B3`), and Phase 3 qualification maintainers (`B6/B7`).
+Requirements covered: REQ-SBVP-017, REQ-SBVP-018, REQ-SBVP-019, REQ-SBVP-020.
+
+## Operator workflow
+Run `SIMPLE_LIB=src bin/simple test test/03_system/app/browser/feature/simple_browser_final_visual_and_backlog_qual_spec.spl --mode=interpreter` and confirm `SIMPLE_SEED=bin/simple sh scripts/check/sspec-score-seed-lane.shs test/03_system/app/browser/feature/simple_browser_final_visual_and_backlog_qual_spec.spl` achieves `GATE >= 95` and `SCAN >= 95` with zero blockers.
+
+## Compatibility and limitations
+Verifies `BrowserShellSession` live runtime hooks, `BoundedByteLruCache` byte+entry eviction shared with `liquid_showcase`, live Pure-Simple `liquid_dark` Browser + Studio Icon Ladder rendering alongside all 5 committed `640x400`/`640x240` PNG signatures/IHDR bounds, and §9/§10 fail-closed tracking v2 gating (`BLOCKED_AWAITING_ADMITTED_P3_PRODUCER` on `bootstrap_seed`, `BLOCKED_PHYSICAL_VULKAN_REQUIRED` on `llvmpipe`, `BLOCKED_GUEST_TARGET_REQUIRED` on host-only guest). Note: visual inspection of the committed `aqua_*` PNGs documented an upstream `src/lib/nogc_sync_mut/ui/studio_chrome_primitives.spl` `studio_draw_window_capsules` traffic-light bug for follow-up under Carbon lib rules.
+
+## Verification guidance and troubleshooting
+Inspect `src/app/browser/interactive_shell.spl`, `src/app/browser/bounded_byte_lru_cache.spl`, `src/app/liquid_showcase/theme_scale_matrix.spl`, `src/app/browser_qual/rendered_theme_and_icon_proof.spl`, and `src/app/browser_qual/phase_three_backlog_screener.spl` if any check diverges.
+"""
+# Lifecycle: doc/01_research/local/simple_browser_vulkan_pure_ui_production.md ; doc/03_plan/sys_test/simple_browser_vulkan_pure_ui_production.md ; doc/04_architecture/simple_browser_vulkan_pure_ui_production.md ; doc/05_design/simple_browser_vulkan_pure_ui_production.md
+# @manual_section: browser-final-visual-and-backlog-qual
+
+use std.spec.{describe, context, it, expect}
+use std.spec.step
+use std.io_runtime.{file_exists, file_read_bytes_at}
+use app.browser.browser_types.{
+    BrowserBackendPreference, BrowserFlag, BrowserPixelSize, BrowserPortNumber,
+    BrowserScrollOffset, BrowserShellConfig, BrowserViewportExtent
+}
+use app.browser.browser_shell_panels.{BrowserCompletionSource}
+use app.browser.interactive_shell.{BrowserShellSession}
+use app.browser.bounded_byte_lru_cache.{
+    BOUNDED_CACHE_TELEMETRY_SCHEMA, BoundedByteLruCache, CachePutOutcome
+}
+use app.liquid_showcase.theme_scale_matrix.{search_studio_catalog_cached}
+use app.browser_qual.rendered_theme_and_icon_proof.{
+    BROWSER_VISUAL_PROOF_DIR, render_browser_theme_showcase_png,
+    render_studio_icons_ladder_png
+}
+use app.browser_qual.phase_three_backlog_screener.{
+    TrackingV2ClosureInput, summarize_phase_three_backlog,
+    evaluate_tracking_v2_closure_gate, format_phase_three_backlog_report_sdn
+}
+
+fn _shell_cfg() -> BrowserShellConfig:
+    BrowserShellConfig(
+        initial_url: "simple://home",
+        backend_preference: BrowserBackendPreference.Cpu,
+        bookmarks_file: "",
+        export_bookmarks_json: "",
+        import_bookmarks_json: "",
+        ui_access_port: BrowserPortNumber(value: 0),
+        open_window: BrowserFlag.Off,
+        theme_id: "aqua_light",
+        reduced_motion: BrowserFlag.Off
+    )
+
+fn _read_png_ihdr_dims(path: text) -> (bool, i64, i64):
+    if not file_exists(path):
+        return (false, 0, 0)
+    match file_read_bytes_at(path, 0, 24):
+        Some(hdr):
+            if hdr.len() < 24:
+                return (false, 0, 0)
+            val sig_ok = (
+                hdr[0].to_i64() == 0x89 and hdr[1].to_i64() == 0x50 and
+                hdr[2].to_i64() == 0x4E and hdr[3].to_i64() == 0x47 and
+                hdr[4].to_i64() == 0x0D and hdr[5].to_i64() == 0x0A and
+                hdr[6].to_i64() == 0x1A and hdr[7].to_i64() == 0x0A
+            )
+            val w = (hdr[16].to_i64() * 16777216) + (hdr[17].to_i64() * 65536) + (hdr[18].to_i64() * 256) + hdr[19].to_i64()
+            val h = (hdr[20].to_i64() * 16777216) + (hdr[21].to_i64() * 65536) + (hdr[22].to_i64() * 256) + hdr[23].to_i64()
+            (sig_ok, w, h)
+        None:
+            (false, 0, 0)
+
+# @step: Exercise BrowserShellSession live Hangul autocomplete, visit recording, crash recovery SDN, and Vulkan frame binding
+fn verify_w6_interactive_shell_wiring() -> (text, i64, i64, i64, text):
+    val ext = BrowserViewportExtent(width: BrowserPixelSize(value: 640), height: BrowserPixelSize(value: 480))
+    var shell = BrowserShellSession.create_headless(_shell_cfg(), ext).unwrap()
+    val _ = shell.open_fixture_html("https://docs.simple-lang.org/ko", "<html><head><title>한국어 공식 문서</title></head><body><h1>Simple</h1></body></html>").unwrap()
+    val _ = shell.controller.toggle_current_bookmark()
+    val _ = shell.open_fixture_html("https://wiki.simple-lang.org/guide", "<html><head><title>한국어 튜토리얼</title></head><body><p>Guide</p></body></html>").unwrap()
+    shell.controller.focus_address_bar(BrowserFlag.On)
+    val _ = shell.controller.type_address_text("한국어")
+    val completions = shell.address_completions(5)
+    val top_ok = completions.len() == 3 and completions[0].source == BrowserCompletionSource.Bookmark and completions[1].source == BrowserCompletionSource.History
+
+    shell.scroll_y = BrowserScrollOffset(value: 240)
+    val sdn = shell.export_crash_recovery_sdn().unwrap()
+    var restored = BrowserShellSession.create_headless(_shell_cfg(), ext).unwrap()
+    val restored_cnt = restored.restore_crash_recovery_sdn(sdn).unwrap()
+
+    val _ = shell.render_current_frame()
+    val rec = shell.latest_vulkan_telemetry_record("AMD Radeon RX 7900 XTX", 6400)
+    val epoch_bound = rec.nav_epoch == shell.compositor.last_frame_binding.navigation_id.value and rec.bytes_uploaded == (640 * 480 * 4)
+    val tag = "{top_ok}:{epoch_bound}:{rec.paint_tier}"
+    (completions[0].url, restored_cnt, restored.scroll_y.value.to_i64(), rec.bytes_uploaded, tag)
+
+# @step: Exercise BoundedByteLruCache eviction invariants, RejectedOversize, and shared Studio catalog BMH search caching
+fn verify_w6_bounded_cache_and_showcase_search() -> (i64, i64, text, text):
+    var cache = BoundedByteLruCache.create(3, 100)
+    val p1 = cache.put("k1", "a", 40)
+    val p2 = cache.put("k2", "b", 40)
+    val p3 = cache.put("k3", "c", 30)
+    val over = cache.put("huge", "x", 200)
+    val sdn = cache.format_bounded_cache_telemetry_sdn()
+
+    val c0 = BoundedByteLruCache.create(8, 4096)
+    val (c1, miss_res) = search_studio_catalog_cached(c0, "browser")
+    val (c2, hit_res) = search_studio_catalog_cached(c1, "browser")
+    val outcomes = "{p1 == CachePutOutcome.Inserted}:{p2 == CachePutOutcome.Inserted}:{p3 == CachePutOutcome.Inserted}:{over == CachePutOutcome.RejectedOversize}"
+    val search_tag = "{miss_res.cache_hit}:{hit_res.cache_hit}:{hit_res.matched_ids.contains(\"browser\")}:{sdn.contains(BOUNDED_CACHE_TELEMETRY_SCHEMA)}"
+    (cache.current_bytes, cache.evictions + c2.hits, outcomes, search_tag)
+
+# @step: Render live liquid_dark Browser & Studio Icon Ladder and validate all 5 committed PNG artifacts on disk
+fn verify_w6_visual_png_proofs() -> (i64, i64, i64, text):
+    val live_theme = render_browser_theme_showcase_png("liquid_dark", "")
+    val live_icons = render_studio_icons_ladder_png("")
+    val files = [
+        "{BROWSER_VISUAL_PROOF_DIR}/browser_aqua_light_rendered.png",
+        "{BROWSER_VISUAL_PROOF_DIR}/browser_aqua_dark_rendered.png",
+        "{BROWSER_VISUAL_PROOF_DIR}/browser_liquid_light_rendered.png",
+        "{BROWSER_VISUAL_PROOF_DIR}/browser_liquid_dark_rendered.png",
+        "{BROWSER_VISUAL_PROOF_DIR}/browser_studio_icons_ladder.png"
+    ]
+    var valid_pngs: i64 = 0
+    var idx: i64 = 0
+    while idx < files.len():
+        val (sig, w, h) = _read_png_ihdr_dims(files[idx])
+        val expected_h = if idx == 4: 240 else: 400
+        if sig and w == 640 and h == expected_h:
+            valid_pngs = valid_pngs + 1
+        idx = idx + 1
+    val live_sep_ok = live_theme.passed and (live_theme.chrome_top_pixel != live_theme.content_well_pixel) and live_icons.passed
+    (valid_pngs, live_theme.pixel_count, live_icons.app_icon_count + live_icons.action_icon_count, "{live_sep_ok}")
+
+# @step: Validate Phase 3 41+2+47 backlog summary and fail-closed §9/§10 tracking v2 closure gate
+fn verify_w6_phase_three_backlog_screener() -> (i64, i64, i64, text, text):
+    val sum = summarize_phase_three_backlog()
+    val valid_common = TrackingV2ClosureInput(
+        bug_id: "web_render_negative_z_index_parsed_positive_2026-11-28",
+        proof_route: "p3_native_host",
+        producer_kind: "admitted_p3",
+        is_hardware_gpu: BrowserFlag.Off,
+        gpu_device_name: "",
+        is_target_guest: BrowserFlag.Off,
+        confidence: "reviewed",
+        applicability: "common",
+        review_ref: "review-b2-zindex-20261214",
+        root_owner_ref: "browser_engine.layout",
+        acceptance_count: 1,
+        executed_count: 12,
+        fail_receipts: 0,
+        source_sha: "ea91105e8c775dd909b4145a092ae4eb544c715d",
+        evidence_ref: "test/01_unit/app/browser_qual/css_layout_invalidation_and_geometry_spec.spl",
+        environment_id: "linux-x86_64-p3"
+    )
+    var seed_in = valid_common
+    seed_in.producer_kind = "bootstrap_seed"
+    var sw_vk = valid_common
+    sw_vk.proof_route = "p3_physical_vulkan"
+    sw_vk.is_hardware_gpu = BrowserFlag.On
+    sw_vk.gpu_device_name = "llvmpipe (LLVM 19.1.0, 256 bits)"
+
+    val v_allow = evaluate_tracking_v2_closure_gate(valid_common)
+    val v_seed = evaluate_tracking_v2_closure_gate(seed_in)
+    val v_vk = evaluate_tracking_v2_closure_gate(sw_vk)
+    val sdn = format_phase_three_backlog_report_sdn()
+    val verdicts = "{v_allow.verdict}:{v_seed.verdict}:{v_vk.verdict}"
+    (sum.total_bugs, sum.shared_dependency_bugs, sum.total_todos, verdicts, "{sdn.contains(\"db_rows_closed: 0\")}:{sum.open_bugs}:{sum.verification_pending_bugs}")
+
+describe "Simple Browser Wave 6 Interactive Shell Hooks, Bounded Cache, Visual PNG Proofs & Backlog Screener":
+
+    context "REQ-SBVP-017 BrowserShellSession Live Runtime Coordinator Hooks":
+        it "provides live Hangul autocomplete, crash recovery SDN round-trip, and Vulkan frame telemetry binding":
+            # @req REQ-SBVP-017
+            step("Run BrowserShellSession live autocomplete, crash recovery SDN, and Vulkan frame binding")
+            val (top_url, restored_cnt, restored_scroll, uploaded, tag) = verify_w6_interactive_shell_wiring()
+            # @capture(protocol_text): https://docs.simple-lang.org/ko, restored=1, scroll=240, 1228800B, epoch_bound=true
+            step("Assert bookmark-first completion URL, restored tab count and scroll offset, and frame telemetry upload bytes")
+            expect(top_url).to_equal("https://docs.simple-lang.org/ko")
+            expect(restored_cnt).to_equal(1)  # oracle: 1 active tab persisted and restored from SDN
+            expect(restored_scroll).to_equal(240)  # oracle: active tab scroll_y=240 preserved across crash recovery
+            expect(uploaded).to_equal(1228800)  # oracle: 640 * 480 * 4 = 1,228,800 RGBA8 bytes marked dirty before present
+            expect(tag).to_start_with("true:true:")
+
+    context "REQ-SBVP-018 BoundedByteLruCache & Shared Studio Catalog Search":
+        it "enforces strict byte and count eviction and accelerates repeated BMH Studio catalog lookups":
+            # @req REQ-SBVP-018
+            step("Exercise BoundedByteLruCache eviction, oversize rejection, and shared liquid_showcase catalog search")
+            val (cur_bytes, events_cnt, outcomes, search_tag) = verify_w6_bounded_cache_and_showcase_search()
+            # @capture(protocol_text): current_bytes=70, evictions+hits=2, RejectedOversize=true, catalog miss->hit parity
+            step("Assert bounded byte budget, eviction+hit totals, outcome states, and catalog cache hit")
+            expect(cur_bytes).to_equal(70)  # oracle: 40+40+30 evicts 40B k1 -> 70 bytes <= 100 byte cap
+            expect(events_cnt).to_equal(2)  # oracle: 1 cache eviction + 1 catalog cache hit = 2
+            expect(outcomes).to_equal("true:true:true:true")
+            expect(search_tag).to_equal("false:true:true:true")
+
+    context "REQ-SBVP-019 Rendered Browser Theme & Studio Icon Ladder PNG Proofs":
+        it "verifies all 5 PNG proof dimensions and renders live liquid_dark chrome + Studio icon ladder":
+            # @req REQ-SBVP-019
+            step("Verify live liquid_dark + Studio icon ladder renders and check all 5 committed PNG signatures & IHDR bounds")
+            val (valid_pngs, live_px_cnt, icon_total, live_sep_ok) = verify_w6_visual_png_proofs()
+            # @capture(protocol_text): 5/5 valid PNG IHDRs, 256000 live 640x400 px, 4 app + 11 action = 15 ladder glyphs
+            step("Assert 5 valid on-disk PNGs, 256000 640x400 theme pixels, 15 Studio icon glyphs, and chrome separation")
+            expect(valid_pngs).to_equal(5)  # oracle: 4 browser PNGs (640x400) + 1 icon ladder PNG (640x240) = 5 valid files
+            expect(live_px_cnt).to_equal(256000)  # oracle: 640 * 400 = 256,000 pixels rendered for live liquid_dark proof
+            expect(icon_total).to_equal(15)  # oracle: 4 app icons + 11 toolbar/window action glyphs = 15 rendered items
+            expect(live_sep_ok).to_equal("true")
+
+    context "REQ-SBVP-020 Phase-Three 41+2+47 Backlog Screener & Tracking v2 Closure Gate":
+        it "audits 41 bugs, 2 shared deps, and 47 TODOs while blocking bootstrap_seed and llvmpipe closures":
+            # @req REQ-SBVP-020
+            step("Summarize Dec-14 Phase 3 backlog inventory and test tracking v2 §9/§10 closure gate enforcement")
+            val (total_bugs, shared_deps, total_todos, verdicts, sdn_counts) = verify_w6_phase_three_backlog_screener()
+            # @capture(protocol_text): 41 bugs (16 open + 25 pending), 2 shared deps, 47 TODOs, seed/llvmpipe blocked
+            step("Assert deduplicated inventory counts, fail-closed gate verdicts, and zero premature DB closures")
+            expect(total_bugs).to_equal(41)  # oracle: 16 open + 25 verification_pending = 41 browser bug candidates
+            expect(shared_deps).to_equal(2)  # oracle: 2 shared infrastructure dependency bugs (TODO 1260 and 1277)
+            expect(total_todos).to_equal(47)  # oracle: 20 blocked + 27 open = 47 unique TODO screening records
+            expect(verdicts).to_equal("ELIGIBLE_COMMON_GLOBAL:BLOCKED_AWAITING_ADMITTED_P3_PRODUCER:BLOCKED_PHYSICAL_VULKAN_REQUIRED")
+            expect(sdn_counts).to_equal("true:16:25")

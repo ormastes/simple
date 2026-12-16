@@ -5,7 +5,7 @@
   `interpreter_mut_param_copyout_spec`, run directly)
 - **Component:** pure-Simple backend interpreter copy-out
   (`src/compiler/70.backend/backend/interpreter_control.spl`, `copyout_place_kind` / `copyout_stable_index`)
-- **Status:** verification_pending (fix landed in #16686; queued as TODO 1233)
+- **Status:** closed (2026-12-14, Stage 2 direct specs; Fable ruling)
 
 ## Reproduction
 
@@ -71,3 +71,25 @@ HIR and value types and a test evaluator. It observed one selector invocation
 and the expected literal index. The Stage 2 gate above remains outstanding.
 This change targets arguments with a computed outer index. Computed indices
 inside a further field or index chain and method receivers remain separate.
+
+## Stage 2 verification (2026-12-14, lane sub4-s2-me-topup)
+
+Landing tip `9fc1eef0872` on `work/sub4-s2-me-topup-20261213` (receiver prepin,
+`rt_allocation_owner_identity_v1` binding, slice4 `ParserModule` import, and the split
+self-store rule). Stage 2 `stage2_9fc1eef` (sha256 `21842ff93135c90c`) was built from that
+exact tip. Each spec ran alone under `systemd-run --user --scope -p MemoryMax=10G` with
+`/usr/bin/time %M`:
+
+| Spec | Result | Wall | Peak |
+|---|---|---|---|
+| `interpreter_me_receiver_copyback_direct_spec` (including `ps[pick()].set`, g99) | 3/3 | 47.6 s | 0.99 GB |
+| `interpreter_mut_param_copyout_direct_spec` | 2/2 | 36.2 s | 0.84 GB |
+| `interpreter_array_index_store_alias_direct_spec` | 9/9 | 34.0 s | 1.08 GB |
+| `macho_internal_linker_darwin_flags_xray_spec` | 8/8 | 148.8 s | 5.36 GB |
+| `coff_macho_alias_subsection_prevention_spec` | 2/2 | 34.4 s | 0.84 GB |
+| `item4_linker_macho_dylib_spec` | 11/11 | 37.0 s | 1.17 GB |
+
+Closed on the direct specs. The full frontend-in-interpreter specs (copy-out,
+index_store_owned, slice4) are tracked in
+[`interp_frontend_gap_chain_2026-12-14`](interp_frontend_gap_chain_2026-12-14.md) and
+[`interp_frontend_hir_lowering_rss_over_6gb_2026-12-14`](interp_frontend_hir_lowering_rss_over_6gb_2026-12-14.md).

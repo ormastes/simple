@@ -1,0 +1,199 @@
+# @jit_spec_entry
+# Rust seed JIT: a WHOLE reassignment (`p = S(..)`) of a by-value
+# value-struct parameter must not reach the caller, and a later field
+# replacement must not restore the wrong container. Twin of
+# test/01_unit/compiler/backend/seed_by_value_param_whole_reassignment_spec.spl
+# (same cases on the seed interpreter); the two must agree.
+# doc/08_tracking/bug/db/seed_by_value_param_whole_reassignment_reaches_caller_2026-12-16.sdn
+
+use std.spec.{describe, it, expect}
+
+struct WrOuter:
+    items: [i64]
+    n: i64
+
+fn wr_outer() -> WrOuter:
+    WrOuter(items: [1, 2], n: 0)
+
+fn wr_whole(p: WrOuter):
+    p = WrOuter(items: [], n: 5)
+
+fn wr_whole_then_field(p: WrOuter):
+    p = WrOuter(items: [7], n: 1)
+    p.items = [3, 3, 3]
+
+fn wr_whole_seen_inside(p: WrOuter) -> i64:
+    p = WrOuter(items: [4, 4, 4], n: 1)
+    p.items.len()
+
+fn wr_push_then_whole(p: WrOuter):
+    p.items.push(9)
+    p = WrOuter(items: [], n: 5)
+
+fn wr_clear_then_whole(p: WrOuter):
+    p.items = []
+    p = WrOuter(items: [8], n: 5)
+
+fn wr_save_restore_push(p: WrOuter):
+    val t = p.items
+    p.items = []
+    p.items = t
+    p.items.push(1)
+
+struct WrInner:
+    items: [i64]
+
+struct WrNest:
+    inner: WrInner
+    n: i64
+
+fn wr_relink_after_whole(p: WrOuter):
+    val t = p.items
+    p.items = []
+    p = WrOuter(items: [9], n: 1)
+    p.items = t
+
+fn wr_relink_after_whole_push(p: WrOuter):
+    val t = p.items
+    p.items = []
+    p = WrOuter(items: [9], n: 1)
+    p.items = t
+    p.items.push(1)
+
+fn wr_relink_after_nested_whole(p: WrNest):
+    val t = p.inner.items
+    p.inner.items = []
+    p.inner = WrInner(items: [6])
+    p.inner.items = t
+
+fn wr_relink_then_clear(p: WrOuter):
+    val t = p.items
+    p.items = []
+    p = WrOuter(items: [9], n: 1)
+    p.items = t
+    p.items.push(1)
+    p.items = []
+
+fn wr_relink_then_whole(p: WrOuter):
+    val t = p.items
+    p.items = []
+    p = WrOuter(items: [9], n: 1)
+    p.items = t
+    p.items.push(1)
+    p = WrOuter(items: [], n: 2)
+
+fn wr_mut_relink(mut p: WrOuter):
+    val t = p.items
+    p.items = []
+    p = WrOuter(items: [9], n: 1)
+    p.items = t
+
+fn wr_mut_relink_push(mut p: WrOuter):
+    val t = p.items
+    p.items = []
+    p = WrOuter(items: [9], n: 1)
+    p.items = t
+    p.items.push(1)
+
+fn wr_calls_mut_relink(p: WrOuter):
+    wr_mut_relink(p)
+
+fn wr_calls_mut_relink_push(p: WrOuter):
+    wr_mut_relink_push(p)
+
+fn wr_mut_clear(mut p: WrOuter):
+    p.items = []
+
+fn wr_replace_then_mut_relink(p: WrOuter):
+    p.items = [55, 66]
+    wr_mut_relink_push(p)
+
+fn wr_mut_relink_then_mut_clear(p: WrOuter):
+    wr_mut_relink_push(p)
+    wr_mut_clear(p)
+
+describe "by-value struct parameter whole reassignment":
+    it "whole reassignment does not reach the caller":
+        var a = wr_outer()
+        wr_whole(a)
+        expect(a.items.len()).to_equal(2)
+        expect(a.n).to_equal(0)
+
+    it "whole reassignment then field replacement does not reach the caller":
+        var a = wr_outer()
+        wr_whole_then_field(a)
+        expect(a.items.len()).to_equal(2)
+        expect(a.n).to_equal(0)
+
+    it "the body sees its own reassigned value":
+        var a = wr_outer()
+        val k = wr_whole_seen_inside(a)
+        expect(k).to_equal(3)
+        expect(a.items.len()).to_equal(2)
+
+    it "push before whole reassignment still carries the push":
+        var a = wr_outer()
+        wr_push_then_whole(a)
+        expect(a.items.len()).to_equal(3)
+        expect(a.n).to_equal(0)
+
+    it "field replacement then whole reassignment does not reach the caller":
+        var a = wr_outer()
+        wr_clear_then_whole(a)
+        expect(a.items.len()).to_equal(2)
+
+    it "save, replace, restore, then push carries the push":
+        var a = wr_outer()
+        wr_save_restore_push(a)
+        expect(a.items.len()).to_equal(3)
+
+    it "save, replace, whole reassign, store back keeps the caller's container":
+        var a = wr_outer()
+        wr_relink_after_whole(a)
+        expect(a.items.len()).to_equal(2)
+        expect(a.n).to_equal(0)
+
+    it "save, replace, whole reassign, store back, push carries the push":
+        var a = wr_outer()
+        wr_relink_after_whole_push(a)
+        expect(a.items.len()).to_equal(3)
+        expect(a.n).to_equal(0)
+
+    it "nested save, replace, parent reassign, store back keeps the caller's container":
+        var a = WrNest(inner: WrInner(items: [1, 2]), n: 0)
+        wr_relink_after_nested_whole(a)
+        expect(a.inner.items.len()).to_equal(2)
+
+    it "a store over the stored-back container keeps the pushed container":
+        var a = wr_outer()
+        wr_relink_then_clear(a)
+        expect(a.items.len()).to_equal(3)
+
+    it "a whole reassignment over the stored-back container keeps the pushed container":
+        var a = wr_outer()
+        wr_relink_then_whole(a)
+        expect(a.items.len()).to_equal(3)
+        expect(a.n).to_equal(0)
+
+    it "mut callee store-back after whole reassignment, from a by-value caller":
+        var a = wr_outer()
+        wr_calls_mut_relink(a)
+        expect(a.items.len()).to_equal(2)
+        expect(a.n).to_equal(0)
+
+    it "mut callee store-back and push after whole reassignment, from a by-value caller":
+        var a = wr_outer()
+        wr_calls_mut_relink_push(a)
+        expect(a.items.len()).to_equal(3)
+        expect(a.n).to_equal(0)
+
+    it "by-value caller replacing field before mut callee store-back keeps caller container":
+        var a = wr_outer()
+        wr_replace_then_mut_relink(a)
+        expect(a.items.len()).to_equal(2)
+        expect(a.items[0]).to_equal(1)
+
+    it "mut callee store-back followed by mut callee clear keeps pushed container":
+        var a = wr_outer()
+        wr_mut_relink_then_mut_clear(a)
+        expect(a.items.len()).to_equal(3)

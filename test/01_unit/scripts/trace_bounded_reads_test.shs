@@ -1,0 +1,34 @@
+#!/bin/sh
+# Supply the Simple command prefix, for example /absolute/path/simple run.
+# Keep a real copy of the I/O owner in a distinct checkout. Linking the
+# entire source root would reuse the original private-import exceptions.
+set -eu
+[ "$#" -gt 0 ] || { echo 'expected a Simple command' >&2; exit 2; }
+repo=$(CDPATH='' cd -- "$(dirname "$0")/../../.." && pwd -P)
+isolated=$(mktemp -d)
+trap 'rm -rf -- "$isolated"' EXIT
+cd "$isolated"
+mkdir -p src/lib/nogc_sync_mut/io test
+owner=src/lib/nogc_sync_mut/io/file_ops.spl
+cp "$repo/$owner" "$owner"
+for parent in src/lib src/lib/nogc_sync_mut src/lib/nogc_sync_mut/io; do
+    for child in "$repo/$parent"/*; do
+        target=$parent/${child##*/}
+        if [ ! -e "$target" ] && [ ! -L "$target" ]; then
+            ln -s "$child" "$target"
+        fi
+    done
+done
+ln -s "$repo/src/compiler" src/compiler
+ln -s "$repo/src/app" src/app
+cp "$repo/test/fixtures/trace_bounded_reads/main.spl" test/main.spl
+printf 'case\n' >source.spl
+ln -s source.spl linked.spl
+if ! SIMPLE_LIB="$repo/src" "$@" test/main.spl >output 2>&1; then
+    tail -6 output >&2
+    exit 1
+fi
+if grep -E 'visibility-warning.*file_read_regular_no_follow_bounded' output >&2; then
+    exit 1
+fi
+grep -Fx TRACE_BOUNDED_READS_OK output

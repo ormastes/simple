@@ -138,6 +138,7 @@ fn pp_lines(source: text, initial: {text: text}, root: text, depth: i64, read_he
     var groups: [PpGroup] = []
     var active = true
     var block = false
+    var output_in_comment = false
     val joined = source.replace("\r\n", "\n").replace("\\\n", "")
     for line in joined.split("\n"):
         val started_in_comment = block
@@ -149,8 +150,18 @@ fn pp_lines(source: text, initial: {text: text}, root: text, depth: i64, read_he
                 if expanded.3 != "":
                     errors.push(expanded.3)
                 else:
+                    # A removed directive can own the opening delimiter.
+                    # Restore it only when its continuation reaches the output.
+                    if started_in_comment and not output_in_comment:
+                        output.push("/*")
                     output.push(expanded.0)
+                    output_in_comment = block
             continue
+        # A directive after */ consumes the closing delimiter along with
+        # the directive. Close the emitted comment before any include body.
+        if output_in_comment:
+            output.push("*/")
+            output_in_comment = false
         val body = scan.1.substring(1, scan.1.byte_len()).trim()
         val directive = pp_word(body)
         val arg = body.substring(directive.byte_len(), body.byte_len()).trim()
@@ -177,6 +188,11 @@ fn pp_lines(source: text, initial: {text: text}, root: text, depth: i64, read_he
             if groups.len() == 0:
                 errors.push("unmatched #" + directive)
                 continue
+            # Comments were removed by the directive scan. Only elif accepts
+            # an expression. Do not select a layout for a misspelled elif.
+            val extra = directive != "elif" and arg != ""
+            if extra:
+                errors.push("unexpected tokens after #" + directive)
             val prev = groups[groups.len() - 1]
             groups.pop()
             if directive == "endif":
@@ -184,7 +200,7 @@ fn pp_lines(source: text, initial: {text: text}, root: text, depth: i64, read_he
             else:
                 if prev.saw_else:
                     errors.push("branch after #else")
-                var enabled = prev.parent and not prev.taken
+                var enabled = prev.parent and not prev.taken and not extra and not prev.saw_else
                 if enabled and directive == "elif":
                     match pp_eval_condition(arg, defs):
                         case Ok(flag): enabled = flag
@@ -194,7 +210,7 @@ fn pp_lines(source: text, initial: {text: text}, root: text, depth: i64, read_he
                             active = false
                             continue
                 active = prev.parent and enabled
-                groups.push(PpGroup(parent: prev.parent, taken: prev.taken or enabled, saw_else: directive == "else"))
+                groups.push(PpGroup(parent: prev.parent, taken: prev.taken or enabled, saw_else: prev.saw_else or directive == "else"))
         elif active:
             if directive == "define":
                 val name = pp_word(arg)

@@ -3,6 +3,7 @@ use std.common.crypto.sha256.{sha256_text}
 use std.nogc_sync_mut.io_runtime.{dir_create_all}
 use compiler.driver.cache.action_key.{action_key_sort_texts}
 use compiler.driver.driver_build.native_link_receipt_v1.{native_link_key_v1,
+    native_link_requires_stage4_admission_v1,
     native_link_receipt_render_v1, native_link_receipt_output_digest_v1,
     native_shared_receipt_render_v1, native_shared_receipt_read_v1, native_dynlib_replace_by_rename_v1,
     native_link_nm_batches_v1, native_link_parse_nm_defined_symbols_v1,
@@ -15,6 +16,30 @@ val D1: text = "1111111111111111111111111111111111111111111111111111111111111111
 val D2: text = "2222222222222222222222222222222222222222222222222222222222222222"
 
 describe "native link receipt":
+    it "requires fresh Stage4 family admission even for an exact retained output":
+        val key = native_link_key_v1([D1], "out/app", "opt=3", [])
+        val receipt = native_link_receipt_render_v1(key, D2)
+        expect(native_link_receipt_output_digest_v1(receipt, key)).to_equal(D2)
+        expect(native_link_requires_stage4_admission_v1("1", "simple", D1)).to_be(true)
+        expect(native_link_requires_stage4_admission_v1("1", "simple", D2)).to_be(true)
+        expect(native_link_requires_stage4_admission_v1("1", "SIMPLE", "")).to_be(true)
+        expect(native_link_requires_stage4_admission_v1("1", "c", D1)).to_be(true)
+        expect(native_link_requires_stage4_admission_v1("1", "c", "")).to_be(false)
+        expect(native_link_requires_stage4_admission_v1("0", "simple", D1)).to_be(false)
+
+    it "routes bootstrap and initializer links around generic lookup and publication":
+        val source = rt_file_read_text("src/compiler/80.driver/driver_build/native_link_receipt_v1.spl") ?? ""
+        val wrapper = source.find("match native_link_with_receipt_v2(objects, output, opts)")
+        val guard = source.find("if native_link_requires_stage4_admission_v1(")
+        val fresh = source.find("return link_llvm_native_with_receipt_v2(objects, output, opts)")
+        val mode = source.find("val mode = env_get_opt(\"SIMPLE_LINK_RECEIPT\")")
+        val publish = source.find("val published = _publish_receipt_v1(receipt_path, published_content)")
+        expect(wrapper).to_be_greater_than(-1)
+        expect(guard).to_be_greater_than(wrapper)
+        expect(fresh).to_be_greater_than(guard)
+        expect(mode).to_be_greater_than(fresh)
+        expect(publish).to_be_greater_than(mode)
+
     it "keys on object content digests in link order":
         val a = native_link_key_v1([D1, D2], "out/app", "opt=3", [])
         expect(native_link_key_v1([D1, D2], "out/app", "opt=3", [])).to_equal(a)

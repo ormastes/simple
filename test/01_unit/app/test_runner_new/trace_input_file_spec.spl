@@ -1,0 +1,63 @@
+# @cover src/app/test_runner_new/trace_input_file.spl
+use std.spec.{describe, expect, it, skip}
+use app.test_runner_new.trace_input_file.{read_trace_input, remove_trace_input, write_trace_input}
+use std.io_runtime.{host_os}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_create_exclusive, file_write_text_at, secure_temp_dir}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+
+val ABC_SHA256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+describe "trace worker input sidecar":
+    it "creates the input exclusively and verifies its exact digest":
+        val directory = secure_temp_dir(".", "trace-input-roundtrip").unwrap()
+        val path = directory + "/result.sdn"
+        val digest = write_trace_input(path, "abc").unwrap()
+        expect(digest).to_equal(ABC_SHA256)
+        expect(write_trace_input(path, "replacement").is_err()).to_equal(true)
+        expect(read_trace_input(path, digest)).to_equal(Ok("abc"))
+        expect(read_trace_input(path, "0".repeat(64)).is_err()).to_equal(true)
+        expect(remove_trace_input(path)).to_equal(true)
+        expect(read_trace_input(path, digest).is_err()).to_equal(true)
+        dir_remove_all(directory)
+
+    it "preserves UTF-8 and line endings through the exact-byte check":
+        val directory = secure_temp_dir(".", "trace-input-utf8").unwrap()
+        val path = directory + "/result.sdn"
+        val frame = "é日本\r\n"
+        val digest = write_trace_input(path, frame).unwrap()
+        expect(read_trace_input(path, digest)).to_equal(Ok(frame))
+        dir_remove_all(directory)
+
+    it "rejects oversized writes and independently oversized disk inputs":
+        val directory = secure_temp_dir(".", "trace-input-limit").unwrap()
+        val path = directory + "/result.sdn"
+        val oversized = "x".repeat(4194305)
+        expect(write_trace_input(path, oversized).unwrap_err()).to_contain("4 MiB")
+        expect(file_write_text_at(path + ".trace-input.sdn", 4194304, "x")).to_equal(1)
+        expect(read_trace_input(path, ABC_SHA256).unwrap_err()).to_contain("regular no-follow bounded file read")
+        dir_remove_all(directory)
+
+    it "refuses an existing directory in the input slot":
+        val directory = secure_temp_dir(".", "trace-input-nonregular").unwrap()
+        # The slot is a directory, so neither exclusive creation nor no-follow
+        # regular-file reading can treat it as an input document.
+        val sidecar = directory + "/result.sdn.trace-input.sdn"
+        expect(dir_create_all(sidecar)).to_equal(true)
+        expect(write_trace_input(directory + "/result.sdn", "abc").is_err()).to_equal(true)
+        expect(read_trace_input(directory + "/result.sdn", ABC_SHA256).is_err()).to_equal(true)
+        dir_remove_all(directory)
+
+
+    if host_os() == "windows":
+        skip("refuses a symlink even when its target has the expected digest", "symbolic link fixture uses POSIX ln")
+    else:
+        it "refuses a symlink even when its target has the expected digest":
+            val directory = secure_temp_dir(".", "trace-input-symlink").unwrap()
+            val path = directory + "/result.sdn"
+            expect(file_create_exclusive(directory + "/input.sdn", "abc")).to_equal(true)
+            val (_out, _err, code) = process_run_bounded("ln", ["-s", "input.sdn", path + ".trace-input.sdn"], 2000, 4096)
+            expect(code).to_equal(0)
+            expect(write_trace_input(path, "abc").is_err()).to_equal(true)
+            expect(read_trace_input(path, ABC_SHA256).is_err()).to_equal(true)
+            dir_remove_all(directory)

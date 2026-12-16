@@ -31,12 +31,11 @@ use std.nogc_sync_mut.io.secure_temp_dir.{
 # migration Phase 1, 2026-12-06); bodies are identical to the removed local
 # definitions and re-exporting keeps every historical caller working.
 export use std.nogc_async_mut.io.file_meta.{file_exists, file_size, file_size_raw, file_modified_time}
+export use std.nogc_sync_mut.sffi.file_hash.{file_hash_sha256}
 @unsafe(reason: "legacy UTF-8 replacement provider owns create mode and empty-write semantics", capabilities: [ffi])
 extern fn rt_file_write_text_at(path: text, offset: i64, data: text) -> i64
 @unsafe(reason: "raw nullable mmap byte-array ABI; nil means mapping or read failure", capabilities: [ffi])
 extern fn rt_file_mmap_read_bytes(path: text) -> [i64]?
-@unsafe(reason: "raw SHA-256 text ABI; provider may use nil for unreadable input and is not admitted", capabilities: [ffi])
-extern fn rt_file_hash_sha256(path: text) -> text?
 @unsafe(reason: "acquires an OS-owned file descriptor that must be released exactly once", capabilities: [ffi])
 extern fn rt_file_lock(path: text, timeout_secs: i64) -> i64
 @unsafe(reason: "consumes a raw OS file-lock descriptor", capabilities: [ffi])
@@ -87,7 +86,8 @@ fn file_is_regular_no_follow(path: text) -> bool:
     unsafe(capabilities: [ffi]):
         rt_file_is_regular_no_follow(host_path_native(path))
 
-fn file_read_regular_no_follow_bounded(path: text, max_bytes: i64) -> Result<text, text>:
+# @allow(primitive_api) reason: retain the SCV metadata reader byte ceiling in the public I/O facade
+pub fn file_read_regular_no_follow_bounded(path: text, max_bytes: i64) -> Result<text, text>:
     # The byte provider preserves no-follow, regular-file and size admission.
     # Decode only after that authoritative binary operation succeeds.
     val bytes = file_read_regular_no_follow_bounded_bytes(path, max_bytes)?
@@ -107,7 +107,8 @@ fn _finish_bounded_no_follow_bytes(content: [u8]?, label: text) -> Result<[u8], 
     Err("{label} failed ({_read_no_follow_failure_name()})")
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in file_read_regular_no_follow_bounded_bytes", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
-fn file_read_regular_no_follow_bounded_bytes(path: text, max_bytes: i64) -> Result<[u8], text>:
+# @allow(primitive_api) reason: trace inventory validation needs the exact bytes and an explicit size ceiling
+pub fn file_read_regular_no_follow_bounded_bytes(path: text, max_bytes: i64) -> Result<[u8], text>:
     if max_bytes < 0:
         return Err("bounded file read requires a non-negative limit")
     var content: [u8]? = None
@@ -694,12 +695,6 @@ fn file_stat(path: text) -> i64:
 
 fn file_remove(path: text) -> bool:
     file_delete(path)
-
-@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in file_hash_sha256", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
-fn file_hash_sha256(path: text) -> text?:
-    """SHA-256 hex digest of the file, or nil when it is missing or unreadable."""
-    unsafe(capabilities: [ffi]):
-        rt_file_hash_sha256(host_path_native(path))
 
 fn file_read_lines(path: text) -> Result<[text], text>:
     match read_file_text_result(path):

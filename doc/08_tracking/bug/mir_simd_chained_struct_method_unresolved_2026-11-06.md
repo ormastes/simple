@@ -1,6 +1,8 @@
 # mir_simd_chained_struct_method_unresolved_2026-11-06
 
-Status: fix-implemented-verification-pending (P2). Fixed by #7107 (`afcd87b7409`).
+Status: closed (P2) — verified 2026-12-14 on simple-bootstrap-1.0.0-rc.74-linux-aarch64
+
+Fixed by #7107 (`afcd87b7409`).
 
 ## Symptom
 Stage3 native build of module `lib.nogc_sync_mut.simd` (ML-KEM NTT SIMD path)

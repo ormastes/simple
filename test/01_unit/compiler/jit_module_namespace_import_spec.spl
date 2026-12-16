@@ -21,11 +21,11 @@ lowering of flattened units.
 ## Compatibility and limitations
 
 Shells out to the seed binary (`SIMPLE_BIN`, default `bin/simple`) with
-`SIMPLE_EXECUTION_MODE=jit`. The interpreter lane resolves namespaces through
+`run --mode=jit`. The interpreter lane resolves namespaces through
 its own resolver and is always correct here, so an in-process assertion would
 be green on a broken JIT. The fn-call forms failed codegen and were silently
-demoted to the interpreter (exit 0, correct output), so the oracle is the
-absence of the demotion markers that run actually printed. The constant forms
+demoted to the interpreter (exit 0, correct output). The child must emit a
+positive JIT marker, and its output must contain no demotion diagnostic. The constant forms
 never demoted -- they printed a garbage value -- so the oracle there is the
 EXACT stdout `42`.
 """
@@ -48,7 +48,8 @@ off an unrelated value and printed a different garbage number every run.
 use std.spec.step
 
 use std.spipe.*
-use std.io.{process_run, env_get, env_set}
+use std.io_runtime.{env_get, file_read, file_copy, dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
+use test.helpers.backend_mode_probe.{run_backend_probe, marked_backend_source, backend_probe_matches}
 
 fn simple_binary() -> text:
     var configured = env_get("SIMPLE_BIN") ?? ""
@@ -65,17 +66,27 @@ fn simple_binary() -> text:
 fn fixture_entry(form: text) -> text:
     "test/fixtures/jit_use_alias/src/{form}.spl"
 
-# The runner exports `SIMPLE_EXECUTION_MODE=interpret`; pin the child to the
-# JIT lane and restore the runner's value afterwards.
+fn stage_namespace() -> text:
+    val root = "build/test_fixtures/jit-namespace-{getpid()}-{time_now_unix_micros()}"
+    expect dir_create_all(root + "/src/alib")
+    for leaf in ["core", "user"]:
+        expect file_copy(fixture_entry("alib/" + leaf), root + "/src/alib/" + leaf + ".spl")
+    root
+
 fn run_form(form: text) -> (text, text, i64):
-    val previous = env_get("SIMPLE_EXECUTION_MODE") ?? ""
-    val prev_warn = env_get("SIMPLE_RUST_SEED_WARNING") ?? ""
-    env_set("SIMPLE_EXECUTION_MODE", "jit")
-    env_set("SIMPLE_RUST_SEED_WARNING", "0")
-    val result = process_run(simple_binary(), ["run", fixture_entry(form)])
-    env_set("SIMPLE_RUST_SEED_WARNING", prev_warn)
-    env_set("SIMPLE_EXECUTION_MODE", previous)
+    val root = stage_namespace()
+    val result = run_backend_probe(simple_binary(), root + "/src/" + form + ".spl", file_read(fixture_entry(form)), "jit")
+    val _ = dir_remove_all(root)
     result
+
+describe "Namespace import engine marker":
+    it "retains the nested module and rejects a late backend marker":
+        val root = stage_namespace()
+        expect file_read(root + "/src/alib/user.spl").contains("alib.core")
+        expect marked_backend_source(file_read(fixture_entry("nested_namespace")), "jit").contains("if rt_is_jit_runtime(): print(\"backend=jit\")")
+        expect backend_probe_matches("backend=jit\n42\n", "jit")
+        expect not backend_probe_matches("42\nbackend=jit\n", "jit")
+        val _ = dir_remove_all(root)
 
 fn stayed_on_jit(stdout: text, stderr: text) -> bool:
     val combined = stdout + stderr

@@ -1,0 +1,506 @@
+# SoSix-only pure deterministic mux, single-writer lease, and bounded output ring registry.
+#
+# Enforces <= 1 active writer per (session_id, generation), monotonic fencing epochs,
+# per-client bounded output rings (64 frames / 262144 bytes) with gap snapshot resync,
+# writer-only PTY resize, input_seq deduplication per (epoch, client_id), and clean
+# generation-bumped restart recovery.
+
+pub enum CaretPanePermissionV1:
+    Viewer
+    Writer
+
+# reason: generation/epoch/expires_at_ms encode monotonic single-writer lease fencing and millisecond expiry deadlines
+@allow(primitive_api)
+pub struct CaretWriterLeaseV1:
+    lease_id: text
+    user_id: text
+    client_id: text
+    worker_id: text
+    session_id: text
+    pane_id: text
+    generation: i64
+    epoch: i64
+    permission: CaretPanePermissionV1
+    expires_at_ms: i64
+
+# reason: generation/seq/cols/rows/is_snapshot mirror PTY wire frame sequence, dimensions, and snapshot flag
+@allow(primitive_api)
+pub struct CaretPaneOutputFrameV1:
+    session_id: text
+    generation: i64
+    seq: i64
+    cols: i64
+    rows: i64
+    data: text
+    is_snapshot: bool
+
+# reason: attached/next_seq/ring_bytes/gap_detected track per-client bounded ring cursor, byte budget, and gap resync state
+@allow(primitive_api)
+pub struct CaretPaneClientQueueV1:
+    client_id: text
+    user_id: text
+    attached: bool
+    next_seq: i64
+    ring: [CaretPaneOutputFrameV1]
+    ring_bytes: i64
+    gap_detected: bool
+
+# reason: generation/latest_epoch/latest_seq/pty_cols/pty_rows/recovery_required/provider_exited represent PTY mux fencing, dimensions, and lifecycle flags
+@allow(primitive_api)
+pub struct CaretPaneSessionMuxV1:
+    worker_id: text
+    session_id: text
+    pane_id: text
+    generation: i64
+    latest_epoch: i64
+    writer_lease: Option<CaretWriterLeaseV1>
+    clients: Dict<text, CaretPaneClientQueueV1>
+    latest_seq: i64
+    pty_cols: i64
+    pty_rows: i64
+    last_snapshot: text
+    last_input_seq_by_epoch: Dict<text, i64>
+    applied_inputs: [text]
+    recovery_required: bool
+    provider_exited: bool
+
+# reason: max_queue_frames and max_queue_bytes enforce the bounded per-client output ring caps (64 frames, 262144 bytes)
+@allow(primitive_api)
+pub struct CaretPaneMuxRegistryV1:
+    sessions: Dict<text, CaretPaneSessionMuxV1>
+    max_queue_frames: i64
+    max_queue_bytes: i64
+
+pub fn pane_mux_registry_new_v1() -> CaretPaneMuxRegistryV1:
+    CaretPaneMuxRegistryV1(sessions: {}, max_queue_frames: 64, max_queue_bytes: 262144)
+
+# reason: reports active writer count (0 or 1) for a session mux invariant check
+@allow(primitive_api)
+pub fn pane_mux_active_writer_count_v1(sess: CaretPaneSessionMuxV1) -> i64:
+    if sess.writer_lease.is_some(): 1 else: 0
+
+# reason: generation/cols/rows are integer session generation and PTY dimension parameters
+@allow(primitive_api)
+pub fn pane_mux_attach_v1(
+    reg: CaretPaneMuxRegistryV1,
+    worker_id: text,
+    session_id: text,
+    pane_id: text,
+    generation: i64,
+    user_id: text,
+    client_id: text,
+    cols: i64,
+    rows: i64
+) -> Result<CaretPaneMuxRegistryV1, text>:
+    if worker_id == "" or session_id == "" or pane_id == "" or user_id == "" or client_id == "":
+        return Err("pane-attach-invalid-args")
+    if generation < 0 or cols <= 0 or rows <= 0:
+        return Err("pane-attach-invalid-dimensions")
+
+    var next_reg = reg
+    var sess = if next_reg.sessions.contains_key(session_id):
+        val existing = next_reg.sessions[session_id]
+        if existing.generation != generation:
+            return Err("pane-attach-stale-generation")
+        if existing.worker_id != worker_id or existing.pane_id != pane_id:
+            return Err("pane-attach-binding-mismatch")
+        existing
+    else:
+        CaretPaneSessionMuxV1(
+            worker_id: worker_id,
+            session_id: session_id,
+            pane_id: pane_id,
+            generation: generation,
+            latest_epoch: 0,
+            writer_lease: None,
+            clients: {},
+            latest_seq: 0,
+            pty_cols: cols,
+            pty_rows: rows,
+            last_snapshot: "",
+            last_input_seq_by_epoch: {},
+            applied_inputs: [],
+            recovery_required: false,
+            provider_exited: false
+        )
+
+    # Attaching NEVER self-promotes to Writer; client always starts as Viewer.
+    val has_prior = sess.latest_seq > 0 or sess.last_snapshot != ""
+    val queue = CaretPaneClientQueueV1(
+        client_id: client_id,
+        user_id: user_id,
+        attached: true,
+        next_seq: sess.latest_seq + 1,
+        ring: [],
+        ring_bytes: 0,
+        gap_detected: has_prior
+    )
+    var clients = sess.clients
+    clients[client_id] = queue
+    sess.clients = clients
+
+    var sessions = next_reg.sessions
+    sessions[session_id] = sess
+    next_reg.sessions = sessions
+    Ok(next_reg)
+
+# reason: generation/now_ms/ttl_ms/force_approved_transfer encode lease generation fencing, clock deadline, and explicit transfer flag
+@allow(primitive_api)
+pub fn pane_mux_take_control_v1(
+    reg: CaretPaneMuxRegistryV1,
+    session_id: text,
+    generation: i64,
+    user_id: text,
+    client_id: text,
+    lease_id: text,
+    now_ms: i64,
+    ttl_ms: i64,
+    force_approved_transfer: bool
+) -> Result<(CaretPaneMuxRegistryV1, CaretWriterLeaseV1), text>:
+    if lease_id == "" or user_id == "" or client_id == "" or ttl_ms <= 0:
+        return Err("writer-lease-invalid-args")
+    if not reg.sessions.contains_key(session_id):
+        return Err("pane-session-not-found")
+
+    var sess = reg.sessions[session_id]
+    if sess.generation != generation:
+        return Err("pane-generation-stale")
+    if not sess.clients.contains_key(client_id) or not sess.clients[client_id].attached:
+        return Err("pane-client-not-attached")
+
+    val can_acquire = match sess.writer_lease:
+        case None: true
+        case Some(current):
+            current.client_id == client_id or now_ms >= current.expires_at_ms or force_approved_transfer
+    if not can_acquire:
+        return Err("writer-lease-held-by-another-client")
+
+    val next_epoch = sess.latest_epoch + 1
+    val lease = CaretWriterLeaseV1(
+        lease_id: lease_id,
+        user_id: user_id,
+        client_id: client_id,
+        worker_id: sess.worker_id,
+        session_id: session_id,
+        pane_id: sess.pane_id,
+        generation: sess.generation,
+        epoch: next_epoch,
+        permission: CaretPanePermissionV1.Writer,
+        expires_at_ms: now_ms + ttl_ms
+    )
+    sess.latest_epoch = next_epoch
+    sess.writer_lease = Some(lease)
+
+    var next_reg = reg
+    var sessions = next_reg.sessions
+    sessions[session_id] = sess
+    next_reg.sessions = sessions
+    Ok((next_reg, lease))
+
+# reason: epoch identifies the writer lease generation being released
+@allow(primitive_api)
+pub fn pane_mux_release_control_v1(
+    reg: CaretPaneMuxRegistryV1,
+    session_id: text,
+    client_id: text,
+    epoch: i64
+) -> Result<CaretPaneMuxRegistryV1, text>:
+    if not reg.sessions.contains_key(session_id):
+        return Err("pane-session-not-found")
+    var sess = reg.sessions[session_id]
+    match sess.writer_lease:
+        case None:
+            return Err("writer-lease-not-held")
+        case Some(current):
+            if current.client_id != client_id:
+                return Err("writer-lease-not-owned")
+            if current.epoch != epoch:
+                return Err("writer-epoch-stale")
+
+    sess.writer_lease = None
+    var next_reg = reg
+    var sessions = next_reg.sessions
+    sessions[session_id] = sess
+    next_reg.sessions = sessions
+    Ok(next_reg)
+
+fn _append_frame_bounded(
+    q: CaretPaneClientQueueV1,
+    frame: CaretPaneOutputFrameV1,
+    max_frames: i64,
+    max_bytes: i64
+) -> CaretPaneClientQueueV1:
+    var next = q
+    val frame_bytes = frame.data.byte_len()
+    if max_frames <= 0 or max_bytes <= 0 or frame_bytes > max_bytes:
+        next.ring = []
+        next.ring_bytes = 0
+        next.gap_detected = true
+        next.next_seq = frame.seq + 1
+        return next
+
+    var ring = next.ring
+    ring.push(frame)
+    var total_bytes = next.ring_bytes + frame_bytes
+    var first: i64 = 0
+    while (ring.len() - first > max_frames or total_bytes > max_bytes) and first < ring.len():
+        total_bytes = total_bytes - ring[first].data.byte_len()
+        first = first + 1
+        next.gap_detected = true
+
+    next.ring = if first > 0: ring.slice(first, ring.len()) else: ring
+    next.ring_bytes = total_bytes
+    next
+
+pub fn pane_mux_push_output_v1(
+    reg: CaretPaneMuxRegistryV1,
+    session_id: text,
+    data: text,
+    snapshot_text: text
+) -> Result<CaretPaneMuxRegistryV1, text>:
+    if not reg.sessions.contains_key(session_id):
+        return Err("pane-session-not-found")
+
+    var sess = reg.sessions[session_id]
+    val next_seq = sess.latest_seq + 1
+    sess.latest_seq = next_seq
+    if snapshot_text != "":
+        sess.last_snapshot = snapshot_text
+
+    val frame = CaretPaneOutputFrameV1(
+        session_id: session_id,
+        generation: sess.generation,
+        seq: next_seq,
+        cols: sess.pty_cols,
+        rows: sess.pty_rows,
+        data: data,
+        is_snapshot: false
+    )
+
+    var updated_clients = sess.clients
+    for cid in sess.clients.keys():
+        val q = sess.clients[cid]
+        if q.attached:
+            updated_clients[cid] = _append_frame_bounded(q, frame, reg.max_queue_frames, reg.max_queue_bytes)
+    sess.clients = updated_clients
+
+    var next_reg = reg
+    var sessions = next_reg.sessions
+    sessions[session_id] = sess
+    next_reg.sessions = sessions
+    Ok(next_reg)
+
+pub fn pane_mux_read_output_v1(
+    reg: CaretPaneMuxRegistryV1,
+    session_id: text,
+    client_id: text
+) -> (CaretPaneMuxRegistryV1, [CaretPaneOutputFrameV1], Option<CaretPaneOutputFrameV1>):
+    if not reg.sessions.contains_key(session_id):
+        return (reg, [], None)
+    var sess = reg.sessions[session_id]
+    if not sess.clients.contains_key(client_id):
+        return (reg, [], None)
+    var q = sess.clients[client_id]
+    if not q.attached:
+        return (reg, [], None)
+
+    var frames: [CaretPaneOutputFrameV1] = []
+    var gap_snapshot: Option<CaretPaneOutputFrameV1> = None
+    if q.gap_detected:
+        gap_snapshot = Some(CaretPaneOutputFrameV1(
+            session_id: session_id,
+            generation: sess.generation,
+            seq: sess.latest_seq,
+            cols: sess.pty_cols,
+            rows: sess.pty_rows,
+            data: sess.last_snapshot,
+            is_snapshot: true
+        ))
+        q.gap_detected = false
+        q.ring = []
+        q.ring_bytes = 0
+        q.next_seq = sess.latest_seq + 1
+    else:
+        frames = q.ring
+        q.ring = []
+        q.ring_bytes = 0
+        q.next_seq = sess.latest_seq + 1
+
+    var clients = sess.clients
+    clients[client_id] = q
+    sess.clients = clients
+
+    var next_reg = reg
+    var sessions = next_reg.sessions
+    sessions[session_id] = sess
+    next_reg.sessions = sessions
+    (next_reg, frames, gap_snapshot)
+
+# reason: generation/epoch/input_seq/now_ms fence stale sessions, epochs, duplicate input sequences, and expired leases
+@allow(primitive_api)
+pub fn pane_mux_apply_input_v1(
+    reg: CaretPaneMuxRegistryV1,
+    session_id: text,
+    generation: i64,
+    client_id: text,
+    lease_id: text,
+    epoch: i64,
+    input_seq: i64,
+    payload: text,
+    now_ms: i64
+) -> Result<(CaretPaneMuxRegistryV1, text), text>:
+    if not reg.sessions.contains_key(session_id):
+        return Err("pane-session-not-found")
+    var sess = reg.sessions[session_id]
+    if sess.generation != generation:
+        return Err("pane-generation-stale")
+    if input_seq <= 0:
+        return Err("pane-input-seq-invalid")
+
+    match sess.writer_lease:
+        case None:
+            return Err("pane-input-unauthorized")
+        case Some(lease):
+            if lease.client_id != client_id or lease.lease_id != lease_id or lease.permission != CaretPanePermissionV1.Writer:
+                return Err("pane-input-unauthorized")
+            if lease.epoch != epoch:
+                return Err("writer-epoch-stale")
+            if now_ms >= lease.expires_at_ms:
+                return Err("writer-lease-expired")
+
+    val dedup_key = epoch.to_text() + ":" + client_id
+    val prev_seq = sess.last_input_seq_by_epoch[dedup_key] ?? 0
+    if input_seq <= prev_seq:
+        return Ok((reg, "duplicate-ignored"))
+
+    var seq_map = sess.last_input_seq_by_epoch
+    seq_map[dedup_key] = input_seq
+    sess.last_input_seq_by_epoch = seq_map
+
+    var inputs = sess.applied_inputs
+    inputs.push(payload)
+    sess.applied_inputs = inputs
+
+    var next_reg = reg
+    var sessions = next_reg.sessions
+    sessions[session_id] = sess
+    next_reg.sessions = sessions
+    Ok((next_reg, "applied"))
+
+# reason: generation/epoch/cols/rows/now_ms validate active writer authority and target PTY dimensions
+@allow(primitive_api)
+pub fn pane_mux_apply_resize_v1(
+    reg: CaretPaneMuxRegistryV1,
+    session_id: text,
+    generation: i64,
+    client_id: text,
+    lease_id: text,
+    epoch: i64,
+    cols: i64,
+    rows: i64,
+    now_ms: i64
+) -> Result<CaretPaneMuxRegistryV1, text>:
+    if not reg.sessions.contains_key(session_id):
+        return Err("pane-session-not-found")
+    if cols <= 0 or rows <= 0:
+        return Err("pane-resize-invalid-dimensions")
+    var sess = reg.sessions[session_id]
+    if sess.generation != generation:
+        return Err("pane-generation-stale")
+
+    match sess.writer_lease:
+        case None:
+            return Err("pane-resize-viewer-forbidden")
+        case Some(lease):
+            if lease.client_id != client_id or lease.lease_id != lease_id or lease.permission != CaretPanePermissionV1.Writer:
+                return Err("pane-resize-viewer-forbidden")
+            if lease.epoch != epoch:
+                return Err("writer-epoch-stale")
+            if now_ms >= lease.expires_at_ms:
+                return Err("writer-lease-expired")
+
+    sess.pty_cols = cols
+    sess.pty_rows = rows
+    var next_reg = reg
+    var sessions = next_reg.sessions
+    sessions[session_id] = sess
+    next_reg.sessions = sessions
+    Ok(next_reg)
+
+pub fn pane_mux_detach_v1(
+    reg: CaretPaneMuxRegistryV1,
+    session_id: text,
+    client_id: text
+) -> Result<CaretPaneMuxRegistryV1, text>:
+    if not reg.sessions.contains_key(session_id):
+        return Err("pane-session-not-found")
+    var sess = reg.sessions[session_id]
+    if sess.clients.contains_key(client_id):
+        var q = sess.clients[client_id]
+        q.attached = false
+        q.ring = []
+        q.ring_bytes = 0
+        var clients = sess.clients
+        clients[client_id] = q
+        sess.clients = clients
+
+    var next_reg = reg
+    var sessions = next_reg.sessions
+    sessions[session_id] = sess
+    next_reg.sessions = sessions
+    Ok(next_reg)
+
+# reason: new_generation bumps the monotonic session generation across service restarts
+@allow(primitive_api)
+pub fn pane_mux_restart_recover_v1(
+    reg: CaretPaneMuxRegistryV1,
+    session_id: text,
+    new_generation: i64
+) -> Result<CaretPaneMuxRegistryV1, text>:
+    if not reg.sessions.contains_key(session_id):
+        return Err("pane-session-not-found")
+    var sess = reg.sessions[session_id]
+    if new_generation <= sess.generation:
+        return Err("pane-restart-generation-must-increase")
+
+    sess.writer_lease = None
+    sess.recovery_required = true
+    sess.generation = new_generation
+
+    var updated_clients = sess.clients
+    for cid in sess.clients.keys():
+        var q = sess.clients[cid]
+        if q.attached:
+            q.ring = []
+            q.ring_bytes = 0
+            q.gap_detected = true
+            updated_clients[cid] = q
+    sess.clients = updated_clients
+
+    var next_reg = reg
+    var sessions = next_reg.sessions
+    sessions[session_id] = sess
+    next_reg.sessions = sessions
+    Ok(next_reg)
+
+pub fn pane_mux_reconcile_recovered_v1(
+    reg: CaretPaneMuxRegistryV1,
+    session_id: text
+) -> Result<CaretPaneMuxRegistryV1, text>:
+    if not reg.sessions.contains_key(session_id):
+        return Err("pane-session-not-found")
+    var sess = reg.sessions[session_id]
+    sess.recovery_required = false
+    var next_reg = reg
+    var sessions = next_reg.sessions
+    sessions[session_id] = sess
+    next_reg.sessions = sessions
+    Ok(next_reg)
+
+export CaretPanePermissionV1, CaretWriterLeaseV1, CaretPaneOutputFrameV1
+export CaretPaneClientQueueV1, CaretPaneSessionMuxV1, CaretPaneMuxRegistryV1
+export pane_mux_registry_new_v1, pane_mux_active_writer_count_v1
+export pane_mux_attach_v1, pane_mux_take_control_v1, pane_mux_release_control_v1
+export pane_mux_push_output_v1, pane_mux_read_output_v1
+export pane_mux_apply_input_v1, pane_mux_apply_resize_v1
+export pane_mux_detach_v1, pane_mux_restart_recover_v1, pane_mux_reconcile_recovered_v1

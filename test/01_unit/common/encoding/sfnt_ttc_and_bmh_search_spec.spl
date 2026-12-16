@@ -1,0 +1,142 @@
+"""
+## Purpose and audience
+Verifies transparent TrueType Collection (`.ttc`) parsing via `parse_offset_table` / `parse_ttc_offset_table` and Boyer-Moore-Horspool UTF-8 + ASCII case-folded substring search (`bmh_search_text`).
+"""
+
+use std.spec.{describe, it, expect}
+use std.common.encoding.sfnt.{
+    parse_offset_table, parse_ttc_offset_table, sfnt_is_ttc, sfnt_ttc_face_count
+}
+use std.common.encoding.sfnt_cmap.{sfnt_cmap_glyph_id}
+use std.common.encoding.sfnt_glyf.{
+    sfnt_glyf_parse_outline, sfnt_rasterize_glyph_baseline_aligned
+}
+use std.common.text_search_bmh.{
+    TextSearchCasePolicy, TextSearchDirection, TextSearchLimit, TextSearchMatchIndex,
+    bmh_search_text, bmh_step_active_match
+}
+use std.io_runtime.{file_exists, file_read_bytes}
+
+fn _push_u16_be(mut buf: [u8], v: i64):
+    buf.push(((v >> 8) & 255) as u8)
+    buf.push((v & 255) as u8)
+
+fn _push_u32_be(mut buf: [u8], v: i64):
+    buf.push(((v >> 24) & 255) as u8)
+    buf.push(((v >> 16) & 255) as u8)
+    buf.push(((v >> 8) & 255) as u8)
+    buf.push((v & 255) as u8)
+
+fn _build_synthetic_two_face_ttc() -> [u8]:
+    # Layout:
+    #   0..20   : ttcf header (magic, 1.0, numFonts=2, off0=20, off1=48)
+    #   20..48  : face 0 sfnt header (12B) + 1 table 'head' (16B, abs offset 76, len 4)
+    #   48..76  : face 1 sfnt header (12B) + 1 table 'name' (16B, abs offset 80, len 4)
+    #   76..80  : face 0 'head' payload
+    #   80..84  : face 1 'name' payload
+    var buf: [u8] = []
+    _push_u32_be(buf, 0x74746366)  # 'ttcf'
+    _push_u32_be(buf, 0x00010000)
+    _push_u32_be(buf, 2)
+    _push_u32_be(buf, 20)
+    _push_u32_be(buf, 48)
+
+    # Face 0 at 20
+    _push_u32_be(buf, 0x00010000)
+    _push_u16_be(buf, 1)
+    _push_u16_be(buf, 16)
+    _push_u16_be(buf, 0)
+    _push_u16_be(buf, 0)
+    _push_u32_be(buf, 0x68656164)  # 'head'
+    _push_u32_be(buf, 0)
+    _push_u32_be(buf, 76)
+    _push_u32_be(buf, 4)
+
+    # Face 1 at 48
+    _push_u32_be(buf, 0x00010000)
+    _push_u16_be(buf, 1)
+    _push_u16_be(buf, 16)
+    _push_u16_be(buf, 0)
+    _push_u16_be(buf, 0)
+    _push_u32_be(buf, 0x6E616D65)  # 'name'
+    _push_u32_be(buf, 0)
+    _push_u32_be(buf, 80)
+    _push_u32_be(buf, 4)
+
+    # Payloads
+    _push_u32_be(buf, 0x11223344)
+    _push_u32_be(buf, 0x55667788)
+    buf
+
+describe "SFNT TrueType Collection (.ttc) and Boyer-Moore-Horspool UTF-8 search":
+    it "parses face 0 and face 1 of a ttcf collection via parse_offset_table and rejects out-of-range face":
+        val ttc = _build_synthetic_two_face_ttc()
+        expect(sfnt_is_ttc(ttc)).to_equal(true)
+        expect(sfnt_ttc_face_count(ttc)).to_equal(2)
+
+        val face0_opt = parse_offset_table(ttc)
+        expect(face0_opt.is_some()).to_equal(true)
+        val face0 = face0_opt.unwrap()
+        expect(face0.tables.len()).to_equal(1)
+        expect(face0.tables[0].tag).to_equal(0x68656164u32)
+
+        val face1_opt = parse_ttc_offset_table(ttc, 1)
+        expect(face1_opt.is_some()).to_equal(true)
+        val face1 = face1_opt.unwrap()
+        expect(face1.tables.len()).to_equal(1)
+        expect(face1.tables[0].tag).to_equal(0x6E616D65u32)
+
+        val bad_opt = parse_ttc_offset_table(ttc, 2)
+        expect(bad_opt.is_none()).to_equal(true)
+
+    it "resolves Hangul glyphs from a host NotoSansCJK .ttc font when installed":
+        val cjk_path = "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"
+        if file_exists(cjk_path):
+            val raw = file_read_bytes(cjk_path)
+            if raw.len() > 12:
+                val font_opt = parse_offset_table(raw)
+                expect(font_opt.is_some()).to_equal(true)
+                val font = font_opt.unwrap()
+                # U+D55C ('한') and U+C5B4 ('어') must resolve and decode CFF Type-2 outlines cleanly
+                val gid_han = sfnt_cmap_glyph_id(font, 0xD55C)
+                val gid_eo = sfnt_cmap_glyph_id(font, 0xC5B4)
+                expect(gid_han).to_be_greater_than(0)
+                expect(gid_eo).to_be_greater_than(0)
+                val out_opt = sfnt_glyf_parse_outline(font, gid_han)
+                expect(out_opt.is_some()).to_equal(true)
+                val outline = out_opt.unwrap()
+                expect(outline.commands.len()).to_be_greater_than(4)
+                val raster_opt = sfnt_rasterize_glyph_baseline_aligned(font, gid_han, 20.0, 0.0)
+                expect(raster_opt.is_some()).to_equal(true)
+                val raster = raster_opt.unwrap()
+                expect(raster.width as i64).to_be_greater_than(4)
+                expect(raster.height as i64).to_be_greater_than(4)
+                var ink: i64 = 0
+                for p in raster.pixels:
+                    if (p as i64) > 0:
+                        ink = ink + 1
+                expect(ink).to_be_greater_than(10)
+        else:
+            expect(sfnt_ttc_face_count([])).to_equal(0)
+
+    it "finds ASCII case-folded and Korean UTF-8 matches with BMH and steps Next/Prev cleanly":
+        val hay = "Simple Browser 검색 한국어 test; simple browser 한국어 다시"
+        val ascii_res = bmh_search_text(
+            hay, "SIMPLE BROWSER", TextSearchCasePolicy.AsciiCaseFold, TextSearchLimit(value: 32)
+        )
+        expect(ascii_res.total_matches.value).to_equal(2)
+        expect(ascii_res.active_index.value).to_equal(0)
+        expect(ascii_res.spans[0].byte_start.value).to_equal(0)
+
+        val ko_res = bmh_search_text(
+            hay, "한국어", TextSearchCasePolicy.Exact, TextSearchLimit(value: 32)
+        )
+        expect(ko_res.total_matches.value).to_equal(2)
+        expect(ko_res.spans[0].byte_end.value - ko_res.spans[0].byte_start.value).to_equal(9)
+
+        val step1 = bmh_step_active_match(ko_res.total_matches, ko_res.active_index, TextSearchDirection.Next)
+        expect(step1.value).to_equal(1)
+        val step2 = bmh_step_active_match(ko_res.total_matches, step1, TextSearchDirection.Next)
+        expect(step2.value).to_equal(0)
+        val step_back = bmh_step_active_match(ko_res.total_matches, step2, TextSearchDirection.Prev)
+        expect(step_back.value).to_equal(1)

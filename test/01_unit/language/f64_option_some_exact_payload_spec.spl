@@ -11,13 +11,14 @@
 # float and dropped the low 3 mantissa bits (`Some(0.1)` read 0.09999999999999998).
 # The sspec runner forces the interpreter, so each case runs one
 # fixture through the compiler binary (`SIMPLE_BINARY` or `bin/simple`) in
-# strict JIT mode and in interpreter mode; both must report 0 mismatches.
+# marker-verified JIT and interpreter modes; both must report 0 mismatches.
 # Exactness: equal, same sign of zero, NaN stays NaN; the bits fixture compares
 # raw bit patterns (NaN payloads, heap-tag 0b001 and TAG_FLOAT 0b010 words). The
 # double whose bits equal the nil word (3) is left out: `??` cannot tell it from
 # an untyped `Some(nil)` (seed_typed_f64_option_some_heap_allocates_per_some_never_released_2026-11-27).
 use std.spec
-use std.io_runtime.{process_run, file_write, dir_create_all, env_get, env_set}
+use std.io_runtime.{dir_create_all, env_get}
+use test.helpers.backend_mode_probe.{run_backend_probe}
 
 val FIXTURE = """struct Holder:
     a: f64?
@@ -128,16 +129,10 @@ fn run_mode(mode: text) -> (text, i64):
 
 fn run_fixture(name: text, source: text, mode: text) -> (text, i64):
     val path = work_dir() + "/" + name + "_" + mode + ".spl"
-    assert_true(file_write(path, source))
-    env_set("SIMPLE_EXECUTION_MODE", mode)
-    if mode == "jit":
-        env_set("SIMPLE_JIT_STRICT", "1")
-    env_set("SIMPLE_RUST_SEED_WARNING", "0")
-    env_set("SIMPLE_TIMEOUT_SECONDS", "0")
     val configured = env_get("SIMPLE_BINARY")
     val bin = if configured == "": "bin/simple" else: configured
-    val ran = process_run(bin, ["run", path])
-    (ran[0].trim(), ran[2])
+    val (out, err, rc) = run_backend_probe(bin, path, source, mode)
+    (out.trim(), rc)
 
 describe "typed f64? / Option<f64> Some(x) readers keep the exact payload":
     it "reads every payload exactly on the JIT":
@@ -146,7 +141,7 @@ describe "typed f64? / Option<f64> Some(x) readers keep the exact payload":
         assert_equal(out, "mismatch 0 f32 0")
 
     it "reads every payload exactly in the interpreter":
-        val (out, rc) = run_mode("interpret")
+        val (out, rc) = run_mode("interpreter")
         assert_equal(rc, 0)
         assert_equal(out, "mismatch 0 f32 0")
 
@@ -154,6 +149,6 @@ describe "typed f64? / Option<f64> Some(x) readers keep the exact payload":
         val (jit_out, jit_rc) = run_fixture("bits", BITS_FIXTURE, "jit")
         assert_equal(jit_rc, 0)
         assert_equal(jit_out, "bits mismatch 0")
-        val (int_out, int_rc) = run_fixture("bits", BITS_FIXTURE, "interpret")
+        val (int_out, int_rc) = run_fixture("bits", BITS_FIXTURE, "interpreter")
         assert_equal(int_rc, 0)
         assert_equal(int_out, "bits mismatch 0")

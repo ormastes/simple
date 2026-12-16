@@ -1,6 +1,6 @@
 # Frozen execution intent and reconciliation of untrusted framework events.
 # This pure kernel cannot admit evidence or establish qualification.
-use std.common.traceability.case_events.{TraceCaseEvent, TraceCaseFacts}
+use std.common.traceability.case_events.{TraceCaseEvent, TraceCaseFacts, TestDefinitionDigest}
 use std.common.traceability.envelope_types_v1.*
 
 val TRACE_RUN_PLAN_MAX_CASES: i64 = 65536
@@ -11,6 +11,7 @@ pub struct TracePlannedCase:
     case_name: text
     test_definition_id: text
     lane_id: text
+    source_sha256: text = ""
 
 pub struct TraceRunPlan:
     run_id: text
@@ -45,6 +46,20 @@ fn _trace_case_scope_key(test_path: text, case_name: text) -> text:
 # binary IDs are opaque and cannot establish which executable ran.
 val TRACE_WORKER_PREFIX = "worker-sha256:"
 
+# Rebuild rows without mutating the request. An empty map projects a plan
+# back to exactly the identities the v1 request is allowed to supply.
+pub fn trace_plan_with_sources(plan: TraceRunPlan, digests: Dict<text, text>) -> TraceRunPlan:
+    if not plan.binary_id.starts_with(TRACE_WORKER_PREFIX):
+        return plan
+    var cases: [TracePlannedCase] = []
+    for item in plan.cases:
+        val digest = digests.get(item.test_path) ?? ""
+        cases.push(TracePlannedCase(case_id: item.case_id, test_path: item.test_path,
+            case_name: item.case_name, test_definition_id: item.test_definition_id,
+            lane_id: item.lane_id, source_sha256: digest))
+    TraceRunPlan(run_id: plan.run_id, subject_id: plan.subject_id, configuration_id: plan.configuration_id,
+        expectation_id: plan.expectation_id, binary_id: plan.binary_id, cases: cases)
+
 pub fn validate_trace_worker_id(identity: text) -> Result<(), text>:
     if not identity.starts_with(TRACE_WORKER_PREFIX):
         return Ok(())
@@ -60,7 +75,7 @@ pub fn validate_trace_worker_id(identity: text) -> Result<(), text>:
 
 # The plan is validated before recording or reconciliation. Never fill a
 # missing worker fact from the plan or from the recorder's own executable.
-pub fn check_trace_worker_events(identity: text, events: [TraceCaseEvent]) -> Result<(), text>:
+pub fn check_trace_worker_events(identity: text, events: [TraceCaseEvent], prepared_source: text = "") -> Result<(), text>:
     if not identity.starts_with(TRACE_WORKER_PREFIX):
         return Ok(())
     for event in events:
@@ -71,6 +86,13 @@ pub fn check_trace_worker_events(identity: text, events: [TraceCaseEvent]) -> Re
                     return Err("worker binary digest differs from prepared plan")
             case None:
                 return Err("prepared plan requires a worker binary digest")
+        if prepared_source != "":
+            match facts.definition_digest:
+                case Some(source):
+                    if source.value != prepared_source:
+                        return Err("worker source digest differs from prepared plan")
+                case None:
+                    return Err("prepared plan requires a worker source digest")
     Ok(())
 
 pub fn validate_trace_run_plan(plan: TraceRunPlan) -> Result<(), text>:
@@ -83,9 +105,18 @@ pub fn validate_trace_run_plan(plan: TraceRunPlan) -> Result<(), text>:
         return Err("trace run plan exceeds 65536 planned cases")
     var case_ids: Dict<text, bool> = {}
     var scoped_names: Dict<text, bool> = {}
+    var sources: Dict<text, text> = {}
     for planned in plan.cases:
         if planned.case_id == "" or planned.test_path == "" or planned.case_name == "" or planned.test_definition_id == "" or planned.lane_id == "":
             return Err("planned case identity is incomplete")
+        if planned.source_sha256 != "":
+            if not plan.binary_id.starts_with(TRACE_WORKER_PREFIX):
+                return Err("prepared source requires a pinned worker")
+            if validate_trace_worker_id(TRACE_WORKER_PREFIX + planned.source_sha256).is_err():
+                return Err("invalid planned source digest")
+        if sources.contains_key(planned.test_path) and sources[planned.test_path] != planned.source_sha256:
+            return Err("inconsistent source digests for planned path: " + planned.test_path)
+        sources[planned.test_path] = planned.source_sha256
         if case_ids.contains_key(planned.case_id):
             return Err("duplicate planned case id: " + planned.case_id)
         case_ids[planned.case_id] = true
@@ -115,11 +146,11 @@ pub fn reconcile_trace_case_events(plan: TraceRunPlan, actual_files: [TraceCaseE
     if actual_files.len() > TRACE_RUN_PLAN_MAX_CASES:
         return Err("trace event file count exceeds plan budget")
     var planned_index: Dict<text, i64> = {}
-    var planned_paths: Dict<text, bool> = {}
+    var planned_paths: Dict<text, text> = {}
     var case_index: i64 = 0
     for planned in plan.cases:
         planned_index[_trace_case_scope_key(planned.test_path, planned.case_name)] = case_index
-        planned_paths[planned.test_path] = true
+        planned_paths[planned.test_path] = planned.source_sha256
         case_index = case_index + 1
     var file_paths: Dict<text, bool> = {}
     var start_positions: [i64] = []
@@ -145,7 +176,11 @@ pub fn reconcile_trace_case_events(plan: TraceRunPlan, actual_files: [TraceCaseE
         event_count += file_events.events.len()
         if event_count > plan.cases.len() * 2:
             return Err("trace event count exceeds frozen plan budget")
-        check_trace_worker_events(plan.binary_id, file_events.events)?
+        check_trace_worker_events(plan.binary_id, file_events.events, planned_paths[file_events.test_path])?
+        # All starts in one file must describe the same source bytes. A
+        # missing digest is a legacy value, not a wildcard. Finishes are
+        # checked against their own start by _trace_identity_change.
+        var file_definition: TestDefinitionDigest? = None
         # Paths are unique above, so each start index belongs to this file.
         for position in 0..file_events.events.len():
             val event = file_events.events[position]
@@ -160,6 +195,11 @@ pub fn reconcile_trace_case_events(plan: TraceRunPlan, actual_files: [TraceCaseE
                     return Err("started trace event has an invalid outcome")
                 if start_positions[index] >= 0:
                     return Err("duplicate trace case start: " + plan.cases[index].case_id)
+                val facts = event.facts ?? TraceCaseFacts()
+                if position == 0:
+                    file_definition = facts.definition_digest
+                elif facts.definition_digest != file_definition:
+                    return Err("inconsistent definition_digest across trace cases in file: " + file_events.test_path)
                 start_positions[index] = position
             elif event.phase == "finished":
                 if event.outcome != "passed" and event.outcome != "failed" and event.outcome != "pending":

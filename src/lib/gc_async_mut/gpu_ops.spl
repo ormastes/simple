@@ -28,9 +28,13 @@ use std.common.binary_io.{f32_to_bits, f32_from_bits, f64_to_bits, f64_from_bits
 # as gpu_lane/cuda_lane_session.spl).
 extern fn rt_alloc(size: i64) -> i64
 extern fn rt_free(ptr: i64)
+@unsafe(reason: "read one four-byte word from the host staging buffer after successful GPU download", capabilities: [ffi, raw_ptr])
 extern fn rt_ptr_read_i32(addr: i64, offset: i64) -> i32
+@unsafe(reason: "read one eight-byte word from the host staging buffer after successful GPU download", capabilities: [ffi, raw_ptr])
 extern fn rt_ptr_read_i64(addr: i64, offset: i64) -> i64
+@unsafe(reason: "write one four-byte word at its indexed offset in the host upload staging buffer", capabilities: [ffi, raw_ptr])
 extern fn rt_ptr_write_i32(addr: i64, offset: i64, value: i32)
+@unsafe(reason: "write one eight-byte word at its indexed offset in the host upload staging buffer", capabilities: [ffi, raw_ptr])
 extern fn rt_ptr_write_i64(addr: i64, offset: i64, value: i64)
 
 # ============================================================================
@@ -178,9 +182,11 @@ fn _gpu_upload_words(gpu_ptr: GpuPtr, words: [i64], width: i64) -> Result<(), Gp
     val host = rt_alloc(n * width)
     for i in 0..n:
         if width == 4:
-            rt_ptr_write_i32(host, i * 4, words[i] as i32)
+            unsafe(capabilities: [ffi, raw_ptr]):
+                rt_ptr_write_i32(host, i * 4, words[i] as i32)
         else:
-            rt_ptr_write_i64(host, i * 8, words[i])
+            unsafe(capabilities: [ffi, raw_ptr]):
+                rt_ptr_write_i64(host, i * 8, words[i])
     val r = gpu_upload(gpu_ptr, host, n * width)
     rt_free(host)
     r
@@ -195,9 +201,13 @@ fn _gpu_download_words(gpu_ptr: GpuPtr, count: i64, width: i64) -> Result<[i64],
     if r.is_ok():
         for i in 0..count:
             if width == 4:
-                out.push(rt_ptr_read_i32(host, i * 4) as i64)
+                val word = unsafe(capabilities: [ffi, raw_ptr]):
+                    rt_ptr_read_i32(host, i * 4)
+                out.push(word as i64)
             else:
-                out.push(rt_ptr_read_i64(host, i * 8))
+                val word = unsafe(capabilities: [ffi, raw_ptr]):
+                    rt_ptr_read_i64(host, i * 8)
+                out.push(word)
     rt_free(host)
     match r:
         case Ok(_):

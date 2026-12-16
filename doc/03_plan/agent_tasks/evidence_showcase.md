@@ -270,7 +270,7 @@ This future lane is not a dependency for the first showcase implementation.
 - [ ] All workflow mirrors are current.
 - [ ] Generated manuals are operator-readable and zero-stub.
 - [ ] Traceability is 100%.
-- [ ] Final independent review reports PASS or lists unresolved blockers.
+- [x] [Independent review](../../09_report/evidence_showcase_final_review.md) lists unresolved blockers at `64313ef3a97`.
 
 ## Refresh 2026-09-05
 

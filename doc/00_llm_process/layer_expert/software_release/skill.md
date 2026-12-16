@@ -17,3 +17,9 @@ receipt. The sole-owner fallback is explicit, expiring, audit-bound, and allowed
 only for verifier unavailability with reason `no eligible independent reviewer`.
 Only a pinned dedicated verifier/broker GitHub App may project the admission
 status or custom environment protection; missing App IDs block live apply.
+For automated landing on protected release branches (`scripts/vcs/pr-fix-land.shs`),
+sidecar cleanup must match only exact `<stem>.<algo>_<hex>.csm` files (preserving
+dotted neighbors), pre-merge simulation must validate seals and `todo_db.sdn` ID
+uniqueness on a synthetic `git merge-tree` commit against strict `live_ref_sha`
+base leases, and post-merge checks must verify 1st-parent lineage to catch concurrent
+bypasses before pruning PR branches (`test/01_unit/scripts/pr_fix_land_seal_test.shs`).

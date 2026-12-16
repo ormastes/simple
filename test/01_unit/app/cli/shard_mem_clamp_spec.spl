@@ -193,10 +193,10 @@ describe "shard memory clamp":
     #         SIMPLE_SPEC_EXPECT_CGROUP_THREADS=1 bin/simple test <this spec>
     # 0.6 * 8 GiB / 3 GB = 1 HIR worker for a request of 8.
     it "sizes HIR fanout from the enclosing cgroup cap when one is enforced":
-        val expected_kb = (env_get("SIMPLE_SPEC_EXPECT_CGROUP_MEMORY_MAX_KB") ?? "").to_i64() ?? 0
+        val expected_kb = (env_get("SIMPLE_SPEC_EXPECT_CGROUP_MEMORY_MAX_KB") ?? "").to_int() ?? 0
         if expected_kb > 0:
             expect(shard_cgroup_memory_max_kb()).to_equal(expected_kb)
-            val expected_threads = (env_get("SIMPLE_SPEC_EXPECT_CGROUP_THREADS") ?? "").to_i64() ?? 0
+            val expected_threads = (env_get("SIMPLE_SPEC_EXPECT_CGROUP_THREADS") ?? "").to_int() ?? 0
             if expected_threads > 0:
                 expect(shard_threads_mem_cap(8, 3000000)).to_equal(expected_threads)
         else:
@@ -326,6 +326,20 @@ describe "shard thread floor under an enforcing RSS guard":
 
     it "lifts a tight Stage 3 HIR pool to 2":
         expect(shard_threads_guarded_floor_v1(4, 1, 20971520, 60000000, 25165824, 9000000, 17788, "enforce")).to_equal(2)
+
+    it "admits the one requested MIR worker within the enforced cap (one build thread)":
+        # Phase 2 --mingw, build-threads=1 (2026-12-15): tree cap 32505856 kB,
+        # MIR estimate 27262976 kB, coordinator peak 1117200 kB. The 60/40
+        # reserve gave 0 and refused the row with no serial fallback.
+        expect(shard_threads_guarded_floor_v1(1, 0, 32505856, 89827316, 25165824, 27262976, 1117200, "enforce")).to_equal(1)
+
+    it "keeps a one-thread refusal when one worker cannot fit":
+        # The 3 GB frontend share, a cap below coordinator + one worker,
+        # and a monitoring guard all stay refused.
+        expect(shard_threads_guarded_floor_v1(1, 0, 3000000, 89827316, 25165824, 27262976, 1117200, "enforce")).to_equal(0)
+        expect(shard_threads_guarded_floor_v1(1, 0, 20000000, 89827316, 25165824, 27262976, 1117200, "enforce")).to_equal(0)
+        expect(shard_threads_guarded_floor_v1(1, 0, 32505856, 89827316, 25165824, 27262976, 1117200, "monitor")).to_equal(0)
+        expect(shard_threads_guarded_floor_v1(1, 0, 32505856, 40000000, 25165824, 27262976, 1117200, "enforce")).to_equal(0)
 
     it "keeps the clamp when host free memory, not the guard, is binding":
         # tree 52 GiB, free 30 GiB, HIR estimate 9 GB: the host would run dry

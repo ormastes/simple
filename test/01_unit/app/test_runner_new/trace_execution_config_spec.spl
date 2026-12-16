@@ -116,3 +116,57 @@ describe "runner execution configuration capture":
         val resumed = capture_trace_execution_configuration(options, paths, "lane-1", "shard-1", 0, 1).unwrap()
         expect(resumed.configuration.unsupported_fields).to_contain("checkpoint_resume")
         expect(fresh.configuration_id == resumed.configuration_id).to_equal(false)
+
+fn _check_trace_option(flag: text, field: text,
+    args: [text] = ["--mode=native", "--native-backend=llvm", "--no-cache"]):
+    val paths = ["test/a_spec.spl"]
+    val base = parse_test_args(args)
+    val changed = parse_test_args(args + [flag])
+    val normal = capture_trace_execution_configuration(base, paths, "lane-1", "shard-1", 0, 1).unwrap()
+    val selected = capture_trace_execution_configuration(changed, paths, "lane-1", "shard-1", 0, 1).unwrap()
+    expect(normal.configuration.unsupported_fields.contains(field)).to_equal(false)
+    expect(selected.configuration.unsupported_fields).to_contain(field)
+    expect(normal.configuration_id == selected.configuration_id).to_equal(false)
+
+describe "Trace configuration for native worker overrides":
+    it "distinguishes explicit source roots from default resolution":
+        _check_trace_option("--native-source=src/lib", "native_source_roots")
+
+    it "distinguishes the selected library family from the default":
+        _check_trace_option("--library-mode=gc-sync-mut", "library_mode")
+
+    it "distinguishes instrumented execution from a normal build":
+        _check_trace_option("--coverage", "coverage")
+
+describe "Trace structured evidence policy":
+    it "distinguishes workers that require structured execution evidence":
+        _check_trace_option("--assert-ran", "assert_ran", ["--mode=interpreter", "--no-cache"])
+
+describe "Trace worker resource caps":
+    it "distinguishes different numeric memory and process caps":
+        val args = ["--mode=interpreter", "--no-cache"]
+        val paths = ["test/a_spec.spl"]
+        val base = parse_test_args(args + ["--max-mem=2", "--max-procs=3"])
+        val more_memory = parse_test_args(args + ["--max-mem=4", "--max-procs=3"])
+        val more_processes = parse_test_args(args + ["--max-mem=2", "--max-procs=5"])
+        val first = capture_trace_execution_configuration(base, paths, "lane-1", "shard-1", 0, 1).unwrap()
+        val memory = capture_trace_execution_configuration(more_memory, paths, "lane-1", "shard-1", 0, 1).unwrap()
+        val processes = capture_trace_execution_configuration(more_processes, paths, "lane-1", "shard-1", 0, 1).unwrap()
+        expect(first.configuration.unsupported_fields).to_contain("worker_max_memory_gib=2")
+        expect(first.configuration.unsupported_fields).to_contain("worker_max_processes=3")
+        expect(first.configuration_id == memory.configuration_id).to_equal(false)
+        expect(first.configuration_id == processes.configuration_id).to_equal(false)
+
+    it "ignores inactive caps but distinguishes disabled limits from active limits":
+        val paths = ["test/a_spec.spl"]
+        var options = parse_test_args(["--mode=interpreter", "--no-cache", "--max-mem=2", "--max-procs=3"])
+        val limited = capture_trace_execution_configuration(options, paths, "lane-1", "shard-1", 0, 1).unwrap()
+        options.no_limits = true
+        val disabled = capture_trace_execution_configuration(options, paths, "lane-1", "shard-1", 0, 1).unwrap()
+        options.max_mem_gb = 0
+        options.max_procs = 0
+        val zero_caps = capture_trace_execution_configuration(options, paths, "lane-1", "shard-1", 0, 1).unwrap()
+        expect(disabled.configuration.unsupported_fields.contains("worker_max_memory_gib=2")).to_equal(false)
+        expect(disabled.configuration.unsupported_fields.contains("worker_max_processes=3")).to_equal(false)
+        expect(disabled.configuration_id).to_equal(zero_caps.configuration_id)
+        expect(disabled.configuration_id == limited.configuration_id).to_equal(false)

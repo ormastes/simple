@@ -47,6 +47,10 @@ use common.ui.liquid_glass_optical.{liquid_refract_perimeter_bevel}
 use nogc_sync_mut.ui.studio_icon_renderer.{draw_studio_app_icon, draw_studio_action_icon}
 use nogc_sync_mut.ui.studio_font_kit.{StudioFontPaths, studio_resolve_fonts, studio_draw_text_centered}
 use app.ui.native_gui_control.{save_argb_png}
+use app.liquid_showcase.theme_scale_matrix.{
+    studio_showcase_theme_entry_by_index,
+    studio_showcase_next_theme_index
+}
 
 struct ShowcasePalette:
     id: text
@@ -219,6 +223,50 @@ fn _palette_for_index(idx: i64) -> ShowcasePalette:
             spring_ms: 180,
             spring_zeta_txt: "0.94",
             well_hex: "#111824"
+        )
+    if idx >= 4:
+        val ext = studio_showcase_theme_entry_by_index(idx)
+        return ShowcasePalette(
+            id: ext.theme_id,
+            label: ext.label,
+            family: ext.family,
+            is_light: ext.is_light,
+            wallpaper_top: ext.wallpaper_top,
+            wallpaper_bot: ext.wallpaper_bot,
+            orb_a: ext.orb_a,
+            orb_b: ext.orb_b,
+            orb_c: ext.orb_c,
+            chrome_bg: ext.chrome_bg,
+            chrome_elevated: ext.chrome_elevated,
+            sidebar_bg: ext.sidebar_bg,
+            content_well: ext.content_well,
+            content_card: ext.content_card,
+            input_bg: ext.input_bg,
+            border_outer: ext.border_outer,
+            specular_top: ext.specular_top,
+            separator: ext.separator,
+            text_primary: ext.text_primary,
+            text_secondary: ext.text_secondary,
+            accent: ext.accent,
+            accent_fg: ext.accent_fg,
+            accent_text: ext.accent_text,
+            btn_neutral: ext.btn_neutral,
+            btn_hover: ext.btn_hover,
+            btn_border: ext.btn_border,
+            badge_ok_bg: ext.badge_ok_bg,
+            badge_ok_fg: ext.badge_ok_fg,
+            badge_info_bg: ext.badge_info_bg,
+            badge_info_fg: ext.badge_info_fg,
+            ctrl_bg: ext.ctrl_bg,
+            ctrl_fg: ext.ctrl_fg,
+            ctrl_close_hover: ext.ctrl_close_hover,
+            radius_win: ext.radius_win,
+            radius_card: ext.radius_card,
+            radius_pill: ext.radius_pill,
+            blur_radius: ext.blur_radius,
+            spring_ms: ext.spring_ms,
+            spring_zeta_txt: ext.spring_zeta_txt,
+            well_hex: ext.well_hex
         )
     ShowcasePalette(
         id: "liquid_dark",
@@ -513,7 +561,8 @@ fn _render_showcase_foreground(
     val (sw_x, sw_w, pill_w) = _switcher_layout(win_w)
     val sw_y: i64 = 42
     val pill_step = pill_w + 8
-    _round_rect(eng, theme_pill_x, sw_y + 6, pill_w, 32, 11, pal.accent)
+    if theme_idx >= 0 and theme_idx < 4:
+        _round_rect(eng, theme_pill_x, sw_y + 6, pill_w, 32, 11, pal.accent)
     val theme_names = ["1 Liquid Dark", "2 Liquid Light", "3 Aqua Light", "4 Aqua Dark"]
     var ti: i64 = 0
     while ti < 4:
@@ -652,7 +701,7 @@ fn _render_showcase_foreground(
         val policy_txt = if reduced_motion: "Reduced Motion <= 55ms (R toggle)" else: pal.spring_ms.to_text() + "ms  zeta=" + pal.spring_zeta_txt + " (R reduced)"
         _draw_text_aa(eng, ui_font, cx + 18, card_y + 118, "Spring Physics: " + policy_txt, pal.text_secondary, 13)
         _draw_text_aa(eng, ui_font, cx + 18, card_y + 146, "Controls: Geometric Capsules (- [] x)", pal.text_primary, 13)
-        _draw_text_aa(eng, ui_font, cx + 18, card_y + 172, "Keys 1-4 or T: switch all 4 themes live", pal.accent_fg, 13)
+        _draw_text_aa(eng, ui_font, cx + 18, card_y + 172, "Keys 1-4 or T/Space: cycle all 7 Studio themes", pal.accent_fg, 13)
         _draw_text_aa(eng, ui_font, cx + 18, card_y + 196, "Zero Electron/Tauri - 100% Pure Simple", pal.badge_ok_fg, 13)
 
         val rx = cx + left_w + 18
@@ -687,7 +736,8 @@ fn _render_showcase_foreground(
 
 fn _theme_pill_target_x(win_w: i64, idx: i64) -> f64:
     val (sw_x, _sw_w, pill_w) = _switcher_layout(win_w)
-    (sw_x + 10 + idx * (pill_w + 8)).to_f64()
+    val clamped = if idx < 0: 0 elif idx > 3: 3 else: idx
+    (sw_x + 10 + clamped * (pill_w + 8)).to_f64()
 
 fn _tab_pill_target_x(win_w: i64, win_h: i64, idx: i64) -> f64:
     val (wx, _wy, ww, _wh, side_w) = _window_layout(win_w, win_h)
@@ -726,11 +776,23 @@ fn _parse_i64_dec(s: text, fallback: i64) -> i64:
         i = i + 1
     if ok and acc > 0: acc else: fallback
 
+fn _create_showcase_engine(w: i32, h: i32, backend_req: text) -> (Engine2D, text):
+    val clean = backend_req.trim().lower()
+    if clean == "cpu" or clean == "software":
+        return (Engine2D.create_with_backend(w, h, "software"), "software")
+    val target = if clean == "auto" or clean == "" or clean == "vulkan": "vulkan" else: clean
+    match Engine2D.create_requested_backend(w, h, target):
+        Ok(eng):
+            return (eng, target)
+        Err(_):
+            return (Engine2D.create_with_backend(w, h, "software"), "software")
+
 fn main() -> i64:
     val args = get_cli_args()
     var capture_path = ""
     var headless = false
     var reduced_motion = false
+    var backend_req = "auto"
     var theme_idx: i64 = 0
     var win_w: i64 = 1180
     var win_h: i64 = 760
@@ -743,12 +805,20 @@ fn main() -> i64:
             headless = true
         elif a == "--reduced-motion":
             reduced_motion = true
+        elif a.starts_with("--backend="):
+            backend_req = a.slice(10, a.byte_len())
         elif a == "--theme=liquid_light":
             theme_idx = 1
         elif a == "--theme=aqua_light":
             theme_idx = 2
         elif a == "--theme=aqua_dark":
             theme_idx = 3
+        elif a == "--theme=fluid_light":
+            theme_idx = 4
+        elif a == "--theme=fluid_dark":
+            theme_idx = 5
+        elif a == "--theme=aetheric_dark":
+            theme_idx = 6
         elif a.starts_with("--width="):
             win_w = _parse_i64_dec(a.slice(8, a.byte_len()), 1180)
         elif a.starts_with("--height="):
@@ -761,7 +831,7 @@ fn main() -> i64:
         win_h = 560
 
     val fonts = studio_resolve_fonts()
-    var eng = Engine2D.create_with_backend(win_w.to_i32(), win_h.to_i32(), "software")
+    var (eng, active_backend) = _create_showcase_engine(win_w.to_i32(), win_h.to_i32(), backend_req)
 
     var tab_idx: i64 = 0
     var theme_spring = SpringAnimation.create(_spring_for_theme(theme_idx), _theme_pill_target_x(win_w, theme_idx), _theme_pill_target_x(win_w, theme_idx))
@@ -799,7 +869,7 @@ fn main() -> i64:
     val full_us = time_now_unix_micros() - t0_us
     if capture_path != "":
         val saved = save_argb_png(capture_path, pixels, win_w.to_i32(), win_h.to_i32())
-        print "[liquid-showcase] captured={capture_path} ok={saved} full_us={full_us}"
+        print "[liquid-showcase] captured={capture_path} ok={saved} backend={active_backend} full_us={full_us}"
     if headless:
         eng.shutdown()
         return 0
@@ -815,7 +885,7 @@ fn main() -> i64:
             eng.shutdown()
             return 1
 
-    print "[liquid-showcase] window-opened size={win_w}x{win_h} theme={pal0.id}"
+    print "[liquid-showcase] window-opened size={win_w}x{win_h} theme={pal0.id} backend={active_backend}"
     val _ok0 = g.present_argb_u32(win_w, win_h, pixels)
 
     var running = true
@@ -837,7 +907,9 @@ fn main() -> i64:
                     win_w = nw
                     win_h = nh
                     eng.shutdown()
-                    eng = Engine2D.create_with_backend(win_w.to_i32(), win_h.to_i32(), "software")
+                    val (next_eng, next_backend) = _create_showcase_engine(win_w.to_i32(), win_h.to_i32(), backend_req)
+                    eng = next_eng
+                    active_backend = next_backend
                     theme_spring = spring_retarget(theme_spring, _theme_pill_target_x(win_w, theme_idx))
                     tab_spring = spring_retarget(tab_spring, _tab_pill_target_x(win_w, win_h, tab_idx))
                     cached_theme = -1
@@ -936,7 +1008,7 @@ fn main() -> i64:
                     theme_spring = spring_retarget(theme_spring, _theme_pill_target_x(win_w, 3))
                     dirty = true
                 elif canon == CANON_T or canon == CANON_SPACE:
-                    theme_idx = (theme_idx + 1) % 4
+                    theme_idx = studio_showcase_next_theme_index(theme_idx)
                     theme_spring.config = _spring_for_theme(theme_idx)
                     theme_spring = spring_retarget(theme_spring, _theme_pill_target_x(win_w, theme_idx))
                     dirty = true

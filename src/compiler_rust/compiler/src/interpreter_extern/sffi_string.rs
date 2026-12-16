@@ -649,6 +649,12 @@ mod tests {
 
     #[test]
     fn builder_push_reclaims_its_temporary_runtime_string() {
+        if !crate::test_helpers::in_isolated_test_process(
+            module_path!(),
+            "builder_push_reclaims_its_temporary_runtime_string",
+        ) {
+            return;
+        }
         let handle = rt_string_builder_new_fn(&[]).unwrap();
         let before = rt_heap_registry_count();
         assert_eq!(

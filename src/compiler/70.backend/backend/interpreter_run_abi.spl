@@ -1,6 +1,6 @@
 # Narrow adapters for canonical runtime externs used by source run capture.
 use compiler.backend.interpreter_mapped_memory.{interp_map_rw, interp_unmap_rw, interp_mapped_write, interp_mapped_read}
-use compiler.backend.backend_types.{BackendError, Value, backend_value_array_v1, backend_value_float_v1, backend_value_option_v1, backend_value_struct_v1}
+use compiler.backend.backend_types.{BackendError, Value, backend_value_array_v1, backend_value_float_v1, backend_value_option_v1, backend_value_struct_v1, backend_dict_key_encode_v1}
 use compiler.backend.interpreter_linked_sffi.{interpreter_try_call_linked_library}
 use compiler.hir.hir_owner_name.{hir_symbol_owner_module}
 use std.nogc_sync_mut.sffi.collection_capture.{
@@ -12,6 +12,7 @@ use std.nogc_sync_mut.sffi.collection_capture.{
 use std.nogc_sync_mut.io.retained_file_abi.{rt_file_open_under_root_read_v1}
 use std.nogc_sync_mut.sffi.fs.{io_file_open, io_file_close, io_file_seek, io_file_read_all_binary}
 use std.sffi.system_env_core.{env_remove}
+use std.nogc_sync_mut.sffi.host_target_code.{get_host_target_code}
 use std.sffi.platform.{package_host_evidence_raw, platform_name_raw}
 use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow, dir_walk_native}
 use std.nogc_sync_mut.io.file_ops.{StagedFileMode, file_apply_staged_mode_under_root,
@@ -40,6 +41,7 @@ use std.nogc_sync_mut.io.stderr_ops.{stderr_write, stderr_flush}
 use std.nogc_sync_mut.sffi.diag.{stdin_read_byte as diag_stdin_read_byte, stdin_read_char_raw as diag_stdin_read_char}
 use std.nogc_async_mut.io.time_ops.{time_sample_unix_micros_or_failure, time_sample_monotonic_nanos_or_failure, time_now_micros}
 use std.nogc_sync_mut.io.sysinfo_ops.{getpid_checked}
+use std.nogc_sync_mut.sffi.allocation_owner.{allocation_owner_key_v1}
 use std.nogc_sync_mut.sffi.io.{file_size as sffi_io_file_size, file_delete as sffi_io_file_delete,
     file_copy as sffi_io_file_copy, file_move as sffi_io_file_move, file_hash_sha256 as sffi_io_file_hash_sha256,
     file_lock as sffi_io_file_lock, file_unlock as sffi_io_file_unlock,
@@ -72,6 +74,7 @@ use std.nogc_sync_mut.io.math.{
     math_floor, math_log, math_log10, math_log2, math_sinh, math_tanh
 }
 use std.nogc_sync_mut.ptr.raw.{
+    spl_f64_to_bits, spl_bits_to_f64,
     raw_alloc, raw_free, rt_ptr_write_u8, rt_ptr_read_u8,
     raw_read_u32s, rt_write_u32s_to_raw, rt_ptr_write_i64
 }
@@ -682,6 +685,8 @@ extern fn rt_file_read_text(path: text) -> text?
 @unsafe(reason: "raw file-read ABI; contract: nil means the read failed", capabilities: [ffi])
 extern fn rt_file_read_bytes(path: text) -> [u8]?
 extern fn rt_file_write_text(path: text, content: text) -> bool
+@unsafe(reason: "positioned UTF-8 write ABI; returns byte count or -1", capabilities: [ffi])
+extern fn rt_file_write_text_at(path: text, offset: i64, data: text) -> i64
 @unsafe(reason: "raw env-read ABI; contract: nil means the variable is unset", capabilities: [ffi])
 extern fn rt_env_get(name: text) -> text?
 extern fn rt_env_set(name: text, value: text) -> bool
@@ -1579,6 +1584,68 @@ fn interpreter_stderr_write_bytes(arg: Value) -> Result<Value, BackendError>:
             Ok(Value.Nil)
         case Err(_): Err(BackendError.type_error("rt_stderr_write [u8] argument is not valid UTF-8; the compiled stderr facade carries text only", None))
 
+extern fn spl_memtrack_enable()
+extern fn spl_memtrack_disable()
+extern fn spl_memtrack_is_enabled() -> i64
+extern fn spl_memtrack_snapshot() -> i64
+extern fn spl_memtrack_live_count() -> i64
+extern fn spl_memtrack_live_bytes() -> i64
+extern fn spl_memtrack_reset()
+extern fn spl_memtrack_count_since(snapshot_id: i64) -> i64
+extern fn spl_memtrack_bytes_since(snapshot_id: i64) -> i64
+extern fn spl_memtrack_clear_listener()
+
+fn interpreter_memtrack_abi(name: text, args: [Value]) -> Result<Value, BackendError>?:
+    if not name.starts_with("spl_memtrack_"):
+        return None
+    if name == "spl_memtrack_enable":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("spl_memtrack_enable takes no arguments", None)))
+        spl_memtrack_enable()
+        return Some(Ok(Value.Nil))
+    if name == "spl_memtrack_disable":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("spl_memtrack_disable takes no arguments", None)))
+        spl_memtrack_disable()
+        return Some(Ok(Value.Nil))
+    if name == "spl_memtrack_is_enabled":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("spl_memtrack_is_enabled takes no arguments", None)))
+        return Some(Ok(Value.Int(spl_memtrack_is_enabled())))
+    if name == "spl_memtrack_snapshot":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("spl_memtrack_snapshot takes no arguments", None)))
+        return Some(Ok(Value.Int(spl_memtrack_snapshot())))
+    if name == "spl_memtrack_live_count":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("spl_memtrack_live_count takes no arguments", None)))
+        return Some(Ok(Value.Int(spl_memtrack_live_count())))
+    if name == "spl_memtrack_live_bytes":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("spl_memtrack_live_bytes takes no arguments", None)))
+        return Some(Ok(Value.Int(spl_memtrack_live_bytes())))
+    if name == "spl_memtrack_reset":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("spl_memtrack_reset takes no arguments", None)))
+        spl_memtrack_reset()
+        return Some(Ok(Value.Nil))
+    if name == "spl_memtrack_count_since" or name == "spl_memtrack_bytes_since":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error(name + " takes one argument", None)))
+        match args[0]:
+            case Value.Int(id):
+                if name == "spl_memtrack_count_since":
+                    return Some(Ok(Value.Int(spl_memtrack_count_since(id))))
+                return Some(Ok(Value.Int(spl_memtrack_bytes_since(id))))
+            case _:
+                return Some(Err(BackendError.type_error(name + " snapshot_id must be integer", None)))
+    if name == "spl_memtrack_clear_listener":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("spl_memtrack_clear_listener takes no arguments", None)))
+        spl_memtrack_clear_listener()
+        return Some(Ok(Value.Nil))
+    None
+
 fn interpreter_core_host_abi(name: text, args: [Value]) -> Result<Value, BackendError>?:
     if name == "spl_thread_current_id":
         if args.len() != 0:
@@ -1621,6 +1688,8 @@ fn interpreter_run_abi_typed(name: text, owner: text, external: bool, args: [Val
         return Some(linked_res)
     if val fs_env_res = interpreter_fs_env_abi(name, args):
         return Some(fs_env_res)
+    if val memtrack_res = interpreter_memtrack_abi(name, args):
+        return Some(memtrack_res)
     # A registered extern handles errors too. Dispatch by arity so that
     # Some(Err(...)) cannot fall through an interpreted optional binding.
     val io_arity = _io_rt_arity(name)
@@ -1678,6 +1747,17 @@ fn interpreter_run_abi_typed(name: text, owner: text, external: bool, args: [Val
     if name.starts_with("rt_mutex_"): return interpreter_mutex_abi(name, args)
     if name.starts_with("rt_thread_local_"): return interpreter_thread_local_abi(name, args)
     if name.starts_with("rt_atomic_bool_"): return interpreter_atomic_bool_abi(name, args)
+    # Bitcasts must not pass through numeric argument conversion.
+    if name == "spl_f64_to_bits" or name == "spl_bits_to_f64":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error(name + " takes one argument", None)))
+        if name == "spl_f64_to_bits":
+            match args[0]:
+                case Value.Float(x): return Some(Ok(Value.Int(spl_f64_to_bits(x))))
+                case _: return Some(Err(BackendError.type_error(name + " requires f64", None)))
+        match args[0]:
+            case Value.Int(bits): return Some(Ok(Value.Float(spl_bits_to_f64(bits))))
+            case _: return Some(Err(BackendError.type_error(name + " requires i64", None)))
     if name.starts_with("rt_math_"): return interpreter_math_abi(name, args)
     if name.starts_with("rt_bdd_"):
         val bdd_res = interpreter_bdd_abi(name, args)
@@ -1696,6 +1776,12 @@ fn interpreter_run_abi_typed(name: text, owner: text, external: bool, args: [Val
         if optional_return:
             return Some(Ok(backend_value_option_v1(Some(args[0]))))
         return Some(Ok(args[0]))
+    if name == "rt_get_host_target_code" and module_name == "lib.nogc_sync_mut.sffi.host_target_code":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("rt_get_host_target_code takes no arguments", None)))
+        val target_code = unsafe(capabilities: [ffi]):
+            get_host_target_code()
+        return Some(Ok(Value.Int(target_code)))
     # rt_platform_name had no binding here, so the extern's empty body returned
     # nil (unregistered_extern_silent_nil class) and host_path called .lower()
     # on it. Every declarer types it as non-optional text; the name is one
@@ -1853,6 +1939,54 @@ fn interpreter_run_abi_typed(name: text, owner: text, external: bool, args: [Val
         if args.len() != 0:
             return Some(Err(BackendError.runtime_error(name + " takes no arguments", None)))
         return Some(Ok(Value.Int(0)))
+    # The host allocator's real owner key (the interpreted frontend keys its
+    # token interner by it, lexer_struct.spl); never a zero backfill.
+    if name == "rt_allocation_owner_identity_v1":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error(name + " takes no arguments", None)))
+        return Some(Ok(Value.Int(allocation_owner_key_v1())))
+    # An explicit array free (the frontend reclaims scratch roots, types.spl):
+    # an interpreter array is an immutable Value the caller simply stops naming,
+    # so there is nothing to reclaim (seed: sffi_array.rs rt_array_free_fn).
+    # Any other argument has no runtime array to free here: raise, never swallow.
+    if name == "rt_array_free":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_array_free takes one argument", None)))
+        match args[0]:
+            case Value.Array(_): return Some(Ok(Value.Unit))
+            case _: return Some(Err(BackendError.runtime_error("rt_array_free expects an array, got " + args[0].type_name(), None)))
+    # Direct runtime dict membership check used by HIR SymbolTable scope lookup
+    # (hir_symbol_table_methods.spl:12). Mirrors C rt_core_dict_has(rt_core_as_dict(d), k).
+    if name == "rt_dict_contains":
+        if args.len() != 2:
+            return Some(Err(BackendError.runtime_error("rt_dict_contains takes two arguments", None)))
+        match args[0]:
+            case Value.Dict(entries):
+                match backend_dict_key_encode_v1(args[1]):
+                    case Some(k): return Some(Ok(Value.Bool(entries.has(k))))
+                    case None: return Some(Ok(Value.Bool(false)))
+            case _:
+                return Some(Ok(Value.Bool(false)))
+    # Interpreter Values are managed by the interpreter. There is no session
+    # arena or transient share window, so report the C ABI's inactive status.
+    if name == "rt_session_heap_id":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error(name + " takes no arguments", None)))
+        return Some(Ok(Value.Int(0)))
+    if name == "rt_session_alloc_begin" or name == "rt_session_alloc_end" or
+            name == "rt_transient_heap_promote_share_begin" or name == "rt_transient_heap_promote_share_end":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error(name + " takes no arguments", None)))
+        return Some(Ok(Value.Bool(false)))
+    if name == "rt_transient_heap_adopt":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error(name + " takes one argument", None)))
+        return Some(Ok(Value.Bool(false)))
+    if name == "rt_enum_box_free":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error(name + " takes one argument", None)))
+        # No native enum box is owned by this interpreter Value.
+        return Some(Ok(Value.Int(0)))
     if name == "rt_transient_array_scope_begin" or name == "rt_transient_array_scope_pause" or name == "rt_transient_array_scope_end":
         if args.len() != 0:
             return Some(Err(BackendError.runtime_error(name + " takes no arguments", None)))
@@ -1895,6 +2029,21 @@ fn interpreter_run_abi_typed(name: text, owner: text, external: bool, args: [Val
                     return Some(Ok(backend_value_option_v1(None)))
                 return Some(Ok(Value.Nil))
     if module_name == "lib.nogc_sync_mut.io.file_ops":
+        if name == "rt_file_write_text_at":
+            if args.len() != 3:
+                return Some(Err(BackendError.runtime_error("rt_file_write_text_at takes three arguments", None)))
+            match (args[0], args[1], args[2]):
+                case (Value.String(path), Value.Int(offset), Value.String(data)):
+                    # Preserve file_append's no-open contract across providers.
+                    if offset < 0:
+                        return Some(Ok(Value.Int(-1)))
+                    if data == "":
+                        return Some(Ok(Value.Int(0)))
+                    val written = unsafe(capabilities: [ffi]):
+                        rt_file_write_text_at(path, offset, data)
+                    return Some(Ok(Value.Int(written)))
+                case _:
+                    return Some(Err(BackendError.type_error("rt_file_write_text_at expects (text, int, text)", None)))
         if name == "rt_file_read_regular_no_follow_bounded_bytes":
             return Some(interpreter_bounded_binary_read_abi(args))
         if name == "rt_dir_is_root_owned_no_follow_tagged_v1" and args.len() == 1:

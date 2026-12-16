@@ -25,21 +25,21 @@
 # sabotage-provable in both directions (see
 # `test/01_unit/os/kernel/loader/cap_exec_gate_spec.spl`).
 #
-# `exec_cap_check(caller, path)` still cannot call it with the CALLER's real
-# capability set: none of `fs_exec_spawn_as` / `fs_exec_spawn_with_recipe` /
-# `fs_exec_spawn_ring3_with_recipe` (the only production callers) carry a
-# `TaskControlBlock` or `Scheduler` handle — they take a bare `caller: i64`
-# scalar (see `fs_exec_spawn.spl`'s shared-ABI comments) and build their own
-# throwaway bootstrap `Scheduler` internally. This is the SAME gap
-# `_fs_exec_parent_caps`'s `TODO(boot-seal)` in `fs_exec_spawn.spl` already
-# names for the spawn-authority side: "thread the calling task's real
-# TaskControlBlock.capabilities into fs_exec_prepare_spawn_from_bytes". Until
-# that lands, `exec_cap_check(caller, path)` keeps its narrower, honestly-
-# documented behavior: caller == 0 (kernel-origin sentinel, the only value any
-# production call site passes today — audited 2026-08-07, see the bug doc)
-# passes; every other caller is unconditionally denied (fail-closed, not
-# fail-open) because there is nowhere at this call site to read that caller's
-# actual grants from.
+# 2026-12-15: caller identity is threaded. `exec_cap_check_caller(caller,
+# caller_caps, path)` takes the caller's real `CapabilitySet` as an Option that
+# the CALL SITE resolves (this module stays scheduler-free: it is linked into
+# the freestanding kernel ELF). Policy, in order:
+#   caller == 0          -> kernel-origin sentinel, passes (unchanged);
+#   caller < 0           -> malformed identity, denied before any lookup;
+#   caller_caps is None  -> unknown caller (no live TCB), denied;
+#   otherwise            -> `exec_cap_check_caps(caps, path)`.
+# `fs_exec_adopt_authenticated_v1` (fs_exec_spawn.spl), the scalar-caller site
+# that receives a live `Scheduler`, resolves the caps from the caller's own
+# `TaskControlBlock.capabilities` (`fs_exec_caller_caps_v1`).
+# `exec_cap_check(caller, path)` is the no-caps form kept for the sites that
+# still have no scheduler in scope (`fs_exec_spawn_as`,
+# `fs_exec_spawn_with_recipe`, which refuse with -13 after the gate anyway):
+# every nonzero caller there stays denied, fail-closed.
 #
 # See doc/08_tracking/bug/execve_spec_blocked_by_dead_ipc_cap_gate_and_missing_rt_copy_user_byte_2026-08-06.md
 # and doc/08_tracking/bug/exec_cap_check_caller_identity_not_threaded_2026-08-07.md.
@@ -70,20 +70,31 @@ pub fn exec_cap_check_caps(caps: CapabilitySet, path: text) -> i32:
     0
 
 @allow(primitive_api)  # scalar caller-id + errno ABI shared with every fs-exec
-                        # call site (see module header); changing this shape
-                        # would ripple through fs_exec_spawn.spl's whole family.
-pub fn exec_cap_check(caller: i64, path: text) -> i32:
-    """Check that caller holds FileExec(path) + ProcessSpawn.
+                        # call site (see module header).
+pub fn exec_cap_check_caller(caller: i64, caller_caps: CapabilitySet?, path: text) -> i32:
+    """Check `caller`, holding `caller_caps`, for FileExec(path) + ProcessSpawn.
 
-    Returns 0 on success, -13 (EACCES) on denial.
-    caller == 0 is the kernel-origin sentinel and always passes.
-
-    Every other caller is unconditionally denied: this scalar-caller ABI has
-    no access to that caller's real `CapabilitySet` (see module header). Once
-    a real caller capability set is threadable here, this should delegate to
-    `exec_cap_check_caps` instead of denying outright.
+    Returns 0 on success, -13 (EACCES) on denial. caller == 0 is the
+    kernel-origin sentinel and passes without a lookup. A negative caller is
+    malformed and an absent capability set is an unknown caller; both are
+    denied (fail closed). Any other caller is checked against its own set.
     """
     if caller == 0:
         return 0
-    serial_println("[cap-gate] deny caller={caller} path={path} err=no-capability-set-available")
-    return -13
+    if caller < 0:
+        serial_println("[cap-gate] deny caller={caller} path={path} err=malformed-caller")
+        return -13
+    if caller_caps.is_none():
+        serial_println("[cap-gate] deny caller={caller} path={path} err=unknown-caller")
+        return -13
+    exec_cap_check_caps(caller_caps.unwrap(), path)
+
+@allow(primitive_api)  # scalar caller-id + errno ABI shared with every fs-exec
+                        # call site (see module header).
+pub fn exec_cap_check(caller: i64, path: text) -> i32:
+    """No-capability-set form of `exec_cap_check_caller`.
+
+    For call sites with no live scheduler in scope: caller == 0 passes, every
+    other caller is denied because its capability set is unknown here.
+    """
+    exec_cap_check_caller(caller, None, path)

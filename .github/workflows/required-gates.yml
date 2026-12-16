@@ -26,7 +26,7 @@ jobs:
   # < 1 min, pre-push < 20 s). It runs the SAME fast, diff-scoped set the
   # pre-push hook runs, against the PR's own base..head range, so enforcement
   # does not depend on local hooks (pushes bypassed the hook that day). The
-  # release lane also checks SDN and sidecar changes in the combined tree.
+  # release lane also verifies all SDN seals in the combined tree.
   # The 47-step ratchet lane below keeps running on every PR and on main as the
   # NON-required "(extended)" job; heavy proofs (cargo check, C compile, test
   # sweeps, advisory gates) belong there or post-merge, never here.
@@ -297,13 +297,19 @@ jobs:
         run: |
           timeout 30 sh test/01_unit/scripts/seal_committed_inventory_test.shs
           timeout 30 sh test/01_unit/scripts/seal_hash_verdict_test.shs
+          timeout 30 sh test/01_unit/scripts/release_merge_seal_tree_test.shs
           timeout 30 sh test/01_unit/scripts/gh_pr_sdn_inventory_test.shs
           timeout 30 sh test/01_unit/scripts/gh_pr_sdn_sync_seals_test.shs
           timeout 30 sh test/01_unit/scripts/gh_pr_sdn_race_test.shs
           timeout 60 sh test/01_unit/scripts/gh_pr_sdn_reseal_test.shs
 
       - name: Verify seals in the release merge tree
-        if: (github.event_name == 'pull_request' && startsWith(github.base_ref, 'release/')) || (github.event_name == 'merge_group' && startsWith(github.event.merge_group.base_ref, 'refs/heads/release/'))
+        if: >-
+          (github.event_name == 'pull_request' &&
+            (startsWith(github.base_ref, 'release/') || github.base_ref == 'release_phase3')) ||
+          (github.event_name == 'merge_group' &&
+            (startsWith(github.event.merge_group.base_ref, 'refs/heads/release/') ||
+              github.event.merge_group.base_ref == 'refs/heads/release_phase3'))
         shell: sh
         env:
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
@@ -337,12 +343,7 @@ jobs:
           if [ -n "$_bug_changes" ]; then
             sh scripts/check/check-bug-records-not-truncated.shs "$_base" "$_merge"
           fi
-          _changes=$(git diff --name-only --no-renames "$_base" "$_merge" -- '*.sdn' '*.csm')
-          if [ -z "$_changes" ]; then
-            echo "No SDN or seal changes in the release merge tree"
-            exit 0
-          fi
-
+          # Even a merge with no SDN changes can inherit a stale seal.
           _seal=$(mktemp -d "$RUNNER_TEMP/merge-seals.XXXXXX")
           trap 'rm -rf "$_seal"' EXIT
           git show "$_base:scripts/check/check-sdn-crc32-sealed.shs" > "$_seal/check-sdn-crc32-sealed.shs"
@@ -358,7 +359,7 @@ jobs:
             git -c fetch.negotiationAlgorithm=noop fetch origin --no-tags --no-write-fetch-head \
               --recurse-submodules=no --filter=blob:none --quiet --stdin < "$_seal/missing"
           fi
-          sh "$_seal/check-sdn-crc32-sealed.shs" --root "$PWD" --range "$_base..$_merge"
+          sh "$_seal/check-sdn-crc32-sealed.shs" --root "$PWD" --rev "$_merge"
           git show "$_merge:doc/08_tracking/todo/todo_db.sdn" > "$_seal/todo_db.sdn"
           sh scripts/check/check-todo-db-ids.shs "$_seal/todo_db.sdn"
 
@@ -405,6 +406,10 @@ jobs:
           ENGINE2D_ROW_SCHEDULING_SKIP_PERF: '1'
         run: timeout 60 sh scripts/check/check-engine2d-simd-c-kernels.shs
 
+      - name: Verify bootstrap compiler timeout overrides
+        shell: sh
+        run: timeout 45 sh scripts/check/check-bootstrap-timeout-env-overridable.shs
+
       - name: Verify host ROCm provider against the mock library
         shell: sh
         run: timeout 30 sh scripts/check/check-runtime-rocm-provider.shs
@@ -435,6 +440,16 @@ jobs:
           timeout 180 sh test/01_unit/scripts/simpleos_acceptance_failures_test.shs --with-matrix
           timeout 30 sh test/01_unit/scripts/host_digest_exit_test.shs
 
+      - name: Verify bootstrap receipt refusal and Stage 2 candidate checks
+        shell: sh
+        timeout-minutes: 3
+        run: |
+          sh scripts/check/check-bootstrap-reason-receipt-guard.shs
+          sh scripts/check/check-bootstrap-stage2-sanity-gate.shs
+          sh scripts/check/check-bootstrap-native-build-timeout-contract.shs
+          sh test/01_unit/scripts/bootstrap_stage2_hir_vector_test.shs
+          sh test/01_unit/scripts/bootstrap_cold_stage3_receipt_test.shs
+
       - name: Verify scan coverage and incomplete inventory handling
         shell: sh
         run: |
@@ -447,6 +462,7 @@ jobs:
           timeout 60 sh test/01_unit/scripts/wm_manifest_inventory_test.shs
           timeout 60 sh test/01_unit/scripts/evidence_failure_test.shs
           timeout 60 sh test/01_unit/scripts/todo_db_ids_test.shs
+          timeout 30 sh scripts/check/check-open-bug-todos.shs --selftest
           timeout 60 sh test/01_unit/scripts/rtl_inventory_test.shs
           timeout 60 sh test/01_unit/scripts/nand_inventory_test.shs
           timeout 60 sh test/01_unit/scripts/rv32_nand_link_test.shs
@@ -511,6 +527,7 @@ jobs:
           _bg_fail=0
           _unified_pid=""
           _perm_pid=""
+          _pid_frozen=""
 
           if [ "$_promoted" -eq 0 ] && [ -n "$BASE_SHA" ] && [ -n "$HEAD_SHA" ]; then
             (
@@ -530,6 +547,31 @@ jobs:
               sh scripts/check/check-protected-bootstrap-user-permission.shs --selftest
             ) >"$RUNNER_TEMP/fg-bootstrap-perm.log" 2>&1 </dev/null &
             _perm_pid=$!
+          fi
+
+          if [ "$_promoted" -eq 0 ] && [ -n "$BASE_SHA" ] && [ -n "$HEAD_SHA" ]; then
+            (
+              set -e
+              sh scripts/check/check-frozen-migrated-sources.shs --selftest
+              _frozen_script="scripts/check/check-frozen-migrated-sources.shs"
+              _frozen_manifest="config/check/frozen_migrated_sources.sdn"
+              if git cat-file -e "$BASE_SHA:scripts/check/check-frozen-migrated-sources.shs" 2>/dev/null; then
+                git show "$BASE_SHA:scripts/check/check-frozen-migrated-sources.shs" > "$RUNNER_TEMP/check-frozen-migrated-sources.base.shs"
+                _frozen_script="$RUNNER_TEMP/check-frozen-migrated-sources.base.shs"
+              fi
+              if git cat-file -e "$BASE_SHA:config/check/frozen_migrated_sources.sdn" 2>/dev/null; then
+                git show "$BASE_SHA:config/check/frozen_migrated_sources.sdn" > "$RUNNER_TEMP/frozen_migrated_sources.base.sdn"
+                _frozen_manifest="$RUNNER_TEMP/frozen_migrated_sources.base.sdn"
+              fi
+              sh "$_frozen_script" --root "$PWD" --manifest "$_frozen_manifest" \
+                --range "$BASE_SHA..$HEAD_SHA"
+            ) >"$RUNNER_TEMP/fg-frozen-migrated.log" 2>&1 </dev/null &
+            _pid_frozen=$!
+          elif [ "$_promoted" -eq 0 ]; then
+            (
+              sh scripts/check/check-frozen-migrated-sources.shs --selftest
+            ) >"$RUNNER_TEMP/fg-frozen-migrated.log" 2>&1 </dev/null &
+            _pid_frozen=$!
           fi
 
           (
@@ -722,6 +764,7 @@ jobs:
           wait_bg "$_pid_trace_enforce" "Traceability enforcement gate" "$RUNNER_TEMP/fg-trace-enforce.log"
           wait_bg "$_perm_pid" "Protected bootstrap script user-permission gate" "$RUNNER_TEMP/fg-bootstrap-perm.log"
           wait_bg "$_unified_pid" "Unified bootstrap build-scripts contract gate" "$RUNNER_TEMP/fg-unified.log"
+          wait_bg "$_pid_frozen" "Frozen migrated legacy sources guard" "$RUNNER_TEMP/fg-frozen-migrated.log"
 
           if [ "$_tier_rc" -ne 0 ]; then
             echo "fast-gates: one or more fast gates failed or errored (exit $_tier_rc)"
@@ -729,5 +772,28 @@ jobs:
           fi
           if [ "$_bg_fail" -ne 0 ]; then
             echo "fast-gates: one or more background contract gates failed"
+            exit 1
+          fi
+
+      - name: Exercise concurrent release seal updates
+        shell: sh
+        run: timeout 60 sh test/01_unit/scripts/release_seal_race_test.shs
+
+      - name: Refuse a stale release PR merge candidate
+        if: github.event_name == 'pull_request' && (startsWith(github.base_ref, 'release/') || github.base_ref == 'release_phase3')
+        shell: sh
+        env:
+          RELEASE_REF: ${{ github.base_ref }}
+          EVENT_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -eu
+          # Bind the seal verdict to the merge's first parent, even in a
+          # depth-one checkout. A slow job may have outlived its base.
+          _checked=$(git cat-file -p "$GITHUB_SHA" | sed -n '/^$/q; /^parent /{s/^parent //;p;q;}')
+          git check-ref-format "refs/heads/$RELEASE_REF"
+          _remote=$(git ls-remote --exit-code --refs origin "refs/heads/$RELEASE_REF")
+          _live=$(printf '%s\n' "$_remote" | cut -f1)
+          if [ -z "$_checked" ] || [ "$_checked" != "$EVENT_BASE" ] || [ "$_checked" != "$_live" ]; then
+            echo "Release base changed during validation. Sync the PR and validate the new merge tree."
             exit 1
           fi

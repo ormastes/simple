@@ -890,6 +890,7 @@ pub(crate) fn execute_function_body(
     // epilogue. Off: one atomic load each, no clock read.
     let body_prelude_start = crate::perf_counters::phase_start();
     crate::perf_counters::bump(&crate::perf_counters::BODY_CALLS, 1);
+    clear_param_forwards();
     if let Some(cov) = crate::coverage::get_global_coverage() {
         cov.lock().unwrap().record_function_call(&func.name);
     }
@@ -1002,7 +1003,13 @@ pub(crate) fn execute_function_body(
         } else {
             Env::declared_scalar_mark_of(param.ty.as_ref())
         }.or(implicit_self_width);
+        let narrow_slot_ty = param
+            .ty
+            .as_ref()
+            .filter(|ty| crate::impl_duplicate_check::has_narrow_integer_payload(ty))
+            .cloned();
         local_env.mark_local_with_width(param.name.as_str(), width);
+        local_env.set_declared_slot_type(param.name.as_str(), narrow_slot_ty);
         if local_env.track_array_provenance && width.is_none() {
             let owner = match param.ty.as_ref() {
                 Some(Type::Simple(name)) => classes.get(name),
@@ -1022,6 +1029,9 @@ pub(crate) fn execute_function_body(
     // Insert bound arguments into environment
     let runtime_call = crate::hir::lower::module_lowering::ast_extern_runtime_target(func)
         .map(|symbol| (symbol, runtime_call_args(func, &bound_args, local_env)));
+    // Whether this body runs as a method (`self` bound by the method executor
+    // before the call), decided before the arguments are inserted.
+    let method_receiver_bound = local_env.contains_key(METHOD_SELF);
     for (name, val) in bound_args {
         if matches!(val, Value::BorrowMut(_)) {
             local_env.insert(crate::interpreter::place::borrow_param_marker(&name), val.clone());
@@ -1045,6 +1055,11 @@ pub(crate) fn execute_function_body(
     let _generic_bindings = enter_generic_type_bindings(func, local_env, classes);
     let _fn_return_guard = crate::interpreter::push_current_fn_return_type(func.return_type.clone());
     let _expected_target_guard = crate::interpreter::push_expected_target_type(None);
+    let param_frame = if runtime_call.is_none() {
+        open_param_replacement_frame(func, local_env, classes, method_receiver_bound)
+    } else {
+        None
+    };
     let exec_start = crate::perf_counters::phase_start();
     let exec_result = if let Some((symbol, args)) = runtime_call {
         args.and_then(|values| crate::interpreter::interpreter_extern::call_runtime_symbol_with_values(
@@ -1056,6 +1071,18 @@ pub(crate) fn execute_function_body(
         )
     };
     local_env.track_array_provenance = previous_tracking;
+    // `?` and arm-return exits become ordinary return values below, so the
+    // caller writes back after them exactly as after a normal return.
+    let completed = matches!(
+        exec_result,
+        Ok(_) | Err(CompileError::TryError(_) | CompileError::ArmReturn(_))
+    );
+    // Forwards are only ever this body's own: an inner body's unconsumed
+    // forwards are dropped here, never read by this body's caller.
+    clear_param_forwards();
+    if let Some(frame) = param_frame {
+        close_param_replacement_frame(frame, local_env, completed);
+    }
     crate::perf_counters::phase_end(&crate::perf_counters::BODY_NS_EXEC_BLOCK, exec_start);
     let epilogue_start = crate::perf_counters::phase_start();
 
@@ -1247,8 +1274,72 @@ pub(crate) fn exec_function_with_values(
     impl_methods: &ImplMethods,
 ) -> Result<Value, CompileError> {
     with_effect_check!(func, {
-        exec_function_with_values_inner(func, args, outer_env, functions, classes, enums, impl_methods)
+        exec_function_with_values_inner(func, args, outer_env, functions, classes, enums, impl_methods, None)
     })
+}
+
+/// `exec_function_with_values` for a UFCS call `recv.f(args)` of a free
+/// function, plus the value the method-call site must publish to the
+/// receiver's place so the call matches the direct call `f(recv, args)`
+/// (`write_back_mutable_arguments`' identifier arm):
+/// * parameter 0 writes back (`param_writes_back`: free `me` receiver or
+///   `mut`) -> its final value;
+/// * otherwise a by-value value-type struct or enum receiver -> the caller's
+///   value with the callee's container handles merged in
+///   (`merge_shared_collection_fields`), so `b.items.push(v)` inside
+///   `fn add(b: B, v)` reaches the caller as it does for `add(b, v)`;
+/// * otherwise a reference container (array, dict, class object) -> the
+///   final value; anything else -> `None`.
+/// Bugs: doc/08_tracking/bug/seed_ufcs_free_me_receiver_write_dropped_2026-12-15.md
+pub(crate) fn exec_ufcs_function_with_values(
+    func: &FunctionDef,
+    args: &[Value],
+    outer_env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+) -> Result<(Value, Option<Value>), CompileError> {
+    let Some(first) = func.params.first() else {
+        return exec_function_with_values(func, args, outer_env, functions, classes, enums, impl_methods)
+            .map(|v| (v, None));
+    };
+    let writes_back = param_writes_back(func, first, SelfMode::IncludeSelf);
+    let mut receiver_out = None;
+    let result = with_effect_check!(func, {
+        exec_function_with_values_inner(
+            func,
+            args,
+            outer_env,
+            functions,
+            classes,
+            enums,
+            impl_methods,
+            Some(&mut receiver_out),
+        )
+    })?;
+    let Some(final_recv) = receiver_out else {
+        return Ok((result, None));
+    };
+    if writes_back {
+        return Ok((result, Some(final_recv)));
+    }
+    let publish = match args.first() {
+        Some(caller) if is_value_type_struct(caller, classes) || matches!(caller, Value::Enum { .. }) => {
+            let mut merged = caller.clone();
+            merge_shared_collection_fields(&mut merged, &final_recv).then_some(merged)
+        }
+        Some(_)
+            if matches!(
+                final_recv,
+                Value::Array(_) | Value::ByteArray(_) | Value::Dict(_) | Value::Object { .. } | Value::Tuple(_)
+            ) =>
+        {
+            Some(final_recv)
+        }
+        _ => None,
+    };
+    Ok((result, publish))
 }
 
 #[allow(clippy::too_many_arguments)] // reason: mirrors the other function execution entrypoints
@@ -1262,7 +1353,7 @@ pub(crate) fn exec_function_with_bound_args(
     impl_methods: &ImplMethods,
 ) -> Result<Value, CompileError> {
     with_effect_check!(func, {
-        exec_function_with_bound_args_inner(func, bound_args, outer_env, functions, classes, enums, impl_methods)
+        exec_function_with_bound_args_inner(func, bound_args, outer_env, functions, classes, enums, impl_methods, None)
     })
 }
 
@@ -1614,6 +1705,1012 @@ pub(crate) fn merge_shared_collection_fields(caller_val: &mut Value, callee_val:
     true
 }
 
+/// Write a method call's non-receiver argument back to the caller's binding
+/// `var_name` (the method-call twin of `write_back_mutable_arguments`'s
+/// identifier arm). A `mut` parameter, or a container that is not a
+/// value-type struct (array, dict, tuple, class object), is written back
+/// whole. A by-value value-type struct keeps VALUE semantics: only its shared
+/// container handles are merged back (`merge_shared_collection_fields`), so
+/// `other.n = 99` inside `me absorb(other: Box)` cannot reach the caller.
+/// Bug: doc/08_tracking/bug/seed_me_method_non_receiver_arg_written_back_2026-12-15.md
+pub(crate) fn write_back_method_identifier_arg(
+    outer_env: &mut Env,
+    var_name: &str,
+    param: &simple_parser::ast::Parameter,
+    callee_val: &Value,
+    classes: &HashMap<String, Arc<ClassDef>>,
+) {
+    if !matches!(
+        callee_val,
+        Value::Array(_) | Value::ByteArray(_) | Value::Dict(_) | Value::Object { .. } | Value::Tuple(_)
+    ) {
+        return;
+    }
+    if param.mutability.is_mutable() || !is_value_type_struct(callee_val, classes) {
+        outer_env.insert(var_name.to_string(), callee_val.clone());
+        return;
+    }
+    if let Some(mut caller_val) = outer_env.get(var_name).cloned() {
+        if merge_shared_collection_fields(&mut caller_val, callee_val) {
+            outer_env.insert(var_name.to_string(), caller_val);
+        }
+    }
+}
+
+/// Scalar snapshot of a plain (non-`me`) method's value-struct receiver.
+///
+/// A plain `fn` method's receiver is a VALUE COPY (the JIT's semantics): no
+/// write to it, direct (`self.n = v`) or through a `me`/`mut` callee
+/// (`free_me(self.inner)`, `self.inner.me_method()`), reaches the caller,
+/// except through a shared container handle. The method-call executors used
+/// to publish the callee's final local `self` whatever the method's kind.
+///
+/// The snapshot holds only the NON-container fields (recursively through
+/// nested objects); Array/Dict/ByteArray fields are not captured, so it pins
+/// no container and an in-place `self.items.push(v)` never copies the array.
+/// `publish_method_receiver` restores the captured fields into the callee's
+/// final `self`, keeping its containers: the container writes carry, the
+/// scalar writes do not -- the by-value argument lane's result
+/// (`merge_shared_collection_fields`) without holding the caller's map.
+///
+/// No snapshot at all when `plain_method_self_container_fields` proves every
+/// write-capable use of `self` is a container field (getters, pure pushes).
+/// `None` for a `me` method or a reference-type receiver.
+///
+/// A container (or nested struct) the body REPLACES (`self.items = []`,
+/// `self.inner = Inner(..)`, `self.inner.xs = [..]`, `self = ..`) is not a
+/// shared-handle write: the snapshot also opens a replacement frame for
+/// `local_env`, and `note_receiver_field_replacement` (called by
+/// `exec_assignment`) keeps the handle each such assignment overwrites, at
+/// the moment it is overwritten -- so nothing is pinned while the body
+/// mutates in place, and an earlier in-place push still carries (the JIT's
+/// shared-handle result). `publish_method_receiver` puts those handles back.
+/// Bugs: doc/08_tracking/bug/seed_plain_fn_receiver_hop_propagates_to_caller_2026-12-15.md,
+/// doc/08_tracking/bug/seed_plain_fn_receiver_container_replacement_reaches_caller_2026-12-15.md
+pub(crate) fn plain_method_value_receiver(
+    func: &FunctionDef,
+    class_name: &str,
+    fields: &Arc<HashMap<String, Value>>,
+    classes: &HashMap<String, Arc<ClassDef>>,
+    local_env: &Env,
+) -> Option<ReceiverSnapshot> {
+    if func.is_me_method || !classes.get(class_name).is_some_and(|cd| cd.is_value_type) {
+        return None;
+    }
+    let container_only = PLAIN_METHOD_SELF_WRITES.with(|cell| {
+        let key = func as *const FunctionDef as usize;
+        let mut cache = cell.borrow_mut();
+        let entry = cache.entry(key).or_insert_with(|| plain_method_self_container_fields(&func.body));
+        entry.as_ref().is_some_and(|names| {
+            names.iter().all(|name| {
+                matches!(fields.get(name.as_str()), Some(Value::Array(_) | Value::Dict(_) | Value::ByteArray(_)))
+            })
+        })
+    });
+    if container_only {
+        return None;
+    }
+    let scalars = receiver_scalars(fields);
+    let depth = RECEIVER_REPLACEMENTS.with(|cell| {
+        let mut frames = cell.borrow_mut();
+        frames.push(ReceiverFrame {
+            env: local_env as *const Env as usize,
+            scalars,
+            kept: Vec::new(),
+        });
+        frames.len() - 1
+    });
+    Some(ReceiverSnapshot { depth })
+}
+
+/// A plain method's receiver snapshot: the replacement frame it opened
+/// (closed on drop, so an error path that never publishes cannot leave a
+/// stale frame behind).
+pub(crate) struct ReceiverSnapshot {
+    depth: usize,
+}
+
+impl Drop for ReceiverSnapshot {
+    fn drop(&mut self) {
+        RECEIVER_REPLACEMENTS.with(|cell| cell.borrow_mut().truncate(self.depth));
+    }
+}
+
+/// Field path (from `self`) and the value an assignment overwrote there.
+type ReceiverReplacement = (Vec<String>, Value);
+
+/// One live plain-method call with a receiver snapshot.
+struct ReceiverFrame {
+    /// Address of the call's `local_env`: a nested frame of any other function
+    /// never matches, so its own `self` is not recorded here.
+    env: usize,
+    /// The receiver's non-container fields at entry (restored on publish).
+    scalars: ReceiverScalars,
+    /// Containers / nested structs the body replaced, in replacement order.
+    kept: Vec<ReceiverReplacement>,
+}
+
+thread_local! {
+    static RECEIVER_REPLACEMENTS: std::cell::RefCell<Vec<ReceiverFrame>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Called by `exec_assignment` once the right-hand side is evaluated (`new`),
+/// just before the store, and by `exec_augmented_assignment` before an
+/// in-place `+=` (`new` = `None`): when the target is `self` or a pure field
+/// chain of `self` in the innermost plain-method frame, and the value about to
+/// be overwritten is a container or a nested struct that is not `new` itself
+/// (`self.items = self.items.push(v)` stores the same handle), keep that value
+/// (an `Arc` handle: O(1), taken only now, so in-place writes made before --
+/// including by the right-hand side -- are never copied). The first
+/// replacement of a path wins; a path under an already-kept one is skipped.
+pub(crate) fn note_receiver_field_replacement(target: &simple_parser::ast::Expr, env: &Env, new: Option<&Value>) {
+    use simple_parser::ast::Expr;
+    let mut root = target;
+    while let Expr::FieldAccess { receiver, .. } = root {
+        root = receiver;
+    }
+    let Expr::Identifier(root_name) = root else {
+        return;
+    };
+    note_param_replacement(root_name, target, env, new);
+    if root_name != METHOD_SELF {
+        return;
+    }
+    RECEIVER_REPLACEMENTS.with(|cell| {
+        let mut frames = cell.borrow_mut();
+        let Some(frame) = frames.last_mut() else {
+            return;
+        };
+        if frame.env != env as *const Env as usize {
+            return;
+        }
+        // A field that was a scalar at entry (the common `self.n = v`) is
+        // restored from `scalars`: decided on the snapshot, no env lookup.
+        if matches!(scalar_at(target, &frame.scalars), Some(ReceiverScalar::Value(_))) {
+            return;
+        }
+        let Some(old @ (Value::Array(_) | Value::Dict(_) | Value::ByteArray(_) | Value::Object { .. })) =
+            receiver_value_at(target, env)
+        else {
+            return;
+        };
+        if new.is_some_and(|new| same_handle(old, new)) {
+            return;
+        }
+        let mut path: Vec<String> = Vec::new();
+        let mut e = target;
+        while let Expr::FieldAccess { receiver, field } = e {
+            path.push(field.clone());
+            e = receiver;
+        }
+        path.reverse();
+        if !frame.kept.iter().any(|(p, _)| path.starts_with(p)) {
+            frame.kept.push((path, old.clone()));
+        }
+    });
+}
+
+/// Same container / struct allocation (identity, O(1)).
+fn same_handle(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Array(x), Value::Array(y)) => Arc::ptr_eq(x, y),
+        (Value::Dict(x), Value::Dict(y)) => Arc::ptr_eq(x, y),
+        (Value::ByteArray(x), Value::ByteArray(y)) => Arc::ptr_eq(x, y),
+        (Value::Object { fields: x, .. }, Value::Object { fields: y, .. }) => Arc::ptr_eq(x, y),
+        _ => false,
+    }
+}
+
+/// The entry snapshot entry for a `self` field chain, if it was captured.
+fn scalar_at<'a>(e: &simple_parser::ast::Expr, scalars: &'a ReceiverScalars) -> Option<&'a ReceiverScalar> {
+    use simple_parser::ast::Expr;
+    let Expr::FieldAccess { receiver, field } = e else {
+        return None;
+    };
+    let level = match receiver.as_ref() {
+        Expr::FieldAccess { .. } => match scalar_at(receiver, scalars)? {
+            ReceiverScalar::Nested(sub) => sub,
+            ReceiverScalar::Value(_) => return None,
+        },
+        _ => scalars,
+    };
+    level.iter().find(|(name, _)| name == field).map(|(_, s)| s)
+}
+
+/// The current value at a `self` field chain (`self`, `self.a.b`).
+fn receiver_value_at<'a>(e: &simple_parser::ast::Expr, env: &'a Env) -> Option<&'a Value> {
+    use simple_parser::ast::Expr;
+    match e {
+        Expr::Identifier(_) => env.get(METHOD_SELF),
+        Expr::FieldAccess { receiver, field } => match receiver_value_at(receiver, env)? {
+            Value::Object { fields, .. } => fields.get(field.as_str()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Put `old` back at `path` inside `value` (a missing intermediate is left alone).
+fn restore_receiver_path(value: &mut Value, path: &[String], old: Value) {
+    let Some((first, rest)) = path.split_first() else {
+        *value = old;
+        return;
+    };
+    let Value::Object { fields, .. } = value else {
+        return;
+    };
+    let slots = Arc::make_mut(fields);
+    if rest.is_empty() {
+        slots.insert(first.clone(), old);
+    } else if let Some(child) = slots.get_mut(first.as_str()) {
+        restore_receiver_path(child, rest, old);
+    }
+}
+
+/// One live function body whose value-struct parameters (or `me` receiver)
+/// may have containers / nested structs REPLACED by the body.
+///
+/// A by-value struct parameter shares its container handles with the caller
+/// (`merge_shared_collection_fields` carries an in-place push back), so a
+/// replacement (`o.items = []`) used to look like a push and reach the caller.
+/// The frame keeps the handle each such assignment overwrites, at the moment
+/// it is overwritten (`note_param_replacement`), and on close puts it back
+/// into the by-value parameter's binding: every write-back path then sees the
+/// pre-replacement handle, so only in-place writes carry (the JIT result).
+/// A write-back root (`me` receiver, `mut` parameter) is by reference: its
+/// replacements reach the direct caller, so they are not undone; they are
+/// handed to the caller's write-back (`take_param_forwards`), which records
+/// them against the caller's own root, so a replacement two hops down still
+/// stops at the first value copy (`fn m(): reset(self)` in a plain method).
+/// Bug: doc/08_tracking/bug/seed_by_value_struct_param_container_replacement_reaches_caller_2026-12-15.md
+struct ParamFrame {
+    /// Address of the body's `local_env` (same keying as `ReceiverFrame`).
+    env: usize,
+    /// Root binding name and whether it writes back whole (by reference).
+    roots: Vec<(String, bool)>,
+    /// Kept replacements, in replacement order.
+    kept: Vec<ParamKept>,
+}
+
+/// One kept replacement of a `ParamFrame`.
+struct ParamKept {
+    root: String,
+    path: Vec<String>,
+    /// The handle to put back at close (for a linked entry: refreshed from
+    /// the binding when it is folded or closed).
+    old: Value,
+    /// Re-link entry: the body stored the caller's original container back
+    /// at `path` while an entry still restores a temporary there (`val t =
+    /// p.items; p.items = []; p = W(..); p.items = t`). Applied after every
+    /// plain entry, so the caller keeps that container with the body's
+    /// in-place writes.
+    /// Bug: doc/08_tracking/bug/db/seed_by_value_param_whole_reassignment_reaches_caller_2026-12-16.sdn
+    derived: bool,
+    /// Still linked: the caller keeps whatever the binding holds at `path`
+    /// at close; a store at or above `path` first folds that value into `old`.
+    linked: bool,
+}
+
+/// Replacements of a finished body's write-back roots, for its caller.
+struct ParamForwards {
+    env: usize,
+    kept: Vec<(String, Vec<String>, Value, bool)>,
+}
+
+thread_local! {
+    static PARAM_REPLACEMENTS: std::cell::RefCell<Vec<ParamFrame>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static PARAM_FORWARDS: std::cell::RefCell<Option<ParamForwards>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// An open `ParamFrame` (closed on drop, so an error path cannot leave a
+/// stale frame behind).
+pub(crate) struct ParamFrameGuard {
+    depth: usize,
+}
+
+impl Drop for ParamFrameGuard {
+    fn drop(&mut self) {
+        PARAM_REPLACEMENTS.with(|cell| cell.borrow_mut().truncate(self.depth));
+    }
+}
+
+/// Open a frame when the body binds a value-type struct parameter (or is a
+/// `me` method on a value-type struct). `None` -- no thread-local touched --
+/// for every other call.
+fn open_param_replacement_frame(
+    func: &FunctionDef,
+    local_env: &Env,
+    classes: &HashMap<String, Arc<ClassDef>>,
+    method_receiver_bound: bool,
+) -> Option<ParamFrameGuard> {
+    let mut roots: Vec<(String, bool)> = Vec::new();
+    if method_receiver_bound && func.is_me_method {
+        if local_env.get(METHOD_SELF).is_some_and(|v| is_value_type_struct(v, classes)) {
+            roots.push((METHOD_SELF.to_string(), true));
+        }
+    }
+    for (idx, p) in func.params.iter().enumerate() {
+        if (p.name == METHOD_SELF && method_receiver_bound) || p.ty.as_ref().is_some_and(is_non_writeback_scalar_type) {
+            continue;
+        }
+        if !local_env.get(p.name.as_str()).is_some_and(|v| is_value_type_struct(v, classes)) {
+            continue;
+        }
+        let writes_back = p.mutability.is_mutable()
+            || (!method_receiver_bound && func.is_me_method && !func.is_static && idx == 0);
+        roots.push((p.name.clone(), writes_back));
+    }
+    if roots.is_empty() {
+        return None;
+    }
+    let depth = PARAM_REPLACEMENTS.with(|cell| {
+        let mut frames = cell.borrow_mut();
+        frames.push(ParamFrame {
+            env: local_env as *const Env as usize,
+            roots,
+            kept: Vec::new(),
+        });
+        frames.len() - 1
+    });
+    Some(ParamFrameGuard { depth })
+}
+
+/// Close the body's frame: put every replaced handle back into its by-value
+/// parameter (latest first, so a replaced parent wins over a path replaced
+/// inside it) and publish the write-back roots' replacements for the caller.
+fn close_param_replacement_frame(guard: ParamFrameGuard, local_env: &mut Env, ok: bool) {
+    let frame = PARAM_REPLACEMENTS.with(|cell| {
+        let mut frames = cell.borrow_mut();
+        if frames.len() <= guard.depth {
+            return None;
+        }
+        frames.truncate(guard.depth + 1);
+        frames.pop()
+    });
+    drop(guard);
+    let Some(frame) = frame else {
+        return;
+    };
+    if frame.kept.is_empty() || !ok {
+        return;
+    }
+    let mut forwards: Vec<(String, Vec<String>, Value, bool)> = Vec::new();
+    let mut relinks: Vec<(String, Vec<String>, Value)> = Vec::new();
+    for kept in frame.kept.iter().filter(|k| k.derived) {
+        // A linked entry keeps what the binding holds now, read before any
+        // restore below replaces its parent.
+        let value = if kept.linked {
+            value_at_path(local_env.get(kept.root.as_str()), &kept.path).cloned()
+        } else {
+            Some(kept.old.clone())
+        };
+        if let Some(value) = value {
+            relinks.push((kept.root.clone(), kept.path.clone(), value));
+        }
+    }
+    for kept in frame.kept.into_iter().rev().filter(|k| !k.derived) {
+        let ParamKept { root, path, old, .. } = kept;
+        let writes_back = frame.roots.iter().any(|(name, wb)| *name == root && *wb);
+        if writes_back {
+            forwards.push((root, path, old, false));
+            continue;
+        }
+        if let Some(mut value) = local_env.get(root.as_str()).cloned() {
+            restore_receiver_path(&mut value, &path, old);
+            local_env.insert(root, value);
+        }
+    }
+    // Back to replacement order (first wins in the caller as well).
+    forwards.reverse();
+    // Re-links win over the plain entries, in creation order. A write-back
+    // root forwards them after its plain entries.
+    for (root, path, value) in relinks {
+        if frame.roots.iter().any(|(name, wb)| *name == root && *wb) {
+            forwards.push((root, path, value, true));
+            continue;
+        }
+        if let Some(mut current) = local_env.get(root.as_str()).cloned() {
+            restore_receiver_path(&mut current, &path, value);
+            local_env.insert(root, current);
+        }
+    }
+    if !forwards.is_empty() {
+        PARAM_FORWARDS.with(|cell| {
+            *cell.borrow_mut() = Some(ParamForwards {
+                env: local_env as *const Env as usize,
+                kept: forwards,
+            })
+        });
+    }
+}
+
+/// Drop any unconsumed forwards: called on every body entry and exit (before
+/// the exiting body publishes its own), so a forward is only ever read by the
+/// write-back that directly follows the body that produced it.
+fn clear_param_forwards() {
+    PARAM_FORWARDS.with(|cell| {
+        if cell.borrow().is_some() {
+            *cell.borrow_mut() = None;
+        }
+    });
+}
+
+/// Take the forwarded replacements of `root` from the body that ran in
+/// `callee_env` (`None` = the last finished body, whatever its env: the
+/// method-receiver write-back in `calls.rs` does not see the callee env).
+pub(crate) fn take_param_forwards(callee_env: Option<&Env>, root: &str) -> Vec<(Vec<String>, Value, bool)> {
+    PARAM_FORWARDS.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let Some(fw) = slot.as_mut() else {
+            return Vec::new();
+        };
+        if callee_env.is_some_and(|env| fw.env != env as *const Env as usize) {
+            return Vec::new();
+        }
+        let mut taken = Vec::new();
+        fw.kept.retain(|(r, path, old, relink)| {
+            if r == root {
+                taken.push((path.clone(), old.clone(), *relink));
+                false
+            } else {
+                true
+            }
+        });
+        taken
+    })
+}
+
+/// Record, in the caller (`env`), the replacements a by-reference callee made
+/// under `root` + `prefix`: they replace the caller's own binding there. A
+/// re-link (flag set) becomes a linked re-link entry of the caller's frame
+/// unless the caller had already replaced `root.full` (or an ancestor) before
+/// this call.
+pub(crate) fn note_forwarded_replacements(env: &Env, root: &str, prefix: &[String], forwards: Vec<(Vec<String>, Value, bool)>) {
+    let mut pre_existing_relink_check: Option<(usize, Vec<Vec<String>>)> = None;
+    if forwards.iter().any(|(_, _, relink)| *relink) {
+        PARAM_REPLACEMENTS.with(|cell| {
+            let frames = cell.borrow();
+            let Some(frame) = frames.last() else {
+                return;
+            };
+            if frame.env != env as *const Env as usize || !frame.roots.iter().any(|(name, _)| name == root) {
+                return;
+            }
+            let pre_len = frame.kept.len();
+            let linked_paths = frame
+                .kept
+                .iter()
+                .filter(|k| k.derived && k.linked && k.root == root)
+                .map(|k| k.path.clone())
+                .collect();
+            pre_existing_relink_check = Some((pre_len, linked_paths));
+        });
+    }
+    let current = env.get(root);
+    for (path, old, relink) in forwards {
+        let mut full = prefix.to_vec();
+        full.extend(path);
+        if relink {
+            if let Some((pre_len, ref linked_paths)) = pre_existing_relink_check {
+                record_param_relink(env, root, &full, old, pre_len, linked_paths, current);
+            }
+            continue;
+        }
+        record_param_path(env, root, &full, old.clone());
+        if root == METHOD_SELF {
+            record_receiver_path(env, &full, old);
+        }
+    }
+}
+
+/// Add (or refresh) a linked re-link entry for `root.path` in the innermost
+/// `ParamFrame` of `env` when a by-reference callee stored the caller's
+/// container back there.
+fn record_param_relink(
+    env: &Env,
+    root: &str,
+    path: &[String],
+    value: Value,
+    pre_len: usize,
+    pre_linked_paths: &[Vec<String>],
+    current: Option<&Value>,
+) {
+    PARAM_REPLACEMENTS.with(|cell| {
+        let mut frames = cell.borrow_mut();
+        let Some(frame) = frames.last_mut() else {
+            return;
+        };
+        if frame.env != env as *const Env as usize || !frame.roots.iter().any(|(name, _)| name == root) {
+            return;
+        }
+        if let Some(idx) = frame.kept.iter().rposition(|k| k.derived && k.root == root && k.path == path) {
+            let was_linked = pre_linked_paths.iter().any(|p| p.as_slice() == path);
+            let entry_matches = value_at_path(current, path)
+                .is_some_and(|ev| same_handle(&frame.kept[idx].old, ev));
+            if was_linked || entry_matches {
+                frame.kept[idx].old = value;
+                frame.kept[idx].linked = true;
+            }
+            return;
+        }
+        let blocked_by_caller = frame.kept[..pre_len.min(frame.kept.len())]
+            .iter()
+            .any(|k| !k.derived && k.root == root && path.starts_with(&k.path));
+        if blocked_by_caller {
+            return;
+        }
+        frame.kept.push(ParamKept {
+            root: root.to_string(),
+            path: path.to_vec(),
+            old: value,
+            derived: true,
+            linked: true,
+        });
+    });
+}
+
+/// A method-call site is about to store a `me` method's updated receiver at
+/// `root` + `prefix`: record the receiver containers that method replaced.
+pub(crate) fn forward_receiver_replacements(env: &Env, root: &str, prefix: &[String]) {
+    let forwards = take_param_forwards(None, METHOD_SELF);
+    if !forwards.is_empty() {
+        note_forwarded_replacements(env, root, prefix, forwards);
+    }
+}
+
+/// `note_receiver_field_replacement`'s twin for the innermost `ParamFrame`.
+fn note_param_replacement(root_name: &str, target: &simple_parser::ast::Expr, env: &Env, new: Option<&Value>) {
+    use simple_parser::ast::Expr;
+    let tracked = PARAM_REPLACEMENTS.with(|cell| {
+        let frames = cell.borrow();
+        frames.last().is_some_and(|frame| {
+            frame.env == env as *const Env as usize && frame.roots.iter().any(|(name, _)| name == root_name)
+        })
+    });
+    if !tracked {
+        return;
+    }
+    let mut path: Vec<String> = Vec::new();
+    let mut e = target;
+    while let Expr::FieldAccess { receiver, field } = e {
+        path.push(field.clone());
+        e = receiver;
+    }
+    path.reverse();
+    // Storing back the handle the caller keeps at this path (`val t =
+    // p.items; p.items = []; p.items = t`) undoes that replacement, so the
+    // close must not restore over later in-place writes: drop the kept entry,
+    // or -- when a later entry at or above the path would restore a value
+    // holding the temporary (`p = W(..)` in between) or the handle only lives
+    // inside such an entry -- add a re-link entry that wins at close.
+    let current = env.get(root_name);
+    let relinked = PARAM_REPLACEMENTS.with(|cell| {
+        let mut frames = cell.borrow_mut();
+        let Some(frame) = frames.last_mut() else {
+            return false;
+        };
+        // A store at or above a linked path overwrites what it holds now:
+        // that value (with the body's in-place writes) is the caller's.
+        for kept in frame.kept.iter_mut() {
+            if kept.linked && kept.root == root_name && kept.path.starts_with(&path) {
+                if let Some(value) = value_at_path(current, &kept.path) {
+                    kept.old = value.clone();
+                }
+                kept.linked = false;
+            }
+        }
+        let Some(new) = new else {
+            return false;
+        };
+        // The value the caller ends with at `path`: the latest re-link there,
+        // else the earliest plain entry at or above it (latest-first restore).
+        if let Some(idx) = frame.kept.iter().rposition(|k| k.derived && k.root == root_name && k.path == path) {
+            if same_handle(&frame.kept[idx].old, new) {
+                frame.kept[idx].linked = true;
+                return true;
+            }
+            return false;
+        }
+        // Only an exact-path entry re-links: a handle that lives only inside
+        // a kept parent (`val t = p.items; p = W(..); p.items = t`) stays
+        // restored with that parent (the JIT result).
+        let Some(idx) = frame.kept.iter().position(|k| !k.derived && k.root == root_name && path.starts_with(&k.path)) else {
+            return false;
+        };
+        if frame.kept[idx].path != path || !same_handle(&frame.kept[idx].old, new) {
+            return false;
+        }
+        let shadowed = frame.kept[idx + 1..]
+            .iter()
+            .any(|k| !k.derived && k.root == root_name && path.starts_with(&k.path));
+        if !shadowed {
+            frame.kept.remove(idx);
+            return true;
+        }
+        if !matches!(new, Value::Array(_) | Value::Dict(_) | Value::ByteArray(_)) {
+            return false;
+        }
+        frame.kept.push(ParamKept {
+            root: root_name.to_string(),
+            path: path.clone(),
+            old: new.clone(),
+            derived: true,
+            linked: true,
+        });
+        true
+    });
+    if relinked {
+        return;
+    }
+    let Some(old) = value_at_path(env.get(root_name), &path) else {
+        return;
+    };
+    if !matches!(old, Value::Array(_) | Value::Dict(_) | Value::ByteArray(_) | Value::Object { .. }) {
+        return;
+    }
+    if new.is_some_and(|new| same_handle(old, new)) {
+        return;
+    }
+    let old = old.clone();
+    record_param_path(env, root_name, &path, old);
+}
+
+/// Keep `old` for `root.path` in the innermost `ParamFrame` of `env` (first
+/// replacement of a path wins; a path under an already-kept one is skipped).
+fn record_param_path(env: &Env, root: &str, path: &[String], old: Value) {
+    let current = env.get(root);
+    PARAM_REPLACEMENTS.with(|cell| {
+        let mut frames = cell.borrow_mut();
+        let Some(frame) = frames.last_mut() else {
+            return;
+        };
+        if frame.env != env as *const Env as usize || !frame.roots.iter().any(|(name, _)| name == root) {
+            return;
+        }
+        // A forwarded replacement at or above a linked path overwrites what it
+        // holds now: snapshot that value before the caller writes back.
+        for kept in frame.kept.iter_mut() {
+            if kept.linked && kept.root == root && kept.path.starts_with(path) {
+                if let Some(value) =
+                    value_at_path(Some(&old), &kept.path[path.len()..]).or_else(|| value_at_path(current, &kept.path))
+                {
+                    kept.old = value.clone();
+                }
+                kept.linked = false;
+            }
+        }
+        if !frame.kept.iter().any(|k| !k.derived && k.root == root && path.starts_with(&k.path)) {
+            frame.kept.push(ParamKept {
+                root: root.to_string(),
+                path: path.to_vec(),
+                old,
+                derived: false,
+                linked: false,
+            });
+        }
+    });
+}
+
+/// Keep `old` for `self.path` in the innermost plain-method `ReceiverFrame`
+/// of `env` (path form of `note_receiver_field_replacement`).
+fn record_receiver_path(env: &Env, path: &[String], old: Value) {
+    RECEIVER_REPLACEMENTS.with(|cell| {
+        let mut frames = cell.borrow_mut();
+        let Some(frame) = frames.last_mut() else {
+            return;
+        };
+        if frame.env != env as *const Env as usize {
+            return;
+        }
+        if scalar_at_path(path, &frame.scalars) {
+            return;
+        }
+        if !frame.kept.iter().any(|(p, _)| path.starts_with(p)) {
+            frame.kept.push((path.to_vec(), old));
+        }
+    });
+}
+
+/// True when `path` names a field that was a scalar at entry.
+fn scalar_at_path(path: &[String], scalars: &ReceiverScalars) -> bool {
+    let Some((first, rest)) = path.split_first() else {
+        return false;
+    };
+    match scalars.iter().find(|(name, _)| name == first).map(|(_, s)| s) {
+        Some(ReceiverScalar::Value(_)) => rest.is_empty(),
+        Some(ReceiverScalar::Nested(sub)) => scalar_at_path(rest, sub),
+        None => false,
+    }
+}
+
+/// The value at a field path below `root`.
+fn value_at_path<'a>(root: Option<&'a Value>, path: &[String]) -> Option<&'a Value> {
+    let mut current = root?;
+    for field in path {
+        match current {
+            Value::Object { fields, .. } => current = fields.get(field.as_str())?,
+            _ => return None,
+        }
+    }
+    Some(current)
+}
+
+/// Non-container fields of a receiver, nested objects recursively.
+pub(crate) type ReceiverScalars = Vec<(String, ReceiverScalar)>;
+
+pub(crate) enum ReceiverScalar {
+    Value(Value),
+    Nested(ReceiverScalars),
+}
+
+fn receiver_scalars(fields: &HashMap<String, Value>) -> ReceiverScalars {
+    fields
+        .iter()
+        .filter_map(|(name, value)| match value {
+            Value::Array(_) | Value::Dict(_) | Value::ByteArray(_) => None,
+            Value::Object { fields, .. } => Some((name.clone(), ReceiverScalar::Nested(receiver_scalars(fields)))),
+            other => Some((name.clone(), ReceiverScalar::Value(other.clone()))),
+        })
+        .collect()
+}
+
+/// Cheap identity: primitives and text by value, class handles by pointer;
+/// anything else counts as changed (restoring it is one clone).
+fn receiver_scalar_unchanged(current: Option<&Value>, saved: &Value) -> bool {
+    match (current, saved) {
+        (Some(Value::ClassInstance(a)), Value::ClassInstance(b)) => Arc::ptr_eq(a, b),
+        (
+            Some(cur @ (Value::Int(_) | Value::UInt { .. } | Value::Float(_) | Value::Float32(_) | Value::Bool(_) | Value::Nil | Value::Str(_) | Value::Symbol(_))),
+            saved,
+        ) => cur == saved,
+        _ => false,
+    }
+}
+
+fn receiver_scalars_changed(fields: &HashMap<String, Value>, saved: &ReceiverScalars) -> bool {
+    saved.iter().any(|(name, scalar)| match scalar {
+        ReceiverScalar::Value(v) => !receiver_scalar_unchanged(fields.get(name), v),
+        ReceiverScalar::Nested(sub) => match fields.get(name) {
+            Some(Value::Object { fields, .. }) => receiver_scalars_changed(fields, sub),
+            _ => false,
+        },
+    })
+}
+
+fn restore_receiver_scalars(value: &mut Value, saved: &ReceiverScalars) {
+    let Value::Object { fields, .. } = value else {
+        return;
+    };
+    if !receiver_scalars_changed(fields, saved) {
+        return;
+    }
+    let slots = Arc::make_mut(fields);
+    for (name, scalar) in saved {
+        match scalar {
+            ReceiverScalar::Value(v) => {
+                if !receiver_scalar_unchanged(slots.get(name), v) {
+                    slots.insert(name.clone(), v.clone());
+                }
+            }
+            ReceiverScalar::Nested(sub) => {
+                if let Some(child) = slots.get_mut(name) {
+                    restore_receiver_scalars(child, sub);
+                }
+            }
+        }
+    }
+}
+
+thread_local! {
+    /// `plain_method_self_container_fields` per method body, keyed by the
+    /// `FunctionDef` address (same keying as `FUNCTION_MODULE_OWNER`, and
+    /// cleared with it by `clear_plain_method_self_writes`, so a reused
+    /// address never inherits another body's verdict).
+    static PLAIN_METHOD_SELF_WRITES: std::cell::RefCell<HashMap<usize, Option<Vec<String>>>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+/// Drop the per-`FunctionDef` scan cache; called wherever
+/// `FUNCTION_MODULE_OWNER` (the other address-keyed side table) is cleared.
+pub(crate) fn clear_plain_method_self_writes() {
+    PLAIN_METHOD_SELF_WRITES.with(|cell| cell.borrow_mut().clear());
+}
+
+/// The `self` fields a plain method body may write, when every such write is
+/// rooted at a single field of `self`: a method call on `self.f` (`self.f.push(v)`),
+/// an assignment into `self.f[..]`, or `self.f` passed as an argument. `None`
+/// (snapshot needed) for any other write-capable use -- bare `self` as a value
+/// or receiver, an assignment to `self.f` / `self.a.b`, a deeper receiver
+/// (`self.a.b.m()`) -- and, failing closed, for any construct the scan does not
+/// model or a body over its budget. Reads (`self.a.b`, `self.f[i]`) are free.
+fn plain_method_self_container_fields(body: &Block) -> Option<Vec<String>> {
+    use simple_parser::ast::{Expr, FStringPart, Node};
+    struct Scan {
+        fields: Vec<String>,
+        budget: u32,
+    }
+    /// `self.f` exactly: the field name.
+    fn self_field(e: &Expr) -> Option<&str> {
+        match e {
+            Expr::FieldAccess { receiver, field } if matches!(receiver.as_ref(), Expr::Identifier(n) if n == METHOD_SELF) => {
+                Some(field.as_str())
+            }
+            _ => None,
+        }
+    }
+    fn is_self(e: &Expr) -> bool {
+        matches!(e, Expr::Identifier(n) if n == METHOD_SELF)
+    }
+    fn mentions_self(e: &Expr) -> bool {
+        match e {
+            Expr::Identifier(n) => n == METHOD_SELF,
+            Expr::FieldAccess { receiver, .. } | Expr::Index { receiver, .. } => mentions_self(receiver),
+            _ => false,
+        }
+    }
+    impl Scan {
+        fn note(&mut self, field: &str) {
+            if !self.fields.iter().any(|f| f == field) {
+                self.fields.push(field.to_string());
+            }
+        }
+        /// A value passed where the callee may write it back: exactly `self.f`
+        /// (noted), never `self` or a deeper place (`self.a.b`, `self.f[i]`).
+        fn arg(&mut self, e: &Expr) -> bool {
+            if let Some(f) = self_field(e) {
+                self.note(f);
+                return true;
+            }
+            !mentions_self(e) && self.read(e)
+        }
+        fn read(&mut self, e: &Expr) -> bool {
+            if self.budget == 0 {
+                return false;
+            }
+            self.budget -= 1;
+            match e {
+                Expr::Integer(_)
+                | Expr::Float(_)
+                | Expr::TypedInteger(..)
+                | Expr::TypedFloat(..)
+                | Expr::Bool(_)
+                | Expr::String(_)
+                | Expr::Nil
+                | Expr::Path(_) => true,
+                // A bare `self` read as a value may be bound and handed on;
+                // only field chains are plain reads.
+                Expr::Identifier(n) => n != METHOD_SELF,
+                Expr::FieldAccess { receiver, .. } | Expr::Index { receiver, .. } if mentions_self(e) => {
+                    match e {
+                        Expr::Index { index, .. } => self.read(index) && self.read_chain(receiver),
+                        _ => self.read_chain(receiver),
+                    }
+                }
+                Expr::FieldAccess { receiver, .. } => self.read(receiver),
+                Expr::Index { receiver, index } => self.read(receiver) && self.read(index),
+                Expr::Binary { left, right, .. } => self.read(left) && self.read(right),
+                Expr::Unary { operand, .. } => self.read(operand),
+                Expr::Tuple(items) | Expr::Array(items) => items.iter().all(|i| self.read(i)),
+                Expr::FString { parts, .. } => parts.iter().all(|p| match p {
+                    FStringPart::Literal(_) => true,
+                    FStringPart::Expr(x) | FStringPart::ExprWithFormat(x, _) => self.read(x),
+                    #[allow(unreachable_patterns)]
+                    _ => false,
+                }),
+                Expr::Call { callee, args } => {
+                    matches!(callee.as_ref(), Expr::Identifier(n) if n != METHOD_SELF)
+                        && args.iter().all(|a| self.arg(&a.value))
+                }
+                Expr::MethodCall { receiver, args, .. } => {
+                    let recv_ok = if let Some(f) = self_field(receiver) {
+                        self.note(f);
+                        true
+                    } else if mentions_self(receiver) {
+                        false
+                    } else {
+                        self.read(receiver)
+                    };
+                    recv_ok && args.iter().all(|a| self.arg(&a.value))
+                }
+                _ => false,
+            }
+        }
+        /// The receiver part of a `self`-rooted read chain.
+        fn read_chain(&mut self, e: &Expr) -> bool {
+            match e {
+                Expr::Identifier(n) if n == METHOD_SELF => true,
+                Expr::FieldAccess { receiver, .. } => self.read_chain(receiver),
+                Expr::Index { receiver, index } => self.read(index) && self.read_chain(receiver),
+                _ => false,
+            }
+        }
+        /// An assignment target: a local, or an element of a `self` container
+        /// field (`self.f[i]`, `self.f[i][j]`); never `self` or `self.f` itself.
+        fn target(&mut self, e: &Expr) -> bool {
+            match e {
+                Expr::Identifier(n) => n != METHOD_SELF,
+                Expr::Index { receiver, index } => {
+                    if !self.read(index) {
+                        return false;
+                    }
+                    let mut base = receiver.as_ref();
+                    while let Expr::Index { receiver, index } = base {
+                        if !self.read(index) {
+                            return false;
+                        }
+                        base = receiver.as_ref();
+                    }
+                    if let Some(f) = self_field(base) {
+                        self.note(f);
+                        true
+                    } else {
+                        !mentions_self(base) && self.read(base)
+                    }
+                }
+                other => !mentions_self(other) && self.read(other),
+            }
+        }
+        fn block(&mut self, b: &Block) -> bool {
+            b.statements.iter().all(|n| self.node(n))
+        }
+        fn node(&mut self, n: &Node) -> bool {
+            if self.budget == 0 {
+                return false;
+            }
+            self.budget -= 1;
+            match n {
+                Node::Expression(e) => self.read(e),
+                Node::Return(r) => r.value.as_ref().is_none_or(|e| self.read(e)),
+                Node::Let(l) => l.value.as_ref().is_none_or(|e| self.read(e)),
+                Node::Assignment(a) => self.target(&a.target) && self.read(&a.value),
+                Node::If(i) => {
+                    self.read(&i.condition)
+                        && self.block(&i.then_block)
+                        && i.elif_branches.iter().all(|(_, c, b)| self.read(c) && self.block(b))
+                        && i.else_block.as_ref().is_none_or(|b| self.block(b))
+                }
+                Node::While(w) => self.read(&w.condition) && self.block(&w.body),
+                Node::For(f) => self.read(&f.iterable) && self.block(&f.body),
+                Node::Break(_) | Node::Continue(_) | Node::Pass(_) => true,
+                _ => false,
+            }
+        }
+    }
+    let mut scan = Scan { fields: Vec::new(), budget: 512 };
+    scan.block(body).then_some(scan.fields)
+}
+
+/// The receiver a method call publishes to its caller: the callee's final
+/// `self`. For a plain method (`plain_method_value_receiver` opened a frame),
+/// every container / nested struct the body replaced is put back (latest
+/// first, so a replaced parent wins over a path replaced inside it), then the
+/// entry scalars are restored over them, so only in-place container writes
+/// reach the caller.
+pub(crate) fn publish_method_receiver(snapshot: Option<ReceiverSnapshot>, mut updated_self: Value) -> Value {
+    if let Some(snapshot) = snapshot {
+        let frame = RECEIVER_REPLACEMENTS.with(|cell| {
+            let mut frames = cell.borrow_mut();
+            if frames.len() <= snapshot.depth {
+                return None;
+            }
+            frames.truncate(snapshot.depth + 1);
+            frames.pop()
+        });
+        if let Some(frame) = frame {
+            // Replaced handles first (a kept struct may carry a scalar the body
+            // wrote before replacing it), then the entry scalars over them.
+            for (path, old) in frame.kept.into_iter().rev() {
+                restore_receiver_path(&mut updated_self, &path, old);
+            }
+            restore_receiver_scalars(&mut updated_self, &frame.scalars);
+        }
+    }
+    updated_self
+}
+
 /// A caller binding parked for the duration of a call: the caller's variable
 /// name and the callee parameter it was bound to.
 type ParkedArg = (String, String);
@@ -1862,6 +2959,23 @@ fn is_non_writeback_scalar_type(ty: &Type) -> bool {
     }
 }
 
+/// True when parameter `p` of `func` writes its final value back to the
+/// caller's argument place: an explicit `mut` parameter, or the receiver of a
+/// `me` function. The receiver is parameter 0 of a `me` function whose
+/// arguments bind it (`SelfMode::IncludeSelf`: a free `me f(self: T)`, or
+/// `me f(w: T)` — the position decides, not the name). Without this a
+/// value-type struct receiver took the by-value lane and every scalar field
+/// write was dropped (seed_toplevel_me_no_writeback_under_interpreter_2026-12-15,
+/// backend_interp_free_me_receiver_not_named_self_2026-12-15). Under
+/// `SkipSelf` the receiver was bound by the method call, not from the args.
+fn param_writes_back(func: &FunctionDef, p: &simple_parser::ast::Parameter, self_mode: SelfMode) -> bool {
+    p.mutability.is_mutable()
+        || (self_mode == SelfMode::IncludeSelf
+            && func.is_me_method
+            && !func.is_static
+            && func.params.first().is_some_and(|first| std::ptr::eq(first, p)))
+}
+
 /// Fast O(params) predicate returning true when any non-skipped parameter of
 /// `func` can participate in container, object/struct, `mut`, or `me self`
 /// writeback. Scalar-only non-mut functions short-circuit both parking and
@@ -1871,7 +2985,7 @@ fn func_has_writeback_candidates(func: &FunctionDef, self_mode: SelfMode) -> boo
         if self_mode == SelfMode::SkipSelf && p.name == METHOD_SELF {
             return false;
         }
-        if p.mutability.is_mutable() {
+        if param_writes_back(func, p, self_mode) {
             return true;
         }
         if p.name == METHOD_SELF && func.is_me_method {
@@ -2459,7 +3573,7 @@ fn write_back_mutable_arguments(
             let param_is_mut = params_to_bind
                 .iter()
                 .find(|p| p.name == param_name.as_str())
-                .map(|p| p.mutability.is_mutable())
+                .map(|p| param_writes_back(func, p, self_mode))
                 .unwrap_or(false);
             groups
                 .entry(caller_name.clone())
@@ -2616,7 +3730,7 @@ fn write_back_mutable_arguments(
                 let param_is_mut = params_to_bind
                     .iter()
                     .find(|p| p.name == param_name)
-                    .map(|p| p.mutability.is_mutable())
+                    .map(|p| param_writes_back(func, p, self_mode))
                     .unwrap_or(false);
                 // Aliased argument: a non-`mut` parameter must never overwrite a
                 // caller binding that a `mut` parameter has already updated.
@@ -2686,6 +3800,10 @@ fn write_back_mutable_arguments(
                         trap_self_write("write_back_ident", &func.name, &caller_name, &new_val);
                         if param_is_mut {
                             mut_written.insert(caller_name.clone());
+                            let forwards = take_param_forwards(Some(local_env), &param_name);
+                            if !forwards.is_empty() {
+                                note_forwarded_replacements(outer_env, &caller_name, &[], forwards);
+                            }
                         }
                         outer_env.insert(caller_name.clone(), new_val);
                         // A module-level `var` passed from module scope: reads
@@ -2736,7 +3854,7 @@ fn write_back_mutable_arguments(
                 let field_param_is_mut = params_to_bind
                     .iter()
                     .find(|p| p.name == param_name)
-                    .map(|p| p.mutability.is_mutable())
+                    .map(|p| param_writes_back(func, p, self_mode))
                     .unwrap_or(false);
                 if !path.is_empty() {
                     // Nested receiver (`o.h.items`, `o.items[0].driver`): an
@@ -2758,6 +3876,19 @@ fn write_back_mutable_arguments(
                                 if let Some(mut root) = outer_env.get(&obj_name).cloned() {
                                     let mut steps = path.clone();
                                     steps.push(FieldStep::Field(field_name.clone()));
+                                    let prefix: Option<Vec<String>> = steps
+                                        .iter()
+                                        .map(|step| match step {
+                                            FieldStep::Field(name) => Some(name.clone()),
+                                            FieldStep::Index(_) => None,
+                                        })
+                                        .collect();
+                                    if let Some(prefix) = prefix {
+                                        let forwards = take_param_forwards(Some(local_env), &param_name);
+                                        if !forwards.is_empty() {
+                                            note_forwarded_replacements(outer_env, &obj_name, &prefix, forwards);
+                                        }
+                                    }
                                     if set_nested_path(&mut root, &steps, callee_val) {
                                         mut_field_written
                                             .insert((obj_name.clone(), render_field_steps(&steps)));
@@ -2805,8 +3936,11 @@ fn write_back_mutable_arguments(
                 }
                 if let Some(callee_val) = local_env.get(&param_name).cloned() {
                     // Value-type structs (task #91) keep VALUE semantics: a
-                    // struct passed as `obj.field` is not mutated back either.
-                    if !is_value_type_struct(&callee_val, classes)
+                    // struct passed as `obj.field` is not mutated back either,
+                    // unless the parameter writes back (`mut`, or a `me`
+                    // receiver: `f(o.inner)` against `me f(self: Inner)`).
+                    // Mirrors the identifier-argument arm above.
+                    if (field_param_is_mut || !is_value_type_struct(&callee_val, classes))
                         && matches!(
                             callee_val,
                             Value::Array(_) | Value::ByteArray(_) | Value::Dict(_) | Value::Object { .. } | Value::Tuple(_)
@@ -2833,6 +3967,15 @@ fn write_back_mutable_arguments(
                                     }
                                     if field_param_is_mut {
                                         mut_field_written.insert((obj_name.clone(), field_name.clone()));
+                                        let forwards = take_param_forwards(Some(local_env), &param_name);
+                                        if !forwards.is_empty() {
+                                            note_forwarded_replacements(
+                                                outer_env,
+                                                &obj_name,
+                                                std::slice::from_ref(&field_name),
+                                                forwards,
+                                            );
+                                        }
                                     }
                                     Arc::make_mut(&mut fields).insert(field_name, callee_val);
                                     outer_env.insert(obj_name.clone(), Value::Object { class, fields });
@@ -2902,7 +4045,7 @@ fn write_back_mutable_arguments(
                 let param_is_mut = params_to_bind
                     .iter()
                     .find(|p| p.name == param_name)
-                    .map(|p| p.mutability.is_mutable())
+                    .map(|p| param_writes_back(func, p, self_mode))
                     .unwrap_or(false);
                 if !param_is_mut
                     && (mut_written.contains(&place.root)
@@ -3157,6 +4300,7 @@ fn exec_function_with_values_and_writeback_inner(
     result
 }
 
+#[allow(clippy::too_many_arguments)] // reason: shared core plus the UFCS receiver out-slot
 fn exec_function_with_values_inner(
     func: &FunctionDef,
     args: &[Value],
@@ -3165,6 +4309,7 @@ fn exec_function_with_values_inner(
     classes: &mut HashMap<String, Arc<ClassDef>>,
     enums: &Enums,
     impl_methods: &ImplMethods,
+    receiver_out: Option<&mut Option<Value>>,
 ) -> Result<Value, CompileError> {
     let self_mode = SelfMode::IncludeSelf;
     let bound = bind_args_with_values(
@@ -3177,7 +4322,7 @@ fn exec_function_with_values_inner(
         impl_methods,
         self_mode,
     ).map_err(|e| name_callee(e, func))?;
-    exec_function_with_bound_args_inner(func, bound, outer_env, functions, classes, enums, impl_methods)
+    exec_function_with_bound_args_inner(func, bound, outer_env, functions, classes, enums, impl_methods, receiver_out)
 }
 
 #[allow(clippy::too_many_arguments)] // reason: shared core for already-bound function execution
@@ -3189,6 +4334,7 @@ fn exec_function_with_bound_args_inner(
     classes: &mut HashMap<String, Arc<ClassDef>>,
     enums: &Enums,
     impl_methods: &ImplMethods,
+    receiver_out: Option<&mut Option<Value>>,
 ) -> Result<Value, CompileError> {
     let trace_start = trace_interpreter_call_enter(func);
 
@@ -3225,6 +4371,11 @@ fn exec_function_with_bound_args_inner(
     // writes the store in place instead of copying the owner map.
     local_env.release_scope();
     sync_owned_captured_globals(func, &local_env, outer_env);
+    // UFCS receiver out-slot (`exec_ufcs_function_with_values`): hand the
+    // final parameter-0 value to the method-call site to publish.
+    if let (Some(out), true) = (receiver_out, result.is_ok()) {
+        *out = func.params.first().and_then(|p| local_env.remove(&p.name));
+    }
 
     // Runtime profiler return hook
     if crate::runtime_profile::is_profiling_active() {
@@ -3490,6 +4641,41 @@ mod tests {
         let skip_self_fn = parse_fn("fn method_add(self: MyObj, x: i64) -> i64:\n    x\n");
         assert!(!func_has_writeback_candidates(&skip_self_fn, SelfMode::SkipSelf));
         assert!(func_has_writeback_candidates(&skip_self_fn, SelfMode::IncludeSelf));
+    }
+
+    #[test]
+    fn plain_method_self_scan_admits_only_container_field_writes() {
+        let scan = |src: &str| plain_method_self_container_fields(&parse_fn(src).body);
+        assert_eq!(scan("fn get(k: i64) -> i64:\n    self.n + self.inner.n + k\n"), Some(vec![]));
+        assert_eq!(
+            scan("fn add(v: i64):\n    self.items.push(v)\n    self.items[0] = v\n"),
+            Some(vec!["items".to_string()])
+        );
+        // `f(self.inner)` names the field; the runtime check then requires a container.
+        assert_eq!(scan("fn hop(v: i64):\n    r_push(self.inner, v)\n"), Some(vec!["inner".to_string()]));
+        assert_eq!(scan("fn set(v: i64):\n    self.n = v\n"), None);
+        assert_eq!(scan("fn hop(v: i64):\n    r_push_h(self, v)\n"), None);
+        assert_eq!(scan("fn hop(v: i64):\n    self.other(v)\n"), None);
+        assert_eq!(scan("fn hop(v: i64):\n    self.inner.bump(v)\n"), Some(vec!["inner".to_string()]));
+        assert_eq!(scan("fn hop(v: i64):\n    self.a.b.bump(v)\n"), None);
+        assert_eq!(scan("fn alias(v: i64):\n    val s = self\n"), None);
+        assert_eq!(scan("fn hop(v: i64):\n    d_push(self.mid.inner, v)\n"), None);
+        assert_eq!(scan("fn hop(v: i64):\n    d_mut(self.boxes[0], v)\n"), None);
+    }
+
+    #[test]
+    fn free_me_receiver_is_parameter_zero_whatever_its_name() {
+        let named_self = parse_fn("me bump(self: Box, other: Box):\n    0\n");
+        assert!(named_self.is_me_method, "top-level `me` must parse as a me function");
+        assert!(param_writes_back(&named_self, &named_self.params[0], SelfMode::IncludeSelf));
+        assert!(!param_writes_back(&named_self, &named_self.params[1], SelfMode::IncludeSelf));
+        assert!(!param_writes_back(&named_self, &named_self.params[0], SelfMode::SkipSelf));
+
+        let named_w = parse_fn("me bump(w: Box, v: i64):\n    0\n");
+        assert!(param_writes_back(&named_w, &named_w.params[0], SelfMode::IncludeSelf));
+
+        let plain = parse_fn("fn bump(self: Box, v: i64):\n    0\n");
+        assert!(!param_writes_back(&plain, &plain.params[0], SelfMode::IncludeSelf));
     }
 
     #[test]

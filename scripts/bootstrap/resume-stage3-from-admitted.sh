@@ -439,7 +439,12 @@ admitted_sha=$(bootstrap_stage3_hash_file "$admitted")
 [ "$stage2_sha" = "$admitted_sha" ] || exit 1
 # A Stage 2 built with --defer-stage2-compiler-tests has not passed its
 # compiler-test matrix: refuse until admit-built-stage2-compiler-tests.shs
-# has published the PASS receipt for this exact candidate.
+# has published the PASS receipt for this exact candidate. A matrix that ran
+# and was REJECTED (rejection.env, no deferred.env) is refused as well.
+stage2_tests_rejection="$output/stage2-compiler-tests/$platform/rejection.env"
+if [ -e "$stage2_tests_rejection" ] || [ -L "$stage2_tests_rejection" ]; then
+  bootstrap_stage3_error "Stage 2 compiler-test matrix was REJECTED ($stage2_tests_rejection); do NOT resume Stage 3 from this output until the failure is understood and a Stage 2 passes its matrix"
+fi
 sh "$root/scripts/bootstrap/lib/verify-stage2-compiler-tests.shs" --if-deferred \
   "$output" "$platform" "$admitted" "$admitted_sha" >/dev/null ||
   bootstrap_stage3_error "Stage 2 compiler-test matrix was DEFERRED and is not admitted; run scripts/bootstrap/admit-built-stage2-compiler-tests.shs --output=$output first"
@@ -830,8 +835,31 @@ stage3_process_max_kib=$((SIMPLE_BOOTSTRAP_STAGE3_PROCESS_MAX_MIB * 1024))
   echo "warning: Stage 3 MemoryHigh ${SIMPLE_BOOTSTRAP_STAGE3_MEMORY_HIGH_MIB} MiB exceeds MemoryMax ${SIMPLE_BOOTSTRAP_STAGE3_PROCESS_MAX_MIB} MiB; it will not throttle" >&2
 bootstrap_stage3_memory_admission_preflight "$memory_admission" ||
   bootstrap_stage3_error "Stage 3 memory headroom admission refused; see $memory_admission"
-bootstrap_stage3_memory_require_exclusive_heavy "$memory_admission" "$stage3_process_max_kib" ||
-  bootstrap_stage3_error "concurrent heavy process admission refused; see $memory_admission"
+if [ "${SIMPLE_BOOTSTRAP_DAEMON_CONTROL:-0}" = "1" ]; then
+  stage3_active_kib=${SIMPLE_BOOTSTRAP_DAEMON_ACTIVE_JOBS_KIB:-}
+  if [ -z "$stage3_active_kib" ]; then
+    if [ -f "$root/scripts/bootstrap/bootstrap-session-coordinator.shs" ]; then
+      stage3_coord_out=$(sh "$root/scripts/bootstrap/bootstrap-session-coordinator.shs" daemon-workload-admit \
+        --requested-mem-mib="$SIMPLE_BOOTSTRAP_STAGE3_PROCESS_MAX_MIB" \
+        --exclude-session="${SIMPLE_BOOTSTRAP_COORD_SESSION_ID:-}" 2>/dev/null || true)
+      stage3_coord_build=$(printf '%s\n' "$stage3_coord_out" | sed -n 's/.*|build_reserved_kib=\([0-9][0-9]*\).*/\1/p' | head -n 1)
+      stage3_coord_test=$(printf '%s\n' "$stage3_coord_out" | sed -n 's/.*|test_reserved_kib=\([0-9][0-9]*\).*/\1/p' | head -n 1)
+      if bootstrap_stage3_memory_is_bounded_kib "${stage3_coord_build:-}" &&
+         bootstrap_stage3_memory_is_bounded_kib "${stage3_coord_test:-}"; then
+        stage3_active_kib=$((stage3_coord_build + stage3_coord_test))
+      else
+        bootstrap_stage3_error "cross-phase coordinator active-workload query unavailable; see $memory_admission"
+      fi
+    else
+      stage3_active_kib=0
+    fi
+  fi
+  bootstrap_stage3_memory_admit_cross_phase_workload "$memory_admission" "$stage3_process_max_kib" "$stage3_active_kib" ||
+    bootstrap_stage3_error "cross-phase memory admission refused; see $memory_admission"
+else
+  bootstrap_stage3_memory_require_exclusive_heavy "$memory_admission" "$stage3_process_max_kib" ||
+    bootstrap_stage3_error "concurrent heavy process admission refused; see $memory_admission"
+fi
 stage3_guard_watch=disabled-platform
 case "$platform" in
   *-linux-*)

@@ -1,22 +1,18 @@
-# @tag:in-development
-# Reason: inspects src/lib/nogc_sync_mut/io/coverage_mcdc.spl which does not exist in repository
 """
 ## Purpose and audience
-Executable source contract for the MC/DC production promotion gate, written for
-the coverage-tooling owners. It pins the runtime report policy, the CLI
-promotion-mode mapping, and the V2 bounded-row surface so a promotion decision
-can never silently bypass the exact-coverage gate.
+Exercises the MC/DC report-completion boundary used by the test runner.
+Both enabled modes must reject incomplete evidence at the Moderate assurance
+profile. A report also fails when runtime recorder saturation lost rows.
+
 ## Operator workflow
-Run `./src/compiler_rust/target/bootstrap/simple run test/02_integration/app/coverage/mcdc_promotion_gate_source_contract_spec.spl`
-from the repository root; every scenario reads shipped product source directly.
+Run this spec in interpreter mode from the repository root. It supplies
+synthetic runtime evidence to the production parser and report finalizer, so
+it needs no instrumented native executable.
+
 ## Compatibility and limitations
-This is a source contract, not a runtime exercise: the scenarios inspect
-`src/runtime/runtime_coverage_core.c`, `src/app/coverage/main.spl`, and
-`src/lib/nogc_sync_mut/io/coverage_mcdc.spl`. A drifted token shows up RED.
-## Verification guidance and troubleshooting
-A failure means a pinned token disappeared or changed meaning; grep the named
-product file for the failing token and re-read the owning requirement before
-editing either side.
+The fixtures use the current MCDC-EVIDENCE-v1 format. These scenarios verify
+report admission and diagnostics. They do not exercise instrumentation or
+collect evidence from a live recorder.
 """
 # Lifecycle: doc/01_research/domain/sspec_documentization_maintenance.md ;
 # doc/03_plan/sspec_modernization_plan.md ;
@@ -24,50 +20,56 @@ editing either side.
 # doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
 # @manual_section: coverage promotion gate
 # @req REQ-005 NFR-008
-# @evidence-class source-contract
 
-use std.io.{file_read}
 use std.spec.{describe, it, expect, step}
+use compiler.common.assurance.policy_schema.{AssuranceStrictness}
+use compiler.driver.driver_mcdc_report_gate.{driver_parse_mcdc_runtime_evidence_v1}
+use app.test_runner.nogc_sync_mut.test_runner_mcdc_report.{test_runner_finalize_mcdc_report}
 
-val RUNTIME = "src/runtime/runtime_coverage_core.c"
-val CLI = "src/app/coverage/main.spl"
-val PURE_BOUNDARY = "src/lib/nogc_sync_mut/io/coverage_mcdc.spl"
+val HEADER = "MCDC-EVIDENCE-v1\n"
+val COVERED = "condition|decision-a|source-offset-v1|0|true\n"
+val UNCOVERED = "condition|decision-a|source-offset-v1|1|false\n"
 
-describe "MC/DC production promotion gate source contract":
-    it "fails every admitted runtime report mode below exact coverage":
+describe "MC/DC production report completion":
+    it "requires exact eligible coverage in on and dynamic modes":
         # @req REQ-005
-        # @capture(protocol_json): the pinned runtime gate-fail return tokens
-        step("Inspect the allocation-free runtime report return policy")
-        val source = file_read(RUNTIME)
-        val hardcodes_normal_mode_gate_bypass = source.contains(
-            "mode == SIMPLE_MCDC_REPORT_NORMAL_V1 && !report->gate_passed")
-        expect(source).to_contain("if (!report->gate_passed)")
-        expect(source).to_contain("return SIMPLE_MCDC_V1_GATE_FAILED;")
-        expect(hardcodes_normal_mode_gate_bypass).to_equal(false)
+        step("Compare complete and incomplete runtime evidence in both enabled modes")
+        val exact = driver_parse_mcdc_runtime_evidence_v1(HEADER + COVERED)
+        val incomplete = driver_parse_mcdc_runtime_evidence_v1(HEADER + COVERED + UNCOVERED)
+        expect(exact.is_some()).to_equal(true)
+        expect(incomplete.is_some()).to_equal(true)
+        for mode in ["on", "dynamic"]:
+            val admitted = test_runner_finalize_mcdc_report(mode, AssuranceStrictness.Moderate, exact)
+            val rejected = test_runner_finalize_mcdc_report(mode, AssuranceStrictness.Moderate, incomplete)
+            expect(admitted.requested).to_equal(true)
+            expect(admitted.accepted).to_equal(true)
+            expect(admitted.machine_diagnostic).to_contain("accepted=true|covered=1|required=1|excluded=0")
+            expect(rejected.requested).to_equal(true)
+            expect(rejected.accepted).to_equal(false)
+            expect(rejected.machine_diagnostic).to_contain("accepted=false|covered=1|required=2|excluded=0")
+            expect(rejected.machine_diagnostic).to_contain("MCDC-E-MISSING-PAIR|decision-a|1|")
 
-    it "does not bypass alpha or beta in CLI reporting":
-        # @req REQ-005
-        # @capture(protocol_json): the pinned CLI promotion-mode mapping tokens
-        step("Inspect the CLI promotion-mode mapping and exit contract")
-        val source = file_read(CLI)
-        val hardcodes_not_enforced_mode = source.contains("gate=NOT_ENFORCED")
-        expect(source).to_contain("McdcReportModeV1.Alpha")
-        expect(source).to_contain("McdcReportModeV1.Beta")
-        expect(source).to_contain("MC/DC gate=FAIL reason=eligible coverage is not exactly 100%")
-        expect(hardcodes_not_enforced_mode).to_equal(false)
+    it "rejects recorder loss even when every observed condition is covered":
+        # @req REQ-005 NFR-008
+        step("Complete a report whose bounded recorder saturated")
+        val evidence = driver_parse_mcdc_runtime_evidence_v1(
+            HEADER + "saturated|true\ncounters|3|1\n" + COVERED)
+        expect(evidence.is_some()).to_equal(true)
+        val rejected = test_runner_finalize_mcdc_report("dynamic", AssuranceStrictness.Moderate, evidence)
+        expect(rejected.accepted).to_equal(false)
+        expect(rejected.machine_diagnostic).to_contain("accepted=false|covered=1|required=1|excluded=0")
+        expect(rejected.machine_diagnostic).to_contain("MCDC-E-BUFFER-SATURATED|recording|-1|")
+        expect(rejected.machine_diagnostic).to_contain("dropped=3; overwritten=1")
 
-    it "exposes complete bounded V2 rows without changing the V1 default":
-        # @req REQ-005
-        # @capture(protocol_json): the pinned V2 bounded-row and cold-path tokens
-        step("Inspect V2 caller-owned storage and cold-path output bounds")
-        val cli = file_read(CLI)
-        val boundary = file_read(PURE_BOUNDARY)
-        expect(cli).to_contain("get_arg(args, \"--report-version\", \"v1\")")
-        expect(cli).to_contain("MC/DC decision index=")
-        expect(cli).to_contain("MC/DC witness index=")
-        expect(cli).to_contain("MC/DC merge_process index=")
-        expect(cli).to_contain("MC/DC merged_witness decision_id=")
-        expect(cli).to_contain("exceeds --max-output-lines")
-        expect(cli).to_contain("mcdc_runtime_merge_reports_v2")
-        expect(boundary).to_contain("Build a complete V2 report using only caller-owned fixed buffers")
-        expect(boundary).to_contain("binary_identity_sha256.len() != 64")
+    it "does not promote reports whose evidence contains oversized or malformed rows":
+        # @req REQ-005 NFR-008
+        step("Submit overlong and malformed rows after a valid covered condition")
+        val overlong = "condition|" + "x".repeat(4097) + "|source-offset-v1|1|true\n"
+        val malformed = "condition|decision-b|source-offset-v1|1|unknown\n"
+        for row in [overlong, malformed]:
+            val evidence = driver_parse_mcdc_runtime_evidence_v1(HEADER + COVERED + row)
+            expect(evidence.is_none()).to_equal(true)
+            val rejected = test_runner_finalize_mcdc_report("on", AssuranceStrictness.Moderate, evidence)
+            expect(rejected.requested).to_equal(true)
+            expect(rejected.accepted).to_equal(false)
+            expect(rejected.machine_diagnostic).to_equal("MCDC-E-EVIDENCE-MISSING|mode=on")

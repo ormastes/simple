@@ -312,6 +312,23 @@ pub(super) struct ExampleScope {
     pub(super) char_drop_base: usize,
 }
 
+/// Proof status carried across lowered `If` / `Block` / `Match` (`LetIn`)
+/// expressions for wrapped `Option<Struct>` / `Result<Struct, E>` slots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WrappedConfirmProof {
+    Concrete(TypeId),
+    PolymorphicOption(TypeId),
+    PolymorphicResult {
+        payload: TypeId,
+        requires_err_gated: bool,
+    },
+    PolymorphicResultErr {
+        scalar_err: bool,
+    },
+    PolymorphicNone,
+    PolymorphicPanic,
+}
+
 /// Lowers HIR to MIR with explicit state tracking
 pub struct MirLowerer<'a> {
     pub(super) state: LowererState,
@@ -389,8 +406,13 @@ pub struct MirLowerer<'a> {
     /// `struct_releases` for literal-bound locals in the current module: off
     /// too when the module has AOP advice (advice may wrap a lend's callee).
     pub(super) literal_releases: bool,
-    /// Fresh scalar Option locals may use the JIT runtime's enum-box cleanup.
+    /// Fresh scalar Option locals may use the hosted/JIT runtime's enum-box cleanup.
     pub(super) scalar_option_releases: bool,
+    /// True when the module defines a body for a variant-test runtime symbol.
+    pub(super) variant_tests_shadowed: bool,
+    /// True when the module defines a body for an Option/Result payload or
+    /// release runtime symbol.
+    pub(super) option_payload_helpers_shadowed: bool,
     /// Locals of the current function whose `Let` stored a fresh array buffer
     /// raw into the slot (literal or emitted `rt_array_copy`), with the slot
     /// type. A release needs this AND `array_move_sites.block_release_locals`.
@@ -506,6 +528,14 @@ pub struct MirLowerer<'a> {
     /// address -> parameter) and those whose lowering emitted the copy.
     pub(super) param_copy_binds: HashMap<usize, usize>,
     pub(super) param_copy_binds_ok: HashSet<usize>,
+    /// Parameters of the function being lowered that ALIAS the caller's
+    /// value-struct storage: a `mut` parameter or a `me` receiver of a declared
+    /// value-type struct (site J makes no entry copy for them). A whole-local
+    /// assignment `w = v` to one of them overwrites that storage in place
+    /// (`overwrite_aliased_struct_param`) instead of rebinding the slot, so the
+    /// reassignment reaches the caller like the interpreter's write-back.
+    /// Bug: doc/08_tracking/bug/free_me_receiver_reassignment_propagates_2026-12-15.md
+    pub(super) aliased_struct_params: HashSet<usize>,
     /// Site-G `Let` statements (`HirStmt` address) whose value-struct place
     /// read skips `AggregateCopy` because the binding is only read through
     /// scalar field chains, never mutated or handed out, and its source
@@ -514,6 +544,15 @@ pub struct MirLowerer<'a> {
     /// Stored array-local values (`HirExpr` address) that get a private
     /// `rt_array_copy` (`stored_array_copy.rs`).
     pub(super) stored_array_copies: HashSet<usize>,
+    /// Stored value-struct places (`HirExpr` address) whose struct copy gets
+    /// private buffers at these array-field paths (`stored_array_copy.rs`).
+    pub(super) struct_array_copies: HashMap<usize, Vec<Vec<usize>>>,
+    /// Lowered registers of those places, consumed by the `copy_if_value_type`
+    /// that copies them; the string names the place for the leftover check.
+    pub(super) pending_struct_array_copies: HashMap<VReg, (Vec<Vec<usize>>, String)>,
+    /// `stored_array_copy.rs` type-reachability memo `(ty, class) -> holds`,
+    /// valid for the current `type_registry` (cleared when it is set).
+    pub(super) stored_array_reach_memo: std::cell::RefCell<HashMap<(TypeId, TypeId), bool>>,
     /// Registers of the planned fresh call-argument temporaries
     /// (`struct_return_releases.arg_temp_sources`), by expression address;
     /// `None` once a node lowered twice or not through the plain call arm.
@@ -523,6 +562,15 @@ pub struct MirLowerer<'a> {
     /// `struct_return_releases.release_locals` whose `Let` stored the call's
     /// own result register into the slot.
     pub(super) struct_release_ready: std::collections::HashSet<usize>,
+    /// Last `If` / `Block` / `Match` (`LetIn`) expressions confirmed at lowering
+    /// time to produce only fresh wrapped values (`wrapped_locals`) or fresh
+    /// scalar `Option`s.
+    pub(super) last_fresh_wrapped_if: Option<(crate::mir::VReg, WrappedConfirmProof)>,
+    pub(super) last_fresh_wrapped_block: Option<(crate::mir::VReg, WrappedConfirmProof)>,
+    pub(super) last_fresh_wrapped_match: Option<(crate::mir::VReg, WrappedConfirmProof)>,
+    pub(super) last_fresh_scalar_option_if: Option<(crate::mir::VReg, TypeId)>,
+    pub(super) last_fresh_scalar_option_block: Option<(crate::mir::VReg, TypeId)>,
+    pub(super) last_fresh_scalar_option_match: Option<(crate::mir::VReg, TypeId)>,
     /// Addresses of each object's release-token slot. Assign real slots in
     /// end_function after lowering has discovered all lambda and block locals.
     pub(super) object_token_addresses: std::collections::BTreeMap<usize, Vec<VReg>>,
@@ -725,6 +773,8 @@ impl<'a> MirLowerer<'a> {
             struct_releases: true,
             literal_releases: false,
             scalar_option_releases: false,
+            variant_tests_shadowed: false,
+            option_payload_helpers_shadowed: false,
             block_release_ready: HashMap::new(),
             borrow_summary: Default::default(),
             last_plain_call: None,
@@ -759,10 +809,20 @@ impl<'a> MirLowerer<'a> {
             param_copy_lend_bad: HashSet::new(),
             param_copy_binds: HashMap::new(),
             param_copy_binds_ok: HashSet::new(),
+            aliased_struct_params: HashSet::new(),
             struct_copy_elided_lets: HashSet::new(),
             stored_array_copies: HashSet::new(),
+            struct_array_copies: HashMap::new(),
+            pending_struct_array_copies: HashMap::new(),
+            stored_array_reach_memo: Default::default(),
             struct_return_releases: Default::default(),
             struct_release_ready: std::collections::HashSet::new(),
+            last_fresh_wrapped_if: None,
+            last_fresh_wrapped_block: None,
+            last_fresh_wrapped_match: None,
+            last_fresh_scalar_option_if: None,
+            last_fresh_scalar_option_block: None,
+            last_fresh_scalar_option_match: None,
             object_token_addresses: Default::default(),
             closure_owned_results: HashMap::new(),
             trait_infos: None,
@@ -841,6 +901,8 @@ impl<'a> MirLowerer<'a> {
             struct_releases: true,
             literal_releases: false,
             scalar_option_releases: false,
+            variant_tests_shadowed: false,
+            option_payload_helpers_shadowed: false,
             block_release_ready: HashMap::new(),
             borrow_summary: Default::default(),
             last_plain_call: None,
@@ -875,10 +937,20 @@ impl<'a> MirLowerer<'a> {
             param_copy_lend_bad: HashSet::new(),
             param_copy_binds: HashMap::new(),
             param_copy_binds_ok: HashSet::new(),
+            aliased_struct_params: HashSet::new(),
             struct_copy_elided_lets: HashSet::new(),
             stored_array_copies: HashSet::new(),
+            struct_array_copies: HashMap::new(),
+            pending_struct_array_copies: HashMap::new(),
+            stored_array_reach_memo: Default::default(),
             struct_return_releases: Default::default(),
             struct_release_ready: std::collections::HashSet::new(),
+            last_fresh_wrapped_if: None,
+            last_fresh_wrapped_block: None,
+            last_fresh_wrapped_match: None,
+            last_fresh_scalar_option_if: None,
+            last_fresh_scalar_option_block: None,
+            last_fresh_scalar_option_match: None,
             object_token_addresses: Default::default(),
             closure_owned_results: HashMap::new(),
             trait_infos: None,
@@ -1481,7 +1553,7 @@ impl<'a> MirLowerer<'a> {
         // writes through the shared inner block (2026-08-10 bug).
         let mut path = vec![name.clone()];
         let deep_fields = Self::struct_deep_fields(registry, &self.type_value_kinds, fields, &mut path);
-        self.with_func(|func, current_block| {
+        let dest = self.with_func(|func, current_block| {
             let dest = func.new_vreg();
             let block = func.block_mut(current_block).unwrap();
             block.instructions.push(MirInst::AggregateCopy {
@@ -1495,7 +1567,12 @@ impl<'a> MirLowerer<'a> {
                 deep_fields,
             });
             dest
-        })
+        })?;
+        // A planned stored value-struct place: its array fields too.
+        if let Some((paths, _)) = self.pending_struct_array_copies.remove(&src) {
+            self.copy_struct_array_fields(dest, ty, &paths)?;
+        }
+        Ok(dest)
     }
 
     /// Field slots of struct `ty` that `copy_if_value_type` deep-copies into
@@ -1599,7 +1676,230 @@ impl<'a> MirLowerer<'a> {
     /// `ty` is the builtin `Result<S, E>` / `Option<S>` (by name, with its
     /// variants materialized) whose `Ok` / `Some` payload `S` is a value
     /// struct ([`Self::copies_as_value_struct`]).
+    pub(super) fn same_wrapped_type(&self, a: TypeId, b: TypeId) -> bool {
+        if a == b {
+            return true;
+        }
+        let Some(registry) = self.type_registry else {
+            return false;
+        };
+        match (registry.get(a), registry.get(b)) {
+            (
+                Some(crate::hir::HirType::Enum {
+                    name: na,
+                    variants: va,
+                    ..
+                }),
+                Some(crate::hir::HirType::Enum {
+                    name: nb,
+                    variants: vb,
+                    ..
+                }),
+            ) => na == nb && (na == "Option" || na == "Result") && va == vb,
+            _ => false,
+        }
+    }
+
+    pub(super) fn is_unparameterized_builtin_wrapper(&self, ty: TypeId, expected_name: &str) -> bool {
+        let Some(registry) = self.type_registry else {
+            return false;
+        };
+        let Some(crate::hir::HirType::Enum {
+            name,
+            variants,
+            generic_params,
+            is_generic_template,
+            type_bindings,
+        }) = registry.get(ty)
+        else {
+            return false;
+        };
+        if name != expected_name || self.wrapped_value_struct(ty).is_some() {
+            return false;
+        }
+        if *is_generic_template || (!generic_params.is_empty() && type_bindings.is_empty()) {
+            return true;
+        }
+        let has_any_payload = |variant_name: &str| {
+            variants
+                .iter()
+                .find(|(v, _)| v == variant_name)
+                .and_then(|(_, payload)| payload.as_ref())
+                .is_some_and(|fields| fields.len() == 1 && fields[0] == TypeId::ANY)
+        };
+        match expected_name {
+            "Option" => has_any_payload("Some") || type_bindings.get("T") == Some(&TypeId::ANY),
+            "Result" => {
+                (has_any_payload("Ok") && has_any_payload("Err"))
+                    || (type_bindings.get("T") == Some(&TypeId::ANY)
+                        && type_bindings.get("E") == Some(&TypeId::ANY))
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn wrapped_expr_type_ok(&self, slot_ty: TypeId, is_option: bool, expr_ty: TypeId) -> bool {
+        let expected_name = if is_option { "Option" } else { "Result" };
+        expr_ty == TypeId::ANY
+            || self.same_wrapped_type(slot_ty, expr_ty)
+            || self.is_unparameterized_builtin_wrapper(expr_ty, expected_name)
+    }
+
+    pub(super) fn wrapped_proof_matches_slot(
+        &self,
+        proof: WrappedConfirmProof,
+        slot_ty: TypeId,
+        allow_none: bool,
+    ) -> bool {
+        if let Some(shape) = self.wrapped_value_struct(slot_ty) {
+            return match proof {
+                WrappedConfirmProof::Concrete(t) => self.same_wrapped_type(slot_ty, t),
+                WrappedConfirmProof::PolymorphicOption(payload) => shape.is_option && shape.payload == payload,
+                WrappedConfirmProof::PolymorphicNone => shape.is_option,
+                WrappedConfirmProof::PolymorphicResult {
+                    payload,
+                    requires_err_gated,
+                } => !shape.is_option && shape.payload == payload && (!requires_err_gated || shape.err_gated),
+                WrappedConfirmProof::PolymorphicResultErr { scalar_err } => {
+                    !shape.is_option && (shape.err_gated || scalar_err)
+                }
+                WrappedConfirmProof::PolymorphicPanic => true,
+            };
+        }
+        if !allow_none {
+            return false;
+        }
+        if slot_ty == TypeId::ANY {
+            return true;
+        }
+        if slot_ty == TypeId::NIL {
+            return matches!(
+                proof,
+                WrappedConfirmProof::PolymorphicNone | WrappedConfirmProof::PolymorphicPanic
+            );
+        }
+        if self.is_unparameterized_builtin_wrapper(slot_ty, "Option") {
+            return match proof {
+                WrappedConfirmProof::Concrete(t) => self.wrapped_value_struct(t).is_some_and(|s| s.is_option),
+                WrappedConfirmProof::PolymorphicOption(_)
+                | WrappedConfirmProof::PolymorphicNone
+                | WrappedConfirmProof::PolymorphicPanic => true,
+                _ => false,
+            };
+        }
+        if self.is_unparameterized_builtin_wrapper(slot_ty, "Result") {
+            return match proof {
+                WrappedConfirmProof::Concrete(t) => self.wrapped_value_struct(t).is_some_and(|s| !s.is_option),
+                WrappedConfirmProof::PolymorphicResult { .. }
+                | WrappedConfirmProof::PolymorphicResultErr { .. }
+                | WrappedConfirmProof::PolymorphicPanic => true,
+                _ => false,
+            };
+        }
+        false
+    }
+
+    pub(super) fn merge_wrapped_confirm_proof(
+        &self,
+        a: WrappedConfirmProof,
+        b: WrappedConfirmProof,
+    ) -> Option<WrappedConfirmProof> {
+        match (a, b) {
+            (p, WrappedConfirmProof::PolymorphicPanic) | (WrappedConfirmProof::PolymorphicPanic, p) => Some(p),
+            (WrappedConfirmProof::Concrete(t1), WrappedConfirmProof::Concrete(t2)) => {
+                self.same_wrapped_type(t1, t2).then_some(WrappedConfirmProof::Concrete(t1))
+            }
+            (WrappedConfirmProof::Concrete(t), other) | (other, WrappedConfirmProof::Concrete(t)) => self
+                .wrapped_proof_matches_slot(other, t, true)
+                .then_some(WrappedConfirmProof::Concrete(t)),
+            (WrappedConfirmProof::PolymorphicOption(p1), WrappedConfirmProof::PolymorphicOption(p2)) => {
+                (p1 == p2).then_some(WrappedConfirmProof::PolymorphicOption(p1))
+            }
+            (WrappedConfirmProof::PolymorphicOption(p), WrappedConfirmProof::PolymorphicNone)
+            | (WrappedConfirmProof::PolymorphicNone, WrappedConfirmProof::PolymorphicOption(p)) => {
+                Some(WrappedConfirmProof::PolymorphicOption(p))
+            }
+            (WrappedConfirmProof::PolymorphicNone, WrappedConfirmProof::PolymorphicNone) => {
+                Some(WrappedConfirmProof::PolymorphicNone)
+            }
+            (
+                WrappedConfirmProof::PolymorphicResult {
+                    payload: p1,
+                    requires_err_gated: r1,
+                },
+                WrappedConfirmProof::PolymorphicResult {
+                    payload: p2,
+                    requires_err_gated: r2,
+                },
+            ) => (p1 == p2).then_some(WrappedConfirmProof::PolymorphicResult {
+                payload: p1,
+                requires_err_gated: r1 || r2,
+            }),
+            (
+                WrappedConfirmProof::PolymorphicResult {
+                    payload,
+                    requires_err_gated,
+                },
+                WrappedConfirmProof::PolymorphicResultErr { scalar_err },
+            )
+            | (
+                WrappedConfirmProof::PolymorphicResultErr { scalar_err },
+                WrappedConfirmProof::PolymorphicResult {
+                    payload,
+                    requires_err_gated,
+                },
+            ) => Some(WrappedConfirmProof::PolymorphicResult {
+                payload,
+                requires_err_gated: requires_err_gated || !scalar_err,
+            }),
+            (
+                WrappedConfirmProof::PolymorphicResultErr { scalar_err: s1 },
+                WrappedConfirmProof::PolymorphicResultErr { scalar_err: s2 },
+            ) => Some(WrappedConfirmProof::PolymorphicResultErr { scalar_err: s1 && s2 }),
+            _ => None,
+        }
+    }
+
+    pub(super) fn scalar_option_payload(&self, ty: TypeId) -> Option<TypeId> {
+        let registry = self.type_registry?;
+        if let Some(inner) = registry.optional_inner(ty) {
+            return super::returned_struct_free::is_direct_scalar_option_payload(inner).then_some(inner);
+        }
+        if registry.get_type_name(ty)? != "Option" {
+            return None;
+        }
+        let Some(crate::hir::HirType::Enum { variants, .. }) = registry.get(ty) else {
+            return None;
+        };
+        variants
+            .iter()
+            .find(|(name, _)| name == "Some")
+            .and_then(|(_, payload)| payload.as_ref())
+            .filter(|fields| fields.len() == 1)
+            .map(|fields| fields[0])
+            .filter(|&p| super::returned_struct_free::is_direct_scalar_option_payload(p))
+    }
+
+    pub(super) fn same_scalar_option_slot_type(&self, slot_ty: TypeId, expr_ty: TypeId) -> bool {
+        if slot_ty == TypeId::ANY {
+            return expr_ty == TypeId::ANY
+                || expr_ty == TypeId::NIL
+                || self.scalar_option_payload(expr_ty).is_some();
+        }
+        let Some(slot_payload) = self.scalar_option_payload(slot_ty) else {
+            return false;
+        };
+        if expr_ty == TypeId::ANY || expr_ty == TypeId::NIL {
+            return true;
+        }
+        self.same_wrapped_type(slot_ty, expr_ty)
+            || self.scalar_option_payload(expr_ty) == Some(slot_payload)
+    }
+
     pub(super) fn wrapped_value_struct(&self, ty: TypeId) -> Option<super::returned_struct_free::WrappedStruct> {
+        if self.variant_tests_shadowed || self.option_payload_helpers_shadowed {
+            return None;
+        }
         let registry = self.type_registry?;
         let is_option = match registry.get_type_name(ty)? {
             "Result" => false,
@@ -1769,6 +2069,58 @@ impl<'a> MirLowerer<'a> {
             });
         })?;
         Ok(Some((vreg, copied)))
+    }
+
+    /// `w = v` where `w` is an aliased value-struct parameter
+    /// (`aliased_struct_params`): copy every field of `value` into the
+    /// caller's storage `w` points at, leaving the slot bound to it. `value`
+    /// is fully evaluated (and, for a place, already snapshotted by
+    /// `copy_if_value_type`), so `w = T(n: w.n + 1, ..)` and `w = other` read
+    /// before anything is written and never alias `other`.
+    pub(super) fn overwrite_aliased_struct_param(
+        &mut self,
+        local_idx: usize,
+        ty: TypeId,
+        value: VReg,
+    ) -> MirLowerResult<bool> {
+        let Some(registry) = self.type_registry else {
+            return Ok(false);
+        };
+        let Some(name) = registry.get_type_name(ty).map(str::to_owned) else {
+            return Ok(false);
+        };
+        let Some(crate::hir::HirType::Struct { fields, .. }) = registry.get(ty) else {
+            return Ok(false);
+        };
+        let field_types: Vec<TypeId> = fields.iter().map(|(_, fty)| *fty).collect();
+        if field_types.is_empty() {
+            return Ok(false);
+        }
+        let storage = self.lower_local_expr(local_idx, ty)?;
+        self.with_func(|func, current_block| {
+            for (i, field_type) in field_types.iter().enumerate() {
+                let byte_offset = (i as u32) * 8;
+                let field = func.new_vreg();
+                let block = func.block_mut(current_block).unwrap();
+                block.instructions.push(MirInst::FieldGet {
+                    dest: field,
+                    object: value,
+                    owner_name: Some(name.clone()),
+                    owner_has_vtable: None,
+                    byte_offset,
+                    field_type: *field_type,
+                });
+                block.instructions.push(MirInst::FieldSet {
+                    object: storage,
+                    owner_name: Some(name.clone()),
+                    owner_has_vtable: None,
+                    byte_offset,
+                    field_type: *field_type,
+                    value: field,
+                });
+            }
+        })?;
+        Ok(true)
     }
 
     /// Site J at the CALL site, for a generic parameter.
@@ -2068,6 +2420,9 @@ impl<'a> MirLowerer<'a> {
     /// * the body runs no user code (no call, closure, user method, generator
     ///   or actor form), so the caller's original cannot be written while the
     ///   callee still reads it.
+    /// * enum-box reads (`match` tests and payload bindings) only go through
+    ///   words the copy shares with the caller's block, so they see the same
+    ///   values either way.
     ///
     /// The walk is a whitelist: any statement or expression form not listed
     /// returns `false` and the copy is kept.
@@ -2346,10 +2701,27 @@ impl<'a> MirLowerer<'a> {
                     && self.leaf_expr_ok(body, param, call_tree)
             }
             HirExprKind::Block(stmts) => stmts.iter().all(|s| self.leaf_stmt_ok(s, param, call_tree)),
+            // Pure runtime reads of an enum box (no user code, no store).
+            // `rt_enum_payload` admits `match p.kind: case V(x): ..` payload
+            // bindings (todo 1468). It is exact without the copy because
+            // `AggregateCopy` deep-copies only declared value-struct fields
+            // (`struct_deep_fields`): an enum word is the SAME shared pointer
+            // in the caller's block and in the copy, so every payload read
+            // through it is identical either way. (`rt_unwrap_or_self` is NOT
+            // admitted: it returns a non-enum argument unchanged.) The argument itself
+            // must still pass this gate, so a param-rooted chain ending in a
+            // deep-copied value struct is still rejected.
             HirExprKind::BuiltinCall { name, args } => {
                 matches!(
                     name.as_str(),
-                    "rt_enum_check_variant" | "rt_enum_discriminant" | "rt_is_some" | "rt_is_none" | "rt_panic"
+                    "rt_enum_check_variant"
+                        | "rt_enum_discriminant"
+                        | "rt_enum_id"
+                        | "rt_enum_payload"
+                        | "rt_is_some"
+                        | "rt_is_none"
+                        | "rt_is_none_variant"
+                        | "rt_panic"
                 ) && args.iter().all(|a| self.leaf_expr_ok(a, param, call_tree))
             }
             HirExprKind::MethodCall { receiver, method, args, .. } => {
@@ -2425,6 +2797,7 @@ impl<'a> MirLowerer<'a> {
     /// Set type registry reference for looking up unit type constraints
     pub fn with_type_registry(mut self, registry: &'a crate::hir::TypeRegistry) -> Self {
         self.type_registry = Some(registry);
+        self.stored_array_reach_memo.borrow_mut().clear();
         self
     }
 
@@ -3413,6 +3786,7 @@ impl<'a> MirLowerer<'a> {
 
         // Store reference to type registry for unit type bound checks
         self.type_registry = Some(&hir.types);
+        self.stored_array_reach_memo.borrow_mut().clear();
         // F1/S5 — the declaration kind must be available DURING function
         // lowering, not merely copied onto the finished module afterwards.
         self.type_value_kinds = hir.type_value_kinds.clone();
@@ -3825,21 +4199,31 @@ impl<'a> MirLowerer<'a> {
         // `rt_enum_check_variant` hijacks the variant tests the wrapped lanes
         // trust (todo 898 c): it frees no wrapped value.
         let variant_tests_shadowed = super::returned_struct_free::defines_variant_test_body(&hir.functions);
-        self.scalar_option_releases = self.block_array_release
+        self.variant_tests_shadowed = variant_tests_shadowed;
+        let option_payload_helpers_shadowed = hir.functions.iter().any(|f| {
+            matches!(
+                f.name.rsplit("__").next().unwrap_or(&f.name),
+                "rt_enum_new"
+                    | "rt_unwrap_or_trap"
+                    | "rt_unwrap_or_self"
+                    | "rt_enum_payload"
+                    | "rt_enum_id"
+                    | "rt_option_release_local"
+                    | "rt_enum_release_fresh"
+                    | "rt_float_option_release_word"
+                    | "rt_object_unscoped"
+                    | "rt_object_release_ok"
+                    | "rt_value_as_bool"
+                    | "rt_value_as_u64"
+                    | "rt_option_float_bits"
+            )
+        });
+        self.option_payload_helpers_shadowed = option_payload_helpers_shadowed;
+        self.scalar_option_releases = (self.block_array_release || self.snapshot_captured_arrays)
             && self.struct_releases
             && hir.aop_advices.is_empty()
             && !variant_tests_shadowed
-            && !hir.functions.iter().any(|f| {
-                matches!(
-                    f.name.rsplit("__").next().unwrap_or(&f.name),
-                    "rt_enum_new"
-                        | "rt_unwrap_or_trap"
-                        | "rt_option_release_local"
-                        | "rt_float_option_release_word"
-                        | "rt_object_unscoped"
-                        | "rt_object_release_ok"
-                )
-            });
+            && !option_payload_helpers_shadowed;
         // Same exclusions as the S2 summary, plus co-compiled same-name
         // private definitions (`$dupN` dispatch).
         let excluded = |name: &str| {
@@ -3876,7 +4260,7 @@ impl<'a> MirLowerer<'a> {
                 &|def, i| this.site_j_keeps_entry_copy(def, i),
                 !this.array_push_returns_header,
             );
-            let (fresh_wrapped, fresh_wrapped_arrays) = if variant_tests_shadowed {
+            let (fresh_wrapped, fresh_wrapped_arrays) = if variant_tests_shadowed || option_payload_helpers_shadowed {
                 (HashMap::new(), HashMap::new())
             } else {
                 (
@@ -4292,7 +4676,12 @@ impl<'a> MirLowerer<'a> {
         // loop pre-header read another function's slot.
         self.len_local_sources.clear();
         self.array_capacity_local_sources.clear();
-        self.stored_array_copies = self.plan_stored_array_copies(&func.body, func.params.len());
+        (self.stored_array_copies, self.struct_array_copies) = self.plan_stored_array_copies(
+            &func.body,
+            func.params.len(),
+            &func.locals.iter().map(|l| l.ty).collect::<Vec<_>>(),
+        );
+        self.pending_struct_array_copies.clear();
         self.array_move_sites =
             super::array_move::compute_array_move_sites(
                 func,
@@ -4304,14 +4693,15 @@ impl<'a> MirLowerer<'a> {
             );
         // Capture lifetimes are local to a closure and do not require the
         // JIT-only block release pass for ordinary parent array locals.
-        self.capture_plan = if !self.snapshot_captured_arrays || self.array_move_sites.captured_locals.is_empty() {
-            Default::default()
-        } else {
-            super::capture_copy::CapturePlan::new(func)
-        };
         self.capture_snapshot_release = !func.has_suspension
             && !super::returned_struct_free::has_transient_scope_control(&func.body)
             && !super::array_move::stmts_have_bdd_example(&func.body);
+        self.capture_plan = if !self.snapshot_captured_arrays || self.array_move_sites.captured_locals.is_empty() {
+            Default::default()
+        } else {
+            let writers = self.capture_snapshot_release.then_some(&self.borrow_summary).zip(self.type_registry);
+            super::capture_copy::CapturePlan::new(func, writers)
+        };
         self.capture_snapshot_frees.clear();
         let lambda_facts = self.block_array_release
             .then(|| super::array_move::fresh_text_lambda_locals(func, Some(&self.borrow_summary)))
@@ -4320,6 +4710,12 @@ impl<'a> MirLowerer<'a> {
         self.slice_lambda_candidates = lambda_facts.slice_candidates;
         self.fresh_text_lambda_borrowed = lambda_facts.borrowed;
         self.struct_release_ready.clear();
+        self.last_fresh_wrapped_if = None;
+        self.last_fresh_wrapped_block = None;
+        self.last_fresh_wrapped_match = None;
+        self.last_fresh_scalar_option_if = None;
+        self.last_fresh_scalar_option_block = None;
+        self.last_fresh_scalar_option_match = None;
         self.object_token_addresses.clear();
         self.closure_owned_results.clear();
         self.struct_return_releases =
@@ -4327,6 +4723,9 @@ impl<'a> MirLowerer<'a> {
                 func,
                 &self.fresh_struct_returns,
                 &self.fresh_wrapped_returns,
+                &|ty| self.wrapped_value_struct(ty),
+                &|a, b| self.same_wrapped_type(a, b),
+                &|slot_ty, is_option, expr_ty| self.wrapped_expr_type_ok(slot_ty, is_option, expr_ty),
                 &self.fresh_inner_fields,
                 &self.entry_copy_params,
                 &self.call_tree_read_only_params,
@@ -4335,6 +4734,7 @@ impl<'a> MirLowerer<'a> {
                 &self.fresh_array_returns,
                 &|ty| if self.literal_releases { self.release_array_elem(ty) } else { None },
                 &self.fresh_wrapped_array_returns,
+                &|ty| ty != TypeId::ANY && self.slot_holds_tagged_optional(ty),
                 !self.array_push_returns_header,
                 self.scalar_option_releases && !super::array_move::stmts_have_bdd_example(&func.body),
             );
@@ -4445,6 +4845,13 @@ impl<'a> MirLowerer<'a> {
         self.param_copy_lend_bad.clear();
         self.param_copy_binds.clear();
         self.param_copy_binds_ok.clear();
+        self.aliased_struct_params = func
+            .params
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.is_mutable() && self.copies_as_value_struct(p.ty))
+            .map(|(i, _)| i)
+            .collect();
         self.struct_copy_elided_lets = self.plan_struct_copy_elided_lets(&func.body);
         for (i, param) in func.params.iter().enumerate() {
             if self.site_j_keeps_entry_copy(func, i) {
@@ -4526,6 +4933,7 @@ impl<'a> MirLowerer<'a> {
         for stmt in &func.body {
             self.lower_stmt(stmt, func.contract.as_ref())?;
         }
+        self.check_struct_array_copies_consumed(&func.name)?;
 
         // Deferred calls may still read a closure snapshot.
         self.emit_deferred_blocks(func.contract.as_ref())?;

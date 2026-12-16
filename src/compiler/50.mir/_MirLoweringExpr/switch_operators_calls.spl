@@ -6337,7 +6337,15 @@ impl MirLowering:
                 b_guard.switch_to_block(guard_pass)
                 self.builder = b_guard
                 self.match_guards_lowered = self.match_guards_lowered + 1
-            val arm_result = self.lower_block_expected(body_arm.body, expected_type)
+            var narrow_arm_literal: i64? = None
+            if body_arm.body.has:
+                if val declared = mir_expected_join_type_v1(expected_type):
+                    match declared.kind:
+                        case HirTypeKind.Int(bits, _):
+                            if bits > 0 and bits < 64:
+                                narrow_arm_literal = hir_unsuffixed_int_literal_value(body_arm.body.value)
+                        case _: ()
+            val arm_result = self.lower_block_expected(body_arm.body, expected_type, narrow_arm_literal)
             var b_arm2 = self.builder
             # Guard: if the arm body already terminated (e.g. `return r`), emit
             # NOTHING more into this block. set_terminator would clobber the
@@ -6762,16 +6770,19 @@ impl MirLowering:
                 if self.runtime_elem_value_type.contains(first_arm.id):
                     self.runtime_elem_value_type[result.id] = self.runtime_elem_value_type[first_arm.id]
         var joined_result = result
+        # Enum-slot extraction idiom (HIR match_desugaring enum_payload_extract):
+        # the nil arm is unreachable, the hit arm yields the declared slot
+        # type T. Keep T and all runtime provenance (collection flags, record
+        # owners, element types) instead of joining with dummy nil or dropping
+        # provenance at the merge (bug enum_payload_type_mismatch_tuple_pattern_binders_2026-10-24).
+        if self.enum_slot_extraction_arms(source_arms) and merged_arm_locals.len() > 0:
+            val hit_arm = merged_arm_locals[0]
+            self.copy_enum_slot_extraction_provenance_v1(hit_arm, result)
+            if expected_type == None:
+                if val hit_mir_type = self.local_mir_type_of(hit_arm):
+                    self.retype_join_slot_v1(result, hit_mir_type, result_slot_unit)
+                return result
         if expected_type == None:
-            # Enum-slot extraction idiom (HIR match_desugaring enum_payload_extract):
-            # the nil arm is unreachable, the hit arm yields the declared slot
-            # type T. Keep T instead of joining to T? so a binder in a
-            # tuple-subject pattern stays typed (bug
-            # enum_payload_type_mismatch_tuple_pattern_binders_2026-10-24).
-            if self.enum_slot_extraction_arms(source_arms) and merged_arm_locals.len() > 0:
-                if val hit_type = self.find_local_hir_type(merged_arm_locals[0].id):
-                    self.remember_local_hir_type(result.id, hit_type, 0, 0)
-                    return result
             joined_result = self.join_untyped_optional_arms(result, merged_arm_locals)
         if val found_expected = expected_type:
             self.remember_local_hir_type(result.id, found_expected, 0, 0)
@@ -7515,7 +7526,11 @@ impl MirLowering:
                 if variant == "Some" and args.len() == 1:
                     # Prefer the payload's own retained type (a struct ctor
                     # `Some(S(..))`); fall back to the literal/expr witness.
-                    val witness_type = option_payload_type ?? self.some_witness_inner_hir_type(args[0].value)
+                    # Not `??`: the fallback is HirType?, and native MIR rejects an
+                    # Optional fallback for a record payload.
+                    var witness_type: HirType? = option_payload_type
+                    if witness_type.is_none():
+                        witness_type = self.some_witness_inner_hir_type(args[0].value)
                     if val inner_type = witness_type:
                         match inner_type.kind:
                             case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Str:
@@ -10632,8 +10647,9 @@ impl MirLowering:
                 lw.provider_session_names = self.provider_session_names
                 lw.provider_session_content_key = self.provider_session_content_key
                 lw.provider_session_requested_key = self.provider_session_requested_key
-                lw.provider_session_links = self.provider_session_links
                 lw.provider_session_links_ready = self.provider_session_links_ready
+                # Same module scope: reuse this module's demand-built link tables.
+                lw.provider_links_demand_cache = self.provider_links_demand_cache
                 lw.provider_method_row_keys = self.provider_method_row_keys
                 lw.provider_session_trait_ambiguous_keys = self.provider_session_trait_ambiguous_keys
                 lw.provider_method_row_provider = self.provider_method_row_provider
@@ -12455,9 +12471,10 @@ impl MirLowering:
 
     me emit_function_value_call(callee_local: LocalId, arg_operands: [MirOperand], sig: MirSignature, ret_type: MirType) -> LocalId:
         """Call a function-typed VALUE (a local holding either a raw function
-        pointer or a capturing closure handle) with already-lowered word-ABI
-        operands. Shared by indirect calls and builtin callbacks such as
-        `arr.filter(predicate)` whose predicate is a variable, not a lambda."""
+        pointer or a capturing closure handle) with already-lowered operands
+        matching the supplied signature. A lifted closure receives its
+        word-sized environment before those operands. Shared by indirect
+        calls and builtin callbacks such as `arr.filter(predicate)`."""
         # A function-typed value can be either the existing raw function
         # pointer or a capturing closure handle. Keep raw ABI compatibility,
         # but call a closure's lifted target with its environment first.
@@ -12490,7 +12507,7 @@ impl MirLowering:
         # Store per arm, one Load at the join -- the exact instruction shape
         # the alloca transform itself emits, so the backend already handles
         # it. Bug stage1_lexer_hir_fatals_eprint_and_generic_len_helper_2026-08-22.
-        val result_slot: LocalId? = if ret_type.kind != MirTypeKind.Unit: Some(b.emit_alloc(ret_type)) else: None
+        val result_slot: LocalId? = if ret_type.kind != MirTypeKind.Unit: Some(b.emit_entry_alloc(ret_type)) else: None
         b.terminate_if(mir_operand_copy(is_closure), closure_block, raw_block)
         self.builder = b
 

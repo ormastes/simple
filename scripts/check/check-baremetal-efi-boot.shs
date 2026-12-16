@@ -71,10 +71,11 @@ OPENSBI_TAG=v1.4
 OPENSBI_SHA=a2b255b88918715173942f2c5e1f97ac9e90c877  # same pin as check-simpleos-riscv64-opensbi-guest-boot.shs
 work=${BM_WORK:-$(mktemp -d "${TMPDIR:-/tmp}/bm-efi-boot.XXXXXX")}
 RT_SYMS="rt_string_new rt_string_new_literal rt_string_data rt_string_len rt_raw_i64_to_string rt_strcat_tagged rt_interp_cstr rt_println_str rt_println rt_panic"
-EXPECT="hello from Simple bare metal
+DEFAULT_EXPECT="hello from Simple bare metal
 n=42
 ints 0 -7 9223372036854775807 -9223372036854775808
 panic: boom"
+EXPECT=${BM_EXPECT:-$DEFAULT_EXPECT}
 
 # pe_patch_machine <file>: lld-link -machine:arm writes IMAGE_FILE_MACHINE_ARMNT
 # (0x01c4) but EDK2 ARM loads only IMAGE_FILE_MACHINE_ARMTHUMB_MIXED (0x01c2);
@@ -135,7 +136,10 @@ pe_selftest() {
     return 0
 }
 
-need_tools="$CLANG ld.lld lld-link llvm-objcopy llvm-nm llvm-readelf timeout"
+need_tools="$CLANG ld.lld llvm-objcopy llvm-nm llvm-readelf timeout"
+if [ "$linker" = lld ]; then
+    need_tools="$need_tools lld-link"
+fi
 for t in $need_tools; do
     if ! command -v "$t" >/dev/null 2>&1; then
         echo "ERROR -- nothing was checked (missing tool: $t)"; exit 2
@@ -149,7 +153,14 @@ firmware_for() {
     # prints "<code> <vars> <qemu>" or nothing (riscv64: "<opensbi-src> - <qemu>")
     case "$1" in
         x86_64)
-            c=${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}; v=${OVMF_VARS:-/usr/share/OVMF/OVMF_VARS_4M.fd}
+            c=${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}
+            v=${OVMF_VARS:-/usr/share/OVMF/OVMF_VARS_4M.fd}
+            if [ ! -f "$c" ] && [ -f "$HOME/.local/simpleos-tools/root/usr/share/OVMF/OVMF_CODE_4M.fd" ]; then
+                c="$HOME/.local/simpleos-tools/root/usr/share/OVMF/OVMF_CODE_4M.fd"
+            fi
+            if [ ! -f "$v" ] && [ -f "$HOME/.local/simpleos-tools/root/usr/share/OVMF/OVMF_VARS_4M.fd" ]; then
+                v="$HOME/.local/simpleos-tools/root/usr/share/OVMF/OVMF_VARS_4M.fd"
+            fi
             q=qemu-system-x86_64 ;;
         i686)
             o32=${OVMF32_DIR:-$HOME/.simple/firmware/ovmf-ia32/usr/share/OVMF}
@@ -396,6 +407,10 @@ build_opensbi() {
 }
 
 transcript_ok() {
+    if [ -n "${BM_EXPECT:-}" ]; then
+        tr -d '\r' < "$1" | grep -F -q "$BM_EXPECT"
+        return $?
+    fi
     # Exact expected lines, consecutive, starting at the first "hello from Simple".
     tr -d '\r' < "$1" | tr -c '[:print:]\n' '?' | sed -n '/hello from Simple/,$p' | head -4 > "$1.got"
     printf '%s\n' "$EXPECT" > "$1.want"

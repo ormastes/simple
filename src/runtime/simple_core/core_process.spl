@@ -49,7 +49,7 @@ extern fn rt_string_new(bytes: i64, len: i64) -> i64
 @unsafe(reason: "raw tagged-string stderr output-status ABI", capabilities: [ffi])
 extern fn rt_stderr_write(value: i64)
 @unsafe(reason: "raw libc process fork ABI", capabilities: [ffi])
-extern fn fork() -> i64
+extern fn fork() -> i32
 @unsafe(reason: "raw libc path/argv pointer exec ABI; contract: 0 means the operation failed", capabilities: [ffi, raw_ptr])
 extern fn execvp(path: i64, argv: i64) -> i64
 @unsafe(reason: "raw libc process wait and status-output pointer ABI", capabilities: [ffi, raw_ptr])
@@ -69,7 +69,7 @@ extern fn sigpending(set_ptr: i64) -> i64
 @unsafe(reason: "raw libc signal-set pointer query ABI; contract: 0 means the operation failed", capabilities: [ffi, raw_ptr])
 extern fn sigismember(set_ptr: i64, signal_num: i64) -> i64
 @unsafe(reason: "raw libc system-configuration query ABI", capabilities: [ffi])
-extern fn sysconf(name: i64) -> i64
+extern fn sysconf(name: i32) -> i64
 @unsafe(reason: "raw NUL-terminated string pointer length ABI", capabilities: [ffi, raw_ptr])
 extern fn strlen(ptr: i64) -> i64
 
@@ -156,7 +156,7 @@ fn _sffi_core_process_getpid() -> i64:
 @always_inline
 fn _sffi_core_process_fork() -> i64:
     unsafe(capabilities: [ffi]):
-        fork()
+        fork() as i64
 
 @always_inline
 fn _sffi_core_process_execvp(path: i64, argv: i64) -> i64:
@@ -259,7 +259,7 @@ fn _sffi_core_process_sigismember(set_ptr: i64, signal_num: i64) -> i64:
         sigismember(set_ptr, signal_num)
 
 @always_inline
-fn _sffi_core_process_sysconf(name: i64) -> i64:
+fn _sffi_core_process_sysconf(name: i32) -> i64:
     unsafe(capabilities: [ffi]):
         sysconf(name)
 
@@ -338,6 +338,10 @@ pub fn sys_get_args() -> i64:
 
 pub fn rt_getpid() -> i64:
     _sffi_core_process_getpid()
+
+@allow(primitive_api)  # reason: rt_* runtime ABI twin of the C rt_getppid (raw PID)
+pub fn rt_getppid() -> i64:
+    _sffi_core_process_getppid()
 
 pub fn rt_cli_arg_count() -> i64:
     return _rt_cli_argc
@@ -530,10 +534,23 @@ pub fn rt_process_run_inherit(cmd_ptr: i64, cmd_len: i64, args: i64) -> i64:
 pub fn rt_process_run_inherit_value(cmd: i64, args: i64) -> i64:
     _process_run_inherit(_sffi_core_process_rt_string_data(cmd), _sffi_core_process_rt_string_len(cmd), args)
 
-pub fn rt_process_run(cmd_ptr: i64, cmd_len: i64, args: i64) -> i64:
+fn _core_process_run_fallback(cmd_ptr: i64, cmd_len: i64, args: i64) -> i64:
     # ponytail: stdout/stderr inherit the guest console; add pipe capture when
     # task-local descriptor inheritance is proven by the live process gate.
     _process_result(_process_run_inherit(cmd_ptr, cmd_len, args))
+
+@when(os="linux"):
+@when(arch="aarch64"):
+fn _core_process_run_uses_trial_abi() -> bool:
+    true
+@else:
+pub fn rt_process_run(cmd_ptr: i64, cmd_len: i64, args: i64) -> i64:
+    _core_process_run_fallback(cmd_ptr, cmd_len, args)
+@end
+@else:
+pub fn rt_process_run(cmd_ptr: i64, cmd_len: i64, args: i64) -> i64:
+    _core_process_run_fallback(cmd_ptr, cmd_len, args)
+@end
 
 pub fn rt_sleep_ms(ms: i64):
     if ms > 0:

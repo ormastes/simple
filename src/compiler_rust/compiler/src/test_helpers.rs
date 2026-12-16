@@ -4,6 +4,30 @@ use simple_parser::Parser;
 use std::fs;
 use tempfile::TempDir;
 
+/// Run an assertion on a process-global counter without concurrent compiler
+/// tests changing that counter. The exact child test must prove it ran.
+pub(crate) fn in_isolated_test_process(module: &str, test: &str) -> bool {
+    const CHILD: &str = "SIMPLE_TEST_ISOLATED_COUNTER_CHILD";
+    let (_, module) = module.split_once("::").expect("test module has a crate prefix");
+    let name = format!("{module}::{test}");
+    let witness = format!("isolated counter test: {name}");
+    if std::env::var(CHILD).as_deref() == Ok(name.as_str()) {
+        eprintln!("{witness}");
+        return true;
+    }
+    let output = std::process::Command::new(std::env::current_exe().expect("locate test harness"))
+        .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+        .env(CHILD, &name)
+        .output()
+        .expect("run isolated counter test");
+    assert!(output.status.success(), "isolated counter child failed: {output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).lines().any(|line| line == witness),
+        "isolated counter test did not run: {output:?}"
+    );
+    false
+}
+
 /// Create a temporary test project directory with src/ subdirectory
 pub fn create_test_project() -> TempDir {
     let dir = TempDir::new().unwrap();

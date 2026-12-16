@@ -1,0 +1,61 @@
+# @req REQ-TRC-012 REQ-TRC-013
+use std.common.traceability.sspec_preparation.{TraceWorkerExitCodeV1, build_trace_sspec_preparation, encode_trace_sspec_preparation, verify_trace_sspec_preparation}
+use std.spec.{describe, it, expect}
+use app.test_runner_new.trace_worker_session.{TraceWorkerSessionIntent, plan_trace_worker_single_owner}
+use app.test_runner_new.trace_execution_config.{TraceSpecSource}
+use app.test_runner_new.trace_git_checkout.{TraceGitCheckout}
+use app.test_runner_new.trace_parent_commit.{TraceParentAdmission, accept_trace_preparation}
+use app.test_runner.nogc_sync_mut.test_db_compat.{RunnerTestDb}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.common.crypto.sha256.{sha256_u8_hex}
+
+describe "pinned trace preparation recovery":
+    it "interrupts only the assigned run when the helper saves but loses its acknowledgment":
+        val root = secure_temp_dir(".", "recovery-history").unwrap()
+        val base = root + "/test_db"
+        val content = "use std.spec.*\ndescribe \"math\":\n    it \"adds\":\n        expect(2 + 2).to_equal(5)\n"
+        val digest = sha256_u8_hex(content.to_bytes())
+        val path = "test/example_spec.spl"
+        val source = TraceSpecSource(path: path, content: content, source_sha256: "sha256:" + digest)
+        val head = "a".repeat(40)
+        val tree = "b".repeat(40)
+        val intent = TraceWorkerSessionIntent(subject_id: "subject", expectation_id: "expected",
+            lane_id: "lane", shard_id: "one", source: source, executable: "/bin/simple",
+            args: ["--mode=interpreter", "--timeout=90", "--no-cache", "--sequential", "--no-session-daemon",
+                "--no-session-share", "--no-limits", path], directory: "/work",
+            environment: [("SIMPLE_TRACE_GIT_HEAD", head), ("SIMPLE_TRACE_GIT_TREE", tree), ("SIMPLE_TRACE_CASE_EVENTS", "1")])
+        val planned = plan_trace_worker_single_owner(intent, "0123456789abcdef0123456789abcdef".to_bytes()).unwrap()
+        var owner = RunnerTestDb.load_at(base).unwrap()
+        val checkout = TraceGitCheckout(root: "/work", commit_id: head, tree_id: tree)
+        val launch = planned.inputs.launch.unwrap()
+        val admission = TraceParentAdmission(checkout: checkout, launch: launch, source: source)
+        val a = root + "/prepare-a.sdn"
+        val b = root + "/prepare-b.sdn"
+        val first = owner.prepare_trace_sspec_request(planned.metadata, a).unwrap()
+        var other = RunnerTestDb.load_at(base).unwrap()
+        val second = other.prepare_trace_sspec_request(planned.metadata, b).unwrap()
+        var duplicate = RunnerTestDb.load_at(base).unwrap()
+        expect(duplicate.prepare_trace_sspec_request(planned.metadata, a).is_err()).to_equal(true)
+        val receipt = build_trace_sspec_preparation(planned.metadata, second).unwrap()
+        val response = encode_trace_sspec_preparation(receipt).unwrap()
+        val verified = verify_trace_sspec_preparation(planned.metadata, response, TraceWorkerExitCodeV1(value: 0))
+        expect(accept_trace_preparation(admission, planned, b, verified, base).is_ok()).to_equal(true)
+        expect(accept_trace_preparation(admission, planned, root + "/missing", verified, base).is_err()).to_equal(true)
+        val changed = TraceSpecSource(path: path, content: content + "# changed", source_sha256: source.source_sha256)
+        val mismatch = TraceParentAdmission(checkout: checkout, launch: launch, source: changed)
+        val refused = accept_trace_preparation(mismatch, planned, a, Err("lost"), base)
+        expect(refused.unwrap_err()).to_contain("prepared source differs")
+        val lost = accept_trace_preparation(admission, planned, a, Err("lost acknowledgment"), base)
+        expect(lost.unwrap_err()).to_contain("marked crashed")
+        val replay = accept_trace_preparation(admission, planned, a, verified, base)
+        expect(replay.unwrap_err()).to_contain("interruption not saved")
+        val saved = RunnerTestDb.load_at(base).unwrap()
+        val rows = saved.db.db.get_table("test_runs").unwrap()
+        expect(rows.rows.len()).to_equal(2)
+        val interrupted = rows.get_row(first.run_id).unwrap()
+        expect(interrupted.get("status")).to_equal(Some("crashed"))
+        expect(interrupted.get("source_head")).to_equal(Some(""))
+        expect(interrupted.get("test_count")).to_equal(Some("0"))
+        expect(rows.get_row(second.run_id).unwrap().get("status")).to_equal(Some("running"))
+        dir_remove_all(root)

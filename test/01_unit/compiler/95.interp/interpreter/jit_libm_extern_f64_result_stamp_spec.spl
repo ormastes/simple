@@ -19,7 +19,7 @@
 # of truth), covering sin/cos/tan/exp/log/... and future libm additions.
 #
 # In-process pins run in the spec-runner interpreter; the differential
-# examples spawn the same binary under SIMPLE_EXECUTION_MODE=interpreter and
+# examples spawn the same binary with explicit interpreter and
 # =jit and require byte-identical, CORRECT output.
 #
 # Patch-only seed fix (src/compiler_rust): codegen/instr/body.rs
@@ -31,24 +31,22 @@
 #   SIMPLE_BINARY=<repo>/build/p3cache/jitstore/cargo-target/release/simple.exe \
 #     bin/simple test test/01_unit/compiler/95.interp/interpreter/jit_libm_extern_f64_result_stamp_spec.spl --mode=interpreter
 use std.spec.{describe, it, expect}
-use std.io_runtime.{write_file, file_exists, env_get, env_set_process}
+use std.io_runtime.{file_exists, file_remove, env_get, getpid}
 use std.nogc_sync_mut.env.platform.{get_temp_dir}
 use std.common.engine.math3d.{Mat4}
 use std.common.engine.units.{Angle}
-use app.io.process_ops.{process_run_timeout}
+use test.helpers.backend_mode_probe.{run_bounded_backend_probe}
 
 fn binary() -> text:
     val env_bin = env_get("SIMPLE_BINARY") ?? ""
     if env_bin != "": return env_bin
     if file_exists("bin/simple.exe"): "bin/simple.exe" else: "bin/simple"
 
-fn run_src(tag: text, src: text, mode: text) -> (text, i64):
-    val file = get_temp_dir().replace("\\", "/") + "/libm_f64_" + tag + ".spl"
-    val _w = write_file(file, src)
-    val _e = env_set_process("SIMPLE_EXECUTION_MODE", mode)
-    val (out, err, rc) = process_run_timeout(binary(), [file], 300000)
-    val _r = env_set_process("SIMPLE_EXECUTION_MODE", "")
-    (out + err, rc)
+fn run_src(tag: text, src: text, mode: text) -> text:
+    val path = get_temp_dir().replace("\\", "/") + "/jit_libm_extern_f64_result_stamp_{getpid()}_{tag}_{mode}.spl"
+    val output = run_bounded_backend_probe(binary(), path, src, mode)
+    file_remove(path)
+    output
 
 # Minimal shape: two f64-returning runtime externs combined in ONE expression.
 # The unstamped rt_math_cos result was int-reinterpreted, so the ratio came
@@ -59,8 +57,7 @@ val PROBE_LIBM = "use std.common.engine.math3d.{{Mat4}}\n" +
     "    val c = Mat4.perspective(Angle(radians: 1.0), 1.0, 0.1, 100.0)\n" +
     "    print(c.get(0, 0))\n" +
     "    print(c.get(1, 1))\n" +
-    "    print(c.get(2, 2))\n" +
-    "main()\n"
+    "    print(c.get(2, 2))\n"
 
 # Acceptance shape from the bug doc: store.set_position then read
 # store.nodes[i].position back, rendered through ForwardRenderer3D — the
@@ -103,8 +100,7 @@ val PROBE_STORE = "use std.common.engine.math3d.{{Vec3}}\n" +
     "        if pixels_a[i] != pixels_b[i]:\n" +
     "            differ = true\n" +
     "        i = i + 1\n" +
-    "    print(differ)\n" +
-    "main()\n"
+    "    print(differ)\n"
 
 describe "JIT stamps f64 runtime extern results from RUNTIME_FUNCS":
     it "projection_matrix x/y focal terms are finite and correct in-process":
@@ -118,19 +114,15 @@ describe "JIT stamps f64 runtime extern results from RUNTIME_FUNCS":
 
 describe "interpreter and JIT agree on libm-derived projection terms":
     it "prints identical focal terms under both execution modes":
-        val (oi, rci) = run_src("libm", PROBE_LIBM, "interpreter")
-        val (oj, rcj) = run_src("libm", PROBE_LIBM, "jit")
-        expect(rci).to_equal(0)
-        expect(rcj).to_equal(0)
+        val oi = run_src("libm", PROBE_LIBM, "interpreter")
+        val oj = run_src("libm", PROBE_LIBM, "jit")
         expect(oi).to_equal(oj)
         expect(oi.contains("1.830487721712452")).to_equal(true)
 
 describe "interpreter and JIT agree on positioned-node renders":
     it "store.set_position then read sees the new position on both lanes":
-        val (oi, rci) = run_src("store", PROBE_STORE, "interpreter")
-        val (oj, rcj) = run_src("store", PROBE_STORE, "jit")
-        expect(rci).to_equal(0)
-        expect(rcj).to_equal(0)
+        val oi = run_src("store", PROBE_STORE, "interpreter")
+        val oj = run_src("store", PROBE_STORE, "jit")
         expect(oi).to_equal(oj)
         # both draws happened and the second render saw the moved position
         expect(oi.contains("1\n1\ntrue")).to_equal(true)

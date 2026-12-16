@@ -313,7 +313,28 @@ fn _llvm_resolve_object_tools_v1() -> (text, text, text):
             return ("", "", llvm_combine_tool_probe_diagnostics_v1(effective_llc_diag, clang_probe_diag))
     val llc = find_llc()
     val llc_probe_diag = if llc == "": last_tool_probe_diagnostic() else: ""
+    if llc == "":
+        # No admitted llc (Windows llvm-mingw UCRT ships none): fall back to a
+        # clang that passes the same GNU-driver check, never clang-cl.
+        val strict_clang = llvm_object_tool_choice_v1(true, "", find_clang())
+        if strict_clang != "":
+            return ("", strict_clang, "")
     (llc, "", llc_probe_diag)
+
+# reason: tool paths/argv0 are plain text like the sibling llvm_object_* resolvers
+@allow(primitive_api)
+pub fn llvm_object_tool_choice_v1(strict: bool, llc: text, clang: text) -> text:
+    """The object tool for one (llc, clang) probe answer: llc first, else clang.
+
+    Under strict native tool admission clang is accepted only when it passes
+    _llvm_is_gnu_clang_driver_v1 (clang-cl is refused). Shared by the serial
+    lane and the codegen pool so both admit the identical tool.
+    """
+    if llc != "":
+        return llc
+    if not strict or _llvm_is_gnu_clang_driver_v1(clang):
+        return clang
+    ""
 
 pub fn llvm_object_llc_v1() -> text:
     """llc for IR -> object, or "" when clang is the tool (the default)."""
@@ -328,7 +349,12 @@ fn _llvm_preferred_object_tools_v1() -> (text, text):
         val clang = find_clang()
         if clang != "" and (not native_tool_strict_requested_v1() or _llvm_is_gnu_clang_driver_v1(clang)):
             return ("", clang)
-    (find_llc(), "")
+    val llc = find_llc()
+    if llc == "" and native_tool_strict_requested_v1():
+        val strict_clang = llvm_object_tool_choice_v1(true, "", find_clang())
+        if strict_clang != "":
+            return ("", strict_clang)
+    (llc, "")
 
 pub fn llvm_object_tool_for_v1(llc: text) -> text:
     """The tool for one llvm_object_llc_v1() answer: that llc, else clang.
@@ -338,7 +364,19 @@ pub fn llvm_object_tool_for_v1(llc: text) -> text:
     probe miss is not cached, so re-resolving per job could pair llc with
     clang argv.
     """
-    if llc != "": llc else: find_clang()
+    if llc != "":
+        return llc
+    llvm_object_tool_choice_v1(native_tool_strict_requested_v1(), "", find_clang())
+
+pub fn llvm_object_tool_pick_v1() -> (text, text):
+    """(llc, tool) resolved ONCE; a miss ("" tool) is part of the answer.
+
+    Callers that admit work and later run it (the codegen pool) keep this pair
+    and reuse it for both steps. Re-resolving does not cache a transient probe
+    miss, so admission and the run could otherwise pick different tools.
+    """
+    val llc = llvm_object_llc_v1()
+    (llc, llvm_object_tool_for_v1(llc))
 
 pub fn llvm_object_tool_v1() -> text:
     """The IR -> object tool: clang, else llc, else ""."""

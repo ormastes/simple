@@ -143,6 +143,12 @@ fn scope_read_dispatch_refuses_stale_invalid_and_nonint_values() {
 
 #[test]
 fn scope_read_dispatch_rich_dicts_refuse_without_heap_materialization_and_arity_errors() {
+    if !crate::test_helpers::in_isolated_test_process(
+        module_path!(),
+        "scope_read_dispatch_rich_dicts_refuse_without_heap_materialization_and_arity_errors",
+    ) {
+        return;
+    }
     let fuel = scalar(BOUND, &[]); // Initialize actual registered dispatch before measuring.
     let map = Arc::new(crate::value::DictMap::from([("binding".to_string(), Value::Int(42))]));
     for rich in [Value::Dict(map.clone()), Value::FrozenDict(map.clone())] {

@@ -1,0 +1,76 @@
+# A zeroed, eight-byte-aligned table supplied by the map owner. Callers hold
+# the map write lock for mutations and a read or write lock for borrows.
+# Each record contains generation, occupied, base and size, in that order.
+
+@unsafe(reason: "read aligned words in the locked map table", capabilities: [ffi, raw_ptr])
+extern fn spl_load_i64(address: i64, offset: i64) -> i64
+@unsafe(reason: "write aligned words in the locked map table", capabilities: [ffi, raw_ptr])
+extern fn spl_store_i64(address: i64, offset: i64, value: i64)
+
+val FILE_VIEW_MAP_SLOTS = 1024
+val FILE_VIEW_MAP_SLOT_BYTES = 32
+val FILE_VIEW_MAP_HANDLE_BASE = 0x464D000000000000
+val FILE_VIEW_MAP_PAYLOAD_SIZE = 4398046511104
+val FILE_VIEW_MAP_MAX_GENERATION = 4294967295
+
+val FILE_VIEW_MAP_MAX_BYTES = 268435456
+
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_file_view_map_registry_bytes_v1() -> i64:
+    FILE_VIEW_MAP_SLOTS * FILE_VIEW_MAP_SLOT_BYTES
+
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_file_view_map_max_bytes_v1() -> i64:
+    FILE_VIEW_MAP_MAX_BYTES
+
+@unsafe(reason: "publish one owner-supplied mapping into the locked registry", capabilities: [ffi, raw_ptr])
+pub fn core_file_view_map_register_locked_v1(registry: i64, base: i64, size: i64) -> i64:
+    if registry == 0 or size < 0 or size > FILE_VIEW_MAP_MAX_BYTES:
+        return -1
+    if (size == 0 and base != 0) or (size > 0 and (base <= 0 or base > 9223372036854775807 - size)):
+        return -1
+    unsafe(capabilities: [ffi, raw_ptr]):
+        var slot = 0
+        while slot < FILE_VIEW_MAP_SLOTS:
+            val record = slot * FILE_VIEW_MAP_SLOT_BYTES
+            if spl_load_i64(registry, record + 8) == 0:
+                val previous = spl_load_i64(registry, record)
+                val generation = if previous == FILE_VIEW_MAP_MAX_GENERATION: 1 else: previous + 1
+                spl_store_i64(registry, record, generation)
+                spl_store_i64(registry, record + 16, base)
+                spl_store_i64(registry, record + 24, size)
+                spl_store_i64(registry, record + 8, 1)
+                return FILE_VIEW_MAP_HANDLE_BASE + generation * FILE_VIEW_MAP_SLOTS + slot
+            slot = slot + 1
+    return -1
+
+@unsafe(reason: "check the generation and occupancy before accessing locked map metadata", capabilities: [ffi, raw_ptr])
+pub fn core_file_view_map_record_locked_v1(registry: i64, handle: i64) -> i64:
+    if registry == 0 or handle < FILE_VIEW_MAP_HANDLE_BASE or handle >= FILE_VIEW_MAP_HANDLE_BASE + FILE_VIEW_MAP_PAYLOAD_SIZE:
+        return -1
+    val payload = handle - FILE_VIEW_MAP_HANDLE_BASE
+    val generation = payload / FILE_VIEW_MAP_SLOTS
+    if generation == 0: return -1
+    val record = (payload % FILE_VIEW_MAP_SLOTS) * FILE_VIEW_MAP_SLOT_BYTES
+    unsafe(capabilities: [ffi, raw_ptr]):
+        if spl_load_i64(registry, record + 8) == 0 or spl_load_i64(registry, record) != generation:
+            return -1
+    record
+
+# Accessors accept a record offset returned by lookup under the same lock.
+@unsafe(reason: "borrow the base of a mapping through the caller's map lock", capabilities: [ffi, raw_ptr])
+pub fn core_file_view_map_base_locked_v1(registry: i64, record: i64) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]): spl_load_i64(registry, record + 16)
+
+@unsafe(reason: "read the size of a live record under the map lock", capabilities: [ffi, raw_ptr])
+pub fn core_file_view_map_extent_locked_v1(registry: i64, record: i64) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]): spl_load_i64(registry, record + 24)
+
+@unsafe(reason: "retire a verified slot while the caller holds the map write lock", capabilities: [ffi, raw_ptr])
+pub fn core_file_view_map_retire_locked_v1(registry: i64, record: i64):
+    unsafe(capabilities: [ffi, raw_ptr]):
+        spl_store_i64(registry, record + 8, 0)
+        spl_store_i64(registry, record + 16, 0)
+        spl_store_i64(registry, record + 24, 0)

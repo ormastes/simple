@@ -284,3 +284,84 @@ Still a characterization record, not a point code defect; remedy (rewriting
 illusory specs, deduplicating test/unit vs test/01_unit) is a scoped
 follow-up project out of a shard triage pass. No change made. Leaving OPEN.
 
+
+## Update 2026-12-15 — re-measured on release/1.0.0; ws_e2e_spec now real loopback e2e
+
+Re-measured at `origin/release/1.0.0` (`bin/simple` -> `bin/local/simple`):
+
+- **Defect 3 (tree duplication): gone.** `test/unit/` and `test/integration/`
+  no longer exist (`4f51a7ee31f` consolidated them).
+- **`async_tcp_spec.spl`: real now** — binds/echoes on loopback, no `0` bodies.
+- **Defect 2:** `src/lib/nogc_async_mut/net/sffi.spl` now declares 1 extern and
+  0 `UNBACKED` markers; nothing left of the dead TCP family.
+- **Defect 1 (`ws_e2e_spec.spl`):** still 47 source-grep examples, 147
+  `rt_file_read_text`/`to_contain`, 1 socket mention; `41 passed, 6 failed`,
+  all 6 pure string drift.
+
+**Done:** `test/02_integration/app/ui.web/ws_e2e_spec.spl` rewritten (47 -> 14
+examples). The server half is the production `handle_ws_upgrade` /
+`send_ws_text` / `send_ws_close` writing through `ConnStream.from_tcp` on a
+real `127.0.0.1:0` socket; the client judges every byte that crossed the
+kernel against absolute oracles (RFC 6455 4.2.2 accept, exact 101/403 lines,
+exact frame bytes) and the independent std frame parser. GREEN
+`14 total, 14 passed`. Sabotage (one mutation per run, restored after):
+
+| mutation | result |
+|---|---|
+| ConnStream fix reverted (see below) | 7 failed (every upgrade case) |
+| `send_ws_text` 0x81 -> 0x82 | 2 failed, `expected [130, 5, ...] to equal [129, 5, ...]` |
+| `send_ws_close` code byte order swapped | 1 failed, `expected 59651 to equal 1001` |
+| origin `Err` falls through | 2 failed (no-origin, disallowed-origin) |
+| `compute_ws_accept(key + "x")` | 1 failed (101 case) |
+| `ws_is_control_opcode` returns false | 1 failed |
+| `WS_CLOSE_NORMAL` 1000 -> 1003 in `nogc_async_mut/http/ws/ws_frame.spl` | 1 failed, `expected 1003 to equal 1000` |
+| `WS_OPCODE_TEXT` 0x1 -> 0x3 and `WS_FIN_BIT` 0x80 -> 0x81 (async copy) | 2 failed, `expected 3 to equal 1`, `expected 129 to equal 128` |
+
+The ConnStream-reverted row fails as a runtime `semantic:` error, not an
+assertion; every other row fails on a real `expect`. Binary:
+`bin/local/simple` (interpreter lane).
+
+Removed as duplicates of behavioural unit specs (each re-run alone 2026-12-15, all green: round_trip 18/18, negative_offset 2/2, opcode_dispatch 14/14, writer_opcode_emission 7/7): frame
+types / writer / parser / round-trip sections (25 examples) ->
+`test/01_unit/lib/http/ws/{ws_frame_round_trip,ws_opcode_dispatch,ws_writer_opcode_emission,ws_negative_offset_guard}_spec.spl`;
+handshake helpers / bearer extraction -> `test/01_unit/app/ui/ws_handler_spec.spl`
+(RFC accept, upgrade detection, key, bearer, query-token policy); token
+expiry/forgery -> `test/01_unit/app/ui/web_auth_hardening_spec.spl`. The
+RFC constant values (incl. close codes 1001/1002/1007/1011, which no unit spec
+pinned by value) and opcode classification were ported as value assertions.
+Dropped without replacement (no behaviour to assert): "handler imports
+OriginGuard / session_token", "does not duplicate the SHA-1 foreign boundary",
+"declares class X / enum Y" shape greps.
+
+**Real defects the old spec hid:**
+1. `ConnStream.write_all(text)` on the plain-TCP lane passed `text` to
+   `TcpStream.write_all([u8])` -> `semantic: byte array element must be
+   integer, got str`, and both tcp write branches returned `IoError` where
+   `text` was declared. Observed on the interpreter lane: a 101/403 written
+   through `ConnStream.from_tcp` (as `server.spl` / `async_server.spl` do on
+   plain TCP) raised instead of reaching the socket. The read side
+   (`read_exact`, `read_line_bounded`, `read_bytes` tcp branches) still
+   returns `IoError` / `[u8]` where `text` is declared; not fixed here. Fixed (write_text + `e.message`);
+   filed `ui_web_connstream_tcp_write_all_text_type_2026-12-15`.
+2. In the rewritten spec, `use std.nogc_sync_mut.http.ws.ws_frame.{WS_CLOSE_*}`
+   binds the module-level `val`s of the **nogc_async_mut** tier copy (mutating
+   the sync copy's constants is invisible; mutating the async copy fails),
+   while functions from the same import bind the sync copy. Filed
+   `imported_module_val_binds_other_tier_copy_2026-12-15`; the constant
+   assertions are RFC values both copies must satisfy, so they stay.
+
+**Remaining (status stays open):**
+- coverage the old greps only pretended to have and nothing now exercises:
+  the 64-bit length branch of `send_ws_text`, the 126+ length branch of
+  `send_ws_close`, and the subprotocol-bearer 101 path
+  (`Sec-WebSocket-Protocol` echo);
+- ConnStream tcp read-side type mismatches (above);
+- source-text specs found by sweeping `test/01_unit/lib/{http,nogc_sync_mut/http,nogc_async_mut/net}`
+  and `test/02_integration/app/ui.web` only (not exhaustive) —
+`test/01_unit/lib/http/response_empty_guard_spec.spl`,
+`response_plain_text_helper_dedup_spec.spl`, `request_empty_guard_spec.spl`
+(1 example each, all `rt_file_read_text` + `to_contain`). Neighbours, before
+and after this change, identical: `ui_web_ws_admission_spec` 0/7
+(`ui_web_ws_handle_client_frame` not found) and
+`browser_h1_loopback_e2e_spec` 8/12 (`h1: aggregate request deadline
+exceeded`) are pre-existing.

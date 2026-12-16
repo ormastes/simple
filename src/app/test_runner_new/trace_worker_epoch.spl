@@ -1,0 +1,57 @@
+use app.test_runner_new.trace_frozen_sources.{trace_frozen_sources}
+# Serial worker only. A parent epoch handle has no meaning in this process.
+use app.test_runner_new.trace_worker_input.{TraceWorkerInput}
+use app.test_runner_new.trace_execution_config.{TraceWorkerLaunch, verify_trace_worker_binding}
+use app.test_runner_new.trace_frozen_worker.{TraceFrozenWorkerReceipt, trace_run_frozen_sspec_worker_v1}
+use compiler.driver.driver_admitted_epoch.{driver_admitted_epoch_begin_v1, driver_admitted_epoch_end_v1}
+use compiler.common.driver_compile_options.{driver_core_compile_options_default}
+use compiler.common.driver_core_modes.{CompileMode}
+use std.nogc_sync_mut.io.env_ops.{env_get, env_set, env_unset}
+use std.io_runtime.{env_get_opt}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.test_runner.test_runner_types.{TestRunResult}
+use app.test_runner_new.trace_worker_evidence.{read_frozen_case_evidence}
+
+pub fn run_trace_worker_in_local_epoch(input: TraceWorkerInput, launch: TraceWorkerLaunch) -> Result<TraceFrozenWorkerReceipt, text>:
+    verify_trace_worker_binding(input.capture, input.plan.configuration_id, launch.environment, launch.directory, launch.args)?
+    var observed: Dict<text, text> = {}
+    for item in launch.environment:
+        observed[item.key] = item.value
+    val rows = trace_frozen_sources(launch.directory, observed, input.source)?
+    var options = driver_core_compile_options_default()
+    options.mode = CompileMode.Interpret
+    options.cli_mode_text = "interpret"
+    val owner = driver_admitted_epoch_begin_v1(rows)?
+    # Always release the local owner before propagating a failed execution.
+    val result = trace_run_frozen_sspec_worker_v1(owner, input.plan, input.capture, launch, input.source, options)
+    driver_admitted_epoch_end_v1(owner)?
+    result
+
+# Only the serial, isolated child may install a process-local result path.
+# Never reuse the SDN response file or consume an inherited result path.
+pub fn run_trace_worker_with_evidence(input: TraceWorkerInput, launch: TraceWorkerLaunch,
+        parent: text) -> Result<TestRunResult, text>:
+    if not input.source.path.ends_with("_spec.spl"): return Err("worker evidence requires an SSpec entry")
+    var requested = false
+    for item in launch.environment:
+        if item.key == "SIMPLE_TRACE_CASE_EVENTS" and item.value == "1": requested = true
+        if item.key == "SIMPLE_TEST_RESULT_FILE": return Err("inherited framework evidence path")
+    if not requested or env_get("SIMPLE_TRACE_CASE_EVENTS") != "1" or env_get_opt("SIMPLE_TEST_RESULT_FILE").?:
+        return Err("frozen worker requires isolated framework evidence")
+    val directory = secure_temp_dir(parent, "trace-cases")?
+    val path = directory + "/cases"
+    if not env_set("SIMPLE_TEST_RESULT_FILE", path):
+        val _removed = dir_remove_all(directory)
+        return Err("cannot install worker evidence path")
+    val execution = run_trace_worker_in_local_epoch(input, launch)
+    val restored = env_unset("SIMPLE_TEST_RESULT_FILE")
+    if not restored: return Err("cannot clear worker evidence path: " + directory)
+    if execution.is_err(): return Err(execution.unwrap_err() + " (worker evidence: " + directory + ")")
+    val receipt = execution.unwrap()
+    if not receipt.result.is_success():
+        return Err("frozen interpreter failed; worker evidence: " + directory)
+    val evidence = read_frozen_case_evidence(input.plan, receipt.test_path, receipt.source_sha256, path)
+    if evidence.is_err(): return Err(evidence.unwrap_err() + " (worker evidence: " + directory + ")")
+    if not dir_remove_all(directory): return Err("cannot remove worker evidence: " + directory)
+    evidence

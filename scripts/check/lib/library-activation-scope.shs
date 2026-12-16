@@ -1,0 +1,28 @@
+#!/bin/sh
+# Run inside a fresh run_capped scope. This helper only records resources.
+set -eu
+out=$1
+shift
+. ./scripts/lib/host.shs
+membership=$(host_proc_copy "$$" cgroup /dev/stdout)
+scope=$(printf '%s\n' "$membership" | sed -n 's/^0:://p')
+case "$scope" in /*.scope) ;; *) echo "missing cgroup v2 scope" >&2; exit 1;; esac
+cg=/sys/fs/cgroup$scope
+check_limit() {
+    [ "$(cat "$cg/memory.max")" = 6442450944 ] &&
+    [ "$(cat "$cg/memory.swap.max")" = 0 ] ||
+        { echo "expected 6 GiB and zero swap" >&2; exit 1; }
+}
+check_limit
+cat "$cg/memory.events" >"$out/events.before"
+status=0
+timeout --kill-after=10s 1800s "$@" || status=$?
+check_limit
+cat "$cg/memory.events" >"$out/events.after"
+peak=$(cat "$cg/memory.peak")
+printf 'scope=%s\nmemory_max=6442450944\nswap_max=0\npeak_bytes=%s\nexit_code=%s\n' \
+    "$scope" "$peak" "$status" >"$out/memory.fields"
+[ "$status" = 0 ] || exit "$status"
+[ "$peak" -gt 0 ] && [ "$peak" -le 6442450944 ] || exit 1
+awk '$1=="oom" || $1=="oom_kill" {seen[$1]++; if ($2 != 0) bad=1}
+     END {exit (bad || seen["oom"]!=1 || seen["oom_kill"]!=1)}' "$out/events.after"

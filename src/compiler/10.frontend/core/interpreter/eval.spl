@@ -225,6 +225,7 @@ use compiler.core.ast_expr.{EXPR_YIELD, expr_get_extra, expr_get_float, expr_get
 use compiler.core.ast_expr.{EXPR_SUFFIXED_LIT}
 use compiler.core.interpreter.eval_units.{eval_suffixed_lit, eval_unit_checked_cast}
 use compiler.core.unit_constraint.{unit_constraint_find}
+use std.string_core.{char_from_code}
 use compiler.core.interpreter.env.{env_assign, env_define, env_get_local, env_has_frame, env_lookup}
 use compiler.core.interpreter.env.{env_lookup_global, env_pop_scope, env_push_scope, env_set_local}
 use compiler.core.interpreter.resolve.{resolve_is_fast_local}
@@ -571,6 +572,60 @@ fn eval_integer_cast_type(type_tag: i64) -> bool:
     if type_tag == TYPE_U32 or type_tag == TYPE_U64 or type_tag == TYPE_I8: return true
     type_tag == TYPE_I16 or type_tag == TYPE_I32
 
+# Code point of a text holding exactly one UTF-8 scalar, else -1.
+fn eval_single_scalar_code_point(s: text) -> i64:
+    val n = s.byte_len()
+    if n < 1 or n > 4: return -1
+    val b0 = s.byte_at(0) as i64
+    var width = 0
+    var cp = 0
+    if b0 < 0x80:
+        width = 1
+        cp = b0
+    elif b0 >= 0xC2 and b0 < 0xE0:
+        width = 2
+        cp = b0 - 0xC0
+    elif b0 >= 0xE0 and b0 < 0xF0:
+        width = 3
+        cp = b0 - 0xE0
+    elif b0 >= 0xF0 and b0 < 0xF5:
+        width = 4
+        cp = b0 - 0xF0
+    if width != n: return -1
+    # Second-byte range per RFC 3629 table: rejects overlong 3/4-byte forms
+    # (E0, F0), UTF-16 surrogates (ED) and code points above U+10FFFF (F4).
+    var lo = 0x80
+    var hi = 0xBF
+    if b0 == 0xE0: lo = 0xA0
+    elif b0 == 0xED: hi = 0x9F
+    elif b0 == 0xF0: lo = 0x90
+    elif b0 == 0xF4: hi = 0x8F
+    var i = 1
+    while i < n:
+        val b = s.byte_at(i) as i64
+        if b < 0x80 or b >= 0xC0: return -1
+        if i == 1 and (b < lo or b > hi): return -1
+        cp = cp * 64 + (b - 0x80)
+        i = i + 1
+    cp
+
+# `n as char`: a char is a one-scalar text here, so UTF-8 encode code point n.
+# Negatives, surrogates (U+D800..U+DFFF) and values above U+10FFFF are errors.
+fn eval_char_cast(operand_id: i64) -> i64:
+    val value = eval_expr(operand_id)
+    if eval_post_call_trap_active(): return -1
+    if val_is_int(value):
+        val code_point = val_get_int(value)
+        if code_point < 0 or code_point > 0x10FFFF or (code_point >= 0xD800 and code_point <= 0xDFFF):
+            eval_set_error("cast operand is not a Unicode scalar value: {code_point}")
+            return -1
+        return val_make_text(char_from_code(code_point))
+    if val_get_kind(value) == VAL_TEXT:
+        if eval_single_scalar_code_point(val_get_text(value)) >= 0:
+            return value
+    eval_set_error("cast operand is not an integer code point or char")
+    return -1
+
 fn eval_cast_expr(eid: i64) -> i64:
     val cast_node = expr_get(eid)
     # `raw as Port` for a constrained unit (`unit Port: u16 where ...` /
@@ -580,6 +635,8 @@ fn eval_cast_expr(eid: i64) -> i64:
         val cast_payload = eval_expr(cast_node.left)
         if eval_post_call_trap_active(): return -1
         return eval_unit_checked_cast(cast_unit_name, cast_payload)
+    if cast_unit_name == "char":
+        return eval_char_cast(cast_node.left)
     if not eval_integer_cast_type(cast_node.i_val):
         eval_set_error("core interpreter only supports enum/integer casts to integer types")
         return -1
@@ -599,10 +656,16 @@ fn eval_cast_expr(eid: i64) -> i64:
     if eval_post_call_trap_active(): return -1
     if val_is_int(value):
         return value
+    # A char is a one-scalar text in the core interpreter (ADR-005 char
+    # literals lower to the same node), so `c as i64` is its code point.
+    if val_get_kind(value) == VAL_TEXT:
+        val code_point = eval_single_scalar_code_point(val_get_text(value))
+        if code_point >= 0:
+            return val_make_int(code_point)
     if val_is_struct(value):
         val full_name = val_get_struct_name(value)
-        val sep_opt = full_name.index_of("::")
-        if val sep_idx = sep_opt:
+        val sep_idx = full_name.index_of("::")
+        if sep_idx >= 0:
             val enum_name = full_name.substring(0, sep_idx)
             if enum_table_lookup(enum_name) != "":
                 val variant_name = full_name.substring(sep_idx + 2)
@@ -684,6 +747,10 @@ pub fn eval_expr(eid: i64) -> i64:
             val base_vid = eval_expr(ec_node.left)
             if eval_post_call_trap_active(): return -1
             val normalized_vid = eval_option_binding_value(base_vid)
+            # Explicit Some preserves even empty text. Ok and bare values
+            # still use the ordinary presence filter.
+            if val_get_kind(normalized_vid) == VAL_TEXT and val_is_struct(base_vid) and val_get_struct_name(base_vid) == "Option::Some":
+                return normalized_vid
             if val_exists(normalized_vid):
                 return normalized_vid
             else:

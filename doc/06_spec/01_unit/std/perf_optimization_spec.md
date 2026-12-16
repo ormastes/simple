@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 51 | 51 | 0 | 0 |
+| 54 | 54 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -220,25 +220,59 @@ h.join()
 
 </details>
 
-#### thread is done after synchronous execution
+#### thread completion
 
-#### reports done immediately for PureStd
+#### reports done once joined
 
-- reports done immediately for PureStd
+- reports done once joined
 
 
 <details>
 <summary>Executable SPipe</summary>
 
-Runnable source: 5 lines folded for reproduction.
+Runnable source: 7 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 # @req REQ-SSPEC-UNIT
-step("reports done immediately for PureStd")
+step("reports done once joined")
+# Spawn runs on a real OS thread, so is_done() right after spawn
+# is a race; after join() the worker has finished.
 val handle = spawn_thread(\: 42)
-expect handle.is_done()
 handle.join()
+expect handle.is_done()
+```
+
+</details>
+
+#### reports PureStd completion before join
+
+- reports PureStd completion before join
+
+
+<details>
+<summary>Executable SPipe</summary>
+
+Runnable source: 16 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-SSPEC-UNIT
+step("reports PureStd completion before join")
+val previous = rt_get_concurrent_backend()
+rt_set_concurrent_backend("pure_std")
+val handle = spawn_thread(\: 42)
+# Isolated workers can run concurrently even on PureStd.
+var polls = 0
+while polls < 2000 and not handle.is_done():
+    unsafe(capabilities: [ffi]):
+        rt_thread_sleep(1)
+    polls = polls + 1
+val completed = handle.is_done()
+val result = handle.join()
+rt_set_concurrent_backend(previous)
+expect completed
+expect result == 42
 ```
 
 </details>
@@ -295,9 +329,9 @@ expect r3 == "third"
 
 </details>
 
-### rt_thread_spawn_isolated_with_args - Two-arg Closure
+### rt_thread_spawn_isolated_with_args - Explicit-arg Closure
 
-#### basic two-arg execution
+#### basic explicit-argument execution
 
 #### adds two numbers
 
@@ -441,7 +475,7 @@ ch.close()
 
 </details>
 
-#### multiple two-arg spawns
+#### multiple explicit-argument spawns
 
 #### runs 5 threads with accumulation
 
@@ -460,7 +494,7 @@ step("runs 5 threads with accumulation")
 var total = 0
 for i in 0..5:
     val handle = spawn_thread_with_args(i, i + 1) \a, b: a * b
-    total = total + handle.join()
+    total = total + (handle.join() ?? 0)
 # 0*1 + 1*2 + 2*3 + 3*4 + 4*5 = 0+2+6+12+20 = 40
 expect total == 40
 ```
@@ -628,6 +662,29 @@ rt_set_concurrent_backend("pure_std")
 
 </details>
 
+#### spawn_isolated2 works in native mode
+
+- spawn_isolated2 works in native mode
+
+
+<details>
+<summary>Executable SPipe</summary>
+
+Runnable source: 7 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-SSPEC-UNIT
+step("spawn_isolated2 works in native mode")
+rt_set_concurrent_backend("native")
+val handle = spawn2(10, 5) \a, b: a - b
+val result = handle.join()
+expect result == 5
+rt_set_concurrent_backend("pure_std")
+```
+
+</details>
+
 #### round-trip backend switch
 
 #### works after pure_std to native to pure_std
@@ -727,7 +784,7 @@ var sum = 0
 for _ in 0..5:
     val v = ch.try_recv()
     if v != nil:
-        sum = sum + v
+        sum = sum + (v ?? 0)
 
 expect sum == 100
 ch.close()
@@ -887,7 +944,7 @@ expect results.len() == 50
 
 </details>
 
-#### spawns 50 two-arg threads
+#### spawns 50 explicit-argument threads
 
 - spawns 50 explicit-argument threads
 
@@ -904,7 +961,31 @@ step("spawns 50 explicit-argument threads")
 var total = 0
 for i in 0..50:
     val h = spawn_thread_with_args(i, 1) \a, b: a + b
-    total = total + h.join()
+    total = total + (h.join() ?? 0)
+# Sum of (i+1) for i in 0..50 = 0+1+1+2+1+3+...+1+50 = sum(1..51) = 1275
+expect total == 1275
+```
+
+</details>
+
+#### spawns 50 two-arg threads
+
+- spawns 50 two-arg threads
+
+
+<details>
+<summary>Executable SPipe</summary>
+
+Runnable source: 8 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-SSPEC-UNIT
+step("spawns 50 two-arg threads")
+var total = 0
+for i in 0..50:
+    val h = spawn2(i, 1) \a, b: a + b
+    total = total + (h.join() ?? 0)
 # Sum of (i+1) for i in 0..50 = 0+1+1+2+1+3+...+1+50 = sum(1..51) = 1275
 expect total == 1275
 ```
@@ -933,7 +1014,7 @@ for i in 0..100:
 
 var sum = 0
 for _ in 0..100:
-    sum = sum + ch.try_recv()
+    sum = sum + (ch.try_recv() ?? 0)
 
 expect sum == 4950
 ch.close()
@@ -1053,7 +1134,7 @@ rt_set_concurrent_backend("pure_std")
 <details>
 <summary>Executable SPipe</summary>
 
-Runnable source: 6 lines folded for reproduction.
+Runnable source: 7 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -1062,7 +1143,8 @@ step("frees 20 handles without error")
 for i in 0..20:
     val h = spawn_thread(\: i)
     h.join()
-    rt_thread_free(h._handle)
+    unsafe(capabilities: [ffi]):
+        rt_thread_free(h._handle)
 ```
 
 </details>
@@ -1213,13 +1295,14 @@ expect ch.is_closed()
 <details>
 <summary>Executable SPipe</summary>
 
-Runnable source: 4 lines folded for reproduction.
+Runnable source: 5 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 # @req REQ-SSPEC-UNIT
 step("yield does not crash")
-rt_thread_yield()
+unsafe(capabilities: [ffi]):
+    rt_thread_yield()
 expect true
 ```
 
@@ -1233,13 +1316,14 @@ expect true
 <details>
 <summary>Executable SPipe</summary>
 
-Runnable source: 4 lines folded for reproduction.
+Runnable source: 5 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 # @req REQ-SSPEC-UNIT
 step("sleep for 1ms does not crash")
-rt_thread_sleep(1)
+unsafe(capabilities: [ffi]):
+    rt_thread_sleep(1)
 expect true
 ```
 
@@ -1293,8 +1377,8 @@ expect handle.join() == "ok"
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 51 |
-| Active scenarios | 51 |
+| Total scenarios | 54 |
+| Active scenarios | 54 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
@@ -1312,6 +1396,8 @@ Requirements covered by the scenarios in this manual:
 
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
+
+- Refreshed 54 scenario blocks from source `fff162d55f6a970d8652a58192b8d6df5566df1cc2abdfa8e5460832a35cae02`. The canonical generation and scorecard below describe the earlier revision.
 
 - Canonical SPipe generation for source `756d66c311dadf688e9cfcc94e5d038bf06af423a6f253b709beec22a1e450be`; maintenance tool `1`, rules `ssdoc-rules/1`.
 

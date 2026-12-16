@@ -1,0 +1,87 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-UNIT
+
+"""
+## Purpose and audience
+
+Purpose: pin that `eprint` appends a newline on the Cranelift JIT lane exactly
+as it does on the interpreter (`interpreter_extern/io/print.rs::eprint`) and as
+`print` does on stdout; `eprint_raw` is the no-newline form.
+Audience: compiler engineers maintaining `codegen/instr/core.rs`.
+
+## Operator workflow
+
+1. Run `bin/simple test test/01_unit/compiler/driver/jit_eprint_newline_spec.spl`.
+2. Every scenario must pass; a failure means the two lanes again disagree on
+   stderr line framing.
+
+## Compatibility and limitations
+
+Shells out to the seed binary (`SIMPLE_BIN`, default `bin/simple`) and
+requires the positive runtime marker of the lane under test.
+"""
+
+# doc-path: doc/08_tracking/bug/db/jit_eprint_drops_trailing_newline_2026-12-15.sdn
+# @manual: primary
+
+"""
+# eprint line framing matches across lanes
+
+Bug: doc/08_tracking/bug/db/jit_eprint_drops_trailing_newline_2026-12-15.sdn
+
+The Cranelift lowering mapped `eprint` to `rt_eprint_value` for every
+argument, so `eprint("a")` then `eprint("b", 2)` wrote `ab 2` under the JIT
+while the interpreter wrote `a`, newline, `b 2`, newline.
+"""
+use std.spec.step
+
+use std.spipe.*
+use std.io_runtime.{env_get, dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
+use test.helpers.backend_mode_probe.{run_backend_probe}
+
+fn simple_binary() -> text:
+    var configured = env_get("SIMPLE_BIN") ?? ""
+    if configured == "":
+        configured = env_get("SIMPLE_BINARY") ?? ""
+    if configured.len() > 0:
+        return configured
+    "bin/simple"
+
+fn program() -> text:
+    """fn main():
+    eprint("eprint-first")
+    eprint("eprint-second", 2)
+    eprint_raw("raw-a")
+    eprint_raw("raw-b")
+    eprint()
+    eprint("eprint-last")
+    print("done")
+"""
+
+fn run_lane(mode: text) -> (text, text, i64):
+    val root = "build/test_fixtures/jit-eprint-{mode}-{getpid()}-{time_now_unix_micros()}"
+    expect(dir_create_all(root)).to_equal(true)
+    val result = run_backend_probe(simple_binary(), root + "/main.spl", program(), mode)
+    val _ = dir_remove_all(root)
+    result
+
+fn expect_framed(result: (text, text, i64)):
+    val (stdout, stderr, code) = result
+    expect(code).to_equal(0)
+    expect(stdout.contains("done")).to_equal(true)
+    val framed = stderr.replace("\r\n", "\n")
+    expect(framed.contains("eprint-first\neprint-second 2\nraw-araw-b\neprint-last\n")).to_equal(true)
+
+describe "eprint appends a newline on every lane":
+    # @manual scenario evidence
+
+    it "JIT lane frames each eprint as one line":
+        # @req: REQ-SSPEC-UNIT
+        val result = run_lane("jit")
+        val (stdout, stderr, code) = result
+        expect((stdout + stderr).contains("[jit-fallback]")).to_equal(false)
+        expect_framed(result)
+
+    it "interpreter lane frames each eprint as one line":
+        # @req: REQ-SSPEC-UNIT
+        expect_framed(run_lane("interpreter"))

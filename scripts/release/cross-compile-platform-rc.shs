@@ -15,6 +15,7 @@
 #     [--backends <auto|all|none|csv>] [--skip-bin] [--skip-dynlibs] \
 #     [--threads <N>] [--cache-dir <dir>] [--llvm-bin <dir>] \
 #     [--llvm-mingw <dir>] [--linux-sysroot <dir>] [--freebsd-sysroot <dir>] \
+#     [--runtime-path <dir>] \
 #     [--verify] [--dry-run] [--selftest]
 set -eu
 
@@ -57,6 +58,9 @@ Options:
   --llvm-mingw <dir>         Root directory of llvm-mingw UCRT toolchain
   --linux-sysroot <dir>      Optional root containing usr/<gnu-triple>/{include,lib}
   --freebsd-sysroot <dir>    FreeBSD base.txz extracted sysroot for freebsd-* targets
+  --runtime-path <dir>       Dir holding libsimple_compiler_backfill.a (or deps/ of it); required
+                             for Stage 4 (cli/main.spl, os/main.spl) bin builds.
+                             Default: $SIMPLE_RUNTIME_PATH
   --verify                   Verify ELF/PE32+ format and simple_backend_plugin_v1 export
   --dry-run                  Resolve target/toolchain plan and print commands without building
   --list                     List supported cross platforms and exit
@@ -421,6 +425,8 @@ verify_binary_artifact() {
 run_selftest() {
   _st_tmp=$(mktemp -d "${TMPDIR:-/tmp}/cross-rc-selftest.XXXXXX")
   trap 'rm -rf "$_st_tmp"' EXIT HUP INT TERM
+  # The caller's runtime dir must not leak into the Stage 4 fixtures.
+  unset SIMPLE_RUNTIME_PATH
   # 1. Must reject Windows MSVC and macOS platforms
   for _blocked in windows-x86_64-msvc windows-aarch64-msvc darwin-arm64 darwin-x86_64; do
     if resolve_platform "$_blocked" >/dev/null 2>&1; then
@@ -444,6 +450,11 @@ run_selftest() {
   }
   printf '%s\n' "$_dry_rv" | grep -Fq 'FILE_WORKERS=1' || {
     echo "SELFTEST FAIL: dry-run expected default FILE_WORKERS=1" >&2
+    exit 1
+  }
+  printf '%s\n' "$_dry_rv" | grep -Fq 'STAGE4_BIN=1' &&
+    printf '%s\n' "$_dry_rv" | grep -Fq 'STAGE4_RUNTIME_PATH=missing' || {
+    echo "SELFTEST FAIL: dry-run must report a Stage 4 bin build with a missing runtime path (and not fail)" >&2
     exit 1
   }
   _dry_fw0=$(sh "$0" --platform linux-riscv64 --compiler /bin/true --out "$_st_tmp/fw0" --backends none --file-workers=0 --dry-run)
@@ -507,7 +518,20 @@ run_selftest() {
     "$_st_tmp/sysroot/usr/aarch64-linux-gnu/include"
   printf '#!/bin/sh\nexit 0\n' > "$_st_tmp/llvm/clang"
   printf '#!/bin/sh\nexit 0\n' > "$_st_tmp/llvm/ld.lld"
+  for _t in llvm-nm llvm-objcopy llvm-objdump llvm-ar; do
+    printf '#!/bin/sh\nexit 0\n' > "$_st_tmp/llvm/$_t"
+    chmod +x "$_st_tmp/llvm/$_t"
+  done
   chmod +x "$_st_tmp/llvm/clang" "$_st_tmp/llvm/ld.lld"
+  # Stage 4 runtime fixtures: archive at top level, archive only under deps/, none.
+  mkdir -p "$_st_tmp/rt" "$_st_tmp/rtdeps/deps" "$_st_tmp/rtempty"
+  printf '!<arch>\n' > "$_st_tmp/rt/libsimple_compiler_backfill.a"
+  printf '!<arch>\n' > "$_st_tmp/rtdeps/deps/libsimple_compiler_backfill.a"
+  _st_rt=$(CDPATH= cd -- "$_st_tmp/rt" && pwd -P)
+  _st_rtdeps=$(CDPATH= cd -- "$_st_tmp/rtdeps" && pwd -P)/deps
+  # Section 5 builds the default cli/main.spl entry (Stage 4) via the env var.
+  SIMPLE_RUNTIME_PATH="$_st_rt"
+  export SIMPLE_RUNTIME_PATH
   cat > "$_st_tmp/mock-compiler" <<'EOF'
 #!/bin/sh
 out=""
@@ -520,6 +544,7 @@ printf 'SEEN_FW=%s\nSEEN_HS=%s\nSEEN_WP=%s\n' \
   "${SIMPLE_FILE_WORKERS:-unset}" "${SIMPLE_HIR_SHARDING:-unset}" "${SIMPLE_BOOTSTRAP_WHOLE_PROGRAM:-unset}"
 printf 'SEEN_RECLAIM=%s/%s/%s\n' "${SIMPLE_BATCH_MIR_RECLAIM:-unset}" \
   "${SIMPLE_RC_RAW_GRAPH:-unset}" "${SIMPLE_MIR_RETRACT_PROVIDER_TYPES:-unset}"
+printf 'SEEN_RT=%s\n' "${SIMPLE_RUNTIME_PATH:-unset}"
 [ -n "$out" ] && printf 'mock-bin\n' > "$out"
 EOF
   chmod +x "$_st_tmp/mock-compiler"
@@ -536,6 +561,10 @@ EOF
   }
   grep -Fq 'SEEN_HS=0' "$_st_tmp/out-hir0/logs/simple-bin.log" || {
     echo "SELFTEST FAIL: SIMPLE_HIR_SHARDING=0 was dropped across env -i" >&2
+    exit 1
+  }
+  grep -Fxq "SEEN_RT=$_st_rt" "$_st_tmp/out-hir0/logs/simple-bin.log" || {
+    echo "SELFTEST FAIL: SIMPLE_RUNTIME_PATH was dropped across nonstreaming env -i" >&2
     exit 1
   }
   grep -Fq 'SEEN_WP=unset' "$_st_tmp/out-hir0/logs/simple-bin.log" || {
@@ -560,6 +589,10 @@ EOF
   }
   grep -Fq 'SEEN_WP=unset' "$_st_tmp/out-wp-default-stream/logs/simple-bin.log" || {
     echo "SELFTEST FAIL: whole-program variable was set by default in streaming clean env" >&2
+    exit 1
+  }
+  grep -Fxq "SEEN_RT=$_st_rt" "$_st_tmp/out-wp-default-stream/logs/simple-bin.log" || {
+    echo "SELFTEST FAIL: SIMPLE_RUNTIME_PATH was dropped across streaming env -i" >&2
     exit 1
   }
   SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=stream-value sh "$0" --platform linux-aarch64 --compiler "$_st_tmp/mock-compiler" \
@@ -598,7 +631,68 @@ EOF
     echo "SELFTEST FAIL: MIR reclaim knobs were dropped across streaming env -i" >&2
     exit 1
   }
-  echo "PASS — cross-compile-platform-rc selftest (excluded msvc/mac rejected, 10 cross platforms + release/debug dry-run + env-i HIR sharding, whole-program and MIR reclaim knob forwarding verified)"
+  # 6. Stage 4 bin builds need the compiler backfill archive, checked before any compile
+  unset SIMPLE_RUNTIME_PATH
+  _st4_rc=0
+  sh "$0" --platform linux-aarch64 --compiler "$_st_tmp/mock-compiler" \
+    --llvm-bin "$_st_tmp/llvm" --linux-sysroot "$_st_tmp/sysroot" \
+    --out "$_st_tmp/out-st4-none" --variant release --skip-dynlibs \
+    >/dev/null 2>"$_st_tmp/st4-none.err" || _st4_rc=$?
+  [ "$_st4_rc" -eq 2 ] || {
+    echo "SELFTEST FAIL: Stage 4 bin build without a runtime dir exited $_st4_rc, expected 2" >&2
+    exit 1
+  }
+  grep -Fq 'needs libsimple_compiler_backfill.a' "$_st_tmp/st4-none.err" || {
+    echo "SELFTEST FAIL: missing-runtime error does not name libsimple_compiler_backfill.a" >&2
+    exit 1
+  }
+  [ ! -e "$_st_tmp/out-st4-none/logs/simple-bin.log" ] || {
+    echo "SELFTEST FAIL: compiler ran before the missing Stage 4 runtime dir was rejected" >&2
+    exit 1
+  }
+  _st4_rc=0
+  sh "$0" --platform linux-aarch64 --compiler "$_st_tmp/mock-compiler" \
+    --llvm-bin "$_st_tmp/llvm" --linux-sysroot "$_st_tmp/sysroot" \
+    --out "$_st_tmp/out-st4-empty" --variant debug --skip-dynlibs \
+    --runtime-path "$_st_tmp/rtempty" >/dev/null 2>&1 || _st4_rc=$?
+  [ "$_st4_rc" -eq 2 ] && [ ! -e "$_st_tmp/out-st4-empty/logs/simple-debug-bin.log" ] || {
+    echo "SELFTEST FAIL: --runtime-path without the archive was accepted (rc=$_st4_rc)" >&2
+    exit 1
+  }
+  sh "$0" --platform linux-aarch64 --compiler "$_st_tmp/mock-compiler" \
+    --llvm-bin "$_st_tmp/llvm" --linux-sysroot "$_st_tmp/sysroot" \
+    --out "$_st_tmp/out-st4-deps" --variant release --skip-dynlibs \
+    --runtime-path "$_st_tmp/rtdeps" >/dev/null || {
+    echo "SELFTEST FAIL: --runtime-path with the archive under deps/ was rejected" >&2
+    exit 1
+  }
+  grep -Fxq "SEEN_RT=$_st_rtdeps" "$_st_tmp/out-st4-deps/logs/simple-bin.log" || {
+    echo "SELFTEST FAIL: deps/ archive dir was not forwarded as SIMPLE_RUNTIME_PATH" >&2
+    exit 1
+  }
+  SIMPLE_RUNTIME_PATH="$_st_tmp/rtempty" sh "$0" --platform linux-aarch64 --compiler "$_st_tmp/mock-compiler" \
+    --llvm-bin "$_st_tmp/llvm" --linux-sysroot "$_st_tmp/sysroot" \
+    --out "$_st_tmp/out-st4-flag" --variant release --skip-dynlibs --stream-log \
+    --runtime-path "$_st_tmp/rt" >/dev/null || {
+    echo "SELFTEST FAIL: --runtime-path did not override SIMPLE_RUNTIME_PATH" >&2
+    exit 1
+  }
+  grep -Fxq "SEEN_RT=$_st_rt" "$_st_tmp/out-st4-flag/logs/simple-bin.log" || {
+    echo "SELFTEST FAIL: --runtime-path value was not forwarded across streaming env -i" >&2
+    exit 1
+  }
+  sh "$0" --platform linux-aarch64 --compiler "$_st_tmp/mock-compiler" \
+    --llvm-bin "$_st_tmp/llvm" --linux-sysroot "$_st_tmp/sysroot" \
+    --out "$_st_tmp/out-st3" --variant release --skip-dynlibs \
+    --entry src/app/cli/bootstrap_main.spl >/dev/null || {
+    echo "SELFTEST FAIL: Stage 3 entry demanded a Stage 4 runtime dir" >&2
+    exit 1
+  }
+  grep -Fxq 'SEEN_RT=unset' "$_st_tmp/out-st3/logs/simple-bin.log" || {
+    echo "SELFTEST FAIL: SIMPLE_RUNTIME_PATH was forwarded to a non-Stage 4 build" >&2
+    exit 1
+  }
+  echo "PASS — cross-compile-platform-rc selftest (excluded msvc/mac rejected, 10 cross platforms + release/debug dry-run + env-i HIR sharding, whole-program and MIR reclaim knob forwarding, Stage 4 runtime-path early-fail and forwarding verified)"
   exit 0
 }
 
@@ -625,6 +719,8 @@ LLVM_BIN=""
 LLVM_MINGW_DIR=""
 LINUX_SYSROOT=""
 FREEBSD_SYSROOT=""
+RUNTIME_PATH="${SIMPLE_RUNTIME_PATH:-}"
+STAGE4_RUNTIME_DIR=""
 VERIFY=0
 DRY_RUN=0
 DO_LIST=0
@@ -675,6 +771,8 @@ while [ "$#" -gt 0 ]; do
     --linux-sysroot=*) LINUX_SYSROOT=${1#*=}; shift ;;
     --freebsd-sysroot) FREEBSD_SYSROOT=${2:?}; shift 2 ;;
     --freebsd-sysroot=*) FREEBSD_SYSROOT=${1#*=}; shift ;;
+    --runtime-path) RUNTIME_PATH=${2:?}; shift 2 ;;
+    --runtime-path=*) RUNTIME_PATH=${1#*=}; shift ;;
     --verify) VERIFY=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     --list) DO_LIST=1; shift ;;
@@ -768,6 +866,66 @@ check_rc_closure_budget() {
 }
 ONE_BINARY_SOURCES=$(rc_one_binary_sources)
 BACKENDS_CSV=$(resolve_backends_csv "$BACKENDS")
+# Stage 4 bin builds (SIMPLE_BOOTSTRAP_STAGE4=1, see run_clean_native_build)
+# link a compiler backfill capsule cut from libsimple_compiler_backfill.a.
+# llvm_native_link_stage4_archives.spl reads it as "$SIMPLE_RUNTIME_PATH/<file>"
+# with no deps/ fallback, so forward the directory that directly holds it.
+stage4_bin_requested() {
+  [ "$BUILD_BIN" -eq 1 ] || return 1
+  case "$ENTRY" in
+    *cli/main.spl|*os/main.spl) ;;
+    *) return 1 ;;
+  esac
+  if [ "$WANT_RELEASE" -eq 1 ] && [ -z "$REUSE_BIN" ]; then return 0; fi
+  if [ "$WANT_DEBUG" -eq 1 ] && [ -z "$REUSE_DEBUG_BIN" ]; then return 0; fi
+  return 1
+}
+# Same candidates as bootstrap-from-scratch.sh's runtime-dir probe: <dir> and
+# <dir>/deps. Prints the absolute directory that holds the archive.
+resolve_stage4_runtime_dir() {
+  [ -n "$1" ] && [ -d "$1" ] || return 1
+  _rsd=$(CDPATH= cd -- "$1" && pwd -P) || return 1
+  for _rsd_c in "$_rsd" "$_rsd/deps"; do
+    if [ -f "$_rsd_c/libsimple_compiler_backfill.a" ]; then
+      printf '%s\n' "$_rsd_c"
+      return 0
+    fi
+  done
+  return 1
+}
+# The capsule step also needs nm/objcopy/objdump/ar on the clean-env PATH;
+# candidates mirror llvm_capability.spl's Linux find_*_portable lists.
+stage4_find_tool() {
+  _sft_path=$1
+  shift
+  for _sft_n in "$@"; do
+    if PATH="$_sft_path" command -v "$_sft_n" >/dev/null 2>&1; then
+      return 0
+    fi
+  done
+  return 1
+}
+stage4_check_tools() {
+  _sct_path=$1
+  _sct_missing=""
+  stage4_find_tool "$_sct_path" llvm-nm-23 llvm-nm-22 llvm-nm-21 llvm-nm-20 llvm-nm-19 llvm-nm-18 llvm-nm-17 llvm-nm-16 llvm-nm nm ||
+    _sct_missing="$_sct_missing llvm-nm"
+  stage4_find_tool "$_sct_path" llvm-objcopy-23 llvm-objcopy-22 llvm-objcopy-21 llvm-objcopy-20 llvm-objcopy-19 llvm-objcopy-18 llvm-objcopy-17 llvm-objcopy-16 llvm-objcopy objcopy ||
+    _sct_missing="$_sct_missing llvm-objcopy"
+  stage4_find_tool "$_sct_path" llvm-objdump-23 llvm-objdump-22 llvm-objdump-21 llvm-objdump-20 llvm-objdump-19 llvm-objdump-18 llvm-objdump-17 llvm-objdump-16 llvm-objdump readelf objdump ||
+    _sct_missing="$_sct_missing llvm-objdump"
+  stage4_find_tool "$_sct_path" llvm-ar-23 llvm-ar-22 llvm-ar-21 llvm-ar-20 llvm-ar-19 llvm-ar-18 llvm-ar-17 llvm-ar-16 llvm-ar ||
+    _sct_missing="$_sct_missing llvm-ar"
+  if [ -n "$_sct_missing" ]; then
+    echo "cross-compile-platform-rc: Stage 4 bin build needs${_sct_missing} on PATH ($_sct_path); pass --llvm-bin <dir with LLVM tools>" >&2
+    return 1
+  fi
+  return 0
+}
+STAGE4_BIN=0
+if stage4_bin_requested; then
+  STAGE4_BIN=1
+fi
 if [ "$DRY_RUN" -eq 1 ]; then
   echo "PLATFORM=$T_PLATFORM"
   echo "TARGET_TRIPLE=$T_TRIPLE"
@@ -785,6 +943,10 @@ if [ "$DRY_RUN" -eq 1 ]; then
   if [ "$BUILD_BIN" -eq 1 ] && [ "$WANT_DEBUG" -eq 1 ]; then
     echo "DEBUG_BIN_ARTIFACT=simple-debug$T_EXE"
   fi
+  echo "STAGE4_BIN=$STAGE4_BIN"
+  if [ "$STAGE4_BIN" -eq 1 ]; then
+    echo "STAGE4_RUNTIME_PATH=$(resolve_stage4_runtime_dir "$RUNTIME_PATH" || echo missing)"
+  fi
   echo "BACKENDS=$BACKENDS_CSV"
   if [ "$BUILD_DYNLIBS" -eq 1 ] && [ -n "$BACKENDS_CSV" ]; then
     for _b in $(printf '%s' "$BACKENDS_CSV" | tr ',' ' '); do
@@ -793,6 +955,18 @@ if [ "$DRY_RUN" -eq 1 ]; then
     done
   fi
   exit 0
+fi
+
+# Fail before any compile: without the archive the link dies only after every
+# module has been built (14 h observed on a Linux host).
+if [ "$STAGE4_BIN" -eq 1 ]; then
+  STAGE4_RUNTIME_DIR=$(resolve_stage4_runtime_dir "$RUNTIME_PATH") || {
+    echo "cross-compile-platform-rc: Stage 4 bin build (entry $ENTRY) needs libsimple_compiler_backfill.a, not found in '${RUNTIME_PATH:-<unset>}' or its deps/." >&2
+    echo "  Pass --runtime-path <dir> or set SIMPLE_RUNTIME_PATH. Build the archive (Linux host, clang, never gcc) with:" >&2
+    echo "  (cd src/compiler_rust && cargo build --locked --profile bootstrap --target <host-rust-triple> -p simple-compiler-backfill)" >&2
+    echo "  then use --runtime-path src/compiler_rust/target/<host-rust-triple>/bootstrap" >&2
+    exit 2
+  }
 fi
 
 [ -n "$COMPILER" ] && [ -x "$COMPILER" ] || {
@@ -815,6 +989,9 @@ RESOLVED_LLVM_BIN=$(discover_llvm_bin) || {
 CC_WRAPPER="$OUT_DIR/toolchain/clang"
 CC_PATH_PREFIX="$RESOLVED_LLVM_BIN"
 write_cc_wrapper "$CC_WRAPPER" "$RESOLVED_LLVM_BIN"
+if [ "$STAGE4_BIN" -eq 1 ]; then
+  stage4_check_tools "$CC_PATH_PREFIX:/usr/local/bin:/usr/bin:/bin" || exit 2
+fi
 
 SOURCE_REV=$(git -C "$SOURCE_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)
 COMPILER_SHA=$(sha256_of "$COMPILER")
@@ -871,7 +1048,7 @@ run_clean_native_build() {
     fi
   fi
   if [ "${_eff_fw:-0}" -eq 1 ]; then
-    _mode_env="SIMPLE_FILE_WORKERS=1 SIMPLE_FILE_WORKER_BATCH=${SIMPLE_FILE_WORKER_BATCH:-64}"
+    _mode_env="SIMPLE_FILE_WORKERS=1${SIMPLE_FILE_WORKER_BATCH:+ SIMPLE_FILE_WORKER_BATCH=$SIMPLE_FILE_WORKER_BATCH}"
     if [ -n "${SIMPLE_HIR_SHARDING:-}" ]; then
       _mode_env="$_mode_env SIMPLE_HIR_SHARDING=${SIMPLE_HIR_SHARDING}"
     fi
@@ -889,6 +1066,11 @@ run_clean_native_build() {
         ;;
     esac
   fi
+  # Stage 4 links need the compiler backfill archive dir (validated up front).
+  _runtime_env=""
+  case "$_stage_env" in
+    *SIMPLE_BOOTSTRAP_STAGE4=1*) _runtime_env="SIMPLE_RUNTIME_PATH=$STAGE4_RUNTIME_DIR" ;;
+  esac
   _rc_file="$OUT_DIR/tmp/$_label.rc"
   rm -f "$_rc_file"
   if [ "$STREAM_LOG" -eq 1 ]; then
@@ -922,6 +1104,7 @@ run_clean_native_build() {
         SIMPLE_BUILD_MEMORY_RESERVE_BYTES="${SIMPLE_BUILD_MEMORY_RESERVE_BYTES:-1073741824}" \
         SIMPLE_CACHE_MAX_BYTES="${SIMPLE_CACHE_MAX_BYTES:-17179869184}" \
         $_stage_env $_mode_env $_win_env $_single_low_mem $_whole_program_env $_reclaim_env \
+        ${_runtime_env:+"$_runtime_env"} \
         "$COMPILER" native-build "$@" 2>&1
       printf '%s\n' "$?" > "$_rc_file"
     ) | tee "$_log"
@@ -960,6 +1143,7 @@ run_clean_native_build() {
         SIMPLE_BUILD_MEMORY_RESERVE_BYTES="${SIMPLE_BUILD_MEMORY_RESERVE_BYTES:-1073741824}" \
         SIMPLE_CACHE_MAX_BYTES="${SIMPLE_CACHE_MAX_BYTES:-17179869184}" \
         $_stage_env $_mode_env $_win_env $_single_low_mem $_whole_program_env $_reclaim_env \
+        ${_runtime_env:+"$_runtime_env"} \
         "$COMPILER" native-build "$@"
     ) > "$_log" 2>&1
   fi

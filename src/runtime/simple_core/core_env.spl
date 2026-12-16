@@ -3,13 +3,14 @@
 # Provides rt_env_get, rt_env_set, and rt_env_cwd by delegating to libc
 # getenv, setenv, and getcwd. Public rt_* entrypoints follow the compiler
 # runtime SFFI ABI: text inputs arrive as pointer/length pairs and text outputs
-# return runtime tagged string values.
+# return runtime tagged string values. Linux AArch64 hosted ownership serializes
+# provider reads, writes and exec snapshots through its environment lock slot.
 
 @unsafe(reason: "raw NUL-terminated key pointer and borrowed value-pointer ABI; contract: 0 means the operation failed", capabilities: [ffi, raw_ptr])
 extern fn getenv(name: i64) -> i64
-@unsafe(reason: "raw NUL-terminated key/value pointers and overwrite status ABI; contract: 0 means the operation failed", capabilities: [ffi, raw_ptr])
-extern fn setenv(key: i64, value: i64, overwrite: i64) -> i64
-@unsafe(reason: "raw NUL-terminated key removal status ABI; contract: 0 means the operation failed", capabilities: [ffi, raw_ptr])
+@unsafe(reason: "raw NUL-terminated key/value pointers and native status ABI; zero means success", capabilities: [ffi, raw_ptr])
+extern fn setenv(key: i64, value: i64, overwrite: i32) -> i32
+@unsafe(reason: "raw NUL-terminated key removal status ABI; zero means success", capabilities: [ffi, raw_ptr])
 extern fn unsetenv(key: i64) -> i32
 @unsafe(reason: "raw mutable buffer pointer/extent CWD ABI; contract: 0 means the operation failed", capabilities: [ffi, raw_ptr])
 extern fn getcwd(buf: i64, size: i64) -> i64
@@ -38,7 +39,7 @@ fn _sffi_core_env_getenv(name: i64) -> i64:
         getenv(name)
 
 @always_inline
-fn _sffi_core_env_setenv(key: i64, value: i64, overwrite: i64) -> i64:
+fn _sffi_core_env_setenv(key: i64, value: i64, overwrite: i32) -> i32:
     unsafe(capabilities: [ffi, raw_ptr]):
         setenv(key, value, overwrite)
 
@@ -98,7 +99,7 @@ fn _sffi_core_env_store_u8(ptr: i64, offset: i64, value: i64):
         spl_store_u8(ptr, offset, value)
 
 fn env_copy_cstr(ptr: i64, len: i64) -> i64:
-    if len < 0:
+    if len < 0 or len == 9223372036854775807:
         return 0
     if len > 0 and ptr < 1:
         return 0
@@ -116,18 +117,190 @@ fn env_copy_cstr(ptr: i64, len: i64) -> i64:
     _sffi_core_env_store_u8(out, len, 0)
     return out
 
+@when(os="linux"):
+@when(arch="aarch64"):
+extern fn core_runtime_metadata_lock_ready_v1() -> bool
+extern fn core_runtime_metadata_lock_v1(slot: i64) -> bool
+extern fn core_runtime_metadata_unlock_v1(slot: i64) -> bool
+extern fn core_runtime_allocation_generation_ready_v1() -> bool
+@unsafe(reason: "terminate without managed cleanup if environment ownership cannot be released", capabilities: [ffi])
+extern fn _exit(code: i32)
+@unsafe(reason: "resolve the native environ variable address before taking the owner lock", capabilities: [ffi, raw_ptr])
+extern fn dlsym(handle: i64, name: i64) -> i64
+@unsafe(reason: "compare a native environment entry against the fixed child-only key", capabilities: [ffi, raw_ptr])
+extern fn strncmp(lhs: i64, rhs: i64, size: u64) -> i32
+@unsafe(reason: "copy one NUL-terminated entry into disjoint owned snapshot storage", capabilities: [ffi, raw_ptr])
+extern fn memcpy(dst: i64, src: i64, size: u64) -> i64
+
+extern fn core_timed_popen_enter_v1(scratch: i64) -> bool
+extern fn core_timed_popen_leave_v1()
+@unsafe(reason: "borrow a complete shell command and read-mode string for one pinned glibc spawn", capabilities: [ffi, raw_ptr])
+extern fn popen(command: *const u8, mode: *const u8) -> *mut u8
+
+val CORE_ENV_LOCK_SLOT = 3
+
+fn env_access_begin() -> i64:
+    if not core_runtime_metadata_lock_ready_v1():
+        return 0
+    if core_runtime_metadata_lock_v1(CORE_ENV_LOCK_SLOT):
+        return 1
+    return -1
+
+@representation_boundary(kind: "ffi", reason: "end the caller's environment access without managed work under the lock", reviewers: ["codex"], capabilities: ["ffi"])
+fn env_access_end(access: i64):
+    if access == 1 and not core_runtime_metadata_unlock_v1(CORE_ENV_LOCK_SLOT):
+        unsafe(capabilities: [ffi]):
+            _exit(127)
+
+# Private shell capture only. The command is a stable, NUL-terminated
+# buffer. Every environment writer must use this same metadata slot.
+# The caller owns any nonzero FILE* and must pclose it once after reading.
+# Neither launch lock may span a stream read or wait.
+@unsafe(reason: "borrow command bytes through popen and transfer the unlocked stream to the caller", capabilities: [ffi, raw_ptr])
+pub fn core_env_process_popen_read_v1(command: i64) -> i64:
+    if command <= 0 or not core_runtime_allocation_generation_ready_v1(): return 0
+    unsafe(capabilities: [ffi, raw_ptr]):
+        val scratch = _sffi_core_env_malloc(168)
+        if scratch <= 0: return 0
+        # "re" keeps the private reader CLOEXEC across unrelated launches,
+        # unlike the legacy "r". The preceding 160 bytes hold sigaction.
+        _sffi_core_env_store_i64(scratch, 160, 25970)
+        var stream: i64 = 0
+        if core_timed_popen_enter_v1(scratch):
+            val access = env_access_begin()
+            if access == 1:
+                stream = popen(command as *const u8, (scratch + 160) as *const u8) as i64
+                env_access_end(access)
+            core_timed_popen_leave_v1()
+        _sffi_core_env_free(scratch)
+        stream
+
+@representation_boundary(kind: "ffi", reason: "copy the stable libc vector and C strings into a single owned block", reviewers: ["codex"], capabilities: ["ffi", "raw_ptr"])
+@unsafe(reason: "the caller holds the process environment lock for both passes over the borrowed vector", capabilities: [ffi, raw_ptr])
+fn env_copy_exec_entries(vector: i64, excluded_prefix: i64) -> i64:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        var bytes = 8 # Trailing null pointer.
+        var pointer_bytes = 0
+        var source_offset = 0
+        if vector > 0:
+            var entry = _sffi_core_env_load_i64(vector, source_offset)
+            while entry != 0:
+                if excluded_prefix == 0 or strncmp(entry, excluded_prefix, 18u64) != 0:
+                    val len = _sffi_core_env_strlen(entry)
+                    if len < 0 or len > 9223372036854775807 - bytes - 9:
+                        return 0
+                    bytes = bytes + len + 9
+                    pointer_bytes = pointer_bytes + 8
+                source_offset = source_offset + 8
+                entry = _sffi_core_env_load_i64(vector, source_offset)
+        val snapshot = _sffi_core_env_malloc(bytes)
+        if snapshot <= 0:
+            return 0
+        var target_offset = 0
+        var text_offset = pointer_bytes + 8
+        source_offset = 0
+        if vector > 0:
+            var entry = _sffi_core_env_load_i64(vector, source_offset)
+            while entry != 0:
+                if excluded_prefix == 0 or strncmp(entry, excluded_prefix, 18u64) != 0:
+                    val count = _sffi_core_env_strlen(entry) + 1
+                    val copied_at = snapshot + text_offset
+                    memcpy(copied_at, entry, count as u64)
+                    _sffi_core_env_store_i64(snapshot, target_offset, copied_at)
+                    target_offset = target_offset + 8
+                    text_offset = text_offset + count
+                source_offset = source_offset + 8
+                entry = _sffi_core_env_load_i64(vector, source_offset)
+        _sffi_core_env_store_i64(snapshot, target_offset, 0)
+        snapshot
+
+# The launcher owns the immutable, null-terminated vector and all of its
+# strings until a single release or exclusive transfer to its cleanup owner.
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_env_process_exec_snapshot_v1() -> i64:
+    env_process_snapshot(true)
+
+# Ordinary async execvp inherits the full environment. As with capture,
+# every writer must use the same lock through both passes of the copy.
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_env_process_inherited_snapshot_v1() -> i64:
+    env_process_snapshot(false)
+
+@representation_boundary(kind: "ffi", reason: "locate the native environment and publish a fully initialized raw snapshot", reviewers: ["codex"], capabilities: ["ffi", "raw_ptr"])
+fn env_process_snapshot(capture: bool) -> i64:
+    if not core_runtime_allocation_generation_ready_v1():
+        return 0
+    val scratch = _sffi_core_env_malloc(24)
+    if scratch <= 0:
+        return 0
+    _sffi_core_env_store_i64(scratch, 0, 31084784624496229) # "environ"
+    val cell = unsafe(capabilities: [ffi, raw_ptr]): dlsym(0, scratch)
+    if cell <= 0:
+        _sffi_core_env_free(scratch)
+        return 0
+    # "_SIMPLE_STACK_SET=" was removed by the hosted capture child. Keep
+    # the mutation in the parent-owned exec input rather than after fork.
+    _sffi_core_env_store_i64(scratch, 0, 6864977114773934943)
+    _sffi_core_env_store_i64(scratch, 8, 4995441188539552851)
+    _sffi_core_env_store_i64(scratch, 16, 15700)
+    val excluded_prefix = if capture: scratch else: 0
+    val access = env_access_begin()
+    var snapshot = 0
+    if access == 1:
+        val vector = _sffi_core_env_load_i64(cell, 0)
+        snapshot = unsafe(capabilities: [ffi, raw_ptr]): env_copy_exec_entries(vector, excluded_prefix)
+        env_access_end(access)
+    _sffi_core_env_free(scratch)
+    snapshot
+
+@unsafe(reason: "release only this final owner's immutable exec vector after its last borrower is finished", capabilities: [ffi, raw_ptr])
+# reason: low-level C and simple-core runtime ABI requires exact machine word and status primitives
+@allow(primitive_api)
+pub fn core_env_process_exec_snapshot_drop_v1(snapshot: i64):
+    if snapshot > 0:
+        _sffi_core_env_free(snapshot)
+
+@else:
+fn env_access_begin() -> i64:
+    0
+
+fn env_access_end(access: i64):
+    return
+@end
+@else:
+fn env_access_begin() -> i64:
+    0
+
+fn env_access_end(access: i64):
+    return
+@end
+
 pub fn rt_env_get(key_ptr_raw: i64, key_len: i64) -> i64:
     if key_len < 1:
         return 3
     val key_ptr = env_copy_cstr(key_ptr_raw, key_len)
     if key_ptr < 1:
         return 3
+    val access = env_access_begin()
+    if access < 0:
+        _sffi_core_env_free(key_ptr)
+        return 3
     val result = _sffi_core_env_getenv(key_ptr)
+    val len = if result > 0: _sffi_core_env_strlen(result) else: 0
+    val owned = if access == 1 and result > 0: env_copy_cstr(result, len) else: 0
+    env_access_end(access)
     _sffi_core_env_free(key_ptr)
     if result < 1:
         return 3
-    val len = _sffi_core_env_strlen(result)
-    return _sffi_core_env_rt_string_new(result, len)
+    if access == 0:
+        return _sffi_core_env_rt_string_new(result, len)
+    if owned < 1:
+        return 3
+    val value = _sffi_core_env_rt_string_new(owned, len)
+    _sffi_core_env_free(owned)
+    return value
 
 pub fn rt_env_get_i64(key_ptr_raw: i64, key_len: i64, default_value: i64) -> i64:
     if key_len < 1:
@@ -135,20 +308,23 @@ pub fn rt_env_get_i64(key_ptr_raw: i64, key_len: i64, default_value: i64) -> i64
     val key_ptr = env_copy_cstr(key_ptr_raw, key_len)
     if key_ptr < 1:
         return default_value
-    val result = _sffi_core_env_getenv(key_ptr)
-    _sffi_core_env_free(key_ptr)
-    if result < 1 or _sffi_core_env_load_u8(result, 0) == 0:
-        return default_value
     val end_slot = _sffi_core_env_malloc(8)
     if end_slot < 1:
+        _sffi_core_env_free(key_ptr)
         return default_value
-    _sffi_core_env_store_i64(end_slot, 0, 0)
-    val parsed = _sffi_core_env_strtoll(result, end_slot)
-    val end_ptr = _sffi_core_env_load_i64(end_slot, 0)
+    val access = env_access_begin()
+    var value = default_value
+    if access >= 0:
+        val result = _sffi_core_env_getenv(key_ptr)
+        if result > 0 and _sffi_core_env_load_u8(result, 0) != 0:
+            _sffi_core_env_store_i64(end_slot, 0, result)
+            val parsed = _sffi_core_env_strtoll(result, end_slot)
+            if _sffi_core_env_load_i64(end_slot, 0) != result:
+                value = parsed
+        env_access_end(access)
+    _sffi_core_env_free(key_ptr)
     _sffi_core_env_free(end_slot)
-    if end_ptr == result:
-        return default_value
-    return parsed
+    return value
 
 pub fn rt_env_set(key_ptr_raw: i64, key_len: i64, value_ptr_raw: i64, value_len: i64) -> i8:
     if key_len < 1:
@@ -160,7 +336,9 @@ pub fn rt_env_set(key_ptr_raw: i64, key_len: i64, value_ptr_raw: i64, value_len:
     if value_ptr < 1:
         _sffi_core_env_free(key_ptr)
         return 0
-    val result = _sffi_core_env_setenv(key_ptr, value_ptr, 1)
+    val access = env_access_begin()
+    val result = if access >= 0: _sffi_core_env_setenv(key_ptr, value_ptr, 1) else: -1
+    env_access_end(access)
     _sffi_core_env_free(key_ptr)
     _sffi_core_env_free(value_ptr)
     if result != 0:
@@ -173,7 +351,9 @@ pub fn rt_env_remove(key_ptr_raw: i64, key_len: i64) -> i8:
     val key_ptr = env_copy_cstr(key_ptr_raw, key_len)
     if key_ptr < 1:
         return 0
-    val result = _sffi_core_env_unsetenv(key_ptr)
+    val access = env_access_begin()
+    val result = if access >= 0: _sffi_core_env_unsetenv(key_ptr) else: -1
+    env_access_end(access)
     _sffi_core_env_free(key_ptr)
     if result != 0:
         return 0

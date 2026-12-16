@@ -1,0 +1,33 @@
+use std.spec.{describe, it, expect}
+use app.test_runner.nogc_sync_mut.test_db_compat.{RunnerTestDb}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+
+describe "TestDB run identity":
+    it "keeps repeated ticks distinct in memory and after reload":
+        val root = secure_temp_dir(".", "run-identity").unwrap()
+        val base = root + "/test_db"
+        var owner = RunnerTestDb.load_at(base).unwrap()
+        val first = owner.db.start_run_at(1700000000000000)
+        val second = owner.db.start_run_at(1700000000000000)
+        expect(first).to_equal("run_1700000000000000")
+        expect(second).to_equal(first + "_1")
+        owner.save().unwrap()
+        var fresh = RunnerTestDb.load_at(base).unwrap()
+        val third = fresh.db.start_run_at(1700000000000000)
+        expect(third).to_equal(first + "_2")
+        fresh.db.interrupt_trace_run(second).unwrap()
+        fresh.save().unwrap()
+        val saved = RunnerTestDb.load_at(base).unwrap()
+        val runs = saved.db.db.get_table("test_runs").unwrap()
+        expect(runs.rows.len()).to_equal(3)
+        expect(runs.get_row(first).unwrap().get("status")).to_equal(Some("running"))
+        expect(runs.get_row(second).unwrap().get("status")).to_equal(Some("crashed"))
+        expect(runs.get_row(third).unwrap().get("status")).to_equal(Some("running"))
+        dir_remove_all(root)
+    it "refuses to issue a phantom ID without test_runs":
+        val root = secure_temp_dir(".", "missing-history").unwrap()
+        var owner = RunnerTestDb.load_at(root + "/test_db").unwrap()
+        owner.db.db.tables = {}
+        expect(owner.start_run()).to_equal("")
+        dir_remove_all(root)

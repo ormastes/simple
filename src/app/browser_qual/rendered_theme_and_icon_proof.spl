@@ -1,0 +1,437 @@
+#![allow(unnamed_duplicate_typed_args)]
+# W6 Rendered Browser Theme & Studio Icon Ladder Visual PNG Proof (`REQ-SBVP-019`)
+#
+# Renders real headless `BrowserShellSession` composite buffers at 640x400 across
+# all 4 Studio themes (`aqua_light`, `aqua_dark`, `liquid_light`, `liquid_dark`)
+# and a 640x240 Studio app & action icon ladder via `Engine2D` software backend,
+# encodes ARGB pixels to PNG, and emits canonical SDN `simple.browser-visual-proof/v1`.
+
+use common.image.png_encode.{encode_argb_to_png}
+use std.io_runtime.{file_write_bytes, mkdir_p}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.color.{rgb, rgba}
+use nogc_sync_mut.ui.studio_icon_renderer.{draw_studio_app_icon, draw_studio_action_icon}
+use nogc_sync_mut.ui.studio_font_kit.{
+    StudioMultiScriptFonts,
+    studio_resolve_multiscript_fonts,
+    studio_draw_multiscript_text,
+    studio_draw_multiscript_text_centered
+}
+use app.browser.browser_types.{
+    BrowserFlag,
+    BrowserBackendPreference,
+    BrowserViewportExtent,
+    BrowserPixelSize,
+    BrowserScrollOffset,
+    BrowserPortNumber,
+    BrowserShellConfig
+}
+use app.browser.interactive_shell.{BrowserShellSession}
+
+pub val BROWSER_VISUAL_PROOF_DIR: text = "doc/06_spec/image/03_system/app/browser/feature/simple_browser_final_visual_and_backlog_qual_spec"
+pub val BROWSER_VISUAL_PROOF_SCHEMA_V1: text = "simple.browser-visual-proof/v1"
+
+@allow(primitive_api)  # Rendered single-theme 640x400 BrowserShellSession PNG proof metrics
+pub struct RenderedThemeProofResult:
+    theme_id: text
+    out_path: text
+    width: i64
+    height: i64
+    pixel_count: i64
+    distinct_color_count: i64
+    chrome_top_pixel: u32
+    content_well_pixel: u32
+    png_byte_len: i64
+    pixel_checksum: i64
+    backend: text
+    passed: bool
+    failure_reason: text
+
+@allow(primitive_api)  # Rendered 640x240 Studio app and action icon ladder proof metrics
+pub struct RenderedIconsLadderResult:
+    out_path: text
+    width: i64
+    height: i64
+    pixel_count: i64
+    distinct_color_count: i64
+    non_bg_pixel_count: i64
+    app_icon_count: i64
+    action_icon_count: i64
+    png_byte_len: i64
+    pixel_checksum: i64
+    passed: bool
+    failure_reason: text
+
+@allow(primitive_api)  # Combined 5-PNG browser theme and Studio icon ladder verification bundle
+pub struct VisualProofBundleResult:
+    ok: bool
+    schema: text
+    verdict: text
+    themes: [RenderedThemeProofResult]
+    icons_ladder: RenderedIconsLadderResult
+    distinct_theme_checksums_ok: bool
+    sdn_report: text
+    failures: [text]
+
+fn _parent_dir(path: text) -> text:
+    if path == "":
+        return ""
+    val idx = path.last_index_of("/")
+    if idx <= 0:
+        return ""
+    path.slice(0, idx)
+
+fn _write_png_file(out_path: text, pixels: [u32], width: i32, height: i32) -> (bool, i64, text):
+    if out_path == "":
+        return (true, 0, "")
+    val dir = _parent_dir(out_path)
+    if dir != "":
+        _ = mkdir_p(dir)
+    val png_bytes = encode_argb_to_png(pixels, width, height)
+    val wrote = file_write_bytes(out_path, png_bytes)
+    if not wrote:
+        return (false, png_bytes.len(), "failed writing PNG to {out_path}")
+    (true, png_bytes.len(), "")
+
+fn _fnv1a_checksum(pixels: [u32]) -> i64:
+    var h: i64 = 1469598103934665603
+    val n = pixels.len()
+    var i: i64 = 0
+    val step: i64 = if n > 16384: 7 else: 1
+    while i < n:
+        h = (h ^ (pixels[i].to_i64() & 0xFFFFFFFF)) * 1099511628211
+        h = h & 0x7FFFFFFFFFFFFFFF
+        i = i + step
+    h
+
+fn _count_distinct_and_non_bg(pixels: [u32], bg_color: u32, stride: i64) -> (i64, i64):
+    val cap: i64 = 64
+    var seen: [u32] = []
+    var non_bg: i64 = 0
+    val n = pixels.len()
+    var i: i64 = 0
+    val step = if stride > 0: stride else: 1
+    while i < n:
+        val c = pixels[i]
+        if c != bg_color:
+            non_bg = non_bg + 1
+        if seen.len() < cap:
+            var found = false
+            var j: i64 = 0
+            while j < seen.len():
+                if seen[j] == c:
+                    found = true
+                    break
+                j = j + 1
+            if not found:
+                seen.push(c)
+        i = i + step
+    (seen.len(), non_bg * step)
+
+fn _showcase_fixture_html(is_dark: bool) -> text:
+    val body_bg = if is_dark: "#141824" else: "#ffffff"
+    val body_fg = if is_dark: "#f1f5f9" else: "#0f172a"
+    val hero_bg = if is_dark: "#1e293b" else: "#f1f5f9"
+    val hero_border = if is_dark: "#334155" else: "#cbd5e1"
+    val h1_fg = if is_dark: "#f8fafc" else: "#0f172a"
+    val p_fg = if is_dark: "#cbd5e1" else: "#334155"
+    val cta_bg = if is_dark: "#38bdf8" else: "#007aff"
+    val cta_fg = if is_dark: "#082f49" else: "#ffffff"
+    "<html><head><title>한국어 문서 • Simple Web</title></head>" +
+    "<body style=\"margin:0;padding:14px 18px;background:{body_bg};color:{body_fg};\">" +
+    "<div style=\"background:{hero_bg};border:1px solid {hero_border};border-radius:12px;padding:14px 16px;\">" +
+    "<h1 style=\"margin:0 0 6px 0;font-size:18px;color:{h1_fg};\">한국어 Web 렌더링 테스트</h1>" +
+    "<p style=\"margin:4px 0;font-size:12px;color:{p_fg};\">Pure-Simple Engine2D + SFNT Multi-Script Studio Chrome</p>" +
+    "<p style=\"margin:4px 0;font-size:12px;color:{p_fg};\">한국어 문서 본문: 고대비 Opaque Content Well 및 검색 매칭 검증</p>" +
+    "<button style=\"display:inline-block;margin-top:10px;padding:7px 14px;background:{cta_bg};color:{cta_fg};border:0;border-radius:8px;font-size:12px;\">문서 계속 보기 • Docs</button>" +
+    "</div></body></html>"
+
+fn _make_shell_config(theme_id: text, backend_pref: BrowserBackendPreference) -> BrowserShellConfig:
+    BrowserShellConfig(
+        initial_url: "simple://home",
+        backend_preference: backend_pref,
+        bookmarks_file: "",
+        export_bookmarks_json: "",
+        import_bookmarks_json: "",
+        ui_access_port: BrowserPortNumber(value: 0),
+        open_window: BrowserFlag.Off,
+        theme_id: theme_id,
+        reduced_motion: BrowserFlag.Off
+    )
+
+fn _render_browser_theme_showcase_impl(theme_id: text, out_path: text, backend_pref: BrowserBackendPreference) -> RenderedThemeProofResult:
+    val w: i32 = 640
+    val h: i32 = 400
+    val extent = BrowserViewportExtent(width: BrowserPixelSize(value: w), height: BrowserPixelSize(value: h))
+    val cfg = _make_shell_config(theme_id, backend_pref)
+    var session = match BrowserShellSession.create_headless(cfg, extent):
+        Ok(s): s
+        Err(err):
+            return RenderedThemeProofResult(
+                theme_id: theme_id, out_path: out_path, width: w.to_i64(), height: h.to_i64(),
+                pixel_count: 0, distinct_color_count: 0, chrome_top_pixel: 0u32,
+                content_well_pixel: 0u32, png_byte_len: 0, pixel_checksum: 0,
+                backend: "error", passed: false, failure_reason: "session create failed: {err}"
+            )
+
+    session.controller.show_bookmarks_bar = BrowserFlag.Off
+    session.tabs_find.sync_active_tab("simple://home", "Home", BrowserScrollOffset(value: 0))
+    session.tabs_find.toggle_pin_active()
+    val _tab2 = session.tabs_find.open_new_tab("https://docs.simple-lang.org/ko/guide", "한국어 문서 • Simple Web")
+
+    val fixture_url = "https://docs.simple-lang.org/ko/guide"
+    val is_dark = theme_id.ends_with("_dark")
+    val fixture_html = _showcase_fixture_html(is_dark)
+    match session.open_fixture_html(fixture_url, fixture_html):
+        Ok(_): ()
+        Err(err):
+            return RenderedThemeProofResult(
+                theme_id: theme_id, out_path: out_path, width: w.to_i64(), height: h.to_i64(),
+                pixel_count: 0, distinct_color_count: 0, chrome_top_pixel: 0u32,
+                content_well_pixel: 0u32, png_byte_len: 0, pixel_checksum: 0,
+                backend: "error", passed: false, failure_reason: "open_fixture_html failed: {err}"
+            )
+
+    session.tabs_find.open_find_bar()
+    session.tabs_find.set_find_query("한국어", session.page_html)
+
+    val layout = session.current_chrome_layout()
+    val frame = session.render_current_frame()
+    val px = frame.pixels
+    val expected_count = (w * h).to_i64()
+    if px.len() != expected_count:
+        return RenderedThemeProofResult(
+            theme_id: theme_id, out_path: out_path, width: w.to_i64(), height: h.to_i64(),
+            pixel_count: px.len(), distinct_color_count: 0, chrome_top_pixel: 0u32,
+            content_well_pixel: 0u32, png_byte_len: 0, pixel_checksum: 0,
+            backend: frame.backend, passed: false,
+            failure_reason: "unexpected pixel count {px.len()} != {expected_count}"
+        )
+
+    val top_y: i64 = 2
+    val top_x: i64 = 320
+    val chrome_top_px = px[top_y * w.to_i64() + top_x]
+
+    val cr = layout.content_rect
+    val cw_x = (cr.x.value + 6).to_i64()
+    val cw_y = (cr.y.value + 6).to_i64()
+    val cw_idx = cw_y * w.to_i64() + cw_x
+    val content_well_px = if cw_idx >= 0 and cw_idx < px.len(): px[cw_idx] else: 0u32
+
+    val (distinct_cnt, _non_bg) = _count_distinct_and_non_bg(px, content_well_px, 11)
+    val checksum = _fnv1a_checksum(px)
+
+    val (write_ok, png_len, write_err) = _write_png_file(out_path, px, w, h)
+    var fail_reason = write_err
+    if fail_reason == "" and distinct_cnt < 12:
+        fail_reason = "distinct_color_count {distinct_cnt} < 12"
+    if fail_reason == "" and chrome_top_px == content_well_px:
+        fail_reason = "chrome_top_pixel equals content_well_pixel ({chrome_top_px})"
+
+    val ok = write_ok and px.len() == expected_count and distinct_cnt >= 12 and chrome_top_px != content_well_px
+    RenderedThemeProofResult(
+        theme_id: theme_id,
+        out_path: out_path,
+        width: w.to_i64(),
+        height: h.to_i64(),
+        pixel_count: px.len(),
+        distinct_color_count: distinct_cnt,
+        chrome_top_pixel: chrome_top_px,
+        content_well_pixel: content_well_px,
+        png_byte_len: png_len,
+        pixel_checksum: checksum,
+        backend: frame.backend,
+        passed: ok,
+        failure_reason: fail_reason
+    )
+
+pub fn render_browser_theme_showcase_png(theme_id: text, out_path: text) -> RenderedThemeProofResult:
+    _render_browser_theme_showcase_impl(theme_id, out_path, BrowserBackendPreference.Cpu)
+
+@allow(primitive_api)  # Renders 640x400 BrowserShellSession showcase on requested Vulkan backend with fail-closed device provenance
+pub fn render_browser_theme_showcase_vulkan_png(theme_id: text, out_path: text) -> RenderedThemeProofResult:
+    _render_browser_theme_showcase_impl(theme_id, out_path, BrowserBackendPreference.Vulkan)
+
+pub fn render_studio_icons_ladder_png(out_path: text) -> RenderedIconsLadderResult:
+    val w: i32 = 640
+    val h: i32 = 240
+    val bg_col = rgb(13, 19, 34)
+    val panel_col = rgb(22, 32, 54)
+    val border_col = rgb(45, 66, 102)
+    val rim_col = rgba(226, 240, 255, 52)
+    val text_pri = rgb(244, 248, 255)
+    val text_dim = rgb(168, 186, 214)
+    val accent_col = rgb(56, 189, 248)
+
+    var eng = Engine2D.create_with_backend(w, h, "software")
+    val fonts = studio_resolve_multiscript_fonts()
+    eng.clear(bg_col)
+
+    # Header bar
+    studio_draw_multiscript_text(eng, fonts, 10, 4, 22, "Simple Studio Icons — 64/48/32 App Plates & 24/20/16 Action Glyphs", text_pri, 12)
+    studio_draw_multiscript_text(eng, fonts, 514, 4, 22, "liquid_dark • SFNT", accent_col, 11)
+
+    # Upper Studio strip: 4 App Icons across 64 / 48 / 32 px
+    eng.draw_rounded_rect(6, 28, 628, 112, 10, panel_col)
+    eng.draw_rounded_rect_outline(6, 28, 628, 112, 10, border_col, 1)
+    eng.draw_rect_blend(16, 29, 608, 1, rim_col)
+
+    val app_ids = ["browser", "liquid_showcase", "terminal", "llm_caret"]
+    val col_w: i64 = 157
+    var ai: i64 = 0
+    while ai < app_ids.len():
+        val app_id = app_ids[ai]
+        val cx0: i64 = 6 + ai * col_w
+        if ai > 0:
+            eng.draw_rect_filled(cx0.to_i32(), 36, 1, 96, border_col)
+        studio_draw_multiscript_text_centered(eng, fonts, cx0, 31, col_w, 18, app_id, text_pri, 11)
+        draw_studio_app_icon(eng, app_id, "liquid_dark", cx0 + 4, 52, 64)
+        draw_studio_app_icon(eng, app_id, "liquid_dark", cx0 + 72, 68, 48)
+        draw_studio_app_icon(eng, app_id, "liquid_dark", cx0 + 123, 84, 32)
+        studio_draw_multiscript_text_centered(eng, fonts, cx0 + 4, 119, 64, 16, "64px", text_dim, 10)
+        studio_draw_multiscript_text_centered(eng, fonts, cx0 + 72, 119, 48, 16, "48px", text_dim, 10)
+        studio_draw_multiscript_text_centered(eng, fonts, cx0 + 121, 119, 34, 16, "32px", text_dim, 10)
+        ai = ai + 1
+
+    # Lower Studio strip: 11 Action Icons across 24 / 20 / 16 px
+    eng.draw_rounded_rect(6, 146, 628, 88, 10, panel_col)
+    eng.draw_rounded_rect_outline(6, 146, 628, 88, 10, border_col, 1)
+    eng.draw_rect_blend(16, 147, 608, 1, rim_col)
+
+    val action_ids = [
+        "back", "forward", "reload", "home", "search",
+        "bookmark", "shield", "plus", "minimize", "maximize", "close"
+    ]
+    val action_labels = [
+        "back", "fwd", "reload", "home", "search",
+        "bmark", "shield", "plus", "min", "max", "close"
+    ]
+    val ac_w: i64 = 56
+    var ki: i64 = 0
+    while ki < action_ids.len():
+        val ax0: i64 = 12 + ki * ac_w
+        if ki > 0:
+            eng.draw_rect_filled(ax0.to_i32(), 153, 1, 74, border_col)
+        studio_draw_multiscript_text_centered(eng, fonts, ax0, 149, ac_w, 16, action_labels[ki], text_dim, 10)
+        draw_studio_action_icon(eng, action_ids[ki], ax0 + 16, 168, 24, text_pri)
+        draw_studio_action_icon(eng, action_ids[ki], ax0 + 6, 200, 20, accent_col)
+        draw_studio_action_icon(eng, action_ids[ki], ax0 + 32, 202, 16, text_dim)
+        ki = ki + 1
+
+    val px = eng.read_pixels()
+    eng.shutdown()
+
+    val expected_count = (w * h).to_i64()
+    val (distinct_cnt, non_bg) = _count_distinct_and_non_bg(px, bg_col, 5)
+    val checksum = _fnv1a_checksum(px)
+    val (write_ok, png_len, write_err) = _write_png_file(out_path, px, w, h)
+
+    var fail_reason = write_err
+    if fail_reason == "" and px.len() != expected_count:
+        fail_reason = "unexpected pixel count {px.len()} != {expected_count}"
+    elif fail_reason == "" and distinct_cnt < 12:
+        fail_reason = "distinct_color_count {distinct_cnt} < 12"
+    elif fail_reason == "" and non_bg < 10000:
+        fail_reason = "non_bg_pixel_count {non_bg} < 10000"
+
+    val ok = write_ok and px.len() == expected_count and distinct_cnt >= 12 and non_bg >= 10000
+    RenderedIconsLadderResult(
+        out_path: out_path,
+        width: w.to_i64(),
+        height: h.to_i64(),
+        pixel_count: px.len(),
+        distinct_color_count: distinct_cnt,
+        non_bg_pixel_count: non_bg,
+        app_icon_count: app_ids.len(),
+        action_icon_count: action_ids.len(),
+        png_byte_len: png_len,
+        pixel_checksum: checksum,
+        passed: ok,
+        failure_reason: fail_reason
+    )
+
+pub fn render_browser_theme_showcase_png(theme_id: text, out_path: text) -> RenderedThemeProofResult:
+    _render_browser_theme_showcase_impl(theme_id, out_path, BrowserBackendPreference.Cpu)
+
+@allow(primitive_api)  # Renders 640x400 BrowserShellSession showcase on requested Vulkan backend with fail-closed device provenance
+pub fn render_browser_theme_showcase_vulkan_png(theme_id: text, out_path: text) -> RenderedThemeProofResult:
+    _render_browser_theme_showcase_impl(theme_id, out_path, BrowserBackendPreference.Vulkan)
+
+@allow(primitive_api)  # Formats visual proof bundle metrics into canonical SDN schema
+pub fn format_browser_visual_proof_sdn(
+    themes: [RenderedThemeProofResult],
+    icons: RenderedIconsLadderResult,
+    distinct_checksums_ok: bool,
+    failures: [text]
+) -> text:
+    val verdict = if failures.len() == 0 and distinct_checksums_ok and icons.passed: "PASS" else: "FAIL"
+    var lines: [text] = [
+        "schema: \"{BROWSER_VISUAL_PROOF_SCHEMA_V1}\"",
+        "verdict: \"{verdict}\"",
+        "distinct_theme_checksums_ok: {distinct_checksums_ok}",
+        "icons_ladder:",
+        "  out_path: \"{icons.out_path}\"",
+        "  width: {icons.width}",
+        "  height: {icons.height}",
+        "  pixel_count: {icons.pixel_count}",
+        "  distinct_color_count: {icons.distinct_color_count}",
+        "  non_bg_pixel_count: {icons.non_bg_pixel_count}",
+        "  app_icon_count: {icons.app_icon_count}",
+        "  action_icon_count: {icons.action_icon_count}",
+        "  png_byte_len: {icons.png_byte_len}",
+        "  pixel_checksum: {icons.pixel_checksum}",
+        "  passed: {icons.passed}",
+        "themes |theme_id, width, height, pixel_count, distinct_color_count, chrome_top_pixel, content_well_pixel, png_byte_len, pixel_checksum, backend, passed|"
+    ]
+    var i: i64 = 0
+    while i < themes.len():
+        val t = themes[i]
+        lines.push("  \"{t.theme_id}\", {t.width}, {t.height}, {t.pixel_count}, {t.distinct_color_count}, {t.chrome_top_pixel}, {t.content_well_pixel}, {t.png_byte_len}, {t.pixel_checksum}, \"{t.backend}\", {t.passed}")
+        i = i + 1
+    lines.join("\n") + "\n"
+
+@allow(primitive_api)  # Generates and verifies all 4 browser theme PNGs and 1 Studio icon ladder PNG
+pub fn generate_and_verify_all_browser_visual_proofs(write_files: bool) -> VisualProofBundleResult:
+    val theme_ids = ["aqua_light", "aqua_dark", "liquid_light", "liquid_dark"]
+    var themes: [RenderedThemeProofResult] = []
+    var failures: [text] = []
+
+    var ti: i64 = 0
+    while ti < theme_ids.len():
+        val th = theme_ids[ti]
+        val path = if write_files: "{BROWSER_VISUAL_PROOF_DIR}/browser_{th}_rendered.png" else: ""
+        val res = render_browser_theme_showcase_png(th, path)
+        if not res.passed:
+            failures.push("theme {th}: {res.failure_reason}")
+        themes.push(res)
+        ti = ti + 1
+
+    val icon_path = if write_files: "{BROWSER_VISUAL_PROOF_DIR}/browser_studio_icons_ladder.png" else: ""
+    val icons = render_studio_icons_ladder_png(icon_path)
+    if not icons.passed:
+        failures.push("icons_ladder: {icons.failure_reason}")
+
+    var distinct_ok = true
+    var a: i64 = 0
+    while a < themes.len():
+        var b: i64 = a + 1
+        while b < themes.len():
+            if themes[a].pixel_checksum == themes[b].pixel_checksum:
+                distinct_ok = false
+                failures.push("duplicate checksum between {themes[a].theme_id} and {themes[b].theme_id}")
+            b = b + 1
+        a = a + 1
+
+    val ok = failures.len() == 0 and distinct_ok and themes.len() == 4 and icons.passed
+    val verdict = if ok: "PASS|themes=4|icons=1|distinct_checksums=true" else: "FAIL|{failures[0]}"
+    val sdn = format_browser_visual_proof_sdn(themes, icons, distinct_ok, failures)
+    VisualProofBundleResult(
+        ok: ok,
+        schema: BROWSER_VISUAL_PROOF_SCHEMA_V1,
+        verdict: verdict,
+        themes: themes,
+        icons_ladder: icons,
+        distinct_theme_checksums_ok: distinct_ok,
+        sdn_report: sdn,
+        failures: failures
+    )

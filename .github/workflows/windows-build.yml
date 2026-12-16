@@ -74,6 +74,36 @@ env:
   LLVM_ROOT: ${{ github.workspace }}\.toolchains\llvm-23.1.1
 
 jobs:
+  private-windows-gitlink:
+    if: github.event_name == 'workflow_dispatch' && inputs.producer_only && !inputs.single_unit_diagnostic
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Initialize the recorded SPipe checkout including parent history
+        shell: bash
+        run: |
+          set -eu
+          git -c core.longpaths=true -c core.symlinks=false submodule update --init --no-recommend-shallow -- .spipe/spipe
+          test "$(git -C .spipe/spipe rev-parse HEAD)" = "$(git rev-parse HEAD:.spipe/spipe)"
+          git -C .spipe/spipe rev-parse --verify HEAD^
+      - name: Exercise ordinary and native NTFS aliases with the private pin owner
+        timeout-minutes: 15
+        shell: pwsh
+        run: |
+          python scripts/check/fixtures/private-windows-gitlink-owner.py -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $reports = @(Get-Item 'build/msvc-producer-controller/private-gitlink-fixture/*/evidence/fixture-summary.sdn' -ErrorAction Stop)
+          if ($reports.Count -ne 1) { throw 'Expected one private pin fixture report' }
+      - name: Retain private pin controls and receipts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: private-windows-gitlink-${{ github.sha }}
+          path: build/msvc-producer-controller/private-gitlink-fixture/*/evidence/
+          if-no-files-found: error
+          retention-days: 7
+
   windows-build:
     strategy:
       fail-fast: false
@@ -115,6 +145,14 @@ jobs:
         timeout-minutes: 5
         shell: pwsh
         run: python scripts/check/tests/test_prepare_msvc_single_unit_diagnostic.py --native-selector-protocol
+
+      - name: Verify MSVC upload refusal for unreadable staged evidence
+        timeout-minutes: 5
+        shell: pwsh
+        run: >-
+          python scripts/check/tests/test_retain_windows_msvc_bootstrap.py
+          RetentionTests.test_unreadable_staged_controller_does_not_authorize_upload
+          RetentionTests.test_unreadable_staged_file_does_not_authorize_upload
 
       - name: Verify pinned source relative submodule origin ownership
         timeout-minutes: 5

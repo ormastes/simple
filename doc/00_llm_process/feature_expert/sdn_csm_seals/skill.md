@@ -1,6 +1,6 @@
 # SDN .csm sidecar seals (feature expert)
 
-A sealed data file `dir/X.sdn` has ONE empty sibling `dir/X.<algo>_<lowercase hex>.csm`
+A sealed data file `dir/X.sdn` has ONE sibling `dir/X.<algo>_<lowercase hex>.csm`
 (PR #6468). The hash covers the LF-normalized content (every CR dropped), so CRLF
 checkouts verify. Replaces the in-file `#sdn-crc32:` header (still accepted as LEGACY).
 
@@ -21,3 +21,13 @@ checkouts verify. Replaces the in-file `#sdn-crc32:` header (still accepted as L
 - Gate: `scripts/check/check-sdn-crc32-sealed.shs --rev <sha>`; use `--no-selftest` in loops.
   CI installs xxhsum; blake3 selftest fixture is skipped (NOTE) when no b3sum/CLI exists.
 - Windows: works with `MSYS_NO_PATHCONV=1` (temp dirs and tool root use native `C:/` spelling).
+- Anchor (2026-12-15): every sidecar holds the fixed line `seal-of <repo-relative path>`
+  (`csm_anchor` / `csm_anchor_rel` / `csm_anchor_text`; repo root = nearest ancestor with
+  `.git`); readers ignore content, the inspector checks the path. Same bytes on every reseal
+  = exact git rename, so two branches resealing one file meet as `CONFLICT (rename/rename)`
+  on merge, rebase or cherry-pick (GitHub: DIRTY, `--admin` cannot merge). Empty sidecars
+  were never rename-detected and merged clean to two stale seals (PR #17499 -> #17505); all
+  2,900 were filled in place in the same change. Resolve with `gh-pr-sdn-sync.shs` or
+  `pr-fix-land.shs`. Traps: `jj rebase` merges by path (no rename detection; not measured
+  here); never shell-glob a seal pathspec (an index-only stage-1 seal is not on disk) -
+  pass the glob to git quoted.

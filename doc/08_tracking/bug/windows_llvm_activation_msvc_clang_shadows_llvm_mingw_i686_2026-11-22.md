@@ -73,3 +73,16 @@ without an executable clang driver. Three tests in
 variables and discovery with simulated Windows paths and compiler stand-ins.
 All selected GNU clang while preserving both MSVC CC variables. This fixture
 does not verify installed host-local copies or native Windows builds.
+
+### 2026-12-15 shell --selftest fixture
+
+`scripts/check/check-llvm-env-mingw-precedence.shs --selftest` (pure shell, stub
+compilers in a temp dir) sources `scripts/setup/llvm-toolchain-env.shs` on its
+Windows branch and asserts bare `clang -dumpmachine` is windows-gnu for
+auto-discovery, `SIMPLE_LLVM_MINGW_ROOT` and `LLVM_MINGW_ROOT`, with a negative
+control (no llvm-mingw => windows-msvc). Verified failing (3 of 4) with the
+PATH prepend disabled, passing (4/4) with the current script. Status stays
+fix-implemented-verification-pending.
+Native verification: `sh scripts/check/check-llvm-env-mingw-precedence.shs --selftest`
+on the Windows host, plus `. scripts/setup/llvm-toolchain-env.shs; clang -dumpmachine`
+in Git Bash with real llvm-mingw + LLVM 23.1.1 MSVC installed.

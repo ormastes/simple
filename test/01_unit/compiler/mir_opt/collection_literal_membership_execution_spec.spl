@@ -26,8 +26,13 @@ use app.optimize.collection_typed_plan_cli.{collection_typed_plan_options}
 # Duplicate element/key 3: membership and last-write semantics must survive.
 val ALLOWED = "fn set_hit() -> i64:\n    val k: i64 = 3\n    if [3, 5, 3, 9].contains(k):\n        return 1\n    0\n\nfn set_miss() -> i64:\n    val k: i64 = 4\n    if [3, 5, 3, 9].contains(k):\n        return 1\n    0\n\nfn map_hit() -> i64:\n    val k: i64 = 5\n    if {{3: 30, 5: 50, 3: 31}}.contains_key(k):\n        return 1\n    0\n\nfn map_miss() -> i64:\n    val k: i64 = 4\n    if {{3: 30, 5: 50, 3: 31}}.contains_key(k):\n        return 1\n    0\n"
 
-# A non-literal element (order/effect unproved) and an oversized literal.
-val DENIED = "fn computed() -> i64:\n    val k: i64 = 5\n    if [k, 7].contains(k):\n        return 1\n    0\n\nfn oversized() -> i64:\n    val k: i64 = 9\n    if [1, 2, 3, 4, 5, 6, 7, 8, 9].contains(k):\n        return 1\n    0\n"
+# A non-literal element (order/effect unproved) and an oversized map literal
+# (maps have only the linear form; arrays above 8 keys lower to ordered, see
+# collection_ordered_literal_membership_spec.spl).
+val DENIED = "fn computed() -> i64:\n    val k: i64 = 5\n    if [k, 7].contains(k):\n        return 1\n    0\n\nfn oversized() -> i64:\n    val k: i64 = 9\n    if {{1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0, 8: 0, 9: 0}}.contains_key(k):\n        return 1\n    0\n"
+
+# Literal keys whose equality/ordering contract the linear lowering does not model.
+val UNSUPPORTED = "fn float_set() -> i64:\n    val k: f64 = 1.5\n    if [1.5, 2.5].contains(k):\n        return 1\n    0\n\nfn wide_set() -> i64:\n    val k: i64 = 3\n    if [3, 4611686018427387904].contains(k):\n        return 1\n    0\n\nfn text_map() -> i64:\n    val k: text = \"a\"\n    if {{\"a\": 1, \"b\": 2}}.contains_key(k):\n        return 1\n    0\n"
 
 struct Lowered:
     module: MirModule
@@ -80,6 +85,22 @@ describe "literal collection membership lowering executes like the original":
         expect(occurrences(denied.receipts, "typed_mir=original")).to_equal(2)
         expect(execute(denied, "computed")).to_equal("1/1")
         expect(execute(denied, "oversized")).to_equal("1/1")
+
+    it "names the key contract it admits":
+        val selected = lower(ALLOWED, "4096", "O2")
+        expect(occurrences(selected.receipts, "key_contract=admitted")).to_equal(4)
+        expect(occurrences(selected.receipts, "key_contract=refused")).to_equal(0)
+
+    it "refuses unsupported key equality contracts clearly":
+        val denied = lower(DENIED, "4096", "O2")
+        expect(denied.receipts).to_contain("key_contract=refused:non-literal-key-order-effect-unproved")
+        expect(denied.receipts).to_contain("key_contract=refused:literal-exceeds-8-keys")
+        val unsupported = lower(UNSUPPORTED, "4096", "O2")
+        expect(occurrences(unsupported.receipts, "typed_mir=consumed")).to_equal(0)
+        expect(unsupported.receipts).to_contain("key_contract=refused:float-equality-not-canonical")
+        expect(unsupported.receipts).to_contain("key_contract=refused:wide-integer-boxed-equality")
+        expect(unsupported.receipts).to_contain("key_contract=refused:text-equality-not-modelled")
+        expect(execute(unsupported, "wide_set")).to_equal("1/1")
 
     it "refuses substitution without a memory budget and names the reason":
         val starved = lower(ALLOWED, "0", "O2")

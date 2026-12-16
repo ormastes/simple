@@ -1,0 +1,129 @@
+#!/bin/sh
+# Verification for windows_materialized_consumer_head_inventory_bound_2026-11-08
+# (pure .shs replacement of check-materialized-consumer-output-bounds-windows.ps1).
+# Extracts the PRODUCTION C# consumer from scripts/check/lib/bootstrap-stage3/authority.shs,
+# compiles it with the .NET Framework csc.exe, and runs real subprocess fixtures
+# through reflection:
+#   - a valid 130,000-row `ls-tree` inventory (>16MiB) parses through HeadLinks
+#   - an ordinary 17MiB output fails the 16MiB bound (bound.command-output max=16777216)
+#   - a tree output of 64MiB+1 fails the separate tree bound (max=67108864)
+#   - a real command exit 42 stays a command failure (command.failed:42)
+# Windows only: elsewhere it is ERROR (nothing checked), never PASS.
+#   sh scripts/check/check-materialized-consumer-output-bounds-windows.shs [--source authority.shs] | --selftest
+# Verdict (last stdout line): PASS|FAIL|ERROR; exit 0|1|2.
+set -u
+verdict() { printf '%s\n' "$1"; exit "$2"; }
+here=$(cd "$(dirname "$0")" && pwd)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$here/../lib/host.shs"
+default_src="$here/lib/bootstrap-stage3/authority.shs"
+
+find_csc() {
+  for c in "${SYSTEMROOT:-/c/Windows}/Microsoft.NET/Framework64/v4.0.30319/csc.exe" /c/Windows/Microsoft.NET/Framework64/v4.0.30319/csc.exe; do
+    [ -f "$c" ] && { printf '%s' "$c"; return 0; }
+  done
+  return 1
+}
+winpath() { host_path_native "$1" w; }
+
+# $1 = authority source; $2 = work dir; $3 = optional sed expression mutating the C#
+extract_consumer() {
+  awk 'BEGIN{s=0}
+    /^bootstrap_stage3_materialized_native_source\(\)/ {s=1; next}
+    s==1 && /^Add-Type -TypeDefinition @.$/ {s=2; next}
+    s==2 && /^.@$/ {exit}
+    s==2 {print}' "$1" | tr -d '\r' >"$2/consumer.cs"
+  [ -s "$2/consumer.cs" ] || return 1
+  [ -z "${3:-}" ] || { sed "$3" "$2/consumer.cs" >"$2/c2.cs" && mv "$2/c2.cs" "$2/consumer.cs"; }
+}
+
+write_fixtures() {
+  cat >"$1/gitfake.cs" <<'CS'
+using System;
+class ConsumerFixtureGit {
+    static int Main() {
+        string mode = Environment.GetEnvironmentVariable("CONSUMER_FIXTURE_MODE");
+        if (mode == "failure") { Console.Error.WriteLine("fixture real command failure"); return 42; }
+        if (mode == "tree") {
+            string padding = new string('p', 96);
+            for (int i=0; i<130000; i++) Console.Write("100644 blob 1111111111111111111111111111111111111111\t" + padding + i.ToString("D8") + "\0");
+            return 0;
+        }
+        using (var output = Console.OpenStandardOutput()) {
+            byte[] block = new byte[65536];
+            long remaining = mode == "tree-overflow" ? 64L*1024*1024+1 : 17L*1024*1024;
+            while (remaining > 0) { int n = (int)Math.Min(block.Length, remaining); output.Write(block, 0, n); remaining -= n; }
+        }
+        return 0;
+    }
+}
+CS
+  cat >"$1/driver.cs" <<'CS'
+using System;
+using System.Collections.Generic;
+using System.Reflection;
+class Driver {
+    static Type T; static BindingFlags F = BindingFlags.NonPublic | BindingFlags.Static;
+    static int bad = 0, checkedCount = 0;
+    static void Expect(string method, string mode, string expected, string dir) {
+        checkedCount++;
+        Environment.SetEnvironmentVariable("CONSUMER_FIXTURE_MODE", mode);
+        try { T.GetMethod(method, F).Invoke(null, new object[] { dir, new string[] { "ls-tree" } }); }
+        catch (Exception e) {
+            string m = e.GetBaseException().Message;
+            if (!m.StartsWith(expected, StringComparison.Ordinal)) { Console.WriteLine("expected " + expected + "; got " + m); bad++; }
+            return;
+        }
+        Console.WriteLine("unexpected success: " + method + " " + mode); bad++;
+    }
+    static int Main(string[] a) {
+        string dir = a[0];
+        T = Assembly.LoadFrom(System.IO.Path.Combine(dir, "consumer.dll")).GetType("Stage3MaterializedConsumer");
+        Environment.SetEnvironmentVariable("STAGE3_GIT", System.IO.Path.Combine(dir, "fixture-git.exe"));
+        Environment.SetEnvironmentVariable("CONSUMER_FIXTURE_MODE", "tree");
+        var gitlinks = new Dictionary<string, string>();
+        checkedCount++;
+        try {
+            object links = T.GetMethod("HeadLinks", F).Invoke(null, new object[] { dir, "HEAD", gitlinks });
+            int entries = Convert.ToInt32(T.GetField("entries", F).GetValue(null));
+            int count = (int)links.GetType().GetProperty("Count").GetValue(links, null);
+            if (entries != 130000 || count != 0 || gitlinks.Count != 0) { Console.WriteLine("large real inventory parsing failed"); bad++; }
+        } catch (Exception e) { Console.WriteLine("valid >16MiB inventory rejected: " + e.GetBaseException().Message); bad++; }
+        Expect("Git", "ordinary-overflow", "bound.command-output max=16777216", dir);
+        Expect("GitTree", "tree-overflow", "bound.command-output max=67108864", dir);
+        Expect("GitTree", "failure", "command.failed:42", dir);
+        Console.WriteLine((bad == 0 ? "OK " : "BAD ") + checkedCount + " " + bad);
+        return bad == 0 ? 0 : 1;
+    }
+}
+CS
+}
+
+run_scan() { # $1 = authority source, $2 = optional sed mutation; prints verdict
+  case "$(host_os 2>/dev/null)" in windows) ;; *) verdict "ERROR - nothing was checked (Windows only: needs csc.exe and a real process model)" 2 ;; esac
+  csc=$(find_csc) || verdict "ERROR - nothing was checked (.NET Framework csc.exe not found)" 2
+  [ -f "$1" ] || verdict "ERROR - nothing was checked (no authority source $1)" 2
+  work=$(mktemp -d) || verdict "ERROR - mktemp failed" 2
+  extract_consumer "$1" "$work" "${2:-}" || { rm -rf "$work"; verdict "ERROR - nothing was checked (production consumer source not found)" 2; }
+  write_fixtures "$work"
+  w=$(winpath "$work")
+  "$csc" -nologo -target:library -out:"$w\consumer.dll" "$w\consumer.cs" >"$work/csc1.log" 2>&1 || { tail -5 "$work/csc1.log"; rm -rf "$work"; verdict "ERROR - consumer did not compile" 2; }
+  "$csc" -nologo -target:exe -out:"$w\fixture-git.exe" "$w\gitfake.cs" >"$work/csc2.log" 2>&1 || { rm -rf "$work"; verdict "ERROR - fixture git did not compile" 2; }
+  "$csc" -nologo -target:exe -out:"$w\driver.exe" "$w\driver.cs" >"$work/csc3.log" 2>&1 || { tail -5 "$work/csc3.log"; rm -rf "$work"; verdict "ERROR - driver did not compile" 2; }
+  out=$("$work/driver.exe" "$w" 2>&1); rc=$?
+  rm -rf "$work"
+  last=$(printf '%s\n' "$out" | tail -1)
+  printf '%s\n' "$out" | sed '$d'
+  [ "$rc" -eq 0 ] || verdict "FAIL - consumer output bounds violated ($last)" 1
+  verdict "PASS - valid >16MiB inventory, ordinary bound, tree bound and real exit42 failure ($last)" 0
+}
+
+if [ "${1:-}" = "--selftest" ]; then
+  r=$(sh "$0" --source "$default_src" | tail -1); case "$r" in PASS*) ;; *) verdict "FAIL - selftest production consumer: $r" 1 ;; esac
+  # bug shape: the tree limit equals the ordinary 16MiB limit (the original defect)
+  r=$(MUTATE='s/const int MaxTreeOutput = 64 \* 1024 \* 1024;/const int MaxTreeOutput = 16 * 1024 * 1024;/' sh "$0" --source "$default_src" | tail -1)
+  case "$r" in FAIL*) ;; *) verdict "FAIL - selftest did not catch a 16MiB tree bound: $r" 1 ;; esac
+  verdict "PASS - 2 selftest fixture(s) checked" 0
+fi
+src=$default_src
+[ "${1:-}" = "--source" ] && [ -n "${2:-}" ] && src=$2
+run_scan "$src" "${MUTATE:-}"

@@ -37,9 +37,46 @@ awk '
     }
 ' "$root/src/compiler_rust/common/src/runtime_symbols.rs" | sort -u > "$names"
 
-sed -n 's/.*RuntimeFuncSpec::new("\([^"]*\)".*/\1/p' \
-    "$root/src/compiler_rust/compiler/src/codegen/runtime_sffi.rs" | \
-    sort -u > "$specs"
+# Read only the production table. rustfmt moves long calls' first
+# argument to the following line, and tests below the table create specs too.
+spec_names() {
+    awk '
+        /^pub static RUNTIME_FUNCS:/ { inside = 1; next }
+        inside && /^[[:space:]]*];/ { closed = 1; exit }
+        !inside || /^[[:space:]]*(\/\/.*)?$/ { next }
+        /^[[:space:]]*RuntimeFuncSpec::new\(/ {
+            sub(/^[[:space:]]*RuntimeFuncSpec::new\([[:space:]]*/, "")
+            pending = 1
+            if ($0 == "") next
+        }
+        pending {
+            if ($0 !~ /^[[:space:]]*"[^"]+",/) exit 1
+            split($0, parts, /"/)
+            print parts[2]
+            pending = 0
+        }
+        END { if (!closed || pending) exit 1 }
+    '
+}
+
+fixture=$(spec_names <<'EOF'
+pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
+    RuntimeFuncSpec::new("inline", &[], &[]),
+    RuntimeFuncSpec::new(
+        "wrapped",
+        &[I64],
+        &[],
+    ),
+    // RuntimeFuncSpec::new("disabled", &[], &[]),
+];
+let example = RuntimeFuncSpec::new("test", &[], &[]);
+EOF
+)
+[ "$fixture" = "inline
+wrapped" ] || { echo "runtime spec extraction failed" >&2; exit 1; }
+
+spec_names < "$root/src/compiler_rust/compiler/src/codegen/runtime_sffi.rs" > "$temp_dir/raw-specs"
+sort -u "$temp_dir/raw-specs" > "$specs"
 
 comm -12 "$names" "$specs" > "$covered"
 comm -23 "$names" "$specs" > "$missing"

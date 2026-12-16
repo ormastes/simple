@@ -1,9 +1,31 @@
 #!/bin/sh
 set -eu
 
-module=src/app/io/binary_file_ops.spl
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+module="$root/src/app/io/binary_file_ops.spl"
 
-test "$(rg '^extern fn rt_file_write_bytes' "$module" | wc -l)" -eq 0
-test "$(rg 'rt_file_write_bytes\(' "$module" | wc -l)" -eq 0
-test "$(rg 'file_write_bytes\(' "$module" | wc -l)" -eq 1
-rg -q '^use std\.io_runtime\.\{file_write_bytes\}$' "$module"
+# The minimal facade must forward the actual arguments to the IO owner.
+check_facade() {
+    awk '
+        { sub(/#.*/, ""); gsub(/[[:space:]]/, "") }
+        /rt_file_write_bytes/ { bad = 1 }
+        $0 == "usestd.io_runtime.{file_write_bytes}" { imports++ }
+        /^pubfnbinary_file_write\(/ { in_writer = 1; writers++; next }
+        /^export/ { in_writer = 0 }
+        /file_write_bytes\(/ { calls++ }
+        in_writer && length {
+            if ($0 ~ /^(return)?file_write_bytes\(path,data\)$/) forwarded++
+            else bad = 1
+        }
+        END { exit (bad || imports != 1 || writers != 1 || calls != 1 || forwarded != 1) }
+    '
+}
+
+if [ "$#" -ne 0 ]; then
+    echo "usage: $0" >&2
+    exit 2
+fi
+if ! check_facade < "$module"; then
+    echo "binary_file_write must forward path and data to std.io_runtime.file_write_bytes" >&2
+    exit 1
+fi

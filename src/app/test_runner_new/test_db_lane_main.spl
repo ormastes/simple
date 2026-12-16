@@ -39,7 +39,7 @@ fn main() -> i64:
     val args = cli_get_args()
     # Empty or repeated protocol values must not silently select a different
     # run. Prepare and result submission are separate owner operations.
-    for key in ["record", "trace-record", "trace-run", "prepare-request", "prepare-sspec-request"]:
+    for key in ["record", "trace-record", "trace-run", "prepare-request", "prepare-sspec-request", "prepare-owned-sspec-request"]:
         val prefix = "--{key}="
         var count = 0
         for arg in args:
@@ -52,7 +52,12 @@ fn main() -> i64:
             eprint "test-db lane error: repeated --{key}="
             return 2
     val prepare_path = _lane_arg(args, "prepare-request")
-    val metadata_path = _lane_arg(args, "prepare-sspec-request")
+    val legacy_path = _lane_arg(args, "prepare-sspec-request")
+    val owned_path = _lane_arg(args, "prepare-owned-sspec-request")
+    if legacy_path != "" and owned_path != "":
+        eprint "test-db lane error: SSpec preparation modes are mutually exclusive"
+        return 2
+    val metadata_path = if owned_path == "": legacy_path else: owned_path
     if prepare_path != "" and metadata_path != "":
         eprint "test-db lane error: preparation modes are mutually exclusive"
         return 2
@@ -60,7 +65,7 @@ fn main() -> i64:
         if _lane_arg(args, "record") != "" or _lane_arg(args, "trace-record") != "" or _lane_arg(args, "trace-run") != "":
             eprint "test-db lane error: preparation cannot include result submission"
             return 2
-        val prepared = if metadata_path != "": _prepare_trace_sspec_request(metadata_path) else: _prepare_trace_request(prepare_path)
+        val prepared = if metadata_path != "": _prepare_trace_sspec_request(metadata_path, owned_path != "") else: _prepare_trace_request(prepare_path)
         match prepared:
             case Ok(acknowledgement):
                 print acknowledgement
@@ -135,12 +140,12 @@ fn _prepare_trace_request(path: text) -> Result<text, text>:
 
 # Metadata-aware preparation has a distinct acknowledgement schema so a
 # request-only parent cannot mistake it for the older plan-only protocol.
-fn _prepare_trace_sspec_request(path: text) -> Result<text, text>:
+fn _prepare_trace_sspec_request(path: text, owned: bool = false) -> Result<text, text>:
     val source = file_read_regular_no_follow_bounded(path, 1048576)?
     val metadata = decode_trace_sspec_planned_request(source)?
     val canonical = encode_trace_sspec_planned_request(metadata)?
     var owner = RunnerTestDb.load()?
-    val prepared = owner.prepare_trace_sspec_request(metadata)?
+    val prepared = owner.prepare_trace_sspec_request(metadata, if owned: path else: "")?
     val persisted = RunnerTestDb.resume_trace_sspec_run(prepared.run_id)?
     val saved = match persisted.db.get_trace_sspec_metadata(prepared.run_id)?:
         case Some(value): value

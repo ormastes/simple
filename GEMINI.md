@@ -219,6 +219,8 @@ This repo is a registered Gemini CLI extension via `gemini-extension.json`.
 ## Critical Rules
 
 - **Default tooling = pure-Simple self-hosted binary, not the Rust seed.** `test`/`lint`/`fmt`/`build`/`run`/MCP/LSP all run on `bin/release/<triple>/simple` (built via bootstrap). The seed (`src/compiler_rust/target/bootstrap/simple`) is bootstrap-only. If the self-hosted binary is slow/unstable, fix it in pure-Simple (`src/compiler`/`src/lib`/`src/app`) and re-deploy or file a bug — don't fall back to the seed. See `.claude/rules/bootstrap.md`
+- **Default build = `file -> obj` via `simple_build_runner`.** Never use `--build-mode=phased`, `--compile-mode=shard`, `--parse-sharding`, `SIMPLE_FILE_WORKERS=0`, or `SIMPLE_HIR/MIR_SHARDING=1` unless diagnosing a phased-only bug with `SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1`. `SIMPLE_PARSE_SHARDING` env is removed.
+- **Fast local setup from GitHub RC:** Run `sh scripts/release/deploy-gh-rc-local.shs` (agent `.claude/agents/gh-rc-local-deploy.md`, skill `/gh-rc-local-deploy`) to SHA-256-verify and deploy prebuilt pure-Simple `simple`, `simple_build_runner`, and `simple_test_runner` into `bin/release/<triple>/`.
 - **Self-sufficient**: never fail because another LLM didn't do its step — do it yourself
 - NEVER overwrite another LLM's research — append and annotate
 - All requirement options must include pros, cons, and effort estimate

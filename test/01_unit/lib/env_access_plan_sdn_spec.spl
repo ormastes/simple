@@ -1,5 +1,6 @@
 # @cover src/lib/common/env_access/plan_sdn.spl 80%
 use std.spec
+use std.common.env_access.model.{env_rt_hal_operation_identity_error}
 use std.common.env_access.plan_sdn.*
 
 val PLAN_SHA = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -9,8 +10,8 @@ fn operation_rows(count: i64, adapter_id: i64 = 1) -> text:
     var index = 0
     while index < count:
         if index > 0: rows = rows + ", "
-        rows = rows + "{operation_id: test/fixture" + index.to_text() +
-            ".spl::query, c_adapter_id: " + adapter_id.to_text() +
+        rows = rows + "{operation_id: \"test/fixture" + index.to_text() +
+            ".spl::query\", c_adapter_id: " + adapter_id.to_text() +
             ", rust_adapter_id: 0, effect_capable: false, c_effect_adapter_id: 0, rust_effect_adapter_id: 0}"
         index = index + 1
     rows + "]"
@@ -20,10 +21,10 @@ fn valid_plan_sdn(extra: text = "", version: i64 = 1) -> text:
         ", plan_id: cold-main, canonical_repo_root: /workspace/repo" + extra +
         ", max_total_bytes: 512, max_processes: 1" +
         ", instructions: [{kind: run-allowed-tool, resource: c-comparator, arguments: [], timeout_ms: 100, max_stdout_bytes: 128, max_stderr_bytes: 128}]" +
-        ", tools: [{tool_id: c-comparator, canonical_path: /workspace/tools/c-comparator, identity_hash: " + PLAN_SHA + "}]" +
+        ", tools: [{tool_id: c-comparator, canonical_path: /workspace/tools/c-comparator, identity_hash: \"" + PLAN_SHA + "\"}]" +
         ", hardware_probes: [{probe_id: board-id, schema_id: board-id-v1, max_arguments: 0, max_timeout_ms: 100, max_stdout_bytes: 64, max_stderr_bytes: 64}]" +
         ", rt_hal_operations: " + operation_rows(1) +
-        ", install: {compare_c: true, compare_rust: false, c_tool_id: c-comparator, rust_tool_id: \"\", worker_count: 1, queue_capacity: 1, timeout_ticks: 100, max_output_bytes: 128, required_assurance_rank: 2}}"
+        ", install: {compare_c: true, compare_rust: false, c_tool_id: c-comparator, rust_tool_id: \"\", worker_count: 1, queue_capacity: 1, timeout_ticks: 100, max_output_bytes: 128, required_assurance_rank: 2}" + "}"
 
 describe "strict environment plan SDN codec":
     it "parses typed tool and hardware identities then validates the parent plan":
@@ -68,3 +69,18 @@ describe "strict environment plan SDN codec":
         expect(env_access_plan_parse_sdn_v1(missing).unwrap_err()).to_contain("missing install field 'required_assurance_rank'")
         val invalid = valid_plan_sdn().replace("required_assurance_rank: 2", "required_assurance_rank: 9")
         expect(env_access_plan_parse_sdn_v1(invalid).unwrap_err()).to_equal("RTHAL-E-ASSURANCE")
+
+    it "keeps compiler plans separate from the path-only installer":
+        val current = valid_plan_sdn()
+        expect(env_access_legacy_path_plan(current).is_err()).to_equal(true)
+        val legacy = current.replace(", rt_hal_operations: " + operation_rows(1), "").replace(", required_assurance_rank: 2", "")
+        val parsed = env_access_legacy_path_plan(legacy).unwrap()
+        expect(parsed.c_tool_id).to_equal("c-comparator")
+        expect(env_access_plan_canonical_identity_v1(parsed).is_err()).to_equal(true)
+        expect(env_access_plan_parse_sdn_v1(legacy).is_err()).to_equal(true)
+
+describe "operation ID byte offsets":
+    it "limits UTF-8 paths in bytes and preserves the exact selector":
+        expect(env_rt_hal_operation_identity_error("test/é.spl::query")).to_equal("")
+        expect(env_rt_hal_operation_identity_error("é".repeat(2048) + "::query")).to_equal("RTHAL-E-OPERATION-ID")
+        expect(env_rt_hal_operation_identity_error("src/test.spl::query::other")).to_equal("RTHAL-E-OPERATION-SIGNATURE")

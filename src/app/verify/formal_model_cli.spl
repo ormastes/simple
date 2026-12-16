@@ -1,0 +1,56 @@
+# `simple verify --model/--backend` formal model dispatch helper.
+#
+# Loaded as a subprocess from `src/app/verify/main.spl` so the Lean/TLA/registry
+# module graphs do not slow down or pollute plain `verify --help` startup.
+
+use std.cli.cli_util.{get_cli_args}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read}
+use app.verify.model_registry.{RegisteredFormalModelV1, find_registered_formal_model_v1}
+use compiler.tools.verify.lake_runner.{LakeRunner, declared_axiom_roots}
+
+fn main() -> i64:
+    var args = get_cli_args()
+    if args.len() > 0 and args[0] == "--":
+        args = args[1:]
+    val model_name = if args.len() > 0: args[0] else: ""
+    val backend_name = if args.len() > 1: args[1] else: ""
+
+    if backend_name != "" and backend_name != "tla" and backend_name != "lean":
+        eprint "error: unsupported verification backend '{backend_name}' (expected 'tla' or 'lean')"
+        return 2
+
+    if model_name != "":
+        match find_registered_formal_model_v1(model_name):
+            case None:
+                eprint "error: unknown formal model '{model_name}'"
+                return 2
+            case Some(reg_raw):
+                val reg: RegisteredFormalModelV1 = reg_raw
+                if backend_name != "" and reg.backend != backend_name:
+                    eprint "error: model '{model_name}' belongs to backend '{reg.backend}', not '{backend_name}'"
+                    return 2
+                if reg.backend == "lean":
+                    val runner = LakeRunner.new(reg.path)
+                    val roots = declared_axiom_roots(file_read(reg.cfg_or_root))
+                    val lean_res = if roots.len() > 0:
+                        runner.check_file(reg.cfg_or_root)
+                    else:
+                        runner.build()
+                    match lean_res:
+                        case Ok(out):
+                            print "Verification Coordinator: model={model_name} backend=lean status=PASS"
+                            if out.trim() != "":
+                                print out
+                            return 0
+                        case Err(err):
+                            eprint "Verification Coordinator: model={model_name} backend=lean status=FAIL\n{err}"
+                            return 1
+                else:
+                    if not file_exists(reg.path + ".tla") or not file_exists(reg.cfg_or_root):
+                        eprint "error: TLA model files missing for '{model_name}' ({reg.path}.tla)"
+                        return 2
+                    print "Verification Coordinator: model={model_name} backend={reg.backend} path={reg.path}"
+                    return 0
+
+    print "Verification Coordinator: model={model_name} backend={backend_name}"
+    0

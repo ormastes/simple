@@ -252,6 +252,8 @@ pub fn exec_function_with_self_return(
 ) -> Result<(Value, Value), CompileError> {
     publish_and_repoint(outer_env);
     let mut local_env = captured_env_with_live_globals(func, &Env::new());
+    let receiver_snapshot =
+        crate::interpreter::interpreter_call::plain_method_value_receiver(func, class_name, &fields, classes, &local_env);
 
     // Move fields directly — callers that own the Arc pass refcount 1 (zero-copy mutations)
     local_env.insert(
@@ -295,13 +297,10 @@ pub fn exec_function_with_self_return(
     let non_self_params: Vec<_> = func.params.iter().filter(|p| p.name != "self").collect();
     for (param, arg) in non_self_params.into_iter().zip(args.iter()) {
         if let simple_parser::ast::Expr::Identifier(var_name) = &arg.value {
-            if let Some(updated_arg) = local_env.get(&param.name).cloned() {
-                if matches!(
-                    updated_arg,
-                    Value::Array(_) | Value::ByteArray(_) | Value::Dict(_) | Value::Object { .. } | Value::Tuple(_)
-                ) {
-                    outer_env.insert(var_name.clone(), updated_arg);
-                }
+            if let Some(updated_arg) = local_env.get(&param.name) {
+                crate::interpreter::interpreter_call::write_back_method_identifier_arg(
+                    outer_env, var_name, param, updated_arg, classes,
+                );
             }
         }
     }
@@ -315,6 +314,8 @@ pub fn exec_function_with_self_return(
         class: class_name.to_string(),
         fields: Arc::new(HashMap::new()),
     });
+    let updated_self =
+        crate::interpreter::interpreter_call::publish_method_receiver(receiver_snapshot, updated_self);
 
     // DEBUG: Check if updated_self is correct type (debug builds only — avoids
     // format!+eprintln overhead on every method return in release builds)
@@ -434,6 +435,8 @@ pub fn exec_function_with_self_return_values(
     crate::perf_counters::bump(&crate::perf_counters::MECALL_STRING_ALLOCS, 2);
     publish_and_repoint(outer_env);
     let mut local_env = captured_env_with_live_globals(func, &Env::new());
+    let receiver_snapshot =
+        crate::interpreter::interpreter_call::plain_method_value_receiver(func, class_name, &fields, classes, &local_env);
     // Declare the receiver local BEFORE binding it. `execute_function_body`
     // already marks every declared parameter local ahead of its insert, and
     // for `fn m(self)` it marks this very name a moment later; doing it here
@@ -514,15 +517,16 @@ pub fn exec_function_with_self_return_values(
                 // actually written back: the pre-change shape cloned every
                 // identifier argument's value just to ask what kind it was, and
                 // threw the clone away for every scalar.
-                let is_container = matches!(
-                    local_env.get(&param.name),
-                    Some(Value::Array(_) | Value::ByteArray(_) | Value::Dict(_) | Value::Object { .. } | Value::Tuple(_))
-                );
-                if is_container {
-                    if let Some(updated_arg) = local_env.get(&param.name).cloned() {
+                if let Some(updated_arg) = local_env.get(&param.name) {
+                    if matches!(
+                        updated_arg,
+                        Value::Array(_) | Value::ByteArray(_) | Value::Dict(_) | Value::Object { .. } | Value::Tuple(_)
+                    ) {
                         crate::perf_counters::bump(&crate::perf_counters::MECALL_STRING_ALLOCS, 1);
-                        outer_env.insert(var_name.clone(), updated_arg);
                     }
+                    crate::interpreter::interpreter_call::write_back_method_identifier_arg(
+                        outer_env, var_name, param, updated_arg, classes,
+                    );
                 }
             }
         }
@@ -544,6 +548,8 @@ pub fn exec_function_with_self_return_values(
         class: class_name.to_string(),
         fields: Arc::new(HashMap::new()),
     });
+    let updated_self =
+        crate::interpreter::interpreter_call::publish_method_receiver(receiver_snapshot, updated_self);
     Ok((result, updated_self))
 }
 

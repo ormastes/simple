@@ -104,3 +104,9 @@ bin/simple.exe was not touched.
 
 - ARM64 Stage-3 LLVM `native-build` checks pass on `seed_numeric_integer_f64_cast/main.spl`, `native_generic_tail_unwrap_record/main.spl`, `native_text_optional_unwrap_byte_at.spl`, and cold-cache `hello_native.spl` (`82s`, `Hello World`).
 - Remaining (`wait-verify`): Windows/MSVC host stage-chain rebuild from fixed seed + `run_case_s2new_mf8.ps1` (`c01`/`hello`/`var`).
+
+## Verification
+
+Verification: `sh scripts/check/check-native-smoke-fixture.shs --bin bin/release/x86_64-pc-windows-gnu/simple.exe --fixture test/04_smoke/native_text_optional_unwrap_byte_at.spl --expect 'PASS text_optional_unwrap_byte_at'`
+(PASS = native-build + run rc 0 with that stdout; a seed with the bug SEGVs rc 139 -> FAIL). Self-test: `sh scripts/check/check-native-smoke-fixture.shs --selftest`.
+Stage-2 closure additionally needs the `run_case_s2new_mf8.ps1` c01/hello/var rerun above; this command is the deployed-binary repro of the same miscompile.

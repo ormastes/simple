@@ -22,6 +22,8 @@ use app.browser.interactive_shell.{browser_run_interactive_shell}
 use app.browser.sandbox_status.{browser_sandbox_status, browser_sandbox_status_line}
 use app.browser.service.cli_dispatch.{cli_browser_is_semantic_command, cli_browser_semantic_dispatch}
 use app.browser.service.session_adapter.{browser_cli_page_url, browser_cli_live_page_dispatch}
+use app.browser.service.agent_steps_runner.{browser_run_agent_steps_cli}
+use app.browser.service.persistent_agent_session.{browser_agent_session_cli}
 use std.common.json.{json_escape_string}
 
 val TOOL_NAME = "Simple Browser"
@@ -63,6 +65,14 @@ fn main() -> i64:
     if sandbox.requested and not sandbox.jailed:
         browser_print_error(log_opts.log_mode, browser_sandbox_status_line(sandbox))
         return 1
+
+    # Headless LLM Agent Browser step runner (`simple browser run-steps ...`).
+    if args.len() > 0 and args[0] == "run-steps":
+        return browser_run_agent_steps_cli(args)
+
+    # Persistent headless agent session & attach-window handoff.
+    if args.len() > 0 and (args[0] == "session" or args[0] == "attach-window"):
+        return browser_agent_session_cli(args)
 
     # Backend-only (no window) semantic commands: `tabs`, `tab show`, `find`,
     # `node describe` against `--page <url>`, or the `--demo` broker.
@@ -171,7 +181,7 @@ fn print_help():
     print "  --open                        Launch the browser in a real GUI window (blocks until closed)"
     print "  --url=<url>                   Initial URL to open (default: {DEFAULT_URL})"
     print "  --backend=vulkan|directx|cpu|auto  Select 2D/GPU render backend (default: auto)"
-    print "  --theme=fluid_light|fluid_dark|aetheric_dark|aqua_light|auto  Select GUI theme"
+    print "  --theme=liquid_dark|liquid_light|aqua_light|aqua_dark|fluid_light|fluid_dark|aetheric_dark|auto  Select GUI theme"
     print "  --reduced-motion              Honor prefers-reduced-motion: reduce"
     print "  --bookmarks-file=<path>       Path to bookmarks.sdn store"
     print "  --export-bookmarks-json=<p>   Export bookmarks to JSON file"
@@ -180,6 +190,9 @@ fn print_help():
     print "  --sandbox-status              Report sandbox posture (jailed/unjailed) and exit"
     print ""
     print "Backend-only commands (no window; run `service-help` for the full list):"
+    print "  run-steps <script.sdn> [--format=sdn|json] [--headless-render=none|cpu|vulkan] [--capture=<png>]"
+    print "  session start|act|status|close [--profile <id>] [--socket <path>] [--page <url>] [--html <inline>] [--format=sdn|json]"
+    print "  attach-window [--socket <path>] [--session <id>] [--tab <tab_id>] [--theme <theme_id>] [--format=sdn|json]"
     print "  tabs|tab show <tab_id>|find --tab <tab_id>|node describe <tab_id> <id>  with --page <http(s) url> [--json]"
     print ""
     print "Environment:"
@@ -322,7 +335,7 @@ fn browser_parse_shell_config(args: [text]) -> Result<BrowserShellConfig, text>:
             url = args[i + 1]
             i = i + 2
         elif arg.starts_with("--ui-access-port="):
-            val p = arg.slice(17, arg.byte_len()).trim().to_i64() ?? -1
+            val p = arg.slice(17, arg.byte_len()).trim().to_int() ?? -1
             if p <= 0 or p > 65535:
                 return Err("invalid --ui-access-port value")
             ui_access_port = p.to_i32()
@@ -330,7 +343,7 @@ fn browser_parse_shell_config(args: [text]) -> Result<BrowserShellConfig, text>:
         elif arg == "--ui-access-port":
             if i + 1 >= args.len():
                 return Err("--ui-access-port requires a port number")
-            val p = args[i + 1].trim().to_i64() ?? -1
+            val p = args[i + 1].trim().to_int() ?? -1
             if p <= 0 or p > 65535:
                 return Err("invalid --ui-access-port value")
             ui_access_port = p.to_i32()

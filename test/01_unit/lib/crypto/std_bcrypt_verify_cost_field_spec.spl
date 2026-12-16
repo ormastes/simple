@@ -1,0 +1,51 @@
+# std.bcrypt must reject an unparseable or out-of-range cost field instead of
+# silently recomputing at cost 10.
+#
+# Guards doc/08_tracking/bug/db/std_bcrypt_verify_silent_cost10_fallback_2026-12-15.sdn.
+# No key schedule runs here: every case is rejected (or parsed) before any
+# derivation, so the cost-31 case is checked by parsing alone.
+
+"""
+## Purpose and audience
+Purpose: pin the bcrypt cost-field parser: exactly two ASCII digits in 4..31.
+Audience: crypto engineers who maintain src/lib/common/bcrypt.
+"""
+
+# @req: REQ-LIB-CREDENTIAL-KDF-UTF8-001
+
+use std.spec.*
+use std.bcrypt.verify.{bcrypt_verify, get_cost_from_hash, parse_cost_field}
+use std.bcrypt.utilities.{debug_hash, decode_cost}
+
+describe "std.bcrypt cost field":
+
+    it "parses every valid two-digit cost 04..31, including 16..31":
+        step("Verify: the cost field round-trips for the whole valid range")
+        expect(parse_cost_field("04")).to_equal(Some(4))
+        expect(parse_cost_field("15")).to_equal(Some(15))
+        expect(parse_cost_field("16")).to_equal(Some(16))
+        expect(parse_cost_field("31")).to_equal(Some(31))
+        expect(get_cost_from_hash("$2b$16$cVWp4XaNU8a4v1uMRum2SO026BWLIoQMD/TXg5uZV.0P.uO8m3YEm")).to_equal(Some(16))
+
+    it "rejects malformed and out-of-range cost fields":
+        step("Verify: no silent fallback to cost 10")
+        expect(parse_cost_field("03")).to_equal(None)
+        expect(parse_cost_field("32")).to_equal(None)
+        expect(parse_cost_field("4")).to_equal(None)
+        expect(parse_cost_field("004")).to_equal(None)
+        expect(parse_cost_field("1x")).to_equal(None)
+        expect(parse_cost_field("")).to_equal(None)
+        expect(get_cost_from_hash("$2b$zz$cVWp4XaNU8a4v1uMRum2SO026BWLIoQMD/TXg5uZV.0P.uO8m3YEm")).to_equal(None)
+
+    it "fails verification for a malformed cost":
+        step("Verify: bcrypt_verify returns false instead of hashing at cost 10")
+        # Hash field from the published pyca/bcrypt cost-4 vector, cost field corrupted.
+        expect(bcrypt_verify("Kk4DQuMMfZL9o", "$2b$1x$cVWp4XaNU8a4v1uMRum2SO026BWLIoQMD/TXg5uZV.0P.uO8m3YEm")).to_equal(false)
+        expect(bcrypt_verify("Kk4DQuMMfZL9o", "$2b$03$cVWp4XaNU8a4v1uMRum2SO026BWLIoQMD/TXg5uZV.0P.uO8m3YEm")).to_equal(false)
+
+    it "utilities share the strict cost parser":
+        step("Verify: decode_cost and debug_hash do not fall back to 10")
+        expect(decode_cost("16")).to_equal(Some(16))
+        expect(decode_cost("zz")).to_equal(None)
+        expect(debug_hash("$2b$04$cVWp4XaNU8a4v1uMRum2SO026BWLIoQMD/TXg5uZV.0P.uO8m3YEm")[1]).to_equal("Cost: 4")
+        expect(debug_hash("$2b$zz$cVWp4XaNU8a4v1uMRum2SO026BWLIoQMD/TXg5uZV.0P.uO8m3YEm")[1]).to_equal("Cost: invalid")

@@ -91,22 +91,22 @@ char* rt_hostname(void) {
     return core_host_strdup("localhost");
 }
 
-int64_t rt_unix_socket_connect(const char* path) {
+int64_t rt_unix_socket_connect(const uint8_t* path_ptr, uint64_t path_len) {
 #if defined(_WIN32)
-    (void)path;
+    (void)path_ptr; (void)path_len;
     return -1;
 #else
-    if (!path) return -1;
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0) return -1;
+    if (!path_ptr || path_len == 0) return -1;
     struct sockaddr_un address;
     memset(&address, 0, sizeof(address));
     address.sun_family = AF_UNIX;
-    if (strlen(path) >= sizeof(address.sun_path)) {
-        close(fd);
+    if (path_len >= sizeof(address.sun_path) || memchr(path_ptr, '\0', (size_t)path_len) != NULL) {
         return -1;
     }
-    memcpy(address.sun_path, path, strlen(path) + 1);
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    memcpy(address.sun_path, path_ptr, (size_t)path_len);
+    address.sun_path[path_len] = '\0';
     if (connect(fd, (struct sockaddr*)&address, sizeof(address)) != 0) {
         close(fd);
         return -1;
@@ -164,10 +164,24 @@ int64_t max(int64_t left, int64_t right) {
 
 /* rt_package_chmod canonical strong owner is runtime_package_chmod.c (shared by
  * the ordinary and core-C source lists since fa97ebcaa21). Keep a byte-identical
- * weak fallback here for pre-fa97ebcaa21 Stage-2 bootstrap producers
- * (rc-1.0.0-rc.76) whose compiled-in core-C list compiles this file without
- * runtime_package_chmod.c. Remove once rc.77+ is the minimum producer. */
-#if !defined(_MSC_VER) && !defined(SIMPLE_RUNTIME_PACKAGE_CHMOD_OWNER)
+ * weak fallback here for pre-fa97ebcaa21 Stage-2/3 bootstrap producers
+ * (rc-1.0.0-rc.75 / rc-1.0.0-rc.76) whose compiled-in core-C list compiles this
+ * file without runtime_package_chmod.c. Remove once rc.77+ is the minimum
+ * producer. */
+#if !defined(SIMPLE_RUNTIME_PACKAGE_CHMOD_OWNER)
+#if defined(_MSC_VER)
+#if defined(_M_IX86)
+#pragma comment(linker, "/alternatename:_rt_package_chmod=_core_c_weak_package_chmod_v1")
+#else
+#pragma comment(linker, "/alternatename:rt_package_chmod=core_c_weak_package_chmod_v1")
+#endif
+int32_t core_c_weak_package_chmod_v1(const uint8_t* path, uint64_t path_len, int32_t mode) {
+    (void)path;
+    (void)path_len;
+    (void)mode;
+    return 0;
+}
+#else
 __attribute__((weak)) int32_t rt_package_chmod(const uint8_t* path, uint64_t path_len, int32_t mode) {
 #if defined(_WIN32)
     (void)path;
@@ -182,6 +196,7 @@ __attribute__((weak)) int32_t rt_package_chmod(const uint8_t* path, uint64_t pat
     return chmod(buffer, (mode_t)mode) == 0 ? 0 : -1;
 #endif
 }
+#endif
 #endif
 
 /* Rest of the package_sffi.spl family (Rust twin: runtime value/sffi/package.rs).

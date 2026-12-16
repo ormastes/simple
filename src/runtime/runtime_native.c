@@ -15536,6 +15536,7 @@ int64_t rt_option_release_local(int64_t value) {
     RtCoreEnum* e = rt_core_as_enum(value);
     if (!e || e->enum_id != 1 || !(e->discriminant == 0 || e->discriminant == RT_DISC_SOME)) return 0;
     if (__atomic_load_n(&e->reserved2, __ATOMIC_RELAXED) & RT_ENUM_FLAG_RAW_F64_PAYLOAD) {
+        if (core_rc_is_rooted(e)) return 0;
         if (!rt_core_unregister_immortal_ptr(e)) return 0;
         free(e);
         return 1;
@@ -15544,7 +15545,7 @@ int64_t rt_option_release_local(int64_t value) {
     if (rt_enum_box_free(value) != 1) return 0;
     void* wide = rt_core_as_heap_int(payload);
     if (!wide) wide = rt_core_as_heap_uint(payload);
-    if (wide && rt_core_unregister_immortal_ptr(wide)) {
+    if (wide && !core_rc_is_rooted(wide) && rt_core_unregister_immortal_ptr(wide)) {
         free(wide);
     }
     return 1;
@@ -17974,7 +17975,7 @@ SPL_CORE_C_WEAK int64_t rt_remove(int64_t path_value) {
 #endif
 /* fsync worker rt_fsync_path: one body shared with runtime.c. */
 #include "runtime_file_fsync_impl.h"
-SPL_CORE_C_WEAK int rt_file_fsync(const uint8_t* path_ptr, uint64_t path_len) {
+SPL_CORE_C_WEAK bool rt_file_fsync(const uint8_t* path_ptr, uint64_t path_len) {
     char path[RT_TEXT_PATH_MAX];
     if (!rt_text_arg_to_path(path_ptr, path_len, path, sizeof(path))) return 0;
     return rt_fsync_path(path);
@@ -18478,6 +18479,26 @@ bool rt_file_unlock(int64_t handle) {
 #endif
 }
 
+/* Contract violations in rt_io_file_* RAISE (owner decision 2026-12-09, bug
+ * native_c_runtime_io_file_contract_sentinel_vs_raise_2026-12-09): a bad open
+ * mode, a negative fd, a bad seek whence, a negative SEEK_SET offset or a
+ * negative read size is a caller bug, not an OS failure. The seed interpreter
+ * (interpreter_extern/io_file.rs) and the self-hosted interpreter
+ * (interpreter_run_abi.spl) raise with the texts below; the C runtime has no
+ * catchable raise (rt_exception_throw is declared, never defined), so it
+ * panics. Genuine OS failures keep their -1 / NIL / false results. */
+static void rt_io_file_contract_raise(const char* msg) {
+    spl_panic(msg);
+}
+
+static void rt_io_file_require_fd(int64_t fd, const char* symbol) {
+    if (fd < 0) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "%s: argument 0 must be a valid file descriptor", symbol);
+        rt_io_file_contract_raise(msg);
+    }
+}
+
 /* Canonical descriptor provider for std.nogc_sync_mut.io.FileHandle. Mode
  * encoding matches runtime/src/value/sffi/file_io/io_file.rs exactly:
  * 0 read, 1 write/create/truncate, 2 read/write/create, 3 append/create. */
@@ -18490,7 +18511,12 @@ int64_t rt_io_file_open(const uint8_t* path_ptr, uint64_t path_len, int64_t mode
         case 1: flags = O_WRONLY | O_CREAT | O_TRUNC; break;
         case 2: flags = O_RDWR | O_CREAT; break;
         case 3: flags = O_WRONLY | O_CREAT | O_APPEND; break;
-        default: return -1;
+        default: {
+            char msg[96];
+            snprintf(msg, sizeof(msg), "rt_io_file_open: invalid mode %lld", (long long)mode);
+            rt_io_file_contract_raise(msg);
+            return -1;
+        }
     }
 #if defined(_WIN32)
     flags |= _O_BINARY;
@@ -18518,7 +18544,8 @@ int64_t rt_io_file_open_append(const uint8_t* path_ptr, uint64_t path_len) {
 /* Canonical FileHandle close ABI. The descriptor originates from
  * rt_io_file_open above; invalid descriptors fail closed. */
 bool rt_io_file_close(int64_t fd) {
-    if (fd < 0 || fd > INT_MAX) return false;
+    rt_io_file_require_fd(fd, "rt_io_file_close");
+    if (fd > INT_MAX) return false;
 #if defined(_WIN32)
     return _close((int)fd) == 0;
 #else
@@ -18645,11 +18672,13 @@ static int64_t io_file_read_all_impl(int64_t fd, bool binary_descriptor) {
 }
 
 int64_t rt_io_file_read_all(int64_t fd) {
+    rt_io_file_require_fd(fd, "rt_io_file_read_all");
     return io_file_read_all_impl(fd, false);
 }
 
 /* Only for a descriptor opened explicitly in binary mode by its caller. */
 int64_t rt_io_file_read_all_binary(int64_t fd) {
+    rt_io_file_require_fd(fd, "rt_io_file_read_all");
     return io_file_read_all_impl(fd, true);
 }
 
@@ -18673,8 +18702,13 @@ int64_t rt_io_file_read_all_binary(int64_t fd) {
  * io_file.rs::rt_io_file_read exactly: buffer sized to `size`, truncated to
  * the actual byte count returned. Empty (not NIL) at EOF; NIL on error. */
 int64_t rt_io_file_read(int64_t fd, int64_t size) {
-    if (fd < 0 || fd > INT_MAX) return rt_core_nil();
-    if (size < 0) return rt_core_nil();
+    rt_io_file_require_fd(fd, "rt_io_file_read");
+    if (size < 0) {
+        char msg[96];
+        snprintf(msg, sizeof(msg), "rt_io_file_read: size must be non-negative, got %lld", (long long)size);
+        rt_io_file_contract_raise(msg);
+    }
+    if (fd > INT_MAX) return rt_core_nil();
     uint64_t usize = (uint64_t)size;
     uint8_t* buf = NULL;
     if (usize != 0) {
@@ -18780,17 +18814,23 @@ bool rt_io_file_write_all(int64_t fd, const uint8_t* data_ptr, uint64_t data_len
 /* Seek. `whence`: 0 SEEK_SET, 1 SEEK_CUR, 2 SEEK_END. Returns the new
  * absolute position, or -1 on error. Matches io_file.rs::rt_io_file_seek. */
 int64_t rt_io_file_seek(int64_t fd, int64_t offset, int64_t whence) {
-    if (fd < 0 || fd > INT_MAX) return -1;
+    rt_io_file_require_fd(fd, "rt_io_file_seek");
     int native_whence;
     switch (whence) {
         case 0:
-            if (offset < 0) return -1;
+            if (offset < 0) rt_io_file_contract_raise("rt_io_file_seek: negative SEEK_SET offset");
             native_whence = SEEK_SET;
             break;
         case 1: native_whence = SEEK_CUR; break;
         case 2: native_whence = SEEK_END; break;
-        default: return -1;
+        default: {
+            char msg[96];
+            snprintf(msg, sizeof(msg), "rt_io_file_seek: invalid whence %lld", (long long)whence);
+            rt_io_file_contract_raise(msg);
+            return -1;
+        }
     }
+    if (fd > INT_MAX) return -1;
 #if defined(_WIN32)
     __int64 pos = _lseeki64((int)fd, offset, native_whence);
     return (pos < 0) ? -1 : (int64_t)pos;
@@ -20859,8 +20899,18 @@ static char* rt_core_text_arg_to_cstr(const uint8_t* ptr, uint64_t len) {
     return out;
 }
 
+/* An environment operand containing NUL must not alias its C-string prefix. */
+static char* rt_core_env_arg_to_cstr(const uint8_t* ptr, uint64_t len) {
+    char* out = rt_core_text_arg_to_cstr(ptr, len);
+    if (out && memchr(out, '\0', (size_t)len)) {
+        free(out);
+        return NULL;
+    }
+    return out;
+}
+
 /* Only file paths inherit the Windows /tmp mount. Environment keys and
- * values use rt_core_text_arg_to_cstr directly and must remain literal. */
+ * values use rt_core_env_arg_to_cstr and remain literal. */
 static char* rt_core_path_arg_to_cstr(const uint8_t* ptr, uint64_t len) {
 #if defined(_WIN32)
     if ((!ptr && len != 0) || len > SIZE_MAX - 1) return NULL;
@@ -20951,7 +21001,7 @@ static int64_t rt_env_get_cstr(const char* key) {
 #endif
 }
 int64_t rt_env_get(const uint8_t* key_ptr, uint64_t key_len) {
-    char* key = rt_core_text_arg_to_cstr(key_ptr, key_len);
+    char* key = rt_core_env_arg_to_cstr(key_ptr, key_len);
     int64_t result = rt_env_get_cstr(key);
     free(key);
     return result;
@@ -20968,10 +21018,10 @@ int64_t rt_env_get_raw(const uint8_t* key_ptr, uint64_t key_len) {
 }
 
 int64_t rt_env_get_value(int64_t key) {
-    char* name = rt_text_cstr_dup(key);
-    int64_t result = rt_env_get_cstr(name);
-    free(name);
-    return result;
+    const char* data;
+    size_t len;
+    if (!rt_text_view_abi(key, &data, &len)) return rt_core_nil();
+    return rt_env_get((const uint8_t*)data, (uint64_t)len);
 }
 
 SPL_BSS_SECTION("spl_lexer") static atomic_flag rt_lexer_source_lock = ATOMIC_FLAG_INIT;
@@ -21089,7 +21139,7 @@ int64_t rt_lexer_source_slice(int64_t start, int64_t end) {
 }
 
 int64_t rt_env_get_i64(const uint8_t* key_ptr, uint64_t key_len, int64_t default_value) {
-    char* key = rt_core_text_arg_to_cstr(key_ptr, key_len);
+    char* key = rt_core_env_arg_to_cstr(key_ptr, key_len);
     if (!key) return default_value;
     char* value = rt_env_owned(key);
     if (!value || value[0] == '\0') {
@@ -21122,8 +21172,8 @@ static bool rt_win_env_fits(const char* key, const char* value) {
 #endif
 
 bool rt_env_set(const uint8_t* key_ptr, uint64_t key_len, const uint8_t* value_ptr, uint64_t value_len) {
-    char* key = rt_core_text_arg_to_cstr(key_ptr, key_len);
-    char* value = rt_core_text_arg_to_cstr(value_ptr, value_len);
+    char* key = rt_core_env_arg_to_cstr(key_ptr, key_len);
+    char* value = rt_core_env_arg_to_cstr(value_ptr, value_len);
     if (!key || !value) {
         free(key);
         free(value);
@@ -21155,7 +21205,7 @@ bool rt_env_set(const uint8_t* key_ptr, uint64_t key_len, const uint8_t* value_p
  * SimpleOS cross-link could not resolve it. Signature is the (ptr,len) text
  * ABI, matching rt_env_set directly above: &[I64,I64] -> &[I8]. */
 int8_t rt_env_remove(const uint8_t* key_ptr, uint64_t key_len) {
-    char* key = rt_core_text_arg_to_cstr(key_ptr, key_len);
+    char* key = rt_core_env_arg_to_cstr(key_ptr, key_len);
     if (!key) return 0;
 #if defined(_WIN32)
     wchar_t* wide_key = native_env_widen(key);
@@ -23777,7 +23827,7 @@ int rt_dir_delete(const char* path) {
     return rt_dir_remove_all((const uint8_t*)path, (uint64_t)strlen(path)) ? 1 : 0;
 }
 
-int rt_dir_exists(const uint8_t* path_ptr, uint64_t path_len) {
+bool rt_dir_exists(const uint8_t* path_ptr, uint64_t path_len) {
     char path[RT_TEXT_PATH_MAX];
     if (!rt_text_arg_to_path(path_ptr, path_len, path, sizeof(path))) return 0;
     return rt_is_dir(path) ? 1 : 0;
@@ -25369,13 +25419,13 @@ int64_t rt_event_loop_register(int64_t h, int64_t fd, int64_t mode, int64_t toke
     return rc == 0 ? 1 : 0;
 }
 
-int64_t rt_event_loop_deregister(int64_t h, int64_t fd) {
+bool rt_event_loop_deregister(int64_t h, int64_t fd) {
     RtEvLoop* lp = rt_ev_loop(h);
-    if (!lp) return 0;
+    if (!lp) return false;
     if (fd >= 0 && fd < lp->cap) lp->regs[fd].set = 0;
     int rc = epoll_ctl(lp->epfd, EPOLL_CTL_DEL, (int)fd, NULL);
-    if (rc != 0 && errno == ENOENT) return 1;
-    return rc == 0 ? 1 : 0;
+    if (rc != 0 && errno == ENOENT) return true;
+    return rc == 0;
 }
 
 #if defined(_MSC_VER) && !defined(__clang__)
@@ -25406,13 +25456,13 @@ int64_t rt_event_loop_poll(int64_t h, int64_t max_events, int64_t timeout_ms) {
     return (int64_t)n;
 }
 
-int64_t rt_event_loop_close(int64_t h) {
+bool rt_event_loop_close(int64_t h) {
     RtEvLoop* lp = rt_ev_loop(h);
-    if (!lp) return 0;
+    if (!lp) return false;
     int rc = close(lp->epfd);
     free(lp->regs);
     free(lp);
-    return rc == 0 ? 1 : 0; /* bool ABI: Simple declares -> bool */
+    return rc == 0; /* bool ABI: Simple declares -> bool */
 }
 
 #elif defined(__APPLE__) || defined(__FreeBSD__)
@@ -25440,15 +25490,15 @@ int64_t rt_event_loop_register(int64_t kqfd, int64_t fd, int64_t mode, int64_t t
     return rc == 0 ? 1 : 0;
 }
 
-int64_t rt_event_loop_deregister(int64_t kqfd, int64_t fd) {
+bool rt_event_loop_deregister(int64_t kqfd, int64_t fd) {
     /* One change per call: with no event list kevent stops at the first
      * failing change, so a missing READ filter (mode 1) would leave WRITE. */
     static const int16_t filters[2] = { EVFILT_READ, EVFILT_WRITE };
-    int ok = 1;
+    bool ok = true;
     for (int i = 0; i < 2; i++) {
         struct kevent ev;
         EV_SET(&ev, (uintptr_t)fd, filters[i], EV_DELETE, 0, 0, NULL);
-        if (kevent((int)kqfd, &ev, 1, NULL, 0, NULL) != 0 && errno != ENOENT) ok = 0;
+        if (kevent((int)kqfd, &ev, 1, NULL, 0, NULL) != 0 && errno != ENOENT) ok = false;
     }
     return ok;
 }
@@ -25487,15 +25537,15 @@ int64_t rt_event_loop_poll(int64_t kqfd, int64_t max_events, int64_t timeout_ms)
     return (int64_t)out;
 }
 
-int64_t rt_event_loop_close(int64_t kqfd) {
-    return close((int)kqfd) == 0 ? 1 : 0; /* bool ABI */
+bool rt_event_loop_close(int64_t kqfd) {
+    return close((int)kqfd) == 0; /* bool ABI */
 }
 
 #else
 
 int64_t rt_event_loop_create(void) { return -1; }
 int64_t rt_event_loop_register(int64_t h, int64_t fd, int64_t mode, int64_t token, int64_t edge) { (void)h; (void)fd; (void)mode; (void)token; (void)edge; return 0; }
-int64_t rt_event_loop_deregister(int64_t h, int64_t fd) { (void)h; (void)fd; return 0; }
+bool rt_event_loop_deregister(int64_t h, int64_t fd) { (void)h; (void)fd; return false; }
 #if defined(_MSC_VER) && !defined(__clang__)
 static __declspec(thread) int64_t poll_results[256];
 static __declspec(thread) int64_t poll_ready[256];
@@ -25506,7 +25556,7 @@ static _Thread_local int64_t poll_ready[256];
 static _Thread_local int64_t poll_tokens[256];
 #endif
 int64_t rt_event_loop_poll(int64_t h, int64_t max, int64_t ms) { (void)h; (void)max; (void)ms; return 0; }
-int64_t rt_event_loop_close(int64_t h) { (void)h; return 0; } /* bool ABI: false */
+bool rt_event_loop_close(int64_t h) { (void)h; return false; } /* bool ABI: false */
 
 #endif
 
@@ -25527,9 +25577,9 @@ int64_t rt_event_loop_poll_get_token(int64_t index) {
 
 int64_t rt_kqueue_create(void) { return rt_event_loop_create(); }
 int64_t rt_kqueue_register(int64_t h, int64_t fd, int64_t m, int64_t token, int64_t edge) { return rt_event_loop_register(h, fd, m, token, edge); }
-int64_t rt_kqueue_deregister(int64_t h, int64_t fd) { return rt_event_loop_deregister(h, fd); }
+int64_t rt_kqueue_deregister(int64_t h, int64_t fd) { return rt_event_loop_deregister(h, fd) ? 1 : 0; }
 int64_t rt_kqueue_poll(int64_t h, int64_t max, int64_t ms) { return rt_event_loop_poll(h, max, ms); }
-int64_t rt_kqueue_close(int64_t h) { return rt_event_loop_close(h); }
+int64_t rt_kqueue_close(int64_t h) { return rt_event_loop_close(h) ? 1 : 0; }
 
 int64_t rt_iocp_create(void) { return -1; }
 int64_t rt_iocp_register(int64_t h, int64_t fd, int64_t m, int64_t token, int64_t edge) { (void)h; (void)fd; (void)m; (void)token; (void)edge; return -1; }
@@ -27817,11 +27867,12 @@ SPL_RT_TRAP1(rt_generator_next)
 SPL_RT_TRAP2(rt_future_create)
 SPL_RT_TRAP1(rt_future_await)
 
-/* ---- par (3) / actor (3) / wait: need a work scheduler and mailboxes ---- */
+/* ---- par (3) / actor (4) / wait: need a work scheduler and mailboxes ---- */
 SPL_RT_TRAP2(rt_par_map)
 SPL_RT_TRAP2(rt_par_filter)
 SPL_RT_TRAP3(rt_par_reduce)
 SPL_RT_TRAP2(rt_actor_spawn)
+SPL_RT_TRAP2(rt_actor_try_send)
 SPL_RT_TRAP1(rt_actor_join)
 int64_t rt_actor_recv(void) { rt_trap_unimplemented("rt_actor_recv"); return 0; }
 SPL_RT_TRAP1(rt_wait)

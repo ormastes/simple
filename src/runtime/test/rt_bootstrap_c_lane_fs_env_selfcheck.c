@@ -59,6 +59,11 @@
  * rt_array_* accessors. */
 typedef struct SplArray SplArray;
 
+extern int64_t rt_env_get(const uint8_t* key, uint64_t key_len);
+extern int64_t rt_env_get_value(int64_t key);
+extern int64_t rt_env_get_i64(const uint8_t* key, uint64_t key_len, int64_t default_value);
+extern bool rt_env_set(const uint8_t* key, uint64_t key_len, const uint8_t* value, uint64_t value_len);
+extern int8_t rt_env_remove(const uint8_t* key, uint64_t key_len);
 extern int64_t rt_env_home(void);
 extern int64_t rt_env_vars(void);
 extern int32_t rt_file_open(const uint8_t* path_ptr, uint64_t path_len, int32_t mode);
@@ -168,13 +173,61 @@ static char* read_string_value(int64_t handle, uint64_t* len_out) {
     return out;
 }
 
-int main(void) {
+static void check_environment_embedded_nul(void) {
+    static const uint8_t key[] = "SIMPLE_C_ENV_SELFCHECK_NUL";
+    static const uint8_t invalid_key[] = "SIMPLE_C_ENV_SELFCHECK_NUL\0suffix";
+    static const uint8_t value[] = "17";
+    static const uint8_t invalid_value[] = "42\0suffix";
+    CHECK(rt_env_set(key, sizeof(key) - 1, value, sizeof(value) - 1),
+          "environment setter accepts a valid key and value");
+    CHECK(rt_env_get_i64(key, sizeof(key) - 1, -1) == 17,
+          "valid environment key yields the stored number");
+    CHECK(rt_env_get(invalid_key, sizeof(invalid_key) - 1) == RT_TEST_NIL,
+          "embedded NUL in environment key returns nil");
+    CHECK(rt_env_get_i64(invalid_key, sizeof(invalid_key) - 1, -1) == -1,
+          "embedded NUL in numeric environment key returns the default");
+    CHECK(!rt_env_set(invalid_key, sizeof(invalid_key) - 1, value, sizeof(value) - 1),
+          "environment setter rejects embedded NUL in key");
+    CHECK(!rt_env_set(key, sizeof(key) - 1, invalid_value, sizeof(invalid_value) - 1),
+          "environment setter rejects embedded NUL in value");
+    CHECK(!rt_env_remove(invalid_key, sizeof(invalid_key) - 1),
+          "environment remover rejects embedded NUL in key");
+    CHECK(rt_env_get_i64(key, sizeof(key) - 1, -1) == 17,
+          "invalid environment operations preserve the valid variable");
+    CHECK(rt_env_remove(key, sizeof(key) - 1),
+          "environment remover accepts the valid key");
+}
+
+static void check_boxed_environment_key(void) {
+    static const uint8_t key[] = "SIMPLE_C_ENV_SELFCHECK_BOXED";
+    static const uint8_t invalid_key[] = "SIMPLE_C_ENV_SELFCHECK_BOXED\0suffix";
+    if (setenv((const char*)key, "boxed", 1) != 0) {
+        CHECK(false, "set up boxed environment lookup");
+        return;
+    }
+    int64_t key_boxed = rt_string_new(key, sizeof(key) - 1);
+    int64_t invalid_boxed = rt_string_new(invalid_key, sizeof(invalid_key) - 1);
+    char* value = read_string_value(rt_env_get_value(key_boxed), NULL);
+    CHECK(value && strcmp(value, "boxed") == 0, "boxed environment lookup reads a valid key");
+    free(value);
+    CHECK(rt_env_get_value(invalid_boxed) == RT_TEST_NIL,
+          "boxed environment lookup rejects embedded NUL in key");
+}
+
+int main(int argc, char** argv) {
+    if (argc == 2 && strcmp(argv[1], "--boxed-env-only") == 0) {
+        check_boxed_environment_key();
+        return failures != 0;
+    }
+    check_environment_embedded_nul();
+    if (argc == 2 && strcmp(argv[1], "--env-only") == 0) return failures != 0;
+    check_boxed_environment_key();
 #if defined(_WIN32)
     /* The checks below pin POSIX host semantics: /tmp paths, chmod mode bits,
      * `system("rm -rf ... && mkdir -p ...")`. Exit 77 = SKIP (not applicable
      * on this host), never a pass. */
     fputs("rt_bootstrap_c_lane_fs_env_selfcheck: POSIX-only checks (/tmp, mode bits, sh); skipped on Windows\n", stderr);
-    return 77;
+    return failures ? 1 : 77;
 #endif
     /* ---- rt_env_home: reflects a real, just-set HOME ---- */
     setenv("HOME", "/tmp/rt_selfcheck_home", 1);

@@ -31,7 +31,13 @@ set -u
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 HARNESS="$ROOT/test/harness/rt_clear_receiver_dispatch_harness.c"
-STUBS="$ROOT/test/harness/rt_clear_harness_stubs.c"
+# runtime_native.c includes unrelated entry points owned by other runtime
+# units. Discard unused sections so every live reference must resolve.
+. "$ROOT/scripts/lib/host.shs"
+case $(host_os 2>/dev/null || :) in
+    macos) strip_unused=-Wl,-dead_strip ;;
+    *) strip_unused=-Wl,--gc-sections ;;
+esac
 RUNTIME="$ROOT/src/runtime/runtime_native.c"
 WORK="${TMPDIR:-/tmp}/rt_clear_dispatch_guard.$$"
 SELFTEST=0
@@ -55,7 +61,7 @@ if [ -z "$CC" ]; then
     exit 2
 fi
 
-for f in "$HARNESS" "$STUBS" "$RUNTIME"; do
+for f in "$HARNESS" "$RUNTIME"; do
     if [ ! -f "$f" ]; then
         printf 'ERROR — nothing was checked (missing %s)\n' "$f"
         exit 2
@@ -64,7 +70,7 @@ done
 
 mkdir -p "$WORK" || { printf 'ERROR — nothing was checked (cannot create %s)\n' "$WORK"; exit 2; }
 
-CFLAGS="-O1 -g -std=gnu11 -D_GNU_SOURCE -w"
+CFLAGS="-O1 -g -ffunction-sections -fdata-sections -std=gnu11 -D_GNU_SOURCE -w"
 LDLIBS="-lm -lpthread -ldl"
 
 # ---------------------------------------------------------------- selftest ---
@@ -86,16 +92,14 @@ if [ "$SELFTEST" -eq 1 ]; then
         printf 'ERROR — nothing was checked (selftest could not locate the rt_clear Dict arm; source has moved)\n'
         exit 2
     fi
-    # Everything else the runtime #includes must come from the real tree.
-    for extra in "$ROOT/src/runtime"/*.h; do
-        [ -f "$extra" ] && cp "$extra" "$ABL/src/runtime/"
-    done
-    cp "$HARNESS" "$STUBS" "$ABL/test/harness/"
-    "$CC" $CFLAGS -o "$ABL/h" "$ABL/test/harness/$(basename "$HARNESS")" \
-        "$ABL/test/harness/$(basename "$STUBS")" $LDLIBS >"$ABL/build.log" 2>&1
+    # Resolve nested runtime headers against the same tree as the control.
+    cp "$HARNESS" "$ABL/test/harness/" || exit 2
+    "$CC" $CFLAGS "$strip_unused" -iquote "$ROOT/src/runtime" -o "$ABL/h" \
+        "$ABL/test/harness/$(basename "$HARNESS")" $LDLIBS >"$ABL/build.log" 2>&1
     BUILD_RC=$?
     if [ "$BUILD_RC" -ne 0 ]; then
         printf 'ERROR — nothing was checked (selftest ablated build failed; see %s)\n' "$ABL/build.log"
+        cat "$ABL/build.log"
         exit 2
     fi
     "$ABL/h" >"$ABL/out.txt" 2>&1
@@ -108,7 +112,7 @@ if [ "$SELFTEST" -eq 1 ]; then
 fi
 
 # ------------------------------------------------------------------- scan ----
-"$CC" $CFLAGS -o "$WORK/h" "$HARNESS" "$STUBS" $LDLIBS >"$WORK/build.log" 2>&1
+"$CC" $CFLAGS "$strip_unused" -o "$WORK/h" "$HARNESS" $LDLIBS >"$WORK/build.log" 2>&1
 BUILD_RC=$?
 if [ "$BUILD_RC" -ne 0 ]; then
     printf 'ERROR — nothing was checked (harness build failed; see %s)\n' "$WORK/build.log"

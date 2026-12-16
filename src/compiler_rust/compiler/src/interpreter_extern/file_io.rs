@@ -1203,6 +1203,12 @@ pub fn rt_process_last_child_peak_rss_kib(_args: &[Value]) -> Result<Value, Comp
     Ok(Value::Int(simple_runtime::child_peak_rss::rt_process_last_child_peak_rss_kib()))
 }
 
+/// Peak commit KiB (Windows PeakPagefileUsage) of the same child, or -1 when
+/// it was not measured (always -1 on unix).
+pub fn rt_process_last_child_peak_commit_kib(_args: &[Value]) -> Result<Value, CompileError> {
+    Ok(Value::Int(simple_runtime::child_peak_rss::rt_process_last_child_peak_commit_kib()))
+}
+
 /// User+system CPU ms of the same child, or -1 when it was not measured.
 pub fn rt_process_last_child_cpu_ms(_args: &[Value]) -> Result<Value, CompileError> {
     Ok(Value::Int(simple_runtime::child_peak_rss::rt_process_last_child_cpu_ms()))
@@ -4290,6 +4296,29 @@ pub fn rt_workspace_storage_fail_closed_text(_args: &[Value]) -> Result<Value, C
 
 pub fn rt_getpid(_args: &[Value]) -> Result<Value, CompileError> {
     Ok(Value::Int(std::process::id() as i64))
+}
+
+pub fn rt_getppid(_args: &[Value]) -> Result<Value, CompileError> {
+    Ok(Value::Int(simple_runtime::value::rt_getppid()))
+}
+
+/// `rt_parent_watchdog_start(expected_ppid: i64, interval_ms: i64) -> i64`
+pub fn rt_parent_watchdog_start(args: &[Value]) -> Result<Value, CompileError> {
+    let int_at = |i: usize| -> Result<i64, CompileError> {
+        match args.get(i) {
+            Some(Value::Int(n)) => Ok(*n),
+            _ => {
+                let ctx = ErrorContext::new()
+                    .with_code(codes::TYPE_MISMATCH)
+                    .with_help("rt_parent_watchdog_start(expected_ppid: i64, interval_ms: i64)");
+                Err(CompileError::semantic_with_context(
+                    "rt_parent_watchdog_start expects two i64 arguments".to_string(),
+                    ctx,
+                ))
+            }
+        }
+    };
+    Ok(Value::Int(simple_runtime::value::rt_parent_watchdog_start(int_at(0)?, int_at(1)?)))
 }
 
 /// Host target architecture code for backend selection:

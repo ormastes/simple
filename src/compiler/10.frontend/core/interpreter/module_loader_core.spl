@@ -756,6 +756,8 @@ fn load_module(module_name: text, current_file: text) -> i64:
             if not eval_had_error:
                 val dependency_path = resolve_module_path(dependency_module, resolved_path)
                 print "error: module dependency failed: {module_name} -> {dependency_module} ({dependency_path})"
+            # Failed provisional loads must not be returned as cached successes.
+            val _ = interp_unload_module(module_name)
             _module_load_depth = _module_load_depth - 1
             return 0
         dependency_index = dependency_index + 1
@@ -776,6 +778,7 @@ fn load_module(module_name: text, current_file: text) -> i64:
                 module_clear_in_flight(resolved_path)
                 eval_toplevel_owner = init_saved_owner
                 print "error: module initialization failed: {module_name} ({resolved_path})"
+                val _ = interp_unload_module(module_name)
                 _module_load_depth = _module_load_depth - 1
                 return 0
     eval_toplevel_owner = init_saved_owner
@@ -832,10 +835,10 @@ fn load_module_selective(module_name: text, imported_names: [text], current_file
         val existing_owner_file = module_get_file_path(module_name)
         if module_check_circular_value_import(module_name, existing_owner_file, imported_names, current_file):
             return 0
-        for existing_imported_name in imported_names:
-            func_import_binding_register(current_file, existing_imported_name, existing_owner_file)
         if check_unprovided_use_names(module_name, existing_owner_file, imported_names, current_file, strict_use_enabled()):
             return 0
+        for existing_imported_name in imported_names:
+            func_import_binding_register(current_file, existing_imported_name, existing_owner_file)
         return 1
 
     # Full load FIRST. The requested module's own definitions must win.
@@ -850,17 +853,17 @@ fn load_module_selective(module_name: text, imported_names: [text], current_file
         val owner_file = module_get_file_path(module_name)
         if module_check_circular_value_import(module_name, owner_file, imported_names, current_file):
             return 0
-        for imported_name in imported_names:
-            func_import_binding_register(current_file, imported_name, owner_file)
         if check_unprovided_use_names(module_name, owner_file, imported_names, current_file, strict_use_enabled()):
             return 0
+        for imported_name in imported_names:
+            func_import_binding_register(current_file, imported_name, owner_file)
         return 1
 
     # Fallback (module file unresolvable only): if every requested name is
     # already registered, treat them as built-ins and accept the import.
     # Under critical (import_admission_set_deny(true)) this fallback is
     # forbidden.
-    if _import_admission_deny:
+    if _import_admission_deny or file_exists(resolve_module_path(module_name, current_file)):
         return 0
     var all_available = true
     for name in imported_names:

@@ -204,6 +204,19 @@ impl<'a> MirLowerer<'a> {
             let reg = self.lower_expr_kind(expr)?;
             return self.copy_stored_array(reg);
         }
+        // A value-struct place stored or rebound, whose array fields the copy
+        // that stores it must give private buffers (`decide_struct`).
+        if !self.struct_array_copies.is_empty() {
+            if let Some(paths) = self.struct_array_copies.get(&key).cloned() {
+                let reg = self.lower_expr_kind(expr)?;
+                let mut place = format!("{:?}", expr.kind);
+                place.truncate(160);
+                let ty = self.type_registry.and_then(|r| r.get_type_name(expr.ty)).unwrap_or("?").to_owned();
+                self.pending_struct_array_copies
+                    .insert(reg, (paths, format!("{ty} {place}")));
+                return Ok(reg);
+            }
+        }
         if !pending && !temp && !arg_temp && !text_receiver {
             return self.lower_expr_kind(expr);
         }
@@ -438,7 +451,7 @@ impl<'a> MirLowerer<'a> {
             } => self.lower_if_expr(condition, then_branch, else_branch, expr_ty),
             HirExprKind::Block(stmts) => self.lower_block_expr(stmts, expr_ty),
             HirExprKind::UnsafeBlock { statements, .. } => self.lower_block_expr(statements, expr_ty),
-            HirExprKind::LetIn { local_idx, value, body } => self.lower_let_in_expr(*local_idx, value, body),
+            HirExprKind::LetIn { local_idx, value, body } => self.lower_let_in_expr(*local_idx, value, body, expr_ty),
         }
     }
 }

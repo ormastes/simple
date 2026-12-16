@@ -4242,6 +4242,17 @@ static int pov4_apply_deadlines(Pov4Slot* owner, int cancel_requested) {
     int due_term = cancel_requested || (core->execution_deadline_ns > 0 &&
         now_ns >= core->execution_deadline_ns);
     if (cancel_requested) owned_arm_unlimited_cleanup(core, now_ns, 1);
+    /* wait4 may have succeeded while the bounded poll crossed its deadline.
+     * Use the first wait observation, never the later stream drain time.
+     * A reaped leader must not be signalled or reported as signalled. */
+    if (core->reaped && !cancel_requested && !core->term_attempted &&
+            core->execution_deadline_ns > 0 &&
+            core->leader_waited_ns >= core->execution_deadline_ns &&
+            owner->words[POV4_FAILURE_PHASE] == 0) {
+        owner->words[POV4_FAILURE_PHASE] = POV4_FAIL_EXECUTION;
+        owner->words[POV4_FAILURE_REASON] = POV4_REASON_EXEC_DEADLINE;
+        owner->words[POV4_ERRNO] = ETIMEDOUT;
+    }
     if (!core->reaped && due_term && !core->term_attempted) {
         core->term_attempted = 1;
         enum Pov4SignalOutcome signal_outcome =

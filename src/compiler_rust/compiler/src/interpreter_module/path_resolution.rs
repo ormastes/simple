@@ -449,6 +449,15 @@ fn find_workspace_boundary(start: &Path) -> Option<PathBuf> {
     result
 }
 
+/// `abs` relative to its enclosing repository/workspace root
+/// ([`find_workspace_boundary`]); `None` outside any repository. Lets a
+/// test-file check look at the project-relative path, so a checkout that
+/// itself lives under some `/test/` directory does not exempt product code.
+pub(super) fn workspace_relative_path(abs: &Path) -> Option<PathBuf> {
+    let root = find_workspace_boundary(abs.parent()?)?;
+    abs.strip_prefix(&root).ok().map(Path::to_path_buf)
+}
+
 /// True when `current` is the last directory an ancestor climb started at
 /// `boundary_start` may examine.
 fn at_search_boundary(current: &Path, boundary: &Option<PathBuf>) -> bool {
@@ -1216,7 +1225,7 @@ fn resolve_module_path_uncached_with(
 mod tests {
     use super::{
         compute_cache_key, find_numbered_dir, find_workspace_boundary, normalize_base_dir, preferred_stdlib_variant,
-        resolve_module_path, resolve_module_path_for_importer,
+        resolve_module_path, resolve_module_path_for_importer, workspace_relative_path,
     };
     use simple_simd::{host_cpu_config, reset_host_cpu_config_cache_for_tests, HostCpuConfig, SimdTier};
     use std::fs;
@@ -1844,5 +1853,28 @@ mod tests {
         let resolved =
             resolve_module_path_for_importer(&parts, &root.join("src/lib/nogc_sync_mut/zzself"), Some(&only)).unwrap();
         assert_eq!(fs::canonicalize(&resolved).unwrap(), fs::canonicalize(&only).unwrap());
+    }
+
+    /// A checkout living under some `/test/` directory: the project-relative
+    /// path of a product file has no `test/` component, while a real test
+    /// file of that checkout keeps one
+    /// (interpreter_private_fn_test_exemption_relative_importer_2026-12-15).
+    #[test]
+    fn workspace_relative_path_ignores_directories_above_the_checkout() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("test").join("simple");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("src/lib")).unwrap();
+        std::fs::create_dir_all(repo.join("test/unit")).unwrap();
+        let product = repo.join("src/lib/a.spl");
+        let spec = repo.join("test/unit/a_spec.spl");
+        std::fs::write(&product, "").unwrap();
+        std::fs::write(&spec, "").unwrap();
+        let rel = workspace_relative_path(&product).expect("inside the checkout");
+        assert_eq!(rel, Path::new("src/lib/a.spl"));
+        assert!(!super::super::module_loader::is_test_caller(&rel.to_string_lossy()));
+        assert!(super::super::module_loader::is_test_caller(&product.to_string_lossy()), "absolute path would wrongly match");
+        let rel_spec = workspace_relative_path(&spec).expect("inside the checkout");
+        assert!(super::super::module_loader::is_test_caller(&rel_spec.to_string_lossy()));
     }
 }

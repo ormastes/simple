@@ -40,3 +40,7 @@ MIR and native AOT owners remain unchanged.
 
 Related older records cover an eprint stub, query diagnostics, and progress
 codegen failure; none identifies this exact run/eval output-policy defect.
+
+## Wave 10 Lane 2 Prevention Spec (2026-12-15)
+
+- Authored 2nd distinct integration prevention spec `test/02_integration/compiler/interpret_stdout_isolation_prevention_spec.spl` alongside `test/01_unit/compiler/interpret_output_policy_spec.spl`; queued in `p4_manifest.json` for rebuilt `P4` Stage-4 full CLI `-c "print 6 * 7"` verification.

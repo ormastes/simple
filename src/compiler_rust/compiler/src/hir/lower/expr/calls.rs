@@ -1534,6 +1534,7 @@ impl Lowerer {
         let mut args_hir = if args_hir.iter().any(|a| {
             matches!(a.kind, HirExprKind::Local(i) if ctx.narrowed_view_payloads.contains_key(&i))
                 || self.guarded_sequence_inner(a, ctx).is_some()
+                || self.guarded_payload_inner(a, ctx).is_some()
         })
             && args.iter().all(|a| a.name.is_none() && !matches!(a.value, Expr::Spread(_)))
         {
@@ -1750,23 +1751,38 @@ impl Lowerer {
                 Expr::Identifier(n) => n.as_str(),
                 _ => "?",
             };
-            // Only now do named arguments have the same order as the slots.
-            if (!ctx.presence_guarded.is_empty() || !ctx.narrowed_view_payloads.is_empty())
-                && args.iter().any(|a| a.name.is_some())
-            {
-                for (arg, slot) in args_hir.iter_mut().zip(&slot_types) {
+            // The name row above drops a declared `?`; a forward callee's
+            // `x: T?` slot accepts an unguarded `T?` binding.
+            let is_forward_callee = !matches!(self.module.types.get(func_hir.ty), Some(HirType::Function { .. }));
+            let optional_slots: Vec<bool> = match (callee, &func_hir.kind) {
+                (Expr::Identifier(_), HirExprKind::Global(symbol)) if is_forward_callee => {
+                    self.fn_param_optional_slots.get(symbol).cloned().unwrap_or_default()
+                }
+                _ => Vec::new(),
+            };
+            // Only now do named arguments (and forward-declared callees) have
+            // the same order as the slots.
+            if !ctx.presence_guarded.is_empty() || !ctx.narrowed_view_payloads.is_empty() {
+                for (i, (arg, slot)) in args_hir.iter_mut().zip(&slot_types).enumerate() {
                     if let Some(ty) = slot {
-                        if matches!(arg.kind, HirExprKind::Local(i) if ctx.narrowed_view_payloads.contains_key(&i))
+                        if matches!(arg.kind, HirExprKind::Local(idx) if ctx.narrowed_view_payloads.contains_key(&idx))
                             || self.guarded_sequence_inner(arg, ctx).is_some()
+                            || self.guarded_payload_inner(arg, ctx).is_some()
                         {
-                            *arg = self.narrowed_value_for_slot(arg.clone(), *ty, ctx);
+                            *arg = if is_forward_callee && optional_slots.get(i).copied().unwrap_or(false) {
+                                Self::narrowed_view_retarget(arg.clone(), true, ctx)
+                            } else {
+                                self.narrowed_value_for_slot(arg.clone(), *ty, ctx)
+                            };
                         }
                     }
                 }
             }
             for (i, (arg, pty)) in args_hir.iter().zip(slot_types.iter()).enumerate() {
                 if let Some(pty) = pty {
-                    self.check_optional_binding_argument(arg, *pty, callee_name, i, ctx)?;
+                    if !optional_slots.get(i).copied().unwrap_or(false) {
+                        self.check_optional_binding_argument(arg, *pty, callee_name, i, ctx)?;
+                    }
                     self.reject_callable_for_enum_slot(*pty, arg, &format!("argument {} of `{callee_name}`", i + 1))?;
                     self.reject_float_for_int_slot(*pty, arg, &format!("argument {} of `{callee_name}`", i + 1))?;
                     self.reject_out_of_range_literal(*pty, arg, &format!("argument {} of `{callee_name}`", i + 1))?;
@@ -1844,6 +1860,7 @@ impl Lowerer {
         if ctx.unsafe_depth != 0
             || self.module.types.optional_inner(arg.ty) != Some(expected)
             || ctx.presence_guarded.contains(&index)
+            || ctx.narrowed_view_payloads.contains_key(&index)
             || !ctx.locals.get(index).is_some_and(|local| local.mutability == simple_parser::ast::Mutability::Immutable)
         {
             return Ok(());

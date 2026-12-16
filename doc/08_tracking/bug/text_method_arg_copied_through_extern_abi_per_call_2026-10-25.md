@@ -1,6 +1,6 @@
 # `content.index_of(...)` copies `content` through the extern text ABI per call (2026-10-25)
 
-Status: wait-verify (MIR lowering fix landed; Stage-3 native RSS verification pending)
+Status: CLOSED (verified 2026-12-15 on rc-1.0.0-rc.74 `da3618d33f`)
 work/p3fix-g2lineend (`_driver_line_end`). Compiler root fix not written.
 
 ## Symptom
@@ -67,3 +67,8 @@ and rerun the 1.17 MB / 20,000-line repro (target RSS < 50 MB).
 - **Specs (`bin/local/simple --mode=interpreter`):**
   - `test/01_unit/compiler/50.mir/text_method_arg_extern_abi_no_copy_spec.spl`: `8 passed, 0 failed`.
   - `test/01_unit/compiler/driver/driver_line_end_spec.spl`: `2 passed, 0 failed`.
+
+## Verification & Closure 2026-12-15 (Wave 9 Lane 2 — `rc-74` aarch64)
+- Fix commit `74bf9d08fe0` is an ancestor of `da3618d33f3e1bd44482cfab9abe8398bf0c1505` (`rc-74` sha256 `ffd2e43618884402d13a46895a3d9c4369015f5a6ecba1900bdc92e72235f857`); `0` workarounds remain in `src/` (`_driver_line_end` at `src/compiler/80.driver/driver_entry_closure_core.spl:899-910` calls `content.index_of("\n", start)` directly).
+- Native `rc-74` LLVM `--entry-closure` 20,000-line / 1,228,889-byte `index_of("\n", start)` probe PASS: `BUILD_RC=0`, `RUN_RC=0`, `0.01s`, max RSS `4580` KB (< 50 MB target).
+- Interpreter specs PASS: `test/01_unit/compiler/50.mir/text_method_arg_extern_abi_no_copy_spec.spl` (`8/8`) and `test/01_unit/compiler/driver/driver_line_end_spec.spl` (`2/2`).

@@ -1,6 +1,6 @@
 # Taskbar pin persistence was not transactional
 
-- **Status:** wait-verify (was: fixed; live native persistence evidence blocked by VFS global lowering)
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/b2f92d4c76f1b8f338e09bfb4671c703a7bcdc07/doc/08_tracking/bug/db/wm_taskbar_pin_persistence_transaction_2026-07-29.sdn)
 - **Affected owner:** `DesktopShell.pin_app` / `DesktopShell.unpin_app`
 
 ## Root cause

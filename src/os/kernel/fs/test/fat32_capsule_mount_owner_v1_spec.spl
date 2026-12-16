@@ -1,4 +1,4 @@
-use std.spec.{describe, it, expect, fail, pass_do_nothing, step}
+use std.spec.{describe, it, expect, step}
 use std.fs_driver.block_device.{BlockDevice}
 use os.kernel.fs.fat32.{
     Fat32Filesystem, FileHandle, fat32_mount_publish, fat32_mount_clear
@@ -96,10 +96,8 @@ describe "transactional FAT32 capsule mount owner":
         expect(snapshot.root_bytes).to_equal(512)
         expect(snapshot.recoverable_replace).to_be(false)
         val operation = fat32_capsule_mount_acquire_v1(mount).unwrap()
-        match fat32_capsule_mount_close_v1(mount):
-            Err(Fat32CapsuleMountErrorV1.Busy):
-                pass_do_nothing("a live operation prevents publication withdrawal")
-            _: fail("close crossed a live FAT32 operation")
+        # a live operation prevents publication withdrawal
+        expect(fat32_capsule_mount_close_v1(mount).unwrap_err()).to_equal(Fat32CapsuleMountErrorV1.Busy)
         expect(fat32_capsule_mount_read_v1(operation, 0u64).unwrap()[510]).to_equal(0x55u8)
         fat32_capsule_mount_release_v1(operation).unwrap()
         val receipt = fat32_capsule_mount_close_v1(mount).unwrap()
@@ -121,10 +119,8 @@ describe "transactional FAT32 capsule mount owner":
         val operation = fat32_capsule_mount_acquire_v1(mount).unwrap()
         val copied = operation
         fat32_capsule_mount_release_v1(operation).unwrap()
-        match fat32_capsule_mount_read_v1(copied, 0u64):
-            Err(Fat32CapsuleMountErrorV1.StaleOperation):
-                pass_do_nothing("the canonical slot invalidates receipt copies")
-            _: fail("a copied operation dispatched after release")
+        # the canonical slot invalidates receipt copies
+        expect(fat32_capsule_mount_read_v1(copied, 0u64).unwrap_err()).to_equal(Fat32CapsuleMountErrorV1.StaleOperation)
         fat32_capsule_mount_close_v1(mount).unwrap()
         block_backend_capsule_teardown_v1(capsule).unwrap()
         block_device_identity_unmount_v1(identity).unwrap()
@@ -135,11 +131,9 @@ describe "transactional FAT32 capsule mount owner":
         val capsule = block_backend_capsule_register_v1(
             Fat32CapsuleTestDeviceV1(boot: zero_sector_v1()),
             identity, binding).unwrap()
-        match fat32_capsule_mount_publish_v1(
-            capsule.seal(), identity, binding, 81003u64):
-            Err(Fat32CapsuleMountErrorV1.InvalidGeometry):
-                pass_do_nothing("invalid BPB candidate never reaches publication")
-            _: fail("invalid geometry mounted")
+        # invalid BPB candidate never reaches publication
+        expect(fat32_capsule_mount_publish_v1(
+            capsule.seal(), identity, binding, 81003u64).unwrap_err()).to_equal(Fat32CapsuleMountErrorV1.InvalidGeometry)
         expect(fat32_capsule_mount_snapshot_v1().mounted).to_be(false)
         block_backend_capsule_teardown_v1(capsule).unwrap()
         block_device_identity_unmount_v1(identity).unwrap()
@@ -152,20 +146,16 @@ describe "transactional FAT32 capsule mount owner":
             identity, binding).unwrap()
         val mount = fat32_capsule_mount_publish_v1(
             capsule.seal(), identity, binding, 81004u64).unwrap()
-        match fat32_capsule_mount_publish_v1(
-            capsule.seal(), identity, binding, 81004u64):
-            Err(Fat32CapsuleMountErrorV1.Busy):
-                pass_do_nothing("the owner admits only one mount transaction")
-            _: fail("a second publisher replaced the active tuple")
+        # the owner admits only one mount transaction
+        expect(fat32_capsule_mount_publish_v1(
+            capsule.seal(), identity, binding, 81004u64).unwrap_err()).to_equal(Fat32CapsuleMountErrorV1.Busy)
         var operations = []
         var i: i32 = 0
         while i < 64:
             operations.push(fat32_capsule_mount_acquire_v1(mount).unwrap())
             i = i + 1
-        match fat32_capsule_mount_acquire_v1(mount):
-            Err(Fat32CapsuleMountErrorV1.CapacityExhausted):
-                pass_do_nothing("the operation table is bounded")
-            _: fail("operation admission exceeded its fixed capacity")
+        # the operation table is bounded
+        expect(fat32_capsule_mount_acquire_v1(mount).unwrap_err()).to_equal(Fat32CapsuleMountErrorV1.CapacityExhausted)
         i = 0
         while i < operations.len():
             fat32_capsule_mount_release_v1(operations[i]).unwrap()

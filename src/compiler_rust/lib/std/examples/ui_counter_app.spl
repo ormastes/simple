@@ -1,190 +1,155 @@
-# Counter App Example
-#
-# Demonstrates the widget system integrated with the existing async TUI renderer.
-#
-# Features:
-# - Builder pattern widgets (Column, Row, Button, Text)
-# - Reactive state management
-# - Event handling
-# - Integration with async RenderBackend
-#
-# Run with:
-#   ./target/debug/simple simple/std_lib/examples/ui_counter_app.spl
+# Interactive widget demo. Run from the repository root with
+# bin/simple run src/compiler_rust/lib/std/examples/ui_counter_app.spl
+use std.io_runtime.{time_now_monotonic_ms}
+use std.sffi.platform.{platform_name_raw}
+use std.common.ui.builder.{column, row, button, text_widget}
+use std.common.ui.widget.{WidgetNode}
+use std.nogc_sync_mut.tui.terminal.{
+    terminal_enter_raw_mode, terminal_exit_raw_mode, terminal_read_byte,
+    terminal_install_recovery, terminal_stdout_is_tty,
+    terminal_read_stdin_timeout, terminal_write, terminal_flush,
+    terminal_enter_alt_screen, terminal_exit_alt_screen,
+    terminal_hide_cursor, terminal_show_cursor, terminal_clear_screen
+}
+use app.llm_caret.workbench.mouse_router.{
+    CaretMouseButtonV1, CaretMouseKindV1, decode_sgr_mouse_bytes_v1
+}
 
-use core.*
-use ui.widget.*
-use ui.layout.*
-use ui.interactive.*
-use ui.display.*
-use ui.state.*
-use ui.widget_renderer.*
-use ui.tui.renderer.*
-use ui.renderer.*
+class CounterState:
+    count: i64
+    step: i64
 
-# Counter application state
-struct CounterState:
-    count: State[i32]
-    step: State[i32]
-
-impl CounterState:
     static fn new() -> CounterState:
-        return CounterState {
-            count: State::new(0),
-            step: State::new(1)
-        }
+        CounterState(count: 0, step: 1)
 
-    fn increment():
-        val current = self.count.get()
-        val step_val = self.step.get()
-        self.count.set(current + step_val)
+    me apply(key: i64) -> bool:
+        if key == 43 or key == 61:      # + =
+            self.count = self.count + self.step
+        elif key == 45 or key == 95:    # - _
+            self.count = self.count - self.step
+        elif key == 114 or key == 82:   # r R
+            self.count = 0
+        elif key == 49:
+            self.step = 1
+        elif key == 53:
+            self.step = 5
+        elif key == 48:
+            self.step = 10
+        key < 0 or key == 3 or key == 27 or key == 113 or key == 81
 
-    fn decrement():
-        val current = self.count.get()
-        val step_val = self.step.get()
-        self.count.set(current - step_val)
+fn build_counter_ui(state: CounterState) -> WidgetNode:
+    column("counter", [
+        text_widget("counter-title", "Counter App Demo"),
+        text_widget("counter-value", "Current Count: {state.count}"),
+        row("counter-controls", [
+            button("counter-minus", "[-]", "-"),
+            button("counter-reset", "[Reset]", "r"),
+            button("counter-plus", "[+]", "+")
+        ]),
+        text_widget("counter-step", "Step Size: {state.step}"),
+        row("counter-steps", [
+            button("counter-one", "[1]", "1"),
+            button("counter-five", "[5]", "5"),
+            button("counter-ten", "[10]", "0")
+        ]),
+        text_widget("counter-help", "+/- change   r reset   1/5/0 step   q/Esc quit")
+    ])
 
-    fn reset():
-        self.count.set(0)
+struct CounterHit:
+    x: i64
+    y: i64
+    width: i64
+    key: i64
 
-    fn set_step(new_step: i32):
-        self.step.set(new_step)
+struct CounterFrame:
+    output: text
+    hits: [CounterHit]
 
-# Build counter UI
-fn build_counter_ui(state: &CounterState) -> Box<dyn Widget>:
-    val count_value = state.count.get()
-    val step_value = state.step.get()
+    fn click(seq: [u8]) -> i64:
+        if val event = decode_sgr_mouse_bytes_v1(seq, 0):
+            if event.kind == CaretMouseKindV1.Press and event.button == CaretMouseButtonV1.Left:
+                for hit in self.hits:
+                    if event.row == hit.y and event.col >= hit.x and event.col < hit.x + hit.width:
+                        return hit.key
+        0
 
-    return Column::new()
-        .spacing(8)
-        .padding(EdgeInsets::all(16))
-        .align(Align::Center)
-        .children([
-            # Title
-            Text::new("╔════════════════════════╗")
-                .style(TextStyle::new().color(Color::cyan())),
-            Text::new("║   Counter App Demo    ║")
-                .style(TextStyle::new().color(Color::cyan()).bold()),
-            Text::new("╚════════════════════════╝")
-                .style(TextStyle::new().color(Color::cyan())),
+# Derive the mouse regions from the same ASCII labels we render.
+fn counter_frame(state: CounterState) -> CounterFrame:
+    val root = build_counter_ui(state)
+    var output = ""
+    var hits: [CounterHit] = []
+    var y = 0
+    for line in root.children():
+        var content = line.get_prop("content")
+        for child in line.children():
+            val label = child.get_prop("label")
+            val action = child.get_prop("action")
+            hits.push(CounterHit(x: content.byte_len(), y: y, width: label.byte_len(), key: action.byte_at(0)))
+            content = content + label + " "
+        var color = "\x1b[0m"
+        if line.id == "counter-title": color = "\x1b[1;36m"
+        if line.id == "counter-value": color = "\x1b[1;32m"
+        if line.id == "counter-step": color = "\x1b[33m"
+        output = output + color + content + "\x1b[0m\r\n"
+        y = y + 1
+    CounterFrame(output: output, hits: hits)
 
-            Spacer::new().height(8),
+fn read_counter_key(frame: CounterFrame) -> i64:
+    # Keep escape and continuation bytes on one reader. Buffered stdin
+    # can otherwise consume the remainder before the timed read sees it.
+    if platform_name_raw() == "windows":
+        return terminal_read_byte()
+    var key = -1
+    var instant_empty = 0
+    while key < 0:
+        val start = time_now_monotonic_ms()
+        val first = terminal_read_stdin_timeout(1, 250)
+        if first.len() > 0:
+            key = first[0] as i64
+        elif time_now_monotonic_ms() - start < 5:
+            instant_empty = instant_empty + 1
+            if instant_empty >= 3: return -1
+        else:
+            instant_empty = 0
+    if key != 27: return key
+    # A lone Escape quits. Consume exactly one control sequence so a
+    # following shortcut remains queued, even when mouse input is fragmented.
+    var seq: [u8] = [27u8]
+    while seq.len() < 48:
+        val next = terminal_read_stdin_timeout(1, 50)
+        if next.len() == 0:
+            if seq.len() == 1: return 27
+            return 0
+        val code = next[0]
+        seq.push(code)
+        if seq.len() == 2:
+            if code != 91 and code != 79: return 0
+        elif code >= 64 and code <= 126:
+            return frame.click(seq)
+    0
 
-            # Current count display
-            Column::new()
-                .spacing(4)
-                .align(Align::Center)
-                .children([
-                    Text::new("Current Count:")
-                        .style(TextStyle::new().color(Color::white())),
-                    Text::new(format!("{}", count_value))
-                        .style(TextStyle::new()
-                            .font_size(24)
-                            .color(Color::green())
-                            .bold())
-                ]),
-
-            Spacer::new().height(8),
-
-            # Control buttons
-            Row::new()
-                .spacing(4)
-                .align(Align::Center)
-                .children([
-                    Button::new("[-]")
-                        .secondary()
-                        .on_click(|| state.decrement()),
-                    Button::new("[Reset]")
-                        .outlined()
-                        .on_click(|| state.reset()),
-                    Button::new("[+]")
-                        .primary()
-                        .on_click(|| state.increment())
-                ]),
-
-            Spacer::new().height(8),
-
-            # Step size controls
-            Column::new()
-                .spacing(4)
-                .align(Align::Center)
-                .children([
-                    Text::new(format!("Step Size: {}", step_value))
-                        .style(TextStyle::new().color(Color::yellow())),
-                    Row::new()
-                        .spacing(4)
-                        .children([
-                            Button::new("[1]")
-                                .small()
-                                .on_click(|| state.set_step(1)),
-                            Button::new("[5]")
-                                .small()
-                                .on_click(|| state.set_step(5)),
-                            Button::new("[10]")
-                                .small()
-                                .on_click(|| state.set_step(10))
-                        ])
-                ]),
-
-            Spacer::new().height(8),
-
-            # Instructions
-            Divider::new(),
-            Text::new("Keyboard Shortcuts:")
-                .style(TextStyle::new().color(Color::bright_black()).italic()),
-            Text::new("  +/-: Increment/Decrement")
-                .style(TextStyle::new().color(Color::bright_black())),
-            Text::new("  r: Reset counter")
-                .style(TextStyle::new().color(Color::bright_black())),
-            Text::new("  q/Esc: Quit")
-                .style(TextStyle::new().color(Color::bright_black()))
-        ])
-
-# Event handler
-fn handle_event(event: Event, state: &CounterState) -> bool:
-    match event:
-        case Event::Key(key_event):
-            # Quit on Esc or 'q'
-            if key_event.is_escape():
-                return true
-
-            if val Some(ch) = key_event.char():
-                match ch:
-                    case 'q' | 'Q':
-                        return true
-                    case '+' | '=':
-                        state.increment()
-                    case '-' | '_':
-                        state.decrement()
-                    case 'r' | 'R':
-                        state.reset()
-                    case '1':
-                        state.set_step(1)
-                    case '5':
-                        state.set_step(5)
-                    case '0':
-                        state.set_step(10)
-                    case _:
-                        pass
-
-        case _:
-            pass
-
-    return false  # Continue running
-
-# Main entry point
-async fn main():
-    # Create application state
-    val state = CounterState::new()
-
-    # Create TUI renderer
-    val tui_backend = TuiRenderer::new().await
-    var renderer = WidgetRenderer::new(tui_backend).await
-
-    # Run application with event loop
-    val app_widget = build_counter_ui(&state)
-
-    match await renderer.run(&app_widget, |event| handle_event(event, &state)):
-        case Ok(_):
-            println("Counter app exited successfully")
-        case Err(e):
-            eprintln(format!("Error running counter app: {}", e.message()))
+fn main() -> i64:
+    var state = CounterState.new()
+    var frame = counter_frame(state)
+    val _recovery = terminal_install_recovery()
+    if not terminal_stdout_is_tty() or not terminal_enter_raw_mode():
+        print "Counter requires an interactive terminal"
+        return 1
+    terminal_enter_alt_screen()
+    terminal_hide_cursor()
+    terminal_write("\x1b[?1000h\x1b[?1006h")
+    while true:
+        terminal_clear_screen()
+        terminal_write(frame.output)
+        terminal_flush()
+        val key = read_counter_key(frame)
+        if state.apply(key): break
+        frame = counter_frame(state)
+    terminal_write("\x1b[?1006l\x1b[?1000l")
+    terminal_show_cursor()
+    terminal_exit_alt_screen()
+    if not terminal_exit_raw_mode():
+        print "Unable to restore terminal mode"
+        return 1
+    print "Counter app exited successfully"
+    0

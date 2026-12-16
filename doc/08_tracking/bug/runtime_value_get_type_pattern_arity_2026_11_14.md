@@ -1,6 +1,6 @@
 # Runtime Value.get_type aggregate pattern arity
 
-Status: wait-verify (2026-12-08 ARM64: `runtime_value_get_type_spec.spl` 2/2 PASS; full Phase 3 / Stage-2/3/4 native bootstrap continuation pending)
+Status: CLOSED (2026-12-14 wave8-lane5: rc-74 da3618d33f LLVM native probe runtime_value_get_type_native.spl PASS exit=0; runtime_value_get_type_spec.spl 2/2 PASS, compile_error_value_owner_spec.spl 5/5 PASS)
 
 The provisional Phase 3 build at frozen `7a35581a21a53` completed its 1,665-module
 HIR collection but failed on `compiler.common.runtime_value_v1`. Its `get_type`

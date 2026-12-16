@@ -61,22 +61,68 @@ pub fn worker_surface_import_ids_v1(source: text) -> [text]:
 
 # ready[i]: built[i] and every edge target (>= 0) of i is ready, transitively.
 # edges are the frozen surface's import_target_indices + export route targets.
+# A node is NOT ready iff it reaches (via edges) a bad node: one that is unbuilt
+# or has an edge target outside the registry. Negative targets are absent
+# routes and ignored. Computed by one backward worklist over a reverse-edge
+# (CSR) index: O(V + E), each node enqueued at most once, instead of repeated
+# full passes over all edges until a fixpoint (O(V * E) on long chains).
 pub fn worker_surface_ready_v1(built: [bool], edges: [[i64]]) -> [bool]:
+    val n = built.len()
     var ready: [bool] = []
     for b in built:
         ready.push(b)
-    var changed = true
-    while changed:
-        changed = false
-        var i = 0
-        while i < ready.len():
-            if ready[i] and i < edges.len():
-                for t in edges[i]:
-                    if t >= 0 and (t >= ready.len() or not ready[t]):
-                        ready[i] = false
-                        changed = true
-                        break
-            i = i + 1
+    # pred_start[t + 1] first counts the predecessors of t, then becomes the
+    # exclusive prefix end, so preds of t are pred_src[pred_start[t]..pred_start[t + 1]].
+    var pred_start: [i64] = []
+    var k = 0
+    while k <= n:
+        pred_start.push(0)
+        k = k + 1
+    var i = 0
+    while i < n and i < edges.len():
+        for t in edges[i]:
+            if t >= n:
+                ready[i] = false
+            elif t >= 0:
+                pred_start[t + 1] = pred_start[t + 1] + 1
+        i = i + 1
+    k = 0
+    while k < n:
+        pred_start[k + 1] = pred_start[k + 1] + pred_start[k]
+        k = k + 1
+    var fill: [i64] = []
+    var pred_src: [i64] = []
+    k = 0
+    while k < n:
+        fill.push(pred_start[k])
+        k = k + 1
+    k = 0
+    while k < pred_start[n]:
+        pred_src.push(-1)
+        k = k + 1
+    i = 0
+    while i < n and i < edges.len():
+        for t in edges[i]:
+            if t >= 0 and t < n:
+                pred_src[fill[t]] = i
+                fill[t] = fill[t] + 1
+        i = i + 1
+    var queue: [i64] = []
+    i = 0
+    while i < n:
+        if not ready[i]: queue.push(i)
+        i = i + 1
+    var cursor = 0
+    while cursor < queue.len():
+        val node = queue[cursor]
+        cursor = cursor + 1
+        var p = pred_start[node]
+        while p < pred_start[node + 1]:
+            val src = pred_src[p]
+            if ready[src]:
+                ready[src] = false
+                queue.push(src)
+            p = p + 1
     ready
 
 # Failure-only attribution over the same frozen import/export edges used by

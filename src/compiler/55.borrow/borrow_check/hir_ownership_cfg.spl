@@ -1,6 +1,7 @@
 # HIR control flow preserves reachability before the common ownership solver.
 use compiler.hir.hir_definitions.{HirBlock, HirStmtKind, HirExpr, HirExprKind}
-use compiler.borrow.borrow_check.hir_ownership_facts.{HirOwnershipFactsV1, HirOwnershipLoopV1, hir_ownership_place_v1}
+use compiler.borrow.borrow_check.hir_ownership_facts.{HirOwnershipFactsV1, HirOwnershipLoopV1, hir_ownership_place_v1, hir_ownership_resolve_expr_type_v1}
+use compiler.hir.ownership_types.{hir_type_ownership_is_known}
 use compiler.borrow.borrow_check.hir_ownership_expr.{hir_ownership_expr_v1, hir_ownership_place_inputs_v1}
 use compiler.borrow.borrow_check.borrow_graph.{Place, place_local}
 use compiler.borrow.borrow_check.ownership_flow.{OwnershipEvent}
@@ -19,9 +20,14 @@ fn hir_ownership_block_impl_v1(facts: HirOwnershipFactsV1, block: HirBlock, tran
         if not facts.reserve(statement.span): return
         match statement.kind:
             case HirStmtKind.Expr(expr): hir_ownership_expr_v1(facts, expr, false)
-            case HirStmtKind.Let(symbol, _, value):
+            case HirStmtKind.Let(symbol, declared_type, value):
                 hir_ownership_expr_v1(facts, value, true)
                 facts.locals[symbol.id] = true
+                if hir_type_ownership_is_known(declared_type):
+                    facts.local_types[symbol.id] = declared_type
+                elif val inferred_local_ty = hir_ownership_resolve_expr_type_v1(facts, value):
+                    if hir_type_ownership_is_known(inferred_local_ty):
+                        facts.local_types[symbol.id] = inferred_local_ty
                 facts.record(OwnershipEvent.Revive(place_local(symbol.id)), statement.span)
             case HirStmtKind.Assign(target, op, value):
                 # Preserve value evaluation before overwrite/revival.

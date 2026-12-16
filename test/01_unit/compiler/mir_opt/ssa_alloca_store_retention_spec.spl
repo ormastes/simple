@@ -1,0 +1,237 @@
+# Purpose and audience: discoverable SPipe reproducer and prevention spec for
+# doc/08_tracking/bug/llvm_constants_lost_ret_zero_2026-08-01.md
+# (llvm_constants_lost_ret_zero_2026-08-01 and llvm_constants_lost_ret_zero_2026_08_01).
+# @req REQ-MIR-OPT-SSA-ALLOCA
+
+use std.spec.step
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use compiler.mir.mir_instructions.{
+    BlockId, MirBlock, MirInst, MirInstKind, MirOperand, MirOperandKind,
+    MirTerminator
+}
+use compiler.mir.mir_types.{LocalId, LocalKind, MirConstValue, MirLocal, MirType}
+use compiler.mir_opt.var_reassign_ssa.{
+    ssa_alloca_transform_blocks, ssa_reassigned_locals_for_blocks
+}
+
+fn _local(id: i64) -> LocalId:
+    LocalId(id: id)
+
+fn _copy(id: i64) -> MirOperand:
+    MirOperand(kind: MirOperandKind.Copy(_local(id)))
+
+fn _mir_local(id: i64, type_: MirType) -> MirLocal:
+    MirLocal(id: _local(id), name: nil, type_: type_, kind: LocalKind.Var, is_ghost: false)
+
+fn _cross_block_blocks(target_id: i64, cond_id: i64, first: MirConstValue, second: MirConstValue, type_: MirType) -> [MirBlock]:
+    [
+        MirBlock(
+            id: BlockId.new(0),
+            label: "bb0",
+            instructions: [
+                MirInst(kind: MirInstKind.Const(_local(cond_id), MirConstValue.Bool(true), MirType.bool()), span: nil),
+                MirInst(kind: MirInstKind.Const(_local(target_id), first, type_), span: nil)
+            ],
+            terminator: MirTerminator.If(_copy(cond_id), BlockId.new(1), BlockId.new(2))
+        ),
+        MirBlock(
+            id: BlockId.new(1),
+            label: "bb1",
+            instructions: [MirInst(kind: MirInstKind.Const(_local(target_id), second, type_), span: nil)],
+            terminator: MirTerminator.Goto(BlockId.new(2))
+        ),
+        MirBlock(
+            id: BlockId.new(2),
+            label: "bb2",
+            instructions: [],
+            terminator: MirTerminator.Ret(Some(_copy(target_id)))
+        )
+    ]
+
+fn _same_block_reassign_blocks(first: MirConstValue, second: MirConstValue, type_: MirType) -> [MirBlock]:
+    [
+        MirBlock(
+            id: BlockId.new(0),
+            label: "bb0",
+            instructions: [
+                MirInst(kind: MirInstKind.Const(_local(5), first, type_), span: nil),
+                MirInst(kind: MirInstKind.Const(_local(5), second, type_), span: nil)
+            ],
+            terminator: MirTerminator.Ret(Some(_copy(5)))
+        )
+    ]
+
+fn _count_stores_to_alloc(blocks: [MirBlock], slot_id: i64) -> i64:
+    var count = 0
+    for block in blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case Store(ptr, _):
+                    match ptr.kind:
+                        case Copy(p):
+                            if p.id == slot_id:
+                                count = count + 1
+                        case Move(p):
+                            if p.id == slot_id:
+                                count = count + 1
+                        case _: ()
+                case _: ()
+    count
+
+fn _extract_single_alloc_id(blocks: [MirBlock]) -> i64:
+    var slot_id = -1
+    for block in blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case Alloc(dest, _):
+                    slot_id = dest.id
+                case _: ()
+    slot_id
+
+fn _extract_ret_local_id(blocks: [MirBlock]) -> i64:
+    var ret_id = -1
+    for block in blocks:
+        match block.terminator:
+            case Ret(value):
+                val operand = value ?? MirOperand(kind: MirOperandKind.Const(MirConstValue.Zero, MirType.i64()))
+                match operand.kind:
+                    case Copy(id): ret_id = id.id
+                    case Move(id): ret_id = id.id
+                    case _: ()
+            case _: ()
+    ret_id
+
+fn _count_loads_into(blocks: [MirBlock], target_id: i64, slot_id: i64) -> i64:
+    var count = 0
+    for block in blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case Load(dest, ptr):
+                    if dest.id == target_id:
+                        match ptr.kind:
+                            case Copy(p):
+                                if p.id == slot_id:
+                                    count = count + 1
+                            case Move(p):
+                                if p.id == slot_id:
+                                    count = count + 1
+                            case _: ()
+                case _: ()
+    count
+
+fn _duplicate_def_count(blocks: [MirBlock]) -> i64:
+    var ids: [i64] = []
+    var dups = 0
+    for b in blocks:
+        for inst in b.instructions:
+            var written = -1
+            match inst.kind:
+                case Copy(d, _): written = d.id
+                case Move(d, _): written = d.id
+                case Const(d, _, _): written = d.id
+                case Alloc(d, _): written = d.id
+                case Load(d, _): written = d.id
+                case _: written = -1
+            if written >= 0:
+                if ids.contains(written):
+                    dups = dups + 1
+                else:
+                    ids.push(written)
+    dups
+
+describe "SSA alloca store retention for constants and local 0":
+    # @manual scenario evidence
+
+    it "retains bool stores across conditional branches without zeroing the return value":
+        # @req REQ-MIR-OPT-SSA-ALLOCA
+        step("Transform cross-block bool reassignment returning the variable")
+        val locals = [
+            _mir_local(1, MirType.bool()),
+            _mir_local(5, MirType.bool())
+        ]
+        val blocks = _cross_block_blocks(5, 1, MirConstValue.Bool(false), MirConstValue.Bool(true), MirType.bool())
+        val result = ssa_alloca_transform_blocks(blocks, locals, BlockId.new(0))
+        expect(result.applied).to_equal(true)
+        expect(result.renamed_count).to_equal(1)
+        val slot_id = _extract_single_alloc_id(result.blocks)
+        expect(slot_id).to_be_greater_than(-1)
+        expect(_count_stores_to_alloc(result.blocks, slot_id)).to_equal(2)
+        val ret_id = _extract_ret_local_id(result.blocks)
+        expect(ret_id).to_be_greater_than(-1)
+        expect(_count_loads_into(result.blocks, ret_id, slot_id)).to_equal(1)
+        expect(_duplicate_def_count(result.blocks)).to_equal(0)
+
+    it "retains text pointer stores across conditional branches":
+        # @req REQ-MIR-OPT-SSA-ALLOCA
+        step("Transform cross-block text pointer reassignment")
+        val text_ty = MirType.ptr(MirType.bits(8), false)
+        val locals = [
+            _mir_local(1, MirType.bool()),
+            _mir_local(5, text_ty)
+        ]
+        val blocks = _cross_block_blocks(5, 1, MirConstValue.Str("init"), MirConstValue.Str("updated"), text_ty)
+        val result = ssa_alloca_transform_blocks(blocks, locals, BlockId.new(0))
+        expect(result.applied).to_equal(true)
+        expect(result.renamed_count).to_equal(1)
+        val slot_id = _extract_single_alloc_id(result.blocks)
+        expect(slot_id).to_be_greater_than(-1)
+        expect(_count_stores_to_alloc(result.blocks, slot_id)).to_equal(2)
+        val ret_id = _extract_ret_local_id(result.blocks)
+        expect(ret_id).to_be_greater_than(-1)
+        expect(_count_loads_into(result.blocks, ret_id, slot_id)).to_equal(1)
+        expect(_duplicate_def_count(result.blocks)).to_equal(0)
+
+    it "admits and retains stores when the reassigned local has id zero":
+        # @req REQ-MIR-OPT-SSA-ALLOCA
+        step("Transform cross-block reassignment targeting local id 0")
+        val locals = [
+            _mir_local(0, MirType.i64()),
+            _mir_local(1, MirType.bool())
+        ]
+        val blocks = _cross_block_blocks(0, 1, MirConstValue.Int(10), MirConstValue.Int(42), MirType.i64())
+        val reassigned = ssa_reassigned_locals_for_blocks(blocks)
+        expect(reassigned).to_equal([0])
+        val result = ssa_alloca_transform_blocks(blocks, locals, BlockId.new(0))
+        expect(result.applied).to_equal(true)
+        expect(result.renamed_count).to_equal(1)
+        val slot_id = _extract_single_alloc_id(result.blocks)
+        expect(slot_id).to_be_greater_than(-1)
+        expect(_count_stores_to_alloc(result.blocks, slot_id)).to_equal(2)
+        val ret_id = _extract_ret_local_id(result.blocks)
+        expect(ret_id).to_be_greater_than(-1)
+        expect(_count_loads_into(result.blocks, ret_id, slot_id)).to_equal(1)
+        expect(_duplicate_def_count(result.blocks)).to_equal(0)
+
+    it "preserves store order and final load for same-block constant reassignment":
+        # @req REQ-MIR-OPT-SSA-ALLOCA
+        step("Transform same-block reassignment returning the updated constant")
+        val locals = [_mir_local(5, MirType.i64())]
+        val blocks = _same_block_reassign_blocks(MirConstValue.Int(11), MirConstValue.Int(99), MirType.i64())
+        val result = ssa_alloca_transform_blocks(blocks, locals, BlockId.new(0))
+        expect(result.applied).to_equal(true)
+        val slot_id = _extract_single_alloc_id(result.blocks)
+        expect(slot_id).to_be_greater_than(-1)
+        expect(_count_stores_to_alloc(result.blocks, slot_id)).to_equal(2)
+        expect(_duplicate_def_count(result.blocks)).to_equal(0)
+        # Verify both stores precede the final Load in bb0
+        var last_store_idx = -1
+        var load_idx = -1
+        var idx = 0
+        for inst in result.blocks[0].instructions:
+            match inst.kind:
+                case Store(_, _): last_store_idx = idx
+                case Load(_, _): load_idx = idx
+                case _: ()
+            idx = idx + 1
+        expect(last_store_idx).to_be_greater_than(0)
+        expect(load_idx).to_be_greater_than(last_store_idx)
+
+    it "keeps non-vacuous zero-based sentinel checks in var_reassign_ssa source":
+        # @req REQ-MIR-OPT-SSA-ALLOCA
+        step("Inspect var_reassign_ssa for written_sentinel >= 0 and SsaAllocaDefStoreResult")
+        val src = file_read("src/compiler/60.mir_opt/mir_opt/var_reassign_ssa.spl")
+        expect(src.len()).to_be_greater_than(5000)
+        expect(src).to_contain("written_sentinel >= 0")
+        expect(src).to_contain("struct SsaAllocaDefStoreResult:")
+        expect(src).to_contain("struct SsaAllocaRewriteInstResult:")

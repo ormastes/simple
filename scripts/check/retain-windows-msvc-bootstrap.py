@@ -119,7 +119,7 @@ class Collector:
         self.rows += 1
         self.fields.update({prefix + key: value for key, value in values.items()})
 
-    def copy(self, source, relative, ancestry=(), file_limit=None, *, skip_children=(), file_only=False):
+    def copy(self, source, relative, ancestry=(), file_limit=None, *, skip_paths=(), file_only=False, tail=False):
         written = 0
         digest = None
         dest = None
@@ -157,13 +157,15 @@ class Collector:
                             self.record(state="BOUND_OMISSION", logical=str(source), reason="depth budget")
                     else:
                         for child in children:
-                            if Path(child.name) in skip_children:
+                            child_relative = relative / child.name
+                            if child_relative in skip_paths:
                                 continue
                             if self.counts["visited"] >= self.max_entries:
                                 self.counts["omissions"] += 1
                                 self.record(state="BOUND_OMISSION", logical=str(source), reason="visited-entry budget; remaining directory entries unvisited")
                                 break
-                            self.copy(source / child.name, relative / child.name, (*ancestry, identity), file_limit)
+                            self.copy(source / child.name, child_relative, (*ancestry, identity), file_limit,
+                                      skip_paths=skip_paths)
                 after_directory = source.resolve(strict=True).stat()
                 if source.resolve(strict=True) != resolved or resolved_info.st_mtime_ns != after_directory.st_mtime_ns or (identity != (after_directory.st_dev, after_directory.st_ino)):
                     raise ValueError("directory changed during enumeration")
@@ -193,6 +195,9 @@ class Collector:
                     raise ValueError("opened source identity changed")
                 self.counts["attempts"] += 1
                 remaining = limit
+                if tail and limit < info.st_size:
+                    # A failing task's cause is at the end of a log: keep the tail.
+                    src.seek(info.st_size - limit)
                 while remaining:
                     data = src.read(min(1024 * 1024, remaining))
                     if not data:
@@ -218,7 +223,8 @@ class Collector:
             self.counts["files"] += 1
             if limit != info.st_size:
                 self.counts["omissions"] += 1
-            self.record(state="RETAINED" if limit == info.st_size else "TRUNCATED", logical=str(source), resolved=str(resolved), path=relative.as_posix(), bytes=limit, source_bytes=info.st_size, sha256=sha, hardlinks=info.st_nlink)
+            self.record(state="RETAINED" if limit == info.st_size else "TRUNCATED", logical=str(source), resolved=str(resolved), path=relative.as_posix(), bytes=limit, source_bytes=info.st_size, window="tail" if tail and limit != info.st_size else "head", sha256=sha, hardlinks=info.st_nlink)
+            return limit == info.st_size
         except FileNotFoundError:
             self.counts["missing"] += 1
             self.record(state="MISSING", logical=str(source), staged_path=str(relative) if dest else "", staged_bytes=written, staged_sha256=digest.hexdigest() if digest else "")
@@ -241,9 +247,17 @@ class Collector:
             output_parent(Path(directory), self.workspace)
             for name in children + files:
                 path = Path(directory) / name
-                ordinary(path)
+                info = ordinary(path)
                 if not under(path.resolve(strict=True), self.destination.resolve(strict=True)):
                     raise ValueError("staged payload escape")
+                if stat.S_ISDIR(info.st_mode):
+                    continue
+                if not stat.S_ISREG(info.st_mode):
+                    raise ValueError("non-regular staged file: " + str(path))
+                # A readable directory can contain files denied by a Windows ACL.
+                # Probe access before authorizing upload without rehashing the tree.
+                with path.open("rb") as staged:
+                    staged.read(1)
 
     def selected_cargo(self, target):
         """Stream selection too: unmatched Cargo entries also consume budget."""
@@ -290,7 +304,11 @@ def collect(args):
     collector = Collector(Path(args.workspace), desc, args.mode,
                           max_bytes=256 * 1024**2 if critical else 32 * 1024**3)
     controller = Path(args.workspace) / "build" / "msvc-producer-controller"
-    priority = () if early else (Path("retention-roots.sdn"), Path("projection.env"))
+    priority = []
+    stage2_fallback = None
+    if not early:
+        priority = [(controller / name, Path("controller") / name)
+                    for name in ("retention-roots.sdn", "projection.env")]
     file_limit = 64 * 1024**2 if critical else None
     if critical and not early:
         # Copy bounded individual diagnostics before a recursive matrix walk
@@ -299,26 +317,52 @@ def collect(args):
                  (Path(desc["build_root"]) / "bootstrap-progress.state", Path("bootstrap-progress.state")),
                  (Path(desc["build_root"]) / "bootstrap-build-progress.events", Path("bootstrap-build-progress.events"))]
         for source, relative in diagnostics:
-            collector.copy(source, relative, file_limit=file_limit, file_only=True)
-        roots = [(Path(desc["matrix_root"]), Path("matrix"))]
+            collector.copy(source, relative, file_limit=file_limit, file_only=True, tail=True)
+        matrix = Path(desc["matrix_root"])
+        summary = Path("verification") / "summary.env"
+        priority.append((matrix / summary, Path("matrix") / summary))
+        # Successful runs have no rejection receipt.
+        rejection = matrix / "rejection.env"
+        if os.path.lexists(rejection):
+            priority.append((rejection, Path("matrix") / rejection.name))
+        roots = [(matrix, Path("matrix"))]
     elif not critical and not early:
-        roots = [(Path(desc[key]), Path(key)) for key in ("build_root", "evidence_root")]
+        build = Path(desc["build_root"])
+        admitted = Path("stage3") / TARGET / "stage2-admitted"
+        candidate = admitted / "simple.exe"
+        raw = Path("stage2") / TARGET / "simple.exe"
+        if os.path.lexists(build / candidate):
+            stage2_fallback = (build / raw, Path("build_root") / raw)
+        else:
+            candidate = raw
+        priority.append((build / candidate, Path("build_root") / candidate))
+        # The producer passes the planner receipt to the Stage 3 resume.
+        # Both receipts are optional when the build stopped before admission.
+        for receipt in (admitted / "admission.env", Path("windows-stage3-planner-admission-v2.env")):
+            if os.path.lexists(build / receipt):
+                priority.append((build / receipt, Path("build_root") / receipt))
+        roots = [(build, Path("build_root")), (Path(desc["evidence_root"]), Path("evidence_root"))]
         roots += [(pinned / "build" / "phase_snapshots", Path("phase_snapshots"))]
     else:
         roots = []
         collector.counts["missing"] += 1
         collector.record(state="UNAVAILABLE", reason="canonical pin/storage prepare descriptor was not published; workspace Cargo scope only")
-    # Retain the storage mapping before matrix or payload recursion consumes
-    # the shared budget. Skip only those direct children on the later walk.
-    for name in priority:
-        collector.copy(controller / name, Path("controller") / name, file_limit=file_limit, file_only=True)
+    # Reserve the shared budget for explicit evidence before walking trees.
+    # Exclude only those staged paths from recursion, including nested files.
+    priority_paths = {relative for _, relative in priority}
+    for source, relative in priority:
+        retained = collector.copy(source, relative, file_limit=file_limit, file_only=True)
+        if stage2_fallback is not None and relative == Path("build_root") / admitted / "simple.exe" and not retained:
+            fallback_source, fallback_relative = stage2_fallback
+            collector.copy(fallback_source, fallback_relative, file_limit=file_limit, file_only=True)
+            priority_paths.add(fallback_relative)
     roots += [(controller, Path("controller"))]
     if not critical:
         if not early:
             roots += [(Path(args.workspace) / "build" / name, Path(name)) for name in ("msvc-producer", "msvc-producer-hello-cache")]
     for source, relative in roots:
         collector.copy(source, relative, file_limit=file_limit,
-                       skip_children=priority if source == controller else ())
+                       skip_paths=priority_paths)
     if not critical:
         collector.selected_cargo(Path(desc["cargo_target_root"]) / TARGET / "bootstrap")
     collector.finish()

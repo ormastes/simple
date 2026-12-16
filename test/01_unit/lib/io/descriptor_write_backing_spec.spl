@@ -1,10 +1,15 @@
 use std.spec.{describe, it, expect, step}
-use std.io_runtime.{cwd}
+use std.io_runtime.{cwd, dir_remove}
 use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_read_regular_no_follow_bounded, file_read_regular_no_follow_bounded_bytes}
-use std.nogc_sync_mut.sffi.fs.{io_file_open, io_file_close}
+use std.nogc_sync_mut.sffi.fs.{io_file_open, io_file_close, io_file_delete}
 use std.nogc_sync_mut.sffi.descriptor_write.{io_file_write, io_file_write_all}
 use std.nogc_sync_mut.io.file_text_session.{FileTextSession, file_default_text_codec}
 use std.io.types.{FileMode}
+
+@unsafe(reason: "test confirms that incoming arrays take the generic-to-packed descriptor path", capabilities: [ffi])
+extern fn rt_array_bytes_basis_len(data: [u8]) -> i64
+@unsafe(reason: "test distinguishes generic interpreter backing from native packed storage", capabilities: [ffi])
+extern fn rt_is_interpreter_runtime() -> bool
 
 describe "Descriptor write backing ownership":
     it "retains checked backing through binary writes and packed text append":
@@ -25,3 +30,26 @@ describe "Descriptor write backing ownership":
         expect(file_read_regular_no_follow_bounded(path, 32).unwrap()).to_equal("one\ntwo\n")
         expect(io_file_write_all(-1, [65u8])).to_equal(false)
         expect(io_file_write(-1, [65u8])).to_equal(-1)
+
+    it "copies a generic byte array into locally owned packed storage":
+        var data: [u8] = []
+        # Untyped integer pushes retain generic interpreter backing.
+        data.push(0)
+        data.push(128)
+        data.push(255)
+        val basis = unsafe(capabilities: [ffi]):
+            rt_array_bytes_basis_len(data)
+        val interpreted = unsafe(capabilities: [ffi]): rt_is_interpreter_runtime()
+        if interpreted:
+            expect(basis).to_equal(-1)
+        val root = secure_temp_dir(cwd(), "descriptor-generic-spec-").unwrap()
+        val path = root + "/bytes"
+        val fd = io_file_open(path, 1)
+        expect(fd).to_be_greater_than(-1)
+        expect(io_file_write(fd, data)).to_equal(3)
+        expect(io_file_write_all(fd, data)).to_equal(true)
+        expect(io_file_close(fd)).to_equal(true)
+        expect(file_read_regular_no_follow_bounded_bytes(path, 16).unwrap()).to_equal([0u8, 128u8, 255u8, 0u8, 128u8, 255u8])
+        expect(data).to_equal([0u8, 128u8, 255u8])
+        expect(io_file_delete(path)).to_equal(true)
+        expect(dir_remove(root, false)).to_equal(true)

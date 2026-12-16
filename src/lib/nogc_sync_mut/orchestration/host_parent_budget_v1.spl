@@ -23,8 +23,7 @@ use std.common.sdn.encode.sdn_encode_canonical
 use std.common.string_core.str_len
 use std.nogc_sync_mut.io.file_ops.{file_exists, file_create_exclusive, file_publish_noreplace, secure_temp_dir, file_read_regular_no_follow_bounded, file_fsync, directory_fsync}
 use std.nogc_sync_mut.io_runtime.{dir_create, dir_remove}
-use std.nogc_sync_mut.file_system.permissions.file_set_mode
-use std.nogc_sync_mut.file_system.metadata.file_mode_bits
+use std.nogc_sync_mut.sosix.secret_file_v1.{secret_file_restrict_v1, secret_file_is_owner_only_v1}
 
 pub struct HostParentBudgetRecordV1:
     proof: ControllerParentBudgetProofV1
@@ -165,12 +164,14 @@ pub fn host_parent_budget_store_v1(local: HostLocalRootV1, record: HostParentBud
         val stage = secure_temp_dir(directory, ".parent-budget-stage")?
         val staged = stage + "/record.sdn"
         if not file_create_exclusive(staged, bytes): return Err("parent-budget-stage-write-failed")
-        if not file_set_mode(staged, 0o600) or file_mode_bits(staged) != 0o600: return Err("parent-budget-record-mode")
+        # SOSIX owner-only: chmod 0600 + exact readback on POSIX, protected
+        # current-user DACL on Windows (where chmod is a successful no-op).
+        if not secret_file_restrict_v1(staged) or not secret_file_is_owner_only_v1(staged): return Err("parent-budget-record-mode")
         if file_read_regular_no_follow_bounded(staged, 2097152)? != bytes: return Err("parent-budget-stage-readback")
         if not file_fsync(staged) or not directory_fsync(stage): return Err("parent-budget-stage-sync")
         if file_publish_noreplace(staged, path)?: dir_remove(stage, true)
     if file_read_regular_no_follow_bounded(path, 2097152)? != bytes: return Err("parent-budget-retained-record-mismatch")
-    if file_mode_bits(path) != 0o600: return Err("parent-budget-record-mode")
+    if not secret_file_is_owner_only_v1(path): return Err("parent-budget-record-mode")
     if not file_fsync(path) or not directory_fsync(directory) or not directory_fsync(local.capacity.journal.root):
         return Err("parent-budget-record-sync")
     # Publication alone is not current planning permission. An expiry during
@@ -185,7 +186,7 @@ pub fn host_parent_budget_load_v1(local: HostLocalRootV1, budget_digest: text,
     if not builder_digest_valid_v1(budget_digest): return Err("parent-budget-reference-invalid")
     val path = local.capacity.journal.root + "/host-parent-budget-records/" + budget_digest + ".sdn"
     val record = host_parent_budget_record_decode_v1(file_read_regular_no_follow_bounded(path, 2097152)?)?
-    if file_mode_bits(path) != 0o600: return Err("parent-budget-record-mode")
+    if not secret_file_is_owner_only_v1(path): return Err("parent-budget-record-mode")
     if (controller_parent_budget_digest_v1(record.proof.budget)? != budget_digest or
             record.proof.budget.parent_operation_id != parent_operation_id): return Err("parent-budget-reference-mismatch")
     val verified = parent_budget_authorize_v1(local, record, context, refresh)?

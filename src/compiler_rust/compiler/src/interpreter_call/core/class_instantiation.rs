@@ -453,6 +453,44 @@ pub(crate) fn instantiate_class_with_def(
     // the trailing positional to field 0 (`x`, overwriting it) and left `y` at
     // its default 0 — see test/feature/usage/struct_shorthand_spec.spl.
     let named_fields: std::collections::HashSet<&str> = args.iter().filter_map(|a| a.name.as_deref()).collect();
+    let has_spread = args
+        .iter()
+        .any(|a| a.name.is_none() && matches!(&a.value, simple_parser::ast::Expr::StructSpread(_)));
+    let mut check_pos_idx = 0usize;
+    let mut supplied_fields: std::collections::HashSet<&str> = named_fields.clone();
+    for arg in args {
+        if arg.name.is_none() && matches!(&arg.value, simple_parser::ast::Expr::StructSpread(_)) {
+            continue;
+        }
+        if let Some(name) = &arg.name {
+            if let Some(field) = class_def.fields.iter().find(|f| &f.name == name) {
+                crate::impl_duplicate_check::check_declared_integer_literal(Some(&field.ty), &arg.value)
+                    .map_err(CompileError::semantic)?;
+            }
+        } else {
+            while check_pos_idx < class_def.fields.len()
+                && named_fields.contains(class_def.fields[check_pos_idx].name.as_str())
+            {
+                check_pos_idx += 1;
+            }
+            if let Some(field) = class_def.fields.get(check_pos_idx) {
+                crate::impl_duplicate_check::check_declared_integer_literal(Some(&field.ty), &arg.value)
+                    .map_err(CompileError::semantic)?;
+                supplied_fields.insert(field.name.as_str());
+                check_pos_idx += 1;
+            }
+        }
+    }
+    if !has_spread {
+        for field in &class_def.fields {
+            if !supplied_fields.contains(field.name.as_str()) {
+                if let Some(default_expr) = &field.default {
+                    crate::impl_duplicate_check::check_declared_integer_literal(Some(&field.ty), default_expr)
+                        .map_err(CompileError::semantic)?;
+                }
+            }
+        }
+    }
     let mut positional_idx = 0;
     for arg in args {
         // Struct-spread arguments were consumed in the first pass above.

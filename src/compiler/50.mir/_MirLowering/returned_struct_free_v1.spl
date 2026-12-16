@@ -45,6 +45,17 @@ use compiler.common.value_access.{compiler_value_discriminant, compiler_value_pa
 val RSF_PRIM_LAYOUT_V1: text = "#prim"
 val RSF_TEXT_LAYOUT_V1: text = "#text"
 
+fn mir_param_is_me_receiver_v1(fn_is_mutable: bool, fn_is_method: bool, fn_is_static: bool, index: i64, name: text) -> bool:
+    """Single authority for the by-reference `me` receiver of a lowered function.
+    A method binds its receiver as self/me. Param 0 of a free non-static `me` fn is
+    the receiver whatever its name (Ruling A; interpreter twin interp_copyout_struct_receiver,
+    seed param_writes_back): native_lowering_free_me_receiver_not_named_self_2026-12-16."""
+    if not fn_is_mutable or index != 0:
+        return false
+    if name == "self" or name == "me":
+        return true
+    not fn_is_method and not fn_is_static
+
 fn rsf_buffer_only_layout_v1(layout: text) -> bool:
     layout == RSF_PRIM_LAYOUT_V1 or layout == RSF_TEXT_LAYOUT_V1
 var _rsf_last_copied_struct_inner_tree_v1: [i64] = []
@@ -1515,14 +1526,20 @@ impl MirLowering:
         ctor_key != "" and ctor_key == target_layout_key
 
     fn site_j_keeps_struct_entry_copy_v1(fn_: HirFunction, param: HirParam, param_index: i64, parameter_type_name: text, is_class_param: bool, is_named_struct: bool, fn_has_mut_param: bool) -> bool:
-        """Single authority for whether `lower_function` materializes an entry copy of `param`."""
-        if not is_named_struct or is_class_param or fn_has_mut_param or param.is_mutable:
+        """Single authority for whether `lower_function` materializes an entry copy of `param`.
+        A `mut` sibling, `me` receiver or async body never drops the copy of a
+        plain struct param: it only disables the read-only-leaf elision, since
+        the sibling can alias the param (`f(a, a)`) or carry it out
+        (`sink.push(p)`, `self.items.push(p)`). Twin of the seed's
+        `site_j_keeps_entry_copy` (lowering_core.rs). See
+        doc/08_tracking/bug/site_j_mut_sibling_drops_struct_entry_copy_2026-12-15.md."""
+        if not is_named_struct or is_class_param or param.is_mutable:
             return false
-        val is_me_receiver = fn_.is_mutable and param_index == 0 and (param.name == "self" or param.name == "me")
+        val is_me_receiver = mir_param_is_me_receiver_v1(fn_.is_mutable, fn_.is_method, fn_.is_static, param_index, param.name)
         val is_short_param = self.nogc_strict and hir_type_is_short_candidate(param.type_)
         if is_me_receiver or is_short_param:
             return false
-        if struct_param_read_only_leaf_v1(fn_.body, param.symbol.id, self.symbols):
+        if not fn_has_mut_param and struct_param_read_only_leaf_v1(fn_.body, param.symbol.id, self.symbols):
             return false
         true
 
@@ -2663,18 +2680,72 @@ impl MirLowering:
             case _:
                 None
 
+    fn rsf_owner_preserving_field_v1(value: HirExpr, declared: HirType) -> bool:
+        # A scalar result alone says nothing about calls made while computing it.
+        if rsf_type_is_primitive_scalar_v1(declared):
+            match value.kind:
+                case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.BoolLit(_):
+                    return true
+                case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
+                    if val info = self.symbols.get_symbol_raw(symbol.id):
+                        if info.kind == SymbolKind.Parameter or info.kind == SymbolKind.Variable:
+                            if val actual = info.type_:
+                                return rsf_type_is_primitive_scalar_v1(actual)
+                            return value.has_type_ and rsf_type_is_primitive_scalar_v1(value.type_)
+                    return false
+                case _: return false
+        # A later in-place aggregate must preserve the owner through every field.
+        var nested = self.rsf_fresh_ctor_layout_key_v1(value)
+        if nested != "":
+            if nested != self.rsf_value_struct_layout_key_v1(declared):
+                return false
+        else:
+            val symbol_id = self.rsf_object_literal_symbol_v1(value)
+            if symbol_id < 0 or symbol_id != self.rsf_object_type_symbol_v1(declared):
+                return false
+            nested = self.rsf_class_layout_key_v1(symbol_id)
+            if nested == "":
+                return false
+        if val fields = self.rsf_ctor_field_slots_v1(value, nested):
+            return self.rsf_owner_preserved_after_v1(nested, fields, -1)
+        false
+
+    fn rsf_owner_preserved_after_v1(layout: text, slots: [(i64, HirExpr)], child: i64) -> bool:
+        # lower_struct_construct_core evaluates in declaration order, including
+        # named arguments, then allocates the parent. An earlier call cannot
+        # separate this child from the parent. A later omitted default can.
+        if not self.struct_field_hir_type.has(layout):
+            return false
+        val types: [HirType] = self.struct_field_hir_type[layout]
+        if types.len() != self.struct_field_order[layout].len():
+            return false
+        var present: Dict<i64, bool> = {}
+        var later = 0
+        for slot in slots:
+            if present.has(slot.0):
+                return false
+            present[slot.0] = true
+            if slot.0 > child:
+                if not self.rsf_owner_preserving_field_v1(slot.1, types[slot.0]):
+                    return false
+                later = later + 1
+        (child < 0 or present.has(child)) and later == types.len() - child - 1
+
     fn rsf_leaf_inner_indices_v1(leaf: HirExpr, layout: text) -> [i64]:
         """Inner-free tree of `leaf` (seed `literal_inner_fields`): each field written as an inline
         value-struct literal (same gate as the field copy), and below it the same for that literal's own
-        fields, at every level. Each such block is built in place or deep-copied at site F, so only the
-        block that encloses it holds it."""
+        fields, at every level. Keep a child only when its enclosing block is built
+        in the same ownership context. Compiler-generated copies use their own tree."""
         var out: [i64] = []
         val slots_opt = self.rsf_ctor_field_slots_v1(leaf, layout)
         if val slots = slots_opt:
             for slot in slots:
                 val value: HirExpr = slot.1
                 val value_layout = self.rsf_fresh_ctor_layout_key_v1(value)
-                if value_layout != "":
+                if value_layout != "" and self.rsf_owner_preserved_after_v1(layout, slots, slot.0):
+                    val types: [HirType] = self.struct_field_hir_type[layout]
+                    if value_layout != self.rsf_value_struct_layout_key_v1(types[slot.0]):
+                        continue
                     for word in rsf_tree_node_v1(slot.0, self.rsf_leaf_inner_indices_v1(value, value_layout)):
                         out.push(word)
         out
@@ -4288,7 +4359,12 @@ impl MirLowering:
                         case HirExprKind.StructLit(lit_ty, _):
                             return Some(lit_ty)
                         case HirExprKind.MethodCall(_, _, _, _):
-                            if val inner_p = rsf_pushed_chain_root_v1(li) ?? rsf_pushed_array_place_v1(li):
+                            # Sequential probes, not `??`: both operands are HirExpr?, and
+                            # native MIR rejects an Optional fallback for a record payload.
+                            var inner_place: HirExpr? = rsf_pushed_chain_root_v1(li)
+                            if inner_place.is_none():
+                                inner_place = rsf_pushed_array_place_v1(li)
+                            if val inner_p = inner_place:
                                 return self.rsf_place_expr_type_v1(fn_, inner_p, depth + 1)
                         case _: ()
                 return None
@@ -5951,6 +6027,7 @@ impl MirLowering:
             return []
         val outer_names: [text] = self.struct_field_order[outer_key]
         val outer_types: [HirType] = self.struct_field_hir_type[outer_key]
+        val slots = self.rsf_ctor_field_slots_v1(init_expr, outer_key) ?? []
         var names: [text] = []
         var values: [HirExpr] = []
         match init_expr.kind:
@@ -5976,7 +6053,7 @@ impl MirLowering:
                 val nested_symbol = self.rsf_object_literal_symbol_v1(values[vi])
                 if nested_symbol >= 0 and self.rsf_object_type_symbol_v1(outer_types[fidx]) == nested_symbol:
                     val nested_key = self.rsf_class_layout_key_v1(nested_symbol)
-                    if nested_key != "":
+                    if nested_key != "" and self.rsf_owner_preserved_after_v1(outer_key, slots, fidx):
                         owned.push(names[vi])
                         owned_keys.push(nested_key)
             vi = vi + 1

@@ -1,0 +1,67 @@
+# The compile snapshot's synthetic revision is independent of the Git commit.
+# Reconstruct each Git object from the bytes the admitted epoch is allowed to
+# read. Include framework dependencies, even when the retained spec matches.
+use app.test_runner_new.trace_git_checkout.{TraceGitCheckout, trace_git_checkout}
+use app.test_runner_new.trace_git_tree.{trace_git_tree_blobs}
+use app.test_runner_new.trace_git_content.{verify_trace_git_content}
+use app.test_runner_new.trace_execution_config.{TraceSpecSource}
+use compiler.driver.driver_build.native_full_inventory_sources.{NativeFullInventorySourcesV1}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded_bytes}
+use std.common.crypto.sha256.{sha256_text}
+
+use std.nogc_sync_mut.io.process_ops.{process_owned_start_v3}
+use app.test_runner_new.trace_process_capture.{TraceCapturedInput, collect_trace_output}
+
+# The interpreter pays per SHA-1 round. Use Git's own blob hashing for
+# larger SHA-1 objects within the V3 stdin limit. Send the captured array
+# directly and verify the owner's SHA-256 receipt against the SCV digest.
+# Never ask Git to reopen the mutable snapshot path.
+fn verify_captured_blob(root: text, body: [u8], digest: text, oid: text) -> Result<(), text>:
+    if oid.byte_len() != 40 or body.len() < 512 or body.len() > 16777216:
+        return verify_trace_git_content(body, digest, oid)
+    val args = ["--no-replace-objects", "--no-optional-locks", "-C", root,
+        "hash-object", "--no-filters", "--stdin"]
+    val started = process_owned_start_v3("git", args, body, 10000, 1000, 256)?
+    val expected = TraceCapturedInput(size: body.len(), digest: digest)
+    val output = collect_trace_output(started, 256, Some(expected))?
+    if output != oid + "\n" and output != oid + "\r\n":
+        return Err("frozen source differs from Git blob")
+    Ok(())
+
+pub fn verify_trace_git_revision(root: text, observed: Dict<text, text>,
+        rows: NativeFullInventorySourcesV1, source: TraceSpecSource) -> Result<TraceGitCheckout, text>:
+    val count = rows.source_count
+    if count < 1 or count > 20000 or rows.source_identities.len() != count or
+            rows.source_paths.len() != count or rows.source_digests.len() != count or
+            rows.source_byte_counts.len() != count:
+        return Err("invalid frozen Git verification scope")
+    if not source.path.ends_with("_spec.spl") or source.source_sha256 != "sha256:" + sha256_text(source.content):
+        return Err("invalid retained SSpec source")
+    # Both pins are part of the captured launch digest. Never substitute a
+    # newly observed HEAD for an absent or mismatched caller selection.
+    for key in ["SIMPLE_TRACE_GIT_HEAD", "SIMPLE_TRACE_GIT_TREE", "SIMPLE_SCV_SNAPSHOT_ROOT"]:
+        if not observed.contains_key(key) or observed[key] == "":
+            return Err("missing Git or snapshot selection")
+    val checkout = trace_git_checkout(root)?
+    if checkout.commit_id != observed["SIMPLE_TRACE_GIT_HEAD"] or checkout.tree_id != observed["SIMPLE_TRACE_GIT_TREE"]:
+        return Err("trace Git selection differs from clean checkout")
+    val blobs = trace_git_tree_blobs(root, checkout.tree_id, rows.source_identities)?
+    var retained = false
+    for index in 0..count:
+        val identity = rows.source_identities[index]
+        val path = rows.source_paths[index]
+        val size = rows.source_byte_counts[index]
+        if path != observed["SIMPLE_SCV_SNAPSHOT_ROOT"] + "/" + identity or size < 0 or size > 64 * 1024 * 1024:
+            return Err("invalid frozen source location or size: " + identity)
+        val bytes = file_read_regular_no_follow_bounded_bytes(path, size)?
+        if bytes.len() != size:
+            return Err("frozen source length changed: " + identity)
+        match verify_captured_blob(root, bytes, rows.source_digests[index], blobs[identity]):
+            case Err(reason): return Err(reason + ": " + identity)
+            case Ok(_): pass
+        if identity == source.path:
+            if source.source_sha256 != "sha256:" + rows.source_digests[index]:
+                return Err("retained SSpec differs from Git-verified source")
+            retained = true
+    if not retained: return Err("retained SSpec absent from Git verification scope")
+    Ok(checkout)

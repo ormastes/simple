@@ -592,7 +592,7 @@ impl HirLowering:
             return MethodResolution.Unresolved
         if val owner_symbol = self.symbols.get_symbol_raw(owner.id):
             match owner_symbol.kind:
-                case SymbolKind.Class | SymbolKind.Struct | SymbolKind.Enum:
+                case SymbolKind.Class | SymbolKind.Struct | SymbolKind.Enum | SymbolKind.Trait:
                     if val declared_method = self.symbols.lookup_static_method_raw(owner.id, method):
                         if declared_method.is_valid():
                             return MethodResolution.StaticMethod(owner, declared_method)
@@ -623,6 +623,47 @@ impl HirLowering:
             owner_raw = constructed_owner.id
         if self.symbols.record_instance_method_scalar_raw(owner_raw, method) < 0: return -1
         owner_raw
+
+    me flag_immutable_receiver_field_to_free_me(callee: HirExpr, args: [HirCallArg], span: Span):
+        """`take(self.f)` inside a plain `fn` method: parameter 0 of a free `me`
+        function is a write-back receiver (Ruling A), but the plain method's
+        `self` is a value copy, so the writes never reach its caller. Fable
+        ruling (2026-12-15, option B): a warning, not an error."""
+        if self.immutable_receiver_symbol_id < 0 or args.len() == 0 or args[0].has_name:
+            return
+        val callee_symbol = _hir_expr_symbol_or_invalid(callee.kind)
+        if not callee_symbol.is_valid() or not self.free_me_function_symbols.contains_key(callee_symbol.id):
+            return
+        var cursor = args[0].value
+        var through_member = false
+        var rooted_at_receiver = false
+        var steps = 0
+        while steps < 64 and not rooted_at_receiver:
+            steps = steps + 1
+            match cursor.kind:
+                case HirExprKind.Field(fbase, _, _):
+                    cursor = fbase
+                    through_member = true
+                case HirExprKind.Index(_, _):
+                    # An element of a self array field is shared storage, so
+                    # the callee's writes do reach it: not a copy write.
+                    return
+                case HirExprKind.NamedVar(rsym, _):
+                    if not through_member or rsym.id != self.immutable_receiver_symbol_id:
+                        return
+                    rooted_at_receiver = true
+                case HirExprKind.Var(rsym2):
+                    if not through_member or rsym2.id != self.immutable_receiver_symbol_id:
+                        return
+                    rooted_at_receiver = true
+                case _:
+                    return
+        if not rooted_at_receiver:
+            return
+        var callee_name = "?"
+        if val callee_info = self.symbols.get_symbol_raw(callee_symbol.id):
+            callee_name = callee_info.name
+        self.warning("W_RECEIVER_COPY_WRITE: `me {callee_name}` receives a field of the immutable receiver `self`; writes stay in the method's local copy of `self`; declare the method `me` to publish", span)
 
     me flag_immutable_view_method_call(recv: HirExpr, method_name: text, resolution: MethodResolution, span: Span):
         if self.immutable_view_symbols.len() == 0:
@@ -679,7 +720,7 @@ impl HirLowering:
         val owner = _hir_expr_symbol_or_invalid(lowered.kind)
         if not owner.is_valid(): return lowered
         val declared = self.symbols.get_symbol_raw(owner.id)
-        if declared == nil: return lowered
+        if declared.is_none(): return lowered
         match declared.kind:
             case SymbolKind.Class | SymbolKind.Struct | SymbolKind.Enum:
                 var arguments: [HirType] = []
@@ -1187,6 +1228,39 @@ impl HirLowering:
                     case _: ()
         None
 
+    fn resolve_self_trait_method_v1(static_resolution: MethodResolution, receiver: HirExpr, method_name: text) -> MethodResolution:
+        if val trait_self_type = self.current_method_self_type:
+            match static_resolution:
+                case MethodResolution.Unresolved:
+                    match trait_self_type.kind:
+                        case HirTypeKind.Named(trait_sym, _):
+                            if val trait_sym_info = self.symbols.get_symbol_raw(trait_sym.id):
+                                if trait_sym_info.kind == SymbolKind.Trait:
+                                    val recv_sym = _hir_expr_symbol_or_invalid(receiver.kind)
+                                    if recv_sym.is_valid():
+                                        if val recv_info = self.symbols.get_symbol_raw(recv_sym.id):
+                                            if recv_info.name == "self" or recv_info.name == "me":
+                                                if val trait_method = self.symbols.lookup_trait_method_raw(trait_sym.id, method_name):
+                                                    return MethodResolution.TraitMethod(trait_sym, trait_method)
+                        case _: ()
+                case _: ()
+        static_resolution
+
+    fn resolve_trait_method_arity_symbol_id(owner_id: i64, method_name: text) -> i64:
+        if owner_id < 0:
+            return -1
+        if val owner_sym = self.symbols.get_symbol_raw(owner_id):
+            match owner_sym.kind:
+                case SymbolKind.Trait:
+                    if val trait_method = self.symbols.lookup_trait_method_raw(owner_id, method_name):
+                        if trait_method.is_valid():
+                            return trait_method.id
+                    if val static_method = self.symbols.lookup_static_method_raw(owner_id, method_name):
+                        if static_method.is_valid():
+                            return static_method.id
+                case _: ()
+        -1
+
     fn resolve_method_call_arity_symbol_id(resolution: MethodResolution, receiver: HirExpr, method_name: text) -> i64:
         match resolution:
             case MethodResolution.StaticMethod(_, method_id):
@@ -1195,10 +1269,39 @@ impl HirLowering:
             case MethodResolution.InstanceMethod(_, method_id):
                 if method_id.is_valid():
                     return method_id.id
+            case MethodResolution.TraitMethod(_, method_id):
+                if method_id.is_valid():
+                    return method_id.id
             case _: ()
         val receiver_owner = self.field_owner_for_hir_expr(receiver)
         if receiver_owner >= 0:
-            return self.symbols.record_instance_method_scalar_raw(receiver_owner, method_name)
+            val instance_id = self.symbols.record_instance_method_scalar_raw(receiver_owner, method_name)
+            if instance_id >= 0:
+                return instance_id
+            val trait_id = self.resolve_trait_method_arity_symbol_id(receiver_owner, method_name)
+            if trait_id >= 0:
+                return trait_id
+        var bound_type: HirType? = if receiver.has_type_: Some(receiver.type_) else: None
+        if bound_type.is_none():
+            val recv_sym = _hir_expr_symbol_or_invalid(receiver.kind)
+            if recv_sym.is_valid():
+                bound_type = self.symbols.get_symbol_type_raw(recv_sym.id)
+        if val recv_type = bound_type:
+            match recv_type.kind:
+                case HirTypeKind.TypeParam(_, bounds):
+                    var matched_id = -1
+                    var match_count = 0
+                    for bound in bounds:
+                        match bound.kind:
+                            case HirTypeKind.Named(bound_sym, _):
+                                val candidate = self.resolve_trait_method_arity_symbol_id(bound_sym.id, method_name)
+                                if candidate >= 0:
+                                    matched_id = candidate
+                                    match_count = match_count + 1
+                            case _: ()
+                    if match_count == 1:
+                        return matched_id
+                case _: ()
         -1
 
     me lower_hir_if_chain_arms(arms: [IfArm]) -> [HirIfArm]:
@@ -1356,6 +1459,8 @@ impl HirLowering:
                         return HirExpr(kind: HirExprKind.Error, has_type_: false, type_: HirType(kind: HirTypeKind.Error, span: e.span), span: e.span)
                 self.check_aggregate_constructor_visible(call_callee_t, lowered_call_callee, e.span)
                 self.check_call_arity(lowered_call_callee, hir_args, e.span)
+                if self.immutable_receiver_symbol_id >= 0:
+                    self.flag_immutable_receiver_field_to_free_me(lowered_call_callee, hir_args, e.span)
                 return HirExpr(kind: HirExprKind.Call(lowered_call_callee, hir_args, hir_type_args), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: e.span), span: e.span)
             case ExprKind.OptionalChain(oc_base, oc_field):
                 return self.lower_hir_expr(optional_chain_desugar(oc_base, oc_field, false, [], [], e.span, self.optional_chain_receiver_is_result(oc_base)))
@@ -1398,26 +1503,8 @@ impl HirLowering:
                     if mc_instance_owner_raw >= 0:
                         val mc_instance_method_raw: i64 = self.symbols.record_instance_method_scalar_raw(mc_instance_owner_raw, method_name_t)
                         mc_resolution = MethodResolution.InstanceMethod(SymbolId(id: mc_instance_owner_raw), SymbolId(id: mc_instance_method_raw))
-                    elif val trait_self_type = self.current_method_self_type:
-                        # Inside a trait default method body, `self` has the
-                        # enclosing Trait type. Retain that trait identity on
-                        # `self.<method>()` for methods declared on that trait
-                        # so scalar/nominal defaults do not collide with
-                        # unrelated visible traits on the concrete Self type.
-                        match mc_static_resolution:
-                            case MethodResolution.Unresolved:
-                                match trait_self_type.kind:
-                                    case HirTypeKind.Named(trait_sym, _):
-                                        if val trait_sym_info = self.symbols.get_symbol_raw(trait_sym.id):
-                                            if trait_sym_info.kind == SymbolKind.Trait:
-                                                val recv_sym = _hir_expr_symbol_or_invalid(mc_lowered_receiver.kind)
-                                                if recv_sym.is_valid():
-                                                    if val recv_info = self.symbols.get_symbol_raw(recv_sym.id):
-                                                        if recv_info.name == "self" or recv_info.name == "me":
-                                                            if val trait_method = self.symbols.lookup_trait_method_raw(trait_sym.id, method_name_t):
-                                                                mc_resolution = MethodResolution.TraitMethod(trait_sym, trait_method)
-                                    case _: ()
-                            case _: ()
+                    else:
+                        mc_resolution = self.resolve_self_trait_method_v1(mc_static_resolution, mc_lowered_receiver, method_name_t)
                     var hir_args: [HirCallArg] = []
                     val mc_lambda_hint: HirType = self.lambda_element_hint_for_method(mc_lowered_receiver.kind, method_name_t, e.span)
                     for arg in method_args_t:
@@ -1479,7 +1566,7 @@ impl HirLowering:
                                     val mc_module_callable = self.module_member_callable_v1(mc_base_symbol, mc_module_name, method_name_t)
                                     if val mc_resolved_callable = mc_module_callable:
                                         val mc_callable_name = self.symbols.symbol_display_name(mc_resolved_callable, method_name_t)
-                                        self.check_call_arity_by_symbol_id(mc_resolved_callable.id, hir_args, e.span)
+                                        self.check_call_arity_by_symbol_id(mc_resolved_callable.id, hir_args, e.span, false)
                                         return HirExpr(
                                             kind: HirExprKind.Call(
                                                 HirExpr(kind: _hir_callable_named_var_payload(mc_resolved_callable, mc_callable_name), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: e.span), span: e.span),
@@ -1552,7 +1639,7 @@ impl HirLowering:
                                         )
                                     case _:
                                         ()
-                    self.check_call_arity_by_symbol_id(self.resolve_method_call_arity_symbol_id(mc_resolution, mc_lowered_receiver, method_name_t), hir_args, e.span)
+                    self.check_call_arity_by_symbol_id(self.resolve_method_call_arity_symbol_id(mc_resolution, mc_lowered_receiver, method_name_t), hir_args, e.span, true)
                     self.flag_immutable_view_method_call(mc_lowered_receiver, method_name_t, mc_resolution, e.span)
                     # Type `Dict<K,V>.keys()` as `[K]` and `.values()` as `[V]`
                     # while the freshly lowered receiver is still local. The
@@ -2200,6 +2287,8 @@ impl HirLowering:
                 if fallback_instance_owner_raw >= 0:
                     val fallback_instance_method_raw: i64 = self.symbols.record_instance_method_scalar_raw(fallback_instance_owner_raw, method_name_t)
                     fallback_resolution = MethodResolution.InstanceMethod(SymbolId(id: fallback_instance_owner_raw), SymbolId(id: fallback_instance_method_raw))
+                else:
+                    fallback_resolution = self.resolve_self_trait_method_v1(fallback_static_resolution, lowered_method_receiver, method_name_t)
                 var hir_args: [HirCallArg] = []
                 val fb_lambda_hint: HirType = self.lambda_element_hint_for_method(lowered_method_receiver.kind, method_name_t, e.span)
                 for arg in method_args_t:
@@ -2214,7 +2303,7 @@ impl HirLowering:
                     ))
                 if val enum_constructor = self.declared_enum_constructor_expr(fallback_enum_owner, method_name_t, hir_args, e.span):
                     return enum_constructor
-                self.check_call_arity_by_symbol_id(self.resolve_method_call_arity_symbol_id(fallback_resolution, lowered_method_receiver, method_name_t), hir_args, e.span)
+                self.check_call_arity_by_symbol_id(self.resolve_method_call_arity_symbol_id(fallback_resolution, lowered_method_receiver, method_name_t), hir_args, e.span, true)
                 self.flag_immutable_view_method_call(lowered_method_receiver, method_name_t, fallback_resolution, e.span)
                 # Same Dict<K,V>.keys()/.values() typing as the pre-dispatch
                 # MethodCall arm above -- see the full rationale there. Both
@@ -2296,6 +2385,8 @@ impl HirLowering:
                     # guard and body resolve" the only possible schedule.
                     val arm_pattern = self.lower_match_pattern_with_union_v1(typed_arm.pattern, match_subject_type, union_pattern_context)
                     val arm_guard = self.lower_hir_expr(typed_arm.guard)
+                    if typed_arm.has_guard:
+                        self.check_char_condition(arm_guard)
                     val arm_body = self.lower_hir_block(typed_arm.body)
 
                     self.symbols.pop_scope()
@@ -2311,6 +2402,8 @@ impl HirLowering:
 
             case ExprKind.Lambda(params, body):
                 val lam_params_t: [LambdaParam] = params
+                val lambda_return_type = self.staged_lambda_integer_return_type
+                self.staged_lambda_integer_return_type = None
                 # The closure may escape its enclosing unsafe block, so an
                 # outer type_erasure grant cannot authorize its stored types.
                 val enclosing_any_unsafe_depth = self.written_any_unsafe_depth
@@ -2355,13 +2448,20 @@ impl HirLowering:
                         is_mutable: false
                     ))
                     lam_param_i = lam_param_i + 1
+                # Only this lambda's own annotation may constrain its result.
+                val enclosing_return_type = self.contextual_integer_return_type
+                self.contextual_integer_return_type = lambda_return_type
                 val hir_body = self.lower_hir_expr(body)
+                if val declared = lambda_return_type:
+                    self.validate_contextual_integer_slot(hir_body, declared)
+                self.contextual_integer_return_type = enclosing_return_type
                 self.symbols.pop_scope()
                 self.written_any_unsafe_depth = enclosing_any_unsafe_depth
                 HirExprKind.Lambda(hir_params, hir_body, [])
 
             case ExprKind.Return(value):
                 val rv = self.lower_hir_expr(value)
+                self.validate_contextual_integer_return(rv)
                 HirExprKind.Return(rv)
 
             case ExprKind.Break(label):
@@ -2448,7 +2548,9 @@ impl HirLowering:
                             val symbol = self.symbols.define(var_, SymbolKind.Variable, nil, clause.span, Visibility.Private, false, nil)
                             HirCompClauseKind.For(symbol, self.lower_hir_expr(iter))
                         case If(cond):
-                            HirCompClauseKind.If(self.lower_hir_expr(cond))
+                            val hir_cond = self.lower_hir_expr(cond)
+                            self.check_char_condition(hir_cond)
+                            HirCompClauseKind.If(hir_cond)
                     hir_clauses = hir_clauses.push(HirCompClause(kind: hir_kind, span: clause.span))
                 HirExprKind.Comprehension(HirComprehensionKind.List, self.lower_hir_expr(expr), hir_clauses)
 

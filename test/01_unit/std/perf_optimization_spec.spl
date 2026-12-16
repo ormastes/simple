@@ -1,6 +1,4 @@
 # # Performance Optimization Specification
-# @tag:in-development
-# Reason: "reports done immediately for PureStd" asserts is_done() right after spawn, but the interpreter runs spawn on a real OS thread (race) — see doc/08_tracking/bug/std_suite_failures_are_unbuilt_features_2026-09-20.md
 #
 # **Feature IDs:** #perf-001 through #perf-003
 # **Category:** Runtime | Infrastructure
@@ -18,7 +16,7 @@
 #
 # | Concept | Description |
 # |---------|-------------|
-# | Backend switching | PureStd (single-thread) vs Native (concurrent crates) |
+# | Backend switching | PureStd vs Native (concurrent crates) |
 # | Closure execution | rt_thread_spawn_isolated now evaluates closure body |
 # | Channel communication | Threads can send/receive values via channels |
 
@@ -181,7 +179,7 @@ describe "rt_thread_spawn_isolated - Closure Execution":
             expect h._handle >= 1
             h.join()
 
-    context "thread is done after synchronous execution":
+    context "thread completion":
         it "reports done once joined":
             # Spawn runs on a real OS thread, so is_done() right after spawn
             # is a race; after join() the worker has finished.
@@ -189,12 +187,23 @@ describe "rt_thread_spawn_isolated - Closure Execution":
             handle.join()
             expect handle.is_done()
 
-        it "reports done immediately for PureStd":
+        it "reports PureStd completion before join":
             # @req REQ-SSPEC-UNIT
-            step("reports done immediately for PureStd")
+            step("reports PureStd completion before join")
+            val previous = rt_get_concurrent_backend()
+            rt_set_concurrent_backend("pure_std")
             val handle = spawn_thread(\: 42)
-            expect handle.is_done()
-            handle.join()
+            # Isolated workers can run concurrently even on PureStd.
+            var polls = 0
+            while polls < 2000 and not handle.is_done():
+                unsafe(capabilities: [ffi]):
+                    rt_thread_sleep(1)
+                polls = polls + 1
+            val completed = handle.is_done()
+            val result = handle.join()
+            rt_set_concurrent_backend(previous)
+            expect completed
+            expect result == 42
 
     context "multiple spawns and joins":
         it "spawns 10 threads and joins all":

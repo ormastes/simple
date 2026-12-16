@@ -1,6 +1,6 @@
 # `dict[k] ?? d` on Dict<text, text> yields raw 0 on a miss (2026-10-25)
 
-**Status:** open
+**Status:** closed (2026-12-15 rc-1.0.0-rc.74)
 
 ## Symptom
 Phase 3 Stage 3 (`simple.r7`, `simple.pu3`), in-process native-build route
@@ -45,7 +45,7 @@ The compiler fix described under "Compiler fix (open)" exists in
 `d[k]` left operand through `lower_index_expr(..., nil_probe=true)` so the
 undecoded `rt_dict_get` word is nil-tested before any text decode. The
 `driver_config_text_or` workaround in `driver_phase_gates.spl` is KEPT.
-Status: fix-implemented-verification-pending.
+Status: closed (2026-12-15 rc-1.0.0-rc.74) — verified on `bin/release/aarch64-unknown-linux-gnu/simple` (`da3618d33f`, PR #17429).
 
 Stage3 repro: rebuild stage3 from origin/release/1.0.0, native-build a probe
 with `val m: Dict<text, text> = {}; print(m["k"] ?? "dflt")` and expect `dflt`

@@ -30,7 +30,8 @@ int main(void) {
 
 extern bool rt_file_is_regular_no_follow(const uint8_t* path_ptr, uint64_t path_len);
 extern int rt_file_is_char_device(const uint8_t* path_ptr, uint64_t path_len);
-extern int rt_file_fsync(const uint8_t* path_ptr, uint64_t path_len);
+extern bool rt_dir_exists(const uint8_t* path_ptr, uint64_t path_len);
+extern bool rt_file_fsync(const uint8_t* path_ptr, uint64_t path_len);
 extern int64_t rt_file_read_text(const uint8_t* path_ptr, uint64_t path_len);
 extern int64_t rt_file_exists_probe_begin(void);
 extern int64_t rt_file_exists_probe_end(int64_t token);
@@ -86,6 +87,10 @@ int main(void) {
     CHECK(rt_file_read_text(NULL, 5) == 3);
 
     /* stat twins */
+    CHECK(rt_dir_exists(T(dir)));
+    CHECK(!rt_dir_exists(T(file)));
+    CHECK(!rt_dir_exists(T(missing)));
+    CHECK(!rt_dir_exists(NULL, 3));
     CHECK(rt_file_is_regular_no_follow(T(file)) == true);
     CHECK(rt_file_is_regular_no_follow(T(dir)) == false);
     CHECK(rt_file_is_regular_no_follow(T(missing)) == false);

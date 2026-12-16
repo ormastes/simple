@@ -24,7 +24,8 @@ export STAGE3_POLICY_SDN
 PHASE=""
 FORCE_MENU=0
 COMPILE_MODE="${SIMPLE_P3_COMPILE_MODE:-file}"
-FILE_WORKER_BATCH="${SIMPLE_FILE_WORKER_BATCH:-64}"
+# Unset by default: the native-build planner picks an adaptive, host-capped batch.
+FILE_WORKER_BATCH="${SIMPLE_FILE_WORKER_BATCH:-}"
 LINK_MODE="${SIMPLE_P3_LINK_MODE:-one-binary}"
 P4_LINK_MODE="${SIMPLE_P4_LINK_MODE:-one-binary}"
 P4_NEEDED_BACKENDS="${SIMPLE_P4_NEEDED_BACKENDS:-auto}"
@@ -82,7 +83,7 @@ Options:
   --p4-stage5-tools=all|none     Build Stage 5 essential tools during P4b (DEFAULT: all)
   --library-units                Pass --library-units to Phase 4 native-build invocations (opt-in static archives)
   --no-library-units             Pass --no-library-units to Phase 4 native-build invocations (DEFAULT: src -> .o)
-  --file-worker-batch=<N>        Modules per file-worker unit when compile-mode=file (DEFAULT: 64)
+  --file-worker-batch=<N>        Modules per file-worker unit when compile-mode=file (DEFAULT: unset; planner picks, host-capped)
   --linker=auto|internal|external
                                  Native linker engine for builds (DEFAULT: auto; internal exports SIMPLE_LINKER=internal)
   --win-config=mingw|msvc        Windows toolchain config (DEFAULT: mingw; optional: msvc)
@@ -590,12 +591,12 @@ case "$P4_LIBRARY_UNITS" in
     echo "ERROR: invalid library units setting '$P4_LIBRARY_UNITS' (expected 0 or 1)" >&2
     exit 2 ;;
 esac
-case "$FILE_WORKER_BATCH" in
-  ''|*[!0-9]*)
+case "${FILE_WORKER_BATCH:-1}" in
+  *[!0-9]*)
     echo "ERROR: --file-worker-batch must be a positive integer (got '$FILE_WORKER_BATCH')" >&2
     exit 2 ;;
 esac
-if [ "$FILE_WORKER_BATCH" -le 0 ] 2>/dev/null; then
+if [ -n "$FILE_WORKER_BATCH" ] && [ "$FILE_WORKER_BATCH" -le 0 ] 2>/dev/null; then
   echo "ERROR: --file-worker-batch must be a positive integer (got '$FILE_WORKER_BATCH')" >&2
   exit 2
 fi
@@ -1089,7 +1090,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
     echo "P3_PROFILE=dev-plain-debug"
   fi
   echo "P4_ORDER=p4a_then_p4b"
-  echo "FILE_WORKER_BATCH=$FILE_WORKER_BATCH"
+  echo "FILE_WORKER_BATCH=${FILE_WORKER_BATCH:-planner}"
   echo "SIMULATE_P4A_FAIL=$SIMULATE_P4A_FAIL"
   stage3_print_policy_env "$STAGE3_RESOLVED_TARGET" "$COMPILE_MODE" "$WIN_CONFIG" "$LINK_MODE"
   if [ "$STAGE3_HOST_PLATFORM" = "windows" ] && [ "$WIN_CONFIG" = "msvc" ]; then
@@ -1154,6 +1155,15 @@ if [ "$DRY_RUN" -eq 1 ]; then
 fi
 
 # Live execution helpers
+if [ "$COMPILE_MODE" = "file" ]; then
+  echo "[build-phase3-phase4] build-mode=file (default file -> obj via simple_build_runner for performance; pass --compile-mode=shard with SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 only for debug troubleshooting)" >&2
+else
+  if [ "${SIMPLE_ALLOW_PHASED_DEBUG_BUILD:-0}" != 1 ]; then
+    echo "ERROR: [build-phase3-phase4] --compile-mode=shard (phased HIR/MIR) is debug-only; the default is file -> obj. Set SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 only to diagnose a phased-only bug." >&2
+    exit 2
+  fi
+  echo "[build-phase3-phase4] build-mode=shard (diagnostic phase-based HIR/MIR build enabled)" >&2
+fi
 if [ -n "$MEM_GUARD_SCRIPT" ] && [ -f "$MEM_GUARD_SCRIPT" ]; then
   . "$MEM_GUARD_SCRIPT"
 fi
@@ -1489,7 +1499,7 @@ run_stage4_backend_dynlibs() {
         export SIMPLE_MIR_SHARDING="1"
       else
         export SIMPLE_FILE_WORKERS="1"
-        export SIMPLE_FILE_WORKER_BATCH="$FILE_WORKER_BATCH"
+        if [ -n "$FILE_WORKER_BATCH" ]; then export SIMPLE_FILE_WORKER_BATCH="$FILE_WORKER_BATCH"; fi
         if unset SIMPLE_HIR_SHARDING SIMPLE_MIR_SHARDING 2>/dev/null; then :; fi
       fi
       set -- \
@@ -1612,7 +1622,7 @@ run_p4a_debug_spy() {
       export SIMPLE_MIR_SHARDING="1"
     else
       export SIMPLE_FILE_WORKERS="1"
-      export SIMPLE_FILE_WORKER_BATCH="$FILE_WORKER_BATCH"
+      if [ -n "$FILE_WORKER_BATCH" ]; then export SIMPLE_FILE_WORKER_BATCH="$FILE_WORKER_BATCH"; fi
       if unset SIMPLE_HIR_SHARDING SIMPLE_MIR_SHARDING 2>/dev/null; then :; fi
     fi
 
@@ -1782,7 +1792,7 @@ run_p4b_release() {
       export SIMPLE_MIR_SHARDING="1"
     else
       export SIMPLE_FILE_WORKERS="1"
-      export SIMPLE_FILE_WORKER_BATCH="$FILE_WORKER_BATCH"
+      if [ -n "$FILE_WORKER_BATCH" ]; then export SIMPLE_FILE_WORKER_BATCH="$FILE_WORKER_BATCH"; fi
       if unset SIMPLE_HIR_SHARDING SIMPLE_MIR_SHARDING 2>/dev/null; then :; fi
     fi
 
@@ -1877,7 +1887,7 @@ run_p4b_release() {
           export SIMPLE_MIR_SHARDING="1"
         else
           export SIMPLE_FILE_WORKERS="1"
-          export SIMPLE_FILE_WORKER_BATCH="$FILE_WORKER_BATCH"
+          if [ -n "$FILE_WORKER_BATCH" ]; then export SIMPLE_FILE_WORKER_BATCH="$FILE_WORKER_BATCH"; fi
           if unset SIMPLE_HIR_SHARDING SIMPLE_MIR_SHARDING 2>/dev/null; then :; fi
         fi
         set -- \

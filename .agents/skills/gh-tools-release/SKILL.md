@@ -83,6 +83,15 @@ simple pkg tools status
 simple spm install devhub caret-suite mcp plugin
 ```
 
+### Fast Local Compiler + Build/Test Runner Deploy (`deploy-gh-rc-local.shs`)
+
+```sh
+# Offline self-test, candidate list, dry-run, and local install to bin/release/<triple>/
+sh scripts/release/deploy-gh-rc-local.shs --selftest
+sh scripts/release/deploy-gh-rc-local.shs --list
+sh scripts/release/deploy-gh-rc-local.shs
+```
+
 ### Via `fetch-gh-tools-rc.shs`
 
 ```sh
