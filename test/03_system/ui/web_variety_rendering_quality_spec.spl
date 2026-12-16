@@ -1,0 +1,163 @@
+"""
+# 10-Website Variety Rendering Quality & Chrome Parity System Spec (Lane 1)
+
+Verifies:
+1. Canonical 10-Website Variety Corpus (`01_editorial_article` .. `10_restaurant_menu_pos`)
+   at `1280x800`, including `<picture>` + Studio SVG/PNG badges + `simple_default.css`
+   on `06_studio_media_showcase` and mixed RTL/CJK/LTR bidi ledger on `09_intl_bidi_ledger`.
+2. Honest host probes for Chrome executable, DirectX, and Vulkan (never relabeling
+   CPU fallback pixels as `device_readback` / `vulkan` when host ICD is absent).
+3. Live Pure-Simple `Engine2D` parity between `cpu_scalar` (`software`) and `cpu_simd`
+   (`avx2`) plus the two SDK renderer fixes (`@media(...)` without space + `:root`
+   dark-mode custom property isolation, and multi-line `<pre>` `white-space: pre`
+   sidebar preservation in flex layout).
+4. Generated `1280x800` PNG captures (scalar, SIMD, Chrome), `1820x359` compare strips,
+   `910x1610` `web_variety_compare_grid.png`, and `web_variety_quality_perf.sdn` in both
+   `C:/dev/wt/captures-20261216/web_variety` and `C:/dev/wt/repos-20261216/simple-browser`.
+"""
+
+# @req REQ-WEB-VARIETY-PARITY REQ-CHROME-PARITY REQ-GPU-PROVENANCE REQ-CSS-MEDIA-ROOT REQ-PRE-FLEX-MINW
+# @tag: system, ui, browser, web, chrome, simd, vulkan
+# @timeout_secs 600
+
+use std.spec.{describe, it, expect, assert_true}
+use std.io_runtime.{env_get, file_exists, file_read, file_read_bytes}
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_engine2d_result_with_images,
+    web_document_cache_drain,
+    web_draw_ir_engine_cache_drain
+}
+use std.gc_async_mut.gpu.browser_engine.variety_web_quality_suite.{
+    variety_corpus_fixture_ids,
+    variety_corpus_fixtures,
+    variety_corpus_fixtures_filtered,
+    variety_discover_chrome_executable,
+    variety_probe_gpu_backends,
+    variety_compute_quality_metrics
+}
+
+fn _read_u32_be(b: [u8], off: i64) -> i64:
+    ((b[off].to_i64() << 24) | (b[off + 1].to_i64() << 16) | (b[off + 2].to_i64() << 8) | b[off + 3].to_i64())
+
+fn _png_dims(path: text) -> (bool, i64, i64):
+    if not file_exists(path):
+        return (false, 0, 0)
+    val bytes = file_read_bytes(path)
+    if bytes.len() < 24:
+        return (false, 0, 0)
+    val sig_ok = bytes[0] == 137u8 and bytes[1] == 80u8 and bytes[2] == 78u8 and bytes[3] == 71u8
+    if not sig_ok:
+        return (false, 0, 0)
+    (true, _read_u32_be(bytes, 16), _read_u32_be(bytes, 20))
+
+describe "Web Variety Rendering Quality & Chrome Parity":
+    it "exposes all 10 canonical variety fixtures including Studio media and RTL bidi":
+        val ids = variety_corpus_fixture_ids()
+        expect(ids.len()).to_equal(10)
+        expect(ids[0]).to_equal("01_editorial_article")
+        expect(ids[1]).to_equal("02_docs_code_portal")
+        expect(ids[2]).to_equal("03_analytics_dashboard")
+        expect(ids[3]).to_equal("04_ecommerce_cards")
+        expect(ids[4]).to_equal("05_forms_controls")
+        expect(ids[5]).to_equal("06_studio_media_showcase")
+        expect(ids[6]).to_equal("07_liquid_dark_devhub")
+        expect(ids[7]).to_equal("08_aqua_light_marketing")
+        expect(ids[8]).to_equal("09_intl_bidi_ledger")
+        expect(ids[9]).to_equal("10_restaurant_menu_pos")
+
+        val fixtures = variety_corpus_fixtures()
+        expect(fixtures.len()).to_equal(10)
+        expect(fixtures[2].html).to_contain("<svg")
+        expect(fixtures[5].html).to_contain("</picture>")
+        expect(fixtures[5].html).to_contain("app-content-well")
+        expect(fixtures[5].html).to_contain("--app-content-well")
+        expect(fixtures[5].images.len()).to_equal(4)
+        expect(fixtures[8].html).to_contain("dir='rtl'")
+
+    it "honestly probes Chrome, host SIMD, DirectX, and Vulkan without misattribution":
+        val chrome_bin = variety_discover_chrome_executable()
+        assert_true(chrome_bin != "" and file_exists(chrome_bin))
+
+        val probe = variety_probe_gpu_backends(64, 64)
+        assert_true(probe.host_simd_feature != "")
+        assert_true(probe.vulkan_status == "device_readback" or probe.vulkan_status == "ENVIRONMENT_BLOCKED_NO_HOST_VK_ICD")
+        assert_true(probe.directx_status == "device_readback" or probe.directx_status == "ENVIRONMENT_BLOCKED_NO_D3D11_DEVICE")
+
+    it "verifies live cpu_scalar vs cpu_simd parity and both SDK CSS/flex fixes":
+        web_document_cache_drain()
+        web_draw_ir_engine_cache_drain()
+
+        val root_html = "<!DOCTYPE html><html><head><style>:root{--page-bg:#ffffff;}@media(prefers-color-scheme:dark){:root{--page-bg:#111827;}}body{margin:0;background:var(--page-bg);}</style></head><body></body></html>"
+        val root_res = simple_web_layout_render_html_engine2d_result_with_images(root_html, 128, 64, "software", [])
+        expect(root_res.pixels.len()).to_equal(128 * 64)
+        expect(root_res.pixels[32 * 128 + 64] & 0xFFFFFFu32).to_equal(0xFFFFFFu32)
+
+        val docs_list = variety_corpus_fixtures_filtered("02_docs_code_portal")
+        expect(docs_list.len()).to_equal(1)
+        val docs_spec = docs_list[0]
+        val sc = simple_web_layout_render_html_engine2d_result_with_images(docs_spec.html, 1280, 800, "software", docs_spec.images)
+        val si = simple_web_layout_render_html_engine2d_result_with_images(docs_spec.html, 1280, 800, "cpu_simd", docs_spec.images)
+        expect(sc.pixels.len()).to_equal(1280 * 800)
+        expect(si.pixels.len()).to_equal(1280 * 800)
+        assert_true(sc.readback_source != "device_readback")
+        assert_true(si.readback_source != "device_readback")
+
+        val m = variety_compute_quality_metrics(sc.pixels, si.pixels, [], si.pixels)
+        expect(m.simd_vs_scalar_exact_pct).to_equal("100.00")
+
+        val sidebar_px = si.pixels[230 * 1280 + 220]
+        val sr = (sidebar_px >> 16) & 0xFFu32
+        val sg = (sidebar_px >> 8) & 0xFFu32
+        val sb = sidebar_px & 0xFFu32
+        assert_true(sr >= 235u32 and sg >= 240u32 and sb >= 245u32)
+
+    it "verifies all 10 PNG captures, compare strips, master grid, SDN report, and simple-browser copy":
+        var cap_dir = env_get("WEB_VARIETY_CAPTURE_DIR") ?? ""
+        if cap_dir == "":
+            cap_dir = "C:/dev/wt/captures-20261216/web_variety"
+
+        val ids = variety_corpus_fixture_ids()
+        for fid in ids:
+            val sc_info = _png_dims(cap_dir + "/" + fid + ".cpu_scalar.png")
+            assert_true(sc_info.0)
+            expect(sc_info.1).to_equal(1280)
+            expect(sc_info.2).to_equal(800)
+
+            val si_info = _png_dims(cap_dir + "/" + fid + ".cpu_simd.png")
+            assert_true(si_info.0)
+            expect(si_info.1).to_equal(1280)
+            expect(si_info.2).to_equal(800)
+
+            val ch_info = _png_dims(cap_dir + "/" + fid + ".chrome.png")
+            assert_true(ch_info.0)
+            expect(ch_info.1).to_equal(1280)
+            expect(ch_info.2).to_equal(800)
+
+            val cmp_info = _png_dims(cap_dir + "/" + fid + ".compare.png")
+            assert_true(cmp_info.0)
+            expect(cmp_info.1).to_equal(1820)
+            expect(cmp_info.2).to_equal(359)
+
+        val grid_info = _png_dims(cap_dir + "/web_variety_compare_grid.png")
+        assert_true(grid_info.0)
+        expect(grid_info.1).to_equal(910)
+        expect(grid_info.2).to_equal(1610)
+
+        val sdn_path = cap_dir + "/web_variety_quality_perf.sdn"
+        assert_true(file_exists(sdn_path))
+        val sdn_txt = file_read(sdn_path)
+        assert_true(sdn_txt.contains("status: \"PASS\""))
+        assert_true(sdn_txt.contains("source: \"measured\""))
+        assert_true(sdn_txt.contains("ENVIRONMENT_BLOCKED_NO_HOST_VK_ICD"))
+        for fid in ids:
+            assert_true(sdn_txt.contains(fid + ","))
+
+        val sb_root = "C:/dev/wt/repos-20261216/simple-browser"
+        val sb_grid = _png_dims(sb_root + "/doc/screenshots/web_variety/web_variety_compare_grid.png")
+        assert_true(sb_grid.0)
+        expect(sb_grid.1).to_equal(910)
+        expect(sb_grid.2).to_equal(1610)
+        assert_true(file_exists(sb_root + "/doc/08_tracking/perf/web_variety_quality_perf.sdn"))
+        val sb_readme = file_read(sb_root + "/README.md")
+        assert_true(sb_readme.contains("web_variety_compare_grid.png"))
+        assert_true(sb_readme.contains("ENVIRONMENT_BLOCKED_NO_HOST_VK_ICD"))

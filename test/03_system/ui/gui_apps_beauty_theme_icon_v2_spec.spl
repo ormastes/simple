@@ -1,0 +1,182 @@
+"""
+# GUI Apps Beauty, Themes, Springs & 60-Icon v2 System Spec
+
+Verifies:
+1. Common 60-app / 31-action `studio_icon_catalog_v2` parity, zero banned motifs,
+   6-scale rendering (`16/20/24/32/48/64 px`), and WCAG focal/accent contrast across
+   all 4 core themes (`liquid_dark`, `liquid_light`, `aqua_light`, `aqua_dark`).
+2. Golden Layering Law (`>= 97%` opaque `--app-content-well`, `0px` content blur,
+   achromatic shadows, geometric `- [] x` controls) and programmatic WCAG AA/AAA
+   contrast (`>= 4.5:1` body/muted/accent, `>= 3.0:1` control borders).
+3. Closed-form DHO spring motion (`85-185 ms` settle, `C^1` velocity-preserving
+   retargeting, `0%` opacity overshoot, `<= 60 ms` reduced-motion) + SDN metrics.
+4. Generated `1280x800` Pure-Simple PNG captures across all 7 app families,
+   60-icon contact sheets, TUI 4-theme proof, and spring proof strip.
+"""
+
+use std.spec.{describe, it, expect, assert_true}
+use std.io_runtime.{env_get, file_exists, file_read, file_read_bytes}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.color.{rgb}
+use common.ui.app_icon_registry.{app_icon_theme_style, app_icon_apply_theme_tone}
+use common.ui.studio_icon_catalog_v2.{
+    studio_icon_all_60_app_specs,
+    studio_icon_registered_31_action_specs,
+    studio_icon_spec_by_id_v2
+}
+use common.ui.studio_chrome_v2.{studio_chrome_palette_v2}
+use common.ui.liquid_glass_optical.{liquid_wcag_contrast_milli}
+use nogc_sync_mut.ui.studio_icon_renderer.{draw_studio_app_icon, draw_studio_action_icon}
+use nogc_sync_mut.ui.studio_font_kit.{studio_resolve_fonts}
+use app.liquid_showcase.studio_app_capture_gallery.{
+    compute_spring_metrics,
+    audit_all_4_theme_contrasts
+}
+
+fn _read_u32_be(b: [u8], off: i64) -> i64:
+    ((b[off].to_i64() << 24) | (b[off + 1].to_i64() << 16) | (b[off + 2].to_i64() << 8) | b[off + 3].to_i64())
+
+fn _png_dims(path: text) -> (bool, i64, i64):
+    if not file_exists(path):
+        return (false, 0, 0)
+    val bytes = file_read_bytes(path)
+    if bytes.len() < 24:
+        return (false, 0, 0)
+    val sig_ok = bytes[0] == 137u8 and bytes[1] == 80u8 and bytes[2] == 78u8 and bytes[3] == 71u8
+    if not sig_ok:
+        return (false, 0, 0)
+    (true, _read_u32_be(bytes, 16), _read_u32_be(bytes, 20))
+
+describe "GUI Apps Beauty, Themes, Springs & 60-Icon v2":
+    it "verifies 60-app and 31-action studio_icon_catalog_v2 across 4 themes and 6 scales":
+        val apps = studio_icon_all_60_app_specs()
+        val actions = studio_icon_registered_31_action_specs()
+        expect(apps.len()).to_equal(60)
+        expect(actions.len()).to_equal(31)
+
+        var badges: [text] = []
+        for sp in apps:
+            assert_true(sp.tui_badge.len() == 2)
+            assert_true(not badges.contains(sp.tui_badge))
+            badges.push(sp.tui_badge)
+            val lo = sp.app_id.lower()
+            assert_true(not lo.contains("finder") and not lo.contains("safari") and not lo.contains("siri"))
+            for tid in ["liquid_dark", "liquid_light", "aqua_light", "aqua_dark"]:
+                val st = app_icon_theme_style(tid)
+                val p_top = app_icon_apply_theme_tone(sp.grad_top, st.rgb_delta, st.sat_delta_pct)
+                val p_bot = app_icon_apply_theme_tone(sp.grad_bot, st.rgb_delta, st.sat_delta_pct)
+                val cf0 = liquid_wcag_contrast_milli(sp.glyph, p_top).to_i64()
+                val cf1 = liquid_wcag_contrast_milli(sp.glyph, p_bot).to_i64()
+                assert_true(cf0 >= 7000 and cf1 >= 7000)
+                val ca0 = liquid_wcag_contrast_milli(sp.accent, p_top).to_i64()
+                val ca1 = liquid_wcag_contrast_milli(sp.accent, p_bot).to_i64()
+                assert_true(ca0 >= 4500 and ca1 >= 4500)
+
+        expect(studio_icon_spec_by_id_v2("iceman").tui_badge).to_equal("oo")
+        expect(studio_icon_spec_by_id_v2("loader").tui_badge).to_equal("Lo")
+
+        val bg = rgb(13, 19, 34)
+        var eng = Engine2D.create_with_backend(340, 96, "software")
+        eng.clear(bg)
+        val scales = [16, 20, 24, 32, 48, 64]
+        var sx: i64 = 8
+        for sz in scales:
+            draw_studio_app_icon(eng, "iceman", "liquid_dark", sx, 12, sz)
+            sx = sx + sz + 8
+        draw_studio_action_icon(eng, "site_info", 280, 16, 16, rgb(245, 248, 255))
+        draw_studio_action_icon(eng, "bookmark_filled", 304, 16, 20, rgb(86, 194, 255))
+        val px = eng.read_pixels()
+        eng.shutdown()
+        var non_bg: i64 = 0
+        for p in px:
+            if p != bg:
+                non_bg = non_bg + 1
+        assert_true(non_bg > 500)
+
+    it "enforces Golden Layering Law, SFNT font loading, and programmatic WCAG contrast across all 4 themes":
+        val fonts = studio_resolve_fonts()
+        assert_true(fonts.ui_sans != "" and file_exists(fonts.ui_sans))
+        assert_true(fonts.code_mono != "" and file_exists(fonts.code_mono))
+
+        val rows = audit_all_4_theme_contrasts()
+        expect(rows.len()).to_equal(4)
+        for row in rows:
+            assert_true(row.well_opaque_alpha >= 247)
+            assert_true(row.body_on_well_milli >= 7000)
+            assert_true(row.muted_on_well_milli >= 4500)
+            assert_true(row.accent_fg_on_well_milli >= 4500)
+            assert_true(row.accent_cta_milli >= 4500)
+            assert_true(row.control_border_milli >= 3000)
+            assert_true(row.all_pass)
+
+        val ld = studio_chrome_palette_v2("liquid_dark")
+        val al = studio_chrome_palette_v2("aqua_light")
+        expect(ld.window_radius_px).to_equal(22)
+        expect(al.window_radius_px).to_equal(12)
+
+    it "proves closed-form DHO springs settle in 85-185ms, C1 retarget, 0% overshoot, and <= 60ms reduced-motion":
+        val m = compute_spring_metrics()
+        expect(m.crisp_settle_ms).to_be_greater_than(84)
+        expect(m.crisp_settle_ms).to_be_less_than(186)
+        expect(m.morph_settle_ms).to_be_greater_than(84)
+        expect(m.morph_settle_ms).to_be_less_than(186)
+        expect(m.aqua_settle_ms).to_be_greater_than(84)
+        expect(m.aqua_settle_ms).to_be_less_than(186)
+        expect(m.reduced_motion_settle_ms).to_be_less_than(61)
+        expect(m.opacity_overshoot_pct).to_equal(0)
+        assert_true(m.c1_pos_continuous)
+        assert_true(m.c1_vel_continuous)
+        assert_true(m.all_pass)
+
+    it "verifies all rendered 1280x800 app captures, 60-icon sheets, TUI, and spring SDN metrics exist":
+        var cap_dir = env_get("CAPTURE_OUT_DIR") ?? ""
+        if cap_dir == "":
+            cap_dir = "C:/dev/wt/captures-20261216/gui_apps"
+
+        val apps_1280x800 = [
+            "browser_liquid_dark.png",
+            "browser_liquid_light.png",
+            "browser_aqua_light.png",
+            "browser_aqua_dark.png",
+            "ide_liquid_dark.png",
+            "ide_aqua_light.png",
+            "office_liquid_dark.png",
+            "office_aqua_light.png",
+            "caret_devhub_liquid_dark.png",
+            "caret_devhub_aqua_light.png",
+            "orchestrator_smux_liquid_dark.png",
+            "orchestrator_smux_aqua_light.png",
+            "erp_analytics_liquid_dark.png",
+            "erp_analytics_aqua_light.png",
+            "restaurant_pos_liquid_dark.png",
+            "restaurant_pos_aqua_light.png",
+            "showcase_liquid_dark.png",
+            "showcase_liquid_light.png",
+            "showcase_aqua_light.png",
+            "showcase_aqua_dark.png",
+            "wm_desktop_liquid_dark.png",
+            "wm_desktop_aqua_light.png",
+            "ui_showcase_liquid_dark.png",
+            "dashboard_aqua_light.png"
+        ]
+        for fname in apps_1280x800:
+            val info = _png_dims(cap_dir + "/" + fname)
+            assert_true(info.0)
+            expect(info.1).to_equal(1280)
+            expect(info.2).to_equal(800)
+
+        for tid in ["liquid_dark", "liquid_light", "aqua_light", "aqua_dark"]:
+            val cat = _png_dims(cap_dir + "/app_icons_catalog_" + tid + ".png")
+            assert_true(cat.0)
+            expect(cat.1).to_equal(1440)
+            expect(cat.2).to_equal(1180)
+
+        assert_true(_png_dims(cap_dir + "/spring_animation_proof_strip.png").0)
+        assert_true(_png_dims(cap_dir + "/tui_4themes.png").0)
+        assert_true(file_exists(cap_dir + "/spring_animation_metrics.sdn"))
+        assert_true(file_exists(cap_dir + "/telemetry_receipt.sdn"))
+        val sm_txt = file_read(cap_dir + "/spring_animation_metrics.sdn")
+        assert_true(sm_txt.contains("status: PASS"))
+        val tel_txt = file_read(cap_dir + "/telemetry_receipt.sdn")
+        assert_true(tel_txt.contains("app_icons_count: 60"))
+        assert_true(tel_txt.contains("action_icons_count: 31"))

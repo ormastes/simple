@@ -35,7 +35,82 @@ fn _css_root_prefix_is_preamble(prefix: text) -> bool:
 fn _css_strip_comments(css: text) -> text:
     css_strip_comments(css)
 
+fn _css_root_enclosing_wrappers_apply(css: text, rp: i64, viewport_w: i32) -> bool:
+    if viewport_w < 0:
+        return true
+    if not css.contains("@"):
+        return true
+    var stack: [text] = [""; 64]
+    var depth = 0
+    var cursor: i64 = 0
+    var stmt_start: i64 = 0
+    var guard: i64 = 0
+    while cursor < rp and guard <= rp:  # cpu-lane-loop-ok: jumps between brace/semicolon tokens via native find_from up to `:root` offset rp
+        guard = guard + 1
+        val op = find_from(css, "{", cursor)
+        val cl = find_from(css, "}", cursor)
+        val sc = find_from(css, ";", cursor)
+        val next_open = if op >= 0 and op < rp: op else: rp
+        val next_close = if cl >= 0 and cl < rp: cl else: rp
+        val next_semi = if sc >= 0 and sc < rp: sc else: rp
+        if next_semi < next_open and next_semi < next_close:
+            cursor = next_semi + 1
+            stmt_start = cursor
+            continue
+        if next_open == rp and next_close == rp:
+            break
+        if next_open < next_close:
+            val opener = css.substring(stmt_start, next_open).trim()
+            if depth < stack.len():
+                stack[depth] = opener
+            depth = depth + 1
+            cursor = next_open + 1
+            stmt_start = cursor
+        else:
+            if depth > 0:
+                depth = depth - 1
+            cursor = next_close + 1
+            stmt_start = cursor
+    var d = 0
+    while d < depth and d < stack.len():  # cpu-lane-loop-ok: checks <=64 enclosing brace-stack ancestors for @media/@supports
+        val anc = stack[d].trim()
+        val lanc = anc.lower()
+        if lanc.starts_with("@"):
+            if (
+                lanc == "@media" or
+                lanc.starts_with("@media ") or
+                lanc.starts_with("@media\t") or
+                lanc.starts_with("@media\n") or
+                lanc.starts_with("@media(")
+            ):
+                if not _media_prelude_applies(anc, viewport_w):
+                    return false
+            elif (
+                lanc == "@supports" or
+                lanc.starts_with("@supports ") or
+                lanc.starts_with("@supports\t") or
+                lanc.starts_with("@supports\n") or
+                lanc.starts_with("@supports(")
+            ):
+                if not eval_supports_query(anc.substring(9, anc.byte_len()).trim()):
+                    return false
+            elif (
+                lanc == "@layer" or
+                lanc.starts_with("@layer ") or
+                lanc.starts_with("@layer\t") or
+                lanc.starts_with("@layer\n") or
+                lanc.starts_with("@layer(")
+            ):
+                val _layer_ok = true
+            else:
+                return false
+        d = d + 1
+    true
+
 fn _css_collect_custom_props(css: text, root_attrs: text) -> text:
+    _css_collect_custom_props_vw(css, root_attrs, -1)
+
+fn _css_collect_custom_props_vw(css: text, root_attrs: text, viewport_w: i32) -> text:
     # Collect --name: value pairs from :root { } blocks.
     # Returns a compact string of "--name:value\n" entries.
     #
@@ -99,6 +174,9 @@ fn _css_collect_custom_props(css: text, root_attrs: text) -> text:
         val close = find_from(css, "}", brace)
         if close < 0:
             break
+        if not _css_root_enclosing_wrappers_apply(css, rp, viewport_w):
+            pos = close + 1
+            continue
         val body = css.substring(brace + 1, close)
         val body_len = body.byte_len()
         var bp: i64 = 0
@@ -730,21 +808,24 @@ fn _css_scan_rules_simple(css: text, requested_rule_cap: i32) -> CssRuleScan:
                         lower_ancestor == "@media" or
                         lower_ancestor.starts_with("@media ") or
                         lower_ancestor.starts_with("@media\t") or
-                        lower_ancestor.starts_with("@media\n")
+                        lower_ancestor.starts_with("@media\n") or
+                        lower_ancestor.starts_with("@media(")
                     ):
                         kind = CssWrapperKind.Media
                     elif (
                         lower_ancestor == "@supports" or
                         lower_ancestor.starts_with("@supports ") or
                         lower_ancestor.starts_with("@supports\t") or
-                        lower_ancestor.starts_with("@supports\n")
+                        lower_ancestor.starts_with("@supports\n") or
+                        lower_ancestor.starts_with("@supports(")
                     ):
                         kind = CssWrapperKind.Supports
                     elif (
                         lower_ancestor == "@layer" or
                         lower_ancestor.starts_with("@layer ") or
                         lower_ancestor.starts_with("@layer\t") or
-                        lower_ancestor.starts_with("@layer\n")
+                        lower_ancestor.starts_with("@layer\n") or
+                        lower_ancestor.starts_with("@layer(")
                     ):
                         kind = CssWrapperKind.Layer
                     wrapper_kinds.push(kind)
@@ -1099,7 +1180,7 @@ fn _extract_css_vw_with_rule_limit(
         if pre_close < 0:
             break
         val pre_css = _css_strip_comments(html.substring(pre_open + 1, pre_close))
-        val collected_props = _css_collect_custom_props(pre_css, root_attrs)
+        val collected_props = _css_collect_custom_props_vw(pre_css, root_attrs, viewport_w)
         val scoped_props = _css_collect_scoped_custom_props(
             pre_css, collected_props
         )

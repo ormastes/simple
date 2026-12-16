@@ -1,0 +1,198 @@
+# @cover src/lib/nogc_sync_mut/gpu/engine2d/simd_kernels.spl 85%
+# @cover src/lib/nogc_sync_mut/gpu/engine2d/simd_isa_provider.spl 85%
+# @cover src/lib/gc_async_mut/gpu/engine2d/backend_perf_quality_matrix.spl 80%
+# @tag: unit, gpu, engine2d, simd, mmx, sse, avx2, vulkan, perf
+
+use std.spec.{describe, context, it, expect}
+use std.spec.step
+use std.env.variables.{env_set, env_unset}
+use std.gpu.engine2d.simd_kernels.{
+    SimdLevel, _forced_simd_level, detect_simd_level, reset_simd_level_cache,
+    engine2d_simd_level_name, engine2d_simd_lane_pixels, engine2d_simd_lane_width_for_name,
+    cpu_simd_runtime_evidence, _scalar_blend_row,
+    swar_mmx_blend_pair_opaque_u64, swar_mmx_fill_span_u32, swar_mmx_copy_span_u32,
+    swar_mmx_blend_span_u32, swar_mmx_blend_const_span_u32
+}
+use std.nogc_sync_mut.gpu.engine2d.simd_isa_provider.{
+    simd_isa_fill_const, simd_isa_copy_span, simd_isa_src_over_const,
+    simd_isa_src_over_image, simd_isa_blend_span, simd_isa_blend_const_span,
+    register_simd_isa_provider
+}
+use std.common.gpu.engine2d.scalar_oracle.{
+    oracle_fill_const, oracle_copy_span, oracle_src_over_const,
+    oracle_src_over_image, oracle_hash_span
+}
+use std.common.gpu.engine2d.kernel_registry.{
+    kernel_table_lookup, KERNEL_OP_FILL_CONST, KERNEL_OP_COPY_SPAN,
+    KERNEL_OP_SRC_OVER_CONST, KERNEL_OP_SRC_OVER_IMAGE,
+    KERNEL_FORMAT_ARGB8888_STRAIGHT, KERNEL_ALIGN_UNKNOWN,
+    KERNEL_SPAN_CONTIGUOUS, KERNEL_BUCKET_LARGE
+}
+use std.gc_async_mut.gpu.engine2d.backend_perf_quality_matrix.{
+    run_engine2d_backend_perf_quality_matrix
+}
+use std.nogc_sync_mut.io_runtime.{time_now_unix_micros}
+
+fn make_patterned_span(n: i64, seed: i64) -> [u32]:
+    var out: [u32] = [0u32; n.to_i32()]
+    var i: i64 = 0
+    while i < n:
+        val a = ((seed + i * 37) % 256) as u32
+        val r = ((seed * 3 + i * 17) % 256) as u32
+        val g = ((seed * 5 + i * 29) % 256) as u32
+        val b = ((seed * 7 + i * 43) % 256) as u32
+        out[i.to_i32()] = (a << 24u32) | (r << 16u32) | (g << 8u32) | b
+        i = i + 1
+    out
+
+describe "SimdLevel MMX/SSE/SSE4.2/AVX2/AVX-512 metadata and lane widths":
+    it "maps every SimdLevel variant to canonical name and pixel lane width":
+        step("Verify engine2d_simd_level_name and lane_pixels across scalar..avx512")
+        expect(engine2d_simd_level_name(SimdLevel.None_)).to_equal("scalar")
+        expect(engine2d_simd_level_name(SimdLevel.Mmx)).to_equal("mmx")
+        expect(engine2d_simd_level_name(SimdLevel.Sse)).to_equal("sse")
+        expect(engine2d_simd_level_name(SimdLevel.Sse42)).to_equal("sse42")
+        expect(engine2d_simd_level_name(SimdLevel.Avx2)).to_equal("avx2")
+        expect(engine2d_simd_level_name(SimdLevel.Avx512)).to_equal("avx512")
+
+        expect(engine2d_simd_lane_pixels(SimdLevel.None_)).to_equal(1)
+        expect(engine2d_simd_lane_pixels(SimdLevel.Mmx)).to_equal(2)
+        expect(engine2d_simd_lane_pixels(SimdLevel.Sse)).to_equal(4)
+        expect(engine2d_simd_lane_pixels(SimdLevel.Sse42)).to_equal(4)
+        expect(engine2d_simd_lane_pixels(SimdLevel.Avx2)).to_equal(8)
+        expect(engine2d_simd_lane_pixels(SimdLevel.Avx512)).to_equal(16)
+
+        expect(engine2d_simd_lane_width_for_name("scalar")).to_equal(1)
+        expect(engine2d_simd_lane_width_for_name("mmx")).to_equal(2)
+        expect(engine2d_simd_lane_width_for_name("sse")).to_equal(4)
+        expect(engine2d_simd_lane_width_for_name("sse2")).to_equal(4)
+        expect(engine2d_simd_lane_width_for_name("sse42")).to_equal(4)
+        expect(engine2d_simd_lane_width_for_name("avx2")).to_equal(8)
+        expect(engine2d_simd_lane_width_for_name("avx512")).to_equal(16)
+
+    it "forces mmx/sse/sse2/sse42/avx2/avx512 and discloses mismatch honestly":
+        step("Verify _forced_simd_level and cpu_simd_runtime_evidence disclosure")
+        expect(_forced_simd_level("mmx").to_text()).to_equal("MMX")
+        expect(_forced_simd_level("sse").to_text()).to_equal("SSE")
+        expect(_forced_simd_level("sse2").to_text()).to_equal("SSE4.2")
+        expect(_forced_simd_level("sse42").to_text()).to_equal("SSE4.2")
+        expect(_forced_simd_level("avx2").to_text()).to_equal("AVX2")
+        expect(_forced_simd_level("avx512").to_text()).to_equal("AVX-512")
+
+        env_set("SIMPLE_2D_SIMD", "mmx")
+        reset_simd_level_cache()
+        val mmx_ev = cpu_simd_runtime_evidence()
+        expect(mmx_ev.feature).to_equal("mmx")
+        expect(mmx_ev.level).to_equal("MMX")
+        expect(mmx_ev.reason).to_contain("SWAR/MMX")
+
+        env_set("SIMPLE_2D_SIMD", "avx512")
+        reset_simd_level_cache()
+        val avx512_ev = cpu_simd_runtime_evidence()
+        expect(avx512_ev.level).to_equal("AVX-512")
+        expect(avx512_ev.reason).to_contain("DISCLOSURE:")
+
+        env_unset("SIMPLE_2D_SIMD")
+        reset_simd_level_cache()
+
+describe "64-bit 2-pixel packed SWAR/MMX parity across all edge alphas":
+    it "matches scalar oracle bit-for-bit on alphas 0, 1, 2, 127, 128, 254, 255":
+        step("Exercise swar_mmx_blend_span_u32 and swar_mmx_blend_const_span_u32 on edge alphas")
+        val alphas: [u32] = [0u32, 1u32, 2u32, 127u32, 128u32, 254u32, 255u32]
+        val samples: [u32] = [0u32, 1u32, 63u32, 64u32, 127u32, 128u32, 255u32]
+        val n: i64 = 49
+        var src: [u32] = [0u32; n.to_i32()]
+        var dst_mmx: [u32] = [0u32; n.to_i32()]
+        var dst_scalar: [u32] = [0u32; n.to_i32()]
+
+        var k: i64 = 0
+        for a in alphas:
+            for c in samples:
+                val da = if (k % 3) == 0: 255u32 else: (if (k % 3) == 1: 128u32 else: 0u32)
+                val s = (a << 24u32) | (c << 16u32) | ((255u32 - c) << 8u32) | ((c * 3u32) & 0xFFu32)
+                val d = (da << 24u32) | (((c + 40u32) & 0xFFu32) << 16u32) | (c << 8u32) | 0x5Au32
+                src[k.to_i32()] = s
+                dst_mmx[k.to_i32()] = d
+                dst_scalar[k.to_i32()] = d
+                k = k + 1
+
+        swar_mmx_blend_span_u32(dst_mmx, 0, src, 0, n)
+        oracle_src_over_image(dst_scalar, 0, src, 0, n)
+        expect(oracle_hash_span(dst_mmx, 0, n)).to_equal(oracle_hash_span(dst_scalar, 0, n))
+
+        # Test opaque-dst fast path (da == 255) & constant-color SWAR/MMX across every edge alpha
+        for a in alphas:
+            val colour = ((a << 24u32) | 0x00C38442u32) as i64
+            var c_mmx = make_patterned_span(67, 17)
+            var c_oracle = make_patterned_span(67, 17)
+            swar_mmx_blend_const_span_u32(c_mmx, 3, 61, colour as u32)
+            oracle_src_over_const(c_oracle, 3, 61, colour)
+            expect(oracle_hash_span(c_mmx, 0, 67)).to_equal(oracle_hash_span(c_oracle, 0, 67))
+
+            var op_mmx: [u32] = [0xFF335577u32; 33]
+            var op_oracle: [u32] = [0xFF335577u32; 33]
+            swar_mmx_blend_const_span_u32(op_mmx, 1, 31, colour as u32)
+            oracle_src_over_const(op_oracle, 1, 31, colour)
+            expect(oracle_hash_span(op_mmx, 0, 33)).to_equal(oracle_hash_span(op_oracle, 0, 33))
+
+            var img_src: [u32] = [colour as u32; 33]
+            var img_mmx: [u32] = [0xFF224466u32; 33]
+            var img_oracle: [u32] = [0xFF224466u32; 33]
+            swar_mmx_blend_span_u32(img_mmx, 1, img_src, 1, 31)
+            oracle_src_over_image(img_oracle, 1, img_src, 1, 31)
+            expect(oracle_hash_span(img_mmx, 0, 33)).to_equal(oracle_hash_span(img_oracle, 0, 33))
+
+describe "simd_isa_provider bulk kernels & register_simd_isa_provider":
+    it "matches scalar_oracle bit-for-bit on offset sub-spans without per-pixel copy loops":
+        step("Compare simd_isa_* span helpers on offset windows inside larger buffers")
+        val cap: i64 = 512
+        val off: i64 = 37
+        val count: i64 = 259
+        val src = make_patterned_span(cap, 99)
+
+        var d_copy_simd = make_patterned_span(cap, 11)
+        var d_copy_oracle = make_patterned_span(cap, 11)
+        simd_isa_copy_span(d_copy_simd, off, src, 19, count)
+        oracle_copy_span(d_copy_oracle, off, src, 19, count)
+        expect(oracle_hash_span(d_copy_simd, 0, cap)).to_equal(oracle_hash_span(d_copy_oracle, 0, cap))
+
+        var d_const_simd = make_patterned_span(cap, 22)
+        var d_const_oracle = make_patterned_span(cap, 22)
+        simd_isa_src_over_const(d_const_simd, off, count, 0x803377BB)
+        oracle_src_over_const(d_const_oracle, off, count, 0x803377BB)
+        expect(oracle_hash_span(d_const_simd, 0, cap)).to_equal(oracle_hash_span(d_const_oracle, 0, cap))
+
+        var d_img_simd = make_patterned_span(cap, 33)
+        var d_img_oracle = make_patterned_span(cap, 33)
+        simd_isa_src_over_image(d_img_simd, off, src, 23, count)
+        oracle_src_over_image(d_img_oracle, off, src, 23, count)
+        expect(oracle_hash_span(d_img_simd, 0, cap)).to_equal(oracle_hash_span(d_img_oracle, 0, cap))
+
+    it "seals kernel table via register_simd_isa_provider with honest timing gates":
+        step("Call register_simd_isa_provider() and verify table is sealed and functional")
+        var table = register_simd_isa_provider()
+        expect(table.sealed).to_equal(true)
+        val slot = kernel_table_lookup(
+            table, KERNEL_OP_COPY_SPAN, KERNEL_FORMAT_ARGB8888_STRAIGHT,
+            KERNEL_ALIGN_UNKNOWN, KERNEL_SPAN_CONTIGUOUS, KERNEL_BUCKET_LARGE
+        )
+        expect(slot >= 0).to_equal(true)
+
+describe "Engine2D DrawIR multi-ISA parity & backend quality matrix":
+    it "renders DrawIR glass/cards/gradient/shadow/glyph/icon with 0 diff pixels across scalar/mmx/sse2/sse42/avx2":
+        step("Run backend_perf_quality_matrix on 128x80 smoke viewport and verify 0 diff pixels + honest probes")
+        val report = run_engine2d_backend_perf_quality_matrix(
+            128, 80, 1, "C:/dev/wt/captures-20261216/engine2d_backends/unit_smoke"
+        )
+        expect(report.all_cpu_bit_exact).to_equal(true)
+        expect(report.total_diff_pixels).to_equal(0)
+        expect(report.cpu_lanes.len()).to_equal(5)
+        for lane in report.cpu_lanes:
+            expect(lane.diff_pixels_vs_scalar).to_equal(0)
+            expect(lane.exact_pct_x100).to_equal(10000)
+            expect(lane.rmse_milli).to_equal(0)
+            expect(lane.rendered_commands).to_be_greater_than(10)
+            expect(lane.glass_materials).to_be_greater_than(0)
+        expect(report.gpu_probes.len()).to_equal(2)
+        expect(report.sdn_text).to_contain("all_cpu_lanes_bit_exact true")
+        expect(report.sdn_text).to_contain("total_diff_pixels 0")
