@@ -1,7 +1,7 @@
 # scv structural 3-way merge falls back to conflict-data and drops one side's edit
 
 Date: 2026-08-27
-Status: closed (verified 2026-12-16 on Linux, see the last section; superseded header kept below)
+Status: closed — seed-verified; self-hosted grant not executed (2026-12-16: Rust seed 5/5 + 8/8 on Linux; the grant below needs a deployed self-hosted `bin/release/simple`, which this host lacks)
 Previous status: BLOCKED (triage 2026-11-11, lane boot22) — executed re-verification
 forbidden in-lane: the finding spec requires the deployed self-hosted binary
 `bin/release/simple`, absent here, and the tracked seed cannot run the scv CLI

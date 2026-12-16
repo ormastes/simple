@@ -85,7 +85,7 @@ path meeting the 10,000-observation target; permanent alias allocation; immutabl
 config/reproduction/observation/expectation/evaluation revision model
 (REQ-016..021); provider delivery and retention CAS joined through the SJ writer.
 
-## Triage 2026-12-16 (Linux x86_64, lane BF): shard says closed, gap still LIVE
+## Triage 2026-12-16 (Linux x86_64, lane BF): shard REOPENED, gap still LIVE
 
 The shard (`db/<id>.sdn`) has been `closed` since 2026-11-27 ("stale: FIXED by
 p3sweep2"). That closure covers only the fail-closed insert admission and the
@@ -102,3 +102,7 @@ The failing example ("preserves checkpoint counters and pending entries when
 replacement fails") was a regression from `2fee3f0c38d` (2026-12-15):
 `WriteAheadLog.checkpoint() -> bool` returned `write_checkpoint(false).?`, a
 `text?`. Fixed in the same lane with `.is_some()`; it is now 8/8.
+
+The shard is reopened (status `open`, 2026-12-16, Fable ruling D2) and its
+"stale: FIXED by p3sweep2" title prefix is dropped. The 2026-11-27 partial fix
+stays recorded as an investigation-log row.
