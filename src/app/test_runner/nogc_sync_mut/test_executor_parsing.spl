@@ -1009,6 +1009,31 @@ fn crash_last_output_suffix(combined: text) -> text:
         return "; last output: {evidence} -- {detail}"
     "; last output: {evidence}"
 
+# Bounded tail of a child stream, single-line, for "Process exited" diagnostics.
+# The opaque "Process exited with code 1" used to swallow the real child error
+# (doc/08_tracking/bug/db/test_runner_child_exit1_no_diagnostic_rc71_2026-12-16.sdn).
+val CHILD_DIAG_TAIL_CAP: i64 = 600
+
+fn child_stream_tail(stream: text, cap: i64) -> text:
+    val trimmed = stream.trim()
+    if trimmed == "":
+        return ""
+    val n = trimmed.len()
+    val start = if n > cap: n - cap else: 0
+    var tail = strip_ansi(trimmed[start:]).replace("\r", "").replace("\n", " | ")
+    if start > 0:
+        tail = "..." + tail
+    tail
+
+pub fn child_exit_detail(exit_code: i32, stdout: text, stderr: text) -> text:
+    val err_tail = child_stream_tail(stderr, CHILD_DIAG_TAIL_CAP)
+    if err_tail != "":
+        return "Process exited with code {exit_code}; stderr tail: {err_tail}"
+    val out_tail = child_stream_tail(stdout, CHILD_DIAG_TAIL_CAP)
+    if out_tail != "":
+        return "Process exited with code {exit_code}; stdout tail: {out_tail}"
+    "Process exited with code {exit_code} (child produced no output)"
+
 fn _make_result_from_output_core(file_path: text, stdout: text, stderr: text, exit_code: i32, duration_ms: i64, timeout_secs: i64) -> TestFileResult:
     # Outcome classification -- contract frozen in .spipe/unstable_test_mode/state.md.
     #
@@ -1080,7 +1105,7 @@ fn _make_result_from_output_core(file_path: text, stdout: text, stderr: text, ex
     # --assert-ran until it supplies the structured evidence path.
     if env_get("SIMPLE_TEST_ASSERT_RAN") == "1":
         if exit_code != 0:
-            return TestFileResult(path: file_path, passed: 0, failed: 1, skipped: 0, pending: 0, duration_ms: duration_ms, setup_ms: 0, error: "Process exited with code {exit_code}", timed_out: false, cached: false)
+            return TestFileResult(path: file_path, passed: 0, failed: 1, skipped: 0, pending: 0, duration_ms: duration_ms, setup_ms: 0, error: child_exit_detail(exit_code, stdout, stderr), timed_out: false, cached: false)
         return TestFileResult(path: file_path, passed: 0, failed: 1, skipped: 0, pending: 0, duration_ms: duration_ms, setup_ms: 0, error: "--assert-ran: structured BDD evidence is unavailable for this execution mode", timed_out: false, cached: false)
 
     val combined = stdout + "\n" + stderr
@@ -1177,7 +1202,7 @@ fn _make_result_from_output_core(file_path: text, stdout: text, stderr: text, ex
             val error_msg = if extracted_error != "":
                 extracted_error
             else:
-                "Process exited with code {exit_code}"
+                child_exit_detail(exit_code, stdout, stderr)
             return TestFileResult(path: file_path, passed: 0, failed: 1, skipped: skipped, pending: pending, duration_ms: duration_ms, setup_ms: 0, error: error_msg, timed_out: false, cached: false)
 
     # Per-example rows are weaker evidence than a summary: they cannot prove
@@ -1200,7 +1225,7 @@ fn _make_result_from_output_core(file_path: text, stdout: text, stderr: text, ex
     if effective_failed > 0:
         error = extract_error_message(combined)
         if error == "" and exit_code != 0:
-            error = "Process exited with code {exit_code}"
+            error = child_exit_detail(exit_code, stdout, stderr)
 
     test_runner_result_with_mcdc_evidence(
         TestFileResult(path: file_path, passed: passed, failed: effective_failed, skipped: skipped, pending: pending, duration_ms: duration_ms, setup_ms: 0, error: error, timed_out: false, cached: false),
@@ -1425,13 +1450,13 @@ fn _make_result_from_structured_evidence_core(file_path: text, stdout: text, std
         var process_detail = ""
         if exit_code != 0:
             val extracted_process_detail = extract_error_message(combined)
-            val detail = if extracted_process_detail != "": "{extracted_process_detail} (process exit {exit_code})" else: "Process exited with code {exit_code}"
+            val detail = if extracted_process_detail != "": "{extracted_process_detail} (process exit {exit_code})" else: child_exit_detail(exit_code, stdout, stderr)
             process_detail = " ({detail})"
         return TestFileResult(path: file_path, passed: 0, failed: 1, skipped: skipped, pending: pending,
             duration_ms: duration_ms, setup_ms: 0,
             error: "test-runner: structured BDD evidence unavailable{process_detail}", timed_out: false, cached: false)
     if passed + evidence_failed == 0:
-        val process_detail = if exit_code != 0: " (Process exited with code {exit_code})" else: ""
+        val process_detail = if exit_code != 0: " ({child_exit_detail(exit_code, stdout, stderr)})" else: ""
         return TestFileResult(path: file_path, passed: 0, failed: 1, skipped: skipped, pending: pending,
             duration_ms: duration_ms, setup_ms: 0,
             error: "--assert-ran: no BDD examples executed{process_detail}", timed_out: false, cached: false)
