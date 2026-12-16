@@ -5,6 +5,13 @@ use app.pkg.tools_gh_cli.{run_pkg_install_tools_command}
 use app.spm.config.{SpmConfig, default_config}
 use app.spm.cmd_pack.{cmd_pack}
 use app.spm.cmd_publish.{cmd_publish}
+use app.spm.ecosystem_repos.{
+    EcosystemInstallSummary,
+    EcosystemRepoSpec,
+    derive_package_name_from_git_url,
+    install_ecosystem_git_package,
+    resolve_ecosystem_repo
+}
 use app.spm.prerelease_policy.{SpmPrereleaseModeV1, parse_prerelease_cli_override_v1}
 use std.cli.cli_util.{get_cli_args}
 use std.cli.log_modes.{parse_log_options, log_option_argument_width}
@@ -13,63 +20,178 @@ use std.common.string_core.{str_to_lower}
 use std.nogc_sync_mut.io.env_ops.{cwd}
 use std.log.{error}
 
-fn _is_known_gh_tool_selector(arg: text) -> bool:
+fn _is_tools_gh_binary_flag(arg: text) -> bool:
     val clean = str_to_lower(arg.trim())
-    if clean.starts_with("--bundle=") or clean.starts_with("--tag=") or clean.starts_with("--platform=") or
-            clean.starts_with("--version=") or clean.starts_with("--repo=") or clean.starts_with("--github-cli=") or
-            clean.starts_with("--install-dir=") or clean.starts_with("--cache-dir=") or
-            clean.starts_with("--archive=") or clean.starts_with("--sha256-file="):
-        return true
+    clean.starts_with("--bundle=") or clean.starts_with("--version=") or
+        clean.starts_with("--platform=") or clean.starts_with("--repo=") or
+        clean.starts_with("--github-cli=") or clean.starts_with("--cache-dir=") or
+        clean.starts_with("--archive=") or clean.starts_with("--sha256-file=") or
+        clean == "--binary-only"
+
+fn _is_pure_binary_tool_selector(arg: text) -> bool:
+    val clean = str_to_lower(arg.trim())
     match clean:
-        case "devhub" | "caret" | "caret_suite" | "cs" | "smux" | "ide" | "editor" | "svim" | "spm": true
-        case "caret-suite" | "caret-suite-full" | "caret_suite_full" | "caret-devhub" | "caret_devhub": true
-        case "browser" | "simple-browser" | "simple_browser": true
-        case "ide-libs" | "ide_libs": true
-        case "libsimple_editor" | "libsimple_gui" | "libsimple_skia" | "libsimple_tooling_kernel" | "libsimple_smux": true
+        case "simple" | "compiler" | "libs" | "lib" | "stdlib" | "tools": true
+        case "plugin" | "plugins" | "backends": true
         case "mcp" | "mcp-suite" | "simple_mcp_server" | "simple_lsp_mcp_server": true
         case "simple_test_runner" | "simple_build_runner" | "simple_interpreter": true
+        case "ide-libs" | "ide_libs": true
+        case "libsimple_editor" | "libsimple_gui" | "libsimple_skia" | "libsimple_tooling_kernel" | "libsimple_smux": true
         case "serial_mcp" | "sj" | "cmm_lsp" | "t32_mcp" | "t32_lsp_mcp" | "t32_cli": true
-        case "plugin" | "plugins" | "backends": true
-        case "simple" | "compiler": true
-        case "libs" | "lib" | "stdlib" | "tools": true
+        case "svim" | "spm": true
         case _: false
 
-fn cmd_install(config: SpmConfig, args: [text], as_json: bool = false) -> i64:
-    var has_tool_selector = false
+fn _is_dual_tools_gh_selector(arg: text) -> bool:
+    val clean = str_to_lower(arg.trim())
+    match clean:
+        case "devhub" | "caret" | "caret_suite" | "cs" | "smux" | "ide" | "editor": true
+        case "caret-suite" | "caret-suite-full" | "caret_suite_full" | "caret-devhub" | "caret_devhub": true
+        case "browser" | "simple-browser" | "simple_browser": true
+        case _: false
+
+fn _forward_tools_gh_args(args: [text]) -> [text]:
+    var forwarded_args: [text] = []
+    var has_bundle_flag = false
     for arg in args:
-        if _is_known_gh_tool_selector(arg):
-            has_tool_selector = true
-            break
-    if not has_tool_selector and is_registry_install_request(args):
-        return run_registry_install_command(args, as_json)
-    if has_tool_selector:
-        var forwarded_args: [text] = []
-        var has_bundle_flag = false
-        for arg in args:
-            if arg.starts_with("--bundle="):
+        val trimmed = arg.trim()
+        val lower = str_to_lower(trimmed)
+        if lower == "--binary-only" or lower == "--source":
+            continue
+        if trimmed.starts_with("--bundle="):
+            has_bundle_flag = true
+            forwarded_args.push(trimmed)
+        elif lower == "plugin" or lower == "plugins" or lower == "backends":
+            if not has_bundle_flag:
+                forwarded_args.push("--bundle=backends")
                 has_bundle_flag = true
-                forwarded_args.push(arg)
-            else:
-                val lower = str_to_lower(arg.trim())
-                if lower == "plugin" or lower == "plugins" or lower == "backends":
-                    if not has_bundle_flag:
-                        forwarded_args.push("--bundle=backends")
-                        has_bundle_flag = true
-                elif lower == "simple" or lower == "compiler":
-                    if not has_bundle_flag:
-                        forwarded_args.push("--bundle=simple")
-                        has_bundle_flag = true
-                elif lower == "libs" or lower == "lib" or lower == "stdlib":
-                    if not has_bundle_flag:
-                        forwarded_args.push("--bundle=libs")
-                        has_bundle_flag = true
-                elif lower == "tools":
-                    if not has_bundle_flag:
-                        forwarded_args.push("--bundle=tools")
-                        has_bundle_flag = true
-                else:
-                    forwarded_args.push(arg)
-        return run_pkg_install_tools_command(forwarded_args, as_json)
+        elif lower == "simple" or lower == "compiler":
+            if not has_bundle_flag:
+                forwarded_args.push("--bundle=simple")
+                has_bundle_flag = true
+        elif lower == "libs" or lower == "lib" or lower == "stdlib":
+            if not has_bundle_flag:
+                forwarded_args.push("--bundle=libs")
+                has_bundle_flag = true
+        elif lower == "tools":
+            if not has_bundle_flag:
+                forwarded_args.push("--bundle=tools")
+                has_bundle_flag = true
+        else:
+            forwarded_args.push(arg)
+    forwarded_args
+
+fn _print_spm_install_help():
+    print "Usage:"
+    print "  spm install                           Install dependencies from package.sdn"
+    print "  spm install <package...> [options]    Install split ecosystem packages or release tools"
+    print "  spm install [@scope/package[@ver]]    Install from registry"
+    print "  spm install [name] --git=<url>        Add/download Git package"
+    print ""
+    print "Ecosystem packages:"
+    print "  simple-caret-suite (aliases: caret, scv, orchestrator, devhub, dev_server)"
+    print "  simple-restaurant | simple-payment | simple.nvim | simple-erp | simple-browser | simple-ide | simple-os"
+    print ""
+    print "Options:"
+    print "  --source                 Download source repository from GitHub instead of prebuilt binary tools"
+    print "  --binary-only            Require prebuilt GitHub release archive without source fallback"
+    print "  --git=<url>              Git repository URL"
+    print "  --branch=<name>          Git branch (default: main)"
+    print "  --tag=<name>             Git tag"
+    print "  --install-dir=<dir>      Standalone install root (default: ~/.local/share/simple/packages)"
+    print "  --force                  Re-fetch existing standalone checkout"
+    print "  --frozen | --dry-run | --dev"
+    print "  --beta | --rc | --prerelease | --no-prerelease"
+
+fn _print_ecosystem_summary(summary: EcosystemInstallSummary, as_json: bool):
+    val is_dry_run = summary.status == "dry-run"
+    if as_json:
+        print json_value_serialize(json_value_object_from([
+            ("command", JsonValue.Str("spm install")),
+            ("status", JsonValue.Str("ok")),
+            ("id", JsonValue.Str(summary.id)),
+            ("git_url", JsonValue.Str(summary.git_url)),
+            ("branch", JsonValue.Str(summary.branch)),
+            ("tag", JsonValue.Str(summary.tag)),
+            ("commit", JsonValue.Str(summary.commit)),
+            ("install_path", JsonValue.Str(summary.install_path)),
+            ("mode", JsonValue.Str(summary.mode)),
+            ("dry_run", JsonValue.Bool(is_dry_run))
+        ]))
+        return
+    if is_dry_run:
+        print "Dry run: would install {summary.id} ({summary.git_url}) -> {summary.install_path} [{summary.mode}]"
+    else:
+        print "Installed {summary.id} ({summary.commit}) -> {summary.install_path} [{summary.mode}]"
+
+fn _resolve_all_ecosystem_targets(selectors: [text]) -> [EcosystemRepoSpec]?:
+    if selectors.len() == 0:
+        return None
+    var specs: [EcosystemRepoSpec] = []
+    var seen_ids: [text] = []
+    for sel in selectors:
+        match resolve_ecosystem_repo(sel):
+            case Some(spec):
+                if not seen_ids.contains(spec.id):
+                    seen_ids.push(spec.id)
+                    specs.push(spec)
+            case None:
+                return None
+    Some(specs)
+
+fn _install_resolved_ecosystem_specs(
+    config: SpmConfig,
+    specs: [EcosystemRepoSpec],
+    branch_override: text,
+    tag_override: text,
+    is_dev: bool,
+    install_dir: text,
+    dry_run: bool,
+    force: bool,
+    as_json: bool
+) -> i64:
+    for spec in specs:
+        val eff_branch = if branch_override != "": branch_override else: spec.branch
+        match install_ecosystem_git_package(
+            spec.id, spec.git_url, eff_branch, tag_override, is_dev, install_dir,
+            dry_run, force, as_json, config.manifest_name, config.modules_dir
+        ):
+            case Ok(summary):
+                _print_ecosystem_summary(summary, as_json)
+            case Err(msg):
+                error("spm", msg)
+                return 1
+    0
+
+fn cmd_install(config: SpmConfig, args: [text], as_json: bool = false) -> i64:
+    var has_tools_gh_flag = false
+    var has_pure_binary = false
+    var has_dual_tool = false
+    var has_source_flag = false
+    var has_binary_only = false
+    var git_url = ""
+    var git_branch = ""
+    var git_tag = ""
+    var install_dir = ""
+    var force = false
+
+    for arg in args:
+        val lower = str_to_lower(arg.trim())
+        if _is_tools_gh_binary_flag(arg):
+            has_tools_gh_flag = true
+            if lower == "--binary-only":
+                has_binary_only = true
+        elif lower == "--source":
+            has_source_flag = true
+        elif _is_pure_binary_tool_selector(arg):
+            has_pure_binary = true
+        elif _is_dual_tools_gh_selector(arg):
+            has_dual_tool = true
+
+    if has_tools_gh_flag or has_pure_binary:
+        return run_pkg_install_tools_command(_forward_tools_gh_args(args), as_json)
+
+    if is_registry_install_request(args) and not has_source_flag and not has_dual_tool:
+        return run_registry_install_command(args, as_json)
 
     val parsed_pre = parse_prerelease_cli_override_v1(args)
     var cli_pre_mode = SpmPrereleaseModeV1.Inherit
@@ -85,16 +207,92 @@ fn cmd_install(config: SpmConfig, args: [text], as_json: bool = false) -> i64:
     var frozen = false
     var dry_run = false
     var include_dev = false
+    var selectors: [text] = []
+
     for arg in clean_args:
-        if arg == "--frozen": frozen = true
-        elif arg == "--dry-run": dry_run = true
-        elif arg == "--dev": include_dev = true
+        if arg == "--frozen":
+            frozen = true
+        elif arg == "--dry-run":
+            dry_run = true
+        elif arg == "--dev":
+            include_dev = true
+        elif arg == "--force":
+            force = true
+        elif arg == "--source":
+            has_source_flag = true
         elif arg == "--help" or arg == "-h":
-            print "spm install [@scope/package[@version]] [--frozen] [--dry-run] [--dev] [--beta|--rc|--prerelease|--no-prerelease]"
+            _print_spm_install_help()
             return 0
+        elif arg.starts_with("--git="):
+            if git_url != "" or arg.byte_len() == 6:
+                error("spm", "Empty or repeated --git=<url> option")
+                return 1
+            git_url = arg.substring(6)
+        elif arg.starts_with("--branch="):
+            if git_branch != "" or arg.byte_len() == 9:
+                error("spm", "Empty or repeated --branch=<name> option")
+                return 1
+            git_branch = arg.substring(9)
+        elif arg.starts_with("--tag="):
+            if git_tag != "" or arg.byte_len() == 6:
+                error("spm", "Empty or repeated --tag=<name> option")
+                return 1
+            git_tag = arg.substring(6)
+        elif arg.starts_with("--install-dir="):
+            if install_dir != "" or arg.byte_len() == 14:
+                error("spm", "Empty or repeated --install-dir=<dir> option")
+                return 1
+            install_dir = arg.substring(14)
+        elif not arg.starts_with("-"):
+            selectors.push(arg)
         else:
             error("spm", "Unsupported install argument: {arg}. Registry package selectors require @scope/name.")
             return 1
+
+    if git_url != "":
+        val pkg_name = if selectors.len() == 1: selectors[0]
+            elif selectors.len() == 0: derive_package_name_from_git_url(git_url)
+            else:
+                error("spm", "Expected at most one package alias with --git=<url>")
+                return 1
+        match install_ecosystem_git_package(
+            pkg_name, git_url, git_branch, git_tag, include_dev, install_dir,
+            dry_run, force, as_json, config.manifest_name, config.modules_dir
+        ):
+            case Ok(summary):
+                _print_ecosystem_summary(summary, as_json)
+                return 0
+            case Err(msg):
+                error("spm", msg)
+                return 1
+
+    if has_dual_tool and not has_source_flag:
+        val tools_rc = run_pkg_install_tools_command(_forward_tools_gh_args(args), as_json)
+        if tools_rc == 0 or has_binary_only:
+            return tools_rc
+        match _resolve_all_ecosystem_targets(selectors):
+            case Some(specs):
+                if not as_json:
+                    print "No prebuilt tools archive available; installing source package(s) from GitHub..."
+                return _install_resolved_ecosystem_specs(
+                    config, specs, git_branch, git_tag, include_dev, install_dir, dry_run, force, as_json
+                )
+            case None:
+                return tools_rc
+
+    if selectors.len() > 0:
+        match _resolve_all_ecosystem_targets(selectors):
+            case Some(specs):
+                return _install_resolved_ecosystem_specs(
+                    config, specs, git_branch, git_tag, include_dev, install_dir, dry_run, force, as_json
+                )
+            case None:
+                error("spm", "Unsupported install argument: {selectors[0]}. Registry package selectors require @scope/name.")
+                return 1
+
+    if git_branch != "" or git_tag != "" or install_dir != "" or has_source_flag:
+        error("spm", "Specify a package name or --git=<url> with --source/--branch/--tag/--install-dir")
+        return 1
 
     val project = cwd()
     # cwd() is the total env facade; its runtime bridge normalizes missing cwd.

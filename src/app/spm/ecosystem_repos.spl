@@ -1,0 +1,295 @@
+# Split ecosystem repository resolution and Git download/install helpers for `spm install`.
+#
+# Resolves split ecosystem packages (`simple-caret-suite`, `simple-restaurant`,
+# `simple-payment`, `simple.nvim`, `simple-erp`, `simple-browser`, `simple-ide`,
+# `simple-os`) and sub-suite tool aliases (`caret`, `scv`, `orchestrator`,
+# `devhub`, `dev_server`) to canonical Git repositories under `ormastes/*`.
+#
+# Uses sanctioned app.io / std.nogc_sync_mut facades only.
+
+use app.io.env_ops.{cwd, env_get}
+use app.pkg.add_manifest.{PackageAddRequest, PackageAddSection, package_add_request}
+use app.pkg.install.{PackageInstallLayout, add_package_layout, install_package_layout}
+use app.pkg.manifest.{parse_install_manifest}
+use std.common.string_core.{str_to_lower}
+use std.io_runtime.{read_file_text_result}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_is_real_no_follow}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_exists}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+
+# Canonical split ecosystem repository metadata.
+pub struct EcosystemRepoSpec:
+    id: text
+    git_url: text
+    branch: text
+    member_path: text
+    description: text
+
+# Result summary returned by ecosystem Git installation.
+pub struct EcosystemInstallSummary:
+    id: text
+    git_url: text
+    branch: text
+    tag: text
+    commit: text
+    install_path: text
+    mode: text
+    status: text
+
+# Resolve a package or tool selector to a split ecosystem Git repository, if known.
+pub fn resolve_ecosystem_repo(selector: text) -> EcosystemRepoSpec?:
+    val key = str_to_lower(selector.trim())
+    match key:
+        case "simple-caret-suite" | "simple_caret_suite" | "caret-suite" | "caret_suite" |
+                "caret-suite-full" | "caret_suite_full" | "caret-devhub" | "caret_devhub" |
+                "caret" | "cs" | "smux" | "simple-caret" | "simple_caret":
+            Some(EcosystemRepoSpec(
+                id: "simple-caret-suite",
+                git_url: "https://github.com/ormastes/simple-caret-suite",
+                branch: "main",
+                member_path: "src/app/llm_caret",
+                description: "Simple Caret Suite (Caret, SCV gateway, Orchestrator, DevHub, Dev Server)"
+            ))
+        case "scv" | "simple-scv" | "simple_scv":
+            Some(EcosystemRepoSpec(
+                id: "simple-caret-suite",
+                git_url: "https://github.com/ormastes/simple-caret-suite",
+                branch: "main",
+                member_path: "src/app/scv",
+                description: "Simple SCV gateway (inside simple-caret-suite)"
+            ))
+        case "orchestrator" | "simple-orchestrator" | "simple_orchestrator":
+            Some(EcosystemRepoSpec(
+                id: "simple-caret-suite",
+                git_url: "https://github.com/ormastes/simple-caret-suite",
+                branch: "main",
+                member_path: "src/app/orchestrator",
+                description: "Simple Orchestrator (inside simple-caret-suite)"
+            ))
+        case "devhub" | "itf" | "simple-devhub" | "simple_devhub":
+            Some(EcosystemRepoSpec(
+                id: "simple-caret-suite",
+                git_url: "https://github.com/ormastes/simple-caret-suite",
+                branch: "main",
+                member_path: "src/app/devhub",
+                description: "Simple DevHub (inside simple-caret-suite)"
+            ))
+        case "dev_server" | "dev-server" | "simple-dev-server" | "simple_dev_server":
+            Some(EcosystemRepoSpec(
+                id: "simple-caret-suite",
+                git_url: "https://github.com/ormastes/simple-caret-suite",
+                branch: "main",
+                member_path: "src/app/dev_server",
+                description: "Simple Dev Server (inside simple-caret-suite)"
+            ))
+        case "simple-restaurant" | "simple_restaurant" | "restaurant":
+            Some(EcosystemRepoSpec(
+                id: "simple-restaurant",
+                git_url: "https://github.com/ormastes/simple-restaurant",
+                branch: "main",
+                member_path: ".",
+                description: "Simple Restaurant/Store web application"
+            ))
+        case "simple-payment" | "simple_payment" | "payment":
+            Some(EcosystemRepoSpec(
+                id: "simple-payment",
+                git_url: "https://github.com/ormastes/simple-payment",
+                branch: "main",
+                member_path: ".",
+                description: "Simple Payment access interface library"
+            ))
+        case "simple.nvim" | "simple-nvim" | "simple_nvim" | "nvim":
+            Some(EcosystemRepoSpec(
+                id: "simple.nvim",
+                git_url: "https://github.com/ormastes/simple.nvim",
+                branch: "main",
+                member_path: ".",
+                description: "Simple Neovim plugin"
+            ))
+        case "simple-erp" | "simple_erp" | "erp":
+            Some(EcosystemRepoSpec(
+                id: "simple-erp",
+                git_url: "https://github.com/ormastes/simple-erp",
+                branch: "main",
+                member_path: ".",
+                description: "Simple ERP business suite"
+            ))
+        case "simple-browser" | "simple_browser" | "browser":
+            Some(EcosystemRepoSpec(
+                id: "simple-browser",
+                git_url: "https://github.com/ormastes/simple-browser",
+                branch: "main",
+                member_path: ".",
+                description: "Simple Browser with Ego"
+            ))
+        case "simple-ide" | "simple_ide" | "ide":
+            Some(EcosystemRepoSpec(
+                id: "simple-ide",
+                git_url: "https://github.com/ormastes/simple-ide",
+                branch: "main",
+                member_path: ".",
+                description: "Simple IDE"
+            ))
+        case "simple-os" | "simple_os" | "simpleos":
+            Some(EcosystemRepoSpec(
+                id: "simple-os",
+                git_url: "https://github.com/ormastes/simple-os",
+                branch: "main",
+                member_path: ".",
+                description: "SimpleOS kernel and target kit"
+            ))
+        case _:
+            None
+
+# Return the default standalone packages directory (`$SIMPLE_PACKAGES_DIR` or `~/.local/share/simple/packages`).
+pub fn default_ecosystem_packages_dir() -> text:
+    val override_dir = env_get("SIMPLE_PACKAGES_DIR") ?? ""
+    if override_dir.trim() != "":
+        return override_dir.trim()
+    val home_dir = env_get("HOME") ?? ""
+    if home_dir.trim() != "":
+        return "{home_dir.trim()}/.local/share/simple/packages"
+    "/tmp/simple-packages"
+
+fn _valid_package_id(name: text) -> Result<text, text>:
+    val clean = name.trim()
+    if clean == "" or clean == "." or clean == ".." or clean.contains("/") or
+            clean.contains("\\") or clean.contains(".."):
+        return Err("Invalid package identifier '{name}'")
+    for i in 0..clean.byte_len():
+        val b = clean.byte_at(i) as i64
+        if b < 32 or b == 127:
+            return Err("Package identifier contains control character")
+    Ok(clean)
+
+fn _valid_git_url(url: text) -> Result<text, text>:
+    val clean = url.trim()
+    if clean == "" or clean.byte_len() > 4096:
+        return Err("Invalid Git URL '{url}'")
+    for i in 0..clean.byte_len():
+        val b = clean.byte_at(i) as i64
+        if b < 32 or b == 127:
+            return Err("Git URL contains control character")
+    val allowed = clean.starts_with("https://") or clean.starts_with("http://") or
+        clean.starts_with("ssh://") or clean.starts_with("git@") or clean.starts_with("file://")
+    if not allowed:
+        return Err("Unsupported Git URL scheme '{clean}'; expected https://, http://, ssh://, git@, or file://")
+    Ok(clean)
+
+# Derive a safe package name from the last path segment of a Git URL.
+pub fn derive_package_name_from_git_url(git_url: text) -> text:
+    val clean = git_url.trim()
+    val trimmed = if clean.ends_with("/"): clean.substring(0, clean.byte_len() - 1) else: clean
+    val slash_parts = trimmed.split("/")
+    var base = if slash_parts.len() > 0: slash_parts[slash_parts.len() - 1] else: ""
+    if base.contains(":"):
+        val colon_parts = base.split(":")
+        base = colon_parts[colon_parts.len() - 1]
+    if base.ends_with(".git") and base.byte_len() > 4:
+        base = base.substring(0, base.byte_len() - 4)
+    base.trim()
+
+fn _git_head_commit(repo_dir: text) -> text:
+    val res = process_run("git", ["-C", repo_dir, "rev-parse", "HEAD"])
+    if res.2 == 0:
+        return res.0.trim()
+    ""
+
+fn _write_standalone_receipt(dest: text, summary: EcosystemInstallSummary) -> Result<(), text>:
+    var content = "# Standalone SPM ecosystem install receipt\n"
+    content = content + "schema: simple-spm-ecosystem-install/1\n"
+    content = content + "package_id: \"{summary.id}\"\n"
+    content = content + "git_url: \"{summary.git_url}\"\n"
+    content = content + "branch: \"{summary.branch}\"\n"
+    content = content + "tag: \"{summary.tag}\"\n"
+    content = content + "commit: \"{summary.commit}\"\n"
+    content = content + "install_path: \"{summary.install_path}\"\n"
+    if not file_atomic_write("{dest}/.simple-spm-install.sdn", content):
+        return Err("Failed to write install receipt at {dest}/.simple-spm-install.sdn")
+    Ok(())
+
+# Download/install an ecosystem package from Git in either project or standalone mode.
+@allow(primitive_api) # reason: boolean flags correspond directly to CLI switches (--dev, --dry-run, --force, quiet)
+pub fn install_ecosystem_git_package(
+    name: text,
+    git_url: text,
+    branch: text,
+    tag: text,
+    is_dev: bool,
+    install_dir: text,
+    dry_run: bool,
+    force: bool,
+    quiet: bool,
+    manifest_name: text,
+    modules_dir: text
+) -> Result<EcosystemInstallSummary, text>:
+    val clean_name = _valid_package_id(name)?
+    val clean_url = _valid_git_url(git_url)?
+    val eff_tag = tag.trim()
+    val eff_branch = if branch.trim() != "": branch.trim() else: "main"
+    val explicit_dir = install_dir.trim()
+
+    val project = cwd()
+    val manifest_path = "{project}/{manifest_name}"
+    if explicit_dir == "" and project != "" and file_exists(manifest_path):
+        val view_path = "{project}/{modules_dir}"
+        val dest_path = "{view_path}/{clean_name}"
+        val source = read_file_text_result(manifest_path)?
+        val manifest = parse_install_manifest(source)?
+        if dry_run:
+            return Ok(EcosystemInstallSummary(
+                id: clean_name, git_url: clean_url, branch: eff_branch, tag: eff_tag,
+                commit: "dry-run", install_path: dest_path, mode: "project", status: "dry-run"
+            ))
+        val layout = PackageInstallLayout(
+            manifest_path: manifest_path,
+            lock_path: "{project}/package.lock.sdn",
+            view_path: view_path
+        )
+        if manifest.has_dep(clean_name):
+            install_package_layout(layout, false, false, true, quiet)?
+        else:
+            val req = package_add_request(
+                clean_name, clean_url,
+                if eff_tag != "": "" else: eff_branch,
+                eff_tag, "", is_dev
+            )?
+            add_package_layout(layout, req, quiet)?
+        val commit = _git_head_commit(dest_path)
+        return Ok(EcosystemInstallSummary(
+            id: clean_name, git_url: clean_url, branch: eff_branch, tag: eff_tag,
+            commit: commit, install_path: dest_path, mode: "project", status: "installed"
+        ))
+
+    val base_dir = if explicit_dir != "": explicit_dir else: default_ecosystem_packages_dir()
+    val dest = "{base_dir}/{clean_name}"
+    if dry_run:
+        return Ok(EcosystemInstallSummary(
+            id: clean_name, git_url: clean_url, branch: eff_branch, tag: eff_tag,
+            commit: "dry-run", install_path: dest, mode: "standalone", status: "dry-run"
+        ))
+
+    dir_create_all(base_dir)
+    val checkout_ref = if eff_tag != "": eff_tag else: eff_branch
+    if dir_is_real_no_follow("{dest}/.git"):
+        if force:
+            val fetch_res = process_run("git", ["-C", dest, "fetch", "--depth", "1", "origin", checkout_ref])
+            if fetch_res.2 != 0:
+                return Err("git fetch failed for '{clean_name}': {fetch_res.1.trim()}")
+            val co_res = process_run("git", ["-C", dest, "checkout", "--detach", "FETCH_HEAD"])
+            if co_res.2 != 0:
+                return Err("git checkout failed for '{clean_name}': {co_res.1.trim()}")
+    else:
+        val clone_res = process_run("git", ["clone", "--depth", "1", "--branch", checkout_ref, "--", clean_url, dest])
+        if clone_res.2 != 0:
+            return Err("git clone failed for '{clean_url}' ({checkout_ref}): {clone_res.1.trim()}")
+
+    val commit = _git_head_commit(dest)
+    if commit == "":
+        return Err("Installed checkout '{dest}' is missing a valid git HEAD")
+    val summary = EcosystemInstallSummary(
+        id: clean_name, git_url: clean_url, branch: eff_branch, tag: eff_tag,
+        commit: commit, install_path: dest, mode: "standalone", status: "installed"
+    )
+    _write_standalone_receipt(dest, summary)?
+    Ok(summary)

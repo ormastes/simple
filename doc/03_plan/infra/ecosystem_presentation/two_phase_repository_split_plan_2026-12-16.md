@@ -173,3 +173,14 @@ Full empirical counts and rationale are in [two_phase_repository_split_carbon_re
 - **Open PR drain check (`2026-12-16`):** 0 open PRs in `ormastes/simple-restaurant`, `ormastes/simple-payment`, `ormastes/simple.nvim`, `ormastes/simply`. The 3 open PRs on `release/1.0.0` (#17688, #17686, #17672) touch only `src/compiler/80.driver/`, `scripts/bootstrap/tests/`, and `test/01_unit/scripts/` — zero overlap with Cohort 1.
 - **Verified Host SDK (`linux-aarch64`):** `rc-1.0.0-rc.74` (`simple-bootstrap-1.0.0-rc.74-linux-aarch64.spk`, SHA-256 `8481e8246cebc4c4b5e422fd22e372d6d470fce4879c21955b2866554c18bd1c`; `simple-runtime` Phase-3b SHA-256 `ffd2e43618884402d13a46895a3d9c4369015f5a6ecba1900bdc92e72235f857`).
 - **Cohort 1 Phase 1 Handoff Ledger (created in Cohort 1 Phase 1 PR):** `doc/03_plan/infra/ecosystem_presentation/repo_split_cohort1_handoff_2026-12-16.sdn`.
+
+---
+
+## 9. Caret Suite / SCV / Orchestrator / DevHub Cohort Priority Update (`2026-12-16`)
+
+Per project priority, **Caret Suite (`llm_caret`, `scv` gateway, `orchestrator`, `devhub`, `dev_server`)** was promoted immediately after Cohort 1 to a unified standalone public repository before Cohort 2 (`erp`) / Cohort 3 (`browser`):
+
+- **Destination Repository:** https://github.com/ormastes/simple-caret-suite (`main` at `7ede189701aeff7482726d25ad558dedd13d9767`, seeded from `release/1.0.0` at `8e3dd3504bc1cf4c263bd4ae5073d56bcc874e1e`).
+- **Simply Catalog:** Registered in `ormastes/simply` PR `#14` (`65b4321e2d6793585a11067f18daad9e0c0fc230`) under `developer-tools`.
+- **Parent Freeze & Boundary:** `src/app/{llm_caret,scv,orchestrator,devhub,dev_server}` are marked `phase1_frozen` in `config/check/frozen_migrated_sources.sdn` (allowing `README.md PROJECT.md` or commits carrying `Allow-Frozen-Legacy-Update: <id>` for `plan12` P5 maintenance backports). Core compiler SCV (`src/compiler/80.driver/scv/`, 191 files) stays in `ormastes/simple`.
+- **Handoff Ledger & Phase 2 Seams:** Recorded in `doc/03_plan/infra/ecosystem_presentation/repo_split_caret_cohort_handoff_2026-12-16.sdn`.
