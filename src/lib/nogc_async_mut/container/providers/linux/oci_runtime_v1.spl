@@ -65,6 +65,7 @@ use std.nogc_sync_mut.io.file_ops.{file_exists, file_publish_noreplace, file_rem
     file_read_regular_no_follow_bounded, file_lock, file_unlock,
     file_atomic_write_last_error_code, file_atomic_write_error_text}
 use std.nogc_sync_mut.sffi.fs.{file_atomic_write_mode}
+use std.nogc_sync_mut.sosix.secret_file_v1.secret_file_restrict_v1
 
 pub const OCI_ENGINE_PODMAN: text = "podman"
 pub const OCI_ENGINE_DOCKER: text = "docker"
@@ -1821,7 +1822,7 @@ impl LinuxOciRuntimeProviderV1:
                 case Err(_): allowed = false
             var step = ""
             if not allowed: step = "reread-rejected"
-            elif not file_atomic_write_mode(path, self._intent_line(intent), 0o600): step = "write-failed"
+            elif not file_atomic_write_mode(path, self._intent_line(intent), 0o600) or not secret_file_restrict_v1(path): step = "write-failed"
             elif not directory_fsync(self.state_dir): step = "dir-fsync-failed"
             file_unlock(lock)
             return step
@@ -1859,15 +1860,16 @@ impl LinuxOciRuntimeProviderV1:
             # Existence probes can miss dangling links. No-clobber publication
             # is the authoritative absence check before any native side effect.
             val staged = path + ".pending"
-            if file_atomic_write_mode(staged, bytes, 0o600):
+            if file_atomic_write_mode(staged, bytes, 0o600) and secret_file_restrict_v1(staged):
                 match file_publish_noreplace(staged, path):
                     case Ok(published):
                         if not published: step = "publish-target-exists"
                     case Err(_): step = "publish-failed"
                 file_remove(staged)
             else:
+                file_remove(staged)
                 step = "stage-write-failed"
-        elif not file_atomic_write_mode(path, bytes, 0o600):
+        elif not file_atomic_write_mode(path, bytes, 0o600) or not secret_file_restrict_v1(path):
             step = "write-failed"
         # The file helper flushes bytes; directory publication needs its own
         # barrier. Keep a written record on barrier failure for reconciliation.
