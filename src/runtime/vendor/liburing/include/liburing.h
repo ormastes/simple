@@ -179,6 +179,18 @@ static inline void io_uring_prep_send(struct io_uring_sqe *sqe, int sockfd,
     sqe->msg_flags = (uint32_t)flags;
 }
 
+/* Upstream liburing helper; the poll mask is halfword-swapped on big-endian
+ * hosts, matching the kernel's poll32_events layout. */
+static inline void io_uring_prep_poll_add(struct io_uring_sqe *sqe, int fd,
+                                          unsigned poll_mask)
+{
+    io_uring_prep_rw(IORING_OP_POLL_ADD, sqe, fd, NULL, 0, 0);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    poll_mask = (poll_mask << 16) | (poll_mask >> 16);
+#endif
+    sqe->poll32_events = poll_mask;
+}
+
 static inline void io_uring_prep_read(struct io_uring_sqe *sqe, int fd,
                                        void *buf, unsigned nbytes, __u64 offset)
 {
