@@ -1,17 +1,59 @@
 #!/bin/sh
 # Contract fixtures only: no native compiler build or product qualification.
 # Reuse the canonical planner test's complete hash-bound admission fixture.
-set -eu
-mode=${1:-history}
-case "$mode" in history|--composition-only|--publication-only) ;; *) exit 64 ;; esac
-root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
+set -u
+
+SCRIPT_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." 2>/dev/null && pwd -P) || {
+    echo "ERROR — nothing was checked (cannot resolve script root)"
+    exit 2
+}
+root=${ROOT_DIR:-$SCRIPT_ROOT}
+mode=history
+mode_seen=0
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --root)
+            [ "$#" -ge 2 ] || { echo "ERROR — nothing was checked (missing --root value)"; exit 2; }
+            root=$2
+            shift 2
+            ;;
+        history|--composition-only|--publication-only)
+            [ "$mode_seen" -eq 0 ] || { echo "ERROR — nothing was checked (multiple modes: $1)"; exit 2; }
+            mode=$1
+            mode_seen=1
+            shift
+            ;;
+        *)
+            echo "ERROR — nothing was checked (unknown argument: $1)"
+            exit 2
+            ;;
+    esac
+done
+
+err() { echo "ERROR — nothing was checked ($*)"; exit 2; }
+fail() { echo "FAIL — $*"; exit 1; }
+
 owner="$root/scripts/bootstrap/requalify-stage2-candidate.shs"
-[ -f "$owner" ] || { echo 'ERROR: requalification owner missing'; exit 2; }
-work=$(mktemp -d "${TMPDIR:-/tmp}/stage2-requalification-contract.XXXXXX")
-work=$(CDPATH= cd -- "$work" && pwd -P)
+[ -f "$owner" ] || err "requalification owner missing: $owner"
+
+for req in \
+    scripts/check/lib/bootstrap-planner-admission-bound.shs \
+    scripts/check/lib/bootstrap-stage3/authority.shs \
+    scripts/check/lib/bootstrap-stage3/command-snapshot.shs \
+    scripts/check/lib/bootstrap-stage3/sanity.shs \
+    scripts/check/lib/bootstrap-stage3/manifest-verify.shs \
+    scripts/check/check-stage2-publication-commit.shs \
+    scripts/bootstrap/phase2-runtime-binding.shs \
+    scripts/bootstrap/publish-stage2-parent-receipts.shs
+do
+    [ -f "$root/$req" ] || err "missing required helper: $req under $root"
+done
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/stage2-requalification-contract.XXXXXX" 2>/dev/null) || err "mktemp failed"
+work=$(CDPATH= cd -- "$work" 2>/dev/null && pwd -P) || err "cannot resolve work dir"
 trap 'chmod -R u+w "$work" 2>/dev/null || true; rm -rf "$work"' EXIT HUP INT TERM
+
 checks=0
-fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 check() { checks=$((checks + 1)); "$@" || fail "$*"; }
 replace_in_file() {
     sed "$1" "$2" >"$2.tmp" || return 1
@@ -21,11 +63,11 @@ replace_in_file() {
 BOOTSTRAP_STAGE3_VERSION_ROOT=$root
 SIMPLE_ABI_POLICY=v1
 export BOOTSTRAP_STAGE3_VERSION_ROOT SIMPLE_ABI_POLICY
-. "$root/scripts/check/lib/bootstrap-planner-admission-bound.shs"
-. "$root/scripts/check/lib/bootstrap-stage3/authority.shs"
-. "$root/scripts/check/lib/bootstrap-stage3/command-snapshot.shs"
-. "$root/scripts/check/lib/bootstrap-stage3/sanity.shs"
-. "$root/scripts/check/lib/bootstrap-stage3/manifest-verify.shs"
+. "$root/scripts/check/lib/bootstrap-planner-admission-bound.shs" || err "failed loading bootstrap-planner-admission-bound.shs"
+. "$root/scripts/check/lib/bootstrap-stage3/authority.shs" || err "failed loading authority.shs"
+. "$root/scripts/check/lib/bootstrap-stage3/command-snapshot.shs" || err "failed loading command-snapshot.shs"
+. "$root/scripts/check/lib/bootstrap-stage3/sanity.shs" || err "failed loading sanity.shs"
+. "$root/scripts/check/lib/bootstrap-stage3/manifest-verify.shs" || err "failed loading manifest-verify.shs"
 
 if [ "$mode" = --publication-only ]; then
     # Metadata contract only. No compiler, full replay, or earlier suite runs.
@@ -119,12 +161,14 @@ if [ "$mode" = --publication-only ]; then
     write_admission
     rejected unknown-sanity-schema
     check test ! -e "$executed"
-    printf 'PASS: %s publication assertions; metadata controls only; no candidate executed\n' "$checks"
+    [ "$checks" -gt 0 ] || err "0 publication assertions ran"
+    echo "PASS — $checks Stage-2 publication assertions checked (metadata controls only; no candidate executed)"
     exit 0
 fi
 
 # Shared fixture API; sourcing it never executes the broader test suite.
-. "$root/scripts/check/lib/bootstrap-planner-admission-fixture.shs"
+[ -f "$root/scripts/check/lib/bootstrap-planner-admission-fixture.shs" ] || err "missing bootstrap-planner-admission-fixture.shs"
+. "$root/scripts/check/lib/bootstrap-planner-admission-fixture.shs" || err "failed loading bootstrap-planner-admission-fixture.shs"
 check command -v make_fixture >/dev/null
 make_fixture "$work/fixture" 'stage2-provenance: pure-simple' strict
 history=$mf_evidence_dir
@@ -240,7 +284,8 @@ if [ "$mode" = --composition-only ]; then
         mv "$work/composition-missing.saved" "$file"
     done
     check test ! -e "$execution_marker"
-    printf 'PASS: %s composition assertions; synthetic evidence only; no compiler executed\n' "$checks"
+    [ "$checks" -gt 0 ] || err "0 composition assertions ran"
+    echo "PASS — $checks Stage-2 composition assertions checked (synthetic evidence only; no compiler executed)"
     exit 0
 fi
 check admission_call bootstrap_stage3_verify_stage2_admission_receipt
@@ -372,4 +417,4 @@ fi
 checks=$((checks + 1))
 check test "$(bootstrap_stage3_hash_file "$receipt")" = "$admission_sha"
 check test "$checks" -gt 0
-printf 'PASS: %s contract assertions; historical validation is not product admission; no compiler executed\n' "$checks"
+echo "PASS — $checks Stage-2 candidate requalification assertions checked (historical validation only; no compiler executed)"
