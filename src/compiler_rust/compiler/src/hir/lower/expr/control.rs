@@ -1311,11 +1311,29 @@ impl Lowerer {
         }
         let cond_hir = Box::new(self.lower_condition(condition, ctx)?);
         let saved_target = self.expected_target_type.take();
+        let mut then_names = Vec::new();
+        super::super::stmt_lowering::collect_presence_guard_subjects(condition, &mut then_names);
+        let guarded_depth = ctx.presence_guarded.len();
+        for name in &then_names {
+            if let Some(idx) = ctx.lookup(name) {
+                ctx.presence_guarded.push(idx);
+            }
+        }
         let then_result = self.lower_expr(then_branch, ctx);
+        ctx.presence_guarded.truncate(guarded_depth);
         self.expected_target_type = saved_target;
         let mut then_hir = Box::new(then_result?);
         let mut else_hir = if let Some(eb) = else_branch {
+            let mut else_names = Vec::new();
+            super::super::stmt_lowering::collect_absence_guard_subjects(condition, &mut else_names);
+            let guarded_depth = ctx.presence_guarded.len();
+            for name in &else_names {
+                if let Some(idx) = ctx.lookup(name) {
+                    ctx.presence_guarded.push(idx);
+                }
+            }
             let else_result = self.lower_expr(eb, ctx);
+            ctx.presence_guarded.truncate(guarded_depth);
             self.expected_target_type = saved_target;
             Some(Box::new(else_result?))
         } else {
@@ -5083,11 +5101,12 @@ impl Lowerer {
             _ => result_ty,
         };
 
-        // Restore the concrete owner for arrays and for structs with a
+        // Restore the concrete owner for arrays and for structs/enums with a
         // same-owner, nonnullable fallback. Retaining the optional wrapper
-        // loses array element inference and struct callable-field dispatch.
-        // Struct nil/optional fallbacks retain their wrapper. Scalar slots
-        // keep the tagged/raw rules above; other references are unchanged.
+        // loses array element inference, struct callable-field dispatch, and
+        // non-optional parameter compatibility. Struct/enum nil/optional
+        // fallbacks retain their wrapper. Scalar slots keep the tagged/raw
+        // rules above; other references are unchanged.
         let result_ty = match self.module.types.get(result_ty) {
             Some(HirType::Pointer {
                 kind: PointerKind::Shared,
@@ -5095,7 +5114,23 @@ impl Lowerer {
                 ..
             }) if matches!(self.module.types.get(*inner), Some(HirType::Array { .. }))
                 || (default_hir.ty == *inner
-                    && matches!(self.module.types.get(*inner), Some(HirType::Struct { .. }))) => *inner,
+                    && (matches!(self.module.types.get(*inner), Some(HirType::Struct { .. }))
+                        || matches!(self.module.types.get(*inner), Some(HirType::Enum { name, .. }) if name != "Option" && name != "Result"))) =>
+            {
+                *inner
+            }
+            Some(HirType::Enum { name, .. }) if name == "Option" => {
+                match self.optional_enum_payload_inner(result_ty) {
+                    Some(inner)
+                        if default_hir.ty == inner
+                            && (matches!(self.module.types.get(inner), Some(HirType::Struct { .. }))
+                                || matches!(self.module.types.get(inner), Some(HirType::Enum { name, .. }) if name != "Option" && name != "Result")) =>
+                    {
+                        inner
+                    }
+                    _ => result_ty,
+                }
+            }
             _ => result_ty,
         };
 

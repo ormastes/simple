@@ -95,3 +95,59 @@ published linux-aarch64 host, has the HIR shard pool io-write abort fixed in
 which reached 22.7 GB in WSL (row above); sharded MIR workers need about 14 GB
 each plus the coordinator. Cycle A and Cycle B are parked until the build fits
 a hosted runner or a larger runner is provided.
+
+## Data point 2026-12-15: Stage 2 compiler-test matrix refused in a 10 GiB scope
+
+Lane `work/free-me-copyback-20261215` @ `1b42f6d403f`, aarch64 host (121 GiB), Stage 2
+built by `--full-bootstrap --stop-after-stage2` under `systemd-run -p MemoryMax=10G`
+(`--jobs=1`). The Stage 2 native build fit (process-tree RSS peak 1.64 GB, largest single
+process 3.99 GB, cgroup `memory.peak` 8.48 GB incl. page cache, split unmeasured), but the
+compiler-test matrix was refused before any suite ran (status=125):
+
+```
+error: tree RSS policy: whole-build phase runs in cgroup .../sub4-freeme-s2build.scope with
+memory.max 10485760 KiB, below one full-CLI build worker's floor 23068672 KiB (base 4194304 +
+worker floor 18874368) ... Raise the scope limit ... well above 32505856 KiB
+```
+
+The matrix's full-CLI build worker floor (18 GiB, measured 24-26 GiB per MIR worker) is
+far outside the 6 GB rule; no Stage 2 in this lane (release controls used
+`--defer-stage2-compiler-tests`) has ever run the matrix. Fable waived the matrix for this
+lane (decision `fable_decision_2026-12-15.md`).
+
+## Data point 2026-12-15 (later): entry-closure compiles of MIR files exceed a 6G scope
+
+Fable A6 fallback of lane `work/free-me-copyback-20261215` (old base `52333a14594`, labelled
+old-base data, not landing evidence): `<stage2> native-build --source src/compiler --source src/lib
+--entry-closure --entry <file>` under `systemd-run --user --scope -p MemoryMax=6G nice -n 19`, one
+process at a time. Binaries: `stage2_freeme_1b42f6d` (sha256 `d68143be22a82d1c…`) and release
+control `stage2_relctl_3c5bfd1` (sha256 `1a85c2219d96d344…`).
+
+- Files 1-5 (`src/compiler/10.frontend/treesitter/outline*.spl`, closures of ~125-146 modules)
+  fit: both binaries reach the link step, peak RSS 3.63-3.67 GB.
+- MIR-layer files were OOM-killed in the 6G scope on BOTH binaries (journal
+  `run-r*.scope: Failed with result 'oom-kill'`, unit tied to the file by its `Started ... -o
+  .../fallback/<side>.<file>.time` line), shell rc=143, log ends `Terminated`:
+
+| File | Closure | Binary | Unit | Started -> oom-kill | Progress at death |
+|---|---|---|---|---|---|
+| `src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl` | 529 modules | stage2_freeme_1b42f6d | `run-r4f8741c7f96a4089a69d47d704780a04.scope` | 14:46:53 -> 15:01:33 | phase=hir 120/529 |
+| same | 529 modules | stage2_relctl_3c5bfd1 | `run-rf2fcd161e4564c55a8e8a5f90eb0900a.scope` | 15:01:32 -> 15:14:15 | phase=hir 121/529 |
+| `src/compiler/60.mir_opt/mir_opt/collection_opt_patterns.spl` | 387 modules | stage2_freeme_1b42f6d | `run-rb31b6e8eb52d424498217a9447847d59.scope` | 15:14:44 -> 15:23:53 | phase=hir 165/387 |
+
+  The 15:06 `run-r3885627f0ee144c686350775fc0d8085.scope` oom-kill is not tied to a fallback
+  file (its start line names no fallback output); it is not counted here. The release-control run
+  of `collection_opt_patterns.spl` was stopped by the lane (A7), not killed by memory.
+- So a 387-529 module closure does not fit 6 GB in HIR on the release Stage 2 either; the full CLI
+  closure is ~4,100+ modules. Files 8-25 (`70.backend` linker, `99.loader`) were not run (A7 stop).
+
+## Data point 2026-12-15 (Fable ruling A, option A): full-CLI matrix worker 24-26 GiB
+
+The Stage 2 compiler-test matrix builds the full CLI closure; its tree-RSS policy floor is
+18 GiB per build worker (`BOOTSTRAP_TREE_RSS_PHASE_WORKER_FLOOR_KIB=18874368`,
+`scripts/bootstrap/lib/tree-rss-policy.shs`), set from measured MIR workers of **24.0-25.2 GiB
+(about 26 GiB) each** on the 121 GiB aarch64 host. One worker therefore needs a scope well above
+31 GiB (`floor x margin + 4 GiB base`), five times the 6 GB rule. On lane
+`work/free-me-copyback-20261215` the matrix was refused (status=125) twice in a 10G scope
+(`stage2_freeme_1b42f6d`, `stage2_freeme_697c4e0`); Fable ruled the matrix runs at the repo
+default (no enclosing cap below 32G) as a functional gate, with this bug staying open.

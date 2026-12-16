@@ -61,3 +61,20 @@ it is named. Every engine must write it back; no engine may key on the name `sel
 
 The self-hosted side (`interpreter_calls.spl`, `function_lowering.spl:1158`) still keys on
 the name and remains open under this ruling.
+
+## `@tag:in-development` on the direct spec (red transcript, 2026-12-15)
+
+`test/01_unit/compiler/backend/interpreter_free_me_receiver_positional_direct_spec.spl` is red on
+the binary that runs it today, the deployed seed (`bin/local/simple`, its Ruling A fix not yet
+redeployed):
+
+```
+✗ writes back a receiver named w
+    expected 0 to equal 3
+✗ writes back through an indexed place once
+    expected 0 to equal 5
+SPEC FILE VERDICT: ...positional_direct_spec.spl outcome=ERROR declared>=3 executed=3 passed=1 failed=2
+```
+
+It goes green once the seed is redeployed; under a Stage 2 `SIMPLE_BIN` it tests the self-hosted engine.
+Positional HIR spec `test/01_unit/compiler/backend/interpreter_free_me_receiver_positional_hir_spec.spl` covers the self-hosted interpreter path directly.

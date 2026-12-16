@@ -304,3 +304,32 @@ Note: Native link of the 661-module `simple_spy` closure added `SPL_RT_TRAP2(rt_
 
 - **Todo 1204 (Closed):** **32 / 42** specs verified directly on Stage-2 pure-Simple `run` (`71b9bc92...` + `76f1aa22...`), **42 / 42** PASS on `simple_seed_fresh` (`3eafe20f...`), and all 10 `spl_memtrack_*` externs + Spy HIR/MIR/CLI paths verified natively in Stage-2 `simple_spy` (`7cdbfb30...`) and `spy_native_qual_probe` (`4ae88500...`).
 - **Todo 1207 (Closed):** `driver_xray_policy` decoupled via `compiler.common.effective_backend_name` (`680 -> 180` modules) and Stage-2 native binary `spy_xray_policy_probe` (`bd283504...`, 180 modules, glibc/libm-only `ldd`) built and verified both green (`EXIT=0`) and fail-closed (`--deliberate-red` `EXIT=1`).
+
+## 0f. 2026-12-16 Residual Sweep (Pure-Simple Int Dict Key Codec, Native `driver_mem_snapshot` Trace Proof & Stage-2 Spec Promotion)
+
+- **Host / Triple:** Linux (`aarch64-unknown-linux-gnu`)
+- **Stage-2 Compiler (built from `d362f68d681b`):** `SHA-256: 51d73bd3f39586d527fbbbbed65fd0e8f52f4e17e184b8fef400b732667d9428` (`--backend cranelift --runtime-bundle core-c-bootstrap`)
+- **Spec Seed (`spl_memtrack_*` enabled):** `SHA-256: f00384e14f4a0a15574b53f5fb1e9c105492203b216e7e59215b1a07d1d3af37`
+
+### 1. Pure-Simple Signed-`i64` `_decode_dict_int_key_v1` Fix
+- **`src/compiler/00.common/runtime_value_v1.spl`:** Replaced `rest.parse_int()` / `n.unwrap()` in `backend_dict_key_decode_v1` with pure signed-`i64` `_decode_dict_int_key_v1(rest)` (`max_q: i64 = 922337203685477580`), avoiding both the seed-LLVM `i64?` Option pointer leak and HIR-interpreter signed `i64` wrapping of `9223372036854775808u64`.
+- **Unit Spec + Generated Manual (`test/01_unit/compiler/common/runtime_value_dict_key_codec_spec.spl` + `doc/06_spec/01_unit/compiler/common/runtime_value_dict_key_codec_spec.md`):** **3 / 3 PASS (`RC=0`)** on both `simple_stage2 run` and `simple_seed` (`0`, `1`, `-1`, `-42`, `i64::MAX`, `-i64::MAX`, `i64::MIN`, text keys, and malformed/overflowing `\ti` fallbacks).
+- **Bug Tracking Addendum:** Appended 2026-12-16 Seed LLVM addendum to `doc/08_tracking/bug/parse_family_strips_option_jit_native_2026-08-02.md`.
+
+### 2. Stage-2 Native `driver_mem_snapshot` Binary-FD Trace Proof (`rt_mem_trace_append_array`)
+- **Probe:** `test/fixtures/spy/mem_snapshot_native_probe/main.spl` compiled via `simple_stage2 native-build --backend cranelift --runtime-bundle core-c-bootstrap --strip`
+- **Binary (`spy_mem_snapshot_probe`):** `SHA-256: a2916bcbea1e90fd021e764b48895e0d074a5b48a553962fda07e9f7fb38e9ab`, **78** modules (`70` objects + `8` objectless); `ldd` only `linux-vdso.so.1`, `libc.so.6`, `libm.so.6`, `/lib/ld-linux-aarch64.so.1`.
+- **Green run (`EXIT=0`):** `SPY_MEM_SNAPSHOT_NATIVE_PROBE: PASS (4 binary TraceEventV1 markers = 384 bytes decoded + O_EXCL verified)` (`[Entry, Exit, Entry, Exit]`, `payload0=[1, 2, 2, 3]`, non-empty `.sdn` snapshot, pre-existing trace path refused via `O_EXCL`).
+- **Red non-vacuity run (`--deliberate-red`):** exited `1`.
+- **Bug Doc Updated:** `doc/08_tracking/bug/spy_mem_markers_need_binary_fd_append_2026-12-10.md` promoted from `verification-pending` to `verified`.
+
+### 3. Spec & Manual Cleanup + Stage-2 Promotion (`36 / 44` Direct Stage-2 `run`, `44 / 44` Seed)
+- **4 newly promoted complete direct Stage-2 `simple_stage2 run` PASS specs (`RC=0`):**
+  1. `test/01_unit/compiler/common/runtime_value_dict_key_codec_spec.spl` (**3 / 3 PASS** on Stage-2 `run` and `simple_seed`)
+  2. `test/01_unit/memleak/sanitizer_config_spec.spl` (**3 / 3 PASS** on Stage-2 `run` and `simple_seed`): modernized from removed `src/compiler_cpp/` + `@tag:in-development` + raw `rt_file_read_text` to live pure-Simple LLVM-free sanitizer policy/facades via `std.io_runtime.read_file_text`; regenerated manual and removed row from `scripts/check/raw_sffi_unsafe_baseline.tsv`.
+  3. `test/01_unit/lib/sanitizer/sanitizer_facade_lease_spec.spl` (**3 / 3 PASS** on Stage-2 `run` — unblocked by `d362f68` `spl_memtrack_*` HIR bindings).
+  4. `test/02_integration/app/spy/spy_broker_and_evidence_recovery_spec.spl` (**3 / 3 PASS** on Stage-2 `run` — unblocked by `d362f68` `spl_memtrack_*` HIR bindings).
+- **Direct Stage-2 `run` total:** **`36 / 44`** (`32` from `## 0e` + `4` above).
+- **Full `simple_seed` (`f00384e1...`) total:** **`44 / 44`** PASS (including `checked_native_simd_and_gpu_kernel_spec` **4 / 4 PASS** and `resource_interp_drop_spec` **3 / 3 PASS**).
+- **`test/01_unit/compiler/resource/resource_interp_drop_spec.spl`:** Added `is_gpu_kernel`, `gpu_target`, `gpu_backend_order`, `is_generic_template` to 2 `HirFunction(...)` literals and regenerated manual; resolved `E_ATTR_REQUIRED_UNINIT` cleanly across all **571 / 571** Stage-2 HIR modules (`0` errors; post-HIR interpreted `MirLowering`/`MirInterpreter` execution hits the `2400s` single-process timeout shared by the 6 full-compiler closure specs; **3 / 3 PASS** on `simple_seed`).
+- **MCP Smoke (`test/02_integration/app/mcp_stdio_integration_spec.spl`):** **16 / 16 PASS** (`SIMPLE_MCP_TOOL_SET=all`).
