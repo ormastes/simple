@@ -1,0 +1,560 @@
+use std.spec.*
+use app.pkg.downloads_manifest.{
+    DOWNLOADS_INDEX_ASSET_V1,
+    DOWNLOADS_MANIFEST_ASSET_V1
+}
+use app.pkg.sdk_install.{
+    SDK_INSTALL_RECEIPT_FILE,
+    SDK_INSTALL_RECEIPT_SCHEMA,
+    SdkInstallReceiptV1,
+    SdkInstallRequestV1,
+    SdkInstallResultV1,
+    default_sdk_install_dir,
+    install_sdk_from_manifest_v1,
+    promote_staged_sdk_dir_v1,
+    read_sdk_install_status_v1
+}
+use app.pkg.tools_gh.{
+    compute_file_sha256,
+    tools_tar_command
+}
+use app.pkg.tools_gh_cli.{run_pkg_tools_command}
+use app.spm.cmd_adopt.{doctor_lines}
+use app.spm.prerelease_policy.{SpmPrereleaseModeV1}
+use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.env.platform.{detect_os}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{
+    file_exists,
+    file_read_regular_no_follow_bounded,
+    file_write,
+    secure_temp_dir
+}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+
+fn _si_is_ok<T, E>(r: Result<T, E>) -> bool:
+    match r:
+        case Ok(_): true
+        case Err(_): false
+
+fn _si_is_err<T, E>(r: Result<T, E>) -> bool:
+    match r:
+        case Ok(_): false
+        case Err(_): true
+
+fn _si_err_msg<T>(r: Result<T, text>) -> text:
+    match r:
+        case Ok(_): ""
+        case Err(msg): msg
+
+fn _si_unwrap_text(r: Result<text, text>) -> text:
+    match r:
+        case Ok(v): v
+        case Err(msg):
+            fail(msg)
+            ""
+
+fn _si_unwrap_install(r: Result<SdkInstallResultV1, text>) -> SdkInstallResultV1:
+    match r:
+        case Ok(v): v
+        case Err(msg):
+            fail(msg)
+            panic(msg)
+
+fn _si_unwrap_receipt(r: Result<SdkInstallReceiptV1, text>) -> SdkInstallReceiptV1:
+    match r:
+        case Ok(v): v
+        case Err(msg):
+            fail(msg)
+            panic(msg)
+
+fn _si_read_file(path: text) -> text:
+    _si_unwrap_text(file_read_regular_no_follow_bounded(path, 1048576))
+
+fn _si_make_sdk_archive(
+    root: text,
+    tag_label: text,
+    version: text,
+    platform: text,
+    include_inventory: bool,
+    scv_value: text,
+    bin_content: text
+) -> (text, text, text):
+    val folder = "simple-sdk-{version}-{platform}"
+    val src_root = root + "/src-" + tag_label + "/" + folder
+    dir_create_all(src_root + "/bin")
+    dir_create_all(src_root + "/lib/core")
+    file_write(src_root + "/bin/simple", bin_content)
+    file_write(src_root + "/bin/simple_build_runner", "#!/bin/sh\necho build-runner\n")
+    file_write(src_root + "/bin/simple_test_runner", "#!/bin/sh\necho test-runner\n")
+    file_write(src_root + "/lib/core/mod.spl", "pub val CORE_OK = true\n")
+    if include_inventory:
+        val inv = "schema: simple-sdk-inventory/1\n" +
+            "profile: sdk\n" +
+            "phase: 3\n" +
+            "cap_compiler: bin/simple\n" +
+            "cap_interpreter: embedded:simple-interp\n" +
+            "cap_loader: embedded:loader\n" +
+            "cap_runtime_stdlib: lib/core\n" +
+            "cap_build_runner: bin/simple_build_runner\n" +
+            "cap_test_runner: bin/simple_test_runner\n" +
+            "cap_spm: embedded:simple-spm\n" +
+            "cap_scv_local: {scv_value}\n" +
+            "cap_check_fmt_lint_doc: embedded:cli\n" +
+            "cap_doctor: embedded:doctor\n"
+        file_write(src_root + "/SDK_INVENTORY.sdn", inv)
+    val archive_name = "{folder}.spk"
+    val archive_path = root + "/" + archive_name
+    val (_, _, rc) = process_run(tools_tar_command(), ["-czf", archive_path, "-C", root + "/src-" + tag_label, folder])
+    expect(rc).to_equal(0)
+    val sha = _si_unwrap_text(compute_file_sha256(archive_path))
+    (archive_path, archive_name, sha)
+
+fn _si_make_manifest(
+    release_tag: text,
+    version: text,
+    channel: text,
+    platform: text,
+    triple: text,
+    abi: text,
+    state: text,
+    withdrawn_reason: text,
+    asset_name: text,
+    sha256: text,
+    cap_scv_local: text
+) -> text:
+    val rev = "72cc63d84b7a1111222233334444555566667777"
+    val prod = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    var lines: [text] = []
+    lines.push("schema: simple-downloads-v1")
+    lines.push("release_tag: {release_tag}")
+    lines.push("version: {version}")
+    lines.push("channel: {channel}")
+    lines.push("source_revision: {rev}")
+    lines.push("release_status: qualified")
+    lines.push("generated_at: 2026-12-16T14:00:00Z")
+    lines.push("provenance: github-release:ormastes/simple@{rev}")
+    lines.push("rows:")
+    lines.push("  - id: simple-sdk-{platform}-{abi}-release")
+    lines.push("    product_id: simple-sdk")
+    lines.push("    profile: sdk")
+    lines.push("    platform: {platform}")
+    lines.push("    triple: {triple}")
+    lines.push("    abi: {abi}")
+    lines.push("    tier: stable")
+    lines.push("    variant: release")
+    lines.push("    phase: 3")
+    lines.push("    state: {state}")
+    lines.push("    withdrawn_reason: {withdrawn_reason}")
+    lines.push("    superseded_by: none")
+    lines.push("    asset_name: {asset_name}")
+    lines.push("    asset_url: https://github.com/ormastes/simple/releases/download/{release_tag}/{asset_name}")
+    lines.push("    byte_length: 4096")
+    lines.push("    sha256: {sha256}")
+    lines.push("    runtime_abi: simple-rt-v1")
+    lines.push("    stdlib_id: core-{version}")
+    lines.push("    producer_digest: {prod}")
+    lines.push("    host_prerequisites: cc,ld")
+    lines.push("    optional_tools_pin: tools-1.0.0-rc.76.1")
+    lines.push("    qualification_ref: https://github.com/ormastes/simple/releases/tag/{release_tag}")
+    lines.push("    cap_compiler: bin/simple")
+    lines.push("    cap_interpreter: embedded:simple-interp")
+    lines.push("    cap_loader: embedded:loader")
+    lines.push("    cap_runtime_stdlib: lib/core")
+    lines.push("    cap_build_runner: bin/simple_build_runner")
+    lines.push("    cap_test_runner: bin/simple_test_runner")
+    lines.push("    cap_spm: embedded:simple-spm")
+    lines.push("    cap_scv_local: {cap_scv_local}")
+    lines.push("    cap_check_fmt_lint_doc: embedded:cli")
+    lines.push("    cap_doctor: embedded:doctor")
+    lines.push("receipts:")
+    for criterion in ["identity_cli", "spm_install", "scv_build_runner", "native_interp_loader", "test_runner_sspec", "artifact_compat"]:
+        lines.push("  - archive_sha256: {sha256}")
+        lines.push("    platform: {platform}")
+        lines.push("    abi: {abi}")
+        lines.push("    criterion: {criterion}")
+        lines.push("    environment: {platform}-clean-prefix")
+        lines.push("    source_revision: {rev}")
+        lines.push("    producer_digest: {prod}")
+        lines.push("    route: self-hosted-{criterion}")
+        lines.push("    executed_count: 3")
+        lines.push("    result: pass")
+        lines.push("    evidence_ref: https://github.com/ormastes/simple/releases/tag/{release_tag}#{criterion}")
+    lines.join("\n") + "\n"
+
+fn _si_make_index(
+    release_tag: text,
+    version: text,
+    channel: text,
+    platform: text,
+    abi: text,
+    asset_name: text,
+    archive_sha: text,
+    manifest_sha: text
+) -> text:
+    var lines: [text] = []
+    lines.push("schema: simple-downloads-index-v1")
+    lines.push("channel: {channel}")
+    lines.push("release_tag: {release_tag}")
+    lines.push("version: {version}")
+    lines.push("source_revision: 72cc63d84b7a1111222233334444555566667777")
+    lines.push("generated_at: 2026-12-16T14:00:00Z")
+    lines.push("manifest_asset: {DOWNLOADS_MANIFEST_ASSET_V1}")
+    lines.push("manifest_url: https://github.com/ormastes/simple/releases/download/{release_tag}/{DOWNLOADS_MANIFEST_ASSET_V1}")
+    lines.push("manifest_sha256: {manifest_sha}")
+    lines.push("entries:")
+    lines.push("  - platform: {platform}")
+    lines.push("    abi: {abi}")
+    lines.push("    profile: sdk")
+    lines.push("    variant: release")
+    lines.push("    state: qualified")
+    lines.push("    archive_sha256: {archive_sha}")
+    lines.push("    asset_name: {asset_name}")
+    lines.push("    asset_url: https://github.com/ormastes/simple/releases/download/{release_tag}/{asset_name}")
+    lines.join("\n") + "\n"
+
+fn _si_seed_active_install(install_dir: text):
+    dir_create_all(install_dir + "/bin")
+    file_write(install_dir + "/bin/simple", "previous-active-binary\n")
+    file_write(install_dir + "/ACTIVE_MARKER.txt", "preserve-this-install\n")
+
+fn _si_expect_active_preserved(install_dir: text):
+    expect(file_exists(install_dir + "/bin/simple")).to_equal(true)
+    expect(file_exists(install_dir + "/ACTIVE_MARKER.txt")).to_equal(true)
+    expect(_si_read_file(install_dir + "/bin/simple")).to_equal("previous-active-binary\n")
+    expect(_si_read_file(install_dir + "/ACTIVE_MARKER.txt")).to_equal("preserve-this-install\n")
+
+describe "SPM --profile=sdk Manifest-Driven Transactional Installer (app.pkg.sdk_install)":
+    it "installs a verified SDK archive, writes sdk-install.sdn matching manifest sha256, and surfaces in status and doctor":
+        dir_create_all("build/test-tmp")
+        val tmp = _si_unwrap_text(secure_temp_dir("build/test-tmp", "sdk-install-ok-"))
+        val (spk_path, asset_name, spk_sha) = _si_make_sdk_archive(
+            tmp, "ok", "1.0.0-rc.81", "linux-x86_64", true, "embedded:buildrunner-scv", "#!/bin/sh\necho sdk-v1\n"
+        )
+        val manifest_txt = _si_make_manifest(
+            "sdk-1.0.0-rc.81", "1.0.0-rc.81", "rc", "linux-x86_64", "x86_64-unknown-linux-gnu", "gnu",
+            "qualified", "none", asset_name, spk_sha, "embedded:buildrunner-scv"
+        )
+        val manifest_path = tmp + "/manifest.sdn"
+        file_write(manifest_path, manifest_txt)
+
+        val install_dir = tmp + "/sdk-active"
+        val res = _si_unwrap_install(install_sdk_from_manifest_v1(SdkInstallRequestV1(
+            repo: "ormastes/simple",
+            tag: "sdk-1.0.0-rc.81",
+            version: "",
+            channel: "rc",
+            platform: "linux-x86_64",
+            abi: "gnu",
+            variant: "release",
+            install_dir: install_dir,
+            cache_dir: tmp + "/cache",
+            github_cli: "",
+            manifest_path: manifest_path,
+            manifest_text: "",
+            index_path: "",
+            index_text: "",
+            local_archive: spk_path,
+            dry_run: false,
+            force: false,
+            channel_mode: SpmPrereleaseModeV1.Allow
+        )))
+        expect(res.status).to_equal("installed")
+        expect(res.archive_sha256).to_equal(spk_sha)
+        expect(file_exists(install_dir + "/bin/simple")).to_equal(true)
+        expect(file_exists(install_dir + "/SDK_INVENTORY.sdn")).to_equal(true)
+        expect(file_exists(install_dir + "/" + SDK_INSTALL_RECEIPT_FILE)).to_equal(true)
+
+        val receipt = _si_unwrap_receipt(read_sdk_install_status_v1(install_dir))
+        expect(receipt.schema).to_equal(SDK_INSTALL_RECEIPT_SCHEMA)
+        expect(receipt.profile).to_equal("sdk")
+        expect(receipt.release_tag).to_equal("sdk-1.0.0-rc.81")
+        expect(receipt.archive_sha256).to_equal(spk_sha)
+        expect(receipt.cap_scv_local).to_equal("embedded:buildrunner-scv")
+
+        val doc = doctor_lines(install_dir, install_dir + "/bin/simple").join("\n")
+        expect(doc).to_contain("sdk profile: sdk")
+        expect(doc).to_contain("sdk release_tag: sdk-1.0.0-rc.81")
+        expect(doc).to_contain("sdk archive_sha256: {spk_sha}")
+        expect(doc).to_contain("sdk cap_scv_local: embedded:buildrunner-scv")
+        expect(default_sdk_install_dir()).to_end_with("simple/sdk")
+
+        # CLI offline install + list + status round-trip
+        val cli_dest = tmp + "/cli-sdk"
+        val list_rc = run_pkg_tools_command([
+            "list", "--bundle=simple", "--profile=sdk", "--platform=linux-x86_64", "--abi=gnu",
+            "--manifest", manifest_path, "--install-dir", cli_dest
+        ], false)
+        expect(list_rc).to_equal(0)
+
+        val cli_rc = run_pkg_tools_command([
+            "install", "--bundle=simple", "--profile=sdk", "--channel=rc", "--platform=linux-x86_64", "--abi=gnu",
+            "--archive", spk_path, "--manifest", manifest_path, "--install-dir", cli_dest
+        ], false)
+        expect(cli_rc).to_equal(0)
+
+        val status_rc = run_pkg_tools_command([
+            "status", "--bundle=simple", "--profile=sdk", "--install-dir", cli_dest
+        ], true)
+        expect(status_rc).to_equal(0)
+
+        val cli_receipt = _si_unwrap_receipt(read_sdk_install_status_v1(cli_dest))
+        expect(cli_receipt.archive_sha256).to_equal(spk_sha)
+
+        dir_remove_all(tmp)
+
+    it "installs via mock gh CLI with verified index and rejects stale index":
+        if detect_os() == "windows":
+            return ()
+        dir_create_all("build/test-tmp")
+        val tmp = _si_unwrap_text(secure_temp_dir("build/test-tmp", "sdk-install-gh-"))
+        val (spk_path, asset_name, spk_sha) = _si_make_sdk_archive(
+            tmp, "gh", "1.0.0-rc.82", "linux-x86_64", true, "embedded:buildrunner-scv", "#!/bin/sh\necho sdk-gh\n"
+        )
+        val manifest_txt = _si_make_manifest(
+            "sdk-1.0.0-rc.82", "1.0.0-rc.82", "rc", "linux-x86_64", "x86_64-unknown-linux-gnu", "gnu",
+            "qualified", "none", asset_name, spk_sha, "embedded:buildrunner-scv"
+        )
+        val gh_assets = tmp + "/gh-assets"
+        dir_create_all(gh_assets)
+        file_write(gh_assets + "/" + DOWNLOADS_MANIFEST_ASSET_V1, manifest_txt)
+        val (_, _, cp_rc) = process_run("cp", [spk_path, gh_assets + "/" + asset_name])
+        expect(cp_rc).to_equal(0)
+
+        val mock_gh = tmp + "/mock-gh.sh"
+        val script = "#!/bin/sh\n" +
+            "if [ \"$1\" = \"release\" ] && [ \"$2\" = \"download\" ]; then\n" +
+            "  pat=\"\"; outdir=\"\"\n" +
+            "  shift 3\n" +
+            "  while [ \"$#\" -gt 0 ]; do\n" +
+            "    case \"$1\" in\n" +
+            "      --pattern) pat=\"$2\"; shift 2 ;;\n" +
+            "      --dir) outdir=\"$2\"; shift 2 ;;\n" +
+            "      --repo) shift 2 ;;\n" +
+            "      *) shift ;;\n" +
+            "    esac\n" +
+            "  done\n" +
+            "  cp \"" + gh_assets + "/$pat\" \"$outdir/$pat\"\n" +
+            "  exit 0\n" +
+            "fi\n" +
+            "exit 1\n"
+        file_write(mock_gh, script)
+        val (_, _, chmod_rc) = process_run("chmod", ["+x", mock_gh])
+        expect(chmod_rc).to_equal(0)
+
+        val manifest_sha = sha256_text(manifest_txt)
+        val valid_idx_path = tmp + "/valid-index.sdn"
+        file_write(valid_idx_path, _si_make_index(
+            "sdk-1.0.0-rc.82", "1.0.0-rc.82", "rc", "linux-x86_64", "gnu", asset_name, spk_sha, manifest_sha
+        ))
+        val stale_idx_path = tmp + "/stale-index.sdn"
+        file_write(stale_idx_path, _si_make_index(
+            "sdk-1.0.0-rc.82", "1.0.0-rc.82", "rc", "linux-x86_64", "gnu", asset_name, spk_sha,
+            "0000000000000000000000000000000000000000000000000000000000000000"
+        ))
+
+        val dest = tmp + "/gh-sdk"
+        _si_seed_active_install(dest)
+
+        # Stale index must fail and preserve previous install
+        val stale_res = install_sdk_from_manifest_v1(SdkInstallRequestV1(
+            repo: "ormastes/simple", tag: "", version: "", channel: "rc",
+            platform: "linux-x86_64", abi: "gnu", variant: "release",
+            install_dir: dest, cache_dir: tmp + "/cache", github_cli: mock_gh,
+            manifest_path: "", manifest_text: "", index_path: stale_idx_path, index_text: "",
+            local_archive: "", dry_run: false, force: false, channel_mode: SpmPrereleaseModeV1.Allow
+        ))
+        expect(_si_is_err(stale_res)).to_equal(true)
+        _si_expect_active_preserved(dest)
+
+        # Valid index succeeds and replaces previous install
+        val ok_res = _si_unwrap_install(install_sdk_from_manifest_v1(SdkInstallRequestV1(
+            repo: "ormastes/simple", tag: "", version: "", channel: "rc",
+            platform: "linux-x86_64", abi: "gnu", variant: "release",
+            install_dir: dest, cache_dir: tmp + "/cache", github_cli: mock_gh,
+            manifest_path: "", manifest_text: "", index_path: valid_idx_path, index_text: "",
+            local_archive: "", dry_run: false, force: false, channel_mode: SpmPrereleaseModeV1.Allow
+        )))
+        expect(ok_res.status).to_equal("installed")
+        expect(ok_res.archive_sha256).to_equal(spk_sha)
+        expect(_si_read_file(dest + "/bin/simple")).to_contain("sdk-gh")
+        expect(file_exists(dest + "/ACTIVE_MARKER.txt")).to_equal(false)
+
+        dir_remove_all(tmp)
+
+    it "fails closed and preserves existing active install on all error conditions and promotion rollback":
+        dir_create_all("build/test-tmp")
+        val tmp = _si_unwrap_text(secure_temp_dir("build/test-tmp", "sdk-install-fail-"))
+        val install_dir = tmp + "/active-sdk"
+        _si_seed_active_install(install_dir)
+
+        val (good_spk, asset_name, good_sha) = _si_make_sdk_archive(
+            tmp, "good", "1.0.0-rc.83", "linux-x86_64", true, "embedded:buildrunner-scv", "#!/bin/sh\necho new\n"
+        )
+        val good_manifest = _si_make_manifest(
+            "sdk-1.0.0-rc.83", "1.0.0-rc.83", "rc", "linux-x86_64", "x86_64-unknown-linux-gnu", "gnu",
+            "qualified", "none", asset_name, good_sha, "embedded:buildrunner-scv"
+        )
+        val good_manifest_path = tmp + "/good.sdn"
+        file_write(good_manifest_path, good_manifest)
+
+        # 1. Wrong ABI
+        val bad_abi = install_sdk_from_manifest_v1(SdkInstallRequestV1(
+            repo: "ormastes/simple", tag: "", version: "", channel: "rc",
+            platform: "linux-x86_64", abi: "msvc", variant: "release",
+            install_dir: install_dir, cache_dir: tmp + "/cache", github_cli: "",
+            manifest_path: good_manifest_path, manifest_text: "", index_path: "", index_text: "",
+            local_archive: good_spk, dry_run: false, force: false, channel_mode: SpmPrereleaseModeV1.Allow
+        ))
+        expect(_si_is_err(bad_abi)).to_equal(true)
+        _si_expect_active_preserved(install_dir)
+
+        # 2. Unsupported host
+        val bad_plat = install_sdk_from_manifest_v1(SdkInstallRequestV1(
+            repo: "ormastes/simple", tag: "", version: "", channel: "rc",
+            platform: "plan9-mips", abi: "elf", variant: "release",
+            install_dir: install_dir, cache_dir: tmp + "/cache", github_cli: "",
+            manifest_path: good_manifest_path, manifest_text: "", index_path: "", index_text: "",
+            local_archive: good_spk, dry_run: false, force: false, channel_mode: SpmPrereleaseModeV1.Allow
+        ))
+        expect(_si_is_err(bad_plat)).to_equal(true)
+        _si_expect_active_preserved(install_dir)
+
+        # 3. Modified archive bytes (SHA-256 mismatch)
+        val tampered_spk = tmp + "/tampered.spk"
+        file_write(tampered_spk, "tampered-bytes-do-not-match-manifest-sha256\n")
+        val bad_bytes = install_sdk_from_manifest_v1(SdkInstallRequestV1(
+            repo: "ormastes/simple", tag: "", version: "", channel: "rc",
+            platform: "linux-x86_64", abi: "gnu", variant: "release",
+            install_dir: install_dir, cache_dir: tmp + "/cache", github_cli: "",
+            manifest_path: good_manifest_path, manifest_text: "", index_path: "", index_text: "",
+            local_archive: tampered_spk, dry_run: false, force: false, channel_mode: SpmPrereleaseModeV1.Allow
+        ))
+        expect(_si_is_err(bad_bytes)).to_equal(true)
+        expect(_si_err_msg(bad_bytes)).to_contain("SHA-256")
+        _si_expect_active_preserved(install_dir)
+
+        # 4. Absent required SCV in archive (missing value in SDK_INVENTORY.sdn)
+        val (no_scv_spk, no_scv_name, no_scv_sha) = _si_make_sdk_archive(
+            tmp, "noscv", "1.0.0-rc.83", "linux-x86_64", true, "missing", "#!/bin/sh\necho bad\n"
+        )
+        val no_scv_manifest = _si_make_manifest(
+            "sdk-1.0.0-rc.83", "1.0.0-rc.83", "rc", "linux-x86_64", "x86_64-unknown-linux-gnu", "gnu",
+            "qualified", "none", no_scv_name, no_scv_sha, "embedded:buildrunner-scv"
+        )
+        val bad_scv = install_sdk_from_manifest_v1(SdkInstallRequestV1(
+            repo: "ormastes/simple", tag: "", version: "", channel: "rc",
+            platform: "linux-x86_64", abi: "gnu", variant: "release",
+            install_dir: install_dir, cache_dir: tmp + "/cache", github_cli: "",
+            manifest_path: "", manifest_text: no_scv_manifest, index_path: "", index_text: "",
+            local_archive: no_scv_spk, dry_run: false, force: false, channel_mode: SpmPrereleaseModeV1.Allow
+        ))
+        expect(_si_is_err(bad_scv)).to_equal(true)
+        expect(_si_err_msg(bad_scv)).to_contain("cap_scv_local")
+        _si_expect_active_preserved(install_dir)
+
+        # 4b. Absent SDK_INVENTORY.sdn in archive
+        val (no_inv_spk, no_inv_name, no_inv_sha) = _si_make_sdk_archive(
+            tmp, "noinv", "1.0.0-rc.83", "linux-x86_64", false, "embedded:buildrunner-scv", "#!/bin/sh\necho bad\n"
+        )
+        val no_inv_manifest = _si_make_manifest(
+            "sdk-1.0.0-rc.83", "1.0.0-rc.83", "rc", "linux-x86_64", "x86_64-unknown-linux-gnu", "gnu",
+            "qualified", "none", no_inv_name, no_inv_sha, "embedded:buildrunner-scv"
+        )
+        val bad_inv = install_sdk_from_manifest_v1(SdkInstallRequestV1(
+            repo: "ormastes/simple", tag: "", version: "", channel: "rc",
+            platform: "linux-x86_64", abi: "gnu", variant: "release",
+            install_dir: install_dir, cache_dir: tmp + "/cache", github_cli: "",
+            manifest_path: "", manifest_text: no_inv_manifest, index_path: "", index_text: "",
+            local_archive: no_inv_spk, dry_run: false, force: false, channel_mode: SpmPrereleaseModeV1.Allow
+        ))
+        expect(_si_is_err(bad_inv)).to_equal(true)
+        expect(_si_err_msg(bad_inv)).to_contain("SDK_INVENTORY.sdn")
+        _si_expect_active_preserved(install_dir)
+
+        # 5. Withdrawn row
+        val withdrawn_manifest = _si_make_manifest(
+            "sdk-1.0.0-rc.83", "1.0.0-rc.83", "rc", "linux-x86_64", "x86_64-unknown-linux-gnu", "gnu",
+            "withdrawn", "regression-in-rc83", asset_name, good_sha, "embedded:buildrunner-scv"
+        )
+        val bad_withdrawn = install_sdk_from_manifest_v1(SdkInstallRequestV1(
+            repo: "ormastes/simple", tag: "", version: "", channel: "rc",
+            platform: "linux-x86_64", abi: "gnu", variant: "release",
+            install_dir: install_dir, cache_dir: tmp + "/cache", github_cli: "",
+            manifest_path: "", manifest_text: withdrawn_manifest, index_path: "", index_text: "",
+            local_archive: good_spk, dry_run: false, force: false, channel_mode: SpmPrereleaseModeV1.Allow
+        ))
+        expect(_si_is_err(bad_withdrawn)).to_equal(true)
+        expect(_si_err_msg(bad_withdrawn)).to_contain("regression-in-rc83")
+        _si_expect_active_preserved(install_dir)
+
+        # 6. Unqualified RC (state: unqualified AND RC disallowed)
+        val unqual_manifest = _si_make_manifest(
+            "sdk-1.0.0-rc.83", "1.0.0-rc.83", "rc", "linux-x86_64", "x86_64-unknown-linux-gnu", "gnu",
+            "unqualified", "none", asset_name, good_sha, "embedded:buildrunner-scv"
+        )
+        val bad_unqual = install_sdk_from_manifest_v1(SdkInstallRequestV1(
+            repo: "ormastes/simple", tag: "", version: "", channel: "rc",
+            platform: "linux-x86_64", abi: "gnu", variant: "release",
+            install_dir: install_dir, cache_dir: tmp + "/cache", github_cli: "",
+            manifest_path: "", manifest_text: unqual_manifest, index_path: "", index_text: "",
+            local_archive: good_spk, dry_run: false, force: false, channel_mode: SpmPrereleaseModeV1.Allow
+        ))
+        expect(_si_is_err(bad_unqual)).to_equal(true)
+        _si_expect_active_preserved(install_dir)
+
+        val blocked_rc = install_sdk_from_manifest_v1(SdkInstallRequestV1(
+            repo: "ormastes/simple", tag: "", version: "", channel: "",
+            platform: "linux-x86_64", abi: "gnu", variant: "release",
+            install_dir: install_dir, cache_dir: tmp + "/cache", github_cli: "",
+            manifest_path: good_manifest_path, manifest_text: "", index_path: "", index_text: "",
+            local_archive: good_spk, dry_run: false, force: false, channel_mode: SpmPrereleaseModeV1.Disallow
+        ))
+        expect(_si_is_err(blocked_rc)).to_equal(true)
+        _si_expect_active_preserved(install_dir)
+
+        # 7. Corrupted archive extraction (SHA-256 matches manifest, tar fails)
+        val corrupt_spk = tmp + "/corrupt.spk"
+        file_write(corrupt_spk, "not-a-valid-tar-gz-archive\n")
+        val corrupt_sha = _si_unwrap_text(compute_file_sha256(corrupt_spk))
+        val corrupt_manifest = _si_make_manifest(
+            "sdk-1.0.0-rc.83", "1.0.0-rc.83", "rc", "linux-x86_64", "x86_64-unknown-linux-gnu", "gnu",
+            "qualified", "none", "corrupt.spk", corrupt_sha, "embedded:buildrunner-scv"
+        )
+        val bad_tar = install_sdk_from_manifest_v1(SdkInstallRequestV1(
+            repo: "ormastes/simple", tag: "", version: "", channel: "rc",
+            platform: "linux-x86_64", abi: "gnu", variant: "release",
+            install_dir: install_dir, cache_dir: tmp + "/cache", github_cli: "",
+            manifest_path: "", manifest_text: corrupt_manifest, index_path: "", index_text: "",
+            local_archive: corrupt_spk, dry_run: false, force: false, channel_mode: SpmPrereleaseModeV1.Allow
+        ))
+        expect(_si_is_err(bad_tar)).to_equal(true)
+        _si_expect_active_preserved(install_dir)
+
+        # 8. Missing manifest (non-existent path and offline without manifest)
+        val missing_m_file = install_sdk_from_manifest_v1(SdkInstallRequestV1(
+            repo: "ormastes/simple", tag: "", version: "", channel: "rc",
+            platform: "linux-x86_64", abi: "gnu", variant: "release",
+            install_dir: install_dir, cache_dir: tmp + "/cache", github_cli: "",
+            manifest_path: tmp + "/does-not-exist.sdn", manifest_text: "", index_path: "", index_text: "",
+            local_archive: good_spk, dry_run: false, force: false, channel_mode: SpmPrereleaseModeV1.Allow
+        ))
+        expect(_si_is_err(missing_m_file)).to_equal(true)
+        _si_expect_active_preserved(install_dir)
+
+        val offline_no_m = install_sdk_from_manifest_v1(SdkInstallRequestV1(
+            repo: "ormastes/simple", tag: "", version: "", channel: "rc",
+            platform: "linux-x86_64", abi: "gnu", variant: "release",
+            install_dir: install_dir, cache_dir: tmp + "/cache", github_cli: "",
+            manifest_path: "", manifest_text: "", index_path: "", index_text: "",
+            local_archive: good_spk, dry_run: false, force: false, channel_mode: SpmPrereleaseModeV1.Allow
+        ))
+        expect(_si_is_err(offline_no_m)).to_equal(true)
+        _si_expect_active_preserved(install_dir)
+
+        # 9. Promotion failure restores backup cleanly
+        val promo_fail = promote_staged_sdk_dir_v1(tmp + "/missing-staged-payload", install_dir, tmp + "/promo-backup")
+        expect(_si_is_err(promo_fail)).to_equal(true)
+        _si_expect_active_preserved(install_dir)
+
+        dir_remove_all(tmp)
