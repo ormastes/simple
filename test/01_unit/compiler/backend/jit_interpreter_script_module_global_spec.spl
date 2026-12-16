@@ -1,0 +1,57 @@
+# @cover src/compiler/70.backend/backend/jit_interpreter.spl
+# doc/08_tracking/bug/jit_interpreter_script_main_global_split_2026-12-16.md
+#
+# The same script shapes as interpreter_script_module_global_spec.spl, driven
+# through JitInterpreterBackend.process_module, which builds its own entry
+# context: a top-level `var` must be one cell for the synthetic main, the
+# module's functions and closures.
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering, LoweringErrorKind}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.jit_interpreter.{JitInterpreterConfig, JitInterpreterBackend}
+use compiler.common.config.{Logger}
+
+fn jit_script_run_with(src: text, cfg: JitInterpreterConfig) -> text:
+    val module = parse_full_frontend(src, "script_main.spl", "script_main", Logger(level: 0))
+    var lowering = HirLowering.with_filename("script_main.spl")
+    val hir = lowering.lower_module(module)
+    var hard_errors = 0
+    for le in lowering.errors:
+        match le.kind:
+            case LoweringErrorKind.Recovered: ()
+            case _: hard_errors = hard_errors + 1
+    expect(hard_errors).to_equal(0)
+    var backend = JitInterpreterBackend.new(cfg)
+    match backend.process_module(hir):
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(BackendResult.Value(v)): "value:" + v.to_text()
+        case Ok(_): "other"
+        case Err(e): "error:" + e.message
+
+fn jit_script_run(src: text) -> text:
+    jit_script_run_with(src, JitInterpreterConfig.interpret_only())
+
+describe "JIT interpreter: script module globals are one cell":
+    it "top-level read sees a write made by a function":
+        expect(jit_script_run("var g = 0\n\nfn bump():\n    g = g + 1\n\nbump()\nbump()\ng\n")).to_equal("int:2")
+
+    it "function read sees a top-level write":
+        expect(jit_script_run("var g = 0\n\nfn rd() -> i64:\n    g\n\ng = 5\nrd()\n")).to_equal("int:5")
+
+    it "block closure write is seen by a function and a function write by the closure":
+        val src = "var g = 0\nvar seen = 0\n\nfn rd() -> i64:\n    g\n\nfn bump():\n    g = g + 1\n\nfn run_block(name: text, f: fn()):\n    f()\n\nrun_block \"w\":\n    g = 5\n    bump()\n    seen = g\n\nseen * 10 + rd()\n"
+        expect(jit_script_run(src)).to_equal("int:66")
+
+    it "the default (Auto) mode agrees with interpret-only":
+        expect(jit_script_run_with("var g = 0\n\nfn bump():\n    g = g + 1\n\nbump()\nbump()\ng\n", JitInterpreterConfig.default())).to_equal("int:2")
+
+describe "JIT interpreter: genuine locals stay local":
+    it "a user fn main keeps a local that shadows a module var":
+        expect(jit_script_run("var g = 1\n\nfn rd() -> i64:\n    g\n\nfn main() -> i64:\n    var g = 7\n    g = g + 1\n    g * 10 + rd()\n")).to_equal("int:81")
+
+    it "a script without top-level bindings still runs":
+        expect(jit_script_run("fn two() -> i64:\n    2\n\ntwo() + 1\n")).to_equal("int:3")
