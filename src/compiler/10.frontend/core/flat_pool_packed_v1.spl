@@ -215,12 +215,11 @@ fn _pad_to(mut out: [u8], align: i64) -> [u8]:
     out
 
 fn _slice(bytes: [u8], at: i64, len: i64) -> [u8]:
-    var part: [u8] = []
-    var i = 0
-    while i < len:
-        part.push(bytes[at + i])
-        i = i + 1
-    part
+    # One exact-size slice. The old push-per-byte loop regrew the array
+    # log2(len) times, and on the seed-built Stage 2 every regrown buffer born
+    # inside a transient parse scope stays live until the scope ends (~1.1 KB
+    # retained per 9-byte string vs ~0.1 KB here; one per decoded string).
+    bytes[at:at + len]
 
 fn _hex_bytes(hex: text) -> [u8]:
     val blen = hex.byte_len()
@@ -886,11 +885,7 @@ pub struct SpabViewV1:
         SpabSectionV1(id: id, encoding: 0, offset: 0, length: -1)
 
     me string_at(index: i64) -> text:
-        val offs = self.section(SPAB_SECTION_STRING_OFFSETS)
-        val data = self.section(SPAB_SECTION_STRING_BYTES)
-        val start = _le(self.src, offs.offset + index * 4, 4)
-        val end = _le(self.src, offs.offset + index * 4 + 4, 4)
-        _txt(self.src, data.offset + start, end - start)
+        _string_in(self.src, self.section(SPAB_SECTION_STRING_OFFSETS), self.section(SPAB_SECTION_STRING_BYTES), index)
 
     me digest(subject: i64, algo: i64) -> text:
         for d in self.digests:
@@ -926,6 +921,11 @@ pub struct SpabViewV1:
                 return (byte / _pow2(index % 8)) % 2 == 1
             at = at + 8 + bytes
         false
+
+fn _string_in(src: SpabSourceV1, offs: SpabSectionV1, data: SpabSectionV1, index: i64) -> text:
+    val start = _le(src, offs.offset + index * 4, 4)
+    val end = _le(src, offs.offset + index * 4 + 4, 4)
+    _txt(src, data.offset + start, end - start)
 
 fn _miss(src: SpabSourceV1, reason: text) -> SpabViewV1:
     SpabViewV1(valid: false, reason: reason, src: src, flags: 0, module_key_hex: "",
@@ -1298,20 +1298,26 @@ pub fn flat_packed_admit_view_strict_v1(view: SpabViewV1, expected: [SpabDigestV
 
 class _Render:
     var view: SpabViewV1
+    # Resolved once per decode: section() returns a fresh struct per call,
+    # and these lookups ran once per string / child list.
+    var offs: SpabSectionV1
+    var data: SpabSectionV1
+    var i64c: SpabSectionV1
+    var strc: SpabSectionV1
+    var pairc: SpabSectionV1
     var parts: [text]
 
     me int(v: i64):
         self.parts.push("{v}\n")
 
     me str(index: i64):
-        self.parts.push(flat_pool_escape(self.view.string_at(index)) + "\n")
+        self.parts.push(flat_pool_escape(_string_in(self.view.src, self.offs, self.data, index)) + "\n")
 
     me str_children(off: i64, cnt: i64):
-        val sec = self.view.section(SPAB_SECTION_STR_CHILDREN)
         self.int(cnt)
         var q = 0
         while q < cnt:
-            self.str(_le(self.view.src, sec.offset + (off + q) * 4, 4))
+            self.str(_le(self.view.src, self.strc.offset + (off + q) * 4, 4))
             q = q + 1
 
     me pool(s: SpabSectionV1):
@@ -1340,22 +1346,20 @@ class _Render:
             elif shape == 4:
                 val off = _le(self.view.src, at, 4)
                 val cnt = _le(self.view.src, at + 4, 4)
-                val sec = self.view.section(SPAB_SECTION_I64_CHILDREN)
                 self.int(cnt)
                 var q = 0
                 while q < cnt:
-                    self.int(_le(self.view.src, sec.offset + (off + q) * 8, 8))
+                    self.int(_le(self.view.src, self.i64c.offset + (off + q) * 8, 8))
                     q = q + 1
             elif shape == 5:
                 self.str_children(_le(self.view.src, at, 4), _le(self.view.src, at + 4, 4))
             else:
                 val off = _le(self.view.src, at, 4)
                 val cnt = _le(self.view.src, at + 4, 4)
-                val sec = self.view.section(SPAB_SECTION_PAIR_CHILDREN)
                 self.int(cnt)
                 var q = 0
                 while q < cnt:
-                    val pair = sec.offset + (off + q) * 8
+                    val pair = self.pairc.offset + (off + q) * 8
                     self.str_children(_le(self.view.src, pair, 4), _le(self.view.src, pair + 4, 4))
                     q = q + 1
             i = i + 1
@@ -1374,7 +1378,10 @@ pub fn flat_packed_decode_lines_v1(bytes: [u8], live_cleared: [text]) -> text:
     if cleared_count != live_cleared.len():
         return ""
     val schema = view.section(SPAB_SECTION_SCHEMA)
-    var r = _Render(view: view, parts: [_txt(view.src, schema.offset, schema.length) + "\n"])
+    var r = _Render(view: view, parts: [_txt(view.src, schema.offset, schema.length) + "\n"],
+        offs: view.section(SPAB_SECTION_STRING_OFFSETS), data: view.section(SPAB_SECTION_STRING_BYTES),
+        i64c: view.section(SPAB_SECTION_I64_CHILDREN), strc: view.section(SPAB_SECTION_STR_CHILDREN),
+        pairc: view.section(SPAB_SECTION_PAIR_CHILDREN))
     var next_clear = 0
     for s in view.sections:
         if _is_pool_section(s.id):
@@ -1403,6 +1410,13 @@ pub struct SpabTokensV1:
 
 class _Tokens:
     var view: SpabViewV1
+    # Resolved once per decode: section() returns a fresh struct per call,
+    # and these lookups ran once per string / child list.
+    var offs: SpabSectionV1
+    var data: SpabSectionV1
+    var i64c: SpabSectionV1
+    var strc: SpabSectionV1
+    var pairc: SpabSectionV1
     var kinds: [i64]
     var ints: [i64]
     var texts: [text]
@@ -1414,14 +1428,13 @@ class _Tokens:
 
     me str(index: i64):
         self.kinds.push(1)
-        self.texts.push(flat_pool_escape(self.view.string_at(index)))
+        self.texts.push(flat_pool_escape(_string_in(self.view.src, self.offs, self.data, index)))
 
     me str_children(off: i64, cnt: i64):
-        val sec = self.view.section(SPAB_SECTION_STR_CHILDREN)
         self.int(cnt)
         var q = 0
         while q < cnt:
-            self.str(_le(self.view.src, sec.offset + (off + q) * 4, 4))
+            self.str(_le(self.view.src, self.strc.offset + (off + q) * 4, 4))
             q = q + 1
 
     me pool(s: SpabSectionV1):
@@ -1450,22 +1463,20 @@ class _Tokens:
             elif shape == 4:
                 val off = _le(self.view.src, at, 4)
                 val cnt = _le(self.view.src, at + 4, 4)
-                val sec = self.view.section(SPAB_SECTION_I64_CHILDREN)
                 self.int(cnt)
                 var q = 0
                 while q < cnt:
-                    self.int(_le(self.view.src, sec.offset + (off + q) * 8, 8))
+                    self.int(_le(self.view.src, self.i64c.offset + (off + q) * 8, 8))
                     q = q + 1
             elif shape == 5:
                 self.str_children(_le(self.view.src, at, 4), _le(self.view.src, at + 4, 4))
             else:
                 val off = _le(self.view.src, at, 4)
                 val cnt = _le(self.view.src, at + 4, 4)
-                val sec = self.view.section(SPAB_SECTION_PAIR_CHILDREN)
                 self.int(cnt)
                 var q = 0
                 while q < cnt:
-                    val pair = sec.offset + (off + q) * 8
+                    val pair = self.pairc.offset + (off + q) * 8
                     self.str_children(_le(self.view.src, pair, 4), _le(self.view.src, pair + 4, 4))
                     q = q + 1
             i = i + 1
@@ -1492,7 +1503,10 @@ pub fn flat_packed_tokens_v1(view: SpabViewV1, live_cleared: [text]) -> SpabToke
     if cleared_count != live_cleared.len():
         return SpabTokensV1(ok: false, reason: "cleared pool count mismatch", kinds: [], ints: [], texts: [])
     val schema = view.section(SPAB_SECTION_SCHEMA)
-    var t = _Tokens(view: view, kinds: [1], ints: [], texts: [_txt(view.src, schema.offset, schema.length)], ok: true)
+    var t = _Tokens(view: view, kinds: [1], ints: [], texts: [_txt(view.src, schema.offset, schema.length)], ok: true,
+        offs: view.section(SPAB_SECTION_STRING_OFFSETS), data: view.section(SPAB_SECTION_STRING_BYTES),
+        i64c: view.section(SPAB_SECTION_I64_CHILDREN), strc: view.section(SPAB_SECTION_STR_CHILDREN),
+        pairc: view.section(SPAB_SECTION_PAIR_CHILDREN))
     var next_clear = 0
     for s in view.sections:
         if _is_pool_section(s.id):
