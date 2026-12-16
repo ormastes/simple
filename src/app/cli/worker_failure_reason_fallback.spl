@@ -1,0 +1,64 @@
+# Pure leaf helpers for synthesizing non-empty worker failure receipts when a
+# child worker exits nonzero without populating an aggregate failure reason.
+# Leaf module: zero compiler.driver.* or native_build_main imports.
+
+# Detect the worker role label from CLI flags passed to native_build_worker_entry.
+pub fn worker_detect_role_label(args: [text]) -> text:
+    for arg in args:
+        if arg == "--file-worker" or arg.starts_with("--file-worker="):
+            return "file-worker"
+    for arg in args:
+        if arg == "--mir-shard" or arg.starts_with("--mir-shard="):
+            return "mir-shard"
+    for arg in args:
+        if arg == "--hir-shard" or arg.starts_with("--hir-shard="):
+            return "hir-shard"
+    for arg in args:
+        if arg == "--persistent-shm" or arg.starts_with("--persistent-shm="):
+            return "persistent-shm"
+    "worker-entry"
+
+# Resolve the first non-empty trimmed worker owner identifier across file-worker,
+# MIR shard, HIR shard, and persistent SHM worker hints, or "unassigned".
+pub fn worker_resolve_owner_hint(
+    file_owner: text,
+    mir_owner: text,
+    hir_owner: text,
+    shm_id: text
+) -> text:
+    val f = file_owner.trim()
+    if f != "":
+        return f
+    val m = mir_owner.trim()
+    if m != "":
+        return m
+    val h = hir_owner.trim()
+    if h != "":
+        return h
+    val s = shm_id.trim()
+    if s != "":
+        return s
+    "unassigned"
+
+# Return `recorded_reason.trim()` when non-empty; otherwise synthesize a
+# deterministic non-empty diagnostic reason naming `phase_label`, the detected
+# worker role, `owner={resolved_owner}`, and `exit={exit_code}` so nonzero worker
+# exits never publish an empty "" failure receipt.
+# reason: failure receipt fallback boundary accepts raw OS process exit_code
+@allow(primitive_api)
+pub fn worker_failure_reason_or_fallback(
+    recorded_reason: text,
+    phase_label: text,
+    args: [text],
+    exit_code: i64,
+    owner_hint: text
+) -> text:
+    val trimmed = recorded_reason.trim()
+    if trimmed != "":
+        return trimmed
+    val phase_trimmed = phase_label.trim()
+    val effective_phase = if phase_trimmed != "": phase_trimmed else: "worker-exit"
+    val role = worker_detect_role_label(args)
+    val owner_trimmed = owner_hint.trim()
+    val resolved_owner = if owner_trimmed != "": owner_trimmed else: "unassigned"
+    "{effective_phase}: {role} owner={resolved_owner} exit={exit_code} without recorded aggregate failure reason"
