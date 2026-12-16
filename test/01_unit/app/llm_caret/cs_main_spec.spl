@@ -38,7 +38,7 @@ use app.llm_caret.tui_io.{CaretIo, CaretTerminalResult, caret_terminal_ok}
 use app.llm_caret.cs_main.{cs_live_input_supported, cs_run, cs_session_from_args, cs_effective_size, CS_DEFAULT_SESSION,
     cs_wants_help, cs_cli_help_text, cs_native_keys_via}
 use app.llm_caret.cs_dashboard.{CsAgent, CsDashboard, cs_dashboard_new, cs_handle_command, cs_roster_indices,
-    cs_frame_rows, cs_fit, cs_header_buttons}
+    cs_frame_rows, cs_fit, cs_header_buttons, cs_header_status_w}
 use app.llm_caret.cs_main.{_cs_live_layout_snapshot, _cs_mouse_action_modal, _cs_modal_open}
 use app.llm_caret.workbench.mouse_router.{CaretMouseEventV1, CaretMouseKindV1, CaretMouseButtonV1, CaretUiActionV1,
     new_mouse_router_state_v1, route_mouse_event_v1}
@@ -397,10 +397,10 @@ describe "cs header click affordance":
         expect(cs_launch_modal_overlay_v1(via_hosts, _hdr_blank(30), 100, 30)).to_equal(
             cs_launch_modal_overlay_v1(cs_launch_modal_open_picker_v1(m0, hosts_reply), _hdr_blank(30), 100, 30))
 
-    it "keeps only [+new] at 40 cols and no control below 30 cols":
-        val l40 = _cs_live_layout_snapshot(40, 20, 1, "split", false)
+    it "keeps only [+new] at 52 cols and no control below 30 cols":
+        val l40 = _cs_live_layout_snapshot(52, 20, 1, "split", false, cs_header_status_w(_hdr_dash()))
         expect(l40.controls.len()).to_equal(1)
-        expect(cs_frame_rows(_hdr_dash(), 40, 20, "", false)[0].ends_with("[+new]")).to_equal(true)
+        expect(cs_frame_rows(_hdr_dash(), 52, 20, "", false)[0].ends_with("[+new]")).to_equal(true)
         val l24 = _cs_live_layout_snapshot(24, 20, 1, "split", false)
         expect(l24.controls.len()).to_equal(0)
         val r24 = cs_frame_rows(_hdr_dash(), 24, 20, "", false)[0]
@@ -469,3 +469,35 @@ describe "cs roster row click":
         expect(row0.contains("[MAXIMIZED]")).to_equal(true)
         expect(row0.contains("[+new]")).to_equal(false)
 
+
+# --- header status never cut by buttons; remote rows hit-test ----------------
+fn _hdr_short_dash() -> CsDashboard:
+    CsDashboard(session: "c", manager_status: "connected", agents: [],
+        selected: -1, input: "", log: [], screen: [], pins: [], mru: [])
+
+describe "cs header status vs buttons":
+    it "keeps '0 running' whole and clear of the buttons at widths 30..60":
+        val d = _hdr_short_dash()
+        val status_w = cs_header_status_w(d)
+        var w = 30
+        while w <= 60:
+            val row0 = cs_frame_rows(d, w, 20, "", false)[0]
+            if w >= status_w:
+                expect(row0.contains("0 running")).to_equal(true)
+            for btn in cs_header_buttons(w, "split", status_w):
+                expect(btn.x >= status_w + 1).to_equal(true)
+            w = w + 1
+
+describe "cs remote screen mouse rows":
+    it "hits and forwards the first painted remote row in split and maximized":
+        for mode in ["split", "maximized"]:
+            val layout = _cs_live_layout_snapshot(120, 30, 7, mode, true)
+            val row_painted = cs_frame_rows(_hdr_short_dash(), 120, 30, "", false, ["REMOTE-A", "REMOTE-B"])
+            expect(row_painted[1].contains("REMOTE-A")).to_equal(true)
+            val col = layout.terminal_rect.x + 1
+            val p = route_mouse_event_v1(new_mouse_router_state_v1(), layout, _hdr_mouse(CaretMouseKindV1.Press, col, 1), true, true)
+            expect(p.forward_seq).to_equal("\x1b[<0;2;1M")
+            val last = route_mouse_event_v1(new_mouse_router_state_v1(), layout, _hdr_mouse(CaretMouseKindV1.Press, col, 26), true, true)
+            expect(last.forward_seq != "").to_equal(true)
+            val past = route_mouse_event_v1(new_mouse_router_state_v1(), layout, _hdr_mouse(CaretMouseKindV1.Press, col, 29), true, true)
+            expect(past.forward_seq).to_equal("")
