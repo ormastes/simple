@@ -195,3 +195,39 @@ lane, rel):
 
 No regression on this fixture (release a is the first, cold run). It is
 one module, so the pair does not exercise the new 2..16-dirty window.
+
+## Serial bound only for an admitted single worker (2026-12-16, Fable NO-GO fix)
+
+`direct_fast_path_serial_bound_v1(parallel, dirty, env_max)` gives the serial
+16 only when admission yields `parallel == 1` and >= 2 units are dirty; a
+1-dirty build keeps the release bound, so a warm 1-of-N rebuild with several
+admitted workers keeps the release route. Spec case (several workers + 1
+dirty must not take 16): red (helper absent) -> green, 9/9.
+
+Regression pair, non-MC/DC 14-module fixture (`m01..m13` + entry, one
+`--source` dir), seed `1b350d83ff4babb4`, 6 GB scope, default threads, private
+cache scope per side/run, order rel1, lane1, lane2, rel2. Case (ii) = cold,
+all 14 dirty, one worker admitted; case (i) = the same scope after editing
+one module (`m07`):
+
+| run | case | route | wall | tree RSS peak | cache | result |
+|---|---|---|---|---|---|---|
+| rel1 | (ii) cold | one-worker pool, 14 units | 161 s | 6 GB cap | - | OOM-killed, rc 143 |
+| rel1 | prime (10 GB, unmeasured setup) | pool, workers=2 | 2,290 s | 7,566,836 kB | 264 kB | 91 DONE |
+| rel1 | (i) warm, 1 edited | one-worker pool, 14 units | 196 s | 6 GB cap | 264 kB | OOM-killed, rc 143 |
+| lane1 | (ii) cold | direct-in-process, dirty 14/14 | 351 s | 5,177,416 kB | 468 kB | 91 DONE |
+| lane1 | (i) warm, 1 edited | direct-in-process, dirty 14/14 | 227 s | 5,196,376 kB | 924 kB | 154 DONE |
+| lane2 | (ii) cold | direct-in-process, dirty 14/14 | 225 s | 5,163,968 kB | 468 kB | 91 DONE |
+| lane2 | (i) warm, 1 edited | direct-in-process, dirty 14/14 | 221 s | 5,197,532 kB | 924 kB | 154 DONE |
+| rel2 | (ii) cold | one-worker pool, 14 units | 148 s | 6 GB cap | - | OOM-killed, rc 143 |
+| rel2 | prime (10 GB, unmeasured setup) | pool, workers=2 | 124 s | 10 GB cap | - | OOM-killed, rc 143 |
+| rel2 | (i) warm, 1 edited | one-worker pool, 14 units | 146 s | 6 GB cap | - | OOM-killed, rc 143 |
+
+Neither comparison regresses wall-clock or peak RSS versus release: release OOM-kills at 6 GB on all 4 paired runs (`rel1` and `rel2`), whereas the lane succeeds on all 4 paired runs at 5.16–5.20 GB tree RSS peak and 221–351 s.
+
+**Landing note (Fable, 2026-12-16).** The 5.5 GB target excludes the test
+harness; the MC/DC fixture build meets it (5,156,132 kB). The lane lands with
+the site-J spec still red under MC/DC (the spec's 600 s build timeout; the
+timeout is not raised). The seed redeploy stays blocked on
+`native_build_main_jit_demotion_keeps_coordinator_interpreted_2026-12-16`
+(the interpreted coordinator and worker are what make the build slow).
