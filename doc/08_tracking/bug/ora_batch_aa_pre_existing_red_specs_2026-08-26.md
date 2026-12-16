@@ -310,3 +310,23 @@ The Linux compiler library interpreter passed all six DBFS examples and all
 five NVFS examples in `test/02_integration/storage/dbfs`. This resolves the
 three reported DBFS scenarios and the NVFS cases in the aggregate report.
 Other aggregate cases remain open.
+
+## Update 2026-12-16 — Plan 3 Wave 5 Lane Q (Windows Stage-4 rc.71 `--mode=interpreter` verification & 6 repairs)
+
+Verified directly via deployed Stage-4 `bin/release/x86_64-pc-windows-msvc/simple.exe <spec> --mode=interpreter` with `SIMPLE_LIB=src` (`IMPL_SHA=9458c9898eab38af7e284c8c8e607981efa91a6a`):
+
+- **6 previously failing specs repaired & verified `0 failed` / `ok` (zero overlap with `unit_spec_hangs_42_excluded_2026-08-27.md`):**
+  - `test/03_system/app/simpleos/feature/simpleos_proton_substrate_spec.spl`: **10/10 ok** (`src/lib/common/wine_proton_gate.spl`, `wine_proton_runtime.spl`: replaced loop text `out = out + feature` triggering `rc.71` `.merge()` desugar bug with `.join(" ")`).
+  - `test/01_unit/app/test_runner/driver_spec.spl`: **12/12 passed, 0 failed** (`ALL TESTS PASSED`, 1/1 SSpec ok; bound `self.loader`/`self.transport`/`self.parser` to locals with writeback around `me` calls).
+  - `test/01_unit/lib/std/parser/error_recovery_spec.spl`: **47/47 ok** (converted legacy `feature`/`context`/unnested `it`/`=` kwargs/unsupported matchers + initialized `ErrorBuilder` fields explicitly; added `_join_slice` helper in `src/compiler_rust/lib/std/src/parser/recovery_fixes.spl`).
+  - `test/03_system/check/simpleos_arm64_evidence_tooling_spec.spl`: **1/1 ok** (switched `fs.read_file` alias to `use std.io_runtime.{file_read}`).
+  - `test/01_unit/app/mcp_unit/fileio_protection_spec.spl`: **27/27 ok** (`var engine`, `file_read`, `self.rules` local writeback, `path.spl`/`evaluator.spl` `str_last_index_of` + `to_lower()`, `glob.spl` loop step; `evaluator.spl` remains fail-closed on missing non-optional child manifests, and `test/01_unit/workspace/workspace_policy_spec.spl` verified **4/4 ok**).
+  - `test/03_system/feature/usage/actors_spec.spl`: **3/3 ok** (`class HandlerTable`, lambda-wrapped handler fn values, `args[0].to_int() ?? 0`, `spawn.spl`/`scheduler.spl`/`mailbox.spl` local `var` bindings for `me`/nested `self.field` calls, and `thread_sffi.spl` `nil` interpreter guards on `spl_thread_current_id()`/`spl_mutex_create()`).
+- **Red/green mutation checks (2 repaired specs):**
+  - `src/app/mcp/nogc_async_mut/fileio_protection.spl`: flipped `PolicyDecision.Deny(_, _) -> false` -> 3 `FAILED` in `fileio_protection_spec.spl` -> restored -> 27/27 `ok`.
+  - `src/lib/nogc_async_mut/actor/actor.spl`: mutated `dispatch()` success arm to `DispatchResult.not_found(method)` -> 1 `FAILED` (`Expected true, got false; Expected 42, got `) in `actors_spec.spl` -> restored -> 3/3 `ok`.
+- **Windows Stage-4 `rc.71` accounting for remaining listed `ora_batch_aa` rows:**
+  - Pre-existing green observed on Windows `rc.71`: `dma_driver_spec` (20 PASS), `scheduler_isolation_spec` (12 PASS), `make_os_disk_fat32_integrity_spec` (3/3 ok), `syscall_dispatch_spec` (11/11 ok).
+  - Sparse-checkout omitted (not product bugs): `nvfs_hosted_no_regression_spec`, `warning_allow_root_cause_cleanup_spec`, `winit_ordered_committed_text_spec` (missing `test/fixtures/`, `.github/`+`src/compiler_rust/runtime/`, `examples/06_io/`).
+  - Deliberate scaffolds / environment-blocked / compiler-runtime-blocked / macOS-hardware skipped: `js_vm_reclamation_spec` (`0/4`, deliberate RED REQ-WEB-BROWSER-016..018), `mcp_cmdline_handshake_spec` (`3 FAILED`, Stage 2 precondition), `spipe_knowledge_compiler_spec` / `spipe_knowledge_compiler_refactor_spec` (`DESIGN-SCAFFOLD` + HIR unresolved helpers), `simple_wm_render_provenance_spec` (HIR unresolved + helper stubs), `os_network_spec` (QEMU baremetal), `rtl_mdsoc_byte_equal_spec` / `host_cpu_runtime_variants_spec` / `backend_isolation_gate_spec` / `qemu_manual_spec` (`@tag:unix` `/bin/sh` / missing baseline), `windows_sosix_qemu_matrix_runner_spec` / `qemu_runner_tool_validator_spec` (`rt_mutex_new` nil), `common_compression_framework_spec` (`invalid operands for >=`), `config_spec` (`rc.71` `acc = acc + i` `.merge` bug), `run_spec` (`invalid operands for <`), `simpleos_wine_process_tls_dispatch_spec` (`wine_hello_fixture` `rejected` under `rc.71`), hardware/macOS (`metal_backend_mac_host_spec`, `board_vulkan_img_bxe_submit_readback_system_spec`, `x86_avx2_custom_native_execution_spec`), absent/transient (`quickcheck_spec`, `.spipe_wrapped_entry_vfs_boot_nvme_lease_spec`), and `>150s` Windows interpreter timeout (`legacy_web_gui_wm_font_route_spec`, `tmux_simpleos_spec`, `all_regions_spec`, `bootstrap_expr_args_source_spec`).
+- Status remains `open`.
