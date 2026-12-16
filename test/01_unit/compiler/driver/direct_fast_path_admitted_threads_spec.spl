@@ -8,7 +8,9 @@ use std.spec
 use compiler.driver.driver_build.direct_fast_path_v1.{
     DIRECT_FAST_PATH_ROUTE_IN_PROCESS_V1, DIRECT_FAST_PATH_ROUTE_WORKER_POOL_V1,
     DirectFastPathRequestV1,
-    direct_fast_path_admitted_threads_v1,
+    direct_fast_path_admitted_threads_v1, direct_fast_path_serial_window_v1,
+    direct_fast_path_serial_policy_v1, direct_fast_path_window_max_v1, direct_fast_path_serial_bound_v1,
+    DIRECT_FAST_PATH_SERIAL_MAX_MODULES_V1,
     direct_fast_path_policy_for_unified_pool_v1,
     direct_fast_path_unified_decide_v1}
 
@@ -18,7 +20,7 @@ fn one_dirty_request(threads: i64) -> DirectFastPathRequestV1:
         cached_output_present: false, explicit_file_workers_env: "", whole_program_env: "",
         requested_threads: threads, direct_fast_path_env: "",
         base_args: ["--entry", "repro.spl", "--threads", "2", "-o", "repro.bin"],
-        output_path: "repro.bin")
+        output_path: "repro.bin", was_direct_active: true)
 
 describe "direct fast path thread count after pool admission":
 
@@ -47,3 +49,70 @@ describe "direct fast path thread count after pool admission":
             one_dirty_request(direct_fast_path_admitted_threads_v1(2, 2)), pol, true)
         expect(pooled.route).to_equal(DIRECT_FAST_PATH_ROUTE_WORKER_POOL_V1)
         expect(pooled.launch_workers).to_equal(2)
+
+describe "serial small-closure window for a one-worker pool":
+
+    it "opens the window only when admission leaves one worker":
+        expect(direct_fast_path_serial_window_v1(1, 3, 4)).to_equal(true)
+        expect(direct_fast_path_serial_window_v1(3, 1, 4)).to_equal(true)
+        expect(direct_fast_path_serial_window_v1(4, 1, 4)).to_equal(true)
+        expect(direct_fast_path_serial_window_v1(5, 1, 4)).to_equal(false)
+        expect(direct_fast_path_serial_window_v1(3, 2, 4)).to_equal(false)
+
+    it "routes a forced small dirty set in process once the window lets it reach the decision":
+        # The unified policy is unchanged: inside the window, the retained
+        # direct-fast-path variant (dirty_count <= 4) selects in-process.
+        var req = one_dirty_request(direct_fast_path_admitted_threads_v1(2, 1))
+        req.total_modules = 3
+        req.dirty_modules = 3
+        val dec = direct_fast_path_unified_decide_v1(req, direct_fast_path_policy_for_unified_pool_v1(), true)
+        expect(dec.route).to_equal(DIRECT_FAST_PATH_ROUTE_IN_PROCESS_V1)
+        expect(dec.use_worker_pool).to_equal(false)
+        # Outside the variant threshold the pool remains (the window stays closed there too).
+        var big = one_dirty_request(direct_fast_path_admitted_threads_v1(2, 1))
+        big.total_modules = 11
+        big.dirty_modules = 11
+        expect(direct_fast_path_serial_window_v1(11, 1, 4)).to_equal(false)
+        expect(direct_fast_path_unified_decide_v1(big, direct_fast_path_policy_for_unified_pool_v1(), true).route).to_equal(DIRECT_FAST_PATH_ROUTE_WORKER_POOL_V1)
+
+    it "clamps --threads 2 to one when only one module of a larger scope is dirty":
+        # admitted = min(parallel, dirty): scope 2, parallel 2, dirty 1.
+        var req = one_dirty_request(direct_fast_path_admitted_threads_v1(2, 1))
+        req.total_modules = 2
+        val dec = direct_fast_path_unified_decide_v1(req, direct_fast_path_policy_for_unified_pool_v1(), true)
+        expect(dec.route).to_equal(DIRECT_FAST_PATH_ROUTE_IN_PROCESS_V1)
+
+    it "widens the unified policy inside the window for a dirty set above the variant threshold":
+        # MC/DC site-J under the runner: 14 dirty units, one admitted worker.
+        var req = one_dirty_request(direct_fast_path_admitted_threads_v1(0, 1))
+        req.total_modules = 14
+        req.dirty_modules = 14
+        val unified = direct_fast_path_policy_for_unified_pool_v1()
+        expect(direct_fast_path_unified_decide_v1(req, unified, true).route).to_equal(DIRECT_FAST_PATH_ROUTE_WORKER_POOL_V1)
+        val widened = direct_fast_path_serial_policy_v1(unified, 14, 1, 16)
+        expect(widened.small_closure_max_modules).to_equal(16)
+        expect(direct_fast_path_unified_decide_v1(req, widened, true).route).to_equal(DIRECT_FAST_PATH_ROUTE_IN_PROCESS_V1)
+        # Closed window (two workers, or above the bound) keeps the unified policy.
+        expect(direct_fast_path_serial_policy_v1(unified, 14, 2, 16).small_closure_max_modules).to_equal(1)
+        expect(direct_fast_path_serial_policy_v1(unified, 14, 1, 4).small_closure_max_modules).to_equal(1)
+
+    it "uses the dedicated serial bound of 16 when one worker is admitted":
+        # SIMPLE_SHARD_SMALL_CLOSURE_MAX (default 4) also drives shard skipping and
+        # stays unchanged; only the one-worker window uses the serial constant.
+        expect(DIRECT_FAST_PATH_SERIAL_MAX_MODULES_V1).to_equal(16)
+        expect(direct_fast_path_window_max_v1(1, 4)).to_equal(16)
+        expect(direct_fast_path_window_max_v1(2, 4)).to_equal(4)
+        expect(direct_fast_path_window_max_v1(1, 20)).to_equal(20)
+        # The MC/DC site-J scope: 14 dirty units, one worker, default env bound.
+        expect(direct_fast_path_serial_window_v1(14, 1, direct_fast_path_window_max_v1(1, 4))).to_equal(true)
+        expect(direct_fast_path_serial_window_v1(17, 1, direct_fast_path_window_max_v1(1, 4))).to_equal(false)
+        expect(direct_fast_path_serial_window_v1(14, 2, direct_fast_path_window_max_v1(2, 4))).to_equal(false)
+
+    it "keeps the release bound for a 1-dirty build when several workers were admitted":
+        # The dirty cap makes the effective worker count 1 for any 1-dirty build;
+        # only an admitted parallel == 1 with >= 2 dirty units takes the serial 16.
+        expect(direct_fast_path_serial_bound_v1(4, 1, 4)).to_equal(4)
+        expect(direct_fast_path_serial_bound_v1(1, 1, 4)).to_equal(4)
+        expect(direct_fast_path_serial_bound_v1(1, 14, 4)).to_equal(16)
+        expect(direct_fast_path_serial_bound_v1(2, 14, 4)).to_equal(4)
+        expect(direct_fast_path_serial_bound_v1(1, 14, 20)).to_equal(20)

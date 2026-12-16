@@ -3,6 +3,8 @@
 # for both explicit and automatic worker counts.
 
 use app.cli.shard_mem_clamp.{shard_host_threads_cap, shard_mem_available_kb_from_field}
+use app.test_runner.nogc_sync_mut.resource_governor.{governor_avail_kib_v1, governor_default_reserve_kib_v1, GOVERNOR_WORKER_MB_MEASURED_V1}
+use app.test_runner.nogc_sync_mut.system_monitor.{get_system_resources}
 use std.nogc_sync_mut.host_limits.{host_limit_i64, host_limit_mem_reserve_free_kib, host_limits_cache_reset_v1}
 use std.nogc_sync_mut.io.host_capacity.{host_capacity_probe_v1, host_capacity_effective_cpus_v1}
 
@@ -56,7 +58,7 @@ pub fn test_runner_auto_worker_budget_v1(cpus: i64, cpu_quota: i64,
         cgroup_spare_kib
     else:
         host_spare
-    val est_kib = if worker_kib > 0: worker_kib else: 524288
+    val est_kib = if worker_kib > 0: worker_kib else: GOVERNOR_WORKER_MB_MEASURED_V1 * 1024
     if live_spare >= 0 and est_kib > 0:
         val mem_fit = live_spare / est_kib
         val clamped_mem = if mem_fit > 0: mem_fit else: 1
@@ -75,18 +77,17 @@ pub fn test_runner_auto_worker_budget_from_host_v1(resource_limit_pct: i64,
     val cpus = if cap.cpus > 0: cap.cpus elif default_cpus > 0: default_cpus else: 4
     val max_threads = host_limit_i64("max_threads", 0)
     val max_jobs = host_limit_i64("max_build_jobs", 0)
-    val default_reserve = if cap.mem_total_kib > 0:
-        val eighth = cap.mem_total_kib / 8
-        if eighth < 8388608: eighth else: 8388608
-    else:
-        4194304
+    val res = get_system_resources()
+    val total_kib = if cap.mem_total_kib > 0: cap.mem_total_kib else: res.memory_total_mb * 1024
+    val default_reserve = governor_default_reserve_kib_v1(total_kib)
+    val avail_kib = governor_avail_kib_v1(cap.mem_available_kib, res.memory_total_mb, res.memory_percent)
     val reserve_kib = host_limit_mem_reserve_free_kib(default_reserve)
     # `worker_memory_mb` is the aggregate RSS admission budget enforced live by
     # test_runner_async ("CPU budget unchanged"), and host `worker_mem_mib` is a
-    # compiler MIR-shard worker estimate; test children default to 512 MiB each.
+    # compiler MIR-shard worker estimate; test children measure ~2300 MiB each.
     val _ = worker_memory_mb
-    val per_worker_kib: i64 = 524288
+    val per_worker_kib: i64 = GOVERNOR_WORKER_MB_MEASURED_V1 * 1024
     val cg_spare = if cap.cgroup_readable and cap.cgroup_headroom_kib >= 0: cap.cgroup_headroom_kib else: -1
     test_runner_auto_worker_budget_v1(cpus, cap.cpu_quota, resource_limit_pct,
-        cap.mem_available_kib, cg_spare, reserve_kib, per_worker_kib,
+        avail_kib, cg_spare, reserve_kib, per_worker_kib,
         max_threads, max_jobs)

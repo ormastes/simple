@@ -1,312 +1,17 @@
-# Sanitizer Config Specification
+# sanitizer_config_spec
 
-> <details>
-
-<!-- sdn-diagram:id=sanitizer_config_spec.arch -->
-<details class="sdn-source">
-<summary>SDN source</summary>
-
-```sdn id=sanitizer_config_spec.arch hash=sha256:auto render=ascii
-@layout dag
-@direction LR
-
-sanitizer_config_spec
-```
-
-</details>
-
-<details class="sdn-ascii" open>
-<summary>Diagram</summary>
-
-```ascii generated-from=sanitizer_config_spec.arch hash=sha256:auto
-# run: simple md-diagram-update
-```
-
-</details>
-<!-- sdn-diagram:end -->
+> Unit specification verifying the live pure-Simple LLVM-free sanitizer policy,
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 17 | 17 | 0 | 0 |
+| 3 | 3 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
 
-# Sanitizer Config Specification
+# sanitizer_config_spec
 
-## Scenarios
-
-### CMakeLists.txt has all sanitizer options
-
-#### has ENABLE_UBSAN option
-
-<details>
-<summary>Executable SSpec</summary>
-
-Runnable source: 2 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
-
-```simple
-val content = rt_file_read_text("src/compiler_cpp/CMakeLists.txt") ?? ""
-expect(content.contains("ENABLE_UBSAN")).to_equal(true)
-```
-
-</details>
-
-#### has ENABLE_TSAN option
-
-<details>
-<summary>Executable SSpec</summary>
-
-Runnable source: 2 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
-
-```simple
-val content = rt_file_read_text("src/compiler_cpp/CMakeLists.txt") ?? ""
-expect(content.contains("ENABLE_TSAN")).to_equal(true)
-```
-
-</details>
-
-#### has ENABLE_MSAN option
-
-<details>
-<summary>Executable SSpec</summary>
-
-Runnable source: 2 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
-
-```simple
-val content = rt_file_read_text("src/compiler_cpp/CMakeLists.txt") ?? ""
-expect(content.contains("ENABLE_MSAN")).to_equal(true)
-```
-
-</details>
-
-### CMakeLists.txt has mutual exclusion guard
-
-#### has _SANITIZER_COUNT variable
-
-<details>
-<summary>Executable SSpec</summary>
-
-Runnable source: 2 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
-
-```simple
-val content = rt_file_read_text("src/compiler_cpp/CMakeLists.txt") ?? ""
-expect(content.contains("_SANITIZER_COUNT")).to_equal(true)
-```
-
-</details>
-
-#### has FATAL_ERROR for multiple sanitizers
-
-<details>
-<summary>Executable SSpec</summary>
-
-Runnable source: 2 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
-
-```simple
-val content = rt_file_read_text("src/compiler_cpp/CMakeLists.txt") ?? ""
-expect(content.contains("FATAL_ERROR")).to_equal(true)
-```
-
-</details>
-
-### CMakeLists.txt has correct sanitizer flags
-
-#### UBSan has -fno-sanitize-recover=undefined
-
-<details>
-<summary>Executable SSpec</summary>
-
-Runnable source: 2 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
-
-```simple
-val content = rt_file_read_text("src/compiler_cpp/CMakeLists.txt") ?? ""
-expect(content.contains("-fno-sanitize-recover=undefined")).to_equal(true)
-```
-
-</details>
-
-#### TSan has -fPIE flag
-
-<details>
-<summary>Executable SSpec</summary>
-
-Runnable source: 2 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
-
-```simple
-val content = rt_file_read_text("src/compiler_cpp/CMakeLists.txt") ?? ""
-expect(content.contains("-fPIE")).to_equal(true)
-```
-
-</details>
-
-#### TSan has -pie link flag
-
-<details>
-<summary>Executable SSpec</summary>
-
-Runnable source: 2 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
-
-```simple
-val content = rt_file_read_text("src/compiler_cpp/CMakeLists.txt") ?? ""
-expect(content.contains("-pie")).to_equal(true)
-```
-
-</details>
-
-#### MSan has -fsanitize-memory-track-origins=2
-
-<details>
-<summary>Executable SSpec</summary>
-
-Runnable source: 2 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
-
-```simple
-val content = rt_file_read_text("src/compiler_cpp/CMakeLists.txt") ?? ""
-expect(content.contains("-fsanitize-memory-track-origins=2")).to_equal(true)
-```
-
-</details>
-
-### Suppression files exist and are non-empty
-
-#### asan.supp exists
-
-<details>
-<summary>Executable SSpec</summary>
-
-Runnable source: 2 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
-
-```simple
-val content = rt_file_read_text("src/compiler_cpp/sanitizers/asan.supp") ?? ""
-expect(content.len() > 0).to_equal(true)
-```
-
-</details>
-
-#### lsan.supp exists with memtrack suppressions
-
-<details>
-<summary>Executable SSpec</summary>
-
-Runnable source: 2 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
-
-```simple
-val content = rt_file_read_text("src/compiler_cpp/sanitizers/lsan.supp") ?? ""
-expect(content.contains("memtrack_ensure_init")).to_equal(true)
-```
-
-</details>
-
-#### ubsan_blacklist.txt exists with ptr_hash
-
-<details>
-<summary>Executable SSpec</summary>
-
-Runnable source: 2 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
-
-```simple
-val content = rt_file_read_text("src/compiler_cpp/sanitizers/ubsan_blacklist.txt") ?? ""
-expect(content.contains("ptr_hash")).to_equal(true)
-```
-
-</details>
-
-#### tsan.supp exists with handle lock suppressions
-
-<details>
-<summary>Executable SSpec</summary>
-
-Runnable source: 2 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
-
-```simple
-val content = rt_file_read_text("src/compiler_cpp/sanitizers/tsan.supp") ?? ""
-expect(content.contains("g_handle_lock_initialized")).to_equal(true)
-```
-
-</details>
-
-### CI workflow sanitizer support (pending)
-
-#### CMakeLists.txt has all three sanitizer options
-
-<details>
-<summary>Executable SSpec</summary>
-
-Runnable source: 4 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
-
-```simple
-val content = rt_file_read_text("src/compiler_cpp/CMakeLists.txt") ?? ""
-expect(content.contains("ENABLE_UBSAN")).to_equal(true)
-expect(content.contains("ENABLE_TSAN")).to_equal(true)
-expect(content.contains("ENABLE_MSAN")).to_equal(true)
-```
-
-</details>
-
-#### suppression files exist
-
-<details>
-<summary>Executable SSpec</summary>
-
-Runnable source: 6 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
-
-```simple
-val asan = rt_file_read_text("src/compiler_cpp/sanitizers/asan.supp") ?? ""
-val lsan = rt_file_read_text("src/compiler_cpp/sanitizers/lsan.supp") ?? ""
-val tsan = rt_file_read_text("src/compiler_cpp/sanitizers/tsan.supp") ?? ""
-expect(asan.len() > 0).to_equal(true)
-expect(lsan.len() > 0).to_equal(true)
-expect(tsan.len() > 0).to_equal(true)
-```
-
-</details>
-
-#### ubsan blacklist exists
-
-<details>
-<summary>Executable SSpec</summary>
-
-Runnable source: 2 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
-
-```simple
-val content = rt_file_read_text("src/compiler_cpp/sanitizers/ubsan_blacklist.txt") ?? ""
-expect(content.contains("ptr_hash")).to_equal(true)
-```
-
-</details>
-
-#### has mutual exclusion guard
-
-<details>
-<summary>Executable SSpec</summary>
-
-Runnable source: 3 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
-
-```simple
-val content = rt_file_read_text("src/compiler_cpp/CMakeLists.txt") ?? ""
-expect(content.contains("_SANITIZER_COUNT")).to_equal(true)
-expect(content.contains("FATAL_ERROR")).to_equal(true)
-```
-
-</details>
+Unit specification verifying the live pure-Simple LLVM-free sanitizer policy,
 
 ## At a Glance
 
@@ -315,27 +20,173 @@ expect(content.contains("FATAL_ERROR")).to_equal(true)
 | Category | Memory Safety |
 | Status | Active |
 | Source | `test/01_unit/memleak/sanitizer_config_spec.spl` |
-| Updated | 2026-06-01 |
+| Updated | 2026-12-15 |
 | Generator | `simple spipe-docgen` (Simple) |
 
-## Overview
+## Purpose and Audience
+Unit specification verifying the live pure-Simple LLVM-free sanitizer policy,
+XRay never-instrumentation prefixes, profile schema / admission rules, and
+cooperative facade parity across the four stdlib memory models.
 
-Tests covering:
-- CMakeLists.txt has all sanitizer options
-- CMakeLists.txt has mutual exclusion guard
-- CMakeLists.txt has correct sanitizer flags
-- Suppression files exist and are non-empty
-- CI workflow sanitizer support (pending)
+Scope: std.common.trace.sanitizer_tag_policy_v1, compiler.driver.driver_xray_policy, std.sanitizer
+Requirements: REQ-SAN-CONFIG
+Research: doc/01_research/local/spy_sessions_and_sanitizers_carbon.md
+Plan: doc/03_plan/release/1.0.0/spy_interpreter_completion_carbon_plan_2026-12-15.md
+Architecture: doc/04_architecture/spy_sessions_and_sanitizers_carbon.md
+Design: doc/05_design/spy_sessions_and_sanitizers_carbon_design_2026-12-11.md
+
+## Assumptions and preconditions
+Run from the repository root with `SIMPLE_LIB=src`. No C++ compiler or LLVM sanitizer runtime is required.
+## Operator workflow
+Run `bin/simple run test/01_unit/memleak/sanitizer_config_spec.spl`; every scenario must pass.
+## Evidence
+Each scenario asserts exact contents and live policy results from `sanitizer_tag_policy_v1.spl`, `driver_xray_policy.spl`, `nogc_async_mut/sanitizer/mod.spl`, and sibling facade modules.
+## Limitations
+Checks static policy sources and tag admission; dynamic engine execution is covered in `test/01_unit/lib/sanitizer/*`.
+## Verification guidance and troubleshooting
+A failure identifies which sanitizer family, never-list prefix, or facade export drifted from the LLVM-free contract.
+## Generation history
+Manual generated by spipe-docgen from this executable spec.
+
+## Scenarios
+
+#### defines closed sanitize domain and XRay never-instrumented prefixes without C++ runtime deps
+
+_Section: Primary workflow_
+
+- Verify SANITIZE_CLOSED_DOMAIN_MEMBERS_V1 covers all 5 LLVM-free families and never-list protects runtime owners
+   - Expected: SANITIZE_CLOSED_DOMAIN_MEMBERS_V1.len() equals `5`
+   - Expected: is_valid_sanitize_domain_member_v1(fam) is true
+   - Expected: is_valid_sanitize_domain_member_v1("unknown_san") is false
+   - Expected: XRAY_NEVER_MODULE_PREFIXES_V1 contains `nogc_async_mut.sanitizer.`
+   - Expected: is_never_instrumented_module_v1("nogc_async_mut.sanitizer.core_engine_v1") is true
+   - Expected: is_never_instrumented_module_v1("common.trace.observer_v1") is true
+   - Expected: is_never_instrumented_module_v1("app.demo.worker") is false
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 11 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-SAN-CONFIG
+step("Verify SANITIZE_CLOSED_DOMAIN_MEMBERS_V1 covers all 5 LLVM-free families and never-list protects runtime owners")
+expect(SANITIZE_CLOSED_DOMAIN_MEMBERS_V1.len()).to_equal(5)
+for fam in ["address", "undefined", "memory", "thread", "leak"]:
+    expect(is_valid_sanitize_domain_member_v1(fam)).to_equal(true)
+expect(is_valid_sanitize_domain_member_v1("unknown_san")).to_equal(false)
+
+expect(XRAY_NEVER_MODULE_PREFIXES_V1.contains("nogc_async_mut.sanitizer.")).to_equal(true)
+expect(is_never_instrumented_module_v1("nogc_async_mut.sanitizer.core_engine_v1")).to_equal(true)
+expect(is_never_instrumented_module_v1("common.trace.observer_v1")).to_equal(true)
+expect(is_never_instrumented_module_v1("app.demo.worker")).to_equal(false)
+```
+
+</details>
+
+#### enforces fail-closed sanitizer extension admission and @no_sanitize reason validation
+
+- Verify admit_sanitizer_ext_v1 rejects unprepared targets and validate_no_sanitize_reason_v1 requires valid non-empty reasons
+   - Expected: no_ext.is_ok() is true
+   - Expected: no_ext.unwrap() is false
+   - Expected: unprep.is_err() is true
+   - Expected: prep.is_ok() is true
+   - Expected: prep.unwrap() is true
+   - Expected: bad_ok is false
+   - Expected: good_ok is true
+   - Expected: suppr is false
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 18 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-SAN-CONFIG
+step("Verify admit_sanitizer_ext_v1 rejects unprepared targets and validate_no_sanitize_reason_v1 requires valid non-empty reasons")
+val no_ext = admit_sanitizer_ext_v1([], false)
+expect(no_ext.is_ok()).to_equal(true)
+expect(no_ext.unwrap()).to_equal(false)
+
+val unprep = admit_sanitizer_ext_v1([ASPECT_SANITIZER_PROFILE_EXT_V1], false)
+expect(unprep.is_err()).to_equal(true)
+
+val prep = admit_sanitizer_ext_v1([ASPECT_SANITIZER_PROFILE_EXT_V1], true)
+expect(prep.is_ok()).to_equal(true)
+expect(prep.unwrap()).to_equal(true)
+
+val (bad_ok, _) = validate_no_sanitize_reason_v1(["address"], "")
+expect(bad_ok).to_equal(false)
+val (good_ok, suppr) = validate_no_sanitize_reason_v1(["undefined"], "reviewed bounds proof")
+expect(good_ok).to_equal(true)
+expect(suppr).to_equal(false)
+```
+
+</details>
+
+#### keeps unified sanitizer module, driver policy, and all 4 memory-model facades consistent
+
+- Read canonical pure-Simple sanitizer config and facade files via std.io_runtime
+   - Expected: mod_src contains `san_enable_all`
+   - Expected: mod_src contains `lsan_scan_roots_v1`
+   - Expected: mod_src contains `No compiler instrumentation required`
+   - Expected: policy_src contains `xray_is_never_instrumented_module_v1`
+   - Expected: policy_src contains `xray_admit_sanitizer_ext_v1`
+   - Expected: facade contains `asan_enable`
+   - Expected: facade contains `ubsan_add_i64`
+   - Expected: facade contains `tsan_read`
+   - Expected: gc_sync_facade contains `san_enable_all`
+   - Expected: gc_sync_facade contains `lsan_scan_roots_v1`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 20 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-SAN-CONFIG
+step("Read canonical pure-Simple sanitizer config and facade files via std.io_runtime")
+val mod_src = read_file_text("src/lib/nogc_async_mut/sanitizer/mod.spl")
+expect(mod_src.contains("san_enable_all")).to_equal(true)
+expect(mod_src.contains("lsan_scan_roots_v1")).to_equal(true)
+expect(mod_src.contains("No compiler instrumentation required")).to_equal(true)
+
+val policy_src = read_file_text("src/compiler/80.driver/driver_xray_policy.spl")
+expect(policy_src.contains("xray_is_never_instrumented_module_v1")).to_equal(true)
+expect(policy_src.contains("xray_admit_sanitizer_ext_v1")).to_equal(true)
+
+for owner in ["nogc_sync_mut", "gc_async_mut"]:
+    val facade = read_file_text("src/lib/" + owner + "/sanitizer/mod.spl")
+    expect(facade.contains("asan_enable")).to_equal(true)
+    expect(facade.contains("ubsan_add_i64")).to_equal(true)
+    expect(facade.contains("tsan_read")).to_equal(true)
+
+val gc_sync_facade = read_file_text("src/lib/gc_sync_mut/sanitizer/mod.spl")
+expect(gc_sync_facade.contains("san_enable_all")).to_equal(true)
+expect(gc_sync_facade.contains("lsan_scan_roots_v1")).to_equal(true)
+```
+
+</details>
 
 ## Scenario Summary
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 17 |
-| Active scenarios | 17 |
+| Total scenarios | 3 |
+| Active scenarios | 3 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
 
 
 </details>
+
+## Provenance
+
+Source: `test/01_unit/memleak/sanitizer_config_spec.spl`; SHA-256: `605596aa4fab6c7cfee573320180fad7f7abca58de5c77747a0f2535b1729fc1`.

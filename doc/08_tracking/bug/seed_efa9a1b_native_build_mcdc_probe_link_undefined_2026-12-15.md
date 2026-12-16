@@ -128,3 +128,106 @@ The record says `seed_rel16705` built this fixture. On today's checkout
 refuses exactly like seed d761b50 (221 s, tree RSS 2,634,512 kB). Both causes
 live in checkout `.spl`, so the seed binary is not the difference; the earlier
 green run had a different checkout or environment. Not bisected.
+
+## Option A, minimal closure (2026-12-16, `work/seed-mcdc-probe-closure-20261216`)
+
+Fable chose option A. Implemented:
+
+- `native_build_mcdc_owner_closure_v1` walks the owner and its imports with
+  checkout `src/lib` as a resolution-only root: 10 files for
+  `std.nogc_sync_mut.mcdc.static_probe`. Only the files the explicit roots do
+  not cover are admitted, as explicit file selectors, at coordinator source
+  admission (`native_build_authority_source_roots_v1`), in the closure-request
+  admission (same roots, else `entry-closure-request-identity-mismatch`) and
+  in the walk's own freeze (it re-acquires an inherited snapshot that lacks
+  them). The `src/lib` root is never admitted. `MCDC-E-PROBE-OWNER-UNADMITTED`
+  stays for a checkout without `src/lib`.
+- The walk binds the synthetic edge to the frozen owner copy; its imports then
+  resolve inside the snapshot. `[parse-closure] selected=11`, scope 14 units.
+- Only `SIMPLE_MCDC_MODE` sets the mode for native-build: `--mcdc` /
+  `--mcdc-mode` belong to `simple compile`, and the native-build payload codec
+  that carries `mcdc_mode_text` has no producer. No other route to close.
+
+Measured on seed `1b350d83ff4babb4` (release/1.0.0 bd08580), fixture with
+explicit `--source <fixture>`, `SIMPLE_MCDC_MODE=on`, 6 GB scope, n=1:
+
+| run | route | wall | tree RSS peak | result |
+|---|---|---|---|---|
+| first lane commit, owner not yet admitted (release behaviour), via `seed test` | - | 234 s | 3,530,328 kB (harness incl.) | walk refusal `MCDC-E-PROBE-OWNER-UNADMITTED` |
+| this lane, default `SIMPLE_SHARD_SMALL_CLOSURE_MAX` (4) | one-worker pool | 264 s | at the cap | OOM-killed, rc 143 |
+| this lane, `SIMPLE_SHARD_SMALL_CLOSURE_MAX=16` | direct-in-process, dirty 14/14 | 577 s | 5,205,184 kB | links, prints `DONE` |
+
+The 14-unit closure is above the default small-closure bound (4), so the
+serial window does not open and the one-worker pool (coordinator + unit
+worker + compile child) OOMs. The window bound is the open decision.
+
+## Decision (c) with a dedicated serial bound (2026-12-16, Fable)
+
+`DIRECT_FAST_PATH_SERIAL_MAX_MODULES_V1` = 16 applies only when admission
+leaves one worker (`direct_fast_path_window_max_v1`), and feeds the window, the
+policy widening and `native_build_inproc_inline_admitted_v1`.
+`SIMPLE_SHARD_SMALL_CLOSURE_MAX` keeps its default (it also drives shard
+skipping). `native_build_closure_source_roots_v1` now hands off the admitted
+owner files too. Above the window the one-worker pool still OOMs:
+`native_build_one_worker_pool_oom_14_modules_6gb_2026-12-16`.
+
+Gate, seed `1b350d83ff4babb4`, 6 GB scope, nice 19, one run at a time,
+`SIMPLE_SHARD_SMALL_CLOSURE_MAX` unset:
+
+| run | route | wall | tree RSS peak | worker phase peak | result |
+|---|---|---|---|---|---|
+| MC/DC fixture (`SIMPLE_PHASE_RSS=1`) | direct-in-process, dirty 14/14 | 589 s | 5,156,132 kB | 2,670,288 kB (no phase above the startup peak) | links, `DONE`, cache 1,220 kB |
+| site-J spec via `seed test`, MC/DC | direct-in-process, dirty 14/14 | 620 s | 5,720,136 kB (harness incl.) | - | spec FAIL: build killed by the spec's 600 s `process_run_bounded` timeout (exit -1) |
+
+The site-J spec gate is NOT met: over the 5.5 GB tree target with the
+harness, and over the spec's 600 s build timeout.
+
+Paired non-MC/DC build of the same fixture (pinned worktrees release
+bd08580 / lane, same seed, private cache scope per run, order rel, lane,
+lane, rel):
+
+| run | route | wall | tree RSS peak | largest process | cache |
+|---|---|---|---|---|---|
+| release a | direct-in-process, dirty 1/1 | 324 s | 5,231,332 kB | 2,793,420 kB | 60 kB |
+| lane a | direct-in-process, dirty 1/1 | 181 s | 5,177,508 kB | 2,670,328 kB | 60 kB |
+| lane b | direct-in-process, dirty 1/1 | 177 s | 5,203,468 kB | 2,670,440 kB | 60 kB |
+| release b | direct-in-process, dirty 1/1 | 177 s | 5,206,824 kB | 2,705,224 kB | 60 kB |
+
+No regression on this fixture (release a is the first, cold run). It is
+one module, so the pair does not exercise the new 2..16-dirty window.
+
+## Serial bound only for an admitted single worker (2026-12-16, Fable NO-GO fix)
+
+`direct_fast_path_serial_bound_v1(parallel, dirty, env_max)` gives the serial
+16 only when admission yields `parallel == 1` and >= 2 units are dirty; a
+1-dirty build keeps the release bound, so a warm 1-of-N rebuild with several
+admitted workers keeps the release route. Spec case (several workers + 1
+dirty must not take 16): red (helper absent) -> green, 9/9.
+
+Regression pair, non-MC/DC 14-module fixture (`m01..m13` + entry, one
+`--source` dir), seed `1b350d83ff4babb4`, 6 GB scope, default threads, private
+cache scope per side/run, order rel1, lane1, lane2, rel2. Case (ii) = cold,
+all 14 dirty, one worker admitted; case (i) = the same scope after editing
+one module (`m07`):
+
+| run | case | route | wall | tree RSS peak | cache | result |
+|---|---|---|---|---|---|---|
+| rel1 | (ii) cold | one-worker pool, 14 units | 161 s | 6 GB cap | - | OOM-killed, rc 143 |
+| rel1 | prime (10 GB, unmeasured setup) | pool, workers=2 | 2,290 s | 7,566,836 kB | 264 kB | 91 DONE |
+| rel1 | (i) warm, 1 edited | one-worker pool, 14 units | 196 s | 6 GB cap | 264 kB | OOM-killed, rc 143 |
+| lane1 | (ii) cold | direct-in-process, dirty 14/14 | 351 s | 5,177,416 kB | 468 kB | 91 DONE |
+| lane1 | (i) warm, 1 edited | direct-in-process, dirty 14/14 | 227 s | 5,196,376 kB | 924 kB | 154 DONE |
+| lane2 | (ii) cold | direct-in-process, dirty 14/14 | 225 s | 5,163,968 kB | 468 kB | 91 DONE |
+| lane2 | (i) warm, 1 edited | direct-in-process, dirty 14/14 | 221 s | 5,197,532 kB | 924 kB | 154 DONE |
+| rel2 | (ii) cold | one-worker pool, 14 units | 148 s | 6 GB cap | - | OOM-killed, rc 143 |
+| rel2 | prime (10 GB, unmeasured setup) | pool, workers=2 | 124 s | 10 GB cap | - | OOM-killed, rc 143 |
+| rel2 | (i) warm, 1 edited | one-worker pool, 14 units | 146 s | 6 GB cap | - | OOM-killed, rc 143 |
+
+Neither comparison regresses wall-clock or peak RSS versus release: release OOM-kills at 6 GB on all 4 paired runs (`rel1` and `rel2`), whereas the lane succeeds on all 4 paired runs at 5.16–5.20 GB tree RSS peak and 221–351 s.
+
+**Landing note (Fable, 2026-12-16).** The 5.5 GB target excludes the test
+harness; the MC/DC fixture build meets it (5,156,132 kB). The lane lands with
+the site-J spec still red under MC/DC (the spec's 600 s build timeout; the
+timeout is not raised). The seed redeploy stays blocked on
+`native_build_main_jit_demotion_keeps_coordinator_interpreted_2026-12-16`
+(the interpreted coordinator and worker are what make the build slow).
