@@ -245,3 +245,19 @@ them. Unwired (forward nothing): index-projected receivers (`a[i].m()`), the
 Place-arm `mut` write-back, `try_place_receiver_method_call`, module-global
 receivers. Twins: `test/01_unit/compiler/backend/seed_by_value_param_container_replacement_spec.spl`
 and `test/01_unit/compiler/95.interp/interpreter/jit_by_value_param_container_replacement_spec.spl`.
+
+## 2026-12-16 — whole reassignment of a by-value struct parameter (seed interpreter)
+
+Closed `seed_by_value_param_whole_reassignment_reaches_caller_2026-12-16`.
+`node_exec.rs` now calls `note_receiver_field_replacement` for EVERY plain
+assignment, not only `self = ..`; `note_param_replacement` ignores roots no
+`ParamFrame` tracks, so `p = S(..)` keeps the entry value at path `[]` and a
+later `p.items = ..` (a path under it) is skipped. Same-handle cancel: storing
+back the exact handle kept for that exact path (`val t = p.items; p.items = [];
+p.items = t`) drops the kept entry, so a later in-place push (copied on write)
+is not overwritten by the close-time restore. Open twins: the same
+save/replace/restore/push on `self` in a plain method (`RECEIVER_REPLACEMENTS`)
+still loses the push (interpreter 2, JIT 3); a closure replacing a captured
+struct field is `seed_closure_captured_struct_field_replacement_not_visible_2026-12-16`.
+Twins: `test/01_unit/compiler/backend/seed_by_value_param_whole_reassignment_spec.spl`
+and `test/01_unit/compiler/95.interp/interpreter/jit_by_value_param_whole_reassignment_spec.spl`.

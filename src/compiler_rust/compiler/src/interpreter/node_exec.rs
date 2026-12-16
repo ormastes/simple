@@ -2102,11 +2102,12 @@ pub(crate) fn exec_assignment(
             handle_method_call_with_self_update(&assign.value, env, functions, classes, enums, impl_methods)?
         };
         let value = coerce_to_declared_float(value, declared_f32_ty.as_ref());
-        // `self = ..` in a plain method: keep the receiver it replaces
-        // (doc/08_tracking/bug/seed_plain_fn_receiver_container_replacement_reaches_caller_2026-12-15.md).
-        if name == "self" {
-            crate::interpreter::interpreter_call::note_receiver_field_replacement(&assign.target, env, Some(&value));
-        }
+        // `self = ..` in a plain method, or `p = ..` of a by-value struct
+        // parameter: keep the value it replaces, so the caller's write-back
+        // never sees the new one (no-op for any other binding).
+        // doc/08_tracking/bug/seed_plain_fn_receiver_container_replacement_reaches_caller_2026-12-15.md,
+        // doc/08_tracking/bug/db/seed_by_value_param_whole_reassignment_reaches_caller_2026-12-16.sdn
+        crate::interpreter::interpreter_call::note_receiver_field_replacement(&assign.target, env, Some(&value));
         // Apply side effects from 'me' methods to the receiver object
         // But always do the explicit assignment - the user's assignment takes precedence
         if let Some((ref obj_name, ref new_self)) = update {
