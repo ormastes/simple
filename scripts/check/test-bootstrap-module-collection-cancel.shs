@@ -1,13 +1,18 @@
 #!/bin/sh
 # Fake callbacks verify owner cancellation without launching a compiler.
 set -eu
-[ "$#" -eq 1 ] || exit 64
+repo_root=${ROOT_DIR:-$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)}
+lib="$repo_root/scripts/bootstrap/bootstrap-module-collection.shs"
+[ "$#" -eq 1 ] || { echo "ERROR — nothing was checked (expected 1 destination path argument)"; exit 2; }
 root=$1
-case "$root" in /*) ;; *) exit 64;; esac
-mkdir "$root" || exit 73
-. "$(dirname "$0")/../bootstrap/bootstrap-module-collection.shs"
+case "$root" in /*) ;; *) echo "ERROR — nothing was checked (destination must be an absolute path: $root)"; exit 2;; esac
+[ -r "$lib" ] || { echo "ERROR — nothing was checked (missing $lib)"; exit 2; }
+mkdir "$root" 2>/dev/null || { echo "ERROR — nothing was checked (cannot create fresh root $root)"; exit 2; }
+. "$lib"
 hash_stream() { sha256sum | cut -d ' ' -f 1; }
 fake_validate() { :; }
+fail_case() { echo "FAIL — $*"; exit 1; }
+cases=0
 fake_object() {
   # Minimal COFF AMD64 relocatable header accepted by the object-kind check.
   printf '\144\206\001\000' >"$1"
@@ -40,19 +45,22 @@ run_case() {
     fake_run fake_validate "$dir/summary"
   rc=$?
   set -e
-  [ "$rc" -eq "$expected_rc" ] || { echo "$mode rc=$rc expected=$expected_rc" >&2; exit 1; }
-  [ "$(wc -l <"$TEST_RUNS")" -eq "$expected_calls" ] || exit 1
-  [ "$(wc -l <"$dir/summary")" -eq "$expected_rows" ] || exit 1
+  [ "$rc" -eq "$expected_rc" ] || fail_case "$mode rc=$rc expected=$expected_rc"
+  [ "$(wc -l <"$TEST_RUNS")" -eq "$expected_calls" ] || fail_case "$mode calls != $expected_calls"
+  [ "$(wc -l <"$dir/summary")" -eq "$expected_rows" ] || fail_case "$mode summary rows != $expected_rows"
   if [ "$mode" != ordinary ]; then
-    [ ! -d "$dir/work/attempt."*/2 ] || { echo "$mode scheduled next entry" >&2; exit 1; }
-    grep -q 'task=module_compile_1|entry=first|result=PASS|status=0' "$dir/summary" || exit 1
+    [ ! -d "$dir/work/attempt."*/2 ] || fail_case "$mode scheduled next entry"
+    grep -q 'task=module_compile_1|entry=first|result=PASS|status=0' "$dir/summary" || fail_case "$mode missing pass row"
   else
-    grep -q 'entry=bad1|result=FAIL|status=1' "$dir/summary" || exit 1
-    grep -q 'entry=bad139|result=FAIL|status=139' "$dir/summary" || exit 1
-    grep -q 'entry=good|result=PASS|status=0' "$dir/summary" || exit 1
+    grep -q 'entry=bad1|result=FAIL|status=1' "$dir/summary" || fail_case "$mode missing bad1 row"
+    grep -q 'entry=bad139|result=FAIL|status=139' "$dir/summary" || fail_case "$mode missing bad139 row"
+    grep -q 'entry=good|result=PASS|status=0' "$dir/summary" || fail_case "$mode missing good row"
   fi
+  cases=$((cases + 1))
 }
 run_case cancel 143 1 1
 run_case systemic 74 1 1
 run_case ordinary 1 3 3
+[ "$cases" -gt 0 ] || { echo "ERROR — nothing was checked (0 cases executed)"; exit 2; }
 printf 'format=SIMPLE-MODULE-COLLECTION-CANCEL-TEST-1\nstatus=pass\ncancel_rows=1\nsystemic_rows=1\nordinary_rows=3\n' >"$root/result.env"
+echo "PASS — $cases module-collection cancel case(s) checked, 0 failures"
