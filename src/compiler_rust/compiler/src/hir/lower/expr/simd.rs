@@ -372,6 +372,20 @@ impl Lowerer {
             args_hir = self.bind_named_method_args(Some(&owner), method, args, args_hir, ctx)?.0;
         }
 
+        if (!ctx.presence_guarded.is_empty() || !ctx.narrowed_view_payloads.is_empty())
+            && !args.iter().any(|a| matches!(a.value, ast::Expr::Spread(_)))
+            && args_hir.iter().any(|a| self.arg_needs_presence_narrowing(a, ctx))
+        {
+            let owner = class_name.rsplit('.').next().unwrap_or(class_name);
+            let key = format!("{owner}.{method}");
+            if self.static_method_names.contains(&key)
+                && (args.iter().all(|a| a.name.is_none())
+                    || self.method_param_names.get(&key).is_some_and(|row| !row.is_empty()))
+            {
+                self.narrow_method_args_for_key(&key, &mut args_hir, ctx);
+            }
+        }
+
         // Named calls have just been rebound to declared slots when the
         // owner has a name row. Avoid interpreting source order as slot order.
         if !args.iter().any(|a| matches!(a.value, ast::Expr::Spread(_)))
