@@ -227,7 +227,8 @@ carries `unsupported_reason` "remote off", so it cannot be selected until
 remote placement is wired.
 `[+ Add SSH host]` does nothing yet (P1c, `host_setup.spl`). No layout emits
 an `OpenNewSession` / `OpenHostPicker` control, so the matching mouse arms in
-`cs_run_live` are unreachable (TODO there: bind or delete).
+`cs_run_live` are unreachable (TODO there: bind or delete; re-checked 2026-12-16 at
+`src/app/llm_caret/cs_main.spl:1735`).
 
 Trap: `launcher_overlay_rows_v1` counts every non-control code point as a
 cell, so the rest of an ANSI SGR sequence would shift the row. While a modal
@@ -251,7 +252,10 @@ podman's `arm64`). No mount field is needed for a stub: `cs_container_argv`
 bind-mounts the provider binary resolved on PATH read-only at its host path,
 so a stub `claude` runs inside stock alpine. Pinned by the second case of
 `test/03_system/app/llm_caret/cs_orchestrator_live_spec.spl`
-(SIMPLE_PODMAN_SMOKE=1).
+(SIMPLE_PODMAN_SMOKE=1). Landed #17816; pass result is as recorded by that lane, not re-run
+in the 2026-12-16 doc lane. Live probe: `_orch_caret_live_probe_worker_v1`
+(`caret_session_service_v1.spl:294`), worker-plan executor `:310`. Kimi trust and
+the clean 3-CLI run: #17781, #17818; PTY driver for specs: `src/lib/nogc_sync_mut/ui_test/tui_pty_driver.spl` (#17773).
 
 ## Second worker process, loopback only, live (2026-12-16) — NOT remote-host evidence
 
@@ -284,7 +288,7 @@ pty and block it. Open gaps (not designed here): no controller identity check
 on the worker (any caller presenting the worker's own id + token is accepted),
 token in plaintext on the wire, no enrollment (todo 457). `register-worker`
 refuses any address but `127.0.0.1:<port>` (`worker-addr-not-loopback`,
-`caret_worker_listen_addr_check_v1`): the controller would otherwise send the
+`caret_worker_listen_addr_check_v1`, `src/app/orchestrator/caret_worker_dispatch_v1.spl:450-455`): the controller would otherwise send the
 worker token in plaintext off-host. The picker keeps `remote off`.
 Filed 2026-12-16: `caret_worker_no_controller_identity_plaintext_token_2026-12-16`
 (P2), `caret_launch_plan_live_probe_no_deadline_2026-12-16` (P3: the synchronous
