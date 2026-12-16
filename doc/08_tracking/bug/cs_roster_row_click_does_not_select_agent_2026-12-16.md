@@ -8,5 +8,4 @@ wheel scroll for the roster rect; Press/Release have no roster branch.
 
 Expected: clicking a roster row selects that agent (like Ctrl+G n/p).
 Reproduce: launch three stub agents in `cs`, click a non-selected roster row (a1 is screen row 3, a2 row 4).
-Status: open, feature gap in frozen llm_caret; needs a spec plus the
-`Allow-Frozen-Legacy-Update: simple-caret-llm-caret` trailer when fixed.
+Status: SUPERSEDED (migrated to https://github.com/ormastes/simple-caret-suite/blob/bd32f039717964d23797ce918820b839009c6973/doc/08_tracking/bug/db/cs_roster_row_click_does_not_select_agent_2026-12-16.sdn)
