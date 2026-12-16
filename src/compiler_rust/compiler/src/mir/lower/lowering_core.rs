@@ -2687,13 +2687,13 @@ impl<'a> MirLowerer<'a> {
             }
             HirExprKind::Block(stmts) => stmts.iter().all(|s| self.leaf_stmt_ok(s, param, call_tree)),
             // Pure runtime reads of an enum box (no user code, no store).
-            // The payload readers (`rt_enum_payload`, `rt_unwrap_or_self`)
-            // admit `match p.kind: case V(x): ..` payload bindings (todo
-            // 1468). They are exact without the copy because `AggregateCopy`
-            // deep-copies only declared value-struct fields
-            // (`struct_deep_fields`): an enum or `T?` word is the SAME shared
-            // pointer in the caller's block and in the copy, so every payload
-            // read through it is identical either way. The argument itself
+            // `rt_enum_payload` admits `match p.kind: case V(x): ..` payload
+            // bindings (todo 1468). It is exact without the copy because
+            // `AggregateCopy` deep-copies only declared value-struct fields
+            // (`struct_deep_fields`): an enum word is the SAME shared pointer
+            // in the caller's block and in the copy, so every payload read
+            // through it is identical either way. (`rt_unwrap_or_self` is NOT
+            // admitted: it returns a non-enum argument unchanged.) The argument itself
             // must still pass this gate, so a param-rooted chain ending in a
             // deep-copied value struct is still rejected.
             HirExprKind::BuiltinCall { name, args } => {
@@ -2703,7 +2703,6 @@ impl<'a> MirLowerer<'a> {
                         | "rt_enum_discriminant"
                         | "rt_enum_id"
                         | "rt_enum_payload"
-                        | "rt_unwrap_or_self"
                         | "rt_is_some"
                         | "rt_is_none"
                         | "rt_is_none_variant"

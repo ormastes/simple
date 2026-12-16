@@ -102,6 +102,15 @@ fn addret_s(mut a: Node, b: Node) -> i64:
 fn in_closure(e: Node) -> i64:
     val f = \: wrap_value(e)
     f()
+
+var STASH: [Node] = []
+
+fn stash_after_bind(e: Node) -> i64:
+    match e.kind:
+        case EKind.Lit(k):
+            STASH.push(e)
+            k
+        case _: 0
 "#;
 
 const MAIN: &str = r#"
@@ -200,11 +209,34 @@ fn payload_binding_leaves_elide_entry_copy() {
     // `d` is returned bare, so it keeps its copy (one `Inner` copy at
     // least; the `case Wrap(x): x` binding may add its own site-G copy).
     assert!(count_in("wrapped_or", &copy_of("Inner")) >= 1, "wrapped_or must still copy `d`");
+    // What `wrap_value` still copies is only the `case Wrap(x):` binding of
+    // the `Inner` payload (site G), never the `Node` parameter.
+    assert_eq!(
+        count_in("wrap_value", &is_any_copy),
+        count_in("wrap_value", &copy_of("Inner")),
+        "wrap_value may copy only `Inner` payload bindings"
+    );
+}
+
+fn is_any_copy(i: &MirInst) -> bool {
+    matches!(i, MirInst::AggregateCopy { .. })
+}
+
+fn is_free(i: &MirInst) -> bool {
+    matches!(i, MirInst::Call { target, .. } if target.name() == "rt_free")
+}
+
+#[test]
+fn literal_lent_to_elided_leaf_is_still_released() {
+    // `l` is lent to `wrapped_or`, whose `e` is now a leaf borrow; the
+    // caller still frees the literal, and `r` (the shared `Inner` payload,
+    // never in `literal_inner_fields`) stays readable: row 17 of `main`.
+    assert!(count_in("lend_case", &is_free) >= 1, "lend_case must still release its literal");
 }
 
 #[test]
 fn escaping_aliased_or_calling_bodies_keep_entry_copy() {
-    for f in ["returns_node", "payload_then_call", "addret_s", "in_closure"] {
+    for f in ["returns_node", "payload_then_call", "addret_s", "in_closure", "stash_after_bind"] {
         assert!(
             count_in(f, &copy_of("Node")) >= 1,
             "{f} must keep its entry copy: the param escapes, user code runs mid-body, or a `mut` sibling aliases it"
