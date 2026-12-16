@@ -1,0 +1,106 @@
+# Native Stage-2 probe for compiler.driver.driver_mem_snapshot + rt_mem_trace_append_array.
+# Compiles and runs natively with `--backend cranelift --runtime-bundle core-c-bootstrap`
+# to verify O_EXCL snapshot + binary 96-byte TraceEventV1 Spy marker append end-to-end.
+# Supports `--deliberate-red` exiting with status 1 to prove non-vacuous checks.
+
+#![allow(primitive_api)]
+# reason: Standalone native qualification probe returning POSIX exit code 0 or 1.
+
+use std.nogc_sync_mut.sffi.cli_args.{cli_get_args}
+use std.io_runtime.{env_get_opt, file_read_bytes}
+use compiler.driver.driver_mem_snapshot.{
+    mem_snapshot_begin,
+    mem_snapshot_record,
+    mem_snapshot_finish
+}
+use std.common.trace.observer_contract_v1.{
+    TraceEventKindV1,
+    TRACE_OBSERVER_EVENT_BYTES_V1
+}
+use std.common.trace.observer_event_codec_v1.{trace_event_decode_v1}
+
+fn check(cond: bool, msg: text, failures: [text]) -> [text]:
+    if not cond:
+        var out = failures
+        out.push(msg)
+        return out
+    failures
+
+fn _slice_bytes(src: [u8], start: i64, end: i64) -> [u8]:
+    var out: [u8] = []
+    var i = start
+    while i < end:
+        out.push(src[i])
+        i = i + 1
+    out
+
+fn _kind_is_entry(kind: TraceEventKindV1) -> bool:
+    match kind:
+        case TraceEventKindV1.Entry: true
+        case _: false
+
+fn _kind_is_exit(kind: TraceEventKindV1) -> bool:
+    match kind:
+        case TraceEventKindV1.Exit: true
+        case _: false
+
+fn main() -> i64:
+    val args = cli_get_args()
+    var deliberate_red = false
+    for a in args:
+        if a == "--deliberate-red":
+            deliberate_red = true
+
+    var failures: [text] = []
+
+    val snap_path = env_get_opt("SIMPLE_MEM_SNAPSHOT_FILE") ?? ""
+    val spy_path = env_get_opt("SIMPLE_SPY_TRACE_FILE") ?? ""
+    failures = check(snap_path != "", "SIMPLE_MEM_SNAPSHOT_FILE missing", failures)
+    failures = check(spy_path != "", "SIMPLE_SPY_TRACE_FILE missing", failures)
+
+    if failures.len() == 0:
+        val begin_rc = mem_snapshot_begin()
+        failures = check(begin_rc == 1, "mem_snapshot_begin returned {begin_rc} instead of 1", failures)
+
+        val rec_ok = mem_snapshot_record("hir-phase", 0, "probe.spl", 3, 4, 5, 1, 10, 11, 12, 2, 1, 2, 1)
+        failures = check(rec_ok, "mem_snapshot_record returned false", failures)
+
+        val fin_ok = mem_snapshot_finish()
+        failures = check(fin_ok, "mem_snapshot_finish returned false", failures)
+
+        val raw_bytes = file_read_bytes(spy_path)
+        val expected_len = 4 * TRACE_OBSERVER_EVENT_BYTES_V1
+        failures = check(raw_bytes.len() == expected_len, "spy trace len={raw_bytes.len()} expected={expected_len}", failures)
+
+        if raw_bytes.len() == expected_len:
+            var expected_entry = [true, false, true, false]
+            var expected_fn_id: [u32] = [0u32, 0u32, 1u32, 1u32]
+            var expected_payload0: [u64] = [1u64, 2u64, 2u64, 3u64]
+            var idx = 0
+            while idx < 4:
+                val rec_bytes = _slice_bytes(raw_bytes, idx * TRACE_OBSERVER_EVENT_BYTES_V1, (idx + 1) * TRACE_OBSERVER_EVENT_BYTES_V1)
+                match trace_event_decode_v1(rec_bytes):
+                    case Ok(ev):
+                        val want_entry = expected_entry[idx]
+                        val kind_ok = if want_entry: _kind_is_entry(ev.kind) else: _kind_is_exit(ev.kind)
+                        failures = check(kind_ok, "record {idx} unexpected kind", failures)
+                        failures = check(ev.function_id == expected_fn_id[idx], "record {idx} fn_id={ev.function_id}", failures)
+                        failures = check(ev.payload0 == expected_payload0[idx], "record {idx} payload0={ev.payload0}", failures)
+                    case Err(err):
+                        failures = check(false, "record {idx} decode failed: {err}", failures)
+                idx = idx + 1
+
+        val excl_rc = mem_snapshot_begin()
+        failures = check(excl_rc == -2 or excl_rc == -1, "re-open on existing leaf returned {excl_rc}", failures)
+
+    if deliberate_red:
+        failures = check(false, "deliberate-red assertion tripped", failures)
+
+    if failures.len() > 0:
+        for f in failures:
+            print "FAIL: {f}"
+        print "SPY_MEM_SNAPSHOT_NATIVE_PROBE: FAIL ({failures.len()} failures)"
+        return 1
+
+    print "SPY_MEM_SNAPSHOT_NATIVE_PROBE: PASS (4 binary TraceEventV1 markers = 384 bytes decoded + O_EXCL verified)"
+    0
