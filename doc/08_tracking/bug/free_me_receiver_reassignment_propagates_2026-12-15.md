@@ -3,7 +3,7 @@
 - **Severity:** P3
 - **Found:** 2026-12-15, review of `work/seed-toplevel-me-20261215`
 - **Component:** Rust seed JIT (HIR/MIR lowering of `me` receivers and `mut` parameters)
-- **Status:** verification_pending: fixed in source on `work/seed-me-followups-20261215`; inert until the seed is redeployed
+- **Status:** CLOSED (fixed; verified on deployed canonical seed `380c1296513` — `jit_me_writeback_followups_spec` 39/39, `seed_me_writeback_followups_spec` 39/39)
 
 ## Ruling (2026-12-15)
 
