@@ -450,8 +450,14 @@ harvest_mcp_servers() {
     [ "$_hms_st" = "absent" ] || continue
     _hms_bin=$(find_extracted_binary "$_hms_ex" "${_hms_name}${_hms_suf}" || true)
     [ -n "$_hms_bin" ] && [ -s "$_hms_bin" ] || continue
-    atomic_install_file "$_hms_bin" "$_hms_dest/${_hms_name}${_hms_suf}"
-    chmod +x "$_hms_dest/${_hms_name}${_hms_suf}" 2>/dev/null || true
+    _hms_out="$_hms_dest/${_hms_name}${_hms_suf}"
+    atomic_install_file "$_hms_bin" "$_hms_out" || continue
+    chmod +x "$_hms_out" 2>/dev/null || true
+    # Launchers (bin/simple_mcp_server[.cmd]) refuse a native server without
+    # a matching .sha256 sidecar; write it from the installed bytes.
+    _hms_sum=$(sha256_of_file "$_hms_out" || true)
+    [ -n "$_hms_sum" ] || { rm -f "$_hms_out"; continue; }
+    printf '%s  %s\n' "$_hms_sum" "${_hms_name}${_hms_suf}" > "$_hms_out.sha256" || { rm -f "$_hms_out"; continue; }
     case "$_hms_name" in
       simple_mcp_server) MCP_SERVER_STATUS="deployed:$_hms_tag" ;;
       *) LSP_MCP_SERVER_STATUS="deployed:$_hms_tag" ;;
@@ -695,7 +701,7 @@ deploy_live() {
   echo "  simple_test_runner: $TEST_RUNNER_STATUS (${TEST_RUNNER_TAG:-none} ${TEST_RUNNER_ASSET:-none})"
   for _dl_m in simple_mcp_server:$MCP_SERVER_STATUS simple_lsp_mcp_server:$LSP_MCP_SERVER_STATUS; do
     case "${_dl_m#*:}" in
-      absent) echo "  ${_dl_m%%:*}: absent (NOTE: optional; not bundled in this RC, MCP launcher falls back to source)" ;;
+      absent) echo "  ${_dl_m%%:*}: absent (NOTE: optional; not bundled in this RC; any previously deployed copy is left as-is, else the launcher falls back to source)" ;;
       *) echo "  ${_dl_m%%:*}: ${_dl_m#*:}" ;;
     esac
   done
@@ -828,7 +834,7 @@ run_selftest() {
   }
 
   # Optional MCP server: present in tools1 -> deployed; LSP-MCP absent -> not fatal
-  [ -x "$_st_dest/simple_mcp_server" ] && [ ! -e "$_st_dest/simple_lsp_mcp_server" ] || {
+  [ -x "$_st_dest/simple_mcp_server" ] && verify_sha256_pair "$_st_dest/simple_mcp_server" "$_st_dest/simple_mcp_server.sha256" && [ ! -e "$_st_dest/simple_lsp_mcp_server" ] || {
     echo "SELFTEST FAIL: expected optional simple_mcp_server deployed and simple_lsp_mcp_server skipped" >&2
     exit 1
   }
