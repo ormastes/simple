@@ -2117,6 +2117,12 @@ pub(crate) fn synthesize_script_main(items: &mut Vec<simple_parser::ast::Node>) 
     }
     let mut seen_statement = false;
     for item in items.iter() {
+        // Statement-owner markers are lowering metadata attached directly before
+        // an imported top-level statement; they are not runtime global bindings
+        // and move into `main` alongside their statement in `wrap_module_statements_into_main`.
+        if simple_compiler::interpreter::flatten_statement_owner_marker(item).is_some() {
+            continue;
+        }
         if matches!(item, N::Let(_) | N::Const(_) | N::Static(_)) {
             if seen_statement {
                 return false;
@@ -3315,6 +3321,114 @@ mod execution_mode_validation_tests {
                 "@/m/b.spl", "return", "stmt",
             ]
         );
+    }
+
+    /// jit_script_entry_refused_by_statement_owner_marker_2026-12-16:
+    /// a statement-owner marker (`__simple_flatten_statement_owner__=<owner>`)
+    /// is lowering metadata for the statement that follows, not a global
+    /// binding. Counting it in `synthesize_script_main`'s `seen_statement`
+    /// loop refused every main-less script whose closure held two or more
+    /// imported top-level statements. Real global bindings after a statement
+    /// still refuse.
+    #[test]
+    fn script_main_admits_multiple_imported_statements_with_owner_markers() {
+        use simple_parser::ast::{ConstStmt, Expr, Node as N, Visibility};
+        let marker = |owner: &str| {
+            N::Const(ConstStmt {
+                span: simple_parser::token::Span::new(0, 0, 0, 0),
+                name: format!("__simple_flatten_statement_owner__={owner}"),
+                ty: None,
+                value: Expr::Nil,
+                visibility: Visibility::Private,
+                attributes: vec![],
+            })
+        };
+        let parsed = simple_parser::Parser::new("val g = 1\nprint 1\nprint 2\nprint 3\nprint 4\n")
+            .parse()
+            .expect("parse");
+        let mut source = parsed.items.into_iter();
+        let mut items = Vec::new();
+        // Global first, then three imported statements from two owners, then an entry statement.
+        items.push(source.next().expect("global"));
+        for owner in [Some("/m/b.spl"), Some("/m/b.spl"), Some("/m/c.spl"), None] {
+            if let Some(owner) = owner {
+                items.push(marker(owner));
+            }
+            items.push(source.next().expect("statement"));
+        }
+        assert!(
+            super::synthesize_script_main(&mut items),
+            "statement-owner markers must not trip seen_statement global-binding refusal"
+        );
+        let main = items
+            .iter()
+            .find_map(|item| match item {
+                N::Function(f) if f.name == "main" => Some(f),
+                _ => None,
+            })
+            .expect("main synthesized");
+        let markers_in_main: Vec<_> = main
+            .body
+            .statements
+            .iter()
+            .filter_map(simple_compiler::interpreter::flatten_statement_owner_marker)
+            .collect();
+        assert_eq!(markers_in_main, ["/m/b.spl", "/m/b.spl", "/m/c.spl"]);
+        assert_eq!(main.body.statements.len(), 8); // 3 markers + 4 statements + `0` tail
+
+        // A real global binding after an imported statement must still refuse.
+        let parsed_bad = simple_parser::Parser::new("print 1\nval late = 2\nprint 2\n")
+            .parse()
+            .expect("parse");
+        let mut bad_source = parsed_bad.items.into_iter();
+        let mut bad_items = vec![
+            marker("/m/b.spl"),
+            bad_source.next().expect("stmt1"),
+            bad_source.next().expect("late global"),
+            bad_source.next().expect("stmt2"),
+        ];
+        assert!(
+            !super::synthesize_script_main(&mut bad_items),
+            "a real binding after a statement must still refuse script main synthesis"
+        );
+    }
+
+    #[test]
+    fn script_main_runs_multi_statement_imported_module_on_strict_jit_lane() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let side = dir.path().join("side.txt").display().to_string().replace('\\', "/");
+        let ext = "extern fn rt_file_append_text(path: text, content: text) -> bool\n";
+        std::fs::write(dir.path().join("a.spl"), "val X: i64 = 1000\n").unwrap();
+        std::fs::write(
+            dir.path().join("b.spl"),
+            format!(
+                "{ext}val X: i64 = 2000\nvar seen: i64 = 0\n\
+                 rt_file_append_text(\"{side}\", \"B1 {{X}}\\n\")\n\
+                 seen = seen + X\n\
+                 if seen == X:\n    rt_file_append_text(\"{side}\", \"B2 {{X}} {{seen}}\\n\")\n\
+                 fn b_value() -> i64:\n    X\n"
+            ),
+        )
+        .unwrap();
+        let entry = dir.path().join("main.spl");
+        std::fs::write(
+            &entry,
+            format!(
+                "use a.{{X}}\nuse b.{{b_value}}\n{ext}\
+                 rt_file_append_text(\"{side}\", \"E {{X}} {{b_value()}}\\n\")\n"
+            ),
+        )
+        .unwrap();
+        let core = super::ExecCore::new();
+        if !core.execution_mode.is_jit() {
+            return; // SIMPLE_EXECUTION_MODE overrides the lane under test
+        }
+        let _env = jit_env_lock();
+        let _strict = ScopedEnvVar::set("SIMPLE_JIT_STRICT", "1");
+        let result = core.run_file_with_args(&entry, vec![]);
+        assert_eq!(result, Ok(0), "strict JIT run must admit multi-statement imported module");
+        let written = std::fs::read_to_string(dir.path().join("side.txt")).expect("side-effect file");
+        assert_eq!(written, "B1 2000\nB2 2000 2000\nE 1000 2000\n");
     }
 
     /// jit_error_paths_diverge_from_interpreter_2026-12-03, side observation:
