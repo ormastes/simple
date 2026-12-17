@@ -15,6 +15,7 @@ use compiler.frontend.frontend.{parse_full_frontend}
 use compiler.frontend.parser_types.{ParserModule}
 use compiler.common.driver_core_types.{SourceFile}
 use compiler.common.config.{Logger}
+use compiler.common.diagnostics.span.{Span}
 use test.helpers.module_surface_owner_fixture.{module_surfaces_from_test_modules}
 
 extern fn rt_transient_array_scope_begin() -> bool
@@ -127,3 +128,40 @@ describe "package-sibling placeholder verdict memo":
         expect(rt_transient_array_scope_pause()).to_equal(true)
         expect(shared.promote_phase_memo_transient_owners()).to_equal(true)
         expect(rt_transient_array_scope_end()).to_equal(true)
+
+    it "skips unique-owner bootstrap-global lazy registration when the callable signature targets an out-of-closure placeholder":
+        val log = Logger(level: 0)
+        val consumer_src = "fn main() -> i64:\n    0\n"
+        val mid_src = "export use ext.kinds.{{Kind}}\n"
+        val owner_facade_src = "use mid.facade.{{Kind}}\npub fn bad_unique_fn(items: [Kind]) -> Option<Kind>:\n    None\npub fn ok_unique_fn(x: i64) -> i64:\n    x\n"
+        val owner_direct_src = "use ext.kinds.{{Kind}}\npub fn bad_direct_unique_fn(items: [Kind]) -> Option<Kind>:\n    None\n"
+        val placeholder_src = "\n"
+        val consumer_mod = parse_full_frontend(consumer_src, "src/app/consumer.spl", "app.consumer", log)
+        val mid_mod = parse_full_frontend(mid_src, "src/mid/facade.spl", "mid.facade", log)
+        val owner_facade_mod = parse_full_frontend(owner_facade_src, "src/pkg/owner_facade.spl", "pkg.owner_facade", log)
+        val owner_direct_mod = parse_full_frontend(owner_direct_src, "src/pkg/owner_direct.spl", "pkg.owner_direct", log)
+        val unbuilt_mod = parse_full_frontend(placeholder_src, "src/ext/kinds.spl", "ext.kinds", log)
+        var modules: Dict<text, ParserModule> = {}
+        modules["app.consumer"] = consumer_mod
+        modules["mid.facade"] = mid_mod
+        modules["pkg.owner_facade"] = owner_facade_mod
+        modules["pkg.owner_direct"] = owner_direct_mod
+        modules["ext.kinds"] = unbuilt_mod
+        val sources = [
+            SourceFile(path: "src/app/consumer.spl", content: consumer_src, module_name: "app.consumer"),
+            SourceFile(path: "src/mid/facade.spl", content: mid_src, module_name: "mid.facade"),
+            SourceFile(path: "src/pkg/owner_facade.spl", content: owner_facade_src, module_name: "pkg.owner_facade"),
+            SourceFile(path: "src/pkg/owner_direct.spl", content: owner_direct_src, module_name: "pkg.owner_direct"),
+            SourceFile(path: "src/ext/kinds.spl", content: placeholder_src, module_name: "ext.kinds")
+        ]
+        val surfaces = module_surfaces_from_test_modules(modules, sources).unwrap()
+        val span = Span(start: 0, end: 0, line: 1, col: 1, file: "src/app/consumer.spl", length: 0)
+        var lowering = hirlowering_for_module("src/app/consumer.spl", surfaces)
+
+        expect(lowering.try_register_bootstrap_global_symbol("bad_unique_fn", span)).to_be(false)
+        expect(lowering.try_register_bootstrap_global_symbol("bad_direct_unique_fn", span)).to_be(false)
+        expect(lowering.try_register_bootstrap_global_symbol("ok_unique_fn", span)).to_be(true)
+        expect(lowering.errors.len()).to_equal(0)
+        expect(lowering.symbols.lookup_or_invalid("bad_unique_fn").is_valid()).to_be(false)
+        expect(lowering.symbols.lookup_or_invalid("bad_direct_unique_fn").is_valid()).to_be(false)
+        expect(lowering.symbols.lookup_or_invalid("ok_unique_fn").is_valid()).to_be(true)
