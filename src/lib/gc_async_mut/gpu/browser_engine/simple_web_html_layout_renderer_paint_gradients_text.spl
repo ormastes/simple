@@ -21,6 +21,31 @@ use std.gc_async_mut.gpu.browser_engine.browser_file_ops.{browser_file_read_byte
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{gradient_layer_list, parse_gradient_angle_deg, gradient_layer_entries, gradient_layer_split}
 use std.gc_async_mut.gpu.engine2d.gradient_tiles.{gradient_tile_spans, gradient_pixels_round_clip, gradient_layer_stack_over}
 use std.nogc_sync_mut.text_layout.font_types.{FONT_RENDER_MAX_SIZE_PX}
+use common.render_scene.engine_int.{IntEffectEngine, int_effect_engine}
+use common.render_scene.engine_float.{FloatEffectEngine, float_effect_engine}
+
+val _web_int_effect_engine: IntEffectEngine = int_effect_engine()
+val _web_float_effect_engine: FloatEffectEngine = float_effect_engine()
+
+fn web_effect_blend_pixel(src: u32, dst: u32) -> u32:
+    val kind = web_effect_engine_kind()
+    if kind == "int":
+        return _web_int_effect_engine.blend_pixel(src, dst)
+    if kind == "float":
+        return _web_float_effect_engine.blend_pixel(src, dst)
+    engine2d_color_blend(src, dst)
+
+fn web_effect_gradient_color(c1: u32, c2: u32, position: i32, total: i32) -> u32:
+    val kind = web_effect_engine_kind()
+    if kind == "float":
+        return _web_float_effect_engine.gradient_color(c1, c2, position, total)
+    _web_int_effect_engine.gradient_color(c1, c2, position, total)
+
+fn web_effect_lerp_channel(a: u32, b: u32, t_num: i32, t_den: i32) -> u32:
+    val kind = web_effect_engine_kind()
+    if kind == "float":
+        return _web_float_effect_engine.lerp_channel(a, b, t_num, t_den)
+    _web_int_effect_engine.lerp_channel(a, b, t_num, t_den)
 
 class ClipRect:
     x0: i32
@@ -33,6 +58,9 @@ fn composite_over_base(src: u32, alpha255: i32, dst: u32) -> u32:
         return src
     if alpha255 <= 0:
         return dst
+    if web_effect_engine_kind() != "":
+        val src_a = ((alpha255 as u32) << 24) | (src & 0x00FFFFFFu32)
+        return web_effect_blend_pixel(src_a, dst)
     val sr = (((src >> 16) & 255u32) as i32)
     val sg = (((src >> 8) & 255u32) as i32)
     val sb = ((src & 255u32) as i32)
@@ -196,7 +224,7 @@ fn _fb_blend_pixels_in_place(mut out: [u32], fbw: i32, x0: i32, y0: i32, w: i32,
             if a == 255u32:
                 out[row + px] = src
             elif a > 0u32:
-                out[row + px] = engine2d_color_blend(src, out[row + px])
+                out[row + px] = web_effect_blend_pixel(src, out[row + px])
             px = px + 1
         py = py + 1
     out
@@ -287,8 +315,141 @@ fn gradient_layer_tiled_pixels(x0: i32, y0: i32, w: i32, h: i32, layer: Backgrou
         yi = yi + 3
     out
 
+fn _effect_gradient_color_at_q16(colors: [u32], positions_permille: [i32], t16: i64) -> u32:
+    val n = colors.len()
+    val first = (positions_permille[0] as i64) * 65536 / 1000
+    if t16 <= first:
+        return colors[0]
+    var i = 0
+    while i + 1 < n:
+        val p0 = (positions_permille[i] as i64) * 65536 / 1000
+        val p1 = (positions_permille[i + 1] as i64) * 65536 / 1000
+        if t16 <= p1:
+            if p1 <= p0:
+                return colors[i + 1]
+            return web_effect_gradient_color(colors[i], colors[i + 1], (t16 - p0) as i32, ((p1 - p0) as i32) + 1)
+        i = i + 1
+    colors[n - 1]
+
+fn _effect_isqrt_seeded(v: i64, seed: i64) -> i64:
+    if v <= 0:
+        return 0
+    var g = if seed > 0: seed else: 1
+    while true:
+        val ng = (g + v / g) / 2
+        val d = if ng > g: ng - g else: g - ng
+        g = ng
+        if d <= 1:
+            break
+    while g * g > v:
+        g = g - 1
+    while (g + 1) * (g + 1) <= v:
+        g = g + 1
+    g
+
+fn _effect_radial_gradient_pixels(x0: i32, y0: i32, w: i32, h: i32, cx_q: i64, cy_q: i64, rx_q: i64, ry_q: i64, colors: [u32], positions_permille: [i32]) -> [u32]:
+    val n = colors.len()
+    if w <= 0 or h <= 0 or n == 0 or positions_permille.len() != n:
+        return []
+    val count = w * h
+    var out: [u32] = [0u32; count]
+    val last = colors[n - 1]
+    if n == 1 or rx_q <= 0 or ry_q <= 0:
+        var k = 0
+        while k < count:
+            out[k] = last
+            k = k + 1
+        return out
+    val last16 = (positions_permille[n - 1] as i64) * 65536 / 1000
+    val t_max = if last16 > 65536: last16 else: 65536
+    var lut: [u32] = []
+    var li = 0
+    while li <= 1024:
+        lut.push(_effect_gradient_color_at_q16(colors, positions_permille, (li as i64) * t_max / 1024))
+        li = li + 1
+    var ut: [i64] = []
+    var col = 0
+    while col < w:
+        var a = (((x0 + col) as i64) * 1024 + 512 - cx_q) * 65536 / rx_q
+        if a > 16777216:
+            a = 16777216
+        elif a < -16777216:
+            a = -16777216
+        ut.push(a)
+        col = col + 1
+    var row = 0
+    while row < h:
+        var v = (((y0 + row) as i64) * 1024 + 512 - cy_q) * 65536 / ry_q
+        if v > 16777216:
+            v = 16777216
+        elif v < -16777216:
+            v = -16777216
+        val v2 = v * v
+        var seed: i64 = 65536
+        val base = row * w
+        col = 0
+        while col < w:
+            val u = ut[col]
+            val t16 = _effect_isqrt_seeded(u * u + v2, seed)
+            seed = t16
+            if t16 >= t_max:
+                out[base + col] = last
+            else:
+                out[base + col] = lut[((t16 * 1024 + t_max / 2) / t_max) as i32]
+            col = col + 1
+        row = row + 1
+    out
+
+fn _effect_linear_gradient_pixels(x0: i32, y0: i32, w: i32, h: i32, sx_q: i64, sy_q: i64, ex_q: i64, ey_q: i64, colors: [u32], positions_permille: [i32]) -> [u32]:
+    val n = colors.len()
+    if w <= 0 or h <= 0 or n == 0 or positions_permille.len() != n:
+        return []
+    val count = w * h
+    var out: [u32] = [0u32; count]
+    val dx = ex_q - sx_q
+    val dy = ey_q - sy_q
+    val len2 = dx * dx + dy * dy
+    if n == 1 or len2 <= 0:
+        val last = colors[n - 1]
+        var k = 0
+        while k < count:
+            out[k] = last
+            k = k + 1
+        return out
+    val last16 = (positions_permille[n - 1] as i64) * 65536 / 1000
+    val t_max = if last16 > 65536: last16 else: 65536
+    var lut: [u32] = []
+    var li = 0
+    while li <= 1024:
+        lut.push(_effect_gradient_color_at_q16(colors, positions_permille, (li as i64) * t_max / 1024))
+        li = li + 1
+    val big = len2 >= 4294967296
+    val den16 = len2 / 65536
+    val step_x = dx * 1024
+    var row = 0
+    while row < h:
+        var proj = (((x0 as i64) * 1024 + 512 - sx_q) * dx) + ((((y0 + row) as i64) * 1024 + 512 - sy_q) * dy)
+        val base = row * w
+        var col = 0
+        while col < w:
+            var t16 = if big: proj / den16 else: proj * 65536 / len2
+            if t16 < 0:
+                t16 = 0
+            if t16 >= t_max:
+                out[base + col] = lut[1024]
+            else:
+                out[base + col] = lut[((t16 * 1024 + t_max / 2) / t_max) as i32]
+            proj = proj + step_x
+            col = col + 1
+        row = row + 1
+    out
+
 fn _gradient_layer_kernel(layer: BackgroundGradientLayer, x0: i32, y0: i32, w: i32, h: i32, dx: i64, dy: i64) -> [u32]:
     val g = layer.geom
+    if web_effect_engine_kind() != "":
+        if layer.radial:
+            return _effect_radial_gradient_pixels(x0, y0, w, h, g[0] + dx, g[1] + dy, g[2], g[3], layer.colors, layer.positions)
+        return _effect_linear_gradient_pixels(x0, y0, w, h, g[0] + dx, g[1] + dy, g[2] + dx, g[3] + dy, layer.colors, layer.positions)
     if layer.radial:
         return radial_gradient_pixels(x0, y0, w, h, g[0] + dx, g[1] + dy, g[2], g[3], layer.colors, layer.positions)
     linear_gradient_pixels(x0, y0, w, h, g[0] + dx, g[1] + dy, g[2] + dx, g[3] + dy, layer.colors, layer.positions)
