@@ -311,17 +311,21 @@ pub fn native_link_with_receipt_v2(objects: [text], output: text,
         return fresh
     val mode = env_get_opt("SIMPLE_LINK_RECEIPT") ?? ""
     if mode != "1" and mode != "shadow":
-        return link_llvm_native_with_receipt_v2(objects, output, opts)
+        return native_unkeyed_executable_link_with_runner_v1(objects, output, opts,
+            _native_link_with_receipt_runner_v1)
     var object_digests: [text] = []
     for object in objects:
         val digest = native_link_input_digest_v1(object)
         if digest == "":
-            return link_llvm_native_with_receipt_v2(objects, output, opts)
+            return native_unkeyed_executable_link_with_runner_v1(objects, output, opts,
+                _native_link_with_receipt_runner_v1)
         object_digests.push(digest)
     val prefer_size = llvm_native_prefers_size_linker_v1(opts, objects.len())
     val key = _observed_link_key_v1(object_digests, output, native_link_options_text_v1(opts),
         opts.runtime_path, opts.libraries + opts.unit_dynlibs, opts.library_paths, opts.pie, prefer_size)
-    if key == "": return link_llvm_native_with_receipt_v2(objects, output, opts)
+    if key == "":
+        return native_unkeyed_executable_link_with_runner_v1(objects, output, opts,
+            _native_link_with_receipt_runner_v1)
     val receipt_path = output + ".link-receipt"
     val content = match file_read_regular_no_follow_bounded(receipt_path, 16777216):
         case Ok(value): value
@@ -342,6 +346,29 @@ pub fn native_link_with_receipt_v2(objects: [text], output: text,
 
 fn _native_link_with_receipt_runner_v1(objects: [text], output: text, opts: NativeLinkOptions) -> Result<NativeLinkedArtifactV2, text>:
     link_llvm_native_with_receipt_v2(objects, output, opts)
+
+fn _raw_object_digests_v1(objects: [text]) -> [text]:
+    var digests: [text] = []
+    for object in objects:
+        digests.push(_file_digest_v1(object))
+    digests
+
+fn _raw_object_digests_match_v1(objects: [text], expected: [text]) -> bool:
+    if objects.len() != expected.len(): return false
+    var index = 0
+    while index < objects.len():
+        if _file_digest_v1(objects[index]) != expected[index]: return false
+        index = index + 1
+    true
+
+pub fn native_unkeyed_executable_link_with_runner_v1(objects: [text], output: text,
+        opts: NativeLinkOptions,
+        run_link: fn([text], text, NativeLinkOptions) -> Result<NativeLinkedArtifactV2, text>) -> Result<NativeLinkedArtifactV2, text>:
+    """Run an unkeyed executable link under the same regular-file backup and
+    input-stability rollback contract as keyed links, without writing a
+    `.link-receipt` file."""
+    native_executable_link_with_runner_v1(objects, output, opts,
+        _raw_object_digests_v1(objects), "", "", run_link)
 
 # Keep the logical destination for target selection, startup metadata and
 # linker replay files. This is rollback on failure, not isolated publication.
@@ -376,14 +403,22 @@ pub fn native_executable_link_with_runner_v1(objects: [text], output: text, opts
     val produced = _file_digest_v1(output)
     if produced == "":
         return Err(_rollback_executable_v1(output, backup_dir, "cannot verify linked executable: {output}"))
-    if not native_link_object_digests_match_v1(objects, object_digests):
+    val inputs_match = if key == "":
+        _raw_object_digests_match_v1(objects, object_digests)
+    else:
+        native_link_object_digests_match_v1(objects, object_digests)
+    if not inputs_match:
         return Err(_rollback_executable_v1(output, backup_dir, "object inputs changed during executable link: {output}"))
-    val prefer_size = llvm_native_prefers_size_linker_v1(opts, objects.len())
-    if key != _observed_link_key_v1(object_digests, output, native_link_options_text_v1(opts),
-            opts.runtime_path, opts.libraries + opts.unit_dynlibs, opts.library_paths, opts.pie, prefer_size):
-        return Err(_rollback_executable_v1(output, backup_dir, "support inputs changed during executable link: {output}"))
+    if key != "":
+        val prefer_size = llvm_native_prefers_size_linker_v1(opts, objects.len())
+        if key != _observed_link_key_v1(object_digests, output, native_link_options_text_v1(opts),
+                opts.runtime_path, opts.libraries + opts.unit_dynlibs, opts.library_paths, opts.pie, prefer_size):
+            return Err(_rollback_executable_v1(output, backup_dir, "support inputs changed during executable link: {output}"))
     if backup_dir != "":
         val _cleanup = dir_remove_all(backup_dir)
+    if key == "":
+        return Ok(NativeLinkedArtifactV2(output_path: artifact.output_path, startup: final_startup,
+            actual_engine_id: artifact.actual_engine_id))
     if matching_digest != "":
         eprint("[link-receipt] shadow: would skip relink; fresh output identical={produced == matching_digest} ({output})")
     var published_content = native_link_receipt_render_v1(key, produced)
