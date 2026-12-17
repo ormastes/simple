@@ -4827,23 +4827,185 @@ fn _lay_grid_snap_milli(milli: i64) -> i64:
     val shifted = milli + 500
     if shifted >= 0: shifted / 1000 else: 0 - ((999 - shifted) / 1000)
 
+fn _lay_grid_top_level_comma(raw: text, start: i32, endv: i32) -> i32:
+    var depth = 0
+    var i = start
+    while i < endv:  # cpu-lane-loop-ok: one pass over ONE minmax/repeat token; bound is token byte length
+        val ch = raw.substring(i, i + 1)
+        if ch == "(":
+            depth = depth + 1
+        elif ch == ")":
+            if depth > 0:
+                depth = depth - 1
+        elif ch == "," and depth == 0:
+            return i
+        i = i + 1
+    -1
+
+fn _lay_grid_is_nonneg_decimal(num: text) -> bool:
+    val bs = num.bytes()
+    if bs.len() == 0:
+        return false
+    var saw_dot = false
+    var saw_digit = false
+    var i = 0
+    while i < bs.len():  # cpu-lane-loop-ok: validates ONE numeric track token; bound is token byte length
+        val b = bs[i]
+        if b == 46u8:
+            if saw_dot:
+                return false
+            saw_dot = true
+        elif b >= 48u8 and b <= 57u8:
+            saw_digit = true
+        else:
+            return false
+        i = i + 1
+    saw_digit
+
+fn _lay_grid_parse_min_px(tok: text) -> i32:
+    val t = tok.trim().lower()
+    if t == "0" or t == "0px" or t == "auto" or t == "min-content" or t == "max-content":
+        return 0
+    if not t.ends_with("px") or t.byte_len() <= 2:
+        return -1
+    val num = t.substring(0, t.byte_len() - 2)
+    if not _lay_grid_is_nonneg_decimal(num):
+        return -1
+    parse_int(num)
+
+fn _lay_grid_tokenize_tracks(raw: text) -> [text]:
+    val trimmed = raw.trim()
+    if trimmed == "":
+        return []
+    var raw_tokens: [text] = []
+    if find_from(trimmed, "(", 0) < 0:
+        for part in trimmed.split(" "):
+            val tok = part.trim()
+            if tok != "":
+                raw_tokens.push(tok)
+    else:
+        val bs = trimmed.bytes()
+        val n = bs.len() as i32
+        var depth = 0
+        var start = 0
+        var i = 0
+        while i <= n:  # cpu-lane-loop-ok: one pass over ONE grid-template declaration; bound is declaration length
+            var split_here = false
+            if i == n:
+                split_here = true
+            else:
+                val b = bs[i]
+                if b == 40u8:
+                    depth = depth + 1
+                elif b == 41u8:
+                    if depth > 0:
+                        depth = depth - 1
+                elif depth == 0 and (b == 32u8 or b == 9u8 or b == 10u8 or b == 13u8):
+                    split_here = true
+            if split_here:
+                if i > start:
+                    val tok = trimmed.substring(start, i).trim()
+                    if tok != "":
+                        raw_tokens.push(tok)
+                start = i + 1
+            i = i + 1
+    var out: [text] = []
+    for tok in raw_tokens:
+        val lower = tok.lower()
+        if lower.starts_with("repeat(") and lower.ends_with(")"):
+            val comma = _lay_grid_top_level_comma(tok, 7, tok.byte_len() as i32 - 1)
+            if comma > 7:
+                val count_str = tok.substring(7, comma).trim()
+                if _lay_grid_is_nonneg_decimal(count_str) and not count_str.contains("."):
+                    val count = parse_int(count_str)
+                    if count > 0 and count <= 64:
+                        val body_tokens = _lay_grid_tokenize_tracks(tok.substring(comma + 1, tok.byte_len() as i32 - 1))
+                        if body_tokens.len() > 0:
+                            var r = 0
+                            while r < count:  # cpu-lane-loop-ok: bounded by repeat() count (<= 64)
+                                for bt in body_tokens:
+                                    out.push(bt)
+                                r = r + 1
+                            continue
+        out.push(tok)
+    out
+
 # `gap_milli` is the column gap's sub-pixel rest (Chrome 159 LayoutUnit):
 # edges carry it and the flexible tracks give it back, as they give back
 # `inset_milli`, the padding fractions that narrow the content box.
 fn _lay_grid_track_layout_inner(raw: text, available_w: i32, gap: i32, gap_milli: i32 = 0, inset_milli: i32 = 0) -> GridTrackLayout:
     var is_fr: [bool] = []
+    var is_auto: [bool] = []
     var fixed_vals: [i32] = []
     var fixed_milli: [i64] = []
     var fr_vals: [i64] = []
     var fixed_sum = 0
     var fixed_frac_total: i64 = 0
     var fr_total: i64 = 0
+    var auto_count = 0
     var has_floor = false
-    for part in raw.split(" "):
-        val token = part.trim()
+    for part in _lay_grid_tokenize_tracks(raw):
+        val token = part.trim().lower()
         if token == "":
             continue
-        if token.ends_with("fr") and token.len() > 2:
+        if token.starts_with("minmax(") and token.ends_with(")"):
+            val comma = _lay_grid_top_level_comma(token, 7, token.byte_len() as i32 - 1)
+            if comma <= 7:
+                return GridTrackLayout(sizes: [], start_milli: [], end_milli: [])
+            val min_tok = token.substring(7, comma).trim()
+            val max_tok = token.substring(comma + 1, token.byte_len() as i32 - 1).trim()
+            val floor = _lay_grid_parse_min_px(min_tok)
+            if floor < 0:
+                return GridTrackLayout(sizes: [], start_milli: [], end_milli: [])
+            if max_tok.ends_with("fr") and max_tok.byte_len() > 2:
+                val factor = grid_track_fr_micro(max_tok)
+                if factor <= 0:
+                    return GridTrackLayout(sizes: [], start_milli: [], end_milli: [])
+                if floor > 0:
+                    has_floor = true
+                is_fr.push(true)
+                is_auto.push(false)
+                fixed_vals.push(floor)
+                fixed_milli.push((floor as i64) * 1000)
+                fr_vals.push(factor)
+                fr_total = fr_total + factor
+            elif max_tok == "auto" or max_tok == "min-content" or max_tok == "max-content":
+                val exact_min = grid_px_track_exact_milli(min_tok)
+                val w_milli: i64 = if exact_min >= 0: exact_min else: (floor as i64) * 1000
+                is_fr.push(false)
+                is_auto.push(true)
+                fixed_vals.push(floor)
+                fixed_milli.push(w_milli)
+                fr_vals.push(0)
+                fixed_sum = fixed_sum + floor
+                fixed_frac_total = fixed_frac_total + w_milli - (floor as i64) * 1000
+                auto_count = auto_count + 1
+            elif max_tok.ends_with("px") and max_tok.byte_len() > 2:
+                val max_px = _lay_grid_parse_min_px(max_tok)
+                if max_px < 0:
+                    return GridTrackLayout(sizes: [], start_milli: [], end_milli: [])
+                val eff_px = if max_px > floor: max_px else: floor
+                if eff_px <= 0:
+                    return GridTrackLayout(sizes: [], start_milli: [], end_milli: [])
+                val exact = if max_px > floor: grid_px_track_exact_milli(max_tok) else: grid_px_track_exact_milli(min_tok)
+                val w_milli: i64 = if exact >= 0: exact else: (eff_px as i64) * 1000
+                is_fr.push(false)
+                is_auto.push(false)
+                fixed_vals.push(eff_px)
+                fixed_milli.push(w_milli)
+                fr_vals.push(0)
+                fixed_sum = fixed_sum + eff_px
+                fixed_frac_total = fixed_frac_total + w_milli - (eff_px as i64) * 1000
+            else:
+                return GridTrackLayout(sizes: [], start_milli: [], end_milli: [])
+        elif token == "auto":
+            is_fr.push(false)
+            is_auto.push(true)
+            fixed_vals.push(0)
+            fixed_milli.push(0)
+            fr_vals.push(0)
+            auto_count = auto_count + 1
+        elif token.ends_with("fr") and token.len() > 2:
             val factor = grid_track_fr_micro(token)
             if factor <= 0:
                 return GridTrackLayout(sizes: [], start_milli: [], end_milli: [])
@@ -4851,6 +5013,7 @@ fn _lay_grid_track_layout_inner(raw: text, available_w: i32, gap: i32, gap_milli
             if floor > 0:
                 has_floor = true
             is_fr.push(true)
+            is_auto.push(false)
             fixed_vals.push(floor)
             fixed_milli.push((floor as i64) * 1000)
             fr_vals.push(factor)
@@ -4864,6 +5027,7 @@ fn _lay_grid_track_layout_inner(raw: text, available_w: i32, gap: i32, gap_milli
             val exact = grid_px_track_exact_milli(token)
             val w_milli: i64 = if exact >= 0: exact else: (size as i64) * 1000
             is_fr.push(false)
+            is_auto.push(false)
             fixed_vals.push(size)
             fixed_milli.push(w_milli)
             fr_vals.push(0)
@@ -4892,6 +5056,23 @@ fn _lay_grid_track_layout_inner(raw: text, available_w: i32, gap: i32, gap_milli
                 fidx = fidx + 1
     if flex_space_milli < 0:
         flex_space_milli = 0
+    if flex_weight == 0 and auto_count > 0 and flex_space_milli > 0:
+        val auto_lu: i64 = 64 * (if g_layout_device_scale > 1: g_layout_device_scale as i64 else: 1)
+        val free_lu = (flex_space_milli * auto_lu + 500) / 1000
+        var auto_k: i64 = 0
+        var prev_lu: i64 = 0
+        var aidx = 0
+        while aidx < track_count:  # cpu-lane-loop-ok: distributes remaining free space once across auto tracks of one grid
+            if is_auto[aidx]:
+                auto_k = auto_k + 1
+                val next_lu = free_lu * auto_k / (auto_count as i64)
+                val add_milli = (next_lu - prev_lu) * 1000 / auto_lu
+                fixed_milli[aidx] = fixed_milli[aidx] + add_milli
+                fixed_vals[aidx] = _lay_grid_snap_milli(fixed_milli[aidx]) as i32
+                if add_milli % 1000 != 0:
+                    fixed_frac_total = fixed_frac_total + (add_milli % 1000)
+                prev_lu = next_lu
+            aidx = aidx + 1
     # Whole-px track sizes are the snapped exact edges' differences, so a
     # track's whole offset is its snapped exact start.
     val snap_sizes = fixed_frac_total != 0 or gap_milli != 0 or inset_milli != 0
