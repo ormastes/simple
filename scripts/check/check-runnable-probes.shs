@@ -23,9 +23,9 @@
 #
 # OUTPUT CONTRACT
 # ---------------
-#   PASS  -- <n> probe(s) x <m> engine(s), all verdicts PASS   (n is ALWAYS > 0)
-#   FAIL  -- one or more probe/engine verdicts wrong, exit 1
-#   ERROR -- nothing was checked, exit 2
+#   PASS  — <n> probe(s) x <m> engine(s), all verdicts PASS   (n is ALWAYS > 0)
+#   FAIL  — one or more probe/engine verdicts wrong, exit 1
+#   ERROR — nothing was checked, exit 2
 #
 # FAIL CLOSED. Every one of these is an ERROR, never a silent pass:
 #   * no Simple binary resolved or not executable
@@ -184,13 +184,15 @@ resolve_binary() {
 # sabotage matrix is only as good as its fixture coverage.
 # ---------------------------------------------------------------------------
 selftest() {
-    _t=$(mktemp -d) || return 1
+    _t=$(mktemp -d) || { echo "ERROR — nothing was checked (mktemp failed)"; return 2; }
     _fail=0
+    _checked=0
 
     _assert() { # <desc> <expected> <actual>
+        _checked=$((_checked + 1))
         if [ "$2" != "$3" ]; then
             echo "SELFTEST FAILED: $1 (expected '$2', got '$3')"
-            _fail=1
+            _fail=$((_fail + 1))
         fi
     }
 
@@ -288,12 +290,15 @@ selftest() {
         "$($GREP -q "unknown engine 'jitt'" "$_t/eng.log" && echo yes || echo no)"
 
     rm -rf "$_t"
+    [ "$_checked" -gt 0 ] || {
+        echo "ERROR — nothing was checked (0 selftest assertions)"
+        return 2
+    }
     if [ "$_fail" -ne 0 ]; then
-        echo "check-runnable-probes: SELFTEST FAILED -- the probe gate is broken."
-        echo "Fix the scorer or the enumerator. Do NOT delete these fixtures."
+        echo "FAIL — $_fail of $_checked runnable-probe selftest assertion(s) failed"
         return 1
     fi
-    echo "check-runnable-probes: selftest 25/25 fixtures correct"
+    echo "PASS — $_checked runnable-probe selftest assertion(s) checked, 0 failures"
     return 0
 }
 
@@ -307,9 +312,11 @@ while [ "$#" -gt 0 ]; do
     case "$1" in
         --list) MODE=list ;;
         --self-test|--selftest) MODE=selftest ;;
-        --internal-run-root) shift; RUN_ROOT="${1:-}" ;;
+        --internal-run-root)
+            [ "$#" -ge 2 ] || { echo "ERROR — nothing was checked (missing --internal-run-root arg)"; exit 2; }
+            shift; RUN_ROOT="${1:-}" ;;
         -h|--help) usage; exit 0 ;;
-        *) echo "check-runnable-probes: unknown option: $1" >&2; usage; exit 2 ;;
+        *) echo "ERROR — nothing was checked (unknown option: $1)" >&2; usage; exit 2 ;;
     esac
     shift
 done
@@ -322,7 +329,7 @@ if [ "$MODE" = selftest ]; then
     exit $?
 fi
 
-WORK=$(mktemp -d) || { echo "ERROR -- cannot create temp dir"; exit 2; }
+WORK=$(mktemp -d) || { echo "ERROR — nothing was checked (cannot create temp dir)"; exit 2; }
 trap 'rm -rf "$WORK"' EXIT INT TERM
 
 discover_probes "$RUN_ROOT" "$WORK/probes"
@@ -336,18 +343,12 @@ fi
 
 # --- fail-closed preconditions ---------------------------------------------
 if [ ! -s "$WORK/probes" ] || [ "$PROBE_COUNT" -eq 0 ]; then
-    echo "ERROR -- nothing was checked: zero runnable probes discovered under"
-    echo "         $RUN_ROOT/test"
-    echo "         The enumerator broke, or the convention was renamed. This is"
-    echo "         NOT a pass: the probes are the only regression cover for"
-    echo "         defect classes an sspec describe block cannot observe."
+    echo "ERROR — nothing was checked: zero runnable probes discovered under $RUN_ROOT/test"
     exit 2
 fi
 
 if [ "$PROBE_COUNT" -lt "$MIN_PROBES" ]; then
-    echo "ERROR -- nothing was checked: found $PROBE_COUNT probe(s), floor is $MIN_PROBES."
-    echo "         A count below the floor means the enumerator broke. Raise the"
-    echo "         floor when probes are added; never lower it to pass."
+    echo "ERROR — nothing was checked: found $PROBE_COUNT probe(s), floor is $MIN_PROBES"
     exit 2
 fi
 
@@ -357,19 +358,14 @@ for eng in $ENGINES; do
         [ "$eng" = "$known" ] && _ok=1
     done
     if [ "$_ok" -ne 1 ]; then
-        echo "ERROR -- nothing was checked: unknown engine '$eng'."
-        echo "         SIMPLE_EXECUTION_MODE silently selects the JIT on an"
-        echo "         unrecognised value, which makes an A/B look like agreement."
-        echo "         Known: $KNOWN_ENGINES"
+        echo "ERROR — nothing was checked: unknown engine '$eng' (known: $KNOWN_ENGINES)"
         exit 2
     fi
 done
 
 BIN=$(resolve_binary)
 if [ ! -x "$BIN" ]; then
-    echo "ERROR -- nothing was checked: no executable Simple binary at '$BIN'."
-    echo "         Set SIMPLE_BINARY, or build and deploy bin/simple. A missing"
-    echo "         binary is an ERROR, not a skip."
+    echo "ERROR — nothing was checked: no executable Simple binary at '$BIN'"
     exit 2
 fi
 
@@ -419,20 +415,15 @@ echo ""
 # exits 2. It has NO unique selftest fixture and neutering it stays green -- that
 # is stated here rather than papered over with a fixture that proves nothing.
 if [ "$RUNS" -eq 0 ]; then
-    echo "ERROR -- nothing was checked: zero probe runs executed."
+    echo "ERROR — nothing was checked: zero probe runs executed"
     exit 2
 fi
 
 if [ "$FAILURES" -gt 0 ]; then
-    echo "FAIL -- $FAILURES of $RUNS probe run(s) did not report PASS."
-    echo ""
-    cat "$WORK/failures"
-    echo ""
-    echo "A failing probe is a LIVE DEFECT that specs cannot see. Do not silence"
-    echo "it and do not add a suppression baseline -- fix the defect, or file it"
-    echo "with the mechanism proved and leave this gate red."
+    cat "$WORK/failures" >&2
+    echo "FAIL — $FAILURES of $RUNS probe run(s) did not report PASS"
     exit 1
 fi
 
-echo "PASS -- $PROBE_COUNT probe(s) x $(echo "$ENGINES" | wc -w | tr -d ' ') engine(s), $RUNS run(s), all verdicts PASS"
+echo "PASS — $PROBE_COUNT probe(s) x $(echo "$ENGINES" | wc -w | tr -d ' ') engine(s), $RUNS run(s), 0 failures"
 exit 0

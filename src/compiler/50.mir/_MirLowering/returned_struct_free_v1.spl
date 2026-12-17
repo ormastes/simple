@@ -1827,8 +1827,47 @@ impl MirLowering:
                 else:
                     found[link_name] = arity
         for link_name in found.keys():
-            if not bad.has(link_name):
+            if not bad.has(link_name) and not self.xmod_rc_tuple_bad.has(link_name):
                 self.fresh_rc_tuple_returns[link_name] = found[link_name]
+        # Callees in other modules of the closure (prescan_fresh_rc_tuple_returns_v1).
+        for link_name in self.xmod_fresh_rc_tuple_returns.keys():
+            if not bad.has(link_name) and not found.has(link_name) and not self.xmod_rc_tuple_bad.has(link_name):
+                self.fresh_rc_tuple_returns[link_name] = self.xmod_fresh_rc_tuple_returns[link_name]
+
+    me prescan_fresh_rc_tuple_returns_v1(modules: Dict<text, HirModule>, module_key: text, module_id: text):
+        """Struct-prescan half of compute_fresh_rc_tuple_returns_v1: record this
+        module's fresh-tuple-literal callees in xmod_fresh_rc_tuple_returns, so a
+        caller in another module (often lowered first) drops their results too.
+        Runs the same analysis under the callee module's own symbol table and
+        stand-downs; any failure poisons the link name for every module."""
+        if not self.free_returned_structs or self.verification_capture_enabled:
+            return
+        if (env_get_opt("SIMPLE_NATIVE_TEXT_RC") ?? "") != "3" or aop_advices_requested() > 0:
+            return
+        if not modules.has(module_key):
+            return
+        val xmod_module: HirModule = modules[module_key]
+        val fn_values: [HirFunction] = xmod_module.functions.values()
+        val stand_down = xmod_module.aop_advices.len() > 0 or xmod_module.mock_decls.len() > 0
+        val saved_symbols = self.symbols
+        val saved_module_id = self.current_module_id
+        self.symbols = xmod_module.symbols
+        self.current_module_id = module_id
+        var fi = 0
+        while fi < fn_values.len():
+            val fn_opt: HirFunction? = fn_values[fi]
+            fi = fi + 1
+            if val fn_def = fn_opt:
+                val link_name = self.provider_callable_symbol_name(fn_def.symbol, fn_def.name)
+                var arity = 0
+                if not stand_down and rsf_name_eligible_v1(fn_def.name):
+                    arity = self.rsf_fresh_tuple_literal_arity_v1(fn_def)
+                if arity == 0 or (self.xmod_fresh_rc_tuple_returns.has(link_name) and self.xmod_fresh_rc_tuple_returns[link_name] != arity):
+                    self.xmod_rc_tuple_bad[link_name] = true
+                else:
+                    self.xmod_fresh_rc_tuple_returns[link_name] = arity
+        self.symbols = saved_symbols
+        self.current_module_id = saved_module_id
 
     fn rsf_leaves_fresh_struct_v1(fn_def: HirFunction, leaves: [HirExpr], ret_layout: text) -> bool:
         """Every leaf is a fresh ctor, a single-bound fresh local, or a param keeping its entry copy,

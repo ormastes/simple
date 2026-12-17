@@ -1,0 +1,30 @@
+"""
+rc_text_release_v1 level 3, indexed reads of packed byte arrays
+(SIMPLE_NATIVE_TEXT_RC=3, AOT LLVM): `b[i]` on a `[u8]` lowers to
+rt_bytes_u8_at, which only reads a byte. It is a borrowing receiver, so the
+read leaves the count unchanged (before: +1 per read) and the array is still
+freed at scope end; char_from_code no longer leaks its scratch buffer through
+validate_utf8_bytes_located_v1. Run under MallocScribble / MallocGuardEdges so
+a premature free shows up as a wrong byte or character
+(caret_cs_jit_lane_never_frees_rss_growth_2026-11-14).
+Set SIMPLE_NATIVE_COMPILER to an admitted self-hosted compiler.
+"""
+use std.spec.*
+use std.io_runtime.{env_get, process_run_timeout, dir_create_all, getpid, time_now_unix_micros}
+
+describe "native text RC stage 3 byte array reads":
+    it "keeps the count across b[i] reads and frees the array without early frees":
+        val compiler = env_get("SIMPLE_NATIVE_COMPILER") ?? ""
+        expect(compiler.len()).to_be_greater_than(0)
+        val directory = "build/test/native_rc_level3_bytes_read_{getpid()}_{time_now_unix_micros()}"
+        val output = directory + "/probe"
+        expect(dir_create_all(directory)).to_equal(true)
+        val (build_out, build_err, build_code) = process_run_timeout("env", ["SIMPLE_NATIVE_TEXT_RC=3", compiler,
+            "native-build", "--backend", "llvm", "--threads", "1",
+            "-o", output,
+            "test/fixtures/native_rc_level3_bytes_read/main.spl"
+        ], 360000)
+        expect(build_code).to_equal(0)
+        val (native_out, native_err, native_code) = process_run_timeout("env", ["MallocScribble=1", "MallocGuardEdges=1", "./" + output], 60000)
+        expect(native_code).to_equal(0)
+        expect(native_out).to_equal("before=2 after=2 sum=209\nloop bad=0 n=200000 kept=4 k0=48 k3=51 err=utf8: truncated two-byte sequence\n")

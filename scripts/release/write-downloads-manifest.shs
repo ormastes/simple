@@ -1,0 +1,1027 @@
+#!/bin/sh
+# Generate simple-downloads-v1.sdn (and optional JSON projection +
+# simple-downloads-index-v1.sdn) from:
+#   - config/ci_platform_tiers.sdn & config/release/downloads_contract_v1.sdn
+#   - producer manifests (phase-ladder-release.sdn, platform-wide-tools-rc-manifest.sdn,
+#     platform-wide-rc-manifest.sdn)
+#   - SDK clean-install qualification receipts (receipts.sdn) & SDK archives/inventories
+#
+# Automatically validates its output with scripts/release/validate-downloads-manifest.shs
+# before exiting 0. Emits explicit missing/unqualified rows for platforms without
+# passing 6-gate receipts; never synthesizes green rows or substitutes bootstrap
+# packages as Developer SDK.
+#
+# Usage:
+#   sh scripts/release/write-downloads-manifest.shs [OPTIONS]
+#   sh scripts/release/write-downloads-manifest.shs --selftest
+set -eu
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+DEFAULT_SOURCE_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd -P)
+# shellcheck source=../lib/host.shs
+. "$DEFAULT_SOURCE_ROOT/scripts/lib/host.shs"
+
+VALIDATOR="$SCRIPT_DIR/validate-downloads-manifest.shs"
+
+usage() {
+  cat <<'EOF'
+Usage: sh scripts/release/write-downloads-manifest.shs [OPTIONS]
+
+Required (except --selftest):
+  --release-tag <tag>              Release tag (e.g. sdk-1.0.0-rc.77 or v1.0.0)
+  --source-revision <40-hex>       40-hex commit SHA
+  --out <manifest.sdn>             Output path for simple-downloads-v1.sdn
+
+Optional:
+  --version <ver>                  Version string (derived from --release-tag if omitted)
+  --channel <rc|stable>            Release channel (default: inferred from tag/version)
+  --variant <release|debug>        Build variant (default: release)
+  --platforms <stable|all|csv>     Platforms to evaluate (default: stable)
+  --generated-at <iso8601>         UTC timestamp (default: current UTC time)
+  --sdk-dir <dir>                  Directory with simple-sdk-*.spk, .sha256, .inventory.sdn
+  --sdk-receipts-dir <dir>         Directory with <platform>/receipts.sdn or sdk-qualify-<platform>/receipts.sdn
+  --receipts-file <file>           Single receipts.sdn file (may cover multiple platforms)
+  --phase-ladder-manifest <file>   Producer phase-ladder-release.sdn (adds bootstrap rows)
+  --bootstrap-manifest <file>      Producer platform-wide-rc-manifest.sdn (adds bootstrap rows)
+  --bootstrap-dir <dir>            Optional dir containing bootstrap .spk files for byte_length
+  --bootstrap-tag <tag>            Override bootstrap release tag for asset_url
+  --tools-manifest <file>          Producer platform-wide-tools-rc-manifest.sdn (optional_tools_pin)
+  --optional-tools-pin <tag>       Explicit optional_tools_pin (default: from tools-manifest or none)
+  --config-dir <dir>               Config directory (default: <repo>/config)
+  --json-out <file>                Optional JSON projection output
+  --index-out <file>               Optional simple-downloads-index-v1.sdn output
+  --require-sdk                    Exit non-zero if zero SDK rows are qualified
+  --selftest                       Run isolated self-tests and exit
+  --help, -h                       Show this help
+EOF
+}
+
+sdn_field() {
+  sed -n "s/^$2:[[:space:]]*//p" "$1" | head -n 1 | tr -d '\r'
+}
+
+derive_version() {
+  printf '%s\n' "$1" | sed -E 's/^(sdk-v?|rc-|compiler-v|tools-v|tools-|v)//'
+}
+
+load_platform_matrix() {
+  _lpm_contract=$1
+  _lpm_tiers=$2
+  [ -f "$_lpm_contract" ] || { echo "write-downloads-manifest: missing $_lpm_contract" >&2; exit 2; }
+  [ -f "$_lpm_tiers" ] || { echo "write-downloads-manifest: missing $_lpm_tiers" >&2; exit 2; }
+  awk '
+  function trim(s) { sub(/^[ \t\r]+/, "", s); sub(/[ \t\r]+$/, "", s); return s }
+  FNR == NR {
+    line = $0
+    sub(/\r$/, "", line)
+    if (line ~ /^[ \t]*-[ \t]*platform:/) {
+      sub(/^[ \t]*-[ \t]*platform:[ \t]*/, "", line)
+      cur_p = trim(line)
+      next
+    }
+    if (cur_p != "" && line ~ /^[ \t]*tier:/) {
+      sub(/^[ \t]*tier:[ \t]*/, "", line)
+      tier_map[cur_p] = trim(line)
+      next
+    }
+    next
+  }
+  {
+    line = $0
+    sub(/\r$/, "", line)
+    if (line ~ /^platform_abi_matrix \|/) { in_mat = 1; next }
+    if (in_mat && line ~ /^[^ \t]/) { in_mat = 0 }
+    if (in_mat && line ~ /^[ \t]+/) {
+      n = split(line, f, ",")
+      if (n >= 4) {
+        p = trim(f[1]); tr = trim(f[2]); ab = trim(f[3]); ti = trim(f[4])
+        if ((p in tier_map) && tier_map[p] != ti) {
+          printf "write-downloads-manifest: tier mismatch for %s (%s vs %s)\n", p, tier_map[p], ti > "/dev/stderr"
+          exit 1
+        }
+        printf "%s\t%s\t%s\t%s\n", p, tr, ab, ti
+      }
+    }
+  }' "$_lpm_tiers" "$_lpm_contract"
+}
+
+host_prereqs_for() {
+  case "$1" in
+    windows-x86_64-msvc) echo "msvc-build-tools,winsdk" ;;
+    windows-*) echo "mingw-w64" ;;
+    darwin-*) echo "xcode-clt" ;;
+    *) echo "cc,ld" ;;
+  esac
+}
+
+find_sdk_archive() {
+  _fsa_dir=$1
+  _fsa_ver=$2
+  _fsa_plat=$3
+  _fsa_var=$4
+  [ -n "$_fsa_dir" ] && [ -d "$_fsa_dir" ] || return 1
+  if [ "$_fsa_var" = "debug" ]; then
+    _fsa_name="simple-sdk-${_fsa_ver}-${_fsa_plat}-debug.spk"
+  else
+    _fsa_name="simple-sdk-${_fsa_ver}-${_fsa_plat}.spk"
+  fi
+  for _cand in "$_fsa_dir/$_fsa_name" "$_fsa_dir/$_fsa_plat/$_fsa_name" "$_fsa_dir/sdk-spk-${_fsa_plat}/$_fsa_name"; do
+    if [ -f "$_cand" ] && [ -s "$_cand" ]; then
+      printf '%s\n' "$_cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+find_sdk_inventory() {
+  _fsi_spk=$1
+  _fsi_dir=$2
+  _fsi_plat=$3
+  _fsi_tmp=$4
+  _base=$(basename -- "$_fsi_spk" .spk)
+  for _cand in \
+    "$(dirname -- "$_fsi_spk")/${_base}.inventory.sdn" \
+    "$(dirname -- "$_fsi_spk")/SDK_INVENTORY.sdn" \
+    "$_fsi_dir/$_fsi_plat/SDK_INVENTORY.sdn"; do
+    if [ -f "$_cand" ] && [ -s "$_cand" ]; then
+      printf '%s\n' "$_cand"
+      return 0
+    fi
+  done
+  # Extract SDK_INVENTORY.sdn directly from archive if no sidecar exists
+  _entry=$(tar -tf "$_fsi_spk" 2>/dev/null | grep -E '(^|/)SDK_INVENTORY\.sdn$' | head -n 1 || true)
+  if [ -n "$_entry" ]; then
+    mkdir -p "$_fsi_tmp/inv_$_fsi_plat"
+    if tar -xzf "$_fsi_spk" -C "$_fsi_tmp/inv_$_fsi_plat" "$_entry" 2>/dev/null; then
+      _extracted="$_fsi_tmp/inv_$_fsi_plat/$_entry"
+      if [ -f "$_extracted" ]; then
+        printf '%s\n' "$_extracted"
+        return 0
+      fi
+    fi
+  fi
+  return 1
+}
+
+verify_spk_pair() {
+  _vsp_spk=$1
+  _vsp_sha="${_vsp_spk}.sha256"
+  [ -f "$_vsp_spk" ] && [ -s "$_vsp_spk" ] && [ -f "$_vsp_sha" ] && [ -s "$_vsp_sha" ] || return 1
+  _exp=$(awk 'NR == 1 { print $1 }' "$_vsp_sha" | tr 'A-F' 'a-f')
+  _rec=$(awk 'NR == 1 { print $2 }' "$_vsp_sha" | sed 's/^\*//' | tr -d '\r')
+  printf '%s\n' "$_exp" | grep -Eq '^[0-9a-f]{64}$' || return 1
+  if [ -n "$_rec" ] && [ "$_rec" != "$(basename -- "$_vsp_spk")" ]; then
+    return 1
+  fi
+  _act=$(host_sha256_file "$_vsp_spk" | tr 'A-F' 'a-f')
+  [ "$_act" = "$_exp" ] || return 1
+  printf '%s\n' "$_act"
+}
+
+extract_matching_receipts() {
+  _emr_sha=$1
+  _emr_plat=$2
+  _emr_abi=$3
+  _emr_rev=$4
+  _emr_out=$5
+  shift 5
+  # Remaining args: candidate receipt files
+  awk -v TARGET_SHA="$_emr_sha" -v TARGET_PLAT="$_emr_plat" -v TARGET_ABI="$_emr_abi" -v TARGET_REV="$_emr_rev" '
+  function trim(s) { sub(/^[ \t\r]+/, "", s); sub(/[ \t\r]+$/, "", s); return s }
+  function flush_rec() {
+    if (!in_rec) return
+    if (f["archive_sha256"] == TARGET_SHA &&
+        f["platform"] == TARGET_PLAT &&
+        f["abi"] == TARGET_ABI &&
+        f["source_revision"] == TARGET_REV &&
+        f["result"] == "pass" &&
+        (f["executed_count"] + 0) >= 1 &&
+        tolower(f["route"]) !~ /seed/ &&
+        f["criterion"] != "") {
+      c = f["criterion"]
+      if (!(c in seen_crit)) {
+        seen_crit[c] = 1
+        order[++nc] = c
+        rec_block[c] = raw_buf
+      }
+    }
+    delete f
+    raw_buf = ""
+    in_rec = 0
+  }
+  BEGIN {
+    in_rec = 0; nc = 0
+  }
+  {
+    line = $0
+    sub(/\r$/, "", line)
+    if (line ~ /^[ \t]*$/ || line ~ /^[ \t]*#/ || line == "receipts:") next
+    if (line ~ /^  - /) {
+      flush_rec()
+      in_rec = 1
+      raw_buf = line "\n"
+      sub(/^  - /, "", line)
+    } else if (in_rec && line ~ /^    /) {
+      raw_buf = raw_buf line "\n"
+      sub(/^    /, "", line)
+    } else {
+      flush_rec()
+      next
+    }
+    pos = index(line, ":")
+    if (pos > 0) {
+      k = trim(substr(line, 1, pos - 1))
+      v = trim(substr(line, pos + 1))
+      f[k] = v
+    }
+  }
+  END {
+    flush_rec()
+    req = "identity_cli spm_install scv_build_runner native_interp_loader test_runner_sspec artifact_compat"
+    split(req, req_list, " ")
+    ok = 1
+    for (i = 1; i <= 6; i++) {
+      if (!(req_list[i] in seen_crit)) {
+        ok = 0
+        break
+      }
+    }
+    if (ok) {
+      for (i = 1; i <= 6; i++) {
+        printf "%s", rec_block[req_list[i]]
+      }
+      exit 0
+    }
+    exit 1
+  }' "$@" > "$_emr_out"
+}
+
+row_id_for() {
+  case "$2" in
+    *-"$3") printf '%s-%s-%s\n' "$1" "$2" "$4" ;;
+    *) printf '%s-%s-%s-%s\n' "$1" "$2" "$3" "$4" ;;
+  esac
+}
+
+emit_bootstrap_rows_from_producer() {
+  _eb_manifest=$1
+  _eb_matrix=$2
+  _eb_variant=$3
+  _eb_tag_override=$4
+  _eb_opt_tools=$5
+  _eb_bs_dir=$6
+  _eb_rows_out=$7
+  _eb_count_out=$8
+
+  [ -f "$_eb_manifest" ] || { echo "write-downloads-manifest: missing bootstrap producer manifest: $_eb_manifest" >&2; exit 2; }
+  _eb_schema=$(sdn_field "$_eb_manifest" schema)
+  _eb_tag=${_eb_tag_override:-$(sdn_field "$_eb_manifest" tag)}
+  _eb_ver=$(sdn_field "$_eb_manifest" version)
+  _eb_rev=$(sdn_field "$_eb_manifest" source_revision)
+  [ -n "$_eb_ver" ] || _eb_ver=$(derive_version "$_eb_tag")
+
+  awk -v MATRIX_FILE="$_eb_matrix" -v BS_TAG="$_eb_tag" -v BS_VER="$_eb_ver" \
+      -v VARIANT="$_eb_variant" -v OPT_TOOLS="$_eb_opt_tools" -v BS_DIR="$_eb_bs_dir" \
+      -v COUNT_OUT="$_eb_count_out" '
+  function trim(s) { sub(/^[ \t\r]+/, "", s); sub(/[ \t\r]+$/, "", s); return s }
+  function prereqs(p) {
+    if (p == "windows-x86_64-msvc") return "msvc-build-tools,winsdk"
+    if (p ~ /^windows-/) return "mingw-w64"
+    if (p ~ /^darwin-/) return "xcode-clt"
+    return "cc,ld"
+  }
+  BEGIN {
+    while ((getline ml < MATRIX_FILE) > 0) {
+      split(ml, mf, "\t")
+      triple_of[mf[1]] = mf[2]
+      abi_of[mf[1]] = mf[3]
+      tier_of[mf[1]] = mf[4]
+    }
+    close(MATRIX_FILE)
+    np = 0
+  }
+  /^platforms:/ { in_p = 1; next }
+  in_p && /^  - / {
+    np++
+    sub(/^  - /, "", $0)
+    pos = index($0, ":")
+    if (pos > 0) prow[np, trim(substr($0, 1, pos - 1))] = trim(substr($0, pos + 1))
+    next
+  }
+  in_p && /^    / {
+    line = $0; sub(/^    /, "", line)
+    pos = index(line, ":")
+    if (pos > 0 && np > 0) prow[np, trim(substr(line, 1, pos - 1))] = trim(substr(line, pos + 1))
+    next
+  }
+  END {
+    qcnt = 0
+    for (i = 1; i <= np; i++) {
+      plat = prow[i, "platform"]
+      if (!(plat in abi_of)) continue
+      sel = prow[i, "selection"]
+      if (sel == "not_selected") continue
+      st = prow[i, "status"]
+      pkg = prow[i, "package"]
+      sha = prow[i, "sha256"]
+      ph = prow[i, "highest_phase"]
+      if (ph == "") ph = prow[i, "phase"]
+      if (ph == "") ph = "none"
+      if (pkg == "" || pkg == "none") {
+        if (VARIANT == "debug" && prow[i, "debug_spk"] != "" && prow[i, "debug_spk"] != "none") {
+          pkg = prow[i, "debug_spk"]
+          sha = prow[i, "debug_bin_sha256"]
+        } else if (prow[i, "release_spk"] != "" && prow[i, "release_spk"] != "none") {
+          pkg = prow[i, "release_spk"]
+          sha = prow[i, "bin_sha256"]
+        }
+      }
+      abi = abi_of[plat]
+      triple = triple_of[plat]
+      tier = tier_of[plat]
+      exe_cap = (plat ~ /^windows-/) ? "bin/simple.exe" : "bin/simple"
+
+      row_state = "missing"
+      if (st == "qualified" && sha ~ /^[0-9a-f]{64}$/ && pkg != "" && pkg != "none") {
+        row_state = "qualified"
+        qcnt++
+      } else if (st ~ /^failed/) {
+        row_state = "unqualified"
+      }
+
+      blen = 0
+      if (row_state == "qualified") {
+        blen = prow[i, "byte_length"] + 0
+        if (blen <= 0 && BS_DIR != "") {
+          cmd = "wc -c < \"" BS_DIR "/" pkg "\" 2>/dev/null"
+          cmd | getline blen
+          close(cmd)
+          blen = blen + 0
+        }
+        if (blen <= 0) blen = 1
+      }
+
+      if (plat ~ ("-" abi "$")) {
+        bs_id = "simple-bootstrap-" plat "-" VARIANT
+      } else {
+        bs_id = "simple-bootstrap-" plat "-" abi "-" VARIANT
+      }
+      printf "  - id: %s\n", bs_id
+      printf "    product_id: simple-bootstrap\n"
+      printf "    profile: bootstrap\n"
+      printf "    platform: %s\n", plat
+      printf "    triple: %s\n", triple
+      printf "    abi: %s\n", abi
+      printf "    tier: %s\n", tier
+      printf "    variant: %s\n", VARIANT
+      printf "    phase: %s\n", (row_state == "qualified" ? ph : "none")
+      printf "    state: %s\n", row_state
+      printf "    withdrawn_reason: none\n"
+      printf "    superseded_by: none\n"
+      if (row_state == "qualified") {
+        printf "    asset_name: %s\n", pkg
+        printf "    asset_url: https://github.com/ormastes/simple/releases/download/%s/%s\n", BS_TAG, pkg
+        printf "    byte_length: %d\n", blen
+        printf "    sha256: %s\n", sha
+        printf "    runtime_abi: bootstrap-phase%s\n", ph
+        printf "    stdlib_id: core-%s\n", BS_VER
+        printf "    producer_digest: %s\n", sha
+        printf "    host_prerequisites: %s\n", prereqs(plat)
+        printf "    optional_tools_pin: %s\n", OPT_TOOLS
+        printf "    qualification_ref: https://github.com/ormastes/simple/releases/tag/%s\n", BS_TAG
+        printf "    cap_compiler: %s\n", exe_cap
+        printf "    cap_interpreter: none\n"
+        printf "    cap_loader: none\n"
+        printf "    cap_runtime_stdlib: lib/core\n"
+      } else {
+        printf "    asset_name: none\n"
+        printf "    asset_url: none\n"
+        printf "    byte_length: 0\n"
+        printf "    sha256: none\n"
+        printf "    runtime_abi: none\n"
+        printf "    stdlib_id: none\n"
+        printf "    producer_digest: none\n"
+        printf "    host_prerequisites: %s\n", prereqs(plat)
+        printf "    optional_tools_pin: %s\n", OPT_TOOLS
+        printf "    qualification_ref: none\n"
+        printf "    cap_compiler: none\n"
+        printf "    cap_interpreter: none\n"
+        printf "    cap_loader: none\n"
+        printf "    cap_runtime_stdlib: none\n"
+      }
+      printf "    cap_build_runner: none\n"
+      printf "    cap_test_runner: none\n"
+      printf "    cap_spm: none\n"
+      printf "    cap_scv_local: none\n"
+      printf "    cap_check_fmt_lint_doc: none\n"
+      printf "    cap_doctor: none\n"
+    }
+    print qcnt > COUNT_OUT
+    close(COUNT_OUT)
+  }' "$_eb_manifest" > "$_eb_rows_out"
+}
+
+write_manifest() {
+  _release_tag=$1
+  _version=$2
+  _channel=$3
+  _source_revision=$4
+  _variant=$5
+  _platforms_spec=$6
+  _generated_at=$7
+  _sdk_dir=$8
+  _sdk_receipts_dir=$9
+  shift 9
+  _receipts_file=$1
+  _phase_ladder_manifest=$2
+  _bootstrap_manifest=$3
+  _bootstrap_dir=$4
+  _bootstrap_tag=$5
+  _tools_manifest=$6
+  _opt_tools_pin=$7
+  _config_dir=$8
+  _out=$9
+  shift 9
+  _json_out=$1
+  _index_out=$2
+  _require_sdk=$3
+
+  [ -n "$_release_tag" ] && [ -n "$_out" ] || { usage >&2; exit 2; }
+  [ -n "$_version" ] || _version=$(derive_version "$_release_tag")
+  if [ -z "$_channel" ]; then
+    case "$_release_tag:$_version" in
+      *-rc.*|rc-*) _channel="rc" ;;
+      *) _channel="stable" ;;
+    esac
+  fi
+  if [ -z "$_source_revision" ] && command -v git >/dev/null 2>&1; then
+    _source_revision=$(git -C "$DEFAULT_SOURCE_ROOT" rev-parse HEAD 2>/dev/null || true)
+  fi
+  printf '%s\n' "$_source_revision" | grep -Eq '^[0-9a-f]{40}$' || {
+    echo "write-downloads-manifest: source_revision must be 40-hex (got '${_source_revision:-empty}')" >&2
+    exit 2
+  }
+  [ -n "$_generated_at" ] || _generated_at=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+
+  if [ "$_opt_tools_pin" = "none" ] || [ -z "$_opt_tools_pin" ]; then
+    if [ -n "$_tools_manifest" ] && [ -f "$_tools_manifest" ]; then
+      _tm_tag=$(sdn_field "$_tools_manifest" tag)
+      [ -n "$_tm_tag" ] && _opt_tools_pin="$_tm_tag"
+    fi
+  fi
+  [ -n "$_opt_tools_pin" ] || _opt_tools_pin="none"
+
+  _tmp=$(mktemp -d "${TMPDIR:-/tmp}/write-dl-manifest.XXXXXX")
+  trap 'rm -rf "$_tmp"' EXIT HUP INT TERM
+
+  _matrix_tsv="$_tmp/matrix.tsv"
+  load_platform_matrix "$_config_dir/release/downloads_contract_v1.sdn" "$_config_dir/ci_platform_tiers.sdn" > "$_matrix_tsv"
+
+  # Build selected platform list
+  _selected_tsv="$_tmp/selected.tsv"
+  : > "$_selected_tsv"
+  while IFS="$(printf '\t')" read -r _mp _mt _ma _mtier; do
+    _keep=0
+    case "$_platforms_spec" in
+      all) _keep=1 ;;
+      stable) [ "$_mtier" = "stable" ] && _keep=1 ;;
+      *)
+        case ",$_platforms_spec," in *","$_mp","*) _keep=1 ;; esac
+        ;;
+    esac
+    if [ "$_keep" -eq 1 ]; then
+      printf '%s\t%s\t%s\t%s\n' "$_mp" "$_mt" "$_ma" "$_mtier" >> "$_selected_tsv"
+    fi
+  done < "$_matrix_tsv"
+  [ -s "$_selected_tsv" ] || { echo "write-downloads-manifest: no matching platforms for '$_platforms_spec'" >&2; exit 2; }
+
+  # Collect candidate receipt files
+  _rcp_files=""
+  if [ -n "$_receipts_file" ] && [ -f "$_receipts_file" ]; then
+    _rcp_files="$_receipts_file"
+  fi
+  if [ -n "$_sdk_receipts_dir" ] && [ -d "$_sdk_receipts_dir" ]; then
+    for _rf in \
+      "$_sdk_receipts_dir/receipts.sdn" \
+      "$_sdk_receipts_dir"/*/receipts.sdn \
+      "$_sdk_receipts_dir"/sdk-qualify-*/receipts.sdn; do
+      if [ -f "$_rf" ]; then
+        _rcp_files="${_rcp_files:+$_rcp_files }$_rf"
+      fi
+    done
+  fi
+
+  _sdk_rows="$_tmp/sdk_rows.sdn"
+  _sdk_receipts="$_tmp/sdk_receipts.sdn"
+  _index_entries="$_tmp/index_entries.sdn"
+  : > "$_sdk_rows"
+  : > "$_sdk_receipts"
+  : > "$_index_entries"
+
+  _sdk_qualified=0
+  _sdk_stable_qualified=0
+  _sdk_unqualified=0
+  _sdk_missing=0
+  _selected_stable=0
+
+  while IFS="$(printf '\t')" read -r _p _triple _abi _tier; do
+    [ "$_tier" = "stable" ] && _selected_stable=$((_selected_stable + 1))
+    _prereqs=$(host_prereqs_for "$_p")
+    _spk=$(find_sdk_archive "$_sdk_dir" "$_version" "$_p" "$_variant" || true)
+
+    _row_state="missing"
+    _phase="none"
+    _asset_name="none"
+    _asset_url="none"
+    _byte_len=0
+    _sha256="none"
+    _rt_abi="none"
+    _stdlib_id="none"
+    _prod_dig="none"
+    _qual_ref="none"
+    _cap_compiler="none"
+    _cap_interp="none"
+    _cap_loader="none"
+    _cap_rt_stdlib="none"
+    _cap_build_runner="none"
+    _cap_test_runner="none"
+    _cap_spm="none"
+    _cap_scv_local="none"
+    _cap_cfld="none"
+    _cap_doctor="none"
+
+    if [ -n "$_spk" ] && [ -f "$_spk" ]; then
+      _row_state="unqualified"
+      _spk_sha=$(verify_spk_pair "$_spk" || true)
+      _inv=$(find_sdk_inventory "$_spk" "${_sdk_dir:-}" "$_p" "$_tmp" || true)
+      if [ -n "$_inv" ] && [ -f "$_inv" ]; then
+        _inv_phase=$(sdn_field "$_inv" phase)
+        _inv_rt=$(sdn_field "$_inv" runtime_abi)
+        _inv_std=$(sdn_field "$_inv" stdlib_id)
+        _inv_prod=$(sdn_field "$_inv" producer_digest)
+        _cap_compiler=$(sdn_field "$_inv" cap_compiler)
+        _cap_interp=$(sdn_field "$_inv" cap_interpreter)
+        _cap_loader=$(sdn_field "$_inv" cap_loader)
+        _cap_rt_stdlib=$(sdn_field "$_inv" cap_runtime_stdlib)
+        _cap_build_runner=$(sdn_field "$_inv" cap_build_runner)
+        _cap_test_runner=$(sdn_field "$_inv" cap_test_runner)
+        _cap_spm=$(sdn_field "$_inv" cap_spm)
+        _cap_scv_local=$(sdn_field "$_inv" cap_scv_local)
+        _cap_cfld=$(sdn_field "$_inv" cap_check_fmt_lint_doc)
+        _cap_doctor=$(sdn_field "$_inv" cap_doctor)
+        [ -n "$_inv_phase" ] && _phase="$_inv_phase"
+        [ -n "$_inv_rt" ] && _rt_abi="$_inv_rt"
+        [ -n "$_inv_std" ] && _stdlib_id="$_inv_std"
+        [ -n "$_inv_prod" ] && _prod_dig="$_inv_prod"
+
+        _caps_ok=1
+        case "$(printf '%s' "$_phase" | tr 'A-Z' 'a-z')" in
+          ''|none|0|*seed*) _caps_ok=0 ;;
+        esac
+        for _cv in "$_cap_compiler" "$_cap_interp" "$_cap_loader" "$_cap_rt_stdlib" \
+                   "$_cap_build_runner" "$_cap_test_runner" "$_cap_spm" \
+                   "$_cap_scv_local" "$_cap_cfld" "$_cap_doctor"; do
+          if [ -z "$_cv" ] || [ "$_cv" = "none" ] || [ "$_cv" = "missing" ]; then
+            _caps_ok=0
+          fi
+        done
+
+        if [ -n "$_spk_sha" ] && [ "$_caps_ok" -eq 1 ] && [ -n "$_rcp_files" ]; then
+          _matched_rcp="$_tmp/matched_${_p}.sdn"
+          # shellcheck disable=SC2086
+          if extract_matching_receipts "$_spk_sha" "$_p" "$_abi" "$_source_revision" "$_matched_rcp" $_rcp_files; then
+            _row_state="qualified"
+            _asset_name=$(basename -- "$_spk")
+            _asset_url="https://github.com/ormastes/simple/releases/download/${_release_tag}/${_asset_name}"
+            _byte_len=$(host_stat_size "$_spk")
+            _sha256="$_spk_sha"
+            _qual_ref="https://github.com/ormastes/simple/releases/tag/${_release_tag}"
+            cat "$_matched_rcp" >> "$_sdk_receipts"
+            _sdk_qualified=$((_sdk_qualified + 1))
+            [ "$_tier" = "stable" ] && _sdk_stable_qualified=$((_sdk_stable_qualified + 1))
+            cat >> "$_index_entries" <<EOF
+  - platform: $_p
+    abi: $_abi
+    profile: sdk
+    variant: $_variant
+    state: qualified
+    archive_sha256: $_sha256
+    asset_name: $_asset_name
+    asset_url: $_asset_url
+EOF
+          fi
+        fi
+      fi
+      if [ "$_row_state" != "qualified" ]; then
+        _sdk_unqualified=$((_sdk_unqualified + 1))
+        _asset_name="none"
+        _asset_url="none"
+        _byte_len=0
+        _sha256="none"
+      fi
+    else
+      # Even without .spk, if a receipt directory exists with failed receipts, mark unqualified
+      if [ -f "$_sdk_receipts_dir/$_p/receipts.sdn" ] || [ -f "$_sdk_receipts_dir/sdk-qualify-$_p/receipts.sdn" ]; then
+        _row_state="unqualified"
+        _sdk_unqualified=$((_sdk_unqualified + 1))
+      else
+        _sdk_missing=$((_sdk_missing + 1))
+      fi
+    fi
+
+    _row_id=$(row_id_for "simple-sdk" "$_p" "$_abi" "$_variant")
+    cat >> "$_sdk_rows" <<EOF
+  - id: $_row_id
+    product_id: simple-sdk
+    profile: sdk
+    platform: $_p
+    triple: $_triple
+    abi: $_abi
+    tier: $_tier
+    variant: $_variant
+    phase: $_phase
+    state: $_row_state
+    withdrawn_reason: none
+    superseded_by: none
+    asset_name: $_asset_name
+    asset_url: $_asset_url
+    byte_length: $_byte_len
+    sha256: $_sha256
+    runtime_abi: $_rt_abi
+    stdlib_id: $_stdlib_id
+    producer_digest: $_prod_dig
+    host_prerequisites: $_prereqs
+    optional_tools_pin: $_opt_tools_pin
+    qualification_ref: $_qual_ref
+    cap_compiler: ${_cap_compiler:-none}
+    cap_interpreter: ${_cap_interp:-none}
+    cap_loader: ${_cap_loader:-none}
+    cap_runtime_stdlib: ${_cap_rt_stdlib:-none}
+    cap_build_runner: ${_cap_build_runner:-none}
+    cap_test_runner: ${_cap_test_runner:-none}
+    cap_spm: ${_cap_spm:-none}
+    cap_scv_local: ${_cap_scv_local:-none}
+    cap_check_fmt_lint_doc: ${_cap_cfld:-none}
+    cap_doctor: ${_cap_doctor:-none}
+EOF
+  done < "$_selected_tsv"
+
+  _bs_rows="$_tmp/bs_rows.sdn"
+  : > "$_bs_rows"
+  _bs_qualified=0
+  _bs_source_manifest=""
+  [ -n "$_phase_ladder_manifest" ] && _bs_source_manifest="$_phase_ladder_manifest"
+  [ -z "$_bs_source_manifest" ] && [ -n "$_bootstrap_manifest" ] && _bs_source_manifest="$_bootstrap_manifest"
+  if [ -n "$_bs_source_manifest" ]; then
+    emit_bootstrap_rows_from_producer "$_bs_source_manifest" "$_matrix_tsv" "$_variant" \
+      "$_bootstrap_tag" "$_opt_tools_pin" "$_bootstrap_dir" "$_bs_rows" "$_tmp/bs_qcount"
+    _bs_qualified=$(cat "$_tmp/bs_qcount" 2>/dev/null || echo 0)
+    # Also add qualified bootstrap entries to channel index if index requested
+    awk '
+    /^  - id: simple-bootstrap-/ { in_b = 1; delete f }
+    in_b && /^  - / { line = $0; sub(/^  - /, "", line); p = index(line, ":"); if (p > 0) f[substr(line,1,p-1)] = substr(line,p+2); next }
+    in_b && /^    / {
+      line = $0; sub(/^    /, "", line); p = index(line, ":")
+      if (p > 0) {
+        k = substr(line, 1, p - 1); sub(/^[ \t]+/, "", k)
+        v = substr(line, p + 1); sub(/^[ \t]+/, "", v)
+        f[k] = v
+      }
+      if (k == "cap_doctor") {
+        if (f["state"] == "qualified") {
+          printf "  - platform: %s\n    abi: %s\n    profile: bootstrap\n    variant: %s\n    state: qualified\n    archive_sha256: %s\n    asset_name: %s\n    asset_url: %s\n",
+            f["platform"], f["abi"], f["variant"], f["sha256"], f["asset_name"], f["asset_url"]
+        }
+        in_b = 0
+      }
+    }' "$_bs_rows" >> "$_index_entries"
+  fi
+
+  _release_status="ready"
+  if [ "$_sdk_qualified" -eq 0 ] && [ "$_bs_qualified" -gt 0 ]; then
+    _release_status="bootstrap_only"
+  elif [ "$_sdk_qualified" -eq 0 ]; then
+    _release_status="unqualified"
+  elif [ "$_sdk_missing" -gt 0 ] || [ "$_sdk_unqualified" -gt 0 ] || [ "$_sdk_stable_qualified" -lt "$_selected_stable" ]; then
+    if [ "$_channel" = "rc" ]; then
+      _release_status="partial_rc"
+    else
+      _release_status="partial"
+    fi
+  fi
+
+  mkdir -p "$(dirname -- "$_out")"
+  {
+    echo "schema: simple-downloads-v1"
+    echo "release_tag: $_release_tag"
+    echo "version: $_version"
+    echo "channel: $_channel"
+    echo "source_revision: $_source_revision"
+    echo "release_status: $_release_status"
+    echo "generated_at: $_generated_at"
+    echo "provenance: github-release:ormastes/simple@${_source_revision}"
+    echo "rows:"
+    cat "$_sdk_rows"
+    cat "$_bs_rows"
+    echo "receipts:"
+    cat "$_sdk_receipts"
+  } > "$_out"
+
+  # Mandatory validator check before exiting 0
+  if [ -n "$_json_out" ]; then
+    mkdir -p "$(dirname -- "$_json_out")"
+    sh "$VALIDATOR" "$_out" --json "$_json_out"
+  else
+    sh "$VALIDATOR" "$_out"
+  fi
+
+  if [ -n "$_index_out" ]; then
+    mkdir -p "$(dirname -- "$_index_out")"
+    _manifest_sha=$(host_sha256_file "$_out" | tr 'A-F' 'a-f')
+    _manifest_asset=$(basename -- "$_out")
+    {
+      echo "schema: simple-downloads-index-v1"
+      echo "channel: $_channel"
+      echo "release_tag: $_release_tag"
+      echo "version: $_version"
+      echo "source_revision: $_source_revision"
+      echo "generated_at: $_generated_at"
+      echo "manifest_asset: $_manifest_asset"
+      echo "manifest_url: https://github.com/ormastes/simple/releases/download/${_release_tag}/${_manifest_asset}"
+      echo "manifest_sha256: $_manifest_sha"
+      echo "entries:"
+      cat "$_index_entries"
+    } > "$_index_out"
+    sh "$VALIDATOR" --index "$_index_out" --manifest "$_out"
+  fi
+
+  rm -rf "$_tmp"
+  trap - EXIT HUP INT TERM
+
+  if [ "$_require_sdk" -eq 1 ] && [ "$_sdk_qualified" -eq 0 ]; then
+    echo "write-downloads-manifest: blocked (--require-sdk set, 0 qualified SDK rows)" >&2
+    exit 1
+  fi
+  echo "PASS — write-downloads-manifest (status=$_release_status sdk_qualified=$_sdk_qualified sdk_unqualified=$_sdk_unqualified sdk_missing=$_sdk_missing bootstrap_qualified=$_bs_qualified)"
+}
+
+_make_passing_receipts() {
+  _mpr_file=$1
+  _mpr_sha=$2
+  _mpr_plat=$3
+  _mpr_abi=$4
+  _mpr_rev=$5
+  _mpr_prod=$6
+  _mpr_tag=$7
+  for _crit in identity_cli spm_install scv_build_runner native_interp_loader test_runner_sspec artifact_compat; do
+    cat >> "$_mpr_file" <<EOF
+  - archive_sha256: $_mpr_sha
+    platform: $_mpr_plat
+    abi: $_mpr_abi
+    criterion: $_crit
+    environment: ${_mpr_plat}-clean-prefix
+    source_revision: $_mpr_rev
+    producer_digest: $_mpr_prod
+    route: self-hosted-${_crit}
+    executed_count: 3
+    result: pass
+    evidence_ref: https://github.com/ormastes/simple/releases/tag/${_mpr_tag}#${_crit}
+EOF
+  done
+}
+
+_make_synthetic_sdk_spk() {
+  _mss_dir=$1
+  _mss_ver=$2
+  _mss_plat=$3
+  _mss_sha=$4
+  _mss_prod=$5
+  _mss_triple=$6
+  _mss_abi=$7
+
+  _pkg="simple-sdk-${_mss_ver}-${_mss_plat}"
+  mkdir -p "$_mss_dir/$_pkg/bin" "$_mss_dir/$_pkg/lib/core" "$_mss_dir/$_pkg/src/lib/core"
+  printf 'license\n' > "$_mss_dir/$_pkg/LICENSE"
+  printf 'notices\n' > "$_mss_dir/$_pkg/THIRD_PARTY_NOTICES.md"
+  printf '4\n' > "$_mss_dir/$_pkg/PHASE"
+  printf 'release\n' > "$_mss_dir/$_pkg/BUILD_VARIANT"
+  printf 'simple-rt-v1\n' > "$_mss_dir/$_pkg/RUNTIME_ABI"
+  _exe=""
+  case "$_mss_plat" in windows-*) _exe=".exe" ;; esac
+  cat > "$_mss_dir/$_pkg/SDK_INVENTORY.sdn" <<EOF
+schema: simple-sdk-inventory/1
+product_id: simple-sdk
+profile: sdk
+version: $_mss_ver
+platform: $_mss_plat
+triple: $_mss_triple
+abi: $_mss_abi
+tier: stable
+variant: release
+phase: 4
+runtime_abi: simple-rt-v1
+stdlib_id: core-$_mss_ver
+source_revision: $_mss_sha
+producer_digest: $_mss_prod
+cap_compiler: bin/simple${_exe}
+cap_interpreter: embedded:simple-interp
+cap_loader: embedded:loader
+cap_runtime_stdlib: lib/core
+cap_build_runner: bin/simple_build_runner${_exe}
+cap_test_runner: bin/simple_test_runner${_exe}
+cap_spm: embedded:simple-spm
+cap_scv_local: embedded:buildrunner-scv
+cap_check_fmt_lint_doc: embedded:cli
+cap_doctor: embedded:doctor
+EOF
+  tar -czf "$_mss_dir/${_pkg}.spk" -C "$_mss_dir" "$_pkg"
+  _h=$(host_sha256_file "$_mss_dir/${_pkg}.spk")
+  printf '%s  %s\n' "$_h" "${_pkg}.spk" > "$_mss_dir/${_pkg}.spk.sha256"
+  cp "$_mss_dir/$_pkg/SDK_INVENTORY.sdn" "$_mss_dir/${_pkg}.inventory.sdn"
+  printf '%s\n' "$_h"
+}
+
+run_selftest() {
+  _st_tmp=$(mktemp -d "${TMPDIR:-/tmp}/wdm-st.XXXXXX")
+  trap 'rm -rf "$_st_tmp"' EXIT HUP INT TERM
+
+  _sha="0123456789abcdef0123456789abcdef01234567"
+  _prod="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  _bs_sha="ee0cd57832eac2aadac077adc5a6bbb1ac530c5d77502de544dfd6b2abde7c61"
+
+  # 1. Bootstrap-only generation (never promotes bootstrap as sdk)
+  cat > "$_st_tmp/phase-ladder-release.sdn" <<EOF
+schema: simple-phase-ladder-prerelease-manifest-v1
+channel: rc
+tag: rc-1.0.0-rc.76
+version: 1.0.0-rc.76
+source_revision: $_sha
+release_status: ready
+platforms:
+  - platform: linux-x86_64
+    selection: selected
+    status: qualified
+    highest_phase: 1
+    handoff_rung: 1
+    source_revision: $_sha
+    latest_attempt: passed
+    latest_attempt_rung: 1
+    package: simple-bootstrap-1.0.0-rc.76-linux-x86_64.spk
+    sha256: $_bs_sha
+  - platform: windows-x86_64
+    selection: selected
+    status: missing
+    highest_phase: none
+    handoff_rung: none
+    source_revision: $_sha
+    latest_attempt: not_recorded
+    latest_attempt_rung: none
+    package: none
+    sha256: none
+EOF
+  sh "$0" \
+    --release-tag "rc-1.0.0-rc.76" \
+    --source-revision "$_sha" \
+    --platforms "linux-x86_64,windows-x86_64" \
+    --phase-ladder-manifest "$_st_tmp/phase-ladder-release.sdn" \
+    --out "$_st_tmp/bootstrap_only.sdn" \
+    --json-out "$_st_tmp/bootstrap_only.json" \
+    --index-out "$_st_tmp/bootstrap_only.index.sdn" >/dev/null
+  grep -Fq 'release_status: bootstrap_only' "$_st_tmp/bootstrap_only.sdn" || {
+    echo "SELFTEST FAIL: expected bootstrap_only status" >&2; exit 1;
+  }
+  grep -Fq 'profile: sdk' "$_st_tmp/bootstrap_only.sdn" && grep -Fq 'state: missing' "$_st_tmp/bootstrap_only.sdn" || {
+    echo "SELFTEST FAIL: expected missing sdk rows for bootstrap-only manifest" >&2; exit 1;
+  }
+
+  # 2. Partial Linux SDK generation (linux-x86_64 qualified, windows-x86_64 missing, windows-x86_64-msvc unqualified)
+  mkdir -p "$_st_tmp/partial_sdk" "$_st_tmp/partial_rcp/linux-x86_64" "$_st_tmp/partial_rcp/windows-x86_64-msvc"
+  _lin_sha=$(_make_synthetic_sdk_spk "$_st_tmp/partial_sdk" "1.0.0-rc.77" "linux-x86_64" "$_sha" "$_prod" "x86_64-unknown-linux-gnu" "gnu")
+  printf 'receipts:\n' > "$_st_tmp/partial_rcp/linux-x86_64/receipts.sdn"
+  _make_passing_receipts "$_st_tmp/partial_rcp/linux-x86_64/receipts.sdn" "$_lin_sha" "linux-x86_64" "gnu" "$_sha" "$_prod" "sdk-1.0.0-rc.77"
+  # Create an unqualified windows-x86_64-msvc spk (has spk but no passing receipts)
+  _make_synthetic_sdk_spk "$_st_tmp/partial_sdk" "1.0.0-rc.77" "windows-x86_64-msvc" "$_sha" "$_prod" "x86_64-pc-windows-msvc" "msvc" >/dev/null
+
+  sh "$0" \
+    --release-tag "sdk-1.0.0-rc.77" \
+    --source-revision "$_sha" \
+    --platforms "linux-x86_64,windows-x86_64,windows-x86_64-msvc" \
+    --sdk-dir "$_st_tmp/partial_sdk" \
+    --sdk-receipts-dir "$_st_tmp/partial_rcp" \
+    --out "$_st_tmp/partial_linux.sdn" \
+    --json-out "$_st_tmp/partial_linux.json" \
+    --index-out "$_st_tmp/partial_linux.index.sdn" >/dev/null
+  grep -Fq 'release_status: partial_rc' "$_st_tmp/partial_linux.sdn" || {
+    echo "SELFTEST FAIL: expected partial_rc status" >&2; exit 1;
+  }
+  grep -Fq 'state: qualified' "$_st_tmp/partial_linux.sdn" && \
+  grep -Fq 'state: unqualified' "$_st_tmp/partial_linux.sdn" && \
+  grep -Fq 'state: missing' "$_st_tmp/partial_linux.sdn" || {
+    echo "SELFTEST FAIL: expected qualified + unqualified + missing states in partial Linux SDK manifest" >&2; exit 1;
+  }
+
+  # 3. Two-Windows-ABI (gnu + msvc) generation with distinct receipts
+  mkdir -p "$_st_tmp/win2_sdk" "$_st_tmp/win2_rcp/windows-x86_64" "$_st_tmp/win2_rcp/windows-x86_64-msvc"
+  _wgnu_sha=$(_make_synthetic_sdk_spk "$_st_tmp/win2_sdk" "1.0.0-rc.78" "windows-x86_64" "$_sha" "$_prod" "x86_64-pc-windows-gnu" "gnu")
+  _wmsvc_sha=$(_make_synthetic_sdk_spk "$_st_tmp/win2_sdk" "1.0.0-rc.78" "windows-x86_64-msvc" "$_sha" "$_prod" "x86_64-pc-windows-msvc" "msvc")
+  printf 'receipts:\n' > "$_st_tmp/win2_rcp/windows-x86_64/receipts.sdn"
+  _make_passing_receipts "$_st_tmp/win2_rcp/windows-x86_64/receipts.sdn" "$_wgnu_sha" "windows-x86_64" "gnu" "$_sha" "$_prod" "sdk-1.0.0-rc.78"
+  printf 'receipts:\n' > "$_st_tmp/win2_rcp/windows-x86_64-msvc/receipts.sdn"
+  _make_passing_receipts "$_st_tmp/win2_rcp/windows-x86_64-msvc/receipts.sdn" "$_wmsvc_sha" "windows-x86_64-msvc" "msvc" "$_sha" "$_prod" "sdk-1.0.0-rc.78"
+
+  sh "$0" \
+    --release-tag "sdk-1.0.0-rc.78" \
+    --source-revision "$_sha" \
+    --platforms "windows-x86_64,windows-x86_64-msvc" \
+    --sdk-dir "$_st_tmp/win2_sdk" \
+    --sdk-receipts-dir "$_st_tmp/win2_rcp" \
+    --out "$_st_tmp/win2.sdn" \
+    --json-out "$_st_tmp/win2.json" \
+    --index-out "$_st_tmp/win2.index.sdn" >/dev/null
+  grep -Fq 'id: simple-sdk-windows-x86_64-gnu-release' "$_st_tmp/win2.sdn" && \
+  grep -Fq 'id: simple-sdk-windows-x86_64-msvc-release' "$_st_tmp/win2.sdn" && \
+  grep -Fq 'release_status: ready' "$_st_tmp/win2.sdn" || {
+    echo "SELFTEST FAIL: expected both Windows ABI rows qualified and release_status: ready" >&2; exit 1;
+  }
+
+  echo "PASS — write-downloads-manifest selftest (bootstrap-only, partial Linux SDK, two-Windows-ABI all validated)"
+}
+
+RELEASE_TAG=""
+VERSION=""
+CHANNEL=""
+SOURCE_REVISION=""
+VARIANT="release"
+PLATFORMS="stable"
+GENERATED_AT=""
+SDK_DIR=""
+SDK_RECEIPTS_DIR=""
+RECEIPTS_FILE=""
+PHASE_LADDER_MANIFEST=""
+BOOTSTRAP_MANIFEST=""
+BOOTSTRAP_DIR=""
+BOOTSTRAP_TAG=""
+TOOLS_MANIFEST=""
+OPT_TOOLS_PIN="none"
+CONFIG_DIR="$DEFAULT_SOURCE_ROOT/config"
+OUT=""
+JSON_OUT=""
+INDEX_OUT=""
+REQUIRE_SDK=0
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --selftest) run_selftest; exit 0 ;;
+    --release-tag) RELEASE_TAG=${2:?}; shift 2 ;;
+    --release-tag=*) RELEASE_TAG=${1#*=}; shift ;;
+    --version) VERSION=${2:?}; shift 2 ;;
+    --version=*) VERSION=${1#*=}; shift ;;
+    --channel) CHANNEL=${2:?}; shift 2 ;;
+    --channel=*) CHANNEL=${1#*=}; shift ;;
+    --source-revision) SOURCE_REVISION=${2:?}; shift 2 ;;
+    --source-revision=*) SOURCE_REVISION=${1#*=}; shift ;;
+    --variant) VARIANT=${2:?}; shift 2 ;;
+    --variant=*) VARIANT=${1#*=}; shift ;;
+    --platforms) PLATFORMS=${2:?}; shift 2 ;;
+    --platforms=*) PLATFORMS=${1#*=}; shift ;;
+    --generated-at) GENERATED_AT=${2:?}; shift 2 ;;
+    --generated-at=*) GENERATED_AT=${1#*=}; shift ;;
+    --sdk-dir) SDK_DIR=${2:?}; shift 2 ;;
+    --sdk-dir=*) SDK_DIR=${1#*=}; shift ;;
+    --sdk-receipts-dir) SDK_RECEIPTS_DIR=${2:?}; shift 2 ;;
+    --sdk-receipts-dir=*) SDK_RECEIPTS_DIR=${1#*=}; shift ;;
+    --receipts-file) RECEIPTS_FILE=${2:?}; shift 2 ;;
+    --receipts-file=*) RECEIPTS_FILE=${1#*=}; shift ;;
+    --phase-ladder-manifest) PHASE_LADDER_MANIFEST=${2:?}; shift 2 ;;
+    --phase-ladder-manifest=*) PHASE_LADDER_MANIFEST=${1#*=}; shift ;;
+    --bootstrap-manifest) BOOTSTRAP_MANIFEST=${2:?}; shift 2 ;;
+    --bootstrap-manifest=*) BOOTSTRAP_MANIFEST=${1#*=}; shift ;;
+    --bootstrap-dir) BOOTSTRAP_DIR=${2:?}; shift 2 ;;
+    --bootstrap-dir=*) BOOTSTRAP_DIR=${1#*=}; shift ;;
+    --bootstrap-tag) BOOTSTRAP_TAG=${2:?}; shift 2 ;;
+    --bootstrap-tag=*) BOOTSTRAP_TAG=${1#*=}; shift ;;
+    --tools-manifest) TOOLS_MANIFEST=${2:?}; shift 2 ;;
+    --tools-manifest=*) TOOLS_MANIFEST=${1#*=}; shift ;;
+    --optional-tools-pin) OPT_TOOLS_PIN=${2:?}; shift 2 ;;
+    --optional-tools-pin=*) OPT_TOOLS_PIN=${1#*=}; shift ;;
+    --config-dir) CONFIG_DIR=${2:?}; shift 2 ;;
+    --config-dir=*) CONFIG_DIR=${1#*=}; shift ;;
+    --out) OUT=${2:?}; shift 2 ;;
+    --out=*) OUT=${1#*=}; shift ;;
+    --json-out) JSON_OUT=${2:?}; shift 2 ;;
+    --json-out=*) JSON_OUT=${1#*=}; shift ;;
+    --index-out) INDEX_OUT=${2:?}; shift 2 ;;
+    --index-out=*) INDEX_OUT=${1#*=}; shift ;;
+    --require-sdk) REQUIRE_SDK=1; shift ;;
+    --help|-h) usage; exit 0 ;;
+    *) echo "write-downloads-manifest: unknown option '$1'" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+write_manifest \
+  "$RELEASE_TAG" "$VERSION" "$CHANNEL" "$SOURCE_REVISION" "$VARIANT" "$PLATFORMS" \
+  "$GENERATED_AT" "$SDK_DIR" "$SDK_RECEIPTS_DIR" "$RECEIPTS_FILE" \
+  "$PHASE_LADDER_MANIFEST" "$BOOTSTRAP_MANIFEST" "$BOOTSTRAP_DIR" "$BOOTSTRAP_TAG" \
+  "$TOOLS_MANIFEST" "$OPT_TOOLS_PIN" "$CONFIG_DIR" "$OUT" \
+  "$JSON_OUT" "$INDEX_OUT" "$REQUIRE_SDK"

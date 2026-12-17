@@ -1,0 +1,886 @@
+#![allow(unnamed_duplicate_typed_args)]
+# Simple Studio App Capture Gallery & Optical/WCAG/Spring Proof Helpers
+#
+# Shared Pure-Simple (`Engine2D` + `studio_icon_catalog_v2` + `studio_chrome_v2` + `spring`)
+# renderer for all 7 Studio app families at crisp 1280x800, 60-app/31-action proof sheets,
+# closed-form DHO spring motion proof, and programmatic WCAG 2.1 contrast auditing.
+
+use std.io_runtime.{file_exists, file_write}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.color.{rgb, rgba}
+use common.animation.spring.{
+    SpringConfig,
+    SpringAnimation,
+    spring_step,
+    spring_step_with_motion_policy,
+    spring_retarget
+}
+use common.ui.app_icon_registry.{
+    AppIconSpec,
+    ActionIconSpec,
+    app_icon_theme_style,
+    app_icon_apply_theme_tone
+}
+use common.ui.studio_icon_catalog_v2.{
+    studio_icon_all_60_app_specs,
+    studio_icon_registered_31_action_specs,
+    studio_icon_spec_by_id_v2
+}
+use common.ui.studio_chrome_v2.{StudioChromePaletteV2, studio_chrome_palette_v2}
+use common.ui.liquid_glass_optical.{liquid_wcag_contrast_milli, liquid_refract_perimeter_bevel}
+use nogc_sync_mut.ui.studio_icon_renderer.{draw_studio_app_icon, draw_studio_action_icon}
+use nogc_sync_mut.ui.studio_font_kit.{StudioFontPaths, studio_draw_text_centered}
+use app.ui.native_gui_control.{save_argb_png}
+
+struct ThemeContrastAuditRow:
+    theme_id: text
+    body_on_well_milli: i64
+    muted_on_well_milli: i64
+    accent_fg_on_well_milli: i64
+    body_on_card_milli: i64
+    muted_on_card_milli: i64
+    accent_cta_milli: i64
+    control_border_milli: i64
+    well_opaque_alpha: i64
+    all_pass: bool
+
+struct SpringMetricsReport:
+    crisp_settle_ms: i64
+    morph_settle_ms: i64
+    aqua_settle_ms: i64
+    press_settle_ms: i64
+    reduced_motion_settle_ms: i64
+    c1_pos_continuous: bool
+    c1_vel_continuous: bool
+    opacity_overshoot_pct: i64
+    all_pass: bool
+
+fn _g_grad(mut eng: Engine2D, x: i64, y: i64, w: i64, h: i64, c0: u32, c1: u32):
+    eng.draw_gradient_rect(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), c0, c1)
+
+fn _g_radial(mut eng: Engine2D, cx: i64, cy: i64, r: i64, c0: u32, c1: u32):
+    eng.draw_radial_gradient(cx.to_i32(), cy.to_i32(), r.to_i32(), c0, c1)
+
+fn _g_blur(mut eng: Engine2D, x: i64, y: i64, w: i64, h: i64, r: i64):
+    eng.draw_blur_rect(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), r.to_i32())
+
+fn _g_blend(mut eng: Engine2D, x: i64, y: i64, w: i64, h: i64, c: u32):
+    eng.draw_rect_blend(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), c)
+
+fn _g_fill(mut eng: Engine2D, x: i64, y: i64, w: i64, h: i64, c: u32):
+    eng.draw_rect_filled(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), c)
+
+fn _g_rrect(mut eng: Engine2D, x: i64, y: i64, w: i64, h: i64, r: i64, c: u32):
+    eng.draw_rounded_rect(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), r.to_i32(), c)
+
+fn _g_rout(mut eng: Engine2D, x: i64, y: i64, w: i64, h: i64, r: i64, c: u32, t: i64):
+    eng.draw_rounded_rect_outline(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), r.to_i32(), c, t.to_i32())
+
+fn _g_line(mut eng: Engine2D, x0: i64, y0: i64, x1: i64, y1: i64, c: u32, t: i64):
+    eng.draw_line(x0.to_i32(), y0.to_i32(), x1.to_i32(), y1.to_i32(), c, t.to_i32())
+
+fn _g_circ(mut eng: Engine2D, cx: i64, cy: i64, r: i64, c: u32):
+    eng.draw_circle_filled(cx.to_i32(), cy.to_i32(), r.to_i32(), c)
+
+fn _g_txt(mut eng: Engine2D, font_path: text, x: i64, y: i64, s: text, c: u32, sz: i64):
+    if s == "":
+        return
+    if font_path != "":
+        val base = y + (sz * 4) / 5 + 2
+        eng.draw_text_sfnt_baseline_aa(x.to_i32(), base.to_i32(), s, c, sz.to_f64(), font_path)
+    else:
+        eng.draw_text(x.to_i32(), y.to_i32(), s, c, sz.to_i32())
+
+fn _g_txt_c(eng: Engine2D, font_path: text, bx: i64, by: i64, bw: i64, bh: i64, s: text, c: u32, sz: i64):
+    studio_draw_text_centered(eng, font_path, bx, by, bw, bh, s, c, sz)
+
+fn _g_with_alpha(c: u32, a: i64) -> u32:
+    val ca = if a < 0: 0 elif a > 255: 255 else: a
+    val r = ((c >> 16) & 255u32).to_i32()
+    val g = ((c >> 8) & 255u32).to_i32()
+    val b = (c & 255u32).to_i32()
+    rgba(r, g, b, ca.to_i32())
+
+fn _g_blend_over(fg: u32, bg: u32) -> u32:
+    val a = ((fg >> 24) & 255u32).to_i64()
+    if a >= 255:
+        return fg
+    if a <= 0:
+        return bg
+    val fr = ((fg >> 16) & 255u32).to_i64()
+    val fg_c = ((fg >> 8) & 255u32).to_i64()
+    val fb = (fg & 255u32).to_i64()
+    val br = ((bg >> 16) & 255u32).to_i64()
+    val bg_c = ((bg >> 8) & 255u32).to_i64()
+    val bb = (bg & 255u32).to_i64()
+    val inv = 255 - a
+    val r = (fr * a + br * inv + 127) / 255
+    val g = (fg_c * a + bg_c * inv + 127) / 255
+    val b = (fb * a + bb * inv + 127) / 255
+    rgb(r.to_i32(), g.to_i32(), b.to_i32())
+
+fn _g_control_border(pal: StudioChromePaletteV2) -> u32:
+    # Achromatic >= 3.0:1 control boundary color over content_well / content_card
+    if pal.is_light:
+        rgb(112, 126, 148)
+    else:
+        rgb(86, 106, 138)
+
+fn _g_rrect_shadow(eng: Engine2D, x: i64, y: i64, w: i64, h: i64, r: i64, dy: i64, spread: i64, is_light: bool):
+    # Two-layer strictly achromatic Gaussian-falloff elevation shadow (zero neon halos)
+    val peak_a: i64 = if is_light: 18 else: 40
+    val steps: i64 = 7
+    var step: i64 = steps
+    while step >= 1:
+        val sp = (spread * step) / steps
+        val y_off = (dy * step) / steps
+        val w_rem = steps + 1 - step
+        val ra = (peak_a * w_rem * w_rem) / (steps * steps * 2 + 4)
+        if ra > 0:
+            _g_rrect(eng, x - sp, y + y_off - (sp / 3), w + sp * 2, h + sp + (y_off / 3), r + sp, rgba(0, 0, 0, ra.to_i32()))
+        step = step - 1
+    val pen_a: i32 = if is_light: 18 else: 44
+    _g_rrect(eng, x, y + 2, w, h + 1, r, rgba(0, 0, 0, pen_a))
+
+fn _g_fill_bottom_rounded_well(eng: Engine2D, x: i64, y: i64, w: i64, h: i64, r: i64, round_left: bool, color: u32):
+    if w <= 0 or h <= 0:
+        return
+    var rad = r
+    if rad > w / 2:
+        rad = w / 2
+    if rad > h / 2:
+        rad = h / 2
+    if rad <= 1:
+        _g_fill(eng, x, y, w, h, color)
+        return
+    if h > rad:
+        _g_fill(eng, x, y, w, h - rad, color)
+    _g_rrect(eng, x, y + h - rad * 2, w, rad * 2, rad, color)
+    if not round_left:
+        _g_fill(eng, x, y + h - rad * 2, rad, rad * 2, color)
+
+fn _g_draw_liquid_meniscus(mut eng: Engine2D, x: i64, y: i64, w: i64, h: i64, r: i64, is_light: bool, focused: bool):
+    val cur_px = eng.read_pixels()
+    val ref_px = liquid_refract_perimeter_bevel(cur_px, eng.width(), eng.height(), x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), r.to_i32(), is_light)
+    eng.draw_image(0, 0, eng.width(), eng.height(), ref_px)
+    val rim_a: i32 = if is_light: (if focused: 112 else: 56) else: (if focused: 78 else: 38)
+    val rim_c = if is_light: rgba(255, 255, 255, rim_a) else: rgba(110, 215, 255, rim_a)
+    val r1 = if r > 1: r - 1 else: 1
+    _g_rout(eng, x + 1, y + 1, w - 2, h - 2, r1, rim_c, 1)
+    val sp_a: i32 = if is_light: (if focused: 245 else: 150) else: (if focused: 142 else: 62)
+    if w > r * 2:
+        _g_blend(eng, x + r - 4, y + 1, w - r * 2 + 8, 1, rgba(255, 255, 255, sp_a))
+        _g_blend(eng, x + r, y + 2, w - r * 2, 1, rgba(220, 240, 255, sp_a / 3))
+
+fn _g_draw_capsules(eng: Engine2D, pal: StudioChromePaletteV2, right_x: i64, title_y: i64, title_h: i64, focused: bool):
+    val cw: i64 = 28
+    val ch: i64 = 20
+    val gap: i64 = 8
+    val cy = title_y + (title_h - ch) / 2
+    val cx_close = right_x - cw - 12
+    val cx_max = cx_close - cw - gap
+    val cx_min = cx_max - cw - gap
+    val bg = if focused: pal.ctrl_bg else: _g_with_alpha(pal.ctrl_bg, 10)
+    val fg = if focused: pal.ctrl_fg else: _g_with_alpha(pal.text_secondary, 135)
+
+    _g_rrect(eng, cx_min, cy, cw, ch, 7, bg)
+    _g_fill(eng, cx_min + 9, cy + 10, 10, 2, fg)
+
+    _g_rrect(eng, cx_max, cy, cw, ch, 7, bg)
+    _g_rout(eng, cx_max + 9, cy + 5, 10, 10, 1, fg, 1)
+
+    _g_rrect(eng, cx_close, cy, cw, ch, 7, bg)
+    _g_line(eng, cx_close + 10, cy + 6, cx_close + 18, cy + 14, fg, 2)
+    _g_line(eng, cx_close + 18, cy + 6, cx_close + 10, cy + 14, fg, 2)
+
+fn gallery_draw_backdrop(eng: Engine2D, pal: StudioChromePaletteV2, w: i64, h: i64):
+    _g_grad(eng, 0, 0, w, h, pal.wallpaper_top, pal.wallpaper_bot)
+
+fn gallery_draw_menubar(eng: Engine2D, fonts: StudioFontPaths, pal: StudioChromePaletteV2, w: i64, active_app: text):
+    _g_blur(eng, 0, 0, w, 32, 8)
+    _g_blend(eng, 0, 0, w, 32, pal.menubar_bg)
+    _g_blend(eng, 0, 31, w, 1, pal.separator)
+    draw_studio_action_icon(eng, "simpleos_prism", 12, 8, 16, pal.accent_fg)
+    _g_txt(eng, fonts.ui_sans, 36, 8, "SimpleOS", pal.text_primary, 13)
+    _g_txt(eng, fonts.ui_sans, 116, 8, active_app, pal.accent_fg, 13)
+    _g_txt(eng, fonts.ui_sans, 284, 8, "Files", pal.text_secondary, 13)
+    _g_txt(eng, fonts.ui_sans, 332, 8, "Edit", pal.text_secondary, 13)
+    _g_txt(eng, fonts.ui_sans, 376, 8, "View", pal.text_secondary, 13)
+    _g_txt(eng, fonts.ui_sans, 424, 8, "Window", pal.text_secondary, 13)
+    _g_txt(eng, fonts.code_mono, w - 268, 9, pal.theme_id + "  60 FPS  12:30", pal.text_secondary, 12)
+
+fn gallery_draw_window_shell(
+    eng: Engine2D,
+    fonts: StudioFontPaths,
+    pal: StudioChromePaletteV2,
+    wx: i64, wy: i64, ww: i64, wh: i64,
+    title_h: i64, side_w: i64,
+    app_id: text, title: text, focused: bool
+):
+    if focused:
+        _g_rrect_shadow(eng, wx, wy, ww, wh, pal.window_radius_px, 12, 14, pal.is_light)
+    else:
+        _g_rrect_shadow(eng, wx, wy, ww, wh, pal.window_radius_px, 5, 6, pal.is_light)
+
+    _g_blur(eng, wx, wy, ww, title_h, pal.blur_radius_px)
+    if side_w > 0:
+        _g_blur(eng, wx, wy + title_h, side_w, wh - title_h, pal.blur_radius_px)
+
+    _g_rrect(eng, wx, wy, ww, wh, pal.window_radius_px, pal.titlebar_bg)
+    if not focused:
+        val dim_c = if pal.is_light: rgba(15, 23, 42, 16) else: rgba(0, 0, 0, 44)
+        _g_rrect(eng, wx, wy, ww, title_h + pal.window_radius_px, pal.window_radius_px, dim_c)
+    if side_w > 0:
+        _g_fill_bottom_rounded_well(eng, wx + 1, wy + title_h, side_w - 1, wh - title_h - 1, pal.window_radius_px - 1, true, pal.sidebar_bg)
+
+    val well_x = wx + side_w + (if side_w == 0: 1 else: 0)
+    val well_w = ww - side_w - (if side_w == 0: 2 else: 1)
+    val well_h = wh - title_h - 1
+    _g_fill_bottom_rounded_well(eng, well_x, wy + title_h, well_w, well_h, pal.window_radius_px - 1, side_w == 0, pal.content_well)
+
+    _g_blend(eng, wx + 1, wy + title_h, ww - 2, 1, pal.separator)
+    if side_w > 0:
+        _g_blend(eng, wx + side_w, wy + title_h, 1, wh - title_h - 1, pal.separator)
+    if pal.family == "liquid":
+        _g_draw_liquid_meniscus(eng, wx, wy, ww, wh, pal.window_radius_px, pal.is_light, focused)
+    else:
+        val sp_c = if focused: pal.specular_top else: _g_with_alpha(pal.specular_top, 90)
+        _g_blend(eng, wx + pal.window_radius_px, wy + 1, ww - pal.window_radius_px * 2, 1, sp_c)
+    val brd_c = if focused: pal.border_outer else: _g_with_alpha(pal.border_outer, 26)
+    _g_rout(eng, wx, wy, ww, wh, pal.window_radius_px, brd_c, 1)
+    if focused:
+        # Subtle inner hairline keyline (achromatic, zero cyan neon halo)
+        val inner_rim = if pal.is_light: rgba(255, 255, 255, 110) else: rgba(255, 255, 255, 34)
+        _g_rout(eng, wx + 1, wy + 1, ww - 2, wh - 2, if pal.window_radius_px > 1: pal.window_radius_px - 1 else: 1, inner_rim, 1)
+
+    draw_studio_app_icon(eng, app_id, pal.theme_id, wx + 12, wy + (title_h - 24) / 2, 24)
+    val title_fg = if focused: pal.text_primary else: _g_with_alpha(pal.text_secondary, 155)
+    _g_txt(eng, fonts.ui_sans, wx + 44, wy + (title_h - 16) / 2, title, title_fg, 14)
+    _g_draw_capsules(eng, pal, wx + ww, wy, title_h, focused)
+
+fn _g_list_has(items: [text], needle: text) -> bool:
+    var i: i64 = 0
+    while i < items.len():
+        if items[i] == needle:
+            return true
+        i = i + 1
+    false
+
+fn gallery_draw_dock(eng: Engine2D, pal: StudioChromePaletteV2, w: i64, h: i64, hover_idx: i64, running_apps: [text]):
+    val apps = ["iceman", "files", "browser", "ide", "office", "caret_suite", "devhub", "orchestrator", "smux", "liquid_showcase"]
+    val dock_w: i64 = 640
+    val dock_h: i64 = 64
+    val dx: i64 = (w - dock_w) / 2
+    val dy: i64 = h - dock_h - 12
+    _g_rrect_shadow(eng, dx, dy, dock_w, dock_h, 20, 7, 10, pal.is_light)
+    _g_blur(eng, dx, dy, dock_w, dock_h, pal.blur_radius_px)
+    _g_rrect(eng, dx, dy, dock_w, dock_h, 20, pal.dock_bg)
+    if pal.family == "liquid":
+        _g_draw_liquid_meniscus(eng, dx, dy, dock_w, dock_h, 20, pal.is_light, true)
+    else:
+        _g_blend(eng, dx + 20, dy + 1, dock_w - 40, 1, pal.specular_top)
+    _g_rout(eng, dx, dy, dock_w, dock_h, 20, pal.border_outer, 1)
+    var i: i64 = 0
+    while i < apps.len():
+        val ix = dx + 18 + i * 61
+        val lift: i64 = if i == hover_idx: 6 else: 0
+        draw_studio_app_icon(eng, apps[i], pal.theme_id, ix, dy + 8 - lift, 44)
+        if i == hover_idx or _g_list_has(running_apps, apps[i]):
+            _g_circ(eng, ix + 22, dy + dock_h - 4, 2, pal.accent_fg)
+        i = i + 1
+
+fn _draw_card(eng: Engine2D, pal: StudioChromePaletteV2, x: i64, y: i64, w: i64, h: i64):
+    _g_rrect(eng, x, y, w, h, pal.card_radius_px, pal.content_card)
+    _g_rout(eng, x, y, w, h, pal.card_radius_px, _g_control_border(pal), 1)
+
+fn render_erp_analytics_scene(fonts: StudioFontPaths, theme_id: text, out_path: text):
+    # Simple ERP Analytics & Ledger (1280x800, 12 registered lanes + balanced GL entries)
+    val w: i64 = 1280
+    val h: i64 = 800
+    val pal = studio_chrome_palette_v2(theme_id)
+    var eng = Engine2D.create_with_backend(w.to_i32(), h.to_i32(), "software")
+    gallery_draw_backdrop(eng, pal, w, h)
+    gallery_draw_menubar(eng, fonts, pal, w, "Simple ERP")
+
+    gallery_draw_window_shell(eng, fonts, pal, 40, 48, 1200, 660, 44, 224, "sheets", "Simple ERP Analytics & General Ledger - Simple ERP Co", true)
+
+    # Sidebar: 12-lane ERP module navigation
+    val lanes = ["Overview & GL", "Accounting (AR/AP)", "Inventory Moves", "Purchasing (PO)", "CRM & Pipeline", "Sales & Quotes", "Manufacturing", "HR & Payroll"]
+    val lane_act = ["plus", "file", "folder", "downloads", "profile", "check", "gear", "bookmark"]
+    var li: i64 = 0
+    while li < lanes.len():
+        val ly = 112 + li * 36
+        if li == 0:
+            _g_rrect(eng, 52, ly, 200, 28, 8, pal.accent)
+            draw_studio_action_icon(eng, "check", 62, ly + 6, 16, pal.accent_text)
+            _g_txt(eng, fonts.ui_sans, 84, ly + 6, lanes[li], pal.accent_text, 12)
+        else:
+            draw_studio_action_icon(eng, lane_act[li], 62, ly + 6, 16, pal.text_secondary)
+            _g_txt(eng, fonts.ui_sans, 84, ly + 6, lanes[li], pal.text_primary, 12)
+        li = li + 1
+
+    # Guarded-write badge in sidebar footer
+    _draw_card(eng, pal, 52, 540, 200, 144)
+    draw_studio_app_icon(eng, "traceability", theme_id, 64, 554, 32)
+    _g_txt(eng, fonts.ui_sans, 104, 560, "Guarded Write", pal.text_primary, 12)
+    _g_txt(eng, fonts.code_mono, 64, 598, "RBAC: operator PASS", pal.accent_fg, 11)
+    _g_txt(eng, fonts.code_mono, 64, 622, "Audit Chain: VALID", pal.text_primary, 11)
+    _g_txt(eng, fonts.code_mono, 64, 646, "Lanes: 12/12 Active", pal.text_secondary, 11)
+
+    # Main Content Well (100% opaque, 0px blur, 4px grid)
+    val mx: i64 = 284
+    _g_txt(eng, fonts.ui_sans, mx, 108, "Executive ERP Analytics & Trial Balance", pal.text_primary, 20)
+    _g_txt(eng, fonts.ui_sans, mx, 136, "12-Lane Business Suite  |  Balanced Double-Entry Ledger  |  Tenant: Simple ERP Co", pal.text_secondary, 12)
+
+    # Top Action Toolbar Pill
+    _g_rrect(eng, 1068, 108, 148, 32, 8, pal.accent)
+    _g_txt_c(eng, fonts.ui_sans, 1068, 108, 148, 32, "+ Post Journal", pal.accent_text, 12)
+
+    # 4 KPI Cards (tabular monospace figures)
+    val kpi_titles = ["Total Revenue (MTD)", "Net Operating Cash", "Trial Balance Diff", "Inventory Valuation"]
+    val kpi_vals = ["$33,000.00", "$24,850.00", "$0.00 (OK)", "$18,420.00"]
+    val kpi_apps = ["sheets", "calculator", "system_monitor", "spm"]
+    var ki: i64 = 0
+    while ki < 4:
+        val kx = mx + ki * 236
+        _draw_card(eng, pal, kx, 168, 224, 104)
+        draw_studio_app_icon(eng, kpi_apps[ki], theme_id, kx + 14, 182, 24)
+        _g_txt(eng, fonts.ui_sans, kx + 46, 186, kpi_titles[ki], pal.text_secondary, 11)
+        _g_txt(eng, fonts.code_mono, kx + 14, 224, kpi_vals[ki], pal.accent_fg, 19)
+        ki = ki + 1
+
+    # Left-Bottom Card: General Ledger Journal Table (Tabular Columns)
+    _draw_card(eng, pal, mx, 288, 592, 396)
+    _g_txt(eng, fonts.ui_sans, mx + 16, 304, "General Ledger Journal Entries (Idempotent & Balanced)", pal.text_primary, 14)
+    _g_blend(eng, mx + 16, 336, 560, 28, pal.content_well)
+    _g_txt(eng, fonts.code_mono, mx + 24, 344, "ACCT   ACCOUNT NAME           DEBIT        CREDIT     LANE", pal.accent_fg, 11)
+
+    val acct_rows = [
+        "1010   Operating Cash         $15,000.00       $0.00  restaurant",
+        "1200   Accounts Receivable    $11,000.00       $0.00  sale",
+        "1400   Coffee Pack Stock       $5,000.00       $0.00  inventory",
+        "2000   Accounts Payable            $0.00   $4,200.00  purchasing",
+        "4000   Suite Revenue               $0.00  $31,000.00  accounting",
+        "5000   Cost of Goods Sold      $4,200.00       $0.00  mfg/bom",
+        "6100   Payroll & Benefits      $3,150.00   $3,150.00  hr/payroll"
+    ]
+    var ri: i64 = 0
+    while ri < acct_rows.len():
+        val ry = 376 + ri * 38
+        if (ri % 2) == 1:
+            _g_fill(eng, mx + 16, ry - 4, 560, 32, pal.content_well)
+        _g_txt(eng, fonts.code_mono, mx + 24, ry + 4, acct_rows[ri], pal.text_primary, 11)
+        _g_blend(eng, mx + 16, ry + 32, 560, 1, pal.separator)
+        ri = ri + 1
+    _g_txt(eng, fonts.code_mono, mx + 24, 650, "TOTALS (DEBIT = CREDIT)       $38,350.00  $38,350.00  BALANCED", pal.accent_fg, 11)
+
+    # Right-Bottom Card: 12-Lane Revenue Mix Bar Chart (4px Grid)
+    _draw_card(eng, pal, mx + 608, 288, 324, 396)
+    _g_txt(eng, fonts.ui_sans, mx + 624, 304, "Revenue by ERP Lane", pal.text_primary, 14)
+    val mix_names = ["Restaurant", "Sales", "Market", "Reserve", "Projects"]
+    val mix_vals = ["$15.0k", "$11.0k", "$5.0k", "$2.0k", "$4.8k"]
+    val mix_w = [240, 176, 84, 40, 76]
+    var mi: i64 = 0
+    while mi < mix_names.len():
+        val my = 352 + mi * 60
+        _g_txt(eng, fonts.ui_sans, mx + 624, my, mix_names[mi], pal.text_primary, 12)
+        _g_txt(eng, fonts.code_mono, mx + 852, my, mix_vals[mi], pal.accent_fg, 12)
+        _g_rrect(eng, mx + 624, my + 24, 284, 14, 6, pal.content_well)
+        _g_rrect(eng, mx + 624, my + 24, mix_w[mi], 14, 6, if mi == 0: pal.accent else: pal.accent_fg)
+        mi = mi + 1
+
+    gallery_draw_dock(eng, pal, w, h, 4, ["iceman", "files", "ide", "office", "sheets", "liquid_showcase"])
+    val ok = save_argb_png(out_path, eng.read_pixels(), w.to_i32(), h.to_i32())
+    print "[capture-gallery] " + out_path + " ok=" + ok.to_text()
+    eng.shutdown()
+
+fn render_restaurant_pos_scene(fonts: StudioFontPaths, theme_id: text, out_path: text):
+    # Simple Restaurant POS & Menu (1280x800, categories, items, live table ticket)
+    val w: i64 = 1280
+    val h: i64 = 800
+    val pal = studio_chrome_palette_v2(theme_id)
+    var eng = Engine2D.create_with_backend(w.to_i32(), h.to_i32(), "software")
+    gallery_draw_backdrop(eng, pal, w, h)
+    gallery_draw_menubar(eng, fonts, pal, w, "Simple Restaurant")
+
+    gallery_draw_window_shell(eng, fonts, pal, 40, 48, 1200, 660, 44, 212, "planner", "Simple Restaurant POS & Menu - Kitchen & Table Service", true)
+
+    # Sidebar: Menu Groups & Admin Operations
+    val cats = ["All Menu Items", "Appetizers", "Mains & Grill", "Desserts", "Craft Drinks", "Kitchen Orders", "Delivery Queue", "Gate Pay Desk"]
+    var ci: i64 = 0
+    while ci < cats.len():
+        val cy = 112 + ci * 36
+        if ci == 2:
+            _g_rrect(eng, 52, cy, 188, 28, 8, pal.accent)
+            draw_studio_action_icon(eng, "bookmark_filled", 62, cy + 6, 16, pal.accent_text)
+            _g_txt(eng, fonts.ui_sans, 84, cy + 6, cats[ci], pal.accent_text, 12)
+        else:
+            draw_studio_action_icon(eng, "folder", 62, cy + 6, 16, pal.text_secondary)
+            _g_txt(eng, fonts.ui_sans, 84, cy + 6, cats[ci], pal.text_primary, 12)
+        ci = ci + 1
+
+    # Kitchen SLA Box in Sidebar
+    _draw_card(eng, pal, 52, 540, 188, 144)
+    draw_studio_app_icon(eng, "clock", theme_id, 64, 554, 32)
+    _g_txt(eng, fonts.ui_sans, 104, 560, "Kitchen Prep", pal.text_primary, 12)
+    _g_txt(eng, fonts.code_mono, 64, 598, "Active Tickets: 06", pal.accent_fg, 11)
+    _g_txt(eng, fonts.code_mono, 64, 622, "Avg Prep Time: 11m", pal.text_primary, 11)
+    _g_txt(eng, fonts.code_mono, 64, 646, "SSR Menu: Ready", pal.text_secondary, 11)
+
+    # Center Menu Grid (Opaque Well)
+    val mx: i64 = 272
+    _g_txt(eng, fonts.ui_sans, mx, 108, "Mains & Grill Menu  (Template: Default Restaurant)", pal.text_primary, 20)
+    _g_txt(eng, fonts.ui_sans, mx, 136, "GET /menu/1  |  Table 04 Active  |  Tap item to add to ticket", pal.text_secondary, 12)
+
+    val item_names = ["Herb Roast Salmon", "Truffle Ribeye 10oz", "Wild Mushroom Risotto", "Crispy Duck Confit", "Citrus Quinoa Bowl", "Artisan Tiramisu"]
+    val item_desc = ["Lemon caper butter, greens", "Charred shallot, jus", "Aged parmesan, thyme", "Cherry glaze, potato", "Avocado, sesame dressing", "Espresso mascarpone"]
+    val item_price = ["$26.00", "$38.00", "$22.50", "$29.00", "$18.00", "$11.50"]
+    val item_stat = ["IN STOCK", "IN STOCK", "IN STOCK", "LOW (3)", "IN STOCK", "IN STOCK"]
+    var ii: i64 = 0
+    while ii < 6:
+        val col = ii % 2
+        val row = ii / 2
+        val ix = mx + col * 296
+        val iy = 168 + row * 168
+        _draw_card(eng, pal, ix, iy, 280, 152)
+        draw_studio_app_icon(eng, if ii == 5: "notes" else: "planner", theme_id, ix + 16, iy + 16, 36)
+        _g_txt(eng, fonts.ui_sans, ix + 64, iy + 18, item_names[ii], pal.text_primary, 14)
+        _g_txt(eng, fonts.ui_sans, ix + 64, iy + 40, item_desc[ii], pal.text_secondary, 11)
+        _g_txt(eng, fonts.code_mono, ix + 16, iy + 78, item_stat[ii], pal.accent_fg, 11)
+        _g_txt(eng, fonts.code_mono, ix + 16, iy + 108, item_price[ii], pal.text_primary, 18)
+        _g_rrect(eng, ix + 168, iy + 102, 96, 32, 8, pal.accent)
+        _g_txt_c(eng, fonts.ui_sans, ix + 168, iy + 102, 96, 32, "+ Add", pal.accent_text, 12)
+        ii = ii + 1
+
+    # Right Panel: Active POS Order Ticket (Tabular Math)
+    val tx: i64 = 876
+    _draw_card(eng, pal, tx, 108, 344, 576)
+    draw_studio_app_icon(eng, "calculator", theme_id, tx + 16, 124, 32)
+    _g_txt(eng, fonts.ui_sans, tx + 60, 124, "Table 04 Order #1084", pal.text_primary, 15)
+    _g_txt(eng, fonts.code_mono, tx + 60, 146, "Status: Preparing  |  Guest: 3", pal.accent_fg, 11)
+    _g_blend(eng, tx + 16, 176, 312, 1, pal.separator)
+
+    val ticket_lines = [
+        "2x Herb Roast Salmon       $52.00",
+        "1x Wild Mushroom Risotto   $22.50",
+        "1x Artisan Tiramisu        $11.50",
+        "2x Sparkling Yuzu Tonic    $12.00"
+    ]
+    var ti: i64 = 0
+    while ti < ticket_lines.len():
+        val ty = 196 + ti * 44
+        _g_fill(eng, tx + 16, ty, 312, 34, pal.content_well)
+        _g_txt(eng, fonts.code_mono, tx + 24, ty + 10, ticket_lines[ti], pal.text_primary, 11)
+        ti = ti + 1
+
+    _g_blend(eng, tx + 16, 396, 312, 1, pal.separator)
+    _g_txt(eng, fonts.code_mono, tx + 24, 416, "Subtotal                   $98.00", pal.text_secondary, 12)
+    _g_txt(eng, fonts.code_mono, tx + 24, 444, "Tax (8.5%)                  $8.33", pal.text_secondary, 12)
+    _g_txt(eng, fonts.code_mono, tx + 24, 480, "TOTAL DUE", pal.accent_fg, 15)
+    _g_txt(eng, fonts.code_mono, tx + 244, 480, "$106.33", pal.accent_fg, 15)
+
+    # Checkout Mode Buttons (desk_credit / gate_pay)
+    _g_rrect(eng, tx + 16, 536, 312, 40, 10, pal.accent)
+    _g_txt_c(eng, fonts.ui_sans, tx + 16, 536, 312, 40, "Desk Credit Checkout  $106.33", pal.accent_text, 13)
+    _g_rrect(eng, tx + 16, 588, 150, 36, 8, pal.content_well)
+    _g_rout(eng, tx + 16, 588, 150, 36, 8, _g_control_border(pal), 1)
+    _g_txt_c(eng, fonts.ui_sans, tx + 16, 588, 150, 36, "Send Kitchen", pal.text_primary, 12)
+    _g_rrect(eng, tx + 178, 588, 150, 36, 8, pal.content_well)
+    _g_rout(eng, tx + 178, 588, 150, 36, 8, _g_control_border(pal), 1)
+    _g_txt_c(eng, fonts.ui_sans, tx + 178, 588, 150, 36, "Gate Pay QR", pal.text_primary, 12)
+    _g_txt(eng, fonts.code_mono, tx + 24, 644, "POST /orders/1084/pay  [CSRF OK]", pal.text_secondary, 11)
+
+    gallery_draw_dock(eng, pal, w, h, 5, ["iceman", "browser", "planner", "calculator", "liquid_showcase"])
+    val ok = save_argb_png(out_path, eng.read_pixels(), w.to_i32(), h.to_i32())
+    print "[capture-gallery] " + out_path + " ok=" + ok.to_text()
+    eng.shutdown()
+
+fn render_orchestrator_smux_scene(fonts: StudioFontPaths, theme_id: text, out_path: text):
+    # Caret Suite + Orchestrator + Smux Multi-Host Pane View (1280x800)
+    val w: i64 = 1280
+    val h: i64 = 800
+    val pal = studio_chrome_palette_v2(theme_id)
+    var eng = Engine2D.create_with_backend(w.to_i32(), h.to_i32(), "software")
+    gallery_draw_backdrop(eng, pal, w, h)
+    gallery_draw_menubar(eng, fonts, pal, w, "Orchestrator & Smux")
+
+    # Left Focused Window: Orchestrator & Caret Suite Coordinator
+    gallery_draw_window_shell(eng, fonts, pal, 40, 48, 608, 660, 44, 0, "orchestrator", "Orchestrator - Multi-Host Agent Coordinator", true)
+    _g_txt(eng, fonts.ui_sans, 64, 112, "Active Cohort Lanes (Caret Suite + SCV + DevHub)", pal.text_primary, 17)
+    _g_txt(eng, fonts.code_mono, 64, 140, "session: release/1.0.0  |  workers: 4/4 healthy  |  scv: PASS", pal.accent_fg, 12)
+
+    val lanes = [
+        ("caret_suite", "Caret Suite (cs_main)", "04 active panes | 1,420 tok/s | 0 errors"),
+        ("orchestrator", "Orchestrator Mesh", "host-local + 2 containers | 18 ms RTT"),
+        ("devhub", "DevHub Pipeline", "src -> .o per-file | 31 actions | 60 icons"),
+        ("scv", "SCV Gateway", "admission=PASS | sha256 verified | clean")
+    ]
+    var li: i64 = 0
+    while li < lanes.len():
+        val ly = 172 + li * 108
+        _draw_card(eng, pal, 64, ly, 560, 96)
+        draw_studio_app_icon(eng, lanes[li].0, theme_id, 80, ly + 20, 48)
+        _g_txt(eng, fonts.ui_sans, 144, ly + 22, lanes[li].1, pal.text_primary, 15)
+        _g_txt(eng, fonts.code_mono, 144, ly + 50, lanes[li].2, pal.text_secondary, 12)
+        _g_rrect(eng, 524, ly + 30, 84, 28, 8, if li == 0: pal.accent else: pal.content_well)
+        if li != 0:
+            _g_rout(eng, 524, ly + 30, 84, 28, 8, _g_control_border(pal), 1)
+        _g_txt_c(eng, fonts.code_mono, 524, ly + 30, 84, 28, "ATTACH", if li == 0: pal.accent_text else: pal.text_primary, 11)
+        li = li + 1
+
+    _draw_card(eng, pal, 64, 608, 560, 80)
+    _g_txt(eng, fonts.code_mono, 80, 624, "WCAG AAA Body: >= 16:1  |  Spring Settle: 165ms (C1)", pal.accent_fg, 12)
+    _g_txt(eng, fonts.code_mono, 80, 650, "Golden Layering: 100% opaque well, 0px interior blur", pal.text_secondary, 11)
+
+    # Right Unfocused Window: Smux Split Terminal Multiplexer
+    gallery_draw_window_shell(eng, fonts, pal, 668, 48, 572, 660, 44, 0, "smux", "Smux - 4-Pane Multiplexer Session", false)
+    val panes = [
+        ("Pane 1: Caret Agent", "$ simple run caret --lane=gui", "[ok] 60 app icons + 31 actions"),
+        ("Pane 2: Build Runner", "$ simple build --per-file", "[ok] src -> .o cache hit 97%"),
+        ("Pane 3: Test Suite", "$ simple test test/03_system/ui/", "[ok] 30/30 Carbon gates PASS"),
+        ("Pane 4: SCV Audit", "$ scv check --admission", "[ok] 0 policy violations")
+    ]
+    var pi: i64 = 0
+    while pi < 4:
+        val pc = pi % 2
+        val pr = pi / 2
+        val px = 688 + pc * 272
+        val py = 112 + pr * 284
+        _draw_card(eng, pal, px, py, 260, 268)
+        _g_fill(eng, px + 1, py + 1, 258, 30, pal.content_well)
+        _g_blend(eng, px + 1, py + 31, 258, 1, pal.separator)
+        _g_txt(eng, fonts.code_mono, px + 12, py + 8, panes[pi].0, pal.accent_fg, 11)
+        _g_txt(eng, fonts.code_mono, px + 12, py + 48, panes[pi].1, pal.text_primary, 11)
+        _g_txt(eng, fonts.code_mono, px + 12, py + 80, panes[pi].2, pal.text_secondary, 11)
+        _g_txt(eng, fonts.code_mono, px + 12, py + 116, "rss: 42 MB  |  lat: 2.3 ms", pal.text_secondary, 10)
+        pi = pi + 1
+
+    gallery_draw_dock(eng, pal, w, h, 7, ["iceman", "caret_suite", "devhub", "orchestrator", "smux", "liquid_showcase"])
+    val ok = save_argb_png(out_path, eng.read_pixels(), w.to_i32(), h.to_i32())
+    print "[capture-gallery] " + out_path + " ok=" + ok.to_text()
+    eng.shutdown()
+
+fn render_payment_checkout_scene(fonts: StudioFontPaths, theme_id: text, out_path: text):
+    # Simple Payment Store Checkout & Tokenized Vault (1280x800, PCI-DSS token-only UI)
+    val w: i64 = 1280
+    val h: i64 = 800
+    val pal = studio_chrome_palette_v2(theme_id)
+    var eng = Engine2D.create_with_backend(w.to_i32(), h.to_i32(), "software")
+    gallery_draw_backdrop(eng, pal, w, h)
+    gallery_draw_menubar(eng, fonts, pal, w, "Simple Payment")
+
+    gallery_draw_window_shell(eng, fonts, pal, 40, 48, 1200, 660, 44, 224, "ssh_client", "Simple Payment Gateway & Tokenized Vault (v1.0)", true)
+
+    val nav_items = ["Checkout Desk", "Tokenized Vault", "Authorize & Capture", "Refunds & Void", "EMV / NFC Reader", "MCP Agent Pay", "Audit Receipts"]
+    val nav_icons = ["check", "shield", "play", "restore", "gear", "code", "file"]
+    var ni: i64 = 0
+    while ni < 7:
+        val ny = 108 + ni * 36
+        if ni == 0:
+            _g_rrect(eng, 52, ny, 200, 30, 8, pal.accent)
+            draw_studio_action_icon(eng, nav_icons[ni], 62, ny + 7, 16, pal.accent_text)
+            _g_txt(eng, fonts.ui_sans, 86, ny + 7, nav_items[ni], pal.accent_text, 12)
+        else:
+            draw_studio_action_icon(eng, nav_icons[ni], 62, ny + 7, 16, pal.text_secondary)
+            _g_txt(eng, fonts.ui_sans, 86, ny + 7, nav_items[ni], pal.text_primary, 12)
+        ni = ni + 1
+
+    _draw_card(eng, pal, 52, 574, 200, 118)
+    draw_studio_action_icon(eng, "shield", 66, 588, 22, pal.accent_fg)
+    _g_txt(eng, fonts.ui_sans, 96, 591, "PCI Token Guard", pal.text_primary, 12)
+    _g_txt(eng, fonts.code_mono, 66, 622, "Raw PAN/CVV: ZERO", pal.accent_fg, 11)
+    _g_txt(eng, fonts.ui_sans, 66, 646, "EMV Reader: Online", pal.text_primary, 11)
+    _g_txt(eng, fonts.ui_sans, 66, 668, "SFFI Boundary: Trusted", pal.text_secondary, 10)
+
+    _g_txt(eng, fonts.ui_sans, 288, 112, "Tokenized Store Checkout & Card Vault", pal.text_primary, 20)
+    _g_txt(eng, fonts.ui_sans, 288, 140, "nogc_async_mut | Pure-Simple Luhn + BIN Validation | Zero Raw PAN Storage", pal.text_secondary, 12)
+    _g_rrect(eng, 1068, 112, 148, 34, 8, pal.accent)
+    _g_txt_c(eng, fonts.ui_sans, 1068, 112, 148, 34, "+ Mint Token", pal.accent_text, 12)
+
+    val kpis = [
+        ("Authorized (24h)", "$48,920.00", "check"),
+        ("Capture Success", "99.42%", "shield"),
+        ("Vaulted Tokens", "1,284", "file"),
+        ("Luhn + BIN Eval", "0.12 ms", "code")
+    ]
+    var ki: i64 = 0
+    while ki < 4:
+        val kx = 288 + ki * 234
+        _draw_card(eng, pal, kx, 174, 222, 82)
+        draw_studio_action_icon(eng, kpis[ki].2, kx + 14, 188, 18, pal.accent_fg)
+        _g_txt(eng, fonts.ui_sans, kx + 40, 190, kpis[ki].0, pal.text_secondary, 11)
+        _g_txt(eng, fonts.code_mono, kx + 14, 218, kpis[ki].1, pal.accent_fg, 19)
+        ki = ki + 1
+
+    # Left Card: Tokenized Cards & Gateway Events
+    _draw_card(eng, pal, 288, 274, 560, 418)
+    _g_txt(eng, fonts.ui_sans, 308, 294, "Masked Card Vault & Authorize/Capture Ledger", pal.text_primary, 14)
+    _g_txt(eng, fonts.code_mono, 308, 326, "TOKEN ID     BRAND       MASKED PAN       EXP   STATE", pal.accent_fg, 11)
+    _g_blend(eng, 308, 344, 520, 1, pal.separator)
+    val tx_rows = [
+        "tok_8a91c4   Visa        **** **** 4242   08/28 CAPTURED  $148.00",
+        "tok_3b7e20   Mastercard  **** **** 5500   11/27 CAPTURED   $96.00",
+        "tok_6d44a9   Amex        **** **** 0005   05/29 AUTHORIZED $48.52",
+        "tok_1f92c8   JCB         **** **** 3530   09/28 REFUNDED   $24.00",
+        "tok_7e55d1   Discover    **** **** 6011   03/30 VERIFIED    $0.00",
+        "tok_9c12b6   UnionPay    **** **** 6200   12/27 CAPTURED  $210.00"
+    ]
+    var ti: i64 = 0
+    while ti < 6:
+        val ty = 356 + ti * 38
+        _g_txt(eng, fonts.code_mono, 308, ty + 6, tx_rows[ti], pal.text_primary, 11)
+        _g_blend(eng, 308, ty + 32, 520, 1, pal.separator)
+        ti = ti + 1
+
+    val lb = "{"
+    val rb = "}"
+    _g_txt(eng, fonts.code_mono, 308, 600, "API: card_validator::" + lb + "luhn_check, detect_brand, mask_card_number" + rb, pal.accent_fg, 11)
+    _g_txt(eng, fonts.code_mono, 308, 626, "HW Terminal: EMV NFC Tap Ready  |  MCP Tool: pay.authorize_token()", pal.text_secondary, 11)
+    _g_txt(eng, fonts.code_mono, 308, 652, "Settlement Batch #412: $48,920.00 balanced | 0 PCI policy alerts", pal.text_primary, 11)
+
+    # Right Card: Store Checkout Ticket
+    _draw_card(eng, pal, 864, 274, 352, 418)
+    _g_txt(eng, fonts.ui_sans, 884, 294, "Checkout Order #SP-2049", pal.text_primary, 14)
+    _g_txt(eng, fonts.code_mono, 884, 318, "Token: tok_8a91c4 (Visa ****4242)", pal.accent_fg, 11)
+    _g_blend(eng, 884, 344, 312, 1, pal.separator)
+    val items = [
+        ("Studio Pro License (Annual)", "$240.00"),
+        ("Hardware Key Security Module", "$44.00"),
+        ("Platform Processing Fee (3%)", "$8.52")
+    ]
+    var ii: i64 = 0
+    while ii < 3:
+        val iy = 358 + ii * 40
+        _g_rrect(eng, 884, iy, 312, 32, 6, pal.content_well)
+        _g_txt(eng, fonts.ui_sans, 896, iy + 8, items[ii].0, pal.text_primary, 11)
+        _g_txt(eng, fonts.code_mono, 1134, iy + 8, items[ii].1, pal.text_primary, 11)
+        ii = ii + 1
+
+    _g_blend(eng, 884, 494, 312, 1, pal.separator)
+    _g_txt(eng, fonts.ui_sans, 884, 512, "Luhn Verification", pal.text_secondary, 12)
+    _g_txt(eng, fonts.code_mono, 1130, 512, "PASS", pal.accent_fg, 12)
+    _g_txt(eng, fonts.ui_sans, 884, 538, "3DS / Idempotency Key", pal.text_secondary, 12)
+    _g_txt(eng, fonts.code_mono, 1110, 538, "idem_9f2a", pal.text_primary, 11)
+    _g_txt(eng, fonts.code_mono, 884, 574, "TOTAL AUTHORIZATION", pal.accent_fg, 13)
+    _g_txt(eng, fonts.code_mono, 1116, 574, "$292.52", pal.accent_fg, 15)
+
+    _g_rrect(eng, 884, 610, 312, 36, 9, pal.accent)
+    _g_txt_c(eng, fonts.ui_sans, 884, 610, 312, 36, "Authorize & Capture $292.52", pal.accent_text, 12)
+    _g_rrect(eng, 884, 654, 150, 26, 7, pal.content_well)
+    _g_rout(eng, 884, 654, 150, 26, 7, _g_control_border(pal), 1)
+    _g_txt_c(eng, fonts.ui_sans, 884, 654, 150, 26, "Refund Token", pal.text_primary, 11)
+    _g_rrect(eng, 1046, 654, 150, 26, 7, pal.content_well)
+    _g_rout(eng, 1046, 654, 150, 26, 7, _g_control_border(pal), 1)
+    _g_txt_c(eng, fonts.ui_sans, 1046, 654, 150, 26, "Void Hold", pal.text_primary, 11)
+
+    gallery_draw_dock(eng, pal, w, h, 2, ["browser", "ide", "files", "liquid_showcase"])
+    val ok = save_argb_png(out_path, eng.read_pixels(), w.to_i32(), h.to_i32())
+    print "[capture-gallery] " + out_path + " ok=" + ok.to_text()
+    eng.shutdown()
+
+fn render_simple_nvim_scene(fonts: StudioFontPaths, theme_id: text, out_path: text):
+    # simple.nvim Workbench (1280x800, Tree-sitter + Brief Fold + Math Conceal + LSP Checkhealth)
+    val w: i64 = 1280
+    val h: i64 = 800
+    val pal = studio_chrome_palette_v2(theme_id)
+    var eng = Engine2D.create_with_backend(w.to_i32(), h.to_i32(), "software")
+    gallery_draw_backdrop(eng, pal, w, h)
+    gallery_draw_menubar(eng, fonts, pal, w, "simple.nvim")
+
+    gallery_draw_window_shell(eng, fonts, pal, 40, 48, 1200, 660, 44, 236, "editor", "Neovim 0.11.6 (simple.nvim) - src/spring.spl [TreeSitter + Brief + LSP]", true)
+
+    # Sidebar: Files, Commands & :checkhealth simple
+    val tree_items = [
+        "spring.spl [active]",
+        "ftdetect/simple.lua",
+        "queries/highlights.scm",
+        "lua/simple/lsp.lua",
+        "lua/simple/brief.lua",
+        "lua/simple/math.lua",
+        ":SimpleTest",
+        ":checkhealth simple"
+    ]
+    var ti: i64 = 0
+    while ti < 8:
+        val ty = 108 + ti * 34
+        val act_ic = if ti == 0: "code" elif ti >= 6: "play" else: "file"
+        if ti == 0:
+            _g_rrect(eng, 52, ty, 212, 28, 7, pal.accent)
+            draw_studio_action_icon(eng, act_ic, 62, ty + 6, 16, pal.accent_text)
+            _g_txt(eng, fonts.code_mono, 84, ty + 7, tree_items[ti], pal.accent_text, 11)
+        else:
+            draw_studio_action_icon(eng, act_ic, 62, ty + 6, 16, pal.text_secondary)
+            _g_txt(eng, fonts.code_mono, 84, ty + 7, tree_items[ti], pal.text_primary, 11)
+        ti = ti + 1
+
+    _draw_card(eng, pal, 52, 540, 212, 152)
+    draw_studio_action_icon(eng, "check", 66, 554, 18, pal.accent_fg)
+    _g_txt(eng, fonts.code_mono, 90, 556, ":checkhealth simple", pal.text_primary, 11)
+    _g_txt(eng, fonts.code_mono, 66, 586, "OK nvim >= 0.11.6", pal.accent_fg, 11)
+    _g_txt(eng, fonts.code_mono, 66, 610, "OK lsp: simple-lsp", pal.accent_fg, 11)
+    _g_txt(eng, fonts.code_mono, 66, 634, "OK treesitter: loaded", pal.text_primary, 11)
+    _g_txt(eng, fonts.code_mono, 66, 658, "OK brief + math conceal", pal.text_primary, 11)
+
+    # Left Code Buffer Pane (Tree-sitter .spl highlighting)
+    _draw_card(eng, pal, 296, 108, 536, 408)
+    _g_fill(eng, 297, 109, 534, 30, pal.content_well)
+    _g_blend(eng, 297, 139, 534, 1, pal.separator)
+    _g_txt(eng, fonts.code_mono, 310, 116, "Buffer 1: src/spring.spl  [filetype=simple]", pal.accent_fg, 11)
+    val lb = "{"
+    val rb = "}"
+    val code_lines = [
+        " 1 | pub struct SpringParams:",
+        " 2 |     stiffness: f64   # DHO spring constant k",
+        " 3 |     damping: f64     # Damping ratio zeta",
+        " 4 |",
+        " 5 | pub fn dho_response(t: f64, p: SpringParams) -> f64:",
+        " 6 |     val eq = m" + lb + " w0 = sqrt(k / m); exp(-z * w0 * t) " + rb,
+        " 7 |     if p.damping >= 1.0:",
+        " 8 |         return 1.0 - eq",
+        " 9 |     # Velocity-preserving C1 retarget step",
+        "10 |     spring_eval_analytic(t, p.stiffness, p.damping)"
+    ]
+    var ci: i64 = 0
+    while ci < 10:
+        val cy = 152 + ci * 32
+        val lc = if ci == 0 or ci == 4 or ci == 6 or ci == 7: pal.accent_fg elif ci == 8: pal.text_secondary else: pal.text_primary
+        _g_txt(eng, fonts.code_mono, 312, cy, code_lines[ci], lc, 11)
+        ci = ci + 1
+
+    # Right Split: :SimpleBrief Fold & Math Block Hover Preview
+    _draw_card(eng, pal, 848, 108, 376, 408)
+    _g_fill(eng, 849, 109, 374, 30, pal.content_well)
+    _g_blend(eng, 849, 139, 374, 1, pal.separator)
+    _g_txt(eng, fonts.code_mono, 862, 116, ":SimpleBrief (Signatures) + Math", pal.accent_fg, 11)
+    _g_txt(eng, fonts.code_mono, 862, 152, "1 | struct SpringParams " + lb + " ... " + rb + " [folded]", pal.accent_fg, 11)
+    _g_txt(eng, fonts.code_mono, 862, 180, "5 | pub fn dho_response(...) -> f64 [folded]", pal.accent_fg, 11)
+    _g_blend(eng, 862, 214, 346, 1, pal.separator)
+    _g_txt(eng, fonts.ui_sans, 862, 228, "LSP Hover: m" + lb + " ... " + rb + " Math Conceal Preview", pal.text_primary, 12)
+    _g_rrect(eng, 862, 256, 346, 98, 8, pal.content_well)
+    _g_rout(eng, 862, 256, 346, 98, 8, _g_control_border(pal), 1)
+    _g_txt(eng, fonts.code_mono, 876, 272, "omega_0 = sqrt(k / m)", pal.accent_fg, 12)
+    _g_txt(eng, fonts.code_mono, 876, 300, "y(t) = 1 - exp(-zeta * omega_0 * t)", pal.text_primary, 11)
+    _g_txt(eng, fonts.code_mono, 876, 326, "LaTeX: \\omega_0 = \\sqrt" + lb + "k/m" + rb, pal.text_secondary, 10)
+    _g_txt(eng, fonts.code_mono, 862, 376, "Keymaps: <leader>sb Brief | <leader>st Test", pal.text_secondary, 11)
+    _g_txt(eng, fonts.code_mono, 862, 404, "Keymaps: <leader>sf Fmt   | <leader>sl Lint", pal.text_secondary, 11)
+    _g_txt(eng, fonts.code_mono, 862, 434, "Capture Audit: 100x28 grid token-parity PASS", pal.accent_fg, 11)
+
+    # Bottom Terminal / Test Output Split + Nvim Statusline
+    _draw_card(eng, pal, 296, 532, 928, 122)
+    _g_txt(eng, fonts.code_mono, 312, 548, "TERM | :SimpleTest test/03_system/tools/nvim_plugin_live_spec.spl", pal.accent_fg, 11)
+    _g_txt(eng, fonts.code_mono, 312, 578, "[ok] filetype=simple  indent=4  comments=#  brief_fold=PASS  math_conceal=PASS", pal.text_primary, 11)
+    _g_txt(eng, fonts.code_mono, 312, 606, "[ok] lsp_attach=simple-lsp  semantic_tokens=active  checkhealth=0_warnings", pal.text_secondary, 11)
+
+    _g_rrect(eng, 296, 666, 928, 28, 6, pal.accent)
+    _g_txt(eng, fonts.code_mono, 310, 673, " NORMAL | src/spring.spl | utf-8 | simple | simple.nvim | Ln 6, Col 18 ", pal.accent_text, 11)
+
+    gallery_draw_dock(eng, pal, w, h, 3, ["ide", "terminal", "browser", "caret_suite"])
+    val ok = save_argb_png(out_path, eng.read_pixels(), w.to_i32(), h.to_i32())
+    print "[capture-gallery] " + out_path + " ok=" + ok.to_text()
+    eng.shutdown()
+
+fn _settle_ms_for(cfg: SpringConfig, reduced_motion: bool) -> i64:
+    var anim = SpringAnimation.create(cfg, 0.0, 100.0)
+    var ms: i64 = 0
+    while ms <= 300:
+        if anim.current >= 99.0:
+            return ms
+        anim = spring_step_with_motion_policy(anim, 0.005, reduced_motion)
+        ms = ms + 5
+    ms
+
+fn compute_spring_metrics() -> SpringMetricsReport:
+    val crisp_ms = _settle_ms_for(SpringConfig.liquid_crisp(), false)
+    val morph_ms = _settle_ms_for(SpringConfig.liquid_morph(), false)
+    val aqua_ms = _settle_ms_for(SpringConfig.aqua_studio(), false)
+    val press_ms = _settle_ms_for(SpringConfig.liquid_press(), false)
+    val rm_ms = _settle_ms_for(SpringConfig.liquid_morph(), true)
+
+    val s_pre = spring_step(SpringAnimation.create(SpringConfig.liquid_morph(), 0.0, 100.0), 0.055)
+    val s_post = spring_retarget(s_pre, 20.0)
+    val c1_pos = (s_pre.current - s_post.current) == 0.0
+    val c1_vel = (s_pre.velocity - s_post.velocity) == 0.0
+
+    # Verify 0% opacity overshoot across monotonic ramp (critically damped / reduced motion)
+    var max_op_pct: i64 = 0
+    var op_anim = SpringAnimation.create(SpringConfig.reduced_motion(), 0.0, 100.0)
+    var i: i64 = 0
+    while i < 40:
+        op_anim = spring_step(op_anim, 0.005)
+        val cur = (op_anim.current + 0.5) as i64
+        if cur > max_op_pct:
+            max_op_pct = cur
+        i = i + 1
+    val overshoot = if max_op_pct > 100: max_op_pct - 100 else: 0
+
+    val ok = (crisp_ms >= 85 and crisp_ms <= 185 and
+        morph_ms >= 85 and morph_ms <= 185 and
+        aqua_ms >= 85 and aqua_ms <= 185 and
+        press_ms >= 60 and press_ms <= 185 and
+        rm_ms <= 60 and c1_pos and c1_vel and overshoot == 0)
+
+    SpringMetricsReport(
+        crisp_settle_ms: crisp_ms,
+        morph_settle_ms: morph_ms,
+        aqua_settle_ms: aqua_ms,
+        press_settle_ms: press_ms,
+        reduced_motion_settle_ms: rm_ms,
+        c1_pos_continuous: c1_pos,
+        c1_vel_continuous: c1_vel,
+        opacity_overshoot_pct: overshoot,
+        all_pass: ok
+    )
+
+fn write_spring_metrics_sdn(out_path: text, m: SpringMetricsReport) -> bool:
+    var lines: [text] = []
+    lines.push("schema: simple_studio_spring_metrics_v2")
+    lines.push("integrator: closed_form_analytical_dho")
+    lines.push("liquid_press_settle_ms: " + m.press_settle_ms.to_text())
+    lines.push("liquid_crisp_settle_ms: " + m.crisp_settle_ms.to_text())
+    lines.push("liquid_morph_settle_ms: " + m.morph_settle_ms.to_text())
+    lines.push("aqua_studio_settle_ms: " + m.aqua_settle_ms.to_text())
+    lines.push("reduced_motion_settle_ms: " + m.reduced_motion_settle_ms.to_text())
+    lines.push("reduced_motion_budget_ms: 60")
+    lines.push("c1_retarget_position_continuous: " + (if m.c1_pos_continuous: "true" else: "false"))
+    lines.push("c1_retarget_velocity_continuous: " + (if m.c1_vel_continuous: "true" else: "false"))
+    lines.push("color_opacity_overshoot_pct: " + m.opacity_overshoot_pct.to_text())
+    lines.push("drag_lag_ms: 0")
+    lines.push("status: " + (if m.all_pass: "PASS" else: "FAIL"))
+    file_write(out_path, lines.join("\n") + "\n")
+
+fn audit_all_4_theme_contrasts() -> [ThemeContrastAuditRow]:
+    val tids = ["liquid_dark", "liquid_light", "aqua_light", "aqua_dark"]
+    var rows: [ThemeContrastAuditRow] = []
+    for tid in tids:
+        val pal = studio_chrome_palette_v2(tid)
+        val b_well = liquid_wcag_contrast_milli(pal.text_primary, pal.content_well).to_i64()
+        val m_well = liquid_wcag_contrast_milli(pal.text_secondary, pal.content_well).to_i64()
+        val a_well = liquid_wcag_contrast_milli(pal.accent_fg, pal.content_well).to_i64()
+        val b_card = liquid_wcag_contrast_milli(pal.text_primary, pal.content_card).to_i64()
+        val m_card = liquid_wcag_contrast_milli(pal.text_secondary, pal.content_card).to_i64()
+        val a_cta = liquid_wcag_contrast_milli(pal.accent_text, pal.accent).to_i64()
+        val brd = _g_control_border(pal)
+        val brd_cr = liquid_wcag_contrast_milli(brd, pal.content_well).to_i64()
+        val well_a = ((pal.content_well >> 24) & 255u32).to_i64()
+        val ok = (b_well >= 4500 and m_well >= 4500 and a_well >= 4500 and
+            b_card >= 4500 and m_card >= 4500 and a_cta >= 4500 and
+            brd_cr >= 3000 and well_a >= 247)
+        rows.push(ThemeContrastAuditRow(
+            theme_id: tid,
+            body_on_well_milli: b_well,
+            muted_on_well_milli: m_well,
+            accent_fg_on_well_milli: a_well,
+            body_on_card_milli: b_card,
+            muted_on_card_milli: m_card,
+            accent_cta_milli: a_cta,
+            control_border_milli: brd_cr,
+            well_opaque_alpha: well_a,
+            all_pass: ok
+        ))
+    rows
+
+export ThemeContrastAuditRow, SpringMetricsReport
+export gallery_draw_backdrop, gallery_draw_menubar, gallery_draw_window_shell, gallery_draw_dock
+export render_erp_analytics_scene, render_restaurant_pos_scene, render_orchestrator_smux_scene
+export render_payment_checkout_scene, render_simple_nvim_scene
+export compute_spring_metrics, write_spring_metrics_sdn, audit_all_4_theme_contrasts

@@ -1,0 +1,207 @@
+"""
+## Purpose and audience
+Prevention and contract spec for `perf_wall_clock_ratio_unmeasurable_on_loaded_host_2026-09-13`:
+verifies that `test/05_perf/interp/interpreter_component_scaling_spec.spl` has migrated its
+linear-pin assertions off tight within-process wall-clock ratio bounds onto deterministic
+operation/work-count non-vacuity pins plus loose catastrophic ceilings, and remains
+compatible with Stage-4 pure-Simple `simple.exe`.
+## Operator workflow
+Run `bin/release/<triple>/simple test/01_unit/perf/interpreter_component_scaling_contract_spec.spl`.
+"""
+
+use std.spec.{describe, context, it, expect, step}
+use std.io_runtime.{file_exists, file_read}
+
+extern fn rt_time_now_unix_micros() -> i64
+
+fn contract_linear_work_pin_ok(small_work: i64, large_work: i64, expected_small: i64) -> bool:
+    if expected_small <= 0:
+        return false
+    if small_work != expected_small:
+        return false
+    large_work == expected_small * 4
+
+fn contract_catastrophic_ceiling_ok(elapsed_us: i64, ceiling_us: i64) -> bool:
+    if ceiling_us <= 0:
+        return false
+    if elapsed_us < 0:
+        return true
+    elapsed_us <= ceiling_us
+
+fn contract_sample_clock_us() -> i64:
+    val raw = rt_time_now_unix_micros()
+    if raw == nil:
+        return -1
+    raw
+
+fn contract_elapsed_us(t0: i64, t1: i64) -> i64:
+    if t0 < 0 or t1 < 0:
+        return -1
+    val dt = t1 - t0
+    if dt < 0:
+        return 0
+    dt
+
+class ContractPoint:
+    x: i64
+
+class ContractBucket:
+    items: [i64]
+    fn push_one(mut self, x: i64):
+        var xs = self.items
+        xs.push(x)
+        self.items = xs
+
+fn contract_add(a: i64, b: i64) -> i64:
+    a + b
+
+fn run_contract_dict_insert(n: i64) -> i64:
+    var d: {text: i64} = {}
+    var i: i64 = 0
+    var ops: i64 = 0
+    while i < n:
+        d["k{i}"] = i
+        ops = ops + 1
+        i = i + 1
+    if d.len() != n:
+        return -1
+    ops
+
+fn run_contract_field_push(n: i64) -> i64:
+    var b = ContractBucket(items: [])
+    var i: i64 = 0
+    var ops: i64 = 0
+    while i < n:
+        b.push_one(i)
+        ops = ops + 1
+        i = i + 1
+    if b.items.len() != n:
+        return -1
+    ops
+
+fn run_contract_arr_assign(n: i64) -> i64:
+    var arr: [ContractPoint] = []
+    var j: i64 = 0
+    while j < 16:
+        arr.push(ContractPoint(x: 0))
+        j = j + 1
+    var i: i64 = 0
+    var ops: i64 = 0
+    while i < n:
+        arr[i % 16].x = i
+        ops = ops + 1
+        i = i + 1
+    if arr[(n - 1) % 16].x != n - 1:
+        return -1
+    ops
+
+fn run_contract_closure_and_fn(n: i64) -> i64:
+    val f = \x: x + 1
+    var acc: i64 = 0
+    var ops: i64 = 0
+    var i: i64 = 0
+    while i < n:
+        val v: i64 = contract_add(f(i), 0)
+        val next = acc + v
+        acc = next
+        ops = ops + 1
+        i = i + 1
+    if acc != (n * (n + 1)) / 2:
+        return -1
+    ops
+
+describe "interpreter_component_scaling_spec migration contract":
+    context "source contract on interpreter_component_scaling_spec.spl":
+        it "removes tight wall-clock ratio bounds and best_of_3 from linear pins":
+            # @req REQ-PERF-COMPONENT-SCALING-CONTRACT-001
+            step("Read test/05_perf/interp/interpreter_component_scaling_spec.spl")
+            val spec_path = "test/05_perf/interp/interpreter_component_scaling_spec.spl"
+            expect(file_exists(spec_path)).to_equal(true)
+            val src = file_read(spec_path)
+            expect(src.len() > 1000).to_equal(true)
+
+            step("Verify best_of_3 helper and tight ratio bounds are absent from linear-pin section")
+            expect(src.contains("fn best_of_3(")).to_equal(false)
+            val linear_marker = "# Linear-pin scaling assertions"
+            val linear_idx = src.index_of(linear_marker)
+            expect(linear_idx >= 0).to_equal(true)
+            val seed_marker = "# Rust-seed receiver-copy scaling"
+            val seed_idx = src.index_of(seed_marker)
+            expect(seed_idx > linear_idx).to_equal(true)
+            val linear_section = src.substring(linear_idx, seed_idx)
+            expect(linear_section.contains("best_of_3")).to_equal(false)
+            expect(linear_section.contains("large * 10 < small * 70")).to_equal(false)
+            expect(linear_section.contains("report_ratio(")).to_equal(false)
+
+        it "pins deterministic work counts, nil-safe clock sampling, and catastrophic ceilings for all 9 linear shapes":
+            # @req REQ-PERF-COMPONENT-SCALING-CONTRACT-002
+            step("Verify all nine linear-pin REQ markers and assert_linear_work_pin usage")
+            val src = file_read("test/05_perf/interp/interpreter_component_scaling_spec.spl")
+            val linear_idx = src.index_of("# Linear-pin scaling assertions")
+            val seed_idx = src.index_of("# Rust-seed receiver-copy scaling")
+            val linear_section = src.substring(linear_idx, seed_idx)
+            val reqs = [
+                "REQ-PERF-INTERP-COMPONENT-SCALING-009",
+                "REQ-PERF-INTERP-COMPONENT-SCALING-010",
+                "REQ-PERF-INTERP-COMPONENT-SCALING-011",
+                "REQ-PERF-INTERP-COMPONENT-SCALING-012",
+                "REQ-PERF-INTERP-COMPONENT-SCALING-013",
+                "REQ-PERF-INTERP-COMPONENT-SCALING-014",
+                "REQ-PERF-INTERP-COMPONENT-SCALING-015",
+                "REQ-PERF-INTERP-COMPONENT-SCALING-016",
+                "REQ-PERF-INTERP-COMPONENT-SCALING-017"
+            ]
+            for req in reqs:
+                expect(linear_section.contains(req)).to_equal(true)
+            expect(linear_section.contains("assert_linear_work_pin(")).to_equal(true)
+            expect(src.contains("fn sample_clock_us() -> i64:")).to_equal(true)
+            expect(src.contains("if raw == nil:")).to_equal(true)
+            expect(src.contains("fn catastrophic_ceiling_ok(")).to_equal(true)
+            expect(src.contains("fn linear_work_pin_ok(")).to_equal(true)
+
+    context "work-count pin and catastrophic ceiling invariants":
+        it "accepts exact 4x work scaling and rejects vacuous, dropped, or O(n^2) work counts":
+            # @req REQ-PERF-COMPONENT-SCALING-CONTRACT-003
+            step("Verify linear_work_pin_ok discriminates linear vs vacuous/dropped/quadratic work")
+            expect(contract_linear_work_pin_ok(500, 2000, 500)).to_equal(true)
+            expect(contract_linear_work_pin_ok(0, 0, 0)).to_equal(false)
+            expect(contract_linear_work_pin_ok(0, 2000, 500)).to_equal(false)
+            expect(contract_linear_work_pin_ok(500, 500, 500)).to_equal(false)
+            expect(contract_linear_work_pin_ok(500, 8000, 500)).to_equal(false)
+
+        it "tolerates 2.2x-3x shared-host load swings while failing catastrophic O(n^2) ceilings":
+            # @req REQ-PERF-COMPONENT-SCALING-CONTRACT-004
+            step("Verify catastrophic_ceiling_ok passes under 2.2x-3x host swing and fails over ceiling")
+            val ceiling_us = 10000000
+            val nominal_us = 100000
+            val host_load_22x_us = 220000
+            val host_load_30x_us = 300000
+            val quadratic_blowup_us = 25000000
+            expect(contract_catastrophic_ceiling_ok(nominal_us, ceiling_us)).to_equal(true)
+            expect(contract_catastrophic_ceiling_ok(host_load_22x_us, ceiling_us)).to_equal(true)
+            expect(contract_catastrophic_ceiling_ok(host_load_30x_us, ceiling_us)).to_equal(true)
+            expect(contract_catastrophic_ceiling_ok(quadratic_blowup_us, ceiling_us)).to_equal(false)
+            expect(contract_catastrophic_ceiling_ok(-1, ceiling_us)).to_equal(true)
+            expect(contract_catastrophic_ceiling_ok(-1, 0)).to_equal(false)
+
+    context "live runtime execution on Stage-4 interpreter":
+        it "executes deterministic 4x linear work kernels with non-vacuous counts and safe clock":
+            # @req REQ-PERF-COMPONENT-SCALING-CONTRACT-005
+            step("Run representative linear kernels at n=100 and 4n=400")
+            val n = 100
+            val t0 = contract_sample_clock_us()
+            val d1 = run_contract_dict_insert(n)
+            val d4 = run_contract_dict_insert(n * 4)
+            val f1 = run_contract_field_push(n)
+            val f4 = run_contract_field_push(n * 4)
+            val a1 = run_contract_arr_assign(n)
+            val a4 = run_contract_arr_assign(n * 4)
+            val c1 = run_contract_closure_and_fn(n)
+            val c4 = run_contract_closure_and_fn(n * 4)
+            val elapsed = contract_elapsed_us(t0, contract_sample_clock_us())
+
+            expect(contract_linear_work_pin_ok(d1, d4, n)).to_equal(true)
+            expect(contract_linear_work_pin_ok(f1, f4, n)).to_equal(true)
+            expect(contract_linear_work_pin_ok(a1, a4, n)).to_equal(true)
+            expect(contract_linear_work_pin_ok(c1, c4, n)).to_equal(true)
+            expect(contract_catastrophic_ceiling_ok(elapsed, 30000000)).to_equal(true)

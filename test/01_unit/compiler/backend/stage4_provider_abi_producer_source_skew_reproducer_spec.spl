@@ -1,0 +1,88 @@
+# Reproducer spec for bug:
+# doc/08_tracking/bug/stage4_provider_abi_producer_source_skew_2026-12-16.md
+#
+# Reproduces the Stage 4 producer/target-source ABI skew:
+# - RED: an older producer (e.g. rc-1.0.0-rc.76 with 17 ELF process symbols, or
+#   the current compiled-in list facing a newer target runtime symbol) rejects a
+#   newer runtime's extra process provider definitions with
+#   "Stage4 process provider definitions differ from the exact ABI".
+# - GREEN: loading the expected/optional provider ABI from the target source
+#   tree's `stage4_symbol_closure.spl` admits the newer runtime's declared
+#   provider symbols while keeping the producer's compiled-in list as fallback.
+
+use std.spec.*
+use std.io_runtime.{file_read}
+use compiler.backend.stage4_symbol_closure.{
+    stage4_validate_process_provider_symbol_contract,
+    stage4_validate_process_provider_symbol_contract_from_source
+}
+
+fn _base_posix_process_nm() -> text:
+    (
+        "0001 T rt_browser_renderer_read_stdin_some\n" +
+        "0002 T rt_browser_renderer_sandbox_enter\n" +
+        "0003 T rt_browser_renderer_spawn_sandboxed\n" +
+        "0004 T rt_browser_renderer_write_protocol_some\n" +
+        "0005 T rt_browser_renderer_write_stdout_some\n" +
+        "0006 T rt_process_close_piped\n" +
+        "0007 T rt_process_is_alive\n" +
+        "0008 T rt_process_read_stdout\n" +
+        "0009 T rt_process_run_bounded\n" +
+        "0010 T rt_process_run_timeout\n" +
+        "0011 T rt_process_spawn_piped\n" +
+        "0012 T rt_process_write_stdin\n" +
+        "0013 T rt_process_write_stdin_some\n" +
+        "0014 T rt_editor_poll_simple_dap_stopped\n" +
+        "0015 T rt_editor_spawn_simple_dap\n" +
+        "0016 T rt_editor_start_simple_dap\n" +
+        "0017 T rt_editor_wait_simple_dap_stopped\n"
+    )
+
+describe "Stage4 provider ABI producer/source skew reproducer":
+    it "reproduces older producer rejecting newer runtime symbols and admits target-source contract":
+        val rc76_source =
+            "pub fn stage4_validate_process_provider_symbol_contract(nm_output: text, object_format: text) -> Result<(), text>:\n" +
+            "    var expected: [text] = [\n" +
+            "        \"rt_browser_renderer_read_stdin_some\", \"rt_browser_renderer_sandbox_enter\",\n" +
+            "        \"rt_browser_renderer_spawn_sandboxed\", \"rt_browser_renderer_write_protocol_some\",\n" +
+            "        \"rt_browser_renderer_write_stdout_some\",\n" +
+            "        \"rt_process_close_piped\", \"rt_process_is_alive\", \"rt_process_read_stdout\", \"rt_process_run_bounded\", \"rt_process_run_timeout\",\n" +
+            "        \"rt_process_spawn_piped\", \"rt_process_write_stdin\", \"rt_process_write_stdin_some\"\n" +
+            "    ]\n" +
+            "    if object_format == \"elf\" or object_format == \"macho\":\n" +
+            "        expected = expected + [\n" +
+            "            \"rt_editor_poll_simple_dap_stopped\", \"rt_editor_spawn_simple_dap\",\n" +
+            "            \"rt_editor_start_simple_dap\", \"rt_editor_wait_simple_dap_stopped\"\n" +
+            "        ]\n" +
+            "    stage4_validate_runtime_provider_symbol_contract(nm_output, object_format, \"process\", expected, [], true)\n"
+
+        val newer_runtime_nm = _base_posix_process_nm() +
+            "0018 T rt_browser_renderer_namespaces_active\n" +
+            "0019 T rt_process_last_child_peak_commit_kib\n"
+
+        # RED under rc.76 contract: the 17-symbol list rejects newer runtime symbols.
+        val red_result = stage4_validate_process_provider_symbol_contract_from_source(newer_runtime_nm, "elf", rc76_source)
+        expect(red_result.is_err()).to_equal(true)
+        expect(red_result.unwrap_err()).to_contain("Stage4 process provider definitions differ from the exact ABI")
+
+        # GREEN under current target source tree's stage4_symbol_closure.spl contract.
+        val target_source = file_read("src/compiler/70.backend/backend/stage4_symbol_closure.spl")
+        val green_result = stage4_validate_process_provider_symbol_contract_from_source(newer_runtime_nm, "elf", target_source)
+        expect(green_result.is_ok()).to_equal(true)
+
+    it "admits future target-source process symbols even when absent from compiled-in producer list":
+        val future_nm = _base_posix_process_nm() + "0099 T rt_process_future_skew_probe_v2\n"
+
+        # RED under current compiled-in producer list.
+        val compiled_in_res = stage4_validate_process_provider_symbol_contract(future_nm, "elf")
+        expect(compiled_in_res.is_err()).to_equal(true)
+        expect(compiled_in_res.unwrap_err()).to_contain("Stage4 process provider definitions differ from the exact ABI")
+
+        # GREEN when target source tree declares rt_process_future_skew_probe_v2 in optional.
+        val current_source = file_read("src/compiler/70.backend/backend/stage4_symbol_closure.spl")
+        val patched_target_source = current_source.replace(
+            "\"simple_process_stdout_take_v1\"",
+            "\"simple_process_stdout_take_v1\", \"rt_process_future_skew_probe_v2\""
+        )
+        val target_res = stage4_validate_process_provider_symbol_contract_from_source(future_nm, "elf", patched_target_source)
+        expect(target_res.is_ok()).to_equal(true)

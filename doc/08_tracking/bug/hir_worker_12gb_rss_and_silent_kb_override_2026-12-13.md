@@ -183,3 +183,43 @@ whenever one exists" rule and the "no delta persisted mid-run" bullet above:
 - On Linux the delta is not sampled, so the per-pid VmHWM / reap
   `ru_maxrss` prices alone, as it has since 2026-12-02.
 - A `process_wait` of -1 (error) or -2 (timeout) never reads the reap peak.
+
+## Windows Verification Update (2026-12-16, Lane F)
+
+- **Disposition:** Kept `OPEN` (Part (a) `source=per-pid-commit` is
+  `fix-implemented-verification-pending` awaiting a post-`rc.75` Windows binary;
+  Part (b) 12 GB HIR worker RSS attribution remains open).
+- **Windows C runtime regression (`src/runtime/test/rt_process_peak_commit_win_selfcheck.c`,
+  `scripts/check/check-windows-process-peak-commit.shs`):** Compiled against
+  `src/runtime/runtime_process.c` with `llvm-mingw` `clang.exe` and passed
+  (`IMPL_SHA=d9554c174907dee28fa301d683aaf3c685bad471`):
+  `async_reap: commit_kib=25168 rss_kib=28292`, `bounded_capture: commit_kib=16960`,
+  `PASS — 6 Windows PeakPagefileUsage control(s) checked (async_reap, bounded_capture, zero_alloc, and -1 error/timeout sentinels)`
+  (and earlier run `25172`/`16964`). `scripts/check/check-guard-wiring.shs` passed
+  (`PASS — 2231 guard(s) checked, 1063 invoked, 1143 orphaned (563 baselined as known unwired debt, rest justified), 0 NEW unwired, 0 copied hook(s)`).
+  Red/green mutation check (temp copy forcing `win_last_child_peak_commit_kib = 0`
+  in `runtime_process.c`) failed 2 assertions (`commit_kib=0`, exit `1`).
+- **Stage-4 `simple.exe` (`rc.71`, `SIMPLE_LIB=<worktree>/src`) unit specs:**
+  - `test/01_unit/app/cli/shard_worker_peak_source_spec.spl`: 11/11 passed (`EXIT=0`).
+  - `test/01_unit/app/cli/hir_worker_price_spec.spl`: 4/4 passed (`EXIT=0`).
+  - `test/01_unit/app/cli/shard_tree_default_budget_spec.spl`: 12/12 passed (`EXIT=0`,
+    rebased onto PR `#17872`).
+  - `test/01_unit/app/cli/shard_commit_admission_spec.spl`: 17/17 passed (`EXIT=0`,
+    after `rc.71` accumulator/equality compatibility fixes in
+    `src/lib/nogc_sync_mut/io/host_capacity.spl`, `src/app/cli/shard_mem_clamp.spl`,
+    and the spec).
+  - `test/01_unit/app/cli/shard_peak_persistence_spec.spl`: 8/10 `it` blocks passed
+    (`native_build_path_parent_v1`, `native_build_peak_producer_key_v1`,
+    `avoids UNC double-slash`, all 4 `wave-0 pool admission` blocks, and
+    `parse_shard_retry_allowed_v1`, after extracting pure/IO helpers to
+    `src/app/cli/shard_peak_persistence.spl` and `rc.71` compatibility guards in
+    `sha256.spl`/`text_bytes.spl` and tuple indexing); the 2 disk-IO round-trip
+    blocks failed under `rc.71` interpreter because `rc.71` predates
+    `_io_rt_arity_map` bindings for `rt_dir_exists`, `rt_dir_create_all`,
+    `rt_dir_remove_all`, and `rt_file_exists` (verified returning `nil`).
+- **Prebuilt `rc.75` minimal 2-file `std`-free `native-build`:** Ran
+  `simple-stage3-1.0.0-rc.75-windows-x86_64-msvc.exe` in a temporary cache;
+  observed `[file-worker] measured worker peak commit=8438080 kB (static estimate 524288 kB, previous run 0 kB)`
+  with no `source=` suffix (`rc.75` predates 2026-12-15 `source=` and 2026-12-16
+  `source=per-pid-commit`), so live `source=per-pid-commit` output on Windows
+  remains pending a post-`rc.75` stage3/stage4 build.

@@ -4,7 +4,7 @@
 - **Found:** 2026-12-16, lane `work/free-me-copyback-20261215`
 - **Component:** `scripts/resource/process-tree-rss-watchdog.pl:1378` (`record_sample_duration` ->
   "process observation exceeded observation budget")
-- **Status:** open (not changed in the lane that found it)
+- **Status:** CLOSED (fixed — verified on linux-aarch64 2026-12-16)
 
 ## What happened
 
@@ -45,3 +45,6 @@ children were still alive. That orphan counted as a concurrent native build, so 
 admissions (03:24-05:24) were refused with exit 75 by the lane's own leftover. The lane killed it
 by PID. The guard's `containment_scope=observed-descendants-and-process-groups` did not terminate
 the tree on a measurement failure; a fail-closed exit should stop what it was guarding.
+
+- **Closure Receipt (2026-12-16, thor):** Fixed in PR #17801 (scripts/resource/process-tree-rss-watchdog.pl consecutive-sample threshold + cleanup and admit-built-stage2-compiler-tests.shs); repro & prevention specs verified on release/1.0.0. See `doc/09_report/evidence/p5_app_rel100_20261216/thor_linux_qemu_receipts.sdn` (`close_evidence reproducer=test/01_unit/scripts/rss_watchdog_session_helper_clang_lld_repro_spec.spl prevention=test/01_unit/scripts/rss_watchdog_session_helper_clang_lld_prevention_spec.spl`).
+- **Windows Wave 2 Verification (2026-12-16, `91898e91aa13`):** Verified `perl -c`, live Perl unit/CLI watchdog contract (`--observation-budget-strikes=3`, reset, 3-spike fail, `metadata_only` skip), and `rss_watchdog_consecutive_overrun_repro_spec.spl` (`2/2`) + `rss_watchdog_consecutive_overrun_prevention_spec.spl` (`2/2`) on `simple.exe` `rc.71`.

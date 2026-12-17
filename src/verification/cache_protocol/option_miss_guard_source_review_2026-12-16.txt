@@ -1,0 +1,60 @@
+Option miss-guard source review (2026-12-16)
+
+The 55 source bindings pass at ff879a0256a~1 and fail at ff879a0256a
+(PR #17683, the mechanical NIL-UNSAFE-001 reader rewrite). Three bound
+declarations of src/compiler/80.driver/driver_build/incremental.spl each
+changed by exactly one line, and nothing else inside them moved:
+
+* native_build_spl_tree_fingerprint:
+  `if listed == nil:` -> `if listed.is_none():` on dir_list_optional(dir)
+* _native_build_runtime_provider_fingerprint_uncached:
+  `if listed == nil:` -> `if listed.is_none():` on
+  dir_list_optional(runtime_path)
+* native_build_identity_for_tree_rule_v1:
+  `if abi_receipt == nil:` -> `if abi_receipt.is_none():` on
+  incremental_file_read_text(abi_receipt_path)
+
+Both producers are declared Option (`-> [text]?`, `-> text?`).
+
+Key contents
+
+For the current producers this is behaviourally identical. dir_list_optional
+passes through the rt_dir_list extern and incremental_file_read_text through
+file_read_nullable; both yield flat nil for an absent value, and for flat nil
+`== nil` and `.is_none()` agree (a native-built probe confirmed both forms
+for absent and present values). For a present value the guard is false
+before and after, and every byte folded into the key is unchanged: the same
+sorted directory walk, the same per-file digests, the same producer identity
+fields in the same order. The rewrite only hardens the guard against a
+future producer that yields boxed None, where `None == nil` would be false;
+in that case the guard now takes the branch already written for absence:
+
+* the two walks return "unfingerprintable-<pid>-<micros>", a per-process
+  value that cannot match a stored key;
+* the producer identity returns
+  native_build_uncacheable_abi_identity("receipt-unreadable:<path>").
+
+It adds no key field, reorders none, changes no digest, and does not change
+which inputs are fingerprinted.
+
+Formal correspondence
+
+Generated/LiveKey.lean (T-K1, producer_stdlib_src) and the producer
+identity reviews named on the three binding rows describe the key for
+admitted inputs; that description is unchanged, so no schema field, gap
+or Lean theorem changes. The refusal branches were already outside the
+reusable domain the theorems quantify over.
+
+Limits
+
+This is a source review of the three one-line hunks; the Lean project was
+not rebuilt (consistent with nil_digest_unfingerprintable_review_2026-10-31
+and seed_case_none_workaround_review_2026-11-02). The re-pinned declarations
+also keep four `digest == nil` readers of rt_file_hash_sha256 (lines ~266
+and ~306 in native_build_spl_tree_fingerprint, ~616 and ~626 in
+_native_build_runtime_provider_fingerprint_uncached). That extern returns
+flat nil (RuntimeValue::NIL / rt_core_nil), so 266 and 616 refuse and 306
+and 626 fall back to the content-derived sha256-text form; they are correct
+today. If the extern ever returned boxed None those readers would trap in
+rt_unwrap_or_trap (fail-stop, not a key collision); normalising them is a
+follow-up that needs its own re-pin.

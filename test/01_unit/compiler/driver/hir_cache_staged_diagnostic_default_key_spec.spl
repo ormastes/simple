@@ -1,0 +1,78 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-UNIT
+
+"""
+## Purpose and audience
+
+Purpose: pin that folding the staged-diagnostic modes into the HIR cache key
+costs nothing in the default lane: an unset switch, its default spelled out, and
+an unrecognized value all resolve to the default mode and share one key, so
+existing cache entries stay valid. Audience: compiler engineers maintaining
+`src/compiler/80.driver/driver_hir_cache.spl`.
+
+## Operator workflow
+
+1. Run `bin/simple test test/01_unit/compiler/driver/hir_cache_staged_diagnostic_default_key_spec.spl`.
+2. Every scenario must pass; a failure means default builds lost their
+   cache entries or spellings of the same mode stopped sharing one.
+
+## Compatibility and limitations
+
+Key-level check only. The separating cases live in
+`hir_cache_staged_diagnostic_mode_key_spec.spl`.
+"""
+
+# doc-path: doc/08_tracking/bug/db/char_condition_type_check_staged_2026-11-03.sdn
+# @manual: primary
+
+"""
+# The default staged-diagnostic mode keeps its HIR cache key
+"""
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{env_get, env_set, env_remove_process}
+use compiler.driver.driver_hir_cache.{hir_cache_key}
+
+val KEY_SRC: text = "test/fixtures/compiler/hir_cache_source_identity/left.spl"
+val KEY_CLOSURE: text = "staged-diagnostic-default-frozen-closure"
+val MODE_NAMES: [text] = ["SIMPLE_CHAR_CONDITION", "SIMPLE_CHAR_INT_CONTEXT", "SIMPLE_CASE_NONE_SCALAR", "SIMPLE_SAFETY_PROFILE"]
+
+fn key_with(name: text, value: text) -> text:
+    var saved: [(text, text?)] = []
+    for mode_name in MODE_NAMES:
+        saved.push((mode_name, env_get(mode_name)))
+        env_remove_process(mode_name)
+    if value != "":
+        env_set(name, value)
+    val key = hir_cache_key(KEY_SRC, KEY_CLOSURE, false)
+    for entry in saved:
+        if entry.1.?:
+            env_set(entry.0, entry.1 ?? "")
+        else:
+            env_remove_process(entry.0)
+    key
+
+describe "HIR cache key in the default staged-diagnostic mode":
+    # @manual scenario evidence
+
+    it "the default mode spelled out shares the key of an unset switch":
+        # @req: REQ-SSPEC-UNIT
+        step("explicit default equals unset")
+        val unset_key = key_with("SIMPLE_CHAR_CONDITION", "")
+        expect(key_with("SIMPLE_CHAR_CONDITION", "warn")).to_equal(unset_key)
+        expect(key_with("SIMPLE_CHAR_INT_CONTEXT", "error")).to_equal(unset_key)
+        expect(key_with("SIMPLE_CASE_NONE_SCALAR", "error")).to_equal(unset_key)
+
+    it "an unrecognized value resolves to the default and shares its key":
+        # @req: REQ-SSPEC-UNIT
+        step("garbage equals unset")
+        expect(key_with("SIMPLE_CHAR_CONDITION", "loud")).to_equal(key_with("SIMPLE_CHAR_CONDITION", ""))
+
+    it "a profile that forces nothing shares the default key":
+        # @req: REQ-SSPEC-UNIT
+        step("normal profile equals unset")
+        expect(key_with("SIMPLE_SAFETY_PROFILE", "normal")).to_equal(key_with("SIMPLE_SAFETY_PROFILE", ""))
+
+    it "the same error mode spelled through env or profile is one key":
+        # @req: REQ-SSPEC-UNIT
+        step("error is error however it is spelled")
+        expect(key_with("SIMPLE_CHAR_CONDITION", "ERROR")).to_equal(key_with("SIMPLE_CHAR_CONDITION", "error"))

@@ -43,7 +43,18 @@ fn _hir_cache_envelope_framing(checksum: text, covered: text) -> HirCacheEnvelop
     HirCacheEnvelope(reason: "framing", checksum: checksum, covered: covered,
         warnings: [], body: "")
 
+# Whole-frame line splits and joins, a deterministic cost counter: an entry
+# is ~1 MB, and each pass is one full copy (~13 ms on the seed llvm lane).
+var _hir_cache_envelope_splits: i64 = 0
+var _hir_cache_envelope_joins: i64 = 0
+# reason: diagnostic event counts, not domain quantities
+@allow(primitive_api)
+pub fn hir_cache_envelope_splits_v1() -> i64: _hir_cache_envelope_splits
+@allow(primitive_api)
+pub fn hir_cache_envelope_joins_v1() -> i64: _hir_cache_envelope_joins
+
 fn _hir_cache_envelope_open(raw: text) -> FlatPoolReader:
+    _hir_cache_envelope_splits = _hir_cache_envelope_splits + 1
     # The same direct construction as FlatPoolReader.new_canonical (the
     # sibling-factory MIR workaround lives there), without its upfront
     # missing-final-newline latch: a frame whose bytes are merely missing the
@@ -58,6 +69,32 @@ fn _hir_cache_envelope_open(raw: text) -> FlatPoolReader:
         current_depth: 0, maximum_depth: 0, charged_work_units: 0,
         audit_events: 0)
 
+# raw's suffix after lines[0..from): the LF-join of lines[from..], which the
+# identity check in the parser makes byte-identical to that suffix. Cut it
+# with one substring instead of a push-loop and a whole-frame join. The cut
+# is taken only when the prefix reads back exactly and the byte lengths add
+# up, so substring units that disagree with byte_len (a non-ASCII prefix on
+# a char-offset lane) fall back to the join.
+fn _hir_cache_envelope_suffix(raw: text, lines: [text], from: i64) -> text:
+    if from >= lines.len():
+        return ""
+    var prefix_lines: [text] = []
+    var start: i64 = 0
+    var index: i64 = 0
+    while index < from:
+        prefix_lines.push(lines[index])
+        start = start + lines[index].byte_len() + 1
+        index = index + 1
+    val suffix = raw.substring(start)
+    if suffix.byte_len() + start == raw.byte_len() and raw.substring(0, start) == prefix_lines.join("\n") + "\n":
+        return suffix
+    var rest: [text] = []
+    while index < lines.len():
+        rest.push(lines[index])
+        index = index + 1
+    _hir_cache_envelope_joins = _hir_cache_envelope_joins + 1
+    rest.join("\n")
+
 # Pure: raw file content -> classified frame. Never repairs, normalizes or
 # re-serializes a field; every terminal empty field is preserved.
 pub fn hir_cache_envelope_parse(raw: text, expected_header: text) -> HirCacheEnvelope:
@@ -65,6 +102,7 @@ pub fn hir_cache_envelope_parse(raw: text, expected_header: text) -> HirCacheEnv
     # A provider that drops split fields must fail closed. Identity holds for
     # any well-formed split (join is the exact inverse), so a mismatch means
     # the provider lost bytes and no parse below can be trusted.
+    _hir_cache_envelope_joins = _hir_cache_envelope_joins + 1
     if reader.lines.join("\n") != raw:
         return _hir_cache_envelope_rejected("checksum")
     if reader.next() != expected_header:
@@ -76,16 +114,11 @@ pub fn hir_cache_envelope_parse(raw: text, expected_header: text) -> HirCacheEnv
     val checksum = checksum_line.substring(HIR_CACHE_ENVELOPE_CHECKSUM_PREFIX.byte_len(),
         checksum_line.byte_len())
     # The exact bytes the checksum covers: every line after the checksum
-    # line, joined with LF. Given the identity check above, this is
-    # byte-identical to the file's post-checksum suffix.
-    var covered_lines: [text] = []
-    var covered_index: i64 = reader.pos
-    while covered_index < reader.lines.len():
-        covered_lines.push(reader.lines[covered_index])
-        covered_index = covered_index + 1
-    val covered = covered_lines.join("\n")
-    # Re-open the cursor over the covered bytes for the framing parse.
-    reader = _hir_cache_envelope_open(covered)
+    # line, joined with LF -- the file's post-checksum suffix.
+    val covered = _hir_cache_envelope_suffix(raw, reader.lines, reader.pos)
+    # The framing parse continues on the same cursor: the covered lines are
+    # lines[pos..] of the one split (the old re-split of `covered` produced
+    # the same rows, or one empty row where none remain -- both framing).
     var parser_classification = ""
     if expected_header.starts_with("spl-hircache-v5-parser "):
         if reader.next() != "P": return _hir_cache_envelope_framing(checksum, covered)
@@ -106,11 +139,8 @@ pub fn hir_cache_envelope_parse(raw: text, expected_header: text) -> HirCacheEnv
         return _hir_cache_envelope_framing(checksum, covered)
     # Keep the exact suffix: HIR owns validation of its header and trailing
     # bytes. No body field is unescaped, trimmed, filtered or re-serialized.
-    var body_lines: [text] = []
-    while reader.pos < reader.lines.len():
-        body_lines.push(reader.next())
-    val body = body_lines.join("\n")
-    if not reader.ok or body == "":
+    val body = _hir_cache_envelope_suffix(raw, reader.lines, reader.pos)
+    if body == "":
         return _hir_cache_envelope_framing(checksum, covered)
     HirCacheEnvelope(reason: "", checksum: checksum, covered: covered,
         warnings: warnings, body: body, parser_classification: parser_classification)

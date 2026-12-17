@@ -8,11 +8,14 @@
 use app.orchestrator.caret_session_codec_v1.{
     orchestrator_caret_parse_dict_v1, orchestrator_caret_str_v1,
     orchestrator_caret_int_v1, orchestrator_caret_bool_v1}
+use app.orchestrator.caret_session_protocol_v1.orchestrator_caret_loopback_addr_valid_v1
 use std.common.crypto.sha256.sha256_text
 use std.common.sdn.value.SdnValue
 use std.common.sdn.encode.sdn_encode_canonical
 use std.common.build_manager.contracts.{builder_identifier_valid_v1, builder_digest_valid_v1}
 use std.nogc_sync_mut.io.tcp.TcpStream
+use std.io.types.IoError
+use std.nogc_sync_mut.sosix.time.sosix_time_now_unix_micros
 
 # reason: Wire inventory fields mirror worker heartbeat timestamps, capacity quotas, and boolean lifecycle flags directly.
 @allow(primitive_api)
@@ -426,6 +429,34 @@ pub fn caret_registry_refresh_worker_heartbeat_v1(reg: CaretControllerDispatchRe
     w.placement_expires_at_ms = now_ms + lease_ms
     caret_registry_register_worker_v1(reg, w)
 
+# Records the controller's live probe of a registered worker, its only
+# liveness signal (workers push no heartbeat). Alive: heartbeat and placement
+# lease renewed as by caret_registry_refresh_worker_heartbeat_v1, capability
+# revision bumped. Not alive: heartbeat cleared, so placement fails closed with
+# worker-stale. An unknown worker id leaves the registry unchanged.
+# reason: Live probe recording takes wall-clock epoch millisecond now_ms and a lease length in milliseconds.
+@allow(primitive_api)
+pub fn caret_registry_record_live_probe_v1(reg: CaretControllerDispatchRegistryV1,
+        worker_id: text, alive: bool, now_ms: i64, lease_ms: i64) -> CaretControllerDispatchRegistryV1:
+    if not reg.workers.contains_key(worker_id):
+        return reg
+    var w = reg.workers[worker_id]
+    if not alive:
+        w.last_heartbeat_ms = 0
+        return caret_registry_register_worker_v1(reg, w)
+    w.capability_rev = w.capability_rev + 1
+    caret_registry_refresh_worker_heartbeat_v1(caret_registry_register_worker_v1(reg, w), worker_id, now_ms, lease_ms)
+
+# A registrable worker address is `127.0.0.1:<port 1..65535>`: every
+# caret-serve binds loopback only, and the controller sends the worker's
+# bearer token in plaintext to this address. The address is stored as given
+# and compared byte-for-byte (the controller's self-test), so the port must be
+# its canonical spelling: ASCII digits only, no sign, space or leading zero.
+pub fn caret_worker_listen_addr_check_v1(listen_addr: text) -> Result<text, text>:
+    if not orchestrator_caret_loopback_addr_valid_v1(listen_addr):
+        return Err("worker-addr-not-loopback")
+    Ok(listen_addr)
+
 pub fn caret_registry_register_worker_v1(reg: CaretControllerDispatchRegistryV1,
         worker: CaretWorkerInventoryRecordV1) -> CaretControllerDispatchRegistryV1:
     if not builder_identifier_valid_v1(worker.worker_id):
@@ -515,6 +546,20 @@ fn _caret_check_worker_eligible_v1(worker: CaretWorkerInventoryRecordV1,
         return Err("worker-stale")
     if _caret_worker_placement_expired_v1(worker, now_ms):
         return Err("worker-placement-expired")
+    _caret_check_worker_fit_v1(worker, plan)
+
+# Eligibility with liveness waived: what a successful live probe would leave
+# placeable (a probe renews only the heartbeat and the placement lease).
+fn _caret_check_worker_eligible_ignoring_liveness_v1(worker: CaretWorkerInventoryRecordV1,
+        plan: CaretLaunchPlanV1) -> Result<bool, text>:
+    if worker.revoked:
+        return Err("worker-revoked")
+    if worker.draining:
+        return Err("worker-draining")
+    _caret_check_worker_fit_v1(worker, plan)
+
+fn _caret_check_worker_fit_v1(worker: CaretWorkerInventoryRecordV1,
+        plan: CaretLaunchPlanV1) -> Result<bool, text>:
     if plan.environment_kind == "container" and plan.image_arch != worker.arch:
         return Err("worker-image-arch-mismatch")
     if (worker.cpu_reserved_millis + plan.cpu_millis > worker.cpu_capacity_millis or
@@ -522,6 +567,30 @@ fn _caret_check_worker_eligible_v1(worker: CaretWorkerInventoryRecordV1,
             worker.active_launches >= worker.max_concurrent_launches):
         return Err("worker-quota-exhausted")
     Ok(true)
+
+# Workers an autoPlace plan should live-probe before placement, in the order
+# caret_registry_prepare_launch_v1 walks candidates: those placed ahead of the
+# first already-eligible worker (the walk stops there) that have an address,
+# fail only on liveness (worker-stale / worker-placement-expired), and would
+# be eligible once a probe renews them. Empty for a plan that names a worker.
+# reason: Candidate selection compares wall-clock now_ms against worker heartbeat and placement lease deadlines.
+@allow(primitive_api)
+pub fn caret_registry_auto_place_probe_candidates_v1(reg: CaretControllerDispatchRegistryV1,
+        plan: CaretLaunchPlanV1, now_ms: i64) -> [text]:
+    var out: [text] = []
+    if plan.worker_id != "" or not plan.auto_place:
+        return out
+    for cand_id in _caret_sort_text_keys_v1(reg.workers.keys()):
+        if cand_id == "local" and reg.direct_local_disabled:
+            continue
+        val cand = reg.workers[cand_id]
+        match _caret_check_worker_eligible_v1(cand, plan, now_ms):
+            case Ok(_):
+                return out
+            case Err(e):
+                if (e == "worker-stale" or e == "worker-placement-expired") and cand.listen_addr != "" and _caret_check_worker_eligible_ignoring_liveness_v1(cand, plan).is_ok():
+                    out.push(cand_id)
+    out
 
 fn _caret_reserve_worker_v1(worker: CaretWorkerInventoryRecordV1,
         plan: CaretLaunchPlanV1) -> CaretWorkerInventoryRecordV1:
@@ -912,7 +981,29 @@ pub fn caret_worker_rpc_write_frame_v1(stream: TcpStream, payload: text) -> Resu
     Ok(true)
 
 pub fn caret_worker_rpc_read_frame_v1(stream: TcpStream) -> Result<text, text>:
-    val header = match stream.read_line_bounded(64):
+    _caret_worker_rpc_read_frame_until_v1(stream, 0)
+
+# Arms the write timeout of a deadline-bounded call to the time remaining:
+# false once the deadline (epoch microseconds; 0 = none) has passed.
+fn _caret_worker_rpc_arm_deadline_v1(stream: TcpStream, deadline_us: i64) -> bool:
+    if deadline_us <= 0:
+        return true
+    val remaining_ms = (deadline_us - sosix_time_now_unix_micros()) / 1000
+    if remaining_ms <= 0:
+        return false
+    val _wt = stream.set_write_timeout(Some(remaining_ms))
+    true
+
+# A frame line: read_line_bounded with no deadline, else read_line_until,
+# which checks the clock before every byte (a trickling peer cannot stretch
+# the call past its deadline one per-read timeout at a time).
+fn _caret_worker_rpc_read_line_v1(stream: TcpStream, max_bytes: i64, deadline_us: i64) -> Result<text, IoError>:
+    if deadline_us <= 0:
+        return stream.read_line_bounded(max_bytes)
+    stream.read_line_until(max_bytes, deadline_us)
+
+fn _caret_worker_rpc_read_frame_until_v1(stream: TcpStream, deadline_us: i64) -> Result<text, text>:
+    val header = match _caret_worker_rpc_read_line_v1(stream, 64, deadline_us):
         case Ok(line): line.trim()
         case Err(_): return Err("worker-rpc-read-header-failed")
     val count = header.to_int() ?? 0
@@ -922,7 +1013,7 @@ pub fn caret_worker_rpc_read_frame_v1(stream: TcpStream) -> Result<text, text>:
     var total_bytes: i64 = 0
     var i = 0
     while i < count:
-        match stream.read_line_bounded(65536):
+        match _caret_worker_rpc_read_line_v1(stream, 65536, deadline_us):
             case Ok(line):
                 total_bytes = total_bytes + line.byte_len()
                 if total_bytes > 262144:
@@ -967,6 +1058,32 @@ pub fn caret_worker_rpc_call_v1(listen_addr: text, token: text, controller_id: t
     val _c = stream.close()
     reply
 
+# The same RPC under one overall budget shared by connect, write and read, for
+# a caller on the single-threaded serve loop (the pre-placement live probe):
+# a worker that accepts and never answers costs at most budget_ms, not 10 s
+# per blocking read.
+# reason: The overall RPC budget is a millisecond duration, as connect_timeout takes.
+@allow(primitive_api)
+pub fn caret_worker_rpc_call_within_v1(listen_addr: text, token: text, controller_id: text,
+        action: text, target: text, args: [text], budget_ms: i64) -> Result<text, text>:
+    if listen_addr == "" or token == "" or controller_id == "" or action == "" or budget_ms <= 0:
+        return Err("worker-rpc-invalid-request")
+    val deadline_us = sosix_time_now_unix_micros() + budget_ms * 1000
+    val stream = match TcpStream.connect_timeout(listen_addr, budget_ms):
+        case Ok(s): s
+        case Err(_): return Err("worker-rpc-connect-failed")
+    if not _caret_worker_rpc_arm_deadline_v1(stream, deadline_us):
+        val _c = stream.close()
+        return Err("worker-rpc-deadline-exceeded")
+    val payload = caret_worker_rpc_encode_request_v1(token, controller_id, action, target, args)
+    val wrote = caret_worker_rpc_write_frame_v1(stream, payload)
+    if wrote.is_err():
+        val _c = stream.close()
+        return Err(wrote.unwrap_err())
+    val reply = _caret_worker_rpc_read_frame_until_v1(stream, deadline_us)
+    val _c = stream.close()
+    reply
+
 export CaretWorkerInventoryRecordV1, CaretLaunchPlanV1, CaretWorkerReceiptV1
 export CaretSessionAllocationV1, CaretControllerDispatchRegistryV1, CaretHostProbeResultV1
 export caret_dispatch_registry_new_v1
@@ -976,9 +1093,11 @@ export caret_worker_receipt_encode_v1, caret_worker_receipt_decode_v1
 export caret_worker_inventory_encode_v1, caret_worker_inventory_decode_v1
 export caret_registry_register_worker_v1, caret_registry_list_hosts_v1, caret_registry_probe_host_v1
 export caret_registry_refresh_worker_heartbeat_v1
+export caret_registry_record_live_probe_v1, caret_worker_listen_addr_check_v1
+export caret_registry_auto_place_probe_candidates_v1
 export caret_registry_prepare_launch_v1, caret_registry_apply_receipt_checked_v1
 export caret_registry_apply_receipt_v1, caret_registry_mark_uncertain_v1
 export caret_registry_mark_dirty_worktree_v1, caret_registry_reconcile_restart_v1
 export caret_registry_relaunch_v1
 export caret_worker_rpc_write_frame_v1, caret_worker_rpc_read_frame_v1
-export caret_worker_rpc_encode_request_v1, caret_worker_rpc_call_v1
+export caret_worker_rpc_encode_request_v1, caret_worker_rpc_call_v1, caret_worker_rpc_call_within_v1

@@ -222,3 +222,32 @@ fixture's `computed: i64 = dep_seven()` cross-module call default (pinned by
 interpreted pure-Simple driver is still the unbounded-RSS/timeout path (Cause 2, unchanged).
 No in-seed fix: relaxing the Rust rejection would be a behaviour change contradicting its pinned
 tests. Status stays OPEN, owner: pure-Simple driver performance lane.
+
+## 2026-12-17 closeout1-l5-driver — Cause 2 gone on Stage 2; real subject found and fixed in source
+
+- **Cause 2 no longer reproduces.** The Dec 15 Stage 2 bootstrap CLI
+  (`bin/release/x86_64-unknown-linux-gnu/simple`, sha256 `12bc11db493ed6fb…`)
+  native-builds the fixture closure in 2:15–4:05 at ~0.86 GB peak RSS
+  (prior lane runs at `8701c1685f0`, 2026-12-16).
+- **The fixture's `\n` was wrong, not the compiler.** `print` appends a
+  newline on both the seed interpreter and native (`print("a\n")` emits
+  `a\n\n` on the seed), so the fixture printed blank lines that the guard's
+  exact `EXPECTED` never contained. The fixture prints now carry no `\n`.
+- **The guard's actual subject was red.** With the trait call removed, the
+  native binary prints the five other expected lines and exits 0. With it,
+  MIR lowering fails:
+  `native trait argument count mismatch: ...main::Greeter::greet`.
+  `lower_native_trait_method` (`50.mir/_MirLowering/native_trait_calls.spl`)
+  required one operand per slot parameter and never padded omitted trailing
+  defaults, unlike the direct-call lane (`pad_trailing_default_args`).
+- **Fix (source):** `NativeTraitMethodSlot` keeps each parameter's default
+  when it is a symbol-free literal (`native_trait_default_is_literal`), and
+  the trait-call lowering fills omitted slots from it. Non-literal or missing
+  defaults still fail closed. Seed-run MIR specs:
+  `test/01_unit/compiler/50.mir/native_trait_trailing_default_args_spec.spl`
+  3/3, including the padded operand values (0/3 with the fix reverted), and
+  `test/01_unit/compiler/50.mir/native_trait_trailing_default_guard_spec.spl` 3/3.
+- **Still missing:** the guard's own lane. The guard forces `SIMPLE_REQUIRE_FRESH=1` and answers
+  `ERROR — nothing was checked` on the deployed Stage 2, which predates the fix;
+  a native binary from a Stage 2 rebuilt with this fix has not run.
+  Cross-module provider traits (repository path) retain no defaults yet.

@@ -1,0 +1,540 @@
+#![allow(primitive_api)] # extracted verbatim contract ABI surface from src/app/test/riscv_gen2_qualification_receipt.spl
+# Pure-Simple RISC-V Gen2 HWIR qualification-receipt contract and renderer.
+#
+# Extracted from src/app/test/riscv_gen2_qualification_receipt.spl so unit specs
+# can import the pure contract without hitting the Stage-4 `/test/` closure
+# exclusion or pulling in runtime-mutex-dependent I/O shims.
+
+use std.nogc_sync_mut.io.file_ops.{file_hash_sha256, file_is_regular_no_follow,
+    file_read_regular_no_follow_bounded_bytes}
+use std.nogc_sync_mut.io_runtime.{file_read, file_read_result, file_read_raw_text_nullable}
+use std.nogc_async_mut.io.env_ops.{cwd}
+use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
+use std.common.json.value.{JsonValue, json_parse_value_strict,
+    json_value_field, json_value_text_or, json_value_as_i64}
+
+pub val RISCV_GEN2_QUALIFICATION_SCHEMA = "riscv-gen2-hwir-qualification-run-v2"
+pub val RISCV_GEN2_QUALIFICATION_ROOT =
+    "build/evidence/riscv_gen2_hwir_foundation"
+pub val RISCV_GEN2_BRANCH_COVERAGE_THRESHOLD_BP: i64 = 8000
+pub val RISCV_GEN2_QUALIFICATION_PRODUCT =
+    "riscv-gen2-zca-trap-single-outstanding-v3"
+pub val RISCV_GEN2_QUALIFICATION_EXCLUSIONS = [
+    "generated VHDL artifacts",
+    "generated VHDL testbench literals",
+    "legacy V1 generators",
+    "separate architectural retirement producer"]
+
+# Absence is a mismatch: an unreadable file never matches any expected digest.
+pub fn riscv_gen2_file_sha256_hex(path: text) -> text:
+    if not file_is_regular_no_follow(path):
+        return ""
+    val direct = file_hash_sha256(path) ?? ""
+    if g2_hex64(direct):
+        return direct
+    val max_bytes: i64 = 64 * 1024 * 1024
+    match file_read_regular_no_follow_bounded_bytes(path, max_bytes):
+        case Ok(bytes): return sha256_u8_hex(bytes)
+        case Err(_): ()
+    val raw_opt = file_read_raw_text_nullable(path)
+    if val content = raw_opt:
+        return sha256_text(content)
+    match file_read_result(path):
+        case Ok(content): return sha256_text(content)
+        case Err(_): ()
+    val content = file_read(path)
+    if content != "":
+        return sha256_text(content)
+    ""
+
+pub fn riscv_gen2_sha256_matches(path: text, expected: text) -> bool:
+    val actual = riscv_gen2_file_sha256_hex(path)
+    actual != "" and actual == expected
+
+pub class RiscvGen2QualificationRow:
+    architecture: text
+    product_id: text
+    target: text
+    profile: text
+    product_command_path: text
+    product_command_sha256: text
+    product_exit_code: i64
+    manifest_path: text
+    manifest_sha256: text
+    vhdl_path: text
+    vhdl_sha256: text
+    testbench_path: text
+    testbench_sha256: text
+    analyze_command_path: text
+    analyze_command_sha256: text
+    analyze_exit_code: i64
+    analyze_log_path: text
+    analyze_log_sha256: text
+    elaborate_command_path: text
+    elaborate_command_sha256: text
+    elaborate_exit_code: i64
+    elaborate_log_path: text
+    elaborate_log_sha256: text
+    run_command_path: text
+    run_command_sha256: text
+    run_exit_code: i64
+    run_log_path: text
+    run_log_sha256: text
+    source_identity_sha256: text
+    config_identity_sha256: text
+    graph_identity_sha256: text
+
+pub class RiscvGen2QualificationManifest:
+    cli_path: text
+    cli_sha256: text
+    cli_provenance_path: text
+    cli_provenance_sha256: text
+    source_revision: text
+    branch_coverage_command_path: text
+    branch_coverage_command_sha256: text
+    branch_coverage_log_path: text
+    branch_coverage_log_sha256: text
+    branch_coverage_basis_points: i64
+    owned_file_list_sha256: text
+    owned_file_manifest_path: text
+    owned_file_manifest_sha256: text
+    changed_files: [text]
+    exclusions: [text]
+    rows: [RiscvGen2QualificationRow]
+
+pub class RiscvGen2QualificationArtifacts:
+    run_dir: text
+    receipt_path: text
+    receipt_sha256: text
+    branch_coverage_basis_points: i64
+
+pub fn g2_hex64(value: text) -> bool:
+    if value.len() != 64: return false
+    var index: i64 = 0
+    while index < value.len():
+        val c = value[index:index + 1]
+        if not ((c >= "0" and c <= "9") or (c >= "a" and c <= "f")):
+            return false
+        index = index + 1
+    true
+
+pub fn g2_uint(value: text) -> Result<i64, text>:
+    if value == "" or value.len() > 10 or
+            (value.len() > 1 and value.starts_with("0")):
+        return Err("qualification-manifest-integer-invalid")
+    var parsed: i64 = 0
+    var index: i64 = 0
+    while index < value.len():
+        val c = value[index:index + 1]
+        if c < "0" or c > "9":
+            return Err("qualification-manifest-integer-invalid")
+        val digit = match c:
+            case "0": 0
+            case "1": 1
+            case "2": 2
+            case "3": 3
+            case "4": 4
+            case "5": 5
+            case "6": 6
+            case "7": 7
+            case "8": 8
+            case "9": 9
+            case _: -1
+        if digit < 0:
+            return Err("qualification-manifest-integer-invalid")
+        parsed = parsed * 10 + digit
+        index = index + 1
+    if parsed < 0 or parsed > 1000000000:
+        return Err("qualification-manifest-integer-invalid")
+    Ok(parsed)
+
+pub fn g2_safe_relative_path(path: text) -> bool:
+    if path == "" or path.starts_with("/") or path.starts_with("\\") or
+            path.starts_with("./") or path.starts_with("../") or
+            path.contains("/../") or path.contains("/./") or
+            path.contains("//") or path.contains("\\") or
+            path.contains("\n") or path.contains("\r"):
+        return false
+    if path.len() >= 2 and path[1:2] == ":": return false
+    not (path == "." or path == ".." or path.ends_with("/.") or
+        path.ends_with("/.."))
+
+pub fn g2_safe_run_id(run_id: text) -> bool:
+    if run_id == "" or run_id.len() > 128: return false
+    var index: i64 = 0
+    while index < run_id.len():
+        val c = run_id[index:index + 1]
+        if not ((c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or
+                (c >= "0" and c <= "9") or c == "-" or c == "_"):
+            return false
+        index = index + 1
+    true
+
+pub fn g2_json_escape(value: text) -> text:
+    value.replace("\\", "\\\\").replace("\"", "\\\"")
+        .replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+
+pub fn g2_absolute(path: text) -> text:
+    if path.starts_with("/"): path else: cwd() + "/" + path
+
+fn _g2_parse_env(encoded: text) -> Result<Dict<text, text>, text>:
+    if not encoded.ends_with("\n") or encoded.ends_with("\n\n"):
+        return Err("qualification-manifest-termination-invalid")
+    var fields: Dict<text, text> = {}
+    for line in encoded.trim().split("\n"):
+        val separator = line.index_of("=") ?? -1
+        if separator <= 0: return Err("qualification-manifest-row-invalid")
+        val key = line[0:separator]
+        val value = line[separator + 1:]
+        if key == "" or value == "" or fields.has(key):
+            return Err("qualification-manifest-row-invalid")
+        fields[key] = value
+    Ok(fields)
+
+fn _g2_required(fields: Dict<text, text>, key: text) -> Result<text, text>:
+    if not fields.has(key): return Err("qualification-manifest-missing-" + key)
+    val value = fields[key] ?? ""
+    if value == "": return Err("qualification-manifest-empty-" + key)
+    Ok(value)
+
+fn _g2_counted_values(fields: Dict<text, text>, count_key: text,
+        item_prefix: text, require_nonempty: bool) -> Result<[text], text>:
+    val count = g2_uint(_g2_required(fields, count_key)?)?
+    if count > 256 or (require_nonempty and count == 0):
+        return Err("qualification-manifest-count-invalid-" + count_key)
+    var values: [text] = []
+    var index: i64 = 1
+    while index <= count:
+        val value = _g2_required(fields, item_prefix + index.to_text())?
+        if value.contains("\n") or value.contains("\r") or values.contains(value):
+            return Err("qualification-manifest-list-value-invalid-" + item_prefix)
+        values.push(value)
+        index = index + 1
+    Ok(values)
+
+fn _g2_owned_file_list_text(changed_files: [text]) -> text:
+    var encoded = ""
+    for changed_file in changed_files:
+        encoded = encoded + changed_file + "\n"
+    encoded
+
+fn _g2_owned_file_list_sha256(changed_files: [text]) -> text:
+    sha256_text(_g2_owned_file_list_text(changed_files))
+
+pub fn riscv_gen2_owned_file_manifest_matches(encoded: text,
+        changed_files: [text]) -> bool:
+    if not encoded.ends_with("\n") or encoded.ends_with("\n\n"):
+        return false
+    val rows = encoded.trim().split("\n")
+    if rows.len() != changed_files.len(): return false
+    var index: i64 = 0
+    while index < rows.len():
+        val row = rows[index]
+        if row.len() < 67 or row[64:66] != "  ": return false
+        val digest = row[0:64]
+        val path = row[66:]
+        if (not g2_hex64(digest) or path != changed_files[index] or
+                not g2_safe_relative_path(path) or
+                not file_is_regular_no_follow(path) or
+                not riscv_gen2_sha256_matches(path, digest)):
+            return false
+        index = index + 1
+    true
+
+fn _g2_row_from_fields(fields: Dict<text, text>, index: i64,
+        architecture: text) -> Result<RiscvGen2QualificationRow, text>:
+    val prefix = "row_" + index.to_text() + "_"
+    if _g2_required(fields, prefix + "architecture")? != architecture:
+        return Err("qualification-manifest-row-architecture-invalid")
+    val expected_target = if architecture == "rv32":
+        "rv32-zca-cjal-critical"
+    else:
+        "rv64-zca-addiw-critical"
+    val expected_profile = if architecture == "rv32":
+        "riscv-gen2-rv32-zca-cjal-critical"
+    else:
+        "riscv-gen2-rv64-zca-addiw-critical"
+    val product_id = _g2_required(fields, prefix + "product_id")?
+    val target = _g2_required(fields, prefix + "target")?
+    val profile = _g2_required(fields, prefix + "profile")?
+    if (product_id != RISCV_GEN2_QUALIFICATION_PRODUCT or
+            target != expected_target or profile != expected_profile):
+        return Err("qualification-manifest-row-product-binding-invalid")
+    val product_command_path = _g2_required(fields, prefix + "product_command_path")?
+    val product_exit_code = g2_uint(
+        _g2_required(fields, prefix + "product_exit_code")?)?
+    if product_exit_code != 0: return Err("qualification-manifest-row-exit-nonzero")
+    val manifest_path = _g2_required(fields, prefix + "manifest_path")?
+    val vhdl_path = _g2_required(fields, prefix + "vhdl_path")?
+    val testbench_path = _g2_required(fields, prefix + "testbench_path")?
+    val analyze_command_path = _g2_required(fields, prefix + "analyze_command_path")?
+    val analyze_log_path = _g2_required(fields, prefix + "analyze_log_path")?
+    val elaborate_command_path = _g2_required(fields, prefix + "elaborate_command_path")?
+    val elaborate_log_path = _g2_required(fields, prefix + "elaborate_log_path")?
+    val run_command_path = _g2_required(fields, prefix + "run_command_path")?
+    val run_log_path = _g2_required(fields, prefix + "run_log_path")?
+    for path in [product_command_path, manifest_path, vhdl_path, testbench_path,
+                 analyze_command_path,
+                 analyze_log_path, elaborate_command_path, elaborate_log_path,
+                 run_command_path, run_log_path]:
+        if not g2_safe_relative_path(path):
+            return Err("qualification-manifest-row-path-invalid")
+    val product_command_sha = _g2_required(
+        fields, prefix + "product_command_sha256")?
+    val manifest_sha = _g2_required(fields, prefix + "manifest_sha256")?
+    val vhdl_sha = _g2_required(fields, prefix + "vhdl_sha256")?
+    val testbench_sha = _g2_required(fields, prefix + "testbench_sha256")?
+    val analyze_command_sha = _g2_required(fields, prefix + "analyze_command_sha256")?
+    val analyze_sha = _g2_required(fields, prefix + "analyze_log_sha256")?
+    val elaborate_command_sha = _g2_required(fields, prefix + "elaborate_command_sha256")?
+    val elaborate_sha = _g2_required(fields, prefix + "elaborate_log_sha256")?
+    val run_command_sha = _g2_required(fields, prefix + "run_command_sha256")?
+    val run_sha = _g2_required(fields, prefix + "run_log_sha256")?
+    val source_sha = _g2_required(fields, prefix + "source_identity_sha256")?
+    val config_sha = _g2_required(fields, prefix + "config_identity_sha256")?
+    val graph_sha = _g2_required(fields, prefix + "graph_identity_sha256")?
+    for digest in [product_command_sha, manifest_sha, vhdl_sha, testbench_sha,
+                   analyze_command_sha,
+                   analyze_sha, elaborate_command_sha, elaborate_sha,
+                   run_command_sha, run_sha, source_sha, config_sha, graph_sha]:
+        if not g2_hex64(digest):
+            return Err("qualification-manifest-row-sha256-invalid")
+    val analyze_exit = g2_uint(_g2_required(fields, prefix + "analyze_exit_code")?)?
+    val elaborate_exit = g2_uint(_g2_required(fields, prefix + "elaborate_exit_code")?)?
+    val run_exit = g2_uint(_g2_required(fields, prefix + "run_exit_code")?)?
+    if analyze_exit != 0 or elaborate_exit != 0 or run_exit != 0:
+        return Err("qualification-manifest-ghdl-exit-nonzero")
+    Ok(RiscvGen2QualificationRow(
+        architecture: architecture, product_id: product_id, target: target,
+        profile: profile, product_command_path: product_command_path,
+        product_command_sha256: product_command_sha,
+        product_exit_code: product_exit_code,
+        manifest_path: manifest_path, manifest_sha256: manifest_sha,
+        vhdl_path: vhdl_path, vhdl_sha256: vhdl_sha,
+        testbench_path: testbench_path, testbench_sha256: testbench_sha,
+        analyze_command_path: analyze_command_path,
+        analyze_command_sha256: analyze_command_sha, analyze_exit_code: analyze_exit,
+        analyze_log_path: analyze_log_path, analyze_log_sha256: analyze_sha,
+        elaborate_command_path: elaborate_command_path,
+        elaborate_command_sha256: elaborate_command_sha,
+        elaborate_exit_code: elaborate_exit,
+        elaborate_log_path: elaborate_log_path,
+        elaborate_log_sha256: elaborate_sha,
+        run_command_path: run_command_path, run_command_sha256: run_command_sha,
+        run_exit_code: run_exit,
+        run_log_path: run_log_path, run_log_sha256: run_sha,
+        source_identity_sha256: source_sha, config_identity_sha256: config_sha,
+        graph_identity_sha256: graph_sha))
+
+fn _g2_text_lists_equal(left: [text], right: [text]) -> bool:
+    if left.len() != right.len():
+        return false
+    var index: i64 = 0
+    while index < left.len():
+        if left[index] != right[index]:
+            return false
+        index = index + 1
+    true
+
+pub fn riscv_gen2_parse_qualification_manifest(
+        encoded: text) -> Result<RiscvGen2QualificationManifest, text>:
+    val fields = _g2_parse_env(encoded)?
+    var expected = [
+        "schema", "status", "cli_path", "cli_sha256", "cli_provenance_path",
+        "cli_provenance_sha256", "source_revision", "coverage_kind",
+        "branch_coverage_command_path", "branch_coverage_command_sha256",
+        "owned_file_list_sha256", "owned_file_manifest_path",
+        "owned_file_manifest_sha256", "changed_file_count", "exclusion_count",
+        "branch_coverage_threshold_basis_points", "branch_coverage_basis_points",
+        "branch_coverage_log_path", "branch_coverage_log_sha256"]
+    val changed_files = _g2_counted_values(
+        fields, "changed_file_count", "changed_file_", true)?
+    val exclusions = _g2_counted_values(
+        fields, "exclusion_count", "exclusion_", false)?
+    if not _g2_text_lists_equal(exclusions, RISCV_GEN2_QUALIFICATION_EXCLUSIONS):
+        return Err("qualification-manifest-exclusions-invalid")
+    var list_index: i64 = 1
+    while list_index <= changed_files.len():
+        expected.push("changed_file_" + list_index.to_text())
+        list_index = list_index + 1
+    list_index = 1
+    while list_index <= exclusions.len():
+        expected.push("exclusion_" + list_index.to_text())
+        list_index = list_index + 1
+    for index in [1, 2]:
+        val prefix = "row_" + index.to_text() + "_"
+        for suffix in ["architecture", "product_id", "target", "profile",
+                "product_command_path", "product_command_sha256", "product_exit_code",
+                "manifest_path", "manifest_sha256", "vhdl_path",
+                "vhdl_sha256", "testbench_path", "testbench_sha256",
+                "analyze_command_path", "analyze_command_sha256", "analyze_exit_code",
+                "analyze_log_path", "analyze_log_sha256", "elaborate_command_path",
+                "elaborate_command_sha256", "elaborate_exit_code",
+                "elaborate_log_path", "elaborate_log_sha256", "run_command_path",
+                "run_command_sha256", "run_exit_code", "run_log_path", "run_log_sha256",
+                "source_identity_sha256",
+                "config_identity_sha256", "graph_identity_sha256"]:
+            expected.push(prefix + suffix)
+    for key in fields.keys():
+        if not expected.contains(key):
+            return Err("qualification-manifest-unknown-" + key)
+    if _g2_required(fields, "schema")? != RISCV_GEN2_QUALIFICATION_SCHEMA or
+            _g2_required(fields, "status")? != "passed" or
+            _g2_required(fields, "coverage_kind")? != "branch":
+        return Err("qualification-manifest-contract-invalid")
+    val threshold = g2_uint(_g2_required(
+        fields, "branch_coverage_threshold_basis_points")?)?
+    val coverage = g2_uint(_g2_required(fields, "branch_coverage_basis_points")?)?
+    if threshold != RISCV_GEN2_BRANCH_COVERAGE_THRESHOLD_BP or coverage < threshold or
+            coverage > 10000:
+        return Err("qualification-manifest-branch-coverage-invalid")
+    val owned_file_list_sha = _g2_required(fields, "owned_file_list_sha256")?
+    if not g2_hex64(owned_file_list_sha):
+        return Err("qualification-manifest-owned-file-list-sha256-invalid")
+    if owned_file_list_sha != _g2_owned_file_list_sha256(changed_files):
+        return Err("qualification-manifest-owned-file-list-sha256-mismatch")
+    val owned_file_manifest_path = _g2_required(
+        fields, "owned_file_manifest_path")?
+    val owned_file_manifest_sha = _g2_required(
+        fields, "owned_file_manifest_sha256")?
+    if not g2_safe_relative_path(owned_file_manifest_path):
+        return Err("qualification-manifest-owned-file-manifest-path-invalid")
+    if not g2_hex64(owned_file_manifest_sha):
+        return Err("qualification-manifest-owned-file-manifest-sha256-invalid")
+    val cli_path = _g2_required(fields, "cli_path")?
+    val cli_provenance_path = _g2_required(fields, "cli_provenance_path")?
+    val coverage_log_path = _g2_required(fields, "branch_coverage_log_path")?
+    val coverage_command_path = _g2_required(
+        fields, "branch_coverage_command_path")?
+    for changed_file in changed_files:
+        if not g2_safe_relative_path(changed_file):
+            return Err("qualification-manifest-changed-file-invalid")
+    var changed_index: i64 = 1
+    while changed_index < changed_files.len():
+        if changed_files[changed_index] <= changed_files[changed_index - 1]:
+            return Err("qualification-manifest-changed-file-order-invalid")
+        changed_index = changed_index + 1
+    for path in [cli_path, cli_provenance_path, coverage_command_path,
+                 coverage_log_path]:
+        if not g2_safe_relative_path(path):
+            return Err("qualification-manifest-path-invalid")
+    val cli_sha = _g2_required(fields, "cli_sha256")?
+    val provenance_sha = _g2_required(fields, "cli_provenance_sha256")?
+    val source_revision = _g2_required(fields, "source_revision")?
+    val coverage_log_sha = _g2_required(fields, "branch_coverage_log_sha256")?
+    val coverage_command_sha = _g2_required(
+        fields, "branch_coverage_command_sha256")?
+    for digest in [cli_sha, provenance_sha, source_revision,
+                   coverage_command_sha, coverage_log_sha]:
+        if not g2_hex64(digest):
+            return Err("qualification-manifest-sha256-invalid")
+    val rv32 = _g2_row_from_fields(fields, 1, "rv32")?
+    val rv64 = _g2_row_from_fields(fields, 2, "rv64")?
+    Ok(RiscvGen2QualificationManifest(
+        cli_path: cli_path, cli_sha256: cli_sha,
+        cli_provenance_path: cli_provenance_path,
+        cli_provenance_sha256: provenance_sha, source_revision: source_revision,
+        branch_coverage_command_path: coverage_command_path,
+        branch_coverage_command_sha256: coverage_command_sha,
+        branch_coverage_log_path: coverage_log_path,
+        branch_coverage_log_sha256: coverage_log_sha,
+        branch_coverage_basis_points: coverage,
+        owned_file_list_sha256: owned_file_list_sha,
+        owned_file_manifest_path: owned_file_manifest_path,
+        owned_file_manifest_sha256: owned_file_manifest_sha,
+        changed_files: changed_files,
+        exclusions: exclusions, rows: [rv32, rv64]))
+
+fn _g2_json_text(object: JsonValue, key: text) -> text:
+    json_value_text_or(json_value_field(object, key), "")
+
+fn _g2_json_i64(object: JsonValue, key: text) -> i64:
+    json_value_as_i64(json_value_field(object, key)) ?? -1
+
+pub fn riscv_gen2_qualification_product_manifest_matches(encoded: text,
+        row: RiscvGen2QualificationRow) -> bool:
+    val root = match json_parse_value_strict(encoded):
+        case Ok(v): v
+        case Err(_): return false
+    val hwir = json_value_field(root, "hwir")
+    val target = json_value_field(root, "target")
+    val assurance = json_value_field(root, "assurance_policy")
+    val vhdl = json_value_field(root, "vhdl")
+    val expected_entity = if row.architecture == "rv32":
+        "riscv_gen2_zca_rv32_cjal_trap_single_outstanding_frontend"
+    else:
+        "riscv_gen2_zca_rv64_addiw_trap_single_outstanding_frontend"
+    val expected_xlen: i64 = if row.architecture == "rv32": 32 else: 64
+    val expected_artifact_target = "riscv" + expected_xlen.to_text()
+    (_g2_json_text(root, "source_closure_sha256") == row.source_identity_sha256 and
+     _g2_json_text(root, "entry_entity") == expected_entity and
+     _g2_json_text(root, "generation_route") ==
+        "hwir-gen2-trap-stateful-product-v3" and
+     _g2_json_text(hwir, "config_profile") == row.profile and
+     _g2_json_text(hwir, "graph_sha256") == row.graph_identity_sha256 and
+     _g2_json_text(target, "name") == expected_artifact_target and
+     _g2_json_i64(target, "xlen") == expected_xlen and
+     _g2_json_text(target, "profile") == row.profile and
+     _g2_json_text(assurance, "strictness") == "critical" and
+     _g2_json_text(vhdl, "path") == g2_absolute(row.vhdl_path) and
+     _g2_json_text(vhdl, "sha256") == row.vhdl_sha256)
+
+fn _g2_render_row(row: RiscvGen2QualificationRow, retained_prefix: text) -> text:
+    "    {\"architecture\":\"{g2_json_escape(row.architecture)}\",\n" +
+    "     \"product_id\":\"{g2_json_escape(row.product_id)}\",\n" +
+    "     \"target\":\"{g2_json_escape(row.target)}\",\n" +
+    "     \"profile\":\"{g2_json_escape(row.profile)}\",\n" +
+    "     \"product_command\":{\"source_path\":\"{g2_json_escape(row.product_command_path)}\",\"sha256\":\"{row.product_command_sha256}\",\"retained_path\":\"{retained_prefix}.product.command\"},\n" +
+    "     \"product_exit_code\":{row.product_exit_code},\n" +
+    "     \"product_manifest\":{\"source_path\":\"{g2_json_escape(row.manifest_path)}\",\"sha256\":\"{row.manifest_sha256}\",\"retained_path\":\"{retained_prefix}.manifest.json\"},\n" +
+    "     \"vhdl\":{\"source_path\":\"{g2_json_escape(row.vhdl_path)}\",\"sha256\":\"{row.vhdl_sha256}\",\"retained_path\":\"{retained_prefix}.vhd\"},\n" +
+    "     \"testbench\":{\"source_path\":\"{g2_json_escape(row.testbench_path)}\",\"sha256\":\"{row.testbench_sha256}\",\"retained_path\":\"{retained_prefix}.tb.vhd\"},\n" +
+    "     \"ghdl_analyze\":{\"command\":{\"source_path\":\"{g2_json_escape(row.analyze_command_path)}\",\"sha256\":\"{row.analyze_command_sha256}\",\"retained_path\":\"{retained_prefix}.analyze.command\"},\"exit_code\":{row.analyze_exit_code},\"log\":{\"source_path\":\"{g2_json_escape(row.analyze_log_path)}\",\"sha256\":\"{row.analyze_log_sha256}\",\"retained_path\":\"{retained_prefix}.analyze.log\"}},\n" +
+    "     \"ghdl_elaborate\":{\"command\":{\"source_path\":\"{g2_json_escape(row.elaborate_command_path)}\",\"sha256\":\"{row.elaborate_command_sha256}\",\"retained_path\":\"{retained_prefix}.elaborate.command\"},\"exit_code\":{row.elaborate_exit_code},\"log\":{\"source_path\":\"{g2_json_escape(row.elaborate_log_path)}\",\"sha256\":\"{row.elaborate_log_sha256}\",\"retained_path\":\"{retained_prefix}.elaborate.log\"}},\n" +
+    "     \"ghdl_run\":{\"command\":{\"source_path\":\"{g2_json_escape(row.run_command_path)}\",\"sha256\":\"{row.run_command_sha256}\",\"retained_path\":\"{retained_prefix}.run.command\"},\"exit_code\":{row.run_exit_code},\"log\":{\"source_path\":\"{g2_json_escape(row.run_log_path)}\",\"sha256\":\"{row.run_log_sha256}\",\"retained_path\":\"{retained_prefix}.run.log\"}},\n" +
+    "     \"source_identity_sha256\":\"{row.source_identity_sha256}\",\n" +
+    "     \"config_identity_sha256\":\"{row.config_identity_sha256}\",\n" +
+    "     \"graph_identity_sha256\":\"{row.graph_identity_sha256}\"\n" +
+    "    }"
+
+fn _g2_render_text_array(values: [text]) -> text:
+    var rendered = "["
+    var index: i64 = 0
+    while index < values.len():
+        if index > 0: rendered = rendered + ","
+        rendered = rendered + "\"" + g2_json_escape(values[index]) + "\""
+        index = index + 1
+    rendered + "]"
+
+pub fn riscv_gen2_render_qualification_receipt(
+        manifest: RiscvGen2QualificationManifest, run_id: text,
+        manifest_sha256: text) -> text:
+    "{\n" +
+    "  \"schema\":\"{RISCV_GEN2_QUALIFICATION_SCHEMA}\",\n" +
+    "  \"status\":\"passed\",\n" +
+    "  \"authority_level\":\"controlled_run_provenance\",\n" +
+    "  \"adversarial_provenance_boundary\":false,\n" +
+    "  \"promotes_release_qualification\":false,\n" +
+    "  \"run_id\":\"{g2_json_escape(run_id)}\",\n" +
+    "  \"run_manifest_sha256\":\"{manifest_sha256}\",\n" +
+    "  \"cli\":{\"source_path\":\"{g2_json_escape(manifest.cli_path)}\",\"sha256\":\"{manifest.cli_sha256}\",\"retained_path\":\"compiler.bin\"},\n" +
+    "  \"cli_provenance\":{\"source_path\":\"{g2_json_escape(manifest.cli_provenance_path)}\",\"sha256\":\"{manifest.cli_provenance_sha256}\",\"retained_path\":\"compiler.provenance.env\"},\n" +
+    "  \"source_revision\":\"{manifest.source_revision}\",\n" +
+    "  \"owned_file_list_sha256\":\"{manifest.owned_file_list_sha256}\",\n" +
+    "  \"owned_file_manifest\":{\"source_path\":\"{g2_json_escape(manifest.owned_file_manifest_path)}\",\"sha256\":\"{manifest.owned_file_manifest_sha256}\",\"retained_path\":\"owned-files.list\"},\n" +
+    "  \"branch_coverage\":{\"kind\":\"branch\",\"command\":{\"source_path\":\"{g2_json_escape(manifest.branch_coverage_command_path)}\",\"sha256\":\"{manifest.branch_coverage_command_sha256}\",\"retained_path\":\"branch_coverage.command\"},\"threshold_basis_points\":8000,\"basis_points\":{manifest.branch_coverage_basis_points},\"changed_files\":" + _g2_render_text_array(manifest.changed_files) + ",\"exclusions\":" + _g2_render_text_array(manifest.exclusions) + ",\"log\":{\"source_path\":\"{g2_json_escape(manifest.branch_coverage_log_path)}\",\"sha256\":\"{manifest.branch_coverage_log_sha256}\",\"retained_path\":\"branch_coverage.log\"}},\n" +
+    "  \"rows\":[\n" + _g2_render_row(manifest.rows[0], "rv32") + ",\n" +
+    _g2_render_row(manifest.rows[1], "rv64") + "\n  ]\n}\n"
+
+export RISCV_GEN2_QUALIFICATION_SCHEMA, RISCV_GEN2_QUALIFICATION_ROOT
+export RISCV_GEN2_BRANCH_COVERAGE_THRESHOLD_BP
+export RISCV_GEN2_QUALIFICATION_PRODUCT
+export RISCV_GEN2_QUALIFICATION_EXCLUSIONS
+export RiscvGen2QualificationRow, RiscvGen2QualificationManifest
+export RiscvGen2QualificationArtifacts
+export riscv_gen2_file_sha256_hex, riscv_gen2_sha256_matches
+export g2_hex64, g2_uint, g2_safe_relative_path, g2_safe_run_id, g2_json_escape, g2_absolute
+export riscv_gen2_owned_file_manifest_matches
+export riscv_gen2_parse_qualification_manifest
+export riscv_gen2_render_qualification_receipt
+export riscv_gen2_qualification_product_manifest_matches

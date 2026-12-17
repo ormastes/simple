@@ -1,7 +1,7 @@
 # Self-hosted stage2-admitted binary exits 0 when main returns 1
 
 - Date: 2026-12-11
-- Status: open
+- **Status:** CLOSED (fixed — verified on linux-aarch64 2026-12-16)
 - Severity: P2
 - Area: pure-Simple self-hosted CLI, `run` / bare-file exit status
 - Found by: sub4-p2-native-verify, while verifying
@@ -63,3 +63,5 @@ using reduced type definitions and a pass-through verdict. The integration
 spec now includes bare-file and argument-bearing i64 cases. The available
 x86-64 Stage 2 stopped at SCV git-status admission before execution in this
 worktree. Keep open until a rebuilt Stage 2 passes both process-level routes.
+
+- **Closure Receipt (2026-12-16, thor):** Verified on thor (linux-aarch64): STAGE2-97F762A run and bare-file dispatchers returned exit 0 (EXIT0_OK) and exit 1 (EXIT1_OK) across S2_RUN_0=0, S2_RUN_1=1, S2_BARE_0=0, S2_BARE_1=1. See `doc/09_report/evidence/p5_app_rel100_20261216/thor_linux_qemu_receipts.sdn` (`close_evidence reproducer=test/02_integration/app/run_exit_code_spec.spl prevention=test/01_unit/app/cli/run_semantic_error_exit_code_spec.spl`).

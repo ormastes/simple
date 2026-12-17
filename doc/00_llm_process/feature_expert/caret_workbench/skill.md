@@ -227,7 +227,8 @@ carries `unsupported_reason` "remote off", so it cannot be selected until
 remote placement is wired.
 `[+ Add SSH host]` does nothing yet (P1c, `host_setup.spl`). No layout emits
 an `OpenNewSession` / `OpenHostPicker` control, so the matching mouse arms in
-`cs_run_live` are unreachable (TODO there: bind or delete).
+`cs_run_live` are unreachable (TODO there: bind or delete; re-checked 2026-12-16 at
+`src/app/llm_caret/cs_main.spl:1735`).
 
 Trap: `launcher_overlay_rows_v1` counts every non-control code point as a
 cell, so the rest of an ANSI SGR sequence would shift the row. While a modal
@@ -251,4 +252,97 @@ podman's `arm64`). No mount field is needed for a stub: `cs_container_argv`
 bind-mounts the provider binary resolved on PATH read-only at its host path,
 so a stub `claude` runs inside stock alpine. Pinned by the second case of
 `test/03_system/app/llm_caret/cs_orchestrator_live_spec.spl`
-(SIMPLE_PODMAN_SMOKE=1).
+(SIMPLE_PODMAN_SMOKE=1). Landed #17816; pass result is as recorded by that lane, not re-run
+in the 2026-12-16 doc lane. Live probe: `_orch_caret_live_probe_worker_v1`
+(`caret_session_service_v1.spl:294`), worker-plan executor `:310`. Kimi trust and
+the clean 3-CLI run: #17781, #17818; PTY driver for specs: `src/lib/nogc_sync_mut/ui_test/tui_pty_driver.spl` (#17773).
+
+## Second worker process, loopback only, live (2026-12-16) — NOT remote-host evidence
+
+Evidence class: two processes, one host, loopback, shared bearer token,
+plaintext. No second machine, network, filesystem or arch is involved.
+`cs_orchestrator_second_worker_live_spec` (slow_it) starts a second
+`caret-serve --worker-id sim-a --disable-direct-local` (own runtime dir and
+smux session), drives `cs`: `/orchestrator start` -> `register-worker sim-a
+<addr> <token from its server.sdn>` -> `probe-host sim-a --live` -> `status`
+(`workerCount:2`) -> 65 s wait -> `launch-plan` with `workerId: sim-a` ->
+`stop`. It asserts the receipt carries sim-a's `smuxSession`, the stub
+`claude` is a direct child of the worker pid (cs and the worker get distinct
+stubs; cs's must not run), the controller is gone after `stop`, and SIGTERM to
+the worker reaps the worker and its agent.
+
+Liveness: workers push no heartbeat; the controller's `probe-self` pull is
+the only signal (`_orch_caret_live_probe_worker_v1` ->
+`caret_registry_record_live_probe_v1`). Before, `probe-host --live` set only
+the heartbeat (lease never renewed: unplaceable 300 s after registration) and
+a second worker went `worker-stale` 60 s after its last probe (seen live).
+Now an ok probe renews heartbeat + lease, a failed or not-ok probe clears the
+heartbeat (fail closed), and `launch-plan` naming a stale or lease-expired
+non-self worker probes it before placement. `auto_place` does not probe.
+
+Ownership: `/orchestrator stop` stops only the controller. A registered worker
+and its agents keep running until whoever started the worker stops it.
+Traps: give the worker's pty a file for output (`sh -c 'exec ... > log'`) —
+nothing drains the pane while a spec sleeps and its startup warnings fill the
+pty and block it. Open gaps (not designed here): no controller identity check
+on the worker (any caller presenting the worker's own id + token is accepted),
+token in plaintext on the wire, no enrollment (todo 457). `register-worker`
+refuses any address but `127.0.0.1:<port>` (`worker-addr-not-loopback`,
+`caret_worker_listen_addr_check_v1`, `src/app/orchestrator/caret_worker_dispatch_v1.spl:450-455`): the controller would otherwise send the
+worker token in plaintext off-host. The picker keeps `remote off`.
+Filed 2026-12-16: `caret_worker_no_controller_identity_plaintext_token_2026-12-16`
+(P2), `caret_launch_plan_live_probe_no_deadline_2026-12-16` (P3: the synchronous
+pre-placement probe can block the serve loop past the cs client's 10 s read),
+`caret_auto_place_skips_stale_second_worker_2026-12-16` (P3),
+`caret_orchestrator_stop_no_drain_opt_in_2026-12-16` (feature; Ruling R-a: stop
+correctly leaves workers it did not start).
+
+## cs command sweep (verified 2026-12-16; line loop/stdin and control port only; keybindings and mouse not exercised, no pty)
+
+Run on `bin/local/simple.prev-20261216` (the then-current seed had the http_server
+spawn-handle-0 regression fixed by #17842), stub `claude`/`codex` on PATH. Line loop (`printf ... | <seed> run
+src/app/llm_caret/cs_main.spl <session>`) is the cheap way to drive commands:
+/pin /unpin /max /min /restore /split /send /tell /all /broadcast /monitor
+(--sdn/--json) /inspect /key-to /crashed /containers /reap /relaunch /cleanup-old
+/sub list /capabilities /close and unknown-command all answer as documented. Headless `--control-port N` plus `--ctl N <cmd>`,
+`--monitor N [--human|--sdn|--json] [tgt]`, `--screen N [tgt]` all work and
+`--ctl N /quit` ends the server. (/browser, /caret continue, /a2ui, /split also answered in a manual run, not in the spec.) Repeatable spec:
+`test/03_system/app/llm_caret/cs_command_sweep_system_spec.spl`.
+Trap: client output is buried under visibility/parser warnings; read the tail.
+The unreachable OpenNewSession/OpenHostPicker mouse arms in cs_main were deleted
+(bug cs_mouse_open_new_session_variants_no_producer_2026-12-16; no cs layout emits those controls; openers are Ctrl+G c / Ctrl+G a / /new-session).
+
+## tmux live check (2026-12-16, private tmux server `-L cst1`)
+
+Exercised for real in tmux with `send-keys`: scv draft gateway process (health 200 with
+bearer token, SIGTERM by pid, clean stop); `cs` TUI with stub claude/codex on PATH:
+Ctrl+G p/n roster nav, Ctrl+G c dialog open and Esc close, Ctrl+G a host picker open
+(local host listed) and Esc, `/pin 1`, `/max`, `/restore`, `/orchestrator start`,
+`/hosts`, `/orchestrator launch-plan` (native stub, after the 60 s stale window),
+`/orchestrator stop`, `/launch claude --container alpine` (podman container created),
+SGR mouse click in the agent pane (header became `focus: terminal id5`), then
+`/kill`, `/quit` (no cs, gateway, orchestrator or container left behind).
+NOT exercised: remote hosts, real claude/codex CLIs, mouse wheel/double-click maximize,
+and a click on a roster row (no effect: `doc/08_tracking/bug/cs_roster_row_click_does_not_select_agent_2026-12-16.md`).
+Repeatable pty coverage: `test/03_system/app/llm_caret/cs_keybindings_pty_spec.spl`
+(nav, dialog, /pin, /max, /restore) using `tui_chord`, `tui_wait_gone`, `tui_screen_has`; it does not click. Mouse was exercised only in the manual tmux run (`tui_click` has a unit test only).
+
+## cs header click affordance (2026-12-16)
+
+- `cs_header_buttons(cols)` (`cs_dashboard.spl`) is the ONLY owner of header
+  button geometry: `[+new] [hosts]` right-anchored on row 0 at >= 60 cols,
+  `[+new]` alone at 30..59, none below 30. Never recompute spans elsewhere.
+- `_cs_live_layout_snapshot` turns them into `CaretHitControlV1`
+  (`topbar:new_session` / `topbar:host_picker`); a press + release on the same
+  control opens the launcher / picker via `_cs_modal_open`, the same path as
+  Ctrl+G c / a. Pinned by cs_main_spec "cs header click affordance" and the
+  SGR scenario in cs_launch_dialogs_pty_spec.
+- The snapshot's roster/terminal rects come from `cs_agent_area` (the
+  renderer's split), never a local `cols / 3`. A roster-row press + release
+  routes `SelectRosterRow(row - roster_rect.y)`; cs_main selects through
+  `_cs_switch_to_position`, the Ctrl+G <slot>/n/p `/switch` path. Agent rows
+  start at screen row 2 (0-based) in both split and narrow frames.
+- The snapshot takes `pane_mode` and whether the last frame showed a remote
+  screen: no roster rect while maximized or narrow+remote (a click there must
+  never `/switch`), full-width roster when minimized or narrow, and no header
+  buttons while maximized (`cs_header_buttons(cols, pane_mode)`).

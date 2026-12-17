@@ -59,6 +59,32 @@ pub fn native_build_fanout_needs_published_closure_v1(
         return true
     false
 
+var _inherited_worker_admit_cached_v1: bool = false
+var _inherited_worker_admit_key_v1: text = ""
+var _inherited_worker_admit_value_v1: CompilerEntrypointAdmissionV1? = None
+
+pub fn native_build_inherited_worker_admit_cache_reset_v1():
+    _inherited_worker_admit_cached_v1 = false
+    _inherited_worker_admit_key_v1 = ""
+    _inherited_worker_admit_value_v1 = None
+
+fn _inherited_worker_admit_cache_key_v1(
+    marker: text, path: text, digest: text, hir_profile: text,
+    closure_consumer: text, tldr_enabled: bool, args: [text]
+) -> text:
+    var parts: [text] = [
+        "{marker.byte_len()}:{marker}",
+        "{path.byte_len()}:{path}",
+        "{digest.byte_len()}:{digest}",
+        "{hir_profile.byte_len()}:{hir_profile}",
+        "{closure_consumer.byte_len()}:{closure_consumer}",
+        (if tldr_enabled: "1" else: "0"),
+        "{args.len()}"
+    ]
+    for arg in args:
+        parts.push("{arg.byte_len()}:{arg}")
+    parts.join("|")
+
 # reason: worker authority is a bounded child protocol, returning diagnostic text
 @allow(primitive_api)
 pub fn native_build_inherited_worker_admit_v1(args: [text]) -> Result<CompilerEntrypointAdmissionV1, text>:
@@ -66,6 +92,14 @@ pub fn native_build_inherited_worker_admit_v1(args: [text]) -> Result<CompilerEn
     val digest = env_get("SIMPLE_PARSE_CLOSURE_REQUEST_DIGEST") ?? ""
     if (env_get("SIMPLE_NATIVE_BUILD_WORKER") ?? "") != "1":
         return Err("inherited-worker-marker-missing")
+    val hir_profile = env_get("SIMPLE_HIR_WORKER_PROFILE_V1") ?? ""
+    val closure_consumer = env_get("SIMPLE_PARSE_CLOSURE_CONSUMER") ?? ""
+    val tldr_enabled = tldr_imports_enabled_v1()
+    val cache_key = _inherited_worker_admit_cache_key_v1(
+        "1", path, digest, hir_profile, closure_consumer, tldr_enabled, args)
+    if _inherited_worker_admit_cached_v1 and _inherited_worker_admit_key_v1 == cache_key:
+        if val cached = _inherited_worker_admit_value_v1:
+            return Ok(cached)
     # Decode the actual typed handoff before any admission can clear or
     # publish process authority. Optional markers cannot downgrade a
     # closure payload; an independently enabled TLDR route is explicit.
@@ -73,14 +107,17 @@ pub fn native_build_inherited_worker_admit_v1(args: [text]) -> Result<CompilerEn
         case Ok(value): value
         case Err(_): return Err("inherited-worker-policy-invalid")
     val required = native_build_inherited_worker_payload_requires_v1(
-        opened.user_args, tldr_imports_enabled_v1()) or
-        (env_get("SIMPLE_HIR_WORKER_PROFILE_V1") ?? "") == "1" or
-        (env_get("SIMPLE_PARSE_CLOSURE_CONSUMER") ?? "") == "1"
+        opened.user_args, tldr_enabled) or
+        hir_profile == "1" or
+        closure_consumer == "1"
     val protocol = native_build_inherited_worker_protocol_v1("1", path, digest, required)
     if protocol == "legacy":
         # Only independent bulk or explicit TLDR routes keep fresh admission.
         val legacy = compiler_entrypoint_admit_v1(["src"])
         if not legacy.valid: return Err(legacy.reason)
+        _inherited_worker_admit_cached_v1 = true
+        _inherited_worker_admit_key_v1 = cache_key
+        _inherited_worker_admit_value_v1 = Some(legacy)
         return Ok(legacy)
     if protocol != "inherited": return Err(protocol)
     val admission = compiler_entrypoint_inherited_admit_v1()
@@ -90,4 +127,7 @@ pub fn native_build_inherited_worker_admit_v1(args: [text]) -> Result<CompilerEn
     val request = native_build_closure_request_admit_v1(selection[0], selection[1:])?
     val selected = native_entry_closure_request_open_v1(request, opened.handoff.policy_digest)?
     if selected.identities.is_empty(): return Err("inherited-worker-empty-selection")
+    _inherited_worker_admit_cached_v1 = true
+    _inherited_worker_admit_key_v1 = cache_key
+    _inherited_worker_admit_value_v1 = Some(admission)
     Ok(admission)

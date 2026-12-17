@@ -22,11 +22,15 @@
 //!   place the call is stored at (`var w = mk(v)`) is checked like a
 //!   container holder, and one place kept twice by the same call
 //!   (`mk(v, v)`) is copied outright after its first occurrence;
-//!   a `push`/`append`/`insert`/`unshift` argument is stored too;
+//!   a `push`/`append`/`insert`/`unshift` argument is stored too; a whole
+//!   value-struct local stored into a local, a struct-literal field or a
+//!   repeated array-literal element is a store of each of its array fields
+//!   (`decide_struct`; a value struct at a field or index place is not planned);
 //! * and either `r` is SYNTACTICALLY written in place after the store in this
 //!   function, or the new holder (the `Let` / assigned local, the root of an
-//!   index-store target or of a `push` receiver) is, while `r` is still
-//!   mentioned or already held by another container.
+//!   index-store target or of a `push` receiver) is, while `r` can still be
+//!   read (`read_after`: mentioned later and not overwritten first) or an
+//!   earlier store already put the buffer in another container.
 //!
 //! A write is: an index store through the local, a `MUTATING_METHODS` call on
 //! it, an owner method, passing it to a writing or `mut` parameter of an
@@ -63,6 +67,7 @@ use super::lowering_core::{MirLowerResult, MirLowerer};
 use crate::hir::{HirExpr, HirExprKind, HirStmt, HirType, TypeId};
 use crate::mir::effects::CallTarget;
 use crate::mir::instructions::{MirInst, VReg};
+use crate::mir::Terminator;
 
 /// Builtin array methods that write their receiver in place. Any other
 /// method on an array receiver (`len`, `sum`, `contains`, `map`, ..) reads it.
@@ -147,44 +152,52 @@ pub(super) struct StoredArrayCopyPlanner<'p> {
     /// fields only, as `AggregateCopy` deep-copies them) to its array fields.
     /// Empty for anything else.
     pub struct_arrays: &'p dyn Fn(TypeId) -> Vec<Vec<usize>>,
-    /// The declared type of field `i` of struct type `ty`.
-    pub struct_field_ty: &'p dyn Fn(TypeId, usize) -> Option<TypeId>,
     /// A value of the type cannot hold an array, dict or object handle
     /// (scalars, text, and structs / enums / tuples of them: `LocalId?`).
     pub no_buffer: &'p dyn Fn(TypeId) -> bool,
+    /// The declared type of field `i` of struct type `ty`.
+    pub struct_field_ty: &'p dyn Fn(TypeId, usize) -> Option<TypeId>,
     /// Addresses of the stored value expressions that get `rt_array_copy`.
     pub out: HashSet<usize>,
-    /// Stored value-struct places (expression address) and the array-field
+    /// Stored value-struct locals (expression address) and the array-field
     /// paths their copy gives a private buffer.
     pub out_struct: std::collections::HashMap<usize, Vec<Vec<usize>>>,
-    /// Locals bound by a take of a put-back idiom (`put_back`) and the place
-    /// they were taken from; their store back is not a store.
-    takes: std::collections::HashMap<usize, HirExpr>,
-    /// Every exempted take in the function (pass 1), once per object on its
-    /// place: the root (with its local) and each class node below it (no
-    /// local: another name can hold that object), with the steps from it.
-    /// Writes through the taken local are writes to that place, which the
-    /// `Changes` scans cannot see, so any other store from an overlapping
-    /// place is copied (`taken_place_overlaps`).
-    exempt: Vec<(Option<usize>, TypeId, Vec<Pat>)>,
     /// Declared types of the function's locals (`HirFunction::locals`): the
     /// type a `Let` copies as (`effective_declared_ty` in lowering_stmt.rs).
     pub local_tys: &'p [TypeId],
-    /// A module global's type can hold an object of this class (or is erased).
-    pub global_reaches: &'p dyn Fn(TypeId) -> bool,
-    /// Store sites per source local (pass 1).
-    pub stores: std::collections::HashMap<usize, usize>,
+    /// Store sites per source local (pass 1), numbered in walk order.
+    pub stores: std::collections::HashMap<usize, Vec<usize>>,
+    /// The next store site (both passes walk the same sites in order) and,
+    /// in pass 2, the site being decided.
+    site: usize,
+    cur: usize,
+    /// Per site (pass 1): one past the last site of its own statement, or of
+    /// the outermost loop around it. A store of the same source at or past
+    /// that point runs after everything that follows this one, so it cannot
+    /// be an earlier holder of the buffer.
+    site_end: Vec<usize>,
     pub counting: bool,
     /// Caller-visible roots can be observed even after their last local use.
     param_count: usize,
+    /// Per parameter: `mut`, or the `self` of a `me` method. The callee's
+    /// writes are written back, so the caller holds what the callee leaves.
+    mut_params: &'p [bool],
     /// Memoized by stable HIR body address and parameter index for this plan.
     writes: std::cell::RefCell<std::collections::HashMap<(usize, usize), bool>>,
     /// `owner_method_may_write`, memoized by method body address, the
     /// watched path below its `self` and the alias key.
-    owner_writes:
-        std::cell::RefCell<std::collections::HashMap<(usize, Option<Vec<Pat>>, Option<(TypeId, Vec<Pat>)>), bool>>,
+    owner_writes: std::cell::RefCell<std::collections::HashMap<OwnerKey, bool>>,
+    /// Owner-method scans in progress (a recursion edge back to one of them
+    /// is assumed write-free), the lowest stack index such an edge hit in the
+    /// current scan, and the provisional "no write" results that depend on
+    /// an assumption still open (`owner_method_may_write`).
+    owner_stack: std::cell::RefCell<Vec<OwnerKey>>,
+    owner_low: std::cell::Cell<usize>,
+    owner_pending: std::cell::RefCell<Vec<(OwnerKey, usize)>>,
     depth: std::cell::Cell<usize>,
 }
+
+type OwnerKey = (usize, Option<Vec<Pat>>, Option<(TypeId, Vec<Pat>)>);
 
 /// How a scan looks at one local.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -225,14 +238,16 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         self.counting = true;
         self.walk_list(body, &mut Vec::new());
         self.counting = false;
-        self.takes.clear();
+        self.site = 0;
         self.walk_list(body, &mut Vec::new());
     }
 
     fn walk_list<'h>(&mut self, list: &'h [HirStmt], frames: &mut Vec<Frame<'h>>) {
         for (i, stmt) in list.iter().enumerate() {
             let rest = &list[i + 1..];
+            let first = self.site;
             self.plan_stmt(stmt, rest, frames);
+            let direct = self.site;
             let (loop_body, loop_cond) = match stmt {
                 HirStmt::While { body, condition, .. } => (Some(body.as_slice()), Some(condition)),
                 HirStmt::Loop { body, .. } | HirStmt::For { body, .. } => (Some(body.as_slice()), None),
@@ -247,6 +262,12 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                 self.walk_list(child, frames);
                 frames.pop();
             }
+            if self.counting {
+                let upto = if loop_body.is_some() { self.site } else { direct };
+                for end in &mut self.site_end[first..upto] {
+                    *end = self.site;
+                }
+            }
         }
     }
 
@@ -257,8 +278,6 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                 ty,
                 value: Some(value),
             } => {
-                // A rebinding ends a take (re-added below when it is one).
-                self.takes.remove(local_index);
                 // `var v2 = v`: the binding copies the struct block (site G),
                 // as the declared type; `val o: V? = v` copies nothing.
                 // Lowering copies as the local's declared type (`effective_declared_ty`).
@@ -268,49 +287,24 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                     .unwrap_or(*ty);
                 if let Some((r, paths)) = self
                     .struct_local(value)
-                    .filter(|(_, p)| (self.struct_arrays)(copy_ty) == *p)
+                    .filter(|(r, p)| r != local_index && (self.struct_arrays)(copy_ty) == *p)
                 {
-                    if r == *local_index {
-                    } else if put_back(value, *local_index, rest, self) {
-                        self.take(*local_index, value);
-                    } else {
-                        self.decide_struct(value, r, &paths, Some((*local_index, Vec::new())), rest, frames);
-                    }
+                    self.decide_struct(value, r, &paths, Some((*local_index, Vec::new())), rest, frames);
                 }
                 self.plan_expr(value, Some(*local_index), Some(Vec::new()), rest, frames)
             }
             HirStmt::Assign { target, value } => {
                 let holder = assign_holder(target);
-                // A rebinding ends a take (re-added below when it is one).
-                let rebound = match target.kind {
-                    HirExprKind::Local(b) => Some(b),
-                    _ => None,
-                };
-                if let Some(b) = rebound {
-                    self.takes.remove(&b);
-                }
                 // Lowering copies as the target's type (the value's when `ANY`).
                 let copy_ty = if target.ty == TypeId::ANY { value.ty } else { target.ty };
+                // `v2 = v`, both whole locals. A field or index target
+                // (`w.b = v`, `self.builder = b`) keeps the pre-planner sharing.
                 if let Some((r, paths)) = self
                     .struct_local(value)
-                    .filter(|(_, p)| (self.struct_arrays)(copy_ty) == *p)
+                    .filter(|(_, p)| matches!(target.kind, HirExprKind::Local(_)) && (self.struct_arrays)(copy_ty) == *p)
                 {
-                    // A field store of a value struct copies its block too, so
-                    // the target's root is the holder (`w.b = v`).
-                    // `b = self.builder` .. `self.builder = b` is a put-back too.
-                    let taken = matches!(target.kind, HirExprKind::Local(b) if put_back(value, b, rest, self));
-                    // The store back `P = b` of a take, with `b` dead after it,
-                    // restores the slot `b` was taken from: no second holder.
-                    let stored_back = matches!(value.kind, HirExprKind::Local(b)
-                        if self.takes.get(&b).is_some_and(|p| p == target)
-                            && !self.after(b, Probe::Mentions, rest, frames));
-                    if !is_local(target, r) && !taken && !stored_back {
-                        if let Some((h, slot)) = place_pats(target) {
-                            self.decide_struct(value, r, &paths, Some((h, slot)), rest, frames);
-                        }
-                    }
-                    if let (Some(b), true) = (rebound, taken) {
-                        self.take(b, value);
+                    if let (false, Some(h)) = (is_local(target, r), holder) {
+                        self.decide_struct(value, r, &paths, Some((h, Vec::new())), rest, frames);
                     }
                 } else if let Some(r) = self.array_local(value) {
                     // `x = x` creates no second holder.
@@ -469,6 +463,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
             }
             if !self.counting && places[i].is_some() && places[..i].contains(&places[i]) {
                 self.out.insert(*v as *const HirExpr as usize);
+                self.site += 1;
                 continue;
             }
             self.decide(v, r, result_holder.clone(), rest, frames);
@@ -499,16 +494,27 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         rest: &[HirStmt],
         frames: &[Frame<'_>],
     ) {
-        if self.counting {
-            *self.stores.entry(r).or_insert(0) += 1;
+        if self.next_site(r) {
             return;
         }
         let src = place_pats(v).map(|(_, p)| p).unwrap_or_default();
         let alias = self.alias_key(v);
         let alias = alias.as_ref().map(|(c, s)| (*c, s.as_slice()));
-        if self.needs_copy(r, &src, alias, holder.as_ref(), rest, frames) {
+        if self.needs_copy(r, &src, alias, holder.as_ref(), false, rest, frames) {
             self.out.insert(v as *const HirExpr as usize);
         }
+    }
+
+    /// Number the store site of source `r`; true in the counting pass, which
+    /// only records it.
+    fn next_site(&mut self, r: usize) -> bool {
+        self.cur = self.site;
+        self.site += 1;
+        if self.counting {
+            self.stores.entry(r).or_default().push(self.cur);
+            self.site_end.push(self.site);
+        }
+        self.counting
     }
 
     /// A value-struct place `v` (rooted at local `r`) stored into `holder`'s
@@ -525,8 +531,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         rest: &[HirStmt],
         frames: &[Frame<'_>],
     ) {
-        if self.counting {
-            *self.stores.entry(r).or_insert(0) += 1;
+        if self.next_site(r) {
             return;
         }
         let base = place_pats(v).map(|(_, p)| p).unwrap_or_default();
@@ -543,6 +548,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                 &src,
                 alias.as_ref().map(|(c, s)| (*c, s.as_slice())),
                 holder.as_ref(),
+                true,
                 rest,
                 frames,
             ) {
@@ -562,17 +568,18 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         src: &[Pat],
         alias: Alias<'_>,
         holder: Option<&(usize, Vec<Pat>)>,
+        escape: bool,
         rest: &[HirStmt],
         frames: &[Frame<'_>],
     ) -> bool {
         // The cheap liveness test runs before the holder-name fixpoint.
-        self.taken_place_overlaps(r, src, alias)
-            || self.after(r, Probe::Changes(src, false, alias), rest, frames)
-            || (r < self.param_count
-                || self.after(r, Probe::Mentions, rest, frames)
+        self.after(r, Probe::Changes(src, false, alias), rest, frames)
+            || (self.read_after(r, src, alias, rest, frames)
                 // `val p = P(arr: a); b = a; b[0] = 9`: another container
                 // already holds the buffer the new holder writes.
-                || self.stores.get(&r).is_some_and(|n| *n >= 2))
+                || self.stores.get(&r).is_some_and(|sites| {
+                    sites.iter().any(|s| *s != self.cur && *s < self.site_end[self.cur])
+                }))
                 && holder.is_some_and(|(h, slot)| {
                     // The holder, or a name it is later bound to (`rows2 = rows`,
                     // `var al = st`: a shallow copy shares what it holds), is
@@ -580,35 +587,58 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                     *h != r
                         && holder_names(*h, slot, rest, frames).map_or(true, |names| {
                             names
-                                .into_iter()
-                                .any(|(n, s)| self.after(n, Probe::Changes(&s, true, None), rest, frames))
+                                .iter()
+                                .any(|(n, s)| self.after(*n, Probe::Changes(s, true, None), rest, frames))
+                                || escape && self.holder_escapes_after(&names, rest, frames)
                         })
                 })
     }
 
-    /// Record the exempted take `b = P` (`put_back`).
-    fn take(&mut self, b: usize, place: &HirExpr) {
-        if self.counting {
-            if let (Some((chain, pats)), Some(r)) = (place_chain(place), root_local(place)) {
-                self.exempt.push((Some(r), chain[0].ty, pats.clone()));
-                for i in 1..chain.len() - 1 {
-                    if (self.is_ref)(chain[i].ty) {
-                        self.exempt.push((None, chain[i].ty, pats[i..].to_vec()));
+    /// The stored place `src` of `r` can still be read after the store: `r`
+    /// is mentioned later (`after`), unless the place is first overwritten as
+    /// a whole. `var nx = pack(acc.items, i); nx.items.push(i); acc = nx` in a
+    /// loop mentions `acc` again only through the next iteration, by which
+    /// time `acc` holds `nx`: the old buffer has one holder, and a copy per
+    /// iteration that is never freed made the loop quadratic (16000 calls
+    /// 8 ms / 49 MB -> 1.5 s / 2 GB,
+    /// doc/08_tracking/bug/db/stored_array_copy_arg_passed_twice_to_storing_callee_2026-12-15.sdn).
+    /// The overwrite is an assignment, later in the same list, to `r` or to a
+    /// field path of `r` leading to the place, of a value that does not read
+    /// the place; no statement before it reads the place (`reads_place`: `r`
+    /// as a whole, or a place of `r` at, above or below it; `acc.n` beside
+    /// `acc.items` is no read) or defers code. Early exits (`break`,
+    /// `continue`, or `return` that do not themselves read `src`) do not abort
+    /// the overwrite scan because forcing a copy on
+    /// `var nx = pack(acc.items, j); nx.items.push(j); if c: break; acc = nx`
+    /// causes O(N^2) blowup; the rare case where the exit actually fires
+    /// before `acc = nx` and a caller/outer scope reads `acc` is tracked in
+    /// doc/08_tracking/bug/db/stored_array_copy_exit_before_overwrite_shares_buffer_2026-12-17.sdn.
+    /// A class object on the place (`alias`) can be read through another name,
+    /// so it keeps the plain rule.
+    /// A parameter is read by the caller after the call whatever this body
+    /// mentions. Only a `mut` parameter (or a `me` method's `self`) overwritten
+    /// that way is not: the caller gets the overwritten value back (`me
+    /// step(x)`: `var st = pack(self.items, x)` .. `self.items = st.items`).
+    fn read_after(&self, r: usize, src: &[Pat], alias: Alias<'_>, rest: &[HirStmt], frames: &[Frame<'_>]) -> bool {
+        let param = r < self.param_count;
+        if alias.is_none() && (!param || self.mut_params[r]) {
+            for stmt in rest {
+                if let HirStmt::Assign { target, value } = stmt {
+                    if place_pats(target).is_some_and(|(t, w)| {
+                        t == r && src.starts_with(&w) && w.iter().all(|s| matches!(s, Pat::Field(_)))
+                    }) {
+                        if reads_place(value, r, src) {
+                            break;
+                        }
+                        return false;
                     }
+                }
+                if stmt_reads_place(stmt, r, src) || stmt_defers(stmt) {
+                    break;
                 }
             }
         }
-        self.takes.insert(b, place.clone());
-    }
-
-    /// The stored place `src` of `r` (alias key `alias`) overlaps a place an
-    /// exempted take writes in place through its taken local: `val snap =
-    /// self.builder; var b = self.builder; b.emit(1); self.builder = b`.
-    fn taken_place_overlaps(&self, r: usize, src: &[Pat], alias: Alias<'_>) -> bool {
-        let overlap = |a: &[Pat], b: &[Pat]| pats_prefix(a, b) || pats_prefix(b, a);
-        self.exempt.iter().any(|(er, ety, ep)| {
-            (*er == Some(r) && overlap(ep, src)) || alias.is_some_and(|(c, s)| c == *ety && overlap(ep, s))
-        })
+        param || self.after(r, Probe::Mentions, rest, frames)
     }
 
     /// The callee keeps its parameter without writing it in place. A callee
@@ -659,8 +689,16 @@ impl<'p> StoredArrayCopyPlanner<'p> {
     /// place overlapping `watch` (a mention, not only a syntactic write: the
     /// take-off `var a = self.pixels; a[i] = v; self.pixels = a` writes it
     /// through an alias), never lets bare `self` escape, and every method it
-    /// calls on `self` is cleared the same way. No single body, recursion and
-    /// the depth cap all count as a write.
+    /// calls on `self` is cleared the same way. No single body and the depth
+    /// cap count as a write.
+    ///
+    /// Recursion (`scan_token -> handle_indentation -> scan_token`) is the
+    /// least fixpoint: an edge back to a method still being scanned assumes
+    /// it writes nothing. A write found under that assumption is a real
+    /// write; a "no write" result is final only once every assumption it
+    /// used is closed (its own scan, or an ancestor's that ends "no write").
+    /// Counting every cycle as a write copied CoreLexer.source_chars per
+    /// token (stage2_lexer_per_token_lexer_copy_quadratic_parse_rss_2026-12-16).
     /// `watch` is `None` when `self` is not on the watched path, only a
     /// holder of an object of the alias class somewhere below it.
     fn owner_method_may_write(&self, recv: TypeId, method: &str, watch: Option<&[Pat]>, alias: Alias<'_>) -> bool {
@@ -675,19 +713,63 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         if let Some(hit) = self.owner_writes.borrow().get(&key) {
             return *hit;
         }
+        if let Some(open) = self.owner_stack.borrow().iter().position(|k| *k == key) {
+            self.owner_low.set(self.owner_low.get().min(open));
+            return false;
+        }
+        // A provisional "no write" still waiting on an open scan is reused
+        // with the assumption it rests on: rescanning it from every sibling
+        // was factorial in a clique of read-only methods.
+        if let Some((_, low)) = self.owner_pending.borrow().iter().find(|(k, _)| *k == key) {
+            self.owner_low.set(self.owner_low.get().min(*low));
+            return false;
+        }
         let depth = self.depth.get();
         if depth >= 16 {
             return true;
         }
-        self.owner_writes.borrow_mut().insert(key.clone(), true);
+        let at = self.owner_stack.borrow().len();
+        self.owner_stack.borrow_mut().push(key.clone());
+        let outer_low = self.owner_low.replace(usize::MAX);
+        let pending_mark = self.owner_pending.borrow().len();
         self.depth.set(depth + 1);
         let hit = body.iter().any(|s| self.self_stmt_touches(s, me, watch, alias));
         self.depth.set(depth);
-        self.owner_writes.borrow_mut().insert(key, hit);
+        self.owner_stack.borrow_mut().pop();
+        let low = self.owner_low.get();
+        if hit {
+            // Provisional "no write" results below may have assumed this
+            // method writes nothing: drop them, they are rescanned on demand.
+            self.owner_pending.borrow_mut().truncate(pending_mark);
+            self.owner_writes.borrow_mut().insert(key, true);
+        } else if low >= at {
+            // Every assumption made in this scan is closed, and it held.
+            let settled: Vec<(OwnerKey, usize)> = self.owner_pending.borrow_mut().drain(pending_mark..).collect();
+            let mut writes = self.owner_writes.borrow_mut();
+            for (k, _) in settled {
+                writes.insert(k, false);
+            }
+            writes.insert(key, false);
+        } else {
+            // What this scan settled rests on its own open assumptions now.
+            let mut pending = self.owner_pending.borrow_mut();
+            for (_, l) in pending[pending_mark..].iter_mut() {
+                *l = (*l).min(low);
+            }
+            pending.push((key, low));
+        }
+        let closed = !hit && low >= at;
+        self.owner_low.set(if closed { outer_low } else { outer_low.min(low) });
         hit
     }
 
     fn self_stmt_touches(&self, stmt: &HirStmt, me: usize, watch: Option<&[Pat]>, alias: Alias<'_>) -> bool {
+        // An assignment target is a write, never a read: its own place gets
+        // no scalar-read exemption (`self.chars[i] = c`).
+        if let HirStmt::Assign { target, value } = stmt {
+            return self.self_place_touches(target, me, watch, alias)
+                || self.self_expr_touches(value, me, watch, alias);
+        }
         matches!(stmt, HirStmt::Let { local_index, .. } if *local_index == me)
             || stmt_direct_exprs(stmt)
                 .into_iter()
@@ -698,6 +780,55 @@ impl<'p> StoredArrayCopyPlanner<'p> {
     }
 
     fn self_expr_touches(&self, e: &HirExpr, me: usize, watch: Option<&[Pat]>, alias: Alias<'_>) -> bool {
+        match &e.kind {
+            // A scalar element read (`self.chars[i]`) or a length read
+            // (`self.chars.len()`) of a builtin array place reads the buffer
+            // and cannot write it or hand it on: only the index expressions
+            // along the place can reach `self`. Without this, every owner
+            // method that merely read a watched array field counted as a
+            // write, and `var n = lexer; n.scan_token()` copied the whole
+            // per-char source array on every token
+            // (stage2_lexer_per_token_lexer_copy_quadratic_parse_rss_2026-12-16).
+            HirExprKind::Index { receiver, index }
+                if is_scalar(e.ty) && (self.is_array)(receiver.ty) && place_root(receiver).is_some() =>
+            {
+                self.self_expr_touches(index, me, watch, alias) || self.place_indices_touch(receiver, me, watch, alias)
+            }
+            HirExprKind::MethodCall {
+                receiver, method, args, ..
+            } if (method == "len" || method == "is_empty")
+                && (self.is_array)(receiver.ty)
+                && place_root(receiver).is_some() =>
+            {
+                args.iter().any(|a| self.self_expr_touches(a, me, watch, alias))
+                    || self.place_indices_touch(receiver, me, watch, alias)
+            }
+            // `&self.chars[i]` may be written through: no read exemption.
+            HirExprKind::Ref(inner) => self.self_place_touches(inner, me, watch, alias),
+            _ => self.self_place_touches(e, me, watch, alias),
+        }
+    }
+
+    /// The index expressions along place `e` (`self.rows[i].cells[j]`: `i`,
+    /// `j`) touch `self`; the place's own steps are a read.
+    fn place_indices_touch(&self, e: &HirExpr, me: usize, watch: Option<&[Pat]>, alias: Alias<'_>) -> bool {
+        let mut cur = e;
+        loop {
+            match &cur.kind {
+                HirExprKind::FieldAccess { receiver, .. } => cur = receiver,
+                HirExprKind::Index { receiver, index } => {
+                    if self.self_expr_touches(index, me, watch, alias) {
+                        return true;
+                    }
+                    cur = receiver;
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    /// `self_expr_touches` without the read exemptions, for write contexts.
+    fn self_place_touches(&self, e: &HirExpr, me: usize, watch: Option<&[Pat]>, alias: Alias<'_>) -> bool {
         // A bare object of the alias class (a local, a parameter, a global)
         // escapes like bare `self`.
         let alias_object = |e: &HirExpr| alias.is_some_and(|(c, _)| e.ty == c);
@@ -776,20 +907,20 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         }
     }
 
-    /// A value-struct place rooted at a local whose copy holds array fields:
-    /// the root local and the field paths to those arrays.
+    /// A whole value-struct local whose copy holds array fields: the local
+    /// and the field paths to those arrays. A field or index place
+    /// (`self.builder`, `w.a`, `xs[i]`) is not planned: `var b = self.builder`
+    /// .. `self.builder = b` copied every array of the builder per call
+    /// wherever the window between the two was not provably free of other
+    /// readers, about 4,800 extra static copy sites in the compiler's own
+    /// lowering (2566 -> 7385), so those stores keep the pre-planner sharing.
+    /// Open: doc/08_tracking/bug/db/value_struct_stored_twice_shares_array_field_2026-12-15.sdn
     fn struct_local(&self, v: &HirExpr) -> Option<(usize, Vec<Vec<usize>>)> {
-        if !matches!(
-            v.kind,
-            HirExprKind::Local(_) | HirExprKind::FieldAccess { .. } | HirExprKind::Index { .. }
-        ) {
+        let HirExprKind::Local(r) = v.kind else {
             return None;
-        }
+        };
         let paths = (self.struct_arrays)(v.ty);
-        if paths.is_empty() {
-            return None;
-        }
-        root_local(v).map(|r| (r, paths))
+        (!paths.is_empty()).then_some((r, paths))
     }
 
     /// The alias key of stored place `v`: its innermost class-typed object
@@ -899,6 +1030,88 @@ impl<'p> StoredArrayCopyPlanner<'p> {
             }
         }
         false
+    }
+
+    /// A holder of a value-struct copy (one of `names`: it, or a name bound to it) leaves the
+    /// function after this point: returned, the final value of a list, stored
+    /// anywhere but a bare local alias (`holder_names` follows those), or
+    /// passed as a call argument. Whoever gets it may write its array fields,
+    /// so they need private buffers even when this function only reads them
+    /// (fable review of the read-only elision: `var n = l; n.step(); n` handed
+    /// the caller `l`'s buffer and `m.grow()` grew `l`).
+    ///
+    /// Counted only for a holder that is also the receiver of a user method
+    /// after this point, the case the read-only elision changed. An escape
+    /// alone (`var n = l; n`, `var n = l; keep(n)`) never copied before that
+    /// elision either; copying every such store added 321 static copy sites
+    /// to the compiler's own lowering (2818 -> 3139, base 2567), so it keeps
+    /// the pre-planner sharing.
+    /// Open: doc/08_tracking/bug/db/value_struct_copy_paths_outside_planner_share_array_fields_2026-12-16.sdn
+    fn holder_escapes_after(&self, names: &[(usize, Vec<Pat>)], rest: &[HirStmt], frames: &[Frame<'_>]) -> bool {
+        let lists = || {
+            std::iter::once(rest)
+                .chain(frames.iter().flat_map(|f| f.loop_body.into_iter().chain(std::iter::once(f.rest))))
+        };
+        names.iter().any(|(h, _)| lists().any(|l| self.list_escapes(l, *h)))
+            && names.iter().any(|(h, _)| lists().any(|l| self.list_calls_method_on(l, *h)))
+    }
+
+    /// A user (non-builtin) method is called on a place of local `h`.
+    fn list_calls_method_on(&self, list: &[HirStmt], h: usize) -> bool {
+        list.iter().any(|stmt| {
+            stmt_direct_exprs(stmt).into_iter().any(|e| self.expr_calls_method_on(e, h))
+                || child_stmt_lists(stmt).into_iter().any(|l| self.list_calls_method_on(l, h))
+        })
+    }
+
+    fn expr_calls_method_on(&self, e: &HirExpr, h: usize) -> bool {
+        match &e.kind {
+            HirExprKind::MethodCall { receiver, .. }
+                if root_local(receiver) == Some(h) && !(self.builtin_receiver)(receiver.ty) =>
+            {
+                true
+            }
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+                self.list_calls_method_on(stmts, h)
+            }
+            _ => {
+                let mut children = Vec::new();
+                expr_children(e, &mut children);
+                children.into_iter().any(|c| self.expr_calls_method_on(c, h))
+            }
+        }
+    }
+
+    fn list_escapes(&self, list: &[HirStmt], h: usize) -> bool {
+        list.iter().enumerate().any(|(at, stmt)| {
+            let carries = |v: &HirExpr| mentions(v, h) && !(self.no_buffer)(v.ty);
+            let stored = match stmt {
+                HirStmt::Return(Some(v)) => carries(v),
+                HirStmt::Expr(v) => at + 1 == list.len() && carries(v),
+                HirStmt::Let { value: Some(v), .. } => !is_local(v, h) && carries(v),
+                HirStmt::Assign { target, value } => {
+                    !(is_local(value, h) && matches!(target.kind, HirExprKind::Local(_))) && carries(value)
+                }
+                _ => false,
+            };
+            stored
+                || stmt_direct_exprs(stmt).into_iter().any(|e| self.arg_carries(e, h))
+                || child_stmt_lists(stmt).into_iter().any(|l| self.list_escapes(l, h))
+        })
+    }
+
+    /// A call or method-call argument inside `e` carries `h`'s buffers.
+    fn arg_carries(&self, e: &HirExpr, h: usize) -> bool {
+        let args = match &e.kind {
+            HirExprKind::Call { args, .. } | HirExprKind::MethodCall { args, .. } => args.as_slice(),
+            _ => &[],
+        };
+        if args.iter().any(|a| mentions(a, h) && !(self.no_buffer)(a.ty)) {
+            return true;
+        }
+        let mut children = Vec::new();
+        expr_children(e, &mut children);
+        children.into_iter().any(|c| self.arg_carries(c, h))
     }
 
     fn stmt_hits(&self, stmt: &HirStmt, r: usize, probe: Probe<'_>) -> bool {
@@ -1119,7 +1332,7 @@ impl<'a> MirLowerer<'a> {
     pub(super) fn plan_stored_array_copies(
         &self,
         body: &[HirStmt],
-        param_count: usize,
+        mut_params: &[bool],
         local_tys: &[TypeId],
     ) -> (HashSet<usize>, std::collections::HashMap<usize, Vec<Vec<usize>>>) {
         let Some(registry) = self.type_registry else {
@@ -1306,24 +1519,19 @@ impl<'a> MirLowerer<'a> {
             },
             out: HashSet::new(),
             out_struct: Default::default(),
-            takes: Default::default(),
-            exempt: Vec::new(),
             local_tys,
-            // `HirModule::globals` also lists functions, externs and type
-            // constructors; only the variables can hold an object.
-            global_reaches: &|c| {
-                self.global_types.iter().any(|(name, t)| {
-                    !self.hir_functions_by_name.contains_key(name)
-                        && !self.extern_fn_name_set.contains(name)
-                        && registry.get_type_name(*t) != Some(name.as_str())
-                        && (*t == TypeId::ANY || *t == c || reaches(*t, c))
-                })
-            },
             stores: Default::default(),
+            site: 0,
+            cur: 0,
+            site_end: Vec::new(),
             counting: false,
-            param_count,
+            param_count: mut_params.len(),
+            mut_params,
             writes: Default::default(),
             owner_writes: Default::default(),
+            owner_stack: Default::default(),
+            owner_low: std::cell::Cell::new(usize::MAX),
+            owner_pending: Default::default(),
             depth: Default::default(),
         };
         planner.plan(body);
@@ -1411,9 +1619,16 @@ impl<'a> MirLowerer<'a> {
     }
 
     /// Give the array fields at `paths` of the fresh struct copy `dest` (of
-    /// type `ty`) private buffers (`decide_struct`).
+    /// type `ty`, copied from `src`) private buffers (`decide_struct`).
+    ///
+    /// `src` can be nil: a dict-miss or absent optional read stored at a
+    /// struct-typed place (`val e = self.env[k]` before `e.?`). The field
+    /// reads run only when `src` is present; loading field 0 of the nil copy
+    /// was the Stage 2 SEGV in `_bind_module_constants`
+    /// (native_build_module_level_binding_segv_bind_module_constants_2026-12-16).
     pub(super) fn copy_struct_array_fields(
         &mut self,
+        src: VReg,
         dest: VReg,
         ty: TypeId,
         paths: &[Vec<usize>],
@@ -1421,6 +1636,27 @@ impl<'a> MirLowerer<'a> {
         let Some(registry) = self.type_registry else {
             return Ok(());
         };
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let (present_id, merge_id) = self.with_func(|func, current_block| {
+            let present = func.new_vreg();
+            let present_id = func.new_block();
+            let merge_id = func.new_block();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::Call {
+                dest: Some(present),
+                target: CallTarget::from_name("rt_is_some"),
+                args: vec![src],
+            });
+            block.terminator = Terminator::Branch {
+                cond: present,
+                then_block: present_id,
+                else_block: merge_id,
+            };
+            (present_id, merge_id)
+        })?;
+        self.set_current_block(present_id)?;
         for path in paths {
             // Resolve the owner and field type of every step first.
             let mut steps = Vec::new();
@@ -1476,7 +1712,8 @@ impl<'a> MirLowerer<'a> {
                 }
             })?;
         }
-        Ok(())
+        self.finalize_block_jump(merge_id)?;
+        self.set_current_block(merge_id)
     }
 
     /// `rt_array_copy` of a stored array local planned above.
@@ -1871,195 +2108,13 @@ fn expr_scalar_reads(e: &HirExpr, r: usize) -> bool {
     }
 }
 
-/// The take-and-put-back idiom `var b = P` (or `b = P`); ..b mutated..; `P = b`
-/// (`var b = self.builder` .. `self.builder = b`, `var blk = self.blocks[i]`
-/// .. `self.blocks[i] = blk`): `P` is overwritten with `b` before anything
-/// can read it, so mutating `b` in place equals mutating `P` in place and the
-/// copy is not a real dup place. `P` is a place rooted at a local whose first
-/// step is a field; an index step must be a local (not rebound in the window)
-/// or an integer literal. In the statements between the take and the store
-/// back (same list):
-/// - `b` is used only as the receiver of a method call whose result is a
-///   scalar or nothing, as a scalar field read, or as the root of an
-///   assignment target -- never as a value (`val snap = b`, `xs.push(b)`,
-///   `P2(o: b)` would keep a second holder of `P`'s buffers);
-/// - `P`'s root is only read through OTHER fields whose values cannot reach
-///   the root's type, and nothing else has a type that can reach it (a second
-///   name for the root object could read or write `P`);
-/// - no exit (`return`, `break`, `continue`, also inside blocks) and no
-///   closure, generator, future, actor or `await`.
-/// The store back itself is planned on its own (`takes`); stores from places
-/// overlapping `P` elsewhere in the function are copied (`exempt`).
-fn put_back(value: &HirExpr, b: usize, rest: &[HirStmt], p: &StoredArrayCopyPlanner<'_>) -> bool {
-    let Some((chain, pats)) = place_chain(value) else {
-        return false;
-    };
-    let HirExprKind::Local(r) = chain[0].kind else {
-        return false;
-    };
-    // Every object on `P` (the root, and each class node below it, which a
-    // second name such as `c: Ctx` or a global may hold).
-    let mut guards = vec![chain[0].ty];
-    guards.extend(
-        chain
-            .iter()
-            .skip(1)
-            .take(pats.len().saturating_sub(1))
-            .map(|n| n.ty)
-            .filter(|t| (p.is_ref)(*t)),
-    );
-    let shared = (p.is_ref)(chain[0].ty) || guards.len() > 1;
-    // A call in the window can reach a class object on `P` through a global.
-    let calls_ok = !shared || !guards.iter().any(|g| (p.global_reaches)(*g));
-    let Some(Pat::Field(f0)) = pats.first().copied() else {
-        return false;
-    };
-    if r == b {
-        return false;
-    }
-    // Index locals of `P`; any other index form is refused.
-    let mut fixed = vec![r, b];
-    for node in &chain {
-        if let HirExprKind::Index { index, .. } = &node.kind {
-            match index.kind {
-                HirExprKind::Local(i) if i != b && i != r => fixed.push(i),
-                HirExprKind::Integer(_) => {}
-                _ => return false,
-            }
-        }
-    }
-    let w = Window {
-        r,
-        b,
-        f0,
-        guards: &guards,
-        calls_ok,
-        fixed: &fixed,
-        reaches: p.reaches,
-        plain: p.no_buffer,
-    };
-    for stmt in rest {
-        if let HirStmt::Assign { target, value: stored } = stmt {
-            if is_local(stored, b) && target == value {
-                return true;
-            }
-        }
-        if !w.stmt_ok(stmt) || stmt_may_exit(stmt) {
-            return false;
-        }
-    }
-    false
-}
-
-/// The statements between a take and its store back (`put_back`).
-struct Window<'a> {
-    r: usize,
-    b: usize,
-    f0: usize,
-    /// The root's type and every class type on `P`: nothing else in the
-    /// window may be of, or reach, one of them.
-    guards: &'a [TypeId],
-    /// Calls other than methods on `b` are allowed (no global can hold a
-    /// class object on `P`).
-    calls_ok: bool,
-    /// Locals the window must not rebind: the root, `b` and `P`'s index locals.
-    fixed: &'a [usize],
-    reaches: &'a dyn Fn(TypeId, TypeId) -> bool,
-    /// A method result of this type cannot hold `b`'s buffers (`LocalId?`).
-    plain: &'a dyn Fn(TypeId) -> bool,
-}
-
-impl Window<'_> {
-    fn stmt_ok(&self, stmt: &HirStmt) -> bool {
-        match stmt {
-            HirStmt::Let { local_index, .. } if self.fixed.contains(local_index) => false,
-            HirStmt::Assign { target, .. } if matches!(target.kind, HirExprKind::Local(x) if self.fixed.contains(&x)) => {
-                false
-            }
-            // `b.emit(x)` / `b.data.push(x)` as a statement: its result is dropped.
-            HirStmt::Expr(HirExpr {
-                kind: HirExprKind::MethodCall { receiver, args, .. },
-                ..
-            }) if self.b_fields(receiver) => args.iter().all(|a| self.expr_ok(a)),
-            // A write below `b` (`b.count = n`, `b.m.insts[0] = x`).
-            HirStmt::Assign { target, value } if place_root(target).is_some_and(|t| is_local(t, self.b)) => {
-                self.target_indices_ok(target)
-                    && match &value.kind {
-                        // `b.insts = b.insts.push(x)`: the result returns to its own slot.
-                        HirExprKind::MethodCall { receiver, args, .. } if **receiver == *target => {
-                            args.iter().all(|a| self.expr_ok(a))
-                        }
-                        _ => self.expr_ok(value),
-                    }
-            }
-            _ => {
-                stmt_direct_exprs(stmt).into_iter().all(|e| self.expr_ok(e))
-                    && child_stmt_lists(stmt)
-                        .into_iter()
-                        .all(|l| l.iter().all(|s| self.stmt_ok(s)))
-            }
-        }
-    }
-
-    fn target_indices_ok(&self, target: &HirExpr) -> bool {
-        match &target.kind {
-            HirExprKind::FieldAccess { receiver, .. } => self.target_indices_ok(receiver),
-            HirExprKind::Index { receiver, index } => self.expr_ok(index) && self.target_indices_ok(receiver),
-            _ => true,
-        }
-    }
-
-    /// `e` is `b` or a chain of field accesses from it.
-    fn b_fields(&self, e: &HirExpr) -> bool {
-        match &e.kind {
-            HirExprKind::Local(x) => *x == self.b,
-            HirExprKind::FieldAccess { receiver, .. } => self.b_fields(receiver),
-            _ => false,
-        }
-    }
-
-    fn guarded(&self, ty: TypeId) -> bool {
-        self.guards.iter().any(|g| ty == *g || (self.reaches)(ty, *g))
-    }
-
-    fn expr_ok(&self, e: &HirExpr) -> bool {
-        match &e.kind {
-            // `self.other` read: a field other than `P`'s that cannot reach the root.
-            HirExprKind::FieldAccess { receiver, field_index } if is_local(receiver, self.r) => {
-                *field_index != self.f0 && !self.guarded(e.ty)
-            }
-            HirExprKind::FieldAccess { .. } if self.b_fields(e) => is_scalar(e.ty),
-            HirExprKind::MethodCall { receiver, args, .. } if self.b_fields(receiver) => {
-                (is_scalar(e.ty) || e.ty == TypeId::VOID || e.ty == TypeId::NIL || (self.plain)(e.ty))
-                    && args.iter().all(|a| self.expr_ok(a))
-            }
-            HirExprKind::Local(x) if *x == self.r || *x == self.b => false,
-            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
-                stmts.iter().all(|s| self.stmt_ok(s))
-            }
-            _ => {
-                // A second name for an object on `P` could read or write it.
-                if self.guarded(e.ty) {
-                    return false;
-                }
-                if !self.calls_ok && matches!(e.kind, HirExprKind::Call { .. } | HirExprKind::MethodCall { .. }) {
-                    return false;
-                }
-                let mut children = Vec::new();
-                expr_children(e, &mut children);
-                children.into_iter().all(|c| self.expr_ok(c))
-            }
-        }
-    }
-}
-
-/// `stmt` may leave the enclosing list early or hand control to code that
-/// runs later (closures, generators, futures, actors, `await`).
-fn stmt_may_exit(stmt: &HirStmt) -> bool {
-    fn expr_may_exit(e: &HirExpr) -> bool {
+/// `stmt` hands control to code that runs later (closures, generators,
+/// futures, actors, `await`).
+fn stmt_defers(stmt: &HirStmt) -> bool {
+    fn expr_defers(e: &HirExpr) -> bool {
         match &e.kind {
             HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
-                stmts.iter().any(stmt_may_exit)
+                stmts.iter().any(stmt_defers)
             }
             HirExprKind::Lambda { .. }
             | HirExprKind::Yield(_)
@@ -2070,13 +2125,12 @@ fn stmt_may_exit(stmt: &HirStmt) -> bool {
             _ => {
                 let mut children = Vec::new();
                 expr_children(e, &mut children);
-                children.into_iter().any(expr_may_exit)
+                children.into_iter().any(expr_defers)
             }
         }
     }
-    matches!(stmt, HirStmt::Return(_) | HirStmt::Break | HirStmt::Continue)
-        || stmt_direct_exprs(stmt).into_iter().any(expr_may_exit)
-        || child_stmt_lists(stmt).into_iter().any(|l| l.iter().any(stmt_may_exit))
+    stmt_direct_exprs(stmt).into_iter().any(expr_defers)
+        || child_stmt_lists(stmt).into_iter().any(|l| l.iter().any(stmt_defers))
 }
 
 fn stmt_mentions(stmt: &HirStmt, r: usize) -> bool {
@@ -2085,4 +2139,49 @@ fn stmt_mentions(stmt: &HirStmt, r: usize) -> bool {
         || child_stmt_lists(stmt)
             .into_iter()
             .any(|l| l.iter().any(|s| stmt_mentions(s, r)))
+}
+
+/// `e` may read the place `src` of local `r`: it uses `r` as a whole, or a
+/// place of `r` at, above or below `src`. A place of `r` beside it
+/// (`acc.n` for `acc.items`) holds other storage; only its index
+/// expressions are looked into.
+fn reads_place(e: &HirExpr, r: usize, src: &[Pat]) -> bool {
+    match &e.kind {
+        HirExprKind::Local(x) => *x == r,
+        HirExprKind::FieldAccess { .. } | HirExprKind::Index { .. } if root_local(e) == Some(r) => {
+            let path = place_pats(e).map(|(_, p)| p).unwrap_or_default();
+            if pats_prefix(&path, src) || pats_prefix(src, &path) {
+                return true;
+            }
+            let mut cur = e;
+            loop {
+                match &cur.kind {
+                    HirExprKind::FieldAccess { receiver, .. } => cur = receiver,
+                    HirExprKind::Index { receiver, index } => {
+                        if reads_place(index, r, src) {
+                            return true;
+                        }
+                        cur = receiver;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+            stmts.iter().any(|s| stmt_reads_place(s, r, src))
+        }
+        _ => {
+            let mut children = Vec::new();
+            expr_children(e, &mut children);
+            children.into_iter().any(|c| reads_place(c, r, src))
+        }
+    }
+}
+
+fn stmt_reads_place(stmt: &HirStmt, r: usize, src: &[Pat]) -> bool {
+    matches!(stmt, HirStmt::Let { local_index, .. } if *local_index == r)
+        || stmt_direct_exprs(stmt).into_iter().any(|e| reads_place(e, r, src))
+        || child_stmt_lists(stmt)
+            .into_iter()
+            .any(|l| l.iter().any(|s| stmt_reads_place(s, r, src)))
 }

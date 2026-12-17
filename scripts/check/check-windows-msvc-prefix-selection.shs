@@ -1,12 +1,20 @@
 #!/bin/sh
 # Exercise the production LLVM-prefix selection before SDK-dependent setup.
 set -eu
-root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
-work=$(mktemp -d "${TMPDIR:-/tmp}/msvc-prefix-selection.XXXXXX")
+
+oops() { echo "ERROR — nothing was checked: $*" >&2; echo "ERROR — nothing was checked: $*"; exit 2; }
+fail() { echo "FAIL — $*" >&2; echo "FAIL — $*"; exit 1; }
+
+root="${ROOT_DIR:-$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)}"
+owner_env="${MSVC_PREFIX_ENV_SCRIPT:-$root/scripts/setup/windows-msvc-bootstrap-env.shs}"
+[ -r "$owner_env" ] || oops "LLVM prefix owner script not readable: $owner_env"
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/msvc-prefix-selection.XXXXXX") || oops "mktemp failed"
 trap 'rm -rf -- "$work"' EXIT HUP INT TERM
 awk '/^simple_msvc_llvm_prefix=/ {copy=1} copy {print} copy && /^LLVM_HOME=/ {exit}' \
-    "$root/scripts/setup/windows-msvc-bootstrap-env.shs" >"$work/selection.sh"
-[ -s "$work/selection.sh" ] || { echo 'FAIL: LLVM prefix owner absent' >&2; exit 1; }
+    "$owner_env" >"$work/selection.sh" || oops "failed extracting LLVM prefix selection block"
+[ -s "$work/selection.sh" ] || oops "LLVM prefix owner absent in $owner_env"
+
 fallback="$work/home/.simple/toolchains/llvm-msvc-23.1.1/clang+llvm-23.1.1-x86_64-pc-windows-msvc"
 for prefix in "$fallback" "$work/primary" "$work/alternate"; do
     mkdir -p "$prefix/bin"
@@ -27,14 +35,12 @@ run_case() {
         [ "$result" -ne 0 ] && ! grep -q '^selected=' "$work/$label.log" && \
             grep -q 'clang-cl.exe not found' "$work/$label.log" || {
                 cat "$work/$label.log" >&2
-                echo "FAIL: $label silently replaced an explicit LLVM prefix" >&2
-                exit 1
+                fail "$label silently replaced an explicit LLVM prefix"
             }
     else
         [ "$result" -eq 0 ] && grep -Fx "selected=$expected" "$work/$label.log" >/dev/null || {
             cat "$work/$label.log" >&2
-            echo "FAIL: $label did not preserve its selected prefix" >&2
-            exit 1
+            fail "$label did not preserve its selected prefix"
         }
     fi
     passed=$((passed + 1))
@@ -49,4 +55,6 @@ auto_expected="$fallback"
 historical='/c/dev/tool/clang+llvm-23.1.1-x86_64-pc-windows-msvc'
 if [ -x "$historical/bin/clang-cl.exe" ]; then auto_expected="$historical"; fi
 run_case automatic "$auto_expected" '' ''
-printf 'PASS: %s explicit Windows LLVM prefix selection cases\n' "$passed"
+
+[ "$passed" -gt 0 ] || oops "no prefix selection case ran"
+printf 'PASS — %s explicit Windows LLVM prefix selection case(s) checked\n' "$passed"

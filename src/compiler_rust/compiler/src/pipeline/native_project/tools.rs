@@ -502,14 +502,23 @@ fn run_core_c_command(command: &mut std::process::Command) -> Result<(), String>
 /// Per-OS async driver owners for the core-C composition. Mirrors
 /// `runtime_core_c_platform_sources_v1` in
 /// src/compiler/70.backend/backend/runtime_compiler.spl: platform/async_driver.c
-/// owns the 14 rt_driver_* exports and dispatches to one OS backend (IOCP on
-/// Windows). Without them the seed->stage2 bootstrap_main link fails with 15
-/// undefined rt_driver_* symbols. Other OS backends are not yet admitted.
-pub(crate) fn core_c_platform_sources(windows_target: bool) -> &'static [&'static str] {
-    if windows_target {
-        &["platform/async_driver.c", "platform/async_windows.c"]
-    } else {
-        &[]
+/// owns the 27 rt_driver_* exports and dispatches to one OS backend (IOCP on
+/// Windows). Without them the seed->stage2 bootstrap_main link fails with 27
+/// undefined rt_driver_* symbols. macOS and FreeBSD dispatch to kqueue
+/// (async_macos.c / async_freebsd.c); the macOS arm64 Stage 2 link failed on
+/// 25 undefined rt_driver_* symbols without them
+/// (doc/08_tracking/bug/macos_stage2_link_missing_rt_driver_2026-12-16.md).
+/// Linux is left unchanged here: its seed Stage 2 link is green today and the
+/// Simple twin's Linux list (epoll + uring) is not yet proven on this lane.
+pub(crate) fn core_c_platform_sources(
+    os: simple_common::target::TargetOS,
+) -> &'static [&'static str] {
+    use simple_common::target::TargetOS;
+    match os {
+        TargetOS::Windows => &["platform/async_driver.c", "platform/async_windows.c"],
+        TargetOS::MacOS => &["platform/async_driver.c", "platform/async_macos.c"],
+        TargetOS::FreeBSD => &["platform/async_driver.c", "platform/async_freebsd.c"],
+        _ => &[],
     }
 }
 
@@ -749,9 +758,7 @@ fn build_c_runtime_library(
         // this in the include_stage4_hosted == false arm only.
         runtime_inputs.push("runtime_cranelift_bridge_stub.c");
     }
-    runtime_inputs.extend_from_slice(core_c_platform_sources(
-        target.os == simple_common::target::TargetOS::Windows,
-    ));
+    runtime_inputs.extend_from_slice(core_c_platform_sources(target.os));
 
     let vector_pin = match core_c_vector_provider_pin(
         std::env::var("SIMPLE_VECTOR_PROVIDER_DEFAULT_SHA256").ok().as_deref(),
@@ -1579,15 +1586,24 @@ mod core_c_platform_source_tests {
     use super::{core_c_object_stem, core_c_platform_sources};
 
     #[test]
-    fn windows_core_c_carries_async_driver_and_iocp_backend() {
+    fn core_c_platform_sources_by_os() {
         // Parity with runtime_core_c_platform_sources_v1 (runtime_compiler.spl):
         // without these the seed->stage2 link leaves the 14 rt_driver_* externs
         // undefined (stage2_runtime_missing_rt_heap_aux_live_bytes_2026-11-02 sibling).
+        use simple_common::target::TargetOS;
         assert_eq!(
-            core_c_platform_sources(true),
+            core_c_platform_sources(TargetOS::Windows),
             &["platform/async_driver.c", "platform/async_windows.c"]
         );
-        assert!(core_c_platform_sources(false).is_empty());
+        assert_eq!(
+            core_c_platform_sources(TargetOS::MacOS),
+            &["platform/async_driver.c", "platform/async_macos.c"]
+        );
+        assert_eq!(
+            core_c_platform_sources(TargetOS::FreeBSD),
+            &["platform/async_driver.c", "platform/async_freebsd.c"]
+        );
+        assert!(core_c_platform_sources(TargetOS::Linux).is_empty());
     }
 
     #[test]

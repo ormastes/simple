@@ -13,6 +13,7 @@ evidence found in the body. This is bookkeeping, not verification.
 
 **Status:** Closed 2026-12-16 (see Closing)
 **Filed:** 2026-06-15
+**Component:** `src/lib/common/compress/typed/lzma2_typed.spl` — C4.3 RangeCoder scaffold
 **Status history:** Deferred (not faked) — re-verified still-deferred 2026-11-11 (lane ne14); in-source pointer intact, see addendum (original wording, kept as history).
 
 ## Closing 2026-12-16
@@ -25,7 +26,6 @@ Receipts (Windows x86_64, interpreter, seed `simple-local-20261205-lazyjit-beta.
 - Host xz byte-exact comparisons: shard log rows 4-8.
 
 Non-goals / residuals: typed `xz_encode` still uses uncompressed chunks; match-finder hash chains are per chunk; no optimal parsing.
-**Component:** `src/lib/common/compress/typed/lzma2_typed.spl` — C4.3 RangeCoder scaffold
 
 ## What is delivered (C4.3)
 

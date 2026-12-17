@@ -1,6 +1,6 @@
 # A bootstrap stage compiler links a fixed runtime C list that can be older than the runtime tree it is pointed at
 
-Status: OPEN. Severity: P2 (lane-only workaround: #include shim, not landable; rebuilding the stage compiler from current source is expected to fix it, not yet verified).
+Status: FIX-IMPLEMENTED-VERIFICATION-PENDING. Severity: P2 (fix implemented on 2026-12-16 via runtime-owned SDN manifest + skew diagnostics in `b930779c4dfa`; `rc.71` unit specs pass 6/6, Windows `stage=stage3` bootstrap rebuild replay remains pending verification per §9).
 Reported 2026-12-15, release/1.0.0 Windows bootstrap lane (`rel100-bootstrap-closure-20261209`).
 Line numbers below refer to current `origin/release/1.0.0` (`7365e0b8392`), not to the P3b base.
 
@@ -51,3 +51,11 @@ a scan of `src/runtime` or from the `--runtime-path` tree:
 - `doc/08_tracking/bug/rc76_borrowed_slice_len_bootstrap_compat_2026-12-13.md`
 - `doc/08_tracking/bug/slim_stage2_link_omits_rt_package_chmod_runtime_object_2026-12-06.md`
 - `doc/08_tracking/bug/c_runtime_source_list_parity_unchecked_2026-09-01.md` (same-commit parity gate; does not cover cross-version skew)
+
+## Fix Implemented (2026-12-16, `b930779c4dfa`)
+
+- Added runtime-owned manifest `src/runtime/runtime_c_sources.sdn` covering all 94 C sources in `src/runtime/` (`ordinary`, `core_c`, `stage4`, `native_cpp`, `ui_gpu_media`, `platform_os`, `optional_role`, `status`, including `runtime_package_chmod`).
+- Added pure manifest parser/selector/skew diagnostic module `src/compiler/70.backend/backend/runtime_c_source_manifest_v1.spl`.
+- Updated `src/compiler/70.backend/backend/runtime_compiler.spl` and `src/app/compile/native.spl` to resolve runtime C sources from `{rt_dir}/runtime_c_sources.sdn` first (falling back to built-in lists when absent) and fail early with named `[runtime-skew]` diagnostics on missing active `.c` files or uncategorized `runtime_*.c` files.
+- Verified with `test/01_unit/compiler/backend/runtime_c_source_manifest_skew_spec.spl` (6/6 cases PASS on Windows `rc.71` Stage-4 `simple.exe`, plus RED->GREEN mutation check dropping `runtime_package_chmod` from the manifest).
+- Honest §9 state: kept at `fix-implemented-verification-pending` because `bug_scope_selectors` specifies `host_os=windows, stage=stage3` and a full Windows Stage-3 bootstrap rebuild replay against a newer runtime tree has not yet been executed.

@@ -13,7 +13,10 @@
 # Safety: a config file is applied ONLY when its own `hostname:` field matches
 # the host this process actually resolved to (via `hostname`, falling back to
 # `uname -n`). A mismatch REFUSES — prints to stderr and returns/exits
-# non-zero — rather than silently applying another machine's paths.
+# non-zero — rather than silently applying another machine's paths. A file
+# whose `platform:` declares a different OS than the running one (a WSL distro
+# shares its Windows host's hostname) is SKIPPED with a stderr note and treated
+# exactly like a host with no config.
 #
 # Exports on a match:
 #   SIMPLE_HOST_ENV_FILE               path to the config file that was applied
@@ -143,10 +146,36 @@ host_env_apply_path() {
     export PATH
 }
 
+# host_env_platform_os PLATFORM -> the OS family (host_os spelling) a
+# `platform:` value declares, or "" when it declares none this loader knows
+# (e.g. a selftest "test" platform) -- an unknown platform is not checked.
+host_env_platform_os() {
+    case "$1" in
+        windows*) printf 'windows' ;;
+        linux*) printf 'linux' ;;
+        macos*|darwin*) printf 'macos' ;;
+        freebsd*) printf 'freebsd' ;;
+        simpleos*) printf 'simpleos' ;;
+        *) printf '' ;;
+    esac
+}
+
+# host_env_running_os -> the OS this process runs on (host_os from
+# scripts/lib/host.shs, honouring its SIMPLE_HOST_FIXTURE uname fixture), or ""
+# when it cannot be determined. SIMPLE_HOST_OS is ignored here: it is itself a
+# host-config key, so a stale export must not vouch for the file it gates.
+host_env_running_os() {
+    command -v host_os >/dev/null 2>&1 || return 0
+    (unset SIMPLE_HOST_OS; host_os 2>/dev/null) || :
+}
+
 # host_env_load NAME ROOT -> resolve+export SIMPLE_HOST_* for NAME using
 # ROOT/config/host/. Returns 0 with nothing exported when no config exists
 # for NAME (no-op), 0 with everything exported on a match, 1 (refused, stderr
-# message) on a hostname mismatch inside the file.
+# message) on a hostname mismatch inside the file. A config whose `platform:`
+# declares a different OS than the running one (a WSL distro sharing its
+# Windows host's hostname) is skipped with a stderr note and returns 0 with
+# nothing exported -- exactly like a host with no config.
 host_env_load() {
     _hen_name="$1"
     _hen_root="$2"
@@ -157,6 +186,16 @@ host_env_load() {
         printf 'host-env: refusing %s -- its hostname field "%s" does not match the resolved host "%s"\n' \
             "${_hen_cfg}" "${_hen_cfg_hostname}" "${_hen_name}" >&2
         return 1
+    fi
+    _hen_cfg_platform=$(host_env_sdn_get "${_hen_cfg}" platform)
+    _hen_cfg_os=$(host_env_platform_os "${_hen_cfg_platform}")
+    if [ -n "${_hen_cfg_os}" ]; then
+        _hen_run_os=$(host_env_running_os)
+        if [ -n "${_hen_run_os}" ] && [ "${_hen_run_os}" != "${_hen_cfg_os}" ]; then
+            printf 'host-env: skipping %s -- its platform "%s" is %s but this process runs on %s; treating this host as unconfigured\n' \
+                "${_hen_cfg}" "${_hen_cfg_platform}" "${_hen_cfg_os}" "${_hen_run_os}" >&2
+            return 0
+        fi
     fi
     SIMPLE_HOST_ENV_FILE="${_hen_cfg}"
     SIMPLE_HOST_PATH_PREPEND=$(host_env_sdn_get_list "${_hen_cfg}" path_prepend | tr '\n' ':' | sed 's/:$//')
@@ -610,6 +649,55 @@ EOF
         fi
     fi
     rm -f /tmp/host-env-selftest-b.err
+
+    # (b2) a windows-declared config is not applied on a Linux uname (a WSL
+    # distro inherits its Windows host's hostname): returns 0, exports nothing,
+    # notes it on stderr. The same file on a Windows uname still applies.
+    cat >"${_st_dir}/config/host/oshost.sdn" <<'EOF'
+host_env:
+  schema: simple-host-env-v1
+  hostname: oshost
+  platform: windows-msvc
+
+  path_prepend:
+    - /st/win-only
+
+  rustup_home: /st/win-rustup
+  stage3_file_workers: 0
+EOF
+    if command -v host_os >/dev/null 2>&1; then
+        _st_b2=$(
+            unset SIMPLE_HOST_ENV_FILE SIMPLE_HOST_PATH_PREPEND SIMPLE_HOST_RUSTUP_HOME SIMPLE_HOST_STAGE3_FILE_WORKERS
+            SIMPLE_HOST_FIXTURE=1 SIMPLE_HOST_FIXTURE_UNAME_S=Linux SIMPLE_HOST_FIXTURE_UNAME_M=x86_64 SIMPLE_HOST_FIXTURE_HAVE=
+            SIMPLE_HOST_OS=windows
+            export SIMPLE_HOST_FIXTURE SIMPLE_HOST_FIXTURE_UNAME_S SIMPLE_HOST_FIXTURE_UNAME_M SIMPLE_HOST_FIXTURE_HAVE SIMPLE_HOST_OS
+            _st_rc=0
+            host_env_load oshost "${_st_dir}" 2>"${_st_dir}/b2.err" || _st_rc=$?
+            printf 'rc=%s file=%s path=%s rustup=%s' "${_st_rc}" "${SIMPLE_HOST_ENV_FILE:-}" \
+                "${SIMPLE_HOST_PATH_PREPEND:-}" "${SIMPLE_HOST_RUSTUP_HOME:-}"
+        )
+        _st_b2_win=$(
+            unset SIMPLE_HOST_ENV_FILE SIMPLE_HOST_PATH_PREPEND SIMPLE_HOST_RUSTUP_HOME
+            SIMPLE_HOST_FIXTURE=1 SIMPLE_HOST_FIXTURE_UNAME_S=MINGW64_NT-10.0 SIMPLE_HOST_FIXTURE_UNAME_M=x86_64 SIMPLE_HOST_FIXTURE_HAVE=
+            export SIMPLE_HOST_FIXTURE SIMPLE_HOST_FIXTURE_UNAME_S SIMPLE_HOST_FIXTURE_UNAME_M SIMPLE_HOST_FIXTURE_HAVE
+            _st_rc=0
+            host_env_load oshost "${_st_dir}" 2>/dev/null || _st_rc=$?
+            printf 'rc=%s path=%s' "${_st_rc}" "${SIMPLE_HOST_PATH_PREPEND:-}"
+        )
+        if [ "${_st_b2}" = "rc=0 file= path= rustup=" ] \
+            && grep -q 'skipping .* platform "windows-msvc" is windows but this process runs on linux' "${_st_dir}/b2.err" \
+            && [ "${_st_b2_win}" = "rc=0 path=/st/win-only" ]; then
+            printf 'ok - (b2) windows-declared config is not applied on a Linux uname\n'
+            _st_pass=$((_st_pass + 1))
+        else
+            printf 'not ok - (b2) windows-declared config is not applied on a Linux uname (linux: %s; windows: %s; stderr: %s)\n' \
+                "${_st_b2}" "${_st_b2_win}" "$(cat "${_st_dir}/b2.err" 2>/dev/null)"
+            _st_fail=$((_st_fail + 1))
+        fi
+    else
+        printf 'not ok - (b2) scripts/lib/host.shs did not load; host_os unavailable\n'
+        _st_fail=$((_st_fail + 1))
+    fi
 
     # (c) missing config is a silent no-op returning 0.
     unset SIMPLE_HOST_ENV_FILE SIMPLE_HOST_PATH_PREPEND SIMPLE_HOST_RUSTUP_HOME \

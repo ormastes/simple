@@ -1,0 +1,559 @@
+name: SDK Assembly, Qualification & Downloads Manifest
+
+# Assemble, clean-install qualify, manifest, and (optionally) promote Simple
+# Developer SDK archives (`simple-sdk-<version>-<platform>[-debug].spk`) under
+# the `simple-downloads-v1` contract.
+#
+# Contract & scripts:
+#   - doc/04_architecture/simple_downloads_manifest_v1.md
+#   - config/release/downloads_contract_v1.sdn
+#   - scripts/release/assemble-sdk-spk.shs
+#   - scripts/release/qualify-sdk-install.shs
+#   - scripts/release/write-downloads-manifest.shs
+#   - scripts/release/validate-downloads-manifest.shs
+
+on:
+  workflow_dispatch:
+    inputs:
+      platforms:
+        description: "stable (5 stable platforms), all, or comma-separated platforms (default: linux-x86_64)"
+        type: string
+        default: linux-x86_64
+      variant:
+        description: "SDK build variant: release or debug"
+        type: choice
+        options: ['release', 'debug']
+        default: 'release'
+      channel:
+        description: "Release channel: rc or stable"
+        type: choice
+        options: ['rc', 'stable']
+        default: 'rc'
+      release_tag:
+        description: "Optional immutable SDK release tag (e.g. sdk-1.0.0-rc.1; empty = auto-select next)"
+        type: string
+        default: ""
+      simple_rc_tag:
+        description: "Published rc-*/compiler-v* tag supplying pure-Simple compiler binaries (empty = newest)"
+        type: string
+        default: ""
+      tools_rc_tag:
+        description: "Published tools-*/tools-v* tag supplying build/test runner & spm (empty = newest)"
+        type: string
+        default: ""
+      commit:
+        description: "Exact 40-hex commit SHA to qualify (empty = ref HEAD)"
+        type: string
+        default: ""
+      publish:
+        description: "Promote qualified SDK assets & manifest to immutable GitHub release (requires release-approval)"
+        type: boolean
+        default: false
+      advance_index:
+        description: "Advance channel index pointer after read-back SHA-256 verification (requires publish=true)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: sdk-release-${{ github.ref }}-${{ inputs.variant || 'release' }}
+  cancel-in-progress: false
+
+jobs:
+  select:
+    name: Select SDK Matrix & Verify Release Tools
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      target_commit: ${{ steps.plan.outputs.target_commit }}
+      channel: ${{ steps.plan.outputs.channel }}
+      variant: ${{ steps.plan.outputs.variant }}
+      release_tag: ${{ steps.plan.outputs.release_tag }}
+      version: ${{ steps.plan.outputs.version }}
+      simple_rc_tag: ${{ steps.plan.outputs.simple_rc_tag }}
+      tools_rc_tag: ${{ steps.plan.outputs.tools_rc_tag }}
+      platforms_csv: ${{ steps.plan.outputs.platforms_csv }}
+      matrix_json: ${{ steps.plan.outputs.matrix_json }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Run release script selftests & resolve SDK matrix
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_PLATFORMS: ${{ inputs.platforms || 'linux-x86_64' }}
+          INPUT_VARIANT: ${{ inputs.variant || 'release' }}
+          INPUT_CHANNEL: ${{ inputs.channel || 'rc' }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          INPUT_SIMPLE_RC_TAG: ${{ inputs.simple_rc_tag }}
+          INPUT_TOOLS_RC_TAG: ${{ inputs.tools_rc_tag }}
+          INPUT_COMMIT: ${{ inputs.commit }}
+        run: |
+          set -euo pipefail
+          if [ -n "$INPUT_COMMIT" ]; then
+            TARGET_COMMIT=$(git rev-parse --verify "${INPUT_COMMIT}^{commit}")
+          else
+            TARGET_COMMIT=$(git rev-parse HEAD)
+          fi
+          printf '%s\n' "$TARGET_COMMIT" | grep -Eq '^[0-9a-f]{40}$'
+          git checkout --detach "$TARGET_COMMIT"
+
+          sh scripts/release/assemble-sdk-spk.shs --selftest
+          sh scripts/release/qualify-sdk-install.shs --selftest
+          sh scripts/release/write-downloads-manifest.shs --selftest
+          sh scripts/release/validate-downloads-manifest.shs --selftest
+
+          SIMPLE_RC_TAG="$INPUT_SIMPLE_RC_TAG"
+          if [ -z "$SIMPLE_RC_TAG" ]; then
+            SIMPLE_RC_TAG=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 50 --json tagName \
+              --jq '.[].tagName | select(test("^(rc-[0-9]+\\.[0-9]+\\.[0-9]+-rc\\.[0-9]+|compiler-v[0-9]+\\.[0-9]+\\.[0-9]+(-rc\\.[0-9]+)?)$"))' \
+              | sh scripts/release/fetch-gh-tools-rc.shs --rank-compiler-producers | head -n 1 || true)
+          fi
+          [ -n "$SIMPLE_RC_TAG" ] || { echo "No published simple RC tag found" >&2; exit 1; }
+
+          TOOLS_RC_TAG="$INPUT_TOOLS_RC_TAG"
+          if [ -z "$TOOLS_RC_TAG" ]; then
+            TOOLS_RC_TAG=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 50 --json tagName \
+              --jq '.[].tagName | select(test("^(tools-[0-9]+\\.[0-9]+\\.[0-9]+-rc\\.[0-9]+(\\.[0-9]+)?|tools-v[0-9]+\\.[0-9]+\\.[0-9]+(-rc\\.[0-9]+)?)$"))' \
+              | head -n 1 || true)
+          fi
+          [ -n "$TOOLS_RC_TAG" ] || { echo "No published tools RC tag found" >&2; exit 1; }
+
+          BASE_VER=$(sed 's/-.*$//' VERSION | tr -d ' \r\n')
+          BASE_DOTS=$(printf '%s\n' "$BASE_VER" | sed 's/\./\\./g')
+          if [ -n "$INPUT_RELEASE_TAG" ]; then
+            RELEASE_TAG="$INPUT_RELEASE_TAG"
+          elif [ "$INPUT_CHANNEL" = "stable" ]; then
+            RELEASE_TAG="sdk-v${BASE_VER}"
+          else
+            LAST=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName --jq '.[].tagName' \
+              | sed -n "s/^sdk-${BASE_DOTS}-rc\\.\\([0-9][0-9]*\\)$/\\1/p" | sort -n | tail -1)
+            [ -n "$LAST" ] || LAST=0
+            RELEASE_TAG="sdk-${BASE_VER}-rc.$((LAST + 1))"
+          fi
+          SDK_VERSION=$(printf '%s\n' "$RELEASE_TAG" | sed -E 's/^sdk-v?//')
+
+          STABLE_PLATFORMS="linux-x86_64,linux-aarch64,darwin-arm64,windows-x86_64,windows-x86_64-msvc"
+          ALL_PLATFORMS="linux-x86_64,linux-aarch64,darwin-arm64,windows-x86_64,windows-x86_64-msvc,darwin-x86_64,windows-aarch64,linux-riscv64,freebsd-x86_64,freebsd-aarch64,freebsd-riscv64"
+          case "$INPUT_PLATFORMS" in
+            stable) PLATFORMS_CSV="$STABLE_PLATFORMS" ;;
+            all) PLATFORMS_CSV="$ALL_PLATFORMS" ;;
+            *) PLATFORMS_CSV="$INPUT_PLATFORMS" ;;
+          esac
+
+          MATRIX_JSON=$(python3 - "$PLATFORMS_CSV" <<'PY'
+          import json, sys
+          csv = sys.argv[1]
+          runners = {
+              "linux-x86_64": ("gnu", "stable", "ubuntu-24.04"),
+              "linux-aarch64": ("gnu", "stable", "ubuntu-24.04-arm"),
+              "darwin-arm64": ("macho", "stable", "macos-15"),
+              "windows-x86_64": ("gnu", "stable", "windows-2025"),
+              "windows-x86_64-msvc": ("msvc", "stable", "windows-2025"),
+              "darwin-x86_64": ("macho", "experimental", "macos-15"),
+              "windows-aarch64": ("gnu", "experimental", "ubuntu-24.04"),
+              "linux-riscv64": ("gnu", "experimental", "ubuntu-24.04"),
+              "freebsd-x86_64": ("elf", "experimental", "ubuntu-24.04"),
+              "freebsd-aarch64": ("elf", "experimental", "ubuntu-24.04"),
+              "freebsd-riscv64": ("elf", "experimental", "ubuntu-24.04"),
+          }
+          out = []
+          for p in [x.strip() for x in csv.split(",") if x.strip()]:
+              if p not in runners:
+                  raise SystemExit(f"Unsupported platform: {p}")
+              abi, tier, runner = runners[p]
+              out.append({"platform": p, "abi": abi, "tier": tier, "runner": runner})
+          if not out:
+              raise SystemExit("No platforms selected")
+          print(json.dumps(out))
+          PY
+          )
+
+          echo "target_commit=$TARGET_COMMIT" >> "$GITHUB_OUTPUT"
+          echo "channel=$INPUT_CHANNEL" >> "$GITHUB_OUTPUT"
+          echo "variant=$INPUT_VARIANT" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$SDK_VERSION" >> "$GITHUB_OUTPUT"
+          echo "simple_rc_tag=$SIMPLE_RC_TAG" >> "$GITHUB_OUTPUT"
+          echo "tools_rc_tag=$TOOLS_RC_TAG" >> "$GITHUB_OUTPUT"
+          echo "platforms_csv=$PLATFORMS_CSV" >> "$GITHUB_OUTPUT"
+          echo "matrix_json=$MATRIX_JSON" >> "$GITHUB_OUTPUT"
+
+  assemble:
+    name: Assemble SDK (${{ matrix.target.platform }})
+    needs: select
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    continue-on-error: ${{ matrix.target.tier != 'stable' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.select.outputs.matrix_json) }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.select.outputs.target_commit }}
+          persist-credentials: false
+      - name: Download compiler & tools producer archives
+        id: dl
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLATFORM: ${{ matrix.target.platform }}
+          VARIANT: ${{ needs.select.outputs.variant }}
+          SIMPLE_RC_TAG: ${{ needs.select.outputs.simple_rc_tag }}
+          TOOLS_RC_TAG: ${{ needs.select.outputs.tools_rc_tag }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/sdk-inputs"
+          mkdir -p "$work/compiler_dl" "$work/compiler" "$work/tools_dl" "$work/tools" "$work/libs"
+
+          var_sfx=""
+          [ "$VARIANT" = "debug" ] && var_sfx="-debug"
+          case "$PLATFORM" in
+            linux-x86_64) TRIPLE="x86_64-unknown-linux-gnu" ;;
+            linux-aarch64) TRIPLE="aarch64-unknown-linux-gnu" ;;
+            darwin-arm64) TRIPLE="aarch64-apple-darwin" ;;
+            windows-x86_64) TRIPLE="x86_64-pc-windows-gnu" ;;
+            windows-x86_64-msvc) TRIPLE="x86_64-pc-windows-msvc" ;;
+            darwin-x86_64) TRIPLE="x86_64-apple-darwin" ;;
+            windows-aarch64) TRIPLE="aarch64-pc-windows-gnu" ;;
+            linux-riscv64) TRIPLE="riscv64gc-unknown-linux-gnu" ;;
+            freebsd-x86_64) TRIPLE="x86_64-unknown-freebsd" ;;
+            freebsd-aarch64) TRIPLE="aarch64-unknown-freebsd" ;;
+            freebsd-riscv64) TRIPLE="riscv64gc-unknown-freebsd" ;;
+            *) TRIPLE="$PLATFORM" ;;
+          esac
+
+          spk_pat="^simple-bootstrap-.*-(${PLATFORM}|${TRIPLE})${var_sfx}\\.spk$"
+          spk_asset=$(gh release view "$SIMPLE_RC_TAG" --repo "$GITHUB_REPOSITORY" --json assets \
+            --jq ".assets[].name | select(test(\"${spk_pat}\"))" | head -n 1 || true)
+          [ -n "$spk_asset" ] || { echo "No compiler SPK matching $spk_pat in $SIMPLE_RC_TAG" >&2; exit 1; }
+          gh release download "$SIMPLE_RC_TAG" --repo "$GITHUB_REPOSITORY" \
+            -p "$spk_asset" -p "${spk_asset}.sha256" -D "$work/compiler_dl"
+          (cd "$work/compiler_dl" && sha256sum -c "${spk_asset}.sha256")
+          tar -xzf "$work/compiler_dl/$spk_asset" -C "$work/compiler"
+          compiler_dir=$(find "$work/compiler" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+          [ -n "$compiler_dir" ] || compiler_dir="$work/compiler"
+
+          tools_pat="^simple-tools-.*-(${PLATFORM}|${TRIPLE})${var_sfx}\\.tar\\.gz$"
+          tools_asset=$(gh release view "$TOOLS_RC_TAG" --repo "$GITHUB_REPOSITORY" --json assets \
+            --jq ".assets[].name | select(test(\"${tools_pat}\"))" | head -n 1 || true)
+          tools_dir=""
+          if [ -n "$tools_asset" ]; then
+            gh release download "$TOOLS_RC_TAG" --repo "$GITHUB_REPOSITORY" \
+              -p "$tools_asset" -p "${tools_asset}.sha256" -D "$work/tools_dl"
+            (cd "$work/tools_dl" && sha256sum -c "${tools_asset}.sha256")
+            tar -xzf "$work/tools_dl/$tools_asset" -C "$work/tools"
+            tools_dir=$(find "$work/tools" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+            [ -n "$tools_dir" ] || tools_dir="$work/tools"
+          else
+            echo "NOTE: No tools archive matching $tools_pat in $TOOLS_RC_TAG; delegating capability gate to assemble-sdk-spk.shs" >&2
+          fi
+
+          libs_pat="^simple-libs-.*-(${PLATFORM}|${TRIPLE})\\.tar\\.gz$"
+          libs_asset=$(gh release view "$TOOLS_RC_TAG" --repo "$GITHUB_REPOSITORY" --json assets \
+            --jq ".assets[].name | select(test(\"${libs_pat}\"))" | head -n 1 || true)
+          if [ -n "$libs_asset" ]; then
+            gh release download "$TOOLS_RC_TAG" --repo "$GITHUB_REPOSITORY" \
+              -p "$libs_asset" -p "${libs_asset}.sha256" -D "$work/tools_dl"
+            (cd "$work/tools_dl" && sha256sum -c "${libs_asset}.sha256")
+            tar -xzf "$work/tools_dl/$libs_asset" -C "$work/libs"
+          fi
+          lib_dir=""
+          if [ -d "$work/libs" ] && find "$work/libs" -type f -print -quit | grep -q .; then
+            lib_sub=$(find "$work/libs" -mindepth 1 -maxdepth 2 -type d -name lib | head -n 1 || true)
+            [ -n "$lib_sub" ] && lib_dir="$lib_sub"
+          fi
+
+          echo "compiler_dir=$compiler_dir" >> "$GITHUB_OUTPUT"
+          echo "tools_dir=$tools_dir" >> "$GITHUB_OUTPUT"
+          echo "lib_dir=$lib_dir" >> "$GITHUB_OUTPUT"
+      - name: Assemble simple-sdk SPK
+        id: asm
+        env:
+          VERSION: ${{ needs.select.outputs.version }}
+          PLATFORM: ${{ matrix.target.platform }}
+          VARIANT: ${{ needs.select.outputs.variant }}
+          SOURCE_REVISION: ${{ needs.select.outputs.target_commit }}
+          TOOLS_RC_TAG: ${{ needs.select.outputs.tools_rc_tag }}
+          COMPILER_DIR: ${{ steps.dl.outputs.compiler_dir }}
+          TOOLS_DIR: ${{ steps.dl.outputs.tools_dir }}
+          LIB_DIR: ${{ steps.dl.outputs.lib_dir }}
+        run: |
+          set -euo pipefail
+          out_dir="build/sdk/assemble/$PLATFORM"
+          mkdir -p "$out_dir"
+          set -- \
+            --version "$VERSION" \
+            --platform "$PLATFORM" \
+            --variant "$VARIANT" \
+            --source-revision "$SOURCE_REVISION" \
+            --optional-tools-pin "$TOOLS_RC_TAG" \
+            --compiler-dir "$COMPILER_DIR" \
+            --source-root "$PWD" \
+            --out-dir "$out_dir" \
+            --probe-mode auto
+          if [ -n "$TOOLS_DIR" ]; then
+            set -- "$@" --tools-dir "$TOOLS_DIR"
+          fi
+          if [ -n "$LIB_DIR" ]; then
+            set -- "$@" --lib-dir "$LIB_DIR"
+          fi
+          asm_out=$(sh scripts/release/assemble-sdk-spk.shs "$@")
+          printf '%s\n' "$asm_out"
+          spk_name=$(printf '%s\n' "$asm_out" | sed -n 's/^PACKAGED=//p' | head -n 1)
+          inv_name=$(printf '%s\n' "$asm_out" | sed -n 's/^INVENTORY=//p' | head -n 1)
+          prod_dig=$(sed -n 's/^producer_digest:[[:space:]]*//p' "$out_dir/$inv_name" | head -n 1)
+          echo "spk_name=$spk_name" >> "$GITHUB_OUTPUT"
+          echo "producer_digest=$prod_dig" >> "$GITHUB_OUTPUT"
+      - name: Upload assembled SDK artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: sdk-spk-${{ matrix.target.platform }}
+          path: build/sdk/assemble/${{ matrix.target.platform }}
+          retention-days: 14
+          if-no-files-found: error
+
+  install-and-qualify:
+    name: Clean-Install Qualify (${{ matrix.target.platform }})
+    needs: [select, assemble]
+    runs-on: ${{ matrix.target.runner }}
+    timeout-minutes: 60
+    continue-on-error: ${{ matrix.target.tier != 'stable' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.select.outputs.matrix_json) }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.select.outputs.target_commit }}
+          persist-credentials: false
+      - name: Setup MSVC (windows-x86_64-msvc)
+        if: matrix.target.platform == 'windows-x86_64-msvc'
+        uses: ilammy/msvc-dev-cmd@v1
+      - name: Download assembled SDK SPK
+        uses: actions/download-artifact@v7
+        with:
+          name: sdk-spk-${{ matrix.target.platform }}
+          path: build/sdk/in/${{ matrix.target.platform }}
+      - name: Run 6-gate clean-install SDK qualification
+        env:
+          PLATFORM: ${{ matrix.target.platform }}
+          ABI: ${{ matrix.target.abi }}
+          VARIANT: ${{ needs.select.outputs.variant }}
+          SOURCE_REVISION: ${{ needs.select.outputs.target_commit }}
+          RELEASE_TAG: ${{ needs.select.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          in_dir="build/sdk/in/$PLATFORM"
+          spk=$(find "$in_dir" -maxdepth 1 -type f -name "simple-sdk-*.spk" | head -n 1)
+          [ -n "$spk" ] || { echo "Missing downloaded SPK in $in_dir" >&2; exit 1; }
+          inv=$(find "$in_dir" -maxdepth 1 -type f -name "*.inventory.sdn" | head -n 1)
+          prod_dig=$(sed -n 's/^producer_digest:[[:space:]]*//p' "$inv" | head -n 1)
+          out_dir="build/sdk/qualify/$PLATFORM"
+          mkdir -p "$out_dir"
+          sh scripts/release/qualify-sdk-install.shs \
+            --archive "$spk" \
+            --sha256-file "${spk}.sha256" \
+            --platform "$PLATFORM" \
+            --abi "$ABI" \
+            --variant "$VARIANT" \
+            --source-revision "$SOURCE_REVISION" \
+            --producer-digest "$prod_dig" \
+            --evidence-base "https://github.com/${GITHUB_REPOSITORY}/releases/tag/${RELEASE_TAG}" \
+            --out-dir "$out_dir"
+      - name: Upload qualification receipts & logs
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: sdk-qualify-${{ matrix.target.platform }}
+          path: build/sdk/qualify/${{ matrix.target.platform }}
+          retention-days: 30
+          if-no-files-found: warn
+
+  build-manifest:
+    name: Build & Validate Downloads Manifest
+    needs: [select, assemble, install-and-qualify]
+    if: always() && needs.select.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.select.outputs.target_commit }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: sdk-spk-*
+          path: build/sdk/archives
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: sdk-qualify-*
+          path: build/sdk/receipts
+      - name: Fetch optional producer manifests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIMPLE_RC_TAG: ${{ needs.select.outputs.simple_rc_tag }}
+          TOOLS_RC_TAG: ${{ needs.select.outputs.tools_rc_tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p build/sdk/producers
+          gh release download "$SIMPLE_RC_TAG" --repo "$GITHUB_REPOSITORY" \
+            -p "phase-ladder-release.sdn" -D build/sdk/producers 2>/dev/null || true
+          gh release download "$TOOLS_RC_TAG" --repo "$GITHUB_REPOSITORY" \
+            -p "platform-wide-tools-rc-manifest.sdn" -D build/sdk/producers 2>/dev/null || true
+      - name: Write and validate simple-downloads-v1 manifest
+        env:
+          RELEASE_TAG: ${{ needs.select.outputs.release_tag }}
+          VERSION: ${{ needs.select.outputs.version }}
+          CHANNEL: ${{ needs.select.outputs.channel }}
+          VARIANT: ${{ needs.select.outputs.variant }}
+          SOURCE_REVISION: ${{ needs.select.outputs.target_commit }}
+          PLATFORMS_CSV: ${{ needs.select.outputs.platforms_csv }}
+          SIMPLE_RC_TAG: ${{ needs.select.outputs.simple_rc_tag }}
+          TOOLS_RC_TAG: ${{ needs.select.outputs.tools_rc_tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p build/sdk/archives build/sdk/receipts build/sdk/manifest
+          set -- \
+            --release-tag "$RELEASE_TAG" \
+            --version "$VERSION" \
+            --channel "$CHANNEL" \
+            --variant "$VARIANT" \
+            --source-revision "$SOURCE_REVISION" \
+            --platforms "$PLATFORMS_CSV" \
+            --sdk-dir build/sdk/archives \
+            --sdk-receipts-dir build/sdk/receipts \
+            --optional-tools-pin "$TOOLS_RC_TAG" \
+            --out build/sdk/manifest/simple-downloads-v1.sdn \
+            --json-out build/sdk/manifest/simple-downloads-v1.json \
+            --index-out build/sdk/manifest/simple-downloads-index-v1.sdn
+          if [ -f build/sdk/producers/phase-ladder-release.sdn ]; then
+            set -- "$@" --phase-ladder-manifest build/sdk/producers/phase-ladder-release.sdn --bootstrap-tag "$SIMPLE_RC_TAG"
+          fi
+          if [ -f build/sdk/producers/platform-wide-tools-rc-manifest.sdn ]; then
+            set -- "$@" --tools-manifest build/sdk/producers/platform-wide-tools-rc-manifest.sdn
+          fi
+          sh scripts/release/write-downloads-manifest.shs "$@"
+          cat build/sdk/manifest/simple-downloads-v1.sdn >> "$GITHUB_STEP_SUMMARY" || true
+      - name: Upload downloads manifest artifacts
+        uses: actions/upload-artifact@v6
+        with:
+          name: sdk-downloads-manifest
+          path: build/sdk/manifest
+          retention-days: 90
+          if-no-files-found: error
+
+  promote:
+    name: Promote Immutable SDK Release & Verify Read-Back
+    needs: [select, assemble, install-and-qualify, build-manifest]
+    if: inputs.publish == true && needs.select.result == 'success' && needs.build-manifest.result == 'success'
+    environment: release-approval
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      actions: read
+    concurrency:
+      group: sdk-release-promote-${{ github.repository }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.select.outputs.target_commit }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: sdk-spk-*
+          path: build/sdk/archives
+      - uses: actions/download-artifact@v7
+        with:
+          name: sdk-downloads-manifest
+          path: build/sdk/manifest
+      - name: Publish immutable release & read back SHA-256 before advancing index
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.select.outputs.release_tag }}
+          SOURCE_REVISION: ${{ needs.select.outputs.target_commit }}
+          CHANNEL: ${{ needs.select.outputs.channel }}
+          ADVANCE_INDEX: ${{ inputs.advance_index == true }}
+        run: |
+          set -euo pipefail
+          manifest="build/sdk/manifest/simple-downloads-v1.sdn"
+          json_manifest="build/sdk/manifest/simple-downloads-v1.json"
+          index_file="build/sdk/manifest/simple-downloads-index-v1.sdn"
+
+          # Verify manifest and index locally first
+          sh scripts/release/validate-downloads-manifest.shs --index "$index_file" --manifest "$manifest"
+
+          # Refuse to overwrite or mutate an existing immutable release tag
+          mkdir -p build/sdk
+          set +e
+          gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" >/dev/null 2>build/sdk/tag-check.err
+          api_rc=$?
+          set -e
+          if [ "$api_rc" -eq 0 ]; then
+            echo "Refusing to reuse existing immutable release tag: $RELEASE_TAG" >&2
+            exit 1
+          fi
+
+          # Collect ONLY qualified SDK assets listed in manifest
+          mkdir -p build/sdk/stage
+          cp "$manifest" "$json_manifest" build/sdk/stage/
+          qualified_assets=$(awk '
+            /^  - id: / { in_r = 1; prof = ""; st = ""; aname = "" }
+            in_r && /^    profile:/ { prof = $2 }
+            in_r && /^    state:/ { st = $2 }
+            in_r && /^    asset_name:/ { aname = $2 }
+            in_r && /^    cap_doctor:/ {
+              if (prof == "sdk" && st == "qualified" && aname != "" && aname != "none") {
+                print aname
+              }
+              in_r = 0
+            }
+          ' "$manifest")
+          [ -n "$qualified_assets" ] || { echo "Refusing to promote 0 qualified SDK assets" >&2; exit 1; }
+          for asset in $qualified_assets; do
+            found=$(find build/sdk/archives -type f -name "$asset" | head -n 1 || true)
+            [ -n "$found" ] && [ -f "${found}.sha256" ] || { echo "Missing qualified archive or sidecar: $asset" >&2; exit 1; }
+            cp "$found" "${found}.sha256" build/sdk/stage/
+          done
+
+          prerelease_flag=""
+          [ "$CHANNEL" = "rc" ] && prerelease_flag="--prerelease"
+          # shellcheck disable=SC2086
+          gh release create "$RELEASE_TAG" $prerelease_flag --target "$SOURCE_REVISION" \
+            --title "$RELEASE_TAG (Simple Developer SDK)" \
+            --notes "Qualified Simple Developer SDK from $SOURCE_REVISION. Manifest: simple-downloads-v1.sdn." \
+            build/sdk/stage/*
+
+          # Read back uploaded assets from GitHub release and verify SHA-256 before advancing index
+          mkdir -p build/sdk/readback
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" -D build/sdk/readback
+          for asset in $qualified_assets; do
+            (cd build/sdk/readback && sha256sum -c "${asset}.sha256")
+          done
+          sh scripts/release/validate-downloads-manifest.shs \
+            --index "$index_file" \
+            --manifest "build/sdk/readback/simple-downloads-v1.sdn"
+
+          if [ "$ADVANCE_INDEX" = "true" ]; then
+            idx_tag="downloads-index-${CHANNEL}"
+            if gh release view "$idx_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              gh release upload "$idx_tag" --repo "$GITHUB_REPOSITORY" --clobber "$index_file"
+            else
+              gh release create "$idx_tag" --repo "$GITHUB_REPOSITORY" --target "$SOURCE_REVISION" \
+                --title "Simple Downloads Index ($CHANNEL)" \
+                --notes "Channel pointer for simple-downloads-index-v1 ($CHANNEL)." \
+                "$index_file"
+            fi
+          fi

@@ -16,7 +16,7 @@ use compiler.driver.driver_types.{CompileContext}
 use compiler.driver.driver.{CompilerDriver, compiler_driver_create}
 use compiler.driver.driver_hir_pipeline_impl.*
 use compiler.driver.hir_typecheck_consumer_v1.{collect_module_fn_value_receipt_v1}
-use compiler.driver.driver_hir_pipeline_passes.{run_fn_value_typecheck_gate_pass, collect_streaming_module_typecheck_receipt_v1}
+use compiler.driver.driver_hir_pipeline_passes.{run_fn_value_typecheck_gate_pass, collect_streaming_module_typecheck_receipt_v1, fn_value_gate_layered_receipts_v1}
 
 fn _lower_src(src: text, path: text, mod_name: text) -> HirModule:
     val parsed = parse_full_frontend(src, path, mod_name, Logger(level: 0))
@@ -89,3 +89,25 @@ describe "default Advisory compile E-TYPE-FN-VALUE gate":
         val (ctx_good, ok_good) = drv_good.lower_and_check_impl()
         expect(ok_good).to_equal(true)
         expect(ctx_good.error_count_value).to_equal(0)
+
+# The gate ran one HM receipt per module, and each receipt registered the type
+# methods of every module in the project again: O(modules x project). It now
+# syncs one HmProjectTypeIndexV1 (#17998) and every receipt reads its layer.
+describe "default Advisory fn-value gate reads one project type index":
+    it "layers every receipt and keeps the verdicts":
+        val bad_mod = _lower_src(BAD_SRC, "src/fn_val_bad3.spl", "fn_val_bad3")
+        val good_mod = _lower_src(GOOD_SRC, "src/fn_val_good3.spl", "fn_val_good3")
+        val opt_mod = _lower_src(OPT_ONLY_SRC, "src/fn_val_opt3.spl", "fn_val_opt3")
+        var mods: Dict<text, HirModule> = {}
+        mods["fn_val_good3"] = good_mod
+        mods["fn_val_bad3"] = bad_mod
+        mods["fn_val_opt3"] = opt_mod
+        var opts = driver_core_compile_options_default()
+        opts.mode = CompileMode.Aot
+        val ctx = CompileContext.create(opts)
+        val layered0 = fn_value_gate_layered_receipts_v1()
+        val diags = run_fn_value_typecheck_gate_pass(ctx, mods)
+        expect(fn_value_gate_layered_receipts_v1() - layered0).to_equal(3)
+        expect(diags.len()).to_equal(1)
+        expect(diags[0]).to_contain("E-TYPE-FN-VALUE")
+        expect(ctx.error_count_value).to_equal(1)

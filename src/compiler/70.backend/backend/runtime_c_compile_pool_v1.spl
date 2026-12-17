@@ -11,7 +11,8 @@ use std.nogc_sync_mut.io_runtime.{
 }
 use std.io_runtime.{process_spawn_async}
 use std.nogc_sync_mut.io.sysinfo_ops.{cpu_count_checked}
-use std.nogc_sync_mut.io.process_ops.{process_kill_tree_support, process_spawn_session, process_spawn_redirected, process_wait, process_kill, process_kill_tree}
+use std.nogc_sync_mut.io.process_ops.{process_kill_tree_support, process_spawn_session, process_wait, process_kill, process_kill_tree}
+use std.nogc_sync_mut.io.windows_redirected_process.{windows_redirected_spawn_checked_with_memory}
 use std.nogc_sync_mut.io.stderr_ops.{stderr_write}
 use std.nogc_sync_mut.host_limits.{host_limit_i64, host_limit_mem_reserve_free_kib}
 use std.nogc_sync_mut.sffi.process_memory.{host_commit_avail_kib, host_physmem_total_kib}
@@ -23,9 +24,20 @@ extern fn rt_file_copy_create_excl_no_follow(source: text, destination: text) ->
 fn _shell_quote_posix_v1(arg: text) -> text:
     "'" + arg.replace("'", "'\"'\"'") + "'"
 
+fn _cmd_arg_has_unsafe_char_v1(arg: text) -> bool:
+    arg.contains("\"") or arg.contains("%") or arg.contains("\r") or arg.contains("\n")
+
+fn _cmd_arg_needs_quotes_v1(arg: text) -> bool:
+    if arg == "":
+        return true
+    for ch in [" ", "\t", "&", "|", "^", "(", ")", "<", ">", ";", ",", "=", "!"]:
+        if arg.contains(ch):
+            return true
+    false
+
 fn _shell_quote_cmd_v1(arg: text) -> text:
-    if arg == "" or arg.contains(" ") or arg.contains("\""):
-        return "\"" + arg.replace("\"", "\\\"") + "\""
+    if _cmd_arg_needs_quotes_v1(arg):
+        return "\"" + arg + "\""
     arg
 
 fn _runtime_c_shell_invocation_v1(cc: text, argv: [text], log_path: text) -> (text, [text]):
@@ -36,13 +48,20 @@ fn _runtime_c_shell_invocation_v1(cc: text, argv: [text], log_path: text) -> (te
 @allow(primitive_api)
 pub fn runtime_c_shell_invocation_for_v1(windows: bool, cc: text, argv: [text], log_path: text) -> (text, [text]):
     if windows:
+        if cc == "" or log_path == "":
+            return ("", [])
+        if _cmd_arg_has_unsafe_char_v1(cc) or _cmd_arg_has_unsafe_char_v1(log_path):
+            return ("", [])
+        for arg in argv:
+            if _cmd_arg_has_unsafe_char_v1(arg):
+                return ("", [])
         var parts: [text] = [_shell_quote_cmd_v1(cc)]
         for arg in argv:
             parts.push(_shell_quote_cmd_v1(arg))
         val line = parts.join(" ") + " > " + _shell_quote_cmd_v1(log_path) + " 2>&1"
-        # Exactly [/c, payload]: the C spawn encoder (win_cmd_build_line) only emits
-        # `cmd /S /c "payload"` verbatim for a 2-arg switch+payload; extra args or
-        # a pre-quoted payload fall to CRT argv quoting, which cmd mis-parses (\").
+        # Exactly [/c, payload]: the C spawn encoder (win_cmd_build_line) emits
+        # `cmd /D /S /c "payload"` verbatim for a 2-arg switch+payload; extra args
+        # fall to CRT argv quoting, which cmd mis-parses (\").
         return ("cmd.exe", ["/c", line])
     var posix_parts: [text] = [_shell_quote_posix_v1(cc)]
     for arg in argv:
@@ -123,21 +142,40 @@ fn _runtime_c_cleanup_logs_v1(logs: [text]):
             val _rm = file_delete(log_path)
             val _rm_err = file_delete(log_path + ".err")
 
-fn _runtime_c_spawn_job_v1(cc: text, argv: [text], log_path: text, session_supported: bool) -> (i64, bool):
+# reason: fail-closed Windows redirected spawn refusal policy returning invalid token, non-owned flag, and diagnostic message
+@allow(primitive_api)
+pub fn runtime_c_windows_redirected_refusal_policy_v1(reason: text) -> (i64, bool, text):
+    val detail = if reason != "": reason else: "unknown refusal"
+    (-1, false, "Windows owned redirected spawn refused ({detail}); refusing unowned cmd.exe fallback")
+
+fn _runtime_c_spawn_job_detail_v1(cc: text, argv: [text], log_path: text, session_supported: bool) -> (i64, bool, text):
     if host_os() == "windows":
-        val tok = process_spawn_redirected(cc, argv, log_path, log_path + ".err", 300000, 1048576)
-        if tok > 0:
-            return (tok, true)
-        # process_spawn_redirected returns only -1 on refusal (no reason available).
-        stderr_write("runtime-cc: redirected spawn refused for {log_path}; falling back to cmd.exe\n")
+        match windows_redirected_spawn_checked_with_memory(cc, argv, log_path, log_path + ".err", 300000, 1048576, 0):
+            case Ok(tok):
+                if tok > 0:
+                    return (tok, true, "")
+                val reason = "invalid redirected token {tok}"
+                val (pid, is_tree, msg) = runtime_c_windows_redirected_refusal_policy_v1(reason)
+                stderr_write("runtime-cc: Windows owned redirected spawn refused for {log_path} ({reason}); refusing unowned cmd.exe fallback\n")
+                return (pid, is_tree, msg)
+            case Err(reason):
+                val (pid, is_tree, msg) = runtime_c_windows_redirected_refusal_policy_v1(reason)
+                stderr_write("runtime-cc: Windows owned redirected spawn refused for {log_path} ({reason}); refusing unowned cmd.exe fallback\n")
+                return (pid, is_tree, msg)
     val (shell_bin, shell_args) = _runtime_c_shell_invocation_v1(cc, argv, log_path)
+    if shell_bin == "":
+        return (-1, false, "unsafe or empty shell invocation for cc='{cc}'")
     if session_supported:
         match process_spawn_session(shell_bin, shell_args):
             case Ok(spid):
-                return (spid, true)
+                return (spid, true, "")
             case Err(_):
                 pass
-    (process_spawn_async(shell_bin, shell_args), false)
+    (process_spawn_async(shell_bin, shell_args), false, "")
+
+fn _runtime_c_spawn_job_v1(cc: text, argv: [text], log_path: text, session_supported: bool) -> (i64, bool):
+    val (pid, is_tree, _msg) = _runtime_c_spawn_job_detail_v1(cc, argv, log_path, session_supported)
+    (pid, is_tree)
 
 fn _runtime_c_kill_job_v1(pid: i64, tree_owned: bool):
     if pid <= 0:
@@ -193,12 +231,16 @@ pub fn runtime_c_run_parallel_jobs_v1(cc: text, names: [text], outputs: [text],
 
     while (next_job < count and first_failed < 0) or live > 0:
         while live < max_workers and next_job < count and first_failed < 0:
-            val (pid, is_tree) = _runtime_c_spawn_job_v1(cc, argvs[next_job], logs[next_job], session_supported)
+            val (pid, is_tree, spawn_err) = _runtime_c_spawn_job_detail_v1(cc, argvs[next_job], logs[next_job], session_supported)
             if pid <= 0:
                 states[next_job] = 3
                 exit_codes[next_job] = -1
                 first_failed = next_job
-                first_failure_msg = "Failed to {phase_verb} {names[next_job]}.c:\n(failed to spawn cc='{cc}')"
+                val fail_detail = if spawn_err != "":
+                    spawn_err
+                else:
+                    "failed to spawn cc='{cc}'"
+                first_failure_msg = "Failed to {phase_verb} {names[next_job]}.c:\n({fail_detail})"
             else:
                 pids[next_job] = pid
                 tree_owned[next_job] = is_tree

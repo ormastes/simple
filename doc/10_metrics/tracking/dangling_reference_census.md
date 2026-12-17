@@ -112,3 +112,58 @@ sequence when mixing buffered and timed reads. After switching to a single
 timed reader, it verified keyboard and click updates and terminal restoration.
 A second PTY case verified a batched click, shortcut and Escape. Windows
 and deployed native execution remain unverified.
+
+## Legacy UI examples migration, 2026-12-16
+
+Migrated the three remaining legacy UI examples (`ui_shared_backend_example.spl`,
+`ui_cross_platform_complete.spl`, and `vulkan_gui_demo.spl`) off removed
+`core.*`, `ui.*`, and `ui.renderer.*` modules onto live `common.ui.*`,
+`common.io.window_event`, `nogc_sync_mut.ui.session`,
+`nogc_async_mut.game2d.backend.trait`, `gc_async_mut.gpu.engine2d.backend_software`,
+`gpu.engine2d.color`, and `app.ui.{none,web,electron,vscode}.backend` providers,
+eliminating all nine remaining UI-example dangling references. Scoped
+`check-dangling-references.shs --path src/compiler_rust/lib/std/examples` (with
+selftests) passed (`43 file(s) checked, 0 dangling references`), a scoped
+scan across all `21` modified/added `.spl` files passed (`21 file(s) checked, 0
+dangling references`), and `check-spec-missing-path-vacuity.shs
+test/01_unit/app/tooling/legacy_ui_examples_spec.spl` passed (`1 specs checked,
+0 missing-path references`). The 21 compiler findings (`14` in
+`native_object_publication_decision_v1.spl` and `7` in `parser_structural_*.spl`)
+remain open; the full 21k-file corpus scan was not re-run.
+
+On pure-Simple Stage-4 `rc.71` (`x86_64-pc-windows-msvc`, interpreter mode,
+keeping `origin/release/1.0.0`'s `src/lib/common/text_bytes.spl` and
+`src/lib/common/crypto/sha256.spl` plus its iterative `access_snapshot.spl`
+tree traversal, with supporting fixes across `src/lib/common/ui/*`,
+`src/lib/nogc_sync_mut/ui/session.spl`, `src/app/ui.{none,render,web,electron}/*`
+including value-returning `UiNoneDequeueResult` and wraparound `render_history`
+rebuild, `src/lib/common/io/window_event.spl`,
+`src/lib/gc_async_mut/gpu/engine2d/backend_software.spl` with cached
+`_sw_write_span_mode` probing and `.push(...)` pixel rebuild fallback, and
+`src/lib/nogc_sync_mut/sffi/host_heap.spl`):
+
+- `ui_shared_backend_example.spl` exited 0 (`Shared backend example complete: patches=1, todo_widgets=17`).
+- `ui_cross_platform_complete.spl` exited 0 (`Cross-platform UI complete: settings_patches=1`).
+- `vulkan_gui_demo.spl` exited 0 (`Vulkan GUI demo complete: backend=software, count=2, pixels=3072, non_zero=3072`).
+- `test/01_unit/app/tooling/legacy_ui_examples_spec.spl` passed all three `it`
+  blocks (`... ok`, exit 0) via `simple.exe run`; two production red/green
+  mutations verified non-vacuity: mutating `apply_counter_action` `"increment"`
+  in `ui_shared_backend_example.spl` failed Test 1 (`Expected 0, got -1; Expected
+  0 to be greater than 0`), and mutating `sw_backend.clear(rgba(44, 62, 80,
+  255))` to `rgba(0, 0, 0, 0)` in `vulkan_gui_demo.spl` failed Test 3 (`Expected
+  0 to be greater than 0`), with reverting restoring `3/3 ... ok`.
+
+Verification limits:
+- `ui_shared_backend_example` and `ui_cross_platform_complete` exercise
+  `render_html` / `snapshot_envelope_json` rather than CSS-loading
+  `generate_full_page` / `generate_webview_html` / `electron_render_ipc_json`
+  because `rt_tls13_sha256` inside `unsafe` returns `nil` on `rc.71` and falls
+  back to the pure-Simple `_sha256_u8_hex_push` loop on theme assets.
+- `vulkan_gui_demo` renders via `SoftwareBackend` without importing
+  `sffi_vulkan` (`std.sffi.dynamic` -> `dynlib_snapshot_registry_v1`
+  module-init `mutex_new_gate(0)` panics `E-SFFI-MUTEX-001` on `rc.71`).
+- `simple.exe test` wrapper on Windows `rc.71` was blocked by pre-existing
+  `test_db_lane_main.spl` (`invalid operands for <=`) earlier in the lane, so
+  final verification executed via direct `simple.exe run`.
+- Verified on Windows `rc.71` interpreter only; native AOT compilation and
+  Linux/macOS runs were not executed.

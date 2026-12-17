@@ -1,0 +1,64 @@
+"""
+## Purpose and audience
+
+Reproducer and prevention spec for `type_check_bool_return_accepts_optional_text_2026-12-16`
+(TODO 1524), stdlib WAL & SdnDatabase.save() half:
+- `WriteAheadLog.checkpoint()` returns strict `bool` (`true` on success, `false` on
+  write failure without modifying sequence_counter or pending entries).
+- `SdnDatabase.save()` propagates `WriteAheadLog.checkpoint()` failure instead of
+  ignoring it and returning `true`.
+"""
+# @req REQ-BUG-1524-WAL-SAVE-CHECKPOINT
+# @cover src/lib/nogc_sync_mut/database/wal.spl
+# @cover src/lib/nogc_sync_mut/database/core.spl
+
+use std.spec.{describe, it, expect, step}
+use app.io.mod.{dir_create, file_delete, file_exists, secure_temp_dir}
+use nogc_sync_mut.database.core.{SdnDatabase, SdnTable, SdnRow}
+use nogc_sync_mut.database.wal.{WriteAheadLog, WalEntry, WalEntryType}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+
+val TMP_ROOT: text = get_temp_dir().replace("\\", "/")
+
+fn db_with_wal(tag: text) -> SdnDatabase:
+    val dir = secure_temp_dir("{TMP_ROOT}", "wal-save-{tag}-").unwrap()
+    val db_path = "{dir}/test.sdn"
+    var db = SdnDatabase.new(db_path)
+    val tbl = SdnTable.new("items", ["id", "name"])
+    val row = SdnRow(fields: {"id": "1", "name": "alpha"}, _version: 0)
+    tbl.add_row(row)
+    db.set_table("items", tbl)
+    db.wal = Some(WriteAheadLog.open(db_path))
+    db
+
+describe "WriteAheadLog.checkpoint and SdnDatabase.save propagation (TODO 1524)":
+    it "WriteAheadLog.checkpoint returns strict bool false when WAL write fails":
+        step("Create a WAL, append an entry, replace WAL path with a directory, and checkpoint")
+        val dir = secure_temp_dir("{TMP_ROOT}", "wal-chk-fail-").unwrap()
+        val db_path = "{dir}/chk.sdn"
+        var wal = WriteAheadLog.open(db_path)
+        val entry = WalEntry(
+            sequence: 0, entry_type: WalEntryType.Insert,
+            table_name: "items", row_key: "1", data: "1,alpha", timestamp: 0
+        )
+        expect(wal.append(entry)).to_equal(true)
+        val seq_before = wal.sequence_counter
+        expect(file_delete(wal.path)).to_equal(true)
+        expect(dir_create(wal.path, true)).to_equal(true)
+
+        val ok = wal.checkpoint()
+        expect(ok).to_equal(false)
+        expect(wal.sequence_counter).to_equal(seq_before)
+        expect(wal.pending_entries().len()).to_equal(1)
+
+    it "SdnDatabase.save returns false when wal.checkpoint fails instead of ignoring result":
+        step("Save once cleanly, then obstruct WAL path with a directory and verify save() returns false")
+        var db = db_with_wal("save-fail")
+        expect(db.save()).to_equal(true)
+        val wal_path = db.path + ".wal"
+        expect(file_exists(wal_path)).to_equal(true)
+        expect(file_delete(wal_path)).to_equal(true)
+        expect(dir_create(wal_path, true)).to_equal(true)
+
+        val saved = db.save()
+        expect(saved).to_equal(false)

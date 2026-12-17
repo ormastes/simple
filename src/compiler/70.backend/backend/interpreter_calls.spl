@@ -39,6 +39,11 @@ use std.common.trace.sanitizer_profile_v1.{SanitizerFamilyV1}
 use compiler.backend.interpreter_aop_weave.*
 use compiler.hir.generated.hir_visitor.{HirWalkNode, walk_hir_block}
 use compiler.backend.interpreter_run_abi.{interpreter_run_abi_typed}
+use compiler.backend.interpreter_place_args.{
+    interp_plain_var_arg, interp_pure_place_arg, interp_xfer_simple_arg, interp_pure_or_lit_arg,
+    interp_extract_place_chain_v1, interp_format_place_chain_key_v1, interp_step_struct_field_v1,
+    interp_prepare_deferred_mut_array_args_v1
+}
 use std.nogc_sync_mut.io.process_ops.{eprint}
 use std.nogc_sync_mut.fault_detection.{
     increment_recursion_depth,
@@ -278,18 +283,9 @@ fn interp_callsite_clear():
     if _interp_cs_depth >= 0:
         _interp_cs_depth = -1
 
-fn interp_plain_var_arg(e: HirExpr) -> bool:
-    match e.kind:
-        case HirExprKind.NamedVar(_, _) | HirExprKind.Var(_): true
-        case _: false
-
-fn interp_xfer_simple_arg(e: HirExpr) -> bool:
-    """A literal or a plain variable: evaluating it runs no code."""
-    match e.kind:
-        case HirExprKind.NamedVar(_, _) | HirExprKind.Var(_): true
-        case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.StringLit(_, None) |
-                HirExprKind.BoolLit(_) | HirExprKind.CharLit(_): true
-        case _: false
+# Place-arg predicates (interp_plain_var_arg, interp_pure_place_arg,
+# interp_xfer_simple_arg, interp_pure_or_lit_arg) are imported from
+# compiler.backend.interpreter_place_args.
 
 fn interp_xfer_take(depth: i64) -> [i64]:
     """The param indices handed over to the call entering at `depth`; always
@@ -1078,7 +1074,7 @@ impl InterpreterBackendImpl:
                 case _: return default_val
         default_val
 
-    fn try_dispatch_spy_pool_intrinsic_v1(name: text, args: [Value], ctx: EvalContext, span: Span) -> Result<Value, BackendError>?:
+    fn try_dispatch_spy_pool_intrinsic_v1(name: text, args: [Value], mut ctx: EvalContext, span: Span) -> Result<Value, BackendError>?:
         if name != "__spy_pool_acquire_v1" and name != "__spy_pool_release_v1" and name != "__spy_pool_read_v1":
             return None
         val slot_id = self._spy_arg_int_v1(args, 0, 0)
@@ -1227,7 +1223,7 @@ impl InterpreterBackendImpl:
             return invoke_jit_dispatch(ctx, fn_, args)
         self.call_hir_function(fn_, args, ctx)
 
-    fn call_hir_function(fn_: HirFunction, args: [Value], ctx: EvalContext) -> Result<Value, BackendError>:
+    fn call_hir_function(fn_: HirFunction, args: [Value], mut ctx: EvalContext) -> Result<Value, BackendError>:
         # First: params whose caller handed over its owned array (call
         # ownership transfer); taken before advice or defaults can call.
         var xfer_idx: [i64] = _interp_empty_i64
@@ -1248,9 +1244,9 @@ impl InterpreterBackendImpl:
                         cs_wants = true
                 if not cs_wants:
                     cs_names = _interp_empty_text
-        # `mut` array params read their argument variable now, after every
+        # `mut` array params read their argument place key now, after every
         # argument was evaluated, in the caller's scope (before enter_frame).
-        # Two `mut` params naming the same variable share one copy of it.
+        # Two `mut` params naming the same place share one copy of it.
         val call_vals: [Value] = if cs_names.len() > 0: self.mut_args_prepare(fn_, args, cs_names, xfer_idx, ctx) else: args
         val m_owned: [i64] = if cs_names.len() > 0: _interp_margs_owned else: _interp_empty_i64
         if not increment_recursion_depth():
@@ -1445,11 +1441,66 @@ impl InterpreterBackendImpl:
 
     # ---- call ownership transfer (see interp_xfer_take) ----
 
+    fn callsite_place_chain_key(e: HirExpr, ctx: EvalContext) -> text:
+        """Dot-separated place key for a variable or pure field chain, including `self`/`me` bases."""
+        val extracted = interp_extract_place_chain_v1(e)
+        if not extracted.valid:
+            return ""
+        val root = if extracted.named_root != "":
+            extracted.named_root
+        else:
+            resolve_sym_name(SymbolId(id: extracted.var_sym_id), ctx)
+        interp_format_place_chain_key_v1(root, extracted.fields)
+
+    fn callsite_place_key(e: HirExpr, ctx: EvalContext) -> text:
+        """Canonical key for deferred `mut` array re-read / alias merging:
+        bare locals (excluding bare `self`/`me`, matching copyout_bare_name)
+        or pure field chains such as `self.items` / `s.box.items`."""
+        val bare = self.copyout_bare_name(e, ctx)
+        if bare != "":
+            return bare
+        if interp_plain_var_arg(e):
+            return ""
+        self.callsite_place_chain_key(e, ctx)
+
+    fn read_place_key(key: text, ctx: EvalContext) -> Value?:
+        """Re-read a variable or field-chain place key in `ctx.env`."""
+        if not key.contains("."):
+            return ctx.env.lookup(key)
+        val parts = key.split(".")
+        if parts.len() == 0:
+            return None
+        var cur: Value = Value.Nil
+        match ctx.env.lookup(parts[0]):
+            case Some(rv): cur = rv
+            case None: return None
+        var idx = 1
+        while idx < parts.len():
+            val fname = parts[idx]
+            val target = match cur:
+                case Value.Ref(_, _): self.deref_value(cur, ctx)
+                case _: cur
+            var next_opt: Value? = None
+            match target:
+                case Value.Struct(_, sfields):
+                    val sf: Dict<text, Value> = sfields
+                    next_opt = interp_step_struct_field_v1(sf, fname)
+                case Value.Object(objv):
+                    val ov: ObjectValue = objv
+                    next_opt = ctx.env.store.get_field(ov.handle, fname)
+                case _:
+                    return None
+            match next_opt:
+                case Some(nv): cur = nv
+                case None: return None
+            idx = idx + 1
+        Some(cur)
+
     fn callsite_take_names(ctx: EvalContext, args: [Value]) -> [text]:
-        """The plain variable each argument names (receiver first), when the
+        """The place key each argument names (receiver first), when the
         call-site slot was published for this call, the callee has `mut`
         params, and mut_args_prepare can change something: an argument ran
-        code after an earlier argument was read, or one variable is named
+        code after an earlier argument was read, or one place is named
         twice. Empty otherwise (no allocation); always clears the slot."""
         if _interp_cs_depth < 0:
             return _interp_empty_text
@@ -1466,115 +1517,66 @@ impl InterpreterBackendImpl:
             interp_callsite_clear()
             return _interp_empty_text
         val has_recv = _interp_cs_has_recv and _interp_cs_recv.len() > 0
-        var runs_code = has_recv and not interp_xfer_simple_arg(_interp_cs_recv[0])
-        var plain = if has_recv and interp_plain_var_arg(_interp_cs_recv[0]): 1 else: 0
+        var runs_code = has_recv and not interp_pure_or_lit_arg(_interp_cs_recv[0])
+        var plain = if has_recv and interp_pure_place_arg(_interp_cs_recv[0]): 1 else: 0
         for sa in _interp_cs_args:
-            if not runs_code and not interp_xfer_simple_arg(sa.value):
+            if not runs_code and not interp_pure_or_lit_arg(sa.value):
                 runs_code = true
-            if interp_plain_var_arg(sa.value):
+            if interp_pure_place_arg(sa.value):
                 plain = plain + 1
         if not runs_code and (arrays < 2 or plain < 2 or not self.callsite_names_repeat(has_recv, ctx)):
             interp_callsite_clear()
             return _interp_empty_text
         var names: [text] = []
         if has_recv:
-            names.push(self.copyout_bare_name(_interp_cs_recv[0], ctx))
+            names.push(self.callsite_place_key(_interp_cs_recv[0], ctx))
         for ca in _interp_cs_args:
-            names.push(self.copyout_bare_name(ca.value, ctx))
+            names.push(self.callsite_place_key(ca.value, ctx))
         interp_callsite_clear()
         names
 
     fn callsite_names_repeat(has_recv: bool, ctx: EvalContext) -> bool:
-        """Some caller variable reaches two argument positions (no allocation)."""
+        """Some caller place reaches two argument positions (no allocation)."""
         val n = _interp_cs_args.len() + (if has_recv: 1 else: 0)
         var i = 0
         while i < n:
             val ei = if has_recv and i == 0: _interp_cs_recv[0] else: _interp_cs_args[i - (if has_recv: 1 else: 0)].value
-            if interp_plain_var_arg(ei):
-                val ni = self.copyout_bare_name(ei, ctx)
+            if interp_pure_place_arg(ei):
+                val ni = self.callsite_place_key(ei, ctx)
                 if ni != "":
                     var j = i + 1
                     while j < n:
                         val ej: HirExpr = _interp_cs_args[j - (if has_recv: 1 else: 0)].value
-                        if interp_plain_var_arg(ej) and self.copyout_bare_name(ej, ctx) == ni:
+                        if interp_pure_place_arg(ej) and self.callsite_place_key(ej, ctx) == ni:
                             return true
                         j = j + 1
             i = i + 1
         false
 
     fn mut_args_prepare(fn_: HirFunction, args: [Value], names: [text], xfer_idx: [i64], ctx: EvalContext) -> [Value]:
-        """Each eligible `mut` array param named by a plain variable reads that
-        variable now (in the caller's scope, after every argument ran), so a
+        """Each eligible `mut` array param named by a place key reads that
+        place now (in the caller's scope, after every argument ran), so a
         later argument's own copy-out is not lost. Two `mut` params naming the
-        same variable share one copy of it and own it together (both publish;
+        same place share one copy of it and own it together (both publish;
         copyout_merge_aliases merges identical forks once). Returns `args`
         itself, and allocates nothing, when no argument changes."""
-        var vals: [Value] = _interp_empty_values
-        var copied = false
-        var owned: [i64] = _interp_empty_i64
-        var follow: [i64] = _interp_empty_i64
+        var latest_keys: [text] = []
+        var latest_vals: [Value] = []
         val n = if fn_.params.len() < args.len(): fn_.params.len() else: args.len()
-        # Per position: an eligible `mut` param (interp_copyout_param_eligible, inline).
-        var elig: [bool] = []
-        for ep in fn_.params:
-            var e_mut = ep.is_mutable
-            match ep.type_.kind:
-                case HirTypeKind.Ref(_, e_ref_mut): e_mut = e_ref_mut
-                case _: ()
-            elig.push(e_mut and ep.name != "self" and ep.name != "me")
         var i = 0
         while i < n:
             val nm = if i < names.len(): names[i] else: ""
-            if nm != "" and elig[i] and not (follow.len() > 0 and follow.contains(i)):
-                val arg_i = if copied: vals[i] else: args[i]
-                var is_array = false
-                match arg_i:
-                    case Value.Array(_): is_array = true
+            if nm != "" and not xfer_idx.contains(i) and not latest_keys.contains(nm):
+                match args[i]:
+                    case Value.Array(_):
+                        if val cur = self.read_place_key(nm, ctx):
+                            latest_keys.push(nm)
+                            latest_vals.push(cur)
                     case _: ()
-                # Arrays only: a later argument's copy-out can grow an array
-                # variable, while a scalar/text/struct argument keeps the value
-                # it had when evaluated (seed parity: two(gx, bump_gx()) = 12).
-                # A transferred argument is already the variable's array.
-                if is_array and not xfer_idx.contains(i):
-                    if val cur = ctx.env.lookup(nm):
-                        match cur:
-                            case Value.Array(_):
-                                if not copied:
-                                    vals = interp_copyout_copy_values(args)
-                                    copied = true
-                                vals[i] = cur
-                            case _: ()
-                if is_array:
-                    var has_member = false
-                    var j = i + 1
-                    while j < n and not has_member:
-                        if j < names.len() and names[j] == nm and elig[j]:
-                            has_member = true
-                        j = j + 1
-                    if has_member:
-                        val cur_i = if copied: vals[i] else: args[i]
-                        match cur_i:
-                            case Value.Array(ae):
-                                if not copied:
-                                    vals = interp_copyout_copy_values(args)
-                                    copied = true
-                                if owned.len() == 0:
-                                    owned = []
-                                    follow = []
-                                val shared = backend_value_array_v1(interp_copyout_copy_values(ae))
-                                vals[i] = shared
-                                owned.push(i)
-                                j = i + 1
-                                while j < n:
-                                    if j < names.len() and names[j] == nm and elig[j]:
-                                        vals[j] = shared
-                                        owned.push(j)
-                                        follow.push(j)
-                                    j = j + 1
-                            case _: ()
             i = i + 1
-        _interp_margs_owned = owned
-        if copied: vals else: args
+        val prep = interp_prepare_deferred_mut_array_args_v1(fn_.params, args, names, xfer_idx, latest_keys, latest_vals)
+        _interp_margs_owned = prep.owned
+        if prep.changed: prep.args else: args
 
     fn xfer_plan(has_recv: bool, recv: HirExpr, call_args: [HirCallArg], ctx: EvalContext) -> [text]:
         """Per param position (the receiver first when `has_recv`): the plain
@@ -1719,7 +1721,7 @@ impl InterpreterBackendImpl:
 
     fn copyout_merge_aliases(targets: [HirExpr], has_target: [bool], vals: [Value], has_recv: bool, recv: HirExpr, call_args: [HirCallArg], ctx: EvalContext, span: Span) -> [bool]:
         """Seed parity (merge_aliased_mut_array_group, function_exec.rs): when
-        the SAME bare caller variable reaches two or more `mut` params and every
+        the SAME caller place (variable or pure field chain) reaches two or more `mut` params and every
         argument naming it is such a param, merge the published array forks
         against the caller's still-unwritten value -- a fork that extends the
         base appends its tail, a same-length fork overrides the indices it
@@ -1736,14 +1738,14 @@ impl InterpreterBackendImpl:
             k = k + 1
         var gi = 0
         while gi < n:
-            val name = if has_target[gi]: self.copyout_bare_name(targets[gi], ctx) else: ""
+            val name = if has_target[gi]: self.callsite_place_key(targets[gi], ctx) else: ""
             if name == "" or consumed[gi]:
                 gi = gi + 1
                 continue
             var members: [i64] = [gi]
             var gj = gi + 1
             while gj < n:
-                if has_target[gj] and self.copyout_bare_name(targets[gj], ctx) == name:
+                if has_target[gj] and self.callsite_place_key(targets[gj], ctx) == name:
                     members.push(gj)
                 gj = gj + 1
             if members.len() < 2:
@@ -1751,15 +1753,15 @@ impl InterpreterBackendImpl:
                 continue
             # Every argument naming `name` must be one of the published params.
             var arg_uses = 0
-            if has_recv and self.copyout_bare_name(recv, ctx) == name:
+            if has_recv and self.callsite_place_key(recv, ctx) == name:
                 arg_uses = arg_uses + 1
             for ca in call_args:
-                if self.copyout_bare_name(ca.value, ctx) == name:
+                if self.callsite_place_key(ca.value, ctx) == name:
                     arg_uses = arg_uses + 1
             if arg_uses != members.len():
                 gi = gi + 1
                 continue
-            val base_opt = ctx.env.resolve_binding(name).value
+            val base_opt = self.read_place_key(name, ctx)
             var base: [Value] = []
             var base_ok = false
             if val bv = base_opt:

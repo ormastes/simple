@@ -9,24 +9,25 @@
 # Usage: sh scripts/check/check-nvme-fw-xc-elf.shs [--dir DIR] [--selftest]
 #   --dir  default build/nvme_fw_xc
 #   --selftest  only run the fixture self-test (assembles fixtures with clang)
-# Verdict (last line): PASS -- <n> image(s) checked / FAIL -- ... / ERROR -- nothing was checked
+# Verdict (last line): PASS — <n> <unit>(s) checked / FAIL — ... / ERROR — nothing was checked
 set -u
 
 dir=build/nvme_fw_xc
 only_self=0
 while [ $# -gt 0 ]; do
     case "$1" in
-        --dir) dir="$2"; shift 2 ;;
+        --dir) [ $# -ge 2 ] || { echo "ERROR — nothing was checked (missing --dir arg)"; exit 2; }; dir="$2"; shift 2 ;;
+        --dir=*) dir="${1#--dir=}"; shift ;;
         --selftest) only_self=1; shift ;;
         -h|--help) sed -n "2,14p" "$0"; exit 0 ;;
-        *) echo "ERROR -- nothing was checked (bad argument: $1)"; exit 2 ;;
+        *) echo "ERROR — nothing was checked (bad argument: $1)"; exit 2 ;;
     esac
 done
 READELF=${READELF:-llvm-readelf}
 NM=${NM:-llvm-nm}
 CLANG=${CLANG:-clang}
 for t in "$READELF" "$NM"; do
-    command -v "$t" >/dev/null 2>&1 || { echo "ERROR -- nothing was checked (missing $t)"; exit 2; }
+    command -v "$t" >/dev/null 2>&1 || { echo "ERROR — nothing was checked (missing $t)"; exit 2; }
 done
 
 # arch|class|machine|flags  (the pinned target list; keep in sync with fw_xc/build.shs)
@@ -71,12 +72,14 @@ check_one() {
     return 0
 }
 
+selftest_checked=0
 selftest() {
-    command -v "$CLANG" >/dev/null 2>&1 || { echo "selftest: missing $CLANG"; return 2; }
-    st=$(mktemp -d "${TMPDIR:-/tmp}/nvxc-elf-st.XXXXXX")
+    command -v "$CLANG" >/dev/null 2>&1 || { echo "ERROR — nothing was checked (selftest: missing $CLANG)"; return 2; }
+    st=$(mktemp -d "${TMPDIR:-/tmp}/nvxc-elf-st.XXXXXX") || { echo "ERROR — nothing was checked (mktemp failed)"; return 2; }
     # float code so ARM objects carry the Tag_ABI_VFP_args hard-float marker
     printf 'float f(float x) { return x * 2.0f; }\n' > "$st/a.c"
     fails=0
+    selftest_checked=0
     # good fixtures: header fields only (objects are REL, so type/symbols skipped)
     while IFS='|' read -r a cls mach flg; do
         case $a in
@@ -87,6 +90,7 @@ selftest() {
             riscv32) tr=riscv32-unknown-elf; extra="-march=rv32imac -mabi=ilp32" ;;
             riscv64) tr=riscv64-unknown-elf; extra="-march=rv64gc -mabi=lp64d" ;;
         esac
+        selftest_checked=$((selftest_checked + 1))
         # shellcheck disable=SC2086
         "$CLANG" --target=$tr $extra -ffreestanding -c "$st/a.c" -o "$st/$a.o" 2>"$st/$a.err" || { echo "selftest: $a fixture build failed"; fails=$((fails+1)); continue; }
         # ARM: EF_ARM_ABI_FLOAT_HARD (0x400) is set by the linker, never in a REL object
@@ -101,22 +105,30 @@ EOF
     "$CLANG" --target=riscv64-unknown-elf -march=rv64gc -mabi=lp64 -ffreestanding -c "$st/a.c" -o "$st/rv64soft.o" 2>/dev/null
     [ -s "$st/rv64soft.o" ] || { echo "selftest: rv64 lp64 fixture build failed"; fails=$((fails+1)); }
     [ -s "$st/x86_64.o" ] && [ -s "$st/aarch64.o" ] || { echo "selftest: negative fixtures missing"; fails=$((fails+1)); }
+    selftest_checked=$((selftest_checked + 1))
     r=$(check_one "$st/rv64soft.o" ELF64 RISC-V 0x5 any); [ "$r" != ok ] || { echo "selftest: lp64 soft-float accepted as lp64d"; fails=$((fails+1)); }
+    selftest_checked=$((selftest_checked + 1))
     r=$(check_one "$st/x86_64.o" ELF64 AArch64 0x0 any); [ "$r" != ok ] || { echo "selftest: wrong machine accepted"; fails=$((fails+1)); }
+    selftest_checked=$((selftest_checked + 1))
     r=$(check_one "$st/none.elf" ELF64 AArch64 0x0); [ "$r" != ok ] || { echo "selftest: missing image accepted"; fails=$((fails+1)); }
+    selftest_checked=$((selftest_checked + 1))
     r=$(check_one "$st/aarch64.o" ELF64 AArch64 0x0); [ "$r" != ok ] || { echo "selftest: REL object accepted as linked image"; fails=$((fails+1)); }
     rm -rf "$st"
-    [ $fails -eq 0 ] || return 1
-    echo "selftest: ok (6 good, 4 bad fixtures)"
+    [ "$selftest_checked" -gt 0 ] || { echo "ERROR — nothing was checked (0 selftest fixtures)"; return 2; }
+    if [ "$fails" -ne 0 ]; then
+        echo "FAIL — $selftest_checked selftest fixture(s) checked, $fails failed"
+        return 1
+    fi
     return 0
 }
 
 selftest; src=$?
 if [ $src -ne 0 ]; then
-    echo "ERROR -- nothing was checked (selftest failed rc=$src)"; exit 2
+    exit "$src"
 fi
-[ $only_self -eq 1 ] && { echo "PASS -- selftest only"; exit 0; }
+[ $only_self -eq 1 ] && { echo "PASS — $selftest_checked selftest fixture(s) checked, 0 failures"; exit 0; }
 
+[ -d "$dir" ] || { echo "ERROR — nothing was checked (directory not found: $dir)"; exit 2; }
 checked=0; bad=""
 while IFS='|' read -r a cls mach flg; do
     r=$(check_one "$dir/nvme_fw_xc_$a.elf" "$cls" "$mach" "$flg")
@@ -126,7 +138,7 @@ while IFS='|' read -r a cls mach flg; do
 done <<EOF
 $TARGETS
 EOF
-[ $checked -gt 0 ] || { echo "ERROR -- nothing was checked"; exit 2; }
-if [ -n "$bad" ]; then echo "FAIL -- $checked image(s) checked; failed:$bad"; exit 1; fi
-echo "PASS -- $checked image(s) checked, ELF headers match the pinned target list"
+[ $checked -gt 0 ] || { echo "ERROR — nothing was checked"; exit 2; }
+if [ -n "$bad" ]; then echo "FAIL — $checked image(s) checked; failed:$bad"; exit 1; fi
+echo "PASS — $checked image(s) checked, ELF headers match the pinned target list, 0 failures"
 exit 0

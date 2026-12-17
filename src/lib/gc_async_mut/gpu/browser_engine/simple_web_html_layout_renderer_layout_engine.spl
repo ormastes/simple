@@ -503,39 +503,48 @@ fn flex_item_frame_w(st: Style) -> i32:
 # or -- when the style has no such table (no resolved face) -- from the cell
 # width layout itself wraps with (`style_char_w`), one cell per codepoint.
 # Never the whole run: a paragraph's minimum is one word.
-fn text_longest_word_advance(txt: text, st: Style) -> i32:
+fn text_longest_segment_advance(txt: text, st: Style, break_on_spaces: bool) -> i32:
     val n = txt.byte_len()
     if n == 0:
         return 0
     val by = style_run_byte_advances(st, txt)
     val measured = by.len() == n
     val cell = style_char_w(st)
+    val space_w = style_space_advance(st)
     val tb = txt.bytes()
     var longest = 0
     var cur = 0
     var k = 0
     while k < n:
-        if tb[k] == 32 or tb[k] == 9 or tb[k] == 10:
+        val b = tb[k]
+        val is_break = b == 10 or b == 13 or (break_on_spaces and (b == 32 or b == 9))
+        if is_break:
             cur = 0
         else:
-            cur = cur + (if measured: by[k] else: cell)
+            val step = if measured: by[k] elif b == 32: space_w else: cell
+            cur = cur + step
             if cur > longest:
                 longest = cur
         k = if measured: k + 1 else: next_codepoint_start(txt, k)
     longest
 
-# Min-content OUTER width of a flex item: its longest word (the whole run
-# under `white-space: nowrap | pre`) or widest child, plus its own padding
-# and border. Scope: each text run and child is taken on its own (adjacent
-# inline boxes are not joined into one word), and a replaced child without a
-# width counts as its padding and border.
+fn text_longest_word_advance(txt: text, st: Style) -> i32:
+    text_longest_segment_advance(txt, st, true)
+
+# Min-content OUTER width of a flex item: its longest word (or longest hard line
+# under `white-space: pre`, whole run under `white-space: nowrap`) or widest child,
+# plus its own padding and border. Scope: each text run and child is taken on its own
+# (adjacent inline boxes are not joined into one word), and a replaced child without
+# a width counts as its padding and border.
 fn flex_item_min_content_w(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, i: i32) -> i32:
     var widest = 0
     var c = child_index.first_child[i]
     while c >= 0:  # cpu-lane-loop-ok: one pass over a flex item's subtree while sizing its row, not on any paint path
         val cst = styles[c]
         if nodes[c].tag == "#text":
-            val word_w = if cst.white_space_nowrap or cst.white_space_pre:
+            val word_w = if cst.white_space_pre and (nodes[c].text_data.contains("\n") or nodes[c].text_data.contains("\r")):
+                text_longest_segment_advance(nodes[c].text_data, cst, false)
+            elif cst.white_space_nowrap or cst.white_space_pre:
                 inline_text_advance_width(nodes[c], cst)
             else:
                 text_longest_word_advance(nodes[c].text_trimmed, cst)

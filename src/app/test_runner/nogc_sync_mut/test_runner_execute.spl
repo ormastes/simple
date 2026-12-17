@@ -21,6 +21,7 @@ use app.test_runner.nogc_sync_mut.native_compile_contract.{native_test_artifact_
 use app.test_runner.nogc_sync_mut.native_compile_contract.{native_test_shared_artifact_key_v1, native_test_shared_artifact_path_v1, NATIVE_SHARED_ARTIFACT_MIN_BYTES, NATIVE_SHARED_ARTIFACT_READY_SUFFIX, NATIVE_SHARED_ARTIFACT_MCDC_SUFFIX}
 use app.test_runner.nogc_sync_mut.native_execution_evidence.{native_execution_completion_v1}
 use app.test_runner.common.native_framework_wrapper.{spipe_partition_source, spipe_rewrite_infix_expect_line, native_framework_wrapper_source, native_plain_wrapper_source}
+use app.test_runner.nogc_sync_mut.spipe_expect_strip_policy.{spipe_inline_helpers, spipe_last_index_of, spipe_rewrite_method_expect_line, spipe_helpers_used, spipe_build_legacy_smf_source}
 use app.test_runner.common.wrapper_filename.{spipe_wrapper_filename}
 use app.test_runner.nogc_sync_mut.source_route.{interpreter_snippet_source, source_has_bdd_structure}
 use app.test_runner.nogc_sync_mut.test_result_wrapper.{result_wrapper_path}
@@ -32,6 +33,7 @@ export use app.test_runner.nogc_sync_mut.resource_policy.{safe_mode_caps}
 use compiler.frontend.core.source_facts.{simple_code_lines, simple_string_continuation_lines, simple_string_byte_ranges}
 use std.nogc_sync_mut.test_runner.test_runner_files.{strip_ansi, read_file_content}
 use app.test_runner.nogc_sync_mut.test_runner_fork.{run_test_file_fork}
+use app.test_runner_new.collector_directive.{CollectorReportScope, CollectorDirectiveMode, CollectorEnvSnapshot, collector_spec_mode_from_file, collector_env_acquire, collector_env_release}
 use std.nogc_sync_mut.test_runner.test_runner_coverage.{record_coverage_sdn, record_compiler_decision_manifest_sdn}
 use app.test_runner.nogc_sync_mut.test_runner_metrics.{test_resource_class, test_resource_class_name, test_execution_cohort_id, test_child_memory_bytes, memory_limit_label}
 use std.nogc_sync_mut.io.file_ops.{file_exists, file_write, file_delete, file_hardlink}
@@ -348,9 +350,17 @@ fn run_test_file_interpreter(file_path: text, options: TestOptions) -> TestFileR
     val mcdc_notice = interpreter_mcdc_not_instrumented_notice(configured_mcdc_mode)
     if mcdc_notice != "":
         print mcdc_notice
+    val collector_scope = if options.coverage:
+        CollectorReportScope.CoverageReport
+    else:
+        CollectorReportScope.NormalRun
+    val collector_mode = collector_spec_mode_from_file(file_path, collector_scope)
+    val is_collector_only = match collector_mode:
+        case CollectorDirectiveMode.CollectorOnly: true
+        case CollectorDirectiveMode.Standard: false
     # Fork mode: use fork() + COW instead of subprocess spawn (Linux only)
     # Fork output does not yet carry child coverage payloads back to the parent.
-    if options.fork_mode and not options.coverage:
+    if options.fork_mode and not options.coverage and not is_collector_only:
         val fork_result = run_test_file_fork(file_path, options)
         return _attach_scope_evidence(fork_result, fork_result.resource_usage,
             fork_result.budget_status, file_path, options,
@@ -441,13 +451,37 @@ fn run_test_file_interpreter(file_path: text, options: TestOptions) -> TestFileR
     var exit_code = 0
     var observed_usage: ResourceUsage? = None
     var budget_status = "incomplete"
+    var collector_snapshot: CollectorEnvSnapshot? = None
+    if is_collector_only:
+        val temp_root = _tp_get_temp_dir()
+        val temp_sep = if temp_root.ends_with("/") or temp_root.ends_with("\\"): "" else: "/"
+        val collector_output = "{temp_root}{temp_sep}simple_collector_{getpid()}_{time_now_unix_micros()}.coverage.sdn"
+        match collector_env_acquire(collector_output):
+            case Ok(snapshot):
+                collector_snapshot = Some(snapshot)
+            case Err(collector_err):
+                if infix_path != file_path and not options.keep_artifacts and file_exists(infix_path): file_delete(infix_path)
+                return TestFileResult(path: file_path, passed: 0, failed: 1, skipped: 0, pending: 0,
+                    duration_ms: 0, setup_ms: setup_ms, error: collector_err, timed_out: false, cached: false)
     val invocation = run_interpreter_child_with_evidence(file_path, binary, child_args, options, timeout_ms)
+    var collector_release_err = ""
+    match collector_snapshot:
+        case Some(snapshot):
+            match collector_env_release(snapshot):
+                case Ok(_): pass
+                case Err(msg):
+                    collector_release_err = msg
+        case None: pass
     val (scoped_child, evidence_path) = match invocation:
         case Ok(value): value
         case Err(transport_error):
             if infix_path != file_path and not options.keep_artifacts and file_exists(infix_path): file_delete(infix_path)
+            val err_msg = if collector_release_err == "":
+                transport_error
+            else:
+                transport_error + "\n" + collector_release_err
             return TestFileResult(path: file_path, passed: 0, failed: 1, skipped: 0, pending: 0,
-                duration_ms: 0, setup_ms: setup_ms, error: transport_error, timed_out: false, cached: false)
+                duration_ms: 0, setup_ms: setup_ms, error: err_msg, timed_out: false, cached: false)
     stdout = scoped_child.result.stdout
     stderr = scoped_child.result.stderr
     exit_code = scoped_child.result.exit_code
@@ -461,8 +495,10 @@ fn run_test_file_interpreter(file_path: text, options: TestOptions) -> TestFileR
             if file_exists(infix_path):
                 file_delete(infix_path)
         remove_structured_evidence(evidence_path)
-        return TestFileResult(path: file_path, passed: 0, failed: if limit_is_unverified(result.limit_type): 0 else: 1, skipped: 0, pending: 0,
-            duration_ms: dur, setup_ms: setup_ms, error: limit_exceeded_message(result, options), timed_out: result.limit_type.contains("timeout"), cached: false,
+        val limit_err = limit_exceeded_message(result, options)
+        val full_limit_err = if collector_release_err == "": limit_err else: limit_err + "\n" + collector_release_err
+        return TestFileResult(path: file_path, passed: 0, failed: if limit_is_unverified(result.limit_type) and collector_release_err == "": 0 else: 1, skipped: 0, pending: 0,
+            duration_ms: dur, setup_ms: setup_ms, error: full_limit_err, timed_out: result.limit_type.contains("timeout"), cached: false,
             execution_ms: dur, resource_usage: observed_usage,
             resource_class: if file_path.contains("/03_system/"): "system" elif file_path.contains("/02_integration/"): "integration" else: "unit",
             cohort_id: test_execution_cohort_id(file_path, options), budget_status: budget_status, anomaly_status: "incomplete")
@@ -494,6 +530,10 @@ fn run_test_file_interpreter(file_path: text, options: TestOptions) -> TestFileR
         )
 
     var result = finish_interpreter_child_evidence(file_path, stdout, stderr, exit_code, duration_ms, options.timeout, evidence_path)
+    if collector_release_err != "":
+        result.error = if result.error == "": collector_release_err else: result.error + "\n" + collector_release_err
+        if result.failed == 0:
+            result.failed = 1
     result.setup_ms = setup_ms
     _attach_scope_evidence(result, observed_usage, budget_status, file_path, options,
         execution_ms: duration_ms, completion: scoped_child.completion)
@@ -597,61 +637,6 @@ fn run_test_file_native_old(file_path: text, options: TestOptions) -> TestFileRe
     val base_result = make_result_from_output(file_path, stdout, stderr, exit_code, duration_ms, options.timeout)
     _attach_scope_evidence(base_result, scoped_child.usage, scoped_child.budget_status, file_path, options, 0, duration_ms, None)
 
-fn spipe_inline_helpers() -> text:
-    "# === spipe inline helpers (compile-mode only) ===\n" +
-    "extern fn rt_bdd_expect_truthy(value)\n\n" +
-    "fn expect(value):\n" +
-    "    rt_bdd_expect_truthy(value)\n\n" +
-    "fn step(description: text):\n" +
-    "    if description == \"\":\n" +
-    "        return\n\n" +
-    "fn pending(name: text):\n" +
-    "    print \"    \{name\} ... pending\"\n\n" +
-    "fn skip(name: text, reason: text):\n" +
-    "    print \"    \{name\} ... skipped (\{reason\})\"\n\n" +
-    "fn skip_it(name: text, block: fn()):\n" +
-    "    print \"    \{name\} ... skipped (compiled-only)\"\n\n" +
-    "fn check(condition: bool):\n" +
-    "    expect condition\n\n" +
-    "fn check_msg(condition: bool, message: text):\n" +
-    "    if not condition:\n" +
-    "        print \"    check failed: \{message\}\"\n" +
-    "    expect condition\n\n" +
-    "fn fail_assertion(message: text):\n" +
-    "    print \"    assertion failed: \{message\}\"\n" +
-    "    expect false\n\n" +
-    "fn fail_test(message: text):\n" +
-    "    fail_assertion(message)\n\n" +
-    "fn fail(message: text):\n" +
-    "    fail_assertion(message)\n\n" +
-    "fn assert_eq(a, b):\n" +
-    "    expect a == b\n\n" +
-    "fn assert_ne(a, b):\n" +
-    "    expect a != b\n\n" +
-    "fn assert_true(value):\n" +
-    "    expect value\n\n" +
-    "fn assert_false(value):\n" +
-    "    expect not value\n\n" +
-    "fn assert_nil(value):\n" +
-    "    expect value == nil\n\n" +
-    "fn assert_not_nil(value):\n" +
-    "    expect value != nil\n\n" +
-    "fn pending_on(name: text, deps: text, block: fn()):\n" +
-    "    it(name, block)\n\n" +
-    "fn pending_skip(name: text, deps: text):\n" +
-    "    print \"    \{name\} ... pending (waiting on: \{deps\})\"\n" +
-    "# === end spipe inline helpers ===\n"
-
-fn spipe_last_index_of(haystack: text, needle: text) -> i64:
-    if needle.byte_len() == 0 or haystack.byte_len() < needle.byte_len():
-        return -1
-    var idx = haystack.byte_len() - needle.byte_len()
-    while idx >= 0:
-        if haystack.slice(idx, idx + needle.byte_len()) == needle:
-            return idx
-        idx = idx - 1
-    -1
-
 fn preprocess_infix_matchers_only(file_path: text) -> text:
     """Rewrite legacy word-infix `expect X to_equal Y` lines to method form
     `expect(X).to_equal(Y)` so the interpreter `run` path actually evaluates the
@@ -683,103 +668,6 @@ fn preprocess_infix_matchers_only(file_path: text) -> text:
     val tmp = dir + ".spipe_matchers_" + base
     file_write(tmp, joined)
     tmp
-
-fn spipe_rewrite_method_expect_line(line: text) -> text:
-    val trimmed_start = line.trim_start()
-    if not trimmed_start.starts_with("expect(") and not trimmed_start.starts_with("expect ("):
-        return line
-    val indent_len = line.byte_len() - trimmed_start.byte_len()
-    val indent = line.substring(0, indent_len)
-    val rest_after_expect = trimmed_start.substring(6)
-    val after_open_paren = rest_after_expect.trim_start()
-    if not after_open_paren.starts_with("("):
-        return line
-    val inner = after_open_paren.substring(1)
-    var depth = 1
-    var i = 0
-    var actual_end = -1
-    while i < inner.len():
-        val ch = inner.slice(i, i + 1)
-        if ch == "(":
-            depth = depth + 1
-        elif ch == ")":
-            depth = depth - 1
-            if depth == 0:
-                actual_end = i
-                break
-        i = i + 1
-    if actual_end < 0:
-        return line
-    val actual = inner.substring(0, actual_end).trim()
-    val after_actual_raw = inner.substring(actual_end + 1)
-    val after_actual = after_actual_raw.trim_start()
-    if not after_actual.starts_with("."):
-        return line
-    var negated = false
-    var after_neg = after_actual.substring(1)
-    if after_neg.starts_with("not_()"):
-        val next_raw = after_neg.substring(6)
-        val next = next_raw.trim_start()
-        if not next.starts_with("."):
-            return line
-        negated = true
-        after_neg = next.substring(1)
-    val matcher_end = after_neg.index_of("(")
-    if matcher_end < 0:
-        return line
-    val matcher = after_neg.substring(0, matcher_end)
-    val matcher_args = after_neg.substring(matcher_end + 1)
-    val close_idx = spipe_last_index_of(matcher_args, ")")
-    if close_idx < 0:
-        return line
-    val arg_str = matcher_args.substring(0, close_idx).trim()
-    var form = ""
-    if matcher == "to_equal" or matcher == "to_be":
-        form = if negated: actual + " != " + arg_str else: actual + " == " + arg_str
-    elif matcher == "to_be_nil":
-        form = if negated: actual + " != nil" else: actual + " == nil"
-    elif matcher == "to_be_truthy" or matcher == "to_be_true":
-        form = if negated: "not (" + actual + ")" else: actual
-    elif matcher == "to_be_falsy" or matcher == "to_be_false":
-        form = if negated: actual else: "not (" + actual + ")"
-    elif matcher == "to_be_greater_than":
-        form = if negated: actual + " <= " + arg_str else: actual + " > " + arg_str
-    elif matcher == "to_be_less_than":
-        form = if negated: actual + " >= " + arg_str else: actual + " < " + arg_str
-    elif matcher == "to_be_at_least":
-        form = if negated: actual + " < " + arg_str else: actual + " >= " + arg_str
-    elif matcher == "to_be_at_most":
-        form = if negated: actual + " > " + arg_str else: actual + " <= " + arg_str
-    elif matcher == "to_contain":
-        form = if negated: "not ((" + actual + ").contains(" + arg_str + "))" else: "(" + actual + ").contains(" + arg_str + ")"
-    elif matcher == "to_start_with":
-        form = if negated: "not ((" + actual + ").starts_with(" + arg_str + "))" else: "(" + actual + ").starts_with(" + arg_str + ")"
-    elif matcher == "to_end_with":
-        form = if negated: "not ((" + actual + ").ends_with(" + arg_str + "))" else: "(" + actual + ").ends_with(" + arg_str + ")"
-    elif matcher == "to_have_length":
-        form = if negated: "(" + actual + ").len() != " + arg_str else: "(" + actual + ").len() == " + arg_str
-    elif matcher == "to_be_empty":
-        form = if negated: "(" + actual + ").len() != 0" else: "(" + actual + ").len() == 0"
-    else:
-        return line
-    indent + "expect " + form
-
-fn spipe_helpers_used(body: text, top_level: text) -> bool:
-    val helper_names: [text] = [
-        "step", "pending", "skip", "skip_it", "check", "check_msg",
-        "fail_assertion", "fail_test", "fail", "assert_eq", "assert_ne",
-        "assert_true", "assert_false", "assert_nil", "assert_not_nil",
-        "pending_on", "pending_skip", "expect"
-    ]
-    var i = 0
-    while i < helper_names.len():
-        val needle = helper_names[i] + "("
-        if body.contains(needle) or top_level.contains(needle):
-            return true
-        if helper_names[i] == "expect" and top_level.contains("expect "):
-            return true
-        i = i + 1
-    false
 
 pub fn native_test_source_kind_v1(file_path: text, content: text) -> Result<text, text>:
     # Classify authored bytes before instrumentation can add executable setup.
@@ -854,17 +742,9 @@ fn preprocess_spipe_file_checked(file_path: text, native_framework: bool = false
         if not persisted: return Err("native wrapper exclusive create refused: " + tmp_path)
         return Ok(tmp_path)
 
-    var rendered_lines: [text] = []
-    for raw_line in content.split("\n"):
-        rendered_lines.push(spipe_rewrite_method_expect_line(spipe_rewrite_infix_expect_line(raw_line)))
-    val partition = spipe_partition_source(content, rendered_lines, code_lines, string_continuation, false)
-    if partition.is_err(): return Err("native preprocessing source rejected: " + partition.unwrap_err())
-    val parts = partition.unwrap()
-    val imports = parts.imports
-    val top_level = parts.declarations
-    val body = parts.body
-    val helpers = if spipe_helpers_used(body, top_level): spipe_inline_helpers() else: ""
-    var wrapped = imports + "\n" + helpers + "\n" + top_level + "\nfn main():\n" + body
+    val rendered = spipe_build_legacy_smf_source(content, code_lines, string_continuation)
+    if rendered.is_err(): return Err(rendered.unwrap_err())
+    var wrapped = rendered.unwrap()
     if coverage_source_marker != "":
         wrapped = coverage_source_marker + "\n" + wrapped
     val nonce = test_runner_random_hex(16)
@@ -2006,6 +1886,7 @@ export native_test_shared_artifact_key_v1, native_test_shared_artifact_path_v1
 export NATIVE_SHARED_ARTIFACT_MIN_BYTES, NATIVE_SHARED_ARTIFACT_READY_SUFFIX, NATIVE_SHARED_ARTIFACT_MCDC_SUFFIX
 export cleanup_native_generated_files, bounded_native_compile_output, make_native_completion_result_v1, native_test_source_kind_v1, allocate_native_completion_path_v1
 export prepare_native_generated_source
+export use app.test_runner.nogc_sync_mut.spipe_expect_strip_policy.{spipe_inline_helpers, spipe_last_index_of, spipe_rewrite_method_expect_line, spipe_helpers_used, spipe_build_legacy_smf_source}
 export preprocess_spipe_file_checked
 
 fn compile_output_is_source_listing_line_v1(trimmed: text) -> bool:

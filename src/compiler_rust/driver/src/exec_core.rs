@@ -2131,7 +2131,20 @@ pub(crate) fn synthesize_script_main(items: &mut Vec<simple_parser::ast::Node>) 
 /// Move every module-level item that is neither a global binding
 /// (`val`/`var`/`const`/`static`) nor a pure declaration into a new
 /// `fn main() -> i64` (source order kept, `0` tail), appended to `items`.
+///
+/// `items` is the flattened import closure, so it also carries IMPORTED
+/// modules' top-level statements, each preceded by a statement-owner marker
+/// const. Those must not be lowered as code of the entry: `main` has no
+/// owner, so a name the entry imports explicitly (`use a.{X}`) would win over
+/// the imported module's own `X`. The statement stays in `main` (so `return`,
+/// `?` and loop control at any depth keep ending the program exactly as
+/// before), and a copy of its marker goes directly before it in `main`'s body:
+/// HIR lowers that one statement with the marker's owner as the resolution
+/// owner (`Lowerer::lower_block`), like code of a function the module
+/// declared. No extra function or symbol is created.
+/// jit_imported_toplevel_statement_reads_entry_import_binding_2026-12-16.
 fn wrap_module_statements_into_main(items: &mut Vec<simple_parser::ast::Node>) -> bool {
+    use simple_compiler::interpreter::flatten_statement_owner_marker;
     use simple_parser::ast::Node as N;
     let mut parser = simple_parser::Parser::new("fn main() -> i64:\n    0\n");
     let Ok(stub) = parser.parse() else { return false };
@@ -2140,13 +2153,22 @@ fn wrap_module_statements_into_main(items: &mut Vec<simple_parser::ast::Node>) -
     };
     let mut kept = Vec::with_capacity(items.len());
     let mut body = Vec::new();
+    // Marker directly before the current item, if any.
+    let mut pending_marker: Option<N> = None;
     for item in std::mem::take(items) {
+        let marker = pending_marker.take();
+        if flatten_statement_owner_marker(&item).is_some() {
+            pending_marker = Some(item.clone());
+            kept.push(item);
+            continue;
+        }
         let is_global_binding = matches!(item, N::Let(_) | N::Const(_) | N::Static(_));
         if is_global_binding || ExecCore::is_pure_declaration(&item) {
             kept.push(item);
-        } else {
-            body.push(item);
+            continue;
         }
+        body.extend(marker);
+        body.push(item);
     }
     body.append(&mut main_fn.body.statements);
     main_fn.body.statements = body;
@@ -3189,6 +3211,110 @@ mod execution_mode_validation_tests {
         assert!(err.contains("index out of bounds"), "unexpected error: {err}");
         let written = std::fs::read_to_string(&side).expect("side-effect file");
         assert_eq!(written.lines().count(), 1, "program ran more than once: {written:?}");
+    }
+
+    /// jit_imported_toplevel_statement_reads_entry_import_binding_2026-12-16:
+    /// `a` and `b` both declare `X`; the entry imports `a`'s. `b`'s top-level
+    /// statement was moved into the synthesized, owner-less `main`, where `X`
+    /// resolved through the entry's import (1000) instead of `b`'s own 2000.
+    #[test]
+    fn imported_top_level_statement_reads_its_own_module_global_on_jit_lane() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let side = dir.path().join("side.txt").display().to_string().replace('\\', "/");
+        let ext = "extern fn rt_file_append_text(path: text, content: text) -> bool\n";
+        std::fs::write(dir.path().join("a.spl"), "val X: i64 = 1000\n").unwrap();
+        std::fs::write(
+            dir.path().join("b.spl"),
+            format!(
+                "{ext}val X: i64 = 2000\nvar seen: i64 = 0\n\
+                 if X > 0:\n    seen = seen + X\n    \
+                 rt_file_append_text(\"{side}\", \"B {{X}} {{seen}}\\n\")\n\
+                 fn b_value() -> i64:\n    X\n"
+            ),
+        )
+        .unwrap();
+        let entry = dir.path().join("main.spl");
+        std::fs::write(
+            &entry,
+            format!(
+                "use a.{{X}}\nuse b.{{b_value}}\n{ext}\
+                 rt_file_append_text(\"{side}\", \"E {{X}} {{b_value()}}\\n\")\n"
+            ),
+        )
+        .unwrap();
+        let core = super::ExecCore::new();
+        if !core.execution_mode.is_jit() {
+            return; // SIMPLE_EXECUTION_MODE overrides the lane under test
+        }
+        let _env = jit_env_lock();
+        std::env::set_var("SIMPLE_JIT_STRICT", "1");
+        let result = core.run_file_with_args(&entry, vec![]);
+        std::env::remove_var("SIMPLE_JIT_STRICT");
+        assert_eq!(result, Ok(0), "strict JIT run must not bail");
+        let written = std::fs::read_to_string(dir.path().join("side.txt")).expect("side-effect file");
+        assert_eq!(written, "B 2000 2000\nE 1000 2000\n");
+    }
+
+    /// Entry synthesis keeps every imported statement IN `main`, in source
+    /// order, directly preceded by its statement-owner marker (HIR lowers it
+    /// as code of that owner); entry statements carry no marker, and no
+    /// carrier function or other symbol is created. Keeping the statement in
+    /// `main` is what lets a nested `return` or a top-level `?` still end
+    /// the program.
+    #[test]
+    fn entry_synthesis_keeps_imported_statements_in_main_behind_owner_markers() {
+        use simple_parser::ast::{ConstStmt, Expr, Node as N, Visibility};
+        let marker = |owner: &str| {
+            N::Const(ConstStmt {
+                span: simple_parser::token::Span::new(0, 0, 0, 0),
+                name: format!("__simple_flatten_statement_owner__={owner}"),
+                ty: None,
+                value: Expr::Nil,
+                visibility: Visibility::Private,
+                attributes: vec![],
+            })
+        };
+        let parsed = simple_parser::Parser::new("print 1\nprint 2\nval g = 3\nprint 3\nprint 4\nprint 5\nreturn 6\n")
+            .parse()
+            .expect("parse");
+        let mut source = parsed.items.into_iter();
+        let mut items = Vec::new();
+        for owner in [Some("/m/b.spl"), Some("/m/b.spl"), None, None, Some("/m/c.spl"), Some("/m/b.spl"), Some("/m/b.spl")] {
+            if let Some(owner) = owner {
+                items.push(marker(owner));
+            }
+            items.push(source.next().expect("statement"));
+        }
+        assert!(super::wrap_module_statements_into_main(&mut items));
+        let functions: Vec<_> = items
+            .iter()
+            .filter_map(|item| match item {
+                N::Function(f) => Some(f),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(functions.len(), 1, "only `main` is synthesized");
+        let main = functions[0];
+        assert_eq!(main.name, "main");
+        let shape: Vec<String> = main
+            .body
+            .statements
+            .iter()
+            .map(|stmt| match simple_compiler::interpreter::flatten_statement_owner_marker(stmt) {
+                Some(owner) => format!("@{owner}"),
+                None => match stmt {
+                    N::Return(_) => "return".to_string(),
+                    _ => "stmt".to_string(),
+                },
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                "@/m/b.spl", "stmt", "@/m/b.spl", "stmt", "stmt", "@/m/c.spl", "stmt", "@/m/b.spl", "stmt",
+                "@/m/b.spl", "return", "stmt",
+            ]
+        );
     }
 
     /// jit_error_paths_diverge_from_interpreter_2026-12-03, side observation:

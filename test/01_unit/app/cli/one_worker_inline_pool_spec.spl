@@ -1,0 +1,204 @@
+# Unit and contract specification for the 1-worker inline file-worker pool.
+# Verifies that `parallel == 1` runs the `0/1` worker loop in-process inside
+# the coordinator (eliminating the ~2.6 GB `--file-worker=0/1` middleman OS
+# process), preserves `parallel >= 2` external `run_ledger_shards`, restores
+# all worker env vars on both pass and fail without leaving stray empty keys,
+# and matches `run_ledger_shards` outcome/seal/error synthesis.
+
+use std.spec
+use std.io_runtime.{file_read}
+use app.io.env_ops.{env_get, env_set, env_unset}
+use app.cli.one_worker_inline_pool.{
+    ONE_WORKER_INLINE_POOL_ENV,
+    ONE_WORKER_INLINE_ROLE_SPEC,
+    ONE_WORKER_INLINE_ROLE_FLAG,
+    ONE_WORKER_INLINE_OWNER,
+    one_worker_inline_pool_selected,
+    one_worker_inline_pool_uses_external,
+    one_worker_inline_pool_role_spec,
+    one_worker_inline_pool_owner_id,
+    one_worker_inline_pool_worker_args,
+    one_worker_inline_pool_extract_first_error,
+    one_worker_inline_pool_run_with_env,
+    one_worker_inline_pool_reap_blocks_ledger,
+    one_worker_inline_pool_synthesize_outcome
+}
+
+fn _unset_or_blank(key: text):
+    val _r = env_unset(key)
+    if env_get(key) != "":
+        env_set(key, "")
+
+fn _clear_test_worker_envs():
+    _unset_or_blank("SIMPLE_FILE_WORKER_QUEUE")
+    _unset_or_blank("SIMPLE_FILE_WORKER_OWNER")
+    _unset_or_blank("SIMPLE_FILE_WORKER_HIR_QUEUE")
+    _unset_or_blank("SIMPLE_GLOBAL_DATASET_MAX_BYTES")
+    _unset_or_blank("SIMPLE_NATIVE_FILE_WORKERS")
+    _unset_or_blank("SIMPLE_FILE_WORKER_UNIT")
+    _unset_or_blank("SIMPLE_UNIT_TLDR_ROOT")
+    _unset_or_blank("SIMPLE_HIR_SHARD_QUEUE")
+    _unset_or_blank("SIMPLE_HIR_SHARD_OWNER")
+    _unset_or_blank("SIMPLE_HIR_SHARD_CLAIM_LIMIT")
+    _unset_or_blank("SIMPLE_MIR_SHARD")
+    _unset_or_blank("SIMPLE_MIR_SHARD_QUEUE")
+    _unset_or_blank("SIMPLE_MIR_SHARD_OWNER")
+    _unset_or_blank("SIMPLE_FILE_WORKER_BATCH")
+    _unset_or_blank("TEST_OBS_QUEUE")
+    _unset_or_blank("TEST_OBS_OWNER")
+    _unset_or_blank("TEST_OBS_HIR")
+    _unset_or_blank("TEST_OBS_CAP")
+    _unset_or_blank("TEST_OBS_FLAG")
+
+describe "1-worker inline file-worker pool policy":
+
+    it "selects inline in-process loop for parallel == 1 and external pool for parallel >= 2":
+        expect(one_worker_inline_pool_selected(1, "")).to_equal(true)
+        expect(one_worker_inline_pool_uses_external(1, "")).to_equal(false)
+        expect(one_worker_inline_pool_selected(2, "")).to_equal(false)
+        expect(one_worker_inline_pool_uses_external(2, "")).to_equal(true)
+        expect(one_worker_inline_pool_selected(4, "")).to_equal(false)
+        expect(one_worker_inline_pool_uses_external(4, "")).to_equal(true)
+        expect(one_worker_inline_pool_selected(0, "")).to_equal(false)
+        expect(one_worker_inline_pool_uses_external(0, "")).to_equal(false)
+
+    it "honors explicit opt-out via SIMPLE_FILE_WORKER_INLINE_POOL":
+        expect(one_worker_inline_pool_selected(1, "0")).to_equal(false)
+        expect(one_worker_inline_pool_uses_external(1, "0")).to_equal(true)
+        expect(one_worker_inline_pool_selected(1, "off")).to_equal(false)
+        expect(one_worker_inline_pool_selected(1, "false")).to_equal(false)
+        expect(one_worker_inline_pool_selected(1, "1")).to_equal(true)
+
+    it "formats role, owner, and worker argv matching run_ledger_shards":
+        expect(one_worker_inline_pool_role_spec(0, 1)).to_equal(ONE_WORKER_INLINE_ROLE_SPEC)
+        expect(one_worker_inline_pool_owner_id(0, 1, 0)).to_equal(ONE_WORKER_INLINE_OWNER)
+        val built = one_worker_inline_pool_worker_args([
+            "run", "src/app/cli/native_build_worker.spl",
+            "--entry", "app.spl", "--file-worker=9/9", "-o", "app.bin"
+        ])
+        expect(built.len()).to_equal(7)
+        expect(built[0]).to_equal("run")
+        expect(built[5]).to_equal("app.bin")
+        expect(built[6]).to_equal(ONE_WORKER_INLINE_ROLE_FLAG)
+        expect(built.contains("--file-worker=9/9")).to_equal(false)
+
+describe "1-worker inline pool env isolation and execution":
+
+    it "installs worker env vars for the inline callback and restores absent keys on pass":
+        _clear_test_worker_envs()
+        env_set("SIMPLE_NATIVE_FILE_WORKERS", "prior-7")
+        val pass_runner: fn([text]) -> i64 = \w_args:
+            env_set("TEST_OBS_QUEUE", env_get("SIMPLE_FILE_WORKER_QUEUE") ?? "")
+            env_set("TEST_OBS_OWNER", env_get("SIMPLE_FILE_WORKER_OWNER") ?? "")
+            env_set("TEST_OBS_HIR", env_get("SIMPLE_FILE_WORKER_HIR_QUEUE") ?? "")
+            env_set("TEST_OBS_CAP", env_get("SIMPLE_GLOBAL_DATASET_MAX_BYTES") ?? "")
+            val flag_val = if w_args.len() > 0: w_args[w_args.len() - 1] else: ""
+            env_set("TEST_OBS_FLAG", flag_val)
+            env_set("SIMPLE_FILE_WORKER_UNIT", "1")
+            env_set("SIMPLE_HIR_SHARD_QUEUE", "/tmp/hir-q")
+            env_set("SIMPLE_MIR_SHARD", "0/1")
+            env_set("SIMPLE_MIR_SHARD_OWNER", "0/1@0+fork-m0")
+            env_set("SIMPLE_NATIVE_FILE_WORKERS", "1")
+            0
+        val w_args = one_worker_inline_pool_worker_args(["run", "src/app/cli/native_build_worker.spl"])
+        val res = one_worker_inline_pool_run_with_env(
+            "SIMPLE_FILE_WORKER_QUEUE", "/tmp/mir-q",
+            "SIMPLE_FILE_WORKER_OWNER", "0/1@0",
+            "SIMPLE_FILE_WORKER_HIR_QUEUE", "/tmp/hir-q",
+            2097152000,
+            w_args,
+            pass_runner)
+        expect(res.env_installed).to_equal(true)
+        expect(res.worker_code).to_equal(0)
+        expect(env_get("TEST_OBS_QUEUE") ?? "").to_equal("/tmp/mir-q")
+        expect(env_get("TEST_OBS_OWNER") ?? "").to_equal("0/1@0")
+        expect(env_get("TEST_OBS_HIR") ?? "").to_equal("/tmp/hir-q")
+        expect(env_get("TEST_OBS_CAP") ?? "").to_equal("2097152000")
+        expect(env_get("TEST_OBS_FLAG") ?? "").to_equal("--file-worker=0/1")
+        # Previously absent keys must be unset, never left populated.
+        expect(env_get("SIMPLE_FILE_WORKER_QUEUE")).to_equal("")
+        expect(env_get("SIMPLE_FILE_WORKER_OWNER")).to_equal("")
+        expect(env_get("SIMPLE_FILE_WORKER_HIR_QUEUE")).to_equal("")
+        expect(env_get("SIMPLE_GLOBAL_DATASET_MAX_BYTES")).to_equal("")
+        expect(env_get("SIMPLE_FILE_WORKER_UNIT")).to_equal("")
+        expect(env_get("SIMPLE_HIR_SHARD_QUEUE")).to_equal("")
+        expect(env_get("SIMPLE_MIR_SHARD")).to_equal("")
+        expect(env_get("SIMPLE_MIR_SHARD_OWNER")).to_equal("")
+        # Previously set key must be restored to its exact original value.
+        expect(env_get("SIMPLE_NATIVE_FILE_WORKERS")).to_equal("prior-7")
+        _clear_test_worker_envs()
+
+    it "restores worker env vars unconditionally when the inline callback fails":
+        _clear_test_worker_envs()
+        val fail_runner: fn([text]) -> i64 = \_w_args:
+            env_set("SIMPLE_FILE_WORKER_UNIT", "1")
+            env_set("SIMPLE_MIR_SHARD", "0/1")
+            env_set("SIMPLE_HIR_SHARD_OWNER", "0/1@0~h0")
+            1
+        val w_args = one_worker_inline_pool_worker_args(["run", "src/app/cli/native_build_worker.spl"])
+        val res = one_worker_inline_pool_run_with_env(
+            "SIMPLE_FILE_WORKER_QUEUE", "/tmp/mir-fail",
+            "SIMPLE_FILE_WORKER_OWNER", "0/1@0",
+            "SIMPLE_FILE_WORKER_HIR_QUEUE", "/tmp/hir-fail",
+            1048576,
+            w_args,
+            fail_runner)
+        expect(res.env_installed).to_equal(true)
+        expect(res.worker_code).to_equal(1)
+        expect(env_get("SIMPLE_FILE_WORKER_QUEUE")).to_equal("")
+        expect(env_get("SIMPLE_FILE_WORKER_OWNER")).to_equal("")
+        expect(env_get("SIMPLE_FILE_WORKER_HIR_QUEUE")).to_equal("")
+        expect(env_get("SIMPLE_FILE_WORKER_UNIT")).to_equal("")
+        expect(env_get("SIMPLE_MIR_SHARD")).to_equal("")
+        expect(env_get("SIMPLE_HIR_SHARD_OWNER")).to_equal("")
+        _clear_test_worker_envs()
+
+describe "1-worker inline pool outcome and ledger synthesis parity":
+
+    it "synthesizes pass outcome parity with run_ledger_shards":
+        val out = one_worker_inline_pool_synthesize_outcome(
+            "0/1@0", 0, 14, 0, true, 0, 0, false, "", "", false)
+        expect(out.code).to_equal(0)
+        expect(out.done_workers).to_equal(1)
+        expect(out.failed_workers).to_equal(0)
+        expect(out.failed_modules).to_equal(0)
+        expect(out.total_claims).to_equal(14)
+        expect(out.all_stopped).to_equal(true)
+        expect(out.refused_before_spawn).to_equal(false)
+        expect(out.should_block_ledger).to_equal(false)
+        expect(out.blocked_reason).to_equal("")
+        expect(out.first_error).to_equal("")
+        expect(out.peak_live).to_equal(1)
+
+    it "propagates failure, error reason, and ledger-block parity":
+        val blocks_zero_claim = one_worker_inline_pool_reap_blocks_ledger(1, 0, 0, false)
+        expect(blocks_zero_claim).to_equal(true)
+        val out = one_worker_inline_pool_synthesize_outcome(
+            "0/1@0", 1, 0, 0, false, -1, 0, false, "",
+            "[file-worker] first-error owner=0/1@0 unit exit=1",
+            blocks_zero_claim)
+        expect(out.code).to_equal(1)
+        expect(out.done_workers).to_equal(0)
+        expect(out.failed_workers).to_equal(2)
+        expect(out.should_block_ledger).to_equal(true)
+        expect(out.blocked_reason).to_contain("owner=0/1@0 exit=1 claimed=0 sealed=0 finished=false")
+        expect(out.first_error).to_equal("owner=0/1@0 unit exit=1")
+        expect(one_worker_inline_pool_extract_first_error("raw error")).to_equal("raw error")
+        # Crash before claim (code < 0) does not set reap_blocks_ledger.
+        expect(one_worker_inline_pool_reap_blocks_ledger(-11, 0, 0, false)).to_equal(false)
+
+describe "native_build_main 1-worker inline pool wiring contract":
+
+    it "wires parallel == 1 to in-process run_native_file_worker_v1 without middleman spawn":
+        val src = file_read("src/app/cli/native_build_main.spl")
+        expect(src).to_contain("use app.cli.one_worker_inline_pool.{")
+        expect(src).to_contain("fn run_one_worker_inline_pool_v1(")
+        expect(src).to_contain("if one_worker_inline_pool_selected(parallel, inline_pool_env):")
+        expect(src).to_contain("run_one_worker_inline_pool_v1(base, mir_queue, hir_queue, args)")
+        expect(src).to_contain('run_ledger_shards("file-worker", "--file-worker", NATIVE_FILE_WORKER_QUEUE_ENV_V1,')
+        expect(src).to_contain("run_native_file_worker_v1(worker_args)")
+        expect(src).to_contain("one_worker_inline_pool_save_env(")
+        expect(src).to_contain("one_worker_inline_pool_install_env(")
+        expect(src).to_contain("one_worker_inline_pool_restore_env(")
+        expect(src).to_contain("one_worker_inline_pool_synthesize_outcome(")
+        expect(src).to_contain('native_build_env_restore_v1("SIMPLE_MIR_SHARD", old_mir_shard)')

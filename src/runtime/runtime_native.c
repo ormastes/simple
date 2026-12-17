@@ -2700,8 +2700,8 @@ int8_t rt_transient_raw_owner_thread_allows(void) {
     return owner == 0 || owner == (uintptr_t)&rt_core_transient_scope_thread_token;
 }
 
-/* Entries (16 bytes each) an empty table may keep between scopes. */
-#define RT_CORE_TRANSIENT_RAW_RETAIN_CAP ((size_t)1 << 21)
+/* Entries (16 bytes each) an empty table may keep between scopes (256 KiB). */
+#define RT_CORE_TRANSIENT_RAW_RETAIN_CAP ((size_t)1 << 14)
 
 static void rt_core_transient_raw_clear(void) {
     /* The table only grows, so one huge scope (HIR per-file scopes reach
@@ -12429,9 +12429,8 @@ int64_t spl_rc_raw_release_skipped_v1(void) {
 static int core_rc_raw_walk = 0; /* lifecycle lock held; set per rc API call */
 
 static void core_rc_raw_walk_load(void) {
-    char* e = rt_env_owned("SIMPLE_RC_RAW_GRAPH");
-    core_rc_raw_walk = e && e[0] == '1';
-    free(e);
+    const char* e = getenv("SIMPLE_RC_RAW_GRAPH");
+    core_rc_raw_walk = (e && e[0] == '1');
 }
 
 /* 1 = registered graph node; 0 = immediate, unregistered, or unknown kind.
@@ -12858,7 +12857,13 @@ int8_t rt_rc_release(int64_t value) {
     core_rc_walk_free(&zero_roots);
     rt_core_heap_lifecycle_release();
     for (size_t i = 0; i < raw_dead; i++) rt_free(dead.nodes[i].ptr);
+    size_t freed_nodes = dead.len;
     core_rc_walk_free(&dead);
+#if defined(__GLIBC__)
+    if (freed_nodes >= 256) {
+        (void)malloc_trim(0);
+    }
+#endif
     return 1;
 }
 
@@ -13196,6 +13201,63 @@ int64_t rt_tls13_sha256(int64_t data_value) {
         bytes[3] = (uint8_t)state[i];
     }
     return (int64_t)(uintptr_t)digest;
+}
+
+/* Incremental SHA-256, C twin of the Rust lane's rt_sha256_new/write/finish
+ * (src/compiler_rust/runtime/src/value/sffi/hash/sha256.rs): an i64 handle,
+ * write(handle, data: text | [u8], len) hashing the first len bytes, finish
+ * returning lowercase hex text and consuming the handle.  The handle is the
+ * context pointer; an unusable payload marks it failed and finish answers nil,
+ * as the Rust lane does. */
+typedef struct { uint32_t state[8]; uint8_t block[64]; uint64_t total; int failed; } RtSha256Ctx;
+
+int64_t rt_sha256_new(void) {
+    RtSha256Ctx* ctx = (RtSha256Ctx*)calloc(1, sizeof(RtSha256Ctx));
+    if (!ctx) return -1;
+    static const uint32_t iv[8] = { 0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+                                    0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u };
+    memcpy(ctx->state, iv, sizeof(iv));
+    return (int64_t)(uintptr_t)ctx;
+}
+
+static void rt_sha256_ctx_byte(RtSha256Ctx* ctx, uint8_t byte) {
+    ctx->block[ctx->total % 64u] = byte;
+    ctx->total++;
+    if (ctx->total % 64u == 0) rt_sha256_compress(ctx->state, ctx->block);
+}
+
+void rt_sha256_write(int64_t handle, int64_t data, int64_t len) {
+    RtSha256Ctx* ctx = (RtSha256Ctx*)(uintptr_t)handle;
+    if (handle <= 0 || ctx->failed) return;
+    RtCoreString* s = rt_core_as_string(data);
+    RtCoreArray* a = s ? NULL : rt_core_as_registered_array(data);
+    int64_t have = s ? (int64_t)s->len : (a && a->len >= 0 && (a->len == 0 || a->data)) ? a->len : -1;
+    if (len < 0 || have < 0 || len > have) { ctx->failed = 1; return; }
+    int packed = a && (a->flags & RT_CORE_ARRAY_FLAG_BYTES) != 0;
+    for (int64_t i = 0; i < len; i++) {
+        uint8_t b = s ? (uint8_t)s->data[i] : packed ? ((const uint8_t*)a->data)[i]
+                  : (uint8_t)(rt_core_numeric_arg(((const int64_t*)a->data)[i]) & 0xff);
+        rt_sha256_ctx_byte(ctx, b);
+    }
+}
+
+int64_t rt_sha256_finish(int64_t handle) {
+    RtSha256Ctx* ctx = (RtSha256Ctx*)(uintptr_t)handle;
+    if (handle <= 0) return rt_core_nil();
+    if (ctx->failed) { free(ctx); return rt_core_nil(); }
+    uint64_t bits = ctx->total << 3;
+    rt_sha256_ctx_byte(ctx, 0x80u);
+    while (ctx->total % 64u != 56u) rt_sha256_ctx_byte(ctx, 0);
+    for (int i = 7; i >= 0; i--) rt_sha256_ctx_byte(ctx, (uint8_t)(bits >> (i * 8)));
+    char hex[64];
+    static const char digits[] = "0123456789abcdef";
+    for (int i = 0; i < 32; i++) {
+        uint8_t b = (uint8_t)(ctx->state[i / 4] >> (24 - 8 * (i % 4)));
+        hex[2 * i] = digits[b >> 4];
+        hex[2 * i + 1] = digits[b & 15];
+    }
+    free(ctx);
+    return rt_string_new((const uint8_t*)hex, 64u);
 }
 
 /* One-shot SHA-512 / SHA-384 (FIPS 180-4 §6.4 / §6.5) for the native core-C

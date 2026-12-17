@@ -1,0 +1,800 @@
+#!/bin/sh
+# Hermetic unit suite for Wave 7 Lane V check-script vacuity and em-dash
+# verdict hardening. Exercises clean PASS (rc=0), sabotage FAIL (rc=1), and
+# missing/unreadable/empty/tool-error ERROR (rc=2) across all 14 hardened scripts
+# using isolated temp fixtures (zero overlap with prior wave tests).
+set -eu
+
+REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/check-vacuity-wave2.XXXXXX")
+trap 'rm -rf "$WORK"' EXIT HUP INT TERM
+
+PASSED=0
+FAILED=0
+
+assert_case() {
+    label=$1
+    want_rc=$2
+    want_pat=$3
+    shift 3
+
+    out="$WORK/case_${PASSED}_${FAILED}.out"
+    got_rc=0
+    "$@" >"$out" 2>&1 || got_rc=$?
+    if [ "$got_rc" -ne "$want_rc" ]; then
+        echo "CASE FAIL [$label]: expected rc=$want_rc, got rc=$got_rc" >&2
+        cat "$out" >&2
+        FAILED=$((FAILED + 1))
+        return 1
+    fi
+    last_line=$(tail -n 1 "$out")
+    case "$last_line" in
+        *"$want_pat"*)
+            PASSED=$((PASSED + 1))
+            return 0
+            ;;
+        *)
+            echo "CASE FAIL [$label]: last line '$last_line' missing '$want_pat'" >&2
+            cat "$out" >&2
+            FAILED=$((FAILED + 1))
+            return 1
+            ;;
+    esac
+}
+
+mkdir -p "$WORK/empty" "$WORK/errbin" "$WORK/grep_errbin"
+cat > "$WORK/errbin/grep" <<'SH'
+#!/bin/sh
+exit 2
+SH
+cat > "$WORK/errbin/awk" <<'SH'
+#!/bin/sh
+exit 2
+SH
+cp "$WORK/errbin/grep" "$WORK/grep_errbin/grep"
+chmod +x "$WORK/errbin/grep" "$WORK/errbin/awk" "$WORK/grep_errbin/grep"
+
+# ---------------------------------------------------------------------------
+# 1. check-bootstrap-native-command-alias.shs
+# ---------------------------------------------------------------------------
+S1="$REPO_ROOT/scripts/check/check-bootstrap-native-command-alias.shs"
+mkdir -p "$WORK/s1/bad/scripts/lib" "$WORK/s1/bad/scripts/check/lib/bootstrap-stage3"
+cp "$REPO_ROOT/scripts/lib/host.shs" "$WORK/s1/bad/scripts/lib/"
+cp "$REPO_ROOT/scripts/check/lib/bootstrap-stage3/authority.shs" "$WORK/s1/bad/scripts/check/lib/bootstrap-stage3/"
+cat >> "$WORK/s1/bad/scripts/check/lib/bootstrap-stage3/authority.shs" <<'SH'
+bootstrap_stage3_canonical_native_command() {
+    printf '%s\n' "/wrong/path"
+}
+SH
+
+assert_case "s1-pass" 0 "PASS — " sh "$S1"
+assert_case "s1-fail" 1 "FAIL — " sh "$S1" --root "$WORK/s1/bad"
+assert_case "s1-error-missing" 2 "ERROR — nothing was checked" sh "$S1" --root "$WORK/empty"
+assert_case "s1-error-bad-arg" 2 "ERROR — nothing was checked" sh "$S1" --unknown-flag
+
+# ---------------------------------------------------------------------------
+# 2. check-stage2-publication-commit.shs
+# ---------------------------------------------------------------------------
+S2="$REPO_ROOT/scripts/check/check-stage2-publication-commit.shs"
+mkdir -p "$WORK/s2/good/stage3/triple/stage2-admitted" "$WORK/s2/uncommitted/stage3/triple/stage2-admitted"
+printf 'schema=simple-bootstrap-sanity-requalification-v1\n' > "$WORK/s2/good/stage3/triple/stage2-admitted/sanity.env"
+s2_sanity_sha=$(sha256sum "$WORK/s2/good/stage3/triple/stage2-admitted/sanity.env" | awk '{print $1}')
+s2_adm="$WORK/s2/good/stage3/triple/stage2-admitted/admission.env"
+cat > "$s2_adm" <<EOF
+schema=simple-bootstrap-stage2-admission-v2
+status=admitted
+admission_receipt_path=$s2_adm
+sanity_evidence_path=$WORK/s2/good/stage3/triple/stage2-admitted/sanity.env
+sanity_evidence_sha256=$s2_sanity_sha
+EOF
+s2_adm_sha=$(sha256sum "$s2_adm" | awk '{print $1}')
+printf 'status=complete\nexit_status=0\n' > "$WORK/s2/good/publication-process.env"
+s2_pub_sha=$(sha256sum "$WORK/s2/good/publication-process.env" | awk '{print $1}')
+cat > "$WORK/s2/good/requalification-commit.env" <<EOF
+schema=simple-stage2-requalification-commit-v1
+admission_sha256=$s2_adm_sha
+publication_receipt_path=$WORK/s2/good/publication-process.env
+publication_receipt_sha256=$s2_pub_sha
+EOF
+
+cp "$WORK/s2/good/stage3/triple/stage2-admitted/sanity.env" "$WORK/s2/uncommitted/stage3/triple/stage2-admitted/sanity.env"
+s2_bad_adm="$WORK/s2/uncommitted/stage3/triple/stage2-admitted/admission.env"
+cat > "$s2_bad_adm" <<EOF
+schema=simple-bootstrap-stage2-admission-v2
+status=admitted
+admission_receipt_path=$s2_bad_adm
+sanity_evidence_path=$WORK/s2/uncommitted/stage3/triple/stage2-admitted/sanity.env
+sanity_evidence_sha256=$s2_sanity_sha
+EOF
+
+assert_case "s2-pass" 0 "PASS — 1 publication admission verified" sh "$S2" "$s2_adm"
+assert_case "s2-fail-uncommitted" 1 "FAIL — stage2-publication-commit: refused uncommitted or invalid admission" sh "$S2" "$s2_bad_adm"
+assert_case "s2-fail-missing-file" 1 "FAIL — stage2-publication-commit: refused uncommitted or invalid admission" sh "$S2" "$WORK/s2/absent.env"
+assert_case "s2-error-arity" 2 "ERROR — nothing was checked" sh "$S2"
+assert_case "s2-error-missing-facade" 2 "ERROR — nothing was checked" \
+    env BOOTSTRAP_STAGE3_FACADE_PATH="$WORK/empty/missing.shs" sh "$S2" "$s2_adm"
+
+# ---------------------------------------------------------------------------
+# 3. check-ctype-benchmark-enforcement.shs
+# ---------------------------------------------------------------------------
+S3="$REPO_ROOT/scripts/check/check-ctype-benchmark-enforcement.shs"
+mkdir -p "$WORK/s3/good/test/05_perf/ctype" "$WORK/s3/good/test/perf/ctype" \
+         "$WORK/s3/mismatch/test/05_perf/ctype" "$WORK/s3/mismatch/test/perf/ctype" \
+         "$WORK/s3/bad/test/05_perf/ctype" "$WORK/s3/bad/test/perf/ctype"
+
+cat > "$WORK/s3/good/test/05_perf/ctype/run_ctype_benchmarks.shs" <<'SH'
+#!/bin/sh
+set -eu
+out_dir=$(mktemp -d "${TMPDIR:-/tmp}/ctype-harness.XXXXXX")
+trap 'rm -rf "$out_dir"' EXIT INT TERM
+gcc -O2 -o "$out_dir/c.bin"
+"$out_dir/c.bin"
+c_ops=$(awk -F'ops_per_ms=' 'NR==1{split($2,a," "); print a[1]}' <<EOF
+$("$out_dir/c.bin")
+EOF
+)
+if "$SIMPLE_BIN" native-build -o "$out_dir/n.bin" 2>/dev/null; then
+    echo '[ctypebench] Simple native done.'
+    n_out=$("$out_dir/n.bin")
+    n_ops=$(printf '%s\n' "$n_out" | awk -F'ops_per_ms=' 'NR==1{split($2,a," "); print a[1]}')
+    if awk -v n="$n_ops" -v c="$c_ops" -v m="${SIMPLE_CTYPE_BENCH_MIN_RATIO:-0.50}" 'BEGIN{exit !(n >= c * m)}'; then
+        exit 0
+    fi
+    echo "below=${SIMPLE_CTYPE_BENCH_MIN_RATIO}x"
+    if [ "${SIMPLE_CTYPE_BENCH_ENFORCE:-0}" = 1 ]; then
+        echo '[ctypebench-error] ratio floor failed'
+        exit 1
+    fi
+    exit 0
+fi
+if [ "${SIMPLE_CTYPE_BENCH_ENFORCE:-0}" = 1 ]; then
+    echo '[ctypebench-error] native compilation required for enforced comparison'
+    exit 1
+fi
+echo '[ctypebench-note] simple_native_compile=failed (interpreter-only comparison)'
+"$SIMPLE_BIN" run
+exit 0
+SH
+cp "$WORK/s3/good/test/05_perf/ctype/run_ctype_benchmarks.shs" "$WORK/s3/good/test/perf/ctype/run_ctype_benchmarks.shs"
+
+cp "$WORK/s3/good/test/05_perf/ctype/run_ctype_benchmarks.shs" "$WORK/s3/mismatch/test/05_perf/ctype/run_ctype_benchmarks.shs"
+printf '# drifted\n' > "$WORK/s3/mismatch/test/perf/ctype/run_ctype_benchmarks.shs"
+
+printf '#!/bin/sh\necho "[ctypebench-note] ignored"\nexit 0\n' > "$WORK/s3/bad/test/05_perf/ctype/run_ctype_benchmarks.shs"
+cp "$WORK/s3/bad/test/05_perf/ctype/run_ctype_benchmarks.shs" "$WORK/s3/bad/test/perf/ctype/run_ctype_benchmarks.shs"
+
+assert_case "s3-pass" 0 "PASS — 5 ctype benchmark enforcement control(s) checked" sh "$S3" --root "$WORK/s3/good"
+assert_case "s3-fail-mismatch" 1 "FAIL — canonical and legacy ctype harnesses disagree" sh "$S3" --root "$WORK/s3/mismatch"
+assert_case "s3-fail-bad-harness" 1 "FAIL — enforced-build-failure" sh "$S3" --root "$WORK/s3/bad"
+assert_case "s3-error-missing" 2 "ERROR — nothing was checked" sh "$S3" --root "$WORK/empty"
+assert_case "s3-error-grep" 2 "ERROR — nothing was checked" env PATH="$WORK/grep_errbin:$PATH" sh "$S3" --root "$WORK/s3/good"
+
+# ---------------------------------------------------------------------------
+# 4. bootstrap_compiler_ceiling_transport_test.shs
+# ---------------------------------------------------------------------------
+S4="$REPO_ROOT/scripts/check/bootstrap_compiler_ceiling_transport_test.shs"
+mkdir -p "$WORK/s4/bad/scripts/check/lib/bootstrap-stage3" "$WORK/s4/bad/scripts/bootstrap/lib" "$WORK/s4/bad/scripts/resource"
+cp "$REPO_ROOT/scripts/check/lib/bootstrap-stage3/authority.shs" "$WORK/s4/bad/scripts/check/lib/bootstrap-stage3/"
+cp "$REPO_ROOT/scripts/check/lib/bootstrap-stage3/command-snapshot.shs" "$WORK/s4/bad/scripts/check/lib/bootstrap-stage3/"
+cp "$REPO_ROOT/scripts/bootstrap/lib/stage3-native-build-worker.sh" "$WORK/s4/bad/scripts/bootstrap/lib/"
+cp "$REPO_ROOT/scripts/bootstrap/resume-stage3-from-admitted.sh" "$WORK/s4/bad/scripts/bootstrap/"
+cp "$REPO_ROOT/scripts/resource/process-tree-rss-watchdog.pl" "$WORK/s4/bad/scripts/resource/"
+cat >> "$WORK/s4/bad/scripts/check/lib/bootstrap-stage3/authority.shs" <<'SH'
+bootstrap_stage3_compiler_ceiling_valid() { return 0; }
+SH
+
+assert_case "s4-pass" 0 "PASS — " sh "$S4"
+assert_case "s4-fail-sabotage" 1 "FAIL — unexpected acceptance:" sh "$S4" --root "$WORK/s4/bad"
+assert_case "s4-error-missing-python" 2 "ERROR — nothing was checked" \
+    env BOOTSTRAP_CEILING_PYTHON3="$WORK/empty/missing-py" sh "$S4"
+assert_case "s4-error-missing-root" 2 "ERROR — nothing was checked" sh "$S4" --root "$WORK/empty"
+
+# ---------------------------------------------------------------------------
+# 5. check-bootstrap-phase4-module-collection.shs
+# ---------------------------------------------------------------------------
+S5="$REPO_ROOT/scripts/check/check-bootstrap-phase4-module-collection.shs"
+mkdir -p "$WORK/s5/bad/scripts/bootstrap" "$WORK/s5/bad/scripts/lib"
+cp "$REPO_ROOT/scripts/lib/host.shs" "$WORK/s5/bad/scripts/lib/"
+cp "$REPO_ROOT/scripts/bootstrap/bootstrap-phase-verification.shs" "$WORK/s5/bad/scripts/bootstrap/"
+cp "$REPO_ROOT/scripts/bootstrap/bootstrap-cache-policy.shs" "$WORK/s5/bad/scripts/bootstrap/"
+cp "$REPO_ROOT/scripts/bootstrap/bootstrap-module-collection.shs" "$WORK/s5/bad/scripts/bootstrap/"
+cp "$REPO_ROOT/scripts/bootstrap/bootstrap-verification-campaign.shs" "$WORK/s5/bad/scripts/bootstrap/"
+awk '
+    /^run_failed_binary_module_inventory\(\) \($/ { in_fn=1; print; print "  return 0"; print ")"; next }
+    in_fn && /^\)$/ { in_fn=0; next }
+    !in_fn { print }
+' "$WORK/s5/bad/scripts/bootstrap/bootstrap-phase-verification.shs" > "$WORK/s5/bad/scripts/bootstrap/bootstrap-phase-verification.shs.tmp"
+mv "$WORK/s5/bad/scripts/bootstrap/bootstrap-phase-verification.shs.tmp" "$WORK/s5/bad/scripts/bootstrap/bootstrap-phase-verification.shs"
+
+assert_case "s5-pass" 0 "PASS — 6 Phase-4 module-collection receipt(s) checked" sh "$S5" --orchestration-only
+assert_case "s5-fail-sabotage" 1 "FAIL — " sh "$S5" --root "$WORK/s5/bad" --orchestration-only
+assert_case "s5-error-missing" 2 "ERROR — nothing was checked" sh "$S5" --root "$WORK/empty" --orchestration-only
+assert_case "s5-error-bad-arg" 2 "ERROR — nothing was checked" sh "$S5" --unknown-flag
+
+# ---------------------------------------------------------------------------
+# 6. check-stage2-candidate-requalification.shs
+# ---------------------------------------------------------------------------
+S6="$REPO_ROOT/scripts/check/check-stage2-candidate-requalification.shs"
+mkdir -p "$WORK/s6/bad/scripts/bootstrap" "$WORK/s6/bad/scripts/check/lib/bootstrap-stage3"
+cp "$REPO_ROOT/scripts/bootstrap/requalify-stage2-candidate.shs" "$WORK/s6/bad/scripts/bootstrap/"
+cp "$REPO_ROOT/scripts/bootstrap/phase2-runtime-binding.shs" "$WORK/s6/bad/scripts/bootstrap/"
+cp "$REPO_ROOT/scripts/bootstrap/publish-stage2-parent-receipts.shs" "$WORK/s6/bad/scripts/bootstrap/"
+cp "$REPO_ROOT/scripts/check/lib/bootstrap-planner-admission-bound.shs" "$WORK/s6/bad/scripts/check/lib/"
+cp "$REPO_ROOT/scripts/check/lib/bootstrap-stage3/"*.shs "$WORK/s6/bad/scripts/check/lib/bootstrap-stage3/"
+printf '#!/bin/sh\nexit 0\n' > "$WORK/s6/bad/scripts/check/check-stage2-publication-commit.shs"
+
+assert_case "s6-pass" 0 "PASS — " sh "$S6" --publication-only
+assert_case "s6-fail-sabotage" 1 "FAIL — publication guard accepted" sh "$S6" --root "$WORK/s6/bad" --publication-only
+assert_case "s6-error-missing" 2 "ERROR — nothing was checked" sh "$S6" --root "$WORK/empty" --publication-only
+assert_case "s6-error-bad-arg" 2 "ERROR — nothing was checked" sh "$S6" --bad-mode
+
+# ---------------------------------------------------------------------------
+# 7. check-caret-suite-bootstrap.shs
+# ---------------------------------------------------------------------------
+S7="$REPO_ROOT/scripts/check/check-caret-suite-bootstrap.shs"
+mkdir -p "$WORK/s7/good/config/check" "$WORK/s7/good/scripts/check" \
+         "$WORK/s7/good/src/app/llm_caret" "$WORK/s7/good/test/01_unit/app/llm_caret" \
+         "$WORK/s7/good/test/03_system/app/llm_caret/feature"
+
+cp "$REPO_ROOT/config/check/must_check_gates.sdn" "$WORK/s7/good/config/check/"
+printf '#!/bin/sh\necho ok\n' > "$WORK/s7/good/scripts/check/check-push-sample.shs"
+printf '#!/bin/sh\nexit 0\n' > "$WORK/s7/good/scripts/check/check-post-bootstrap-stage4-sspec.shs"
+chmod +x "$WORK/s7/good/scripts/check/check-post-bootstrap-stage4-sspec.shs"
+for f in main.spl local_torch.spl provider.spl; do
+    : > "$WORK/s7/good/src/app/llm_caret/$f"
+done
+make_its() {
+    _file=$1 _n=$2
+    : > "$_file"
+    _i=0
+    while [ "$_i" -lt "$_n" ]; do
+        printf '    it "case %s"\n' "$_i" >> "$_file"
+        _i=$((_i + 1))
+    done
+}
+make_its "$WORK/s7/good/test/01_unit/app/llm_caret/main_spec.spl" 71
+make_its "$WORK/s7/good/test/01_unit/app/llm_caret/local_torch_spec.spl" 9
+make_its "$WORK/s7/good/test/01_unit/app/llm_caret/provider_spec.spl" 43
+make_its "$WORK/s7/good/test/01_unit/app/llm_caret/server_spec.spl" 37
+make_its "$WORK/s7/good/test/01_unit/app/llm_caret/agent_runtime_provider_spec.spl" 5
+make_its "$WORK/s7/good/test/03_system/llm_caret_agent_backends_spec.spl" 6
+make_its "$WORK/s7/good/test/03_system/app/llm_caret/feature/llm_caret_messaging_http_application_spec.spl" 2
+make_its "$WORK/s7/good/test/03_system/app/llm_caret/feature/llm_caret_messaging_mcp_spec.spl" 3
+make_its "$WORK/s7/good/test/03_system/llm_caret_multi_manager_spec.spl" 3
+
+cp -R "$WORK/s7/good" "$WORK/s7/bad_drift"
+make_its "$WORK/s7/bad_drift/test/01_unit/app/llm_caret/main_spec.spl" 70
+
+cat > "$WORK/s7/simple_ok" <<'SH'
+#!/bin/sh
+echo "Results: 3 total, 3 passed, 0 failed"
+exit 0
+SH
+cat > "$WORK/s7/simple_bad" <<'SH'
+#!/bin/sh
+echo "Results: 3 total, 2 passed, 1 failed"
+exit 1
+SH
+chmod +x "$WORK/s7/simple_ok" "$WORK/s7/simple_bad"
+
+assert_case "s7-pass-selftest" 0 "PASS — " sh "$S7" --source-root "$WORK/s7/good" --self-test
+assert_case "s7-pass-gate" 0 "PASS — 1 multi-manager Caret spec checked (3 scenarios)" \
+    env CARET_STAGE4_PROVENANCE=ok CARET_STAGE4_SSPEC_CHECKER="$WORK/s7/good/scripts/check/check-post-bootstrap-stage4-sspec.shs" \
+    SIMPLE_BINARY="$WORK/s7/simple_ok" \
+    sh "$S7" --source-root "$WORK/s7/good" --gate multi-manager
+assert_case "s7-fail-drift" 1 "FAIL — caret-suite: run-spec-expectation-parity" \
+    sh "$S7" --source-root "$WORK/s7/bad_drift" --self-test
+assert_case "s7-fail-gate" 1 "FAIL — caret-suite: multi-manager" \
+    env CARET_STAGE4_PROVENANCE=ok CARET_STAGE4_SSPEC_CHECKER="$WORK/s7/good/scripts/check/check-post-bootstrap-stage4-sspec.shs" \
+    SIMPLE_BINARY="$WORK/s7/simple_bad" \
+    sh "$S7" --source-root "$WORK/s7/good" --gate multi-manager
+assert_case "s7-error-missing" 2 "ERROR — nothing was checked" \
+    sh "$S7" --source-root "$WORK/empty" --self-test
+assert_case "s7-error-grep" 2 "ERROR — nothing was checked" \
+    env PATH="$WORK/errbin:$PATH" sh "$S7" --source-root "$WORK/s7/good" --self-test
+
+# ---------------------------------------------------------------------------
+# 8. check-external-must-check-receipt.shs
+# ---------------------------------------------------------------------------
+S8="$REPO_ROOT/scripts/check/check-external-must-check-receipt.shs"
+mkdir -p "$WORK/s8/repo/evidence" "$WORK/s8/repo/config/check"
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$WORK/s8/priv.pem" >/dev/null 2>&1
+openssl pkey -in "$WORK/s8/priv.pem" -pubout -out "$WORK/s8/repo/config/check/rev.pem" >/dev/null 2>&1
+s8_pub_sha=$(sha256sum "$WORK/s8/repo/config/check/rev.pem" | awk '{print $1}')
+cat > "$WORK/s8/repo/config/check/must_check_external_reviewers.sdn" <<EOF
+must_check_external_reviewers:
+  schema: "simple.must-check-reviewer-policy/v1"
+trusted_reviewers |key_id, public_key_path, public_key_sha256|
+    fixture-reviewer, config/check/rev.pem, $s8_pub_sha
+EOF
+s8_fp=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+s8_run=run-wave2-01
+cat > "$WORK/s8/repo/evidence/command.env" <<EOF
+evidence_schema=simple.must-check-command/v1
+gate_id=windows-hook-installation
+source_fingerprint=$s8_fp
+run_id=$s8_run
+command=install-hooks
+exit_status=0
+final_verdict=PASS
+EOF
+cat > "$WORK/s8/repo/evidence/target.env" <<EOF
+evidence_schema=simple.must-check-target/v1
+gate_id=windows-hook-installation
+run_id=$s8_run
+target_kind=native-host
+target_id=win-host
+final_verdict=PASS
+EOF
+cat > "$WORK/s8/repo/evidence/toolchain.env" <<EOF
+evidence_schema=simple.must-check-toolchain/v1
+gate_id=windows-hook-installation
+run_id=$s8_run
+toolchain_id=llvm-mingw
+final_verdict=PASS
+EOF
+cat > "$WORK/s8/repo/evidence/observations.env" <<EOF
+evidence_schema=simple.must-check-observations/v1
+gate_id=windows-hook-installation
+source_fingerprint=$s8_fp
+run_id=$s8_run
+acceptance_ids=native-windows,linked-worktree-a,linked-worktree-b,install,check,launcher-hash
+acceptance.native-windows=PASS
+acceptance.linked-worktree-a=PASS
+acceptance.linked-worktree-b=PASS
+acceptance.install=PASS
+acceptance.check=PASS
+acceptance.launcher-hash=PASS
+final_verdict=PASS
+EOF
+git -C "$WORK/s8/repo" init -q
+git -C "$WORK/s8/repo" config core.autocrlf false
+git -C "$WORK/s8/repo" config user.name wave2-test
+git -C "$WORK/s8/repo" config user.email wave2@example.invalid
+git -C "$WORK/s8/repo" add config evidence
+git -C "$WORK/s8/repo" commit -qm base
+s8_cmd_sha=$(git -C "$WORK/s8/repo" show HEAD:evidence/command.env | sha256sum | awk '{print $1}')
+s8_tgt_sha=$(git -C "$WORK/s8/repo" show HEAD:evidence/target.env | sha256sum | awk '{print $1}')
+s8_tlc_sha=$(git -C "$WORK/s8/repo" show HEAD:evidence/toolchain.env | sha256sum | awk '{print $1}')
+s8_obs_sha=$(git -C "$WORK/s8/repo" show HEAD:evidence/observations.env | sha256sum | awk '{print $1}')
+cat > "$WORK/s8/artifact.env" <<EOF
+evidence_schema=simple.must-check-external-evidence/v2
+gate_id=windows-hook-installation
+source_fingerprint=$s8_fp
+final_verdict=PASS
+acceptance_contract=windows-hook-installation/v1
+acceptance_ids=native-windows,linked-worktree-a,linked-worktree-b,install,check,launcher-hash
+run_id=$s8_run
+produced_at_utc=2026-12-16T00:00:00Z
+producer_id=prod-1
+producer_kind=native-host
+reviewer_key_id=fixture-reviewer
+command_receipt_path=evidence/command.env
+command_receipt_sha256=$s8_cmd_sha
+target_identity_path=evidence/target.env
+target_identity_sha256=$s8_tgt_sha
+toolchain_identity_path=evidence/toolchain.env
+toolchain_identity_sha256=$s8_tlc_sha
+observations_path=evidence/observations.env
+observations_sha256=$s8_obs_sha
+EOF
+openssl dgst -sha256 -sign "$WORK/s8/priv.pem" -out "$WORK/s8/repo/evidence/reviewer.sig" "$WORK/s8/artifact.env"
+s8_sig_sha=$(sha256sum "$WORK/s8/repo/evidence/reviewer.sig" | awk '{print $1}')
+git -C "$WORK/s8/repo" add evidence/reviewer.sig
+git -C "$WORK/s8/repo" commit -qm sig
+printf 'reviewer_signature_path=evidence/reviewer.sig\nreviewer_signature_sha256=%s\n' "$s8_sig_sha" > "$WORK/s8/receipt.env"
+cp "$WORK/s8/artifact.env" "$WORK/s8/tampered.env"
+printf '# tampered\n' >> "$WORK/s8/tampered.env"
+
+assert_case "s8-pass" 0 "PASS — external-must-check-receipt: windows-hook-installation" \
+    env MUST_CHECK_ROOT="$WORK/s8/repo" MUST_CHECK_RECEIPT_FILE="$WORK/s8/receipt.env" \
+    MUST_CHECK_ARTIFACT_FILE="$WORK/s8/artifact.env" MUST_CHECK_EXPECTED_GATE=windows-hook-installation \
+    MUST_CHECK_EXPECTED_FINGERPRINT="$s8_fp" sh "$S8"
+assert_case "s8-fail-tamper" 1 "FAIL — external-must-check-receipt: invalid-reviewer-signature" \
+    env MUST_CHECK_ROOT="$WORK/s8/repo" MUST_CHECK_RECEIPT_FILE="$WORK/s8/receipt.env" \
+    MUST_CHECK_ARTIFACT_FILE="$WORK/s8/tampered.env" MUST_CHECK_EXPECTED_GATE=windows-hook-installation \
+    MUST_CHECK_EXPECTED_FINGERPRINT="$s8_fp" sh "$S8"
+assert_case "s8-error-missing-receipt" 2 "ERROR — nothing was checked" \
+    env MUST_CHECK_ROOT="$WORK/s8/repo" MUST_CHECK_RECEIPT_FILE="$WORK/s8/absent.env" \
+    MUST_CHECK_ARTIFACT_FILE="$WORK/s8/artifact.env" MUST_CHECK_EXPECTED_GATE=windows-hook-installation \
+    MUST_CHECK_EXPECTED_FINGERPRINT="$s8_fp" sh "$S8"
+assert_case "s8-error-non-git" 2 "ERROR — nothing was checked" \
+    env MUST_CHECK_ROOT="$WORK/empty" MUST_CHECK_RECEIPT_FILE="$WORK/s8/receipt.env" \
+    MUST_CHECK_ARTIFACT_FILE="$WORK/s8/artifact.env" MUST_CHECK_EXPECTED_GATE=windows-hook-installation \
+    MUST_CHECK_EXPECTED_FINGERPRINT="$s8_fp" sh "$S8"
+
+# ---------------------------------------------------------------------------
+# 9. check-font-catalog-pointer-release-perf.shs
+# ---------------------------------------------------------------------------
+S9="$REPO_ROOT/scripts/check/check-font-catalog-pointer-release-perf.shs"
+mkdir -p "$WORK/s9/good/scripts/lib" "$WORK/s9/good/scripts/check/lib" \
+         "$WORK/s9/good/src/lib/common/encoding" "$WORK/s9/good/test/05_perf/graphics_2d" "$WORK/s9/good/bin"
+cp "$REPO_ROOT/scripts/lib/host.shs" "$WORK/s9/good/scripts/lib/"
+cp "$REPO_ROOT/scripts/check/lib/require-self-hosted.shs" "$WORK/s9/good/scripts/check/lib/"
+cat > "$WORK/s9/good/src/lib/common/encoding/font_registry.spl" <<'SPL'
+var _selected_font_asset_candidates_cache: [FontAssetCandidate] = []
+fn _selected_font_asset_candidates_build() -> [FontAssetCandidate]:
+    if _selected_font_asset_candidates_cache.len() > 0:
+        return _selected_font_asset_candidates_cache
+    _selected_font_asset_candidates_cache = built
+    built
+SPL
+printf 'fn main():\n    pass\n' > "$WORK/s9/good/test/05_perf/graphics_2d/font_catalog_pointer_release_perf_probe.spl"
+cat > "$WORK/s9/good/bin/simple" <<'SH'
+#!/bin/sh
+if [ "${1:-}" = "--version" ]; then
+    echo "simple pure-Simple self-hosted v1"
+    exit 0
+fi
+echo "font_catalog_pointer_release iterations=152 checksum=259678016"
+exit 0
+SH
+cat > "$WORK/s9/good/bin/simple_seed" <<'SH'
+#!/bin/sh
+echo "Rust-built Simple binary (bootstrap seed only)" >&2
+exit 0
+SH
+cat > "$WORK/s9/good/bin/prlimit" <<'SH'
+#!/bin/sh
+while [ "$#" -gt 0 ]; do
+    [ "$1" = "--" ] && { shift; break; }
+    shift
+done
+exec "$@"
+SH
+cat > "$WORK/s9/good/bin/time_ok" <<'SH'
+#!/bin/sh
+out=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -f) shift 2 ;;
+        -o) out=$2; shift 2 ;;
+        *) break ;;
+    esac
+done
+printf 'max_rss_kib=12345\n' > "$out"
+exec "$@"
+SH
+cat > "$WORK/s9/good/bin/time_high" <<'SH'
+#!/bin/sh
+out=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -f) shift 2 ;;
+        -o) out=$2; shift 2 ;;
+        *) break ;;
+    esac
+done
+printf 'max_rss_kib=999999\n' > "$out"
+exec "$@"
+SH
+chmod +x "$WORK/s9/good/bin/simple" "$WORK/s9/good/bin/simple_seed" "$WORK/s9/good/bin/prlimit" "$WORK/s9/good/bin/time_ok" "$WORK/s9/good/bin/time_high"
+s9_real=$(readlink -f -- "$WORK/s9/good/bin/simple" 2>/dev/null || printf '%s' "$WORK/s9/good/bin/simple")
+s9_sha=$(sha256sum "$s9_real" | awk '{print $1}')
+cat > "$WORK/s9/good/bin/simple.provenance.env" <<EOF
+schema=simple-bootstrap-stage4-provenance-v1
+status=pass
+artifact_kind=pure-simple-full-cli
+output_path=$s9_real
+output_sha256=$s9_sha
+EOF
+cp -R "$WORK/s9/good" "$WORK/s9/bad_contract"
+sed 's/_selected_font_asset_candidates_cache = built/built_only/' \
+    "$WORK/s9/good/src/lib/common/encoding/font_registry.spl" > "$WORK/s9/bad_contract/src/lib/common/encoding/font_registry.spl"
+
+assert_case "s9-pass" 0 "PASS — 2 font catalog pointer-release contracts checked" \
+    env FONT_CATALOG_PRLIMIT="$WORK/s9/good/bin/prlimit" FONT_CATALOG_TIME_BIN="$WORK/s9/good/bin/time_ok" \
+    FONT_CATALOG_PROVENANCE="$WORK/s9/good/bin/simple.provenance.env" \
+    sh "$S9" --root "$WORK/s9/good"
+assert_case "s9-fail-contract" 1 "FAIL — font catalog memoization owner contract missing" \
+    env FONT_CATALOG_PRLIMIT="$WORK/s9/good/bin/prlimit" FONT_CATALOG_TIME_BIN="$WORK/s9/good/bin/time_ok" \
+    FONT_CATALOG_PROVENANCE="$WORK/s9/good/bin/simple.provenance.env" \
+    SIMPLE_BIN="$WORK/s9/good/bin/simple" \
+    sh "$S9" --root "$WORK/s9/bad_contract"
+assert_case "s9-fail-rss" 1 "FAIL — font catalog max_rss_kib=999999 exceeds" \
+    env FONT_CATALOG_PRLIMIT="$WORK/s9/good/bin/prlimit" FONT_CATALOG_TIME_BIN="$WORK/s9/good/bin/time_high" \
+    FONT_CATALOG_PROVENANCE="$WORK/s9/good/bin/simple.provenance.env" \
+    sh "$S9" --root "$WORK/s9/good"
+assert_case "s9-error-missing" 2 "ERROR — nothing was checked" \
+    sh "$S9" --root "$WORK/empty"
+assert_case "s9-error-seed" 2 "ERROR — nothing was checked" \
+    env FONT_CATALOG_PRLIMIT="$WORK/s9/good/bin/prlimit" FONT_CATALOG_TIME_BIN="$WORK/s9/good/bin/time_ok" \
+    SIMPLE_BIN="$WORK/s9/good/bin/simple_seed" \
+    sh "$S9" --root "$WORK/s9/good"
+
+# ---------------------------------------------------------------------------
+# 10. check-stage3-hir-retained-parser-rss.shs
+# ---------------------------------------------------------------------------
+S10="$REPO_ROOT/scripts/check/check-stage3-hir-retained-parser-rss.shs"
+mkdir -p "$WORK/s10/good/test/02_integration/compiler" "$WORK/s10/good/bin"
+printf 'fn main():\n    pass\n' > "$WORK/s10/good/test/02_integration/compiler/stage3_hir_retained_parser_rss_probe.spl"
+cat > "$WORK/s10/good/bin/simple" <<'SH'
+#!/bin/sh
+if [ "${1:-}" = "--version" ]; then
+    echo "simple pure-Simple self-hosted"
+    exit 0
+fi
+mode=${3#--}
+n=2
+[ "$mode" = scaled ] && n=16
+echo "stage3_hir_retained_parser_modules=$n semantic_ok=true elapsed_ms=12"
+i=1
+while [ "$i" -le "$n" ]; do
+    echo "[M4 lower] module=hir.retained.rss.module_$i work=1"
+    i=$((i + 1))
+done
+echo "stage3_hir_retained_parser_budget_ok=true"
+SH
+cat > "$WORK/s10/good/bin/simple_bad" <<'SH'
+#!/bin/sh
+if [ "${1:-}" = "--version" ]; then echo "simple pure-Simple"; exit 0; fi
+echo "stage3_hir_retained_parser_modules=2 semantic_ok=true elapsed_ms=12"
+echo "stage3_hir_retained_parser_budget_ok=true"
+SH
+cat > "$WORK/s10/good/bin/time_ok" <<'SH'
+#!/bin/sh
+out=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -f) shift 2 ;;
+        -o) out=$2; shift 2 ;;
+        *) break ;;
+    esac
+done
+printf 'elapsed_seconds=0.25\nmax_rss_kib=4096\n' > "$out"
+exec "$@"
+SH
+chmod +x "$WORK/s10/good/bin/simple" "$WORK/s10/good/bin/simple_bad" "$WORK/s10/good/bin/time_ok"
+
+assert_case "s10-pass" 0 "PASS — 2 Stage-3 retained-parser HIR cases checked" \
+    env STAGE3_HIR_RSS_TIME_BIN="$WORK/s10/good/bin/time_ok" \
+    sh "$S10" --root "$WORK/s10/good"
+assert_case "s10-fail-receipts" 1 "FAIL — baseline forced cache-miss receipts=0 expected=2" \
+    env STAGE3_HIR_RSS_TIME_BIN="$WORK/s10/good/bin/time_ok" SIMPLE_BIN="$WORK/s10/good/bin/simple_bad" \
+    sh "$S10" --root "$WORK/s10/good"
+assert_case "s10-error-missing-time" 2 "ERROR — nothing was checked" \
+    env STAGE3_HIR_RSS_TIME_BIN="$WORK/empty/no-time" sh "$S10" --root "$WORK/s10/good"
+assert_case "s10-error-seed" 2 "ERROR — nothing was checked" \
+    env STAGE3_HIR_RSS_TIME_BIN="$WORK/s10/good/bin/time_ok" SIMPLE_BIN="$WORK/s9/good/bin/simple_seed" \
+    sh "$S10" --root "$WORK/s10/good"
+
+# ---------------------------------------------------------------------------
+# 11. check-test-runner-cover-admission.shs
+# ---------------------------------------------------------------------------
+S11="$REPO_ROOT/scripts/check/check-test-runner-cover-admission.shs"
+mkdir -p "$WORK/s11/good/src/app/test_runner_new"
+: > "$WORK/s11/good/src/app/test_runner_new/main.spl"
+cat > "$WORK/s11/simple_ok" <<'SH'
+#!/bin/sh
+dir=$3
+case "$dir" in
+    */mixed)
+        printf '%s\n' 'COVER ADMISSION FAILED' 'COVER FILE VERDICT: x executed=0 passed=0 failed=0 admission_failed=1' 'Coverage gate: FAIL' 'Results: 1 total, 1 passed, 0 failed'
+        printf 'executed\n' > "$(dirname "$(dirname "$dir")")/admitted.marker"
+        exit 2
+        ;;
+    */rejected)
+        printf '%s\n' 'COVER ADMISSION FAILED' 'COVER FILE VERDICT: x executed=0 passed=0 failed=0 admission_failed=1' 'Coverage gate: FAIL' 'ABORTED BEFORE EXECUTION' 'SDoctest Results: 0 total'
+        exit 2
+        ;;
+    */failing)
+        printf '%s\n' 'Results: 1 total, 0 passed, 1 failed' 'Coverage gate: FAIL'
+        exit 1
+        ;;
+    */clean)
+        printf '%s\n' 'Results: 1 total, 1 passed, 0 failed'
+        exit 0
+        ;;
+esac
+exit 9
+SH
+cat > "$WORK/s11/simple_bad" <<'SH'
+#!/bin/sh
+dir=$3
+printf 'executed\n' > "$(dirname "$(dirname "$dir")")/rejected.marker"
+printf '%s\n' 'COVER ADMISSION FAILED' 'COVER FILE VERDICT: x executed=0 passed=0 failed=0 admission_failed=1' 'Coverage gate: FAIL'
+exit 2
+SH
+chmod +x "$WORK/s11/simple_ok" "$WORK/s11/simple_bad"
+
+assert_case "s11-pass" 0 "PASS — 6 coverage-admission policy cases checked" \
+    env SIMPLE_BIN="$WORK/s11/simple_ok" sh "$S11" --root "$WORK/s11/good"
+assert_case "s11-fail-rejected-ran" 1 "FAIL — rejected test body ran" \
+    env SIMPLE_BIN="$WORK/s11/simple_bad" sh "$S11" --root "$WORK/s11/good"
+assert_case "s11-error-missing-bin" 2 "ERROR — nothing was checked" \
+    env SIMPLE_BIN="$WORK/empty/missing-bin" sh "$S11" --root "$WORK/s11/good"
+assert_case "s11-error-missing-main" 2 "ERROR — nothing was checked" \
+    env SIMPLE_BIN="$WORK/s11/simple_ok" sh "$S11" --root "$WORK/empty"
+
+# ---------------------------------------------------------------------------
+# 12. check-transient-scope-reclaims.shs
+# ---------------------------------------------------------------------------
+S12="$REPO_ROOT/scripts/check/check-transient-scope-reclaims.shs"
+mkdir -p "$WORK/s12/good/src/compiler"
+cat > "$WORK/s12/seed_ok" <<'SH'
+#!/bin/sh
+src=$2
+out=$4
+kind=unscoped
+case "$src" in */scoped.spl) kind=scoped ;; esac
+printf '#!/bin/sh\n# %s\nexit 0\n' "$kind" > "$out"
+chmod +x "$out"
+SH
+cat > "$WORK/s12/time_ok" <<'SH'
+#!/bin/sh
+bin=$2
+if grep -q '# scoped' "$bin"; then
+    echo "Maximum resident set size (kbytes): 1024" >&2
+else
+    echo "Maximum resident set size (kbytes): 400000" >&2
+fi
+echo "Exit status: 181" >&2
+exit 0
+SH
+cat > "$WORK/s12/time_regressed" <<'SH'
+#!/bin/sh
+bin=$2
+if grep -q '# scoped' "$bin"; then
+    echo "Maximum resident set size (kbytes): 100000" >&2
+else
+    echo "Maximum resident set size (kbytes): 400000" >&2
+fi
+echo "Exit status: 181" >&2
+exit 0
+SH
+cat > "$WORK/s12/time_flat" <<'SH'
+#!/bin/sh
+echo "Maximum resident set size (kbytes): 1024" >&2
+echo "Exit status: 181" >&2
+exit 0
+SH
+chmod +x "$WORK/s12/seed_ok" "$WORK/s12/time_ok" "$WORK/s12/time_regressed" "$WORK/s12/time_flat"
+
+assert_case "s12-pass" 0 "PASS — 2 fixture(s) measured" \
+    env SIMPLE_SEED="$WORK/s12/seed_ok" TRANSIENT_SCOPE_TIME_BIN="$WORK/s12/time_ok" ITERS=100 CHUNK=10 \
+    sh "$S12" --root "$WORK/s12/good"
+assert_case "s12-fail-ratio" 1 "FAIL — 2 fixture(s) measured, transient scope reclamation regressed:" \
+    env SIMPLE_SEED="$WORK/s12/seed_ok" TRANSIENT_SCOPE_TIME_BIN="$WORK/s12/time_regressed" ITERS=100 CHUNK=10 \
+    sh "$S12" --root "$WORK/s12/good"
+assert_case "s12-error-non-discriminating" 2 "ERROR — nothing was checked" \
+    env SIMPLE_SEED="$WORK/s12/seed_ok" TRANSIENT_SCOPE_TIME_BIN="$WORK/s12/time_flat" ITERS=100 CHUNK=10 \
+    sh "$S12" --root "$WORK/s12/good"
+assert_case "s12-error-missing-root" 2 "ERROR — nothing was checked" \
+    sh "$S12" --root "$WORK/empty"
+
+# ---------------------------------------------------------------------------
+# 13. check-scv-inventory-resource-profile.shs
+# ---------------------------------------------------------------------------
+S13="$REPO_ROOT/scripts/check/check-scv-inventory-resource-profile.shs"
+mkdir -p "$WORK/s13/good/scripts/lib" "$WORK/s13/good/scripts/check/lib" \
+         "$WORK/s13/good/test/fixtures/scv_inventory_memory" \
+         "$WORK/s13/good/adm/stage2-admitted" "$WORK/s13/good/adm/stage2-runtime-authority"
+cp "$REPO_ROOT/scripts/lib/host.shs" "$WORK/s13/good/scripts/lib/"
+: > "$WORK/s13/good/test/fixtures/scv_inventory_memory/profile.spl"
+cat > "$WORK/s13/good/scripts/check/lib/bootstrap-stage3-provenance.shs" <<'SH'
+bootstrap_stage3_canonical_file() { printf '%s\n' "$1"; }
+bootstrap_stage3_verify_stage2_admission_receipt() { return "${SCV_MOCK_VERIFY_RC:-0}"; }
+SH
+cat > "$WORK/s13/good/adm/stage2-admitted/simple" <<'SH'
+#!/bin/sh
+# mock scv compiler
+out=""
+prev=""
+for a in "$@"; do
+    if [ "$prev" = "-o" ]; then out=$a; fi
+    prev=$a
+done
+cat > "$out" <<'BIN'
+#!/bin/sh
+echo "SCV_PROFILE_DONE"
+echo "count=10"
+echo "elapsed_us=42"
+echo "digest=12345"
+echo "live_allocations=0"
+BIN
+chmod +x "$out"
+SH
+chmod +x "$WORK/s13/good/adm/stage2-admitted/simple"
+s13_comp="$WORK/s13/good/adm/stage2-admitted/simple"
+s13_comp_sha=$(sha256sum "$s13_comp" | awk '{print $1}')
+s13_adm="$WORK/s13/good/adm/stage2-admitted/admission.env"
+cat > "$s13_adm" <<EOF
+status=admitted
+candidate_sha256=$s13_comp_sha
+build_args_sha256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+source_snapshot_sha256=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+runtime_snapshot_sha256=cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+tool_authority_sha256=dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+EOF
+s13_adm_sha=$(sha256sum "$s13_adm" | awk '{print $1}')
+cat > "$WORK/s13/good/adm/stage2-admitted/stage2-provenance.receipt" <<EOF
+schema=simple-bootstrap-stage2-parent-provenance-v1
+authority=admitted-pure-simple-runtime-stage2-trust-root
+stage2-provenance: pure-simple
+candidate_sha256=$s13_comp_sha
+admission_receipt_path=$s13_adm
+admission_receipt_sha256=$s13_adm_sha
+source_snapshot_sha256=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+runtime_snapshot_sha256=cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+tool_authority_sha256=dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+EOF
+cat > "$WORK/s13/good/adm/stage2-admitted/stage2-sanity.receipt" <<EOF
+schema=simple-bootstrap-stage2-parent-sanity-v1
+stage2-sanity: pass
+candidate_sha256=$s13_comp_sha
+admission_receipt_path=$s13_adm
+admission_receipt_sha256=$s13_adm_sha
+EOF
+cat > "$WORK/s13/good/timeout_ok" <<'SH'
+#!/bin/sh
+shift 3
+exec "$@"
+SH
+cat > "$WORK/s13/good/time_ok" <<'SH'
+#!/bin/sh
+shift 2
+"$@"
+rc=$?
+printf 'SCV_RSS_KIB=1024\nSCV_WALL_SECONDS=0.50\n' >&2
+exit "$rc"
+SH
+chmod +x "$WORK/s13/good/timeout_ok" "$WORK/s13/good/time_ok"
+
+assert_case "s13-pass-admission" 0 "PASS — Stage 2 admission verified for SCV resource profile" \
+    env SCV_PROFILE_COMPILER="$s13_comp" sh "$S13" --root "$WORK/s13/good" --admission-only
+assert_case "s13-pass-full" 0 "PASS — 9 SCV resource profile measurements checked" \
+    env SCV_PROFILE_COMPILER="$s13_comp" SCV_TIMEOUT_BIN="$WORK/s13/good/timeout_ok" \
+    SCV_TIME_BIN="$WORK/s13/good/time_ok" SCV_TIME_STYLE=linux \
+    sh "$S13" --root "$WORK/s13/good"
+assert_case "s13-fail-rejected-admission" 1 "FAIL — SCV profile: canonical Stage 2 admission validation failed" \
+    env SCV_PROFILE_COMPILER="$s13_comp" SCV_MOCK_VERIFY_RC=1 \
+    sh "$S13" --root "$WORK/s13/good" --admission-only
+assert_case "s13-error-missing-compiler" 2 "ERROR — nothing was checked" \
+    env SCV_PROFILE_COMPILER="$WORK/empty/no-compiler" sh "$S13" --root "$WORK/s13/good"
+assert_case "s13-error-bad-arg" 2 "ERROR — nothing was checked" \
+    sh "$S13" --root "$WORK/s13/good" --unknown-flag
+
+# ---------------------------------------------------------------------------
+# 14. check-cache-identity-formal-proofs.shs
+# ---------------------------------------------------------------------------
+S14="$REPO_ROOT/scripts/check/check-cache-identity-formal-proofs.shs"
+mkdir -p "$WORK/s14/good/scripts/check" "$WORK/s14/good/src/verification/cache_identity/src/CacheIdentity"
+printf '#!/bin/sh\nexit 0\n' > "$WORK/s14/good/scripts/check/check-lean-proofs.shs"
+chmod +x "$WORK/s14/good/scripts/check/check-lean-proofs.shs"
+cat > "$WORK/s14/good/src/verification/cache_identity/src/CacheIdentity/Theorems.lean" <<'LEAN'
+theorem encode_determines_canon : True := trivial
+theorem canon_determines_encode : True := trivial
+theorem encode_eq_iff_canon : True := trivial
+theorem source_change_visible : True := trivial
+theorem deps_change_visible : True := trivial
+theorem aop_change_visible : True := trivial
+theorem macro_change_visible : True := trivial
+theorem resolution_change_visible : True := trivial
+theorem compiler_change_visible : True := trivial
+theorem no_false_hit : True := trivial
+theorem stamp_fast_eq_strict : True := trivial
+theorem deps_reorder_hits : True := trivial
+theorem cfg_reorder_hits : True := trivial
+theorem source_differs_misses : True := trivial
+LEAN
+cp -R "$WORK/s14/good" "$WORK/s14/bad_thm"
+grep -v '^theorem no_false_hit' "$WORK/s14/good/src/verification/cache_identity/src/CacheIdentity/Theorems.lean" \
+    > "$WORK/s14/bad_thm/src/verification/cache_identity/src/CacheIdentity/Theorems.lean"
+
+assert_case "s14-selftest" 0 "PASS — 1 cache-identity-formal-proofs self-test fixture checked" \
+    sh "$S14" --root "$WORK/s14/good" --self-test
+assert_case "s14-pass" 0 "PASS — 14 cache-identity formal theorem(s) + Lean proof build checked" \
+    sh "$S14" --root "$WORK/s14/good"
+assert_case "s14-fail-missing-thm" 1 "FAIL — missing theorem no_false_hit" \
+    sh "$S14" --root "$WORK/s14/bad_thm"
+assert_case "s14-error-missing-lean" 2 "ERROR — nothing was checked" \
+    sh "$S14" --root "$WORK/empty"
+assert_case "s14-error-grep" 2 "ERROR — nothing was checked" \
+    env PATH="$WORK/errbin:$PATH" sh "$S14" --root "$WORK/s14/good"
+
+if [ "$FAILED" -ne 0 ]; then
+    echo "FAIL — $PASSED passed, $FAILED failed across 14 hardened check scripts"
+    exit 1
+fi
+[ "$PASSED" -gt 0 ] || { echo "ERROR — nothing was checked"; exit 2; }
+echo "PASS — $PASSED hermetic vacuity/verdict test case(s) passed across 14 hardened scripts, 0 failures"
