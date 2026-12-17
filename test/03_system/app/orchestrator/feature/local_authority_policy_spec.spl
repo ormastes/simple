@@ -10,6 +10,9 @@ use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_remove, file_read_regul
 use std.nogc_sync_mut.package_sffi.create_symlink
 use std.nogc_sync_mut.sffi.fs.file_atomic_write_mode
 use std.nogc_sync_mut.file_system.permissions.file_set_mode
+use std.common.fs.host_path.{host_is_windows_host, host_path_native}
+use std.nogc_sync_mut.sosix.windows.owner_only_acl_v1.{owner_only_acl_apply_mask_v1, OWNER_ONLY_GENERIC_ALL, OWNER_ONLY_FILE_ALL_ACCESS, OWNER_ONLY_READ_EXECUTE, OWNER_ONLY_INHERIT_ALL}
+use std.nogc_sync_mut.sosix.windows.security_abi_v1.{sec_is_win64_v1, sec_open_process_token_v1, sec_token_info_v1, sec_close_handle_v1, sec_sid_from_text_v1, sec_alloc_v1, sec_free_v1, sec_local_free_v1, sec_read_ptr_v1, sec_access_entry_v1, sec_set_entries_v1, sec_set_dacl_protected_v1}
 use std.nogc_sync_mut.io_runtime.dir_remove
 use std.nogc_sync_mut.env.platform.{get_temp_dir}
 
@@ -31,6 +34,34 @@ fn local_policy_fixture_v1() -> Dict<text, SdnValue>:
 
 fn local_policy_bytes_v1(fields: Dict<text, SdnValue>) -> text:
     sdn_encode_canonical(SdnValue.Dict(fields)) + "\n"
+
+fn local_policy_set_weak_dir_dacl_win64_v1(path: text) -> bool:
+    if not sec_is_win64_v1(): return false
+    val token = sec_open_process_token_v1()
+    if token == 0: return false
+    val user = sec_token_info_v1(token, 1)
+    val _closed = sec_close_handle_v1(token)
+    val users = sec_sid_from_text_v1("S-1-5-32-545")
+    val entries = sec_alloc_v1(2 * 48)
+    var ok = false
+    if user != 0 and users != 0 and entries != 0:
+        sec_access_entry_v1(entries, 0, OWNER_ONLY_GENERIC_ALL, OWNER_ONLY_INHERIT_ALL, sec_read_ptr_v1(user))
+        sec_access_entry_v1(entries, 1, OWNER_ONLY_READ_EXECUTE, OWNER_ONLY_INHERIT_ALL, users)
+        val acl = sec_set_entries_v1(2, entries, 0)
+        if acl != 0:
+            ok = sec_set_dacl_protected_v1(host_path_native(path), acl)
+            sec_local_free_v1(acl)
+    sec_free_v1(entries)
+    sec_local_free_v1(users)
+    sec_free_v1(user)
+    ok
+
+fn local_policy_set_dir_private_v1(path: text, private: bool) -> bool:
+    if host_is_windows_host():
+        if private:
+            return owner_only_acl_apply_mask_v1(host_path_native(path), OWNER_ONLY_FILE_ALL_ACCESS, OWNER_ONLY_INHERIT_ALL)
+        return local_policy_set_weak_dir_dacl_win64_v1(path)
+    file_set_mode(path, if private: 0o700 else: 0o755)
 
 fn local_policy_expect_error_v1(fields: Dict<text, SdnValue>, reason: text):
     val result = local_authority_policy_decode_v1(local_policy_bytes_v1(fields))
@@ -97,6 +128,8 @@ describe "Pinned local public authority policy":
 
     it "checks a real protected root and pinned bytes before decoding tampered content":
         val root = secure_temp_dir("{TMP_ROOT}", "local-authority-policy-spec").unwrap()
+        if host_is_windows_host():
+            assert(local_policy_set_dir_private_v1(root, true))
         val path = root + "/authority-policy.sdn"
         val bytes = local_policy_bytes_v1(local_policy_fixture_v1())
         val pin = sha256_text(bytes)
@@ -108,9 +141,9 @@ describe "Pinned local public authority policy":
         assert(file_atomic_write_mode(path, bytes, 0o644))
         expect(local_authority_policy_load_v1(root, pin).unwrap_err()).to_equal("local-policy-file-not-private")
         assert(file_atomic_write_mode(path, bytes, 0o600))
-        assert(file_set_mode(root, 0o755))
+        assert(local_policy_set_dir_private_v1(root, false))
         expect(local_authority_policy_load_v1(root, pin).unwrap_err()).to_equal("local-policy-root-not-private")
-        assert(file_set_mode(root, 0o700))
+        assert(local_policy_set_dir_private_v1(root, true))
         expect(local_authority_policy_load_v1(root + "/../x", pin).unwrap_err()).to_equal("local-policy-root-invalid")
         expect(local_authority_policy_load_v1("relative-root", pin).unwrap_err()).to_equal("local-policy-root-invalid")
         expect(local_authority_policy_load_v1(root, "invalid").unwrap_err()).to_equal("local-policy-pin-invalid")
@@ -124,6 +157,8 @@ describe "Pinned local public authority policy":
     it "refuses actual symlink roots and policy leaves without following their targets":
         val parent = secure_temp_dir("{TMP_ROOT}", "local-authority-policy-links").unwrap()
         val root = secure_temp_dir(parent, "policy-root").unwrap()
+        if host_is_windows_host():
+            assert(local_policy_set_dir_private_v1(root, true))
         val bytes = local_policy_bytes_v1(local_policy_fixture_v1())
         val pin = sha256_text(bytes)
         val outside_policy = parent + "/outside-policy.sdn"

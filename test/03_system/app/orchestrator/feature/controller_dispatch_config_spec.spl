@@ -10,7 +10,10 @@ use std.nogc_sync_mut.sffi.fs.file_atomic_write_mode
 use std.nogc_sync_mut.package_sffi.create_symlink
 use std.nogc_sync_mut.file_system.permissions.file_set_mode
 use std.nogc_sync_mut.file_system.metadata.file_mode_bits
-use std.nogc_sync_mut.sosix.secret_file_v1.secret_file_is_owner_only_v1
+use std.nogc_sync_mut.sosix.secret_file_v1.{secret_file_is_owner_only_v1, secret_file_restrict_v1}
+use std.common.fs.host_path.{host_is_windows_host, host_path_native}
+use std.nogc_sync_mut.sosix.windows.owner_only_acl_v1.{owner_only_acl_apply_mask_v1, OWNER_ONLY_GENERIC_ALL, OWNER_ONLY_FILE_ALL_ACCESS, OWNER_ONLY_READ_EXECUTE, OWNER_ONLY_INHERIT_ALL}
+use std.nogc_sync_mut.sosix.windows.security_abi_v1.{sec_is_win64_v1, sec_open_process_token_v1, sec_token_info_v1, sec_close_handle_v1, sec_sid_from_text_v1, sec_alloc_v1, sec_free_v1, sec_local_free_v1, sec_read_ptr_v1, sec_access_entry_v1, sec_set_entries_v1, sec_set_dacl_protected_v1}
 use std.nogc_sync_mut.io_runtime.dir_remove
 use std.common.crypto.sha256.sha256_text
 use std.common.sdn.value.SdnValue
@@ -38,10 +41,47 @@ fn dispatch_config_policy_fixture_v1(session: i64) -> text:
         "sessionGeneration": SdnValue.Int(session), "keys": SdnValue.Array([SdnValue.Dict(key)])}
     sdn_encode_canonical(SdnValue.Dict(fields)) + "\n"
 
+fn dispatch_config_set_weak_dacl_win64_v1(path: text, inheritance: i64) -> bool:
+    if not sec_is_win64_v1(): return false
+    val token = sec_open_process_token_v1()
+    if token == 0: return false
+    val user = sec_token_info_v1(token, 1)
+    val _closed = sec_close_handle_v1(token)
+    val users = sec_sid_from_text_v1("S-1-5-32-545")
+    val entries = sec_alloc_v1(2 * 48)
+    var ok = false
+    if user != 0 and users != 0 and entries != 0:
+        sec_access_entry_v1(entries, 0, OWNER_ONLY_GENERIC_ALL, inheritance, sec_read_ptr_v1(user))
+        sec_access_entry_v1(entries, 1, OWNER_ONLY_READ_EXECUTE, inheritance, users)
+        val acl = sec_set_entries_v1(2, entries, 0)
+        if acl != 0:
+            ok = sec_set_dacl_protected_v1(host_path_native(path), acl)
+            sec_local_free_v1(acl)
+    sec_free_v1(entries)
+    sec_local_free_v1(users)
+    sec_free_v1(user)
+    ok
+
+fn dispatch_config_set_dir_private_v1(path: text, private: bool) -> bool:
+    if host_is_windows_host():
+        if private:
+            return owner_only_acl_apply_mask_v1(host_path_native(path), OWNER_ONLY_FILE_ALL_ACCESS, OWNER_ONLY_INHERIT_ALL)
+        return dispatch_config_set_weak_dacl_win64_v1(path, OWNER_ONLY_INHERIT_ALL)
+    file_set_mode(path, if private: 0o700 else: 0o755)
+
+fn dispatch_config_set_file_private_v1(path: text, private: bool) -> bool:
+    if host_is_windows_host():
+        if private:
+            return secret_file_restrict_v1(path)
+        return dispatch_config_set_weak_dacl_win64_v1(path, 0)
+    file_set_mode(path, if private: 0o600 else: 0o644)
+
 fn dispatch_config_fixture_v1() -> DispatchConfigFixtureV1:
     val parent = secure_temp_dir(get_temp_dir(), "controller-dispatch-config-").unwrap()
     val root = secure_temp_dir(parent, "controller-").unwrap()
     val host_root = secure_temp_dir(parent, "host-").unwrap()
+    if host_is_windows_host():
+        assert(dispatch_config_set_dir_private_v1(root, true))
     val marker = "version: 1\nkind: orchestrator-local-state\ncontrollerId: \"controller\"\n"
     assert(file_create_exclusive(root + "/controller.sdn", marker))
     assert(file_fsync(root + "/controller.sdn"))
@@ -80,7 +120,10 @@ describe "private local-inprocess controller dispatch installation":
         expect(context.policy.session_generation == 3).to_equal(true)
         expect(context.policy.snapshot.keys["grant-issuer/issuer"].public_key[0] as i64 == 171).to_equal(true)
         dispatch_config_assert_bytes_v1(fixture)
-        expect(file_mode_bits(fixture.root) == 0o700).to_equal(true)
+        if host_is_windows_host():
+            expect(secret_file_is_owner_only_v1(fixture.root)).to_equal(true)
+        else:
+            expect(file_mode_bits(fixture.root) == 0o700).to_equal(true)
         expect(secret_file_is_owner_only_v1(fixture.root + "/dispatch-config.sdn")).to_equal(true)
         expect(secret_file_is_owner_only_v1(fixture.root + "/authority-policy.sdn")).to_equal(true)
         expect(file_fsync(fixture.root + "/dispatch-config.sdn")).to_equal(true)
@@ -117,6 +160,7 @@ describe "private local-inprocess controller dispatch installation":
         expect(file_atomic_write_mode(fixture.root + "/authority-policy.sdn", fixture.policy_bytes, 0o644)).to_equal(true)
         expect(controller_dispatch_config_install_v1(fixture.root, "controller", fixture.config_bytes, fixture.policy_bytes).unwrap_err() == "dispatch-file-not-private").to_equal(true)
         expect(file_mode_bits(fixture.root + "/authority-policy.sdn") == 0o644).to_equal(true)
+        expect(secret_file_is_owner_only_v1(fixture.root + "/authority-policy.sdn")).to_equal(false)
         expect(not file_is_regular_no_follow(fixture.root + "/dispatch-config.sdn")).to_equal(true)
         expect(dir_remove(fixture.parent, true)).to_equal(true)
 
@@ -152,15 +196,15 @@ describe "private local-inprocess controller dispatch installation":
         step("Refuses weak directory config and policy modes and tampered pinned policy")
         val fixture = dispatch_config_fixture_v1()
         val installed = dispatch_config_install_fixture_v1(fixture)
-        expect(file_set_mode(fixture.root + "/dispatch-config.sdn", 0o644)).to_equal(true)
+        expect(dispatch_config_set_file_private_v1(fixture.root + "/dispatch-config.sdn", false)).to_equal(true)
         expect(controller_dispatch_context_load_v1(fixture.root, "controller").unwrap_err() == "dispatch-file-not-private").to_equal(true)
-        expect(file_set_mode(fixture.root + "/dispatch-config.sdn", 0o600)).to_equal(true)
-        expect(file_set_mode(fixture.root + "/authority-policy.sdn", 0o644)).to_equal(true)
+        expect(dispatch_config_set_file_private_v1(fixture.root + "/dispatch-config.sdn", true)).to_equal(true)
+        expect(dispatch_config_set_file_private_v1(fixture.root + "/authority-policy.sdn", false)).to_equal(true)
         expect(controller_dispatch_context_load_v1(fixture.root, "controller").unwrap_err() == "local-policy-file-not-private").to_equal(true)
-        expect(file_set_mode(fixture.root + "/authority-policy.sdn", 0o600)).to_equal(true)
-        expect(file_set_mode(fixture.root, 0o755)).to_equal(true)
+        expect(dispatch_config_set_file_private_v1(fixture.root + "/authority-policy.sdn", true)).to_equal(true)
+        expect(dispatch_config_set_dir_private_v1(fixture.root, false)).to_equal(true)
         expect(controller_dispatch_context_load_v1(fixture.root, "controller").unwrap_err() == "dispatch-root-not-private").to_equal(true)
-        expect(file_set_mode(fixture.root, 0o700)).to_equal(true)
+        expect(dispatch_config_set_dir_private_v1(fixture.root, true)).to_equal(true)
         expect(file_atomic_write_mode(fixture.root + "/authority-policy.sdn", dispatch_config_policy_fixture_v1(4), 0o600)).to_equal(true)
         expect(file_fsync(fixture.root + "/authority-policy.sdn")).to_equal(true)
         expect(controller_dispatch_context_load_v1(fixture.root, "controller").unwrap_err() == "local-policy-digest-mismatch").to_equal(true)
