@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** OPEN (not urgent — existing stub-guard fails loudly by default, see "Blast radius" below)
+**Status:** blocked (2026-12-17)
 **Severity:** low-medium — feature gap, not silent corruption (see caveats)
 **Component:** `src/compiler_rust/compiler/src/interpreter_extern/{tls13,pbkdf2}.rs`, `simd.rs` (`rt_simd_copy_row_u32`/`rt_simd_fill_row_u32`), plus 2 fully-orphaned `rt_native_profile_count`/`rt_native_profile_event`
 **Found:** 2026-07-20, systematic duplicate/missing-runtime-implementation audit
@@ -226,3 +226,9 @@ That is harmless and was left for a seed pass. Status stays `open`.
   - `test/01_unit/lib/common/crypto/pbkdf2_native_perf_spec.spl`: `9 total, 9 passed, 0 failed`.
   - `sh scripts/check/check-runtime-symbol-lane-divergence.shs`: exit `1` due solely to pre-existing `origin/release/1.0.0` divergence `rt_font_load_bytes\truntime_core_host_services.c,runtime_font.c` (`runtime_symbols_scanned=2009`, `runtime_symbol_lane_divergence_new=1`), zero divergence from PBKDF2 additions.
 - Status remains `open` for the hosted `src/runtime` twins of baremetal TLS1.3/Ed25519 symbols and unused `rt_simd_*_row_u32` rows.
+
+## Update 2026-12-17 (plan2 a13-a6-externs — blocked on `crypto_security_review`)
+
+- **Decision (no code landed):** per the repo's pure-Simple rule, pure-Simple crypto providers (`src/lib/common/crypto/{hkdf,x25519,ed25519}.spl`) are preferred over adding new hosted C/Rust twins; no new C or Rust crypto was written.
+- **Caller census:** `rt_tls13_hkdf_*` and `rt_tls13_x25519_*` are used only in SimpleOS baremetal (`src/os/tls13`, `src/os/apps/sshd`, `src/lib/nogc_async_mut_noalloc/tls/hkdf.spl`, backed by arch boot C); `rt_ed25519_sign_seed` is referenced in hosted `src/lib/common/crypto/signature_sffi.spl:72,214` (fails closed with `E-SFFI-017` when no provider; hosted native link would hit an undefined symbol); `rt_simd_*_row_u32` are Rust interpreter rows referenced by `scripts/check/check-cpu-simd-engine2d-evidence.shs`, so not deleted blind.
+- **Status & blocker (`crypto_security_review`, `review`):** marked `blocked` in `doc/08_tracking/bug/db/native_jit_crypto_tls13_pbkdf2_no_extern_c_implementation.sdn`. Target: `src/lib/common/crypto/signature_sffi.spl`. Resume condition: Fable crypto security review of the hosted provider choice (pure-Simple vs. new hosted C/Rust twins; `rt_tls13_*` stays out of JIT pending review), followed by a native link proof on a redeployed binary.
