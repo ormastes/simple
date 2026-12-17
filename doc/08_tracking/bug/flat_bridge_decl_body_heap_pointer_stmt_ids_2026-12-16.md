@@ -56,7 +56,7 @@ live stmt index, instead of silently converting the body to `NilLit`s.
 - `decl_fn` now calls `ast_decl_body_ids_check` (`decl_nodes.spl`), which
   panics with `decl_fn <name>: body element <v> is not a stmt id (stmt arena
   len <n>); refusing to drop the body` for any element `< 0` or
-  `>= stmt_arena_len()` (new accessor in `core/ast_stmt.spl`). Spec:
+  `>= stmt_count()` (the counter `stmt_alloc` uses; the former `stmt_arena_len()` accessor was removed). Spec:
   `test/01_unit/compiler/frontend/decl_body_stmt_id_guard_spec.spl`.
 - **Scope of the guard:** the failing path is the frontend COMPILED INTO
   `bin/simple` (release 35d9b1fd125) loading the spec's import closure, not
