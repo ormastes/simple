@@ -103,8 +103,65 @@ fn cli_test_child_args(args: [text]) -> [text]:
         i = i + 1
     result
 
+fn _parse_nonnegative_timeout(value: text, default_value: i64) -> i64:
+    val trimmed = value.trim()
+    if trimmed.len() == 0:
+        return default_value
+    for ch in trimmed:
+        if ch < "0" or ch > "9":
+            return default_value
+    val parsed = trimmed.to_int() ?? default_value
+    if parsed < 0:
+        return default_value
+    parsed
+
+# reason: CLI startup policy helper; takes raw argv text list, timeout seconds, and interpreter mode flag
+@allow(primitive_api)
+pub fn cli_outer_timeout_secs_for_args(args: [text], global_timeout_secs: i64, force_interpreter: bool) -> i64:
+    """Resolve outer fault-detection timeout for `bin/simple`.
+
+    In compiled mode when the subcommand is `test`, `simple_test_runner` owns
+    its own `--timeout` budget; only a `--timeout` placed BEFORE `test` acts
+    as an outer `bin/simple` fault watchdog. Under `force_interpreter` or any
+    non-`test` subcommand, preserve `global_timeout_secs`.
+    """
+    if force_interpreter:
+        return global_timeout_secs
+    var pre_subcommand_timeout: i64 = 0
+    var subcommand = ""
+    var i = 0
+    var done = false
+    while i < args.len() and not done:
+        val arg = args[i]
+        if str_eq(arg, "--timeout"):
+            if i + 1 < args.len():
+                pre_subcommand_timeout = _parse_nonnegative_timeout(args[i + 1], pre_subcommand_timeout)
+                i = i + 2
+            else:
+                i = i + 1
+        elif arg.starts_with("--timeout="):
+            pre_subcommand_timeout = _parse_nonnegative_timeout(arg.substring(10), pre_subcommand_timeout)
+            i = i + 1
+        elif (str_eq(cli_internal_flag_action(arg), "skip_next") or
+                str_eq(arg, "--lang") or str_eq(arg, "--backend") or str_eq(arg, "--mode")):
+            if i + 1 < args.len():
+                i = i + 2
+            else:
+                i = i + 1
+        elif str_eq(arg, "--"):
+            done = true
+        elif not arg.starts_with("-"):
+            subcommand = arg
+            done = true
+        else:
+            i = i + 1
+    if str_eq(subcommand, "test"):
+        return pre_subcommand_timeout
+    global_timeout_secs
+
 export str_eq,
     CLI_STATIC_FAST_PATH_NONE, CLI_STATIC_FAST_PATH_HELP, CLI_STATIC_FAST_PATH_VERSION,
     cli_static_fast_path_kind,
     CLI_USAGE_ERROR_EXIT_CODE, cli_dispatch_fallthrough_exit_code,
-    cli_internal_flag_action, cli_test_child_args
+    cli_internal_flag_action, cli_test_child_args,
+    cli_outer_timeout_secs_for_args
