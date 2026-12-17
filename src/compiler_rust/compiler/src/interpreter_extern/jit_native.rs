@@ -5,7 +5,7 @@
 //! tier promotion time to compile functions to native code.
 
 use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use crate::codegen::execution_manager::ExecutionManager;
 use crate::codegen::local_execution::{LocalExecutionManager, JitBackend};
@@ -15,13 +15,31 @@ use crate::mir::lower_to_mir;
 use crate::value::Value;
 use simple_parser::Parser;
 
-pub(super) static JIT_INSTANCES: LazyLock<Mutex<HashMap<i64, LocalExecutionManager>>> =
+pub(super) static JIT_INSTANCES: LazyLock<Mutex<HashMap<i64, Arc<Mutex<LocalExecutionManager>>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub(super) fn get_jit_instance(handle: i64) -> Option<Arc<Mutex<LocalExecutionManager>>> {
+    JIT_INSTANCES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&handle)
+        .cloned()
+}
+
+pub(super) fn lock_jit_instance(
+    handle: i64,
+    symbol: &str,
+) -> Result<Arc<Mutex<LocalExecutionManager>>, String> {
+    get_jit_instance(handle).ok_or_else(|| format!("{symbol}: invalid JIT handle {handle}"))
+}
 
 static NEXT_HANDLE: LazyLock<Mutex<i64>> = LazyLock::new(|| Mutex::new(1));
 
 pub(crate) fn cleanup_handle(handle: i64) -> i64 {
-    JIT_INSTANCES.lock().unwrap().remove(&handle);
+    JIT_INSTANCES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&handle);
     super::jit_jir::forget_handle(handle);
     0
 }
@@ -54,7 +72,7 @@ fn text_arg<'a>(args: &'a [Value], index: usize, symbol: &str) -> Result<&'a str
 }
 
 fn require_jit_handle(handle: i64, symbol: &str) -> Result<(), CompileError> {
-    if JIT_INSTANCES.lock().unwrap().contains_key(&handle) {
+    if get_jit_instance(handle).is_some() {
         Ok(())
     } else {
         Err(CompileError::runtime(format!("{symbol}: invalid JIT handle {handle}")))
@@ -67,7 +85,10 @@ pub fn rt_jit_create(_args: &[Value]) -> Result<Value, CompileError> {
     match LocalExecutionManager::new(JitBackend::Cranelift) {
         Ok(em) => {
             let handle = next_handle();
-            JIT_INSTANCES.lock().unwrap().insert(handle, em);
+            JIT_INSTANCES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(handle, Arc::new(Mutex::new(em)));
             Ok(Value::Int(handle))
         }
         Err(_) => Ok(Value::Int(-1)),
@@ -88,7 +109,10 @@ pub fn rt_jit_create_for_target(args: &[Value]) -> Result<Value, CompileError> {
     match LocalExecutionManager::for_target(target) {
         Ok(em) => {
             let handle = next_handle();
-            JIT_INSTANCES.lock().unwrap().insert(handle, em);
+            JIT_INSTANCES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(handle, Arc::new(Mutex::new(em)));
             Ok(Value::Int(handle))
         }
         Err(_) => Ok(Value::Int(-1)),
@@ -115,13 +139,9 @@ fn arch_name_to_target(name: &str) -> Option<simple_common::target::Target> {
 /// Returns the backend name ("cranelift-jit" or "llvm-jit") for a JIT instance.
 pub fn rt_jit_backend_name(args: &[Value]) -> Result<Value, CompileError> {
     let handle = int_arg(args, 0, "rt_jit_backend_name")?;
-    let instances = JIT_INSTANCES.lock().unwrap();
-    match instances.get(&handle) {
-        Some(em) => Ok(Value::text(em.backend_name().to_string())),
-        None => Err(CompileError::runtime(format!(
-            "rt_jit_backend_name: invalid JIT handle {handle}"
-        ))),
-    }
+    let instance = lock_jit_instance(handle, "rt_jit_backend_name").map_err(CompileError::runtime)?;
+    let em = instance.lock().unwrap();
+    Ok(Value::text(em.backend_name().to_string()))
 }
 
 /// rt_jit_compile_source(handle: i64, source: text) -> text
@@ -144,15 +164,8 @@ pub fn rt_jit_compile_source(args: &[Value]) -> Result<Value, CompileError> {
         Err(e) => return Ok(Value::text(format!("mir: {:?}", e))),
     };
 
-    let mut instances = JIT_INSTANCES.lock().unwrap();
-    let em = match instances.get_mut(&handle) {
-        Some(j) => j,
-        None => {
-            return Err(CompileError::runtime(format!(
-                "rt_jit_compile_source: invalid JIT handle {handle}"
-            )))
-        }
-    };
+    let instance = lock_jit_instance(handle, "rt_jit_compile_source").map_err(CompileError::runtime)?;
+    let mut em = instance.lock().unwrap();
     match em.compile_module(&mir_module) {
         Ok(_) => Ok(Value::text(String::new())),
         Err(e) => Ok(Value::text(format!("codegen: {}", e))),
@@ -166,15 +179,8 @@ pub fn rt_jit_call_i64(args: &[Value]) -> Result<Value, CompileError> {
     let name = text_arg(args, 1, "rt_jit_call_i64")?;
     let arg0 = int_arg(args, 2, "rt_jit_call_i64")?;
 
-    let instances = JIT_INSTANCES.lock().unwrap();
-    let em = match instances.get(&handle) {
-        Some(j) => j,
-        None => {
-            return Err(CompileError::runtime(format!(
-                "rt_jit_call_i64: invalid JIT handle {handle}"
-            )))
-        }
-    };
+    let instance = lock_jit_instance(handle, "rt_jit_call_i64").map_err(CompileError::runtime)?;
+    let em = instance.lock().unwrap();
 
     match em.execute(name, &[arg0]) {
         Ok(v) => Ok(Value::Int(v)),
@@ -190,15 +196,8 @@ pub fn rt_jit_call_void(args: &[Value]) -> Result<Value, CompileError> {
     let handle = int_arg(args, 0, "rt_jit_call_void")?;
     let name = text_arg(args, 1, "rt_jit_call_void")?;
 
-    let instances = JIT_INSTANCES.lock().unwrap();
-    let em = match instances.get(&handle) {
-        Some(j) => j,
-        None => {
-            return Err(CompileError::runtime(format!(
-                "rt_jit_call_void: invalid JIT handle {handle}"
-            )))
-        }
-    };
+    let instance = lock_jit_instance(handle, "rt_jit_call_void").map_err(CompileError::runtime)?;
+    let em = instance.lock().unwrap();
 
     match em.execute(name, &[]) {
         Ok(v) => Ok(Value::Int(v)),
@@ -216,15 +215,8 @@ pub fn rt_jit_call_i64_i64(args: &[Value]) -> Result<Value, CompileError> {
     let arg0 = int_arg(args, 2, "rt_jit_call_i64_i64")?;
     let arg1 = int_arg(args, 3, "rt_jit_call_i64_i64")?;
 
-    let instances = JIT_INSTANCES.lock().unwrap();
-    let em = match instances.get(&handle) {
-        Some(j) => j,
-        None => {
-            return Err(CompileError::runtime(format!(
-                "rt_jit_call_i64_i64: invalid JIT handle {handle}"
-            )))
-        }
-    };
+    let instance = lock_jit_instance(handle, "rt_jit_call_i64_i64").map_err(CompileError::runtime)?;
+    let em = instance.lock().unwrap();
 
     match em.execute(name, &[arg0, arg1]) {
         Ok(v) => Ok(Value::Int(v)),
@@ -239,15 +231,8 @@ pub fn rt_jit_has_function(args: &[Value]) -> Result<Value, CompileError> {
     let handle = int_arg(args, 0, "rt_jit_has_function")?;
     let name = text_arg(args, 1, "rt_jit_has_function")?;
 
-    let instances = JIT_INSTANCES.lock().unwrap();
-    let em = match instances.get(&handle) {
-        Some(j) => j,
-        None => {
-            return Err(CompileError::runtime(format!(
-                "rt_jit_has_function: invalid JIT handle {handle}"
-            )))
-        }
-    };
+    let instance = lock_jit_instance(handle, "rt_jit_has_function").map_err(CompileError::runtime)?;
+    let em = instance.lock().unwrap();
 
     Ok(Value::Bool(em.has_function(name)))
 }

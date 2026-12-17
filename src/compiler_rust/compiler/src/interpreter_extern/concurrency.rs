@@ -1365,6 +1365,7 @@ mod tests {
 
     #[test]
     fn checked_recv_and_try_recv_distinguish_present_empty_closed_and_null() {
+        let _guard = lock_test_registry();
         clear_concurrency_registries();
         let id = match rt_channel_new_bounded(&[Value::Int(3)]).expect("bounded channel") {
             Value::Int(id) => id,
