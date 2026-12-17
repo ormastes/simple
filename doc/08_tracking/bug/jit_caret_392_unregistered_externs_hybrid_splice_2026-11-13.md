@@ -1,7 +1,7 @@
 # Caret JIT run splices 392 externs through the interpreter (unregistered JIT symbols)
 
 - **Filed:** 2026-11-13
-- **Status:** wait-verify (392 -> 309 after waves 1-3; 309 -> 53 after wave 4; 2026-12-07 wave 5 partial: `@when` platform_event gating + 45 `RUNTIME_SYMBOL_NAMES` added, manifest missing 55 -> 10; 2026-12-08 ARM64: `event_backend_matrix_spec.spl` 8/8 PASS, `platform_event_host_cfg_prune_spec.spl` 1/1 PASS; awaiting seed rebuild + `linux_machine_policy_owner_v1.spl` `getpid` HIR fix + live `llm_caret` JIT run).
+- **Status:** verification_pending (2026-12-17 linux_aarch64: fixed all 4 `getpid` HIR collisions, manifest check 0 missing / 2441 names, `extern_drift_tests` 3/3; live `llm_caret --help` clears `getpid` with 0 `hybrid-interp-splice` / 0 `[jit-fallback]` but exits 1 on seed HIR `E1003` cross-module `Result` TypeId mismatch).
 - **Related:** `doc/05_design/compiler/jit/jit_trait_dispatch_and_cross_module_link.md` (row 5)
 
 ## Symptom
@@ -568,3 +568,19 @@ kind = regular, with the 80-byte buffer. Still not probed:
 - `rt_arm_array_*`
 - `rt_debug_exit_success`
 - the V4 reserve / linux-group stream scalars
+
+
+## 2026-12-17 Verification (`linux_aarch64`, `carbon-p2w4`)
+
+- **Source SHA:** `9b4f461d5d9ab2ed55ca5d013fa1585342665f9d`
+- **Code changes:** Qualified `sysinfo_ops.{getpid as sys_getpid}` in `linux_machine_policy_owner_v1.spl`, `linux_fresh_epoch_population_v1.spl`, `host_service_auth_setup_v1.spl`, and `host_identity_store_linux_v1.spl` to eliminate `[compiler_cross_module_private_symbol_collision]` on `getpid`.
+- **Verified checks:**
+  - Syntax check (`simple-seed-tip run --mode=interpreter src/app/check/main.spl --syntax-only`): 0 errors across the 6 modified/checked `src/` files
+  - `test/01_unit/lib/io/host_identity_store_leaf_v1_spec.spl`: 2 passed, 0 failed
+  - `test/01_unit/lib/container/linux_fresh_epoch_helper_environment_v1_spec.spl`: 3 passed, 0 failed
+  - `test/02_integration/ui/event_backend_matrix_spec.spl`: 8 passed, 0 failed
+  - `test/01_unit/lib/nogc_async_mut/io/platform_event_host_cfg_prune_spec.spl`: 1 passed, 0 failed
+  - `sh scripts/check/check-jit-runtime-symbol-manifest.shs`: PASS — 154 codegen file(s) and 384 runtime file(s) checked (2441 manifest names, 0 missing)
+  - Cargo `extern_drift_tests`: 3 passed, 0 failed
+- **Remaining blocker (held `verification_pending`):**
+  - `simple-seed-tip run src/app/llm_caret/main.spl --help` now reports 0 `getpid` collisions, 0 `hybrid-interp-splice`, and 0 `[jit-fallback]`, but fails (`exit 1`) in Rust seed HIR lowering with `Unsupported feature: error[E1003]` cross-module `Result` TypeId mismatch (`Result (type #60076) vs Result (type #55141)`) in `distributed_operation_journal_replay_v3.spl:63-65` and early-return `?` in `host_runtime_exec_begin_v3.spl:180-184` and `host_runtime_exec_no_begin_cancel_owner_v3.spl:164-170`.

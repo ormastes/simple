@@ -1,12 +1,12 @@
 # Absolute paths are mishandled in opposite directions by `native-build --entry` and `simple test` -- 2026-08-09
 
-**Status:** FIX IMPLEMENTED, VERIFICATION PENDING — projected from `bug_db.sdn` status `fix-implemented-verification-pending` on 2026-12-11; this record had no Status line.
+**Status:** CLOSED (2026-12-17, linux_aarch64, common; Stage-2 LLVM native-build relative/absolute byte-identical ELFs PASS + Half 2 runner/boundary/cache specs & Cargo tests PASS)
 ## Open 2026-09-16 — needs owner triage
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-## Status: RESOLVED (Half 1 implemented 2026-08-16; admitted Stage 2/4 verification pending. Half 2 resolved 2026-11-25 — see "Half 2 resolution (2026-11-25)" below: fail-closed classification and absolute-path handling verified on Windows, app-twin manifest-coverage gap fixed, regression coverage added.)
+## Status: CLOSED (Half 1 + Half 2 verified 2026-12-17 on linux_aarch64; Stage-2 LLVM `--entry` relative/absolute byte-identical ELFs PASS and `test` fail-closed + boundary specs PASS)
 
 Two CLI entry points disagree about absolute paths, and they fail in *opposite*
 ways. Anyone who hits one will eventually hit the other, so both halves are
@@ -228,3 +228,19 @@ Verified on `origin/release/1.0.0` HEAD (`38265c7f249`):
 
 Both halves RESOLVED: Half 1 by the 2026-08-16 containment (stands as-is),
 Half 2 by PR #11547.
+
+
+## 2026-12-17 Verification (`linux_aarch64`, `carbon-p2w4`)
+
+- **Source SHA:** `9b4f461d5d9ab2ed55ca5d013fa1585342665f9d`
+- **Half 1 (`native-build --entry` relative vs absolute):**
+  - `stage2-admitted-9320c88e/simple native-build --backend llvm` compiled `test/01_unit/lib/hardware/link_mux/mux_probe.spl` via relative and absolute `--entry` paths into byte-identical 121,520 B ARM64 ELFs (sha256 `97418efa4619510647c5e2c2456b7644ec0c554211c76a303ae97f0f054508a3`), both executing `MUX PROBE: ALL PASS` (exit 0).
+  - `test/01_unit/compiler/driver/driver_source_loading_spec.spl`: examples 1-5 (explicit native entry paths) PASS (7/10 overall; 3 unrelated `src/lib` vs `src/std` path aliases).
+- **Half 2 (`simple test` relative vs absolute and fail-closed zero-example runs):**
+  - `test/01_unit/app/argv_entry_script_suffix_heuristic_class_spec.spl`: 6/6 PASS via relative path (`exit 0`) and 6/6 PASS via `/tmp/carbon-p2w4-20261217/...` absolute path (`exit 0`); missing absolute path returned `exit 1`; empty absolute dir returned `exit 1`.
+  - `test/02_integration/app/test_runner_cached_discovery_prefix_spec.spl`: 3/3 PASS
+  - `test/01_unit/app/test_runner_new/discovery_path_boundary_spec.spl`: 8/8 PASS
+  - `test/01_unit/app/test_runner_new/runner_files_filters_spec.spl`: 65/65 PASS
+  - `test/01_unit/app/tooling/test_runner_outcome_classification_spec.spl`: 3/3 PASS
+  - Cargo: `cli::test_runner::result_cache::tests` 10/10 PASS; `cli::basic::tests --test-threads=1` 29/29 PASS.
+- Both halves confirmed on `linux_aarch64`; bug closed (`common`).
