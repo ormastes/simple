@@ -1142,7 +1142,9 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_channel_send", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_channel_send_checked", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_channel_recv", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_channel_recv_checked", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_channel_try_recv", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_channel_try_recv_checked", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_channel_recv_timeout", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_channel_close", &[I64], &[]),
     RuntimeFuncSpec::new("rt_channel_is_closed", &[I64], &[I64]),
@@ -4244,6 +4246,8 @@ mod tests {
         assert_eq!(tier_of("rt_channel_new"), Async);
         assert_eq!(tier_of("rt_channel_new_bounded"), Async);
         assert_eq!(tier_of("rt_channel_send_checked"), Async);
+        assert_eq!(tier_of("rt_channel_recv_checked"), Async);
+        assert_eq!(tier_of("rt_channel_try_recv_checked"), Async);
         assert_eq!(tier_of("rt_executor_start"), Async);
         assert_eq!(tier_of("rt_thread_spawn_isolated"), Async);
         assert_eq!(tier_of("rt_generator_new"), Async);
@@ -4698,6 +4702,16 @@ mod tests {
         assert_eq!(send_checked.params, [I64, I64]);
         assert_eq!(send_checked.returns, [I64]);
         assert_eq!(send_checked.tier(), RuntimeFuncTier::Async);
+
+        let recv_checked = spec_for("rt_channel_recv_checked").expect("checked channel recv runtime spec");
+        assert_eq!(recv_checked.params, [I64, I64]);
+        assert_eq!(recv_checked.returns, [I64]);
+        assert_eq!(recv_checked.tier(), RuntimeFuncTier::Async);
+
+        let try_recv_checked = spec_for("rt_channel_try_recv_checked").expect("checked channel try_recv runtime spec");
+        assert_eq!(try_recv_checked.params, [I64, I64]);
+        assert_eq!(try_recv_checked.returns, [I64]);
+        assert_eq!(try_recv_checked.tier(), RuntimeFuncTier::Async);
     }
 
     #[test]
