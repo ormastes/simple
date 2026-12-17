@@ -555,6 +555,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     // Dict operations
     // =========================================================================
     RuntimeFuncSpec::new("rt_dict_new", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_dict_copy", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_dict_set", &[I64, I64, I64], &[I8]),
     RuntimeFuncSpec::new("rt_dict_get", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_dict_get_i64_raw", &[I64, I64], &[I64]),

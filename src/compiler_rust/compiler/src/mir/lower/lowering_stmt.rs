@@ -1091,14 +1091,24 @@ impl<'a> MirLowerer<'a> {
                                     .type_registry
                                     .and_then(|tr| tr.get_array_element(target.ty).or_else(|| tr.get_array_element(ty)))
                                     .is_some();
+                            let dict_type = |t: TypeId| {
+                                self.type_registry
+                                    .and_then(|tr| tr.get(t))
+                                    .is_some_and(|ht| matches!(ht, HirType::Dict { .. }))
+                            };
+                            let is_dict_place = !is_array_place
+                                && !handed_over
+                                && Self::hir_expr_is_place(&value.kind)
+                                && (dict_type(target.ty) || dict_type(ty));
                             released_source_settled |= is_array_place;
-                            let val_reg = if is_array_place {
+                            let val_reg = if is_array_place || is_dict_place {
+                                let copy_fn = if is_dict_place { "rt_dict_copy" } else { "rt_array_copy" };
                                 self.with_func(|func, current_block| {
                                     let dest = func.new_vreg();
                                     let block = func.block_mut(current_block).unwrap();
                                     block.instructions.push(MirInst::Call {
                                         dest: Some(dest),
-                                        target: CallTarget::from_name("rt_array_copy"),
+                                        target: CallTarget::from_name(copy_fn),
                                         args: vec![val_reg],
                                     });
                                     dest
