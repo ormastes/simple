@@ -70,6 +70,53 @@ fn hm_module_symbol_name(module: HirModule, sym_id: i64) -> text:
         return sym.name
     ""
 
+# The by-path owner alias a type method is also registered under, or "" when
+# the path owner is empty, equals the symbol owner, or the symbol names an
+# explicit owner. Shared by _register_owner_method_aliases and the deferred
+# trait-impl rows of HmProjectTypeIndexV1, so both register the same keys.
+fn hm_owner_method_alias_path_v1(module: HirModule, sym_id: i64, owner: text) -> text:
+    val by_path = hm_canonical_owner_text(module.path)
+    if by_path == "" or by_path == owner:
+        return ""
+    if val sym = module.symbols.get_symbol_raw(sym_id):
+        if hm_symbol_explicit_owner(sym) != "":
+            return ""
+    by_path
+
+# One project-wide trait-method row: the key register_project_type_methods
+# writes and the method names it maps to.
+struct HmProjectTraitEntryV1:
+    key: text
+    names: [text]
+
+# A trait impl whose trait key was not yet in the project trait map when its
+# module was registered. When the key arrives, each trait method is registered
+# for `type_name` under `owner` (and `alias` when non-empty), exactly as
+# _register_owner_method_aliases does with no method symbol.
+struct HmPendingTraitImplV1:
+    trait_key: text
+    owner: text
+    alias: text
+    type_name: text
+
+# The project trait rows of one module, in the order register_project_type_methods
+# writes them (a later write of the same key wins).
+fn hm_project_trait_entries_v1(pm: HirModule) -> [HmProjectTraitEntryV1]:
+    var out: [HmProjectTraitEntryV1] = []
+    val pm_owner = hm_module_owner_name(pm)
+    val pm_path_owner = hm_canonical_owner_text(pm.path)
+    for hir_trait in pm.traits.values():
+        val t_names = hm_trait_method_names(hir_trait)
+        val t_owner = hm_module_symbol_owner(pm, hir_trait.symbol.id, pm_owner)
+        out.push(HmProjectTraitEntryV1(key: "{t_owner}::{hir_trait.name}", names: t_names))
+        if pm_path_owner != "" and pm_path_owner != t_owner:
+            var explicit_owner = ""
+            if val sym = pm.symbols.get_symbol_raw(hir_trait.symbol.id):
+                explicit_owner = hm_symbol_explicit_owner(sym)
+            if explicit_owner == "":
+                out.push(HmProjectTraitEntryV1(key: "{pm_path_owner}::{hir_trait.name}", names: t_names))
+    out
+
 fn hm_trait_method_names(hir_trait: HirTrait) -> [text]:
     var names: [text] = []
     for m in hir_trait.methods:
@@ -1298,7 +1345,35 @@ impl HmInferContext:
         val exact_key = "{owner}::{type_name}::{method_name}"
         if self.declared_type_methods.contains_key(exact_key):
             return self.declared_type_methods[exact_key]
+        if self.project_layer.declared_type_methods.contains_key(exact_key):
+            return self.project_layer.declared_type_methods[exact_key]
         false
+
+    # Project-layer read-through (HmProjectTypeLayerV1): local table first.
+    fn _enum_known_v1(key: text) -> bool:
+        self.declared_enums_known.contains_key(key) or self.project_layer.declared_enums_known.contains_key(key)
+
+    fn _enum_variant_known_v1(key: text) -> bool:
+        self.declared_enum_variants.contains_key(key) or self.project_layer.declared_enum_variants.contains_key(key)
+
+    fn _owner_module_loaded_v1(key: text) -> bool:
+        self.loaded_owner_modules.contains_key(key) or self.project_layer.loaded_owner_modules.contains_key(key)
+
+    fn _type_method_symbol_known_v1(key: text) -> bool:
+        self.declared_type_method_symbols.contains_key(key) or self.project_layer.declared_type_method_symbols.contains_key(key)
+
+    fn _type_method_symbol_at_v1(key: text) -> i64:
+        if self.declared_type_method_symbols.contains_key(key):
+            return self.declared_type_method_symbols[key]
+        self.project_layer.declared_type_method_symbols[key]
+
+    fn _type_field_known_v1(key: text) -> bool:
+        self.declared_type_fields.contains_key(key) or self.project_layer.declared_type_fields.contains_key(key)
+
+    fn _type_field_at_v1(key: text) -> HirType:
+        if self.declared_type_fields.contains_key(key):
+            return self.declared_type_fields[key]
+        self.project_layer.declared_type_fields[key]
 
     me _record_module_owner_aliases(module: HirModule):
         val by_name = hm_canonical_owner_text(module.name)
@@ -1316,30 +1391,26 @@ impl HmInferContext:
             self.declared_type_method_symbols["{sym_id}::{method_name}"] = method_sym_id
             if type_name != "":
                 self.declared_type_method_symbols["{owner}::{type_name}::{method_name}"] = method_sym_id
-        val by_path = hm_canonical_owner_text(module.path)
-        if by_path != "" and by_path != owner:
-            var explicit_owner = ""
-            if val sym = module.symbols.get_symbol_raw(sym_id):
-                explicit_owner = hm_symbol_explicit_owner(sym)
-            if explicit_owner == "":
-                self.register_type_method_owner(by_path, type_name, method_name)
-                if method_sym_id >= 0 and type_name != "":
-                    self.declared_type_method_symbols["{by_path}::{type_name}::{method_name}"] = method_sym_id
+        val by_path = hm_owner_method_alias_path_v1(module, sym_id, owner)
+        if by_path != "":
+            self.register_type_method_owner(by_path, type_name, method_name)
+            if method_sym_id >= 0 and type_name != "":
+                self.declared_type_method_symbols["{by_path}::{type_name}::{method_name}"] = method_sym_id
 
     fn has_known_enum_variants(sym_id: i64, owner: text, enum_name: text) -> bool:
         if owner != "" and enum_name != "":
-            if self.declared_enums_known.contains_key("{owner}::{enum_name}"):
+            if self._enum_known_v1("{owner}::{enum_name}"):
                 return true
         val is_ext = self.external_type_symbols.contains_key(sym_id) and self.external_type_symbols[sym_id]
         if is_ext:
             return false
-        self.declared_enums_known.contains_key("{sym_id}")
+        self._enum_known_v1("{sym_id}")
 
     fn enum_has_variant(sym_id: i64, owner: text, enum_name: text, variant_name: text) -> bool:
         if owner != "" and enum_name != "":
-            if self.declared_enums_known.contains_key("{owner}::{enum_name}"):
-                return self.declared_enum_variants.contains_key("{owner}::{enum_name}::{variant_name}")
-        self.declared_enum_variants.contains_key("{sym_id}::{variant_name}")
+            if self._enum_known_v1("{owner}::{enum_name}"):
+                return self._enum_variant_known_v1("{owner}::{enum_name}::{variant_name}")
+        self._enum_variant_known_v1("{sym_id}::{variant_name}")
 
     me _register_owner_enum_variants(module: HirModule, hir_enum: HirEnum):
         val mod_owner = hm_module_owner_name(module)
@@ -1383,6 +1454,12 @@ impl HmInferContext:
                 self.declared_type_fields["{by_path}::{type_name}::{field_name}"] = field_ty
 
     me register_module_type_methods_with_traits(module: HirModule, project_trait_methods: Dict<text, [text]>):
+        val _pending = self.register_module_type_methods_pending_v1(module, project_trait_methods)
+
+    # Registers like register_module_type_methods_with_traits and returns the
+    # trait impls whose trait key is not (yet) in `project_trait_methods`.
+    me register_module_type_methods_pending_v1(module: HirModule, project_trait_methods: Dict<text, [text]>) -> [HmPendingTraitImplV1]:
+        var pending: [HmPendingTraitImplV1] = []
         self._record_module_owner_aliases(module)
         val mod_owner = hm_module_owner_name(module)
         val by_path = hm_canonical_owner_text(module.path)
@@ -1434,8 +1511,14 @@ impl HmInferContext:
                                     if project_trait_methods.contains_key(trait_key):
                                         for tm_name in project_trait_methods[trait_key]:
                                             self._register_owner_method_aliases(module, sym_id.id, target_name, tm_name, -1)
+                                    else:
+                                        val impl_owner = hm_module_symbol_owner(module, sym_id.id, mod_owner)
+                                        pending.push(HmPendingTraitImplV1(trait_key: trait_key, owner: impl_owner,
+                                            alias: hm_owner_method_alias_path_v1(module, sym_id.id, impl_owner),
+                                            type_name: target_name))
                                 case _: pass
                 case _: pass
+        pending
 
     me register_module_type_methods(module: HirModule):
         val empty_traits: Dict<text, [text]> = {}
@@ -1444,18 +1527,8 @@ impl HmInferContext:
     me register_project_type_methods(project_modules: Dict<text, HirModule>):
         var project_trait_methods: Dict<text, [text]> = {}
         for pm in project_modules.values():
-            val pm_owner = hm_module_owner_name(pm)
-            val pm_path_owner = hm_canonical_owner_text(pm.path)
-            for hir_trait in pm.traits.values():
-                val t_names = hm_trait_method_names(hir_trait)
-                val t_owner = hm_module_symbol_owner(pm, hir_trait.symbol.id, pm_owner)
-                project_trait_methods["{t_owner}::{hir_trait.name}"] = t_names
-                if pm_path_owner != "" and pm_path_owner != t_owner:
-                    var explicit_owner = ""
-                    if val sym = pm.symbols.get_symbol_raw(hir_trait.symbol.id):
-                        explicit_owner = hm_symbol_explicit_owner(sym)
-                    if explicit_owner == "":
-                        project_trait_methods["{pm_path_owner}::{hir_trait.name}"] = t_names
+            for entry in hm_project_trait_entries_v1(pm):
+                project_trait_methods[entry.key] = entry.names
         for pm in project_modules.values():
             self.register_module_type_methods_with_traits(pm, project_trait_methods)
 
@@ -1484,7 +1557,7 @@ impl HmInferContext:
             self.symbol_owners[sym.id.id] = effective_owner
             val is_type_decl = (sym.kind == SymbolKind.Struct or sym.kind == SymbolKind.Class or sym.kind == SymbolKind.Enum)
             if is_type_decl and not local_type_ids.contains_key(sym.id.id):
-                val owner_loaded = explicit_owner != "" and (explicit_owner == mod_owner or self.loaded_owner_modules.contains_key(explicit_owner))
+                val owner_loaded = explicit_owner != "" and (explicit_owner == mod_owner or self._owner_module_loaded_v1(explicit_owner))
                 if not owner_loaded:
                     self.external_type_symbols[sym.id.id] = true
                 else:
