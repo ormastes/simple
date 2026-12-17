@@ -35,3 +35,9 @@ target: macOS `/etc` normally resolves through a symlink, so a separate trusted
 canonical Mac root must be selected before a Mac issued-entrypoint claim.
 Until this passes, issued entrypoints remain source drafts and must not receive
 privileged credentials or state access.
+
+## Verification 2026-12-17 (`P5A-W7`, `c649bed9055`)
+
+- Fixed `_host_segments_valid_v1` in `src/app/build/host_path_policy.spl` (`seg.chars()` -> `seg.substring(j, j + 1)`).
+- `SEED-8056804`: `test/01_unit/app/build/scheduler/dist_build_issued_root_authority_spec.spl` (`3/3 PASS`) and `test/02_integration/app/build/dist_build_issued_root_authority_native_spec.spl` (`2/2 PASS`).
+- Status: `closed`.
