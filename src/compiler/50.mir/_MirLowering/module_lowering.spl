@@ -430,6 +430,17 @@ impl MirLowering:
         var visit_budget: [i64] = [256]
         self.infer_unfolded_static_expr_type_bounded(expr, 0, visit_budget)
 
+    fn canonical_module_owner_v1(owner: text) -> text:
+        if owner == "":
+            return self.current_module_id
+        if self.current_module_id != "" and self.current_module_path != "":
+            if owner == self.current_module_path:
+                return self.current_module_id
+            if (self.current_module_path_owner != "" and
+                mir_layout_canonical_module_name(owner) == self.current_module_path_owner):
+                return self.current_module_id
+        owner
+
     me infer_unfolded_static_expr_type_bounded(expr: HirExpr, depth: i64, visit_budget: [i64]) -> MirType?:
         """Recover a scalar static type without guessing that an expression is text.
 
@@ -438,7 +449,7 @@ impl MirLowering:
         the HIR operands establish are admissible here; unknown expressions
         keep the existing explicit-annotation diagnostic.
         """
-        if depth > 64 or visit_budget[0] <= 0:
+        if depth > 64 or visit_budget.len() == 0 or visit_budget[0] <= 0:
             return None
         visit_budget[0] = visit_budget[0] - 1
         if val typed = self.static_scalar_type_from_hir(expr.type_):
@@ -823,6 +834,8 @@ pub fn mir_lowering_for_target(symbols: SymbolTable, target_context: MirTargetCo
         unsafe_depth: 0,
         errors: empty_errors,
         current_module_id: "",
+        current_module_path: "",
+        current_module_path_owner: "",
         native_trait_layouts: [],
         native_trait_layout_indices: {},
         native_trait_implementations: [],
@@ -1405,9 +1418,10 @@ impl MirLowering:
                 # them is strictly correct here -- the id is derived from the
                 # key, so folding two spellings of one module onto one key
                 # folds two ids that always denoted the same type.
-                val raw_defining_module = match info.defining_module:
+                val raw_defining_module_0 = match info.defining_module:
                     case Some(value): value
                     case None: ""
+                val raw_defining_module = if raw_defining_module_0 != "": self.canonical_module_owner_v1(raw_defining_module_0) else: ""
                 val defining_module = mir_layout_canonical_module_name(raw_defining_module)
                 if defining_module == "":
                     return symbol
@@ -3354,6 +3368,8 @@ impl MirLowering:
         # Layout demand likewise starts only at this module's provider pass.
         self.provider_layout_demand_end_v1()
         self.current_module_id = mir_layout_canonical_module_name(module.name)
+        self.current_module_path = module.path
+        self.current_module_path_owner = if module.path != "": mir_layout_canonical_module_name(module.path) else: ""
         self.mcdc_next_runtime_id = 1
         # SIMPLE_ENUM_REG_TRACE=1 progression receipt (cycle-54/55 MIR livelock
         # localization): brackets every module's lowering so the next failing
@@ -4665,7 +4681,7 @@ impl MirLowering:
         if val symbol_info = self.symbols.get_symbol_raw(sym_id):
             if val defining_module = symbol_info.defining_module:
                 if defining_module != "":
-                    global_owner = defining_module
+                    global_owner = self.canonical_module_owner_v1(defining_module)
         val global_link_name = mir_global_storage_name(global_owner, const_.name)
         if sym_id >= 0:
             self.global_symbol_ids[sym_id] = true
@@ -4825,7 +4841,7 @@ impl MirLowering:
             if val runtime_symbol_info = self.symbols.get_symbol_raw(const_.symbol.id):
                 if val runtime_defining_module = runtime_symbol_info.defining_module:
                     if runtime_defining_module != "":
-                        runtime_global_owner = runtime_defining_module
+                        runtime_global_owner = self.canonical_module_owner_v1(runtime_defining_module)
             val runtime_global_link_name = mir_global_storage_name(runtime_global_owner, const_.name)
             val runtime_static = MirStatic(
                 symbol: const_.symbol,
