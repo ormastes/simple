@@ -10,7 +10,7 @@ use compiler.frontend.ast.{Node}
 use compiler.common.dependency.visibility.{Visibility}
 use compiler.loader.module_resolver.types.{ModuleResolver, ResolvedModule, DirectoryManifest, ModulePath, resolvedmodule_file, resolvedmodule_directory}
 use compiler.common.error.{CompileError, ErrorContext}
-use compiler.common.source_root_resolution.{SOURCE_ROOT_STD_FAMILY_ORDER_V1}
+use compiler.common.source_root_resolution.{SOURCE_ROOT_STD_FAMILY_ORDER_V1, source_root_resolve_git_symlink_target_v1, source_root_resolve_git_symlink_dir_v1}
 use compiler.loader.module_resolver.fs_probe.{probe_file_exists, probe_dir_exists, clear_fs_probe_cache}
 use std.log.{debug}
 use std.nogc_sync_mut.path.{join_path as pure_path_join, parent_dir as pure_parent_dir}
@@ -158,8 +158,8 @@ impl ModuleResolver:
                 # This handles cross-project imports declared in simple.sdn
                 if segments[0] != "crate" and segments.len() > 1:
                     val top_dir = path_join2(self.source_root, segments[0])
-                    if probe_dir_exists(top_dir):
-                        match self.resolve_from_base(top_dir, segments[1..], path):
+                    if val Some(resolved_top) = _resolve_dir_or_git_symlink(top_dir):
+                        match self.resolve_from_base(resolved_top, segments[1..], path):
                             Ok(resolved):
                                 self.resolution_cache[cache_key] = Some(resolved)
                                 return Ok(resolved)
@@ -170,8 +170,8 @@ impl ModuleResolver:
                 # e.g., "use examples.browser.*" → project_root/examples/11_advanced/browser/
                 if segments[0] != "crate" and segments.len() > 1:
                     val proj_dir = path_join2(self.project_root, segments[0])
-                    if probe_dir_exists(proj_dir):
-                        match self.resolve_from_base(proj_dir, segments[1..], path):
+                    if val Some(resolved_proj) = _resolve_dir_or_git_symlink(proj_dir):
+                        match self.resolve_from_base(resolved_proj, segments[1..], path):
                             Ok(resolved):
                                 self.resolution_cache[cache_key] = Some(resolved)
                                 return Ok(resolved)
@@ -184,8 +184,8 @@ impl ModuleResolver:
                 # See native_entry_closure_common_import_type_loss_2026-07-27.
                 if segments[0] != "crate" and segments.len() > 1 and SOURCE_ROOT_STD_FAMILY_ORDER_V1.contains(segments[0]):
                     val tier_dir = path_join2(path_join2(self.source_root, "lib"), segments[0])
-                    if probe_dir_exists(tier_dir):
-                        match self.resolve_from_base(tier_dir, segments[1..], path):
+                    if val Some(resolved_tier) = _resolve_dir_or_git_symlink(tier_dir):
+                        match self.resolve_from_base(resolved_tier, segments[1..], path):
                             Ok(resolved):
                                 self.resolution_cache[cache_key] = Some(resolved)
                                 return Ok(resolved)
@@ -235,18 +235,24 @@ impl ModuleResolver:
                 continue
 
             val full = path_join2(dir_path, entry)
-            if probe_dir_exists(full):
+            val resolved_entry_dir = if probe_dir_exists(full):
+                Some(full)
+            elif probe_file_exists(full) and not entry.ends_with(".spl"):
+                source_root_resolve_git_symlink_dir_v1(full)
+            else:
+                None
+            if val Some(dir_target) = resolved_entry_dir:
                 if at_lib_root and is_canonical_tier_v1(entry):
                     continue
 
                 if entry == dotted:
-                    val init_path = path_join2(full, "__init__.spl")
+                    val init_path = path_join2(dir_target, "__init__.spl")
                     if probe_file_exists(init_path):
                         return true
 
                 if dotted.starts_with(prefix):
                     val remaining = dotted.substring(prefix.byte_len(), dotted.byte_len())
-                    if self.pruned_tier_import_exists_v1(full, remaining, false):
+                    if self.pruned_tier_import_exists_v1(dir_target, remaining, false):
                         return true
                 continue
 
@@ -468,31 +474,40 @@ impl ModuleResolver:
         for segment in segments[0..segments.len()-1]:
             val direct = path_join2(current, segment)
 
-            # Check direct path first
-            if path_exists(direct):
-                current = direct
+            # Check direct directory, textual git-symlink directory, or numbered dir fallback
+            var resolved_dir = _resolve_dir_or_git_symlink(direct)
+            if not resolved_dir.?:
+                resolved_dir = self.find_numbered_dir(current, segment)
+            if val Some(next_dir) = resolved_dir:
+                current = next_dir
                 # Check for __init__.spl in each directory
                 val init_path = path_join2(current, "__init__.spl")
                 if file_exists(init_path) and is_file(init_path):
                     # Directory module - continue navigation
                     pass
             else:
-                # Try numbered directory fallback (NN.segment pattern)
-                val numbered = self.find_numbered_dir(current, segment)
-                if numbered.?:
-                    current = numbered ?? current
-                else:
-                    # E1034 - Unresolved Import
-                    return Err(CompileError.semantic_with_context(
-                        "cannot resolve import: module path segment `{segment}` not found; check that the module exists at {direct}",
-                        ErrorContext.empty().with_note("ensure the module file or __init__.spl exists")
-                    ))
+                # E1034 - Unresolved Import
+                return Err(CompileError.semantic_with_context(
+                    "cannot resolve import: module path segment `{segment}` not found; check that the module exists at {direct}",
+                    ErrorContext.empty().with_note("ensure the module file or __init__.spl exists")
+                ))
 
         # Resolve the last segment
         val last = segments[segments.len() - 1]
 
         val dir_path = path_join2(current, last)
-        val init_path = path_join2(dir_path, "__init__.spl")
+        var effective_dir_path = dir_path
+        var symlink_target_file: text? = None
+        if not probe_dir_exists(dir_path) and probe_file_exists(dir_path):
+            match source_root_resolve_git_symlink_target_v1(dir_path):
+                case Some(sym_target):
+                    if probe_dir_exists(sym_target):
+                        effective_dir_path = sym_target
+                    elif probe_file_exists(sym_target) and (sym_target.ends_with(".spl") or sym_target.ends_with(".shs")):
+                        symlink_target_file = Some(sym_target)
+                case None:
+                    pass
+        val init_path = path_join2(effective_dir_path, "__init__.spl")
         val dir_exists = file_exists(init_path) and is_file(init_path)
 
         # Try .spl file
@@ -514,7 +529,15 @@ impl ModuleResolver:
             ))
 
         if file_exists_direct:
+            if val Some(sym_file) = symlink_target_file:
+                return Err(CompileError.semantic_with_context(
+                    "ambiguous import: module `{last}` resolves to both a file and a symlinked file; choose one of {file_path} or {sym_file}",
+                    ErrorContext.empty().with_note("rename or remove one form so the module path is unambiguous")
+                ))
             return Ok(resolvedmodule_file(file_path, original_path.clone()))
+
+        if val Some(sym_file) = symlink_target_file:
+            return Ok(resolvedmodule_file(sym_file, original_path.clone()))
 
         # Try .shs file (Simple shell scripts)
         val ssh_path = path_join2(current, "{last}.shs")
@@ -679,6 +702,14 @@ impl ModuleResolver:
 # ============================================================================
 # Helper Functions (SFFI Wrappers)
 # ============================================================================
+
+fn _resolve_dir_or_git_symlink(path: text) -> text?:
+    """Resolve an existing directory or a textual git-symlink pointing to one."""
+    if probe_dir_exists(path):
+        return Some(path)
+    if probe_file_exists(path):
+        return source_root_resolve_git_symlink_dir_v1(path)
+    None
 
 fn path_join2(a: text, b: text) -> text:
     """Join two path segments."""
