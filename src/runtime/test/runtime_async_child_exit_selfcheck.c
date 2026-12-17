@@ -27,7 +27,7 @@
  * The child is this executable re-executed as `--child <code> <sleep_ms>`.
  * Exit 0 = PASS, 1 = FAIL, 77 = SKIP (backend without the arm).
  */
-#include "async_driver.h"
+#include "../platform/async_driver.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
