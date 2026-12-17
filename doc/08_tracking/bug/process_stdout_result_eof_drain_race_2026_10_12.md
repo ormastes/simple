@@ -34,3 +34,13 @@ Verified on `origin/release/1.0.0` (Linux x86_64):
 - Native-compiled SPL facade execution (`stage2 native-build`) was refused by
   MIR shard admission due to concurrent P3a bootstrap memory pressure. Status
   remains `fix-implemented-verification-pending`.
+
+
+## Closure Verification (2026-12-17, carbon-bugclose-20261217, linux_aarch64)
+
+- Status: **closed** (`fixed`) on `afa7c5aa1e1`.
+- Confirmed PR #3345 (`500914bd6ab`) in `src/lib/nogc_sync_mut/io/process_ops.spl` and `src/runtime/runtime_process.c`.
+- `SEED` (`7822808ad2d75b96`) `--mode=interpreter`:
+  - `test/02_integration/lib/io/process_stdout_state_spec.spl`: `3/3` PASS (`rc=0`)
+  - `test/01_unit/runtime/process/process_stdout_eof_drain_prevention_spec.spl` (added with SPipe manual `doc/06_spec/01_unit/runtime/process/process_stdout_eof_drain_prevention_spec.md`, 0 stubs): `3/3` PASS (`rc=0`)
+- Native C lifecycle harness `sh test/02_integration/runtime/run_process_stdout_lifecycle_native_test.shs`: `posix lifecycle source fixture PASS` (`rc=0` with `CC=clang-23` and `CC=gcc`).
