@@ -189,3 +189,13 @@ the canonical Stage-3 transactions of the sibling rows.
   - `test/01_unit/compiler/mir_opt/ssa_alloca_terminator_use_coverage_spec.spl`: 7/7 PASS
   - `test/01_unit/compiler/mir_opt/ssa_alloca_inline_asm_spec.spl`: 3/3 PASS
 - Pending (`waiting_verify`): rebuild x86_64 Stage-3/Stage-4 pure-Simple compiler and repeat the failing flat-bootstrap shard.
+
+
+## Duplicate Closure (`2026-12-17`, `carbon-p2w2`, `linux_aarch64`, Stage-2 `9320c88e`)
+
+- **Status:** `closed` (disposition: `duplicate` of canonical record `llvm_constants_lost_ret_zero_2026_08_01`, which retains the `x86_64` Stage-3/4 flat-bootstrap revalidation hold).
+- **Evidence (`linux_aarch64`):**
+  - Stage-2 LLVM and Cranelift AOT (`--runtime-bundle core-c-bootstrap`) cross-block text/bool/i64 alloca reassignment probe passed (`rc=0`).
+  - `test/01_unit/compiler/mir_opt/ssa_alloca_store_retention_spec.spl`: `5 total, 5 passed, 0 failed` (`ssa_alloca_store_retention_native_check.spl`: `4 total, 4 passed, 0 failed`).
+  - `test/01_unit/compiler/mir_opt/ssa_alloca_value_return_slotting_spec.spl`: `6 total, 6 passed, 0 failed`.
+  - Companion `ssa_alloca_*` specs (`borrow` 3/3, `terminator_use_coverage` 7/7, `inline_asm` 3/3, `store_retention` 5/5) all passed (`28 total, 28 passed, 0 failed`).
