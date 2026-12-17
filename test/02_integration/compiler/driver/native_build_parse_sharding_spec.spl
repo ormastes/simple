@@ -1,6 +1,7 @@
 use std.spec
 use std.io.{file_exists, file_read}
-use std.io_runtime.{dir_create_all}
+use std.io_runtime.{dir_create_all, dir_remove_all, env_get_opt}
+use app.io.env_ops.{env_set, env_unset}
 use app.io.sysinfo_ops.{getpid}
 
 # Parse sharding across --threads worker processes
@@ -23,36 +24,108 @@ use app.io.sysinfo_ops.{getpid}
 val FIXTURE_ROOT = "test/02_integration/compiler/driver/fixtures/native_build_cache"
 
 extern fn rt_process_run(cmd: text, args: [text]) -> (text, text, i64)
-extern fn rt_env_set(key: text, value: text)
-extern fn rt_env_get(key: text) -> text?
 
-fn run_build(cache_dir: text, fe_dir: text, output: text, sharding: text, fe_cache: text) -> (text, i64):
-    rt_env_set("SIMPLE_FRONTEND_CACHE_DIR", fe_dir)
-    rt_env_set("SIMPLE_PARSE_SHARDING", sharding)
-    rt_env_set("SIMPLE_FRONTEND_CACHE", fe_cache)
-    val old_max = rt_env_get("SIMPLE_PARSE_SHARD_MAX") ?? ""
-    rt_env_set("SIMPLE_PARSE_SHARD_MAX", "2")
-    val (out, err, code) = rt_process_run("bin/simple",
+fn resolve_simple_bin() -> text:
+    val override_bin = env_get_opt("SIMPLE_PARSE_SHARD_BINARY") ?? ""
+    if override_bin != "":
+        return override_bin
+    val simple_bin_env = env_get_opt("SIMPLE_BINARY") ?? ""
+    if simple_bin_env != "":
+        return simple_bin_env
+    "bin/simple"
+
+fn save_opt_env(keys: [text]) -> [(text, text?)]:
+    var saved: [(text, text?)] = []
+    for k in keys:
+        saved = saved.push((k, env_get_opt(k)))
+    saved
+
+fn restore_opt_env(saved: [(text, text?)]):
+    for row in saved:
+        if val prev = row.1:
+            env_set(row.0, prev)
+        else:
+            env_unset(row.0)
+
+fn run_build(simple_bin: text, cache_dir: text, fe_dir: text, output: text, sharding: text, fe_cache: text) -> (text, i64):
+    val saved = save_opt_env([
+        "SIMPLE_BINARY", "SIMPLE_BIN",
+        "SIMPLE_MCDC_MODE", "SIMPLE_MCDC_MODE_ERROR",
+        "SIMPLE_MCDC_INCLUDE", "SIMPLE_MCDC_EXCLUDE",
+        "SIMPLE_COVERAGE", "SIMPLE_RUNTIME_MODE", "SIMPLE_EXECUTION_MODE",
+        "SIMPLE_FRONTEND_CACHE_DIR", "SIMPLE_FRONTEND_CACHE",
+        "SIMPLE_PARSE_SHARD_MAX", "SIMPLE_PARSE_SHARD_WORKER_KB",
+        "SIMPLE_SHARD_RSS_BUDGET_MB", "SIMPLE_SHARD_SMALL_CLOSURE_MAX",
+        "SIMPLE_FILE_WORKERS", "SIMPLE_FILE_FIBERS",
+        "SIMPLE_HIR_SHARDING", "SIMPLE_MIR_SHARDING"
+    ])
+    env_set("SIMPLE_BINARY", simple_bin)
+    env_set("SIMPLE_BIN", simple_bin)
+    env_unset("SIMPLE_MCDC_MODE")
+    env_unset("SIMPLE_MCDC_MODE_ERROR")
+    env_unset("SIMPLE_MCDC_INCLUDE")
+    env_unset("SIMPLE_MCDC_EXCLUDE")
+    env_unset("SIMPLE_COVERAGE")
+    env_unset("SIMPLE_RUNTIME_MODE")
+    env_unset("SIMPLE_EXECUTION_MODE")
+    env_set("SIMPLE_FRONTEND_CACHE_DIR", fe_dir)
+    env_set("SIMPLE_FRONTEND_CACHE", fe_cache)
+    env_set("SIMPLE_PARSE_SHARD_MAX", "2")
+    env_set("SIMPLE_PARSE_SHARD_WORKER_KB", "262144")
+    env_set("SIMPLE_SHARD_RSS_BUDGET_MB", "0")
+    env_set("SIMPLE_SHARD_SMALL_CLOSURE_MAX", "0")
+    env_set("SIMPLE_FILE_WORKERS", "0")
+    env_set("SIMPLE_FILE_FIBERS", "0")
+    env_set("SIMPLE_HIR_SHARDING", "0")
+    env_set("SIMPLE_MIR_SHARDING", "1")
+    val shard_flag = if sharding == "1": "--parse-sharding=1" else: "--no-parse-sharding"
+    val (out, err, code) = rt_process_run(simple_bin,
         ["native-build", "--source", FIXTURE_ROOT, "--entry-closure", "--threads", "2",
-         "--cache-dir", cache_dir, "--entry", "{FIXTURE_ROOT}/main.spl", "--output", output])
-    rt_env_set("SIMPLE_PARSE_SHARD_MAX", old_max)
+         shard_flag, "--cache-dir", cache_dir, "--entry", "{FIXTURE_ROOT}/main.spl",
+         "--output", output])
+    restore_opt_env(saved)
     (out + "\n" + err, code)
 
-fn run_env_thread_build(cache_dir: text, fe_dir: text, output: text) -> (text, i64):
-    # The original P2 report used this environment-only request. Keep its
-    # contract separate from the command-line override exercised above.
-    rt_env_set("SIMPLE_FRONTEND_CACHE_DIR", fe_dir)
-    rt_env_set("SIMPLE_PARSE_SHARDING", "1")
-    rt_env_set("SIMPLE_FRONTEND_CACHE", "1")
-    val old_threads = rt_env_get("SIMPLE_NATIVE_BUILD_THREADS") ?? ""
-    val old_max = rt_env_get("SIMPLE_PARSE_SHARD_MAX") ?? ""
-    rt_env_set("SIMPLE_NATIVE_BUILD_THREADS", "2")
-    rt_env_set("SIMPLE_PARSE_SHARD_MAX", "2")
-    val (out, err, code) = rt_process_run("bin/simple",
+fn run_env_thread_build(simple_bin: text, cache_dir: text, fe_dir: text, output: text) -> (text, i64):
+    # The original P2 report used this environment-only thread request. Keep its
+    # contract separate from the CLI --threads override exercised above while
+    # opting parse sharding in via the CLI-only --parse-sharding=1 switch.
+    val saved = save_opt_env([
+        "SIMPLE_BINARY", "SIMPLE_BIN",
+        "SIMPLE_MCDC_MODE", "SIMPLE_MCDC_MODE_ERROR",
+        "SIMPLE_MCDC_INCLUDE", "SIMPLE_MCDC_EXCLUDE",
+        "SIMPLE_COVERAGE", "SIMPLE_RUNTIME_MODE", "SIMPLE_EXECUTION_MODE",
+        "SIMPLE_FRONTEND_CACHE_DIR", "SIMPLE_FRONTEND_CACHE",
+        "SIMPLE_NATIVE_BUILD_THREADS", "SIMPLE_PARSE_SHARD_MAX",
+        "SIMPLE_PARSE_SHARD_WORKER_KB", "SIMPLE_SHARD_RSS_BUDGET_MB",
+        "SIMPLE_SHARD_SMALL_CLOSURE_MAX", "SIMPLE_FILE_WORKERS",
+        "SIMPLE_FILE_FIBERS", "SIMPLE_HIR_SHARDING", "SIMPLE_MIR_SHARDING"
+    ])
+    env_set("SIMPLE_BINARY", simple_bin)
+    env_set("SIMPLE_BIN", simple_bin)
+    env_unset("SIMPLE_MCDC_MODE")
+    env_unset("SIMPLE_MCDC_MODE_ERROR")
+    env_unset("SIMPLE_MCDC_INCLUDE")
+    env_unset("SIMPLE_MCDC_EXCLUDE")
+    env_unset("SIMPLE_COVERAGE")
+    env_unset("SIMPLE_RUNTIME_MODE")
+    env_unset("SIMPLE_EXECUTION_MODE")
+    env_set("SIMPLE_FRONTEND_CACHE_DIR", fe_dir)
+    env_set("SIMPLE_FRONTEND_CACHE", "1")
+    env_set("SIMPLE_NATIVE_BUILD_THREADS", "2")
+    env_set("SIMPLE_PARSE_SHARD_MAX", "2")
+    env_set("SIMPLE_PARSE_SHARD_WORKER_KB", "262144")
+    env_set("SIMPLE_SHARD_RSS_BUDGET_MB", "0")
+    env_set("SIMPLE_SHARD_SMALL_CLOSURE_MAX", "0")
+    env_set("SIMPLE_FILE_WORKERS", "0")
+    env_set("SIMPLE_FILE_FIBERS", "0")
+    env_set("SIMPLE_HIR_SHARDING", "0")
+    env_set("SIMPLE_MIR_SHARDING", "1")
+    val (out, err, code) = rt_process_run(simple_bin,
         ["native-build", "--source", FIXTURE_ROOT, "--entry-closure",
-         "--cache-dir", cache_dir, "--entry", "{FIXTURE_ROOT}/main.spl", "--output", output])
-    rt_env_set("SIMPLE_NATIVE_BUILD_THREADS", old_threads)
-    rt_env_set("SIMPLE_PARSE_SHARD_MAX", old_max)
+         "--parse-sharding=1", "--cache-dir", cache_dir,
+         "--entry", "{FIXTURE_ROOT}/main.spl", "--output", output])
+    restore_opt_env(saved)
     (out + "\n" + err, code)
 
 fn last_summary(blob: text) -> text:
@@ -69,10 +142,14 @@ describe "native-build parse sharding":
     # @manual scenario evidence
 
     slow_it "splits a cold parse across shard processes and then parses nothing":
+        val simple_bin = resolve_simple_bin()
+        if not file_exists(simple_bin):
+            pending("native simple binary unavailable (set SIMPLE_BINARY or build bin/simple)")
+            return
         val run_id = getpid()
         val root = "build/tmp/parse_shard_spec_{run_id}"
         expect(dir_create_all(root)).to_equal(true)
-        val (blob, code) = run_build("{root}/cache", "{root}/fe", "{root}/out", "1", "1")
+        val (blob, code) = run_build(simple_bin, "{root}/cache", "{root}/fe", "{root}/out", "1", "1")
         expect(code).to_equal(0)
         # Both shards ran and reported.
         expect(count_of(blob, "[parse-shard] done shard=")).to_equal(2)
@@ -82,12 +159,17 @@ describe "native-build parse sharding":
         expect(summary.contains("hits=3")).to_equal(true)
         expect(summary.contains("misses=0")).to_equal(true)
         expect(summary.contains("parses=0")).to_equal(true)
+        val _ = dir_remove_all(root)
 
     slow_it "honours the environment worker request that originally bypassed Phase 2":
+        val simple_bin = resolve_simple_bin()
+        if not file_exists(simple_bin):
+            pending("native simple binary unavailable (set SIMPLE_BINARY or build bin/simple)")
+            return
         val run_id = getpid()
         val root = "build/tmp/parse_shard_env_spec_{run_id}"
         expect(dir_create_all(root)).to_equal(true)
-        val (blob, code) = run_env_thread_build("{root}/cache", "{root}/fe", "{root}/out")
+        val (blob, code) = run_env_thread_build(simple_bin, "{root}/cache", "{root}/fe", "{root}/out")
         expect(code).to_equal(0)
         expect(count_of(blob, "[parse-shard] done shard=")).to_equal(2)
         expect(blob.contains("[parse-shard] 2/2 shard(s) completed")).to_equal(true)
@@ -95,21 +177,27 @@ describe "native-build parse sharding":
         expect(summary.contains("hits=3")).to_equal(true)
         expect(summary.contains("misses=0")).to_equal(true)
         expect(summary.contains("parses=0")).to_equal(true)
+        val _ = dir_remove_all(root)
 
     slow_it "produces a binary byte-identical to an unsharded, uncached build":
         # Sharding may only change WHICH PROCESS parsed a module. If the bytes
         # move, a restored parse is not the parse it replaced, and the whole
         # design is unsound -- so this is the acceptance test, not a nicety.
+        val simple_bin = resolve_simple_bin()
+        if not file_exists(simple_bin):
+            pending("native simple binary unavailable (set SIMPLE_BINARY or build bin/simple)")
+            return
         val run_id = getpid()
         val root = "build/tmp/parse_shard_ident_spec_{run_id}"
         expect(dir_create_all(root)).to_equal(true)
-        val (_a, ca) = run_build("{root}/c1", "{root}/fe", "{root}/sharded.bin", "1", "1")
+        val (_a, ca) = run_build(simple_bin, "{root}/c1", "{root}/fe", "{root}/sharded.bin", "1", "1")
         expect(ca).to_equal(0)
-        val (_b, cb) = run_build("{root}/c2", "{root}/fe2", "{root}/plain.bin", "0", "0")
+        val (_b, cb) = run_build(simple_bin, "{root}/c2", "{root}/fe2", "{root}/plain.bin", "0", "0")
         expect(cb).to_equal(0)
         expect(file_exists("{root}/sharded.bin")).to_equal(true)
         expect(file_exists("{root}/plain.bin")).to_equal(true)
         expect(file_read("{root}/sharded.bin")).to_equal(file_read("{root}/plain.bin"))
+        val _ = dir_remove_all(root)
 
     slow_it "claims modules from a shared work queue, each exactly once, and the real build hits them all":
         # The split is a shared work queue (claim markers under the frontend
@@ -121,10 +209,14 @@ describe "native-build parse sharding":
         # replaced it is the one that actually protects the output: every
         # module is claimed by exactly one shard (claimed counts sum to N with
         # no duplicates) and the real build then parses nothing.
+        val simple_bin = resolve_simple_bin()
+        if not file_exists(simple_bin):
+            pending("native simple binary unavailable (set SIMPLE_BINARY or build bin/simple)")
+            return
         val run_id = getpid()
         val root = "build/tmp/parse_shard_queue_spec_{run_id}"
         expect(dir_create_all(root)).to_equal(true)
-        val (blob, code) = run_build("{root}/cache", "{root}/fe", "{root}/out", "1", "1")
+        val (blob, code) = run_build(simple_bin, "{root}/cache", "{root}/fe", "{root}/out", "1", "1")
         expect(code).to_equal(0)
         expect(blob.contains("[parse-shard] 2/2 shard(s) completed split=queue")).to_equal(true)
         var claimed_total: i64 = 0
@@ -147,18 +239,28 @@ describe "native-build parse sharding":
         expect(last_summary(blob).contains("hits=3")).to_equal(true)
         # The queue dir is private to the orchestrator and removed with it.
         expect(file_exists("{root}/fe/.lock")).to_equal(false)
+        val _ = dir_remove_all(root)
 
     slow_it "keeps the static hash split available behind SIMPLE_PARSE_SHARD_QUEUE=0":
         # Same output, same cache hits, just the old partition -- the knob is
         # the escape hatch if the queue ever misbehaves on a host, so it must
         # keep working rather than silently becoming the queue.
+        val simple_bin = resolve_simple_bin()
+        if not file_exists(simple_bin):
+            pending("native simple binary unavailable (set SIMPLE_BINARY or build bin/simple)")
+            return
         val run_id = getpid()
         val root = "build/tmp/parse_shard_static_spec_{run_id}"
         expect(dir_create_all(root)).to_equal(true)
-        rt_env_set("SIMPLE_PARSE_SHARD_QUEUE", "0")
-        val (blob, code) = run_build("{root}/cache", "{root}/fe", "{root}/out", "1", "1")
-        rt_env_set("SIMPLE_PARSE_SHARD_QUEUE", "")
+        val old_queue = env_get_opt("SIMPLE_PARSE_SHARD_QUEUE")
+        env_set("SIMPLE_PARSE_SHARD_QUEUE", "0")
+        val (blob, code) = run_build(simple_bin, "{root}/cache", "{root}/fe", "{root}/out", "1", "1")
+        if val prev_queue = old_queue:
+            env_set("SIMPLE_PARSE_SHARD_QUEUE", prev_queue)
+        else:
+            env_unset("SIMPLE_PARSE_SHARD_QUEUE")
         expect(code).to_equal(0)
         expect(blob.contains("[parse-shard] 2/2 shard(s) completed split=static")).to_equal(true)
         expect(count_of(blob, "claimed=0")).to_equal(2)
         expect(last_summary(blob).contains("hits=3")).to_equal(true)
+        val _ = dir_remove_all(root)
