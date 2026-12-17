@@ -1,0 +1,81 @@
+# Reproducer spec for non-prefixed Stage4 runtime ABI exports (`print_raw`,
+# `stdin_read_char`, `simple_contract_check`, `simple_contract_check_msg`)
+# omitted from `stage4_requested_from_nm_output` and
+# `stage4_projection_localization_symbols`.
+#
+# @cover src/compiler/70.backend/backend/stage4_symbol_closure.spl
+
+use std.spec.{describe, it, expect}
+use compiler.backend.stage4_symbol_closure.{
+    stage4_runtime_abi_symbol_admitted_v1,
+    stage4_requested_from_nm_output,
+    stage4_resolve_requested_archive_owners,
+    stage4_projection_localization_symbols
+}
+
+describe "Stage4 non-prefixed runtime ABI closure":
+    it "admits canonical runtime exports without rt_ or spl_ prefixes":
+        expect(stage4_runtime_abi_symbol_admitted_v1("print_raw")).to_be(true)
+        expect(stage4_runtime_abi_symbol_admitted_v1("stdin_read_char")).to_be(true)
+        expect(stage4_runtime_abi_symbol_admitted_v1("simple_contract_check")).to_be(true)
+        expect(stage4_runtime_abi_symbol_admitted_v1("simple_contract_check_msg")).to_be(true)
+        expect(stage4_runtime_abi_symbol_admitted_v1("sys_get_args")).to_be(true)
+        expect(stage4_runtime_abi_symbol_admitted_v1("g_memtrack_enabled")).to_be(true)
+
+        # System/compiler-runtime/unwinder symbols must stay out of Stage4 closure.
+        expect(stage4_runtime_abi_symbol_admitted_v1("malloc")).to_be(false)
+        expect(stage4_runtime_abi_symbol_admitted_v1("_Unwind_Resume")).to_be(false)
+        expect(stage4_runtime_abi_symbol_admitted_v1("__aarch64_ldadd8_relax")).to_be(false)
+
+    it "extracts print_raw and stdin_read_char from ELF and Mach-O object nm scans":
+        val elf = (
+            "00000000 T __simple_main\n" +
+            "         U print_raw\n" +
+            "         U stdin_read_char\n" +
+            "         U simple_contract_check\n" +
+            "         U malloc\n"
+        )
+        expect(stage4_requested_from_nm_output(elf, false)).to_equal([
+            "print_raw", "simple_contract_check", "stdin_read_char"
+        ])
+
+        val macho = (
+            "00000000 T ___simple_main\n" +
+            "         U _print_raw\n" +
+            "         U _stdin_read_char\n" +
+            "         U _simple_contract_check_msg\n" +
+            "         U _malloc\n"
+        )
+        expect(stage4_requested_from_nm_output(macho, true)).to_equal([
+            "print_raw", "simple_contract_check_msg", "stdin_read_char"
+        ])
+
+    it "resolves archive owners and preserves requested non-prefixed symbols in Stage4 projection":
+        val (selected, owners) = stage4_resolve_requested_archive_owners(
+            ["print_raw", "stdin_read_char", "simple_contract_check", "simple_contract_check_msg"],
+            ["runtime_native", "runtime_contracts"],
+            [
+                "0001 T print_raw\n0002 T stdin_read_char\n0003 T rt_string_new\n",
+                "0001 T simple_contract_check\n0002 T simple_contract_check_msg\n"
+            ],
+            false
+        ).unwrap()
+        expect(selected).to_equal([0, 1])
+        expect(owners).to_contain("print_raw=runtime_native")
+        expect(owners).to_contain("stdin_read_char=runtime_native")
+        expect(owners).to_contain("simple_contract_check=runtime_contracts")
+        expect(owners).to_contain("simple_contract_check_msg=runtime_contracts")
+
+        val projection_nm = (
+            "00000010 T print_raw\n" +
+            "00000020 T stdin_read_char\n" +
+            "00000030 T rt_unrequested_helper\n" +
+            "         U _Unwind_Resume\n" +
+            "         U __aarch64_ldadd8_relax\n"
+        )
+        val to_localize = stage4_projection_localization_symbols(
+            projection_nm,
+            "elf",
+            ["print_raw", "stdin_read_char"]
+        ).unwrap()
+        expect(to_localize).to_equal(["rt_unrequested_helper"])
