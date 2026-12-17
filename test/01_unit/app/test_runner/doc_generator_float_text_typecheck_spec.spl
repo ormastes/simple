@@ -1,0 +1,165 @@
+"""
+# Regression spec for doc_generator E-TYPE-FLOAT-TEXT under unit-mode typecheck
+
+Verifies `stage2_unit_mode_float_text_doc_generator_2026-12-17`:
+`collect_module_fn_value_receipt_v1` reports zero `E-TYPE-FLOAT-TEXT` and zero
+`E-TYPE-FN-VALUE` errors on both `src/app/test_runner/nogc_sync_mut/doc_generator.spl`
+and `src/app/test_runner_new/doc_generator.spl` when `std.database.test_extended`
+surfaces and types (`TestInfo`, `TestDurationMs`, `TestSourceRevision`) are in
+the project layer, while still failing closed with `E-TYPE-FLOAT-TEXT` when
+`BadTestInfo.p50_duration.value` (`TestSourceRevision.value: text`) is compared
+with `> 1000.0` and when `TestDurationMs.value` (`f64`) is passed to `text`.
+"""
+# @req REQ-SSPEC-COMPILER
+# @tag: unit, app, test_runner, type_infer
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use compiler.common.config.{Logger}
+use compiler.driver.driver_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_types.{HirModule}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{ModuleSurfaceBuilder, ModuleSurfacesByName}
+use compiler.hir.hir_lowering.module_surface_registry.*
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_fn_value_receipt_v1}
+use compiler.types.type_infer.project_type_index_v1.{HmProjectTypeIndexV1}
+use compiler.types.type_infer_types.{HmProjectTypeLayerV1}
+
+fn _lower_dg_src(src: text, path: text, mod_name: text, surfaces: ModuleSurfacesByName) -> HirModule:
+    val parsed = parse_full_frontend(src, path, mod_name, Logger(level: 0))
+    var lowering = hirlowering_for_module(path, surfaces)
+    lowering.lower_module(parsed)
+
+fn _lower_dg_file(path: text, mod_name: text, surfaces: ModuleSurfacesByName) -> HirModule:
+    _lower_dg_src(file_read(path), path, mod_name, surfaces)
+
+fn _build_test_extended_surfaces_into(surfaces: ModuleSurfacesByName) -> text:
+    val types_path = "src/lib/nogc_sync_mut/database/test_extended/types.spl"
+    val rev_path = "src/lib/nogc_sync_mut/database/test_extended/source_revision.spl"
+    val init_path = "src/lib/nogc_sync_mut/database/test_extended/__init__.spl"
+    val types_src = file_read(types_path)
+    val rev_src = file_read(rev_path)
+    val init_src = file_read(init_path)
+    if types_src == "" or rev_src == "" or init_src == "":
+        return "missing test_extended source"
+
+    val p_types = parse_full_frontend(types_src, types_path, "lib.nogc_sync_mut.database.test_extended.types", Logger(level: 0))
+    val p_rev = parse_full_frontend(rev_src, rev_path, "lib.nogc_sync_mut.database.test_extended.source_revision", Logger(level: 0))
+    val p_init = parse_full_frontend(init_src, init_path, "lib.nogc_sync_mut.database.test_extended.__init__", Logger(level: 0))
+
+    var parsed_mods: Dict<text, ParserModule> = {}
+    parsed_mods["lib.nogc_sync_mut.database.test_extended.types"] = p_types
+    parsed_mods["nogc_sync_mut.database.test_extended.types"] = p_types
+    parsed_mods["std.nogc_sync_mut.database.test_extended.types"] = p_types
+    parsed_mods["std.database.test_extended.types"] = p_types
+    parsed_mods["lib.database.test_extended.types"] = p_types
+    parsed_mods["lib.nogc_sync_mut.database.test_extended.source_revision"] = p_rev
+    parsed_mods["nogc_sync_mut.database.test_extended.source_revision"] = p_rev
+    parsed_mods["std.nogc_sync_mut.database.test_extended.source_revision"] = p_rev
+    parsed_mods["std.database.test_extended.source_revision"] = p_rev
+    parsed_mods["lib.database.test_extended.source_revision"] = p_rev
+    parsed_mods["lib.nogc_sync_mut.database.test_extended.__init__"] = p_init
+    parsed_mods["lib.nogc_sync_mut.database.test_extended"] = p_init
+    parsed_mods["nogc_sync_mut.database.test_extended"] = p_init
+    parsed_mods["std.nogc_sync_mut.database.test_extended"] = p_init
+    parsed_mods["std.database.test_extended"] = p_init
+    parsed_mods["lib.database.test_extended"] = p_init
+
+    var sources: [SourceFile] = []
+    sources.push(SourceFile(path: types_path, content: types_src, module_name: "lib.nogc_sync_mut.database.test_extended.types"))
+    sources.push(SourceFile(path: rev_path, content: rev_src, module_name: "lib.nogc_sync_mut.database.test_extended.source_revision"))
+    sources.push(SourceFile(path: init_path, content: init_src, module_name: "lib.nogc_sync_mut.database.test_extended.__init__"))
+    sources.push(SourceFile(path: init_path, content: init_src, module_name: "std.database.test_extended"))
+
+    var builder = ModuleSurfaceBuilder.new("")
+    val add_res = builder.add_parsed_modules(parsed_mods, sources)
+    if add_res.is_err():
+        return "add_parsed_modules failed: " + add_res.unwrap_err()
+    val ferr = builder.finish_into(surfaces)
+    if ferr != "":
+        return "finish_into failed: " + ferr
+    ""
+
+fn _build_test_extended_layer(surfaces: ModuleSurfacesByName) -> HmProjectTypeLayerV1:
+    val m_types = _lower_dg_file(
+        "src/lib/nogc_sync_mut/database/test_extended/types.spl",
+        "lib.nogc_sync_mut.database.test_extended.types",
+        surfaces
+    )
+    val m_rev = _lower_dg_file(
+        "src/lib/nogc_sync_mut/database/test_extended/source_revision.spl",
+        "lib.nogc_sync_mut.database.test_extended.source_revision",
+        surfaces
+    )
+    var proj: Dict<text, HirModule> = {}
+    proj["lib.nogc_sync_mut.database.test_extended.types"] = m_types
+    proj["lib.nogc_sync_mut.database.test_extended.source_revision"] = m_rev
+    var idx = HmProjectTypeIndexV1.new()
+    idx.sync_v1(proj)
+    idx.layer_v1()
+
+val BAD_TEXT_DURATION_CMP_SRC = "struct TestSourceRevision:\n    value: text\n\nstruct BadTestInfo:\n    p50_duration: TestSourceRevision\n\nfn is_slow_bad(t: BadTestInfo) -> bool:\n    t.p50_duration.value > 1000.0\n"
+
+val BAD_DURATION_INTO_TEXT_SRC = "use std.database.test_extended." + r"{TestDurationMs, TestSourceRevision}" + "\n\nfn take_text(s: text) -> bool:\n    s == \"\"\n\nfn slow_into_text(d: TestDurationMs, rev: TestSourceRevision) -> bool:\n    take_text(d.value)\n"
+
+describe "doc_generator E-TYPE-FLOAT-TEXT regression":
+    it "typechecks both doc_generator modules cleanly with test_extended types in project layer":
+        step("Build std.database.test_extended module surfaces and lower both doc_generator modules")
+        var surfaces = ModuleSurfacesByName.empty()
+        val serr = _build_test_extended_surfaces_into(surfaces)
+        expect(serr).to_equal("")
+        val layer = _build_test_extended_layer(surfaces)
+
+        val m_dg_sync = _lower_dg_file(
+            "src/app/test_runner/nogc_sync_mut/doc_generator.spl",
+            "app.test_runner.nogc_sync_mut.doc_generator",
+            surfaces
+        )
+        val m_dg_new = _lower_dg_file(
+            "src/app/test_runner_new/doc_generator.spl",
+            "app.test_runner_new.doc_generator",
+            surfaces
+        )
+
+        step("Verify zero E-TYPE-FLOAT-TEXT or E-TYPE-FN-VALUE errors on nogc_sync_mut doc_generator")
+        val empty_proj: Dict<text, HirModule> = {}
+        val layer_opt: HmProjectTypeLayerV1? = Some(layer)
+        val r_sync = collect_module_fn_value_receipt_v1(
+            "app.test_runner.nogc_sync_mut.doc_generator",
+            m_dg_sync,
+            empty_proj,
+            layer_opt
+        )
+        expect(r_sync.errors.len()).to_equal(0)
+
+        step("Verify zero E-TYPE-FLOAT-TEXT or E-TYPE-FN-VALUE errors on test_runner_new doc_generator")
+        val r_new = collect_module_fn_value_receipt_v1(
+            "app.test_runner_new.doc_generator",
+            m_dg_new,
+            empty_proj,
+            layer_opt
+        )
+        expect(r_new.errors.len()).to_equal(0)
+
+    it "still catches BadTestInfo.p50_duration.value > 1000.0 and TestDurationMs.value -> text mismatches":
+        step("Verify negative control with BadTestInfo (TestSourceRevision.value: text) triggers E-TYPE-FLOAT-TEXT")
+        val m_bad = _lower_dg_src(BAD_TEXT_DURATION_CMP_SRC, "src/dg_neg_text_cmp.spl", "dg_neg_text_cmp", ModuleSurfacesByName.empty())
+        val r_bad = collect_module_fn_value_receipt_v1("dg_neg_text_cmp", m_bad)
+        expect(r_bad.errors.len()).to_be_greater_than(0)
+        expect(r_bad.errors[0]).to_contain("E-TYPE-FLOAT-TEXT")
+
+        step("Verify TestDurationMs.value resolves as f64 with TestSourceRevision in scope and rejects passing into text")
+        var surfaces = ModuleSurfacesByName.empty()
+        val serr = _build_test_extended_surfaces_into(surfaces)
+        expect(serr).to_equal("")
+        val layer = _build_test_extended_layer(surfaces)
+        val empty_proj: Dict<text, HirModule> = {}
+        val layer_opt: HmProjectTypeLayerV1? = Some(layer)
+
+        val m_bad_flow = _lower_dg_src(BAD_DURATION_INTO_TEXT_SRC, "src/dg_neg_flow.spl", "dg_neg_flow", surfaces)
+        val r_bad_flow = collect_module_fn_value_receipt_v1("dg_neg_flow", m_bad_flow, empty_proj, layer_opt)
+        expect(r_bad_flow.errors.len()).to_be_greater_than(0)
+        expect(r_bad_flow.errors[0]).to_contain("E-TYPE-FLOAT-TEXT")
