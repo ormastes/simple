@@ -51,3 +51,7 @@ Both rows stay **open**. `doc/08_tracking/todo/todo_db.sdn` records one `fail` r
 (`hydration51_linux_wsl_build_fail`, `hydration52_linux_wsl_build_fail`; `executed_count` 0, `stage` `none`,
 `artifact_digest` `none`) and no disposition. TODO 51 needs a self-hosted `--version`; TODO 52 needs a receipt with stage
 exactly `stage2` in interpreter mode. Neither is proven by this run.
+
+## Follow-up (2026-12-18)
+
+Re-tested on the completed Linux x86_64 `s2prod` build (`de5147a45b3493f522a267da3f5be52c6acc89dba10161b71e1870552648065f`, `Simple v1.0.0-rc.1`) in `doc/08_tracking/evidence/linux_wsl_postbuild_qualification_2026-12-18.md`: PR #16210 PASS (3/3 modes), CRT specs PASS (8/8), Native CRT smoke FAIL at HIR lowering (`build_rc=1`), SSR hydration TIMEOUT (TODO 51/52 remain **open**).
