@@ -3,11 +3,14 @@
 - **ID:** `host_env_wsl_inherits_windows_host_config_2026-12-17`
 - **Severity:** P2. Breaks Linux bootstrap inside a WSL distro on any Windows
   host that has a tracked per-host file.
-- **Status:** fix-implemented-verification-pending. The shell loader
-  (`scripts/setup/host-env.shs`) is fixed and verified in WSL; the pure-Simple
-  twin reader (`src/lib/nogc_sync_mut/host_limits.spl`) still has the leak (see
-  "Open"). No full WSL bootstrap has been re-run on the fix.
-- **Where:** `scripts/setup/host-env.shs` `host_env_load`.
+- **Status:** fixed-in-unit-and-shell-verified (full WSL bootstrap pending). The
+  shell loader (`scripts/setup/host-env.shs`) is fixed and verified in WSL, and
+  the pure-Simple twin reader (`src/lib/nogc_sync_mut/host_limits.spl`) plus its
+  unit spec (`test/01_unit/lib/nogc_sync_mut/host_limits_spec.spl`) are fixed
+  and passing. Full WSL bootstrap verification remains open.
+- **Where:** `scripts/setup/host-env.shs` `host_env_load`;
+  `src/lib/nogc_sync_mut/host_limits.spl` `host_limits_platform_os`,
+  `host_limits_machine_doc_for_os`, `host_limits_machine_doc`.
 
 ## Symptom
 
@@ -58,6 +61,15 @@ in WSL. It now also drops `^host-env: ` lines. Confirmed in WSL: without that
 filter, `tree_rss_host_pct` refuses with the note as its value; with it, the
 knob resolves `60 (default)`.
 
+The pure-Simple twin (`src/lib/nogc_sync_mut/host_limits.spl`) now applies the
+same check: `host_limits_platform_os` mirrors `host_env_platform_os`,
+`host_limits_machine_doc_for_os` validates both `hostname:` and `platform:`
+against the running OS (skipping when `cfg_os != ""` and `running_os` is
+non-empty and not `"unknown"` and `cfg_os != running_os`), and
+`host_limits_machine_doc` delegates to `host_limits_machine_doc_for_os` using
+`host_os()` from `std.nogc_sync_mut.io_runtime` (zero subprocesses, ignores
+`SIMPLE_HOST_OS`).
+
 ## Verification
 
 - `sh scripts/setup/host-env.shs --selftest`: 12 passed, 0 failed on Windows
@@ -71,16 +83,13 @@ knob resolves `60 (default)`.
 - `scripts/bootstrap/tests/host-config-matrix-shard-knobs-test.shs`: 39 checks
   pass. `posix-verification-file-worker-policy-test.shs` passes in WSL, and
   `windows-verification-file-worker-policy-test.shs` passes on Windows.
+- `test/01_unit/lib/nogc_sync_mut/host_limits_spec.spl` (interpreter mode):
+  12 passed, 0 failed (`host_limits_platform_os`,
+  `host_limits_machine_doc_for_os`, and `host_limits_machine_doc`).
+- `sh scripts/setup/host-env.shs --selftest`: 12 passed, 0 failed on Windows
+  Git Bash; `sh scripts/audit/direct-env-runtime-guard.shs --working`:
+  `STATUS: PASS`.
 
 ## Open
 
-- **Simple twin still leaks.** `host_limits_machine_doc` /
-  `host_limits_machine_text` in `src/lib/nogc_sync_mut/host_limits.spl` reads
-  `config/host/<hostname>.sdn` itself, under the same hostname-only rule. A
-  compiled Linux binary in WSL with the repo as its cwd therefore still sees
-  `mem_reserve_free_mib: 2048` and the other machine-layer keys through
-  `host_limit_value`. Those callers include `shard_mem_clamp`,
-  `native_build_main`, the test runner and buildrunner host slots. It needs the
-  same `platform:` check plus a `host_limits_spec` case; it was left out here
-  because that spec could not be run in this session.
 - No full WSL bootstrap has been run on the fix yet.

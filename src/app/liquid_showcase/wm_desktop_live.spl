@@ -1,0 +1,587 @@
+#![allow(unnamed_duplicate_typed_args)]
+# Pure-Simple Live Interactive Host Window Manager (Desktop + Movable Windows + 4 Carbon Themes)
+#
+# Presents a real interactive OS desktop on Windows/Linux/macOS via GuiRenderer
+# + Engine2D + studio_chrome_v2 + studio_icon_renderer with cached window buffers
+# for instant dragging, z-order focusing, capsule minimize/maximize/close,
+# clickable Dock relaunch, and live 4-theme switching (keys 1-4 / T / Space or pills).
+
+use std.cli.cli_util.{get_cli_args}
+use std.io_runtime.{env_get}
+use nogc_sync_mut.io.time_ops.{sleep_ms, time_now_unix_micros}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.color.{rgb, rgba}
+use common.ui.studio_chrome_v2.{StudioChromePaletteV2, studio_chrome_palette_v2}
+use nogc_sync_mut.ui.studio_icon_renderer.{draw_studio_app_icon, draw_studio_action_icon}
+use nogc_sync_mut.ui.studio_font_kit.{
+    StudioFontPaths, studio_resolve_fonts, studio_draw_text_centered
+}
+use nogc_sync_mut.ui.gui_renderer.{
+    GuiRenderer,
+    GUI_EVT_NONE,
+    GUI_EVT_CLOSE,
+    GUI_EVT_KEYBOARD,
+    GUI_EVT_MOUSE_BUTTON,
+    GUI_EVT_MOUSE_MOVED
+}
+use common.ui.key_code.{
+    winit_keycode_to_canon,
+    CANON_ESCAPE,
+    CANON_1,
+    CANON_2,
+    CANON_3,
+    CANON_4,
+    CANON_T,
+    CANON_SPACE
+}
+use app.ui.native_gui_control.{save_argb_png}
+
+fn _fill(eng: Engine2D, x: i64, y: i64, w: i64, h: i64, c: u32):
+    eng.draw_rect_filled(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), c)
+
+fn _blend(eng: Engine2D, x: i64, y: i64, w: i64, h: i64, c: u32):
+    eng.draw_rect_blend(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), c)
+
+fn _grad(eng: Engine2D, x: i64, y: i64, w: i64, h: i64, c0: u32, c1: u32):
+    eng.draw_gradient_rect(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), c0, c1)
+
+fn _rrect(eng: Engine2D, x: i64, y: i64, w: i64, h: i64, r: i64, c: u32):
+    eng.draw_rounded_rect(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), r.to_i32(), c)
+
+fn _rout(eng: Engine2D, x: i64, y: i64, w: i64, h: i64, r: i64, c: u32, t: i64):
+    eng.draw_rounded_rect_outline(x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), r.to_i32(), c, t.to_i32())
+
+fn _line(eng: Engine2D, x0: i64, y0: i64, x1: i64, y1: i64, c: u32, t: i64):
+    eng.draw_line(x0.to_i32(), y0.to_i32(), x1.to_i32(), y1.to_i32(), c, t.to_i32())
+
+fn _circ(eng: Engine2D, cx: i64, cy: i64, r: i64, c: u32):
+    eng.draw_circle_filled(cx.to_i32(), cy.to_i32(), r.to_i32(), c)
+
+fn _txt(eng: Engine2D, font_path: text, x: i64, y: i64, s: text, c: u32, sz: i64):
+    if s == "":
+        return
+    if font_path != "":
+        val base = y + (sz * 4) / 5 + 2
+        eng.draw_text_sfnt_baseline_aa(x.to_i32(), base.to_i32(), s, c, sz.to_f64(), font_path)
+    else:
+        eng.draw_text(x.to_i32(), y.to_i32(), s, c, sz.to_i32())
+
+fn _txt_c(eng: Engine2D, font_path: text, bx: i64, by: i64, bw: i64, bh: i64, s: text, c: u32, sz: i64):
+    studio_draw_text_centered(eng, font_path, bx, by, bw, bh, s, c, sz)
+
+fn _with_alpha(c: u32, a: i64) -> u32:
+    val ca = if a < 0: 0 elif a > 255: 255 else: a
+    val r = ((c >> 16) & 255u32).to_i32()
+    val g = ((c >> 8) & 255u32).to_i32()
+    val b = (c & 255u32).to_i32()
+    rgba(r, g, b, ca.to_i32())
+
+fn _theme_id_for_index(idx: i64) -> text:
+    if idx == 1: return "liquid_light"
+    if idx == 2: return "aqua_light"
+    if idx == 3: return "aqua_dark"
+    "liquid_dark"
+
+fn _theme_pill_labels() -> [text]:
+    ["1 Obsidian", "2 Pearl", "3 VS Light", "4 VS Dark"]
+
+fn _pill_x(idx: i64) -> i64:
+    748 + idx * 96
+
+fn _dock_apps() -> [text]:
+    ["iceman", "files", "browser", "ide", "office", "caret_suite", "devhub", "orchestrator", "smux", "liquid_showcase"]
+
+fn _draw_capsules(eng: Engine2D, pal: StudioChromePaletteV2, right_x: i64, title_y: i64, title_h: i64, focused: bool):
+    val cw: i64 = 28
+    val ch: i64 = 20
+    val gap: i64 = 8
+    val cy = title_y + (title_h - ch) / 2
+    val cx_close = right_x - cw - 12
+    val cx_max = cx_close - cw - gap
+    val cx_min = cx_max - cw - gap
+    val bg = if focused: pal.ctrl_bg else: _with_alpha(pal.ctrl_bg, 24)
+    val fg = if focused: pal.ctrl_fg else: _with_alpha(pal.text_secondary, 175)
+
+    _rrect(eng, cx_min, cy, cw, ch, 7, bg)
+    _fill(eng, cx_min + 9, cy + 10, 10, 2, fg)
+
+    _rrect(eng, cx_max, cy, cw, ch, 7, bg)
+    _rout(eng, cx_max + 9, cy + 5, 10, 10, 1, fg, 1)
+
+    _rrect(eng, cx_close, cy, cw, ch, 7, bg)
+    _line(eng, cx_close + 10, cy + 6, cx_close + 18, cy + 14, fg, 2)
+    _line(eng, cx_close + 18, cy + 6, cx_close + 10, cy + 14, fg, 2)
+
+fn _draw_window_base(
+    eng: Engine2D,
+    fonts: StudioFontPaths,
+    pal: StudioChromePaletteV2,
+    ww: i64,
+    wh: i64,
+    title_h: i64,
+    side_w: i64,
+    app_id: text,
+    title: text
+):
+    val rad = pal.window_radius_px
+    _fill(eng, 0, 0, ww, wh, pal.content_well)
+    _fill(eng, 0, 0, ww, title_h, pal.titlebar_bg)
+    if side_w > 0:
+        _fill(eng, 0, title_h, side_w, wh - title_h, pal.sidebar_bg)
+        _blend(eng, side_w, title_h, 1, wh - title_h, pal.separator)
+    _blend(eng, 0, title_h, ww, 1, pal.separator)
+    _blend(eng, rad, 1, ww - rad * 2, 1, pal.specular_top)
+    _rout(eng, 0, 0, ww, wh, 2, pal.border_outer, 1)
+    draw_studio_app_icon(eng, app_id, pal.theme_id, 12, (title_h - 24) / 2, 24)
+    _txt(eng, fonts.ui_sans, 44, (title_h - 16) / 2, title, pal.text_primary, 13)
+    _draw_capsules(eng, pal, ww, 0, title_h, true)
+
+fn _render_terminal_window(fonts: StudioFontPaths, pal: StudioChromePaletteV2, ww: i64, wh: i64) -> [u32]:
+    var eng = Engine2D.create_with_backend(ww.to_i32(), wh.to_i32(), "software")
+    _draw_window_base(eng, fonts, pal, ww, wh, 40, 0, "terminal", "Terminal - smux build & verify")
+    val lines = [
+        "$ simple check --wm --theme=" + pal.theme_id,
+        "[ok] desktop compositor: Host WM (winit + Engine2D)",
+        "[ok] palette: " + pal.display_name,
+        "[ok] icons: 60 apps (Q8 SDF AA) + 31 actions",
+        "[ok] window drag + z-order + dock relaunch live",
+        "[ok] press 1-4 or click top pills to switch theme"
+    ]
+    val ok_fg = if pal.is_light: rgb(4, 120, 87) else: rgb(52, 211, 153)
+    var i: i64 = 0
+    while i < lines.len():
+        val c = if i == 0: pal.accent_fg elif i < 3: ok_fg else: pal.text_primary
+        _txt(eng, fonts.code_mono, 18, 58 + i * 26, lines[i], c, 12)
+        i = i + 1
+    val px = eng.read_pixels()
+    eng.shutdown()
+    px
+
+fn _render_ide_window(fonts: StudioFontPaths, pal: StudioChromePaletteV2, ww: i64, wh: i64) -> [u32]:
+    var eng = Engine2D.create_with_backend(ww.to_i32(), wh.to_i32(), "software")
+    val side_w: i64 = 168
+    _draw_window_base(eng, fonts, pal, ww, wh, 40, side_w, "ide", "Simple IDE - studio_chrome_v2.spl")
+    val files = ["wm_desktop_live.spl", "studio_chrome_v2.spl", "studio_icon_renderer.spl", "app_icon_registry.spl", "interactive_shell.spl"]
+    var fi: i64 = 0
+    while fi < files.len():
+        val fy = 56 + fi * 32
+        if fi == 1:
+            _rrect(eng, 10, fy - 4, side_w - 20, 26, 6, _with_alpha(pal.accent, 36))
+            draw_studio_action_icon(eng, "code", 18, fy + 1, 16, pal.accent_fg)
+            _txt(eng, fonts.ui_sans, 40, fy + 2, files[fi], pal.text_primary, 11)
+        else:
+            draw_studio_action_icon(eng, "code", 18, fy + 1, 16, pal.text_secondary)
+            _txt(eng, fonts.ui_sans, 40, fy + 2, files[fi], pal.text_secondary, 11)
+        fi = fi + 1
+    val code = [
+        "1  use common.ui.studio_chrome_v2.{studio_chrome_palette_v2}",
+        "2  use nogc_sync_mut.ui.studio_icon_renderer.{draw_studio_app_icon}",
+        "3",
+        "4  pub fn compose_studio_window(theme_id: text):",
+        "5      val pal = studio_chrome_palette_v2(theme_id)",
+        "6      # Drag titlebar or click Dock icons to manage windows",
+        "7      # Click 1 Obsidian / 2 Pearl / 3 VS Light / 4 VS Dark",
+        "8      pal.accent_fg"
+    ]
+    var ci: i64 = 0
+    while ci < code.len():
+        val col = if ci == 3: pal.accent_fg elif ci == 5 or ci == 6: pal.text_secondary else: pal.text_primary
+        _txt(eng, fonts.code_mono, side_w + 18, 58 + ci * 24, code[ci], col, 12)
+        ci = ci + 1
+    _rrect(eng, side_w + 18, 268, ww - side_w - 36, 126, pal.card_radius_px, pal.content_card)
+    _rout(eng, side_w + 18, 268, ww - side_w - 36, 126, pal.card_radius_px, pal.border_outer, 1)
+    _txt(eng, fonts.ui_sans, side_w + 34, 286, "Interactive Window Manager Telemetry", pal.text_primary, 14)
+    _txt(eng, fonts.code_mono, side_w + 34, 314, "theme_id: " + pal.theme_id + "  |  viewport: 1280x800", pal.text_secondary, 12)
+    val ok_fg = if pal.is_light: rgb(4, 120, 87) else: rgb(52, 211, 153)
+    _txt(eng, fonts.code_mono, side_w + 34, 340, "backend: Engine2D + GuiRenderer (Windows Host)", ok_fg, 12)
+    val px = eng.read_pixels()
+    eng.shutdown()
+    px
+
+fn _render_browser_window(fonts: StudioFontPaths, pal: StudioChromePaletteV2, ww: i64, wh: i64) -> [u32]:
+    var eng = Engine2D.create_with_backend(ww.to_i32(), wh.to_i32(), "software")
+    _draw_window_base(eng, fonts, pal, ww, wh, 40, 0, "browser", "Simple Browser - simple-lang.org/studio")
+    val nav_y: i64 = 40
+    _blend(eng, 1, nav_y, ww - 2, 42, pal.sidebar_bg)
+    _blend(eng, 1, nav_y + 41, ww - 2, 1, pal.separator)
+    draw_studio_action_icon(eng, "back", 14, nav_y + 11, 20, pal.text_primary)
+    draw_studio_action_icon(eng, "forward", 44, nav_y + 11, 20, pal.text_secondary)
+    draw_studio_action_icon(eng, "reload", 74, nav_y + 11, 20, pal.text_primary)
+    draw_studio_action_icon(eng, "home", 104, nav_y + 11, 20, pal.text_primary)
+    _rrect(eng, 138, nav_y + 6, ww - 252, 30, 9, pal.content_well)
+    _rout(eng, 138, nav_y + 6, ww - 252, 30, 9, pal.border_outer, 1)
+    draw_studio_action_icon(eng, "site_info", 148, nav_y + 13, 16, pal.accent_fg)
+    _txt(eng, fonts.code_mono, 172, nav_y + 14, "https://simple-lang.org/release/1.0.0/studio", pal.text_primary, 12)
+    draw_studio_action_icon(eng, "bookmark_filled", ww - 98, nav_y + 11, 20, pal.accent_fg)
+    draw_studio_action_icon(eng, "new_tab", ww - 68, nav_y + 11, 20, pal.text_primary)
+    draw_studio_action_icon(eng, "menu", ww - 38, nav_y + 11, 20, pal.text_primary)
+
+    _txt(eng, fonts.ui_sans, 28, 102, "Simple Studio Desktop", pal.text_primary, 22)
+    _txt(eng, fonts.ui_sans, 28, 134, "Pure-Simple Host WM running live alongside Simple Browser & SimpleOS.", pal.text_secondary, 13)
+    var ci: i64 = 0
+    val titles = ["Carbon 4-Theme Palettes", "Carbon 60-App SDF Icons"]
+    val icons = ["liquid_showcase", "browser"]
+    val lines_a = ["Linear Obsidian, Pearl, VS Light & Dark", "Smooth Q8 SDF AA + 5-layer glass plates"]
+    while ci < 2:
+        val cx = 28 + ci * 324
+        val cy = 174
+        _rrect(eng, cx, cy, 308, 224, pal.card_radius_px, pal.content_card)
+        _rout(eng, cx, cy, 308, 224, pal.card_radius_px, pal.border_outer, 1)
+        draw_studio_app_icon(eng, icons[ci], pal.theme_id, cx + 18, cy + 18, 48)
+        _txt(eng, fonts.ui_sans, cx + 78, cy + 32, titles[ci], pal.text_primary, 14)
+        _txt(eng, fonts.ui_sans, cx + 18, cy + 84, lines_a[ci], pal.text_secondary, 12)
+        _rrect(eng, cx + 18, cy + 168, 130, 34, 9, pal.accent)
+        _txt_c(eng, fonts.ui_sans, cx + 18, cy + 168, 130, 34, "Active Layer", pal.accent_text, 12)
+        ci = ci + 1
+    val px = eng.read_pixels()
+    eng.shutdown()
+    px
+
+fn _render_desktop_base(fonts: StudioFontPaths, pal: StudioChromePaletteV2, w: i64, h: i64, theme_idx: i64) -> [u32]:
+    var eng = Engine2D.create_with_backend(w.to_i32(), h.to_i32(), "software")
+    _grad(eng, 0, 0, w, h, pal.wallpaper_top, pal.wallpaper_bot)
+
+    # Top Studio Menubar with clickable theme pills
+    _blend(eng, 0, 0, w, 30, pal.menubar_bg)
+    _blend(eng, 0, 29, w, 1, pal.separator)
+    draw_studio_app_icon(eng, "iceman", pal.theme_id, 14, 5, 20)
+    _txt(eng, fonts.ui_sans, 42, 7, "SimpleOS Host WM  |  " + pal.display_name, pal.text_primary, 12)
+    val labels = _theme_pill_labels()
+    var pi: i64 = 0
+    while pi < 4:
+        val px = _pill_x(pi)
+        val active = pi == theme_idx
+        val bg = if active: pal.accent else: pal.ctrl_bg
+        val fg = if active: pal.accent_text else: pal.text_primary
+        _rrect(eng, px, 4, 90, 22, 7, bg)
+        _txt_c(eng, fonts.ui_sans, px, 4, 90, 22, labels[pi], fg, 11)
+        pi = pi + 1
+    _txt(eng, fonts.code_mono, w - 134, 8, "Host WM Live", pal.accent_fg, 11)
+
+    # Bottom Studio Dock
+    val apps = _dock_apps()
+    val dock_w: i64 = 640
+    val dock_h: i64 = 64
+    val dx: i64 = (w - dock_w) / 2
+    val dy: i64 = h - dock_h - 12
+    _rrect(eng, dx, dy, dock_w, dock_h, 20, pal.dock_bg)
+    _blend(eng, dx + 20, dy + 1, dock_w - 40, 1, pal.specular_top)
+    _rout(eng, dx, dy, dock_w, dock_h, 20, pal.border_outer, 1)
+    var i: i64 = 0
+    while i < apps.len():
+        val ix = dx + 18 + i * 61
+        draw_studio_app_icon(eng, apps[i], pal.theme_id, ix, dy + 8, 44)
+        if i == 2 or i == 3 or i == 8 or i == 9:
+            _circ(eng, ix + 22, dy + dock_h - 4, 2, pal.accent_fg)
+        i = i + 1
+
+    val out = eng.read_pixels()
+    eng.shutdown()
+    out
+
+fn _bring_to_front(order: [i64], wid: i64) -> [i64]:
+    var next: [i64] = []
+    for k in order:
+        if k != wid:
+            next.push(k)
+    next.push(wid)
+    next
+
+fn _clamp_i64(v: i64, lo: i64, hi: i64) -> i64:
+    if v < lo: lo elif v > hi: hi else: v
+
+fn _present_wm_stage0(g: GuiRenderer, pal: StudioChromePaletteV2, w: i64, h: i64):
+    val dock_x = (w - 640) / 2
+    val _c0 = g.stage_clear(w, h, pal.wallpaper_top)
+    val _c1 = g.stage_fill_rect(0, 0, w, 30, pal.menubar_bg)
+    val _c2 = g.stage_fill_rect(44, 56, 520, 320, pal.content_well)
+    val _c3 = g.stage_fill_rect(130, 128, 620, 420, pal.content_well)
+    val _c4 = g.stage_fill_rect(520, 72, 700, 450, pal.content_well)
+    val _c5 = g.stage_fill_rect(dock_x, h - 76, 640, 64, pal.dock_bg)
+    val _p0 = g.present_staged(w, h)
+
+fn main() -> i64:
+    val wm_t0_us = time_now_unix_micros()
+    val args = get_cli_args()
+    var capture_path = env_get("SIMPLE_WM_CAPTURE_PATH") ?? ""
+    var headless = false
+    var quit_after_stage0 = false
+    var quit_after_first_present = false
+    var theme_idx: i64 = 0
+    var ai: i64 = 0
+    while ai < args.len():
+        val a = args[ai]
+        if a.starts_with("--capture="):
+            capture_path = a.slice(10, a.byte_len())
+        elif a == "--headless":
+            headless = true
+        elif a == "--quit-after-stage0":
+            quit_after_stage0 = true
+        elif a == "--quit-after-first-present":
+            quit_after_first_present = true
+        elif a == "--theme=liquid_light":
+            theme_idx = 1
+        elif a == "--theme=aqua_light":
+            theme_idx = 2
+        elif a == "--theme=aqua_dark":
+            theme_idx = 3
+        ai = ai + 1
+
+    val w: i64 = 1280
+    val h: i64 = 800
+    var pal = studio_chrome_palette_v2(_theme_id_for_index(theme_idx))
+    var g_opt: GuiRenderer? = None
+    if not headless:
+        g_opt = GuiRenderer.create(
+            "auto", w.to_i32(), h.to_i32(),
+            "SimpleOS Host WM - Studio Desktop (Drag Windows / Keys 1-4 Theme)"
+        )
+        if g_opt.is_none():
+            print "[host-wm] ERROR: failed to create GuiRenderer window"
+            return 1
+        if val Some(g0) = g_opt:
+            _present_wm_stage0(g0, pal, w, h)
+            val stage0_ms = (time_now_unix_micros() - wm_t0_us) / 1000
+            print "[startup-telemetry] app=wm_desktop_live stage0_present_ms={stage0_ms}"
+            val _ev0 = g0.poll_event()
+            if quit_after_stage0:
+                val _c0 = g0.close()
+                return 0
+
+    val fonts = studio_resolve_fonts()
+    var eng = Engine2D.create_with_backend(w.to_i32(), h.to_i32(), "software")
+
+    val win_w: [i64] = [520, 620, 700]
+    val win_h: [i64] = [320, 420, 450]
+    var win_x: [i64] = [44, 130, 520]
+    var win_y: [i64] = [56, 128, 72]
+    var win_vis: [bool] = [true, true, true]
+    var win_max: [bool] = [false, false, false]
+    var z_order: [i64] = [0, 1, 2]
+
+    var base_px = _render_desktop_base(fonts, pal, w, h, theme_idx)
+    var win_px_0 = _render_terminal_window(fonts, pal, win_w[0], win_h[0])
+    var win_px_1 = _render_ide_window(fonts, pal, win_w[1], win_h[1])
+    var win_px_2 = _render_browser_window(fonts, pal, win_w[2], win_h[2])
+    var cached_ready = [false, false, false, false]
+    var cached_bases: [[u32]] = [[], [], [], []]
+    var cached_w0: [[u32]] = [[], [], [], []]
+    var cached_w1: [[u32]] = [[], [], [], []]
+    var cached_w2: [[u32]] = [[], [], [], []]
+    cached_bases[theme_idx] = base_px
+    cached_w0[theme_idx] = win_px_0
+    cached_w1[theme_idx] = win_px_1
+    cached_w2[theme_idx] = win_px_2
+    cached_ready[theme_idx] = true
+    var cached_theme: i64 = theme_idx
+
+    eng.draw_image(0, 0, w.to_i32(), h.to_i32(), base_px)
+    val init_focused = z_order[z_order.len() - 1]
+    for wid in z_order:
+        if win_vis[wid]:
+            val wx = win_x[wid]
+            val wy = win_y[wid]
+            val ww = win_w[wid]
+            val wh = win_h[wid]
+            val wpx = if wid == 0: win_px_0 elif wid == 1: win_px_1 else: win_px_2
+            eng.draw_image(wx.to_i32(), wy.to_i32(), ww.to_i32(), wh.to_i32(), wpx)
+            if wid == init_focused:
+                _rout(eng, wx, wy, ww, wh, 4, pal.accent, 2)
+    val init_frame = eng.read_pixels()
+    var captured_initial = false
+    if capture_path != "":
+        val saved = save_argb_png(capture_path, init_frame, w.to_i32(), h.to_i32())
+        print "[host-wm] captured=" + capture_path + " ok=" + saved.to_text()
+        captured_initial = true
+    if headless:
+        eng.shutdown()
+        return 0
+
+    if val Some(g0) = g_opt:
+        val _ok0 = g0.present_argb_u32(w, h, init_frame)
+        val stage1_ms = (time_now_unix_micros() - wm_t0_us) / 1000
+        print "[startup-telemetry] app=wm_desktop_live stage1_hydrated_ms={stage1_ms}"
+        if quit_after_first_present:
+            val _c1 = g0.close()
+            eng.shutdown()
+            return 0
+
+    var drag_wid: i64 = -1
+    var drag_dx: i64 = 0
+    var drag_dy: i64 = 0
+    var mx: i64 = 0
+    var my: i64 = 0
+    var dock_hover_idx: i64 = -1
+    var running = true
+    var dirty = false
+
+    while running:
+        if cached_theme != theme_idx:
+            pal = studio_chrome_palette_v2(_theme_id_for_index(theme_idx))
+            if cached_ready[theme_idx]:
+                base_px = cached_bases[theme_idx]
+                win_px_0 = cached_w0[theme_idx]
+                win_px_1 = cached_w1[theme_idx]
+                win_px_2 = cached_w2[theme_idx]
+            else:
+                base_px = _render_desktop_base(fonts, pal, w, h, theme_idx)
+                win_px_0 = _render_terminal_window(fonts, pal, win_w[0], win_h[0])
+                win_px_1 = _render_ide_window(fonts, pal, win_w[1], win_h[1])
+                win_px_2 = _render_browser_window(fonts, pal, win_w[2], win_h[2])
+                cached_bases[theme_idx] = base_px
+                cached_w0[theme_idx] = win_px_0
+                cached_w1[theme_idx] = win_px_1
+                cached_w2[theme_idx] = win_px_2
+                cached_ready[theme_idx] = true
+            cached_theme = theme_idx
+            dirty = true
+
+        if dirty:
+            eng.draw_image(0, 0, w.to_i32(), h.to_i32(), base_px)
+            val focused_wid = z_order[z_order.len() - 1]
+            for wid in z_order:
+                if win_vis[wid]:
+                    val wx = win_x[wid]
+                    val wy = win_y[wid]
+                    val ww = win_w[wid]
+                    val wh = win_h[wid]
+                    val wpx = if wid == 0: win_px_0 elif wid == 1: win_px_1 else: win_px_2
+                    eng.draw_image(wx.to_i32(), wy.to_i32(), ww.to_i32(), wh.to_i32(), wpx)
+                    if wid == focused_wid:
+                        _rout(eng, wx, wy, ww, wh, 4, pal.accent, 2)
+            if dock_hover_idx >= 0:
+                val dx = (w - 640) / 2
+                val dy = h - 64 - 12
+                val ix = dx + 18 + dock_hover_idx * 61
+                _rout(eng, ix - 2, dy + 6, 48, 48, 12, pal.accent_fg, 2)
+            val frame_px = eng.read_pixels()
+            if val Some(g) = g_opt:
+                val _ok = g.present_argb_u32(w, h, frame_px)
+            if capture_path != "" and not captured_initial:
+                val saved = save_argb_png(capture_path, frame_px, w.to_i32(), h.to_i32())
+                print "[host-wm] captured=" + capture_path + " ok=" + saved.to_text()
+                captured_initial = true
+            dirty = false
+
+        if val Some(g) = g_opt:
+            var polled: i64 = 0
+            var pointer_moved = false
+            while polled < 4096:
+                val ev = g.poll_event()
+                if ev.kind == GUI_EVT_NONE:
+                    break
+                polled = polled + 1
+                if ev.kind == GUI_EVT_CLOSE:
+                    running = false
+                    break
+                elif ev.kind == GUI_EVT_MOUSE_MOVED:
+                    mx = (ev.x + 0.5) as i64
+                    my = (ev.y + 0.5) as i64
+                    pointer_moved = true
+                elif ev.kind == GUI_EVT_MOUSE_BUTTON and ev.btn == 0:
+                    mx = (ev.x + 0.5) as i64
+                    my = (ev.y + 0.5) as i64
+                    if not ev.pressed:
+                        drag_wid = -1
+                    else:
+                        var handled = false
+                        if my >= 0 and my <= 30:
+                            var pi: i64 = 0
+                            while pi < 4:
+                                val px = _pill_x(pi)
+                                if mx >= px and mx <= px + 90:
+                                    theme_idx = pi
+                                    handled = true
+                                    break
+                                pi = pi + 1
+                        if not handled:
+                            val dx = (w - 640) / 2
+                            val dy = h - 64 - 12
+                            if my >= dy and my <= dy + 64 and mx >= dx and mx <= dx + 640:
+                                var di: i64 = 0
+                                while di < 10:
+                                    val ix = dx + 18 + di * 61
+                                    if mx >= ix and mx <= ix + 44:
+                                        val target_wid = if di == 8: 0 elif di == 3: 1 elif di == 2: 2 else: 2
+                                        win_vis[target_wid] = true
+                                        z_order = _bring_to_front(z_order, target_wid)
+                                        dirty = true
+                                        handled = true
+                                        break
+                                    di = di + 1
+                        if not handled:
+                            var zi: i64 = z_order.len() - 1
+                            while zi >= 0:
+                                val wid = z_order[zi]
+                                val wx = win_x[wid]
+                                val wy = win_y[wid]
+                                val ww = win_w[wid]
+                                val wh = win_h[wid]
+                                if win_vis[wid] and mx >= wx and mx <= wx + ww and my >= wy and my <= wy + wh:
+                                    z_order = _bring_to_front(z_order, wid)
+                                    if my <= wy + 40:
+                                        if mx >= wx + ww - 40 and mx <= wx + ww - 12:
+                                            win_vis[wid] = false
+                                        elif mx >= wx + ww - 76 and mx <= wx + ww - 48:
+                                            win_vis[wid] = false
+                                        elif mx >= wx + ww - 112 and mx <= wx + ww - 84:
+                                            if win_max[wid]:
+                                                win_x[wid] = if wid == 0: 44 elif wid == 1: 130 else: 520
+                                                win_y[wid] = if wid == 0: 56 elif wid == 1: 128 else: 72
+                                                win_max[wid] = false
+                                            else:
+                                                win_x[wid] = 24
+                                                win_y[wid] = 44
+                                                win_max[wid] = true
+                                        else:
+                                            drag_wid = wid
+                                            drag_dx = mx - wx
+                                            drag_dy = my - wy
+                                    dirty = true
+                                    break
+                                zi = zi - 1
+                elif ev.kind == GUI_EVT_KEYBOARD and ev.pressed:
+                    val canon = winit_keycode_to_canon(ev.keycode)
+                    if canon == CANON_ESCAPE:
+                        running = false
+                        break
+                    elif canon == CANON_1:
+                        theme_idx = 0
+                    elif canon == CANON_2:
+                        theme_idx = 1
+                    elif canon == CANON_3:
+                        theme_idx = 2
+                    elif canon == CANON_4:
+                        theme_idx = 3
+                    elif canon == CANON_T or canon == CANON_SPACE:
+                        theme_idx = (theme_idx + 1) % 4
+            if running and pointer_moved:
+                if drag_wid >= 0:
+                    val next_wx = _clamp_i64(mx - drag_dx, 8, w - win_w[drag_wid] - 8)
+                    val next_wy = _clamp_i64(my - drag_dy, 32, h - 84)
+                    if next_wx != win_x[drag_wid] or next_wy != win_y[drag_wid]:
+                        win_x[drag_wid] = next_wx
+                        win_y[drag_wid] = next_wy
+                        dirty = true
+                else:
+                    val dx = (w - 640) / 2
+                    val dy = h - 64 - 12
+                    var next_hover: i64 = -1
+                    if my >= dy and my <= dy + 64 and mx >= dx and mx <= dx + 640:
+                        var di: i64 = 0
+                        while di < 10:
+                            val ix = dx + 18 + di * 61
+                            if mx >= ix and mx <= ix + 44:
+                                next_hover = di
+                                break
+                            di = di + 1
+                    if next_hover != dock_hover_idx:
+                        dock_hover_idx = next_hover
+                        dirty = true
+        if not dirty:
+            sleep_ms(12)
+
+    if val Some(g) = g_opt:
+        val _closed = g.close()
+    eng.shutdown()
+    0

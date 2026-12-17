@@ -1,0 +1,106 @@
+"""
+# Prevention spec for cross-module SymbolId collision in HM project type tables
+
+Every HirModule assigns SymbolIds locally starting at 0, so a foreign module's
+type declaration (e.g. `S0 { value: text }`) can share the same numeric
+SymbolId as an unrelated imported type (`TestDurationMs { value: f64 }`).
+Project-wide HM tables (`register_project_type_methods` / `HmProjectTypeIndexV1`)
+must key foreign declarations only by canonical `owner::type::member` (never bare
+module-local `sym_id::member`), and lookups in `Field`, `MethodCall`, and enum
+variant queries must resolve `owner::name::...` before falling back to local
+`sym_id` entries.
+"""
+# @req REQ-SSPEC-COMPILER
+# @tag: unit, compiler, type_infer
+
+use std.spec.{describe, it, expect, step}
+use compiler.common.config.{Logger}
+use compiler.common.driver_compile_options.{driver_core_compile_options_default}
+use compiler.common.driver_core_modes.{CompileMode}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_types.{HirModule}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.driver.driver_types.{SourceFile}
+use compiler.driver.driver.{compiler_driver_create}
+use compiler.driver.driver_hir_pipeline_impl.*
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_fn_value_receipt_v1}
+use compiler.types.type_infer_types.{HmInferContext}
+use compiler.types.type_infer.inference_control.*
+use compiler.types.type_infer.project_type_index_v1.{HmProjectTypeIndexV1}
+
+fn _lower_mod(src: text, path: text, name: text) -> HirModule:
+    val parsed = parse_full_frontend(src, path, name, Logger(level: 0))
+    var lowering = HirLowering.with_filename(path)
+    lowering.lower_module(parsed)
+
+val OTHER_MOD_SRC = "pub struct S0:\n    value: text\npub struct S1:\n    value: text\npub struct S2:\n    value: text\npub struct S3:\n    value: text\n"
+val DUR_MOD_SRC = "pub struct TestDurationMs:\n    value: f64\n"
+val USE_DUR_SRC = "use mod_dur." + r"{TestDurationMs}" + "\n\nfn check(d: TestDurationMs) -> bool:\n    d.value > 1000.0\n"
+
+val ENUM_A_SRC = "pub enum ColorA:\n    Red\n    Green\n"
+val ENUM_B_SRC = "pub enum ModeB:\n    Fast\n    Slow\n    Turbo\n"
+val USE_ENUM_B_SRC = "use enum_b." + r"{ModeB}" + "\n\nfn tag(m: ModeB) -> i64:\n    match m:\n        case ModeB.Fast: 1\n        case ModeB.Slow: 2\n        case ModeB.Turbo: 3\n"
+
+val LOCAL_STRUCT_SRC = "struct LocalBox:\n    value: f64\n\nfn read_val(b: LocalBox) -> bool:\n    b.value > 0.0\n"
+
+describe "HM cross-module SymbolId isolation":
+    it "resolves imported struct field by canonical owner even when foreign structs collide on sym_id":
+        step("Drive mod_dur, colliding mod_other, and mod_use through CompilerDriver")
+        var opts = driver_core_compile_options_default()
+        opts.mode = CompileMode.Aot
+        var drv = compiler_driver_create(opts)
+        drv.ctx.sources = [
+            SourceFile(path: "src/mod_dur.spl", content: DUR_MOD_SRC, module_name: "mod_dur"),
+            SourceFile(path: "src/mod_other.spl", content: OTHER_MOD_SRC, module_name: "mod_other"),
+            SourceFile(path: "src/mod_use.spl", content: USE_DUR_SRC, module_name: "mod_use")
+        ]
+        var mods: Dict<text, ParserModule> = {}
+        mods["mod_dur"] = parse_full_frontend(DUR_MOD_SRC, "src/mod_dur.spl", "mod_dur", Logger(level: 0))
+        mods["mod_other"] = parse_full_frontend(OTHER_MOD_SRC, "src/mod_other.spl", "mod_other", Logger(level: 0))
+        mods["mod_use"] = parse_full_frontend(USE_DUR_SRC, "src/mod_use.spl", "mod_use", Logger(level: 0))
+        drv.ctx.modules = mods
+        val (ctx, ok) = drv.lower_and_check_impl()
+        expect(ok).to_equal(true)
+        expect(ctx.errors.len()).to_equal(0)
+
+    it "keeps bare sym_id field keys out of HmProjectTypeIndexV1 layer and passes layered receipt":
+        step("Sync HmProjectTypeIndexV1 with colliding modules and verify layer keys + receipt")
+        val m_other = _lower_mod(OTHER_MOD_SRC, "src/mod_other.spl", "mod_other")
+        val m_dur = _lower_mod(DUR_MOD_SRC, "src/mod_dur.spl", "mod_dur")
+        val m_use = _lower_mod(USE_DUR_SRC, "src/mod_use.spl", "mod_use")
+        var proj: Dict<text, HirModule> = {}
+        proj["mod_dur"] = m_dur
+        proj["mod_other"] = m_other
+        var idx = HmProjectTypeIndexV1.new()
+        idx.sync_v1(proj)
+        val layer = idx.layer_v1()
+        expect(layer.declared_type_fields.contains_key("mod_dur::TestDurationMs::value")).to_equal(true)
+        expect(layer.declared_type_fields.contains_key("0::value")).to_equal(false)
+        expect(layer.declared_type_fields.contains_key("1::value")).to_equal(false)
+        val receipt = collect_module_fn_value_receipt_v1("mod_use", m_use, {}, Some(layer))
+        expect(receipt.errors.len()).to_equal(0)
+
+    it "resolves cross-module enum variant lists by owner::enum_name instead of colliding sym_id":
+        step("Check _enum_variant_list_for_symbol when enum_a and enum_b collide on local sym_id")
+        val m_a = _lower_mod(ENUM_A_SRC, "src/enum_a.spl", "enum_a")
+        val m_b = _lower_mod(ENUM_B_SRC, "src/enum_b.spl", "enum_b")
+        val m_use = _lower_mod(USE_ENUM_B_SRC, "src/use_enum_b.spl", "use_enum_b")
+        var proj: Dict<text, HirModule> = {}
+        proj["enum_a"] = m_a
+        proj["enum_b"] = m_b
+        var idx = HmProjectTypeIndexV1.new()
+        idx.sync_v1(proj)
+        val layer = idx.layer_v1()
+        expect(layer.declared_enum_variant_lists.contains_key("0")).to_equal(false)
+        expect(layer.declared_enum_variant_lists.contains_key("1")).to_equal(false)
+        expect(layer.declared_enum_variant_lists.contains_key("enum_b::ModeB")).to_equal(true)
+        val receipt = collect_module_fn_value_receipt_v1("use_enum_b", m_use, {}, Some(layer))
+        expect(receipt.errors.len()).to_equal(0)
+
+    it "continues resolving local single-module struct fields cleanly":
+        step("Typecheck a local struct field without project modules")
+        val m_local = _lower_mod(LOCAL_STRUCT_SRC, "src/local_box.spl", "local_box")
+        val receipt = collect_module_fn_value_receipt_v1("local_box", m_local)
+        expect(receipt.errors.len()).to_equal(0)

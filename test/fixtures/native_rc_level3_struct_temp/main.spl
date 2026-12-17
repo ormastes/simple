@@ -1,0 +1,108 @@
+# Native RC stage 3 struct temporaries (SIMPLE_NATIVE_TEXT_RC=3): an unbound
+# value-struct literal argument (`use_cap(Cap(value: i))`) lent to a callee
+# that only reads it, or copies it on entry, is freed after the call together
+# with any RC-counted fields (`Named`) and nested inline struct literal fields
+# (`Outer(inner: Cap(..))`), both same-module and cross-module (`XCap`,
+# `XNamed`). Every shape where the callee may keep the block (stored, pushed,
+# returned, generic, `mut`, method receiver, named argument) must keep it
+# alive. Run under MallocScribble / MallocGuardEdges, so a premature free
+# shows up as a wrong value. `flat=1` means RSS did not grow between 200k and
+# 2M calls.
+
+use test.fixtures.native_rc_level3_struct_temp.provider.{XCap, XNamed, xuse_cap, xcopy_cap, xname_len, xkeep_cap}
+
+extern fn rt_process_rss_kib() -> i64
+
+struct Cap:
+    value: i64
+
+struct Named:
+    name: text
+    n: i64
+
+struct Outer:
+    inner: Cap
+    k: i64
+
+impl Cap:
+    fn twice() -> i64:
+        self.value * 2
+
+fn use_cap(c: Cap) -> i64:
+    c.value + 1
+
+fn name_len(x: Named) -> i64:
+    x.name.len() + x.n
+
+fn copy_cap(c: Cap, extra: i64) -> i64:
+    var total = c.value
+    var j = 0
+    while j < extra:
+        total = total + use_cap(c)
+        j = j + 1
+    total
+
+fn keep_cap(c: Cap) -> Cap:
+    c
+
+fn bump(mut c: Cap) -> i64:
+    c.value = c.value + 3
+    c.value
+
+fn id<T>(x: T) -> T:
+    x
+
+fn outer_k(o: Outer) -> i64:
+    o.inner.value + o.k
+
+fn find_first(n: i64) -> i64:
+    var i = 0
+    while i < n:
+        if use_cap(Cap(value: i)) > 5:
+            return i
+        i = i + 1
+    -1
+
+fn run(n: i64, kept: [Cap], names: [Named]) -> i64:
+    var sum = 0
+    var i = 0
+    while i < n:
+        sum = sum + use_cap(Cap(value: i))
+        sum = sum + name_len(Named(name: "nm{i % 10}", n: 1))
+        sum = sum + copy_cap(Cap(value: 1), 2)
+        sum = sum + outer_k(Outer(inner: Cap(value: 2), k: 3))
+        sum = sum + xuse_cap(XCap(value: i))
+        sum = sum + xcopy_cap(XCap(value: 1), 2)
+        sum = sum + xname_len(XNamed(name: "xn{i % 10}", n: 1))
+        i = i + 1
+    sum
+
+fn main() -> i64:
+    var kept: [Cap] = []
+    var xkept: [XCap] = []
+    var names: [Named] = []
+    var bad = 0
+    var ksum = 0
+    var i = 0
+    while i < 50:
+        val k = keep_cap(Cap(value: i))
+        kept.push(k)
+        val g = id(Cap(value: i + 100))
+        kept.push(g)
+        val xk = xkeep_cap(XCap(value: i + 200))
+        xkept.push(xk)
+        ksum = ksum + bump(Cap(value: i)) + Cap(value: i).twice() + use_cap(c: Cap(value: i)) + name_len(Named(name: "nm{i % 10}", n: 1)) + outer_k(Outer(inner: Cap(value: 2), k: 3))
+        i = i + 1
+    var j = 0
+    while j < 50:
+        if kept[j * 2].value != j or kept[j * 2 + 1].value != j + 100 or xkept[j].value != j + 200:
+            bad = bad + 1
+        j = j + 1
+    val first = find_first(100)
+    val s1 = run(200000, kept, names)
+    val r1 = rt_process_rss_kib()
+    val s2 = run(1800000, kept, names)
+    val r2 = rt_process_rss_kib()
+    val flat = if r2 - r1 < 40000: 1 else: 0
+    print "s1={s1} s2={s2} bad={bad} ksum={ksum} first={first} flat={flat}"
+    0

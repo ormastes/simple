@@ -3799,7 +3799,15 @@ impl MirLowering:
 
     me runtime_option_scalar_payload(base: HirExpr, base_local: LocalId, result_type: MirType) -> LocalId:
         """Present-edge payload of `.?` over a runtime-value word (`xs[k]` via
-        rt_array_get) whose declared type is a scalar `T?`.
+        rt_array_get) whose declared type is a scalar `T?`."""
+        val declared_inner = self.option_inner_hir_type_for_local(base, base_local)
+        self.runtime_option_scalar_payload_for_inner(base_local, declared_inner, result_type)
+
+    me runtime_option_scalar_payload_for_inner(base_local: LocalId, declared_inner: HirType?, result_type: MirType) -> LocalId:
+        """Decode a runtime-value Option word with known optional inner scalar
+        type (`T?`), handling both canonical Option boxes (rt_enum_new(1, 0,
+        raw) from `[T?]`) and flat tagged RuntimeValues (rt_string_parse_int,
+        rt_string_to_float, rt_dict_get).
 
         A `[T?]` element is the Option BOX itself (rt_enum_new(1, 0, raw)), and
         a concrete box carries the RAW payload; decoding the word as a tagged
@@ -3810,8 +3818,8 @@ impl MirLowering:
         doc/08_tracking/bug/native_if_val_presence_test_dropped_2026-11-15.md"""
         var scalar_payload = false
         var bool_payload = false
-        if val declared_inner = self.option_inner_hir_type_for_local(base, base_local):
-            match declared_inner.kind:
+        if val inner = declared_inner:
+            match inner.kind:
                 case HirTypeKind.Bool:
                     scalar_payload = true
                     bool_payload = true
@@ -3845,7 +3853,13 @@ impl MirLowering:
         var b_box = self.builder
         b_box.switch_to_block(box_block)
         self.builder = b_box
-        val raw_payload = self.enum_payload_value(self.option_payload_or_self(base_local), result_type)
+        var raw_payload = self.enum_payload_value(self.option_payload_or_self(base_local), result_type)
+        if self.mir_type_is_integer(result_type):
+            val actual_payload_ty = self.local_mir_type_of(raw_payload) ?? MirType.unit()
+            if actual_payload_ty.kind != result_type.kind:
+                var b_cast = self.builder
+                raw_payload = b_cast.emit_cast(mir_operand_copy(raw_payload), result_type)
+                self.builder = b_cast
         b_box = self.builder
         b_box.emit_copy(payload, raw_payload)
         b_box.terminate_goto(merge_block)
@@ -5315,6 +5329,18 @@ impl MirLowering:
             val plain_enum_owner = self.local_interp_enum_owner_id(interp_local)
             if val option_text = self.render_optional_interp_operand(interp_local, debug):
                 rendered = option_text
+            elif debug and (self.option_value_locals.has(interp_local.id) or self.local_declared_hir_type_is_optional(interp_local.id)):
+                val opt_dbg_op = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str("rt_opt_value_to_string"),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+                ), call_origin: MirCallOrigin.Runtime)
+                var b_opt_dbg = self.builder
+                val opt_dbg_res = b_opt_dbg.emit_call(opt_dbg_op, [mir_operand_copy(interp_local)], MirType.i64())
+                self.builder = b_opt_dbg
+                if val opt_dbg_local = opt_dbg_res:
+                    self.mark_tagged_text_local(opt_dbg_local.id)
+                    self.fresh_text_temps[opt_dbg_local.id] = true
+                    rendered = mir_operand_copy(opt_dbg_local)
             elif plain_enum_owner >= 0:
                 # A plain user enum renders its variant (owner decision
                 # 2026-12-07), freed after the concat like a scalar render.
@@ -10810,7 +10836,18 @@ impl MirLowering:
                 var coalesce_optional_fallback: HirType? = None
                 if coalesce_annotation_admits_optional:
                     coalesce_optional_fallback = self.null_coalesce_optional_fallback_type(left, left_local, right)
-                if val nc_inner_type = self.option_inner_hir_type_for_local(left, left_local):
+                var nc_inner_opt = self.option_inner_hir_type_for_local(left, left_local)
+                # A struct-valued `d[k]` read binds the bare `V`, not `V?`, so
+                # no Option inner type is found and the some-branch decoded
+                # the record handle with rt_value_as_int_wide (garbage
+                # pointer). Treat the bare declared record as the payload.
+                # bug=native_coalesce_struct_dict_read_decoded_as_int_2026-12-17
+                if nc_inner_opt.is_none() and coalesce_optional_fallback.is_none():
+                    if val bare_left_type = coalesce_left_type:
+                        match bare_left_type.kind:
+                            case HirTypeKind.Named(_, _): nc_inner_opt = Some(bare_left_type)
+                            case _: ()
+                if val nc_inner_type = nc_inner_opt:
                     # Bug (native_typed_array_text_element_destroyed_at_store,
                     # "still open" item `.first()`/`.last()`): `result_type`
                     # above is derived ONLY from the `??` expression's own HIR
@@ -10933,6 +10970,8 @@ impl MirLowering:
                     left_value = self.option_payload_or_self(left_local)
                     if self.is_runtime_value_local(left_local.id) and not self.option_value_locals.contains(left_local.id):
                         left_value = self.decode_runtime_value(left_local, result_type)
+                    elif self.local_is_erased_type_param_option_v1(left_local) and result_type.kind != MirTypeKind.Bool:
+                        left_value = self.decode_runtime_value(left_value, result_type)
                     else:
                         left_value = self.enum_payload_value(left_value, result_type)
                 if val tuple_payload = coalesce_tuple_type:
@@ -11361,6 +11400,9 @@ impl MirLowering:
                         case HirTypeKind.Optional(_):
                             self.remember_local_hir_type(result_local.id, exists_payload_type, 0, 0)
                             self.option_value_locals[result_local.id] = true
+                            self.mark_runtime_value_local(result_local.id)
+                        case HirTypeKind.TypeParam(_, _) | HirTypeKind.Any:
+                            self.remember_local_hir_type(result_local.id, exists_payload_type, 0, 0)
                             self.mark_runtime_value_local(result_local.id)
                         case HirTypeKind.Named(exists_named_owner, _):
                             # The if-val binder carries a raw payload-or-nil

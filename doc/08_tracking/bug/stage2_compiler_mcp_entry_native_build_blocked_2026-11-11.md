@@ -134,3 +134,10 @@ for a failing module before changing ownership checks.
 
 Both commands exited 1 before linking. The earlier MIR issue remains
 unverified. No servers were deployed and TODO 720 remains blocked.
+
+## Verification 2026-12-17 (`P5A-W7`, `c649bed9055`)
+
+- Promoted `_tooling_roots` across request scopes in `src/lib/nogc_sync_mut/storage_roots/tooling_paths.spl` and `src/app/mcp/main.spl`.
+- Built native `simple_mcp_server` (`393` objects, `2,478,992` B, sha256 `6a43a5413ba89128536013b9911ce9f8fe9846191b9f9b8b9e57055514d215a8`, `--probe` `version=4.0.0 tools=189 tool_set=auto`) and native `simple_lsp_mcp_server` (`214` objects, `1,107,016` B, sha256 `f2f86b85101600cc13b61fe976f298932b360283a57419209e4411fce812c367`) using `GH-RC74-P3B` + extended `core-c-bootstrap` capsule (`79/79` selfchecks).
+- Verified `mcp_stdio_integration_spec.spl` (`16/16 PASS`), `mcp_tooling_roots_request_scope_promotion_spec.spl` (`2/2 PASS`, `spipe-docgen` `0 stubs`), `mcp_request_scope_spec.spl` (`4/4 PASS`), `mcp_entry_byte_len_shapes_spec.spl` (`1/1 PASS`), and `lsp_process_lifecycle_test.cjs` (`11/11 PASS`).
+- Status: `closed`.

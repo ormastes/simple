@@ -1,0 +1,43 @@
+# Regression spec ensuring direct Linux ELF linker invocations (`ld.lld`, `mold`,
+# `ld`) supply compiler runtime builtins and unwinder libraries (`-lgcc`,
+# `--as-needed`, `-lgcc_s`, `--no-as-needed`) before `crtend.o`, without mutating
+# `native_link_std_lib_args`.
+#
+# @cover src/compiler/70.backend/linker/_LinkerWrapper/native_all_support.spl
+# @cover src/compiler/70.backend/linker/_LinkerWrapper/native_linking.spl
+# @cover src/compiler/70.backend/linker/mold.spl
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use compiler.backend.linker._LinkerWrapper.native_all_support.{
+    native_direct_compiler_runtime_args_v1,
+    native_link_std_lib_args
+}
+
+describe "Direct Linux compiler runtime builtins regression":
+    it "emits -lgcc and as-needed -lgcc_s only for Linux direct ELF links":
+        expect(native_direct_compiler_runtime_args_v1("linux")).to_equal([
+            "-lgcc", "--as-needed", "-lgcc_s", "--no-as-needed"
+        ])
+        for other_os in ["darwin", "macos", "freebsd", "windows-mingw", "windows-msvc"]:
+            expect(native_direct_compiler_runtime_args_v1(other_os)).to_equal([])
+
+    it "keeps native_link_std_lib_args unchanged for Linux direct links":
+        expect(native_link_std_lib_args("linux", "ld")).to_equal([
+            "-lc", "-lpthread", "-ldl", "--as-needed", "-lm", "--no-as-needed"
+        ])
+
+    it "emits compiler runtime and unwinder libs before crtend in native_linking.spl and mold.spl":
+        val native_src = file_read("src/compiler/70.backend/linker/_LinkerWrapper/native_linking.spl") ?? ""
+        val runtime_idx = native_src.index_of("native_direct_compiler_runtime_args_v1(os)")
+        val crtend_idx = native_src.index_of("args.push(crt.crtend)")
+        expect(runtime_idx).to_be_greater_than(-1)
+        expect(crtend_idx).to_be_greater_than(runtime_idx)
+
+        val mold_src = file_read("src/compiler/70.backend/linker/mold.spl") ?? ""
+        val mold_gcc_idx = mold_src.index_of("args.push(\"-lgcc\")")
+        val mold_gcc_s_idx = mold_src.index_of("args.push(\"-lgcc_s\")")
+        val mold_crtend_idx = mold_src.index_of("args.push(crt.crtend)")
+        expect(mold_gcc_idx).to_be_greater_than(-1)
+        expect(mold_gcc_s_idx).to_be_greater_than(mold_gcc_idx)
+        expect(mold_crtend_idx).to_be_greater_than(mold_gcc_s_idx)

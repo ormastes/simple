@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** OPEN (findings; nothing deleted)
+**Status:** CLOSED (2026-12-17; all remaining WS/ConnStream/HTTP coverage gaps resolved and verified at `6770a3497d19566c11888b598e53f28f98192675`)
 
 **Re-confirmed 2026-08-09:** re-read in full. This doc is a measurement/
 characterization record, not a single localized code defect — its content is
@@ -365,3 +365,20 @@ and after this change, identical: `ui_web_ws_admission_spec` 0/7
 (`ui_web_ws_handle_client_frame` not found) and
 `browser_h1_loopback_e2e_spec` 8/12 (`h1: aggregate request deadline
 exceeded`) are pre-existing.
+
+## Update 2026-12-17 — remaining items fixed & verified; closed
+
+All remaining items listed in the 2026-12-15 update were inspected, fixed, and verified on `linux_aarch64` (`bin/local/simple`, interpreter) at commit `6770a3497d19566c11888b598e53f28f98192675`:
+
+1. **ConnStream TCP read-side type mismatches:** already resolved in commit `d7e3ea2304b` (`ui_web_connstream_tcp_write_all_text_type_2026-12-15` closed). Re-verified `test/02_integration/app/ui.web/connstream_tcp_read_spec.spl`: `7/7 PASS`.
+2. **3 missing WS behavioral cases (`test/02_integration/app/ui.web/ws_e2e_spec.spl`, `17/17 PASS`):**
+   - `send_ws_text` 64-bit extended length branch (`65536` bytes): verified exact `[0x81, 127, 0,0,0,0, 0,1,0,0]` wire header + `ws_parse_frame` payload decode over loopback.
+   - `send_ws_close` >125-byte reason handling: fixed latent RFC 6455 §5.5 bug in `src/app/ui.web/ws_handler.spl` (previously emitted illegal `126` extended length byte on Close control frames, rejected by `ws_parse_frame`). Clamped `reason_bytes` UTF-8-safely to <=123 bytes so payload <=125 bytes. Verified with 130-byte reason over loopback (`[0x88, 125, 0x03, 0xe9, ...]`) + `ws_parse_frame` decode; sabotage-tested (`123 -> 124` immediately fails `128!=127`, `126!=125`, `ws_parse_frame` returns `None`).
+   - Subprotocol-bearer 101 `Sec-WebSocket-Protocol` echo: verified `Sec-WebSocket-Protocol: simple-ui, bearer.<token>` without `Authorization` header returns exact 101 with `Sec-WebSocket-Protocol: simple-ui` and does not echo the bearer token.
+3. **3 HTTP source-grep specs converted to behavioral specs (0 `rt_file_read_text` greps remaining):**
+   - Fixed latent defects hidden by the source-grep specs:
+     - `src/lib/gc_async_mut/http/response.spl` used broken `import ... from` syntax (`error[E1002]: function 'from' not found`); converted to `use std.gc_async_mut.http.{common,types}.{...}`.
+     - `build_response` (all 3 HTTP tiers) and `build_request` (all 3 HTTP tiers) appended `format_headers` (which already ends with `\r\n`) before `""` in `parts.join("\r\n")`, producing an extra `\r\n` that corrupted every non-empty response/request body with a leading `\r\n`. Fixed across `gc_async_mut`, `nogc_async_mut`, `nogc_sync_mut`.
+     - Marked zero-primitive public HTTP request/response helpers `pub` where needed.
+   - Converted `response_empty_guard_spec.spl` (`4/4 PASS`), `response_plain_text_helper_dedup_spec.spl` (`4/4 PASS`), `request_empty_guard_spec.spl` (`3/3 PASS`). Because same-signature functions across `gc_async_mut`, `nogc_async_mut`, and `nogc_sync_mut` trigger cross-module symbol collision in a single process, isolated per-tier behavioral specs (`test/01_unit/lib/gc_async_mut/http/response_spec.spl` `3/3`, `test/01_unit/lib/nogc_async_mut/http/response_spec.spl` `4/4`, `test/01_unit/lib/nogc_async_mut/http/request_spec.spl` `4/4`, `test/01_unit/lib/nogc_sync_mut/http/request_spec.spl` `4/4`, `test/01_unit/lib/gc_async_mut/http/request_spec.spl` `2/2`) run in separate processes and are invoked directly by the empty-guard specs (sabotage-checked on `gc_async_mut` -> `3/4` failed as expected).
+4. **Neighbours re-verified:** `ws_handler_spec.spl` `13/13 PASS`, `web_auth_hardening_spec.spl` `21/21 PASS`.

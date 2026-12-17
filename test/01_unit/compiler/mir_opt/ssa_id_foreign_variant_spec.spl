@@ -1,0 +1,89 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# Seed interpreter foreign-variant collision guard for BlockId / LocalId
+
+Verifies at runtime (with `compiler.frontend.parser_types_expr.GpuIntrinsicKind`
+loaded in scope) that `ssa_block_id_value` reads `.id` accurately without
+foreign-variant misbinding, and verifies the source contract on
+`ssa_local_id_value`, `ssa_local_payload_valid`, and
+`var_reassign_local_id_value` (`.id` field reads guarded by
+`ssa_local_carrier_absent`, avoiding `case BlockId(...)` / `case LocalId(...)`;
+`rt_value_is_nil` inside `ssa_local_carrier_absent` is `rust-only` / native
+ABI and unbound in the pure-Simple HIR interpreter).
+"""
+
+# @tag: unit, compiler, mir_opt, ssa
+
+use std.spec.*
+use std.nogc_sync_mut.sffi.fs.{file_read_text_unchecked}
+use compiler.frontend.parser_types_expr.{GpuIntrinsicKind}
+use compiler.mir.mir_instructions.{BlockId}
+use compiler.mir.mir_types.{LocalId}
+use compiler.mir_opt.var_reassign_ssa.{ssa_block_id_value}
+
+fn fn_slice(src: text, header: text, end_marker: text) -> text:
+    val start = src.index_of(header) ?? -1
+    if start < 0:
+        return ""
+    val rest = src.substring(start)
+    val stop = rest.index_of(end_marker) ?? -1
+    if stop < 0:
+        return rest
+    rest.substring(0, stop)
+
+fn code_lines_only(slice: text) -> text:
+    var out: [text] = []
+    for line in slice.split("\n"):
+        val trimmed = line.trim()
+        if trimmed != "" and not trimmed.starts_with("#"):
+            out.push(line)
+    out.join("\n")
+
+describe "SSA BlockId and LocalId extraction with GpuIntrinsicKind in scope":
+    it "reads BlockId.id at runtime without foreign-variant misbinding":
+        val _gpu_b = GpuIntrinsicKind.BlockId(0)
+        val _gpu_l = GpuIntrinsicKind.LocalId(0)
+        val _local_t = LocalId(id: 0)
+        expect(ssa_block_id_value(BlockId(id: 0))).to_equal(0)
+        expect(ssa_block_id_value(BlockId(id: 7))).to_equal(7)
+
+    it "keeps field reads and absence guards in var_reassign_ssa and var_reassign_analysis":
+        val ssa_src = file_read_text_unchecked("src/compiler/60.mir_opt/mir_opt/var_reassign_ssa.spl") ?? ""
+        expect(ssa_src.len()).to_be_greater_than(0)
+        val local_id_body = code_lines_only(fn_slice(ssa_src, "fn ssa_local_id_value(", "\nfn ssa_local_payload_valid("))
+        expect(local_id_body.contains("if ssa_local_carrier_absent(local):")).to_equal(true)
+        expect(local_id_body.contains("local.id")).to_equal(true)
+        expect(local_id_body.contains("case LocalId(")).to_equal(false)
+
+        val payload_body = code_lines_only(fn_slice(ssa_src, "fn ssa_local_payload_valid(", "\nfn ssa_block_id_value("))
+        expect(payload_body.contains("if ssa_local_carrier_absent(local):")).to_equal(true)
+        expect(payload_body.contains("local.id >= 0")).to_equal(true)
+        expect(payload_body.contains("case LocalId(")).to_equal(false)
+
+        val block_id_body = code_lines_only(fn_slice(ssa_src, "fn ssa_block_id_value(", "\nfn ssa_rewrite_operand("))
+        expect(block_id_body.contains("block.id")).to_equal(true)
+        expect(block_id_body.contains("case BlockId(")).to_equal(false)
+
+        val analysis_src = file_read_text_unchecked("src/compiler/60.mir_opt/mir_opt/var_reassign_analysis.spl") ?? ""
+        expect(analysis_src.len()).to_be_greater_than(0)
+        val analysis_body = code_lines_only(fn_slice(analysis_src, "fn var_reassign_local_id_value(", "\nfn local_count_increment("))
+        expect(analysis_body.contains("if ssa_local_carrier_absent(local):")).to_equal(true)
+        expect(analysis_body.contains("local.id")).to_equal(true)
+        expect(analysis_body.contains("case LocalId(")).to_equal(false)
+
+        val qid_src = file_read_text_unchecked("src/compiler/60.mir_opt/mir_opt/collection_query_identity.spl") ?? ""
+        expect(qid_src.len()).to_be_greater_than(0)
+        val qid_body = code_lines_only(fn_slice(qid_src, "fn _collection_query_local_id(", "\nfn _collection_query_frame("))
+        expect(qid_body.contains("if ssa_local_carrier_absent(local):")).to_equal(true)
+        expect(qid_body.contains("local.id")).to_equal(true)
+        expect(qid_body.contains("case LocalId(")).to_equal(false)
+
+        val ccore_src = file_read_text_unchecked("src/compiler/60.mir_opt/mir_opt/collection_opt_core.spl") ?? ""
+        expect(ccore_src.len()).to_be_greater_than(0)
+        val cid_body = code_lines_only(fn_slice(ccore_src, "fn local_id_or_invalid(", "\n    fn local_or_nil("))
+        expect(cid_body.contains("if ssa_local_carrier_absent(local):")).to_equal(true)
+        expect(cid_body.contains("local.id")).to_equal(true)
+        expect(cid_body.contains("case LocalId(")).to_equal(false)
+        val cnil_body = code_lines_only(fn_slice(ccore_src, "fn local_or_nil(", "\n    fn local_is_array("))
+        expect(cnil_body.contains("if ssa_local_carrier_absent(local):")).to_equal(true)
+        expect(cnil_body.contains("case LocalId(")).to_equal(false)

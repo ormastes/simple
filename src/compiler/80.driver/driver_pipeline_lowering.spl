@@ -168,34 +168,41 @@ fn _driver_mcdc_budget(ctx: CompileContext, key: text, fallback: i64) -> i64:
         return 0
     fallback
 
-pub fn driver_mir_inventory_scope_end_v1(lowering: MirLowering) -> bool:
+# reason: internal setup phase selector mirroring driver_mir_inventory_scope_end_v1
+@allow(primitive_api)
+pub fn driver_mir_inventory_scope_end_phase_v1(lowering: MirLowering, promote_bootstrap_registries: bool) -> bool:
     """End one MIR setup inventory scope: pause, promote the lowering's
-    retained roots plus the flat bootstrap registries, then free the arena.
+    retained roots (and optionally the flat bootstrap registries), then free
+    the arena.
 
-    Called ONCE PER SETUP PHASE (struct prescan, enum inventory, composite
-    inventory), not once per module. `promote_transient_owner` promotes ~280
-    field roots and every root walk descends the whole reachable registry
-    graph (rt_transient_heap_promote classifies any registered array/dict as
-    walkable, promoted or not), so a per-module scope end cost
-    O(roots x accumulated graph) per module -- quadratic in the closure.
-    Measured on the admitted aarch64 stage2 (2026-11-05): 319 modules =
-    2.1 s / 2.2 s / 2.4 s per phase, 3006-module CLI closure = 545-569 s for
-    the prescan alone, which starved the MIR shard workers past their 1800 s
-    budget (claimed=0). See
-    doc/08_tracking/bug/mir_setup_inventory_scope_quadratic_2026-11-05.md.
-    The share window mirrors lower_module_transient_scoped: nodes committed by
-    one root promotion are not re-walked by the next, O(roots x graph) ->
-    O(graph) for the one promotion this phase pays."""
+    `promote_bootstrap_registries` is true for struct_prescan (which populates
+    bootstrap_mir_store and `_bootstrap_fn_*`) and false for enum_inventory and
+    composite_inventory (which write only `MirLowering` fields, avoiding
+    redundant whole-registry walks across all 20 `_bootstrap_fn_*` Dicts).
+
+    Historically (2026-11-05, `mir_setup_inventory_scope_quadratic_2026-11-05.md`),
+    per-module scope ends cost O(roots x accumulated graph) per module (3006-module
+    CLI closure spent 545-569 s in prescan alone, starving MIR shard workers past
+    their 1800 s budget with claimed=0). Opening one scope per phase/chunk and
+    keeping `transient_heap_promote_share_begin_v1`..`_end_v1` open across all
+    promotions inside the scope turns O(roots x graph) into O(graph) without
+    re-walking shared SymbolTable/HirType/MirType graphs."""
     if not transient_array_scope_pause_v1():
         val _ended = transient_array_scope_end_v1()
         return false
     val _owner_share_opened = transient_heap_promote_share_begin_v1()
     var promoted = lowering.promote_transient_owner()
+    if promote_bootstrap_registries:
+        promoted = bootstrap_mir_registries_promote() and promoted
+        promoted = bootstrap_fn_registries_promote_inventory_cut_v1() and promoted
     val _owner_share_closed = transient_heap_promote_share_end_v1()
-    promoted = bootstrap_mir_registries_promote() and promoted
-    promoted = bootstrap_fn_registries_promote_inventory_cut_v1() and promoted
     val ended = transient_array_scope_end_v1()
     promoted and ended
+
+pub fn driver_mir_inventory_scope_end_v1(lowering: MirLowering) -> bool:
+    """End one MIR setup inventory scope, promoting both lowering roots and the
+    flat bootstrap registries (see `driver_mir_inventory_scope_end_phase_v1`)."""
+    driver_mir_inventory_scope_end_phase_v1(lowering, true)
 
 pub const MIR_PRESCAN_SCOPE_CHUNK_V1: i64 = 256
 
@@ -1456,6 +1463,7 @@ impl CompilerDriver:
                     log_phase("aot:bootstrap_fixed:struct_prescan visited={bootstrap_prescan_idx} total={bootstrap_total_modules}")
                     log_build_progress("mir", "modules", bootstrap_prescan_idx, bootstrap_total_modules,
                         "mir:bootstrap_fixed:struct_prescan", 4, 6, 0, 0, "running")
+            bootstrap_lowering.prescan_literal_lend_closure_v1(self.ctx.hir_modules)
             if bootstrap_prescan_scope and not driver_mir_inventory_scope_end_v1(bootstrap_lowering):
                 self.ctx.add_error("MIR bootstrap struct prescan transient scope failed (phase scope, {bootstrap_total_modules} modules)")
                 return false
@@ -1775,6 +1783,7 @@ impl CompilerDriver:
                             _driver_pipeline_close_opt_fpt2_port_v1(mir_fpt2_port_opt)
                             return false
                         prescan_scope_active = transient_array_scope_begin_v1()
+                direct_lowering.prescan_literal_lend_closure_v1(self.ctx.hir_modules)
                 if prescan_scope_active and not driver_mir_inventory_scope_end_v1(direct_lowering):
                     self.ctx.add_error("MIR struct prescan transient scope failed (phase scope, {prescan_owner_keys.len()} modules)")
                     _driver_pipeline_close_opt_fpt2_port_v1(mir_fpt2_port_opt)
@@ -1802,6 +1811,7 @@ impl CompilerDriver:
                             _driver_pipeline_close_opt_fpt2_port_v1(mir_fpt2_port_opt)
                             return false
                         direct_prescan_scope_active = transient_array_scope_begin_v1()
+                direct_lowering.prescan_literal_lend_closure_v1(self.ctx.hir_modules)
                 if direct_prescan_scope_active and not driver_mir_inventory_scope_end_v1(direct_lowering):
                     self.ctx.add_error("MIR struct prescan transient scope failed (phase scope, {self.ctx.sources.len()} modules)")
                     _driver_pipeline_close_opt_fpt2_port_v1(mir_fpt2_port_opt)
@@ -1867,7 +1877,7 @@ impl CompilerDriver:
                 enum_inventory_idx = enum_inventory_idx + 1
                 if enum_inventory_idx % 64 == 0:
                     log_phase("aot:mir_setup:enum_inventory visited={enum_inventory_idx} total={enum_inventory_modules.len()}")
-            if enum_scope_active and not driver_mir_inventory_scope_end_v1(direct_lowering):
+            if enum_scope_active and not driver_mir_inventory_scope_end_phase_v1(direct_lowering, false):
                 self.ctx.add_error("MIR enum inventory transient scope failed (phase scope, {enum_inventory_modules.len()} modules)")
                 _driver_pipeline_close_opt_fpt2_port_v1(mir_fpt2_port_opt)
                 return false
@@ -1889,7 +1899,7 @@ impl CompilerDriver:
                 composite_inventory_idx = composite_inventory_idx + 1
                 if composite_inventory_idx % 64 == 0:
                     log_phase("aot:mir_setup:composite_inventory visited={composite_inventory_idx} total={enum_inventory_modules.len()}")
-            if composite_scope_active and not driver_mir_inventory_scope_end_v1(direct_lowering):
+            if composite_scope_active and not driver_mir_inventory_scope_end_phase_v1(direct_lowering, false):
                 self.ctx.add_error("MIR composite inventory transient scope failed (phase scope, {enum_inventory_modules.len()} modules)")
                 _driver_pipeline_close_opt_fpt2_port_v1(mir_fpt2_port_opt)
                 return false
@@ -2492,6 +2502,7 @@ impl CompilerDriver:
                 lowering.prescan_module_struct_names(
                     self.ctx.hir_modules, prescan_provider_keys[prescan_provider_i])
                 prescan_provider_i = prescan_provider_i + 1
+            lowering.prescan_literal_lend_closure_v1(self.ctx.hir_modules)
             if lowering.has_frozen_provider_port_v1():
                 val fb_fpt2_missing_mods = _driver_pipeline_fpt2_missing_provider_modules_v1(
                     self.ctx.sources, self.ctx.hir_modules)

@@ -41,7 +41,6 @@ use common.gpu.engine2d.scalar_oracle.{
     oracle_fill_const, oracle_copy_span, oracle_src_over_const, oracle_src_over_image, oracle_mask_src_over,
 }
 use std.gc_async_mut.gpu.engine2d_host_clock.{time_now_unix_micros}
-use std.nogc_sync_mut.sffi.concurrent.{atomic_int_new, atomic_int_free}
 use std.nogc_sync_mut.sffi.host_heap.{heap_arrays_owned_by_value, heap_release_sole_u32_array}
 use std.gpu.engine2d.backend_emu.{
     emu_draw_ellipse, emu_draw_ellipse_filled,
@@ -64,8 +63,6 @@ use std.gpu.engine2d.backend_emu.{
 
 pub val TILE_SIZE: i32 = 64     # Tile width/height in pixels (fits in L1 cache)
 val SW_FILL_CONTIGUOUS_CHUNK_PIXELS: i32 = 262144   # 1 MiB scratch cap (262,144 * 4 B)
-# 0 = unprobed, 1 = array.write_span unavailable (Stage-4 rc.71 interpreter), 2 = available
-var _sw_write_span_mode: i64 = 0
 
 # ============================================================================
 # Honest per-bucket kernel-table timing probe (fill_const)
@@ -488,9 +485,6 @@ impl RenderBackend for SoftwareBackend:
         if self.w > 0 and self.h > 0:
             self.sw_fill_contiguous_range(0, self.w * self.h, color)
         val dirty_count = self.dirty_tiles.len()
-        if not _sw_array_write_span_available():
-            self.dirty_tiles = [true; dirty_count]
-            return
         var dirty = 0
         while dirty < dirty_count:
             self.dirty_tiles[dirty] = true
@@ -799,8 +793,7 @@ impl RenderBackend for SoftwareBackend:
                                     var start_x = run_x
                                     var count = scale
                                     if start_x < 0:
-                                        val clipped_count = count + start_x
-                                        count = clipped_count
+                                        count = count + start_x
                                         start_x = 0
                                     if start_x + count > self.w:
                                         count = self.w - start_x
@@ -826,8 +819,7 @@ impl RenderBackend for SoftwareBackend:
                                 sy = sy + 1
                     gx = gx + 1
                 gy = gy + 1
-            val next_cursor_x = cursor_x + advance
-            cursor_x = next_cursor_x
+            cursor_x = cursor_x + advance
             i = i + 1
 
     me draw_image(x: i32, y: i32, w: i32, h: i32, pixels: [u32]):
@@ -954,9 +946,6 @@ impl RenderBackend for SoftwareBackend:
     me present():
         # Reset dirty tiles for next frame
         val dirty_count = self.dirty_tiles.len()
-        if not _sw_array_write_span_available():
-            self.dirty_tiles = [false; dirty_count]
-            return
         var i = 0
         while i < dirty_count:
             self.dirty_tiles[i] = false
@@ -1000,6 +989,10 @@ impl RenderBackend for SoftwareBackend:
             return self.mirror
         val rects = self.damage_rects(max_rects)
         val rect_count = rects.len() / 4
+        if rect_count <= 0:
+            return self.mirror
+        var mir = self.mirror
+        self.mirror = []
         var r = 0
         while r < rect_count:  # cpu-lane-loop-ok: walks the damage-rect list (4 ints per rect), bounded by rect count, not pixels
             val o = r * 4
@@ -1007,17 +1000,14 @@ impl RenderBackend for SoftwareBackend:
             val ry = rects[o + 1]
             val rw = rects[o + 2]
             val rh = rects[o + 3]
-            var row = 0
-            while row < rh:  # cpu-lane-loop-ok: one iteration per damaged-rect row; the per-row span copy is the annotated bulk body
-                val base = (ry + row) * self.w + rx
-                var c = 0
-                # cpu-lane-loop-ok: per-damaged-row span copy; this IS the bulk
-                # idiom for the boxed-pixel buffer (8 B/px, no memcpy available)
-                while c < rw:
-                    self.mirror[base + c] = self.buf[base + c]
-                    c = c + 1
-                row = row + 1
+            if rw > 0 and rh > 0:
+                var row = 0
+                while row < rh:  # cpu-lane-loop-ok: one native write_span memcpy per damaged-rect row
+                    val base = ((ry + row) * self.w + rx).to_i64()
+                    mir.write_span(self.buf, base, base, rw.to_i64())
+                    row = row + 1
             r = r + 1
+        self.mirror = mir
         self.mirror
 
     me invalidate_damage_mirror():
@@ -1810,32 +1800,25 @@ impl SoftwareBackend:
         # (representative span length, iterations) per bucket. Small spans get
         # more iterations so the wall-clock measurement window is large
         # enough to be above timer-resolution noise. Probes MEASURE only and
-        # return a verdict bitmask; registration happens HERE, on a LOCAL
-        # table that is assigned to self.kernel_table once sealed. Both
-        # indirections are deliberate: a mut table threaded through a probe
-        # loses kernel_table_register's write-back, and so does registering
-        # into self.kernel_table directly (self.field passed to a free fn —
-        # doc/08_tracking/bug/self_pass_to_free_fn_mutation_loss_2026-05-29.md).
-        # A local var -> free fn register is the one shape that persists;
-        # the sealed local is then stored with a plain field assignment.
-        # The bucket-spec's "owned-table registration persists" example
-        # guards this exact shape.
-        var table = kernel_table_new()
+        # return a verdict bitmask; registration writes directly into
+        # `self.kernel_table` (the seed interpreter self.field `mut` write-back
+        # bug was fixed in 186df1ea5c6).
+        self.kernel_table = kernel_table_new()
         var v: i64 = 0
         v = _kernel_probe_fill_bucket(8, 4000)
-        kernel_table_register(table, KERNEL_OP_FILL_CONST, KERNEL_FORMAT_ARGB8888_STRAIGHT,
+        kernel_table_register(self.kernel_table, KERNEL_OP_FILL_CONST, KERNEL_FORMAT_ARGB8888_STRAIGHT,
                               KERNEL_ALIGN_UNKNOWN, KERNEL_SPAN_CONTIGUOUS, KERNEL_BUCKET_TINY,
                               KERNEL_PROVIDER_SIMD_ISA, (v & KERNEL_PROBE_EXACT) != 0, (v & KERNEL_PROBE_FASTER) != 0)
         v = _kernel_probe_fill_bucket(32, 2000)
-        kernel_table_register(table, KERNEL_OP_FILL_CONST, KERNEL_FORMAT_ARGB8888_STRAIGHT,
+        kernel_table_register(self.kernel_table, KERNEL_OP_FILL_CONST, KERNEL_FORMAT_ARGB8888_STRAIGHT,
                               KERNEL_ALIGN_UNKNOWN, KERNEL_SPAN_CONTIGUOUS, KERNEL_BUCKET_SMALL,
                               KERNEL_PROVIDER_SIMD_ISA, (v & KERNEL_PROBE_EXACT) != 0, (v & KERNEL_PROBE_FASTER) != 0)
         v = _kernel_probe_fill_bucket(128, 500)
-        kernel_table_register(table, KERNEL_OP_FILL_CONST, KERNEL_FORMAT_ARGB8888_STRAIGHT,
+        kernel_table_register(self.kernel_table, KERNEL_OP_FILL_CONST, KERNEL_FORMAT_ARGB8888_STRAIGHT,
                               KERNEL_ALIGN_UNKNOWN, KERNEL_SPAN_CONTIGUOUS, KERNEL_BUCKET_MEDIUM,
                               KERNEL_PROVIDER_SIMD_ISA, (v & KERNEL_PROBE_EXACT) != 0, (v & KERNEL_PROBE_FASTER) != 0)
         v = _kernel_probe_fill_bucket(4096, 64)
-        kernel_table_register(table, KERNEL_OP_FILL_CONST, KERNEL_FORMAT_ARGB8888_STRAIGHT,
+        kernel_table_register(self.kernel_table, KERNEL_OP_FILL_CONST, KERNEL_FORMAT_ARGB8888_STRAIGHT,
                               KERNEL_ALIGN_UNKNOWN, KERNEL_SPAN_CONTIGUOUS, KERNEL_BUCKET_LARGE,
                               KERNEL_PROVIDER_SIMD_ISA, (v & KERNEL_PROBE_EXACT) != 0, (v & KERNEL_PROBE_FASTER) != 0)
         # Blend ops cost many times a fill per pixel under the interpreter
@@ -1844,59 +1827,58 @@ impl SoftwareBackend:
         # as the fill probes while still measuring well above timer
         # resolution (each timing window stays in the multi-ms range).
         v = _kernel_probe_src_over_const_bucket(8, 75)
-        kernel_table_register(table, KERNEL_OP_SRC_OVER_CONST, KERNEL_FORMAT_ARGB8888_STRAIGHT,
+        kernel_table_register(self.kernel_table, KERNEL_OP_SRC_OVER_CONST, KERNEL_FORMAT_ARGB8888_STRAIGHT,
                               KERNEL_ALIGN_UNKNOWN, KERNEL_SPAN_CONTIGUOUS, KERNEL_BUCKET_TINY,
                               KERNEL_PROVIDER_SIMD_ISA, (v & KERNEL_PROBE_EXACT) != 0, (v & KERNEL_PROBE_FASTER) != 0)
         v = _kernel_probe_src_over_const_bucket(32, 40)
-        kernel_table_register(table, KERNEL_OP_SRC_OVER_CONST, KERNEL_FORMAT_ARGB8888_STRAIGHT,
+        kernel_table_register(self.kernel_table, KERNEL_OP_SRC_OVER_CONST, KERNEL_FORMAT_ARGB8888_STRAIGHT,
                               KERNEL_ALIGN_UNKNOWN, KERNEL_SPAN_CONTIGUOUS, KERNEL_BUCKET_SMALL,
                               KERNEL_PROVIDER_SIMD_ISA, (v & KERNEL_PROBE_EXACT) != 0, (v & KERNEL_PROBE_FASTER) != 0)
         v = _kernel_probe_src_over_const_bucket(128, 10)
-        kernel_table_register(table, KERNEL_OP_SRC_OVER_CONST, KERNEL_FORMAT_ARGB8888_STRAIGHT,
+        kernel_table_register(self.kernel_table, KERNEL_OP_SRC_OVER_CONST, KERNEL_FORMAT_ARGB8888_STRAIGHT,
                               KERNEL_ALIGN_UNKNOWN, KERNEL_SPAN_CONTIGUOUS, KERNEL_BUCKET_MEDIUM,
                               KERNEL_PROVIDER_SIMD_ISA, (v & KERNEL_PROBE_EXACT) != 0, (v & KERNEL_PROBE_FASTER) != 0)
         v = _kernel_probe_src_over_const_bucket(1024, 2)
-        kernel_table_register(table, KERNEL_OP_SRC_OVER_CONST, KERNEL_FORMAT_ARGB8888_STRAIGHT,
+        kernel_table_register(self.kernel_table, KERNEL_OP_SRC_OVER_CONST, KERNEL_FORMAT_ARGB8888_STRAIGHT,
                               KERNEL_ALIGN_UNKNOWN, KERNEL_SPAN_CONTIGUOUS, KERNEL_BUCKET_LARGE,
                               KERNEL_PROVIDER_SIMD_ISA, (v & KERNEL_PROBE_EXACT) != 0, (v & KERNEL_PROBE_FASTER) != 0)
         v = _kernel_probe_src_over_image_bucket(8, 75)
-        kernel_table_register(table, KERNEL_OP_SRC_OVER_IMAGE, KERNEL_FORMAT_ARGB8888_STRAIGHT,
+        kernel_table_register(self.kernel_table, KERNEL_OP_SRC_OVER_IMAGE, KERNEL_FORMAT_ARGB8888_STRAIGHT,
                               KERNEL_ALIGN_UNKNOWN, KERNEL_SPAN_CONTIGUOUS, KERNEL_BUCKET_TINY,
                               KERNEL_PROVIDER_SIMD_ISA, (v & KERNEL_PROBE_EXACT) != 0, (v & KERNEL_PROBE_FASTER) != 0)
         v = _kernel_probe_src_over_image_bucket(32, 40)
-        kernel_table_register(table, KERNEL_OP_SRC_OVER_IMAGE, KERNEL_FORMAT_ARGB8888_STRAIGHT,
+        kernel_table_register(self.kernel_table, KERNEL_OP_SRC_OVER_IMAGE, KERNEL_FORMAT_ARGB8888_STRAIGHT,
                               KERNEL_ALIGN_UNKNOWN, KERNEL_SPAN_CONTIGUOUS, KERNEL_BUCKET_SMALL,
                               KERNEL_PROVIDER_SIMD_ISA, (v & KERNEL_PROBE_EXACT) != 0, (v & KERNEL_PROBE_FASTER) != 0)
         v = _kernel_probe_src_over_image_bucket(128, 10)
-        kernel_table_register(table, KERNEL_OP_SRC_OVER_IMAGE, KERNEL_FORMAT_ARGB8888_STRAIGHT,
+        kernel_table_register(self.kernel_table, KERNEL_OP_SRC_OVER_IMAGE, KERNEL_FORMAT_ARGB8888_STRAIGHT,
                               KERNEL_ALIGN_UNKNOWN, KERNEL_SPAN_CONTIGUOUS, KERNEL_BUCKET_MEDIUM,
                               KERNEL_PROVIDER_SIMD_ISA, (v & KERNEL_PROBE_EXACT) != 0, (v & KERNEL_PROBE_FASTER) != 0)
         v = _kernel_probe_src_over_image_bucket(1024, 2)
-        kernel_table_register(table, KERNEL_OP_SRC_OVER_IMAGE, KERNEL_FORMAT_ARGB8888_STRAIGHT,
+        kernel_table_register(self.kernel_table, KERNEL_OP_SRC_OVER_IMAGE, KERNEL_FORMAT_ARGB8888_STRAIGHT,
                               KERNEL_ALIGN_UNKNOWN, KERNEL_SPAN_CONTIGUOUS, KERNEL_BUCKET_LARGE,
                               KERNEL_PROVIDER_SIMD_ISA, (v & KERNEL_PROBE_EXACT) != 0, (v & KERNEL_PROBE_FASTER) != 0)
         v = _kernel_probe_mask_src_over_bucket(8, 75)
-        kernel_table_register(table, KERNEL_OP_MASK_SRC_OVER, KERNEL_FORMAT_ARGB8888_STRAIGHT,
+        kernel_table_register(self.kernel_table, KERNEL_OP_MASK_SRC_OVER, KERNEL_FORMAT_ARGB8888_STRAIGHT,
                               KERNEL_ALIGN_UNKNOWN, KERNEL_SPAN_CONTIGUOUS, KERNEL_BUCKET_TINY,
                               KERNEL_PROVIDER_SIMD_ISA, (v & KERNEL_PROBE_EXACT) != 0, (v & KERNEL_PROBE_FASTER) != 0)
         v = _kernel_probe_mask_src_over_bucket(32, 40)
-        kernel_table_register(table, KERNEL_OP_MASK_SRC_OVER, KERNEL_FORMAT_ARGB8888_STRAIGHT,
+        kernel_table_register(self.kernel_table, KERNEL_OP_MASK_SRC_OVER, KERNEL_FORMAT_ARGB8888_STRAIGHT,
                               KERNEL_ALIGN_UNKNOWN, KERNEL_SPAN_CONTIGUOUS, KERNEL_BUCKET_SMALL,
                               KERNEL_PROVIDER_SIMD_ISA, (v & KERNEL_PROBE_EXACT) != 0, (v & KERNEL_PROBE_FASTER) != 0)
         v = _kernel_probe_mask_src_over_bucket(128, 10)
-        kernel_table_register(table, KERNEL_OP_MASK_SRC_OVER, KERNEL_FORMAT_ARGB8888_STRAIGHT,
+        kernel_table_register(self.kernel_table, KERNEL_OP_MASK_SRC_OVER, KERNEL_FORMAT_ARGB8888_STRAIGHT,
                               KERNEL_ALIGN_UNKNOWN, KERNEL_SPAN_CONTIGUOUS, KERNEL_BUCKET_MEDIUM,
                               KERNEL_PROVIDER_SIMD_ISA, (v & KERNEL_PROBE_EXACT) != 0, (v & KERNEL_PROBE_FASTER) != 0)
         v = _kernel_probe_mask_src_over_bucket(1024, 2)
-        kernel_table_register(table, KERNEL_OP_MASK_SRC_OVER, KERNEL_FORMAT_ARGB8888_STRAIGHT,
+        kernel_table_register(self.kernel_table, KERNEL_OP_MASK_SRC_OVER, KERNEL_FORMAT_ARGB8888_STRAIGHT,
                               KERNEL_ALIGN_UNKNOWN, KERNEL_SPAN_CONTIGUOUS, KERNEL_BUCKET_LARGE,
                               KERNEL_PROVIDER_SIMD_ISA, (v & KERNEL_PROBE_EXACT) != 0, (v & KERNEL_PROBE_FASTER) != 0)
-        kernel_table_seal(table)
-        _session_kernel_slots = table.slots
-        _session_kernel_registrations = table.registrations
-        _session_kernel_rejections = table.rejections
+        kernel_table_seal(self.kernel_table)
+        _session_kernel_slots = self.kernel_table.slots
+        _session_kernel_registrations = self.kernel_table.registrations
+        _session_kernel_rejections = self.kernel_table.rejections
         _session_kernel_ready = true
-        self.kernel_table = table
         self.kernel_table_ready = true
 
     me sw_fill_contiguous_range(start_offset: i32, total_count: i32, color: u32):
@@ -1908,8 +1890,7 @@ impl SoftwareBackend:
         while remaining > 0:
             val chunk = if remaining > SW_FILL_CONTIGUOUS_CHUNK_PIXELS: SW_FILL_CONTIGUOUS_CHUNK_PIXELS else: remaining
             self.sw_fill_raw_span(pos, chunk, color)
-            val next_pos = pos + chunk
-            pos = next_pos
+            pos = pos + chunk
             remaining = remaining - chunk
 
     me sw_fill_raw_span(offset: i32, raw_count: i32, color: u32):
@@ -1964,19 +1945,13 @@ impl SoftwareBackend:
         # writes, so the surface is byte-identical by construction.
         # Short spans keep the scalar loop: write_span carries a fixed per-call
         # cost that the row allocation does not amortise below ~32 pixels.
-        if count >= 32 and _sw_array_write_span_available():
+        if count >= 32:
             val fill_row: [u32] = [color; count]
             self.sw_buf_write_span(fill_row, offset as i64, 0, count as i64)
             # Same ownership as `work_buf` above: a fresh literal that only
             # `sw_buf_write_span` reads, so this call is its only holder.
             unsafe(capabilities: [ffi]):
                 heap_release_sole_u32_array(fill_row)
-            return
-        if not _sw_array_write_span_available():
-            if offset == 0 and count == self.buf.len():
-                self.buf = [color; count]
-                return
-            self.buf = _sw_rebuild_fill_span(self.buf, offset, count, color)
             return
         var i = 0
         # cpu-lane-loop-ok: scalar fallback inside sw_fill_raw_span itself, taken only when SIMD spans are unavailable; this IS the bulk span primitive
@@ -2046,10 +2021,6 @@ impl SoftwareBackend:
     # surface and marks the touched tiles dirty.
     me _sw_write_rect_rows(span: [u32], start_x: i32, start_y: i32, end_y: i32, count: i32):
         var row = start_y
-        if not _sw_array_write_span_available():
-            self.buf = _sw_rebuild_rect_rows(self.buf, self.w, self.h, span, start_x, start_y, end_y, count)
-            self._sw_mark_rect_dirty(start_x, start_y, end_y, count)
-            return
         if heap_arrays_owned_by_value():
             # Interpreter: take the surface so each write_span mutates one
             # owned buffer, then put it back.
@@ -2076,9 +2047,6 @@ impl SoftwareBackend:
         val tx0 = start_x / TILE_SIZE
         val tx1 = (start_x + count - 1) / TILE_SIZE
         val tile_count = self.dirty_tiles.len()
-        if not _sw_array_write_span_available():
-            self.dirty_tiles = [true; tile_count]
-            return
         var tile_row = start_y / TILE_SIZE
         val last_tile_row = (end_y - 1) / TILE_SIZE
         # cpu-lane-loop-ok: one dirty mark per touched tile, bounded by tiles_x * tiles_y
@@ -2151,12 +2119,6 @@ impl SoftwareBackend:
     # reference and is snapshotted by that copy, as before.
     # bug=interpreter_field_array_write_span_copies_whole_array_2026-11-23
     me sw_buf_write_span(src: [u32], dst_offset: i64, src_offset: i64, count: i64):
-        if not _sw_array_write_span_available():
-            val dst_i = dst_offset as i32
-            val src_i = src_offset as i32
-            val cnt_i = count as i32
-            self.buf = _sw_rebuild_copy_span(self.buf, dst_i, src, src_i, cnt_i)
-            return
         if heap_arrays_owned_by_value():
             var surface = self.buf
             self.buf = []
@@ -2192,7 +2154,7 @@ impl SoftwareBackend:
             self.sw_buf_write_span(src, dst_offset as i64, src_offset as i64, safe_count as i64)
             return
         # Bulk channel first — same rationale as sw_fill_raw_span above.
-        if safe_count >= 32 and _sw_array_write_span_available():
+        if safe_count >= 32:
             self.sw_buf_write_span(src, dst_offset as i64, src_offset as i64, safe_count as i64)
             return
         var i = 0
@@ -2234,14 +2196,6 @@ impl SoftwareBackend:
         """Mark a tile as dirty."""
         val idx = ty * self.tiles_x + tx
         if idx >= 0 and idx < self.dirty_tiles.len():
-            if not _sw_array_write_span_available():
-                var next_tiles: [bool] = []
-                var t = 0
-                while t < self.dirty_tiles.len():
-                    next_tiles.push(if t == idx: true else: self.dirty_tiles[t])
-                    t = t + 1
-                self.dirty_tiles = next_tiles
-                return
             self.dirty_tiles[idx] = true
 
     me mark_pixel_dirty(x: i32, y: i32):
@@ -2553,10 +2507,6 @@ impl SoftwareBackend:
         if _sw_mask_blocks(self, x, y):
             return
         val idx = y * self.w + x
-        if not _sw_array_write_span_available():
-            self.buf = _sw_rebuild_fill_span(self.buf, idx, 1, color)
-            self.mark_pixel_dirty(x, y)
-            return
         self.buf[idx] = color
         self.mark_pixel_dirty(x, y)
 
@@ -2714,25 +2664,6 @@ impl SoftwareBackend:
 # Read-only span helpers (no mutation — safe as free functions)
 # ============================================================================
 
-fn _sw_array_write_span_available() -> bool:
-    if _sw_write_span_mode == 1:
-        return false
-    if _sw_write_span_mode == 2:
-        return true
-    var probe: i64 = 0
-    var probe_nil = false
-    unsafe(capabilities: [ffi]):
-        probe = atomic_int_new(0)
-        if probe == nil:
-            probe_nil = true
-    if probe_nil:
-        _sw_write_span_mode = 1
-        return false
-    if probe != 0:
-        atomic_int_free(probe)
-    _sw_write_span_mode = 2
-    true
-
 fn _sw_snapshot_buffer(src: [u32], pixel_count: i32) -> [u32]:
     """Fresh copy of the first `pixel_count` pixels of a surface buffer.
 
@@ -2750,90 +2681,15 @@ fn _sw_snapshot_buffer(src: [u32], pixel_count: i32) -> [u32]:
     var n = pixel_count
     if n > src.len():
         n = src.len()
-    if n >= 32 and _sw_array_write_span_available():
+    if n >= 32:
         copy.write_span(src, 0, 0, n as i64)
         return copy
-    if not _sw_array_write_span_available():
-        var snap: [u32] = []
-        var j = 0
-        # cpu-lane-loop-ok: Stage-4 rc.71 interpreter snapshot via push to avoid arr[idx]= corruption
-        while j < n:
-            snap.push(src[j])
-            j = j + 1
-        while j < pixel_count:
-            snap.push(0u32)
-            j = j + 1
-        return snap
     var i = 0
     # cpu-lane-loop-ok: residual element copy for n < 32 only; the bulk path immediately above returns via copy.write_span, so this never runs on a hot-sized buffer
     while i < n:
         copy[i] = src[i]
         i = i + 1
     copy
-
-fn _sw_rebuild_fill_span(buf: [u32], offset: i32, count: i32, color: u32) -> [u32]:
-    val total = buf.len()
-    val end_off = offset + count
-    var out: [u32] = []
-    var i = 0
-    # cpu-lane-loop-ok: Stage-4 rc.71 interpreter span rebuild via push (avoids arr[idx]= corruption)
-    while i < offset:
-        out.push(buf[i])
-        i = i + 1
-    while i < end_off:
-        out.push(color)
-        i = i + 1
-    while i < total:
-        out.push(buf[i])
-        i = i + 1
-    out
-
-fn _sw_rebuild_copy_span(buf: [u32], dst_offset: i32, src: [u32], src_offset: i32, count: i32) -> [u32]:
-    val total = buf.len()
-    val end_off = dst_offset + count
-    var out: [u32] = []
-    var i = 0
-    # cpu-lane-loop-ok: Stage-4 rc.71 interpreter span copy rebuild via push
-    while i < dst_offset:
-        out.push(buf[i])
-        i = i + 1
-    var j = 0
-    while j < count:
-        out.push(src[src_offset + j])
-        j = j + 1
-    i = end_off
-    while i < total:
-        out.push(buf[i])
-        i = i + 1
-    out
-
-fn _sw_rebuild_rect_rows(buf: [u32], stride: i32, height: i32, span: [u32], start_x: i32, start_y: i32, end_y: i32, count: i32) -> [u32]:
-    val total = buf.len()
-    var out: [u32] = []
-    var row = 0
-    # cpu-lane-loop-ok: Stage-4 rc.71 interpreter rect-rows rebuild via push
-    while row < height:
-        val row_base = row * stride
-        if row < start_y or row >= end_y:
-            var col = 0
-            while col < stride and row_base + col < total:
-                out.push(buf[row_base + col])
-                col = col + 1
-        else:
-            var col = 0
-            while col < start_x and row_base + col < total:
-                out.push(buf[row_base + col])
-                col = col + 1
-            var j = 0
-            while j < count and row_base + start_x + j < total:
-                out.push(span[j])
-                j = j + 1
-            col = start_x + count
-            while col < stride and row_base + col < total:
-                out.push(buf[row_base + col])
-                col = col + 1
-        row = row + 1
-    out
 
 fn _span_safe_count(buf_len: i32, offset: i32, count: i32) -> i32:
     if buf_len <= 0 or offset < 0 or count <= 0:

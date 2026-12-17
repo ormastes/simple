@@ -1,5 +1,7 @@
 # P4b hand-linked binary SIGSEGVs running most cs/orchestrator/scv specs (invalid array handle)
 
+Status: OPEN (P1)
+
 Diagnostic only (R8, 2026-12-16), not release evidence. Binary: handlink-rel12-p4b/simple (aarch64, sha256 83cbc9d14b6e6f11ab5603dcf24290ae2bb465be7018095bf75de7a01899061f, reltip 9906f8a2ea2). Pinned tree: release/1.0.0 4ded55ccda0.
 
 Run: `SIMPLE_BINARY=<p4b> <p4b> test <spec>` under a 6 GB cgroup. 21 of 25 specs fail on P4b and pass on the Rust seed (bin/local/simple).

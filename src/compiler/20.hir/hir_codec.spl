@@ -716,6 +716,70 @@ fn hir_decode_intern_lines(lines: [text]) -> [text]:
         _hir_decode_share_pending = pending
     out
 
+var _hir_decode_line_splits_v1: i64 = 0
+
+# reason: diagnostic counter for whole-blob line splits in hir_module_decode
+@allow(primitive_api)
+pub fn hir_decode_line_splits_v1() -> i64:
+    _hir_decode_line_splits_v1
+
+fn hir_decode_intern_lines_from_v1(lines: [text], start_pos: i64) -> [text]:
+    var canon: Dict<text, text> = {}
+    var out = lines
+    var shared: i64 = 0
+    var cross: i64 = 0
+    var pending: [text] = []
+    val share = _hir_decode_share_armed
+    var idx: i64 = start_pos
+    val n = out.len()
+    while idx < n:
+        val line = out[idx]
+        if line.byte_len() < 3:
+            idx = idx + 1
+            continue
+        if canon.contains_key(line):
+            out[idx] = canon[line]
+            shared = shared + 1
+        elif share and line.byte_len() >= HIR_DECODE_SHARE_MIN_BYTES_V1 and _hir_decode_shared_texts.contains_key(line):
+            val kept: text = _hir_decode_shared_texts[line]
+            canon[line] = kept
+            out[idx] = kept
+            cross = cross + 1
+        else:
+            canon[line] = line
+            if share and line.byte_len() >= HIR_DECODE_SHARE_MIN_BYTES_V1:
+                pending.push(line)
+        idx = idx + 1
+    _hir_decode_interned_texts = _hir_decode_interned_texts + shared
+    _hir_decode_shared_hits = _hir_decode_shared_hits + cross
+    if share:
+        _hir_decode_share_pending = pending
+    out
+
+# reason: pre-split envelope line array and body start cursor for zero-resplit HIR decode
+@allow(primitive_api)
+pub fn hir_module_decode_lines_v1(lines: [text], start_pos: i64) -> HirModule?:
+    if start_pos < 0 or start_pos >= lines.len():
+        return None
+    if lines[start_pos] != hir_codec_header():
+        return None
+    var r = FlatPoolReader(lines: lines, pos: start_pos + 1, ok: true,
+        bounded: false, canonical: false, failure_kind: "", failure_detail: "",
+        max_allocation_bytes: 0, max_nodes: 0, max_depth: 0,
+        max_work_units: 0, live_reserved_bytes: 0, entered_nodes: 0,
+        current_depth: 0, maximum_depth: 0, charged_work_units: 0,
+        audit_events: 0)
+    if hir_decode_intern_enabled():
+        r.lines = hir_decode_intern_lines_from_v1(r.lines, start_pos + 1)
+    val module = hc_dec_hir_module(r)
+    if module.representation_declarations.len() > 0:
+        return None
+    if not r.ok:
+        return None
+    if r.pos != r.lines.len() - 1 or r.lines[r.pos] != "":
+        return None
+    Some(module)
+
 fn hir_module_decode(blob: text) -> HirModule?:
     # Preserve the trusted legacy contract and its constructor exactly. The
     # portable verifier below is the only path that selects strict bounds.
@@ -726,6 +790,7 @@ fn hir_module_decode(blob: text) -> HirModule?:
         return None
     if blob.substring(0, nl) != hir_codec_header():
         return None
+    _hir_decode_line_splits_v1 = _hir_decode_line_splits_v1 + 1
     var r = FlatPoolReader.new(blob.substring(nl + 1, blob.byte_len()))
     if hir_decode_intern_enabled():
         r.lines = hir_decode_intern_lines(r.lines)
@@ -1022,7 +1087,7 @@ export hir_fn_scalars_at_key_v1
 export hir_module_structs_at_v1, hir_module_classes_at_v1, hir_module_functions_at_v1
 export hir_module_name_at_v1, hir_module_symbols_at_v1
 export hir_codec_abi_interface_parts_v1, hir_codec_abi_interface_encoded_v1
-export hir_module_decode, hir_module_decode_bounded, hir_module_decode_bounded_audited
+export hir_module_decode, hir_module_decode_lines_v1, hir_decode_line_splits_v1, hir_module_decode_bounded, hir_module_decode_bounded_audited
 export hir_module_decode_stable
 export HirCodecRoundTrip, hir_codec_roundtrip_selfcheck, hir_codec_roundtrip_line
 export hir_codec_interface_schema_encode_v1, hir_codec_interface_schema_decode_v1

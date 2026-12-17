@@ -819,3 +819,52 @@ and a same-named non-fresh local `twin` alive. Its output is identical at
 flags 0 and 3. All eight `native_rc_level3*` fixtures pass under
 MallocScribble + MallocGuardEdges on a Stage 2 compiler built from this
 change.
+
+
+### 2026-12-17: unbound value-struct literal arguments freed at stage 3
+
+Fixed at `SIMPLE_NATIVE_TEXT_RC=3`. Levels 0-2 are unchanged.
+
+An unbound value-struct literal passed directly as a positional argument (`use_cap(Cap(value: i))` or `copy_cap(Cap(value: 1), 2)`) allocates an `rt_alloc` `Aggregate` block (~80 B/call) that neither `scan_literal_struct_let_v1` (named `Let` locals only) nor `release_struct_arg_temps_v1` (call-returned struct temps only) freed.
+
+- `mir_lowering_types.spl` / `function_lowering.spl`: added `lit_arg_temp_enabled` (saved/restored across nested bodies).
+- `returned_struct_free_v1.spl`: `compute_struct_return_releases_v1` enables `lit_arg_temp_enabled` only when `SIMPLE_NATIVE_TEXT_RC=3` and the function passes `fn_temp_ok` (no suspension, async, GPU kernel, try/catch, or transient scope control). `release_literal_arg_temps_v1` frees the outer `rt_alloc` block (`emit_guarded_struct_free_v1`) right after a plain direct positional call when the callee position is in `literal_lend_params` with matching layout and the literal's own `Aggregate` register appears once in the call operands.
+- `switch_operators_calls.spl`: records direct positional struct-literal arguments via `rsf_fresh_ctor_layout_key_v1` and `last_literal_object_local == arg_local.id`, then calls `release_literal_arg_temps_v1` after the call.
+
+Peak RSS on macOS arm64 (`test/fixtures/native_rc_level3_struct_temp/main.spl`, 200k warmup + 1.8M measured iterations, `MallocScribble=1 MallocGuardEdges=1`, Stage 2 compiler built from `cfd654d652e` vs baseline Stage 2 compiler built from `89d92a474735`):
+
+| build | output | max RSS |
+|---|---|---|
+| baseline (`SIMPLE_NATIVE_TEXT_RC=3`) | `s1=20001100000 s2=1620009900000 bad=0 ksum=5550 first=5 flat=0` | 318.2 MiB (`333,627,392` B) |
+| fixed (`SIMPLE_NATIVE_TEXT_RC=3`) | `s1=20001100000 s2=1620009900000 bad=0 ksum=5550 first=5 flat=1` | 1.70 MiB (`1,785,856` B) |
+| fixed (`SIMPLE_NATIVE_TEXT_RC=0`) | `s1=20001100000 s2=1620009900000 bad=0 ksum=5550 first=5 flat=0` | 318.6 MiB (`334,069,760` B) |
+
+Spec: `test/01_unit/compiler/mir/native_rc_level3_struct_temp_spec.spl` (1/1 PASS against the Stage 2 compiler). The 10 existing `native_rc_level3*` / `native_rc_*` fixtures also match their expected output with `bad=0` under `MallocScribble=1 MallocGuardEdges=1` on the fixed Stage 2 compiler.
+
+Honest boundaries (remain open):
+- `std.common.types.Capacity` used by `text_byte_buffer(Capacity(...))` is `unit Capacity: i64` (a plain integer, not a struct), so any remaining growth in `text_byte_buffer` is a separate non-struct site and stays open.
+- Nested inner struct literal fields (`Outer(inner: Cap(..))`), `Aggregate`-retained `text`/array fields, named-argument/generic calls, and cross-module callees stay conservative and are not freed by this pass.
+
+
+### 2026-12-17 (follow-up): nested struct literals, RC fields, leaf-borrow lends, and cross-module callees dropped at stage 3
+
+Follow-up on PR `#18043`, closing four remaining gaps under `SIMPLE_NATIVE_TEXT_RC=3` (levels 0–2 remain unchanged):
+
+- **RC-counted fields of freed struct blocks (`returned_struct_free_v1.spl`, `function_lowering.spl`):** Added `rsf_effective_struct_layout_v1`, `rsf_rc3_counted_field_indices_v1` (admitting only `Str`, `Array`, `Slice`, `Optional`, `Result`, and `Named` enums — never scalars, inner structs, classes, tuples, or type params), and `emit_guarded_literal_struct_free_rc3_v1` so both unbound literal temporaries and entry-copy struct parameter frees (`emit_param_copy_frees_v1`, plus `literal_struct_release_syms` in `emit_object_release_body_v1`) emit `GetField` + `rt_rc_release_value` on RC-counted fields before `rt_free`.
+- **Entry-copy struct params lending bare to leaf borrows (`returned_struct_free_v1.spl`):** Added `rsf_compute_leaf_borrow_params_v1`; exempts bare positional lends to `leaf_borrows` (including `xmod_literal_lend_params`) in `compute_entry_copy_params_v1` / `rsf_param_mentions_private_v1` and validates them in `rsf_param_copy_exit_plan_v1` / `confirm_param_copy_lends_v1` (e.g. `copy_cap(Cap(value: 1), 2)` calling `use_cap(c)`).
+- **Nested inline struct literal fields (`returned_struct_free_v1.spl`, `switch_operators_calls.spl`):** Collected `lit_temp_inners` via `rsf_leaf_inner_indices_v1` and freed nested literal value-struct blocks recursively with `emit_guarded_literal_struct_free_rc3_v1` (intersected with `rsf_entry_copy_inner_tree_v1`).
+- **Cross-module `literal_lend_params` closure (`mir_lowering_types.spl`, `returned_struct_free_v1.spl`, `driver_pipeline_lowering.spl`):** Added `prescan_literal_lend_closure_v1` (called after `prescan_module_struct_names`) populating `xmod_literal_lend_params` and `xmod_literal_lend_bad` before any module lowers, merged into `compute_literal_lend_params_v1`. Also updated `transient_owner.spl` to promote `current_module_path`, `current_module_path_owner`, `lit_arg_temp_enabled`, `xmod_literal_lend_params`, and `xmod_literal_lend_bad`.
+
+Peak RSS on macOS arm64 (`test/fixtures/native_rc_level3_struct_temp/main.spl` + `provider.spl`, 200k warmup + 1.8M measured iterations covering `use_cap`, `name_len`, `copy_cap`, `outer_k`, `xuse_cap`, `xcopy_cap`, `xname_len`, and `xkeep_cap`, `MallocScribble=1 MallocGuardEdges=1`, Stage 2 compiler built from `stage2-sttmp-v2` vs pinned `#18043`-era Stage 2 compiler built from `cfd654d652e4`):
+
+| build | output | max RSS |
+|---|---|---|
+| baseline (`cfd654d652e4`, `SIMPLE_NATIVE_TEXT_RC=3`) | `s1=40005400000 s2=3240048600000 bad=0 ksum=5550 first=5 flat=0` | 1,212.4 MiB (`1,271,316,480` B) |
+| fixed (`stage2-sttmp-v2`, `SIMPLE_NATIVE_TEXT_RC=3`) | `s1=40005400000 s2=3240048600000 bad=0 ksum=5550 first=5 flat=1` | 1.64 MiB (`1,720,320` B) |
+| fixed (`stage2-sttmp-v2`, `SIMPLE_NATIVE_TEXT_RC=0`) | `s1=40005400000 s2=3240048600000 bad=0 ksum=5550 first=5 flat=0` | 1,273.1 MiB (`1,334,984,704` B) |
+
+Spec: `test/01_unit/compiler/mir/native_rc_level3_struct_temp_spec.spl` (1/1 PASS via `simple test --no-db`). All 11 sibling `native_rc_*` fixtures also pass with exact expected output (`build=0`, `run=0`) under `MallocScribble=1 MallocGuardEdges=1` on `stage2-sttmp-v2`.
+
+Honest boundaries (remain open):
+- Named-argument calls (`use_cap(c: Cap(value: i))`) and generic calls (`id(Cap(...))`) still stay conservative and keep their temporary struct blocks alive.
+- `std.common.types.Capacity` remains `unit Capacity: i64` (non-struct integer unit).

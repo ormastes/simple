@@ -15,14 +15,14 @@
 # points (once per pool / build start), never per-module hot paths.
 
 use std.common.config_core.host_config.{host_config_entries, host_config_int, host_config_value, host_config_env_name}
-use std.nogc_sync_mut.io_runtime.{env_get_nullable, file_read_nullable, cwd}
+use std.nogc_sync_mut.io_runtime.{env_get_nullable, file_read_nullable, cwd, host_os}
 
 var _hl_doc_cache_key: text = ""
 var _hl_doc_defaults: text = ""
 var _hl_doc_machine: text = ""
 var _hl_doc_user: text = ""
 
-pub fn host_limits_cache_reset_v1():
+pub fn host_limits_cache_reset_v1() -> ():
     _hl_doc_cache_key = ""
     _hl_doc_defaults = ""
     _hl_doc_machine = ""
@@ -59,18 +59,48 @@ fn _hl_read(path: text) -> text:
         return ""
     file_read_nullable(path) ?? ""
 
+# OS family (host_os spelling) a `platform:` value declares, or "" when absent
+# or unknown (same table as host_env_platform_os in scripts/setup/host-env.shs).
+fn host_limits_platform_os(platform: text) -> text:
+    if platform.starts_with("windows"):
+        return "windows"
+    if platform.starts_with("linux"):
+        return "linux"
+    if platform.starts_with("macos") or platform.starts_with("darwin"):
+        return "macos"
+    if platform.starts_with("freebsd"):
+        return "freebsd"
+    if platform.starts_with("simpleos"):
+        return "simpleos"
+    ""
+
 # The legacy per-host document only applies when its own hostname field names
-# this host exactly (same rule as host_env_load in host-env.shs).
-fn host_limits_machine_doc(content: text, hostname: text) -> text:
+# this host exactly and its `platform:` (when known) matches `running_os`
+# (same rule as host_env_load in host-env.shs).
+fn host_limits_machine_doc_for_os(content: text, hostname: text, running_os: text) -> text:
     if content == "" or hostname == "":
         return ""
+    var doc_hostname = ""
+    var has_hostname = false
+    var doc_platform = ""
+    var has_platform = false
     for line in content.split("\n"):
         val t = line.trim()
-        if t.starts_with("hostname:"):
-            if t.substring(9).trim() == hostname:
-                return content
-            return ""
-    ""
+        if not has_hostname and t.starts_with("hostname:"):
+            doc_hostname = if t.byte_len() > 9: t.substring(9).trim() else: ""
+            has_hostname = true
+        elif not has_platform and t.starts_with("platform:"):
+            doc_platform = if t.byte_len() > 9: t.substring(9).trim() else: ""
+            has_platform = true
+    if not has_hostname or doc_hostname != hostname:
+        return ""
+    val cfg_os = host_limits_platform_os(doc_platform)
+    if cfg_os != "" and running_os != "" and running_os != "unknown" and cfg_os != running_os:
+        return ""
+    content
+
+fn host_limits_machine_doc(content: text, hostname: text) -> text:
+    host_limits_machine_doc_for_os(content, hostname, host_os())
 
 # config/host/NAME.sdn, then the lowercased name (host_env_config_path).
 fn host_limits_machine_text(hostname: text) -> text:
@@ -90,7 +120,7 @@ fn host_limits_int_from(key: text, defaults_text: text, host_text: text, user_te
     val env: [(text, text)] = [(host_config_env_name(key), env_value)]
     host_config_int(host_config_entries(defaults_text, host_text, user_text, env), key, default_value)
 
-fn _hl_ensure_docs():
+fn _hl_ensure_docs() -> ():
     val hostname = host_limits_hostname()
     val user_path = host_limits_user_path()
     val cache_key = "{cwd()}|{hostname}|{user_path}"

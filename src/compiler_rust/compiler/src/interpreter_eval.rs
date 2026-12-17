@@ -78,6 +78,41 @@ fn flattened_initializer_origin(
     owner.map(|owner| crate::interpreter::interpreter_module::ClosureOriginGuard::enter_module_top_level(Some(owner)))
 }
 
+struct ExecModuleGuard(Option<Arc<str>>);
+
+impl ExecModuleGuard {
+    fn enter(owner: Option<&Arc<str>>) -> Option<Self> {
+        let owner = owner?;
+        let prev = crate::interpreter::CURRENT_EXEC_MODULE.with(|cell| cell.borrow_mut().replace(Arc::clone(owner)));
+        Some(Self(prev))
+    }
+}
+
+impl Drop for ExecModuleGuard {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        crate::interpreter::CURRENT_EXEC_MODULE.with(|cell| *cell.borrow_mut() = prev);
+    }
+}
+
+fn live_flattened_export(
+    source_owner: Option<&Arc<str>>,
+    flattened_owners: &std::collections::HashSet<Arc<str>>,
+    source_name: &str,
+    export_value: Value,
+) -> Value {
+    if matches!(export_value, Value::Function { .. }) {
+        return export_value;
+    }
+    let Some(owner) = source_owner else {
+        return export_value;
+    };
+    if !flattened_owners.contains(owner) {
+        return export_value;
+    }
+    crate::interpreter::owned_global(owner, source_name).unwrap_or(export_value)
+}
+
 /// Entry-view / owner-view bookkeeping for flattened globals.
 ///
 /// The flattened unit runs every imported module's global initializer in the
@@ -124,10 +159,33 @@ fn owner_view_of_global(owner: &str, name: &str) -> Option<Value> {
     crate::interpreter::owned_global(&source_owner, &source)
 }
 
-/// The value the entry script's explicit import of `name` resolves to.
+/// The value the entry script's own global or explicit import of `name` resolves to.
 fn entry_view_of_global(name: &str) -> Option<Value> {
+    if let Some(value) = crate::interpreter::owned_global("<entry>", name) {
+        return Some(value);
+    }
     let (owner, source) = crate::interpreter::owner_bindings("<entry>")?.explicit(name).cloned()?;
     crate::interpreter::owned_global(&owner, &source)
+}
+
+/// True when `<entry>` owns `name` itself or explicitly imported `name`
+/// (e.g. `use a.{X, a_x}`). A later glob / bare whole-module import (`use c`
+/// or `use c.*`) binds its namespace `c` and any unshadowed exports, but must
+/// never overwrite an entry-owned or explicitly imported binding.
+fn entry_explicitly_binds(name: &str, functions: &HashMap<String, Arc<FunctionDef>>) -> bool {
+    if crate::interpreter::owned_global("<entry>", name).is_some() {
+        return true;
+    }
+    if crate::interpreter::owner_bindings("<entry>").is_some_and(|b| b.explicit(name).is_some()) {
+        return true;
+    }
+    functions.get(name).is_some_and(|def| {
+        FUNCTION_MODULE_OWNER.with(|cell| {
+            cell.borrow()
+                .get(&(Arc::as_ptr(def) as usize))
+                .is_some_and(|owner| owner.as_ref() == "<entry>")
+        })
+    })
 }
 
 impl FlattenedGlobalViews {
@@ -164,6 +222,18 @@ impl FlattenedGlobalViews {
         for name in restored {
             self.entry_rebound.remove(&name);
             self.foreign_written.push(name);
+        }
+    }
+
+    fn sync_owner_globals(&mut self, env: &mut Env, owner: &str) {
+        let owned = MODULE_GLOBALS_BY_OWNER.with(|cell| cell.borrow().get(owner).cloned());
+        let Some(owned) = owned else { return };
+        for (name, value) in owned.iter() {
+            set_flat_global(env, name, value.clone());
+            self.entry_rebound.remove(name);
+            if !self.foreign_written.iter().any(|n| n == name) {
+                self.foreign_written.push(name.clone());
+            }
         }
     }
 }
@@ -815,6 +885,8 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
     let mut global_views = FlattenedGlobalViews::default();
     // Owner of the next imported top-level statement (statement-owner marker).
     let mut pending_statement_owner: Option<Arc<str>> = None;
+    // Every imported module whose globals or top-level statements were flattened into this unit.
+    let mut flattened_owners: std::collections::HashSet<Arc<str>> = std::collections::HashSet::new();
     let mut units: Units = HashMap::new();
     let mut unit_families: UnitFamilies = HashMap::new();
     let mut traits: Traits = HashMap::new();
@@ -1074,6 +1146,7 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
         };
         if let Some(owner) = statement_owner.as_deref() {
             global_views.apply_owner_view(&mut env, owner);
+            global_views.sync_owner_globals(&mut env, owner);
         }
         if !global_views.foreign_written.is_empty() {
             let entry_code = match item {
@@ -1086,6 +1159,7 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                 global_views.apply_entry_view(&mut env);
             }
         }
+        let _exec_module_guard = ExecModuleGuard::enter(statement_owner.as_ref());
         match item {
             Node::Function(f) => {
                 // Skip inactive @cfg(<arch>) variants (mirrors the first
@@ -1762,9 +1836,11 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                     .name
                     .strip_prefix(FLATTEN_GLOBAL_OWNER_MARKER_PREFIX)
                     .unwrap_or_default();
-                pending_flattened_global_owner = Some(Arc::from(
+                let owner: Arc<str> = Arc::from(
                     normalize_path_key(Path::new(raw_owner)).to_string_lossy().as_ref(),
-                ));
+                );
+                flattened_owners.insert(Arc::clone(&owner));
+                pending_flattened_global_owner = Some(owner);
             }
             Node::Const(marker) if marker.name.starts_with(FLATTEN_IMPORT_BINDING_MARKER_PREFIX) => {
                 record_flattened_import_binding(&marker.name, marker.visibility.is_public());
@@ -1779,9 +1855,11 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                     .name
                     .strip_prefix(FLATTEN_STATEMENT_OWNER_MARKER_PREFIX)
                     .unwrap_or_default();
-                pending_statement_owner = Some(Arc::from(
+                let owner: Arc<str> = Arc::from(
                     normalize_path_key(Path::new(raw_owner)).to_string_lossy().as_ref(),
-                ));
+                );
+                flattened_owners.insert(Arc::clone(&owner));
+                pending_statement_owner = Some(owner);
             }
             // HIR-lowering metadata only; the interpreter resolves namespaces itself.
             Node::Const(marker) if marker.name.starts_with(FLATTEN_MODULE_NAMESPACE_MARKER_PREFIX) => {}
@@ -1907,6 +1985,7 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                         &enums,
                         &impl_methods,
                     )? {
+                        super::sync_module_global_write(&env, &name, &new_value);
                         env.insert(name, new_value);
                         continue;
                     }
@@ -2050,13 +2129,72 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                 // Try to load the module and merge its definitions into global state
                 // Use the current file path from thread-local storage for module resolution
                 let current_file = super::get_current_file();
-                match load_and_merge_module(
+                // Preserve live post-statement globals of any already-flattened module
+                // so building the export table here cannot overwrite them with pre-statement
+                // initializer values (`var hits = 0` after `if hits == 0: hits = hits + 5`).
+                let saved_flattened_owned: Vec<(Arc<str>, Arc<HashMap<String, Value>>)> =
+                    MODULE_GLOBALS_BY_OWNER.with(|cell| {
+                        let by_owner = cell.borrow();
+                        flattened_owners
+                            .iter()
+                            .filter_map(|owner| by_owner.get(owner).map(|m| (Arc::clone(owner), Arc::clone(m))))
+                            .collect()
+                    });
+                let saved_flattened_flat: Vec<(String, Value)> = MODULE_GLOBALS.with(|cell| {
+                    let globals = cell.borrow();
+                    let mut out = Vec::new();
+                    for (_, map) in &saved_flattened_owned {
+                        for name in map.keys() {
+                            if let Some(val) = globals.get(name) {
+                                out.push((name.clone(), val.clone()));
+                            }
+                        }
+                    }
+                    out
+                });
+                let saved_entry_functions: Vec<(String, Arc<FunctionDef>)> = functions
+                    .iter()
+                    .filter(|(name, _)| entry_explicitly_binds(name, &functions))
+                    .map(|(name, def)| (name.clone(), Arc::clone(def)))
+                    .collect();
+                let saved_entry_flat_globals: Vec<(String, Value)> = MODULE_GLOBALS.with(|cell| {
+                    cell.borrow()
+                        .iter()
+                        .filter(|(name, _)| entry_explicitly_binds(name, &functions))
+                        .map(|(name, val)| (name.clone(), val.clone()))
+                        .collect()
+                });
+                let loaded = load_and_merge_module(
                     use_stmt,
                     current_file.as_deref(),
                     &mut functions,
                     &mut classes,
                     &mut enums,
-                ) {
+                );
+                if !saved_flattened_owned.is_empty() {
+                    MODULE_GLOBALS_BY_OWNER.with(|cell| {
+                        let mut by_owner = cell.borrow_mut();
+                        let by_owner = Arc::make_mut(&mut *by_owner);
+                        for (owner, map) in saved_flattened_owned {
+                            by_owner.insert(owner, map);
+                        }
+                    });
+                }
+                if !saved_flattened_flat.is_empty() || !saved_entry_flat_globals.is_empty() {
+                    MODULE_GLOBALS.with(|cell| {
+                        let mut globals = cell.borrow_mut();
+                        for (name, val) in saved_flattened_flat {
+                            globals.insert(name, val);
+                        }
+                        for (name, val) in saved_entry_flat_globals {
+                            globals.insert(name, val);
+                        }
+                    });
+                }
+                for (name, def) in saved_entry_functions {
+                    functions.insert(name, def);
+                }
+                match loaded {
                     Ok(value) => {
                         let mut selected_binding_claims_module_name = false;
                         let source_owner = crate::interpreter::module_cache::module_exports_owner(&value);
@@ -2110,9 +2248,15 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                                     for item_target in items {
                                         let item_name = match item_target {
                                             ImportTarget::Single(name) => name.clone(),
-                                            ImportTarget::Aliased { name, alias } => {
+                                                ImportTarget::Aliased { name, alias } => {
                                                 // Import with alias: {Item as alias}
                                                 if let Some(export_value) = crate::interpreter::module_dict_get(exports, name) {
+                                                    let export_value = live_flattened_export(
+                                                        source_owner.as_ref(),
+                                                        &flattened_owners,
+                                                        name,
+                                                        export_value,
+                                                    );
                                                     bind_entry(alias, name, &export_value)?;
                                                     if let Value::Function { def, .. } = &export_value {
                                                         functions.insert(alias.clone(), Arc::clone(def));
@@ -2128,6 +2272,12 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                                             _ => continue, // Nested groups not supported
                                         };
                                         if let Some(export_value) = crate::interpreter::module_dict_get(exports, &item_name) {
+                                            let export_value = live_flattened_export(
+                                                source_owner.as_ref(),
+                                                &flattened_owners,
+                                                &item_name,
+                                                export_value,
+                                            );
                                             bind_entry(&item_name, &item_name, &export_value)?;
                                             if let Value::Function { def, .. } = &export_value {
                                                 functions.insert(item_name.clone(), Arc::clone(def));
@@ -2170,10 +2320,23 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                                                 continue;
                                             }
                                         }
+                                        // Do not let a glob / bare whole-module `use c`
+                                        // shadow an entry global, entry fn, or explicit
+                                        // entry import (e.g. `use a.{X, a_x}`); the `c`
+                                        // namespace dict is still bound below (`c.X`).
+                                        if entry_explicitly_binds(name, &functions) {
+                                            continue;
+                                        }
                                         if let Value::Function { def, .. } = export_value {
                                             functions.insert(name.clone(), Arc::clone(def));
                                         }
                                         bind_trait(name, export_value);
+                                        let export_value = live_flattened_export(
+                                            source_owner.as_ref(),
+                                            &flattened_owners,
+                                            name,
+                                            export_value.clone(),
+                                        );
                                         env.insert(name.clone(), export_value.clone());
                                         MODULE_GLOBALS.with(|cell| {
                                             cell.borrow_mut().insert(name.clone(), export_value.clone());
@@ -2792,5 +2955,192 @@ fn main() -> i64:
         let module = simple_parser::Parser::new(src).parse().expect("parse source");
         let code = evaluate_module_impl(&module.items).expect("evaluate_module_impl");
         assert_eq!(code, 0);
+    }
+}
+
+#[cfg(test)]
+mod imported_toplevel_statement_tests {
+    use super::*;
+    use std::collections::HashSet;
+    use tempfile::TempDir;
+
+    fn run_project(files: &[(&str, &str)]) -> i32 {
+        let dir = TempDir::new().expect("tempdir");
+        for (rel, contents) in files {
+            let path = dir.path().join(rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("create_dir_all");
+            }
+            std::fs::write(&path, contents).expect("write fixture");
+        }
+        let main_path = dir.path().join("main.spl");
+        crate::interpreter::set_current_file(Some(main_path.clone()));
+        let module = crate::pipeline::module_loader::load_module_with_imports(&main_path, &mut HashSet::new())
+            .expect("load_module_with_imports");
+        let res = evaluate_module_impl(&module.items).expect("evaluate_module_impl");
+        crate::interpreter::set_current_file(None);
+        res
+    }
+
+    #[test]
+    fn imported_toplevel_direct_assignment_visible_to_module_fn() {
+        let code = run_project(&[
+            (
+                "hmod.spl",
+                "var hits: i64 = 0\nhits = hits + 5\nfn hits_now() -> i64:\n    hits\n",
+            ),
+            (
+                "main.spl",
+                "use hmod.{hits_now}\nfn main() -> i64:\n    if hits_now() == 5: 0 else: 1\n",
+            ),
+        ]);
+        assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn imported_toplevel_if_assignment_visible_to_module_fn() {
+        let code = run_project(&[
+            (
+                "hmod.spl",
+                "var hits: i64 = 0\nif hits == 0:\n    hits = hits + 5\nfn hits_now() -> i64:\n    hits\n",
+            ),
+            (
+                "main.spl",
+                "use hmod.{hits_now}\nfn main() -> i64:\n    if hits_now() == 5: 0 else: 1\n",
+            ),
+        ]);
+        assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn imported_toplevel_while_assignment_visible_to_module_fn() {
+        let code = run_project(&[
+            ("amod.spl", "val X: i64 = 1000\n"),
+            (
+                "bmod.spl",
+                "val X: i64 = 2000\nvar w: i64 = 0\nwhile w < X:\n    w = w + 700\n    if w > 1500:\n        break\nfn b_w() -> i64:\n    w\n",
+            ),
+            (
+                "main.spl",
+                "use amod.{X}\nuse bmod.{b_w}\nfn main() -> i64:\n    if X == 1000 and b_w() == 2100: 0 else: 1\n",
+            ),
+        ]);
+        assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn imported_toplevel_for_assignment_visible_to_module_fn() {
+        let code = run_project(&[
+            (
+                "hmod.spl",
+                "var hits: i64 = 0\nfor i in 0..3:\n    hits = hits + 5\nfn hits_now() -> i64:\n    hits\n",
+            ),
+            (
+                "main.spl",
+                "use hmod.{hits_now}\nfn main() -> i64:\n    if hits_now() == 15: 0 else: 1\n",
+            ),
+        ]);
+        assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn imported_toplevel_compound_aug_assign_method_and_same_name_isolation() {
+        let code = run_project(&[
+            (
+                "amod.spl",
+                "var hits: i64 = 100\nif hits == 100:\n    hits += 7\nfn a_hits() -> i64:\n    hits\n",
+            ),
+            (
+                "bmod.spl",
+                "var hits: i64 = 0\nvar log: [i64] = []\nfor i in 0..2:\n    hits += 3\n    log.push(i)\nfn b_hits() -> i64:\n    hits\nfn b_log_len() -> i64:\n    log.len()\n",
+            ),
+            (
+                "main.spl",
+                "use amod.{a_hits}\nuse bmod.{b_hits, b_log_len, hits}\nfn main() -> i64:\n    if a_hits() == 107 and b_hits() == 6 and b_log_len() == 2 and hits == 6: 0 else: 1\n",
+            ),
+        ]);
+        assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn mid_module_whole_import_does_not_shadow_explicit_import() {
+        let dir = TempDir::new().expect("tempdir");
+        let log = dir.path().join("out.txt");
+        let log_str = log.display().to_string().replace('\\', "/");
+        let files = [
+            ("a.spl", "val X: i64 = 1\nfn a_x() -> i64:\n    X\n".to_string()),
+            ("c.spl", "val X: i64 = 3\n".to_string()),
+            (
+                "main.spl",
+                format!(
+                    "extern fn rt_file_append_text(path: text, content: text) -> bool\n\
+                     use a.{{X, a_x}}\n\
+                     rt_file_append_text(\"{log_str}\", \"A1 {{X}}\\n\")\n\
+                     use c\n\
+                     rt_file_append_text(\"{log_str}\", \"A2 {{X}} {{a_x()}} {{c.X}}\\n\")\n"
+                ),
+            ),
+        ];
+        for (rel, contents) in &files {
+            std::fs::write(dir.path().join(rel), contents).expect("write fixture");
+        }
+        crate::interpreter::clear_interpreter_state();
+        crate::interpreter::clear_module_cache();
+        let main_path = dir.path().join("main.spl");
+        crate::interpreter::set_current_file(Some(main_path.clone()));
+        let module = crate::pipeline::module_loader::load_module_with_imports_deferring_lazy(
+            &main_path,
+            &mut HashSet::new(),
+        )
+        .expect("load_module_with_imports_deferring_lazy");
+        let code = evaluate_module_impl(&module.items).expect("evaluate_module_impl");
+        crate::interpreter::set_current_file(None);
+        assert_eq!(code, 0);
+        let out = std::fs::read_to_string(&log).expect("read out.txt");
+        assert_eq!(out, "A1 1\nA2 1 1 3\n");
+    }
+
+    #[test]
+    fn mid_module_whole_import_preserves_explicit_fn_and_unshadowed_exports() {
+        let dir = TempDir::new().expect("tempdir");
+        let log = dir.path().join("out.txt");
+        let log_str = log.display().to_string().replace('\\', "/");
+        let files = [
+            (
+                "a.spl",
+                "val X: i64 = 1\nfn a_x() -> i64:\n    X\nfn shared_fn() -> i64:\n    10\n".to_string(),
+            ),
+            (
+                "c.spl",
+                "val X: i64 = 3\nval C_ONLY: i64 = 30\nfn shared_fn() -> i64:\n    30\n".to_string(),
+            ),
+            (
+                "main.spl",
+                format!(
+                    "extern fn rt_file_append_text(path: text, content: text) -> bool\n\
+                     use a.{{X, a_x, shared_fn}}\n\
+                     rt_file_append_text(\"{log_str}\", \"A1 {{X}} {{shared_fn()}}\\n\")\n\
+                     use c\n\
+                     rt_file_append_text(\"{log_str}\", \"A2 {{X}} {{a_x()}} {{shared_fn()}} {{c.X}} {{c.shared_fn()}} {{C_ONLY}}\\n\")\n"
+                ),
+            ),
+        ];
+        for (rel, contents) in &files {
+            std::fs::write(dir.path().join(rel), contents).expect("write fixture");
+        }
+        crate::interpreter::clear_interpreter_state();
+        crate::interpreter::clear_module_cache();
+        let main_path = dir.path().join("main.spl");
+        crate::interpreter::set_current_file(Some(main_path.clone()));
+        let module = crate::pipeline::module_loader::load_module_with_imports_deferring_lazy(
+            &main_path,
+            &mut HashSet::new(),
+        )
+        .expect("load_module_with_imports_deferring_lazy");
+        let code = evaluate_module_impl(&module.items).expect("evaluate_module_impl");
+        crate::interpreter::set_current_file(None);
+        assert_eq!(code, 0);
+        let out = std::fs::read_to_string(&log).expect("read out.txt");
+        assert_eq!(out, "A1 1 10\nA2 1 1 10 3 30 30\n");
     }
 }

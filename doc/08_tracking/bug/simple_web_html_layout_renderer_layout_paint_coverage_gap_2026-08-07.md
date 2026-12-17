@@ -95,3 +95,11 @@ gap), not a bug to fix. Leaving OPEN as a tracking item.
   (`*_coverage_closure_spec.spl`).
 - Remaining: closure units U4.4 and U4.5 per the plan's Wave 4 method, with
   fresh `SIMPLE_COVERAGE_OUTPUT` measurements before and after each unit.
+
+## 2026-12-16 closure slice (c1-web-layout)
+
+Added `test/01_unit/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_paint_primitives_coverage_closure_spec.spl`
+(6 examples over `fb_put`, `fb_clear`, `clip_intersect`, `fb_rect_clip`, `fb_fill_rows_const`,
+`fb_blend_const_row_opacity`). Seed interpreter: executed=6 passed=6. Sabotage-verified: flipping the `fb_put` bound
+and the `clip_intersect` comparison failed 2 of 6; source reverted. Coverage was not re-measured, so the 40/54/42/35 %
+figures above still stand and none of the 90/90/85/85 % targets is claimed. 2026-12-17 status update: **deferred** (planning/tracking, not a product defect; see shard bug_blockers).

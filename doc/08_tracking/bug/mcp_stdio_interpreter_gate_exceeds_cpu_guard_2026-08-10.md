@@ -203,3 +203,10 @@ above records that the source-side fix is landed, verified by inspection.
    - `test/01_unit/app/mcp/mcp_stdio_linear_framing_spec.spl`: `5/5` passed (`outcome=OK`)
    - `test/02_integration/app/mcp/mcp_stdio_integration_spec.spl`: `16/16` passed, `0` failed (`outcome=OK`)
    - Note: Linux `kill_simple_monitor` CPU-guard re-check was not executed on this Windows host.
+
+## Verification 2026-12-17 (`P5A-W7`, `c649bed9055`)
+
+- Verified `test/01_unit/compiler/driver/interpret_lazy_project_sources_spec.spl` (`2/2 PASS`) on `SEED-8056804`.
+- Verified `test/02_integration/app/mcp_stdio_integration_spec.spl` (`16/16 PASS`, `spipe-docgen` `0 stubs`) against rebuilt native `simple_mcp_server`.
+- Verified `scripts/check/check-mcp-stdio-roundtrip.shs --selftest` (`4/4 PASS`) and `SIMPLE_BINARY=$SEED bash scripts/check/check-mcp-stdio-roundtrip.shs` (`3/3 PASS`, 20 tools listed, `simple_build` `isError=false`, server rc=0 in 1s).
+- Status: `closed`.

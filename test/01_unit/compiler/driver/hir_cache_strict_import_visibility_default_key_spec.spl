@@ -1,0 +1,93 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-UNIT
+
+"""
+## Purpose and audience
+
+Purpose: pin that folding `SIMPLE_STRICT_PRIVATE_IMPORTS`,
+`SIMPLE_STRICT_IMPORTS`, and `SIMPLE_HIR_ENFORCE_MEMBER_VISIBILITY` into the
+HIR cache key leaves the default key unchanged: unset switches, explicit empty
+or `"0"`/`"false"`/`"off"` defaults, and non-`"1"` spellings that lowering
+treats as off all share one key, and equivalent enabled configurations share
+one key. Audience: compiler engineers maintaining
+`src/compiler/80.driver/driver_hir_cache.spl`.
+
+## Operator workflow
+
+1. Run `bin/simple test test/01_unit/compiler/driver/hir_cache_strict_import_visibility_default_key_spec.spl`.
+2. Every scenario must pass; a failure means default builds lost their cache
+   entries or equivalent switch spellings stopped sharing one key.
+
+## Compatibility and limitations
+
+Key-level check only. The separating strict-mode cases live in
+`hir_cache_strict_import_visibility_mode_key_spec.spl`.
+"""
+
+# doc-path: doc/08_tracking/bug/db/hir_cache_key_omits_strict_import_visibility_env_2026-12-17.sdn
+# @manual: primary
+
+"""
+# Default strict-import and member-visibility modes keep their HIR cache key
+"""
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{env_get, env_set, env_remove_process}
+use compiler.driver.driver_hir_cache.{hir_cache_key}
+
+val KEY_SRC: text = "test/fixtures/compiler/hir_cache_source_identity/left.spl"
+val KEY_CLOSURE: text = "strict-import-visibility-default-frozen-closure"
+val STRICT_NAMES: [text] = [
+    "SIMPLE_STRICT_PRIVATE_IMPORTS",
+    "SIMPLE_STRICT_IMPORTS",
+    "SIMPLE_HIR_ENFORCE_MEMBER_VISIBILITY"
+]
+
+fn key_with_strict_modes(priv_val: text?, imports_val: text?, vis_val: text?) -> text:
+    var saved: [(text, text?)] = []
+    for name in STRICT_NAMES:
+        saved.push((name, env_get(name)))
+        env_remove_process(name)
+    if priv_val.is_some():
+        env_set("SIMPLE_STRICT_PRIVATE_IMPORTS", priv_val ?? "")
+    if imports_val.is_some():
+        env_set("SIMPLE_STRICT_IMPORTS", imports_val ?? "")
+    if vis_val.is_some():
+        env_set("SIMPLE_HIR_ENFORCE_MEMBER_VISIBILITY", vis_val ?? "")
+    val key = hir_cache_key(KEY_SRC, KEY_CLOSURE, false)
+    for entry in saved:
+        if entry.1.is_some():
+            env_set(entry.0, entry.1 ?? "")
+        else:
+            env_remove_process(entry.0)
+    key
+
+describe "HIR cache key in the default strict-import and visibility mode":
+    # @manual scenario evidence
+
+    it "keeps the exact unset key for empty and explicit off defaults":
+        # @req: REQ-SSPEC-UNIT
+        step("empty and explicit off spellings share the unset key")
+        val unset_key = key_with_strict_modes(None, None, None)
+        expect(key_with_strict_modes(Some(""), Some(""), Some(""))).to_equal(unset_key)
+        expect(key_with_strict_modes(Some("0"), None, None)).to_equal(unset_key)
+        expect(key_with_strict_modes(None, Some("0"), None)).to_equal(unset_key)
+        expect(key_with_strict_modes(None, None, Some("0"))).to_equal(unset_key)
+        expect(key_with_strict_modes(Some("false"), Some("off"), Some("0"))).to_equal(unset_key)
+
+    it "treats non-1 spellings as off to match lowering's exact == \"1\" check":
+        # @req: REQ-SSPEC-UNIT
+        step("non-1 spellings resolve to default off and share the unset key")
+        val unset_key = key_with_strict_modes(None, None, None)
+        expect(key_with_strict_modes(Some("true"), None, None)).to_equal(unset_key)
+        expect(key_with_strict_modes(None, Some("yes"), None)).to_equal(unset_key)
+        expect(key_with_strict_modes(None, None, Some("2"))).to_equal(unset_key)
+
+    it "shares one key across equivalent enabled configurations":
+        # @req: REQ-SSPEC-UNIT
+        step("enabled switch with explicit-off siblings shares the single-switch key")
+        val priv_only = key_with_strict_modes(Some("1"), None, None)
+        expect(key_with_strict_modes(Some("1"), Some("0"), Some(""))).to_equal(priv_only)
+        val imp_only = key_with_strict_modes(None, Some("1"), None)
+        expect(key_with_strict_modes(Some("false"), Some("1"), Some("0"))).to_equal(imp_only)
+        val vis_only = key_with_strict_modes(None, None, Some("1"))
+        expect(key_with_strict_modes(Some(""), Some("off"), Some("1"))).to_equal(vis_only)

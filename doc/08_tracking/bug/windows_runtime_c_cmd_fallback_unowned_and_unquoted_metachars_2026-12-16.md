@@ -1,5 +1,7 @@
 # Windows runtime-cc cmd.exe fallback: no tree ownership, unquoted metacharacters (P3, fixed)
 
+Status: FIXED
+
 Facts from review of PR #17726, `src/compiler/70.backend/backend/runtime_c_compile_pool_v1.spl`:
 
 - (a) When `process_spawn_redirected` is refused (`:127-132`), the `cmd.exe` fallback returns `tree_owned=false`

@@ -1,0 +1,44 @@
+"""
+# LSP CLI Exe Cache Request-Scope Promotion Prevention
+
+Guards against dangling `_cli_current_exe_cache` strings in `src/app/io/cli_ops.spl`
+when `simple_lsp_mcp` executes `tools/call` handlers inside `transient_scope_begin` /
+`transient_scope_end`.
+- `cli_current_exe_path()` promotes `found` before storing it in `_cli_current_exe_cache`.
+- `cli_current_exe_path_promote()` promotes `_cli_current_exe_cache` at scope teardown.
+- `src/app/simple_lsp_mcp/main.spl` calls `cli_current_exe_path_promote()` in `_lsp_promote_view_state`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_pause, transient_scope_end}
+use app.io.cli_ops.{cli_current_exe_path, cli_current_exe_path_promote}
+
+fn read_file_text(path: text) -> text:
+    file_read(path)
+
+describe "LSP CLI exe cache transient-scope promotion":
+    it "wires cli_current_exe_path_promote in main.spl and promotes found in cli_ops.spl":
+        val lsp_main_src = read_file_text("src/app/simple_lsp_mcp/main.spl")
+        expect(lsp_main_src).to_contain("cli_current_exe_path_promote()")
+        val cli_ops_src = read_file_text("src/app/io/cli_ops.spl")
+        expect(cli_ops_src).to_contain("val _p = transient_promote(found)")
+        expect(cli_ops_src).to_contain("pub fn cli_current_exe_path_promote():")
+
+    it "keeps _cli_current_exe_cache valid across consecutive transient request scopes":
+        expect(transient_scope_begin()).to_equal(true)
+        val first = cli_current_exe_path()
+        expect(first != "").to_equal(true)
+        expect(transient_scope_pause()).to_equal(true)
+        cli_current_exe_path_promote()
+        expect(transient_scope_end()).to_equal(true)
+
+        val noise = "scratch-allocation-1:" + first + ":scratch-allocation-2"
+        expect(noise.len() > first.len()).to_equal(true)
+
+        expect(transient_scope_begin()).to_equal(true)
+        val second = cli_current_exe_path()
+        expect(second).to_equal(first)
+        expect(transient_scope_pause()).to_equal(true)
+        cli_current_exe_path_promote()
+        expect(transient_scope_end()).to_equal(true)

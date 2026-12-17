@@ -25,6 +25,21 @@ struct StudioMultiScriptFonts:
     arabic: text
     devanagari: text
 
+var _studio_adv_cache: Dict<text, i64> = {}
+var _studio_asc_cache: Dict<text, i64> = {}
+var _studio_desc_cache: Dict<text, i64> = {}
+
+fn _studio_cached_asc_desc(font_path: text, size_px: i64) -> (i64, i64):
+    val k = "{font_path}|{size_px}"
+    if _studio_asc_cache.has(k) and _studio_desc_cache.has(k):
+        return (_studio_asc_cache[k], _studio_desc_cache[k])
+    val asc_i: i64 = (engine2d_sfnt_ascender_px(size_px.to_f64(), font_path) + 0.5) as i64
+    val desc_i: i64 = (engine2d_sfnt_descender_px(size_px.to_f64(), font_path) + 0.5) as i64
+    if _studio_asc_cache.len() < 256:
+        _studio_asc_cache[k] = asc_i
+        _studio_desc_cache[k] = desc_i
+    (asc_i, desc_i)
+
 fn _studio_resolve_asset(rel_path: text) -> text:
     if file_exists(rel_path):
         return rel_path
@@ -67,12 +82,22 @@ fn studio_resolve_fonts() -> StudioFontPaths:
 fn studio_text_width_px(txt: text, font_path: text, size_px: i64) -> i64:
     if txt == "" or size_px <= 0:
         return 0
+    val cache_key = "{font_path}|{size_px}|{txt}"
+    if _studio_adv_cache.has(cache_key):
+        return _studio_adv_cache[cache_key]
+    var out_w: i64 = 0
     if font_path != "":
         val adv_f = engine2d_sfnt_text_advance_px(txt, size_px.to_f64(), font_path)
         val adv_i: i64 = (adv_f + 0.5) as i64
         if adv_i > 0:
-            return adv_i
-    (txt.len() * size_px * 55) / 100
+            out_w = adv_i
+        else:
+            out_w = (txt.len() * size_px * 55) / 100
+    else:
+        out_w = (txt.len() * size_px * 55) / 100
+    if _studio_adv_cache.len() < 4096:
+        _studio_adv_cache[cache_key] = out_w
+    out_w
 
 fn studio_draw_text_centered(
     eng: Engine2D,
@@ -90,8 +115,7 @@ fn studio_draw_text_centered(
     val tw = studio_text_width_px(txt, font_path, size_px)
     val tx = box_x + (box_w - tw) / 2
     if font_path != "":
-        val asc_i: i64 = (engine2d_sfnt_ascender_px(size_px.to_f64(), font_path) + 0.5) as i64
-        val desc_i: i64 = (engine2d_sfnt_descender_px(size_px.to_f64(), font_path) + 0.5) as i64
+        val (asc_i, desc_i) = _studio_cached_asc_desc(font_path, size_px)
         val baseline = box_y + (box_h + asc_i - desc_i) / 2 - 1
         eng.draw_text_sfnt_baseline_aa(tx.to_i32(), baseline.to_i32(), txt, color, size_px.to_f64(), font_path)
     else:
@@ -135,6 +159,18 @@ fn studio_select_font_for_codepoint(cp: i64, fonts: StudioMultiScriptFonts) -> t
     fonts.ui_sans
 
 fn _studio_split_script_runs(txt: text, fonts: StudioMultiScriptFonts) -> [(text, text)]:
+    val n_bytes = txt.byte_len()
+    if n_bytes == 0:
+        return []
+    var all_ascii = true
+    var bi: i64 = 0
+    while bi < n_bytes:
+        if txt.byte_at(bi) >= 128:
+            all_ascii = false
+            break
+        bi = bi + 1
+    if all_ascii:
+        return [(fonts.ui_sans, txt)]
     val cps = text_codepoints(txt)
     if cps.len() == 0:
         return []
@@ -185,8 +221,7 @@ fn studio_draw_multiscript_text(
         val font_path = runs[i].0
         val seg = runs[i].1
         if font_path != "":
-            val asc_i: i64 = (engine2d_sfnt_ascender_px(size_px.to_f64(), font_path) + 0.5) as i64
-            val desc_i: i64 = (engine2d_sfnt_descender_px(size_px.to_f64(), font_path) + 0.5) as i64
+            val (asc_i, desc_i) = _studio_cached_asc_desc(font_path, size_px)
             val baseline = box_y + (box_h + asc_i - desc_i) / 2 - 1
             eng.draw_text_sfnt_baseline_aa(pen_x.to_i32(), baseline.to_i32(), seg, color, size_px.to_f64(), font_path)
         else:

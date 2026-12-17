@@ -1,0 +1,75 @@
+# @cover src/compiler/70.backend/backend/interpreter_run_abi.spl
+# doc/08_tracking/bug/interpreter_unbound_rt_typed_bytes_le_at_2026-12-17.md
+
+use std.spec.{describe, it, expect}
+use compiler.backend.backend_types.{Value, BackendError}
+use compiler.backend.interpreter_run_abi.{interpreter_run_abi}
+
+fn abi_int(name: text, args: [Value]) -> i64:
+    match interpreter_run_abi(name, "lib.common.crypto.xxh3", true, args, []):
+        case Some(Ok(Value.Int(v))): v
+        case _: -999999999
+
+fn abi_err(name: text, args: [Value]) -> text:
+    match interpreter_run_abi(name, "lib.common.crypto.xxh3", true, args, []):
+        case Some(Err(e)): e.message
+        case _: ""
+
+fn int_array(nums: [i64]) -> Value:
+    var items: [Value] = []
+    for n in nums:
+        items.push(Value.Int(n))
+    Value.Array(items)
+
+describe "HIR interpreter runtime typed bytes and words ABI":
+    it "reads u8 bytes in-bounds, masked, and via negative indices across all 3 u8 names":
+        val buf = int_array([0x12, 0x1AB, 0xCD, 0xEF])
+        expect(abi_int("rt_bytes_u8_at", [buf, Value.Int(0)])).to_equal(0x12)
+        expect(abi_int("rt_typed_bytes_u8_at", [buf, Value.Int(1)])).to_equal(0xAB)
+        expect(abi_int("rt_typed_bytes_u8_unchecked", [buf, Value.Int(-1)])).to_equal(0xEF)
+
+    it "reads little-endian u32 words including negative indices and 0x80 high-bit MSB":
+        val buf = int_array([0x78, 0x56, 0x34, 0x12, 0x01, 0x00, 0x00, 0x80])
+        expect(abi_int("rt_bytes_u32_le_at", [buf, Value.Int(0)])).to_equal(0x12345678)
+        expect(abi_int("rt_typed_bytes_u32_le_at", [buf, Value.Int(-8)])).to_equal(0x12345678)
+        expect(abi_int("rt_typed_bytes_u32_le_unchecked", [buf, Value.Int(4)])).to_equal(0x80000001)
+        expect(abi_int("rt_typed_bytes_u32_le_at", [buf, Value.Int(-4)])).to_equal(0x80000001)
+
+    it "reads little-endian u64 words including negative indices and 0x80 high-bit MSB":
+        val lo = int_array([0xEF, 0xCD, 0xAB, 0x90, 0x78, 0x56, 0x34, 0x12])
+        val hi = int_array([0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80])
+        expect(abi_int("rt_bytes_u64_le_at", [lo, Value.Int(0)])).to_equal(0x1234567890ABCDEF)
+        expect(abi_int("rt_typed_bytes_u64_le_at", [lo, Value.Int(-8)])).to_equal(0x1234567890ABCDEF)
+        expect(abi_int("rt_typed_bytes_u64_le_unchecked", [hi, Value.Int(0)])).to_equal(-9223372036854775807)
+        expect(abi_int("rt_typed_bytes_u64_le_at", [hi, Value.Int(-8)])).to_equal(-9223372036854775807)
+
+    it "returns 0 for out-of-bounds, partial-width, and non-array inputs":
+        val buf = int_array([1, 2, 3, 4, 5, 6, 7])
+        expect(abi_int("rt_bytes_u8_at", [buf, Value.Int(7)])).to_equal(0)
+        expect(abi_int("rt_typed_bytes_u8_at", [buf, Value.Int(-8)])).to_equal(0)
+        expect(abi_int("rt_bytes_u32_le_at", [buf, Value.Int(4)])).to_equal(0)
+        expect(abi_int("rt_typed_bytes_u32_le_at", [buf, Value.Int(-2)])).to_equal(0)
+        expect(abi_int("rt_bytes_u64_le_at", [buf, Value.Int(0)])).to_equal(0)
+        expect(abi_int("rt_typed_bytes_u64_le_at", [buf, Value.Int(-8)])).to_equal(0)
+        expect(abi_int("rt_typed_words_u32_at", [buf, Value.Int(7)])).to_equal(0)
+        expect(abi_int("rt_typed_words_u64_at", [buf, Value.Int(-9)])).to_equal(0)
+        expect(abi_int("rt_typed_bytes_u64_le_at", [Value.Int(0), Value.Int(0)])).to_equal(0)
+        expect(abi_int("rt_typed_words_u32_at", [Value.Nil, Value.Int(0)])).to_equal(0)
+
+    it "reads typed u32 and u64 words with 32-bit masking and negative-index support":
+        val words = int_array([0x123456789ABCDEF0, -1, 42])
+        expect(abi_int("rt_typed_words_u32_at", [words, Value.Int(0)])).to_equal(0x9ABCDEF0)
+        expect(abi_int("rt_typed_words_u32_unchecked", [words, Value.Int(-2)])).to_equal(0xFFFFFFFF)
+        expect(abi_int("rt_typed_words_u64_at", [words, Value.Int(0)])).to_equal(0x123456789ABCDEF0)
+        expect(abi_int("rt_typed_words_u64_unchecked", [words, Value.Int(-2)])).to_equal(-1)
+        expect(abi_int("rt_typed_words_u64_at", [words, Value.Int(-1)])).to_equal(42)
+
+    it "rejects wrong arity and invalid argument types":
+        val buf = int_array([1, 2, 3, 4])
+        expect(abi_err("rt_bytes_u8_at", [buf])).to_contain("rt_bytes_u8_at expects 2 arguments")
+        expect(abi_err("rt_typed_bytes_u32_le_at", [buf])).to_contain("rt_typed_bytes_u32_le_at expects 2 arguments")
+        expect(abi_err("rt_typed_bytes_u64_le_at", [buf])).to_contain("rt_typed_bytes_u64_le_at expects 2 arguments")
+        expect(abi_err("rt_typed_words_u32_at", [buf])).to_contain("rt_typed_words_u32_at expects 2 arguments")
+        expect(abi_err("rt_typed_words_u64_at", [buf])).to_contain("rt_typed_words_u64_at expects 2 arguments")
+        expect(abi_err("rt_typed_bytes_u64_le_at", [buf, Value.String("0")])).to_contain("index must be integer")
+        expect(abi_err("rt_typed_words_u32_at", [Value.Array([Value.String("x")]), Value.Int(0)])).to_contain("element must be integer")
