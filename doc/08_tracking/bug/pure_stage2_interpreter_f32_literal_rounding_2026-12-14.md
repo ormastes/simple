@@ -39,3 +39,14 @@ when evaluating an arithmetic expression with an unsuffixed operand. This
 fixture uses an explicit f32 suffix and performs no arithmetic. The lookup
 cases also use f32 needles, so they do not exercise the packed array's
 integer-to-float comparison guards.
+
+
+## Verification & Closure (2026-12-17, `carbon-bugclose-20261217`, `linux_aarch64`)
+
+- **Status:** `closed` (`fixed`)
+- **SEED (`7822808a`):**
+  - `test/01_unit/compiler/backend/interpreter_f32_rounding_spec.spl`: `4/4 PASS`
+  - `test/01_unit/compiler/interpreter/core_float_suffix_spec.spl`: `5/5 PASS`
+- **`STAGE2-8056804` (`519d0a72`) direct `run`:**
+  - Verified standalone `f32` literal/variable rounding and array `contains` (`true` x6 including `16777217.0f32 == 16777216.0f32`, integer-to-f32 cast above `2^53`, and `f64` control).
+  - Verified explicit `f32`/`f64` float and integer suffixes (`16777217.0f32 == 16777216.0`, `16777219.0f32 == 16777220.0`, `16777217.0f64 == 16777217.0`, `16777217f32 == 16777216.0`, `16777217f64 == 16777217.0`, `4611686293305294849f32 == 4611686568183201792.0`).
