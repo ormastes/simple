@@ -8,19 +8,55 @@ use compiler.frontend.parser_types_expr.{parser_type_kind_named_name}
 use compiler.frontend.generated.ast_semantic_value.{ast_semantic_hash_seed, ast_semantic_hash_seed_bounded_v2, AST_SEMANTIC_MAX_NODES_V2, AST_SEMANTIC_MAX_DEPTH_V2, AST_SEMANTIC_MAX_BYTES_V2, ast_semantic_hash_finish, ast_semantic_encode_expr, ast_semantic_encode_stmt, ast_semantic_encode_type}
 use compiler.frontend.declaration_intent_v1.{parser_declaration_intent_index_v1}
 use compiler.common.dependency.visibility.{Visibility}
-use std.common.crypto.sha256.{Sha256StreamV1, sha256_stream_v1_new}
+use std.common.crypto.sha256.{Sha256StreamV1, sha256_stream_v1_new, sha256_u8_hex}
+use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_u8_array, runtime_sha256_finish, runtime_sha256_new, runtime_sha256_write, is_interpreter_runtime}
+use std.nogc_async_mut.sffi.transient.{transient_array_scope_identity_v1, transient_array_scope_state_v1}
 
+# Two ways to hash the same canonical projection bytes, so every persisted
+# digest is identical either way:
+# - buffered (no transient scope open when the state is made): the bytes are
+#   collected and hashed once at finish through sha256_u8_hex. Streaming eight
+#   bytes at a time ran the pure-Simple compression function per 64-byte block,
+#   ~85% of interpreted module surface construction (bug
+#   leak_check_source_hir_spec_timeout_900s_2026_12_12). The no-GC native
+#   runtime never reclaims the buffer outside a scope, so finish frees it.
+#   On the interpreter, which boxes every buffered byte (~25 B each, ~190 MB
+#   for the largest projection), the buffer is flushed every
+#   _SURFACE_FLUSH_BYTES into the incremental runtime SHA-256 (hasher > 0),
+#   so memory stays bounded. Compiled lanes keep the whole buffer (hasher -1):
+#   it is unboxed there and one-shot hashing is fastest.
+# - streamed (a transient scope is open): the scope would hold every buffer
+#   until it ends and a free would be a double free at scope exit (2000
+#   in-scope 16000-byte states: 260 MB buffered against 7 MB streamed, native),
+#   so the state streams through Sha256StreamV1 as before.
+# Like the stream, a state finishes exactly once: a second finish answers ""
+# and a later mix marks it uncacheable, so a released buffer is never read.
 pub(package) class ModuleSurfaceProjectionState:
-    var stream: Sha256StreamV1
+    var bytes: [u8]
+    var streams: [Sha256StreamV1]
     scratch: [u8]
     cacheable: bool
+    @allow(primitive_api)  # reason: package-private finish-once flag, never crosses an API
+    finished: bool = false
+    @allow(primitive_api)  # reason: package-private hash handle: 0 undecided, -1 never flush, >0 interpreter SHA-256
+    hasher: i64 = 0
+    @allow(primitive_api)  # reason: package-private transient scope identity at creation
+    scope_id: i64 = 0
     bounded_v2: bool = false
     remaining_nodes_v2: i64 = 0
     remaining_bytes_v2: i64 = 0
 
+fn _surface_state_with(streamed: bool) -> ModuleSurfaceProjectionState:
+    if streamed:
+        return ModuleSurfaceProjectionState(
+            bytes: [], streams: [sha256_stream_v1_new()], scratch: [0u8; 8], cacheable: true)
+    ModuleSurfaceProjectionState(bytes: [], streams: [], scratch: [], cacheable: true,
+        scope_id: transient_array_scope_identity_v1())
+
 fn _surface_state() -> ModuleSurfaceProjectionState:
-    ModuleSurfaceProjectionState(
-        stream: sha256_stream_v1_new(), scratch: [0u8; 8], cacheable: true)
+    _surface_state_with(transient_array_scope_state_v1() != 0)
+
+val _SURFACE_FLUSH_BYTES: i64 = 65536
 
 fn _surface_state_bounded_v2() -> ModuleSurfaceProjectionState:
     var state = _surface_state()
@@ -49,16 +85,32 @@ fn _surface_sort_keys_allowed_v2(state: ModuleSurfaceProjectionState, keys: [tex
 
 fn _surface_mix_i64(input: ModuleSurfaceProjectionState, value: i64) -> ModuleSurfaceProjectionState:
     var state = input
+    if state.finished:
+        state.cacheable = false
+        return state
     if state.bounded_v2:
         if not state.cacheable or state.remaining_bytes_v2 < 8:
             state.cacheable = false
             return state
         state.remaining_bytes_v2 = state.remaining_bytes_v2 - 8
     var shift = 0
+    if state.streams.len() > 0:
+        while shift < 64:
+            state.scratch[shift / 8] = ((value >> shift) & 255) as u8
+            shift = shift + 8
+        var stream = state.streams[0]
+        if not stream.update(state.scratch): state.cacheable = false
+        state.streams[0] = stream
+        return state
     while shift < 64:
-        state.scratch[shift / 8] = ((value >> shift) & 255) as u8
+        state.bytes.push(((value >> shift) & 255) as u8)
         shift = shift + 8
-    if not state.stream.update(state.scratch): state.cacheable = false
+    if state.hasher >= 0 and state.bytes.len() >= _SURFACE_FLUSH_BYTES:
+        if state.hasher == 0:
+            state.hasher = if is_interpreter_runtime(): runtime_sha256_new() else: -1
+        if state.hasher > 0:
+            runtime_sha256_write(state.hasher, state.bytes, state.bytes.len())
+            state.bytes = []
     state
 
 fn _surface_mix_text(state: ModuleSurfaceProjectionState, value: text) -> ModuleSurfaceProjectionState:
@@ -85,6 +137,10 @@ fn _surface_fold_digest(state: ModuleSurfaceProjectionState, tag: text, value: t
 pub(package) fn module_surface_semantic_state() -> ModuleSurfaceProjectionState:
     _surface_state()
 
+# The streamed form regardless of scope, so specs pin both forms' digests.
+pub(package) fn module_surface_semantic_state_streamed() -> ModuleSurfaceProjectionState:
+    _surface_state_with(true)
+
 pub(package) fn module_surface_semantic_mix(
     state: ModuleSurfaceProjectionState, tag: text, value: text
 ) -> ModuleSurfaceProjectionState:
@@ -92,8 +148,37 @@ pub(package) fn module_surface_semantic_mix(
 
 pub(package) fn module_surface_semantic_finish(input: ModuleSurfaceProjectionState) -> text:
     var state = input
-    if not state.cacheable: return ""
-    state.stream.finish_hex() ?? ""
+    if state.finished: return ""
+    state.finished = true
+    if state.streams.len() > 0:
+        if not state.cacheable: return ""
+        var stream = state.streams[0]
+        val streamed = stream.finish_hex() ?? ""
+        state.streams[0] = stream
+        return streamed
+    var digest = ""
+    # A scope opened and closed since creation may have freed the buffer:
+    # answer uncacheable without reading or freeing it.
+    if transient_array_scope_identity_v1() != state.scope_id:
+        if state.hasher > 0: runtime_sha256_finish(state.hasher)
+        state.bytes = []
+        return ""
+    if state.hasher > 0:
+        runtime_sha256_write(state.hasher, state.bytes, state.bytes.len())
+        val flushed = runtime_sha256_finish(state.hasher)
+        state.hasher = -1
+        if state.cacheable: digest = flushed
+    elif state.cacheable:
+        digest = sha256_u8_hex(state.bytes)
+    # The state is the buffer's only holder: no accessor hands `bytes` out.
+    # A buffered state can still finish inside a scope opened after it was
+    # made; a buffer grown there may be tracked by that scope, which frees it
+    # at exit, so free it here only when no scope is open.
+    if transient_array_scope_state_v1() == 0:
+        unsafe(capabilities: [ffi]):
+            heap_release_sole_u8_array(state.bytes)
+    state.bytes = []
+    digest
 
 fn _surface_bool(value: bool) -> text:
     if value: "1" else: "0"
