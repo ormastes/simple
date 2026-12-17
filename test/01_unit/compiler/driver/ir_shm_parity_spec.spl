@@ -18,7 +18,7 @@ Verifies:
 use std.spec
 use std.common.crypto.sha256.{sha256_text}
 use std.common.text_bytes.{bytes_to_text, utf8_bytes_valid}
-use std.io_runtime.{file_write, getpid, rt_env_get, rt_env_set}
+use std.io_runtime.{file_write, getpid, env_get_opt, env_set}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove}
 use std.nogc_sync_mut.io.file_ops.{file_write_bytes}
 use std.nogc_sync_mut.io.read_only_file_view.{
@@ -26,6 +26,7 @@ use std.nogc_sync_mut.io.read_only_file_view.{
 use compiler.common.diagnostics.span.{Span}
 use compiler.common.dependency.visibility.{Visibility}
 use compiler.common.driver_compile_options.{driver_core_compile_options_default}
+use compiler.common.layout_attributes.{layoutattr_default_}
 use compiler.hir.hir_types.{
     HirModule, HirImport, HirImportItem, HirType, HirTypeKind,
     SymbolId, SymbolTable}
@@ -231,10 +232,20 @@ fn _mk_provider_hir() -> HirModule:
         ],
         visibility: Visibility.Public,
         is_public: true,
-        is_generic_template: false,
+        has_doc_comment: false,
+        doc_comment: "",
+        span: sp,
         has_layout_attr: false,
-        layout_attr: nil,
-        span: sp
+        layout_attr: layoutattr_default_(),
+        has_platform_attr: false,
+        platform_has_error: false,
+        platform_has_warning: false,
+        platform_diagnostic_message: "",
+        platform_diagnostic_line: 0,
+        is_generic_template: false,
+        has_specialization_of: false,
+        specialization_of: "",
+        type_bindings: {}
     )
     HirModule(
         name: "pkg.span", path: "src/pkg/span.spl", imports: [],
@@ -268,7 +279,7 @@ fn _mk_importer_hir() -> HirModule:
 
 describe "IR SHM Lane C gating, pre-Stage-2 fallback, and 1 vs 0 parity":
     it "parses ir_shm_policy.sdn strictly and gates CompilerDriver.create on SIMPLE_IR_SHM":
-        val saved = rt_env_get("SIMPLE_IR_SHM") ?? ""
+        val saved = env_get_opt("SIMPLE_IR_SHM") ?? ""
         val policy = driver_ir_shm_policy_parse_v1("enabled: true\nmap_capacity_limit: 1024\nmax_slab_bytes: 268435456\nallow_bootstrap_fallback: true\n")
         expect(policy.valid).to_equal(true)
         expect(policy.enabled).to_equal(true)
@@ -321,28 +332,28 @@ describe "IR SHM Lane C gating, pre-Stage-2 fallback, and 1 vs 0 parity":
         expect(driver_ir_shm_policy_parse_strict_v1("schema: \"simple.ir-shm-policy/v1\"\nir_shm_policy:\n  map_capacity_limit: 12x\n").is_err()).to_equal(true)
         expect(driver_ir_shm_policy_parse_strict_v1("schema: \"simple.ir-shm-policy/v1\"\nir_shm_policy:\n  map_capacity_limit: -1\n").is_err()).to_equal(true)
 
-        rt_env_set("SIMPLE_IR_SHM", "0")
+        env_set("SIMPLE_IR_SHM", "0")
         driver_ir_shm_memo_reset_v1()
         val drv_off = CompilerDriver.create(driver_core_compile_options_default())
         expect(drv_off.ir_shm_enabled).to_equal(false)
         expect(drv_off.ir_shm_capability_reason).to_equal("env-disabled")
 
-        rt_env_set("SIMPLE_IR_SHM", "false")
+        env_set("SIMPLE_IR_SHM", "false")
         driver_ir_shm_memo_reset_v1()
         expect(driver_ir_shm_requested_v1(driver_ir_shm_policy_defaults_v1()).enabled).to_equal(false)
 
-        rt_env_set("SIMPLE_IR_SHM", "1")
+        env_set("SIMPLE_IR_SHM", "1")
         driver_ir_shm_memo_reset_v1()
         val drv_on = CompilerDriver.create(driver_core_compile_options_default())
         expect(drv_on.ir_shm_enabled).to_equal(true)
         expect(drv_on.ir_shm_capability_reason).to_equal("env-enabled")
 
-        rt_env_set("SIMPLE_IR_SHM", saved)
+        env_set("SIMPLE_IR_SHM", saved)
         driver_ir_shm_memo_reset_v1()
 
     it "falls back cleanly when map_ro is unsupported and rejects corrupt slabs fail-closed":
-        val saved = rt_env_get("SIMPLE_IR_SHM") ?? ""
-        rt_env_set("SIMPLE_IR_SHM", "1")
+        val saved = env_get_opt("SIMPLE_IR_SHM") ?? ""
+        env_set("SIMPLE_IR_SHM", "1")
         driver_ir_shm_memo_reset_v1()
 
         val prov_mod = _mk_provider_hir()
@@ -463,11 +474,11 @@ describe "IR SHM Lane C gating, pre-Stage-2 fallback, and 1 vs 0 parity":
         expect(_p_closed).to_equal(1)
 
         _ = dir_remove(tmp, true)
-        rt_env_set("SIMPLE_IR_SHM", saved)
+        env_set("SIMPLE_IR_SHM", saved)
         driver_ir_shm_memo_reset_v1()
 
     it "achieves 100% semantic parity between SIMPLE_IR_SHM=1 (FPT2+TLDRP1) and SIMPLE_IR_SHM=0 with inline_body_loads == 0":
-        val saved = rt_env_get("SIMPLE_IR_SHM") ?? ""
+        val saved = env_get_opt("SIMPLE_IR_SHM") ?? ""
         val prov_mod = _mk_provider_hir()
         val imp_mod = _mk_importer_hir()
         val fpt2_in = driver_frozen_provider_project_hir_to_fpt2_v1(prov_mod, "x86_64-linux")
@@ -491,7 +502,7 @@ describe "IR SHM Lane C gating, pre-Stage-2 fallback, and 1 vs 0 parity":
         srcs[app_path] = app_src
 
         # Run with SIMPLE_IR_SHM=0 (legacy buffered .tldrs + .hirkey + buffered FPT2)
-        rt_env_set("SIMPLE_IR_SHM", "0")
+        env_set("SIMPLE_IR_SHM", "0")
         driver_ir_shm_memo_reset_v1()
         hir_cache_ir_shm_memo_reset_v1()
         expect(hir_cache_ir_shm_enabled_v1()).to_equal(false)
@@ -516,7 +527,7 @@ describe "IR SHM Lane C gating, pre-Stage-2 fallback, and 1 vs 0 parity":
         expect(lk_off.is_ok()).to_equal(true)
 
         # Run with SIMPLE_IR_SHM=1 (mapped TLDRP1 + mapped FPT2)
-        rt_env_set("SIMPLE_IR_SHM", "1")
+        env_set("SIMPLE_IR_SHM", "1")
         driver_ir_shm_memo_reset_v1()
         hir_cache_ir_shm_memo_reset_v1()
         expect(hir_cache_ir_shm_enabled_v1()).to_equal(true)
@@ -625,6 +636,6 @@ describe "IR SHM Lane C gating, pre-Stage-2 fallback, and 1 vs 0 parity":
         expect(_p_closed).to_equal(1)
 
         _ = dir_remove(tmp, true)
-        rt_env_set("SIMPLE_IR_SHM", saved)
+        env_set("SIMPLE_IR_SHM", saved)
         driver_ir_shm_memo_reset_v1()
         hir_cache_ir_shm_memo_reset_v1()
