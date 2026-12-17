@@ -1,7 +1,11 @@
 # macOS Full-CLI GUI Admission Process Proof
 ## Update 2026-09-21 — focused contracts pass on macOS arm64
 
-Status: OPEN (P3) — live Endpoint Security admission remains unavailable.
+Status: OPEN (P3) — live Endpoint Security admission remains unavailable (`blk_macos_es_entitlement_host`).
+
+## Update 2026-12-16 (`rel100-closeout4-w3`, `440f06928e84`)
+
+- Promoted shard table `bugs` -> `bugs_active` (`open`) and verified `test/01_unit/security/macos_gui_es_admission_contract_spec.spl` (2/2 PASS) on `rc-1.0.0-rc.71`. Live Endpoint Security proof remains blocked on Darwin host + Apple Developer signing identity and `com.apple.developer.endpoint-security.client` entitlement.
 
 At source revision `20245f731dbe12f3eb93943e2dc3c2f4fc22d76c`, all four
 prepared-host focused contracts below returned exit 0 on macOS arm64:

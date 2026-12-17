@@ -802,9 +802,72 @@ pub fn shard_pool_live_tree_worker_budget_kib_v1(parent_peak_kb: i64) -> i64:
     val explicit_kb = shard_mem_available_kb_from_field(
         env_get("SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB") ?? "")
     val host_total_kb = if explicit_kb > 0 or rss_cap_kb > 0: 0 else: build_host_memory_total_kib()
-    val declared_kb = shard_tree_declared_budget_kib_for_v1(explicit_kb, rss_cap_kb, host_total_kb)
+    val grant_kb = shard_mem_available_kb_from_field(env_get(SHARD_TREE_GRANT_ENV_V1) ?? "")
+    val declared_kb = shard_tree_granted_budget_kib_v1(
+        shard_tree_declared_budget_kib_for_v1(explicit_kb, rss_cap_kb, host_total_kb), grant_kb)
     val cgroup_kb = shard_cgroup_memory_max_kb()
     shard_pool_tree_worker_budget_kib_v1(declared_kb, rss_cap_kb, cgroup_kb, parent_peak_kb)
+
+# True when the pool's tree budget is the 6 GiB default (no explicit
+# SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB, no enforced SIMPLE_PROCESS_TREE_RSS_CAP_KIB).
+# A parent's grant is part of the default, not an explicit budget.
+# reason: env-probe predicate over the KiB budget knobs
+@allow(primitive_api)
+pub fn shard_pool_tree_budget_defaulted_v1() -> bool:
+    val rss_cap_kb = shard_mem_available_kb_from_field(
+        env_get("SIMPLE_PROCESS_TREE_RSS_CAP_KIB") ?? "")
+    val explicit_kb = shard_mem_available_kb_from_field(
+        env_get("SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB") ?? "")
+    explicit_kb <= 0 and rss_cap_kb <= 0
+
+# Nested pools (2026-12-16). A pool inside a worker resolved the whole-tree
+# budget in its own process and subtracted only its own peak, so it admitted
+# workers against 6 GiB the outer tree had already spent. At spawn the parent
+# now hands each child its share in this key, read only by the live tree
+# budget above (never by start-time counts or the per-file price, which a
+# small value could refuse); a nested pool admits against min(budget, grant).
+pub const SHARD_TREE_GRANT_ENV_V1: text = "SIMPLE_SHARD_TREE_GRANT_KIB"
+
+# Declared tree budget bounded by a parent's grant (`grant_kb` <= 0: none).
+# reason: pure KiB min over a declared budget and a parent grant
+@allow(primitive_api)
+pub fn shard_tree_granted_budget_kib_v1(declared_kb: i64, grant_kb: i64) -> i64:
+    if grant_kb <= 0: return declared_kb
+    if declared_kb > 0 and declared_kb < grant_kb: declared_kb else: grant_kb
+
+# Share of the parent's worker budget handed to a child at spawn: its
+# admission price `est_kib`, bounded by the room beside the live children
+# (each reserved at max(live footprint, est_kib), as shard_pool_tree_admit_v1
+# prices them), so the grants of admitted children never sum past
+# `worker_budget_kib`. -1 when the parent has no tree bound (nothing to pass).
+# Never 0 (a 0 reads as "unset" and would restore the 6 GiB default): a full
+# parent grants 1 KiB and the child's own serial floor runs one worker.
+# reason: pure KiB share arithmetic over a parent budget and live child slots
+@allow(primitive_api)
+pub fn shard_child_tree_grant_kib_v1(worker_budget_kib: i64, est_kib: i64, live_slots_kib: [i64]) -> i64:
+    if worker_budget_kib < 0: return -1
+    var others: i64 = 0
+    for cur in live_slots_kib:
+        val slot = if cur > est_kib: cur else: est_kib
+        others = others + slot
+    val room = worker_budget_kib - others
+    val grant = if est_kib > 0 and est_kib < room: est_kib else: room
+    if grant > 0: grant else: 1
+
+# Fresh cache (2026-12-16): with no persisted peak for this producer and no
+# worker completed in this run, a worker's price is a static guess, and its
+# first live sample is the ~300 MB wrapper, not the subtree. Under the default
+# budget admit one worker until a full-lifecycle peak is measured
+# (`completed_peak_kib`), then widen. A recorded peak (warm cache), an explicit
+# worker-KB override, or an explicit budget/enforced cap keep the window as is.
+# reason: pure dispatch-window clamp over KiB peak inputs
+@allow(primitive_api)
+pub fn shard_pool_unmeasured_window_v1(window: i64, recorded_peak_kib: i64,
+        completed_peak_kib: i64, override_kib: i64, budget_defaulted: bool) -> i64:
+    val w = if window > 0: window else: 1
+    if budget_defaulted and override_kib <= 0 and recorded_peak_kib <= 0 and completed_peak_kib <= 0:
+        return 1
+    w
 
 # Tightest positive worker-estimate clamp cap (KiB) across host headroom
 # (`host_budget_kib`) and enclosing tree worker budget (`tree_worker_budget_kib`).

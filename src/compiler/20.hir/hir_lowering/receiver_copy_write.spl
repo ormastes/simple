@@ -1,0 +1,127 @@
+# Pure policy helpers for W_RECEIVER_COPY_WRITE detection in HIR lowering
+# and tldr header routing.
+#
+# Extracted from `types.spl`, `expression_core.spl`, `statements.spl`, and
+# `tldr_function_header_v1.spl` so both production HIR lowering and lightweight
+# unit specs share the exact decision predicates without importing the full
+# HIR lowering closure or relying on `Dict<i64, ...>` paths.
+
+use compiler.hir.hir_definitions.{HirExpr, HirExprKind, HirCallArg}
+
+@allow(primitive_api)
+# reason: HIR receiver symbol id classifier returning root-kind tag ("self" / "member" / "")
+pub fn receiver_copy_write_root_kind(expr: HirExpr, immutable_receiver_symbol_id: i64) -> text:
+    if immutable_receiver_symbol_id < 0:
+        return ""
+    var cur = expr
+    var through_member = false
+    var depth = 0
+    while depth < 16:
+        match cur.kind:
+            case HirExprKind.Field(base, _, _):
+                through_member = true
+                cur = base
+            case HirExprKind.Var(rsym) | HirExprKind.NamedVar(rsym, _):
+                if rsym.id == immutable_receiver_symbol_id:
+                    return if through_member: "member" else: "self"
+                return ""
+            case _:
+                return ""
+        depth = depth + 1
+    ""
+
+@allow(primitive_api)
+# reason: HIR assignment target classifier returning boolean predicate for bare self reassignment
+pub fn receiver_copy_write_is_bare_self_assign(lhs: HirExpr, immutable_receiver_symbol_id: i64) -> bool:
+    if immutable_receiver_symbol_id < 0:
+        return false
+    match lhs.kind:
+        case HirExprKind.Var(lhs_sym) | HirExprKind.NamedVar(lhs_sym, _):
+            lhs_sym.id == immutable_receiver_symbol_id
+        case _:
+            false
+
+@allow(primitive_api)
+# reason: computes positional mut-parameter index list after receiver offset
+pub fn receiver_copy_write_mut_param_indices(names: [text], muts: [bool], is_instance_method: bool) -> [i64]:
+    var offset = 0
+    if is_instance_method and names.len() > 0 and (names[0] == "self" or names[0] == "me"):
+        offset = 1
+    var indices: [i64] = []
+    var i = offset
+    while i < names.len() and i < muts.len():
+        if muts[i]:
+            indices = indices.push(i - offset)
+        i = i + 1
+    indices
+
+@allow(primitive_api)
+# reason: computes mut-parameter name list aligned with receiver_copy_write_mut_param_indices
+pub fn receiver_copy_write_mut_param_names(names: [text], muts: [bool], is_instance_method: bool) -> [text]:
+    var offset = 0
+    if is_instance_method and names.len() > 0 and (names[0] == "self" or names[0] == "me"):
+        offset = 1
+    var mut_names: [text] = []
+    var i = offset
+    while i < names.len() and i < muts.len():
+        if muts[i]:
+            mut_names = mut_names.push(names[i])
+        i = i + 1
+    mut_names
+
+@allow(primitive_api)
+# reason: matches positional or named call argument against immutable receiver symbol id
+pub fn receiver_copy_write_match_mut_arg_root(args: [HirCallArg], target_pos: i64, target_name: text, immutable_receiver_symbol_id: i64) -> (bool, bool, text):
+    if immutable_receiver_symbol_id < 0 or args.len() == 0:
+        return (false, false, "")
+    var matched = false
+    var matched_is_first = false
+    var matched_expr: HirExpr = args[0].value
+    if target_pos >= 0 and target_pos < args.len() and not args[target_pos].has_name:
+        matched = true
+        matched_is_first = target_pos == 0
+        matched_expr = args[target_pos].value
+    elif target_name != "":
+        var ai = 0
+        while ai < args.len():
+            if args[ai].has_name and args[ai].name == target_name:
+                matched = true
+                matched_is_first = ai == 0
+                matched_expr = args[ai].value
+                break
+            ai = ai + 1
+    if not matched:
+        return (false, false, "")
+    val root_kind = receiver_copy_write_root_kind(matched_expr, immutable_receiver_symbol_id)
+    (root_kind == "member" or root_kind == "self", matched_is_first, root_kind)
+
+@allow(primitive_api)
+# reason: builds diagnostic text for W_RECEIVER_COPY_WRITE call/mut-param warning
+pub fn receiver_copy_write_arg_warning(callee_name: text, target_name: text, is_free_me_member: bool, root_kind: text) -> text:
+    if is_free_me_member:
+        if root_kind == "member":
+            return "W_RECEIVER_COPY_WRITE: `me {callee_name}` receives a field of the immutable receiver `self`; writes stay in the method's local copy of `self`; declare the method `me` to publish"
+        if root_kind == "self":
+            return "W_RECEIVER_COPY_WRITE: `me {callee_name}` receives immutable receiver `self`; writes stay in the method's local copy of `self`; declare the method `me` to publish"
+        return ""
+    if root_kind == "member" or root_kind == "self":
+        return "W_RECEIVER_COPY_WRITE: `{callee_name}` passes immutable receiver `self` or its field to `mut` parameter `{target_name}`; writes stay in the method's local copy of `self`; declare the method `me` to publish"
+    ""
+
+@allow(primitive_api)
+# reason: builds diagnostic text for W_RECEIVER_COPY_WRITE method-call warning
+pub fn receiver_copy_write_method_warning(method_name: text, root_kind: text) -> text:
+    if root_kind == "":
+        return ""
+    val target_desc = if root_kind == "member": "a field of immutable receiver `self`" else: "immutable receiver `self`"
+    "W_RECEIVER_COPY_WRITE: `me {method_name}` mutates {target_desc}; writes stay in the method's local copy of `self`; declare the method `me` to publish"
+
+@allow(primitive_api)
+# reason: builds diagnostic text for W_RECEIVER_COPY_WRITE bare self reassignment warning
+pub fn receiver_copy_write_self_assign_warning() -> text:
+    "W_RECEIVER_COPY_WRITE: assigning to immutable receiver `self` in plain `fn`; writes stay in the method's local copy of `self`; declare the method `me` to publish"
+
+@allow(primitive_api)
+# reason: predicate checking tldr body-required header routing flags including is_mutable
+pub fn receiver_copy_write_tldr_requires_body(is_async: bool, is_method: bool, is_mutable: bool, is_const: bool, is_gpu_kernel: bool) -> bool:
+    is_async or is_method or is_mutable or is_const or is_gpu_kernel

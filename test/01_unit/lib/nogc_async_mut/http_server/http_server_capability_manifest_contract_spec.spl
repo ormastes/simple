@@ -1,0 +1,52 @@
+# Contract verification spec for bug:
+# doc/08_tracking/bug/db/simpleos_http_ssh_capability_manifest_unwired_2026-08-21.sdn
+#
+# Verifies non-frozen HttpServer capability manifest wiring and fail-closed
+# SimpleOS protocol capability projection without touching frozen src/os or
+# fabricating SimpleOS QEMU/board live receipts.
+
+use std.spec.*
+use std.io_runtime.{file_read}
+use std.common.contracts.execution.simpleos_capability_v1.{protocol_capability_manifest_v1_validate}
+use std.common.contracts.execution.simpleos_server_protocol_capabilities.{
+    simpleos_http_capability_manifests_configured,
+    simpleos_http_select_alpn,
+    SimpleosHttpConfiguredBoundsV1
+}
+
+describe "SimpleOS HttpServer capability manifest wiring contract":
+    it "gates server.spl protocol_capability_manifests on readiness, probe_identity, and evidence_identity":
+        val server_src = file_read("src/lib/nogc_async_mut/http_server/server.spl")
+        expect(server_src).to_contain("pub me fn protocol_capability_manifests() -> [ProtocolCapabilityManifestV1]:")
+        expect(server_src).to_contain("if not self.is_ready() or self.probe_identity == \"\" or self.evidence_identity == \"\":")
+        expect(server_src).to_contain("simpleos_http_capability_manifests_configured(")
+
+    it "fails closed for empty evidence and non-production ALPN protocols":
+        val bounds = SimpleosHttpConfiguredBoundsV1(
+            max_connections: 16,
+            max_body_bytes: 1024,
+            read_timeout_ms: 500,
+            write_timeout_ms: 500,
+            idle_timeout_ms: 1000,
+            drain_timeout_ms: 500
+        )
+        val unverified_routes = simpleos_http_capability_manifests_configured(true, false, false, "probe-1", "ev-1", bounds)
+        expect(unverified_routes.len()).to_equal(0)
+        val missing_ev = simpleos_http_capability_manifests_configured(true, true, true, "probe-1", "", bounds)
+        expect(missing_ev.len()).to_equal(2)
+        val missing_ev_valid = match protocol_capability_manifest_v1_validate(missing_ev[0]):
+            case Ok(_): true
+            case Err(_): false
+        expect(missing_ev_valid).to_equal(false)
+        val h1_h2 = simpleos_http_capability_manifests_configured(true, true, true, "probe-1", "ev-1", bounds)
+        expect(h1_h2.len()).to_equal(2)
+        val v0_ok = match protocol_capability_manifest_v1_validate(h1_h2[0]):
+            case Ok(_): true
+            case Err(_): false
+        val v1_ok = match protocol_capability_manifest_v1_validate(h1_h2[1]):
+            case Ok(_): true
+            case Err(_): false
+        expect(v0_ok).to_equal(true)
+        expect(v1_ok).to_equal(true)
+        expect(simpleos_http_select_alpn("h3")).to_equal("")
+        expect(simpleos_http_select_alpn("websocket")).to_equal("")

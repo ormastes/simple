@@ -65,23 +65,33 @@ fn _proof_text_contains(values: [text], candidate: text) -> bool:
 
 fn _proof_text_push_unique(values: [text], candidate: text) -> [text]:
     if _proof_text_contains(values, candidate): return values
-    var result = values
-    result = result.push(candidate)
+    var result: [text] = []
+    for value in values:
+        result.push(value)
+    result.push(candidate)
     result
 
 fn _proof_sorted_text(values: [text]) -> [text]:
-    var result = values
-    var i = 0
-    while i < result.len():
-        var j = i + 1
-        while j < result.len():
-            if result[j] < result[i]:
-                val temporary = result[i]
-                result[i] = result[j]
-                result[j] = temporary
-            j = j + 1
-        i = i + 1
-    result
+    var remaining: [text] = []
+    for value in values:
+        remaining.push(value)
+    var sorted: [text] = []
+    while not remaining.is_empty():
+        var min_idx = 0
+        var i = 1
+        while i < remaining.len():
+            if remaining[i] < remaining[min_idx]:
+                min_idx = i
+            i = i + 1
+        sorted.push(remaining[min_idx])
+        var next_remaining: [text] = []
+        var k = 0
+        while k < remaining.len():
+            if k != min_idx:
+                next_remaining.push(remaining[k])
+            k = k + 1
+        remaining = next_remaining
+    sorted
 
 fn _proof_frame_text(value: text) -> text:
     value.len().to_string() + ":" + value
@@ -89,7 +99,7 @@ fn _proof_frame_text(value: text) -> text:
 fn _proof_frame_texts(values: [text]) -> text:
     var framed: [text] = []
     for value in values:
-        framed = framed.push(_proof_frame_text(value))
+        framed.push(_proof_frame_text(value))
     values.len().to_string() + ":[" + framed.join("") + "]"
 
 fn _proof_node_index(nodes: [ProofDagNodeV1], symbol_id: text) -> i64:
@@ -122,11 +132,11 @@ fn _proof_reachable(nodes: [ProofDagNodeV1], source: text, target: text) -> bool
         cursor = cursor + 1
         if current == target: return true
         if _proof_text_contains(seen, current): continue
-        seen = seen.push(current)
+        seen.push(current)
         val index = _proof_node_index(nodes, current)
         if index < 0: return false
         for dependency in nodes[index].dependency_ids:
-            if not _proof_text_contains(seen, dependency): worklist = worklist.push(dependency)
+            if not _proof_text_contains(seen, dependency): worklist.push(dependency)
     false
 
 fn proof_dag_affected_symbols(nodes: [ProofDagNodeV1], changed_symbol_ids: [text]) -> [text]:
@@ -141,7 +151,7 @@ fn proof_dag_affected_symbols(nodes: [ProofDagNodeV1], changed_symbol_ids: [text
             if _proof_text_contains(affected, node.symbol_id): continue
             for dependency in node.dependency_ids:
                 if _proof_text_contains(affected, dependency):
-                    affected = affected.push(node.symbol_id)
+                    affected.push(node.symbol_id)
                     changed = true
                     break
     _proof_sorted_text(affected)
@@ -176,15 +186,15 @@ fn _proof_schedule_diagnostic(schedule: ProofDagScheduleV1) -> text:
         for symbol_id in component.symbol_ids:
             if symbol_id == "" or _proof_text_contains(scheduled_symbol_ids, symbol_id):
                 return "FV2-E-PROOF-SCHEDULE-SYMBOL: symbols must be non-empty and unique"
-            scheduled_symbol_ids = scheduled_symbol_ids.push(symbol_id)
+            scheduled_symbol_ids.push(symbol_id)
         var dependency_ids: [text] = []
         for dependency_id in component.dependency_component_ids:
             if dependency_id == "" or _proof_text_contains(dependency_ids, dependency_id):
                 return "FV2-E-PROOF-SCHEDULE-DEPENDENCY: dependencies must be non-empty and unique"
             if not _proof_text_contains(prior_component_ids, dependency_id):
                 return "FV2-E-PROOF-SCHEDULE-ORDER: every dependency must precede its consumer"
-            dependency_ids = dependency_ids.push(dependency_id)
-        prior_component_ids = prior_component_ids.push(component.component_id)
+            dependency_ids.push(dependency_id)
+        prior_component_ids.push(component.component_id)
     ""
 
 fn build_proof_dag_schedule_v1(nodes: [ProofDagNodeV1]) -> ProofDagScheduleV1:
@@ -192,7 +202,7 @@ fn build_proof_dag_schedule_v1(nodes: [ProofDagNodeV1]) -> ProofDagScheduleV1:
     if diagnostic != "": return ProofDagScheduleV1([], diagnostic, 0)
 
     var symbol_ids: [text] = []
-    for node in nodes: symbol_ids = symbol_ids.push(node.symbol_id)
+    for node in nodes: symbol_ids.push(node.symbol_id)
     symbol_ids = _proof_sorted_text(symbol_ids)
     var assigned: [text] = []
     var components: [ProofDagComponentV1] = []
@@ -202,20 +212,22 @@ fn build_proof_dag_schedule_v1(nodes: [ProofDagNodeV1]) -> ProofDagScheduleV1:
         var cost = 0
         for candidate in symbol_ids:
             if _proof_reachable(nodes, symbol_id, candidate) and _proof_reachable(nodes, candidate, symbol_id):
-                members = members.push(candidate)
+                members.push(candidate)
                 assigned = _proof_text_push_unique(assigned, candidate)
-                cost = cost + nodes[_proof_node_index(nodes, candidate)].estimated_cost_ms
+                val next_cost = cost + nodes[_proof_node_index(nodes, candidate)].estimated_cost_ms
+                cost = next_cost
         members = _proof_sorted_text(members)
         var member_identities: [text] = []
         for member in members:
             val node = nodes[_proof_node_index(nodes, member)]
-            member_identities = member_identities.push(
+            member_identities.push(
                 _proof_frame_text(member) + _proof_frame_text(node.semantic_hash))
         val component_id = sha256_text(
             _proof_frame_text("ProofDagSccV1") + _proof_frame_texts(member_identities))
-        components = components.push(ProofDagComponentV1(component_id, members, [], cost, 0))
+        components.push(ProofDagComponentV1(component_id, members, [], cost, 0))
 
     # Collapse symbol dependencies onto SCC dependencies.
+    var updated_components: [ProofDagComponentV1] = []
     for component_index in 0..components.len():
         var dependencies: [text] = []
         for member in components[component_index].symbol_ids:
@@ -224,10 +236,11 @@ fn build_proof_dag_schedule_v1(nodes: [ProofDagNodeV1]) -> ProofDagScheduleV1:
                 val dependency_component = _proof_component_index_for_symbol(components, dependency)
                 if dependency_component != component_index:
                     dependencies = _proof_text_push_unique(dependencies, components[dependency_component].component_id)
-        components[component_index] = ProofDagComponentV1(
+        updated_components.push(ProofDagComponentV1(
             components[component_index].component_id, components[component_index].symbol_ids,
             _proof_sorted_text(dependencies), components[component_index].estimated_cost_ms, 0
-        )
+        ))
+    components = updated_components
 
     var ordered: [ProofDagComponentV1] = []
     var scheduled_ids: [text] = []
@@ -239,22 +252,27 @@ fn build_proof_dag_schedule_v1(nodes: [ProofDagNodeV1]) -> ProofDagScheduleV1:
             var ready = true
             for dependency in component.dependency_component_ids:
                 if not _proof_text_contains(scheduled_ids, dependency): ready = false
-            if ready and (selected < 0 or component.component_id < components[selected].component_id): selected = index
+            if ready:
+                if selected < 0:
+                    selected = index
+                elif component.component_id < components[selected].component_id:
+                    selected = index
         if selected < 0: return ProofDagScheduleV1([], "FV2-E-PROOF-DAG-SCHEDULE: SCC condensation did not converge", 0)
 
         val selected_component = components[selected]
         var dependency_path = 0
         for dependency in selected_component.dependency_component_ids:
             val dependency_index = _proof_component_index(ordered, dependency)
-            if dependency_index >= 0 and ordered[dependency_index].critical_path_ms > dependency_path:
-                dependency_path = ordered[dependency_index].critical_path_ms
+            if dependency_index >= 0:
+                if ordered[dependency_index].critical_path_ms > dependency_path:
+                    dependency_path = ordered[dependency_index].critical_path_ms
         val path = dependency_path + selected_component.estimated_cost_ms
         val completed = ProofDagComponentV1(
             selected_component.component_id, selected_component.symbol_ids,
             selected_component.dependency_component_ids, selected_component.estimated_cost_ms, path
         )
-        ordered = ordered.push(completed)
-        scheduled_ids = scheduled_ids.push(completed.component_id)
+        ordered.push(completed)
+        scheduled_ids.push(completed.component_id)
 
     var critical_path = 0
     for component in ordered:
@@ -287,7 +305,7 @@ fn proof_dag_bounded_work_v1(
         for dependency_id in component.dependency_component_ids:
             for prior in items:
                 if prior.component_id == dependency_id:
-                    dependency_work_identities = dependency_work_identities.push(
+                    dependency_work_identities.push(
                         _proof_frame_text(dependency_id) + _proof_frame_text(prior.input_hash))
         dependency_work_identities = _proof_sorted_text(dependency_work_identities)
         val dependency_work_material = _proof_frame_texts(dependency_work_identities)
@@ -296,7 +314,7 @@ fn proof_dag_bounded_work_v1(
             _proof_frame_text("ProofDagWorkV1") +
             _proof_frame_text(component.component_id) +
             symbol_material + dependency_work_material)
-        items = items.push(ProofDagWorkItemV1(component.component_id, index, batch_index, slot, input_hash))
+        items.push(ProofDagWorkItemV1(component.component_id, index, batch_index, slot, input_hash))
     items
 
 fn _proof_result_index(results: [ProofDagWorkerResultV1], dispatch_index: i64) -> i64:
@@ -339,9 +357,10 @@ fn proof_dag_commit_worker_results_v1(
             return ProofDagExecutionReceiptV1([], [], 0, 0, 0, "FV2-E-PROOF-WORKER-EVIDENCE: result measurements and lowercase SHA-256 hash are required")
         if not result.succeeded:
             return ProofDagExecutionReceiptV1([], [], 0, 0, 0, "FV2-E-PROOF-WORKER-FAILED: child proof failed")
-        committed_ids = committed_ids.push(result.component_id)
-        committed_hashes = committed_hashes.push(result.result_hash)
-        total_elapsed = total_elapsed + result.elapsed_ms
+        committed_ids.push(result.component_id)
+        committed_hashes.push(result.result_hash)
+        val next_elapsed = total_elapsed + result.elapsed_ms
+        total_elapsed = next_elapsed
         if result.peak_rss_kib > peak_rss: peak_rss = result.peak_rss_kib
         var batch_workers = 0
         for candidate in work:

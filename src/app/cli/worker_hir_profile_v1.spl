@@ -280,7 +280,7 @@ pub fn worker_hir_stage3_capsule_environment_keys_v1() -> [text]:
 pub fn worker_hir_tool_build_environment_keys_v1() -> [text]:
     ["SIMPLE_FILE_WORKERS", "SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY", "SIMPLE_MIR_SHARDING", "SIMPLE_MIR_SHARD_COUNT", "SIMPLE_MIR_RETRACT_PROVIDER_TYPES",
         "SIMPLE_MIR_SHARD_WORKER_KB", "SIMPLE_PARSE_SHARD_WORKER_KB",
-        "SIMPLE_PARSE_SHARD_MAX", "SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB",
+        "SIMPLE_PARSE_SHARD_MAX", "SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB", "SIMPLE_SHARD_TREE_GRANT_KIB",
         "SIMPLE_NATIVE_BUILD_RUST", "SIMPLE_BOOTSTRAP_STAGE3", "SIMPLE_BOOTSTRAP_STAGE4",
         "SIMPLE_NATIVE_BUILD_TARGET", "SIMPLE_NATIVE_BUILD_THREADS", "SIMPLE_NATIVE_RUNTIME_BUNDLE",
         "SIMPLE_RUNTIME_PATH", "SIMPLE_RUNTIME_OWNER", "SIMPLE_PROJECT_ROOT", "SIMPLE_CACHE_PROJECT", "SIMPLE_CACHE",
@@ -498,17 +498,35 @@ pub fn worker_hir_profile_admit_v1(args: [text], entry: text,
     Ok(WorkerHirProfileV1(argv: args, environment: environment, closure: closure,
         configuration_digest: digest, deadline_ms: deadline_ms))
 
-pub fn worker_hir_profile_for_owner_v1(profile: WorkerHirProfileV1,
-        ledger_owner: text, dataset_bytes: i64) -> WorkerHirProfileV1:
+# `tree_grant_kib` > 0: the owner's whole-subtree share of the parent's tree
+# budget (SIMPLE_SHARD_TREE_GRANT_KIB, shard_child_tree_grant_kib_v1), so a
+# nested pool in the owner admits against it, not a fresh 6 GiB. The owner's
+# process environment is this profile's, not the coordinator's, so the share
+# must ride here per owner like the dataset bytes.
+# reason: owner text, byte and KiB counts copied verbatim into the launch environment
+@allow(primitive_api)
+pub fn worker_hir_owner_environment_v1(base: [ProcessObservationEnvironmentV4],
+        ledger_owner: text, dataset_bytes: i64, tree_grant_kib: i64) -> [ProcessObservationEnvironmentV4]:
     var environment: [ProcessObservationEnvironmentV4] = []
-    for pair in profile.environment:
-        if pair.key != "SIMPLE_HIR_SHARD_OWNER" and pair.key != "SIMPLE_GLOBAL_DATASET_MAX_BYTES":
+    for pair in base:
+        if pair.key != "SIMPLE_HIR_SHARD_OWNER" and pair.key != "SIMPLE_GLOBAL_DATASET_MAX_BYTES" and
+                (tree_grant_kib <= 0 or pair.key != "SIMPLE_SHARD_TREE_GRANT_KIB"):
             environment.push(pair)
     environment.push(ProcessObservationEnvironmentV4(key: "SIMPLE_HIR_SHARD_OWNER", value: ledger_owner))
     environment.push(ProcessObservationEnvironmentV4(key: "SIMPLE_GLOBAL_DATASET_MAX_BYTES", value: "{dataset_bytes}"))
+    if tree_grant_kib > 0:
+        environment.push(ProcessObservationEnvironmentV4(key: "SIMPLE_SHARD_TREE_GRANT_KIB", value: "{tree_grant_kib}"))
+    environment
+
+# reason: owner text, byte and KiB counts copied verbatim into the launch environment
+@allow(primitive_api)
+pub fn worker_hir_profile_for_owner_v1(profile: WorkerHirProfileV1,
+        ledger_owner: text, dataset_bytes: i64, tree_grant_kib: i64 = -1) -> WorkerHirProfileV1:
+    val environment = worker_hir_owner_environment_v1(profile.environment, ledger_owner, dataset_bytes, tree_grant_kib)
+    val grant_digest = if tree_grant_kib > 0: "\n{tree_grant_kib}" else: ""
     WorkerHirProfileV1(argv: profile.argv, environment: environment, closure: profile.closure,
         configuration_digest: sha256_text(profile.configuration_digest + "\n" +
-            sha256_text(ledger_owner) + "\n{dataset_bytes}"), deadline_ms: profile.deadline_ms)
+            sha256_text(ledger_owner) + "\n{dataset_bytes}" + grant_digest), deadline_ms: profile.deadline_ms)
 
 pub fn worker_hir_child_validate_v1(args: [text]) -> Result<bool, text>:
     var forwarded: [text] = []

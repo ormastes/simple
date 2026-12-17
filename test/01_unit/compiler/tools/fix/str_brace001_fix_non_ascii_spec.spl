@@ -1,0 +1,71 @@
+# W-STR-BRACE-001 auto-fix: replacement coordinates are BYTE offsets.
+#
+# The fix engine (compiler.tools.fix.source_edits.validated_fix_sources) and
+# FixApplicator slice sources by byte. The rule used to add up character
+# counts, so every site after a non-ASCII character was rejected with
+# "fix offset does not match its line and column" and the corpus codemod for
+# string_interp_malformed_brace_warning_to_error_2026-11-09 could not run on
+# such files (first seen on src/app/tools/raw_quote_migrate/rewrite.spl:98).
+#
+# Fixtures are built with char_from_code for the same reason as
+# str_brace001_fix_spec.spl: a literal brace in this file would be processed
+# by the spec compiler's own interpolation.
+use std.spec.*
+use std.tooling.easy_fix.*
+use std.common.string_core.{char_from_code}
+use compiler.tools.fix.rules.impl_.lint_str_brace.{check_str_brace001}
+use compiler.tools.fix.source_edits.{validated_fix_sources}
+
+val NA_FILE = "str_brace_non_ascii_case.spl"
+val NA_OB = char_from_code(123)    # {
+val NA_CB = char_from_code(125)    # }
+val NA_QUO = char_from_code(34)    # "
+val NA_E_ACUTE = char_from_code(233)   # U+00E9, 2 bytes in UTF-8
+val NA_HANGUL = char_from_code(54620)  # U+D55C, 3 bytes in UTF-8
+
+fn na_first_start(source: text) -> i64:
+    for fix in check_str_brace001(source, NA_FILE):
+        for rep in easyfix_replacements(fix):
+            return rep.start
+    -1
+
+fn na_fixed(source: text) -> text:
+    var sources: Dict<text, text> = {}
+    sources[NA_FILE] = source
+    match validated_fix_sources(check_str_brace001(source, NA_FILE), sources):
+        case Ok(out): out[NA_FILE]
+        case Err(e): "ERR: " + e
+
+describe "W-STR-BRACE-001 auto-fix byte coordinates":
+    it "counts a non-ASCII line above the site in bytes":
+        step("Scan a source whose first line is a comment with non-ASCII text")
+        val head = "# caf" + NA_E_ACUTE + " " + NA_HANGUL + "\n"
+        val prefix = "val s = " + NA_QUO + "m"
+        val source = head + prefix + NA_OB + NA_CB + " block" + NA_QUO + "\n"
+        step("Expect the replacement to start at the byte offset of the brace")
+        assert_equal(na_first_start(source), head.byte_len() + prefix.byte_len())
+
+    it "counts non-ASCII text before the site on the same line in bytes":
+        step("Scan a string with non-ASCII text before the empty region")
+        val prefix = "val s = " + NA_QUO + NA_HANGUL + NA_E_ACUTE + " m"
+        val source = prefix + NA_OB + NA_CB + " block" + NA_QUO + "\n"
+        step("Expect the replacement to start at the byte offset of the brace")
+        assert_equal(na_first_start(source), prefix.byte_len())
+
+    it "is admitted and applied by the fix engine on a non-ASCII source":
+        step("Apply the rule through validated_fix_sources")
+        val head = "# " + NA_HANGUL + "\n"
+        val before = "val s = " + NA_QUO + NA_E_ACUTE + " m"
+        val after = " block" + NA_QUO + "\n"
+        val source = head + before + NA_OB + NA_CB + after
+        step("Expect the doubled-brace escape and no other change")
+        assert_equal(na_fixed(source), head + before + NA_OB + NA_OB + NA_CB + NA_CB + after)
+
+    it "keeps ASCII-only coordinates unchanged":
+        step("Scan an ASCII-only source with one line above the site")
+        val head = "val a = 1\n"
+        val prefix = "val s = " + NA_QUO + "m"
+        val source = head + prefix + NA_OB + NA_CB + NA_QUO + "\n"
+        step("Expect the same offset in bytes and characters")
+        assert_equal(na_first_start(source), head.len() + prefix.len())
+        assert_equal(na_fixed(source), head + prefix + NA_OB + NA_OB + NA_CB + NA_CB + NA_QUO + "\n")
