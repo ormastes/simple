@@ -266,3 +266,16 @@ and phase to look at next. Not claimed via bug-claim.shs: the row lives in the
 - **Toolchain & Stage-3 RV32 probe (`NVME_RV32_SIMPLE_BIN=/home/yoon/dev/simple/bin/simple NVME_RV32_SMP=1 NVME_RV32_BUILD_TIMEOUT_SECS=300 sh examples/09_embedded/simpleos_nvme_fw/fw_rv32/build.shs`):**
   - `clang --target=riscv32-unknown-elf` and `qemu-system-riscv32` available; Stage-3 completed HIR phase in 23s (no emission hang) and exited 1 in HIR on pre-existing `missing module surface for logic_ecc_core`.
 - **Disposition:** `waiting_verify` — remaining verification requires `"Seed-interpreter NVME_RV32_SMP=1 --emit-object build with SIMPLE_EMIT_TRACE on seed-compatible base unblocked for rt_heap_registry_count"`.
+
+## 2026-12-17 ARM64 Verification Update (`carbon-p1f`, `CODE_SHA=5fccdb4258a12e5ee443726c4e3aa376f9683984`)
+
+- **Status:** Held honestly at `verification_pending` on `linux_aarch64`.
+- **Verified checks (`simple-seed-tip` 706bbc9d & Stage-2 9320c88e ARM64 LLVM):**
+  - `test/01_unit/compiler/50.mir/mir_sorted_positions_spec.spl`: `4/4 PASS`
+  - `test/01_unit/compiler/mir_opt/var_reassign_analysis_spec.spl`: `31/31 PASS`
+  - `test/01_unit/compiler/mir_opt/runtime_array_assignment_ssa_spec.spl`: `7/7 PASS`
+  - `sh scripts/check/check-nvme-rv32-minimal-live.shs --self-check`: `PASS`
+  - `sh examples/09_embedded/simpleos_nvme_fw/fw_rv32/build.shs --self-test`: `PASS`
+  - Stage-2 ARM64 LLVM 479-fn large-module (`5276` lines) native build + execution with `SIMPLE_EMIT_TRACE`: `35.38 s` wall, max RSS `2,154,412 KiB`, codegen `1/1` (`1 s`), `native_compile=2252 ms`, `link=3736 ms`, executed `big479=742` (`exit 0`); all 479 functions emitted cleanly in `~575-755 us/fn` (zero superlinear hang).
+  - Stage-2 RV32 minimal live gate (`NVME_RV32_SIMPLE_BIN=stage2 NVME_RV32_MINIMAL_SECTIONS=21 sh scripts/check/check-nvme-rv32-minimal-live.shs`): Stage-2 lowered all 21 RV32 sections (`24` functions, `573` instructions) through MIR and LLVM IR in `850 ms` without emission hang.
+- **Open blocker preventing closure:** Host `llc` (`/home/yoon/dev/llvm/install/bin/llc` and `/usr/local/bin/llc`) on this ARM64 machine lacks the `riscv32-unknown-none-elf` LLVM target (`No available targets are compatible with triple "riscv32-unknown-none-elf"`), so end-to-end RV32 object emission and QEMU boot verification remain blocked until run on a host with RISC-V LLVM target enabled.
