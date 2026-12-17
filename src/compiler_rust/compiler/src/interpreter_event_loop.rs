@@ -936,6 +936,7 @@ mod handle_mapping_tests {
 
     #[test]
     fn writable_udp_handle_reports_handle_write_and_token() {
+        let _net_guard = crate::interpreter::interpreter_native_net::lock_net_test_registry_shared();
         let handle = rt_io_udp_bind_interp(&[Value::text("127.0.0.1:0".to_string())])
             .unwrap()
             .as_int()
@@ -949,5 +950,9 @@ mod handle_mapping_tests {
         assert!(platform::deregister(lp, handle));
         assert!(platform::poll(lp, 8, 0).is_empty());
         assert!(platform::close(lp));
+        assert_eq!(
+            crate::interpreter::rt_io_udp_close_interp(&[Value::Int(handle)]).unwrap(),
+            Value::Bool(true)
+        );
     }
 }

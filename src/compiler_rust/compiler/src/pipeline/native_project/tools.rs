@@ -863,6 +863,10 @@ fn build_c_runtime_library(
                     // runtime_native.c's mutually-exclusive fallback copies of the same
                     // 16 names.  Mirrors runtime_compiler.spl:545 in the pure-Simple lane.
                     .arg("-DSIMPLE_RUNTIME_MEMORY_OWNER=1")
+                    // runtime_package_chmod.c is unconditionally compiled in this list;
+                    // suppress the weak pre-rc.77 fallback in runtime_core_host_services.c
+                    // so core-C archives expose a single definition of rt_package_chmod.
+                    .arg("-DSIMPLE_RUNTIME_PACKAGE_CHMOD_OWNER=1")
                     .args(core_c_target_flags(target, &cc, source, riscv_vector))
                     .args(core_c_vector_provider_pin_define(source, vector_pin.as_deref()))
                     .args(&cross_flags)

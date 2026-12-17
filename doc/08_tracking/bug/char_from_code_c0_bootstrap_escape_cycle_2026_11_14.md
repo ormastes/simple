@@ -62,3 +62,10 @@ accepted these scoped receipts without rerunning execution.
 The earlier nonpassing evidence is unchanged. This is qualification of the
 actual extracted lexer/provider functions, not a rebuilt compiler, whole
 SSpec suite, or the independent facts-key golden. Those remain pending.
+
+
+## Verification Sweep (`carb2-L1`, 2026-12-18)
+- **Status:** `closed` (`disposition=fixed`; base `03f158655a4`, fix `c736d8b05f5`)
+- `test/01_unit/lib/common/string_core_charcode_spec.spl` (SEED): **115/115 PASS** (`rcpt_carb2_l1_c0_repro`)
+- `test/01_unit/lib/common/string_core_char_from_code_crosslang_spec.spl` (SEED): **6/6 PASS** (`rcpt_carb2_l1_c0_prev`)
+- `STAGE2 native-build` (`519d0a7279b1594d9d414a51528d97c924e265640529cd81d64221b44690dea7`) `test/fixtures/compiler/char_from_code_c0_provider_native_probe.spl`: **BUILD=0, RUN=0** (`rcpt_carb2_l1_c0_stage2`), and `STAGE2 run` exited `0`.

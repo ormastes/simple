@@ -18,3 +18,11 @@
 
 ## Status
 Status: verification_pending (verified via pre/post T1 Stage 2 native-build LLVM probes and seed specs; awaiting full Stage 2 admit matrix + Stage 4 qualification on `release/1.0.0`).
+
+
+## Verification Sweep (`carb2-L1`, 2026-12-18)
+- **Status:** `verification_pending` (base `03f158655a4`, fix `10fdd3169bd`)
+- `test/01_unit/lib/nogc_sync_mut/fs_driver/nvfs_posix_driver_mir_repro_spec.spl` (SEED): **2/2 PASS** (`rcpt_carb2_l1_nvfs_repro`)
+- `test/01_unit/lib/nogc_sync_mut/fs_driver/nvfs_posix_driver_mir_prevention_spec.spl` (SEED): **2/2 PASS** (`rcpt_carb2_l1_nvfs_prev`)
+- `STAGE2 native-build` (`519d0a7279b1594d9d414a51528d97c924e265640529cd81d64221b44690dea7`) 112-module `probe4_nvfs` lowered HIR 112/112 (0 errors) and partial MIR (`fork-m0` 14/14, `fork-m1` 14/14, 0 MIR errors) before 180s timeout (`exit 124`); `STAGE2 run` hit `unbound extern function: spl_mutex_create` in slim-core interpreter (`exit 1`).
+- **Blocker (`blk_stage2_nvfs_112mod_timeout`):** Full Stage 2 native link+run of the 112-module `nvfs_posix_driver` closure exceeds 180s on this loaded host and remains pending.

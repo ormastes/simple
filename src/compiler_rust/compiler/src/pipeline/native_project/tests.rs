@@ -8574,10 +8574,10 @@ int main(void) {
     if (rt_string_len(trim_started) != 4 || memcmp(rt_string_data(trim_started), "123 ", 4) != 0) return 105;
     int64_t t = rt_string_new((const uint8_t*)"abc", 3);
     SplArray* t_bytes = (SplArray*)rt_string_bytes(t);
-    /* text.bytes() is [u8]: its physical slots are raw bytes, not tagged Any
-       integers. The untyped C probe must inspect the raw slot exactly as typed
-       native [u8] lowering does; rt_value_as_int would shift 0x62 to 12. */
-    if (rt_array_len(t_bytes) != 3 || rt_array_get(t_bytes, 1) != 'b') return 77;
+    /* rt_string_bytes creates ordinary flags==0 word-slot arrays whose elements
+       are tagged RuntimeValue integers (aligned across Rust, C, and core_string.spl
+       in 0c32c2464db5). */
+    if (rt_array_len(t_bytes) != 3 || rt_value_as_int(rt_array_get(t_bytes, 1)) != 'b') return 77;
     if (rt_string_char_code_at(t, 2) != 'c') return 78;
     int64_t utf8 = rt_string_new((const uint8_t*)"\xC3\xA9", 2);
     if (rt_string_char_code_at(utf8, 0) != 0xE9) return 79;

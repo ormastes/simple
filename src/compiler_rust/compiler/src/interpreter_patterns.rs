@@ -375,6 +375,16 @@ pub(crate) fn match_arm_matches(
     Ok(matched)
 }
 
+/// Match whether a `Pattern::Enum { name: enum_name, variant, .. }` can denote
+/// a positional class/struct pattern for a `Value::Object { class, .. }`,
+/// respecting owner-qualified class identities (`__spl_flat_...__Name`).
+fn positional_class_pattern_matches_name(class: &str, enum_name: &str, variant: &str) -> bool {
+    let name_matches = enum_name == "_"
+        || matches!(enum_name, "Option" | "Result")
+        || crate::interpreter::class_identity_matches(class, enum_name);
+    name_matches && crate::interpreter::class_identity_matches(class, variant)
+}
+
 /// Check if a pattern matches a value, populating bindings.
 pub(crate) fn pattern_matches(
     pattern: &Pattern,
@@ -810,17 +820,17 @@ pub(crate) fn pattern_matches(
                 fields: obj_fields,
             } = value
             {
-                let name_matches =
-                    enum_name == "_" || enum_name == class || matches!(enum_name.as_str(), "Option" | "Result");
-                if name_matches && variant == class {
+                if positional_class_pattern_matches_name(class, enum_name, variant) {
                     match payload {
                         None => {
                             // Unit pattern `case Foo:` — matches any instance of Foo
                             return Ok(true);
                         }
                         Some(patterns) => {
-                            // Positional: look up field order from ClassDef
-                            if let Some(class_def) = classes.get(class.as_str()) {
+                            // Positional: look up field order from ClassDef (owner-aware for shared names)
+                            if let Some(class_def) =
+                                crate::interpreter::resolve_class_for_instance(classes, class, obj_fields)
+                            {
                                 let field_names: Vec<&str> = class_def.fields.iter().map(|f| f.name.as_str()).collect();
                                 if patterns.len() != field_names.len() {
                                     // Arity mismatch — clean failure (not an error, just no-match)
@@ -1204,10 +1214,9 @@ pub(crate) fn pattern_subject_binding_paths(
             // Positional class/struct pattern: payload patterns alias fields
             // in declaration order (same rule `pattern_matches` binds by).
             (Value::Object { class, fields }, Some(patterns))
-                if (*enum_name == "_" || enum_name == class || matches!(enum_name.as_str(), "Option" | "Result"))
-                    && variant == class =>
+                if positional_class_pattern_matches_name(class, enum_name, variant) =>
             {
-                let Some(class_def) = classes.get(class.as_str()) else {
+                let Some(class_def) = crate::interpreter::resolve_class_for_instance(classes, class, fields) else {
                     return Vec::new();
                 };
                 let field_names: Vec<&str> = class_def.fields.iter().map(|f| f.name.as_str()).collect();
@@ -2519,5 +2528,222 @@ main = classify(0) + 10 * classify(5) + 100 * classify(42) + 1000 * classify(100
         assert_eq!(run(&format!("{none_some}main = f(nil)\n")), 5);
         assert_eq!(run(&format!("{none_some}main = f(Ok(1))\n")), 5);
         assert_eq!(run(&format!("{none_some}main = f(Err(1))\n")), 5);
+    }
+
+    // --- seed_interp_enum_pattern_binds_foreign_variant_2026-12-17 ---
+
+    #[test]
+    fn struct_pattern_matches_despite_foreign_enum_variant_with_same_name() {
+        let src = r#"
+enum Foreign:
+    BlockId(i64)
+
+struct BlockId:
+    id: i64
+
+fn extract(b: BlockId) -> i64:
+    match b:
+        case BlockId(x): x
+        case _: -1
+
+main = extract(BlockId(id: 3)) - 3
+"#;
+        assert_eq!(run(src), 0);
+    }
+
+    #[test]
+    fn enum_pattern_still_matches_foreign_variant_when_struct_shares_name() {
+        let src = r#"
+enum Foreign:
+    BlockId(i64)
+
+struct BlockId:
+    id: i64
+
+fn extract_unqualified(e: Foreign) -> i64:
+    match e:
+        case BlockId(x): x
+        case _: -1
+
+fn extract_qualified(e: Foreign) -> i64:
+    match e:
+        case Foreign.BlockId(x): x
+        case _: -1
+
+main = (extract_unqualified(Foreign.BlockId(7)) - 7) + (extract_qualified(Foreign.BlockId(7)) - 7)
+"#;
+        assert_eq!(run(src), 0);
+    }
+
+    #[test]
+    fn multi_field_struct_positional_destructuring_despite_foreign_enum_variant() {
+        let src = r#"
+enum Foreign:
+    Pair(i64, i64)
+
+struct Pair:
+    left: i64
+    right: i64
+
+fn from_struct(p: Pair) -> i64:
+    match p:
+        case Pair(a, b): a * 100 + b
+        case _: -1
+
+fn from_enum(e: Foreign) -> i64:
+    match e:
+        case Pair(a, b): a * 100 + b
+        case _: -1
+
+main = (from_struct(Pair(left: 10, right: 20)) - 1020) + (from_enum(Foreign.Pair(10, 20)) - 1020)
+"#;
+        assert_eq!(run(src), 0);
+    }
+
+    #[test]
+    fn unit_struct_and_unit_enum_variant_preserve_distinct_matching() {
+        let src = r#"
+enum Foreign:
+    UnitTag
+
+struct UnitTag:
+    pass
+
+fn from_struct(u: UnitTag) -> i64:
+    match u:
+        case UnitTag(): 1
+        case _: -1
+
+fn from_enum(e: Foreign) -> i64:
+    match e:
+        case UnitTag: 2
+        case _: -1
+
+main = (from_struct(UnitTag()) - 1) + (from_enum(Foreign.UnitTag) - 2)
+"#;
+        assert_eq!(run(src), 0);
+    }
+
+    #[test]
+    fn owner_flattened_struct_pattern_matches_despite_shared_class_and_foreign_enum() {
+        use std::sync::Arc;
+        use simple_parser::ast::{Attribute, Node};
+
+        fresh_interpreter();
+        let owner_a = "/probe/block_owner_a.spl";
+        let owner_b = "/probe/block_owner_b.spl";
+
+        let parse_struct_as_class = |src: &str, owner: &str, mangled: &str| {
+            let module = Parser::new(src).parse().expect("parse struct");
+            let s = module
+                .items
+                .into_iter()
+                .find_map(|n| match n {
+                    Node::Struct(s) => Some(s),
+                    _ => None,
+                })
+                .expect("struct");
+            let mut c = crate::interpreter::core_types::struct_def_to_class_def(&s);
+            c.name = mangled.to_string();
+            c.attributes.push(Attribute {
+                span: c.span,
+                name: format!("{}{owner}", crate::interpreter::FLATTEN_MODULE_OWNER_ATTR_PREFIX),
+                value: None,
+                args: None,
+                named_args: None,
+            });
+            Arc::new(c)
+        };
+
+        let mangled_a = crate::interpreter::flatten_owner_mangled_name(owner_a, "BlockId");
+        let mangled_b = crate::interpreter::flatten_owner_mangled_name(owner_b, "BlockId");
+        let def_a = parse_struct_as_class("struct BlockId:\n    id: i64\n", owner_a, &mangled_a);
+        let def_b = parse_struct_as_class("struct BlockId:\n    other_id: i64\n", owner_b, &mangled_b);
+        crate::interpreter::record_flattened_owner_class(&def_a);
+        crate::interpreter::record_flattened_owner_class(&def_b);
+
+        let foreign_enum = Parser::new("enum Foreign:\n    BlockId(i64)\n")
+            .parse()
+            .expect("parse enum")
+            .items
+            .into_iter()
+            .find_map(|n| match n {
+                Node::Enum(e) => Some(Arc::new(e)),
+                _ => None,
+            })
+            .expect("enum");
+        let mut enums = HashMap::new();
+        enums.insert("Foreign".to_string(), foreign_enum);
+        let classes = HashMap::new();
+
+        let pat = Pattern::Enum {
+            name: "_".to_string(),
+            variant: "BlockId".to_string(),
+            payload: Some(vec![Pattern::Identifier("x".to_string())]),
+        };
+
+        let mut fields_a = HashMap::new();
+        fields_a.insert("id".to_string(), Value::Int(3));
+        let obj_a = Value::Object {
+            class: mangled_a.clone(),
+            fields: Arc::new(fields_a.clone()),
+        };
+        let inst_a = Value::ClassInstance(Arc::new(crate::value::ClassInstance::new(
+            mangled_a.clone(),
+            fields_a,
+        )));
+
+        let mut fields_b = HashMap::new();
+        fields_b.insert("other_id".to_string(), Value::Int(9));
+        let obj_b = Value::Object {
+            class: mangled_b,
+            fields: Arc::new(fields_b),
+        };
+
+        let enum_val = Value::Enum {
+            enum_name: "Foreign".to_string(),
+            variant: "BlockId".to_string(),
+            payload: Some(Box::new(Value::Int(7))),
+        };
+
+        crate::interpreter::with_exec_owner(Some(Arc::from(owner_a)), || {
+            let mut bindings = HashMap::new();
+            assert!(
+                pattern_matches(&pat, &obj_a, &mut bindings, &enums, &classes).unwrap(),
+                "owner-flattened BlockId Value::Object must match `case BlockId(x):` in owner_a"
+            );
+            assert_eq!(bindings.get("x"), Some(&Value::Int(3)));
+
+            let mut inst_bindings = HashMap::new();
+            assert!(
+                pattern_matches(&pat, &inst_a, &mut inst_bindings, &enums, &classes).unwrap(),
+                "owner-flattened BlockId Value::ClassInstance must match `case BlockId(x):` in owner_a"
+            );
+            assert_eq!(inst_bindings.get("x"), Some(&Value::Int(3)));
+
+            let mut wrong_owner_bindings = HashMap::new();
+            assert!(
+                !pattern_matches(&pat, &obj_b, &mut wrong_owner_bindings, &enums, &classes).unwrap(),
+                "foreign owner_b BlockId must NOT match `case BlockId(x):` in owner_a"
+            );
+
+            let mut enum_bindings = HashMap::new();
+            assert!(
+                pattern_matches(&pat, &enum_val, &mut enum_bindings, &enums, &classes).unwrap(),
+                "Foreign.BlockId(7) must still match `case BlockId(x):`"
+            );
+            assert_eq!(enum_bindings.get("x"), Some(&Value::Int(7)));
+
+            let paths = super::pattern_subject_binding_paths(&pat, &obj_a, &classes);
+            assert!(
+                paths.len() == 1
+                    && paths[0].0 == "x"
+                    && matches!(
+                        paths[0].1.as_slice(),
+                        [crate::interpreter::place::SubjectStep::Field(f)] if f == "id"
+                    ),
+                "expected field `id` alias path for owner-flattened BlockId"
+            );
+        });
     }
 }

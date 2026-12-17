@@ -775,6 +775,7 @@ impl ModuleResolver {
                 }
 
                 // Strategy 1: Try stdlib
+                let mut searched_stdlib_root = false;
                 if segments[0] != "crate" {
                     let stdlib_segments = if !segments.is_empty()
                         && (segments[0] == "std_lib" || segments[0] == "std" || segments[0] == "lib")
@@ -797,6 +798,7 @@ impl ModuleResolver {
                         if p_is_dir(&root) {
                             if stdlib_segments.is_empty() {
                                 for candidate in stdlib_root_candidates_present(&root) {
+                                    searched_stdlib_root = true;
                                     if let Ok(resolved) = resolve_stdlib_namespace_from_root(&candidate, path) {
                                         return Ok(resolved);
                                     }
@@ -805,6 +807,7 @@ impl ModuleResolver {
                                 if stdlib_segments.len() == 1 && stdlib_segments[0] == "io" {
                                     let compat_root = root.join("nogc_sync_mut");
                                     if p_is_dir(&compat_root) {
+                                        searched_stdlib_root = true;
                                         if let Ok(resolved) =
                                             self.resolve_from_base(&compat_root, stdlib_segments, path)
                                         {
@@ -813,6 +816,7 @@ impl ModuleResolver {
                                     }
                                 }
                                 for candidate in stdlib_root_candidates_present(&root) {
+                                    searched_stdlib_root = true;
                                     if let Ok(resolved) =
                                         resolve_stdlib_from_root(self, &candidate, stdlib_segments, path)
                                     {
@@ -916,6 +920,16 @@ impl ModuleResolver {
                         }
                         outer = candidate.parent();
                     }
+                }
+
+                if anchored_stdlib && searched_stdlib_root {
+                    let ctx = ErrorContext::new()
+                        .with_code(codes::UNRESOLVED_IMPORT)
+                        .with_note("check for typos in the stdlib import path");
+                    return Err(CompileError::semantic_with_context(
+                        format!("cannot resolve import: stdlib module `{}` not found", segments.join(".")),
+                        ctx,
+                    ));
                 }
 
                 Err(err)
