@@ -2,9 +2,19 @@
 
 - **Date:** 2026-11-07
 - **Severity:** P1 (blocks the sanctioned bootstrap; Stage 2 `compiler_cli_build`)
-- **Status:** fix-implemented-verification-pending
+- **Status:** CLOSED (2026-12-17 ARM64 Linux verification passed)
 - **Found by:** bootstrap run 13 (`5fdf9fa`), shards 2-7, 293 of 500 MIR errors
   in the "unresolved method call" / native-trait-object cluster.
+
+## Verification Update (2026-12-17, `carbon-p1d-verify`, `linux_aarch64`)
+
+- `CODE_SHA`: `2f79e4dad5409f17ff573943b0c1a6a50c497039`
+- `simple-seed-tip` (`--mode=interpreter`):
+  - `test/01_unit/compiler/50.mir/optional_class_receiver_method_spec.spl`: `11 total, 11 passed, 0 failed` (`EXIT=0`)
+  - `test/01_unit/lib/gc_async_mut/gpu/engine2d/backend_cuda_renderbackend_spec.spl`: `31 total, 31 passed, 0 failed` (`EXIT=0`)
+- `submit_batch_for_present`: `0` references across `src/` and `test/`.
+- Stage-2 `9320c88e` LLVM & Cranelift (`--runtime-bundle core-c-bootstrap`) optional receiver + `RenderBackend`/`ClockTrait` probe: `BUILD_RC=0`, `P_BUG1_PASS d=7 e=8 a=8 t=64`, `RUN_RC=0`.
+- Stage-2 `9320c88e` LLVM full 316-module `Engine2D` + `OpenClSession` + `CudaSession` + `FontRenderer` closure native build: `B1_E2D_BUILD=0` (264 objects linked), `P_BUG1_E2D_PASS w=16 h=16` (`B1_E2D_RUN=0`, ELF sha256 `13696b5a4d8eedb683ddb8d049f7dfe8d2caf24366ad526ec300a360287b2daa`).
 
 ## Root causes
 

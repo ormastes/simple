@@ -36,7 +36,7 @@ Evidence (this lane): debug Rust seed built from `2345aff3ff5`
 
 **Filed:** 2026-08-10
 **Parent:** `blink_selector_engine_totally_red_and_dom_node_builder_missing_2026-08-10.md` (Defect 2)
-Status: OPEN (P1) — RE-SCOPED 2026-11-02 (type-level: no char type from text[i]; no runtime change made)
+Status: fix-implemented-verification-pending (P1) — RE-SCOPED 2026-11-02 (`HirExprKind.StringLit` literal index guard landed in `statements.spl`; `char_int_context_spec` `19/19` unit + `5/5` system PASS; ADR-005 `text[i]` `char` lowering & runtime siblings `'a'.to_i64()==0`, `"".ord()==0`, `char_code_at(99)==0` remain pending).
 Status re-verified 2026-08-17 by source inspection (triage shard 01).
 
 ## Defect

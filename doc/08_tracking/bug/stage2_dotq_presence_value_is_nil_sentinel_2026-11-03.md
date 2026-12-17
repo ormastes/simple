@@ -2,7 +2,13 @@
 
 - **ID:** stage2_dotq_presence_value_is_nil_sentinel_2026-11-03
 - **Priority:** P1 (phase 3: the stage3 hello build dies in the link step with panic: called .unwrap() on a nil Option)
-- **Status:** open. Source workaround landed in src/compiler/70.backend/linker/mold.spl (ind_linker_path).
+- **Status:** fix-implemented-verification-pending (`mold.spl` workaround removed; Stage-2 `9320c88e` LLVM & Cranelift pass `P_BUG2_PASS`; `simple-seed-tip` `dotq_bool_slot_presence_spec` still fails 6/7 at `FlagHolder(flag: mp.?)` because Rust seed `collections.rs` `Expr::StructInit` lacks `present_value_as_bool_arg`, and Stage-3 native verification remains pending).
+
+## Verification Update (2026-12-17, `carbon-p1d-verify`, `linux_aarch64`)
+
+- Stage-2 `9320c88e` LLVM & Cranelift (`--runtime-bundle core-c-bootstrap`): `BUILD_RC=0`, `P_BUG2_PASS lp=none/lld/mold fh=false/true rb=false/true`, `RUN_RC=0`.
+- `simple-seed-tip` (`--mode=interpreter`): `dotq_value_local_binding_spec.spl` `5/5`, `exists_check_bool_payload_compare_spec.spl` `10/10`, `exists_check_presence_regression_spec.spl` `7/7`, `dotq_cross_engine_parity_spec.spl` `21/21`, `dotq_jit_interp_parity_spec.spl` `2/2` PASS; `dotq_bool_slot_presence_spec.spl` `6/7` (`1 failed`: `"bool struct literal field takes presence"` `FlagHolder(flag: mp.?)` -> `expected nil to equal false`).
+- Blocked on Rust seed rebuild (`src/compiler_rust/compiler/src/interpreter/expr/collections.rs:142-227`) + Stage-3 native verification.
 
 ## Symptom
 Stage3 hello build (HIR cache off, MIR/env/promote patches applied) compiles the object, enters phase=link

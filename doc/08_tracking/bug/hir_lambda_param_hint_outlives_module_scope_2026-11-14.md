@@ -1,8 +1,6 @@
 # HIR lambda parameter hint outlives its module scope (E-HIR-VISIT-UNHANDLED, run 29)
 
-- Status: fixed in source (`work/cli-build-hir-exit-20261114`); takes effect
-  when the next Stage 2 is built from it. The admitted run-29 Stage 2 is frozen
-  and keeps the defect.
+- Status: CLOSED (2026-12-17 ARM64 Linux verification passed: Stage-2 `9320c88e` whole-program `SIMPLE_HIR_CACHE=0 SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 --threads 1` `ha.spl` -> `hb.spl` PASS on LLVM & Cranelift (`P_BUG7_PASS j=x,y r=2`) + `begin_module_detaches_module_owners_spec.spl` `7/7` + `struct_dict_key_and_hir_scope_reset_spec.spl` `3/3`).
 - Found: bootstrap-fable run 29, Phase 2 matrix, `compiler_cli_build`
   (`result=FAIL status=1 elapsed_seconds=4279 max_rss_kib=21746236`).
 
