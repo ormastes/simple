@@ -2112,3 +2112,44 @@ fn container_fields_and_extracted_bindings_copy_only_when_written() {
     let dict_field_assign = "struct DictBox:\n    entries: Dict<text, i64>\n\nfn f() -> i64:\n    var d = {\"k\": 11}\n    var box = DictBox(entries: {\"k\": 0})\n    box.entries = d\n    d[\"k\"] = 91\n    box.entries[\"k\"]\n";
     assert_eq!(dict_copies_in(dict_field_assign, "f"), 1);
 }
+
+#[test]
+fn recursive_struct_enum_container_copy_terminates_without_stack_overflow() {
+    let mutual_cycle = "\
+struct ExprNode:
+    kind: ExprKind
+    tags: [i64]
+
+enum ExprKind:
+    Leaf([i64])
+    Unary(ExprNode)
+    Pair(ExprNode, [i64])
+
+fn f() -> i64:
+    var a = ExprNode(kind: ExprKind.Leaf([1, 2]), tags: [10, 20])
+    var b = a
+    match b.kind:
+        case ExprKind.Leaf(xs): xs[0] = 99
+        case ExprKind.Unary(_): pass
+        case ExprKind.Pair(_, ys): ys[0] = 99
+    match a.kind:
+        case ExprKind.Leaf(xs): xs[0]
+        case _: -1
+";
+    assert!(lenient_copies_in(mutual_cycle, "f") >= 1);
+
+    let self_cycle = "\
+struct LinkedNode:
+    items: [i64]
+    next: LinkedNode?
+
+fn g() -> i64:
+    var a = LinkedNode(items: [1, 2], next: nil)
+    var b = a
+    b.items[0] = 77
+    if val Some(n) = b.next:
+        n.items[0] = 99
+    a.items[0]
+";
+    assert!(lenient_copies_in(self_cycle, "g") >= 1);
+}
