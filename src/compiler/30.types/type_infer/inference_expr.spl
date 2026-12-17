@@ -160,7 +160,7 @@ impl HmInferContext:
                             case _: pass
 
                         # Analyze condition for narrowing facts
-                        val narrowing_facts = analyze_condition(cond, fn(sym_id: i64) -> HirType?: self._lookup_symbol_type(sym_id))
+                        val narrowing_facts = self._analyze_if_condition(cond)
 
                         # Push narrowing scope for then-branch
                         self.narrowing.push_scope()
@@ -222,7 +222,7 @@ impl HmInferContext:
                         case Ok(cond_ty):
                             match self.unify(cond_ty, bool_ty):
                                 case Ok(_):
-                                    arm_facts = analyze_condition(typed_arm.cond, fn(sym_id: i64) -> HirType?: self._lookup_symbol_type(sym_id))
+                                    arm_facts = self._analyze_if_condition(typed_arm.cond)
                                     self._add_immutable_facts(arm_facts)
                                     self.infer_block(typed_arm.then_)
                                 case Err(e): Err(e)
@@ -272,19 +272,28 @@ impl HmInferContext:
                         var has_value_arm = false
                         for arm in arms:
                             val typed_arm: HirMatchArm = arm
+                            self.narrowing.push_scope()
                             match self.infer_pattern(typed_arm.pattern, scrut_ty):
-                                case Err(e): return Err(e)
+                                case Err(e):
+                                    self.narrowing.pop_scope()
+                                    return Err(e)
                                 case _: pass
                             if typed_arm.has_guard:
                                 match self.infer_expr(typed_arm.guard, InferMode.Synthesize):
                                     case Ok(guard_ty):
                                         val bool_ty = HirType(kind: HirTypeKind.Bool, span: span)
                                         match self.subsume(guard_ty, bool_ty):
-                                            case Err(e): return Err(e)
+                                            case Err(e):
+                                                self.narrowing.pop_scope()
+                                                return Err(e)
                                             case _: pass
-                                    case Err(e): return Err(e)
+                                    case Err(e):
+                                        self.narrowing.pop_scope()
+                                        return Err(e)
                             val arm_terminates = definitely_terminates(typed_arm.body)
-                            match self.infer_block(typed_arm.body):
+                            val arm_infer_res = self.infer_block(typed_arm.body)
+                            self.narrowing.pop_scope()
+                            match arm_infer_res:
                                 case Ok(arm_type):
                                     if not arm_terminates:
                                         has_value_arm = true
@@ -304,7 +313,7 @@ impl HmInferContext:
                                 case Err(e): return Err(e)
                         if has_value_arm:
                             return Ok(())
-                        match classify_match_arm_coverage(arms):
+                        match self._match_arms_cover_type(scrut_ty, arms):
                             case MatchTerminationStatus.Exhaustive:
                                 Ok(())
                             case MatchTerminationStatus.MayFallThrough:
@@ -984,7 +993,7 @@ impl HmInferContext:
                             case _: pass
 
                         # Analyze condition for narrowing facts
-                        val narrowing_facts = analyze_condition(cond, fn(sym_id: i64) -> HirType?: self._lookup_symbol_type(sym_id))
+                        val narrowing_facts = self._analyze_if_condition(cond)
 
                         # Push narrowing scope and add facts for then-branch
                         self.narrowing.push_scope()
@@ -1060,7 +1069,7 @@ impl HmInferContext:
                         case Ok(cond_ty):
                             match self.unify(cond_ty, bool_ty):
                                 case Ok(_):
-                                    arm_facts = analyze_condition(typed_arm.cond, fn(sym_id: i64) -> HirType?: self._lookup_symbol_type(sym_id))
+                                    arm_facts = self._analyze_if_condition(typed_arm.cond)
                                     self._add_immutable_facts(arm_facts)
                                     self.infer_block(typed_arm.then_)
                                 case Err(e): Err(e)
@@ -1154,19 +1163,28 @@ impl HmInferContext:
                         var has_result = false
                         for raw_arm in arms:
                             val arm: HirMatchArm = raw_arm
+                            self.narrowing.push_scope()
                             match self.infer_pattern(arm.pattern, scrut_ty):
-                                case Err(e): return Err(e)
+                                case Err(e):
+                                    self.narrowing.pop_scope()
+                                    return Err(e)
                                 case _: pass
                             if arm.has_guard:
                                 match self.synthesize_expr(arm.guard):
                                     case Ok(guard_ty):
                                         val bool_ty = HirType(kind: HirTypeKind.Bool, span: span)
                                         match self.subsume(guard_ty, bool_ty):
-                                            case Err(e): return Err(e)
+                                            case Err(e):
+                                                self.narrowing.pop_scope()
+                                                return Err(e)
                                             case _: pass
-                                    case Err(e): return Err(e)
+                                    case Err(e):
+                                        self.narrowing.pop_scope()
+                                        return Err(e)
                             val arm_terminates = definitely_terminates(arm.body)
-                            match self.infer_block(arm.body):
+                            val arm_infer_res = self.infer_block(arm.body)
+                            self.narrowing.pop_scope()
+                            match arm_infer_res:
                                 case Ok(arm_ty):
                                     if not arm_terminates:
                                         if has_result:
@@ -1180,7 +1198,7 @@ impl HmInferContext:
                         if has_result or arms.is_empty():
                             Ok(self.resolve(result_ty))
                         else:
-                            match classify_match_arm_coverage(arms):
+                            match self._match_arms_cover_type(scrut_ty, arms):
                                 case MatchTerminationStatus.Exhaustive:
                                     Ok(HirType(kind: HirTypeKind.Never, span: span))
                                 case MatchTerminationStatus.MayFallThrough:
@@ -1347,3 +1365,57 @@ impl HmInferContext:
 
             case _:
                 Err(TypeInferError.Other(message: "unsupported expression kind: {expr.kind}", span: span))
+
+    fn _collect_covered_enum_variants(pat: HirPattern, covered: Dict<text, bool>) -> Dict<text, bool>:
+        var out = covered
+        match pat.kind:
+            case Or(patterns):
+                for raw_sub in patterns:
+                    val sub: HirPattern = raw_sub
+                    out = self._collect_covered_enum_variants(sub, out)
+            case Enum(_, variant, payload):
+                match classify_enum_payload_irrefutability(payload):
+                    case PatternIrrefutability.Irrefutable:
+                        out[variant] = true
+                    case PatternIrrefutability.Refutable:
+                        pass
+            case _: pass
+        out
+
+    me _match_arms_cover_type(scrut_ty: HirType, arms: [HirMatchArm]) -> MatchTerminationStatus:
+        match classify_match_arm_coverage(arms):
+            case MatchTerminationStatus.Exhaustive:
+                return MatchTerminationStatus.Exhaustive
+            case MatchTerminationStatus.MayFallThrough:
+                pass
+        if arms.len() == 0:
+            return MatchTerminationStatus.MayFallThrough
+        var resolved = self.resolve(scrut_ty)
+        match resolved.kind:
+            case Ref(inner, _):
+                resolved = self.resolve(inner)
+            case _: pass
+        var required_variants: [text] = []
+        match resolved.kind:
+            case Result(_, _):
+                required_variants = ["Ok", "Err"]
+            case Named(sym, _):
+                val sym_name = if self.symbol_names.contains_key(sym.id): self.symbol_names[sym.id] else: ""
+                if sym_name == "Result":
+                    required_variants = ["Ok", "Err"]
+                elif sym_name == "Option":
+                    required_variants = ["Some", "None"]
+                else:
+                    required_variants = self._enum_variant_list_for_symbol(sym.id)
+            case _: pass
+        if required_variants.len() == 0:
+            return MatchTerminationStatus.MayFallThrough
+        var covered: Dict<text, bool> = {}
+        for raw_arm in arms:
+            val typed_arm: HirMatchArm = raw_arm
+            if not typed_arm.has_guard:
+                covered = self._collect_covered_enum_variants(typed_arm.pattern, covered)
+        for v_name in required_variants:
+            if not covered.contains_key(v_name):
+                return MatchTerminationStatus.MayFallThrough
+        MatchTerminationStatus.Exhaustive

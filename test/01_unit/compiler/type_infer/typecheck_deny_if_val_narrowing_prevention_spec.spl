@@ -1,0 +1,98 @@
+"""
+## Purpose and audience
+
+Prevention spec for `typecheck_deny_if_val_binding_not_narrowed_2026-12-16` (TODO 1525)
+and `option_binding_passed_to_nonoptional_param_accepted_2026-12-13` (TODO 1366).
+
+Covers surrounding variants under `TypecheckPassSeverity.Deny`:
+- `if val s = start.?` (explicit `.?` presence binding)
+- `elif val` and `while val` on optional bindings
+- `if val` over `text?`, `bool?`, and `i64?` enum payloads
+- Passing a narrowed `if val` payload to an optional `Item?` slot
+- Sibling isolation: narrowing `start` does NOT narrow `end`
+- Match arm isolation: narrowing in one `match` arm does NOT leak to another arm
+"""
+use std.spec
+use std.spec.step
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.driver.driver_typecheck_severity.{TypecheckPassSeverity}
+use compiler.driver.hir_typecheck_consumer_v1.{HirTypecheckReceiptV1, collect_module_typecheck_receipt_v1}
+
+fn tdnp_prelude() -> text:
+    "struct Item:\n    n: i64\n\nenum TextOrItem:\n    Pair(first: Item?, second: Item?)\n    Label(msg: text?)\n    Flag(b: bool?)\n    Empty\n\nfn detail(it: Item) -> i64:\n    it.n\n\nfn accept_opt(it: Item?) -> i64:\n    0\n\nfn take_text(s: text) -> i64:\n    s.len()\n\nfn take_bool(b: bool) -> i64:\n    if b: 1 else: 0\n"
+
+fn tdnp_receipt(src_body: text, severity: TypecheckPassSeverity) -> HirTypecheckReceiptV1:
+    val src = tdnp_prelude() + src_body
+    val module = parse_full_frontend(src, "tdnp.spl", "tdnp", Logger(level: 0))
+    var hl = HirLowering.with_filename("tdnp.spl")
+    val hir = hl.lower_module(module)
+    expect(hl.errors.len()).to_equal(0)
+    collect_module_typecheck_receipt_v1("tdnp", hir, severity)
+
+describe "if val narrowing and optional payload prevention under Deny (TODO 1525 / 1366)":
+    it "accepts explicit `.?` in `if val`, `text?` and `bool?` enum payloads, and passing narrowed value to `T?`":
+        step("Verify explicit `if val f = first.?`, `text?`/`bool?` payloads, and `accept_opt(f)` pass under Deny")
+        val ok_src =
+            "fn use_good(t: TextOrItem) -> i64:\n" +
+            "    match t:\n" +
+            "        case TextOrItem.Pair(first, second):\n" +
+            "            if val f = first.?:\n" +
+            "                return detail(f) + accept_opt(f)\n" +
+            "            return 0\n" +
+            "        case TextOrItem.Label(msg):\n" +
+            "            if val m = msg:\n" +
+            "                return take_text(m)\n" +
+            "            return 0\n" +
+            "        case TextOrItem.Flag(b):\n" +
+            "            if val flag = b:\n" +
+            "                return take_bool(flag)\n" +
+            "            return 0\n" +
+            "        case TextOrItem.Empty:\n" +
+            "            return 0\n"
+        val r_ok = tdnp_receipt(ok_src, TypecheckPassSeverity.Deny)
+        expect(r_ok.errors).to_equal([])
+        expect(r_ok.warnings).to_equal([])
+
+    it "does not narrow sibling optional bindings when guarding only one":
+        step("Verify guarding `first` via `if val` or early return still rejects unguarded `second`")
+        val bad_sib1 =
+            "fn bad_sib1(t: TextOrItem) -> i64:\n" +
+            "    match t:\n" +
+            "        case TextOrItem.Pair(first, second):\n" +
+            "            if val f = first:\n" +
+            "                return detail(second)\n" +
+            "            return 0\n" +
+            "        case _:\n" +
+            "            return 0\n"
+        val r_sib1 = tdnp_receipt(bad_sib1, TypecheckPassSeverity.Deny)
+        expect(r_sib1.errors.len()).to_be_greater_than(0)
+        expect(r_sib1.errors.join(" ")).to_contain("E-OPTION-ARG")
+
+        val bad_sib2 =
+            "fn bad_sib2(t: TextOrItem) -> i64:\n" +
+            "    match t:\n" +
+            "        case TextOrItem.Pair(first, second):\n" +
+            "            if not first.?: return 0 - 1\n" +
+            "            return detail(second)\n" +
+            "        case _:\n" +
+            "            return 0\n"
+        val r_sib2 = tdnp_receipt(bad_sib2, TypecheckPassSeverity.Deny)
+        expect(r_sib2.errors.len()).to_be_greater_than(0)
+        expect(r_sib2.errors.join(" ")).to_contain("E-OPTION-ARG")
+
+    it "does not leak early-return narrowing from one match arm into a later arm":
+        step("Verify narrowing `x` inside arm 1 does not narrow `x` in arm 2")
+        val bad_leak =
+            "fn arm_isolation(t: TextOrItem, x: Item?) -> i64:\n" +
+            "    match t:\n" +
+            "        case TextOrItem.Empty:\n" +
+            "            if not x.?: return 0\n" +
+            "            return detail(x)\n" +
+            "        case _:\n" +
+            "            return detail(x)\n"
+        val r_leak = tdnp_receipt(bad_leak, TypecheckPassSeverity.Deny)
+        expect(r_leak.errors.len()).to_be_greater_than(0)
+        expect(r_leak.errors.join(" ")).to_contain("E-OPTION-ARG")

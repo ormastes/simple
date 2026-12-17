@@ -1,7 +1,7 @@
 # Compiler accepts an `T?` pattern binding passed to a non-optional `T` parameter
 
 **Filed:** 2026-12-13 (found while fixing `stage2_interp_copyout_spec_segv_over_8g_2026-12-13`)
-**Status:** open
+**Status:** verification_pending (Rust seed scalar check + pure-Simple Deny narrowing fixed in `d3c4bd1f311`; rebuilt Stage 2 CLI & default Advisory gate pending)
 **Severity:** P2 (a type error compiles clean and becomes a nil dereference / SIGSEGV on self-hosted binaries)
 **Area:** type checking (HIR lowering / semantic validation), both seed and self-hosted
 
@@ -62,3 +62,11 @@ skipped binding those types in inference. The focused receipt spec
 before the fix. Through the compiler library interpreter it now reports one
 Advisory-mode error for the unguarded use and accepts both controls.
 Keep open for a rebuilt release-profile CLI run on the original program.
+
+## 2026-12-17 · Lane 3 follow-up (TODO 1366 & TODO 1525)
+
+- **Rust seed (`src/compiler_rust/compiler/src/hir/lower/expr/calls.rs`):** extended `check_optional_binding_argument` beyond `Struct`/`Enum` to also reject unguarded scalar optional locals/payload bindings (`i64?`/`u*`/`f*`/`bool?`/`char?`/`text?`) passed to required scalar parameters (`E1003` + `E-OPTION-ARG`), while keeping `if val` and presence-guarded bindings accepted (`cargo test --test optional_call_argument` 17/17 PASS; `cargo test --lib hir::` 781/781 PASS).
+- **Pure-Simple (`30.types`/`80.driver`):** fixed `if val` and early-return narrowing under `TypecheckPassSeverity.Deny` (`d3c4bd1f311`, TODO 1525). `optional_enum_payload_argument_spec.spl` (4/4), `option_arg_into_plain_param_receipt_spec.spl` (20/20, including `if val` under `Deny`), `typecheck_deny_if_val_narrowing_spec.spl` (6/6), and `typecheck_deny_if_val_narrowing_prevention_spec.spl` (3/3) all pass.
+- **Remaining for closure (`verification_pending`):**
+  1. Rebuilt Rust seed (`bin/local/simple`) and rebuilt Stage 2 release CLI verification on the original `Range` and scalar reproducers.
+  2. Owner decision on promoting `[enum payload] E-OPTION-ARG` in default `Advisory` CLI compiles (`collect_module_fn_value_receipt_v1` / `driver_hir_pipeline_lowering.spl`).

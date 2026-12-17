@@ -2001,7 +2001,7 @@ impl Lowerer {
     }
 
     /// Check only proven optional locals at their final argument position.
-    /// An immutable match binding can carry an absent struct or enum even
+    /// An immutable match binding or local can carry an absent value even
     /// when the enclosing variant matched. Guarded views use the payload.
     fn check_optional_binding_argument(
         &self,
@@ -2020,8 +2020,17 @@ impl Lowerer {
         {
             return Ok(());
         }
-        let Some(HirType::Struct { name, .. } | HirType::Enum { name, .. }) = self.module.types.get(expected) else {
-            return Ok(());
+        let name: String = match self.module.types.get(expected) {
+            Some(HirType::Struct { name, .. } | HirType::Enum { name, .. }) => name.clone(),
+            Some(HirType::Int { bits, signedness }) => {
+                let prefix = if matches!(signedness, crate::hir::Signedness::Unsigned) { "u" } else { "i" };
+                format!("{prefix}{bits}")
+            }
+            Some(HirType::Float { bits }) => format!("f{bits}"),
+            Some(HirType::Bool) => "bool".to_string(),
+            Some(HirType::Char) => "char".to_string(),
+            Some(HirType::String) => "text".to_string(),
+            _ => return Ok(()),
         };
         Err(LowerError::Unsupported(format!(
             "{} E-OPTION-ARG: argument {} of `{callee}` expected `{name}`, found `{name}?` without a presence guard",
