@@ -1,6 +1,13 @@
 # MCP native source-form lowering gaps
 
-Status: FIX-IMPLEMENTED-VERIFICATION-PENDING (2026-11-03; workarounds kept). Canonical ID: `mcp_native_source_form_gaps_2026_10_11`.
+Status: fix-implemented-verification-pending (2026-12-17; workarounds kept — `Result.map`/`map_err` added to `InterpreterBackendImpl` -> `result_map_record_payload_spec` `4/4 PASS`; Stage-2 `9320c88e` LLVM & Cranelift pass `StructLit` order, `f64.to_int`, `array.extend`, and lambda `Result.map`; non-lambda `Result.map(fn)` still unsupported in Stage-2 and `src/app/mcp/main.spl` native build remains blocked). Canonical ID: `mcp_native_source_form_gaps_2026_10_11`.
+
+## Verification Update (2026-12-17, `carbon-p1e`, `CODE_SHA=49326900b35b9c293d641fcecf7052b6625d8faa`)
+
+- Implemented `Value.Result` `.map` and `.map_err` in `src/compiler/70.backend/backend/interpreter_control.spl`, advancing `test/02_integration/compiler/result_map_record_payload_spec.spl` from `1/4` to `4/4 PASS`.
+- Verified `struct_literal_order_source_spec` `2/2`, `float_to_int_saturation_lowering_spec` `4/4`, `float_to_int_saturation_mir_spec` `4/4`, `array_extend_lowering_spec` `1/1`, `validate_mcp_native_smoke_source_spec` `2/2 PASS`.
+- Stage-2 `9320c88e` ARM64 Linux (`--backend llvm` & `--backend cranelift --runtime-bundle core-c-bootstrap`): `struct_literal_order/main.spl`, `float_to_int_saturation_native.spl`, `array.extend`, and `Result.map(\x: ...)` all `BUILD_RC=0 RUN_RC=0`.
+- Remaining (`verification_pending`): Stage-2 MIR lowering explicitly rejects non-lambda `Result.map(fn)` (`unsupported in stage2: Result.map(f) with a mapper that is not a one-parameter lambda literal`), `src/app/mcp/main.spl` `--source src` hit `FILE-WORKER-E-CLOSURE-INCOMPLETE`, and `blk_p5a_w3_thor` missing runtime symbols keep MCP `# WORKAROUND(...)` tags in place.
 GitHub: https://github.com/ormastes/simple/issues/3080 (registered before source edits).
 
 The actual failed MCP build uses frozen source
