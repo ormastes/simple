@@ -1261,6 +1261,7 @@ pub(crate) fn exec_node(
                 if let Some((name, new_value)) =
                     handle_functional_update(target, method, args, env, functions, classes, enums, impl_methods)?
                 {
+                    sync_module_global_write(env, &name, &new_value);
                     env.insert(name, new_value);
                     return Ok(Control::Next);
                 }
@@ -1901,6 +1902,35 @@ fn resolve_assign_slot_type(target: &Expr, env: &Env, classes: &HashMap<String, 
     }
 }
 
+/// Sync a non-local variable write to `MODULE_GLOBALS` (and, at module top level
+/// where `env.scope().is_none()`, to `MODULE_GLOBALS_BY_OWNER[owner]` via
+/// `sync_flat_global`).
+///
+/// Inside a function frame (`env.scope().is_some()`), only `MODULE_GLOBALS` is
+/// updated (and only when `name` already lives there, to avoid bumping the
+/// globals generation on every local write); the frame's owned globals are
+/// published via `sync_owned_captured_globals`.
+pub(crate) fn sync_module_global_write(env: &Env, name: &str, value: &Value) {
+    if env.is_local(name) {
+        return;
+    }
+    if env.scope().is_none() {
+        super::interpreter_helpers::sync_flat_global(name, value);
+        return;
+    }
+    MODULE_GLOBALS.with(|cell| {
+        // Peek before taking the write borrow: `borrow_mut()` on this
+        // generation-tracked cell invalidates every owned-env template,
+        // and this path runs on EVERY local assignment. Until 2026-08-21
+        // that made each intra-module call rebuild its env (~5 ms in a
+        // driver module) -- see bootstrap_main_native_build_stalls_after_source_closure_2026-08-21.md
+        if !cell.borrow().contains_key(name) {
+            return;
+        }
+        cell.borrow_mut().insert(name.to_string(), value.clone());
+    });
+}
+
 pub(crate) fn exec_assignment(
     assign: &simple_parser::ast::AssignmentStmt,
     env: &mut Env,
@@ -2007,20 +2037,9 @@ pub(crate) fn exec_assignment(
                     };
                     if let Some(items) = items {
                         if try_array_append_in_place(name, items, env, functions, classes, enums, impl_methods)? {
-                            // Also sync to MODULE_GLOBALS if this name lives there.
-                            MODULE_GLOBALS.with(|cell| {
-                                // Peek before taking the write borrow: `borrow_mut()` on this
-                                // generation-tracked cell invalidates every owned-env template,
-                                // and this path runs on EVERY local assignment. Until 2026-08-21
-                                // that made each intra-module call rebuild its env (~5 ms in a
-                                // driver module) -- see bootstrap_main_native_build_stalls_after_source_closure_2026-08-21.md
-                                if env.is_local(name) || !cell.borrow().contains_key(name) {
-                                    return;
-                                }
-                                if let Some(v) = env.get(name) {
-                                    cell.borrow_mut().insert(name.clone(), v.clone());
-                                }
-                            });
+                            if let Some(v) = env.get(name).cloned() {
+                                sync_module_global_write(env, name, &v);
+                            }
                             return Ok(Control::Next);
                         }
                     }
@@ -2041,19 +2060,9 @@ pub(crate) fn exec_assignment(
                             impl_methods,
                         )? {
                             None => {
-                                MODULE_GLOBALS.with(|cell| {
-                                    // Peek before taking the write borrow: `borrow_mut()` on this
-                                    // generation-tracked cell invalidates every owned-env template,
-                                    // and this path runs on EVERY local assignment. Until 2026-08-21
-                                    // that made each intra-module call rebuild its env (~5 ms in a
-                                    // driver module) -- see bootstrap_main_native_build_stalls_after_source_closure_2026-08-21.md
-                                    if env.is_local(name) || !cell.borrow().contains_key(name) {
-                                        return;
-                                    }
-                                    if let Some(v) = env.get(name) {
-                                        cell.borrow_mut().insert(name.clone(), v.clone());
-                                    }
-                                });
+                                if let Some(v) = env.get(name).cloned() {
+                                    sync_module_global_write(env, name, &v);
+                                }
                                 return Ok(Control::Next);
                             }
                             Some(rhs_val) => {
@@ -2071,20 +2080,8 @@ pub(crate) fn exec_assignment(
                                 };
                                 let result = evaluate_expr(&binary_expr, env, functions, classes, enums, impl_methods)?;
                                 env.remove(&temp_name);
+                                sync_module_global_write(env, name, &result);
                                 env.insert(name.clone(), result);
-                                MODULE_GLOBALS.with(|cell| {
-                                    // Peek before taking the write borrow: `borrow_mut()` on this
-                                    // generation-tracked cell invalidates every owned-env template,
-                                    // and this path runs on EVERY local assignment. Until 2026-08-21
-                                    // that made each intra-module call rebuild its env (~5 ms in a
-                                    // driver module) -- see bootstrap_main_native_build_stalls_after_source_closure_2026-08-21.md
-                                    if env.is_local(name) || !cell.borrow().contains_key(name) {
-                                        return;
-                                    }
-                                    if let Some(v) = env.get(name) {
-                                        cell.borrow_mut().insert(name.clone(), v.clone());
-                                    }
-                                });
                                 return Ok(Control::Next);
                             }
                         }
@@ -2151,15 +2148,10 @@ pub(crate) fn exec_assignment(
                     // else: ends with _ = mutable, no tracking needed
                 }
 
-                // Also sync to MODULE_GLOBALS if it exists there (for module-level assignments)
-                MODULE_GLOBALS.with(|cell| {
-                    // Peek first (see the note above): an unconditional borrow_mut here
-                    // bumped the globals generation on every local assignment.
-                    if env.is_local(name) || !cell.borrow().contains_key(name) {
-                        return;
-                    }
-                    cell.borrow_mut().insert(name.clone(), env.get(name).unwrap().clone());
-                });
+                // Also sync to MODULE_GLOBALS / owner store if it exists there (for module-level assignments)
+                if let Some(v) = env.get(name).cloned() {
+                    sync_module_global_write(env, name, &v);
+                }
             }
         }
         Ok(Control::Next)
@@ -3696,6 +3688,9 @@ pub(crate) fn exec_augmented_assignment(
             };
             if let Some(items) = items {
                 if try_array_append_in_place(name, items, env, functions, classes, enums, impl_methods)? {
+                    if let Some(v) = env.get(name).cloned() {
+                        sync_module_global_write(env, name, &v);
+                    }
                     return Ok(Control::Next);
                 }
             }
@@ -3707,7 +3702,12 @@ pub(crate) fn exec_augmented_assignment(
         let mut pre_evaluated_rhs: Option<Value> = None;
         if matches!(assign.op, AssignOp::AddAssign) {
             match try_string_append_in_place(name, &assign.value, env, functions, classes, enums, impl_methods)? {
-                None => return Ok(Control::Next),
+                None => {
+                    if let Some(v) = env.get(name).cloned() {
+                        sync_module_global_write(env, name, &v);
+                    }
+                    return Ok(Control::Next);
+                }
                 Some(val) => {
                     // Only stash if the LHS was a string (meaning RHS was already
                     // evaluated). If LHS wasn't a string, the helper returned the
@@ -3772,13 +3772,7 @@ pub(crate) fn exec_augmented_assignment(
         // A non-local name that lives in MODULE_GLOBALS (every top-level `var`)
         // is read back from there (expr/literals.rs), so sync it like the plain
         // `=` path does; an env-only write made top-level `i += 1` a no-op.
-        if !env.is_local(name) {
-            MODULE_GLOBALS.with(|cell| {
-                if cell.borrow().contains_key(name) {
-                    cell.borrow_mut().insert(name.clone(), new_value.clone());
-                }
-            });
-        }
+        sync_module_global_write(env, name, &new_value);
         env.insert(name.clone(), new_value);
         Ok(Control::Next)
     }

@@ -6,7 +6,7 @@
 - **Code:** `src/app/build/signed_build_artifact_snapshot.spl`
   (`_snapshot_digest_chunks_v1`; `signed_build_snapshot_feed_stream_v1` was
   removed 2026-12-12, no stream producer reads the snapshot)
-- **Status:** open
+- **Status:** verification_pending (Windows + Linux fixed; macOS still capped at 1 MiB, blocker mac_native_hash)
 
 ## Measurement (seed `bin/local/simple`, sha256 prefix `c51f041049ac5486`, aarch64 Linux)
 
@@ -35,3 +35,18 @@ There is no native streaming hash over a file descriptor. Add one, for example
 `rt_fd_sha256_hex(fd, offset, length)` in the C runtime and the Rust seed, or
 a native `Sha256StreamV1.update` over a bulk descriptor read. Then route
 `_snapshot_digest_chunks_v1` through it, and lift the 1 MiB non-Linux cap.
+
+## Update 2026-12-17
+
+- Windows: the facade hashes the pinned `<root>/artifact` natively; the 1 MiB
+  cap is lifted there. No native handle-based hash exists, so the path hash is
+  bracketed by before/after checks that the retained handle is unchanged and a
+  fresh no-follow open under the root resolves to the same size and file
+  identity (mismatch fails closed with `snapshot-changed`).
+- Remaining race (documented in the source): the root is held as text, so a
+  same-uid swap of the root directory only for the duration of the hash,
+  restored before the second check, is not detected. Closing it needs a native
+  fd/handle hash (`rt_fd_sha256_hex`-style).
+- macOS and other hosts stay at the 1 MiB chunk cap and are unverified, so the
+  bug is verification_pending, not closed. The >1 MiB specs only assert the
+  digest on linux/windows; elsewhere they assert the fail-closed refusal.

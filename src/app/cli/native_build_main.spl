@@ -263,7 +263,8 @@ use compiler.driver.driver_build.unit_action_key_v1.{
     unit_offload_receipt_empty_v1, unit_offload_receipt_to_sdn_v1, unit_offload_receipt_parse_sdn_v1,
     unit_prebuilt_archive_name_v1, unit_parse_carbon_packs_sdn_v1, unit_find_pack_for_path_v1,
     unit_parse_prebuilt_sidecar_v1, unit_pre_dispatch_classify_v1,
-    unit_inventory_closure_keep_v1, unit_inventory_closure_filter_applies_v1
+    unit_inventory_closure_keep_v1, unit_inventory_closure_filter_applies_v1,
+    unit_inventory_closure_resolve_paths_v1, unit_inventory_closure_filter_dirty_paths_v1
 }
 # PhaseSpanTrackerV1.finish() is called with its defaults spelled out: a Rust seed built
 # before doc/08_tracking/bug/seed_imported_method_const_default_rejected_2026-12-07.md
@@ -3418,7 +3419,25 @@ fn native_build_inventory_closure_identities_v1(selection: [text]) -> [text]:
         case Ok(opened): opened.identities
         case Err(_): []
 
-fn native_build_build_unit_inventory_and_dispatch_v1(
+# Narrows `selected_scope_paths` to the published entry closure when active.
+# Explicit non-closure whole-scope builds (no published request) keep the full scope.
+pub fn native_build_narrow_scope_for_closure_v1(
+        args: [text],
+        source_root: text,
+        snapshot_root: text,
+        selected_scope_paths: [text],
+        selected_source_digests: Dict<text, text>) -> [text]:
+    val closure_mode = if args.contains("--entry-closure"): "entry-closure" else: "entry-positional"
+    if not unit_inventory_closure_filter_applies_v1(closure_mode, env_get("SIMPLE_PARSE_CLOSURE_REQUEST") ?? ""):
+        return selected_scope_paths
+    val selection = native_build_entry_and_sources_v1(args)
+    val closure_identities = native_build_inventory_closure_identities_v1(selection)
+    if closure_identities.len() == 0:
+        return selected_scope_paths
+    unit_inventory_closure_resolve_paths_v1(
+        selected_scope_paths, selected_source_digests, source_root, snapshot_root, closure_identities)
+
+pub fn native_build_build_unit_inventory_and_dispatch_v1(
         args: [text],
         source_root: text,
         snapshot_root: text,
@@ -3430,6 +3449,25 @@ fn native_build_build_unit_inventory_and_dispatch_v1(
         dirty_paths: [text],
         manifest_path: text,
         dispatch_path: text) -> (UnitInventoryManifestV1, UnitOffloadDispatchPlanV1):
+    _native_build_build_unit_inventory_and_dispatch_impl_v1(
+        args, source_root, snapshot_root, selected_scope_paths,
+        selected_source_digests, selected_inventory_digest,
+        frontend_tldr_root, hir_queue, dirty_paths,
+        manifest_path, dispatch_path, false)
+
+fn _native_build_build_unit_inventory_and_dispatch_impl_v1(
+        args: [text],
+        source_root: text,
+        snapshot_root: text,
+        selected_scope_paths: [text],
+        selected_source_digests: Dict<text, text>,
+        selected_inventory_digest: text,
+        frontend_tldr_root: text,
+        hir_queue: text,
+        dirty_paths: [text],
+        manifest_path: text,
+        dispatch_path: text,
+        closure_prefiltered: bool) -> (UnitInventoryManifestV1, UnitOffloadDispatchPlanV1):
     val target_triple = native_build_effective_target_triple_v1(args)
     val build_profile = build_mode_default_profile_from_args_v1(args, env_get("SIMPLE_BOOTSTRAP_STAGE4") ?? "")
     val compiler_id = native_build_frontend_identity()
@@ -3444,26 +3482,17 @@ fn native_build_build_unit_inventory_and_dispatch_v1(
     var unit_ids: [text] = []
     var phys_paths: [text] = []
     var rel_paths: [text] = []
-    var scope_rel_paths: [text] = []
-    for sp in selected_scope_paths:
-        scope_rel_paths.push(native_build_canonical_rel_path_v1(
-            source_root, snapshot_root, unit_action_normalize_path_v1(sp)))
     # Design 3.3: an entry inventory is the SCV scope filtered by the published
-    # closure, positional entry included. Unfiltered, every scope source is
-    # read, hashed and line-split below (7.5 GB coordinator RSS for a 108-file
-    # closure, 2026-12-16).
-    var closure_identities: [text] = []
-    if unit_inventory_closure_filter_applies_v1(closure_mode, env_get("SIMPLE_PARSE_CLOSURE_REQUEST") ?? ""):
-        closure_identities = native_build_inventory_closure_identities_v1(selection)
-    val closure_keep = unit_inventory_closure_keep_v1(scope_rel_paths, closure_identities)
-    var scope_idx: i64 = 0
-    while scope_idx < selected_scope_paths.len():
-        val norm_sp = unit_action_normalize_path_v1(selected_scope_paths[scope_idx])
-        val rel_sp = scope_rel_paths[scope_idx]
-        val in_closure = closure_keep[scope_idx]
-        scope_idx = scope_idx + 1
-        if not in_closure:
-            continue
+    # closure, positional entry included. Resolve closure rows via O(|closure|)
+    # lookup when not already pre-narrowed so we never walk all 52,641 scope rows.
+    val active_scope_paths = if closure_prefiltered:
+        selected_scope_paths
+    else:
+        native_build_narrow_scope_for_closure_v1(
+            args, source_root, snapshot_root, selected_scope_paths, selected_source_digests)
+    for sp in active_scope_paths:
+        val norm_sp = unit_action_normalize_path_v1(sp)
+        val rel_sp = native_build_canonical_rel_path_v1(source_root, snapshot_root, norm_sp)
         if pack_defs.len() > 0 and unit_find_pack_for_path_v1(pack_defs, rel_sp).is_some():
             continue
         val uid = native_build_unit_id_from_path_v1(source_root, snapshot_root, norm_sp)
@@ -3507,8 +3536,9 @@ fn native_build_build_unit_inventory_and_dispatch_v1(
             action_digest: action_d,
             primary_reason: cls.primary_reason))
         idx = idx + 1
+    val filtered_dirty = unit_inventory_closure_filter_dirty_paths_v1(dirty_paths, phys_paths, rel_paths)
     var canonical_dirty: [text] = []
-    for dp in dirty_paths:
+    for dp in filtered_dirty:
         canonical_dirty.push(native_build_canonical_rel_path_v1(source_root, snapshot_root, dp))
     val manifest = unit_inventory_manifest_new_v1(
         entry_path, closure_mode, selected_inventory_digest,
@@ -3653,10 +3683,12 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
     # the original argv.
     val source_root = compile_source_inventory_plain_checkout_v1(path_absolute("."))
     val authority = compiler_source_authority_open_published_v1(source_root)
-    val (selected_scope_paths, selected_source_digests,
+    val (raw_scope_paths, selected_source_digests,
             selected_scope_digest, selected_inventory_digest) =
         native_build_resolve_scope_paths_v1(args, source_root, authority)
     val snapshot_root = if authority.valid: authority.snapshot.snapshot_root else: ""
+    val selected_scope_paths = native_build_narrow_scope_for_closure_v1(args, source_root, snapshot_root,
+        raw_scope_paths, selected_source_digests)
     _native_build_unified_scope_count_v1 = selected_scope_paths.len()
     var admit_args = args
     val pool_hir_kb = native_build_hir_worker_budget_kb_v1()
@@ -3801,10 +3833,10 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
     val manifest_sdn_path = "{mir_queue}/unit_inventory_manifest.sdn"
     val dispatch_sdn_path = "{mir_queue}/unit_offload_dispatch.sdn"
     val receipt_sdn_path = "{mir_queue}/unit_offload_receipt.sdn"
-    val (_unit_manifest, dispatch_plan) = native_build_build_unit_inventory_and_dispatch_v1(
+    val (_unit_manifest, dispatch_plan) = _native_build_build_unit_inventory_and_dispatch_impl_v1(
         args, source_root, snapshot_root, selected_scope_paths, selected_source_digests,
         selected_inventory_digest, frontend_tldr_root, hir_queue,
-        unified_prep.dirty_paths, manifest_sdn_path, dispatch_sdn_path)
+        unified_prep.dirty_paths, manifest_sdn_path, dispatch_sdn_path, true)
     val dominant_class = if dispatch_plan.pure_ordinary_count > 0 and
             dispatch_plan.macro_barrier_count == 0 and
             dispatch_plan.aop_weave_count == 0 and
@@ -5487,12 +5519,30 @@ pub fn native_build_closure_ensure_published_for_shards_v1(args: [text]) -> bool
     else:
         env_get("SIMPLE_FRONTEND_CACHE_DIR") ?? ""
     if cache_dir == "":
-        # Unreachable via the plain CLI (the driver always binds a frontend
-        # cache dir); only an env-scrubbed embedding can arrive here. A
-        # per-file fan-out without a published closure still aborts its
-        # children, matching the pre-fix --entry-closure behavior.
-        return true
+        # A plain `simple native-build hello.spl -o hello` (no --cache-dir, no
+        # SIMPLE_NATIVE_BUILD_CACHE_DIR) binds no frontend cache dir. Skipping
+        # publication here made every per-file pool child abort with
+        # SCV-E-ADMISSION inherited-closure-request-incomplete. Bind the
+        # frontend parse cache's own default, made absolute at the checkout
+        # root so every child resolves the same directory.
+        val cwd = path_absolute(".")
+        val checkout_root = compile_source_inventory_plain_checkout_v1(cwd)
+        val fallback = native_build_default_frontend_cache_dir_v1(
+            if checkout_root != "": checkout_root else: cwd,
+            env_get("SIMPLE_CACHE_SCOPE") ?? "")
+        if not env_set("SIMPLE_FRONTEND_CACHE_DIR", fallback):
+            eprint "error: native-build could not bind a frontend cache dir for the entry closure"
+            return false
+        eprint "[frontend-cache] default dir={fallback}"
     native_build_coordinator_prepublish_closure_v1(args, fanout_needs)
+
+# Frontend cache dir used when neither --cache-dir nor
+# SIMPLE_NATIVE_BUILD_CACHE_DIR/SIMPLE_FRONTEND_CACHE_DIR names one: the same
+# directory frontend_parse_cache_dir() defaults to, anchored at the checkout
+# root (it stays inside the worktree next to the HIR cache).
+pub fn native_build_default_frontend_cache_dir_v1(checkout_root: text, lane: text) -> text:
+    val lane_name = if lane == "": "default" else: lane
+    "{checkout_root}/build/bootstrap/native_cache/{lane_name}/frontend"
 
 # Focused Stage3/Stage4 capsule child/link admission: validate an inherited
 # `SIMPLE_PARSE_CLOSURE_REQUEST` (or leave handoff empty when none was published)

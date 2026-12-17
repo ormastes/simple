@@ -2474,6 +2474,49 @@ impl MirLowering:
             self.emit_guarded_struct_free_with_inner_v1(LocalId(id: reg), inner)
             self.consume_temp_object_mark_v1(reg)
 
+    me release_literal_arg_temps_v1(resolved_name: text, args: [HirCallArg], positions: [i64], regs: [i64], layouts: [text], result: LocalId):
+        """Native RC stage 3: free each unbound value-struct literal argument (`f(Cap(value: i))`) of the
+        plain direct call `resolved_name` lowered into `result`. Same admission as a literal-bound local's
+        bare lend (`scan_literal_struct_let_v1`): the position is in `literal_lend_params` with the
+        literal's layout, so the callee either copies on entry and never keeps the incoming block or only
+        reads scalar/text/array fields through it. Freed only when the call operand at that position is
+        the literal's own Aggregate register and appears nowhere else. Outer block only: an inner
+        value-struct literal leaks rather than risk a dangling read."""
+        if positions.len() == 0 or not self.lit_arg_temp_enabled or resolved_name == "" or result.id < 0:
+            return
+        if self.builder.current_block_has_explicit_terminator():
+            return
+        if not self.literal_lend_params.has(resolved_name):
+            return
+        if self.last_plain_struct_call_name != resolved_name or self.last_plain_struct_call_local != result.id:
+            return
+        val flags = self.literal_lend_params[resolved_name]
+        if flags.len() != args.len():
+            return
+        for named_probe in args:
+            if named_probe.has_name:
+                return
+        val operands = self.rsf_plain_call_operands_v1(resolved_name, result) ?? []
+        if operands.len() != args.len():
+            return
+        var ti = 0
+        while ti < positions.len():
+            val pos = positions[ti]
+            val reg = regs[ti]
+            val layout = layouts[ti]
+            ti = ti + 1
+            if pos < 0 or pos >= operands.len() or reg < 0 or layout == "" or flags[pos] != layout:
+                continue
+            if rsf_operand_local_id_v1(operands[pos]) != reg:
+                continue
+            var uses = 0
+            for operand in operands:
+                if rsf_operand_local_id_v1(operand) == reg:
+                    uses = uses + 1
+            if uses != 1:
+                continue
+            self.emit_guarded_struct_free_v1(LocalId(id: reg))
+
     fn rsf_param_copy_lend_count_v1(body: HirBlock, sid: i64, layout: text) -> i64:
         """Positional bare arguments `sid` of direct calls at a position whose callee copies the
         parameter on entry and never keeps the incoming block (`entry_copy_params`)."""
@@ -4920,10 +4963,11 @@ impl MirLowering:
         self.last_literal_object_local = -1
         self.arg_temp_enabled = self.free_returned_structs and self.entry_copy_params.len() > 0 and not fn_.has_suspension and not fn_.is_async and not self.rsf_has_transient_scope_control_v1(fn_.body)
         self.reset_object_release_function_state_v1(fn_)
+        val fn_temp_ok = not fn_.has_suspension and not fn_.is_async and not fn_.is_gpu_kernel and not rsf_has_try_catch_v1(fn_.body) and not self.rsf_has_transient_scope_control_v1(fn_.body)
+        self.lit_arg_temp_enabled = self.free_returned_structs and self.literal_struct_releases and self.literal_lend_params.len() > 0 and fn_temp_ok and (env_get_opt("SIMPLE_NATIVE_TEXT_RC") ?? "") == "3"
         val scan_tuples = self.free_returned_structs and self.fresh_scalar_tuple_returns.len() > 0
         val scan_returns = self.free_returned_structs and (self.fresh_struct_returns.len() > 0 or self.fresh_wrapped_returns.len() > 0 or self.fresh_wrapped_array_returns.len() > 0)
         val scan_literals = self.free_literal_object_locals and not self.literal_object_release_blocked
-        val fn_temp_ok = not fn_.has_suspension and not fn_.is_async and not fn_.is_gpu_kernel and not rsf_has_try_catch_v1(fn_.body) and not self.rsf_has_transient_scope_control_v1(fn_.body)
         self.object_temp_enabled = scan_literals and fn_temp_ok
         val scan_struct_literals = self.free_returned_structs and self.literal_struct_releases
         val scan_arrays = scan_struct_literals

@@ -819,3 +819,28 @@ and a same-named non-fresh local `twin` alive. Its output is identical at
 flags 0 and 3. All eight `native_rc_level3*` fixtures pass under
 MallocScribble + MallocGuardEdges on a Stage 2 compiler built from this
 change.
+
+
+### 2026-12-17: unbound value-struct literal arguments freed at stage 3
+
+Fixed at `SIMPLE_NATIVE_TEXT_RC=3`. Levels 0-2 are unchanged.
+
+An unbound value-struct literal passed directly as a positional argument (`use_cap(Cap(value: i))` or `copy_cap(Cap(value: 1), 2)`) allocates an `rt_alloc` `Aggregate` block (~80 B/call) that neither `scan_literal_struct_let_v1` (named `Let` locals only) nor `release_struct_arg_temps_v1` (call-returned struct temps only) freed.
+
+- `mir_lowering_types.spl` / `function_lowering.spl`: added `lit_arg_temp_enabled` (saved/restored across nested bodies).
+- `returned_struct_free_v1.spl`: `compute_struct_return_releases_v1` enables `lit_arg_temp_enabled` only when `SIMPLE_NATIVE_TEXT_RC=3` and the function passes `fn_temp_ok` (no suspension, async, GPU kernel, try/catch, or transient scope control). `release_literal_arg_temps_v1` frees the outer `rt_alloc` block (`emit_guarded_struct_free_v1`) right after a plain direct positional call when the callee position is in `literal_lend_params` with matching layout and the literal's own `Aggregate` register appears once in the call operands.
+- `switch_operators_calls.spl`: records direct positional struct-literal arguments via `rsf_fresh_ctor_layout_key_v1` and `last_literal_object_local == arg_local.id`, then calls `release_literal_arg_temps_v1` after the call.
+
+Peak RSS on macOS arm64 (`test/fixtures/native_rc_level3_struct_temp/main.spl`, 200k warmup + 1.8M measured iterations, `MallocScribble=1 MallocGuardEdges=1`, Stage 2 compiler built from `cfd654d652e` vs baseline Stage 2 compiler built from `89d92a474735`):
+
+| build | output | max RSS |
+|---|---|---|
+| baseline (`SIMPLE_NATIVE_TEXT_RC=3`) | `s1=20001100000 s2=1620009900000 bad=0 ksum=5550 first=5 flat=0` | 318.2 MiB (`333,627,392` B) |
+| fixed (`SIMPLE_NATIVE_TEXT_RC=3`) | `s1=20001100000 s2=1620009900000 bad=0 ksum=5550 first=5 flat=1` | 1.70 MiB (`1,785,856` B) |
+| fixed (`SIMPLE_NATIVE_TEXT_RC=0`) | `s1=20001100000 s2=1620009900000 bad=0 ksum=5550 first=5 flat=0` | 318.6 MiB (`334,069,760` B) |
+
+Spec: `test/01_unit/compiler/mir/native_rc_level3_struct_temp_spec.spl` (1/1 PASS against the Stage 2 compiler). The 10 existing `native_rc_level3*` / `native_rc_*` fixtures also match their expected output with `bad=0` under `MallocScribble=1 MallocGuardEdges=1` on the fixed Stage 2 compiler.
+
+Honest boundaries (remain open):
+- `std.common.types.Capacity` used by `text_byte_buffer(Capacity(...))` is `unit Capacity: i64` (a plain integer, not a struct), so any remaining growth in `text_byte_buffer` is a separate non-struct site and stays open.
+- Nested inner struct literal fields (`Outer(inner: Cap(..))`), `Aggregate`-retained `text`/array fields, named-argument/generic calls, and cross-module callees stay conservative and are not freed by this pass.

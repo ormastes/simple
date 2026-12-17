@@ -168,13 +168,13 @@ fn erased_hir_binding_actual_ready_v1(actual: HirType) -> bool:
 var _mir_lambda_lift_counters_by_module: Dict<text, i64> = {}
 var _mir_lambda_lift_counters_dirty: bool = false
 
-pub fn mir_lambda_lift_counters_reset_v1():
+pub fn mir_lambda_lift_counters_reset_v1() -> ():
     _mir_lambda_lift_counters_by_module = {}
     # Mark dirty so a reset inside an active transient scope still promotes
     # the freshly allocated Dict handle before scope end.
     _mir_lambda_lift_counters_dirty = true
 
-pub fn mir_lambda_lift_counters_discard_if_dirty_v1():
+pub fn mir_lambda_lift_counters_discard_if_dirty_v1() -> ():
     # Called only after a doomed transient scope has ended so the replacement
     # Dict is allocated outside the ended scope and no freed keys remain.
     if _mir_lambda_lift_counters_dirty:
@@ -11963,6 +11963,11 @@ impl MirLowering:
         var call_temp_positions: [i64] = []
         var call_temp_regs: [i64] = []
         var call_temp_syms: [i64] = []
+        # Unbound value-struct literal arguments (`f(Cap(value: i))`, native RC stage 3), freed after
+        # the call by release_literal_arg_temps_v1: HIR position, register and layout key of each.
+        var lit_temp_positions: [i64] = []
+        var lit_temp_regs: [i64] = []
+        var lit_temp_layouts: [text] = []
         # Planned site-J entry-copy lends (`relay(m)`, #13963 twin), confirmed after the call by
         # confirm_param_copy_lends_v1: HIR position, register and param symbol of each.
         var lend_positions: [i64] = []
@@ -12055,6 +12060,13 @@ impl MirLowering:
                     arg_temp_positions.push(direct_arg_index - 1)
                     arg_temp_regs.push(arg_local.id)
                     arg_temp_producers.push(arg_temp_producer)
+            if is_direct and not has_named_arguments and named_slots.len() == 0 and call_type_args.len() == 0 and self.lit_arg_temp_enabled:
+                # The literal's own Aggregate dest, read before any later argument resets it.
+                val lit_temp_layout = self.rsf_fresh_ctor_layout_key_v1(arg_value)
+                if lit_temp_layout != "" and arg_local.id >= 0 and self.last_literal_object_local == arg_local.id:
+                    lit_temp_positions.push(direct_arg_index - 1)
+                    lit_temp_regs.push(arg_local.id)
+                    lit_temp_layouts.push(lit_temp_layout)
             if is_direct and not has_named_arguments and named_slots.len() == 0 and call_type_args.len() == 0 and self.object_temp_enabled:
                 val call_temp_sym = self.rsf_temp_object_confirmed_v1(arg_value, arg_local)
                 if call_temp_sym >= 0:
@@ -12447,6 +12459,7 @@ impl MirLowering:
                 self.note_plain_factory_object_v1(final_call_result, resolved_name)
             self.release_struct_arg_temps_v1(resolved_name, args, arg_temp_positions, arg_temp_regs, arg_temp_producers, final_call_result)
             self.release_call_temp_objects_v1(resolved_name, args, call_temp_positions, call_temp_regs, call_temp_syms, final_call_result)
+            self.release_literal_arg_temps_v1(resolved_name, args, lit_temp_positions, lit_temp_regs, lit_temp_layouts, final_call_result)
             self.confirm_param_copy_lends_v1(resolved_name, args, lend_positions, lend_regs, lend_sids, final_call_result)
             return final_call_result
 

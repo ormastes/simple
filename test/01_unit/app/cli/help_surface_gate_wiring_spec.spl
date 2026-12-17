@@ -1,0 +1,71 @@
+use std.spec
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+use std.nogc_sync_mut.io_runtime.{env_get_opt, env_set}
+use app.cli.command_registry.{
+    cli_option_registry_v1,
+    cli_registry_render_help_v1,
+    cli_registry_structurally_valid_v1,
+}
+
+fn _ensure_windows_msys_env_v1():
+    val os_val = (env_get_opt("OS") ?? "").to_lower()
+    if os_val.contains("windows"):
+        if (env_get_opt("MSYS") ?? "") == "":
+            val _ = env_set("MSYS", "winsymlinks:nativestrict")
+
+# Prevention for help_surface_codegen_receipt_not_gated_2026-12-16:
+# verifies the POSIX sh gate script, its fast-gates manifest wiring, and
+# that parser_warning_report's recommended --allow-deprecated flag is visible
+# in cli_registry_render_help_v1.
+describe "CLI help-surface gate wiring and --allow-deprecated visibility":
+    it "passes check-cli-help-surface-codegen.shs --selftest":
+        _ensure_windows_msys_env_v1()
+        val res = process_run(
+            "sh", ["scripts/check/check-cli-help-surface-codegen.shs", "--selftest"])
+        val out = res.0
+        val err = res.1
+        val code = res.2
+        expect(code).to_equal(0)
+        expect(out + err).to_contain("PASS")
+
+    it "passes check-cli-help-surface-codegen.shs on the live tree":
+        _ensure_windows_msys_env_v1()
+        val res = process_run(
+            "sh", ["scripts/check/check-cli-help-surface-codegen.shs"])
+        val out = res.0
+        val err = res.1
+        val code = res.2
+        expect(code).to_equal(0)
+        expect(out + err).to_contain("cli_help_surface_codegen=PASS")
+
+    it "wires local-cli-help-surface-codegen onto fast-gates in must_check_gates.sdn":
+        val manifest = file_read("config/check/must_check_gates.sdn")
+        expect(manifest).to_contain("local-cli-help-surface-codegen")
+        expect(manifest).to_contain("check-cli-help-surface-codegen.shs")
+        var found_row = false
+        for line in manifest.split("\n"):
+            if line.contains("local-cli-help-surface-codegen,"):
+                found_row = true
+                expect(line).to_contain(", local, false, tree,")
+                expect(line).to_contain(", fast-gates,")
+        expect(found_row).to_equal(true)
+
+    it "exposes parser_warning_report --allow-deprecated with visible = true in rendered help":
+        val report_source = file_read("src/compiler/10.frontend/core/parser_warning_report.spl")
+        expect(report_source).to_contain("fn parser_warning_report_finish_line()")
+        expect(report_source).to_contain("(use --allow-deprecated to silence)")
+
+        var found = false
+        var visible = false
+        var owner = ""
+        for opt in cli_option_registry_v1():
+            if opt.token == "--allow-deprecated":
+                found = true
+                visible = opt.visible
+                owner = opt.owner
+        expect(found).to_equal(true)
+        expect(owner).to_equal("runtime")
+        expect(visible).to_equal(true)
+        expect(cli_registry_structurally_valid_v1()).to_equal(true)
+        expect(cli_registry_render_help_v1("1.0.0-RC")).to_contain("--allow-deprecated")
