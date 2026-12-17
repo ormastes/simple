@@ -17,10 +17,10 @@
  *      coordinator's process_wait would.
  *
  * Build (Windows, clang only — never GCC):
- *   clang -std=c11 -O1 -I src/runtime/platform src/runtime/test/runtime_async_child_exit_selfcheck.c \
+ *   clang -std=gnu11 -O1 -I src/runtime/platform src/runtime/test/runtime_async_child_exit_selfcheck.c \
  *         src/runtime/platform/async_driver.c src/runtime/platform/async_windows.c -lws2_32 -lmswsock -o selfcheck
  * Build (Linux):
- *   clang -std=c11 -O1 -pthread -I src/runtime/platform ... async_driver.c async_linux_uring.c async_linux_epoll.c
+ *   clang -std=gnu11 -O1 -pthread -I src/runtime/platform ... async_driver.c async_linux_uring.c async_linux_epoll.c
  *   (-DSPL_HAS_IO_URING -luring to exercise the io_uring arm; epoll otherwise)
  * Build (macOS/FreeBSD): ... async_driver.c async_macos.c | async_freebsd.c
  *
