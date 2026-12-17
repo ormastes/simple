@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-12
 **Severity:** P1 (blocks release/1.0.0 self-hosted MIR-to-LLVM; any `[]` aggregate panicked)
-**Status:** open (wait-redeploy) - source workaround landed in PR #16352; real fix needs Stage 2 rebuilt from a seed with the root fix
+**Status:** BLOCKED (P1 — workaround landed in PR #16352; awaiting Stage-2 rebuild with strict getter restored and aarch64 Stage 3/4 CLI producer per P5A-W3 receipt; synced 2026-12-17)
 **Found by:** release/1.0.0 bootstrap lane, Stage-2 MIR-to-LLVM lowering
 
 ## Symptom
@@ -63,3 +63,6 @@ afterward. The HIR walker example also checked explicit `.?` and `None`.
 
 Keep the workaround until a rebuilt Stage 2 runs the native aggregate
 fixture with the strict getter and reports `one=1 empty=0`.
+
+## 2026-12-17 Tracking Blocker Sync (Plan 12 P5A-W5)
+- Transitioned primary shard status `open` -> `blocked` matching verified `bug_blockers` (`blk_p5a_w3_thor`) receipt in `doc/09_report/evidence/p5_app_rel100_20261216/thor_linux_qemu_receipts.sdn`.

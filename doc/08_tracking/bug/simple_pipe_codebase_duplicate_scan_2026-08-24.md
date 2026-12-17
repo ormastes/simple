@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** Open — compatibility design complete; implementation blocked on a
+**Status:** BLOCKED — compatibility design complete; implementation blocked on watcher freshness/invalidation contract (`todo:1393`; synced 2026-12-17)
 shared freshness/order contract.
 
 ## Live cost
@@ -127,3 +127,6 @@ The `src/app/mcp` copy avoids it by passing argv. The `nogc_async_mut` copy is l
   - Added graceful missing-`rg` fallback (`pipe_has_binary_on_path`, `pipe_is_missing_binary_status`, pure-Simple `pipe_search_dir` using `dir_list` + `file_read`) so directory searches without `rg` never leak `"command not found"` or spawn failures.
 - Verified on Windows x86_64 Stage-4 `rc.71` (`--mode=interpreter`): `test/01_unit/app/mcp/pipe_search_parity_fallback_spec.spl` `10/10 PASS` (`0 failed`), plus 2/2 red/green production mutations caught (`FAILED` on pattern-escaping parity break and single-file scan break, then reverted to `10/10 PASS`). Updated `test/01_unit/lib/nogc_async_mut/mcp/lazy_query_argv_injection_spec.spl` to match kind-escaped file-scoped parity (note: `nogc_async_mut` runtime execution remains blocked by pre-existing HIR error `unresolved name: rt_file_write_text` in `src/app/mcp/nogc_async_mut/main_lazy_json.spl:297`).
 - Status remains `open` because the repo-wide watcher/change-journal freshness contract (`todo:1393`) and full MCP declaration index remain open.
+
+## 2026-12-17 Tracking Blocker Sync (Plan 12 P5A-W5)
+- Transitioned primary shard status `open` -> `blocked` matching verified `bug_blockers` (`blk_p5a_w3_thor`) receipt in `doc/09_report/evidence/p5_app_rel100_20261216/thor_linux_qemu_receipts.sdn`.

@@ -1,0 +1,82 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-UNIT
+
+"""
+## Purpose and audience
+
+Purpose: pin that the HIR cache key separates the staged-diagnostic modes
+that HIR lowering reads from the environment (`SIMPLE_CHAR_CONDITION`,
+`SIMPLE_CHAR_INT_CONTEXT`, `SIMPLE_CASE_NONE_SCALAR`, and the
+`SIMPLE_SAFETY_PROFILE` values that force them), so an entry lowered in warn
+mode is never served to an error-mode build. Audience: compiler engineers
+maintaining `src/compiler/80.driver/driver_hir_cache.spl`.
+
+## Operator workflow
+
+1. Run `bin/simple test test/01_unit/compiler/driver/hir_cache_staged_diagnostic_mode_key_spec.spl`.
+2. Every scenario must pass; a failure means a warm cache can again hide
+   `E-CHAR-CONDITION` and its siblings.
+
+## Compatibility and limitations
+
+Key-level check only. The unchanged default key is pinned by
+`hir_cache_staged_diagnostic_default_key_spec.spl`.
+"""
+
+# doc-path: doc/08_tracking/bug/db/char_condition_type_check_staged_2026-11-03.sdn
+# @manual: primary
+
+"""
+# Error-mode staged diagnostics must not reuse warn-mode HIR
+
+Observed 2026-12-16 on the deployed self-hosted CLI: `native-build` of
+`fn check(c: char) -> i64: if c: ...` with `SIMPLE_CHAR_CONDITION=error`
+right after a default build reported `[hir-cache] hits=2 misses=0` and
+exit 0. The diagnostic is produced during lowering, and the key ignored the
+switch that selects warning or error.
+"""
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{env_get, env_set, env_remove_process}
+use compiler.driver.driver_hir_cache.{hir_cache_key}
+
+val KEY_SRC: text = "test/fixtures/compiler/hir_cache_source_identity/left.spl"
+val KEY_CLOSURE: text = "staged-diagnostic-mode-frozen-closure"
+val MODE_NAMES: [text] = ["SIMPLE_CHAR_CONDITION", "SIMPLE_CHAR_INT_CONTEXT", "SIMPLE_CASE_NONE_SCALAR", "SIMPLE_SAFETY_PROFILE"]
+
+fn key_with(name: text, value: text) -> text:
+    var saved: [(text, text?)] = []
+    for mode_name in MODE_NAMES:
+        saved.push((mode_name, env_get(mode_name)))
+        env_remove_process(mode_name)
+    if value != "":
+        env_set(name, value)
+    val key = hir_cache_key(KEY_SRC, KEY_CLOSURE, false)
+    for entry in saved:
+        if entry.1.?:
+            env_set(entry.0, entry.1 ?? "")
+        else:
+            env_remove_process(entry.0)
+    key
+
+describe "HIR cache key and staged diagnostic modes":
+    # @manual scenario evidence
+
+    it "separates SIMPLE_CHAR_CONDITION=error from the default":
+        # @req: REQ-SSPEC-UNIT
+        step("char condition error mode gets its own key")
+        expect(key_with("SIMPLE_CHAR_CONDITION", "error") == key_with("SIMPLE_CHAR_CONDITION", "")).to_equal(false)
+
+    it "separates the SIMPLE_CHAR_INT_CONTEXT=warn opt-down from its error default":
+        # @req: REQ-SSPEC-UNIT
+        step("char int context warn mode gets its own key")
+        expect(key_with("SIMPLE_CHAR_INT_CONTEXT", "warn") == key_with("SIMPLE_CHAR_INT_CONTEXT", "")).to_equal(false)
+
+    it "separates the SIMPLE_CASE_NONE_SCALAR=warn opt-down from its error default":
+        # @req: REQ-SSPEC-UNIT
+        step("case None on a scalar warn mode gets its own key")
+        expect(key_with("SIMPLE_CASE_NONE_SCALAR", "warn") == key_with("SIMPLE_CASE_NONE_SCALAR", "")).to_equal(false)
+
+    it "separates the critical profile, which forces the char checks to error":
+        # @req: REQ-SSPEC-UNIT
+        step("critical profile gets its own key")
+        expect(key_with("SIMPLE_SAFETY_PROFILE", "critical") == key_with("SIMPLE_SAFETY_PROFILE", "")).to_equal(false)

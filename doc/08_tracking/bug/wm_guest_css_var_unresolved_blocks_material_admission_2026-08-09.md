@@ -1,7 +1,7 @@
 # WM lane rung (d): the guest renders the theme sheet with `var()` UNRESOLVED — two admission terms fail, not one
 
 - **ID:** wm_guest_css_var_unresolved_blocks_material_admission_2026-08-09
-- **Status:** fix-implemented-verification-pending (was: OPEN)
+- **Status:** SUPERSEDED (migrated to https://github.com/ormastes/simple-os/blob/61e141d65f77708f6a4258107c4f84dc06a60d31/doc/08_tracking/bug/db/wm_guest_css_var_unresolved_blocks_material_admission_2026-08-09.sdn via https://github.com/ormastes/simple-os/pull/9; synced 2026-12-17)
 - **Severity:** high (true blocker for SimpleOS x86_64 WM lane rung (d))
 - **Found by:** host-side reproduction of the 2026-08-08 lane serial log, 2026-08-09
 - **Lane:** `scripts/check/check-simpleos-wm-fullscreen-evidence.shs`
@@ -453,3 +453,7 @@ window material.
   - `test/01_unit/lib/gc_async_mut/gpu/browser_engine/css_var_unresolved_fail_closed_spec.spl`: updated resolved-color assertions for GAP-3 projection (`background_color` = `3424591649` / `2147549699`, `background_layers_raw` = `""`), `8 passed, 0 failed` (`outcome=OK`)
   - `test/01_unit/os/wm_bf10/bf10_theme_css_provenance_spec.spl`: timed out at 55s (`rc=124`) in Rust seed interpreter.
 - **Remaining guest gate:** `scripts/check/check-simpleos-wm-fullscreen-evidence.shs` rung (d) requires `mcopy` (`mtools`) and a Stage-3/LLVM x86_64 QEMU desktop run.
+
+## 2026-12-17 Repository Split Handoff (Plan 12 P5A-W5)
+- Migrated to satellite repository tracker: `https://github.com/ormastes/simple-os/blob/61e141d65f77708f6a4258107c4f84dc06a60d31/doc/08_tracking/bug/db/wm_guest_css_var_unresolved_blocks_material_admission_2026-08-09.sdn` (https://github.com/ormastes/simple-os/pull/9).
+- Local `ormastes/simple` shard marked `wontfix` (`disposition=superseded`) per Two-Phase Repository Split §3.1.

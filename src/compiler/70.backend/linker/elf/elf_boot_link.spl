@@ -492,6 +492,36 @@ fn _bl_bind_obj_syms(ctx: BootEvalCtx, wanted: [text], res: SymResolution, ins: 
 fn _bl_ctx_at(ctx: BootEvalCtx, dot: i64) -> BootEvalCtx:
     BootEvalCtx(dot: dot, names: ctx.names, values: ctx.values)
 
+fn _bl_defined_names(expr: text, acc: [text]) -> [text]:
+    var out = acc
+    var rest = expr
+    var at = rest.index_of("DEFINED(")
+    while at >= 0:
+        rest = rest[at + 8:]
+        val close = rest.index_of(")")
+        if close < 0:
+            return out
+        val name = rest[0:close].trim()
+        if not out.contains(name):
+            out = out.push(name)
+        rest = rest[close:]
+        at = rest.index_of("DEFINED(")
+    out
+
+fn _bl_defined_queries(plan: BootLayoutPlan) -> [text]:
+    """Names asked about by DEFINED(...) anywhere in the replayed script."""
+    var out: [text] = []
+    for sec in plan.sections:
+        for bop in sec.body:
+            out = _bl_defined_names(bop.expr, out)
+    for op in plan.ops:
+        out = _bl_defined_names(op.expr, out)
+    for s in plan.symbols:
+        out = _bl_defined_names(s.expr, out)
+    for a in plan.assertions:
+        out = _bl_defined_names(a.expr, out)
+    out
+
 # reason: layout replays the plan with all link state; positional by design
 fn _bl_layout(plan: BootLayoutPlan, ins0: _BootIn, res: SymResolution,
         defines: [bool], got_size: i64, common_live: {text: bool},
@@ -520,6 +550,11 @@ fn _bl_layout(plan: BootLayoutPlan, ins0: _BootIn, res: SymResolution,
     for w in wanted:
         if res.defined.has(w) and res.defined[w].section_idx == BOOT_SHN_ABS:
             ctx = boot_eval_bind(ctx, w, res.defined[w].offset)
+    # DEFINED(name) is true for any object definition, wherever it is placed;
+    # script symbols answer it from the context once they are assigned.
+    for q in _bl_defined_queries(plan):
+        if res.defined.has(q):
+            ctx = boot_eval_bind(ctx, "DEFINED(" + q + ")", 1)
 
     var outs: [_BootOut] = []
     var plan_to_out: [i64] = []
@@ -689,7 +724,10 @@ fn _bl_layout(plan: BootLayoutPlan, ins0: _BootIn, res: SymResolution,
                                         ins.common_off[sym.name] = cur
                                         cur = cur + e.size
                 else if bop.kind == BOOT_OP_PAD:
-                    cur = cur + bop.value
+                    if bop.expr != "":
+                        cur = cur + boot_eval(bop.expr, _bl_ctx_at(ctx, addr + cur))?
+                    else:
+                        cur = cur + bop.value
                 else if bop.kind == BOOT_OP_ALIGN:
                     cur = boot_align_up(addr + cur, bop.value) - addr
                 else if bop.kind == BOOT_OP_SYMBOL:

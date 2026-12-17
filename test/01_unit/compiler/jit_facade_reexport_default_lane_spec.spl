@@ -1,0 +1,100 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-UNIT
+
+"""
+## Purpose and audience
+
+Purpose: pin what the facade re-export check must NOT change: a facade whose
+`export use` names are all provided runs clean under `SIMPLE_STRICT_USE=1`,
+and without the strict switch an absent re-export stays a `[use-warning]`
+that does not fail the run (the default flip is an owner decision).
+Audience: compiler engineers maintaining the seed's import loaders.
+
+## Operator workflow
+
+1. Run `bin/simple test test/01_unit/compiler/jit_facade_reexport_default_lane_spec.spl`.
+2. Every scenario must pass; a failure means the strict rule rejects valid
+   facades or the default lane became a hard error.
+
+## Compatibility and limitations
+
+Shells out to the seed binary (`SIMPLE_BIN`, default `bin/simple`) through
+POSIX `env`. The rejecting cases live in
+`jit_facade_reexport_unprovided_strict_spec.spl`.
+"""
+
+# doc-path: doc/08_tracking/bug/use_list_names_never_checked_2026-08-04.md
+# @manual: primary
+
+"""
+# Valid facades and the warn-only default lane stay as they are
+
+Bug: doc/08_tracking/bug/use_list_names_never_checked_2026-08-04.md
+"""
+use std.spec.step
+
+use std.spipe.*
+use std.io_runtime.{env_get, write_file, dir_create_all, dir_remove_all, getpid, time_now_unix_micros}
+use app.io.process_ops.{process_run_timeout}
+
+fn simple_binary() -> text:
+    var configured = env_get("SIMPLE_BIN") ?? ""
+    if configured == "":
+        configured = env_get("SIMPLE_BINARY") ?? ""
+    if configured.len() > 0:
+        return configured
+    "bin/simple"
+
+fn stage_package(tag: text) -> text:
+    val root = "build/test_fixtures/jit-facade-default-{tag}-{getpid()}-{time_now_unix_micros()}"
+    expect(dir_create_all(root + "/src/pkg")).to_equal(true)
+    expect(write_file(root + "/src/pkg/owner.spl", """pub fn owner_value(x: i64) -> i64:
+    x + 1
+pub fn owner_other(x: i64) -> i64:
+    x + 2
+""")).to_equal(true)
+    expect(write_file(root + "/src/pkg/good_facade.spl", """export use pkg.owner.{owner_value, owner_other as facade_other}
+""")).to_equal(true)
+    expect(write_file(root + "/src/pkg/bad_facade.spl", """export use pkg.owner.{owner_value, zzz_absent_default_probe}
+""")).to_equal(true)
+    root
+
+fn run_main(tag: text, env_args: [text], source: text) -> (text, text, i64):
+    val root = stage_package(tag)
+    expect(write_file(root + "/src/main.spl", source)).to_equal(true)
+    var args = env_args
+    args.push(simple_binary())
+    args.push("run")
+    args.push("--mode=jit")
+    args.push(root + "/src/main.spl")
+    val (out, err, code) = process_run_timeout("env", args, 300000)
+    val _ = dir_remove_all(root)
+    (out, err, code)
+
+describe "facade re-export check leaves valid programs and the default lane alone":
+    # @manual scenario evidence
+
+    it "a fully provided facade runs under strict use":
+        # @req: REQ-SSPEC-UNIT
+        val src = """use pkg.good_facade.{owner_value, facade_other}
+
+fn main():
+    print(owner_value(1) + facade_other(1))
+"""
+        val (stdout, stderr, code) = run_main("good", ["SIMPLE_STRICT_USE=1"], src)
+        expect(code).to_equal(0)
+        expect(stdout.contains("5")).to_equal(true)
+        expect((stdout + stderr).contains("does not provide it")).to_equal(false)
+
+    it "without the strict switch an absent re-export warns and still runs":
+        # @req: REQ-SSPEC-UNIT
+        val src = """use pkg.bad_facade.{owner_value}
+
+fn main():
+    print(owner_value(1))
+"""
+        val (stdout, stderr, code) = run_main("warn", ["-u", "SIMPLE_STRICT_USE", "-u", "SIMPLE_NO_DEPRECATED_WARNINGS"], src)
+        expect(code).to_equal(0)
+        expect(stdout.contains("2")).to_equal(true)
+        expect(stderr.contains("[use-warning]")).to_equal(true)
+        expect(stderr.contains("zzz_absent_default_probe")).to_equal(true)
