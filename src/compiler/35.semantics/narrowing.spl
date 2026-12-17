@@ -123,10 +123,16 @@ pub fn analyze_condition(cond: HirExpr, type_lookup: fn(i64) -> HirType?) -> [Na
         cond: The condition expression to analyze
         type_lookup: Function to look up the type of a symbol by its ID
     """
+    analyze_condition_with_nil_policy(cond, type_lookup, fn(_: i64) -> bool: false)
+
+pub fn analyze_condition_with_nil_policy(cond: HirExpr, type_lookup: fn(i64) -> HirType?, allow_named_nil: fn(i64) -> bool) -> [NarrowingFact]:
+    """Analyze a condition expression, optionally allowing `NamedVar != nil`
+    narrowing for synthetic `if val` / `.?` locals whose absence was already
+    normalized from `None` to `nil`."""
     match cond.kind:
         # x != nil  =>  x is narrowed from T? to T
         case Binary(op, left, right):
-            _analyze_binary_condition(op, left, right, cond.span, type_lookup)
+            _analyze_binary_condition(op, left, right, cond.span, type_lookup, allow_named_nil)
 
         # x.?  =>  x is non-nil
         case ExistsCheck(base):
@@ -140,7 +146,7 @@ pub fn analyze_condition(cond: HirExpr, type_lookup: fn(i64) -> HirType?) -> [Na
         case Unary(op, operand):
             match op:
                 case Not:
-                    _negate_condition_facts(analyze_condition(operand, type_lookup))
+                    _negate_condition_facts(analyze_condition_with_nil_policy(operand, type_lookup, allow_named_nil))
                 case _: []
 
         # Bare variable (truthiness check)
@@ -149,16 +155,16 @@ pub fn analyze_condition(cond: HirExpr, type_lookup: fn(i64) -> HirType?) -> [Na
 
         case _: []
 
-fn _analyze_binary_condition(op: HirBinOp, left: HirExpr, right: HirExpr, span: Span, type_lookup: fn(i64) -> HirType?) -> [NarrowingFact]:
+fn _analyze_binary_condition(op: HirBinOp, left: HirExpr, right: HirExpr, span: Span, type_lookup: fn(i64) -> HirType?, allow_named_nil: fn(i64) -> bool) -> [NarrowingFact]:
     """Analyze a binary condition for narrowing facts."""
     match op:
         # x != nil  or  nil != x
         case NotEq:
-            _analyze_neq(left, right, span, type_lookup)
+            _analyze_neq(left, right, span, type_lookup, allow_named_nil)
 
         # x == nil  or  nil == x
         case Eq:
-            _analyze_eq(left, right, span, type_lookup)
+            _analyze_eq(left, right, span, type_lookup, allow_named_nil)
 
         # x is Type
         case Is:
@@ -170,8 +176,8 @@ fn _analyze_binary_condition(op: HirBinOp, left: HirExpr, right: HirExpr, span: 
 
         # a and b  =>  combine facts from both
         case And:
-            val left_facts = analyze_condition(left, type_lookup)
-            val right_facts = analyze_condition(right, type_lookup)
+            val left_facts = analyze_condition_with_nil_policy(left, type_lookup, allow_named_nil)
+            val right_facts = analyze_condition_with_nil_policy(right, type_lookup, allow_named_nil)
             _combine_facts(left_facts, right_facts)
 
         case _: []
@@ -184,21 +190,29 @@ fn _narrowable_symbol_id(e: HirExpr) -> i64:
         case NamedVar(symbol, _): symbol.id
         case _: -1
 
-fn _analyze_neq(left: HirExpr, right: HirExpr, span: Span, type_lookup: fn(i64) -> HirType?) -> [NarrowingFact]:
+fn _analyze_neq(left: HirExpr, right: HirExpr, span: Span, type_lookup: fn(i64) -> HirType?, allow_named_nil: fn(i64) -> bool) -> [NarrowingFact]:
     """Analyze x != nil or nil != x for narrowing.
 
-    Only a `Var` operand narrows; the lowered `NamedVar` spelling is left
-    unnarrowed on purpose: in compiled Simple `None == nil` is false, so a
-    nil comparison is not a presence guard for a None-producing value. Use
-    `x.?` / `x.is_none()` / `x.is_some()` (owner rule: never widen nil)."""
+    Only a `Var` operand (or a `NamedVar` explicitly approved by
+    `allow_named_nil`, i.e. an `if val` / `.?` local) narrows: in compiled
+    Simple `None == nil` is false, so a nil comparison is not a presence guard
+    for a None-producing value. Use `x.?` / `x.is_none()` / `x.is_some()`."""
     match (left.kind, right.kind):
         case (Var(symbol), NilLit):
             _make_nil_check_fact(symbol.id, span, false, type_lookup)
         case (NilLit, Var(symbol)):
             _make_nil_check_fact(symbol.id, span, false, type_lookup)
+        case (NamedVar(symbol, _), NilLit):
+            if allow_named_nil(symbol.id):
+                return _make_nil_check_fact(symbol.id, span, false, type_lookup)
+            []
+        case (NilLit, NamedVar(symbol, _)):
+            if allow_named_nil(symbol.id):
+                return _make_nil_check_fact(symbol.id, span, false, type_lookup)
+            []
         case _: []
 
-fn _analyze_eq(left: HirExpr, right: HirExpr, span: Span, type_lookup: fn(i64) -> HirType?) -> [NarrowingFact]:
+fn _analyze_eq(left: HirExpr, right: HirExpr, span: Span, type_lookup: fn(i64) -> HirType?, allow_named_nil: fn(i64) -> bool) -> [NarrowingFact]:
     """Analyze x == nil or nil == x for narrowing.
 
     When x == nil is true, x is known to be nil in the then-branch.
@@ -210,6 +224,14 @@ fn _analyze_eq(left: HirExpr, right: HirExpr, span: Span, type_lookup: fn(i64) -
             _make_nil_check_fact(symbol.id, span, true, type_lookup)
         case (NilLit, Var(symbol)):
             _make_nil_check_fact(symbol.id, span, true, type_lookup)
+        case (NamedVar(symbol, _), NilLit):
+            if allow_named_nil(symbol.id):
+                return _make_nil_check_fact(symbol.id, span, true, type_lookup)
+            []
+        case (NilLit, NamedVar(symbol, _)):
+            if allow_named_nil(symbol.id):
+                return _make_nil_check_fact(symbol.id, span, true, type_lookup)
+            []
         case _: []
 
 fn _analyze_option_probe_call(receiver: HirExpr, method: text, arg_count: i64, span: Span, type_lookup: fn(i64) -> HirType?) -> [NarrowingFact]:
@@ -559,6 +581,25 @@ fn _enum_some_has_irrefutable_payload(payload: HirPatternPayload?) -> bool:
             val payload_patterns: [HirPattern] = patterns
             if payload_patterns.len() == 0:
                 return false
+            for pat in payload_patterns:
+                if not _pattern_is_irrefutable(pat):
+                    return false
+            true
+        case Some(HirPatternPayload.Struct(fields)):
+            val payload_fields: [(text, HirPattern)] = fields
+            for field_entry in payload_fields:
+                if not _pattern_is_irrefutable(field_entry.1):
+                    return false
+            true
+
+pub fn pattern_is_irrefutable(pat: HirPattern) -> bool:
+    _pattern_is_irrefutable(pat)
+
+pub fn enum_payload_is_irrefutable(payload: HirPatternPayload?) -> bool:
+    match payload:
+        case None: true
+        case Some(HirPatternPayload.Tuple(patterns)):
+            val payload_patterns: [HirPattern] = patterns
             for pat in payload_patterns:
                 if not _pattern_is_irrefutable(pat):
                     return false
