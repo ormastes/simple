@@ -428,16 +428,63 @@ jobs:
             disk_floor_kb=${LADDER_DISK_FLOOR_KB:-2097152}
             # Thrash guards. The floor above adds SwapFree, so beside the ~50 GiB
             # swap file it stays above 50 GiB and cannot fire before the runner is
-            # starved and lost. Healthy lanes peaked at 3.9 GiB of swap in use.
+            # starved and lost. Healthy lanes peaked at 3.9 GiB of swap in use
+            # and mem_full_avg60=4.08 (run 49861825675). Isolate the build tree
+            # inside a cgroup v2 scope when systemd-run is available so ~1.8 GiB
+            # stays reserved for Runner.Listener, SSH, and this watchdog.
+            # Keep MemorySwapMax (10G) above swap_ceiling_kb (8 GiB) so the
+            # watchdog records mem-kill.txt before the cgroup OOM killer fires.
             # doc/08_tracking/bug/phase_ladder_linux_runner_lost_unseen_log_block_2026-12-16.md
-            swap_ceiling_kb=${LADDER_SWAP_CEILING_KB:-16777216}
-            psi_full60_ceiling=${LADDER_MEM_PSI_FULL60_CEILING:-50}
-            echo "phase-ladder: Linux build has ${build_seconds}s before diagnostic retention"
-            python3 scripts/bootstrap/phase-ladder-linux-deadline.py \
-              "$LINUX_BUILD_DEADLINE" build/ladder/evidence/linux-build-deadline.env \
-              sh scripts/bootstrap/phase-ladder-step.shs "${{ matrix.platform }}" \
-              build/ladder/in build/ladder/out "${{ steps.build_jobs.outputs.count }}" \
-              > build/ladder/evidence/step.log 2>&1 &
+            swap_ceiling_kb=${LADDER_SWAP_CEILING_KB:-8388608}
+            psi_full60_ceiling=${LADDER_MEM_PSI_FULL60_CEILING:-25}
+            psi_kill=${LADDER_MEM_PSI_KILL:-1}
+            cgroup_mem_high=${LADDER_CGROUP_MEM_HIGH:-12G}
+            cgroup_mem_max=${LADDER_CGROUP_MEM_MAX:-13800M}
+            cgroup_swap_max=${LADDER_CGROUP_SWAP_MAX:-10G}
+            cgroup_mode=none
+            if [ "${LADDER_LINUX_CGROUP_SCOPE:-1}" = "1" ] && command -v systemd-run >/dev/null 2>&1; then
+              if systemd-run --user --scope --quiet \
+                  -p "MemoryHigh=$cgroup_mem_high" -p "MemoryMax=$cgroup_mem_max" \
+                  -p "MemorySwapMax=$cgroup_swap_max" true >/dev/null 2>&1; then
+                cgroup_mode=user
+              elif command -v sudo >/dev/null 2>&1 && sudo -n -E env "PATH=$PATH" "HOME=$HOME" systemd-run \
+                  --uid="$(id -u)" --gid="$(id -g)" --scope --quiet \
+                  -p "MemoryHigh=$cgroup_mem_high" -p "MemoryMax=$cgroup_mem_max" \
+                  -p "MemorySwapMax=$cgroup_swap_max" true >/dev/null 2>&1; then
+                cgroup_mode=sudo
+              fi
+            fi
+            echo "phase-ladder: Linux build has ${build_seconds}s before diagnostic retention (cgroup_scope=$cgroup_mode high=$cgroup_mem_high max=$cgroup_mem_max swap_max=$cgroup_swap_max)"
+            case "$cgroup_mode" in
+              user)
+                systemd-run --user --scope --quiet \
+                  -p "MemoryHigh=$cgroup_mem_high" -p "MemoryMax=$cgroup_mem_max" \
+                  -p "MemorySwapMax=$cgroup_swap_max" \
+                  python3 scripts/bootstrap/phase-ladder-linux-deadline.py \
+                    "$LINUX_BUILD_DEADLINE" build/ladder/evidence/linux-build-deadline.env \
+                    sh scripts/bootstrap/phase-ladder-step.shs "${{ matrix.platform }}" \
+                    build/ladder/in build/ladder/out "${{ steps.build_jobs.outputs.count }}" \
+                    > build/ladder/evidence/step.log 2>&1 &
+                ;;
+              sudo)
+                sudo -n -E env "PATH=$PATH" "HOME=$HOME" systemd-run \
+                  --uid="$(id -u)" --gid="$(id -g)" --scope --quiet \
+                  -p "MemoryHigh=$cgroup_mem_high" -p "MemoryMax=$cgroup_mem_max" \
+                  -p "MemorySwapMax=$cgroup_swap_max" \
+                  python3 scripts/bootstrap/phase-ladder-linux-deadline.py \
+                    "$LINUX_BUILD_DEADLINE" build/ladder/evidence/linux-build-deadline.env \
+                    sh scripts/bootstrap/phase-ladder-step.shs "${{ matrix.platform }}" \
+                    build/ladder/in build/ladder/out "${{ steps.build_jobs.outputs.count }}" \
+                    > build/ladder/evidence/step.log 2>&1 &
+                ;;
+              *)
+                python3 scripts/bootstrap/phase-ladder-linux-deadline.py \
+                  "$LINUX_BUILD_DEADLINE" build/ladder/evidence/linux-build-deadline.env \
+                  sh scripts/bootstrap/phase-ladder-step.shs "${{ matrix.platform }}" \
+                  build/ladder/in build/ladder/out "${{ steps.build_jobs.outputs.count }}" \
+                  > build/ladder/evidence/step.log 2>&1 &
+                ;;
+            esac
             bpid=$!
             tail -n +1 -F build/ladder/evidence/step.log 2>/dev/null &
             tpid=$!
@@ -482,10 +529,10 @@ jobs:
                 echo "$line" >> "$mem_log"
                 { echo "=== $(date -u +%H:%M:%S)"; cat /proc/meminfo; df -h / /mnt 2>/dev/null || df -h /; } >> build/ladder/evidence/meminfo.log
                 echo "[mem] $line"
-                # A lost runner never uploads its last (<= 2 MiB) log block, so the
-                # samples before the loss are not in the job log. Annotations take
-                # another route: note each doubling of swap use (1, 2, 4 ... GiB).
+                # Emit plain [mem-pressure] lines before ::notice/::warning so GitHub's
+                # workflow-command stripper never removes pressure evidence from uploaded blocks.
                 if [ "$swap_used" -ge "$note_kb" ]; then
+                  echo "[mem-pressure] swap_used_kb=$swap_used (>= $note_kb) unit=$unit avail_kb=$avail build_rss_kb=$rss build_swap_kb=$swp mem_full_avg10=$memp10 mem_full_avg60=$memp60 top=[$top]"
                   echo
                   echo "::notice title=phase-ladder memory pressure::swap_used_kb=$swap_used (>= $note_kb) unit=$unit avail_kb=$avail build_rss_kb=$rss build_swap_kb=$swp mem_full_avg10=$memp10 mem_full_avg60=$memp60 top=[$top]"
                   while [ "$swap_used" -ge "$note_kb" ]; do note_kb=$((note_kb * 2)); done
@@ -493,12 +540,14 @@ jobs:
                 why=""
                 [ "$head" -lt "$floor_kb" ] && why="MemAvailable+SwapFree=${head} kB < floor ${floor_kb} kB"
                 [ "$swap_used" -gt "$swap_ceiling_kb" ] && why="${why:+$why; }swap used=${swap_used} kB > ceiling ${swap_ceiling_kb} kB"
-                # ponytail: PSI is log-only until a rung records a calibrated full avg60 (never logged before);
-                # a kill here would turn a surviving deadline exit into cache_save_safe=false. Promote to a kill trigger once measured.
-                if [ "$psi60" -ge "$psi_full60_ceiling" ] && [ -z "${psi_noted:-}" ]; then
-                  psi_noted=1
-                  echo
-                  echo "::warning title=phase-ladder memory pressure::memory pressure full avg60=${memp60} >= ${psi_full60_ceiling} (log-only) unit=$unit swap_used_kb=$swap_used"
+                if [ "$psi60" -ge "$psi_full60_ceiling" ]; then
+                  if [ -z "${psi_noted:-}" ]; then
+                    psi_noted=1
+                    echo "[mem-pressure] memory pressure full avg60=${memp60} >= ${psi_full60_ceiling} unit=$unit swap_used_kb=$swap_used"
+                    echo
+                    echo "::warning title=phase-ladder memory pressure::memory pressure full avg60=${memp60} >= ${psi_full60_ceiling} unit=$unit swap_used_kb=$swap_used"
+                  fi
+                  [ "$psi_kill" = "1" ] && why="${why:+$why; }memory pressure full avg60=${memp60} >= ceiling ${psi_full60_ceiling}"
                 fi
                 [ "${root_free:-0}" -lt "$disk_floor_kb" ] && why="${why:+$why; }root fs free=${root_free} kB < floor ${disk_floor_kb} kB"
                 if [ -n "$why" ]; then
@@ -508,7 +557,14 @@ jobs:
                   df -h >> build/ladder/evidence/mem-kill.txt
                   du -xsh build/ladder/* "$HOME"/.cache 2>/dev/null >> build/ladder/evidence/mem-kill.txt
                   ps -eo pid,pgid,rss,vsz,etimes,args --sort=-rss | head -40 >> build/ladder/evidence/mem-kill.txt
-                  kill -TERM "$bpid" 2>/dev/null || true
+                  if [ "$cgroup_mode" = "sudo" ]; then
+                    sudo -n kill -TERM "$bpid" 2>/dev/null || true
+                    for p in $(ps -eo pid=,ppid= | awk -v parent="$bpid" '$2 == parent { print $1 }'); do
+                      kill -TERM "$p" 2>/dev/null || true
+                    done
+                  else
+                    kill -TERM "$bpid" 2>/dev/null || true
+                  fi
                   break
                 fi
                 sleep 10

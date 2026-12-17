@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Accept explicit native tools; worker execution and hardware I/O stay separate."""
 import argparse
+import ctypes
+from ctypes import wintypes
 import hashlib
 import importlib.util
 import json
@@ -25,6 +27,88 @@ SPEC.loader.exec_module(protocol)
 require = protocol.require
 WORKSPACE = Path(__file__).resolve().parents[2]
 CREATION_FLAGS = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+
+
+class _WindowsKillOnCloseJob:
+    """Bind a Windows child process tree to a kill-on-close Job Object."""
+
+    def __init__(self):
+        self.handle = None
+        if os.name != "nt":
+            return
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.SetInformationJobObject.argtypes = [
+            wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        kernel32.SetInformationJobObject.restype = wintypes.BOOL
+        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+        kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        kernel32.TerminateJobObject.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        self._kernel32 = kernel32
+        handle = kernel32.CreateJobObjectW(None, None)
+        if not handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        self.handle = handle
+        try:
+            class _IoCounters(ctypes.Structure):
+                _fields_ = [("ReadOperationCount", ctypes.c_uint64),
+                            ("WriteOperationCount", ctypes.c_uint64),
+                            ("OtherOperationCount", ctypes.c_uint64),
+                            ("ReadTransferCount", ctypes.c_uint64),
+                            ("WriteTransferCount", ctypes.c_uint64),
+                            ("OtherTransferCount", ctypes.c_uint64)]
+
+            class _BasicLimitInfo(ctypes.Structure):
+                _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64),
+                            ("PerJobUserTimeLimit", ctypes.c_int64),
+                            ("LimitFlags", wintypes.DWORD),
+                            ("MinimumWorkingSetSize", ctypes.c_size_t),
+                            ("MaximumWorkingSetSize", ctypes.c_size_t),
+                            ("ActiveProcessLimit", wintypes.DWORD),
+                            ("Affinity", ctypes.c_size_t),
+                            ("PriorityClass", wintypes.DWORD),
+                            ("SchedulingClass", wintypes.DWORD)]
+
+            class _ExtendedLimitInfo(ctypes.Structure):
+                _fields_ = [("BasicLimitInformation", _BasicLimitInfo),
+                            ("IoInfo", _IoCounters),
+                            ("ProcessMemoryLimit", ctypes.c_size_t),
+                            ("JobMemoryLimit", ctypes.c_size_t),
+                            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                            ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+            info = _ExtendedLimitInfo()
+            info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            ok = kernel32.SetInformationJobObject(
+                handle, _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                ctypes.byref(info), ctypes.sizeof(info))
+            if not ok:
+                raise ctypes.WinError(ctypes.get_last_error())
+        except Exception:
+            self.close()
+            raise
+
+    def assign(self, process):
+        if not self.handle:
+            return False
+        return bool(self._kernel32.AssignProcessToJobObject(
+            self.handle, wintypes.HANDLE(int(process._handle))))
+
+    def terminate(self, exit_code=1):
+        if not self.handle:
+            return False
+        return bool(self._kernel32.TerminateJobObject(self.handle, exit_code))
+
+    def close(self):
+        if self.handle:
+            self._kernel32.CloseHandle(self.handle)
+            self.handle = None
 SCOPES = {
     "simple_interpreter": "standalone forced interpreter product; native execution, mode receipt, conflicts and parser errors; no full CLI or BDD admission",
     "t32_mcp_server": "native application readiness/options wrapper only; no MCP transport or hardware claim",
@@ -97,41 +181,64 @@ class Evidence:
         # Files retain unmodified output and cannot deadlock on a full pipe.
         with record.with_suffix(".stdout").open("wb") as stdout, \
                 record.with_suffix(".stderr").open("wb") as stderr:
-            process = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                stdout=stdout, stderr=stderr, creationflags=CREATION_FLAGS,
-                start_new_session=os.name != "nt")
+            job = None
+            job_assigned = False
             timed_out = False
             cleanup_failures = []
             try:
-                process.wait(timeout=self.timeout if timeout is None else timeout)
-            except subprocess.TimeoutExpired:
-                timed_out = True
+                if os.name == "nt":
+                    try:
+                        job = _WindowsKillOnCloseJob()
+                    except Exception:
+                        job = None
+                process = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                    stdout=stdout, stderr=stderr, creationflags=CREATION_FLAGS,
+                    start_new_session=os.name != "nt")
+                if job is not None:
+                    try:
+                        job_assigned = job.assign(process)
+                    except Exception:
+                        job_assigned = False
                 try:
-                    if os.name == "nt":
-                        taskkill = Path(os.environ["SystemRoot"]) / "System32/taskkill.exe"
-                        cleanup = subprocess.run([str(taskkill), "/PID", str(process.pid), "/T", "/F"],
-                            stdout=stderr, stderr=stderr, creationflags=CREATION_FLAGS, timeout=5)
-                        if cleanup.returncode != 0:
-                            cleanup_failures.append("owned process-tree cleanup exit=" + str(cleanup.returncode))
-                    else:
+                    process.wait(timeout=self.timeout if timeout is None else timeout)
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+                    try:
+                        if os.name == "nt":
+                            job_terminated = False
+                            if job_assigned and job is not None:
+                                try:
+                                    job_terminated = job.terminate(1)
+                                except Exception as failure:
+                                    cleanup_failures.append("job terminate: " + repr(failure))
+                            if not job_terminated:
+                                taskkill = os.path.join(os.environ["SystemRoot"], "System32", "taskkill.exe")
+                                cleanup = subprocess.run([taskkill, "/PID", str(process.pid), "/T", "/F"],
+                                    stdout=stderr, stderr=stderr, creationflags=CREATION_FLAGS, timeout=5)
+                                if cleanup.returncode != 0:
+                                    cleanup_failures.append("owned process-tree cleanup exit=" + str(cleanup.returncode))
+                        else:
+                            try:
+                                os.killpg(process.pid, signal.SIGKILL)
+                            except ProcessLookupError:
+                                pass
+                    except Exception as failure:
+                        cleanup_failures.append("owned process-tree cleanup: " + repr(failure))
+                    finally:
+                        # Tree cleanup may itself time out or fail. Always attempt
+                        # to terminate/reap the direct child within a finite bound.
                         try:
-                            os.killpg(process.pid, signal.SIGKILL)
-                        except ProcessLookupError:
-                            pass
-                except Exception as failure:
-                    cleanup_failures.append("owned process-tree cleanup: " + repr(failure))
-                finally:
-                    # Tree cleanup may itself time out or fail. Always attempt
-                    # to terminate/reap the direct child within a finite bound.
-                    try:
-                        if process.poll() is None:
-                            process.kill()
-                    except Exception as failure:
-                        cleanup_failures.append("direct child kill: " + repr(failure))
-                    try:
-                        process.wait(timeout=5)
-                    except Exception as failure:
-                        cleanup_failures.append("direct child wait: " + repr(failure))
+                            if process.poll() is None:
+                                process.kill()
+                        except Exception as failure:
+                            cleanup_failures.append("direct child kill: " + repr(failure))
+                        try:
+                            process.wait(timeout=5)
+                        except Exception as failure:
+                            cleanup_failures.append("direct child wait: " + repr(failure))
+            finally:
+                if job is not None:
+                    job.close()
         record.with_suffix(".exit.sdn").write_text(
             "exit_status: " + (str(process.returncode) if process.returncode is not None else "null")
             + f"\ntimed_out: {str(timed_out).lower()}\n"
