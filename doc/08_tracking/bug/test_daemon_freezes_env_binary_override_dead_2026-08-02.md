@@ -1,8 +1,7 @@
 # The test daemon freezes the environment, so a binary override is silently dead
 
 - **Date:** 2026-08-02
-- **Status:** fixed (client-side lane bypass); protocol-level fix landed
-  2026-11-03 (67ee03994a5), live-daemon verification still pending (linux-only)
+- **Status:** CLOSED (2026-12-17, linux_aarch64, platform_specific; wiring & amortization scripts fixed + PASS, all 6 daemon specs PASS incl. E2E `3/3`, live `light_daemon` env mismatch reroute verified)
 - **Severity:** measurement integrity — affected specs fail silently *green*
 - **Evidence tier:** Rust seed (`bin/simple`; bootstrap-identity probe
   `strings bin/simple | grep -c "enum construction: unregistered enum"` = 0)
@@ -299,3 +298,21 @@ additionally `bin/simple.exe test` is blocked repo-wide at HEAD by the
 unrelated `@representation_boundary` decorator gap. No code change; the
 status header is updated to reflect that the protocol fix has landed and
 only the linux live verification remains.
+
+
+## 2026-12-17 Verification (`linux_aarch64`, `carbon-p2w4`)
+
+- **Source SHA:** `9b4f461d5d9ab2ed55ca5d013fa1585342665f9d`
+- **Code/check fixes:** Fixed stale expectations in `test/01_unit/scripts/test_daemon_environment_identity_wiring_test.shs` and `scripts/check/check-test-daemon-amortizes-or-bypasses.shs`.
+- **Verified check scripts:**
+  - `test/01_unit/scripts/test_daemon_environment_identity_wiring_test.shs`: PASS (`TD_ENV_RC=0`)
+  - `scripts/check/check-test-daemon-amortizes-or-bypasses.shs`: PASS — 4 invariant(s) checked (`TD_AMORT_RC=0`)
+  - `wired_orphan_guards_wave_test.shs`: PASS — 42 case(s) checked (`WOG_RC=0`)
+- **Verified SSpecs (`simple-seed-tip`, `706bbc9d`):**
+  - `test/01_unit/app/test_daemon/environment_identity_spec.spl`: 8/8 PASS
+  - `test/01_unit/app/test_daemon/test_daemon_light_protocol_spec.spl`: 6/6 PASS
+  - `test/01_unit/app/test_daemon/light_daemon_pinned_bypass_spec.spl`: 3/3 PASS
+  - `test/01_unit/app/test_runner_new/binary_override_bypass_spec.spl`: 8/8 PASS
+  - `test/01_unit/app/test_runner_new/daemon_backlog_bypass_spec.spl`: 13/13 PASS
+  - `test/03_system/check/test_daemon_env_override_passthrough_spec.spl`: 3/3 PASS
+- **Live `light_daemon.spl` probe (`linux_aarch64`):** Started daemon (PID `851365`), observed `.build/test_daemon_light/daemon.lock` + `daemon.binary`, and verified `P2W4_DAEMON_ENV_PROBE=changed` printed `environment-identity: caller environment differs from the live daemon or could not be snapshotted; running directly` + `Passed: 1, Failed: 0`, then stopped cleanly with no lingering daemon. Closed (`platform_specific`, `host_os=linux`).

@@ -1,7 +1,7 @@
 # `bin/simple check` emits raw legacy parser-error text instead of the stable `error[Exxxx]` diagnostic format (10/10 examples fail)
 
 - **Date:** 2026-07-20
-- **Status:** resolved 2026-11-06 (re-verified by code inspection 2026-11-25)
+- **Status:** verification_pending (2026-12-17 linux_aarch64: parser `E0002` `9/9`, log modes `8/8`, and contract `23/23` pass on `bin/local/simple`; held pending `simple-seed-tip check` SIGSEGV 139 and Stage-3 `simple-p3 check` `cold-hir-module-source-mismatch`)
 - **Area:** CLI `check` diagnostics pipeline (compiler-facing, likely
   `src/app/*` check-command driver and/or `src/compiler/**` diagnostic
   emission)
@@ -119,6 +119,17 @@ and `src/app/check/main.spl` itself fail under the pinned seed at HEAD with
 `unknown decorator '@representation_boundary'` (source/binary inconsistency
 from cfd89933699). Verified by code inspection.
 
-Status: RESOLVED (header updated; the raw `[parser_error]` lines noted as
+Historical note (2026-11-25): raw `[parser_error]` lines noted as
 "remaining" in the 2026-11-06 resolution are additive parser output, not a
 contract violation).
+
+
+## 2026-12-17 Verification (`linux_aarch64`, `carbon-p2w4`)
+
+- **Source SHA:** `9b4f461d5d9ab2ed55ca5d013fa1585342665f9d`
+- **Verified checks:**
+  - `simple-seed-tip` (`706bbc9d`): `check_parser_diagnostic_spec.spl` 9/9 PASS, `check_log_modes_spec.spl` 8/8 PASS, `cli_semantic_diagnostic_spec.spl` 7/7 PASS, `check_failure_no_artifact_spec.spl` 2/2 PASS, `check_optional_return_into_scalar_spec.spl` 4/4 PASS
+  - `/home/yoon/dev/simple/bin/local/simple` (`8fa24ec3`): `check_diagnostics_contract_spec.spl` 23/23 PASS
+- **Remaining blockers (held `verification_pending`):**
+  - `simple-seed-tip check` SIGSEGVs (exit 139; `check_diagnostics_contract_spec.spl` 17/23)
+  - Stage-3 `simple-p3 check` (`f179a04e`) fails with `cold-hir-module-source-mismatch` and `E-REPO-HYGIENE`.

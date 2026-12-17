@@ -1,0 +1,66 @@
+"""Reproducer spec for seed_jit_lsu64_load_lowering_forces_interpreter_2026-07-22."""
+use std.spec.{describe, it, expect, skip}
+use std.spec.step
+use std.hardware.rv64gc_rtl.pkg.{FUNCT3_LB, FUNCT3_LH, FUNCT3_LW, FUNCT3_LD, FUNCT3_LBU, FUNCT3_LHU, FUNCT3_LWU}
+use std.hardware.rv64gc_rtl.lsu.{lsu64_load}
+use std.hardware.rv64gc_rtl.core.{core64_init, core64_combinational, core64_update}
+use std.hardware.rv64gc_rtl.{regfile64_read_one}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.nogc_sync_mut.env.platform.{is_windows}
+use std.nogc_sync_mut.io.file_ops.{file_exists}
+use std.nogc_sync_mut.io.env_ops.{cwd}
+use std.env.variables.{env_get}
+
+val CLI_RUN_TIMEOUT_MS: i64 = 120000
+val CLI_RUN_MAX_OUT: i64 = 16777216
+
+fn _repo_root() -> text:
+    cwd().replace("\\", "/")
+
+val SEED_BIN_DEFAULT = _repo_root() + "/src/compiler_rust/target/bootstrap/simple" + (if is_windows(): ".exe" else: "")
+val _env_seed_bin = env_get("SIMPLE_SEED_CLOSURE_BIN")
+val SEED_BIN = if _env_seed_bin != "": _env_seed_bin else: SEED_BIN_DEFAULT
+
+fn _seed_it(name: text, block: fn()):
+    if file_exists(SEED_BIN):
+        it(name, block)
+    else:
+        skip(name, "seed binary not present at " + SEED_BIN)
+
+describe "seed_jit_lsu64_load_lowering_forces_interpreter (reproducer)":
+    it "resolves cross-module lsu64_load and executes LW through core64 combinational datapath":
+        step("Call lsu64_load across module boundary for LW sign extension and LBU zero extension")
+        expect(lsu64_load(0x000000008000002Au32 as i64, FUNCT3_LW)).to_equal(-2147483606)
+        expect(lsu64_load(0x80, FUNCT3_LBU)).to_equal(0x80)
+        step("Run core64 SW/LW round-trip that exercises core.spl -> lsu64_load")
+        val prog = [0x02A00093u32, 0x04102023u32, 0x04002303u32, 0x0000006Fu32]
+        var st = core64_init(0)
+        var mem64: i64 = -1
+        var step_idx = 0
+        while step_idx < 10:
+            val idx = st.pc / 4
+            var insn: u32 = 0x0000006Fu32
+            if idx >= 0 and idx < 4:
+                insn = prog[idx]
+            var comb = core64_combinational(st, insn, 0, st.rf)
+            if comb.dmem_re:
+                comb = core64_combinational(st, insn, mem64, st.rf)
+            if comb.dmem_we:
+                mem64 = comb.dmem_wdata
+            st = core64_update(st, insn, comb, comb.a0_val, comb.a1_val)
+            step_idx = step_idx + 1
+        expect(regfile64_read_one(st.rf, 6)).to_equal(42)
+
+    _seed_it "runs core64_probe.spl under SIMPLE_JIT_STRICT_ALL=1 with zero lsu64_load error":
+        step("Execute core64_probe.spl via seed JIT strict mode")
+        val repo = _repo_root()
+        val (shell, shell_args) = if is_windows():
+            val env_sh = env_get("ComSpec")
+            val sh = if env_sh != "": env_sh else: "cmd.exe"
+            (sh, ["/d", "/c", "cd /d " + repo + " && set SIMPLE_TIMEOUT_SECONDS=&& set SIMPLE_JIT_STRICT_ALL=1&& " + SEED_BIN + " run test/01_unit/lib/hardware/rv64gc_rtl/core64_probe.spl"])
+        else:
+            ("/bin/sh", ["-c", "cd \"" + repo + "\" && env -u SIMPLE_TIMEOUT_SECONDS SIMPLE_JIT_STRICT_ALL=1 \"" + SEED_BIN + "\" run test/01_unit/lib/hardware/rv64gc_rtl/core64_probe.spl"])
+        val (out, err, code) = process_run_bounded(shell, shell_args, CLI_RUN_TIMEOUT_MS, CLI_RUN_MAX_OUT)
+        expect(code).to_equal(0)
+        expect(out).to_contain("CORE64 PROBE: ALL PASS")
+        expect(err.contains("Unknown variable: lsu64_load")).to_equal(false)

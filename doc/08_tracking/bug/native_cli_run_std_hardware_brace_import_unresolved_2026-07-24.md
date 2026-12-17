@@ -3,7 +3,7 @@
 - **Date:** 2026-07-24
 - **Severity:** high (breaks `bin/simple run` for hardware probes when seed
   delegation is not taken)
-- **Status:** resolved — fixed in source by `4b88aebf00b` (2026-08-21); re-verified 2026-11-07 (seed-driven pipeline) and 2026-11-25 (source inspection, see below)
+- **Status:** CLOSED (2026-12-17, linux_aarch64, common; fixed in source by `4b88aebf00b`; HIR `5/5`, `jtag_units` `74/74`, `jtag_debug_scenario` `4/4`, and Stage-2 LLVM ARM64 ELFs `jtag_route_probe` / `mux_probe` / `frame_probe_elf` PASS)
 
 ## Symptom
 
@@ -125,3 +125,18 @@ fails repo-wide at HEAD with `unknown decorator '@representation_boundary'`
 Both fixes from the 2026-11-07 re-verification are present at the current
 release/1.0.0 HEAD. Marking resolved; native-CLI execution remains unverified
 (no self-hosted binary on this host), same limit as the 2026-11-07 pass.
+
+
+## 2026-12-17 Verification (`linux_aarch64`, `carbon-p2w4`)
+
+- **Source SHA:** `9b4f461d5d9ab2ed55ca5d013fa1585342665f9d`
+- **Verified SSpecs (`simple-seed-tip`, `706bbc9d`):**
+  - `test/01_unit/compiler/hir/std_hardware_brace_import_hir_spec.spl`: 5/5 PASS
+  - `test/01_unit/lib/hardware/link_mux/jtag_units_spec.spl`: 74/74 PASS
+  - `test/01_unit/lib/hardware/link_mux/jtag_debug_scenario_spec.spl`: 4/4 PASS
+  - `simple-seed-tip run` on `frame_probe.spl`, `jtag_route_probe.spl`, `mux_probe.spl`, `jtag_debug_probe.spl`: exit 0 (`ALL PASS`)
+- **Stage-2 ARM64 ELFs (`stage2-admitted-9320c88e/simple --backend llvm`):**
+  - `jtag_route_probe` (sha256 `6cc8cde327e6564f64b7b3adabd9af4b6ef7f0b0b2f1dc4e592ffc0c66a2810a`): exit 0 (`JTAG ROUTE PROBE: ALL PASS`)
+  - `mux_probe` (sha256 `97418efa4619510647c5e2c2456b7644ec0c554211c76a303ae97f0f054508a3`): exit 0 (`MUX PROBE: ALL PASS`)
+  - `frame_probe_elf` (sha256 `d1f4e32c1aeec9629ae0ae65d45825d797be5b10c461459c386dddbbcc29bf8f`): exit 0 (`FRAME PROBE: ALL PASS`)
+- Closed (`common`).
