@@ -4,7 +4,7 @@ param(
     [Parameter(Mandatory)][string]$WorkspaceRoot,
     [Parameter(Mandatory)][ValidatePattern('^simple_interpreter\.[A-Za-z0-9]+$')][string]$Attempt,
     [ValidateRange(100, 30000)][int]$IntervalMilliseconds = 15000,
-    [ValidateRange(1, 2730)][int]$MaximumSeconds = 2730
+    [ValidateRange(1, 5460)][int]$MaximumSeconds = 2730
 )
 
 $ErrorActionPreference = 'Stop'

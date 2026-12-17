@@ -233,7 +233,7 @@ jobs:
         platform: ${{ fromJSON(inputs.native_msvc_only && '["windows-x86_64-msvc"]' || inputs.missing_inventory_only && '["windows-x86_64"]' || (inputs.coff_probe_only && inputs.cross_only) && '["windows-x86_64-msvc-to-mingw"]' || (inputs.ledger_probe_only || inputs.cache_admission_probe_only || inputs.coff_probe_only) && '["windows-x86_64-msvc","windows-x86_64-msvc-to-mingw"]' || (inputs.cross_only || inputs.codec_probe_only) && '["windows-x86_64-msvc-to-mingw"]' || inputs.native_gnu_only && '["windows-x86_64"]' || '["linux-x86_64","windows-x86_64","windows-x86_64-msvc","windows-x86_64-msvc-to-mingw"]') }}
         tool: ${{ fromJSON(inputs.coff_probe_only && '["coff-writer-probe"]' || inputs.missing_inventory_only && (inputs.tool == 'all' && '["t32_mcp_server","mcpgdb"]' || format('["{0}"]', inputs.tool)) || (inputs.ledger_probe_only || inputs.cache_admission_probe_only) && '["ledger-probe"]' || inputs.codec_probe_only && '["codec-probe"]' || (inputs.tool && inputs.tool != 'all') && format('["{0}"]', inputs.tool) || '["cmm_lsp","t32_mcp","t32_lsp_mcp","t32_cli","simple_mcp_server","simple_lsp_mcp_server","simple_test_runner","simple_build_runner","serial_mcp","sj"]') }}
     runs-on: ${{ startsWith(matrix.platform, 'windows-') && 'windows-latest' || 'ubuntu-latest' }}
-    timeout-minutes: ${{ inputs.missing_inventory_only && matrix.tool == 'mcpgdb' && 360 || 120 }}
+    timeout-minutes: ${{ inputs.missing_inventory_only && matrix.tool == 'mcpgdb' && 360 || 180 }}
     defaults:
       run:
         shell: bash
@@ -736,8 +736,17 @@ jobs:
             "$SELECTED_TOOL" > build/phase4-tools/evidence/tool-selection.sdn
           mkdir -p "$PWD/build/phase4-tools/tmp"
           phase4_native_attempt() {
-            local artifact=$1 tmp_root attempt build_log status=0
+            local artifact=$1 tmp_root attempt build_log attempt_timeout status=0
             shift
+            if [ -n "${PHASE4_ATTEMPT_TIMEOUT_SECONDS:-}" ]; then
+              attempt_timeout=$PHASE4_ATTEMPT_TIMEOUT_SECONDS
+            elif [ "$SELECTED_TOOL" = all ]; then
+              attempt_timeout=2700
+            elif [ "$SELECTED_TOOL" = simple_test_runner ]; then
+              attempt_timeout=3600
+            else
+              attempt_timeout=5400
+            fi
             tmp_root=$(mktemp -d "$PWD/build/phase4-tools/tmp/$artifact.XXXXXXXX") || return 125
             attempt=${tmp_root##*/}
             build_log="$PWD/build/phase4-tools/evidence/$artifact.build.log"
@@ -751,12 +760,13 @@ jobs:
             if [ "$RUNNER_OS" = Windows ] && [ "$artifact" = simple_interpreter ]; then
               local started attempt_pid sampler_pid
               started=$(date +%s) || started=0
-              TMPDIR="$tmp_root" TEMP="$tmp_root" TMP="$tmp_root" timeout 2700 "$producer" native-build "$@" \
+              TMPDIR="$tmp_root" TEMP="$tmp_root" TMP="$tmp_root" timeout "$attempt_timeout" "$producer" native-build "$@" \
                 > "$build_log" 2>&1 &
               attempt_pid=$!
               pwsh -NoProfile -File scripts/check/phase4-windows-attempt-snapshot.ps1 \
                 -MsysPid "$attempt_pid" -StartedUnixSeconds "$started" \
                 -WorkspaceRoot "$(cygpath -w "$PWD")" -Attempt "$attempt" \
+                -MaximumSeconds "$attempt_timeout" \
                 > /dev/null 2>&1 &
               sampler_pid=$!
               wait "$attempt_pid" || status=$?
@@ -767,7 +777,7 @@ jobs:
                 echo "::warning::Windows interpreter process sampling did not complete for $attempt"
               fi
             else
-              TMPDIR="$tmp_root" TEMP="$tmp_root" TMP="$tmp_root" timeout 2700 "$producer" native-build "$@" \
+              TMPDIR="$tmp_root" TEMP="$tmp_root" TMP="$tmp_root" timeout "$attempt_timeout" "$producer" native-build "$@" \
                 > "$build_log" 2>&1 || status=$?
             fi
             if ! python scripts/check/phase4-stderr-retention.py "$tmp_root" "$build_log" \
