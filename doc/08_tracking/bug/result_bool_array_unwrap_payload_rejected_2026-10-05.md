@@ -49,3 +49,17 @@ memory improvement is claimed.
 - `rc-74` LLVM `--entry-closure`: `Result<bool, text>.unwrap()`, `Result<[text], text>.unwrap()`, `Result<text, text>.unwrap()`, and `val a = pending.unwrap(); var b = a` copy isolation passed (`exit=0`, elapsed `0:33.85`, peak RSS `517616 kB`); `test/04_smoke/native_result_bool_unwrap_wrong_variant.spl` and `test/04_smoke/native_result_array_unwrap_wrong_variant.spl` both panicked with `PANIC: called \`.unwrap()\` on an Err Result` and exited `1`.
 - `test/04_smoke/native_result_bool_array_unwrap.spl` exited `4` on `rc-74` because `var first: [i64] = pending.unwrap()` aliased `pending`'s array handle (`mir_expr_kind_may_alias_place` returned `false` for `MethodCall`).
 - Patched `src/compiler/50.mir/mir_lowering_stmts.spl` (`mir_expr_kind_may_alias_place`) for `unwrap`/`unwrap_err`/`unwrap_or` on place receivers/fallbacks; `result_bool_array_unwrap_payload_reproducer_spec.spl` (3/3) and `result_bool_array_unwrap_payload_prevention_spec.spl` (4/4) PASS under `rc-74 --mode=interpreter`. Status kept `fix-implemented-verification-pending` pending next RC rebuild.
+
+
+## Closure Verification (2026-12-17, carbon-bugclose-20261217, linux_aarch64)
+
+- Status: **closed** (`fixed`) on `dd6ad615d4f`.
+- Verified post-`rc-74` `mir_lowering_stmts.spl` alias-isolation patch (`9c70898be42`) present on `dd6ad615d4f` and inside rebuilt `STAGE2` (`805680411c35`, sha256 `519d0a7279b1594d9d414a51528d97c924e265640529cd81d64221b44690dea7`).
+- `SEED` (`7822808ad2d75b96`) `--mode=interpreter`:
+  - `test/01_unit/compiler/50.mir/result_bool_array_unwrap_payload_reproducer_spec.spl`: `3/3` PASS (`rc=0`)
+  - `test/01_unit/compiler/50.mir/result_bool_array_unwrap_payload_prevention_spec.spl`: `4/4` PASS (`rc=0`)
+- `STAGE2` `native-build --backend=llvm --entry-closure`:
+  - `test/04_smoke/native_result_bool_array_unwrap.spl`: build `rc=0`, run `rc=0`, stdout `PASS result-bool-array-unwrap checks=7`
+  - `test/04_smoke/native_result_bool_unwrap_wrong_variant.spl`: build `rc=0`, panic `rc=1` (`PANIC: called '.unwrap()' on an Err Result`)
+  - `test/04_smoke/native_result_array_unwrap_wrong_variant.spl`: build `rc=0`, panic `rc=1` (`PANIC: called '.unwrap()' on an Err Result`)
+- Note: `--backend=cranelift` is unqualified on `linux_aarch64` (`BUILD-MODE-E-CAPABILITY`, `rc=2`).
