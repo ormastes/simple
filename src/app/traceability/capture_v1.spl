@@ -4,9 +4,12 @@ These sequential reads are untrusted observed inputs, not an atomic Git/index
 snapshot or a descriptor-confined filesystem view.
 """
 
-use app.io.minimal_runtime_ops.{cwd, process_run_bounded, time_now_unix_micros}
+use app.io.minimal_runtime_ops.{cwd, time_now_unix_micros}
+use std.nogc_sync_mut.io_runtime.{dir_list_optional}
 use std.nogc_sync_mut.io.file_ops.{file_is_regular_no_follow, file_read_regular_no_follow_bounded}
 use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
+use std.nogc_sync_mut.fs.host_path.{host_path_canonical}
+use std.nogc_sync_mut.glob.{glob_match}
 use std.common.base_encoding.utilities.{validated_utf8_bytes_to_text_linear}
 use std.common.crypto.sha256.{sha256_text, sha256_stream_v1_new}
 use std.common.sdn.value.{SdnValue}
@@ -128,14 +131,207 @@ fn capture_remaining_ms_v1(started: i64, budget: i64) -> i64:
     val elapsed = (now - started) / 1000
     if elapsed >= budget: 0 else: budget - elapsed
 
-fn capture_walk_v1(root: text, extra: [text], started: i64,
+struct CaptureWalkOptionsV1:
+    mindepth: i64
+    maxdepth: i64
+    has_maxdepth: bool
+    name_patterns: [text]
+    type_filter: text
+
+fn _capture_parse_nonneg_int_v1(raw: text) -> i64?:
+    if raw == "":
+        return None
+    var acc: i64 = 0
+    for b in raw.bytes():
+        val code = b as i64
+        if code < 48 or code > 57:
+            return None
+        val digit = code - 48
+        if acc > 922337203685477580 or (acc == 922337203685477580 and digit > 7):
+            return None
+        acc = acc * 10 + digit
+    Some(acc)
+
+fn _capture_walk_parse_args_v1(extra: [text]) -> Result<CaptureWalkOptionsV1, text>:
+    var mindepth: i64 = 0
+    var maxdepth: i64 = 0
+    var has_maxdepth = false
+    var name_patterns: [text] = []
+    var type_filter = ""
+    var index = 0
+    while index < extra.len():
+        val arg = extra[index]
+        if arg == "-maxdepth":
+            if index + 1 >= extra.len():
+                return Err("missing value for -maxdepth")
+            val parsed = match _capture_parse_nonneg_int_v1(extra[index + 1]):
+                case Some(v): v
+                case None: return Err("invalid -maxdepth value: " + extra[index + 1])
+            maxdepth = parsed
+            has_maxdepth = true
+            index = index + 2
+        elif arg == "-mindepth":
+            if index + 1 >= extra.len():
+                return Err("missing value for -mindepth")
+            val parsed = match _capture_parse_nonneg_int_v1(extra[index + 1]):
+                case Some(v): v
+                case None: return Err("invalid -mindepth value: " + extra[index + 1])
+            mindepth = parsed
+            index = index + 2
+        elif arg == "-name":
+            if index + 1 >= extra.len():
+                return Err("missing value for -name")
+            val pat = extra[index + 1]
+            if pat.bytes().contains(0u8):
+                return Err("invalid -name pattern")
+            name_patterns.push(pat)
+            index = index + 2
+        elif arg == "-type":
+            if index + 1 >= extra.len():
+                return Err("missing value for -type")
+            val kind = extra[index + 1]
+            if kind != "f" and kind != "d":
+                return Err("unsupported -type value: " + kind)
+            if type_filter != "" and type_filter != kind:
+                type_filter = "impossible"
+            else:
+                type_filter = kind
+            index = index + 2
+        else:
+            return Err("unsupported directory walk option: " + arg)
+    Ok(CaptureWalkOptionsV1(mindepth: mindepth, maxdepth: maxdepth,
+        has_maxdepth: has_maxdepth, name_patterns: name_patterns, type_filter: type_filter))
+
+fn _capture_walk_normalize_root_v1(root: text) -> text:
+    var norm = host_path_canonical(root)
+    while norm.byte_len() > 1 and norm.ends_with("/"):
+        if norm.byte_len() == 3 and norm[1:3] == ":/":
+            break
+        norm = norm[0:norm.byte_len() - 1]
+    while norm.starts_with("./") and norm.byte_len() > 2:
+        norm = norm[2:norm.byte_len()]
+        while norm.starts_with("/"):
+            norm = norm[1:norm.byte_len()]
+    if norm == "./" or norm == "":
+        return "."
+    norm
+
+fn _capture_walk_join_v1(parent: text, child: text) -> text:
+    if parent == "" or parent == ".":
+        return child
+    if parent.ends_with("/"):
+        return parent + child
+    parent + "/" + child
+
+fn _capture_walk_basename_v1(path: text) -> text:
+    if path == "." or path == "/":
+        return path
+    val parts = path.split("/")
+    if parts.len() == 0:
+        return path
+    val last = parts[parts.len() - 1]
+    if last == "":
+        return path
+    last
+
+fn _capture_walk_name_matches_v1(path: text, patterns: [text]) -> bool:
+    if patterns.len() == 0:
+        return true
+    val base = _capture_walk_basename_v1(path)
+    for pat in patterns:
+        if not glob_match(base, pat):
+            return false
+    true
+
+fn _capture_walk_check_budget_v1(entry: text, current_count: i64, current_bytes: i64,
+    limits: TraceCaptureLimitsV1) -> Result<i64, text>:
+    if entry.byte_len() > 4096:
+        return Err("directory enumeration returned an invalid path record")
+    val rec_bytes = if entry == ".": 2 else: entry.byte_len() + 3
+    if current_bytes + rec_bytes > limits.max_walk_bytes.value:
+        return Err("directory enumeration failed or capture exceeded its byte budget")
+    if current_count >= limits.max_files.value:
+        return Err("directory enumeration entry budget exceeded")
+    Ok(current_bytes + rec_bytes)
+
+pub fn capture_walk_v1(root: text, extra: [text], started: i64,
     limits: TraceCaptureLimitsV1) -> Result<[text], text>:
-    val remaining = capture_remaining_ms_v1(started, limits.max_capture_ms.value)
-    if remaining <= 0:
+    """Host-portable bounded directory walk without shell-outs.
+
+    Preserves find -P semantics for -maxdepth, -mindepth, -name, and -type f/d,
+    normalizing paths to forward-slash form and returning deterministic sorted order.
+    """
+    if capture_remaining_ms_v1(started, limits.max_capture_ms.value) <= 0:
         return Err("input capture time budget exceeded")
-    val (out, err, code) = process_run_bounded("find",
-        ["-P", if root == ".": "." else: "./" + root] + extra + ["-print0"], remaining, limits.max_walk_bytes.value)
-    trace_capture_enumeration_v1(out, err, TraceCaptureExitCodeV1(value: code), limits)
+    val max_bytes = limits.max_walk_bytes.value
+    val max_entries = limits.max_files.value
+    if max_bytes < 0 or max_entries < 0:
+        return Err("directory enumeration failed or capture exceeded its byte budget")
+    if root == "" or root.bytes().contains(0u8):
+        return Err("directory enumeration failed: invalid root path")
+    val opts = _capture_walk_parse_args_v1(extra)?
+    val norm_root = _capture_walk_normalize_root_v1(root)
+    match validated_utf8_bytes_to_text_linear(norm_root.bytes()):
+        case Err(_): return Err("directory enumeration returned non-UTF-8 path")
+        case Ok(_): pass
+    val root_is_dir = dir_is_real_no_follow(norm_root)
+    val root_is_file = if root_is_dir: false else: file_is_regular_no_follow(norm_root)
+    if not root_is_dir and not root_is_file:
+        return Err("directory enumeration failed: missing or unsupported root: " + norm_root)
+    var paths: [text] = []
+    var total_bytes: i64 = 0
+    val depth0_allowed = (opts.mindepth <= 0) and (not opts.has_maxdepth or opts.maxdepth >= 0)
+    if depth0_allowed and _capture_walk_name_matches_v1(norm_root, opts.name_patterns):
+        val type0_ok = if opts.type_filter == "": true elif opts.type_filter == "d": root_is_dir elif opts.type_filter == "f": root_is_file else: false
+        if type0_ok:
+            total_bytes = _capture_walk_check_budget_v1(norm_root, paths.len(), total_bytes, limits)?
+            paths.push(norm_root)
+    if root_is_dir and (not opts.has_maxdepth or opts.maxdepth > 0):
+        var stack_paths: [text] = [norm_root]
+        var stack_depths: [i64] = [0]
+        while stack_paths.len() > 0:
+            if capture_remaining_ms_v1(started, limits.max_capture_ms.value) <= 0:
+                return Err("input capture time budget exceeded")
+            val cur_dir = stack_paths.pop()
+            val cur_depth = stack_depths.pop()
+            val child_depth = cur_depth + 1
+            var names = match dir_list_optional(cur_dir):
+                case Some(items): items
+                case None: return Err("directory enumeration failed: cannot read directory: " + cur_dir)
+            names.sort()
+            val can_descend = not opts.has_maxdepth or child_depth < opts.maxdepth
+            val depth_in_range = (child_depth >= opts.mindepth) and (not opts.has_maxdepth or child_depth <= opts.maxdepth)
+            val need_type = opts.type_filter != ""
+            for name in names:
+                if name == "" or name == "." or name == "..":
+                    continue
+                if name.bytes().contains(0u8):
+                    return Err("directory enumeration returned an invalid path record")
+                match validated_utf8_bytes_to_text_linear(name.bytes()):
+                    case Err(_): return Err("directory enumeration returned non-UTF-8 path")
+                    case Ok(_): pass
+                val child_path = _capture_walk_join_v1(cur_dir, name)
+                val name_ok = depth_in_range and _capture_walk_name_matches_v1(child_path, opts.name_patterns)
+                if not name_ok and not can_descend:
+                    continue
+                val child_is_dir = dir_is_real_no_follow(child_path)
+                if name_ok:
+                    var type_ok = true
+                    if need_type:
+                        if opts.type_filter == "d":
+                            type_ok = child_is_dir
+                        elif opts.type_filter == "f":
+                            type_ok = if child_is_dir: false else: file_is_regular_no_follow(child_path)
+                        else:
+                            type_ok = false
+                    if type_ok:
+                        total_bytes = _capture_walk_check_budget_v1(child_path, paths.len(), total_bytes, limits)?
+                        paths.push(child_path)
+                if child_is_dir and can_descend:
+                    stack_paths.push(child_path)
+                    stack_depths.push(child_depth)
+    paths.sort()
+    Ok(paths)
 
 fn capture_attempt_id_v1(options: TraceCliOptionsV1, root: text) -> text:
     var selectors: [SdnValue] = []
