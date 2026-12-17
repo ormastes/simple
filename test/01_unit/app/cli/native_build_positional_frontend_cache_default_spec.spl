@@ -1,0 +1,53 @@
+"""Positional native-build binds a default frontend cache dir before shard fan-out.
+
+A plain `simple native-build hello.spl -o hello` (no --cache-dir, no
+SIMPLE_NATIVE_BUILD_CACHE_DIR) used to skip entry-closure publication, so every
+per-file pool child aborted with `SCV-E-ADMISSION: inherited-closure-request-incomplete`.
+See doc/08_tracking/bug/native_build_positional_fanout_closure_admission_2026-12-10.md.
+"""
+
+use std.spec
+use app.cli.native_build_main.{
+    native_build_default_frontend_cache_dir_v1,
+    native_build_closure_ensure_published_for_shards_v1
+}
+use app.io.env_ops.{env_get, env_set}
+
+describe "native-build default frontend cache dir":
+    it "anchors the default at the checkout root with the lane name":
+        val a = native_build_default_frontend_cache_dir_v1("/w/one", "")
+        val c = native_build_default_frontend_cache_dir_v1("/w/one", "lane7")
+        expect(a).to_equal("/w/one/build/bootstrap/native_cache/default/frontend")
+        expect(c).to_equal("/w/one/build/bootstrap/native_cache/lane7/frontend")
+
+    it "binds a frontend cache dir when a positional fan-out has none":
+        val saved_fe = env_get("SIMPLE_FRONTEND_CACHE_DIR") ?? ""
+        val saved_nb = env_get("SIMPLE_NATIVE_BUILD_CACHE_DIR") ?? ""
+        val saved_mir = env_get("SIMPLE_MIR_SHARDING") ?? ""
+        val saved_hir = env_get("SIMPLE_HIR_SHARD") ?? ""
+        val saved_consumer = env_get("SIMPLE_PARSE_CLOSURE_CONSUMER") ?? ""
+        val saved_parse = env_get("SIMPLE_PARSE_SHARD") ?? ""
+        val saved_mir_shard = env_get("SIMPLE_MIR_SHARD") ?? ""
+        val saved_scope = env_get("SIMPLE_CACHE_SCOPE") ?? ""
+        env_set("SIMPLE_CACHE_SCOPE", "")
+        env_set("SIMPLE_PARSE_SHARD", "")
+        env_set("SIMPLE_MIR_SHARD", "")
+        env_set("SIMPLE_FRONTEND_CACHE_DIR", "")
+        env_set("SIMPLE_NATIVE_BUILD_CACHE_DIR", "")
+        env_set("SIMPLE_MIR_SHARDING", "")
+        env_set("SIMPLE_HIR_SHARD", "")
+        env_set("SIMPLE_PARSE_CLOSURE_CONSUMER", "")
+        # No entry: publication itself fails, but the dir must be bound first
+        # instead of silently skipping publication.
+        val _ensured = native_build_closure_ensure_published_for_shards_v1([])
+        val bound = env_get("SIMPLE_FRONTEND_CACHE_DIR") ?? ""
+        env_set("SIMPLE_FRONTEND_CACHE_DIR", saved_fe)
+        env_set("SIMPLE_NATIVE_BUILD_CACHE_DIR", saved_nb)
+        env_set("SIMPLE_MIR_SHARDING", saved_mir)
+        env_set("SIMPLE_HIR_SHARD", saved_hir)
+        env_set("SIMPLE_PARSE_CLOSURE_CONSUMER", saved_consumer)
+        env_set("SIMPLE_PARSE_SHARD", saved_parse)
+        env_set("SIMPLE_MIR_SHARD", saved_mir_shard)
+        env_set("SIMPLE_CACHE_SCOPE", saved_scope)
+        expect(bound).to_end_with("/build/bootstrap/native_cache/default/frontend")
+        expect(bound).to_start_with("/")
