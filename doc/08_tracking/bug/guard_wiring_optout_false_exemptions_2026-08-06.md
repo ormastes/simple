@@ -763,3 +763,11 @@ Kept status **OPEN** (`P2`): 21 `RED on this plain Linux host` (`22` `needs an o
 - **RISC-V sidecar & Lean formal checks:**
   - `check-riscv-fpga-sidecar-contract.shs --self-test` (`8` fixtures), `check-riscv-formal-dual-track.shs --self-test`, `check-riscv-rtl-sby-proof.shs --self-test`, and `check-simpleos-critical-formal-proofs.shs --self-test` all pass hermetically; bare `check-simpleos-critical-formal-proofs.shs` without `lake` fails closed (`exit 2`).
 - **Verification:** `test/01_unit/scripts/guard_optout_fail_closed_test.shs` (`16/16` controls pass, wired into `repo-hygiene.yml`), `check-guard-wiring.shs --selftest` (`49/49`), and full `check-guard-wiring.shs` (`PASS — 2230 guard(s) checked, 1066 invoked, 1139 orphaned, 576 opt-out, 563 baselined, 0 NEW unwired`).
+
+## 2026-12-18 Opt-Out Narrowing (`carbon-p2w6`, `linux_aarch64`)
+
+- Verified `sh scripts/check/check-vulkan-provider-archive-retention.shs` PASS (`rc=0`).
+- Wired `run_guard check-vulkan-provider-archive-retention.shs` into `.github/workflows/repo-hygiene.yml:622` and removed `check-vulkan-provider-archive-retention.shs` from `scripts/check/guard_wiring_optout.txt` (`CODE_SHA=b32712e0ec762c765d3f6b4bffde08c02d2d9143`).
+- Re-verified `sh scripts/check/check-guard-wiring.shs` PASS (`selftest 49/49`, `guard_total=2233 guard_invoked=1083 guard_optout_listed=576 guard_unwired_baselined=549 guard_unwired_new=0 stale=0 guard_wiring_ok=true`, `rc=0`).
+- Re-verified `sh test/01_unit/scripts/guard_optout_fail_closed_test.shs`: `16/17` pass, `1/17` pre-existing fail (`nvme_firmware_selftest_passes`, `rc=1` missing QEMU target profile).
+- Status remains **OPEN (P2)** for the remaining RED/domain-owner exemptions requiring hardware/toolchain owners.

@@ -1,6 +1,6 @@
 # LLM Caret HTTP Attempt Timeout
 
-**Status:** FIX IMPLEMENTED, VERIFICATION PENDING — projected from `bug_db.sdn` status `fix-implemented-verification-pending` on 2026-12-11; this record had no Status line.
+**Status:** CLOSED (P2) — fixed and verified on `linux_aarch64` (native ARM64 LLVM ELF via Stage-2 `9320c88e` + seed interpreter) on 2026-12-18 (`carbon-p2w6`, `CODE_SHA=b32712e0ec762c765d3f6b4bffde08c02d2d9143`).
 ## Open 2026-09-16 — needs owner triage
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
@@ -132,3 +132,13 @@ through `bin/simple.exe test` because the pinned seed rejects the
 HEAD source/binary inconsistency, fails in the test runner client). The probe
 above exercises the same fixture, transport boundary, and assertions as the
 spec's stalled/echo/negative scenarios. Status remains Fixed.
+
+## 2026-12-18 Verification & ARM64 Native ABI Fix (`carbon-p2w6`, `linux_aarch64`)
+
+Closed on `linux_aarch64` at `CODE_SHA=b32712e0ec762c765d3f6b4bffde08c02d2d9143`:
+
+- **Native ARM64 runtime tuple ABI bug uncovered & fixed:** `rt_http_request_v2` in `src/runtime/runtime_native.c` returns an `RtTuple(5)` handle, whereas `src/lib/nogc_sync_mut/io/http_client_core.spl` declared a direct 5-tuple return without a facade, causing native ARM64 LLVM codegen to read the `RtCoreArray` header word (`258`) as status and drop slot 4 (`"HTTP request timed out"`). Added `http_v2_response_from_runtime` in `src/lib/nogc_sync_mut/io/http_v2_tuple.spl` (handling both native `RtTuple` unboxing without double-unboxing `<i64>` and interpreter pass-through) and wired it into `http_request_v2_raw`.
+- **Native ARM64 ELF verification (Stage-2 `9320c88e`, `--backend llvm`):** compiled `caret_timeout_server`, `http_v2_min`, and `caret_client_llvm`; live loopback checks passed:
+  - `http_v2_min`: `MIN_TIMEOUT_OK dt=100 err=HTTP request timed out`, server ledger `slow=1`, `echo=1`.
+  - `caret_client_llvm`: `NATIVE_TIMEOUT_OK claude_dt=100 openai_dt=100 compat_dt=101`, UTF-8 `/echo` status `200`, negative timeout rejected (`"HTTP timeout cannot be negative"`), server ledger `slow=3`, `echo=1`.
+- **Seed interpreter specs (`simple-seed-tip`):** `retry_timeout_spec.spl` 4/4, `runtime_tuple_result_facade_census_spec.spl` 4/4, `llvm_http_extern_abi_spec.spl` 4/4, `llm_caret_attempt_timeout_spec.spl` 5 passed / 1 external-URL ledger skip against `caret_timeout_server`, and new prevention spec `test/02_integration/lib/io/http_v2_runtime_tuple_spec.spl` 4/4 PASS.

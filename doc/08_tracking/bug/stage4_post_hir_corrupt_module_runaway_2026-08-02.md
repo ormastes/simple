@@ -1,6 +1,6 @@
 # Stage4 post-HIR corrupt module runaway
 
-**Status:** FIX IMPLEMENTED, VERIFICATION PENDING — projected from `bug_db.sdn` status `fix-implemented-verification-pending` on 2026-12-11; this record had no Status line.
+**Status:** VERIFICATION PENDING — driver fix updated at `CODE_SHA=b32712e0ec762c765d3f6b4bffde08c02d2d9143`; Stage-4 `app.cli.main` verification remains P4-owned.
 ## Closed 2026-11-25 — fix verified on release/1.0.0
 
 `bin/simple.exe test test/01_unit/compiler/driver/hir_function_count_spec.spl
@@ -49,3 +49,9 @@ re-run on bin/simple.exe (0b2c3d015b7): 4/4 pass.
 Repro: `bin/simple.exe test test/01_unit/compiler/driver/hir_function_count_spec.spl`.
 Native verification: run stage3 bootstrap and confirm Stage4 prints a real
 `functions=N` (not -1) for `app.cli.main` with flat RSS.
+
+## 2026-12-18 Verification Update (`carbon-p2w6`, `linux_aarch64`)
+
+- Fixed `src/compiler/80.driver/driver_hir_pipeline_lowering.spl:2351` (`Dict<text, ParserModule>` vs `Dict<SymbolId, HirFunction>` mismatch in `driver_dict_entry_count(self.ctx.modules) == 0`, replaced with `self.ctx.modules.keys().len() == 0`).
+- Verified `test/01_unit/compiler/driver/stage4_post_hir_fatal_stop_prevention_spec.spl` (4/4 PASS) and `test/01_unit/compiler/driver/hir_function_count_spec.spl` (4/4 PASS) on `simple-seed-tip`.
+- Remains `verification_pending` awaiting P4/`%25`-owned Stage-4 full `app.cli.main` native build confirming `functions=N` with flat RSS.
