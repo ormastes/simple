@@ -62,7 +62,7 @@ silently does nothing under the interpreter, which is the harder failure
 mode to notice — a spec that passes under `run` proves nothing about the
 lane the test runner uses.
 
-- **Status:** SOURCE FIX LANDED (2026-07-04) for the 70.backend `InterpreterBackendImpl` (class reference model, see bottom section) — pending REGATE on a healthy stage4 binary. `compiler.core.interpreter` (flat-AST) was found already-correct for this repro; the observed `42` on the deployed binary is source/binary divergence.
+- **Status:** fix-implemented-verification-pending (source fix landed 2026-07-04; `simple-seed-tip` passes `14/14` + `4/4` + `4/4` + `3/3` and Stage-2 `9320c88e` LLVM & Cranelift pass `P_BUG6_PASS`; pending Stage-3/4 `test`/interpreter runner verification and TODO 1217 migration baseline).
 - **Discovered:** 2026-07-04 (task #112, following up on #108's discriminator work and #35's
   `struct_param_mutation_semantics_2026-07-03.md`)
 - **Area:** interpreter runtime — class/array reference semantics
@@ -352,8 +352,7 @@ unverified on this host, as before. The 2026-11-03 open item (3-level nested
 receiver mutation, `projections_live` hunk never built) is NOT covered by this
 verdict and stays open as recorded above.
 
-**Status: RESOLVED (2026-11-25)** for the class-in-array interpret-mode
-mutation drop on the current release seed.
+**Status: RESOLVED for seed interpreter (2026-11-25); fix-implemented-verification-pending for Stage-3/4 runner and TODO 1217 baseline (2026-12-17)**
 
 ## 2026-12-12 nested receiver diagnostic
 

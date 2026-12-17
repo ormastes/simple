@@ -6,7 +6,13 @@ use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
 use std.nogc_sync_mut.env.platform.{get_temp_dir}
 use compiler.backend.llvm_native_link.{NativeLinkOptions}
 use compiler.common.cache_contract.native_initializer_result_v2.{NativeLinkedArtifactV2}
-use compiler.driver.driver_build.native_link_receipt_v1.{native_executable_link_with_runner_v1, native_link_input_digest_v1}
+use compiler.driver.driver_build.native_link_receipt_v1.{
+    native_executable_link_with_runner_v1,
+    native_unkeyed_executable_link_with_runner_v1,
+    native_link_with_receipt_v2,
+    native_link_input_digest_v1,
+}
+use std.io_runtime.{env_get_opt, env_set}
 
 fn replace_input(objects: [text], output: text, opts: NativeLinkOptions) -> Result<NativeLinkedArtifactV2, text>:
     if not file_write(output, "unchecked executable"): return Err("fixture write failed")
@@ -16,6 +22,101 @@ fn replace_input(objects: [text], output: text, opts: NativeLinkOptions) -> Resu
 fn failed_runner(objects: [text], output: text, opts: NativeLinkOptions) -> Result<NativeLinkedArtifactV2, text>:
     file_write(output, "incomplete")
     Err("link error")
+
+fn ok_with_startup_runner(objects: [text], output: text, opts: NativeLinkOptions) -> Result<NativeLinkedArtifactV2, text>:
+    if not file_write(output, "linked executable"): return Err("fixture write failed")
+    Ok(NativeLinkedArtifactV2(output_path: output, startup: None, actual_engine_id: Some("ld")))
+
+describe "unkeyed executable input stability":
+    it "restores a previous executable without writing a receipt on unkeyed object drift":
+        val root = secure_temp_dir(get_temp_dir(), "unkeyed-drift-").unwrap()
+        val obj = root + "/input.o"
+        val output = root + "/app"
+        file_write(obj, "original object")
+        file_write(output, "previous executable")
+        val result = native_unkeyed_executable_link_with_runner_v1([obj], output,
+            NativeLinkOptions.default(), replace_input)
+        val observed = file_read(output)
+        val has_receipt = file_exists(output + ".link-receipt")
+        val _cleanup = dir_remove_all(root)
+        expect(observed).to_equal("previous executable")
+        expect(has_receipt).to_equal(false)
+        match result:
+            case Ok(_): fail("accepted changed input on unkeyed link")
+            case Err(reason): expect(reason).to_contain("object inputs changed")
+
+    it "removes an unverified first executable and writes no receipt on unkeyed object drift":
+        val root = secure_temp_dir(get_temp_dir(), "unkeyed-first-").unwrap()
+        val obj = root + "/input.o"
+        val output = root + "/app"
+        file_write(obj, "original object")
+        val result = native_unkeyed_executable_link_with_runner_v1([obj], output,
+            NativeLinkOptions.default(), replace_input)
+        val present = file_exists(output) or file_exists(output + ".link-receipt")
+        val _cleanup = dir_remove_all(root)
+        expect(present).to_equal(false)
+        match result:
+            case Ok(_): fail("accepted first unkeyed link with changed input")
+            case Err(reason): expect(reason).to_contain("object inputs changed")
+
+    it "restores a previous executable without writing a receipt on unkeyed runner failure":
+        val root = secure_temp_dir(get_temp_dir(), "unkeyed-fail-").unwrap()
+        val obj = root + "/input.o"
+        val output = root + "/app"
+        file_write(obj, "stable object")
+        file_write(output, "previous executable")
+        val result = native_unkeyed_executable_link_with_runner_v1([obj], output,
+            NativeLinkOptions.default(), failed_runner)
+        val observed = file_read(output)
+        val has_receipt = file_exists(output + ".link-receipt")
+        val _cleanup = dir_remove_all(root)
+        expect(observed).to_equal("previous executable")
+        expect(has_receipt).to_equal(false)
+        match result:
+            case Ok(_): fail("accepted failing unkeyed runner")
+            case Err(reason): expect(reason).to_contain("link error")
+
+    it "restores previous executable and permissions on unkeyed failure via native_link_with_receipt_v2":
+        if host_os() != "linux":
+            pending("requires Linux ELF assembly and POSIX permissions")
+        else:
+            val root = secure_temp_dir(get_temp_dir(), "unkeyed-v2-").unwrap()
+            val obj = root + "/weak_empty.o"
+            val src = root + "/weak_empty.s"
+            val output = root + "/app"
+            val saved_receipt = env_get_opt("SIMPLE_LINK_RECEIPT") ?? ""
+            val _s0 = env_set("SIMPLE_LINK_RECEIPT", "")
+            file_write(src, ".text\n.weak missing_unkeyed_api\n.type missing_unkeyed_api, %function\nmissing_unkeyed_api:\n.size missing_unkeyed_api, 0\n")
+            val (_o, _e, cc_code) = process_run((env_get_opt("CC") ?? "cc"), ["-c", src, "-o", obj])
+            expect(cc_code).to_equal(0)
+            file_write(output, "#!/bin/sh\nexit 0\n")
+            expect(process_run("chmod", ["755", output]).2).to_equal(0)
+            val result = native_link_with_receipt_v2([obj], output, NativeLinkOptions.default())
+            val _sr = env_set("SIMPLE_LINK_RECEIPT", saved_receipt)
+            val observed = file_read(output)
+            val has_receipt = file_exists(output + ".link-receipt")
+            val still_exec = process_run("test", ["-x", output]).2 == 0
+            val _cleanup = dir_remove_all(root)
+            expect(result.is_err()).to_equal(true)
+            expect(result.unwrap_err()).to_contain("missing_unkeyed_api")
+            expect(observed).to_contain("exit 0")
+            expect(has_receipt).to_equal(false)
+            expect(still_exec).to_equal(true)
+
+    it "succeeds cleanly without emitting a receipt when unkeyed inputs stay unchanged":
+        val root = secure_temp_dir(get_temp_dir(), "unkeyed-ok-").unwrap()
+        val obj = root + "/input.o"
+        val output = root + "/app"
+        file_write(obj, "stable object")
+        val result = native_unkeyed_executable_link_with_runner_v1([obj], output,
+            NativeLinkOptions.default(), ok_with_startup_runner)
+        val observed = file_read(output)
+        val has_receipt = file_exists(output + ".link-receipt")
+        val _cleanup = dir_remove_all(root)
+        expect(result.is_ok()).to_equal(true)
+        expect(result.unwrap().actual_engine_id ?? "").to_equal("ld")
+        expect(observed).to_equal("linked executable")
+        expect(has_receipt).to_equal(false)
 
 describe "executable input stability":
     it "restores a previous executable and leaves its receipt untouched on object drift":
