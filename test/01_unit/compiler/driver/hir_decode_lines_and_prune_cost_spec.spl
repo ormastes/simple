@@ -1,0 +1,317 @@
+# Purpose and audience: regression specification for zero-resplit HIR decode and single-scan interface dead-weight pruning.
+# @req REQ-HIR-DECODE-ZERO-RESPLIT
+# @req REQ-INTERFACE-HIR-DEAD-WEIGHT-SINGLE-SCAN
+# @cover src/compiler/00.common/cache_contract/hir_cache_envelope_reader_v1.spl 80%
+# @cover src/compiler/20.hir/hir_codec.spl 80%
+# @cover src/compiler/80.driver/driver_hir_cache.spl 80%
+"""
+# Zero-Resplit HIR Decode & Single-Scan Dead-Weight Pruning Spec (Phase 3b)
+
+Verifies:
+1. Non-rebased `hir_cache_load_parsed_v1` hits reuse the envelope's pre-split lines
+   without calling another full-blob `.split("\n")` (`hir_decode_line_splits_v1()` delta == 0)
+   while still decoding to byte-identical re-encodable HIR.
+2. Snapshot-root-rebased cache hits fall back safely and land the consuming path.
+3. `hir_cache_interface_dead_weight_prune_v1` runs at most 1 full-module symbol reference scan
+   (`hir_dead_weight_ref_scans_v1()` delta == 1) and prunes dead private functions,
+   locals, docstrings, nested scopes, and imported layouts while keeping exported/referenced surfaces.
+4. `hir_unit_import_interface_load_v1` prunes unreferenced foreign callable replica rows
+   while preserving own declarations, and `SIMPLE_MIR_SHARD_SYMBOL_PRUNE=0` disables it.
+"""
+
+use std.spec.*
+use std.common.crypto.sha256.{sha256_text}
+use std.io_runtime.{getpid}
+use std.nogc_sync_mut.env.variables.{env_get, env_set, env_unset}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.common.attributes.{FunctionAttr}
+use compiler.types.type_layout.{LayoutAttr, TypeLayoutKind}
+use compiler.hir.hir_types.{
+    HirModule, HirType, HirTypeKind, SymbolId, SymbolTable, SymbolKind,
+    Scope, ScopeId, ScopeKind}
+use compiler.hir.hir_definitions.{
+    HirFunction, HirParam, HirStruct, HirField, HirBlock,
+    HirExpr, HirExprKind}
+use compiler.hir.hir_symbol_table_methods.*
+use compiler.hir.hir_codec.{hir_module_encode, hir_decode_line_splits_v1}
+use compiler.driver.driver_hir_cache.{
+    hir_cache_store, hir_cache_load_parsed_v1, hir_cache_parser_binding_v1,
+    hir_cache_interface_dead_weight_prune_v1,
+    hir_dead_weight_ref_scans_v1,
+    hir_cache_rebased_hits_v1,
+    hir_cache_symbol_rows_pruned_v1,
+    hir_cache_symbol_prune_memo_reset_v1,
+    hir_shard_key_sidecar_write_v1,
+    hir_unit_import_interface_load_v1}
+
+val DL_REL: text = "src/x/dl_cost_fixture.spl"
+val DL_ROOT_A: text = "/work/build/scv/snapshots/scv-revision-v1-aaaa/"
+val DL_ROOT_B: text = "/work/build/scv/snapshots/scv-revision-v1-bbbb/"
+
+fn _dl_span(file: text = DL_REL, line: i64 = 1) -> Span:
+    Span(start: 0, end: 4, line: line, col: 1, file: file, length: 4)
+
+fn _dl_unit_type(file: text = DL_REL) -> HirType:
+    HirType(kind: HirTypeKind.Unit, span: _dl_span(file))
+
+fn _dl_i64_type(file: text = DL_REL) -> HirType:
+    HirType(kind: HirTypeKind.Int(64, true), span: _dl_span(file))
+
+fn _dl_nonempty_block(expr: HirExpr, file: text = DL_REL) -> HirBlock:
+    HirBlock(stmts: [], has: true, value: expr, span: _dl_span(file), unsafe_caps: [])
+
+fn _dl_lit_block(file: text = DL_REL) -> HirBlock:
+    _dl_nonempty_block(HirExpr(
+        kind: HirExprKind.IntLit(1, None),
+        has_type_: true, type_: _dl_i64_type(file), span: _dl_span(file), is_uninit_marker: false), file)
+
+fn _dl_make_fn(
+    id: i64,
+    name: text,
+    vis: Visibility,
+    is_pub: bool,
+    is_inline: bool,
+    body: HirBlock,
+    params: [HirParam],
+    doc: text,
+    file: text = DL_REL
+) -> HirFunction:
+    var fattr = FunctionAttr.default()
+    fattr.is_inline = is_inline
+    HirFunction(
+        symbol: SymbolId(id: id), name: name, type_params: [], params: params,
+        return_type: _dl_i64_type(file), body: body,
+        effects: [], visibility: vis,
+        is_async: false, is_static: false, is_public: is_pub, is_method: false,
+        is_mutable: false, is_const: false, is_extern: false,
+        func_attr: fattr, has_suspension: false,
+        has_doc_comment: doc != "", doc_comment: doc, span: _dl_span(file),
+        is_gpu_kernel: false, gpu_target: "", gpu_backend_order: "",
+        is_generic_template: false)
+
+fn _dl_build_fixture(prefix: text = "") -> HirModule:
+    val file = prefix + DL_REL
+    val symbols = SymbolTable.new()
+
+    symbols.next_symbol_id = 10
+    val pub_api_sym = symbols.define("pub_api", SymbolKind.Function, Some(_dl_i64_type(file)), _dl_span(file, 10), Visibility.Public, false, Some("dl.mod"))
+    symbols.next_symbol_id = 11
+    val dead_priv_sym = symbols.define("_dead_private_fn", SymbolKind.Function, Some(_dl_i64_type(file)), _dl_span(file, 20), Visibility.Private, false, Some("dl.mod"))
+    symbols.next_symbol_id = 12
+    val kept_priv_sym = symbols.define("_kept_private_helper", SymbolKind.Function, Some(_dl_i64_type(file)), _dl_span(file, 30), Visibility.Private, false, Some("dl.mod"))
+    symbols.next_symbol_id = 13
+    val inline_sym = symbols.define("pub_inline_fn", SymbolKind.Function, Some(_dl_i64_type(file)), _dl_span(file, 40), Visibility.Public, false, Some("dl.mod"))
+    symbols.next_symbol_id = 18
+    val struct_sym = symbols.define("ExportedRow", SymbolKind.Struct, None, _dl_span(file, 80), Visibility.Public, false, Some("dl.mod"))
+    symbols.next_symbol_id = 250
+    val _foreign_fn_sym = symbols.define("foreign_unused_helper", SymbolKind.Function, Some(_dl_i64_type(file)), _dl_span(file, 90), Visibility.Public, false, Some("other.foreign.mod"))
+
+    var fn_scope_syms: Dict<text, i64> = {}
+    symbols.next_scope_id = 2
+    symbols.scopes[1] = Scope(
+        id: ScopeId(id: 1), parent: Some(ScopeId(id: 0)),
+        kind: ScopeKind.Function, symbols: fn_scope_syms, binding_versions_v1: {"x": 1})
+    symbols.current_scope = ScopeId(id: 1)
+
+    symbols.next_symbol_id = 101
+    val dead_local_1 = symbols.define("dead_tmp_a", SymbolKind.Variable, Some(_dl_i64_type(file)), _dl_span(file, 12), Visibility.Private, false, Some("dl.mod"))
+    symbols.next_symbol_id = 102
+    val dead_local_2 = symbols.define("dead_tmp_b", SymbolKind.Variable, Some(_dl_i64_type(file)), _dl_span(file, 22), Visibility.Private, false, Some("dl.mod"))
+    symbols.next_symbol_id = 103
+    val inline_param_sym = symbols.define("inl_x", SymbolKind.Parameter, Some(_dl_i64_type(file)), _dl_span(file, 40), Visibility.Private, false, Some("dl.mod"))
+
+    symbols.current_scope = ScopeId(id: 0)
+    if symbols.scopes.has(0):
+        val rscope = symbols.scopes[0]
+        symbols.scopes[0] = Scope(..rscope, binding_versions_v1: {"pub_api": 1, "_dead_private_fn": 1})
+
+    val inl_param = HirParam(
+        symbol: inline_param_sym, name: "inl_x", type_: _dl_i64_type(file),
+        has_default: false,
+        default: HirExpr(kind: HirExprKind.UnitLit, has_type_: false, type_: _dl_unit_type(file), span: _dl_span(file), is_uninit_marker: false),
+        span: _dl_span(file), is_mutable: false)
+
+    val inline_body = _dl_nonempty_block(HirExpr(
+        kind: HirExprKind.Var(kept_priv_sym),
+        has_type_: true, type_: _dl_i64_type(file), span: _dl_span(file, 41), is_uninit_marker: false), file)
+
+    var functions: Dict<SymbolId, HirFunction> = {}
+    functions[pub_api_sym] = _dl_make_fn(
+        10, "pub_api", Visibility.Public, true, false,
+        _dl_lit_block(file), [], "Public API doc", file)
+    functions[dead_priv_sym] = _dl_make_fn(
+        11, "_dead_private_fn", Visibility.Private, false, false,
+        _dl_lit_block(file), [], "Dead private doc", file)
+    functions[kept_priv_sym] = _dl_make_fn(
+        12, "_kept_private_helper", Visibility.Private, false, false,
+        _dl_lit_block(file), [], "", file)
+    functions[inline_sym] = _dl_make_fn(
+        13, "pub_inline_fn", Visibility.Public, true, true,
+        inline_body, [inl_param], "Inline doc", file)
+
+    val row_field = HirField(
+        symbol: SymbolId(id: 201), name: "val_i", type_: _dl_i64_type(file),
+        has_default: false,
+        default: HirExpr(kind: HirExprKind.UnitLit, has_type_: false, type_: _dl_unit_type(file), span: _dl_span(file), is_uninit_marker: false),
+        visibility: Visibility.Public, is_public: true, is_volatile: false,
+        has_bits_attr: false, bits_width: 0, has_fixed_address: false, fixed_address: 0,
+        span: _dl_span(file))
+    val exported_struct = HirStruct(
+        symbol: struct_sym, name: "ExportedRow", type_params: [],
+        fields: [row_field], visibility: Visibility.Public, is_public: true,
+        has_doc_comment: false, doc_comment: "", span: _dl_span(file),
+        has_layout_attr: false, layout_attr: LayoutAttr(layout_kind: TypeLayoutKind.Simple, is_packed: false),
+        has_platform_attr: false, platform_has_error: false, platform_has_warning: false,
+        platform_diagnostic_message: "", platform_diagnostic_line: 0,
+        is_generic_template: false, has_specialization_of: false,
+        specialization_of: "", type_bindings: {})
+    var structs: Dict<SymbolId, HirStruct> = {}
+    structs[struct_sym] = exported_struct
+
+    var imported_layouts: Dict<SymbolId, HirStruct> = {}
+    imported_layouts[SymbolId(id: 300)] = exported_struct
+
+    var local_prov: Dict<i64, bool> = {}
+    local_prov[dead_local_1.id] = false
+    local_prov[dead_local_2.id] = true
+    local_prov[inline_param_sym.id] = true
+
+    HirModule(
+        name: "dl.mod", path: file, imports: [], exports: ["pub_api", "ExportedRow"],
+        domain_blocks: [], symbols: symbols, functions: functions,
+        gpu_function_targets: {}, gpu_function_backend_orders: {},
+        classes: {}, structs: structs, enums: {}, bitfields: {}, traits: {}, impls: [],
+        constants: {}, static_asserts: [], aop_advices: [], di_bindings: [],
+        arch_rules: [], mock_decls: [], types: [],
+        local_annotation_provenance: local_prov,
+        imported_layouts: imported_layouts)
+
+fn _dl_restore_env(key: text, saved: text):
+    if saved != "":
+        val _s = env_set(key, saved)
+    else:
+        val _u = env_unset(key)
+
+describe "Phase 3b zero-resplit HIR decode and single-scan dead-weight pruning":
+    it "decodes non-rebased cache hits without re-splitting the blob and still handles rebased hits":
+        val dir = "/tmp/simple_p3b_decode_lines_{getpid()}"
+        val _rm0 = dir_remove(dir, true)
+        expect(dir_create_all(dir)).to_equal(true)
+
+        val saved_en = env_get("SIMPLE_HIR_CACHE")
+        val saved_dir = env_get("SIMPLE_HIR_CACHE_DIR")
+        val saved_scope = env_get("SIMPLE_FRONTEND_CACHE_SCOPE")
+        val saved_rt = env_get("SIMPLE_HIR_CODEC_ROUNDTRIP")
+        expect(env_set("SIMPLE_HIR_CACHE", "1")).to_equal(true)
+        expect(env_set("SIMPLE_HIR_CACHE_DIR", dir)).to_equal(true)
+        expect(env_set("SIMPLE_FRONTEND_CACHE_SCOPE", "p3b-decode-lines-spec")).to_equal(true)
+        val _u_rt = env_unset("SIMPLE_HIR_CODEC_ROUNDTRIP")
+
+        val mod = _dl_build_fixture()
+        val key = sha256_text("dl-nonrebased-" + dir)
+        val binding = hir_cache_parser_binding_v1(key, "dl.mod", DL_REL, sha256_text("dl-source"))
+        expect(hir_cache_store(key, mod, [], "bodyful:" + binding)).to_equal(true)
+
+        val splits0 = hir_decode_line_splits_v1()
+        val loaded_opt = hir_cache_load_parsed_v1(key, binding, DL_REL, "", false, true)
+        expect(loaded_opt.is_some()).to_equal(true)
+        expect(hir_decode_line_splits_v1() - splits0).to_equal(0)
+        expect(hir_module_encode(loaded_opt.unwrap())).to_equal(hir_module_encode(mod))
+
+        val mod_a = _dl_build_fixture(DL_ROOT_A)
+        val key_r = sha256_text("dl-rebased-" + dir)
+        val binding_r = hir_cache_parser_binding_v1(key_r, "dl.mod", DL_ROOT_A + DL_REL, sha256_text("dl-source-r"))
+        expect(hir_cache_store(key_r, mod_a, [], "bodyful:" + binding_r)).to_equal(true)
+
+        val rebased0 = hir_cache_rebased_hits_v1()
+        val rebased_opt = hir_cache_load_parsed_v1(key_r, binding_r, DL_ROOT_B + DL_REL)
+        expect(rebased_opt.is_some()).to_equal(true)
+        val rebased = rebased_opt.unwrap()
+        expect(hir_cache_rebased_hits_v1()).to_equal(rebased0 + 1)
+        expect(rebased.path).to_equal(DL_ROOT_B + DL_REL)
+        expect(rebased.functions[SymbolId(id: 10)].span.file).to_equal(DL_ROOT_B + DL_REL)
+
+        _dl_restore_env("SIMPLE_HIR_CACHE", saved_en)
+        _dl_restore_env("SIMPLE_HIR_CACHE_DIR", saved_dir)
+        _dl_restore_env("SIMPLE_FRONTEND_CACHE_SCOPE", saved_scope)
+        _dl_restore_env("SIMPLE_HIR_CODEC_ROUNDTRIP", saved_rt)
+        val _rm1 = dir_remove(dir, true)
+
+    it "runs at most one full-module reference scan during dead-weight pruning":
+        val mod = _dl_build_fixture()
+        val scans0 = hir_dead_weight_ref_scans_v1()
+        val (pruned, stats) = hir_cache_interface_dead_weight_prune_v1(mod, true)
+        expect(hir_dead_weight_ref_scans_v1() - scans0).to_equal(1)
+
+        expect(stats.bodies_dropped).to_be_greater_than(0)
+        expect(stats.private_functions_pruned).to_equal(1)
+        expect(stats.doc_comments_pruned).to_be_greater_than(0)
+        expect(stats.local_vars_pruned).to_equal(2)
+        expect(stats.local_provenance_pruned).to_equal(2)
+        expect(stats.scopes_pruned).to_equal(1)
+        expect(stats.imported_layouts_dropped).to_equal(1)
+
+        expect(pruned.functions.has(SymbolId(id: 11))).to_equal(false)
+        expect(pruned.symbols.symbols.has(11)).to_equal(false)
+        expect(pruned.symbols.symbols.has(101)).to_equal(false)
+        expect(pruned.symbols.symbols.has(102)).to_equal(false)
+        expect(pruned.symbols.symbols.has(103)).to_equal(true)
+        expect(pruned.functions.has(SymbolId(id: 12))).to_equal(true)
+        expect(pruned.functions.has(SymbolId(id: 13))).to_equal(true)
+        expect(pruned.structs.has(SymbolId(id: 18))).to_equal(true)
+        expect(pruned.imported_layouts.len()).to_equal(0)
+        expect(pruned.symbols.scopes.has(1)).to_equal(false)
+
+    it "prunes unreferenced foreign callable replica rows in hir_unit_import_interface_load_v1 unless disabled":
+        val base_dir = "/tmp/simple_p3b_unit_iface_{getpid()}"
+        val cache_dir = base_dir + "/hir"
+        val queue_dir = base_dir + "/queue"
+        val _rm0 = dir_remove(base_dir, true)
+        expect(dir_create_all(cache_dir)).to_equal(true)
+        expect(dir_create_all(queue_dir)).to_equal(true)
+
+        val saved_en = env_get("SIMPLE_HIR_CACHE")
+        val saved_dir = env_get("SIMPLE_HIR_CACHE_DIR")
+        val saved_scope = env_get("SIMPLE_FRONTEND_CACHE_SCOPE")
+        val saved_prune = env_get("SIMPLE_MIR_SHARD_SYMBOL_PRUNE")
+        expect(env_set("SIMPLE_HIR_CACHE", "1")).to_equal(true)
+        expect(env_set("SIMPLE_HIR_CACHE_DIR", cache_dir)).to_equal(true)
+        expect(env_set("SIMPLE_FRONTEND_CACHE_SCOPE", "p3b-unit-iface-spec")).to_equal(true)
+
+        val mod = _dl_build_fixture()
+        val key = sha256_text("dl-unit-iface-" + base_dir)
+        val binding = hir_cache_parser_binding_v1(key, "dl.mod", DL_REL, sha256_text("dl-unit-source"))
+        expect(hir_cache_store(key, mod, [], "bodyful:" + binding)).to_equal(true)
+        expect(hir_shard_key_sidecar_write_v1(queue_dir, DL_REL, key, binding)).to_equal(true)
+
+        val _u_prune = env_unset("SIMPLE_MIR_SHARD_SYMBOL_PRUNE")
+        hir_cache_symbol_prune_memo_reset_v1()
+        val pruned_rows0 = hir_cache_symbol_rows_pruned_v1()
+        val scans0 = hir_dead_weight_ref_scans_v1()
+
+        val loaded_pruned_opt = hir_unit_import_interface_load_v1(queue_dir, DL_REL, "", 0)
+        expect(loaded_pruned_opt.is_some()).to_equal(true)
+        val loaded_pruned = loaded_pruned_opt.unwrap()
+        expect(hir_dead_weight_ref_scans_v1() - scans0).to_equal(1)
+        expect(hir_cache_symbol_rows_pruned_v1()).to_equal(pruned_rows0 + 1)
+        expect(loaded_pruned.symbols.symbols.has(250)).to_equal(false)
+        expect(loaded_pruned.symbols.symbols.has(10)).to_equal(true)
+        expect(loaded_pruned.symbols.symbols.has(18)).to_equal(true)
+        expect(loaded_pruned.structs.has(SymbolId(id: 18))).to_equal(true)
+
+        expect(env_set("SIMPLE_MIR_SHARD_SYMBOL_PRUNE", "0")).to_equal(true)
+        hir_cache_symbol_prune_memo_reset_v1()
+        val loaded_unpruned_opt = hir_unit_import_interface_load_v1(queue_dir, DL_REL, "", 0)
+        expect(loaded_unpruned_opt.is_some()).to_equal(true)
+        val loaded_unpruned = loaded_unpruned_opt.unwrap()
+        expect(hir_cache_symbol_rows_pruned_v1()).to_equal(pruned_rows0 + 1)
+        expect(loaded_unpruned.symbols.symbols.has(250)).to_equal(true)
+
+        _dl_restore_env("SIMPLE_HIR_CACHE", saved_en)
+        _dl_restore_env("SIMPLE_HIR_CACHE_DIR", saved_dir)
+        _dl_restore_env("SIMPLE_FRONTEND_CACHE_SCOPE", saved_scope)
+        _dl_restore_env("SIMPLE_MIR_SHARD_SYMBOL_PRUNE", saved_prune)
+        hir_cache_symbol_prune_memo_reset_v1()
+        val _rm1 = dir_remove(base_dir, true)

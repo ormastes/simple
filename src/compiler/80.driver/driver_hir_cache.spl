@@ -58,7 +58,7 @@ use compiler.hir.hir_lowering.required_field_init_v1.{required_init_check_mode_v
 use compiler.hir.exhaustiveness.char_condition.{cc_env_name, cc_mode_resolve, cc_default_mode}
 use compiler.hir.exhaustiveness.char_int_context.{ci_env_name, ci_mode_resolve, ci_default_mode}
 use compiler.hir.exhaustiveness.value_match_coverage.{cn_env_name, cn_mode_resolve}
-use compiler.hir.hir_codec.{hir_module_encode, hir_module_encode_reason, hir_module_decode, hir_module_decode_reason, hir_module_decode_stable, hir_codec_header}
+use compiler.hir.hir_codec.{hir_module_encode, hir_module_encode_reason, hir_module_decode, hir_module_decode_lines_v1, hir_module_decode_reason, hir_module_decode_stable, hir_codec_header}
 use compiler.hir.hir_codec.{hir_decode_share_arm_v1, hir_decode_share_commit_v1, hir_decode_shared_hits_v1, hir_decode_shared_texts_count_v1}
 use compiler.frontend.core.flat_pool_codec.{FlatPoolReader, flat_pool_escape}
 use compiler.common.cache_contract.hir_cache_envelope_reader_v1.{hir_cache_envelope_parse, hir_cache_parser_record_valid_v1}
@@ -68,7 +68,8 @@ use compiler.frontend.frontend_parse_cache.{frontend_parse_cache_scope}
 use compiler.driver.driver_cache_scope_policy_v1.{hir_cache_identity_scope_v1, hir_cache_header_diff_v1}
 use compiler.driver.driver_target_hir_cache_v1.{target_hir_cache_key_suffix}
 use compiler.driver.driver_mir_shard_hir_residency_v1.{hir_module_interface_only_v1,
-    hir_interface_symbol_prune_v1, hir_interface_scope_prune_v1, hir_interface_imported_layouts_drop_v1,
+    hir_interface_symbol_prune_v1, hir_interface_symbol_prune_with_refs_v1,
+    hir_interface_scope_prune_v1, hir_interface_imported_layouts_drop_v1,
     hir_interface_symbol_references_v1, hir_module_generic_owner_methods_v1, hir_function_keeps_body_in_module_v1,
     mir_shard_symbol_prune_flag_v1, MIR_SHARD_SYMBOL_PRUNE_ENV_V1,
     mir_shard_symbol_prune_plan_v1, mir_shard_symbol_prune_applies_v1,
@@ -780,23 +781,31 @@ fn _hir_cache_symbol_table_shallow_copy_v1(source: SymbolTable) -> SymbolTable:
         structural_union_symbols: source.structural_union_symbols,
         structural_union_owners: source.structural_union_owners)
 
-fn _hir_cache_prune_interface_dead_weight_core_v1(
+var _hir_dead_weight_ref_scans_v1: i64 = 0
+
+# reason: diagnostic count of full-module symbol reference scans during interface dead-weight pruning
+@allow(primitive_api)
+pub fn hir_dead_weight_ref_scans_v1() -> i64:
+    _hir_dead_weight_ref_scans_v1
+
+fn _hir_cache_prune_interface_dead_weight_with_refs_v1(
     module: HirModule,
     keep_forwarders: bool
-) -> (HirModule, HirInterfaceDeadWeightStatsV1):
+) -> (HirModule, HirInterfaceDeadWeightStatsV1, Dict<i64, bool>, bool):
+    val (layout_free, layouts_dropped) = hir_interface_imported_layouts_drop_v1(module)
     var exp_set: Dict<text, bool> = {}
-    for exp_name in module.exports:
+    for exp_name in layout_free.exports:
         exp_set[exp_name] = true
-    val generic_owner_methods = hir_module_generic_owner_methods_v1(module)
+    val generic_owner_methods = hir_module_generic_owner_methods_v1(layout_free)
 
     var must_keep_fns: Dict<SymbolId, HirFunction> = {}
     var private_candidate_keys: [SymbolId] = []
     var candidate_by_id: Dict<i64, HirFunction> = {}
     var candidate_key_by_id: Dict<i64, SymbolId> = {}
 
-    val fn_keys = module.functions.keys()
-    val fn_rows = module.functions.values()
-    var can_prune_fns = fn_keys.len() == module.functions.len() and fn_rows.len() == fn_keys.len()
+    val fn_keys = layout_free.functions.keys()
+    val fn_rows = layout_free.functions.values()
+    var can_prune_fns = fn_keys.len() == layout_free.functions.len() and fn_rows.len() == fn_keys.len()
     if can_prune_fns:
         for raw_idx in hc_order_symbol_id_indices_v1(fn_keys):
             val idx: i64 = raw_idx
@@ -822,7 +831,7 @@ fn _hir_cache_prune_interface_dead_weight_core_v1(
                 fn_val.func_attr.is_naked or fn_val.func_attr.is_noreturn or
                 fn_val.cold.is_some() or
                 hir_function_keeps_body_in_module_v1(
-                    fn_val, module, generic_owner_methods, keep_forwarders))
+                    fn_val, layout_free, generic_owner_methods, keep_forwarders))
             if must_keep:
                 must_keep_fns[fn_key] = fn_val
             else:
@@ -832,16 +841,20 @@ fn _hir_cache_prune_interface_dead_weight_core_v1(
 
     var kept_candidate_ids: Dict<i64, bool> = {}
     var private_fns_pruned: i64 = 0
+    var known_refs: Dict<i64, bool> = {}
+    var have_retained_refs = false
     if can_prune_fns and private_candidate_keys.len() > 0:
-        var seed_mod = module
+        var seed_mod = layout_free
         seed_mod.functions = must_keep_fns
+        _hir_dead_weight_ref_scans_v1 = _hir_dead_weight_ref_scans_v1 + 1
         val (refs, refs_ok) = hir_interface_symbol_references_v1(seed_mod)
         if not refs_ok:
             for ckey in private_candidate_keys:
                 must_keep_fns[ckey] = candidate_by_id[ckey.id]
                 kept_candidate_ids[ckey.id] = true
         else:
-            var known_refs = refs
+            known_refs = refs
+            have_retained_refs = true
             var changed = true
             while changed:
                 changed = false
@@ -854,7 +867,7 @@ fn _hir_cache_prune_interface_dead_weight_core_v1(
                         kept_candidate_ids[ckey.id] = true
                         changed = true
                 if changed:
-                    var promo_mod = module
+                    var promo_mod = layout_free
                     promo_mod.functions = promo_fns
                     promo_mod.classes = {}
                     promo_mod.structs = {}
@@ -872,6 +885,7 @@ fn _hir_cache_prune_interface_dead_weight_core_v1(
                             if not kept_candidate_ids.has(ckey.id):
                                 must_keep_fns[ckey] = candidate_by_id[ckey.id]
                                 kept_candidate_ids[ckey.id] = true
+                        have_retained_refs = false
                         changed = false
                     else:
                         for rk in more_refs.keys():
@@ -880,7 +894,7 @@ fn _hir_cache_prune_interface_dead_weight_core_v1(
                 if not kept_candidate_ids.has(ckey.id):
                     private_fns_pruned = private_fns_pruned + 1
     elif not can_prune_fns:
-        must_keep_fns = module.functions
+        must_keep_fns = layout_free.functions
 
     var doc_comments_pruned: i64 = 0
     var cleaned_fns: Dict<SymbolId, HirFunction> = {}
@@ -908,13 +922,19 @@ fn _hir_cache_prune_interface_dead_weight_core_v1(
     else:
         cleaned_fns = must_keep_fns
 
-    var out = module
-    out.functions = cleaned_fns
+    var base_out = layout_free
+    base_out.functions = cleaned_fns
+    val (scoped_out, scopes_dropped) = hir_interface_scope_prune_v1(base_out)
+    var out = scoped_out
 
     var local_vars_pruned: i64 = 0
     var local_prov_pruned: i64 = 0
-    val (retained_refs, retained_ok) = hir_interface_symbol_references_v1(out)
-    if retained_ok:
+    if not have_retained_refs:
+        _hir_dead_weight_ref_scans_v1 = _hir_dead_weight_ref_scans_v1 + 1
+        val (fallback_refs, fallback_ok) = hir_interface_symbol_references_v1(out)
+        known_refs = fallback_refs
+        have_retained_refs = fallback_ok
+    if have_retained_refs:
         var drop_rows: Dict<i64, bool> = {}
         if can_prune_fns:
             for ckey in private_candidate_keys:
@@ -926,7 +946,7 @@ fn _hir_cache_prune_interface_dead_weight_core_v1(
                 case SymbolKind.Variable: true
                 case SymbolKind.Parameter: true
                 case _: false
-            if is_local_kind and not retained_refs.has(raw_id):
+            if is_local_kind and not known_refs.has(raw_id):
                 val sym_private = match sym.visibility:
                     case Visibility.Private: true
                     case _: false
@@ -943,13 +963,11 @@ fn _hir_cache_prune_interface_dead_weight_core_v1(
         if out.local_annotation_provenance.len() > 0:
             var kept_prov: Dict<i64, bool> = {}
             for pk in out.local_annotation_provenance.keys():
-                if retained_refs.has(pk) and out.symbols.symbols.has(pk):
+                if known_refs.has(pk) and out.symbols.symbols.has(pk):
                     kept_prov[pk] = out.local_annotation_provenance[pk]
             local_prov_pruned = out.local_annotation_provenance.len() - kept_prov.len()
             out.local_annotation_provenance = kept_prov
 
-    val (layout_free, layouts_dropped) = hir_interface_imported_layouts_drop_v1(out)
-    val (scoped, scopes_dropped) = hir_interface_scope_prune_v1(layout_free)
     val stats = HirInterfaceDeadWeightStatsV1(
         bodies_dropped: 0,
         private_functions_pruned: private_fns_pruned,
@@ -959,7 +977,14 @@ fn _hir_cache_prune_interface_dead_weight_core_v1(
         scopes_pruned: scopes_dropped,
         imported_layouts_dropped: layouts_dropped
     )
-    (scoped, stats)
+    (out, stats, known_refs, have_retained_refs)
+
+fn _hir_cache_prune_interface_dead_weight_core_v1(
+    module: HirModule,
+    keep_forwarders: bool
+) -> (HirModule, HirInterfaceDeadWeightStatsV1):
+    val (pruned, stats, _refs, _refs_ok) = _hir_cache_prune_interface_dead_weight_with_refs_v1(module, keep_forwarders)
+    (pruned, stats)
 
 # Prune dead private non-exported functions, docstrings, local variable rows,
 # local annotation provenance, imported layouts, and nested scopes from an
@@ -984,6 +1009,9 @@ pub fn hir_cache_interface_dead_weight_prune_v1(
         scopes_pruned: stats.scopes_pruned,
         imported_layouts_dropped: stats.imported_layouts_dropped
     ))
+pub fn hir_cache_symbol_prune_memo_reset_v1():
+    _hir_cache_symbol_prune_decided = false
+
 fn _hir_cache_symbol_prune_applies_v1(module_name: text) -> bool:
     if not _hir_cache_symbol_prune_decided:
         _hir_cache_symbol_prune_decided = true
@@ -1064,9 +1092,9 @@ fn hir_cache_reload_body_v1(key: text, parser_binding: text, source_path: text, 
         hir_cache_clear_last_warnings()
     loaded
 
-fn hir_cache_load_parsed_v1(key: text, parser_binding: text, source_path: text = "", library_mode: text = "", interface_only: bool = false, keep_forwarders: bool = true) -> HirModule?:
+fn hir_cache_load_parsed_v1(key: text, parser_binding: text, source_path: text = "", library_mode: text = "", interface_only: bool = false, keep_forwarders: bool = true, prune_foreign_callables: bool = false) -> HirModule?:
     if parser_binding.len() != 64: return None
-    val loaded = hir_cache_load(key, parser_binding, source_path, library_mode, interface_only, keep_forwarders)
+    val loaded = hir_cache_load(key, parser_binding, source_path, library_mode, interface_only, keep_forwarders, prune_foreign_callables)
     if source_path == "" or loaded.is_none(): return loaded
     # The entry may come from the other route's spelling of this file. A
     # snapshot-root move was already rebased inside the load.
@@ -1083,7 +1111,7 @@ fn hir_cache_parser_binding_v1(key: text, module_name: text, path: text, source_
 # `interface_only` (MIR shard HIR residency, driver_mir_shard_hir_residency_v1.spl):
 # promote a body-free projection of the decoded module instead of the module;
 # the full decode dies with the scratch scope below.
-fn hir_cache_load(key: text, parser_binding: text = "", source_path: text = "", library_mode: text = "", interface_only: bool = false, keep_forwarders: bool = true) -> HirModule?:
+fn hir_cache_load(key: text, parser_binding: text = "", source_path: text = "", library_mode: text = "", interface_only: bool = false, keep_forwarders: bool = true, prune_foreign_callables: bool = false) -> HirModule?:
     # Initialize the persistent frontend identity before entering scratch.
     if key == "" or not hir_cache_enabled():
         return None
@@ -1093,7 +1121,7 @@ fn hir_cache_load(key: text, parser_binding: text = "", source_path: text = "", 
     if not transient_scope_begin():
         val _share_closed = hir_decode_share_commit_v1(false)
         return None
-    val decoded = hir_cache_load_in_owned_scope(key, parser_binding, source_path, library_mode, interface_only, keep_forwarders)
+    val decoded = hir_cache_load_in_owned_scope(key, parser_binding, source_path, library_mode, interface_only, keep_forwarders, prune_foreign_callables)
     val paused = transient_scope_pause()
     # `HirModule?` is Option<struct>: in native code its `nil` is a heap-boxed
     # None enum, and the owned loader allocates that box INSIDE this scope, so
@@ -1132,7 +1160,7 @@ fn hir_cache_load(key: text, parser_binding: text = "", source_path: text = "", 
 
 # HIR shard transactions already own the decode's scratch lifetime. They retain
 # only their small diagnostics/receipts, so no full HIR root is promoted here.
-fn hir_cache_load_in_owned_scope(key: text, parser_binding: text = "", source_path: text = "", library_mode: text = "", interface_only: bool = false, keep_forwarders: bool = true) -> HirModule?:
+fn hir_cache_load_in_owned_scope(key: text, parser_binding: text = "", source_path: text = "", library_mode: text = "", interface_only: bool = false, keep_forwarders: bool = true, prune_foreign_callables: bool = false) -> HirModule?:
     if key == "" or not hir_cache_enabled():
         return None
     val path = hir_cache_path(key, parser_binding != "")
@@ -1176,6 +1204,8 @@ fn hir_cache_load_in_owned_scope(key: text, parser_binding: text = "", source_pa
         warnings = rebased_warnings
     val decoded = if hir_cache_load_reencodes_v1(hir_cache_selfcheck_mode()):
         hir_module_decode_stable(blob)
+    elif rebind.len() == 0 and entry.lines.len() > entry.body_line_start:
+        hir_module_decode_lines_v1(entry.lines, entry.body_line_start)
     else:
         hir_module_decode(blob)
     if decoded.is_none():
@@ -1200,7 +1230,7 @@ fn hir_cache_load_in_owned_scope(key: text, parser_binding: text = "", source_pa
         # Still inside the decode scope: only the projection is promoted by
         # the caller, every dropped body is freed at scope end.
         val (projected, stripped) = hir_module_interface_only_v1(decoded.unwrap(), keep_forwarders)
-        val prune = mir_shard_hir_residency_armed_v1() and _hir_cache_symbol_prune_applies_v1(projected.name)
+        val prune = (mir_shard_hir_residency_armed_v1() or prune_foreign_callables) and _hir_cache_symbol_prune_applies_v1(projected.name)
         return hir_cache_finish_decoded_projection_v1(projected, stripped, prune, keep_forwarders)
     decoded
 
@@ -1212,17 +1242,20 @@ fn hir_cache_finish_decoded_projection_v1(projected: HirModule, stripped: i64, p
         return Some(projected)
     _hir_decoded_bodies_dropped = _hir_decoded_bodies_dropped + stripped
     hir_cache_note_interface_only_bodies_dropped_v1(stripped)
-    val (dead_pruned, dw_stats) = _hir_cache_prune_interface_dead_weight_core_v1(projected, keep_forwarders)
+    val (dead_pruned, dw_stats, retained_refs, have_retained_refs) = _hir_cache_prune_interface_dead_weight_with_refs_v1(projected, keep_forwarders)
     _hir_cache_dead_private_fns_pruned = _hir_cache_dead_private_fns_pruned + dw_stats.private_functions_pruned
     _hir_cache_dead_doc_comments_pruned = _hir_cache_dead_doc_comments_pruned + dw_stats.doc_comments_pruned
     _hir_cache_dead_local_vars_pruned = _hir_cache_dead_local_vars_pruned + dw_stats.local_vars_pruned
     _hir_cache_dead_local_provenance_pruned = _hir_cache_dead_local_provenance_pruned + dw_stats.local_provenance_pruned
     _hir_cache_imported_layouts_dropped = _hir_cache_imported_layouts_dropped + dw_stats.imported_layouts_dropped
     _hir_cache_scopes_pruned = _hir_cache_scopes_pruned + dw_stats.scopes_pruned
-    # MIR shard arm only (the per-file unit arm has other readers): drop
-    # the imported-callable replica rows nothing retained references.
+    # MIR shard arm and per-file unit import interface loads: drop the
+    # imported-callable replica rows nothing retained references.
     if prune:
-        val (pruned, pruned_rows) = hir_interface_symbol_prune_v1(dead_pruned)
+        val (pruned, pruned_rows) = if have_retained_refs:
+            hir_interface_symbol_prune_with_refs_v1(dead_pruned, retained_refs)
+        else:
+            hir_interface_symbol_prune_v1(dead_pruned)
         _hir_cache_symbol_rows_pruned = _hir_cache_symbol_rows_pruned + pruned_rows
         return Some(pruned)
     return Some(dead_pruned)
@@ -1235,6 +1268,8 @@ struct HirCacheEntry:
     warnings: [text]
     blob: text
     parser_classification: text = ""
+    lines: [text] = []
+    body_line_start: i64 = 0
 
 fn _hir_cache_entry_rejected(reason: text) -> HirCacheEntry:
     HirCacheEntry(reason: reason, warnings: [], blob: "")
@@ -1261,7 +1296,8 @@ fn hir_cache_entry_parse(raw: text, expected_header: text, parser_binding: text 
              envelope.parser_classification != "bodyful:" + parser_binding)):
         return _hir_cache_entry_rejected("framing")
     HirCacheEntry(reason: "", warnings: envelope.warnings, blob: envelope.body,
-        parser_classification: envelope.parser_classification)
+        parser_classification: envelope.parser_classification,
+        lines: envelope.lines, body_line_start: envelope.body_line_start)
 
 # Pure: the exact bytes `hir_cache_entry_parse` accepts back, for a given
 # header, warning list and codec blob.
@@ -2452,6 +2488,7 @@ export hir_cache_note_interface_only_bodies_dropped_v1
 export HirInterfaceDeadWeightStatsV1, hir_cache_interface_dead_weight_prune_v1
 export hir_cache_dead_private_fns_pruned_v1, hir_cache_dead_doc_comments_pruned_v1
 export hir_cache_dead_local_vars_pruned_v1, hir_cache_dead_local_provenance_pruned_v1
+export hir_dead_weight_ref_scans_v1, hir_cache_symbol_prune_memo_reset_v1
 export hir_cache_path
 export _hir_cache_write_failed_diagnostic_v1, HIR_CACHE_FAILED_DIAGNOSTIC_MAX_BYTES_V1
 
@@ -2526,8 +2563,9 @@ pub fn hir_unit_import_interface_load_v1(queue: text, path: text, library_mode: 
     if key == "":
         print "[unit-tldr] import interface-hir miss reason=no-sidecar path={path}"
         return None
-    # A per-file unit import: this is the arm that keeps forwarder bodies.
-    val loaded = hir_cache_load_parsed_v1(key, binding, path, library_mode, true, true)
+    # A per-file unit import: this is the arm that keeps forwarder bodies,
+    # and can safely prune unreferenced foreign callable replica rows.
+    val loaded = hir_cache_load_parsed_v1(key, binding, path, library_mode, true, true, true)
     if loaded.?:
         print "[unit-tldr] import interface-hir hit path={path}"
     else:
