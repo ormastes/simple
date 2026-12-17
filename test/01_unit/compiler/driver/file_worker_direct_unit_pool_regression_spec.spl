@@ -18,9 +18,13 @@ use compiler.driver.driver_build.native_file_worker_v1.{
 use compiler.driver.driver_build.native_file_unit_loop_v1.{native_file_unit_worker_loop_v1}
 use app.cli.native_file_worker_direct_unit_v1.{
     NATIVE_FILE_WORKER_DIRECT_UNIT_ENV_V1,
+    NATIVE_FILE_WORKER_DIRTY_UNITS_ENV_V1,
     NativeFileUnitDirectInvokerV1,
     native_file_unit_direct_mode_v1,
+    native_file_unit_direct_effective_units_v1,
+    native_file_unit_direct_single_round_closure_v1,
     native_file_unit_owner_round_v1,
+    native_file_unit_direct_should_run_inproc_for_closure_v1,
     native_file_unit_direct_should_run_inproc_v1,
     native_file_unit_direct_args_v1,
     native_file_unit_direct_ledger_drained_v1,
@@ -34,9 +38,11 @@ fn direct_test_root() -> text:
     root
 
 describe "Wave P3-R2 direct N+1 unit worker pool regression":
-    it "resolves direct unit mode, owner rounds, and stripped direct argv":
+    it "resolves direct unit mode, owner rounds, single-round gating, and stripped direct argv":
         expect(NATIVE_FILE_WORKER_DIRECT_UNIT_ENV_V1).to_equal("SIMPLE_FILE_WORKER_DIRECT_UNIT")
-        expect(native_file_unit_direct_mode_v1("")).to_equal("first")
+        expect(NATIVE_FILE_WORKER_DIRTY_UNITS_ENV_V1).to_equal("SIMPLE_FILE_WORKER_DIRTY_UNITS")
+        expect(native_file_unit_direct_mode_v1("")).to_equal("auto")
+        expect(native_file_unit_direct_mode_v1("auto")).to_equal("auto")
         expect(native_file_unit_direct_mode_v1("1")).to_equal("first")
         expect(native_file_unit_direct_mode_v1("first")).to_equal("first")
         expect(native_file_unit_direct_mode_v1("0")).to_equal("off")
@@ -49,6 +55,15 @@ describe "Wave P3-R2 direct N+1 unit worker pool regression":
         expect(native_file_unit_owner_round_v1("0/2@0")).to_equal(-1)
         expect(native_file_unit_owner_round_v1("0/2@0~hx")).to_equal(-1)
 
+        expect(native_file_unit_direct_effective_units_v1("320", 1765)).to_equal(320)
+        expect(native_file_unit_direct_effective_units_v1("", 1765)).to_equal(1765)
+        expect(native_file_unit_direct_single_round_closure_v1(320, 7, 64)).to_equal(true)
+        expect(native_file_unit_direct_single_round_closure_v1(1765, 7, 64)).to_equal(false)
+        expect(native_file_unit_direct_single_round_closure_v1(0, 7, 64)).to_equal(false)
+
+        expect(native_file_unit_direct_should_run_inproc_for_closure_v1("auto", 0, true)).to_equal(true)
+        expect(native_file_unit_direct_should_run_inproc_for_closure_v1("auto", 0, false)).to_equal(false)
+        expect(native_file_unit_direct_should_run_inproc_for_closure_v1("auto", 1, true)).to_equal(false)
         expect(native_file_unit_direct_should_run_inproc_v1("first", 0)).to_equal(true)
         expect(native_file_unit_direct_should_run_inproc_v1("first", 1)).to_equal(false)
         expect(native_file_unit_direct_should_run_inproc_v1("all", 3)).to_equal(true)
@@ -107,7 +122,8 @@ describe "Wave P3-R2 direct N+1 unit worker pool regression":
             hir_queue: hir_q,
             mir_queue: mir_q,
             batch: 1,
-            mode: "first",
+            mode: "auto",
+            single_round_closure: false,
             subprocess_fallback: \h_own, m_own:
                 fallback_calls = fallback_calls + 1
                 val start_b = t0 + 25
@@ -121,14 +137,14 @@ describe "Wave P3-R2 direct N+1 unit worker pool regression":
                 0
         )
 
-        # Invoke round 1 via fallback (claiming src_b) and verify round 2 short-circuits
-        # via native_file_unit_direct_ledger_drained_v1 without a second fallback call.
-        expect(invoker.run_unit("1/2@0~h1", "1/2@0+fork-m1")).to_equal(0)
+        # Invoke round 0 in auto mode with single_round_closure=false: delegates to subprocess_fallback,
+        # claims src_b, and verifies round 1 short-circuits via ledger_drained without a second fallback.
+        expect(invoker.run_unit("1/2@0~h0", "1/2@0+fork-m0")).to_equal(0)
         expect(fallback_calls).to_equal(1)
         expect(native_file_unit_direct_ledger_drained_v1(hir_q)).to_equal(true)
-        expect(invoker.run_unit("1/2@0~h2", "1/2@0+fork-m2")).to_equal(0)
+        expect(invoker.run_unit("1/2@0~h1", "1/2@0+fork-m1")).to_equal(0)
         expect(fallback_calls).to_equal(1)
-        expect(file_exists(worker_unit_drained_path_v1(hir_q, "1/2@0~h2"))).to_equal(true)
+        expect(file_exists(worker_unit_drained_path_v1(hir_q, "1/2@0~h1"))).to_equal(true)
 
         # Also test worker loop end-to-end when queue drains via direct invoker.
         val loop_root = direct_test_root()
@@ -151,7 +167,8 @@ describe "Wave P3-R2 direct N+1 unit worker pool regression":
             hir_queue: l_hir,
             mir_queue: l_mir,
             batch: 1,
-            mode: "first",
+            mode: "auto",
+            single_round_closure: true,
             subprocess_fallback: \h_own, m_own:
                 loop_fallback = loop_fallback + 1
                 0
@@ -183,6 +200,8 @@ describe "Wave P3-R2 direct N+1 unit worker pool regression":
         val main_src = file_read("src/app/cli/native_build_main.spl")
         expect(main_src).to_contain("NativeFileUnitDirectInvokerV1")
         expect(main_src).to_contain("native_file_unit_direct_mode_v1")
+        expect(main_src).to_contain("NATIVE_FILE_WORKER_DIRTY_UNITS_ENV_V1")
+        expect(main_src).to_contain("native_file_unit_direct_single_round_closure_v1")
         expect(main_src).to_contain("if not native_build_child_bind_parent_v1():")
         expect(main_src).to_contain("native_file_worker_sp" + "awn_bound_child_v1(")
         expect(main_src).to_contain("NATIVE_WORKER_CHILD_PARENT_ENV_V1")
