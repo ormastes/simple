@@ -43,3 +43,19 @@ Verified under `bin/local/simple --mode=interpreter`:
 - `test/01_unit/compiler/backend/interpreter_core_host_abi_spec.spl`: `9 total, 9 passed, 0 failed`
 
 Status remains `wait-verify` / `verification-pending` because the prebuilt `bin/local/simple` seed binary predates PR `#15352`, `clang` is absent on this ARM64 host (`direction_b_import_roundtrip_spec.spl` reports `8/8` with 4 early skips), and full subprocess verification awaits a rebuilt seed / Stage-4 CLI binary.
+
+
+## Verification Addendum (2026-12-17, `carbon-bugclose-20261217`, `linux_aarch64`)
+
+- **Verdict:** Remains `verification_pending` on `dd6ad615d4f`.
+- **Empirical results:**
+  - `SEED` (`7822808ad2d75b96`, build-commit `f900ca27a82` from 2026-12-05):
+    - `test/01_unit/app/io/cli_run_link_flag_spec.spl`: `5 total, 5 passed, 0 failed`
+    - `test/01_unit/compiler/backend/interpreter_core_host_abi_spec.spl`: `11 total, 11 passed, 0 failed`
+    - `test/01_unit/compiler/backend/interpreter_linked_sffi_spec.spl`: `2 total, 2 passed, 0 failed` (with `gcc`-compiled shared library)
+    - `test/02_integration/sffi/direction_b_import_roundtrip_spec.spl`: `8 total, 8 passed, 0 failed` (4/8 examples return early `"skip: no C compiler available"` because `clang` is absent on `thor`; file retains `# @tag:in-development`)
+    - `SEED run /tmp/carb-L2/probe_link.spl --link /tmp/carb-L2/liblinkprobe.so`: `FAIL` (`rc=1`, `SEED` predates PR `#15352`)
+  - `STAGE2-8056804` (`519d0a7279b1594d`):
+    - `run /tmp/carb-L2/probe_link.spl --link /tmp/carb-L2/liblinkprobe.so`: `STAGE2_LINK_OK:42` (`rc=0`)
+    - `run /tmp/carb-L2/probe_link_missing.spl --link /tmp/carb-L2/liblinkprobe.so`: `unbound extern function: carb_missing_sym` (`rc=1`)
+- **Blocking gap:** `clang` is absent on `thor` (so `direction_b_import_roundtrip_spec.spl` skips its 4 C/execution scenarios), `SEED` predates PR `#15352`, and a Stage-4 full CLI binary is not available on this host.
