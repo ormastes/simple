@@ -1083,3 +1083,20 @@ Regression evidence:
   - `impl_duplicate_check::tests`: 4/4 PASS
 - Pending verification (honest `fix-implemented-verification-pending` status): `cargo test -p simple-driver --lib exec_core::tests` skipped under host disk guard, and full native stage2/stage3 CLI rebuild / full-tree corpus census remain unverified in this sparse worktree.
 
+## Verification & Fix 2026-12-17 (linux_aarch64)
+
+- Fixed `SPL-PAT-001` diagnostic type formatting in `src/compiler/30.types/type_infer/inference_control.spl` (`self.nil_compare_type_name(resolved)` replacing raw `{resolved.kind}`, which printed `<enum@0x...>`) and strengthened `test/01_unit/compiler/type_infer/option_pattern_scrutinee_spec.spl` (commit `99899f38ec8ae0fde6e339895491330524008ce2`).
+- Verified on `linux_aarch64`:
+  - `cargo test -p simple-compiler --lib -j 4 -- option_non_option`: 24/24 PASS
+  - `test/01_unit/compiler/type_infer/option_pattern_scrutinee_spec.spl`: 6/6 PASS (`found 'i64'`, `found 'text'`)
+  - `test/01_unit/compiler/type_infer/option_non_option_scrutinee_unwrap_or_repro_spec.spl`: 3/3 PASS
+  - `test/01_unit/compiler/driver/option_shape_advisory_escalation_spec.spl`: 4/4 PASS
+  - `test/01_unit/compiler/type_infer/option_method_receiver_spec.spl`: 2/2 PASS
+  - `test/01_unit/compiler/type_infer/option_while_val_and_receiver_regression_spec.spl`: 6/6 PASS
+  - `test/01_unit/compiler/hir/match_some_on_plain_i64_is_compile_error_spec.spl`: 5/5 PASS
+  - `test/01_unit/compiler/type_infer/option_result_pattern_enum_migration_spec.spl`: 5/5 PASS
+  - `test/01_unit/compiler/type_infer/unguarded_option_assign_spec.spl`: 8/8 PASS
+  - `test/01_unit/compiler/type_infer/option_arg_into_plain_param_receipt_spec.spl`: 20/20 PASS
+  - `test/01_unit/compiler/interpreter/option_on_non_option_scrutinee_class_spec.spl` (`--run-all`, Rust seed): 4/4 PASS (`@tag:in-development`)
+  - Stage 2 `native-build` (`9320c88e3cd669a122f60fbd997181413d225cc8eec8faaf191cf55b0a6729ce`): `6.unwrap_or(-99)` rejected (`MIR lowering error`), `SIMPLE_TYPECHECK_WARN=1` rejects `match 6: case Some(i):` (`SPL-PAT-001`), default Advisory STILL compiles and prints `SOME 6`. Kept `verification_pending` pending Stage-0 census, Stage-3 default flip, and Stage 3/4 rebuild.
+
