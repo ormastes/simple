@@ -1,6 +1,6 @@
 # Full bootstrap blocked: Rust inputs changed mid-build (concurrent sessions)
 
-**Status:** FIX IMPLEMENTED, VERIFICATION PENDING — projected from `bug_db.sdn` status `fix-implemented-verification-pending` on 2026-12-11; this record had no Status line.
+**Status:** VERIFICATION_PENDING — symlink/path-check repair (`pwd -P`, exit 70) and bootstrap hash gate PASS on `linux_aarch64`; Stage-0 `--full-bootstrap` verification via symlinked root remains blocked while concurrent Cargo slot is held.
 ## Obsolete 2026-09-16 — one-off 2026-08-15 shared-worktree concurrent-session environment; guard correct, no code defect
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass. Kept for history;
@@ -51,3 +51,9 @@ Logs: rust-seed-build logs under
 `build/bootstrap/logs/x86_64-unknown-linux-gnu/`; session logs in scratchpad
 `boot4.log`/`boot5.log`.
 
+
+## Verification Update (2026-12-17, carbon-p2w5, CODE_SHA=deb787b9810775262247e0bf56462cd9766c2be5)
+
+- `sh scripts/check/fast-verify-bootstrap-scripts.shs --hashes-only`: PASS (`9` protected scripts, `RC=0`).
+- Symlinked repo-root `scripts/bootstrap/bootstrap-from-scratch.sh --path-check`: PASS (`PATH_CHECK_RC=0`, `pwd -P` resolution + exit 70 repair verified).
+- Disposition: remains `verification_pending`; live Stage-0 Cargo `--full-bootstrap --deploy` verification is barred while `P2-3` holds the Cargo build slot.

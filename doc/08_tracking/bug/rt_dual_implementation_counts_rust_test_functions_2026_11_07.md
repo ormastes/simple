@@ -1,8 +1,8 @@
 # Runtime dual-lane ratchet counts Rust test entrypoints as primitives
 
-**Status:** FIX IMPLEMENTED, VERIFICATION PENDING — projected from `bug_db.sdn` status `fix-implemented-verification-pending` on 2026-12-11; this record had no Status line.
+**Status:** CLOSED — verified 2026-12-17 on `linux_aarch64` (`deb787b9810`): `check-rt-dual-implementation-ratchet.shs` --selftest (15 fixtures) and Linux-gated reproducer (1/1) + prevention (3/3) SSpecs PASS.
 
-- Severity: P2; status: open pending reviewed PR landing.
+- Severity: P2; status: closed on `linux_aarch64`.
 - Owner: `scripts/check/check-rt-dual-implementation-ratchet.shs`.
 - Session: `01a1afac/rt-dual-tests`; target: `release/1.0.0`.
 
@@ -77,3 +77,10 @@ Local immutable evidence is retained under
 alongside them. Provider input/output/cache-read/cache-create token counts,
 comparable cohort average and ratio are unavailable; no estimated or zero-filled
 usage is claimed.
+
+## Verification Update (2026-12-17, carbon-p2w5, CODE_SHA=deb787b9810775262247e0bf56462cd9766c2be5)
+
+- Created Linux-gated reproducer `test/01_unit/scripts/rt_dual_implementation_test_fn_repro_spec.spl` (`1/1` PASS, `REPRO8_RC=0`): commits `#[test] fn rt_path_*` items in a temp git fixture -> `0 new` exit 0, and unpaired `pub extern "C" fn rt_real_unpaired_primitive()` -> fails closed exit 1.
+- Created Linux-gated prevention `test/01_unit/scripts/rt_dual_implementation_test_fn_prevention_spec.spl` (`3/3` PASS, `RC=0`): verifies `--selftest` (15 fixtures), offset filter symbols, and `--rev HEAD --baseline-rev HEAD`.
+- Updated shard `valid=true` and `reproducible_by=test/01_unit/scripts/rt_dual_implementation_test_fn_repro_spec.spl`.
+- Disposition: `closed` (`allowed_common_global`). `close_evidence`: `reproducer=test/01_unit/scripts/rt_dual_implementation_test_fn_repro_spec.spl`, `prevention=test/01_unit/scripts/rt_dual_implementation_test_fn_prevention_spec.spl`.

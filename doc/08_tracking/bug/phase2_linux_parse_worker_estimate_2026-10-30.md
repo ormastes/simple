@@ -1,6 +1,6 @@
 # Phase2 Linux CLI parse fanout underprices worker memory
 
-Status: focused policy regression and Astra source review PASS; bounded CLI work stayed within the tree cap, but compilation remains incomplete.
+Status: VERIFICATION_PENDING — 24 GiB Linux parse worker price regression (`product_frontend_worker_estimates_test.shs`) PASS; terminal Phase-2 bootstrap CLI tree-RSS receipt remains pending.
 
 ## Observed failure
 
@@ -98,3 +98,9 @@ remains unqualified. Independent Astra source review found no P0/P1/P2 issues.
   the product policy, and its 10 parse shards use the compiler's 3.8 GB clamp.
 - Missing evidence: one completed bootstrap-script Phase 2 CLI build with this
   policy plus its `simple-process-tree-rss.*.env` receipt (status complete, peak <= cap).
+
+## Verification Update (2026-12-17, carbon-p2w5, CODE_SHA=deb787b9810775262247e0bf56462cd9766c2be5)
+
+- `sh test/01_unit/scripts/product_frontend_worker_estimates_test.shs`: PASS (`RC=0`, `24` GiB Linux parse worker price active).
+- Added `linux_aarch64_sh` and `stage2_rss_receipt` route selectors to shard `bug_scope_selectors`.
+- Disposition: remains `verification_pending` pending terminal Phase-2 bootstrap CLI build tree-RSS receipt.

@@ -1,9 +1,7 @@
 # Phase 2 ignores native-build workers and parser state is process-global
 
 - **ID:** `phase2_parser_threads_not_wired_global_state_blocker_2026-08-02`
-- **Status:** FIX IMPLEMENTED; runtime verification pending — process-isolated
-  parse shards warm the frontend cache; the in-process parser remains
-  deliberately serial.
+- **Status:** CLOSED — verified 2026-12-17 on `linux_aarch64` (`deb787b9810`): `--parse-sharding`/`--parse-sharding=1` coordinator routing wired in `native_request_policy.spl`, `native_build_parse_sharding_spec.spl` 5/5 PASS against Stage-2 `9320c88e`, safety contract & option/fast-path unit specs PASS, in-process parser remains deliberately serial.
 - **Severity:** High (serial compiler bottleneck)
 
 ## Reproduction
@@ -93,3 +91,11 @@ self-hosted binary or a seed refresh.
 The original in-process concurrency proposal remains rejected. Worker requests
 now improve Phase 2 through process isolation, while the real in-process
 parser remains serial by design.
+
+## Verification Update (2026-12-17, carbon-p2w5, CODE_SHA=deb787b9810775262247e0bf56462cd9766c2be5)
+
+- Fixed `--parse-sharding` / `--parse-sharding=1` coordinator admission in `src/app/cli/_CliMain/native_request_policy.spl`.
+- Synced `test/01_unit/compiler/driver/phase2_parallel_safety_contract_spec.spl` (`1/1` PASS, `RC=0`) for current lexer/parser global state symbols; verified `native_build_parse_sharding_option_spec.spl` (`3/3` PASS) and `build_vs_go_fast_paths_spec.spl` (`7/7` PASS).
+- Updated `test/02_integration/compiler/driver/native_build_parse_sharding_spec.spl` (`SIMPLE_PARSE_SHARD_BINARY`, scrubbed runner mode/MC/DC pins) and ran against Stage-2 `9320c88e`: `5/5` PASS (`PS_STAGE2_RC=0`).
+- Direct Stage-2 `9320c88e` ARM64 probes verified queue split (`hits=3 misses=0 parses=0`, executable ELF outputs `hello cache 42`, byte-identical to unsharded build), static split (`SIMPLE_PARSE_SHARD_QUEUE=0`, `split=static`), and `SIMPLE_NATIVE_BUILD_THREADS=2` env-only thread count (`split=queue`).
+- Disposition: `closed` (`allowed_route_complete`). `close_evidence`: `reproducer=test/02_integration/compiler/driver/native_build_parse_sharding_spec.spl`, `prevention=test/01_unit/compiler/driver/phase2_parallel_safety_contract_spec.spl`.
