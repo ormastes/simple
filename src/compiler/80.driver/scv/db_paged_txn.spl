@@ -77,16 +77,16 @@ fn _paged_run(request: DbPagedRequest) -> Result<DbPagedPlanning, text>:
     if missing.len() > 0: return Ok(DbPagedPlanning.NeedKeys(request, missing))
     var accepted_ids: [text] = []
     for dependency in patch.causal_dependencies:
-        if _paged_accepted(reads, db_page_batch_key(dependency)?, false)? == nil: return Err("SCVDB_MISSING_DEPENDENCY")
+        if (_paged_accepted(reads, db_page_batch_key(dependency)?, false)?).is_none(): return Err("SCVDB_MISSING_DEPENDENCY")
         accepted_ids.push(dependency)
     val authorized = db_authorize_patch(patch, policy.config.admission, accepted_ids, request.now)?
-    var evidence: DbPagedConflictEvidence? = nil
-    var resolution: DbPageRecord? = nil
+    var evidence: DbPagedConflictEvidence? = None
+    var resolution: DbPageRecord? = None
     match request.intent:
         ResolveConflict(decision):
             if authorized.signer_role != "reviewer" and authorized.signer_role != "integrator": return Err("SCVDB_CONFLICT_REVIEWER_ROLE")
             val record = db_paged_read(reads, db_paged_conflict_key(decision.conflict_id)?)?
-            if record == nil: return Err("SCVDB_CONFLICT_NOT_FOUND")
+            if record.is_none(): return Err("SCVDB_CONFLICT_NOT_FOUND")
             val captured = db_paged_conflict_decode(record.unwrap())?
             val original = captured.original
             # Historical replay verifies original bytes with retained keys;
@@ -98,7 +98,7 @@ fn _paged_run(request: DbPagedRequest) -> Result<DbPagedPlanning, text>:
             missing = db_paged_missing(reads, dependencies, policy)?
             if missing.len() > 0: return Ok(DbPagedPlanning.NeedKeys(request, missing))
             for key in dependencies:
-                if _paged_accepted(reads, key, false)? == nil: return Err("SCVDB_MISSING_DEPENDENCY")
+                if (_paged_accepted(reads, key, false)?).is_none(): return Err("SCVDB_MISSING_DEPENDENCY")
             if patch.signer != decision.reviewer or patch.provenance != db_conflict_resolution_provenance(captured.record, decision)?: return Err("SCVDB_CONFLICT_PROVENANCE")
             evidence = Some(captured)
             resolution = db_paged_read(reads, db_paged_conflict_key(decision.conflict_id, true)?)?
@@ -121,7 +121,7 @@ fn _paged_run(request: DbPagedRequest) -> Result<DbPagedPlanning, text>:
     if patch.base_revision != manifest.revision:
         if patch.base_revision == "": return Err("SCVDB_BASE_REVISION_MISSING")
         val historical = db_paged_read(reads, db_paged_history_key(patch.base_revision)?)?
-        if historical == nil: return Err("SCVDB_BASE_REVISION_MISSING")
+        if historical.is_none(): return Err("SCVDB_BASE_REVISION_MISSING")
         if db_paged_index_value(historical.unwrap(), 172u8)? != DbValue.Text(patch.base_revision): return Err("SCVDB_PAGED_INDEX_CORRUPT")
     missing = db_paged_missing(reads, db_paged_alias_reads(patch, policy)?, policy)?
     if missing.len() > 0: return Ok(DbPagedPlanning.NeedKeys(request, missing))
@@ -134,7 +134,7 @@ fn _paged_run(request: DbPagedRequest) -> Result<DbPagedPlanning, text>:
         ResolveConflict(decision):
             val record = evidence.unwrap().record
             val row = db_paged_get_row(reads, record.entity)?
-            if row == nil: return Err("SCVDB_ENTITY_MISSING")
+            if row.is_none(): return Err("SCVDB_ENTITY_MISSING")
             # This shell is used only by the exact row/precondition decision
             # validator. Global constraints still use the indexed reducer below.
             val local = MaterializedState(rows: [row.unwrap()], accepted: [], revision: manifest.revision)
@@ -158,7 +158,7 @@ fn _paged_run(request: DbPagedRequest) -> Result<DbPagedPlanning, text>:
             var unchanged = true
             for update in updates:
                 val stored = db_paged_read(reads, update.key)?
-                if stored == nil: unchanged = false
+                if stored.is_none(): unchanged = false
                 elif stored.unwrap() != update: return Err("SCVDB_CONFLICT_DIGEST_COLLISION")
             if unchanged: return Ok(DbPagedPlanning.Ready(DbPagedCommitPlan(manifest: manifest, build: DbPageBuild(manifest: manifest.pages, pages: []), replay: true, conflict_ids: ids)))
             updates.push(db_paged_index_record(db_paged_history_key(manifest.revision)?, 172u8, DbValue.Text(manifest.revision))?)

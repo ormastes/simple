@@ -168,3 +168,8 @@ unconditionally, so a core-only link reports success without restricting. Not ch
   `orchestration.host_windows_deployment_v2`. Admitting Windows path-mode roots there
   would weaken TOCTOU isolation and violate the pinned contract; left intentionally
   untouched.
+- **Native probe fixture update:**
+  `test/fixtures/orchestration/controller_dispatch_config_native_probe.spl` (lines 90-91,
+  formerly 89-90) now also uses `secret_file_is_owner_only_v1` for the two `0o600` file
+  assertions (`dispatch-config.sdn` and `authority-policy.sdn`), while leaving the
+  POSIX-only `0o700` root check untouched.
