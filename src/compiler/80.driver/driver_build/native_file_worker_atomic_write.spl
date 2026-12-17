@@ -1,0 +1,45 @@
+# Short-stage fallback helper for per-file worker atomic record publication.
+#
+# When a deep ledger directory causes `<target>.tmp.<pid>.<seq>` to exceed
+# Windows MAX_PATH (260 chars) on narrow `_sopen_s` runtimes, stage into a
+# short sibling path inside `queue` (`_s.<16-hex>`) and rename into `target`.
+
+use std.common.crypto.sha256.{sha256_text}
+use std.io_runtime.{rename_path, file_delete}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
+
+pub fn native_file_worker_short_stage_path_v1(queue: text, target: text) -> text:
+    "{queue}/_s.{sha256_text(target).substring(0, 16)}"
+
+# reason: atomic publication status boolean matches native_file_worker_v1 publish helpers
+@allow(primitive_api)
+pub fn native_file_worker_publish_with_short_stage_v1(
+    queue: text,
+    target: text,
+    content: text,
+    write_fn: fn(text, text) -> bool,
+    rename_fn: fn(text, text) -> bool,
+    delete_fn: fn(text) -> bool,
+) -> bool:
+    if write_fn(target, content):
+        return true
+    if queue == "" or target == "":
+        return false
+    val short_stage = native_file_worker_short_stage_path_v1(queue, target)
+    if not write_fn(short_stage, content):
+        return false
+    if rename_fn(short_stage, target):
+        return true
+    val _ = delete_fn(short_stage)
+    false
+
+# reason: atomic publication status boolean matches file_atomic_write and worker publish API
+@allow(primitive_api)
+pub fn native_file_worker_atomic_write_v1(queue: text, target: text, content: text) -> bool:
+    native_file_worker_publish_with_short_stage_v1(
+        queue,
+        target,
+        content,
+        \p, c: file_atomic_write(p, c),
+        \s, d: rename_path(s, d),
+        \p: file_delete(p))
