@@ -144,3 +144,45 @@ failures on unmodified `origin/release/1.0.0`), so the fix does not cause them.
   source, then the repro above.
 - The tracked probe is
   `test/01_unit/compiler/frontend/packed_ast/spab_decode_retention_probe.spl`.
+
+## boot-s6 campaign: `compiler_cli_build` TIMEOUT was throughput, not a hang (2026-12-17)
+
+The run is `boot-s6/stage2-compiler-tests` with the same Stage 2 binary
+(`d562b7826cb3`), `build_threads=2`, and campaign override
+`SIMPLE_HIR_SHARD_WORKER_KB=13107200`. The row exited 124 at 14401 s, with the
+coordinator at 1.47 GB. The coordinator's last line was
+`mir_setup:enum_inventory` at 187 s. That line comes from the coordinator's own
+setup. The unit workers kept going after it:
+
+- **Progress:** 31 units picked and 29 sealed (`[mir-shard] done ... passed=64`
+  each, `sealed_failed=0`). That is about 1,860 of 4,462 modules, or 42%. No
+  unit failed and none was stuck.
+- **Unit wall time grew steadily over the run.** Worker elapsed per unit went
+  from about 470 s (closure 70 modules) to about 2,000 s (closure 481). The
+  closure sizes in order were 70, 108, 87, 235, ..., 462, 481, 477. At that rate
+  the remaining about 41 units need over 9 h. So `native_internal_timeout=7200`
+  and `row=14400` cannot pass on this shape.
+- **Where the time goes.** In one late unit, worker startup (load sources,
+  parse) took about 240 s. HIR took about 1,050 s, ending at `done=546`, with
+  `hir-cache hits=1876 misses=47` and `decoded_bodies_dropped=27007`. MIR plus
+  native took the rest.
+- **Re-parsing per unit.** `[frontend-cache] ... parses=` per unit rose from 354
+  to 1,845, while `hits+misses` stayed at about 100-500. Most of those parses are
+  the `[tldr-fallback] ... reason=no-summary-surface source-load=1` path: 5,634
+  events over 486 distinct modules. Each unit re-parses closure modules that
+  have no TLDR summary surface, and every miss pays the `.spab` round-trip
+  decode described above.
+- **Memory.** Workers ran at 14-18 GB each. The admission estimate
+  `13107200 kB` is the campaign override, not a measurement.
+
+What #17977 should change in boot-s7: it removes the per-section copy and the
+per-string retention from that round-trip decode. Per-unit parse time and
+worker RSS should both drop. It does not remove the re-parse itself.
+
+**boot-s7 pass criterion.** Worker RSS stays at or below 6 GiB. Unit wall time
+stays roughly flat as the closure grows. With 2 workers the 70 units are 35 per
+worker, so the 14,400 s row timeout needs about 400 s or less per unit, and the
+7,200 s native-internal timeout needs about 200 s. boot-s6 averaged about
+930 s. If unit wall still tracks
+`parses=`, the next fix is giving `no-summary-surface` modules a cached summary
+or parse, so a unit does not re-parse its closure.
