@@ -146,6 +146,10 @@ pub fn analyze_condition_with_nil_policy(cond: HirExpr, type_lookup: fn(i64) -> 
         case Unary(op, operand):
             match op:
                 case Not:
+                    match operand.kind:
+                        case MethodCall(recv, method, args, _) if method == "is_some" and args.len() == 0:
+                            return _analyze_option_probe_call(recv, "is_none", 0, cond.span, type_lookup)
+                        case _: pass
                     _negate_condition_facts(analyze_condition_with_nil_policy(operand, type_lookup, allow_named_nil))
                 case _: []
 
@@ -174,11 +178,21 @@ fn _analyze_binary_condition(op: HirBinOp, left: HirExpr, right: HirExpr, span: 
         case IsNot:
             _analyze_is_not(left, right, span, type_lookup)
 
-        # a and b  =>  combine facts from both
+        # a and b  =>  combine positive/presence facts from both (never propagate
+        # NilCheck(negated: true) absence facts across `and`, since `not (A and B)`
+        # does not imply both A and B are false).
         case And:
             val left_facts = analyze_condition_with_nil_policy(left, type_lookup, allow_named_nil)
             val right_facts = analyze_condition_with_nil_policy(right, type_lookup, allow_named_nil)
-            _combine_facts(left_facts, right_facts)
+            _combine_facts(_filter_absence_facts(left_facts, false), _filter_absence_facts(right_facts, false))
+
+        # a or b  =>  keep only absence facts NilCheck(negated: true): in the
+        # then-branch they do not narrow, and when negated (else / early-return)
+        # `not (A or B)` proves both A and B are absent-tests that failed.
+        case Or:
+            val left_facts = analyze_condition_with_nil_policy(left, type_lookup, allow_named_nil)
+            val right_facts = analyze_condition_with_nil_policy(right, type_lookup, allow_named_nil)
+            _combine_facts(_filter_absence_facts(left_facts, true), _filter_absence_facts(right_facts, true))
 
         case _: []
 
@@ -398,6 +412,18 @@ fn _extract_type_from_expr(expr: HirExpr) -> HirType?:
                 return Some(expr.type_)
         case _: pass
     None
+
+fn _is_absence_fact(fact: NarrowingFact) -> bool:
+    match fact.condition:
+        case NilCheck(negated): negated
+        case _: false
+
+fn _filter_absence_facts(facts: [NarrowingFact], want_absence: bool) -> [NarrowingFact]:
+    var out: [NarrowingFact] = []
+    for fact in facts:
+        if _is_absence_fact(fact) == want_absence:
+            out = out.push(fact)
+    out
 
 fn _combine_facts(left: [NarrowingFact], right: [NarrowingFact]) -> [NarrowingFact]:
     """Combine facts from two conditions joined by `and`."""

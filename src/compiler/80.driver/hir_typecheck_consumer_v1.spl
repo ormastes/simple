@@ -176,6 +176,11 @@ fn _float_text_where_note_v1(ictx: HmInferContext, ierr: TypeInferError, err_ind
                 _float_text_label_v1(ictx.resolve(found))
         case _: ""
 
+fn _is_enum_payload_option_arg_v1(ierr: TypeInferError) -> bool:
+    match ierr:
+        case TypeInferError.Other(detail, _): detail.starts_with("[enum payload] E-OPTION-ARG:")
+        case _: false
+
 pub fn collect_module_typecheck_receipt_v1(
     name: text, m: HirModule, severity: TypecheckPassSeverity,
     collect_api_signatures: bool = false, script_mode: bool = false,
@@ -248,9 +253,7 @@ pub fn collect_module_typecheck_receipt_v1(
         # WARNING-level promotion: visible even under Advisory, an error only
         # under Deny. It cannot be a hard error yet: the cross-module fallout
         # is unmeasured (`simple check` resolves no imports), see the bug doc.
-        val payload_mismatch = match ierr:
-            case TypeInferError.Other(detail, _): detail.starts_with("[enum payload] E-OPTION-ARG:")
-            case _: false
+        val payload_mismatch = _is_enum_payload_option_arg_v1(ierr)
         if payload_mismatch:
             if reported_payloads.contains_key(msg):
                 e_idx = e_idx + 1
@@ -366,12 +369,15 @@ pub fn collect_module_fn_value_receipt_v1(
     project_modules: Dict<text, HirModule> = {},
     project_layer: HmProjectTypeLayerV1? = None
 ) -> HirTypecheckReceiptV1:
-    """Advisory-safe E-TYPE-FN-VALUE and E-TYPE-FLOAT-TEXT gate for default compile and native-build.
-    Runs HM inference and promotes ABI-crossing fn-value-into-data-slot and
-    float-vs-text mismatches to receipt.errors so default Advisory builds fail
-    closed without turning unrelated unmeasured Advisory diagnostics into hard errors."""
+    """Advisory-safe E-TYPE-FN-VALUE, E-TYPE-FLOAT-TEXT, and [enum payload] E-OPTION-ARG
+    gate for default compile and native-build.
+    Runs HM inference and promotes ABI-crossing fn-value-into-data-slot,
+    float-vs-text, and unguarded optional enum-payload argument mismatches to
+    receipt.errors so default Advisory builds fail closed without turning
+    unrelated unmeasured Advisory diagnostics into hard errors."""
     var errors: [text] = []
     var out: [text] = []
+    var reported_payloads: Dict<text, bool> = {}
     var ictx = HmInferContext.with_builtins()
     # A synced HmProjectTypeIndexV1 layer replaces the per-receipt full
     # project registration (same tables, read through, nothing re-registered).
@@ -387,5 +393,13 @@ pub fn collect_module_fn_value_receipt_v1(
         if fmsg.len() > 0:
             out = out.push(fmsg)
             errors.push(fmsg)
+            e_idx = e_idx + 1
+            continue
+        if _is_enum_payload_option_arg_v1(ierr):
+            val pmsg = "[typecheck] {name}: " + format_type_infer_error_v1(ierr)
+            if not reported_payloads.contains_key(pmsg):
+                reported_payloads[pmsg] = true
+                out = out.push(pmsg)
+                errors.push(pmsg)
         e_idx = e_idx + 1
     HirTypecheckReceiptV1(messages: out, warnings: [], errors: errors)
