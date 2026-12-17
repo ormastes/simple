@@ -1,6 +1,6 @@
 # `src/lib/common/c_parser/` is specced by 56 system-test examples but has never existed (2026-08-04)
 
-Status: VERIFICATION_PENDING (P2) — `src/lib/common/c_parser/` and `c_import` implemented and passing 91 system + 41 unit examples on deployed seed `380c1296513`; self-hosted/native verification pending under TODO 1253.
+Status: CLOSED (P2) — `src/lib/common/c_parser/` and `c_import` pass 91/91 system + 6/6 integration + Stage-2 ARM64 LLVM native verification (`3de75f02069`, 2026-12-17).
 Status re-verified 2026-08-17 by source inspection (triage shard 00).
 **Found:** 2026-08-04
 
@@ -135,3 +135,8 @@ TODO 1253. The bug stays open.
 
 - All 4 system specs (`c_parser_spec.spl` 35/35, `import_c_defines_spec.spl` 19/19, `import_c_match_spec.spl` 14/14, `import_c_spec.spl` 23/23 — 91/91 total) and all 7 unit specs (`c_parser_{declaration_integrity,directives,header,lexer,names,preprocess,reader}_spec.spl` — 41/41 total) pass (`--mode=interpreter`).
 - Moved to `verification_pending`: TODO 1253 native import checks and self-hosted runtime verification remain pending.
+
+## Triage 2026-12-17 (ARM64 Linux `linux_aarch64`, `3de75f02069`) — CLOSED
+
+- Re-verified on `simple-seed-tip --mode=interpreter`: `c_parser_spec.spl` (35/35 PASS), `import_c_defines_spec.spl` (19/19 PASS), `import_c_match_spec.spl` (14/14 PASS), `import_c_spec.spl` (23/23 PASS), and `test/02_integration/compiler/c_header_import_spec.spl` (6/6 PASS).
+- Verified on Stage-2 ARM64 LLVM native ELF (`--threads 2 --entry-closure`, artifact sha256 `e80b64aa8036a7d637e68acbc943d5094843a255fbfca0c560e7c2421931a3b2`): compiled and executed `common.c_parser.{parse_c_header, parse_c_header_with_defines}`, `c_tokenize`, `c_integer_literal`, and `compiler.frontend.c_import.process_c_import` on `test/fixtures/c_parser/packet.h` (`TOKS=12 R1=true,1 PR_ERR= STRUCTS=1 IMP_ERR= ST=1 GOOD_ERR= E=1 S=1 DEF_ERR= ST=0`, `RUN_RC=0`).
