@@ -11,11 +11,17 @@
 | 320x180 | 4487, 4352 | 887, 925, 841, 627 | 864 |
 | 3840x2160 | 32884 (44601 in the 4K spec) | 8205, 8454 | 8330 |
 
-## Inversion (160x90 slower than 320x180), explained
-It is a first-call effect, not a size effect. Whichever size renders first in a process pays one-time setup
-(about 12-13 s for the first size, about 4.4 s for the first render of a new size slot); the 160x90 run was first.
-Warm, 160x90 and 320x180 cost the same (about 860 ms), so cost at small sizes is fixed per-frame work (layout, draw
-submission), not pixels. 4K warm is about 8.3 s (about 10x), cold 33-45 s.
+## Inversion (160x90 slower than 320x180)
+First-call cost explains the Vulkan ordering only. This spec measured Vulkan only and always rendered 160x90 first;
+whichever size renders first in a process pays one-time setup (about 12-13 s for the first size, about 4.4 s for the
+first render of a new size slot). Warm, 160x90 and 320x180 cost the same (about 860 ms), so small-size cost is
+fixed per-frame work, not pixels.
+
+The inversion filed in the bug was on cpu_simd (60.5 s vs 23.2 s). That is unexplained: it was not re-measured here
+and no reversed-order cpu_simd run was done.
+
+Caveat: the 4K figures come from a single process (cold 32884 ms) with only 2 warm samples (8205, 8454 ms), so the
+8330 ms median is two points. 4K warm is about 8.3 s (about 10x the small sizes).
 
 ## Budget
 None pinned. The measurement is interpreter-mode on one host; whether 4K frame time is a gated property is an
