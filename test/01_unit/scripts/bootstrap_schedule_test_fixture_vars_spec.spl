@@ -1,0 +1,65 @@
+# @req REQ-SSPEC-UNIT
+"""
+## Purpose and audience
+
+Prevention spec for `managed_cuda_selection_test_stale_llvm_index_config_2026_12_16`.
+Ensures all bootstrap schedule and runner test fixtures define the four typed index
+config variables required by `set -u` (`llvm_index_config=`, `cranelift_index_config=`,
+`phase3_llvm_index_config=`, `phase3_cranelift_index_config=`).
+"""
+
+use std.spec.*
+use std.io_runtime.{file_read}
+
+fn has_shell_var_assignment(src: text, var_name: text) -> bool:
+    val needle = var_name + "="
+    val normalized = src.replace("\r\n", "\n")
+    val lines = normalized.split("\n")
+    for line in lines:
+        val trimmed = line.trim()
+        if trimmed == "" or trimmed.starts_with("#"):
+            continue
+        val tokens = trimmed.replace("\t", " ").split(" ")
+        for tok in tokens:
+            if tok.starts_with(needle):
+                return true
+    false
+
+fn missing_schedule_fixture_vars(src: text) -> [text]:
+    val required = [
+        "llvm_index_config",
+        "cranelift_index_config",
+        "phase3_llvm_index_config",
+        "phase3_cranelift_index_config"
+    ]
+    var missing: [text] = []
+    for var_name in required:
+        if not has_shell_var_assignment(src, var_name):
+            missing = missing + [var_name]
+    missing
+
+describe "Bootstrap schedule and runner test fixture variables":
+    it "defines all four typed index config variables in every schedule/runner test script":
+        val scripts = [
+            "scripts/bootstrap/tests/managed-cuda-selection-test.shs",
+            "scripts/bootstrap/tests/managed-task-schedule-test.shs",
+            "scripts/bootstrap/tests/provisional-task-schedule-test.shs",
+            "scripts/bootstrap/tests/phase3-go-end-test.shs"
+        ]
+        for path in scripts:
+            val content = file_read(path) ?? ""
+            expect(content.len()).to_be_greater_than(0)
+            val missing = missing_schedule_fixture_vars(content)
+            if missing.len() > 0:
+                print "{path} missing fixture vars: {missing}"
+            expect(missing.len()).to_equal(0)
+
+    it "detects missing llvm_index_config= in synthetic stale script text":
+        val stale_script = "#!/bin/sh\n" +
+            "set -eu\n" +
+            "cranelift_index_config=phase4-cranelift.config\n" +
+            "phase3_llvm_index_config=phase3-llvm.config\n" +
+            "phase3_cranelift_index_config=phase3-cranelift.config\n"
+        val missing = missing_schedule_fixture_vars(stale_script)
+        expect(missing.len()).to_equal(1)
+        expect(missing[0]).to_equal("llvm_index_config")
