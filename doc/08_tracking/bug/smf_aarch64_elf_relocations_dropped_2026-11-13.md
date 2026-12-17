@@ -115,3 +115,11 @@ End to end with the rebuilt seed:
 
 Neighbouring tests (unchanged crates): `simple-common` smf/reloc 2/2,
 `simple-runtime --lib` smf/reloc/loader 112/112.
+
+## Verification Update (2026-12-17, Carbon Wave P1-A, Linux ARM64)
+
+- Checked at `8aa7e4e5a4292cb0ba1258b11ebd61709bdfd7ee` (status kept `verification_pending`):
+  - `src/compiler_rust/compiler/src/linker/object_parser.rs` (`map_aarch64_elf_relocation`, unsupported `R_AARCH64_LDST128_ABS_LO12_NC` fail-closed) confirmed on branch.
+  - Seed compile + execute `.smf` on `linux_aarch64` (`bin/local/simple`, sha256 `8fa24ec3f70f7103e1b59f238edf6d55e88568f2faa5bcbda5d64ee35d58eb11`): `print("hi")` (`smf_hi.smf`, `hi`, `RC=0`, sha256 `d3d9d82d733fd4c8442d7818498fd270b9063a1b86c3990e56b0dfe4f691b659`) and `fn add + for + sum` (`smf_sum.smf`, `sum=45\nsmf ok`, `RC=0`, sha256 `204eec1b5ce58f2492cc4105b9976d5a65fe20a64c7e42a0a9def9c13b093251`).
+  - Seed interpreter specs (5/5 = 39/39 PASS): `smf_reloc_read_spec.spl` (11/11), `smf_reloc_write_spec.spl` (8/8), `smf_reloc_partition_spec.spl` (4/4), `smf_elf_rela_text_section_spec.spl` (7/7), `smf_elf_relocated_data_section_spec.spl` (9/9).
+  - Remaining blockers: `cargo test -p simple-compiler --lib -- linker:: smf` barred in P1-A (sibling lane owns Cargo lock), FreeBSD arm64 execution unavailable here, and pure-Simple `stage2 compile --format=smf` fails with `cold-hir-module-source-mismatch`.

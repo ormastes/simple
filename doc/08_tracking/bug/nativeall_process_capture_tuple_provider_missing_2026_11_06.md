@@ -153,3 +153,10 @@ artifacts were preserved byte-identically with a hash manifest before reuse.
 | `linux-process-capture-2a484-attempt5/host-container.receipt.env` | `0d3a471d60afc095e0c852cf8de9a85a1323d33682536a2fdb0c4509bfdd0070` |
 | `linux-process-capture-2a484-attempt5/host-monitor.receipt.sdn` | `4c259de85702fe1a8630cbc4cd528ef34ffffd362e4b684666a424f66ca3cc5f` |
 | `linux-process-capture-2a484-attempt5/container-removal-proof.sdn` | `873410c2958b3cde980386fac9599153b71cb8d1720a4656362095a139f04722` |
+
+## Verification Update (2026-12-17, Carbon Wave P1-A, Linux ARM64)
+
+- Checked at `8aa7e4e5a4292cb0ba1258b11ebd61709bdfd7ee` (status kept `verification_pending`):
+  - Stage-2 native ARM64 (`stage2-admitted-9320c88e/simple native-build`): `test/fixtures/compiler/process_capture_owned_block/main.spl` with `SIMPLE_MEM_HARDEN=1` **PASS** (`process capture owned block OK`, `RUN_RC=0`, sha256 `b263450b3abab9046a6c329a3c623139b04b1ff1c26ba44f581cfe04a6567a6c`; exits `RC=10` without `SIMPLE_MEM_HARDEN=1`).
+  - Seed interpreter (`bin/local/simple test --no-session-daemon`): `test/01_unit/lib/nogc_sync_mut/process_capture_owned_result_spec.spl` **3 passed, 2 failed** (`only-compiled` examples lack `rt_process_run_tuple` in seed interp).
+  - Remaining blockers: `process_capture_canonical_owned_block/main.spl` (`RUN_RC=12`), P2 `--compiled` SSpec runner, Windows `nativeall` qualification, and Cargo `unbounded_tuple_facade_` (`check-process-tuple-owner-free.shs` is macOS-only, exits 2 on Linux).
