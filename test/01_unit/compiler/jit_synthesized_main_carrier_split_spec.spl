@@ -1,0 +1,55 @@
+# Tracks: doc/08_tracking/bug/db/jit_synthesized_main_superlinear_in_imported_toplevel_statements_2026-12-17.sdn
+# @req REQ-SSPEC-UNIT
+"""
+## Purpose and audience
+
+Prevention spec for
+`jit_synthesized_main_superlinear_in_imported_toplevel_statements_2026-12-17`:
+verifies collision-free carrier splitting (`coll`), early `return` (`ret`),
+`?` error propagation (`qerr`), and `SIMPLE_JIT_SPEC_ENTRY=1` spec-entry
+execution on strict JIT without `jit-bail`.
+"""
+
+use std.spec.*
+use std.io_runtime.{env_get, cwd_process}
+use app.io.process_ops.{process_run_timeout}
+
+fn simple_binary() -> text:
+    var configured = env_get("SIMPLE_BIN") ?? ""
+    if configured == "":
+        configured = env_get("SIMPLE_BINARY") ?? ""
+    if configured == "":
+        configured = "bin/simple"
+    if configured.starts_with("/"):
+        return configured
+    cwd_process() + "/" + configured
+
+fn run_case(case_dir: text, mode: text) -> (text, text, i64):
+    val script = "SIMPLE_RUST_SEED_WARNING=0 SIMPLE_EXECUTION_MODE=" + mode + " SIMPLE_JIT_STRICT=1 '" + simple_binary() + "' run test/fixtures/jit_toplevel_stmt_owner/" + case_dir + "/main.spl"
+    process_run_timeout("sh", ["-c", script], 120000)
+
+describe "JIT carrier split: collision-free helpers and escaping control flow":
+    it "collision-free carrier names do not collide with user `toplevel_statements_0`":
+        val (jit_out, jit_err, jit_code) = run_case("coll", "jit")
+        expect(jit_code).to_equal(0)
+        expect(jit_err.contains("jit-bail")).to_equal(false)
+        expect(jit_out.contains("B 2000\nUSERFN\nE 77 88")).to_equal(true)
+
+    it "escaping `return` stays in main and exits with its code":
+        val (jit_out, jit_err, jit_code) = run_case("ret", "jit")
+        expect(jit_code).to_equal(7)
+        expect(jit_err.contains("jit-bail")).to_equal(false)
+        expect(jit_out.contains("E 1000")).to_equal(false)
+
+    it "escaping `?` stays in main and aborts before entry statements":
+        val (jit_out, jit_err, jit_code) = run_case("qerr", "jit")
+        expect(jit_code == 0).to_equal(false)
+        expect(jit_err.contains("jit-bail")).to_equal(false)
+        expect(jit_out.contains("E 1000")).to_equal(false)
+
+    it "spec-entry lane runs cleanly under SIMPLE_JIT_SPEC_ENTRY=1 SIMPLE_JIT_STRICT=1":
+        val script = "SIMPLE_RUST_SEED_WARNING=0 SIMPLE_EXECUTION_MODE=jit SIMPLE_JIT_STRICT=1 SIMPLE_JIT_SPEC_ENTRY=1 '" + simple_binary() + "' run test/01_unit/compiler/jit_spec_entry/jit_spec_entry_spec.spl"
+        val (stdout, stderr, code) = process_run_timeout("sh", ["-c", script], 120000)
+        expect(code).to_equal(0)
+        expect(stderr.contains("jit-bail")).to_equal(false)
+        expect(stderr.contains("executed on cranelift-jit: 2 passed, 0 failed")).to_equal(true)
