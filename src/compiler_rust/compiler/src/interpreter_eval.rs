@@ -168,6 +168,26 @@ fn entry_view_of_global(name: &str) -> Option<Value> {
     crate::interpreter::owned_global(&owner, &source)
 }
 
+/// True when `<entry>` owns `name` itself or explicitly imported `name`
+/// (e.g. `use a.{X, a_x}`). A later glob / bare whole-module import (`use c`
+/// or `use c.*`) binds its namespace `c` and any unshadowed exports, but must
+/// never overwrite an entry-owned or explicitly imported binding.
+fn entry_explicitly_binds(name: &str, functions: &HashMap<String, Arc<FunctionDef>>) -> bool {
+    if crate::interpreter::owned_global("<entry>", name).is_some() {
+        return true;
+    }
+    if crate::interpreter::owner_bindings("<entry>").is_some_and(|b| b.explicit(name).is_some()) {
+        return true;
+    }
+    functions.get(name).is_some_and(|def| {
+        FUNCTION_MODULE_OWNER.with(|cell| {
+            cell.borrow()
+                .get(&(Arc::as_ptr(def) as usize))
+                .is_some_and(|owner| owner.as_ref() == "<entry>")
+        })
+    })
+}
+
 impl FlattenedGlobalViews {
     fn apply_entry_view(&mut self, env: &mut Env) {
         for name in std::mem::take(&mut self.foreign_written) {
@@ -2132,6 +2152,18 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                     }
                     out
                 });
+                let saved_entry_functions: Vec<(String, Arc<FunctionDef>)> = functions
+                    .iter()
+                    .filter(|(name, _)| entry_explicitly_binds(name, &functions))
+                    .map(|(name, def)| (name.clone(), Arc::clone(def)))
+                    .collect();
+                let saved_entry_flat_globals: Vec<(String, Value)> = MODULE_GLOBALS.with(|cell| {
+                    cell.borrow()
+                        .iter()
+                        .filter(|(name, _)| entry_explicitly_binds(name, &functions))
+                        .map(|(name, val)| (name.clone(), val.clone()))
+                        .collect()
+                });
                 let loaded = load_and_merge_module(
                     use_stmt,
                     current_file.as_deref(),
@@ -2148,13 +2180,19 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                         }
                     });
                 }
-                if !saved_flattened_flat.is_empty() {
+                if !saved_flattened_flat.is_empty() || !saved_entry_flat_globals.is_empty() {
                     MODULE_GLOBALS.with(|cell| {
                         let mut globals = cell.borrow_mut();
                         for (name, val) in saved_flattened_flat {
                             globals.insert(name, val);
                         }
+                        for (name, val) in saved_entry_flat_globals {
+                            globals.insert(name, val);
+                        }
                     });
+                }
+                for (name, def) in saved_entry_functions {
+                    functions.insert(name, def);
                 }
                 match loaded {
                     Ok(value) => {
@@ -2281,6 +2319,13 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                                             if name == "main" {
                                                 continue;
                                             }
+                                        }
+                                        // Do not let a glob / bare whole-module `use c`
+                                        // shadow an entry global, entry fn, or explicit
+                                        // entry import (e.g. `use a.{X, a_x}`); the `c`
+                                        // namespace dict is still bound below (`c.X`).
+                                        if entry_explicitly_binds(name, &functions) {
+                                            continue;
                                         }
                                         if let Value::Function { def, .. } = export_value {
                                             functions.insert(name.clone(), Arc::clone(def));
@@ -3015,5 +3060,87 @@ mod imported_toplevel_statement_tests {
             ),
         ]);
         assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn mid_module_whole_import_does_not_shadow_explicit_import() {
+        let dir = TempDir::new().expect("tempdir");
+        let log = dir.path().join("out.txt");
+        let log_str = log.display().to_string().replace('\\', "/");
+        let files = [
+            ("a.spl", "val X: i64 = 1\nfn a_x() -> i64:\n    X\n".to_string()),
+            ("c.spl", "val X: i64 = 3\n".to_string()),
+            (
+                "main.spl",
+                format!(
+                    "extern fn rt_file_append_text(path: text, content: text) -> bool\n\
+                     use a.{{X, a_x}}\n\
+                     rt_file_append_text(\"{log_str}\", \"A1 {{X}}\\n\")\n\
+                     use c\n\
+                     rt_file_append_text(\"{log_str}\", \"A2 {{X}} {{a_x()}} {{c.X}}\\n\")\n"
+                ),
+            ),
+        ];
+        for (rel, contents) in &files {
+            std::fs::write(dir.path().join(rel), contents).expect("write fixture");
+        }
+        crate::interpreter::clear_interpreter_state();
+        crate::interpreter::clear_module_cache();
+        let main_path = dir.path().join("main.spl");
+        crate::interpreter::set_current_file(Some(main_path.clone()));
+        let module = crate::pipeline::module_loader::load_module_with_imports_deferring_lazy(
+            &main_path,
+            &mut HashSet::new(),
+        )
+        .expect("load_module_with_imports_deferring_lazy");
+        let code = evaluate_module_impl(&module.items).expect("evaluate_module_impl");
+        crate::interpreter::set_current_file(None);
+        assert_eq!(code, 0);
+        let out = std::fs::read_to_string(&log).expect("read out.txt");
+        assert_eq!(out, "A1 1\nA2 1 1 3\n");
+    }
+
+    #[test]
+    fn mid_module_whole_import_preserves_explicit_fn_and_unshadowed_exports() {
+        let dir = TempDir::new().expect("tempdir");
+        let log = dir.path().join("out.txt");
+        let log_str = log.display().to_string().replace('\\', "/");
+        let files = [
+            (
+                "a.spl",
+                "val X: i64 = 1\nfn a_x() -> i64:\n    X\nfn shared_fn() -> i64:\n    10\n".to_string(),
+            ),
+            (
+                "c.spl",
+                "val X: i64 = 3\nval C_ONLY: i64 = 30\nfn shared_fn() -> i64:\n    30\n".to_string(),
+            ),
+            (
+                "main.spl",
+                format!(
+                    "extern fn rt_file_append_text(path: text, content: text) -> bool\n\
+                     use a.{{X, a_x, shared_fn}}\n\
+                     rt_file_append_text(\"{log_str}\", \"A1 {{X}} {{shared_fn()}}\\n\")\n\
+                     use c\n\
+                     rt_file_append_text(\"{log_str}\", \"A2 {{X}} {{a_x()}} {{shared_fn()}} {{c.X}} {{c.shared_fn()}} {{C_ONLY}}\\n\")\n"
+                ),
+            ),
+        ];
+        for (rel, contents) in &files {
+            std::fs::write(dir.path().join(rel), contents).expect("write fixture");
+        }
+        crate::interpreter::clear_interpreter_state();
+        crate::interpreter::clear_module_cache();
+        let main_path = dir.path().join("main.spl");
+        crate::interpreter::set_current_file(Some(main_path.clone()));
+        let module = crate::pipeline::module_loader::load_module_with_imports_deferring_lazy(
+            &main_path,
+            &mut HashSet::new(),
+        )
+        .expect("load_module_with_imports_deferring_lazy");
+        let code = evaluate_module_impl(&module.items).expect("evaluate_module_impl");
+        crate::interpreter::set_current_file(None);
+        assert_eq!(code, 0);
+        let out = std::fs::read_to_string(&log).expect("read out.txt");
+        assert_eq!(out, "A1 1 10\nA2 1 1 10 3 30 30\n");
     }
 }

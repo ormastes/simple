@@ -1,6 +1,6 @@
 # Hosted compositor Draw IR lanes still grow per frame after the frames are released (2026-12-03)
 
-**Status:** OPEN (P2) — memory. Found by R5 of the GPU offload replan
+**Status:** blocked (2026-12-17, vulkan_scratch_fix_outstanding) — P2 memory. Found by R5 of the GPU offload replan
 (`vulkan_readback_host_mirror_copy_dominates_4k_2026-12-01.md`, consumer part).
 
 ## What R5 changed
@@ -162,3 +162,10 @@ Both Draw IR lanes of the spec within a quarter content frame per frame, at
 ## 2026-12-09 GB10 Linux Wave 1 Update
 - Fixed `mutex.spl` cross-module visibility/exports and `interpreter_native.spl` `_native_js_err_msg` HIR JIT de-opt so `host_compositor_gui_frame_memory_spec.spl` starts under `SIMPLE_JIT_SPEC_ENTRY=1` without failing at module load.
 - Still open: `host_compositor_gui_frame_memory_spec.spl` timed out at 90s on the shared host (web showcase transitive `Pair.key` HIR JIT fallback + Part 2 per-draw scratch remains open).
+
+## 2026-12-17 Update (plan2-wave2 A3 — blocked)
+
+- **Status:** `blocked (2026-12-17, vulkan_scratch_fix_outstanding)` (matches `doc/08_tracking/bug/db/host_compositor_draw_ir_frame_residue_2026-12-03.sdn`).
+- **Software lane unblocked & measured (2026-12-16):** Commit `33e8300d346` (`src/lib/nogc_async_mut/fs/path.spl` and `src/lib/nogc_sync_mut/fs/path.spl` explicitly select `env_get`) resolved the HIR `env_get` ambiguity that dropped the reproducer to the interpreter (`outcome=ERROR`, `executed=0`). Under `SIMPLE_JIT_SPEC_ENTRY=1` on `windows_x86_64` (seed sha256 `6a41f4bbd2b6`), `test/05_perf/memory/host_compositor_gui_frame_memory_spec.spl` now passes **3/3** (direct `158 KB/frame`, `engine2d-software` `404 KB/frame`, within the `536 KB` quarter content frame budget); prevention spec `test/01_unit/gpu/engine2d_invalidate_damage_mirror_spec.spl` passes **3/3**.
+- **Blocker (`vulkan_scratch_fix_outstanding`, kind `vulkan_enabled_binary`):** Only the software lane is fixed; the Part 2 ~612 KB/frame per-draw Vulkan scratch (`_pixels_to_bytes` arrays in `src/lib/gc_async_mut/gpu/engine2d/backend_vulkan.spl:1342,2334` and `src/lib/gc_async_mut/gpu/engine2d/draw_ir_adv.spl`) is still outstanding remaining work, not only missing proof. The bootstrap seed is built without the `vulkan` feature (probe not initialized; `execution=native` route gate refused from the seed).
+- **Resume condition:** Implement the 612 KB/frame per-draw Vulkan scratch release in `backend_vulkan.spl` and `draw_ir_adv.spl` on a Vulkan-enabled native binary and verify both Draw IR lanes within a quarter content frame per frame at 0 px with `SIMPLE_MEM_HARDEN=1 SIMPLE_ARRAY_FREE_QUARANTINE=1` clean.

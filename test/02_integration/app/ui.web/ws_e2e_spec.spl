@@ -109,10 +109,14 @@ fn ws_loopback(action: text, path: text, headers: text, message: text, code: i64
 
 fn repeat_char(ch: text, n: i64) -> text:
     var out = ""
-    var i = 0
-    while i < n:
-        out = out + ch
-        i = i + 1
+    var chunk = ch
+    var rem = n
+    while rem > 0:
+        if (rem % 2) == 1:
+            out = out + chunk
+        rem = rem / 2
+        if rem > 0:
+            chunk = chunk + chunk
     out
 
 # ============================================================================
@@ -236,6 +240,16 @@ describe "WebSocket upgrade over loopback":
         val got = ws_loopback("upgrade", path, headers, "", 0)
         expect(got).to_equal(text_to_bytes(FORBIDDEN_RESPONSE))
 
+    it "echoes Sec-WebSocket-Protocol simple-ui for subprotocol-bearer upgrades without leaking the token":
+        # @req REQ-SSPEC-INTEGRATION
+        step("upgrade carrying simple-ui and bearer.<token> in Sec-WebSocket-Protocol only")
+        val bearer = ws_bearer(WS_ORIGIN, WS_SECRET)
+        val headers = ws_upgrade_headers("Origin: {WS_ORIGIN}", "Sec-WebSocket-Protocol: simple-ui, bearer.{bearer}", "/ui/ws")
+        val got = ws_loopback("upgrade", "/ui/ws", headers, "", 0)
+        step("judge exact 101 lines and verify the bearer subprotocol is not echoed back")
+        val expected = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {RFC_ACCEPT}\r\nSec-WebSocket-Protocol: simple-ui\r\n\r\n"
+        expect(got).to_equal(text_to_bytes(expected))
+
 # ============================================================================
 # 3. Server frame emission over loopback, judged by the std parser
 # ============================================================================
@@ -280,6 +294,32 @@ describe "WebSocket server frames over loopback":
             case _:
                 expect("no-parse").to_equal("Some(Text)")
 
+    it "sends a 65536-byte text frame with a 64-bit extended length":
+        # @req REQ-SSPEC-INTEGRATION
+        step("server sends 65536 ASCII bytes")
+        val message = repeat_char("x", 65536)
+        val got = ws_loopback("text", "", "", message, 0)
+        expect(got.len()).to_equal(10 + 65536)
+        expect(got[0]).to_equal(0x81)
+        expect(got[1]).to_equal(127)
+        expect(got[2]).to_equal(0)
+        expect(got[3]).to_equal(0)
+        expect(got[4]).to_equal(0)
+        expect(got[5]).to_equal(0)
+        expect(got[6]).to_equal(0)
+        expect(got[7]).to_equal(1)
+        expect(got[8]).to_equal(0)
+        expect(got[9]).to_equal(0)
+        match ws_parse_frame(got, 0):
+            case Some(frame):
+                match frame:
+                    case Text(t):
+                        expect(t.payload).to_equal(text_to_bytes(message))
+                    case _:
+                        expect("wrong-variant").to_equal("Text")
+            case _:
+                expect("no-parse").to_equal("Some(Text)")
+
     it "sends a close frame with a big-endian status code and reason":
         # @req REQ-SSPEC-INTEGRATION
         step("server send_ws_close(1001, \"bye\")")
@@ -293,6 +333,28 @@ describe "WebSocket server frames over loopback":
                         expect(c.has_status).to_equal(true)
                         expect(c.code).to_equal(1001)
                         expect(c.reason).to_equal(text_to_bytes("bye"))
+                    case _:
+                        expect("wrong-variant").to_equal("Close")
+            case _:
+                expect("no-parse").to_equal("Some(Close)")
+
+    it "caps a close frame reason at 123 bytes per RFC 6455 section 5.5 instead of emitting 126+":
+        # @req REQ-SSPEC-INTEGRATION
+        step("server send_ws_close(1001, 130-byte reason)")
+        val long_reason = repeat_char("r", 130)
+        val got = ws_loopback("close", "", "", long_reason, 1001)
+        expect(got.len()).to_equal(2 + 125)
+        expect(got[0]).to_equal(0x88)
+        expect(got[1]).to_equal(125)
+        expect(got[2]).to_equal(0x03)
+        expect(got[3]).to_equal(0xe9)
+        match ws_parse_frame(got, 0):
+            case Some(frame):
+                match frame:
+                    case Close(c):
+                        expect(c.has_status).to_equal(true)
+                        expect(c.code).to_equal(1001)
+                        expect(c.reason).to_equal(text_to_bytes(repeat_char("r", 123)))
                     case _:
                         expect("wrong-variant").to_equal("Close")
             case _:

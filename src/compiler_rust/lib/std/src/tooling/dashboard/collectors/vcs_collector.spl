@@ -19,69 +19,96 @@ class VcsCollector:
     static fn with_path(path: text) -> VcsCollector:
         return VcsCollector { repo_path: path }
 
-    # Collect VCS state
-    fn collect() -> VcsState:
-        val bookmark = get_current_bookmark()
-        val commit_id = get_current_commit_id()
-        val commit_message = get_current_commit_message()
-        val uncommitted = count_uncommitted_files()
-        val untracked = count_untracked_files()
+    # Collect VCS state; Err names the first failing jj/sh command
+    fn collect() -> Result<VcsState, text>:
+        val bookmark = match get_current_bookmark():
+            Ok(v) -> v
+            Err(e) -> return Err(e)
+        val commit_id = match get_current_commit_id():
+            Ok(v) -> v
+            Err(e) -> return Err(e)
+        val commit_message = match get_current_commit_message():
+            Ok(v) -> v
+            Err(e) -> return Err(e)
+        val uncommitted = match count_uncommitted_files():
+            Ok(v) -> v
+            Err(e) -> return Err(e)
+        val untracked = match count_untracked_files():
+            Ok(v) -> v
+            Err(e) -> return Err(e)
 
-        return VcsState.new(
+        return Ok(VcsState.new(
             bookmark,
             commit_id,
             commit_message,
             uncommitted,
             untracked,
             now_iso8601()
-        )
+        ))
 
 # =========================================================================
 # Jujutsu Command Wrappers
 # =========================================================================
 
 # Get current bookmark name
-fn get_current_bookmark() -> text:
+fn get_current_bookmark() -> Result<text, text>:
     # Execute: jj log -r @ --no-graph -T 'bookmarks'
-    val output = execute_command("jj log -r @ --no-graph -T bookmarks")
-    return output.trim()
+    return trimmed(execute_command("jj log -r @ --no-graph -T bookmarks"))
 
 # Get current commit ID
-fn get_current_commit_id() -> text:
+fn get_current_commit_id() -> Result<text, text>:
     # Execute: jj log -r @ --no-graph -T 'commit_id.short()'
-    val output = execute_command("jj log -r @ --no-graph -T 'commit_id.short()'")
-    return output.trim()
+    return trimmed(execute_command("jj log -r @ --no-graph -T 'commit_id.short()'"))
 
 # Get current commit message
-fn get_current_commit_message() -> text:
+fn get_current_commit_message() -> Result<text, text>:
     # Execute: jj log -r @ --no-graph -T 'description.first_line()'
-    val output = execute_command("jj log -r @ --no-graph -T 'description.first_line()'")
-    return output.trim()
+    return trimmed(execute_command("jj log -r @ --no-graph -T 'description.first_line()'"))
 
 # Count uncommitted files
-fn count_uncommitted_files() -> i32:
+fn count_uncommitted_files() -> Result<i32, text>:
     # Execute: jj status --no-pager
-    val output = execute_command("jj status --no-pager")
-    return count_lines_starting_with(output, "M ")
+    return match execute_command("jj status --no-pager"):
+        Ok(output) -> Ok(count_lines_starting_with(output, "M "))
+        Err(e) -> Err(e)
 
 # Count untracked files
-fn count_untracked_files() -> i32:
+fn count_untracked_files() -> Result<i32, text>:
     # Execute: jj status --no-pager
-    val output = execute_command("jj status --no-pager")
-    return count_lines_starting_with(output, "A ")
+    return match execute_command("jj status --no-pager"):
+        Ok(output) -> Ok(count_lines_starting_with(output, "A "))
+        Err(e) -> Err(e)
 
 # =========================================================================
 # Helper Functions
 # =========================================================================
 
-# Execute shell command and return output
-fn execute_command(cmd: text) -> text:
-    # This would use SFFI to execute shell command
-    # For now, return placeholder
-    @extern("runtime", "rt_execute_command")
-    fn _rt_execute_command(cmd_ptr: &u8, cmd_len: u64) -> text
+fn trimmed(r: Result<text, text>) -> Result<text, text>:
+    return match r:
+        Ok(output) -> Ok(output.trim())
+        Err(e) -> Err(e)
 
-    return _rt_execute_command(cmd.ptr(), cmd.len())
+# Turn a finished process into Ok(stdout) or an explicit Err naming the
+# command, exit code and stderr. A missing sh/jj must never read as empty output.
+# @allow(primitive_api): exit code from rt_process_run tuple
+pub fn classify_process_result(cmd: text, out: text, err: text, code: i64) -> Result<text, text>:
+    if code != 0:
+        return Err("command failed (exit {code}): {cmd}: {err.trim()}")
+    return Ok(out)
+
+# Execute shell command and return its stdout, or Err on non-zero exit
+fn execute_command(cmd: text) -> Result<text, text>:
+    # Backed by the registered rt_process_run (env_process.rs), not the
+    # never-registered rt_execute_command.
+    @extern("runtime", "rt_process_run")
+    fn _rt_process_run(cmd: text, args: [text]) -> (text, text, i64)
+
+    val (out, err, code) = _rt_process_run("sh", ["-c", cmd])
+    return classify_process_result(cmd, out, err, code)
+
+# Clearly marked placeholder state for a dashboard that could not read the VCS
+pub fn vcs_unavailable_state(reason: text) -> VcsState:
+    return VcsState.new("(vcs unavailable)", "(vcs unavailable)", reason, 0, 0, now_iso8601())
 
 # Count lines starting with prefix
 fn count_lines_starting_with(content: text, prefix: text) -> i32:
@@ -99,12 +126,12 @@ fn count_lines_starting_with(content: text, prefix: text) -> i32:
 # =========================================================================
 
 # Collect VCS state from default location
-pub fn collect_vcs_state() -> VcsState:
+pub fn collect_vcs_state() -> Result<VcsState, text>:
     val collector = VcsCollector.new()
     return collector.collect()
 
 # Collect VCS state from custom path
-fn collect_vcs_state_from(path: text) -> VcsState:
+fn collect_vcs_state_from(path: text) -> Result<VcsState, text>:
     val collector = VcsCollector.with_path(path)
     return collector.collect()
 
