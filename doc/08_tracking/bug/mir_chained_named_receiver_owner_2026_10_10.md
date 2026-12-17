@@ -1,6 +1,6 @@
 # MIR loses named owner on a chained method result
 
-Status: OPEN. Tagged source workaround and regressions AUTHORED_UNEXECUTED.
+Status: CLOSED (P1). Source workaround removed (`span.spl:116`); unit/prevention specs and ARM64 native checks pass.
 
 Producer1fcd9a20 (compiler873ea2e4), frozen29223ded5Postgresclosure, normal
 LLVM12jobs: HIR has zero fatal records; MIR fails with unresolved method
@@ -48,3 +48,15 @@ Repro: `bin/simple test test/unit/compiler/mir/chained_named_receiver_owner_spec
 on a full checkout; then native-build `test/fixtures/compiler/chained_named_receiver_owner/original/main.spl`
 with a stage3 built from this tree and confirm MIR has no unresolved `equals`, the
 binary runs rc=0, and remove the span.spl:116 workaround.
+
+## 2026-12-17 Verification Update (CLOSED, Linux ARM64)
+
+Verified on `linux_aarch64` (`1b2a8358d5b1af9cfb5c8f779d744de83a12e4c7`):
+- `src/lib/common/bytes/span.spl:116` already uses direct `self.slice(0, prefix.span_len).equals(prefix)` (workaround removed).
+- `test/01_unit/compiler/mir/chained_named_receiver_owner_spec.spl`: `4 total, 4 passed, 0 failed` (`simple-seed-tip test --no-session-daemon`).
+- `test/01_unit/compiler/mir/chained_named_receiver_owner_prevention_spec.spl`: `2 total, 2 passed, 0 failed` (`simple-seed-tip test --no-session-daemon`).
+- Stage-2 native ARM64 LLVM & Cranelift ELFs (`stage2-admitted-9320c88e/simple native-build`):
+  - `test/fixtures/compiler/chained_named_receiver_owner/original/main.spl`: Cranelift (`79060e05eedcf2014c73b76de3e312ff693f2b41a40133119df579cfc6187d2a`, `exit=0`) and LLVM (`ee682d234d6b448a1d202ec8897a108df0f6a3ed46e9cea82768cdbc548b5e83`, `exit=0`).
+  - `test/fixtures/compiler/chained_named_receiver_owner/typed/main.spl`: Cranelift (`eae33048539b790e49a63e69787e70d04dd012793caf4a3ddb4d5c876a61d897`, `byte-span-prefix-owner-ok`, `exit=0`) and LLVM (`6e7d0eb6756084e3954403de09cadc641bc9b3329f77f337864f6c2ef8e1a90c`, `byte-span-prefix-owner-ok`, `exit=0`).
+  - `test/fixtures/compiler/chained_named_receiver_owner/parsed_positive/main.spl`: Cranelift (`9c3aa5c46b0e4de0b62c103d2118a32feed2ef6c699f53fab3c6d55852fb437f`, `chained-owner-receiver-once`, `exit=0`) and LLVM (`973121442d363347a3a530d240496e4c356a3fb1c427c22023badbfcf80163ea`, `chained-owner-receiver-once`, `exit=0`).
+  - `test/fixtures/compiler/chained_named_receiver_owner/parsed_unknown/main.spl`: rejected at MIR lowering (`failed module: FAILED ...parsed_unknown.main`, exit 1).

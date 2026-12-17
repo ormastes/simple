@@ -10,6 +10,27 @@ use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_publish_noreplace, file
 use std.nogc_sync_mut.io.path_identity.{path_final_existing, path_identity_same, path_identity_contains, path_entry_present}
 use std.common.crypto.sha256.{sha256_text}
 
+struct _DbStoreSha256Memo:
+    value: text
+    digest: text
+
+var _db_store_sha256_memo: [_DbStoreSha256Memo] = []
+
+# Process-private memo: SHA-256 is a pure function of the exact string value.
+# Avoids re-hashing large channel payloads across repeated open/encode/commit/readback.
+fn db_store_sha256_cached(value: text) -> text:
+    for entry in _db_store_sha256_memo:
+        if entry.value == value:
+            return entry.digest
+    val digest = sha256_text(value)
+    var retained: [_DbStoreSha256Memo] = []
+    val skip = if _db_store_sha256_memo.len() > 15: _db_store_sha256_memo.len() - 15 else: 0
+    for index in skip.._db_store_sha256_memo.len():
+        retained.push(_db_store_sha256_memo[index])
+    retained.push(_DbStoreSha256Memo(value: value, digest: digest))
+    _db_store_sha256_memo = retained
+    digest
+
 struct DbStoreView:
     code: text
     head: text
@@ -138,19 +159,20 @@ fn _db_store_object(root: text, head: text, channel: text) -> text:
 fn _db_store_encode(parent: text, transaction_id: text, state: text, checkpoint_anchor: text) -> text:
     # This is a storage envelope, not SCVDB-CANON signature encoding. The
     # semantic owner supplies its canonical projection as an opaque payload.
-    if checkpoint_anchor == "": return "scv-db/local-generation/v1\n{parent}\n{transaction_id}\n{sha256_text(state)}\n{state}"
-    "scv-db/local-generation/v2\n{parent}\n{transaction_id}\n{sha256_text(state)}\n{checkpoint_anchor}\n{state}"
+    val state_digest = db_store_sha256_cached(state)
+    if checkpoint_anchor == "": return "scv-db/local-generation/v1\n{parent}\n{transaction_id}\n{state_digest}\n{state}"
+    "scv-db/local-generation/v2\n{parent}\n{transaction_id}\n{state_digest}\n{checkpoint_anchor}\n{state}"
 
 fn db_store_generation_head(parent: text, transaction_id: text, state: text, checkpoint_anchor: text = "") -> Result<text, text>:
     if (parent != "" and not _db_store_digest(parent)) or not _db_store_digest(transaction_id) or (checkpoint_anchor != "" and not _db_store_digest(checkpoint_anchor)): return Err("SCVDB_STORE_IDENTITY")
     val limit = if checkpoint_anchor == "": 67108608 else: 67108352
     if state.len() > limit: return Err("SCVDB_STORE_QUOTA")
-    Ok(sha256_text(_db_store_encode(parent, transaction_id, state, checkpoint_anchor)))
+    Ok(db_store_sha256_cached(_db_store_encode(parent, transaction_id, state, checkpoint_anchor)))
 
 # Read immutable state without holding the writer lease. Reopening after a
 # process crash yields the complete old or new generation, never mixed rows.
 fn _db_store_decode_read(head: text, encoded: text) -> DbStoreView:
-    if sha256_text(encoded) != head:
+    if db_store_sha256_cached(encoded) != head:
         return _db_store_error("SCVDB_STORE_OBJECT_CORRUPT")
     val fields = encoded.split("\n")
     if fields.len() < 5 or not ["scv-db/local-generation/v1", "scv-db/local-generation/v2"].contains(fields[0]):
@@ -164,7 +186,7 @@ fn _db_store_decode_read(head: text, encoded: text) -> DbStoreView:
         anchor = fields[4]
         offset = 5
     val state = fields[offset:].join("\n")
-    if not _db_store_digest(fields[3]) or sha256_text(state) != fields[3]:
+    if not _db_store_digest(fields[3]) or db_store_sha256_cached(state) != fields[3]:
         return _db_store_error("SCVDB_STORE_PAYLOAD_CORRUPT")
     DbStoreView(code: "ok", head: head, parent: fields[1], transaction_id: fields[2], state: state, checkpoint_anchor: anchor)
 
@@ -447,4 +469,4 @@ export db_store_commit_with_absent_channels
 export db_local_path_scope, db_local_existing_canonical
 export db_store_generation_head, db_store_checkpoint_barrier, db_store_checkpoint_install_held
 
-export DbStoreReadAccounting, db_store_read_accounted
+export DbStoreReadAccounting, db_store_read_accounted, db_store_sha256_cached
