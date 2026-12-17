@@ -1,6 +1,6 @@
 # Stage 3 native compiler corrupts cross-file parser state
 
-Status: OPEN — release blocking
+Status: BLOCKED — awaiting rebuilt aarch64 Stage 3 native compiler/CLI binary (`todo:1302` / 63.5 GiB RSS cap; synced 2026-12-17)
 
 The provenance-gated Cranelift bootstrap builds and sanity-checks Stage 2. The
 original Stage-3 failure corrupted parser state across the first source-file
@@ -790,3 +790,6 @@ Verdict: **needs-artifact:stage3**. Left open. No admitted Stage 3 or Stage 4 ar
 Datapoint only, not admission evidence: on aarch64-unknown-linux-gnu, the admitted Stage 2 of pin `35861602ee8f` (an ancestor of this base) ran an UNSANCTIONED, unreceipted direct replay of the official Stage 3 argv/env. It used LLVM, dynload, `--threads 1`, `MemoryMax=48G` and entry closure `src/app/cli/main.spl`, and finished with rc=0 on 2026-12-08. It produced `/home/yoon/dev/stage3-direct-20261208/simple` (48,796,568 B, sha256 `6d4214e8b462d5c7…`; `--version` prints `Simple v1.0.0-rc.1`). Its build.log has 0 SEGV lines and complete load_sources/parse/hir/MIR phase markers. That was LLVM, not Cranelift.
 
 Artifact needed to settle this record: a provenance-gated Cranelift Stage 3 run (receipted) reaching the surface-owner handoff.
+
+## 2026-12-17 Tracking Blocker Sync (Plan 12 P5A-W5)
+- Transitioned primary shard status `open` -> `blocked` matching verified `bug_blockers` (`blk_p5a_w3_thor`) receipt in `doc/09_report/evidence/p5_app_rel100_20261216/thor_linux_qemu_receipts.sdn`.

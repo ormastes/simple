@@ -8,7 +8,7 @@
 
 ---
 
-## 1. Wave Execution Ledger (`P5A-W0` – `P5A-W4`)
+## 1. Wave Execution Ledger (`P5A-W0` – `P5A-W5`)
 
 | Wave | PR | Merge Commit | Scope | Status |
 |---|---|---|---|---|
@@ -16,7 +16,8 @@
 | `P5A-W1` | `#17801` | `11b44c46737` | Root fixes + dual SSpecs/manuals (`test_runner_new` descendant PGID reap, `package.registry` `Result<(), text>` diagnostics, `process-tree-rss-watchdog.pl` + `admit-built-stage2-compiler-tests.shs` consecutive slow-sample guard) | `COMPLETED` |
 | `P5A-W2` | `#17905` | `d4b5ce498c1` | Empirical `GH-RC74` + `STAGE2-97F762A` + QEMU verification matrix, `thor_linux_qemu_receipts.sdn`, native `baremetal_image_scan_timing_probe`, 4 new SSpec/prevention specs + `.md` manuals | `COMPLETED` |
 | `P5A-W3` | `#17907` | `84c308c8bd8` | Tracking DB closure (`7` bugs + `5` TODOs = `12` closed), Tracking v2 classification/receipts/disposition, `61` empirical `*_blockers` rows, `43` `.sdn` shards/files resealed with `.xxh3_*.csm` | `COMPLETED` |
-| `P5A-W4` | PR #5 | *(this wave)* | Sync `plan12_p5_app_linux_qemu_inventory_2026-12-16.sdn` with live DB state, `/verify` readiness + push gates, final completion report, worktree cleanup | `COMPLETED` |
+| `P5A-W4` | `#17909` | `f676760a2fb` | Sync `plan12_p5_app_linux_qemu_inventory_2026-12-16.sdn` with live DB state, `/verify` readiness + push gates, final completion report, worktree cleanup | `COMPLETED` |
+| `P5A-W5` | PR #6 | *(this wave)* | Parallel Cranelift empirical probe (`objdump` + `-134` trap), satellite repo transfers (`simple-caret-suite#24`, `simple-os#9`), `todo:1479` close, `open -> blocked` sync (**`0` `open` remaining**) | `COMPLETED` |
 
 ---
 
@@ -90,3 +91,17 @@ All 61 non-foreign open/pending/blocked items carry explicit empirical `bug_bloc
 5. **Host / QEMU / Cross-OS Device Capabilities Absent on `thor`:** `/dev/kvm` permission + `ramfb_device: false` (QEMU 8.2.2 `aarch64`), `hda-pci-enable-provider-missing` (QEMU `x86_64` WM), `libssl-dev`, `podman`, Vulkan ICD, interactive SDL display, and Windows/FreeBSD/macOS guests (`todo:1188`, `todo:1163`, `wm_guest_css_var...`, `simpleos_wm_4k...`, `todo:474`, `todo:485`, `todo:491`, `todo:870`, `todo:1324`, `todo:1480`, `2026-12-16_orphaned_simple_mcp_servers_survive_dead_parent_windows`).
 
 Frozen legacy `doc/08_tracking/bug/bug_db.sdn` and foreign-claimed TODOs (`377`, `752`, `972`, `1106`) remain untouched.
+
+---
+
+## 6. Wave `P5A-W5` Parallel Closeout & Zero-`open` Final State (`2026-12-17`)
+
+Following `plan12_p5_app_w5_carbon_hr_closeout_plan_2026-12-17.md`, all **28 remaining `open` records** (`6` bugs + `22` non-foreign TODOs) plus `2` split-repo `verification_pending` bugs were resolved across three parallel lanes:
+
+1. **Direct Verified Closure (`1` TODO):** Closed `todo:1479` (`completed`) backed by upstream closure `0ba26bfbc130` (`mcp_win32_wrapper_{reproducer,prevention}_spec.spl`, `tools-76.1`).
+2. **Two-Phase Satellite Split Transfers (`6` Items -> `wontfix` / `closed`, `disposition=superseded`):**
+   - `ormastes/simple-caret-suite#24` (`85041d58e97193a2795508d34d232c1be4b9a2b2`): `app_launchers_no_admitted_runtime_aarch64_linux_2026_10_19`, `todo:1280`, `todo:1283`.
+   - `ormastes/simple-os#9` (`61e141d65f77708f6a4258107c4f84dc06a60d31`): `wm_guest_css_var_unresolved_blocks_material_admission_2026-08-09`, `simpleos_wm_4k_footprint_exceeds_heap_window_2026-07-14`, `todo:1163`.
+3. **Empirical Cranelift Probe & `open -> blocked` Hygiene (`22` Items):**
+   - `objdump -d` + minimal `main.spl` / `lib.common.io.types` `--backend=cranelift` probes on `GH-RC74` `bin/simple-runtime` (`ffd2e436...`) confirmed `0x25c9eac T spl_cranelift_new_aot_module_config_v2` calls `rt_trap_unimplemented` (`exit -134` / `SIGABRT(6)`), while `libsimple_compiler_backfill.a` holds the Rust implementation; updated `rc74_spk_runtime...`, `todo:1378`, and `20` other verified-blocked items (`4` bugs + `16` TODOs) to `blocked`. (`pure_llvm_archive_provider_redeclares_local_symbols_2026-12-13` was already transitioned `open -> verification_pending` upstream in `44c2468f88f`.)
+- **Final 97-Record Totals:** **`40` terminal** (`29` `closed`, `10` `wontfix`, `1` `fixed`), **`53` non-foreign blocked/pending** (`27` `blocked`, `25` `verification_pending`, `1` `fix-implemented-verification-pending`), **`4` foreign-claimed `blocked`** (`377, 752, 972, 1106`), **`0` `open`**.
