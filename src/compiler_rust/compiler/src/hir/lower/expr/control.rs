@@ -6123,20 +6123,19 @@ impl Lowerer {
                 // the Err-only path below never early-returned on nil and
                 // answered `rt_enum_payload(<array>) == nil` when present, so
                 // `val a = f()?` with `f() -> [u8]?` continued past a nil and
-                // lost a present array under JIT/native while the interpreter
-                // propagated / unwrapped. Same nil-test + normalizer as above;
-                // heap handles keep their concrete type, anything else is `ANY`
-                // (a tagged word, as in the scalar case).
-                if propagate_absence {
-                    let payload_ty = match self.module.types.get(pointee) {
-                        Some(HirType::Array { .. })
-                        | Some(HirType::Dict { .. })
-                        | Some(HirType::Tuple(_))
-                        | Some(HirType::LabeledTuple(_)) => pointee,
-                        _ => TypeId::ANY,
-                    };
-                    return Ok(self.lower_option_try_branch(inner_hir, subject_ty, payload_ty, ctx, true));
-                }
+                // lost a present array under JIT/native, while `opt_dict!`
+                // fell through to `ANY` and lost `Dict<K, V>`'s value type.
+                // Same nil-test + normalizer for both `?` and `!`; heap handles
+                // keep their concrete type, anything else is `ANY` (a tagged
+                // word, as in the scalar case).
+                let payload_ty = match self.module.types.get(pointee) {
+                    Some(HirType::Array { .. })
+                    | Some(HirType::Dict { .. })
+                    | Some(HirType::Tuple(_))
+                    | Some(HirType::LabeledTuple(_)) => pointee,
+                    _ => TypeId::ANY,
+                };
+                return Ok(self.lower_option_try_branch(inner_hir, subject_ty, payload_ty, ctx, propagate_absence));
             }
         }
 

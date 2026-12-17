@@ -8,7 +8,7 @@
   - JIT interpreter lane: `JitInterpreterBackend.process_module`
     (`src/compiler/70.backend/backend/jit_interpreter.spl:969`), which shares that entry
     context since PR #17796
-- **Status:** open
+- **Status:** fixed (`9771ee2d16af3c04d63adcf87b0a22d93cbcefb3`)
 - **Related:** `jit_interpreter_script_main_global_split_2026-12-16`,
   `stage2_spec_closure_module_global_write_lost_2026-12-15`
 
@@ -57,3 +57,25 @@ probed. No spec pins once-only evaluation.
 For the entry module of a script, bind the names without evaluating the
 initializers at entry (or evaluate only those the synthetic main does not
 replay), so each initializer runs once, in source order.
+
+## Resolution (2026-12-17)
+
+Fixed in `src/compiler/70.backend/backend/interpreter.spl`
+(`init_hir_eval_context_and_consts_for_entry_v1`, `interp_script_replayed_starts`,
+`interp_entry_const_indexes`):
+
+- When entering `main` and `main.span.line == 0` (the frontend's synthetic
+  script `main`), top-level `val`/`var` bindings replayed by `main.body.stmts`
+  (matched by name and `span.start`) are excluded from eager entry constant
+  evaluation and from pre-binding `Value.Function` placeholders in `globals`, so
+  they execute once in source order inside synthetic `main`.
+- Explicit `fn main` modules (`span.line != 0`), non-`main` entry functions,
+  non-replayed module constants, and imported provider modules continue to
+  initialize their constants eagerly before `main`.
+- Verified RED->GREEN on both `InterpreterBackendImpl` and
+  `JitInterpreterBackend` (`interpret_only` and `default`) in
+  `test/01_unit/compiler/backend/script_toplevel_initializer_order_spec.spl` (6/6
+  PASS), plus existing regression specs
+  `interpreter_script_module_global_spec.spl` (9/9 PASS),
+  `jit_interpreter_script_module_global_spec.spl` (6/6 PASS), and
+  `jit_interpreter_entry_context_spec.spl` (6/6 PASS).
