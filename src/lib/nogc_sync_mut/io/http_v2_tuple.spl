@@ -1,0 +1,26 @@
+# Native C runtime (`runtime_native.c`) returns an `RtTuple` handle from
+# `rt_http_request_v2`, so raw tuple `.0` reads the `RtCoreArray` header word
+# (`258` = `RT_VALUE_HEAP_ARRAY | (RT_CORE_ARRAY_FLAG_TUPLE << 8)`) instead of
+# slot 0 (`status`). Meanwhile the Rust seed interpreter returns a real language
+# tuple whose `.0` already matches `rt_tuple_get(raw, 0)`. Decode validated
+# runtime slots when they differ, matching `rt_prims.spl` and
+# `win_https_response_from_runtime_v1`.
+
+@unsafe(reason: "validate runtime tuple arity before slot access", capabilities: [ffi])
+extern fn rt_tuple_len(tuple: (i64, text, text, [u8], text)) -> i64
+@unsafe(reason: "read a validated slot from a runtime HTTP v2 tuple", capabilities: [ffi])
+extern fn rt_tuple_get<T>(tuple: (i64, text, text, [u8], text), index: i64) -> T
+
+@representation_boundary(kind: "ffi", reason: "Materialize a language tuple from either a native runtime HTTP v2 tuple handle or an interpreter tuple", reviewers: ["ormastes", "opus-review"], capabilities: [ffi])
+@allow(primitive_api) # reason: preserves exact raw HTTP v2 tuple boundary (status, reason, headers, body, error)
+pub fn http_v2_response_from_runtime(raw: (i64, text, text, [u8], text)) -> (i64, text, text, [u8], text):
+    val arity = unsafe(capabilities: [ffi]): rt_tuple_len(raw)
+    if arity == 5:
+        val status = unsafe(capabilities: [ffi]): rt_tuple_get<i64>(raw, 0)
+        if status != raw.0 or raw.0 == 258:
+            val reason = unsafe(capabilities: [ffi]): rt_tuple_get<text>(raw, 1)
+            val headers = unsafe(capabilities: [ffi]): rt_tuple_get<text>(raw, 2)
+            val body = unsafe(capabilities: [ffi]): rt_tuple_get<[u8]>(raw, 3)
+            val error = unsafe(capabilities: [ffi]): rt_tuple_get<text>(raw, 4)
+            return (status, reason, headers, body, error)
+    raw
