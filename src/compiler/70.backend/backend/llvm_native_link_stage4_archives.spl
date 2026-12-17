@@ -18,7 +18,7 @@ use compiler.backend.llvm_capability.{find_archive_portable, find_nm_portable, f
 use compiler.backend.backend.backend_types.{CodegenTarget, OptimizationLevel}
 use compiler.backend.runtime_compiler.{compile_runtime_objects, cleanup_runtime_objects, find_c_compiler, hosted_c_compiler_plan, _get_temp_dir, _obj_ext, _is_windows, _is_mingw, _is_msvc_cc}
 use compiler.backend.linker.linker_wrapper.{link_to_native, NativeLinkConfig, hosted_native_link_arch_supported, hosted_native_link_unsupported_arch_error}
-use compiler.backend.stage4_symbol_closure.{stage4_compiler_backfill_archive_file, stage4_compiler_backfill_object_format, stage4_compiler_backfill_needs_merge, stage4_derive_compiler_backfill_manifest, stage4_compiler_backfill_localization_symbols, stage4_validate_compiler_backfill_symbol_envelope, stage4_compiler_backfill_symbol_table_fingerprint, stage4_validate_compiler_backfill_provider_disjoint, stage4_projection_localization_symbols, stage4_validate_projection_symbol_contract, stage4_runtime_native_archive_file, stage4_runtime_native_object_format, stage4_runtime_native_localization_symbols, stage4_validate_runtime_native_core_symbol_contract, stage4_runtime_legacy_compat_archive_file, stage4_runtime_legacy_compat_object_format, stage4_runtime_legacy_compat_exports, stage4_provider_symbol, stage4_runtime_legacy_compat_localization_symbols, stage4_validate_runtime_legacy_compat_symbol_contract, stage4_contracts_provider_archive_file, stage4_contracts_provider_object_format, stage4_validate_contracts_provider_symbol_contract, stage4_process_provider_archive_file, stage4_process_provider_object_format, stage4_validate_process_provider_symbol_contract, stage4_dynload_provider_archive_file, stage4_dynload_provider_object_format, stage4_font_provider_archive_file, stage4_font_provider_object_format, stage4_memtrack_provider_archive_file, stage4_memtrack_provider_object_format, stage4_time_provider_archive_file, stage4_time_provider_object_format, stage4_fork_provider_archive_file, stage4_fork_provider_object_format, stage4_windows_c_object_uses_msvc_abi, stage4_runtime_provider_object_matches, stage4_forbidden_archive_sections, stage4_requested_from_nm_output, stage4_resolve_requested_archive_owners, stage4_link_profile_fingerprint_input, stage4_validate_candidate_archive_inputs_for_platform, stage4_validate_dynload_provider_symbol_contract, stage4_validate_sqlite_demand_symbol_contract, stage4_validate_font_provider_symbol_contract, stage4_validate_memtrack_provider_symbol_contract, stage4_validate_time_provider_symbol_contract, stage4_validate_fork_provider_symbol_contract}
+use compiler.backend.stage4_symbol_closure.{stage4_compiler_backfill_archive_file, stage4_compiler_backfill_object_format, stage4_compiler_backfill_needs_merge, stage4_derive_compiler_backfill_manifest, stage4_compiler_backfill_localization_symbols, stage4_validate_compiler_backfill_symbol_envelope, stage4_compiler_backfill_symbol_table_fingerprint, stage4_validate_compiler_backfill_provider_disjoint, stage4_projection_localization_symbols, stage4_validate_projection_symbol_contract, stage4_runtime_native_archive_file, stage4_runtime_native_object_format, stage4_runtime_native_localization_symbols, stage4_validate_runtime_native_core_symbol_contract, stage4_runtime_legacy_compat_archive_file, stage4_runtime_legacy_compat_object_format, stage4_runtime_legacy_compat_exports, stage4_provider_symbol, stage4_runtime_legacy_compat_localization_symbols, stage4_validate_runtime_legacy_compat_symbol_contract, stage4_contracts_provider_archive_file, stage4_contracts_provider_object_format, stage4_validate_contracts_provider_symbol_contract, stage4_process_provider_archive_file, stage4_process_provider_object_format, stage4_validate_process_provider_symbol_contract, stage4_validate_process_provider_symbol_contract_from_source, stage4_dynload_provider_archive_file, stage4_dynload_provider_object_format, stage4_font_provider_archive_file, stage4_font_provider_object_format, stage4_memtrack_provider_archive_file, stage4_memtrack_provider_object_format, stage4_time_provider_archive_file, stage4_time_provider_object_format, stage4_fork_provider_archive_file, stage4_fork_provider_object_format, stage4_windows_c_object_uses_msvc_abi, stage4_runtime_provider_object_matches, stage4_forbidden_archive_sections, stage4_requested_from_nm_output, stage4_resolve_requested_archive_owners, stage4_link_profile_fingerprint_input, stage4_validate_candidate_archive_inputs_for_platform, stage4_validate_dynload_provider_symbol_contract, stage4_validate_sqlite_demand_symbol_contract, stage4_validate_sqlite_demand_symbol_contract_from_source, stage4_validate_font_provider_symbol_contract, stage4_validate_font_provider_symbol_contract_from_source, stage4_validate_memtrack_provider_symbol_contract, stage4_validate_memtrack_provider_symbol_contract_from_source, stage4_validate_time_provider_symbol_contract, stage4_validate_time_provider_symbol_contract_from_source, stage4_validate_fork_provider_symbol_contract, stage4_validate_fork_provider_symbol_contract_from_source}
 use std.nogc_async_mut.io.env_ops.{host_arch, host_os}
 use std.common.crypto.sha256.{sha256_u8_hex}
 use compiler.common.assurance.policy.{strictness_for_profile_name}
@@ -506,7 +506,61 @@ fn llvm_stage4_build_contracts_provider_archive(runtime_objects: [text], target_
             file_delete(archive_path)
             Err(err)
 
+fn llvm_stage4_target_symbol_closure_candidate(root: text, is_src_dir: bool) -> text:
+    val trimmed = root.trim().replace("\\", "/")
+    if trimmed == "":
+        return ""
+    val base = if trimmed.ends_with("/") and trimmed != "/": trimmed.substring(0, trimmed.byte_len() - 1) else: trimmed
+    val rel = if is_src_dir: "compiler/70.backend/backend/stage4_symbol_closure.spl" else: "src/compiler/70.backend/backend/stage4_symbol_closure.spl"
+    if base == "/":
+        "/" + rel
+    else:
+        base + "/" + rel
+
+pub fn llvm_stage4_find_target_symbol_closure_path() -> Result<text, text>:
+    """Locate the target source tree's `stage4_symbol_closure.spl` contract if present."""
+    val explicit = (env_get("SIMPLE_STAGE4_SYMBOL_CLOSURE_PATH") ?? "").trim()
+    if explicit != "":
+        if not file_exists(explicit):
+            return Err("Stage4 symbol closure contract not found at SIMPLE_STAGE4_SYMBOL_CLOSURE_PATH '" + explicit + "'")
+        return Ok(explicit)
+    for env_key in ["SIMPLE_MANAGED_PHASE4_SOURCE_ROOT", "SIMPLE_PROJECT_ROOT"]:
+        val root = (env_get(env_key) ?? "").trim()
+        if root != "":
+            val candidate = llvm_stage4_target_symbol_closure_candidate(root, false)
+            if candidate != "" and file_exists(candidate):
+                return Ok(candidate)
+    val lib_env = (env_get("SIMPLE_LIB") ?? "").trim()
+    if lib_env != "":
+        val sep = if _is_windows(): ";" else: ":"
+        for entry in lib_env.split(sep):
+            val src_candidate = llvm_stage4_target_symbol_closure_candidate(entry, true)
+            if src_candidate != "" and file_exists(src_candidate):
+                return Ok(src_candidate)
+            val root_candidate = llvm_stage4_target_symbol_closure_candidate(entry, false)
+            if root_candidate != "" and file_exists(root_candidate):
+                return Ok(root_candidate)
+    val cwd_candidate = "src/compiler/70.backend/backend/stage4_symbol_closure.spl"
+    if file_exists(cwd_candidate):
+        return Ok(cwd_candidate)
+    Ok("")
+
+pub fn llvm_stage4_read_target_symbol_closure_source() -> Result<text, text>:
+    """Read target `stage4_symbol_closure.spl` when building a target tree; Ok(\"\") triggers compiled-in fallback."""
+    val path = match llvm_stage4_find_target_symbol_closure_path():
+        case Ok(p): p
+        case Err(err): return Err(err)
+    if path == "":
+        return Ok("")
+    val content = file_read(path)
+    if content.trim() == "":
+        return Err("Stage4 symbol closure contract is empty or unreadable at '" + path + "'")
+    Ok(content)
+
 fn llvm_stage4_build_process_provider_archive(runtime_objects: [text], target_os_name: text, msvc_objects: bool, msvc_linker: bool, pid: i64) -> Result<text, text>:
+    val closure_source = match llvm_stage4_read_target_symbol_closure_source():
+        case Ok(src): src
+        case Err(err): return Err(err)
     val object_ext = if msvc_objects: ".obj" else: ".o"
     val archive_file = match stage4_process_provider_archive_file(target_os_name, msvc_linker):
         case Ok(name): name
@@ -522,7 +576,11 @@ fn llvm_stage4_build_process_provider_archive(runtime_objects: [text], target_os
         case Err(err):
             file_delete(archive_path)
             return Err(err)
-    match stage4_validate_process_provider_symbol_contract(scans[0], object_format):
+    val validation_result = if closure_source != "":
+        stage4_validate_process_provider_symbol_contract_from_source(scans[0], object_format, closure_source)
+    else:
+        stage4_validate_process_provider_symbol_contract(scans[0], object_format)
+    match validation_result:
         case Err(err):
             file_delete(archive_path)
             return Err(err)
@@ -556,6 +614,9 @@ fn llvm_stage4_build_dynload_provider_archive(runtime_objects: [text], target_os
 pub fn llvm_stage4_build_sqlite_demand_archive(runtime_objects: [text], target_os_name: text, pid: i64) -> Result<text, text>:
     if target_os_name != "linux":
         return Err("Stage4 SQLite demand bridge currently requires Linux")
+    val closure_source = match llvm_stage4_read_target_symbol_closure_source():
+        case Ok(src): src
+        case Err(err): return Err(err)
     val archive_path = match llvm_stage4_build_single_object_provider_archive(
         runtime_objects, "runtime_sqlite_demand", "sqlite-demand",
         "libsimple_stage4_sqlite_demand.a", ".o", false, pid):
@@ -567,13 +628,20 @@ pub fn llvm_stage4_build_sqlite_demand_archive(runtime_objects: [text], target_o
         case Err(err):
             file_delete(archive_path)
             return Err(err)
-    match stage4_validate_sqlite_demand_symbol_contract(scans[0], "elf"):
+    val validation_result = if closure_source != "":
+        stage4_validate_sqlite_demand_symbol_contract_from_source(scans[0], "elf", closure_source)
+    else:
+        stage4_validate_sqlite_demand_symbol_contract(scans[0], "elf")
+    match validation_result:
         case Ok(()): Ok(archive_path)
         case Err(err):
             file_delete(archive_path)
             Err(err)
 
 fn llvm_stage4_build_font_provider_archive(runtime_objects: [text], target_os_name: text, msvc_objects: bool, msvc_linker: bool, pid: i64) -> Result<text, text>:
+    val closure_source = match llvm_stage4_read_target_symbol_closure_source():
+        case Ok(src): src
+        case Err(err): return Err(err)
     val object_ext = if msvc_objects: ".obj" else: ".o"
     val archive_file = match stage4_font_provider_archive_file(target_os_name, msvc_linker):
         case Ok(name): name
@@ -589,7 +657,11 @@ fn llvm_stage4_build_font_provider_archive(runtime_objects: [text], target_os_na
         case Err(err):
             file_delete(archive_path)
             return Err(err)
-    match stage4_validate_font_provider_symbol_contract(scans[0], object_format):
+    val validation_result = if closure_source != "":
+        stage4_validate_font_provider_symbol_contract_from_source(scans[0], object_format, closure_source)
+    else:
+        stage4_validate_font_provider_symbol_contract(scans[0], object_format)
+    match validation_result:
         case Err(err):
             file_delete(archive_path)
             return Err(err)
@@ -597,6 +669,9 @@ fn llvm_stage4_build_font_provider_archive(runtime_objects: [text], target_os_na
     Ok(archive_path)
 
 fn llvm_stage4_build_memtrack_provider_archive(runtime_objects: [text], target_os_name: text, msvc_objects: bool, msvc_linker: bool, pid: i64) -> Result<text, text>:
+    val closure_source = match llvm_stage4_read_target_symbol_closure_source():
+        case Ok(src): src
+        case Err(err): return Err(err)
     val object_ext = if msvc_objects: ".obj" else: ".o"
     val archive_file = match stage4_memtrack_provider_archive_file(target_os_name, msvc_linker):
         case Ok(name): name
@@ -612,7 +687,11 @@ fn llvm_stage4_build_memtrack_provider_archive(runtime_objects: [text], target_o
         case Err(err):
             file_delete(archive_path)
             return Err(err)
-    match stage4_validate_memtrack_provider_symbol_contract(scans[0], object_format):
+    val validation_result = if closure_source != "":
+        stage4_validate_memtrack_provider_symbol_contract_from_source(scans[0], object_format, closure_source)
+    else:
+        stage4_validate_memtrack_provider_symbol_contract(scans[0], object_format)
+    match validation_result:
         case Err(err):
             file_delete(archive_path)
             return Err(err)
@@ -620,6 +699,9 @@ fn llvm_stage4_build_memtrack_provider_archive(runtime_objects: [text], target_o
     Ok(archive_path)
 
 fn llvm_stage4_build_time_provider_archive(runtime_objects: [text], target_os_name: text, msvc_objects: bool, msvc_linker: bool, pid: i64) -> Result<text, text>:
+    val closure_source = match llvm_stage4_read_target_symbol_closure_source():
+        case Ok(src): src
+        case Err(err): return Err(err)
     val object_ext = if msvc_objects: ".obj" else: ".o"
     val archive_file = match stage4_time_provider_archive_file(target_os_name, msvc_linker):
         case Ok(name): name
@@ -635,7 +717,11 @@ fn llvm_stage4_build_time_provider_archive(runtime_objects: [text], target_os_na
         case Err(err):
             file_delete(archive_path)
             return Err(err)
-    match stage4_validate_time_provider_symbol_contract(scans[0], object_format):
+    val validation_result = if closure_source != "":
+        stage4_validate_time_provider_symbol_contract_from_source(scans[0], object_format, closure_source)
+    else:
+        stage4_validate_time_provider_symbol_contract(scans[0], object_format)
+    match validation_result:
         case Err(err):
             file_delete(archive_path)
             return Err(err)
@@ -643,6 +729,9 @@ fn llvm_stage4_build_time_provider_archive(runtime_objects: [text], target_os_na
     Ok(archive_path)
 
 fn llvm_stage4_build_fork_provider_archive(runtime_objects: [text], target_os_name: text, msvc_objects: bool, msvc_linker: bool, pid: i64) -> Result<text, text>:
+    val closure_source = match llvm_stage4_read_target_symbol_closure_source():
+        case Ok(src): src
+        case Err(err): return Err(err)
     val object_ext = if msvc_objects: ".obj" else: ".o"
     val archive_file = match stage4_fork_provider_archive_file(target_os_name, msvc_linker):
         case Ok(name): name
@@ -658,7 +747,11 @@ fn llvm_stage4_build_fork_provider_archive(runtime_objects: [text], target_os_na
         case Err(err):
             file_delete(archive_path)
             return Err(err)
-    match stage4_validate_fork_provider_symbol_contract(scans[0], object_format):
+    val validation_result = if closure_source != "":
+        stage4_validate_fork_provider_symbol_contract_from_source(scans[0], object_format, closure_source)
+    else:
+        stage4_validate_fork_provider_symbol_contract(scans[0], object_format)
+    match validation_result:
         case Err(err):
             file_delete(archive_path)
             return Err(err)

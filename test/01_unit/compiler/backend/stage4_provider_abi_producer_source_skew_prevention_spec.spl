@@ -1,0 +1,154 @@
+# Prevention spec for bug:
+# doc/08_tracking/bug/stage4_provider_abi_producer_source_skew_2026-12-16.md
+#
+# Verifies fail-closed invariants of target-source Stage 4 provider ABI checking:
+# - Undeclared extra symbols are still rejected.
+# - Missing required symbols are still rejected.
+# - Malformed or missing target-source contracts fail closed.
+# - Empty source falls back to compiled-in lists.
+# - Explicit SIMPLE_STAGE4_SYMBOL_CLOSURE_PATH and source wiring fail closed when invalid.
+
+use std.spec.*
+use std.io_runtime.{file_read}
+use compiler.backend.stage4_symbol_closure.{
+    stage4_parse_process_provider_contract_from_source,
+    stage4_validate_process_provider_symbol_contract_from_source,
+    stage4_validate_fork_provider_symbol_contract_from_source,
+    stage4_validate_memtrack_provider_symbol_contract_from_source,
+    stage4_validate_font_provider_symbol_contract_from_source,
+    stage4_validate_time_provider_symbol_contract_from_source,
+    stage4_validate_sqlite_demand_symbol_contract_from_source
+}
+use compiler.backend.llvm_native_link_stage4_archives.{
+    llvm_stage4_find_target_symbol_closure_path,
+    llvm_stage4_read_target_symbol_closure_source
+}
+
+fn _base_posix_process_nm() -> text:
+    (
+        "0001 T rt_browser_renderer_read_stdin_some\n" +
+        "0002 T rt_browser_renderer_sandbox_enter\n" +
+        "0003 T rt_browser_renderer_spawn_sandboxed\n" +
+        "0004 T rt_browser_renderer_write_protocol_some\n" +
+        "0005 T rt_browser_renderer_write_stdout_some\n" +
+        "0006 T rt_process_close_piped\n" +
+        "0007 T rt_process_is_alive\n" +
+        "0008 T rt_process_read_stdout\n" +
+        "0009 T rt_process_run_bounded\n" +
+        "0010 T rt_process_run_timeout\n" +
+        "0011 T rt_process_spawn_piped\n" +
+        "0012 T rt_process_write_stdin\n" +
+        "0013 T rt_process_write_stdin_some\n" +
+        "0014 T rt_editor_poll_simple_dap_stopped\n" +
+        "0015 T rt_editor_spawn_simple_dap\n" +
+        "0016 T rt_editor_start_simple_dap\n" +
+        "0017 T rt_editor_wait_simple_dap_stopped\n"
+    )
+
+describe "Stage4 provider ABI producer/source skew prevention":
+    it "still rejects undeclared symbols and missing required symbols under target source contract":
+        val target_source = file_read("src/compiler/70.backend/backend/stage4_symbol_closure.spl")
+        val posix_ok = _base_posix_process_nm()
+
+        # Undeclared extra symbol must still fail closed.
+        val undeclared_res = stage4_validate_process_provider_symbol_contract_from_source(
+            posix_ok + "0099 T rt_undeclared_process_symbol\n", "elf", target_source
+        )
+        expect(undeclared_res.is_err()).to_equal(true)
+        expect(undeclared_res.unwrap_err()).to_contain("Stage4 process provider definitions differ from the exact ABI")
+
+        # Missing required symbol must still fail closed.
+        val missing_res = stage4_validate_process_provider_symbol_contract_from_source(
+            posix_ok.replace("0009 T rt_process_run_bounded\n", ""), "elf", target_source
+        )
+        expect(missing_res.is_err()).to_equal(true)
+        expect(missing_res.unwrap_err()).to_contain("missing exact ABI symbol 'rt_process_run_bounded'")
+
+        # Missing POSIX-required editor symbol must still fail closed on ELF, while Windows omits it.
+        val missing_editor_elf = stage4_validate_process_provider_symbol_contract_from_source(
+            posix_ok.replace("0017 T rt_editor_wait_simple_dap_stopped\n", ""), "elf", target_source
+        )
+        expect(missing_editor_elf.is_err()).to_equal(true)
+
+    it "parses process expected and optional symbols across comment lines and falls back on empty source":
+        val target_source = file_read("src/compiler/70.backend/backend/stage4_symbol_closure.spl")
+        val (elf_expected, elf_optional) = stage4_parse_process_provider_contract_from_source(target_source, "elf").unwrap()
+        val (win_expected, _) = stage4_parse_process_provider_contract_from_source(target_source, "coff-msvc").unwrap()
+        expect(elf_expected.len()).to_equal(17)
+        expect(win_expected.len()).to_equal(13)
+        expect(elf_optional.contains("rt_browser_renderer_namespaces_active")).to_equal(true)
+
+        # Empty source falls back to compiled-in contract.
+        expect(stage4_validate_process_provider_symbol_contract_from_source(_base_posix_process_nm(), "elf", "").is_ok()).to_equal(true)
+        expect(stage4_validate_process_provider_symbol_contract_from_source(_base_posix_process_nm() + "0099 T rt_unknown\n", "elf", "").is_err()).to_equal(true)
+
+        # Malformed source fails closed instead of silently falling back or passing empty lists.
+        expect(stage4_validate_process_provider_symbol_contract_from_source(_base_posix_process_nm(), "elf", "fn unrelated(): 0\n").is_err()).to_equal(true)
+        expect(stage4_validate_process_provider_symbol_contract_from_source(_base_posix_process_nm(), "elf", "pub fn stage4_validate_process_provider_symbol_contract(nm_output: text, object_format: text):\n    var expected: [text] = []\n").is_err()).to_equal(true)
+
+    it "supports target-source validation for sibling runtime providers":
+        val target_source = file_read("src/compiler/70.backend/backend/stage4_symbol_closure.spl")
+        val patched = target_source
+            .replace("\"simple_process_launch_admission_check_v1\"", "\"simple_process_launch_admission_check_v1\", \"rt_fork_future_v2\"")
+            .replace("\"rt_heap_peak_bytes\"", "\"rt_heap_peak_bytes\", \"rt_memtrack_future_v2\"")
+            .replace("\"rt_font_line_gap\"", "\"rt_font_line_gap\", \"rt_font_future_v2\"")
+            .replace("\"rt_time_now_seconds_f64\"", "\"rt_time_now_seconds_f64\", \"rt_time_future_v2\"")
+            .replace("\"spl_sqlite_demand_state\"", "\"spl_sqlite_demand_state\", \"rt_sqlite_future_v2\"")
+
+        val fork_nm =
+            "0001 T rt_fork_child_setup\n0002 T rt_fork_parent_wait\n0003 T rt_fork_parent_wait_bounded\n" +
+            "0004 T rt_fork_parent_timed_out\n0005 T rt_fork_parent_signaled\n0006 T rt_fork_parent_stdout\n" +
+            "0007 T rt_fork_parent_stderr\n0008 T rt_fork_child_exit\n0009 T rt_fork_future_v2\n" +
+            "                 U g_memtrack_enabled\n                 U spl_memtrack_record\n                 U spl_memtrack_unrecord\n"
+        expect(stage4_validate_fork_provider_symbol_contract_from_source(fork_nm, "elf", patched).is_ok()).to_equal(true)
+        expect(stage4_validate_fork_provider_symbol_contract_from_source(fork_nm + "0010 T rt_fork_undeclared\n", "elf", patched).is_err()).to_equal(true)
+
+        val mem_nm =
+            "0001 D g_memtrack_enabled\n0002 T spl_memtrack_enable\n0003 T spl_memtrack_disable\n" +
+            "0004 T spl_memtrack_is_enabled\n0005 T spl_memtrack_record\n0006 T spl_memtrack_unrecord\n" +
+            "0007 T spl_memtrack_snapshot\n0008 T spl_memtrack_dump_since\n0009 T spl_memtrack_live_count\n" +
+            "0010 T spl_memtrack_live_bytes\n0011 T spl_memtrack_reset\n0012 T spl_memtrack_count_since\n" +
+            "0013 T spl_memtrack_bytes_since\n0014 T spl_memtrack_set_listener\n0015 T spl_memtrack_clear_listener\n" +
+            "0016 T rt_memtrack_future_v2\n"
+        expect(stage4_validate_memtrack_provider_symbol_contract_from_source(mem_nm, "elf", patched).is_ok()).to_equal(true)
+        expect(stage4_validate_memtrack_provider_symbol_contract_from_source(mem_nm + "0017 T rt_mem_undeclared\n", "elf", patched).is_err()).to_equal(true)
+
+        val font_nm =
+            "0001 T rt_font_load_bytes\n0002 T rt_font_load\n0003 T rt_font_free\n0004 T rt_font_glyph_bitmap\n" +
+            "0005 T rt_font_glyph_index\n0006 T rt_font_glyph_bitmap_index\n0007 T rt_font_bitmap_width\n" +
+            "0008 T rt_font_bitmap_height\n0009 T rt_font_bitmap_xoff\n0010 T rt_font_bitmap_yoff\n" +
+            "0011 T rt_font_bitmap_get_pixel\n0012 T rt_font_bitmap_free\n0013 T rt_font_glyph_advance\n" +
+            "0014 T rt_font_glyph_advance_index\n0015 T rt_font_line_height\n0016 T rt_font_ascent\n" +
+            "0017 T rt_font_descent\n0018 T rt_font_line_gap\n0019 T rt_font_future_v2\n"
+        expect(stage4_validate_font_provider_symbol_contract_from_source(font_nm, "elf", patched).is_ok()).to_equal(true)
+
+        val time_nm =
+            "0001 T rt_progress_clock_now_nanos\n0002 T rt_progress_tls_clear\n0003 T rt_progress_tls_is_initialized\n" +
+            "0004 T rt_progress_tls_start_nanos\n0005 T rt_progress_tls_store_start_nanos\n" +
+            "0006 T rt_time_now_seconds_f64\n0007 T rt_time_future_v2\n"
+        expect(stage4_validate_time_provider_symbol_contract_from_source(time_nm, "elf", patched).is_ok()).to_equal(true)
+
+        val sqlite_nm =
+            "0001 T rt_sqlite_begin\n0002 T rt_sqlite_bind_float\n0003 T rt_sqlite_bind_int\n" +
+            "0004 T rt_sqlite_bind_null\n0005 T rt_sqlite_bind_text\n0006 T rt_sqlite_changes\n" +
+            "0007 T rt_sqlite_close\n0008 T rt_sqlite_column_count\n0009 T rt_sqlite_column_float\n" +
+            "0010 T rt_sqlite_column_int\n0011 T rt_sqlite_column_name\n0012 T rt_sqlite_column_text\n" +
+            "0013 T rt_sqlite_column_type\n0014 T rt_sqlite_commit\n0015 T rt_sqlite_error_message\n" +
+            "0016 T rt_sqlite_execute\n0017 T rt_sqlite_execute_batch\n0018 T rt_sqlite_finalize\n" +
+            "0019 T rt_sqlite_last_insert_rowid\n0020 T rt_sqlite_open\n0021 T rt_sqlite_open_memory\n" +
+            "0022 T rt_sqlite_prepare\n0023 T rt_sqlite_query\n0024 T rt_sqlite_query_done\n" +
+            "0025 T rt_sqlite_query_next\n0026 T rt_sqlite_reset\n0027 T rt_sqlite_rollback\n" +
+            "0028 T spl_sqlite_demand_state\n0029 T rt_sqlite_future_v2\n" +
+            "                 U rt_sha256_file_raw_v1\n                 U rt_string_data\n" +
+            "                 U rt_string_len\n                 U rt_string_new\n                 U spl_dynlib_snapshot_linux\n"
+        expect(stage4_validate_sqlite_demand_symbol_contract_from_source(sqlite_nm, "elf", patched).is_ok()).to_equal(true)
+
+    it "resolves target source contract path and wires it in llvm_native_link_stage4_archives":
+        val found_path = llvm_stage4_find_target_symbol_closure_path().unwrap()
+        expect(found_path).to_end_with("compiler/70.backend/backend/stage4_symbol_closure.spl")
+        val loaded = llvm_stage4_read_target_symbol_closure_source().unwrap()
+        expect(loaded).to_contain("stage4_validate_process_provider_symbol_contract")
+
+        val archives_src = file_read("src/compiler/70.backend/backend/llvm_native_link_stage4_archives.spl")
+        expect(archives_src).to_contain("stage4_validate_process_provider_symbol_contract_from_source(scans[0], object_format, closure_source)")
+        expect(archives_src).to_contain("stage4_validate_process_provider_symbol_contract(scans[0], object_format)")
