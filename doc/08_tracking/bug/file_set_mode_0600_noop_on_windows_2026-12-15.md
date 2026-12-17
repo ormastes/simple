@@ -149,3 +149,22 @@ the native Rust runtime (`src/compiler_rust/runtime/src/value/sffi/file_io/file_
 chmod (0 / -1); the pre-fa97ebcaa21 core-only weak variant and the `_WIN32` branch return 0
 unconditionally, so a core-only link reports success without restricting. Not changed;
 `secret_file_restrict_v1` avoids it on Windows by using the ACL path.
+
+### Follow-up (2026-12-17, work/host-execution-common-owner-only-spec-20261217)
+
+- **Spec update:** `test/03_system/app/orchestrator/feature/host_execution_common_contract_spec.spl`
+  now asserts `secret_file_is_owner_only_v1` for the intent, observation, and inspection
+  stores (matching `host_helper_owner_spec.spl` and `controller_dispatch_config_spec.spl`;
+  POSIX stays exact `mode == 0o600`, Windows checks protected single-ACE current-user
+  DACL) and passes 5/5 on Windows.
+- **Private-directory (`0o700`) audit:**
+  `src/lib/nogc_sync_mut/io/local_authority_policy_v1.spl:126`
+  (`local-policy-root-not-private`) and
+  `src/lib/nogc_sync_mut/orchestration/controller_dispatch_config_v1.spl:47`
+  (`dispatch-root-not-private`) are documented POSIX-only path-mode loaders that
+  intentionally fail closed on Windows (pinned by
+  `test/01_unit/lib/nogc_sync_mut/fs/host_path_local_root_spec.spl:181`), because Windows
+  private state is owned by handle-relative `io.windows_private_file_v1` in
+  `orchestration.host_windows_deployment_v2`. Admitting Windows path-mode roots there
+  would weaken TOCTOU isolation and violate the pinned contract; left intentionally
+  untouched.

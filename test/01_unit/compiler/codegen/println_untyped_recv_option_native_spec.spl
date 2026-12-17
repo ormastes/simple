@@ -1,0 +1,71 @@
+# @cover src/lib/nogc_sync_mut/concurrent/channel.spl 1%
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl 1%
+# @req REQ-SSPEC-UNIT
+# @tag:unix
+"""Native parity: untyped Channel.recv() / Option / Any print and unwrap.
+
+Bug native_println_untyped_recv_option_prints_value_handle_2026-12-17 (TODO 1543):
+Compiles `test/01_unit/compiler/codegen/fixtures/println_untyped_recv_option.spl`
+with `native-build --backend=llvm` and verifies exact line-for-line parity
+with the interpreter oracle (`Option::None`, `Option::Some(7)`, `Option::Some(0)`,
+`false`, `41`, `41`, `Option::Some(7)`, `Option::Some(7)`, `7`).
+
+Binary under test: the first executable of `SIMPLE_SPEC_COMPILER`, `SIMPLE_BIN`,
+`bin/simple`, and `bin/release/x86_64-unknown-linux-gnu/simple`; skipped when
+none exists.
+"""
+use std.spec
+
+extern fn rt_process_run(cmd: text, args: [text]) -> (text, text, i64)
+extern fn rt_env_get(key: text) -> text?
+extern fn rt_file_read_text(path: text) -> text?
+
+val FIXTURE_PATH = "test/01_unit/compiler/codegen/fixtures/println_untyped_recv_option.spl"
+val OUT_DIR = "build/test/println_untyped_recv_option"
+val OUT_BIN = "{OUT_DIR}/println_untyped_recv_option"
+
+fn compiler_bin() -> text:
+    var candidates = [rt_env_get("SIMPLE_SPEC_COMPILER") ?? "", rt_env_get("SIMPLE_BIN") ?? ""]
+    candidates = candidates + ["bin/simple", "bin/release/x86_64-unknown-linux-gnu/simple"]
+    for c in candidates:
+        if c != "" and rt_process_run("test", ["-x", c]).2 == 0:
+            return c
+    ""
+
+val COMPILER = compiler_bin()
+
+fn build_native() -> (text, text, i64):
+    val _mk = rt_process_run("mkdir", ["-p", OUT_DIR])
+    rt_process_run("env", ["SIMPLE_BINARY={COMPILER}", "SIMPLE_MCDC_MODE=off", "timeout", "1500", COMPILER, "native-build", "--backend=llvm", FIXTURE_PATH, "-o", OUT_BIN])
+
+fn run_native() -> (text, text, i64):
+    rt_process_run("timeout", ["20", OUT_BIN])
+
+val NOT_BUILT = ("", "", -1000)
+val _native_build = if COMPILER != "": build_native() else: NOT_BUILT
+val _native_run = if _native_build.2 == 0: run_native() else: NOT_BUILT
+
+val EXPECTED_OUTPUT = "Option::None\nOption::Some(7)\nOption::Some(0)\nfalse\n41\n41\nOption::Some(7)\nOption::Some(7)\n7\n"
+
+describe "native: untyped Channel.recv(), Option, and Any print/unwrap parity":
+    it "keeps the parity fixture covering empty, zero, recv, if-val, typed unwrap, Some, and Any":
+        # @req REQ-SSPEC-UNIT
+        val src = rt_file_read_text(FIXTURE_PATH) ?? ""
+        expect(src).to_contain("ch.try_recv()")
+        expect(src).to_contain("ch.recv()")
+        expect(src).to_contain("if val x = v2:")
+        expect(src).to_contain("val got: i64? = ch.recv()")
+        expect(src).to_contain("val a = Some(7)")
+        expect(src).to_contain("val b: i64? = Some(7)")
+        expect(src).to_contain("val c: Any = 7")
+
+    it "matches interpreter output for Channel.recv(), Option, and Any":
+        # @req REQ-SSPEC-UNIT
+        if COMPILER == "":
+            skip("native untyped recv option print", "no native compiler: set SIMPLE_SPEC_COMPILER or SIMPLE_BIN")
+            return
+        if _native_build.2 != 0:
+            expect(_native_build.0 + _native_build.1).to_equal("")
+        expect(_native_build.2).to_equal(0)
+        expect(_native_run.2).to_equal(0)
+        expect(_native_run.0).to_equal(EXPECTED_OUTPUT)

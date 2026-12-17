@@ -3,7 +3,7 @@
 - **Severity:** P3
 - **Found:** 2026-12-15, Fable review of `work/free-me-copyback-20261215`
 - **Component:** call-site checking for `me` receivers; sites in `src/compiler/99.loader/`
-- **Status:** fixed (PR `#17681` merged `38cb91748345`; `test/01_unit/compiler/hir/immutable_receiver_field_to_me_param_spec.spl` 6/6 pass)
+- **Status:** CLOSED (PR `#17681` merged `38cb91748345`; re-verified 2026-12-17 at `6770a3497d19566c11888b598e53f28f98192675` on `linux_aarch64`: `test/01_unit/compiler/hir/immutable_receiver_field_to_me_param_spec.spl` 6/6 pass, `test/01_unit/compiler/backend/interpreter_free_me_receiver_positional_hir_spec.spl` 3/3 pass)
 
 ## Sites
 

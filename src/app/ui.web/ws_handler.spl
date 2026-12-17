@@ -154,16 +154,21 @@ fn send_ws_text(stream: ConnStream, message: text) -> bool:
 
 fn send_ws_close(stream: ConnStream, code: i64, reason: text) -> bool:
     """Send a WebSocket close frame with status code and reason."""
-    val reason_bytes = ui_web_ws_text_to_bytes(reason)
-    val reason_len = reason_bytes.len()
-    val payload_len = 2 + reason_len
-    var frame: [u8] = [0x88u8]
-    if payload_len < 126:
-        frame.push(payload_len.to_u8())
-    else:
-        frame.push(126u8)
-        frame.push(((payload_len / 256) & 0xFF).to_u8())
-        frame.push((payload_len & 0xFF).to_u8())
+    val raw_reason_bytes = ui_web_ws_text_to_bytes(reason)
+    var max_reason_len = raw_reason_bytes.len()
+    if max_reason_len > 123:
+        max_reason_len = 123
+        # RFC 6455 section 5.5 limits control frames to 125 payload bytes
+        # (2-byte status code + at most 123 reason bytes); avoid cutting mid-UTF-8.
+        while max_reason_len > 0 and (raw_reason_bytes[max_reason_len].to_i64() & 0xC0) == 0x80:
+            max_reason_len = max_reason_len - 1
+    var reason_bytes: [u8] = []
+    var i = 0
+    while i < max_reason_len:
+        reason_bytes.push(raw_reason_bytes[i])
+        i = i + 1
+    val payload_len = 2 + reason_bytes.len()
+    var frame: [u8] = [0x88u8, payload_len.to_u8()]
     frame.push(((code / 256) & 0xFF).to_u8())
     frame.push((code & 0xFF).to_u8())
     frame = frame + reason_bytes

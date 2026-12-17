@@ -1,9 +1,8 @@
 # An unregistered `@extern fn` is not a link error — it is a silent nil, a silent 0, or a SIGILL (2026-08-01)
 
-**Status:** PARTIALLY FIXED. The live `_cos`/`_sin` instance is fixed and a
-detection gate (`scripts/check/check-extern-registration.shs`) now enumerates
-the family. The per-lane fall-through sites are located but NOT patched — each
-needs a bootstrap rebuild.
+**Status:** blocked (2026-12-17)
+
+*(Prior status: PARTIALLY FIXED — `_cos`/`_sin` fixed and `scripts/check/check-extern-registration.shs` added; per-lane native-link fall-through sites need a bootstrap/seed rebuild.)*
 
 **Class:** silent wrong answer. Related:
 `game2d_f64_to_i32_extern_unregistered_2026-07-31.md` (same family; commit
@@ -938,3 +937,12 @@ partially fixed (_cos/_sin instance closed); the extern-registration policy rema
 
 - Probed `@extern fn _bogus_arm64_probe` via `bin/local/simple run` on ARM64 Linux: fails closed (`refusing to substitute nil for an unresolved extern`, `rc=1`).
 - `sh scripts/check/check-extern-registration.shs`: `extern_decl_total=15163 extern_registered=3771 extern_bare_exempt=29 extern_unregistered=1449 extern_registration_ok=true`. Native-link weak-stub lanes C1-C3 and 3 legacy externs remain; stays `open`.
+
+## Update 2026-12-17 (plan2 a13-a6-externs — blocked on `a6_seed_stub_rebuild`)
+
+- **Landed on `work/a13-a6-externs-20261216`:** dropped 3 legacy unregistered externs (`rt_execute_command`, `rt_reflect_source_file`, `rt_reflect_function_name`):
+  - `vcs_collector.execute_command` now calls registered `rt_process_run` and returns `Err` on non-zero exit (`classify_process_result`), with `DashboardCollector` falling back to `vcs_unavailable_state`.
+  - Snapshot `expect_snapshot` now returns `Fail` when `config.name` or `config.source_file` is `None` (`SnapshotConfig.with_source_file` added; placeholder values and `get_current_test_name` removed).
+  - Specs (`simple-local-20261205-lazyjit-beta.exe`, interpreter, `windows_x86_64`): `test/01_unit/compiler/extern_unbacked_refusal_spec.spl` (1/1 PASS), `test/01_unit/compiler/legacy_std_failure_surface_spec.spl` (3/3 PASS), `test/01_unit/compiler/native_stub_fail_closed_guard_spec.spl` (1/1 PASS, structural inventory only). Gap: snapshot-runner failure lacks an executable spec on the seed because legacy `module X:` syntax in `config.spl:4` does not parse on the seed.
+- **Status & blocker (`a6_seed_stub_rebuild`, `seed_rebuild`):** marked `blocked` in `doc/08_tracking/bug/db/unregistered_extern_silent_nil_2026-08-01.sdn`. Target: `src/compiler_rust/compiler/src/linker/native_binary/stubs.rs`. Resume condition: change the weak `return 0` stub for non-`rt_` externs (`stubs.rs:361`) to fail closed and make `check_no_fake_rt_stubs` refuse when the runtime cannot be inspected (`stubs.rs:890`), then rebuild the seed and run a native-build probe of a bogus extern.
+- **Still open alongside blocker:** `rt_sha256` unbacked (`tooling/core/incremental.spl`), C3 SimpleOS `auto_stubs.c`, and doc stages 4/5.

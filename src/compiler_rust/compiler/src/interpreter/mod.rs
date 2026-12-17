@@ -32,6 +32,7 @@ pub(crate) use interpreter_state::{
 };
 pub use interpreter_state::{
     flatten_statement_owner_marker,
+    tag_flattened_statement_carrier,
     check_execution_limit,
     clear_interpreter_state,
     get_current_file,

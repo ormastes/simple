@@ -1,32 +1,32 @@
 """
 # HIR Cache File-Existence Facade Contract
 
-The HIR cache uses the canonical
-`std.nogc_sync_mut.io_runtime.file_exists` owner for three migrated
-cache-entry probes and two consolidated shard-marker probes. Other runtime
-operations retain their distinct raw sentinel and mutation contracts; this is
-a leaf migration, not a runtime-family removal claim.
+The HIR cache uses the canonical `std.io_runtime.file_exists` owner for cache
+probes and shard-ledger/sidecar probes, with zero direct `rt_file_exists`
+ownership, and reads cache entries through one unbounded `hir_cache_entry_read_v1`
+helper without changing cache-load order.
 """
 
 use std.spec.step
 use std.io_runtime.{read_file_text}
 
 describe "HIR cache file-existence facade ownership":
-    it "uses the exact facade for three cache probes and two existing shard probes":
+    it "uses the exact facade for cache and shard-ledger probes with no raw rt_file_exists":
         step("Load the HIR cache source")
         val source = read_file_text("src/compiler/80.driver/driver_hir_cache.spl")
 
-        step("Require the canonical owner for three migrated cache probes and two consolidated marker probes")
-        expect(source).to_contain("use std.nogc_sync_mut.io_runtime.{file_exists, file_read_nullable}")
+        step("Require the canonical owner for cache-entry probes")
+        expect(source).to_contain("use std.io_runtime.\{file_exists, file_read_nullable, env_get_opt}")
         expect(source).to_contain("if closure_digest == \"\" or not file_exists(source_path):")
-        expect(source).to_contain("fn hir_cache_has(key: text) -> bool:")
-        expect(source).to_contain("val valid = hir_cache_load_in_owned_scope(key) != nil")
+        expect(source).to_contain("fn hir_cache_has(key: text,")
+        expect(source).to_contain("_hir_cache_entry_valid_without_decode(path,")
         expect(source).to_contain("if not file_exists(path):")
 
-        step("Retain the two pre-existing shard-marker probes")
-        expect(source).to_contain("if file_exists(marker):")
-        expect(source).to_contain("if not file_exists(marker):")
-        expect(source.split("file_exists(").len() - 1).to_equal(5)
+        step("Require the canonical owner for shard-claim and sidecar settle probes")
+        expect(source).to_contain("if not file_exists(claim_path):")
+        expect(source).to_contain("if sidecar == \"\" or not file_exists(sidecar): return (\"\", \"\")")
+        expect(source).to_contain("if file_exists(sidecar): return true")
+        expect(source.split("file_exists(").len() - 1).to_equal(10)
 
         step("Reject duplicate raw ownership in this leaf")
         expect(source).to_not_contain("extern fn rt_file_exists")
@@ -37,7 +37,7 @@ describe "HIR cache file-existence facade ownership":
         val source = read_file_text("src/compiler/80.driver/driver_hir_cache.spl")
 
         step("Entries bypass the 16 MiB text session (hir_codec.spl's entry is ~20.7 MB); one raw read site")
-        expect(source).to_contain("use std.nogc_sync_mut.io_runtime.{file_exists, file_read_nullable}")
+        expect(source).to_contain("use std.io_runtime.\{file_exists, file_read_nullable, env_get_opt}")
         expect(source).to_contain("fn hir_cache_entry_read_v1(path: text) -> text:")
         expect(source).to_contain("val raw = hir_cache_entry_read_v1(path)")
         expect(source).to_not_contain("val raw = file_read_nullable(path) ?? \"\"")
@@ -51,11 +51,10 @@ describe "HIR cache file-existence facade ownership":
         expect(read_pos).to_be_greater_than(exists_pos)
         expect(parse_pos).to_be_greater_than(read_pos)
 
-        step("Preserve non-equivalent exact write, move, cleanup, and environment calls")
-        expect(source).to_contain("extern fn rt_file_write_text(path: text, content: text) -> bool")
-        expect(source).to_contain("extern fn rt_file_move(src: text, dst: text) -> bool")
+        step("Preserve canonical atomic-write, cleanup, and environment owners")
+        expect(source).to_contain("use std.nogc_sync_mut.io.file_ops.\{file_create_exclusive, file_publish_noreplace, file_atomic_write,")
         expect(source).to_contain("extern fn rt_file_delete(path: text) -> bool")
         expect(source).to_contain("use std.nogc_async_mut.sosix.environment.\{sosix_env_get_nullable}")
-        expect(source).to_contain("if not rt_file_write_text(tmp, hir_cache_header()")
-        expect(source).to_contain("if rt_file_move(tmp, final_path):")
-        expect(source).to_contain("val _cleaned = rt_file_delete(tmp)")
+        expect(source).to_not_contain("extern fn rt_file_write_text")
+        expect(source).to_not_contain("extern fn rt_file_move")
+        expect(source).to_contain("val _discarded = rt_file_delete(tmp_path)")

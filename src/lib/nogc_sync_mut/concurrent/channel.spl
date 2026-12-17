@@ -113,10 +113,40 @@ extern fn rt_channel_send_checked<T>(channel_id: i64, value: T) -> i64
 extern fn rt_channel_try_recv<T>(channel_id: i64) -> T?
 @unsafe(reason: "raw runtime channel blocking receive ABI; contract: nil means closed, timed out, or no admitted message", capabilities: [ffi])
 extern fn rt_channel_recv<T>(channel_id: i64) -> T?
+@unsafe(reason: "raw atomic checked channel blocking receive ABI; contract: 0 closed/invalid, 1 received into out_ptr", capabilities: [ffi])
+extern fn rt_channel_recv_checked(channel_id: i64, out_ptr: i64) -> i64
+@unsafe(reason: "raw atomic checked channel nonblocking receive ABI; contract: 0 closed/invalid, 1 received into out_ptr, 2 empty", capabilities: [ffi])
+extern fn rt_channel_try_recv_checked(channel_id: i64, out_ptr: i64) -> i64
 @unsafe(reason: "raw runtime channel close ABI; contract: close is idempotent", capabilities: [ffi])
 extern fn rt_channel_close(channel_id: i64)
 @unsafe(reason: "raw runtime channel state ABI; contract: one means closed and zero means open", capabilities: [ffi])
 extern fn rt_channel_is_closed(channel_id: i64) -> i64
+@unsafe(reason: "raw runtime JIT predicate; contract: true when executing under JIT", capabilities: [ffi])
+extern fn rt_is_jit_runtime() -> bool
+@unsafe(reason: "raw runtime heap allocation for single out-word checked channel receive", capabilities: [ffi])
+extern fn rt_alloc(size: i64) -> i64
+@unsafe(reason: "raw runtime heap free matching rt_alloc", capabilities: [ffi])
+extern fn rt_free(ptr: i64)
+@unsafe(reason: "raw runtime word read for checked channel receive out_ptr", capabilities: [ffi])
+extern fn rt_ptr_read_i64(ptr: i64, offset: i64) -> i64
+@unsafe(reason: "construct canonical Option::Some(payload) from checked channel tagged payload", capabilities: [ffi])
+extern fn rt_enum_new<T>(enum_id: i32, discriminant: i32, payload: i64) -> T?
+
+fn _native_channel_recv_option<T>(channel_id: i64, blocking: bool) -> T?:
+    val out_ptr = unsafe(capabilities: [ffi]):
+        rt_alloc(8)
+    if out_ptr == 0:
+        return None
+    val status = unsafe(capabilities: [ffi]):
+        if blocking: rt_channel_recv_checked(channel_id, out_ptr) else: rt_channel_try_recv_checked(channel_id, out_ptr)
+    val raw = unsafe(capabilities: [ffi]):
+        rt_ptr_read_i64(out_ptr, 0)
+    unsafe(capabilities: [ffi]):
+        rt_free(out_ptr)
+    if status != 1:
+        return None
+    unsafe(capabilities: [ffi]):
+        rt_enum_new(1 as i32, 0 as i32, raw)
 
 # Authoritative send outcome returned by checked channel operations.
 # Preserves legacy Channel.try_send(bool) while letting callers distinguish
@@ -182,16 +212,24 @@ class Channel:
     # Thread-safe - multiple threads can try_recv concurrently.
     # @tag:api
     fn try_recv<T>() -> T?:
-        unsafe(capabilities: [ffi]):
-            rt_channel_try_recv(self._id)
+        val jit = unsafe(capabilities: [ffi]):
+            rt_is_jit_runtime()
+        if is_interpreter_runtime() or jit:
+            return unsafe(capabilities: [ffi]):
+                rt_channel_try_recv(self._id)
+        _native_channel_recv_option(self._id, false)
 
     # Blocking receive - waits until message available.
     # Returns nil if channel is closed and empty.
     # Thread-safe - blocks current thread until message ready.
     # @tag:api
     fn recv<T>() -> T?:
-        unsafe(capabilities: [ffi]):
-            rt_channel_recv(self._id)
+        val jit = unsafe(capabilities: [ffi]):
+            rt_is_jit_runtime()
+        if is_interpreter_runtime() or jit:
+            return unsafe(capabilities: [ffi]):
+                rt_channel_recv(self._id)
+        _native_channel_recv_option(self._id, true)
 
     # Closes the channel - no new sends accepted.
     # Existing buffered messages remain receivable.
@@ -249,8 +287,12 @@ fn channel_send_i64_by_id(id: i64, value: i64):
         rt_channel_send(id, value)
 
 fn channel_try_recv_by_id<T>(id: i64) -> T?:
-    unsafe(capabilities: [ffi]):
-        rt_channel_try_recv(id)
+    val jit = unsafe(capabilities: [ffi]):
+        rt_is_jit_runtime()
+    if is_interpreter_runtime() or jit:
+        return unsafe(capabilities: [ffi]):
+            rt_channel_try_recv(id)
+    _native_channel_recv_option(id, false)
 
 fn channel_close_by_id(id: i64):
     unsafe(capabilities: [ffi]):

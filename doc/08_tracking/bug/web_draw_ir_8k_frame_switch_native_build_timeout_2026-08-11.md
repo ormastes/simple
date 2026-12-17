@@ -1,6 +1,6 @@
 # Web/DrawIR 8K frame-switch evidence cannot reach native execution — 2026-08-11
 
-Status: PARTIAL FIX; NATIVE 8K EVIDENCE OPEN
+Status: verification_pending (2026-12-17)
 
 The persistent `Engine2dCompositorBackend` benchmark seeds one 7680x4320 Web
 DrawIR frame, then times exact producer-generation/revision reuse. It requires
@@ -208,3 +208,14 @@ tracked separately. No in-lane change.
 Verdict: **blocked:native-8k-evidence**. Left open. No admitted Stage 3 or Stage 4 artifact exists on this host, and a concurrent bootstrap blocked starting one.
 
 Artifact needed to settle this record: a self-hosted native build of the Engine2dCompositorBackend 8K benchmark, from an admitted compiler.
+
+## 2026-12-17 Update (plan2-wave2 A9 — verification_pending)
+
+- **Status:** `verification_pending (2026-12-17)` (matches `doc/08_tracking/bug/db/web_draw_ir_8k_frame_switch_native_build_timeout_2026-08-11.sdn`).
+- **Implementation & behavioural coverage:**
+  - `src/os/hosted/hosted_browser_renderer_registry.spl` now consults `hosted_browser_frame_switch_decide` in `_store_frame` before pixel render and requires matching frame provenance before frame-switch reuse (`hosted_browser_frame_switch_contract_spec` 0/1 -> 1/1; `engine2d_frame_switch_receipt_spec` 5/5; plus behavioural coverage in `test/01_unit/os/hosted/hosted_browser_frame_switch_registry_spec.spl`).
+  - `test/05_perf/graphics_2d/bench_web_draw_ir_8k_frame_switch.spl` now runs `FRAMES=200` with portable `process_rss_kb` reporting.
+- **Seed JIT evidence (`windows_x86_64`, seed sha256 `6a41f4bbd2b6`):**
+  `WEB_DRAW_IR_8K_SWITCH status=pass frames=200 redraw_frames=1 reused_frames=200 p95_ns=14100 rss_kb=2991152 fallback=false readback_mode=cpu_mirror checksum_mismatches=0`.
+- **Remaining verification to close:** Acceptance still requires a reusable native artifact built within the build budget and a native Linux `x86_64` evidence row (`rc.75` `native-build` of the bench was not run in this lane). Pre-existing unrelated failures in `hosted_browser_renderer_policy`, `entry_source`, and `compositor_revision_route_source` specs are unchanged before and after.
+- **Forward-port note (`simple-os`):** Because `src/os` is a `phase1_frozen` migrated legacy prefix (`id=simple-os`), the edits to `src/os/hosted/hosted_browser_renderer_registry.spl` are authorized on this branch via `Allow-Frozen-Legacy-Update: simple-os` and must be forward-ported to `ormastes/simple-os`.
