@@ -42,3 +42,16 @@ Bind `rt_enum_discriminant` in the backend interpreter's extern dispatch,
 returning the variant index of a `Value.Enum`. Alternatively, have
 `interp_enum_discriminant_raw` use a pure-Simple discriminant when it is being
 interpreted.
+
+
+## Closeout Verification (2026-12-17, `carbon-bugclose-20261217`, `linux_aarch64`)
+
+- **Verdict:** `closed` (`fixed`) on `dd6ad615d4f`.
+- **Binary lineage:** Confirmed `d627f885eb6` (`rt_enum_discriminant` -> `interp_guest_discriminant`) and `5da31e96ea5` (`rt_dict_contains` binding) are both ancestors of `STAGE2-8056804` (`805680411c35`).
+- **Verification runs:**
+  - `SEED` (`7822808ad2d75b96`): `test/01_unit/compiler/backend/interpreter_enum_duplicate_discriminant_spec.spl` — `4 total, 4 passed, 0 failed`.
+  - `SEED` (`7822808ad2d75b96`): `test/01_unit/compiler/backend/interpreter_enum_named_payload_spec.spl` — `3 total, 3 passed, 0 failed`.
+  - `SEED` (`7822808ad2d75b96`): `test/01_unit/compiler/backend/interpreter_enum_discriminant_spec.spl` — `14 total, 14 passed, 0 failed`.
+  - `STAGE2-8056804` (`519d0a7279b1594d`): `run /tmp/carb-L2/probe_rt_enum_direct.spl` — `ENUM_DIRECT:0,1,2,7,8,0,1,-1` / `STAGE2_RT_ENUM_DISC_OK` (`rc=0`).
+  - `STAGE2-8056804` (`519d0a7279b1594d`): `run /tmp/carb-L2/probe_rt_dict_contains.spl` — `STAGE2_RT_DICT_CONTAINS_OK` (`rc=0`).
+  - Note: `SEED` run of `interpreter_mut_param_copyout_spec.spl` scored `61 total, 60 passed, 1 failed` on an unrelated aliased-field example (`int:78` vs `int:18`).

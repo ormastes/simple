@@ -129,3 +129,14 @@ without proving that path executes for this entry.
   - `test/01_unit/compiler/35.semantics/primitive_receiver_intrinsic_ufcs_precedence_spec.spl`: `6/6` PASS
   - `test/01_unit/lib/primitive_conversion_ufcs_precedence_spec.spl`: `4/4` PASS
 - Synced doc status to `fix-implemented-verification-pending` (`wait-verify`): Stage 2/3 `native-build` + execution of `test/03_system/native/primitive_to_i64_collision.spl` remains pending.
+
+
+## Native Verification Addendum (2026-12-17, `carbon-bugclose-20261217`, `linux_aarch64`)
+
+- **Verdict:** Remains `verification_pending` on `dd6ad615d4f` (do not close).
+- **Unit specs (`SEED`, `7822808ad2d75b96`):**
+  - `test/01_unit/compiler/35.semantics/primitive_receiver_intrinsic_ufcs_precedence_spec.spl`: `6 total, 6 passed, 0 failed`
+  - `test/01_unit/lib/primitive_conversion_ufcs_precedence_spec.spl`: `4 total, 4 passed, 0 failed`
+- **Native build (`STAGE2-8056804`, `519d0a7279b1594d`) of `test/03_system/native/primitive_to_i64_collision.spl`:** **FAILED**:
+  - Default mode: HIR lowering error `E-CHAR-INT-CONTEXT: a char has no integer value (\`to_i64\`) at 51:21` (promoted to error under ADR-005 `173d57f74cc`).
+  - With `SIMPLE_CHAR_INT_CONTEXT=warn`: HIR lowering passed (`2/2`), then MIR lowering failed at `56:8` (`valid.unwrap_or(0)` where `val valid = "42".to_i64()`): `MIR lowering error: unresolved method call: unwrap_or route=runtime-fallback key=::unwrap_or owner= struct_method_syms=no record_instance_method=n/a lookup_method_in_type=no (receiver_has_type=false receiver_type_kind=-1)`.
