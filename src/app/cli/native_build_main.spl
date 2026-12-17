@@ -142,7 +142,8 @@ use std.nogc_sync_mut.io.host_capacity.{host_capacity_probe_v1, host_capacity_id
 use compiler.driver.cache.cache_root.{machine_cache_root}
 use compiler.driver.driver_build.native_cache_lease.{NativeCacheLease, native_cache_build_root,
     native_cache_lease_begin, native_cache_lease_end, native_cache_sweep_with_lease}
-use std.nogc_sync_mut.io.disk_bound.{disk_bound_cap_bytes, disk_bound_keep_newest_prefix_dirs, disk_bound_build_epoch_latch}
+use std.nogc_sync_mut.io.disk_bound.{disk_bound_cap_bytes, disk_bound_keep_newest_prefix_dirs, disk_bound_build_epoch_latch, disk_bound_keyed_hex_name_v1}
+use std.nogc_sync_mut.path.{basename}
 use compiler.driver.compile_failure_policy.{compile_fail_fast_requested}
 use compiler.driver.driver_hir_worker_surface_v1.{parse_shard_skeleton_env_v1}
 use compiler.driver.driver_log_helpers.{build_trace_enabled, log_build_trace,
@@ -164,7 +165,8 @@ use compiler.driver.driver_build.native_mir_shard.{native_mir_shard_outcome_v1,
     native_mir_shard_run_key_selection_v1, native_mir_shard_resume_full_pass_line_v1,
     native_cache_scope_start_retention_due_v1, native_cache_scope_start_retention_v1,
     NATIVE_CACHE_SCOPE_RETENTION_DONE_ENV_V1}
-use std.nogc_sync_mut.io.disk_bound.{disk_bound_cap_bytes, disk_bound_keep_newest_prefix_dirs, disk_bound_build_epoch_latch}
+use std.nogc_sync_mut.io.disk_bound.{disk_bound_cap_bytes, disk_bound_keep_newest_prefix_dirs, disk_bound_build_epoch_latch, disk_bound_keyed_hex_name_v1}
+use std.nogc_sync_mut.path.{basename}
 use compiler.driver.driver_build.incremental.{native_build_compiler_identity, native_build_cache_lane}
 use compiler.driver.cache.native_build_environment_identity.{native_build_module_environment_fingerprint_v1}
 use compiler.core.cfg_platform.{cfg_guard_context_identity_v1, cfg_detect_os, cfg_detect_arch}
@@ -288,7 +290,9 @@ fn self_exe() -> text:
     val argv = get_args() ?? []
     if argv.len() > 0:
         val argv0 = argv[0]
-        if argv0 != "" and (argv0.ends_with("/simple") or argv0.ends_with("simple.exe")) and file_exists(argv0):
+        if argv0 != "" and (argv0.ends_with("/simple") or argv0.ends_with("simple.exe") or
+                argv0.ends_with("/simple-runtime") or argv0.ends_with("/simple-debug")) and
+                file_exists(argv0):
             return argv0
     if host_os() == "macos":
         val macos_exe = _cli_self_exe_via_pid_query(true)
@@ -2883,12 +2887,58 @@ pub fn native_build_capsule_abort_v1(log_line: text, reason: text,
     native_build_env_restore_v1("SIMPLE_BUILD_PROGRESS_EVENTS", old_progress_events)
     "fail"
 
+pub fn native_build_strip_clean_flag_v1(args: [text]) -> [text]:
+    var out: [text] = []
+    var index = 0
+    while index < args.len():
+        val arg = args[index]
+        if native_build_is_value_consuming_flag(arg):
+            out = out.push(arg)
+            if index + 1 < args.len():
+                out = out.push(args[index + 1])
+            index = index + 2
+            continue
+        if arg != "--clean":
+            out = out.push(arg)
+        index = index + 1
+    out
+
+# reason: boolean clean-cache status consumed directly by native-build coordinator and unit tests
+@allow(primitive_api)
+pub fn native_build_clean_file_worker_cache_v1(args: [text]) -> bool:
+    var ok = true
+    val cache_root = native_cache_build_root(
+        native_build_cache_dir_base_for_v1(args, env_get("SIMPLE_NATIVE_BUILD_CACHE_DIR") ?? ""))
+    if cache_root != "" and dir_exists(cache_root):
+        for entry in dir_list_or_empty(cache_root):
+            val name = basename(entry.replace("\\", "/"))
+            if disk_bound_keyed_hex_name_v1(name, "s", 33):
+                val scope_dir = "{cache_root}/{name}"
+                if not dir_remove_all(scope_dir):
+                    ok = false
+    val inc_output = output_path_arg(args)
+    if inc_output != "":
+        val inc_producer = file_worker_inc_producer_v1(
+            native_build_cache_scope_key(None, None, [], 0, native_build_frontend_identity()), args)
+        val inc_dir = file_worker_inc_dir_v1(machine_cache_root(), inc_producer, path_absolute(inc_output))
+        if inc_dir != "" and dir_exists(inc_dir):
+            if not dir_remove_all(inc_dir):
+                ok = false
+    ok
+
 pub fn native_build_focused_capsule_shards_v1(base: [text], args: [text], allow_mir: bool) -> text:
     if (env_get("SIMPLE_MIR_SHARD") ?? "") != "" or (env_get("SIMPLE_HIR_SHARD") ?? "") != "" or
             (env_get("SIMPLE_PARSE_SHARD") ?? "") != "" or
             (env_get("SIMPLE_MIR_SHARD_LINK") ?? "") != "":
         return ""      # a shard child (or an externally driven link); never recurse
-    if (env_get("SIMPLE_NATIVE_BUILD_CLEAN") ?? "") == "1" or args.contains("--clean"):
+    val clean_requested = (env_get("SIMPLE_NATIVE_BUILD_CLEAN") ?? "") == "1" or args.contains("--clean")
+    val unified_file_worker_route = allow_mir and
+        native_file_worker_unified_route_admitted_v1(
+            native_build_has_entry(args),
+            env_get(NATIVE_BOOTSTRAP_WHOLE_PROGRAM_ENV_V1) ?? "",
+            env_get_nullable(NATIVE_FILE_WORKERS_ENV_V1) ?? NATIVE_PER_FILE_PIPELINE_DEFAULT_V1,
+            env_get("SIMPLE_MIR_SHARDING") ?? "")
+    if clean_requested and not unified_file_worker_route:
         return ""      # every worker would wipe the shared object scope
     if native_build_emit_entry_object_requested_v1(args, env_get("SIMPLE_NATIVE_BUILD_EMIT_OBJECT") ?? ""):
         return ""      # --emit-entry-object is ineligible for file-worker / MIR sharding (entry-object emit lane)
@@ -2901,6 +2951,19 @@ pub fn native_build_focused_capsule_shards_v1(base: [text], args: [text], allow_
         return ""
     native_build_bind_cache_dirs_from_args_v1(args)
     native_build_publish_cache_scope_v1(simple_bin)
+    val old_clean_env = native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_CLEAN")
+    val effective_base = if clean_requested: native_build_strip_clean_flag_v1(base) else: base
+    val effective_args = if clean_requested: native_build_strip_clean_flag_v1(args) else: args
+    if clean_requested:
+        if not native_build_clean_file_worker_cache_v1(effective_args):
+            eprint "[capsule-shard] warning: clean cache wipe incomplete before unified file-worker pool"
+        env_unset("SIMPLE_NATIVE_BUILD_CLEAN")
+    val result = _native_build_focused_capsule_shards_run_v1(effective_base, effective_args, allow_mir, simple_bin)
+    if clean_requested:
+        native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_CLEAN", old_clean_env)
+    result
+
+fn _native_build_focused_capsule_shards_run_v1(base: [text], args: [text], allow_mir: bool, simple_bin: text) -> text:
     if not native_build_closure_ensure_published_for_shards_v1(args):
         return ""
     val timeout_ms = native_build_timeout_ms(args)
@@ -5613,6 +5676,9 @@ impl CompileInvoker for NativeFileUnitProcessInvokerV1:
         val old_mir_shard = native_build_env_saved_v1("SIMPLE_MIR_SHARD")
         val old_mir_queue = native_build_env_saved_v1("SIMPLE_MIR_SHARD_QUEUE")
         val old_mir_owner = native_build_env_saved_v1("SIMPLE_MIR_SHARD_OWNER")
+        val old_rc_raw_graph = native_build_env_saved_v1("SIMPLE_RC_RAW_GRAPH")
+        if (env_get("SIMPLE_RC_RAW_GRAPH") ?? "") == "":
+            env_set("SIMPLE_RC_RAW_GRAPH", "1")
         val unit_pool_workers = native_file_worker_plan_batch_v1("", self.spec, []).worker_count
         env_set(NATIVE_FILE_WORKER_UNIT_ENV_V1, "1")
         env_set("SIMPLE_NATIVE_FILE_WORKERS", "{unit_pool_workers}")
@@ -5637,6 +5703,7 @@ impl CompileInvoker for NativeFileUnitProcessInvokerV1:
         native_build_env_restore_v1("SIMPLE_MIR_SHARD", old_mir_shard)
         native_build_env_restore_v1("SIMPLE_MIR_SHARD_QUEUE", old_mir_queue)
         native_build_env_restore_v1("SIMPLE_MIR_SHARD_OWNER", old_mir_owner)
+        native_build_env_restore_v1("SIMPLE_RC_RAW_GRAPH", old_rc_raw_graph)
         code
 
 # Prints a worker failure and records it beside the MIR ledger so the
