@@ -1,14 +1,61 @@
-extern fn rt_file_read_text(path: text) -> text?
+# @cover src/lib/nogc_sync_mut/http/response.spl
+# @cover src/lib/nogc_async_mut/http/response.spl
+# @cover src/lib/gc_async_mut/http/response.spl
+use std.spec
+use std.io_runtime.{host_os, getpid, file_exists}
+use std.env.{env_get}
+use std.io.process_ops.{process_run_bounded}
+use std.nogc_sync_mut.http.response.{parse_response}
 
-describe "http response empty input guard":
-    it "returns a default response before indexing split lines":
-        val gc_source = rt_file_read_text("src/lib/gc_async_mut/http/response.spl") ?? ""
-        val nogc_source = rt_file_read_text("src/lib/nogc_async_mut/http/response.spl") ?? ""
-        val sync_source = rt_file_read_text("src/lib/nogc_sync_mut/http/response.spl") ?? ""
+fn _resolve_simple_bin() -> text:
+    val configured = env_get("SIMPLE_BINARY")
+    if configured != "" and file_exists(configured):
+        return configured
+    if host_os() == "linux":
+        val (rl_out, _rl_err, rl_code) = process_run_bounded("readlink", ["-f", "/proc/{getpid()}/exe"], 2000, 4096)
+        if rl_code == 0 and rl_out.trim() != "":
+            return rl_out.trim()
+    if file_exists("bin/local/simple"):
+        return "bin/local/simple"
+    if file_exists("bin/simple"):
+        return "bin/simple"
+    if host_os() == "windows":
+        val (out, _e, code) = process_run_bounded("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "(Get-Process -Id {getpid()}).Path"], 20000, 65536)
+        return if code == 0: out.trim() else: ""
+    val (ps_out, _pe, ps_code) = process_run_bounded("ps", ["-o", "comm=", "-p", "{getpid()}"], 2000, 65536)
+    if ps_code == 0: ps_out.trim() else: ""
 
-        expect(gc_source).to_contain("if text == \"\":")
-        expect(gc_source).to_contain("return (\"HTTP/1.1\", 200, \"OK\", [], \"\")")
-        expect(nogc_source).to_contain("if text == \"\":")
-        expect(nogc_source).to_contain("return (\"HTTP/1.1\", 200, \"OK\", [], \"\")")
-        expect(sync_source).to_contain("if text == \"\":")
-        expect(sync_source).to_contain("return (\"HTTP/1.1\", 200, \"OK\", [], \"\")")
+fn _run_tier_spec(spec_path: text):
+    val bin = _resolve_simple_bin()
+    expect(bin != "").to_equal(true)
+    val (out, err, code) = process_run_bounded(bin, ["test", "--no-session-daemon", spec_path], 60000, 1048576)
+    expect(code).to_equal(0)
+    expect(out + err).to_contain("Failed: 0")
+
+describe "http response empty input guard across tiers":
+    it "nogc_sync_mut parse_response returns default 200 OK tuple for empty input":
+        val parsed = parse_response("")
+        expect(parsed[0]).to_equal("HTTP/1.1")
+        expect(parsed[1]).to_equal(200)
+        expect(parsed[2]).to_equal("OK")
+        expect(parsed[3].length()).to_equal(0)
+        expect(parsed[4]).to_equal("")
+
+    it "nogc_sync_mut parse_response handles status-line-only and full response inputs":
+        val short_resp = parse_response("HTTP/1.1 204 No Content")
+        expect(short_resp[1]).to_equal(204)
+        expect(short_resp[2]).to_equal("No Content")
+        expect(short_resp[4]).to_equal("")
+
+        val full_resp = parse_response("HTTP/1.1 201 Created\r\nContent-Type: text/plain\r\n\r\nok")
+        expect(full_resp[1]).to_equal(201)
+        expect(full_resp[3].length()).to_equal(1)
+        expect(full_resp[4]).to_equal("ok")
+
+    it "gc_async_mut parse_response passes its isolated tier behavioral spec":
+        # Run in an isolated process so same-signature parse_response cannot collide.
+        _run_tier_spec("test/01_unit/lib/gc_async_mut/http/response_spec.spl")
+
+    it "nogc_async_mut parse_response passes its isolated tier behavioral spec":
+        # Run in an isolated process so same-signature parse_response cannot collide.
+        _run_tier_spec("test/01_unit/lib/nogc_async_mut/http/response_spec.spl")
