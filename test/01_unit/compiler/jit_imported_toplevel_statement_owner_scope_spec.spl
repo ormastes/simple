@@ -1,0 +1,84 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-UNIT
+
+"""
+## Purpose and audience
+
+Purpose: prevention for
+jit_imported_toplevel_statement_reads_entry_import_binding_2026-12-16. On the
+JIT lane an imported module's top-level assignment resolves globals through the module that wrote them, while the entry's
+own statements keep the entry's explicit imports. The lane must stay on the JIT (`SIMPLE_JIT_STRICT=1`, no
+interpreter fallback) and print exactly what the interpreter prints.
+Audience: compiler engineers maintaining the JIT script/spec entry synthesis
+(`wrap_module_statements_into_main`, `src/compiler_rust/driver/src/exec_core.rs`).
+
+## Operator workflow
+
+1. Run `bin/simple test test/01_unit/compiler/jit_imported_toplevel_statement_owner_scope_spec.spl`.
+
+## Compatibility and limitations
+
+Shells out to the seed binary (`SIMPLE_BIN`, default `bin/simple`).
+Fixture: `test/fixtures/jit_toplevel_stmt_owner/`.
+"""
+
+# doc-path: doc/08_tracking/bug/db/jit_imported_toplevel_statement_reads_entry_import_binding_2026-12-16.sdn
+# @manual: primary
+
+"""
+# JIT: imported top-level statements are lowered as code of their own module
+
+Bug: doc/08_tracking/bug/db/jit_imported_toplevel_statement_reads_entry_import_binding_2026-12-16.sdn
+"""
+use std.spec.step
+
+use std.spipe.*
+use std.io_runtime.{env_get, cwd_process}
+use app.io.process_ops.{process_run_timeout}
+
+fn simple_binary() -> text:
+    var configured = env_get("SIMPLE_BIN") ?? ""
+    if configured == "":
+        configured = env_get("SIMPLE_BINARY") ?? ""
+    if configured == "":
+        configured = "bin/simple"
+    if configured.starts_with("/"):
+        return configured
+    cwd_process() + "/" + configured
+
+fn run_fixture(env_prefix: text) -> (text, text, i64):
+    val script = env_prefix + " '" + simple_binary() + "' run test/fixtures/jit_toplevel_stmt_owner/main.spl"
+    process_run_timeout("sh", ["-c", script], 300000)
+
+fn run_jit_strict() -> (text, text, i64):
+    run_fixture("SIMPLE_EXECUTION_MODE=jit SIMPLE_JIT_STRICT=1")
+
+describe "JIT: imported top-level statements keep their own module's scope":
+    # @manual scenario evidence
+
+    it "stays on the JIT lane":
+        # @req: REQ-SSPEC-UNIT
+        val (stdout, stderr, code) = run_jit_strict()
+        expect(code).to_equal(0)
+        expect(stderr.contains("jit-bail")).to_equal(false)
+
+    it "an imported top-level assignment reads and writes its own module's globals":
+        # @req: REQ-SSPEC-UNIT
+        val (stdout, stderr, code) = run_jit_strict()
+        expect(stdout.contains("b_value 2000 hits 2000")).to_equal(true)
+        expect(stdout.contains("hits 1000")).to_equal(false)
+
+    it "the entry's statements after the imports still read the explicitly imported global":
+        # @req: REQ-SSPEC-UNIT
+        val (stdout, stderr, code) = run_jit_strict()
+        expect(stdout.contains("entry sees 1000")).to_equal(true)
+        expect(stdout.contains("entry X is a_mod's")).to_equal(true)
+
+    it "prints exactly what the interpreter prints, in the same order":
+        # @req: REQ-SSPEC-UNIT
+        val (jit_out, jit_err, jit_code) = run_jit_strict()
+        val (interp_out, interp_err, interp_code) = run_fixture("SIMPLE_EXECUTION_MODE=interpret")
+        expect(jit_code).to_equal(0)
+        expect(interp_code).to_equal(0)
+        expect(jit_out).to_equal(interp_out)
+        expect(jit_out.contains("entry sees 1000\nentry X is a_mod's\nb_value 2000 hits 2000")).to_equal(true)
