@@ -31,7 +31,7 @@ use compiler.mir._MirLowering.module_lowering.*
 use compiler.mir._MirLowering.provider_metadata.{mir_provider_callable_key}
 use compiler.mir.mir_data.{bootstrap_fn_ret_hir_type_lookup}
 use compiler.driver.driver_mir_shard_hir_residency_v1.{hir_module_interface_only_v1}
-use compiler.driver.driver_hir_cache.{hir_cache_store, hir_cache_parser_binding_v1, hir_shard_key_sidecar_write_v1, hir_shard_key_sidecar_path_v1, hir_unit_import_interface_load_v1, hir_shard_provider_settle_wait_v1, hir_unit_import_iface_wait_ms_v1, hir_unit_owner_pool_size_v1}
+use compiler.driver.driver_hir_cache.{hir_cache_store, hir_cache_parser_binding_v1, hir_shard_key_sidecar_write_v1, hir_shard_key_sidecar_path_v1, hir_unit_import_interface_load_v1, hir_shard_provider_settle_wait_v1, hir_unit_import_iface_wait_ms_v1, hir_unit_owner_pool_size_v1, hir_shard_settle_inventory_reads_v1}
 use compiler.driver.driver_mir_physical_owners.{driver_mir_owner_disposition_v1}
 use app.io.env_ops.{env_get, env_set}
 use std.common.crypto.sha256.{sha256_text}
@@ -240,5 +240,32 @@ describe "single-owner unit pool never waits on a provider":
         val t1 = current_time_ms()
         expect(hir_shard_provider_settle_wait_v1(q, "wal.spl", 400)).to_equal(false)
         expect(current_time_ms() - t1 >= 400).to_equal(true)
+        expect(env_set("SIMPLE_HIR_SHARD_OWNER", old_owner)).to_be(true)
+        expect(rt_dir_remove_all(q)).to_be(true)
+
+# Every import row of a per-file unit calls the settle wait. It read and split
+# the whole frozen inventory (7,645 rows, 1.8 MB in the boot-s6 compiler-CLI
+# build) before it looked for the sidecar: ~6 ms and ~11 MB of never-freed
+# scratch per row, 1,382 rows in the late unit h12. A published sidecar
+# decides the answer alone; the inventory is read only when it is absent. Bug
+# doc/08_tracking/bug/compiler_cli_native_build_interface_load_2026-12-17.md
+describe "a published provider settles without reading the inventory":
+    it "answers a published sidecar from the sidecar alone":
+        val q = "build/uih_settle_pub_{rt_getpid()}"
+        expect(rt_dir_create_all(q)).to_be(true)
+        expect(file_atomic_write(q + "/inventory", "identity\ncore.spl\nwal.spl")).to_be(true)
+        val old_owner = env_get("SIMPLE_HIR_SHARD_OWNER") ?? ""
+        expect(env_set("SIMPLE_HIR_SHARD_OWNER", "0/2@0~h0")).to_be(true)
+        expect(hir_shard_key_sidecar_write_v1(q, "core.spl", sha256_text("k"), sha256_text("b"))).to_be(true)
+        val reads0 = hir_shard_settle_inventory_reads_v1()
+        expect(hir_shard_provider_settle_wait_v1(q, "core.spl", 60000)).to_equal(true)
+        expect(hir_shard_settle_inventory_reads_v1() - reads0).to_equal(0)
+        # Absent sidecar: the inventory still decides whether to wait.
+        val t1 = current_time_ms()
+        expect(hir_shard_provider_settle_wait_v1(q, "wal.spl", 400)).to_equal(false)
+        expect(current_time_ms() - t1 >= 400).to_equal(true)
+        expect(hir_shard_settle_inventory_reads_v1() - reads0).to_equal(1)
+        expect(hir_shard_provider_settle_wait_v1(q, "other.spl", 60000)).to_equal(false)
+        expect(hir_shard_settle_inventory_reads_v1() - reads0).to_equal(2)
         expect(env_set("SIMPLE_HIR_SHARD_OWNER", old_owner)).to_be(true)
         expect(rt_dir_remove_all(q)).to_be(true)
