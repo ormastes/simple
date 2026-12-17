@@ -1261,3 +1261,39 @@ fn empty_lambda_spelling_does_not_widen_captures() {
         assert_eq!(captures, &expected, "{spelling}: used is parameter 1");
     }
 }
+
+#[test]
+fn unwrapped_optional_dict_index_then_field_resolves_value_type() {
+    let source = concat!(
+        "struct Row:\n    content_digest: text\n    count: i64\n\n",
+        "struct OtherRow:\n    content_digest: i64\n    extra: text\n\n",
+        "fn probe_sugar(checkpoint: Dict<text, Row>?, key: text) -> text:\n",
+        "    checkpoint![key].content_digest\n\n",
+        "fn probe_sugar_count(checkpoint: Dict<text, Row>?, key: text) -> i64:\n",
+        "    checkpoint![key].count\n\n",
+        "fn probe_option(checkpoint: Option<Dict<text, Row>>, key: text) -> text:\n",
+        "    checkpoint![key].content_digest\n\n",
+        "fn probe_inferred(checkpoint: Dict<text, Row>?, key: text) -> [text]:\n",
+        "    [checkpoint![key].content_digest]\n",
+    );
+    let module = parse_and_lower(source).expect("unwrapped optional dict index then struct field must lower");
+    for (fname, expected_ty) in [
+        ("probe_sugar", TypeId::STRING),
+        ("probe_sugar_count", TypeId::I64),
+        ("probe_option", TypeId::STRING),
+    ] {
+        let f = module.functions.iter().find(|f| f.name == fname).unwrap();
+        let HirStmt::Expr(result) = f.body.last().unwrap() else {
+            panic!("{fname}: expected tail expr");
+        };
+        assert_eq!(result.ty, expected_ty, "{fname}: field type must resolve on Row");
+    }
+    let f_arr = module.functions.iter().find(|f| f.name == "probe_inferred").unwrap();
+    let HirStmt::Expr(arr_expr) = f_arr.body.last().unwrap() else {
+        panic!("probe_inferred: expected tail expr");
+    };
+    let Some(HirType::Array { element, .. }) = module.types.get(arr_expr.ty) else {
+        panic!("probe_inferred: expected Array, got {:?}", module.types.get(arr_expr.ty));
+    };
+    assert_eq!(*element, TypeId::STRING, "probe_inferred: element type must resolve to text");
+}
