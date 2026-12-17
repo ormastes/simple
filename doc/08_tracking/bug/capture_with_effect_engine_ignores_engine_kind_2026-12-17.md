@@ -70,10 +70,10 @@ PR #18129 wired `web_effect_engine_kind()` into the legacy non-text HTML softwar
 3. Keyed `_glyph_over_tables` (`engine.spl`) and `web_draw_ir_route_key` / `_web_document_cache_key` (`simple_web_layout_engine2d_fast.spl`) by `effect_engine_override()` only when non-empty, leaving default keys untouched.
 4. Added `test/01_unit/browser_engine/capture_with_effect_engine_engine2d_spec.spl` covering 80x60 text+gradient+rgba+shadow HTML, 80x60 `generate_glass_test_html("glass_dark")`, deterministic repeated `"int"` captures, and bit-identical default `capture_with_backend(..., "software")` invariance.
 
-Verified on Linux x86_64 (`bootstrap/simple`, `--no-session-daemon`, 8G cgroup scope):
-- `test/01_unit/browser_engine/capture_with_effect_engine_engine2d_spec.spl`: RED `0/3` before fix (`1:04.33`, 1073744 KB RSS) -> GREEN **3 total, 3 passed, 0 failed** (`1:30.72` wall, 1089288 KB RSS).
-- `test/01_unit/browser_engine/capture_with_effect_engine_dispatch_spec.spl`: **4 total, 4 passed, 0 failed** (`0:10.04` wall, 997384 KB RSS).
-- `test/01_unit/browser_engine/browser_renderer_spec.spl`: **4 total, 4 passed, 0 failed** (`0:10.56` wall / 1024592 KB RSS vs baseline `0:10.41` / 1023868 KB RSS, `1.01x` wall, `1.001x` RSS).
-- `test/01_unit/lib/common/render_scene/executor_blur_clip_spec.spl`: **2 total, 2 passed, 0 failed** (`0:02.43` wall, 356360 KB RSS).
-- `test/01_unit/lib/common/render_scene/executor_unsupported_receipt_spec.spl`: **2 total, 2 passed, 0 failed** (`0:02.23` wall, 356260 KB RSS).
+Verified on Linux x86_64 (`bootstrap/simple`, `--no-session-daemon`, 8G cgroup scope, `source_sha=c048e4a13b3`):
+- `test/01_unit/browser_engine/capture_with_effect_engine_engine2d_spec.spl`: RED `0/3` before fix (`1:04.33`, 1073744 KB RSS) -> GREEN **3 total, 3 passed, 0 failed** (`1:25.43` wall, 1089836 KB RSS).
+- `test/01_unit/browser_engine/capture_with_effect_engine_dispatch_spec.spl`: **4 total, 4 passed, 0 failed** (`0:09.62` wall, 998460 KB RSS).
+- `test/01_unit/browser_engine/browser_renderer_spec.spl`: **4 total, 4 passed, 0 failed** (`0:10.25` wall / 1026852 KB RSS vs baseline `0:10.41` / 1023868 KB RSS, `0.985x` wall, `1.003x` RSS).
+- `test/01_unit/lib/common/render_scene/executor_blur_clip_spec.spl`: **2 total, 2 passed, 0 failed** (`0:02.28` wall, 356280 KB RSS).
+- `test/01_unit/lib/common/render_scene/executor_unsupported_receipt_spec.spl`: **2 total, 2 passed, 0 failed** (`0:02.22` wall, 355788 KB RSS).
 - Full-page 400x300 integration specs (`effect_engine_compare_spec.spl` timeout 700s / `glass_render_e2e_spec.spl` timeout 240s) still exceed solo seed-interpreter timeouts (`exit 124`), tracked separately in `effect_glass_screenshot_specs_exceed_solo_timeout_2026-08-19`.
