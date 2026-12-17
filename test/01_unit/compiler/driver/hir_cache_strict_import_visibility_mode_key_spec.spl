@@ -1,0 +1,116 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-UNIT
+
+"""
+## Purpose and audience
+
+Purpose: pin that the HIR cache key separates the strict import and member
+visibility switches read during HIR lowering (`SIMPLE_STRICT_PRIVATE_IMPORTS`,
+`SIMPLE_STRICT_IMPORTS`, and `SIMPLE_HIR_ENFORCE_MEMBER_VISIBILITY`), so an
+entry lowered in default mode is never served to a strict-mode build and
+different strict combinations never collide. Audience: compiler engineers
+maintaining `src/compiler/80.driver/driver_hir_cache.spl`.
+
+## Operator workflow
+
+1. Run `bin/simple test test/01_unit/compiler/driver/hir_cache_strict_import_visibility_mode_key_spec.spl`.
+2. Every scenario must pass; a failure means a warm HIR cache can hide
+   `[E-HIR-PRIVATE-IMPORT-001]`, `[E-HIR-UNDECL-IMPORT-001/002]`, or
+   member-visibility errors.
+
+## Compatibility and limitations
+
+Key-level check only. The unchanged default key and equivalent spellings are
+pinned by `hir_cache_strict_import_visibility_default_key_spec.spl`.
+"""
+
+# doc-path: doc/08_tracking/bug/db/hir_cache_key_omits_strict_import_visibility_env_2026-12-17.sdn
+# @manual: primary
+
+"""
+# Strict import and member-visibility switches must partition the HIR cache key
+
+HIR lowering checks `SIMPLE_STRICT_PRIVATE_IMPORTS == "1"`,
+`SIMPLE_STRICT_IMPORTS == "1"`, and
+`SIMPLE_HIR_ENFORCE_MEMBER_VISIBILITY == "1"` directly during lowering. Each
+switch changes emitted errors or visibility enforcement, so toggling any of
+them away from default must produce a distinct HIR cache key.
+"""
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{env_get, env_set, env_remove_process}
+use compiler.driver.driver_hir_cache.{hir_cache_key}
+
+val KEY_SRC: text = "test/fixtures/compiler/hir_cache_source_identity/left.spl"
+val KEY_CLOSURE: text = "strict-import-visibility-mode-frozen-closure"
+val STRICT_NAMES: [text] = [
+    "SIMPLE_STRICT_PRIVATE_IMPORTS",
+    "SIMPLE_STRICT_IMPORTS",
+    "SIMPLE_HIR_ENFORCE_MEMBER_VISIBILITY"
+]
+
+fn key_with_strict_modes(priv_val: text?, imports_val: text?, vis_val: text?) -> text:
+    var saved: [(text, text?)] = []
+    for name in STRICT_NAMES:
+        saved.push((name, env_get(name)))
+        env_remove_process(name)
+    if priv_val.is_some():
+        env_set("SIMPLE_STRICT_PRIVATE_IMPORTS", priv_val ?? "")
+    if imports_val.is_some():
+        env_set("SIMPLE_STRICT_IMPORTS", imports_val ?? "")
+    if vis_val.is_some():
+        env_set("SIMPLE_HIR_ENFORCE_MEMBER_VISIBILITY", vis_val ?? "")
+    val key = hir_cache_key(KEY_SRC, KEY_CLOSURE, false)
+    for entry in saved:
+        if entry.1.is_some():
+            env_set(entry.0, entry.1 ?? "")
+        else:
+            env_remove_process(entry.0)
+    key
+
+describe "HIR cache key and strict import / member-visibility modes":
+    # @manual scenario evidence
+
+    it "separates SIMPLE_STRICT_PRIVATE_IMPORTS=1 from the default":
+        # @req: REQ-SSPEC-UNIT
+        step("strict private imports mode gets its own key")
+        val base_key = key_with_strict_modes(None, None, None)
+        val strict_priv = key_with_strict_modes(Some("1"), None, None)
+        expect(strict_priv == base_key).to_equal(false)
+
+    it "separates SIMPLE_STRICT_IMPORTS=1 from the default":
+        # @req: REQ-SSPEC-UNIT
+        step("strict imports mode gets its own key")
+        val base_key = key_with_strict_modes(None, None, None)
+        val strict_imp = key_with_strict_modes(None, Some("1"), None)
+        expect(strict_imp == base_key).to_equal(false)
+
+    it "separates SIMPLE_HIR_ENFORCE_MEMBER_VISIBILITY=1 from the default":
+        # @req: REQ-SSPEC-UNIT
+        step("member visibility enforcement mode gets its own key")
+        val base_key = key_with_strict_modes(None, None, None)
+        val strict_vis = key_with_strict_modes(None, None, Some("1"))
+        expect(strict_vis == base_key).to_equal(false)
+
+    it "gives all 8 switch combinations pairwise-distinct keys":
+        # @req: REQ-SSPEC-UNIT
+        step("all 8 combinations of the 3 switches do not collide")
+        val keys: [text] = [
+            key_with_strict_modes(None, None, None),
+            key_with_strict_modes(Some("1"), None, None),
+            key_with_strict_modes(None, Some("1"), None),
+            key_with_strict_modes(None, None, Some("1")),
+            key_with_strict_modes(Some("1"), Some("1"), None),
+            key_with_strict_modes(Some("1"), None, Some("1")),
+            key_with_strict_modes(None, Some("1"), Some("1")),
+            key_with_strict_modes(Some("1"), Some("1"), Some("1"))
+        ]
+        var collisions = 0
+        var i = 0
+        while i < keys.len():
+            var j = i + 1
+            while j < keys.len():
+                if keys[i] == keys[j]:
+                    collisions = collisions + 1
+                j = j + 1
+            i = i + 1
+        expect(collisions).to_equal(0)

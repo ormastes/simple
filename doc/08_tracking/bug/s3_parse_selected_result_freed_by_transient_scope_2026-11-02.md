@@ -2,7 +2,7 @@
 
 - **ID:** s3_parse_selected_result_freed_by_transient_scope_2026-11-02
 - **Priority:** P1 (every stage3 parse-fiber and hir-shard child panics, so the hello smoke fails)
-- **Status:** fix-implemented-verification-pending (tagged re-box workaround merged in PR #5818; stage2-only miscompile, 2026-11-02 static verdict). Current source is not buggy; the tagged re-box workaround stays until a stage3 is rebuilt by a correct stage2.
+- **Status:** fix-implemented-verification-pending (tagged re-box workaround already absent from `driver_source_parse_selected.spl`; `transient_scope_result_return_spec.spl` 2/2 PASS and Stage-2 `9320c88e` LLVM & Cranelift pass `P_BUG3_PASS ok=mod_main/2 err=rejected_target`; awaits Stage-3 native binary built from tip running `parse_full_frontend_selected_v1` cleanly).
 
 ## Symptom
 `panic: called `.unwrap()` on an Err Result` in s3 children (`[parse-shard] shard=1/4 FAILED`, `[hir-shard] failed_workers=4`).

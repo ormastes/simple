@@ -3799,7 +3799,15 @@ impl MirLowering:
 
     me runtime_option_scalar_payload(base: HirExpr, base_local: LocalId, result_type: MirType) -> LocalId:
         """Present-edge payload of `.?` over a runtime-value word (`xs[k]` via
-        rt_array_get) whose declared type is a scalar `T?`.
+        rt_array_get) whose declared type is a scalar `T?`."""
+        val declared_inner = self.option_inner_hir_type_for_local(base, base_local)
+        self.runtime_option_scalar_payload_for_inner(base_local, declared_inner, result_type)
+
+    me runtime_option_scalar_payload_for_inner(base_local: LocalId, declared_inner: HirType?, result_type: MirType) -> LocalId:
+        """Decode a runtime-value Option word with known optional inner scalar
+        type (`T?`), handling both canonical Option boxes (rt_enum_new(1, 0,
+        raw) from `[T?]`) and flat tagged RuntimeValues (rt_string_parse_int,
+        rt_string_to_float, rt_dict_get).
 
         A `[T?]` element is the Option BOX itself (rt_enum_new(1, 0, raw)), and
         a concrete box carries the RAW payload; decoding the word as a tagged
@@ -3810,8 +3818,8 @@ impl MirLowering:
         doc/08_tracking/bug/native_if_val_presence_test_dropped_2026-11-15.md"""
         var scalar_payload = false
         var bool_payload = false
-        if val declared_inner = self.option_inner_hir_type_for_local(base, base_local):
-            match declared_inner.kind:
+        if val inner = declared_inner:
+            match inner.kind:
                 case HirTypeKind.Bool:
                     scalar_payload = true
                     bool_payload = true
@@ -3845,7 +3853,13 @@ impl MirLowering:
         var b_box = self.builder
         b_box.switch_to_block(box_block)
         self.builder = b_box
-        val raw_payload = self.enum_payload_value(self.option_payload_or_self(base_local), result_type)
+        var raw_payload = self.enum_payload_value(self.option_payload_or_self(base_local), result_type)
+        if self.mir_type_is_integer(result_type):
+            val actual_payload_ty = self.local_mir_type_of(raw_payload) ?? MirType.unit()
+            if actual_payload_ty.kind != result_type.kind:
+                var b_cast = self.builder
+                raw_payload = b_cast.emit_cast(mir_operand_copy(raw_payload), result_type)
+                self.builder = b_cast
         b_box = self.builder
         b_box.emit_copy(payload, raw_payload)
         b_box.terminate_goto(merge_block)

@@ -759,3 +759,17 @@ and the blocker is named: the lean bridge must capture `has_default` faithfully 
 without the bridge fix would false-fire on every valid omitted-default call, which is a
 worse regression than the bug. Prerequisite filed as the actual dependency.
 
+
+
+## Verification Update (2026-12-17 `carbon-p2w2`, `linux_aarch64`, Stage-2 `9320c88e` + Seed `706bbc9d`)
+
+- **Status:** `verification_pending` (narrowed honestly on `linux_aarch64`).
+- **Passing:**
+  - `test/01_unit/compiler/hir/call_site_arity_spec.spl`: `6 total, 6 passed, 0 failed`.
+  - `test/01_unit/compiler/20.hir/bootstrap_regressions/call_site_arity_spec.spl`: `24 total, 24 passed, 0 failed`.
+  - `test/01_unit/compiler/hir/call_site_arity_prevention_spec.spl`: `1 total, 1 passed, 0 failed`.
+  - `test/01_unit/compiler/semantics/call_arity_validation_spec.spl`: `4 total, 4 passed, 0 failed`.
+  - Stage-2 `native-build` (`9320c88e`) rejects `b2r_arity.spl`, all 5 `test/cert/tool_qual/known_defects/arity_*.spl` probes, cross-module `need_two(1)`, static `make()`, instance `bump()`, and missing-field constructor `Pair(1)`, while compiling valid arity/defaults on LLVM and Cranelift.
+- **Remaining Gaps:**
+  - Stage-2 HIR still compiles excess positional constructor arguments (`Pair(1, 2, 3)` on a 2-field `struct Pair`, `rc=0`).
+  - Rust seed (`simple-seed-tip run`) still executes `b2r_arity.spl` (`COMPILED-OK r=3078`, `rc=0`) and all 5 `test/cert/tool_qual/known_defects/arity_*.spl` probes with `rc=0` (Cargo rebuild not performed in this wave).

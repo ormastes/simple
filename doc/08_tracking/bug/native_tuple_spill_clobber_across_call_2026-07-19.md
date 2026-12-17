@@ -88,3 +88,12 @@ The "staged platform execution pending" caveat stands — no fresh staged
 native run was performed here — but the source fix and its regression
 coverage are confirmed present, so this entry needs no further source work;
 only the platform-execution receipt remains.
+
+
+## Verification Update (`2026-12-17`, `carbon-p2w2`, `linux_aarch64`, Stage-2 `9320c88e`)
+
+- **Status:** `verification_pending` (hosted `linux_aarch64` LLVM + Cranelift AOT pass; `x86_64-unknown-none` SimpleOS boot pending).
+- **Evidence:**
+  - Confirmed `src/compiler/70.backend/backend/cranelift_codegen_adapter.spl:1306` heap-allocates tuple literals via `rt_alloc` and `src/lib/nogc_sync_mut/sffi/spl_fonts.spl` already uses `sfnt_measure_glyph_into` with no tuple workaround remaining.
+  - Stage-2 LLVM and Cranelift (`--runtime-bundle core-c-bootstrap`) both compiled and passed `test/fixtures/compiler/native_tuple_spill_across_call.spl` (`TUPLE_SPILL_PASS 17,37,true|91,99,false`, `exit=0`), `b3_multi2.spl` (`PASS`, `exit=0`), and `b03_native_bundle.spl` (`PASS`, `exit=0`).
+  - Held at `verification_pending` because freestanding `x86_64-unknown-none` SimpleOS desktop QEMU boot cannot run in this `linux_aarch64` host wave (and note `test/fixtures/native_crossmodule_result_u8/main.spl` currently exits `8` at `cross_target_class_array_ok` before reaching `cross_target_tuple_return_survives_call` at line 426).

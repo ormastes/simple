@@ -5,7 +5,7 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 - **Date:** 2026-08-07
-- Status: OPEN (P2)
+- Status: CLOSED (fixed in `c649bed9055` / PR #18111; see `doc/08_tracking/bug/db/kernel_table_mut_writeback_lost_through_nested_free_fn_2026-08-07.sdn`)
 - Status re-verified 2026-08-17 by source inspection (triage shard 02).
 - **Found during:** T10 (extend the honest per-bucket SIMD gate beyond fill_const)
 - **Family:** sibling of `self_pass_to_free_fn_mutation_loss_2026-05-29.md`
@@ -180,3 +180,9 @@ Regression spec:
 — RED 2/6 passed on the 2026-12-12 seed (both local shapes pass; class-holder and struct-holder self.field shapes fail). Left untagged like its sibling `seed_interpreter_free_me_receiver_writeback_spec.spl`: the code is not missing (in-development does not apply), only the deployed binary is stale. Required check: redeploy a seed built at or
 after `186df1ea5c6`, run that spec (expect 4/4) and the interpret repro. The
 `ensure_kernel_table` local-table workaround may be removed only after that.
+
+### 2026-12-17 (`P5A-W7`, `c649bed9055`)
+
+- Updated `ensure_kernel_table()` in `src/lib/gc_async_mut/gpu/engine2d/backend_software.spl` to register directly into `self.kernel_table`.
+- Verified on `SEED-8056804`: `test/01_unit/lib/gpu/engine2d/kernel_table_mut_writeback_spec.spl` (`2/2 PASS`), `test/01_unit/compiler/backend/seed_interpreter_mut_param_self_field_struct_writeback_spec.spl` (`6/6 PASS`), and `backend_software_primitives_spec.spl` (`11/11 PASS`).
+- Status: `closed`.

@@ -1,19 +1,31 @@
 # Bug / Deferral: lzma_full_range_model_deferred_2026-06-15
-## Open 2026-09-16 — needs owner triage
+## History: Open 2026-09-16 — needs owner triage (superseded by Closing)
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-## Triage 2026-09-13 — STILL OPEN: the deferral is still live
+## History: Triage 2026-09-13 — was STILL OPEN (superseded by Closing)
 - **measured** — `src/lib/common/compress/typed/lzma2_typed.spl:9-10` still carries
   `# Full LZMA literal/match range model deferred — see: doc/08_tracking/bug/lzma_full_range_model_deferred_2026-06-15.md`,
   so the scope boundary has not moved and the source still points back at this entry.
 - **inferred** — a recorded deferral rather than a defect; it closes when the range model
   is implemented. Left OPEN so the in-source pointer stays honest.
 
-**Status:** Deferred (not faked) — re-verified still-deferred 2026-11-11 (lane ne14); in-source pointer intact, see addendum
+**Status:** Closed 2026-12-16 (see Closing)
 **Filed:** 2026-06-15
 **Component:** `src/lib/common/compress/typed/lzma2_typed.spl` — C4.3 RangeCoder scaffold
+**Status history:** Deferred (not faked) — re-verified still-deferred 2026-11-11 (lane ne14); in-source pointer intact, see addendum (original wording, kept as history).
+
+## Closing 2026-12-16
+
+The typed `lzma2_compress_compressed` delegates to the shared encoder, which now has the literal coder, length and pos-slot/align distance coding, the 11-state machine, an LZ match finder and 0x80-0xBF controls. Model carry across consecutive chunks landed in `dc83fd15c11` (TODO 1248); carry propagation `5e7400c927e`, delegation `ac82196ab96`, continuations `1c2b506dced`, lazy parsing `3d5db71a649`.
+
+Receipts (Windows x86_64, interpreter, seed `simple-local-20261205-lazyjit-beta.exe` sha256 `6a41f4bb...eecce`, source `a4ce27a2af0`; logs under `C:/dev/keep/plan2-logs/lzma-model/`):
+- Reproducer `test/01_unit/lib/common/compress/lzma2_state_carry_spec.spl`: pre-fix encoder (`dc83fd15c11~1`) executed=4 passed=2 failed=2 (`pre.log`); tip executed=4 passed=4 (`post_lzma2_state_carry_spec.spl.log`, 25s).
+- Prevention `test/01_unit/lib/common/compress/typed/lzma2_typed_compressed_spec.spl`: executed=5 passed=5 (`post_typed_compressed.log`, 20s). Also `lzma2_typed_carry_spec.spl` 4/4.
+- Host xz byte-exact comparisons: shard log rows 4-8.
+
+Non-goals / residuals: typed `xz_encode` still uses uncompressed chunks; match-finder hash chains are per chunk; no optimal parsing.
 
 ## What is delivered (C4.3)
 
@@ -24,7 +36,7 @@ evidence found in the body. This is bookkeeping, not verification.
 - Full bit round-trip unit tests: single bit 0, single bit 1, alternating,
   all-zero, all-one, mixed 16-bit sequence — all verified against real arithmetic
 
-## What is NOT yet delivered
+## What was NOT delivered at filing (historical; see Closing)
 
 Full LZMA literal/match range model:
 - LiteralCoder (3×8-context prob tables, sub-coder selection by prev byte)
@@ -71,7 +83,7 @@ do. Deferred with the full range model.
 The bit round-trip tests use sequences ≤8 bits, which are verified correct
 by exhaustive testing of all 256 possible 8-bit sequences in Python.
 
-## Workaround
+## Workaround (historical)
 
 Use `lzma2_compress_uncompressed()` + `xz_encode()` for LZMA2/XZ framing with
 full round-trip correctness. Compression ratio is 1:1 (no compression) but the

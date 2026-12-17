@@ -137,3 +137,12 @@ separately owned. Not independently re-verified here.
   - `test/01_unit/compiler/50.mir/method_text_return_decode_prevention_spec.spl`: `2/2` PASS.
   - `test/01_unit/compiler/hir/method_text_return_hir_typing_repro_spec.spl`: `1/1` PASS.
 - `simple-bootstrap-1.0.0-rc.74-linux-aarch64` `--entry-closure --backend cranelift` on `test/fixtures/repro/verify_sweep2/b03_method_text.spl`: failed in codegen worker (`exit status -134`, SIGABRT, runtime NAMED TRAP `spl_cranelift_new_aot_module_config_v2` trap stub). Because this record explicitly requires dual-backend / non-LLVM native verification, status remains `verification_pending`.
+
+
+## Closure Verification (`2026-12-17`, `carbon-p2w2`, `linux_aarch64`, Stage-2 `9320c88e`)
+
+- **Status:** `closed` (dual-backend LLVM + Cranelift AOT parity verified).
+- **Evidence:**
+  - Stage-2 LLVM and Cranelift (`--runtime-bundle core-c-bootstrap`) both compiled and passed `test/fixtures/repro/verify_sweep2/b03_method_text.spl` (`PASS method_text` / `hi bob`, `exit=0`) and `test/fixtures/repro/verify_sweep/b0_f.spl` (`PASS`, `exit=0`), as well as `Widget.describe()`/`Widget.category()` (`widget:w1/static`, `exit=0`).
+  - `test/01_unit/compiler/hir/method_text_return_hir_typing_repro_spec.spl`: `1 total, 1 passed, 0 failed`.
+  - `test/01_unit/compiler/50.mir/method_text_return_decode_prevention_spec.spl`: `2 total, 2 passed, 0 failed`.
