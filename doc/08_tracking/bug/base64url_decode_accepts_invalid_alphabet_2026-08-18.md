@@ -99,3 +99,18 @@ bytes-typed corpus would be needed for those and has not been written.
 Either way, do **not** adopt the C source's clamp-to-zero behaviour as the
 target — silently substituting `A` for arbitrary attacker bytes is the more
 dangerous of the two leniencies.
+
+## Follow-up 2026-12-17 — remaining lenient instance in the JWKS verify core
+
+Re-verification found one caller the 2026-11-05 migration missed:
+`std.common.jwt.verify.verify_jwt_with_jwks_policy_v1`
+(`src/lib/common/jwt/verify_policy_v1.spl`) decoded the attacker-supplied
+header, payload, and signature segments of a JWT with the lenient
+`base64url_decode` from `jwt/encode.spl` — the exact defect class this bug
+tracks. Fixed: all three segments must now pass `base64url_decode_strict`
+(RFC 4648 §3.3) before any decoding or key lookup; malformed segments return
+`Err("malformed JWT: <which> segment is not valid base64url")`. Regression
+coverage: `test/01_unit/lib/common/jwt/verify_policy_malformed_segment_spec.spl`
+(out-of-alphabet header/payload/signature, mod-4==1 length, well-formed
+positive control). Local execution on this host is blocked (deployed Rust seed
+predates current grammar); CI round-robin executes the spec.
