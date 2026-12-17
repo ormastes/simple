@@ -3,6 +3,7 @@
 set -eu
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/simple-managed-cuda.XXXXXX")
+trap 'rm -rf "$scratch"' EXIT INT TERM
 printf 'evidence=%s\n' "$scratch"
 . "$repo/scripts/bootstrap/lib/managed-cuda-selection.shs"
 source_root="$scratch/source"
@@ -30,6 +31,15 @@ for runner in bootstrap-phase4-grouped bootstrap-provisional-phase3-phase4; do
   awk '/^build_binary\(\) \{/ {copy=1} copy {print} copy && /^}$/ {exit}' \
     "$repo/scripts/bootstrap/$runner.shs" >"$scratch/$runner.function"
 done
+for fn in managed_optimization_flag phase_namespace; do
+  awk "/^${fn}\\(\\) \\{/ {copy=1} copy {print} copy && /^}\$/ {exit}" \
+    "$repo/scripts/bootstrap/bootstrap-phase4-grouped.shs" >"$scratch/$fn.function"
+done
+printf '%s\n' \
+  phase=phase4 \
+  backend=llvm \
+  target=aarch64-unknown-linux-gnu \
+  variant_normalized_option_0=opt_level=2 >"$scratch/phase4-llvm.config"
 for mode in disabled static dynamic; do
   case "$mode" in
     disabled) enabled=false placement=static expected_root=src/compositions/cuda_disabled ;;
@@ -51,12 +61,20 @@ for mode in disabled static dynamic; do
       disk_preflight() { :; }
       provisional_select_binary_producer() { task_producer=$producer; }
       producer=/pinned/producer template=/pinned/template
+      llvm_index_config=phase4-llvm.config cranelift_index_config=phase4-cranelift.config phase3_llvm_index_config=phase3-llvm.config phase3_cranelift_index_config=phase3-cranelift.config
+      PHASE4_PROFILE=prod phase4_profile=prod phase4_suffix=
       source_inventory_relative=inventory source_links_relative=links.inventory memory_bytes=1048576 lifetime_ms=1000 memory_policy=enforce
       target=aarch64-unknown-linux-gnu threads=1
+      cd "$scratch"
+      . "$scratch/managed_optimization_flag.function"
+      . "$scratch/phase_namespace.function"
       . "$scratch/$runner.function"
       build_binary diagnostic-module-1 test/good.spl bin/module.o phase4 llvm object
     ) >"$scratch/$mode-$runner.log" 2>&1 || result=$?
     [ "$result" -eq 2 ] && [ -s "$CUDA_CAPTURE_ARGV" ]
+    if [ "$runner" = bootstrap-phase4-grouped ]; then
+      grep -Fxq -- --opt-level=standard "$CUDA_CAPTURE_ARGV"
+    fi
     awk -v root="$expected_root" '
       previous=="--source" {if (++sources==1 && $0!=root) exit 1}
       {previous=$0} END {if (sources<2) exit 1}' "$CUDA_CAPTURE_ARGV"
