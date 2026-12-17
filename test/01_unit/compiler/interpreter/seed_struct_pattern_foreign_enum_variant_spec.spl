@@ -1,0 +1,84 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# Seed interpreter struct vs foreign enum variant positional pattern matching
+
+Verifies that positional struct/class destructuring (`case BlockId(x):`) matches
+a struct/class scrutinee (`Value::Object` / `Value::ClassInstance`) even when a
+foreign module declares an enum variant with the same name (`Foreign.BlockId(i64)`)
+and another loaded module declares a colliding `class BlockId`, while preserving
+real `Value::Enum` matching (`case BlockId(x):` / `case Foreign.BlockId(x):`),
+multi-field positional struct destructuring, and zero-field unit patterns.
+"""
+
+# @tag: unit, compiler, interpreter, pattern
+
+use std.spec.*
+use test.fixtures.seed_struct_pattern_foreign_enum.mod_enum.{Foreign, make_foreign_block, make_foreign_pair, make_foreign_unit}
+use test.fixtures.seed_struct_pattern_foreign_enum.mod_struct.{BlockId, Pair, UnitTag, make_block, make_pair, make_unit}
+use test.fixtures.seed_struct_pattern_foreign_enum.mod_other_caller.{read_other_block}
+
+class LocalBox:
+    first: i64
+    second: text
+
+enum LocalForeign:
+    LocalBox(i64, text)
+
+fn extract_block_id(b: BlockId) -> i64:
+    match b:
+        case BlockId(x): x
+        case _: -1
+
+fn extract_foreign_unqualified(e: Foreign) -> i64:
+    match e:
+        case BlockId(x): x
+        case _: -1
+
+fn extract_foreign_qualified(e: Foreign) -> i64:
+    match e:
+        case Foreign.BlockId(x): x
+        case _: -1
+
+fn extract_pair_struct(p: Pair) -> i64:
+    match p:
+        case Pair(a, b): a * 100 + b
+        case _: -1
+
+fn extract_pair_enum(e: Foreign) -> i64:
+    match e:
+        case Pair(a, b): a * 100 + b
+        case _: -1
+
+fn extract_unit_struct(u: UnitTag) -> i64:
+    match u:
+        case UnitTag(): 1
+        case _: -1
+
+fn extract_unit_enum(e: Foreign) -> i64:
+    match e:
+        case UnitTag: 2
+        case _: -1
+
+fn extract_local_box(c: LocalBox) -> text:
+    match c:
+        case LocalBox(num, label): "{num}:{label}"
+        case _: "miss"
+
+describe "positional struct pattern with foreign same-named enum variant":
+    it "matches BlockId struct even when foreign enum and colliding class BlockId are loaded":
+        expect(read_other_block(9i32)).to_equal(9i32)
+        expect(extract_block_id(make_block(3))).to_equal(3)
+
+    it "still matches Foreign.BlockId enum variant":
+        expect(extract_foreign_unqualified(make_foreign_block(7))).to_equal(7)
+        expect(extract_foreign_qualified(make_foreign_block(7))).to_equal(7)
+
+    it "preserves multi-field positional struct and enum destructuring":
+        expect(extract_pair_struct(make_pair(10, 20))).to_equal(1020)
+        expect(extract_pair_enum(make_foreign_pair(10, 20))).to_equal(1020)
+        val _lf = LocalForeign.LocalBox(1, "no")
+        expect(extract_local_box(LocalBox(first: 42, second: "ok"))).to_equal("42:ok")
+
+    it "preserves zero-field unit struct vs unit enum variant matching":
+        expect(extract_unit_struct(make_unit())).to_equal(1)
+        expect(extract_unit_enum(make_foreign_unit())).to_equal(2)
