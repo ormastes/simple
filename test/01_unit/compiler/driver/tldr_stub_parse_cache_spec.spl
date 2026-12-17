@@ -1,0 +1,80 @@
+use std.spec.*
+use std.io_runtime.{env_get, env_set, dir_create_all, getpid}
+use compiler.driver.cache.tldr_summary_v1.{tldr_summary_entries_v1}
+use compiler.hir.hir_lowering.module_surface_from_tldr_v1.{module_surface_from_tldr_v1}
+use compiler.frontend.flat_ast_bridge.{flat_parse_module_body_calls}
+use compiler.frontend.frontend.{tldr_stub_parse_cache_hits_v1}
+
+fn setup_tldr_stub_cache_env():
+    val pid = getpid()
+    val _on = env_set("SIMPLE_FRONTEND_CACHE", "1")
+    val _scope = env_set("SIMPLE_FRONTEND_CACHE_SCOPE", "tldr-stub-cache-spec-{pid}")
+    val cache_dir = "build/probe/tldr_stub_cache_spec_{pid}"
+    val _made = dir_create_all(cache_dir)
+    val _dir = env_set("SIMPLE_FRONTEND_CACHE_DIR", cache_dir)
+
+val STUB_SRC_A: text = """
+pub fn add_one(x: i64) -> i64:
+    x + 1
+
+pub struct Point:
+    x: i64
+    y: i64
+"""
+
+val STUB_SRC_B: text = """
+pub fn add_one(x: i64) -> i64:
+    x + 1
+
+pub fn add_two(x: i64) -> i64:
+    x + 2
+
+pub struct Point:
+    x: i64
+    y: i64
+"""
+
+describe "TLDR stub parse cache":
+    it "caches stub parses across repeated module_surface_from_tldr_v1 calls and invalidates on change":
+        setup_tldr_stub_cache_env()
+        val entries_a = tldr_summary_entries_v1("spec.tldr_stub_cache", STUB_SRC_A)
+
+        val calls_0 = flat_parse_module_body_calls()
+        val hits_0 = tldr_stub_parse_cache_hits_v1()
+        val surf1_opt = module_surface_from_tldr_v1("spec.tldr_stub_cache", entries_a)
+        expect(surf1_opt.is_some()).to_equal(true)
+        val calls_1 = flat_parse_module_body_calls()
+        expect(calls_1 - calls_0).to_equal(1)
+
+        val surf2_opt = module_surface_from_tldr_v1("spec.tldr_stub_cache", entries_a)
+        expect(surf2_opt.is_some()).to_equal(true)
+        val calls_2 = flat_parse_module_body_calls()
+        val hits_2 = tldr_stub_parse_cache_hits_v1()
+        expect(calls_2).to_equal(calls_1)
+        expect(hits_2 - hits_0).to_equal(1)
+
+        val s1 = surf1_opt.unwrap()
+        val s2 = surf2_opt.unwrap()
+        expect(s2.callable_names).to_equal(s1.callable_names)
+        expect(s2.composite_names).to_equal(s1.composite_names)
+        expect(s2.internal_exports).to_equal(s1.internal_exports)
+        expect(s2.exports.len()).to_equal(s1.exports.len())
+
+        val entries_b = tldr_summary_entries_v1("spec.tldr_stub_cache", STUB_SRC_B)
+        val surf3_opt = module_surface_from_tldr_v1("spec.tldr_stub_cache", entries_b)
+        expect(surf3_opt.is_some()).to_equal(true)
+        val calls_3 = flat_parse_module_body_calls()
+        expect(calls_3 - calls_2).to_equal(1)
+        expect(surf3_opt.unwrap().callable_names.contains("add_two")).to_equal(true)
+
+    it "does not cache malformed stubs that fail parsing":
+        setup_tldr_stub_cache_env()
+        val bad_rows = [
+            "decl|fn broken id=1 cfg= sig=pub fn broken( -> i64:"
+        ]
+        val hits_before = tldr_stub_parse_cache_hits_v1()
+        val first = module_surface_from_tldr_v1("spec.tldr_stub_bad", bad_rows)
+        val second = module_surface_from_tldr_v1("spec.tldr_stub_bad", bad_rows)
+        expect(first.is_none()).to_equal(true)
+        expect(second.is_none()).to_equal(true)
+        expect(tldr_stub_parse_cache_hits_v1()).to_equal(hits_before)
