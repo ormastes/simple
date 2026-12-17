@@ -1,15 +1,58 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # Orchestration controls only: fixture output is not compiler/performance evidence.
-set -euo pipefail
-root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
-work=$(mktemp -d "${TMPDIR:-/tmp}/ctype-enforcement.XXXXXX")
-trap 'rm -rf -- "$work"' EXIT HUP INT TERM
-owner=test/05_perf/ctype/run_ctype_benchmarks.shs
-cmp "$root/$owner" "$root/test/perf/ctype/run_ctype_benchmarks.shs" || {
-    echo 'FAIL: canonical and legacy ctype harnesses disagree' >&2; exit 1;
+set -u
+
+SCRIPT_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." 2>/dev/null && pwd -P) || {
+    echo "ERROR — nothing was checked (cannot resolve script root)"
+    exit 2
 }
-mkdir -p "$work/test/05_perf/ctype" "$work/bin"
-cp "$root/$owner" "$work/$owner"
+root=${ROOT_DIR:-$SCRIPT_ROOT}
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --root)
+            [ "$#" -ge 2 ] || { echo "ERROR — nothing was checked (missing --root value)"; exit 2; }
+            root=$2
+            shift 2
+            ;;
+        *)
+            echo "ERROR — nothing was checked (unknown argument: $1)"
+            exit 2
+            ;;
+    esac
+done
+
+owner=test/05_perf/ctype/run_ctype_benchmarks.shs
+legacy=test/perf/ctype/run_ctype_benchmarks.shs
+[ -f "$root/$owner" ] && [ -f "$root/$legacy" ] || {
+    echo "ERROR — nothing was checked (missing canonical or legacy ctype harness under $root)"
+    exit 2
+}
+
+cmp_rc=0
+cmp "$root/$owner" "$root/$legacy" >/dev/null 2>&1 || cmp_rc=$?
+if [ "$cmp_rc" -eq 1 ]; then
+    echo "FAIL — canonical and legacy ctype harnesses disagree"
+    exit 1
+elif [ "$cmp_rc" -gt 1 ]; then
+    echo "ERROR — nothing was checked (cmp failed on ctype harnesses)"
+    exit 2
+fi
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/ctype-enforcement.XXXXXX" 2>/dev/null) || {
+    echo "ERROR — nothing was checked (mktemp failed)"
+    exit 2
+}
+trap 'rm -rf -- "$work"' EXIT HUP INT TERM
+
+mkdir -p "$work/test/05_perf/ctype" "$work/bin" || {
+    echo "ERROR — nothing was checked (cannot create fixture dirs)"
+    exit 2
+}
+cp "$root/$owner" "$work/$owner" || {
+    echo "ERROR — nothing was checked (cannot copy ctype harness)"
+    exit 2
+}
+
 cat > "$work/bin/result" <<'SH'
 #!/bin/sh
 for name in is_digit is_upper is_lower is_alpha is_alnum is_xdigit is_space to_lower to_upper; do
@@ -41,37 +84,76 @@ case "$1" in
     *) exit 96 ;;
 esac
 SH
-chmod +x "$work/bin/result" "$work/bin/gcc" "$work/bin/simple"
+chmod +x "$work/bin/result" "$work/bin/gcc" "$work/bin/simple" || {
+    echo "ERROR — nothing was checked (cannot mark fixture shims executable)"
+    exit 2
+}
+
 passed=0
 run_case() {
-    local label=$1 enforce=$2 build=$3 ops=$4 expected=$5 marker=$6
-    local result=0
-    PATH="$work/bin:$PATH" FIXTURE_ROOT="$work" FIXTURE_BUILD="$build" \
-        FIXTURE_OPS="$ops" SIMPLE_BIN="$work/bin/simple" \
-        SIMPLE_CTYPE_BENCH_ENFORCE="$enforce" SIMPLE_CTYPE_BENCH_SAMPLES=1 \
+    _label=$1
+    _enforce=$2
+    _build=$3
+    _ops=$4
+    _expected=$5
+    _marker=$6
+    _result=0
+    _runner=$(command -v bash 2>/dev/null || command -v sh 2>/dev/null || true)
+    [ -n "$_runner" ] || {
+        echo "ERROR — nothing was checked (no shell runner found)"
+        exit 2
+    }
+    PATH="$work/bin:$PATH" FIXTURE_ROOT="$work" FIXTURE_BUILD="$_build" \
+        FIXTURE_OPS="$_ops" SIMPLE_BIN="$work/bin/simple" \
+        SIMPLE_CTYPE_BENCH_ENFORCE="$_enforce" SIMPLE_CTYPE_BENCH_SAMPLES=1 \
         SIMPLE_CTYPE_BENCH_MIN_RATIO=0.50 SIMPLE_CTYPE_BENCH_CLEAN=0 \
-        bash "$work/$owner" >"$work/output" 2>&1 || result=$?
-    [ "$result" -eq "$expected" ] || {
-        cat "$work/output" >&2; echo "FAIL: $label exit=$result expected=$expected" >&2; exit 1;
-    }
-    grep -Fq "$marker" "$work/output" || {
-        cat "$work/output" >&2; echo "FAIL: $label missing diagnostic" >&2; exit 1;
-    }
+        "$_runner" "$work/$owner" >"$work/output" 2>&1 || _result=$?
+    if [ "$_result" -ne "$_expected" ]; then
+        cat "$work/output" >&2
+        echo "FAIL — $_label exit=$_result expected=$_expected"
+        exit 1
+    fi
+    _grep_rc=0
+    grep -Fq -- "$_marker" "$work/output" || _grep_rc=$?
+    if [ "$_grep_rc" -eq 1 ]; then
+        cat "$work/output" >&2
+        echo "FAIL — $_label missing diagnostic '$_marker'"
+        exit 1
+    elif [ "$_grep_rc" -gt 1 ]; then
+        echo "ERROR — nothing was checked (grep failed inspecting $_label output)"
+        exit 2
+    fi
     passed=$((passed + 1))
 }
+
 run_case enforced-build-failure 1 fail 100 1 '[ctypebench-error] native compilation required for enforced comparison'
 run_case optional-build-failure 0 fail 100 0 '[ctypebench-note] simple_native_compile=failed (interpreter-only comparison)'
 run_case enforced-native-success 1 pass 100 0 '[ctypebench] Simple native done.'
+
 # The C fixture stays at 100 while only the native executable reports 25.
 cat > "$work/bin/native-result" <<'SH'
 #!/bin/sh
 FIXTURE_OPS=25 exec "$FIXTURE_ROOT/bin/result"
 SH
-chmod +x "$work/bin/native-result"
+chmod +x "$work/bin/native-result" || {
+    echo "ERROR — nothing was checked (cannot mark native-result executable)"
+    exit 2
+}
 sed 's@cp "$FIXTURE_ROOT/bin/result" "$2"@cp "$FIXTURE_ROOT/bin/native-result" "$2"@' \
-    "$work/bin/simple" > "$work/bin/simple.tmp"
-mv "$work/bin/simple.tmp" "$work/bin/simple"
-chmod +x "$work/bin/simple"
+    "$work/bin/simple" > "$work/bin/simple.tmp" || {
+    echo "ERROR — nothing was checked (sed failed updating simple shim)"
+    exit 2
+}
+mv "$work/bin/simple.tmp" "$work/bin/simple" && chmod +x "$work/bin/simple" || {
+    echo "ERROR — nothing was checked (cannot replace simple shim)"
+    exit 2
+}
+
 run_case enforced-low-ratio 1 pass 100 1 '[ctypebench-error] ratio floor failed'
 run_case optional-low-ratio 0 pass 100 0 'below=0.50x'
-echo "PASS: ctype benchmark enforcement ($passed orchestration controls); native performance NOT_RUN"
+
+[ "$passed" -gt 0 ] || {
+    echo "ERROR — nothing was checked (0 orchestration controls executed)"
+    exit 2
+}
+echo "PASS — $passed ctype benchmark enforcement control(s) checked (native performance NOT_RUN)"

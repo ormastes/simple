@@ -17,6 +17,8 @@ simple --version
 
 Release-candidate packages and qualification steps: [Install & Qualification Guide](doc/07_guide/install/simple_1_0_install.md), support policy in [release/support.sdn](release/support.sdn).
 
+Verified downloads and profile status (`Bootstrap RC` vs `Developer SDK`, per-target/ABI SHA-256 digests, and qualification receipts): [Simple Downloads](https://ormastes.github.io/simply/downloads/). Bootstrap RC archives are compiler rebuild artifacts only; Developer SDK packages are published per `(platform, abi)` only after passing all 10 capability checks and 6 clean-install qualification gates.
+
 Write `hello.spl`:
 
 ```simple

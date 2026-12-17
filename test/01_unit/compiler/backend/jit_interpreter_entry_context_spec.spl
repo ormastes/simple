@@ -1,0 +1,70 @@
+# @cover src/compiler/70.backend/backend/jit_interpreter.spl
+# doc/08_tracking/bug/jit_interpreter_script_main_global_split_2026-12-16.md
+#
+# JitInterpreterBackend.process_module must enter `main` with the interpreter's
+# own entry context: module `val`/`var` bound as globals before main runs, in
+# the interpreted fallback of every mode.
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering, LoweringErrorKind}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.jit_interpreter.{JitInterpreterConfig, JitInterpreterBackend}
+use compiler.common.config.{Logger}
+
+fn entry_lower(src: text) -> HirModule:
+    val module = parse_full_frontend(src, "entry_ctx.spl", "entry_ctx", Logger(level: 0))
+    var lowering = HirLowering.with_filename("entry_ctx.spl")
+    val hir = lowering.lower_module(module)
+    var hard_errors = 0
+    for le in lowering.errors:
+        match le.kind:
+            case LoweringErrorKind.Recovered: ()
+            case _: hard_errors = hard_errors + 1
+    expect(hard_errors).to_equal(0)
+    hir
+
+fn entry_render(result: Result<BackendResult, BackendError>) -> text:
+    match result:
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(BackendResult.Value(v)): "value:" + v.to_text()
+        case Ok(_): "other"
+        case Err(e): "error:" + e.message
+
+fn entry_run(src: text, cfg: JitInterpreterConfig) -> text:
+    var backend = JitInterpreterBackend.new(cfg)
+    entry_render(backend.process_module(entry_lower(src)))
+
+val HOT_SCRIPT = "var g = 0\n\nfn bump():\n    g = g + 1\n\nvar i = 0\nwhile i < 64:\n    bump()\n    i = i + 1\ng * 100 + i\n"
+val HOT_MAIN = "val STEP = 3\n\nfn add(a: i64) -> i64:\n    a + STEP\n\nfn main() -> i64:\n    var acc = 0\n    var i = 0\n    while i < 64:\n        acc = add(acc)\n        i = i + 1\n    acc\n"
+
+describe "JIT interpreter entry binds module constants":
+    it "a user fn main reads a module val":
+        expect(entry_run("val BASE = 40\n\nfn main() -> i64:\n    BASE + 2\n", JitInterpreterConfig.interpret_only())).to_equal("int:42")
+
+    it "a function called from main reads a module val initialized by a call":
+        expect(entry_run("fn seed() -> i64:\n    6\n\nval K = seed() * 7\n\nfn rd() -> i64:\n    K\n\nfn main() -> i64:\n    rd()\n", JitInterpreterConfig.interpret_only())).to_equal("int:42")
+
+    it "a later constant may name an earlier one in either order":
+        expect(entry_run("val A = B + 1\nval B = 41\n\nfn main() -> i64:\n    A\n", JitInterpreterConfig.interpret_only())).to_equal("int:42")
+
+    it "a failing initializer is an error and the backend stays reusable":
+        var backend = JitInterpreterBackend.new(JitInterpreterConfig.interpret_only())
+        val bad = entry_render(backend.process_module(entry_lower("val Z = 1 / 0\n\nfn main() -> i64:\n    Z\n")))
+        expect(bad.starts_with("error:")).to_equal(true)
+        expect(entry_render(backend.process_module(entry_lower("val Q = 7\n\nfn main() -> i64:\n    Q\n")))).to_equal("int:7")
+
+# Interpret-only: on the seed-run lane the Cranelift compile step itself is
+# not executable (`MirLowering.new_for_target` does not resolve there), so a
+# compiled callee's view of a module global is not pinned by this file.
+describe "JIT interpreter entry: a hot interpreted callee shares the module cell":
+    it "script global written 64 times by a function":
+        expect(entry_run(HOT_SCRIPT, JitInterpreterConfig.interpret_only())).to_equal("int:6464")
+
+    it "module val read 64 times by a function called from a user main":
+        var backend = JitInterpreterBackend.new(JitInterpreterConfig.interpret_only())
+        expect(entry_render(backend.process_module(entry_lower(HOT_MAIN)))).to_equal("int:192")
+        expect(backend.jit_compiled.len()).to_equal(0)
+        expect(backend.fallback_calls).to_equal(65)
