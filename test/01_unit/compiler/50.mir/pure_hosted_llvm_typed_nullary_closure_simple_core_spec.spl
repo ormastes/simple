@@ -1,0 +1,175 @@
+# @req REQ-COMPILER-MIR-NULLARY-CLOSURE-SIMPLE-CORE
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+"""
+# Pure Hosted LLVM Typed Nullary Closure Simple-Core ABI Spec
+
+Reproducer for `pure_hosted_llvm_typed_nullary_closure_requires_c_pool_abi_2026-12-13`:
+Verifies that MIR lowering and LLVM IR generation for a typed capturing nullary
+closure (`fn() -> i64`) do NOT emit the C-only `rt_pool_native_i64_0_abi_v1` or
+`rt_core_closure_new_native_i64_0_v1` symbols on `simple-core` / pure-Simple /
+Rust runtime configurations when `SIMPLE_NATIVE_POOL_I64_RETURN_ABI` is unset,
+while preserving explicit `SIMPLE_NATIVE_POOL_I64_RETURN_ABI` controls on
+hosted C ELF LLVM builds.
+"""
+
+use std.spec.{describe, it, expect}
+use std.env.variables.{env_get, env_has, env_set, env_unset}
+use compiler.common.config.{Logger}
+use compiler.common.mir_target_context.{mir_target_context_from}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+
+struct NullaryClosureProbe:
+    errors: [text]
+    callees: [text]
+    llvm_ir: text
+
+struct SavedPoolEnv:
+    has_bundle: bool
+    bundle: text
+    has_owner: bool
+    owner: text
+    has_stage4: bool
+    stage4: text
+    has_pool_abi: bool
+    pool_abi: text
+
+fn save_pool_env() -> SavedPoolEnv:
+    SavedPoolEnv(
+        has_bundle: env_has("SIMPLE_NATIVE_RUNTIME_BUNDLE"),
+        bundle: env_get("SIMPLE_NATIVE_RUNTIME_BUNDLE") ?? "",
+        has_owner: env_has("SIMPLE_RUNTIME_OWNER"),
+        owner: env_get("SIMPLE_RUNTIME_OWNER") ?? "",
+        has_stage4: env_has("SIMPLE_BOOTSTRAP_STAGE4"),
+        stage4: env_get("SIMPLE_BOOTSTRAP_STAGE4") ?? "",
+        has_pool_abi: env_has("SIMPLE_NATIVE_POOL_I64_RETURN_ABI"),
+        pool_abi: env_get("SIMPLE_NATIVE_POOL_I64_RETURN_ABI") ?? ""
+    )
+
+fn apply_opt_env(key: text, value: text?):
+    if val v = value:
+        val _ok = env_set(key, v)
+    else:
+        val _ok = env_unset(key)
+
+fn restore_pool_env(saved: SavedPoolEnv):
+    apply_opt_env("SIMPLE_NATIVE_RUNTIME_BUNDLE", if saved.has_bundle: Some(saved.bundle) else: None)
+    apply_opt_env("SIMPLE_RUNTIME_OWNER", if saved.has_owner: Some(saved.owner) else: None)
+    apply_opt_env("SIMPLE_BOOTSTRAP_STAGE4", if saved.has_stage4: Some(saved.stage4) else: None)
+    apply_opt_env("SIMPLE_NATIVE_POOL_I64_RETURN_ABI", if saved.has_pool_abi: Some(saved.pool_abi) else: None)
+
+fn count_callee(callees: [text], expected: text) -> i64:
+    var count = 0
+    for name in callees:
+        if name == expected:
+            count = count + 1
+    count
+
+fn probe_typed_nullary_closure(bundle: text?, owner: text?, stage4: text?, pool_abi: text?, emit_llvm: bool) -> NullaryClosureProbe:
+    val saved = save_pool_env()
+    apply_opt_env("SIMPLE_NATIVE_RUNTIME_BUNDLE", bundle)
+    apply_opt_env("SIMPLE_RUNTIME_OWNER", owner)
+    apply_opt_env("SIMPLE_BOOTSTRAP_STAGE4", stage4)
+    apply_opt_env("SIMPLE_NATIVE_POOL_I64_RETURN_ABI", pool_abi)
+
+    val src =
+        "fn make_reader(input: i64) -> fn() -> i64:\n" +
+        "    val read: fn() -> i64 = \\: input + 1\n" +
+        "    read\n"
+    val filename = "testdata/nullary_closure_simple_core_probe.spl"
+    val ast = parse_full_frontend(src, filename, "nullary_closure_simple_core_probe", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(filename)
+    val hir = hir_lowering.lower_module(ast)
+    var mir_lowering = MirLowering.new_for_target(
+        hir.symbols,
+        mir_target_context_from("x86_64-unknown-linux-gnu", "x86_64", "linux", "llvm", -1)
+    )
+    val mir = mir_lowering.lower_module(hir)
+
+    var errors: [text] = []
+    for err in hir_lowering.errors:
+        errors.push("HIR: " + err.message)
+    for err in mir_lowering.errors:
+        errors.push("MIR: " + err.message)
+
+    var callees: [text] = []
+    for function in mir.functions.values():
+        if function.name != "make_reader" and not function.name.ends_with(".make_reader"):
+            continue
+        for block in function.blocks:
+            for inst in block.instructions:
+                match inst.kind:
+                    case MirInstKind.Call(_, callee, _):
+                        match callee.kind:
+                            case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                callees.push(name)
+                            case _: ()
+                    case _: ()
+
+    var llvm_ir = ""
+    if emit_llvm and errors.len() == 0:
+        llvm_ir = MirToLlvm.create("nullary_closure_simple_core_probe", CodegenTarget.X86_64, nil).translate_module(mir)
+
+    restore_pool_env(saved)
+    NullaryClosureProbe(errors: errors, callees: callees, llvm_ir: llvm_ir)
+
+describe "hosted LLVM typed nullary closure simple-core ABI":
+    it "does not emit rt_pool_native_i64_0_abi_v1 for simple-core or simple_core when pool ABI env is unset":
+        for bundle in ["simple-core", "simple_core"]:
+            val probe = probe_typed_nullary_closure(Some(bundle), None, None, None, true)
+            expect(probe.errors.join(" | ")).to_equal("")
+            expect(count_callee(probe.callees, "rt_closure_new")).to_equal(1)
+            expect(count_callee(probe.callees, "rt_pool_native_i64_0_abi_v1")).to_equal(0)
+            expect(count_callee(probe.callees, "rt_core_closure_new_native_i64_0_v1")).to_equal(0)
+            expect(probe.llvm_ir.contains("rt_pool_native_i64_0_abi_v1")).to_equal(false)
+            expect(probe.llvm_ir.contains("rt_core_closure_new_native_i64_0_v1")).to_equal(false)
+            expect(probe.llvm_ir.contains("@rt_closure_new")).to_equal(true)
+
+    it "does not emit rt_pool_native_i64_0_abi_v1 for simple-core under simple owner or stage4 pure":
+        val simple_owner_bundle = probe_typed_nullary_closure(Some("simple-core"), Some("simple"), None, None, true)
+        expect(simple_owner_bundle.errors.join(" | ")).to_equal("")
+        expect(count_callee(simple_owner_bundle.callees, "rt_closure_new")).to_equal(1)
+        expect(count_callee(simple_owner_bundle.callees, "rt_pool_native_i64_0_abi_v1")).to_equal(0)
+        expect(count_callee(simple_owner_bundle.callees, "rt_core_closure_new_native_i64_0_v1")).to_equal(0)
+        expect(simple_owner_bundle.llvm_ir.contains("rt_pool_native_i64_0_abi_v1")).to_equal(false)
+
+        val stage4_bundle = probe_typed_nullary_closure(Some("simple-core"), None, Some("1"), None, true)
+        expect(stage4_bundle.errors.join(" | ")).to_equal("")
+        expect(count_callee(stage4_bundle.callees, "rt_closure_new")).to_equal(1)
+        expect(count_callee(stage4_bundle.callees, "rt_pool_native_i64_0_abi_v1")).to_equal(0)
+        expect(count_callee(stage4_bundle.callees, "rt_core_closure_new_native_i64_0_v1")).to_equal(0)
+        expect(stage4_bundle.llvm_ir.contains("rt_pool_native_i64_0_abi_v1")).to_equal(false)
+
+    it "does not emit rt_pool_native_i64_0_abi_v1 when runtime owner is simple or rust":
+        for owner in ["simple", "Simple", "rust", "Rust"]:
+            val probe = probe_typed_nullary_closure(None, Some(owner), None, None, true)
+            expect(probe.errors.join(" | ")).to_equal("")
+            expect(count_callee(probe.callees, "rt_closure_new")).to_equal(1)
+            expect(count_callee(probe.callees, "rt_pool_native_i64_0_abi_v1")).to_equal(0)
+            expect(count_callee(probe.callees, "rt_core_closure_new_native_i64_0_v1")).to_equal(0)
+            expect(probe.llvm_ir.contains("rt_pool_native_i64_0_abi_v1")).to_equal(false)
+
+    it "preserves explicit SIMPLE_NATIVE_POOL_I64_RETURN_ABI controls on hosted C ELF LLVM and guards simple-core":
+        val c_enabled = probe_typed_nullary_closure(None, Some("c"), None, Some("1"), false)
+        expect(c_enabled.errors.join(" | ")).to_equal("")
+        expect(count_callee(c_enabled.callees, "rt_pool_native_i64_0_abi_v1")).to_equal(1)
+        expect(count_callee(c_enabled.callees, "rt_core_closure_new_native_i64_0_v1")).to_equal(1)
+        expect(count_callee(c_enabled.callees, "rt_closure_new")).to_equal(0)
+
+        val c_disabled = probe_typed_nullary_closure(None, Some("c"), None, Some("0"), false)
+        expect(c_disabled.errors.join(" | ")).to_equal("")
+        expect(count_callee(c_disabled.callees, "rt_closure_new")).to_equal(1)
+        expect(count_callee(c_disabled.callees, "rt_pool_native_i64_0_abi_v1")).to_equal(0)
+        expect(count_callee(c_disabled.callees, "rt_core_closure_new_native_i64_0_v1")).to_equal(0)
+
+        val core_even_with_one = probe_typed_nullary_closure(Some("simple-core"), None, None, Some("1"), false)
+        expect(core_even_with_one.errors.join(" | ")).to_equal("")
+        expect(count_callee(core_even_with_one.callees, "rt_closure_new")).to_equal(1)
+        expect(count_callee(core_even_with_one.callees, "rt_pool_native_i64_0_abi_v1")).to_equal(0)
+        expect(count_callee(core_even_with_one.callees, "rt_core_closure_new_native_i64_0_v1")).to_equal(0)
