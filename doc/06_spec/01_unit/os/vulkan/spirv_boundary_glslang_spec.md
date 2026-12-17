@@ -33,13 +33,9 @@ canonicalization) to what an independent, Khronos-authored reference compiler
 ## Scope and Preconditions
 
 Host-only, no GPU. Requires `glslangValidator`, `spirv-as`, `spirv-dis`, and
-`spirv-val`. Windows resolves tools under an absolute `VULKAN_SDK/Bin`
-root (or `PATH` when `VULKAN_SDK` is unset). Other hosts check `/usr/bin`,
-then `VULKAN_SDK/bin` or `PATH`. When required host tools are absent, the
-affected descriptor and live regeneration examples emit an explicit
-`SKIPPED:` line and record a `skip(...)` rather than passing vacuously or
-failing; when tools are present and reject or diverge, the examples fail
-with the real diagnostic.
+`spirv-val`. Windows uses the `Bin` directory under an absolute `VULKAN_SDK`
+root. Other hosts use `/usr/bin`. The live regeneration example fails with
+an `unavailable` diagnostic when its toolchain is incomplete.
 
 ## Primary Workflow
 

@@ -1,7 +1,5 @@
 # spirv_boundary_glslang_spec: 4 examples need Linux-pinned /usr/bin tools (Windows host)
 
-Status: FIXED / VERIFIED (2026-12-18).
-
 Found by the sweep-puregpu lane, 2026-11-24, seed `simple-release.exe`, Windows host.
 
 `boundary_spirv_provider.spl` pins `GLSLANG_PATH`/`SPIRV_*_PATH` to `/usr/bin/...`.
@@ -29,7 +27,6 @@ executable path that its registry adapter launches. An incomplete SDK gives
 the live regeneration example a failure with the tool availability detail.
 Full SSpec execution remains pending an admitted runner.
 
-## Verification & Completion (2026-12-18, Windows host)
+## Split-Repo Migration Note (2026-12-18)
 
-- Added `PATH` fallback and trailing-slash/quote normalization to `spirv_tool_path` in `src/os/drivers/gpu/board_vulkan/boundary_spirv_provider.spl`, exported `spirv_as_tool_path`/`spirv_dis_tool_path`/`spirv_val_tool_path`/`spirv_live_tools_available`, and updated `test/01_unit/os/vulkan/spirv_boundary_glslang_spec.spl` + `doc/06_spec/01_unit/os/vulkan/spirv_boundary_glslang_spec.md` to emit explicit `SKIPPED:` + `skip(...)` when host tools are absent while keeping strict fail assertions when present.
-- Verified `test/01_unit/os/vulkan/spirv_boundary_glslang_spec.spl --mode=interpreter` on Windows (`VULKAN_SDK=C:\VulkanSDK\1.4.350.0`): **11 passed, 0 failed** (`exit 0`).
+- Fix for `src/os/drivers/gpu/board_vulkan/boundary_spirv_provider.spl` and `test/01_unit/os/vulkan/spirv_boundary_glslang_spec.spl` migrated from PR #18186 (`67ea2ca52b8`) to owning repository `ormastes/simple-os` via https://github.com/ormastes/simple-os/pull/10 and reverted from frozen `src/os/` on `release/1.0.0`.
