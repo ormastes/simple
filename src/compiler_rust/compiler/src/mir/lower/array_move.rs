@@ -5942,6 +5942,55 @@ pub(super) fn place_storage_root(e: &HirExpr) -> Option<&HirExpr> {
     }
 }
 
+/// True when `stmts` mutates a struct element (or field of an element) stored under `local`
+/// via field/index assignment or a method call whose receiver may be a value struct.
+pub(super) fn stmts_mutate_struct_elem_of_local(
+    stmts: &[HirStmt],
+    local: usize,
+    may_be_value_struct: &dyn Fn(TypeId) -> bool,
+) -> bool {
+    stmts.iter().any(|stmt| {
+        if let HirStmt::Assign { target, .. } = stmt {
+            if matches!(target.kind, HirExprKind::FieldAccess { .. } | HirExprKind::Index { .. })
+                && place_storage_root(target).and_then(place_root_local) == Some(local)
+            {
+                return true;
+            }
+        }
+        child_stmt_lists(stmt)
+            .into_iter()
+            .any(|list| stmts_mutate_struct_elem_of_local(list, local, may_be_value_struct))
+            || stmt_direct_exprs(stmt)
+                .into_iter()
+                .any(|e| expr_mutates_struct_elem_of_local(e, local, may_be_value_struct))
+    })
+}
+
+fn expr_mutates_struct_elem_of_local(
+    e: &HirExpr,
+    local: usize,
+    may_be_value_struct: &dyn Fn(TypeId) -> bool,
+) -> bool {
+    match &e.kind {
+        HirExprKind::MethodCall { receiver, .. }
+            if place_storage_root(receiver).and_then(place_root_local) == Some(local)
+                && may_be_value_struct(receiver.ty) =>
+        {
+            true
+        }
+        HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+            stmts_mutate_struct_elem_of_local(stmts, local, may_be_value_struct)
+        }
+        _ => {
+            let mut children = Vec::new();
+            expr_children(e, &mut children);
+            children
+                .into_iter()
+                .any(|c| expr_mutates_struct_elem_of_local(c, local, may_be_value_struct))
+        }
+    }
+}
+
 /// The statement the HIR emits to open an inlined sspec `it` or `describe` scope.
 pub(super) fn is_bdd_example_start(stmt: &HirStmt) -> bool {
     matches!(stmt, HirStmt::Expr(HirExpr { kind: HirExprKind::BuiltinCall { name, .. }, .. }) if matches!(name.as_str(), "rt_bdd_it_start_rv" | "rt_bdd_describe_start_rv"))

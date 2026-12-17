@@ -1,0 +1,69 @@
+# @tag:linux, integration, scv
+# @cover src/compiler/80.driver/scv/compile_snapshot_retention_v1.spl 70%
+"""
+## Purpose and audience
+Prevention and regression spec for scv_snapshot_recover_deletes_live_foreign_staging_2026_11_09.
+Verifies `scv_compile_snapshot_recover_v1` probes foreign `.tmp.<pid>` staging owners
+with arbitrary-PID `process_exists(owner_pid)` instead of owned-children-only `process_is_running`,
+reaping abandoned staging while preserving both self and live foreign staging directories.
+"""
+
+use std.spec.*
+use std.common.crypto.sha256.{sha256_text}
+use std.common.text_bytes.{text_to_utf8_bytes}
+use compiler.driver.scv.compile_snapshot.{
+    scv_compile_snapshot_recover_v1, scv_compile_snapshot_acquire_v2}
+use compiler.driver.scv.compile_source_inventory.{
+    compile_source_inventory_filesystem_event_v1,
+    compile_source_inventory_apply_and_publish_v1}
+use app.io.mod.{dir_create, getpid}
+use app.io.file_ops.{path_absolute}
+use std.nogc_sync_mut.io.file_ops.{file_write_bytes}
+use std.nogc_sync_mut.io_runtime.{file_read, file_write, dir_exists, dir_remove}
+use std.nogc_sync_mut.platform.{host_os}
+
+describe "SCV compile snapshot recovery foreign staging guard":
+    it "uses process_exists(owner_pid) rather than process_is_running in recover_v1":
+        val src = file_read("src/compiler/80.driver/scv/compile_snapshot_retention_v1.spl")
+        expect(src).to_contain("fn scv_compile_snapshot_recover_v1(cache_root: text) -> i64:")
+        expect(src).to_contain("not process_exists(owner_pid)")
+        expect(src).to_not_contain("process_is_running")
+
+    it "reaps dead-pid staging while preserving live self and live foreign pid 1 staging":
+        if host_os() != "linux":
+            pending("Linux PID 1 live foreign owner probe requires Linux host")
+            return
+        val root = path_absolute("build/test-artifacts/scv-recover-foreign-{getpid()}").replace("\\", "/")
+        dir_remove(root, true)
+        val cache = root + "/build/scv"
+        val src_content = "fn scv_recover_probe() -> i64:\n    42\n"
+        expect(dir_create(root + "/src", true)).to_equal(true)
+        expect(file_write_bytes(root + "/src/main.spl", text_to_utf8_bytes(src_content))).to_equal(true)
+        expect(compile_source_inventory_apply_and_publish_v1(cache,
+            [compile_source_inventory_filesystem_event_v1("create", "src/main.spl", src_content)]).valid).to_equal(true)
+
+        val dead_tmp = cache + "/snapshots/.tmp.2147483000.dead_owner"
+        val self_tmp = cache + "/snapshots/.tmp.{getpid()}.self_owner"
+        val foreign_tmp = cache + "/snapshots/.tmp.1.foreign_init"
+        expect(dir_create(dead_tmp, true)).to_equal(true)
+        expect(dir_create(self_tmp, true)).to_equal(true)
+        expect(dir_create(foreign_tmp, true)).to_equal(true)
+        file_write(dead_tmp + "/SCV_COMPILE_SNAPSHOT", "dead")
+        file_write(self_tmp + "/SCV_COMPILE_SNAPSHOT", "self")
+        file_write(foreign_tmp + "/SCV_COMPILE_SNAPSHOT", "foreign")
+
+        step("Recover abandoned staging directories via scv_compile_snapshot_recover_v1")
+        val removed = scv_compile_snapshot_recover_v1(cache)
+        expect(removed).to_equal(1)
+        expect(dir_exists(dead_tmp)).to_equal(false)
+        expect(dir_exists(self_tmp)).to_equal(true)
+        expect(dir_exists(foreign_tmp)).to_equal(true)
+
+        step("Re-create dead staging and verify acquire_v2 also preserves live foreign pid 1")
+        expect(dir_create(dead_tmp, true)).to_equal(true)
+        val acquired = scv_compile_snapshot_acquire_v2(root, cache, ["src"])
+        expect(acquired.valid).to_equal(true)
+        expect(dir_exists(dead_tmp)).to_equal(false)
+        expect(dir_exists(self_tmp)).to_equal(true)
+        expect(dir_exists(foreign_tmp)).to_equal(true)
+        dir_remove(root, true)

@@ -1,6 +1,6 @@
 # Stage 4 cannot continue from an admitted resumed Stage 3
 
-**Status:** FIX IMPLEMENTED, VERIFICATION PENDING — projected from `bug_db.sdn` status `fix-implemented-verification-pending` on 2026-12-11; this record had no Status line.
+**Status:** VERIFICATION PENDING — protected-script / P4 continuation contract blocker (`carbon-p2w6`, 2026-12-18).
 ## Open 2026-09-16 — needs owner triage
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
@@ -108,3 +108,7 @@ must decide whether to retire both or restore the direct-resume contract.
 Live verification would additionally require an admitted Stage 3 lane and a
 full Linux bootstrap, unavailable on this host. Status header
 ("Open — needs owner triage") remains accurate.
+
+## 2026-12-18 Re-verification (`carbon-p2w6`, `linux_aarch64`)
+
+Confirmed `sh test/01_unit/scripts/bootstrap_resume_stage4_from_admitted_contract_test.shs` still exits `1` (missing effective jobs) and protected `scripts/bootstrap/bootstrap-from-scratch.sh:4835-4838` rejects `--resume-stage4-from-admitted`. Held `verification_pending` with `not_run` pending acceptance receipt (`CODE_SHA=b32712e0ec762c765d3f6b4bffde08c02d2d9143`).

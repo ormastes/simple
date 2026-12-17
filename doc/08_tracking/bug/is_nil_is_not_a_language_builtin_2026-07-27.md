@@ -4,7 +4,7 @@
 - **Lane:** NILQ (investigating lane SPECFIX finding "F1")
 - **Severity:** Medium (no silent wrong answer; but the JIT failure is a
   *runtime* error that only fires when the line executes)
-- **Status:** wait-verify — 2026-12-08 ARM64 audit; pure-Simple diagnostics verified, Rust seed JIT failure-phase parity pending
+- **Status:** verification_pending — 2026-12-17 ARM64 audit; Stage-2 LLVM compile-time diagnostic verified (`3de75f02069`), Rust seed JIT/interpreter dead-branch parity pending.
 
 ## Reported as
 
@@ -184,3 +184,9 @@ bounded fix; no source change made by this sweep.
 - `test/01_unit/compiler/semantics/is_nil_method_diagnostic_spec.spl`: `5/5` PASS (`RC=0`) via `bin/local/simple --mode=interpreter`.
 - `test/01_unit/os/kernel/logging/marker_wire_format_spec.spl`: `8/8` PASS (`RC=0`) via `bin/local/simple --mode=interpreter`.
 - Dead-branch probe (`if false: print x.is_nil()`) still prints `OK` under `bin/local/simple run` in both `jit` and `interpreter` modes; Rust seed JIT failure-phase parity in `src/compiler_rust/` remains pending.
+
+## Verification 2026-12-17 (ARM64 Linux `linux_aarch64`, `3de75f02069`)
+
+- Stage-2 ARM64 LLVM (`native-build --backend llvm`): both dead-branch (`if false: val x: i64? = nil; print x.is_nil()`) and live `.is_nil()` fail at compile time (`BUILD_RC=1`) with diagnostic `unresolved method call: is_nil ('is_nil' is not a language builtin; use '== nil' or '.?' instead)`, while user-defined `MyBox.is_nil()` builds and runs (`USER_IS_NIL_OK`, `RUN_RC=0`).
+- `simple-seed-tip test --no-session-daemon --mode=interpreter`: `is_nil_method_diagnostic_spec.spl` (5/5 PASS), `is_nil_mir_rejection_spec.spl` (3/3 PASS), `marker_wire_format_spec.spl` (8/8 PASS).
+- Held at `verification_pending`: `simple-seed-tip run --mode=interpreter` and `--mode=jit` still execute the dead-branch probe and print `DEAD_REACHED` (`RC=0`); Rust seed parity requires Cargo changes in `src/compiler_rust/`.

@@ -193,3 +193,67 @@ fn main() -> i64:
 "#);
     assert_eq!(answer, 1111111111);
 }
+
+#[test]
+fn recursive_struct_enum_container_copy_isolates_non_cyclic_leaf() {
+    let answer = run(r#"
+struct ExprNode:
+    kind: ExprKind
+    tags: [i64]
+
+enum ExprKind:
+    Leaf([i64])
+    Unary(ExprNode)
+    Pair(ExprNode, [i64])
+
+fn main() -> i64:
+    var a = ExprNode(kind: ExprKind.Leaf([1, 2]), tags: [10, 20])
+    var b = a
+    match b.kind:
+        case ExprKind.Leaf(xs): xs[0] = 99
+        case ExprKind.Unary(_): pass
+        case ExprKind.Pair(_, ys): ys[0] = 99
+    b.tags[0] = 88
+    val leaf_val = match a.kind:
+        case ExprKind.Leaf(xs): xs[0]
+        case _: -1
+    leaf_val * 100 + a.tags[0]
+"#);
+    assert_eq!(answer, 110);
+}
+
+#[test]
+fn push_unmutated_struct_index_preserves_dict_identity_and_mutated_isolates() {
+    let answer = run(r#"
+struct Key:
+    id: i64
+
+fn reorder(keys: [Key]) -> [Key]:
+    var out: [Key] = []
+    var i = keys.len() - 1
+    while i >= 0:
+        out.push(keys[i])
+        i = i - 1
+    out
+
+fn mutated_src() -> i64:
+    var keys = [Key(id: 1), Key(id: 2)]
+    var out: [Key] = []
+    out.push(keys[0])
+    keys[0].id = 9
+    out[0].id
+
+fn main() -> i64:
+    var d: Dict<Key, i64> = {}
+    d[Key(id: 1)] = 10
+    d[Key(id: 2)] = 20
+    val reordered = reorder(d.keys())
+    var sum = 0
+    var i = 0
+    while i < reordered.len():
+        sum = sum + (d[reordered[i]] ?? 0)
+        i = i + 1
+    sum * 10 + mutated_src()
+"#);
+    assert_eq!(answer, 301);
+}

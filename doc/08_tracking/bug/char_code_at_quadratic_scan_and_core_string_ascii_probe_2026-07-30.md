@@ -4,11 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** open — measured/read baseline for the CHARACTER-alignment
-campaign. Must be fixed as the Stage 1 perf prerequisite in
-`doc/03_plan/language/text_index_character_alignment_inventory_2026-07-30.md`,
-because character indexing multiplies the number of index→offset
-translations rather than reducing it.
+**Status:** verification_pending — Defect 2 (`core_string.spl` cached ASCII header bit) pending SimpleOS/native `simple_core` verification; Defect 1 reverse non-ASCII `char_code_at` scan remains quadratic on `linux_aarch64` native ELF (2026-12-17).
 **Severity:** silent superlinear slowdown on text scans; no wrong
 results. Two distinct defects in two different lanes.
 
@@ -823,3 +819,12 @@ Spec: `test/01_unit/runtime/core_string_char_code_at_ascii_budget_spec.spl`
 Sibling search: no other char-index walk in `src/runtime/simple_core/`.
 Verification pending: needs a native/SimpleOS build exercising core_string.
 Defect 1 (seed non-ASCII quadratic) is Rust-seed work, deferred (C: < 15 GB).
+
+## 2026-12-17 — ARM64 Linux (`linux_aarch64`) Verification Update (`3de75f02069`)
+
+- `simple-seed-tip test --no-session-daemon --mode=interpreter test/01_unit/runtime/core_string_char_code_at_ascii_budget_spec.spl`: `2/2` PASS (`RC=0`).
+- Stage-2 ARM64 LLVM ELF probes (`3de75f020691f0975596d99cac55b70e4906f4ea`):
+  - ASCII/UTF-8 correctness (`b3_llvm`): `B3_CHAR_CODE_AT_OK fwd_us=130 rev_us=8883` (`RUN_RC=0`).
+  - Non-ASCII scaling (`b3_scale_llvm`, `"가나다라마바사아자차"` repeated 2000 vs 8000 chars): forward scan scales linearly `108us -> 434us` (`4.02x`), while reverse non-ASCII scan scales quadratically `5527us -> 87014us` (`15.74x` for `4x` length; `sum_match=true`, `RUN_RC=0`).
+- `sh scripts/check/check-simple-core-runtime-smoke.shs` fails before testing `core_string.spl` on pre-existing `src/runtime/simple_core/core_array.spl:1418:5` (`ambiguous leading -`).
+- Held at `verification_pending`: SimpleOS `target_os=simpleos` gate and `simple_core` smoke remain unverified, and reverse non-ASCII `char_code_at` remains O(n^2).

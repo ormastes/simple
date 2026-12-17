@@ -2,7 +2,7 @@
 
 - **ID:** first_object_latency_stage2_2026-11-01
 - **Priority:** P2 (perf; the user's rule is first `.o` within 10 s)
-- **Status:** wait-verify (shard fan-out clamp landed and verified; SCV warm refresh + pre-closure window remain), re-measure with stage3
+- **Status:** VERIFICATION_PENDING — shard fan-out clamp landed and verified (`first_object_latency_stage2_spec.spl` 8/8 PASS); Stage-2 9320c88e ARM64 warm emit-object 80.2s wall; Stage-3 <=10s first-object re-measurement remains pending.
 - **Owner area:** `src/app/cli/native_build_main.spl` startup (SCV admission/inventory), runtime object build, `src/compiler/80.driver` front phases
 - **Found by:** phase-3 codegen probes, 2026-11-01 (`C:/dev/p3new/cgprobe/<name>/`), frozen stage2 `C:/dev/p3new/stage2.exe` (ef0681fc0e1), tip 3273833de3d
 
@@ -130,3 +130,12 @@ built from this source.
 - `test/03_system/app/compiler/feature/first_object_latency_stage2_spec.spl`: `8/8 PASS` (interpreter mode, ARM64).
 - `test/01_unit/compiler/held_verify/stage2_matrix_noop_and_parse_shard_spec.spl`: `5/6` (`Bug 8: first_object_latency_stage2_2026-11-01` context `2/2 PASS`; 1 unrelated failure in `Bugs 4 & 5` from pre-existing `sffi/concurrent.spl` `atomic_int_new` visibility in `process_ops.spl`).
 - Disposition: `wait-verify` (gated on Stage 3 native wall-clock <=10s first-object measurement).
+
+## Verification Update (2026-12-17, carbon-p2w5, CODE_SHA=deb787b9810775262247e0bf56462cd9766c2be5)
+
+- `test/03_system/app/compiler/feature/first_object_latency_stage2_spec.spl`: `8/8` PASS (`RC=0`).
+- `test/01_unit/compiler/held_verify/stage2_matrix_noop_and_parse_shard_spec.spl`: `Bug 8: first_object_latency_stage2_2026-11-01` `2/2` PASS (`4/6` overall; 2 unrelated failures in Bugs 4/5 `parse_i64` and Bug 6 removed `SIMPLE_PARSE_SHARDING` env).
+- Stage-2 `9320c88e` ARM64 `native-build --entry-closure --emit-object --threads 2` on `src/app/dashboard/main.spl` (`94` modules):
+  - Cold (`timeout 180`): `DASH_COLD_RC=124`, `batch-1` at `elapsed_ms=62940` (`codegen-pool first_object_ms=1118 wall_ms=2823`), reached `batch-11` (`88/94` modules at `elapsed_ms=145158`), no `dash.o` within 180s.
+  - Warm (`reused 75 modules; rebuilt 7`): `DASH_WARM_RC=0`, `dash_warm.o` `2859280` bytes, ~`80.2s` wall (`elapsed_ms=75191`, `batch-1` at `elapsed_ms=31845`).
+- Disposition: remains `verification_pending` pending Stage-3 cold/warm `<=10s` first-object timing.

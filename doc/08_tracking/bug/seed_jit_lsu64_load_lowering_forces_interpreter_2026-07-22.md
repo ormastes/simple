@@ -2,7 +2,7 @@
 
 - **ID:** seed_jit_lsu64_load_lowering_forces_interpreter
 - **Date:** 2026-07-22
-- **Status:** STALE for the lsu64_load symptom (2026-11-06); JIT still falls back for a different reason (see Re-verification). CLOSED 2026-11-25 — named symptom confirmed gone; residual tracked separately (see below)
+- **Status:** CLOSED (2026-12-17, linux_aarch64, configuration_specific stage=seed; reproducer & prevention specs 2/2 PASS, strict JIT core64_probe PASS, Stage-2 LLVM core64_probe ELF exit 0)
 - **Severity:** high — it is the throughput blocker to the OpenSBI banner / Linux-on-SoC bring-up
 - **Component:** seed JIT HIR lowering (`src/compiler_rust`), not the .spl compiler
 
@@ -77,3 +77,15 @@ with `CORE64 PROBE: ALL PASS`. The named symptom (and the RegFile64 residual
 seen on 2026-11-06) no longer reproduces with this binary. Closing as STALE;
 any future JIT-lowering throughput gap on the RV64 SoC model should be filed
 fresh against the error observed at that time.
+
+
+## 2026-12-17 Verification (`linux_aarch64`, `carbon-p2w4`)
+
+- **Source SHA:** `9b4f461d5d9ab2ed55ca5d013fa1585342665f9d`
+- **SSpecs (`simple-seed-tip`, sha256 `706bbc9d00e6c299574ef4bcc35b77f8b8dad8ab4b6e218d5b5ac788e2f3b1c2`):**
+  - `test/01_unit/lib/hardware/rv64gc_rtl/lsu64_load_jit_repro_spec.spl`: 10/10 consecutive runner runs PASS (2 passed, 0 failed per run, 0 SIGSEGVs with `SIMPLE_SEED_CLOSURE_BIN=/dev/shm/plan15-p3p4/bin/simple-seed-tip` and `env -u SIMPLE_TIMEOUT_SECONDS`; 1 passed, 0 failed with `SIMPLE_SEED_CLOSURE_BIN` unset)
+  - `test/01_unit/lib/hardware/rv64gc_rtl/lsu64_load_jit_prevention_spec.spl`: 2 passed, 0 failed (`SIMPLE_SEED_CLOSURE_BIN` set; 1 passed, 0 failed unset; includes seed `compile` of selective `lsu64_load` import)
+  - `test/01_unit/lib/hardware/rv64gc_rtl/core64_imac_protected_spec.spl`: 8 passed, 0 failed
+- **Stage-2 ARM64 ELF (`stage2-admitted-9320c88e/simple --backend llvm`):**
+  - Built `core64_probe_elf` (sha256 `f071da7c34e2d1f02422203d4c7083e0cc173849f39aef5a831f0337ae8c4c03`) and executed natively: `CORE64 PROBE: ALL PASS` (exit 0).
+- Closed (`configuration_specific`, `stage=seed` / `stage2_llvm`).

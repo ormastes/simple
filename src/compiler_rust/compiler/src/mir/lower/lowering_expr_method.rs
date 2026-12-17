@@ -51,6 +51,11 @@ impl<'a> MirLowerer<'a> {
         if !Self::hir_expr_is_place(&expr.kind) {
             return Ok(reg);
         }
+        if !self.pending_struct_array_copies.contains_key(&reg)
+            && self.struct_push_elided_args.contains(&(expr as *const HirExpr as usize))
+        {
+            return Ok(reg);
+        }
         let copy_ty = if expr.ty == TypeId::ANY {
             self.recover_receiver_type(expr).unwrap_or(expr.ty)
         } else {

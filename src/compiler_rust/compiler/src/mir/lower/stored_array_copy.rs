@@ -1909,11 +1909,13 @@ impl<'a> MirLowerer<'a> {
                 {
                     out.push(at.clone());
                 } else if let Some(n) = registry.get_type_name(*fty).map(str::to_owned) {
-                    if kinds.get(&n) == Some(&true) && !names.contains(&n) {
-                        if let Some(HirType::Struct { fields: inner, .. }) = registry.get(*fty) {
-                            names.push(n);
-                            walk(registry, kinds, inner, names, at, out);
-                            names.pop();
+                    if kinds.get(&n) == Some(&true) {
+                        if !names.contains(&n) {
+                            if let Some(HirType::Struct { fields: inner, .. }) = registry.get(*fty) {
+                                names.push(n);
+                                walk(registry, kinds, inner, names, at, out);
+                                names.pop();
+                            }
                         }
                     } else if type_holds_mutable_container(registry, kinds, *fty) {
                         out.push(at.clone());
@@ -1987,92 +1989,130 @@ impl<'a> MirLowerer<'a> {
         ty: TypeId,
         paths: &[Vec<usize>],
     ) -> MirLowerResult<()> {
+        let mut active_types = Vec::new();
+        self.copy_struct_array_fields_inner(src, dest, ty, paths, 0, &mut active_types)
+    }
+
+    fn copy_struct_array_fields_inner(
+        &mut self,
+        src: VReg,
+        dest: VReg,
+        ty: TypeId,
+        paths: &[Vec<usize>],
+        depth: usize,
+        active_types: &mut Vec<TypeId>,
+    ) -> MirLowerResult<()> {
         let Some(registry) = self.type_registry else {
             return Ok(());
         };
-        if paths.is_empty() {
+        if depth >= 4 || paths.is_empty() || active_types.contains(&ty) {
             return Ok(());
         }
-        let (present_id, merge_id) = self.with_func(|func, current_block| {
-            let present = func.new_vreg();
-            let present_id = func.new_block();
-            let merge_id = func.new_block();
-            let block = func.block_mut(current_block).unwrap();
-            block.instructions.push(MirInst::Call {
-                dest: Some(present),
-                target: CallTarget::from_name("rt_is_some"),
-                args: vec![src],
-            });
-            block.terminator = Terminator::Branch {
-                cond: present,
-                then_block: present_id,
-                else_block: merge_id,
-            };
-            (present_id, merge_id)
-        })?;
-        self.set_current_block(present_id)?;
-        for path in paths {
-            // Resolve the owner and field type of every step first.
-            let mut steps = Vec::new();
-            let mut cur = ty;
-            for idx in path {
-                let (Some(owner), Some(HirType::Struct { fields, .. })) =
-                    (registry.get_type_name(cur), registry.get(cur))
-                else {
-                    break;
-                };
-                let Some((_, fty)) = fields.get(*idx) else {
-                    break;
-                };
-                steps.push((owner.to_owned(), (*idx as u32) * 8, *fty));
-                cur = *fty;
-            }
-            if steps.len() != path.len() {
-                continue;
-            }
-            let (object, field, last_owner, last_offset, last_field_ty) = self.with_func(|func, current_block| {
-                let mut object = dest;
-                let last = steps.len() - 1;
-                for (k, (owner, byte_offset, field_type)) in steps.into_iter().enumerate() {
-                    let field = func.new_vreg();
-                    let block = func.block_mut(current_block).unwrap();
-                    block.instructions.push(MirInst::FieldGet {
-                        dest: field,
-                        object,
-                        owner_name: Some(owner.clone()),
-                        owner_has_vtable: None,
-                        byte_offset,
-                        field_type,
-                    });
-                    if k < last {
-                        object = field;
-                        continue;
-                    }
-                    return (object, field, owner, byte_offset, field_type);
-                }
-                unreachable!("steps is non-empty")
-            })?;
-            let copy = self.copy_container_value(field, last_field_ty, 0)?;
-            self.with_func(|func, current_block| {
+        let base_len = active_types.len();
+        active_types.push(ty);
+        let res = (|| -> MirLowerResult<()> {
+            let (present_id, merge_id) = self.with_func(|func, current_block| {
+                let present = func.new_vreg();
+                let present_id = func.new_block();
+                let merge_id = func.new_block();
                 let block = func.block_mut(current_block).unwrap();
-                block.instructions.push(MirInst::FieldSet {
-                    object,
-                    owner_name: Some(last_owner),
-                    owner_has_vtable: None,
-                    byte_offset: last_offset,
-                    field_type: last_field_ty,
-                    value: copy,
+                block.instructions.push(MirInst::Call {
+                    dest: Some(present),
+                    target: CallTarget::from_name("rt_is_some"),
+                    args: vec![src],
                 });
+                block.terminator = Terminator::Branch {
+                    cond: present,
+                    then_block: present_id,
+                    else_block: merge_id,
+                };
+                (present_id, merge_id)
             })?;
-        }
-        self.finalize_block_jump(merge_id)?;
-        self.set_current_block(merge_id)
+            self.set_current_block(present_id)?;
+            for path in paths {
+                // Resolve the owner and field type of every step first.
+                let mut steps = Vec::new();
+                let mut step_types = Vec::new();
+                let mut cur = ty;
+                let mut cycle_in_path = false;
+                for (step_idx, idx) in path.iter().enumerate() {
+                    if step_idx > 0 && active_types.contains(&cur) {
+                        cycle_in_path = true;
+                        break;
+                    }
+                    let (Some(owner), Some(HirType::Struct { fields, .. })) =
+                        (registry.get_type_name(cur), registry.get(cur))
+                    else {
+                        break;
+                    };
+                    let Some((_, fty)) = fields.get(*idx) else {
+                        break;
+                    };
+                    if step_idx > 0 {
+                        step_types.push(cur);
+                    }
+                    steps.push((owner.to_owned(), (*idx as u32) * 8, *fty));
+                    cur = *fty;
+                }
+                if cycle_in_path || steps.len() != path.len() {
+                    continue;
+                }
+                let (object, field, last_owner, last_offset, last_field_ty) = self.with_func(|func, current_block| {
+                    let mut object = dest;
+                    let last = steps.len() - 1;
+                    for (k, (owner, byte_offset, field_type)) in steps.into_iter().enumerate() {
+                        let field = func.new_vreg();
+                        let block = func.block_mut(current_block).unwrap();
+                        block.instructions.push(MirInst::FieldGet {
+                            dest: field,
+                            object,
+                            owner_name: Some(owner.clone()),
+                            owner_has_vtable: None,
+                            byte_offset,
+                            field_type,
+                        });
+                        if k < last {
+                            object = field;
+                            continue;
+                        }
+                        return (object, field, owner, byte_offset, field_type);
+                    }
+                    unreachable!("steps is non-empty")
+                })?;
+                let path_base_len = active_types.len();
+                active_types.extend(step_types);
+                let copy = self.copy_container_value(field, last_field_ty, depth, active_types);
+                active_types.truncate(path_base_len);
+                let copy = copy?;
+                self.with_func(|func, current_block| {
+                    let block = func.block_mut(current_block).unwrap();
+                    block.instructions.push(MirInst::FieldSet {
+                        object,
+                        owner_name: Some(last_owner),
+                        owner_has_vtable: None,
+                        byte_offset: last_offset,
+                        field_type: last_field_ty,
+                        value: copy,
+                    });
+                })?;
+            }
+            self.finalize_block_jump(merge_id)?;
+            self.set_current_block(merge_id)
+        })();
+        active_types.truncate(base_len);
+        res
     }
 
     /// Deep-copy a value container (`[T]`, `Dict`, `T?`, `Result`, container-bearing
     /// `Enum`, `Tuple`, or nested value struct) to preserve value-struct isolation.
-    fn copy_container_value(&mut self, value: VReg, ty: TypeId, depth: usize) -> MirLowerResult<VReg> {
-        if depth >= 4 {
+    fn copy_container_value(
+        &mut self,
+        value: VReg,
+        ty: TypeId,
+        depth: usize,
+        active_types: &mut Vec<TypeId>,
+    ) -> MirLowerResult<VReg> {
+        if depth >= 4 || active_types.contains(&ty) {
             return Ok(value);
         }
         let Some(registry) = self.type_registry else {
@@ -2085,29 +2125,31 @@ impl<'a> MirLowerer<'a> {
             return self.copy_stored_array(value, ty);
         }
         if let Some(inner_ty) = optional_container_inner(registry, ty) {
-            if !type_holds_mutable_container(registry, &self.type_value_kinds, inner_ty) {
+            if active_types.contains(&inner_ty)
+                || !type_holds_mutable_container(registry, &self.type_value_kinds, inner_ty)
+            {
                 return Ok(value);
             }
-            return self.copy_optional_container(value, inner_ty, depth);
+            return self.copy_optional_container(value, inner_ty, depth, active_types);
         }
         match registry.get(ty).cloned() {
-            Some(HirType::Tuple(elem_tys)) => self.copy_tuple_container(value, &elem_tys, depth),
+            Some(HirType::Tuple(elem_tys)) => self.copy_tuple_container(value, &elem_tys, depth, active_types),
             Some(HirType::LabeledTuple(fields)) => {
                 let elem_tys: Vec<TypeId> = fields.into_iter().map(|(_, t)| t).collect();
-                self.copy_tuple_container(value, &elem_tys, depth)
+                self.copy_tuple_container(value, &elem_tys, depth, active_types)
             }
             Some(HirType::Enum { name, variants, .. }) => {
                 if name == "Result" || name.starts_with("Result<") {
-                    self.copy_result_container(value, &variants, depth)
+                    self.copy_result_container(value, &variants, depth, active_types)
                 } else {
-                    self.copy_user_enum_container(value, ty, &name, &variants, depth)
+                    self.copy_user_enum_container(value, ty, &name, &variants, depth, active_types)
                 }
             }
             Some(HirType::Struct { .. }) if self.copies_as_value_struct(ty) => {
                 let copied = self.copy_if_value_type(value, ty)?;
                 let paths = self.value_struct_array_paths(ty);
                 if !paths.is_empty() {
-                    self.copy_struct_array_fields(value, copied, ty, &paths)?;
+                    self.copy_struct_array_fields_inner(value, copied, ty, &paths, depth + 1, active_types)?;
                 }
                 Ok(copied)
             }
@@ -2162,7 +2204,13 @@ impl<'a> MirLowerer<'a> {
         })
     }
 
-    fn copy_optional_container(&mut self, value: VReg, inner_ty: TypeId, depth: usize) -> MirLowerResult<VReg> {
+    fn copy_optional_container(
+        &mut self,
+        value: VReg,
+        inner_ty: TypeId,
+        depth: usize,
+        active_types: &mut Vec<TypeId>,
+    ) -> MirLowerResult<VReg> {
         let addr = self.alloc_merge_slot(value, "$opt_container_copy")?;
         let (present_id, boxed_id, flat_id, some_id, merge_id) = self.with_func(|func, current_block| {
             let present = func.new_vreg();
@@ -2211,7 +2259,7 @@ impl<'a> MirLowerer<'a> {
         })?;
 
         self.set_current_block(flat_id)?;
-        let flat_copy = self.copy_container_value(value, inner_ty, depth + 1)?;
+        let flat_copy = self.copy_container_value(value, inner_ty, depth + 1, active_types)?;
         self.store_merge_slot_and_jump(addr, flat_copy, merge_id)?;
 
         self.set_current_block(boxed_id)?;
@@ -2248,7 +2296,7 @@ impl<'a> MirLowerer<'a> {
                 .push(MirInst::EnumPayload { dest, value });
             dest
         })?;
-        let copied_payload = self.copy_container_value(payload, inner_ty, depth + 1)?;
+        let copied_payload = self.copy_container_value(payload, inner_ty, depth + 1, active_types)?;
         let wrapped = self.with_func(|func, current_block| {
             let dest = func.new_vreg();
             func.block_mut(current_block).unwrap().instructions.push(MirInst::OptionSome {
@@ -2263,14 +2311,20 @@ impl<'a> MirLowerer<'a> {
         self.load_merge_slot(addr)
     }
 
-    fn copy_tuple_container(&mut self, value: VReg, elem_tys: &[TypeId], depth: usize) -> MirLowerResult<VReg> {
+    fn copy_tuple_container(
+        &mut self,
+        value: VReg,
+        elem_tys: &[TypeId],
+        depth: usize,
+        active_types: &mut Vec<TypeId>,
+    ) -> MirLowerResult<VReg> {
         let Some(registry) = self.type_registry else {
             return Ok(value);
         };
         if elem_tys.is_empty()
             || !elem_tys
                 .iter()
-                .any(|t| type_holds_mutable_container(registry, &self.type_value_kinds, *t))
+                .any(|t| !active_types.contains(t) && type_holds_mutable_container(registry, &self.type_value_kinds, *t))
         {
             return Ok(value);
         }
@@ -2326,11 +2380,12 @@ impl<'a> MirLowerer<'a> {
                 });
                 (idx_reg, elem)
             })?;
-            let needs_copy = self
-                .type_registry
-                .is_some_and(|r| type_holds_mutable_container(r, &self.type_value_kinds, elem_ty));
+            let needs_copy = !active_types.contains(&elem_ty)
+                && self
+                    .type_registry
+                    .is_some_and(|r| type_holds_mutable_container(r, &self.type_value_kinds, elem_ty));
             let stored = if needs_copy {
-                self.copy_container_value(raw_elem, elem_ty, depth + 1)?
+                self.copy_container_value(raw_elem, elem_ty, depth + 1, active_types)?
             } else {
                 raw_elem
             };
@@ -2352,6 +2407,7 @@ impl<'a> MirLowerer<'a> {
         value: VReg,
         variants: &[(String, Option<Vec<TypeId>>)],
         depth: usize,
+        active_types: &mut Vec<TypeId>,
     ) -> MirLowerResult<VReg> {
         let Some(registry) = self.type_registry else {
             return Ok(value);
@@ -2361,7 +2417,7 @@ impl<'a> MirLowerer<'a> {
             let Some([pty]) = payload.as_deref() else {
                 continue;
             };
-            if !type_holds_mutable_container(registry, &self.type_value_kinds, *pty) {
+            if active_types.contains(pty) || !type_holds_mutable_container(registry, &self.type_value_kinds, *pty) {
                 continue;
             }
             if matches!(v_name.as_str(), "Ok" | "Err") {
@@ -2483,7 +2539,7 @@ impl<'a> MirLowerer<'a> {
                     .push(MirInst::EnumPayload { dest: p, value });
                 p
             })?;
-            let copied = self.copy_container_value(payload, *pty, depth + 1)?;
+            let copied = self.copy_container_value(payload, *pty, depth + 1, active_types)?;
             let wrapped = self.with_func(|func, current_block| {
                 let dest = func.new_vreg();
                 let inst = if *is_ok {
@@ -2510,180 +2566,188 @@ impl<'a> MirLowerer<'a> {
         enum_name: &str,
         variants: &[(String, Option<Vec<TypeId>>)],
         depth: usize,
+        active_types: &mut Vec<TypeId>,
     ) -> MirLowerResult<VReg> {
         let Some(registry) = self.type_registry else {
             return Ok(value);
         };
-        let mut active: Vec<(String, u32, Vec<TypeId>)> = Vec::new();
-        for (v_name, payload) in variants {
-            let Some(ptys) = payload else {
-                continue;
-            };
-            if ptys
-                .iter()
-                .any(|t| type_holds_mutable_container(registry, &self.type_value_kinds, *t))
-            {
-                let v_disc = self.owned_variant_discriminant(enum_name, v_name, ty);
-                active.push((v_name.clone(), v_disc, ptys.clone()));
+        let base_len = active_types.len();
+        active_types.push(ty);
+        let res = (|| -> MirLowerResult<VReg> {
+            let mut active: Vec<(String, u32, Vec<TypeId>)> = Vec::new();
+            for (v_name, payload) in variants {
+                let Some(ptys) = payload else {
+                    continue;
+                };
+                if ptys
+                    .iter()
+                    .any(|t| !active_types.contains(t) && type_holds_mutable_container(registry, &self.type_value_kinds, *t))
+                {
+                    let v_disc = self.owned_variant_discriminant(enum_name, v_name, ty);
+                    active.push((v_name.clone(), v_disc, ptys.clone()));
+                }
             }
-        }
-        if active.is_empty() {
-            return Ok(value);
-        }
-        let runtime_enum_name = self.canonical_enum_runtime_name(enum_name);
-        let addr = self.alloc_merge_slot(value, "$enum_container_copy")?;
-        let (present_id, check_id, merge_id) = self.with_func(|func, current_block| {
-            let present = func.new_vreg();
-            let present_id = func.new_block();
-            let check_id = func.new_block();
-            let merge_id = func.new_block();
-            let block = func.block_mut(current_block).unwrap();
-            block.instructions.push(MirInst::Call {
-                dest: Some(present),
-                target: CallTarget::from_name("rt_is_some"),
-                args: vec![value],
-            });
-            block.terminator = Terminator::Branch {
-                cond: present,
-                then_block: present_id,
-                else_block: merge_id,
-            };
-            (present_id, check_id, merge_id)
-        })?;
-        self.set_current_block(present_id)?;
-        self.with_func(|func, current_block| {
-            let eid = func.new_vreg();
-            let neg_one = func.new_vreg();
-            let is_enum = func.new_vreg();
-            let block = func.block_mut(current_block).unwrap();
-            block.instructions.push(MirInst::Call {
-                dest: Some(eid),
-                target: CallTarget::from_name("rt_enum_id"),
-                args: vec![value],
-            });
-            block.instructions.push(MirInst::ConstInt {
-                dest: neg_one,
-                value: -1,
-            });
-            block.instructions.push(MirInst::BinOp {
-                dest: is_enum,
-                op: BinOp::NotEq,
-                left: eid,
-                right: neg_one,
-            });
-            block.terminator = Terminator::Branch {
-                cond: is_enum,
-                then_block: check_id,
-                else_block: merge_id,
-            };
-        })?;
-
-        self.set_current_block(check_id)?;
-        let disc = self.with_func(|func, current_block| {
-            let d = func.new_vreg();
-            func.block_mut(current_block)
-                .unwrap()
-                .instructions
-                .push(MirInst::EnumDiscriminant { dest: d, value });
-            d
-        })?;
-        for (idx, (v_name, v_disc, ptys)) in active.iter().enumerate() {
-            let is_last = idx + 1 == active.len();
-            let (match_id, next_id) = self.with_func(|func, current_block| {
-                let expected = func.new_vreg();
-                let cond = func.new_vreg();
-                let match_id = func.new_block();
-                let next_id = if is_last { merge_id } else { func.new_block() };
+            if active.is_empty() {
+                return Ok(value);
+            }
+            let runtime_enum_name = self.canonical_enum_runtime_name(enum_name);
+            let addr = self.alloc_merge_slot(value, "$enum_container_copy")?;
+            let (present_id, check_id, merge_id) = self.with_func(|func, current_block| {
+                let present = func.new_vreg();
+                let present_id = func.new_block();
+                let check_id = func.new_block();
+                let merge_id = func.new_block();
                 let block = func.block_mut(current_block).unwrap();
-                block.instructions.push(MirInst::ConstInt {
-                    dest: expected,
-                    value: *v_disc as i64,
-                });
-                block.instructions.push(MirInst::BinOp {
-                    dest: cond,
-                    op: BinOp::Eq,
-                    left: disc,
-                    right: expected,
+                block.instructions.push(MirInst::Call {
+                    dest: Some(present),
+                    target: CallTarget::from_name("rt_is_some"),
+                    args: vec![value],
                 });
                 block.terminator = Terminator::Branch {
-                    cond,
-                    then_block: match_id,
-                    else_block: next_id,
+                    cond: present,
+                    then_block: present_id,
+                    else_block: merge_id,
                 };
-                (match_id, next_id)
+                (present_id, check_id, merge_id)
             })?;
-            self.set_current_block(match_id)?;
-            let payload = self.with_func(|func, current_block| {
-                let p = func.new_vreg();
+            self.set_current_block(present_id)?;
+            self.with_func(|func, current_block| {
+                let eid = func.new_vreg();
+                let neg_one = func.new_vreg();
+                let is_enum = func.new_vreg();
+                let block = func.block_mut(current_block).unwrap();
+                block.instructions.push(MirInst::Call {
+                    dest: Some(eid),
+                    target: CallTarget::from_name("rt_enum_id"),
+                    args: vec![value],
+                });
+                block.instructions.push(MirInst::ConstInt {
+                    dest: neg_one,
+                    value: -1,
+                });
+                block.instructions.push(MirInst::BinOp {
+                    dest: is_enum,
+                    op: BinOp::NotEq,
+                    left: eid,
+                    right: neg_one,
+                });
+                block.terminator = Terminator::Branch {
+                    cond: is_enum,
+                    then_block: check_id,
+                    else_block: merge_id,
+                };
+            })?;
+
+            self.set_current_block(check_id)?;
+            let disc = self.with_func(|func, current_block| {
+                let d = func.new_vreg();
                 func.block_mut(current_block)
                     .unwrap()
                     .instructions
-                    .push(MirInst::EnumPayload { dest: p, value });
-                p
+                    .push(MirInst::EnumDiscriminant { dest: d, value });
+                d
             })?;
-            let new_payload = if ptys.len() == 1 {
-                self.copy_container_value(payload, ptys[0], depth + 1)?
-            } else {
-                let arr_copy = self.with_func(|func, current_block| {
+            for (idx, (v_name, v_disc, ptys)) in active.iter().enumerate() {
+                let is_last = idx + 1 == active.len();
+                let (match_id, next_id) = self.with_func(|func, current_block| {
+                    let expected = func.new_vreg();
+                    let cond = func.new_vreg();
+                    let match_id = func.new_block();
+                    let next_id = if is_last { merge_id } else { func.new_block() };
+                    let block = func.block_mut(current_block).unwrap();
+                    block.instructions.push(MirInst::ConstInt {
+                        dest: expected,
+                        value: *v_disc as i64,
+                    });
+                    block.instructions.push(MirInst::BinOp {
+                        dest: cond,
+                        op: BinOp::Eq,
+                        left: disc,
+                        right: expected,
+                    });
+                    block.terminator = Terminator::Branch {
+                        cond,
+                        then_block: match_id,
+                        else_block: next_id,
+                    };
+                    (match_id, next_id)
+                })?;
+                self.set_current_block(match_id)?;
+                let payload = self.with_func(|func, current_block| {
+                    let p = func.new_vreg();
+                    func.block_mut(current_block)
+                        .unwrap()
+                        .instructions
+                        .push(MirInst::EnumPayload { dest: p, value });
+                    p
+                })?;
+                let new_payload = if ptys.len() == 1 {
+                    self.copy_container_value(payload, ptys[0], depth + 1, active_types)?
+                } else {
+                    let arr_copy = self.with_func(|func, current_block| {
+                        let dest = func.new_vreg();
+                        func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                            dest: Some(dest),
+                            target: CallTarget::from_name("rt_array_copy"),
+                            args: vec![payload],
+                        });
+                        dest
+                    })?;
+                    for (i, &pty) in ptys.iter().enumerate() {
+                        let needs = !active_types.contains(&pty)
+                            && self
+                                .type_registry
+                                .is_some_and(|r| type_holds_mutable_container(r, &self.type_value_kinds, pty));
+                        if !needs {
+                            continue;
+                        }
+                        let (idx_reg, el) = self.with_func(|func, current_block| {
+                            let idx_reg = func.new_vreg();
+                            let el = func.new_vreg();
+                            let block = func.block_mut(current_block).unwrap();
+                            block.instructions.push(MirInst::ConstInt {
+                                dest: idx_reg,
+                                value: i as i64,
+                            });
+                            block.instructions.push(MirInst::Call {
+                                dest: Some(el),
+                                target: CallTarget::from_name("rt_array_get"),
+                                args: vec![arr_copy, idx_reg],
+                            });
+                            (idx_reg, el)
+                        })?;
+                        let cel = self.copy_container_value(el, pty, depth + 1, active_types)?;
+                        self.with_func(|func, current_block| {
+                            func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
+                                dest: None,
+                                target: CallTarget::from_name("rt_array_set"),
+                                args: vec![arr_copy, idx_reg, cel],
+                            });
+                        })?;
+                    }
+                    arr_copy
+                };
+                let wrapped = self.with_func(|func, current_block| {
                     let dest = func.new_vreg();
-                    func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
-                        dest: Some(dest),
-                        target: CallTarget::from_name("rt_array_copy"),
-                        args: vec![payload],
+                    func.block_mut(current_block).unwrap().instructions.push(MirInst::EnumWith {
+                        dest,
+                        enum_name: runtime_enum_name.clone(),
+                        variant_name: v_name.clone(),
+                        discriminant: *v_disc,
+                        payload: new_payload,
                     });
                     dest
                 })?;
-                for (i, &pty) in ptys.iter().enumerate() {
-                    let needs = self
-                        .type_registry
-                        .is_some_and(|r| type_holds_mutable_container(r, &self.type_value_kinds, pty));
-                    if !needs {
-                        continue;
-                    }
-                    let (idx_reg, el) = self.with_func(|func, current_block| {
-                        let idx_reg = func.new_vreg();
-                        let el = func.new_vreg();
-                        let block = func.block_mut(current_block).unwrap();
-                        block.instructions.push(MirInst::ConstInt {
-                            dest: idx_reg,
-                            value: i as i64,
-                        });
-                        block.instructions.push(MirInst::Call {
-                            dest: Some(el),
-                            target: CallTarget::from_name("rt_array_get"),
-                            args: vec![arr_copy, idx_reg],
-                        });
-                        (idx_reg, el)
-                    })?;
-                    let cel = self.copy_container_value(el, pty, depth + 1)?;
-                    self.with_func(|func, current_block| {
-                        func.block_mut(current_block).unwrap().instructions.push(MirInst::Call {
-                            dest: None,
-                            target: CallTarget::from_name("rt_array_set"),
-                            args: vec![arr_copy, idx_reg, cel],
-                        });
-                    })?;
+                self.store_merge_slot_and_jump(addr, wrapped, merge_id)?;
+                if !is_last {
+                    self.set_current_block(next_id)?;
                 }
-                arr_copy
-            };
-            let wrapped = self.with_func(|func, current_block| {
-                let dest = func.new_vreg();
-                func.block_mut(current_block).unwrap().instructions.push(MirInst::EnumWith {
-                    dest,
-                    enum_name: runtime_enum_name.clone(),
-                    variant_name: v_name.clone(),
-                    discriminant: *v_disc,
-                    payload: new_payload,
-                });
-                dest
-            })?;
-            self.store_merge_slot_and_jump(addr, wrapped, merge_id)?;
-            if !is_last {
-                self.set_current_block(next_id)?;
             }
-        }
-        self.set_current_block(merge_id)?;
-        self.load_merge_slot(addr)
+            self.set_current_block(merge_id)?;
+            self.load_merge_slot(addr)
+        })();
+        active_types.truncate(base_len);
+        res
     }
 
     /// `rt_array_copy` or `rt_dict_copy` of a stored container planned above.

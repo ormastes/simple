@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** OPEN — fail-closed; do not promote ARM or RISC-V SIMD.
+**Status:** verification_pending — ARM64 NEON native execution and SIMD dispatch verified (2026-12-17); physical RISC-V RVV host execution remains pending.
 
 **Scope:** `X25519MLKEM768` candidate execution on AArch64 NEON and RISC-V V.
 
@@ -111,3 +111,11 @@ with +/-2q representatives, inverse recovery with scale 3303, alternating
 independent factor-root oracle). Native same-fixture timing evidence, NIST KAT
 vector qualification, and physical per-lane hardware runs remain required
 before any SIMD promotion; this fix does not authorize promotion.
+
+## 2026-12-17 — ARM64 NEON Native Fix & Verification (`3de75f02069`)
+
+- Fixed Stage-2 native ABI mismatch in `src/lib/nogc_sync_mut/simd.spl` via runtime `_simd_is_native_struct_abi()` probe: pure-Simple `Vec4i` ops (`simd_{add,sub,mul,xor,and,or,shl,shr}_i32x4`) execute 32-bit wrapping arithmetic natively without returning 0, while `mlkem_ntt_simd_{batch,backend,reset}` delegate to the C NEON/AVX2/RVV kernels (`rt_mlkem_ntt_simd_*` in `runtime_simd_dispatch.c`) natively and keep pure-Simple kernels working on the Rust seed interpreter.
+- Fixed chained `.to_i64()` on `list.get(...)` returning `0` under Stage-2 MIR in `src/os/crypto/ml_kem_ntt.spl` (`ntt_simd`, `intt_simd`) and `src/os/crypto/ml_kem_kpke.spl` (`CpuMlKemNttBatchProvider`, `_kpke_list_to_u8`).
+- Verified on Stage-2 ARM64 LLVM ELF (`3de75f020691f0975596d99cac55b70e4906f4ea`): `vec_ok=true`, `backend=2`, `mm=0`, `neon_mm=0`, `high_mm=0`, `inv_mm=0`, 3x768 batch fixtures `b0=0 b1=0 b2=0` (`hits_fwd=192`, `hits_batch=576`), `rej=true`, 30-sample timing `simd30_us=1920` vs `scalar30_us=9170` (4.78x speedup, `RUN_RC=0`).
+- Verified on `simple-seed-tip --mode=interpreter`: `mlkem_rvv_ntt_spec.spl` (3/3 PASS), `mlkem_ntt_simd_kernels_spec.spl` (4/4 PASS), `mlkem_native_provider_boundary_spec.spl` (3/3 PASS).
+- Held at `verification_pending`: `multi_platform` (`aarch64` + `riscv64`) still awaits physical RISC-V RVV hardware verification (`backend=3`, `vlen>=128`).

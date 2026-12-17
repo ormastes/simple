@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** OPEN (re-verified 2026-08-10, architectural — root cause unchanged)
+**Status:** verification_pending (2026-12-17 linux_aarch64: seed cover admission 11/11, preservation 3/3, and 6-case script PASS; held pending Stage-3 `simple-p3` sequential runner `rc=143` / exit `124`, TODO 1294)
 **Found:** 2026-08-04
 **Severity:** high · **Area:** test runner / legacy feature suite
 **Found during:** legacy-feature-test triage (`test/03_system/feature/**`)
@@ -240,3 +240,14 @@ A minimal probe returned zero arguments from sys_get_args and process status
 0 despite returning 2 from main. The source has sys_get_args forwarding
 in interpreter_run_abi.spl. TODO 1294 requires a source-matched CLI and
 the legacy owner coverage migration. No exemptions were added.
+
+
+## 2026-12-17 Verification (`linux_aarch64`, `carbon-p2w4`)
+
+- **Source SHA:** `9b4f461d5d9ab2ed55ca5d013fa1585342665f9d`
+- **Verified on `simple-seed-tip` (`706bbc9d`):**
+  - `sh scripts/check/check-test-runner-cover-admission.shs --root /tmp/carbon-p2w4-20261217`: PASS — 6 coverage-admission policy cases checked (exit 0)
+  - `test/01_unit/app/test_runner_new/cover_admission_spec.spl`: 11/11 PASS
+  - `test/01_unit/app/test_runner_new/cover_admission_preservation_spec.spl`: 3/3 PASS
+- **Remaining Stage-3 blocker (held `verification_pending`, TODO 1294):**
+  - `SIMPLE_BIN=/dev/shm/plan15-p3p4/bin/simple-p3 sh scripts/check/check-test-runner-cover-admission.shs --root /tmp/carbon-p2w4-20261217`: failed (`exit 124`) with `ERROR — nothing was checked (sequential runner failed to execute, rc=143)`.

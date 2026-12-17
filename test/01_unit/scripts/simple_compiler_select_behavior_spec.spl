@@ -1,0 +1,62 @@
+# @cover scripts/lib/simple-compiler-select.shs 80%
+# @tag:linux
+"""
+## Purpose and audience
+Purpose: Verify runtime behavior of scripts/lib/simple-compiler-select.shs without
+requiring SIMPLE_WORKTREE_STORAGE_ROOT, including fn main() -> i64 run probing and
+RISC-V FPGA sidecar selftest integration.
+Audience: build, bootstrap, and QEMU/check script maintainers.
+"""
+
+use std.spec.step
+use std.spec.*
+use std.io_runtime.{process_run}
+use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv, is_posix_shell_argv}
+
+fn has_posix_shell() -> bool:
+    val (sh_bin, _args) = resolve_shell_argv("true")
+    is_posix_shell_argv(sh_bin)
+
+fn run_script_sh(cmd: text) -> (text, text, i64):
+    val (sh_bin, sh_args) = resolve_shell_argv(cmd)
+    process_run(sh_bin, sh_args)
+
+describe "simple-compiler-select behavior without SIMPLE_WORKTREE_STORAGE_ROOT":
+
+    it "passes --self-test without SIMPLE_WORKTREE_STORAGE_ROOT set":
+        expect(has_posix_shell()).to_equal(true)
+        step("Execute scripts/lib/simple-compiler-select.shs --self-test with SIMPLE_WORKTREE_STORAGE_ROOT unset")
+        val (out, err, code) = run_script_sh("env -u SIMPLE_WORKTREE_STORAGE_ROOT sh scripts/lib/simple-compiler-select.shs --self-test")
+        expect(code).to_equal(0)
+        expect(out).to_contain("PASS -- 4 discrimination(s) checked, all correct")
+
+    it "passes provenance selection and riscv sidecar contract selftests without SIMPLE_WORKTREE_STORAGE_ROOT":
+        expect(has_posix_shell()).to_equal(true)
+        step("Execute simple_runtime_provenance_selection_test.shs without SIMPLE_WORKTREE_STORAGE_ROOT")
+        val (prov_out, prov_err, prov_code) = run_script_sh("env -u SIMPLE_WORKTREE_STORAGE_ROOT sh test/01_unit/scripts/simple_runtime_provenance_selection_test.shs")
+        expect(prov_code).to_equal(0)
+        expect(prov_out).to_contain("PASS simple-runtime-provenance selection")
+
+        step("Execute check-riscv-fpga-sidecar-contract.shs --self-test")
+        val (fpga_out, fpga_err, fpga_code) = run_script_sh("sh scripts/check/check-riscv-fpga-sidecar-contract.shs --self-test")
+        expect(fpga_code).to_equal(0)
+        expect(fpga_out).to_contain("STATUS: PASS riscv-fpga-sidecar-contract self-test")
+
+    it "handles SCV repo-context fallback and fn main() -> i64 run probes":
+        expect(has_posix_shell()).to_equal(true)
+        val cmd = "tmp=$(mktemp -d) && trap 'rm -rf \"$tmp\"' EXIT && " +
+            "cat > \"$tmp/scv_sim\" <<'EOF'\n" +
+            "#!/bin/sh\n" +
+            "case \"$1:$2\" in\n" +
+            "  --version:*) echo 'Simple v1.0.0-test' ;;\n" +
+            "  check:*) echo 'SCV-E-ADMISSION: source-inventory-root-not-git' ; exit 1 ;;\n" +
+            "  native-build:--entry) shift; entry=\"$2\"; if [ \"$entry\" = 'p.spl' ]; then echo 'SCV-E-ADMISSION: source-inventory-root-not-git'; exit 1; fi; out=''; while [ $# -gt 0 ]; do if [ \"$1\" = '-o' ]; then out=\"$2\"; shift 2; continue; fi; shift; done; printf '#!/bin/sh\\necho hello\\n' > \"$out\"; chmod +x \"$out\"; exit 0 ;;\n" +
+            "  run:p.spl) grep -q 'fn main() -> i64:' p.spl && { echo ok; exit 0; } || { echo 'Command main must return an integer exit status' >&2; exit 1; } ;;\n" +
+            "  *) exit 1 ;;\n" +
+            "esac\n" +
+            "EOF\n" +
+            "chmod +x \"$tmp/scv_sim\" && " +
+            "env -u SIMPLE_WORKTREE_STORAGE_ROOT SIMPLE_BUILD_COMPILER=\"$tmp/scv_sim\" sh scripts/lib/simple-compiler-select.shs --require-run"
+        val (out, err, code) = run_script_sh(cmd)
+        expect(code).to_equal(0)
+        expect(out).to_contain("/scv_sim")

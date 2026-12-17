@@ -17,7 +17,7 @@ the subject is removed, superseded, or duplicated elsewhere in the ledger.
 **Date:** 2026-07-20
 **Found by:** whole-suite `test/unit/` triage campaign,
 `test/unit/lib/nogc_async_mut/src/map_insert_if_absent_spec.spl`
-**Status:** open — genuine defect/missing-feature, not a stale test
+**Status:** CLOSED — verified on `linux_aarch64` (`map_new_resolution_spec.spl` 3/3 PASS, `map_insert_if_absent_spec.spl` 1/1 PASS, Stage-2 ARM64 LLVM native `B7_MAP_AOT_OK`, 2026-12-17, `3de75f02069`).
 
 ## Symptom
 

@@ -1,6 +1,6 @@
 # `simple check`/`simple run` diagnostics: missing `help:` annotations + `check` not detecting type mismatches
 
-**Status:** OPEN (P2)
+**Status:** verification_pending (P2; 2026-12-17 linux_aarch64: `E1001`/`E1002`/`E1003`/`E1010`/`E1011` text rendering wired and contract 23/23 passes on `bin/local/simple`; held on `simple-seed-tip check` SIGSEGV 139 and Stage-3 `simple-p3` `cold-hir-module-source-mismatch` / `SCV-E-ADMISSION`)
 ## Open 2026-09-16 — needs owner triage
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
@@ -111,7 +111,7 @@ Execution re-verification on this host is environment-blocked (the pinned
 `bin/simple.exe` seed rejects the `@representation_boundary` annotations at
 HEAD repo-wide, failing every spec run at the test-runner harness), so
 closure rests on the recorded 2026-11-06 seed-run evidence plus current
-source inspection. Status: CLOSED.
+source inspection (historical note; held verification_pending as of 2026-12-17).
 
 ## 2026-12-13 public CLI recheck
 
@@ -168,3 +168,16 @@ Still open:
   fix plus a seed redeploy, not just a redeploy.
 - The self-hosted `run_check` path was not exercised on this host (no
   deployed full pure-Simple CLI).
+
+
+## 2026-12-17 Verification (`linux_aarch64`, `carbon-p2w4`)
+
+- **Source SHA:** `9b4f461d5d9ab2ed55ca5d013fa1585342665f9d`
+- **Code changes:** Added `pub fn check_semantic_failure_text` (`E1001`, `E1002`, `E1003`, `E1010`, `E1011`) in `src/compiler/90.tools/lint/check_diagnostic.spl`, wired it in `src/app/cli/check.spl`, added `E1003`/`E1011` cases in `cli_semantic_diagnostic_spec.spl`, and updated diagnostic contract specs to honor `SIMPLE_BINARY`.
+- **Verified checks:**
+  - `simple-seed-tip` (`706bbc9d`): `cli_semantic_diagnostic_spec.spl` 7/7 PASS, `check_log_modes_spec.spl` 8/8 PASS, `run_diagnostics_contract_spec.spl` 3/3 PASS, `check_failure_no_artifact_spec.spl` 2/2 PASS, `check_parser_diagnostic_spec.spl` 9/9 PASS, `check_optional_return_into_scalar_spec.spl` 4/4 PASS
+  - `/home/yoon/dev/simple/bin/local/simple` (`8fa24ec3`): `check_diagnostics_contract_spec.spl` 23/23 PASS
+- **Remaining blockers (held `verification_pending`):**
+  - `simple-seed-tip check` crashes SIGSEGV (`exit 139`, causing `check_diagnostics_contract_spec.spl` 17/23 on `simple-seed-tip`)
+  - `check_semantic_transport_spec.spl`: 6 passed, 1 failed (`missing_identifier` prints `unresolved name: missing_identifier` vs expected `undefined`)
+  - Prebuilt Stage-3 `simple-p3` (`f179a04e`): `check` fails typecheck with `cold-hir-module-source-mismatch` + `E-REPO-HYGIENE`, and `simple-p3 run /tmp/missing.spl` hits `SCV-E-ADMISSION: source-inventory-root-not-git`.
