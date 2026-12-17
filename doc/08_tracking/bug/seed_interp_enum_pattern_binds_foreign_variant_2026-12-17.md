@@ -1,6 +1,6 @@
 # Seed interpreter binds `case BlockId(x)` to a foreign enum variant
 
-Status: OPEN (P3)
+Status: FIXED (P3) — 2026-12-18 (Wave-2 Lane 2)
 
 Found 2026-12-17 (closeout1-l6-native).
 
@@ -28,3 +28,26 @@ the scrutinee's type before searching globally for variants.
 
 Needs: a seed-run spec that declares `enum E: Foo(i64)` and `struct Foo: id: i64`
 in two modules, and checks that `match Foo(id: 3): case Foo(x): x` yields 3.
+
+---
+
+## Resolution 2026-12-18 (Wave-2 Lane 2)
+
+- **Root cause:** In `src/compiler_rust/compiler/src/interpreter_patterns.rs`,
+  the positional class/struct branch of `Pattern::Enum` (`pattern_matches` and
+  `pattern_subject_binding_paths`) checked `variant == class` and
+  `classes.get(class.as_str())`. When a struct/class name like `BlockId` is
+  shared across loaded modules (e.g. `mir_instruction_support.BlockId` and
+  `mir_test_builder_full.BlockId`), `Value::Object` carries an owner-flattened
+  identity (`__spl_flat_...__BlockId`), causing `variant == class` and
+  `classes.get` to miss even with a foreign enum variant `BlockId(i64)` in scope.
+- **Fix:** Added `positional_class_pattern_matches_name` using
+  `crate::interpreter::class_identity_matches` and resolved `ClassDef` with
+  `crate::interpreter::resolve_class_for_instance` in both `pattern_matches`
+  and `pattern_subject_binding_paths`.
+- **Verification (`bd915a1ce1ace6d8ee11da29ba69f7b74593bb08`, rebuilt `debug/simple` sha256 `c6ebfed1d00e2bec0740c188fd17e983db92b9bfeda9a4d5b4d4df0a11e345fc`):**
+  - `cargo test --locked -p simple-compiler --lib interpreter_patterns`: 46 passed, 0 failed (`owner_flattened_struct_pattern_matches_despite_shared_class_and_foreign_enum` failed RED before fix, passed GREEN after).
+  - `cargo test --locked -p simple-compiler --lib interpreter_control`: 16 passed, 0 failed.
+  - `test/01_unit/compiler/interpreter/seed_struct_pattern_foreign_enum_variant_spec.spl`: failed RED (3 passed, 1 failed) on `/home/yoon/dev/simple/src/compiler_rust/target/bootstrap/simple`, passed GREEN (4/4) in both `--mode=interpreter` and `--mode=smf` on the rebuilt binary.
+  - `test/01_unit/compiler/mir_opt/ssa_id_foreign_variant_spec.spl`: 2 passed, 0 failed (`--mode=interpreter`).
+  - `test/01_unit/compiler/interpreter/same_name_class_owner_identity_spec.spl`: 5 passed, 0 failed (`--mode=interpreter`).
