@@ -79,3 +79,14 @@ live stmt index, instead of silently converting the body to `NilLit`s.
   separate defect, worth its own record.
 - Next step: after a redeploy carrying the guard, rerun the spec; the panic
   names the decl, which pins the producer.
+
+## Update 2026-12-17 (later: no longer reproduces on rebuilt release/1.0.0 binary)
+
+- After rebuilding `bin/simple` from `release/1.0.0` (`3af4792b087`, carrying
+  `ast_decl_body_ids_check`), `decl_body_stmt_id_guard_spec` passed 4/4 and
+  `ir_shm_parity_spec` completed full frontend parse + HIR lowering across its
+  ~1,300-module closure with zero `ast_decl_body_ids_check` panics, zero
+  `[stmt_get_tag] OOB` diagnostics, and zero invalid-array-handle messages.
+- That clean run exposed only stale `rt_env_get`/`rt_env_set` imports and
+  uninitialized `HirStruct` fields in
+  `test/01_unit/compiler/driver/ir_shm_parity_spec.spl`, repaired here.
