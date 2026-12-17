@@ -1,0 +1,114 @@
+# Unit and contract specification for worker failure receipt fallback (Bug 1)
+# and Windows SCV pre-admission / inline coordinator routing contracts (Bug 2).
+# Pure leaf test: imports ONLY std.spec, std.io_runtime.{file_read}, and
+# app.cli.worker_failure_reason_fallback (zero compiler.driver.* or
+# native_build_main imports so Stage-4 interpreter startup stays small/fast).
+
+use std.spec
+use std.io_runtime.{file_read}
+use app.cli.worker_failure_reason_fallback.{
+    worker_detect_role_label,
+    worker_resolve_owner_hint,
+    worker_failure_reason_or_fallback
+}
+
+describe "worker failure reason fallback helpers":
+
+    it "detects worker role labels from CLI flags":
+        expect(worker_detect_role_label(["--file-worker"])).to_equal("file-worker")
+        expect(worker_detect_role_label(["--entry", "app.spl", "--file-worker=1/2"])).to_equal("file-worker")
+        expect(worker_detect_role_label(["--mir-shard"])).to_equal("mir-shard")
+        expect(worker_detect_role_label(["--mir-shard=0/4"])).to_equal("mir-shard")
+        expect(worker_detect_role_label(["--hir-shard"])).to_equal("hir-shard")
+        expect(worker_detect_role_label(["--hir-shard=2/4"])).to_equal("hir-shard")
+        expect(worker_detect_role_label(["--persistent-shm"])).to_equal("persistent-shm")
+        expect(worker_detect_role_label(["--entry", "src/app/mcp/main.spl"])).to_equal("worker-entry")
+        expect(worker_detect_role_label([])).to_equal("worker-entry")
+
+    it "resolves first non-empty trimmed owner hint or unassigned":
+        expect(worker_resolve_owner_hint("1/2@0", "0/2@0", "0/2@0~h0", "win-shm-0")).to_equal("1/2@0")
+        expect(worker_resolve_owner_hint("  ", " 0/2@0 ", "0/2@0~h0", "win-shm-0")).to_equal("0/2@0")
+        expect(worker_resolve_owner_hint("", "", " 0/2@0~h1 ", "win-shm-0")).to_equal("0/2@0~h1")
+        expect(worker_resolve_owner_hint("", "", "", " win-shm-worker-0 ")).to_equal("win-shm-worker-0")
+        expect(worker_resolve_owner_hint("", "   ", "\t", "")).to_equal("unassigned")
+
+    it "preserves trimmed recorded reason when non-empty":
+        val out = worker_failure_reason_or_fallback(
+            "  capsule MIR shards exit=1 failed_modules=2  ",
+            "persistent-shm-task",
+            ["--mir-shard=0/2"],
+            1,
+            "0/2@0"
+        )
+        expect(out).to_equal("capsule MIR shards exit=1 failed_modules=2")
+
+    it "synthesizes deterministic non-empty fallback when recorded reason is empty":
+        val mir_reason = worker_failure_reason_or_fallback(
+            "", "worker-entry-exit", ["--mir-shard=1/2"], 1, "1/2@0")
+        expect(mir_reason).to_contain("worker-entry-exit")
+        expect(mir_reason).to_contain("mir-shard")
+        expect(mir_reason).to_contain("owner=1/2@0")
+        expect(mir_reason).to_contain("exit=1")
+
+        val hir_reason = worker_failure_reason_or_fallback(
+            "   ", "worker-entry-exit", ["--hir-shard"], 2, "")
+        expect(hir_reason).to_contain("worker-entry-exit")
+        expect(hir_reason).to_contain("hir-shard")
+        expect(hir_reason).to_contain("owner=unassigned")
+        expect(hir_reason).to_contain("exit=2")
+
+        val shm_reason = worker_failure_reason_or_fallback(
+            "", "persistent-shm-loop", ["--persistent-shm"], 3, "win-shm-worker-1")
+        expect(shm_reason).to_contain("persistent-shm-loop")
+        expect(shm_reason).to_contain("persistent-shm")
+        expect(shm_reason).to_contain("owner=win-shm-worker-1")
+        expect(shm_reason).to_contain("exit=3")
+
+describe "native_build_worker_entry failure receipt wiring":
+
+    it "exposes shard aggregate fail reason reset and admitted-exit fallback in native_build_main":
+        val main_src = file_read("src/app/cli/native_build_main.spl")
+        expect(main_src).to_contain("use app.cli.worker_failure_reason_fallback.{")
+        expect(main_src).to_contain("pub fn native_build_clear_shard_aggregate_fail_reason_v1():")
+        expect(main_src).to_contain("_shard_aggregate_fail_reason_v1 = \"\"")
+        expect(main_src).to_contain("worker-admitted-exit")
+        expect(main_src.contains("native_file_worker_env_failure_receipt_publish_v1(raw_args, code, \"\")")).to_equal(false)
+        expect(main_src).to_contain("val full_reason = \"SCV-E-ADMISSION: \" + reason")
+        expect(main_src).to_contain('val full_reason = "private closure transport unavailable: {reason}"')
+        expect(main_src).to_contain('val full_reason = "private closure transport cleanup failed: {private_parent}"')
+        expect(main_src).to_contain("if _shard_aggregate_fail_reason_v1 == \"\":\n                _shard_aggregate_fail_reason_v1 = reason")
+
+    it "clears stale reason per persistent-shm task and wraps all receipt sites including file-worker":
+        val entry_src = file_read("src/app/cli/native_build_worker_entry.spl")
+        expect(entry_src).to_contain("use app.cli.worker_failure_reason_fallback.{")
+        expect(entry_src).to_contain("native_build_clear_shard_aggregate_fail_reason_v1()")
+        expect(entry_src).to_contain("worker_failure_reason_or_fallback(")
+        expect(entry_src).to_contain("val fw_rc = native_build_file_worker_admitted_entry_v1(args)")
+        expect(entry_src).to_contain("file-worker-admitted-exit")
+        expect(entry_src).to_contain("persistent-shm-task")
+        expect(entry_src).to_contain("persistent-shm-loop")
+        expect(entry_src).to_contain("worker-entry-exit")
+        expect(entry_src.contains("native_build_worker_publish_failure_receipt_v1(base_args, loop_rc, \"\")")).to_equal(false)
+
+    it "publishes file-worker queue and owner receipts in native_file_worker_v1":
+        val nfw_src = file_read("src/compiler/80.driver/driver_build/native_file_worker_v1.spl")
+        expect(nfw_src).to_contain("val file_queue = env_get_nullable(NATIVE_FILE_WORKER_QUEUE_ENV_V1) ?? \"\"")
+        expect(nfw_src).to_contain("var file_owner = env_get_nullable(NATIVE_FILE_WORKER_OWNER_ENV_V1) ?? \"\"")
+        expect(nfw_src).to_contain("file_owner = _native_file_worker_flag_value_v1(args, NATIVE_FILE_WORKER_FLAG_V1)")
+        expect(nfw_src).to_contain("_native_file_worker_publish_one_failure_v1(file_queue, file_owner, \"file-worker\", code, reason)")
+        expect(nfw_src).to_contain("hir_ok or mir_ok or file_ok")
+
+describe "windows SCV cold-init pre-admission and inline routing contract":
+
+    it "routes native_build_main through pre-SCV cache admission and in-process pools":
+        val main_src = file_read("src/app/cli/native_build_main.spl")
+        expect(main_src).to_contain("native_build_cache_admit_at_v1(")
+        expect(main_src).to_contain("use app.cli.one_worker_inline_pool.{")
+        expect(main_src).to_contain("one_worker_inline_pool_selected(")
+        expect(main_src).to_contain("native_build_inproc_inline_admitted_v1(")
+
+    it "documents the ~4.9 GB / ~125s source-closure load blocker in the Windows SCV bug doc":
+        val doc_src = file_read("doc/08_tracking/bug/windows_scv_inventory_cold_init_memory_2026-11-07.md")
+        expect(doc_src).to_contain("~4.9 GB / ~125 s")
+        expect(doc_src).to_contain("self-hosted native-build deploy")
+        expect(doc_src).to_contain("< 1 GB RSS and < 30 s")

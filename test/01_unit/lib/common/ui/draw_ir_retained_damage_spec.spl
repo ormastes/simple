@@ -1,0 +1,123 @@
+"""
+Fast unit specification for 8K retained-damage DrawIR geometry, clipping,
+embedding, and backend selection invariants on `common.ui.draw_ir`.
+"""
+
+use common.ui.draw_ir.{
+    DRAW_IR_BACKEND_CPU,
+    DRAW_IR_BACKEND_GPU,
+    draw_ir_batch,
+    draw_ir_composition,
+    draw_ir_embed_composition,
+    draw_ir_embedding_config,
+    draw_ir_no_rect,
+    draw_ir_rect,
+    draw_ir_rect_bounds,
+    draw_ir_rect_intersection,
+    draw_ir_rect_translate,
+    simple_2d_draw_ir_adv_composition_plan,
+    simple_2d_draw_ir_adv_plan
+}
+use std.spec.step
+
+val WIDTH_8K: i32 = 7680
+val HEIGHT_8K: i32 = 4320
+val BG_COLOR: u32 = 0xff102030u32
+val DAMAGE_A: u32 = 0xff315783u32
+val DAMAGE_B: u32 = 0xff8a4b29u32
+
+describe "DrawIR 8K retained-damage geometry and composition contracts":
+    it "intersects sparse 8K damage bounds with background and off-damage rects":
+        step("intersect 7680x4320 background and sparse 256x128 damage region")
+        val damage = draw_ir_rect_bounds(128, 128, 256, 128)
+        val background = draw_ir_rect_bounds(0, 0, WIDTH_8K, HEIGHT_8K)
+        val off_damage = draw_ir_rect_bounds(512, 512, 8, 8)
+        val bg_hit = draw_ir_rect_intersection(background, damage)
+        val off_hit = draw_ir_rect_intersection(off_damage, damage)
+
+        expect(bg_hit.present).to_equal(true)
+        expect(bg_hit.x).to_equal(128)
+        expect(bg_hit.y).to_equal(128)
+        expect(bg_hit.width).to_equal(256)
+        expect(bg_hit.height).to_equal(128)
+
+        expect(off_hit.present).to_equal(true)
+        expect(off_hit.width).to_equal(0)
+        expect(off_hit.height).to_equal(0)
+
+    it "translates and clips embedded DrawIR batches into local damage coordinates":
+        step("embed an 8K composition under a surface clip and verify local clip translation")
+        val child_batch = draw_ir_batch(
+            "root", DRAW_IR_BACKEND_CPU,
+            draw_ir_embedding_config("root", "root", 0, 0, WIDTH_8K, HEIGHT_8K, 0, 1000, false),
+            [
+                draw_ir_rect("background", 0, 0, WIDTH_8K, HEIGHT_8K, BG_COLOR),
+                draw_ir_rect("damage-rect", 128, 128, 256, 128, DAMAGE_A)
+            ])
+        val child_comp = draw_ir_composition("drawir-damage-8k", "drawir-damage-8k", DRAW_IR_BACKEND_CPU, [child_batch])
+        val damage_clip = draw_ir_rect_bounds(128, 128, 256, 128)
+        val embedded = draw_ir_embed_composition(child_comp, 64, 32, damage_clip, "win", "win-comp", 1)
+
+        expect(embedded.len()).to_equal(1)
+        expect(embedded[0].embedding.x).to_equal(64)
+        expect(embedded[0].embedding.y).to_equal(32)
+        expect(embedded[0].commands.len()).to_equal(2)
+        val translated_clip = draw_ir_rect_translate(damage_clip, -64, -32)
+        expect(translated_clip.x).to_equal(64)
+        expect(translated_clip.y).to_equal(96)
+        expect(embedded[0].commands[1].clip_rect.x).to_equal(64)
+        expect(embedded[0].commands[1].clip_rect.y).to_equal(96)
+        expect(embedded[0].commands[1].clip_rect.width).to_equal(256)
+        expect(embedded[0].commands[1].clip_rect.height).to_equal(128)
+        expect(draw_ir_rect_translate(draw_ir_no_rect(), 10, 10).present).to_equal(false)
+
+    it "distinguishes alternating damage color revisions and preserves CPU plan selection":
+        step("verify content-equality detects damage color changes across 8K revisions")
+        val emb = draw_ir_embedding_config("root", "root", 0, 0, WIDTH_8K, HEIGHT_8K, 0, 1000, false)
+        val comp_a1 = draw_ir_composition("drawir-damage-8k", "scene", DRAW_IR_BACKEND_CPU, [
+            draw_ir_batch("root", DRAW_IR_BACKEND_CPU, emb, [
+                draw_ir_rect("background", 0, 0, WIDTH_8K, HEIGHT_8K, BG_COLOR),
+                draw_ir_rect("damage-rect", 128, 128, 256, 128, DAMAGE_A)
+            ])
+        ])
+        val comp_a2 = draw_ir_composition("drawir-damage-8k", "scene", DRAW_IR_BACKEND_CPU, [
+            draw_ir_batch("root", DRAW_IR_BACKEND_CPU, emb, [
+                draw_ir_rect("background", 0, 0, WIDTH_8K, HEIGHT_8K, BG_COLOR),
+                draw_ir_rect("damage-rect", 128, 128, 256, 128, DAMAGE_A)
+            ])
+        ])
+        val comp_b = draw_ir_composition("drawir-damage-8k", "scene", DRAW_IR_BACKEND_CPU, [
+            draw_ir_batch("root", DRAW_IR_BACKEND_CPU, emb, [
+                draw_ir_rect("background", 0, 0, WIDTH_8K, HEIGHT_8K, BG_COLOR),
+                draw_ir_rect("damage-rect", 128, 128, 256, 128, DAMAGE_B)
+            ])
+        ])
+
+        expect(comp_a1.schema).to_equal(comp_a2.schema)
+        expect(comp_a1.composition_id).to_equal(comp_a2.composition_id)
+        expect(comp_a1.batches[0].commands.len()).to_equal(2)
+        expect(comp_a1.batches[0].commands[1].color).to_equal(DAMAGE_A)
+        expect(comp_a2.batches[0].commands[1].color).to_equal(DAMAGE_A)
+        expect(comp_b.batches[0].commands[1].color).to_equal(DAMAGE_B)
+        expect(comp_a1.batches[0].commands[1].color != comp_b.batches[0].commands[1].color).to_equal(true)
+
+        val batch_plan = simple_2d_draw_ir_adv_plan(comp_a1.batches[0], false)
+        expect(batch_plan.selected_backend).to_equal(DRAW_IR_BACKEND_CPU)
+        expect(batch_plan.fallback_required).to_equal(false)
+        expect(batch_plan.command_count).to_equal(2)
+
+        val cpu_plan = simple_2d_draw_ir_adv_composition_plan(comp_a1, false)
+        expect(cpu_plan.selected_backend).to_equal(DRAW_IR_BACKEND_CPU)
+        expect(cpu_plan.fallback_required).to_equal(false)
+        expect(cpu_plan.batch_count).to_equal(1)
+        expect(cpu_plan.command_count).to_equal(2)
+
+        val gpu_comp = draw_ir_composition("drawir-damage-8k", "scene", DRAW_IR_BACKEND_GPU, [
+            draw_ir_batch("root", DRAW_IR_BACKEND_GPU, emb, [
+                draw_ir_rect("damage-rect", 128, 128, 256, 128, DAMAGE_A)
+            ])
+        ])
+        val gpu_fallback_plan = simple_2d_draw_ir_adv_composition_plan(gpu_comp, false)
+        expect(gpu_fallback_plan.selected_backend).to_equal(DRAW_IR_BACKEND_CPU)
+        expect(gpu_fallback_plan.fallback_required).to_equal(true)
+        expect(gpu_fallback_plan.command_count).to_equal(1)

@@ -43,7 +43,7 @@ fn replay_module_segment_is_safe_v1(segment: text) -> bool:
     if segment == "": return false
     var index = 0
     while index < segment.byte_len():
-        val code = segment.char_code_at(index)
+        val code = segment.byte_at(index)
         val ascii_letter = (code >= 97 and code <= 122) or (code >= 65 and code <= 90)
         val ascii_digit = code >= 48 and code <= 57
         if index == 0:
@@ -93,27 +93,38 @@ fn replay_failed_receipt_v1(
 # operator policy remains only a candidate until the complete executable chain
 # is pinned, so the public receipt-owning entrypoints must not promote a
 # caller-supplied configuration into accepted replay evidence.
-fn replay_authority_error_v1(class_: ReplayCheckerClassV1, config: ReplayRunnerConfigV1) -> (text, text):
+struct ReplayAuthorityOutcomeV1:
+    diagnostic: text
+    policy_hash: text
+
+fn replay_authority_error_v1(class_: ReplayCheckerClassV1, config: ReplayRunnerConfigV1) -> ReplayAuthorityOutcomeV1:
+    val lane_desc = match class_:
+        case ReplayCheckerClassV1.FreshLeanKernel: "Lake and leanchecker"
+        case ReplayCheckerClassV1.IndependentKernel: "adapter, lean4export, and nanoda"
     val candidate = replay_authority_candidate_v1(class_, config.launcher_path,
         config.tool_path, config.tool_name, config.tool_version)
     match candidate:
         case Ok(policy_hash):
-            ("FV2-E-REPLAY-PINNED-CHAIN-UNAVAILABLE: signed policy candidate is valid, but Lake, checker, and delegated subtools are not yet pinned to executed bytes", policy_hash)
+            ReplayAuthorityOutcomeV1(
+                "FV2-E-REPLAY-PINNED-CHAIN-UNAVAILABLE: signed policy candidate is valid, but " + lane_desc + " are not yet pinned to executed bytes",
+                policy_hash)
         case Err(reason):
-            ("FV2-E-REPLAY-AUTHORITY: canonical policy candidate unavailable (" + reason + ")", sha256_text("replay-authority-unavailable-v1"))
+            ReplayAuthorityOutcomeV1(
+                "FV2-E-REPLAY-AUTHORITY: canonical policy candidate for " + lane_desc + " unavailable (" + reason + ")",
+                sha256_text("replay-authority-unavailable-v1"))
 
 pub fn run_fresh_leanchecker_v1(
     config: ReplayRunnerConfigV1
 ) -> ReplayCheckerReceiptV1:
-    val (authority_error, policy_hash) = replay_authority_error_v1(
+    val auth = replay_authority_error_v1(
         ReplayCheckerClassV1.FreshLeanKernel, config)
     replay_failed_receipt_v1(ReplayCheckerClassV1.FreshLeanKernel, config,
-        policy_hash, ReplayOutcomeV1.ToolFailure, authority_error)
+        auth.policy_hash, ReplayOutcomeV1.ToolFailure, auth.diagnostic)
 
 pub fn run_independent_replay_adapter_v1(
     config: ReplayRunnerConfigV1
 ) -> ReplayCheckerReceiptV1:
-    val (authority_error, policy_hash) = replay_authority_error_v1(
+    val auth = replay_authority_error_v1(
         ReplayCheckerClassV1.IndependentKernel, config)
     replay_failed_receipt_v1(ReplayCheckerClassV1.IndependentKernel, config,
-        policy_hash, ReplayOutcomeV1.ToolFailure, authority_error)
+        auth.policy_hash, ReplayOutcomeV1.ToolFailure, auth.diagnostic)

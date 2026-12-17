@@ -1,0 +1,91 @@
+# Prevention spec for bug:
+# doc/08_tracking/bug/db/windows_stage4_compiler_backfill_capsule_missing_2026-12-15.sdn
+#
+# Exercises Option B Windows COFF validate-and-copy consumer contracts against a real
+# COFF archive built with clang + llvm-ar on Windows (when available), verifying:
+# - manifest-only archive passes stage4_validate_compiler_backfill_symbol_envelope and has
+#   no forbidden constructor/destructor sections;
+# - archive containing non-manifest globals fails envelope validation;
+# - forbidden `.CRT$X*` constructor sections are rejected by stage4_forbidden_archive_sections.
+
+use std.spec.*
+use std.io_runtime.{file_write, dir_create_all}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+use std.nogc_sync_mut.env.platform.{is_windows, get_temp_dir}
+use compiler.backend.llvm_capability.{
+    find_archive_portable,
+    find_nm_portable,
+    find_objdump_portable,
+    find_tool_portable
+}
+use compiler.backend.stage4_symbol_closure.{
+    stage4_compiler_backfill_needs_merge,
+    stage4_derive_compiler_backfill_manifest,
+    stage4_validate_compiler_backfill_symbol_envelope,
+    stage4_forbidden_archive_sections
+}
+
+describe "Windows Stage 4 compiler backfill capsule prevention (Option B consumer)":
+    it "accepts a clean manifest-only COFF archive and rejects unlocalized globals or .CRT$XCU on Windows":
+        expect(stage4_compiler_backfill_needs_merge("coff-mingw")).to_equal(false)
+        expect(stage4_forbidden_archive_sections(" 3 .CRT$XCU 00000008").join(",")).to_contain(".CRT$XC")
+        if is_windows():
+            val cc = find_tool_portable(["x86_64-w64-mingw32-clang", "clang"])
+            val ar = find_archive_portable()
+            val nm = find_nm_portable()
+            val objdump = find_objdump_portable()
+            expect(cc != "").to_equal(true)
+            expect(ar != "").to_equal(true)
+            expect(nm != "").to_equal(true)
+            expect(objdump != "").to_equal(true)
+
+            val tmp = match secure_temp_dir(get_temp_dir(), "win_stage4_bf_optb"):
+                case Ok(p): p
+                case Err(e):
+                    expect(e).to_equal("")
+                    ""
+            expect(tmp != "").to_equal(true)
+            expect(dir_create_all(tmp)).to_equal(true)
+
+            val clean_c = tmp + "/clean.c"
+            val clean_o = tmp + "/clean.o"
+            val clean_a = tmp + "/libsimple_compiler_backfill.a"
+            expect(file_write(clean_c, "static int helper_internal(int x) { return x + 1; }\nint rt_cranelift_new_module(int x) { return helper_internal(x); }\n")).to_equal(true)
+            val (_, _, cc_rc1) = process_run(cc, ["-c", clean_c, "-o", clean_o])
+            expect(cc_rc1).to_equal(0)
+            val (_, _, ar_rc1) = process_run(ar, ["rcsD", clean_a, clean_o])
+            expect(ar_rc1).to_equal(0)
+            val (clean_nm, _, nm_rc1) = process_run(nm, ["-g", "-p", clean_a])
+            expect(nm_rc1).to_equal(0)
+            val empty_text_list: [text] = []
+            val manifest = match stage4_derive_compiler_backfill_manifest(clean_nm, "coff-mingw"):
+                case Ok(m): m
+                case Err(_): empty_text_list
+            expect(manifest.len()).to_equal(1)
+            expect(manifest.join(",")).to_equal("rt_cranelift_new_module")
+            val clean_env_ok = match stage4_validate_compiler_backfill_symbol_envelope(clean_nm, "coff-mingw"):
+                case Ok(()): true
+                case Err(_): false
+            expect(clean_env_ok).to_equal(true)
+            val (sec_out, _, sec_rc) = process_run(objdump, ["-h", clean_a])
+            expect(sec_rc).to_equal(0)
+            expect(stage4_forbidden_archive_sections(sec_out).len()).to_equal(0)
+
+            val dirty_c = tmp + "/dirty.c"
+            val dirty_o = tmp + "/dirty.o"
+            val dirty_a = tmp + "/libsimple_compiler_backfill_dirty.a"
+            expect(file_write(dirty_c, "int leaked_global(int x) { return x + 1; }\nint rt_cranelift_new_module(int x) { return leaked_global(x); }\n")).to_equal(true)
+            val (_, _, cc_rc2) = process_run(cc, ["-c", dirty_c, "-o", dirty_o])
+            expect(cc_rc2).to_equal(0)
+            val (_, _, ar_rc2) = process_run(ar, ["rcsD", dirty_a, dirty_o])
+            expect(ar_rc2).to_equal(0)
+            val (dirty_nm, _, nm_rc2) = process_run(nm, ["-g", "-p", dirty_a])
+            expect(nm_rc2).to_equal(0)
+            val dirty_env_ok = match stage4_validate_compiler_backfill_symbol_envelope(dirty_nm, "coff-mingw"):
+                case Ok(()): true
+                case Err(_): false
+            expect(dirty_env_ok).to_equal(false)
+
+            val _rm = dir_remove_all(tmp)

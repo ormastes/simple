@@ -20,7 +20,24 @@ Renderer fixes landed in `ormastes/simple` (`release/1.0.0`):
 | `09_intl_bidi_ledger` | i18n_bidi | 100.00% | 82.79% | 91.10% | 6.59 | 30.83 | 18.35 | 320584.34 / 9472.46 | 22747.49 / 10562.04 | 1308.90 / 1308.90 |
 | `10_restaurant_menu_pos` | hospitality | 100.00% | 94.60% | 94.98% | 2.21 | 15.65 | 24.24 | 77082.01 / 10726.68 | 27109.17 / 9942.20 | 16282.75 / 16282.75 |
 
-GPU backend probes (Windows GT 705 host, fail-closed honesty contract): `directx=ENVIRONMENT_BLOCKED_NO_D3D11_DEVICE`, `vulkan=ENVIRONMENT_BLOCKED_NO_HOST_VK_ICD` (`VK_ERROR_INITIALIZATION_FAILED (-3)`).
+GPU backend probes (Windows `GT 705` host, fail-closed honesty contract): `directx=ENVIRONMENT_BLOCKED_NO_D3D11_DEVICE`, `vulkan=ENVIRONMENT_BLOCKED_NO_HOST_VK_ICD` (`VK_ERROR_INITIALIZATION_FAILED (-3)`).
+
+### 1.1 Linux/WSL2 Mesa Lavapipe Vulkan 1.3 Live Device Readback (`1280x800`)
+
+Executed via `scripts/check/carbon_vulkan_lavapipe_suite.spl` against `libsimple_vulkan_runtime_provider_v1.so` + Mesa `lvp_icd.json` (`llvmpipe (LLVM 20.1.2, 256 bits)`, tagged `vulkan_device_kind: "lavapipe_software_vulkan_icd"`, `hardware_vulkan_claimed: false`):
+
+| Fixture | Category | Status | Readback Source | Vulkan == SIMD Exact % | Tol-8 % | Mean Delta | RMSE | PSNR (dB) | Diff Px | SIMD Warm (ms) | Vk Cold / Warm (ms) |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `01_editorial_article` | editorial | `PASS_BIT_EXACT` | `device_readback` | 100.00% | 100.00% | 0.00 | 0.00 | 99.99 | 0 | 7691.64 | 2460.54 / 446.82 |
+| `02_docs_code_portal` | documentation | `PASS_BIT_EXACT` | `device_readback` | 100.00% | 100.00% | 0.00 | 0.00 | 99.99 | 0 | 9556.89 | 3251.98 / 742.47 |
+| `03_analytics_dashboard` | dashboard | `PASS_BIT_EXACT` | `device_readback` | 100.00% | 100.00% | 0.00 | 0.00 | 99.99 | 0 | 5872.29 | 389.54 / 967.72 |
+| `04_ecommerce_cards` | commerce | `PASS_BIT_EXACT` | `device_readback` | 100.00% | 100.00% | 0.00 | 0.00 | 99.99 | 0 | 8155.81 | 2337.77 / 848.97 |
+| `05_forms_controls` | forms | `PASS_BIT_EXACT` | `device_readback` | 100.00% | 100.00% | 0.00 | 0.00 | 99.99 | 0 | 5998.60 | 2274.19 / 1573.92 |
+| `06_studio_media_showcase` | media | `PASS_DEVICE_READBACK` | `device_readback` | 95.05% | 96.26% | 2.52 | 17.55 | 23.25 | 50731 | 7898.88 | 3250.44 / 1136.16 |
+| `07_liquid_dark_devhub` | devhub | `PASS_BIT_EXACT` | `device_readback` | 100.00% | 100.00% | 0.00 | 0.00 | 99.99 | 0 | 7886.53 | 2840.52 / 1039.21 |
+| `08_aqua_light_marketing` | marketing | `PASS_BIT_EXACT` | `device_readback` | 100.00% | 100.00% | 0.00 | 0.00 | 99.99 | 0 | 9889.40 | 2525.22 / 712.92 |
+| `09_intl_bidi_ledger` | i18n_bidi | `PASS_BIT_EXACT` | `device_readback` | 100.00% | 100.00% | 0.00 | 0.00 | 99.99 | 0 | 4109.46 | 6742.35 / 6752.35 |
+| `10_restaurant_menu_pos` | hospitality | `PASS_BIT_EXACT` | `device_readback` | 100.00% | 100.00% | 0.00 | 0.00 | 99.99 | 0 | 18458.91 | 3867.70 / 1462.82 |
 
 ## 2. Domain 2 — GUI Apps Beauty, 4 Themes, Springs & 60-Icon v2 Adoption
 
@@ -42,7 +59,8 @@ GPU backend probes (Windows GT 705 host, fail-closed honesty contract): `directx
   - `cpu_simd_sse2` (4-px): `warm_p50=64687.73 ms`, `kernel_span_us=14326` (**212.61x** kernel speedup, `6.70 MPix/s`)
   - `cpu_simd_sse42` (4-px): `warm_p50=65505.91 ms`, `kernel_span_us=14599` (**208.64x**, `6.57 MPix/s`)
   - `cpu_simd_avx2` (8-px): `warm_p50=65538.92 ms`, `kernel_span_us=15116` (**201.50x**, `6.35 MPix/s`)
-  - `vulkan` / `directx`: `ENVIRONMENT_BLOCKED_NO_HOST_VK_ICD` / `ENVIRONMENT_BLOCKED_NO_HOST_DX_DEVICE`.
+  - `vulkan` / `directx` (Windows `GT 705` host): `ENVIRONMENT_BLOCKED_NO_HOST_VK_ICD` / `ENVIRONMENT_BLOCKED_NO_HOST_DX_DEVICE`.
+  - `vulkan` (Linux/WSL2 Mesa Lavapipe `llvmpipe (LLVM 20.1.2, 256 bits)`, `vulkan_device_kind: "lavapipe_software_vulkan_icd"`, `hardware_vulkan_claimed: false`): **79/79** DrawIR commands executed with `readback_source="device_readback"`, `vk_cold=1212.86 ms`, `vk_warm=552.11 ms`, **97.51% exact / 98.14% tol-8 / 38.35 dB PSNR** (`25,462` diff px from Vulkan SPIR-V frosted glass shader `vulkan-device-glass-v1` vs CPU approximation).
 
 ## 4. Domain 4 — Host WM Quality & Perf (`1280x800`, 4 Themes)
 
@@ -53,13 +71,20 @@ GPU backend probes (Windows GT 705 host, fail-closed honesty contract): `directx
   - `C1_simd_avx2`: wall `671,133 us` (model `7,624 us` raster + `494 us` present)
   - `C2_simd_retained`: wall `10,669 us` (model `56 us` raster + `21 us` present = `77 us`, **984.65x** wall speedup vs `C0`, **62.90x** vs `C1_avx2`; interpreter wall `10.67 ms` vs calibrated `77 us < 4 ms`).
   - `Engine2dWmFrameExecutor`: `"software"` (`11,536,024 us` full), `"software-retained-damage"` (`1,751,692 us`), `hardware_vulkan_claimed: false`.
+  - Linux/WSL2 Mesa Lavapipe Vulkan 1.3 Host WM (`llvmpipe (LLVM 20.1.2, 256 bits)`, `lavapipe_software_vulkan_icd`, `hardware_vulkan_claimed: false`):
+    - **SPIR-V Compute Multi-Window Studio Chrome (`1280x800`, 9 rects):** `readback_source="device_readback"`, `backend_handle=20`, `device_identity=1`, **`0` diff pixels** vs software (`44.25 ms`).
+    - **Full Studio `liquid_dark` Desktop Present + Readback (`1280x800`):** `readback_source="device_readback"`, `backend_handle=43`, `device_identity=1`, **`0` diff pixels** over `1,024,000 px` (`36.94 ms`).
 
 ## 5. Domain 5 — SimpleOS QEMU WM Quality & Perf (`1280x800` HD + `640x400` BGA)
 
 - Upgraded `desktop_visual_qualification.spl` (`ormastes/simple-os`) to `1280x800` HD + `640x400` BGA with `studio_icon_catalog_v2` 8-app Dock, `255` opaque content wells (`0px` blur), and `simpleos-wm-qualification-bundle-v1` emitter.
 - Metrics (`simpleos_qemu_wm_qualification.sdn`): `C0` (`57,011 us` p50 8-row), `C1` (`mmx=34,359 us`, `sse2=49,665 us`, `avx2=112,982 us` p50, **`0` diff** vs `C0`), `C2_retained` (`3,168 us` p50 / `4,284 us` p95, `403,200 B` copied, **`0` diff** vs `C0`).
 - IVSHMEM Host-GPU DrawIR v3: `build=3,838 us`, `serialize=45,955 us`, `roundtrip=900,559 us`, `payload=6,549 B`, `cmds=12`.
-- Honesty contract: `VulkanCompositorBackend.is_available() == false` (`rejected_op_count=3`), `qemu_live_boot=ENVIRONMENT_BLOCKED_NO_PREBUILT_ESP` (Board-Runnable Law: OVMF + GRUB ESP only, zero `-kernel` / `isa-debug-exit`).
+- Honesty contract: `VulkanCompositorBackend.is_available() == false` (`rejected_op_count=3`); Windows-only offline check previously recorded `qemu_live_boot=ENVIRONMENT_BLOCKED_NO_PREBUILT_ESP` (Board-Runnable Law: OVMF + GRUB/UEFI ESP only, zero `-kernel` / `isa-debug-exit`).
+- **Live Board-Runnable OVMF UEFI QEMU Boot (`ormastes/simple-os#8` @ `2ecd283eee96`, zero `-kernel`, zero `isa-debug-exit`):**
+  - Booted real `OVMF_CODE_4M.fd` (`if=pflash`) + FAT32 ESP `EFI/BOOT/BOOTX64.EFI` executing freestanding Pure-Simple Studio WM guest `compositor/ovmf_gop_wm_guest.spl` (`--target x86_64-unknown-none`) on `1280x800x32` Bochs BGA (`LFB=0x80000000`, `0x11111234`) with QMP `screendump`:
+  - `liquid_dark`: `C0=607,591,744` cycles (`1.00x`), `C1_MMX_SWAR=366,049,304` cycles (**1.66x**), `C2_RETAINED=127,213,061` cycles (**4.78x**), `PRESENT=6,633,661` cycles, `HASH_C0==HASH_C1==HASH_C2=0x3f6b6f20`, `PARITY_OK=1`.
+  - `aqua_light`: `C0=623,656,435` cycles (`1.00x`), `C1_MMX_SWAR=379,549,751` cycles (**1.64x**), `C2_RETAINED=125,691,811` cycles (**4.96x**), `PRESENT=6,274,293` cycles, `HASH_C0==HASH_C1==HASH_C2=0xdd28a494`, `PARITY_OK=1`.
 
 ## 6. Carbon 30-Point Quality Audit (`gui_guide.md` + `icon_guide.md`)
 
@@ -74,3 +99,30 @@ All scores below were graded by direct visual inspection of the generated PNGs a
 | Icon 1–5 | 16px legibility, 64px craft, family silhouettes, dark pop, light integration | 9.5 | Verified at `16/20/24/32/48/64 px` in `app_icons_catalog_liquid_dark.png` |
 | Icon 6–10 | Cohesion, G2/Satin silhouette curves, clearance, clarity, zero text-in-symbol | 9.4 | Clean `1.5px` rim meniscus, 5 distinct families, external `[Wb]` badges only in legends |
 | **Total** | **30 / 30 Carbon Criteria** | **282.0 / 300 (9.40 avg)** | **PASS (>= 9.0/10 target on all 30 items)** |
+
+## 7. Tracked Visual Capture Gallery
+
+| Domain | Preview (Relative to Repo Root) |
+|---|---|
+| Domain 1: 10-Website Variety vs Chrome 159 | `doc/06_spec/image/03_system/ui/carbon_gui_quality_20261216/web_variety_compare_grid.png` |
+| Domain 1: Web Variety Vulkan Lavapipe Readback Strip | `doc/06_spec/image/03_system/ui/carbon_gui_quality_20261216/web_vulkan_lavapipe_readback.png` |
+| Domain 2: 60-App + 31-Action Catalog v2 (Liquid Dark) | `doc/06_spec/image/03_system/app/ui/feature/liquid_glass_theme_spec/app_icons_catalog_liquid_dark.png` |
+| Domain 2: 60-App + 31-Action Catalog v2 (Aqua Light) | `doc/06_spec/image/03_system/app/ui/feature/liquid_glass_theme_spec/app_icons_catalog_aqua_light.png` |
+| Domain 2: DHO Spring Motion Proof Strip | `doc/06_spec/image/03_system/ui/carbon_gui_quality_20261216/spring_animation_proof_strip.png` |
+| Domain 3: Engine2D Scalar vs MMX/SSE2/SSE4.2/AVX2 Parity | `doc/06_spec/image/03_system/ui/carbon_gui_quality_20261216/engine2d_scalar_vs_simd_side_by_side.png` |
+| Domain 3: Engine2D DrawIR Vulkan Lavapipe vs SIMD (`1280x800`) | `doc/06_spec/image/03_system/ui/carbon_gui_quality_20261216/engine2d_vulkan_lavapipe_vs_simd.png` |
+| Domain 4: Host WM Desktop (Liquid Dark & Aqua Light) | `doc/06_spec/image/03_system/app/ui/feature/liquid_glass_theme_spec/wm_desktop_liquid_dark.png` |
+| Domain 4: Host WM Vulkan Lavapipe `device_readback` (`1280x800`) | `doc/06_spec/image/03_system/ui/carbon_gui_quality_20261216/host_wm_vulkan_lavapipe.png` |
+| Domain 5: SimpleOS QEMU WM 1280x800 HD | `doc/06_spec/image/03_system/app/ui/feature/liquid_glass_theme_spec/simpleos_qemu_wm_aqua_light.png` |
+| Domain 5: SimpleOS Live OVMF UEFI QEMU Boot (`liquid_dark` & `aqua_light`) | `doc/06_spec/image/03_system/ui/carbon_gui_quality_20261216/simpleos_qemu_ovmf_live_boot_liquid_dark.png` |
+| Split Apps: Simple Payment & simple.nvim (`1280x800`) | `doc/06_spec/image/03_system/ui/carbon_gui_quality_20261216/payment_checkout_liquid_dark.png` |
+
+![10-Website Variety vs Chrome 159](../../06_spec/image/03_system/ui/carbon_gui_quality_20261216/web_variety_compare_grid.png)
+![Web Variety Vulkan Lavapipe Readback Strip](../../06_spec/image/03_system/ui/carbon_gui_quality_20261216/web_vulkan_lavapipe_readback.png)
+![Engine2D DrawIR Vulkan Lavapipe vs SIMD](../../06_spec/image/03_system/ui/carbon_gui_quality_20261216/engine2d_vulkan_lavapipe_vs_simd.png)
+![60-App Icon Catalog v2 (Liquid Dark)](../../06_spec/image/03_system/app/ui/feature/liquid_glass_theme_spec/app_icons_catalog_liquid_dark.png)
+![Host WM Desktop (Liquid Dark)](../../06_spec/image/03_system/app/ui/feature/liquid_glass_theme_spec/wm_desktop_liquid_dark.png)
+![Host WM Vulkan Lavapipe Device Readback](../../06_spec/image/03_system/ui/carbon_gui_quality_20261216/host_wm_vulkan_lavapipe.png)
+![SimpleOS QEMU WM 1280x800 HD (Aqua Light)](../../06_spec/image/03_system/app/ui/feature/liquid_glass_theme_spec/simpleos_qemu_wm_aqua_light.png)
+![SimpleOS Live OVMF UEFI QEMU Boot (Liquid Dark)](../../06_spec/image/03_system/ui/carbon_gui_quality_20261216/simpleos_qemu_ovmf_live_boot_liquid_dark.png)
+![SimpleOS Live OVMF UEFI QEMU Boot (Aqua Light)](../../06_spec/image/03_system/ui/carbon_gui_quality_20261216/simpleos_qemu_ovmf_live_boot_aqua_light.png)

@@ -1,6 +1,10 @@
 # HTTP and SSH capability manifests are not wired to production owners
 
-Status: verification-pending
+Status: open (verification-pending; `blk_simpleos_live_http_ssh_proof`)
+
+## 2026-12-16 Wave 3 (`rel100-closeout4-w3`, `440f06928e84`)
+
+- Verified `test/01_unit/lib/nogc_async_mut/http_server/http_server_capability_manifest_contract_spec.spl` (2/2 PASS) on `rc-1.0.0-rc.71` for non-frozen `HttpServer` manifest wiring (`src/os` frozen and untouched). Remains open pending live SimpleOS QEMU + board H1/H2/SSH/SFTP receipts.
 
 `doc/04_architecture/simpleos_complete_os_hardening.md:194` requires each server
 adapter to consume `ProtocolCapabilityManifestV1` and permits advertisement
