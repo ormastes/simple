@@ -80,8 +80,19 @@ enum SocketHandle {
 static SOCKET_HANDLES: std::sync::LazyLock<dashmap::DashMap<i64, Arc<SocketHandle>>> =
     std::sync::LazyLock::new(dashmap::DashMap::new);
 
+#[cfg(test)]
+static NET_TEST_REGISTRY_LOCK: std::sync::LazyLock<std::sync::RwLock<()>> =
+    std::sync::LazyLock::new(|| std::sync::RwLock::new(()));
+
+#[cfg(test)]
+pub(crate) fn lock_net_test_registry_shared() -> std::sync::RwLockReadGuard<'static, ()> {
+    NET_TEST_REGISTRY_LOCK.read().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Clear all socket handles (call between test runs to prevent resource leaks).
 pub(crate) fn clear_socket_handles() {
+    #[cfg(test)]
+    let _guard = NET_TEST_REGISTRY_LOCK.write().unwrap_or_else(|e| e.into_inner());
     SOCKET_HANDLES.clear();
 }
 
@@ -1538,6 +1549,8 @@ pub fn native_http_send_interp(args: &[Value]) -> Result<Value, CompileError> {
 /// This should be called between test runs to prevent memory leaks
 /// from unclosed sockets.
 pub fn clear_net_state() {
+    #[cfg(test)]
+    let _guard = NET_TEST_REGISTRY_LOCK.write().unwrap_or_else(|e| e.into_inner());
     // Drop all socket handles (this closes them)
     SOCKET_HANDLES.clear();
 }
@@ -1552,6 +1565,7 @@ mod tcp_read_contract_tests {
     /// worker saw "invalid socket handle" and the client hung forever.
     #[test]
     fn tcp_handle_accepted_on_one_thread_is_served_from_another() {
+        let _net_guard = lock_net_test_registry_shared();
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let addr = listener.local_addr().expect("local addr");
         let mut client = TcpStream::connect(addr).expect("connect");
@@ -1571,6 +1585,7 @@ mod tcp_read_contract_tests {
 
     #[test]
     fn refused_tls_upgrade_keeps_the_interpreter_tcp_handle() {
+        let _net_guard = lock_net_test_registry_shared();
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let _client = TcpStream::connect(listener.local_addr().expect("local addr")).expect("connect");
         let (accepted, _) = listener.accept().expect("accept");
