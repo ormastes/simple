@@ -33,3 +33,17 @@ Astra source review accepted saved/restored owner scope, dependency filtering an
   - `test/01_unit/compiler/hir/imported_generic_field_dependencies_spec.spl`: `5/5` PASS (includes `Packet<Op>` / `Channel<Op, Cpl>` HIR `struct_field_types_by_name` owner-binder check with consumer/owner decoy structs).
   - `test/01_unit/compiler/hir/imported_generic_signature_dependencies_spec.spl`: `4/4` PASS.
   - `test/01_unit/compiler/hir/imported_generic_owner_method_scope_spec.spl`: `11/11` PASS.
+
+
+## Closure Verification (2026-12-17, carbon-bugclose-20261217, linux_aarch64)
+
+- Status: **closed** (`fixed`) on `dd6ad615d4f` for `hir_imported_generic_owner_method_scope_2026_10_12`.
+- Verified HIR and `50.mir` fixes present on `dd6ad615d4f` and inside rebuilt `STAGE2` (`805680411c35`, sha256 `519d0a7279b1594d9d414a51528d97c924e265640529cd81d64221b44690dea7`).
+- `SEED` (`7822808ad2d75b96`) `--mode=interpreter`:
+  - `test/01_unit/compiler/hir/imported_generic_owner_method_scope_spec.spl`: `11/11` PASS (`rc=0`)
+  - `test/01_unit/compiler/hir/imported_generic_signature_dependencies_spec.spl`: `4/4` PASS (`rc=0`)
+  - `test/01_unit/compiler/50.mir/imported_generic_class_raw_slot_and_erased_return_spec.spl`: `2/2` PASS (`rc=0`)
+- `STAGE2` `native-build --backend=llvm --entry-closure`:
+  - `test/fixtures/native/imported_generic_owner_scope/main.spl`: build `rc=0`, run `rc=0`
+  - `test/fixtures/native/imported_generic_owner_scope/construction.spl`: build `rc=0`, run `rc=0`
+  - `test/fixtures/native/imported_generic_method_boxing/main.spl`: build `rc=0`, run `rc=0`, stdout `imported-generic-method-boxing PASS`

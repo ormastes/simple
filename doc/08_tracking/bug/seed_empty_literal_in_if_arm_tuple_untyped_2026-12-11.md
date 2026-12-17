@@ -1,7 +1,7 @@
 # Seed: empty `[]` in an if-arm tuple defaults to `[i32]`
 
 - **Date:** 2026-12-11
-- **Status:** open (Rust seed only; the pure-Simple compiler is not known to share it)
+- **Status:** CLOSED (2026-12-17; Cargo HIR tests, interpreter specs, seed JIT/interp probe, and Stage-2 LLVM native probe verified on linux_aarch64)
 - **Found by:** PR #15946 (Stage 2 blocker E1003 at `src/app/cli/native_build_worker_entry.spl:158`)
 
 ## Repro
@@ -58,3 +58,13 @@ Related: `typed_empty_array_constructor_rejected_2026-08-10.md`.
   `if_arm_tuple_empty_array_takes_expected_fn_result_element_type`, and
   `if_arm_tuple_array_repeat_keeps_its_element_and_mismatch_still_fails`;
   `fn_arg_signature_diag_tests.rs` (including the `empty_ok` repro) passes.
+
+## Verification Update (2026-12-17, `carbon-p2w3-verify`, `linux_aarch64`)
+
+- `CODE_SHA`: `003ff180198b623847df63e157525f67b35623f1`
+- Rust Cargo `--lib`: `conditional_empty_array_tests` `29/29 PASS`; `fn_arg_signature_diag_tests` `23/23 PASS`.
+- Interpreter (`simple-seed-tip` & `bin/local/simple`, `--no-session-daemon --mode=interpreter`):
+  - `test/01_unit/compiler/hir/if_arm_tuple_empty_array_repro_spec.spl`: `2/2 PASS`
+  - `test/01_unit/compiler/hir/if_arm_tuple_empty_array_prevention_spec.spl`: `2/2 PASS`
+- Stage-2 `9320c88e` ARM64 LLVM native build (`bug9_llvm`) & `simple-seed-tip` JIT/interp probe: `rc=1 xs_len=0 ys_len=1 msg=failed` (`exit=0`).
+- Closed with Tracking v2 §9/§10 receipts.

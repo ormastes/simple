@@ -21,6 +21,11 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
 use std.common.gpu.simpleos_host_gpu_draw_ir.{SimpleOsHostGpuImageResource}
 use std.gc_async_mut.gpu.browser_engine.layout.{BeLayoutBox, layout_tree, layout_get_x, layout_get_y, layout_get_width, layout_get_height, layout_get_children}
 use std.common.render_scene.scene.{RenderScene, SceneCommand, render_scene}
+use std.common.render_scene.executor.{select_effect_engine}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
+    web_set_effect_engine_kind,
+    web_effect_engine_kind
+}
 
 class BrowserSceneCommand:
     kind: text
@@ -80,6 +85,7 @@ class BrowserRenderer:
     # backend_value with a non-empty reason means a GPU request fell back).
     backend_fallback: text
     engine: bool?
+    effect_engine_value: text = ""
 
 impl BrowserRenderer:
     static fn create(width: i32, height: i32) -> BrowserRenderer:
@@ -103,8 +109,28 @@ impl BrowserRenderer:
                     return BrowserRenderer(width: width, height: height, backend_value: "software", backend_fallback: "{backend_name} unavailable: {reason}", engine: None)
         BrowserRenderer(width: width, height: height, backend_value: "software", backend_fallback: "unknown backend '{backend_name}'", engine: None)
 
+    static fn create_with_effect_engine(width: i32, height: i32, backend_name: text, engine_kind: text) -> BrowserRenderer:
+        var renderer = BrowserRenderer.create_with_backend(width, height, backend_name)
+        renderer.effect_engine_value = engine_kind
+        renderer
+
     fn backend_name() -> text:
         self.backend_value
+
+    fn effect_engine_name() -> text:
+        self.effect_engine_value
+
+    fn _validate_effect_engine() -> text:
+        if self.effect_engine_value == "" or self.effect_engine_value == "int" or self.effect_engine_value == "float":
+            return ""
+        "unknown effect engine '{self.effect_engine_value}'"
+
+    fn _enter_effect_engine_scope() -> text:
+        val prev_kind = web_effect_engine_kind()
+        if self.effect_engine_value != "":
+            select_effect_engine(self.effect_engine_value)
+            web_set_effect_engine_kind(self.effect_engine_value)
+        prev_kind
 
     fn backend_fallback_reason() -> text:
         """Empty when the requested backend actually initialized; otherwise
@@ -115,8 +141,13 @@ impl BrowserRenderer:
         self.render_html_to_pixels(html)
 
     fn render_html_to_pixels(html: text) -> BeRenderResult:
+        val ee_err = self._validate_effect_engine()
+        if ee_err != "":
+            return BeRenderResult.failure(self.width, self.height, ee_err)
+        val prev_kind = self._enter_effect_engine_scope()
         # Page lane: present every rendered pixel, report skipped commands.
         val frame = simple_web_engine2d_render_html_presentable(html, self.width, self.height, self.backend_value)
+        web_set_effect_engine_kind(prev_kind)
         val pixels = frame.pixels
         val scene = BrowserRenderScene(width: self.width, height: self.height, commands: [BrowserSceneCommand(kind: "fill_rect", color: _browser_scene_color(html, pixels))])
         var result = BeRenderResult.success_html(pixels, self.width, self.height, _browser_title(html), html, scene)
@@ -133,9 +164,14 @@ impl BrowserRenderer:
     fn render_html_to_pixels_with_images(
         html: text, images: [SimpleOsHostGpuImageResource]
     ) -> BeRenderResult:
+        val ee_err = self._validate_effect_engine()
+        if ee_err != "":
+            return BeRenderResult.failure(self.width, self.height, ee_err)
+        val prev_kind = self._enter_effect_engine_scope()
         val pixels = simple_web_layout_render_html_pixels_engine2d_with_images(
             html, self.width, self.height, self.backend_value, images
         )
+        web_set_effect_engine_kind(prev_kind)
         val scene = BrowserRenderScene(
             width: self.width, height: self.height,
             commands: [BrowserSceneCommand(
@@ -147,10 +183,15 @@ impl BrowserRenderer:
         )
 
     fn render_html_to_pixels_at_time(html: text, animation_time_ms: i64) -> BeRenderResult:
+        val ee_err = self._validate_effect_engine()
+        if ee_err != "":
+            return BeRenderResult.failure(self.width, self.height, ee_err)
+        val prev_kind = self._enter_effect_engine_scope()
         val pixels = simple_web_engine2d_render_html_pixels_at_time(
             html, self.width, self.height, self.backend_value,
             animation_time_ms
         )
+        web_set_effect_engine_kind(prev_kind)
         val scene = BrowserRenderScene(width: self.width, height: self.height, commands: [BrowserSceneCommand(kind: "fill_rect", color: _browser_scene_color(html, pixels))])
         BeRenderResult.success_html(pixels, self.width, self.height, _browser_title(html), html, scene)
 
@@ -158,12 +199,17 @@ impl BrowserRenderer:
         html: text, animation_time_ms: i64,
         images: [SimpleOsHostGpuImageResource]
     ) -> BeRenderResult:
+        val ee_err = self._validate_effect_engine()
+        if ee_err != "":
+            return BeRenderResult.failure(self.width, self.height, ee_err)
+        val prev_kind = self._enter_effect_engine_scope()
         val pixels = (
             simple_web_layout_render_html_pixels_engine2d_at_time_with_images(
                 html, self.width, self.height, self.backend_value,
                 animation_time_ms, images
             )
         )
+        web_set_effect_engine_kind(prev_kind)
         val scene = BrowserRenderScene(
             width: self.width, height: self.height,
             commands: [BrowserSceneCommand(
@@ -178,12 +224,17 @@ impl BrowserRenderer:
         html: text, animation_time_ms: i64,
         animation_instances: [BrowserCssAnimationInstance]
     ) -> BeRenderResult:
+        val ee_err = self._validate_effect_engine()
+        if ee_err != "":
+            return BeRenderResult.failure(self.width, self.height, ee_err)
+        val prev_kind = self._enter_effect_engine_scope()
         val pixels = (
             simple_web_engine2d_render_html_pixels_at_time_with_animations(
                 html, self.width, self.height, self.backend_value,
                 animation_time_ms, animation_instances
             )
         )
+        web_set_effect_engine_kind(prev_kind)
         val scene = BrowserRenderScene(
             width: self.width, height: self.height,
             commands: [BrowserSceneCommand(
@@ -199,6 +250,10 @@ impl BrowserRenderer:
         animation_instances: [BrowserCssAnimationInstance],
         images: [SimpleOsHostGpuImageResource]
     ) -> BeRenderResult:
+        val ee_err = self._validate_effect_engine()
+        if ee_err != "":
+            return BeRenderResult.failure(self.width, self.height, ee_err)
+        val prev_kind = self._enter_effect_engine_scope()
         # The page lane presents every rendered pixel and reports skipped
         # commands (see simple_web_layout_render_html_presentable_engine2d_*);
         # strict frame consumers keep the 0-pixel-on-skip entry points.
@@ -208,6 +263,7 @@ impl BrowserRenderer:
                 animation_time_ms, animation_instances, images
             )
         )
+        web_set_effect_engine_kind(prev_kind)
         val pixels = frame.pixels
         val scene = BrowserRenderScene(
             width: self.width, height: self.height,
@@ -231,6 +287,10 @@ impl BrowserRenderer:
         element_id: text,
         scroll_top: i32
     ) -> BeRenderResult:
+        val ee_err = self._validate_effect_engine()
+        if ee_err != "":
+            return BeRenderResult.failure(self.width, self.height, ee_err)
+        val prev_kind = self._enter_effect_engine_scope()
         val frame = (
             simple_web_layout_render_html_presentable_engine2d_at_time_with_animations_with_images_with_element_scroll(
                 html, self.width, self.height, self.backend_value,
@@ -238,6 +298,7 @@ impl BrowserRenderer:
                 element_id, scroll_top
             )
         )
+        web_set_effect_engine_kind(prev_kind)
         val pixels = frame.pixels
         val scene = BrowserRenderScene(
             width: self.width, height: self.height,

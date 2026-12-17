@@ -27,9 +27,10 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_gr
     ttf_measure_text_px_milli, ttf_paint_text_aa_clip_range_adv,
     _ttf_paint_text_aa_clip_range_adv_in_place, _fb_gradient_layers_clip_in_place,
     _fb_text_thin_scaled_clip_range_in_place, _fb_text_thin_scaled_clip_range_adv_in_place,
-    _fb_widget_chrome_rects_in_place, _fb_generated_widget_chrome_text_in_place
+    _fb_widget_chrome_rects_in_place, _fb_generated_widget_chrome_text_in_place,
+    web_effect_blend_pixel
 }
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core.{web_bitmap_paint_lane}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core.{web_bitmap_paint_lane, web_effect_engine_kind}
 use std.gc_async_mut.gpu.browser_engine.simple_web_bidi_text.{apply_text_transform_for_paint, bidi_visual_text_for_style}
 export use std.gc_async_mut.gpu.browser_engine.layout_insets.{ancestor_bottom_inset}
 # Text-control paint/clip helpers live in the renderer-neutral owner
@@ -153,6 +154,53 @@ fn _paint_box_shadow_outside_box(mut out: [u32], fbw: i32, fbh: i32, x: i32, y: 
     out = _paint_box_shadow_in_place(out, fbw, fbh, x, y, w, h, st, clip)
     _restore_inside_box(out, fbw, k, pre, x, y, w, h, st)
 
+fn _raster_clamp_u8_i32(v: i32) -> i32:
+    if v < 0: return 0
+    if v > 255: return 255
+    v
+
+fn _raster_int_color_filter_pixels(filtered: [u32], under: [u32], mats: [[f64]]) -> [u32]:
+    if mats.len() == 0 or filtered.len() != under.len():
+        return filtered
+    var qmats: [[i32]] = []
+    for m in mats:
+        if m.len() == 20:
+            var qm: [i32] = []
+            var j = 0
+            while j < 20:
+                val scale = if j % 5 == 4: 255.0 * 256.0 else: 256.0
+                val raw_v = m[j] * scale
+                val qv = if raw_v >= 0.0: (raw_v + 0.5).to_i32() else: (raw_v - 0.5).to_i32()
+                qm.push(qv)
+                j = j + 1
+            qmats.push(qm)
+    var out: [u32] = [0u32; filtered.len()]
+    var p: i64 = 0
+    while p < filtered.len():
+        val c = filtered[p]
+        var rv = ((c >> 16) & 0xFFu32) as i32
+        var gv = ((c >> 8) & 0xFFu32) as i32
+        var bv = (c & 0xFFu32) as i32
+        var av = ((c >> 24) & 0xFFu32) as i32
+        for qm in qmats:
+            val nr = _raster_clamp_u8_i32((qm[0] * rv + qm[1] * gv + qm[2] * bv + qm[3] * av + qm[4]) / 256)
+            val ng = _raster_clamp_u8_i32((qm[5] * rv + qm[6] * gv + qm[7] * bv + qm[8] * av + qm[9]) / 256)
+            val nb = _raster_clamp_u8_i32((qm[10] * rv + qm[11] * gv + qm[12] * bv + qm[13] * av + qm[14]) / 256)
+            val na = _raster_clamp_u8_i32((qm[15] * rv + qm[16] * gv + qm[17] * bv + qm[18] * av + qm[19]) / 256)
+            rv = nr
+            gv = ng
+            bv = nb
+            av = na
+        val src = ((av as u32) << 24) | ((rv as u32) << 16) | ((gv as u32) << 8) | (bv as u32)
+        out[p] = if av >= 255: src else: web_effect_blend_pixel(src, under[p])
+        p = p + 1
+    out
+
+fn _raster_apply_backdrop_color_filter(filtered: [u32], under: [u32], mats: [[f64]]) -> [u32]:
+    if web_effect_engine_kind() == "int":
+        return _raster_int_color_filter_pixels(filtered, under, mats)
+    engine2d_backdrop_color_filter_pixels(filtered, under, mats)
+
 # backdrop-filter (blur, then the colour functions) filters what is already painted inside the rounded
 # border box, before the box's own shadow and background (Chrome 159; the
 # Draw IR twin is in `_engine2d_draw_ir_render_box`).
@@ -164,7 +212,7 @@ fn _paint_backdrop_blur(mut out: [u32], fbw: i32, fbh: i32, x: i32, y: i32, w: i
         return out
     val under = _copy_region(out, fbw, k)
     if _raster_bdr_mode == 0:
-        return _restore_inside_box(out, fbw, k, engine2d_backdrop_color_filter_pixels(engine2d_backdrop_blur_pixels(under, k[2], k[3], sigma), under, mats), x, y, w, h, st)
+        return _restore_inside_box(out, fbw, k, _raster_apply_backdrop_color_filter(engine2d_backdrop_blur_pixels(under, k[2], k[3], sigma), under, mats), x, y, w, h, st)
     # Inside a backdrop root's layer the filtered backdrop draws src-over the
     # layer with its own alpha. Admission keeps the colour functions
     # alpha-preserving, so the alpha pass records the blurred alpha as is;
@@ -200,7 +248,7 @@ fn _raster_bdr_color_filtered(pm: [u32], alphas: [u32], mats: [[f64]]) -> [u32]:
             val c = pm[p]
             straight[p] = ((a as u32) << 24) | ((_raster_group_unpremul(((c >> 16) & 255u32) as i32, a) as u32) << 16) | ((_raster_group_unpremul(((c >> 8) & 255u32) as i32, a) as u32) << 8) | (_raster_group_unpremul((c & 255u32) as i32, a) as u32)
         p = p + 1
-    val f = engine2d_backdrop_color_filter_pixels(straight, [0u32; n], mats)
+    val f = _raster_apply_backdrop_color_filter(straight, [0u32; n], mats)
     var out: [u32] = [0xFF000000u32; n]
     p = 0
     while p < n:  # cpu-lane-loop-ok: premultiply the same region; bound is that box's clipped pixel count
@@ -1434,7 +1482,7 @@ fn _fb_paint_img_clip(mut out: [u32], fbw: i32, fbh: i32, uri: text, st: Style, 
                 val sx = ((px - dx).to_i64() * im.width.to_i64() / dw.to_i64()).to_i32()
                 val at = py * fbw + px
                 val ip = im.pixels[sy * im.width + sx]
-                val blended = if opacity_pct >= 100: engine2d_color_blend(ip, out[at]) else: css_opacity_group_composite_pixel(ip, out[at], alpha8)
+                val blended = if opacity_pct >= 100: web_effect_blend_pixel(ip, out[at]) else: css_opacity_group_composite_pixel(ip, out[at], alpha8)
                 out[at] = if cov >= 256: blended else: engine2d_mix256(blended, out[at], cov)
             px = px + 1
         py = py + 1
@@ -1510,7 +1558,7 @@ fn _fb_aa_circle_clip(mut out: [u32], fbw: i32, fbh: i32, mx0: i32, my0: i32, si
                 if cov_alpha > 0:
                     val src = ((cov_alpha as u32) << 24) | rgb
                     val at = py * fbw + px
-                    out[at] = engine2d_color_blend(src, out[at])
+                    out[at] = web_effect_blend_pixel(src, out[at])
             px = px + 1
         py = py + 1
     out

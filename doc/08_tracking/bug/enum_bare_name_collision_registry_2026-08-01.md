@@ -5,8 +5,13 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 **Date:** 2026-08-01
-**Status:** ENUMERATION LANDED — no fix applied. Needs an owner decision on the
-resolution strategy before any code change or rename sweep.
+**Status:** fix-implemented-verification-pending (P1 — deterministic lookup `#6183` & `#6111` landed; `enum_bare_name_collision_loud_miss_spec` 14/14, `enum_bare_name_collision_dual_key_spec` 16/16, `enum_bare_name_module_preference_spec` 3/3, and Stage-2 `9320c88e` LLVM & Cranelift `imported_enum_runtime_aliases`/`imported_enum_owner_identity` pass on `linux_aarch64`; awaiting owner decision & coordinated ABI lane for interpreter globals, `named_type_register`, match-fallthrough fatal promotion, 332 duplicate enums, and Rust `hash_variant_discriminant`).
+
+## Verification Update (2026-12-17, `carbon-p1e`, `CODE_SHA=49326900b35b9c293d641fcecf7052b6625d8faa`)
+
+- `simple-seed-tip` (`--mode=interpreter`): `enum_bare_name_collision_loud_miss_spec.spl` `14/14 PASS`, `enum_bare_name_collision_dual_key_spec.spl` `16/16 PASS`, `enum_bare_name_module_preference_spec.spl` `3/3 PASS`.
+- Stage-2 `9320c88e` ARM64 Linux (`--backend llvm` & `--backend cranelift --runtime-bundle core-c-bootstrap`): `imported_enum_runtime_aliases/main.spl` and `imported_enum_owner_identity/main.spl` both `BUILD_RC=0 RUN_RC=0`.
+- Remaining (`verification_pending`): owner ABI lane for interpreter `enum_table_register` first-wins, `named_type_register` flat keys, fatal match-fallthrough promotion, 332 duplicate enum names, and Rust `hash_variant_discriminant`.
 **Severity:** CRITICAL — silent wrong arm selection across a module boundary,
 no diagnostic, exit code 0. Blocks promoting the match-fallthrough diagnostic
 to fatal and blocks triage of 421 non-exhaustive match sites.

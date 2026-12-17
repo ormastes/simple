@@ -7,9 +7,14 @@ rebuild + runtime confirmation on a working self-hosted Build10 binary, which
 this worktree does not have. Left OPEN pending that redeploy.
 
 
-Status: Pure-Simple MIR/LLVM root-cause fix implemented; native rebuild and
-runtime confirmation remain required because the frozen Build10 executables
-crash before focused compile/test execution.
+Status: fix-implemented-verification-pending (P1) — Pure-Simple MIR/LLVM root-cause fix implemented; `numeric_interpolation_abi_spec` (`6/6`), contract `.shs` scripts, and Stage-2 `9320c88e` LLVM & Cranelift native probes PASS on `linux_aarch64`; Stage-3 compiler codegen rebuild (`core_codegen.spl` post-`9320c88e`) still required.
+
+## Verification Update (2026-12-17, `carbon-p1e`, `CODE_SHA=49326900b35b9c293d641fcecf7052b6625d8faa`)
+
+- Fixed `test/01_unit/compiler/backend/numeric_interpolation_abi_spec.spl` (restored helper fns removed by `88aac2ffe28` and escaped `{{...}}` in fixture strings): `6/6 PASS`.
+- Verified `sh test/01_unit/compiler/backend/numeric_interpolation_abi_contract.shs` and `sh test/01_unit/compiler/driver/phase2_numeric_interpolation_ownership_contract.shs` (`EXIT=0`), `phase2_numeric_interpolation_ownership_contract_spec` (`2/2`), and `pure_simple_interpolation_literal_segments_spec` (`6/6`).
+- Stage-2 `9320c88e` ARM64 Linux (`--backend llvm` & `--backend cranelift --runtime-bundle core-c-bootstrap`): `native_numeric_interpolation_abi_probe.spl` and `scalar_interp_engine_parity_probe.spl` `BUILD_RC=0 RUN_RC=0` with identical output across seed, LLVM, and Cranelift.
+- Remaining (`verification_pending`): Stage-3 self-build runtime confirmation of `rt_heap_registry_count` interpolation post-`9320c88e` (and `i64_interpolation_engine_parity_spec` requires deployed `bin/simple`).
 
 Build9 GDB evidence is retained at `/mnt/data/bs2/packed-memory-build9/gdb-replay/gdb.txt`.
 The failing `ast_gen_harden_enabled` load uses `rcx=0x393333373038`, whose little-endian bytes are ASCII `807339`, exactly the preceding `heap_registry=807339` diagnostic value. The array backing pointer for `ast_gen_harden_slot` was therefore overwritten by a numeric-to-text representation. The fault occurs before scalar unboxing; this is not a tuple ABI or AST-hardening predicate defect.

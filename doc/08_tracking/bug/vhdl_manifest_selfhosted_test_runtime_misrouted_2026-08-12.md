@@ -190,3 +190,12 @@ runtime per the "Required correction" section.
 - Kept **OPEN** (`BLOCKED`) pending a deployed `tools-full` Stage 3/4
   `bin/simple test` binary (and RSS reduction / warm HIR execution under the
   24 GB guard).
+
+
+## Addendum 2026-12-17 (`carbon-bugclose-20261217`, `linux_aarch64`)
+
+- **Status:** `verification_pending` (moved from `open`)
+- Re-verified on `SEED` (`7822808a`, `--mode=interpreter`):
+  - `test/01_unit/compiler/backend/vhdl_artifact_manifest_spec.spl`: `21/21 PASS` (localized `driver_riscv_gen2_product.spl` binding drift already resolved in `4d9f243b770`)
+  - `test/01_unit/compiler/backend/vhdl_artifact_provenance_selfhosted_spec.spl`: `3/3 PASS`
+- Remaining unblock condition: deployed `tools-full` Stage 3/4 self-hosted `bin/simple test` execution (`STAGE2-8056804` is slim-core without the `test` subcommand).

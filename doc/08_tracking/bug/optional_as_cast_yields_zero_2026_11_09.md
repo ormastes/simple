@@ -1,7 +1,7 @@
 # `as <int>` on an optional returned from a function silently evaluates to 0
 
 - **id:** optional_as_cast_yields_zero_2026_11_09
-- **status:** fix-implemented-verification-pending (seed + self-hosted HIR lowerer)
+- **status:** CLOSED (2026-12-17; Cargo unit, seed interpreter, and Stage-2 LLVM error diagnostics verified)
 - **severity:** P2 — silent wrong value; masked a spec red for two months
 - **found:** 2026-11-09, diagnosing `acpi_spec_three_reads_return_zero_2026-09-19` (PR #7884)
 
@@ -103,3 +103,14 @@ Inside `unsafe:` the JIT's `r as u64` on a boxed `Some` still yields a garbage w
 ## Related
 
 - `acpi_spec_three_reads_return_zero_2026-09-19.md` — the symptom this hid.
+
+## Verification Update (2026-12-17, `carbon-p2w3-verify`, `linux_aarch64`)
+
+- `CODE_SHA`: `003ff180198b623847df63e157525f67b35623f1`
+- Rust Cargo `--lib`: `optional_cast_tests` `1/1 PASS`.
+- Interpreter (`--no-session-daemon --mode=interpreter`):
+  - `test/01_unit/compiler/hir/optional_as_cast_rejected_spec.spl`: `8/8 PASS`
+  - `test/01_unit/compiler/hir/optional_as_cast_matrix_prevention_spec.spl`: `2/2 PASS`
+  - `test/01_unit/os/acpi/acpi_test.spl`: `14/14 PASS`
+- Stage-2 native LLVM (`9320c88e` `native-build --backend llvm` on probe): rejects `as u64` on optional with `[E-OPT-CAST-001]` (`src/compiler/20.hir/hir_lowering/_Expressions/expression_core.spl:2269`, `exit=1`).
+- Closed with Tracking v2 §9/§10 receipts.

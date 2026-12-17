@@ -12,47 +12,69 @@
 # Usage: check-called-but-undefined-functions.shs [--root DIR] [--baseline FILE]
 #        [--generate-baseline] [--selftest]
 # Rows are `symbol|calling/file.spl` (one per calling file; filed, not fixed).
-# PASS: no row outside the baseline AND no stale baseline row. Exit 0/1/2.
-# Last stdout line is the verdict.
+# Verdict (last stdout line):
+#   PASS  — <n> filed row(s) scanned, 0 new, 0 stale   exit 0
+#   FAIL  — ...                                          exit 1
+#   ERROR — nothing was checked (...)                    exit 2
 set -u
 ROOT=.
 BASE=scripts/check/called_but_undefined_functions_baseline.txt
 MODE=check
 while [ $# -gt 0 ]; do
   case "$1" in
-    --root) ROOT=$2; shift 2 ;;
-    --baseline) BASE=$2; shift 2 ;;
+    --root)
+      [ $# -ge 2 ] || { echo "ERROR — nothing was checked (missing --root arg)"; exit 2; }
+      ROOT=$2; shift 2 ;;
+    --baseline)
+      [ $# -ge 2 ] || { echo "ERROR — nothing was checked (missing --baseline arg)"; exit 2; }
+      BASE=$2; shift 2 ;;
     --generate-baseline) MODE=gen; shift ;;
     --selftest) MODE=selftest; shift ;;
-    *) echo "ERROR - unknown arg $1"; exit 2 ;;
+    *) echo "ERROR — nothing was checked (unknown arg $1)"; exit 2 ;;
   esac
 done
 
-HERE=$(cd "$(dirname "$0")" && pwd)
+HERE=$(cd "$(dirname "$0")" && pwd) || { echo "ERROR — nothing was checked (cannot resolve script dir)"; exit 2; }
 AWKF=$HERE/lib/ccu_scan.awk
+[ -r "$AWKF" ] || { echo "ERROR — nothing was checked (missing scanner $AWKF)"; exit 2; }
+
+CCU_TMP=$(mktemp -d 2>/dev/null) || { echo "ERROR — nothing was checked (mktemp failed)"; exit 2; }
+trap 'rm -rf "$CCU_TMP"' EXIT HUP INT TERM
 
 scan() { # $1=root ; prints sorted unique symbol|file rows
   _root=$1
-  _list=${TMPDIR:-/tmp}/ccu_files.$$
-  (cd "$_root" && {
-    if [ -z "${CCU_NO_GIT:-}" ] && git rev-parse --git-dir >/dev/null 2>&1; then
-      git ls-files -- 'src/*.spl' | grep -v -e '^src/compiler_rust/' -e '/vendor/'
-    else
-      find src -name '*.spl' -not -path 'src/compiler_rust/*' -not -path '*/vendor/*'
-    fi
-  } | sort > "$_list")
-  [ -s "$_list" ] || { rm -f "$_list"; return 3; }
-  _raw=$_list.out
+  [ -d "$_root" ] || return 3
+  _raw_list=$CCU_TMP/ccu_files_raw
+  _list=$CCU_TMP/ccu_files
+  _raw=$CCU_TMP/ccu_rows_raw
+  if [ -z "${CCU_NO_GIT:-}" ] && (cd "$_root" && git rev-parse --git-dir >/dev/null 2>&1); then
+    (cd "$_root" && git ls-files -- 'src/*.spl') > "$_raw_list"
+    _enum_rc=$?
+    [ "$_enum_rc" -eq 0 ] || return 3
+    grep -v -e '^src/compiler_rust/' -e '/vendor/' "$_raw_list" | LC_ALL=C sort > "$_list"
+    _sort_rc=$?
+  else
+    [ -d "$_root/src" ] || return 3
+    (cd "$_root" && find src -name '*.spl' -not -path 'src/compiler_rust/*' -not -path '*/vendor/*') > "$_raw_list"
+    _enum_rc=$?
+    [ "$_enum_rc" -eq 0 ] || return 3
+    LC_ALL=C sort "$_raw_list" > "$_list"
+    _sort_rc=$?
+  fi
+  [ "$_sort_rc" -eq 0 ] || return 3
+  [ -s "$_list" ] || return 3
   (cd "$_root" && awk -f "$AWKF" "$_list") > "$_raw"
   _rc=$?
-  if [ $_rc -eq 0 ]; then sort -u "$_raw"; _rc=$?; fi
-  rm -f "$_list" "$_raw"
-  return $_rc
+  if [ "$_rc" -eq 0 ]; then
+    LC_ALL=C sort -u "$_raw"
+    _rc=$?
+  fi
+  return "$_rc"
 }
 
 if [ "$MODE" = selftest ]; then
-  T=${TMPDIR:-/tmp}/ccu_selftest.$$
-  rm -rf "$T"; mkdir -p "$T/src/lib" "$T/src/vendor_x"
+  T=$CCU_TMP/selftest
+  mkdir -p "$T/src/lib" "$T/src/vendor_x" || { echo "ERROR — nothing was checked (selftest mkdir failed)"; exit 2; }
   cat > "$T/src/lib/a.spl" <<'SPL'
 extern fn ext_ok(x: i64) -> i64
 fn live_fn(a: i64) -> i64:
@@ -76,33 +98,35 @@ fn caller(cb: fn(i64) -> i64, items: [i64]) -> i64:
     r
 SPL
   CCU_NO_GIT=1 scan "$T" > "$T/out.txt"
+  _st_rc=$?
+  [ "$_st_rc" -eq 0 ] || { echo "ERROR — nothing was checked (selftest scan rc=$_st_rc)"; exit 2; }
   want="hidden_after_comment|src/lib/a.spl
 lost_symbol|src/lib/a.spl"
   got=$(cat "$T/out.txt")
-  rm -rf "$T"
-  if [ "$got" = "$want" ]; then echo "PASS - selftest: 2 dangling calls found, 0 false positives (5 declaration/mask forms)"; exit 0; fi
-  echo "FAIL - selftest got: $got"; exit 1
+  if [ "$got" = "$want" ]; then echo "PASS — selftest: 2 dangling calls found, 0 false positives (5 declaration/mask forms)"; exit 0; fi
+  echo "FAIL — selftest got: $got"; exit 1
 fi
 
-CCU_OUT=${TMPDIR:-/tmp}/ccu_rows.$$
+CCU_OUT=$CCU_TMP/ccu_rows
 scan "$ROOT" > "$CCU_OUT"
 rc=$?
-if [ $rc -ne 0 ]; then rm -f "$CCU_OUT"; echo "ERROR - nothing was checked (scan rc=$rc)"; exit 2; fi
+if [ "$rc" -ne 0 ]; then echo "ERROR — nothing was checked (scan rc=$rc)"; exit 2; fi
 n=$(wc -l < "$CCU_OUT" | tr -d ' ')
 if [ "$MODE" = gen ]; then
-  cp "$CCU_OUT" "$BASE"; rm -f "$CCU_OUT"
-  echo "PASS - baseline written: $n filed row(s) (symbol|calling file) -> $BASE"; exit 0
+  cp "$CCU_OUT" "$BASE" || { echo "ERROR — nothing was checked (cannot write baseline $BASE)"; exit 2; }
+  echo "PASS — baseline written: $n filed row(s) (symbol|calling file) -> $BASE"; exit 0
 fi
-[ -f "$BASE" ] || { rm -f "$CCU_OUT"; echo "ERROR - nothing was checked (missing baseline $BASE)"; exit 2; }
-sort -u "$BASE" > "$CCU_OUT.base"
-new=$(comm -23 "$CCU_OUT" "$CCU_OUT.base")
-stale=$(comm -13 "$CCU_OUT" "$CCU_OUT.base")
-rm -f "$CCU_OUT" "$CCU_OUT.base"
+[ -f "$BASE" ] && [ -r "$BASE" ] || { echo "ERROR — nothing was checked (missing baseline $BASE)"; exit 2; }
+LC_ALL=C sort -u "$BASE" > "$CCU_OUT.base" || { echo "ERROR — nothing was checked (cannot read baseline $BASE)"; exit 2; }
+new=$(LC_ALL=C comm -23 "$CCU_OUT" "$CCU_OUT.base") || { echo "ERROR — nothing was checked (comm new failed)"; exit 2; }
+stale=$(LC_ALL=C comm -13 "$CCU_OUT" "$CCU_OUT.base") || { echo "ERROR — nothing was checked (comm stale failed)"; exit 2; }
 if [ -n "$new" ] || [ -n "$stale" ]; then
   [ -n "$new" ] && printf 'new (called, defined nowhere):\n%s\n' "$new"
   [ -n "$stale" ] && printf 'stale (fixed or gone; remove from baseline):\n%s\n' "$stale"
-  echo "FAIL - $n row(s) scanned, new=$(printf '%s' "$new" | grep -c .) stale=$(printf '%s' "$stale" | grep -c .)"
+  n_new=$(printf '%s\n' "$new" | awk 'length { c++ } END { print c + 0 }')
+  n_stale=$(printf '%s\n' "$stale" | awk 'length { c++ } END { print c + 0 }')
+  echo "FAIL — $n row(s) scanned, new=$n_new stale=$n_stale"
   exit 1
 fi
-echo "PASS - $n filed row(s) scanned, 0 new, 0 stale"
+echo "PASS — $n filed row(s) scanned, 0 new, 0 stale"
 exit 0

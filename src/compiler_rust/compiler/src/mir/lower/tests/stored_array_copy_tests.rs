@@ -2045,3 +2045,70 @@ fn result_holder_copies(source: &str, function: &str) -> usize {
         .filter(|d| insts.iter().any(|i| matches!(i, MirInst::Call { args, target, .. } if args.contains(d) && target != &CallTarget::from_name("rt_array_copy"))))
         .count()
 }
+
+fn dict_copies_in(source: &str, function: &str) -> usize {
+    let ast = simple_parser::Parser::new(source).parse().expect("parse failed");
+    let hir = crate::hir::lower_lenient(&ast).expect("hir lower failed");
+    let mir = crate::mir::lower_to_mir(&hir).expect("source must lower to MIR");
+    let f = mir
+        .functions
+        .iter()
+        .find(|f| f.name == function)
+        .unwrap_or_else(|| panic!("function {function} not found"));
+    f.blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .filter(|i| matches!(i, MirInst::Call { target, .. } if target == &CallTarget::from_name("rt_dict_copy")))
+        .count()
+}
+
+fn lenient_copies_in(source: &str, function: &str) -> usize {
+    let ast = simple_parser::Parser::new(source).parse().expect("parse failed");
+    let hir = crate::hir::lower_lenient(&ast).expect("hir lower failed");
+    let mir = crate::mir::lower_to_mir(&hir).expect("source must lower to MIR");
+    let f = mir
+        .functions
+        .iter()
+        .find(|f| f.name == function)
+        .unwrap_or_else(|| panic!("function {function} not found"));
+    f.blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .filter(|i| matches!(i, MirInst::Call { target, .. } if target == &CallTarget::from_name("rt_array_copy")))
+        .count()
+}
+
+#[test]
+fn container_fields_and_extracted_bindings_copy_only_when_written() {
+    let dict_written = "struct DictBox:\n    entries: Dict<text, i64>\n\nfn f() -> i64:\n    var a = DictBox(entries: {\"k\": 11})\n    var b = a\n    b.entries[\"k\"] = 91\n    a.entries[\"k\"]\n";
+    assert_eq!(dict_copies_in(dict_written, "f"), 1);
+
+    let dict_readonly = "struct DictBox:\n    entries: Dict<text, i64>\n\nfn f() -> i64:\n    var a = DictBox(entries: {\"k\": 11})\n    var b = a\n    a.entries[\"k\"] + b.entries[\"k\"]\n";
+    assert_eq!(dict_copies_in(dict_readonly, "f"), 0);
+
+    let opt_written = "struct OptBox:\n    items: [i64]?\n\nfn f() -> i64:\n    var a = OptBox(items: Some([11, 22]))\n    var b = a\n    if val Some(xs) = b.items:\n        xs[0] = 91\n    match a.items:\n        case Some(xs): xs[0]\n        case nil: -1\n";
+    // Static MIR count includes both the boxed `Option::Some` branch and the
+    // flat-nullable fallback branch of `copy_optional_container` (1 executes).
+    assert_eq!(lenient_copies_in(opt_written, "f"), 2);
+
+    let opt_readonly = "fn f() -> i64:\n    val opt: [i64]? = Some([11, 22])\n    if val Some(xs) = opt:\n        return xs[0] + (opt ?? [0]).len()\n    0\n";
+    assert_eq!(lenient_copies_in(opt_readonly, "f"), 0);
+
+    let standalone_opt_written = "fn f() -> i64:\n    val opt: [i64]? = Some([11, 22])\n    if val Some(xs) = opt:\n        xs[0] = 91\n    (opt ?? [0])[0]\n";
+    assert_eq!(lenient_copies_in(standalone_opt_written, "f"), 1);
+
+    let dict_opt_written = "fn f() -> i64:\n    val opt: Dict<text, i64>? = Some({\"k\": 11})\n    if val Some(m) = opt:\n        m[\"k\"] = 91\n    match opt:\n        case Some(m): m[\"k\"]\n        case nil: 0\n";
+    assert_eq!(dict_copies_in(dict_opt_written, "f"), 1);
+
+    let dict_opt_readonly = "fn f() -> i64:\n    val opt: Dict<text, i64>? = Some({\"k\": 11})\n    if val Some(m) = opt:\n        return m[\"k\"]\n    0\n";
+    assert_eq!(dict_copies_in(dict_opt_readonly, "f"), 0);
+
+    let dict_tuple_written = "fn f() -> i64:\n    val t = ({\"k\": 11}, 7)\n    val (m, _) = t\n    m[\"k\"] = 91\n    t.0[\"k\"]\n";
+    assert_eq!(dict_copies_in(dict_tuple_written, "f"), 1);
+
+    let dict_result_written = "fn f() -> i64:\n    val res: Result<Dict<text, i64>, text> = Ok({\"k\": 11})\n    match res:\n        case Ok(m): m[\"k\"] = 91\n        case Err(_): pass\n    res.unwrap()[\"k\"]\n";
+    assert_eq!(dict_copies_in(dict_result_written, "f"), 1);
+
+    let dict_field_assign = "struct DictBox:\n    entries: Dict<text, i64>\n\nfn f() -> i64:\n    var d = {\"k\": 11}\n    var box = DictBox(entries: {\"k\": 0})\n    box.entries = d\n    d[\"k\"] = 91\n    box.entries[\"k\"]\n";
+    assert_eq!(dict_copies_in(dict_field_assign, "f"), 1);
+}

@@ -194,3 +194,16 @@ Disposition stands: LIVE (partial closure only).
 ## 2026-11-13 triage (live-P3 lane l1, work/live-p3-l1-20261113, base f790f7f266e)
 
 **LIVE — partial closure only (confirmed)** — Gap-1/gap-2 absorber `9e7e7a526edb` (PR #7597, `impl_duplicate_check.rs`) verified ancestor of this base. Gaps 3 (div-zero span diagnostics), 4 (export visibility), 5 (circular-import detection) remain LIVE, seed-side (`src/compiler_rust`), owned by the compiler/compiler-seed lanes.
+
+
+---
+
+## 2026-12-17 carbon-bugclose-L3 (`verification_pending`, `linux_aarch64`)
+
+- Verified on `thor` (`linux_aarch64`, base `dd6ad615d4f`):
+  - `test/01_unit/compiler/95.interp/interpreter/division_by_zero_span_diagnostic_spec.spl`: 2/2 PASS (`SEED` `--mode=interpreter`).
+  - `test/01_unit/compiler/frontend/core_interp_div_zero_span_and_circular_val_spec.spl`: 8/8 PASS (`SEED` `--mode=interpreter`).
+  - `test/01_unit/compiler/95.interp/interpreter/underscore_private_fn_import_visibility_spec.spl`: 1/2 (`1 failed` when `SIMPLE_BINARY=$SEED` spawns default JIT mode; direct `SIMPLE_EXECUTION_MODE=interpret` exits 1 with visibility error, while `STAGE2 run` exits 0 printing `3`).
+  - `test/01_unit/compiler/95.interp/interpreter/circular_value_import_detection_spec.spl`: 2/3 (`1 failed` when `SIMPLE_BINARY=$SEED` spawns default JIT mode; direct `SIMPLE_EXECUTION_MODE=interpret` exits 1 with circular import error, while `STAGE2 run` exits 0 printing `1`).
+  - `test/02_integration/compiler/compiler_interpreter_integration_spec.spl`: 25/31 (`6 failed` on `SEED`: UFCS free functions, type mismatch, export visibility, circular dependencies, cache eviction, stack overflow).
+- Status stays `verification_pending`.

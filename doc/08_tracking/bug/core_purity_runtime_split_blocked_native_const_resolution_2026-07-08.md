@@ -134,3 +134,16 @@ duplicate-name divergent IDs and the in-table numeric collisions
 (`NATIVE_ARRAY_PUSH=-50` vs `NATIVE_FETCH=-50`, etc.) — remains separate
 tracked work needing a renumbering design, as recorded in the 2026-11-10
 section.
+
+## 2026-12-17 Verification Addendum (carbon-bugclose-20261217, thor linux_aarch64)
+
+- Verified on `SEED` (`bin/local/simple`, sha256 `7822808ad2d75b965c97dd664b3e09a27851706bbff5c831641322e1e57ebe8d`):
+  - `test/01_unit/lib/common/js_runtime_host_property_spec.spl`: `1 total, 1 passed, 0 failed`
+  - `test/01_unit/lib/common/js_runtime_native_const_cross_module_spec.spl`: `1 total, 1 passed, 0 failed`
+  - `test/01_unit/compiler/50.mir/imported_module_val_const_spec.spl`: `7 total, 7 passed, 0 failed`
+- Verified `src/lib/common/js/engine/runtime.spl` remains absent from `scripts/check/core_purity_baseline.txt` (`check-core-lib-purity.shs` exited 2 on `thor` due to missing `rg`).
+- Verified `STAGE2-8056804` (`run` lane) on `/tmp/carb-L2/probe_js_const.spl` importing `NATIVE_PARSE_INT`, `NATIVE_CONSOLE_LOG`, `NATIVE_MATH_FLOOR`, `NATIVE_JSON_PARSE` from `std.js.engine.runtime`: prints `STAGE2_JS_NATIVE_CONST_OK:-10,-1,-20,-30`, exit 0.
+- Native-lane JS suite gate **FAILED** on `STAGE2-8056804`:
+  - `STAGE2 native-build --entry src/app/js/main.spl --source src/lib --backend=llvm --runtime-bundle core-c-bootstrap` exited 1 (`lib.common.js.engine.runtime` failed AOT codegen with ICE `unproven-call-origin` for `f64_to_i64`, `js_to_string`, `to_number`, `_digit_val` which live in `interpreter_types.spl` without being imported into `runtime.spl`; `app.js.main` failed HIR on `rt_file_exists` / `rt_cli_get_args`).
+  - `STAGE2 test` exited 2 (`CORE-E-OPTIONAL-TOOL`: `simple_test_runner` not installed in slim-core STAGE2 binary).
+- Verdict: kept `status=verification_pending` until `lib.common.js.engine.runtime` / JS suite builds and passes on a native self-hosted binary.

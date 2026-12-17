@@ -13,6 +13,7 @@
 #include "xray/xray_startup_owned_threads_v1.h"
 #include "runtime_memtrack.h"
 #include "runtime_value.h"
+#include "rt_native_code_probe_private.h"
 
 #include <stdlib.h>
 #include <stdio.h>
@@ -841,88 +842,9 @@ static void spl_thread_data_free(RtThreadData* td) {
     SPL_FREE(td);
 }
 
-#if defined(SPL_THREAD_HAVE_PHDR_ITERATE)
-typedef struct {
-    uintptr_t addr;
-    int       found;
-} SplExecSegmentProbe;
-
-static int spl_exec_segment_probe(struct dl_phdr_info* info, size_t size, void* raw) {
-    (void)size;
-    SplExecSegmentProbe* probe = (SplExecSegmentProbe*)raw;
-    for (size_t i = 0; i < (size_t)info->dlpi_phnum; i++) {
-        const ElfW(Phdr)* ph = &info->dlpi_phdr[i];
-        if (ph->p_type != PT_LOAD || (ph->p_flags & PF_X) == 0) continue;
-        uintptr_t lo = (uintptr_t)info->dlpi_addr + (uintptr_t)ph->p_vaddr;
-        if (probe->addr >= lo && probe->addr - lo < (uintptr_t)ph->p_memsz) {
-            probe->found = 1;
-            return 1;
-        }
-    }
-    return 0;
-}
-#endif
-
-/* True only when raw_addr lies inside an executable region/segment (Windows
- * VirtualQuery, ELF dl_iterate_phdr PT_LOAD+PF_X, or Darwin
- * mach_vm_region_recurse VM_PROT_EXECUTE). dladdr() alone is not evidence: it
- * also resolves DATA addresses (a static closure record in .data/.bss/__DATA),
- * and treating such a record as code jumps into it. A TBI/MTE top-byte tag is
- * stripped before the range test. */
-static int rt_native_address_is_code(int64_t raw_addr) {
-#if defined(_WIN32) || defined(_WIN64)
-    MEMORY_BASIC_INFORMATION region;
-    if (VirtualQuery((const void *)(uintptr_t)raw_addr, &region, sizeof(region)) == 0 ||
-        region.State != MEM_COMMIT || (region.Protect & (PAGE_GUARD | PAGE_NOACCESS))) {
-        return 0;
-    }
-    DWORD protection = region.Protect & 0xff;
-    return protection == PAGE_EXECUTE || protection == PAGE_EXECUTE_READ ||
-           protection == PAGE_EXECUTE_READWRITE || protection == PAGE_EXECUTE_WRITECOPY;
-#elif defined(SPL_THREAD_HAVE_PHDR_ITERATE)
-    SplExecSegmentProbe probe;
-    probe.addr = (uintptr_t)((uint64_t)raw_addr & ~RT_NATIVE_PTR_TAG_BITS);
-    probe.found = 0;
-    dl_iterate_phdr(spl_exec_segment_probe, &probe);
-    return probe.found;
-#elif defined(__APPLE__)
-    uint64_t target = (uint64_t)raw_addr & ~RT_NATIVE_PTR_TAG_BITS;
-    if (target < 4096ULL) {
-        return 0;
-    }
-    natural_t depth = 0;
-    for (natural_t iter = 0; iter < 16; iter++) {
-        mach_vm_address_t addr = (mach_vm_address_t)target;
-        mach_vm_size_t size = 0;
-        vm_region_submap_short_info_data_64_t info;
-        mach_msg_type_number_t count = VM_REGION_SUBMAP_SHORT_INFO_COUNT_64;
-        kern_return_t kr = mach_vm_region_recurse(
-            mach_task_self(),
-            &addr,
-            &size,
-            &depth,
-            (vm_region_recurse_info_t)&info,
-            &count
-        );
-        if (kr != KERN_SUCCESS || size == 0) {
-            return 0;
-        }
-        if (target < (uint64_t)addr || (target - (uint64_t)addr) >= (uint64_t)size) {
-            return 0;
-        }
-        if (info.is_submap) {
-            depth++;
-            continue;
-        }
-        return (info.protection & VM_PROT_EXECUTE) != 0;
-    }
-    return 0;
-#else
-    Dl_info info;
-    memset(&info, 0, sizeof(info));
-    return dladdr((void *)(intptr_t)raw_addr, &info) != 0 && info.dli_fname != NULL;
-#endif
-}
+/* rt_native_address_is_code is defined in rt_native_code_probe_private.h and
+ * shared with runtime_pool.c so both pool and thread dispatch verify bare code
+ * pointers against OS executable segments identically. */
 
 /* Explicit worker-closure ABI kind (RT_WORKER_CLOSURE_*), chosen by the
  * SPAWNER from the static type of what it passes; never inferred from the
@@ -2425,18 +2347,17 @@ static void rt_pool_v1_task_dispose(RtPoolTask* task) {
 
 static RtPoolTask* rt_pool_v1_scalar_task_create(int64_t kind, int64_t function_value, int64_t input) {
     /* Decoded by the submitter's declared kind, never by the word's value
-     * (pool_native_function_payload_value_heuristic_2026-11-06). */
-    int64_t payload = 0;
-    int raw_record = 0;
-    if (!rt_native_function_word_decode(kind, function_value, &payload, &raw_record)) return NULL;
-    (void)raw_record; /* both encodings name the same task ABI: (i64) -> i64 */
-    const int64_t* descriptor = (const int64_t*)(intptr_t)payload;
-    int is_direct = descriptor[0] != 0 && descriptor[1] == RT_POOL_V1_DIRECT_FUNCTION_MARKER;
-    /* Probed only after the direct-record test: a closure's word 1 is its
-     * func_ptr, never the marker, and rt_closure_func_ptr answers 0 for any
-     * value that is not a registered closure. */
-    int64_t boxed = is_direct ? 0 : rt_closure_func_ptr(function_value);
-    if (!is_direct && boxed == 0) return NULL;
+     * (pool_native_function_payload_value_heuristic_2026-11-06); bare native
+     * compiled function pointers in executable segments are admitted on
+     * RT_WORKER_CLOSURE_VALUE just like spl_worker_callable. */
+    int is_direct = 0;
+    int64_t scalar_addr = 0;
+    int64_t boxed = 0;
+    if (!rt_pool_resolve_scalar_callable_v1(
+            kind, function_value, RT_POOL_V1_DIRECT_FUNCTION_MARKER,
+            &is_direct, &scalar_addr, &boxed)) {
+        return NULL;
+    }
     /* The task runs later, possibly after the submitter's scope ended: pin
      * the closure until the task has run (or is disposed unrun). */
     if (!is_direct && !rt_closure_retain(function_value)) return NULL;
@@ -2448,7 +2369,7 @@ static RtPoolTask* rt_pool_v1_scalar_task_create(int64_t kind, int64_t function_
     memset(task, 0, sizeof(*task));
     task->scalar_input = input;
     if (is_direct) {
-        task->scalar_entry = (int64_t (*)(int64_t))(intptr_t)descriptor[0];
+        task->scalar_entry = (int64_t (*)(int64_t))(intptr_t)scalar_addr;
         task->entry = rt_pool_v1_scalar_task_dispatch;
     } else {
         task->boxed_entry = (int64_t (*)(int64_t, int64_t))(intptr_t)boxed;

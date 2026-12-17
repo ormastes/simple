@@ -27,3 +27,13 @@ Align seed and Stage 2 semantics, and add a lint rule against `not <collection-o
 ## Lint rule
 
 Lint rule `not_dot_question` (code `NDQ001`, warning) flags every syntactic `not <expr>.?` and asks the author to check intent (`is_none()` vs `is_none() or unwrap().is_empty()`). Lint has no type info, so it is not limited to collections. Implementation: `src/compiler/35.semantics/lint/not_dot_question.spl`; spec `test/01_unit/compiler/lint/not_dot_question_spec.spl`. Population at introduction: about 1250 sites in 308 `src/**/*.spl` files (grep estimate, not converted). The seed/Stage 2 semantic divergence itself remains open.
+
+
+## Closeout Verification (2026-12-17, `carbon-bugclose-20261217`, `linux_aarch64`)
+
+- **Verdict:** `closed` (`fixed`) on `dd6ad615d4f`.
+- **Source parity:** Confirmed `src/compiler/50.mir/mir_lowering_stmts.spl`, `src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl` (`rt_is_present`), and `src/compiler/70.backend/backend/interpreter_optional.spl` (`interp_exists_absent`) match `src/compiler_rust/compiler/src/interpreter/expr.rs` (`Expr::ExistsCheck`).
+- **Verification runs:**
+  - `SEED` (`7822808ad2d75b96`): `test/01_unit/compiler/dot_question_collection_parity_repro_spec.spl` — `4 total, 4 passed, 0 failed` (including Stage-2 `InterpreterBackendImpl`).
+  - `SEED` (`7822808ad2d75b96`): `test/01_unit/compiler/dot_question_collection_parity_prevention_spec.spl` — `2 total, 2 passed, 0 failed`.
+  - `STAGE2-8056804` (`519d0a7279b1594d`): `run /tmp/carb-L2/probe_dotq.spl` — `DOTQ_PARITY_OK` (`rc=0`).

@@ -8,6 +8,7 @@ rectangle; callers keep backend presentation and readback ownership.
 
 use std.gpu.engine2d.color.{color_a, color_b, color_g, color_r, rgba}
 use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_u32_array}
+use std.common.render_scene.executor.{effect_engine_override_code, effect_engine_override_blend_pixel, effect_engine_override_lerp_channel}
 
 pub val ENGINE2D_GLASS_MAX_WORK_PIXELS: i64 = 67108864
 
@@ -126,6 +127,8 @@ fn _glass_blend_over(s: u32, d: u32) -> u32:
     glass kernel, SPIR-V pinned): straight-alpha src-over with truncating
     division. The glass material is Simple's own WM surface with no Chrome
     equivalent, so it keeps this rule rather than color.blend's Chrome rules."""
+    if effect_engine_override_code() != 0:
+        return effect_engine_override_blend_pixel(s, d)
     val sa = ((s >> 24) & 0xFFu32) as i32
     if sa == 255:
         return s
@@ -260,6 +263,16 @@ fn _glass_saturate(pixel: u32, saturation_milli: i32) -> u32:
     val green = ((pixel >> 8) & 0xFFu32) as i32
     val blue = (pixel & 0xFFu32) as i32
     val alpha = ((pixel >> 24) & 0xFFu32) as u32
+    if effect_engine_override_code() == 2:
+        val sf = saturation.to_f64() / 1000.0
+        val rf = red.to_f64()
+        val gf = green.to_f64()
+        val bf = blue.to_f64()
+        val lum = 0.2126 * rf + 0.7152 * gf + 0.0722 * bf
+        val r_f = _glass_clamp((lum + (rf - lum) * sf + 0.5).to_i32(), 0, 255) as u32
+        val g_f = _glass_clamp((lum + (gf - lum) * sf + 0.5).to_i32(), 0, 255) as u32
+        val b_f = _glass_clamp((lum + (bf - lum) * sf + 0.5).to_i32(), 0, 255) as u32
+        return (alpha << 24) | (r_f << 16) | (g_f << 8) | b_f
     val luminance = (red * 54 + green * 183 + blue * 19 + 128) / 256
     val out_red = _glass_clamp(
         luminance + (red - luminance) * saturation / 1000, 0, 255) as u32
@@ -272,6 +285,8 @@ fn _glass_saturate(pixel: u32, saturation_milli: i32) -> u32:
 fn _glass_lerp_channel(from_value: i32, to_value: i32, row: i32, denominator: i32) -> i32:
     if denominator <= 0:
         return from_value
+    if effect_engine_override_code() != 0:
+        return effect_engine_override_lerp_channel(from_value.to_u32(), to_value.to_u32(), row, denominator).to_i32()
     val from64: i64 = from_value as i64
     val to64: i64 = to_value as i64
     val row64: i64 = row as i64

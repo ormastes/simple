@@ -92,7 +92,7 @@ this correction supersedes.
 - Date: 2026-08-31
 - Host: macOS aarch64 (aarch64-apple-darwin), `/Users/ormastes/simple`
 - Area: deploy slot + parser/grammar. **Not** `src/compiler/50.mir/**` or `src/compiler/20.hir/**`.
-- Status: wait-verify
+- Status: CLOSED (P3) — fixed and verified on macOS aarch64 Stage-4 pure-Simple CLI (2026-12-17)
 
 ## Binary identities (recorded, since slots are repointed mid-session)
 
@@ -299,3 +299,16 @@ Audited on macOS arm64 (`work/fix-macos-test-deploy-slot-20261126`):
 
 - **Host:** Apple M4 (`aarch64-apple-darwin`, macOS 26.5 `BuildVersion 25F71`, 24 GiB RAM)
 - `sh test/01_unit/scripts/macos_deploy_slot_contract_test.shs`: **PASS** (18 macOS deploy-slot contract checks).
+
+## Closeout 2026-12-17 (macos_aarch64, Stage-4 pure-Simple CLI)
+
+- **Tree:** `release/1.0.0` (`7447b33814bf2cf01f01d71c6ba9ca867c3edc6c`)
+- **Binary:** `/Users/ormastes/simple/bin/release/aarch64-apple-darwin-macho/simple` (sha256 `cc3b1e9086a406a59ee5a683fa261084fe9df43a4cd8572265b63ae971c983fb`)
+- **Checks:**
+  - `sh test/01_unit/scripts/macos_deploy_slot_contract_test.shs`: **PASS: 18 macOS deploy-slot contract checks** (`19s`, rc=0)
+  - `sh scripts/check/check-deployed-simple-runnable.shs --bin "$SIMPLE_BIN"`: **PASS** (1 invocation executed, `24s`, rc=0)
+  - `SIMPLE_FILE_WORKERS=1 SIMPLE_LIB=src "$SIMPLE_BIN" test --no-db test/01_unit/compiler/frontend/unsafe_inline_body_parser_spec.spl test/01_unit/compiler/driver/macos_deploy_slot_canonical_source_contract_spec.spl`:
+    - `test/01_unit/compiler/frontend/unsafe_inline_body_parser_spec.spl`: **5 passed, 0 failed** (`129784ms`)
+    - `test/01_unit/compiler/driver/macos_deploy_slot_canonical_source_contract_spec.spl`: **2 passed, 0 failed** (`45944ms`)
+    - Total: **7/7 PASS**, `136.14s` wall, max RSS `4,971,298,816` bytes
+- **Disposition:** `fixed`, closed (`2026-12-17`).
