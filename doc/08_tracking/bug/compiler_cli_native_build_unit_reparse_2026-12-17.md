@@ -43,8 +43,14 @@ so far in the unit):
 
 A non-target's after-load tail stays at 6-30 ms at every `cached`. The only
 step a target runs there and a non-target skips is the typecheck receipt
-(`elif not hir_stream_interface_only`). Parse is not the growing term: the
-per-unit parse phase is 35-97 s (300 s only in the first unit).
+(`elif not hir_stream_interface_only`). The parse phase was not split per
+unit in the late units (h12 HIR starts at elapsed 242 s), so its share there
+is not measured.
+
+**Goal status: not met by this fix alone.** The typecheck tail is 225-313 s
+of a ~900-1,084 s late-unit HIR phase. With it removed, a late unit is still
+about 700-800 s of HIR, dominated by interface loads, so the row will very
+likely still time out.
 
 ## Root cause
 
@@ -101,10 +107,20 @@ the driver). Built with the boot-s7 seed lane that builds Stage 2 (seed
 | 500, 20 (`both`) | 16.9 s | 2.9 s | 3.80 GB (one run) |
 | 1850, 66 | 198.7 s (3.0 s / target) | 8.2 s (0.12 s / target) | 4.15 GB / 3.76 GB |
 
-The 500-row `both` run compared every receipt: 0 mismatches. Those targets
-had no receipt errors, so the exact table equality rests on the spec. The
-after path registered 1,847 modules once (1 rebuild); the before path
-registered about 66 x 925.
+The 500-row `both` run compared every receipt: 0 mismatches (those receipts
+had no errors). Mode `tables` compares the six index tables with a fresh full
+registration at every target: 0 mismatches at 10 sync points over 26,030
+entries (300 rows). The after path registered 1,847 modules once (1 rebuild);
+the before path registered about 66 x 925.
+
+Memory. Registration outside a transient scope keeps its scratch: 1,850 rows
+retain 882 MB on the after path whether a unit has 1, 2 or 66 targets (about
+0.48 MB per registered module; the table itself is 26,030 entries). The
+before path retains about 15 MB per target (305 MB for 20 targets). Late units
+(64 targets) therefore peak lower (3.76 vs 4.15 GB). **A unit with few targets
+over a large closure peaks higher** (about +0.9 GB at 1,850 loads). That is an
+open regression risk: either register inside a scope and promote only the new
+table rows, or arm the index only after a few targets.
 
 The probe models only the typecheck receipt. In h12 that tail cost 225-313 s
 per worker, out of 900-1,084 s of HIR. The probe predicts that tail falls to
@@ -112,22 +128,21 @@ about 8 s per unit.
 
 ## Answers to the open questions
 
-- **`parses=` per unit is mostly TLDR stub parses, not source re-parses.**
-  `module_surface_from_tldr_v1` parses each summary's interface stub
-  (`parse_and_build_module`), and `flat_parse_module_body_calls` counts it.
-  In h12, `summaries=1844` and `parses=1845`, while real source parses equal
-  frontend-cache misses (159). Stub parses are small; the parse phase stayed
-  35-97 s per unit.
+- **`parses=` per unit: unexplained.** `module_surface_from_tldr_v1` parses each
+  summary's stub (`parse_and_build_module`), so stub parses are a candidate.
+  One h12 worker shows `summaries=1844 parses=1845`, but other units show
+  186->446, 316->563 and 125->446, and the other h12 worker shows
+  1834->1796. So `parses` is not simply summaries. Not proven; the next step is
+  to count `flat_parse_module_body_calls()` around `module_surface_from_tldr_v1`.
 - **Why 486 modules have `no-summary-surface`.** The printed reason is only
   the default. 138 of the 486 carry producer fallback rows: 61
   `unsupported:` (for example `pub(package)`), 54 `conditional:` (`@when` /
   `@else` / `@end`), and 23 `reexport:`. The other 348 have clean summaries on
-  disk. Their stub fails closed in `module_surface_tldr_stub_source_v1`,
-  mostly because a non-extern `fn` has no `->`: an untyped fn's return type
-  comes from its body, which the summary does not carry (for example
-  `fn print_cli_help():` in `app.cli.cli_helpers`). The other causes are cfg
-  attributes on a decl and stub parse errors. These modules are source-loaded
-  in every unit, but they cost frontend-cache hits, not re-parses.
+  disk, so `module_surface_from_tldr_v1` must be returning None for them. The
+  candidate rules in `module_surface_tldr_stub_source_v1` (not counted per
+  module): a non-extern `fn` with no `->` (its return type comes from the
+  body), a cfg attribute on a decl, and a stub parse error. The real
+  `fact_reason` is never logged; logging it is the cheap next step.
 - **Re-export modules** fall back because the producer emits
   `fallback|reexport:` for `export ... from` / `export use`. Resolving through
   the target's summary is still open.
@@ -144,6 +159,12 @@ about 8 s per unit.
 
 ## What remains
 
+- The loop wiring has not run in a real native-build. The driver change
+  compiles on the seed llvm lane (a probe importing
+  `driver_hir_pipeline_lowering` built 1,068 modules clean), not on Stage 2.
+  Each streaming phase now ends with `[hir-project-index] registrations=
+  rebuilds= pending_applied= layered= fallback=`. If `rebuilds` is close to
+  the target count, or `layered=0`, the fix is a no-op there.
 - Verify on a Stage 2 rebuilt from this source (the driver is compiled in:
   `compiler__types__type_infer__inference_control__HmInferContext.register_project_type_methods`
   is a symbol of the boot-s7 Stage 2, `c72dc8e37a7c`).

@@ -9,6 +9,8 @@
 #              (full project registration per receipt, the pre-fix path)
 #   mode new:  index.sync_v1(project) + the receipt through index.layer_v1()
 #   mode both: runs both per target and counts receipt mismatches
+#   mode tables: per target, compares the six index tables with a fresh full
+#              registration of the same project (sorted-row signatures)
 #
 # Build on the lane that builds Stage 2 (seed with the llvm feature):
 #   SIMPLE_LIB=src SIMPLE_BOOTSTRAP=1 SIMPLE_NATIVE_BUILD_RUST=1 <seed> \
@@ -23,6 +25,9 @@ use compiler.hir.hir_types.{HirModule}
 use compiler.driver.driver_mir_shard_hir_residency_v1.{hir_module_interface_only_v1}
 use compiler.driver.hir_typecheck_consumer_v1.{collect_module_fn_value_receipt_v1}
 use compiler.types.type_infer.project_type_index_v1.{HmProjectTypeIndexV1}
+use compiler.types.type_infer_types.{HmInferContext, HmProjectTypeLayerV1}
+use compiler.types.type_infer.inference_control.*
+use compiler.hir.hir_types.{HirType}
 use std.nogc_sync_mut.io_runtime.{file_read, get_args, list_dir}
 use std.nogc_sync_mut.time_prim.{time_now_unix_micros}
 use std.nogc_async_mut.sffi.transient.{transient_scope_begin, transient_scope_end}
@@ -48,6 +53,45 @@ fn decode_entry(path: text) -> HirModule?:
 # runs every receipt inside one, driver_streaming_typecheck_receipt_scoped_v1).
 fn receipt_sig(errors: [text], messages: [text]) -> i64:
     hash_text(errors.join("\n") + "\n--\n" + messages.join("\n")) + errors.len() * 1000003
+
+fn rows_sig(rows: [text]) -> text:
+    val sorted = rows.sort()
+    val h = hash_text(sorted.join("\n"))
+    "{sorted.len()}:{h}"
+
+fn bool_rows(d: Dict<text, bool>) -> [text]:
+    var rows: [text] = []
+    for k in d.keys():
+        rows.push("{k}={d[k]}")
+    rows
+
+fn i64_rows(d: Dict<text, i64>) -> [text]:
+    var rows: [text] = []
+    for k in d.keys():
+        rows.push("{k}={d[k]}")
+    rows
+
+fn ty_rows(d: Dict<text, HirType>) -> [text]:
+    var rows: [text] = []
+    for k in d.keys():
+        rows.push("{k}={d[k].kind}")
+    rows
+
+fn layer_sig(l: HmProjectTypeLayerV1) -> text:
+    [rows_sig(bool_rows(l.declared_type_methods)), rows_sig(i64_rows(l.declared_type_method_symbols)),
+        rows_sig(ty_rows(l.declared_type_fields)), rows_sig(bool_rows(l.loaded_owner_modules)),
+        rows_sig(bool_rows(l.declared_enum_variants)), rows_sig(bool_rows(l.declared_enums_known))].join("|")
+
+fn full_sig(project: Dict<text, HirModule>) -> text:
+    var c = HmInferContext.with_builtins()
+    c.register_project_type_methods(project)
+    [rows_sig(bool_rows(c.declared_type_methods)), rows_sig(i64_rows(c.declared_type_method_symbols)),
+        rows_sig(ty_rows(c.declared_type_fields)), rows_sig(bool_rows(c.loaded_owner_modules)),
+        rows_sig(bool_rows(c.declared_enum_variants)), rows_sig(bool_rows(c.declared_enums_known))].join("|")
+
+fn table_entries(l: HmProjectTypeLayerV1) -> i64:
+    l.declared_type_methods.len() + l.declared_type_method_symbols.len() + l.declared_type_fields.len() +
+        l.loaded_owner_modules.len() + l.declared_enum_variants.len() + l.declared_enums_known.len()
 
 fn main() -> i64:
     val args = get_args()
@@ -85,6 +129,8 @@ fn main() -> i64:
     var new_us: i64 = 0
     var targets = 0
     var mismatches = 0
+    var table_mismatches = 0
+    val rss_before_kib = status_kib("VmRSS:")
     var receipt_errors = 0
     var row = 0
     while row < n_entries:
@@ -94,6 +140,15 @@ fn main() -> i64:
             targets = targets + 1
             val target: HirModule = fulls[k]
             var old_sig: i64 = 0
+            if mode == "tables":
+                index.sync_v1(project)
+                val scoped3 = transient_scope_begin()
+                val same = layer_sig(index.layer_v1()) == full_sig(project)
+                if scoped3:
+                    val _ended3 = transient_scope_end()
+                if not same:
+                    table_mismatches = table_mismatches + 1
+                    print "TABLE-MISMATCH row={row}"
             if mode == "old" or mode == "both":
                 val t1 = time_now_unix_micros()
                 val scoped = transient_scope_begin()
@@ -117,5 +172,8 @@ fn main() -> i64:
                     print "MISMATCH target={target.name}"
         project["{ifaces[k].name}#{row}"] = ifaces[k]
     val hwm = status_kib("VmHWM:")
+    val rss_after_kib = status_kib("VmRSS:")
+    val entries_now = table_entries(index.layer_v1())
+    print "[pti-probe] tables mismatches={table_mismatches} entries={entries_now} rss_delta_kib={rss_after_kib - rss_before_kib}"
     print "[pti-probe] mode={mode} distinct={fulls.len()} entries={n_entries} targets={targets} decode_s={decode_us / 1000000} old_ms={old_us / 1000} new_ms={new_us / 1000} registrations={index.registrations} rebuilds={index.rebuilds} pending_applied={index.pending_applied} mismatches={mismatches} receipt_errors={receipt_errors} vmhwm_kib={hwm}"
     0

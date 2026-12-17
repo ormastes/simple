@@ -684,9 +684,10 @@ Traps:
   (targets x closure). Non-target rows skip the receipt and stay at ms.
 - Now `HmProjectTypeIndexV1` (`src/compiler/30.types/type_infer/project_type_index_v1.spl`) registers each
   module once; receipts read it through `HmInferContext.project_layer`. Sync happens outside the receipt
-  scope at transient state 0. `SIMPLE_HIR_PROJECT_TYPE_INDEX=0` restores the old path.
-- `[frontend-cache] parses=` counts TLDR interface-stub parses (`module_surface_from_tldr_v1`), so it tracks
-  `summaries=`, not source re-parses; real source parses = frontend-cache misses.
+  scope at transient state 0. `SIMPLE_HIR_PROJECT_TYPE_INDEX=0` restores the old path. The streaming phase
+  logs `[hir-project-index] registrations= rebuilds= layered= fallback=`.
+- Memory trap: registration outside a scope keeps about 0.48 MB of scratch per module (882 MB at 1,850
+  loads). Late units still peak lower than before; a unit with few targets over a large closure peaks higher.
 - The largest remaining late-unit term is interface HIR loads (about 1,850 per unit, about 0.28 s each; each
   decodes all bodies, then drops them).
 - Bug: `doc/08_tracking/bug/compiler_cli_native_build_unit_reparse_2026-12-17.md`. Spec:
