@@ -1,0 +1,85 @@
+# Purpose and audience: coverage-closure unit for bug
+# simple_web_html_layout_renderer_layout_paint_coverage_gap_2026-08-07 (U4.5,
+# paint_primitives.spl). Pins the basic framebuffer writers with arithmetic
+# oracles on tiny ARGB buffers: single-pixel put, clear, clip intersection,
+# clipped rect fill and the constant-colour opacity row blend.
+# @req REQ-SSPEC-BROWSER_ENGINE
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_paint_primitives.spl 1%
+# @tag: unit, browser_engine, paint, raster, coverage_closure
+
+use std.spec.{describe, it, expect}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_primitives.{
+    ClipRect, fb_put, fb_clear, clip_intersect, fb_rect_clip, fb_fill_rows_const,
+    fb_blend_const_row_opacity
+}
+
+val WHITE: u32 = 0xFFFFFFFFu32
+val RED: u32 = 0xFFFF0000u32
+val BLACK: u32 = 0xFF000000u32
+
+fn _fb(n: i32) -> [u32]:
+    var out: [u32] = []
+    var i = 0
+    while i < n:
+        out.push(WHITE)
+        i = i + 1
+    out
+
+fn _count(fb: [u32], color: u32) -> i32:
+    var n = 0
+    for p in fb:
+        if p == color:
+            n = n + 1
+    n
+
+describe "paint primitives framebuffer writers":
+    it "fb_put writes inside the buffer and ignores out-of-range coordinates":
+        var fb = _fb(16)
+        fb_put(fb, 4, 4, 1, 2, RED)
+        expect(fb[2 * 4 + 1]).to_equal(RED)
+        fb_put(fb, 4, 4, 4, 0, RED)
+        fb_put(fb, 4, 4, 0, 4, RED)
+        fb_put(fb, 4, 4, -1, 0, RED)
+        fb_put(fb, 4, 4, 0, -1, RED)
+        expect(_count(fb, RED)).to_equal(1)
+
+    it "fb_clear overwrites every pixel":
+        var fb = _fb(12)
+        fb_clear(fb, RED)
+        expect(_count(fb, RED)).to_equal(12)
+
+    it "clip_intersect keeps the tighter edge on each side":
+        val c = clip_intersect(ClipRect(x0: 0, y0: 0, x1: 10, y1: 10), 2, 3, 20, 7)
+        expect(c.x0).to_equal(2)
+        expect(c.y0).to_equal(3)
+        expect(c.x1).to_equal(10)
+        expect(c.y1).to_equal(7)
+
+    it "fb_rect_clip fills only the part inside both the buffer and the clip":
+        val fb = _fb(36)
+        val clip = ClipRect(x0: 2, y0: 1, x1: 5, y1: 4)
+        val out = fb_rect_clip(fb, 6, 6, -3, 0, 20, 20, RED, clip)
+        expect(_count(out, RED)).to_equal(9)
+        expect(out[1 * 6 + 2]).to_equal(RED)
+        expect(out[3 * 6 + 4]).to_equal(RED)
+        expect(out[1 * 6 + 1]).to_equal(WHITE)
+        expect(out[4 * 6 + 2]).to_equal(WHITE)
+
+    it "fb_fill_rows_const fills the half-open rect and ignores an empty one":
+        val fb = _fb(16)
+        val out = fb_fill_rows_const(fb, 4, 1, 1, 3, 3, RED)
+        expect(_count(out, RED)).to_equal(4)
+        val none = fb_fill_rows_const(fb, 4, 2, 2, 2, 3, RED)
+        expect(_count(none, RED)).to_equal(0)
+
+    it "fb_blend_const_row_opacity blends black over white at 50 percent and guards bad spans":
+        val fb = _fb(8)
+        val out = fb_blend_const_row_opacity(fb, 2, 3, BLACK, 50)
+        expect(out[1]).to_equal(WHITE)
+        expect(out[2]).to_equal(0xFF7F7F7Fu32)
+        expect(out[4]).to_equal(0xFF7F7F7Fu32)
+        expect(out[5]).to_equal(WHITE)
+        val empty = fb_blend_const_row_opacity(fb, 2, 0, BLACK, 50)
+        expect(_count(empty, WHITE)).to_equal(8)
+        val off = fb_blend_const_row_opacity(fb, 99, 3, BLACK, 50)
+        expect(_count(off, WHITE)).to_equal(8)
