@@ -1,6 +1,6 @@
 # A spec doing several bcrypt KDF derivations aborts the test child with rc=255 and NO verdict
 
-Status: OPEN (P2)
+**Status:** VERIFICATION PENDING — seed passes multi-derivation & bounded-run specs, but Stage-3 `simple-p3` lacks `test` CLI (`CORE-E-OPTIONAL-TOOL`) and compiled native 10x KDF ELF retains `23,151,648 KiB` Max RSS (`carbon-p2w6`, 2026-12-18).
 Status re-verified 2026-08-17 by source inspection (triage shard 00).
 
 - **Filed:** 2026-08-08
@@ -96,3 +96,13 @@ reproduced from this lane.
   re-emit-verdict-last), but that addresses buried verdicts, not the
   silent-rc=255 abort path; the "child must always emit a verdict" requirement
   above remains the open ask.
+
+## 2026-12-18 ARM64 Native & Stage-3 Verification (`carbon-p2w6`, `linux_aarch64`)
+
+- **Seed interpreter (`simple-seed-tip`):**
+  - `test/01_unit/lib/terminal/credential_kdf_multi_derivation_spec.spl`: `3/3` PASS (`130571ms`)
+  - `test/01_unit/lib/terminal/credential_key_full_width_spec.spl`: `1/1` PASS (`21807ms`)
+  - `test/01_unit/lib/terminal/credential_kdf_passphrase_distinct_spec.spl`: `1/1` PASS (`43558ms`)
+  - `test/01_unit/app/test_runner_new/bounded_run_classification_spec.spl`: `8/8` PASS (`224ms`)
+- **Stage-3 slim-core CLI (`simple-p3`):** `simple-p3 test` exits `2` (`CORE-E-OPTIONAL-TOOL: optional command 'test' is not installed in this slim-core binary`); `simple-p3 run src/app/test_runner_new/main.spl --help` timed out at `45s` (`rc=124`) in 847-module JIT source closure.
+- **Native ARM64 ELF probe (Stage-2 `9320c88e` `--backend llvm`):** compiled binary executing 10 cost-4 `credential_derive_key` calls returned `B7_NATIVE_OK count=10 width=32` (`rc=0`, `1:39.69` wall, `99.69s` CPU) while retaining **`23,151,648 KiB` (~22.1 GiB) Max RSS** (`5,882,419` minor faults) in no-GC native mode — demonstrating the native OOM/abort hazard under smaller RAM caps. Held `verification_pending`.

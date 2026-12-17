@@ -1,7 +1,7 @@
 # simple_compiler_select promotes a stage-2 binary with no `run` subcommand (and segfaults twice on the way)
 
 - **Date:** 2026-08-06
-- **Status:** OPEN — needs a bootstrap / compiler-deployment owner
+- **Status:** CLOSED — fixed and verified on `linux_aarch64` (2026-12-18, `carbon-p2w6`)
 - **Found by:** guard-wiring fail-open follow-up (`6ad2cda325c`), while making
   `check-riscv-fpga-sidecar-contract.shs` report its failures instead of dying
   silently.
@@ -164,4 +164,13 @@ assume `run` exists. Adding `run` to the bootstrap CLI is a real
 feature addition affecting the bootstrap-deployment lane, explicitly
 filed as "needs a bootstrap/compiler-deployment owner" rather than a
 guard-script fix. Out of this lane's scope. Leaving OPEN.
+
+## 2026-12-18 Fix & Closure (`carbon-p2w6`, `linux_aarch64`)
+
+Closed at `CODE_SHA=b32712e0ec762c765d3f6b4bffde08c02d2d9143`:
+
+- Updated `scripts/lib/simple-compiler-select.shs`: defaulted `_scs_storage_root` to `${SIMPLE_WORKTREE_STORAGE_ROOT:-${TMPDIR:-/tmp}}`, raised `SIMPLE_COMPILER_PROBE_TIMEOUT` to `60`s (Stage-3 `simple-p3` cold compile takes ~43.6s), added SCV repo-context fallback on `test/04_smoke/bootstrap_hello_world.spl --source test/04_smoke --threads 2`, and fixed `simple_compiler_can_run` probe to `fn main() -> i64:`.
+- Updated `scripts/qemu/check_simpleos_riscv_telnet_serial.shs:76` to pass `--require-run`.
+- Added behavior prevention spec `test/01_unit/scripts/simple_compiler_select_behavior_spec.spl` (3/3 PASS) and expanded `test/01_unit/scripts/compiler_select_require_run_spec.spl` (2/2 PASS).
+- Verified `--self-test` (`PASS -- 4 discrimination(s) checked`), `simple_runtime_provenance_selection_test.shs` (without `SIMPLE_WORKTREE_STORAGE_ROOT`), `simpleos_matrix_inventory_test.shs` (10 cases), `simpleos_server_payload_compiler_admission_test.shs`, and Stage-2 `9320c88e` + Stage-3 `simple-p3` `--require-run` (`rc=0`).
 

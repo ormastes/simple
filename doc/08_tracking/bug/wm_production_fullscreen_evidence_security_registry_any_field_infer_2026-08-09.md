@@ -4,7 +4,9 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status: FIX LANDED (2026-08-09), commit `7fa2d06aaa8`.** Genuine compiler
+**Status:** VERIFICATION PENDING — fix `7fa2d06aaa8` landed in `src/compiler_rust/**`; retained-perf selftest passes (`rc=0`), live fullscreen WM verification remains blocked by Cargo rebuild + `DISPLAY`/`WAYLAND_DISPLAY` (`carbon-p2w6`, 2026-12-18).
+
+**Historical Status: FIX LANDED (2026-08-09), commit `7fa2d06aaa8`.** Genuine compiler
 defect, not environmental. Reproduced deterministically on 2026-08-09.
 Fix: `security_registry_sdn_from_sources` now skips (continues past) a file
 its isolated single-file lowering pass can't resolve, instead of hard-
@@ -168,4 +170,10 @@ Skipped from this row-order pass: primary file/fix surface is the Rust seed
 (`src/compiler_rust/**`) or otherwise not exercisable/fixable from this
 pure-Simple, non-Codex lane within the triage budget. Not reproduced or
 re-diagnosed this pass; left OPEN as-is.
+
+## 2026-12-18 Verification Update (`carbon-p2w6`, `linux_aarch64`)
+
+- Verified `sh scripts/check/check-wm-production-fullscreen-evidence.shs --self-test-retained-perf-receipt` PASS (`rc=0`).
+- Live WM fullscreen check remains blocked on headless ARM64 without Cargo bootstrap/app rebuild or `DISPLAY`/`WAYLAND_DISPLAY`.
+- Updated `doc/08_tracking/bug/db/wm_production_fullscreen_evidence_security_registry_any_field_infer_2026-08-09.sdn`: replaced unsupported `toolchain=rust_seed` scope selector with canonical `host_os`/`host_arch`/`execution`/`stage` selectors and recorded explicit acceptance criteria + blocker (`CODE_SHA=b32712e0ec762c765d3f6b4bffde08c02d2d9143`). Held `verification_pending`.
 

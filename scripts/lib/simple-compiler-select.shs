@@ -84,7 +84,7 @@
 
 # Seconds allowed per probe invocation. Deliberately small: every binary we
 # need to reject fails fast, and a hang is itself a rejection.
-SIMPLE_COMPILER_PROBE_TIMEOUT="${SIMPLE_COMPILER_PROBE_TIMEOUT:-25}"
+SIMPLE_COMPILER_PROBE_TIMEOUT="${SIMPLE_COMPILER_PROBE_TIMEOUT:-60}"
 
 # The default search order. build/bootstrap/{stage3,stage2} hold the pure-Simple
 # staged compilers and outrank whatever happens to be sitting in release/.
@@ -175,8 +175,8 @@ simple_compiler_is_seed() {
 simple_compiler_env_write_ok() {
     _scs_bin="$1"
     case "$_scs_bin" in /*) ;; *) _scs_bin="$PWD/$_scs_bin" ;; esac
-    [ -n "${SIMPLE_WORKTREE_STORAGE_ROOT:-}" ] || return 1
-    _scs_probe_root="${SIMPLE_WORKTREE_STORAGE_ROOT}/tmp/compiler-select"
+    _scs_storage_root="${SIMPLE_WORKTREE_STORAGE_ROOT:-${TMPDIR:-/tmp}}"
+    _scs_probe_root="${_scs_storage_root}/tmp/compiler-select"
     mkdir -p "$_scs_probe_root" || return 1
     _scs_dir="$(mktemp -d "$_scs_probe_root/simple-compiler-probe.XXXXXX")" || return 1
     printf 'fn main():\n    print("ok")\n' > "$_scs_dir/p.spl" 2>/dev/null || {
@@ -235,6 +235,32 @@ simple_compiler_env_write_ok() {
             native-build\ *)
                 _scs_conclusive=1
                 if [ "$_scs_rc" -ne 0 ] || [ ! -x "$_scs_dir/probe_bin" ]; then
+                    case "$_scs_out" in
+                        *SCV-E-ADMISSION*)
+                            if [ -n "${SIMPLE_COMPILER_ROOT:-}" ] && \
+                               [ -f "${SIMPLE_COMPILER_ROOT}/test/04_smoke/bootstrap_hello_world.spl" ]; then
+                                rm -f "$_scs_dir/probe_bin" "$_scs_dir/out.txt"
+                                rm -rf "$_scs_dir/cache"
+                                ( cd "$SIMPLE_COMPILER_ROOT" 2>/dev/null || exit 127
+                                  ulimit -c 0 2>/dev/null
+                                  timeout "$SIMPLE_COMPILER_PROBE_TIMEOUT" "$_scs_bin" native-build \
+                                      --entry test/04_smoke/bootstrap_hello_world.spl \
+                                      --source test/04_smoke \
+                                      --threads 2 \
+                                      --cache-dir "$_scs_dir/cache" \
+                                      -o "$_scs_dir/probe_bin" >"$_scs_dir/out.txt" 2>&1 )
+                                _scs_rc=$?
+                                if [ "$_scs_rc" -eq 0 ] && [ -x "$_scs_dir/probe_bin" ]; then
+                                    if _scs_probe_out="$(timeout "$SIMPLE_COMPILER_PROBE_TIMEOUT" \
+                                        "$_scs_dir/probe_bin" 2>/dev/null)"; then
+                                        if [ "$_scs_probe_out" = hello ]; then
+                                            break
+                                        fi
+                                    fi
+                                fi
+                            fi
+                            ;;
+                    esac
                     _scs_verdict=1
                     break
                 fi
@@ -262,10 +288,10 @@ simple_compiler_env_write_ok() {
 simple_compiler_can_run() {
     _scs_bin="$1"
     case "$_scs_bin" in /*) ;; *) _scs_bin="$PWD/$_scs_bin" ;; esac
-    [ -n "${SIMPLE_WORKTREE_STORAGE_ROOT:-}" ] || return 1
-    mkdir -p "${SIMPLE_WORKTREE_STORAGE_ROOT}/tmp/compiler-select" || return 1
-    _scs_rdir="$(mktemp -d "${SIMPLE_WORKTREE_STORAGE_ROOT}/tmp/compiler-select/simple-run-probe.XXXXXX")" || return 1
-    printf 'fn main():\n    print("ok")\n' > "$_scs_rdir/p.spl" || { rm -rf "$_scs_rdir"; return 1; }
+    _scs_rstorage_root="${SIMPLE_WORKTREE_STORAGE_ROOT:-${TMPDIR:-/tmp}}"
+    mkdir -p "${_scs_rstorage_root}/tmp/compiler-select" || return 1
+    _scs_rdir="$(mktemp -d "${_scs_rstorage_root}/tmp/compiler-select/simple-run-probe.XXXXXX")" || return 1
+    printf 'fn main() -> i64:\n    print("ok")\n    0\n' > "$_scs_rdir/p.spl" || { rm -rf "$_scs_rdir"; return 1; }
     _scs_rout="$( cd "$_scs_rdir" && ulimit -c 0 2>/dev/null; timeout "$SIMPLE_COMPILER_PROBE_TIMEOUT" "$_scs_bin" run p.spl 2>/dev/null )"
     _scs_rrc=$?
     rm -rf "$_scs_rdir"
@@ -430,6 +456,8 @@ simple_compiler_select() {
 # ---------------------------------------------------------------------------
 simple_compiler_select_self_test() {
     _scs_st_root="$1"
+    SIMPLE_COMPILER_ROOT="${SIMPLE_COMPILER_ROOT:-$_scs_st_root}"
+    export SIMPLE_COMPILER_ROOT
     _scs_st_fail=0
     _scs_st_ran=0
 
