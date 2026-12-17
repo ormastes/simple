@@ -634,8 +634,7 @@ reassigned `var` tuple, and an early return inside the loop.
 **Still open.**
 - Struct temporaries (`Capacity(..)` in `text_byte_buffer`, ~80 B/call).
 - Runtime-built tuples (`terminal_get_size`).
-- Cross-module tuple callees: the fresh set is per module, so their results
-  still leak.
+- ~~Cross-module tuple callees~~: fixed 2026-12-17, see below.
 
 ### 2026-12-15 (later): runtime-built terminal-size tuple no longer allocated per call (C runtime)
 
@@ -781,3 +780,42 @@ built from this change.
 
 Still slow: the 2M `char_from_code` loop takes 6.7 s at flag 3 against 1.5 s
 at flag 0 (filed separately).
+
+
+### 2026-12-17: cross-module tuple callees dropped at stage 3
+
+The fresh-tuple set was computed per module (`compute_fresh_struct_returns_v1`
+resets it), and the entry module lowers before the modules it imports, so a
+destructured `xpair(i)` from another module leaked its block and slots.
+
+- `prescan_fresh_rc_tuple_returns_v1` (`returned_struct_free_v1.spl`, called
+  from `prescan_module_struct_names`) runs the same analysis for every module
+  of the closure before any module lowers. It swaps in that module's own
+  symbol table and module id, and honours its stand-downs (aop, mock,
+  verification capture, `free_returned_structs`). The facts live in
+  `xmod_fresh_rc_tuple_returns`, which is never reset per module.
+- `compute_fresh_rc_tuple_returns_v1` merges them. A link name whose analysis
+  failed in any module (`xmod_rc_tuple_bad`) or locally is never admitted.
+- The opt-in prelower object cache (`SIMPLE_NATIVE_PRELOWER_CACHE=1`) keys
+  most dependencies on their interface only, but the caller's object now
+  depends on a callee's body. It is refused at flag 3
+  (`driver_native_prelower_build_admissible_v1`). The default post-MIR cache
+  keys on the caller's lowered MIR, so it already sees the change.
+- Covers the whole-closure MIR lanes. The PM3 unit lane resolves imports
+  through surfaces with no HIR, so it still leaks there.
+
+Peak RSS at flag 3, `val (x, y) = xpair(i)` with `xpair` in another module:
+
+| iterations | before | after |
+|---|---|---|
+| 200k | 57.9 MB | 1.80 MB |
+| 2M | 352.0 MB | 1.79 MB |
+
+Spec: `test/01_unit/compiler/mir/native_rc_level3_tuple_xmod_spec.spl`.
+Fixture: `test/fixtures/native_rc_level3_tuple_xmod/` (`main.spl` +
+`provider.spl`). Besides the fresh callees it keeps a passthrough `xid`, a
+callee with one non-literal branch, a callee returning a module-level tuple,
+and a same-named non-fresh local `twin` alive. Its output is identical at
+flags 0 and 3. All eight `native_rc_level3*` fixtures pass under
+MallocScribble + MallocGuardEdges on a Stage 2 compiler built from this
+change.
