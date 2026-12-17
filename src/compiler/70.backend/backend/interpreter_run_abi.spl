@@ -1683,6 +1683,63 @@ fn interpreter_abi_owner_module(owner: text) -> text:
     if owner.starts_with("std."): return "lib." + owner.substring(4)
     owner
 
+fn _interp_norm_array_index(index: i64, length: i64) -> i64:
+    """Normalize negative array index and return -1 if out of bounds."""
+    var idx = index
+    if idx < 0:
+        idx = idx + length
+    if idx < 0 or idx >= length:
+        return -1
+    idx
+
+fn _interp_typed_bytes_le_abi(name: text, args: [Value], width: i64) -> Result<Value, BackendError>:
+    """Read a 1-, 4-, or 8-byte little-endian integer from a byte array."""
+    if args.len() != 2:
+        return Err(BackendError.runtime_error(name + " expects 2 arguments", None))
+    val idx = match args[1]:
+        case Value.Int(v): v
+        case _: return Err(BackendError.type_error(name + " index must be integer", None))
+    match args[0]:
+        case Value.Array(items):
+            val start = _interp_norm_array_index(idx, items.len())
+            if start < 0 or start + width > items.len():
+                return Ok(Value.Int(0))
+            if width == 1:
+                match items[start]:
+                    case Value.Int(b): return Ok(Value.Int(b & 255))
+                    case _: return Ok(Value.Int(0))
+            var acc: i64 = 0
+            var k = width - 1
+            while k >= 0:
+                val byte_val = match items[start + k]:
+                    case Value.Int(b): b & 255
+                    case _: 0
+                acc = (acc << 8) | byte_val
+                k = k - 1
+            Ok(Value.Int(acc))
+        case _:
+            Ok(Value.Int(0))
+
+fn _interp_typed_words_at_abi(name: text, args: [Value], mask32: bool) -> Result<Value, BackendError>:
+    """Read a 32-bit masked or 64-bit integer word from a typed word array."""
+    if args.len() != 2:
+        return Err(BackendError.runtime_error(name + " expects 2 arguments", None))
+    val idx = match args[1]:
+        case Value.Int(v): v
+        case _: return Err(BackendError.type_error(name + " index must be integer", None))
+    match args[0]:
+        case Value.Array(items):
+            val pos = _interp_norm_array_index(idx, items.len())
+            if pos < 0:
+                return Ok(Value.Int(0))
+            match items[pos]:
+                case Value.Int(w):
+                    Ok(Value.Int(if mask32: w & 4294967295 else: w))
+                case _:
+                    Err(BackendError.type_error(name + " element must be integer", None))
+        case _:
+            Ok(Value.Int(0))
+
 fn interpreter_run_abi(name: text, owner: text, external: bool, args: [Value], program_args: [text]) -> Result<Value, BackendError>?:
     interpreter_run_abi_typed(name, owner, external, args, program_args, false)
 
@@ -2007,6 +2064,19 @@ fn interpreter_run_abi_typed(name: text, owner: text, external: bool, args: [Val
         match args[0]:
             case Value.Array(_): return Some(Ok(Value.Unit))
             case _: return Some(Err(BackendError.runtime_error("rt_array_free expects an array, got " + args[0].type_name(), None)))
+    if (name == "rt_bytes_u8_at" or name == "rt_typed_bytes_u8_at" or
+            name == "rt_typed_bytes_u8_unchecked"):
+        return Some(_interp_typed_bytes_le_abi(name, args, 1))
+    if (name == "rt_bytes_u32_le_at" or name == "rt_typed_bytes_u32_le_at" or
+            name == "rt_typed_bytes_u32_le_unchecked"):
+        return Some(_interp_typed_bytes_le_abi(name, args, 4))
+    if (name == "rt_bytes_u64_le_at" or name == "rt_typed_bytes_u64_le_at" or
+            name == "rt_typed_bytes_u64_le_unchecked"):
+        return Some(_interp_typed_bytes_le_abi(name, args, 8))
+    if name == "rt_typed_words_u32_at" or name == "rt_typed_words_u32_unchecked":
+        return Some(_interp_typed_words_at_abi(name, args, true))
+    if name == "rt_typed_words_u64_at" or name == "rt_typed_words_u64_unchecked":
+        return Some(_interp_typed_words_at_abi(name, args, false))
     # Direct runtime dict membership check used by HIR SymbolTable scope lookup
     # (hir_symbol_table_methods.spl:12). Mirrors C rt_core_dict_has(rt_core_as_dict(d), k).
     if name == "rt_dict_contains":
