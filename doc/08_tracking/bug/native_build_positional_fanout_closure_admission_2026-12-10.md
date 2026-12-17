@@ -119,8 +119,8 @@ Reproduced with the seed-built Phase 1 of `349501741d2`
 236 s; the same build with `SIMPLE_FRONTEND_CACHE_DIR` set passed in 76 s and
 printed the expected output; `--entry-closure` passed in 15 s.
 
-Fix: that branch now binds a checkout-scoped default
-(`<machine cache>/native-build/<sha256(checkout)[0:16]>/<lane>/frontend`,
+Fix: that branch now binds the frontend parse cache default, anchored at the
+checkout root (`<checkout>/build/bootstrap/native_cache/<lane>/frontend`,
 `native_build_default_frontend_cache_dir_v1`) and publishes, failing loudly
 only when the env bind itself fails. Regression spec:
 `test/01_unit/app/cli/native_build_positional_frontend_cache_default_spec.spl`.

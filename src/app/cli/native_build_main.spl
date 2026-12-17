@@ -5378,22 +5378,27 @@ pub fn native_build_closure_ensure_published_for_shards_v1(args: [text]) -> bool
         # A plain `simple native-build hello.spl -o hello` (no --cache-dir, no
         # SIMPLE_NATIVE_BUILD_CACHE_DIR) binds no frontend cache dir. Skipping
         # publication here made every per-file pool child abort with
-        # SCV-E-ADMISSION inherited-closure-request-incomplete, so allocate a
-        # checkout-scoped default under the machine cache instead.
-        val fallback = native_build_default_frontend_cache_dir_v1(machine_cache_root(),
-            path_absolute("."), env_get("SIMPLE_CACHE_SCOPE") ?? "")
+        # SCV-E-ADMISSION inherited-closure-request-incomplete. Bind the
+        # frontend parse cache's own default, made absolute at the checkout
+        # root so every child resolves the same directory.
+        val cwd = path_absolute(".")
+        val checkout_root = compile_source_inventory_plain_checkout_v1(cwd)
+        val fallback = native_build_default_frontend_cache_dir_v1(
+            if checkout_root != "": checkout_root else: cwd,
+            env_get("SIMPLE_CACHE_SCOPE") ?? "")
         if not env_set("SIMPLE_FRONTEND_CACHE_DIR", fallback):
             eprint "error: native-build could not bind a frontend cache dir for the entry closure"
             return false
+        eprint "[frontend-cache] default dir={fallback}"
     native_build_coordinator_prepublish_closure_v1(args, fanout_needs)
 
-# Checkout-scoped frontend cache dir used when neither --cache-dir nor
-# SIMPLE_NATIVE_BUILD_CACHE_DIR/SIMPLE_FRONTEND_CACHE_DIR names one. Scoped by
-# the checkout path so concurrent worktrees never share a closure request.
-pub fn native_build_default_frontend_cache_dir_v1(cache_root: text, checkout: text, lane: text) -> text:
+# Frontend cache dir used when neither --cache-dir nor
+# SIMPLE_NATIVE_BUILD_CACHE_DIR/SIMPLE_FRONTEND_CACHE_DIR names one: the same
+# directory frontend_parse_cache_dir() defaults to, anchored at the checkout
+# root (it stays inside the worktree next to the HIR cache).
+pub fn native_build_default_frontend_cache_dir_v1(checkout_root: text, lane: text) -> text:
     val lane_name = if lane == "": "default" else: lane
-    val checkout_key = sha256_text("native-build-checkout-v1\n{checkout}").substring(0, 16)
-    "{cache_root}/native-build/{checkout_key}/{lane_name}/frontend"
+    "{checkout_root}/build/bootstrap/native_cache/{lane_name}/frontend"
 
 # Focused Stage3/Stage4 capsule child/link admission: validate an inherited
 # `SIMPLE_PARSE_CLOSURE_REQUEST` (or leave handoff empty when none was published)
