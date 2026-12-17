@@ -1,5 +1,7 @@
 # `d[k] ?? default` on a struct-valued Dict decodes the hit as an int (P1, verification_pending)
 
+Status: VERIFICATION_PENDING (P1)
+
 ## Facts
 - `src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl`, `NullCoalesce` lowering: the result type comes
   from the `??` annotation, which the flat native path often lacks, or from

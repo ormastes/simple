@@ -1,5 +1,7 @@
 # Native MIR rejects a lambda calling a fn declared inside the enclosing fn
 
+Status: VERIFICATION_PENDING (P3)
+
 Found 2026-12-17 (closeout1-l6-native) while verifying
 `native_struct_closure_capture_hang_2026-06-05`.
 
