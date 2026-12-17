@@ -938,6 +938,124 @@ pub fn rt_channel_try_recv(args: &[Value]) -> Result<Value, CompileError> {
     }
 }
 
+fn channel_checked_write_word(fn_name: &str, out_addr: i64, value: &Value) -> Result<(), CompileError> {
+    let word = match value {
+        Value::Int(v) => *v,
+        Value::Bool(b) => i64::from(*b),
+        Value::Nil => 0,
+        other => {
+            return Err(CompileError::Runtime(format!(
+                "{fn_name} cannot encode non-scalar value {} into out_ptr word in interpreter mode",
+                other.type_name()
+            )))
+        }
+    };
+    unsafe {
+        (out_addr as usize as *mut i64).write_unaligned(word);
+    }
+    Ok(())
+}
+
+fn channel_pop_checked_interp(fn_name: &str, args: &[Value], blocking: bool) -> Result<Value, CompileError> {
+    if args.len() != 2 {
+        return Err(CompileError::Runtime(format!(
+            "{fn_name} expects 2 arguments (channel_id, out_ptr)"
+        )));
+    }
+
+    let channel_id = match &args[0] {
+        Value::Int(id) => *id,
+        _ => {
+            return Err(CompileError::Runtime(format!(
+                "{fn_name} expects integer channel_id"
+            )))
+        }
+    };
+    let out_addr = match &args[1] {
+        Value::Int(addr) => *addr,
+        _ => {
+            return Err(CompileError::Runtime(format!(
+                "{fn_name} expects integer out_ptr address"
+            )))
+        }
+    };
+    if out_addr <= 0 {
+        return Ok(Value::Int(0));
+    }
+
+    let registry = get_concurrent_registry();
+    if registry.backend() != ConcurrentBackend::PureStd {
+        let value = if blocking {
+            registry.channel.channel_recv(channel_id)?
+        } else {
+            registry.channel.channel_try_recv(channel_id)?
+        };
+        return match value {
+            Value::Nil => {
+                let closed = registry.channel.channel_is_closed(channel_id).unwrap_or(true);
+                Ok(Value::Int(if blocking || closed { 0 } else { 2 }))
+            }
+            present => {
+                channel_checked_write_word(fn_name, out_addr, &present)?;
+                Ok(Value::Int(1))
+            }
+        };
+    }
+
+    let (rx_clone, closed) = {
+        let channels = CHANNELS.lock().unwrap();
+        let Some((tx, rx)) = channels.get(&channel_id) else {
+            return Ok(Value::Int(0));
+        };
+        (rx.clone(), tx.is_none())
+    };
+
+    let rx = rx_clone.lock().unwrap();
+    match rx.try_recv() {
+        Ok(value) => {
+            channel_checked_write_word(fn_name, out_addr, &value)?;
+            return Ok(Value::Int(1));
+        }
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => return Ok(Value::Int(0)),
+        Err(std::sync::mpsc::TryRecvError::Empty) => {
+            if closed {
+                return Ok(Value::Int(0));
+            }
+            if !blocking {
+                return Ok(Value::Int(2));
+            }
+        }
+    }
+
+    loop {
+        if simple_common::fault_detection::is_timeout_exceeded() {
+            return Err(CompileError::TimeoutExceeded {
+                timeout_secs: simple_common::fault_detection::timeout_limit_secs(),
+            });
+        }
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(value) => {
+                channel_checked_write_word(fn_name, out_addr, &value)?;
+                return Ok(Value::Int(1));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(Value::Int(0)),
+        }
+    }
+}
+
+/// Blocking receive from channel with explicit checked status:
+/// `0` = Closed/invalid/null out_ptr, `1` = Received into `*out_ptr`.
+pub fn rt_channel_recv_checked(args: &[Value]) -> Result<Value, CompileError> {
+    channel_pop_checked_interp("rt_channel_recv_checked", args, true)
+}
+
+/// Nonblocking receive from channel with explicit checked status:
+/// `0` = Closed/invalid/null out_ptr, `1` = Received into `*out_ptr`, `2` = Empty.
+pub fn rt_channel_try_recv_checked(args: &[Value]) -> Result<Value, CompileError> {
+    channel_pop_checked_interp("rt_channel_try_recv_checked", args, false)
+}
+
 /// Blocking receive from channel
 pub fn rt_channel_recv(args: &[Value]) -> Result<Value, CompileError> {
     let registry = get_concurrent_registry();
@@ -1243,6 +1361,70 @@ mod tests {
             rt_channel_send_checked(&[Value::Int(id), Value::Int(404)]).unwrap(),
             Value::Int(0)
         );
+    }
+
+    #[test]
+    fn checked_recv_and_try_recv_distinguish_present_empty_closed_and_null() {
+        clear_concurrency_registries();
+        let id = match rt_channel_new_bounded(&[Value::Int(3)]).expect("bounded channel") {
+            Value::Int(id) => id,
+            other => panic!("expected channel id, got {other:?}"),
+        };
+
+        let mut slot: i64 = 12345;
+        let slot_addr = (&mut slot as *mut i64) as usize as i64;
+
+        // Open empty nonblocking -> 2 without mutating slot
+        assert_eq!(
+            rt_channel_try_recv_checked(&[Value::Int(id), Value::Int(slot_addr)]).unwrap(),
+            Value::Int(2)
+        );
+        assert_eq!(slot, 12345);
+
+        // Null / invalid out_ptr or unknown channel -> 0
+        assert_eq!(
+            rt_channel_try_recv_checked(&[Value::Int(id), Value::Int(0)]).unwrap(),
+            Value::Int(0)
+        );
+        assert_eq!(
+            rt_channel_recv_checked(&[Value::Int(-999), Value::Int(slot_addr)]).unwrap(),
+            Value::Int(0)
+        );
+        assert_eq!(slot, 12345);
+
+        // Queue scalar 0 and -17, close channel, then drain FIFO
+        assert_eq!(
+            rt_channel_send_checked(&[Value::Int(id), Value::Int(0)]).unwrap(),
+            Value::Int(1)
+        );
+        assert_eq!(
+            rt_channel_send_checked(&[Value::Int(id), Value::Int(-17)]).unwrap(),
+            Value::Int(1)
+        );
+        rt_channel_close(&[Value::Int(id)]).unwrap();
+
+        assert_eq!(
+            rt_channel_try_recv_checked(&[Value::Int(id), Value::Int(slot_addr)]).unwrap(),
+            Value::Int(1)
+        );
+        assert_eq!(slot, 0);
+
+        assert_eq!(
+            rt_channel_recv_checked(&[Value::Int(id), Value::Int(slot_addr)]).unwrap(),
+            Value::Int(1)
+        );
+        assert_eq!(slot, -17);
+
+        // Closed + drained -> 0
+        assert_eq!(
+            rt_channel_try_recv_checked(&[Value::Int(id), Value::Int(slot_addr)]).unwrap(),
+            Value::Int(0)
+        );
+        assert_eq!(
+            rt_channel_recv_checked(&[Value::Int(id), Value::Int(slot_addr)]).unwrap(),
+            Value::Int(0)
+        );
+        assert_eq!(slot, -17);
     }
 }
 
