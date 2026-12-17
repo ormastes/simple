@@ -6178,7 +6178,20 @@ impl MirLowering:
                                         self.error_fatal("unsupported Result tuple payload element type: {self.result_tuple_rejected_element(found_payload_type)}", Some(scrutinee.span))
                                         pl
                                 else:
-                                    self.decode_declared_enum_payload_slot(pl, found_payload_type)
+                                    # Match/if-val-Some over a flat runtime-value Option scalar (e.g.
+                                    # `parse_i64`, `parse_float`, `[T?]` element) gets `pl = rt_unwrap_or_self(scrut)`,
+                                    # which preserves the tagged RuntimeValue bits instead of unboxing them;
+                                    # route through the dual box/runtime-word scalar decoder used by `.?`,
+                                    # excluding `presence_word_locals` (`Dict<text, char>.get(k)` etc.) which
+                                    # already decoded their payload via `decode_runtime_value`.
+                                    val is_runtime_option_scalar = match found_payload_type.kind:
+                                        case HirTypeKind.Bool | HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Char:
+                                            enum_name == "Option" and enum_variants[ci] == "Some" and self.is_runtime_value_local(scrut_local.id) and not self.option_value_locals.contains(scrut_local.id) and not self.presence_word_locals.contains(scrut_local.id)
+                                        case _: false
+                                    if is_runtime_option_scalar:
+                                        self.runtime_option_scalar_payload_for_inner(scrut_local, Some(found_payload_type), self.lower_type(found_payload_type))
+                                    else:
+                                        self.decode_declared_enum_payload_slot(pl, found_payload_type)
                             case _: pl
                     # Preserve the declaration on the extracted local as well
                     # as using it for decoding. In particular, an enum payload

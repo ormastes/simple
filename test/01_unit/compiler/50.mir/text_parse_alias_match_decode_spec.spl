@@ -1,0 +1,177 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# Stage2 MIR: match and if-val-Some payload decoding for runtime-value text parses
+
+Regression prevention for `match opt: case Some(v):` and `if val Some(v) = opt:`
+over flat runtime-value optional scalars such as `s.parse_i64()` and
+`s.parse_float()`. Previously `lower_enum_match_flat` routed through
+`rt_unwrap_or_self` + `decode_declared_enum_payload_slot` without unboxing the
+tagged RuntimeValue (`rt_value_as_int_wide` / `rt_value_as_float`), leaving `v`
+bound to the raw shifted integer (`21 << 3 = 168`) or RuntimeFloat handle bits.
+
+@cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+@cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+Bug: doc/08_tracking/bug/stage2_untyped_receiver_builtin_methods_2026-11-07.md
+"""
+use std.spec.*
+use std.spec.step
+use compiler.common.config.{Logger}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_data.*
+use compiler.mir._MirLoweringExpr.expr_dispatch.*
+
+struct ParseMatchShape:
+    calls: [text]
+    callees: [text]
+    casts: [text]
+    shr_blocks: [text]
+    errors: i64
+
+fn mir_scalar_type_tag(ty: MirType) -> text:
+    match ty.kind:
+        case MirTypeKind.I32: "i32"
+        case MirTypeKind.I64: "i64"
+        case MirTypeKind.Char: "char"
+        case MirTypeKind.F64: "f64"
+        case MirTypeKind.Bool: "bool"
+        case _: "other"
+
+fn collect_fn_shape(function: MirFunction, calls: [text], callees: [text], casts: [text], shr_blocks: [text]) -> ParseMatchShape:
+    var out_calls = calls
+    var out_callees = callees
+    var out_casts = casts
+    var out_shrs = shr_blocks
+    for block in function.blocks:
+        var label_name = ""
+        if val label = block.label:
+            label_name = label
+        for instruction in block.instructions:
+            match instruction.kind:
+                case MirInstKind.Call(_, callee, _):
+                    match callee.kind:
+                        case MirOperandKind.Const(MirConstValue.Str(name), _):
+                            out_callees = out_callees.push(name)
+                            out_calls = out_calls.push(label_name + "/" + name)
+                        case _: pass
+                case MirInstKind.Cast(_, _, target_ty):
+                    out_casts = out_casts.push(label_name + "/" + mir_scalar_type_tag(target_ty))
+                case MirInstKind.BinOp(_, op, _, _):
+                    if op == MirBinOp.Shr:
+                        out_shrs = out_shrs.push(label_name)
+                case _: pass
+    ParseMatchShape(calls: out_calls, callees: out_callees, casts: out_casts, shr_blocks: out_shrs, errors: 0)
+
+fn lower_fn_shape(src: text, target_fn: text) -> ParseMatchShape:
+    val file = "testdata/text_parse_alias_match_decode_spec.spl"
+    val parsed = parse_full_frontend(src, file, "text_parse_alias_match_decode_spec", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(file)
+    val hir = hir_lowering.lower_module(parsed)
+    var lowering = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val mir = lowering.lower_module(hir)
+    var acc = ParseMatchShape(calls: [], callees: [], casts: [], shr_blocks: [], errors: lowering.errors.len())
+    for function in mir.functions.values():
+        if not (function.name == target_fn or function.name.ends_with("." + target_fn)):
+            continue
+        acc = collect_fn_shape(function, acc.calls, acc.callees, acc.casts, acc.shr_blocks)
+    ParseMatchShape(calls: acc.calls, callees: acc.callees, casts: acc.casts, shr_blocks: acc.shr_blocks, errors: lowering.errors.len())
+
+fn lower_runtime_option_scalar_shape(inner_hir: HirType, target_mir: MirType) -> ParseMatchShape:
+    var syms = SymbolTable.new()
+    val span = Span.empty()
+    val fn_sym = syms.define("probe_scalar", SymbolKind.Function, None, span, Visibility.Public, false, Some("probe"))
+    var ml = MirLowering.new(syms)
+    ml.current_module_id = "probe"
+    var b = ml.builder
+    b.begin_function(fn_sym, "probe_scalar", MirSignature(params: [], return_type: target_mir, is_variadic: false), span)
+    val base_local = b.emit_const_int(0)
+    ml.builder = b
+    ml.mark_runtime_value_local(base_local.id)
+    val out_local = ml.runtime_option_scalar_payload_for_inner(base_local, Some(inner_hir), target_mir)
+    var b_end = ml.builder
+    b_end.terminate_return(Some(mir_operand_copy(out_local)))
+    val func = b_end.end_function()
+    ml.builder = b_end
+    val acc = collect_fn_shape(func, [], [], [], [])
+    ParseMatchShape(calls: acc.calls, callees: acc.callees, casts: acc.casts, shr_blocks: acc.shr_blocks, errors: ml.errors.len())
+
+describe "Stage2 MIR match Some decoding for text parse_i64 and parse_float":
+    it "decodes parse_i64 match Some payload via runtime scalar unbox":
+        step("Verify match case Some(v) over parse_i64 emits rt_enum_check_variant + rt_value_as_int_wide")
+        val src = "fn parse_match_i64(s: text) -> i64:\n    val a = s.parse_i64()\n    match a:\n        case Some(v): v\n        case nil: -1\n\nfn main() -> i64:\n    0\n"
+        val shape = lower_fn_shape(src, "parse_match_i64")
+        expect(shape.errors).to_equal(0)
+        expect(shape.callees).to_contain("rt_string_parse_int")
+        expect(shape.callees).to_contain("rt_enum_check_variant")
+        expect(shape.calls).to_contain("option_element_runtime_word/rt_value_as_int_wide")
+
+    it "decodes parse_i64 if val Some(v) payload via runtime scalar unbox":
+        step("Verify if val Some(v) = parse_i64() emits rt_value_as_int_wide on runtime word edge")
+        val src = "fn parse_ifval_i64(s: text) -> i64:\n    if val Some(v) = s.parse_i64():\n        return v\n    -1\n\nfn main() -> i64:\n    0\n"
+        val shape = lower_fn_shape(src, "parse_ifval_i64")
+        expect(shape.errors).to_equal(0)
+        expect(shape.callees).to_contain("rt_string_parse_int")
+        expect(shape.calls).to_contain("option_element_runtime_word/rt_value_as_int_wide")
+
+    it "decodes parse_float match Some payload via rt_value_as_float":
+        step("Verify match case Some(v) over parse_float emits rt_enum_check_variant + rt_value_as_float")
+        val src = "fn parse_match_f64(s: text) -> f64:\n    val a = s.parse_float()\n    match a:\n        case Some(v): v\n        case nil: 0.0\n\nfn main() -> i64:\n    0\n"
+        val shape = lower_fn_shape(src, "parse_match_f64")
+        expect(shape.errors).to_equal(0)
+        expect(shape.callees).to_contain("rt_string_to_float")
+        expect(shape.callees).to_contain("rt_enum_check_variant")
+        expect(shape.calls).to_contain("option_element_runtime_word/rt_value_as_float")
+
+    it "decodes parse_float if val Some(v) payload via rt_value_as_float":
+        step("Verify if val Some(v) = parse_float() emits rt_value_as_float on runtime word edge")
+        val src = "fn parse_ifval_f64(s: text) -> f64:\n    if val Some(v) = s.parse_float():\n        return v\n    0.0\n\nfn main() -> i64:\n    0\n"
+        val shape = lower_fn_shape(src, "parse_ifval_f64")
+        expect(shape.errors).to_equal(0)
+        expect(shape.callees).to_contain("rt_string_to_float")
+        expect(shape.calls).to_contain("option_element_runtime_word/rt_value_as_float")
+
+    it "does not double-shift match d.get(k) on Dict<text, char>":
+        step("Verify Dict<text, char>.get(k) matched via Some(c) decodes exactly once via rt_dict_get")
+        val src = "fn dict_char_match(d: Dict<text, char>, k: text) -> char:\n    match d.get(k):\n        case Some(c): c\n        case nil: 'x'\n\nfn main() -> i64:\n    0\n"
+        val shape = lower_fn_shape(src, "dict_char_match")
+        expect(shape.errors).to_equal(0)
+        expect(shape.callees).to_contain("rt_dict_get")
+        expect(shape.shr_blocks.len()).to_equal(1)
+        expect(shape.casts).to_contain("ematch_arm/char")
+
+    it "lowers Option<i32> match Some without error and emits i32 cast":
+        step("Verify match Some(v) over [i32?] lowers cleanly with i32 binding cast")
+        val src = "fn opt_i32_match(xs: [i32?]) -> i32:\n    match xs[0]:\n        case Some(v): v\n        case nil: 0\n\nfn main() -> i64:\n    0\n"
+        val shape = lower_fn_shape(src, "opt_i32_match")
+        expect(shape.errors).to_equal(0)
+        expect(shape.casts).to_contain("ematch_arm/i32")
+
+    it "lowers Option<char> match Some without error and emits char cast":
+        step("Verify match Some(c) over [char?] lowers cleanly with char binding cast")
+        val src = "fn opt_char_match(xs: [char?]) -> char:\n    match xs[0]:\n        case Some(c): c\n        case nil: 'x'\n\nfn main() -> i64:\n    0\n"
+        val shape = lower_fn_shape(src, "opt_char_match")
+        expect(shape.errors).to_equal(0)
+        expect(shape.casts).to_contain("ematch_arm/char")
+
+    it "narrows Option<i32> box_block and runtime-word payloads to i32":
+        step("Verify runtime_option_scalar_payload_for_inner casts Option<i32> to i32 in both box_block and word_block")
+        val shape = lower_runtime_option_scalar_shape(HirType(kind: HirTypeKind.Int(32, true), span: Span.empty()), MirType(kind: MirTypeKind.I32))
+        expect(shape.errors).to_equal(0)
+        expect(shape.callees).to_contain("rt_enum_check_variant")
+        expect(shape.casts).to_contain("option_element_box_payload/i32")
+        expect(shape.casts).to_contain("option_element_runtime_word/i32")
+
+    it "narrows Option<char> box_block and runtime-word payloads to char":
+        step("Verify runtime_option_scalar_payload_for_inner casts Option<char> to char in both box_block and word_block")
+        val shape = lower_runtime_option_scalar_shape(HirType(kind: HirTypeKind.Char, span: Span.empty()), MirType(kind: MirTypeKind.Char))
+        expect(shape.errors).to_equal(0)
+        expect(shape.callees).to_contain("rt_enum_check_variant")
+        expect(shape.casts).to_contain("option_element_box_payload/char")
+        expect(shape.casts).to_contain("option_element_runtime_word/char")
