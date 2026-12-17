@@ -53,6 +53,10 @@ fn run_fixture(env_prefix: text) -> (text, text, i64):
 fn run_jit_strict() -> (text, text, i64):
     run_fixture("SIMPLE_EXECUTION_MODE=jit SIMPLE_JIT_STRICT=1")
 
+fn run_case(case_dir: text, mode: text) -> (text, text, i64):
+    val script = "SIMPLE_EXECUTION_MODE=" + mode + " SIMPLE_JIT_STRICT=1 '" + simple_binary() + "' run test/fixtures/jit_toplevel_stmt_owner/" + case_dir + "/main.spl"
+    process_run_timeout("sh", ["-c", script], 300000)
+
 describe "JIT: imported top-level statements keep their own module's scope":
     # @manual scenario evidence
 
@@ -82,3 +86,46 @@ describe "JIT: imported top-level statements keep their own module's scope":
         expect(interp_code).to_equal(0)
         expect(jit_out).to_equal(interp_out)
         expect(jit_out.contains("entry sees 1000\nentry X is a_mod's\nb_value 2000 hits 2000")).to_equal(true)
+
+describe "JIT: an imported module's top-level control flow still ends the program":
+    # @manual scenario evidence
+
+    it "a return inside an imported top-level if exits with its code and skips the entry":
+        # @req: REQ-SSPEC-UNIT
+        val (jit_out, jit_err, jit_code) = run_case("ret", "jit")
+        val (interp_out, interp_err, interp_code) = run_case("ret", "interpret")
+        expect(jit_code).to_equal(7)
+        expect(interp_code).to_equal(7)
+        expect(jit_err.contains("jit-bail")).to_equal(false)
+        expect(jit_out).to_equal(interp_out)
+        expect(jit_out.contains("E 1000")).to_equal(false)
+
+    it "a return inside an imported top-level loop exits with its code and skips the entry":
+        # @req: REQ-SSPEC-UNIT
+        val (jit_out, jit_err, jit_code) = run_case("retloop", "jit")
+        val (interp_out, interp_err, interp_code) = run_case("retloop", "interpret")
+        expect(jit_code).to_equal(9)
+        expect(interp_code).to_equal(9)
+        expect(jit_out).to_equal(interp_out)
+        expect(jit_out.contains("E 1000")).to_equal(false)
+
+    it "a failed top-level ? in an imported module aborts before the entry runs":
+        # @req: REQ-SSPEC-UNIT
+        val (jit_out, jit_err, jit_code) = run_case("qerr", "jit")
+        expect(jit_code == 0).to_equal(false)
+        expect(jit_err.contains("jit-bail")).to_equal(false)
+        expect(jit_out.contains("E 1000")).to_equal(false)
+
+    it "loop control in an imported top-level while reads the module's own global":
+        # @req: REQ-SSPEC-UNIT
+        val (jit_out, jit_err, jit_code) = run_case("loop", "jit")
+        expect(jit_code).to_equal(0)
+        expect(jit_out.contains("E 1000 2100")).to_equal(true)
+
+    it "a user function named like a compiler-generated symbol is not called by the entry":
+        # @req: REQ-SSPEC-UNIT
+        val (jit_out, jit_err, jit_code) = run_case("coll", "jit")
+        val (interp_out, interp_err, interp_code) = run_case("coll", "interpret")
+        expect(jit_code).to_equal(0)
+        expect(jit_out).to_equal(interp_out)
+        expect(jit_out.contains("B 2000\nUSERFN\nE 77 88")).to_equal(true)

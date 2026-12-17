@@ -2136,31 +2136,29 @@ pub(crate) fn synthesize_script_main(items: &mut Vec<simple_parser::ast::Node>) 
 /// modules' top-level statements, each preceded by a statement-owner marker
 /// const. Those must not be lowered as code of the entry: `main` has no
 /// owner, so a name the entry imports explicitly (`use a.{X}`) would win over
-/// the imported module's own `X`. Each run of one owner's statements is
-/// therefore moved into an owner-tagged carrier function that `main` calls in
-/// place, and HIR resolves its body through that owner like any function the
-/// module declared. A top-level `return` stays in `main` (it ends the run).
+/// the imported module's own `X`. The statement stays in `main` (so `return`,
+/// `?` and loop control at any depth keep ending the program exactly as
+/// before), and a copy of its marker goes directly before it in `main`'s body:
+/// HIR lowers that one statement with the marker's owner as the resolution
+/// owner (`Lowerer::lower_block`), like code of a function the module
+/// declared. No extra function or symbol is created.
 /// jit_imported_toplevel_statement_reads_entry_import_binding_2026-12-16.
 fn wrap_module_statements_into_main(items: &mut Vec<simple_parser::ast::Node>) -> bool {
-    use simple_compiler::interpreter::{flatten_statement_owner_marker, tag_flattened_statement_carrier};
-    use simple_parser::ast::{Expr, Node as N};
+    use simple_compiler::interpreter::flatten_statement_owner_marker;
+    use simple_parser::ast::Node as N;
     let mut parser = simple_parser::Parser::new("fn main() -> i64:\n    0\n");
     let Ok(stub) = parser.parse() else { return false };
     let Some(N::Function(mut main_fn)) = stub.items.into_iter().next() else {
         return false;
     };
-    let stub_fn = main_fn.clone();
     let mut kept = Vec::with_capacity(items.len());
     let mut body = Vec::new();
-    let mut carriers: Vec<simple_parser::ast::FunctionDef> = Vec::new();
-    // Owner named by the marker directly before the current item.
-    let mut marked_owner: Option<String> = None;
-    // Owner whose carrier is the last statement of `body`.
-    let mut open_carrier: Option<String> = None;
+    // Marker directly before the current item, if any.
+    let mut pending_marker: Option<N> = None;
     for item in std::mem::take(items) {
-        let statement_owner = marked_owner.take();
-        if let Some(owner) = flatten_statement_owner_marker(&item) {
-            marked_owner = Some(owner.to_string());
+        let marker = pending_marker.take();
+        if flatten_statement_owner_marker(&item).is_some() {
+            pending_marker = Some(item.clone());
             kept.push(item);
             continue;
         }
@@ -2169,27 +2167,11 @@ fn wrap_module_statements_into_main(items: &mut Vec<simple_parser::ast::Node>) -
             kept.push(item);
             continue;
         }
-        let Some(owner) = statement_owner.filter(|_| !matches!(item, N::Return(_))) else {
-            open_carrier = None;
-            body.push(item);
-            continue;
-        };
-        if open_carrier.as_deref() != Some(owner.as_str()) {
-            let mut carrier = stub_fn.clone();
-            tag_flattened_statement_carrier(&mut carrier, &owner, carriers.len());
-            body.push(N::Expression(Expr::Call {
-                callee: Box::new(Expr::Identifier(carrier.name.clone())),
-                args: Vec::new(),
-            }));
-            carriers.push(carrier);
-            open_carrier = Some(owner);
-        }
-        let statements = &mut carriers.last_mut().expect("open carrier").body.statements;
-        statements.insert(statements.len() - 1, item);
+        body.extend(marker);
+        body.push(item);
     }
     body.append(&mut main_fn.body.statements);
     main_fn.body.statements = body;
-    kept.extend(carriers.into_iter().map(N::Function));
     kept.push(N::Function(main_fn));
     *items = kept;
     true
@@ -3273,12 +3255,14 @@ mod execution_mode_validation_tests {
         assert_eq!(written, "B 2000 2000\nE 1000 2000\n");
     }
 
-    /// Entry synthesis keeps each imported statement with its owner: one
-    /// carrier per run of one owner's statements, called from `main` in
-    /// place; an entry statement or another owner ends the run; a marked
-    /// top-level `return` stays in `main`.
+    /// Entry synthesis keeps every imported statement IN `main`, in source
+    /// order, directly preceded by its statement-owner marker (HIR lowers it
+    /// as code of that owner); entry statements carry no marker, and no
+    /// carrier function or other symbol is created. Keeping the statement in
+    /// `main` is what lets a nested `return` or a top-level `?` still end
+    /// the program.
     #[test]
-    fn entry_synthesis_moves_imported_statements_into_owner_carriers() {
+    fn entry_synthesis_keeps_imported_statements_in_main_behind_owner_markers() {
         use simple_parser::ast::{ConstStmt, Expr, Node as N, Visibility};
         let marker = |owner: &str| {
             N::Const(ConstStmt {
@@ -3309,51 +3293,28 @@ mod execution_mode_validation_tests {
                 _ => None,
             })
             .collect();
-        let owner_of = |f: &simple_parser::ast::FunctionDef| {
-            f.attributes
-                .iter()
-                .find_map(|a| a.name.strip_prefix("__simple_flatten_module_owner__=").map(str::to_string))
-        };
-        // b: `print 1; print 2` (the global between them does not end the
-        // run), c: `print 4`, b again: `print 5`; then `main`.
-        let shape: Vec<_> = functions.iter().map(|f| (owner_of(f), f.body.statements.len())).collect();
-        assert_eq!(
-            shape,
-            vec![
-                (Some("/m/b.spl".to_string()), 3),
-                (Some("/m/c.spl".to_string()), 2),
-                (Some("/m/b.spl".to_string()), 2),
-                (None, 6),
-            ]
-        );
-        let main = functions.last().expect("main");
+        assert_eq!(functions.len(), 1, "only `main` is synthesized");
+        let main = functions[0];
         assert_eq!(main.name, "main");
-        let called: Vec<_> = main
+        let shape: Vec<String> = main
             .body
             .statements
             .iter()
-            .map(|stmt| match stmt {
-                N::Expression(Expr::Call { callee, args }) if args.is_empty() => match callee.as_ref() {
-                    Expr::Identifier(name) => name.clone(),
-                    _ => "<statement>".to_string(),
+            .map(|stmt| match simple_compiler::interpreter::flatten_statement_owner_marker(stmt) {
+                Some(owner) => format!("@{owner}"),
+                None => match stmt {
+                    N::Return(_) => "return".to_string(),
+                    _ => "stmt".to_string(),
                 },
-                N::Return(_) => "<return>".to_string(),
-                _ => "<statement>".to_string(),
             })
             .collect();
-        // call b, `print 3` (entry), call c, call b, the marked `return`, tail.
         assert_eq!(
-            called,
-            vec![
-                functions[0].name.clone(),
-                "<statement>".to_string(),
-                functions[1].name.clone(),
-                functions[2].name.clone(),
-                "<return>".to_string(),
-                "<statement>".to_string(),
+            shape,
+            [
+                "@/m/b.spl", "stmt", "@/m/b.spl", "stmt", "stmt", "@/m/c.spl", "stmt", "@/m/b.spl", "stmt",
+                "@/m/b.spl", "return", "stmt",
             ]
         );
-        assert_ne!(functions[0].name, functions[2].name, "carriers of one owner must not share a symbol");
     }
 
     /// jit_error_paths_diverge_from_interpreter_2026-12-03, side observation:
