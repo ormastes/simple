@@ -16,59 +16,117 @@ fn fail(reason: text) -> i32:
     print("streaming_surface_builder_single_frame_stress=FAIL reason=" + reason)
     1
 
-fn line_position(source: text, needle: text) -> i64:
+fn line_position_after(source: text, after_index: i64, needle: text) -> i64:
     val lines = source.split("\n")
-    var index: i64 = 0
+    var index: i64 = if after_index >= 0: after_index + 1 else: 0
     while index < lines.len():
         if lines[index].contains(needle):
             return index
         index = index + 1
     -1
 
+fn line_position(source: text, needle: text) -> i64:
+    line_position_after(source, -1, needle)
+
 fn production_is_single_frame() -> bool:
     val driver = source_parse_implementation_v1()
-    val surface_source = file_read(
+    val surface_facade = file_read(
         "src/compiler/20.hir/hir_lowering/module_surface.spl")
-    val stream = driver.split(
-        "    me parse_all_streaming_surfaces_impl() -> bool:")
-    if stream.len() < 2:
+    val surface_types = file_read(
+        "src/compiler/20.hir/hir_lowering/module_surface_types.spl")
+    var facade_reexports_builder = false
+    for line in surface_facade.split("\n"):
+        if (line.contains("export use ") and
+                line.contains("compiler.hir.hir_lowering.module_surface_types") and
+                line.contains("ModuleSurfaceBuilder")):
+            facade_reexports_builder = true
+
+    val wrapper_parts = driver.split(
+        "    me parse_all_streaming_surfaces_impl() -> (CompileContext, bool):")
+    if wrapper_parts.len() < 2:
         return false
-    val stream_end = stream[1].split(
-        "    me parse_all_impl() -> (CompileContext, bool):")
-    if stream_end.len() < 2:
+    val wrapper_body = wrapper_parts[1].split("\n    me ")[0]
+    val wrapper_forwards = wrapper_body.contains(
+        "self.parse_all_streaming_surfaces_in_place_impl()")
+
+    val stream_parts = driver.split(
+        "    me parse_all_streaming_surfaces_in_place_impl() -> bool:")
+    if stream_parts.len() < 2:
         return false
-    val body = stream_end[0]
-    val loop_pos = line_position(body, "while source_index < self.ctx.sources.len()")
-    val begin_pos = line_position(body, "if not rt_transient_array_scope_begin()")
-    val parse_pos = line_position(body, "val module = parse_full_frontend(")
-    val owner_pos = line_position(body, "var module_owner = ModuleSurfaceParserOwner(")
-    val surface_pos = line_position(body, "val surface_result = module_owner.surface(")
-    val pause_pos = line_position(body, "if not rt_transient_array_scope_pause()")
-    val promote_pos = line_position(body, "if not module_surface_promote(surface)")
-    val commit_pos = line_position(body, "val add_result = builder.add_surface_canonical(")
+    val stream_body = stream_parts[1].split("\n    me ")[0]
+    val loop_pos = line_position(stream_body, "while source_step < parse_step_count:")
+    val alias_check_pos = line_position_after(
+        stream_body, loop_pos, "val is_alias = builder.has_canonical_path(canonical_path)")
+    val alias_commit_pos = line_position_after(
+        stream_body, alias_check_pos, "val alias_result = builder.add_alias_canonical_identity(")
+    val helper_call_pos = line_position_after(
+        stream_body, alias_commit_pos, "val parsed_result = self.add_streaming_module_surface(")
+    val unwrap_pos = line_position_after(
+        stream_body, helper_call_pos, "builder = parsed_result.unwrap()")
+    val release_pos = line_position_after(
+        stream_body, unwrap_pos, "release_seq = release_seq + 1")
+    val release_log_pos = line_position_after(
+        stream_body, release_pos, "log_module_surface_released(source_paths[source_index], release_seq)")
+
+    val add_parts = driver.split("    me add_streaming_module_surface(")
+    if add_parts.len() < 2:
+        return false
+    val add_body = add_parts[1].split("\n    me ")[0]
+    val frozen_guard_pos = line_position(add_body, "if builder.frozen:")
+    val dup_guard_pos = line_position(
+        add_body, "if builder.index_by_path_lookup_index(canonical_path) >= 0:")
+    val begin_pos = line_position(
+        add_body, "if not driver_parse_transient_scope_begin_v1():")
+    val parse_pos = line_position_after(
+        add_body, begin_pos, "self.parse_full_frontend_in_borrowed_scope_selected")
+    val parse_done_pos = line_position_after(
+        add_body, parse_pos, "log_module_surface_stage(source_path, \"parse-done\")")
+    val owner_pos = line_position_after(
+        add_body, parse_done_pos, "val module_owner = ModuleSurfaceParserOwner.new(module)")
+    val surface_pos = line_position_after(
+        add_body, owner_pos, "val surface_result = module_surface_from_owner(")
+    val surface_done_pos = line_position_after(
+        add_body, surface_pos, "log_module_surface_stage(source_path, \"surface-done\")")
+    val pause_pos = line_position_after(
+        add_body, surface_done_pos, "if not driver_parse_transient_scope_pause_v1():")
+    val promote_pos = line_position(
+        add_body, "if not module_surface_promote(surface):")
+    val promote_done_pos = line_position_after(
+        add_body, promote_pos, "log_module_surface_stage(source_path, \"promote-done\")")
+    val end_scope_pos = line_position_after(
+        add_body, promote_done_pos, "if not driver_end_transient_parse_scope():")
+    val commit_pos = line_position(
+        add_body, "val add_result = builder.add_surface_canonical_identity(")
     val commit_receipt_pos = line_position(
-        body, "log_module_surface_stage(source.path, \"commit-done\")")
-    val release_pos = line_position(body, "release_seq = release_seq + 1")
-    val commit_tail = body.split(
-        "log_module_surface_stage(source.path, \"commit-done\")")
-    var final_cleanup = false
-    if commit_tail.len() > 1:
-        final_cleanup = commit_tail[1].split(
-            "release_seq = release_seq + 1")[0].contains(
-                "driver_end_transient_parse_scope()")
-    (not driver.contains("me add_streaming_module_surface(") and
-        not driver.contains("Result<ModuleSurfaceBuilder, text>") and
-        not driver.contains("builder = parsed_result.unwrap()") and
-        not body.contains("if builder.frozen:") and
-        not body.contains(
-            "if builder.index_by_path.contains_key(canonical_path):") and
-        surface_source.contains("struct ModuleSurfaceBuilder:") and
-        not surface_source.contains("class ModuleSurfaceBuilder:") and
-        loop_pos >= 0 and begin_pos > loop_pos and parse_pos > begin_pos and
-        owner_pos > parse_pos and surface_pos > owner_pos and
-        pause_pos > surface_pos and promote_pos > pause_pos and
-        commit_pos > promote_pos and commit_receipt_pos > commit_pos and
-        release_pos > commit_receipt_pos and final_cleanup)
+        add_body, "log_module_surface_stage(source_path, \"commit-done\")")
+    val ok_pos = line_position_after(add_body, commit_receipt_pos, "Ok(builder)")
+
+    (facade_reexports_builder and
+        not surface_facade.contains("struct ModuleSurfaceBuilder:") and
+        not surface_facade.contains("class ModuleSurfaceBuilder:") and
+        surface_types.contains("struct ModuleSurfaceBuilder:") and
+        not surface_types.contains("class ModuleSurfaceBuilder:") and
+        wrapper_forwards and
+        not stream_body.contains("builder.index_by_path.contains_key(") and
+        not stream_body.contains("parse_full_frontend") and
+        not stream_body.contains("module_surface_promote(") and
+        loop_pos >= 0 and alias_check_pos > loop_pos and
+        alias_commit_pos > alias_check_pos and
+        helper_call_pos > alias_commit_pos and unwrap_pos > helper_call_pos and
+        release_pos > unwrap_pos and release_log_pos > release_pos and
+        add_body.contains(") -> Result<ModuleSurfaceBuilder, text>:") and
+        not add_body.contains("builder.index_by_path.contains_key(") and
+        driver.contains("rt_transient_array_scope_begin()") and
+        driver.contains("rt_transient_array_scope_pause()") and
+        driver.contains("rt_transient_array_scope_end()") and
+        frozen_guard_pos >= 0 and dup_guard_pos > frozen_guard_pos and
+        begin_pos > dup_guard_pos and parse_pos > begin_pos and
+        parse_done_pos > parse_pos and owner_pos > parse_done_pos and
+        surface_pos > owner_pos and surface_done_pos > surface_pos and
+        pause_pos > surface_done_pos and promote_pos > pause_pos and
+        promote_done_pos > promote_pos and end_scope_pos > promote_done_pos and
+        commit_pos > end_scope_pos and commit_receipt_pos > commit_pos and
+        ok_pos > commit_receipt_pos)
 
 fn physical_path(index: i64) -> text:
     "build/streaming-owner-stress/physical_{index}.spl"
@@ -97,7 +155,7 @@ fn main() -> i32:
         # This is the exact streaming boundary rule: only a new canonical
         # physical path enters the parse/promote/commit lane.
         parse_count = parse_count + 1
-        val surface = ModuleSurface.empty(canonical_path)
+        val surface = ModuleSurface.empty(module_name)
         surface.source_index = physical_index
         surface.canonical_path = canonical_path
         surface.module_name = module_name
