@@ -3,7 +3,16 @@
 # (avail - reserve) / worker_mb worker cap is not silently skipped.
 use std.spec.step
 
-use app.test_runner.nogc_sync_mut.resource_governor.{governor_avail_mb_v1, governor_dynamic_worker_limit_v1, governor_avail_kib_v1, governor_default_reserve_kib_v1, GOVERNOR_WORKER_MB_MEASURED_V1}
+use app.test_runner.nogc_sync_mut.resource_governor.{
+    governor_avail_mb_v1,
+    governor_dynamic_worker_limit_v1,
+    governor_avail_kib_v1,
+    governor_default_reserve_kib_v1,
+    governor_has_memory_headroom_v1,
+    governor_can_spawn_decision_v1,
+    governor_parallel_can_dispatch_v1,
+    GOVERNOR_WORKER_MB_MEASURED_V1
+}
 
 describe "governor available-memory fallback":
     it "prefers the probed MemAvailable when present":
@@ -60,3 +69,40 @@ describe "governor default reserve, KiB fallback and worker estimate policy":
     it "reports unknown KiB when nothing is available":
         step("kib unknown")
         expect(governor_avail_kib_v1(-1, 0, 75.0)).to_equal(-1)
+
+describe "governor reserve-floor headroom and non-starvation admission":
+    it "blocks spawns at or below the hard reserve floor":
+        step("at reserve")
+        expect(governor_has_memory_headroom_v1(24576, -1, 24576, 2300, 50.0, 75.0, 25.0)).to_equal(false)
+        step("below reserve")
+        expect(governor_has_memory_headroom_v1(20000, -1, 24576, 2300, 50.0, 75.0, 25.0)).to_equal(false)
+        step("zero available clamps dynamic worker limit to 1")
+        expect(governor_dynamic_worker_limit_v1(16, 32, -1, 10.0, 50.0, 0, 131072, -1, 24576, 2300, 75, 0.0, 0.0, 1, 0.0)).to_equal(1)
+
+    it "requires at least one worker of headroom above the reserve floor":
+        step("one MiB short")
+        expect(governor_has_memory_headroom_v1(26875, -1, 24576, 2300, 60.0, 75.0, 25.0)).to_equal(false)
+        step("exact boundary")
+        expect(governor_has_memory_headroom_v1(26876, -1, 24576, 2300, 60.0, 75.0, 25.0)).to_equal(true)
+        step("cgroup headroom short")
+        expect(governor_has_memory_headroom_v1(40000, 2299, 24576, 2300, 60.0, 75.0, 25.0)).to_equal(false)
+
+    it "blocks when memory percent reaches the limit even with spare MiB":
+        step("mem limit pct")
+        expect(governor_has_memory_headroom_v1(40000, -1, 24576, 2300, 75.0, 75.0, 25.0)).to_equal(false)
+
+    it "enforces worker cap and reserve headroom on active spawn decisions":
+        step("healthy second worker")
+        expect(governor_can_spawn_decision_v1(1, 4, 20.0, 50.0, 32000, -1, 24576, 2300, 75.0, 75.0, 25.0)).to_equal(true)
+        step("post-spawn growth drops spare below 1 worker")
+        expect(governor_can_spawn_decision_v1(1, 4, 20.0, 50.0, 26000, -1, 24576, 2300, 75.0, 75.0, 25.0)).to_equal(false)
+        step("at max workers")
+        expect(governor_can_spawn_decision_v1(4, 4, 20.0, 50.0, 32000, -1, 24576, 2300, 75.0, 75.0, 25.0)).to_equal(false)
+
+    it "never starves active == 0 when effective_max_workers >= 1, while pausing active >= 1":
+        step("active 0 under exhausted memory and CPU still admits 1 worker")
+        expect(governor_parallel_can_dispatch_v1(0, 1, 99.0, 96.0, 10000, 0, 24576, 2300, 75.0, 75.0, 25.0)).to_equal(true)
+        step("active 1 under reserve pressure pauses additional spawns")
+        expect(governor_parallel_can_dispatch_v1(1, 4, 20.0, 60.0, 26000, -1, 24576, 2300, 75.0, 75.0, 25.0)).to_equal(false)
+        step("zero effective max workers admits nothing")
+        expect(governor_parallel_can_dispatch_v1(0, 0, 10.0, 10.0, 64000, -1, 24576, 2300, 75.0, 75.0, 25.0)).to_equal(false)

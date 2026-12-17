@@ -3,9 +3,11 @@
 - **Severity:** P1 (host memory exhaustion; kills concurrent bootstrap stages)
 - **Found:** 2026-12-15 20:42 KST, Windows 11, 128 GB host
 - **Component:** `src/app/test_runner/nogc_sync_mut/resource_governor.spl`,
+  `src/app/test_runner/nogc_sync_mut/test_runner_async.spl`,
+  `src/app/test_runner_new/test_runner_async.spl`,
   `src/app/test_runner_new/test_runner_worker_admission.spl`,
   `src/lib/nogc_sync_mut/io/host_capacity.spl`
-- **Status:** fix-implemented-verification-pending (causes 1-3; see Remaining)
+- **Status:** fix-implemented-verification-pending (causes 1-3 verified 12/12 on 2026-12-18 Windows interpreter before cause 4 changes; cause 4 fix implemented awaiting coordinator verification; cause 5 open)
 
 ## Evidence
 
@@ -55,9 +57,45 @@ waited_s=120)`, status 125) and earlier a Stage 2 build died with
   (capped at half of total on small hosts; policy value when total is unknown).
 - Per-worker estimate is `GOVERNOR_WORKER_MB_MEASURED_V1` = 2300 MiB everywhere
   (governor default, admission, both `test_runner_async.spl` callers).
-- Spec: `test/01_unit/lib/test_runner/resource_governor_avail_fallback_spec.spl`.
+- Spec: `test/01_unit/lib/test_runner/resource_governor_avail_fallback_spec.spl`
+  (2026-12-18 coordinator run in `wt-win-runner-verify` with `--mode=interpreter`,
+  `SIMPLE_BINARY=src/compiler_rust/target/bootstrap/simple.exe`: 12 total, 12 passed,
+  0 failed, `exit 0`, `1048ms` prior to cause 4 additions).
+- **Cause 4 (reserve-floor + post-spawn growth admission):**
+  - `resource_governor.spl`: added `governor_probe_telemetry_v1`,
+    `governor_has_memory_headroom_v1`, `governor_can_spawn_decision_v1`,
+    `governor_parallel_can_dispatch_v1`, and shared `GovernorMonitorStateV1`
+    helpers (`governor_monitor_init_v1`, `governor_monitor_refresh_v1`,
+    `governor_monitor_can_spawn_v1`). `governor_can_spawn` and periodic polling
+    now enforce `avail_mb <= reserve_mb`, `memory_percent >= (100 - MIN_FREE_PCT)`,
+    per-worker reserve headroom `(avail_mb - reserve_mb) < worker_mb`, and
+    `cgroup_spare_mb < worker_mb` using `governor_avail_mb_v1` and
+    `governor_default_reserve_kib_v1` (plus `avail_mb >= 0` handling in
+    `governor_dynamic_worker_limit_v1` so `0` available MiB is not treated as unknown).
+  - `src/app/test_runner/nogc_sync_mut/test_runner_async.spl` and
+    `src/app/test_runner_new/test_runner_async.spl`: `run_tests_parallel_with_monitoring`
+    uses the shared 2s `governor_monitor_refresh_v1` (including during
+    `dedicated_failover_queue` retries) to re-evaluate `governor_effective_max_workers`,
+    log memory/worker throttles cleanly without spamming, and pause new spawns
+    between and at 2s intervals whenever headroom is at/below reserve + 1 worker
+    while preserving non-starvation (`active == 0` with `dynamic_max_workers >= 1`
+    still admits 1 worker).
+  - Added unit tests for reserve-floor, 1-worker headroom, memory-limit %, and
+    `active == 0` non-starvation in
+    `test/01_unit/lib/test_runner/resource_governor_avail_fallback_spec.spl`.
+  - **Coordinator verification (2026-12-18, Windows host, `--mode=interpreter`,
+    `SIMPLE_BINARY=src/compiler_rust/target/bootstrap/simple.exe`):**
+    - `test/01_unit/lib/test_runner/resource_governor_avail_fallback_spec.spl`:
+      **17 passed, 0 failed** (`exit 0`, 878ms)
+    - `test/01_unit/lib/test_runner/resource_governor_min_free_pct_spec.spl`:
+      **1 passed, 0 failed** (`exit 0`, 882ms)
+    - `test/01_unit/app/test_runner_new/dynamic_test_runner_scaling_spec.spl`:
+      **6 passed, 0 failed** (`exit 0`, 2804ms)
+    - Note: `test/01_unit/app/test_runner_new/test_runner_parallel_default_and_locks_spec.spl`
+      passed 5 / failed 3 on pre-existing `_apply_owned_completion_disposition`
+      overload mismatch (`ProcessCompletionV1`, unrelated to governor monitor).
 
 ## Remaining (not done here)
 
-- Floor checked only at spawn (cause 4) and host-wide admission shared with the bootstrap
-  planner (cause 5; reservation file/CAS, lockless).
+- Host-wide cross-process admission shared with the bootstrap planner (cause 5;
+  reservation file/CAS, lockless) remains open.
