@@ -1,0 +1,54 @@
+# @tag:linux
+# @cover src/compiler/70.backend/backend/simpleos_native_guards.spl
+# @cover src/compiler/70.backend/backend/simpleos_native_symbols.spl
+# @req REQ-SSPEC-COMPILER
+
+use std.spec.*
+use std.nogc_async_mut.io.env_ops.{host_os}
+use std.nogc_sync_mut.io_runtime.{process_run, file_write, dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use compiler.backend.simpleos_native_guards.{simpleos_check_no_fabricated_rt_stubs}
+use compiler.backend.simpleos_native_symbols.{simpleos_undefined_simple_module_symbols, simpleos_defined_symbols_any_binding}
+
+fn _make_bytespan_elf_pair(tag: text) -> (text, text, text):
+    val tmp_dir = "build/test_simpleos_bytespan_guard_{tag}_{getpid()}"
+    dir_create_all(tmp_dir)
+    val user_c = "{tmp_dir}/user.c"
+    val user_o = "{tmp_dir}/user.o"
+    val provider_c = "{tmp_dir}/provider.c"
+    val provider_o = "{tmp_dir}/provider.o"
+
+    val user_src = "extern long lib__common__bytes__span__ByteSpan__starts_with(const unsigned char* a, long alen, const unsigned char* b, long blen);\nlong probe_call(const unsigned char* a, long alen, const unsigned char* b, long blen) {\n    return lib__common__bytes__span__ByteSpan__starts_with(a, alen, b, blen);\n}\n"
+    val provider_src = "long lib__common__bytes__span__ByteSpan__starts_with(const unsigned char* a, long alen, const unsigned char* b, long blen) {\n    if (blen > alen) return 0;\n    for (long i = 0; i < blen; i++) {\n        if (a[i] != b[i]) return 0;\n    }\n    return 1;\n}\n"
+
+    file_write(user_c, user_src)
+    file_write(provider_c, provider_src)
+
+    val (_o1, _e1, c1) = process_run("clang", ["--target=x86_64-unknown-elf", "-O0", "-ffreestanding", "-c", user_c, "-o", user_o])
+    val (_o2, _e2, c2) = process_run("clang", ["--target=x86_64-unknown-elf", "-O0", "-ffreestanding", "-c", provider_c, "-o", provider_o])
+    if c1 != 0 or c2 != 0:
+        return ("", "", tmp_dir)
+    (user_o, provider_o, tmp_dir)
+
+describe "SimpleOS undefined lib__* ByteSpan closure guard":
+    it "refuses unresolved lib__* ByteSpan.starts_with and accepts closure-defined real provider":
+        if host_os() != "linux":
+            pending("requires Linux hosted ELF nm/objdump inspection")
+        else:
+            val (user_o, provider_o, tmp_dir) = _make_bytespan_elf_pair("bytespan")
+            expect(user_o != "").to_equal(true)
+
+            val undef = simpleos_undefined_simple_module_symbols([user_o])
+            expect(undef).to_contain("lib__common__bytes__span__ByteSpan__starts_with")
+
+            val fail_res = simpleos_check_no_fabricated_rt_stubs("unbaselined_bytespan_test.elf", [user_o], [])
+            expect(fail_res.is_err()).to_equal(true)
+            expect(fail_res.unwrap_err()).to_contain("lib__common__bytes__span__ByteSpan__starts_with")
+
+            val defined = simpleos_defined_symbols_any_binding([provider_o])
+            expect(defined).to_contain("lib__common__bytes__span__ByteSpan__starts_with")
+
+            val ok_res = simpleos_check_no_fabricated_rt_stubs("unbaselined_bytespan_test.elf", [user_o, provider_o], [])
+            expect(ok_res.is_ok()).to_equal(true)
+
+            dir_remove_all(tmp_dir)

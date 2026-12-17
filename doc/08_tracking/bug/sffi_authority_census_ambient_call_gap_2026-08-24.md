@@ -107,3 +107,13 @@ shell census stays labelled partial.
 - `test/03_system/compiler/sffi_ambient_census_acceptance_spec.spl`: 2/2 PASS (`--mode=interpreter`).
 - `sh scripts/audit/sffi-call-authority-census.shs --summary`: PASS (`22992 raw_call_sites`, `4251 distinct_called_symbols`, `14772 missing`, `4183 lexical_unsafe`, `2121 ambient`, `1916 function_unsafe`).
 - Remaining (unchanged): native binary run of all 3 specs, whole-tree `sffi_hir_call_rows` execution, and cross-runtime contract ID consumption (criterion 4).
+
+
+## 2026-12-17 carbon-bugclose-L3 (`verification_pending`, `linux_aarch64`)
+
+- Verified on `thor` (`linux_aarch64`, base `dd6ad615d4f`):
+  - `test/01_unit/compiler/tools/sffi_hir_call_rows_spec.spl`: 6/6 PASS (`SEED` `--mode=interpreter`, `SIMPLE_LIB=src`).
+  - `test/02_integration/compiler/sffi_hir_call_rows_spec.spl`: 1/1 PASS (`SEED` `--mode=interpreter`, `SIMPLE_LIB=src`).
+  - `test/03_system/compiler/sffi_ambient_census_acceptance_spec.spl`: 2/2 PASS (`SEED` `--mode=interpreter`, `SIMPLE_LIB=src`).
+  - `sh scripts/audit/sffi-call-authority-census.shs --summary`: PASS (`25277 raw_call_sites`, `4619 distinct_called_symbols`, `3543 caller_files`, `5610 lexical_unsafe`, `2334 function_unsafe`, `15571 missing`, `1762 ambient`).
+- Remaining (verified absent in `src/compiler/90.tools/sffi_audit/`): native binary execution of the 3 specs, whole-tree `sffi_hir_call_rows` execution, and cross-runtime contract ID consumption across interpreter/JIT/native/dynload/SimpleOS (criterion 4). Status stays `verification_pending`.

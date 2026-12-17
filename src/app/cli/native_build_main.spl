@@ -198,7 +198,10 @@ use compiler.driver.driver_build.native_file_unit_loop_v1.{native_file_unit_work
 use app.cli.native_file_worker_direct_unit_v1.{
     NativeFileUnitDirectInvokerV1,
     NATIVE_FILE_WORKER_DIRECT_UNIT_ENV_V1,
-    native_file_unit_direct_mode_v1}
+    NATIVE_FILE_WORKER_DIRTY_UNITS_ENV_V1,
+    native_file_unit_direct_mode_v1,
+    native_file_unit_direct_effective_units_v1,
+    native_file_unit_direct_single_round_closure_v1}
 use std.nogc_sync_mut.io_runtime.{thread_sleep, env_get_nullable, file_hash_sha256_or_empty}
 use compiler.driver.cache.postbuild_coordinator_v1.{postbuild_record_v1}
 use compiler.driver.driver_build.native_file_worker_v1.{native_file_worker_error_reason_publish_v1, native_file_worker_error_reason_read_v1, native_file_worker_first_error_line_v1, native_file_worker_exit_receipt_publish_v1, native_file_worker_env_failure_receipt_publish_v1}
@@ -3879,6 +3882,8 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
     print "[file-worker] unit-dispatch total={dispatch_plan.total_dirty_units} pure={dispatch_plan.pure_ordinary_count} macro={dispatch_plan.macro_barrier_count} aop={dispatch_plan.aop_weave_count} tldr={dispatch_plan.tldr_fallback_count} remote={dispatch_plan.remote_offload_count}"
     val old_reuse = native_build_env_saved_v1(FILE_WORKER_REUSE_ENV_V1)
     env_set(FILE_WORKER_REUSE_ENV_V1, reuse_path)
+    val old_dirty_units = native_build_env_saved_v1(NATIVE_FILE_WORKER_DIRTY_UNITS_ENV_V1)
+    env_set(NATIVE_FILE_WORKER_DIRTY_UNITS_ENV_V1, "{dispatch_plan.total_dirty_units}")
     val cache_base_for_shm = native_build_cache_dir_base_for_v1(args, env_get("SIMPLE_NATIVE_BUILD_CACHE_DIR") ?? "")
     val shm_guard = native_file_worker_shm_env_begin_v1(
         cache_base_for_shm, hir_queue, _unit_manifest, source_root, snapshot_root,
@@ -3894,6 +3899,7 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
     if trace_receipts:
         file_pool_trace_v1("pool.returned")
     native_file_worker_shm_env_end_v1(shm_guard)
+    native_build_env_restore_v1(NATIVE_FILE_WORKER_DIRTY_UNITS_ENV_V1, old_dirty_units)
     native_build_env_restore_v1(FILE_WORKER_REUSE_ENV_V1, old_reuse)
     native_build_env_restore_v1(NATIVE_FILE_WORKER_HIR_QUEUE_ENV_V1, old_hir_queue)
     if reuse_path != "":
@@ -4036,9 +4042,14 @@ pub fn run_native_file_worker_v1(args: [text]) -> i64:
     if file_worker_module_scoped_selected_v1(env_get(NATIVE_BOOTSTRAP_WHOLE_PROGRAM_ENV_V1) ?? "", true):
         val unit_explicit_raw = env_get_nullable(NATIVE_FILE_WORKER_BATCH_ENV_V1) ?? ""
         val unit_host_kib = host_physmem_total_kib()
+        val unit_effective_units = native_file_unit_direct_effective_units_v1(
+            env_get_nullable(NATIVE_FILE_WORKER_DIRTY_UNITS_ENV_V1) ?? "",
+            native_build_closure_selected_count_v1())
         val unit_plan = native_file_worker_plan_batch_for_host_v1(
-            unit_explicit_raw, spec, [native_build_closure_selected_count_v1()], unit_host_kib)
+            unit_explicit_raw, spec, [unit_effective_units], unit_host_kib)
         val unit_batch = unit_plan.batch_size
+        val unit_single_round = native_file_unit_direct_single_round_closure_v1(
+            unit_effective_units, unit_plan.worker_count, unit_batch)
         val unit_explicit = unit_explicit_raw.trim().to_int() ?? 0
         if unit_explicit > unit_batch:
             eprint "[file-worker] {NATIVE_FILE_WORKER_BATCH_ENV_V1}={unit_explicit} clamped to {unit_batch} by low-memory host cap (host_total_kib={unit_host_kib})"
@@ -4057,6 +4068,7 @@ pub fn run_native_file_worker_v1(args: [text]) -> i64:
             mir_queue: mir_queue,
             batch: unit_batch,
             mode: direct_mode,
+            single_round_closure: unit_single_round,
             subprocess_fallback: direct_fallback)
         return native_file_unit_worker_loop_v1(direct_invoker, owner, mir_queue, hir_queue)
     var round: i64 = 0

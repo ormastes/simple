@@ -1,6 +1,6 @@
-# HirLowering.register_imported_symbol_inner restores dangling current_trait_assoc_names handle across transient module scope (P2, open)
+# HirLowering.register_imported_symbol_inner restores dangling current_trait_assoc_names handle across transient module scope (P2, fixed)
 
-- **Status:** OPEN (P2)
+- **Status:** FIXED (P2)
 
 ## Observed facts (Windows, 2026-12-17)
 - Observed on multi-module closures importing a trait with methods (e.g., `use std.spec` via `min_spec.spl` or `min_import.spl`) on the natively built Windows P4 (`simple-debug-nostage4.exe`) or P5 (`simple-debug.exe`) debug CLI: HIR lowering of the module following import registration prints a non-fatal runtime error:
@@ -36,3 +36,15 @@
 - `HirLowering.swap_current_trait_assoc_names_in_place` (`src/compiler/20.hir/hir_lowering/types.spl`) and the three save/swap/restore sites (`module_import_registration.spl`, `module_declarations_bootstrap.spl`, `trait_impl_lowering.spl`) mutate `self.current_trait_assoc_names` in place via `pop()`/`push()`, preserving the constructor-owned array handle across per-module transient HIR scopes.
 - `HirLowering.clear_current_trait_assoc_names_in_place` (`src/compiler/20.hir/hir_lowering/context_helpers.spl`) clears `self.current_trait_assoc_names` in place inside `HirLowering.begin_module`.
 - Verified by `test/01_unit/compiler/hir/trait_assoc_names_inplace_restore_spec.spl`, `test/01_unit/compiler/hir/trait_assoc_names_transient_scope_spec.spl` (4 examples, 0 failures), and a native LLVM AOT probe (`rt_transient_array_scope_begin` / `rt_transient_array_scope_end` returning `PROBE_OK len=0` with zero invalid-array-handle errors).
+
+### 2026-12-17: verification and §9 closure on release/1.0.0 tip (`f7bbffe2a51`)
+- Repo-wide grep of `current_trait_assoc_names` across `src/` confirms zero remaining direct field-rebinding assignments (`self.current_trait_assoc_names = ...`).
+- All three trait save/restore sites use `swap_current_trait_assoc_names_in_place` (`src/compiler/20.hir/hir_lowering/types.spl:1828-1836`):
+  - `src/compiler/20.hir/hir_lowering/_Items/module_import_registration.spl:1063-1075`
+  - `src/compiler/20.hir/hir_lowering/_Items/module_declarations_bootstrap.spl:479-492`
+  - `src/compiler/20.hir/hir_lowering/_Items/trait_impl_lowering.spl:193-229`
+- `HirLowering.begin_module` (`src/compiler/20.hir/hir_lowering/context_helpers.spl:115`) calls `clear_current_trait_assoc_names_in_place` (`src/compiler/20.hir/hir_lowering/context_helpers.spl:70-73`).
+- Regression specs verified on `f7bbffe2a51` (`linux_x86_64`, Rust seed interpreter, `--no-session-daemon`):
+  - `test/01_unit/compiler/hir/trait_assoc_names_inplace_restore_spec.spl`: 3 total, 3 passed, 0 failed (`9534ms`, wall `14.097s`)
+  - `test/01_unit/compiler/hir/trait_assoc_names_transient_scope_spec.spl`: 4 total, 4 passed, 0 failed (`9266ms`, wall `12.185s`)
+- Closed as `fixed` under §9 `allowed_common_global` (`PR #18095`, `PR #18116`).

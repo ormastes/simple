@@ -1,0 +1,131 @@
+# @tag: rendering, browser_engine, effect_engine
+# @cover src/lib/gc_async_mut/gpu/browser_engine/backend_screenshot_capture.spl 80%
+# @cover src/lib/gc_async_mut/gpu/browser_engine/browser_renderer.spl 80%
+#
+# Reproducer & prevention spec for:
+# doc/08_tracking/bug/capture_with_effect_engine_ignores_engine_kind_2026-12-17.md
+#
+# Verifies that capture_with_effect_engine and BrowserRenderer thread
+# engine_kind ("int" vs "float") through to distinct IntEffectEngine and
+# FloatEffectEngine implementations, fail closed on unknown engine kinds,
+# and do not leak effect-engine overrides into default BrowserRenderer renders.
+
+use std.spec.{describe, context, it, expect}
+use std.spec.step
+use common.render_scene.engine_int.{int_effect_engine}
+use common.render_scene.engine_float.{float_effect_engine}
+use common.render_scene.scene.{RenderScene, scene_gradient_rect}
+use common.render_scene.executor.{
+    select_effect_engine, get_effect_engine, clear_effect_engine,
+    execute_scene_to_buffer
+}
+use std.gc_async_mut.gpu.browser_engine.browser_renderer.{BrowserRenderer}
+use std.gc_async_mut.gpu.browser_engine.backend_screenshot_capture.{
+    BackendCapture, capture_with_effect_engine, capture_with_backend
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
+    web_effect_engine_kind
+}
+use os.compositor.screenshot_compare.{compare_exact, compare_pixel_buffers}
+
+val W: i32 = 16
+val H: i32 = 8
+
+fn _gradient_html() -> text:
+    "<!doctype html><html><body style=\"margin: 0; background: #000000;\"><div style=\"width: 16px; height: 8px; background: linear-gradient(to right, #000000, #ffffff);\"></div></body></html>"
+
+describe "capture_with_effect_engine dispatch":
+
+    context "EffectEngine int vs float selection":
+
+        it "selects distinct IntEffectEngine and FloatEffectEngine implementations":
+            step("Verify select_effect_engine switches between int and float engines")
+            select_effect_engine("int")
+            expect(get_effect_engine().name()).to_equal("int")
+            select_effect_engine("float")
+            expect(get_effect_engine().name()).to_equal("float")
+
+            val int_eng = int_effect_engine()
+            val float_eng = float_effect_engine()
+            # At t = 1/2 across 0..255, int truncates to 127 while float rounds to 128
+            expect(int_eng.gradient_color(0xFF000000u32, 0xFFFFFFFFu32, 1, 3)).to_equal(0xFF7F7F7Fu32)
+            expect(float_eng.gradient_color(0xFF000000u32, 0xFFFFFFFFu32, 1, 3)).to_equal(0xFF808080u32)
+
+            var scene = RenderScene.new(3, 1)
+            scene = scene.push(scene_gradient_rect(0, 0, 3, 1, 0xFF000000u32, 0xFFFFFFFFu32))
+            select_effect_engine("int")
+            val int_buf = execute_scene_to_buffer(scene, [0u32, 0u32, 0u32], 3, 1)
+            select_effect_engine("float")
+            val float_buf = execute_scene_to_buffer(scene, [0u32, 0u32, 0u32], 3, 1)
+            clear_effect_engine()
+
+            expect(int_buf[1]).to_equal(0xFF7F7F7Fu32)
+            expect(float_buf[1]).to_equal(0xFF808080u32)
+
+    context "BrowserRenderer effect-engine threading":
+
+        it "threads engine_kind through capture_with_effect_engine and produces distinct outputs":
+            step("Render gradient HTML via capture_with_effect_engine for int and float")
+            val html = _gradient_html()
+            val int_cap = capture_with_effect_engine(html, W, H, "int")
+            expect(get_effect_engine().name()).to_equal("int")
+            val float_cap = capture_with_effect_engine(html, W, H, "float")
+            expect(get_effect_engine().name()).to_equal("float")
+
+            expect(int_cap.success).to_equal(true)
+            expect(float_cap.success).to_equal(true)
+            expect(int_cap.backend_name).to_equal("software")
+            expect(float_cap.backend_name).to_equal("software")
+            expect(int_cap.pixels.len()).to_equal(W * H)
+            expect(float_cap.pixels.len()).to_equal(W * H)
+
+            # Int32 truncation and Float64 rounding must produce distinct pixel buffers
+            val exact = compare_exact(int_cap.pixels, float_cap.pixels, W, H)
+            expect(exact.match_percentage).to_be_less_than(10000)
+
+            # While staying closely aligned within effect-engine tolerance
+            val tol = compare_pixel_buffers(int_cap.pixels, float_cap.pixels, W, H, 3)
+            expect(tol.match_percentage).to_equal(10000)
+            clear_effect_engine()
+
+        it "restores default HTML raster effect-engine scope after capture":
+            step("Ensure capture_with_effect_engine does not leak override to default BrowserRenderer")
+            val html = _gradient_html()
+            val float_cap = capture_with_effect_engine(html, W, H, "float")
+            expect(float_cap.success).to_equal(true)
+            expect(web_effect_engine_kind()).to_equal("")
+
+            val default_renderer = BrowserRenderer.create(W, H)
+            expect(default_renderer.effect_engine_name()).to_equal("")
+            val int_renderer = BrowserRenderer.create_with_effect_engine(W, H, "software", "int")
+            expect(int_renderer.effect_engine_name()).to_equal("int")
+            expect(int_renderer.backend_name()).to_equal("software")
+
+            val default_cap = capture_with_backend(html, W, H, "software")
+            expect(default_cap.success).to_equal(true)
+            expect(web_effect_engine_kind()).to_equal("")
+            clear_effect_engine()
+
+    context "fail-closed validation":
+
+        it "rejects unknown engine_kind values in capture_with_effect_engine and BrowserRenderer":
+            step("Verify unknown and empty engine_kind fail closed")
+            val html = _gradient_html()
+            val bogus = capture_with_effect_engine(html, W, H, "bogus")
+            expect(bogus.success).to_equal(false)
+            expect(bogus.backend_name).to_equal("bogus")
+            expect(bogus.error).to_equal("unknown effect engine")
+            expect(bogus.pixels.len()).to_equal(0)
+
+            val empty_kind = capture_with_effect_engine(html, W, H, "")
+            expect(empty_kind.success).to_equal(false)
+            expect(empty_kind.error).to_equal("unknown effect engine")
+
+            val bad_dims = capture_with_effect_engine(html, 0, H, "int")
+            expect(bad_dims.success).to_equal(false)
+            expect(bad_dims.error).to_equal("invalid dimensions")
+
+            var bad_renderer = BrowserRenderer.create_with_effect_engine(W, H, "software", "vulkan-effect")
+            val bad_result = bad_renderer.render_html_to_pixels(html)
+            expect(bad_result.ok).to_equal(false)
+            expect(bad_result.error).to_contain("unknown effect engine")

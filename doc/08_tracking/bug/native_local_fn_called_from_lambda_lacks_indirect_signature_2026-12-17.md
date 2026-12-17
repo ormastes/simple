@@ -42,3 +42,11 @@ Once this is fixed, tighten that case to require result=1 and verify native_stru
   - Sibling MIR specs (`--no-session-daemon`): `lambda_bound_call_direct_spec.spl` (`6/6`), `lambda_lift_symbol_owner_spec.spl` (`1/1`), `array_any_closure_lowering_spec.spl` (`3/3`).
   - `test/01_unit/compiler/codegen/struct_closure_capture_thread_native_spec.spl` skips (`2/2` skipped) in this worktree because no rebuilt native compiler binary is present.
 - **Pending:** Rebuild native compiler binary and run `test/01_unit/compiler/codegen/fixtures/struct_closure_capture_thread_nested.spl` (`struct_closure_capture_thread_native_spec.spl`) to confirm end-to-end native execution (`result=1`) and close `native_struct_closure_capture_hang_2026-06-05` / TODO 1360.
+
+
+## 2026-12-17 carbon-bugclose-L3 re-verification (`verification_pending`, `linux_aarch64`)
+
+- `test/01_unit/compiler/mir/local_fn_called_from_lambda_signature_spec.spl`: 3/3 PASS on `SEED` (`--mode=interpreter`, `SIMPLE_LIB=src`).
+- `test/01_unit/compiler/codegen/struct_closure_capture_thread_native_spec.spl` with `SIMPLE_SPEC_COMPILER=$STAGE2` (pinned `519d0a7279b1594d9d414a51528d97c924e265640529cd81d64221b44690dea7`): 0/2 FAIL (spec invokes `native-build` without `--entry-closure`, hitting whole-project worker RSS/exit 1).
+- Direct `STAGE2 native-build --entry-closure --backend=llvm` on `test/01_unit/compiler/codegen/fixtures/struct_closure_capture_thread_nested.spl`: still fails at MIR lowering (`MIR lowering error: indirect callable lacks a proven function signature` at `:10:29`) because pinned `STAGE2` precedes the `p15-abi-mir` fix in `release/1.0.0`.
+- Status remains `verification_pending` awaiting a rebuilt native Stage 2/3 compiler binary.

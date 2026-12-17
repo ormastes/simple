@@ -78,3 +78,15 @@ SPEC FILE VERDICT: ...positional_direct_spec.spl outcome=ERROR declared>=3 execu
 
 It goes green once the seed is redeployed; under a Stage 2 `SIMPLE_BIN` it tests the self-hosted engine.
 Positional HIR spec `test/01_unit/compiler/backend/interpreter_free_me_receiver_positional_hir_spec.spl` covers the self-hosted interpreter path directly.
+
+
+## Verification & Closure (2026-12-17, `carbon-bugclose-20261217`, `linux_aarch64`)
+
+- **Status:** `closed` (`fixed` for self-hosted backend interpreter; MIR lowering half tracked separately in `doc/08_tracking/bug/db/native_lowering_free_me_receiver_not_named_self_2026-12-16.sdn`)
+- **`SEED` (`7822808a`, `--mode=interpreter`):**
+  - `test/01_unit/compiler/backend/interpreter_free_me_receiver_positional_hir_spec.spl`: `3/3 PASS`
+  - `test/01_unit/compiler/backend/interpreter_free_me_receiver_copyback_hir_spec.spl`: `4/4 PASS`
+  - `test/01_unit/compiler/50.mir/free_me_receiver_position_spec.spl`: `3/3 PASS`
+  - `test/01_unit/compiler/backend/interpreter_free_me_receiver_positional_direct_spec.spl`: `1/4 passed, 3/4 failed` on stale Rust `SEED` (expected per `@tag:in-development` note above)
+- **`STAGE2-8056804` (`519d0a72`) direct `run`:**
+  - `test/01_unit/compiler/backend/interpreter_free_me_receiver_positional_direct_spec.spl`: `4/4 PASS` (`0 failures`, `rc=0`)
