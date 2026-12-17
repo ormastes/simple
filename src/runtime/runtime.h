@@ -66,30 +66,6 @@ int32_t rt_sve_read_vl_bytes(void);
 bool rt_riscv_has_v_ext(void);
 int32_t rt_cuda_sm_version(int32_t device);
 
-/* ===== Recoverable language exception frames =====
- *
- * Frames are fixed-capacity, per-thread runtime storage.  The compiler owns
- * the language semantics and calls `_setjmp` directly with the pointer
- * returned by rt_exception_frame_push(); the runtime only owns bounded frame
- * storage and the non-local transfer mechanism.
- */
-void*    rt_exception_frame_push(void);
-void     rt_exception_frame_pop(void);
-typedef struct RtExceptionCapture {
-    int64_t payload;
-    int64_t status;
-} RtExceptionCapture;
-RtExceptionCapture rt_exception_frame_capture(int64_t setjmp_status);
-int64_t  rt_exception_frame_finish(int64_t setjmp_status);
-int64_t  rt_exception_peek_payload(void);
-int64_t  rt_exception_peek_type_tag(void);
-int64_t  rt_exception_caught_type_tag(void);
-int64_t  rt_exception_frame_depth(void);
-int64_t  rt_exception_frame_capacity(void);
-int64_t  __simple_exception_type_tag(void);
-int64_t  __simple_exception_set_type_tag(int64_t type_tag);
-void     rt_exception_throw(int64_t payload, int64_t type_tag);
-void     rt_exception_resume(int64_t payload, int64_t type_tag);
 bool rt_is_debug_mode_enabled(void);
 bool rt_is_interpreter_runtime(void);
 bool rt_is_jit_runtime(void);

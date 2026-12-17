@@ -18568,8 +18568,8 @@ bool rt_file_unlock(int64_t handle) {
  * negative read size is a caller bug, not an OS failure. The seed interpreter
  * (interpreter_extern/io_file.rs) and the self-hosted interpreter
  * (interpreter_run_abi.spl) raise with the texts below; the C runtime has no
- * catchable raise (rt_exception_throw is declared, never defined), so it
- * panics. Genuine OS failures keep their -1 / NIL / false results. */
+ * catchable raise (Simple has no exceptions; rt_panic -> spl_panic aborts), so
+ * it panics. Genuine OS failures keep their -1 / NIL / false results. */
 static void rt_io_file_contract_raise(const char* msg) {
     spl_panic(msg);
 }
