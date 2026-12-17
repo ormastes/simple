@@ -113,6 +113,11 @@ static bool win_cmd_is_cmd_exe(const char* cmd) {
     return false;
 }
 
+static bool win_cmd_is_autorun_switch(const char* a) {
+    return a && (a[0] == '/' || a[0] == '-') &&
+           (a[1] == 'd' || a[1] == 'D') && a[2] == '\0';
+}
+
 static bool win_cmd_is_shell_switch(const char* a) {
     return a && (a[0] == '/' || a[0] == '-') &&
            (a[1] == 'c' || a[1] == 'C' || a[1] == 'k' || a[1] == 'K') && a[2] == '\0';
@@ -132,13 +137,18 @@ static bool win_cmd_shell_payload_single_line(const char* s) {
 }
 
 static char* win_cmd_build_shell_line(const char* cmd, const char* sw, const char* payload) {
-    size_t total = strlen(cmd) + strlen(sw) + strlen(payload) + 16;
+    size_t cmd_len = strlen(cmd);
+    size_t sw_len = strlen(sw);
+    size_t pay_len = strlen(payload);
+    if (cmd_len > (SIZE_MAX - 24) / 2) return NULL;
+    size_t total = (cmd_len * 2) + sw_len + pay_len + 24;
+    if (total < pay_len) return NULL;
     char* out = (char*)malloc(total);
     if (!out) return NULL;
     out[0] = '\0';
     size_t pos = 0;
     if (!win_cmd_append_arg(out, total, &pos, cmd) ||
-        !win_cmd_append_str(out, total, &pos, " /S ") ||
+        !win_cmd_append_str(out, total, &pos, " /D /S ") ||
         !win_cmd_append_str(out, total, &pos, sw) ||
         !win_cmd_append_str(out, total, &pos, " \"") ||
         !win_cmd_append_str(out, total, &pos, payload) ||
@@ -160,16 +170,25 @@ static char* win_cmd_build_line(const char* cmd, const char** args, int64_t arg_
         }
     }
 
-    if (arg_count == 2 && args && win_cmd_is_cmd_exe(cmd) &&
-        win_cmd_is_shell_switch(args[0]) &&
-        win_cmd_shell_payload_needs_verbatim(args[1])) {
-        /* Fail closed: a multi-line shell payload cannot be represented on a
-         * Windows command line at all. Returning NULL surfaces as a spawn
-         * failure; silently truncating it at the CR would run a PREFIX of what
-         * the caller asked for, which at a shell boundary is the dangerous
-         * outcome. */
-        if (!win_cmd_shell_payload_single_line(args[1])) return NULL;
-        return win_cmd_build_shell_line(cmd, args[0], args[1]);
+    if (args && win_cmd_is_cmd_exe(cmd)) {
+        if (arg_count == 2 &&
+            win_cmd_is_shell_switch(args[0]) &&
+            win_cmd_shell_payload_needs_verbatim(args[1])) {
+            /* Fail closed: a multi-line shell payload cannot be represented on a
+             * Windows command line at all. Returning NULL surfaces as a spawn
+             * failure; silently truncating it at the CR would run a PREFIX of what
+             * the caller asked for, which at a shell boundary is the dangerous
+             * outcome. */
+            if (!win_cmd_shell_payload_single_line(args[1])) return NULL;
+            return win_cmd_build_shell_line(cmd, args[0], args[1]);
+        }
+        if (arg_count == 3 &&
+            win_cmd_is_autorun_switch(args[0]) &&
+            win_cmd_is_shell_switch(args[1]) &&
+            win_cmd_shell_payload_needs_verbatim(args[2])) {
+            if (!win_cmd_shell_payload_single_line(args[2])) return NULL;
+            return win_cmd_build_shell_line(cmd, args[1], args[2]);
+        }
     }
 
     /* A .bat/.cmd target is re-parsed by cmd.exe: refuse metacharacters
