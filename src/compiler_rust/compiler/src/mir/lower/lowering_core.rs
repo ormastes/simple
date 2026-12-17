@@ -4678,7 +4678,7 @@ impl<'a> MirLowerer<'a> {
         self.array_capacity_local_sources.clear();
         (self.stored_array_copies, self.struct_array_copies) = self.plan_stored_array_copies(
             &func.body,
-            func.params.len(),
+            &func.params.iter().map(|p| p.is_mutable()).collect::<Vec<_>>(),
             &func.locals.iter().map(|l| l.ty).collect::<Vec<_>>(),
         );
         self.pending_struct_array_copies.clear();

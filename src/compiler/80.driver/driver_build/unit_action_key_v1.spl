@@ -1515,8 +1515,101 @@ pub fn unit_inventory_closure_filter_applies_v1(closure_mode: text, published_re
         return false
     closure_mode == "entry-closure" or closure_mode == "entry-positional"
 
+fn _unit_strip_root_prefix_v1(norm_path: text, snap_prefix: text, root_prefix: text) -> text:
+    if snap_prefix != "" and norm_path.starts_with(snap_prefix + "/"):
+        return norm_path.substring(snap_prefix.byte_len() + 1)
+    if root_prefix != "" and norm_path.starts_with(root_prefix + "/"):
+        return norm_path.substring(root_prefix.byte_len() + 1)
+    norm_path
+
+fn _unit_trim_trailing_slash_v1(path: text) -> text:
+    var norm = unit_action_normalize_path_v1(path)
+    while norm.byte_len() > 1 and norm.ends_with("/"):
+        norm = norm.substring(0, norm.byte_len() - 1)
+    norm
+
+# Resolves `scope_paths` to only the entries named by `closure_identities`.
+# Uses O(|closure|) `source_digests` lookups when available so --entry-closure
+# never scans all 52,641 SCV rows, falling back to `unit_inventory_closure_keep_v1`
+# when `source_digests` is empty or uses another prefix spelling.
+pub fn unit_inventory_closure_resolve_paths_v1(
+        scope_paths: [text],
+        source_digests: Dict<text, text>,
+        source_root: text,
+        snapshot_root: text,
+        closure_identities: [text]) -> [text]:
+    if closure_identities.len() == 0 or scope_paths.len() == 0:
+        return scope_paths
+    val snap_prefix = _unit_trim_trailing_slash_v1(snapshot_root)
+    val root_prefix = _unit_trim_trailing_slash_v1(source_root)
+    if source_digests.len() > 0:
+        var resolved: [text] = []
+        var seen: Dict<text, bool> = {}
+        for raw_id in closure_identities:
+            val norm_id = unit_action_normalize_path_v1(raw_id)
+            if norm_id == "":
+                continue
+            val rel_id = _unit_strip_root_prefix_v1(norm_id, snap_prefix, root_prefix)
+            var matched = ""
+            if snap_prefix != "":
+                val snap_cand = snap_prefix + "/" + rel_id
+                if source_digests.contains_key(snap_cand):
+                    matched = snap_cand
+            if matched == "" and root_prefix != "":
+                val root_cand = root_prefix + "/" + rel_id
+                if source_digests.contains_key(root_cand):
+                    matched = root_cand
+            if matched == "" and source_digests.contains_key(norm_id):
+                matched = norm_id
+            if matched != "" and not seen.contains_key(matched):
+                seen[matched] = true
+                resolved.push(matched)
+        if resolved.len() > 0:
+            return resolved
+    var scope_rel_paths: [text] = []
+    for sp in scope_paths:
+        scope_rel_paths.push(_unit_strip_root_prefix_v1(
+            unit_action_normalize_path_v1(sp), snap_prefix, root_prefix))
+    val keep = unit_inventory_closure_keep_v1(scope_rel_paths, closure_identities)
+    var out: [text] = []
+    var idx: i64 = 0
+    while idx < scope_paths.len():
+        if keep[idx]:
+            out.push(scope_paths[idx])
+        idx = idx + 1
+    out
+
+# Filters `dirty_paths` to only paths matching the kept closure units.
+# Empty `dirty_paths` stays empty ("all manifest units dirty"); a non-empty
+# `dirty_paths` with zero closure matches returns a non-matching sentinel so
+# `unit_offload_dispatch_plan_new_v1` preserves `filter_dirty = true`.
+pub fn unit_inventory_closure_filter_dirty_paths_v1(
+        dirty_paths: [text],
+        kept_paths: [text],
+        kept_rel_paths: [text]) -> [text]:
+    if dirty_paths.len() == 0:
+        return []
+    var kept_set: Dict<text, bool> = {}
+    for p in kept_paths:
+        val norm_p = unit_action_normalize_path_v1(p)
+        if norm_p != "":
+            kept_set[norm_p] = true
+    for r in kept_rel_paths:
+        val norm_r = unit_action_normalize_path_v1(r)
+        if norm_r != "":
+            kept_set[norm_r] = true
+    var filtered: [text] = []
+    for dp in dirty_paths:
+        val norm_dp = unit_action_normalize_path_v1(dp)
+        if kept_set.contains_key(norm_dp):
+            filtered.push(dp)
+    if filtered.len() > 0:
+        return filtered
+    ["__none_dirty_in_closure__"]
+
 export unit_offload_receipt_to_sdn_v1, unit_offload_receipt_parse_sdn_v1
 export UnitCarbonPackDefV1, UnitPrebuiltSidecarV1, UnitPreDispatchClassV1
 export unit_prebuilt_archive_name_v1, unit_parse_carbon_packs_sdn_v1, unit_find_pack_for_path_v1
 export unit_parse_prebuilt_sidecar_v1, unit_pre_dispatch_classify_v1
 export unit_inventory_closure_keep_v1, unit_inventory_closure_filter_applies_v1
+export unit_inventory_closure_resolve_paths_v1, unit_inventory_closure_filter_dirty_paths_v1

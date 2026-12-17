@@ -1,0 +1,130 @@
+# @cover src/compiler/70.backend/backend/interpreter.spl
+# @cover src/compiler/70.backend/backend/jit_interpreter.spl
+# doc/08_tracking/bug/script_toplevel_initializers_eager_and_twice_2026-12-16.md
+#
+# Script modules (no user `fn main`, synthetic `main`) must evaluate top-level
+# `val`/`var` initializers once, in source order inside synthetic `main` —
+# never eagerly at entry before preceding top-level statements and never twice.
+# Modules with an explicit `fn main` and imported provider modules must still
+# initialize their top-level constants before `main`.
+use std.spec.{describe, it, expect}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.hir.hir_lowering.types.{HirLowering, LoweringErrorKind, hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.backend.jit_interpreter.{JitInterpreterConfig, JitInterpreterBackend}
+use compiler.common.config.{Logger}
+
+extern fn rt_env_set(key: text, value: text) -> bool
+extern fn rt_env_get(key: text) -> text?
+
+fn lower_script(src: text) -> HirModule:
+    val module = parse_full_frontend(src, "script_init.spl", "script_init", Logger(level: 0))
+    var lowering = HirLowering.with_filename("script_init.spl")
+    val hir = lowering.lower_module(module)
+    var hard_errors = 0
+    for le in lowering.errors:
+        match le.kind:
+            case LoweringErrorKind.Recovered: ()
+            case _: hard_errors = hard_errors + 1
+    expect(hard_errors).to_equal(0)
+    hir
+
+fn render_result(result: Result<BackendResult, BackendError>) -> text:
+    match result:
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(BackendResult.Value(v)): "value:" + v.to_text()
+        case Ok(_): "other"
+        case Err(e): "error:" + e.message
+
+fn interp_run(src: text) -> text:
+    var backend = InterpreterBackendImpl.new()
+    render_result(backend.interpret_hir_module(lower_script(src)))
+
+fn jit_run(src: text) -> text:
+    var backend = JitInterpreterBackend.new(JitInterpreterConfig.interpret_only())
+    render_result(backend.process_module(lower_script(src)))
+
+fn jit_run_default(src: text) -> text:
+    var backend = JitInterpreterBackend.new(JitInterpreterConfig.default())
+    render_result(backend.process_module(lower_script(src)))
+
+fn interp_run_importing(entry_src: text, dep_src: text, dep_name: text) -> text:
+    val log = Logger(level: 0)
+    var dep_lowering = HirLowering.with_filename(dep_name + ".spl")
+    val provider = dep_lowering.lower_module(parse_full_frontend(dep_src, dep_name + ".spl", dep_name, log))
+    val dep_module = parse_full_frontend(dep_src, dep_name + ".spl", dep_name, log)
+    val entry_module = parse_full_frontend(entry_src, "script_init.spl", "script_init", log)
+    var modules: Dict<text, Module> = {}
+    modules[dep_name] = dep_module
+    modules["script_init"] = entry_module
+    val sources = [
+        SourceFile(path: dep_name + ".spl", content: dep_src, module_name: dep_name),
+        SourceFile(path: "script_init.spl", content: entry_src, module_name: "script_init")
+    ]
+    var lowering = hirlowering_for_module("script_init.spl", module_surfaces_from_modules(modules, sources).unwrap())
+    val entry = lowering.lower_module(entry_module)
+    var providers: Dict<text, HirModule> = {}
+    providers[dep_name] = provider
+    val no_ownership_providers: Dict<text, HirModule> = {}
+    var backend = InterpreterBackendImpl.new()
+    render_result(backend.interpret_hir_module_with_live_providers(entry, no_ownership_providers, providers))
+
+val ORDER_ARRAY_SRC = "var xs: [i64] = []\nxs.push(4)\nval first = xs[0]\nfirst\n"
+val ORDER_DIV_SRC = "var d = 0\nd = 2\nval q = 10 / d\nq\n"
+
+val ENV_KEY = "SIMPLE_SCRIPT_INIT_ONCE_PROBE"
+val ONCE_PROBE_SRC = "extern fn rt_env_get(key: text) -> text?\nextern fn rt_env_set(key: text, value: text) -> bool\n\nfn tick() -> i64:\n    val cur = rt_env_get(\"SIMPLE_SCRIPT_INIT_ONCE_PROBE\") ?? \"\"\n    val next = cur + \"x\"\n    val _ok = rt_env_set(\"SIMPLE_SCRIPT_INIT_ONCE_PROBE\", next)\n    next.len()\n\nval t = tick()\nt\n"
+
+val EXPLICIT_MAIN_SRC = "val BASE = 40\n\nfn add_base(x: i64) -> i64:\n    BASE + x\n\nfn main() -> i64:\n    add_base(2)\n"
+val EXPLICIT_MAIN_ORDER_SRC = "val A = B + 1\nval B = 41\n\nfn main() -> i64:\n    A\n"
+val EXPLICIT_MAIN_ONCE_SRC = "var count = 0\n\nfn tick() -> i64:\n    count = count + 1\n    count\n\nval T = tick()\n\nfn main() -> i64:\n    T * 10 + count\n"
+
+describe "script top-level initializers run once in source order":
+    it "(a) evaluates order-dependent array initializer after preceding push in interpreter and JIT":
+        expect(interp_run(ORDER_ARRAY_SRC)).to_equal("int:4")
+        expect(jit_run(ORDER_ARRAY_SRC)).to_equal("int:4")
+        expect(jit_run_default(ORDER_ARRAY_SRC)).to_equal("int:4")
+
+    it "(a) evaluates order-dependent division initializer after preceding assignment in interpreter and JIT":
+        expect(interp_run(ORDER_DIV_SRC)).to_equal("int:5")
+        expect(jit_run(ORDER_DIV_SRC)).to_equal("int:5")
+        expect(jit_run_default(ORDER_DIV_SRC)).to_equal("int:5")
+
+    it "(b) evaluates side-effecting script initializer once (not twice) in interpreter and JIT":
+        val _ok1 = rt_env_set(ENV_KEY, "")
+        expect(interp_run(ONCE_PROBE_SRC)).to_equal("int:1")
+        expect(rt_env_get(ENV_KEY) ?? "").to_equal("x")
+
+        val _ok2 = rt_env_set(ENV_KEY, "")
+        expect(jit_run(ONCE_PROBE_SRC)).to_equal("int:1")
+        expect(rt_env_get(ENV_KEY) ?? "").to_equal("x")
+
+        val _ok3 = rt_env_set(ENV_KEY, "")
+        expect(jit_run_default(ONCE_PROBE_SRC)).to_equal("int:1")
+        expect(rt_env_get(ENV_KEY) ?? "").to_equal("x")
+        val _ok4 = rt_env_set(ENV_KEY, "")
+
+    it "(b) evaluates side-effecting script initializer once against imported provider state":
+        val dep_src = "pub var calls = 0\n\npub fn tick() -> i64:\n    calls = calls + 1\n    calls\n"
+        val entry_src = "use init_dep.\{tick\}\n\nval first = tick()\nfirst * 10 + tick()\n"
+        expect(interp_run_importing(entry_src, dep_src, "init_dep")).to_equal("int:12")
+
+    it "(c) preserves eager module constant initialization for explicit fn main":
+        expect(interp_run(EXPLICIT_MAIN_SRC)).to_equal("int:42")
+        expect(jit_run(EXPLICIT_MAIN_SRC)).to_equal("int:42")
+        expect(interp_run(EXPLICIT_MAIN_ORDER_SRC)).to_equal("int:42")
+        expect(jit_run(EXPLICIT_MAIN_ORDER_SRC)).to_equal("int:42")
+        expect(interp_run(EXPLICIT_MAIN_ONCE_SRC)).to_equal("int:11")
+        expect(jit_run(EXPLICIT_MAIN_ONCE_SRC)).to_equal("int:11")
+
+    it "(c) preserves eager constant initialization for imported providers":
+        val dep_src = "pub val K = 40\npub var calls = 0\n\npub fn tick() -> i64:\n    calls = calls + 1\n    calls\n"
+        val entry_src = "use prov_dep.\{K, tick\}\n\nval local_v = tick()\nK + local_v\n"
+        expect(interp_run_importing(entry_src, dep_src, "prov_dep")).to_equal("int:41")

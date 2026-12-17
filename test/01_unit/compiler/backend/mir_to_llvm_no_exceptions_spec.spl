@@ -1,0 +1,86 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# Backend fail-closed no-exceptions & terminator attribute-scan contract
+
+Verifies the exact terminator-handling slices of `MirToLlvm` (`core_codegen.spl`),
+Cranelift (`cranelift_codegen_adapter.spl`), and native ISel backends without
+pulling the 691-module `_MirToLlvm` closure into the HIR interpreter:
+1. `MirToLlvm.translate_terminator_at` fails closed on `Throw`, `Resume`, and
+   `CallTerminator.unwind` with `E-BACKEND-LLVM-UNSUPPORTED-EXCEPTION` +
+   `unreachable` and zero `rt_exception_*` / `_setjmp` emission.
+2. `MirToLlvm.translate_function_with_ir_handle_impl` scans `CallTerminator`
+   and `Abort` before computing `is_readonly`, preventing `readonly`
+   misattribution.
+3. Cranelift `cl_translate_terminator_with_promotion` rejects `Throw`, `Resume`,
+   and `CallTerminator.unwind` with `E-BACKEND-CRANELIFT-UNSUPPORTED-EXCEPTION` +
+   `cranelift_trap(ctx, 1)` and gates normal call/jump lowering behind `else:`.
+"""
+
+# @tag: unit, compiler, backend, llvm, cranelift
+
+use std.spec.*
+use std.nogc_sync_mut.sffi.fs.{file_read_text_unchecked}
+
+fn slice_between(src: text, start_marker: text, end_marker: text) -> text:
+    val start = src.index_of(start_marker) ?? -1
+    if start < 0:
+        return ""
+    val rest = src.substring(start)
+    if end_marker == "":
+        return rest
+    val stop = rest.index_of(end_marker) ?? -1
+    if stop < 0:
+        return rest
+    rest.substring(0, stop)
+
+describe "MirToLlvm & Cranelift fail-closed no-exceptions terminator contracts":
+    it "rejects Throw, Resume, and CallTerminator.unwind in MirToLlvm.translate_terminator_at":
+        val src = file_read_text_unchecked("src/compiler/70.backend/backend/_MirToLlvm/core_codegen.spl") ?? ""
+        expect(src.len()).to_be_greater_than(0)
+        val term_fn = slice_between(src, "me translate_terminator_at(", "\n    me ")
+        expect(term_fn.len()).to_be_greater_than(0)
+
+        val throw_arm = slice_between(term_fn, "case Throw(_, _):", "case Resume(_, _):")
+        expect(throw_arm.contains("self.codegen_error(\"E-BACKEND-LLVM-UNSUPPORTED-EXCEPTION:")).to_equal(true)
+        expect(throw_arm.contains("self.builder.emit(\"  unreachable\")")).to_equal(true)
+
+        val resume_arm = slice_between(term_fn, "case Resume(_, _):", "case CallTerminator(")
+        expect(resume_arm.contains("self.codegen_error(\"E-BACKEND-LLVM-UNSUPPORTED-EXCEPTION:")).to_equal(true)
+        expect(resume_arm.contains("self.builder.emit(\"  unreachable\")")).to_equal(true)
+
+        val call_arm = slice_between(term_fn, "case CallTerminator(", "")
+        val unwind_branch = slice_between(call_arm, "if has_unwind:", "val terminator_tuple_facade")
+        expect(unwind_branch.contains("self.codegen_error(\"E-BACKEND-LLVM-UNSUPPORTED-EXCEPTION:")).to_equal(true)
+        expect(unwind_branch.contains("self.builder.emit(\"  unreachable\")")).to_equal(true)
+        expect(unwind_branch.contains("return")).to_equal(true)
+
+        expect(term_fn.contains("rt_exception_")).to_equal(false)
+        expect(term_fn.contains("_setjmp")).to_equal(false)
+
+    it "scans CallTerminator and Abort before computing is_readonly in MirToLlvm":
+        val src = file_read_text_unchecked("src/compiler/70.backend/backend/_MirToLlvm/core_codegen.spl") ?? ""
+        expect(src.len()).to_be_greater_than(0)
+        val scan_slice = slice_between(src, "case Aggregate(_, _, _):", "val is_readonly = not has_store and not has_call")
+        expect(scan_slice.len()).to_be_greater_than(0)
+        expect(scan_slice.contains("case CallTerminator(_, _, _, _, _, _, _):")).to_equal(true)
+        expect(scan_slice.contains("case Abort(_):")).to_equal(true)
+        expect(scan_slice.contains("has_call = true")).to_equal(true)
+
+    it "rejects Throw, Resume, and CallTerminator.unwind in Cranelift without executing normal call path":
+        val src = file_read_text_unchecked("src/compiler/70.backend/backend/cranelift_codegen_adapter.spl") ?? ""
+        expect(src.len()).to_be_greater_than(0)
+        val cl_fn = slice_between(src, "fn cl_translate_terminator_with_promotion(", "\n# ============================================================================")
+        expect(cl_fn.len()).to_be_greater_than(0)
+
+        val cl_throw = slice_between(cl_fn, "case Throw(_, _):", "case Resume(_, _):")
+        expect(cl_throw.contains("cl_module_codegen_error(cl_module, \"E-BACKEND-CRANELIFT-UNSUPPORTED-EXCEPTION:")).to_equal(true)
+        expect(cl_throw.contains("cranelift_trap(ctx, 1)")).to_equal(true)
+
+        val cl_resume = slice_between(cl_fn, "case Resume(_, _):", "case CallTerminator(")
+        expect(cl_resume.contains("cl_module_codegen_error(cl_module, \"E-BACKEND-CRANELIFT-UNSUPPORTED-EXCEPTION:")).to_equal(true)
+        expect(cl_resume.contains("cranelift_trap(ctx, 1)")).to_equal(true)
+
+        val cl_unwind = slice_between(cl_fn, "case CallTerminator(", "else:")
+        expect(cl_unwind.contains("if unwind.?:")).to_equal(true)
+        expect(cl_unwind.contains("cl_module_codegen_error(cl_module, \"E-BACKEND-CRANELIFT-UNSUPPORTED-EXCEPTION:")).to_equal(true)
+        expect(cl_unwind.contains("cranelift_trap(ctx, 1)")).to_equal(true)

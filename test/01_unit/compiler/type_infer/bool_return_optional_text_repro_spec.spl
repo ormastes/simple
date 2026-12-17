@@ -1,0 +1,139 @@
+"""
+## Purpose and audience
+
+Reproducer and prevention spec for `type_check_bool_return_accepts_optional_text_2026-12-16`
+(TODO 1524):
+- Under `TypecheckPassSeverity.Advisory` (the default build severity) and `Deny`,
+  returning `text?` (either directly or via `x.?` on an `Optional` or unresolved
+  `Infer` receiver/method call) from a `-> bool` method/function must be rejected
+  with `"cannot satisfy the non-optional return type"` as a mandatory error.
+- Prevention: `.is_some()`, `!= nil`, and `-> text?` optional pass-throughs stay
+  clean with zero errors.
+"""
+# @req REQ-BUG-1524-BOOL-RETURN-OPTIONAL
+
+use std.spec.{describe, it, expect, step}
+use compiler.common.config.{Logger}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.common.attributes.{FunctionAttr}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir.*
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.driver.driver_typecheck_severity.{TypecheckPassSeverity}
+use compiler.driver.hir_typecheck_consumer_v1.{
+    HirTypecheckReceiptV1,
+    OptionShapeSeverityVerdictV1,
+    collect_module_typecheck_receipt_v1,
+    option_shape_severity_verdict_v1
+}
+
+fn bpot_receipt(src: text, severity: TypecheckPassSeverity) -> HirTypecheckReceiptV1:
+    val module = parse_full_frontend(src, "bpot_probe.spl", "bpot_probe", Logger(level: 0))
+    var hl = HirLowering.with_filename("bpot_probe.spl")
+    val hir = hl.lower_module(module)
+    expect(hl.errors.len()).to_equal(0)
+    collect_module_typecheck_receipt_v1("bpot_probe", hir, severity)
+
+fn bpot_is_mandatory(v: OptionShapeSeverityVerdictV1) -> bool:
+    match v:
+        case OptionShapeSeverityVerdictV1.MandatoryError: true
+        case OptionShapeSeverityVerdictV1.StandardSeverity: false
+
+describe "-> bool rejects text? and .? optional returns across Advisory and Deny (TODO 1524)":
+    it "escalates non-optional return optional-payload diagnostics as MandatoryError":
+        step("Verify option_shape_severity_verdict_v1 classifies non-optional return diagnostics as MandatoryError")
+        val sample = "[typecheck] wal: optional value of type 'Optional(Str)' cannot satisfy the non-optional return type 'Bool' of function 'checkpoint'"
+        expect(bpot_is_mandatory(option_shape_severity_verdict_v1(sample))).to_equal(true)
+
+    it "rejects WriteAheadLog-style `-> bool` returning `self.write_checkpoint(false).?` under Advisory":
+        step("Check direct and local-bound `.?` returns from `-> bool` method under Advisory")
+        val src_direct =
+            "class WalLike:\n" +
+            "    seq: i64\n\n" +
+            "    me checkpoint() -> bool:\n" +
+            "        self.write_checkpoint(false).?\n\n" +
+            "    me write_checkpoint(locked: bool) -> text?:\n" +
+            "        if locked:\n" +
+            "            return Some(\"ok\")\n" +
+            "        None\n"
+        val rec_direct = bpot_receipt(src_direct, TypecheckPassSeverity.Advisory)
+        expect(rec_direct.errors.len()).to_equal(1)
+        expect(rec_direct.errors[0]).to_contain("cannot satisfy the non-optional return type")
+        expect(rec_direct.errors[0]).to_contain("checkpoint")
+
+        val src_local =
+            "class WalLike:\n" +
+            "    seq: i64\n\n" +
+            "    me checkpoint() -> bool:\n" +
+            "        val result = self.write_checkpoint(false)\n" +
+            "        result.?\n\n" +
+            "    me write_checkpoint(locked: bool) -> text?:\n" +
+            "        None\n"
+        val rec_local = bpot_receipt(src_local, TypecheckPassSeverity.Advisory)
+        expect(rec_local.errors.len()).to_equal(1)
+        expect(rec_local.errors[0]).to_contain("cannot satisfy the non-optional return type")
+        expect(rec_local.errors[0]).to_contain("checkpoint")
+
+    it "rejects `.?` on an Infer-typed expression returned from `-> bool` under Deny and Advisory":
+        step("Construct HIR where ExistsCheck wraps an unresolved Infer-typed method call")
+        val sp = Span.empty()
+        var symbols = SymbolTable.new()
+        val wal_sym = symbols.define("WalBox", SymbolKind.Struct, None, sp, Visibility.Public, false, Some("bpot_infer"))
+        val p_sym = symbols.define("w", SymbolKind.Parameter, Some(HirType(kind: HirTypeKind.Named(wal_sym, []), span: sp)), sp, Visibility.Private, false, None)
+        val fn_sym = symbols.define("chk", SymbolKind.Function, None, sp, Visibility.Public, false, Some("bpot_infer"))
+        val recv = HirExpr(kind: HirExprKind.Var(p_sym), has_type_: true, type_: HirType(kind: HirTypeKind.Named(wal_sym, []), span: sp), span: sp)
+        val call = HirExpr(kind: HirExprKind.MethodCall(recv, "unresolved_opt", [], MethodResolution.Unresolved), has_type_: false, type_: HirType(kind: HirTypeKind.Infer(0, 0), span: sp), span: sp)
+        val exists_expr = HirExpr(kind: HirExprKind.ExistsCheck(call), has_type_: false, type_: HirType(kind: HirTypeKind.Infer(0, 0), span: sp), span: sp)
+        val bool_ty = HirType(kind: HirTypeKind.Bool, span: sp)
+        val param = HirParam(symbol: p_sym, name: "w", type_: HirType(kind: HirTypeKind.Named(wal_sym, []), span: sp), has_default: false, default: exists_expr, span: sp, is_mutable: false)
+        val body = HirBlock(stmts: [], has: true, value: exists_expr, span: sp)
+        val func = HirFunction(
+            symbol: fn_sym, name: "chk", type_params: [], params: [param],
+            return_type: bool_ty, body: body, effects: [],
+            visibility: Visibility.Public, is_async: false, is_static: false,
+            is_public: true, is_method: false, is_mutable: false,
+            is_const: false, is_extern: false, func_attr: FunctionAttr.default(),
+            has_suspension: false, has_doc_comment: false, doc_comment: "",
+            span: sp, is_gpu_kernel: false, gpu_target: "", gpu_backend_order: "",
+            is_generic_template: false
+        )
+        var funcs: Dict<SymbolId, HirFunction> = {}
+        funcs[fn_sym] = func
+        val hir = HirModule(
+            name: "bpot_infer", path: "bpot_infer.spl", imports: [], exports: [],
+            domain_blocks: [], symbols: symbols, functions: funcs,
+            gpu_function_targets: {}, gpu_function_backend_orders: {},
+            classes: {}, structs: {}, enums: {}, bitfields: {}, traits: {},
+            impls: [], constants: {}, static_asserts: [], aop_advices: [],
+            di_bindings: [], arch_rules: [], mock_decls: [], types: [],
+            extend_enums: []
+        )
+        val rec_deny = collect_module_typecheck_receipt_v1("bpot_infer", hir, TypecheckPassSeverity.Deny)
+        expect(rec_deny.errors.len()).to_equal(1)
+        expect(rec_deny.errors[0]).to_contain("cannot satisfy the non-optional return type")
+        val rec_adv = collect_module_typecheck_receipt_v1("bpot_infer", hir, TypecheckPassSeverity.Advisory)
+        expect(rec_adv.errors.len()).to_equal(1)
+        expect(rec_adv.errors[0]).to_contain("cannot satisfy the non-optional return type")
+
+    it "prevention: accepts `.is_some()`, `!= nil`, and `-> text?` pass-through under Deny and Advisory":
+        step("Verify repaired WriteAheadLog.checkpoint patterns have zero errors")
+        val src_ok =
+            "class WalLike:\n" +
+            "    seq: i64\n\n" +
+            "    me checkpoint() -> bool:\n" +
+            "        self.write_checkpoint(false).is_some()\n\n" +
+            "    me checkpoint_cmp() -> bool:\n" +
+            "        val res = self.write_checkpoint(false)\n" +
+            "        res != nil\n\n" +
+            "    me checkpoint_opt() -> text?:\n" +
+            "        self.write_checkpoint(false).?\n\n" +
+            "    me write_checkpoint(locked: bool) -> text?:\n" +
+            "        if locked:\n" +
+            "            return Some(\"ok\")\n" +
+            "        None\n"
+        val rec_adv = bpot_receipt(src_ok, TypecheckPassSeverity.Advisory)
+        expect(rec_adv.errors).to_equal([])
+        val rec_deny = bpot_receipt(src_ok, TypecheckPassSeverity.Deny)
+        expect(rec_deny.errors).to_equal([])

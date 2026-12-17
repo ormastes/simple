@@ -1,0 +1,96 @@
+# Accumulator loops whose source place is overwritten before it is read
+# again: the buffer has one holder, so a copy per iteration is a leak.
+# Each line: shape=<name> small=<len,sum,capacity growth> large=<same>.
+use std.nogc_sync_mut.sffi.host_heap.{heap_array_capacity_bytes}
+
+struct Acc:
+    items: [i64]
+    n: i64
+
+fn pack(xs: [i64], n: i64) -> Acc:
+    Acc(items: xs, n: n)
+
+fn total(xs: [i64]) -> i64:
+    var sum = 0
+    for v in xs:
+        sum = sum + v
+    sum
+
+# `var nx = pack(acc.items, i)` .. `acc = nx`: the call result holds the
+# argument, the field's owner is overwritten.
+fn run_packpush(n: i64) -> text:
+    var acc = Acc(items: [], n: 0)
+    val cap0 = heap_array_capacity_bytes()
+    var i = 0
+    while i < n:
+        var nx = pack(acc.items, i)
+        nx.items.push(i)
+        acc = nx
+        i = i + 1
+    val cap1 = heap_array_capacity_bytes()
+    "{acc.items.len()},{total(acc.items)},{cap1 - cap0}"
+
+# `var a = pack(buf, i)` .. `buf = a.items`: the array local is overwritten.
+fn run_buflocal(n: i64) -> text:
+    var buf: [i64] = []
+    val cap0 = heap_array_capacity_bytes()
+    var i = 0
+    while i < n:
+        var a = pack(buf, i)
+        a.items.push(i)
+        buf = a.items
+        i = i + 1
+    val cap1 = heap_array_capacity_bytes()
+    "{buf.len()},{total(buf)},{cap1 - cap0}"
+
+# `var nx = acc` .. `acc = nx`: a whole value-struct local taken and put back.
+fn run_locloop(n: i64) -> text:
+    var acc = Acc(items: [], n: 0)
+    val cap0 = heap_array_capacity_bytes()
+    var i = 0
+    while i < n:
+        var nx = acc
+        nx.items.push(i)
+        acc = nx
+        i = i + 1
+    val cap1 = heap_array_capacity_bytes()
+    "{acc.items.len()},{total(acc.items)},{cap1 - cap0}"
+
+# A sibling field of the source read before the overwrite is no read of the
+# buffer: `seen = seen + acc.n` between the store and `acc = nx`.
+fn run_sibling(n: i64) -> text:
+    var acc = Acc(items: [], n: 0)
+    var seen = 0
+    val cap0 = heap_array_capacity_bytes()
+    var i = 0
+    while i < n:
+        var nx = pack(acc.items, i)
+        nx.items.push(i)
+        seen = seen + acc.n
+        acc = nx
+        i = i + 1
+    val cap1 = heap_array_capacity_bytes()
+    "{acc.items.len()},{total(acc.items)},{cap1 - cap0}"
+
+# `var nx = pack(acc.items, i)` .. `if i < 0: break` .. `acc = nx`: an early
+# exit that does not read `acc` before `acc = nx` stays copy-free.
+fn run_packbreak(n: i64) -> text:
+    var acc = Acc(items: [], n: 0)
+    val cap0 = heap_array_capacity_bytes()
+    var i = 0
+    while i < n:
+        var nx = pack(acc.items, i)
+        nx.items.push(i)
+        if i < 0:
+            break
+        acc = nx
+        i = i + 1
+    val cap1 = heap_array_capacity_bytes()
+    "{acc.items.len()},{total(acc.items)},{cap1 - cap0}"
+
+fn main():
+    print "shape=packpush small={run_packpush(2000)} large={run_packpush(8000)}"
+    print "shape=buflocal small={run_buflocal(2000)} large={run_buflocal(8000)}"
+    print "shape=locloop small={run_locloop(2000)} large={run_locloop(8000)}"
+    print "shape=sibling small={run_sibling(2000)} large={run_sibling(8000)}"
+    print "shape=packbreak small={run_packbreak(2000)} large={run_packbreak(8000)}"

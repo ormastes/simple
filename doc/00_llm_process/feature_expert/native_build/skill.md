@@ -694,3 +694,17 @@ Traps:
 - Bug: `doc/08_tracking/bug/compiler_cli_native_build_unit_reparse_2026-12-17.md`. Spec:
   `test/01_unit/compiler/types/project_type_index_incremental_spec.spl`. Probe:
   `test/01_unit/compiler/types/project_type_index_probe.spl`.
+
+## Per-file unit HIR: interface-load attribution (2026-12-17)
+
+- A late unit (h12) loads ~1,860 modules per worker: 1,382 TLDR import rows (`hir_unit_import_interface_load_v1`),
+  413 streaming interface-only rows, 64 full targets. Seed probe, per ~940 KB entry: envelope 49-60 ms (sha256
+  only 5), decode 45-61, promote 17-21, scope end 28-39.
+- Trap: bodies are NOT the bulk. The interface projection re-encodes to 825 of 942 KB, so a body-free sidecar or
+  a skip-body decode saves at most ~15% and costs ~1.6 GB of disk. Fewer loads or a smaller interface is the lever.
+- Fixed: the settle wait read the 1.8 MB inventory before checking the sidecar (6 ms + 11.4 MB per row; only rows
+  in the first 60 s of the loop wait); the envelope split twice and joined three times (now 1/1, 27 -> 11 ms).
+- `[tldr-fallback] ... fact=summary-rejected:<rule>` names why a clean summary fell back to source; 323 of
+  348 in boot-s6 were `untyped-fn` (return type inferred from the body; not closable with a `pass` stub).
+- Bug: `doc/08_tracking/bug/compiler_cli_native_build_interface_load_2026-12-17.md`. Probe:
+  `test/01_unit/compiler/driver/hir_interface_load_probe.spl` (modes full/split/measure/diff/import).

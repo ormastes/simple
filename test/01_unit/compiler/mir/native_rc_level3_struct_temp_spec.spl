@@ -1,0 +1,32 @@
+"""
+rc stage 3 struct temporaries (SIMPLE_NATIVE_TEXT_RC=3, AOT LLVM): an
+unbound value-struct literal argument (`use_cap(Cap(value: i))`) is an
+rt_alloc block that nothing freed (~80 B per call). When the call position
+is one a literal-bound local may be lent to (`literal_lend_params`: the
+callee copies on entry or only reads fields), the caller frees the outer
+block after the call. The fixture also keeps stored, returned, generic,
+`mut`, method-receiver and named-argument temporaries alive, and runs under
+MallocScribble / MallocGuardEdges, so a premature free shows up as a wrong
+value. `flat=1`: RSS did not grow between 200k and 2M calls
+(caret_cs_jit_lane_never_frees_rss_growth_2026-11-14).
+Set SIMPLE_NATIVE_COMPILER to an admitted self-hosted compiler.
+"""
+use std.spec.*
+use std.io_runtime.{env_get, process_run_timeout, dir_create_all, getpid, time_now_unix_micros}
+
+describe "native text RC stage 3 struct temporaries":
+    it "frees lent struct literal arguments and keeps kept ones alive":
+        val compiler = env_get("SIMPLE_NATIVE_COMPILER") ?? ""
+        expect(compiler.len()).to_be_greater_than(0)
+        val directory = "build/test/native_rc_level3_struct_temp_{getpid()}_{time_now_unix_micros()}"
+        val output = directory + "/probe"
+        expect(dir_create_all(directory)).to_equal(true)
+        val (build_out, build_err, build_code) = process_run_timeout("env", ["SIMPLE_NATIVE_TEXT_RC=3", compiler,
+            "native-build", "--backend", "llvm", "--threads", "1",
+            "-o", output,
+            "test/fixtures/native_rc_level3_struct_temp/main.spl"
+        ], 360000)
+        expect(build_code).to_equal(0)
+        val (native_out, native_err, native_code) = process_run_timeout("env", ["MallocScribble=1", "MallocGuardEdges=1", "./" + output], 120000)
+        expect(native_code).to_equal(0)
+        expect(native_out).to_equal("s1=20001100000 s2=1620009900000 bad=0 ksum=5550 first=5 flat=1\n")

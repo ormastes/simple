@@ -10,9 +10,10 @@ use std.spec.step
 
 use test.helpers.compiler_native_link_source.{compiler_native_link_source}
 # codex-system-test
+use compiler.backend.llvm_native_link_stage4_projection.{llvm_stage4_project_selected_archives}
 use compiler.backend.stage4_symbol_closure.{stage4_expand_argv_provider_roots, stage4_projection_localization_symbols, stage4_validate_projection_symbol_contract, stage4_requested_from_nm_output}
 use compiler.backend.runtime_compiler.{find_c_compiler, _get_temp_dir}
-use compiler.backend.llvm_capability.{find_nm_portable, find_objcopy_portable}
+use compiler.backend.llvm_capability.{find_nm_portable, find_objcopy_portable, find_archive_portable}
 use std.io_runtime.{host_os}
 use std.nogc_sync_mut.io_runtime.{process_run, file_write, dir_create_all, dir_remove_all}
 use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
@@ -122,6 +123,8 @@ describe "Stage4 selected archive projection":
         expect(link_pos).to_be_greater_than(step3_pos)
         expect(source).to_contain("closure_args = closure_args.push(\"-Wl,--start-group\")")
         expect(source).to_contain("closure_args = closure_args.push(\"-Wl,--end-group\")")
+        expect(source).to_contain("val closure_root_symbols = stage4_expand_argv_provider_roots(requested_symbols)")
+        expect(source).to_contain("for symbol in closure_root_symbols:")
         expect(source).to_contain("closure_args = closure_args.push(\"-Wl,-u,_{{symbol}}\")")
         expect(source).to_contain("closure_args = closure_args.push(\"-Wl,-force_load,\" + path)")
         expect(source).to_contain("stage4_projection_localization_symbols(closure_nm_out, object_format, requested_symbols)")
@@ -203,4 +206,46 @@ describe "Stage4 selected archive projection":
             val (loc_nm_out, _, loc_nm_code) = process_run(nm, ["-g", "-p", loc_obj])
             expect(loc_nm_code).to_equal(0)
             expect(stage4_validate_projection_symbol_contract(loc_nm_out, obj_fmt, ["rt_audio_init"]).is_ok()).to_be(true)
+            dir_remove_all(stage_dir)
+
+    it "retains expanded argv provider siblings under Linux --gc-sections during selected archive projection":
+        # @req REQ-SSPEC-COMPILER
+        step("retains expanded argv provider siblings under Linux --gc-sections during selected archive projection")
+        val os = host_os()
+        if os == "linux":
+            val cc = find_c_compiler()
+            val ar = find_archive_portable()
+            expect(cc != "").to_be(true)
+            expect(ar != "").to_be(true)
+            val stage_dir = "{_get_temp_dir()}/stage4_argv_gc_spec_{getpid()}"
+            dir_remove_all(stage_dir)
+            expect(dir_create_all(stage_dir)).to_be(true)
+            val c_src = stage_dir + "/argv_provider.c"
+            val obj_path = stage_dir + "/argv_provider.o"
+            val archive_path = stage_dir + "/libnative_argv.a"
+            val out_stub = stage_dir + "/out_bin"
+            val argv_c_code = (
+                "void rt_cli_arg_at(void) {{}}\n" +
+                "void rt_cli_arg_count(void) {{}}\n" +
+                "void rt_cli_get_args(void) {{}}\n" +
+                "void rt_get_argc(void) {{}}\n" +
+                "void rt_get_args(void) {{}}\n" +
+                "void rt_set_args(void) {{}}\n" +
+                "void spl_arg_count(void) {{}}\n" +
+                "void spl_get_arg(void) {{}}\n" +
+                "void spl_init_args(void) {{}}\n" +
+                "void sys_get_args(void) {{}}\n"
+            )
+            expect(file_write(c_src, argv_c_code)).to_be(true)
+            val (_, cc_err, cc_code) = process_run(cc, ["-c", "-fPIC", "-O2", "-ffunction-sections", "-fdata-sections", "-o", obj_path, c_src])
+            expect(cc_code).to_equal(0)
+            expect(cc_err.contains("error:")).to_be(false)
+            val (_, ar_err, ar_code) = process_run(ar, ["rcsD", archive_path, obj_path])
+            expect(ar_code).to_equal(0)
+            expect(ar_err.trim()).to_equal("")
+            val proj_res = llvm_stage4_project_selected_archives(["runtime_native"], [archive_path], [0], ["rt_cli_get_args"], os, cc, getpid(), out_stub)
+            expect(proj_res.is_ok()).to_be(true)
+            if proj_res.is_ok():
+                val (_, proj_stage_dir) = proj_res.unwrap()
+                dir_remove_all(proj_stage_dir)
             dir_remove_all(stage_dir)

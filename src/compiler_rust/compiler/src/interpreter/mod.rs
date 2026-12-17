@@ -125,6 +125,7 @@ pub(crate) use node_exec::{
     check_pattern_uninitialized_block_enum, exec_block_enum_decl, is_enum_static, BLOCK_ENUMS, block_enum_static,
     block_enum_static_named, block_enum_masked_named,
     exec_augmented_assignment, exec_node, fixed_array_zero_element, mark_local_let, record_let_declared_width,
+    sync_module_global_write,
     noinit_named_type_default_decl as node_exec_noinit_named_type_default_decl,
 };
 

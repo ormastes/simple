@@ -1,0 +1,163 @@
+# Prevention contract spec for c_runtime_thread_start_table_full_double_handles_live_worker_2026-12-16
+# @cover src/runtime/runtime_thread.c 80%
+# @req REQ-RUNTIME-THREAD-START-HANDLE-RESERVE
+
+use std.spec.*
+use std.spec.step
+use std.io_runtime.{file_read, file_exists}
+
+fn check_thread_handle_reservation_contract(src_raw: text) -> text:
+    val src = src_raw.replace("\r\n", "\n")
+
+    val enum_idx = src.index_of("typedef enum {")
+    if enum_idx < 0:
+        return "missing HandleType enum"
+    val enum_tail = src.substring(enum_idx, src.len())
+    val enum_end = enum_tail.index_of("} HandleType;")
+    if enum_end < 0:
+        return "unterminated HandleType enum"
+    val enum_body = enum_tail.substring(0, enum_end)
+    if not enum_body.contains("HANDLE_FREE = 0"):
+        return "missing HANDLE_FREE = 0"
+    if not enum_body.contains("HANDLE_RESERVED"):
+        return "missing HANDLE_RESERVED in HandleType"
+    if not enum_body.contains("HANDLE_THREAD"):
+        return "missing HANDLE_THREAD in HandleType"
+
+    val res_idx = src.index_of("static int64_t reserve_handle(void)")
+    if res_idx < 0:
+        return "missing reserve_handle"
+    val pub_idx = src.index_of("static void publish_handle(int64_t handle, HandleType type, void* ptr)")
+    if pub_idx < 0:
+        return "missing publish_handle"
+    val can_idx = src.index_of("static void cancel_reserved_handle(int64_t handle)")
+    if can_idx < 0:
+        return "missing cancel_reserved_handle"
+    val free_idx = src.index_of("static void free_handle(int64_t handle)")
+    if free_idx < 0:
+        return "missing free_handle"
+
+    val res_body = src.substring(res_idx, pub_idx)
+    if not res_body.contains("HANDLE_WRLOCK()"):
+        return "reserve_handle missing HANDLE_WRLOCK"
+    if not res_body.contains("g_handles[handle].type = HANDLE_RESERVED"):
+        return "reserve_handle does not mark HANDLE_RESERVED"
+
+    val pub_body = src.substring(pub_idx, can_idx)
+    if not pub_body.contains("g_handles[handle].type == HANDLE_RESERVED"):
+        return "publish_handle does not verify HANDLE_RESERVED"
+    if not pub_body.contains("g_handles[handle].type = type"):
+        return "publish_handle does not set type"
+
+    val can_body = src.substring(can_idx, free_idx)
+    if not can_body.contains("g_handles[handle].type == HANDLE_RESERVED"):
+        return "cancel_reserved_handle does not verify HANDLE_RESERVED"
+    if not can_body.contains("g_handles[handle].type = HANDLE_FREE"):
+        return "cancel_reserved_handle does not restore HANDLE_FREE"
+    if not can_body.contains("g_freelist[++g_freelist_top] = handle"):
+        return "cancel_reserved_handle does not return slot to freelist"
+
+    val free_tail = src.substring(free_idx, src.len())
+    val free_end = free_tail.index_of("HANDLE_WRUNLOCK();")
+    if free_end < 0:
+        return "free_handle missing HANDLE_WRUNLOCK"
+    val free_body = free_tail.substring(0, free_end)
+    if not free_body.contains("HANDLE_WRLOCK()"):
+        return "free_handle missing HANDLE_WRLOCK"
+    if not free_body.contains("g_handles[handle].type != HANDLE_FREE"):
+        return "free_handle missing double-free HANDLE_FREE guard"
+
+    val start_idx = src.index_of("static int64_t spl_thread_start(RtThreadData* td)")
+    if start_idx < 0:
+        return "missing spl_thread_start"
+    val start_tail = src.substring(start_idx, src.len())
+    val spawn_idx = start_tail.index_of("int64_t rt_thread_spawn_isolated_kind(")
+    if spawn_idx < 0:
+        return "missing rt_thread_spawn_isolated_kind boundary"
+    val start_body = start_tail.substring(0, spawn_idx)
+
+    if start_body.contains("alloc_handle("):
+        return "spl_thread_start still calls alloc_handle"
+
+    val call_res = start_body.index_of("reserve_handle()")
+    val call_pthread = start_body.index_of("SIMPLE_XRAY_STARTUP_PTHREAD_CREATE_V1")
+    val call_win = start_body.index_of("CreateThread(")
+    val call_pub = start_body.index_of("publish_handle(handle, HANDLE_THREAD, td)")
+    val init_refs = start_body.index_of("td->refs")
+    val init_done = start_body.index_of("td->done")
+
+    if call_res < 0:
+        return "spl_thread_start missing reserve_handle()"
+    if call_pthread < 0:
+        return "spl_thread_start missing SIMPLE_XRAY_STARTUP_PTHREAD_CREATE_V1"
+    if call_win < 0:
+        return "spl_thread_start missing CreateThread"
+    if call_pub < 0:
+        return "spl_thread_start missing publish_handle(handle, HANDLE_THREAD, td)"
+    if init_refs < 0 or init_done < 0:
+        return "spl_thread_start missing td refs/done initialization"
+
+    if call_res > call_pthread or call_res > call_win:
+        return "reserve_handle() must precede thread creation"
+    if init_refs > call_pthread or init_refs > call_win:
+        return "td->refs must be initialized before thread creation"
+    if init_done > call_pthread or init_done > call_win:
+        return "td->done must be initialized before thread creation"
+    if call_pub < call_pthread or call_pub < call_win:
+        return "publish_handle must follow thread creation"
+
+    if not start_body.contains("if (handle <= 0)"):
+        return "spl_thread_start missing handle <= 0 guard"
+
+    val else_idx = start_body.index_of("#else")
+    if else_idx < 0:
+        return "spl_thread_start missing #else platform branch"
+    val pthread_branch = start_body.substring(0, else_idx)
+    val win_branch = start_body.substring(else_idx, start_body.len())
+
+    if not pthread_branch.contains("cancel_reserved_handle(handle)"):
+        return "pthread failure path missing cancel_reserved_handle(handle)"
+    if not pthread_branch.contains("spl_thread_data_free(td)"):
+        return "pthread failure path missing spl_thread_data_free(td)"
+    if not win_branch.contains("cancel_reserved_handle(handle)"):
+        return "Windows failure path missing cancel_reserved_handle(handle)"
+    if not win_branch.contains("spl_thread_data_free(td)"):
+        return "Windows failure path missing spl_thread_data_free(td)"
+
+    "OK"
+
+describe "runtime_thread.c handle reservation contract":
+    it "enforces HANDLE_RESERVED, reserve before create, cancel on failure, publish on success, and idempotent free_handle":
+        step("Read src/runtime/runtime_thread.c and verify reservation contract")
+        val path = "src/runtime/runtime_thread.c"
+        expect(file_exists(path)).to_equal(true)
+        val src = file_read(path)
+        expect(check_thread_handle_reservation_contract(src)).to_equal("OK")
+
+    it "rejects negative synthetic regressions (post-create alloc, missing cancel, missing HANDLE_RESERVED, unguarded free_handle)":
+        step("Verify contract checker fails on each synthetic regression mutation")
+        val src = (file_read("src/runtime/runtime_thread.c") ?? "").replace("\r\n", "\n")
+
+        val neg_post_alloc = src.replace(
+            "int64_t handle = reserve_handle();",
+            "int64_t handle = 1;"
+        ).replace(
+            "publish_handle(handle, HANDLE_THREAD, td);\n    return handle;",
+            "return alloc_handle(HANDLE_THREAD, td);"
+        )
+        expect(check_thread_handle_reservation_contract(neg_post_alloc)).to_not_equal("OK")
+
+        val neg_no_cancel = src.replace(
+            "cancel_reserved_handle(handle);\n        spl_thread_data_free(td);",
+            "spl_thread_data_free(td);"
+        )
+        expect(check_thread_handle_reservation_contract(neg_no_cancel)).to_not_equal("OK")
+
+        val neg_no_reserved_enum = src.replace("    HANDLE_RESERVED,\n", "")
+        expect(check_thread_handle_reservation_contract(neg_no_reserved_enum)).to_not_equal("OK")
+
+        val neg_unguarded_free = src.replace(
+            "if (g_handles[handle].type != HANDLE_FREE) {",
+            "if (1) {"
+        )
+        expect(check_thread_handle_reservation_contract(neg_unguarded_free)).to_not_equal("OK")

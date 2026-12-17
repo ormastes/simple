@@ -1,0 +1,88 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-COMPILER
+"""
+`d[k] ?? default` on a struct-valued Dict must not decode the hit as an int.
+
+Bug: doc/08_tracking/bug/native_coalesce_struct_dict_read_decoded_as_int_2026-12-17.md
+
+A struct-valued `d[k]` read binds the bare record type `V`, not `V?`.
+`??` found no Option inner type, so the merge stayed the erased i64 and the
+present arm decoded the record handle with `rt_value_as_int_wide`. The
+native result was a garbage pointer: a P4-built P5 compiler segfaulted in
+`Substitution.apply` because `HmInferContext.env_set` used exactly
+`val existing = self.env[name]` ... `existing ?? scheme`.
+
+The rows lower HIR and MIR on the typed path and inspect the
+`null_coalesce_left` block.
+"""
+
+use std.spec
+use std.io_runtime.{env_set}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir.mir_json.{serialize_mir_function}
+
+fn lower_module_json(src: text) -> Dict<text, text>:
+    val module = parse_full_frontend(src, "coalesce_struct.spl", "coalesce_struct.spl", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("coalesce_struct.spl")
+    env_set("SIMPLE_BOOTSTRAP", "")
+    val hir = hir_lowering.lower_module(module)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    val mir = mir_lowering.lower_module(hir)
+    var out: Dict<text, text> = {}
+    for function in mir.functions.values():
+        val dot = function.name.rfind(".")
+        val short = if dot >= 0: function.name.substring(dot + 1, function.name.len()) else: function.name
+        out[short] = serialize_mir_function(function)
+    out
+
+fn coalesce_left_block(mir: text) -> text:
+    """The instructions of the `??` present arm, or "" when absent."""
+    val start = mir.index_of("\"label\":\"null_coalesce_left\"")
+    if start < 0:
+        return ""
+    val tail = mir.substring(start, mir.len())
+    val end = tail.index_of("\"label\":\"null_coalesce_right\"")
+    if end < 0:
+        return tail
+    tail.substring(0, end)
+
+fn struct_decode_problem(fns: Dict<text, text>, name: text) -> text:
+    """Empty when the present arm keeps the record handle undecoded."""
+    val mir = fns[name] ?? ""
+    if mir == "":
+        return "{name}: no MIR"
+    val left = coalesce_left_block(mir)
+    if left == "":
+        return "{name}: no null_coalesce_left block"
+    if left.contains("rt_value_as_int_wide"):
+        return "{name}: struct hit decoded with the wide-int unbox: {left}"
+    ""
+
+val NL: text = "\n"
+
+val SOURCE: text = "struct Ty:" + NL +
+    "    id: i64" + NL + NL +
+    "struct Scheme:" + NL +
+    "    ty: Ty" + NL + NL +
+    "class Ctx:" + NL +
+    "    env: Dict<text, Scheme>" + NL + NL +
+    "fn local_read(d: Dict<text, Scheme>, k: text, dflt: Scheme) -> i64:" + NL +
+    "    val existing = d[k]" + NL +
+    "    val v = existing ?? dflt" + NL +
+    "    v.ty.id" + NL + NL +
+    "impl Ctx:" + NL +
+    "    fn field_read(k: text, dflt: Scheme) -> i64:" + NL +
+    "        val existing = self.env[k]" + NL +
+    "        val v = existing ?? dflt" + NL +
+    "        v.ty.id" + NL
+
+describe "d[k] ?? default on a struct-valued Dict":
+    it "keeps the record handle in the present arm (no wide-int decode)":
+        val fns = lower_module_json(SOURCE)
+        expect(struct_decode_problem(fns, "local_read")).to_equal("")
+        expect(struct_decode_problem(fns, "field_read")).to_equal("")

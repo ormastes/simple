@@ -1,0 +1,96 @@
+# Fixture for test/01_unit/compiler/backend/value_struct_put_back_no_copy_jit_spec.spl.
+# Take-and-put-back windows of the compiler's own MIR lowering that are not a
+# bare `b.emit(..)`: an early return before the first write, a call of
+# another `self` method, a nested take, and a `for` over a field of `b`.
+# A copy per call makes the array capacity grow quadratically with the calls.
+use std.nogc_sync_mut.sffi.host_heap.{heap_array_capacity_bytes}
+
+struct Module:
+    insts: [i64]
+    names: [text]
+
+struct Builder:
+    module: Module
+    count: i64
+    unwind: i64?
+
+impl Builder:
+    me emit(x: i64):
+        self.module.insts.push(x)
+        self.count = self.count + 1
+    fn done() -> bool:
+        self.count < 0
+
+struct Lowering:
+    builder: Builder
+    seq: i64
+
+impl Lowering:
+    me bump(x: i64) -> i64:
+        self.seq = self.seq + 1
+        x
+
+    me lower_ret(x: i64):
+        var b = self.builder
+        if b.done():
+            return
+        b.emit(x)
+        self.builder = b
+
+    me lower_optret(x: i64):
+        var b = self.builder
+        if b.unwind.?:
+            return
+        b.emit(x)
+        self.builder = b
+
+    me lower_self(x: i64):
+        var b = self.builder
+        val k = self.bump(x)
+        b.emit(k)
+        self.builder = b
+
+    me lower_nested(x: i64):
+        var b = self.builder
+        var m = b.module
+        m.insts.push(x)
+        b.module = m
+        b.count = b.count + 1
+        self.builder = b
+
+    me lower_forread(x: i64):
+        var b = self.builder
+        for nm in b.module.names:
+            self.seq = self.seq + nm.len()
+        b.emit(x)
+        self.builder = b
+
+fn fresh() -> Lowering:
+    Lowering(builder: Builder(module: Module(insts: [], names: ["m"]), count: 0, unwind: None), seq: 0)
+
+# Runs `n` calls of one shape; returns "len,sum,capacity growth".
+fn run_shape(shape: text, n: i64) -> text:
+    var l = fresh()
+    val cap0 = heap_array_capacity_bytes()
+    var i = 0
+    while i < n:
+        if shape == "ret":
+            l.lower_ret(i)
+        elif shape == "optret":
+            l.lower_optret(i)
+        elif shape == "self":
+            l.lower_self(i)
+        elif shape == "nested":
+            l.lower_nested(i)
+        else:
+            l.lower_forread(i)
+        i = i + 1
+    val cap1 = heap_array_capacity_bytes()
+    var sum = 0
+    for v in l.builder.module.insts:
+        sum = sum + v
+    "{l.builder.module.insts.len()},{sum},{cap1 - cap0}"
+
+fn main():
+    for shape in ["ret", "optret", "self", "nested", "forread"]:
+        print "shape={shape} small={run_shape(shape, 2000)} large={run_shape(shape, 8000)}"
