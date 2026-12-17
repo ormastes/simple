@@ -1,4 +1,4 @@
-# native-build can report success for a function-less artifact (status: DRIVER GATE LANDED 2026-08-17; original artifact still NOT REPRODUCED)
+# native-build can report success for a function-less artifact (status: CLOSED 2026-12-17)
 
 ## Triage 2026-09-13
 Confirmed the doc's own conclusion still stands: the original 0-FUNC +
@@ -9,7 +9,7 @@ on this host, see prepush_hook_unpassable_native_build_oom_2026-08-17). Left
 OPEN, not asserted as a live defect, per the doc's own standard.
 
 
-Status: OPEN (P1)
+Status: CLOSED (P1; 2026-12-17 linux_aarch64 verified)
 Status re-verified 2026-08-17 by source inspection (triage shard 02).
 
 - **Filed:** 2026-08-10
@@ -265,3 +265,12 @@ above returns 0 again.
   that half keeps relying on the shell gate. Status stays OPEN for it.
 
 **Revalidated 2026-11-02: still plausible because OPEN (P1); no merged fix commit with a passing regression is cited in this doc.**
+
+## Verification 2026-12-17 (linux_aarch64)
+
+- Verified the pure-Simple driver gate (`src/app/io/_CliCompile/compile_targets.spl:2313` -> `src/compiler/70.backend/introspection/elf_artifact_gate.spl:74`) and shell gate on `linux_aarch64` at source SHA `99899f38ec8ae0fde6e339895491330524008ce2`:
+  - `test/01_unit/compiler/driver/native_build_success_implies_functions_spec.spl` (with `SIMPLE_BIN=/dev/shm/plan15-p3p4/producers/stage2-admitted-9320c88e/simple`, digest `9320c88e3cd669a122f60fbd997181413d225cc8eec8faaf191cf55b0a6729ce`): 2/2 PASS (`readelf -sW` verifies emitted FUNC symbols + `check-native-build-artifact-has-functions.shs --selftest` confirms 0-FUNC ELF rejected).
+  - `test/01_unit/compiler/backend/introspection/elf_artifact_gate_spec.spl`: 7/7 PASS
+  - `test/01_unit/compiler/backend/introspection/elf_artifact_gate_negative_controls_spec.spl`: 4/4 PASS
+  - `sh scripts/check/check-native-build-artifact-has-functions.shs --selftest`: 2/2 PASS (`1-FUNC accepted, 0-FUNC rejected`)
+  - Verified live Stage 2 ARM64 ELFs via `check-native-build-artifact-has-functions.shs`: `b5_placeholder_lambda` (`109 defined FUNC symbol(s)` PASS) and `probe_bug5` (`1042 defined FUNC symbol(s)` PASS).
