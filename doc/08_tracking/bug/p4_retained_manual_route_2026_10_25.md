@@ -206,3 +206,11 @@ Disposition: BLOCKED. Header flipped OPEN → BLOCKED 2026-11-11 (lane p3-seedA)
 
 - **Classification:** `KEPT-WITH-REASON`
 - **Disposition:** Kept `scripts/bootstrap/run-retained-manual-command.shs:2` (`# @workaround bug=retained_manual_system_link_old_seed_abi_2026_10_25`) untouched. Native Stage4 retained-manual qualification (`simple-stage4-retained-manual-self-v1`) remains blocked/pending, and the script is actively invoked and SHA-256 bundle-verified by `scripts/bootstrap/bootstrap-phase-verification.shs:472,490` and `scripts/check/lib/stage4-retained-manual.py:543,680`.
+
+## macOS Verification Note (2026-12-17, mac-closeout-f2)
+
+- **Symbol probe (`nm -gU` on `macos_aarch64`):**
+  - Pure-Simple CLI (`bin/release/aarch64-apple-darwin-macho/simple`, sha256 `cc3b1e9086a406a59ee5a683fa261084fe9df43a4cd8572265b63ae971c983fb`): `000000010307ed94 T _rt_fd_stat_snapshot_v1` (present).
+  - `bin/release/aarch64-apple-darwin-macho/simple.dec13.bak`: `00000001019ab05c T _rt_fd_stat_snapshot_v1` (present).
+  - Oct-23 Rust bootstrap seed (`target/bootstrap.generations/8f950c49.../simple`, sha256 `59de8c475ac8e364ebbd082d080e435a7aaffb4606d8fbc276a5372dcb3f87e6`): `_rt_fd_stat_snapshot_v1` absent (`NONE`).
+- **Status:** Remains `BLOCKED` per WA-W2-5 awaiting Stage-4 arm64 macOS capsule qualification (`scripts/bootstrap/bootstrap-phase-verification.shs --phase=stage4`).

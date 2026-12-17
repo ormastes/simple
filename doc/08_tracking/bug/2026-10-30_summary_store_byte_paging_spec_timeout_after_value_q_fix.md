@@ -1,6 +1,6 @@
 # summary_store_byte_paging_spec times out (>900s) once `value?` parses
 
-- Status: OPEN 2026-10-30
+- Status: VERIFICATION_PENDING (P2) 2026-12-17 (Linux seed tip PASS 4/4; macOS pure-Simple native/interpreter + Oct-23 seed FAIL)
 - Component: interpreter/seed runtime performance, or spec sizing
 - Spec: `test/01_unit/compiler/cache/summary_store_byte_paging_spec.spl`
 - Found by: verification of PR #5478 (seed parser: trailing `?` glued onto member names)
@@ -83,3 +83,13 @@ That sample removes 20 redundant auth digests across five continuations
 and does not establish full-suite timing. A separate facade sample with
 a 161-byte limit hit a 60 s timeout before a verdict. The prior passing
 full run was not repeated. Native timing remains open.
+
+## 2026-12-17 macOS verification
+
+- Pure-Simple CLI (`$SIMPLE_BIN`, sha256 `cc3b1e9086a406a59ee5a683fa261084fe9df43a4cd8572265b63ae971c983fb`, `macos_aarch64`):
+  - `--mode=native`: degraded to interpreter (`smf-compile-error` on `spipe_wrapped` line 38:12) and exited 1 in `22408ms` (`815693824` B max RSS).
+  - `--mode=interpreter`: exited 1 in `104101ms` (`1886453760` B max RSS).
+  - `simple run test/01_unit/compiler/cache/summary_store_byte_paging_spec.spl`: `HIR lowering error in test/01_unit/compiler/cache/summary_store_byte_paging_spec.spl: unresolved name: min at test/01_unit/compiler/cache/summary_store_byte_paging_spec.spl:67:27`.
+- macOS Rust seed (`target/bootstrap.generations/8f950c49.../simple`, sha256 `59de8c475ac8e364ebbd082d080e435a7aaffb4606d8fbc276a5372dcb3f87e6`, `Simple Language v1.0.0-rc.1`): fails fast at tip parse (`src/lib/common/types.spl: Unexpected token: expected As, found Newline`, `0.09s`).
+- Sibling spec `test/01_unit/compiler/cache/virtual_source_unavailable_store_v1_spec.spl`: PASS `1/1` in `34417ms` (`39.48s` wall, `1163149312` B max RSS).
+- Bug remains `verification_pending` (not closed).
