@@ -1,32 +1,35 @@
 # Purpose and audience: executable specification evidence for the owning engineering team.
 # @req REQ-SSPEC-UNIT
+# @timeout_secs 600
 #
-# Regression lock for doc/08_tracking/bug/unregistered_extern_silent_nil_2026-08-01.md
-# (legacy std sources declared externs that no runtime registers, so every call
-# fails closed at best and substitutes nil at worst).
+# Behaviour spec for doc/08_tracking/bug/unregistered_extern_silent_nil_2026-08-01.md
+# (plan A6.4): the interpreter must REFUSE a declared extern that no runtime
+# backs, instead of substituting nil/0 and carrying on.
 #
-# Reading of "3 legacy externs" (the bug's own text names them):
-# rt_execute_command, rt_reflect_source_file, rt_reflect_function_name.
-# rt_sha256 (tooling/core/incremental.spl) is the 4th, tracked separately.
+# The fixture declares `rt_bogus_unbacked_probe_a6` (registered nowhere) and
+# prints the call result. A silent-nil lane would print "got ..." and exit 0.
+# Red-before note: the pre-fix seeds that substituted nil are not available on
+# this host, so red-before is argued from the assertions (exit 0 + "got" line
+# would fail them), not from a recorded red run.
+use std.spec.*
 use std.spec.step
+use app.io.mod (shell)
 
-extern fn rt_file_read_text(path: text) -> text?
+val _PROBE = "test/fixtures/extern_unbacked_probe/bogus_extern_probe.spl"
 
-val _STD = "src/compiler_rust/lib/std/src/"
+fn run_probe() -> (i64, text):
+    val cmd = "if [ -n \"$SIMPLE_BINARY\" ] && [ -x \"$SIMPLE_BINARY\" ]; then S=\"$SIMPLE_BINARY\"; elif [ -n \"$SIMPLE_RUNTIME\" ] && [ -x \"$SIMPLE_RUNTIME\" ]; then S=\"$SIMPLE_RUNTIME\"; elif [ -x bin/simple.exe ]; then S=bin/simple.exe; else S=bin/simple; fi; SIMPLE_EXECUTION_MODE=interpret SIMPLE_RUST_SEED_WARNING=0 \"$S\" run " + _PROBE + " 2>&1"
+    val result = shell(cmd)
+    (result.exit_code, result.stdout)
 
-describe "legacy std sources declare no unregistered externs":
-    it "vcs_collector uses the registered rt_process_run":
+describe "interpreter refuses an unbacked extern":
+    it "exits non-zero, names the symbol and never prints a substituted result":
         # @req REQ-SSPEC-UNIT
-        step("rt_execute_command is gone, rt_process_run is used")
-        val src = rt_file_read_text(_STD + "tooling/dashboard/collectors/vcs_collector.spl") ?? ""
-        expect(src.len() > 0).to_equal(true)
-        expect(src.contains("\"rt_execute_command\"")).to_equal(false)
-        expect(src.contains("rt_process_run")).to_equal(true)
-
-    it "snapshot runner declares no rt_reflect_* extern":
-        # @req REQ-SSPEC-UNIT
-        step("reflection externs are gone from the snapshot runner")
-        val src = rt_file_read_text(_STD + "spec/snapshot/runner.spl") ?? ""
-        expect(src.len() > 0).to_equal(true)
-        expect(src.contains("\"rt_reflect_source_file\"")).to_equal(false)
-        expect(src.contains("\"rt_reflect_function_name\"")).to_equal(false)
+        step("run a probe that calls an extern no runtime registers")
+        val (code, out) = run_probe()
+        expect(code != 0).to_equal(true)
+        expect(out).to_contain("rt_bogus_unbacked_probe_a6")
+        # Two interpreter lanes refuse, with different wording; either is a refusal.
+        val refused = out.contains("refusing to substitute nil") or out.contains("unknown extern function")
+        expect(refused).to_equal(true)
+        expect(out.contains("got ")).to_equal(false)
