@@ -11,7 +11,7 @@ use compiler.mir.mir.*
 use compiler.mir._MirLowering.module_lowering.*
 use compiler.mir._MirLoweringExpr.expr_dispatch.*
 
-fn lower_coalesce_placeholder(present: bool, placeholder: HirType) -> (i64, i64, i64):
+fn lower_coalesce_placeholder(present: bool, placeholder: HirType) -> (i64, i64, i64, i64):
     val span = Span.empty()
     val owner = SymbolId(id: 77)
     val record = HirType(kind: HirTypeKind.Named(owner, []), span: span)
@@ -49,7 +49,9 @@ fn lower_coalesce_placeholder(present: bool, placeholder: HirType) -> (i64, i64,
         match retained.kind:
             case MirTypeKind.Struct(symbol): mir_owner = symbol.id
             case _: ()
-    (lowering.errors.len(), hir_owner, mir_owner)
+    # MIR struct owners are the canonical module-qualified symbol, not the raw
+    # HIR symbol id (canonical_mir_type_symbol); the HIR owner stays raw.
+    (lowering.errors.len(), hir_owner, mir_owner, lowering.canonical_mir_type_symbol(owner).id)
 
 fn coalesce_owner_diagnostics(source: text) -> text:
     val filename = "coalesce_owner.spl"
@@ -73,12 +75,12 @@ describe "optional record coalesce owner":
             val result = lower_coalesce_placeholder(false, HirType(kind: kind, span: Span.empty()))
             expect(result.0).to_equal(0)
             expect(result.1).to_equal(77)
-            expect(result.2).to_equal(77)
+            expect(result.2).to_equal(result.3)
     it "treats a present Error annotation as unresolved rather than authoritative":
         val result = lower_coalesce_placeholder(true, HirType(kind: HirTypeKind.Error, span: Span.empty()))
         expect(result.0).to_equal(0)
         expect(result.1).to_equal(77)
-        expect(result.2).to_equal(77)
+        expect(result.2).to_equal(result.3)
     it "retains the enum field owner when another enum has the same variants":
         val source = "enum Value:\n    Int(i64)\n    Text(text)\nenum Other:\n    Int(i64)\n    Text(text)\nstruct Operand:\n    prefix: text\n    kind: Value\nfn fallback() -> Operand:\n    Operand(prefix: \"prefix\", kind: Value.Int(7))\nfn read(value: Operand?) -> i64:\n    val payload = value ?? fallback()\n    match payload.kind:\n        case Int(number): number\n        case Text(_): 0\n"
         expect(coalesce_owner_diagnostics(source)).to_equal("")
