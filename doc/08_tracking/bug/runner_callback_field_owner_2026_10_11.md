@@ -69,3 +69,16 @@ Additional consumer workaround: Additional source workaround 64b8854eaa6eee94704
 - **Classification:** `ROOT-FIXED+RETIRED` for `test/fixtures/compiler/callback_field_explicit_call/main.spl:42,50`.
 - Consistent with `1f349974fff` (which retired the `src/` wrapper shims), removed `callback_result_owner`, `callback_arena_join_owner`, and both `# @workaround` tags from `test/fixtures/compiler/callback_field_explicit_call/main.spl` so it calls `(port.execute_fn)(expected_owner)`, `(port.join_fn)(expected_owner)`, and `(port.effect_fn)(expected_owner + 50)` directly while preserving `original_form.spl` and `callback_field_declared_owner/main.spl`.
 - Verified `main.spl`, `original_form.spl`, and `callback_field_declared_owner/main.spl` lower cleanly (`hir=0 mir=0 llvm=0 void=0`) in `test/01_unit/compiler/wa_w2_lane3_fixtures_audit_spec.spl` and pass in `--mode=interpreter`.
+
+
+## Verification Sweep (`carb2-L1`, 2026-12-18)
+- **Status:** `closed` (`disposition=fixed`; spec updates `5bf5b528ea4`, WA-2 retirement `1f349974fff`)
+- Updated stale `HirExprKind.IntLit(..., nil)` arity and `Struct` `declared_struct_layout_key` setup in 3 MIR unit specs (and regenerated `doc/06_spec/01_unit/compiler/mir/*_spec.md` with 0 stubs):
+  - `test/01_unit/compiler/mir/callback_field_explicit_call_owner_spec.spl` (SEED): **3/3 PASS** (`rcpt_carb2_l1_cb_repro`)
+  - `test/01_unit/compiler/mir/callback_field_declared_signature_generalization_spec.spl` (SEED): **3/3 PASS** (`rcpt_carb2_l1_cb_gen`)
+  - `test/01_unit/compiler/mir/function_field_signature_authority_spec.spl` (SEED): **4/4 PASS** (`rcpt_carb2_l1_cb_auth`)
+- `test/01_unit/compiler/mir/callback_field_direct_record_return_spec.spl` (SEED): **4/4 PASS** (`rcpt_carb2_l1_cb_prev`)
+- `STAGE2 native-build` (`519d0a7279b1594d9d414a51528d97c924e265640529cd81d64221b44690dea7`):
+  - `test/fixtures/compiler/callback_field_explicit_call/original_form.spl`: **BUILD=0, RUN=0** (`callback-field-explicit-call-original: pass`, `rcpt_carb2_l1_cb_s2_orig`)
+  - `test/fixtures/compiler/callback_field_explicit_call/main.spl`: **BUILD=0, RUN=0** (`callback-field-explicit-call: pass`, `rcpt_carb2_l1_cb_s2_main`)
+- `STAGE2 run` on `env_access_host` probe (`probe6c_env_access`): exited `0` (105-module `STAGE2 native-build` timed out at 180s after `fork-m0` 13/13 and `fork-m1` 13/13 MIR).
