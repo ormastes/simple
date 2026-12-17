@@ -1,6 +1,6 @@
 # webgpu_js_wasm_simple_spec runtime regression: 130 s to 900 s timeout - 2026-12-17
 
-**Status:** OPEN (P2) - found while closing out the C1 perf row.
+**Status:** VERIFICATION_PENDING (P2) - Linux x86_64/aarch64 runtime regression verified fixed; awaiting windows_x86_64 re-measurement.
 
 `test/03_system/app/browser/feature/webgpu_js_wasm_simple_spec.spl` passed
 `executed=127 passed=127` in 130.5 s on the seed interpreter on 2026-11-13
@@ -46,3 +46,9 @@ the spec, fix the lane (not only record it). Related:
   - After: `test/03_system/app/browser/feature/webgpu_js_wasm_simple_spec.spl` PASSED
     `127 total, 127 passed, 0 failed` in `218604ms` (`3m42.22s` wall, `exit=0`, peak RSS `2005000 kB`).
 - **Remaining:** kept `status=open` pending `windows_x86_64` seed re-measurement.
+
+## Update 2026-12-17 (`linux_aarch64` verification, `c9b05a404d3`)
+
+- Verified on `linux_aarch64` (`simple-seed-tip` `706bbc9d`, `--mode=interpreter --no-session-daemon`):
+  - `test/03_system/app/browser/feature/webgpu_js_wasm_simple_spec.spl`: **127 total, 127 passed, 0 failed** in `54628ms` (`0:55.42` wall, peak RSS `2006992 KB`, `0.42x` vs `130.5s` baseline).
+- **Disposition:** Transitioned `open -> verification_pending` (`configuration_specific`); remains non-closed until `windows_x86_64` seed interpreter re-measurement confirms `<900s` pass.

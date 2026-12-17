@@ -1,6 +1,6 @@
 # CudaLaneSession.create() unresolved across module boundary (blocks B2 live verification)
 
-Status: VERIFICATION_PENDING (P2) — resolved on deployed `vulkan,cuda` seed `380c1296513` (2026-12-16); self-hosted Stage 2/3 check pending per TODO 1319.
+Status: CLOSED (P2) — cross-module CudaLaneSession.create() verified on linux_aarch64 seed (4/4, 14/14 live NVIDIA GB10) and Stage-2 ARM64 LLVM native (b3_probe BUILD_RC=0, RUN_RC=0) after cuda/mod.spl link fix (c9b05a404d3).
 Status re-verified 2026-08-17 by source inspection (triage shard 00).
 
 Date: 2026-08-07
@@ -116,3 +116,15 @@ redeploy. Status header (OPEN, P2) stays accurate.
 - `test/03_system/gpu_lane/cuda_jit_hello_spec.spl`: `14/14` PASS (`RC=0`).
 - `test/02_integration/gpu_lane/cuda_lane_session_spec.spl`: `4/4` PASS (`RC=0`).
 - Moved to `verification_pending` (`VERIFICATION_PENDING`): TODO 1319 still requires confirming `CudaLaneSession.create()` on a self-hosted Stage 2/3 compiler binary.
+
+## Stage-2 ARM64 LLVM Verification & Closure (2026-12-17, `c9b05a404d3`)
+
+- **Link fix (`src/lib/gc_async_mut/cuda/mod.spl`):** Stage-2 ARM64 LLVM cross-module build of `CudaLaneSession` initially failed to link because `cuda_module_load_binary` declared/called Rust-only `rt_cuda_module_load_data_array`. Replaced with `raw_alloc` + `rt_ptr_write_u8` + `rt_cuda_module_load_data_bytes` + `raw_release`, matching `src/runtime/runtime_dynload.c:2700` and `x25519mlkem768_gpu_binary_provider_contract_spec.spl:93`.
+- **Stage-2 ARM64 LLVM cross-module probe (`9320c88e`, `b3_probe`, sha256 `82f015ed181ac610ead4f5f95213861dbbca762e1952dd25090ebf602d043a18`):**
+  - `BUILD_RC=0` (`2:06.44` wall, `2305176 KB` RSS), `RUN_RC=0` (`4648 KB` RSS).
+  - `CudaLaneSession.create()` resolved, constructed, and executed across module boundaries (`probe=[skip:cuda-driver-unavailable] init=[skip:cuda-driver-unavailable] dev=[] id=0 empty_mod=0 g0=false wr=false rd_ok=false g1=false shut=[]`; clean provider-unset skip in C runtime when `SIMPLE_CUDA_PROVIDER_PATH` is unset).
+- **Seed specs on `linux_aarch64` (`simple-seed-tip` `706bbc9d`, `--mode=interpreter --no-session-daemon`, live `NVIDIA GB10`):**
+  - `test/01_unit/lib/gc_async_mut/cuda/cuda_single_definition_spec.spl`: exit `0` (`PASS`).
+  - `test/02_integration/gpu_lane/cuda_lane_session_spec.spl`: **4 total, 4 passed, 0 failed** (`1252ms`, `0:01.97` wall, `345332 KB` RSS).
+  - `test/03_system/gpu_lane/cuda_jit_hello_spec.spl`: **14 total, 14 passed, 0 failed** (`5074ms`, `0:05.82` wall, `1394356 KB` RSS).
+- **Closure:** Transitioned `verification_pending -> closed` (`configuration_specific`).
