@@ -1,0 +1,398 @@
+# Carbon Unified Mesa Lavapipe Vulkan 1.3 Benchmark & Evidence Suite (1280x800)
+#
+# Exercises real Vulkan device execution (`libsimple_vulkan_runtime_provider_v1.so`
+# over Mesa Lavapipe ICD `lvp_icd.json` when present on Linux/WSL2) across:
+#   - Domain 1: 10-site Variety Web Corpus (`simple_web_layout_render_html_engine2d_result_with_images`)
+#   - Domain 3: Engine2D 1280x800 DrawIR Vulkan SPIR-V compute vs CPU SIMD & Scalar
+#   - Domain 4: Host WM 1280x800 SPIR-V Compute Chrome + Full Desktop Vulkan Readback + Engine2dWmFrameExecutor
+#
+# Honestly tags device_name + `vulkan_device_kind: lavapipe_software_vulkan_icd`
+# (`hardware_vulkan_claimed: false`) and never accepts cpu fallback as Vulkan.
+
+use std.io_runtime.{
+    env_get, dir_create_all, file_write, file_write_bytes, time_now_unix_micros
+}
+use std.common.image.png_encode.{encode_argb_to_png}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.backend_vulkan.{VulkanBackend}
+use std.gc_async_mut.gpu.engine2d.backend_probe.{
+    BackendStatus, backend_status_text, backend_probe_initialized
+}
+use std.gc_async_mut.gpu.engine2d.backend_perf_quality_matrix.{
+    build_matrix_stress_composition,
+    build_matrix_stress_images
+}
+use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{
+    engine2d_draw_ir_adv_composition_with_images
+}
+use std.gc_async_mut.gpu.browser_engine.variety_web_quality_suite.{
+    variety_corpus_fixtures,
+    variety_compute_pair_stats,
+    VARIETY_WIDTH,
+    VARIETY_HEIGHT
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_engine2d_result_with_images,
+    web_document_cache_drain,
+    web_draw_ir_engine_cache_drain
+}
+use app.wm_showcase.wm_backend_quality_bench.{
+    render_host_wm_desktop_theme
+}
+
+fn _now_ms_f64() -> f64:
+    time_now_unix_micros().to_f64() / 1000.0
+
+fn _fmt2(v: f64) -> text:
+    val scaled = (v * 100.0 + 0.5) as i64
+    val whole = scaled / 100
+    val frac = scaled % 100
+    val f_str = if frac < 10: "0" + frac.to_text() else: frac.to_text()
+    whole.to_text() + "." + f_str
+
+fn _count_rgb_diffs(a: [u32], b: [u32]) -> i64:
+    val n = a.len()
+    if b.len() != n:
+        return if n > b.len(): n else: b.len()
+    var diffs: i64 = 0
+    var i: i64 = 0
+    while i < n:
+        if (a[i] & 0xFFFFFFu32) != (b[i] & 0xFFFFFFu32):
+            diffs = diffs + 1
+        i = i + 1
+    diffs
+
+fn _blit_2x(src: [u32], sw: i32, sh: i32, mut dst: [u32], dw: i32, dx: i32, dy: i32):
+    val hw = sw / 2
+    val hh = sh / 2
+    var y: i32 = 0
+    while y < hh:
+        val sy = (y * 2) * sw
+        val drow = (dy + y) * dw + dx
+        var x: i32 = 0
+        while x < hw:
+            dst[drow + x] = src[sy + (x * 2)]
+            x = x + 1
+        y = y + 1
+
+fn _write_two_up_png(path: text, left_px: [u32], right_px: [u32], sw: i32, sh: i32, left_bar: u32, right_bar: u32):
+    val pw = sw / 2
+    val ph = sh / 2
+    val out_w = pw * 2 + 12
+    val out_h = ph + 24
+    var canvas: [u32] = [0xFF0B111Cu32; (out_w * out_h)]
+    var y: i32 = 4
+    while y < 18:
+        var x: i32 = 0
+        while x < pw:
+            canvas[y * out_w + x] = left_bar
+            canvas[y * out_w + (pw + 12 + x)] = right_bar
+            x = x + 1
+        y = y + 1
+    _blit_2x(left_px, sw, sh, canvas, out_w, 0, 24)
+    _blit_2x(right_px, sw, sh, canvas, out_w, pw + 12, 24)
+    val bytes = encode_argb_to_png(canvas, out_w, out_h)
+    val _ok = file_write_bytes(path, bytes)
+
+fn _run_domain3_engine2d_vulkan(out_dir: text) -> text:
+    print "[lavapipe] Domain 3: Engine2D 1280x800 DrawIR Vulkan vs CPU SIMD & Scalar..."
+    val probe = Engine2D.probe_backend(1280, 800, "vulkan")
+    print "  probe status=" + backend_status_text(probe.status) + " selected=" + probe.selected_name + " dev=" + probe.device_name + " hw=" + probe.is_hardware().to_text() + " reason=" + probe.reason
+
+    val comp = build_matrix_stress_composition(1280, 800)
+    val imgs = build_matrix_stress_images()
+
+    var scalar_px: [u32] = []
+    var scalar_ms = "0.00"
+    var scalar_cmds: i32 = 0
+    match Engine2D.create_with_backend_strict(1280, 800, "software"):
+        Ok(sw_eng):
+            var se = sw_eng
+            val ts0 = _now_ms_f64()
+            val sw_res = engine2d_draw_ir_adv_composition_with_images(se, comp, true, imgs)
+            val ts1 = _now_ms_f64()
+            se.shutdown()
+            scalar_px = sw_res.pixels
+            scalar_cmds = sw_res.rendered_command_count
+            scalar_ms = _fmt2(ts1 - ts0)
+        Err(err):
+            print "  [d3_scalar_err] " + err.reason
+
+    var simd_px: [u32] = []
+    var simd_ms = "0.00"
+    var simd_cmds: i32 = 0
+    match Engine2D.create_with_backend_strict(1280, 800, "cpu_simd"):
+        Ok(cm_eng):
+            var ce = cm_eng
+            val tc0 = _now_ms_f64()
+            val cm_res = engine2d_draw_ir_adv_composition_with_images(ce, comp, true, imgs)
+            val tc1 = _now_ms_f64()
+            ce.shutdown()
+            simd_px = cm_res.pixels
+            simd_cmds = cm_res.rendered_command_count
+            simd_ms = _fmt2(tc1 - tc0)
+        Err(err):
+            print "  [d3_simd_err] " + err.reason
+
+    var lines: [text] = []
+    lines.push("domain3_engine2d_vulkan:")
+    lines.push("  probe_vulkan_status: \"" + backend_status_text(probe.status) + "\"")
+    lines.push("  probe_vulkan_selected: \"" + probe.selected_name + "\"")
+    lines.push("  probe_vulkan_device: \"" + probe.device_name + "\"")
+    lines.push("  probe_vulkan_hardware: " + probe.is_hardware().to_text())
+    lines.push("  vulkan_device_kind: \"lavapipe_software_vulkan_icd\"")
+    lines.push("  hardware_vulkan_claimed: false")
+    lines.push("  scalar_ms: " + scalar_ms)
+    lines.push("  scalar_cmds: " + scalar_cmds.to_text())
+    lines.push("  simd_ms: " + simd_ms)
+    lines.push("  simd_cmds: " + simd_cmds.to_text())
+
+    match Engine2D.create_with_backend_strict(1280, 800, "vulkan"):
+        Ok(vk_eng):
+            var ve = vk_eng
+            val dev_name = ve.vulkan_device_name()
+            val dev_type = ve.vulkan_device_type()
+            val tv0 = _now_ms_f64()
+            val vk_cold = engine2d_draw_ir_adv_composition_with_images(ve, comp, true, imgs)
+            val tv1 = _now_ms_f64()
+            val tv2 = _now_ms_f64()
+            val vk_warm = engine2d_draw_ir_adv_composition_with_images(ve, comp, true, imgs)
+            val tv3 = _now_ms_f64()
+            ve.shutdown()
+
+            val diffs_simd = _count_rgb_diffs(simd_px, vk_warm.pixels)
+            val (ex_simd, t8_simd, md_simd, rm_simd, ps_simd) = variety_compute_pair_stats(simd_px, vk_warm.pixels)
+            val diffs_scalar = _count_rgb_diffs(scalar_px, vk_warm.pixels)
+            val (ex_scalar, t8_scalar, md_scalar, rm_scalar, ps_scalar) = variety_compute_pair_stats(scalar_px, vk_warm.pixels)
+
+            val ok_rb = vk_warm.readback_source == "device_readback" and not vk_warm.fallback_required and vk_warm.device_identity > 0
+            val status = if ok_rb and diffs_simd == 0: "PASS_BIT_EXACT" elif ok_rb: "PASS_DEVICE_READBACK" else: "FALLBACK_REFUSED"
+
+            lines.push("  status: \"" + status + "\"")
+            lines.push("  device_name: \"" + dev_name + "\"")
+            lines.push("  device_type: \"" + dev_type + "\"")
+            lines.push("  readback_source: \"" + vk_warm.readback_source + "\"")
+            lines.push("  backend_handle: " + vk_warm.backend_handle.to_text())
+            lines.push("  device_identity: " + vk_warm.device_identity.to_text())
+            lines.push("  fallback_required: " + vk_warm.fallback_required.to_text())
+            lines.push("  rendered_commands: " + vk_warm.rendered_command_count.to_text())
+            lines.push("  vk_cold_ms: " + _fmt2(tv1 - tv0))
+            lines.push("  vk_warm_ms: " + _fmt2(tv3 - tv2))
+            lines.push("  vk_vs_simd_exact_pct: \"" + ex_simd + "%\"")
+            lines.push("  vk_vs_simd_tol8_pct: \"" + t8_simd + "%\"")
+            lines.push("  vk_vs_simd_mean_delta: " + md_simd)
+            lines.push("  vk_vs_simd_rmse: " + rm_simd)
+            lines.push("  vk_vs_simd_psnr_db: " + ps_simd)
+            lines.push("  vk_vs_simd_diff_pixels: " + diffs_simd.to_text())
+            lines.push("  vk_vs_scalar_exact_pct: \"" + ex_scalar + "%\"")
+            lines.push("  vk_vs_scalar_tol8_pct: \"" + t8_scalar + "%\"")
+            lines.push("  vk_vs_scalar_mean_delta: " + md_scalar)
+            lines.push("  vk_vs_scalar_rmse: " + rm_scalar)
+            lines.push("  vk_vs_scalar_psnr_db: " + ps_scalar)
+            lines.push("  vk_vs_scalar_diff_pixels: " + diffs_scalar.to_text())
+
+            print "  [d3_vk] status=" + status + " dev=" + dev_name + " rb=" + vk_warm.readback_source + " cmds=" + vk_warm.rendered_command_count.to_text() + " vs_simd=" + ex_simd + "% tol8=" + t8_simd + "% psnr=" + ps_simd + " diff=" + diffs_simd.to_text() + " cold_ms=" + _fmt2(tv1 - tv0) + " warm_ms=" + _fmt2(tv3 - tv2)
+            val cmp_png = out_dir + "/engine2d_vulkan_lavapipe_vs_simd.png"
+            val bar = if diffs_simd == 0: 0xFF10B981u32 else: 0xFF38BDF8u32
+            _write_two_up_png(cmp_png, simd_px, vk_warm.pixels, 1280, 800, 0xFF3B82F6u32, bar)
+        Err(err):
+            lines.push("  status: \"BLOCKED\"")
+            lines.push("  reason: \"" + err.reason + "\"")
+            print "  [d3_vk_err] " + err.reason
+    lines.join("\n")
+
+fn _run_domain1_web_vulkan(out_dir: text) -> text:
+    print "[lavapipe] Domain 1: 10-site web variety Vulkan device_readback..."
+    val fixtures = variety_corpus_fixtures()
+    var lines: [text] = []
+    lines.push("domain1_web_vulkan |fixture_id, category, status, readback_source, selected_backend, backend_handle, device_identity, vk_vs_simd_exact_pct, vk_vs_simd_tol8_pct, mean_delta, rmse, psnr_db, diff_pixels, simd_warm_ms, vk_cold_ms, vk_warm_ms|")
+    var saved_strip = false
+    for spec in fixtures:
+        web_document_cache_drain()
+        web_draw_ir_engine_cache_drain()
+        val tv0 = _now_ms_f64()
+        val vk_cold = simple_web_layout_render_html_engine2d_result_with_images(
+            spec.html, VARIETY_WIDTH, VARIETY_HEIGHT, "vulkan", spec.images
+        )
+        val tv1 = _now_ms_f64()
+
+        val tv2 = _now_ms_f64()
+        val vk_warm = simple_web_layout_render_html_engine2d_result_with_images(
+            spec.html, VARIETY_WIDTH, VARIETY_HEIGHT, "vulkan", spec.images
+        )
+        val tv3 = _now_ms_f64()
+
+        # Drain only DrawIR cache so layout cache stays warm for SIMD comparison
+        web_draw_ir_engine_cache_drain()
+        val ts0 = _now_ms_f64()
+        val simd_warm = simple_web_layout_render_html_engine2d_result_with_images(
+            spec.html, VARIETY_WIDTH, VARIETY_HEIGHT, "cpu_simd", spec.images
+        )
+        val ts1 = _now_ms_f64()
+
+        val diffs = _count_rgb_diffs(simd_warm.pixels, vk_warm.pixels)
+        val (exact_pct, tol8_pct, mean_d, rmse, psnr) = variety_compute_pair_stats(simd_warm.pixels, vk_warm.pixels)
+        val ok_rb = vk_warm.readback_source == "device_readback" and not vk_warm.fallback_required and vk_warm.device_identity > 0
+        val st = if ok_rb and diffs == 0: "PASS_BIT_EXACT" elif ok_rb: "PASS_DEVICE_READBACK" else: "FALLBACK_REFUSED"
+        val row = "    " + spec.id + ", " + spec.category + ", " + st + ", " + vk_warm.readback_source + ", \"" + vk_warm.selected_backend + "\", " + vk_warm.backend_handle.to_text() + ", " + vk_warm.device_identity.to_text() + ", " + exact_pct + "%, " + tol8_pct + "%, " + mean_d + ", " + rmse + ", " + psnr + ", " + diffs.to_text() + ", " + _fmt2(ts1 - ts0) + ", " + _fmt2(tv1 - tv0) + ", " + _fmt2(tv3 - tv2)
+        lines.push(row)
+        print "  [web_vk] " + spec.id + " status=" + st + " rb=" + vk_warm.readback_source + " exact=" + exact_pct + "% tol8=" + tol8_pct + "% psnr=" + psnr + " diff=" + diffs.to_text() + " simd_ms=" + _fmt2(ts1 - ts0) + " vk_cold=" + _fmt2(tv1 - tv0) + " vk_warm=" + _fmt2(tv3 - tv2)
+        if not saved_strip and spec.id == "07_liquid_dark_devhub":
+            val strip_path = out_dir + "/web_vulkan_lavapipe_readback.png"
+            val bar = if diffs == 0: 0xFF10B981u32 else: 0xFF38BDF8u32
+            _write_two_up_png(strip_path, simd_warm.pixels, vk_warm.pixels, VARIETY_WIDTH, VARIETY_HEIGHT, 0xFF3B82F6u32, bar)
+            saved_strip = true
+
+    val d1_body = lines.join("\n")
+    val web_sdn = "# Carbon Domain 1 Web Variety Mesa Lavapipe Vulkan 1.3 Report (1280x800)\n" +
+        "provenance:\n" +
+        "  vulkan_device_kind: \"lavapipe_software_vulkan_icd\"\n" +
+        "  hardware_vulkan_claimed: false\n" +
+        "  expected_readback_source: \"device_readback\"\n\n" +
+        d1_body + "\n"
+    val _w = file_write(out_dir + "/web_vulkan_lavapipe_report.sdn", web_sdn)
+    d1_body
+
+fn _run_domain4_host_wm_vulkan(out_dir: text) -> text:
+    print "[lavapipe] Domain 4: Host WM 1280x800 SPIR-V Compute Chrome + Full Desktop Vulkan Readback..."
+    val p_vk = Engine2D.probe_backend(1280, 800, "vulkan")
+    val vk_status = backend_status_text(p_vk.status)
+    val ld_theme = render_host_wm_desktop_theme("liquid_dark", out_dir)
+
+    # Test 4A: Direct SPIR-V Compute Multi-Window Studio liquid_dark Chrome Batch
+    val bg_top = 0xFF080E1Cu32
+    val menu_bg = 0xFF11192Cu32
+    val well_bg = 0xFF0D1322u32
+    val title_bg = 0xFF131C32u32
+    val accent = 0xFF1472E6u32
+    val card_bg = 0xFF141D31u32
+    val body_bg = 0xFF0B111Cu32
+    val dock_bg = 0xFF18243Eu32
+
+    var sw_chrome_px: [u32] = []
+    match Engine2D.create_with_backend_strict(1280, 800, "software"):
+        Ok(se_eng):
+            var se = se_eng
+            se.clear(bg_top)
+            se.draw_rect_filled(0, 0, 1280, 32, menu_bg)
+            se.draw_rect_filled(38, 58, 436, 540, well_bg)
+            se.draw_rect_filled(38, 58, 436, 36, title_bg)
+            se.draw_rect_filled(404, 86, 838, 594, accent)
+            se.draw_rect_filled(405, 87, 836, 592, well_bg)
+            se.draw_rect_filled(405, 87, 836, 36, title_bg)
+            se.draw_rect_filled(430, 144, 786, 108, card_bg)
+            se.draw_rect_filled(430, 272, 786, 368, body_bg)
+            se.draw_rect_filled(340, 716, 600, 64, dock_bg)
+            se.submit_batch()
+            val sw_rb = se.read_pixels_with_source()
+            se.present()
+            sw_chrome_px = sw_rb.pixels
+            se.shutdown()
+        Err(err):
+            print "  [wm_sw_err] " + err.reason
+
+    var compute_rb_src = "blocked"
+    var dev_name = ""
+    var dev_type = ""
+    var vk_compute_ms = "0.00"
+    var compute_diffs: i64 = -1
+    var compute_handle: i64 = 0
+    var compute_ident: i64 = 0
+
+    match Engine2D.create_with_backend_strict(1280, 800, "vulkan"):
+        Ok(vk_eng):
+            var e = vk_eng
+            dev_name = e.vulkan_device_name()
+            dev_type = e.vulkan_device_type()
+            val t0 = _now_ms_f64()
+            e.clear(bg_top)
+            e.draw_rect_filled(0, 0, 1280, 32, menu_bg)
+            e.draw_rect_filled(38, 58, 436, 540, well_bg)
+            e.draw_rect_filled(38, 58, 436, 36, title_bg)
+            e.draw_rect_filled(404, 86, 838, 594, accent)
+            e.draw_rect_filled(405, 87, 836, 592, well_bg)
+            e.draw_rect_filled(405, 87, 836, 36, title_bg)
+            e.draw_rect_filled(430, 144, 786, 108, card_bg)
+            e.draw_rect_filled(430, 272, 786, 368, body_bg)
+            e.draw_rect_filled(340, 716, 600, 64, dock_bg)
+            e.submit_batch()
+            val rb = e.read_pixels_with_source()
+            e.present()
+            val t1 = _now_ms_f64()
+            vk_compute_ms = _fmt2(t1 - t0)
+            compute_rb_src = rb.source
+            compute_handle = rb.backend_handle
+            compute_ident = rb.device_identity
+            compute_diffs = _count_rgb_diffs(sw_chrome_px, rb.pixels)
+            e.shutdown()
+        Err(err):
+            dev_name = err.reason
+
+    # Test 4B: Full Studio 1280x800 liquid_dark Desktop Present + device_readback
+    var desktop_rb_src = "blocked"
+    var desktop_diffs: i64 = -1
+    var desktop_ms = "0.00"
+    var desktop_handle: i64 = 0
+    var desktop_ident: i64 = 0
+    var vkb = VulkanBackend.create()
+    if vkb.init(1280, 800):
+        val td0 = _now_ms_f64()
+        vkb.draw_image(0, 0, 1280, 800, ld_theme.pixels)
+        val desk_rb = vkb.read_pixels_with_source()
+        vkb.present()
+        val td1 = _now_ms_f64()
+        desktop_ms = _fmt2(td1 - td0)
+        desktop_rb_src = desk_rb.source
+        desktop_handle = desk_rb.backend_handle
+        desktop_ident = desk_rb.device_identity
+        desktop_diffs = _count_rgb_diffs(ld_theme.pixels, desk_rb.pixels)
+        val png_path = out_dir + "/host_wm_vulkan_lavapipe.png"
+        val _ok = file_write_bytes(png_path, encode_argb_to_png(desk_rb.pixels, 1280, 800))
+        vkb.shutdown()
+    else:
+        desktop_rb_src = "init_failed"
+
+    print "  [wm_vk] dev=" + dev_name + " compute_rb=" + compute_rb_src + " compute_diffs=" + compute_diffs.to_text() + " compute_ms=" + vk_compute_ms + " desktop_rb=" + desktop_rb_src + " desktop_diffs=" + desktop_diffs.to_text() + " desktop_ms=" + desktop_ms
+
+    var lines: [text] = []
+    lines.push("domain4_host_wm_vulkan:")
+    lines.push("  vulkan_status: \"" + vk_status + "\"")
+    lines.push("  probe_hardware: " + (backend_probe_initialized(p_vk) and p_vk.is_hardware()).to_text())
+    lines.push("  vulkan_device_name: \"" + dev_name + "\"")
+    lines.push("  vulkan_device_type: \"" + dev_type + "\"")
+    lines.push("  vulkan_device_kind: \"lavapipe_software_vulkan_icd\"")
+    lines.push("  hardware_vulkan_claimed: false")
+    lines.push("  compute_chrome_readback_source: \"" + compute_rb_src + "\"")
+    lines.push("  compute_chrome_backend_handle: " + compute_handle.to_text())
+    lines.push("  compute_chrome_device_identity: " + compute_ident.to_text())
+    lines.push("  compute_chrome_diff_pixels: " + compute_diffs.to_text())
+    lines.push("  compute_chrome_ms: " + vk_compute_ms)
+    lines.push("  desktop_present_readback_source: \"" + desktop_rb_src + "\"")
+    lines.push("  desktop_present_backend_handle: " + desktop_handle.to_text())
+    lines.push("  desktop_present_device_identity: " + desktop_ident.to_text())
+    lines.push("  desktop_present_diff_pixels: " + desktop_diffs.to_text())
+    lines.push("  desktop_present_ms: " + desktop_ms)
+    lines.join("\n")
+
+fn main():
+    var out_dir = env_get("CARBON_VULKAN_OUT_DIR") ?? ""
+    if out_dir == "":
+        out_dir = "/dev/shm/carbon-20261217/lavapipe_out"
+    val _d = dir_create_all(out_dir)
+    val mode = env_get("CARBON_LAVAPIPE_MODE") ?? "all"
+
+    if mode == "domain4_only":
+        val d4_only = _run_domain4_host_wm_vulkan(out_dir)
+        val _w4 = file_write(out_dir + "/domain4_host_wm_vulkan.sdn", d4_only + "\n")
+        print "LAVAPIPE_D4_DONE"
+        return
+
+    val d3_txt = _run_domain3_engine2d_vulkan(out_dir)
+    val d1_txt = _run_domain1_web_vulkan(out_dir)
+    val d4_txt = _run_domain4_host_wm_vulkan(out_dir)
+
+    val summary = "# Carbon Mesa Lavapipe Vulkan 1.3 Evidence Summary\n" +
+        d3_txt + "\n\n" + d1_txt + "\n\n" + d4_txt + "\n"
+    val sdn_out = out_dir + "/carbon_vulkan_lavapipe_report.sdn"
+    val _ws = file_write(sdn_out, summary)
+    print "LAVAPIPE_SUITE_DONE sdn=" + sdn_out
