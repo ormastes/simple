@@ -224,3 +224,12 @@ Closed the remaining per-file unit and coordinator gaps and enabled `stage3_file
   - `test/01_unit/compiler/driver/native_file_worker_v1_spec.spl`: `19/19 PASS`
   - `test/01_unit/compiler/driver/per_file_bootstrap_default_spec.spl`: `5/6 PASS`, `1 FAIL` (pre-existing `.hirkey` `LeafZeroTag` fallback on `builds 1:1 summary surfaces...`)
 - **Disposition:** `waiting_verify` — remaining verification requires `"Stage-3 full bootstrap_main per-file lane rebuild (SIMPLE_FILE_WORKERS unset) + sh scripts/check/check-per-file-overlap-receipt.shs"`.
+
+
+## Verification Update (2026-12-17, `carbon-bugclose-20261217`, `linux_aarch64`)
+
+- **Status:** `verification_pending` (kept pending)
+- **`SEED` (`7822808a`, `--mode=interpreter`):**
+  - `test/01_unit/compiler/driver/per_file_bootstrap_default_spec.spl`: `7/7 PASS`
+  - `test/01_unit/compiler/driver/per_file_lane_layer2_surface_parity_spec.spl`: `6/6 PASS`
+- Holds at `verification_pending` awaiting full Stage-3 `bootstrap_main` per-file lane rebuild (`SIMPLE_FILE_WORKERS` unset) + `sh scripts/check/check-per-file-overlap-receipt.shs`, which is unavailable on this lane.

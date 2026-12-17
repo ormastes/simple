@@ -705,3 +705,15 @@ Verification:
   `scripts/check/**/*.shs` missing em-dash verdicts (down from **14/315**; only
   `scripts/check/check-simpleos-ssp-linkage.shs` remains outside this PR in PR #17929).
   Remaining unwired scripts and `TODO 1277` backlog stay tracked; row remains **`open`**.
+
+
+## 2026-12-17 (`carbon-bugclose-20261217`, `linux_aarch64`, `source_sha=460ab09f30e`)
+
+- Re-derived unique `scripts/check/**/*.shs` wired in `config/check/must_check_gates.sdn`: **317** wired scripts total. `scripts/check/check-simpleos-ssp-linkage.shs` now emits canonical em-dash verdicts; the sole remaining wired script lacking em-dash verdicts was `scripts/check/check-called-but-undefined-functions.shs` (ASCII hyphen `PASS -`/`FAIL -`/`ERROR -`).
+- Hardened `scripts/check/check-called-but-undefined-functions.shs`: converted all verdicts to em-dash `PASS —`/`FAIL —`/`ERROR —` (exit `0`/`1`/`2`), added missing-argument validation on `--root`/`--baseline`, replaced predictable `$$` temp paths with `mktemp -d` + `trap`, and checked `git ls-files`/`find` exit codes directly.
+- Updated `test/01_unit/scripts/called_but_undefined_functions_gate_spec.spl` and generated `doc/06_spec/01_unit/scripts/called_but_undefined_functions_gate_spec.md` (`0` stubs):
+  - `SEED` (`7822808a`) `called_but_undefined_functions_gate_spec.spl`: **3/3 PASS**.
+  - Direct gate checks: `--selftest` `PASS —` (`rc=0`), missing `--root` arg / missing baseline `ERROR — nothing was checked` (`rc=2`), sabotage fixture `FAIL — 1 row(s) scanned, new=1 stale=0` (`rc=1`), `check-shs-host-constructs.shs` `PASS — 2701 script(s) checked, 565 baselined file(s), 0 regressed`.
+  - `sh scripts/check/check-vacuous-specs.shs --selftest`: **24/24 PASS**.
+- Wired conformance in `config/check/must_check_gates.sdn`: **317/317** (`0` missing).
+- Unwired wider directory census (`scripts/check/**/*.shs`): **935/1828** scripts still lack em-dash verdicts (plus `TODO 1277` backlog), so the census row remains **`open`**.
