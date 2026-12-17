@@ -117,4 +117,6 @@ Seed `simple-local-20261205-lazyjit-beta.exe`, interpreter, `SIMPLE_LIB=src`, ti
 - New smoke lane `famous_site_corpus_smoke_spec.spl`: executed=2 passed=2, 33 s wall including session setup.
 - Remaining failures (not perf, filed here separately): (a) `chrome_metrics.json` baseline width 104.0625 vs the spec's
   pinned 91.96875; (b) bounded child worker `process_run_timeout` returns -1 on Windows.
-- Not done: per-example timing (the runner prints none for `slow_it`) and a pinned budget. Status stays **open**.
+- Not done: per-example timing (the runner prints none for `slow_it`); no perf fix landed. A 60 s smoke wall budget is recorded (row-2 receipt in the shard) but NOT enforced by any spec or gate.
+
+2026-12-17 status update: **blocked** on famous_site_corpus_chrome_metrics_baseline_drift_2026-12-16, famous_site_corpus_child_worker_timeout_windows_2026-12-16 and runner per-example timing of `slow_it` (see shard bug_blockers).

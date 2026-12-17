@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** OPEN. Not fixed. Four candidate causes now excluded by fixture.
+**Status:** investigating (2026-12-17). Not fixed. Four candidate causes now excluded by fixture.
 **Component:** pure-Simple web renderer, block layout.
 
 ## Symptom
@@ -97,4 +97,4 @@ fieldset, dl, wrapped p) measured with `getBoundingClientRect()` against `simple
   `<pre>` at 16 px). A correct fix needs an authored-font-size flag on `Style` (touches every Style constructor in
   `decl_apply.spl`), left for the web layout lane.
 - Remaining candidates: card padding/border classes and catalog-specific CSS (hypotheses 2 and 3 of this doc).
-Status stays **open**; lead decides whether to keep it as a tracked investigation.
+2026-12-17 status update: investigating (shard status; lead decides whether to keep it as a tracked investigation).

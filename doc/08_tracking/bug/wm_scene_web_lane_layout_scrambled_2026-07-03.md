@@ -82,6 +82,6 @@ Seed `simple-local-20261205-lazyjit-beta.exe`, interpreter, tip `5b699409231`:
 | `test/01_unit/os/compositor/wm_scene_css_render_perf_spec.spl` (62 s) | executed=5 passed=3 failed=2 (pinned FNV pixel goldens differ) |
 | `test/01_unit/os/compositor/wm_scene_spec.spl` (42 s) | executed=47 passed=30 failed=17 (adler32/crc32 helper checks + quality metrics) |
 
-The backdrop blur residual is implemented (Chrome 159 spec green); the earlier timeouts were host speed. Still failing and
-unrelated to layout: two perf goldens (drift; re-pinning needs a Chrome oracle) and the checksum helpers in `wm_scene_spec`.
-Status stays **open**.
+The backdrop blur residual is implemented (Chrome 159 spec green); the earlier timeouts were host speed. Still failing:
+the checksum helpers in `wm_scene_spec` (16 failures, proven unrelated to layout), and two perf goldens (drift; re-pinning needs a Chrome oracle) plus overview width 720 vs 180 (not yet triaged against the layout lane).
+2026-12-17 status update: **verification_pending** (commit e609b1e1122 landed; pending timing of the three timed-out specs on a binary that can run `test`). Only the 16 checksum failures are proven unrelated; the two pixel goldens and overview width 720 vs 180 are not yet triaged against the layout lane.
