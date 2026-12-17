@@ -5,7 +5,7 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 - **Date:** 2026-08-07
-- Status: OPEN (P2)
+- Status: CLOSED (fixed in `c649bed9055` / PR #18111; see `doc/08_tracking/bug/db/kernel_table_mut_writeback_lost_through_nested_free_fn_2026-08-07.sdn`)
 - Status re-verified 2026-08-17 by source inspection (triage shard 02).
 - **Found during:** T10 (extend the honest per-bucket SIMD gate beyond fill_const)
 - **Family:** sibling of `self_pass_to_free_fn_mutation_loss_2026-05-29.md`
