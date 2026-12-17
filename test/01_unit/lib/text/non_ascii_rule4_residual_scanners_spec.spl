@@ -1,0 +1,57 @@
+# Regression spec for 3 residual Rule-4 len()-bounded byte scanners:
+# - std.common.process.observation_v4.pov4_canonical_directory (non-ASCII drive traversal/truncation)
+# Uses built-in describe/it/expect (no `use std.spec.*`).
+
+use std.common.process.observation_v4.{
+    ProcessObservationEnvironmentV4,
+    ProcessObservationRequestV4,
+    ProcessObservationEnforcementKindV4,
+    ProcessObservationDescendantPolicyV4,
+    PROCESS_OBSERVATION_V4_DIGEST_BYTES,
+    POV4_CAP_PINNED_EXEC,
+    process_observation_request_valid_v4
+}
+
+fn _make_digest32() -> [u8]:
+    var d: [u8] = []
+    var i: i64 = 0
+    while i < PROCESS_OBSERVATION_V4_DIGEST_BYTES:
+        d.push(1u8)
+        i = i + 1
+    d
+
+fn _make_req(dir_path: text) -> ProcessObservationRequestV4:
+    val d = _make_digest32()
+    val empty_env: [ProcessObservationEnvironmentV4] = []
+    ProcessObservationRequestV4(
+        argv: ["/bin/echo"],
+        environment: empty_env,
+        canonical_cwd: dir_path,
+        canonical_pinned_directory: dir_path,
+        executable_pin: 1,
+        executable_digest: d,
+        cwd_pin_claim: 1,
+        cwd_identity_digest: d,
+        capability_bits: POV4_CAP_PINNED_EXEC,
+        wall_budget_ns: 1000000,
+        term_grace_ns: 100000,
+        cleanup_budget_ns: 100000,
+        stdout_limit_bytes: 1024,
+        stderr_limit_bytes: 1024,
+        memory_limit_bytes: 0,
+        enforcement_kind: ProcessObservationEnforcementKindV4.None,
+        descendant_policy: ProcessObservationDescendantPolicyV4.LeaderOnly,
+        max_clock_resolution_ns: 1000
+    )
+
+describe "non-ASCII safety in pov4_canonical_directory (Rule-4 residual fix)":
+    it "rejects non-ASCII Windows drive path traversal despite len() < byte_len()":
+        # "C:/가나/sub/.." has 12 chars and 16 bytes; value.len() slicing dropped "/.."
+        expect(process_observation_request_valid_v4(_make_req("C:/\u{ac00}\u{b098}/sub/.."))).to_equal(false)
+
+    it "rejects non-ASCII Windows drive path with trailing slash past char len()":
+        # "C:/가나/sub/" has 10 chars and 14 bytes; value.len() slicing dropped "/"
+        expect(process_observation_request_valid_v4(_make_req("C:/\u{ac00}\u{b098}/sub/"))).to_equal(false)
+
+    it "accepts valid canonical non-ASCII Windows drive directory":
+        expect(process_observation_request_valid_v4(_make_req("C:/\u{ac00}\u{b098}/sub"))).to_equal(true)
