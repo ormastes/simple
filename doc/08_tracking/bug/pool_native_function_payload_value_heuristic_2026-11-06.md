@@ -1,6 +1,6 @@
 # Pool native function-value decode guesses pointer vs int-tag by value
 
-Status: fix-implemented-verification-pending (P1), branch work/pool-explicit-kind
+Status: closed (P1, verified on linux_aarch64 at 8aa7e4e5a4292cb0ba1258b11ebd61709bdfd7ee)
 Date: 2026-11-06
 Found by: similar-pattern audit for
 `isolated_thread_raw_worker_argument_heuristic_flake_2026-08-12` (P0).
@@ -49,3 +49,13 @@ unchanged so that the thread-spawn ABI change stays reviewable.
   (1024 tasks, failed before: wrong record ran, 1001 vs 2) and
   `test_pool_explicit_kind_stress_and_rejection`; C twin in
   `rt_thread_owner_contract_selfcheck.c` (2048 tasks).
+
+## Verification Update (2026-12-17, Carbon Wave P1-A, Linux ARM64)
+
+- Commit `8aa7e4e5a4292cb0ba1258b11ebd61709bdfd7ee`: extracted shared `src/runtime/rt_native_code_probe_private.h` (`rt_native_address_is_code` + `rt_pool_resolve_scalar_callable_v1`) so both `rt_pool_scalar_task_create` (`src/runtime/runtime_pool.c`) and `rt_pool_v1_scalar_task_create` (`src/runtime/runtime_thread.c`) accept `RT_WORKER_CLOSURE_VALUE` bare code pointers and closure payloads via explicit kind while still returning `-3` for unknown kinds. Added `t4`/`t5` bare C fn pointer checks to `src/runtime/test/rt_pool_characterization_selfcheck.c`.
+- `sh scripts/check/check-rt-thread-owner-contract.shs`: **PASS** (44 core-C objects linked).
+- `sh scripts/check/check-rt-pool-characterization.shs --sanitize none|asan|tsan`: **PASS** all 3 sanitizer lanes (Lane A `6270 checks, 0 failures`; Lane B `6261 checks, 0 failures`).
+- `clang` `src/runtime/test/rt_pool_closure_retain_selfcheck.c`: **SELFCHECK PASSED** (`0 failures`, `retains=2 releases=2 live=0`, `RETAIN_RC=0`, sha256 `82e9b2910db1710eba8b53e519ba52ed7030b229a14acf3de65ef5a21281e30b`).
+- Stage-2 native ARM64 (`stage2-admitted-9320c88e/simple native-build`): `test/03_system/feature/usage/pool_state_i64_native_spec.spl` **1/1 PASS** (`RUN_RC=0`, sha256 `a7d5e82cc51d0a16f59d0db7d904ff0f2d3d0b64b93d3001a70fa709ed0c09a3`).
+- Seed interpreter (`bin/local/simple test --no-session-daemon`): `test/01_unit/lib/nogc_async_mut/thread_pool_state_contract_spec.spl` **3/3 PASS** (`22ms`).
+- Closed on reviewed `common` `one_eligible` ARM64 lane (`allowed_common_global`). Rust `cargo test -p simple-runtime` was not run in P1-A (Cargo slot owned by sibling lane) and remains an independent gate.
