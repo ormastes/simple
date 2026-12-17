@@ -1,0 +1,93 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/20.hir/hir_lowering/types.spl
+# @cover src/compiler/20.hir/hir_lowering/_Items/trait_impl_lowering.spl
+# @cover src/compiler/20.hir/hir_lowering/_Items/module_declarations_bootstrap.spl
+# @cover src/compiler/20.hir/hir_lowering/_Items/module_import_registration.spl
+
+"""
+## Purpose and audience
+Verifies that `HirLowering.swap_current_trait_assoc_names_in_place` mutates
+`current_trait_assoc_names` in place across trait scopes without field rebinding,
+resolves `Self.Item` inside traits, preserves nested save/restore order, and
+leaves zero leaked associated type names after trait lowering.
+Audience: compiler engineers maintaining HIR trait lowering and in-place state restoration.
+"""
+
+# @tag: unit, compiler, hir, native-safe
+
+use std.spec.{describe, it, expect}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.hir.hir_types.{HirTypeKind}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+
+fn return_projection_name(kind: HirTypeKind) -> text:
+    match kind:
+        case HirTypeKind.Projection(_, assoc_name): assoc_name
+        case _: ""
+
+describe "HirLowering current_trait_assoc_names in-place swap and restore":
+    it "resolves Self.Item inside a trait and restores current_trait_assoc_names to empty":
+        val source = "trait Producer:\n    type Item\n    fn next() -> Self.Item\n\nfn after_trait(x: i64) -> i64:\n    x + 1\n"
+        val parsed = parse_and_build_module(source, "trait_assoc_names_clean.spl")
+        var lowering = HirLowering.with_filename("trait_assoc_names_clean.spl")
+        val hir = lowering.lower_module(parsed)
+
+        var saw_projection = ""
+        for trait_key in hir.traits.keys():
+            val lowered_trait = hir.traits[trait_key]
+            if lowered_trait.name == "Producer":
+                for method in lowered_trait.methods:
+                    if method.name == "next":
+                        saw_projection = return_projection_name(method.return_type.kind)
+
+        expect(saw_projection).to_equal("Item")
+        expect(lowering.errors.len()).to_equal(0)
+        expect(lowering.current_trait_assoc_names.len()).to_equal(0)
+
+    it "does not leak trait associated type names into a subsequent non-trait declaration":
+        val source = "trait Producer:\n    type Item\n    fn next() -> Self.Item\n\nfn outside() -> Self.Item:\n    0\n"
+        val parsed = parse_and_build_module(source, "trait_assoc_names_no_leak.spl")
+        var lowering = HirLowering.with_filename("trait_assoc_names_no_leak.spl")
+        val hir = lowering.lower_module(parsed)
+
+        var outside_projection = "missing"
+        for fn_key in hir.functions.keys():
+            val lowered_fn = hir.functions[fn_key]
+            if lowered_fn.name == "outside":
+                outside_projection = return_projection_name(lowered_fn.return_type.kind)
+
+        expect(outside_projection).to_equal("")
+        expect(lowering.current_trait_assoc_names.len()).to_equal(0)
+        expect(lowering.errors.len()).to_be_greater_than(0)
+
+    it "preserves exact order and contents across nested swap_current_trait_assoc_names_in_place calls":
+        var lowering = HirLowering.with_filename("trait_assoc_names_nested.spl")
+        expect(lowering.current_trait_assoc_names.len()).to_equal(0)
+
+        val outer_saved = lowering.swap_current_trait_assoc_names_in_place(["Item", "Key"])
+        expect(outer_saved.len()).to_equal(0)
+        expect(lowering.current_trait_assoc_names.len()).to_equal(2)
+        expect(lowering.current_trait_assoc_names[0]).to_equal("Item")
+        expect(lowering.current_trait_assoc_names[1]).to_equal("Key")
+
+        val inner_saved = lowering.swap_current_trait_assoc_names_in_place(["Value"])
+        expect(inner_saved.len()).to_equal(2)
+        expect(inner_saved[0]).to_equal("Item")
+        expect(inner_saved[1]).to_equal("Key")
+        expect(lowering.current_trait_assoc_names.len()).to_equal(1)
+        expect(lowering.current_trait_assoc_names[0]).to_equal("Value")
+
+        val restored_from_inner = lowering.swap_current_trait_assoc_names_in_place(inner_saved)
+        expect(restored_from_inner.len()).to_equal(1)
+        expect(restored_from_inner[0]).to_equal("Value")
+        expect(lowering.current_trait_assoc_names.len()).to_equal(2)
+        expect(lowering.current_trait_assoc_names[0]).to_equal("Item")
+        expect(lowering.current_trait_assoc_names[1]).to_equal("Key")
+
+        val restored_from_outer = lowering.swap_current_trait_assoc_names_in_place(outer_saved)
+        expect(restored_from_outer.len()).to_equal(2)
+        expect(restored_from_outer[0]).to_equal("Item")
+        expect(restored_from_outer[1]).to_equal("Key")
+        expect(lowering.current_trait_assoc_names.len()).to_equal(0)
