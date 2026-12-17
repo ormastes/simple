@@ -36,9 +36,15 @@ Seed `d818d4325575`, `--backend llvm`, MemoryMax=8G. Per load, before the fix:
 | promote | 17-21 |
 | scope end (frees the decode) | 28-39 |
 
-Before any of that, every import row ran `hir_shard_provider_settle_wait_v1`.
-It read and split the whole 1.8 MB inventory before it checked for the
-sidecar: about 6 ms and 11.4 MB of scratch per row that is never freed.
+Before any of that, an import row ran `hir_shard_provider_settle_wait_v1`.
+The driver passes the remaining unit budget
+(`unit_import_iface_deadline_ms`, loop start + 60 s), so only rows reached in
+the first 60 s of a unit's HIR loop wait. At 0.15-0.28 s per load that is
+about 200-400 rows of h12's 1,382, not all of them. Each of those read and
+split the whole 1.8 MB inventory before it checked for the sidecar: about
+6 ms and 11.4 MB of scratch per row on the probe, which is never freed. That
+is up to about 2-4.5 GB per late unit if the call site is unscoped. The
+boot-s6 log has no per-worker HIR RSS line to confirm it.
 
 **Bodies are not the bulk.** The interface projection of an entry re-encodes
 to 825 KB of its 942 KB, and decoding it takes 31 ms against 45 ms for the
@@ -82,9 +88,22 @@ are on the same binary build lane, and the order was alternated.
 | probe | before | after | peak RSS before / after |
 |---|---|---|---|
 | settle + sidecar read, 200 import rows | 6,164 / 5,865 us/row | 19 / 19 us/row | 2.30 GB / 21 MB |
-| same, 1,400 rows (about h12) | OOM-killed at 8 GB | 23 us/row | >8 GB / 65 MB |
+| same, 1,400 rows | killed by the 8 GB cap (exit 137) | 23 us/row | >8 GB / 65 MB |
 | full interface load, 400 entries | 161.4 / 152.3 ms/load | 117.2 / 125.1 ms/load | 2.03 GB / 2.00 GB |
 | envelope only, 1,957 entries | 27.1 ms | 11.4 ms | n/a |
+| fn-value gate shape: 300 modules, all targets (`pti_probe_v2` `ffcb02f8d3c637f3`) | 159.3 s | 24.1 s | 3.18 / 3.03 GB (end delta 258 / 148 MB) |
+
+The gate pass runs in `lower_and_check_retained_owner_impl`. The
+compiler-CLI units use the streaming impl, which the #17998 index already
+covers, so term 4 does not move this row.
+
+**Projected effect on h12, seed lane.**
+
+- The envelope saves about 16-25 ms on each of about 1,860 loads, which is
+  30-45 s of the roughly 520 s per worker.
+- The settle fix saves about 1-3 s per unit, plus the scratch noted above.
+
+The row still times out.
 
 Probe sha256 (first 16 hex digits): `probe_i` `c244be14358ff31d` / `probe_i2` `0bf603c2f91a688c`;
 `probe_base` `587f0665d0756d63` / `probe_e` `2a43482ca2a8f4b2`.
