@@ -541,6 +541,9 @@ pub struct MirLowerer<'a> {
     /// scalar field chains, never mutated or handed out, and its source
     /// storage root is not mutated after the `Let`.
     pub(super) struct_copy_elided_lets: HashSet<usize>,
+    /// Unmutated pure-scalar value-struct `Index` arguments (`HirExpr` address)
+    /// passed to `.push()`/`.append()` whose copy is elided so key identity holds.
+    pub(super) struct_push_elided_args: HashSet<usize>,
     /// Stored array-local values (`HirExpr` address) that get a private
     /// `rt_array_copy` (`stored_array_copy.rs`).
     pub(super) stored_array_copies: HashSet<usize>,
@@ -814,6 +817,7 @@ impl<'a> MirLowerer<'a> {
             param_copy_binds_ok: HashSet::new(),
             aliased_struct_params: HashSet::new(),
             struct_copy_elided_lets: HashSet::new(),
+            struct_push_elided_args: HashSet::new(),
             stored_array_copies: HashSet::new(),
             struct_array_copies: HashMap::new(),
             pending_struct_array_copies: HashMap::new(),
@@ -943,6 +947,7 @@ impl<'a> MirLowerer<'a> {
             param_copy_binds_ok: HashSet::new(),
             aliased_struct_params: HashSet::new(),
             struct_copy_elided_lets: HashSet::new(),
+            struct_push_elided_args: HashSet::new(),
             stored_array_copies: HashSet::new(),
             struct_array_copies: HashMap::new(),
             pending_struct_array_copies: HashMap::new(),
@@ -2608,6 +2613,88 @@ impl<'a> MirLowerer<'a> {
                 out.insert(stmt as *const HirStmt as usize);
             }
         });
+        out
+    }
+
+    fn scan_push_elided_expr(&self, e: &HirExpr, body: &[HirStmt], out: &mut HashSet<usize>) {
+        if let HirExprKind::MethodCall {
+            receiver, method, args, ..
+        } = &e.kind
+        {
+            if matches!(method.as_str(), "push" | "append") && args.len() == 1 {
+                let arg = &args[0];
+                if let HirExprKind::Index { receiver: src_arr, .. } = &arg.kind {
+                    let copy_ty = if arg.ty == TypeId::ANY {
+                        self.type_registry
+                            .and_then(|r| r.get_array_element(src_arr.ty))
+                            .unwrap_or(arg.ty)
+                    } else {
+                        arg.ty
+                    };
+                    let scalar_value_struct = self.copies_as_value_struct(copy_ty)
+                        && self
+                            .type_registry
+                            .is_some_and(|r| super::stored_array_copy::holds_no_buffer(r, copy_ty, 0));
+                    if scalar_value_struct {
+                        if let (Some(src_local), Some(recv_local)) = (
+                            super::array_move::place_storage_root(arg).and_then(super::array_move::place_root_local_pub),
+                            super::array_move::place_storage_root(receiver)
+                                .and_then(super::array_move::place_root_local_pub),
+                        ) {
+                            if !self.array_move_sites.captured_locals.contains(&src_local)
+                                && !self.array_move_sites.captured_locals.contains(&recv_local)
+                            {
+                                let may_be_value_struct = |ty: TypeId| self.may_copy_as_value_struct(ty);
+                                if !super::array_move::stmts_mutate_struct_elem_of_local(
+                                    body,
+                                    src_local,
+                                    &may_be_value_struct,
+                                ) && !super::array_move::stmts_mutate_struct_elem_of_local(
+                                    body,
+                                    recv_local,
+                                    &may_be_value_struct,
+                                ) {
+                                    out.insert(arg as *const HirExpr as usize);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        match &e.kind {
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+                self.scan_push_elided_stmts(stmts, body, out);
+            }
+            _ => {
+                let mut children = Vec::new();
+                super::array_move::expr_children(e, &mut children);
+                for child in children {
+                    self.scan_push_elided_expr(child, body, out);
+                }
+            }
+        }
+    }
+
+    fn scan_push_elided_stmts(&self, stmts: &[HirStmt], body: &[HirStmt], out: &mut HashSet<usize>) {
+        if stmts.iter().any(super::array_move::is_bdd_example_start) {
+            return;
+        }
+        for stmt in stmts {
+            for e in super::array_move::stmt_direct_exprs(stmt) {
+                self.scan_push_elided_expr(e, body, out);
+            }
+            for list in super::array_move::child_stmt_lists(stmt) {
+                self.scan_push_elided_stmts(list, body, out);
+            }
+        }
+    }
+
+    /// Elide `AggregateCopy` for unmutated pure-scalar value-struct `Index` args
+    /// in `.push(keys[i])` / `.append(keys[i])` so dict-key identity survives.
+    fn plan_struct_push_elided_args(&self, body: &[HirStmt]) -> HashSet<usize> {
+        let mut out = HashSet::new();
+        self.scan_push_elided_stmts(body, body, &mut out);
         out
     }
 
@@ -4872,6 +4959,7 @@ impl<'a> MirLowerer<'a> {
             .map(|(i, _)| i)
             .collect();
         self.struct_copy_elided_lets = self.plan_struct_copy_elided_lets(&func.body);
+        self.struct_push_elided_args = self.plan_struct_push_elided_args(&func.body);
         for (i, param) in func.params.iter().enumerate() {
             if self.site_j_keeps_entry_copy(func, i) {
                 if let Some((incoming, copy)) = self.copy_param_if_value_type(i, param.ty)? {
