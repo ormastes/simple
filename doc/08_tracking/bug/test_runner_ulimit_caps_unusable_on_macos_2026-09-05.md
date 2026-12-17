@@ -5,7 +5,7 @@
 > source-level remains reproducible here. Not selected for this pass.
 ## Update 2026-09-21 — process-policy source fix, native verification pending
 
-Status: fix-implemented-verification-pending
+Status: CLOSED (P1) — fixed and verified on macOS aarch64 Stage-4 pure-Simple CLI (2026-12-17)
 
 The current canonical runner lives in `src/lib/nogc_sync_mut/test_runner`.
 Its ordinary cap had already increased to 4096, but its safe-mode lane still
@@ -218,3 +218,13 @@ Status: VERIFIED on macOS (seed lane); full-CLI acceptance pending.
 ## 2026-12-12 macOS Lane A non-boot sweep
 
 Host Apple M4 macOS 26.5, release/1.0.0 `996abc60f8e`: not verifiable without a new compiler. The four focused specs (`macos_process_policy_spec.spl`, `safe_mode_caps_spec.spl`, `args_spec.spl`, `single_lane_arg_parsing_neighbors_spec.spl`) require a self-hosted Phase 2+ test-capable producer built from this source; the Dec 7 deployed binary predates the fix. Status kept.
+
+## Closeout 2026-12-17 (macos_aarch64, Stage-4 pure-Simple CLI)
+
+- **Tree:** `release/1.0.0` (`7447b33814bf2cf01f01d71c6ba9ca867c3edc6c`)
+- **Binary:** `/Users/ormastes/simple/bin/release/aarch64-apple-darwin-macho/simple` (sha256 `cc3b1e9086a406a59ee5a683fa261084fe9df43a4cd8572265b63ae971c983fb`)
+- **Run:** `SIMPLE_FILE_WORKERS=1 SIMPLE_LIB=src "$SIMPLE_BIN" test --no-db test/01_unit/app/test_runner_new/macos_process_policy_spec.spl test/01_unit/app/test_runner_new/safe_mode_caps_spec.spl`
+  - `test/01_unit/app/test_runner_new/macos_process_policy_spec.spl`: **4 passed, 0 failed** (`84530ms`)
+  - `test/01_unit/app/test_runner_new/safe_mode_caps_spec.spl`: **3 passed, 0 failed** (`293150ms`)
+  - Total: **7/7 PASS**, `394.90s` wall, max RSS `1,638,809,600` bytes
+- **Disposition:** `fixed`, closed (`2026-12-17`).
