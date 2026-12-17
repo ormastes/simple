@@ -5,6 +5,7 @@
 use std.common.jwt.decode.{split_token, json_parse_object}
 use std.common.jwt.claims.{get_claim}
 use std.common.jwt.encode.{base64url_decode, base64url_decode_to_bytes}
+use std.common.base_encoding.base64.{base64url_decode_strict}
 use std.common.jwt.jwks.{JwkEntryV1, parse_jwks_json}
 
 fn _alg_allowed(alg: text, allowed_algs: [text]) -> bool:
@@ -37,6 +38,17 @@ pub fn verify_jwt_with_jwks_policy_v1(
     val sig_b64 = parts[2]
     if header_b64 == "" or payload_b64 == "" or sig_b64 == "":
         return Err("malformed JWT: empty segment")
+
+    # Reject out-of-alphabet segments BEFORE decoding anything (RFC 4648
+    # §3.3). The lenient jwt decoders silently drop invalid bytes, so a
+    # malformed segment was indistinguishable from a well-formed one here.
+    # -> doc/08_tracking/bug/base64url_decode_accepts_invalid_alphabet_2026-08-18.md
+    if not base64url_decode_strict(header_b64).is_ok():
+        return Err("malformed JWT: header segment is not valid base64url")
+    if not base64url_decode_strict(payload_b64).is_ok():
+        return Err("malformed JWT: payload segment is not valid base64url")
+    if not base64url_decode_strict(sig_b64).is_ok():
+        return Err("malformed JWT: signature segment is not valid base64url")
 
     val header_json = base64url_decode(header_b64)
     val header_pairs = json_parse_object(header_json)
