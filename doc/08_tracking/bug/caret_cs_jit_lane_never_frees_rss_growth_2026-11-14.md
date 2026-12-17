@@ -796,11 +796,11 @@ destructured `xpair(i)` from another module leaked its block and slots.
   `xmod_fresh_rc_tuple_returns`, which is never reset per module.
 - `compute_fresh_rc_tuple_returns_v1` merges them. A link name whose analysis
   failed in any module (`xmod_rc_tuple_bad`) or locally is never admitted.
-- The opt-in prelower object cache keyed opaque dependencies on their
-  interface only. A dependency that declares a tuple-returning `fn` is now
-  body-visible (`native_prelower_source_body_opaque_v1`), because the caller's
-  object depends on that body. The default post-MIR cache keys on the
-  caller's lowered MIR, so it already saw the change.
+- The opt-in prelower object cache (`SIMPLE_NATIVE_PRELOWER_CACHE=1`) keys
+  most dependencies on their interface only, but the caller's object now
+  depends on a callee's body. It is refused at flag 3
+  (`driver_native_prelower_build_admissible_v1`). The default post-MIR cache
+  keys on the caller's lowered MIR, so it already sees the change.
 - Covers the whole-closure MIR lanes. The PM3 unit lane resolves imports
   through surfaces with no HIR, so it still leaks there.
 
