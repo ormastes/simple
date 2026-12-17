@@ -30,8 +30,13 @@ closed `recoverable_unwind_backend_abi_missing_2026-08-25` as `wontfix`, removed
      `exceptional_terminator_optimizer_spec.spl`, `call_terminator_unwind_destinations_spec.spl`,
      unwind cases in `mir_call_origin_spec.spl`, `ssa_alloca_lookup_indices_spec.spl`,
      `typed_enum_optional_payload_native.spl`).
-3. **Audit remaining `LocalId` seed-interpreter pattern sites:**
-   - `collection_query_identity.spl:10`, `collection_opt_core.spl:730-735`.
+3. **Audit remaining `LocalId` seed-interpreter pattern sites (DONE 2026-12-17):**
+   - `collection_query_identity.spl` (`_collection_query_local_id`) and
+     `collection_opt_core.spl` (`local_id_or_invalid`, `local_or_nil`) now use
+     `ssa_local_carrier_absent(local)` + `.id` field reads; covered by
+     `test/01_unit/compiler/mir_opt/ssa_id_foreign_variant_spec.spl` (2 passed,
+     `collection_concat_legality_spec.spl` 5 passed,
+     `collection_fresh_array_loop_spec.spl` 6 passed).
 4. **Update cross-referenced tracking docs & `config/api/api_registry.sdn`:**
    - Reconcile stale references to `rt_exception_*` in tracking docs and
      regenerate `api_registry.sdn` once the runtime registry gate is updated.
