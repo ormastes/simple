@@ -1,0 +1,112 @@
+#!/bin/sh
+# Regression test for stage2_matrix_hir_worker_crash_and_internal_timeout_24gb_macos_2026-12-16:
+# Verify both Stage 2 owners (admit-built-stage2-compiler-tests.shs and
+# bootstrap-from-scratch.sh) select 3600s native_internal_default (14400s at
+# scale=4) and 4500s row default (18000s at scale=4) on Darwin, while keeping
+# Linux (1800/3600) and Windows (14400/21600) unchanged and
+# BOOTSTRAP_TREE_RSS_TIMEOUT_SCALE_MAX=4.
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+admit="$root/scripts/bootstrap/admit-built-stage2-compiler-tests.shs"
+bfs="$root/scripts/bootstrap/bootstrap-from-scratch.sh"
+policy="$root/scripts/bootstrap/lib/tree-rss-policy.shs"
+
+fail() { echo "FAIL: $*" >&2; exit 1; }
+checks=0
+ok() { checks=$((checks + 1)); }
+
+[ -f "$admit" ] || fail "missing $admit"
+[ -f "$bfs" ] || fail "missing $bfs"
+[ -f "$policy" ] || fail "missing $policy"
+
+sh -n "$admit" || fail "syntax error in admit-built-stage2-compiler-tests.shs"
+sh -n "$bfs" || fail "syntax error in bootstrap-from-scratch.sh"
+ok
+
+. "$policy"
+[ "${BOOTSTRAP_TREE_RSS_TIMEOUT_SCALE_MAX:-}" = 4 ] ||
+    fail "expected BOOTSTRAP_TREE_RSS_TIMEOUT_SCALE_MAX=4, got '${BOOTSTRAP_TREE_RSS_TIMEOUT_SCALE_MAX:-unset}'"
+ok
+
+# Extract the `case ... esac` block containing `target_var=` from `file`.
+extract_case() {
+    awk -v var="$2" '
+        /^[[:space:]]*case[[:space:]]/ { cap = $0 "\n"; in_case = 1; next }
+        in_case {
+            cap = cap $0 "\n"
+            if ($0 ~ /^[[:space:]]*esac([[:space:]]|$)/) {
+                if (index(cap, var "=") > 0) {
+                    printf "%s", cap
+                    found = 1
+                    exit 0
+                }
+                cap = ""
+                in_case = 0
+            }
+        }
+        END { if (!found) exit 1 }
+    ' "$1"
+}
+
+admit_row_case=$(extract_case "$admit" default_timeout) ||
+    fail "could not extract default_timeout case from $admit"
+admit_int_case=$(extract_case "$admit" native_internal_default) ||
+    fail "could not extract native_internal_default case from $admit"
+bfs_row_case=$(extract_case "$bfs" stage2_tests_timeout_default) ||
+    fail "could not extract stage2_tests_timeout_default case from $bfs"
+bfs_int_case=$(extract_case "$bfs" stage2_native_internal_default) ||
+    fail "could not extract stage2_native_internal_default case from $bfs"
+ok
+
+eval_admit_case() { # plat want_int want_row want_int_x4 want_row_x4
+    _plat=$1 _w_int=$2 _w_row=$3 _w_int4=$4 _w_row4=$5
+    _got=$(
+        plat=$_plat
+        eval "$admit_int_case"
+        eval "$admit_row_case"
+        unset BOOTSTRAP_VERIFY_NATIVE_INTERNAL_TIMEOUT BOOTSTRAP_VERIFY_TIMEOUT_SECONDS BOOTSTRAP_VERIFY_TIMEOUT_SOURCE
+        bootstrap_tree_rss_plan_timeout_scale=4
+        bootstrap_tree_rss_scaled_timeout BOOTSTRAP_VERIFY_NATIVE_INTERNAL_TIMEOUT "$native_internal_default" || exit 1
+        bootstrap_tree_rss_scaled_timeout BOOTSTRAP_VERIFY_TIMEOUT_SECONDS "$default_timeout" || exit 1
+        printf '%s:%s:%s:%s' "$native_internal_default" "$default_timeout" \
+            "$BOOTSTRAP_VERIFY_NATIVE_INTERNAL_TIMEOUT" "$BOOTSTRAP_VERIFY_TIMEOUT_SECONDS"
+    )
+    [ "$_got" = "${_w_int}:${_w_row}:${_w_int4}:${_w_row4}" ] ||
+        fail "admit ($1): expected ${_w_int}:${_w_row}:${_w_int4}:${_w_row4}, got $_got"
+    ok
+}
+
+eval_bfs_case() { # uname_s want_int want_row want_int_x4 want_row_x4
+    _uname=$1 _w_int=$2 _w_row=$3 _w_int4=$4 _w_row4=$5
+    _got=$(
+        uname() { printf '%s\n' "$_uname"; }
+        eval "$bfs_int_case"
+        eval "$bfs_row_case"
+        unset BOOTSTRAP_VERIFY_NATIVE_INTERNAL_TIMEOUT BOOTSTRAP_VERIFY_TIMEOUT_SECONDS BOOTSTRAP_VERIFY_TIMEOUT_SOURCE
+        bootstrap_tree_rss_plan_timeout_scale=4
+        bootstrap_tree_rss_scaled_timeout BOOTSTRAP_VERIFY_NATIVE_INTERNAL_TIMEOUT "$stage2_native_internal_default" || exit 1
+        bootstrap_tree_rss_scaled_timeout BOOTSTRAP_VERIFY_TIMEOUT_SECONDS "$stage2_tests_timeout_default" || exit 1
+        printf '%s:%s:%s:%s' "$stage2_native_internal_default" "$stage2_tests_timeout_default" \
+            "$BOOTSTRAP_VERIFY_NATIVE_INTERNAL_TIMEOUT" "$BOOTSTRAP_VERIFY_TIMEOUT_SECONDS"
+    )
+    [ "$_got" = "${_w_int}:${_w_row}:${_w_int4}:${_w_row4}" ] ||
+        fail "bootstrap-from-scratch ($1): expected ${_w_int}:${_w_row}:${_w_int4}:${_w_row4}, got $_got"
+    ok
+}
+
+# Darwin: 3600/4500 -> 14400/18000 at scale=4
+eval_admit_case aarch64-apple-darwin-macho 3600 4500 14400 18000
+eval_admit_case aarch64-apple-darwin       3600 4500 14400 18000
+eval_bfs_case   Darwin                     3600 4500 14400 18000
+
+# Linux unchanged: 1800/3600 -> 7200/14400 at scale=4
+eval_admit_case x86_64-unknown-linux-gnu   1800 3600 7200 14400
+eval_admit_case aarch64-unknown-linux-gnu  1800 3600 7200 14400
+eval_bfs_case   Linux                      1800 3600 7200 14400
+
+# Windows unchanged: 14400/21600 -> 57600/86400 at scale=4
+eval_admit_case x86_64-pc-windows-msvc     14400 21600 57600 86400
+eval_bfs_case   MINGW64_NT-10.0-22631      14400 21600 57600 86400
+
+echo "PASS — $checks stage2 macOS timeout policy checks passed"
