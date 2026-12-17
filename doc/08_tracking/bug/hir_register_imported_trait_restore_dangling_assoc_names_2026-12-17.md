@@ -1,5 +1,7 @@
 # HirLowering.register_imported_symbol_inner restores dangling current_trait_assoc_names handle across transient module scope (P2, open)
 
+- **Status:** OPEN (P2)
+
 ## Observed facts (Windows, 2026-12-17)
 - Observed on multi-module closures importing a trait with methods (e.g., `use std.spec` via `min_spec.spl` or `min_import.spl`) on the natively built Windows P4 (`simple-debug-nostage4.exe`) or P5 (`simple-debug.exe`) debug CLI: HIR lowering of the module following import registration prints a non-fatal runtime error:
   `[simple-runtime][error] rejected invalid array handle before dereference; probable compiler/FFI ABI mismatch (value_bits=0x...)`

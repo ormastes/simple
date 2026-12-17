@@ -1,6 +1,6 @@
 # QUIC/HTTP-3 transport blocker (2026-08-20)
 
-Status: blocked; H3 advertisement remains hard-disabled by
+Status: deferred (2026-12-17); H3 advertisement remains hard-disabled by
 `nogc_async_mut.quic.quic_provider.quic_provider_check()` returning
 `QuicProvider.Unavailable`.
 
@@ -117,3 +117,7 @@ authentication/downgrade wire tests) are untouched, so the record stays
 ## Lane disposition 2026-11-13 (p3-misc-b)
 
 Not pursued in this lane: blocked on authenticated QUIC/TLS prerequisites per in-file status; runtime/TLS lane owns it.
+
+## Lane disposition 2026-12-17 (plan2-c3)
+
+Deferred (`status=deferred`) with 4 feature-prerequisite `bug_blockers` rows in the shard (`prereq1_tls13_provider`, `prereq2_key_install`, `prereq3_h3_udp_lifecycle`, `prereq4_wire_tests`). `quic_provider_check()` still returns `QuicProvider.Unavailable` and `src/os/tls13` is not integrated.

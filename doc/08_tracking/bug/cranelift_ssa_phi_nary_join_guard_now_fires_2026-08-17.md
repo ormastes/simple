@@ -340,3 +340,13 @@ recorded above. Status: CLOSED.
   - `test/feature/plugin/sugar_plugin_spec.spl`: **13 total, 13 passed, 0 failed** (`EXIT=0`).
   - `test/01_unit/compiler/backend/cranelift_aot_object_emission_spec.spl`: **5 total, 5 passed, 0 failed** (`EXIT=0`).
 - Stage-3 `/home/yoon/dev/simple/bin/simple native-build --backend=cranelift` probe failed (`CL_BUILD_RC=1`, `spl_cranelift_new_aot_module_config_v2` is a trap stub in the `core-c-bootstrap` runtime bundle). Remains `wait-verify` pending native `compile_function` AOT N-ary phi lane verification.
+
+
+## Closure Verification (`2026-12-17`, `carbon-p2w2`, `linux_aarch64`, Stage-2 `9320c88e`)
+
+- **Status:** `closed` (Cranelift AOT N-ary phi blocker lifted on `9320c88e`).
+- **Evidence:**
+  - Stage-2 Cranelift AOT (`--backend cranelift --runtime-bundle core-c-bootstrap`) and LLVM AOT both compiled and passed `test/fixtures/compiler/cranelift_ssa_phi_nary_aot.spl` (5-arm `if/elif/elif/elif/else` joins over `i64`, `text`, and `Unit`): `PHI_NARY_AOT_PASS sum=155 log=zero,one,two,three,other,`, `exit=0`.
+  - `test/01_unit/compiler/backend/cranelift_ssa_phi_nary_join_spec.spl`: `4 total, 4 passed, 0 failed`.
+  - `test/01_unit/compiler/70.backend/cranelift_ssa_phi_nary_slot_spec.spl`: `3 total, 3 passed, 0 failed`.
+  - `test/feature/plugin/sugar_plugin_spec.spl`: `13 total, 13 passed, 0 failed`.

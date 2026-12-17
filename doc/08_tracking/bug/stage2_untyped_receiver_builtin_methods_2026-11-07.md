@@ -2,7 +2,7 @@
 
 - **Date:** 2026-11-07
 - **Severity:** P1 (Stage 2 `compiler_cli_build`, bootstrap run 13)
-- **Status:** fix-implemented
+- **Status:** fix-implemented-verification-pending
 - **Related:** `stage2_optional_class_receiver_method_unresolved_2026-11-07.md` (PR #7367)
 
 ## Root causes and fixes
@@ -53,3 +53,12 @@ It passed 2 of 6 before the fix and 6 of 6 after.
   `simd.spl`, so the owner is ambiguous.
 - **`sdn_codec` `issue.line.to_text()`:** the element type is lost through the
   tuple payload `parsed.2`, which belongs to the payload-shape lane.
+
+## Verification & Residual Fix 2026-12-17 (linux_aarch64)
+
+- Verified original MIR shapes and Stage 2 `native-build` (`9320c88e3cd669a122f60fbd997181413d225cc8eec8faaf191cf55b0a6729ce`):
+  - `test/01_unit/compiler/50.mir/text_parse_alias_float_sqrt_receiver_spec.spl`: 6/6 PASS
+  - Stage 2 native ELF (`probe_bug4` / `probe_bug4_v2`): `f64.sqrt` (`len=5.0`), reassigned `var total = 0.0; total.round()` (`rnd=3`), `(s + count).min(xs.len())` (`mn=4`), `"21".parse_i64().unwrap()` (`21`), `"21".parse_i32() ?? -1` (`21`), `"3.5".parse_float().unwrap()` (`3.5`).
+- Caught residual defect on Stage 2 native `match a: case Some(v):` and `if val Some(v) = a:` over `"21".parse_i64()` / `"3.5".parse_float()`: `lower_enum_match_flat` bound raw tagged RuntimeValue bits (`168`, `1.265e-308`).
+- Fixed in `src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl` (`runtime_option_scalar_payload_for_inner`, including narrowing cast to `result_type` for sub-64-bit integers and `Char`) and `src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl:6180` (excluding `presence_word_locals` so `Dict<text, char>.get(k)` is not double-shifted), with new prevention spec `test/01_unit/compiler/50.mir/text_parse_alias_match_decode_spec.spl` (9/9 PASS; plus `presence_word_consumers_spec.spl` 18/18 PASS and `dict_get_bool_coalesce_decode_spec.spl` 6/6 PASS) at source SHA `99899f38ec8ae0fde6e339895491330524008ce2`.
+- Kept `verification_pending` pending Stage 3 compiler rebuild with the `50.mir` fix and live Stage 3 ARM64 ELF execution of `match`/`if val Some` on `parse_i64`/`parse_float`.

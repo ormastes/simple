@@ -1,6 +1,14 @@
 # native-build fabricates a WEAK stub for an unimplemented `extern fn`, which returns garbage at runtime — and the guard misses it because it is weak
 
-Status: OPEN (P1) — silent wrong answer, plus a fail-open in the guard meant to catch exactly this.
+Status: fix-implemented-verification-pending (P1) — ARM64 fence spec (`17/17`) + row-11 unkeyed rollback landed in `native_link_receipt_v1.spl` (`8/8`, `12/12`, `1/1`); Stage-2 `9320c88e` extern gate PASS (`GATE_EXIT=0`); awaits tip-rebuilt Stage-2/deployed CLI verification with row-11 rollback and `SIMPLE_LINK_RECEIPT=1` cache hit check.
+
+## Verification Update (2026-12-17, `carbon-p1d`, `CODE_SHA=2f79e4dad5409f17ff573943b0c1a6a50c497039`)
+
+- Updated `test/01_unit/compiler/linker/hosted_extern_fabrication_fence_spec.spl` via `host_arch()` (`aarch64` / `armv7` / `riscv*` / `x86_64`, `%function`): `17/17 PASS`.
+- Implemented row-11 unkeyed executable link backup & input-drift rollback in `src/compiler/80.driver/driver_build/native_link_receipt_v1.spl` (`native_unkeyed_executable_link_with_runner_v1` + `key == ""` raw object digest check) + 5 new tests in `test/01_unit/compiler/driver/native_executable_input_drift_spec.spl` (`8/8 PASS`).
+- `simple-seed-tip` (`--mode=interpreter`): `native_link_receipt_v1_spec.spl` `12/12`, `native_link_thin_receipt_spec.spl` `1/1`, `bare_extern_declaration_spec.spl` `2/2`, `hosted_elf_weak_symbol_spec.spl` `8/8`, `hosted_extern_scan_failure_spec.spl` `6/6`, `native_extern_guard_control_spec.spl` `1/1`.
+- `sh scripts/check/check-native-extern-fabrication.shs --selftest`: `50/50 PASS`; live `SIMPLE_BINARY=/dev/shm/plan15-p3p4/producers/stage2-admitted-9320c88e/simple sh scripts/check/check-native-extern-fabrication.shs`: `PASS` (`GATE_EXIT=0`); Stage-2 LLVM & Cranelift positive controls `got 4`.
+- Remaining for closure: tip-rebuilt Stage-2/deployed CLI with row-11 unkeyed rollback, deployed `SIMPLE_LINK_RECEIPT=1` cache-hit check, and `extern_unimplemented_weak_stub_fabrication_spec.spl` (`4/13` fail due to hardcoded `SIMPLE_NATIVE_BUILD_RUST=1 bin/simple`).
 
 ## Two defects, found together
 

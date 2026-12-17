@@ -660,3 +660,17 @@ additionally blocked under plain interpretation by the separate
 (`rt_io_file_family_undefined_stubbed_silent_data_loss_2026-08-05.md`).
 A follow-up lane with a working self-hosted binary should run
 `scripts/check/check-rt-io-file-native-jit-stub.shs` to settle the verdict.
+
+
+## Closure Verification (`2026-12-17`, `carbon-p2w2`, `linux_aarch64`, Stage-2 `9320c88e`, `b26cb5bea480`)
+
+- **Status:** `closed`.
+- **Root-cause fix completed:** Re-testing `test/fixtures/rt_io_file_roundtrip/main.spl` natively initially failed with `VERDICT: FAIL write_text failed` (`exit=1`) on both Stage-2 LLVM and Cranelift because `src/lib/nogc_sync_mut/sffi/descriptor_write.spl` declared `extern fn rt_byte_array_new(capacity: i64) -> [u8]?` and `allocation.unwrap()` stripped `RT_CORE_ARRAY_FLAG_BYTES` (`rt_array_bytes_basis_len(packed) == -1`), aborting every generic/wrapper-returned byte write (`FileHandle.write_text`). Replaced the fallback allocation in `src/lib/nogc_sync_mut/sffi/descriptor_write.spl` with `rt_alloc` + `rt_array_bytes_copy_checked` + `rt_free`.
+- **Evidence:**
+  - `test/fixtures/rt_io_file_roundtrip/main.spl`: `VERDICT: PASS rt_io_file roundtrip ok` (`exit=0`) on Stage-2 LLVM, Stage-2 Cranelift (`--runtime-bundle core-c-bootstrap`), and seed interpreter.
+  - `test/fixtures/compiler/cross_module_result_payload_method/main.spl`: `RESULT_PAYLOAD_METHOD_PASS p=15 fd=77 path=/tmp/abc w=82` (`exit=0`) on Stage-2 LLVM and Cranelift.
+  - `test/fixtures/compiler/native_optional_payload_field/main.spl`: all 9 lines PASS on Stage-2 LLVM and Cranelift.
+  - `test/01_unit/compiler/50.mir/cross_module_result_payload_dispatch_spec.spl`: `1 total, 1 passed, 0 failed`.
+  - `test/01_unit/compiler/result_err_record_owner_spec.spl`: `15 total, 15 passed, 0 failed`.
+  - `test/01_unit/lib/io/descriptor_write_backing_spec.spl`: `2 total, 2 passed, 0 failed`.
+  - `test/02_integration/io/file_write_span_abi_spec.spl`: `4 total, 4 passed, 0 failed`.

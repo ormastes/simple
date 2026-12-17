@@ -1,7 +1,7 @@
 # An imported module name shadows a function's own parameter
 
 Date: 2026-09-06
-Status: OPEN (four call sites worked around; resolver unfixed)
+Status: CLOSED (2026-12-17 ARM64 Linux verification passed: `module_name_shadow_param_spawn_spec.spl` `3/3`, `module_name_shadow_match_binding_spec.spl` `25/25`, `http_serve_loop_live_socket_spec.spl` `1/1`, Stage-2 `9320c88e` LLVM & Cranelift `P_BUG8_PASS m=999 p=999 a=8080 b=8085`).
 Area: Rust seed name resolution
 
 ## Summary

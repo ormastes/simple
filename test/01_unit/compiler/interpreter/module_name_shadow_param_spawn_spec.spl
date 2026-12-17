@@ -1,0 +1,85 @@
+# Regression & prevention spec for doc/08_tracking/bug/module_name_shadows_function_parameter_2026-09-06.md
+# An imported module (`server`) must never shadow a function parameter, lambda
+# parameter, static method parameter, or `thread_spawn_with_args` worker parameter
+# of the same name.
+
+use std.spec.*
+use std.concurrent.thread.{thread_spawn_with_args, thread_sleep}
+use std.nogc_sync_mut.http_server.router.{Router}
+use std.nogc_sync_mut.http_server.server.{SimpleHttpServer}
+use std.nogc_sync_mut.http_server.types.{HttpRequest, HttpResponse}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+use app.llm_caret.server.{build_health_response}
+use test.fixtures.module_shadow_param.server
+use test.fixtures.module_shadow_param.server.{ping_server_mod}
+use test.fixtures.module_shadow_param.worker.{CrossSrvP8, spawn_cross_server}
+
+fn fn_param_shadow(server: CrossSrvP8) -> i64:
+    server.get_port()
+
+fn lambda_param_shadow(s: CrossSrvP8) -> i64:
+    val f = \x, server:
+        val srv: CrossSrvP8 = server
+        srv.get_port() + x
+    f(5, s)
+
+fn local_spawn_shadow(s: CrossSrvP8) -> i64?:
+    val h = thread_spawn_with_args(9, s, \tag, server:
+        val srv: CrossSrvP8 = server
+        val base: i64 = CrossSrvP8.handle_cross(srv)
+        val off: i64 = tag
+        base + off
+    )
+    h.join()
+
+fn health_handler(req: HttpRequest) -> HttpResponse:
+    HttpResponse.ok(build_health_response())
+
+describe "imported module name does not shadow function or thread-spawn parameters":
+    it "keeps module attribute lookup while binding function and lambda parameters":
+        expect(server.ping_server_mod()).to_equal(999)
+        expect(ping_server_mod()).to_equal(999)
+        val s = CrossSrvP8(port: 8080)
+        expect(fn_param_shadow(s)).to_equal(8080)
+        expect(lambda_param_shadow(s)).to_equal(8085)
+        expect(CrossSrvP8.handle_cross(s)).to_equal(8080)
+
+    it "keeps worker parameter named server inside thread_spawn_with_args locally and across modules":
+        val s = CrossSrvP8(port: 8080)
+        expect(local_spawn_shadow(s) ?? -1).to_equal(8089)
+        expect(spawn_cross_server(s) ?? -1).to_equal(8087)
+
+    it "serves live HTTP requests over serve_loop even when app.llm_caret.server is imported":
+        var router = Router.new()
+        router.get("/v1/health", health_handler)
+        match TcpListener.bind("127.0.0.1:0"):
+            Err(_): expect(false).to_equal(true)
+            Ok(listener):
+                match listener.local_addr():
+                    Err(_):
+                        val _ = listener.close()
+                        expect(false).to_equal(true)
+                    Ok(addr):
+                        val srv = SimpleHttpServer.new("127.0.0.1", 0, router)
+                        val _h = thread_spawn_with_args(listener, srv, \bound_listener, srv_arg:
+                            var s: SimpleHttpServer = srv_arg
+                            s.running = true
+                            s.serve_loop(bound_listener)
+                            0
+                        )
+                        var wire = ""
+                        var attempts = 0
+                        while attempts < 80 and wire == "":
+                            attempts = attempts + 1
+                            match TcpStream.connect(addr):
+                                Err(_): thread_sleep(25)
+                                Ok(client):
+                                    if client.write_text_status("GET /v1/health HTTP/1.1\r\nHost: loopback\r\nConnection: close\r\n\r\n"):
+                                        match client.read_text():
+                                            Err(_): pass
+                                            Ok(t): wire = t
+                                    val _ = client.close()
+                                    if wire == "":
+                                        break
+                        expect(wire).to_contain("HTTP/1.1 200")
+                        expect(wire).to_contain("llm_caret")

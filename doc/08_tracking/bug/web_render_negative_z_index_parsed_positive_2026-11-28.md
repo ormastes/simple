@@ -8,3 +8,9 @@
 - Existing cited test: no exact test path recorded in the canonical source row.
 
 This is a registration index for the existing canonical record, not a new defect, alias, or verification receipt. Lifecycle and priority are copied unchanged from the canonical row. No test was run and no fix or closure is asserted by this note.
+
+## Verification 2026-12-17 (`P5A-W7`, `c649bed9055`)
+
+- Fixed `renderer_default_style()` invocation in `test/01_unit/browser_engine/signed_z_index_declaration_parse_prevention_spec.spl` (`2/2 PASS`, `spipe-docgen` `0 stubs`).
+- Verified `test/01_unit/browser_engine/negative_z_index_paint_order_chrome159_spec.spl` (`8/8 PASS`) on `SEED-8056804`.
+- Status: `closed`.

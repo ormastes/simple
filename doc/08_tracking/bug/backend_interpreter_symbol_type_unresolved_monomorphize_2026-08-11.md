@@ -172,3 +172,13 @@ remains unproven is a full stage4 native-build re-run, which needs a
 freshly rebuilt stage3 binary from current HEAD -- a multi-hour
 bootstrap this lane cannot perform. Leaving OPEN, no new attempt.
 
+
+
+## Verification Update (`2026-12-17`, `carbon-p2w2`, `linux_aarch64`, Stage-2 `9320c88e` + Seed `706bbc9d`)
+
+- **Status:** `verification_pending` (`stage=stage4` native-build required).
+- **Evidence:**
+  - `test/01_unit/compiler/bootstrap/hir_symbol_alias_owner_collision_spec.spl`: `4 total, 4 passed, 0 failed`.
+  - Stage-2 LLVM and Cranelift AOT cross-module `type Symbol = SymEntry` probe passed (`B9_SYM:alpha:9`, `exit=0`).
+  - Stage-2 LLVM HIR lowering shard cleared all 430 modules of the `compiler.backend.backend.interpreter` closure with zero `unresolved type: Symbol` diagnostics.
+  - Held at `verification_pending` because `bug_scope_selectors` requires `stage=stage4` full-compiler native build (only prebuilt Stage-2 `9320c88e` is available in this wave).

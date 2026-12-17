@@ -13,3 +13,8 @@ Implementation candidate: strict raw-token result parser exists in gdb_mi_probe_
 Not fixed/admitted yet: SPL unit compilation/execution, required context checks and native MCP integration remain UNRUN until an admitted FullCLI is available. No Rust seed or unadmitted RC substituted. Canonical shard is an exact owned-state projection; no legacy database or unrelated metadata imported.
 
 Canonical supported wait-verify completed successfully at2026-12-01T05:48:18Z: status fix-implemented-verification-pending, submitting session gdbprov/mi-receipts-20261201. Exclusive fixing ownership released; all SPL/native/context verification requirements retained in shard note. Original wrapper session85609 returned0; own global token and scoped lock cleaned by owners. This transition does not assert verification or fixed status.
+
+## Verification 2026-12-17 (`P5A-W7`, `c649bed9055`)
+
+- Verified `test/01_unit/app/mcpgdb/gdb_mi_receipts_v1_spec.spl` (`5/5 PASS`), new prevention spec `test/01_unit/app/mcpgdb/gdb_mi_strict_line_prefix_prevention_spec.spl` (`2/2 PASS`, `spipe-docgen` `0 stubs`), and `test/02_integration/app/mcp_stdio_integration_spec.spl` (`16/16 PASS`) against rebuilt native `simple_mcp_server`.
+- Status: `closed`.

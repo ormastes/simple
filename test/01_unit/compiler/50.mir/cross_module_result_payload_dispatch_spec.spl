@@ -1,0 +1,86 @@
+# @req REQ-SSPEC-COMPILER
+"""
+Cross-module Result<T, E> payload struct-name recovery and method dispatch specification.
+Guards against regressions of native_build_cross_module_result_payload_struct_name_collision_2026-08-09
+where multiple Result<Struct, text> factories caused payload owner collisions or unresolved method calls.
+"""
+# @tag: unit, compiler, mir
+
+use std.spec.{describe, it, expect, step}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile, driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+
+val PROVIDER_SRC =
+    "pub class OtherThing:\n" +
+    "    tag: i64\n" +
+    "    label: text\n" +
+    "    static fn open(tag: i64, label: text) -> Result<OtherThing, text>:\n" +
+    "        if tag < 0:\n" +
+    "            return Err(\"bad\")\n" +
+    "        Ok(OtherThing(tag: tag, label: label))\n" +
+    "    fn ping() -> i64:\n" +
+    "        self.tag + 10\n\n" +
+    "pub class FileHandle:\n" +
+    "    fd: i64\n" +
+    "    path: text\n" +
+    "    static fn open(path: text, write: bool) -> Result<FileHandle, text>:\n" +
+    "        if path == \"\":\n" +
+    "            return Err(\"empty\")\n" +
+    "        Ok(FileHandle(fd: 77, path: path))\n" +
+    "    fn write_text(s: text) -> Result<i64, text>:\n" +
+    "        Ok(self.fd + s.len())\n"
+
+val CONSUMER_SRC =
+    "use lib.provider.{OtherThing, FileHandle}\n\n" +
+    "fn exercise() -> i64:\n" +
+    "    val o = match OtherThing.open(5, \"o\"):\n" +
+    "        case Ok(v): v\n" +
+    "        case Err(_): return 1\n" +
+    "    val h = match FileHandle.open(\"/tmp/abc\", true):\n" +
+    "        case Ok(hh): hh\n" +
+    "        case Err(_): return 2\n" +
+    "    val w = match h.write_text(\"hello\"):\n" +
+    "        case Ok(n): n\n" +
+    "        case Err(_): return 3\n" +
+    "    o.ping() + w + h.fd\n"
+
+describe "Cross-module Result<T, E> payload struct-name recovery":
+    it "lowers multiple cross-module Result<Struct, text> receivers and methods without collision":
+        step("Parse and HIR-lower consumer before provider, matching entry-closure order")
+        val log = Logger(level: 0)
+        val provider_ast = parse_full_frontend(PROVIDER_SRC, "lib/provider.spl", "lib.provider", log)
+        val consumer_ast = parse_full_frontend(CONSUMER_SRC, "app/main.spl", "app.main", log)
+        var modules: Dict<text, ParserModule> = {}
+        modules["lib.provider"] = provider_ast
+        modules["app.main"] = consumer_ast
+        val surfaces = module_surfaces_from_modules(modules, [
+            SourceFile(path: "lib/provider.spl", content: PROVIDER_SRC, module_name: "lib.provider"),
+            SourceFile(path: "app/main.spl", content: CONSUMER_SRC, module_name: "app.main")
+        ]).unwrap()
+        var prov_hir_l = hirlowering_for_module("lib/provider.spl", surfaces)
+        var cons_hir_l = hirlowering_for_module("app/main.spl", surfaces)
+        val prov_hir = prov_hir_l.lower_module(provider_ast)
+        val cons_hir = cons_hir_l.lower_module(consumer_ast)
+        expect(prov_hir_l.errors.len()).to_equal(0)
+        expect(cons_hir_l.errors.len()).to_equal(0)
+
+        step("Prescan cross-module struct layouts and MIR-lower consumer before provider")
+        var lowering = MirLowering.new_for_target(cons_hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+        var inventory: Dict<text, HirModule> = {}
+        inventory["app.main"] = cons_hir
+        inventory["lib.provider"] = prov_hir
+        lowering.prescan_module_struct_names(inventory, "app.main")
+        lowering.prescan_module_struct_names(inventory, "lib.provider")
+        val cons_mir = lowering.lower_module(cons_hir)
+        expect(lowering.errors.len()).to_equal(0)
+        expect(cons_mir.functions.len() > 0).to_equal(true)

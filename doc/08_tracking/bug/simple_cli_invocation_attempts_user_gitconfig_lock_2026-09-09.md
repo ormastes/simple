@@ -2,7 +2,7 @@
 
 - **ID:** `simple_cli_invocation_attempts_user_gitconfig_lock_2026-09-09`
 - **Date:** 2026-09-09
-- **Status:** OPEN
+- **Status:** CLOSED (2026-12-17 linux_aarch64 verified)
 - **Severity:** P1
 - **Component:** `src/compiler_rust/driver/src/main.rs`
 
@@ -78,3 +78,12 @@ The only in-tree writer of the user-global git config is `scripts/setup/setup-ci
 ## Closure 2026-11-03
 
 Fix landed in #6072 (setup no longer writes user-global gitconfig). Re-check with deployed bin/simple.exe: `--version`, `run`, `lint` under a 50 ms poll for `~/.gitconfig.lock`: no lock seen, `~/.gitconfig` sha256 unchanged. Startup git spawns in src/compiler/80.driver are `git -C <repo>` ancestry probes in cache promotion only (not on the plain startup path, no `git config`). Closed as fixed.
+
+## Verification 2026-12-17 (linux_aarch64)
+
+- Verified on `linux_aarch64` at source SHA `99899f38ec8ae0fde6e339895491330524008ce2`:
+  - `sh scripts/check/check-gitconfig-lock-untouched.shs --simple /dev/shm/plan15-p3p4/producers/stage2-admitted-9320c88e/simple`: `PASS — 3 invocation(s), .gitconfig and .gitconfig.lock unchanged` (stage2 digest `9320c88e3cd669a122f60fbd997181413d225cc8eec8faaf191cf55b0a6729ce`).
+  - `sh scripts/check/check-gitconfig-lock-untouched.shs --simple /home/yoon/dev/simple/bin/local/simple`: `PASS — 3 invocation(s), .gitconfig and .gitconfig.lock unchanged` (seed digest `8fa24ec3f70f7103e1b59f238edf6d55e88568f2faa5bcbda5d64ee35d58eb11`).
+  - `sh scripts/check/check-no-global-git-config-write.shs`: `PASS — 24849 file(s) scanned, 0 global/system git config writes`.
+  - `test/01_unit/scripts/gitconfig_lock_setup_receipt_key_spec.spl`: 2/2 PASS.
+  - `test/01_unit/scripts/gitconfig_lock_cli_untouched_spec.spl`: 2/2 PASS.
