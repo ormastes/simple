@@ -1,0 +1,35 @@
+"""
+# MCP Tooling Roots Request-Scope Promotion Prevention
+
+Guards against dangling `_tooling_roots` globals inside `src/lib/nogc_sync_mut/storage_roots/tooling_paths.spl`
+when MCP requests execute under `transient_scope_begin` / `transient_scope_end`.
+- `tooling_storage_roots_promote` promotes `_tooling_roots` before request scope teardown.
+- `src/app/mcp/main.spl` warms `tooling_storage_roots()` before the serve loop and calls `tooling_storage_roots_promote()` in `_mcp_end_request_scope`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{read_file_text}
+use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_pause, transient_scope_end}
+use std.nogc_sync_mut.storage_roots.tooling_paths.{tooling_storage_roots, tooling_storage_roots_promote, tooling_workspace_path}
+
+describe "MCP tooling roots transient-scope promotion":
+    it "wires tooling_storage_roots warm-up and promotion in main.spl":
+        val main_src = read_file_text("src/app/mcp/main.spl")
+        expect(main_src).to_contain("tooling_storage_roots()")
+        expect(main_src).to_contain("tooling_storage_roots_promote()")
+
+    it "keeps _tooling_roots valid across consecutive transient request scopes":
+        expect(transient_scope_begin()).to_equal(true)
+        val first = tooling_workspace_path("mcp-editor", "shared", "active-buffer.txt")
+        expect(first.is_ok()).to_equal(true)
+        expect(transient_scope_pause()).to_equal(true)
+        tooling_storage_roots_promote()
+        expect(transient_scope_end()).to_equal(true)
+
+        expect(transient_scope_begin()).to_equal(true)
+        val second = tooling_workspace_path("mcp-editor", "shared", "active-buffer.txt")
+        expect(second.is_ok()).to_equal(true)
+        expect(second.unwrap().value).to_equal(first.unwrap().value)
+        expect(transient_scope_pause()).to_equal(true)
+        tooling_storage_roots_promote()
+        expect(transient_scope_end()).to_equal(true)
