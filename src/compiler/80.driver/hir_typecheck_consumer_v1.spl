@@ -97,17 +97,32 @@ fn typecheck_type_is_text_slot_v1(t: HirType) -> bool:
             typecheck_type_is_text_slot_v1(inner)
         case _: false
 
-fn typecheck_error_is_float_text_mismatch_v1(mut ictx: HmInferContext, err: TypeInferError) -> bool:
-    """E-TYPE-FLOAT-TEXT (bug parser_cli_float_lit_f64_into_text_param_2026-11-06):
-    a float (f32/f64) unified against text or text? crosses FP and pointer ABIs."""
+fn typecheck_type_is_bool_slot_v1(t: HirType) -> bool:
+    match t.kind:
+        case HirTypeKind.Bool: true
+        case HirTypeKind.Optional(inner):
+            typecheck_type_is_bool_slot_v1(inner)
+        case _: false
+
+fn _abi_mismatch_crosses_text_v1(mut ictx: HmInferContext, err: TypeInferError, want_bool: bool) -> bool:
     match err:
         case TypeInferError.Mismatch(expected, found, _):
             val e = ictx.resolve(expected)
             val f = ictx.resolve(found)
-            if typecheck_type_is_float_v1(f) and typecheck_type_is_text_slot_v1(e):
-                return true
-            typecheck_type_is_float_v1(e) and typecheck_type_is_text_slot_v1(f)
+            val e_side = if want_bool: typecheck_type_is_bool_slot_v1(e) else: typecheck_type_is_float_v1(e)
+            val f_side = if want_bool: typecheck_type_is_bool_slot_v1(f) else: typecheck_type_is_float_v1(f)
+            (f_side and typecheck_type_is_text_slot_v1(e)) or (e_side and typecheck_type_is_text_slot_v1(f))
         case _: false
+
+fn typecheck_error_is_float_text_mismatch_v1(mut ictx: HmInferContext, err: TypeInferError) -> bool:
+    """E-TYPE-FLOAT-TEXT (bug parser_cli_float_lit_f64_into_text_param_2026-11-06):
+    a float (f32/f64) unified against text or text? crosses FP and pointer ABIs."""
+    _abi_mismatch_crosses_text_v1(ictx, err, false)
+
+fn typecheck_error_is_bool_text_mismatch_v1(mut ictx: HmInferContext, err: TypeInferError) -> bool:
+    """E-TYPE-BOOL-TEXT (bug type_check_bool_return_accepts_optional_text_2026-12-16):
+    bool or bool? unified against text or text? crosses boolean and pointer ABIs."""
+    _abi_mismatch_crosses_text_v1(ictx, err, true)
 
 fn _span_key_v1(t: HirType) -> text:
     "{t.span.start}:{t.span.end}:{t.span.line}:{t.span.col}"
@@ -149,21 +164,27 @@ fn _mandatory_abi_mismatch_msg_v1(name: text, ictx: HmInferContext, ierr: TypeIn
         return "[typecheck] {name}: E-TYPE-FLOAT-TEXT: " +
             format_type_infer_error_v1(ierr) +
             "|||HELP:a float value cannot be passed where text is expected; format explicitly before calling" +
-            _float_text_where_note_v1(ictx, ierr, err_index)
+            _abi_mismatch_where_note_v1(ictx, ierr, err_index)
+    if typecheck_error_is_bool_text_mismatch_v1(ictx, ierr):
+        return "[typecheck] {name}: E-TYPE-BOOL-TEXT: " +
+            format_type_infer_error_v1(ierr) +
+            "|||HELP:a bool and text value cannot be substituted across return or data ABI boundaries; use an explicit comparison or conversion instead" +
+            _abi_mismatch_where_note_v1(ictx, ierr, err_index)
     ""
 
-# A float/text label built by match, never by enum interpolation: Stage 2
+# A float/bool/text label built by match, never by enum interpolation: Stage 2
 # native renders `{kind}` as `<enum@0x..>` (boot-s6 test_runner_build).
-fn _float_text_label_v1(t: HirType) -> text:
+fn _abi_type_label_v1(t: HirType) -> text:
     match t.kind:
         case HirTypeKind.Float(bits): "f{bits}"
+        case HirTypeKind.Bool: "bool"
         case HirTypeKind.Str: "text"
-        case HirTypeKind.Optional(inner): _float_text_label_v1(inner) + "?"
+        case HirTypeKind.Optional(inner): _abi_type_label_v1(inner) + "?"
         case _: "other"
 
 # Names the enclosing function and the resolved sides, so a mismatch whose
 # span is synthesized (0:0) is still locatable.
-fn _float_text_where_note_v1(ictx: HmInferContext, ierr: TypeInferError, err_index: i64) -> text:
+fn _abi_mismatch_where_note_v1(ictx: HmInferContext, ierr: TypeInferError, err_index: i64) -> text:
     match ierr:
         case TypeInferError.Mismatch(expected, found, _):
             var fn_name = "?"
@@ -172,13 +193,18 @@ fn _float_text_where_note_v1(ictx: HmInferContext, ierr: TypeInferError, err_ind
                 val recorded = ictx.error_fn_names[err_index]
                 if recorded != "": fn_name = recorded
             "|||NOTE:in fn {fn_name}: resolved expected=" +
-                _float_text_label_v1(ictx.resolve(expected)) + " found=" +
-                _float_text_label_v1(ictx.resolve(found))
+                _abi_type_label_v1(ictx.resolve(expected)) + " found=" +
+                _abi_type_label_v1(ictx.resolve(found))
         case _: ""
 
 fn _is_enum_payload_option_arg_v1(ierr: TypeInferError) -> bool:
     match ierr:
         case TypeInferError.Other(detail, _): detail.starts_with("[enum payload] E-OPTION-ARG:")
+        case _: false
+
+fn _is_non_optional_return_mismatch_v1(ierr: TypeInferError) -> bool:
+    match ierr:
+        case TypeInferError.Other(detail, _): detail.contains("cannot satisfy the non-optional return type")
         case _: false
 
 pub fn collect_module_typecheck_receipt_v1(
@@ -369,12 +395,14 @@ pub fn collect_module_fn_value_receipt_v1(
     project_modules: Dict<text, HirModule> = {},
     project_layer: HmProjectTypeLayerV1? = None
 ) -> HirTypecheckReceiptV1:
-    """Advisory-safe E-TYPE-FN-VALUE, E-TYPE-FLOAT-TEXT, and [enum payload] E-OPTION-ARG
-    gate for default compile and native-build.
+    """Advisory-safe E-TYPE-FN-VALUE, E-TYPE-FLOAT-TEXT, E-TYPE-BOOL-TEXT,
+    [enum payload] E-OPTION-ARG, and non-optional return gate for default
+    compile and native-build.
     Runs HM inference and promotes ABI-crossing fn-value-into-data-slot,
-    float-vs-text, and unguarded optional enum-payload argument mismatches to
-    receipt.errors so default Advisory builds fail closed without turning
-    unrelated unmeasured Advisory diagnostics into hard errors."""
+    float-vs-text, bool-vs-text, unguarded optional enum-payload argument
+    mismatches, and optional-vs-non-optional return mismatches to receipt.errors
+    so default Advisory builds fail closed without turning unrelated unmeasured
+    Advisory diagnostics into hard errors."""
     var errors: [text] = []
     var out: [text] = []
     var reported_payloads: Dict<text, bool> = {}
@@ -401,5 +429,9 @@ pub fn collect_module_fn_value_receipt_v1(
                 reported_payloads[pmsg] = true
                 out = out.push(pmsg)
                 errors.push(pmsg)
+        elif _is_non_optional_return_mismatch_v1(ierr):
+            val rmsg = "[typecheck] {name}: " + format_type_infer_error_v1(ierr)
+            out = out.push(rmsg)
+            errors.push(rmsg)
         e_idx = e_idx + 1
     HirTypecheckReceiptV1(messages: out, warnings: [], errors: errors)
