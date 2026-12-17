@@ -1,0 +1,132 @@
+# @tag:unix
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/10.frontend/core/_ParserDecls/enum_module_body.spl
+# @cover src/compiler/50.mir/_MirLowering/function_lowering.spl
+"""
+# Module-level `me fn` writes back to its receiver in native code
+
+A module-level `me` function (`me bump_named(w: W, v: i64)`, `me bump_self(self: W, v: i64)`,
+`pub me`, `static me`) must preserve receiver mutations in native-compiled binaries.
+Before the mode-2 parser fix, the core parser lowered free `me` functions with `is_mutable = false`,
+so MIR lowering (`site_j_keeps_struct_entry_copy_v1`) treated them as plain `fn`s, copied the
+receiver on entry, and discarded writes (`NAMED 1` / `SELF 1`).
+
+## Engine
+
+Builds the reproducer fixture once via `SIMPLE_BIN native-build` (falling back to
+`<checkout>/bin/simple` when `SIMPLE_BIN` is unset) and runs the compiled native binary.
+See `doc/08_tracking/bug/db/native_free_me_fn_receiver_write_lost_2026-12-16.sdn`.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_write, process_run_bounded, env_get, cwd_process}
+
+val FREE_ME_NATIVE_SOURCE = (
+    "struct W:\n" +
+    "    n: i64\n" +
+    "\n" +
+    "impl W:\n" +
+    "    me bump(v: i64):\n" +
+    "        self.n = self.n + v\n" +
+    "\n" +
+    "me bump_named(w: W, v: i64):\n" +
+    "    w.n = w.n + v\n" +
+    "\n" +
+    "me bump_self(self: W, v: i64):\n" +
+    "    self.n = self.n + v\n" +
+    "\n" +
+    "pub me bump_pub(w: W, v: i64):\n" +
+    "    w.n = w.n + v\n" +
+    "\n" +
+    "static me bump_static(w: W, v: i64):\n" +
+    "    w.n = w.n + v\n" +
+    "\n" +
+    "fn bump_mut(mut q: W, v: i64):\n" +
+    "    q.n = q.n + v\n" +
+    "\n" +
+    "fn main():\n" +
+    "    var a = W(n: 1)\n" +
+    "    bump_named(a, 5)\n" +
+    "    print(\"NAMED\")\n" +
+    "    print(a.n)\n" +
+    "    var b = W(n: 1)\n" +
+    "    bump_self(b, 5)\n" +
+    "    print(\"SELF\")\n" +
+    "    print(b.n)\n" +
+    "    var p = W(n: 1)\n" +
+    "    bump_pub(p, 5)\n" +
+    "    print(\"PUB\")\n" +
+    "    print(p.n)\n" +
+    "    var s = W(n: 1)\n" +
+    "    bump_static(s, 5)\n" +
+    "    print(\"STATIC\")\n" +
+    "    print(s.n)\n" +
+    "    var c = W(n: 1)\n" +
+    "    bump_mut(c, 5)\n" +
+    "    print(\"MUT\")\n" +
+    "    print(c.n)\n" +
+    "    var d = W(n: 1)\n" +
+    "    d.bump(5)\n" +
+    "    print(\"METHOD\")\n" +
+    "    print(d.n)\n" +
+    "    print(\"DONE\")\n")
+
+fn native_build_and_run_free_me(dir: text, src_text: text) -> text:
+    val root = cwd_process()
+    expect(root.starts_with("/")).to_equal(true)
+    if not root.starts_with("/"):
+        return "BUILD-FAILED: absolute workspace required"
+    val configured = env_get("SIMPLE_BIN")
+    val bin = if configured.len() > 0: configured else: root + "/bin/simple"
+    expect(bin.starts_with("/")).to_equal(true)
+    if not bin.starts_with("/"):
+        return "BUILD-FAILED: absolute SIMPLE_BIN required"
+    val absolute_dir = root + "/" + dir
+    val src = absolute_dir + "/repro.spl"
+    val bin_out = absolute_dir + "/repro.bin"
+    val setup = process_run_bounded("/bin/mkdir", ["-p", absolute_dir], 5000, 65536)
+    if setup.2 != 0:
+        return "BUILD-FAILED: setup exit"
+    val clean = process_run_bounded("/bin/rm", ["-f", bin_out, absolute_dir + "/run.stdout.log", absolute_dir + "/build.stdout.log", absolute_dir + "/build.stderr.log"], 5000, 65536)
+    if clean.2 != 0:
+        return "BUILD-FAILED: clean exit"
+    if not file_write(src, src_text):
+        return "BUILD-FAILED: fixture source write failed"
+    val build = process_run_bounded("/usr/bin/env", ["SIMPLE_BOOTSTRAP=1", bin,
+        "native-build", "--source", absolute_dir, "--entry", src,
+        "--entry-closure", "-o", bin_out], 600000, 4194304)
+    file_write(absolute_dir + "/build.stdout.log", build.0)
+    file_write(absolute_dir + "/build.stderr.log", build.1)
+    if build.2 != 0:
+        return "BUILD-FAILED: native-build failed"
+    val run = process_run_bounded(bin_out, [], 10000, 65536)
+    file_write(absolute_dir + "/run.stdout.log", run.0)
+    if run.2 != 0:
+        return "BUILD-FAILED: native binary run failed"
+    val _cleanup = process_run_bounded("/bin/rm", ["-rf", absolute_dir], 5000, 65536)
+    run.0
+
+describe "native free me fn receiver writeback":
+
+    it "persists receiver writes for me, pub me, and static me free fns":
+        step("Build and run the free me fn fixture natively with SIMPLE_BIN")
+        val raw = native_build_and_run_free_me("build/test-artifacts/free_me_fn_native", FREE_ME_NATIVE_SOURCE)
+        val out = raw.replace("\n", "")
+
+        step("Verify build succeeded and reached DONE")
+        expect(raw.contains("BUILD-FAILED")).to_equal(false)
+        expect(out).to_contain("DONE")
+
+        step("Verify free me fn receiver named w writes back 6")
+        expect(out).to_contain("NAMED6SELF")
+
+        step("Verify free me fn receiver named self writes back 6")
+        expect(out).to_contain("SELF6PUB")
+
+        step("Verify pub me and static me free fns write back 6")
+        expect(out).to_contain("PUB6STATIC")
+        expect(out).to_contain("STATIC6MUT")
+
+        step("Verify mut param and me method controls write back 6")
+        expect(out).to_contain("MUT6METHOD")
+        expect(out).to_contain("METHOD6DONE")
