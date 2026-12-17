@@ -1,0 +1,44 @@
+# Tracks: doc/08_tracking/bug/db/jit_script_entry_refused_by_statement_owner_marker_2026-12-16.sdn
+# @req REQ-SSPEC-UNIT
+"""
+## Purpose and audience
+
+Reproducer spec for
+`jit_script_entry_refused_by_statement_owner_marker_2026-12-16`:
+a `main`-less script whose imported modules contain multiple top-level
+statements (print + assignment + if) must run on strict JIT without
+`jit-bail:no-main-fn`, while a real `val` binding after a statement still refuses.
+"""
+
+use std.spec.*
+use std.io_runtime.{env_get, cwd_process}
+use app.io.process_ops.{process_run_timeout}
+
+fn simple_binary() -> text:
+    var configured = env_get("SIMPLE_BIN") ?? ""
+    if configured == "":
+        configured = env_get("SIMPLE_BINARY") ?? ""
+    if configured == "":
+        configured = "bin/simple"
+    if configured.starts_with("/"):
+        return configured
+    cwd_process() + "/" + configured
+
+fn run_fixture(file_name: text, env_prefix: text) -> (text, text, i64):
+    val script = "SIMPLE_RUST_SEED_WARNING=0 " + env_prefix + " '" + simple_binary() + "' run test/fixtures/jit_script_entry_markers/" + file_name
+    process_run_timeout("sh", ["-c", script], 120000)
+
+describe "JIT script entry: statement-owner marker admission":
+    it "admits multi-statement imported module on SIMPLE_JIT_STRICT=1":
+        val (jit_out, jit_err, jit_code) = run_fixture("main.spl", "SIMPLE_EXECUTION_MODE=jit SIMPLE_JIT_STRICT=1")
+        val (interp_out, interp_err, interp_code) = run_fixture("main.spl", "SIMPLE_EXECUTION_MODE=interpret")
+        expect(jit_code).to_equal(0)
+        expect(interp_code).to_equal(0)
+        expect(jit_err.contains("jit-bail")).to_equal(false)
+        expect(jit_out).to_equal(interp_out)
+        expect(jit_out.contains("B1 2000\nB2 2000 2000\nE 1000 2000")).to_equal(true)
+
+    it "still refuses a real late val binding after an executable statement":
+        val (jit_out, jit_err, jit_code) = run_fixture("late_val.spl", "SIMPLE_EXECUTION_MODE=jit SIMPLE_JIT_STRICT=1")
+        expect(jit_code == 0).to_equal(false)
+        expect(jit_err.contains("jit-bail:no-main-fn")).to_equal(true)
