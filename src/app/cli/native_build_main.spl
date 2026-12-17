@@ -214,11 +214,15 @@ use compiler.driver.driver_build.native_file_worker_incremental_v1.{
     FILE_WORKER_INC_DIR_ENV_V1, FILE_WORKER_LINK_PLACED_ENV_V1, FILE_WORKER_INC_PRODUCER_ENV_V1,
     file_worker_inc_receipt_line_v1, file_worker_inc_unit_receipt_line_v1}
 use compiler.driver.driver_build.native_file_worker_incremental_io_v1.{file_worker_inc_dir_v1, file_worker_inc_producer_v1,
-    file_worker_inc_prepare_v1, file_worker_inc_finish_v1, file_worker_inc_commit_v1,
+    file_worker_inc_prepare_v1, file_worker_inc_finish_v1, file_worker_inc_finish_with_snapshot_v1, file_worker_inc_commit_v1,
     FileWorkerIncSnapshotV1, FileWorkerIncUnifiedPrepareV1,
     file_worker_inc_prepare_unified_v1, file_worker_inc_fast_restore_output_v1,
     file_worker_inc_fast_restore_with_digest_v1, file_worker_inc_source_digest_v1,
     file_worker_inc_record_cache_hit_receipts_v1}
+use app.cli.native_file_worker_shm_ledger_v1.{
+    native_file_worker_shm_env_begin_v1, native_file_worker_shm_env_end_v1,
+    native_file_worker_write_overlap_receipt_v1, native_file_worker_active_mir_queue_set_v1,
+    native_file_worker_cleanup_active_mir_queue_v1, native_file_worker_cleanup_queues_v1}
 use compiler.driver.driver_ice_boundary.{
     ice_boundary_begin_run, ice_boundary_claim_run, ice_boundary_release_run,
     ice_boundary_dead_worker_modules, ice_boundary_attribute_dead_worker_with_stderr,
@@ -3716,10 +3720,15 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
     val frontend_env = env_get("SIMPLE_FRONTEND_CACHE_DIR") ?? ""
     val frontend = if frontend_env != "": frontend_env else: native_build_frontend_cache_dir_arg(args)
     val frontend_tldr_root = if frontend != "": frontend + "/tldr" else: ""
+    val inc_snapshot = FileWorkerIncSnapshotV1(
+        generation_digest: selected_inventory_digest,
+        snapshot_root: snapshot_root,
+        source_digests: selected_source_digests,
+        source_texts: {})
     val unified_prep = file_worker_inc_prepare_unified_v1(inc_dir, inc_producer,
         selected_scope_paths, selected_source_digests,
         selected_scope_digest, selected_inventory_digest, frontend_tldr_root,
-        inc_output, FileWorkerIncSnapshotV1())
+        inc_output, inc_snapshot)
     val reuse_path = unified_prep.prepare.reuse_path
     val reused = unified_prep.reused_paths.len()
     val total_scope_modules = selected_scope_paths.len()
@@ -3834,6 +3843,10 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
     print "[file-worker] unit-dispatch total={dispatch_plan.total_dirty_units} pure={dispatch_plan.pure_ordinary_count} macro={dispatch_plan.macro_barrier_count} aop={dispatch_plan.aop_weave_count} tldr={dispatch_plan.tldr_fallback_count} remote={dispatch_plan.remote_offload_count}"
     val old_reuse = native_build_env_saved_v1(FILE_WORKER_REUSE_ENV_V1)
     env_set(FILE_WORKER_REUSE_ENV_V1, reuse_path)
+    val cache_base_for_shm = native_build_cache_dir_base_for_v1(args, env_get("SIMPLE_NATIVE_BUILD_CACHE_DIR") ?? "")
+    val shm_guard = native_file_worker_shm_env_begin_v1(
+        cache_base_for_shm, hir_queue, _unit_manifest, source_root, snapshot_root,
+        selected_inventory_digest, selected_scope_paths)
     val trace_receipts = (env_get("SIMPLE_PHASE_RSS") ?? "") == "1"
     val inline_pool_env = env_get(ONE_WORKER_INLINE_POOL_ENV) ?? ""
     val run = if one_worker_inline_pool_selected(parallel, inline_pool_env):
@@ -3844,6 +3857,7 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
             simple_bin, timeout_ms)
     if trace_receipts:
         file_pool_trace_v1("pool.returned")
+    native_file_worker_shm_env_end_v1(shm_guard)
     native_build_env_restore_v1(FILE_WORKER_REUSE_ENV_V1, old_reuse)
     native_build_env_restore_v1(NATIVE_FILE_WORKER_HIR_QUEUE_ENV_V1, old_hir_queue)
     if reuse_path != "":
@@ -3853,15 +3867,17 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
     var receipts = native_file_worker_receipts_in_v1(hir_queue)
     for r in native_file_worker_receipts_in_v1(mir_queue):
         receipts = receipts.push(r)
-    print "[file-worker] receipts={receipts.len()} overlap_proven={file_worker_overlap_proven_v1(receipts)}"
+    val overlap_proven = file_worker_overlap_proven_v1(receipts)
+    print "[file-worker] receipts={receipts.len()} overlap_proven={overlap_proven}"
     if trace_receipts:
         file_pool_trace_v1("receipts.end")
+    val keep_ledgers = (env_get("SIMPLE_KEEP_SHARD_LEDGERS") ?? "") == "1"
     val outcome = native_mir_shard_outcome_v1(run.code, run.failed_modules, run.total_claims, run.all_stopped)
     if outcome == "link":
         if inc_dir != "":
-            val fin = file_worker_inc_finish_v1(inc_dir, inc_producer, mir_queue, hir_queue,
+            val fin = file_worker_inc_finish_with_snapshot_v1(inc_dir, inc_producer, mir_queue, hir_queue,
                 inc_output, reused, frontend_tldr_root, selected_source_digests,
-                selected_scope_digest, selected_inventory_digest)
+                selected_scope_digest, selected_inventory_digest, inc_snapshot).finish
             print file_worker_inc_receipt_line_v1(fin.reused, fin.rebuilt, fin.relink)
             for unit_receipt in fin.unit_receipts:
                 print file_worker_inc_unit_receipt_line_v1(unit_receipt)
@@ -3869,13 +3885,23 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
             env_set(FILE_WORKER_INC_PRODUCER_ENV_V1, inc_producer)
             if not fin.relink:
                 env_set(FILE_WORKER_LINK_PLACED_ENV_V1, "1")
-        if run.all_stopped and (env_get("SIMPLE_KEEP_SHARD_LEDGERS") ?? "") != "1":
-            val _cleaned_hir_q = dir_remove_all(hir_queue)
+        if not keep_ledgers:
+            val _overlap_rcp = native_file_worker_write_overlap_receipt_v1(
+                hir_queue, mir_queue, receipts, overlap_proven)
+            if run.all_stopped:
+                native_file_worker_cleanup_queues_v1(hir_queue, mir_queue, true, false)
+            native_file_worker_active_mir_queue_set_v1(mir_queue)
+        else:
+            native_file_worker_active_mir_queue_set_v1("")
         if trace_receipts:
             file_pool_trace_v1("link.ready")
         return mir_queue
-    if run.all_stopped and (env_get("SIMPLE_KEEP_SHARD_LEDGERS") ?? "") != "1":
-        val _cleaned_hir_q = dir_remove_all(hir_queue)
+    native_file_worker_active_mir_queue_set_v1("")
+    if not keep_ledgers:
+        val _overlap_rcp = native_file_worker_write_overlap_receipt_v1(
+            hir_queue, mir_queue, receipts, overlap_proven)
+        if run.all_stopped:
+            native_file_worker_cleanup_queues_v1(hir_queue, mir_queue, true, true)
     val crash = native_build_pool_crash_summary_v1(run.first_error)
     if outcome == "fail":
         eprint "[file-worker] aggregate failure exit={run.code} failed_modules={run.failed_modules} blocked={run.blocked_reason}; link blocked"
@@ -5035,6 +5061,8 @@ fn _run_native_build_worker_request_v1(
             file_worker_inc_dir != "" and file_worker_inc_producer != "":
         val _inc_committed = file_worker_inc_commit_v1(
             file_worker_inc_dir, file_worker_inc_producer, effective_output, true)
+    if not shard_child_run and code == 0 and output_ok and (env_get("SIMPLE_KEEP_SHARD_LEDGERS") ?? "") != "1":
+        val _cleaned_mir_q = native_file_worker_cleanup_active_mir_queue_v1()
     if native_build_missing_output_is_failure_v1(code, effective_output, output_ok, shard_child_run):
         # Parent-side belt-and-suspenders: never trust a bare exit code 0. If the
         # worker chain died in a way that still reports success (an early-exit

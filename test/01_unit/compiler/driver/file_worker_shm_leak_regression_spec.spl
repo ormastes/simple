@@ -1,0 +1,169 @@
+# @tag: unit, compiler, driver, cli
+# @cover src/app/cli/native_file_worker_shm_ledger_v1.spl
+# @cover src/compiler/70.backend/backend/_MirToLlvm/core_codegen.spl
+# @cover src/compiler/70.backend/backend/llvm_backend_tools.spl
+# @cover src/lib/nogc_sync_mut/sffi/llvm_types.spl
+# @cover src/plugins/backend_llvm_lib/llvm_lib_backend.spl
+# Prevention/regression spec for Wave P4-R1:
+#   - Warm TLDR slab stamp reuse vs stale backing-collision replacement
+#   - Explicit SIMPLE_IR_SHM=0 and SIMPLE_KEEP_SHARD_LEDGERS=1 opt-outs
+#   - Coordinator snapshot witness + cleanup wiring in native_build_main.spl
+#   - Codegen/LLVM transient buffer & error handle release guards
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{env_get, env_set, file_read, file_write, file_exists,
+    dir_create_all, dir_exists, dir_remove_all, get_temp_dir, getpid}
+use std.nogc_sync_mut.env.variables.{env_unset}
+use app.cli.native_file_worker_shm_ledger_v1.{
+    native_file_worker_seal_tldr_slab_v1,
+    native_file_worker_shm_env_begin_v1,
+    native_file_worker_shm_env_end_v1,
+    native_file_worker_active_mir_queue_set_v1,
+    native_file_worker_cleanup_active_mir_queue_v1,
+    native_file_worker_cleanup_queues_v1}
+use compiler.driver.driver_compiler_type.{
+    driver_ir_shm_memo_reset_v1, driver_ir_shm_manifest_read_v1}
+use compiler.driver.driver_build.unit_action_key_v1.{
+    UnitInventoryEntryV1, UnitInventoryManifestV1, unit_inventory_manifest_new_v1}
+
+fn _make_reg_entry(idx: i64, unit_id: text, rel_path: text, digest: text) -> UnitInventoryEntryV1:
+    UnitInventoryEntryV1(
+        logical_position: idx,
+        unit_id: unit_id,
+        source_path: rel_path,
+        source_digest: digest,
+        offload_class: "PURE_ORDINARY_OFFLOAD",
+        offloadable: true,
+        has_macro_barrier: false,
+        has_aop_barrier: false,
+        has_tldr_fallback: false,
+        scc_id: idx,
+        est_bytes: 64,
+        worker_est_mib: 1200,
+        tldr_digest: digest,
+        hirkey_digest: "",
+        macro_digest: "none",
+        aop_witness_digest: "clean",
+        action_digest: digest,
+        primary_reason: "pure-ordinary-ok")
+
+describe "P4-R1 SHM slab, ledger cleanup, and codegen buffer release regression guards":
+    it "reuses matching warm slab stamp and replaces stale slab without collision error":
+        val tmp_root = "{get_temp_dir()}/p4_r1_shm_reg_{getpid()}"
+        val _drop_pre = dir_remove_all(tmp_root)
+        val src_root = "{tmp_root}/src"
+        val slab_root = "{tmp_root}/cache/ir-shm"
+        expect(dir_create_all(src_root)).to_equal(true)
+
+        val mod_rel = "gamma" + ".spl"
+        val mod_path = "{src_root}/{mod_rel}"
+        expect(file_write(mod_path, "pub fn gamma() -> i64:\n    7\n")).to_equal(true)
+        val m1 = unit_inventory_manifest_new_v1(
+            mod_rel, "entry-closure", "scope-1", "comp-1",
+            "x86_64-unknown-linux-gnu", "dev", [], [
+                _make_reg_entry(0, "gamma", mod_rel, "d-gamma-1")
+            ])
+
+        expect(native_file_worker_seal_tldr_slab_v1(
+            slab_root, m1, src_root, "", "inv-1", [])).to_equal(true)
+        val first_m = driver_ir_shm_manifest_read_v1("{slab_root}/pack_manifest.sdn")
+        expect(first_m.is_ok()).to_equal(true)
+        val gen1 = first_m.unwrap().generation
+
+        step("same inventory digest hits warm stamp without bumping generation")
+        expect(native_file_worker_seal_tldr_slab_v1(
+            slab_root, m1, src_root, "", "inv-1", [])).to_equal(true)
+        val warm_m = driver_ir_shm_manifest_read_v1("{slab_root}/pack_manifest.sdn")
+        expect(warm_m.is_ok()).to_equal(true)
+        expect(warm_m.unwrap().generation).to_equal(gen1)
+
+        step("updated source and inventory digest reseals cleanly instead of failing collision")
+        expect(file_write(mod_path, "pub fn gamma() -> i64:\n    99\n")).to_equal(true)
+        val m2 = unit_inventory_manifest_new_v1(
+            mod_rel, "entry-closure", "scope-2", "comp-1",
+            "x86_64-unknown-linux-gnu", "dev", [], [
+                _make_reg_entry(0, "gamma", mod_rel, "d-gamma-2")
+            ])
+        expect(native_file_worker_seal_tldr_slab_v1(
+            slab_root, m2, src_root, "", "inv-2", [])).to_equal(true)
+        val next_m = driver_ir_shm_manifest_read_v1("{slab_root}/pack_manifest.sdn")
+        expect(next_m.is_ok()).to_equal(true)
+        expect(next_m.unwrap().generation).to_be_greater_than(gen1)
+        expect(file_read("{slab_root}/tldr.scope_digest") ?? "").to_equal("inv-2")
+
+        val _drop_post = dir_remove_all(tmp_root)
+
+    it "respects explicit SIMPLE_IR_SHM=0 and SIMPLE_KEEP_SHARD_LEDGERS=1 opt-outs":
+        val tmp_root = "{get_temp_dir()}/p4_r1_optout_reg_{getpid()}"
+        val _drop_pre = dir_remove_all(tmp_root)
+        val src_root = "{tmp_root}/src"
+        val cache_root = "{tmp_root}/cache"
+        val hir_queue = "{cache_root}/hir/queue-5-0"
+        val mir_queue = "{cache_root}/hir/mir-queue-5-0"
+        expect(dir_create_all(src_root)).to_equal(true)
+        expect(dir_create_all(hir_queue)).to_equal(true)
+        expect(dir_create_all(mir_queue)).to_equal(true)
+        val mod_rel = "delta" + ".spl"
+        expect(file_write("{src_root}/{mod_rel}", "pub fn delta() -> i64:\n    1\n")).to_equal(true)
+        val m = unit_inventory_manifest_new_v1(
+            mod_rel, "entry-closure", "scope-d", "comp-1",
+            "x86_64-unknown-linux-gnu", "dev", [], [
+                _make_reg_entry(0, "delta", mod_rel, "d-delta")
+            ])
+
+        val old_shm = env_get("SIMPLE_IR_SHM")
+        val old_keep = env_get("SIMPLE_KEEP_SHARD_LEDGERS")
+        env_set("SIMPLE_IR_SHM", "0")
+        env_set("SIMPLE_KEEP_SHARD_LEDGERS", "1")
+        driver_ir_shm_memo_reset_v1()
+
+        val guard = native_file_worker_shm_env_begin_v1(
+            cache_root, hir_queue, m, src_root, "", "inv-optout", [])
+        expect(guard.active).to_equal(false)
+        expect(env_get("SIMPLE_IR_SHM") ?? "").to_equal("0")
+        expect(file_exists("{cache_root}/ir-shm/tldr.tldrp1")).to_equal(false)
+        native_file_worker_shm_env_end_v1(guard)
+
+        native_file_worker_cleanup_queues_v1(hir_queue, mir_queue, true, true)
+        native_file_worker_active_mir_queue_set_v1(mir_queue)
+        expect(native_file_worker_cleanup_active_mir_queue_v1()).to_equal(false)
+        expect(dir_exists(hir_queue)).to_equal(true)
+        expect(dir_exists(mir_queue)).to_equal(true)
+
+        if val prev_shm = old_shm:
+            env_set("SIMPLE_IR_SHM", prev_shm)
+        else:
+            env_unset("SIMPLE_IR_SHM")
+        if val prev_keep = old_keep:
+            env_set("SIMPLE_KEEP_SHARD_LEDGERS", prev_keep)
+        else:
+            env_unset("SIMPLE_KEEP_SHARD_LEDGERS")
+        driver_ir_shm_memo_reset_v1()
+        val _drop_post = dir_remove_all(tmp_root)
+
+    it "verifies coordinator SHM/cleanup wiring and backend buffer release guards":
+        val nb_main = file_read("src/app/cli/native_build_main.spl") ?? ""
+        expect(nb_main).to_contain("native_file_worker_shm_env_begin_v1(")
+        expect(nb_main).to_contain("native_file_worker_shm_env_end_v1(shm_guard)")
+        expect(nb_main).to_contain("native_file_worker_write_overlap_receipt_v1(")
+        expect(nb_main).to_contain("native_file_worker_cleanup_active_mir_queue_v1()")
+        expect(nb_main).to_contain("file_worker_inc_finish_with_snapshot_v1(")
+
+        val core_cg = file_read("src/compiler/70.backend/backend/_MirToLlvm/core_codegen.spl") ?? ""
+        expect(core_cg).to_contain("me release_transient_buffers():")
+        expect(core_cg).to_contain("self.release_transient_buffers()")
+
+        val tools = file_read("src/compiler/70.backend/backend/llvm_backend_tools.spl") ?? ""
+        expect(tools).to_contain("file_read_bytes_at(staged_obj_path, 0, 4)")
+
+        val sffi_types = file_read("src/lib/nogc_sync_mut/sffi/llvm_types.spl") ?? ""
+        expect(sffi_types).to_contain("llvm_dispose_message(err_msg)")
+
+        val ffi_types = file_read("src/lib/nogc_sync_mut/ffi/llvm_types.spl") ?? ""
+        expect(ffi_types).to_contain("llvm_dispose_message(err_msg)")
+
+        val async_types = file_read("src/lib/nogc_async_mut/sffi/llvm_types.spl") ?? ""
+        expect(async_types).to_contain("llvm_dispose_message(err_msg)")
+
+        val llvm_lib = file_read("src/plugins/backend_llvm_lib/llvm_lib_backend.spl") ?? ""
+        expect(llvm_lib).to_contain("LLVMConsumeError")
