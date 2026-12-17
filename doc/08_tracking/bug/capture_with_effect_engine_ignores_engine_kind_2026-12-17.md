@@ -56,3 +56,7 @@ Verified on Windows (`SIMPLE_BINARY=src/compiler_rust/target/bootstrap/simple.ex
 - `test/01_unit/lib/common/render_scene/executor_blur_clip_spec.spl`: **2 total, 2 passed, 0 failed** (`553ms`).
 - `test/01_unit/lib/common/render_scene/executor_unsupported_receipt_spec.spl`: **2 total, 2 passed, 0 failed** (`478ms`).
 - `test/02_integration/rendering/effect_engine_compare_spec.spl`: timed out after >5m in `--mode=interpreter` (10 full 400x300 software HTML renders; pre-existing interpreter perf issue tracked in `effect_glass_screenshot_specs_exceed_solo_timeout_2026-08-19`). `glass_render_e2e_spec.spl` was not run in interpreter mode after that timeout.
+
+Verified on Linux aarch64 (`carbon-bugclose-L3`, `source_sha=086ef679842`, `SEED` `7822808a`, `--mode=interpreter`):
+- `test/01_unit/browser_engine/capture_with_effect_engine_dispatch_spec.spl`: **4 total, 4 passed, 0 failed** (`0` skipped).
+- Tracking shard transitioned `open -> verification_pending` awaiting compiled/JIT completion of `test/02_integration/rendering/effect_engine_compare_spec.spl`.
