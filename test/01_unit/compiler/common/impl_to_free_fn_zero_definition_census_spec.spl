@@ -78,9 +78,12 @@ fn leading_ident(s: text) -> text:
 # over-broad definition set can only suppress a survivor, never invent one.
 fn def_name_on_line(line: text) -> text:
     val at = line.index_of("fn ")
-    if at < 0:
-        return ""
-    leading_ident(line.substring(at + 3, line.len()))
+    if at >= 0:
+        return leading_ident(line.substring(at + 3, line.len()))
+    val at_me = line.index_of("me ")
+    if at_me >= 0:
+        return leading_ident(line.substring(at_me + 3, line.len()))
+    ""
 
 # Callee names on one line matching the damage shape: `<X>_<Y>(<X>` where the
 # first argument re-passes the callee's own prefix, and the argument is
@@ -183,6 +186,7 @@ describe "impl-to-free-fn refactor damage census":
         step("Verify: extracts a definition name from every definition form")
         expect(def_name_on_line("fn parse_or(tokens: [Token], pos: i64) -> text:")).to_equal("parse_or")
         expect(def_name_on_line("    me fn cluster_to_sector(cluster: u32) -> u64:")).to_equal("cluster_to_sector")
+        expect(def_name_on_line("    me local_mir_type_of(local_idx: i64) -> text:")).to_equal("local_mir_type_of")
         expect(def_name_on_line("extern fn rt_dir_walk(root: text) -> [text]")).to_equal("rt_dir_walk")
 
     it "does not regress to the published oracle's me-fn blind spot":
@@ -223,14 +227,18 @@ describe "impl-to-free-fn refactor damage census":
         expect(files.len() > 500).to_equal(true)
 
         var defs: Dict<text, bool> = {}
+        val all_src_paths = rt_dir_walk("src") ?? []
+        for p in all_src_paths:
+            if p.ends_with(".spl"):
+                val def_src = rt_file_read_text(p) ?? ""
+                for line in def_src.split("\n"):
+                    val d = def_name_on_line(line)
+                    if d.len() > 0:
+                        defs[d] = true
+
         var sources: [text] = []
         for f in files:
-            val src = rt_file_read_text(f) ?? ""
-            sources.push(src)
-            for line in src.split("\n"):
-                val d = def_name_on_line(line)
-                if d.len() > 0:
-                    defs[d] = true
+            sources.push(rt_file_read_text(f) ?? "")
 
         # Non-vacuity guard: an empty definition set would report every call
         # site as a survivor and drown the real signal.
@@ -248,22 +256,9 @@ describe "impl-to-free-fn refactor damage census":
             fi = fi + 1
 
         # Every survivor must be a KNOWN one. A new one fails here.
-        #
-        # KNOWN RED as of 2026-09-12, and NOT baselined away on purpose. The
-        # definition set above is built only from scan_root() ("src/compiler"),
-        # while call sites legitimately resolve against `src/lib` and
-        # `src/plugins` too, so every call of the damage shape to a function
-        # defined outside the compiler tree is reported as a survivor. Spot-
-        # checked: `dir_create_all` (src/lib/nogc_sync_mut/file_system/dir_ops.spl:25),
-        # `dir_list` (:46), `file_atomic_write` (src/lib/nogc_sync_mut/io/file_ops.spl:130),
-        # `operand_to_vhdl` and `local_to_vhdl`
-        # (src/plugins/backend_vhdl/vhdl_entity_compile.spl:297,276) all exist.
-        # The published oracle in the bug doc collected definitions from ALL of
-        # `src/`; this spec narrowed that to the scan root and so invents
-        # survivors — the same false-positive class as the `me fn` blind spot
-        # already recorded there. Widening the definition walk is a measured
-        # perf question (the scan-root walk alone is ~100s) and was left to the
-        # owning lane rather than guessed at. See the bug doc, Triage 2026-09-12.
+        # Definitions are collected across all of `src/` (including `src/lib`
+        # and `src/plugins` plus plain `me <name>(` methods), matching the
+        # scope resolved by compiler call sites under `scan_root()`.
         for s in survivors:
             expect(known_survivors().contains(s)).to_equal(true)
 

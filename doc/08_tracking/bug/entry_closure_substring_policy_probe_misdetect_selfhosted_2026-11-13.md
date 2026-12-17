@@ -1,8 +1,13 @@
 # Entry-closure scanner drops every import after a multi-byte UTF-8 line on self-hosted runtimes (substring-policy probe misdetection)
 
-- **Status:** ROOT-CAUSED + SOURCE FIX LANDED 2026-11-13 (PR #8780, commits
-  `8c4c44c4cc0` fix + `9e30cee6dcc` tracking on
-  `work/closure-scan-substring-policy-probe-20261113`)
+- **Status:** fix-implemented-verification-pending (P1 — source fix `probe_txt.substring(0, 1).byte_len() == 1` landed 2026-11-13 PR #8780 `8c4c44c4cc0`; `entry_closure_non_ascii_import_scan_spec` `8/8`, `entry_scan_multibyte_cursor_spec` `2/2`, and Stage-2 `9320c88e` LLVM & Cranelift multi-byte UTF-8 closure probes PASS on `linux_aarch64`; awaiting full Stage-2 `compiler_cli_build`/`test_runner_build` matrix rerun and `qmp_w3_stage4`).
+
+## Verification Update (2026-12-17, `carbon-p1e`, `CODE_SHA=49326900b35b9c293d641fcecf7052b6625d8faa`)
+
+- Confirmed `probe_txt.substring(0, 1).byte_len() == 1` at `src/compiler/80.driver/driver_entry_closure_core.spl:411`.
+- `simple-seed-tip` (`--mode=interpreter`): `entry_closure_non_ascii_import_scan_spec.spl` `8/8 PASS`, `entry_scan_multibyte_cursor_spec.spl` `2/2 PASS`.
+- Stage-2 `9320c88e` ARM64 Linux (`--backend llvm` & `--backend cranelift --runtime-bundle core-c-bootstrap`): entry fixture with leading UTF-8 em-dash `—` and `é` comments before `use` import builds and runs (`BUILD_RC=0`, `b2_utf8 ok: 42`, `RUN_RC=0`).
+- Remaining (`verification_pending`): full Stage-2 `compiler_cli_build` / `test_runner_build` matrix rerun and Stage-4 (`qmp_w3_stage4`).
 - **Severity:** P1 — silently wrong entry closures; poisoned stage-2 matrix rows
 - **Component:** `src/compiler/80.driver/driver_entry_closure_core.spl`
   (`_driver_substring_is_byte_based_v1`, 2026-11-11 byte/char defense block)

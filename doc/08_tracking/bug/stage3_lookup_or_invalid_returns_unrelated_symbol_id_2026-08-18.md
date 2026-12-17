@@ -1,7 +1,14 @@
 # Stage 3: `lookup_or_invalid(name)` returns the id of an UNRELATED symbol (2026-08-18)
 
-Status: OPEN (P1) — root cause of the Stage 3 `enum payload dependency` fatal
-flood. Containment landed separately; this defect is NOT fixed.
+Status: fix-implemented-verification-pending (P1) — `SymbolTable.reset_module()` + `hir_payload_terminal_identity` source guards & unit/system specs PASS (`5/5`, `2/2`, `5/5`, `3/3`, `6/6`, `3/3`, `33/33`), plus Stage-2 `9320c88e` LLVM & Cranelift multi-module probes PASS on `linux_aarch64`; awaiting Stage-3 `bootstrap_main.spl` self-rebuild verification.
+
+## Verification Update (2026-12-17, `carbon-p1e`, `CODE_SHA=49326900b35b9c293d641fcecf7052b6625d8faa`)
+
+- Updated stale `test/01_unit/compiler/hir/payload_binding_contest_names_agree_source_spec.spl` for the 2026-11 semantic-identity refactor (`module_reexport_materialization.spl` + `hir_payload_terminal_identity`): `5/5 PASS`.
+- Verified `sh scripts/check/check-hir-symbol-table-module-reset.shs` (`9` invariants `PASS`) and `sh scripts/check/check-hir-payload-binding-contest-guarded.shs` (`7` invariants `PASS`).
+- `simple-seed-tip`: `symbol_table_module_reset_spec` `2/2`, `symbol_table_lookup_scope_guard_spec` `5/5`, `symbol_table_id_zero_spec` `3/3`, `symbol_table_scope_bracket_read_class_spec` `6/6`, `hir_symbol_table_shared_binding_contract_spec` `3/3`, `symbol_table_system_spec` `33/33` `PASS`.
+- Stage-2 `9320c88e` ARM64 Linux (`--backend llvm` & `--backend cranelift`): `nested_enum_field_owner/main.spl` and `native_imported_enum_text_payload_probe.spl` `BUILD_RC=0 RUN_RC=0`.
+- Remaining (`verification_pending`): Stage-3 `bootstrap_main.spl` self-rebuild verification.
 
 ## Symptom
 

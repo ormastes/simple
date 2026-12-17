@@ -1,6 +1,13 @@
 # ByteSpan.starts_with dropped from the SimpleOS kernel closure and silently replaced by a nil-returning WEAK stub
 
-**Status:** FIX IMPLEMENTED, VERIFICATION PENDING — projected from `bug_db.sdn` status `fix-implemented-verification-pending` on 2026-12-11; this record had no Status line.
+**Status:** fix-implemented-verification-pending (P1 — `ByteSpan` + Linux-gated ELF `simpleos_undefined_simple_module_symbols` & weak-real guards PASS on `linux_aarch64`; freestanding SimpleOS guest kernel ELF closure build & verification still pending).
+
+## Verification Update (2026-12-17, `carbon-p1e`, `CODE_SHA=49326900b35b9c293d641fcecf7052b6625d8faa`)
+
+- Gated `test/01_unit/compiler/backend/simpleos_weak_real_rt_guard_spec.spl` with `host_os() != "linux"` (`1/1 PASS`) and added Linux-gated `test/01_unit/compiler/backend/simpleos_bytespan_module_symbol_guard_spec.spl` (`1/1 PASS`) verifying `simpleos_undefined_simple_module_symbols` + `simpleos_check_no_fabricated_rt_stubs` refuse unresolved `lib__common__bytes__span__ByteSpan__starts_with` on real ELF objects.
+- `simple-seed-tip` (`--mode=interpreter`): `span_spec.spl` `11/11 PASS`, `span_prefix_owner_workaround_spec.spl` `3/3 PASS`.
+- Stage-2 `9320c88e` ARM64 Linux (`--backend llvm` & `--backend cranelift --runtime-bundle core-c-bootstrap`): `ByteSpan.new` + `.starts_with` + `.slice` + `.equals` builds cleanly (`BUILD_RC=0`, `b3_bytespan ok`, `RUN_RC=0`, `nm -u` clean).
+- Remaining (`verification_pending`): built freestanding SimpleOS guest kernel ELF verification (`simpleos_kernel_fabricated_rt_symbol_guard_spec.spl` `skipped=2` without a built kernel ELF).
 ## Triage 2026-11-25 — guards present in source; closure still gated on a seed redeploy + kernel-closure run
 
 Re-checked at `origin/release/1.0.0` HEAD `0819b116ecb`: both defences

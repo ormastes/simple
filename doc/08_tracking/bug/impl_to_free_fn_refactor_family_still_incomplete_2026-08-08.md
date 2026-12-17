@@ -2,12 +2,13 @@
 
 - **Filed:** 2026-08-08
 - **Severity:** High (dead call sites in live compiler passes; silent no-ops / unresolved calls)
-- **Status:** PARTIALLY FIXED — re-measured 2026-08-17 (see "Re-measurement"
-  below): **25 oracle hits, of which 12 are actual refactor damage**. 7 are
-  `fuzz.spl`'s missing-module defect, 5 are known regex false positives, 1 is a
-  Class C stdlib gap. Quote both numbers (oracle-25 / family-12) or the next
-  reader chases 13 non-issues. **The family is NOT closed.**
-  (Superseded figures, 2026-08-08: oracle-40 / family-27.)
+- **Status:** CLOSED (2026-12-17 ARM64 Linux verification passed: all Class A call sites restored (`impl_to_free_fn_class_a_call_sites_spec.spl` `9/9 PASS`), `impl_to_free_fn_zero_definition_census_spec.spl` updated for plain `me <name>(` methods and full `src/` definition walk (`known_survivors() == []` -> `10/10 PASS`, `0` survivors), `gc_analysis_integration_spec.spl` `4/4 PASS`, `literal_converter_spec.spl` `5/5 PASS`).
+
+## Verification Update (2026-12-17, `carbon-p1e`, `CODE_SHA=49326900b35b9c293d641fcecf7052b6625d8faa`)
+
+- Fixed `def_name_on_line` (to also match `me <name>(`) and collected `defs` across all of `src/` in `test/01_unit/compiler/common/impl_to_free_fn_zero_definition_census_spec.spl`: `10/10 PASS` with `known_survivors() == []` and `0` surviving zero-definition call sites under `src/compiler`.
+- Verified `test/01_unit/compiler/common/impl_to_free_fn_class_a_call_sites_spec.spl` `9/9 PASS`, `test/01_unit/compiler/semantics/gc_analysis_integration_spec.spl` `4/4 PASS`, `test/01_unit/compiler/backend/literal_converter_spec.spl` `5/5 PASS`.
+- Close evidence: `reproducer=test/01_unit/compiler/common/impl_to_free_fn_class_a_call_sites_spec.spl`, `prevention=test/01_unit/compiler/common/impl_to_free_fn_zero_definition_census_spec.spl`.
 - **Found by:** adversarial review of `b0c98541d2a`, `bc052a4470d`
 
 ## Update 2026-08-08: oracle rebuilt, 24 sites restored

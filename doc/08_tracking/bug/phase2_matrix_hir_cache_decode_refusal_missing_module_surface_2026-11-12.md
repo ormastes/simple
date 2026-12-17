@@ -1,10 +1,12 @@
 # Phase-2 verification matrix `compiler_cli_build` row fails: deterministic HIR-cache store decode refusals + fixed phase-3 missing-surface victim set
 
-- Status: **ROOT-CAUSED + SOURCE FIX LANDED 2026-11-13 (PR #8728)** — the
-  codec root cause lives in the canonical record
-  `stage2_native_hir_cache_selfcheck_enum_wire_decode_2026-11-12.md`; this
-  doc retains the matrix-run operational detail (victim set, cross-process
-  mechanism, budget experiments).
+- Status: fix-implemented-verification-pending (P1 — PR #8728 codec fix landed; Stage-2 `9320c88e` `SIMPLE_HIR_CACHE_SELFCHECK=1` cold `stores=2 refused=0 selfcheck_failed=0` & warm `hits=2 refused=0`, `enum_wire_boundary_native` LLVM & Cranelift PASS; full Stage-2 `compiler_cli_build`/`test_runner_build` cold HIR-cache matrix rerun still pending).
+
+## Verification Update (2026-12-17, `carbon-p1e`, `CODE_SHA=49326900b35b9c293d641fcecf7052b6625d8faa`)
+
+- `simple-seed-tip`: `a174_enum_wire_boundary_spec` `2/2`, `a174_enum_wire_boundary_prevention_spec` `3/3`, `hir_cache_store_selfcheck_real_modules_spec` `4/4`, `parse_shard_fresh_hir_cache_prevention_spec` `2/2`, `native_build_hir_cache_0_refusal_spec` `4/4`, `hir_cache_store_failure_reported_spec` `2/2`, `sealed_hir_cache_ledger_fallback_repro_spec` `2/2` `PASS` (`enum_wire_restore_nil_spec` `@tag:in-development` remains `2/3` on seed line 105).
+- Stage-2 `9320c88e` ARM64 Linux: `enum_wire_boundary_native.spl` LLVM & Cranelift `BUILD_RC=0 RUN_RC=0` (`ENUM_WIRE_BOUNDARY_PASS`); `SIMPLE_HIR_CACHE_SELFCHECK=1` cold (`stores=2 refused=0 selfchecked=2 selfcheck_failed=0`) & warm (`hits=2 misses=0 refused=0 selfcheck_failed=0`, `RUN_RC=0`) PASS.
+- Remaining (`verification_pending`): full Stage-2 `compiler_cli_build`/`test_runner_build` cold HIR-cache matrix rerun.
 - Found: 2026-11-12
 - Component: bootstrap verification harness + HIR cache store roundtrip
   (`src/compiler/80.driver/driver_hir_cache.spl`,
