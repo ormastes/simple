@@ -1198,11 +1198,168 @@ fn liquid_glass_render_v2_cached(
 # ============================================================================
 # Samples actual backdrop pixels ONLY within the outer 7px perimeter band of a
 # liquid_* chrome surface (0px interior shift, O(perimeter) < 0.5ms).
+# Bulk-copies src_pixels via write_span and walks only the outer ~7px bevel
+# strips (top, bottom, left, right) plus the 4 corner squares.
+fn _refract_bevel_corner_pixel(
+    src_pixels: [u32], mut out: [u32], fb_w: i32, fb_h: i32,
+    px: i32, py: i32, row_off: i32,
+    cx: f64, cy: f64, hx: f64, hy: f64, rad_f: f64,
+    bevel: f64, is_light: bool
+):
+    val (dist, nx, ny) = _squircle_sdf_and_normal(
+        px.to_f64() + 0.5, py.to_f64() + 0.5,
+        cx, cy, hx, hy, rad_f
+    )
+    if dist <= 0.0 and dist >= (0.0 - bevel):
+        val edge_t = _lg_clamp_f64((bevel + dist) / bevel, 0.0, 1.0)
+        val t2 = edge_t * edge_t
+        # Snell bevel displacement (ior=1.48) + lateral R/B chromatic dispersion
+        val disp = 4.2 * t2
+        val disp_r = disp + 1.15 * edge_t
+        val disp_b = disp - 1.15 * edge_t
+        val pxf = px.to_f64()
+        val pyf = py.to_f64()
+        val c_r = liquid_sample_bilinear_argb(src_pixels, fb_w, fb_h, pxf - nx * disp_r, pyf - ny * disp_r)
+        val c_g = liquid_sample_bilinear_argb(src_pixels, fb_w, fb_h, pxf - nx * disp, pyf - ny * disp)
+        val c_b = liquid_sample_bilinear_argb(src_pixels, fb_w, fb_h, pxf - nx * disp_b, pyf - ny * disp_b)
+        val rr = _chan_r(c_r)
+        val rg = _chan_g(c_g)
+        val rb = _chan_b(c_b)
+        val orig = src_pixels[row_off + px]
+        val or_c = _chan_r(orig)
+        val og_c = _chan_g(orig)
+        val ob_c = _chan_b(orig)
+        val mix_f = 0.52 * edge_t
+        val inv_f = 1.0 - mix_f
+        val light_dot = _lg_clamp_f64((0.0 - nx) * 0.34 - ny * 0.94, 0.0, 1.0)
+        val fresnel_boost = if is_light: 28.0 * t2 + 44.0 * t2 * light_dot else: 22.0 * t2 + 48.0 * t2 * light_dot
+        val fr = _lg_round_u8_i32(rr.to_f64() * mix_f + or_c.to_f64() * inv_f + fresnel_boost * 0.88)
+        val fg = _lg_round_u8_i32(rg.to_f64() * mix_f + og_c.to_f64() * inv_f + fresnel_boost * 0.96)
+        val fb_c = _lg_round_u8_i32(rb.to_f64() * mix_f + ob_c.to_f64() * inv_f + fresnel_boost * 1.08)
+        out[row_off + px] = _pack_argb(255, fr, fg, fb_c)
+
+fn _refract_bevel_horiz_row(
+    src_pixels: [u32], mut out: [u32], fb_w: i32, fb_h: i32,
+    py: i32, x_start: i32, x_end: i32,
+    dist: f64, ny: f64, bevel: f64, is_light: bool
+):
+    if x_start >= x_end or dist > 0.0 or dist < (0.0 - bevel):
+        return
+    val edge_t = _lg_clamp_f64((bevel + dist) / bevel, 0.0, 1.0)
+    val t2 = edge_t * edge_t
+    val disp = 4.2 * t2
+    val disp_r = disp + 1.15 * edge_t
+    val disp_b = disp - 1.15 * edge_t
+    val pyf = py.to_f64()
+    val max_y = (fb_h - 1).to_f64()
+
+    val cy_r = _lg_clamp_f64(pyf - ny * disp_r, 0.0, max_y)
+    val y0_r = _lg_floor_i32(cy_r)
+    val y1_r = _min_i32(y0_r + 1, fb_h - 1)
+    val ty_r = cy_r - y0_r.to_f64()
+    val ity_r = 1.0 - ty_r
+    val off0_r = y0_r * fb_w
+    val off1_r = y1_r * fb_w
+
+    val cy_g = _lg_clamp_f64(pyf - ny * disp, 0.0, max_y)
+    val y0_g = _lg_floor_i32(cy_g)
+    val y1_g = _min_i32(y0_g + 1, fb_h - 1)
+    val ty_g = cy_g - y0_g.to_f64()
+    val ity_g = 1.0 - ty_g
+    val off0_g = y0_g * fb_w
+    val off1_g = y1_g * fb_w
+
+    val cy_b = _lg_clamp_f64(pyf - ny * disp_b, 0.0, max_y)
+    val y0_b = _lg_floor_i32(cy_b)
+    val y1_b = _min_i32(y0_b + 1, fb_h - 1)
+    val ty_b = cy_b - y0_b.to_f64()
+    val ity_b = 1.0 - ty_b
+    val off0_b = y0_b * fb_w
+    val off1_b = y1_b * fb_w
+
+    val mix_f = 0.52 * edge_t
+    val inv_f = 1.0 - mix_f
+    val light_dot = _lg_clamp_f64(0.0 - ny * 0.94, 0.0, 1.0)
+    val fresnel_boost = if is_light: 28.0 * t2 + 44.0 * t2 * light_dot else: 22.0 * t2 + 48.0 * t2 * light_dot
+    val add_r = fresnel_boost * 0.88
+    val add_g = fresnel_boost * 0.96
+    val add_b = fresnel_boost * 1.08
+
+    val row_off = py * fb_w
+    var px: i32 = x_start
+    while px < x_end:
+        val rr = _lg_round_u8_i32(_chan_r(src_pixels[off0_r + px]).to_f64() * ity_r + _chan_r(src_pixels[off1_r + px]).to_f64() * ty_r)
+        val rg = _lg_round_u8_i32(_chan_g(src_pixels[off0_g + px]).to_f64() * ity_g + _chan_g(src_pixels[off1_g + px]).to_f64() * ty_g)
+        val rb = _lg_round_u8_i32(_chan_b(src_pixels[off0_b + px]).to_f64() * ity_b + _chan_b(src_pixels[off1_b + px]).to_f64() * ty_b)
+        val orig = src_pixels[row_off + px]
+        val fr = _lg_round_u8_i32(rr.to_f64() * mix_f + _chan_r(orig).to_f64() * inv_f + add_r)
+        val fg = _lg_round_u8_i32(rg.to_f64() * mix_f + _chan_g(orig).to_f64() * inv_f + add_g)
+        val fb_c = _lg_round_u8_i32(rb.to_f64() * mix_f + _chan_b(orig).to_f64() * inv_f + add_b)
+        out[row_off + px] = _pack_argb(255, fr, fg, fb_c)
+        px = px + 1
+
+fn _refract_bevel_vert_col(
+    src_pixels: [u32], mut out: [u32], fb_w: i32, fb_h: i32,
+    px: i32, y_start: i32, y_end: i32,
+    dist: f64, nx: f64, bevel: f64, is_light: bool
+):
+    if y_start >= y_end or dist > 0.0 or dist < (0.0 - bevel):
+        return
+    val edge_t = _lg_clamp_f64((bevel + dist) / bevel, 0.0, 1.0)
+    val t2 = edge_t * edge_t
+    val disp = 4.2 * t2
+    val disp_r = disp + 1.15 * edge_t
+    val disp_b = disp - 1.15 * edge_t
+    val pxf = px.to_f64()
+    val max_x = (fb_w - 1).to_f64()
+
+    val cx_r = _lg_clamp_f64(pxf - nx * disp_r, 0.0, max_x)
+    val x0_r = _lg_floor_i32(cx_r)
+    val x1_r = _min_i32(x0_r + 1, fb_w - 1)
+    val tx_r = cx_r - x0_r.to_f64()
+    val itx_r = 1.0 - tx_r
+
+    val cx_g = _lg_clamp_f64(pxf - nx * disp, 0.0, max_x)
+    val x0_g = _lg_floor_i32(cx_g)
+    val x1_g = _min_i32(x0_g + 1, fb_w - 1)
+    val tx_g = cx_g - x0_g.to_f64()
+    val itx_g = 1.0 - tx_g
+
+    val cx_b = _lg_clamp_f64(pxf - nx * disp_b, 0.0, max_x)
+    val x0_b = _lg_floor_i32(cx_b)
+    val x1_b = _min_i32(x0_b + 1, fb_w - 1)
+    val tx_b = cx_b - x0_b.to_f64()
+    val itx_b = 1.0 - tx_b
+
+    val mix_f = 0.52 * edge_t
+    val inv_f = 1.0 - mix_f
+    val light_dot = _lg_clamp_f64((0.0 - nx) * 0.34, 0.0, 1.0)
+    val fresnel_boost = if is_light: 28.0 * t2 + 44.0 * t2 * light_dot else: 22.0 * t2 + 48.0 * t2 * light_dot
+    val add_r = fresnel_boost * 0.88
+    val add_g = fresnel_boost * 0.96
+    val add_b = fresnel_boost * 1.08
+
+    var py: i32 = y_start
+    while py < y_end:
+        val row_off = py * fb_w
+        val rr = _lg_round_u8_i32(_chan_r(src_pixels[row_off + x0_r]).to_f64() * itx_r + _chan_r(src_pixels[row_off + x1_r]).to_f64() * tx_r)
+        val rg = _lg_round_u8_i32(_chan_g(src_pixels[row_off + x0_g]).to_f64() * itx_g + _chan_g(src_pixels[row_off + x1_g]).to_f64() * tx_g)
+        val rb = _lg_round_u8_i32(_chan_b(src_pixels[row_off + x0_b]).to_f64() * itx_b + _chan_b(src_pixels[row_off + x1_b]).to_f64() * tx_b)
+        val orig = src_pixels[row_off + px]
+        val fr = _lg_round_u8_i32(rr.to_f64() * mix_f + _chan_r(orig).to_f64() * inv_f + add_r)
+        val fg = _lg_round_u8_i32(rg.to_f64() * mix_f + _chan_g(orig).to_f64() * inv_f + add_g)
+        val fb_c = _lg_round_u8_i32(rb.to_f64() * mix_f + _chan_b(orig).to_f64() * inv_f + add_b)
+        out[row_off + px] = _pack_argb(255, fr, fg, fb_c)
+        py = py + 1
+
 # reason: raw ARGB pixel buffer perimeter refraction for Engine2D / SimpleOS compositors
 # @allow(primitive_api)
 fn liquid_refract_perimeter_bevel(src_pixels: [u32], fb_w: i32, fb_h: i32, x: i32, y: i32, w: i32, h: i32, r: i32, is_light: bool) -> [u32]:
-    var out: [u32] = src_pixels
-    if fb_w <= 0 or fb_h <= 0 or w <= 16 or h <= 16 or src_pixels.len() < fb_w * fb_h:
+    val n = src_pixels.len()
+    var out: [u32] = [0u32; n]
+    if n > 0:
+        out.write_span(src_pixels, 0, 0, n.to_i64())
+    if fb_w <= 0 or fb_h <= 0 or w <= 16 or h <= 16 or n < fb_w * fb_h:
         return out
     val hx: f64 = w.to_f64() * 0.5
     val hy: f64 = h.to_f64() * 0.5
@@ -1212,64 +1369,76 @@ fn liquid_refract_perimeter_bevel(src_pixels: [u32], fb_w: i32, fb_h: i32, x: i3
     if rad_f > hx: rad_f = hx
     if rad_f > hy: rad_f = hy
     val bevel: f64 = 6.5
-    val band: i32 = _max_i32(r, 8) + 8
     val x0: i32 = _max_i32(0, x)
     val y0: i32 = _max_i32(0, y)
     val x1: i32 = _min_i32(fb_w, x + w)
     val y1: i32 = _min_i32(fb_h, y + h)
-    val inner_x0: i32 = x + band
-    val inner_x1: i32 = x + w - band
-    val inner_y0: i32 = y + band
-    val inner_y1: i32 = y + h - band
+    if x0 >= x1 or y0 >= y1:
+        return out
+
+    val corner_band: i32 = _max_i32(8, rad_f.to_i32() + 2)
+    val left_end: i32 = _min_i32(x1, _max_i32(x0, x + corner_band))
+    val right_start: i32 = _max_i32(left_end, _min_i32(x1, x + w - corner_band))
+    val top_end: i32 = _min_i32(y1, _max_i32(y0, y + corner_band))
+    val bot_start: i32 = _max_i32(top_end, _min_i32(y1, y + h - corner_band))
+
+    val top_bevel_end: i32 = _min_i32(top_end, y + 7)
+    val bot_bevel_start: i32 = _max_i32(bot_start, y + h - 7)
+    val left_bevel_end: i32 = _min_i32(x1, _max_i32(x0, x + 7))
+    val right_bevel_start: i32 = _max_i32(left_bevel_end, _min_i32(x1, x + w - 7))
+
+    # 1. Top corner rows (left corner SDF, straight top 7px strip, right corner SDF)
     var py: i32 = y0
+    while py < top_end:
+        val row_off: i32 = py * fb_w
+        var px: i32 = x0
+        while px < left_end:
+            _refract_bevel_corner_pixel(src_pixels, out, fb_w, fb_h, px, py, row_off, cx, cy, hx, hy, rad_f, bevel, is_light)
+            px = px + 1
+        if py < top_bevel_end and left_end < right_start:
+            val dy = (py.to_f64() + 0.5) - cy
+            val sy = if dy < 0.0: -1.0 else: 1.0
+            val ay = _lg_abs_f64(dy)
+            _refract_bevel_horiz_row(src_pixels, out, fb_w, fb_h, py, left_end, right_start, ay - hy, sy, bevel, is_light)
+        px = right_start
+        while px < x1:
+            _refract_bevel_corner_pixel(src_pixels, out, fb_w, fb_h, px, py, row_off, cx, cy, hx, hy, rad_f, bevel, is_light)
+            px = px + 1
+        py = py + 1
+
+    # 2. Middle straight side strips (left 7px cols + right 7px cols)
+    if top_end < bot_start:
+        var lpx: i32 = x0
+        while lpx < left_bevel_end:
+            val dx = (lpx.to_f64() + 0.5) - cx
+            val sx = if dx < 0.0: -1.0 else: 1.0
+            val ax = _lg_abs_f64(dx)
+            _refract_bevel_vert_col(src_pixels, out, fb_w, fb_h, lpx, top_end, bot_start, ax - hx, sx, bevel, is_light)
+            lpx = lpx + 1
+        var rpx: i32 = right_bevel_start
+        while rpx < x1:
+            val dx = (rpx.to_f64() + 0.5) - cx
+            val sx = if dx < 0.0: -1.0 else: 1.0
+            val ax = _lg_abs_f64(dx)
+            _refract_bevel_vert_col(src_pixels, out, fb_w, fb_h, rpx, top_end, bot_start, ax - hx, sx, bevel, is_light)
+            rpx = rpx + 1
+
+    # 3. Bottom corner rows (left corner SDF, straight bottom 7px strip, right corner SDF)
+    py = bot_start
     while py < y1:
         val row_off: i32 = py * fb_w
-        val in_mid_y = py >= inner_y0 and py < inner_y1
         var px: i32 = x0
+        while px < left_end:
+            _refract_bevel_corner_pixel(src_pixels, out, fb_w, fb_h, px, py, row_off, cx, cy, hx, hy, rad_f, bevel, is_light)
+            px = px + 1
+        if py >= bot_bevel_start and left_end < right_start:
+            val dy = (py.to_f64() + 0.5) - cy
+            val sy = if dy < 0.0: -1.0 else: 1.0
+            val ay = _lg_abs_f64(dy)
+            _refract_bevel_horiz_row(src_pixels, out, fb_w, fb_h, py, left_end, right_start, ay - hy, sy, bevel, is_light)
+        px = right_start
         while px < x1:
-            if in_mid_y and px == inner_x0 and inner_x1 > inner_x0:
-                px = inner_x1
-                if px >= x1:
-                    break
-            val (dist, nx, ny) = _squircle_sdf_and_normal(
-                px.to_f64() + 0.5, py.to_f64() + 0.5,
-                cx, cy, hx, hy, rad_f
-            )
-            if dist <= 0.0 and dist >= (0.0 - bevel):
-                val edge_t = _lg_clamp_f64((bevel + dist) / bevel, 0.0, 1.0)
-                val t2 = edge_t * edge_t
-                # Snell bevel displacement (ior=1.48) + lateral R/B chromatic dispersion
-                val disp = 4.2 * t2
-                val disp_r = disp + 1.15 * edge_t
-                val disp_b = disp - 1.15 * edge_t
-                val sx_r = px.to_f64() - nx * disp_r
-                val sy_r = py.to_f64() - ny * disp_r
-                val sx_g = px.to_f64() - nx * disp
-                val sy_g = py.to_f64() - ny * disp
-                val sx_b = px.to_f64() - nx * disp_b
-                val sy_b = py.to_f64() - ny * disp_b
-                val c_r = liquid_sample_bilinear_argb(src_pixels, fb_w, fb_h, sx_r, sy_r)
-                val c_g = liquid_sample_bilinear_argb(src_pixels, fb_w, fb_h, sx_g, sy_g)
-                val c_b = liquid_sample_bilinear_argb(src_pixels, fb_w, fb_h, sx_b, sy_b)
-                val rr = _chan_r(c_r)
-                val rg = _chan_g(c_g)
-                val rb = _chan_b(c_b)
-                val orig = src_pixels[row_off + px]
-                val or_c = _chan_r(orig)
-                val og_c = _chan_g(orig)
-                val ob_c = _chan_b(orig)
-                # Blend refracted meniscus with original glass + Fresnel specular shoulder
-                val mix_f = 0.52 * edge_t
-                val inv_f = 1.0 - mix_f
-                # Top-left 110-deg catchlight bias (-nx*0.34 - ny*0.94)
-                val light_dot = _lg_clamp_f64((0.0 - nx) * 0.34 - ny * 0.94, 0.0, 1.0)
-                var fresnel_boost: f64 = 22.0 * t2 + 48.0 * t2 * light_dot
-                if is_light:
-                    fresnel_boost = 28.0 * t2 + 44.0 * t2 * light_dot
-                val fr = _lg_round_u8_i32(rr.to_f64() * mix_f + or_c.to_f64() * inv_f + fresnel_boost * 0.88)
-                val fg = _lg_round_u8_i32(rg.to_f64() * mix_f + og_c.to_f64() * inv_f + fresnel_boost * 0.96)
-                val fb_c = _lg_round_u8_i32(rb.to_f64() * mix_f + ob_c.to_f64() * inv_f + fresnel_boost * 1.08)
-                out[row_off + px] = _pack_argb(255, fr, fg, fb_c)
+            _refract_bevel_corner_pixel(src_pixels, out, fb_w, fb_h, px, py, row_off, cx, cy, hx, hy, rad_f, bevel, is_light)
             px = px + 1
         py = py + 1
     out
