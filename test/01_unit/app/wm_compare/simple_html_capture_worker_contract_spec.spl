@@ -1,0 +1,78 @@
+# @cover src/app/wm_compare/simple_html_capture_worker.spl 60%
+# @cover src/lib/gc_async_mut/gpu/engine2d/draw_ir_box_effects_cpu.spl 40%
+# Prevention spec for famous_site_corpus_child_worker_timeout_windows_2026-12-16:
+# Pins that simple_html_capture_worker and the CPU layout/raster modules do not
+# pull Engine2D / GPU backend closures (draw_ir_box_effects -> engine2d.engine)
+# or web_render_backend into software-only child worker runs, that
+# simple_binary() resolves a runnable host binary on Windows, and that
+# famous_site_corpus_spec uses a >= 60s bounded child timeout.
+
+use std.spec.{describe, it, expect}
+use app.io.mod.{file_exists, file_read_text, host_os}
+use std.spec.engine_probe.{simple_binary}
+use app.wm_compare.simple_html_capture_worker.{parse_opts}
+use std.gc_async_mut.gpu.engine2d.draw_ir_box_effects_cpu.{
+    engine2d_mix256,
+    engine2d_rrect_fill_aaa_corner_cells,
+    engine2d_oval_fill_aaa_grid,
+    engine2d_stroked_rrect_corner_blocks
+}
+
+describe "simple_html_capture_worker contract and CPU box-effect decoupling":
+
+    it "parses worker CLI options for HTML capture":
+        val opts = parse_opts([
+            "--html=test/fixtures/famous_site_corpus/site_0_google.html",
+            "--out=build/out.ppm",
+            "--width=160",
+            "--height=120"
+        ])
+        expect(opts.html_path).to_equal("test/fixtures/famous_site_corpus/site_0_google.html")
+        expect(opts.output_path).to_equal("build/out.ppm")
+        expect(opts.width).to_equal(160)
+        expect(opts.height).to_equal(120)
+
+    it "executes pure-CPU box-effect helpers without Engine2D":
+        expect(engine2d_mix256(0xFFFFFFFFu32, 0xFF000000u32, 256)).to_equal(0xFFFFFFFFu32)
+        expect(engine2d_mix256(0xFFFFFFFFu32, 0xFF000000u32, 0)).to_equal(0xFF000000u32)
+        val corners = engine2d_rrect_fill_aaa_corner_cells(20, 20, 4, 4, 4, 4)
+        expect(corners.len()).to_equal(64)
+        val oval = engine2d_oval_fill_aaa_grid(0.0, 0.0, 4.0, 4)
+        expect(oval.len()).to_equal(16)
+        val blocks = engine2d_stroked_rrect_corner_blocks(20, 20, 1.0, 4.0, 5)
+        expect(blocks.len()).to_equal(100)
+
+    it "keeps simple_html_capture_worker and layout raster decoupled from engine2d.engine":
+        val cpu_src = file_read_text("src/lib/gc_async_mut/gpu/engine2d/draw_ir_box_effects_cpu.spl") ?? ""
+        expect(cpu_src).to_contain("pub fn engine2d_mix256")
+        expect(cpu_src.contains("engine2d.engine")).to_equal(false)
+        expect(cpu_src.contains("Engine2D")).to_equal(false)
+
+        val worker_src = file_read_text("src/app/wm_compare/simple_html_capture_worker.spl") ?? ""
+        expect(worker_src).to_contain("simple_web_layout_render_html_software_pixels")
+        expect(worker_src.contains("web_render_backend")).to_equal(false)
+
+        val raster_src = file_read_text("src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_paint_raster.spl") ?? ""
+        expect(raster_src).to_contain("draw_ir_box_effects_cpu")
+        expect(raster_src.contains("engine2d.draw_ir_box_effects.")).to_equal(false)
+
+        val prim_src = file_read_text("src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_paint_primitives.spl") ?? ""
+        expect(prim_src).to_contain("draw_ir_box_effects_cpu")
+        expect(prim_src.contains("engine2d.draw_ir_box_effects.")).to_equal(false)
+
+        val form_src = file_read_text("src/lib/gc_async_mut/gpu/browser_engine/form_control_chrome.spl") ?? ""
+        expect(form_src).to_contain("draw_ir_box_effects_cpu")
+        expect(form_src.contains("engine2d.draw_ir_box_effects.")).to_equal(false)
+
+        val media_src = file_read_text("src/lib/gc_async_mut/gpu/browser_engine/media_control_chrome.spl") ?? ""
+        expect(media_src).to_contain("draw_ir_box_effects_cpu")
+        expect(media_src.contains("engine2d.draw_ir_box_effects.")).to_equal(false)
+
+    it "resolves a runnable simple_binary() and uses a 60s child worker budget":
+        val bin = simple_binary()
+        expect(bin.len()).to_be_greater_than(0)
+        expect(file_exists(bin)).to_equal(true)
+        if host_os() == "windows":
+            expect(bin == "bin/simple").to_equal(false)
+        val spec_src = file_read_text("test/03_system/gui/wm_compare/famous_site_corpus_spec.spl") ?? ""
+        expect(spec_src).to_contain("], 60000)")
