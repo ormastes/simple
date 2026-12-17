@@ -312,17 +312,7 @@ fn isel_function_with_x86_simd_capability(ctx: ISelContext, func: MirFunction, c
         if block.id.id >= next_trampoline_id: next_trampoline_id = block.id.id + 1
     # Translate each MIR block
     for block in func.blocks:
-        var trampoline_id = -1
-        var trampoline_tag_dest = -1
-        var trampoline_target = -1
-        match block.terminator:
-            case CallTerminator(_, _, _, _, Some(unwind), _, Some(tag_dest)):
-                trampoline_id = next_trampoline_id
-                next_trampoline_id = next_trampoline_id + 1
-                trampoline_tag_dest = tag_dest.id
-                trampoline_target = unwind.id
-            case _: ()
-        var result = isel_block_with_x86_simd(local_ctx, block, simd_registers, avx512_frame, trampoline_id, simd_plan_active)
+        var result = isel_block_with_x86_simd(local_ctx, block, simd_registers, avx512_frame, -1, simd_plan_active)
         local_ctx = result.ctx
         mach_func = mach_func_add_block(mach_func, result.block)
         var deferred_unit_ret = false
@@ -338,12 +328,6 @@ fn isel_function_with_x86_simd_capability(ctx: ISelContext, func: MirFunction, c
             return_block = mach_block_add_inst(return_block, new_mach_inst(X86_OP_POP, [op_phys(X86_RBP)]))
             return_block = mach_block_add_inst(return_block, new_mach_inst(X86_OP_RET, []))
             mach_func = mach_func_add_block(mach_func, return_block)
-        if trampoline_id >= 0:
-            var trampoline = new_mach_block("exc.tag.{block.id.id}", trampoline_id)
-            trampoline = mach_block_add_inst(trampoline, new_mach_inst(X86_OP_CALL, [op_sym("rt_exception_caught_type_tag")]))
-            trampoline = mach_block_add_inst(trampoline, new_mach_inst(X86_OP_MOV_REG_REG, [local_vreg_op(trampoline_tag_dest), op_phys(X86_RAX)]))
-            trampoline = mach_block_add_inst(trampoline, new_mach_inst(X86_OP_JMP, [op_label(trampoline_target)]))
-            mach_func = mach_func_add_block(mach_func, trampoline)
 
     # Set frame size (aligned to 16)
     var frame_size = local_ctx.next_frame_offset
@@ -1642,67 +1626,19 @@ fn isel_terminator(ctx: ISelContext, term: MirTerminator, unwind_trampoline_id: 
             # then ran straight on into whatever block was laid out next, with
             # exactly the corrupt state the abort existed to stop. INT3 traps.
             ISelInstResult(insts: [new_mach_inst(X86_OP_INT3, [])], ctx: ctx)
-        case Throw(payload, type_tag):
-            val payload_low = lower_operand(ctx, payload)
-            val tag_low = lower_operand(payload_low.ctx, type_tag)
-            var throw_ctx = isel_add_extern(tag_low.ctx, "rt_exception_throw")
-            var insts = payload_low.insts
-            for tag_inst in tag_low.insts:
-                insts.push(tag_inst)
-            insts.push(new_mach_inst(X86_OP_MOV_REG_REG, [op_phys(X86_RDI), payload_low.result]))
-            insts.push(new_mach_inst(X86_OP_MOV_REG_REG, [op_phys(X86_RSI), tag_low.result]))
-            insts.push(new_mach_inst(X86_OP_CALL, [op_sym("rt_exception_throw")]))
-            insts.push(new_mach_inst(X86_OP_INT3, []))
-            ISelInstResult(insts: insts, ctx: throw_ctx)
-        case Resume(payload, type_tag):
-            val payload_low = lower_operand(ctx, payload)
-            val tag_low = lower_operand(payload_low.ctx, type_tag)
-            var resume_ctx = isel_add_extern(tag_low.ctx, "rt_exception_resume")
-            var insts = payload_low.insts
-            for tag_inst in tag_low.insts:
-                insts.push(tag_inst)
-            insts.push(new_mach_inst(X86_OP_MOV_REG_REG, [op_phys(X86_RDI), payload_low.result]))
-            insts.push(new_mach_inst(X86_OP_MOV_REG_REG, [op_phys(X86_RSI), tag_low.result]))
-            insts.push(new_mach_inst(X86_OP_CALL, [op_sym("rt_exception_resume")]))
-            insts.push(new_mach_inst(X86_OP_INT3, []))
-            ISelInstResult(insts: insts, ctx: resume_ctx)
-        case CallTerminator(dest, func, args, normal, unwind, unwind_payload_dest, unwind_type_tag_dest):
+        case Throw(_, _):
+            # Simple has no exceptions (MIRV-008); no rt_exception_* ABI exists.
+            panic("E-BACKEND-X86_64-UNSUPPORTED-EXCEPTION: Simple does not support exceptions (MirTerminator.Throw); use Result/Option")
+        case Resume(_, _):
+            panic("E-BACKEND-X86_64-UNSUPPORTED-EXCEPTION: Simple does not support exceptions (MirTerminator.Resume); use Result/Option")
+        case CallTerminator(dest, func, args, normal, unwind, _, _):
             # Contract (mir_interpreter.spl `case CallTerminator`): perform the
             # call, bind the return value into `dest` when present, then
             # transfer to `normal`. The NOP this used to emit dropped both the
             # call and the edge.
             if unwind.?:
-                var unwind_ctx = isel_add_extern(ctx, "rt_exception_frame_push")
-                unwind_ctx = isel_add_extern(unwind_ctx, "_setjmp")
-                unwind_ctx = isel_add_extern(unwind_ctx, "rt_exception_frame_capture")
-                unwind_ctx = isel_add_extern(unwind_ctx, "rt_exception_caught_type_tag")
-                unwind_ctx = isel_add_extern(unwind_ctx, "rt_exception_frame_pop")
-                unwind_ctx = isel_alloc_vreg(unwind_ctx)
-                val frame = op_reg(virtual_reg(isel_get_vreg(unwind_ctx)))
-                unwind_ctx = isel_alloc_vreg(unwind_ctx)
-                val capture_status = op_reg(virtual_reg(isel_get_vreg(unwind_ctx)))
-                var insts: [MachInst] = []
-                insts.push(new_mach_inst(X86_OP_CALL, [op_sym("rt_exception_frame_push")]))
-                insts.push(new_mach_inst(X86_OP_MOV_REG_REG, [frame, op_phys(X86_RAX)]))
-                insts.push(new_mach_inst(X86_OP_MOV_REG_REG, [op_phys(X86_RDI), frame]))
-                insts.push(new_mach_inst(X86_OP_CALL, [op_sym("_setjmp")]))
-                insts.push(new_mach_inst(X86_OP_MOV_REG_REG, [op_phys(X86_RDI), op_phys(X86_RAX)]))
-                # SysV returns the two-word capture as payload/status in
-                # RAX/RDX, so no value must survive another call.
-                insts.push(new_mach_inst(X86_OP_CALL, [op_sym("rt_exception_frame_capture")]))
-                match unwind_payload_dest:
-                    case Some(d): insts.push(new_mach_inst(X86_OP_MOV_REG_REG, [local_vreg_op(d.id), op_phys(X86_RAX)]))
-                    case None: ()
-                insts.push(new_mach_inst(X86_OP_MOV_REG_REG, [capture_status, op_phys(X86_RDX)]))
-                insts.push(new_mach_inst(X86_OP_TEST, [capture_status, capture_status]))
-                val exceptional_target = if unwind_trampoline_id >= 0: unwind_trampoline_id else: unwind.unwrap().id
-                insts.push(new_mach_inst(X86_OP_JNZ, [op_label(exceptional_target)]))
-                val call_res = isel_call(unwind_ctx, dest, func, args)
-                for call_inst in call_res.insts:
-                    insts.push(call_inst)
-                insts.push(new_mach_inst(X86_OP_CALL, [op_sym("rt_exception_frame_pop")]))
-                insts.push(new_mach_inst(X86_OP_JMP, [op_label(normal.id)]))
-                return ISelInstResult(insts: insts, ctx: call_res.ctx)
+                # No landing pads and no exceptions: never drop the edge silently.
+                panic("E-BACKEND-X86_64-UNSUPPORTED-EXCEPTION: Simple does not support exceptions (MirTerminator.CallTerminator.unwind); use Result/Option")
             val call_res = isel_call(ctx, dest, func, args)
             var insts = call_res.insts
             insts.push(new_mach_inst(X86_OP_JMP, [op_label(normal.id)]))

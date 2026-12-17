@@ -1,6 +1,6 @@
 # Recoverable unwind backend ABI is incomplete
 
-Status: partial source implementation / verification pending — **BLOCKED 2026-11-11 (lane compiler6): closure needs the self-hosted native lane on POSIX ELF; seed-lane verification recorded in the 2026-11-11 addendum. OPEN kept.**
+Status: WONTFIX — Simple does not support exceptions by design (`doc/07_guide/language/error_handling.md:9`). Replaced PR #17951's `setjmp`/`longjmp` restoration with `runtime.h` cleanup, mandatory `MIRV-008`, and cross-backend fail-closed rejections.
 
 ## Symptom
 
@@ -120,3 +120,40 @@ Mach-O / RV32 rejection diagnostics in a seed-runnable spec.
 ## Lane disposition 2026-11-13 (p3-misc-b)
 
 Not pursued in this lane: BLOCKED 2026-11-11 (lane compiler6): closure needs the self-hosted native lane on POSIX ELF. Not chaseable on a Windows seed lane.
+
+---
+
+## Resolution 2026-12-17 — WONTFIX (No Exceptions by Design; Fail-Closed Cleanup)
+
+Carbon audit of PR #17951 (`work/closeout1-l6-unwind-20261217`) confirmed that
+`TryCatch`, `Throw`, `Resume`, and unwind-bearing `CallTerminator` are **100%
+unreachable** from user-written Simple source in both the pure-Simple frontend
+and the Rust seed parser (`doc/07_guide/language/error_handling.md:9`,
+`FLT-CF-001` in `flight_rules.spl:264-269`). Restoring `setjmp`/`longjmp` in
+`runtime_native.c` would violate Simple's no-exceptions design, leak compiler-
+inserted deterministic frees/defers across jumped frames, introduce `-O2`/C++
+`longjmp` UB, and add 11 C-only symbols against the `rt_*` dual-implementation
+ratchet.
+
+Owner decision: **do not restore `rt_exception_*`**. Replacement branch
+`work/unwind-failclosed-20261217` (superseding PR #17951):
+
+1. Removed the dangling `RtExceptionCapture`, 11 `rt_exception_*`, and 2
+   `__simple_exception_*` declarations from `src/runtime/runtime.h` and removed
+   the stale `test/01_unit/runtime/runtime_exception_frame_test.{c,shs}`.
+2. Added mandatory unsuppressible `MIRV-008` in `src/compiler/50.mir/mir_verify.spl`
+   / `mir_verify_levels.spl` / `config/compiler/mir_verify_rules.sdn` rejecting
+   `Throw`, `Resume`, and `CallTerminator.unwind`.
+3. Made `MirToLlvm`, `isel_{x86_64,aarch64,riscv64}`, `cranelift_codegen_adapter`,
+   `opencl_backend` (both copies), `lean_mir_translate`, and `lua_backend`
+   fail closed with explicit diagnostics and zero `rt_exception_*` / `_setjmp`
+   references.
+4. Retained and completed the independently valid `var_reassign_ssa` /
+   `var_reassign_analysis` (`BlockId` / `LocalId`) `.id` field-read fixes and
+   the `core_codegen.spl` `CallTerminator`/`Abort` terminator attribute scan.
+5. Covered the fail-closed contract across `mir_verify_no_exceptions_spec.spl`,
+   `mir_to_llvm_no_exceptions_spec.spl`, `ssa_id_foreign_variant_spec.spl`,
+   `recoverable_unwind_typed_dest_source_spec.spl`, and `mir_verify_rule_registry_spec.spl`.
+6. Filed `doc/08_tracking/bug/dead_try_catch_unwind_ir_scaffolding_cleanup_2026-12-17.md`
+   for post-landing removal of unreachable `TryCatch`/`Throw`/`Resume` AST/HIR/MIR
+   scaffolding and porting the cleanup to `main`.
