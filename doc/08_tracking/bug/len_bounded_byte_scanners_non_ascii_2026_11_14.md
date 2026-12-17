@@ -1,6 +1,6 @@
 # len()-bounded byte scanners truncate non-ASCII text (2026-11-14)
 
-Status: open (caller migration). Severity: P2. Owner area: lib/app/compiler callers.
+Status: verification_pending (2026-12-17 — caller migration complete, 39 classified baseline rows; deployed native/stdio verification pending under TODO 1267). Severity: P2. Owner area: lib/app/compiler callers.
 
 ## Finding
 The seed is NOT inconsistent with pure Simple here. The owner decision of
@@ -474,3 +474,49 @@ changes a dependent digest and preserves the unrelated digest. It also
 passed the grouped import, alias, visibility, multiline string, trailing
 attribute and five existing interface-index cases. Native build qualification
 remains under TODO 1267.
+
+## C6 classified baseline rows (2026-12-17)
+
+The 39 rows left in `scripts/check/text_len_bounded_byte_scan_baseline.txt` are intentional (format: file, function, receiver : reason).
+
+```
+src/lib/common/structural/receipt/receipt_codec.spl receipt_put_text s : wire put after receipt_text_ascii check; len() is the byte count for ASCII (given)
+src/lib/common/structural/receipt/simpleos_evidence_receipt_v1_codec.spl _text_put s : wire put after _text_valid ASCII check (given)
+src/lib/common/crypto/x25519_mlkem768/raw_workload_binding.spl _raw_append_text value : ASCII-guarded wire append (given)
+src/lib/nogc_sync_mut/io/path_identity.spl _path_identity_wide path : UTF-16 units from code points on purpose (given)
+src/lib/nogc_sync_mut/io/path_identity.spl path_entry_present spelling : char-slice path leaf logic, consistent code-point units (given)
+src/lib/common/structural/execution/profile_codec.spl profile_put_text s : wire put guarded by profile_text_ascii; len() equals byte count
+src/lib/common/structural/execution/simple_artifact_manifest_v1_codec.spl _sam_put_text value : wire put guarded by _sam_text_valid ASCII check
+src/lib/common/plugin/load_plan_receipt.spl _fnv1a_hex s : hash over code points, len()+char_code_at both code-point; byte switch would change derived ids
+src/lib/common/spec/evidence/counterpart/manual_projection.spl fnv1a32_hex value : hash over code points, consistent units; byte switch changes derived hash
+src/app/sfm_samples/vcs/vcs_layer.spl _vcs_hash payload : hash over code points, consistent units
+src/lib/gc_async_mut/gpu/engine2d/host_gpu_draw_ir_event_flow.spl _draw_ir_payload_hash payload_text : hash over code points, consistent units
+src/lib/nogc_async_mut/gpu/engine2d/host_gpu_draw_ir_event_flow.spl _draw_ir_payload_hash payload_text : hash over code points, consistent units
+src/lib/nogc_async_mut/gpu/engine2d/draw_ir_runtime_queue.spl _engine2d_draw_ir_text_fold value : hash over code points, consistent units
+src/lib/editor/services/file_watcher.spl _fw_hash content : change-detection hash over code points, consistent units
+src/app/editor/editor_ctrl_core.spl ctrl_dispatch_insert_key key : key.len()==1 + char_code_at(0): one typed code point; char semantics intended
+src/app/editor/editor_ctrl_core.spl ctrl_dispatch_palette_key key : key.len()==1 + char_code_at(0): one typed code point
+src/app/editor/editor_keymap_dispatch.spl ctrl_handle_command_key key : key.len()==1 + char_code_at(0): one typed code point
+src/app/editor/editor_keymap_dispatch.spl ctrl_handle_insert_key key : key.len()==1 + char_code_at(0): one typed code point
+src/app/llm_caret/claude_full/ink/events/keyboard_event.spl keyFromParsed seq : seq.len()==1 + char_code_at(0): one code point
+src/app/llm_caret/claude_full/ink/log_update.spl needsWidthCompensation char : code-point width logic (char_code_at(0) of one char)
+src/lib/gc_async_mut/gpu/engine2d/backend_baremetal.spl _bm_render_text text_val : glyph loop over code points, len()+char_code_at consistent
+src/lib/gc_async_mut/gpu/engine2d/helpers_text.spl text_aa_blit_buffer text_val : glyph loop over code points, consistent units
+src/lib/gc_async_mut/gpu/engine2d/helpers_text.spl text_render_metrics_to_buf text_val : glyph loop over code points, consistent units
+src/lib/gc_async_mut/gpu/engine2d/helpers_text.spl text_render_metrics_to_buf_scale1 text_val : glyph loop over code points, consistent units
+src/lib/gc_async_mut/gpu/engine2d/backend_vulkan_font.spl vulkan_bitmap_text_atlas_eligible text_val : atlas eligibility per code point, consistent units
+src/lib/gc_async_mut/gpu/engine2d/backend_vulkan_font.spl vulkan_bitmap_text_quads text_val : glyph quads per code point, consistent units
+src/lib/nogc_sync_mut/io/windows_clipboard_owner.spl windows_clipboard_write_v1 value : UTF-16 units from code points (len()+char_code_at consistent)
+src/app/debug/common/formats/test/golden_elf_dwarf_spec.spl push_string s : test helper in golden spec; consistent code-point loop
+src/lib/nogc_async_mut/container/providers/windows/docker_inventory_v2.spl inventory_native_machine_v2 value : UTF-16 units from code points, consistent units
+src/lib/editor/view/md_editing.spl _md_parse_i64 raw : digit parse using raw[i:i+1] and char_code_at; consistent code-point units
+src/app/llm_caret/redact.spl _redact_ascii_run text_in : runs are split on non-ASCII before this fn (see redact.spl comment); ASCII-only by construction
+src/app/llm_caret/redact.spl _match_env_assignment s : called only on pure-ASCII runs from _redact_ascii_run
+src/app/editor/editor_controller.spl _dispatch_insert_key key : key.len()==1 + char_code_at(0): one typed code point (EditorController method)
+src/app/llm_caret/claude_full/ink/screen.spl intern char : char.len()==1 + char_code_at(0): one code point interned (ink screen)
+src/lib/gc_async_mut/gpu/engine2d/backend_metal.spl _dispatch_metal_glyph_atlas_blit text_val : glyph loop over code points, len()+char_code_at consistent
+src/lib/gc_async_mut/gpu/engine2d/backend_metal.spl draw_text_hires text_val : glyph loop over code points, len()+char_code_at consistent
+src/app/remote_test/binary_placement.spl _remote_normalize_path path : [1:2]/[0:2] slices of an ASCII-verified drive prefix; units consistent
+src/app/remote_test/binary_placement.spl _remote_path_has_file_leaf normalized : normalized[1:3]==":/" ASCII-verified prefix; units consistent
+src/app/wm_compare/electron_geometry_compare.spl _geometry_json_i32_after rest : char_at loop stops at first non-digit; digit prefix is ASCII so char index == byte index
+```
