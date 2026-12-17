@@ -30,6 +30,41 @@ struct DbSettlementQueueView:
     head: text
     queue: DbSettlementQueue
 
+struct _QueueItemEncodeMemo:
+    item: DbSettlementWorkItem
+    paged: bool
+    bytes: [u8]
+
+struct _QueueItemDecodeMemo:
+    payload: [u8]
+    paged: bool
+    item: DbSettlementWorkItem
+
+struct _QueueWholeMemo:
+    encoded: text
+    context_digest: text
+    items: [DbSettlementWorkItem]
+
+var _queue_item_encode_memo: Dict<text, _QueueItemEncodeMemo> = {}
+var _queue_item_decode_memo: Dict<text, [_QueueItemDecodeMemo]> = {}
+var _queue_item_decode_count: i64 = 0
+var _queue_whole_memo: [_QueueWholeMemo] = []
+
+fn _queue_clone_items(items: [DbSettlementWorkItem]) -> [DbSettlementWorkItem]:
+    var cloned: [DbSettlementWorkItem] = []
+    for item in items:
+        cloned.push(item)
+    cloned
+
+fn _queue_whole_memo_put(encoded: text, queue: DbSettlementQueue):
+    var retained: [_QueueWholeMemo] = []
+    val skip = if _queue_whole_memo.len() > 7: _queue_whole_memo.len() - 7 else: 0
+    for index in skip.._queue_whole_memo.len():
+        if _queue_whole_memo[index].encoded != encoded:
+            retained.push(_queue_whole_memo[index])
+    retained.push(_QueueWholeMemo(encoded: encoded, context_digest: queue.context_digest, items: _queue_clone_items(queue.items)))
+    _queue_whole_memo = retained
+
 fn db_settlement_queue_context(admission: DbAdmissionPolicy) -> Result<text, text>:
     val payload = db_canonical_text(admission.repository)? + db_canonical_text(admission.namespace)? + db_frame(2u8, db_u64_bytes(admission.epoch)) + db_canonical_text(admission.schema_revision)? + db_canonical_text(admission.reducer_revision)?
     Ok(sha256_u8_hex(db_domain_bytes("settlement-work-context", payload)?))
@@ -89,24 +124,79 @@ fn _queue_item_bytes(item: DbSettlementWorkItem, paged: bool) -> Result<[u8], te
     if paged: payload = payload + paged_bytes
     Ok(db_frame(109u8, payload))
 
+fn _queue_item_bytes_cached(item: DbSettlementWorkItem, paged: bool) -> Result<[u8], text>:
+    if _queue_item_encode_memo.contains_key(item.patch.batch_id):
+        val cached = _queue_item_encode_memo[item.patch.batch_id]
+        if cached.paged == paged and cached.item == item:
+            return Ok(cached.bytes)
+    val bytes = _queue_item_bytes(item, paged)?
+    if _queue_item_encode_memo.len() >= 256:
+        _queue_item_encode_memo = {}
+    _queue_item_encode_memo[item.patch.batch_id] = _QueueItemEncodeMemo(item: item, paged: paged, bytes: bytes)
+    Ok(bytes)
+
+fn _queue_item_decode_bucket(payload: [u8], paged: bool) -> text:
+    val n = payload.len()
+    val p_tag = if paged: 2 else: 1
+    if n == 0:
+        return "{p_tag}:0"
+    "{p_tag}:{n}:{payload[0]}:{payload[n / 2]}:{payload[n - 1]}"
+
+fn _queue_item_decode_cached(item_frame: DbDecodedFrame, paged: bool) -> Result<DbSettlementWorkItem, text>:
+    val bucket_key = _queue_item_decode_bucket(item_frame.payload, paged)
+    if _queue_item_decode_memo.contains_key(bucket_key):
+        for entry in _queue_item_decode_memo[bucket_key]:
+            if entry.paged == paged and entry.payload == item_frame.payload:
+                return Ok(entry.item)
+    val parts = db_read_children(item_frame.payload)?
+    if parts.len() != (if paged: 9 else: 8) or parts[4].tag != 4u8: return Err("SCVDB_QUEUE_ENCODING")
+    var journal: DbSettlementJournal? = nil
+    var paged_journal: DbPagedSettlementJournal? = nil
+    if parts[3].tag == 3u8: journal = Some(db_settlement_journal_decode(db_read_text(parts[3])?)?)
+    elif parts[3].tag != 0u8 or parts[3].payload.len() != 0: return Err("SCVDB_QUEUE_ENCODING")
+    if paged:
+        if parts[8].tag == 3u8: paged_journal = Some(db_paged_settlement_journal_decode(db_read_text(parts[8])?)?)
+        elif parts[8].tag != 0u8 or parts[8].payload.len() != 0: return Err("SCVDB_QUEUE_ENCODING")
+    val item = DbSettlementWorkItem(patch: db_patch_decode(db_read_text(parts[0])?)?, phase: db_read_text(parts[1])?, attempts: db_read_unsigned(parts[2])?, journal: journal, paged_journal: paged_journal, candidate_commit: validated_utf8_bytes_to_text_linear(parts[4].payload)?, observed_index_head: db_read_text(parts[5])?, last_error: db_read_text(parts[6])?, preparation_structure: db_read_text(parts[7])?)
+    val expected_frame = db_frame(109u8, item_frame.payload)
+    val canonical_frame = _queue_item_bytes(item, paged)?
+    if canonical_frame != expected_frame: return Err("SCVDB_QUEUE_NONCANONICAL")
+    if _queue_item_decode_count >= 256:
+        _queue_item_decode_memo = {}
+        _queue_item_decode_count = 0
+    var bucket: [_QueueItemDecodeMemo] = if _queue_item_decode_memo.contains_key(bucket_key): _queue_item_decode_memo[bucket_key] else: []
+    bucket.push(_QueueItemDecodeMemo(payload: item_frame.payload, paged: paged, item: item))
+    _queue_item_decode_memo[bucket_key] = bucket
+    _queue_item_decode_count = _queue_item_decode_count + 1
+    if _queue_item_encode_memo.len() >= 256:
+        _queue_item_encode_memo = {}
+    _queue_item_encode_memo[item.patch.batch_id] = _QueueItemEncodeMemo(item: item, paged: paged, bytes: canonical_frame)
+    Ok(item)
+
 fn db_settlement_queue_encode(queue: DbSettlementQueue) -> Result<text, text>:
     if queue.items.len() > 64: return Err("SCVDB_QUEUE_BACKPRESSURE")
     if not _queue_hex(queue.context_digest, 64): return Err("SCVDB_QUEUE_CONTEXT")
     var payload = db_canonical_text(queue.context_digest)?
-    var seen: [text] = []
+    var seen: Dict<text, bool> = {}
     val paged = queue.items.len() > 0 and queue.items[0].patch.reducer_revision == "scv-merkle-reducer-v1"
     for item in queue.items:
-        if seen.contains(item.patch.batch_id): return Err("SCVDB_QUEUE_DUPLICATE")
-        seen.push(item.patch.batch_id)
-        payload = payload + _queue_item_bytes(item, paged)?
+        if seen.contains_key(item.patch.batch_id): return Err("SCVDB_QUEUE_DUPLICATE")
+        seen[item.patch.batch_id] = true
+        val item_bytes = _queue_item_bytes_cached(item, paged)?
+        for byte in item_bytes:
+            payload.push(byte)
         if payload.len() > 8388500: return Err("SCVDB_QUEUE_BACKPRESSURE")
     val prefix = if paged: "SCVDB-SETTLEMENT-WORK-v2\n" else: "SCVDB-SETTLEMENT-WORK-v1\n"
     val encoded = prefix + db_snapshot_hex(db_domain_bytes(if paged: "settlement-work-paged-v2" else: "settlement-work", db_frame(110u8, payload))?) + "\n"
     if encoded.len() > 16777216: return Err("SCVDB_QUEUE_BACKPRESSURE")
+    _queue_whole_memo_put(encoded, queue)
     Ok(encoded)
 
 fn db_settlement_queue_decode(encoded: text) -> Result<DbSettlementQueue, text>:
     if encoded.len() > 16777216: return Err("SCVDB_QUEUE_BACKPRESSURE")
+    for entry in _queue_whole_memo:
+        if entry.encoded == encoded:
+            return Ok(DbSettlementQueue(context_digest: entry.context_digest, items: _queue_clone_items(entry.items)))
     val paged = encoded.starts_with("SCVDB-SETTLEMENT-WORK-v2\n")
     val prefix = if paged: "SCVDB-SETTLEMENT-WORK-v2\n" else: "SCVDB-SETTLEMENT-WORK-v1\n"
     if encoded.len() <= prefix.len() or not encoded.starts_with(prefix) or not encoded.ends_with("\n"): return Err("SCVDB_QUEUE_ENCODING")
@@ -122,16 +212,7 @@ fn db_settlement_queue_decode(encoded: text) -> Result<DbSettlementQueue, text>:
     var items: [DbSettlementWorkItem] = []
     for index in 1..fields.len():
         if fields[index].tag != 109u8: return Err("SCVDB_QUEUE_ENCODING")
-        val parts = db_read_children(fields[index].payload)?
-        if parts.len() != (if paged: 9 else: 8) or parts[4].tag != 4u8: return Err("SCVDB_QUEUE_ENCODING")
-        var journal: DbSettlementJournal? = nil
-        var paged_journal: DbPagedSettlementJournal? = nil
-        if parts[3].tag == 3u8: journal = Some(db_settlement_journal_decode(db_read_text(parts[3])?)?)
-        elif parts[3].tag != 0u8 or parts[3].payload.len() != 0: return Err("SCVDB_QUEUE_ENCODING")
-        if paged:
-            if parts[8].tag == 3u8: paged_journal = Some(db_paged_settlement_journal_decode(db_read_text(parts[8])?)?)
-            elif parts[8].tag != 0u8 or parts[8].payload.len() != 0: return Err("SCVDB_QUEUE_ENCODING")
-        items.push(DbSettlementWorkItem(patch: db_patch_decode(db_read_text(parts[0])?)?, phase: db_read_text(parts[1])?, attempts: db_read_unsigned(parts[2])?, journal: journal, paged_journal: paged_journal, candidate_commit: validated_utf8_bytes_to_text_linear(parts[4].payload)?, observed_index_head: db_read_text(parts[5])?, last_error: db_read_text(parts[6])?, preparation_structure: db_read_text(parts[7])?))
+        items.push(_queue_item_decode_cached(fields[index], paged)?)
     val queue = DbSettlementQueue(context_digest: db_read_text(fields[0])?, items: items)
     if db_settlement_queue_encode(queue)? != encoded: return Err("SCVDB_QUEUE_NONCANONICAL")
     Ok(queue)

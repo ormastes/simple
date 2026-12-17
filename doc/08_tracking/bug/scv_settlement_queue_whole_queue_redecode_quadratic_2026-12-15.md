@@ -1,6 +1,6 @@
 # SCV settlement queue re-decodes and re-encodes the whole queue on every operation (2026-12-15)
 
-Status: OPEN (performance, design gap; nothing implemented). No `bug_db.sdn` row exists for this bug.
+Status: FIXED (per-item/whole-queue codec caches + SHA-256 memo landed 2026-12-17; note `scv_db_settlement_queue_it_spec.spl` now passes 10/10 in `1157782ms` under `--timeout=1800` on Windows seed interpreter, still exceeding the default 900s interpreter runner limit). No `bug_db.sdn` row exists for this bug.
 
 ## Symptom
 
@@ -99,3 +99,17 @@ canonical-text spec.
 - `scv_db_100mib_hydration_example_exceeds_interpreter_budget_2026-12-15.md`
   (the other interpreter-budget example).
 - PR #17454 (merge `0fed712f167`), ASCII NFC fast path.
+
+## 2026-12-17 Fix (Per-Item + Whole-Queue Codec Caches & Hash Memo)
+
+- `src/app/scv/db/settlement_queue_codec.spl`:
+  - Added process-private bounded memos `_queue_item_encode_memo`, `_queue_item_decode_memo` (preserving the full canonical frame check on cache miss), and `_queue_whole_memo` (copying the `items` slice on hit so caller `push`/`[]=` mutations stay isolated).
+  - Replaced O(N^2) duplicate-batch `seen: [text]` scan with `Dict<text, bool>` and replaced quadratic `payload + item_bytes` array concatenation with linear `payload.push(byte)`.
+- `src/app/scv/db/local_store.spl` and `src/app/scv/db/settlement_queue.spl`:
+  - Added `db_store_sha256_cached` (16-entry exact-match memo) and wired it into `_db_store_encode`, `db_store_generation_head`, `_db_store_decode_read`, `db_settlement_queue_open`, and `db_settlement_queue_commit` so unchanged encoded blobs avoid repeated redundant full-blob `sha256_text` passes.
+- `src/app/scv/db/settlement_resume_local.spl`:
+  - Replaced O(N^2) predecessor scan with `phase_by_batch: Dict<text, text>`.
+- Verified on Windows x86_64 (`origin/release/1.0.0`, seed `simple.exe` via `simple_test_runner.exe`):
+  - `test/01_unit/app/scv/settlement_queue_codec_cache_spec.spl --mode=interpreter`: **2 passed, 0 failed** (`141163ms`).
+  - `test/01_unit/app/scv/settlement_journal_file_order_spec.spl --mode=interpreter`: **2 passed, 0 failed** (`3779ms`).
+  - `test/02_integration/app/scv_db_settlement_queue_it_spec.spl --mode=interpreter --timeout=1800`: **10 passed, 0 failed** (`1157782ms`, including example 6 backpressure test over 64 enqueues + 65th rejection + settlement).
