@@ -1,0 +1,65 @@
+"""
+Behavioral and contract tests for internal CLI flag filtering (`filter_internal_flags`
+and `cli_internal_flag_action`).
+"""
+
+use app.cli._CliMain.startup_policy.{str_eq, cli_internal_flag_action}
+use std.io_runtime.{file_read}
+use std.spec.step
+
+fn apply_filter_action_loop(args: [text]) -> [text]:
+    var result: [text] = []
+    var skip_next = false
+    var i = 0
+    while i < args.len():
+        val arg = args[i]
+        if skip_next:
+            skip_next = false
+        else:
+            val action = cli_internal_flag_action(arg)
+            if str_eq(action, "skip_next"):
+                skip_next = true
+            elif str_eq(action, "keep"):
+                result.push(arg)
+        i = i + 1
+    result
+
+describe "CLI internal flag filtering":
+    it "classifies two-token internal flags as skip_next":
+        step("verify flags that consume a following option value")
+        for flag in ["--max-recursion-depth", "--timeout", "--execution-limit", "--interpreter-mode", "--run-config", "--jit-threshold", "--mem-infra"]:
+            expect(cli_internal_flag_action(flag)).to_equal("skip_next")
+
+    it "classifies single and equals-form internal flags as drop":
+        step("verify single and inline-value internal flags")
+        for flag in ["--gc-log", "--gc=off", "--gc=OFF", "--notui", "--lang", "--lang=ko", "--stack-overflow-detection", "--no-stack-overflow-detection", "--interpret", "--interpret-optimized", "--no-jit", "--fixed-be", "--fixed-be=llvm", "--mem-infra-strict", "--mem-infra=asan", "--allow-deprecated", "--max-recursion-depth=64", "--timeout=30", "--execution-limit=100", "--interpreter-mode=classic", "--run-config=shared", "--jit-threshold=5"]:
+            expect(cli_internal_flag_action(flag)).to_equal("drop")
+
+    it "preserves backend flags, subcommands, and user operands":
+        step("keep --backend and user arguments intact")
+        for arg in ["--backend", "--backend=llvm", "--version", "--help", "run", "native-build", "app.spl", "--user-flag"]:
+            expect(cli_internal_flag_action(arg)).to_equal("keep")
+
+    it "strips internal flags and their values while preserving command order":
+        step("simulate filter_internal_flags indexed traversal over mixed argv")
+        val filtered = apply_filter_action_loop([
+            "--gc-log", "--timeout", "120", "--backend", "llvm",
+            "--interpret", "--jit-threshold=25", "--mem-infra", "asan",
+            "run", "app.spl", "--user-arg"
+        ])
+        expect(filtered.len()).to_equal(5)
+        expect(filtered[0]).to_equal("--backend")
+        expect(filtered[1]).to_equal("llvm")
+        expect(filtered[2]).to_equal("run")
+        expect(filtered[3]).to_equal("app.spl")
+        expect(filtered[4]).to_equal("--user-arg")
+        expect(apply_filter_action_loop([]).len()).to_equal(0)
+
+    it "wires main_and_help.filter_internal_flags through indexed traversal and cli_internal_flag_action":
+        step("verify production entry uses native-safe indexed loop and shared classifier")
+        val source = file_read("src/app/cli/_CliMain/main_and_help.spl")
+        expect(source).to_contain("fn filter_internal_flags(args: [text]) -> [text]:\n    var result = []\n    var skip_next = false\n    var i = 0\n    while i < args.len():\n        val arg = args[i]")
+        expect(source).to_contain("val action = cli_internal_flag_action(arg)")
+        expect(source).to_contain("str_eq(action, \"skip_next\")")
+        expect(source).to_contain("str_eq(action, \"keep\")")
+        expect(source.contains("for arg in args:")).to_equal(false)

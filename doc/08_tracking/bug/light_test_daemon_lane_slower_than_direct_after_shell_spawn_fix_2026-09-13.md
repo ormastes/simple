@@ -217,3 +217,14 @@ Concurs with lane ne13: still LIVE. The 2026-11-05 wakeup protocol is in-tree un
   - `test/05_perf/test_runner/daemon_lock_alive_shell_spawn_spec.spl` -> `3 total, 0 passed, 3 failed` (`strace` absent on host and worktree `bin/simple` absent).
   - `test/05_perf/test_runner/light_daemon_wakeup_no_idle_shell_spec.spl` -> `2 total, 0 passed, 2 failed` (`strace` absent on host and worktree `bin/simple` absent).
 - Per-request worker re-compile residual remains `open`.
+
+
+## Update 2026-12-16 — Wave 9 Lane Z4 (pure-Simple polling backoff granularity)
+
+- Replaced coarse fixed polling sleeps in light-daemon client and server wait loops with fine initial schedules while preserving `direct_poll_backoff_ms` (`1 -> 2 -> 5 -> 10 ms`), `DAEMON_WAIT_WITHDRAWN`, `DAEMON_WAIT_DAEMON_DIED`, and deadline bounds:
+  - `src/app/test_runner_new/daemon_backlog.spl`: added `daemon_response_poll_backoff_ms` (`2 -> 5 -> 10 ms`) and `daemon_poll_sleep_bounded_ms` (clamping sleep to remaining deadline/grace microseconds) and wired both into `daemon_await_response` wait and death-grace loops.
+  - `src/app/test_daemon/light_protocol.spl`, `light_daemon.spl`, `main.spl`: added `light_daemon_poll_sleep_ms` (`2 -> 5 -> 10 ms` while active, `10 ms` idle; replacing fixed `25`/`50`/`100 ms` active ticks in `light_daemon.spl`) and `light_daemon_record_poll_backoff_ms` (`2 -> 5 -> 10 -> 25 -> 50 ms`; replacing fixed `25`/`50`/`100 ms` sleeps in `light_lock_claim`, `wait_for_daemon_record`, `cli_test_daemon_stop`, and `cli_test_daemon_run` with explicit 2000ms wait deadline).
+- Stage-4 (`simple.exe v1.0.0-rc.1 --mode=interpreter`, `SIMPLE_LIB=<wt>/src`):
+  - `test/01_unit/app/test_runner_new/single_spec_daemon_platform_and_poll_backoff_spec.spl`: `11/11 ok` (0 failed); red/green mutation restoring `100ms` polling caught failures in both `daemon_response_poll_backoff_ms` (7 assertions) and `light_daemon_poll_sleep_ms` (8 assertions) before revert.
+  - Existing unit specs on Stage-4: `test_daemon_light_protocol_spec.spl` `6/6 ok`, `light_daemon_pinned_bypass_spec.spl` `3/3 ok`, `test_daemon_resource_policy_spec.spl` `6/6 ok`.
+- Status: **open** (Linux `/proc` `strace` latency bench and per-request `.smf` warm worker execution remain open).

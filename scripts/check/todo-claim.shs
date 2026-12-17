@@ -36,24 +36,41 @@
 
 set -u
 
-die() { echo "ERROR: $*" >&2; exit 2; }
+die() {
+    echo "ERROR: $*" >&2
+    echo "ERROR — nothing was checked ($*)"
+    exit 2
+}
 
 HERE=$(cd "$(dirname "$0")" && pwd)
-ROOT=$(cd "$HERE/../.." && pwd)
+ROOT=${ROOT_DIR:-$(cd "$HERE/../.." && pwd)}
 DB="${TODO_CLAIM_DB:-$ROOT/doc/08_tracking/todo/todo_db.sdn}"
 RESEAL="$HERE/reseal-sdn-crc32.shs"
+[ -r "$HERE/sdn-seal-lib.shs" ] || die "missing $HERE/sdn-seal-lib.shs"
 . "$HERE/sdn-seal-lib.shs"
 REAL_DB="$DB"
 LOCKDIR="$REAL_DB.lock"
 WORK_DB="$REAL_DB.work.$$"
 LOCK_OWNER_FILE=''
 TABLE_HDR='todo_work_claims |todo_id, state, session_id, claimed_at, heartbeat_at, prev_status, note|'
+TOTAL_MAIN_ROWS=0
+
+count_main_rows() {
+    awk '
+    /^todos \|/ { t = 1; next }
+    /^$/ || /^[A-Za-z_][A-Za-z0-9_]* [|]/ { t = 0 }
+    t && /^[ \t]*[^ \t#\r]/ { n++ }
+    END { print n + 0 }' "$DB"
+}
 
 init_db() {
     REAL_DB="$DB"
     LOCKDIR="$REAL_DB.lock"
     WORK_DB="$REAL_DB.work.$$"
     [ -f "$DB" ] || die "$DB not found"
+    [ -r "$DB" ] || die "$DB not readable"
+    TOTAL_MAIN_ROWS=$(count_main_rows) || die "cannot count todo rows in $DB"
+    [ "${TOTAL_MAIN_ROWS:-0}" -gt 0 ] || die "nothing was checked (0 todo rows in $DB)"
 }
 
 now_iso() { if [ -n "${TODO_CLAIM_NOW:-}" ]; then echo "$TODO_CLAIM_NOW"; else date -u +%Y-%m-%dT%H:%M:%SZ; fi; }
@@ -266,7 +283,7 @@ set_heartbeat() { # todo_id session ts
 
 refuse_held() {
     echo "REFUSED: todo $1 is being worked on by session $C_SESSION since $C_CLAIMED (last heartbeat ${C_HB:-$C_CLAIMED}); pick another todo" >&2
-    echo "REFUSED: todo $1 is being worked on by session $C_SESSION since $C_CLAIMED (last heartbeat ${C_HB:-$C_CLAIMED}); pick another todo"
+    echo "FAIL — REFUSED: todo $1 is being worked on by session $C_SESSION since $C_CLAIMED (last heartbeat ${C_HB:-$C_CLAIMED}); pick another todo"
     exit 3
 }
 
@@ -325,17 +342,19 @@ cmd_claim() {
     valid_session_id "$_s" || die "bad session_id '$_s'"
     lock
     _cur=$(main_status "$_id")
-    [ -n "$_cur" ] || { echo "ERROR: unknown todo $_id" >&2; exit 4; }
+    [ -n "$_cur" ] || { echo "ERROR: unknown todo $_id" >&2; echo "ERROR — unknown todo $_id"; exit 4; }
     load_current "$_id"
     if [ "$C_STATE" = working ] && [ "$C_LIVE" = 1 ] && [ "$C_SESSION" != "$_s" ]; then refuse_held "$_id"; fi
     _lc=$(printf '%s' "$_cur" | tr 'A-Z' 'a-z')
     if [ "$_lc" = closed ]; then
-        echo "NOT CLAIMABLE: todo $_id is $_cur (closed todos need no claim)"; exit 4
+        echo "FAIL — NOT CLAIMABLE: todo $_id is $_cur (closed todos need no claim)"; exit 4
     fi
     _t=$(now_iso)
     if [ "$C_STATE" = working ] && [ "$C_SESSION" = "$_s" ]; then
         set_heartbeat "$_id" "$_s" "$_t"; commit_db
-        echo "CLAIMED: todo $_id already working by $_s since $C_CLAIMED (heartbeat refreshed at $_t)"; return 0
+        echo "CLAIMED: todo $_id already working by $_s since $C_CLAIMED (heartbeat refreshed at $_t)"
+        echo "PASS — claim refreshed for todo $_id by $_s"
+        return 0
     fi
     _prev="$_cur"
     if [ "$_lc" = in_progress ] || [ "$_lc" = working ]; then
@@ -360,6 +379,7 @@ cmd_claim() {
     fi
     commit_db
     echo "CLAIMED: todo $_id working by $_s at $_t (prev status $_prev)"
+    echo "PASS — claimed todo $_id by $_s"
 }
 
 cmd_claim_many() { # session note id1 [id2 ...]
@@ -454,6 +474,7 @@ cmd_claim_many() { # session note id1 [id2 ...]
     if [ "$_rc" -ne 0 ]; then
         cat "$_err" >&2
         cat "$_err"
+        echo "FAIL — claim-many refused (rc=$_rc)"
         exit "$_rc"
     fi
     _tmp="$DB.edit.$$"
@@ -514,6 +535,7 @@ cmd_claim_many() { # session note id1 [id2 ...]
     _cnt=$(wc -l < "$_plan" | tr -d ' ')
     commit_db
     echo "CLAIMED-MANY: $_cnt todo action(s) by $_s at $_t"
+    echo "PASS — claimed $_cnt todo action(s) by $_s"
 }
 
 cmd_heartbeat() {
@@ -521,10 +543,11 @@ cmd_heartbeat() {
     valid_todo_id "$1" && valid_session_id "$2" || die "bad id"
     lock; load_current "$1"
     if [ "$C_STATE" != working ] || [ "$C_SESSION" != "$2" ]; then
-        echo "REFUSED: todo $1 is not claimed as working by $2 (state=$C_STATE session=$C_SESSION)"; exit 3
+        echo "FAIL — REFUSED: todo $1 is not claimed as working by $2 (state=$C_STATE session=$C_SESSION)"; exit 3
     fi
     _t=$(now_iso); set_heartbeat "$1" "$2" "$_t"; commit_db
     echo "HEARTBEAT: todo $1 $2 at $_t"
+    echo "PASS — heartbeat refreshed for todo $1 ($2)"
 }
 
 cmd_heartbeat_session() {
@@ -567,13 +590,14 @@ cmd_heartbeat_session() {
     mv "$_tmp" "$DB"
     commit_db
     echo "HEARTBEAT-SESSION: $_n active claim(s) refreshed for $1 at $_t"
+    echo "PASS — refreshed $_n active todo claim(s) for $1"
 }
 
 finish() { # todo_id session newstate main_status note
     valid_todo_id "$1" && valid_session_id "$2" || die "bad id"
     lock; load_current "$1"
     if [ "$C_STATE" != working ] || [ "$C_SESSION" != "$2" ]; then
-        echo "REFUSED: todo $1 is not claimed as working by $2 (state=$C_STATE session=$C_SESSION)"; exit 3
+        echo "FAIL — REFUSED: todo $1 is not claimed as working by $2 (state=$C_STATE session=$C_SESSION)"; exit 3
     fi
     _t=$(now_iso); _prev="${C_PREV:-open}"
     _st="$4"; [ -n "$_st" ] || _st="$_prev"
@@ -581,6 +605,7 @@ finish() { # todo_id session newstate main_status note
     set_main_status "$1" "$_st"
     commit_db
     echo "$(printf '%s' "$3" | tr 'a-z' 'A-Z'): todo $1 by $2 at $_t (status $_st)"
+    echo "PASS — $3 completed for todo $1 ($2)"
 }
 cmd_release() { [ $# -ge 2 ] || die "usage: release <todo_id> <session_id>"; finish "$1" "$2" released "" "released"; }
 
@@ -640,6 +665,7 @@ cmd_release_many() { # session id1 [id2 ...]
     if [ "$_rc" -ne 0 ]; then
         cat "$_err" >&2
         cat "$_err"
+        echo "FAIL — release-many refused (rc=$_rc)"
         exit "$_rc"
     fi
     _tmp="$DB.edit.$$"
@@ -676,6 +702,7 @@ cmd_release_many() { # session id1 [id2 ...]
     _cnt=$(wc -l < "$_plan" | tr -d ' ')
     commit_db
     echo "RELEASED-MANY: $_cnt todo(s) by $_s at $_t"
+    echo "PASS — released $_cnt todo(s) by $_s"
 }
 
 cmd_done() {
@@ -710,14 +737,14 @@ cmd_check() {
     case "$_main" in
         in_progress|working)
             if [ "$C_STATE" != working ] || [ -z "$C_SESSION" ] || [ "$(to_epoch "$C_CLAIMED")" = 0 ]; then
-                echo "CHECK FAIL: todo $1 status=$_main requires active working claim"; return 1
+                echo "FAIL — CHECK FAIL: todo $1 status=$_main requires active working claim"; return 1
             fi
-            echo "CHECK PASS: todo $1 status=$_main session=$C_SESSION since=$C_CLAIMED"; return 0 ;;
+            echo "PASS — CHECK PASS: todo $1 status=$_main session=$C_SESSION since=$C_CLAIMED"; return 0 ;;
         *)
             if [ "$C_STATE" = working ]; then
-                echo "CHECK PASS: todo $1 status=$_main session=$C_SESSION since=$C_CLAIMED"
+                echo "PASS — CHECK PASS: todo $1 status=$_main session=$C_SESSION since=$C_CLAIMED"
             else
-                echo "CHECK PASS: todo $1 status=$_main (no active owner required)"
+                echo "PASS — CHECK PASS: todo $1 status=$_main (no active owner required)"
             fi
             return 0 ;;
     esac
@@ -729,12 +756,18 @@ cmd_status() {
     load_current "$1"
     _flag=''; [ "$C_STALE" = 1 ] && _flag=' STALE'; [ "$C_LIVE" = 1 ] && _flag=' live'
     _main=$(main_status "$1")
-    if [ "$C_STATE" = none ]; then echo "$1: state=none status=$_main"; return 0; fi
-    echo "$1: state=$C_STATE session=$C_SESSION claimed_at=$C_CLAIMED heartbeat_at=$C_HB prev_status=$C_PREV note=\"$C_NOTE\"$_flag status=$_main"
+    if [ "$C_STATE" = none ]; then
+        echo "$1: state=none status=$_main"
+    else
+        echo "$1: state=$C_STATE session=$C_SESSION claimed_at=$C_CLAIMED heartbeat_at=$C_HB prev_status=$C_PREV note=\"$C_NOTE\"$_flag status=$_main"
+    fi
+    [ "${_TODO_CLAIM_SUPPRESS_PASS:-0}" = 1 ] || echo "PASS — status checked for todo $1"
+    return 0
 }
 
 cmd_list_active() {
     _now_epoch=$(to_epoch "$(now_iso)")
+    _list_tmp=$(mktemp "${TMPDIR:-/tmp}/todo-claim-list.XXXXXX") || die "mktemp failed"
     awk -v now_ep="$_now_epoch" -v max_age="$MAX_AGE_S" "$AWKLIB"'
     /^todo_work_claims \|/ { t = 1; next }
     t && (/^$/ || /^[A-Za-z_][A-Za-z0-9_]* [|]/) { t = 0 }
@@ -765,7 +798,11 @@ cmd_list_active() {
                 printf "%s session=%s since=%s heartbeat=%s %s\n", tid, se[tid, h], cl[tid, h], last, fl
             }
         }
-    }' "$DB" | LC_ALL=C sort -n
+    }' "$DB" | LC_ALL=C sort -n > "$_list_tmp" || { rm -f "$_list_tmp"; die "failed to list active claims"; }
+    cat "$_list_tmp"
+    _active_cnt=$(wc -l < "$_list_tmp" | tr -d ' ')
+    rm -f "$_list_tmp"
+    echo "PASS — ${TOTAL_MAIN_ROWS:-1} todo row(s) checked, $_active_cnt active claim(s)"
 }
 
 reap_candidates() {
@@ -816,7 +853,11 @@ cmd_reap() {
         fi
     done
     if [ "$_report" != 1 ] && [ "$_n" -gt 0 ]; then commit_db; fi
+    _rows=${TOTAL_MAIN_ROWS:-0}
+    [ "$_rows" -gt 0 ] || _rows=$(count_main_rows) || die "cannot count todo rows in $DB"
+    [ "$_rows" -gt 0 ] || die "nothing was checked (0 todo rows in $DB)"
     echo "reap: $_n abandoned working todo(s)"
+    echo "PASS — $_rows todo row(s) checked, $_n abandoned working todo(s)"
     return 0
 }
 
@@ -841,14 +882,15 @@ cmd_show() {
         '') die "show requires --intent for_working|not_for_working" ;;
         *) die "bad --intent '$_intent' (use for_working or not_for_working)" ;;
     esac
-    [ -n "$(main_status "$_id")" ] || { echo "ERROR: unknown todo $_id" >&2; exit 4; }
+    [ -n "$(main_status "$_id")" ] || { echo "ERROR: unknown todo $_id" >&2; echo "ERROR — unknown todo $_id"; exit 4; }
     if [ "$_intent" = for_working ] || [ "$_intent" = for_fixing ]; then
         cmd_claim "$_id" "$_s" "$_n" || exit $?
     fi
     echo "== main row =="
     awk -v id="$_id" "$AWKLIB"'/^todos \|/ { t = 1; next } t && (/^$/ || /^[A-Za-z_][A-Za-z0-9_]* [|]/) { t = 0 } t && /^[ \t]*[^ \t#\r]/ && rowid($0) == id { print; exit }' "$DB"
     echo "== claim =="
-    cmd_status "$_id"
+    _TODO_CLAIM_SUPPRESS_PASS=1 cmd_status "$_id"
+    echo "PASS — show todo $_id completed ($_intent)"
 }
 
 # --- selftest --------------------------------------------------------------
@@ -900,8 +942,8 @@ FX
     chk "reap reverts stale 40" "REAPED: todo 40 reverted to open" "$(TODO_CLAIM_TEST_NOW=2026-12-13T03:00:00Z run reap)"
     chk "40 back to open" "status=open" "$(run status 40)"
     rm -rf "$_d"
-    if [ "$_fails" -eq 0 ]; then echo "todo-claim selftest PASS"; exit 0; fi
-    echo "todo-claim selftest FAIL ($_fails)"; exit 1
+    if [ "$_fails" -eq 0 ]; then echo "PASS — todo-claim selftest verified"; exit 0; fi
+    echo "FAIL — todo-claim selftest failed ($_fails)"; exit 1
 }
 
 dispatch() {
@@ -924,6 +966,19 @@ dispatch() {
         *) die "unknown command '$_cmd'" ;;
     esac
 }
+
+case "${1:-}" in
+    --root)
+        [ $# -ge 2 ] || die "missing --root value"
+        ROOT=$2
+        DB="${TODO_CLAIM_DB:-$ROOT/doc/08_tracking/todo/todo_db.sdn}"
+        shift 2 ;;
+    --root=*)
+        ROOT=${1#--root=}
+        [ -n "$ROOT" ] || die "empty --root value"
+        DB="${TODO_CLAIM_DB:-$ROOT/doc/08_tracking/todo/todo_db.sdn}"
+        shift ;;
+esac
 
 [ "${1:-}" = "--selftest" ] && selftest
 init_db

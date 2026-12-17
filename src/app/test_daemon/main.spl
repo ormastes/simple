@@ -2,7 +2,7 @@
 
 use std.sffi.cli_args.{cli_get_args}
 use app.io.process_ops.{process_run, process_run_bounded}
-use app.test_daemon.light_protocol.{ensure_daemon_at, light_atomic_publish, light_lock_break_stale, light_lock_pid, lock_alive_at, timeout_verdict_line}
+use app.test_daemon.light_protocol.{ensure_daemon_at, light_atomic_publish, light_lock_break_stale, light_lock_pid, lock_alive_at, timeout_verdict_line, light_daemon_record_poll_backoff_ms}
 
 use std.io_runtime.{dir_create_all}
 use std.io_runtime.{file_exists}
@@ -174,14 +174,22 @@ fn cli_test_daemon_stop() -> i64:
         print "Test daemon: not running"
         return 0
     file_write(LIGHT_STOP, "stop")
+    val stop_deadline = time_now_unix_micros() + 2000000
     var waits = 0
-    while waits < 40:
+    while true:
         if not daemon_lock_alive():
             val stale_pid = daemon_pid()
             light_lock_break_stale(LIGHT_LOCK, LIGHT_BINARY, stale_pid, \p: daemon_pid_alive(p))
             print "Test daemon stopped"
             return 0
-        thread_sleep(50)
+        val remaining = stop_deadline - time_now_unix_micros()
+        if remaining <= 0:
+            break
+        val step_ms = light_daemon_record_poll_backoff_ms(waits)
+        val rem_ms = (remaining + 999) / 1000
+        val sleep_ms = if rem_ms < step_ms: rem_ms else: step_ms
+        if sleep_ms > 0:
+            thread_sleep(sleep_ms)
         waits = waits + 1
     print "Failed to stop test daemon"
     1
@@ -224,12 +232,21 @@ fn cli_test_daemon_run(args: [text], clean: bool) -> i64:
     file_delete(resp_path)
     atomic_write_text(req_path, path)
     val deadline = time_now_unix_micros() + 600000000
+    var poll_round = 0
     while time_now_unix_micros() < deadline:
         if file_exists(resp_path):
             val content = read_file_text(resp_path)
             file_delete(resp_path)
             return print_response(content)
-        thread_sleep(100)
+        val remaining = deadline - time_now_unix_micros()
+        if remaining <= 0:
+            break
+        val step_ms = light_daemon_record_poll_backoff_ms(poll_round)
+        val rem_ms = (remaining + 999) / 1000
+        val sleep_ms = if rem_ms < step_ms: rem_ms else: step_ms
+        if sleep_ms > 0:
+            thread_sleep(sleep_ms)
+        poll_round = poll_round + 1
     print "ERROR: test daemon timed out: {path}"
     print "ERROR: no response from the light daemon within 600000ms."
     print "ERROR: if EVERY spec reports this, the lock at {LIGHT_LOCK} is stale/wedged; fix: rm -rf {LIGHT_DAEMON_DIR}"

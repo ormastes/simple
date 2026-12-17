@@ -897,8 +897,19 @@ impl Lowerer {
         // guard: its view `let` goes there once the tail is known to use it.
         let mut views = Vec::new();
         let guarded_depth = ctx.presence_guarded.len();
+        // Owner of the next statement, named by a statement-owner marker
+        // (only present in a JIT-synthesized entry `main`, before an imported
+        // module's top-level statement). jit_imported_toplevel_statement_reads_entry_import_binding_2026-12-16.
+        let mut statement_owner: Option<String> = None;
         for (index, node) in block.statements.iter().enumerate() {
-            stmts.extend(self.lower_node(node, ctx)?);
+            if let Some(owner) = crate::interpreter::flatten_statement_owner_marker(node) {
+                statement_owner = Some(owner.to_string());
+                continue;
+            }
+            match statement_owner.take() {
+                Some(owner) => stmts.extend(self.lower_node_as_owner(node, owner, ctx)?),
+                None => stmts.extend(self.lower_node(node, ctx)?),
+            }
             let guards = presence_after_if_subjects(node);
             if !guards.is_empty() {
                 // A name the `if` itself reassigns (in any branch) is not proven.
@@ -926,6 +937,18 @@ impl Lowerer {
         ctx.local_map = saved_local_map;
 
         Ok(stmts)
+    }
+
+    /// Lower `node` as code of module `owner`: names and type names resolve
+    /// through that owner, as in a function the module declared. Both are
+    /// restored afterwards, also on error.
+    fn lower_node_as_owner(&mut self, node: &Node, owner: String, ctx: &mut FunctionContext) -> LowerResult<Vec<HirStmt>> {
+        let previous_owner = std::mem::replace(&mut self.current_function_owner, Some(owner));
+        let previous_scope = self.enter_flatten_struct_scope();
+        let result = self.lower_node(node, ctx);
+        self.module.types.replace_scope_aliases(previous_scope);
+        self.current_function_owner = previous_owner;
+        result
     }
 
     /// `let <view>: T? = rt_unwrap_or_self(<subject>)` for a narrowed name

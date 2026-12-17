@@ -1,0 +1,48 @@
+"""
+# Prevention spec for receiver_copy_write_warning_gaps_2026-12-15
+
+Ensures all four W_RECEIVER_COPY_WRITE paths remain wired across HIR lowering
+and tldr serialization via `compiler.hir.hir_lowering.receiver_copy_write`:
+- `mut` parameter positions recorded in `types.spl`, `call_arity.spl`, & `module_declarations_bootstrap.spl`
+- `MethodCall` & `Call` arms in `expression_core.spl` invoke `flag_immutable_receiver_method_call`
+  and `flag_immutable_receiver_call_symbol_args`
+- `statements.spl` calls `receiver_copy_write_is_bare_self_assign`
+- `tldr_function_header_v1.spl` calls `receiver_copy_write_tldr_requires_body`
+  and `module_import_registration.spl` preserves imported `receiver_copy_mutable_method_keys`.
+"""
+# @req REQ-SSPEC-UNIT
+use std.spec.*
+use std.nogc_sync_mut.io.file_ops.{file_read}
+
+fn source_of(path: text) -> text:
+    (file_read(path) ?? "").replace("\r\n", "\n")
+
+describe "W_RECEIVER_COPY_WRITE warning gaps prevention":
+    it "keeps mut-param tracking and MethodCall/Call checks wired":
+        # @req REQ-SSPEC-UNIT
+        val types_src = source_of("src/compiler/20.hir/hir_lowering/types.spl")
+        expect(types_src).to_contain("receiver_copy_write_mut_param_indices")
+        val arity = source_of("src/compiler/20.hir/hir_lowering/_Expressions/call_arity.spl")
+        expect(arity).to_contain("record_fn_receiver_copy_metadata")
+        expect(arity).to_contain("record_surface_receiver_copy_metadata")
+        expect(arity).to_contain("p.is_mutable or p.is_mut_ref")
+        val boot = source_of("src/compiler/20.hir/hir_lowering/_Items/module_declarations_bootstrap.spl")
+        expect(boot).to_contain("self.record_fn_receiver_copy_metadata(declared_function.id, fn_decl, false)")
+        val expr = source_of("src/compiler/20.hir/hir_lowering/_Expressions/expression_core.spl")
+        expect(expr).to_contain("flag_immutable_receiver_method_call")
+        expect(expr).to_contain("flag_immutable_receiver_call_symbol_args")
+        expect(expr).to_contain("receiver_copy_mutable_method_symbols")
+        expect(expr).to_contain("MethodResolution.FreeFunction(")
+        expect(expr).to_contain("self.symbols.lookup(method_name)")
+
+        val rcw = source_of("src/compiler/20.hir/hir_lowering/receiver_copy_write.spl")
+        expect(rcw).to_contain("if root_kind == \"self\":")
+
+    it "keeps self-reassignment, imported method keys, and tldr free me fn guard":
+        # @req REQ-SSPEC-UNIT
+        val stmts = source_of("src/compiler/20.hir/hir_lowering/statements.spl")
+        expect(stmts).to_contain("receiver_copy_write_is_bare_self_assign")
+        val imp = source_of("src/compiler/20.hir/hir_lowering/_Items/module_import_registration.spl")
+        expect(imp).to_contain("self.receiver_copy_mutable_method_keys[")
+        val tldr = source_of("src/compiler/20.hir/archive/tldr_function_header_v1.spl")
+        expect(tldr).to_contain("receiver_copy_write_tldr_requires_body(")

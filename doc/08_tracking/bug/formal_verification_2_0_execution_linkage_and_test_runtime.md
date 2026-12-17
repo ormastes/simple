@@ -151,3 +151,47 @@ Shard `doc/08_tracking/bug/db/formal_verification_2_0_execution_linkage_and_test
 ## Update 2026-12-08 (ARM64 Linux, lane a3-2)
 
 - Re-checked on ARM64 Linux (`thor`, HEAD `4892c7549c3`): `bin/release/` absent, `bin/local/simple` is Rust bootstrap seed (`f900ca27a8`), and `lean`, `nanoda`, `lean4export` are absent on PATH. FV 2.0 Gates 4-5 remain `open`.
+
+
+---
+
+## 2026-12-16 — Plan 3 SPipe vs Simple Ownership Split & Stage-4 (`rc.71`) Execution Linkage Verification
+
+**Disposition:** **KEEP OPEN** (`status = open`) — Reusable typed evidence-receipt and independent-replay linkage hardened and verified on Stage-4 `rc.71`, while external Gate 4–5 host toolchain (`lean4export`/`nanoda`) and SimpleOS/Sail RV32 runtime integration remain blocked.
+
+### Explicit Ownership Split (Plan 3: SPipe vs Simple Runtime Integration)
+
+1. **Reusable Typed Evidence Linkage (SPipe / `testing.spipe` scope — Owned & Verified Here):**
+   - `src/compiler/00.common/assurance/replay_receipt.spl` (`root_owner_ref`), `formal_receipt.spl`, `evidence_receipt.spl`, `scoped_verification.spl`, `verified_release_gate.spl`, `formal_delivery_gates.spl`, `nat_normalizer_receipt.spl`, `proof_dag.spl`, `trust_audit.spl`, `flight_rules.spl`, `sha512_integrity_receipt.spl`
+   - `src/compiler/90.tools/verify/replay_runner.spl`, `replay_authority.spl`, `formal_gate_collectors.spl`, `formal_product_gate_collectors.spl`, `formal_os_hardware_gate_collectors.spl`
+   - `src/app/verify/independent_replay_adapter.spl`, `release_bundle_loader.spl`, `release_signature.spl`, `release_signer_policy.spl`
+   - Scope: fail-closed rejection of `seed`/`bootstrap`/`untrusted` tool versions and compiler passes, binding `SourceRefined`/`BackendRefined`/`ArtifactVerified` receipts to artifact/replay/trust-manifest/compiler-certificate hashes, rejecting `promotes_to_artifact_verified` escalation in scoped receipts, preserving pinned-authority diagnostics in replay runners, and Stage-4 `rc.71` self-hosted interpreter compatibility.
+2. **Simple Runtime & External Proof Toolchain Integration (SimpleOS / Hardware / Lean Host Scope — Remaining Open Blockers):**
+   - External host proof-checking chain (`lean`/`lake`/`leanchecker`/`lean4export`/`nanoda`) with signed canonical replay authority policy and pinned executable byte hashes (Gates 4–5).
+   - Generated RV32I Sail ADD equivalence and SimpleOS vertical-slice runtime execution integration (`src/app/verify/riscv_add_formal_bundle.spl`, `src/app/verify/rv64_product_evidence_runner.spl`).
+
+### Stage-4 `rc.71` (`3cc67ee38ab1fdf46576b671f47ae6fa429f18d30dd8dc2dacc66ff4490b183f`) Verification Summary (`IMPL_SHA=aca07bd853cda88de7f255b78f59c4766d8a4b2f`)
+
+- **Leaf specs passing cleanly under `simple.exe run <spec> --mode=interpreter` (`SIMPLE_LIB=<worktree>/src`):**
+  - `test/01_unit/compiler/assurance/formal_execution_linkage_boundary_spec.spl`: **37/37 assertions PASS** (`215.10s` after final `None` fix; includes `~77s` Stage-4 121-module HIR/SCV startup + interpreted SHA-256 fallback)
+  - `test/01_unit/compiler/assurance/formal_receipt_spec.spl`: **11/11 PASS** (`298.22s` after final revert)
+  - `test/01_unit/compiler/common/assurance/evidence_receipt_spec.spl`: **12/12 PASS** (`106.66s` after final `None` fix)
+  - `test/01_unit/compiler/assurance/formal_status_spec.spl`: **4/4 PASS** (`108.74s`)
+  - `test/01_unit/compiler/assurance/scoped_verification_spec.spl`: **4/4 PASS** (`115.71s`)
+  - `test/01_unit/compiler/assurance/formal_delivery_gates_spec.spl`: **6/6 PASS** (`477.81s`)
+  - `test/01_unit/compiler/assurance/verified_release_gate_spec.spl`: **12/12 PASS** (`1150.09s`)
+  - `test/01_unit/compiler/assurance/formal_interfaces_spec.spl`: **7/7 PASS** (`110.21s`)
+  - `test/01_unit/compiler/assurance/nat_normalizer_receipt_spec.spl`: **5/5 PASS** (`200.16s`)
+  - `test/01_unit/compiler/assurance/proof_dag_spec.spl`: **13/13 PASS** (`258.45s`)
+  - `test/01_unit/compiler/assurance/dynamic_composition_spec.spl`: **5/5 PASS** (`103.19s`)
+  - `test/01_unit/compiler/verification/trust_audit_spec.spl`: **11/11 PASS** (`162.47s`)
+  - `test/01_unit/compiler/verification/formal_gate_collectors_spec.spl`: **9/9 PASS** (`1071.78s`)
+- **Pre-existing HEAD / sparse-worktree spec findings (explicitly reported):**
+  - `replay_receipt_spec.spl`: 12/13 pass; test 11 expects stale source literal `"FV2-FRESH-LEAN-KERNEL-ACCEPTED"` removed by PR #13948 (`2c9193f16d5`).
+  - `independent_replay_adapter_spec.spl`: 3/4 pass; test 4 expects stale source literal `file_hash_sha256(artifact_path) != artifact_hash` replaced on HEAD by `_sha256_matches`.
+  - `plan8_fv2_property_bindings_spec.spl`: test 2 passes; test 1 checks `doc/03_plan/...` files outside sparse checkout.
+  - `replay_authority_spec.spl`, `fv2_wave6_orchestrator_spec.spl`: blocked by sparse checkout excluding `test/fixtures/replay_authority/*` and `src/app/io/mod.spl`.
+  - `sha512_integrity_receipt_spec.spl`: fails in stdlib `src/lib/common/crypto/sha512.spl` (`invalid operands for bitwise op=16: left=unknown right=i64`).
+- **Red/Green production mutations (`src/compiler/00.common/assurance/`):**
+  1. Weakened `_replay_version_allowed_v1` in `replay_receipt.spl` to accept `seed`/`bootstrap`/`untrusted` versions -> caught **RED** by `formal_execution_linkage_boundary_spec.spl` (`passed=30 failed=7`), reverted cleanly.
+  2. Weakened `permits_closed_verified_release` in `formal_receipt.spl` to skip `binds_independent_replay` and `reusable_for` -> caught **RED** by both `formal_execution_linkage_boundary_spec.spl` (`passed=35 failed=2`) and `formal_receipt_spec.spl` (`10/11`, `it requires the verified profile and a closed matching trust manifest ... FAILED`), reverted cleanly, then both re-verified **GREEN** (`37/37` and `11/11`).
