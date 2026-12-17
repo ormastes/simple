@@ -11,7 +11,8 @@
 
 use compiler.hir.frozen_provider_mmap_v1.{
     FPT2_VERSION_V1,
-    FrozenProviderMmapPortV1, FrozenProviderMappedHandleV1
+    FrozenProviderMmapPortV1, FrozenProviderMappedHandleV1,
+    frozen_provider_mmap_detach_v1
 }
 use compiler.hir.frozen_provider_table_v1.{
     FPT_DECL_FN, FPT_DECL_STRUCT, FPT_DECL_CLASS, FPT_DECL_ENUM,
@@ -20,6 +21,8 @@ use compiler.hir.frozen_provider_table_v1.{
     Fpt2TypeNodeInputV1, Fpt2LayoutNodeInputV1,
     Fpt2ModuleDirectoryEntryV1, Fpt2ResolvedDeclV1,
     ImporterBindingOverlayV1,
+    frozen_provider_fpt2_attach_artifact_v1,
+    frozen_provider_fpt2_probe_generation_v1,
     frozen_provider_fpt2_lookup_module_v1,
     frozen_provider_fpt2_lookup_decl_v1,
     frozen_provider_fpt2_module_layout_names_v1
@@ -161,6 +164,54 @@ pub fn mir_frozen_provider_port_attach_handle_v1(
         fpt2_slab_misses: port.fpt2_slab_misses,
         inline_body_loads: port.inline_body_loads
     )
+
+# Attach an FPT2 slab directly onto `port` using its configured `mmap_port`.
+# reason: generation and verify_trailer configure fail-closed FPT2 slab attachment
+@allow(primitive_api)
+pub fn mir_frozen_provider_port_attach_slab_v1(
+    port: MirFrozenProviderPortV1,
+    root_dir: text,
+    rel_path: text,
+    pack_id: text,
+    generation: i64,
+    content_digest: text = "",
+    verify_trailer: bool = true
+) -> Result<MirFrozenProviderPortV1, text>:
+    if root_dir == "" or rel_path == "" or pack_id == "" or generation <= 0:
+        return Err("invalid-attach-args")
+    for existing in port.slab_handles:
+        if (existing.open and existing.backing_path == rel_path and
+                existing.generation == generation and
+                (content_digest == "" or existing.content_digest == content_digest)):
+            return Ok(port)
+    val att = frozen_provider_fpt2_attach_artifact_v1(
+        port.mmap_port, root_dir, rel_path, pack_id, generation, content_digest, verify_trailer)
+    if att.is_err():
+        return Err(att.unwrap_err())
+    match att.unwrap().mapped_handle:
+        case None:
+            Err("fpt2-handle-missing")
+        case Some(handle):
+            for existing in port.slab_handles:
+                if (existing.backing_path == handle.backing_path and
+                        existing.content_digest == handle.content_digest and
+                        existing.generation == handle.generation):
+                    _ = frozen_provider_mmap_detach_v1(port.mmap_port, handle)
+                    return Ok(port)
+            Ok(mir_frozen_provider_port_attach_handle_v1(port, handle))
+
+# Probe and attach `<slab_root>/<rel_path>` (default `provider.fpt2`) read-only via `mmap_port`.
+# reason: verify_trailer configures SHA-256 trailer check on attach
+@allow(primitive_api)
+pub fn mir_frozen_provider_port_attach_provider_slab_v1(
+    port: MirFrozenProviderPortV1,
+    slab_root: text,
+    rel_path: text = "provider.fpt2",
+    verify_trailer: bool = true
+) -> Result<MirFrozenProviderPortV1, text>:
+    val gen = frozen_provider_fpt2_probe_generation_v1(port.mmap_port, slab_root, rel_path)?
+    mir_frozen_provider_port_attach_slab_v1(
+        port, slab_root, rel_path, rel_path, gen, "", verify_trailer)
 
 pub fn mir_frozen_provider_port_attach_overlay_v1(
     port: MirFrozenProviderPortV1,
@@ -370,7 +421,8 @@ pub fn mir_frozen_provider_port_stats_sdn_v1(port: MirFrozenProviderPortV1) -> t
 export MirFrozenProviderLayoutSummaryV1, MirFrozenProviderPortV1
 export MirFrozenProviderDeclQueryV1, MirFrozenProviderLayoutQueryV1
 export mir_frozen_provider_port_inactive_v1, mir_frozen_provider_port_new_v1
-export mir_frozen_provider_port_attach_handle_v1, mir_frozen_provider_port_attach_overlay_v1
+export mir_frozen_provider_port_attach_handle_v1, mir_frozen_provider_port_attach_slab_v1
+export mir_frozen_provider_port_attach_provider_slab_v1, mir_frozen_provider_port_attach_overlay_v1
 export mir_frozen_provider_port_lookup_module_v1, mir_frozen_provider_port_lookup_decl_v1
 export mir_frozen_provider_layout_from_decl_v1, mir_frozen_provider_port_lookup_layout_v1
 export mir_frozen_provider_port_module_layout_names_v1
