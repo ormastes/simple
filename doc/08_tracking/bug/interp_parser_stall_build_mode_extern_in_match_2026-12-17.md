@@ -1,6 +1,6 @@
 # Interpreted core parser stalls (~7.5 GB) on `build_mode.spl` (extern fn inside a match arm) (2026-12-17)
 
-Status: OPEN
+Status: RESOLVED (verified on `origin/release/1.0.0`, regression spec added)
 
 ## Symptom
 Running the core parser under the interpreter stalls and grows to ~7.5 GB RSS
@@ -28,3 +28,16 @@ never advances the token cursor).
 Either a clean parse or a bounded parse error; never unbounded growth. Fix at the
 parser (advance or reject on `extern` in statement position), or hoist the extern
 to module level as a stopgap only if the parser fix is deferred.
+
+## Resolution (2026-12-17)
+No longer reproduces on `origin/release/1.0.0` (after `9ac303ece34` switched
+`CoreLexer` to in-place advance per token, eliminating quadratic per-token
+`source_chars` array copies in the core parser):
+- `src/app/check/parse_tree_main.spl` on `src/compiler/80.driver/build_mode.spl`
+  returns `PARSE-OK` / `PARSE-DONE 1` (`rc=0`, `3.5s` via seed, `8.8s` via
+  `bin/simple.exe`).
+- `src/app/check/parse_tree_main.spl` across all 231 files in
+  `src/compiler/80.driver/*.spl` returns `PARSE-DONE 231` (`rc=0`, `8.6s`).
+- Added regression spec `test/01_unit/compiler/frontend/nested_extern_in_match_spec.spl`
+  covering both the minimal nested `extern fn` inside a `match` arm and
+  `src/compiler/80.driver/build_mode.spl` via `parse_module_silent_checked`.

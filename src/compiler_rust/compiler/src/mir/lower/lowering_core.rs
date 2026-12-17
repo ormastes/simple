@@ -607,6 +607,9 @@ pub struct MirLowerer<'a> {
     pub(super) extern_fn_name_set: HashSet<String>,
     /// Types of HIR globals, used to recover method calls parsed as `GLOBAL.method`.
     pub(super) global_types: HashMap<String, TypeId>,
+    /// Globals proven to be compile-time immutable primitives (scalars, strings,
+    /// function items, or typed buffer-free arrays) for put-back global-escape checks.
+    pub(super) const_primitive_globals: HashSet<String>,
     /// Function-typed globals whose calls must load the stored closure value.
     pub(super) function_value_globals: HashSet<String>,
     /// Singleton instance cache for DI (impl_type -> VReg)
@@ -836,6 +839,7 @@ impl<'a> MirLowerer<'a> {
             private_dup_overloads: HashMap::new(),
             extern_fn_name_set: HashSet::new(),
             global_types: HashMap::new(),
+            const_primitive_globals: HashSet::new(),
             function_value_globals: HashSet::new(),
             singleton_cache: HashMap::new(),
             dependency_graph: crate::di::DependencyGraph::default(),
@@ -964,6 +968,7 @@ impl<'a> MirLowerer<'a> {
             private_dup_overloads: HashMap::new(),
             extern_fn_name_set: HashSet::new(),
             global_types: HashMap::new(),
+            const_primitive_globals: HashSet::new(),
             function_value_globals: HashSet::new(),
             singleton_cache: HashMap::new(),
             dependency_graph: crate::di::DependencyGraph::default(),
@@ -3810,6 +3815,20 @@ impl<'a> MirLowerer<'a> {
             self.hir_functions_by_name.insert(func.name.clone(), func.clone());
         }
         self.global_types = hir.globals.iter().map(|(name, ty)| (name.clone(), *ty)).collect();
+        self.const_primitive_globals = hir
+            .immutable_globals
+            .iter()
+            .filter(|name| {
+                hir.global_init_values.contains_key(*name)
+                    || hir.global_init_strings.contains_key(*name)
+                    || hir.global_init_functions.contains_key(*name)
+                    || hir.global_init_arrays.get(*name).is_some_and(|arr| {
+                        arr.element_type != TypeId::ANY
+                            && super::stored_array_copy::holds_no_buffer(&hir.types, arr.element_type, 0)
+                    })
+            })
+            .cloned()
+            .collect();
         self.function_value_globals = hir.global_init_functions.keys().cloned().collect();
         self.singleton_cache.clear(); // Clear singleton cache for each module
         self.dependency_graph = crate::di::DependencyGraph::default(); // Reset dependency graph per module (#1009)

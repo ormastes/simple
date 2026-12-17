@@ -1,0 +1,45 @@
+# Tracks: doc/08_tracking/bug/db/interpreter_imported_toplevel_if_assignment_not_visible_to_module_fn_2026-12-16.sdn
+# @req REQ-SSPEC-UNIT
+"""
+## Purpose and audience
+
+Prevention spec for
+`interpreter_imported_toplevel_if_assignment_not_visible_to_module_fn_2026-12-16`:
+covers compound top-level `if`, `while` (with `break` and colliding `val X`),
+`for` (`+=` and `.push`), and same-name `var hits` isolation across imported
+modules under `SIMPLE_EXECUTION_MODE=interpret`, plus strict JIT parity on the
+single-module `if` case.
+"""
+
+use std.spec.*
+use std.io_runtime.{env_get, cwd_process}
+use app.io.process_ops.{process_run_timeout}
+
+fn simple_binary() -> text:
+    var configured = env_get("SIMPLE_BIN") ?? ""
+    if configured == "":
+        configured = env_get("SIMPLE_BINARY") ?? ""
+    if configured == "":
+        configured = "bin/simple"
+    if configured.starts_with("/"):
+        return configured
+    cwd_process() + "/" + configured
+
+fn run_script(file_name: text, env_prefix: text) -> (text, text, i64):
+    val script = "SIMPLE_RUST_SEED_WARNING=0 " + env_prefix + " '" + simple_binary() + "' run test/fixtures/interp_imported_toplevel_compound_assign/" + file_name
+    process_run_timeout("sh", ["-c", script], 120000)
+
+describe "interpreter: imported top-level if/while/for compound assignments":
+    it "preserves if/while/for updates and same-name isolation in interpret mode":
+        val (stdout, stderr, code) = run_script("prev_main.spl", "SIMPLE_EXECUTION_MODE=interpret")
+        expect(code).to_equal(0)
+        expect(stdout.contains("X=1000 a_hits=107 b_w=2100 b_hits=15 b_log_len=3 hits=15")).to_equal(true)
+
+    it "matches strict JIT output on the imported if-assignment fixture":
+        val (interp_out, interp_err, interp_code) = run_script("repro_main.spl", "SIMPLE_EXECUTION_MODE=interpret")
+        val (jit_out, jit_err, jit_code) = run_script("repro_main.spl", "SIMPLE_EXECUTION_MODE=jit SIMPLE_JIT_STRICT=1")
+        expect(interp_code).to_equal(0)
+        expect(jit_code).to_equal(0)
+        expect(jit_err.contains("jit-bail")).to_equal(false)
+        expect(interp_out).to_equal(jit_out)
+        expect(interp_out.contains("hits 5")).to_equal(true)
