@@ -1946,8 +1946,10 @@ pub fn simple_web_layout_render_html_software_result_with_images(html: text, wid
     val own_rules = extract_css_vw(html, width, false)
     val rules = filter_rules_for_dom(own_rules, nodes)
     val child_index = build_child_index(nodes)
-    # Style gets at most 70% of the total budget.
-    _web_budget_rearm(render_start_us + budget_us * 7 / 10)
+    val post_parse_us = default_frame_clock().now_micros()
+    val rem_after_parse = if render_start_us + budget_us > post_parse_us: (render_start_us + budget_us) - post_parse_us else: 0
+    val style_slice = if resolved_budget_ms >= 2500 and (rem_after_parse * 6 / 10) < 1200000: 1200000 else: rem_after_parse * 6 / 10
+    _web_budget_rearm(post_parse_us + style_slice)
     var material_entries: [text] = ["", ""]
     var material_counts: [i64] = [0, 0]
     var cpu_material_nodes: [i32] = []
@@ -1956,8 +1958,11 @@ pub fn simple_web_layout_render_html_software_result_with_images(html: text, wid
         nodes, rules, child_index, false, true,
         material_entries, material_counts,
         cpu_material_nodes, solid_material_nodes, width, height)
-    # Layout always gets a slice up to 90%, even if style spent its whole 70%.
-    _web_budget_rearm(render_start_us + budget_us * 9 / 10)
+    # Layout always gets a guaranteed slice even if parse+style ran long.
+    val post_style_us = default_frame_clock().now_micros()
+    val rem_layout_target = post_parse_us + rem_after_parse * 85 / 100
+    val layout_deadline = if resolved_budget_ms >= 2500 and post_style_us + 800000 > rem_layout_target: post_style_us + 800000 else: rem_layout_target
+    _web_budget_rearm(layout_deadline)
     val node_count = nodes.len() as i32
     val empty_starts = empty_i32_lists(node_count)
     val empty_ends = empty_i32_lists(node_count)
@@ -1982,8 +1987,11 @@ pub fn simple_web_layout_render_html_software_result_with_images(html: text, wid
     )
     layout_set_images([])
     _simple_web_record_layout_hit_snapshot(html, width, height, nodes, boxes)
-    # Paint gets the final slice: the original full deadline.
-    _web_budget_rearm(render_start_us + budget_us)
+    # Paint always gets a slice after layout so the viewport is never blanked by parse/style time.
+    val post_layout_us = default_frame_clock().now_micros()
+    val rem_paint_target = post_parse_us + rem_after_parse
+    val paint_deadline = if resolved_budget_ms >= 2500 and post_layout_us + 700000 > rem_paint_target: post_layout_us + 700000 else: rem_paint_target
+    _web_budget_rearm(paint_deadline)
     val widget_mode = simple_web_layout_uses_legacy_widget_chrome(html)
     val base = _simple_web_layout_canvas_base(html, nodes, styles)
     var fb = browser_layout_framebuffer_filled(base, width, height)
