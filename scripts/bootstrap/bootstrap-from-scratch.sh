@@ -6292,6 +6292,7 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
     # own defaults.
     case "$(uname -s 2>/dev/null || :)" in
       MINGW*|MSYS*|CYGWIN*) stage2_tests_timeout_default=21600 ;;
+      Darwin) stage2_tests_timeout_default=4500 ;;
       *) stage2_tests_timeout_default=3600 ;;
     esac
     # Unscaled here; the whole-build plan below scales it by the worker fit.
@@ -6510,8 +6511,14 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
       # mirror stall. Size the per-row internal native-build timeout for the
       # host; callers may override. Published after the whole-build plan below,
       # scaled by its worker reduction (bootstrap_tree_rss_scaled_timeout).
+      # Darwin 24 GB hosts fit 1 HIR/MIR worker (scale=4) at ~0.71 modules/s over
+      # ~4469 modules (~870s setup + ~6300s HIR = ~7170s single uninterrupted pass),
+      # so 1800s->7200s fails on any retry
+      # (stage2_matrix_hir_worker_crash_and_internal_timeout_24gb_macos_2026-12-16);
+      # 3600s/4500s scale to 14400s/18000s at scale=4.
       case "$(uname -s 2>/dev/null || :)" in
         MINGW*|MSYS*|CYGWIN*) stage2_native_internal_default=14400 ;;
+        Darwin) stage2_native_internal_default=3600 ;;
         *) stage2_native_internal_default=1800 ;;
       esac
       # Canonical source-derived tests consume their admitted producer, as in
