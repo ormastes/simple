@@ -1,0 +1,180 @@
+# @cover src/app/traceability/capture_v1.spl 80%
+"""Unit tests for the host-portable pure-Simple capture_walk_v1 directory walker."""
+
+use std.spec.{describe, it, expect}
+use app.io.minimal_runtime_ops.{time_now_unix_micros}
+use app.traceability.capture_v1.{capture_walk_v1, TraceCaptureLimitsV1}
+use std.common.traceability.envelope_types_v1.{TraceCountLimitV1, TraceByteLimitV1}
+use std.nogc_sync_mut.env.platform.{get_temp_dir, is_windows}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_atomic_write}
+
+fn _make_walk_fixture() -> text:
+    val root = secure_temp_dir(get_temp_dir(), "trace-walk-").unwrap()
+    expect(dir_create_all(root + "/config")).to_equal(true)
+    expect(dir_create_all(root + "/src/app")).to_equal(true)
+    expect(dir_create_all(root + "/src/sub/deep")).to_equal(true)
+    expect(dir_create_all(root + "/doc")).to_equal(true)
+    expect(file_atomic_write(root + "/config/traceability.sdn", "traceability:\n")).to_equal(true)
+    expect(file_atomic_write(root + "/src/app/main.spl", "fn main(): 0\n")).to_equal(true)
+    expect(file_atomic_write(root + "/src/app/util.spl", "fn util(): 0\n")).to_equal(true)
+    expect(file_atomic_write(root + "/src/sub/deep/leaf.spl", "fn leaf(): 0\n")).to_equal(true)
+    expect(file_atomic_write(root + "/doc/readme.md", "# Doc\n")).to_equal(true)
+    root
+
+describe "capture_walk_v1 portable directory walk":
+    it "handles an empty workspace without config":
+        val empty = secure_temp_dir(get_temp_dir(), "trace-walk-empty-").unwrap()
+        val started = time_now_unix_micros()
+        val limits = TraceCaptureLimitsV1()
+
+        val cfg_probe = capture_walk_v1(empty, ["-maxdepth", "1", "-name", "config"], started, limits)
+        expect(cfg_probe.is_ok()).to_equal(true)
+        expect(cfg_probe.unwrap()).to_equal([])
+
+        val root_only = capture_walk_v1(empty, [], started, limits)
+        expect(root_only.is_ok()).to_equal(true)
+        expect(root_only.unwrap()).to_equal([empty])
+
+        val children_only = capture_walk_v1(empty, ["-mindepth", "1"], started, limits)
+        expect(children_only.is_ok()).to_equal(true)
+        expect(children_only.unwrap()).to_equal([])
+
+        val _removed = dir_remove_all(empty)
+
+    it "preserves maxdepth and mindepth semantics":
+        val root = _make_walk_fixture()
+        val started = time_now_unix_micros()
+        val limits = TraceCaptureLimitsV1()
+
+        val depth0 = capture_walk_v1(root, ["-maxdepth", "0"], started, limits)
+        expect(depth0.is_ok()).to_equal(true)
+        expect(depth0.unwrap()).to_equal([root])
+
+        val depth1 = capture_walk_v1(root, ["-maxdepth", "1"], started, limits)
+        expect(depth1.is_ok()).to_equal(true)
+        expect(depth1.unwrap()).to_equal([
+            root,
+            root + "/config",
+            root + "/doc",
+            root + "/src"
+        ])
+
+        val depth1_children = capture_walk_v1(root, ["-mindepth", "1", "-maxdepth", "1"], started, limits)
+        expect(depth1_children.is_ok()).to_equal(true)
+        expect(depth1_children.unwrap()).to_equal([
+            root + "/config",
+            root + "/doc",
+            root + "/src"
+        ])
+
+        val cfg_root = capture_walk_v1(root, ["-maxdepth", "1", "-name", "config"], started, limits)
+        expect(cfg_root.is_ok()).to_equal(true)
+        expect(cfg_root.unwrap()).to_equal([root + "/config"])
+
+        val cfg_file = capture_walk_v1(root + "/config", ["-maxdepth", "1", "-name", "traceability.sdn"], started, limits)
+        expect(cfg_file.is_ok()).to_equal(true)
+        expect(cfg_file.unwrap()).to_equal([root + "/config/traceability.sdn"])
+
+        val _removed = dir_remove_all(root)
+
+    it "filters by name glob patterns across nested directories":
+        val root = _make_walk_fixture()
+        val started = time_now_unix_micros()
+        val limits = TraceCaptureLimitsV1()
+
+        val spl_files = capture_walk_v1(root, ["-name", "*.spl"], started, limits)
+        expect(spl_files.is_ok()).to_equal(true)
+        expect(spl_files.unwrap()).to_equal([
+            root + "/src/app/main.spl",
+            root + "/src/app/util.spl",
+            root + "/src/sub/deep/leaf.spl"
+        ])
+
+        val question_match = capture_walk_v1(root, ["-name", "l?af.spl"], started, limits)
+        expect(question_match.is_ok()).to_equal(true)
+        expect(question_match.unwrap()).to_equal([root + "/src/sub/deep/leaf.spl"])
+
+        val class_match = capture_walk_v1(root, ["-name", "[mu]*.spl"], started, limits)
+        expect(class_match.is_ok()).to_equal(true)
+        expect(class_match.unwrap()).to_equal([
+            root + "/src/app/main.spl",
+            root + "/src/app/util.spl"
+        ])
+
+        val _removed = dir_remove_all(root)
+
+    it "filters by type f and type d deterministically":
+        val root = _make_walk_fixture()
+        val started = time_now_unix_micros()
+        val limits = TraceCaptureLimitsV1()
+
+        val files_only = capture_walk_v1(root, ["-type", "f"], started, limits)
+        expect(files_only.is_ok()).to_equal(true)
+        expect(files_only.unwrap()).to_equal([
+            root + "/config/traceability.sdn",
+            root + "/doc/readme.md",
+            root + "/src/app/main.spl",
+            root + "/src/app/util.spl",
+            root + "/src/sub/deep/leaf.spl"
+        ])
+
+        val dirs_only = capture_walk_v1(root, ["-type", "d"], started, limits)
+        expect(dirs_only.is_ok()).to_equal(true)
+        expect(dirs_only.unwrap()).to_equal([
+            root,
+            root + "/config",
+            root + "/doc",
+            root + "/src",
+            root + "/src/app",
+            root + "/src/sub",
+            root + "/src/sub/deep"
+        ])
+
+        val depth1_dirs = capture_walk_v1(root, ["-mindepth", "1", "-maxdepth", "1", "-type", "d"], started, limits)
+        expect(depth1_dirs.is_ok()).to_equal(true)
+        expect(depth1_dirs.unwrap()).to_equal([
+            root + "/config",
+            root + "/doc",
+            root + "/src"
+        ])
+
+        val _removed = dir_remove_all(root)
+
+    it "normalizes relative and trailing slash roots and includes dotfiles":
+        val started = time_now_unix_micros()
+        val limits = TraceCaptureLimitsV1()
+
+        val rel_walk = capture_walk_v1("./test/fixtures/traceability_sdn/empty/", [], started, limits)
+        expect(rel_walk.is_ok()).to_equal(true)
+        expect(rel_walk.unwrap()).to_equal([
+            "test/fixtures/traceability_sdn/empty",
+            "test/fixtures/traceability_sdn/empty/.keep"
+        ])
+
+        if is_windows():
+            val win_walk = capture_walk_v1("test\\fixtures\\traceability_sdn\\empty\\", [], started, limits)
+            expect(win_walk.is_ok()).to_equal(true)
+            expect(win_walk.unwrap()).to_equal([
+                "test/fixtures/traceability_sdn/empty",
+                "test/fixtures/traceability_sdn/empty/.keep"
+            ])
+
+    it "fails closed on missing root, invalid options, and budget limits":
+        val root = _make_walk_fixture()
+        val started = time_now_unix_micros()
+        val limits = TraceCaptureLimitsV1()
+
+        expect(capture_walk_v1(root + "/missing", [], started, limits).is_err()).to_equal(true)
+        expect(capture_walk_v1(root, ["-maxdepth"], started, limits).is_err()).to_equal(true)
+        expect(capture_walk_v1(root, ["-maxdepth", "-1"], started, limits).is_err()).to_equal(true)
+        expect(capture_walk_v1(root, ["-type", "x"], started, limits).is_err()).to_equal(true)
+        expect(capture_walk_v1(root, ["-unknown"], started, limits).is_err()).to_equal(true)
+
+        val tiny_entries = TraceCaptureLimitsV1(max_files: TraceCountLimitV1(value: 2))
+        expect(capture_walk_v1(root, [], started, tiny_entries).is_err()).to_equal(true)
+
+        val tiny_bytes = TraceCaptureLimitsV1(max_walk_bytes: TraceByteLimitV1(value: 10))
+        expect(capture_walk_v1(root, [], started, tiny_bytes).is_err()).to_equal(true)
+
+        val _removed = dir_remove_all(root)

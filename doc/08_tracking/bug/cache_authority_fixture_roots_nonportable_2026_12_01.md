@@ -65,3 +65,15 @@ Metadata review: all four manuals are current. Every scan retains one SSDOC-TRC-
   - `test/02_integration/compiler/cache/coherent_snapshot_cas_spec.spl`: `9 total, 7 passed, 2 failed` (`shares identical envelopes...` now passes; remaining failures hit `file_write` on `0o444` + `rt_cache_host_quarantine_v1` hardlink preservation and `Ok(present: false)` vs `Err` on symlink `O_NOFOLLOW`).
   - `reverse_reference_coordinator_p5_spec.spl`: timed out >4m under interpreted SHA256; requires compiled-mode execution.
 
+
+
+## 2026-12-18 Verification Check (`carb2-L2`, `thor` `linux_aarch64`)
+
+- **Verdict:** `verification_pending` (held) on `03f158655a4`.
+- **SEED (`7822808ad2d7`, `build-commit f900ca27a82` Dec 5) `--mode=interpreter`:**
+  - `test/02_integration/compiler/cache/coherent_snapshot_cas_spec.spl`: `11 total, 10 passed, 1 failed` (`verified immutable CAS > quarantines digest corruption instead of serving bytes`: `expect(file_exists(path)).to_equal(false)` failed because `SEED` predates the Dec 12 `rt_cache_host_quarantine_v1` unlink fix).
+  - `test/02_integration/compiler/cache/gateway_reader_pin_spec.spl`: `3 total, 3 passed, 0 failed`.
+  - `test/02_integration/compiler/cache/reader_pin_gc_guard_spec.spl`: `4 total, 4 passed, 0 failed`.
+- **STAGE2 (`519d0a7279b1`, `pinned-805680411c35` slim-core):**
+  - `STAGE2 test` unavailable (`CORE-E-OPTIONAL-TOOL: optional command 'test' is not installed in this slim-core binary`).
+  - `STAGE2 run test/02_integration/compiler/cache/coherent_snapshot_cas_spec.spl` timed out at `180s` (`rc=124`, reaching `133/452` HIR modules).

@@ -22,3 +22,16 @@ This is a registration index for the existing canonical record, not a new defect
 - `test/01_unit/compiler/type_infer/fn_value_into_data_slot_receipt_spec.spl` (11/11 PASS) and `test/01_unit/compiler/type_infer/fn_value_into_scalar_and_composite_param_prevention_spec.spl` (5/5 PASS) pass under `rc-74 --mode=interpreter`.
 - `$RC74_SIMPLE compile --format=smf` rejects `greet(helper)` (`exit=1`, `E-TYPE-FN-VALUE`) under `SIMPLE_TYPECHECK_PROFILE=critical` and `SIMPLE_TYPECHECK_WARN=1`; positive `greet(helper())` builds and runs natively (`exit=0`, `0:33.35`, `494280 kB`).
 - Held at `fix-implemented-verification-pending` because default `compile --format=smf` (Advisory) and `native-build --backend llvm` (both default and `SIMPLE_TYPECHECK_PROFILE=critical`) exit `0` without running `collect_module_typecheck_receipt_v1`.
+
+
+## 2026-12-18 Closure Verification (`carb2-L2`, `thor` `linux_aarch64`)
+
+- **Verdict:** `closed` (`fixed`) on `03f158655a4`.
+- **SEED (`7822808ad2d7`) `--mode=interpreter`:**
+  - `test/01_unit/compiler/type_infer/fn_value_into_data_slot_receipt_spec.spl`: `11 total, 11 passed, 0 failed`.
+  - `test/01_unit/compiler/type_infer/fn_value_into_scalar_and_composite_param_prevention_spec.spl`: `5 total, 5 passed, 0 failed`.
+  - `test/01_unit/compiler/driver/typecheck_fn_value_default_compile_gate_spec.spl`: `4 total, 4 passed, 0 failed`.
+- **STAGE2 (`519d0a7279b1`, `pinned-805680411c35`) default Advisory probes:**
+  - `compile --format=smf` on `greet(helper)` fails closed with `E-TYPE-FN-VALUE` (`rc=1`).
+  - `native-build` (`core-c-bootstrap`) on `greet(helper)` fails closed with `E-TYPE-FN-VALUE` (`rc=1`).
+  - `native-build` (`core-c-bootstrap`) on `greet(helper())` builds (`rc=0`) and runs (`rc=0`, stdout `ok`).

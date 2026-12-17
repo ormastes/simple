@@ -69,3 +69,11 @@ Re-verified on Linux aarch64:
 - `sh scripts/check/check-raw-sffi-unsafe-ratchet.shs`: exit 2 (`SFFI contract inventory: FAIL source_variants=412/399 migration=4035/3546`, `total=14731 unsafe_tagged=4654 signed_admitted=0 untouched=8279`, `ERROR — raw SFFI inventory failed; nothing was checked`).
 - `sh scripts/audit/sffi-null-signature-guard.shs`: exit 1 (remaining findings across TCP/steam/dlopen/crypto families; UDP `bench_udp_echo.spl` findings previously cleared).
 - Status remains `fix-implemented-verification-pending` (baseline regeneration and crypto signature changes deferred to SFFI authority lane per bug doc).
+
+## 2026-12-18 Verification Addendum (`carb2-L3`, thor linux-aarch64, `03f158655a4`)
+
+- **Verdict: `verification_pending` (NOT closed)** — global SFFI ratchets remain failing and `signed_admitted=0`.
+- `SEED` (`7822808a`) `test/01_unit/compiler/mir/optional_tuple_byte_array_slot_spec.spl`: `1 total, 1 passed, 0 failed`.
+- `test/perf/bench/http_server/bench_udp_echo.spl` and `test/05_perf/bench/http_server/bench_udp_echo.spl`: confirmed byte-identical (`cmp -s`) using checked `([u8], text)?` UDP ABI.
+- `sh scripts/check/check-raw-sffi-unsafe-ratchet.shs`: `exit 1` (`total=16332 unsafe_tagged=5813 signed_admitted=0 untouched=8818`; `FAIL — untagged raw SFFI baseline drift: current=10462 new=4886 stale=4858`).
+- `sh scripts/audit/sffi-null-signature-guard.shs`: `exit 1` (`rg: not found` on host `thor`; direct source grep confirms `src/os/crypto/ecdsa_p256.spl` `ecdsa_p256_sign_fixed`/`ecdsa_p256_verify_fixed` still return `[u8]`/`bool` and `src/os/apps/sshd/ssh_kex_crypto.spl:406` + `src/lib/common/jwt/sign.spl:381` call without `?`).

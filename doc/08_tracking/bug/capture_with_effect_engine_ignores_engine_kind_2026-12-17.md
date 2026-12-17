@@ -1,6 +1,6 @@
 # `capture_with_effect_engine` ignores `engine_kind` and always renders default software backend (2026-12-17)
 
-**Status:** fixed (P2 — HTML fallback rasterizer + Draw IR / Engine2D paths wired and verified)
+**Status:** CLOSED (P2 — HTML fallback rasterizer + Draw IR / Engine2D paths wired, Stage-2 HIR/MIR fixes landed, verified on linux_aarch64 seed + Stage-2 ARM64 LLVM)
 **Component:** `src/lib/gc_async_mut/gpu/browser_engine/backend_screenshot_capture.spl` (lines 132–136)
 **Found:** 2026-12-17, C2 review finding on `effect_glass_screenshot_specs_exceed_solo_timeout_2026-08-19` (PR #18032)
 
@@ -77,3 +77,22 @@ Verified on Linux x86_64 (`bootstrap/simple`, `--no-session-daemon`, 8G cgroup s
 - `test/01_unit/lib/common/render_scene/executor_blur_clip_spec.spl`: **2 total, 2 passed, 0 failed** (`0:02.28` wall, 356280 KB RSS).
 - `test/01_unit/lib/common/render_scene/executor_unsupported_receipt_spec.spl`: **2 total, 2 passed, 0 failed** (`0:02.22` wall, 355788 KB RSS).
 - Full-page 400x300 integration specs (`effect_engine_compare_spec.spl` timeout 700s / `glass_render_e2e_spec.spl` timeout 240s) still exceed solo seed-interpreter timeouts (`exit 124`), tracked separately in `effect_glass_screenshot_specs_exceed_solo_timeout_2026-08-19`.
+
+## Linux ARM64 Stage-2 Verification & Closure (2026-12-17, `c9b05a404d3`)
+
+- **Stage-2 pure-Simple compiler fixes (`src/lib/gc_async_mut/gpu/browser_engine/`):**
+  - `simple_web_html_layout_renderer_core.spl`: added private helper `fn _web_core_glyph_scale(fs: i32) -> i32:` and switched lines 2147/2599 from `web_glyph_scale` (owned by `paint_primitives.spl` to preserve `web_jit_unique_names_contract_spec.spl`) so Stage-2 HIR resolves cleanly.
+  - `backend_screenshot_capture.spl`: unwrapped `clock: FrameClock?` via `match clock: Some(c): c None: default_frame_clock()` (and wrapped `Some(ck)` when forwarding) so Stage-2 MIR lowers `FrameClock` without trait-impl mismatch.
+- **Verified on `linux_aarch64` (`simple-seed-tip` `706bbc9d`, `--mode=interpreter --no-session-daemon`):**
+  - `test/01_unit/browser_engine/capture_with_effect_engine_dispatch_spec.spl`: **4 total, 4 passed, 0 failed** (`2466ms`).
+  - `test/01_unit/rendering` / `test/02_integration/rendering/graphical_backend_capture_spec.spl`: **4 total, 4 passed, 0 failed** (`4867ms`).
+  - `test/01_unit/browser_engine/capture_with_effect_engine_engine2d_spec.spl`: **3 total, 3 passed, 0 failed** (`23359ms`).
+  - `test/01_unit/lib/gc_async_mut/gpu/browser_engine/web_jit_unique_names_contract_spec.spl`: **5 total, 5 passed, 0 failed**.
+  - `test/01_unit/browser_engine/browser_renderer_spec.spl`: **4 total, 4 passed, 0 failed** (`2628ms`, `0:03.40` wall, `1016352 KB` RSS).
+- **Verified on Stage-2 ARM64 LLVM (`9320c88e`, `SIMPLE_NATIVE_RUNTIME_BUNDLE=core-c`, `b1_probe`, sha256 `6e935d5fec2197baa629a922773e97e06002351bbff3b34d861239155fa3b8b1`):**
+  - `BUILD_RC=0` (`22:35.59` wall, `13914640 KB` RSS), `RUN_RC=0` (`0:06.04` wall, `1319432 KB` RSS):
+  - `grad ok=true/true csum=1851882943/443933038 ex=5000 tol=10000`
+  - `txt ok=true/true/true sw=946565593/946565593 csum=101843084/98628456/101843084 ex=2608 tol=10000`
+  - `glass ok=true/true csum=567348490/530307740 ex=9997 tol=10000`
+  - `bogus ok=false err=unknown effect engine scope=`
+- **Closure:** Transitioned `fixed -> closed` under Tracking v2 §9/§10 (`allowed_common_global`).

@@ -17,7 +17,8 @@ use std.common.string_core.str_len
 use std.nogc_sync_mut.io.file_ops.{file_is_regular_no_follow, file_read_regular_no_follow_bounded}
 use std.nogc_sync_mut.io.dir_ops.dir_is_real_no_follow
 use std.nogc_sync_mut.file_system.metadata.file_mode_bits
-use std.common.fs.host_path.{host_path_local_root_valid, host_path_local_root_prefixes}
+use std.common.fs.host_path.{host_path_local_root_valid, host_path_local_root_prefixes, host_is_windows_host}
+use std.nogc_sync_mut.sosix.secret_file_v1.secret_file_is_owner_only_v1
 use std.common.contracts.orchestration.host_authorization_context_v1.HostReservationAuthorizationContextV1
 use std.nogc_sync_mut.sosix.time.{sosix_time_now_unix_micros, sosix_time_now_monotonic_ms}
 
@@ -108,6 +109,17 @@ pub fn local_authority_policy_decode_v1(bytes: text) -> Result<LocalAuthorityPol
         local_policy_integer_v1(fields, "revocationEpoch")?)?
     Ok(LocalAuthorityPolicyV1(snapshot: snapshot, session_generation: session, source_digest: sha256_text(bytes)))
 
+fn local_policy_root_private_v1(root: text) -> bool:
+    if host_is_windows_host():
+        return secret_file_is_owner_only_v1(root)
+    file_mode_bits(root) == 0o700
+
+fn local_policy_file_private_v1(path: text) -> bool:
+    if host_is_windows_host():
+        return secret_file_is_owner_only_v1(path)
+    val mode = file_mode_bits(path)
+    mode >= 0 and (mode & 0o400) != 0 and (mode & 0o7077) == 0
+
 pub fn local_authority_policy_load_v1(root: text, expected_digest: text) -> Result<LocalAuthorityPolicyV1, text>:
     """Load a pinned public policy from the caller's private secure_temp_dir root."""
     if str_len(expected_digest) != 64: return Err("local-policy-pin-invalid")
@@ -119,15 +131,12 @@ pub fn local_authority_policy_load_v1(root: text, expected_digest: text) -> Resu
     if not host_path_local_root_valid(root): return Err("local-policy-root-invalid")
     for prefix in host_path_local_root_prefixes(root):
         if not dir_is_real_no_follow(prefix): return Err("local-policy-root-not-real")
-    # Owner-only is proven by POSIX mode bits; this path loader is the POSIX lane.
-    # A Windows stat reports no ACL, so a Windows root fails closed here. Windows
-    # authority loads through io.windows_private_file_v1 (handle-relative, ACL
-    # checked) in orchestration.host_windows_deployment_v2, never through this.
-    if file_mode_bits(root) != 0o700: return Err("local-policy-root-not-private")
+    # Owner-only is proven by POSIX mode bits on Unix, or by a real protected
+    # single-ACE owner-only DACL (SOSIX secret_file_v1) on Windows.
+    if not local_policy_root_private_v1(root): return Err("local-policy-root-not-private")
     val path = root + "/authority-policy.sdn"
     if not file_is_regular_no_follow(path): return Err("local-policy-file-not-regular")
-    val mode = file_mode_bits(path)
-    if mode < 0 or (mode & 0o400) == 0 or (mode & 0o7077) != 0:
+    if not local_policy_file_private_v1(path):
         return Err("local-policy-file-not-private")
     val bytes = file_read_regular_no_follow_bounded(path, 1048576)?
     if sha256_text(bytes) != expected_digest: return Err("local-policy-digest-mismatch")

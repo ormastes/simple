@@ -98,3 +98,8 @@ unfinished acceptance debt and must not be presented as conformance proof.
 ## 2026-12-07 Verification Addendum (`goal-a3-a1-5`)
 
 - Re-ran `SIMPLE_LIB=src SIMPLE_RUST_SEED_WARNING=0 /home/yoon/dev/simple/bin/local/simple test test/02_integration/compiler/bootstrap_intensive_spec.spl --mode=interpreter`: `36 total, 0 passed, 36 failed` (explicit tracked in-development failures, 0 fabricated passes). Status transitioned to `fix-implemented-verification-pending` (`wait-verify`) until real compiler/bootstrap owner checks replace the 36 explicit failures.
+
+## 2026-12-18 Verification Addendum (`carb2-L3`, thor linux-aarch64, `03f158655a4`)
+
+- **Verdict: `verification_pending` (NOT closed)** — all 36 acceptance criteria remain explicit tracked `fail(...)` placeholders under `# @tag:in-development`.
+- `SEED` (`7822808a`) `test/02_integration/compiler/bootstrap_intensive_spec.spl --mode=interpreter`: `36 total, 0 passed, 36 failed` (`exit 1`). No real compiler/bootstrap owner assertions have replaced `BOOTSTRAP-INTENSIVE-01..36` yet.

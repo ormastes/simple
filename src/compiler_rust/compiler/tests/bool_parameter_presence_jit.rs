@@ -32,18 +32,18 @@ fn main() -> i64:
     return 0
 "#;
 
-fn run_interpreter() -> i32 {
+fn run_interpreter_source(source_text: &str) -> i32 {
     interpreter::clear_module_cache();
     interpreter::clear_interpreter_state();
-    let source = format!("{SOURCE}\nmain = main()\n");
+    let source = format!("{source_text}\nmain = main()\n");
     let module = Parser::new(&source)
         .parse()
         .expect("bool-boundary source must parse for interpreter");
     interpreter::evaluate_module(&module.items).expect("bool-boundary source must run in interpreter")
 }
 
-fn run_jit() -> i64 {
-    let ast = Parser::new(SOURCE)
+fn run_jit_source(source_text: &str) -> i64 {
+    let ast = Parser::new(source_text)
         .parse()
         .expect("bool-boundary source must parse for JIT");
     let hir_module = hir::lower(&ast).expect("bool-boundary source must lower to HIR");
@@ -55,8 +55,30 @@ fn run_jit() -> i64 {
 
 #[test]
 fn bool_parameter_presence_conversion_matches_interpreter_and_native_jit() {
-    let interpreted = run_interpreter();
-    let native = run_jit();
+    let interpreted = run_interpreter_source(SOURCE);
+    let native = run_jit_source(SOURCE);
     assert_eq!(interpreted, 0, "interpreter control failed at case {interpreted}");
     assert_eq!(native, interpreted as i64, "native/JIT diverged at case {native}");
+}
+
+#[test]
+fn bool_arg_merge_slot_in_parameterized_for_loop_does_not_clobber_loop_index() {
+    let src = r#"
+fn takes_bool(value: bool) -> bool:
+    value
+
+fn count_truthy(x: any) -> i64:
+    var sentinel = 77
+    if takes_bool(x):
+        return sentinel + 100
+    sentinel
+
+fn main() -> i64:
+    val boxed: any = "ok"
+    count_truthy(boxed)
+"#;
+    let interpreted = run_interpreter_source(src);
+    let native = run_jit_source(src);
+    assert_eq!(interpreted, 177, "interpreter control failed: {interpreted}");
+    assert_eq!(native, 177, "native/JIT clobbered sentinel local: {native}");
 }
