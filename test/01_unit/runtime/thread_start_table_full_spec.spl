@@ -1,0 +1,94 @@
+# Reproducer spec for c_runtime_thread_start_table_full_double_handles_live_worker_2026-12-16
+# @cover src/runtime/runtime_thread.c 80%
+# @req REQ-RUNTIME-THREAD-START-HANDLE-RESERVE
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.io_runtime.{file_exists, file_delete, process_run_bounded, env_get, platform_name}
+use std.nogc_sync_mut.env.platform.{get_temp_dir, is_windows}
+
+fn host_is_windows() -> bool:
+    if platform_name() == "windows":
+        return true
+    val os_env = env_get("OS") ?? ""
+    if os_env == "Windows_NT":
+        return true
+    is_windows()
+
+fn find_clang(win: bool) -> text:
+    val cc_env = env_get("CC") ?? ""
+    if cc_env != "":
+        return cc_env
+    val exe = if win: "clang.exe" else: "clang"
+    val raw_home = if win: (env_get("USERPROFILE") ?? "") else: (env_get("HOME") ?? "")
+    val home = raw_home.replace("\\", "/")
+    val cands = [
+        "C:/Program Files/LLVM/bin/" + exe,
+        home + "/.simple/toolchains/llvm-mingw-20260922-ucrt-x86_64/bin/" + exe,
+        "/usr/bin/" + exe,
+        "/usr/local/bin/" + exe
+    ]
+    for c in cands:
+        if file_exists(c):
+            return c
+    if win:
+        val res = process_run_bounded("where.exe", [exe], 0, -1)
+        if res.2 == 0:
+            val first = res.0.trim().split("\n")[0].trim()
+            if first != "":
+                return first
+    else:
+        val res = process_run_bounded("which", [exe], 0, -1)
+        if res.2 == 0:
+            val trimmed = res.0.trim()
+            if trimmed != "":
+                return trimmed
+    exe
+
+describe "spl_thread_start full handle table guard":
+    it "rejects spawn before OS thread creation when handle table is full and restores full capacity":
+        step("Verify C reproducer harness and runtime_thread.c exist")
+        val test_c = "test/01_unit/runtime/thread_start_table_full_test.c"
+        val rt_c = "src/runtime/runtime_thread.c"
+        val mem_c = "src/runtime/runtime_memtrack.c"
+        expect(file_exists(test_c)).to_equal(true)
+        expect(file_exists(rt_c)).to_equal(true)
+        expect(file_exists(mem_c)).to_equal(true)
+
+        step("Compile thread_start_table_full_test.c against runtime_thread.c with clang")
+        val win = host_is_windows()
+        val clang = find_clang(win)
+        val tmp_root = get_temp_dir().replace("\\", "/")
+        val ext = if win: ".exe" else: ""
+        val bin = "{tmp_root}/thread_start_table_full_test_runner{ext}"
+        if file_exists(bin):
+            val _ = file_delete(bin)
+
+        var args: [text] = [
+            "-O2",
+            "-std=gnu11",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Isrc/runtime",
+            "-Isrc/runtime/platform",
+            test_c,
+            rt_c,
+            mem_c
+        ]
+        if not win:
+            args.push("-lpthread")
+        args.push("-o")
+        args.push(bin)
+
+        val b_res = process_run_bounded(clang, args, 0, -1)
+        val b_rc = b_res.2
+        expect(b_rc).to_equal(0)
+
+        step("Execute compiled harness and clean up temporary binary")
+        val r_res = process_run_bounded(bin, [], 0, -1)
+        val r_out = r_res.0
+        val r_rc = r_res.2
+        val _ = file_delete(bin)
+        expect(r_rc).to_equal(0)
+        expect(r_out).to_contain("PASS: thread_start_table_full")

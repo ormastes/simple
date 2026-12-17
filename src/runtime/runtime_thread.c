@@ -124,6 +124,7 @@ static void *rt_xray_thread_entry_v1(void *raw) {
 
 typedef enum {
     HANDLE_FREE = 0,
+    HANDLE_RESERVED,
     HANDLE_THREAD,
     HANDLE_MUTEX,
     HANDLE_CONDVAR,
@@ -182,10 +183,56 @@ void spl_thread_init(void) {
     init_freelist();
 }
 
-static int64_t alloc_handle(HandleType type, void* ptr) {
+static int64_t reserve_handle(void) {
+    HANDLE_WRLOCK();
     init_freelist();
 
+    int64_t handle = 0;
+    if (g_freelist_top >= 0) {
+        handle = g_freelist[g_freelist_top--];
+        g_handles[handle].type = HANDLE_RESERVED;
+        g_handles[handle].ptr = NULL;
+    }
+
+    HANDLE_WRUNLOCK();
+
+    return handle;
+}
+
+static void publish_handle(int64_t handle, HandleType type, void* ptr) {
+    if (handle <= 0 || handle >= MAX_HANDLES) {
+        return;
+    }
+
     HANDLE_WRLOCK();
+
+    if (g_handles[handle].type == HANDLE_RESERVED) {
+        g_handles[handle].type = type;
+        g_handles[handle].ptr = ptr;
+    }
+
+    HANDLE_WRUNLOCK();
+}
+
+static void cancel_reserved_handle(int64_t handle) {
+    if (handle <= 0 || handle >= MAX_HANDLES) {
+        return;
+    }
+
+    HANDLE_WRLOCK();
+
+    if (g_handles[handle].type == HANDLE_RESERVED) {
+        g_handles[handle].type = HANDLE_FREE;
+        g_handles[handle].ptr = NULL;
+        g_freelist[++g_freelist_top] = handle;
+    }
+
+    HANDLE_WRUNLOCK();
+}
+
+static int64_t alloc_handle(HandleType type, void* ptr) {
+    HANDLE_WRLOCK();
+    init_freelist();
 
     int64_t handle = 0;
     if (g_freelist_top >= 0) {
@@ -223,9 +270,11 @@ static void free_handle(int64_t handle) {
 
     HANDLE_WRLOCK();
 
-    g_handles[handle].type = HANDLE_FREE;
-    g_handles[handle].ptr = NULL;
-    g_freelist[++g_freelist_top] = handle;
+    if (g_handles[handle].type != HANDLE_FREE) {
+        g_handles[handle].type = HANDLE_FREE;
+        g_handles[handle].ptr = NULL;
+        g_freelist[++g_freelist_top] = handle;
+    }
 
     HANDLE_WRUNLOCK();
 }
@@ -1058,6 +1107,11 @@ static int spl_thread_pin_closure(RtThreadData* td, int64_t closure_ptr) {
 }
 
 static int64_t spl_thread_start(RtThreadData* td) {
+    int64_t handle = reserve_handle();
+    if (handle <= 0) {
+        spl_thread_data_free(td);
+        return 0;
+    }
     td->result      = 0;
     td->done        = 0;
     td->joined      = 0;
@@ -1065,17 +1119,20 @@ static int64_t spl_thread_start(RtThreadData* td) {
 #ifdef SPL_THREAD_PTHREAD
     SPL_NOTE_USER_THREADS();
     if (SIMPLE_XRAY_STARTUP_PTHREAD_CREATE_V1(&td->thread, NULL, rt_isolated_wrapper, td) != 0) {
+        cancel_reserved_handle(handle);
         spl_thread_data_free(td);
         return 0;
     }
 #else
     td->thread = CreateThread(NULL, 0, rt_isolated_wrapper_win, td, 0, NULL);
     if (td->thread == NULL) {
+        cancel_reserved_handle(handle);
         spl_thread_data_free(td);
         return 0;
     }
 #endif
-    return alloc_handle(HANDLE_THREAD, td);
+    publish_handle(handle, HANDLE_THREAD, td);
+    return handle;
 }
 
 int64_t rt_thread_spawn_isolated_kind(int64_t kind, int64_t closure, int64_t data) {
