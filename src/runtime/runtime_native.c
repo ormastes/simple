@@ -12789,6 +12789,27 @@ out:
     return ok;
 }
 
+/* Lifecycle lock held. 0 when no key core_rc_root_node could resolve `value`
+ * to has a row in rt_core_rc_table, so retain/release have nothing to count.
+ * Every key it accepts is arithmetic on the word: a heap-tagged value maps to
+ * value & ~TAG_MASK; an untagged one to itself (array) or to
+ * value - offsetof(RtCoreString, data) (string data pointer, 8-aligned only).
+ * Other tags resolve to nothing. A hit still goes through core_rc_root_node,
+ * so only the miss skips the immortal-registry probes. */
+static int core_rc_root_maybe_counted(int64_t value) {
+    uint64_t w = (uint64_t)value;
+    uint64_t tag = w & RT_VALUE_TAG_MASK;
+    if (tag == RT_VALUE_TAG_HEAP) {
+        uint64_t p = w & ~RT_VALUE_TAG_MASK;
+        return p && core_rc_set_find(&rt_core_rc_table, (uintptr_t)p);
+    }
+    if (tag != 0 || w == 0) return 0;
+    if (core_rc_set_find(&rt_core_rc_table, (uintptr_t)w)) return 1;
+    const uint64_t data_off = offsetof(RtCoreString, data);
+    return w > 0x10000 + data_off &&
+        core_rc_set_find(&rt_core_rc_table, (uintptr_t)(w - data_off));
+}
+
 int8_t rt_rc_retain(int64_t value) {
     RtCoreRcNode root;
     int8_t ok = 0;
@@ -12796,7 +12817,7 @@ int8_t rt_rc_retain(int64_t value) {
      * there is nothing to count, so skip the lock and registry probe. */
     if (__atomic_load_n(&rt_core_rc_table.len, __ATOMIC_ACQUIRE) == 0) return 0;
     rt_core_heap_lifecycle_acquire();
-    if (core_rc_root_node(value, &root)) {
+    if (core_rc_root_maybe_counted(value) && core_rc_root_node(value, &root)) {
         uint32_t* rc = core_rc_set_find(&rt_core_rc_table, (uintptr_t)root.ptr);
         if (rc && *rc < UINT32_MAX) { (*rc)++; ok = 1; }
     }
@@ -12883,7 +12904,7 @@ int64_t rt_rc_release_value(int64_t value) {
     if (__atomic_load_n(&rt_core_rc_table.len, __ATOMIC_ACQUIRE) == 0) return 0;
     RtCoreRcNode root;
     rt_core_heap_lifecycle_acquire();
-    uint32_t* rc = core_rc_root_node(value, &root)
+    uint32_t* rc = core_rc_root_maybe_counted(value) && core_rc_root_node(value, &root)
         ? core_rc_set_find(&rt_core_rc_table, (uintptr_t)root.ptr) : NULL;
     if (!rc) { rt_core_heap_lifecycle_release(); return 0; }
     if (--(*rc) > 0) { rt_core_heap_lifecycle_release(); return 1; }
