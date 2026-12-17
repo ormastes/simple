@@ -1,0 +1,106 @@
+# @cover src/lib/gc_async_mut/slang/model_executor/runners/istft.spl 80%
+# @cover src/lib/common/binary_io.spl 80%
+# @cover src/lib/gc_async_mut/slang/model_executor/backend.spl 80%
+# @req REQ-SLANG-TTS-PERF
+# Purpose: unit prevention spec for slang TTS ISTFT + little-endian f32 vocoder decode
+# Bug: slang_tts_istft_vocoder_decode_slow_in_spec_2026-11-19.
+
+"""
+# Slang TTS ISTFT and f32 Vocoder Decode Prevention Specification
+
+## Overview
+
+Prevents regression of the interpreter slowdown and index-store / math-extern
+failures in slang TTS vocoder f32 decoding and Stockham ISTFT reconstruction.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.gc_async_mut.slang.model_executor.runners.istft.{
+    wavtokenizer_istft_params, embd_to_audio
+}
+use std.common.binary_io.{f32_from_bits, f32_le_bytes_to_f64}
+use std.io_runtime.{file_read, time_now_monotonic_ms}
+
+fn _abs_val(x: f64) -> f64:
+    if x < 0.0: 0.0 - x else: x
+
+fn _append_u32_le(buf: [u8], bits: u32) -> [u8]:
+    var next = buf
+    next.push((bits & 0xFFu32) as u8)
+    next.push(((bits >> 8) & 0xFFu32) as u8)
+    next.push(((bits >> 16) & 0xFFu32) as u8)
+    next.push(((bits >> 24) & 0xFFu32) as u8)
+    next
+
+describe "Slang TTS ISTFT and f32 decode prevention":
+    it "keeps Stockham ISTFT, pure-Simple math fallback, and backend delegation wired":
+        step("Inspect istft.spl for iterative Stockham FFT and pure-Simple math fallback")
+        val istft_src = file_read("src/lib/gc_async_mut/slang/model_executor/runners/istft.spl")
+        expect(istft_src).to_contain("_inverse_dft_stockham")
+        expect(istft_src).to_contain("_pure_sin")
+        expect(istft_src).to_contain("_pure_cos")
+        expect(istft_src).to_contain("_pure_exp")
+
+        step("Inspect backend.spl and binary_io.spl for O(1)-exp f32_le_bytes_to_f64 delegation")
+        val backend_src = file_read("src/lib/gc_async_mut/slang/model_executor/backend.spl")
+        val binio_src = file_read("src/lib/common/binary_io.spl")
+        expect(backend_src).to_contain("f32_le_bytes_to_f64(bytes)")
+        expect(binio_src).to_contain("fn f32_le_bytes_to_f64(")
+
+    it "decodes 2000 little-endian f32 values inside std.spec accurately and quickly":
+        step("Build 2000-float little-endian payload covering mixed values")
+        val sample_bits: [u32] = [0x3F800000u32, 0xC0200000u32, 0x3A83126Fu32, 0x00000001u32]
+        var bytes: [u8] = []
+        var i: i64 = 0
+        while i < 500:
+            for b in sample_bits:
+                bytes = _append_u32_le(bytes, b)
+            i = i + 1
+
+        step("Decode 2000 floats with f32_le_bytes_to_f64 and verify values and elapsed time")
+        val t0 = time_now_monotonic_ms()
+        val got = f32_le_bytes_to_f64(bytes)
+        val dt_ms = time_now_monotonic_ms() - t0
+        expect(got.len()).to_equal(2000)
+        expect(dt_ms).to_be_less_than(10000)
+
+        var k: i64 = 0
+        while k < 4:
+            val want = f32_from_bits(sample_bits[k]) as f64
+            val tol = _abs_val(want) * 1e-6 + 1e-45
+            expect(_abs_val(got[k] - want)).to_be_less_than(tol)
+            expect(_abs_val(got[1996 + k] - want)).to_be_less_than(tol)
+            k = k + 1
+
+    it "runs 2-frame 1280-wide WavTokenizer ISTFT inside std.spec cleanly and quickly":
+        step("Construct 2 frames of 1282-wide spectrogram inputs")
+        val p = wavtokenizer_istft_params()
+        val bins = p.n_fft / 2 + 1
+        val n_embd = 2 * bins
+        val n_codes: i64 = 2
+        var rows: [f64] = []
+        var idx: i64 = 0
+        val total = n_codes * n_embd
+        while idx < total:
+            val m = (idx % 97) as f64
+            rows.push(0.0003 * m - 0.02)
+            idx = idx + 1
+
+        step("Run embd_to_audio and verify length, finiteness, energy, and bounded latency")
+        val t0 = time_now_monotonic_ms()
+        val res = embd_to_audio(rows, n_codes, n_embd, p)
+        val dt_ms = time_now_monotonic_ms() - t0
+        expect(dt_ms).to_be_less_than(30000)
+        match res:
+            Err(err):
+                expect(err).to_equal("")
+            Ok(audio):
+                expect(audio.len()).to_equal(640)
+                var finite_count: i64 = 0
+                var energy: f64 = 0.0
+                for s in audio:
+                    if s == s:
+                        finite_count = finite_count + 1
+                    energy = energy + (s * s)
+                expect(finite_count).to_equal(640)
+                expect(energy).to_be_greater_than(0.0)
