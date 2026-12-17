@@ -1,0 +1,181 @@
+# Incremental project type-method registration for streaming typecheck
+# receipts (bug compiler_cli_native_build_unit_reparse_2026-12-17).
+#
+# register_project_type_methods(P) fills six HmInferContext tables from every
+# module of P: pass 1 maps each project trait key to its method names (a later
+# module wins), pass 2 registers each module against that map. Streaming HIR
+# called it once per typechecked module on a fresh context, so a unit paid
+# targets x loaded registrations.
+#
+# This index keeps one context `base` equal to the full registration of the
+# project dict it was last synced to, registering only modules appended since
+# the previous sync. Exactness rests on these facts:
+#   - Dict iterates in insertion order and P only grows during the HIR loop, so
+#     the registered names are a prefix of P.keys(); any other shape (a removal,
+#     a reordering, a replaced value reported through invalidate_v1) rebuilds.
+#   - Pass 2 reads the trait map only through "key present -> register these
+#     method names" set inserts. A trait key that arrives after an impl of it was
+#     registered is applied to that impl's recorded row then; a key whose names
+#     change rebuilds.
+#   - Every other write is in P order, the same order a full registration uses.
+# A receipt reads the tables through HmInferContext.project_layer (local first),
+# so nothing is copied per receipt.
+use compiler.hir.hir_types.{HirModule}
+use compiler.types.type_infer_types.{HmInferContext, HmProjectTypeLayerV1}
+use compiler.types.type_infer.inference_control.*
+use std.nogc_async_mut.sffi.transient.{transient_scope_begin, transient_scope_pause, transient_scope_end, transient_array_scope_state_v1, transient_promote}
+
+# One module's registration: the six tables it wrote plus its deferred rows.
+struct HmProjectTypeDeltaV1:
+    layer: HmProjectTypeLayerV1
+    rows: [HmPendingTraitImplV1]
+
+# Registers one module on an empty context. Its only context read is
+# symbol_names (empty on new and on with_builtins), so the delta does not
+# depend on what is already registered.
+fn hm_project_type_delta_v1(pm: HirModule, trait_methods: Dict<text, [text]>) -> HmProjectTypeDeltaV1:
+    var c = HmInferContext.new()
+    val rows = c.register_module_type_methods_pending_v1(pm, trait_methods)
+    HmProjectTypeDeltaV1(layer: HmProjectTypeLayerV1(
+        declared_type_methods: c.declared_type_methods,
+        declared_type_method_symbols: c.declared_type_method_symbols,
+        declared_type_fields: c.declared_type_fields,
+        loaded_owner_modules: c.loaded_owner_modules,
+        declared_enum_variants: c.declared_enum_variants,
+        declared_enums_known: c.declared_enums_known,
+        declared_enum_variant_lists: c.declared_enum_variant_lists), rows: rows)
+
+# Registration walks values() copies of every class, struct, enum and impl,
+# about 0.45 MB of scratch per interface module that is never released
+# outside a transient scope (882 MB at 1,850 loads). Run it in a scope and
+# promote only the delta, the rows the index keeps.
+fn hm_project_type_delta_scoped_v1(pm: HirModule, trait_methods: Dict<text, [text]>) -> HmProjectTypeDeltaV1:
+    val scoped = transient_array_scope_state_v1() == 0 and transient_scope_begin()
+    var delta = hm_project_type_delta_v1(pm, trait_methods)
+    if not scoped:
+        return delta
+    if not transient_scope_pause(): panic("project type index scratch pause failed")
+    val owned = transient_promote(delta)
+    if not transient_scope_end(): panic("project type index scratch end failed")
+    if owned:
+        return delta
+    # The scope released the delta with it: recompute unscoped.
+    hm_project_type_delta_v1(pm, trait_methods)
+
+struct HmProjectTypeIndexV1:
+    base: HmInferContext
+    names: [text]
+    trait_methods: Dict<text, [text]>
+    pending: Dict<text, [HmPendingTraitImplV1]>
+    stale: bool
+    # Deterministic counters (spec + logs): module registrations performed,
+    # full rebuilds, and deferred trait rows applied after their trait arrived.
+    registrations: i64
+    rebuilds: i64
+    pending_applied: i64
+
+impl HmProjectTypeIndexV1:
+    static fn new() -> HmProjectTypeIndexV1:
+        HmProjectTypeIndexV1(base: HmInferContext.with_builtins(), names: [], trait_methods: {},
+            pending: {}, stale: true, registrations: 0, rebuilds: 0, pending_applied: 0)
+
+    # The caller replaced the value of a key already synced (position kept, so
+    # the key-prefix check cannot see it).
+    me invalidate_v1():
+        self.stale = true
+
+    fn layer_v1() -> HmProjectTypeLayerV1:
+        HmProjectTypeLayerV1(
+            declared_type_methods: self.base.declared_type_methods,
+            declared_type_method_symbols: self.base.declared_type_method_symbols,
+            declared_type_fields: self.base.declared_type_fields,
+            loaded_owner_modules: self.base.loaded_owner_modules,
+            declared_enum_variants: self.base.declared_enum_variants,
+            declared_enums_known: self.base.declared_enums_known,
+            declared_enum_variant_lists: self.base.declared_enum_variant_lists)
+
+    me sync_v1(project: Dict<text, HirModule>):
+        val known = self.names.len()
+        var prefix_ok = not self.stale and project.len() >= known
+        var pos = 0
+        if prefix_ok:
+            for key in project.keys():
+                if pos >= known:
+                    break
+                if key != self.names[pos]:
+                    prefix_ok = false
+                    break
+                pos = pos + 1
+        if not prefix_ok:
+            self._rebuild_v1(project)
+            return
+        pos = 0
+        for key in project.keys():
+            if pos >= known:
+                if not self._append_v1(key, project[key]):
+                    self._rebuild_v1(project)
+                    return
+            pos = pos + 1
+
+    me _rebuild_v1(project: Dict<text, HirModule>):
+        self.base = HmInferContext.with_builtins()
+        self.names = []
+        self.trait_methods = {}
+        self.pending = {}
+        self.stale = false
+        self.rebuilds = self.rebuilds + 1
+        for pm in project.values():
+            for entry in hm_project_trait_entries_v1(pm):
+                self.trait_methods[entry.key] = entry.names
+        for key in project.keys():
+            self._register_v1(key, project[key])
+
+    # Appends one module. False when it changes an existing trait key's
+    # method names (the caller rebuilds: earlier impls registered old names).
+    me _append_v1(key: text, pm: HirModule) -> bool:
+        var arrived: [text] = []
+        for entry in hm_project_trait_entries_v1(pm):
+            if self.trait_methods.contains_key(entry.key):
+                if self.trait_methods[entry.key].join("\n") != entry.names.join("\n"):
+                    return false
+            else:
+                self.trait_methods[entry.key] = entry.names
+                arrived.push(entry.key)
+        self._register_v1(key, pm)
+        for trait_key in arrived:
+            if self.pending.contains_key(trait_key):
+                for row in self.pending[trait_key]:
+                    for tm_name in self.trait_methods[trait_key]:
+                        self.base.register_type_method_owner(row.owner, row.type_name, tm_name)
+                        if row.alias != "":
+                            self.base.register_type_method_owner(row.alias, row.type_name, tm_name)
+                    self.pending_applied = self.pending_applied + 1
+                self.pending.remove(trait_key)
+        true
+
+    me _register_v1(key: text, pm: HirModule):
+        val delta = hm_project_type_delta_scoped_v1(pm, self.trait_methods)
+        val d = delta.layer
+        for k in d.declared_type_methods.keys():
+            self.base.declared_type_methods[k] = d.declared_type_methods[k]
+        for k in d.declared_type_method_symbols.keys():
+            self.base.declared_type_method_symbols[k] = d.declared_type_method_symbols[k]
+        for k in d.declared_type_fields.keys():
+            self.base.declared_type_fields[k] = d.declared_type_fields[k]
+        for k in d.loaded_owner_modules.keys():
+            self.base.loaded_owner_modules[k] = d.loaded_owner_modules[k]
+        for k in d.declared_enum_variants.keys():
+            self.base.declared_enum_variants[k] = d.declared_enum_variants[k]
+        for k in d.declared_enums_known.keys():
+            self.base.declared_enums_known[k] = d.declared_enums_known[k]
+        for k in d.declared_enum_variant_lists.keys():
+            self.base.declared_enum_variant_lists[k] = d.declared_enum_variant_lists[k]
+        for row in delta.rows:
+            if self.pending.contains_key(row.trait_key):
+                self.pending[row.trait_key] = self.pending[row.trait_key].push(row)
+            else:
+                self.pending[row.trait_key] = [row]
+        self.names.push(key)
+        self.registrations = self.registrations + 1
+
+export HmProjectTypeIndexV1

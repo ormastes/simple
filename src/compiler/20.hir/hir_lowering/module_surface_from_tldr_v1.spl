@@ -77,11 +77,12 @@ fn _tldr_impl_with_bodies(block: text) -> text:
             out.push("        pass")
     out.join("\n")
 
-# The interface stub source of a summary, or nil when it must fail closed.
-pub fn module_surface_tldr_stub_source_v1(rows: [text]) -> text?:
+# The interface stub source of a summary and "", or "" and the reason it must
+# fail closed: fallback-row, malformed-decl, untyped-fn or cfg-conditional.
+fn _tldr_stub_source_or_reason_v1(rows: [text]) -> (text, text):
     for row in rows:
         if row.starts_with("fallback|"):
-            return None
+            return ("", "fallback-row")
     var parts: [text] = []
     for row in rows:
         if row.starts_with("use|"):
@@ -93,12 +94,12 @@ pub fn module_surface_tldr_stub_source_v1(rows: [text]) -> text?:
         val body = row.substring(5)
         val kind_end = body.index_of(" ")
         if kind_end < 0:
-            return None
+            return ("", "malformed-decl")
         val kind = body.substring(0, kind_end)
         val cfg_at = body.index_of(" cfg=")
         val sig_at = body.index_of(" sig=")
         if cfg_at < 0 or sig_at < cfg_at:
-            return None
+            return ("", "malformed-decl")
         val cfg = body.substring(cfg_at + 5, sig_at)
         val sig = body.substring(sig_at + 5)
         # An untyped fn's return type is inferred from its body, which the
@@ -106,7 +107,7 @@ pub fn module_surface_tldr_stub_source_v1(rows: [text]) -> text?:
         # it returns Unit, so its header is the whole contract.
         if kind == "fn" and not sig.contains("->") and not sig.starts_with("extern fn ") and
                 not sig.starts_with("pub extern fn "):
-            return None
+            return ("", "untyped-fn")
         if cfg != "":
             # Attributes are joined with ";", which can also occur inside an
             # attribute's own text (`@unsafe(reason: "...ABI; false is ...")`,
@@ -121,7 +122,7 @@ pub fn module_surface_tldr_stub_source_v1(rows: [text]) -> text?:
             for attr in attrs:
                 if attr == "@else" or attr == "@else:" or attr == "@end" or
                         attr.starts_with("@when(") or attr.starts_with("@elif("):
-                    return None
+                    return ("", "cfg-conditional")
                 parts.push(attr)
         var section = ""
         var alt_section = ""
@@ -162,7 +163,12 @@ pub fn module_surface_tldr_stub_source_v1(rows: [text]) -> text?:
         for row in rows:
             if row.starts_with("impl|"):
                 parts.push(_tldr_impl_with_bodies(row.substring(5)))
-    Some(parts.join("\n") + "\n")
+    (parts.join("\n") + "\n", "")
+
+# The interface stub source of a summary, or nil when it must fail closed.
+pub fn module_surface_tldr_stub_source_v1(rows: [text]) -> text?:
+    val (stub, reason) = _tldr_stub_source_or_reason_v1(rows)
+    if reason != "": None else: Some(stub)
 
 fn _parse_tldr_stub_checked_v1(stub: text, module_path: text) -> ParserModule?:
     par_had_error_clear_v1()
@@ -182,6 +188,22 @@ pub fn module_surface_tldr_stub_module_v1(module_id: text, rows: [text]) -> Pars
     val module_path = module_id.replace(".", "/") + ".spl"
     _parse_tldr_stub_checked_v1(stub.unwrap(), module_path)
 
+# Why module_surface_from_tldr_v1 fails closed on these rows, "" when it
+# builds: a stub reason above, stub-parse-error or surface-build-error. Only
+# called for a refused summary, so the builder's success path is unchanged.
+pub fn module_surface_tldr_reject_reason_v1(module_id: text, rows: [text]) -> text:
+    val (stub, reason) = _tldr_stub_source_or_reason_v1(rows)
+    if reason != "":
+        return reason
+    val module_path = module_id.replace(".", "/") + ".spl"
+    val parsed_opt = _parse_tldr_stub_checked_v1(stub, module_path)
+    if parsed_opt.is_none():
+        return "stub-parse-error"
+    val source = SourceFile(path: module_path, module_name: module_id, content: stub)
+    if module_surface_from_module(parsed_opt.unwrap(), source, 0).is_err():
+        return "surface-build-error"
+    ""
+
 # Build ModuleSurface from TLDR entries.
 pub fn module_surface_from_tldr_v1(module_id: text, rows: [text]) -> ModuleSurface?:
     val stub = module_surface_tldr_stub_source_v1(rows)
@@ -197,4 +219,4 @@ pub fn module_surface_from_tldr_v1(module_id: text, rows: [text]) -> ModuleSurfa
         return None
     Some(built.unwrap())
 
-export module_surface_tldr_stub_source_v1, module_surface_tldr_stub_module_v1, module_surface_from_tldr_v1
+export module_surface_tldr_stub_source_v1, module_surface_tldr_stub_module_v1, module_surface_from_tldr_v1, module_surface_tldr_reject_reason_v1

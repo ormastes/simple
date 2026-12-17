@@ -1,7 +1,7 @@
 # Stage 2 parser rejects the tuple pattern in interpreter_control.spl:1963 (if val (method, owner) = ...)
 
 **Filed:** 2026-12-15 (lane sub4-s2-push-own)
-**Status:** open
+**Status:** closed
 
 Release 76708040e78 added 'if val (method, owner) = self.imported_static_method(...)' at interpreter_control.spl:1963. The Stage 2 parser stops there ('1963:40: expected identifier or constructor pattern after if val/var'), so every embedded-frontend spec that imports the backend interpreter fails to parse on Stage 2 (interpreter_mut_param_copyout_spec, interpreter_free_me_receiver_copyback_hir_spec). The seed parses it.
 

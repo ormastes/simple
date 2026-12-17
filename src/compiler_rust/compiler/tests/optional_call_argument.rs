@@ -305,3 +305,60 @@ fn forward_declared_callee_still_rejects_unguarded_optional() {
         assert_option_arg(body);
     }
 }
+
+#[test]
+fn scalar_optional_payload_is_rejected_without_guard_and_accepted_with_guard() {
+    let bad_sources = [
+        r#"
+enum Input:
+    Number(value: i64?)
+    Empty
+fn take(n: i64) -> i64:
+    n
+fn probe(x: Input) -> i64:
+    match x:
+        case Input.Number(value): return take(value)
+        case _: return 0
+"#,
+        r#"
+enum Input:
+    Label(name: text?)
+    Empty
+fn take(s: text) -> i64:
+    0
+fn probe(x: Input) -> i64:
+    match x:
+        case Input.Label(name): return take(name)
+        case _: return 0
+"#,
+    ];
+    for source in bad_sources {
+        let ast = Parser::new(source).parse().expect("parse");
+        let err = hir::lower(&ast).expect_err("must reject unguarded scalar optional").to_string();
+        assert!(err.contains("E1003") && err.contains("E-OPTION-ARG"), "{err}");
+    }
+
+    let good_source = r#"
+enum Input:
+    Number(value: i64?)
+    Label(name: text?)
+    Empty
+fn take_num(n: i64) -> i64:
+    n
+fn take_text(s: text) -> i64:
+    0
+fn safe(x: Input) -> i64:
+    match x:
+        case Input.Number(value):
+            if val v = value:
+                return take_num(v)
+            return 0
+        case Input.Label(name):
+            if not name.?:
+                return 0
+            return take_text(name)
+        case _: return 0
+"#;
+    let ast = Parser::new(good_source).parse().expect("parse");
+    hir::lower(&ast).expect("guarded scalar optional must be accepted");
+}

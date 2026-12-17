@@ -8,7 +8,7 @@
 
 ---
 
-## 1. Wave Execution Ledger (`P5A-W0` – `P5A-W4`)
+## 1. Wave Execution Ledger (`P5A-W0` – `P5A-W6`)
 
 | Wave | PR | Merge Commit | Scope | Status |
 |---|---|---|---|---|
@@ -16,7 +16,9 @@
 | `P5A-W1` | `#17801` | `11b44c46737` | Root fixes + dual SSpecs/manuals (`test_runner_new` descendant PGID reap, `package.registry` `Result<(), text>` diagnostics, `process-tree-rss-watchdog.pl` + `admit-built-stage2-compiler-tests.shs` consecutive slow-sample guard) | `COMPLETED` |
 | `P5A-W2` | `#17905` | `d4b5ce498c1` | Empirical `GH-RC74` + `STAGE2-97F762A` + QEMU verification matrix, `thor_linux_qemu_receipts.sdn`, native `baremetal_image_scan_timing_probe`, 4 new SSpec/prevention specs + `.md` manuals | `COMPLETED` |
 | `P5A-W3` | `#17907` | `84c308c8bd8` | Tracking DB closure (`7` bugs + `5` TODOs = `12` closed), Tracking v2 classification/receipts/disposition, `61` empirical `*_blockers` rows, `43` `.sdn` shards/files resealed with `.xxh3_*.csm` | `COMPLETED` |
-| `P5A-W4` | PR #5 | *(this wave)* | Sync `plan12_p5_app_linux_qemu_inventory_2026-12-16.sdn` with live DB state, `/verify` readiness + push gates, final completion report, worktree cleanup | `COMPLETED` |
+| `P5A-W4` | `#17909` | `f676760a2fb` | Sync `plan12_p5_app_linux_qemu_inventory_2026-12-16.sdn` with live DB state, `/verify` readiness + push gates, final completion report, worktree cleanup | `COMPLETED` |
+| `P5A-W5` | `#17999` | `3a0db90f23b` | Parallel Cranelift empirical probe (`objdump` + `-134` trap), satellite repo transfers (`simple-caret-suite#24`, `simple-os#9`), `todo:1479` close, `open -> blocked` sync (**`0` `open` remaining**) | `COMPLETED` |
+| `P5A-W6` | PR #7 | *(this wave)* | 4-lane parallel fixes (`regex_nfa/utils`, `sql_parser`, `js_engine`, extended `core-c-bootstrap` capsule -> native `simple_mcp_server` link), dual SSpecs + `.md` manuals, closed `regex_engine_no_spl_candidate_verify_api_2026-06-15` | `COMPLETED` |
 
 ---
 
@@ -90,3 +92,31 @@ All 61 non-foreign open/pending/blocked items carry explicit empirical `bug_bloc
 5. **Host / QEMU / Cross-OS Device Capabilities Absent on `thor`:** `/dev/kvm` permission + `ramfb_device: false` (QEMU 8.2.2 `aarch64`), `hda-pci-enable-provider-missing` (QEMU `x86_64` WM), `libssl-dev`, `podman`, Vulkan ICD, interactive SDL display, and Windows/FreeBSD/macOS guests (`todo:1188`, `todo:1163`, `wm_guest_css_var...`, `simpleos_wm_4k...`, `todo:474`, `todo:485`, `todo:491`, `todo:870`, `todo:1324`, `todo:1480`, `2026-12-16_orphaned_simple_mcp_servers_survive_dead_parent_windows`).
 
 Frozen legacy `doc/08_tracking/bug/bug_db.sdn` and foreign-claimed TODOs (`377`, `752`, `972`, `1106`) remain untouched.
+
+---
+
+## 6. Wave `P5A-W5` Parallel Closeout & Zero-`open` Final State (`2026-12-17`)
+
+Following `plan12_p5_app_w5_carbon_hr_closeout_plan_2026-12-17.md`, all **28 remaining `open` records** (`6` bugs + `22` non-foreign TODOs) plus `2` split-repo `verification_pending` bugs were resolved across three parallel lanes:
+
+1. **Direct Verified Closure (`1` TODO):** Closed `todo:1479` (`completed`) backed by upstream closure `0ba26bfbc130` (`mcp_win32_wrapper_{reproducer,prevention}_spec.spl`, `tools-76.1`).
+2. **Two-Phase Satellite Split Transfers (`6` Items -> `wontfix` / `closed`, `disposition=superseded`):**
+   - `ormastes/simple-caret-suite#24` (`85041d58e97193a2795508d34d232c1be4b9a2b2`): `app_launchers_no_admitted_runtime_aarch64_linux_2026_10_19`, `todo:1280`, `todo:1283`.
+   - `ormastes/simple-os#9` (`61e141d65f77708f6a4258107c4f84dc06a60d31`): `wm_guest_css_var_unresolved_blocks_material_admission_2026-08-09`, `simpleos_wm_4k_footprint_exceeds_heap_window_2026-07-14`, `todo:1163`.
+3. **Empirical Cranelift Probe & `open -> blocked` Hygiene (`22` Items):**
+   - `objdump -d` + minimal `main.spl` / `lib.common.io.types` `--backend=cranelift` probes on `GH-RC74` `bin/simple-runtime` (`ffd2e436...`) confirmed `0x25c9eac T spl_cranelift_new_aot_module_config_v2` calls `rt_trap_unimplemented` (`exit -134` / `SIGABRT(6)`), while `libsimple_compiler_backfill.a` holds the Rust implementation; updated `rc74_spk_runtime...`, `todo:1378`, and `20` other verified-blocked items (`4` bugs + `16` TODOs) to `blocked`. (`pure_llvm_archive_provider_redeclares_local_symbols_2026-12-13` was already transitioned `open -> verification_pending` upstream in `44c2468f88f`.)
+- **Final 97-Record Totals (W5):** **`40` terminal** (`29` `closed`, `10` `wontfix`, `1` `fixed`), **`53` non-foreign blocked/pending** (`27` `blocked`, `25` `verification_pending`, `1` `fix-implemented-verification-pending`), **`4` foreign-claimed `blocked`** (`377, 752, 972, 1106`), **`0` `open`**.
+
+---
+
+## 7. Wave `P5A-W6` 4-Lane Parallel Code Fixes, Capsule Link & Verification (`2026-12-17`)
+
+1. **Regex Engine Fix & Bug Closure (`regex_engine_no_spl_candidate_verify_api_2026-06-15`):**
+   - Removed `text as i64` runtime casts in `src/lib/nogc_sync_mut/tooling/regex_nfa.spl` and `regex_utils.spl`, modernized `test/01_unit/app/tooling/regex_utils_spec.spl` (`7/7 PASS` on `STAGE2-97F762A`), and added distinct prevention spec `test/01_unit/app/tooling/regex_candidate_verify_range_prevention_spec.spl` (`4/4 PASS`) + manual `doc/06_spec/01_unit/app/tooling/regex_candidate_verify_range_prevention_spec.md`. Closed bug (`status=closed`, `bug_disposition=fixed`, `close_evidence`).
+2. **Extended `core-c-bootstrap` Capsule & Native `simple_mcp_server` Link:**
+   - Added `runtime_core_io_exports.c` to `scripts/check/build-core-c-bootstrap-runtime-capsule.shs` (`79/79` checks PASS, `libsimple_runtime.a` sha256 `e3a92f0d75886a6247e09dee539589f0c73e48820b0c13054e5e9f913777787b`, `core_c_bootstrap_runtime_capsule_contract_spec.spl` `6/6 PASS`).
+   - Built native `simple_mcp_server` via `GH-RC74` + extended capsule (`393` objects, `2,483,200` bytes, sha256 `120408639fdd9e8165eaf75af5ff4d417a3042944761110e1f4312b620c982ec`, `--probe` `189` tools `RC=0`, JSON-RPC stdio `RC=0`). Diagnosed remaining `mcp_stdio_integration_spec.spl` (`12/16`) failure in `main_editor_tools.spl:28` (`SIMPLE_MCP_REQUEST_SCOPE=1` `SIGSEGV`, `=0` passes `RC=0`).
+3. **PureDatabase SQL Parser, JS Engine & Root-Cause Diagnostics:**
+   - Fixed `sql_parser.spl` `_is_digit`/`_is_alpha` `text as i64` casts (`pure_sql_select_cache_spec.spl` Ex1 PASS); fixed `LogLevel` import, `nil -> None`, and `JsInterpreter` `bc_reg_*` `me` methods (`function_scope_chain_and_global_constructors_spec` `4/4`, `js_native_confinement_spec` `6/6`, `es2015_parser_prevention_spec` `4/4`, new `js_bytecode_reg_and_option_none_prevention_spec` `2/2` PASS on `STAGE2-97F762A`).
+   - Audited `todo:1401` (`18/18` Node atomic journal PASS + `10/10` store PASS; pending Stage 3 review of `5213d49c8c30`), `todo:782/784/785/786`, `dist_build_issued_root_authority` (`seg.chars()` on `STAGE2`), `sdn_tuple_receiver_spec` (`Ok(1) == Ok(1)` fixed in `06c65e43d44`), and `test_daemon` unit specs (`8/8`, `6/6`, `3/3` PASS).
+- **Updated 97-Record Totals (`P5A-W6`):** **`41` terminal** (`30` `closed`, `10` `wontfix`, `1` `fixed`), **`52` non-foreign blocked/pending** (`27` `blocked`, `24` `verification_pending`, `1` `fix-implemented-verification-pending`), **`4` foreign-claimed `blocked`** (`377, 752, 972, 1106`), **`0` `open`**.

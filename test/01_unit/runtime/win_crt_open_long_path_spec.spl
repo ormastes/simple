@@ -1,0 +1,74 @@
+# @req REQ-SSPEC-UNIT
+"""
+# Windows CRT file wrappers long-path test (`runtime_crt_file.h`)
+
+Compiles and runs `test/01_unit/runtime/win_crt_open_long_path_test.c` on Windows
+to prove `rt_crt_open`, `rt_crt_fopen`, `rt_crt_unlink`, and `rt_crt_rmdir`
+widen paths via `rt_win_long_path_widen` for `>300`-char paths ending in
+`.owner-hirkey.tmp.12345.22` and fail closed on NULL/invalid inputs.
+On non-Windows hosts, checks that `runtime_crt_file.h` preserves the widening
+and NULL-guard contracts.
+"""
+
+# @tag:unit
+# @tag:runtime
+
+use std.spec.*
+use std.io_runtime.{file_exists, file_read, env_get, process_run_bounded}
+
+fn _find_windows_clang() -> text:
+    val llvm = "C:/Program Files/LLVM/bin/clang.exe"
+    if file_exists(llvm):
+        return llvm
+    val up = (env_get("USERPROFILE") ?? "").replace("\\", "/")
+    if up != "":
+        val mingw = "{up}/.simple/toolchains/llvm-mingw-20260922-ucrt-x86_64/bin/clang.exe"
+        if file_exists(mingw):
+            return mingw
+    val w = process_run_bounded("where.exe", ["clang"], 0, -1)
+    if w.2 == 0:
+        val lines = w.0.replace("\r\n", "\n").split("\n")
+        if lines.len() > 0 and lines[0].trim() != "":
+            return lines[0].trim().replace("\\", "/")
+    "clang"
+
+describe "Windows runtime_crt_file.h long-path widening":
+    it "supports >300-char paths in rt_crt_open, rt_crt_fopen, rt_crt_unlink, rt_crt_rmdir and fails closed on NULL":
+        val win = (env_get("OS") ?? "") == "Windows_NT"
+        if win:
+            val clang = _find_windows_clang()
+            val tmp_root = (env_get("TEMP") ?? env_get("TMP") ?? ".").replace("\\", "/")
+            val exe = "{tmp_root}/win_crt_open_long_path_test_runner.exe"
+            val b_res = process_run_bounded(
+                clang,
+                [
+                    "-std=c11",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-O2",
+                    "-D_CRT_SECURE_NO_WARNINGS",
+                    "-D_CRT_NONSTDC_NO_WARNINGS",
+                    "-Isrc/runtime",
+                    "-Isrc/runtime/platform",
+                    "test/01_unit/runtime/win_crt_open_long_path_test.c",
+                    "-o",
+                    exe,
+                ],
+                0,
+                -1,
+            )
+            expect(b_res.2).to_equal(0)
+            val r_res = process_run_bounded(exe, [], 0, -1)
+            val _ = process_run_bounded("rm", ["-f", exe], 0, -1)
+            expect(r_res.2).to_equal(0)
+            expect(r_res.0).to_contain("win-crt-open-long-path: PASS")
+        else:
+            val hdr = (file_read("src/runtime/runtime_crt_file.h") ?? "").replace("\r\n", "\n")
+            expect(file_exists("test/01_unit/runtime/win_crt_open_long_path_test.c")).to_equal(true)
+            expect(hdr).to_contain("platform/runtime_win_long_path.h")
+            expect(hdr).to_contain("rt_win_long_path_widen(path)")
+            expect(hdr).to_contain("_wsopen_s(&fd, wide, flags, _SH_DENYNO, mode)")
+            expect(hdr).to_contain("_wfsopen(wide, wmode, _SH_DENYNO)")
+            expect(hdr).to_contain("_wunlink(wide)")
+            expect(hdr).to_contain("_wrmdir(wide)")

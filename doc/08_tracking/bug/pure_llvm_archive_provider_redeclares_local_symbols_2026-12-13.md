@@ -1,6 +1,6 @@
 # Pure LLVM archive builds declare symbols they also define
 
-**Status:** OPEN (P2). Projected from the recorded tracker disposition.
+**Status:** BLOCKED (P2 — `build-core-c-bootstrap-runtime-capsule.shs` 77/77 PASS; full Stage 3 pure-LLVM archive pass requires Stage 3 producer; synced 2026-12-17)
 
 The pure-Simple Stage 2 compiler pinned at `5fc67046a9b4` fails to build the pure `simple-core` archive from release source `66bd7010afa`. The compiler's LLVM output declares `rt_array_get` as an external function and then defines it in the same provider module. Clang rejects the IR before the archive is linked. This blocks native verification of the pure-Simple text ownership ABI in todo 1125.
 
@@ -33,3 +33,6 @@ fixture uses the provider's two i64 arguments.
 The source-level fixtures use the compiler-library interpreter. Keep this
 issue open for the canonical archive and ownership smoke with a rebuilt
 Stage 2. The retained local Stage 2 predates this emitter change.
+
+## 2026-12-17 Tracking Blocker Sync (Plan 12 P5A-W5)
+- Transitioned primary shard status `open` -> `blocked` matching verified `bug_blockers` (`blk_p5a_w3_thor`) receipt in `doc/09_report/evidence/p5_app_rel100_20261216/thor_linux_qemu_receipts.sdn`.

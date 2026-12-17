@@ -4,7 +4,8 @@ use std.tooling.easy_fix.types.{easyfix_id, easyfix_description, easyfix_replace
 use compiler.tools.lint._LintMain.config_and_model.{
     LintConfig, LintDiag, LintFileResult, LintProfile, LintReadFileResult,
     LintRunResult, Linter, apply_config_level, find_project_sdn, lint_read_file,
-    lint_suppression_issue_level, resolve_lint_config, should_keep_lint_result
+    lint_suppression_issue_level, resolve_lint_config, resolve_lint_config_with_lines,
+    resolve_prepared_lint_config_with_lines, should_keep_lint_result
 }
 use compiler.tools.lint._LintMain.gpu_2d_perf_lints.{lint_gpu_2d_perf}
 use compiler.tools.lint._LintMain.rule_cost_tier.{
@@ -373,7 +374,11 @@ impl Linter:
     me lint_source(path: String, content: String) -> [LintRunResult]:
         self.results = []
 
-        val file_config = resolve_lint_config(self.config, path, content)
+        val lines = content.split("\n")
+        val file_config = if self.prepared_config_path == path:
+            resolve_prepared_lint_config_with_lines(self.config, lines)
+        else:
+            resolve_lint_config_with_lines(self.config, path, lines)
         if self.retain_combined_view:
             self.last_resolved_path = path
             self.last_resolved_config = Some(file_config)
@@ -383,7 +388,6 @@ impl Linter:
             self.results.push(LintRunResult.new(path, issue.line, issue.column, diagnostic))
 
         # Pre-execution cost admission for pattern-based line checks
-        val lines = content.split("\n")
         val run_unused_code = lint_admit_and_record_v1(file_config, "unused_code")
         val run_style_convention = lint_admit_and_record_v1(file_config, "style_convention")
         val run_unfold_init = lint_admit_and_record_v1(file_config, "init_boundary_violation")
@@ -456,6 +460,10 @@ impl Linter:
                 val rule_id = lint_rule_code_from_easyfix_id(easyfix_id(fix))
                 if rule_id == "non_exhaustive_match":
                     catch_all_fixes[lint_line_from_easyfix_id(easyfix_id(fix))] = fix
+                    continue
+                if rule_id == "W0404":
+                    # W0404 is owned by the parsed AST check (check_wide_public_file) in
+                    # lint_cli_source / query_lint; L:wide_public carries an empty no-op edit.
                     continue
                 val lint = LintDiag.new(rule_id, LintLevel.Warn, LintCategory.Warning, easyfix_description(fix))
                     .with_easy_fix(fix)
@@ -581,8 +589,14 @@ impl Linter:
     # `error`). Reported at LintLevel.Warn for the same reason LEADOP001 is:
     # a rule must not be escalated to Deny before its population is converted.
     me check_dynamic_capability_acquire_spl(path: String, content: String):
-        val cfg = load_critical_mode_config("config/critical_mode.sdn")
-        val mode = if cfg.enabled: cfg.dynamic_acquire else: "allow"
+        if not self.critical_dynamic_acquire_loaded:
+            val cfg = load_critical_mode_config("config/critical_mode.sdn")
+            self.critical_dynamic_acquire_mode = if cfg.enabled:
+                cfg.dynamic_acquire
+            else:
+                "allow"
+            self.critical_dynamic_acquire_loaded = true
+        val mode = self.critical_dynamic_acquire_mode
         if mode == "allow":
             return
         val findings = check_dynamic_capability_acquire(content, path, [], mode)

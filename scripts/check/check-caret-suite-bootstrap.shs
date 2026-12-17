@@ -2,32 +2,72 @@
 # Bootstrap-owned LLM Caret suite gates. Never run from the push hook.
 set -u
 
-OWNER_ROOT=$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd -P)
-ROOT=$OWNER_ROOT
-if [ "${1:-}" = --source-root ]; then
-    [ "$#" -ge 2 ] || exit 2
-    ROOT=$(CDPATH= cd -- "$2" && pwd -P) || exit 2
-    shift 2
-fi
+OWNER_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." 2>/dev/null && pwd -P) || {
+    echo "ERROR — nothing was checked (cannot resolve script root)"
+    exit 2
+}
+ROOT=${ROOT_DIR:-$OWNER_ROOT}
+GATE=""
+SELF_TEST=0
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --source-root|--root)
+            [ "$#" -ge 2 ] || { echo "ERROR — nothing was checked (missing $1 value)"; exit 2; }
+            ROOT=$(CDPATH= cd -- "$2" 2>/dev/null && pwd -P) || {
+                echo "ERROR — nothing was checked (invalid source root: $2)"
+                exit 2
+            }
+            shift 2
+            ;;
+        --gate)
+            [ "$#" -ge 2 ] || { echo "ERROR — nothing was checked (missing --gate value)"; exit 2; }
+            GATE=$2
+            shift 2
+            ;;
+        --self-test)
+            SELF_TEST=1
+            shift
+            ;;
+        *)
+            echo "ERROR — nothing was checked (usage: $0 --gate local-torch|provider-wrappers|agent-primitives|multi-manager | --self-test)"
+            exit 2
+            ;;
+    esac
+done
+
 SIMPLE=${SIMPLE_BINARY:-$ROOT/bin/simple}
 STAGE4_PROVENANCE=${CARET_STAGE4_PROVENANCE:-}
-GATE=""
+
+push_error() {
+    echo "ERROR — nothing was checked ($1)"
+    exit 2
+}
+
+fail_verdict() {
+    echo "FAIL — caret-suite: $1"
+    exit 1
+}
 
 results_are_green() {
     _results_file=$1
     _expected_total=$2
-    _results_prefix_count=$(grep -c '^Results:' "$_results_file" || true)
-    _summary_count=$(grep -Ec '^Results: [0-9]+ total, [0-9]+ passed, [0-9]+ failed$' "$_results_file" || true)
-    [ "$_results_prefix_count" -eq 1 ] && [ "$_summary_count" -eq 1 ] || return 1
-    _results_line=$(grep -E '^Results: [0-9]+ total, [0-9]+ passed, [0-9]+ failed$' "$_results_file")
-    _counts=$(printf '%s\n' "$_results_line" | sed -n 's/^Results: \([0-9][0-9]*\) total, \([0-9][0-9]*\) passed, \([0-9][0-9]*\) failed$/\1 \2 \3/p')
+    [ -f "$_results_file" ] && [ -r "$_results_file" ] || return 2
+    _p_rc=0
+    _results_prefix_count=$(grep -c '^Results:' "$_results_file" 2>/dev/null) || _p_rc=$?
+    [ "$_p_rc" -le 1 ] || return 2
+    _s_rc=0
+    _summary_count=$(grep -Ec '^Results: [0-9]+ total, [0-9]+ passed, [0-9]+ failed$' "$_results_file" 2>/dev/null) || _s_rc=$?
+    [ "$_s_rc" -le 1 ] || return 2
+    [ "${_results_prefix_count:-0}" -eq 1 ] && [ "${_summary_count:-0}" -eq 1 ] || return 1
+    _results_line=$(grep -E '^Results: [0-9]+ total, [0-9]+ passed, [0-9]+ failed$' "$_results_file") || return 2
+    _counts=$(printf '%s\n' "$_results_line" | sed -n 's/^Results: \([0-9][0-9]*\) total, \([0-9][0-9]*\) passed, \([0-9][0-9]*\) failed$/\1 \2 \3/p') || return 2
     set -- $_counts
     [ "$#" -eq 3 ] && [ "$1" -eq "$_expected_total" ] && [ "$1" -gt 0 ] && [ "$1" -eq "$2" ] && [ "$3" -eq 0 ]
 }
 
 self_test_results_parser() {
-    _parser_tmp=$(mktemp -d) || return 2
-    trap 'rm -rf "$_parser_tmp"' EXIT HUP INT TERM
+    _parser_tmp=$(mktemp -d "${TMPDIR:-/tmp}/caret-parser-st.XXXXXX" 2>/dev/null) || return 2
     printf '%s\n' 'Results: 4 total, 4 passed, 0 failed' > "$_parser_tmp/green"
     printf '%s\n' 'Results: 4 total, 3 passed, 1 failed' > "$_parser_tmp/failed"
     printf '%s\n' 'Results: 0 total, 0 passed, 0 failed' > "$_parser_tmp/empty"
@@ -35,42 +75,56 @@ self_test_results_parser() {
     printf '%s\n' 'Results: 4 total, 4 passed, 0 failed' 'Results: 4 total, 4 passed, 0 failed' > "$_parser_tmp/duplicate"
     printf '%s\n' 'Results: 4 total, 4 passed, 0 failed' 'Results: 4 total, 4 passed, 0 failed (ignored suffix)' > "$_parser_tmp/canonical-plus-malformed"
     : > "$_parser_tmp/missing"
-    results_are_green "$_parser_tmp/green" 4 || { rm -rf "$_parser_tmp"; return 1; }
-    ! results_are_green "$_parser_tmp/green" 3 || { rm -rf "$_parser_tmp"; return 1; }
-    ! results_are_green "$_parser_tmp/failed" 4 || { rm -rf "$_parser_tmp"; return 1; }
-    ! results_are_green "$_parser_tmp/empty" 4 || { rm -rf "$_parser_tmp"; return 1; }
-    ! results_are_green "$_parser_tmp/malformed" 4 || { rm -rf "$_parser_tmp"; return 1; }
-    ! results_are_green "$_parser_tmp/duplicate" 4 || { rm -rf "$_parser_tmp"; return 1; }
-    ! results_are_green "$_parser_tmp/canonical-plus-malformed" 4 || { rm -rf "$_parser_tmp"; return 1; }
-    ! results_are_green "$_parser_tmp/missing" 4 || { rm -rf "$_parser_tmp"; return 1; }
+    _st_expect() {
+        _st_want=$1; _st_file=$2; _st_exp=$3
+        _st_rc=0
+        results_are_green "$_st_file" "$_st_exp" || _st_rc=$?
+        [ "$_st_rc" -ne 2 ] || return 2
+        [ "$_st_rc" -eq "$_st_want" ]
+    }
+    _st_expect 0 "$_parser_tmp/green" 4 || { _rc=$?; rm -rf "$_parser_tmp"; return "$_rc"; }
+    _st_expect 1 "$_parser_tmp/green" 3 || { _rc=$?; rm -rf "$_parser_tmp"; return "$_rc"; }
+    _st_expect 1 "$_parser_tmp/failed" 4 || { _rc=$?; rm -rf "$_parser_tmp"; return "$_rc"; }
+    _st_expect 1 "$_parser_tmp/empty" 4 || { _rc=$?; rm -rf "$_parser_tmp"; return "$_rc"; }
+    _st_expect 1 "$_parser_tmp/malformed" 4 || { _rc=$?; rm -rf "$_parser_tmp"; return "$_rc"; }
+    _st_expect 1 "$_parser_tmp/duplicate" 4 || { _rc=$?; rm -rf "$_parser_tmp"; return "$_rc"; }
+    _st_expect 1 "$_parser_tmp/canonical-plus-malformed" 4 || { _rc=$?; rm -rf "$_parser_tmp"; return "$_rc"; }
+    _st_expect 1 "$_parser_tmp/missing" 4 || { _rc=$?; rm -rf "$_parser_tmp"; return "$_rc"; }
     rm -rf "$_parser_tmp"
 }
 
 assert_spec_scenarios() {
     _spec_path=$1
     _expected=$2
-    _actual=$(grep -Ec '^[[:space:]]*it "' "$ROOT/$_spec_path" || true)
-    [ "$_actual" -eq "$_expected" ]
+    [ -f "$ROOT/$_spec_path" ] && [ -r "$ROOT/$_spec_path" ] || return 2
+    _a_rc=0
+    _actual=$(grep -Ec '^[[:space:]]*it "' "$ROOT/$_spec_path" 2>/dev/null) || _a_rc=$?
+    [ "$_a_rc" -le 1 ] || return 2
+    [ "${_actual:-0}" -eq "$_expected" ]
 }
 
 # Guard against gate-count drift: every `run_spec <path> <n>` expectation in
 # this script must equal the number of `it "` scenarios in that spec file.
-# Landed after the provider_spec 36 -> 42 correction was applied to the
-# --self-test scenario table but NOT to the local-torch lane's run_spec line,
-# which would have failed the gate on a fully green suite.
 expectations_match_scenarios() {
     _script=$1
     _base=$2
+    [ -f "$_script" ] && [ -r "$_script" ] || return 2
     _bad=""
     _seen=0
-    _rows=$(grep -oE 'run'_'spec [^ ]+ [0-9]+' "$_script" | sed 's/^run_spec //')
+    _g_rc=0
+    _raw=$(grep -oE 'run'_'spec [^ ]+ [0-9]+' "$_script" 2>/dev/null) || _g_rc=$?
+    [ "$_g_rc" -le 1 ] || return 2
+    _rows=$(printf '%s\n' "$_raw" | sed 's/^run_spec //') || return 2
     for _row in $(printf '%s\n' "$_rows" | tr ' ' ':'); do
         [ -n "$_row" ] || continue
         _p=${_row%:*}
         _declared=${_row##*:}
         _seen=$((_seen + 1))
-        if [ -f "$_base/$_p" ]; then
-            _actual=$(grep -Ec '^[[:space:]]*it "' "$_base/$_p" || true)
+        if [ -f "$_base/$_p" ] && [ -r "$_base/$_p" ]; then
+            _i_rc=0
+            _actual=$(grep -Ec '^[[:space:]]*it "' "$_base/$_p" 2>/dev/null) || _i_rc=$?
+            [ "$_i_rc" -le 1 ] || return 2
+            [ -n "$_actual" ] || _actual=0
         else
             _actual=-1
         fi
@@ -84,104 +138,155 @@ expectations_match_scenarios() {
 self_test_run_spec_expectation_parity() {
     # (1) Reproducing: the exact 36-vs-42 drift shape must be DETECTED, and the
     #     aligned twin must pass — a detector that fails everything proves nothing.
-    _drift_tmp=$(mktemp -d) || return 2
+    _drift_tmp=$(mktemp -d "${TMPDIR:-/tmp}/caret-drift-st.XXXXXX" 2>/dev/null) || return 2
     mkdir -p "$_drift_tmp/spec"
     printf '    it "a" {\n    it "b" {\n' > "$_drift_tmp/spec/two_it_spec.spl"
     printf 'run'_'spec spec/two_it_spec.spl 1 || exit 1\n' > "$_drift_tmp/drifted.shs"
     printf 'run'_'spec spec/two_it_spec.spl 2 || exit 1\n' > "$_drift_tmp/aligned.shs"
     printf 'echo no expectations here\n' > "$_drift_tmp/empty.shs"
     printf 'run'_'spec spec/absent_spec.spl 3 || exit 1\n' > "$_drift_tmp/missing.shs"
-    ! expectations_match_scenarios "$_drift_tmp/drifted.shs" "$_drift_tmp" 2>/dev/null || { rm -rf "$_drift_tmp"; return 1; }
-    expectations_match_scenarios "$_drift_tmp/aligned.shs" "$_drift_tmp" 2>/dev/null || { rm -rf "$_drift_tmp"; return 1; }
-    ! expectations_match_scenarios "$_drift_tmp/empty.shs" "$_drift_tmp" 2>/dev/null || { rm -rf "$_drift_tmp"; return 1; }
-    ! expectations_match_scenarios "$_drift_tmp/missing.shs" "$_drift_tmp" 2>/dev/null || { rm -rf "$_drift_tmp"; return 1; }
+    _ex_expect() {
+        _ex_want=$1; _ex_script=$2; _ex_base=$3
+        _ex_rc=0
+        expectations_match_scenarios "$_ex_script" "$_ex_base" 2>/dev/null || _ex_rc=$?
+        [ "$_ex_rc" -ne 2 ] || return 2
+        [ "$_ex_rc" -eq "$_ex_want" ]
+    }
+    _ex_expect 1 "$_drift_tmp/drifted.shs" "$_drift_tmp" || { _rc=$?; rm -rf "$_drift_tmp"; return "$_rc"; }
+    _ex_expect 0 "$_drift_tmp/aligned.shs" "$_drift_tmp" || { _rc=$?; rm -rf "$_drift_tmp"; return "$_rc"; }
+    _ex_expect 1 "$_drift_tmp/empty.shs" "$_drift_tmp" || { _rc=$?; rm -rf "$_drift_tmp"; return "$_rc"; }
+    _ex_expect 1 "$_drift_tmp/missing.shs" "$_drift_tmp" || { _rc=$?; rm -rf "$_drift_tmp"; return "$_rc"; }
     rm -rf "$_drift_tmp"
     # (2) Generalizing: EVERY run_spec expectation in this gate, across all four
     #     lanes (local-torch, provider-wrappers, agent-primitives, multi-manager).
-    expectations_match_scenarios "$0" "$ROOT" || return 1
+    expectations_match_scenarios "$0" "$ROOT"
 }
 
-push_error() {
-    echo "STATUS: ERROR caret-suite nothing was checked ($1)" >&2
-    exit 2
-}
+if [ "$SELF_TEST" -eq 1 ]; then
+    [ -f "$ROOT/config/check/must_check_gates.sdn" ] && [ -r "$ROOT/config/check/must_check_gates.sdn" ] ||
+        push_error "missing or unreadable $ROOT/config/check/must_check_gates.sdn"
+    [ -d "$ROOT/scripts/check" ] ||
+        push_error "missing scripts/check directory under $ROOT"
 
-case "${1:-}" in
-    --gate) GATE=${2:-}; shift 2 ;;
-    --self-test)
-        self_test_results_parser || { echo "STATUS: FAIL caret-suite results-parser"; exit 1; }
-        self_test_run_spec_expectation_parity || { echo "STATUS: FAIL caret-suite run-spec-expectation-parity"; exit 1; }
-        for path in \
-            src/app/llm_caret/main.spl \
-            src/app/llm_caret/local_torch.spl \
-            src/app/llm_caret/provider.spl \
-            test/01_unit/app/llm_caret/main_spec.spl \
-            test/01_unit/app/llm_caret/local_torch_spec.spl \
-            test/01_unit/app/llm_caret/provider_spec.spl \
-            test/01_unit/app/llm_caret/server_spec.spl \
-            test/01_unit/app/llm_caret/agent_runtime_provider_spec.spl \
-            test/03_system/llm_caret_agent_backends_spec.spl \
-            test/03_system/llm_caret_multi_manager_spec.spl \
-            test/03_system/app/llm_caret/feature/llm_caret_messaging_http_application_spec.spl \
-            test/03_system/app/llm_caret/feature/llm_caret_messaging_mcp_spec.spl; do
-            [ -f "$ROOT/$path" ] || { echo "STATUS: FAIL caret-suite missing=$path"; exit 1; }
-        done
-        for spec_count in \
-            test/01_unit/app/llm_caret/main_spec.spl:71 \
-            test/01_unit/app/llm_caret/local_torch_spec.spl:9 \
-            test/01_unit/app/llm_caret/provider_spec.spl:43 \
-            test/01_unit/app/llm_caret/server_spec.spl:37 \
-            test/01_unit/app/llm_caret/agent_runtime_provider_spec.spl:5 \
-            test/03_system/llm_caret_agent_backends_spec.spl:6 \
-            test/03_system/app/llm_caret/feature/llm_caret_messaging_http_application_spec.spl:2 \
-            test/03_system/app/llm_caret/feature/llm_caret_messaging_mcp_spec.spl:3 \
-            test/03_system/llm_caret_multi_manager_spec.spl:3; do
-            _spec=${spec_count%:*}
-            _count=${spec_count##*:}
-            assert_spec_scenarios "$_spec" "$_count" || { echo "STATUS: FAIL caret-suite scenario-count=$spec_count"; exit 1; }
-        done
-        _binding_out=$(CARET_STAGE4_PROVENANCE= SIMPLE_BINARY=/bin/true sh "$0" --gate provider-wrappers 2>&1)
-        _binding_rc=$?
-        [ "$_binding_rc" -eq 1 ] && printf '%s\n' "$_binding_out" | grep -qx 'STATUS: FAIL caret-suite missing-admitted-stage4-provenance' || { echo "STATUS: FAIL caret-suite stage4-binding-mutation"; exit 1; }
-        grep -Fq 'caret-provider-wrappers, bootstrap, false, automated, "sh scripts/check/check-caret-suite-bootstrap.shs --gate provider-wrappers"' "$ROOT/config/check/must_check_gates.sdn" || { echo "STATUS: FAIL caret-suite provider-tier-contract"; exit 1; }
-        grep -Fq 'caret-messaging-primitives, bootstrap, false, automated, "sh scripts/check/check-caret-suite-bootstrap.shs --gate agent-primitives"' "$ROOT/config/check/must_check_gates.sdn" || { echo "STATUS: FAIL caret-suite messaging-tier-contract"; exit 1; }
-        grep -Fq 'caret-batch-process-adapter, bootstrap, false, automated, "sh scripts/check/check-caret-suite-bootstrap.shs --gate multi-manager"' "$ROOT/config/check/must_check_gates.sdn" || { echo "STATUS: FAIL caret-suite batch-tier-contract"; exit 1; }
-        inventory=$(mktemp) || push_error "cannot create push inventory"
-        trap 'rm -f "$inventory"' EXIT
-        find "$ROOT/scripts/check" -type f -name '*push*.shs' -print >"$inventory" ||
-            push_error "push script enumeration failed"
-        checked=0
-        while IFS= read -r script; do
-            [ -f "$script" ] && [ -r "$script" ] || push_error "unreadable script: $script"
-            if grep -F 'check-caret-suite-bootstrap.shs' "$script" >/dev/null; then
-                echo "STATUS: FAIL caret-suite push-tier-wiring $script"
-                exit 1
-            else
-                [ "$?" -eq 1 ] || push_error "cannot scan $script"
-            fi
-            checked=$((checked + 1))
-        done <"$inventory"
-        [ "$checked" -gt 0 ] || push_error "empty push script inventory"
-        echo "STATUS: PASS caret-suite-bootstrap-self-test files=$checked checked"
-        exit 0 ;;
-    *) echo "usage: $0 --gate local-torch|provider-wrappers|agent-primitives|multi-manager | --self-test" >&2; exit 2 ;;
-esac
+    _rp_rc=0
+    self_test_results_parser || _rp_rc=$?
+    [ "$_rp_rc" -eq 0 ] || {
+        [ "$_rp_rc" -eq 2 ] && push_error "results parser self-test setup failed"
+        fail_verdict "results-parser"
+    }
+
+    _par_rc=0
+    self_test_run_spec_expectation_parity || _par_rc=$?
+    [ "$_par_rc" -eq 0 ] || {
+        [ "$_par_rc" -eq 2 ] && push_error "run-spec expectation parity scan failed"
+        fail_verdict "run-spec-expectation-parity"
+    }
+
+    for path in \
+        src/app/llm_caret/main.spl \
+        src/app/llm_caret/local_torch.spl \
+        src/app/llm_caret/provider.spl \
+        test/01_unit/app/llm_caret/main_spec.spl \
+        test/01_unit/app/llm_caret/local_torch_spec.spl \
+        test/01_unit/app/llm_caret/provider_spec.spl \
+        test/01_unit/app/llm_caret/server_spec.spl \
+        test/01_unit/app/llm_caret/agent_runtime_provider_spec.spl \
+        test/03_system/llm_caret_agent_backends_spec.spl \
+        test/03_system/llm_caret_multi_manager_spec.spl \
+        test/03_system/app/llm_caret/feature/llm_caret_messaging_http_application_spec.spl \
+        test/03_system/app/llm_caret/feature/llm_caret_messaging_mcp_spec.spl; do
+        [ -f "$ROOT/$path" ] || fail_verdict "missing=$path"
+    done
+    for spec_count in \
+        test/01_unit/app/llm_caret/main_spec.spl:71 \
+        test/01_unit/app/llm_caret/local_torch_spec.spl:9 \
+        test/01_unit/app/llm_caret/provider_spec.spl:43 \
+        test/01_unit/app/llm_caret/server_spec.spl:37 \
+        test/01_unit/app/llm_caret/agent_runtime_provider_spec.spl:5 \
+        test/03_system/llm_caret_agent_backends_spec.spl:6 \
+        test/03_system/app/llm_caret/feature/llm_caret_messaging_http_application_spec.spl:2 \
+        test/03_system/app/llm_caret/feature/llm_caret_messaging_mcp_spec.spl:3 \
+        test/03_system/llm_caret_multi_manager_spec.spl:3; do
+        _spec=${spec_count%:*}
+        _count=${spec_count##*:}
+        _sc_rc=0
+        assert_spec_scenarios "$_spec" "$_count" || _sc_rc=$?
+        [ "$_sc_rc" -eq 0 ] || {
+            [ "$_sc_rc" -eq 2 ] && push_error "cannot read spec $_spec"
+            fail_verdict "scenario-count=$spec_count"
+        }
+    done
+    _binding_rc=0
+    _binding_out=$(CARET_STAGE4_PROVENANCE= SIMPLE_BINARY=/bin/true sh "$0" --source-root "$ROOT" --gate provider-wrappers 2>&1) || _binding_rc=$?
+    [ "$_binding_rc" -eq 1 ] && printf '%s\n' "$_binding_out" | grep -Fq 'missing-admitted-stage4-provenance' ||
+        fail_verdict "stage4-binding-mutation"
+    for gate_row in \
+        'caret-provider-wrappers, bootstrap, false, automated, "sh scripts/check/check-caret-suite-bootstrap.shs --gate provider-wrappers"' \
+        'caret-messaging-primitives, bootstrap, false, automated, "sh scripts/check/check-caret-suite-bootstrap.shs --gate agent-primitives"' \
+        'caret-batch-process-adapter, bootstrap, false, automated, "sh scripts/check/check-caret-suite-bootstrap.shs --gate multi-manager"'; do
+        _gr_rc=0
+        grep -Fq "$gate_row" "$ROOT/config/check/must_check_gates.sdn" || _gr_rc=$?
+        [ "$_gr_rc" -le 1 ] || push_error "grep failed scanning must_check_gates.sdn"
+        [ "$_gr_rc" -eq 0 ] || fail_verdict "tier-contract-missing"
+    done
+    inventory=$(mktemp "${TMPDIR:-/tmp}/caret-push-inv.XXXXXX" 2>/dev/null) || push_error "cannot create push inventory"
+    trap 'rm -f "$inventory"' EXIT HUP INT TERM
+    find "$ROOT/scripts/check" -type f -name '*push*.shs' -print >"$inventory" ||
+        push_error "push script enumeration failed"
+    checked=0
+    while IFS= read -r script; do
+        [ -n "$script" ] || continue
+        [ -f "$script" ] && [ -r "$script" ] || push_error "unreadable script: $script"
+        _pg_rc=0
+        grep -F 'check-caret-suite-bootstrap.shs' "$script" >/dev/null || _pg_rc=$?
+        if [ "$_pg_rc" -eq 0 ]; then
+            fail_verdict "push-tier-wiring $script"
+        elif [ "$_pg_rc" -gt 1 ]; then
+            push_error "cannot scan $script"
+        fi
+        checked=$((checked + 1))
+    done <"$inventory"
+    [ "$checked" -gt 0 ] || push_error "empty push script inventory"
+    echo "PASS — $checked push script(s) and Caret suite contracts checked (self-test)"
+    exit 0
+fi
+
+[ -n "$GATE" ] || push_error "missing --gate or --self-test"
 
 verify_stage4_binding() {
     [ -n "$STAGE4_PROVENANCE" ] || {
-        echo "STATUS: FAIL caret-suite missing-admitted-stage4-provenance" >&2
-        return 1
+        fail_verdict "missing-admitted-stage4-provenance"
     }
-    "$OWNER_ROOT/scripts/check/check-post-bootstrap-stage4-sspec.shs" "$SIMPLE" "$STAGE4_PROVENANCE" "$ROOT" >/dev/null
+    _stage4_checker=${CARET_STAGE4_SSPEC_CHECKER:-$OWNER_ROOT/scripts/check/check-post-bootstrap-stage4-sspec.shs}
+    [ -f "$_stage4_checker" ] ||
+        push_error "missing $_stage4_checker"
+    _v_rc=0
+    "$_stage4_checker" "$SIMPLE" "$STAGE4_PROVENANCE" "$ROOT" >/dev/null || _v_rc=$?
+    if [ "$_v_rc" -eq 2 ] || [ "$_v_rc" -ge 126 ]; then
+        push_error "stage4 provenance verification error rc=$_v_rc"
+    fi
+    [ "$_v_rc" -eq 0 ] || fail_verdict "stage4-provenance-rejected"
 }
 
 run_spec() {
     _spec=$1
     _expected_total=$2
-    _out=$(mktemp) || exit 2
-    "$SIMPLE" test "$ROOT/$_spec" --mode=interpreter --no-session-daemon --sequential --no-db --no-cache --assert-ran --fail-fast >"$_out" 2>&1
-    _rc=$?
-    if [ "$_rc" -ne 0 ] || ! results_are_green "$_out" "$_expected_total"; then
+    [ -x "$SIMPLE" ] || push_error "SIMPLE_BINARY is not executable: $SIMPLE"
+    [ -f "$ROOT/$_spec" ] || push_error "missing spec file: $ROOT/$_spec"
+    _out=$(mktemp "${TMPDIR:-/tmp}/caret-spec-out.XXXXXX" 2>/dev/null) || push_error "mktemp failed"
+    _rc=0
+    "$SIMPLE" test "$ROOT/$_spec" --mode=interpreter --no-session-daemon --sequential --no-db --no-cache --assert-ran --fail-fast >"$_out" 2>&1 || _rc=$?
+    if [ "$_rc" -ge 126 ]; then
+        rm -f "$_out"
+        push_error "spec runner failed to execute rc=$_rc"
+    fi
+    _rg_rc=0
+    results_are_green "$_out" "$_expected_total" || _rg_rc=$?
+    if [ "$_rg_rc" -eq 2 ]; then
+        rm -f "$_out"
+        push_error "failed parsing results for $_spec"
+    fi
+    if [ "$_rc" -ne 0 ] || [ "$_rg_rc" -ne 0 ]; then
         tail -n 20 "$_out" >&2
         rm -f "$_out"
         return 1
@@ -194,29 +299,29 @@ case "$GATE" in
     local-torch)
         # Canonical repo-local inference path: Caret's local_torch provider,
         # launched through llm_caret main and exposed by its local HTTP server.
-        verify_stage4_binding || exit 1
-        run_spec test/01_unit/app/llm_caret/main_spec.spl 71 || exit 1
-        run_spec test/01_unit/app/llm_caret/local_torch_spec.spl 9 || exit 1
-        run_spec test/01_unit/app/llm_caret/provider_spec.spl 43 || exit 1
-        run_spec test/01_unit/app/llm_caret/server_spec.spl 37 || exit 1
-        echo "STATUS: PASS caret-local-torch-launch"
+        verify_stage4_binding
+        run_spec test/01_unit/app/llm_caret/main_spec.spl 71 || fail_verdict "local-torch main_spec"
+        run_spec test/01_unit/app/llm_caret/local_torch_spec.spl 9 || fail_verdict "local-torch local_torch_spec"
+        run_spec test/01_unit/app/llm_caret/provider_spec.spl 43 || fail_verdict "local-torch provider_spec"
+        run_spec test/01_unit/app/llm_caret/server_spec.spl 37 || fail_verdict "local-torch server_spec"
+        echo "PASS — 4 local-torch Caret spec(s) checked (160 scenarios)"
         ;;
     provider-wrappers)
-        verify_stage4_binding || exit 1
-        run_spec test/01_unit/app/llm_caret/agent_runtime_provider_spec.spl 5 || exit 1
-        run_spec test/03_system/llm_caret_agent_backends_spec.spl 6 || exit 1
-        echo "STATUS: PASS caret-provider-wrapper-fixture-contracts"
+        verify_stage4_binding
+        run_spec test/01_unit/app/llm_caret/agent_runtime_provider_spec.spl 5 || fail_verdict "provider-wrappers agent_runtime_provider_spec"
+        run_spec test/03_system/llm_caret_agent_backends_spec.spl 6 || fail_verdict "provider-wrappers llm_caret_agent_backends_spec"
+        echo "PASS — 2 provider-wrapper Caret spec(s) checked (11 scenarios)"
         ;;
     agent-primitives)
-        verify_stage4_binding || exit 1
-        run_spec test/03_system/app/llm_caret/feature/llm_caret_messaging_http_application_spec.spl 2 || exit 1
-        run_spec test/03_system/app/llm_caret/feature/llm_caret_messaging_mcp_spec.spl 3 || exit 1
-        echo "STATUS: PASS caret-messaging-primitives"
+        verify_stage4_binding
+        run_spec test/03_system/app/llm_caret/feature/llm_caret_messaging_http_application_spec.spl 2 || fail_verdict "agent-primitives http_application_spec"
+        run_spec test/03_system/app/llm_caret/feature/llm_caret_messaging_mcp_spec.spl 3 || fail_verdict "agent-primitives mcp_spec"
+        echo "PASS — 2 agent-primitives Caret spec(s) checked (5 scenarios)"
         ;;
     multi-manager)
-        verify_stage4_binding || exit 1
-        run_spec test/03_system/llm_caret_multi_manager_spec.spl 3 || exit 1
-        echo "STATUS: PASS caret-injected-batch-process-adapter"
+        verify_stage4_binding
+        run_spec test/03_system/llm_caret_multi_manager_spec.spl 3 || fail_verdict "multi-manager llm_caret_multi_manager_spec"
+        echo "PASS — 1 multi-manager Caret spec checked (3 scenarios)"
         ;;
-    *) echo "STATUS: FAIL caret-suite unknown-gate=$GATE"; exit 2 ;;
+    *) push_error "unknown-gate=$GATE" ;;
 esac

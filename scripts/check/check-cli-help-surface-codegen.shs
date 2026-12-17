@@ -1,0 +1,591 @@
+#!/bin/sh
+# Deterministic POSIX sh gate for the CLI help-surface generated receipt and
+# canonical registry/dispatch/args/table/parser-warning invariants.
+#
+# Runs on fast-gates (ubuntu-24.04 sparse checkout with no simple binary) and
+# locally. Mirrors src/app/cli/help_surface_codegen.spl without executing Simple:
+#   1. Raw-byte SHA-256 of the 4 CLI sources matches CLI_SURFACE_*_SOURCE_SHA256_V1
+#      and CLI_SURFACE_GENERATION_ID_V1 = sha256(d_sha + r_sha + t_sha + a_sha + payload_sha).
+#   2. Portable awk extractors verify parity between:
+#      - parse_core_flags runtime flags and _option("runtime", ...) in command_registry.spl
+#      - cli_is_log_option flags and _option("log", ...) in command_registry.spl
+#      - dispatch commands + dispatch/table.spl and command_registry.spl commands
+#      - user-recommended (use --<flag> flags in parser_warning_report.spl and
+#        visible = true (with registered-option help anchor) in command_registry.spl.
+#
+# Usage:
+#   sh scripts/check/check-cli-help-surface-codegen.shs [--root DIR] [--with-selftest|--no-selftest]
+#   sh scripts/check/check-cli-help-surface-codegen.shs --selftest
+#
+# Verdict (last line of stdout):
+#   PASS  — ...   exit 0
+#   FAIL  — ...   exit 1
+#   ERROR — ...   exit 2
+
+set -eu
+export LC_ALL=C
+
+_hs_script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+_hs_repo_root=$(CDPATH= cd -- "$_hs_script_dir/../.." && pwd)
+if [ "${HOST_SHS_LOADED:-0}" != 1 ]; then
+    if [ ! -r "$_hs_repo_root/scripts/lib/host.shs" ]; then
+        echo "ERROR — nothing was checked (missing scripts/lib/host.shs)"
+        exit 2
+    fi
+    . "$_hs_repo_root/scripts/lib/host.shs"
+fi
+
+ROOT="$_hs_repo_root"
+MODE="with-selftest"
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --root)
+            [ $# -ge 2 ] || { echo "ERROR — nothing was checked (missing --root arg)"; exit 2; }
+            ROOT=$2; shift 2 ;;
+        --selftest)
+            MODE="selftest"; shift ;;
+        --with-selftest)
+            MODE="with-selftest"; shift ;;
+        --no-selftest)
+            MODE="no-selftest"; shift ;;
+        *)
+            echo "ERROR — nothing was checked (unknown argument: $1)"
+            exit 2 ;;
+    esac
+done
+
+# Extract the 6 CLI_SURFACE_* SHA-256 constants from help_surface_generated_data.spl.
+# Prints: d_sha r_sha t_sha a_sha payload_sha gen_id (tab-separated)
+extract_gen_hashes() {
+    awk '
+        function extract_const(name,    needle, i, rest, c) {
+            needle = "val " name ": text = \""
+            i = index($0, needle)
+            if (i == 0) return ""
+            rest = substr($0, i + length(needle))
+            c = index(rest, "\"")
+            if (c == 0) return ""
+            return substr(rest, 1, c - 1)
+        }
+        {
+            v = extract_const("CLI_SURFACE_DISPATCH_SOURCE_SHA256_V1"); if (v != "") d = v
+            v = extract_const("CLI_SURFACE_HELP_SOURCE_SHA256_V1"); if (v != "") r = v
+            v = extract_const("CLI_SURFACE_TABLE_SOURCE_SHA256_V1"); if (v != "") t = v
+            v = extract_const("CLI_SURFACE_ARGS_SOURCE_SHA256_V1"); if (v != "") a = v
+            v = extract_const("CLI_SURFACE_GENERATED_PAYLOAD_SHA256_V1"); if (v != "") p = v
+            v = extract_const("CLI_SURFACE_GENERATION_ID_V1"); if (v != "") g = v
+        }
+        END {
+            printf "%s\t%s\t%s\t%s\t%s\t%s\n", d, r, t, a, p, g
+        }
+    ' "$1"
+}
+
+check_tree() {
+    _ct_root=$1
+    _ct_dispatch="$_ct_root/src/app/cli/_CliMain/main_and_help.spl"
+    _ct_reg="$_ct_root/src/app/cli/command_registry.spl"
+    _ct_table="$_ct_root/src/app/cli/dispatch/table.spl"
+    _ct_args="$_ct_root/src/app/cli/_CliMain/args_and_os_commands.spl"
+    _ct_gen="$_ct_root/src/app/cli/help_surface_generated_data.spl"
+    _ct_pwr="$_ct_root/src/compiler/10.frontend/core/parser_warning_report.spl"
+
+    for _ct_f in "$_ct_dispatch" "$_ct_reg" "$_ct_table" "$_ct_args" "$_ct_gen" "$_ct_pwr"; do
+        if [ ! -f "$_ct_f" ] || [ ! -r "$_ct_f" ]; then
+            echo "FAIL — cli_help_surface_codegen=FAIL detail=source-missing path=$_ct_f"
+            return 1
+        fi
+    done
+
+    _ct_tmp=$(mktemp -d) || { echo "ERROR — nothing was checked (mktemp failed)"; return 2; }
+
+    _ct_batch=$(host_sha256_batch "$_ct_dispatch" "$_ct_reg" "$_ct_table" "$_ct_args") || {
+        rm -rf "$_ct_tmp"
+        echo "ERROR — nothing was checked (host_sha256_batch failed)"
+        return 2
+    }
+
+    _ct_d_sha=""
+    _ct_r_sha=""
+    _ct_t_sha=""
+    _ct_a_sha=""
+    _ct_idx=0
+    while IFS= read -r _ct_line; do
+        _ct_hex=${_ct_line%%	*}
+        _ct_idx=$((_ct_idx + 1))
+        case "$_ct_idx" in
+            1) _ct_d_sha=$_ct_hex ;;
+            2) _ct_r_sha=$_ct_hex ;;
+            3) _ct_t_sha=$_ct_hex ;;
+            4) _ct_a_sha=$_ct_hex ;;
+        esac
+    done <<EOF
+$_ct_batch
+EOF
+
+    if [ -z "$_ct_d_sha" ] || [ -z "$_ct_r_sha" ] || [ -z "$_ct_t_sha" ] || [ -z "$_ct_a_sha" ]; then
+        rm -rf "$_ct_tmp"
+        echo "ERROR — nothing was checked (failed to parse source sha256 digests)"
+        return 2
+    fi
+
+    _ct_gen_line=$(extract_gen_hashes "$_ct_gen")
+    _ct_tab=$(printf '\t')
+    IFS="$_ct_tab" read -r _ct_gd _ct_gr _ct_gt _ct_ga _ct_gp _ct_gg <<EOF
+$_ct_gen_line
+EOF
+
+    printf '%s%s%s%s%s' "$_ct_d_sha" "$_ct_r_sha" "$_ct_t_sha" "$_ct_a_sha" "$_ct_gp" > "$_ct_tmp/gen_id_input"
+    _ct_calc_gen_id=$(host_sha256_file "$_ct_tmp/gen_id_input") || {
+        rm -rf "$_ct_tmp"
+        echo "ERROR — nothing was checked (host_sha256_file failed)"
+        return 2
+    }
+
+    _ct_awk_rc=0
+    _ct_awk_out=$(awk \
+        -v F_DISPATCH="$_ct_dispatch" \
+        -v F_REG="$_ct_reg" \
+        -v F_TABLE="$_ct_table" \
+        -v F_ARGS="$_ct_args" \
+        -v F_PWR="$_ct_pwr" \
+        -v D_SHA="$_ct_d_sha" \
+        -v R_SHA="$_ct_r_sha" \
+        -v T_SHA="$_ct_t_sha" \
+        -v A_SHA="$_ct_a_sha" \
+        -v GEN_D="$_ct_gd" \
+        -v GEN_R="$_ct_gr" \
+        -v GEN_T="$_ct_gt" \
+        -v GEN_A="$_ct_ga" \
+        -v GEN_P="$_ct_gp" \
+        -v GEN_G="$_ct_gg" \
+        -v CALC_G="$_ct_calc_gen_id" '
+        function is_cmd_token(tok) {
+            return (tok ~ /^[a-z0-9][a-z0-9-]*$/)
+        }
+        function extract_quoted_after(line, needle, kind,    rest, at, cl, tok) {
+            rest = line
+            while (1) {
+                at = index(rest, needle)
+                if (at == 0) break
+                rest = substr(rest, at + length(needle))
+                cl = index(rest, "\"")
+                if (cl == 0) break
+                tok = substr(rest, 1, cl - 1)
+                if (kind == "cmd") {
+                    if (is_cmd_token(tok)) dispatch_cmds[tok] = 1
+                } else if (kind == "log") {
+                    sub(/=$/, "", tok)
+                    if (tok ~ /^--[A-Za-z0-9-]+$/) log_flags[tok] = 1
+                } else if (kind == "internal") {
+                    sub(/=$/, "", tok)
+                    if (tok ~ /^--[A-Za-z0-9-]+$/) internal_flags[tok] = 1
+                }
+                rest = substr(rest, cl + 1)
+            }
+        }
+        function parse_option_line(line,    rest, owner, tok, c1, c2, vis) {
+            if (line !~ /_option\(/) return
+            rest = line
+            sub(/^.*_option\([ \t]*"/, "", rest)
+            c1 = index(rest, "\"")
+            if (c1 == 0) return
+            owner = substr(rest, 1, c1 - 1)
+            rest = substr(rest, c1 + 1)
+            sub(/^[ \t]*,[ \t]*"/, "", rest)
+            c2 = index(rest, "\"")
+            if (c2 == 0) return
+            tok = substr(rest, 1, c2 - 1)
+            if (line ~ /,[ \t]*true[ \t]*\)[ \t]*,?[ \t]*$/) {
+                vis = "true"
+            } else if (line ~ /,[ \t]*false[ \t]*\)[ \t]*,?[ \t]*$/) {
+                vis = "false"
+            } else {
+                return
+            }
+            if (owner == "runtime") {
+                reg_runtime[tok] = 1
+                reg_runtime_vis[tok] = vis
+            } else if (owner == "log") {
+                reg_log[tok] = 1
+            }
+            if (vis == "true") {
+                reg_visible[tok] = 1
+            }
+        }
+        function parse_detail_line(line,    rest, i, q, ch, field, vals, nq, cur, esc) {
+            if (line !~ /_detail\(/) return
+            if (index(line, "\"registered-option\"") == 0) return
+            rest = line
+            nq = 0; q = 0; esc = 0; cur = ""
+            for (i = 1; i <= length(rest); i++) {
+                ch = substr(rest, i, 1)
+                if (esc) { cur = cur ch; esc = 0; continue }
+                if (q && ch == "\\") { esc = 1; continue }
+                if (ch == "\"") {
+                    if (q) { nq++; vals[nq] = cur; cur = ""; q = 0 }
+                    else { q = 1; cur = "" }
+                    continue
+                }
+                if (q) cur = cur ch
+            }
+            if (nq >= 5 && vals[5] == "registered-option" && vals[3] != "") {
+                reg_detail_anchor[vals[3]]++
+            }
+        }
+        function count_keys(arr,    k, c) {
+            c = 0
+            for (k in arr) c++
+            return c
+        }
+        function diff_sets(a, b,    k, miss, extra) {
+            miss = ""; extra = ""
+            for (k in a) if (!(k in b)) miss = (miss == "" ? k : miss "," k)
+            for (k in b) if (!(k in a)) extra = (extra == "" ? k : extra "," k)
+            if (miss != "" || extra != "") {
+                return "missing_in_right=[" miss "] extra_in_right=[" extra "]"
+            }
+            return ""
+        }
+        function fail_msg(detail, extra) {
+            print "FAIL — cli_help_surface_codegen=FAIL detail=" detail (extra != "" ? " " extra : "")
+            exit 1
+        }
+        BEGIN {
+            # 1. Read dispatch source (main_and_help.spl)
+            in_log = 0
+            while ((getline line < F_DISPATCH) > 0) {
+                sub(/\r$/, "", line)
+                extract_quoted_after(line, "str_eq(first, \"", "cmd")
+                extract_quoted_after(line, "str_eq(args[0], \"", "cmd")
+                if (index(line, "fn cli_is_log_option") > 0) in_log = 1
+                if (in_log && index(line, "fn cli_clean_log_args") > 0) in_log = 0
+                if (in_log) {
+                    extract_quoted_after(line, "str_eq(arg, \"", "log")
+                    extract_quoted_after(line, "arg.starts_with(\"", "log")
+                }
+            }
+            close(F_DISPATCH)
+
+            # 2. Read args source (args_and_os_commands.spl)
+            in_core = 0
+            while ((getline line < F_ARGS) > 0) {
+                sub(/\r$/, "", line)
+                if (index(line, "fn parse_core_flags") > 0) in_core = 1
+                if (in_core && index(line, "# Check SIMPLE_EXECUTION_MODE") > 0) in_core = 0
+                if (in_core) {
+                    extract_quoted_after(line, "arg == \"", "internal")
+                    extract_quoted_after(line, "arg.starts_with(\"", "internal")
+                }
+            }
+            close(F_ARGS)
+
+            # 3. Read command_registry.spl
+            while ((getline line < F_REG) > 0) {
+                sub(/\r$/, "", line)
+                if (line ~ /^[ \t]*_cmd\("/) {
+                    tmp = line
+                    sub(/^[ \t]*_cmd\("/, "", tmp)
+                    cl = index(tmp, "\"")
+                    if (cl > 1) {
+                        tok = substr(tmp, 1, cl - 1)
+                        if (is_cmd_token(tok)) reg_cmds[tok] = 1
+                    }
+                }
+                parse_option_line(line)
+                parse_detail_line(line)
+            }
+            close(F_REG)
+
+            # 4. Read dispatch/table.spl
+            table_lit_count = 0
+            table_uses_reg_cmds = 0
+            table_uses_reg_names = 0
+            while ((getline line < F_TABLE) > 0) {
+                sub(/\r$/, "", line)
+                if (index(line, "cli_command_registry_v1()") > 0) table_uses_reg_cmds = 1
+                if (index(line, "cli_registry_command_names_v1()") > 0) table_uses_reg_names = 1
+                trimmed = line
+                gsub(/^[ \t]+|[ \t]+$/, "", trimmed)
+                if (index(trimmed, "name: \"") == 1) {
+                    tmp = substr(trimmed, 8)
+                    cl = index(tmp, "\"")
+                    if (cl > 1) {
+                        tok = substr(tmp, 1, cl - 1)
+                        if (is_cmd_token(tok)) {
+                            table_lit[tok] = 1
+                            table_lit_count++
+                        }
+                    }
+                }
+            }
+            close(F_TABLE)
+
+            # 5. Read parser_warning_report.spl for user-facing (use --<flag>
+            while ((getline line < F_PWR) > 0) {
+                sub(/\r$/, "", line)
+                if (line ~ /^[ \t]*#/) continue
+                rest = line
+                while (match(rest, /\(use[ \t]+--[a-z0-9-]+/)) {
+                    seg = substr(rest, RSTART, RLENGTH)
+                    sub(/^\(use[ \t]+/, "", seg)
+                    pwr_flags[seg] = 1
+                    rest = substr(rest, RSTART + RLENGTH)
+                }
+            }
+            close(F_PWR)
+
+            # 6. Validate parity invariants
+            n_disp = count_keys(dispatch_cmds)
+            n_reg = count_keys(reg_cmds)
+            n_log = count_keys(log_flags)
+            n_int = count_keys(internal_flags)
+            n_rlog = count_keys(reg_log)
+            n_rrun = count_keys(reg_runtime)
+            if (n_disp == 0 || n_reg == 0 || n_log == 0 || n_int == 0 || n_rlog == 0 || n_rrun == 0) {
+                fail_msg("extraction-empty", "disp=" n_disp " reg=" n_reg " log=" n_log " int=" n_int)
+            }
+
+            for (k in dispatch_cmds) {
+                if (!(k in reg_cmds)) {
+                    fail_msg("dispatch-registry-drift", "unregistered_dispatch=" k)
+                }
+            }
+
+            if (table_lit_count > 0) {
+                d = diff_sets(table_lit, reg_cmds)
+                if (d != "") fail_msg("table-registry-drift", d)
+            } else if (!table_uses_reg_cmds || !table_uses_reg_names) {
+                fail_msg("table-registry-drift", "table-missing-registry-projection")
+            }
+
+            d = diff_sets(log_flags, reg_log)
+            if (d != "") fail_msg("log-option-owner-drift", d)
+
+            d = diff_sets(internal_flags, reg_runtime)
+            if (d != "") fail_msg("runtime-option-owner-drift", d)
+
+            for (k in reg_visible) {
+                if (reg_detail_anchor[k] != 1) {
+                    fail_msg("missing-option-help-anchor", "option=" k " anchors=" (reg_detail_anchor[k] + 0))
+                }
+            }
+
+            for (k in pwr_flags) {
+                if (!(k in reg_runtime_vis)) {
+                    fail_msg("hidden-recommended-option", "flag=" k " reason=unregistered")
+                }
+                if (reg_runtime_vis[k] != "true") {
+                    fail_msg("hidden-recommended-option", "flag=" k " visible=" reg_runtime_vis[k])
+                }
+                if (reg_detail_anchor[k] != 1) {
+                    fail_msg("hidden-recommended-option", "flag=" k " reason=missing-help-anchor")
+                }
+            }
+
+            # 7. Validate SHA-256 hashes and generation ID
+            if (D_SHA != GEN_D) fail_msg("dispatch-hash-drift", "live=" D_SHA " gen=" GEN_D)
+            if (R_SHA != GEN_R) fail_msg("registry-hash-drift", "live=" R_SHA " gen=" GEN_R)
+            if (T_SHA != GEN_T) fail_msg("table-hash-drift", "live=" T_SHA " gen=" GEN_T)
+            if (A_SHA != GEN_A) fail_msg("args-hash-drift", "live=" A_SHA " gen=" GEN_A)
+            if (GEN_P !~ /^[0-9a-f]{64}$/) fail_msg("payload-hash-drift", "gen=" GEN_P)
+            if (CALC_G != GEN_G) fail_msg("generation-id-drift", "calc=" CALC_G " gen=" GEN_G)
+
+            printf "PASS — cli_help_surface_codegen=PASS detail=current commands=%d log_flags=%d runtime_flags=%d\n", n_reg, n_rlog, n_rrun
+        }
+    ') || _ct_awk_rc=$?
+
+    rm -rf "$_ct_tmp"
+    printf '%s\n' "$_ct_awk_out"
+    return "$_ct_awk_rc"
+}
+
+write_green_fixture() {
+    _gf_dir=$1
+    mkdir -p \
+        "$_gf_dir/src/app/cli/_CliMain" \
+        "$_gf_dir/src/app/cli/dispatch" \
+        "$_gf_dir/src/compiler/10.frontend/core"
+
+    cat <<'EOF' > "$_gf_dir/src/app/cli/_CliMain/main_and_help.spl"
+fn cli_is_log_option(arg: text) -> bool:
+    str_eq(arg, "--quiet") or arg.starts_with("--log-mode=")
+fn cli_clean_log_args(args: [text]) -> [text]:
+    args
+fn dispatch(first: text) -> i64:
+    if str_eq(first, "compile"):
+        return 0
+    1
+EOF
+
+    cat <<'EOF' > "$_gf_dir/src/app/cli/_CliMain/args_and_os_commands.spl"
+fn parse_core_flags(args: [text]) -> i64:
+    for arg in args:
+        if arg == "--allow-deprecated":
+            val x = 1
+        elif arg.starts_with("--mode="):
+            val y = 2
+    0
+# Check SIMPLE_EXECUTION_MODE
+EOF
+
+    cat <<'EOF' > "$_gf_dir/src/app/cli/command_registry.spl"
+fn cli_command_registry_v1():
+    [
+        _cmd("compile", "compile <src>", "Compile", "Usage", "legacy", "compile", "src/app/compile/main.spl"),
+    ]
+fn cli_help_details_v1():
+    [
+        _detail("Options", "", "--allow-deprecated", "", "registered-option"),
+        _detail("Execution Mode", "", "--mode", "", "registered-option"),
+    ]
+fn cli_option_registry_v1():
+    [
+        _option("log", "--log-mode", "--log-mode=<m>", "Select log mode", "Shared", false),
+        _option("log", "--quiet", "--quiet", "Quiet", "Shared", false),
+        _option("runtime", "--allow-deprecated", "--allow-deprecated", "Silence warnings", "Options", true),
+        _option("runtime", "--mode", "--mode=<m>", "Mode", "Execution Mode", true),
+    ]
+EOF
+
+    cat <<'EOF' > "$_gf_dir/src/app/cli/dispatch/table.spl"
+fn get_command_table():
+    cli_command_registry_v1()
+fn get_all_commands():
+    cli_registry_command_names_v1()
+EOF
+
+    cat <<'EOF' > "$_gf_dir/src/compiler/10.frontend/core/parser_warning_report.spl"
+pub fn parser_warning_report_finish_line() -> text:
+    "warning: 1 more parser warning(s) not shown (use --allow-deprecated to silence)"
+EOF
+
+    seal_fixture_receipt "$_gf_dir"
+}
+
+seal_fixture_receipt() {
+    _sf_dir=$1
+    _sf_d=$(host_sha256_file "$_sf_dir/src/app/cli/_CliMain/main_and_help.spl")
+    _sf_r=$(host_sha256_file "$_sf_dir/src/app/cli/command_registry.spl")
+    _sf_t=$(host_sha256_file "$_sf_dir/src/app/cli/dispatch/table.spl")
+    _sf_a=$(host_sha256_file "$_sf_dir/src/app/cli/_CliMain/args_and_os_commands.spl")
+    _sf_p="0000000000000000000000000000000000000000000000000000000000000000"
+    printf '%s%s%s%s%s' "$_sf_d" "$_sf_r" "$_sf_t" "$_sf_a" "$_sf_p" > "$_sf_dir/gen_id.in"
+    _sf_g=$(host_sha256_file "$_sf_dir/gen_id.in")
+    rm -f "$_sf_dir/gen_id.in"
+
+    cat <<EOF > "$_sf_dir/src/app/cli/help_surface_generated_data.spl"
+val CLI_SURFACE_DISPATCH_SOURCE_SHA256_V1: text = "$_sf_d"
+val CLI_SURFACE_HELP_SOURCE_SHA256_V1: text = "$_sf_r"
+val CLI_SURFACE_TABLE_SOURCE_SHA256_V1: text = "$_sf_t"
+val CLI_SURFACE_ARGS_SOURCE_SHA256_V1: text = "$_sf_a"
+val CLI_SURFACE_GENERATED_PAYLOAD_SHA256_V1: text = "$_sf_p"
+val CLI_SURFACE_GENERATION_ID_V1: text = "$_sf_g"
+EOF
+}
+
+run_selftest() {
+    _st_tmp=$(mktemp -d) || { echo "ERROR — nothing was checked (mktemp failed)"; return 2; }
+    _st_ok=1
+
+    # Fixture 1: Green fixture must PASS
+    write_green_fixture "$_st_tmp/green"
+    _st_rc=0
+    _st_out=$(check_tree "$_st_tmp/green" 2>&1) || _st_rc=$?
+    if [ "$_st_rc" -ne 0 ]; then
+        echo "selftest: green fixture failed (rc=$_st_rc): $_st_out" >&2
+        _st_ok=0
+    fi
+
+    # Fixture 2 (Red 1): runtime-option-owner-drift
+    write_green_fixture "$_st_tmp/red_runtime"
+    awk '
+        /# Check SIMPLE_EXECUTION_MODE/ { print "        elif arg == \"--undocumented-flag\":\n            val z = 3" }
+        { print }
+    ' "$_st_tmp/red_runtime/src/app/cli/_CliMain/args_and_os_commands.spl" > "$_st_tmp/red_runtime/args.tmp"
+    mv "$_st_tmp/red_runtime/args.tmp" "$_st_tmp/red_runtime/src/app/cli/_CliMain/args_and_os_commands.spl"
+    seal_fixture_receipt "$_st_tmp/red_runtime"
+    _st_rc=0
+    _st_out=$(check_tree "$_st_tmp/red_runtime" 2>&1) || _st_rc=$?
+    case "$_st_rc:$_st_out" in
+        1:*detail=runtime-option-owner-drift*) ;;
+        *) echo "selftest: red_runtime expected rc=1 detail=runtime-option-owner-drift, got rc=$_st_rc: $_st_out" >&2; _st_ok=0 ;;
+    esac
+
+    # Fixture 3 (Red 2): args-hash-drift
+    write_green_fixture "$_st_tmp/red_args_hash"
+    awk '
+        /CLI_SURFACE_ARGS_SOURCE_SHA256_V1/ {
+            print "val CLI_SURFACE_ARGS_SOURCE_SHA256_V1: text = \"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\""
+            next
+        }
+        { print }
+    ' "$_st_tmp/red_args_hash/src/app/cli/help_surface_generated_data.spl" > "$_st_tmp/red_args_hash/gen.tmp"
+    mv "$_st_tmp/red_args_hash/gen.tmp" "$_st_tmp/red_args_hash/src/app/cli/help_surface_generated_data.spl"
+    _st_rc=0
+    _st_out=$(check_tree "$_st_tmp/red_args_hash" 2>&1) || _st_rc=$?
+    case "$_st_rc:$_st_out" in
+        1:*detail=args-hash-drift*) ;;
+        *) echo "selftest: red_args_hash expected rc=1 detail=args-hash-drift, got rc=$_st_rc: $_st_out" >&2; _st_ok=0 ;;
+    esac
+
+    # Fixture 4 (Red 3): table-registry-drift
+    write_green_fixture "$_st_tmp/red_table"
+    cat <<'EOF' > "$_st_tmp/red_table/src/app/cli/dispatch/table.spl"
+fn get_command_table():
+    [
+        CommandEntry(
+            name: "compile",
+            app_path: "src/app/compile/main.spl"
+        ),
+        CommandEntry(
+            name: "ghost-command",
+            app_path: "src/app/ghost/main.spl"
+        )
+    ]
+fn get_all_commands():
+    ["compile", "ghost-command"]
+EOF
+    seal_fixture_receipt "$_st_tmp/red_table"
+    _st_rc=0
+    _st_out=$(check_tree "$_st_tmp/red_table" 2>&1) || _st_rc=$?
+    case "$_st_rc:$_st_out" in
+        1:*detail=table-registry-drift*) ;;
+        *) echo "selftest: red_table expected rc=1 detail=table-registry-drift, got rc=$_st_rc: $_st_out" >&2; _st_ok=0 ;;
+    esac
+
+    # Fixture 5 (Red 4): hidden user-recommended --allow-deprecated
+    write_green_fixture "$_st_tmp/red_hidden_dep"
+    awk '
+        /_option\("runtime", "--allow-deprecated"/ {
+            sub(/true\)/, "false)")
+        }
+        { print }
+    ' "$_st_tmp/red_hidden_dep/src/app/cli/command_registry.spl" > "$_st_tmp/red_hidden_dep/reg.tmp"
+    mv "$_st_tmp/red_hidden_dep/reg.tmp" "$_st_tmp/red_hidden_dep/src/app/cli/command_registry.spl"
+    seal_fixture_receipt "$_st_tmp/red_hidden_dep"
+    _st_rc=0
+    _st_out=$(check_tree "$_st_tmp/red_hidden_dep" 2>&1) || _st_rc=$?
+    case "$_st_rc:$_st_out" in
+        1:*detail=hidden-recommended-option*--allow-deprecated*) ;;
+        *) echo "selftest: red_hidden_dep expected rc=1 detail=hidden-recommended-option (--allow-deprecated), got rc=$_st_rc: $_st_out" >&2; _st_ok=0 ;;
+    esac
+
+    rm -rf "$_st_tmp"
+    [ "$_st_ok" -eq 1 ]
+}
+
+if [ "$MODE" = "selftest" ] || [ "$MODE" = "with-selftest" ]; then
+    if ! run_selftest; then
+        echo "ERROR — nothing was checked (selftest failed)"
+        exit 2
+    fi
+    if [ "$MODE" = "selftest" ]; then
+        echo "PASS — selftest 5 fixture(s) (1 green, 4 red)"
+        exit 0
+    fi
+fi
+
+check_tree "$ROOT"
+exit $?

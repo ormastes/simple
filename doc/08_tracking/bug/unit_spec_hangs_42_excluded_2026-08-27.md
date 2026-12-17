@@ -420,3 +420,33 @@ Re-measured all 40 real specs (plus 2 transient `.spipe_*` entries) using `SIMPL
   - `§2c` (3): `arm64_desktop_arch_facade_spec` (7s, `2/3`), `fb_driver_spec` (`33/36`, `rt_gui_fill4` + `@tag:in-development`), `virtio_snd_service_contract_spec` (9s, `0/5`, `rt_dma_alloc`).
 - **22** of the 40 real specs still **exceed `50s` timeout** (`rc=124`) in `--mode=interpreter`: all 8 `§2a` specs + 14 `§2b` specs (`access_controller_spec`, `hwir_zca_target_trap_exhaustive_oracle_spec`, `driver_provider_v1_spec`, `completed_animation_handle_capacity_spec`, `js_timer_drain_limit_spec`, `unicode_17_0_0_spec`, `font_renderer_spec`, `browser_session_security_boundary_spec`, `browser_session_storage_spec`, `ecc_p384_p521_kat_spec`, `ed448_rfc8032_kat_spec`, `rsa_pss_sha256_roundtrip_slow_spec`, `slh_dsa_192s_256s_spec`, `ssh_kex_rsa_contract_spec`).
 - **Remaining non-passing count:** `28` of `40` real specs (`6` fast-fail + `22` `>50s`). Status remains `open`.
+
+---
+
+## Update 2026-12-16 — Lane P (Windows Stage-4 `rc.71`): `access_snapshot` Linear Traversal, Non-Frozen Spec Fixes, Regression Spec & 28-Spec Census
+
+- **Commit (`IMPL_SHA`):** `eaabb048d6c9c01bcc454743f891c71db650d874` (on `origin/release/1.0.0` `72cc63d84b76f85db27f785fe6db9f6b038f8595`). Status remains **`open`**.
+- **Non-frozen `simple` repairs landed in `IMPL_SHA`:**
+  1. `src/lib/common/ui/access_snapshot.spl`: replaced O(N^2) COW recursive array copying and `[...; count]` + `arr[idx] = ...` with iterative pre-order stack traversal + `.push(...)`, and replaced ambiguous `node.kind_name()`/`node.is_visible()` calls with a single `require_widget_record(node.id)` lookup.
+  2. `test/01_unit/lib/common/js_timer_drain_limit_spec.spl`: updated Example 1 path check from stale `interpreter_async.spl`/`interpreter_native.spl` to `src/lib/nogc_sync_mut/js/engine/interpreter.spl` via `std.io_runtime.{file_read}`.
+  3. `test/01_unit/lib/crypto/rsa_pss_sha256_roundtrip_slow_spec.spl`: fixed `s[i]`/`s[i+1]` text indexing (`s.slice(i.to_i64(), i.to_i64() + 1)` / `s.slice(i.to_i64() + 1, i.to_i64() + 2)`).
+- **Phase-1 frozen `src/os` boundary note (`config/check/frozen_migrated_sources.sdn`):**
+  - 9 additional genuine Simple syntax/indexing defects were diagnosed in `src/os/crypto/{p384_point,p384,p384_field,rsa_pss,ed448,ml_kem_kpke}.spl` (Rust-brace `if/else` -> colons; `.get(idx)` -> `[idx]`) and `src/os/tls13/{key_schedule,hkdf,transcript}.spl` (Rust-brace `if/else` -> colons). Under `phase1_frozen` (`id=simple-os`), those edits are NOT committed in `simple` and belong in `https://github.com/ormastes/simple-os`.
+- **Focused Stage-4 `rc.71` regression spec (`0 failed`):**
+  - `test/01_unit/bugs/unit_excluded_syntax_and_access_snapshot_spec.spl` (`--mode=interpreter`, `SIMPLE_LIB=src`): **`4/4 ... ok`** in `84.38s` (`0 failed`, restored final verify `87.01s`), exercising `access_snapshot` traversal/event history, `js_timer_drain_limit` `interpreter.spl` contract via `std.io_runtime.file_read`, and `.slice(...)` hex-pair decoding.
+  - Red/green production mutations on `src/lib/common/ui/access_snapshot.spl` (Stage-4 `rc.71`):
+    1. `ui_access_history_events` mutated to forward loop: `FAILED` in `81.46s` (`Expected c, got a; Expected a, got c`); restored -> pass.
+    2. `_access_node_from_widget` mutated (`focused: node.id != focused_id`): `FAILED` in `84.01s` (`Expected true, got false`); restored -> **`4/4 ... ok`** in `87.01s`.
+- **Windows Stage-4 `rc.71` 28-spec remainder census & runtime findings:**
+  - `std.spec` baseline floor on Windows `rc.71`: trivial 4-assertion `test/01_unit/bugs/cast_else_swallows_outer_if_spec.spl` took `70.43s` (`72.52s` with `--quiet --no-progress`, 112 files in `std.spec`), making `<35s`/`<50s` timing budgets unreachable for `std.spec` specs on Windows `rc.71`.
+  - Direct probes on `rc.71` after adding `examples/09_embedded` and rebasing onto `origin/release/1.0.0` (incl. `#17904`):
+    - `arm64_desktop_arch_facade_spec.spl`: `105.81s`, `Runtime error: panic: E-SFFI-MUTEX-001: rt_mutex_new returned no handle`.
+    - `doc_integration_spec.spl`: `99.34s`, `panic: E-SFFI-MUTEX-001: rt_mutex_new returned no handle`.
+    - `fb_driver_spec.spl`: `89.18s`, `29 ok / 7 FAILED` (MMIO ARGB presenter failures from `rc.71` `arr[idx]=` corruption + unimplemented `back_buffer` / `rt_gui_fill4` + `@tag:in-development`).
+    - `ml_dsa_65_spec.spl`: `101.54s`, `invalid operands for bitwise op=18: left=unknown right=i64`.
+    - `rsa_pss` crypto path: `80.09s`, `rt_bytes_u8_at` unbound -> `to_u8` on `nil` at `sha256.spl:13:5` (blocks `os.crypto.{sha256,sha384,sha512}` specs).
+    - `js_timer_drain_limit_spec.spl`: pre-edit `174.54s`, Example 1 fixed above; runtime hit `unresolved method call: setup_globals (receiver kind object) at src/lib/nogc_sync_mut/js/engine/runtime.spl:152:9`.
+    - `access_controller_spec.spl`: `206.71s`, `Runtime error: invalid operands for <` (0 `it` lines); `access_controller_hardening_spec.spl`: `TIMEOUT >150s` (109/263 modules in HIR).
+    - `text_tool_artifact_contract_spec.spl`: `TIMEOUT >240s` (594 aliases; `extern fn stdout_write`); `driver_provider_v1_spec.spl`: `TIMEOUT >110s` (1542 files); `simple_web_window_renderer_spec.spl`: `TIMEOUT >110s` (540 files + `app.io.mod`).
+    - Underlying `rc.71` interpreter defects isolated by repros: `arr[idx] = val` corrupts `[u8]`/`[i64]` elements to `<unknown>` (blocks `mmio_test_backend_spec` `73.24s`, `fb_driver`, `p384`, `ecc_p384_p521`, `ed448`, `slh_dsa_*`, `ml_dsa_*`, `rsa_pss`); `val (x, y) = pair()` binds `<function>` (blocks `fe_p256.spl` / `p256_ecdhe_handshake_secret_spec`); raw `rt_file_read_text` returns `nil` (blocks `font_renderer_spec`, `unicode_17_0_0_spec`); `hwir/predecode.spl:35:28` hits `unresolved method call: diagnostic (receiver kind object)`; `spirv_khronos_validation_spec.spl` lacks `spirv-val`/`spirv-as`; `virtio_snd_service_contract_spec.spl` lacks `rt_dma_alloc`.
+

@@ -435,3 +435,12 @@ root mount failed on a zero-filled FAT32 device. The driver checks the boot
 signature and geometry when mounting. The two focused cases now distinguish
 a rejected blank device from an accepted device with a matching boot sector.
 Both passed in the compiler library interpreter. The broader P2 remains open.
+
+## 2026-12-16 Stage4 `fix/main.spl` contract follow-up (post-#17911)
+
+Pre-merge review of PR `#17911` caught that `test/01_unit/compiler/bootstrap/stage4_fix_tool_sync_entry_spec.spl` was originally authored to enforce Stage-4 native-lowering invariants (`fn main() -> i64:`, `dry_run: bool`, `.substring(` with zero `.slice(` calls) against `src/compiler/90.tools/fix/main.spl`, and updating its assertions to `Int`/`Bool`/`.slice(` inverted that contract guard.
+
+Follow-up commit (`537addb7e101` on `work/rel100-missing-paths-p1-fix-20261216`, based on `e4cd48e744dc`):
+- Restored all seven original assertions and the `"uses the native-lowerable text substring API"` title in `stage4_fix_tool_sync_entry_spec.spl`, repointed solely to `src/compiler/90.tools/fix/main.spl`.
+- Fixed `src/compiler/90.tools/fix/main.spl`: `fn main() -> i64:`, `dry_run: bool` on `FixToolApplicator.apply_to_disk` and `pub fn apply_fixes_to_disk` (with `@allow(primitive_api)` + `# reason:`), and `arg.substring(9, arg.byte_len())` (zero `.slice(` calls remaining, satisfies `check-text-len-unit-mix.shs`).
+- Verified Stage-4 `rc.71 --mode=interpreter`: `stage4_fix_tool_sync_entry_spec.spl` `2/2 ok`, `script_language_spec.spl` `43/43 ok`, `os_compiler_bootstrap_spec.spl` `27/27 ok`, plus direct RED/GREEN mutation on `src/compiler/90.tools/fix/main.spl` (`arg.slice(9)` -> `FAILED`, restore -> `2/2 ok`). Caller specs `fix_engine_spec.spl` and `export_outside_init_fix_spec.spl` still hit pre-existing `rc.71` interpreter errors (`mutating method on a non-variable receiver` in `EasyFix.add_replacement` and `E-SFFI-MUTEX-001` via `compiler.tools.lint.main`). Status stays **OPEN** for the wider missing-path corpus backlog.

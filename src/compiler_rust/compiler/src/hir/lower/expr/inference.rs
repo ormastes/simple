@@ -165,6 +165,32 @@ impl Lowerer {
                 let arr_ty = self.infer_type(receiver, ctx)?;
                 self.get_index_element_type(arr_ty)
             }
+            Expr::ForceUnwrap(inner) | Expr::Try(inner) => {
+                let subject_ty = self.infer_type(inner, ctx)?;
+                if let Some(payload_ty) = self.result_like_payload_type(subject_ty) {
+                    Ok(payload_ty)
+                } else if let Some(HirType::Pointer { inner: pointee, .. }) = self.module.types.get(subject_ty) {
+                    let pointee = *pointee;
+                    if pointee == TypeId::STRING {
+                        Ok(TypeId::STRING)
+                    } else if matches!(
+                        self.module.types.get(pointee),
+                        Some(HirType::Struct { .. })
+                            | Some(HirType::Enum { .. })
+                            | Some(HirType::Array { .. })
+                            | Some(HirType::Dict { .. })
+                            | Some(HirType::Tuple(_))
+                            | Some(HirType::LabeledTuple(_))
+                            | Some(HirType::String)
+                    ) {
+                        Ok(pointee)
+                    } else {
+                        Ok(TypeId::ANY)
+                    }
+                } else {
+                    Ok(subject_ty)
+                }
+            }
             Expr::FieldAccess { receiver, field } => {
                 // Handle thread_group.id and thread_group.size
                 if let Expr::Identifier(recv_name) = receiver.as_ref() {

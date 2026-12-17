@@ -587,3 +587,121 @@ Verification:
   (`rc=1`); restored both and re-verified 50/50 `PASS`.
 - Remaining backlog in `config/check/must_check_gates.sdn`: **40/313** unique
   top-level `scripts/check/*.shs` still lack em-dash verdicts. Row stays `open`.
+
+## 2026-12-16 Wave 7 Lane V (`work/rel100-vacuity-b2-20261216`, `IMPL_SHA` `264df8bd25c9525b180c465dd05432cc3fb16bc1`)
+
+Re-derived unique `scripts/check/**/*.shs` wired in `config/check/must_check_gates.sdn`:
+**315** scripts total (**313** top-level `scripts/check/*.shs` plus **2** under
+`scripts/check/tests/*.shs`), **28** missing em-dash verdicts (`PASS —` / `FAIL —` /
+`ERROR —`) at Wave 7 Lane V start.
+
+Hardened **14** additional wired scripts with zero overlap with prior wave suites
+(`gate_oracle_verdicts_wave_test.shs`, `check_scripts_vacuity_wave_test.shs`,
+`gate_oracle_verdicts_wave2_test.shs`):
+
+- `scripts/check/check-bootstrap-native-command-alias.shs` — added `--root`/`ROOT_DIR`,
+  replaced `ln -s` with `host_symlink`, eliminated `set -eu` mute exits, and added
+  em-dash `PASS —`/`FAIL —`/`ERROR —` (`exit 0/1/2`) verdicts.
+- `scripts/check/check-stage2-publication-commit.shs` — replaced mute `exit 64` /
+  missing-facade aborts with `ERROR —` (`exit 2`), preserved stderr refusal token,
+  and added em-dash `PASS —`/`FAIL —` verdicts (`exit 0/1`).
+- `scripts/check/check-ctype-benchmark-enforcement.shs` — converted from `bash`
+  (`local`, `set -euo pipefail`) to pure POSIX `sh`, added `--root`/`ROOT_DIR`,
+  checked `cmp`/`grep`/`sed` return codes directly, and added em-dash verdicts.
+- `scripts/check/bootstrap_compiler_ceiling_transport_test.shs` — added `--root`/`ROOT_DIR`,
+  resolved `python3` before resetting `PATH`, handled MSYS POSIX/Windows `path` vs
+  `PATH` cleanly, checked extraction/awk/python exit codes, and added em-dash verdicts.
+- `scripts/check/check-bootstrap-phase4-module-collection.shs` — added `--root`/`ROOT_DIR`,
+  replaced `set -eu` mute aborts and `grep | sed` pipeline swallowing with direct
+  status checks, `host_symlink`, and em-dash `PASS —`/`FAIL —`/`ERROR —` verdicts.
+- `scripts/check/check-stage2-candidate-requalification.shs` — added `--root`/`ROOT_DIR`,
+  replaced `exit 64` and `set -eu` mute aborts with `ERROR —` (`exit 2`) and
+  em-dash `PASS —`/`FAIL —` verdicts across all 3 modes.
+- `scripts/check/check-caret-suite-bootstrap.shs` — fixed `|| true` and `grep | sed`
+  swallowing in `results_are_green`, `assert_spec_scenarios`, and
+  `expectations_match_scenarios`, propagated `rc=2` through self-test helpers,
+  added `CARET_STAGE4_SSPEC_CHECKER` override, and conformed all verdicts to em-dash.
+- `scripts/check/check-external-must-check-receipt.shs` — eliminated `|| true` and
+  `sha256sum | awk` / `git ls-tree | wc` swallowing, verified git worktree/tool
+  prerequisites (`ERROR —` `exit 2`), preserved semantic refusal tokens, and
+  conformed verdicts to em-dash without regressing `check-shs-host-constructs`.
+- `scripts/check/check-font-catalog-pointer-release-perf.shs` — added `--root`/`ROOT_DIR`
+  and `FONT_CATALOG_PRLIMIT`/`FONT_CATALOG_TIME_BIN` overrides, routed `ERROR —` to
+  stdout (`check_untestable`), checked `grep` `rc > 1` directly, and conformed
+  verdicts to em-dash.
+- `scripts/check/check-stage3-hir-retained-parser-rss.shs` — added `--root`/`ROOT_DIR`,
+  fixed `|| true` on `grep -Ec`, checked probe/time/awk errors (`ERROR —` `exit 2`),
+  and conformed verdicts to em-dash.
+- `scripts/check/check-test-runner-cover-admission.shs` — added `--root`/`ROOT_DIR`,
+  replaced hardcoded `build/` scratch path with `mktemp -d` + `trap` cleanup,
+  checked `SIMPLE_BIN`/runner existence and `grep` `rc > 1` (`ERROR —` `exit 2`),
+  and conformed verdicts to em-dash (`6` cases).
+- `scripts/check/check-transient-scope-reclaims.shs` — added `--root`/`ROOT_DIR` and
+  `TRANSIENT_SCOPE_TIME_BIN` override, validated `awk`/numeric receipts, and
+  converted double-hyphen verdicts to canonical em-dash `PASS —`/`FAIL —`/`ERROR —`.
+- `scripts/check/check-scv-inventory-resource-profile.shs` — added `--root`/`ROOT_DIR`
+  and `SCV_TIME_BIN`/`SCV_TIMEOUT_BIN`/`SCV_TIME_STYLE` overrides, added `trap`
+  cleanup, separated tool/missing-input `ERROR —` (`exit 2`) from validation
+  `FAIL —` (`exit 1`), and added `PASS —` (`exit 0`).
+- `scripts/check/check-cache-identity-formal-proofs.shs` — added `--root`/`ROOT_DIR`,
+  checked theorem file/grep `rc > 1`/Lean runner errors (`ERROR —` `exit 2`), and
+  conformed `--self-test` and full mode to em-dash `PASS —`/`FAIL —`/`ERROR —`.
+
+Verification:
+- `sh test/01_unit/scripts/check_scripts_vacuity_wave2_test.shs`: **63/63** hermetic
+  cases passed (`PASS` `rc=0`, sabotage `FAIL` `rc=1`, missing/broken/error `ERROR`
+  `rc=2` across all 14 scripts).
+- Red/green mutation tests: (1) weakened `openssl dgst` signature check (`|| true`)
+  in `check-external-must-check-receipt.shs` -> caught by `s8-fail-tamper` (`rc=1`);
+  (2) weakened `max_rss_kib -gt RSS_MAX_KIB` check (`if false`) in
+  `check-font-catalog-pointer-release-perf.shs` -> caught by `s9-fail-rss` (`rc=1`);
+  restored both and re-verified `63/63 PASS`.
+- Remaining backlog in `config/check/must_check_gates.sdn`: **14/315** unique
+  `scripts/check/**/*.shs` missing em-dash verdicts (down from **28/315**). Row remains `open`.
+
+## 2026-12-16 Wave 9 Lane Z1 (`work/rel100-gate-oracle-final13-20261216`, `IMPL_SHA` `164bc9c2e8615caa37aae0c818c62565e4f05bf9`)
+
+Re-derived unique `scripts/check/**/*.shs` wired in `config/check/must_check_gates.sdn`:
+**315** scripts total, **14** missing em-dash verdicts (`PASS —` / `FAIL —` / `ERROR —`)
+at Wave 9 Lane Z1 start.
+
+Hardened the final **13** remaining `config/check/must_check_gates.sdn` scripts
+(excluding `scripts/check/check-simpleos-ssp-linkage.shs`, owned by PR #17929) to pure
+POSIX `sh` with canonical em-dash `PASS —` (`exit 0`), `FAIL —` (`exit 1`), and
+`ERROR — nothing was checked (...)` (`exit 2`) verdicts, `--root`/`ROOT_DIR` overrides,
+and fail-closed missing-prerequisite / zero-checked-item guards:
+
+- `scripts/check/bootstrap-stage3-seed-target-pruning-self-test.shs`
+- `scripts/check/bug-claim.shs`
+- `scripts/check/check-freebsd-phase2-test-runner-contract.shs`
+- `scripts/check/check-jit-runtime-symbol-manifest.shs` (plus `test/01_unit/scripts/jit_runtime_symbol_manifest_test.shs` updated to em-dash tokens, `8/8 PASS`)
+- `scripts/check/check-linux-capacity-containment.shs`
+- `scripts/check/check-linux-phase2-test-runner-contract.shs`
+- `scripts/check/check-process-v4-group-admission.shs`
+- `scripts/check/check-runtime-link-completeness.shs`
+- `scripts/check/check-seed-process-group-spawn.shs`
+- `scripts/check/check-webgpu-runtime-export-ownership.shs`
+- `scripts/check/check-windows-coff-compat-alias-gc.shs`
+- `scripts/check/test-item5-app-runner-preflight.shs`
+- `scripts/check/todo-claim.shs`
+
+Verification:
+- `sh test/01_unit/scripts/gate_oracle_verdicts_final13_test.shs`: **58/58** hermetic
+  cases passed (`PASS` `rc=0`, sabotage `FAIL` `rc=1`, missing/empty/unsupported-host
+  `ERROR` `rc=2` across all 13 scripts).
+- Existing & live checks: `jit_runtime_symbol_manifest_test.shs` (`8/8 PASS`),
+  `check-llvm-nm-resolve-selftest.shs` (`PASS`), `bug-claim.shs --selftest` (`PASS`),
+  `todo-claim.shs --selftest` (`PASS`), `check-bug-claim-sharded-show.shs` (`PASS`),
+  `bug-claim.shs reap --report` (`PASS — 3658 bug row(s) checked, 0 abandoned fixing bug(s)`),
+  `todo-claim.shs reap --report` (`PASS — 1246 todo row(s) checked, 65 abandoned working todo(s)`),
+  `check-linux-phase2-test-runner-contract.shs` (`PASS — 23 check(s) run, 0 failed`),
+  `bootstrap-stage3-seed-target-pruning-self-test.shs` (`PASS — 16 stage3 seed target-pruning check(s) passed`),
+  `test-item5-app-runner-preflight.shs` on Windows (`ERROR — nothing was checked (required time tool not found: /usr/bin/time)`, `rc=2`).
+- Red/green mutation tests: (1) weakened 0-bug-row guards in `bug-claim.shs` -> caught by
+  `s2-error-empty-db` (`rc=1`); (2) weakened `pass_count -eq 2` check in
+  `check-seed-process-group-spawn.shs` -> caught by `s9-fail-silent-probe` (`rc=1`);
+  reverted both and re-verified `58/58 PASS`.
+- Remaining backlog in `config/check/must_check_gates.sdn`: **1/315** unique
+  `scripts/check/**/*.shs` missing em-dash verdicts (down from **14/315**; only
+  `scripts/check/check-simpleos-ssp-linkage.shs` remains outside this PR in PR #17929).
+  Remaining unwired scripts and `TODO 1277` backlog stay tracked; row remains **`open`**.

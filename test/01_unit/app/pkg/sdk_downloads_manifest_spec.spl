@@ -1,0 +1,277 @@
+use std.spec.*
+use app.pkg.downloads_manifest.{
+    DOWNLOADS_INDEX_SCHEMA_V1,
+    DOWNLOADS_MANIFEST_SCHEMA_V1,
+    DownloadReceiptV1,
+    DownloadRowV1,
+    DownloadsIndexV1,
+    DownloadsManifestV1,
+    SdkSelectionQueryV1,
+    default_abi_for_platform_v1,
+    parse_downloads_index_v1,
+    parse_downloads_manifest_v1,
+    select_qualified_download_row_v1,
+    verify_downloads_index_entry_v1
+}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded}
+
+val FIXTURE_DIR = "test/fixtures/release/downloads_v1"
+
+fn _dm_is_ok<T, E>(r: Result<T, E>) -> bool:
+    match r:
+        case Ok(_): true
+        case Err(_): false
+
+fn _dm_err_msg<T>(r: Result<T, text>) -> text:
+    match r:
+        case Ok(_): ""
+        case Err(msg): msg
+
+fn _dm_read_fixture(name: text) -> text:
+    match file_read_regular_no_follow_bounded("{FIXTURE_DIR}/{name}", 1048576):
+        case Ok(txt): txt
+        case Err(msg):
+            fail("Failed reading fixture {name}: {msg}")
+            ""
+
+fn _dm_unwrap_manifest(r: Result<DownloadsManifestV1, text>) -> DownloadsManifestV1:
+    match r:
+        case Ok(m): m
+        case Err(msg):
+            fail(msg)
+            panic(msg)
+
+fn _dm_unwrap_index(r: Result<DownloadsIndexV1, text>) -> DownloadsIndexV1:
+    match r:
+        case Ok(idx): idx
+        case Err(msg):
+            fail(msg)
+            panic(msg)
+
+fn _dm_unwrap_row(r: Result<DownloadRowV1, text>) -> DownloadRowV1:
+    match r:
+        case Ok(row): row
+        case Err(msg):
+            fail(msg)
+            panic(msg)
+
+describe "Downloads Manifest v1 Parser and Strict Selector (app.pkg.downloads_manifest)":
+    it "parses and selects qualified_linux_sdk.sdn without silent fallback to bootstrap, other ABI, or other variant":
+        val manifest = _dm_unwrap_manifest(parse_downloads_manifest_v1(_dm_read_fixture("qualified_linux_sdk.sdn")))
+        expect(manifest.schema).to_equal(DOWNLOADS_MANIFEST_SCHEMA_V1)
+        expect(manifest.release_tag).to_equal("sdk-1.0.0-rc.77")
+        expect(manifest.rows.len()).to_equal(2)
+        expect(manifest.receipts.len()).to_equal(6)
+
+        val sdk_row = _dm_unwrap_row(select_qualified_download_row_v1(manifest, SdkSelectionQueryV1(
+            product_id: "simple-sdk",
+            profile: "sdk",
+            platform: "linux-x86_64",
+            abi: "gnu",
+            variant: "release"
+        )))
+        expect(sdk_row.id).to_equal("simple-sdk-linux-x86_64-gnu-release")
+        expect(sdk_row.sha256).to_equal("1111111111111111111111111111111111111111111111111111111111111111")
+        expect(sdk_row.cap_scv_local).to_equal("embedded:buildrunner-scv")
+
+        # No silent fallback on variant, ABI, or platform
+        val wrong_variant = select_qualified_download_row_v1(manifest, SdkSelectionQueryV1(
+            product_id: "simple-sdk", profile: "sdk", platform: "linux-x86_64", abi: "gnu", variant: "debug"
+        ))
+        expect(_dm_is_ok(wrong_variant)).to_equal(false)
+
+        val wrong_abi = select_qualified_download_row_v1(manifest, SdkSelectionQueryV1(
+            product_id: "simple-sdk", profile: "sdk", platform: "linux-x86_64", abi: "msvc", variant: "release"
+        ))
+        expect(_dm_is_ok(wrong_abi)).to_equal(false)
+
+        val wrong_platform = select_qualified_download_row_v1(manifest, SdkSelectionQueryV1(
+            product_id: "simple-sdk", profile: "sdk", platform: "darwin-arm64", abi: "macho", variant: "release"
+        ))
+        expect(_dm_is_ok(wrong_platform)).to_equal(false)
+
+    it "handles bootstrap_only.sdn without falling back from sdk to bootstrap":
+        val manifest = _dm_unwrap_manifest(parse_downloads_manifest_v1(_dm_read_fixture("bootstrap_only.sdn")))
+        val boot_row = _dm_unwrap_row(select_qualified_download_row_v1(manifest, SdkSelectionQueryV1(
+            product_id: "simple-bootstrap",
+            profile: "bootstrap",
+            platform: "linux-x86_64",
+            abi: "gnu",
+            variant: "release"
+        )))
+        expect(boot_row.asset_name).to_equal("simple-bootstrap-1.0.0-rc.76-linux-x86_64.spk")
+
+        val sdk_missing = select_qualified_download_row_v1(manifest, SdkSelectionQueryV1(
+            product_id: "simple-sdk",
+            profile: "sdk",
+            platform: "linux-x86_64",
+            abi: "gnu",
+            variant: "release"
+        ))
+        expect(_dm_is_ok(sdk_missing)).to_equal(false)
+        expect(_dm_err_msg(sdk_missing)).to_contain("not qualified")
+
+    it "rejects missing and unqualified Windows SDK rows in missing_windows_sdk.sdn":
+        val manifest = _dm_unwrap_manifest(parse_downloads_manifest_v1(_dm_read_fixture("missing_windows_sdk.sdn")))
+        val linux_ok = select_qualified_download_row_v1(manifest, SdkSelectionQueryV1(
+            product_id: "simple-sdk", profile: "sdk", platform: "linux-x86_64", abi: "gnu", variant: "release"
+        ))
+        expect(_dm_is_ok(linux_ok)).to_equal(true)
+
+        val win_gnu_missing = select_qualified_download_row_v1(manifest, SdkSelectionQueryV1(
+            product_id: "simple-sdk", profile: "sdk", platform: "windows-x86_64", abi: "gnu", variant: "release"
+        ))
+        expect(_dm_is_ok(win_gnu_missing)).to_equal(false)
+        expect(_dm_err_msg(win_gnu_missing)).to_contain("missing")
+
+        val win_msvc_unqual = select_qualified_download_row_v1(manifest, SdkSelectionQueryV1(
+            product_id: "simple-sdk", profile: "sdk", platform: "windows-x86_64-msvc", abi: "msvc", variant: "release"
+        ))
+        expect(_dm_is_ok(win_msvc_unqual)).to_equal(false)
+        expect(_dm_err_msg(win_msvc_unqual)).to_contain("unqualified")
+
+    it "enforces strict ABI separation between Windows GNU and MSVC in two_windows_abis.sdn":
+        val manifest = _dm_unwrap_manifest(parse_downloads_manifest_v1(_dm_read_fixture("two_windows_abis.sdn")))
+        val gnu_row = _dm_unwrap_row(select_qualified_download_row_v1(manifest, SdkSelectionQueryV1(
+            product_id: "simple-sdk", profile: "sdk", platform: "windows-x86_64", abi: "gnu", variant: "release"
+        )))
+        expect(gnu_row.sha256).to_equal("2222222222222222222222222222222222222222222222222222222222222222")
+
+        val msvc_row = _dm_unwrap_row(select_qualified_download_row_v1(manifest, SdkSelectionQueryV1(
+            product_id: "simple-sdk", profile: "sdk", platform: "windows-x86_64-msvc", abi: "msvc", variant: "release"
+        )))
+        expect(msvc_row.sha256).to_equal("3333333333333333333333333333333333333333333333333333333333333333")
+
+        # Cross-ABI queries must never silently fall back
+        expect(_dm_is_ok(select_qualified_download_row_v1(manifest, SdkSelectionQueryV1(
+            product_id: "simple-sdk", profile: "sdk", platform: "windows-x86_64", abi: "msvc", variant: "release"
+        )))).to_equal(false)
+        expect(_dm_is_ok(select_qualified_download_row_v1(manifest, SdkSelectionQueryV1(
+            product_id: "simple-sdk", profile: "sdk", platform: "windows-x86_64-msvc", abi: "gnu", variant: "release"
+        )))).to_equal(false)
+
+        match default_abi_for_platform_v1("windows-x86_64"):
+            case Ok(a): expect(a).to_equal("gnu")
+            case Err(e): fail(e)
+        match default_abi_for_platform_v1("windows-x86_64-msvc"):
+            case Ok(a): expect(a).to_equal("msvc")
+            case Err(e): fail(e)
+
+    it "rejects bad_digest.sdn and withdrawn_row.sdn with withdrawn_reason":
+        val bad_digest = _dm_unwrap_manifest(parse_downloads_manifest_v1(_dm_read_fixture("bad_digest.sdn")))
+        val digest_res = select_qualified_download_row_v1(bad_digest, SdkSelectionQueryV1(
+            product_id: "simple-sdk", profile: "sdk", platform: "linux-x86_64", abi: "gnu", variant: "release"
+        ))
+        expect(_dm_is_ok(digest_res)).to_equal(false)
+        expect(_dm_err_msg(digest_res)).to_contain("sha256")
+
+        val withdrawn = _dm_unwrap_manifest(parse_downloads_manifest_v1(_dm_read_fixture("withdrawn_row.sdn")))
+        val withdrawn_res = select_qualified_download_row_v1(withdrawn, SdkSelectionQueryV1(
+            product_id: "simple-sdk", profile: "sdk", platform: "linux-x86_64", abi: "gnu", variant: "release"
+        ))
+        expect(_dm_is_ok(withdrawn_res)).to_equal(false)
+        val w_msg = _dm_err_msg(withdrawn_res)
+        expect(w_msg).to_contain("withdrawn")
+        expect(w_msg).to_contain("scv-snapshot-regression-in-rc77")
+
+    it "verifies valid_index.sdn against qualified_linux_sdk.sdn and rejects stale_index.sdn":
+        val manifest_text = _dm_read_fixture("qualified_linux_sdk.sdn")
+        val valid_index = _dm_unwrap_index(parse_downloads_index_v1(_dm_read_fixture("valid_index.sdn")))
+        expect(valid_index.schema).to_equal(DOWNLOADS_INDEX_SCHEMA_V1)
+
+        val verified = verify_downloads_index_entry_v1(
+            valid_index, "rc", "linux-x86_64", "gnu", "release", manifest_text
+        )
+        expect(_dm_is_ok(verified)).to_equal(true)
+        match verified:
+            case Ok(entry):
+                expect(entry.archive_sha256).to_equal("1111111111111111111111111111111111111111111111111111111111111111")
+            case Err(e):
+                fail(e)
+
+        # Channel mismatch fails
+        val wrong_chan = verify_downloads_index_entry_v1(
+            valid_index, "stable", "linux-x86_64", "gnu", "release", manifest_text
+        )
+        expect(_dm_is_ok(wrong_chan)).to_equal(false)
+
+        # Stale index fails
+        val stale_index = _dm_unwrap_index(parse_downloads_index_v1(_dm_read_fixture("stale_index.sdn")))
+        val stale_res = verify_downloads_index_entry_v1(
+            stale_index, "rc", "linux-x86_64", "gnu", "release", manifest_text
+        )
+        expect(_dm_is_ok(stale_res)).to_equal(false)
+        expect(_dm_err_msg(stale_res)).to_contain("manifest_sha256")
+
+    it "rejects missing cap_scv_local and failing, seed-routed, zero-count, or revision-mismatched receipts":
+        val base = _dm_unwrap_manifest(parse_downloads_manifest_v1(_dm_read_fixture("qualified_linux_sdk.sdn")))
+        val q = SdkSelectionQueryV1(
+            product_id: "simple-sdk", profile: "sdk", platform: "linux-x86_64", abi: "gnu", variant: "release"
+        )
+
+        # 1. Missing cap_scv_local even if state=qualified
+        var no_scv = base
+        var row0 = base.rows[0]
+        row0.cap_scv_local = "missing"
+        no_scv.rows = [row0, base.rows[1]]
+        val r1 = select_qualified_download_row_v1(no_scv, q)
+        expect(_dm_is_ok(r1)).to_equal(false)
+        expect(_dm_err_msg(r1)).to_contain("cap_scv_local")
+
+        # 2. Missing one of the 6 receipts
+        var missing_rec = base
+        missing_rec.receipts = [
+            base.receipts[0], base.receipts[1], base.receipts[2],
+            base.receipts[3], base.receipts[4]
+        ]
+        val r2 = select_qualified_download_row_v1(missing_rec, q)
+        expect(_dm_is_ok(r2)).to_equal(false)
+        expect(_dm_err_msg(r2)).to_contain("artifact_compat")
+
+        # 3. Failing receipt
+        var fail_rec = base
+        var rec0 = base.receipts[0]
+        rec0.result = "fail"
+        fail_rec.receipts = [
+            rec0, base.receipts[1], base.receipts[2],
+            base.receipts[3], base.receipts[4], base.receipts[5]
+        ]
+        val r3 = select_qualified_download_row_v1(fail_rec, q)
+        expect(_dm_is_ok(r3)).to_equal(false)
+        expect(_dm_err_msg(r3)).to_contain("did not pass")
+
+        # 4. Seed-routed receipt
+        var seed_rec = base
+        var rec1 = base.receipts[1]
+        rec1.route = "rust-seed"
+        seed_rec.receipts = [
+            base.receipts[0], rec1, base.receipts[2],
+            base.receipts[3], base.receipts[4], base.receipts[5]
+        ]
+        val r4 = select_qualified_download_row_v1(seed_rec, q)
+        expect(_dm_is_ok(r4)).to_equal(false)
+        expect(_dm_err_msg(r4)).to_contain("disallowed route")
+
+        # 5. Zero executed_count
+        var zero_rec = base
+        var rec2 = base.receipts[2]
+        rec2.executed_count = 0
+        zero_rec.receipts = [
+            base.receipts[0], base.receipts[1], rec2,
+            base.receipts[3], base.receipts[4], base.receipts[5]
+        ]
+        val r5 = select_qualified_download_row_v1(zero_rec, q)
+        expect(_dm_is_ok(r5)).to_equal(false)
+        expect(_dm_err_msg(r5)).to_contain("executed_count")
+
+        # 6. Revision-mismatched receipt
+        var rev_rec = base
+        var rec3 = base.receipts[3]
+        rec3.source_revision = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+        rev_rec.receipts = [
+            base.receipts[0], base.receipts[1], base.receipts[2],
+            rec3, base.receipts[4], base.receipts[5]
+        ]
+        val r6 = select_qualified_download_row_v1(rev_rec, q)
+        expect(_dm_is_ok(r6)).to_equal(false)
+        expect(_dm_err_msg(r6)).to_contain("source_revision")

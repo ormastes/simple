@@ -1,0 +1,150 @@
+# Prevention: bug leak_check_source_hir_spec_timeout_900s_2026_12_12.
+# The module surface projection hashes its canonical bytes once at finish
+# (buffered, no transient scope open) instead of block by block through the
+# interpreted streaming SHA-256, and keeps streaming inside a scope. The
+# digests are persisted cache identities, so the bytes hashed must not change
+# in either form: every value below was recorded from the streaming
+# implementation, and the oracle recomputes the same little-endian limb
+# encoding independently.
+use std.spec
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend_preprocessed_with_scope}
+use compiler.frontend.frontend_advisory_preprocess_port_v1.{FrontendAdvisoryPreprocessPolicyV1}
+use compiler.hir.hir_lowering.module_surface_semantic_projection.{module_surface_semantic_projection, module_surface_semantic_state, module_surface_semantic_state_streamed, module_surface_semantic_mix, module_surface_semantic_finish}
+use std.common.crypto.sha256.{Sha256StreamV1, sha256_stream_v1_new, sha256_bytes}
+use std.common.text_bytes.{text_to_utf8_bytes}
+use compiler.frontend.frontend_advisory_preprocess_port_v1.{frontend_transformed_source_identity_v1}
+
+fn surface(src: text) -> text:
+    match parse_full_frontend_preprocessed_with_scope(src, "fx.spl", "fx", Logger(level: 0), false, false,
+            FrontendAdvisoryPreprocessPolicyV1.Reference, 0u64, 0u64, 0u64, "", "", "", "", false):
+        case Ok(p): module_surface_semantic_projection(p[0])
+        case Err(_): "parse-error"
+
+fn oracle_limb(stream: Sha256StreamV1, value: i64) -> Sha256StreamV1:
+    var out = stream
+    var limb: [u8] = [0u8; 8]
+    var shift = 0
+    while shift < 64:
+        limb[shift / 8] = ((value >> shift) & 255) as u8
+        shift = shift + 8
+    out.update(limb)
+    out
+
+fn oracle_text(stream: Sha256StreamV1, value: text) -> Sha256StreamV1:
+    var out = oracle_limb(stream, value.byte_len())
+    var i = 0
+    while i < value.byte_len():
+        out = oracle_limb(out, value.byte_at(i) as i64)
+        i = i + 1
+    out
+
+fn oracle_pairs(pairs: [(text, text)]) -> text:
+    var stream = sha256_stream_v1_new()
+    for pair in pairs:
+        stream = oracle_text(stream, pair.0)
+        stream = oracle_text(stream, pair.1)
+    stream.finish_hex() ?? ""
+
+fn product_pairs(pairs: [(text, text)]) -> text:
+    var state = module_surface_semantic_state()
+    for pair in pairs:
+        state = module_surface_semantic_mix(state, pair.0, pair.1)
+    module_surface_semantic_finish(state)
+
+fn streamed_pairs(pairs: [(text, text)]) -> text:
+    var state = module_surface_semantic_state_streamed()
+    for pair in pairs:
+        state = module_surface_semantic_mix(state, pair.0, pair.1)
+    module_surface_semantic_finish(state)
+
+fn oracle_word(raw: [u8], at: i64) -> u64:
+    var value = 0u64
+    for i in 0..8: value = value | ((raw[at + i] as u64) << ((i as u64) * 8u64))
+    value
+
+fn long_value(count: i64) -> text:
+    var parts: [text] = []
+    var i = 0
+    while i < count:
+        parts.push("seg{i}é한")
+        i = i + 1
+    parts.join("|")
+
+describe "module surface projection digest identity":
+    it "matches the independent streaming oracle for mixed tag/value pairs":
+        val cases: [[(text, text)]] = [
+            [],
+            [("schema", "module-surface-semantic-v1")],
+            [("", ""), ("a", ""), ("", "b")],
+            [("content", "0123456789abcdef"), ("child-sha256", long_value(3))],
+            [("multi-block", long_value(40)), ("tail", "x")]
+        ]
+        for pairs in cases:
+            val product = product_pairs(pairs)
+            expect(product.len()).to_equal(64)
+            expect(product).to_equal(oracle_pairs(pairs))
+
+    it "keeps the recorded digests of the streaming implementation":
+        expect(product_pairs([])).to_equal("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+        expect(product_pairs([("schema", "module-surface-semantic-v1")])).to_equal("9277db65a17611d1403c6e8e18fd0c16270095214b14198a91e4dd1945c8d042")
+        expect(surface("pub fn add(a: i64, b: i64) -> i64:\n    a + b\n\npub struct P:\n    x: i64\n    y: text\n")).to_equal("8ee88dbfab479ec8af5afdecf3d63bcd30994b844418f07fd46d82e9fb243022")
+
+    it "does not share projection bytes between independent states":
+        val first = product_pairs([("k", "one")])
+        val second = product_pairs([("k", "two")])
+        expect(first == second).to_equal(false)
+        expect(product_pairs([("k", "one")])).to_equal(first)
+
+    it "finishes exactly once, like the streaming owner it replaced":
+        var state = module_surface_semantic_state()
+        state = module_surface_semantic_mix(state, "multi-block", long_value(40))
+        val digest = module_surface_semantic_finish(state)
+        expect(digest).to_equal(oracle_pairs([("multi-block", long_value(40))]))
+        # The buffer was released at finish; a reused state must not hash it.
+        expect(module_surface_semantic_finish(state)).to_equal("")
+        state = module_surface_semantic_mix(state, "k", "late")
+        expect(module_surface_semantic_finish(state)).to_equal("")
+        # Fresh states are unaffected by the released one.
+        expect(product_pairs([("multi-block", long_value(40))])).to_equal(digest)
+
+    it "keeps the digest when the buffer is flushed in 64 KiB chunks":
+        # ~11000 text bytes mix to ~88000 projection bytes: on the interpreter
+        # the state flushes into the incremental runtime SHA-256 at least once.
+        val pairs = [("chunked", long_value(1000)), ("tail", "x")]
+        var state = module_surface_semantic_state()
+        for pair in pairs:
+            state = module_surface_semantic_mix(state, pair.0, pair.1)
+        val digest = module_surface_semantic_finish(state)
+        expect(digest).to_equal(oracle_pairs(pairs))
+        expect(module_surface_semantic_finish(state)).to_equal("")
+        state = module_surface_semantic_mix(state, "k", "late")
+        expect(module_surface_semantic_finish(state)).to_equal("")
+
+    it "gives the streamed form the same digests and finish-once semantics":
+        val cases: [[(text, text)]] = [
+            [],
+            [("schema", "module-surface-semantic-v1")],
+            [("", ""), ("a", ""), ("", "b")],
+            [("multi-block", long_value(40)), ("tail", "x")]
+        ]
+        for pairs in cases:
+            expect(streamed_pairs(pairs)).to_equal(oracle_pairs(pairs))
+            expect(streamed_pairs(pairs)).to_equal(product_pairs(pairs))
+        var state = module_surface_semantic_state_streamed()
+        state = module_surface_semantic_mix(state, "k", "one")
+        expect(module_surface_semantic_finish(state)).to_equal(oracle_pairs([("k", "one")]))
+        expect(module_surface_semantic_finish(state)).to_equal("")
+        state = module_surface_semantic_mix(state, "k", "late")
+        expect(module_surface_semantic_finish(state)).to_equal("")
+
+describe "frontend source identity digest":
+    it "matches the pure SHA-256 oracle word for word":
+        for source in ["", "fn main() -> i64:\n    0\n", long_value(60), "é한😀 # utf-8\n"]:
+            val identity = frontend_transformed_source_identity_v1(source)
+            val raw = sha256_bytes(text_to_utf8_bytes(source))
+            expect(raw.len()).to_equal(32)
+            expect(identity.w0 == oracle_word(raw, 0)).to_equal(true)
+            expect(identity.w1 == oracle_word(raw, 8)).to_equal(true)
+            expect(identity.w2 == oracle_word(raw, 16)).to_equal(true)
+            expect(identity.w3 == oracle_word(raw, 24)).to_equal(true)

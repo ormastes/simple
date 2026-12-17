@@ -1,7 +1,14 @@
 """
 Actual-source regression for the six Phase3 leak-check HIR failures.
-AUTHORED_UNEXECUTED. Requires the repaired source tree and qualified runtime.
 Uses real provider source through the driver's import scanner/resolver; no stubs.
+
+The provider set is the closure a consumer can observe: every import of the six
+consumers, then, in each provider, only the import and re-export statements
+that carry a name still needed (plus a package __init__.spl's sibling mod.spl).
+Walking every import of every provider reached 1874 files / 740k lines and
+could not finish under the 900 s watchdog in the interpreter
+(bug leak_check_source_hir_spec_timeout_900s_2026_12_12). A provider missing
+from the bounded set is not silent: its names fail HIR lowering below.
 """
 use std.spec.{describe, it, expect}
 use std.nogc_sync_mut.io_runtime.{file_read_nullable}
@@ -14,28 +21,116 @@ use compiler.frontend.parser_types.{Module}
 use compiler.common.driver_core_types.{SourceFile}
 use compiler.common.config.{Logger}
 
-fn leak_check_actual_source_surfaces() -> (Dict<text, Module>, ModuleSurfacesByName):
-    val names = ["main", "config", "internal_runner", "external_runner", "reporter", "parser"]
-    var queue: [text] = []
+fn leak_check_consumer_names() -> [text]:
+    ["main", "config", "internal_runner", "external_runner", "reporter", "parser"]
+
+fn import_statement_starts(line: text) -> bool:
+    val t = line.trim()
+    t.starts_with("use ") or t.starts_with("pub use ") or t.starts_with("export use ") or t.starts_with("import ") or (t.starts_with("export ") and t.contains(" from "))
+
+# One entry per import or re-export statement; a brace list may span lines.
+fn import_statements(content: text) -> [text]:
+    var out: [text] = []
+    var pending = ""
+    for line in content.split("\n"):
+        if pending != "":
+            pending = pending + "\n" + line
+            if line.contains("}"):
+                out.push(pending)
+                pending = ""
+        elif import_statement_starts(line):
+            if line.contains("{") and not line.contains("}"):
+                pending = line
+            else:
+                out.push(line)
+    out
+
+# Names a statement brings in; empty means the whole module (bare or glob).
+fn statement_names(statement: text) -> [text]:
+    var names: [text] = []
+    var body = ""
+    if statement.contains("{") and statement.contains("}"):
+        body = statement.split("{")[1].split("}")[0]
+    elif statement.trim().starts_with("export ") and statement.contains(" from "):
+        body = statement.trim().split(" from ")[0].replace("export ", "")
+    for item in body.replace("\n", " ").split(","):
+        val name = item.split(" as ")[0].trim()
+        if name != "":
+            names.push(name)
+    names
+
+fn statement_reexports(statement: text) -> bool:
+    val t = statement.trim()
+    t.starts_with("export ") or t.starts_with("pub use ")
+
+# Providers that the six consumers can observe: every statement of a consumer,
+# then only the statements of each provider that carry a name still needed.
+fn leak_check_provider_paths() -> [text]:
+    var queue_paths: [text] = []
+    var queue_names: [text] = []
     var queued: Dict<text, bool> = {}
-    for name in names:
-        val entry_path = "src/compiler/90.tools/leak_check/" + name + ".spl"
-        if not queued.has(entry_path):
-            queued[entry_path] = true
-            queue.push(entry_path)
-    var seen: Dict<text, bool> = {}
+    var order: [text] = []
+    var seen_paths: Dict<text, bool> = {}
+    for name in leak_check_consumer_names():
+        val entry = "src/compiler/90.tools/leak_check/" + name + ".spl"
+        queued[entry + "|*"] = true
+        queue_paths.push(entry)
+        queue_names.push("*")
+    var statements_by_path: Dict<text, [text]> = {}
+    var cursor = 0
+    while cursor < queue_paths.len():
+        assert cursor < 4096, "Named provider closure exceeded the regression bound"
+        val path = queue_paths[cursor]
+        val wanted = queue_names[cursor]
+        cursor = cursor + 1
+        if not seen_paths.has(path):
+            seen_paths[path] = true
+            order.push(path)
+        if not statements_by_path.has(path):
+            val content = file_read_nullable(path) ?? ""
+            assert content.len() > 0, "Missing actual provider source"
+            statements_by_path[path] = import_statements(content)
+        val is_consumer = path.starts_with("src/compiler/90.tools/leak_check/")
+        var forwarded = false
+        for statement in statements_by_path[path]:
+            val names = statement_names(statement)
+            var forward: [text] = []
+            if wanted == "*":
+                if is_consumer or statement_reexports(statement):
+                    forward = if names.len() == 0: ["*"] else: names
+            elif names.len() == 0:
+                if statement_reexports(statement):
+                    forward = [wanted]
+            elif names.contains(wanted):
+                forward = [wanted]
+            if forward.len() > 0:
+                forwarded = true
+                for provider in _driver_entry_import_module_paths(statement + "\n"):
+                    val resolved = _driver_resolve_entry_import(provider, _driver_entry_import_dirname(path))
+                    assert resolved != "", "Unresolved actual source provider"
+                    for next in forward:
+                        val key = resolved + "|" + next
+                        if not queued.has(key):
+                            queued[key] = true
+                            queue_paths.push(resolved)
+                            queue_names.push(next)
+        # A package __init__.spl re-exports its sibling mod.spl by bare
+        # `export name` lines, with no import statement to follow.
+        if not forwarded and path.ends_with("/__init__.spl"):
+            val sibling = path.replace("/__init__.spl", "/mod.spl")
+            val key = sibling + "|" + wanted
+            if not queued.has(key) and (file_read_nullable(sibling) ?? "") != "":
+                queued[key] = true
+                queue_paths.push(sibling)
+                queue_names.push(wanted)
+    order
+
+fn leak_check_actual_source_surfaces() -> (Dict<text, Module>, ModuleSurfacesByName):
     var modules: Dict<text, Module> = {}
     var sources: [SourceFile] = []
-    var cursor = 0
-    while cursor < queue.len():
-        assert cursor < 8192, "Actual provider closure exceeded the regression bound"
-        val path = queue[cursor]
-        cursor = cursor + 1
-        if seen.has(path):
-            continue
-        seen[path] = true
+    val paths = leak_check_provider_paths()
+    for path in paths:
         val content = file_read_nullable(path) ?? ""
-        assert content.len() > 0, "Missing actual provider source"
         val aliases = _driver_module_aliases(path, content, _driver_module_name_from_path(path))
         assert aliases.len() > 0, "No actual source module identity"
         var parsed_module: Module? = nil
@@ -45,13 +140,6 @@ fn leak_check_actual_source_surfaces() -> (Dict<text, Module>, ModuleSurfacesByN
                     parsed_module = Some(parse_full_frontend(source.content, source.path, source.module_name, Logger(level: 0)))
                 modules[source.module_name] = parsed_module.unwrap()
                 sources.push(source)
-        val imports = _driver_entry_import_module_paths(content)
-        for provider in imports:
-            val resolved = _driver_resolve_entry_import(provider, _driver_entry_import_dirname(path))
-            assert resolved != "", "Unresolved actual source provider"
-            if not queued.has(resolved):
-                queued[resolved] = true
-                queue.push(resolved)
     val surfaces = match module_surfaces_from_modules(modules, sources):
         case Ok(value): value
         case Err(error):
@@ -62,8 +150,7 @@ fn leak_check_actual_source_surfaces() -> (Dict<text, Module>, ModuleSurfacesByN
 describe "leak-check actual-source HIR provider ownership":
     it "lowers all six real consumers without HIR errors":
         val (modules, surfaces) = leak_check_actual_source_surfaces()
-        val names = ["main", "config", "internal_runner", "external_runner", "reporter", "parser"]
-        for name in names:
+        for name in leak_check_consumer_names():
             val owner = "compiler.tools.leak_check." + name
             expect(modules.has(owner)).to_equal(true)
             var lowering = hirlowering_for_module(owner, surfaces)

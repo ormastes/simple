@@ -1,0 +1,356 @@
+# Coordinator-side IR SHM TLDR slab sealing, overlap receipt emission, and
+# shard ledger cleanup helpers for the per-file worker pool (Wave P4-R1).
+#
+# Kept separate from native_build_main.spl so coordinator dispatch and unit
+# specs can exercise slab sealing, env save/restore, overlap SDN receipts, and
+# queue cleanup without pulling in the whole CLI entrypoint.
+
+use app.io.env_ops.{env_get, env_set}
+use app.cli.native_build_env_restore_v1.{native_build_env_saved_v1, native_build_env_restore_v1}
+use std.io_runtime.{file_exists, file_delete, dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io_runtime.{file_read_nullable}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
+use compiler.driver.cache.cache_root.{machine_cache_root}
+use compiler.driver.cache.tldr_summary_v1.{TldrPackModuleInputV1, tldr_pack_seal_v1}
+use compiler.driver.driver_compiler_type.{
+    driver_ir_shm_policy_cached_v1, driver_ir_shm_requested_v1, driver_ir_shm_manifest_read_v1}
+use compiler.driver.driver_frozen_provider_bridge_v1.{driver_ir_shm_upsert_manifest_v1}
+use compiler.driver.driver_build.native_file_worker_v1.{NativeFileWorkerReceiptV1}
+use compiler.driver.driver_build.unit_action_key_v1.{
+    UnitInventoryManifestV1, unit_action_normalize_path_v1}
+
+# Tracks the active MIR queue returned to the link step so post-link cleanup
+# can delete it once linking succeeds without altering the outer link signature.
+var _active_file_worker_mir_queue_v1: text = ""
+
+# reason: scalar env guard carries active flag and saved env values across worker pool dispatch
+@allow(primitive_api)
+pub struct NativeFileWorkerShmEnvGuardV1:
+    active: bool
+    slab_root: text
+    old_ir_shm: text?
+    old_ir_shm_dir: text?
+
+fn _trim_trailing_slash(path: text) -> text:
+    var norm = path.trim().replace("\\", "/")
+    while norm.byte_len() > 1 and norm.ends_with("/"):
+        norm = norm.substring(0, norm.byte_len() - 1)
+    norm
+
+fn _escape_sdn_text(value: text) -> text:
+    value.replace("\\", "\\\\").replace("\"", "\\\"")
+
+pub fn native_file_worker_parent_dir_v1(path: text) -> text:
+    """Return the parent directory of a file or queue path, or empty when none."""
+    val norm = _trim_trailing_slash(path)
+    if norm == "":
+        return ""
+    val slash = norm.last_index_of("/") ?? -1
+    if slash < 0:
+        return ""
+    if slash == 0:
+        return "/"
+    norm.substring(0, slash)
+
+pub fn native_file_worker_resolve_ir_shm_dir_v1(cache_base: text, hir_queue: text) -> text:
+    """Resolve `<cache_dir>/ir-shm` for coordinator TLDR slab publication."""
+    val explicit_dir = _trim_trailing_slash(env_get("SIMPLE_IR_SHM_DIR") ?? "")
+    if explicit_dir != "":
+        return explicit_dir
+    val norm_base = _trim_trailing_slash(cache_base)
+    if norm_base != "":
+        return "{norm_base}/ir-shm"
+    val env_cache = _trim_trailing_slash(env_get("SIMPLE_CACHE_DIR") ?? "")
+    if env_cache != "":
+        return "{env_cache}/ir-shm"
+    val mroot = _trim_trailing_slash(machine_cache_root())
+    if mroot != "":
+        return "{mroot}/ir-shm"
+    val hparent = native_file_worker_parent_dir_v1(hir_queue)
+    if hparent != "":
+        return "{hparent}/ir-shm"
+    ""
+
+pub fn native_file_worker_resolve_unit_source_path_v1(
+    source_root: text,
+    snapshot_root: text,
+    rel_path: text
+) -> text:
+    """Resolve a manifest unit's canonical relative path to an existing file on disk."""
+    if rel_path == "":
+        return ""
+    val norm_rel = unit_action_normalize_path_v1(rel_path)
+    if norm_rel == "":
+        return ""
+    val norm_snap = _trim_trailing_slash(snapshot_root)
+    if norm_snap != "":
+        val snap_cand = "{norm_snap}/{norm_rel}"
+        if file_exists(snap_cand):
+            return snap_cand
+    val norm_root = _trim_trailing_slash(source_root)
+    if norm_root != "":
+        val root_cand = "{norm_root}/{norm_rel}"
+        if file_exists(root_cand):
+            return root_cand
+    if file_exists(norm_rel):
+        return norm_rel
+    ""
+
+fn _module_id_from_fallback_path(source_root: text, snapshot_root: text, path: text) -> text:
+    var rel = unit_action_normalize_path_v1(path)
+    val norm_snap = _trim_trailing_slash(snapshot_root)
+    if norm_snap != "" and rel.starts_with(norm_snap + "/"):
+        rel = rel.substring(norm_snap.byte_len() + 1)
+    else:
+        val norm_root = _trim_trailing_slash(source_root)
+        if norm_root != "" and rel.starts_with(norm_root + "/"):
+            rel = rel.substring(norm_root.byte_len() + 1)
+    if rel.starts_with("src/lib/"):
+        rel = "std." + rel.substring(8)
+    elif rel.starts_with("src/app/"):
+        rel = "app." + rel.substring(8)
+    elif rel.starts_with("src/compiler/"):
+        rel = "compiler." + rel.substring(13)
+    elif rel.starts_with("src/"):
+        rel = rel.substring(4)
+    val rel_bytes = rel.byte_len()
+    if rel.ends_with("/__init__.spl") and rel_bytes >= 12:
+        rel = rel.substring(0, rel_bytes - 12)
+    elif rel.ends_with(".spl") and rel_bytes >= 4:
+        rel = rel.substring(0, rel_bytes - 4)
+    rel.replace("/", ".")
+
+fn _tldr_slab_warm_valid(slab_root: text, scope_digest: text) -> bool:
+    if scope_digest == "":
+        return false
+    val tldr_path = "{slab_root}/tldr.tldrp1"
+    val manifest_path = "{slab_root}/pack_manifest.sdn"
+    val stamp_path = "{slab_root}/tldr.scope_digest"
+    if not file_exists(tldr_path) or not file_exists(manifest_path) or not file_exists(stamp_path):
+        return false
+    if (file_read_nullable(stamp_path) ?? "").trim() != scope_digest:
+        return false
+    match driver_ir_shm_manifest_read_v1(manifest_path):
+        case Ok(m):
+            m.valid and m.tldr_pack_paths.contains("tldr.tldrp1")
+        case Err(_):
+            false
+
+fn _collect_tldr_pack_inputs(
+    manifest: UnitInventoryManifestV1,
+    source_root: text,
+    snapshot_root: text,
+    fallback_paths: [text]
+) -> [TldrPackModuleInputV1]:
+    var inputs: [TldrPackModuleInputV1] = []
+    var seen_mods: Dict<text, bool> = {}
+    if manifest.units.len() > 0:
+        for unit in manifest.units:
+            if unit.unit_id == "" or seen_mods.contains_key(unit.unit_id):
+                continue
+            val phys = native_file_worker_resolve_unit_source_path_v1(
+                source_root, snapshot_root, unit.source_path)
+            if phys == "":
+                continue
+            val src = file_read_nullable(phys) ?? ""
+            if src == "":
+                continue
+            seen_mods[unit.unit_id] = true
+            inputs.push(TldrPackModuleInputV1(module_id: unit.unit_id, source: src))
+        return inputs
+    for raw_p in fallback_paths:
+        val phys = unit_action_normalize_path_v1(raw_p)
+        if phys == "" or not file_exists(phys):
+            continue
+        val mid = _module_id_from_fallback_path(source_root, snapshot_root, phys)
+        if mid == "" or seen_mods.contains_key(mid):
+            continue
+        val src = file_read_nullable(phys) ?? ""
+        if src == "":
+            continue
+        seen_mods[mid] = true
+        inputs.push(TldrPackModuleInputV1(module_id: mid, source: src))
+    inputs
+
+# reason: boolean publication status indicates whether tldr.tldrp1 and pack_manifest.sdn are ready
+@allow(primitive_api)
+pub fn native_file_worker_seal_tldr_slab_v1(
+    slab_root: text,
+    manifest: UnitInventoryManifestV1,
+    source_root: text,
+    snapshot_root: text,
+    scope_digest: text,
+    fallback_paths: [text]
+) -> bool:
+    """Seal `<slab_root>/tldr.tldrp1` and `pack_manifest.sdn` when stale or missing."""
+    if slab_root == "":
+        return false
+    if _tldr_slab_warm_valid(slab_root, scope_digest):
+        return true
+    val inputs = _collect_tldr_pack_inputs(manifest, source_root, snapshot_root, fallback_paths)
+    if inputs.len() == 0:
+        return false
+    if not dir_create_all(slab_root):
+        return false
+    val manifest_path = "{slab_root}/pack_manifest.sdn"
+    var next_gen: i64 = 1
+    if file_exists(manifest_path):
+        match driver_ir_shm_manifest_read_v1(manifest_path):
+            case Ok(prev):
+                if prev.generation >= 1:
+                    next_gen = prev.generation + 1
+            case Err(_):
+                pass_do_nothing
+    val rel_path = "tldr.tldrp1"
+    val dest_path = "{slab_root}/{rel_path}"
+    var sealed = tldr_pack_seal_v1(slab_root, rel_path, inputs, next_gen)
+    match sealed:
+        case Err(err):
+            if err == "tldrp1-backing-collision" and file_exists(dest_path):
+                val _drop_stale = file_delete(dest_path)
+                sealed = tldr_pack_seal_v1(slab_root, rel_path, inputs, next_gen)
+        case Ok(_):
+            pass_do_nothing
+    match sealed:
+        case Err(_):
+            false
+        case Ok(digest):
+            val ok = driver_ir_shm_upsert_manifest_v1(
+                slab_root, next_gen, digest, [], [rel_path], [])
+            if ok and scope_digest != "":
+                val _stamp = file_atomic_write("{slab_root}/tldr.scope_digest", scope_digest)
+            ok
+
+pub fn native_file_worker_shm_env_begin_v1(
+    cache_base: text,
+    hir_queue: text,
+    manifest: UnitInventoryManifestV1,
+    source_root: text,
+    snapshot_root: text,
+    scope_digest: text,
+    fallback_paths: [text]
+) -> NativeFileWorkerShmEnvGuardV1:
+    """Seal TLDR SHM slab if enabled and export SIMPLE_IR_SHM / SIMPLE_IR_SHM_DIR."""
+    val req = driver_ir_shm_requested_v1(driver_ir_shm_policy_cached_v1())
+    if not req.enabled:
+        return NativeFileWorkerShmEnvGuardV1(
+            active: false, slab_root: "", old_ir_shm: None, old_ir_shm_dir: None)
+    val slab_root = native_file_worker_resolve_ir_shm_dir_v1(cache_base, hir_queue)
+    if not native_file_worker_seal_tldr_slab_v1(
+            slab_root, manifest, source_root, snapshot_root, scope_digest, fallback_paths):
+        return NativeFileWorkerShmEnvGuardV1(
+            active: false, slab_root: "", old_ir_shm: None, old_ir_shm_dir: None)
+    val old_ir_shm = native_build_env_saved_v1("SIMPLE_IR_SHM")
+    val old_ir_shm_dir = native_build_env_saved_v1("SIMPLE_IR_SHM_DIR")
+    if not env_set("SIMPLE_IR_SHM", "1") or not env_set("SIMPLE_IR_SHM_DIR", slab_root):
+        native_build_env_restore_v1("SIMPLE_IR_SHM", old_ir_shm)
+        native_build_env_restore_v1("SIMPLE_IR_SHM_DIR", old_ir_shm_dir)
+        return NativeFileWorkerShmEnvGuardV1(
+            active: false, slab_root: "", old_ir_shm: None, old_ir_shm_dir: None)
+    NativeFileWorkerShmEnvGuardV1(
+        active: true, slab_root: slab_root, old_ir_shm: old_ir_shm, old_ir_shm_dir: old_ir_shm_dir)
+
+pub fn native_file_worker_shm_env_end_v1(guard: NativeFileWorkerShmEnvGuardV1):
+    """Restore SIMPLE_IR_SHM and SIMPLE_IR_SHM_DIR after run_ledger_shards returns."""
+    if not guard.active:
+        return
+    native_build_env_restore_v1("SIMPLE_IR_SHM", guard.old_ir_shm)
+    native_build_env_restore_v1("SIMPLE_IR_SHM_DIR", guard.old_ir_shm_dir)
+
+# reason: scalar PASS object count extracted from worker receipt slice
+@allow(primitive_api)
+pub fn native_file_worker_receipt_object_count_v1(receipts: [NativeFileWorkerReceiptV1]) -> i64:
+    """Count PASS receipts representing emitted object files."""
+    var objs: i64 = 0
+    for r in receipts:
+        if r.status == "PASS" and (r.obj_done_ms >= 0 or r.object != ""):
+            objs = objs + 1
+    objs
+
+# reason: scalar metrics and boolean proof formatted directly into compact SDN overlap receipt
+@allow(primitive_api)
+pub fn native_file_worker_overlap_receipt_sdn_v1(
+    receipt_count: i64,
+    object_count: i64,
+    overlap_proven: bool,
+    hir_queue: text,
+    mir_queue: text
+) -> text:
+    """Encode compact last-file-worker-overlap.sdn body."""
+    val lines = [
+        "schema: \"simple.file-worker-overlap/v1\"",
+        "file_worker_overlap:",
+        "  receipts: {receipt_count}",
+        "  objects: {object_count}",
+        "  overlap_proven: {overlap_proven}",
+        "  hir_queue: \"{_escape_sdn_text(hir_queue)}\"",
+        "  mir_queue: \"{_escape_sdn_text(mir_queue)}\""
+    ]
+    lines.join("\n") + "\n"
+
+# reason: boolean status and overlap_proven flag match coordinator receipt write contract
+@allow(primitive_api)
+pub fn native_file_worker_write_overlap_receipt_v1(
+    hir_queue: text,
+    mir_queue: text,
+    receipts: [NativeFileWorkerReceiptV1],
+    overlap_proven: bool
+) -> bool:
+    """Write `<hir_dir>/last-file-worker-overlap.sdn` before shard queues are cleaned."""
+    val hir_dir = native_file_worker_parent_dir_v1(hir_queue)
+    if hir_dir == "":
+        return false
+    val _mk = dir_create_all(hir_dir)
+    val obj_count = native_file_worker_receipt_object_count_v1(receipts)
+    val body = native_file_worker_overlap_receipt_sdn_v1(
+        receipts.len(), obj_count, overlap_proven, hir_queue, mir_queue)
+    file_atomic_write("{hir_dir}/last-file-worker-overlap.sdn", body)
+
+pub fn native_file_worker_active_mir_queue_set_v1(mir_queue: text):
+    """Record the active MIR ledger directory for post-link cleanup."""
+    _active_file_worker_mir_queue_v1 = mir_queue
+
+pub fn native_file_worker_active_mir_queue_get_v1() -> text:
+    """Return the recorded active MIR ledger directory."""
+    _active_file_worker_mir_queue_v1
+
+# reason: boolean cleanup indicator returns true only when an active MIR queue is removed
+@allow(primitive_api)
+pub fn native_file_worker_cleanup_active_mir_queue_v1() -> bool:
+    """Remove the active MIR ledger directory after link unless SIMPLE_KEEP_SHARD_LEDGERS=1."""
+    val q = _active_file_worker_mir_queue_v1
+    _active_file_worker_mir_queue_v1 = ""
+    if q == "" or (env_get("SIMPLE_KEEP_SHARD_LEDGERS") ?? "") == "1":
+        return false
+    dir_remove_all(q)
+
+# reason: boolean queue selection flags mirror coordinator HIR/MIR cleanup paths
+@allow(primitive_api)
+pub fn native_file_worker_cleanup_queues_v1(
+    hir_queue: text,
+    mir_queue: text,
+    remove_hir: bool,
+    remove_mir: bool
+):
+    """Delete selected shard queue directories unless SIMPLE_KEEP_SHARD_LEDGERS=1."""
+    if (env_get("SIMPLE_KEEP_SHARD_LEDGERS") ?? "") == "1":
+        return
+    if remove_hir and hir_queue != "":
+        val _rm_hir = dir_remove_all(hir_queue)
+    if remove_mir and mir_queue != "":
+        val _rm_mir = dir_remove_all(mir_queue)
+
+export NativeFileWorkerShmEnvGuardV1
+export native_file_worker_parent_dir_v1
+export native_file_worker_resolve_ir_shm_dir_v1
+export native_file_worker_resolve_unit_source_path_v1
+export native_file_worker_seal_tldr_slab_v1
+export native_file_worker_shm_env_begin_v1
+export native_file_worker_shm_env_end_v1
+export native_file_worker_receipt_object_count_v1
+export native_file_worker_overlap_receipt_sdn_v1
+export native_file_worker_write_overlap_receipt_v1
+export native_file_worker_active_mir_queue_set_v1
+export native_file_worker_active_mir_queue_get_v1
+export native_file_worker_cleanup_active_mir_queue_v1
+export native_file_worker_cleanup_queues_v1

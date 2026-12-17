@@ -1,0 +1,258 @@
+#!/bin/sh
+# Unit contract test for Stage 4 runtime provider authority & policy receipts
+# in scripts/bootstrap/build-phase4-direct-product.shs.
+set -eu
+
+_hs_root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_hs_root/scripts/lib/host.shs"
+repo_root=$(CDPATH= cd -- "$_hs_root" && pwd -P)
+script_root="$repo_root/scripts/bootstrap"
+direct_script="$script_root/build-phase4-direct-product.shs"
+real_policy="$repo_root/config/policy/runtime_owner_policy_v1.sdn"
+
+[ -f "$direct_script" ] || { echo 'FAIL: missing build-phase4-direct-product.shs' >&2; exit 1; }
+[ -f "$real_policy" ] || { echo 'FAIL: missing config/policy/runtime_owner_policy_v1.sdn' >&2; exit 1; }
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/phase4-runtime-provider.XXXXXX")
+case "$tmp" in "${TMPDIR:-/tmp}"/phase4-runtime-provider.*) ;; *) exit 2 ;; esac
+trap 'rm -rf -- "$tmp"' EXIT HUP INT TERM
+
+source_root="$tmp/frozen-source"
+mkdir -p "$source_root/src/compiler" "$source_root/src/app" "$source_root/src/lib" \
+  "$source_root/src/os" "$source_root/src/runtime" "$source_root/src/package_ownership" \
+  "$source_root/src/plugins" "$source_root/src/compositions" \
+  "$source_root/config/policy" \
+  "$source_root/examples/10_tooling" "$source_root/scripts/bootstrap" \
+  "$source_root/scripts/check/lib" "$source_root/test/03_system/app/bootstrap_builder/feature" \
+  "$source_root/test/fixtures/bootstrap_builder" || exit 2
+printf 'fixture source\n' >"$source_root/src/app/simple.sdn"
+printf 'fixture-app\n' >"$source_root/scripts/bootstrap/stage2-build-input-app-dirs.txt"
+cp "$real_policy" "$source_root/config/policy/runtime_owner_policy_v1.sdn"
+
+BOOTSTRAP_STAGE3_FACADE_PATH="$repo_root/scripts/check/lib/bootstrap-stage3-provenance.shs"
+export BOOTSTRAP_STAGE3_FACADE_PATH
+. "$BOOTSTRAP_STAGE3_FACADE_PATH"
+
+mkdir -p "$tmp/runtime authority"
+printf 'runtime snapshot\n' >"$tmp/runtime.snapshot"
+printf 'tool authority\n' >"$tmp/tool.authority"
+printf 'authority receipt\n' >"$tmp/authority.receipt"
+cat >"$tmp/authority-verifier" <<'EOF'
+#!/bin/sh
+set -eu
+case "${1:-}" in
+  phase2-native-authority-verify)
+    [ "$#" -eq 7 ] && [ "$2" = --receipt ] && [ "$4" = --digest ] &&
+      [ "$6" = --canonical-snapshot ] || exit 76
+    ;;
+  *) exit 79 ;;
+esac
+exit 0
+EOF
+cat >"$tmp/fake-producer" <<'EOF'
+#!/bin/sh
+set -eu
+[ "${1:-}" = native-build ] || exit 71
+shift
+printf '%s\n' "$@" >"$(dirname -- "$SIMPLE_PROCESS_TREE_RSS_RECEIPT")/args.txt"
+env | LC_ALL=C sort >"$(dirname -- "$SIMPLE_PROCESS_TREE_RSS_RECEIPT")/environment.txt"
+output=
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = --output ]; then output=$2; shift 2; else shift; fi
+done
+[ -n "$output" ] || exit 72
+mkdir -p "$(dirname -- "$output")" || exit 73
+perl -e '$h="\0" x 64; substr($h,0,4)="\x7fELF"; substr($h,4,1)=chr(2); substr($h,5,1)=chr(1); substr($h,16,2)=pack("v",2); substr($h,18,2)=pack("v",62); print $h' >"$output" || exit 74
+chmod 700 "$output" || exit 75
+EOF
+chmod 700 "$tmp/authority-verifier" "$tmp/fake-producer"
+
+producer_sha=$(host_sha256_file "$tmp/fake-producer")
+runtime_sha=$(host_sha256_file "$tmp/runtime.snapshot")
+tool_sha=$(host_sha256_file "$tmp/tool.authority")
+authority_sha=$(host_sha256_file "$tmp/authority.receipt")
+authority_program_sha=$(host_sha256_file "$tmp/authority-verifier")
+cuda_identity="cuda-$(printf '%064d' 0)-$(printf '%064d' 1)"
+
+snap_source() {
+  bootstrap_stage3_source_snapshot "$tmp/source.authority" "$source_root"
+  source_sha=$(host_sha256_file "$tmp/source.authority")
+}
+
+run_direct() {
+  out_dir=$1
+  shift
+  sh "$direct_script" \
+    --executor=direct --program="$tmp/fake-producer" --producer-sha256="$producer_sha" \
+    --source-root="$source_root" --source-authority="$tmp/source.authority" \
+    --source-authority-sha256="$source_sha" --runtime-authority="$tmp/runtime authority" \
+    --runtime-snapshot="$tmp/runtime.snapshot" --runtime-snapshot-sha256="$runtime_sha" \
+    --tool-authority="$tmp/tool.authority" --tool-authority-sha256="$tool_sha" \
+    --authority-program="$tmp/authority-verifier" --authority-receipt="$tmp/authority.receipt" \
+    --authority-digest="$authority_sha" --authority-program-sha256="$authority_program_sha" \
+    --timeout-seconds=30 --target=x86_64-unknown-linux-gnu --threads=4 \
+    --memory-bytes=536870912 --memory-policy=enforce --reserve-bytes=134217728 \
+    --estimated-group-disk-bytes=134217728 --minimum-free-disk-bytes=134217728 \
+    --backend=llvm --product=full-cli --cuda-source-root=src/plugins \
+    --cuda-selection-identity="$cuda_identity" --output-root="$out_dir" "$@"
+}
+
+checks=0
+
+# (a) Real runtime_owner_policy_v1.sdn under default core-c-bootstrap:
+#     truthfully records pure_simple_owners vs c_policy_owners and sets qualified=false.
+snap_source
+out_a="$tmp/case-a"
+run_direct "$out_a" >"$tmp/a.out" 2>"$tmp/a.err" || {
+  echo "FAIL (a): real policy under default core-c-bootstrap failed" >&2
+  cat "$tmp/a.err" >&2
+  exit 1
+}
+rcpt_a="$out_a/direct-build.env"
+sdn_a="$out_a/runtime-provider-authority.sdn"
+[ -f "$rcpt_a" ] && [ -f "$sdn_a" ] || { echo 'FAIL (a): missing receipt/sdn' >&2; exit 1; }
+grep -qx 'runtime_bundle=core-c-bootstrap' "$rcpt_a"
+grep -qx 'runtime_owner_policy_status=verified' "$rcpt_a"
+grep -qx 'pure_simple_owners=pure_array,pure_values,pure_string_utf8,pure_hash_crypto,pure_concurrency_sync' "$rcpt_a"
+grep -qx 'c_policy_owners=ownership_mem,ownership_gc,file_view,sosix_proc' "$rcpt_a"
+grep -qx 'pure_runtime_provider_qualified=false' "$rcpt_a"
+grep -qx 'require_pure_runtime_provider=0' "$rcpt_a"
+grep -qx 'SIMPLE_NATIVE_RUNTIME_BUNDLE=core-c-bootstrap' "$out_a/environment.txt"
+grep -qx 'pure_runtime_provider_qualified: false' "$sdn_a"
+checks=$((checks + 1))
+
+# (c1) --require-pure-runtime-provider fails closed under real core-c-bootstrap + real policy
+out_c1="$tmp/case-c1"
+if run_direct "$out_c1" --require-pure-runtime-provider >"$tmp/c1.out" 2>"$tmp/c1.err"; then
+  echo 'FAIL (c1): --require-pure-runtime-provider accepted core-c-bootstrap' >&2
+  exit 1
+fi
+[ ! -e "$out_c1/args.txt" ] || { echo 'FAIL (c1): compiler invoked on rejected provider' >&2; exit 1; }
+grep -Eq 'FAIL —|ERROR —' "$tmp/c1.err" || { echo 'FAIL (c1): missing FAIL/ERROR diagnostic' >&2; exit 1; }
+checks=$((checks + 1))
+
+# (c2) --require-pure-runtime-provider fails closed even with --runtime-bundle=simple-core when real policy has c owners
+out_c2="$tmp/case-c2"
+if run_direct "$out_c2" --runtime-bundle=simple-core --require-pure-runtime-provider >"$tmp/c2.out" 2>"$tmp/c2.err"; then
+  echo 'FAIL (c2): --require-pure-runtime-provider accepted c-owned policy rows' >&2
+  exit 1
+fi
+[ ! -e "$out_c2/args.txt" ] || { echo 'FAIL (c2): compiler invoked with c-owned policy rows' >&2; exit 1; }
+grep -Fq 'ownership_mem,ownership_gc,file_view,sosix_proc' "$tmp/c2.err"
+checks=$((checks + 1))
+
+# (c2b) Without --require-pure-runtime-provider, simple-core + real policy (c owners present) emits qualified=false
+out_c2b="$tmp/case-c2b"
+run_direct "$out_c2b" --runtime-bundle=simple-core >"$tmp/c2b.out" 2>"$tmp/c2b.err"
+grep -qx 'runtime_bundle=simple-core' "$out_c2b/direct-build.env"
+grep -qx 'pure_runtime_provider_qualified=false' "$out_c2b/direct-build.env"
+checks=$((checks + 1))
+
+# (b) Synthetic all-pure_simple policy + standalone simple-core bundle sets qualified=true and passes --require-pure-runtime-provider
+synth_policy="$tmp/synthetic_pure_policy.sdn"
+cat >"$synth_policy" <<'EOF'
+schema: "simple-runtime-owner-policy/v1"
+abi_gen: "v2-pure-simple"
+default_owner: "pure_simple"
+
+families |family_id, owner, abi_gen, provider_archive, receipt_sha256, ceded_symbols, ownership_group|
+    pure_array, pure_simple, v2-pure-simple, libsimple_common.a, e4d933fe85a95e8db6a590581e94483604fa7e42689b7d8090984a83e6ada339, rt_array_len, none
+    ownership_mem, simple, v2-pure-simple, libsimple_common.a, e4d933fe85a95e8db6a590581e94483604fa7e42689b7d8090984a83e6ada339, rt_alloc, ownership_mem
+    sosix_proc, pure_simple, v2-pure-simple, libsimple_common.a, e4d933fe85a95e8db6a590581e94483604fa7e42689b7d8090984a83e6ada339, rt_process_run, host_effects
+EOF
+out_b="$tmp/case-b"
+PHASE4_RUNTIME_BUNDLE=simple-core PHASE4_RUNTIME_OWNER_POLICY="$synth_policy" \
+  run_direct "$out_b" --require-pure-runtime-provider >"$tmp/b.out" 2>"$tmp/b.err" || {
+  echo "FAIL (b): synthetic all-pure_simple policy + simple-core rejected" >&2
+  cat "$tmp/b.err" >&2
+  exit 1
+}
+rcpt_b="$out_b/direct-build.env"
+sdn_b="$out_b/runtime-provider-authority.sdn"
+grep -qx 'runtime_bundle=simple-core' "$rcpt_b"
+grep -qx 'runtime_owner_policy_status=verified' "$rcpt_b"
+grep -qx 'pure_simple_owners=pure_array,ownership_mem,sosix_proc' "$rcpt_b"
+grep -qx 'c_policy_owners=none' "$rcpt_b"
+grep -qx 'pure_runtime_provider_qualified=true' "$rcpt_b"
+grep -qx 'require_pure_runtime_provider=1' "$rcpt_b"
+grep -qx 'SIMPLE_NATIVE_RUNTIME_BUNDLE=simple-core' "$out_b/environment.txt"
+grep -qx 'pure_runtime_provider_qualified: true' "$sdn_b"
+checks=$((checks + 1))
+
+# (b2) Non-standalone bundle (dynamic-runtime or core-c-bootstrap) with all-pure_simple policy must still set qualified=false and fail --require-pure-runtime-provider
+out_b2="$tmp/case-b2"
+PHASE4_RUNTIME_OWNER_POLICY="$synth_policy" \
+  run_direct "$out_b2" --runtime-bundle=dynamic-runtime >"$tmp/b2.out" 2>"$tmp/b2.err"
+grep -qx 'runtime_bundle=dynamic-runtime' "$out_b2/direct-build.env"
+grep -qx 'c_policy_owners=none' "$out_b2/direct-build.env"
+grep -qx 'pure_runtime_provider_qualified=false' "$out_b2/direct-build.env"
+
+out_b3="$tmp/case-b3"
+if PHASE4_RUNTIME_OWNER_POLICY="$synth_policy" \
+  run_direct "$out_b3" --runtime-bundle=dynamic-runtime --require-pure-runtime-provider >"$tmp/b3.out" 2>"$tmp/b3.err"; then
+  echo 'FAIL (b3): --require-pure-runtime-provider accepted dynamic-runtime' >&2
+  exit 1
+fi
+[ ! -e "$out_b3/args.txt" ] || { echo 'FAIL (b3): compiler invoked for dynamic-runtime' >&2; exit 1; }
+checks=$((checks + 1))
+
+# (c3) All-pure_simple policy + core-c-bootstrap fails --require-pure-runtime-provider
+out_c3="$tmp/case-c3"
+if PHASE4_RUNTIME_OWNER_POLICY="$synth_policy" \
+  run_direct "$out_c3" --runtime-bundle=core-c-bootstrap --require-pure-runtime-provider >"$tmp/c3.out" 2>"$tmp/c3.err"; then
+  echo 'FAIL (c3): --require-pure-runtime-provider accepted core-c-bootstrap with pure policy' >&2
+  exit 1
+fi
+[ ! -e "$out_c3/args.txt" ] || { echo 'FAIL (c3): compiler invoked for core-c-bootstrap' >&2; exit 1; }
+checks=$((checks + 1))
+
+# (d1) Missing runtime_owner_policy_v1.sdn fails closed under --require-pure-runtime-provider
+rm -f "$source_root/config/policy/runtime_owner_policy_v1.sdn"
+snap_source
+out_d1="$tmp/case-d1"
+if run_direct "$out_d1" --runtime-bundle=simple-core --require-pure-runtime-provider >"$tmp/d1.out" 2>"$tmp/d1.err"; then
+  echo 'FAIL (d1): missing policy accepted under --require-pure-runtime-provider' >&2
+  exit 1
+fi
+[ ! -e "$out_d1/args.txt" ] || { echo 'FAIL (d1): compiler invoked with missing policy' >&2; exit 1; }
+grep -Eq 'ERROR —|FAIL —' "$tmp/d1.err" || { echo 'FAIL (d1): missing ERROR/FAIL diagnostic' >&2; exit 1; }
+checks=$((checks + 1))
+
+# (d1b) Missing policy WITHOUT --require-pure-runtime-provider stays backwards-compatible and emits absent/false
+out_d1b="$tmp/case-d1b"
+run_direct "$out_d1b" >"$tmp/d1b.out" 2>"$tmp/d1b.err" || {
+  echo 'FAIL (d1b): backwards-compatible absent policy build failed' >&2
+  cat "$tmp/d1b.err" >&2
+  exit 1
+}
+grep -qx 'runtime_owner_policy_status=absent' "$out_d1b/direct-build.env"
+grep -qx 'pure_simple_owners=none' "$out_d1b/direct-build.env"
+grep -qx 'c_policy_owners=none' "$out_d1b/direct-build.env"
+grep -qx 'pure_runtime_provider_qualified=false' "$out_d1b/direct-build.env"
+checks=$((checks + 1))
+
+# (d2) Malformed / corrupt runtime_owner_policy_v1.sdn fails closed under --require-pure-runtime-provider (and during policy verification)
+bad_wrong_schema="$tmp/bad-wrong-schema.sdn"
+printf 'schema: "wrong/v0"\nfamilies |family_id, owner, abi_gen, provider_archive, receipt_sha256, ceded_symbols, ownership_group|\n    pure_array, simple, v1, lib.a, "", rt_array_len, none\n' >"$bad_wrong_schema"
+bad_unknown_owner="$tmp/bad-unknown-owner.sdn"
+printf 'schema: "simple-runtime-owner-policy/v1"\nfamilies |family_id, owner, abi_gen, provider_archive, receipt_sha256, ceded_symbols, ownership_group|\n    pure_array, rust_bogus, v1, lib.a, "", rt_array_len, none\n' >"$bad_unknown_owner"
+bad_cols="$tmp/bad-cols.sdn"
+printf 'schema: "simple-runtime-owner-policy/v1"\nfamilies |family_id, owner, abi_gen, provider_archive, receipt_sha256, ceded_symbols, ownership_group|\n    pure_array, simple, v1\n' >"$bad_cols"
+bad_empty="$tmp/bad-empty.sdn"
+printf 'schema: "simple-runtime-owner-policy/v1"\nfamilies |family_id, owner, abi_gen, provider_archive, receipt_sha256, ceded_symbols, ownership_group|\n' >"$bad_empty"
+
+idx=0
+for bad_file in "$bad_wrong_schema" "$bad_unknown_owner" "$bad_cols" "$bad_empty"; do
+  idx=$((idx + 1))
+  out_bad="$tmp/case-d2-$idx"
+  if PHASE4_RUNTIME_OWNER_POLICY="$bad_file" \
+    run_direct "$out_bad" --runtime-bundle=simple-core --require-pure-runtime-provider >"$tmp/d2-$idx.out" 2>"$tmp/d2-$idx.err"; then
+    echo "FAIL (d2-$idx): malformed policy $bad_file was accepted" >&2
+    exit 1
+  fi
+  [ ! -e "$out_bad/args.txt" ] || { echo "FAIL (d2-$idx): compiler invoked on malformed policy" >&2; exit 1; }
+  grep -Eq 'ERROR —|FAIL —' "$tmp/d2-$idx.err" || { echo "FAIL (d2-$idx): missing diagnostic" >&2; exit 1; }
+done
+checks=$((checks + 1))
+
+printf 'PASS — phase4 runtime provider authority & policy receipts (%s checks)\n' "$checks"

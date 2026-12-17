@@ -639,14 +639,72 @@ Traps:
 - Start-time counts (`shard_threads_mem_cap`, the file pool's price scaling) are NOT fed the default:
   their static 2-9 GB prices would refuse or serialise every build. `[file-worker] workers=4` still
   prints; read `peak_live_workers=<n>/<window>` and the `[<label>] tree budget:` line instead.
-- Until a producer has a recorded peak the pool prices a worker at 2x static, so a first build on a
-  fresh cache runs one file worker at a time.
-- Nested pools resolve the budget in their own process (own peak subtracted, not the tree's). Exporting
-  a per-child share needs an env key the HIR worker profile allowlists; not done.
-- Bug: `doc/08_tracking/bug/db/native_build_tree_rss_no_default_budget_2026-12-16.sdn`. Spec:
-  `test/01_unit/app/cli/shard_tree_default_budget_spec.spl`.
+- Fresh cache (2026-12-17): under the default budget a pool with no recorded and no completed worker
+  peak runs ONE worker (`shard_pool_unmeasured_window_v1` clamps the dispatch window, so the MIR
+  peer export agrees) until a worker is reaped clean (with its full-lifecycle peak where measurable;
+  a clean reap alone releases it where no probe works), then widens. A live sample
+  is not a measurement (it is the ~300 MB wrapper). A recorded peak (warm cache), an explicit
+  `SIMPLE_*_SHARD_WORKER_KB`, an explicit budget or an enforced cap keep the old window.
+- Nested pools (2026-12-17): at spawn the pool hands each child its admission price, bounded by the
+  room beside the live children (`shard_child_tree_grant_kib_v1`), in `SIMPLE_SHARD_TREE_GRANT_KIB`;
+  never 0 (0 reads as unset and restores 6 GiB), never more in sum than the worker budget. Exported
+  only under the default budget or by a pool that was itself granted. Only the live tree budget reads
+  it, never the start-time counts or per-file prices, which a small value could refuse. The coordinator sets it
+  around `process_spawn_async` and restores it at once, or its own next probe reads the child's share
+  as its budget. HIR owners do not inherit process env: the grant rides in the per-owner profile
+  environment (`worker_hir_owner_environment_v1`) and the key is in the tool-build allowlist.
+  Log: `grant-v1 incoming=` on the `tree budget:` line and `grant-v1 child`.
+- The pool inside a file worker is the llc codegen pool (`driver_aot_codegen_pool_v1`), which never
+  read the tree budget: it admits on host headroom and cgroup spare, and its children are priced into
+  the worker's measured subtree peak. Clamping it to the grant was tried and dropped: the forked
+  child's resident RSS (CoW-shared) ate the grant, llc fell from 4 to 1-2 workers, (b) went 269 s ->
+  364 s, anon peak 3.04 -> 3.06 GB (no gain).
+- `native-build` AND its `run src/app/cli/native_build_worker.spl` worker are compiled into Stage 2
+  (`main_and_help.spl` imports `run_native_build_worker`): a driver change needs a Stage 2 rebuild.
+  Check the log tokens above before calling a run an "after".
+- Bug: `doc/08_tracking/bug/db/native_build_tree_rss_no_default_budget_2026-12-16.sdn`. Specs:
+  `test/01_unit/app/cli/shard_tree_default_budget_spec.spl`, `shard_tree_nested_grant_spec.spl`.
 - Measured on the Rust seed running the driver from source (sha256 8fa24ec3f70f7103, MemoryMax=16G,
   `--threads=4`): `--entry-closure` 16.26 GB and OOM-killed before, 9.11 GB with one worker subtree
   after; positional entry 16.02 GB and OOM-killed before, 9.03 GB after. The seed lane cannot reach
   6 GiB: an interpreted coordinator is 3.1 GB and a worker 2.9 GB before its batch child. Stage 2 not
   measured (needs a rebuild).
+- `memory.peak` of a scope counts page cache: one binary on one build read 5.63 GB and 4.37 GB in two
+  runs. Sample `anon` from `memory.stat` beside it.
+- Stage 2 measured 2026-12-17 (MemoryMax=6G, anon peak): 41b6e787 vs e30f0cfa (this fix, rebuilt):
+  `--entry-closure` fresh 3.79 vs 4.16 GB (301 vs 305 s), warm 3.65 vs 3.70 GB (201 vs 205 s),
+  positional fresh 3.04 vs 3.06 GB (269 vs 262 s). The full CLI (`src/app/cli/main.spl
+  --entry-closure --source src`) is OOM-killed at 6 GiB on both after ~3 min: ONE worker process
+  reaches 5.1-5.2 GB anon beside a 0.9 GB coordinator; admission already runs one worker.
+
+## Per-file unit HIR: typecheck reads one project type index (2026-12-17)
+
+- Trap: a unit's per-target HIR tail grew 0.4 s -> 11.6 s with `cached` (modules loaded so far), because
+  every typecheck receipt re-ran `register_project_type_methods(phase_hir_modules)` on a fresh context
+  (targets x closure). Non-target rows skip the receipt and stay at ms.
+- Now `HmProjectTypeIndexV1` (`src/compiler/30.types/type_infer/project_type_index_v1.spl`) registers each
+  module once; receipts read it through `HmInferContext.project_layer`. Sync happens outside the receipt
+  scope at transient state 0. `SIMPLE_HIR_PROJECT_TYPE_INDEX=0` restores the old path. The streaming phase
+  logs `[hir-project-index] registrations= rebuilds= layered= fallback=`.
+- Memory trap: registration keeps about 0.45 MB of `values()` scratch per module unless it runs in a
+  transient scope. The index registers each module in its own scope and promotes only the table delta. Its
+  probe peak is at or below the old path in every shape, including 1 target over 1,850 modules (3.09 vs 3.86 GB).
+- The largest remaining late-unit term is interface HIR loads (about 1,850 per unit, about 0.28 s each; each
+  decodes all bodies, then drops them).
+- Bug: `doc/08_tracking/bug/compiler_cli_native_build_unit_reparse_2026-12-17.md`. Spec:
+  `test/01_unit/compiler/types/project_type_index_incremental_spec.spl`. Probe:
+  `test/01_unit/compiler/types/project_type_index_probe.spl`.
+
+## Per-file unit HIR: interface-load attribution (2026-12-17)
+
+- A late unit (h12) loads ~1,860 modules per worker: 1,382 TLDR import rows (`hir_unit_import_interface_load_v1`),
+  413 streaming interface-only rows, 64 full targets. Seed probe, per ~940 KB entry: envelope 49-60 ms (sha256
+  only 5), decode 45-61, promote 17-21, scope end 28-39.
+- Trap: bodies are NOT the bulk. The interface projection re-encodes to 825 of 942 KB, so a body-free sidecar or
+  a skip-body decode saves at most ~15% and costs ~1.6 GB of disk. Fewer loads or a smaller interface is the lever.
+- Fixed: the settle wait read the 1.8 MB inventory before checking the sidecar (6 ms + 11.4 MB per row; only rows
+  in the first 60 s of the loop wait); the envelope split twice and joined three times (now 1/1, 27 -> 11 ms).
+- `[tldr-fallback] ... fact=summary-rejected:<rule>` names why a clean summary fell back to source; 323 of
+  348 in boot-s6 were `untyped-fn` (return type inferred from the body; not closable with a `pass` stub).
+- Bug: `doc/08_tracking/bug/compiler_cli_native_build_interface_load_2026-12-17.md`. Probe:
+  `test/01_unit/compiler/driver/hir_interface_load_probe.spl` (modes full/split/measure/diff/import).

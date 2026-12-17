@@ -3420,14 +3420,7 @@ fn fast_path_get<'a>(env: &'a Env, name: &str) -> Option<&'a Value> {
 /// assignment does (interpreter/node_exec.rs): `env`, plus MODULE_GLOBALS when
 /// the non-local name lives there.
 fn fast_path_store(env: &mut Env, name: String, value: Value) {
-    if !env.is_local(&name) {
-        crate::interpreter::MODULE_GLOBALS.with(|cell| {
-            // Peek first: an unconditional borrow_mut bumps the globals generation.
-            if cell.borrow().contains_key(&name) {
-                cell.borrow_mut().insert(name.clone(), value.clone());
-            }
-        });
-    }
+    crate::interpreter::sync_module_global_write(env, &name, &value);
     env.insert(name, value);
 }
 

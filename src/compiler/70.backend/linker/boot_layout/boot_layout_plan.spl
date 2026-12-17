@@ -45,7 +45,7 @@ val BOOT_OP_DOT: i64 = 1       # `. = expr` (expr)
 val BOOT_OP_SYMBOL: i64 = 2    # index = symbols[index]
 val BOOT_OP_ASSERT: i64 = 3    # index = assertions[index]
 val BOOT_OP_INPUT: i64 = 4     # body input statement (file_pattern, patterns, keep)
-val BOOT_OP_PAD: i64 = 5       # body `. += n` / `. = . + n` (value)
+val BOOT_OP_PAD: i64 = 5       # body `. += n` / `. = . + n` (value), or a link-time `. += <DEFINED expr>` (expr)
 val BOOT_OP_ALIGN: i64 = 6     # body `. = ALIGN(n)` (value)
 
 struct BootOp:
@@ -70,7 +70,7 @@ struct BootSectionPlan:
     input_patterns: [text]   # every input section glob, in order (KEEP included)
     keep_patterns: [text]    # KEEP(...) globs — GC roots
     noload: bool         # (NOLOAD): SHT_NOBITS, no file bytes
-    pad_bytes: i64       # sum of `. += n` inside the body
+    pad_bytes: i64       # sum of constant `. += n` inside the body (DEFINED pads are link-time, see body)
     inner_aligns: [i64]  # `. = ALIGN(n)` inside the body, in order
     segment: text        # PHDRS segment ("" when PHDRS is not used or section is discarded/non-alloc)
     region: text         # MEMORY region or ""
@@ -213,6 +213,16 @@ fn _boot_eval_primary(toks: [LdToken], pos: i64, ctx: BootEvalCtx) -> _BootEv:
                 if fname == "MIN":
                     v2 = if _boot_ult(arg.value, arg2.value): arg.value else: arg2.value
                 return _BootEv(pos: arg2.pos + 1, value: v2, err: "")
+            if fname == "DEFINED":
+                # True for a script symbol already assigned at this point, or an
+                # object definition the linker bound as DEFINED(name).
+                val arg = _boot_tok(toks, pos + 2)
+                if arg.kind != LdTokenKind.Word or _boot_tok(toks, pos + 3).kind != LdTokenKind.RParen:
+                    return _boot_fail(pos, "DEFINED() takes one name")
+                val (as_symbol, _v) = _boot_lookup(ctx, arg.value)
+                val (as_object, _o) = _boot_lookup(ctx, "DEFINED(" + arg.value + ")")
+                val dv: i64 = if as_symbol or as_object: 1 else: 0
+                return _BootEv(pos: pos + 4, value: dv, err: "")
             return _boot_fail(pos, "unsupported function {fname}")
         if tok.value == ".":
             return _BootEv(pos: pos + 1, value: ctx.dot, err: "")
@@ -333,11 +343,60 @@ fn _boot_rel_apply(op: text, a: i64, b: i64) -> Result<i64, text>:
         return Ok(1)
     Ok(0)
 
+fn _boot_is_question(tok: LdToken) -> bool:
+    tok.kind == LdTokenKind.Unknown and tok.value == "?"
+
+fn _boot_skip_branch(toks: [LdToken], pos: i64) -> i64:
+    """Position just past an unselected conditional branch, without evaluating
+    it (it may name an undefined symbol). A then-branch ends at its ':'; an
+    else-branch ends at the enclosing ')', ',', ':' or end of input."""
+    var p = pos
+    var depth = 0
+    var nested = 0
+    while p < toks.len():
+        val k = toks[p].kind
+        if k == LdTokenKind.Eof:
+            return p
+        if k == LdTokenKind.LParen:
+            depth = depth + 1
+        else if k == LdTokenKind.RParen:
+            if depth == 0:
+                return p
+            depth = depth - 1
+        else if depth == 0 and k == LdTokenKind.Comma:
+            return p
+        else if depth == 0 and _boot_is_question(toks[p]):
+            nested = nested + 1
+        else if depth == 0 and k == LdTokenKind.Colon:
+            if nested == 0:
+                return p
+            nested = nested - 1
+        p = p + 1
+    p
+
 fn _boot_eval_rel(toks: [LdToken], pos: i64, ctx: BootEvalCtx) -> _BootEv:
     """Full expression: shifts, comparisons, bitwise and logical ops with C
     precedence (ld_parse_expr prints them as one flat level in source order,
-    so precedence is recovered here from the token stream)."""
-    _boot_eval_bin(toks, pos, ctx, 1)
+    so precedence is recovered here from the token stream), then the
+    right-associative conditional `c ? a : b`, which evaluates only the
+    selected branch."""
+    val cond = _boot_eval_bin(toks, pos, ctx, 1)
+    if cond.err != "" or not _boot_is_question(_boot_tok(toks, cond.pos)):
+        return cond
+    if cond.value != 0:
+        val chosen = _boot_eval_rel(toks, cond.pos + 1, ctx)
+        if chosen.err != "":
+            return chosen
+        if _boot_tok(toks, chosen.pos).kind != LdTokenKind.Colon:
+            return _boot_fail(chosen.pos, "expected ':' in conditional")
+        val after = _boot_skip_branch(toks, chosen.pos + 1)
+        if after == chosen.pos + 1:
+            return _boot_fail(after, "expected expression after ':'")
+        return _BootEv(pos: after, value: chosen.value, err: "")
+    val colon = _boot_skip_branch(toks, cond.pos + 1)
+    if colon == cond.pos + 1 or _boot_tok(toks, colon).kind != LdTokenKind.Colon:
+        return _boot_fail(colon, "expected ':' in conditional")
+    _boot_eval_rel(toks, colon + 1, ctx)
 
 fn _boot_eval_bin(toks: [LdToken], pos: i64, ctx: BootEvalCtx, min_prec: i64) -> _BootEv:
     """Precedence climbing over the binary operators below + and -."""
@@ -371,7 +430,7 @@ fn _boot_eval_sum(toks: [LdToken], pos: i64, ctx: BootEvalCtx) -> _BootEv:
     acc
 
 fn boot_eval(expr: text, ctx: BootEvalCtx) -> Result<i64, text>:
-    """Evaluate a canonical linker-script expression (numbers, + - *, ., ALIGN, ADDR, symbols)."""
+    """Evaluate a canonical linker-script expression (numbers, operators, `? :`, ., ALIGN, ADDR, DEFINED, symbols)."""
     val toks = ld_tokenize(expr)
     val r = _boot_eval_rel(toks, 0, ctx)
     if r.err != "":
@@ -424,6 +483,8 @@ fn boot_layout_from_script(script: LdScript) -> Result<BootLayoutPlan, text>:
     var segments: [BootSegment] = []
     for h in script.phdrs:
         var flags: i64 = -1
+        if h.flags_expr.contains("DEFINED("):
+            return Err("boot layout: PHDRS {h.name}: DEFINED() needs link inputs and is not supported in FLAGS")
         if h.flags_expr != "":
             match boot_eval(h.flags_expr, boot_eval_ctx(0)):
                 case Ok(v): flags = v
@@ -515,7 +576,11 @@ fn boot_layout_from_script(script: LdScript) -> Result<BootLayoutPlan, text>:
             else if st.kind == LdStmtKind.Include or st.kind == LdStmtKind.Extern:
                 return Err("boot layout: {sec.name}: INCLUDE/EXTERN inside an output section is not modelled")
             else if st.symbol == ".":
-                if st.kind == LdStmtKind.AddAssign:
+                if st.kind == LdStmtKind.AddAssign and st.expr.contains("DEFINED("):
+                    # DEFINED depends on the link inputs (a PROVIDE is active only when
+                    # referenced), so this pad is evaluated at link time, never folded here.
+                    body = body.push(BootOp(kind: BOOT_OP_PAD, index: -1, expr: st.expr, file_pattern: "", patterns: [], keep: false, value: 0))
+                else if st.kind == LdStmtKind.AddAssign:
                     match boot_eval(st.expr, boot_eval_ctx(0)):
                         case Ok(v):
                             pad = pad + v
@@ -659,6 +724,8 @@ fn boot_layout_find_section(plan: BootLayoutPlan, name: text) -> BootSectionPlan
 
 fn boot_layout_start_address(plan: BootLayoutPlan) -> Result<i64, text>:
     """Initial location counter: the leading `. = expr`, else the first region's ORIGIN, else 0."""
+    if plan.start_expr.contains("DEFINED("):
+        return Err("boot layout: DEFINED() needs link inputs and is not supported in the start address")
     if plan.start_expr != "":
         return boot_eval(plan.start_expr, boot_eval_ctx(0))
     if plan.regions.len() > 0:

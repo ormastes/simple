@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** investigating (2026-12-17). Not fixed. Four candidate causes now excluded by fixture.
+**Status:** investigating (2026-12-17). Not fixed. Four candidate causes now excluded by fixture. (`thor` 435-module compile blocker `blk_p5a_w3_thor` remains recorded.)
 **Component:** pure-Simple web renderer, block layout.
 
 ## Symptom
@@ -81,6 +81,9 @@ line would be worse than filing.
 ## Lane disposition 2026-11-13 (p3-misc-b)
 
 cause still NOT isolated per in-file status (four candidates excluded by fixture); owner: web layout lane.
+## 2026-12-17 Tracking Blocker Sync (Plan 12 P5A-W5)
+- Transitioned primary shard status `open` -> `blocked` matching verified `bug_blockers` (`blk_p5a_w3_thor`) receipt in `doc/09_report/evidence/p5_app_rel100_20261216/thor_linux_qemu_receipts.sdn`.
+
 ## 2026-12-16 Chromium-oracle UA sweep (c1-web-layout)
 
 Edge/Chromium is on the Windows host (`msedge.exe --headless=new --dump-dom`), so the "cheapest next step" above was run

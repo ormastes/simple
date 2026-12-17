@@ -1,0 +1,317 @@
+# Purpose and audience: regression specification for interface-HIR dead-weight pruning.
+# @req REQ-INTERFACE-HIR-DEAD-WEIGHT-PRUNING
+# @cover src/compiler/80.driver/driver_hir_cache.spl 80%
+"""
+# Interface-HIR Dead-Weight Pruning Regression Spec (Wave P4-R2)
+
+Verifies that interface-only HIR loading (`hir_cache_interface_dead_weight_prune_v1`
+and `hir_cache_load_parsed_v1(..., interface_only: true)`):
+1. Prunes dead private non-exported functions (bodies + entries + symbol rows).
+2. Prunes dead private local variable tables (`SymbolKind.Variable`) and local
+   annotation provenance (`local_annotation_provenance`) from stripped bodies.
+3. Clears docstrings on stripped functions and drops `imported_layouts` + nested scopes.
+4. Preserves all exported surface signatures, struct layouts, generic templates,
+   `const fn`, `@inline` bodies, `extern fn`, and any private helper referenced by
+   a kept inline/generic/const body.
+"""
+
+use std.spec.*
+use std.common.crypto.sha256.{sha256_text}
+use std.io_runtime.{getpid}
+use std.nogc_sync_mut.env.variables.{env_get, env_set, env_unset}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.common.attributes.{FunctionAttr, LayoutAttr}
+use compiler.hir.hir_types.{
+    HirModule, HirType, HirTypeKind, SymbolId, SymbolTable, SymbolKind,
+    Scope, ScopeId, ScopeKind}
+use compiler.hir.hir_definitions.{
+    HirFunction, HirTypeParam, HirParam, HirStruct, HirField, HirBlock,
+    HirExpr, HirExprKind}
+use compiler.hir.hir_symbol_table_methods.*
+use compiler.driver.driver_hir_cache.{
+    hir_cache_store, hir_cache_load_parsed_v1, hir_cache_parser_binding_v1,
+    hir_cache_interface_dead_weight_prune_v1,
+    hir_cache_dead_private_fns_pruned_v1,
+    hir_cache_dead_doc_comments_pruned_v1,
+    hir_cache_dead_local_vars_pruned_v1,
+    hir_cache_dead_local_provenance_pruned_v1}
+
+val DW_PATH: text = "dw_probe_fixture.spl"
+
+fn _dw_span(line: i64 = 1) -> Span:
+    Span(start: 0, end: 4, line: line, col: 1, file: DW_PATH, length: 4)
+
+fn _dw_unit_type() -> HirType:
+    HirType(kind: HirTypeKind.Unit, span: _dw_span())
+
+fn _dw_i64_type() -> HirType:
+    HirType(kind: HirTypeKind.Int(64, true), span: _dw_span())
+
+fn _dw_nonempty_block(expr: HirExpr) -> HirBlock:
+    HirBlock(stmts: [], has: true, value: expr, span: _dw_span(), unsafe_caps: [])
+
+fn _dw_lit_block() -> HirBlock:
+    _dw_nonempty_block(HirExpr(
+        kind: HirExprKind.IntLit(1, None),
+        has_type_: true, type_: _dw_i64_type(), span: _dw_span(), is_uninit_marker: false))
+
+fn _dw_make_fn(
+    id: i64,
+    name: text,
+    vis: Visibility,
+    is_pub: bool,
+    is_const: bool,
+    is_inline: bool,
+    is_generic: bool,
+    is_extern: bool,
+    body: HirBlock,
+    params: [HirParam],
+    type_params: [HirTypeParam],
+    doc: text
+) -> HirFunction:
+    var fattr = FunctionAttr.default()
+    fattr.is_inline = is_inline
+    HirFunction(
+        symbol: SymbolId(id: id), name: name, type_params: type_params, params: params,
+        return_type: _dw_i64_type(), body: body,
+        effects: [], visibility: vis,
+        is_async: false, is_static: false, is_public: is_pub, is_method: false,
+        is_mutable: false, is_const: is_const, is_extern: is_extern,
+        func_attr: fattr, has_suspension: false,
+        has_doc_comment: doc != "", doc_comment: doc, span: _dw_span(),
+        is_gpu_kernel: false, gpu_target: "", gpu_backend_order: "",
+        is_generic_template: is_generic)
+
+fn _dw_build_fixture() -> HirModule:
+    val symbols = SymbolTable.new()
+
+    # Root-scope declarations (Scope 0)
+    symbols.next_symbol_id = 10
+    val pub_api_sym = symbols.define("pub_api", SymbolKind.Function, Some(_dw_i64_type()), _dw_span(10), Visibility.Public, false, Some("dw.mod"))
+    symbols.next_symbol_id = 11
+    val dead_priv_sym = symbols.define("_dead_private_fn", SymbolKind.Function, Some(_dw_i64_type()), _dw_span(20), Visibility.Private, false, Some("dw.mod"))
+    symbols.next_symbol_id = 12
+    val kept_priv_sym = symbols.define("_kept_private_helper", SymbolKind.Function, Some(_dw_i64_type()), _dw_span(30), Visibility.Private, false, Some("dw.mod"))
+    symbols.next_symbol_id = 13
+    val inline_sym = symbols.define("pub_inline_fn", SymbolKind.Function, Some(_dw_i64_type()), _dw_span(40), Visibility.Public, false, Some("dw.mod"))
+    symbols.next_symbol_id = 14
+    val generic_sym = symbols.define("pub_generic_fn", SymbolKind.Function, Some(_dw_i64_type()), _dw_span(50), Visibility.Public, false, Some("dw.mod"))
+    symbols.next_symbol_id = 15
+    val const_sym = symbols.define("pub_const_fn", SymbolKind.Function, Some(_dw_i64_type()), _dw_span(60), Visibility.Public, false, Some("dw.mod"))
+    symbols.next_symbol_id = 16
+    val extern_sym = symbols.define("ext_sym", SymbolKind.Function, Some(_dw_i64_type()), _dw_span(70), Visibility.Public, false, Some("dw.mod"))
+    symbols.next_symbol_id = 17
+    val root_global_sym = symbols.define("_root_global_var", SymbolKind.Variable, Some(_dw_i64_type()), _dw_span(75), Visibility.Private, false, Some("dw.mod"))
+    symbols.next_symbol_id = 18
+    val struct_sym = symbols.define("ExportedRow", SymbolKind.Struct, None, _dw_span(80), Visibility.Public, false, Some("dw.mod"))
+    symbols.next_symbol_id = 19
+    val tparam_sym = symbols.define("T", SymbolKind.TypeParam, None, _dw_span(50), Visibility.Private, false, Some("dw.mod"))
+
+    # Nested function scope (Scope 1) holding dead private local variables & kept params
+    var fn_scope_syms: Dict<text, i64> = {}
+    symbols.scopes[1] = Scope(
+        id: ScopeId(id: 1), parent: Some(ScopeId(id: 0)),
+        kind: ScopeKind.Function, symbols: fn_scope_syms, binding_versions_v1: {"x": 1})
+    symbols.current_scope = ScopeId(id: 1)
+
+    symbols.next_symbol_id = 101
+    val dead_local_1 = symbols.define("dead_tmp_a", SymbolKind.Variable, Some(_dw_i64_type()), _dw_span(12), Visibility.Private, false, Some("dw.mod"))
+    symbols.next_symbol_id = 102
+    val dead_local_2 = symbols.define("dead_tmp_b", SymbolKind.Variable, Some(_dw_i64_type()), _dw_span(22), Visibility.Private, false, Some("dw.mod"))
+    symbols.next_symbol_id = 103
+    val pub_param_sym = symbols.define("arg_x", SymbolKind.Parameter, Some(_dw_i64_type()), _dw_span(10), Visibility.Private, false, Some("dw.mod"))
+    symbols.next_symbol_id = 104
+    val inline_param_sym = symbols.define("inl_x", SymbolKind.Parameter, Some(_dw_i64_type()), _dw_span(40), Visibility.Private, false, Some("dw.mod"))
+
+    # Reset current_scope to module root (0), matching lowered modules
+    symbols.current_scope = ScopeId(id: 0)
+    if symbols.scopes.has(0):
+        val rscope = symbols.scopes[0]
+        symbols.scopes[0] = Scope(..rscope, binding_versions_v1: {"pub_api": 1, "_dead_private_fn": 1})
+
+    val pub_param = HirParam(
+        symbol: pub_param_sym, name: "arg_x", type_: _dw_i64_type(),
+        has_default: false,
+        default: HirExpr(kind: HirExprKind.UnitLit, has_type_: false, type_: _dw_unit_type(), span: _dw_span(), is_uninit_marker: false),
+        span: _dw_span(), is_mutable: false)
+    val inl_param = HirParam(
+        symbol: inline_param_sym, name: "inl_x", type_: _dw_i64_type(),
+        has_default: false,
+        default: HirExpr(kind: HirExprKind.UnitLit, has_type_: false, type_: _dw_unit_type(), span: _dw_span(), is_uninit_marker: false),
+        span: _dw_span(), is_mutable: false)
+    val tparam = HirTypeParam(
+        symbol: tparam_sym, name: "T", bounds: [], has_default: false,
+        default: _dw_unit_type(), span: _dw_span())
+
+    # pub_inline_fn references _kept_private_helper via Var(kept_priv_sym) so helper must be preserved!
+    val inline_body = _dw_nonempty_block(HirExpr(
+        kind: HirExprKind.Var(kept_priv_sym),
+        has_type_: true, type_: _dw_i64_type(), span: _dw_span(41), is_uninit_marker: false))
+
+    var functions: Dict<SymbolId, HirFunction> = {}
+    functions[pub_api_sym] = _dw_make_fn(
+        10, "pub_api", Visibility.Public, true, false, false, false, false,
+        _dw_lit_block(), [pub_param], [], "Public API docstring to prune")
+    functions[dead_priv_sym] = _dw_make_fn(
+        11, "_dead_private_fn", Visibility.Private, false, false, false, false, false,
+        _dw_lit_block(), [], [], "Private dead docstring")
+    functions[kept_priv_sym] = _dw_make_fn(
+        12, "_kept_private_helper", Visibility.Private, false, false, false, false, false,
+        _dw_lit_block(), [], [], "")
+    functions[inline_sym] = _dw_make_fn(
+        13, "pub_inline_fn", Visibility.Public, true, false, true, false, false,
+        inline_body, [inl_param], [], "Inline doc stays with body")
+    functions[generic_sym] = _dw_make_fn(
+        14, "pub_generic_fn", Visibility.Public, true, false, false, true, false,
+        _dw_lit_block(), [], [tparam], "")
+    functions[const_sym] = _dw_make_fn(
+        15, "pub_const_fn", Visibility.Public, true, true, false, false, false,
+        _dw_lit_block(), [], [], "")
+    functions[extern_sym] = _dw_make_fn(
+        16, "ext_sym", Visibility.Public, true, false, false, false, true,
+        HirBlock(stmts: [], has: false, value: HirExpr(kind: HirExprKind.UnitLit, has_type_: false, type_: _dw_unit_type(), span: _dw_span(), is_uninit_marker: false), span: _dw_span(), unsafe_caps: []),
+        [], [], "Extern doc")
+
+    val row_field = HirField(
+        symbol: SymbolId(id: 201), name: "val_i", type_: _dw_i64_type(),
+        has_default: false,
+        default: HirExpr(kind: HirExprKind.UnitLit, has_type_: false, type_: _dw_unit_type(), span: _dw_span(), is_uninit_marker: false),
+        visibility: Visibility.Public, is_public: true, is_volatile: false,
+        has_bits_attr: false, bits_width: 0, has_fixed_address: false, fixed_address: 0,
+        span: _dw_span())
+    val exported_struct = HirStruct(
+        symbol: struct_sym, name: "ExportedRow", type_params: [],
+        fields: [row_field], visibility: Visibility.Public, is_public: true,
+        has_doc_comment: false, doc_comment: "", span: _dw_span(),
+        has_layout_attr: false, layout_attr: LayoutAttr.default(),
+        has_platform_attr: false, platform_has_error: false, platform_has_warning: false,
+        platform_diagnostic_message: "", platform_diagnostic_line: 0,
+        is_generic_template: false, has_specialization_of: false,
+        specialization_of: "", type_bindings: {})
+    var structs: Dict<SymbolId, HirStruct> = {}
+    structs[struct_sym] = exported_struct
+
+    var imported_layouts: Dict<SymbolId, HirStruct> = {}
+    imported_layouts[SymbolId(id: 300)] = exported_struct
+
+    var local_prov: Dict<i64, bool> = {}
+    local_prov[dead_local_1.id] = false
+    local_prov[dead_local_2.id] = true
+    local_prov[pub_param_sym.id] = true
+    local_prov[inline_param_sym.id] = true
+
+    HirModule(
+        name: "dw.mod", path: DW_PATH, imports: [], exports: ["pub_api", "ExportedRow"],
+        domain_blocks: [], symbols: symbols, functions: functions,
+        gpu_function_targets: {}, gpu_function_backend_orders: {},
+        classes: {}, structs: structs, enums: {}, bitfields: {}, traits: {}, impls: [],
+        constants: {}, static_asserts: [], aop_advices: [], di_bindings: [],
+        arch_rules: [], mock_decls: [], types: [],
+        local_annotation_provenance: local_prov,
+        imported_layouts: imported_layouts)
+
+fn _dw_restore_env(key: text, saved: text):
+    if saved != "":
+        val _s = env_set(key, saved)
+    else:
+        val _u = env_unset(key)
+
+describe "Wave P4-R2 interface-HIR dead-weight pruning":
+    it "prunes dead private functions, local variables, docstrings, provenance, and nested scopes while preserving inline/generic/const/referenced helpers":
+        val mod = _dw_build_fixture()
+        val (pruned, stats) = hir_cache_interface_dead_weight_prune_v1(mod, true)
+
+        # Stripped ordinary body + dead private function + docstrings + locals + provenance + scopes + imported_layouts
+        expect(stats.bodies_dropped).to_be_greater_than(0)
+        expect(stats.private_functions_pruned).to_equal(1)
+        expect(stats.doc_comments_pruned).to_be_greater_than(0)
+        expect(stats.local_vars_pruned).to_equal(2)
+        expect(stats.local_provenance_pruned).to_equal(2)
+        expect(stats.scopes_pruned).to_equal(1)
+        expect(stats.imported_layouts_dropped).to_equal(1)
+
+        # Dead private non-exported function is gone from functions and symbol table
+        expect(pruned.functions.has(SymbolId(id: 11))).to_equal(false)
+        expect(pruned.symbols.symbols.has(11)).to_equal(false)
+
+        # Private local variables from stripped bodies are gone; root-scope global & kept params stay
+        expect(pruned.symbols.symbols.has(101)).to_equal(false)
+        expect(pruned.symbols.symbols.has(102)).to_equal(false)
+        expect(pruned.symbols.symbols.has(17)).to_equal(true)
+        expect(pruned.symbols.symbols.has(103)).to_equal(true)
+        expect(pruned.symbols.symbols.has(104)).to_equal(true)
+
+        # local_annotation_provenance retains kept params only
+        expect(pruned.local_annotation_provenance.has(101)).to_equal(false)
+        expect(pruned.local_annotation_provenance.has(102)).to_equal(false)
+        expect(pruned.local_annotation_provenance.has(103)).to_equal(true)
+        expect(pruned.local_annotation_provenance.has(104)).to_equal(true)
+
+        # Public exported signature kept with stripped body and cleared docstring
+        expect(pruned.functions.has(SymbolId(id: 10))).to_equal(true)
+        val pub_api_fn = pruned.functions[SymbolId(id: 10)]
+        expect(pub_api_fn.body.has).to_equal(false)
+        expect(pub_api_fn.has_doc_comment).to_equal(false)
+        expect(pub_api_fn.doc_comment).to_equal("")
+
+        # Inline, generic template, const, extern, and private helper referenced by inline body are ALL preserved
+        expect(pruned.functions.has(SymbolId(id: 12))).to_equal(true)
+        expect(pruned.functions.has(SymbolId(id: 13))).to_equal(true)
+        expect(pruned.functions[SymbolId(id: 13)].body.has).to_equal(true)
+        expect(pruned.functions.has(SymbolId(id: 14))).to_equal(true)
+        expect(pruned.functions[SymbolId(id: 14)].body.has).to_equal(true)
+        expect(pruned.functions.has(SymbolId(id: 15))).to_equal(true)
+        expect(pruned.functions[SymbolId(id: 15)].body.has).to_equal(true)
+        expect(pruned.functions.has(SymbolId(id: 16))).to_equal(true)
+
+        # Struct layout & nested scope/imported_layouts cleanup
+        expect(pruned.structs.has(SymbolId(id: 18))).to_equal(true)
+        expect(pruned.imported_layouts.len()).to_equal(0)
+        expect(pruned.symbols.scopes.has(1)).to_equal(false)
+        expect(pruned.symbols.scopes.has(0)).to_equal(true)
+        expect(pruned.symbols.scopes[0].binding_versions_v1.len()).to_equal(0)
+
+    it "applies dead-weight pruning automatically during hir_cache_load_parsed_v1 interface_only hits":
+        val dir = "/tmp/simple_p4_r2_dw_{getpid()}"
+        val _rm0 = dir_remove(dir, true)
+        expect(dir_create_all(dir)).to_equal(true)
+
+        val saved_en = env_get("SIMPLE_HIR_CACHE")
+        val saved_dir = env_get("SIMPLE_HIR_CACHE_DIR")
+        val saved_scope = env_get("SIMPLE_FRONTEND_CACHE_SCOPE")
+        expect(env_set("SIMPLE_HIR_CACHE", "1")).to_equal(true)
+        expect(env_set("SIMPLE_HIR_CACHE_DIR", dir)).to_equal(true)
+        expect(env_set("SIMPLE_FRONTEND_CACHE_SCOPE", "dw-prune-regression-spec")).to_equal(true)
+
+        val mod = _dw_build_fixture()
+        val key = sha256_text("dw-prune-" + dir)
+        val binding = hir_cache_parser_binding_v1(key, "dw.mod", DW_PATH, sha256_text("dw-source"))
+        val stored = hir_cache_store(key, mod, [], "bodyful:" + binding)
+        expect(stored).to_equal(true)
+
+        val prev_priv = hir_cache_dead_private_fns_pruned_v1()
+        val prev_docs = hir_cache_dead_doc_comments_pruned_v1()
+        val prev_vars = hir_cache_dead_local_vars_pruned_v1()
+        val prev_prov = hir_cache_dead_local_provenance_pruned_v1()
+
+        val loaded_opt = hir_cache_load_parsed_v1(key, binding, DW_PATH, "", true, true)
+        expect(loaded_opt.is_some()).to_equal(true)
+        val loaded = loaded_opt.unwrap()
+
+        expect(hir_cache_dead_private_fns_pruned_v1()).to_equal(prev_priv + 1)
+        expect(hir_cache_dead_doc_comments_pruned_v1()).to_be_greater_than(prev_docs)
+        expect(hir_cache_dead_local_vars_pruned_v1()).to_equal(prev_vars + 2)
+        expect(hir_cache_dead_local_provenance_pruned_v1()).to_equal(prev_prov + 2)
+        expect(loaded.functions.has(SymbolId(id: 11))).to_equal(false)
+        expect(loaded.functions.has(SymbolId(id: 12))).to_equal(true)
+        expect(loaded.functions.has(SymbolId(id: 13))).to_equal(true)
+        expect(loaded.functions.has(SymbolId(id: 14))).to_equal(true)
+        expect(loaded.functions.has(SymbolId(id: 15))).to_equal(true)
+        expect(loaded.structs.has(SymbolId(id: 18))).to_equal(true)
+
+        _dw_restore_env("SIMPLE_HIR_CACHE", saved_en)
+        _dw_restore_env("SIMPLE_HIR_CACHE_DIR", saved_dir)
+        _dw_restore_env("SIMPLE_FRONTEND_CACHE_SCOPE", saved_scope)
+        val _rm1 = dir_remove(dir, true)

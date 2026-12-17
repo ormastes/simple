@@ -537,7 +537,8 @@ pub fn driver_pipeline_batch_mir_reclaim_active_v1(ir_shm_active: bool, fork_chi
         elif raw == "0":
             _driver_batch_mir_reclaim_memo_v1 = 0
         elif raw == "":
-            _driver_batch_mir_reclaim_memo_v1 = if ir_shm_active or fork_child: 1 else: 0
+            val file_worker_unit = (sosix_env_get_nullable("SIMPLE_FILE_WORKER_UNIT") ?? "") == "1"
+            _driver_batch_mir_reclaim_memo_v1 = if ir_shm_active or fork_child or file_worker_unit: 1 else: 0
         else:
             _driver_batch_mir_reclaim_memo_v1 = 0
     _driver_batch_mir_reclaim_memo_v1 == 1
@@ -2288,6 +2289,11 @@ impl CompilerDriver:
                             module_new_fatal = driver_mir_has_new_fatal_errors_v1(direct_lowering.errors, module_errors_before)
                             lowered_entry = scoped_entry.unwrap()
                             lowered_entry.name = name_direct
+                            # Release builder.module and symbols aliases immediately so
+                            # batch MIR reclaim (rt_rc_release) and subsequent modules
+                            # do not keep the just-lowered MirModule or HirSymbol table alive.
+                            direct_lowering.builder = MirBuilder.new()
+                            direct_lowering.symbols = SymbolTable.new()
                             # The module was lowered and left in order: close its
                             # breadcrumb so that no `start` is left open for the
                             # parent to read as a dead worker.
@@ -2295,6 +2301,8 @@ impl CompilerDriver:
                             phase_rss_set_retained_objects_v1(self.ctx.mir_modules.len() + 1)
                             log_phase("aot:lower_to_mir:module:done idx={direct_idx} module={name_direct} functions={lowered_entry.functions.len()}")
                     if ice_message != "":
+                        direct_lowering.builder = MirBuilder.new()
+                        direct_lowering.symbols = SymbolTable.new()
                         if not _driver_mir_ice_continue(self.ctx, name_direct, src_direct.path, ice_message, ice_arena_aborted):
                             if direct_lowering.errors.len() > 0:
                                 _driver_collect_mir_errors(self.ctx, direct_lowering.errors)
@@ -2538,6 +2546,8 @@ impl CompilerDriver:
                 ice_boundary_module_done(name, "mir_lower")
                 var mir_module: MirModule = scoped_fallback.unwrap()
                 mir_module.name = name
+                lowering.builder = MirBuilder.new()
+                lowering.symbols = SymbolTable.new()
                 self.ctx.mir_modules[name] = mir_module
                 if name == "app.cli.bootstrap_main":
                     self.ctx.set_bootstrap_entry_mir(name, mir_module)

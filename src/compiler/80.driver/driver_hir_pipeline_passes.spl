@@ -17,6 +17,8 @@ use compiler.common.driver_core_types.{CompileMode}
 use compiler.hir.hir_lowering.module_surface_types.{ModuleSurfacesByName}
 use compiler.hir.hir_lowering.api_export_route_projection_v1.{bind_api_signature_surface_v1, project_api_export_routes_v1}
 use compiler.types.type_infer.api_exposure_walker_v1.{walk_api_exposure_v1}
+use compiler.types.type_infer_types.{HmProjectTypeLayerV1}
+use compiler.types.type_infer.project_type_index_v1.{HmProjectTypeIndexV1}
 use compiler.types.type_infer.api_exposure_closure_v1.{apply_api_export_closure_v1}
 use compiler.hir.hir_lowering.api_export_closure_projection_v1.{project_api_export_closure_v1}
 use compiler.hir.hir.*
@@ -193,7 +195,8 @@ pub fn collect_streaming_module_typecheck_receipt_v1(
     ctx: CompileContext,
     name: text,
     module: HirModule,
-    project_modules: Dict<text, HirModule> = {}
+    project_modules: Dict<text, HirModule> = {},
+    project_layer: HmProjectTypeLayerV1? = None
 ) -> HirTypecheckReceiptV1:
     """Typecheck receipt selector shared by streaming HIR lanes: runs the full
     pass when a non-Advisory profile or SIMPLE_TYPECHECK_WARN=1 is requested,
@@ -204,8 +207,15 @@ pub fn collect_streaming_module_typecheck_receipt_v1(
         case _: true
     if ((env_get("SIMPLE_TYPECHECK_WARN")) == "1") or full_enforced:
         val script_mode = ctx.options.mode == CompileMode.Interpret
-        return collect_module_typecheck_receipt_v1(name, module, severity, false, script_mode, project_modules)
-    collect_module_fn_value_receipt_v1(name, module, project_modules)
+        return collect_module_typecheck_receipt_v1(name, module, severity, false, script_mode, project_modules, project_layer)
+    collect_module_fn_value_receipt_v1(name, module, project_modules, project_layer)
+
+# Gate receipts that read one project type index instead of re-registering
+# the whole project per module (a deterministic counter for the spec).
+var _fn_value_gate_layered_receipts: i64 = 0
+# reason: a diagnostic event count, not a domain quantity
+@allow(primitive_api)
+pub fn fn_value_gate_layered_receipts_v1() -> i64: _fn_value_gate_layered_receipts
 
 pub fn run_fn_value_typecheck_gate_pass(
     ctx: CompileContext,
@@ -213,8 +223,19 @@ pub fn run_fn_value_typecheck_gate_pass(
 ) -> [text]:
     """Fail-closed E-TYPE-FN-VALUE gate for default Advisory compiles."""
     var out: [text] = []
+    # One index over the whole project, synced outside every receipt scope so
+    # its tables persist; each receipt reads it instead of re-registering the
+    # project (project_type_index_v1.spl). SIMPLE_HIR_PROJECT_TYPE_INDEX=0
+    # restores the per-receipt registration.
+    var project_type_index = HmProjectTypeIndexV1.new()
+    var project_layer: HmProjectTypeLayerV1? = None
+    if (env_get("SIMPLE_HIR_PROJECT_TYPE_INDEX") ?? "") != "0" and transient_array_scope_state_v1() == 0:
+        project_type_index.sync_v1(hir_modules)
+        project_layer = Some(project_type_index.layer_v1())
     for name in hir_modules.keys():
-        val receipt = _fn_value_receipt_scoped_v1(name, hir_modules[name], hir_modules)
+        val receipt = _fn_value_receipt_scoped_v1(name, hir_modules[name], hir_modules, project_layer)
+        if project_layer.?:
+            _fn_value_gate_layered_receipts = _fn_value_gate_layered_receipts + 1
         for message in receipt.messages:
             out = out.push(message)
         publish_module_typecheck_receipt_v1(ctx, receipt)
@@ -312,17 +333,18 @@ fn _typecheck_receipt_scoped_v1(name: text, module: HirModule,
     collect_module_typecheck_receipt_v1(name, module, severity, collect_signatures, script_mode, project_modules)
 
 fn _fn_value_receipt_scoped_v1(name: text, module: HirModule,
-        project_modules: Dict<text, HirModule>) -> HirTypecheckReceiptV1:
+        project_modules: Dict<text, HirModule>,
+        project_layer: HmProjectTypeLayerV1? = None) -> HirTypecheckReceiptV1:
     if not _hir_pass_scope_open_v1("typecheck_fn_value", name):
-        return collect_module_fn_value_receipt_v1(name, module, project_modules)
-    val receipt: HirTypecheckReceiptV1 = collect_module_fn_value_receipt_v1(name, module, project_modules)
+        return collect_module_fn_value_receipt_v1(name, module, project_modules, project_layer)
+    val receipt: HirTypecheckReceiptV1 = collect_module_fn_value_receipt_v1(name, module, project_modules, project_layer)
     val paused = transient_scope_pause()
     val owned = paused and transient_promote(receipt) and transient_promote(receipt.messages) and
         transient_promote(receipt.warnings) and transient_promote(receipt.errors)
     val ended = transient_scope_end()
     if paused and owned and ended: return receipt
     _hir_pass_scope_failed_v1("typecheck_fn_value", name, paused, owned, ended)
-    collect_module_fn_value_receipt_v1(name, module, project_modules)
+    collect_module_fn_value_receipt_v1(name, module, project_modules, project_layer)
 
 fn _safety_receipt_scoped_v1(name: text, module: HirModule,
         severity: SafetyPassSeverity,

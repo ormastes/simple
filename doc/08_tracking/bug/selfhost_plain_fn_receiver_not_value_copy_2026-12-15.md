@@ -5,7 +5,13 @@
 - **Component:** `src/compiler/70.backend/backend/interpreter_places.spl` (self store gate),
   `src/compiler/70.backend/backend/interpreter_control.spl` (`copyout_place_kind` best-effort self chains),
   native MIR receiver binding (`src/compiler/50.mir/_MirLowering/function_lowering.spl`)
-- **Status:** open
+- **Status:** fix-implemented-verification-pending (waiting_verify)
+
+## 2026-12-16 Wave 3 (`rel100-closeout4-w3`, `440f06928e84`)
+
+- Removed the artificial plain-`fn` `self` store rejection in `src/compiler/70.backend/backend/interpreter_places.spl` so plain `fn` receiver mutations stay local value copies via `store_binding`.
+- Updated `test/01_unit/compiler/backend/interpreter_backend_walker_slice4_spec.spl` (`"int:1"`) and `test/01_unit/compiler/backend/interpreter_free_me_receiver_copyback_hir_spec.spl`.
+- Verified `test/01_unit/compiler/backend/selfhost_plain_fn_receiver_reproducer_spec.spl` (1/1 PASS) and `test/01_unit/compiler/backend/selfhost_plain_fn_receiver_prevention_spec.spl` (2/2 PASS) on `rc-1.0.0-rc.71`. Pending Stage 2 rebuild to run the HIR walker/copyback/oracle specs natively.
 
 ## Target semantics (oracle)
 

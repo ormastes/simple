@@ -1,0 +1,62 @@
+# Prevention spec for bug:
+# doc/08_tracking/bug/db/win32_process_observation_v4_unimplemented_hir_warmup_pool_refused_stage2_timeout_2026-12-16.sdn
+#
+# Verifies:
+# 1. host_path_canonical converts Windows backslash paths into canonical forward-slash
+#    drive paths required by OwnedCwdPinV4.pin on Windows (without host_path_native EINVAL).
+# 2. process_observation_monitor_group_gap_v4 accepts the Win32 capability bitmask
+#    (PINNED_CWD|EXACT_ENV|ABSOLUTE_DEADLINE|WAIT4|TWO_PHASE_COLLECT|PROCESS_GROUP_RETIRE|
+#     WIN32_HANDLE_PIN_EXEC|WIN32_SUSPENDED_EXEC_PROOF) with zero gap and rejects 0.
+# 3. Source contracts in process_ops.spl and runtime_process_observation_v4_win32_impl.h
+#    preserve canonical pin normalization and JobObjectBasicProcessIdList rundown gate.
+
+use std.spec.*
+use std.io_runtime.{file_read}
+use std.common.fs.host_path.{host_path_canonical_for, host_path_is_absolute_for, host_path_local_root_valid_for}
+use std.common.process.observation_v4.{
+    POV4_CAP_PINNED_CWD,
+    POV4_CAP_EXACT_ENV,
+    POV4_CAP_ABSOLUTE_DEADLINE,
+    POV4_CAP_WAIT4,
+    POV4_CAP_TWO_PHASE_COLLECT,
+    POV4_CAP_PROCESS_GROUP_RETIRE,
+    POV4_CAP_WIN32_HANDLE_PIN_EXEC,
+    POV4_CAP_WIN32_SUSPENDED_EXEC_PROOF,
+    process_observation_monitor_group_gap_v4
+}
+
+describe "Win32 process observation V4 prevention":
+    it "normalizes Windows backslash paths to canonical forward-slash drive form":
+        val backslash_path = "C:\\dev\\simple\\src\\app\\cli"
+        val canon = host_path_canonical_for(backslash_path, "windows")
+        expect(canon).to_equal("C:/dev/simple/src/app/cli")
+        expect(canon.contains("\\")).to_equal(false)
+        expect(host_path_is_absolute_for(canon, "windows")).to_equal(true)
+        expect(host_path_local_root_valid_for(canon, "windows")).to_equal(true)
+        expect(host_path_local_root_valid_for(backslash_path, "windows")).to_equal(false)
+
+    it "clears the monitor-group gap for the Win32 V4 capability bitmask":
+        val win32_bits = (
+            POV4_CAP_PINNED_CWD |
+            POV4_CAP_EXACT_ENV |
+            POV4_CAP_ABSOLUTE_DEADLINE |
+            POV4_CAP_WAIT4 |
+            POV4_CAP_TWO_PHASE_COLLECT |
+            POV4_CAP_PROCESS_GROUP_RETIRE |
+            POV4_CAP_WIN32_HANDLE_PIN_EXEC |
+            POV4_CAP_WIN32_SUSPENDED_EXEC_PROOF
+        )
+        expect(process_observation_monitor_group_gap_v4(win32_bits)).to_equal("")
+        val empty_gap = process_observation_monitor_group_gap_v4(0)
+        expect(empty_gap).to_contain("pinned-cwd")
+        expect(empty_gap).to_contain("executable-pin")
+        expect(empty_gap).to_contain("exec-proof")
+        expect(empty_gap).to_contain("process-group-retire")
+
+    it "keeps OwnedCwdPinV4 canonical normalization and pov4w_step watched_pids rundown gate":
+        val ops_src = file_read("src/lib/nogc_sync_mut/io/process_ops.spl")
+        expect(ops_src).to_contain("val resolved_canonical = host_path_canonical(canonical_path)")
+        expect(ops_src).to_contain("rt_process_observation_v4_pin_cwd_value(resolved_canonical)")
+        val hdr_src = file_read("src/runtime/runtime_process_observation_v4_win32_impl.h")
+        expect(hdr_src).to_contain("watched_pids[32]")
+        expect(hdr_src).to_contain("s->watched_count == 0")

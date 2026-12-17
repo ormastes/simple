@@ -6,7 +6,10 @@
 //!     `rt_array_copy` of the struct's array field was emitted right after the
 //!     `AggregateCopy`, before any presence test, and loaded field 0 of a nil
 //!     block (Stage 2 SEGV in `_bind_module_constants`). The field copies must
-//!     sit behind a presence branch.
+//!     sit behind a presence branch. A value struct read from a field or
+//!     index place is no longer planned (stored_array_copy.rs `struct_local`),
+//!     so the fixture copies the possibly-nil LOCAL: `var found = self.env[k];
+//!     val existing = found` with `found` written later.
 //! (b) stage2_lexer_per_token_lexer_copy_quadratic_parse_rss_2026-12-16:
 //!     `var n = l; n.step(); n` copied `l.chars` on every call because the
 //!     owner method merely READS `self.chars[i]` / `self.chars.len()`. A scalar
@@ -39,11 +42,14 @@ impl Ctx:
         var bound = 0
         var i = 0
         while i < names.len():
-            val existing = self.env[names[i]]
+            var found = self.env[names[i]]
+            val existing = found
             val bind_name = not existing.?
             if bind_name:
                 self.bind(names[i], Sch(vars: [i], ty: i))
                 bound = bound + 1
+            else:
+                found.vars.push(i)
             i = i + 1
         bound
 
@@ -153,6 +159,32 @@ fn ct_touch(c: Ct) -> Ct:
     var n = c
     n.touch()
     n
+
+struct Acc:
+    items: [i64]
+    n: i64
+
+fn acc_pack(xs: [i64], n: i64) -> Acc:
+    Acc(items: xs, n: n)
+
+fn acc_break_loop(n: i64, c: bool) -> i64:
+    var acc = Acc(items: [], n: 0)
+    var j = 0
+    while j < n:
+        var nx = acc_pack(acc.items, j)
+        nx.items.push(j)
+        if c:
+            break
+        acc = nx
+        j = j + 1
+    if acc.items.len() != n:
+        return -1
+    var sum = 0
+    var k = 0
+    while k < acc.items.len():
+        sum = sum + acc.items[k]
+        k = k + 1
+    sum
 "#;
 
 fn module() -> mir::MirModule {
@@ -409,4 +441,18 @@ fn writing_method_clique_plans_in_linear_time() {
     let (copies, took) = clique_plan(12, true);
     assert!(copies > 0, "c0 pushes chars");
     assert!(took < std::time::Duration::from_secs(1), "planning took {took:?}");
+}
+
+#[test]
+fn accumulator_break_before_overwrite_runs_in_linear_time() {
+    // 16,000 iterations of `var nx = acc_pack(acc.items, j); nx.items.push(j); if c: break; acc = nx`
+    // with `c = false`. Aborting `read_after` on non-reading exits forced a copy per iteration
+    // (1.6 s / 2 GB at 16k, killed at 32k).
+    assert_eq!(array_copies(function(&module(), "acc_break_loop")), 0);
+    let t = std::time::Instant::now();
+    let res = run("    acc_break_loop(16000, false)\n");
+    let took = t.elapsed();
+    // len == 16000 (checked inside acc_break_loop), sum(0..16000) = 127992000
+    assert_eq!(res, 127_992_000);
+    assert!(took < std::time::Duration::from_secs(2), "16k pack-push-break took {took:?}");
 }

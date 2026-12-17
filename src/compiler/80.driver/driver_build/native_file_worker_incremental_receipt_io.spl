@@ -1,0 +1,303 @@
+# Standalone leaf module for per-unit incremental reuse receipts, cache key
+# derivation, and atomic SDN receipt persistence (inc_dir + "/reuse_receipt.sdn").
+# Kept free of compiler.driver.* imports so unit/IO specs execute rapidly in
+# the Stage-4 interpreter without pulling the full compiler driver closure.
+
+use std.common.crypto.sha256.{sha256_text}
+use std.io_runtime.{file_exists, file_read, file_write, dir_create_all}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
+use compiler.common.cache.canonical_identity.{
+    canonical_identity_sort_texts, canon_str, canon_field, canon_seq}
+
+pub const FILE_WORKER_UNIT_REUSE_RECEIPT_SCHEMA_V1: text = "simple.file-worker-reuse-receipt/v1"
+pub const FILE_WORKER_UNIT_REUSE_RECEIPT_FILE_V1: text = "reuse_receipt.sdn"
+
+pub struct FileWorkerUnitReuseReceiptV1:
+    unit_path: text
+    action: text
+    cache_key: text
+    object_digest: text
+
+pub struct FileWorkerUnitCacheInputV1:
+    unit_path: text
+    source_digest: text
+    iface_digest: text
+    imports_known: text
+    imports: [text]
+    object_digest: text
+
+pub fn file_worker_inc_unit_cache_key_for_input_v1(
+        producer: text,
+        input: FileWorkerUnitCacheInputV1,
+        iface_by_path: Dict<text, text>) -> text:
+    val norm_path = input.unit_path.replace("\\", "/")
+    val sorted_imports = canonical_identity_sort_texts(input.imports)
+    var dep_items: [text] = []
+    for dep in sorted_imports:
+        val norm_dep = dep.replace("\\", "/")
+        var dep_iface = ""
+        if iface_by_path.contains_key(dep):
+            dep_iface = iface_by_path[dep]
+        elif iface_by_path.contains_key(norm_dep):
+            dep_iface = iface_by_path[norm_dep]
+        dep_items.push(canon_seq([canon_str(norm_dep), canon_str(dep_iface)]))
+    val encoded = canon_field("file-worker-unit-cache-key/v1", canon_seq([
+        canon_field("producer", canon_str(producer)),
+        canon_field("unitPath", canon_str(norm_path)),
+        canon_field("sourceDigest", canon_str(input.source_digest)),
+        canon_field("ifaceDigest", canon_str(input.iface_digest)),
+        canon_field("importsKnown", canon_str(input.imports_known)),
+        canon_field("deps", canon_seq(dep_items))
+    ]))
+    sha256_text(encoded)
+
+pub fn file_worker_inc_build_unit_reuse_receipts_v1(
+        producer: text,
+        inputs: [FileWorkerUnitCacheInputV1],
+        reused_paths: [text]) -> [FileWorkerUnitReuseReceiptV1]:
+    var reused_set: Dict<text, bool> = {}
+    for rp in reused_paths:
+        reused_set[rp] = true
+        reused_set[rp.replace("\\", "/")] = true
+    var iface_by_path: Dict<text, text> = {}
+    var by_norm_path: Dict<text, FileWorkerUnitCacheInputV1> = {}
+    var all_paths: [text] = []
+    for inp in inputs:
+        val norm_p = inp.unit_path.replace("\\", "/")
+        iface_by_path[inp.unit_path] = inp.iface_digest
+        iface_by_path[norm_p] = inp.iface_digest
+        if not by_norm_path.contains_key(norm_p):
+            by_norm_path[norm_p] = inp
+            all_paths.push(norm_p)
+    val sorted_paths = canonical_identity_sort_texts(all_paths)
+    var out: [FileWorkerUnitReuseReceiptV1] = []
+    for p in sorted_paths:
+        val inp = by_norm_path[p]
+        val is_reused = reused_set.contains_key(p) or reused_set.contains_key(inp.unit_path)
+        val action = if is_reused: "reused" else: "recompiled"
+        val cache_key = file_worker_inc_unit_cache_key_for_input_v1(producer, inp, iface_by_path)
+        out.push(FileWorkerUnitReuseReceiptV1(
+            unit_path: p,
+            action: action,
+            cache_key: cache_key,
+            object_digest: inp.object_digest))
+    out
+
+pub fn file_worker_inc_unit_receipt_line_v1(receipt: FileWorkerUnitReuseReceiptV1) -> text:
+    "[file-worker-unit-reuse] unit={receipt.unit_path} action={receipt.action} cache_key={receipt.cache_key}"
+
+pub fn file_worker_inc_unit_receipt_lines_v1(receipts: [FileWorkerUnitReuseReceiptV1]) -> [text]:
+    var lines: [text] = []
+    for r in receipts:
+        lines.push(file_worker_inc_unit_receipt_line_v1(r))
+    lines
+
+fn _inc_sdn_quote_v1(v: text) -> text:
+    val escaped = v.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+    "\"{escaped}\""
+
+fn _inc_sdn_unquote_strict_v1(raw: text) -> Result<text, text>:
+    val s = raw.trim()
+    val s_bytes = s.byte_len()
+    if s.starts_with("\"") or s.ends_with("\""):
+        if s_bytes < 2 or not s.starts_with("\"") or not s.ends_with("\""):
+            return Err("unclosed quoted string in SDN")
+        val inner = s.substring(1, s_bytes - 1)
+        val inner_bytes = inner.byte_len()
+        var out: [text] = []
+        var i = 0
+        while i < inner_bytes:
+            val ch = inner.substring(i, i + 1)
+            if ch == "\\":
+                if i + 1 >= inner_bytes:
+                    return Err("dangling escape in SDN string")
+                val nxt = inner.substring(i + 1, i + 2)
+                if nxt == "\\":
+                    out.push("\\")
+                elif nxt == "\"":
+                    out.push("\"")
+                elif nxt == "n":
+                    out.push("\n")
+                elif nxt == "r":
+                    out.push("\r")
+                elif nxt == "t":
+                    out.push("\t")
+                else:
+                    return Err("unknown escape sequence in SDN string: \\" + nxt)
+                i = i + 2
+            else:
+                out.push(ch)
+                i = i + 1
+        return Ok(out.join(""))
+    Ok(s)
+
+fn _inc_sdn_split_csv_row_strict_v1(line: text) -> Result<[text], text>:
+    var cols: [text] = []
+    var cur: [text] = []
+    var in_q = false
+    var i = 0
+    val line_bytes = line.byte_len()
+    while i < line_bytes:
+        val ch = line.substring(i, i + 1)
+        if in_q:
+            cur.push(ch)
+            if ch == "\\":
+                if i + 1 >= line_bytes:
+                    return Err("dangling escape in quoted CSV cell")
+                cur.push(line.substring(i + 1, i + 2))
+                i = i + 2
+                continue
+            if ch == "\"":
+                in_q = false
+        else:
+            if ch == "\"":
+                in_q = true
+                cur.push(ch)
+            elif ch == ",":
+                cols.push(cur.join("").trim())
+                cur = []
+            else:
+                cur.push(ch)
+        i = i + 1
+    if in_q:
+        return Err("unclosed quote in CSV row")
+    cols.push(cur.join("").trim())
+    Ok(cols)
+
+pub fn file_worker_inc_reuse_receipt_encode_sdn_v1(
+        producer: text,
+        receipts: [FileWorkerUnitReuseReceiptV1]) -> text:
+    var by_path: Dict<text, FileWorkerUnitReuseReceiptV1> = {}
+    var paths: [text] = []
+    for r in receipts:
+        val norm_p = r.unit_path.replace("\\", "/")
+        if not by_path.contains_key(norm_p):
+            paths.push(norm_p)
+        by_path[norm_p] = FileWorkerUnitReuseReceiptV1(
+            unit_path: norm_p,
+            action: r.action,
+            cache_key: r.cache_key,
+            object_digest: r.object_digest)
+    val sorted_paths = canonical_identity_sort_texts(paths)
+    var lines: [text] = []
+    lines.push("schema: " + _inc_sdn_quote_v1(FILE_WORKER_UNIT_REUSE_RECEIPT_SCHEMA_V1))
+    lines.push("producer: " + _inc_sdn_quote_v1(producer))
+    lines.push("")
+    lines.push("unit_reuse_receipts |unit_path, action, cache_key, object_digest|")
+    for p in sorted_paths:
+        val r = by_path[p]
+        lines.push("    " + _inc_sdn_quote_v1(r.unit_path) + ", " +
+            _inc_sdn_quote_v1(r.action) + ", " +
+            _inc_sdn_quote_v1(r.cache_key) + ", " +
+            _inc_sdn_quote_v1(r.object_digest))
+    lines.join("\n") + "\n"
+
+pub fn file_worker_inc_reuse_receipt_parse_sdn_v1(
+        sdn_text: text) -> Result<[FileWorkerUnitReuseReceiptV1], text>:
+    var schema = ""
+    var in_table = false
+    var saw_table = false
+    var receipts: [FileWorkerUnitReuseReceiptV1] = []
+    for raw_line in sdn_text.split("\n"):
+        val trimmed = raw_line.trim()
+        if trimmed == "" or trimmed.starts_with("#"):
+            continue
+        if trimmed.starts_with("unit_reuse_receipts") and trimmed.contains("|"):
+            if trimmed != "unit_reuse_receipts |unit_path, action, cache_key, object_digest|":
+                return Err("unexpected unit_reuse_receipts header: " + trimmed)
+            in_table = true
+            saw_table = true
+            continue
+        val indented = raw_line.starts_with(" ") or raw_line.starts_with("\t")
+        if in_table and indented:
+            val cols = match _inc_sdn_split_csv_row_strict_v1(trimmed):
+                case Ok(c): c
+                case Err(e): return Err(e)
+            if cols.len() != 4:
+                return Err("malformed unit_reuse_receipts row")
+            val u_path = match _inc_sdn_unquote_strict_v1(cols[0]):
+                case Ok(v): v
+                case Err(e): return Err(e)
+            val u_action = match _inc_sdn_unquote_strict_v1(cols[1]):
+                case Ok(v): v
+                case Err(e): return Err(e)
+            val u_key = match _inc_sdn_unquote_strict_v1(cols[2]):
+                case Ok(v): v
+                case Err(e): return Err(e)
+            val u_obj = match _inc_sdn_unquote_strict_v1(cols[3]):
+                case Ok(v): v
+                case Err(e): return Err(e)
+            if u_path == "" or u_key == "":
+                return Err("empty unit_path or cache_key in unit_reuse_receipts")
+            if u_action != "reused" and u_action != "recompiled":
+                return Err("invalid unit_reuse_receipts action: " + u_action)
+            receipts.push(FileWorkerUnitReuseReceiptV1(
+                unit_path: u_path,
+                action: u_action,
+                cache_key: u_key,
+                object_digest: u_obj))
+            continue
+        in_table = false
+        val colon = trimmed.index_of(":")
+        if colon <= 0:
+            return Err("malformed SDN line: " + trimmed)
+        val k = trimmed.substring(0, colon).trim()
+        val raw_v = trimmed.substring(colon + 1).trim()
+        if k == "schema":
+            schema = match _inc_sdn_unquote_strict_v1(raw_v):
+                case Ok(v): v
+                case Err(e): return Err(e)
+    if schema != FILE_WORKER_UNIT_REUSE_RECEIPT_SCHEMA_V1:
+        return Err("invalid reuse_receipt schema: " + schema)
+    if not saw_table:
+        return Err("missing unit_reuse_receipts table")
+    Ok(receipts)
+
+pub fn file_worker_inc_reuse_receipt_path_v1(dir: text) -> text:
+    if dir == "":
+        return ""
+    "{dir}/{FILE_WORKER_UNIT_REUSE_RECEIPT_FILE_V1}"
+
+pub fn file_worker_inc_write_reuse_receipt_v1(
+        dir: text,
+        producer: text,
+        receipts: [FileWorkerUnitReuseReceiptV1]) -> Result<text, text>:
+    val receipt_path = file_worker_inc_reuse_receipt_path_v1(dir)
+    if receipt_path == "":
+        return Err("empty incremental directory")
+    val mk = dir_create_all(dir)
+    if mk == false:
+        return Err("failed to create incremental directory: " + dir)
+    val encoded = file_worker_inc_reuse_receipt_encode_sdn_v1(producer, receipts)
+    if mk == true:
+        if not file_atomic_write(receipt_path, encoded):
+            return Err("failed to write reuse receipt: " + receipt_path)
+        return Ok(receipt_path)
+    if not file_write(receipt_path, encoded):
+        return Err("failed to write reuse receipt: " + receipt_path)
+    Ok(receipt_path)
+
+pub fn file_worker_inc_read_reuse_receipt_v1(dir: text) -> Result<[FileWorkerUnitReuseReceiptV1], text>:
+    val receipt_path = file_worker_inc_reuse_receipt_path_v1(dir)
+    if receipt_path == "" or not file_exists(receipt_path):
+        return Err("reuse receipt missing: " + receipt_path)
+    file_worker_inc_reuse_receipt_parse_sdn_v1(file_read(receipt_path))
+
+pub fn file_worker_inc_persist_unit_reuse_receipts_v1(
+        dir: text,
+        producer: text,
+        inputs: [FileWorkerUnitCacheInputV1],
+        reused_paths: [text]) -> Result<[FileWorkerUnitReuseReceiptV1], text>:
+    val receipts = file_worker_inc_build_unit_reuse_receipts_v1(producer, inputs, reused_paths)
+    match file_worker_inc_write_reuse_receipt_v1(dir, producer, receipts):
+        case Ok(_): Ok(receipts)
+        case Err(e): Err(e)
+
+export FILE_WORKER_UNIT_REUSE_RECEIPT_SCHEMA_V1, FILE_WORKER_UNIT_REUSE_RECEIPT_FILE_V1
+export FileWorkerUnitReuseReceiptV1, FileWorkerUnitCacheInputV1
+export file_worker_inc_unit_cache_key_for_input_v1
+export file_worker_inc_build_unit_reuse_receipts_v1
+export file_worker_inc_unit_receipt_line_v1, file_worker_inc_unit_receipt_lines_v1
+export file_worker_inc_reuse_receipt_encode_sdn_v1, file_worker_inc_reuse_receipt_parse_sdn_v1
+export file_worker_inc_reuse_receipt_path_v1, file_worker_inc_write_reuse_receipt_v1
+export file_worker_inc_read_reuse_receipt_v1, file_worker_inc_persist_unit_reuse_receipts_v1

@@ -1,0 +1,49 @@
+# @cover src/compiler/70.backend/backend/interpreter_run_abi.spl
+# @cover src/lib/nogc_sync_mut/sffi/allocation_owner.spl
+# @cover src/lib/nogc_sync_mut/sffi/coverage.spl
+# doc/08_tracking/bug/stage2_interp_unbound_rt_coverage_enabled_2026-12-14.md
+# doc/08_tracking/bug/stage2_interp_unbound_rt_allocation_owner_identity_2026-12-14.md
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.sffi.allocation_owner.{allocation_owner_key_valid_v1}
+use compiler.backend.backend_types.{BackendError, Value}
+use compiler.backend.interpreter_run_abi.{interpreter_run_abi_typed}
+
+fn _abi_err_message(name: text, argv: [Value]) -> text:
+    match interpreter_run_abi_typed(name, "", true, argv, [], false):
+        case Some(Err(e)): e.message
+        case Some(Ok(_)): "unexpected_ok"
+        case None: "unhandled"
+
+describe "interpreter_run_abi owner identity and coverage ABI prevention":
+    it "binds rt_allocation_owner_identity_v1 dispatch in interpreter_run_abi_typed and rejects extra args":
+        val res_opt = interpreter_run_abi_typed("rt_allocation_owner_identity_v1", "", true, [], [], false)
+        var dispatched_int = false
+        match res_opt:
+            case Some(Ok(Value.Int(_))):
+                dispatched_int = true
+            case Some(Ok(_)):
+                expect("Value.Int").to_equal("wrong value variant")
+            case Some(Err(e)):
+                expect(e.message).to_equal("")
+            case None:
+                expect("Some").to_equal("None")
+        expect(dispatched_int).to_equal(true)
+        expect(allocation_owner_key_valid_v1(0)).to_equal(true)
+        expect(allocation_owner_key_valid_v1(42)).to_equal(true)
+        expect(allocation_owner_key_valid_v1(-7)).to_equal(true)
+        expect(allocation_owner_key_valid_v1(5000000000)).to_equal(false)
+        expect(_abi_err_message("rt_allocation_owner_identity_v1", [Value.Int(1)])).to_contain("takes no arguments")
+
+    it "rejects nonzero arity on rt_coverage_enabled":
+        expect(_abi_err_message("rt_coverage_enabled", [Value.Int(1)])).to_contain("takes no arguments")
+
+    it "rejects wrong arity or arg types on rt_coverage_decision_probe and rt_coverage_condition_probe":
+        expect(_abi_err_message("rt_coverage_decision_probe", [Value.Int(1)])).to_contain("five arguments")
+        expect(_abi_err_message("rt_coverage_decision_probe", [
+            Value.String("bad"), Value.Bool(true), Value.String("f.spl"), Value.Int(1), Value.Int(1)
+        ])).to_contain("expects (int, bool, text, int, int)")
+        expect(_abi_err_message("rt_coverage_condition_probe", [Value.Int(1)])).to_contain("six arguments")
+        expect(_abi_err_message("rt_coverage_condition_probe", [
+            Value.Int(1), Value.Int(0), Value.Int(99), Value.String("f.spl"), Value.Int(1), Value.Int(1)
+        ])).to_contain("expects (int, int, bool, text, int, int)")
