@@ -93,6 +93,8 @@ use compiler.driver.driver_hir_pipeline_support.{
     driver_abort_reverse_reference_parse_scope_v1,
     driver_publish_reverse_reference_parse_scope_v1
 }
+use compiler.types.type_infer_types.{HmProjectTypeLayerV1}
+use compiler.types.type_infer.project_type_index_v1.{HmProjectTypeIndexV1}
 use compiler.driver.driver_hir_pipeline_passes.{
     run_typecheck_warn_pass,
     run_fn_value_typecheck_gate_pass,
@@ -340,11 +342,12 @@ fn driver_streaming_typecheck_receipt_scoped_v1(
     ctx: CompileContext,
     name: text,
     module: HirModule,
-    project_modules: Dict<text, HirModule>
+    project_modules: Dict<text, HirModule>,
+    project_layer: HmProjectTypeLayerV1? = None
 ) -> HirTypecheckReceiptV1:
     val receipt_scoped: bool = driver_hir_loop_aux_scope_begin_v1("typecheck-receipt", name)
     var receipt: HirTypecheckReceiptV1 = collect_streaming_module_typecheck_receipt_v1(
-        ctx, name, module, project_modules)
+        ctx, name, module, project_modules, project_layer)
     if receipt_scoped:
         val paused = transient_scope_pause()
         val owned = paused and transient_promote(receipt) and
@@ -355,7 +358,7 @@ fn driver_streaming_typecheck_receipt_scoped_v1(
         if not paused or not owned or not ended:
             eprint("[hir-loop-scope] WARNING typecheck-receipt promotion failed (paused={paused} owned={owned} ended={ended}); recomputing UNSCOPED: module={name}")
             receipt = collect_streaming_module_typecheck_receipt_v1(
-                ctx, name, module, project_modules)
+                ctx, name, module, project_modules, project_layer)
     receipt
 
 fn driver_streaming_layout_projection_v1(
@@ -1292,6 +1295,12 @@ impl CompilerDriver:
         # sdn_value_enum_race_parallel_hir_ordering_2026-10-13).
         var canonical_lowered_modules: Dict<text, HirModule> = {}
         var phase_hir_modules: Dict<text, HirModule> = self.ctx.hir_modules
+        # One incremental project registration for every module typecheck in this
+        # loop, instead of a full re-registration per module (bug
+        # compiler_cli_native_build_unit_reparse_2026-12-17).
+        # SIMPLE_HIR_PROJECT_TYPE_INDEX=0 restores the per-receipt registration.
+        val project_type_index_on = (env_get("SIMPLE_HIR_PROJECT_TYPE_INDEX") ?? "") != "0"
+        var project_type_index = HmProjectTypeIndexV1.new()
         var validation_module_keys: [text] = []
         # Values are struct/symbol-only HirModule views, not second owners of
         # the complete HIR stored in phase_hir_modules.
@@ -1482,6 +1491,8 @@ impl CompilerDriver:
                 val alias_hir = lowered_by_surface[surface_index]
                 if not phase_hir_modules.contains_key(source.module_name):
                     streaming_hir_module_count = streaming_hir_module_count + 1
+                else:
+                    project_type_index.invalidate_v1()
                 phase_hir_modules[source.module_name] = alias_hir
                 # Record the canonical name too: a later row of the same file
                 # under a THIRD spelling must also reuse (cycle-33 lane -- the
@@ -1522,6 +1533,8 @@ impl CompilerDriver:
                 lowered_by_surface[surface_index] = reused_hir
                 if not phase_hir_modules.contains_key(source.module_name):
                     streaming_hir_module_count = streaming_hir_module_count + 1
+                else:
+                    project_type_index.invalidate_v1()
                 phase_hir_modules[source.module_name] = reused_hir
                 if not driver_hir_mem_snapshot(
                     "hir-canonical-reuse", source_index, source.path,
@@ -1977,11 +1990,18 @@ impl CompilerDriver:
                     hir_shard_guard_block("representation diagnostic receipt publication failed")
                     self.ctx.add_error("representation diagnostic receipt publication failed")
                 return false
+            # Sync the project type index here, outside the receipt scope, so its
+            # tables persist; the receipt only reads them (project_type_index_v1.spl).
+            var tc_project_layer: HmProjectTypeLayerV1? = None
+            if project_type_index_on and miss_prebound_tc_receipt.is_none() and
+                    not hir_stream_interface_only and transient_array_scope_state_v1() == 0:
+                project_type_index.sync_v1(phase_hir_modules)
+                tc_project_layer = Some(project_type_index.layer_v1())
             val tc_receipt = if miss_prebound_tc_receipt.?:
                 miss_prebound_tc_receipt.unwrap()
             elif not hir_stream_interface_only:
                 driver_streaming_typecheck_receipt_scoped_v1(
-                    self.ctx, source.module_name, hir_module, phase_hir_modules)
+                    self.ctx, source.module_name, hir_module, phase_hir_modules, tc_project_layer)
             else:
                 HirTypecheckReceiptV1(messages: [], warnings: [], errors: [])
             publish_module_typecheck_receipt_v1(self.ctx, tc_receipt)
@@ -2016,6 +2036,8 @@ impl CompilerDriver:
             progress_hir_done = progress_hir_done + 1
             if not phase_hir_modules.contains_key(source.module_name):
                 streaming_hir_module_count = streaming_hir_module_count + 1
+            else:
+                project_type_index.invalidate_v1()
             phase_hir_modules[source.module_name] = hir_module
             # Record the canonical name so a second admission spelling of this
             # same file reuses this unit (see the canonical reuse guard above)

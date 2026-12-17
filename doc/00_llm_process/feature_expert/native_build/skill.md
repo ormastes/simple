@@ -676,3 +676,19 @@ Traps:
   positional fresh 3.04 vs 3.06 GB (269 vs 262 s). The full CLI (`src/app/cli/main.spl
   --entry-closure --source src`) is OOM-killed at 6 GiB on both after ~3 min: ONE worker process
   reaches 5.1-5.2 GB anon beside a 0.9 GB coordinator; admission already runs one worker.
+
+## Per-file unit HIR: typecheck reads one project type index (2026-12-17)
+
+- Trap: a unit's per-target HIR tail grew 0.4 s -> 11.6 s with `cached` (modules loaded so far), because
+  every typecheck receipt re-ran `register_project_type_methods(phase_hir_modules)` on a fresh context
+  (targets x closure). Non-target rows skip the receipt and stay at ms.
+- Now `HmProjectTypeIndexV1` (`src/compiler/30.types/type_infer/project_type_index_v1.spl`) registers each
+  module once; receipts read it through `HmInferContext.project_layer`. Sync happens outside the receipt
+  scope at transient state 0. `SIMPLE_HIR_PROJECT_TYPE_INDEX=0` restores the old path.
+- `[frontend-cache] parses=` counts TLDR interface-stub parses (`module_surface_from_tldr_v1`), so it tracks
+  `summaries=`, not source re-parses; real source parses = frontend-cache misses.
+- The largest remaining late-unit term is interface HIR loads (about 1,850 per unit, about 0.28 s each; each
+  decodes all bodies, then drops them).
+- Bug: `doc/08_tracking/bug/compiler_cli_native_build_unit_reparse_2026-12-17.md`. Spec:
+  `test/01_unit/compiler/types/project_type_index_incremental_spec.spl`. Probe:
+  `test/01_unit/compiler/types/project_type_index_probe.spl`.

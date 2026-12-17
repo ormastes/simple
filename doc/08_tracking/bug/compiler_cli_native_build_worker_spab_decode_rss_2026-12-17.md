@@ -186,3 +186,7 @@ worker, so the 14,400 s row timeout needs about 400 s or less per unit, and the
 930 s. If unit wall still tracks
 `parses=`, the next fix is giving `no-summary-surface` modules a cached summary
 or parse, so a unit does not re-parse its closure.
+
+Follow-up (2026-12-17): the per-unit growth is mostly the HIR typecheck tail,
+not parsing. Every receipt re-registered the whole loaded project. See
+`compiler_cli_native_build_unit_reparse_2026-12-17.md`.

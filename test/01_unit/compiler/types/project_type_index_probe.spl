@@ -1,0 +1,121 @@
+# Timing probe for HmProjectTypeIndexV1 (not a spec: it replays real HIR cache
+# entries). Bug: doc/08_tracking/bug/compiler_cli_native_build_unit_reparse_2026-12-17.md
+#
+# Replays the streaming HIR loop's typecheck shape: N cache entries are
+# decoded and appended to the project dict in order (interface-only, as a
+# per-file unit loads its imports); every N/T-th entry is a target whose full
+# module is typechecked against the project so far.
+#   mode old:  collect_module_fn_value_receipt_v1(name, m, project)
+#              (full project registration per receipt, the pre-fix path)
+#   mode new:  index.sync_v1(project) + the receipt through index.layer_v1()
+#   mode both: runs both per target and counts receipt mismatches
+#
+# Build on the lane that builds Stage 2 (seed with the llvm feature):
+#   SIMPLE_LIB=src SIMPLE_BOOTSTRAP=1 SIMPLE_NATIVE_BUILD_RUST=1 <seed> \
+#     native-build test/01_unit/compiler/types/project_type_index_probe.spl \
+#     --backend llvm --cache-dir <dir> -o <out>
+#   <out> <hir-cache-dir> <distinct> <entries> <targets> <old|new|both>
+# <distinct> cache entries are decoded once (decode retention is high on the
+# seed lane) and replayed under distinct keys up to <entries> project rows.
+use compiler.driver.driver_hir_cache.{hir_cache_entry_read_v1, hir_cache_entry_parse}
+use compiler.hir.hir_codec.{hir_module_decode}
+use compiler.hir.hir_types.{HirModule}
+use compiler.driver.driver_mir_shard_hir_residency_v1.{hir_module_interface_only_v1}
+use compiler.driver.hir_typecheck_consumer_v1.{collect_module_fn_value_receipt_v1}
+use compiler.types.type_infer.project_type_index_v1.{HmProjectTypeIndexV1}
+use std.nogc_sync_mut.io_runtime.{file_read, get_args, list_dir}
+use std.nogc_sync_mut.time_prim.{time_now_unix_micros}
+use std.nogc_async_mut.sffi.transient.{transient_scope_begin, transient_scope_end}
+use std.io_runtime.{hash_text}
+
+fn status_kib(key: text) -> i64:
+    for line in file_read("/proc/self/status").split("\n"):
+        if line.starts_with(key):
+            return line.substring(key.len(), line.len()).trim().replace(" kB", "").to_int() ?? -1
+    -1
+
+fn decode_entry(path: text) -> HirModule?:
+    val raw = hir_cache_entry_read_v1(path)
+    val nl = raw.index_of("\n")
+    if nl <= 0:
+        return None
+    val entry = hir_cache_entry_parse(raw, raw.substring(0, nl), "")
+    if entry.reason != "":
+        return None
+    hir_module_decode(entry.blob)
+
+# A scalar signature, so it survives the receipt's transient scope (the driver
+# runs every receipt inside one, driver_streaming_typecheck_receipt_scoped_v1).
+fn receipt_sig(errors: [text], messages: [text]) -> i64:
+    hash_text(errors.join("\n") + "\n--\n" + messages.join("\n")) + errors.len() * 1000003
+
+fn main() -> i64:
+    val args = get_args()
+    val dir = args[args.len() - 5]
+    val n_distinct = (args[args.len() - 4]).to_int() ?? 100
+    val n_entries = (args[args.len() - 3]).to_int() ?? 200
+    val n_targets = (args[args.len() - 2]).to_int() ?? 10
+    val mode = args[args.len() - 1]
+    var files: [text] = []
+    for name in list_dir(dir):
+        if name.ends_with(".hir"):
+            files.push(name)
+    files = files.sort()
+    var fulls: [HirModule] = []
+    var ifaces: [HirModule] = []
+    val t0 = time_now_unix_micros()
+    var pos = 0
+    while pos < files.len() and fulls.len() < n_distinct:
+        val decoded = decode_entry(dir + "/" + files[pos])
+        pos = pos + 1
+        if decoded.is_none():
+            continue
+        val full: HirModule = decoded.unwrap()
+        val (iface, _dropped) = hir_module_interface_only_v1(full, true)
+        fulls.push(full)
+        ifaces.push(iface)
+    val decode_us = time_now_unix_micros() - t0
+    if fulls.len() == 0:
+        print "[pti-probe] no decodable entries in {dir}"
+        return 1
+    val stride = if n_targets > 0: n_entries / n_targets else: n_entries + 1
+    var project: Dict<text, HirModule> = {}
+    var index = HmProjectTypeIndexV1.new()
+    var old_us: i64 = 0
+    var new_us: i64 = 0
+    var targets = 0
+    var mismatches = 0
+    var receipt_errors = 0
+    var row = 0
+    while row < n_entries:
+        val k = row % fulls.len()
+        row = row + 1
+        if stride > 0 and row % stride == 0:
+            targets = targets + 1
+            val target: HirModule = fulls[k]
+            var old_sig: i64 = 0
+            if mode == "old" or mode == "both":
+                val t1 = time_now_unix_micros()
+                val scoped = transient_scope_begin()
+                val r = collect_module_fn_value_receipt_v1(target.name, target, project)
+                old_sig = receipt_sig(r.errors, r.messages)
+                receipt_errors = receipt_errors + r.errors.len()
+                if scoped:
+                    val _ended = transient_scope_end()
+                old_us = old_us + (time_now_unix_micros() - t1)
+            if mode == "new" or mode == "both":
+                val t2 = time_now_unix_micros()
+                index.sync_v1(project)
+                val scoped2 = transient_scope_begin()
+                val r2 = collect_module_fn_value_receipt_v1(target.name, target, project, Some(index.layer_v1()))
+                val new_sig = receipt_sig(r2.errors, r2.messages)
+                if scoped2:
+                    val _ended2 = transient_scope_end()
+                new_us = new_us + (time_now_unix_micros() - t2)
+                if mode == "both" and new_sig != old_sig:
+                    mismatches = mismatches + 1
+                    print "MISMATCH target={target.name}"
+        project["{ifaces[k].name}#{row}"] = ifaces[k]
+    val hwm = status_kib("VmHWM:")
+    print "[pti-probe] mode={mode} distinct={fulls.len()} entries={n_entries} targets={targets} decode_s={decode_us / 1000000} old_ms={old_us / 1000} new_ms={new_us / 1000} registrations={index.registrations} rebuilds={index.rebuilds} pending_applied={index.pending_applied} mismatches={mismatches} receipt_errors={receipt_errors} vmhwm_kib={hwm}"
+    0
