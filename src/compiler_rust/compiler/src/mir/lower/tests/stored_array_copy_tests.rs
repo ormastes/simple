@@ -1780,16 +1780,16 @@ fn source_overwritten_before_any_read_keeps_no_copy() {
 }
 
 /// `read_after` keeps the copy whenever the old buffer can still be read
-/// through the source: a read (including an early return that reads the source)
-/// or a conditional overwrite before the overwrite, an overwriting value that
-/// mentions the source, another field overwritten, a parameter root (the
-/// caller holds it), a class object on the place (another name reads it), or a
-/// second store of the source.
+/// through the source: a read or a conditional overwrite before the
+/// overwrite, an overwriting value that mentions the source, another field
+/// overwritten, a parameter root (the caller holds it), a class object on the
+/// place (another name reads it), or a second store of the source. A read
+/// inside a statement that may exit does not count for a call result holder
+/// (`exit_before_overwrite_keeps_base_cost`).
 #[test]
 fn source_still_readable_after_the_store_copies() {
     for (params, body) in [
         ("", "    var acc = Acc(items: [1], n: 0)\n    var nx = pack(acc.items, 1)\n    nx.items[0] = 9\n    val seen = acc.items[0]\n    acc = nx\n    seen\n"),
-        ("c: bool", "    var acc = Acc(items: [1], n: 0)\n    var nx = pack(acc.items, 1)\n    nx.items[0] = 9\n    if c:\n        return acc.items[0]\n    acc = nx\n    acc.items[0]\n"),
         ("c: bool", "    var acc = Acc(items: [1], n: 0)\n    var nx = pack(acc.items, 1)\n    nx.items[0] = 9\n    if c:\n        acc = nx\n    acc.items[0]\n"),
         ("", "    var acc = Acc(items: [1], n: 0)\n    var nx = pack(acc.items, 1)\n    nx.items[0] = 9\n    acc = Acc(items: acc.items, n: nx.items[0])\n    acc.items[0]\n"),
         ("", "    var acc = Acc(items: [1], n: 0)\n    var nx = pack(acc.items, 1)\n    nx.items[0] = 9\n    acc.n = 4\n    acc.items[0]\n"),
@@ -1801,6 +1801,33 @@ fn source_still_readable_after_the_store_copies() {
         let src = format!("{ACC}fn f({params}) -> i64:\n{body}");
         assert!(copies_in(&src, "f") >= 1, "{body}");
     }
+}
+
+/// An exit between the store and the overwrite (`if c: break`, also one
+/// that reads the source) keeps base
+/// cost for the stores base never copied, a call result holder and a whole
+/// value-struct local: the copy ran once per iteration, 16k iterations
+/// 0.05 s / 48 MB on base -> 1.62 s / 2.0 GB. The buffer read on the exit path
+/// then shares the holder's writes, wrong as on base:
+/// doc/08_tracking/bug/db/stored_array_copy_exit_before_overwrite_shares_buffer_2026-12-17.sdn.
+/// An array local or a literal slot, which base already copied, keeps the copy.
+#[test]
+fn exit_before_overwrite_keeps_base_cost() {
+    let lp = |store: &str, push: &str, exit: &str, put: &str| {
+        format!("{ACC}fn f(n: i64) -> i64:\n    var acc = Acc(items: [], n: 0)\n    var buf: [i64] = []\n    var j = 0\n    while j < n:\n        {store}\n        {push}\n        j = j + 1\n        if j == 2:\n            {exit}\n        {put}\n    acc.items.len() + buf.len()\n")
+    };
+    for exit in ["break", "continue", "return 0", "return acc.items.len() + buf.len()"] {
+        let pack = lp("var nx = pack(acc.items, j)", "nx.items.push(j)", exit, "acc = nx");
+        assert_eq!(copies_in(&pack, "f"), 0, "{pack}");
+        let whole = lp("var nx = acc", "nx.items.push(j)", exit, "acc = nx");
+        assert_eq!(copies_in(&whole, "f"), 0, "{whole}");
+        let array = lp("var a = buf", "a.push(j)", exit, "buf = a");
+        assert!(copies_in(&array, "f") >= 1, "{array}");
+        let slot = lp("var nx = Acc(items: acc.items, n: j)", "nx.items.push(j)", exit, "acc = nx");
+        assert!(copies_in(&slot, "f") >= 1, "{slot}");
+    }
+    let me = format!("{ACC}struct Holder:\n    items: [i64]\n\nimpl Holder:\n    me step(x: i64):\n        var st = pack(self.items, x)\n        st.items.push(x)\n        if x == 2:\n            return\n        self.items = st.items\n\nfn main():\n    var h = Holder(items: [])\n    h.step(1)\n");
+    assert_eq!(result_holder_copies(&me, "Holder.step"), 0);
 }
 
 /// Value-struct stores through a field or index place keep the pre-planner

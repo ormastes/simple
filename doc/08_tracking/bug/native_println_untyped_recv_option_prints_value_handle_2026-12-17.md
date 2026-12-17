@@ -1,5 +1,7 @@
 # Native println of an untyped recv() result prints a value handle
 
+Status: OPEN (P4)
+
 Found 2026-12-17 (closeout1-l6-native). Seen once on Linux x86-64 under
 `native-build --backend=llvm`. With a channel carrying `7`, a program
 doing `val v = ch.recv()` then `println(v)` printed `<value:0x7>`; the

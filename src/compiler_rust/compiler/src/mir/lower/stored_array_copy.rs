@@ -311,7 +311,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                     if holder.is_some() && !is_local(target, r) {
                         // The holder slot is the target place itself.
                         let slot = place_pats(target).map(|(_, p)| p).unwrap_or_default();
-                        self.decide(value, r, holder.map(|h| (h, slot)), rest, frames);
+                        self.decide(value, r, holder.map(|h| (h, slot)), false, rest, frames);
                     }
                 } else {
                     let prefix = place_pats(target).map(|(_, p)| p);
@@ -385,7 +385,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
             // An unknown path watches every write below the holder.
             if let Some(r) = self.array_local(v) {
                 let slot = slot.clone().unwrap_or_else(|| vec![Pat::Any]);
-                self.decide(v, r, holder.map(|h| (h, slot)), rest, frames);
+                self.decide(v, r, holder.map(|h| (h, slot)), false, rest, frames);
             } else if let Some((r, paths)) = self.struct_local(v).filter(|_| struct_copied(i)) {
                 let slot = slot.clone().unwrap_or_else(|| vec![Pat::Any]);
                 self.decide_struct(v, r, &paths, holder.map(|h| (h, slot)), rest, frames);
@@ -403,7 +403,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                 });
                 for v in args {
                     if let Some(r) = self.array_local(v) {
-                        self.decide(v, r, h.clone(), rest, frames);
+                        self.decide(v, r, h.clone(), false, rest, frames);
                     }
                 }
             }
@@ -458,7 +458,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         for (i, (v, reach)) in passed.iter().enumerate() {
             let Some(r) = self.array_local(v) else { continue };
             if !*reach {
-                self.decide(v, r, None, rest, frames);
+                self.decide(v, r, None, false, rest, frames);
                 continue;
             }
             if !self.counting && places[i].is_some() && places[..i].contains(&places[i]) {
@@ -466,7 +466,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                 self.site += 1;
                 continue;
             }
-            self.decide(v, r, result_holder.clone(), rest, frames);
+            self.decide(v, r, result_holder.clone(), true, rest, frames);
         }
         // Lambda / block bodies are not planned (status quo there).
         if matches!(
@@ -491,6 +491,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         v: &HirExpr,
         r: usize,
         holder: Option<(usize, Vec<Pat>)>,
+        past_exits: bool,
         rest: &[HirStmt],
         frames: &[Frame<'_>],
     ) {
@@ -500,7 +501,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         let src = place_pats(v).map(|(_, p)| p).unwrap_or_default();
         let alias = self.alias_key(v);
         let alias = alias.as_ref().map(|(c, s)| (*c, s.as_slice()));
-        if self.needs_copy(r, &src, alias, holder.as_ref(), false, rest, frames) {
+        if self.needs_copy(r, &src, alias, holder.as_ref(), false, past_exits, rest, frames) {
             self.out.insert(v as *const HirExpr as usize);
         }
     }
@@ -549,6 +550,7 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                 alias.as_ref().map(|(c, s)| (*c, s.as_slice())),
                 holder.as_ref(),
                 true,
+                true,
                 rest,
                 frames,
             ) {
@@ -561,7 +563,8 @@ impl<'p> StoredArrayCopyPlanner<'p> {
     }
 
     /// The stored place `src` of local `r` (alias key `alias`) held at
-    /// `holder`'s slot needs a private buffer.
+    /// `holder`'s slot needs a private buffer. `past_exits`: see `read_after`.
+    #[allow(clippy::too_many_arguments)]
     fn needs_copy(
         &self,
         r: usize,
@@ -569,12 +572,13 @@ impl<'p> StoredArrayCopyPlanner<'p> {
         alias: Alias<'_>,
         holder: Option<&(usize, Vec<Pat>)>,
         escape: bool,
+        past_exits: bool,
         rest: &[HirStmt],
         frames: &[Frame<'_>],
     ) -> bool {
         // The cheap liveness test runs before the holder-name fixpoint.
         self.after(r, Probe::Changes(src, false, alias), rest, frames)
-            || (self.read_after(r, src, alias, rest, frames)
+            || (self.read_after(r, src, alias, past_exits, rest, frames)
                 // `val p = P(arr: a); b = a; b[0] = 9`: another container
                 // already holds the buffer the new holder writes.
                 || self.stores.get(&r).is_some_and(|sites| {
@@ -606,20 +610,30 @@ impl<'p> StoredArrayCopyPlanner<'p> {
     /// field path of `r` leading to the place, of a value that does not read
     /// the place; no statement before it reads the place (`reads_place`: `r`
     /// as a whole, or a place of `r` at, above or below it; `acc.n` beside
-    /// `acc.items` is no read) or defers code. Early exits (`break`,
-    /// `continue`, or `return` that do not themselves read `src`) do not abort
-    /// the overwrite scan because forcing a copy on
-    /// `var nx = pack(acc.items, j); nx.items.push(j); if c: break; acc = nx`
-    /// causes O(N^2) blowup; the rare case where the exit actually fires
-    /// before `acc = nx` and a caller/outer scope reads `acc` is tracked in
-    /// doc/08_tracking/bug/db/stored_array_copy_exit_before_overwrite_shares_buffer_2026-12-17.sdn.
-    /// A class object on the place (`alias`) can be read through another name,
-    /// so it keeps the plain rule.
+    /// `acc.items` is no read), leaves the list or defers code. A class object
+    /// on the place (`alias`) can be read through another name, so it keeps
+    /// the plain rule.
     /// A parameter is read by the caller after the call whatever this body
     /// mentions. Only a `mut` parameter (or a `me` method's `self`) overwritten
     /// that way is not: the caller gets the overwritten value back (`me
     /// step(x)`: `var st = pack(self.items, x)` .. `self.items = st.items`).
-    fn read_after(&self, r: usize, src: &[Pat], alias: Alias<'_>, rest: &[HirStmt], frames: &[Frame<'_>]) -> bool {
+    /// `past_exits`: a statement that may exit before the overwrite (`if c:
+    /// break`, `if c: return acc.items.len()`) is skipped, reads included.
+    /// Set only for stores base never copied (a call result holder, a whole
+    /// value-struct local): a copy there on an exit shape ran once per
+    /// iteration and made the loop quadratic (16k: 0.05 s / 48 MB -> 1.62 s /
+    /// 2.0 GB). The old buffer read on the exit path then shares the holder's
+    /// writes, as on base:
+    /// doc/08_tracking/bug/db/stored_array_copy_exit_before_overwrite_shares_buffer_2026-12-17.sdn.
+    fn read_after(
+        &self,
+        r: usize,
+        src: &[Pat],
+        alias: Alias<'_>,
+        past_exits: bool,
+        rest: &[HirStmt],
+        frames: &[Frame<'_>],
+    ) -> bool {
         let param = r < self.param_count;
         if alias.is_none() && (!param || self.mut_params[r]) {
             for stmt in rest {
@@ -633,7 +647,11 @@ impl<'p> StoredArrayCopyPlanner<'p> {
                         return false;
                     }
                 }
-                if stmt_reads_place(stmt, r, src) || stmt_defers(stmt) {
+                let exits = stmt_may_exit(stmt, false);
+                if past_exits && exits {
+                    continue;
+                }
+                if exits || stmt_reads_place(stmt, r, src) || stmt_defers(stmt) {
                     break;
                 }
             }
@@ -2106,6 +2124,31 @@ fn expr_scalar_reads(e: &HirExpr, r: usize) -> bool {
             children.into_iter().all(|c| expr_scalar_reads(c, r))
         }
     }
+}
+
+/// `stmt` may leave the enclosing list early (`return`, a `break` /
+/// `continue` not inside a loop of the list itself). `in_loop`: `stmt` is
+/// inside such a loop.
+fn stmt_may_exit(stmt: &HirStmt, in_loop: bool) -> bool {
+    fn expr_may_exit(e: &HirExpr, in_loop: bool) -> bool {
+        match &e.kind {
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+                stmts.iter().any(|s| stmt_may_exit(s, in_loop))
+            }
+            _ => {
+                let mut children = Vec::new();
+                expr_children(e, &mut children);
+                children.into_iter().any(|c| expr_may_exit(c, in_loop))
+            }
+        }
+    }
+    let inner = in_loop || matches!(stmt, HirStmt::While { .. } | HirStmt::For { .. } | HirStmt::Loop { .. });
+    matches!(stmt, HirStmt::Return(_))
+        || (!in_loop && matches!(stmt, HirStmt::Break | HirStmt::Continue))
+        || stmt_direct_exprs(stmt).into_iter().any(|e| expr_may_exit(e, in_loop))
+        || child_stmt_lists(stmt)
+            .into_iter()
+            .any(|l| l.iter().any(|s| stmt_may_exit(s, inner)))
 }
 
 /// `stmt` hands control to code that runs later (closures, generators,
