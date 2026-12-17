@@ -1,0 +1,86 @@
+# @bug: hir_register_imported_trait_restore_dangling_assoc_names_2026-12-17
+# @cover src/compiler/20.hir/hir_lowering/context_helpers.spl
+# @cover src/compiler/20.hir/hir_lowering/types.spl
+# @cover src/compiler/20.hir/hir_lowering/_Items/module_import_registration.spl
+# @cover src/compiler/20.hir/hir_lowering/_Items/module_declarations_bootstrap.spl
+# @cover src/compiler/20.hir/hir_lowering/_Items/trait_impl_lowering.spl
+
+"""
+## Purpose and audience
+Purpose: source-shape and lifecycle invariant for `HirLowering.current_trait_assoc_names`
+across per-module transient HIR scopes. Rebinding `self.current_trait_assoc_names` to a
+local/copied array inside a module's transient scope leaves a dangling array handle on the
+long-lived `HirLowering` struct once the module scope is reclaimed. The field must retain
+its constructor-owned array handle via in-place `pop()`/`push()` mutation
+(`swap_current_trait_assoc_names_in_place` and `clear_current_trait_assoc_names_in_place`).
+Audience: compiler engineers maintaining HIR lowering and transient scope ownership.
+"""
+
+# @tag: unit, compiler, hir, memory, native-safe
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.file_ops.{file_read_text}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.context_helpers.*
+
+val CONTEXT_HELPERS = "src/compiler/20.hir/hir_lowering/context_helpers.spl"
+val TYPES_FILE = "src/compiler/20.hir/hir_lowering/types.spl"
+val MODULE_IMPORT_REG = "src/compiler/20.hir/hir_lowering/_Items/module_import_registration.spl"
+val MODULE_DECL_BOOTSTRAP = "src/compiler/20.hir/hir_lowering/_Items/module_declarations_bootstrap.spl"
+val TRAIT_IMPL_LOWERING = "src/compiler/20.hir/hir_lowering/_Items/trait_impl_lowering.spl"
+
+fn read_source(path: text) -> text:
+    file_read_text(path)
+
+fn begin_module_body(src: text) -> text:
+    val start = src.index_of("    me begin_module(")
+    if start < 0:
+        return ""
+    val rest = src.substring(start, src.len())
+    val next = rest.index_of("\n    static fn ")
+    if next < 0:
+        return rest
+    rest.substring(0, next)
+
+describe "HirLowering.current_trait_assoc_names stays in place across transient scopes":
+    it "never reassigns self.current_trait_assoc_names in lowering or context helpers":
+        val files = [
+            MODULE_IMPORT_REG,
+            MODULE_DECL_BOOTSTRAP,
+            TRAIT_IMPL_LOWERING,
+            CONTEXT_HELPERS,
+            TYPES_FILE
+        ]
+        for path in files:
+            val src = read_source(path)
+            expect(src.len()).to_be_greater_than(0)
+            expect(src.contains("current_trait_assoc_names =")).to_equal(false)
+
+    it "uses swap_current_trait_assoc_names_in_place in all three trait save/restore sites":
+        val lowering_files = [
+            MODULE_IMPORT_REG,
+            MODULE_DECL_BOOTSTRAP,
+            TRAIT_IMPL_LOWERING
+        ]
+        for path in lowering_files:
+            val src = read_source(path)
+            expect(src).to_contain("swap_current_trait_assoc_names_in_place(")
+
+    it "clears current_trait_assoc_names in place inside begin_module":
+        val src = read_source(CONTEXT_HELPERS)
+        expect(src).to_contain("me clear_current_trait_assoc_names_in_place():")
+        val body = begin_module_body(src)
+        expect(body.len()).to_be_greater_than(0)
+        expect(body).to_contain("self.clear_current_trait_assoc_names_in_place()")
+
+    it "clear_current_trait_assoc_names_in_place and begin_module empty stale names":
+        var lowering = HirLowering.with_filename("assoc_scope_a.spl")
+        val _ = lowering.swap_current_trait_assoc_names_in_place(["Item", "Output"])
+        expect(lowering.current_trait_assoc_names.len()).to_equal(2)
+        lowering.clear_current_trait_assoc_names_in_place()
+        expect(lowering.current_trait_assoc_names.len()).to_equal(0)
+
+        val _ = lowering.swap_current_trait_assoc_names_in_place(["Stale"])
+        expect(lowering.current_trait_assoc_names.len()).to_equal(1)
+        lowering.begin_module("assoc_scope_b.spl")
+        expect(lowering.current_trait_assoc_names.len()).to_equal(0)
