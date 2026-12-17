@@ -1,3 +1,7 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
 /*
  * Runtime-owned closure task pool for native Simple codegen.
  *
@@ -9,6 +13,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include "runtime_value.h"
+#include "rt_native_code_probe_private.h"
 
 #if defined(_WIN32) || defined(_WIN64)
     #define RT_POOL_WINDOWS
@@ -101,20 +106,10 @@ static void spl_pool_task_free(RtPoolTask* task) {
     free(task);
 }
 
-/* A function value is decoded by the submitter's declared kind
- * (RT_WORKER_CLOSURE_*, rt_native_function_word_decode in runtime_value.h),
- * never by the word's value: an 8-aligned word below the user-VA ceiling is
- * both a record address and the int-tagged form of another one
- * (pool_native_function_payload_value_heuristic_2026-11-06). The pool accepts
- * only a direct-function record (a data pointer) or a registered closure,
- * never a raw code address. Returns 0 for an unknown kind or tag. */
-static int64_t rt_pool_native_function_payload(int64_t kind, int64_t word) {
-    int64_t payload = 0;
-    int raw_record = 0;
-    if (!rt_native_function_word_decode(kind, word, &payload, &raw_record)) return 0;
-    (void)raw_record; /* both encodings name the same task ABI: (i64) -> i64 */
-    return payload;
-}
+/* Scalar callable resolution lives in rt_pool_resolve_scalar_callable_v1
+ * (rt_native_code_probe_private.h), shared with runtime_thread.c so both
+ * pool lanes decode direct records, registered closures, and OS-verified bare
+ * native code pointers identically. */
 
 struct RtPoolState {
     int64_t capacity;
@@ -661,14 +656,14 @@ static RtPoolTask* rt_pool_task_create(int64_t arg0, int64_t arg1) {
 }
 
 static RtPoolTask* rt_pool_scalar_task_create(int64_t kind, int64_t function_value, int64_t input_i64) {
-    int64_t payload = rt_pool_native_function_payload(kind, function_value);
-    if (payload == 0) return NULL;
-    const int64_t* descriptor = (const int64_t*)(intptr_t)payload;
-    int is_direct = descriptor[0] != 0 && descriptor[1] == RT_POOL_DIRECT_FUNCTION_MARKER;
-    /* Probed only after the direct-record test; rt_closure_func_ptr answers 0
-     * for any value that is not a registered closure. */
-    int64_t boxed = is_direct ? 0 : rt_closure_func_ptr(function_value);
-    if (!is_direct && boxed == 0) return NULL;
+    int is_direct = 0;
+    int64_t scalar_addr = 0;
+    int64_t boxed = 0;
+    if (!rt_pool_resolve_scalar_callable_v1(
+            kind, function_value, RT_POOL_DIRECT_FUNCTION_MARKER,
+            &is_direct, &scalar_addr, &boxed)) {
+        return NULL;
+    }
     if (!is_direct && !rt_closure_retain(function_value)) return NULL;
     RtPoolTask* task = (RtPoolTask*)calloc(1, sizeof(RtPoolTask));
     if (task == NULL) {
@@ -677,7 +672,7 @@ static RtPoolTask* rt_pool_scalar_task_create(int64_t kind, int64_t function_val
     }
     task->scalar_input = input_i64;
     if (is_direct) {
-        task->scalar_entry = (rt_pool_scalar_fn_t)(intptr_t)descriptor[0];
+        task->scalar_entry = (rt_pool_scalar_fn_t)(intptr_t)scalar_addr;
         task->entry = rt_pool_scalar_task_dispatch;
     } else {
         task->boxed_entry = (int64_t (*)(int64_t, int64_t))(intptr_t)boxed;

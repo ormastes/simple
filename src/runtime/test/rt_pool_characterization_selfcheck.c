@@ -402,16 +402,21 @@ static void case_submit_join_single(void) {
 static void case_value_kind_entries(void) {
     g_case = "value_kind_entries";
     int64_t s = rt_pool_state_create_v1(16);
-    /* VALUE kind: heap-tagged record (tag 1) and int-tagged record address (<<3) */
+    /* VALUE kind: heap-tagged record (tag 1), int-tagged record address (<<3),
+     * and bare native compiled function pointers in executable segments. */
     int64_t t1 = rt_pool_state_try_submit_i64_v1(s, W(rec_plus_one) | 1, 10);
     int64_t t2 = rt_pool_state_try_submit_i64_kind_v1(s, KIND_VALUE, W(rec_square) << 3, 7);
     int64_t t3 = rt_pool_state_try_submit_i64_kind_v1(s, KIND_VALUE, W(rec_square) | 1, 5);
-    CHECK(t1 > 0); CHECK(t2 > 0); CHECK(t3 > 0);
+    int64_t t4 = rt_pool_state_try_submit_i64_v1(s, (int64_t)(intptr_t)t_plus_one, 40);
+    int64_t t5 = rt_pool_state_try_submit_i64_kind_v1(s, KIND_VALUE, (int64_t)(intptr_t)t_square, 6);
+    CHECK(t1 > 0); CHECK(t2 > 0); CHECK(t3 > 0); CHECK(t4 > 0); CHECK(t5 > 0);
     CHECK_EQ(rt_pool_task_join_i64_v1(t1), 11);
     CHECK_EQ(rt_pool_task_join_i64_v1(t2), 49);
     CHECK_EQ(rt_pool_task_join_i64_v1(t3), 25);
-    int64_t ts[3] = {t1, t2, t3};
-    drain_state(s, ts, 3);
+    CHECK_EQ(rt_pool_task_join_i64_v1(t4), 41);
+    CHECK_EQ(rt_pool_task_join_i64_v1(t5), 36);
+    int64_t ts[5] = {t1, t2, t3, t4, t5};
+    drain_state(s, ts, 5);
 }
 
 static void case_legacy_submit(void) {
