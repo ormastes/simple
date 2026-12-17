@@ -1,6 +1,6 @@
 # Credential owner-only on Windows: two follow-ups (2026-12-05)
 
-Status: open (P3). Owner decision 2026-12-05: Windows secret files are owner-only
+Status: fixed (verified 2026-12-18). Owner decision 2026-12-05: Windows secret files are owner-only
 through a real protected DACL (SOSIX `secret_file_v1` / `windows/owner_only_acl_v1`),
 not POSIX mode bits. Files and the seed `rt_file_atomic_write_mode` path now do
 this; two gaps remain.
@@ -31,3 +31,8 @@ Windows ignores that, so the temp create succeeds and the upgrade returns 1
 instead of the expected -1. Oracle is correct and unchanged; the fixture needs a
 Windows-real way to deny file creation in the directory (e.g. a deny-write DACL
 via SOSIX). Verdict on Windows: 12/13, this example only.
+
+## Verification (2026-12-18, Windows host, interpreter mode)
+
+- `test/01_unit/lib/nogc_sync_mut/sosix/secret_file_v1_spec.spl`: 7 passed, 0 failed (`exit 0`)
+- `test/01_unit/lib/terminal/credential_upgrade_persist_spec.spl`: 13 passed, 0 failed (`exit 0`)
