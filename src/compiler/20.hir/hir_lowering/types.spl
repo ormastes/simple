@@ -26,6 +26,7 @@ use compiler.hir.exhaustiveness.value_match_coverage.{
     vm_desugar_verdicts_table,
     vm_desugar_verdicts_mark_promoted
 }
+use compiler.hir.hir_lowering.receiver_copy_write.{receiver_copy_write_mut_param_indices, receiver_copy_write_mut_param_names}
 use std.nogc_sync_mut.io.process_ops.{eprint}
 use std.io_runtime.{env_get_opt}
 
@@ -119,6 +120,10 @@ class HirLowering:
     # parameter; -1 elsewhere. Together they warn on `take(self.field)` from an
     # immutable receiver (W_RECEIVER_COPY_WRITE warning).
     free_me_function_symbols: Dict<i64, bool> = {}
+    receiver_copy_mutable_method_symbols: Dict<i64, bool> = {}
+    receiver_copy_mutable_method_keys: Dict<text, bool> = {}
+    callable_mut_param_indices: Dict<i64, [i64]> = {}
+    callable_mut_param_names: Dict<i64, [text]> = {}
     immutable_receiver_symbol_id: i64 = -1
     field_handle_capabilities: Dict<text, (text, text)> = {}
     callable_return_handles: Dict<i64, (text, text)> = {}
@@ -1123,6 +1128,43 @@ impl HirLowering:
 
     me use_explicit_semantic_policy():
         self.allow_ambient_bootstrap_policy = false
+
+    me reset_receiver_copy_write_tracking():
+        self.free_me_function_symbols = {}
+        self.receiver_copy_mutable_method_symbols = {}
+        self.receiver_copy_mutable_method_keys = {}
+        self.callable_mut_param_indices = {}
+        self.callable_mut_param_names = {}
+
+    me record_callable_mut_param_flags(symbol_id: i64, names: [text], muts: [bool], is_instance_method: bool):
+        if symbol_id < 0:
+            return
+        val indices = receiver_copy_write_mut_param_indices(names, muts, is_instance_method)
+        val mut_names = receiver_copy_write_mut_param_names(names, muts, is_instance_method)
+        if indices.len() > 0:
+            self.callable_mut_param_indices[symbol_id] = indices
+            self.callable_mut_param_names[symbol_id] = mut_names
+
+    me copy_callable_mut_param_flags(source_symbol_id: i64, target_symbol_id: i64):
+        if source_symbol_id < 0 or target_symbol_id < 0:
+            return
+        if self.callable_mut_param_indices.contains_key(source_symbol_id):
+            self.callable_mut_param_indices[target_symbol_id] = self.callable_mut_param_indices[source_symbol_id]
+        if self.callable_mut_param_names.contains_key(source_symbol_id):
+            self.callable_mut_param_names[target_symbol_id] = self.callable_mut_param_names[source_symbol_id]
+
+    fn has_callable_mut_params(symbol_id: i64) -> bool:
+        symbol_id >= 0 and self.callable_mut_param_indices.contains_key(symbol_id)
+
+    fn get_callable_mut_param_indices(symbol_id: i64) -> [i64]:
+        if symbol_id >= 0 and self.callable_mut_param_indices.contains_key(symbol_id):
+            return self.callable_mut_param_indices[symbol_id]
+        []
+
+    fn get_callable_mut_param_names(symbol_id: i64) -> [text]:
+        if symbol_id >= 0 and self.callable_mut_param_names.contains_key(symbol_id):
+            return self.callable_mut_param_names[symbol_id]
+        []
 
     me record_imported_const_inferred_type(symbol_id: i64, type_: HirType):
         var i = 0

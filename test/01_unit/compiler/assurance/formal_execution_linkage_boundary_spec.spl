@@ -1,0 +1,375 @@
+# Focused leaf execution-linkage boundary spec for Formal Verification 2.0.
+# Runs directly on Stage-4 `simple.exe run <spec> --mode=interpreter` without
+# loading `std.spec` or `compiler.driver.*` so execution stays fast and bounded.
+
+use std.common.crypto.sha256.{sha256_text}
+use compiler.common.assurance.formal_status.{FormalStatus}
+use compiler.common.assurance.policy_schema.{AssuranceStrictnessV2,
+    ResolvedAssurancePolicyV2, AssuranceGrade, AssuranceConvention}
+use compiler.common.assurance.formal_interfaces.{CompilerCertificateV1,
+    CompilerRefinementRelationV1}
+use compiler.common.assurance.replay_receipt.{ReplayCheckerClassV1,
+    ReplayOutcomeV1, ReplayCheckerReceiptV1, IndependentReplayClosureV1,
+    close_independent_replay_v1}
+use compiler.common.assurance.formal_receipt.{TrustManifestV1,
+    VerificationCacheKeyV1, ProofReceiptV1, permits_closed_verified_release}
+use compiler.common.assurance.scoped_verification.{ScopedProviderOutcomeV1,
+    TraceAvailabilityV1, TrustedAdmissionPolicyV1, ScopedVerificationReceiptV1,
+    qualify_scoped_receipt}
+use compiler.common.assurance.evidence_receipt.{EvidenceReceipt, ReceiptReason,
+    evidence_receipt_render, parse_evidence_receipt, receipt_failure_reason_at,
+    receipt_is_fresh_at, receipt_reason_name}
+use compiler.common.assurance.verified_release_gate.{ReleaseEvidenceOutcomeV1,
+    VerifiedReleaseEvidenceV1, evaluate_verified_release_v1}
+use compiler.common.assurance.formal_delivery_gates.{FormalDeliveryGateV1,
+    FormalDeliveryGateStatusV1, FormalDeliveryGateEvidenceV1,
+    evaluate_formal_delivery_gates_v1}
+
+var _PASS_COUNT: i64 = 0
+var _FAIL_COUNT: i64 = 0
+
+fn _expect_eq_text(actual: text, expected: text, label: text):
+    if actual == expected:
+        _PASS_COUNT = _PASS_COUNT + 1
+    else:
+        _FAIL_COUNT = _FAIL_COUNT + 1
+        print "FAIL [{label}]: expected '{expected}', got '{actual}'"
+
+fn _expect_eq_bool(actual: bool, expected: bool, label: text):
+    if actual == expected:
+        _PASS_COUNT = _PASS_COUNT + 1
+    else:
+        _FAIL_COUNT = _FAIL_COUNT + 1
+        print "FAIL [{label}]: expected {expected}, got {actual}"
+
+fn _expect_eq_i64(actual: i64, expected: i64, label: text):
+    if actual == expected:
+        _PASS_COUNT = _PASS_COUNT + 1
+    else:
+        _FAIL_COUNT = _FAIL_COUNT + 1
+        print "FAIL [{label}]: expected {expected}, got {actual}"
+
+fn _expect_contains(haystack: text, needle: text, label: text):
+    if haystack.contains(needle):
+        _PASS_COUNT = _PASS_COUNT + 1
+    else:
+        _FAIL_COUNT = _FAIL_COUNT + 1
+        print "FAIL [{label}]: expected '{haystack}' to contain '{needle}'"
+
+val _H_CMD_POLICY: text = "a000000000000000000000000000000000000000000000000000000000000001"
+val _H_OUTPUT: text = "a000000000000000000000000000000000000000000000000000000000000002"
+val _H_CONTRACT: text = "a000000000000000000000000000000000000000000000000000000000000003"
+val _H_WEAVE: text = "a000000000000000000000000000000000000000000000000000000000000004"
+val _H_MACRO: text = "a000000000000000000000000000000000000000000000000000000000000005"
+val _H_DEP_A: text = "a000000000000000000000000000000000000000000000000000000000000006"
+val _H_DEP_B: text = "a000000000000000000000000000000000000000000000000000000000000007"
+val _H_MATHLIB: text = "a000000000000000000000000000000000000000000000000000000000000008"
+val _H_TACTICS: text = "a000000000000000000000000000000000000000000000000000000000000009"
+val _H_TRUST_POLICY: text = "a00000000000000000000000000000000000000000000000000000000000000a"
+val _H_BEFORE_VIR: text = "a00000000000000000000000000000000000000000000000000000000000000b"
+val _H_AFTER_MIR: text = "a00000000000000000000000000000000000000000000000000000000000000c"
+val _H_SUBJECT: text = "a00000000000000000000000000000000000000000000000000000000000000d"
+val _H_CHECKER: text = "a00000000000000000000000000000000000000000000000000000000000000e"
+val _H_BASE: text = "a00000000000000000000000000000000000000000000000000000000000000f"
+val _H_POLICY: text = "a000000000000000000000000000000000000000000000000000000000000010"
+val _H_INPUTS: text = "a000000000000000000000000000000000000000000000000000000000000011"
+val _H_NEG_DEPS: text = "a000000000000000000000000000000000000000000000000000000000000012"
+val _H_PROOF: text = "a000000000000000000000000000000000000000000000000000000000000013"
+val _H_COMPILER: text = "a000000000000000000000000000000000000000000000000000000000000014"
+val _H_TRUST: text = "a000000000000000000000000000000000000000000000000000000000000015"
+val _H_MUTATION: text = "a000000000000000000000000000000000000000000000000000000000000016"
+val _H_NON_VACUITY: text = "a000000000000000000000000000000000000000000000000000000000000017"
+val _H_DELIVERY_GATES: text = "a000000000000000000000000000000000000000000000000000000000000018"
+val _H_ARTIFACT: text = "a000000000000000000000000000000000000000000000000000000000000019"
+val _H_OTHER_ARTIFACT: text = "a00000000000000000000000000000000000000000000000000000000000001a"
+val _H_LEAN_BIN: text = "a00000000000000000000000000000000000000000000000000000000000001b"
+val _H_NANODA_BIN: text = "a00000000000000000000000000000000000000000000000000000000000001c"
+val _H_VIR_V1: text = "a00000000000000000000000000000000000000000000000000000000000001d"
+val _H_VIR_V2: text = "a00000000000000000000000000000000000000000000000000000000000001e"
+val _H_AXIOMS: text = "a00000000000000000000000000000000000000000000000000000000000001f"
+val _H_REPLAY_DUMMY: text = "a000000000000000000000000000000000000000000000000000000000000020"
+val _H_WRONG_ART: text = "a000000000000000000000000000000000000000000000000000000000000021"
+val _H_EVIDENCE_MISMATCH: text = "a000000000000000000000000000000000000000000000000000000000000022"
+val _H_GATE_REC_0: text = "a000000000000000000000000000000000000000000000000000000000000023"
+val _H_GATE_EV_0: text = "a000000000000000000000000000000000000000000000000000000000000024"
+val _H_GATE_REC_2: text = "a000000000000000000000000000000000000000000000000000000000000025"
+val _H_GATE_EV_2: text = "a000000000000000000000000000000000000000000000000000000000000026"
+
+fn _make_replay_receipt(
+    class_: ReplayCheckerClassV1,
+    tool_name: text,
+    tool_version: text,
+    artifact: text,
+    module_name: text,
+    declaration_root: text,
+    binary_hash: text
+) -> ReplayCheckerReceiptV1:
+    ReplayCheckerReceiptV1(
+        "ReplayCheckerReceipt-v1", class_, tool_name, tool_version,
+        binary_hash, module_name, declaration_root, artifact,
+        _H_CMD_POLICY, _H_OUTPUT,
+        ReplayOutcomeV1.Accepted, "")
+
+fn _make_cache_key(vir_hash: text, compiler_pass: text) -> VerificationCacheKeyV1:
+    VerificationCacheKeyV1(
+        vir_hash, _H_CONTRACT,
+        _H_WEAVE, _H_MACRO,
+        [_H_DEP_A, _H_DEP_B],
+        "effects-v1", compiler_pass, "x86_64-pc-windows-msvc", "4.33.0",
+        _H_MATHLIB, ["z3-4.13.0"],
+        _H_TACTICS, _H_TRUST_POLICY, "verified")
+
+fn _make_cert() -> CompilerCertificateV1:
+    val draft = CompilerCertificateV1(
+        "vir-to-mir", _H_BEFORE_VIR, _H_AFTER_MIR,
+        CompilerRefinementRelationV1.BehaviorInclusion,
+        "stage4-validator-v1", "", true)
+    CompilerCertificateV1(
+        draft.pass_id, draft.before_semantic_hash, draft.after_semantic_hash,
+        draft.relation, draft.validator_version,
+        draft.expected_certificate_hash(), true)
+
+fn _make_scoped_receipt(producer: text, promotes: bool) -> ScopedVerificationReceiptV1:
+    ScopedVerificationReceiptV1(
+        subject_hash: _H_SUBJECT,
+        obligation_id: "Fv2.ExecutionLinkage",
+        provider_id: "backend.verification.lean",
+        tool_digest: "stage4-rc71",
+        checker_sha256: _H_CHECKER,
+        producer_identity: producer,
+        base_sha: _H_BASE,
+        policy_sha256: _H_POLICY,
+        original_run_id: "run-stage4-001",
+        input_closure_digest: _H_INPUTS,
+        negative_deps_digest: _H_NEG_DEPS,
+        selected_properties_count: 4,
+        outcome: ScopedProviderOutcomeV1.PassedWithinScope,
+        trace_status: TraceAvailabilityV1.Complete,
+        completion_exhaustive: true,
+        promotes_to_artifact_verified: promotes,
+        counterexample_summary: "")
+
+fn _make_release_evidence(
+    artifact_status: FormalStatus,
+    reachable_status: FormalStatus,
+    artifact_hash: text,
+    evidence_artifact_hash: text,
+    replay_hash: text
+) -> VerifiedReleaseEvidenceV1:
+    VerifiedReleaseEvidenceV1(
+        "verified", artifact_status, [reachable_status],
+        artifact_hash, evidence_artifact_hash,
+        [_H_PROOF], [_H_COMPILER],
+        _H_TRUST, "", replay_hash,
+        _H_MUTATION, _H_NON_VACUITY,
+        [ReleaseEvidenceOutcomeV1.ProvedWithCertificate],
+        0, 0, 0, 0, _H_DELIVERY_GATES)
+
+fn main() -> i64:
+    val artifact = _H_ARTIFACT
+    val other_artifact = _H_OTHER_ARTIFACT
+    val lean_bin = _H_LEAN_BIN
+    val nanoda_bin = _H_NANODA_BIN
+    val vir_v1 = _H_VIR_V1
+    val vir_v2 = _H_VIR_V2
+    val fresh_valid = _make_replay_receipt(
+        ReplayCheckerClassV1.FreshLeanKernel, "leanchecker", "4.33.0",
+        artifact, "Fv2.Linkage", "Fv2.Linkage.root", lean_bin)
+    val indep_valid = _make_replay_receipt(
+        ReplayCheckerClassV1.IndependentKernel, "nanoda", "0.2.1",
+        artifact, "Fv2.Linkage", "Fv2.Linkage.root", nanoda_bin)
+
+    # 1. Seed / bootstrap / untrusted replay receipts fail closed and cannot promote.
+    val seed_fresh = _make_replay_receipt(
+        ReplayCheckerClassV1.FreshLeanKernel, "leanchecker", "bootstrap-seed",
+        artifact, "Fv2.Linkage", "Fv2.Linkage.root", lean_bin)
+    _expect_eq_bool(seed_fresh.accepted(), false, "seed tool_version rejected")
+    val seed_closure = close_independent_replay_v1(seed_fresh, indep_valid)
+    _expect_eq_bool(seed_closure.accepted, false, "seed fresh closure rejected")
+    _expect_eq_text(seed_closure.hash(), "", "seed closure hash empty")
+    _expect_contains(seed_closure.diagnostic, "FV2-E-REPLAY-FRESH", "seed fresh diag")
+
+    val untrusted_indep = _make_replay_receipt(
+        ReplayCheckerClassV1.IndependentKernel, "nanoda", "untrusted-local",
+        artifact, "Fv2.Linkage", "Fv2.Linkage.root", nanoda_bin)
+    _expect_eq_bool(untrusted_indep.accepted(), false, "untrusted tool_version rejected")
+    val untrusted_closure = close_independent_replay_v1(fresh_valid, untrusted_indep)
+    _expect_eq_bool(untrusted_closure.accepted, false, "untrusted indep closure rejected")
+    _expect_eq_text(untrusted_closure.hash(), "", "untrusted closure hash empty")
+
+    val forged_tool = _make_replay_receipt(
+        ReplayCheckerClassV1.IndependentKernel, "seed-checker", "1.0.0",
+        artifact, "Fv2.Linkage", "Fv2.Linkage.root", nanoda_bin)
+    _expect_eq_bool(forged_tool.accepted(), false, "forged checker name rejected")
+
+    val seed_key = _make_cache_key(vir_v1, "rust-bootstrap-seed")
+    _expect_contains(seed_key.verified_identity_diagnostic(), "CACHE-COMPILER-TRUST",
+        "seed compiler pass rejected in cache key")
+
+    val scoped_policy = TrustedAdmissionPolicyV1(
+        approved_producers: ["stage4-selfhost-collector"],
+        expected_checker_sha256: _H_CHECKER,
+        expected_policy_sha256: _H_POLICY,
+        expected_base_sha: _H_BASE,
+        require_complete_scope: true)
+    val seed_scoped = qualify_scoped_receipt(
+        _make_scoped_receipt("bootstrap-seed", false),
+        _H_SUBJECT, _H_INPUTS, _H_NEG_DEPS,
+        scoped_policy)
+    _expect_eq_bool(seed_scoped.admitted, false, "seed scoped producer rejected")
+    _expect_eq_text(seed_scoped.resulting_status.name(), "stale",
+        "seed scoped status stays stale")
+
+    val valid_scoped = qualify_scoped_receipt(
+        _make_scoped_receipt("stage4-selfhost-collector", false),
+        _H_SUBJECT, _H_INPUTS, _H_NEG_DEPS,
+        scoped_policy)
+    _expect_eq_bool(valid_scoped.admitted, true, "valid scoped receipt admitted")
+    _expect_eq_text(valid_scoped.resulting_status.name(), "specified",
+        "scoped pass never promotes beyond specified")
+
+    val escalating_scoped = qualify_scoped_receipt(
+        _make_scoped_receipt("stage4-selfhost-collector", true),
+        _H_SUBJECT, _H_INPUTS, _H_NEG_DEPS,
+        scoped_policy)
+    _expect_eq_bool(escalating_scoped.admitted, false,
+        "scoped receipt claiming artifact promotion rejected")
+
+    val key_v1 = _make_cache_key(vir_v1, "stage4-selfhost-rc71")
+    val key_v2 = _make_cache_key(vir_v2, "stage4-selfhost-rc71")
+
+    val source_refined_missing_replay = ProofReceiptV1(
+        "Fv2.Linkage.root", FormalStatus.SourceRefined,
+        key_v1.hash(),
+        artifact, [], _H_AXIOMS, _H_TRUST, "", "")
+    _expect_contains(source_refined_missing_replay.verified_identity_diagnostic(),
+        "RECEIPT-REPLAY", "source_refined requires independent replay")
+
+    _expect_eq_bool(
+        evaluate_verified_release_v1(_make_release_evidence(
+            FormalStatus.ModelProven, FormalStatus.ModelProven,
+            artifact, artifact, _H_REPLAY_DUMMY)).passed(),
+        false, "model_proven cannot pass release gate")
+    _expect_eq_bool(
+        evaluate_verified_release_v1(_make_release_evidence(
+            FormalStatus.SourceRefined, FormalStatus.SourceRefined,
+            artifact, artifact, _H_REPLAY_DUMMY)).passed(),
+        false, "source_refined cannot pass release gate")
+
+    # 2. Mismatched closure / artifact / source hashes fail closed.
+    val valid_closure = close_independent_replay_v1(fresh_valid, indep_valid)
+    _expect_eq_bool(valid_closure.accepted, true, "valid replay closure accepted")
+    val valid_closure_hash = valid_closure.hash()
+    _expect_eq_i64(valid_closure_hash.byte_len(), 64, "valid replay closure hash 64 hex")
+
+    val wrong_art_indep = _make_replay_receipt(
+        ReplayCheckerClassV1.IndependentKernel, "nanoda", "0.2.1",
+        other_artifact, "Fv2.Linkage", "Fv2.Linkage.root", nanoda_bin)
+    val art_drift_closure = close_independent_replay_v1(fresh_valid, wrong_art_indep)
+    _expect_eq_bool(art_drift_closure.accepted, false, "mismatched replay artifact rejected")
+    _expect_contains(art_drift_closure.diagnostic, "REPLAY-ARTIFACT", "replay artifact diag")
+
+    val wrong_root_indep = _make_replay_receipt(
+        ReplayCheckerClassV1.IndependentKernel, "nanoda", "0.2.1",
+        artifact, "Fv2.Linkage", "Fv2.Linkage.weaker_root", nanoda_bin)
+    val root_drift_closure = close_independent_replay_v1(fresh_valid, wrong_root_indep)
+    _expect_eq_bool(root_drift_closure.accepted, false, "mismatched root rejected")
+    _expect_contains(root_drift_closure.diagnostic, "REPLAY-ROOT", "replay root diag")
+
+    val closed_trust = TrustManifestV1(["propext"], [], [], [], [], [])
+    val cert = _make_cert()
+    val verified_policy = ResolvedAssurancePolicyV2(
+        AssuranceStrictnessV2.Verified, "nogc_async_mut_noalloc",
+        AssuranceGrade.NoGrade, AssuranceConvention.NoConvention)
+
+    val valid_receipt = ProofReceiptV1(
+        "Fv2.Linkage.root", FormalStatus.ArtifactVerified,
+        key_v1.hash(), artifact, [], _H_AXIOMS,
+        sha256_text(closed_trust.canonical_text()),
+        cert.expected_certificate_hash(), valid_closure_hash)
+
+    _expect_eq_bool(valid_receipt.reusable_for(key_v2), false,
+        "source/VIR hash drift invalidates cache reuse")
+    _expect_eq_bool(
+        permits_closed_verified_release(
+            verified_policy, key_v2, valid_receipt, closed_trust, cert, valid_closure),
+        false, "source/VIR hash drift fails closed in release linkage")
+
+    val other_artifact_closure = close_independent_replay_v1(
+        _make_replay_receipt(
+            ReplayCheckerClassV1.FreshLeanKernel, "leanchecker", "4.33.0",
+            other_artifact, "Fv2.Linkage", "Fv2.Linkage.root", lean_bin),
+        _make_replay_receipt(
+            ReplayCheckerClassV1.IndependentKernel, "nanoda", "0.2.1",
+            other_artifact, "Fv2.Linkage", "Fv2.Linkage.root", nanoda_bin))
+    _expect_eq_bool(valid_receipt.binds_independent_replay(other_artifact_closure), false,
+        "mismatched closure artifact fails replay binding")
+    _expect_eq_bool(
+        permits_closed_verified_release(
+            verified_policy, key_v1, valid_receipt, closed_trust, cert, other_artifact_closure),
+        false, "mismatched replay closure fails closed in release linkage")
+
+    _expect_eq_bool(
+        evaluate_verified_release_v1(_make_release_evidence(
+            FormalStatus.ArtifactVerified, FormalStatus.ArtifactVerified,
+            artifact, _H_EVIDENCE_MISMATCH, valid_closure_hash)).passed(),
+        false, "mismatched evidence artifact fails release gate")
+
+    # 3. Valid Stage-4 self-hosted typed replay linkage passes cleanly.
+    _expect_eq_bool(valid_receipt.binds_independent_replay(valid_closure), true,
+        "valid receipt binds valid replay closure")
+    _expect_eq_bool(valid_receipt.reusable_for(key_v1), true,
+        "valid receipt reusable for matching Stage-4 cache key")
+    _expect_eq_bool(
+        permits_closed_verified_release(
+            verified_policy, key_v1, valid_receipt, closed_trust, cert, valid_closure),
+        true, "valid Stage-4 typed replay linkage passes closed release")
+
+    val ev_receipt = EvidenceReceipt(
+        check_id: "fv2-stage4-linkage",
+        verdict_line: "PASS — Stage-4 replay linkage verified",
+        artifact_sha256: artifact,
+        seal_hash: valid_closure_hash,
+        produced_at: 1700000000,
+        producer_identity: "stage4-selfhost-rc71")
+    val parsed = parse_evidence_receipt(evidence_receipt_render(ev_receipt))
+    val parsed_ok = match parsed:
+        case None: false
+        case _: true
+    _expect_eq_bool(parsed_ok, true, "evidence receipt round-trip parses")
+    val roundtrip: EvidenceReceipt = parsed!
+    _expect_eq_i64(roundtrip.produced_at, 1700000000, "evidence receipt timestamp exact")
+    _expect_eq_bool(receipt_is_fresh_at(roundtrip, artifact, valid_closure_hash, 3600, 1700000060),
+        true, "evidence receipt fresh at valid window")
+    val wrong_art_reason = receipt_failure_reason_at(
+        roundtrip, _H_WRONG_ART, valid_closure_hash, 3600, 1700000060)
+    _expect_eq_text(receipt_reason_name(wrong_art_reason!), "artifact-mismatch",
+        "evidence receipt detects wrong artifact")
+
+    # 4. Delivery gate ordering fails closed on premature pass.
+    val partial_gates = [
+        FormalDeliveryGateEvidenceV1(FormalDeliveryGateV1.VerificationTruthfulness,
+            FormalDeliveryGateStatusV1.Passed, [_H_GATE_REC_0], _H_GATE_EV_0, ""),
+        FormalDeliveryGateEvidenceV1(FormalDeliveryGateV1.ExactCoreSemantics,
+            FormalDeliveryGateStatusV1.Blocked, [], "", "blocked"),
+        FormalDeliveryGateEvidenceV1(FormalDeliveryGateV1.VirCompilerRelation,
+            FormalDeliveryGateStatusV1.Passed, [_H_GATE_REC_2], _H_GATE_EV_2, ""),
+        FormalDeliveryGateEvidenceV1(FormalDeliveryGateV1.AopMacroClosure,
+            FormalDeliveryGateStatusV1.Blocked, [], "", "blocked"),
+        FormalDeliveryGateEvidenceV1(FormalDeliveryGateV1.SimpleOsVerticalSlice,
+            FormalDeliveryGateStatusV1.Blocked, [], "", "blocked"),
+        FormalDeliveryGateEvidenceV1(FormalDeliveryGateV1.GeneratedRv32iEndToEnd,
+            FormalDeliveryGateStatusV1.Blocked, [], "", "blocked"),
+        FormalDeliveryGateEvidenceV1(FormalDeliveryGateV1.Rv64PrivilegeMmuLinux,
+            FormalDeliveryGateStatusV1.Blocked, [], "", "blocked"),
+        FormalDeliveryGateEvidenceV1(FormalDeliveryGateV1.VerifiedRelease,
+            FormalDeliveryGateStatusV1.Blocked, [], "", "blocked")
+    ]
+    val gate_dec = evaluate_formal_delivery_gates_v1(partial_gates, nil)
+    _expect_eq_bool(gate_dec.accepted_state, false, "premature delivery gate rejected")
+    _expect_contains(gate_dec.diagnostic, "PREMATURE", "premature delivery gate diag")
+
+    print "formal_execution_linkage_boundary_spec: passed={_PASS_COUNT} failed={_FAIL_COUNT}"
+    if _FAIL_COUNT > 0:
+        return 1
+    0

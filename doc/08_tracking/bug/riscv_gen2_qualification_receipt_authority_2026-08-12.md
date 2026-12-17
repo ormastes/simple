@@ -192,3 +192,27 @@ architectural qualification-provenance boundary; re-verified unchanged 2026-11-0
 ## Lane disposition 2026-11-13 (live-p3-l4, work/live-p3-l4-20261113, base f790f7f266e)
 
 Concurs with riscv-sweep/boot13: architectural provenance boundary, unchanged at this base — the receipt remains controlled-run provenance, not an adversarial boundary; the coverage-inventory design (compiler-emitted zero-count decision manifest, `MirCoverage*V1` lowering) and the descriptor-relative runtime snapshot transaction remain unimplemented. The boot13 addendum records that the building blocks (probe admission kinds, retained/no-follow file primitives) have started landing, but the closure items are multi-owner compiler+runtime work plus an admitted Stage-4 RV32/RV64 run — not a P3 bug-box fix. This lane has no `ghdl` and no admitted Stage-4 CLI. No in-lane change. Owner: RISC-V qualification lane with the exact grant in the boot13 addendum.
+
+---
+
+## Lane verification addendum 2026-12-16 (Z16, work/rel100-riscv-gen2-receipt-20261216, IMPL_SHA `4f608c3986e8f5de3f0258d58f069ada48e46d5e`)
+
+Status: **OPEN** (containment boundary enforced in receipt contract; closure blockers remain external to this lane).
+
+Changes landed at `IMPL_SHA=4f608c3986e8f5de3f0258d58f069ada48e46d5e`:
+- Extracted the pure manifest/receipt contract into `src/app/cli/riscv_gen2_qualification_receipt_contract.spl` (registered in sorted order inside `__RISCV_GEN2_OWNED_FILES__` in `scripts/check/run-riscv-gen2-hwir-qualification.shs`), eliminating Stage-4 `rc.71` `/test/` import exclusion and `E-SFFI-MUTEX-001` (`app.io.mod` replaced with narrow leaf `std.nogc_sync_mut.io.*` and `std.nogc_async_mut.io.env_ops` imports).
+- Preserved `riscv_gen2_write_qualification_receipt`, `_g2_parse_composer_cli`, `main()`, re-exports, and all 8 cleanup failure tokens inside `src/app/test/riscv_gen2_qualification_receipt.spl` so the runner contract remains intact.
+- Fixed Stage-4 `1.0.0-rc.71` incompatibilities across the contract and spec (`index_of("=") ?? -1`, explicit `g2_uint` parser, `match`/`if val` Option/Result handling, `file_read_result`/`file_read` fallback in `riscv_gen2_file_sha256_hex`, `_g2_text_lists_equal`, strict typed JSON parsing via `std.common.json.value`), and fixed the stale `v4 -> v3` no-op schema replacement in `test/01_unit/app/riscv_gen2_qualification_receipt_spec.spl` (`v2 -> v3`).
+- Emitted and asserted explicit containment metadata in `riscv_gen2_render_qualification_receipt`: `"authority_level":"controlled_run_provenance"`, `"adversarial_provenance_boundary":false`, `"promotes_release_qualification":false`.
+
+Observed Stage-4 `1.0.0-rc.71` Windows interpreter & host checks at `IMPL_SHA=4f608c3986e8f5de3f0258d58f069ada48e46d5e`:
+- `simple.exe run test/01_unit/app/riscv_gen2_qualification_receipt_spec.spl --mode=interpreter`: **7/7 `it` blocks `ok`**, exit `0`.
+- `simple.exe run src/app/test/riscv_gen2_qualification_receipt.spl --mode=interpreter`: zero `E-SFFI-MUTEX-001` panic; fail-closed output `schema=riscv-gen2-hwir-qualification-run-v2`, `status=fail`, `reason=qualification-cli-required-argument-missing`, exit `0`.
+- `MSYS=winsymlinks:nativestrict sh test/01_unit/scripts/riscv_gen2_hwir_qualification_runner_contract_test.shs`: `PASS`, exit `0`.
+- 2 red/green production mutations on `src/app/cli/riscv_gen2_qualification_receipt_contract.spl` (`RISCV_GEN2_BRANCH_COVERAGE_THRESHOLD_BP: 8000 -> 9000` and schema validation bypass) failed RED on the unit spec and passed 7/7 GREEN after revert.
+
+Remaining open blockers before this bug can close:
+1. Compiler-emitted zero-count `MirCoverage*V1` decision manifest bound into a reviewed source-controlled decision inventory.
+2. Descriptor-relative `openat`/`O_NOFOLLOW`/`O_EXCL` runtime snapshot transaction admitted from a clean dedicated worktree.
+3. Live Linux qualification run with `ghdl` + workspace-admitted Stage-4 RV32/RV64 CLI + `scripts/check/test-riscv-gen2-qualification-writer-reds.shs`.
+

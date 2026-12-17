@@ -1,0 +1,41 @@
+"""
+# Reproducer for phase2_windows_one_thread_plan_cannot_run_file_obj_2026-12-16
+
+Verifies the Windows 1-thread Phase 2 `file -> obj` admission contracts across
+`tree-rss-policy.shs`, `phase-c-backend-commands.shs`, and the shell test suite
+(paired with live `sh` execution of both `.shs` test suites):
+1. Busy-host 1-thread fallback, requested 1-thread plans, and explicit
+   `SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB` export `SIMPLE_FILE_WORKERS=1`
+   and `SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY=1`.
+2. `bootstrap_phase_c_small_host_single_unit_active` admits Windows 1-thread
+   caps (`phase-policy`, `explicit`, `windows-file-worker-floor*`, `worker-floor*`,
+   `cli-row-*`) without requiring `<= 12 GiB`.
+3. Fail-closed phased opt-in (`SIMPLE_ALLOW_PHASED_DEBUG_BUILD`) remains enforced.
+"""
+# @req REQ-SSPEC-UNIT
+use std.spec.*
+use std.nogc_sync_mut.io.file_ops.{file_read}
+
+fn source_of(path: text) -> text:
+    (file_read(path) ?? "").replace("\r\n", "\n")
+
+describe "Windows 1-thread Phase 2 file -> obj admission":
+    it "admits Windows 1-thread single-unit low-memory policy and explicit RSS caps":
+        # @req REQ-SSPEC-UNIT
+        val policy = source_of("scripts/bootstrap/lib/tree-rss-policy.shs")
+        expect(policy).to_contain("Windows 1-thread file -> obj single-unit low-memory admitted")
+        expect(policy).to_contain("Windows per-file route: 1-thread single-unit low-memory admitted")
+        expect(policy).to_contain("SIMPLE_FILE_WORKERS=1")
+        expect(policy).to_contain("SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY=1")
+
+        val test_sh = source_of("scripts/bootstrap/tests/windows-verification-file-worker-policy-test.shs")
+        expect(test_sh).to_contain("SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB=14400000")
+        expect(test_sh).to_contain("verification_memory_mode=small-host-single-unit-low-memory")
+
+    it "preserves fail-closed phased opt-in gate when no tree-RSS cap is set":
+        # @req REQ-SSPEC-UNIT
+        val phase_c = source_of("scripts/bootstrap/phase-c-backend-commands.shs")
+        expect(phase_c).to_contain("[ \"${SIMPLE_ALLOW_PHASED_DEBUG_BUILD:-0}\" = 0 ] || return 1")
+        expect(phase_c).to_contain("small-host-one-worker*|worker-floor*|windows-file-worker-floor*|cli-row-*")
+        val default_test = source_of("scripts/bootstrap/tests/phase-default-build-mode-file-test.shs")
+        expect(default_test).to_contain("SIMPLE_ALLOW_PHASED_DEBUG_BUILD")
